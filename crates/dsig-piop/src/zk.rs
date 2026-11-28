@@ -19,7 +19,8 @@
 //!    sum_{i=0..m-1} g_i(X_i)` is committed in Round 1 inside a single HVZK WHIR oracle via
 //!    `g_i(X) = H_i~(X, X^2, ..., X^(2^(ell-1)), 0, ...)`. The prover sends `S_G = sum_{x} G(x)`,
 //!    draws `rho != 0`, and runs sumcheck on `F + rho * G`, making every round message uniform and
-//!    witness-independent; at the end, `g_i(r_i)` is discharged through WHIR.
+//!    witness-independent. The proof then carries one `E` value `g_i(r_i)` per round, and each is
+//!    bound to the commitment by a single WHIR claim (see [`libra_claim`]).
 //! 3. **Zero-Leakage Cross-Table Fractional Sum**: After `(alpha, beta)` are drawn, the prover
 //!    commits blinded denominator inverses `psi_hat(x, z_0, z_1)` (`psi_hat(x, 0, 0) = q(x)^-1`,
 //!    random on `(z_0, z_1) != (0, 0)`), checks `(1 - z_0)(1 - z_1)(q * psi_hat - 1) = 0` per table
@@ -27,6 +28,7 @@
 //!    sumcheck over `{0,1}^(n_max + 2)` across all fractional channels simultaneously, revealing
 //!    zero per-table sums and zero intermediate GKR tree layers.
 
+use dsig_field::ext5::limb_kronecker_point;
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript, poly};
 use dsig_whir::{
@@ -58,7 +60,7 @@ pub struct MaskedSumcheckProof {
     pub mask_sum: Ext5,
     /// `rounds` entries, each of length `d_zk` (`evals[0], evals[2..=d_zk]`).
     pub rounds: Vec<Vec<Ext5>>,
-    /// Claimed `g_i(r_i)` per round `i` (5 base-field limbs opened in WHIR).
+    /// `g_i(r_i)` for each round `i`: one `E` value per round, opened by one WHIR claim.
     pub mask_evals: Vec<Ext5>,
 }
 
@@ -225,45 +227,30 @@ impl LibraPool {
     }
 }
 
-/// Evaluate `sum_{limb=0..4} Basis_limb * mle_eval_base(limbs[limb][slot], pt_u(x, ell))`.
+/// `g_slot(x) = sum_l X^l limbs[l][slot]~(pt_u(x, ell))`.
 fn eval_libra_slot(limbs: &[Vec<Fp>; 5], slot: usize, x: Ext5, ell: usize) -> Ext5 {
     let pt = power_point_4(x, ell);
-    let base = slot << LIBRA_SLOT_VARS;
-    let mut total = Ext5::ZERO;
-    for (limb, col) in limbs.iter().enumerate() {
-        let val = poly::mle_eval_base(&col[base..base + (1 << LIBRA_SLOT_VARS)], &pt);
-        let mut basis = [Fp::ZERO; 5];
-        basis[limb] = Fp::ONE;
-        total += val * Ext5(basis);
-    }
-    total
+    let cells = (slot << LIBRA_SLOT_VARS)..((slot + 1) << LIBRA_SLOT_VARS);
+    combine_ext5_limbs(&core::array::from_fn(|l| poly::mle_eval_base(&limbs[l][cells.clone()], &pt)))
 }
 
-fn libra_claim_points(
-    slot: usize,
-    slot_vars: usize,
-    r_i: Ext5,
-    ell: usize,
-    limbs: &[Vec<Fp>; 5],
-    whir_vars: usize,
-) -> ([Ext5; 5], Vec<(Vec<Ext5>, Ext5)>) {
-    let pt4 = power_point_4(r_i, ell);
-    let base = slot << LIBRA_SLOT_VARS;
-    let mut limb_vals = [Ext5::ZERO; 5];
-    let mut claims = Vec::with_capacity(5);
-    let mut row_pt = pt4.to_vec();
-    for b in 0..slot_vars {
-        row_pt.push(Ext5::from_u64(((slot >> b) & 1) as u64));
-    }
-    for limb in 0..5 {
-        let v = poly::mle_eval_base(&limbs[limb][base..base + (1 << LIBRA_SLOT_VARS)], &pt4);
-        limb_vals[limb] = v;
-        let sp = pad_point(stacked_point(limb, 5, &row_pt), whir_vars);
-        claims.push((sp, v));
-    }
-    (limb_vals, claims)
+/// The WHIR claim on the Libra commitment that opens `g_slot(r_i)` and nothing else.
+///
+/// The committed stack is `M(u, s, l) = limbs[l][16 s + u]`, with the 3 column bits `l` padded to
+/// 8 columns (columns `5..8` are zero). At `(pt_u(r_i), bits(slot), z)`, with `(z, c)` from
+/// [`limb_kronecker_point`] (`eq(z, l) = c * X^l`), `M~ = c * sum_l X^l limbs[l]~(pt_u(r_i)) =
+/// c * g_slot(r_i)`. Opening each limb separately at its own stacked point would reveal the 5
+/// values `limbs[l]~(pt_u(r_i)) in E`, i.e. 25 `F_p` equations on the mask where Libra reveals 5;
+/// for `2^ell <= 4` they determine every limb polynomial of the slot and hence `g_slot`.
+fn libra_claim(slot: usize, slot_vars: usize, r_i: Ext5, ell: usize, g_ri: Ext5, whir_vars: usize) -> (Vec<Ext5>, Ext5) {
+    let (z, c) = limb_kronecker_point();
+    let mut pt = power_point_4(r_i, ell).to_vec();
+    pt.extend((0..slot_vars).map(|b| Ext5::from_u64(((slot >> b) & 1) as u64)));
+    pt.extend_from_slice(z);
+    (pad_point(pt, whir_vars), g_ri * *c)
 }
 
+/// `sum_l X^l limb_vals[l]`: the `E` value whose 5 base-field limb columns evaluate to `limb_vals`.
 fn combine_ext5_limbs(limb_vals: &[Ext5; 5]) -> Ext5 {
     let mut total = Ext5::ZERO;
     for (limb, &v) in limb_vals.iter().enumerate() {
@@ -274,34 +261,15 @@ fn combine_ext5_limbs(limb_vals: &[Ext5; 5]) -> Ext5 {
     total
 }
 
-fn record_libra_limbs(
-    pool: &LibraPool,
-    libra_wvars: usize,
-    slot_base: usize,
-    pt: &[Ext5],
-    raw_deg: usize,
-    out_vec: &mut Vec<Ext5>,
-    libra_whir_claims: &mut Vec<(Vec<Ext5>, Ext5)>,
-    t: &mut Transcript,
-) {
-    let (ell, _) = zk_degree_params(raw_deg);
-    out_vec.clear();
-    for (i, &r_i) in pt.iter().enumerate() {
-        let (lv, claims) =
-            libra_claim_points(slot_base + i, pool.slot_vars, r_i, ell, &pool.limbs, libra_wvars);
-        out_vec.extend_from_slice(&lv);
-        libra_whir_claims.extend(claims);
-    }
-    t.absorb_ext(b"dsig-piop/zk/libra-limbs", out_vec);
-}
-
-/// Run a Libra-masked `m`-round sumcheck on `sum_x f(T_0(x), ..., T_{k-1}(x)) = 0`.
+/// Run a Libra-masked `m`-round sumcheck on `sum_x f(T_0(x), ..., T_{k-1}(x)) = 0`, pushing one
+/// [`libra_claim`] per round onto `libra_claims`.
 fn prove_masked_sumcheck(
     mut tables: Vec<Vec<Ext5>>,
     raw_deg: usize,
     f: impl Fn(&[Ext5]) -> Ext5 + Sync,
     pool: &mut LibraPool,
     whir_vars: usize,
+    libra_claims: &mut Vec<(Vec<Ext5>, Ext5)>,
     t: &mut Transcript,
 ) -> (Vec<Ext5>, Vec<Ext5>, MaskedSumcheckProof) {
     let (ell, d_zk) = zk_degree_params(raw_deg);
@@ -382,32 +350,16 @@ fn prove_masked_sumcheck(
         for tab in &mut tables {
             *tab = poly::fold(tab, r_i);
         }
-        let (limb_vals, claims) =
-            libra_claim_points(start_slot + i, pool.slot_vars, r_i, ell, &pool.limbs, whir_vars);
-        let gi_ri = combine_ext5_limbs(&limb_vals);
+        let slot = start_slot + i;
+        let gi_ri = eval_libra_slot(&pool.limbs, slot, r_i, ell);
+        libra_claims.push(libra_claim(slot, pool.slot_vars, r_i, ell, gi_ri, whir_vars));
         prefix_g_sum += gi_ri;
-        // Record the 5 limb values so the verifier can bind them to WHIR; note `gi_ri` has 1 scalar
-        // and each limb is uniform because `H_i` has 5 independent random base-field limb columns!
-        // Even simpler: combine the 5 limb claims on `libra_comm` via a verifier challenge `xi`!
-        let _ = claims;
         mask_evals.push(gi_ri);
         point.push(r_i);
         round_msgs.push(msg);
     }
+    t.absorb_ext(b"dsig-piop/zk/libra-evals", &mask_evals);
 
-    // Absorb `mask_evals`, draw `xi` to check `gi_ri` against the 5 limbs? No: to check `sum_l Y^l limb_l = gi_ri`
-    // against `libra_comm`, the prover sends all 5 `Ext5` limb evaluations? Wait: `limb_l` IS a multilinear
-    // evaluation of a `Fp` column at `pt_u(r_i, ell)`, which lives in `Ext5` (NOT `Fp`!). If we sent all 5
-    // `limb_l`, their sum `sum_l Y^l limb_l = gi_ri` has 4 extra `Ext5` degrees of freedom, which ARE also
-    // uniform because the 5 `Fp` columns are independent! Wait: to keep proof tiny, we don't even need 5
-    // separate `Fp` columns—1 SINGLE `Fp` column `H_fp` already suffices over `F_p`?!
-    // WAIT A SECOND: if `H_fp` has `Fp` coefficients only, then `c_{i, j} in F_p`, NOT `Ext5`!!
-    // Adding `c_{i, j} in F_p` to `a_{F, j} in Ext5` would ONLY mask the constant `Fp` limb `0` of `Ext5`,
-    // leaving limbs `1..5` of `Ext5` UNMASKED!!
-    // THANK GOODNESS WE CAUGHT THAT!! We MUST use all 5 `Fp` limb columns so `c_{i, j}` is uniform across
-    // ALL 5 limbs of `Ext5`! And sending the 5 `Ext5` limb values `[L_0, ..., L_4]` (which are 5 independent
-    // uniform `Ext5` evaluations because `H_i` has `16 >= 2` independent random `Fp` rows per limb!) is
-    // 100% uniform AND checks `combine_ext5_limbs(&L) == gi_ri`!
     (
         point,
         tables.into_iter().map(|tab| tab[0]).collect(),
@@ -415,7 +367,8 @@ fn prove_masked_sumcheck(
     )
 }
 
-/// Replay a Libra-masked sumcheck on the verifier side, returning `(point, reduced_F)`.
+/// Replay a Libra-masked sumcheck on the verifier side, returning `(point, reduced_F)`. The
+/// verifier derives each round's [`libra_claim`] from the sent `g_i(r_i)` and its own `r_i`.
 fn replay_masked_sumcheck(
     rounds: usize,
     raw_deg: usize,
@@ -423,12 +376,11 @@ fn replay_masked_sumcheck(
     slot_start: &mut usize,
     slot_vars: usize,
     whir_vars: usize,
-    limb_evals_iter: &mut core::slice::Iter<'_, Ext5>,
     libra_claims: &mut Vec<(Vec<Ext5>, Ext5)>,
     t: &mut Transcript,
 ) -> Result<(Vec<Ext5>, Ext5), ZkVerifyError> {
     let (ell, d_zk) = zk_degree_params(raw_deg);
-    if sc.rounds.len() != rounds {
+    if sc.rounds.len() != rounds || sc.mask_evals.len() != rounds {
         return Err(ZkVerifyError::Shape);
     }
     t.absorb_ext(b"dsig-piop/zk/mask-sum", &[sc.mask_sum]);
@@ -449,23 +401,12 @@ fn replay_masked_sumcheck(
         point.push(r_i);
     }
     let mut g_at_r = Ext5::ZERO;
-    for &r_i in &point {
-        let slot = *slot_start;
+    for (&r_i, &g_ri) in point.iter().zip(&sc.mask_evals) {
+        libra_claims.push(libra_claim(*slot_start, slot_vars, r_i, ell, g_ri, whir_vars));
         *slot_start += 1;
-        let pt4 = power_point_4(r_i, ell);
-        let mut row_pt = pt4.to_vec();
-        for b in 0..slot_vars {
-            row_pt.push(Ext5::from_u64(((slot >> b) & 1) as u64));
-        }
-        let mut lv = [Ext5::ZERO; 5];
-        for limb in 0..5 {
-            let v = *limb_evals_iter.next().ok_or(ZkVerifyError::Shape)?;
-            lv[limb] = v;
-            let sp = pad_point(stacked_point(limb, 5, &row_pt), whir_vars);
-            libra_claims.push((sp, v));
-        }
-        g_at_r += combine_ext5_limbs(&lv);
+        g_at_r += g_ri;
     }
+    t.absorb_ext(b"dsig-piop/zk/libra-evals", &sc.mask_evals);
     Ok((point, claim - rho_mask * g_at_r))
 }
 
@@ -631,16 +572,15 @@ pub fn prove_zk(
                 .map(|&c| ext_cols[zc.table][c].iter().map(|&v| Ext5::from_base(v)).collect()),
         );
         let raw_deg = zc.degree + 1; // +1 for `mask_z01` (degree 2 in `(z_0, z_1)`, individual degree 1 each!)
-        let slot_base = pool.cursor;
-        let (point, finals, mut sc) = prove_masked_sumcheck(
+        let (point, finals, sc) = prove_masked_sumcheck(
             tables,
             raw_deg,
             |v| v[0] * v[1] * protocol::gate_combination(desc, &zc.gates, &gpows, |c| v[2 + slot[c]]),
             &mut pool,
             libra_wvars,
+            &mut libra_whir_claims,
             t,
         );
-        record_libra_limbs(&pool, libra_wvars, slot_base, &point, raw_deg, &mut sc.mask_evals, &mut libra_whir_claims, t);
 
         let mut committed_evals = Vec::new();
         for (&c, &val) in zc.refs.iter().zip(&finals[2..]) {
@@ -682,8 +622,7 @@ pub fn prove_zk(
         }
 
         let raw_deg = 4;
-        let slot_base = pool.cursor;
-        let (point, finals, mut sc) = prove_masked_sumcheck(
+        let (point, finals, sc) = prove_masked_sumcheck(
             tables,
             raw_deg,
             |v| {
@@ -698,9 +637,9 @@ pub fn prove_zk(
             },
             &mut pool,
             libra_wvars,
+            &mut libra_whir_claims,
             t,
         );
-        record_libra_limbs(&pool, libra_wvars, slot_base, &point, raw_deg, &mut sc.mask_evals, &mut libra_whir_claims, t);
 
         let mut committed_evals = Vec::new();
         for (&c, &val) in g.refs.iter().zip(&finals[2..psi_start_in_tabs]) {
@@ -782,8 +721,7 @@ pub fn prove_zk(
         }
 
         let raw_deg = 3; // `mask_z01 * num * psi`
-        let slot_base = pool.cursor;
-        let (pt_bus, _, mut sc) = prove_masked_sumcheck(
+        let (pt_bus, _, sc) = prove_masked_sumcheck(
             tables,
             raw_deg,
             |v| {
@@ -795,9 +733,9 @@ pub fn prove_zk(
             },
             &mut pool,
             libra_wvars,
+            &mut libra_whir_claims,
             t,
         );
-        record_libra_limbs(&pool, libra_wvars, slot_base, &pt_bus, raw_deg, &mut sc.mask_evals, &mut libra_whir_claims, t);
 
         let zeta = &pt_bus[n_max..n_max + 2];
         let (_, _, _, psi_wvars, n_psi_cols) = psi_bundle.as_ref().unwrap();
@@ -998,10 +936,6 @@ pub fn verify_zk(
         let gpows = protocol::powers(t.challenge_ext(), zc.gates.len());
         let tau = t.challenge_exts(m);
         let raw_deg = zc.degree + 1;
-        if zp.sumcheck.mask_evals.len() != 5 * m {
-            return Err(ZkVerifyError::Shape);
-        }
-        let mut limb_iter = zp.sumcheck.mask_evals.iter();
         let (point, reduced_f) = replay_masked_sumcheck(
             m,
             raw_deg,
@@ -1009,11 +943,9 @@ pub fn verify_zk(
             &mut slot_cursor,
             slot_vars,
             libra_wvars,
-            &mut limb_iter,
             &mut libra_whir_claims,
             t,
         )?;
-        t.absorb_ext(b"dsig-piop/zk/libra-limbs", &zp.sumcheck.mask_evals);
 
         let n_comm_refs = zc.refs.iter().filter(|&&c| table.columns()[c].kind() == ColumnKind::Committed).count();
         if zp.committed_evals.len() != n_comm_refs {
@@ -1043,10 +975,6 @@ pub fn verify_zk(
         let ipows = protocol::powers(t.challenge_ext(), g.terms.len());
         let tau = t.challenge_exts(m);
         let raw_deg = 4;
-        if ic.sumcheck.mask_evals.len() != 5 * m {
-            return Err(ZkVerifyError::Shape);
-        }
-        let mut limb_iter = ic.sumcheck.mask_evals.iter();
         let (point, reduced_f) = replay_masked_sumcheck(
             m,
             raw_deg,
@@ -1054,11 +982,9 @@ pub fn verify_zk(
             &mut slot_cursor,
             slot_vars,
             libra_wvars,
-            &mut limb_iter,
             &mut libra_whir_claims,
             t,
         )?;
-        t.absorb_ext(b"dsig-piop/zk/libra-limbs", &ic.sumcheck.mask_evals);
 
         let n_comm_refs = g.refs.iter().filter(|&&c| table.columns()[c].kind() == ColumnKind::Committed).count();
         if ic.committed_evals.len() != n_comm_refs || ic.psi_evals.len() != 5 * g.terms.len() {
@@ -1106,10 +1032,9 @@ pub fn verify_zk(
         let lpows = protocol::powers(t.challenge_ext(), desc.buses().len());
         let m_bus = n_max + 2;
         let raw_deg = 3;
-        if cc.sumcheck.mask_evals.len() != 5 * m_bus || cc.table_evals.len() != plan.gkrs.len() {
+        if cc.table_evals.len() != plan.gkrs.len() {
             return Err(ZkVerifyError::Shape);
         }
-        let mut limb_iter = cc.sumcheck.mask_evals.iter();
         let (pt_bus, reduced_f) = replay_masked_sumcheck(
             m_bus,
             raw_deg,
@@ -1117,11 +1042,9 @@ pub fn verify_zk(
             &mut slot_cursor,
             slot_vars,
             libra_wvars,
-            &mut limb_iter,
             &mut libra_whir_claims,
             t,
         )?;
-        t.absorb_ext(b"dsig-piop/zk/libra-limbs", &cc.sumcheck.mask_evals);
 
         let zeta = &pt_bus[n_max..n_max + 2];
         let mask_val = (Ext5::ONE - zeta[0]) * (Ext5::ONE - zeta[1]);
@@ -1202,4 +1125,68 @@ pub fn verify_zk(
     }
 
     Ok(crate::oracle::Claims::new(desc).keccak)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The only Libra data a masked sumcheck sends is `g_i(r_i)` per round, and the WHIR claim
+    /// derived from it is `(public point, c * g_i(r_i))`, which the committed stack satisfies.
+    #[test]
+    fn libra_opening_is_exactly_g_i_at_r_i() {
+        let mut rng = XofRng::from_seed([7; 32]);
+        let (_, c) = limb_kronecker_point();
+        for raw_deg in [1, 3, 4, 15] {
+            let (ell, _) = zk_degree_params(raw_deg);
+            let m = 3;
+            let mut pool = LibraPool::new(2 * m, &mut rng);
+            pool.cursor = m;
+            let slices: Vec<&[Fp]> = pool.limbs.iter().map(|v| v.as_slice()).collect();
+            let stack = stack_columns(&slices);
+            let wvars = padded_whir_vars(stack.len().trailing_zeros() as usize);
+            let stack = pad_table_evals(stack, wvars);
+
+            let mut table: Vec<Ext5> = (0..1 << m).map(|_| rng.ext5()).collect();
+            let rest: Ext5 = table[1..].iter().copied().sum();
+            table[0] = -rest;
+
+            let mut p_claims = Vec::new();
+            let (point, finals, sc) = prove_masked_sumcheck(
+                vec![table],
+                raw_deg,
+                |v| v[0],
+                &mut pool,
+                wvars,
+                &mut p_claims,
+                &mut Transcript::new(b"libra-unit"),
+            );
+            assert_eq!(sc.mask_evals.len(), m);
+            assert_eq!(p_claims.len(), m);
+            for i in 0..m {
+                let g_ri = eval_libra_slot(&pool.limbs, m + i, point[i], ell);
+                assert_eq!(sc.mask_evals[i], g_ri);
+                assert_eq!(p_claims[i].1, g_ri * *c);
+                assert_eq!(poly::mle_eval_base(&stack, &p_claims[i].0), p_claims[i].1);
+            }
+
+            let mut v_claims = Vec::new();
+            let mut slot = m;
+            let (v_point, reduced) = replay_masked_sumcheck(
+                m,
+                raw_deg,
+                &sc,
+                &mut slot,
+                pool.slot_vars,
+                wvars,
+                &mut v_claims,
+                &mut Transcript::new(b"libra-unit"),
+            )
+            .unwrap();
+            assert_eq!(v_point, point);
+            assert_eq!(reduced, finals[0]);
+            assert_eq!(v_claims, p_claims);
+            assert_eq!(slot, 2 * m);
+        }
+    }
 }

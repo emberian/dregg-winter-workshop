@@ -6,7 +6,7 @@ use dsig_whir::stacked_point;
 use crate::libra::{pad_point, replay_sumcheck};
 use crate::params::{
     BIN_BITS, LOG_BIN_SLOTS, RingSwitchClaim, RingSwitchError, RingSwitchParams, RingSwitchProof,
-    WitnessCommitment,
+    WitnessCommitment, libra_slot_vars, sumcheck_rounds,
 };
 use crate::prover::eval_stage2_point;
 use crate::tables::{
@@ -55,8 +55,8 @@ pub fn verify_ring_switch_piop(
     let claim_a = proof.bridge_ca;
     let claim_b = gammas_b[0] * v_lambda + rho * proof.bridge_u0 - proof.bridge_ca;
 
-    let (rounds_a, rounds_b) = (params.log_n + 1, LOG_BIN_SLOTS + params.l2 + 1);
-    let slot_vars = (rounds_a + rounds_b).next_power_of_two().trailing_zeros() as usize;
+    let (rounds_a, rounds_b) = sumcheck_rounds(params.log_n, params.l2);
+    let slot_vars = libra_slot_vars(params.log_n, params.l2);
     let mut aux_claims = Vec::with_capacity(rounds_a + rounds_b + params.aux_cols);
 
     let (pt_a, reduced_a) = replay_sumcheck(

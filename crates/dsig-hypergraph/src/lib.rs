@@ -19,7 +19,8 @@
 //!   `N = 17408`, `block = 1024`) self-adjoint Hadamard-1024 + `g128` ternary `Optic` prover
 //!   (`0` butterfly muls, `0` committed butterfly wires, degree-3 trit validity `w(w-1)(w+1)=0`).
 //! * [`row_sis`]: inner-Ajtai Pay-Per-Bit Transpose-Dual `Row-SIS` commitment (`T = A * M^T mod p61`,
-//!   `KAPPA = 384`), skipping `0` entries (`0` ops) and using pure additions on `{0, 1}` entries.
+//!   `kappa = 768` binary / `768..=1152` general, balanced `rows = 2^{floor(log_n / 2)}`), skipping
+//!   `0` entries (`0` ops) and using pure additions on `{0, 1}` entries.
 //! * [`slotted_egraph`]: Slotted E-Graphs + Cranelift-style Acyclic E-Graphs (`AeGraph`),
 //!   multi-backend cost-model extraction, and RFC 8949 §4.2 `dCBOR` certificates (`EqSatCert`).
 //!
@@ -63,9 +64,11 @@ pub use proofcell_catena::{
     find_closure_regions, parse_catena_flat_hexpr,
 };
 pub use row_sis::{
-    BINARY_NORM_BOUND, BinaryRowSisProof, GENERAL_NORM_BOUND, KAPPA, MAX_ROWS, RowSisCommitStats,
-    RowSisCommitment, RowSisError, RowSisFpState, RowSisKey, RowSisOpening, commit_binary,
-    commit_fp, open_fp, prove_binary_opening, verify_binary_opening, verify_opening_core,
+    BINARY_NORM_BOUND, BinaryRowSisProof, GENERAL_KAPPA, GENERAL_NORM_BOUND, KAPPA, MAX_ROWS,
+    RowSisCommitStats, RowSisCommitment, RowSisError, RowSisFpState, RowSisKey, RowSisOpening,
+    RowSisShape, binary_norm_bound, commit_binary, commit_fp, general_kappa, general_norm_bound,
+    open_fp, prove_binary_opening, prove_fp_opening, required_kappa, verify_binary_opening,
+    verify_fp_opening, verify_opening_core,
 };
 pub use scalar::Scalar;
 pub use shout_lookup::{ShoutError, ShoutParams, ShoutProof};

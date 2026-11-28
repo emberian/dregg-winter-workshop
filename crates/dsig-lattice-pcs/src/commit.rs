@@ -2,14 +2,15 @@
 //!
 //! - `{0, 1}` bit columns & sparse `Shout` one-hot columns commit with **additions only** (`0` muls,
 //!   `0` radix split, `0` work on `0` entries!).
-//! - General `Fp61` columns decompose into `g_w = 4` signed balanced base-`2^16` limbs in `[-2^15, 2^15]`.
+//! - General `Fp61` columns decompose into `GENERAL_LIMBS = 6` balanced base-`2^11` limbs in `[-1023, 1024]`.
 
 use dsig_field::fp::Fp;
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
 use crate::params::{
-    AkitaParams, COMMIT_WIRE_BYTES, ColumnKind, GENERAL_LIMBS, LIMB_BITS, SIS_RANK,
+    AkitaParams, COMMIT_WIRE_BYTES, ColumnKind, DECOMP_BITS, DECOMP_INF, DECOMP_LIMBS, GENERAL_LIMBS,
+    LIMB_BITS, SIS_RANK,
 };
 use crate::ring64::{
     RING_DIM, RING_WIRE_BYTES, Ring64Coeff, Ring64Ntt, decompose_balanced, dot_ring_ntt,
@@ -49,11 +50,12 @@ pub struct AkitaProverState {
     pub leaf_limbs: Vec<Vec<Ring64Coeff>>,
     /// Tier-1 leaf commitments `[i0 * d1 + i1]`.
     pub tier1: Vec<[Ring64Ntt; SIS_RANK]>,
-    /// Decomposed Tier-1 commitments `[i0]` of length `4 * SIS_RANK * d1`.
+    /// Decomposed Tier-1 commitments `[i0]` of length `DECOMP_LIMBS * SIS_RANK * d1`.
     pub tier1_decomp: Vec<Vec<Ring64Coeff>>,
     /// Tier-2 middle commitments `[i0]`.
     pub tier2: Vec<[Ring64Ntt; SIS_RANK]>,
-    /// Decomposed Tier-2 commitments + `SIS_RANK` short HVZK root blinders (`4 * SIS_RANK * d0 + SIS_RANK`).
+    /// Decomposed Tier-2 commitments + `SIS_RANK` root blinders (`DECOMP_LIMBS * SIS_RANK * d0 + SIS_RANK`),
+    /// all with `||.||_inf <= DECOMP_INF` because this vector enters the `LaBRADOR` witness directly.
     pub tier2_decomp: Vec<Ring64Coeff>,
     pub root: AkitaCommitment,
     /// Exact counter of ring/field multiplications performed in Tier-1 leaf commitment (`0` for bits!).
@@ -62,22 +64,24 @@ pub struct AkitaProverState {
     pub tier1_adds: usize,
 }
 
-fn ajtai_mul(mat: &[Vec<Ring64Ntt>; SIS_RANK], vec_ntt: &[Ring64Ntt]) -> [Ring64Ntt; SIS_RANK] {
+pub(crate) fn ajtai_mul(mat: &[Vec<Ring64Ntt>; SIS_RANK], vec_ntt: &[Ring64Ntt]) -> [Ring64Ntt; SIS_RANK] {
     core::array::from_fn(|r| dot_ring_ntt(&mat[r][..vec_ntt.len()], vec_ntt))
 }
 
 fn decompose_commit_slice(commits: &[[Ring64Ntt; SIS_RANK]]) -> Vec<Ring64Coeff> {
-    let mut out = Vec::with_capacity(commits.len() * SIS_RANK * GENERAL_LIMBS);
+    let mut out = Vec::with_capacity(commits.len() * SIS_RANK * DECOMP_LIMBS);
     for c in commits {
         for r in 0..SIS_RANK {
             let coeff = c[r].to_coeff();
-            out.extend(decompose_balanced(&coeff, LIMB_BITS, GENERAL_LIMBS));
+            out.extend(decompose_balanced(&coeff, DECOMP_BITS, DECOMP_LIMBS));
         }
     }
     out
 }
 
-fn finish_upper_tiers(
+/// Build Tier-2 and the root from the Tier-1 leaf commitments.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_upper_tiers(
     params: &AkitaParams,
     kind: ColumnKind,
     evals: Vec<Fp>,
@@ -90,7 +94,7 @@ fn finish_upper_tiers(
     let (d0, d1) = (params.shape.d0, params.shape.d1);
     let tier1_decomp: Vec<Vec<Ring64Coeff>> = par::map_range(d0, 1, |i0| {
         if tier1[i0 * d1..(i0 + 1) * d1].iter().all(|c| *c == [Ring64Ntt::ZERO; SIS_RANK]) {
-            return vec![Ring64Coeff::ZERO; d1 * SIS_RANK * GENERAL_LIMBS];
+            return vec![Ring64Coeff::ZERO; d1 * SIS_RANK * DECOMP_LIMBS];
         }
         decompose_commit_slice(&tier1[i0 * d1..(i0 + 1) * d1])
     });
@@ -105,7 +109,7 @@ fn finish_upper_tiers(
     let mut rng = XofRng::from_seed(blinder_seed);
     for _ in 0..SIS_RANK {
         let blind = Ring64Coeff::from_signed(core::array::from_fn(|_| {
-            ((rng.next_u64() & 0xffff) as i64) - 32_768
+            (rng.next_u64() % (2 * DECOMP_INF as u64 + 1)) as i64 - DECOMP_INF
         }));
         tier2_decomp.push(blind);
     }
@@ -215,7 +219,7 @@ pub fn commit_sparse_ones(
     finish_upper_tiers(params, ColumnKind::Bit, evals, leaf_limbs, tier1, blinder_seed, 0, total_adds)
 }
 
-/// Commit a general `Fp61` table (`evals.len() == N`) via `g_w = 4` signed balanced base-`2^16` limbs.
+/// Commit a general `Fp61` table (`evals.len() == N`) via `GENERAL_LIMBS` balanced base-`2^11` limbs.
 pub fn commit_fp(
     params: &AkitaParams,
     evals: &[Fp],
@@ -223,6 +227,7 @@ pub fn commit_fp(
 ) -> AkitaProverState {
     let shape = params.shape;
     assert_eq!(evals.len(), shape.num_scalars());
+    assert_eq!(shape.leaf_limbs, GENERAL_LIMBS, "GeneralFp needs AkitaParams::setup (not setup_norm1)");
     let num_slices = shape.d0 * shape.d1;
     let d2 = shape.d2;
 
@@ -273,6 +278,7 @@ pub fn commit_raw_limbs(
 ) -> AkitaProverState {
     let num_slices = params.shape.d0 * params.shape.d1;
     assert_eq!(leaf_limbs.len(), num_slices);
+    assert!(kind.limb_count() <= params.shape.leaf_limbs);
     let tier1: Vec<[Ring64Ntt; SIS_RANK]> = par::map_range(num_slices, 2, |s| {
         let ntt_vec: Vec<Ring64Ntt> = leaf_limbs[s].iter().map(Ring64Coeff::to_ntt).collect();
         ajtai_mul(&params.a2_ntt, &ntt_vec)

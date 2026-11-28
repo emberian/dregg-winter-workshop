@@ -1,5 +1,5 @@
-//! `Subring2 = Z[X^32] / (X^64 + 1)` evaluation homomorphism (`E_2 : Ring64 -> Ext5^2`) and
-//! batched degree-3 sumcheck over `Ext5` (`sumcheck.rs`).
+//! `Subring4 = Z[X^16] / (X^64 + 1)` folding challenges, the `E_4` evaluation map, and the opening
+//! sumcheck over `Ext5` (`sumcheck.rs`).
 
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
@@ -12,18 +12,18 @@ use crate::ring64::{RING_DIM, Ring64Coeff, fp_from_signed};
 /// `SUBRING4_FOLD_MAX_ABS = 2048`: in `Z[X^16]/(X^64 + 1)`, any nonzero difference has
 /// `||dc||_inf <= 4096 << 34471` (the exact `min_4d_linf` of `X^4 + 1 = 0 mod p61`!), so `100%`
 /// of distinct challenges are units across all 64 NTT slots!
-/// Three lanes give `(4097^4)^3 > 2^144` soundness, and `16 * 16 * 8192^2 * 32768 = 2^49 << p61/2`!
+/// Three lanes give a `(4097^4)^3 > 2^144` challenge space; folded vectors stay below `2^56 < p61 / 2`
+/// for every [`crate::params::AkitaShape`].
 pub const FOLD_LANES: usize = 3;
 pub const FOLD_MAX_ABS: i64 = 2_048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Subring4Chal(pub [i64; 4]);
 
-pub const MAX_UPPER_DIM: usize = 32;
-
 impl Subring4Chal {
     pub fn sample(tr: &mut Transcript, label: &[u8]) -> Self {
         tr.absorb(b"akita/sub4_fold", label);
+        // `challenge_index(13)` is uniform on `[0, 8192)`; rejection keeps `[0, 4097)` uniform.
         let span = (2 * FOLD_MAX_ABS + 1) as u64;
         let mut draw = || loop {
             let v = tr.challenge_index(13) as u64;
@@ -82,81 +82,93 @@ pub fn eval_e4_ring(e_lo: &[Ext5; RING_DIM], w: &Ring64Coeff) -> [Ext5; 4] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Deg3RoundMsg(pub [Ext5; 3]);
 
-/// Run a `num_vars`-round sumcheck for:
-/// `sum_{x in {0,1}^L} [ sum_l (gamma_sq^l w_l(x)^2 + M_l(x) w_l(x))`
-/// `                   + alpha_bool * eq_tau(x) * w_0(x) * (1 - w_0(x))`
-/// `                   + alpha_trit * eq_tau(x) * w_0(x) * (w_0(x) - 1) * (w_0(x) + 1) ]`.
-///
-/// When `alpha_trit == 0`, each round has degree 3 (`Deg3RoundMsg` only, `trit_eval4` empty).
-/// When `alpha_trit != 0` (`ColumnKind::Ternary`), `trit_eval4` carries the extra `p(4)` point.
-pub fn prove_batched_sumcheck(
-    tr: &mut Transcript,
-    limbs: Vec<Vec<Ext5>>,
-    m_weights: Vec<Vec<Ext5>>,
-    eq_tau: Vec<Ext5>,
-    gamma_sq_pows: &[Ext5],
-    alpha_bool: Ext5,
-) -> (Vec<Deg3RoundMsg>, Vec<Ext5>, Vec<Ext5>) {
-    let (msgs, _, point, final_limbs) =
-        prove_batched_sumcheck_ext(tr, limbs, m_weights, eq_tau, gamma_sq_pows, alpha_bool, Ext5::ZERO);
-    (msgs, point, final_limbs)
+/// Range zerocheck attached to the opened column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZeroCheck {
+    None,
+    /// `w (1 - w) = 0` on the hypercube.
+    Bool,
+    /// `w (w - 1)(w + 1) = 0` on the hypercube (degree 4 with `eq_tau`: rounds also send `p(4)`).
+    Trit,
 }
 
-pub fn prove_batched_sumcheck_ext(
+impl ZeroCheck {
+    #[inline]
+    fn eval(self, w: Ext5) -> Ext5 {
+        match self {
+            Self::None => Ext5::ZERO,
+            Self::Bool => w * (Ext5::ONE - w),
+            Self::Trit => w * (w - Ext5::ONE) * (w + Ext5::ONE),
+        }
+    }
+}
+
+/// Batching coefficients of the opening sumcheck
+/// `sum_x [ c_sq w(x)^2 + c_eval eq(point, x) w(x) + c_zero eq(tau, x) Z(w(x)) ]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpeningTerms {
+    pub c_sq: Ext5,
+    pub c_eval: Ext5,
+    pub c_zero: Ext5,
+    pub zero: ZeroCheck,
+}
+
+impl OpeningTerms {
+    /// The summand at one point, given `w`, `eq(point, .)` and `eq(tau, .)` there.
+    #[inline]
+    pub fn summand(&self, w: Ext5, eq_eval: Ext5, eq_tau: Ext5) -> Ext5 {
+        let mut t = self.c_sq * w.square() + self.c_eval * eq_eval * w;
+        if self.zero != ZeroCheck::None {
+            t += self.c_zero * eq_tau * self.zero.eval(w);
+        }
+        t
+    }
+}
+
+/// Run the `num_vars`-round opening sumcheck. Returns `(round msgs, p(4) per round if Trit, point, w(point))`.
+pub fn prove_opening_sumcheck(
     tr: &mut Transcript,
-    mut limbs: Vec<Vec<Ext5>>,
-    mut m_weights: Vec<Vec<Ext5>>,
+    mut w: Vec<Ext5>,
+    mut eq_eval: Vec<Ext5>,
     mut eq_tau: Vec<Ext5>,
-    gamma_sq_pows: &[Ext5],
-    alpha_bool: Ext5,
-    alpha_trit: Ext5,
-) -> (Vec<Deg3RoundMsg>, Vec<Ext5>, Vec<Ext5>, Vec<Ext5>) {
-    let num_vars = eq_tau.len().trailing_zeros() as usize;
-    let gw = limbs.len();
-    let has_trit = alpha_trit != Ext5::ZERO;
+    terms: &OpeningTerms,
+) -> (Vec<Deg3RoundMsg>, Vec<Ext5>, Vec<Ext5>, Ext5) {
+    let num_vars = w.len().trailing_zeros() as usize;
+    assert_eq!(w.len(), 1 << num_vars);
+    assert_eq!(eq_eval.len(), w.len());
+    let has_zero = terms.zero != ZeroCheck::None;
+    if has_zero {
+        assert_eq!(eq_tau.len(), w.len());
+    }
+    let has_p4 = terms.zero == ZeroCheck::Trit;
+    let pts: &[usize] = if has_p4 { &[0, 2, 3, 4] } else { &[0, 2, 3] };
     let mut msgs = Vec::with_capacity(num_vars);
-    let mut trit_eval4 = if has_trit { Vec::with_capacity(num_vars) } else { Vec::new() };
+    let mut eval4 = Vec::new();
     let mut point = Vec::with_capacity(num_vars);
 
-    for _round in 0..num_vars {
-        let half = eq_tau.len() / 2;
+    for _ in 0..num_vars {
+        let half = w.len() / 2;
         let evals = par::fold_range(
             half,
             2048,
             || [Ext5::ZERO; 5],
             |mut acc, j| {
-                let (e0, de) = (eq_tau[2 * j], eq_tau[2 * j + 1] - eq_tau[2 * j]);
-                let pts: &[usize] = if has_trit { &[0, 2, 3, 4] } else { &[0, 2, 3] };
                 for &t in pts {
                     let tf = Ext5::from_u64(t as u64);
-                    let mut term = Ext5::ZERO;
-                    for l in 0..gw {
-                        let wl = limbs[l][2 * j] + tf * (limbs[l][2 * j + 1] - limbs[l][2 * j]);
-                        let ml =
-                            m_weights[l][2 * j] + tf * (m_weights[l][2 * j + 1] - m_weights[l][2 * j]);
-                        term += gamma_sq_pows[l] * wl.square() + ml * wl;
-                    }
-                    if alpha_bool != Ext5::ZERO {
-                        let w0 = limbs[0][2 * j] + tf * (limbs[0][2 * j + 1] - limbs[0][2 * j]);
-                        let et = e0 + tf * de;
-                        term += alpha_bool * et * w0 * (Ext5::ONE - w0);
-                    }
-                    if has_trit {
-                        let w0 = limbs[0][2 * j] + tf * (limbs[0][2 * j + 1] - limbs[0][2 * j]);
-                        let et = e0 + tf * de;
-                        term += alpha_trit * et * w0 * (w0 - Ext5::ONE) * (w0 + Ext5::ONE);
-                    }
-                    acc[t] += term;
+                    let wt = w[2 * j] + tf * (w[2 * j + 1] - w[2 * j]);
+                    let et = eq_eval[2 * j] + tf * (eq_eval[2 * j + 1] - eq_eval[2 * j]);
+                    let tt = if has_zero { eq_tau[2 * j] + tf * (eq_tau[2 * j + 1] - eq_tau[2 * j]) } else { Ext5::ZERO };
+                    acc[t] += terms.summand(wt, et, tt);
                 }
                 acc
             },
-            |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]],
+            |a, b| core::array::from_fn(|i| a[i] + b[i]),
         );
         let msg = Deg3RoundMsg([evals[0], evals[2], evals[3]]);
         tr.absorb_ext(b"akita/sc_round", &msg.0);
-        if has_trit {
-            tr.absorb_ext(b"akita/sc_trit4", &[evals[4]]);
-            trit_eval4.push(evals[4]);
+        if has_p4 {
+            tr.absorb_ext(b"akita/sc_p4", &[evals[4]]);
+            eval4.push(evals[4]);
         }
         let r = tr.challenge_ext();
         msgs.push(msg);
@@ -168,39 +180,32 @@ pub fn prove_batched_sumcheck_ext(
                 fold(v, r)
             }
         };
-        for l in 0..gw {
-            limbs[l] = fold_par(&limbs[l]);
-            m_weights[l] = fold_par(&m_weights[l]);
+        w = fold_par(&w);
+        eq_eval = fold_par(&eq_eval);
+        if has_zero {
+            eq_tau = fold_par(&eq_tau);
         }
-        eq_tau = fold_par(&eq_tau);
     }
-    let final_limbs = limbs.into_iter().map(|v| v[0]).collect();
-    (msgs, trit_eval4, point, final_limbs)
+    (msgs, eval4, point, w[0])
 }
 
-pub fn verify_batched_sumcheck(
+/// Replay the opening sumcheck; returns `(final claim, point)`. `eval4` must be empty unless the
+/// zerocheck is `Trit`, in which case it carries one `p(4)` per round.
+pub fn verify_opening_sumcheck(
     tr: &mut Transcript,
     initial_claim: Ext5,
     msgs: &[Deg3RoundMsg],
-) -> (Ext5, Vec<Ext5>) {
-    verify_batched_sumcheck_ext(tr, initial_claim, msgs, &[])
-}
-
-pub fn verify_batched_sumcheck_ext(
-    tr: &mut Transcript,
-    initial_claim: Ext5,
-    msgs: &[Deg3RoundMsg],
-    trit_eval4: &[Ext5],
+    eval4: &[Ext5],
 ) -> (Ext5, Vec<Ext5>) {
     let mut claim = initial_claim;
     let mut point = Vec::with_capacity(msgs.len());
-    let has_trit = !trit_eval4.is_empty();
+    let has_p4 = !eval4.is_empty();
     for (rnd, msg) in msgs.iter().enumerate() {
         tr.absorb_ext(b"akita/sc_round", &msg.0);
         let p1 = claim - msg.0[0];
-        let coeffs = if has_trit {
-            let e4 = trit_eval4[rnd];
-            tr.absorb_ext(b"akita/sc_trit4", &[e4]);
+        let coeffs = if has_p4 {
+            let e4 = eval4[rnd];
+            tr.absorb_ext(b"akita/sc_p4", &[e4]);
             interpolate_coeffs(&[msg.0[0], p1, msg.0[1], msg.0[2], e4])
         } else {
             interpolate_coeffs(&[msg.0[0], p1, msg.0[1], msg.0[2]])

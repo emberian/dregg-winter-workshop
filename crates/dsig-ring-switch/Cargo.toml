@@ -10,6 +10,7 @@ description = "Private HVZK cross-characteristic bit-vector opening (Fp61/Ext5 <
 dsig-field = { path = "../dsig-field" }
 dsig-binfield = { path = "../dsig-binfield" }
 dsig-whir = { path = "../dsig-whir" }
+dsig-keccak-gkr = { path = "../dsig-keccak-gkr" }
 
 [lints]
 workspace = true

@@ -7,7 +7,7 @@ use dsig_whir::{stack_columns, stacked_point};
 use crate::libra::{LibraMaskBank, pad_point};
 use crate::params::{
     BIN_BITS, LOG_BIN_SLOTS, RingSwitchClaim, RingSwitchError, RingSwitchParams, RingSwitchProof,
-    WitnessCommitment, WitnessState,
+    WitnessCommitment, WitnessState, sumcheck_rounds,
 };
 use crate::tables::{
     alpha_combined_table, beta_lambda_table, bind_statement, digit_product, mul_x_binext,
@@ -148,7 +148,7 @@ pub fn prove_with_aux_columns(
         }
         v
     };
-    let (rounds_a, rounds_b) = (params.log_n + 1, LOG_BIN_SLOTS + params.l2 + 1);
+    let (rounds_a, rounds_b) = sumcheck_rounds(params.log_n, params.l2);
     let (bank, libra_col) = LibraMaskBank::sample_packed_column(
         rounds_a + rounds_b,
         rounds_b,

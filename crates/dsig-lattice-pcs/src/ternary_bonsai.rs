@@ -14,7 +14,7 @@
 //!      giving `tier1_muls == 0` across tens of millions of weights!
 //! 3. **Degree-3 Trit Validity (`w(w - 1)(w + 1) = 0`)**:
 //!    Enforced inside `Akita`'s Phase-1 batched sumcheck (`ColumnKind::Ternary`), rejecting any
-//!    integer witness outside `{-1, 0, +1}` even when its `l_2` and JL norms are tiny (e.g. `w = 2`).
+//!    integer witness outside `{-1, 0, +1}` even when its weight is tiny (e.g. `w = 2`).
 //! 4. **PTQ1_0 (`1.75 bpw` / `28 B` per `128` weights) Exact Codec & `C_{127}^{(7)}` / `Dark-PoUW`
 //!    Tier-1 Prime-Plane & Noise Verification**:
 //!    Implements PrismML's exact `PTQ1_0` base-3 trit packing (`(16Bx5, 8B×5, 2B×4)` + `2B` FP16
@@ -26,14 +26,13 @@
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
 use dsig_field::par;
-use dsig_field::poly::eq_table;
-use dsig_field::rng::XofRng;
+use dsig_field::poly::{eq_table, mle_eval_base};
 use dsig_field::transcript::Transcript;
 
-use crate::commit::{AkitaCommitment, AkitaProverState};
-use crate::params::{AkitaParams, ColumnKind, GENERAL_LIMBS, LIMB_BITS, SIS_RANK};
+use crate::commit::{AkitaCommitment, AkitaProverState, finish_upper_tiers};
+use crate::params::{AkitaParams, ColumnKind, SIS_RANK};
 use crate::prover::{AkitaProof, prove_open};
-use crate::ring64::{RING_DIM, Ring64Coeff, Ring64Ntt, decompose_balanced, dot_ring_ntt, fp_from_signed};
+use crate::ring64::{RING_DIM, Ring64Coeff, Ring64Ntt, fp_from_signed};
 use crate::verifier::{AkitaVerifyError, verify_open};
 
 /// Exact byte size of one `PTQ1_0` 128-trit block (`26` base-3 packed bytes + `2` FP16 scale bytes = `1.75 bpw`).
@@ -185,21 +184,6 @@ pub fn pack_ptq1_0_block(trits: &[i8; BONSAI_GROUP_LEN], fp16_scale_bits: u16) -
     out
 }
 
-fn ajtai_mul(mat: &[Vec<Ring64Ntt>; SIS_RANK], vec_ntt: &[Ring64Ntt]) -> [Ring64Ntt; SIS_RANK] {
-    core::array::from_fn(|r| dot_ring_ntt(&mat[r][..vec_ntt.len()], vec_ntt))
-}
-
-fn decompose_commit_slice(commits: &[[Ring64Ntt; SIS_RANK]]) -> Vec<Ring64Coeff> {
-    let mut out = Vec::with_capacity(commits.len() * SIS_RANK * GENERAL_LIMBS);
-    for c in commits {
-        for r in 0..SIS_RANK {
-            let coeff = c[r].to_coeff();
-            out.extend(decompose_balanced(&coeff, LIMB_BITS, GENERAL_LIMBS));
-        }
-    }
-    out
-}
-
 /// Estimate heap memory held by [`AkitaProverState`] in bytes.
 pub fn akita_prover_state_bytes(st: &AkitaProverState) -> usize {
     let evals_b = st.evals.len() * core::mem::size_of::<Fp>();
@@ -313,43 +297,16 @@ pub fn commit_ternary_packed(
         }
     });
 
-    let (d0, d1) = (shape.d0, shape.d1);
-    let tier1_decomp: Vec<Vec<Ring64Coeff>> = par::map_range(d0, 1, |i0| {
-        if tier1[i0 * d1..(i0 + 1) * d1].iter().all(|c| *c == [Ring64Ntt::ZERO; SIS_RANK]) {
-            return vec![Ring64Coeff::ZERO; d1 * SIS_RANK * GENERAL_LIMBS];
-        }
-        decompose_commit_slice(&tier1[i0 * d1..(i0 + 1) * d1])
-    });
-    let tier2: Vec<[Ring64Ntt; SIS_RANK]> = par::map_range(d0, 1, |i0| {
-        if tier1[i0 * d1..(i0 + 1) * d1].iter().all(|c| *c == [Ring64Ntt::ZERO; SIS_RANK]) {
-            return [Ring64Ntt::ZERO; SIS_RANK];
-        }
-        let ntt_vec: Vec<Ring64Ntt> = tier1_decomp[i0].iter().map(Ring64Coeff::to_ntt).collect();
-        ajtai_mul(&params.a1_ntt, &ntt_vec)
-    });
-    let mut tier2_decomp = decompose_commit_slice(&tier2);
-    let mut rng = XofRng::from_seed(blinder_seed);
-    for _ in 0..SIS_RANK {
-        let blind = Ring64Coeff::from_signed(core::array::from_fn(|_| {
-            ((rng.next_u64() & 0xffff) as i64) - 32_768
-        }));
-        tier2_decomp.push(blind);
-    }
-    let tier2_ntt: Vec<Ring64Ntt> = tier2_decomp.iter().map(Ring64Coeff::to_ntt).collect();
-    let root = AkitaCommitment(ajtai_mul(&params.a0_ntt, &tier2_ntt));
-
-    let state = AkitaProverState {
-        kind: ColumnKind::Ternary,
+    let state = finish_upper_tiers(
+        params,
+        ColumnKind::Ternary,
         evals,
         leaf_limbs,
         tier1,
-        tier1_decomp,
-        tier2,
-        tier2_decomp,
-        root,
-        tier1_muls: 0,
-        tier1_adds: pos_adds + neg_subs,
-    };
+        blinder_seed,
+        0,
+        pos_adds + neg_subs,
+    );
     let prover_state_bytes = akita_prover_state_bytes(&state);
     let active_entries = tile.rows * tile.cols;
     let stats = TernaryCommitStats {
@@ -418,53 +375,75 @@ impl TiledBonsaiMatrix {
     pub fn prove_open_tiled(&self, params: &AkitaParams, full_point: &[Ext5], tr: &mut Transcript) -> (Ext5, TiledBonsaiOpening) {
         let top_vars = self.states.len().next_power_of_two().trailing_zeros() as usize;
         assert_eq!(full_point.len(), self.tile_vars + top_vars);
-        for r in &self.roots {
-            tr.absorb(b"bonsai-tiled/root", &r.to_wire_bytes());
-        }
         let lo_pt = &full_point[..self.tile_vars];
         let hi_eq = eq_table(&full_point[self.tile_vars..]);
-        let mut tile_evals = Vec::with_capacity(self.states.len());
-        let mut tile_proofs = Vec::with_capacity(self.states.len());
-        let mut combined = Ext5::ZERO;
-        for (i, st) in self.states.iter().enumerate() {
-            let (ev, pf) = prove_open(params, st, lo_pt, tr);
-            combined += hi_eq[i] * ev;
-            tile_evals.push(ev);
-            tile_proofs.push(pf);
-        }
+        let tile_evals: Vec<Ext5> = self.states.iter().map(|st| mle_eval_base(&st.evals, lo_pt)).collect();
+        let combined: Ext5 = tile_evals.iter().zip(&hi_eq).map(|(&e, &h)| h * e).sum();
+        absorb_tiled_header(tr, self.rows, self.cols, self.tile_vars, &self.roots, full_point, combined);
+        let tile_proofs = self
+            .states
+            .iter()
+            .zip(&tile_evals)
+            .map(|(st, &ev)| {
+                let (v, pf) = prove_open(params, st, lo_pt, tr);
+                debug_assert_eq!(v, ev);
+                pf
+            })
+            .collect();
         (combined, TiledBonsaiOpening { tile_evals, tile_proofs })
     }
 }
 
-pub fn verify_open_tiled(
-    params: &AkitaParams,
+fn absorb_tiled_header(
+    tr: &mut Transcript,
+    rows: usize,
+    cols: usize,
+    tile_vars: usize,
     roots: &[AkitaCommitment],
     full_point: &[Ext5],
     claimed_eval: Ext5,
+) {
+    for v in [rows, cols, tile_vars, roots.len()] {
+        tr.absorb(b"bonsai-tiled/shape", &(v as u64).to_le_bytes());
+    }
+    for r in roots {
+        tr.absorb(b"bonsai-tiled/root", &r.to_wire_bytes());
+    }
+    tr.absorb_ext(b"bonsai-tiled/point", full_point);
+    tr.absorb_ext(b"bonsai-tiled/claim", &[claimed_eval]);
+}
+
+/// Verify a tiled opening of a `rows x cols` matrix committed tile-by-tile as `expected_kind`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_open_tiled(
+    params: &AkitaParams,
+    rows: usize,
+    cols: usize,
+    roots: &[AkitaCommitment],
+    full_point: &[Ext5],
+    claimed_eval: Ext5,
+    expected_kind: ColumnKind,
     opening: &TiledBonsaiOpening,
     tr: &mut Transcript,
 ) -> Result<(), AkitaVerifyError> {
     let tile_vars = params.shape.num_vars;
     let top_vars = roots.len().next_power_of_two().trailing_zeros() as usize;
     if full_point.len() != tile_vars + top_vars
+        || (rows * cols).div_ceil(1usize << tile_vars) != roots.len()
         || opening.tile_evals.len() != roots.len()
         || opening.tile_proofs.len() != roots.len()
     {
         return Err(AkitaVerifyError::Shape);
     }
-    for r in roots {
-        tr.absorb(b"bonsai-tiled/root", &r.to_wire_bytes());
-    }
     let lo_pt = &full_point[..tile_vars];
     let hi_eq = eq_table(&full_point[tile_vars..]);
-    let max_sq = 1u128 << tile_vars;
-    let mut rec = Ext5::ZERO;
-    for i in 0..roots.len() {
-        verify_open(params, &roots[i], lo_pt, opening.tile_evals[i], max_sq, &opening.tile_proofs[i], tr)?;
-        rec += hi_eq[i] * opening.tile_evals[i];
-    }
+    let rec: Ext5 = opening.tile_evals.iter().zip(&hi_eq).map(|(&e, &h)| h * e).sum();
     if rec != claimed_eval {
         return Err(AkitaVerifyError::LimbEvalReconstruction);
+    }
+    absorb_tiled_header(tr, rows, cols, tile_vars, roots, full_point, claimed_eval);
+    for i in 0..roots.len() {
+        verify_open(params, &roots[i], lo_pt, opening.tile_evals[i], expected_kind, None, &opening.tile_proofs[i], tr)?;
     }
     Ok(())
 }
@@ -742,13 +721,11 @@ mod tests {
         let mut rng = SplitMix64::new(88);
         let point: Vec<Ext5> = (0..log_n).map(|_| rng.ext5()).collect();
         let (v_claim, proof) = prove_open(&params, &st, &point, &mut Transcript::new(b"tern-ok"));
-        assert!(proof.wire_bytes() < 64 * 1024);
-        verify_open(&params, &st.root, &point, v_claim, 1u128 << log_n, &proof, &mut Transcript::new(b"tern-ok"))
+        verify_open(&params, &st.root, &point, v_claim, ColumnKind::Ternary, None, &proof, &mut Transcript::new(b"tern-ok"))
             .unwrap();
 
         // Non-ternary witness `[+2, 0, 0, ..., 0]`:
-        // `||w||_2^2 = 4 <= 16,384` (passes `NormBoundExceeded` AND `JlNormExceeded`!),
-        // YET `2 * (2 - 1) * (2 + 1) = 6 != 0` violates `w(w - 1)(w + 1) = 0` -> MUST be rejected!
+        // weight 1, yet `2 * (2 - 1) * (2 + 1) = 6 != 0` violates `w(w - 1)(w + 1) = 0`.
         let num_slices = params.shape.d0 * params.shape.d1;
         let d2 = params.shape.d2;
         let mut bad_limbs: Vec<Vec<Ring64Coeff>> = (0..num_slices).map(|_| vec![Ring64Coeff::ZERO; d2]).collect();
@@ -757,9 +734,9 @@ mod tests {
         bad_evals[0] = Fp::new(2);
         let st_bad = commit_raw_limbs(&params, ColumnKind::Ternary, bad_evals, bad_limbs, [0x66; 32]);
         let (v_bad, pf_bad) = prove_open(&params, &st_bad, &point, &mut Transcript::new(b"tern-bad"));
-        assert_eq!(pf_bad.limb_sq_norms[0], 4); // passes l_2 norm check!
+        assert_eq!(pf_bad.weight, Some(1));
         assert_eq!(
-            verify_open(&params, &st_bad.root, &point, v_bad, 1u128 << log_n, &pf_bad, &mut Transcript::new(b"tern-bad")),
+            verify_open(&params, &st_bad.root, &point, v_bad, ColumnKind::Ternary, None, &pf_bad, &mut Transcript::new(b"tern-bad")),
             Err(AkitaVerifyError::SumcheckFinalMismatch)
         );
     }

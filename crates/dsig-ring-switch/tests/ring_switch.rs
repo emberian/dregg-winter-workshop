@@ -417,3 +417,100 @@ fn tooth_replayed_transcript_and_cross_commitment_splicing_rejected() {
         Err(RingSwitchError::Shape)
     );
 }
+
+fn instance_for(params: RingSwitchParams, seed: u64) -> (RingSwitchParams, Vec<u8>, RingSwitchClaim) {
+    let log_n = params.log_n;
+    let mut rng = SplitMix64::new(seed);
+    let bits: Vec<u8> = (0..1usize << log_n).map(|_| (rng.next_u64() & 1) as u8).collect();
+    let fp_bits: Vec<Fp> = bits.iter().map(|&b| Fp::new(b as u64)).collect();
+    let r_p: Vec<Ext5> = (0..log_n).map(|_| rng.ext5()).collect();
+    let v_p = poly::mle_eval_base(&fp_bits, &r_p);
+    let r_bin: Vec<BinExt> = (0..log_n).map(|_| rand_binext(&mut rng)).collect();
+    let v_bin = eval_bin_bits(&bits, &r_bin);
+    (params, bits, RingSwitchClaim { r_p, v_p, r_bin, v_bin })
+}
+
+fn prove_and_verify(params: RingSwitchParams, seed: u64) -> Result<(), RingSwitchError> {
+    let (params, bits, claim) = instance_for(params, seed);
+    let mut rng = XofRng::from_seed([seed as u8; 32]);
+    let (comm, st) = commit_bits(&params, &bits, &mut rng)?;
+    let proof = prove_ring_switch(&params, &comm, st, &claim, &mut rng, &mut Transcript::new(b"rs"))?;
+    verify_ring_switch(&params, &comm, &claim, &proof, &mut Transcript::new(b"rs"))
+}
+
+/// The packed `Libra` bank has `4 + ceil(log2(log_n + l2 + 11)) + 3` variables and must fit in one
+/// `9 + l2 + 1`-variable aux column; `(log_n, l1) = (20, 18)` (`l2 = 2`, `64` slots) needs 13 > 12
+/// and used to pass `with_split` and then panic inside the prover.
+#[test]
+fn with_split_rejects_libra_bank_overflow() {
+    use dsig_whir::Regime;
+    assert_eq!(
+        RingSwitchParams::with_split(20, 18, Regime::JohnsonLinear),
+        Err(RingSwitchError::InvalidParams)
+    );
+    let fits = |log_n: usize, l2: usize| {
+        let slot_vars = (log_n + l2 + 11).next_power_of_two().trailing_zeros() as usize;
+        4 + slot_vars + 3 <= 9 + l2 + 1
+    };
+    for log_n in 4..=28usize {
+        for l1 in 1..log_n {
+            let l2 = log_n - l1;
+            let got = RingSwitchParams::with_split(log_n, l1, Regime::JohnsonLinear);
+            if l2 >= 2 && !fits(log_n, l2) {
+                assert_eq!(got, Err(RingSwitchError::InvalidParams), "(log_n, l1) = ({log_n}, {l1})");
+            }
+            if l2 == 2 {
+                assert_eq!(got.is_ok(), log_n <= 19, "(log_n, l1) = ({log_n}, {l1})");
+            }
+        }
+    }
+}
+
+/// Every split `with_split` accepts for `log_n <= 11`, plus the tightest accepted `l2 = 2` split
+/// (`log_n = 19`, where the `Libra` bank fills the aux column exactly), proves and verifies.
+#[test]
+fn every_accepted_split_proves_and_verifies() {
+    use dsig_whir::Regime;
+    let mut accepted = 0usize;
+    for log_n in 4..=11usize {
+        for l1 in 1..log_n {
+            if let Ok(params) = RingSwitchParams::with_split(log_n, l1, Regime::JohnsonLinear) {
+                assert_eq!(prove_and_verify(params, (log_n * 31 + l1) as u64), Ok(()), "({log_n}, {l1})");
+                accepted += 1;
+            }
+        }
+    }
+    assert!(accepted >= 40, "accepted {accepted}");
+    let tight = RingSwitchParams::with_split(19, 17, Regime::JohnsonLinear).unwrap();
+    assert_eq!(prove_and_verify(tight, 1917), Ok(()));
+}
+
+/// `eval_p2_mle` (`O(k2 * l2)` via `eq_at_index`) equals the previous `eq_table(pt_v)` evaluation
+/// and the MLE of the materialized `P_2` table, for every `l2` the parameters admit up to 10.
+#[test]
+fn eval_p2_mle_matches_table_evaluation() {
+    let mut rng = SplitMix64::new(4242);
+    let lambda: Vec<Ext5> = (0..320).map(|_| rng.ext5()).collect();
+    for l2 in 2..=10usize {
+        let k2 = (l2 + 8).div_ceil(3);
+        let pt_t: Vec<Ext5> = (0..9).map(|_| rng.ext5()).collect();
+        let pt_v: Vec<Ext5> = (0..l2).map(|_| rng.ext5()).collect();
+        let eq_t = poly::eq_table(&pt_t);
+        let eq_v = poly::eq_table(&pt_v);
+        let st: Ext5 = (0..320).map(|t| eq_t[t] * lambda[t]).sum();
+        let sv: Ext5 = (0..k2).map(|v| eq_v[v] * (Fp::TWO * Fp::new(8).pow(v as u64))).sum();
+        let table_value = st * sv;
+        assert_eq!(eval_p2_mle(&lambda, k2, &pt_t, &pt_v), table_value, "l2 = {l2}");
+
+        let mut p2_tab = vec![Ext5::ZERO; 512 << l2];
+        for v in 0..k2 {
+            let scale = Fp::TWO * Fp::new(8).pow(v as u64);
+            for t in 0..320 {
+                p2_tab[t + 512 * v] = lambda[t] * scale;
+            }
+        }
+        let mut pt_all = pt_t.clone();
+        pt_all.extend_from_slice(&pt_v);
+        assert_eq!(poly::mle_eval(&p2_tab, &pt_all), table_value, "l2 = {l2}");
+    }
+}

@@ -14,6 +14,7 @@
 mod libra;
 pub mod params;
 pub mod prover;
+pub mod seam;
 pub mod tables;
 pub mod verifier;
 
@@ -22,4 +23,8 @@ pub use params::{
     WitnessCommitment, WitnessState, commit_bits, commit_bits_os,
 };
 pub use prover::{prove_ring_switch, prove_ring_switch_os};
+pub use seam::{
+    DualSeamProof, SeamError, bits_from_words, prove_dual_committed_seam, verify_dual_committed_seam,
+    verify_keccak_hvzk_via_ring_switch,
+};
 pub use verifier::{WhirClaims, verify_ring_switch, verify_ring_switch_piop};

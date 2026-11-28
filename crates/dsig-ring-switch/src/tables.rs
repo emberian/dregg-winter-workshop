@@ -160,12 +160,14 @@ pub fn eval_beta_lambda_mle(
 }
 
 /// Rank-1 tensor MLE `P_2~(pt_t, pt_v)` for `P_2(t, v) = 1_{t<320} lambda_t * 1_{v<k2} (2 * 8^v)`.
+/// The `v` factor has only `k2` nonzero entries, so it is evaluated in `O(k2 * l2)` with
+/// [`poly::eq_at_index`] instead of materializing the `2^l2` table `eq(pt_v, .)`.
 pub fn eval_p2_mle(lambda: &[Ext5], k2: usize, pt_t: &[Ext5], pt_v: &[Ext5]) -> Ext5 {
+    assert!(k2 <= 1usize << pt_v.len(), "k2 digit rows must fit in 2^l2");
     let eq_t = poly::eq_table(pt_t);
-    let eq_v = poly::eq_table(pt_v);
     let st: Ext5 = (0..BIN_BITS).map(|t| eq_t[t] * lambda[t]).sum();
     let (sv, _) = (0..k2).fold((Ext5::ZERO, Fp::TWO), |(acc, p8), v| {
-        (acc + eq_v[v] * p8, p8 * Fp::new(8))
+        (acc + poly::eq_at_index(pt_v, v) * p8, p8 * Fp::new(8))
     });
     st * sv
 }
