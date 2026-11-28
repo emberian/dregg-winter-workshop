@@ -12,6 +12,7 @@ pub mod params;
 pub mod prover;
 pub mod ring64;
 pub mod sumcheck;
+pub mod ternary_bonsai;
 pub mod verifier;
 
 #[cfg(test)]

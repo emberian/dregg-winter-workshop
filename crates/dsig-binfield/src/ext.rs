@@ -288,6 +288,38 @@ impl core::iter::Product for BinExt {
     }
 }
 
+impl dsig_field::Field for BinExt {
+    const ZERO: Self = BinExt::ZERO;
+    const ONE: Self = BinExt::ONE;
+
+    #[inline]
+    fn inverse(self) -> Self {
+        BinExt::inverse(self)
+    }
+
+    #[inline(always)]
+    fn square(self) -> Self {
+        BinExt::square(self)
+    }
+
+    #[inline(always)]
+    fn domain_node(i: u64) -> Self {
+        BinExt::from_gf64(GF2_64(i))
+    }
+
+    #[inline(always)]
+    fn append_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_bytes());
+    }
+}
+
+impl dsig_field::FromXof for BinExt {
+    #[inline]
+    fn from_transcript(transcript: &mut dsig_field::Transcript) -> Self {
+        BinExt([(); 5].map(|_| transcript.challenge()))
+    }
+}
+
 /// Lazy-reduced dot product `sum_i a_i * b_i` in `BinExt`: accumulates unreduced `u128` XORs
 /// across the entire slice and reduces modulo `X^64 + X^4 + X^3 + X + 1` once at the end.
 pub fn dot(a: &[BinExt], b: &[BinExt]) -> BinExt {

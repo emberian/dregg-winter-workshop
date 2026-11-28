@@ -222,6 +222,12 @@ impl core::iter::Sum for Fp {
     }
 }
 
+impl core::iter::Product for Fp {
+    fn product<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::ONE, Mul::mul)
+    }
+}
+
 /// `sum a_i b_i` with one reduction per 64 products: `64 (p-1)^2 < 2^128`.
 pub fn dot(a: &[Fp], b: &[Fp]) -> Fp {
     assert_eq!(a.len(), b.len());

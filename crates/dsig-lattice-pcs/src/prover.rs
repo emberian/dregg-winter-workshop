@@ -15,7 +15,9 @@ use crate::params::{AkitaParams, COMMIT_WIRE_BYTES, ColumnKind, GENERAL_LIMBS, L
 use crate::ring64::{
     RING_DIM, RING_WIRE_BYTES, Ring64Ntt, centered_fp, decompose_balanced, dot_ring_ntt,
 };
-use crate::sumcheck::{Deg3RoundMsg, FOLD_LANES, Subring4Chal, eval_e4_ring, prove_batched_sumcheck};
+use crate::sumcheck::{
+    Deg3RoundMsg, FOLD_LANES, Subring4Chal, eval_e4_ring, prove_batched_sumcheck_ext,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AkitaProof {
@@ -24,6 +26,8 @@ pub struct AkitaProof {
     pub limb_sq_norms: Vec<u128>,
     pub jl_proj: [i64; JL_ROWS],
     pub sumcheck_msgs: Vec<Deg3RoundMsg>,
+    /// Present (`len == num_vars`) iff `kind == ColumnKind::Ternary` for degree-4 `eq(tau, x) * w(w-1)(w+1)`.
+    pub trit_round_eval4: Vec<Ext5>,
     pub sumcheck_final_limbs: Vec<Ext5>,
     pub tier0_e4: Vec<[Ext5; 4]>,                 // length d0
     pub t2_folded: [AkitaCommitment; FOLD_LANES],
@@ -34,9 +38,10 @@ pub struct AkitaProof {
 }
 
 impl AkitaProof {
-    /// Exact serialized wire size in bytes (`< 64 KiB` across `N = 2^16 .. 2^24`!).
+    /// Exact serialized wire size in bytes (`< 64 KiB` across `N = 2^16 .. 2^25`!).
     pub fn wire_bytes(&self) -> usize {
         let sc_bytes = self.sumcheck_msgs.len() * 3 * EXT_BYTES
+            + self.trit_round_eval4.len() * EXT_BYTES
             + (self.limb_eval_claims.len() + self.sumcheck_final_limbs.len()) * EXT_BYTES;
         let norm_jl_bytes = self.limb_sq_norms.len() * 16 + JL_ROWS * 8;
         let t0_bytes = self.tier0_e4.len() * 4 * EXT_BYTES;
@@ -100,10 +105,11 @@ pub fn prove_open(
     let jl_proj = jl_mat.project_centered(&comb_i64);
     tr.absorb_fp(b"akita/jl_proj", &jl_to_fp(&jl_proj));
 
-    // Batching challenges for Phase-1 degree-3 sumcheck.
+    // Batching challenges for Phase-1 sumcheck.
     let alpha_eval = tr.challenge_ext();
     let alpha_jl = tr.challenge_ext();
     let alpha_bool = if state.kind == ColumnKind::Bit { tr.challenge_ext() } else { Ext5::ZERO };
+    let alpha_trit = if state.kind == ColumnKind::Ternary { tr.challenge_ext() } else { Ext5::ZERO };
     let gamma_limb = tr.challenge_ext();
     let gamma_sq = tr.challenge_ext();
     let beta_jl: [Ext5; JL_ROWS] = core::array::from_fn(|_| tr.challenge_ext());
@@ -130,8 +136,8 @@ pub fn prove_open(
         .map(|l| par::map_range(n, 4096, |i| Ext5::from_base(limb_fp[l][i])))
         .collect();
 
-    let (sumcheck_msgs, z_star, sumcheck_final_limbs) =
-        prove_batched_sumcheck(tr, limbs_ext, m_weights, eq_tau, &gamma_sq_pows, alpha_bool);
+    let (sumcheck_msgs, trit_round_eval4, z_star, sumcheck_final_limbs) =
+        prove_batched_sumcheck_ext(tr, limbs_ext, m_weights, eq_tau, &gamma_sq_pows, alpha_bool, alpha_trit);
     tr.absorb_ext(b"akita/sc_final", &sumcheck_final_limbs);
     let gamma_eval = tr.challenge_ext();
 
@@ -231,6 +237,7 @@ pub fn prove_open(
         limb_sq_norms,
         jl_proj,
         sumcheck_msgs,
+        trit_round_eval4,
         sumcheck_final_limbs,
         tier0_e4,
         t2_folded,

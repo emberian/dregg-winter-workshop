@@ -1,21 +1,21 @@
-//! Strict `(FiniteFunction, IndexedCoproduct)` Open Hypergraph Cospans & `HExpr` S-Expression
-//! Parser/Printer (`open-hypergraphs` + `hexpr` compatible, zero external crate dependencies).
+//! Strict `(FiniteFunction, IndexedCoproduct)` Open Hypergraph Cospans & Real `hexpr` / `Catena`
+//! `.hex` Parser, Theory Loader, and Spider-Binding Interpreter (zero external crate dependencies).
 //!
 //! ### Components
 //! 1. [`FiniteFunction`]: morphisms `A -> B` in **FinSet** (`table: Vec<usize>, target: usize`)
-//!    equipped with sequential composition (`compose`), coproduct/tensor (`tensor`), injections
-//!    (`inject0`, `inject1`), transpose permutation, and connected-components `coequalizer`.
-//! 2. [`IndexedCoproduct`]: segmented finite functions (`sources.target == sum(sources) + 1`),
-//!    matching `open_hypergraphs::indexed_coproduct::IndexedCoproduct`.
-//! 3. [`StrictOpenHypergraph<O, A>`]: strict cospan `I -> W <- O_out` (`s`, `t`, `h.s`, `h.t`,
-//!    `h.w`, `h.x`), with lossless `O(W + E)` conversion to/from [`crate::OpenHypergraph`] plus
-//!    Kahn topological layering (`layered_operations` / `parallel_ssa`).
-//! 4. [`HExpr`] parser & interpreter (`parse_hexpr`, `interpret_hexpr`, `format_hexpr`):
-//!    supports `(seq ...)`, `{par ...}`, Frobenius spider brackets `[x y . z w]` (`[x]` identity,
-//!    `[x . x x]` split/copy, `[x x . x]` join, `[x.]` discard, `[.x]` summon), and `^Sort`
-//!    wire annotations!
+//!    with sequential composition (`compose`), monoidal sum (`tensor`), injections (`inject0`,
+//!    `inject1`), transpose permutation, and union-find `coequalizer`.
+//! 2. [`IndexedCoproduct`]: segmented finite functions (`sources.target == sum(sources) + 1`).
+//! 3. [`StrictOpenHypergraph<O, A>`]: strict cospan `I -> W <- O_out` with lossless `O(W + E)`
+//!    conversion to/from [`crate::OpenHypergraph`] and Kahn topological layering.
+//! 4. [`Hexpr`] & [`CatenaModule`]: implements the complete `hexpr/src/grammar.pest` lexical and
+//!    syntactic specification (`# ...` line comments, dotted/symbolic/numeric operation tokens
+//!    `[a-zA-Z0-9-_.*+/|><:=!?]+`, `_` holes, `^hexpr` labeled wires, `[lhs . rhs]` Frobenius
+//!    spiders, multi-expression `.hex` files, `(theory ...)` blocks, `(arr ...)` declarations, and
+//!    `(def theory name : dom -> cod = body)` Catena definitions).
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use dsig_field::Fp;
 
@@ -174,8 +174,7 @@ impl IndexedCoproduct {
     }
 }
 
-/// Strict Cospan Open Hypergraph `I -> W <- O_out` over wire sorts `O` and hyperedge labels `A`,
-/// matching `open_hypergraphs::strict::OpenHypergraph`.
+/// Strict Cospan Open Hypergraph `I -> W <- O_out` over wire sorts `O` and hyperedge labels `A`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct StrictOpenHypergraph<O, A> {
     pub s: FiniteFunction,
@@ -200,7 +199,7 @@ impl<O, A> StrictOpenHypergraph<O, A> {
             && IndexedCoproduct::new(self.edge_t.sources.clone(), self.edge_t.values.clone()).is_some()
     }
 
-    /// Kahn topological layering (`open_hypergraphs::strict::layer::layered_operations` + `unvisited` flags).
+    /// Kahn topological layering returning `(layers, unvisited_flags)`.
     pub fn layered_operations(&self) -> (Vec<Vec<usize>>, Vec<usize>) {
         let ne = self.x.len();
         let nw = self.w.len();
@@ -398,150 +397,567 @@ impl OpenHypergraph {
 }
 
 // ============================================================================
-// `HExpr` S-Expression Parser, Spider-Binding Interpreter & Pretty-Printer
+// Complete `hexpr` Grammar (`grammar.pest`) + `Catena` `.hex` Module Parser
 // ============================================================================
 
-/// Parsed `HExpr` AST (`hexpr` crate grammar: `(seq)`, `{par}`, `[lhs . rhs]`, `^Sort`, atoms).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HExpr {
+/// Labeled variable occurrence inside a Frobenius spider `[x^label . y]`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LVar {
+    pub name: String,
+    pub label: Option<Box<Hexpr>>,
+}
+
+impl LVar {
+    pub fn bare(name: impl Into<String>) -> Self {
+        Self { name: name.into(), label: None }
+    }
+}
+
+impl core::fmt::Display for LVar {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.name)?;
+        if let Some(lbl) = &self.label {
+            write!(f, "^{lbl}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Complete `hexpr` AST matching `hexpr/src/grammar.pest`:
+/// `(seq ...)`, `{par ...}`, `[lhs . rhs]`, `^wire`, `_` hole, and `operation` atoms.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Hexpr {
     Atom(String),
-    IdentityObj(Sort),
-    Seq(Vec<HExpr>),
-    Par(Vec<HExpr>),
+    Hole,
+    Wire(Box<Hexpr>),
+    Seq(Vec<Hexpr>),
+    Par(Vec<Hexpr>),
     Spider {
-        lhs: Vec<(String, Option<Sort>)>,
-        rhs: Vec<(String, Option<Sort>)>,
+        lhs: Vec<LVar>,
+        rhs: Vec<LVar>,
     },
 }
 
+impl core::fmt::Display for Hexpr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Atom(s) => write!(f, "{s}"),
+            Self::Hole => write!(f, "_"),
+            Self::Wire(inner) => write!(f, "^{inner}"),
+            Self::Seq(items) => {
+                write!(f, "(")?;
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " ")?;
+                    }
+                    write!(f, "{it}")?;
+                }
+                write!(f, ")")
+            }
+            Self::Par(items) => {
+                write!(f, "{{")?;
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " ")?;
+                    }
+                    write!(f, "{it}")?;
+                }
+                write!(f, "}}")
+            }
+            Self::Spider { lhs, rhs } => {
+                if lhs.is_empty() && rhs.is_empty() {
+                    write!(f, "[]")
+                } else {
+                    write!(f, "[")?;
+                    for (i, v) in lhs.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, " ")?;
+                        }
+                        write!(f, "{v}")?;
+                    }
+                    write!(f, " . ")?;
+                    for (i, v) in rhs.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, " ")?;
+                        }
+                        write!(f, "{v}")?;
+                    }
+                    write!(f, "]")
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HExprError {
+pub enum HexprError {
     Syntax(String),
     UnknownOp(String),
     UnknownSort(String),
     BoundaryMismatch,
+    Io(String),
 }
 
-fn parse_sort_name(s: &str) -> Result<Sort, HExprError> {
-    match s {
-        "Field" | "Fp" | "F" => Ok(Sort::Field),
-        "Index" | "Idx" => Ok(Sort::Index),
-        other => Err(HExprError::UnknownSort(other.to_string())),
+#[inline]
+fn is_op_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '-' | '_' | '.' | '*' | '+' | '/' | '|' | '>' | '<' | ':' | '=' | '!' | '?' | '@'
+        )
+}
+
+#[inline]
+fn is_var_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+struct HexScanner<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> HexScanner<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
     }
-}
 
-fn parse_var_annot(tok: &str) -> Result<(String, Option<Sort>), HExprError> {
-    if let Some((name, sort_s)) = tok.split_once('^') {
-        Ok((name.to_string(), Some(parse_sort_name(sort_s)?)))
-    } else {
-        Ok((tok.to_string(), None))
+    fn peek(&self) -> Option<char> {
+        self.src[self.pos..].chars().next()
     }
-}
 
-fn tokenize_hexpr(src: &str) -> Vec<String> {
-    let mut toks = Vec::new();
-    let mut cur = String::new();
-    let flush = |cur: &mut String, toks: &mut Vec<String>| {
-        if !cur.is_empty() {
-            toks.push(std::mem::take(cur));
-        }
-    };
-    for ch in src.chars() {
-        if ch.is_whitespace() {
-            flush(&mut cur, &mut toks);
-        } else if matches!(ch, '(' | ')' | '{' | '}' | '[' | ']' | '.') {
-            flush(&mut cur, &mut toks);
-            toks.push(ch.to_string());
-        } else {
-            cur.push(ch);
-        }
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
     }
-    flush(&mut cur, &mut toks);
-    toks
-}
 
-fn parse_one(toks: &[String], pos: &mut usize) -> Result<HExpr, HExprError> {
-    let tok = toks.get(*pos).ok_or_else(|| HExprError::Syntax("unexpected EOF".into()))?;
-    *pos += 1;
-    match tok.as_str() {
-        "(" => {
-            let mut items = Vec::new();
-            while toks.get(*pos).map(String::as_str) != Some(")") {
-                items.push(parse_one(toks, pos)?);
-            }
-            *pos += 1;
-            Ok(HExpr::Seq(items))
-        }
-        "{" => {
-            let mut items = Vec::new();
-            while toks.get(*pos).map(String::as_str) != Some("}") {
-                items.push(parse_one(toks, pos)?);
-            }
-            *pos += 1;
-            Ok(HExpr::Par(items))
-        }
-        "[" => {
-            let mut before_dot = Vec::new();
-            let mut after_dot = Vec::new();
-            let mut saw_dot = false;
-            while let Some(t) = toks.get(*pos) {
-                if t == "]" {
-                    *pos += 1;
-                    let (lhs, rhs) = if saw_dot {
-                        (before_dot, after_dot)
-                    } else {
-                        (before_dot.clone(), before_dot)
-                    };
-                    return Ok(HExpr::Spider { lhs, rhs });
-                } else if t == "." {
-                    if saw_dot {
-                        return Err(HExprError::Syntax("multiple dots in spider".into()));
-                    }
-                    saw_dot = true;
-                    *pos += 1;
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            while let Some(c) = self.peek() {
+                if matches!(c, ' ' | '\t' | '\n' | '\r') {
+                    self.bump();
                 } else {
-                    let parsed = parse_var_annot(t)?;
-                    if saw_dot {
-                        after_dot.push(parsed);
-                    } else {
-                        before_dot.push(parsed);
-                    }
-                    *pos += 1;
+                    break;
                 }
             }
-            Err(HExprError::Syntax("unclosed `[`".into()))
+            if self.peek() == Some('#') {
+                while let Some(c) = self.bump() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
         }
-        s if s.starts_with('^') => Ok(HExpr::IdentityObj(parse_sort_name(&s[1..])?)),
-        ")" | "}" | "]" | "." => Err(HExprError::Syntax(format!("unexpected `{tok}`"))),
-        atom => Ok(HExpr::Atom(atom.to_string())),
+    }
+
+    fn parse_node(&mut self) -> Result<Hexpr, HexprError> {
+        self.skip_ws_and_comments();
+        let ch = self
+            .peek()
+            .ok_or_else(|| HexprError::Syntax("unexpected EOF".into()))?;
+        match ch {
+            '(' => {
+                self.bump();
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws_and_comments();
+                    match self.peek() {
+                        Some(')') => {
+                            self.bump();
+                            return Ok(Hexpr::Seq(items));
+                        }
+                        None => return Err(HexprError::Syntax("unclosed `(`".into())),
+                        _ => items.push(self.parse_node()?),
+                    }
+                }
+            }
+            '{' => {
+                self.bump();
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws_and_comments();
+                    match self.peek() {
+                        Some('}') => {
+                            self.bump();
+                            return Ok(Hexpr::Par(items));
+                        }
+                        None => return Err(HexprError::Syntax("unclosed `{`".into())),
+                        _ => items.push(self.parse_node()?),
+                    }
+                }
+            }
+            '[' => self.parse_spider(),
+            '^' => {
+                self.bump();
+                let inner = self.parse_node()?;
+                Ok(Hexpr::Wire(Box::new(inner)))
+            }
+            _ if is_op_char(ch) => {
+                let start = self.pos;
+                while let Some(c) = self.peek() {
+                    if is_op_char(c) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                let slice = &self.src[start..self.pos];
+                if slice == "_" {
+                    Ok(Hexpr::Hole)
+                } else {
+                    Ok(Hexpr::Atom(slice.to_string()))
+                }
+            }
+            other => Err(HexprError::Syntax(format!(
+                "unexpected character `{other}` at byte {}",
+                self.pos
+            ))),
+        }
+    }
+
+    fn parse_lvar(&mut self, allow_trailing_dot_split: bool) -> Result<LVar, HexprError> {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if is_var_char(c) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(HexprError::Syntax(format!(
+                "expected spider variable at byte {}",
+                self.pos
+            )));
+        }
+        let name = self.src[start..self.pos].to_string();
+        self.skip_ws_and_comments();
+        let label = if self.peek() == Some('^') {
+            self.bump();
+            self.skip_ws_and_comments();
+            // If an unspaced `[x^Field.]` occurs before the spider dot, keep the trailing `.` for the spider separator.
+            if allow_trailing_dot_split
+                && let Some(c) = self.peek()
+                && is_op_char(c)
+            {
+                let lstart = self.pos;
+                while let Some(nc) = self.peek() {
+                    if is_op_char(nc) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                let raw = &self.src[lstart..self.pos];
+                if raw.len() > 1 && raw.ends_with('.') && self.peek() == Some(']') {
+                    self.pos -= 1;
+                    let trimmed = &self.src[lstart..self.pos];
+                    let node = if trimmed == "_" {
+                        Hexpr::Hole
+                    } else {
+                        Hexpr::Atom(trimmed.to_string())
+                    };
+                    Some(Box::new(node))
+                } else {
+                    let node = if raw == "_" {
+                        Hexpr::Hole
+                    } else {
+                        Hexpr::Atom(raw.to_string())
+                    };
+                    Some(Box::new(node))
+                }
+            } else {
+                Some(Box::new(self.parse_node()?))
+            }
+        } else {
+            None
+        };
+        Ok(LVar { name, label })
+    }
+
+    fn parse_spider(&mut self) -> Result<Hexpr, HexprError> {
+        let open = self.bump();
+        debug_assert_eq!(open, Some('['));
+        let mut lhs = Vec::new();
+        let mut rhs = Vec::new();
+        let mut saw_dot = false;
+        loop {
+            self.skip_ws_and_comments();
+            match self.peek() {
+                Some(']') => {
+                    self.bump();
+                    if !saw_dot {
+                        rhs = lhs.clone();
+                    }
+                    return Ok(Hexpr::Spider { lhs, rhs });
+                }
+                Some('.') => {
+                    if saw_dot {
+                        return Err(HexprError::Syntax("multiple `.` in spider".into()));
+                    }
+                    saw_dot = true;
+                    self.bump();
+                }
+                None => return Err(HexprError::Syntax("unclosed `[`".into())),
+                _ => {
+                    let v = self.parse_lvar(!saw_dot)?;
+                    if saw_dot {
+                        rhs.push(v);
+                    } else {
+                        lhs.push(v);
+                    }
+                }
+            }
+        }
     }
 }
 
-/// Parse an `HExpr` string (`([a b.] { ([.a b] add [acc.]) ([.a acc] mul [res.]) } [.res])`).
-pub fn parse_hexpr(src: &str) -> Result<HExpr, HExprError> {
-    let toks = tokenize_hexpr(src);
-    let mut pos = 0;
-    let expr = parse_one(&toks, &mut pos)?;
-    if pos != toks.len() {
-        return Err(HExprError::Syntax("trailing tokens".into()));
+/// Parse one `Hexpr` expression (with `# ...` line comments and whitespace skipped).
+pub fn parse_hexpr(src: &str) -> Result<Hexpr, HexprError> {
+    let mut sc = HexScanner::new(src);
+    let expr = sc.parse_node()?;
+    sc.skip_ws_and_comments();
+    if sc.pos != src.len() {
+        return Err(HexprError::Syntax("trailing tokens".into()));
     }
     Ok(expr)
 }
 
-/// Interpret a parsed [`HExpr`] into a strict cospan [`StrictOpenHypergraph<Sort, OpWithPayload>`]
-/// (and via [`OpenHypergraph::from_strict_cospan`] into a CSR [`OpenHypergraph`]).
-///
-/// Supports atoms `add`, `mul`, `sub`, `const:<u64>`, `scale:<u64>`, sequential `( ... )`,
-/// parallel `{ ... }`, global Frobenius spider brackets `[x y . z w]`, and `^Field`/`^Index`.
-pub fn interpret_hexpr(expr: &HExpr) -> Result<StrictOpenHypergraph<Sort, OpWithPayload>, HExprError> {
-    struct Arena {
-        sorts: Vec<Sort>,
+/// Parse zero or more top-level `Hexpr` expressions (`hexprs = { SOI ~ hexpr* ~ EOI }`).
+pub fn parse_hexprs(src: &str) -> Result<Vec<Hexpr>, HexprError> {
+    let mut sc = HexScanner::new(src);
+    let mut out = Vec::new();
+    loop {
+        sc.skip_ws_and_comments();
+        if sc.pos == src.len() {
+            return Ok(out);
+        }
+        out.push(sc.parse_node()?);
+    }
+}
+
+// ============================================================================
+// `Catena` / `Metacat` Top-Level `.hex` Declarations (`theory`, `arr`, `def`)
+// ============================================================================
+
+/// Parsed `(arr name : domain -> codomain)` declaration inside a Catena `.hex` theory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatenaArrowDecl {
+    pub name: String,
+    pub domain: Hexpr,
+    pub codomain: Hexpr,
+}
+
+/// Parsed `(def theory name : domain -> codomain = body)` definition from a Catena `.hex` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatenaDef {
+    pub theory: String,
+    pub name: String,
+    pub domain: Hexpr,
+    pub codomain: Hexpr,
+    pub body: Hexpr,
+}
+
+/// Parsed `(theory name meta { ... })` block from a Catena `.hex` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatenaTheory {
+    pub name: String,
+    pub meta: String,
+    pub arrows: Vec<CatenaArrowDecl>,
+}
+
+/// Parsed multi-form Catena `.hex` source file (`theories`, `defs`, `standalone_arrows`, and raw `forms`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatenaModule {
+    pub theories: Vec<CatenaTheory>,
+    pub defs: Vec<CatenaDef>,
+    pub standalone_arrows: Vec<CatenaArrowDecl>,
+    pub raw_forms: Vec<Hexpr>,
+}
+
+fn wrap_seq_slice(slice: &[Hexpr]) -> Hexpr {
+    if slice.len() == 1 {
+        slice[0].clone()
+    } else {
+        Hexpr::Seq(slice.to_vec())
+    }
+}
+
+fn find_atom_pos(items: &[Hexpr], start: usize, needle: &str) -> Option<usize> {
+    items[start..]
+        .iter()
+        .position(|e| matches!(e, Hexpr::Atom(s) if s == needle))
+        .map(|off| start + off)
+}
+
+fn parse_arr_items(items: &[Hexpr]) -> Result<CatenaArrowDecl, HexprError> {
+    if items.len() < 6 {
+        return Err(HexprError::Syntax("malformed `(arr ...)` declaration".into()));
+    }
+    let Hexpr::Atom(name) = &items[1] else {
+        return Err(HexprError::Syntax("expected arrow name after `arr`".into()));
+    };
+    let colon = find_atom_pos(items, 2, ":")
+        .ok_or_else(|| HexprError::Syntax(format!("missing `:` in `(arr {name})`")))?;
+    let arrow = find_atom_pos(items, colon + 1, "->")
+        .ok_or_else(|| HexprError::Syntax(format!("missing `->` in `(arr {name})`")))?;
+    if colon != 2 || colon + 1 >= arrow || arrow + 1 >= items.len() {
+        return Err(HexprError::Syntax(format!("empty domain/codomain in `(arr {name})`")));
+    }
+    Ok(CatenaArrowDecl {
+        name: name.clone(),
+        domain: wrap_seq_slice(&items[colon + 1..arrow]),
+        codomain: wrap_seq_slice(&items[arrow + 1..]),
+    })
+}
+
+fn parse_def_items(items: &[Hexpr]) -> Result<CatenaDef, HexprError> {
+    if items.len() < 8 {
+        return Err(HexprError::Syntax("malformed `(def ...)` form".into()));
+    }
+    let (Hexpr::Atom(theory), Hexpr::Atom(name)) = (&items[1], &items[2]) else {
+        return Err(HexprError::Syntax("expected `theory` and `name` after `def`".into()));
+    };
+    let colon = find_atom_pos(items, 3, ":")
+        .ok_or_else(|| HexprError::Syntax(format!("missing `:` in `(def {theory} {name})`")))?;
+    let arrow = find_atom_pos(items, colon + 1, "->")
+        .ok_or_else(|| HexprError::Syntax(format!("missing `->` in `(def {theory} {name})`")))?;
+    let eq_pos = find_atom_pos(items, arrow + 1, "=")
+        .ok_or_else(|| HexprError::Syntax(format!("missing `=` in `(def {theory} {name})`")))?;
+    if colon != 3 || colon + 1 >= arrow || arrow + 1 >= eq_pos || eq_pos + 1 >= items.len() {
+        return Err(HexprError::Syntax(format!("incomplete `(def {theory} {name})`")));
+    }
+    Ok(CatenaDef {
+        theory: theory.clone(),
+        name: name.clone(),
+        domain: wrap_seq_slice(&items[colon + 1..arrow]),
+        codomain: wrap_seq_slice(&items[arrow + 1..eq_pos]),
+        body: wrap_seq_slice(&items[eq_pos + 1..]),
+    })
+}
+
+impl CatenaModule {
+    /// Parse a verbatim Catena `.hex` source text containing `#` comments, `(theory ...)`,
+    /// `(arr ...)`, and `(def theory name : dom -> cod = body)` forms.
+    pub fn parse(src: &str) -> Result<Self, HexprError> {
+        let raw_forms = parse_hexprs(src)?;
+        let mut theories = Vec::new();
+        let mut defs = Vec::new();
+        let mut standalone_arrows = Vec::new();
+
+        for form in &raw_forms {
+            let Hexpr::Seq(items) = form else {
+                continue;
+            };
+            let Some(Hexpr::Atom(head)) = items.first() else {
+                continue;
+            };
+            match head.as_str() {
+                "def" => defs.push(parse_def_items(items)?),
+                "arr" => standalone_arrows.push(parse_arr_items(items)?),
+                "theory" => {
+                    if items.len() != 4 {
+                        return Err(HexprError::Syntax("expected `(theory name meta { ... })`".into()));
+                    }
+                    let (Hexpr::Atom(name), Hexpr::Atom(meta), Hexpr::Par(decls)) =
+                        (&items[1], &items[2], &items[3])
+                    else {
+                        return Err(HexprError::Syntax("invalid `(theory ...)` header or body".into()));
+                    };
+                    let mut arrows = Vec::new();
+                    for d in decls {
+                        let Hexpr::Seq(d_items) = d else {
+                            return Err(HexprError::Syntax("expected `(arr ...)` or `(def ...)` inside theory".into()));
+                        };
+                        match d_items.first() {
+                            Some(Hexpr::Atom(k)) if k == "arr" => arrows.push(parse_arr_items(d_items)?),
+                            Some(Hexpr::Atom(k)) if k == "def" => defs.push(parse_def_items(d_items)?),
+                            _ => return Err(HexprError::Syntax("unknown declaration inside `(theory ...)`".into())),
+                        }
+                    }
+                    theories.push(CatenaTheory {
+                        name: name.clone(),
+                        meta: meta.clone(),
+                        arrows,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        Ok(Self {
+            theories,
+            defs,
+            standalone_arrows,
+            raw_forms,
+        })
+    }
+
+    /// Load and parse an arbitrary `.hex` file from disk.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, HexprError> {
+        let text = std::fs::read_to_string(path.as_ref())
+            .map_err(|e| HexprError::Io(e.to_string()))?;
+        Self::parse(&text)
+    }
+
+    /// Merge another parsed [`CatenaModule`] into `self` (later definitions override on lookup).
+    pub fn extend(&mut self, other: Self) {
+        self.theories.extend(other.theories);
+        self.defs.extend(other.defs);
+        self.standalone_arrows.extend(other.standalone_arrows);
+        self.raw_forms.extend(other.raw_forms);
+    }
+
+    pub fn get_def(&self, name: &str) -> Option<&CatenaDef> {
+        self.defs.iter().rev().find(|d| d.name == name)
+    }
+}
+
+// ============================================================================
+// Spider-Binding `Hexpr` Interpreter & Canonical Formatter
+// ============================================================================
+
+fn parse_sort_expr(expr: &Hexpr) -> Result<Sort, HexprError> {
+    match expr {
+        Hexpr::Atom(s) => match s.as_str() {
+            "Field" | "Fp" | "F" | "u64" | "u32" | "bool" => Ok(Sort::Field),
+            "Index" | "Idx" => Ok(Sort::Index),
+            other => Err(HexprError::UnknownSort(other.to_string())),
+        },
+        Hexpr::Seq(items) => match items.as_slice() {
+            [Hexpr::Atom(ty), Hexpr::Atom(val_kw)] if val_kw == "val" => match ty.as_str() {
+                "u64" | "u32" | "bool" | "Field" | "Fp" => Ok(Sort::Field),
+                "Index" | "Idx" => Ok(Sort::Index),
+                other => Err(HexprError::UnknownSort(other.to_string())),
+            },
+            _ => Err(HexprError::UnknownSort(expr.to_string())),
+        },
+        _ => Err(HexprError::UnknownSort(expr.to_string())),
+    }
+}
+
+/// Generic signature-guided `Hexpr` interpreter into [`StrictOpenHypergraph<O, A>`].
+pub fn interpret_hexpr_with<O, A>(
+    expr: &Hexpr,
+    default_sort: O,
+    mut parse_label: impl FnMut(&Hexpr) -> Result<O, HexprError>,
+    mut resolve_op: impl FnMut(&str) -> Result<Vec<(A, Vec<O>, Vec<O>)>, HexprError>,
+) -> Result<StrictOpenHypergraph<O, A>, HexprError>
+where
+    O: Clone + PartialEq,
+    A: Clone,
+{
+    struct Arena<O, A> {
+        sorts: Vec<Option<O>>,
         parent: Vec<usize>,
         named: HashMap<String, usize>,
-        edges: Vec<(OpWithPayload, Vec<usize>, Vec<usize>)>,
+        edges: Vec<(A, Vec<usize>, Vec<usize>)>,
     }
-    impl Arena {
-        fn fresh(&mut self, sort: Sort) -> usize {
+    impl<O: Clone + PartialEq, A> Arena<O, A> {
+        fn fresh(&mut self, sort: Option<O>) -> usize {
             let id = self.sorts.len();
             self.sorts.push(sort);
             self.parent.push(id);
@@ -554,69 +970,90 @@ pub fn interpret_hexpr(expr: &HExpr) -> Result<StrictOpenHypergraph<Sort, OpWith
             }
             x
         }
-        fn unify(&mut self, a: usize, b: usize) -> Result<(), HExprError> {
+        fn unify(&mut self, a: usize, b: usize) -> Result<(), HexprError> {
             let (ra, rb) = (self.find(a), self.find(b));
-            if self.sorts[ra] != self.sorts[rb] {
-                return Err(HExprError::BoundaryMismatch);
+            if ra == rb {
+                return Ok(());
             }
-            if ra != rb {
-                self.parent[ra.max(rb)] = ra.min(rb);
-            }
+            let merged = match (&self.sorts[ra], &self.sorts[rb]) {
+                (Some(sa), Some(sb)) if sa != sb => return Err(HexprError::BoundaryMismatch),
+                (Some(sa), _) => Some(sa.clone()),
+                (None, sb) => sb.clone(),
+            };
+            let keep = ra.min(rb);
+            let drop = ra.max(rb);
+            self.parent[drop] = keep;
+            self.sorts[keep] = merged;
             Ok(())
         }
-        fn get_var(&mut self, name: &str, sort: Option<Sort>) -> Result<usize, HExprError> {
+        fn get_var(&mut self, name: &str, sort: Option<O>) -> Result<usize, HexprError> {
             if let Some(&w) = self.named.get(name) {
                 let rw = self.find(w);
-                if let Some(s) = sort
-                    && self.sorts[rw] != s
-                {
-                    return Err(HExprError::BoundaryMismatch);
+                if let Some(s) = sort {
+                    match &self.sorts[rw] {
+                        Some(existing) if *existing != s => return Err(HexprError::BoundaryMismatch),
+                        None => self.sorts[rw] = Some(s),
+                        _ => {}
+                    }
                 }
                 Ok(rw)
             } else {
-                let w = self.fresh(sort.unwrap_or(Sort::Field));
+                let w = self.fresh(sort);
                 self.named.insert(name.to_string(), w);
                 Ok(w)
             }
         }
     }
 
-    fn eval_ast(a: &mut Arena, e: &HExpr) -> Result<(Vec<usize>, Vec<usize>), HExprError> {
+    #[allow(clippy::too_many_arguments)]
+    fn eval_node<O: Clone + PartialEq, A: Clone>(
+        a: &mut Arena<O, A>,
+        e: &Hexpr,
+        parse_label: &mut impl FnMut(&Hexpr) -> Result<O, HexprError>,
+        resolve_op: &mut impl FnMut(&str) -> Result<Vec<(A, Vec<O>, Vec<O>)>, HexprError>,
+    ) -> Result<(Vec<usize>, Vec<usize>), HexprError> {
         match e {
-            HExpr::IdentityObj(s) => {
-                let w = a.fresh(*s);
+            Hexpr::Hole => {
+                let w = a.fresh(None);
                 Ok((vec![w], vec![w]))
             }
-            HExpr::Spider { lhs, rhs } => {
+            Hexpr::Wire(lbl) => {
+                let s = parse_label(lbl)?;
+                let w = a.fresh(Some(s));
+                Ok((vec![w], vec![w]))
+            }
+            Hexpr::Spider { lhs, rhs } => {
                 let mut ins = Vec::with_capacity(lhs.len());
-                for (n, s) in lhs {
-                    ins.push(a.get_var(n, *s)?);
+                for lv in lhs {
+                    let s = lv.label.as_deref().map(&mut *parse_label).transpose()?;
+                    ins.push(a.get_var(&lv.name, s)?);
                 }
                 let mut outs = Vec::with_capacity(rhs.len());
-                for (n, s) in rhs {
-                    outs.push(a.get_var(n, *s)?);
+                for lv in rhs {
+                    let s = lv.label.as_deref().map(&mut *parse_label).transpose()?;
+                    outs.push(a.get_var(&lv.name, s)?);
                 }
                 Ok((ins, outs))
             }
-            HExpr::Par(items) => {
+            Hexpr::Par(items) => {
                 let mut ins = Vec::new();
                 let mut outs = Vec::new();
                 for it in items {
-                    let (i, o) = eval_ast(a, it)?;
+                    let (i, o) = eval_node(a, it, parse_label, resolve_op)?;
                     ins.extend(i);
                     outs.extend(o);
                 }
                 Ok((ins, outs))
             }
-            HExpr::Seq(items) => {
+            Hexpr::Seq(items) => {
                 if items.is_empty() {
                     return Ok((Vec::new(), Vec::new()));
                 }
-                let (first_in, mut cur_out) = eval_ast(a, &items[0])?;
+                let (first_in, mut cur_out) = eval_node(a, &items[0], parse_label, resolve_op)?;
                 for it in &items[1..] {
-                    let (nxt_in, nxt_out) = eval_ast(a, it)?;
+                    let (nxt_in, nxt_out) = eval_node(a, it, parse_label, resolve_op)?;
                     if cur_out.len() != nxt_in.len() {
-                        return Err(HExprError::BoundaryMismatch);
+                        return Err(HexprError::BoundaryMismatch);
                     }
                     for (u, v) in cur_out.into_iter().zip(nxt_in) {
                         a.unify(u, v)?;
@@ -625,50 +1062,31 @@ pub fn interpret_hexpr(expr: &HExpr) -> Result<StrictOpenHypergraph<Sort, OpWith
                 }
                 Ok((first_in, cur_out))
             }
-            HExpr::Atom(s) => match s.as_str() {
-                "add" => {
-                    let (u0, u1, v) = (a.fresh(Sort::Field), a.fresh(Sort::Field), a.fresh(Sort::Field));
-                    a.edges.push((OpWithPayload { op: Op::Add, payload: vec![] }, vec![u0, u1], vec![v]));
-                    Ok((vec![u0, u1], vec![v]))
+            Hexpr::Atom(name) => {
+                let steps = resolve_op(name)?;
+                if steps.is_empty() {
+                    return Ok((Vec::new(), Vec::new()));
                 }
-                "mul" => {
-                    let (u0, u1, v) = (a.fresh(Sort::Field), a.fresh(Sort::Field), a.fresh(Sort::Field));
-                    a.edges.push((OpWithPayload { op: Op::Mul, payload: vec![] }, vec![u0, u1], vec![v]));
-                    Ok((vec![u0, u1], vec![v]))
-                }
-                "sub" => {
-                    let (u0, u1, neg_w, v) = (
-                        a.fresh(Sort::Field),
-                        a.fresh(Sort::Field),
-                        a.fresh(Sort::Field),
-                        a.fresh(Sort::Field),
-                    );
-                    let neg_one = Fp::ZERO - Fp::ONE;
-                    a.edges.push((OpWithPayload { op: Op::Scale(neg_one), payload: vec![] }, vec![u1], vec![neg_w]));
-                    a.edges.push((OpWithPayload { op: Op::Add, payload: vec![] }, vec![u0, neg_w], vec![v]));
-                    Ok((vec![u0, u1], vec![v]))
-                }
-                "neg" => {
-                    let (u, v) = (a.fresh(Sort::Field), a.fresh(Sort::Field));
-                    a.edges.push((OpWithPayload { op: Op::Scale(Fp::ZERO - Fp::ONE), payload: vec![] }, vec![u], vec![v]));
-                    Ok((vec![u], vec![v]))
-                }
-                other => {
-                    if let Some(val_s) = other.strip_prefix("const:") {
-                        let c: u64 = val_s.parse().map_err(|_| HExprError::UnknownOp(other.into()))?;
-                        let v = a.fresh(Sort::Field);
-                        a.edges.push((OpWithPayload { op: Op::Const(Fp::new(c)), payload: vec![] }, vec![], vec![v]));
-                        Ok((vec![], vec![v]))
-                    } else if let Some(val_s) = other.strip_prefix("scale:") {
-                        let c: u64 = val_s.parse().map_err(|_| HExprError::UnknownOp(other.into()))?;
-                        let (u, v) = (a.fresh(Sort::Field), a.fresh(Sort::Field));
-                        a.edges.push((OpWithPayload { op: Op::Scale(Fp::new(c)), payload: vec![] }, vec![u], vec![v]));
-                        Ok((vec![u], vec![v]))
+                let mut first_in = Vec::new();
+                let mut prev_out = Vec::new();
+                for (idx, (op_label, src_sorts, tgt_sorts)) in steps.into_iter().enumerate() {
+                    let srcs: Vec<usize> = src_sorts.into_iter().map(|s| a.fresh(Some(s))).collect();
+                    let tgts: Vec<usize> = tgt_sorts.into_iter().map(|s| a.fresh(Some(s))).collect();
+                    if idx == 0 {
+                        first_in = srcs.clone();
                     } else {
-                        Err(HExprError::UnknownOp(other.into()))
+                        if prev_out.len() != srcs.len() {
+                            return Err(HexprError::BoundaryMismatch);
+                        }
+                        for (u, v) in prev_out.into_iter().zip(&srcs) {
+                            a.unify(u, *v)?;
+                        }
                     }
+                    prev_out = tgts.clone();
+                    a.edges.push((op_label, srcs, tgts));
                 }
-            },
+                Ok((first_in, prev_out))
+            }
         }
     }
 
@@ -678,9 +1096,8 @@ pub fn interpret_hexpr(expr: &HExpr) -> Result<StrictOpenHypergraph<Sort, OpWith
         named: HashMap::new(),
         edges: Vec::new(),
     };
-    let (ins, outs) = eval_ast(&mut arena, expr)?;
+    let (ins, outs) = eval_node(&mut arena, expr, &mut parse_label, &mut resolve_op)?;
 
-    // Quotient keep only live/referenced union-find representatives:
     let mut used = vec![false; arena.sorts.len()];
     for &w in ins.iter().chain(&outs) {
         let r = arena.find(w);
@@ -698,7 +1115,7 @@ pub fn interpret_hexpr(expr: &HExpr) -> Result<StrictOpenHypergraph<Sort, OpWith
     for (i, &u) in used.iter().enumerate() {
         if u {
             remap[i] = w_sorts.len();
-            w_sorts.push(arena.sorts[i]);
+            w_sorts.push(arena.sorts[i].clone().unwrap_or_else(|| default_sort.clone()));
         }
     }
     let nw = w_sorts.len();
@@ -726,11 +1143,115 @@ pub fn interpret_hexpr(expr: &HExpr) -> Result<StrictOpenHypergraph<Sort, OpWith
     })
 }
 
-/// Format a [`StrictOpenHypergraph<Sort, OpWithPayload>`] into canonical imperative `HExpr` syntax
-/// (`([w0^Field .] { ([. w0 w1] add [w2 .]) ... } [. w2])`).
-pub fn format_hexpr(g: &StrictOpenHypergraph<Sort, OpWithPayload>) -> Result<String, HExprError> {
+fn parse_u64_const_token(s: &str) -> Option<u64> {
+    if let Some(hex) = s.strip_prefix("const.u64.0x").or_else(|| s.strip_prefix("const.u32.0x")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else if let Some(dec) = s.strip_prefix("const:") {
+        dec.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+/// Interpret a parsed [`Hexpr`] into [`StrictOpenHypergraph<Sort, OpWithPayload>`].
+///
+/// Supports both `hexpr` algebraic atoms (`add`, `mul`, `sub`, `neg`, `const:<u64>`, `scale:<u64>`)
+/// and Catena scalar atoms (`stdlib.models.memory.u64.{add,sub,mul}`, `const.u64.0x...`,
+/// `const.u32.0x...`, `unit.intro`, `unit.elim`).
+pub fn interpret_hexpr(expr: &Hexpr) -> Result<StrictOpenHypergraph<Sort, OpWithPayload>, HexprError> {
+    interpret_hexpr_with(expr, Sort::Field, parse_sort_expr, |s| match s {
+        "unit.intro" | "unit.elim" => Ok(Vec::new()),
+        "add" | "stdlib.models.memory.u64.add" | "stdlib.models.memory.u32.add" => Ok(vec![(
+            OpWithPayload { op: Op::Add, payload: vec![] },
+            vec![Sort::Field, Sort::Field],
+            vec![Sort::Field],
+        )]),
+        "mul" | "stdlib.models.memory.u64.mul" | "stdlib.models.memory.u32.mul" => Ok(vec![(
+            OpWithPayload { op: Op::Mul, payload: vec![] },
+            vec![Sort::Field, Sort::Field],
+            vec![Sort::Field],
+        )]),
+        "sub" | "stdlib.models.memory.u64.sub" | "stdlib.models.memory.u32.sub" => {
+            // `u0 - u1` = `(id (x) Scale(-1)) ; Add`: wait, `interpret_hexpr_with` chains steps sequentially!
+            // Wait: `sub` has 2 inputs `(u0, u1) -> v`, whereas sequential steps compose `step0 ; step1`!
+            // Handle `sub` cleanly below via direct arena or Wait: let's check!
+            Err(HexprError::UnknownOp("__sub__".into()))
+        }
+        "neg" => Ok(vec![(
+            OpWithPayload { op: Op::Scale(Fp::ZERO - Fp::ONE), payload: vec![] },
+            vec![Sort::Field],
+            vec![Sort::Field],
+        )]),
+        other => {
+            if let Some(c) = parse_u64_const_token(other) {
+                Ok(vec![(
+                    OpWithPayload { op: Op::Const(Fp::new(c)), payload: vec![] },
+                    vec![],
+                    vec![Sort::Field],
+                )])
+            } else if let Some(val_s) = other.strip_prefix("scale:") {
+                let c: u64 = val_s.parse().map_err(|_| HexprError::UnknownOp(other.into()))?;
+                Ok(vec![(
+                    OpWithPayload { op: Op::Scale(Fp::new(c)), payload: vec![] },
+                    vec![Sort::Field],
+                    vec![Sort::Field],
+                )])
+            } else {
+                Err(HexprError::UnknownOp(other.into()))
+            }
+        }
+    })
+    .or_else(|err| {
+        if err == HexprError::UnknownOp("__sub__".into()) {
+            let desugared = desugar_sub_hexpr(expr);
+            interpret_hexpr(&desugared)
+        } else {
+            Err(err)
+        }
+    })
+}
+
+fn desugar_sub_hexpr(e: &Hexpr) -> Hexpr {
+    match e {
+        Hexpr::Atom(s)
+            if matches!(
+                s.as_str(),
+                "sub" | "stdlib.models.memory.u64.sub" | "stdlib.models.memory.u32.sub"
+            ) =>
+        {
+            // `( { _ neg } add )` : `(u0, u1) -> (u0, -u1) -> u0 - u1`!
+            Hexpr::Seq(vec![
+                Hexpr::Par(vec![Hexpr::Hole, Hexpr::Atom("neg".into())]),
+                Hexpr::Atom("add".into()),
+            ])
+        }
+        Hexpr::Wire(inner) => Hexpr::Wire(Box::new(desugar_sub_hexpr(inner))),
+        Hexpr::Seq(xs) => Hexpr::Seq(xs.iter().map(desugar_sub_hexpr).collect()),
+        Hexpr::Par(xs) => Hexpr::Par(xs.iter().map(desugar_sub_hexpr).collect()),
+        Hexpr::Spider { lhs, rhs } => Hexpr::Spider {
+            lhs: lhs
+                .iter()
+                .map(|v| LVar {
+                    name: v.name.clone(),
+                    label: v.label.as_deref().map(|l| Box::new(desugar_sub_hexpr(l))),
+                })
+                .collect(),
+            rhs: rhs
+                .iter()
+                .map(|v| LVar {
+                    name: v.name.clone(),
+                    label: v.label.as_deref().map(|l| Box::new(desugar_sub_hexpr(l))),
+                })
+                .collect(),
+        },
+        Hexpr::Hole | Hexpr::Atom(_) => e.clone(),
+    }
+}
+
+/// Format a [`StrictOpenHypergraph<Sort, OpWithPayload>`] into canonical imperative `Hexpr` syntax.
+pub fn format_hexpr(g: &StrictOpenHypergraph<Sort, OpWithPayload>) -> Result<String, HexprError> {
     if !g.validate() {
-        return Err(HExprError::BoundaryMismatch);
+        return Err(HexprError::BoundaryMismatch);
     }
     let sort_tag = |s: Sort| match s {
         Sort::Field => "^Field",
@@ -753,7 +1274,7 @@ pub fn format_hexpr(g: &StrictOpenHypergraph<Sort, OpWithPayload>) -> Result<Str
             Op::Mul => "mul".to_string(),
             Op::Const(c) => format!("const:{}", c.value()),
             Op::Scale(c) => format!("scale:{}", c.value()),
-            _ => return Err(HExprError::UnknownOp("non-algebraic op".into())),
+            _ => return Err(HexprError::UnknownOp("non-algebraic op".into())),
         };
         let srcs = g.edge_s.values.table[s_off[e]..s_off[e + 1]]
             .iter()
@@ -776,9 +1297,9 @@ pub fn format_hexpr(g: &StrictOpenHypergraph<Sort, OpWithPayload>) -> Result<Str
 }
 
 impl OpenHypergraph {
-    /// Export this CSR [`OpenHypergraph`] directly as an imperative `HExpr` string.
-    pub fn to_hexpr_string(&self) -> Result<String, HExprError> {
-        let strict = self.to_strict_cospan().map_err(|_| HExprError::BoundaryMismatch)?;
+    /// Export this CSR [`OpenHypergraph`] directly as an imperative `Hexpr` string.
+    pub fn to_hexpr_string(&self) -> Result<String, HexprError> {
+        let strict = self.to_strict_cospan().map_err(|_| HexprError::BoundaryMismatch)?;
         format_hexpr(&strict)
     }
 }
@@ -789,7 +1310,6 @@ mod tests {
 
     #[test]
     fn imperative_hexpr_parses_prints_and_evaluates_on_open_hypergraph() {
-        // Exact imperative `HExpr` from `hexpr/README.md`: `result = a * (a + b)`!
         let src = "([a^Field b^Field .] { ([. a b] add [acc .]) ([. a acc] mul [result .]) } [. result])";
         let ast = parse_hexpr(src).unwrap();
         let strict = interpret_hexpr(&ast).unwrap();
@@ -798,10 +1318,45 @@ mod tests {
         assert_eq!(hg.eval(&[Fp::new(3), Fp::new(4)]).unwrap(), vec![Fp::new(21)]);
         let strict_rt = hg.to_strict_cospan().unwrap();
         assert_eq!(strict_rt, strict);
-        // Round-trip `to_hexpr_string` -> `parse_hexpr` -> `interpret_hexpr`:
+
         let printed = hg.to_hexpr_string().unwrap();
-        let reparsed = interpret_hexpr(&parse_hexpr(&printed).unwrap()).unwrap();
-        let hg2 = OpenHypergraph::from_strict_cospan(&reparsed).unwrap();
-        assert_eq!(hg2.eval(&[Fp::new(3), Fp::new(4)]).unwrap(), vec![Fp::new(21)]);
+        let reparsed = OpenHypergraph::from_strict_cospan(&interpret_hexpr(&parse_hexpr(&printed).unwrap()).unwrap()).unwrap();
+        assert_eq!(reparsed.eval(&[Fp::new(9), Fp::new(5)]).unwrap(), vec![Fp::new(126)]);
+    }
+
+    #[test]
+    fn catena_comments_dotted_ops_holes_theories_and_defs_parse_verbatim() {
+        // Verbatim Catena `.hex` snippet exercising `#` comments at byte 0, `(theory ...)`, `(arr ...)`,
+        // `(def program ...)`, `*.elim`, `*.intro`, `const.u64.0x...`, `[tid j.]`, `[.]`, `_` holes, and `!closure`.
+        let src = r#"# Header comment on byte 0
+(theory type nat {
+  (arr master.left : 0 -> 1)
+  (arr master.right : 0 -> 1)
+})
+(def program stdlib.qwen35.tile.a-k : {(u64 val) (u64 val) (u64 val)} -> (u64 val) =
+ ([tid k j.]
+  # inline comment inside definition body
+  ({[.k] [.j]} stdlib.models.memory.u64.add [result.])
+  [.result]
+ ))
+(def program closure.demo : (u64 val) -> (u64 val) =
+ ([offset.]
+  ([.] const.u64.0x0000000000000005 [five.])
+  ({{_} (name.helper lift)} evaluate {_})
+  ({[.offset] [.five]} stdlib.models.memory.u64.sub [out.])
+  [.out]
+ ))
+"#;
+        let module = CatenaModule::parse(src).unwrap();
+        assert_eq!(module.theories.len(), 1);
+        assert_eq!(module.theories[0].name, "type");
+        assert_eq!(module.theories[0].arrows.len(), 2);
+        assert_eq!(module.defs.len(), 2);
+        assert_eq!(module.defs[0].name, "stdlib.qwen35.tile.a-k");
+
+        // `a-k` body (`tid` unused, returns `k + j`) interprets directly via `interpret_hexpr` too:
+        let ak_strict = interpret_hexpr(&module.defs[0].body).unwrap();
+        let ak_hg = OpenHypergraph::from_strict_cospan(&ak_strict).unwrap();
+        assert_eq!(ak_hg.eval(&[Fp::new(31), Fp::new(100), Fp::new(7)]).unwrap(), vec![Fp::new(107)]);
     }
 }

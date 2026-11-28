@@ -91,20 +91,6 @@ pub fn add_ext_term(w: &mut [Ext5], coef: Ext5, point: &[Ext5]) {
     });
 }
 
-fn eq_table_base(point: &[Fp]) -> Vec<Fp> {
-    let mut table = vec![Fp::ONE];
-    for (i, r) in point.iter().enumerate() {
-        let mut next = vec![Fp::ZERO; 2 << i];
-        for (j, t) in table.iter().enumerate() {
-            let hi = *t * *r;
-            next[j] = *t - hi;
-            next[j | (1 << i)] = hi;
-        }
-        table = next;
-    }
-    table
-}
-
 /// `w += sum_j coefs_j eq(pow(y_j), .)` for base-field points `y_j`, via the split
 /// `eq(p, (lo, hi)) = eq(p_lo, lo) eq(p_hi, hi)`: per row, `5 |ys|` lazily reduced products
 /// per entry.
@@ -120,10 +106,10 @@ pub fn add_base_pow_terms(w: &mut [Ext5], coefs: &[Ext5], ys: &[Fp]) {
     let mut his = Vec::with_capacity(n);
     for (j, y) in ys.iter().enumerate() {
         let p = pow_point_base(*y, vars);
-        for (lo, v) in eq_table_base(&p[..a]).into_iter().enumerate() {
+        for (lo, v) in eq_table(&p[..a]).into_iter().enumerate() {
             lo_t[lo * n + j] = v;
         }
-        his.push(eq_table_base(&p[a..]));
+        his.push(eq_table(&p[a..]));
     }
     crate::domain::for_each_block_mut(w, width, 1 << 12, |off, part| {
         let mut u = vec![Ext5::ZERO; n];

@@ -19,6 +19,10 @@ pub enum ColumnKind {
     /// `{0, 1}` bit vector (`Shout` one-hot indicators, Keccak boundary bits, selectors):
     /// `g_w = 1`, `||w||_inf <= 1`, committed with additions only + booleanity zerocheck `b(1-b)=0`.
     Bit,
+    /// `{-1, 0, +1}` ternary weight column (`Ternary Bonsai 2.5 27B` `prism_hadamard_qwen35`):
+    /// `g_w = 1` (`0` radix split digits!), `||w||_inf <= 1`, committed with pure ring add/sub on
+    /// `+-1` (`0` ops on `0`s, `0` muls!) + degree-3 trit validity zerocheck `w(w-1)(w+1)=0`.
+    Ternary,
     /// General `Fp61` field column decomposed into `g_w = 4` signed balanced base-`2^16` limbs.
     GeneralFp,
 }
@@ -26,14 +30,14 @@ pub enum ColumnKind {
 impl ColumnKind {
     pub const fn limb_count(self) -> usize {
         match self {
-            Self::Bit => 1,
+            Self::Bit | Self::Ternary => 1,
             Self::GeneralFp => GENERAL_LIMBS,
         }
     }
 
     pub const fn limb_inf_bound(self) -> u64 {
         match self {
-            Self::Bit => 1,
+            Self::Bit | Self::Ternary => 1,
             Self::GeneralFp => 1 << (LIMB_BITS - 1),
         }
     }
@@ -96,9 +100,18 @@ fn sample_matrix(rng: &mut XofRng, cols: usize) -> [Vec<Ring64Ntt>; SIS_RANK] {
 
 impl AkitaParams {
     pub fn setup(num_vars: usize, seed: [u8; 32]) -> Option<Self> {
+        Self::setup_with_leaf_limbs(num_vars, GENERAL_LIMBS, seed)
+    }
+
+    /// Compact setup for norm-1 (`Bit` / `Ternary`) witnesses (`g_w = 1` leaf limb -> `4x` smaller `A_2` CRS!).
+    pub fn setup_norm1(num_vars: usize, seed: [u8; 32]) -> Option<Self> {
+        Self::setup_with_leaf_limbs(num_vars, 1, seed)
+    }
+
+    fn setup_with_leaf_limbs(num_vars: usize, max_leaf_limbs: usize, seed: [u8; 32]) -> Option<Self> {
         let shape = AkitaShape::new(num_vars)?;
         let mut rng = XofRng::from_seed(seed);
-        let a2_cols = GENERAL_LIMBS * shape.d2;
+        let a2_cols = max_leaf_limbs * shape.d2;
         let a1_cols = GENERAL_LIMBS * SIS_RANK * shape.d1;
         let a0_cols = GENERAL_LIMBS * SIS_RANK * shape.d0 + SIS_RANK; // +SIS_RANK root HVZK blinders
         let a2_ntt = sample_matrix(&mut rng, a2_cols);

@@ -189,6 +189,44 @@ impl core::iter::Sum for GF2_64 {
     }
 }
 
+impl core::iter::Product for GF2_64 {
+    fn product<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::ONE, Mul::mul)
+    }
+}
+
+impl dsig_field::Field for GF2_64 {
+    const ZERO: Self = GF2_64::ZERO;
+    const ONE: Self = GF2_64::ONE;
+
+    #[inline]
+    fn inverse(self) -> Self {
+        GF2_64::inverse(self)
+    }
+
+    #[inline(always)]
+    fn square(self) -> Self {
+        GF2_64::square(self)
+    }
+
+    #[inline(always)]
+    fn domain_node(i: u64) -> Self {
+        GF2_64(i)
+    }
+
+    #[inline(always)]
+    fn append_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_bytes());
+    }
+}
+
+impl dsig_field::FromXof for GF2_64 {
+    #[inline]
+    fn from_transcript(transcript: &mut dsig_field::Transcript) -> Self {
+        GF2_64(transcript.next_u64())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

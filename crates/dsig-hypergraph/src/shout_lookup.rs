@@ -426,6 +426,170 @@ pub fn verify_reads(p: &ShoutParams, table: &[Fp], values: &[Fp], proof: &ShoutP
     verify(&params, &proof.commitment, &claims, &proof.whir, t).map_err(ShoutError::Whir)
 }
 
+/// Commit to the one-hot indicator columns of `addresses` before the external seam challenge is drawn.
+pub fn commit_indicators(
+    p: &ShoutParams,
+    addresses: &[u32],
+    rng: &mut XofRng,
+) -> Result<(Commitment, dsig_whir::ProverState, Vec<Column>), ShoutError> {
+    p.check()?;
+    let (b, n, k) = (1usize << p.log_b, 1usize << p.log_n, 1usize << p.log_k());
+    if addresses.len() != n || addresses.iter().any(|&a| (a as usize) >= k) {
+        return Err(ShoutError::Shape);
+    }
+    let columns = p.indicators(addresses);
+    let cells = b * n;
+    let params = p.whir()?;
+    let mut stacked = vec![Fp::ZERO; p.committed_cells()];
+    for (i, col) in columns.iter().enumerate() {
+        for &(cell, v) in col {
+            stacked[i * cells + cell as usize] = v;
+        }
+    }
+    let (commitment, state) = commit(&params, &stacked, rng);
+    Ok((commitment, state, columns))
+}
+
+/// Prove the joint Shout read relation `<eq(r_query, .), T_beta[a]> = claim_beta` for
+/// `T_beta(k) = table[k] + beta_addr * Fp(k)` without revealing individual read values or addresses.
+pub fn prove_joint_eval(
+    p: &ShoutParams,
+    table: &[Fp],
+    commitment: Commitment,
+    state: dsig_whir::ProverState,
+    columns: &[Column],
+    r_query: &[Ext5],
+    beta_addr: Ext5,
+    t: &mut Transcript,
+) -> Result<ShoutProof, ShoutError> {
+    p.check()?;
+    let (b, n, k) = (1usize << p.log_b, 1usize << p.log_n, 1usize << p.log_k());
+    if table.len() != k || columns.len() != p.d || r_query.len() != p.log_n {
+        return Err(ShoutError::Shape);
+    }
+    let params = p.whir()?;
+    let eq_r = eq_table(r_query);
+    let by_cycle: Vec<Vec<usize>> = columns.iter().map(|c| cycle_offsets(c, p.log_b, n)).collect();
+    let mut f_table = vec![Ext5::ZERO; k];
+    let mut idx = vec![0usize; p.d];
+    for j in 0..n {
+        let lists: Vec<&[(u32, Fp)]> = (0..p.d).map(|i| &columns[i][by_cycle[i][j]..by_cycle[i][j + 1]]).collect();
+        if lists.iter().any(|l| l.is_empty()) {
+            continue;
+        }
+        idx.iter_mut().for_each(|x| *x = 0);
+        loop {
+            let mut addr = 0usize;
+            let mut v = Fp::ONE;
+            for i in 0..p.d {
+                let (cell, x) = lists[i][idx[i]];
+                addr |= ((cell as usize) & (b - 1)) << (i * p.log_b);
+                v *= x;
+            }
+            f_table[addr] += eq_r[j].mul_base(v);
+            let mut i = 0;
+            while i < p.d {
+                idx[i] += 1;
+                if idx[i] < lists[i].len() {
+                    break;
+                }
+                idx[i] = 0;
+                i += 1;
+            }
+            if i == p.d {
+                break;
+            }
+        }
+    }
+    let t_ext: Vec<Ext5> = table
+        .iter()
+        .enumerate()
+        .map(|(addr, &tv)| Ext5::from_base(tv) + beta_addr.mul_base(Fp::new(addr as u64)))
+        .collect();
+    let (address_rounds, rho, finals) = prove_product(t, vec![f_table, t_ext]);
+    let f = finals[0];
+    t.absorb_ext(b"shout/f", &[f]);
+
+    let mut factors = vec![eq_r];
+    for (i, col) in columns.iter().enumerate() {
+        let eq_i = eq_table(&rho[i * p.log_b..(i + 1) * p.log_b]);
+        let mut g = vec![Ext5::ZERO; n];
+        for &(cell, v) in col {
+            g[(cell >> p.log_b) as usize] += eq_i[(cell as usize) & (b - 1)].mul_base(v);
+        }
+        factors.push(g);
+    }
+    let (cycle_rounds, r_cycle, finals) = prove_product(t, factors);
+    let read_evals = finals[1..].to_vec();
+    t.absorb_ext(b"shout/read", &read_evals);
+
+    let z = t.challenge_exts(p.column_vars());
+    let gamma = t.challenge_ext();
+    let (bool_rounds, rho_b, bool_evals) = booleanity(t, columns, &z, gamma, p.log_b);
+    t.absorb_ext(b"shout/bool", &bool_evals);
+
+    let r_h = t.challenge_exts(p.log_n);
+    let claims = claims(p, (&rho, &r_cycle, &read_evals), (&rho_b, &bool_evals), &r_h);
+    let whir = open(&params, state, &claims, t).map_err(ShoutError::Whir)?;
+    Ok(ShoutProof { commitment, address_rounds, f, cycle_rounds, read_evals, bool_rounds, bool_evals, whir })
+}
+
+/// Verify the joint Shout read relation `<eq(r_query, .), T_beta[a]> = claim_beta` where
+/// `T_beta(k) = table[k] + beta_addr * Fp(k)`.
+///
+/// Note that the multilinear extension of `k = sum_{bit=0}^{log_k - 1} 2^bit * k_bit` at `rho`
+/// evaluates in `O(log K)` time to `sum_{bit} 2^bit * rho[bit]`!
+pub fn verify_joint_eval(
+    p: &ShoutParams,
+    table: &[Fp],
+    r_query: &[Ext5],
+    beta_addr: Ext5,
+    claim_beta: Ext5,
+    proof: &ShoutProof,
+    t: &mut Transcript,
+) -> Result<(), ShoutError> {
+    p.check()?;
+    if table.len() != 1 << p.log_k() || r_query.len() != p.log_n {
+        return Err(ShoutError::Shape);
+    }
+    if proof.read_evals.len() != p.d || proof.bool_evals.len() != p.d {
+        return Err(ShoutError::Shape);
+    }
+    let params = p.whir()?;
+    let (rho, fin) = verify_product(t, claim_beta, &proof.address_rounds, p.log_k(), 2).ok_or(ShoutError::Shape)?;
+    let id_mle: Ext5 = rho
+        .iter()
+        .enumerate()
+        .map(|(bit, &rb)| rb.mul_base(Fp::new(1u64 << bit)))
+        .sum();
+    let t_beta_rho = mle_eval_base(table, &rho) + beta_addr * id_mle;
+    if fin != proof.f * t_beta_rho {
+        return Err(ShoutError::Address);
+    }
+    t.absorb_ext(b"shout/f", &[proof.f]);
+    let (r_cycle, fin) = verify_product(t, proof.f, &proof.cycle_rounds, p.log_n, p.d + 1).ok_or(ShoutError::Shape)?;
+    if fin != eq_eval(r_query, &r_cycle) * proof.read_evals.iter().copied().product::<Ext5>() {
+        return Err(ShoutError::Cycle);
+    }
+    t.absorb_ext(b"shout/read", &proof.read_evals);
+    let z = t.challenge_exts(p.column_vars());
+    let gamma = t.challenge_ext();
+    let (rho_b, fin) = verify_product(t, Ext5::ZERO, &proof.bool_rounds, p.column_vars(), 3).ok_or(ShoutError::Shape)?;
+    let mut coef = Ext5::ONE;
+    let mut sum = Ext5::ZERO;
+    for e in &proof.bool_evals {
+        sum += coef * (*e * *e - *e);
+        coef *= gamma;
+    }
+    if fin != eq_eval(&z, &rho_b) * sum {
+        return Err(ShoutError::Booleanity);
+    }
+    t.absorb_ext(b"shout/bool", &proof.bool_evals);
+    let r_h = t.challenge_exts(p.log_n);
+    let claims = claims(p, (&rho, &r_cycle, &proof.read_evals), (&rho_b, &proof.bool_evals), &r_h);
+    verify(&params, &proof.commitment, &claims, &proof.whir, t).map_err(ShoutError::Whir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

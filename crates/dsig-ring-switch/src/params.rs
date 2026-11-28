@@ -64,6 +64,10 @@ impl RingSwitchParams {
         if l2 < 2 {
             return Err(RingSwitchError::InvalidParams);
         }
+        let half_p = (dsig_field::fp::P as u128) / 2;
+        if (1u128 << l1) >= half_p || (1u128 << (l2 + 8)) >= half_p {
+            return Err(RingSwitchError::InvalidParams);
+        }
         let k1 = l1.div_ceil(3);
         let top_radix1 = 1usize << (l1 - 3 * (k1 - 1));
         let q2_bits = l2 + 8;
@@ -87,6 +91,27 @@ impl RingSwitchParams {
             b_whir: mk(b_vars)?,
             aux_whir: mk(aux_vars)?,
         })
+    }
+
+    /// Re-verify every derived radix/quotient bound (`2^{l1} < p61/2`, `2^{l2+8} < p61/2`),
+    /// split invariant (`l1 + l2 == log_n`), and HVZK WHIR schedule against canonical construction.
+    pub fn validate(&self) -> Result<(), RingSwitchError> {
+        if !self.b_whir.zk() || !self.aux_whir.zk() {
+            return Err(RingSwitchError::InvalidParams);
+        }
+        let half_p = (dsig_field::fp::P as u128) / 2;
+        if self.l1 >= 60
+            || self.l2 >= 52
+            || (1u128 << self.l1) >= half_p
+            || (1u128 << (self.l2 + 8)) >= half_p
+        {
+            return Err(RingSwitchError::InvalidParams);
+        }
+        let canonical = Self::with_split(self.log_n, self.l1, self.b_whir.schedule.config.regime)?;
+        if *self != canonical {
+            return Err(RingSwitchError::InvalidParams);
+        }
+        Ok(())
     }
 }
 
