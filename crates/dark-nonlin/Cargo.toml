@@ -10,3 +10,7 @@ license = "MIT OR Apache-2.0"
 [[bin]]
 name = "bench_dark_nonlin"
 path = "src/bin/bench_dark_nonlin.rs"
+
+[[bin]]
+name = "bench_vec_spline"
+path = "src/bin/bench_vec_spline.rs"

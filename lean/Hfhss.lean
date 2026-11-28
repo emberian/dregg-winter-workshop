@@ -6,3 +6,4 @@ import Hfhss.DarkPouw
 import Hfhss.DeepSoundness
 import Hfhss.SilentPcgAndRevocation
 import Hfhss.AuditAxioms
+import Hfhss.VectorSplineAndOneHot

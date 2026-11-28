@@ -2,6 +2,7 @@
 //! 3-Custodian Verifiable `DPF`-Shifted Taylor Splines (`SiLU`, `RMSNorm`) with `B61Ext5` SPDZ MACs,
 //! and `DarkCoord` Exact Integer Pro-Rata Fills (`0` `1.6B`-entry Beaver tables!).
 
+pub mod aes_ggm;
 pub mod convert;
 pub mod dcf;
 pub mod dpf;
@@ -14,6 +15,7 @@ pub mod spline3pc;
 pub mod spline64;
 pub mod tables;
 pub mod turboshake;
+pub mod vec_spline3pc;
 
 /// Baseline Beaver LUT comparison constant: `1.6B` entries * 16 bytes (`(a_0, a_1)` 64-bit shares) = `25.6 GB`.
 pub const BEAVER_TABLE_1_6B_ENTRIES: u64 = 1_600_000_000;
