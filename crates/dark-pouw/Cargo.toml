@@ -22,6 +22,10 @@ path = "src/bin/qwen35_dark_pouw_e2e.rs"
 name = "bonsai27b_dark_pouw_e2e"
 path = "src/bin/bonsai27b_dark_pouw_e2e.rs"
 
+[[bin]]
+name = "c127_ctct_lora_e2e"
+path = "src/bin/c127_ctct_lora_e2e.rs"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

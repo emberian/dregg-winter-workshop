@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! End-to-end encrypted rank-`r` LoRA adapter `X * A_priv * B_priv` (`K -> r -> N_out`) over `C_127^(7)`
+//! `ct x ct` (`n = 512`, `N = 9,216`), next to the frozen public projection `X * W_pub` in the clear.
+//!
+//! Usage: `c127_ctct_lora_e2e [--t-tok 512] [--k 5120] [--r 32] [--n-out 5120] [--json PATH]`
+
+use dark_pouw::c127_ctct_lora::{
+    crt_t, q_bytes, C127CtCt, C127Ring, LoraShape, DEG_W, L, N_SECURE, RNS_PRIMES, T_PRIMES,
+};
+use dark_pouw::limb_gemm::{gemm_at_w, transpose};
+use dark_pouw::xof::SeedSource;
+use std::time::Instant;
+
+fn arg(args: &[String], name: &str, default: usize) -> usize {
+    args.iter().position(|a| a == name).map(|i| args[i + 1].parse().unwrap()).unwrap_or(default)
+}
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1e3
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let (t_tok, k, r, n_out) = (arg(&args, "--t-tok", 512), arg(&args, "--k", 5120), arg(&args, "--r", 32), arg(&args, "--n-out", 5120));
+    let json = args.iter().position(|a| a == "--json").map(|i| args[i + 1].clone());
+    let ring = C127Ring::new(N_SECURE);
+    let sh = LoraShape::new(ring.n, t_tok, k, r, n_out);
+    let seeds = SeedSource::OsEntropy;
+
+    let mut s = 0x0DDB_1A5E_5BAD_5EEDu64;
+    let mut gen = |len: usize| -> Vec<i8> {
+        (0..len)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s % 255) as i16 - 127) as i8
+            })
+            .collect()
+    };
+    let (x, a, b, w_pub) = (gen(t_tok * k), gen(k * r), gen(r * n_out), gen(k * n_out));
+
+    // Cleartext references.
+    let t0 = Instant::now();
+    let xt: Vec<i32> = transpose(&x, t_tok, k).into_iter().map(i32::from).collect();
+    let base: Vec<i32> = gemm_at_w(&xt, t_tok, k, &w_pub, n_out);
+    let t_base = ms(t0);
+    let t0 = Instant::now();
+    let xa: Vec<i64> = gemm_at_w(&xt, t_tok, k, &a, r);
+    let xat: Vec<i32> = transpose(&xa, t_tok, r).into_iter().map(|v| i32::try_from(v).unwrap()).collect();
+    let want: Vec<i64> = gemm_at_w(&xat, t_tok, r, &b, n_out);
+    let t_lora_clear = ms(t0);
+    std::hint::black_box(&base);
+
+    let mut runs = Vec::new();
+    let mut per_t = Vec::new();
+    for &t in &T_PRIMES {
+        let t0 = Instant::now();
+        let fhe = C127CtCt::keygen(&ring, t, &seeds);
+        let t_keygen = ms(t0);
+        let ksk_bytes = fhe.keys.k_z.bytes(&ring) + fhe.keys.k_xz.bytes(&ring)
+            + fhe.keys.k_sigma.iter().map(|k| k.bytes(&ring)).sum::<usize>();
+
+        let t0 = Instant::now();
+        let ct_a = fhe.encrypt(&fhe.encode_a(&a, &sh), sh.k1, &seeds);
+        let ct_b = fhe.encrypt(&fhe.encode_b(&b, &sh), sh.r, &seeds);
+        let t_enc_adapter = ms(t0);
+        let t0 = Instant::now();
+        let ct_x = fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds);
+        let t_enc_x = ms(t0);
+
+        let t0 = Instant::now();
+        let tc = fhe.tensor(&ct_x, &ct_a);
+        let t_stage1 = ms(t0);
+        let (_, noise_stage1) = fhe.decrypt_r2(&[&tc.c[0], &tc.c[1], &tc.c[2], &tc.c[3]]);
+        let t0 = Instant::now();
+        let rl = fhe.relinearize(tc);
+        let t_relin = ms(t0);
+        let (_, noise_relin) = fhe.decrypt_r2(&[&rl.d[0], &rl.d[1]]);
+        let t0 = Instant::now();
+        let tr = fhe.trace_w(&rl);
+        let t_trace = ms(t0);
+        let (_, noise_trace) = fhe.decrypt_r2(&[&tr.d[0], &tr.d[1]]);
+        drop(rl);
+        let t0 = Instant::now();
+        let left = fhe.extract_left(&tr, sh.r);
+        let t_extract = ms(t0);
+        drop(tr);
+        let t0 = Instant::now();
+        let out = fhe.tensor(&left, &ct_b);
+        let t_stage2 = ms(t0);
+        let t0 = Instant::now();
+        let (slots, noise_out) = fhe.decrypt_r2(&[&out.c[0], &out.c[1], &out.c[2], &out.c[3]]);
+        let res = fhe.decode_out(&slots, &sh);
+        let t_dec = ms(t0);
+        let bound = fhe.lora_noise_bound_log2(&sh);
+        let server_ms = t_stage1 + t_relin + t_trace + t_extract + t_stage2;
+        println!(
+            "t={t}: keygen {t_keygen:.0} ms, enc(adapter) {t_enc_adapter:.0} ms, enc(X) {t_enc_x:.0} ms | stage1 {t_stage1:.0} ms, \
+             relin {t_relin:.0} ms, trace {t_trace:.0} ms, extract {t_extract:.0} ms, stage2 {t_stage2:.0} ms (server {server_ms:.0} ms) | \
+             dec {t_dec:.0} ms | log2 noise measured [{noise_stage1:.1}, {noise_relin:.1}, {noise_trace:.1}, {noise_out:.1}] \
+             bound [{:.1}, {:.1}, {:.1}, {:.1}] Q 2^{:.1}",
+            bound[0], bound[1], bound[2], bound[3], (ring.q_data() as f64).log2()
+        );
+        runs.push(format!(
+            "    {{\"t\": {t}, \"keygen_ms\": {t_keygen:.1}, \"encrypt_adapter_ms\": {t_enc_adapter:.1}, \"encrypt_x_ms\": {t_enc_x:.1}, \
+             \"stage1_tensor_ms\": {t_stage1:.1}, \"relin_ms\": {t_relin:.1}, \"trace_ms\": {t_trace:.1}, \"extract_ms\": {t_extract:.1}, \
+             \"stage2_tensor_ms\": {t_stage2:.1}, \"server_total_ms\": {server_ms:.1}, \"decrypt_ms\": {t_dec:.1}, \
+             \"log2_measured\": [{noise_stage1:.2}, {noise_relin:.2}, {noise_trace:.2}, {noise_out:.2}], \
+             \"log2_worst_case_bound\": [{:.2}, {:.2}, {:.2}, {:.2}], \"ksk_bytes\": {ksk_bytes}, \
+             \"x_upload_bytes\": {}, \"adapter_bytes\": {}, \"download_tensor_bytes\": {}}}",
+            bound[0], bound[1], bound[2], bound[3],
+            ct_x.wire_bytes(&ring),
+            ct_a.wire_bytes(&ring) + ct_b.wire_bytes(&ring),
+            4 * ring.r2len() * q_bytes()
+        ));
+        per_t.push(res);
+    }
+    let got = crt_t(&per_t[0], &per_t[1]);
+    let mismatches = got.iter().zip(&want).filter(|(g, w)| g != w).count();
+    let useful_macs = (t_tok * k * r + t_tok * r * n_out) as f64;
+    println!(
+        "X A B exact: {} mismatches of {} | cleartext W_pub {t_tok}x{k}x{n_out}: {t_base:.0} ms, cleartext LoRA: {t_lora_clear:.1} ms",
+        mismatches,
+        want.len()
+    );
+    let ring_desc = format!(
+        "\"n\": {}, \"ring_dim\": {}, \"deg_w\": {DEG_W}, \"data_primes\": [{}, {}], \"special_prime\": {}, \"t_primes\": [{}, {}], \"log2_q\": {:.2}",
+        ring.n,
+        ring.rlen(),
+        RNS_PRIMES[0],
+        RNS_PRIMES[1],
+        RNS_PRIMES[L],
+        T_PRIMES[0],
+        T_PRIMES[1],
+        (ring.q_data() as f64).log2()
+    );
+    let body = format!(
+        "{{\n  \"what\": \"encrypted rank-r LoRA X*A*B via C127^(7) ct x ct (tensor, hybrid relinearization, W-trace, tensor), exact via CRT over two plaintext primes\",\n  \
+         \"ring\": {{{ring_desc}}},\n  \"shape\": {{\"t_tok\": {t_tok}, \"k\": {k}, \"r\": {r}, \"n_out\": {n_out}, \"k1\": {}}},\n  \
+         \"threads\": {},\n  \"exact_mismatches\": {mismatches},\n  \"outputs\": {},\n  \"useful_macs\": {useful_macs},\n  \
+         \"cleartext_base_projection_ms\": {t_base:.1},\n  \"cleartext_lora_ms\": {t_lora_clear:.2},\n  \"per_plaintext_prime\": [\n{}\n  ]\n}}\n",
+        sh.k1,
+        dark_pouw::par::num_threads(),
+        want.len(),
+        runs.join(",\n")
+    );
+    if let Some(p) = json {
+        std::fs::write(&p, body).unwrap();
+        println!("wrote {p}");
+    }
+    assert_eq!(mismatches, 0);
+}
