@@ -14,8 +14,7 @@ use dsig_agg::symphony_tick::{
     verify_keccak_discharge, verify_tick,
 };
 use dsig_agg::xmss::{XMSS_LEAVES, XmssKey, XmssSignature};
-use dsig_agg::quasi::{self, QuasiCommittee, QuasiParams, QuasiSigningKey};
-use dsig_agg::sphincs::wots::OtsKey;
+use dsig_agg::quasi::{self, QuasiCommittee, QuasiSigningKey};
 use dsig_agg::symphony_tick::{prove_wired_tick, verify_wired_tick};
 use dsig_field::keccak::{RC, hash_leaf, keccak_p, round};
 use dsig_field::rng::XofRng;
@@ -131,20 +130,24 @@ fn bench_wired_tick(stmt: &TickStatement, wit: &[TickWitness]) {
     );
 }
 
-/// QUASI: `2f + 1 = 207` shares of a `(310, 103, 3)` committee, standalone and folded.
+/// QUASI: `2f + 1 = 207` shares of a randomized `(310, 103, 3)` committee (Table 2's fully
+/// adaptive `d = 3` row; the assignment bound is the paper's, not re-checked here), standalone
+/// and folded into one wired tick.
 fn bench_quasi() {
-    let params = QuasiParams::new(310, 103, 3).unwrap();
-    let seed = [0x71u8; 32];
-    let keys: Vec<QuasiSigningKey> = par::map_range(params.n, 4, |i| {
+    let (f, d) = (103, 3);
+    let params = quasi::QuasiParams::randomized(f, d, &[0x71u8; 32], 1).expect("params");
+    let q = params.quorum();
+    let keys: Vec<QuasiSigningKey> = par::map_range(params.n(), 4, |i| {
         let mut sk = [0u8; 32];
         sk[..8].copy_from_slice(&(i as u64).to_le_bytes());
-        QuasiSigningKey::generate(&params, &sk, OtsKey { layer: 0, tree: i as u64, leaf: 0 }, quasi::randomized_positions(&seed, i, params.d))
+        QuasiSigningKey::generate(&params, i as u32, &sk).expect("keygen")
     });
-    let committee = QuasiCommittee::new(params, keys.iter().map(|k| k.public.clone()).collect()).unwrap();
+    let committee = QuasiCommittee::new(params.clone(), keys.iter().map(QuasiSigningKey::verification_key).collect()).expect("committee");
     let statement: [u8; 32] = core::array::from_fn(|i| (i * 13 + 1) as u8);
-    let att: Vec<_> = (0..params.quorum()).map(|i| (i as u32, keys[i].sign(&params, &statement))).collect();
-    let signers: Vec<u32> = att.iter().map(|(i, _)| *i).collect();
-    let perms = quasi::tick_permutations(&committee, &statement, &signers);
+    let shares: Vec<_> = keys.into_iter().take(q).map(|k| k.sign(&statement)).collect();
+    let att = quasi::combine(&committee, &statement, shares).expect("combine");
+    let calls = quasi::quorum_calls(&committee, &statement, &att.signers()).expect("calls");
+    let perms = dsig_agg::wiring::total_permutations(&calls);
     let standalone_ms = median(
         (0..7)
             .map(|_| {
@@ -154,30 +157,28 @@ fn bench_quasi() {
             })
             .collect(),
     );
-    let anchor = hash_leaf(b"bench-quasi");
     let t = Instant::now();
-    let proof = quasi::prove_quasi_tick(&committee, &statement, &anchor, &att).expect("quasi prove");
+    let proof = quasi::prove_quasi_tick(&committee, &statement, &att).expect("quasi prove");
     let prove_ms = ms(t);
     let verify_ms = median(
         (0..7)
             .map(|_| {
                 let t = Instant::now();
-                quasi::verify_quasi_tick(&committee, &statement, &anchor, &proof).expect("quasi verify");
+                quasi::verify_quasi_tick(&committee, &statement, &proof).expect("quasi verify");
                 ms(t)
             })
             .collect(),
     );
-    let q = params.quorum();
     println!(
-        "[QUASI n=310 f=103 d=3] quorum={q} perms={perms} ({:.1}/share; leanSPHINCS quorum {} = {:.1}x, XMSS quorum {} = {:.1}x) share_bytes={} standalone_verify_ms={standalone_ms:.2} fold_prove_ms={prove_ms:.1} fold_verify_ms={verify_ms:.2} fold_proof_KiB={:.1} (attestation {:.1} KiB)",
+        "[QUASI n={} f={f} d={d}] quorum={q} perms={perms} ({:.1}/share; leanSPHINCS quorum {} = {:.1}x, XMSS quorum {} = {:.1}x) attestation_KiB={:.1} standalone_verify_ms={standalone_ms:.2} fold_prove_ms={prove_ms:.1} fold_verify_ms={verify_ms:.2} fold_proof_KiB={:.1}",
+        params.n(),
         perms as f64 / q as f64,
         515 * q,
         (515 * q) as f64 / perms as f64,
         82 * q,
         (82 * q) as f64 / perms as f64,
-        att[0].1.byte_len(),
+        att.byte_len() as f64 / 1024.0,
         proof.byte_len() as f64 / 1024.0,
-        (q * att[0].1.byte_len()) as f64 / 1024.0,
     );
 }
 
