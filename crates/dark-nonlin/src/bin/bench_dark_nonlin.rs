@@ -17,7 +17,7 @@ fn main() {
     let vec_x: Vec<f64> = (0..d_rms).map(|j| ((j as f64 * 0.113).sin()) * 1.35).collect();
     let gamma: Vec<f64> = (0..d_rms).map(|j| 0.9 + 0.2 * ((j as f64 * 0.053).cos())).collect();
     let eps = 1e-5;
-    let x_q20 = share_f64_vec_q20(&vec_x, b"bench_rms");
+    let x_q20 = share_f64_vec_q20(&vec_x, b"bench_rms").expect("RMSNorm input within the exact-unwrap range");
 
     let iters_rms = 20;
     let mut rms_key_bytes = 0usize;
@@ -25,10 +25,10 @@ fn main() {
     let t0 = Instant::now();
     for it in 0..iters_rms {
         let mut ctx = SpdzLayerContext::new([it as u8; 16]);
-        let (out, kb) = eval_rmsnorm_3pc(&x_q20, &gamma, eps, &rsqrt_tab, &mut ctx).unwrap();
-        ctx.verify_layer_batch(b"bench_rms_chal").unwrap();
-        rms_key_bytes = kb;
-        last_rms = out;
+        let rms = eval_rmsnorm_3pc(&x_q20, &gamma, eps, &rsqrt_tab, &mut ctx).unwrap();
+        ctx.verify_layer_batch(b"bench-rmsnorm").unwrap();
+        rms_key_bytes = rms.dpf_key_bytes;
+        last_rms = rms.y_q40;
     }
     let rms_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters_rms as f64);
     let mean_sq = vec_x.iter().map(|v| v * v).sum::<f64>() / (d_rms as f64) + eps;
@@ -57,7 +57,7 @@ fn main() {
     for it in 0..iters_silu {
         let mut ctx = SpdzLayerContext::new([0x40 + it as u8; 16]);
         let (out, _, kb) = eval_spline_layer_3pc(&silu_tab, &silu_sh, &mut ctx, &FaultInjection::default()).unwrap();
-        ctx.verify_layer_batch(b"bench_silu_chal").unwrap();
+        ctx.verify_layer_batch(b"bench-silu").unwrap();
         silu_kb = kb;
         last_silu = out;
     }

@@ -15,7 +15,16 @@ crates/*/Cargo.lock
 *.trace
 *.ltar
 
-# Hardware / simulation / profiling artifacts
+# Model weights, checkpoints, and large binary slices
+*.safetensors
+*.gguf
+*.part
+*.onnx
+*.pt
+*.pth
+*.bin
+
+# Hardware / simulation / profiling / local scratch artifacts
 obj_dir/
 **/obj_dir/
 *.vcd
@@ -25,6 +34,7 @@ obj_dir/
 perf.data*
 flamegraph*.svg
 *.log
+!validation/results/*.log
 *.pid
 *.tmp
 *.bak
@@ -34,7 +44,10 @@ __pycache__/
 *.py[cod]
 .venv/
 
-# OS and editor metadata
+# Agent / editor / OS metadata
+.claude/
+.grok/
+.cursor/
 .DS_Store
 ._*
 .vscode/
