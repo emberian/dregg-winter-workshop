@@ -1,6 +1,5 @@
 //! Byte-level and schema checks for the Lean-emitted WOTS+C/Merkle boundary wiring.
 
-use dsig_field::keccak::turboshake256;
 use dsig_piop::dcbor;
 use dsig_piop::ir::KeccakVariant;
 use dsig_piop::{DescriptorError, PiopDescriptor};
@@ -19,9 +18,6 @@ fn canonical_bytes_pin_and_column_layout_match_lean() {
     dcbor::encode(&value, &mut encoded);
     assert_eq!(encoded, CBOR, "Rust re-encoding differs from the Lean-emitted bytes");
 
-    let mut computed_pin = [0u8; 32];
-    turboshake256(CBOR, 0x21, &mut computed_pin);
-    assert_eq!(computed_pin, pin());
     let desc = PiopDescriptor::from_canonical_dcbor(CBOR, &pin()).expect("pinned descriptor loads");
     assert_eq!(desc.pin(), &pin());
 
