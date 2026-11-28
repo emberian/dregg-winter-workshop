@@ -9,3 +9,10 @@
 *.uo
 .DS_Store
 /.cargo/
+
+# Holmake copies the export script to panZkArticleScript.sml and writes the
+# article next to it. The copies that are part of the repository live in
+# articles/panzk/.
+hol4/panZkArticleScript.sml
+hol4/panZkArticle.art
+hol4/panZkArticle.thms.txt
