@@ -1,0 +1,332 @@
+//! Process mesh over `UnixStream`: three custodians fully connected, each linked to the client (parent) and,
+//! in Mode B, to the miner. Every frame is length-prefixed; every byte written and read is counted per link
+//! and attributed to the current protocol stage as online or offline (dealer correlations) traffic.
+
+use dark_nonlin::aes_ggm::Aes128;
+use dark_nonlin::field61::fp61_reduce128;
+use dark_nonlin::turboshake::turboshake256;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub struct Link {
+    r: UnixStream,
+    w: UnixStream,
+    pub sent: u64,
+    pub recv: u64,
+}
+
+impl Link {
+    pub fn new(s: UnixStream) -> std::io::Result<Self> {
+        Ok(Self { w: s.try_clone()?, r: s, sent: 0, recv: 0 })
+    }
+
+    pub fn send(&mut self, payload: &[u8]) -> std::io::Result<()> {
+        self.w.write_all(&(payload.len() as u64).to_le_bytes())?;
+        self.w.write_all(payload)?;
+        self.sent += 8 + payload.len() as u64;
+        Ok(())
+    }
+
+    pub fn recv(&mut self) -> std::io::Result<Vec<u8>> {
+        let mut l = [0u8; 8];
+        self.r.read_exact(&mut l)?;
+        let n = u64::from_le_bytes(l) as usize;
+        let mut buf = vec![0u8; n];
+        self.r.read_exact(&mut buf)?;
+        self.recv += 8 + n as u64;
+        Ok(buf)
+    }
+
+    /// Writer half for a concurrent send (the link keeps the counter).
+    fn split(&mut self) -> (&mut UnixStream, &mut UnixStream, &mut u64, &mut u64) {
+        (&mut self.r, &mut self.w, &mut self.sent, &mut self.recv)
+    }
+}
+
+fn connect_retry(path: &Path) -> std::io::Result<UnixStream> {
+    let t = Instant::now();
+    loop {
+        match UnixStream::connect(path) {
+            Ok(s) => return Ok(s),
+            Err(e) if t.elapsed() < Duration::from_secs(60) => {
+                let _ = e;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Traffic {
+    Online,
+    Offline,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StageStat {
+    pub online_sent: u64,
+    pub offline_sent: u64,
+    pub rounds: u64,
+    pub ms: f64,
+    pub calls: u64,
+}
+
+/// One custodian's endpoints.
+pub struct Mesh {
+    pub id: usize,
+    pub peers: [Option<Link>; 3],
+    pub client: Link,
+    pub miner: Option<Link>,
+    pub stats: BTreeMap<String, StageStat>,
+    pub stage: String,
+    stage_t0: Instant,
+}
+
+impl Mesh {
+    /// Bind `peer{id}.sock`, connect to lower ids, accept higher ids, then connect to the client and, if
+    /// `miner` is set, to the miner.
+    pub fn start(id: usize, dir: &Path, miner: bool) -> std::io::Result<Self> {
+        let peer_l = UnixListener::bind(dir.join(format!("peer{id}.sock")))?;
+        let mut peers: [Option<Link>; 3] = [None, None, None];
+        for j in 0..id {
+            let mut l = Link::new(connect_retry(&dir.join(format!("peer{j}.sock")))?)?;
+            l.send(&[id as u8])?;
+            peers[j] = Some(l);
+        }
+        for _ in id + 1..3 {
+            let (s, _) = peer_l.accept()?;
+            let mut l = Link::new(s)?;
+            let j = l.recv()?[0] as usize;
+            peers[j] = Some(l);
+        }
+        let mut client = Link::new(connect_retry(&dir.join("client.sock"))?)?;
+        client.send(&[id as u8])?;
+        let miner = if miner {
+            let mut m = Link::new(connect_retry(&dir.join("miner.sock"))?)?;
+            m.send(&[id as u8])?;
+            Some(m)
+        } else {
+            None
+        };
+        Ok(Self { id, peers, client, miner, stats: BTreeMap::new(), stage: "setup".into(), stage_t0: Instant::now() })
+    }
+
+    pub fn set_stage(&mut self, s: &str) {
+        let ms = self.stage_t0.elapsed().as_secs_f64() * 1e3;
+        let prev = std::mem::replace(&mut self.stage, s.to_string());
+        let e = self.stats.entry(prev).or_default();
+        e.ms += ms;
+        e.calls += 1;
+        self.stage_t0 = Instant::now();
+    }
+
+    fn account(&mut self, bytes: u64, kind: Traffic) {
+        let e = self.stats.entry(self.stage.clone()).or_default();
+        match kind {
+            Traffic::Online => e.online_sent += bytes,
+            Traffic::Offline => e.offline_sent += bytes,
+        }
+    }
+
+    pub fn round(&mut self) {
+        self.stats.entry(self.stage.clone()).or_default().rounds += 1;
+    }
+
+    /// Send to some peers and receive from some peers concurrently (no deadlock on large frames).
+    pub fn exchange(&mut self, sends: Vec<(usize, Vec<u8>)>, recv_from: &[usize], kind: Traffic) -> Vec<Vec<u8>> {
+        let total: u64 = sends.iter().map(|(_, b)| 8 + b.len() as u64).sum();
+        self.account(total, kind);
+        if kind == Traffic::Online && (!sends.is_empty() || !recv_from.is_empty()) {
+            self.round();
+        }
+        let id = self.id;
+        let halves: Vec<(usize, &mut UnixStream, &mut UnixStream, &mut u64, &mut u64)> = self
+            .peers
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(j, l)| l.as_mut().map(|l| {
+                let (r, w, s, rc) = l.split();
+                (j, r, w, s, rc)
+            }))
+            .collect();
+        let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
+        std::thread::scope(|sc| {
+            let mut readers: Vec<(usize, &mut UnixStream, &mut u64)> = Vec::new();
+            let mut handles = Vec::new();
+            for (j, r, w, s, rc) in halves.into_iter() {
+                if let Some((_, payload)) = sends.iter().find(|(t, _)| *t == j) {
+                    handles.push(sc.spawn(move || {
+                        w.write_all(&(payload.len() as u64).to_le_bytes()).expect("peer write");
+                        w.write_all(payload).expect("peer write");
+                        *s += 8 + payload.len() as u64;
+                    }));
+                }
+                if recv_from.contains(&j) {
+                    readers.push((j, r, rc));
+                }
+            }
+            for (j, r, rc) in readers {
+                let mut l = [0u8; 8];
+                r.read_exact(&mut l).unwrap_or_else(|e| panic!("custodian {id}: read from {j}: {e}"));
+                let n = u64::from_le_bytes(l) as usize;
+                let mut buf = vec![0u8; n];
+                r.read_exact(&mut buf).expect("peer read");
+                *rc += 8 + n as u64;
+                out.push((j, buf));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        recv_from.iter().map(|j| out.iter().position(|(k, _)| k == j).map(|p| std::mem::take(&mut out[p].1)).unwrap()).collect()
+    }
+
+    pub fn send_to(&mut self, j: usize, b: Vec<u8>, kind: Traffic) {
+        self.exchange(vec![(j, b)], &[], kind);
+    }
+
+    pub fn recv_from(&mut self, j: usize, kind: Traffic) -> Vec<u8> {
+        self.exchange(Vec::new(), &[j], kind).pop().unwrap()
+    }
+
+    pub fn peer_bytes(&self) -> [(u64, u64); 3] {
+        std::array::from_fn(|j| self.peers[j].as_ref().map(|l| (l.sent, l.recv)).unwrap_or((0, 0)))
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Byte codecs
+// ------------------------------------------------------------------------------------------------------
+
+pub fn enc_u64(v: &[u64]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(8 * v.len());
+    for x in v {
+        o.extend_from_slice(&x.to_le_bytes());
+    }
+    o
+}
+
+pub fn dec_u64(b: &[u8]) -> Vec<u64> {
+    b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+pub fn enc_u128(v: &[u128]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(16 * v.len());
+    for x in v {
+        o.extend_from_slice(&x.to_le_bytes());
+    }
+    o
+}
+
+pub fn dec_u128(b: &[u8]) -> Vec<u128> {
+    b.chunks_exact(16).map(|c| u128::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+/// Fixed-width little-endian packing of values below `2^(8 w)`.
+pub fn enc_w(v: &[u64], w: usize) -> Vec<u8> {
+    let mut o = Vec::with_capacity(w * v.len());
+    for x in v {
+        o.extend_from_slice(&x.to_le_bytes()[..w]);
+    }
+    o
+}
+
+pub fn dec_w(b: &[u8], w: usize) -> Vec<u64> {
+    b.chunks_exact(w).map(|c| {
+        let mut a = [0u8; 8];
+        a[..w].copy_from_slice(c);
+        u64::from_le_bytes(a)
+    }).collect()
+}
+
+pub fn enc_bits(v: &[bool]) -> Vec<u8> {
+    let mut o = vec![0u8; v.len().div_ceil(8)];
+    for (i, &b) in v.iter().enumerate() {
+        if b {
+            o[i / 8] |= 1 << (i % 8);
+        }
+    }
+    o
+}
+
+pub fn dec_bits(b: &[u8], n: usize) -> Vec<bool> {
+    (0..n).map(|i| (b[i / 8] >> (i % 8)) & 1 == 1).collect()
+}
+
+// ------------------------------------------------------------------------------------------------------
+// AES-CTR streams keyed from pairwise / private seeds
+// ------------------------------------------------------------------------------------------------------
+
+/// `AES-128-CTR` under `TurboSHAKE256(seed || label || call)`; both holders of `seed` draw the same sequence.
+pub struct Stream {
+    aes: Aes128,
+    ctr: u64,
+    buf: Vec<[u8; 16]>,
+    pos: usize,
+}
+
+impl Stream {
+    pub fn new(seed: &[u8; 32], label: &str, call: u64) -> Self {
+        let mut inp = Vec::with_capacity(64 + label.len());
+        inp.extend_from_slice(b"bonsai3proc/stream/v1");
+        inp.extend_from_slice(seed);
+        inp.extend_from_slice(label.as_bytes());
+        inp.extend_from_slice(&call.to_le_bytes());
+        let mut k = [0u8; 16];
+        turboshake256(&inp, 0x1F, &mut k);
+        Self { aes: Aes128::new(&k), ctr: 0, buf: vec![[0u8; 16]; 256], pos: 256 }
+    }
+
+    fn refill(&mut self) {
+        for b in self.buf.iter_mut() {
+            *b = [0u8; 16];
+            b[..8].copy_from_slice(&self.ctr.to_le_bytes());
+            self.ctr += 1;
+        }
+        self.aes.encrypt_blocks(&mut self.buf);
+        self.pos = 0;
+    }
+
+    #[inline]
+    pub fn block(&mut self) -> [u8; 16] {
+        if self.pos == self.buf.len() {
+            self.refill();
+        }
+        self.pos += 1;
+        self.buf[self.pos - 1]
+    }
+
+    #[inline]
+    pub fn u128(&mut self) -> u128 {
+        u128::from_le_bytes(self.block())
+    }
+
+    #[inline]
+    pub fn u64(&mut self) -> u64 {
+        self.u128() as u64
+    }
+
+    /// Uniform `Fp61` (bias `< 2^-67`).
+    #[inline]
+    pub fn fp(&mut self) -> u64 {
+        fp61_reduce128(self.u128())
+    }
+
+    /// Uniform below `q < 2^62` (bias `< 2^-66`).
+    #[inline]
+    pub fn below(&mut self, q: u64) -> u64 {
+        (self.u128() % q as u128) as u64
+    }
+
+    pub fn seed16(&mut self) -> [u8; 16] {
+        self.block()
+    }
+
+    pub fn fps(&mut self, n: usize) -> Vec<u64> {
+        (0..n).map(|_| self.fp()).collect()
+    }
+}

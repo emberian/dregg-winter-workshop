@@ -12,6 +12,8 @@
 //!   - Compact Matrix-LWE activations with offline key-weight hints and an enforced per-key sample cap (`compact_mlwe`).
 //!   - Five-plane `Q5` Matrix-LWE (`d_LWE = 2048`) for ternary-basis (`Ternary Bonsai` g128) weights: local signed
 //!     `H_1024` on shares, stacked projections, quotient-lift dual-prime settlement (`bonsai_ternary_pouw`).
+//!   - A Vulkan compute port of the fused K-loop miner over PTQ1_0 ternary weights, bit-exact with the CPU
+//!     miner, loaded through `dlopen` with no build-time dependency (`vulkan_miner`, `vulkan_ffi`).
 
 pub mod barrett;
 pub mod bonsai_ternary_pouw;
@@ -30,6 +32,8 @@ pub mod pouw;
 pub mod proof_freivalds;
 pub mod ring_fhe;
 pub mod subring_ct_pt;
+pub mod vulkan_ffi;
+pub mod vulkan_miner;
 pub mod xof;
 
 use crate::crt::{centered_residue, Crt};
