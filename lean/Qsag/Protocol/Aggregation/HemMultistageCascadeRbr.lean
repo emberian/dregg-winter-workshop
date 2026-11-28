@@ -1782,6 +1782,7 @@ theorem inhabited_hemMultistage_state_restoration :
   Qsag.hemMultistageSpecs_length
   Qsag.hemWelchBerlekampStageCert
   Qsag.hemCwyz26JohnsonStageCert
+  Qsag.hemCwyz26JohnsonStageCert_sliced
   Qsag.hemMultistageRbrCert_nil
   Qsag.hemMultistageVerify_of_fold_checked_stages
   Qsag.hemMultistage_state_restoration_soundness
