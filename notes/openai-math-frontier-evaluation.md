@@ -1,6 +1,6 @@
 # Primary-Source Mathematical & Cryptographic Evaluation of the 2026 `openai/math` Results (`F076`–`F379`)
 
-**Companion executable verification & falsifier suite:** [`spikes/ozaki_subring_matrix_boot_spike.py`](../spikes/ozaki_subring_matrix_boot_spike.py) (`Suites 4 & 5`, pure Python 3 standard library, `exit 0` in `< 1 s`).
+**Companion executable verification & falsifier suite:** [`spikes/ozaki_subring_matrix_boot_spike.py`](../spikes/ozaki_subring_matrix_boot_spike.py) (`Suites 4 & 5`, pure Python 3 standard library, `exit 0` in `~1.2 s (< 5 s)`).
 
 ---
 
@@ -41,11 +41,11 @@ Given the public key $h(X) \equiv g(X) f(X)^{-1} \pmod q$, form the **public $K^
 2. **Regime B — Inhomogeneous Kannan-LLL $K^+$ Norm-Lattice Attack on Negacyclic Rings ($\mathbb{Z}_q[X]/(X^N + 1)$, $N = 2^k$):**
    *Subtlety caught in `Suite 4`:* Over $\mathbb{Z}_q[X]/(X^N + 1)$ ($N \ge 8$), Erdélyi's lower bound forces $\delta(X) \neq 0$ over $\mathbb{Z}$; therefore naive modular scaling $\lfloor N \cdot H_{\mathrm{pub}}(X) \bmod q \rceil$ wraps modulo $q$ because $(1 + \delta(X)/N)^{-1}$ has rational denominators! **However**, multiplying $H_{\mathrm{pub}}(X) \cdot f(X)f(X^{-1}) \equiv g(X)g(X^{-1}) \pmod q$ in the maximal real subfield $\mathcal{O}_{K^+}$ (`dim = N/2`, where $\delta_0 = 0$ and $\delta_{N/2} = 0$ leaves only $N/2 - 1$ integer unknowns!) yields the **inhomogeneous linear congruence**:
    $$H_{\mathrm{pub}}(X)\,\delta(X) - \gamma_0(X) \equiv -N\bigl(H_{\mathrm{pub}}(X) - 1\bigr) \pmod{q}, \qquad \gamma_0(X) := g(X)g(X^{-1}) - N.$$
-   When $f, g$ are $\varepsilon$-ultraflat, the target secret vector $(\delta, \gamma_0)$ has Euclidean norm $\le \sqrt{2}(2\varepsilon + \varepsilon^2)N \to 0$ as $\varepsilon \to 0$, falling far below the rank-$N$ Gaussian heuristic $\sim \sqrt{\frac{N}{2\pi e}\, q}$. In `Suite 4` ($N = 16, q = 41 > 2N$), a 16-dimensional Kannan-LLL call recovers **100% of both exact integer autocorrelations $f(X)f(X^{-1})$ and $g(X)g(X^{-1})$** on ultra-low-defect Littlewood keys ($\|\delta\|_2 = 5.66$), while recovering **`0 / 8`** on standard random Littlewood keys (mean $\|\delta\|_2 \approx 16.5$) at the exact same $(N, q)$! Once $(f\bar{f}, h = g/f \bmod q)$ are known over $\mathbb{Z}$, the **Gentry–Szydlo algorithm** (`Eurocrypt 2002`) recovers the secret key $(f, g)$ in deterministic polynomial time.
+   When $f, g$ are $\varepsilon$-ultraflat, the target secret vector $(\delta, \gamma_0)$ has Euclidean norm $\le \sqrt{2}(2\varepsilon + \varepsilon^2)N \to 0$ as $\varepsilon \to 0$, falling far below the rank-$N$ Gaussian heuristic $\sim \sqrt{\frac{N}{2\pi e}\, q}$. In `Suite 4` ($N = 16, q = 41 > 2N$), a 16-dimensional Kannan-LLL call recovers **100% of both exact integer autocorrelations $f(X)f(X^{-1})$ and $g(X)g(X^{-1})$** on ultra-low-defect Littlewood keys ($\|\delta\|_2 = 5.66$), while recovering **`0 / 8`** on standard random Littlewood keys (mean $\|\delta\|_2 = 12.81$) at the exact same $(N, q)$! Once $(f\bar{f}, h = g/f \bmod q)$ are known over $\mathbb{Z}$, the **Gentry–Szydlo algorithm** (`Eurocrypt 2002`) recovers the secret key $(f, g)$ in deterministic polynomial time.
 
 ### 1.3 Safe Cryptographic Use: Public Ultraflat Preconditioning
 Whereas *secret* ultraflatness is fatal, multiplying a plaintext, witness, or CRS polynomial $w(X)$ by a **public** ultraflat unit $P(X) \in \{\pm 1\}^N$ is completely safe and isometric up to $O(\varepsilon)$:
-- Its spectral condition number across every cyclotomic root is bounded by $\kappa(P) = \frac{\max_{|z|=1} |P(z)|}{\min_{|z|=1} |P(z)|} \le \frac{1 + \varepsilon}{1 - \varepsilon} = 1 + 2\varepsilon + O(\varepsilon^2)$ (`1.318` already at $N = 16$ in `Suite 4`), spreading sparse worst-case witness spikes uniformly across frequency coordinates with `0` secret state and $\pm 1$ addition-only time-domain application.
+- Its spectral condition number across every cyclotomic root is bounded by $\kappa(P) = \frac{\max_{|z|=1} |P(z)|}{\min_{|z|=1} |P(z)|} \le \frac{1 + \varepsilon}{1 - \varepsilon} = 1 + 2\varepsilon + O(\varepsilon^2)$ (`2.1370` at tiny toy $N = 16$ in `Suite 4`, converging to $1 + 2\varepsilon$ for $N \ge N_0(\varepsilon)$), spreading sparse worst-case witness spikes uniformly across frequency coordinates with `0` secret state and $\pm 1$ addition-only time-domain application.
 
 ---
 
