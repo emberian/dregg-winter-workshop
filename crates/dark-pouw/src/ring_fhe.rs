@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Gaussian-period `C_127^(7)[Y]/(Y^256+1)` (`N_sec = 4608`, `Q = p61`) RLWE matrix encryption
 //! with **32-byte PRG-seeded `a`-masks** and KeyGen L1-norm filtering for rectangular LLM shapes.
+//! Every encryption draws `seed_a` and `seed_e` from a `SeedSource` and takes a fresh per-key batch index.
 
 use crate::par::par_map;
-use crate::xof::{ds, Digest, FieldStream, Ts};
+use crate::xof::{ds, BatchCounter, Digest, FieldStream, SeedSource, Ts};
 use hfhss_benches::{add_p61, reduce_p61_u128, sub_p61, NegacyclicNtt, C127_DEG, C127_OMEGA_P61, P61};
 
 pub const NY: usize = 256;
@@ -122,12 +123,14 @@ impl RingCtx {
 pub struct SecretKey {
     pub s: EvalElem,
     pub l1_norm: usize,
+    pub batches: BatchCounter,
 }
 
-pub fn keygen_filtered(ctx: &RingCtx, seed: &[u8]) -> SecretKey {
+pub fn keygen_filtered(ctx: &RingCtx, seeds: &SeedSource) -> SecretKey {
+    let seed = seeds.draw(b"rlwe/keygen");
     for attempt in 0u32.. {
         let mut h = Ts::new(ds::KEYGEN);
-        h.absorb(seed).absorb(b"sk").absorb_u32(attempt);
+        h.absorb(&seed).absorb(b"sk").absorb_u32(attempt);
         let mut st = h.reader();
         let mut l1 = 0usize;
         let s: Vec<u64> = (0..RING_N)
@@ -144,7 +147,7 @@ pub fn keygen_filtered(ctx: &RingCtx, seed: &[u8]) -> SecretKey {
             })
             .collect();
         if l1 <= KEYGEN_MAX_L1 {
-            return SecretKey { s: ctx.eval(&s), l1_norm: l1 };
+            return SecretKey { s: ctx.eval(&s), l1_norm: l1, batches: BatchCounter::default() };
         }
     }
     unreachable!()
@@ -158,19 +161,28 @@ fn cbd21(st: &mut FieldStream) -> u64 {
 }
 
 /// WAN-compact RLWE activation ciphertext for rectangular `B_tok x K` batch (`B_tok <= 4608`):
-/// transmits ONLY a 32-byte PRG seed `seed_a` + `b_body` (`B_tok x K`), omitting the `4608 x K` `a`-matrix!
+/// transmits ONLY a 32-byte PRG seed `seed_a`, the 8-byte batch index and `b_body` (`B_tok x K`),
+/// omitting the `4608 x K` `a`-matrix!
 #[derive(Clone)]
 pub struct SeededActCt {
     pub b_tok: usize,
     pub k: usize,
     pub delta: u64,
     pub seed_a: Digest,
+    pub batch: u64,
     pub b_body: Vec<u64>, // row-major B_tok x K
+}
+
+fn expand_a_col(seed_a: &Digest, batch: u64, col: usize) -> Vec<u64> {
+    let mut ha = Ts::new(ds::KEYGEN);
+    ha.absorb(seed_a).absorb(b"a_col").absorb_u64(batch).absorb_u32(col as u32);
+    let mut sta = ha.reader();
+    (0..RING_N).map(|_| sta.next_below(Q)).collect()
 }
 
 impl SeededActCt {
     pub fn wan_bytes(&self) -> usize {
-        32 + 8 * self.b_body.len()
+        32 + 8 + 8 * self.b_body.len()
     }
     pub fn unseeded_wan_bytes(&self) -> usize {
         8 * (self.b_tok + RING_N) * self.k
@@ -183,19 +195,14 @@ impl SeededActCt {
         b_tok: usize,
         k: usize,
         delta: u64,
-        seed_a: Digest,
-        seed_e: Digest,
+        seeds: &SeedSource,
     ) -> Self {
         assert!(b_tok <= RING_N && m_act.len() == b_tok * k);
-        assert_ne!(seed_a, seed_e, "RLWE secret noise seed_e must be independent of public seed_a");
+        let (seed_a, seed_e, batch) = (seeds.draw(b"rlwe/seed_a"), seeds.draw(b"rlwe/seed_e"), sk.batches.next());
         let cols = par_map(k, |col| {
-            let mut ha = Ts::new(ds::KEYGEN);
-            ha.absorb(&seed_a).absorb(b"a_col").absorb_u32(col as u32);
-            let mut sta = ha.reader();
-            let a_col: Vec<u64> = (0..RING_N).map(|_| sta.next_below(Q)).collect();
-            let sa = ctx.mul(&sk.s, &a_col);
+            let sa = ctx.mul(&sk.s, &expand_a_col(&seed_a, batch, col));
             let mut he = Ts::new(ds::NOISE);
-            he.absorb(&seed_e).absorb(b"rlwe_e_col").absorb(&seed_a).absorb_u32(col as u32);
+            he.absorb(&seed_e).absorb(b"rlwe_e_col").absorb(&seed_a).absorb_u64(batch).absorb_u32(col as u32);
             let mut ste = he.reader();
             (0..b_tok)
                 .map(|row| {
@@ -211,7 +218,7 @@ impl SeededActCt {
                 b_body[row * k + col] = bcol[row];
             }
         }
-        Self { b_tok, k, delta, seed_a, b_body }
+        Self { b_tok, k, delta, seed_a, batch, b_body }
     }
 
     /// Miner-side expansion into stacked `rows_pad x K` (`rows_pad = (B_tok + RING_N)` rounded up to `r`).
@@ -220,12 +227,7 @@ impl SeededActCt {
         let rows_pad = raw_rows.div_ceil(pad_multiple) * pad_multiple;
         let mut x = vec![0u64; rows_pad * self.k];
         x[..self.b_tok * self.k].copy_from_slice(&self.b_body);
-        let a_cols = par_map(self.k, |col| {
-            let mut ha = Ts::new(ds::KEYGEN);
-            ha.absorb(&self.seed_a).absorb(b"a_col").absorb_u32(col as u32);
-            let mut sta = ha.reader();
-            (0..RING_N).map(|_| sta.next_below(Q)).collect::<Vec<u64>>()
-        });
+        let a_cols = par_map(self.k, |col| expand_a_col(&self.seed_a, self.batch, col));
         for (col, acol) in a_cols.iter().enumerate() {
             for l in 0..RING_N {
                 x[(self.b_tok + l) * self.k + col] = acol[l];

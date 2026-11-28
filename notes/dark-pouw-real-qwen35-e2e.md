@@ -1,94 +1,148 @@
-# Real-Life `Qwen/Qwen3.5-0.8B-Base` End-to-End Inference Over Audited 3-Custodian `Dark-PoUW`
+# Layer-0 SwiGLU MLP of `Qwen3.5-0.8B-Base` under a single-process simulation of 3-custodian MPC + `Dark-PoUW`; all other layers cleartext `f32`
 
-## 1. Executive Summary & Cryptographic Audit Remediation
+## 1. Scope
 
-This note records unvarnished, zero-synthetic end-to-end execution measurements of **`Qwen/Qwen3.5-0.8B-Base`** (`1.5 GB` `BF16` safetensors checkpoint + `248,320`-vocabulary byte-level BPE `tokenizer.json`) over **`Dark-PoUW` (`crates/dark-pouw`)** composed with **3-custodian verifiable `DPF` Taylor splines (`crates/dark-nonlin`)**. Raw machine-verified JSON timings and byte counts are archived in `validation/results/qwen35_dark_pouw_e2e.json`.
+This note records one run of `crates/dark-pouw/src/bin/qwen35_dark_pouw_e2e.rs` on an Intel Core i9-12900 (`22` worker threads). The binary writes the two result files this note transcribes:
 
-Before recording final benchmarks, four adversarial security audit findings were fixed and locked down with regression `#tooth` tests:
+- `validation/results/qwen35_dark_pouw_e2e.json`: the subring-RLWE path with the `4096`-bucket linear `DPF` `SiLU` spline (sections 3 and 4);
+- `validation/results/qwen35_dark_pouw_e2e_v2.json`: the same block on the compact Matrix-LWE path with the `256`-bucket quadratic `SiLU` spline, plus a same-run copy of the first path (section 5).
 
-1. **Secret RLWE Encryption Nonce `seed_e` Disjoint from Public `seed_a` (`ring_fhe.rs`, `subring_ct_pt.rs`)**:
-   - *Vulnerability*: RLWE noise `e` was previously expanded from `seed_a`, which is transmitted in the clear inside `SeededActCt` / `SeededPt6ActCt`, allowing public recomputation of `e` and linear-algebraic key recovery of `s`.
-   - *Fix*: `SeededActCt::encrypt`, `SeededPt6ActCt::encrypt`, and `SeededPt6ActCt::encrypt_3custodian_shares` require an independent secret encryption nonce `seed_e: [u8; 32]` (or per-custodian `[Digest; 3]`) absorbed under `ds::NOISE` and never stored in ciphertext structs or wire encodings (`bug1_rlwe_secret_noise_seed_e_hidden_and_fresh_across_encryptions`).
-2. **Full-Matrix `TurboSHAKE256` Binding in Public `B61Ext5` Freivalds (`proof_freivalds.rs`)**:
-   - *Vulnerability*: `freivalds_mod_p61_ext5` previously hashed only `256` strided entries of `c_q`, leaving non-stride coordinates unbound to the Fiat-Shamir challenge vector `v`.
-   - *Fix*: `freivalds_mod_p61_ext5` absorbs 100% of `c_q` (`8 * m * n` little-endian bytes in 4 KiB blocks) into `TurboSHAKE256(ds::FREIVALDS)` prior to squeezing `v in B61Ext5^n` (`bug2_freivalds_full_matrix_hash_rejects_non_stride_planted_fault`).
-3. **Domain-Separated `TurboSHAKE256` CSPRNG & Pure-Integer Share Arithmetic (`dark-nonlin`)**:
-   - *Vulnerability*: `spline3pc.rs` and `rmsnorm.rs` sliced multiple masks/seeds/triples from shared PRG state, derived correlated Beaver shares (`bc0 = 7 * ba[0]`, `bc1 = 11 * bb[1]`), and scaled secret shares in `f64`.
-   - *Fix*: Implemented RFC 9861 `turboshake256` (`rate = 136`) with injective length-prefixed `(seed, label, counter)` framing (`ts256_domain_bytes`, `ts256_domain_words`, `ts256_fp61_vec`) across disjoint domain tags for dealer masks, DPF seeds, transcript blinds, SPDZ MAC keys/challenges, square tuples, and 8-element independent `Fp61` Beaver triples, with 100% integer `i128`/`Fp61` arithmetic on secret shares (`bug3_turboshake256_domain_separation_and_uncorrelated_beaver_triples`).
-4. **3-Custodian Threshold RLWE Key Shares & Distributed Decryption Back to Shares (`subring_ct_pt.rs`)**:
-   - Replaced single-client `N_ring = 2,304` decryption per projection with 3-custodian sparse-ternary additive key shares `s = s_0 + s_1 + s_2` (`keygen_pt6_3custodian`, `||s_p||_1 <= 570`), threshold encryption (`b_p = m_p * Delta - s_p * a + e_p mod Q_PT6`), and 1-round Rotating-Dealer `Z_{Q_PT6} -> Z -> F_{p61}` joint rounding (`distributed_decrypt_6planes_3pc`) directly back to 3-of-3 uniform `Fp61` shares (`custodian_3pc_threshold_rlwe_encrypt_and_distributed_decrypt_to_shares`).
+What the run is: a single-process simulation of a semi-honest 3-party computation of the Layer-0 SwiGLU MLP of `Qwen3.5-0.8B-Base` on `40` real prompt tokens, in which the three linear projections (`gate`, `up`, `down`) are evaluated by an untrusted miner on lattice ciphertexts and everything else in the model (embedding, Layer-0 mixer, layers 1..23, final norm, LM head) is cleartext `f32`.
 
----
+| Step | What happens |
+|---|---|
+| Tokenize, embed, Layer-0 mixer | Cleartext `f32`. The Layer-0 residual `h` exists in the clear in the driver. |
+| Share `h` | Cleartext `h` is scaled and split into additive shares. |
+| `RMSNorm` | 3PC on shares (`dark-nonlin`): `DPF` `rsqrt` spline, `Fp61` square tuples and Beaver products. |
+| Rescale, encrypt | Masked rescale to `Q10`; per-custodian encryption under that custodian's key share; the bodies are summed into one ciphertext. |
+| Mine `gate`, `up` | Honest miner on `9` prime planes, `r = 128`; the stacked-`H` cheater is timed on the same header as a cost proxy. |
+| Settle | Public winning-tile verification and public settlement of the full product (section 2). |
+| Decrypt to shares | Distributed decryption of the `6`-plane product directly to additive `Fp61` shares; no value is opened in the clear. |
+| `SiLU`, Hadamard | 3PC `DPF` spline (`143,360` gates) and 3PC Beaver Hadamard in `Fp61`. |
+| `down` | Rescale, encrypt, mine, settle, decrypt as above. |
+| Reconstruct | The client sums the three shares of `y` into cleartext. |
+| Layers 1..23, final norm, LM head | Cleartext `f32` on `h + y`. |
 
-## 2. Primary Workload: 3-Custodian Layer-0 `Qwen3.5-0.8B-Base` SwiGLU MLP + 24-Layer Next-Token Completion
+Trust model: three semi-honest custodians, at most one passively corrupted, with a trusted dealer. One process holds all three key shares and all correlated randomness; the 3-custodian key generation is a trusted dealer, not a distributed protocol. There are no channels and no modeled party views. No network time and no 3PC message bytes are included in any row below; the `SiLU` `DPF` key material is counted but not transmitted.
 
-`crates/dark-pouw/src/bin/qwen35_dark_pouw_e2e.rs` executes:
-$$y = W_{\text{down}} \cdot \Big(\operatorname{SiLU}\big(W_{\text{gate}} \cdot \operatorname{RMSNorm}(h)\big) \odot \big(W_{\text{up}} \cdot \operatorname{RMSNorm}(h)\big)\Big)$$
-using real cached `BF16 -> symmetric INT8` `Qwen/Qwen3.5-0.8B-Base` Layer-0 weights (`3584 x 1024` `gate_proj` & `up_proj`, `1024 x 3584` `down_proj`, `0 B` weight upload) on a 40-token packed residual batch `h` (`rows_pad = 2432`, `r = 128`, `Q10` oblivious activation scale) spanning three real English prompts, then propagates `h + y` through all remaining `Qwen3.5-0.8B-Base` layers (`1..24` + `final_norm` + `248,320`-vocab tied LM head).
+Randomness: `seed_a`, the per-custodian `seed_e_p` and the distributed-decryption dealer mask seed are drawn from operating-system randomness for every encryption, and each key carries a monotone batch counter. The custodian key shares (RLWE and compact Matrix-LWE) and the 3PC nonlinear-layer seeds are fixed for the benchmark.
 
-### 2.1 Prompt Tokenization, Fidelity & Next-Token Predictions (`Apple M2 Max`, 12 threads)
+## 2. Code state behind this run
 
-| Prompt ID | English Prompt (`m_tok = 40` total) | Toks | Cleartext `BF16/f32` Top-1 (`248,320` vocab) | 3PC + `Dark-PoUW` Top-1 (`248,320` vocab) | `248k` Logit Cosine |
+Three literal bugs found in an internal audit were removed:
+
+1. RLWE noise was expanded from the public `seed_a`. It is now drawn under `ds::NOISE` from a separate `seed_e`, which no ciphertext struct or wire encoding contains.
+2. `freivalds_mod_p61_ext5` hashed only `256` strided entries of `C`. It now absorbs every limb of `C` before squeezing the probe.
+3. `dark-nonlin` derived Beaver product shares linearly from the input shares (`7 * ba[0]`, `11 * bb[1]`) and scaled shares in `f64`. Triples are now independent draws, and share arithmetic is integer/`Fp61` only.
+
+Fixed in the code this run executes:
+
+- **Seed freshness.** On all three encryption paths (`ring_fhe.rs` Tier-2, `subring_ct_pt.rs` Tier-1, `compact_mlwe.rs`), `seed_a` and `seed_e` come from operating-system randomness and a per-key batch counter is absorbed. Previously every seed in the e2e was a byte literal and encryption was deterministic in `(sk, seed_a, seed_e)`, so reusing a seed pair was a two-time pad on the plaintext.
+- **Settlement binds the decrypted value (`9`-plane path).** The verifier reconstructs each product entry `X` from the `9` planes as an exact integer, range-checks `|X| <= K * (Q_PT6 - 1)/2 * 127` (`2^63.30` at `K = 1024`, `2^65.11` at `K = 3584`, below `Q9/2 = 2^69.47`), and runs one `B61Ext5` Freivalds probe modulo `p61` and three independent `GF(M61)` probes, `M61 = 2^61 - 1`. A product that is in range and passes both checks equals `A W` over the integers, so `X mod Q_PT6`, which the custodians decrypt, is the honest phase. Error is at most `2^-183` per hash query. Previously a single mod-`p61` check let a miner submit `X + k * p61` and change the decrypted value undetected.
+- **`RMSNorm` square tuples** are uniform `Fp61` shares, followed by an exact masked-open unwrap (dealer wrap bit) to `Z_{2^128}` and then `Z_{2^32}`, with no statistical slack. The previous 36-bit integer masks on a ~73-bit square gave custodian 2 every input coordinate to about `2^12` on the `Q20` scale.
+- **Mask streams** come from a per-context monotone counter. Previously the `RMSNorm` context restarted its counters for each of the `40` rows, so every opening was a many-time pad across tokens.
+- **MAC generation.** The dealer authenticates only dealer-random values; MACs on inputs follow by linearity, and the MAC key is private to `spdz.rs`. Previously one function held the full MAC key and the clear value.
+- **Batch MAC check.** The coefficients `chi` are derived by Fiat–Shamir over the domain label, every opened value share and per-party salted `TurboSHAKE256` commitments to the MAC shares; residuals are committed and then opened. Previously the challenge was a public literal and six coordinated deltas forged it.
+- **Integer masks.** Every remaining integer mask has at least `40` bits of statistical slack. The decryption `r_lo` mask is now `96` bits (`49` bits of slack; previously `2^-5.7`).
+- **Winning-tile proof.** The redundant `B61Ext5` sub-tile sumcheck and the `q_sub` quotients are deleted. The proof is the `16 x 16` residue sub-tile, the two committed `16 x r` strips and their Merkle paths (CBOR v2, `5,354–5,418 B` at `r = 128`). The verifier recomputes the noised strips and the exact integer sub-tile in `O(r^2)`, so the proof is `O(r)` bytes and not succinct.
+
+Open issues:
+
+- One process, a trusted dealer for keys and correlated randomness, no party views (above).
+- `|SiLU(gate) * up| < 512` is an unchecked precondition of the Hadamard rescale.
+- The message window of the distributed decryption is a constant, not a runtime range proof.
+- The `DPF` check verifies only that the two evaluated vectors sum to `1`; it does not verify a unit vector at the right position.
+- MACs cover only the spline zero-checks; `RMSNorm` squares, the Hadamard step, rescales, encryption and decryption are unauthenticated.
+- The worst-case noise bound (`tier1_6plane_rns_zero_worstcase_failure_k4096`) covers single-key encryption with `|e| <= 1` and `INT8` plaintexts. In the 3-custodian path the summed noise is in `[-3, 3]` and plaintexts are `Q10`; correctness here is observed, not worst-case.
+- The `GGM` tree of the `DPF` uses `TurboSHAKE128`; the mask and challenge streams use `TurboSHAKE256`.
+
+## 3. Results: subring-RLWE path (`qwen35_dark_pouw_e2e.json`)
+
+### 3.1 Fidelity and next-token predictions
+
+| Prompt | Prompt text | Tokens | Cleartext top-1 | 3PC + `Dark-PoUW` top-1 | Logit cosine (`248,320` vocab) |
 |---|---|---:|---|---|---:|
-| `france_capital` | `"The capital of France is"` | 5 | `" Paris"` (`id=11751`, `16.2758`) | `" Paris"` (`id=11751`, `16.2776`) | **`0.99999587`** |
-| `pqc_lwe` | `"In post-quantum cryptography, Learning With Errors relies on"` | 12 | `" the"` (`id=279`, `18.1022`) | `" the"` (`id=279`, `18.1069`) | **`0.99999213`** |
-| `clinical_audit` | `"Clinical audit note: Patient troponin is elevated and ECG shows ST-segment elevation consistent with acute myocardial"` | 23 | `" inf"` (`id=3996`, `21.5137`) | `" inf"` (`id=3996`, `21.4997`) | **`0.99999636`** |
+| `france_capital` | `"The capital of France is"` | 5 | `" Paris"` (`16.2758`) | `" Paris"` (`16.2902`) | `0.99999484` |
+| `pqc_lwe` | `"In post-quantum cryptography, Learning With Errors relies on"` | 12 | `" the"` (`18.1022`) | `" the"` (`18.0979`) | `0.99999071` |
+| `clinical_audit` | `"Clinical audit note: Patient troponin is elevated and ECG shows ST-segment elevation consistent with acute myocardial"` | 23 | `" inf"` (`21.5137`) | `" inf"` (`21.5265`) | `0.99999685` |
 
-- **Layer-0 SwiGLU Output Fidelity (`40 x 1024`)**: Cosine similarity vs cleartext `BF16/f32` = **`0.99981992`**, max absolute element difference = **`0.004785`**.
-- **Miner-View Ciphertext Indistinguishability (`40,960` `Z_{Q_PT6}` samples)**: 256-quantile Pearson $\chi^2 = 245.80$ ($\text{df} = 255$, $z = -0.41$), quantile Shannon entropy $H = 7.99570 / 8.00000\text{ bits}$; plane-0 $\text{GF}(251)$ $\chi^2 = 266.87$ ($\text{df} = 250$), $H = 7.96686 / 7.97154\text{ bits}$.
+The logit cosine compares cleartext `f32` against the same cleartext model with the Layer-0 MLP output replaced by the 3PC + `Dark-PoUW` output; layers 1..23 and the head are cleartext in both.
 
----
+- Layer-0 SwiGLU output (`40 x 1024`): cosine `0.99982151` against cleartext `f32`, max absolute difference `0.004795`.
+- Marginal-uniformity sanity check on `40,960` miner-visible `Z_{Q_PT6}` coefficients (not evidence of IND-CPA): 256-quantile `chi^2 = 245.04` (`df = 255`), plane-0 `GF(251)` `chi^2 = 256.70` (`df = 250`).
 
-## 3. Stage-by-Stage Wall-Clock, WAN Bandwidth & Cheater Ratio Breakdown
+### 3.2 Per-projection mining, settlement and decryption (`r = 128`, `9` planes)
 
-### 3.1 Per-Projection Pre-Committed Target Mining vs `Stacked-H_{i,l}` Cache-Reuse Cheater (`r = 128`, 9-Plane Exact-`Z` Lift)
+The difficulty target `T = 45,148,868,444,817` (expected `6` winners over `2,451,456` sub-tiles per projection) was committed into `sigma` before `eta` was sampled.
 
-Difficulty target $T = 45,148,868,444,817$ ($\mathbb{E}[\text{winners}] = 6$ across $2,451,456$ lottery subtiles per 9-plane projection) was pre-committed into $\sigma$ prior to sampling $\eta$. All three projections hit winning tickets on $\eta = 1$:
-
-| Projection | Padded Dims $(M, K, N)$ | Nonces | Winners (Hon / Cheat) | Bare 6p GEMM (`ms`) | Honest 9p Solve (`ms`) | `Stacked-H_{i,l}` Cheat (`ms`) | Effective Cost Ratio $c_{\text{eff}}$ | Full-Hash `B61Ext5` Freivalds (`ms`) | 3PC Dist. Decrypt (`ms`) |
+| Projection | `(M, K, N)` | Nonces | Winners (hon / cheat) | Bare 6p GEMM (`ms`) | Honest 9p solve (`ms`) | Stacked-`H` cheat (`ms`) | `c_eff` | Settlement (`ms`) | 3PC decrypt (`ms`) |
 |---|---|---:|---|---:|---:|---:|---:|---:|---:|
-| `layers.0.mlp.gate_proj` | `2432 x 1024 x 3584` | 1 | `5 / 1` | `548.80` | `1320.08` | `1001.58` | **`1.318x`** | `80.59` | `796.55` |
-| `layers.0.mlp.up_proj` | `2432 x 1024 x 3584` | 1 | `4 / 4` | `545.48` | `1323.49` | `1025.19` | **`1.291x`** | `79.37` | `774.65` |
-| `layers.0.mlp.down_proj` | `2432 x 3584 x 1024` | 1 | `5 / 8` | `564.72` | `1287.37` | `1131.61` | **`1.138x`** | `66.78` | `225.76` |
-| **SwiGLU Linear Total** | `3` projections (`7.35M` subtiles) | 3 | `14 / 13` | `1659.00` | `3930.95` | `3158.39` | **`1.245x`** | `226.74` | `1796.96` |
+| `gate_proj` | `2432 x 1024 x 3584` | 1 | `4 / 10` | `119.10` | `457.10` | `329.83` | `1.386` | `282.76` | `516.88` |
+| `up_proj` | `2432 x 1024 x 3584` | 1 | `9 / 6` | `126.43` | `451.43` | `333.02` | `1.356` | `262.75` | `513.09` |
+| `down_proj` | `2432 x 3584 x 1024` | 1 | `3 / 6` | `107.25` | `456.40` | `392.10` | `1.164` | `162.29` | `137.79` |
+| **Total** | `3` projections | 3 | `16 / 22` | `352.79` | `1364.93` | `1054.95` | `1.294` | `707.80` | `1167.76` |
 
-**Cache-Physics Observation on Rectangular Aspect Ratios**: On wide-output projections (`1024 -> 3584`), the `Stacked-H_{i,l}` cheater (`A = B = 0`) achieves $c_{\text{eff}} \approx 1.30\times$ by pinning `PackedB(F_R)` (`128 x 3584`) in cache. On wide-contraction `down_proj` (`3584 -> 1024`), $c_{\text{eff}}$ tightens to **`1.138x`** because `H_stack` requires $3.5\times$ more $E_{L,i} G_l$ setup blocks (`(2432 * 3584 / 128) = 68,096` blocks) while honest `PackedB(B')` (`3584 x 1024`) shrinks $3.5\times$ and stays cache-resident, and skinny denoising (`2 * M * N * r`) shrinks $3.5\times$ (`120.4 ms` vs `239.5 ms`).
+"Settlement" is the range check plus the dual-prime (`p61`, `M61`) Freivalds check over the integer `X` reconstructed from `9` planes (section 2). The cheater's winners are counted for a zero job under the honest job's root, so they would not verify; the cheater column is a cost proxy. `c_eff` is honest / cheater wall-clock for one run. The stacked cheater is cheaper on the two wide-output projections (`1024 -> 3584`, `c_eff` `1.36–1.39`) than on `down_proj` (`3584 -> 1024`, `1.16`), where its `E_L G_l` setup grows with `K` and the honest right operand shrinks; this explanation was not measured separately.
 
-### 3.2 Full End-to-End Stage Ledger (3-Custodian Layer-0 SwiGLU MLP, `40` Tokens)
+### 3.3 Stage ledger (Layer-0 SwiGLU, `40` tokens)
 
-| Stage | Wall-Clock (`ms`) | Share of E2E (`%`) | Wire / Key Material |
+| Stage | Wall-clock (`ms`) | Share | Wire / key material |
 |---|---:|---:|---|
-| 3PC Verifiable `RMSNorm` (`40 x 1024`, `DPF` `rsqrt` + `B61Ext5` SPDZ MAC) | `39.12` | `0.22%` | `18.24 KiB` (`18,240 B` DPF keys) |
-| 3PC Verifiable `SiLU` (`143,360` gates, `DPF` `EvalFull` + `B61Ext5` SPDZ MAC) | `9552.27` | `53.83%` | `62.34 MiB` (`1.56 MiB/tok`, `391x` < `25.6 GB` Beaver LUT) |
-| 3PC `Fp61` Beaver Hadamard `SiLU(gate) * up` (`143,360` triples) | `72.71` | `0.41%` | Pairwise `TurboSHAKE256` seeds |
-| 3PC Rotating-Dealer Fixed-Point Rescaling (`Q40/Q48 -> Q10`, `gate -> Z_{2^32}`) | `112.57` | `0.63%` | `0 B` public opening to dealer |
-| 3PC Threshold RLWE Share Encryption (`b_p = m_p * Delta - s_p * a + e_p`) | `270.51` | `1.52%` | **`1.055 MiB`** (`1,105,984 B` upload; `W = 0 B`!) |
-| Miner `seed_a` PRG Expansion (`9` planes) | `213.17` | `1.20%` | Derived from `2 x 32 B` `seed_a` |
-| Miner Strip Merkle Commitment (`TurboSHAKE256`) | `75.26` | `0.42%` | `3 x 32 B` Merkle roots |
-| Miner `GL_128(GF(p_t))` Rank-128 Noise Expansion | `620.55` | `3.50%` | Header-seeded (`0 B`) |
-| Miner Fused Tiled `INT8` GEMM + `TurboSHAKE256` Ticket Hashing | `2711.19` | `15.28%` | `7,354,368` lottery subtiles |
-| Miner `4 n^2 r` Skinny Associative Denoising | `599.20` | `3.38%` | In-memory plane correction |
-| Miner `WinningTileProof` Generation (`B61Ext5` Sumcheck + Merkle) | `1.86` | `0.01%` | **`20.75 KiB`** (`21,244 B` flat / `21,343 B` dCBOR) |
-| Public `WinningTileProof` Verification | `1.77` | `0.01%` | `< 0.60 ms` per projection |
-| Public 9-Plane `u128` Exact-`Z` Garner CRT Reconstruction | `1450.36` | `8.17%` | **`114.00 MiB`** (`119,537,664 B` 6-plane `C` download) |
-| Public Full-Matrix `B61Ext5` Freivalds Settlement (`0` SK calls, `< 2^-304`) | `226.74` | `1.28%` | Absorbs 100% of `C_p61` bytes |
-| 3PC Distributed RLWE Decryption (`c_b + s_p * c_a` + Joint `Po2` Rounding) | `1796.96` | `10.13%` | Returns 3-of-3 `Fp61` shares (`0` clear leak) |
-| **End-to-End Total (`40` tokens across `3` real English prompts)** | **`17,744.23`** | **`100.00%`** | **`1.055 MiB` up / `114.00 MiB` down (`0 B` weights)** |
+| 3PC `RMSNorm` (`40 x 1024`, `DPF` `rsqrt` spline) | `49.64` | `0.28%` | `18,240 B` `DPF` keys |
+| 3PC `SiLU` (`143,360` `DPF` spline gates, MAC on the spline zero-checks) | `12,819.03` | `71.35%` | `65,372,160 B` (`62.34 MiB`) `DPF` keys, `456 B` per gate |
+| 3PC `Fp61` Beaver Hadamard `SiLU(gate) * up` | `42.44` | `0.24%` | dealer-generated triples |
+| 3PC masked rescale (`Q40/Q48 -> Q10`, `gate -> Z_{2^32}`) | `53.93` | `0.30%` | |
+| Encryption under the three key shares | `331.82` | `1.85%` | `1,106,000 B` upload; `0 B` weights |
+| Miner `seed_a` expansion (`9` planes) | `385.68` | `2.15%` | one `32 B` `seed_a` per encryption |
+| Miner strip Merkle commitment | `121.92` | `0.68%` | `3 x 32 B` roots |
+| Miner `GL_128(GF(p_t))` noise expansion | `516.33` | `2.87%` | header-seeded |
+| Miner fused tiled `INT8` GEMM + `TurboSHAKE256` tickets | `418.26` | `2.33%` | `7,354,368` sub-tiles |
+| Miner skinny denoising (`4 n^2 r`) | `430.34` | `2.40%` | |
+| Winning-tile proof generation | `3.67` | `0.02%` | `16,060 B` flat / `16,127 B` dCBOR (3 proofs) |
+| Public winning-tile verification | `3.61` | `0.02%` | `0.90–1.59 ms` per projection |
+| Public `9`-plane integer reconstruction (Garner CRT) | `913.83` | `5.09%` | `119,537,664 B` (`114.0 MiB`) `6`-plane `C` download |
+| Public range check + dual-prime Freivalds settlement (`0` secret-key calls) | `707.80` | `3.94%` | absorbs all of `C` |
+| 3PC distributed decryption to shares | `1,167.76` | `6.50%` | returns additive shares; nothing opened in clear in the simulation |
+| **Layer-0 SwiGLU stage total (compute only, single process)** | **`17,966.08`** | `100%` | `1,106,000 B` up / `119,537,664 B` down |
 
-### 3.3 Multi-Layer Hybrid Macro-Cycle (`Layers 20..24` + `LM-Head`) & Full 24-Layer Extrapolation
+The total is the sum of the stages of one MLP block. It excludes checkpoint load, the cleartext layers and any network time. Mining (`1.36 s`, `7.6%`) is about a tenth of the 3PC `SiLU` cost (`12.82 s`, `71.4%`) on this path. Distributed decryption (`1.17 s`) is `3.3x` the bare `6`-plane GEMM (`0.35 s`).
 
-Executing an entire 4-layer `Qwen3.5-0.8B-Base` hybrid macro-cycle (`3` Gated-DeltaNet blocks + `1` Full-Attention GQA/Partial-RoPE block = `28` linear projections) plus an `8,192`-column `LM-Head` slice (`29` live `Dark-PoUW` projections, `61,198,848` lottery subtiles hashed) yielded:
-- **End-to-End 4-Layer + `LM-Head` Accuracy**: `100%` bit-exact equivalence (`cos = 1.00000000`) between decrypted `Dark-PoUW` projections and cleartext `W8A8` `INT8 x INT8` (`max_fhe_err = 7,129 / 524,288 = 1.36%` of noise budget); full `248,320`-vocab logit cosine `0.998279` (`" Paris"`), `0.997648` (`" the"`), and `0.998267` (`" inf"`).
-- **Per-Layer Average & 24-Layer Full-Model Ledger (`Apple M2 Max` portable `arm64`)**: `14.56 s/layer` (9-plane `B61Ext5`) / `8.82 s/layer` (6-plane `Tier-1`), `1.758 MiB/layer` RLWE upload (`42.19 MiB` across all 24 layers, `0 B` weights), `232.90 MiB/layer` 6-plane download (`5.46 GiB` across 24 layers; `+182.4 s` and `+3.37 GiB` for all `30.31` chunks of the full `248,320`-vocab tied `LM-Head`).
-- **Bottleneck Shifting (`3PC SiLU` vs `Dark-PoUW` GEMM)**: Within the 3-custodian SwiGLU block, 143,360 verifiable 4096-bucket `DPF` `EvalFull` + SPDZ MAC checks account for **`53.8%`** (`9.55 s`, `238.8 ms/token`) of wall-clock vs **`22.2%`** (`3.93 s`, `98.3 ms/token`) for 9-plane `Dark-PoUW` mining (`7.1x` faster `INT8` tile GEMM on `AVX2` `vpmaddwd`: `91.18 GMAC/s` on `Intel Core i9-12900` vs `13.31 GMAC/s` portable `arm64` on `Apple M2 Max`).
+### 3.4 Settlement soundness
 
----
+Freivalds error per probe is at most `1/p` for a probe uniform over a prime field (`[Mechanized]` `public_freivalds_sound_ratProb`). For the `GF(p61^5)` probe and the three `GF(M61)` probes the standard argument gives the `2^-183` per-hash-query bound above; that step is not mechanized, and with the probes derived by Fiat–Shamir the random-oracle bound scales with the number of hash queries the prover makes.
 
-## 4. Wire Framing Shootout: RFC 8949 `dCBOR` (`cbor.rs`) vs Flat Binary (`flat_wire.rs`)
+## 4. Wire framing: RFC 8949 `dCBOR` (`cbor.rs`) vs flat binary (`flat_wire.rs`)
 
-| Payload Type | `dCBOR` (`cbor.rs`) Bytes | `dCBOR` Enc / Dec (`us`) | Flat LE (`flat_wire.rs`) Bytes | Flat LE Enc / Dec (`us`) | Size Delta & Speedup |
-|---|---:|---:|---:|---:|---|
-| `WinningTileProof` (`r = 128`) | `7,093 B` | `14.29 / 4.33` | `7,060 B` | `0.83 / 6.08` | **`-0.47%` bytes, `17.1x` faster encode** |
-| `SeededPt6ActCt` (`40 x 1024`, `u48` body) | `368,687 B` (`uint[]`) | `263.46 / 258.00` | `245,804 B` (`u48-LE`) | `22.29 / 30.46` | **`-33.33%` bytes, `11.8x` enc / `8.5x` dec** |
+| Payload | `dCBOR` bytes | `dCBOR` enc / dec (`us`) | Flat LE bytes | Flat LE enc / dec (`us`) |
+|---|---:|---:|---:|---:|
+| `WinningTileProof` (`r = 128`, `gate_proj`) | `5,355 B` | `9.13 / 5.19` | `5,332 B` | `0.53 / 0.66` |
+| `SeededPt6ActCt` (`40 x 1024`, `u48` body) | `368,694 B` | `442.01 / 567.30` | `245,812 B` | `26.93 / 33.78` |
 
-All 13 release-mode algebraic and `#tooth` tamper-rejection tests (`5` in `dark-nonlin`, `8` in `dark-pouw`) pass with zero warnings on both `Apple M2 Max` (`arm64`) and `Intel Core i9-12900` (`AVX2` `x86_64`).
+## 5. Compact Matrix-LWE path (`qwen35_dark_pouw_e2e_v2.json`)
+
+`compact_mlwe.rs` encrypts the `T = 40` activation rows as `B = A S + Delta X + E mod Q_PT6`, with `A in Z_{Q_PT6}^{T x d}` expanded from `seed_a`, `d = D_LWE = 4096`, and `S = S_0 + S_1 + S_2`, each `S_p` ternary with `P(+1) = P(-1) = 1/6`. Each custodian precomputes the hint `U_p = S_p W` once per weight matrix, so the miner multiplies only the `T` body rows (padded to `128`) by `W` and returns those rows. Decryption costs `T d N` multiply-adds per custodian, i.e. `d / K = 4` (`gate`, `up`) and `1.14` (`down`) times the cleartext projection: each custodian does more arithmetic than the miner's useful product. The `SiLU` step uses the `256`-bucket quadratic spline.
+
+Security of this parameter set: `[Modeled]` core-SVP estimate from `python3 spikes/compact_mlwe_lwe_estimate.py --n 4096` for `q = Q_PT6` (`2^47.3`), `sigma_s = 1`, `sigma_e = 0.866` and the key's sample cap of `65,536` rows: primal uSVP `beta = 972` (`283.8` bits classical), dual `beta = 970` (`283.2` bits classical, `257.1` bits quantum). The attacker's optimal sample count (`m* ~ 3,900`) is well under the cap. The same script gives `113.3` bits classical at `d = 2048` and `22.8` bits at `d = 768` (the value in an earlier version of this code); both fail 128 bits. `S` is long-lived (the hints presuppose it), so every batch encrypted under one key adds samples to the same instance; the cap bounds the attacker's sample count.
+
+| Stage (Layer-0 SwiGLU, `40` tokens) | Subring-RLWE + `4096`-linear `SiLU` (`ms`) | Compact-MLWE + `256`-quadratic `SiLU` (`ms`) |
+|---|---:|---:|
+| 3PC `RMSNorm` | `49.64` | `56.16` |
+| 3PC `SiLU` | `12,819.03` | `1,064.61` |
+| 3PC Hadamard | `42.44` | `41.87` |
+| 3PC rescale | `53.93` | `58.28` |
+| Encryption | `331.82` | `95.58` |
+| Miner solve (`9` planes, all projections) | `1,364.93` | `269.22` |
+| `9`-plane integer reconstruction | `913.83` | `45.41` |
+| Range check + dual-prime Freivalds settlement | `707.80` | `73.30` |
+| 3PC distributed decryption | `1,167.76` | `420.31` |
+| **Stage total (compute only, single process)** | **`17,966.08`** | **`2,214.04`** |
+| Upload / miner download (bytes) | `1,106,000` / `119,537,664` | `1,106,000` / `1,966,080` |
+| `SiLU` `DPF` key bytes | `65,372,160` | `47,022,080` |
+| Layer-0 SwiGLU cosine vs `f32` | `0.99982151` | `0.99982207` |
+| `c_eff` per projection (`gate`, `up`, `down`) | `1.39`, `1.36`, `1.16` | `1.56`, `1.64`, `0.66` |
+
+Both columns come from the same run: the compact path is `8.11x` faster end to end, with a `12.04x` faster `SiLU` and a `60.8x` smaller miner download (`114.0 MiB` to `1.875 MiB`). The one-time hint precomputation (`1,162.27 ms`) is not in the compact total; the three custodians' hints total about `403 MB`. On the skinny `M = 128` shape the stacked cheater is faster than the honest miner on `gate` and `up` (`c_eff` `1.56–1.64`) and slower on `down` (`0.66`); these are single runs of `~90 ms` stages.
+
+## 6. Tests
+
+`26` release-mode tests exist (`14` in `crates/dark-nonlin/tests/dark_nonlin_suite.rs`, `12` in `crates/dark-pouw/tests/dark_pouw_suite.rs`), including `#tooth` tests that plant the attacks behind the section 2 fixes. Run logs are not archived.

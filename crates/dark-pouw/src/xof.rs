@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Pure-Rust RFC 9861 `TurboSHAKE256` (`Keccak-p[1600, 12]`, rate 136 bytes), rejection-sampled
-//! finite-field XOF streams, and domain-separated binary Merkle trees.
+//! finite-field XOF streams, domain-separated binary Merkle trees, and the seed sources every
+//! encryption path draws its public `seed_a`, secret noise seeds and decryption masks from.
 
 use crate::par::par_map;
 
@@ -15,7 +16,71 @@ pub mod ds {
     pub const TICKET: u8 = 0x13;
     pub const FREIVALDS: u8 = 0x14;
     pub const KEYGEN: u8 = 0x15;
-    pub const SUMCHECK: u8 = 0x16;
+    pub const SEED: u8 = 0x17;
+}
+
+/// 32 bytes from the operating system CSPRNG (`/dev/urandom`, `std` only).
+pub fn from_os_rng() -> Digest {
+    use std::io::Read;
+    let mut out = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut out))
+        .expect("OS entropy source /dev/urandom unavailable");
+    out
+}
+
+/// Monotone per-key batch counter. Every encryption under a key takes the next value and absorbs it
+/// into its `a` and noise expansions, so no two encryptions under one key share `(seed_a, seed_e, batch)`.
+#[derive(Debug, Default)]
+pub struct BatchCounter(std::sync::atomic::AtomicU64);
+
+impl BatchCounter {
+    pub fn next(&self) -> u64 {
+        let v = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(v < u64::MAX, "batch counter exhausted");
+        v
+    }
+    pub fn issued(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Origin of every seed an encryption, key generation or distributed decryption consumes.
+///
+/// `OsEntropy` is the only non-benchmark choice: each `draw` returns 32 fresh OS-random bytes.
+/// `FixedForBenchmark(base)` derives every seed as `TurboSHAKE256(SEED; base || label)`, so a run is
+/// bit-reproducible. Seeds drawn this way are public to anyone who knows `base`; ciphertexts made
+/// with them hide nothing from such a party.
+#[derive(Clone, Copy, Debug)]
+pub enum SeedSource<'a> {
+    OsEntropy,
+    FixedForBenchmark(&'a [u8]),
+}
+
+impl SeedSource<'_> {
+    pub fn draw(&self, label: &[u8]) -> Digest {
+        match self {
+            SeedSource::OsEntropy => from_os_rng(),
+            SeedSource::FixedForBenchmark(base) => {
+                let mut h = Ts::new(ds::SEED);
+                h.absorb_u64(base.len() as u64).absorb(base).absorb(label);
+                h.digest()
+            }
+        }
+    }
+
+    pub fn draw3(&self, label: &[u8]) -> [Digest; 3] {
+        std::array::from_fn(|p| {
+            let mut l = label.to_vec();
+            l.extend_from_slice(b"/party");
+            l.push(p as u8);
+            self.draw(&l)
+        })
+    }
+
+    pub fn is_fixed_for_benchmark(&self) -> bool {
+        matches!(self, SeedSource::FixedForBenchmark(_))
+    }
 }
 
 const RC12: [u64; 12] = [

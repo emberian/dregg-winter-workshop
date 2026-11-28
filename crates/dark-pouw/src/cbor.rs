@@ -5,7 +5,6 @@
 
 use crate::proof_freivalds::WinningTileProof;
 use crate::xof::Digest;
-use hfhss_benches::{B61Ext5, SumcheckProofExt5, P61};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CborVal {
@@ -195,49 +194,14 @@ fn decode_item(src: &[u8], pos: &mut usize) -> Result<CborVal, CborError> {
     }
 }
 
-fn ext5_to_bytes(e: B61Ext5) -> [u8; 40] {
-    let mut b = [0u8; 40];
-    for (k, &v) in e.0.iter().enumerate() {
-        b[8 * k..8 * (k + 1)].copy_from_slice(&v.to_le_bytes());
-    }
-    b
-}
-
-fn ext5_from_bytes(b: &[u8]) -> Result<B61Ext5, CborError> {
-    if b.len() != 40 {
-        return Err(CborError::SchemaMismatch("ext5 length != 40"));
-    }
-    let mut limbs = [0u64; 5];
-    for (k, dst) in limbs.iter_mut().enumerate() {
-        let v = u64::from_le_bytes(b[8 * k..8 * (k + 1)].try_into().unwrap());
-        if v >= P61 {
-            return Err(CborError::SchemaMismatch("ext5 limb >= P61"));
-        }
-        *dst = v;
-    }
-    Ok(B61Ext5(limbs))
-}
+/// Wire schema version of `WinningTileProof` (v2: strip opening without sub-tile sumcheck or quotients).
+pub const PROOF_CBOR_VERSION: u64 = 2;
 
 impl WinningTileProof {
     pub fn to_deterministic_cbor(&self) -> Vec<u8> {
-        let mut q_bytes = Vec::with_capacity(self.q_sub.len() * 7);
-        for &q in &self.q_sub {
-            assert!(q < (1u64 << 56));
-            let le = q.to_le_bytes();
-            q_bytes.extend_from_slice(&le[..7]);
-        }
-        let mut sc_bytes = Vec::with_capacity(40 * (3 + 3 * self.sumcheck.round_evals.len()));
-        sc_bytes.extend_from_slice(&ext5_to_bytes(self.sumcheck.claimed_sum));
-        sc_bytes.extend_from_slice(&ext5_to_bytes(self.sumcheck.final_f));
-        sc_bytes.extend_from_slice(&ext5_to_bytes(self.sumcheck.final_g));
-        for rnd in &self.sumcheck.round_evals {
-            for &ev in rnd {
-                sc_bytes.extend_from_slice(&ext5_to_bytes(ev));
-            }
-        }
         let paths_to_cbor = |p: &[Digest]| CborVal::Bytes(p.iter().flat_map(|d| *d).collect());
         let map = CborVal::Map(vec![
-            (CborVal::Text("v".into()), CborVal::Uint(1)),
+            (CborVal::Text("v".into()), CborVal::Uint(PROOF_CBOR_VERSION)),
             (
                 CborVal::Text("idx".into()),
                 CborVal::Array(vec![
@@ -250,12 +214,10 @@ impl WinningTileProof {
                 ]),
             ),
             (CborVal::Text("m".into()), CborVal::Bytes(self.m_sub.to_vec())),
-            (CborVal::Text("q".into()), CborVal::Bytes(q_bytes)),
             (CborVal::Text("a".into()), CborVal::Bytes(self.a_strip.clone())),
             (CborVal::Text("b".into()), CborVal::Bytes(self.b_strip.clone())),
             (CborVal::Text("pa".into()), paths_to_cbor(&self.a_path)),
             (CborVal::Text("pb".into()), paths_to_cbor(&self.b_path)),
-            (CborVal::Text("sc".into()), CborVal::Bytes(sc_bytes)),
         ]);
         encode_deterministic(&map).expect("static distinct map keys")
     }
@@ -264,10 +226,13 @@ impl WinningTileProof {
         let CborVal::Map(entries) = decode_deterministic(bytes)? else {
             return Err(CborError::SchemaMismatch("root must be map"));
         };
+        if entries.len() != 7 {
+            return Err(CborError::SchemaMismatch("unexpected key set"));
+        }
         let get = |k: &str| -> Result<&CborVal, CborError> {
             entries.iter().find(|(ek, _)| matches!(ek, CborVal::Text(s) if s == k)).map(|(_, v)| v).ok_or(CborError::SchemaMismatch("missing key"))
         };
-        if !matches!(get("v")?, CborVal::Uint(1)) {
+        if !matches!(get("v")?, CborVal::Uint(PROOF_CBOR_VERSION)) {
             return Err(CborError::SchemaMismatch("unsupported version"));
         }
         let CborVal::Array(idx) = get("idx")? else { return Err(CborError::SchemaMismatch("idx")); };
@@ -277,14 +242,6 @@ impl WinningTileProof {
         let u = |k: usize| match idx[k] { CborVal::Uint(n) => Ok(n), _ => Err(CborError::SchemaMismatch("idx int")) };
         let CborVal::Bytes(mb) = get("m")? else { return Err(CborError::SchemaMismatch("m")); };
         let m_sub: [u8; 256] = mb.as_slice().try_into().map_err(|_| CborError::SchemaMismatch("m len"))?;
-        let CborVal::Bytes(qb) = get("q")? else { return Err(CborError::SchemaMismatch("q")); };
-        if qb.len() != 256 * 7 {
-            return Err(CborError::SchemaMismatch("q len"));
-        }
-        let q_sub: Vec<u64> = qb
-            .chunks_exact(7)
-            .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], 0]))
-            .collect();
         let CborVal::Bytes(a_strip) = get("a")? else { return Err(CborError::SchemaMismatch("a")); };
         let CborVal::Bytes(b_strip) = get("b")? else { return Err(CborError::SchemaMismatch("b")); };
         let parse_path = |v: &CborVal| -> Result<Vec<Digest>, CborError> {
@@ -294,17 +251,6 @@ impl WinningTileProof {
             }
             Ok(raw.chunks_exact(32).map(|c| c.try_into().unwrap()).collect())
         };
-        let CborVal::Bytes(scb) = get("sc")? else { return Err(CborError::SchemaMismatch("sc")); };
-        if scb.len() < 120 || (scb.len() - 120) % 120 != 0 {
-            return Err(CborError::SchemaMismatch("sc len"));
-        }
-        let claimed_sum = ext5_from_bytes(&scb[0..40])?;
-        let final_f = ext5_from_bytes(&scb[40..80])?;
-        let final_g = ext5_from_bytes(&scb[80..120])?;
-        let mut round_evals = Vec::with_capacity((scb.len() - 120) / 120);
-        for ch in scb[120..].chunks_exact(120) {
-            round_evals.push([ext5_from_bytes(&ch[0..40])?, ext5_from_bytes(&ch[40..80])?, ext5_from_bytes(&ch[80..120])?]);
-        }
         Ok(Self {
             t: u16::try_from(u(0)?).map_err(|_| CborError::SchemaMismatch("t"))?,
             i: u16::try_from(u(1)?).map_err(|_| CborError::SchemaMismatch("i"))?,
@@ -313,12 +259,10 @@ impl WinningTileProof {
             su: u8::try_from(u(4)?).map_err(|_| CborError::SchemaMismatch("su"))?,
             sv: u8::try_from(u(5)?).map_err(|_| CborError::SchemaMismatch("sv"))?,
             m_sub,
-            q_sub,
             a_strip: a_strip.clone(),
             b_strip: b_strip.clone(),
             a_path: parse_path(get("pa")?)?,
             b_path: parse_path(get("pb")?)?,
-            sumcheck: SumcheckProofExt5 { claimed_sum, round_evals, final_f, final_g },
         })
     }
 }

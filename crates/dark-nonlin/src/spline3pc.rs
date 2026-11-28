@@ -1,22 +1,40 @@
 //! 3-Custodian Rotating-Dealer `DPF`-Shifted Taylor Splines with `B61Ext5` SPDZ Linear MACs.
 //!
-//! ## Privacy Threshold = 1 Corrupt Custodian
+//! ## Model
+//! Semi-honest privacy against 1 corrupt custodian, with a trusted dealer per gate who knows the MAC key.
 //! - Role rotation per gate `g`: `(Dealer = c, EvalA = (c+1)%3, EvalB = (c+2)%3)`.
 //! - Dealer `c` sends `u_c = x_c + r_c (mod 2^32)` ONE-WAY to `EvalA` and `EvalB`.
-//! - `EvalA` and `EvalB` exchange `u_A, u_B` ONLY with each other — NEVER back to Dealer `c`!
-//! - Malicious integrity: verifiable DPF unit seed-sum `sum_i DPF(i) == 1 (mod p61)` + ONE batched
-//!   `B61Ext5` SPDZ linear MAC check per layer (`1 / p61^5 < 2^-304` soundness, zero `Shout` overhead!).
+//! - `EvalA` and `EvalB` exchange `u_A, u_B` ONLY with each other, never back to Dealer `c`.
+//! - All correlated randomness (dealer masks, DPF root seeds, blinding pads, `r_low` shares, 2PC triples,
+//!   MAC preprocessing) comes from counters reserved on the context's [`crate::prg::DealerPrg`], so two
+//!   layers evaluated on one context never share a stream.
+//!
+//! ## What the MACs bind
+//! The dealer authenticates only values it sampled (`r_p + s_p`, and uniform `rho`s). Each wire's input share
+//! `x_p` and carry bit are authenticated by the owner broadcasting `v - rho` against a dealer-authenticated
+//! `[rho]` (see [`crate::spdz`]); no code in this module can read the MAC key. Each wire contributes the
+//! zero-check `[x_p] + [r_p + s_p] - 2^ring [carry_p] - (u_p + s_p)`, which opens to zero iff the
+//! broadcast `u_p` equals `x_p + r_p mod 2^ring` for the `x_p` the owner committed to. One batched
+//! Fiat–Shamir `B61Ext5` check per layer covers all gates. The DPF unit-sum check (`sum_i DPF(i) == 1`)
+//! catches a malformed leaf correction word; it does not prove the key is a unit vector at `-r_top`.
+//!
+//! ## PRGs
+//! The DPF GGM tree expands seeds with `TurboSHAKE128` ([`crate::dpf`]); every dealer stream and the
+//! Fiat–Shamir challenge use `TurboSHAKE256` ([`crate::turboshake`]).
 
 use crate::dpf::{dpf_eval_full_into, dpf_gen, DpfKey};
-use crate::field61::{fp61_add, fp61_mul, fp61_sub, AuthShare3, B61Ext5, P61};
+use crate::field61::{fp61_add, fp61_mul, fp61_neg, fp61_sub, AuthShare3, B61Ext5, P61};
+use crate::prg::DrawRange;
 use crate::tables::{SplineTable4096, BUCKET_BITS, FRAC_BITS, K_BUCKETS};
-use crate::turboshake::{ts256_domain_bytes, ts256_domain_words, ts256_fp61_vec};
+
+pub use crate::spdz::SpdzLayerContext;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SplineError {
     MalformedDpfUnitSum { gate: usize, got_sum: u64 },
     DealerBroadcastMismatch { gate: usize },
     SpdzMacCheckFailed { residual: B61Ext5, opened_sum: B61Ext5 },
+    ResidualCommitmentMismatch { party: usize },
 }
 
 /// Structural view observed by Dealer `c` during gate execution: contains ONLY blinded `pub_a, pub_b`
@@ -29,83 +47,6 @@ pub struct DealerTranscriptView {
 
 pub type SplineLayerResult = Result<(Vec<[u64; 3]>, Vec<DealerTranscriptView>, usize), SplineError>;
 
-#[derive(Clone, Debug)]
-pub struct SpdzLayerContext {
-    pub alpha_shares: [B61Ext5; 3],
-    pub prg_seed: [u8; 16],
-    zero_checks: Vec<AuthShare3>,
-}
-
-impl SpdzLayerContext {
-    pub fn new(master_seed: [u8; 16]) -> Self {
-        let a0 = B61Ext5(ts256_fp61_vec::<5>(&master_seed, b"dark-nonlin/spdz-alpha", 0));
-        let a1 = B61Ext5(ts256_fp61_vec::<5>(&master_seed, b"dark-nonlin/spdz-alpha", 1));
-        let a2 = B61Ext5(ts256_fp61_vec::<5>(&master_seed, b"dark-nonlin/spdz-alpha", 2));
-        Self { alpha_shares: [a0, a1, a2], prg_seed: master_seed, zero_checks: Vec::new() }
-    }
-
-    #[inline]
-    pub fn alpha(&self) -> B61Ext5 { self.alpha_shares[0].add(self.alpha_shares[1]).add(self.alpha_shares[2]) }
-
-    /// Domain-separated `TurboSHAKE256` authenticated scalar share generation (`0` byte reuse).
-    #[inline]
-    pub fn auth_det_scalar(prg_seed: &[u8; 16], alpha: B61Ext5, nonce: u64, clear_v: u64) -> AuthShare3 {
-        let v = clear_v % P61;
-        let st = ts256_fp61_vec::<12>(prg_seed, b"dark-nonlin/spdz-auth", nonce);
-        let r0 = st[0];
-        let r1 = st[1];
-        let r2 = fp61_sub(v, fp61_add(r0, r1));
-        let m0 = B61Ext5([st[2], st[3], st[4], st[5], st[6]]);
-        let m1 = B61Ext5([st[7], st[8], st[9], st[10], st[11]]);
-        let m2 = alpha.scale_base(v).sub(m0).sub(m1);
-        AuthShare3 { val: [r0, r1, r2], mac: [m0, m1, m2] }
-    }
-
-    /// Execute ONE parallelized batched `B61Ext5` SPDZ linear MAC check across all recorded layer broadcasts.
-    pub fn verify_layer_batch(&self, challenge_seed: &[u8]) -> Result<(), SplineError> {
-        let ch_slice = &challenge_seed[..challenge_seed.len().min(64)];
-        let n = self.zero_checks.len();
-        let workers = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).min(24);
-        let eval_slice = |base: usize, zs: &[AuthShare3]| -> (B61Ext5, [B61Ext5; 3]) {
-            let mut os = B61Ext5::ZERO;
-            let mut ma = [B61Ext5::ZERO; 3];
-            for (b3, trio) in zs.chunks(3).enumerate() {
-                let raw15 = ts256_fp61_vec::<15>(ch_slice, b"dark-nonlin/spdz-chal3", (base / 3 + b3) as u64 + 1);
-                for (sub, z) in trio.iter().enumerate() {
-                    let chi = B61Ext5(raw15[5 * sub..5 * (sub + 1)].try_into().unwrap());
-                    let z_open = fp61_add(fp61_add(z.val[0], z.val[1]), z.val[2]);
-                    os = os.add(chi.scale_base(z_open));
-                    for (acc, &zm) in ma.iter_mut().zip(z.mac.iter()) { *acc = acc.add(chi.mul(zm)); }
-                }
-            }
-            (os, ma)
-        };
-        let (opened_sum, mac_acc) = if n >= 96 && workers > 1 {
-            let chunk = (n.div_ceil(workers * 3)) * 3;
-            std::thread::scope(|s| {
-                let hs: Vec<_> = self.zero_checks.chunks(chunk).enumerate().map(|(ci, ch)| s.spawn(move || eval_slice(ci * chunk, ch))).collect();
-                let (mut os, mut ma) = (B61Ext5::ZERO, [B61Ext5::ZERO; 3]);
-                for h in hs {
-                    let (o, m) = h.join().unwrap();
-                    os = os.add(o);
-                    for k in 0..3 { ma[k] = ma[k].add(m[k]); }
-                }
-                (os, ma)
-            })
-        } else {
-            eval_slice(0, &self.zero_checks)
-        };
-        let mut residual = B61Ext5::ZERO;
-        for (&acc, &ash) in mac_acc.iter().zip(self.alpha_shares.iter()) {
-            residual = residual.add(acc.sub(ash.mul(opened_sum)));
-        }
-        if opened_sum != B61Ext5::ZERO || residual != B61Ext5::ZERO {
-            return Err(SplineError::SpdzMacCheckFailed { residual, opened_sum });
-        }
-        Ok(())
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct FaultInjection {
     pub corrupt_dpf_leaf_delta: Option<(usize, u64)>,
@@ -113,7 +54,65 @@ pub struct FaultInjection {
     pub corrupt_eval_a_hide_clear: bool,
 }
 
-type GateChunkResult = Result<Vec<([u64; 3], DealerTranscriptView, [AuthShare3; 3], usize)>, SplineError>;
+pub(crate) type GateChunkResult = Result<Vec<([u64; 3], DealerTranscriptView, [AuthShare3; 3], usize)>, SplineError>;
+
+/// One wire of a gate: party `p`'s input share `x_p`, dealer mask `r_p`, broadcast `u_w`, blind `s_bl`.
+#[derive(Clone, Copy)]
+pub(crate) struct Wire {
+    pub(crate) party: usize,
+    pub(crate) x_p: u32,
+    pub(crate) r_p: u32,
+    pub(crate) u_w: u32,
+    pub(crate) s_bl: u64,
+}
+
+/// Authenticated zero-check for one wire (`k` indexes the wire within the layer's auth reservation).
+#[inline]
+pub(crate) fn wire_zero_check(ctx: &SpdzLayerContext, auth: &DrawRange, k: u64, w: Wire, ring_bits: u32) -> AuthShare3 {
+    let alpha_sh = ctx.alpha_shares();
+    let carry = ((w.x_p as u64 + w.r_p as u64) >> ring_bits) & 1;
+    let (rho_x_sh, rho_x) = ctx.dealer_auth_random(auth, b"dark-nonlin/spline/auth-x-input", k);
+    let (rho_k_sh, rho_k) = ctx.dealer_auth_random(auth, b"dark-nonlin/spline/auth-carry-input", k);
+    // Owner broadcasts `x_p - rho_x` and `carry - rho_k`; everyone adds them with their own `alpha_p`.
+    let x_auth = rho_x_sh.add_public(fp61_sub(w.x_p as u64, rho_x), alpha_sh);
+    let k_auth = rho_k_sh.add_public(fp61_sub(carry, rho_k), alpha_sh);
+    let rs_auth = ctx.dealer_auth(auth, b"dark-nonlin/spline/auth-dealer-mask", k, fp61_add(w.r_p as u64, w.s_bl));
+    let pub_u = fp61_add(w.u_w as u64, w.s_bl);
+    x_auth.add(rs_auth).sub(k_auth.scale(1u64 << ring_bits)).add_public(fp61_neg(pub_u), alpha_sh)
+}
+
+pub(crate) fn run_gates(
+    n: usize,
+    ctx: &mut SpdzLayerContext,
+    eval_chunk: impl Fn(&SpdzLayerContext, &DrawRange, &DrawRange, usize, usize) -> GateChunkResult + Sync,
+) -> SplineLayerResult {
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new(), 0));
+    }
+    let ctx_ro: &SpdzLayerContext = ctx;
+    let gate_rng = ctx_ro.prg().reserve(n as u64);
+    let auth_rng = ctx_ro.prg().reserve(3 * n as u64);
+    let workers = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).min(24);
+    let results: Vec<_> = if n >= 16 && workers > 1 {
+        let chunk = n.div_ceil(workers);
+        let f = &eval_chunk;
+        let (g, a) = (&gate_rng, &auth_rng);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..n).step_by(chunk).map(|lo| s.spawn(move || f(ctx_ro, g, a, lo, (lo + chunk).min(n)))).collect();
+            let mut all = Vec::with_capacity(n);
+            for h in handles { all.extend(h.join().unwrap()?); }
+            Ok(all)
+        })?
+    } else {
+        eval_chunk(ctx_ro, &gate_rng, &auth_rng, 0, n)?
+    };
+
+    let (mut outputs, mut views, mut kb_out) = (Vec::with_capacity(n), Vec::with_capacity(n), 0);
+    let mut zs = Vec::with_capacity(3 * n);
+    for (y, v, z, kb) in results { outputs.push(y); views.push(v); zs.extend_from_slice(&z); kb_out = kb; }
+    ctx.record_zero_checks(&zs);
+    Ok((outputs, views, kb_out))
+}
 
 pub fn eval_spline_layer_3pc(
     table: &SplineTable4096,
@@ -121,30 +120,24 @@ pub fn eval_spline_layer_3pc(
     ctx: &mut SpdzLayerContext,
     faults: &FaultInjection,
 ) -> SplineLayerResult {
-    let n = x_shares.len();
-    let (alpha_full, alpha_sh, prg_seed) = (ctx.alpha(), ctx.alpha_shares, ctx.prg_seed);
-    let workers = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).min(24);
-
-    let eval_chunk = |base_gate: usize, chunk_xs: &[[u32; 3]]| -> GateChunkResult {
+    run_gates(x_shares.len(), ctx, |ctx, rng, auth, lo, hi| {
         let mut vec_a = vec![0u64; K_BUCKETS];
         let mut vec_b = vec![0u64; K_BUCKETS];
-        let mut out = Vec::with_capacity(chunk_xs.len());
-        let two_pow_32 = (1u64 << 32) % P61;
+        let mut out = Vec::with_capacity(hi - lo);
 
-        for (off, xs) in chunk_xs.iter().enumerate() {
-            let gate = base_gate + off;
+        for (gate, xs) in x_shares.iter().enumerate().take(hi).skip(lo) {
             let g64 = gate as u64;
             let (c, a, b) = (gate % 3, (gate + 1) % 3, (gate + 2) % 3);
 
-            // 1. Independent TurboSHAKE256 stream for dealer ring masks `(r_a, r_b, r_c)`
-            let dm = ts256_domain_words::<2>(&prg_seed, b"dark-nonlin/spline/dealer-mask", g64);
+            // 1. Dealer ring masks `(r_a, r_b, r_c)`
+            let dm = rng.words::<2>(b"dark-nonlin/spline/dealer-mask", g64);
             let (r_a, r_b, r_c) = (dm[0] as u32, (dm[0] >> 32) as u32, dm[1] as u32);
             let r_full = r_a.wrapping_add(r_b).wrapping_add(r_c);
             let alpha_idx = (K_BUCKETS - ((r_full >> FRAC_BITS) as usize)) & (K_BUCKETS - 1);
             let r_low = (r_full & ((1u32 << FRAC_BITS) - 1)) as u64;
 
-            // 2. Independent TurboSHAKE256 stream for DPF root seeds `(seed0, seed1)`
-            let dpf_bytes = ts256_domain_bytes::<32>(&prg_seed, b"dark-nonlin/spline/dpf-seeds", g64);
+            // 2. DPF root seeds `(seed0, seed1)`
+            let dpf_bytes = rng.bytes::<32>(b"dark-nonlin/spline/dpf-seeds", g64);
             let seed0: [u8; 16] = dpf_bytes[0..16].try_into().unwrap();
             let seed1: [u8; 16] = dpf_bytes[16..32].try_into().unwrap();
             let (mut k_a, k_b): (DpfKey, DpfKey) = dpf_gen(BUCKET_BITS, alpha_idx, 1, P61, seed0, seed1);
@@ -157,24 +150,21 @@ pub fn eval_spline_layer_3pc(
             let u_a_wire = match faults.corrupt_eval_a_u_delta { Some((fg, d)) if fg == gate => u_a_honest.wrapping_add(d), _ => u_a_honest };
             let hat_x = u_a_wire.wrapping_add(u_b_honest).wrapping_add(u_c);
 
-            // 3. Independent TurboSHAKE256 stream for evaluator transcript blinding pads `(s_a, s_b)`
-            let blinds = ts256_fp61_vec::<2>(&prg_seed, b"dark-nonlin/spline/blind-pads", g64);
+            // 3. Evaluator transcript blinding pads `(s_a, s_b)`
+            let blinds = rng.fp61::<2>(b"dark-nonlin/spline/blind-pads", g64);
             let (s_a_clear, s_b_clear) = (blinds[0], blinds[1]);
             let view = DealerTranscriptView { blinded_pub_a: fp61_add(u_a_wire as u64, s_a_clear), blinded_pub_b: fp61_add(u_b_honest as u64, s_b_clear) };
 
-            let wires = [(c, xs[c], r_c, u_c, 0u64), (a, xs[a], r_a, u_a_wire, s_a_clear), (b, xs[b], r_b, u_b_honest, s_b_clear)];
+            let wires = [
+                Wire { party: c, x_p: xs[c], r_p: r_c, u_w: u_c, s_bl: 0 },
+                Wire { party: a, x_p: xs[a], r_p: r_a, u_w: u_a_wire, s_bl: s_a_clear },
+                Wire { party: b, x_p: xs[b], r_p: r_b, u_w: u_b_honest, s_bl: s_b_clear },
+            ];
             let z_arr = std::array::from_fn(|wi| {
-                let (p_idx, x_p, r_p, u_w, s_bl) = wires[wi];
-                let base_n = g64 * 16 + (wi as u64) * 4 + 1;
-                let auth_x = SpdzLayerContext::auth_det_scalar(&prg_seed, alpha_full, base_n, x_p as u64);
-                let auth_r = SpdzLayerContext::auth_det_scalar(&prg_seed, alpha_full, base_n + 1, r_p as u64);
-                let auth_s = SpdzLayerContext::auth_det_scalar(&prg_seed, alpha_full, base_n + 2, s_bl);
-                let auth_k = SpdzLayerContext::auth_det_scalar(&prg_seed, alpha_full, base_n + 3, ((x_p as u64 + r_p as u64) >> 32) & 1);
-                let zero_sh = AuthShare3 { val: [0; 3], mac: [B61Ext5::ZERO; 3] };
-                let neg_u = zero_sh.sub(zero_sh.add_public(fp61_add(u_w as u64, s_bl), &alpha_sh)).add(auth_s);
-                let mut z = auth_x.add(auth_r).add(neg_u).sub(auth_k.scale(two_pow_32));
-                if p_idx == a && faults.corrupt_eval_a_hide_clear && u_w != u_a_honest {
-                    z.val[a] = fp61_add(z.val[a], fp61_sub(u_w as u64, u_a_honest as u64));
+                let w = wires[wi];
+                let mut z = wire_zero_check(ctx, auth, 3 * g64 + wi as u64, w, 32);
+                if w.party == a && faults.corrupt_eval_a_hide_clear && w.u_w != u_a_honest {
+                    z.val[a] = fp61_add(z.val[a], fp61_sub(w.u_w as u64, u_a_honest as u64));
                 }
                 z
             });
@@ -193,29 +183,13 @@ pub fn eval_spline_layer_3pc(
                 a0_b = fp61_add(a0_b, fp61_mul(vec_b[i], table.a0[idx]));
                 a1_b = fp61_add(a1_b, fp61_mul(vec_b[i], table.a1[idx]));
             }
-            // 4. Independent TurboSHAKE256 streams for `r_low` share and Beaver triple
-            let rlow_sh0 = ts256_fp61_vec::<1>(&prg_seed, b"dark-nonlin/spline/rlow-share", g64)[0];
-            let bv = ts256_fp61_vec::<5>(&prg_seed, b"dark-nonlin/spline/beaver-2pc", g64);
+            // 4. `r_low` share and 2PC Beaver triple
+            let rlow_sh0 = rng.fp61::<1>(b"dark-nonlin/spline/rlow-share", g64)[0];
+            let bv = rng.fp61::<5>(b"dark-nonlin/spline/beaver-2pc", g64);
             out.push((eval_linear_term(c, a, b, a0_a, a0_b, a1_a, a1_b, hat_low, r_low, rlow_sh0, &bv), view, z_arr, kb));
         }
         Ok(out)
-    };
-
-    let results: Vec<_> = if n >= 16 && workers > 1 {
-        let chunk = n.div_ceil(workers);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = x_shares.chunks(chunk).enumerate().map(|(ci, ch)| s.spawn(move || eval_chunk(ci * chunk, ch))).collect();
-            let mut all = Vec::with_capacity(n);
-            for h in handles { all.extend(h.join().unwrap()?); }
-            Ok(all)
-        })?
-    } else {
-        eval_chunk(0, x_shares)?
-    };
-
-    let (mut outputs, mut views, mut kb_out) = (Vec::with_capacity(n), Vec::with_capacity(n), 0);
-    for (y, v, zs, kb) in results { outputs.push(y); views.push(v); ctx.zero_checks.extend_from_slice(&zs); kb_out = kb; }
-    Ok((outputs, views, kb_out))
+    })
 }
 
 #[inline]
@@ -249,30 +223,24 @@ pub fn eval_quad_spline_layer_3pc(
     ctx: &mut SpdzLayerContext,
     faults: &FaultInjection,
 ) -> SplineLayerResult {
-    let n = x_shares.len();
-    let (alpha_full, alpha_sh, prg_seed) = (ctx.alpha(), ctx.alpha_shares, ctx.prg_seed);
-    let workers = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).min(24);
-
-    let eval_chunk = |base_gate: usize, chunk_xs: &[[u32; 3]]| -> GateChunkResult {
+    run_gates(x_shares.len(), ctx, |ctx, rng, auth, lo, hi| {
         let mut vec_a = [0u64; K_QUAD_BUCKETS];
         let mut vec_b = [0u64; K_QUAD_BUCKETS];
-        let mut out = Vec::with_capacity(chunk_xs.len());
-        let two_pow_ring = 1u64 << QUAD_RING_BITS;
+        let mut out = Vec::with_capacity(hi - lo);
         let frac_mask = (1u32 << QUAD_FRAC_BITS) - 1;
 
-        for (off, xs) in chunk_xs.iter().enumerate() {
-            let gate = base_gate + off;
+        for (gate, xs) in x_shares.iter().enumerate().take(hi).skip(lo) {
             let g64 = gate as u64;
             let (c, a, b) = (gate % 3, (gate + 1) % 3, (gate + 2) % 3);
 
-            let dm = ts256_domain_words::<2>(&prg_seed, b"dark-nonlin/qspline/dealer-mask", g64);
+            let dm = rng.words::<2>(b"dark-nonlin/qspline/dealer-mask", g64);
             let (r_a, r_b, r_c) = (dm[0] as u32 & QUAD_RING_MASK, (dm[0] >> 32) as u32 & QUAD_RING_MASK, dm[1] as u32 & QUAD_RING_MASK);
             let r_full = r_a.wrapping_add(r_b).wrapping_add(r_c) & QUAD_RING_MASK;
             let alpha_idx = (K_QUAD_BUCKETS - ((r_full >> QUAD_FRAC_BITS) as usize)) & (K_QUAD_BUCKETS - 1);
             let r_low = (r_full & frac_mask) as u64;
             let r_low_sq = (r_low * r_low) % P61;
 
-            let dpf_bytes = ts256_domain_bytes::<32>(&prg_seed, b"dark-nonlin/qspline/dpf-seeds", g64);
+            let dpf_bytes = rng.bytes::<32>(b"dark-nonlin/qspline/dpf-seeds", g64);
             let seed0: [u8; 16] = dpf_bytes[0..16].try_into().unwrap();
             let seed1: [u8; 16] = dpf_bytes[16..32].try_into().unwrap();
             let (mut k_a, k_b): (DpfKey, DpfKey) = dpf_gen(QUAD_BUCKET_BITS, alpha_idx, 1, P61, seed0, seed1);
@@ -290,23 +258,23 @@ pub fn eval_quad_spline_layer_3pc(
             };
             let hat_x = u_a_wire.wrapping_add(u_b_honest).wrapping_add(u_c) & QUAD_RING_MASK;
 
-            let blinds = ts256_fp61_vec::<2>(&prg_seed, b"dark-nonlin/qspline/blind-pads", g64);
+            let blinds = rng.fp61::<2>(b"dark-nonlin/qspline/blind-pads", g64);
             let (s_a_clear, s_b_clear) = (blinds[0], blinds[1]);
             let view = DealerTranscriptView {
                 blinded_pub_a: fp61_add(u_a_wire as u64, s_a_clear),
                 blinded_pub_b: fp61_add(u_b_honest as u64, s_b_clear),
             };
 
-            let wires = [(c, xs[c], r_c, u_c, 0u64), (a, xs[a], r_a, u_a_wire, s_a_clear), (b, xs[b], r_b, u_b_honest, s_b_clear)];
+            let wires = [
+                Wire { party: c, x_p: xs[c], r_p: r_c, u_w: u_c, s_bl: 0 },
+                Wire { party: a, x_p: xs[a], r_p: r_a, u_w: u_a_wire, s_bl: s_a_clear },
+                Wire { party: b, x_p: xs[b], r_p: r_b, u_w: u_b_honest, s_bl: s_b_clear },
+            ];
             let z_arr = std::array::from_fn(|wi| {
-                let (p_idx, x_p, r_p, u_w, s_bl) = wires[wi];
-                let carry_k = ((x_p + r_p) >> QUAD_RING_BITS) as u64;
-                let lhs_v = fp61_sub(fp61_add(fp61_add(x_p as u64, r_p as u64), s_bl), carry_k * two_pow_ring);
-                let auth_lhs = SpdzLayerContext::auth_det_scalar(&prg_seed, alpha_full, (1u64 << 56) + g64 * 4 + wi as u64, lhs_v);
-                let zero_sh = AuthShare3 { val: [0; 3], mac: [B61Ext5::ZERO; 3] };
-                let mut z = auth_lhs.sub(zero_sh.add_public(fp61_add(u_w as u64, s_bl), &alpha_sh));
-                if p_idx == a && faults.corrupt_eval_a_hide_clear && u_w != u_a_honest {
-                    z.val[a] = fp61_add(z.val[a], fp61_sub(u_w as u64, u_a_honest as u64));
+                let w = wires[wi];
+                let mut z = wire_zero_check(ctx, auth, 3 * g64 + wi as u64, w, QUAD_RING_BITS as u32);
+                if w.party == a && faults.corrupt_eval_a_hide_clear && w.u_w != u_a_honest {
+                    z.val[a] = fp61_add(z.val[a], fp61_sub(w.u_w as u64, u_a_honest as u64));
                 }
                 z
             });
@@ -327,33 +295,17 @@ pub fn eval_quad_spline_layer_3pc(
                 c1_b = fp61_add(c1_b, fp61_mul(vec_b[i], table.c1[idx]));
                 c2_b = fp61_add(c2_b, fp61_mul(vec_b[i], table.c2[idx]));
             }
-            let r_sh = ts256_fp61_vec::<2>(&prg_seed, b"dark-nonlin/qspline/rlow-shares", g64);
-            let bv = ts256_fp61_vec::<10>(&prg_seed, b"dark-nonlin/qspline/beaver-quad", g64);
+            let r_sh = rng.fp61::<2>(b"dark-nonlin/qspline/rlow-shares", g64);
+            let bv = rng.fp61::<10>(b"dark-nonlin/qspline/beaver-quad", g64);
             let y = eval_quad_term(c, a, b, c0_a, c0_b, c1_a, c1_b, c2_a, c2_b, hat_low, r_low, r_low_sq, &r_sh, &bv);
             out.push((y, view, z_arr, kb));
         }
         Ok(out)
-    };
-
-    let results: Vec<_> = if n >= 16 && workers > 1 {
-        let chunk = n.div_ceil(workers);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = x_shares.chunks(chunk).enumerate().map(|(ci, ch)| s.spawn(move || eval_chunk(ci * chunk, ch))).collect();
-            let mut all = Vec::with_capacity(n);
-            for h in handles { all.extend(h.join().unwrap()?); }
-            Ok(all)
-        })?
-    } else {
-        eval_chunk(0, x_shares)?
-    };
-
-    let (mut outputs, mut views, mut kb_out) = (Vec::with_capacity(n), Vec::with_capacity(n), 0);
-    for (y, v, zs, kb) in results { outputs.push(y); views.push(v); ctx.zero_checks.extend_from_slice(&zs); kb_out = kb; }
-    Ok((outputs, views, kb_out))
+    })
 }
 
 #[inline]
-fn beaver_mul_2pc(x_a: u64, x_b: u64, y_a: u64, y_b: u64, bv5: &[u64]) -> (u64, u64) {
+pub(crate) fn beaver_mul_2pc(x_a: u64, x_b: u64, y_a: u64, y_b: u64, bv5: &[u64]) -> (u64, u64) {
     let (ba_a, ba_b, bb_a, bb_b, bc_a) = (bv5[0], bv5[1], bv5[2], bv5[3], bv5[4]);
     let bc_b = fp61_sub(fp61_mul(fp61_add(ba_a, ba_b), fp61_add(bb_a, bb_b)), bc_a);
     let e = fp61_add(fp61_sub(x_a, ba_a), fp61_sub(x_b, ba_b));

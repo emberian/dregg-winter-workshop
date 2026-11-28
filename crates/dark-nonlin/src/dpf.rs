@@ -192,3 +192,82 @@ pub fn dpf_eval_full(key: &DpfKey) -> Vec<u64> {
     dpf_eval_full_into(key, &mut out);
     out
 }
+
+/// Batched `EvalFull` of four keys sharing `domain_bits` and `modulus`: level `l` of all four GGM trees is
+/// expanded node-by-node with one 4-way `Keccak-p[1600, 12]` call per node index, so the 4-way permutation runs
+/// from the root down (a single key's [`dpf_eval_full_into`] can only use it once a level has 4 nodes).
+/// Output `outs[k]` equals `dpf_eval_full(keys[k])`.
+pub fn dpf_eval_full_batch4(keys: [&DpfKey; 4], outs: [&mut [u64]; 4]) {
+    let domain_bits = keys[0].domain_bits;
+    let m = keys[0].modulus;
+    assert!(keys.iter().all(|k| k.domain_bits == domain_bits && k.modulus == m));
+    let depth = domain_bits - DPF_LEAF_BITS;
+    let leaves = 1usize << depth;
+    assert!(outs.iter().all(|o| o.len() == leaves * DPF_LEAF_SLOTS));
+    let mut cur: Vec<[([u8; 16], bool); 4]> = vec![std::array::from_fn(|k| (keys[k].root_seed, keys[k].party == 1))];
+    let mut next: Vec<[([u8; 16], bool); 4]> = Vec::with_capacity(leaves);
+    for lvl in 0..depth {
+        next.clear();
+        let cw: [(bool, bool, &[u8; 16]); 4] = std::array::from_fn(|k| {
+            let key = keys[k];
+            (((key.t_cw_packed >> (2 * lvl)) & 1) != 0, ((key.t_cw_packed >> (2 * lvl + 1)) & 1) != 0, &key.s_cw[lvl])
+        });
+        for node in &cur {
+            let ch = prg_ggm_children_x4(&std::array::from_fn(|k| node[k].0), DOM_DPF_TREE);
+            let mut left = [([0u8; 16], false); 4];
+            let mut right = [([0u8; 16], false); 4];
+            for k in 0..4 {
+                let (mut sl, mut tl, mut sr, mut tr) = ch[k];
+                if node[k].1 {
+                    let (cwl, cwr, cws) = cw[k];
+                    sl = xor16(&sl, cws);
+                    tl ^= cwl;
+                    sr = xor16(&sr, cws);
+                    tr ^= cwr;
+                }
+                left[k] = (sl, tl);
+                right[k] = (sr, tr);
+            }
+            next.push(left);
+            next.push(right);
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    for (idx, node) in cur.iter().enumerate() {
+        let raws = prg_leaf_words8_x4(&std::array::from_fn(|k| node[k].0), DOM_DPF_LEAF);
+        for k in 0..4 {
+            let (key, t) = (keys[k], node[k].1);
+            let dst = &mut outs[k][idx * DPF_LEAF_SLOTS..(idx + 1) * DPF_LEAF_SLOTS];
+            for j in 0..DPF_LEAF_SLOTS {
+                let mut v = if m == 0 { raws[k][j] as u64 } else { (raws[k][j] % m as u128) as u64 };
+                if t {
+                    v = ring_add(v, key.leaf_cw[j], m);
+                }
+                dst[j] = if key.party == 1 { ring_neg(v, m) } else { v };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod batch4_tests {
+    use super::*;
+
+    #[test]
+    fn batch4_eval_full_matches_single_key_eval_full() {
+        for &(bits, m) in &[(3usize, 0u64), (6, (1u64 << 61) - (1u64 << 54) + 1), (8, 1u64 << 22), (11, 0)] {
+            let keys: Vec<DpfKey> = (0..4)
+                .map(|i| {
+                    let (k0, k1) = dpf_gen(bits, (i * 37 + 5) % (1 << bits), 1 + i as u64, m, [i as u8; 16], [0x80 | i as u8; 16]);
+                    if i % 2 == 0 { k0 } else { k1 }
+                })
+                .collect();
+            let mut outs = vec![vec![0u64; 1 << bits]; 4];
+            let [o0, o1, o2, o3] = &mut outs[..] else { unreachable!() };
+            dpf_eval_full_batch4([&keys[0], &keys[1], &keys[2], &keys[3]], [o0, o1, o2, o3]);
+            for (k, o) in keys.iter().zip(&outs) {
+                assert_eq!(o, &dpf_eval_full(k), "bits {bits}");
+            }
+        }
+    }
+}

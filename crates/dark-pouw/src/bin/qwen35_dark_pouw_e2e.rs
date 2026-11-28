@@ -3,36 +3,39 @@
 //!   - Real cached `Qwen/Qwen3.5-0.8B-Base` `BF16` weights & `248,320`-vocab BPE tokenizer,
 //!   - 3-Custodian Verifiable `RMSNorm` & `SiLU` `DPF`-shifted Taylor splines (`dark-nonlin`, `B61Ext5` SPDZ MACs,
 //!     domain-separated `TurboSHAKE256` CSPRNG, `0` `f64` ops on secret shares),
-//!   - 3-Custodian Threshold RLWE Key Shares `s = s_0 + s_1 + s_2`, Share Encryption (`b_p = m_p*Delta - s_p*a + e_p`
-//!     with secret per-custodian `seed_e_p` disjoint from `seed_a`), and Distributed Decryption Back to Shares,
+//!   - 3-Custodian Threshold RLWE Key Shares `s = s_0 + s_1 + s_2` (dealer keygen from a fixed benchmark seed),
+//!     Share Encryption (`b_p = m_p*Delta - s_p*a + e_p`; `seed_a`, every `seed_e_p` and every decryption mask
+//!     seed drawn from OS entropy per encryption), and Distributed Decryption Back to Shares,
 //!   - Pre-committed difficulty target mining (`r = 128`) vs `solve_plane_stacked_cheater` cache-reuse attack,
-//!   - Winning sub-tile proofs (`cbor.rs` dCBOR vs `flat_wire.rs`) + full-matrix `B61Ext5` Freivalds settlement (`0` SK calls),
+//!   - Winning sub-tile strip openings (`cbor.rs` dCBOR vs `flat_wire.rs`) + exact-integer settlement of every
+//!     projection (range check + Freivalds modulo `p61` and `M61`, `0` SK calls),
 //!   - Full 24-layer `Qwen3.5-0.8B-Base` next-token completion + machine-verified JSON output (`validation/results/`).
 
 #[path = "../flat_wire.rs"]
 mod flat_wire;
 
-use dark_nonlin::field61::{fp61_add, fp61_from_i64, fp61_mul, fp61_sub};
+use dark_nonlin::field61::{fp61_add, fp61_mul};
 use dark_nonlin::rmsnorm::{eval_rmsnorm_3pc, mul_fp61_3pc_ts256, share_f64_vec_q20};
 use dark_nonlin::spline3pc::{eval_quad_spline_layer_3pc, eval_spline_layer_3pc, FaultInjection, SpdzLayerContext};
-use dark_nonlin::tables::{SplineTable256Quad, SplineTable4096, QUAD_RING_MASK};
-use dark_nonlin::turboshake::{ts256_domain_words, ts256_fp61_vec};
+use dark_nonlin::tables::{SplineTable256Quad, SplineTable4096, QUAD_RING_BITS};
+use dark_nonlin::convert::{fp61_to_z128_3pc, rescale_fp61_3pc, rescale_fp61_to_i128_3pc};
+use dark_nonlin::prg::DealerPrg;
 use dark_pouw::cheater::{solve_plane_honest, solve_plane_stacked_cheater};
-use dark_pouw::compact_mlwe::{CompactMlweActCt, CompactMlweKeyShare, CompactWeightHint};
+use dark_pouw::compact_mlwe::{CompactMlweActCt, CompactMlweKey, CompactWeightHint, D_LWE, SAMPLE_CAP};
 use dark_pouw::field::{Prime, PRIMES18};
 use dark_pouw::par::{num_threads, par_map, set_num_threads};
 use dark_pouw::pouw::{bare_plane, DigestMode, Dims, Header, Job, TranscriptMode};
-use dark_pouw::proof_freivalds::{freivalds_mod_p61_ext5, prove_winning_tile, verify_winning_tile, WinningTileProof};
+use dark_pouw::proof_freivalds::{integer_gemm_bound, prove_winning_tile, settle_integer_gemm, verify_winning_tile, WinningTileProof};
 use dark_pouw::subring_ct_pt::{
-    keygen_pt6_3custodian, Pt6SecretKey, SeededPt6ActCt, SubringPt6Ctx, PRIMES6_PT, Q_PT6, RING_N_PT,
+    keygen_pt6_3custodian, Pt6CustodianKeys, SeededPt6ActCt, SubringPt6Ctx, PRIMES6_PT, Q_PT6,
 };
-use dark_pouw::xof::{ds, Digest, Ts};
+use dark_pouw::xof::{ds, Digest, SeedSource, Ts};
 use hfhss_benches::qwen35_bridge::{
     discover_hf_cache_snapshot, snapshot_dir_from_env, QwenBpeTokenizer, SafetensorsShard,
     QWEN35_CONV_W, QWEN35_D_FF, QWEN35_D_MODEL, QWEN35_QKV_DIM, QWEN35_RMS_EPS,
     QWEN35_SAFETENSORS, QWEN35_TOKENIZER, QWEN35_VOCAB,
 };
-use hfhss_benches::{reduce_p61_u128, GDN_DIM, GDN_HEADS, P61};
+use hfhss_benches::{GDN_DIM, GDN_HEADS, P61};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -52,7 +55,7 @@ const PROMPTS: [(&str, &str); 3] = [
     ),
 ];
 
-/// Exact 9-plane `u128` Garner CRT (`Q_PT9 ~ 2^70.47`) lifting `A_centered * W_int8` over `Z` -> `mod p61`.
+/// Exact 9-plane `u128` Garner CRT (`Q_PT9 ~ 2^70.47`) lifting `A_centered * W_int8` to the centered integer.
 pub struct Exact9PlaneCrt {
     pub primes: [Prime; 9],
     inv: [[u32; 9]; 9],
@@ -81,8 +84,9 @@ impl Exact9PlaneCrt {
         Self { primes, inv, q_pt9 }
     }
 
+    /// The unique integer in `(-Q_PT9/2, Q_PT9/2]` with the given 9 residues.
     #[inline]
-    pub fn reconstruct_mod_p61(&self, res: &[u32; 9]) -> u64 {
+    pub fn reconstruct_centered_i128(&self, res: &[u32; 9]) -> i128 {
         let mut v = *res;
         for j in 0..9 {
             let vj = v[j];
@@ -95,13 +99,33 @@ impl Exact9PlaneCrt {
         for k in (0..8).rev() {
             acc = acc * (PRIMES9[k] as u128) + (v[k] as u128);
         }
-        if acc > self.q_pt9 / 2 {
-            let mag = reduce_p61_u128(self.q_pt9 - acc);
-            if mag == 0 { 0 } else { P61 - mag }
-        } else {
-            reduce_p61_u128(acc)
-        }
+        if acc > self.q_pt9 / 2 { -((self.q_pt9 - acc) as i128) } else { acc as i128 }
     }
+}
+
+/// Settle the miner's 9-plane output over `Z`: lift every entry to `(-Q_PT9/2, Q_PT9/2]`, then require
+/// `|X_ij| <= K * (Q_PT6 - 1)/2 * 127` and `X = A_centered * W` modulo both `p61` and `M61`. Since that bound is
+/// below `Q_PT9/2`, an accepted output fixes every plane residue, including the six the custodians decrypt.
+/// Returns `(crt9_ms, settle_ms)`.
+fn settle_9plane_output(
+    crt9: &Exact9PlaneCrt, outs9: &[Vec<u32>], a_centered: &[i64], w: &QuantWeight, d: &Dims, root: &Digest, plant_tooth: bool,
+) -> (f64, f64) {
+    let a_abs_max = Q_PT6 / 2;
+    let bound = integer_gemm_bound(d.k, a_abs_max).expect("range bound fits u128");
+    assert!(bound < crt9.q_pt9 / 2, "range bound {bound} not below Q_PT9/2: 9 planes cannot pin X");
+    let tcrt = Instant::now();
+    let x = par_map(d.m * d.n, |idx| crt9.reconstruct_centered_i128(&std::array::from_fn(|t| outs9[t][idx])));
+    let crt9_ms = tcrt.elapsed().as_secs_f64() * 1e3;
+    let tfr = Instant::now();
+    assert!(settle_integer_gemm(a_centered, &w.b_int8, &x, d.m, d.k, d.n, a_abs_max, root), "integer settlement rejected honest miner output");
+    let settle_ms = tfr.elapsed().as_secs_f64() * 1e3;
+    if plant_tooth {
+        // `X + p61` at non-stride index 1: invisible modulo `p61`, a different phase modulo `Q_PT6`.
+        let mut bad = x.clone();
+        bad[1] += if bad[1] > 0 { -(P61 as i128) } else { P61 as i128 };
+        assert!(!settle_integer_gemm(a_centered, &w.b_int8, &bad, d.m, d.k, d.n, a_abs_max, root));
+    }
+    (crt9_ms, settle_ms)
 }
 
 pub struct QuantWeight {
@@ -111,7 +135,6 @@ pub struct QuantWeight {
     pub b_int8: Vec<i8>,
     pub col_scales: Vec<f64>,
     pub w_planes9: Vec<Vec<u8>>,
-    pub w_p61: Vec<u64>,
 }
 
 impl QuantWeight {
@@ -129,8 +152,7 @@ impl QuantWeight {
             }
         }
         let w_planes9 = crt9.primes.iter().map(|f| b_int8.iter().map(|&w| f.from_i64(w as i64) as u8).collect()).collect();
-        let w_p61 = b_int8.iter().map(|&w| (w as i64).rem_euclid(P61 as i64) as u64).collect();
-        Self { name: name.into(), k_pad, n_pad, b_int8, col_scales, w_planes9, w_p61 }
+        Self { name: name.into(), k_pad, n_pad, b_int8, col_scales, w_planes9 }
     }
 }
 
@@ -167,89 +189,74 @@ pub fn check_ct_uniformity(ct: &SeededPt6ActCt) -> CtUniformityStats {
     }
 }
 
-/// Rotating-Dealer 3PC unwrap of signed `Fp61` shares (`|val| < 2^48`) into 3-of-3 `i64` shares shifted right by `shift`.
-pub fn rescale_fp61_to_int_shares_3pc(sh_fp: &[[u64; 3]], shift: u32, seed: &[u8], label: &[u8]) -> Vec<[i64; 3]> {
-    let half_s = if shift > 0 { 1i64 << (shift - 1) } else { 0 };
-    sh_fp
-        .iter()
+/// `i64` output shares carry `z2k_to_int_3pc` masks of `out_bits + 41` bits plus a zero-sharing of the same width.
+const I64_RESHARE_OUT_BITS: u32 = 20;
+/// RMSNorm output `Q40`: the input owner checks `|y_j| < 2^9` per row (`rms_row_peak`).
+const X1_Q40_VAL_BITS: u32 = 49;
+/// Distributed-decrypted `gate` integers: any `|gate| < 2^58` unwraps exactly (`Z_2^128` path, no `i64` reshare).
+const GATE_VAL_BITS: u32 = 58;
+/// `|SiLU| < 16` on the 4096-bucket table domain (`Q40`), `< 8` on the 256-bucket table domain (`Q46`).
+const SILU_Q40_VAL_BITS: u32 = 45;
+const QSILU_Q46_VAL_BITS: u32 = 50;
+/// Hadamard `Q48`: `|SiLU(gate) * up| < 2^9`.
+const ACT_Q48_VAL_BITS: u32 = 57;
+
+/// Clear-side check by the input owner: peak `|gamma_j x_j / rms(x)|` of one RMSNorm row.
+fn rms_row_peak(row: &[f64], gamma: &[f64], eps: f64) -> f64 {
+    let ms = row.iter().map(|v| v * v).sum::<f64>() / (row.len() as f64) + eps;
+    row.iter().zip(gamma).map(|(x, g)| (x * g).abs()).fold(0.0, f64::max) / ms.sqrt()
+}
+
+/// Rotating-dealer exact unwrap of signed `Fp61` shares (`|val| < 2^val_bits`) into 3-of-3 `i64` shares of
+/// `round(val / 2^shift)` (error `<= 1`), statistically masked with 40 bits of slack (`dark_nonlin::convert`).
+pub fn rescale_fp61_to_int_shares_3pc(sh_fp: &[[u64; 3]], val_bits: u32, shift: u32, prg: &DealerPrg) -> Vec<[i64; 3]> {
+    assert!(val_bits - shift + 1 <= I64_RESHARE_OUT_BITS, "rescaled bound 2^{} does not leave 40-bit slack inside i64", val_bits - shift + 1);
+    rescale_fp61_to_i128_3pc(sh_fp, val_bits, shift, prg)
+        .into_iter()
+        .map(|s| s.map(|v| i64::try_from(v).expect("i64 share headroom")))
+        .collect()
+}
+
+/// Exact 3PC conversion of `[gate_int]` `Fp61` shares into uniform `Z_{2^32}` shares of the `SiLU` spline input:
+/// `Fp61 -> Z_2^128`, public per-column `Q59` scale, local truncation by 32 bits (within 1 ulp).
+pub fn gate_fp61_to_silu_u32_3pc(gate_sh: &[[u64; 3]], m_tok: usize, n_ff: usize, col_scales: &[f64], prg: &DealerPrg) -> Vec<[u32; 3]> {
+    assert_eq!(gate_sh.len(), m_tok * n_ff);
+    let mult_q59: Vec<i128> = (0..n_ff)
+        .map(|j| ((col_scales[j] / ACT_SCALE_F64) * ((1u128 << 59) as f64)).round() as i128)
+        .collect();
+    let z = fp61_to_z128_3pc(gate_sh, GATE_VAL_BITS, prg);
+    let zm = prg.reserve(z.len() as u64);
+    z.iter()
         .enumerate()
-        .map(|(idx, sh)| {
-            let (d, a, b) = (idx % 3, (idx + 1) % 3, (idx + 2) % 3);
-            let rw = ts256_domain_words::<3>(seed, label, idx as u64);
-            let fpm = ts256_fp61_vec::<2>(seed, label, (idx as u64) ^ (1u64 << 62));
-            let r_clear = ((rw[0] & ((1u64 << 58) - 1)) as i64) - (1i64 << 57);
-            let r_fp = fp61_from_i64(r_clear);
-            let m_d = fp61_sub(r_fp, fp61_add(fpm[0], fpm[1]));
-            let z_d = fp61_add(sh[d], m_d);
-            let z_a = fp61_add(sh[a], fpm[0]);
-            let z_b = fp61_add(sh[b], fpm[1]);
-            let hat = fp61_add(fp61_add(z_d, z_a), z_b);
-            let hat_s = if hat <= P61 / 2 { hat as i64 } else { -((P61 - hat) as i64) };
-            let v_a = (hat_s + half_s) >> shift;
-            let v_b = -(r_clear >> shift);
-            let zm0 = (rw[1] as i64) >> 28;
-            let zm1 = (rw[2] as i64) >> 28;
-            let mut out = [0i64; 3];
-            out[a] = v_a + zm0;
-            out[b] = v_b + zm1;
-            out[d] = -zm0 - zm1;
-            out
+        .map(|(idx, p)| {
+            let mask = zm.words::<1>(b"swiglu/gate-u32-zmask", idx as u64)[0];
+            p.scale(mult_q59[idx % n_ff] as u128).add_public(1u128 << 31).trunc(32).add_public(0x8000_0000).to_ring_3pc(32, mask)
         })
         .collect()
 }
 
-/// Pure-integer 3PC conversion from distributed-decrypted `[gate_int]` `Fp61` shares into `Z_{2^32}` shares for `SiLU`.
-pub fn gate_fp61_to_silu_u32_3pc(gate_sh: &[[u64; 3]], m_tok: usize, n_ff: usize, col_scales: &[f64], seed: &[u8]) -> Vec<[u32; 3]> {
-    let mult_q32: Vec<i128> = (0..n_ff)
-        .map(|j| ((col_scales[j] / ACT_SCALE_F64) * ((1u128 << 59) as f64)).round() as i128)
-        .collect();
-    let int_sh = rescale_fp61_to_int_shares_3pc(gate_sh, 0, seed, b"swiglu/gate-unwrap");
-    let mut out = Vec::with_capacity(m_tok * n_ff);
-    for i in 0..m_tok {
-        for (j, &mq) in mult_q32.iter().enumerate() {
-            let idx = i * n_ff + j;
-            let s = int_sh[idx];
-            let zm = ts256_domain_words::<1>(seed, b"swiglu/gate-u32-zmask", idx as u64)[0];
-            let (zm0, zm1) = (zm as u32, (zm >> 32) as u32);
-            let zm2 = 0u32.wrapping_sub(zm0).wrapping_sub(zm1);
-            let r0 = ((((s[0] as i128) * mq + (1i128 << 31)) >> 32) as i64 as u32).wrapping_add(0x8000_0000).wrapping_add(zm0);
-            let r1 = ((((s[1] as i128) * mq + (1i128 << 31)) >> 32) as i64 as u32).wrapping_add(zm1);
-            let r2 = ((((s[2] as i128) * mq + (1i128 << 31)) >> 32) as i64 as u32).wrapping_add(zm2);
-            out.push([r0, r1, r2]);
-        }
-    }
-    out
-}
-
-/// Pure-integer 3PC conversion from `[gate_int]` `Fp61` shares into `Z_{2^22}` shares for 256-bucket quadratic `SiLU`.
-pub fn gate_fp61_to_quad_u22_3pc(gate_sh: &[[u64; 3]], m_tok: usize, n_ff: usize, col_scales: &[f64], seed: &[u8]) -> Vec<[u32; 3]> {
-    let mult_q32: Vec<i128> = (0..n_ff)
+/// Exact 3PC conversion of `[gate_int]` `Fp61` shares into uniform `Z_{2^22}` shares for 256-bucket quadratic `SiLU`.
+pub fn gate_fp61_to_quad_u22_3pc(gate_sh: &[[u64; 3]], m_tok: usize, n_ff: usize, col_scales: &[f64], prg: &DealerPrg) -> Vec<[u32; 3]> {
+    assert_eq!(gate_sh.len(), m_tok * n_ff);
+    let mult_q50: Vec<i128> = (0..n_ff)
         .map(|j| ((col_scales[j] / ACT_SCALE_F64) * ((1u128 << 50) as f64)).round() as i128)
         .collect();
-    let int_sh = rescale_fp61_to_int_shares_3pc(gate_sh, 0, seed, b"swiglu/qgate-unwrap");
-    let mut out = Vec::with_capacity(m_tok * n_ff);
-    for i in 0..m_tok {
-        for (j, &mq) in mult_q32.iter().enumerate() {
-            let idx = i * n_ff + j;
-            let s = int_sh[idx];
-            let zm = ts256_domain_words::<1>(seed, b"swiglu/qgate-u22-zmask", idx as u64)[0];
-            let zm0 = (zm as u32) & QUAD_RING_MASK;
-            let zm1 = ((zm >> 32) as u32) & QUAD_RING_MASK;
-            let zm2 = 0u32.wrapping_sub(zm0).wrapping_sub(zm1) & QUAD_RING_MASK;
-            let r0 = (((((s[0] as i128) * mq + (1i128 << 31)) >> 32) as i64 as u32).wrapping_add(1u32 << 21).wrapping_add(zm0)) & QUAD_RING_MASK;
-            let r1 = (((((s[1] as i128) * mq + (1i128 << 31)) >> 32) as i64 as u32).wrapping_add(zm1)) & QUAD_RING_MASK;
-            let r2 = (((((s[2] as i128) * mq + (1i128 << 31)) >> 32) as i64 as u32).wrapping_add(zm2)) & QUAD_RING_MASK;
-            out.push([r0, r1, r2]);
-        }
-    }
-    out
+    let z = fp61_to_z128_3pc(gate_sh, GATE_VAL_BITS, prg);
+    let zm = prg.reserve(z.len() as u64);
+    z.iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let mask = zm.words::<1>(b"swiglu/qgate-u22-zmask", idx as u64)[0];
+            p.scale(mult_q50[idx % n_ff] as u128).add_public(1u128 << 31).trunc(32).add_public(1u128 << 21).to_ring_3pc(QUAD_RING_BITS as u32, mask)
+        })
+        .collect()
 }
 
 pub struct CustodianEncryptedBatch {
     pub rows_pad: usize,
     pub ct: SeededPt6ActCt,
     pub a_planes9: Vec<Vec<u8>>,
-    pub a_p61: Vec<u64>,
+    pub a_centered: Vec<i64>,
     pub enc_ms: f64,
     pub expand_ms: f64,
 }
@@ -258,16 +265,15 @@ impl CustodianEncryptedBatch {
     #[allow(clippy::too_many_arguments)]
     pub fn encrypt_3pc(
         ctx: &SubringPt6Ctx,
-        sk_shares: &[Pt6SecretKey; 3],
+        keys: &Pt6CustodianKeys,
         crt9: &Exact9PlaneCrt,
         m_shares: &[[i64; 3]],
         m_tok: usize,
         k_pad: usize,
-        seed_a: Digest,
-        seed_e_shares: &[Digest; 3],
+        seeds: &SeedSource,
     ) -> Self {
         let t0 = Instant::now();
-        let ct = SeededPt6ActCt::encrypt_3custodian_shares(ctx, sk_shares, m_shares, m_tok, k_pad, seed_a, seed_e_shares);
+        let ct = SeededPt6ActCt::encrypt_3custodian_shares(ctx, keys, m_shares, m_tok, k_pad, seeds);
         let enc_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let t1 = Instant::now();
@@ -276,17 +282,12 @@ impl CustodianEncryptedBatch {
         for _ in 6..9 {
             a_planes9.push(vec![0u8; len]);
         }
-        let a_cols = par_map(k_pad, |col| {
-            let mut ha = Ts::new(ds::KEYGEN);
-            ha.absorb(&ct.seed_a).absorb(b"pt6_a").absorb_u32(col as u32);
-            let mut sta = ha.reader();
-            (0..RING_N_PT).map(|_| sta.next_below(Q_PT6)).collect::<Vec<u64>>()
-        });
-        let mut a_p61 = vec![0u64; len];
+        let a_cols = ct.a_cols();
+        let mut a_centered = vec![0i64; len];
         let half = Q_PT6 / 2;
         let mut set_entry = |dst: usize, v: u64| {
             let vc = if v > half { (v as i64) - (Q_PT6 as i64) } else { v as i64 };
-            a_p61[dst] = vc.rem_euclid(P61 as i64) as u64;
+            a_centered[dst] = vc;
             for (pl, pr) in a_planes9[6..9].iter_mut().zip(&crt9.primes[6..9]) {
                 pl[dst] = pr.from_i64(vc) as u8;
             }
@@ -300,7 +301,7 @@ impl CustodianEncryptedBatch {
             }
         }
         let expand_ms = t1.elapsed().as_secs_f64() * 1e3;
-        Self { rows_pad, ct, a_planes9, a_p61, enc_ms, expand_ms }
+        Self { rows_pad, ct, a_planes9, a_centered, enc_ms, expand_ms }
     }
 }
 
@@ -330,7 +331,7 @@ pub struct ProjStats {
     pub prove_tile_ms: f64,
     pub verify_tile_ms: f64,
     pub crt9_ms: f64,
-    pub freivalds_ext5_ms: f64,
+    pub settle_ms: f64,
     pub dist_decrypt_3pc_ms: f64,
     pub cbor_enc_us: f64,
     pub cbor_dec_us: f64,
@@ -341,13 +342,13 @@ pub struct ProjStats {
 #[allow(clippy::too_many_arguments)]
 pub fn mine_and_dist_decrypt_3pc(
     ctx: &SubringPt6Ctx,
-    sk_shares: &[Pt6SecretKey; 3],
+    keys: &Pt6CustodianKeys,
     crt9: &Exact9PlaneCrt,
     enc: &CustodianEncryptedBatch,
     w: &QuantWeight,
     charge_upload: bool,
     epoch_id: u64,
-    dec_mask_seed: &Digest,
+    seeds: &SeedSource,
 ) -> (Vec<[u64; 3]>, ProjStats) {
     let d = Dims { m: enc.rows_pad, k: w.k_pad, n: w.n_pad, r: TILE_R };
     let t0 = Instant::now();
@@ -422,22 +423,10 @@ pub fn mine_and_dist_decrypt_3pc(
     assert_eq!(pf, flat_wire::proof_from_flat_bytes(&flat_bytes).expect("flat"));
     let flat_dec_us = tf2.elapsed().as_secs_f64() * 1e6;
 
-    let tcrt = Instant::now();
-    let c_p61 = par_map(d.m * d.n, |idx| crt9.reconstruct_mod_p61(&std::array::from_fn(|t| outs9[t][idx])));
-    let crt9_ms = tcrt.elapsed().as_secs_f64() * 1e3;
-
-    let tfr = Instant::now();
-    assert!(freivalds_mod_p61_ext5(&enc.a_p61, &w.w_p61, &c_p61, d.m, d.k, d.n, &job.root()));
-    let freivalds_ext5_ms = tfr.elapsed().as_secs_f64() * 1e3;
-
-    if epoch_id == 1 {
-        let mut bad_c = c_p61.clone();
-        bad_c[1] = (bad_c[1] + 1) % P61; // non-stride index 1 planted-fault check!
-        assert!(!freivalds_mod_p61_ext5(&enc.a_p61, &w.w_p61, &bad_c, d.m, d.k, d.n, &job.root()));
-    }
+    let (crt9_ms, settle_ms) = settle_9plane_output(crt9, &outs9, &enc.a_centered, w, &d, &job.root(), epoch_id == 1);
 
     let tdec = Instant::now();
-    let shares_fp61 = enc.ct.distributed_decrypt_6planes_3pc(ctx, sk_shares, &outs9[..6], d.m, d.n, dec_mask_seed);
+    let shares_fp61 = enc.ct.distributed_decrypt_6planes_3pc(ctx, keys, &outs9[..6], d.m, d.n, seeds);
     let dist_decrypt_3pc_ms = tdec.elapsed().as_secs_f64() * 1e3;
 
     let st = ProjStats {
@@ -465,7 +454,7 @@ pub fn mine_and_dist_decrypt_3pc(
         prove_tile_ms,
         verify_tile_ms,
         crt9_ms,
-        freivalds_ext5_ms,
+        settle_ms,
         dist_decrypt_3pc_ms,
         cbor_enc_us,
         cbor_dec_us,
@@ -708,7 +697,7 @@ pub fn run_layer0_swiglu_3custodian(
     w_up: &QuantWeight,
     w_down: &QuantWeight,
     ctx: &SubringPt6Ctx,
-    sk_shares: &[Pt6SecretKey; 3],
+    keys: &Pt6CustodianKeys,
     crt9: &Exact9PlaneCrt,
 ) -> Swiglu3PcReport {
     // 1. 3-Custodian Verifiable `RMSNorm(h)` (`dark-nonlin` DPF `rsqrt` spline + `B61Ext5` SPDZ MACs)
@@ -726,51 +715,52 @@ pub fn run_layer0_swiglu_3custodian(
             .iter()
             .map(|&v| (v as f64) * pub_rms_prescale)
             .collect();
-        let x_q20 = share_f64_vec_q20(&row_f64, &[0x30 + (i as u8); 16]);
-        let (rms_row, kb) = eval_rmsnorm_3pc(&x_q20, &gamma, eps_scaled, &rsqrt_tab, &mut rms_spdz).expect("rmsnorm 3pc");
-        rms_kb += 2 * kb;
-        x_q40_all.extend_from_slice(&rms_row);
+        assert!(rms_row_peak(&row_f64, &gamma, eps_scaled) < (1u64 << (X1_Q40_VAL_BITS - 40)) as f64, "row {i}: RMSNorm output exceeds the rescale bound");
+        let x_q20 = share_f64_vec_q20(&row_f64, &[0x30 + (i as u8); 16]).expect("RMSNorm row within the exact-unwrap range");
+        let rms = eval_rmsnorm_3pc(&x_q20, &gamma, eps_scaled, &rsqrt_tab, &mut rms_spdz).expect("rmsnorm 3pc");
+        rms_kb += 2 * rms.dpf_key_bytes;
+        x_q40_all.extend_from_slice(&rms.y_q40);
     }
-    rms_spdz.verify_layer_batch(b"qwen35-l0-rmsnorm-spdz-chal").expect("rmsnorm SPDZ MAC valid");
+    rms_spdz.verify_layer_batch(b"qwen35-l0-rmsnorm").expect("rmsnorm SPDZ MAC valid");
     let rmsnorm_3pc_ms = tr0.elapsed().as_secs_f64() * 1e3;
 
     // 2. Rescale `[x]_{Q40} -> [m_x]_{Q7}` + 3-Custodian Threshold RLWE Share Encryption (`s = s_0 + s_1 + s_2`)
     let trs0 = Instant::now();
-    let m_x_sh = rescale_fp61_to_int_shares_3pc(&x_q40_all, 40 - ACT_SCALE_BITS, &[0x41u8; 16], b"swiglu/x1-q7");
+    let conv_prg = DealerPrg::new([0x41u8; 16]);
+    let m_x_sh = rescale_fp61_to_int_shares_3pc(&x_q40_all, X1_Q40_VAL_BITS, 40 - ACT_SCALE_BITS, &conv_prg);
     let mut rescale_3pc_ms = trs0.elapsed().as_secs_f64() * 1e3;
     let enc_x1 = CustodianEncryptedBatch::encrypt_3pc(
-        ctx, sk_shares, crt9, &m_x_sh, m_tok, QWEN35_D_MODEL,
-        [0x51u8; 32], &[[0x61u8; 32], [0x62u8; 32], [0x63u8; 32]],
+        ctx, keys, crt9, &m_x_sh, m_tok, QWEN35_D_MODEL, &SeedSource::OsEntropy,
     );
     let ct_unif = check_ct_uniformity(&enc_x1.ct);
     let sample_ct = enc_x1.ct.clone();
 
     // 3. `Dark-PoUW` Mining + `B61Ext5` Settlement + Distributed 3PC Decryption on `W_gate` and `W_up`
-    let (gate_sh, st_gate) = mine_and_dist_decrypt_3pc(ctx, sk_shares, crt9, &enc_x1, w_gate, true, 1, &[0x71u8; 32]);
-    let (up_sh, st_up) = mine_and_dist_decrypt_3pc(ctx, sk_shares, crt9, &enc_x1, w_up, false, 2, &[0x72u8; 32]);
+    let (gate_sh, st_gate) = mine_and_dist_decrypt_3pc(ctx, keys, crt9, &enc_x1, w_gate, true, 1, &SeedSource::OsEntropy);
+    let (up_sh, st_up) = mine_and_dist_decrypt_3pc(ctx, keys, crt9, &enc_x1, w_up, false, 2, &SeedSource::OsEntropy);
 
     // 4. 3-Custodian Verifiable `SiLU(gate)` (`143,360` DPF Taylor splines + `B61Ext5` SPDZ MACs)
     let trs1 = Instant::now();
-    let gate_u32 = gate_fp61_to_silu_u32_3pc(&gate_sh, m_tok, QWEN35_D_FF, &w_gate.col_scales, &[0x81u8; 16]);
+    let gate_u32 = gate_fp61_to_silu_u32_3pc(&gate_sh, m_tok, QWEN35_D_FF, &w_gate.col_scales, &conv_prg);
     rescale_3pc_ms += trs1.elapsed().as_secs_f64() * 1e3;
 
     let tsi = Instant::now();
     let mut silu_spdz = SpdzLayerContext::new([0x82u8; 16]);
     let (silu_q40, _views, silu_one_kb) = eval_spline_layer_3pc(&silu_tab, &gate_u32, &mut silu_spdz, &FaultInjection::default()).expect("silu 3pc");
-    silu_spdz.verify_layer_batch(b"qwen35-l0-silu-spdz-chal").expect("silu SPDZ MAC valid");
+    silu_spdz.verify_layer_batch(b"qwen35-l0-silu").expect("silu SPDZ MAC valid");
     let silu_3pc_ms = tsi.elapsed().as_secs_f64() * 1e3;
     let silu_dpf_bytes = 2 * gate_u32.len() * silu_one_kb;
 
     // 5. 3-Custodian Beaver Hadamard `SiLU(gate) ⊙ up` (`Q20 * Q28 -> Q48` in `Fp61`, zero `up` wrap!) + Rescale `Q48 -> Q10`
     let thad = Instant::now();
-    let silu_q20_i64 = rescale_fp61_to_int_shares_3pc(&silu_q40, 20, &[0x83u8; 16], b"swiglu/silu-q20");
+    let silu_q20_fp = rescale_fp61_3pc(&silu_q40, SILU_Q40_VAL_BITS, 20, &conv_prg);
     let up_scale_q28: Vec<u64> = (0..QWEN35_D_FF)
         .map(|j| ((w_up.col_scales[j] / ACT_SCALE_F64) * ((1u64 << 28) as f64)).round() as u64)
         .collect();
     let act_q48: Vec<[u64; 3]> = (0..m_tok * QWEN35_D_FF)
         .map(|idx| {
             let sc28 = up_scale_q28[idx % QWEN35_D_FF];
-            let s_fp = silu_q20_i64[idx].map(fp61_from_i64);
+            let s_fp = silu_q20_fp[idx];
             let u_fp = up_sh[idx].map(|v| fp61_mul(v, sc28));
             mul_fp61_3pc_ts256(s_fp, u_fp, &[0x85u8; 16], b"swiglu/hadamard-beaver", idx as u64)
         })
@@ -778,15 +768,14 @@ pub fn run_layer0_swiglu_3custodian(
     let hadamard_3pc_ms = thad.elapsed().as_secs_f64() * 1e3;
 
     let trs2 = Instant::now();
-    let m_act_sh = rescale_fp61_to_int_shares_3pc(&act_q48, 48 - ACT_SCALE_BITS, &[0x86u8; 16], b"swiglu/act-q7");
+    let m_act_sh = rescale_fp61_to_int_shares_3pc(&act_q48, ACT_Q48_VAL_BITS, 48 - ACT_SCALE_BITS, &conv_prg);
     rescale_3pc_ms += trs2.elapsed().as_secs_f64() * 1e3;
 
     // 6. Second Threshold RLWE Share Encryption + `Dark-PoUW` Mining on `W_down` (`3584 -> 1024`) + Distributed Decrypt
     let enc_act = CustodianEncryptedBatch::encrypt_3pc(
-        ctx, sk_shares, crt9, &m_act_sh, m_tok, QWEN35_D_FF,
-        [0x91u8; 32], &[[0xA1u8; 32], [0xA2u8; 32], [0xA3u8; 32]],
+        ctx, keys, crt9, &m_act_sh, m_tok, QWEN35_D_FF, &SeedSource::OsEntropy,
     );
-    let (down_sh, st_down) = mine_and_dist_decrypt_3pc(ctx, sk_shares, crt9, &enc_act, w_down, true, 3, &[0x73u8; 32]);
+    let (down_sh, st_down) = mine_and_dist_decrypt_3pc(ctx, keys, crt9, &enc_act, w_down, true, 3, &SeedSource::OsEntropy);
 
     // Client reconstructs final Layer-0 SwiGLU output `y_dark` from the 3 custodian shares
     let mut y_dark = vec![0.0f32; m_tok * QWEN35_D_MODEL];
@@ -815,10 +804,10 @@ fn mine_and_dist_decrypt_compact_mlwe_3pc(
     w: &QuantWeight,
     charge_upload: bool,
     epoch_id: u64,
-    dec_mask_seed: &Digest,
+    seeds: &SeedSource,
 ) -> (Vec<[u64; 3]>, ProjStats) {
     let te = Instant::now();
-    let (b_planes9, b_p61, m_pad) = ct.expand_planes_for_miner(TILE_R, &crt9.primes);
+    let (b_planes9, b_centered, m_pad) = ct.expand_planes_for_miner(TILE_R, &crt9.primes);
     let expand_ms = te.elapsed().as_secs_f64() * 1e3;
 
     let d = Dims { m: m_pad, k: w.k_pad, n: w.n_pad, r: TILE_R };
@@ -879,20 +868,14 @@ fn mine_and_dist_decrypt_compact_mlwe_3pc(
     let cbor_bytes = pf.to_deterministic_cbor();
     let flat_bytes = flat_wire::proof_to_flat_bytes(&pf);
 
-    let tcrt = Instant::now();
-    let c_p61 = par_map(d.m * d.n, |idx| crt9.reconstruct_mod_p61(&std::array::from_fn(|t| outs9[t][idx])));
-    let crt9_ms = tcrt.elapsed().as_secs_f64() * 1e3;
-
-    let tfr = Instant::now();
-    assert!(freivalds_mod_p61_ext5(&b_p61, &w.w_p61, &c_p61, d.m, d.k, d.n, &job.root()));
-    let freivalds_ext5_ms = tfr.elapsed().as_secs_f64() * 1e3;
+    let (crt9_ms, settle_ms) = settle_9plane_output(crt9, &outs9, &b_centered, w, &d, &job.root(), epoch_id == 101);
 
     // Miner transmits ONLY `ct.t_tok * d.n` active entries (`rows ct.t_tok..d.m` are zero!)
     let active_len = ct.t_tok * d.n;
     let y_active6: Vec<Vec<u32>> = outs9[..6].iter().map(|pl| pl[..active_len].to_vec()).collect();
 
     let tdec = Instant::now();
-    let shares_fp61 = ct.distributed_decrypt_active_rows_3pc(ctx, hints, &y_active6, d.n, dec_mask_seed);
+    let shares_fp61 = ct.distributed_decrypt_active_rows_3pc(ctx, hints, &y_active6, d.n, seeds);
     let dist_decrypt_3pc_ms = tdec.elapsed().as_secs_f64() * 1e3;
 
     let st = ProjStats {
@@ -907,7 +890,7 @@ fn mine_and_dist_decrypt_compact_mlwe_3pc(
         noise9_ms: sum_n * scale_wall, mine9_ms: sum_m * scale_wall, denoise9_ms: sum_d * scale_wall,
         solve9_wall_ms, cheater9_wall_ms: cheater9_wall_ms * (nonces_tried as f64),
         c_eff_ratio: solve9_wall_ms / (cheater9_wall_ms * (nonces_tried as f64)).max(1e-9),
-        prove_tile_ms, verify_tile_ms, crt9_ms, freivalds_ext5_ms, dist_decrypt_3pc_ms,
+        prove_tile_ms, verify_tile_ms, crt9_ms, settle_ms, dist_decrypt_3pc_ms,
         cbor_enc_us: 0.0, cbor_dec_us: 0.0, flat_enc_us: 0.0, flat_dec_us: 0.0,
     };
     (shares_fp61, st)
@@ -923,8 +906,8 @@ pub fn run_layer0_swiglu_v2_compact_quad(
     w_up: &QuantWeight,
     w_down: &QuantWeight,
     ctx: &SubringPt6Ctx,
-    sk_1024: &[CompactMlweKeyShare; 3],
-    sk_3584: &[CompactMlweKeyShare; 3],
+    sk_1024: &CompactMlweKey,
+    sk_3584: &CompactMlweKey,
     hints_gate: &[CompactWeightHint; 3],
     hints_up: &[CompactWeightHint; 3],
     hints_down: &[CompactWeightHint; 3],
@@ -936,66 +919,64 @@ pub fn run_layer0_swiglu_v2_compact_quad(
     let eps_scaled = pub_rms_prescale * pub_rms_prescale * (QWEN35_RMS_EPS as f64);
 
     let tr0 = Instant::now();
-    let mut rms_spdz = SpdzLayerContext::new([0x21u8; 16]);
+    let mut rms_spdz = SpdzLayerContext::new([0x22u8; 16]);
     let mut x_q40_all = Vec::with_capacity(m_tok * QWEN35_D_MODEL);
     let mut rms_kb = 0usize;
     for i in 0..m_tok {
         let row_f64: Vec<f64> = h_in[i * QWEN35_D_MODEL..(i + 1) * QWEN35_D_MODEL].iter().map(|&v| (v as f64) * pub_rms_prescale).collect();
-        let x_q20 = share_f64_vec_q20(&row_f64, &[0x30 + (i as u8); 16]);
-        let (rms_row, kb) = eval_rmsnorm_3pc(&x_q20, &gamma, eps_scaled, &rsqrt_tab, &mut rms_spdz).expect("rmsnorm 3pc");
-        rms_kb += 2 * kb;
-        x_q40_all.extend_from_slice(&rms_row);
+        assert!(rms_row_peak(&row_f64, &gamma, eps_scaled) < (1u64 << (X1_Q40_VAL_BITS - 40)) as f64, "row {i}: RMSNorm output exceeds the rescale bound");
+        let x_q20 = share_f64_vec_q20(&row_f64, &[0x30 + (i as u8); 16]).expect("RMSNorm row within the exact-unwrap range");
+        let rms = eval_rmsnorm_3pc(&x_q20, &gamma, eps_scaled, &rsqrt_tab, &mut rms_spdz).expect("rmsnorm 3pc");
+        rms_kb += 2 * rms.dpf_key_bytes;
+        x_q40_all.extend_from_slice(&rms.y_q40);
     }
-    rms_spdz.verify_layer_batch(b"qwen35-v2-rmsnorm-chal").expect("rmsnorm SPDZ valid");
+    rms_spdz.verify_layer_batch(b"qwen35-v2-rmsnorm").expect("rmsnorm SPDZ valid");
     let rmsnorm_3pc_ms = tr0.elapsed().as_secs_f64() * 1e3;
 
     let trs0 = Instant::now();
-    let m_x_sh = rescale_fp61_to_int_shares_3pc(&x_q40_all, 40 - ACT_SCALE_BITS, &[0x41u8; 16], b"swiglu-v2/x1-q10");
+    let conv_prg = DealerPrg::new([0x42u8; 16]);
+    let m_x_sh = rescale_fp61_to_int_shares_3pc(&x_q40_all, X1_Q40_VAL_BITS, 40 - ACT_SCALE_BITS, &conv_prg);
     let mut rescale_3pc_ms = trs0.elapsed().as_secs_f64() * 1e3;
 
     let te1 = Instant::now();
-    let ct_x1 = CompactMlweActCt::encrypt_3custodian_shares(
-        sk_1024, &m_x_sh, m_tok, QWEN35_D_MODEL, [0x55u8; 32], &[[0x65u8; 32], [0x66u8; 32], [0x67u8; 32]],
-    );
+    let ct_x1 = sk_1024.encrypt_3custodian_shares(&m_x_sh, m_tok, &SeedSource::OsEntropy).expect("within sample cap");
     let enc_x1_ms = te1.elapsed().as_secs_f64() * 1e3;
-    let dummy_pt6 = SeededPt6ActCt { b_tok: ct_x1.t_tok, k: ct_x1.k, seed_a: ct_x1.seed_a, b_body: ct_x1.b_body.clone() };
+    let dummy_pt6 = SeededPt6ActCt { b_tok: ct_x1.t_tok, k: ct_x1.k, seed_a: ct_x1.seed_a, batch: ct_x1.batch, b_body: ct_x1.b_body.clone() };
     let ct_unif = check_ct_uniformity(&dummy_pt6);
 
-    let (gate_sh, st_gate) = mine_and_dist_decrypt_compact_mlwe_3pc(ctx, hints_gate, crt9, &ct_x1, enc_x1_ms, w_gate, true, 101, &[0x74u8; 32]);
-    let (up_sh, st_up) = mine_and_dist_decrypt_compact_mlwe_3pc(ctx, hints_up, crt9, &ct_x1, 0.0, w_up, false, 102, &[0x75u8; 32]);
+    let (gate_sh, st_gate) = mine_and_dist_decrypt_compact_mlwe_3pc(ctx, hints_gate, crt9, &ct_x1, enc_x1_ms, w_gate, true, 101, &SeedSource::OsEntropy);
+    let (up_sh, st_up) = mine_and_dist_decrypt_compact_mlwe_3pc(ctx, hints_up, crt9, &ct_x1, 0.0, w_up, false, 102, &SeedSource::OsEntropy);
 
     let trs1 = Instant::now();
-    let gate_u22 = gate_fp61_to_quad_u22_3pc(&gate_sh, m_tok, QWEN35_D_FF, &w_gate.col_scales, &[0x81u8; 16]);
+    let gate_u22 = gate_fp61_to_quad_u22_3pc(&gate_sh, m_tok, QWEN35_D_FF, &w_gate.col_scales, &conv_prg);
     rescale_3pc_ms += trs1.elapsed().as_secs_f64() * 1e3;
 
     let tsi = Instant::now();
     let mut silu_spdz = SpdzLayerContext::new([0x87u8; 16]);
     let (silu_q46, _views, silu_one_kb) = eval_quad_spline_layer_3pc(&qsilu_tab, &gate_u22, &mut silu_spdz, &FaultInjection::default()).expect("quad silu 3pc");
-    silu_spdz.verify_layer_batch(b"qwen35-v2-quad-silu-chal").expect("quad silu SPDZ valid");
+    silu_spdz.verify_layer_batch(b"qwen35-v2-quad-silu").expect("quad silu SPDZ valid");
     let silu_3pc_ms = tsi.elapsed().as_secs_f64() * 1e3;
     let silu_dpf_bytes = 2 * gate_u22.len() * silu_one_kb;
 
     let thad = Instant::now();
-    let silu_q20_i64 = rescale_fp61_to_int_shares_3pc(&silu_q46, 26, &[0x88u8; 16], b"swiglu-v2/silu-q20");
+    let silu_q20_fp = rescale_fp61_3pc(&silu_q46, QSILU_Q46_VAL_BITS, 26, &conv_prg);
     let up_scale_q28: Vec<u64> = (0..QWEN35_D_FF).map(|j| ((w_up.col_scales[j] / ACT_SCALE_F64) * ((1u64 << 28) as f64)).round() as u64).collect();
     let act_q48: Vec<[u64; 3]> = (0..m_tok * QWEN35_D_FF)
         .map(|idx| {
             let sc28 = up_scale_q28[idx % QWEN35_D_FF];
-            mul_fp61_3pc_ts256(silu_q20_i64[idx].map(fp61_from_i64), up_sh[idx].map(|v| fp61_mul(v, sc28)), &[0x89u8; 16], b"swiglu-v2/hadamard", idx as u64)
+            mul_fp61_3pc_ts256(silu_q20_fp[idx], up_sh[idx].map(|v| fp61_mul(v, sc28)), &[0x89u8; 16], b"swiglu-v2/hadamard", idx as u64)
         })
         .collect();
     let hadamard_3pc_ms = thad.elapsed().as_secs_f64() * 1e3;
 
     let trs2 = Instant::now();
-    let m_act_sh = rescale_fp61_to_int_shares_3pc(&act_q48, 48 - ACT_SCALE_BITS, &[0x8Au8; 16], b"swiglu-v2/act-q10");
+    let m_act_sh = rescale_fp61_to_int_shares_3pc(&act_q48, ACT_Q48_VAL_BITS, 48 - ACT_SCALE_BITS, &conv_prg);
     rescale_3pc_ms += trs2.elapsed().as_secs_f64() * 1e3;
 
     let te2 = Instant::now();
-    let ct_act = CompactMlweActCt::encrypt_3custodian_shares(
-        sk_3584, &m_act_sh, m_tok, QWEN35_D_FF, [0x95u8; 32], &[[0xA5u8; 32], [0xA6u8; 32], [0xA7u8; 32]],
-    );
+    let ct_act = sk_3584.encrypt_3custodian_shares(&m_act_sh, m_tok, &SeedSource::OsEntropy).expect("within sample cap");
     let enc_act_ms = te2.elapsed().as_secs_f64() * 1e3;
-    let (down_sh, st_down) = mine_and_dist_decrypt_compact_mlwe_3pc(ctx, hints_down, crt9, &ct_act, enc_act_ms, w_down, true, 103, &[0x76u8; 32]);
+    let (down_sh, st_down) = mine_and_dist_decrypt_compact_mlwe_3pc(ctx, hints_down, crt9, &ct_act, enc_act_ms, w_down, true, 103, &SeedSource::OsEntropy);
 
     let mut y_dark = vec![0.0f32; m_tok * QWEN35_D_MODEL];
     for i in 0..m_tok {
@@ -1083,10 +1064,11 @@ fn main() -> Result<(), String> {
 
     // 1. Baseline: Subring-RLWE (`rows_pad = 2432`) + 4096-Bucket Linear DPF `SiLU`
     let ctx = SubringPt6Ctx::new();
-    let sk_sh = keygen_pt6_3custodian(&ctx, b"qwen35-3custodian-key");
+    // Key seeds are fixed for a reproducible benchmark; every seed_a, seed_e_p and decryption mask is OS-random.
+    let sk_sh = keygen_pt6_3custodian(&ctx, &SeedSource::FixedForBenchmark(b"qwen35-3custodian-key"));
     println!(
         "\n--- [V1 Baseline] Subring-RLWE (rows_pad=2432) + 4096-Bucket Linear DPF (sk_l1=[{},{},{}]) ---",
-        sk_sh[0].l1_norm, sk_sh[1].l1_norm, sk_sh[2].l1_norm
+        sk_sh.shares[0].l1_norm, sk_sh.shares[1].l1_norm, sk_sh.shares[2].l1_norm
     );
     let rep = run_layer0_swiglu_3custodian(&h_l0, m_tok, pub_rms_prescale, post_ln_w, &qw_gate, &qw_up, &qw_down, &ctx, &sk_sh, &crt9);
     let y_cos = cosine_sim(&y_ref, &rep.y_dark);
@@ -1095,10 +1077,10 @@ fn main() -> Result<(), String> {
     assert!(y_cos > 0.999 && rep.ct_unif.quantile_z_score.abs() < 4.0);
 
     // 2. Optimized V2: Offline `U_p = S_p * W` Key-Weight Hints + `CompactMlwe` (`T` rows!) + 256-Bucket Quadratic DPF `SiLU`
-    println!("\n--- [V2 Optimized] Compact-MLWE (`U_p = S_p * W`, m_pad=128, T=40 dl) + 256-Bucket Quadratic DPF ---");
+    println!("\n--- [V2 Optimized] Compact-MLWE (`U_p = S_p * W`, m_pad=128, T=40 rows, d_LWE={D_LWE}) + 256-Bucket Quadratic DPF ---");
     let th_pre = Instant::now();
-    let sk_cmlwe_1024 = CompactMlweKeyShare::keygen_3custodian(QWEN35_D_MODEL, b"qwen35-cmlwe-k1024");
-    let sk_cmlwe_3584 = CompactMlweKeyShare::keygen_3custodian(QWEN35_D_FF, b"qwen35-cmlwe-k3584");
+    let sk_cmlwe_1024 = CompactMlweKey::keygen_3custodian(QWEN35_D_MODEL, &SeedSource::FixedForBenchmark(b"qwen35-cmlwe-k1024"));
+    let sk_cmlwe_3584 = CompactMlweKey::keygen_3custodian(QWEN35_D_FF, &SeedSource::FixedForBenchmark(b"qwen35-cmlwe-k3584"));
     let hints_gate = CompactWeightHint::precompute_3custodian(&sk_cmlwe_1024, &qw_gate.b_int8, QWEN35_D_MODEL, QWEN35_D_FF);
     let hints_up = CompactWeightHint::precompute_3custodian(&sk_cmlwe_1024, &qw_up.b_int8, QWEN35_D_MODEL, QWEN35_D_FF);
     let hints_down = CompactWeightHint::precompute_3custodian(&sk_cmlwe_3584, &qw_down.b_int8, QWEN35_D_FF, QWEN35_D_MODEL);
@@ -1161,13 +1143,40 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
+/// CPU model string of the machine running the benchmark (never a hostname).
+fn cpu_model() -> String {
+    if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+        if let Some(line) = info.lines().find(|l| l.starts_with("model name")) {
+            return line.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+        }
+    }
+    std::process::Command::new("sysctl")
+        .args(["-n", "machdep.cpu.brand_string"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Scope and provenance fields shared by both result JSONs.
+fn provenance_json() -> String {
+    let a_abs_max = Q_PT6 / 2;
+    let (b1024, b3584) = (integer_gemm_bound(QWEN35_D_MODEL, a_abs_max).unwrap(), integer_gemm_bound(QWEN35_D_FF, a_abs_max).unwrap());
+    format!(
+        "  \"simulation\": \"single-process, 3 semi-honest custodians, trusted dealer\",\n  \"cleartext_layers\": \"embed, L0 mixer, L1..23, final norm, LM head\",\n  \"seeds\": {{\"os_random_per_encryption\": [\"seed_a\", \"seed_e_p (3 custodians)\", \"distributed-decrypt dealer mask seed\"], \"fixed_for_benchmark\": [\"custodian key shares (RLWE and Compact-MLWE)\", \"3PC nonlinear-layer seeds\"], \"per_key_batch_counter\": true}},\n  \"d_lwe\": {D_LWE},\n  \"compact_mlwe_sample_cap_rows\": {SAMPLE_CAP},\n  \"settlement\": \"dual-prime p61+M61 exact-integer Freivalds + range check\",\n  \"settlement_range_bound\": {{\"formula\": \"K * (Q_PT6 - 1)/2 * 127\", \"k1024\": {b1024}, \"k3584\": {b3584}}},\n  \"tile_proof\": \"O(r)-byte strip opening (two 16 x r strips + Merkle paths), O(r^2) verify, no sumcheck\",\n  \"cpu\": {:?},\n",
+        cpu_model()
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_results_json(
     load_s: f64,
     m_tok: usize,
     y_cos: f64,
     y_max_abs: f32,
-    sk_sh: &[Pt6SecretKey; 3],
+    sk_sh: &Pt6CustodianKeys,
     rep: &Swiglu3PcReport,
     prompt_json: &[String],
     ct_cbor: (usize, f64, f64),
@@ -1188,7 +1197,7 @@ fn write_results_json(
     let prv_ms = sum_f(|p| p.prove_tile_ms);
     let ver_ms = sum_f(|p| p.verify_tile_ms);
     let crt_ms = sum_f(|p| p.crt9_ms);
-    let frv_ms = sum_f(|p| p.freivalds_ext5_ms);
+    let frv_ms = sum_f(|p| p.settle_ms);
     let ddec_ms = sum_f(|p| p.dist_decrypt_3pc_ms);
     let nonlin_tot_ms = rep.rmsnorm_3pc_ms + rep.silu_3pc_ms + rep.hadamard_3pc_ms + rep.rescale_3pc_ms;
     let e2e_total_ms = enc_ms + exp_ms + com_ms + solve_ms + prv_ms + ver_ms + crt_ms + frv_ms + ddec_ms + nonlin_tot_ms;
@@ -1196,9 +1205,9 @@ fn write_results_json(
     println!("\n=== Pre-Committed Target Mining vs Stacked-H_{{i,l}} Cheater & Stage Ledger ===");
     for p in &rep.projs {
         println!(
-            "  {:<24} {:>4}x{:>4}x{:>4} | nonces={} winners(hon={}, stk={}) | hon={:.1}ms vs stk_cheat={:.1}ms (c_eff={:.3}x) | FrvExt5={:.2}ms | 3PC_dec={:.1}ms",
+            "  {:<24} {:>4}x{:>4}x{:>4} | nonces={} winners(hon={}, stk={}) | hon={:.1}ms vs stk_cheat={:.1}ms (c_eff={:.3}x) | settle={:.2}ms | 3PC_dec={:.1}ms",
             p.label, p.dims.0, p.dims.1, p.dims.2, p.nonces_tried, p.honest_winners, p.cheater_winners,
-            p.solve9_wall_ms, p.cheater9_wall_ms, p.c_eff_ratio, p.freivalds_ext5_ms, p.dist_decrypt_3pc_ms
+            p.solve9_wall_ms, p.cheater9_wall_ms, p.c_eff_ratio, p.settle_ms, p.dist_decrypt_3pc_ms
         );
     }
     println!(
@@ -1213,17 +1222,17 @@ fn write_results_json(
     );
 
     let proj_entries: Vec<String> = rep.projs.iter().map(|p| format!(
-        "    {{\"label\": {:?}, \"dims\": [{}, {}, {}], \"precommitted_target\": {}, \"nonces_tried\": {}, \"honest_winners\": {}, \"cheater_winners\": {}, \"subtiles_per_nonce\": {}, \"upload_bytes\": {}, \"download_6p_bytes\": {}, \"proof_cbor_bytes\": {}, \"proof_flat_bytes\": {}, \"enc_3pc_ms\": {:.4}, \"expand_ms\": {:.4}, \"commit_ms\": {:.4}, \"bare6_ms\": {:.4}, \"noise9_ms\": {:.4}, \"mine9_ms\": {:.4}, \"denoise9_ms\": {:.4}, \"solve9_wall_ms\": {:.4}, \"cheater9_wall_ms\": {:.4}, \"c_eff_ratio\": {:.6}, \"prove_tile_ms\": {:.4}, \"verify_tile_ms\": {:.4}, \"crt9_ms\": {:.4}, \"freivalds_ext5_ms\": {:.4}, \"dist_decrypt_3pc_ms\": {:.4}, \"cbor_enc_us\": {:.3}, \"cbor_dec_us\": {:.3}, \"flat_enc_us\": {:.3}, \"flat_dec_us\": {:.3}}}",
+        "    {{\"label\": {:?}, \"dims\": [{}, {}, {}], \"precommitted_target\": {}, \"nonces_tried\": {}, \"honest_winners\": {}, \"cheater_winners\": {}, \"subtiles_per_nonce\": {}, \"upload_bytes\": {}, \"download_6p_bytes\": {}, \"proof_cbor_bytes\": {}, \"proof_flat_bytes\": {}, \"enc_3pc_ms\": {:.4}, \"expand_ms\": {:.4}, \"commit_ms\": {:.4}, \"bare6_ms\": {:.4}, \"noise9_ms\": {:.4}, \"mine9_ms\": {:.4}, \"denoise9_ms\": {:.4}, \"solve9_wall_ms\": {:.4}, \"cheater9_wall_ms\": {:.4}, \"c_eff_ratio\": {:.6}, \"prove_tile_ms\": {:.4}, \"verify_tile_ms\": {:.4}, \"crt9_ms\": {:.4}, \"settle_dual_prime_ms\": {:.4}, \"dist_decrypt_3pc_ms\": {:.4}, \"cbor_enc_us\": {:.3}, \"cbor_dec_us\": {:.3}, \"flat_enc_us\": {:.3}, \"flat_dec_us\": {:.3}}}",
         p.label, p.dims.0, p.dims.1, p.dims.2, p.precommitted_target, p.nonces_tried, p.honest_winners, p.cheater_winners,
         p.subtiles_per_nonce, p.upload_bytes, p.download_6p_bytes, p.proof_cbor_bytes, p.proof_flat_bytes,
         p.enc_3pc_ms, p.expand_ms, p.commit_ms, p.bare6_ms, p.noise9_ms, p.mine9_ms, p.denoise9_ms,
         p.solve9_wall_ms, p.cheater9_wall_ms, p.c_eff_ratio, p.prove_tile_ms, p.verify_tile_ms,
-        p.crt9_ms, p.freivalds_ext5_ms, p.dist_decrypt_3pc_ms, p.cbor_enc_us, p.cbor_dec_us, p.flat_enc_us, p.flat_dec_us
+        p.crt9_ms, p.settle_ms, p.dist_decrypt_3pc_ms, p.cbor_enc_us, p.cbor_dec_us, p.flat_enc_us, p.flat_dec_us
     )).collect();
 
     let json = format!(
-"{{\n  \"workload\": \"Qwen/Qwen3.5-0.8B-Base Layer-0 SwiGLU MLP (3-Custodian Threshold RLWE + Verifiable DPF Splines + Dark-PoUW)\",\n  \"tile_r\": {TILE_R},\n  \"threads\": {},\n  \"prompt_tokens_total\": {m_tok},\n  \"rows_pad\": {},\n  \"custodian_key_l1_norms\": [{}, {}, {}],\n  \"checkpoint_load_s\": {load_s:.4},\n  \"swiglu_cosine_vs_bf16_f32\": {y_cos:.8},\n  \"swiglu_max_abs_diff\": {y_max_abs:.6},\n  \"ciphertext_uniformity\": {{\n    \"samples\": {},\n    \"quantile_chi2_df255\": {:.4},\n    \"quantile_z_score\": {:.4},\n    \"quantile_entropy_bits\": {:.6},\n    \"plane0_chi2_df250\": {:.4},\n    \"plane0_entropy_bits\": {:.6}\n  }},\n  \"totals_ms\": {{\n    \"e2e_total_ms\": {e2e_total_ms:.3},\n    \"rmsnorm_3pc_ms\": {:.3},\n    \"silu_3pc_ms\": {:.3},\n    \"hadamard_3pc_ms\": {:.3},\n    \"rescale_3pc_ms\": {:.3},\n    \"encrypt_3pc_ms\": {enc_ms:.3},\n    \"miner_expand_ms\": {exp_ms:.3},\n    \"miner_commit_ms\": {com_ms:.3},\n    \"bare6_gemm_ms\": {bare6_ms:.3},\n    \"miner_noise9_ms\": {noise_ms:.3},\n    \"miner_fused_gemm_ts256_9_ms\": {mine_ms:.3},\n    \"miner_skinny_denoise9_ms\": {den_ms:.3},\n    \"miner_solve9_wall_ms\": {solve_ms:.3},\n    \"stacked_cheater9_wall_ms\": {cheat_ms:.3},\n    \"aggregate_c_eff_ratio\": {:.6},\n    \"prove_winning_tile_ms\": {prv_ms:.3},\n    \"verify_winning_tile_ms\": {ver_ms:.3},\n    \"crt9_reconstruct_ms\": {crt_ms:.3},\n    \"freivalds_ext5_full_hash_ms\": {frv_ms:.3},\n    \"distributed_decrypt_3pc_ms\": {ddec_ms:.3}\n  }},\n  \"wan_bytes\": {{\n    \"weight_upload_bytes\": 0,\n    \"rlwe_act_upload_bytes\": {},\n    \"miner_6plane_download_bytes\": {},\n    \"proofs_cbor_bytes\": {},\n    \"proofs_flat_bytes\": {},\n    \"rmsnorm_dpf_key_bytes\": {},\n    \"silu_dpf_key_bytes\": {}\n  }},\n  \"wire_framing_comparison\": {{\n    \"proof_dcbor_bytes\": {}, \"proof_dcbor_enc_us\": {:.3}, \"proof_dcbor_dec_us\": {:.3},\n    \"proof_flat_bytes\": {}, \"proof_flat_enc_us\": {:.3}, \"proof_flat_dec_us\": {:.3},\n    \"act_ct_dcbor_uint_bytes\": {}, \"act_ct_dcbor_enc_us\": {:.3}, \"act_ct_dcbor_dec_us\": {:.3},\n    \"act_ct_flat_u48_bytes\": {}, \"act_ct_flat_enc_us\": {:.3}, \"act_ct_flat_dec_us\": {:.3}\n  }},\n  \"prompts\": [\n{}\n  ],\n  \"projections\": [\n{}\n  ]\n}}\n",
-        num_threads(), p0.dims.0, sk_sh[0].l1_norm, sk_sh[1].l1_norm, sk_sh[2].l1_norm,
+"{{\n  \"workload\": \"Qwen/Qwen3.5-0.8B-Base Layer-0 SwiGLU MLP (3-Custodian Threshold RLWE + Verifiable DPF Splines + Dark-PoUW)\",\n{prov}  \"tile_r\": {TILE_R},\n  \"threads\": {},\n  \"prompt_tokens_total\": {m_tok},\n  \"rows_pad\": {},\n  \"custodian_key_l1_norms\": [{}, {}, {}],\n  \"checkpoint_load_s\": {load_s:.4},\n  \"swiglu_cosine_vs_bf16_f32\": {y_cos:.8},\n  \"swiglu_max_abs_diff\": {y_max_abs:.6},\n  \"ciphertext_uniformity\": {{\n    \"samples\": {},\n    \"quantile_chi2_df255\": {:.4},\n    \"quantile_z_score\": {:.4},\n    \"quantile_entropy_bits\": {:.6},\n    \"plane0_chi2_df250\": {:.4},\n    \"plane0_entropy_bits\": {:.6}\n  }},\n  \"totals_ms\": {{\n    \"e2e_total_ms\": {e2e_total_ms:.3},\n    \"rmsnorm_3pc_ms\": {:.3},\n    \"silu_3pc_ms\": {:.3},\n    \"hadamard_3pc_ms\": {:.3},\n    \"rescale_3pc_ms\": {:.3},\n    \"encrypt_3pc_ms\": {enc_ms:.3},\n    \"miner_expand_ms\": {exp_ms:.3},\n    \"miner_commit_ms\": {com_ms:.3},\n    \"bare6_gemm_ms\": {bare6_ms:.3},\n    \"miner_noise9_ms\": {noise_ms:.3},\n    \"miner_fused_gemm_ts256_9_ms\": {mine_ms:.3},\n    \"miner_skinny_denoise9_ms\": {den_ms:.3},\n    \"miner_solve9_wall_ms\": {solve_ms:.3},\n    \"stacked_cheater9_wall_ms\": {cheat_ms:.3},\n    \"aggregate_c_eff_ratio\": {:.6},\n    \"prove_winning_tile_ms\": {prv_ms:.3},\n    \"verify_winning_tile_ms\": {ver_ms:.3},\n    \"crt9_reconstruct_ms\": {crt_ms:.3},\n    \"settle_dual_prime_ms\": {frv_ms:.3},\n    \"distributed_decrypt_3pc_ms\": {ddec_ms:.3}\n  }},\n  \"wan_bytes\": {{\n    \"weight_upload_bytes\": 0,\n    \"rlwe_act_upload_bytes\": {},\n    \"miner_6plane_download_bytes\": {},\n    \"proofs_cbor_bytes\": {},\n    \"proofs_flat_bytes\": {},\n    \"rmsnorm_dpf_key_bytes\": {},\n    \"silu_dpf_key_bytes\": {}\n  }},\n  \"wire_framing_comparison\": {{\n    \"proof_dcbor_bytes\": {}, \"proof_dcbor_enc_us\": {:.3}, \"proof_dcbor_dec_us\": {:.3},\n    \"proof_flat_bytes\": {}, \"proof_flat_enc_us\": {:.3}, \"proof_flat_dec_us\": {:.3},\n    \"act_ct_dcbor_uint_bytes\": {}, \"act_ct_dcbor_enc_us\": {:.3}, \"act_ct_dcbor_dec_us\": {:.3},\n    \"act_ct_flat_u48_bytes\": {}, \"act_ct_flat_enc_us\": {:.3}, \"act_ct_flat_dec_us\": {:.3}\n  }},\n  \"prompts\": [\n{}\n  ],\n  \"projections\": [\n{}\n  ]\n}}\n",
+        num_threads(), p0.dims.0, sk_sh.shares[0].l1_norm, sk_sh.shares[1].l1_norm, sk_sh.shares[2].l1_norm,
         rep.ct_unif.samples, rep.ct_unif.quantile_chi2_df255, rep.ct_unif.quantile_z_score,
         rep.ct_unif.quantile_entropy_bits, rep.ct_unif.plane0_chi2_df250, rep.ct_unif.plane0_entropy_bits,
         rep.rmsnorm_3pc_ms, rep.silu_3pc_ms, rep.hadamard_3pc_ms, rep.rescale_3pc_ms,
@@ -1232,7 +1241,8 @@ fn write_results_json(
         rep.rmsnorm_dpf_bytes, rep.silu_dpf_bytes,
         p0.proof_cbor_bytes, p0.cbor_enc_us, p0.cbor_dec_us, p0.proof_flat_bytes, p0.flat_enc_us, p0.flat_dec_us,
         ct_cbor.0, ct_cbor.1, ct_cbor.2, ct_flat.0, ct_flat.1, ct_flat.2,
-        prompt_json.join(",\n"), proj_entries.join(",\n")
+        prompt_json.join(",\n"), proj_entries.join(",\n"),
+        prov = provenance_json(),
     );
 
     let out_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/qwen35_dark_pouw_e2e.json");
@@ -1257,7 +1267,7 @@ fn write_v2_comparison_json(
     let tot_ms = |r: &Swiglu3PcReport| -> f64 {
         let p_ms: f64 = r.projs.iter().map(|p| {
             p.enc_3pc_ms + p.expand_ms + p.commit_ms + p.solve9_wall_ms + p.prove_tile_ms
-                + p.verify_tile_ms + p.crt9_ms + p.freivalds_ext5_ms + p.dist_decrypt_3pc_ms
+                + p.verify_tile_ms + p.crt9_ms + p.settle_ms + p.dist_decrypt_3pc_ms
         }).sum();
         p_ms + r.rmsnorm_3pc_ms + r.silu_3pc_ms + r.hadamard_3pc_ms + r.rescale_3pc_ms
     };
@@ -1268,40 +1278,40 @@ fn write_v2_comparison_json(
     let (solve_v1, solve_v2) = (sum_p(v1, |p| p.solve9_wall_ms), sum_p(v2, |p| p.solve9_wall_ms));
     let (ddec_v1, ddec_v2) = (sum_p(v1, |p| p.dist_decrypt_3pc_ms), sum_p(v2, |p| p.dist_decrypt_3pc_ms));
     let (ver_v1, ver_v2) = (sum_p(v1, |p| p.verify_tile_ms), sum_p(v2, |p| p.verify_tile_ms));
-    let (frv_v1, frv_v2) = (sum_p(v1, |p| p.freivalds_ext5_ms), sum_p(v2, |p| p.freivalds_ext5_ms));
+    let (frv_v1, frv_v2) = (sum_p(v1, |p| p.settle_ms), sum_p(v2, |p| p.settle_ms));
     let (crt_v1, crt_v2) = (sum_p(v1, |p| p.crt9_ms), sum_p(v2, |p| p.crt9_ms));
     let (dl_v1, dl_v2) = (sum_u(v1, |p| p.download_6p_bytes), sum_u(v2, |p| p.download_6p_bytes));
     let (up_v1, up_v2) = (sum_u(v1, |p| p.upload_bytes), sum_u(v2, |p| p.upload_bytes));
 
-    println!("\n=== V1 Baseline vs V2 (Compact-MLWE `U_p=S_p*W` + 256-Bucket Quadratic DPF + Associative Sumcheck) ===");
+    println!("\n=== V1 Baseline vs V2 (Compact-MLWE `U_p=S_p*W` + 256-Bucket Quadratic DPF) ===");
     println!("  Total E2E Wall-Clock      : {:>9.2} ms -> {:>8.2} ms ({:.2}x speedup!)", e2e_v1, e2e_v2, e2e_v1 / e2e_v2);
     println!("  3PC SiLU Spline (143,360) : {:>9.2} ms -> {:>8.2} ms ({:.2}x speedup!)", v1.silu_3pc_ms, v2.silu_3pc_ms, v1.silu_3pc_ms / v2.silu_3pc_ms);
     println!("  SiLU DPF Key Material     : {:>9.2} MiB -> {:>8.2} MiB ({:.2}x smaller vs 62.34 MiB v0!)", v1.silu_dpf_bytes as f64 / 1048576.0, v2.silu_dpf_bytes as f64 / 1048576.0, (v1.silu_dpf_bytes as f64) / (v2.silu_dpf_bytes as f64));
     println!("  Miner 9p PoUW Solve       : {:>9.2} ms -> {:>8.2} ms ({:.2}x speedup!)", solve_v1, solve_v2, solve_v1 / solve_v2);
     println!("  3PC Distributed Decrypt   : {:>9.2} ms -> {:>8.2} ms ({:.2}x speedup!)", ddec_v1, ddec_v2, ddec_v1 / ddec_v2);
     println!("  Miner 6-Plane WAN Download: {:>9.3} MiB -> {:>8.3} MiB ({:.2}x drop!)", dl_v1 as f64 / 1048576.0, dl_v2 as f64 / 1048576.0, (dl_v1 as f64) / (dl_v2 as f64));
-    println!("  WinningTile Verify (3x)   : {:>9.3} ms -> {:>8.3} ms (associative O(r) sumcheck)", ver_v1, ver_v2);
+    println!("  WinningTile Verify (3x)   : {:>9.3} ms -> {:>8.3} ms (O(r)-byte strip opening, O(r^2) verify)", ver_v1, ver_v2);
 
     let fmt_projs = |r: &Swiglu3PcReport| -> String {
         r.projs.iter().map(|p| format!(
-            "      {{\"label\": {:?}, \"dims\": [{}, {}, {}], \"upload_bytes\": {}, \"download_6p_bytes\": {}, \"proof_flat_bytes\": {}, \"enc_3pc_ms\": {:.3}, \"solve9_wall_ms\": {:.3}, \"cheater9_wall_ms\": {:.3}, \"c_eff_ratio\": {:.5}, \"verify_tile_ms\": {:.4}, \"crt9_ms\": {:.3}, \"freivalds_ext5_ms\": {:.3}, \"dist_decrypt_3pc_ms\": {:.3}}}",
+            "      {{\"label\": {:?}, \"dims\": [{}, {}, {}], \"upload_bytes\": {}, \"download_6p_bytes\": {}, \"proof_flat_bytes\": {}, \"enc_3pc_ms\": {:.3}, \"solve9_wall_ms\": {:.3}, \"cheater9_wall_ms\": {:.3}, \"c_eff_ratio\": {:.5}, \"verify_tile_ms\": {:.4}, \"crt9_ms\": {:.3}, \"settle_dual_prime_ms\": {:.3}, \"dist_decrypt_3pc_ms\": {:.3}}}",
             p.label, p.dims.0, p.dims.1, p.dims.2, p.upload_bytes, p.download_6p_bytes, p.proof_flat_bytes,
             p.enc_3pc_ms, p.solve9_wall_ms, p.cheater9_wall_ms, p.c_eff_ratio, p.verify_tile_ms,
-            p.crt9_ms, p.freivalds_ext5_ms, p.dist_decrypt_3pc_ms
+            p.crt9_ms, p.settle_ms, p.dist_decrypt_3pc_ms
         )).collect::<Vec<_>>().join(",\n")
     };
 
     let json = format!(
-"{{\n  \"workload\": \"Qwen/Qwen3.5-0.8B-Base Layer-0 SwiGLU MLP: V1 (Subring-RLWE + 4096-Linear-DPF) vs V2 (Compact-MLWE U_p=S_p*W + 256-Quadratic-DPF + Associative O(r) Tile Verify)\",\n  \"prompt_tokens_total\": {m_tok},\n  \"tile_r\": {TILE_R},\n  \"d_lwe\": {},\n  \"offline_key_weight_hint_precompute_ms\": {offline_hint_ms:.3},\n  \"speedups_and_reductions\": {{\n    \"vs_pre_opt_17744ms_e2e_speedup\": {:.4},\n    \"same_run_v1_to_v2_e2e_speedup\": {:.4},\n    \"vs_pre_opt_9552ms_silu_speedup\": {:.4},\n    \"same_run_linear4096_to_quad256_silu_speedup\": {:.4},\n    \"miner_download_reduction_factor\": {:.4},\n    \"distributed_decrypt_speedup\": {:.4},\n    \"miner_solve_speedup\": {:.4},\n    \"crt9_speedup\": {:.4},\n    \"freivalds_ext5_speedup\": {:.4}\n  }},\n  \"v1_baseline\": {{\n    \"rows_pad\": {},\n    \"swiglu_cosine_vs_bf16_f32\": {:.8},\n    \"swiglu_max_abs_diff\": {:.6},\n    \"e2e_total_ms\": {e2e_v1:.3},\n    \"rmsnorm_3pc_ms\": {:.3},\n    \"silu_linear4096_3pc_ms\": {:.3},\n    \"hadamard_3pc_ms\": {:.3},\n    \"rescale_3pc_ms\": {:.3},\n    \"miner_solve9_wall_ms\": {solve_v1:.3},\n    \"crt9_ms\": {crt_v1:.3},\n    \"freivalds_ext5_ms\": {frv_v1:.3},\n    \"verify_winning_tile_3x_ms\": {ver_v1:.4},\n    \"distributed_decrypt_3pc_ms\": {ddec_v1:.3},\n    \"upload_bytes\": {up_v1},\n    \"miner_6plane_download_bytes\": {dl_v1},\n    \"silu_dpf_key_bytes\": {},\n    \"projections\": [\n{}\n    ]\n  }},\n  \"v2_compact_mlwe_quad256\": {{\n    \"m_pad\": {},\n    \"active_download_rows\": {m_tok},\n    \"swiglu_cosine_vs_bf16_f32\": {:.8},\n    \"swiglu_max_abs_diff\": {:.6},\n    \"e2e_total_ms\": {e2e_v2:.3},\n    \"rmsnorm_3pc_ms\": {:.3},\n    \"silu_quad256_3pc_ms\": {:.3},\n    \"hadamard_3pc_ms\": {:.3},\n    \"rescale_3pc_ms\": {:.3},\n    \"encrypt_3pc_ms\": {:.3},\n    \"miner_solve9_wall_ms\": {solve_v2:.3},\n    \"crt9_ms\": {crt_v2:.3},\n    \"freivalds_ext5_ms\": {frv_v2:.3},\n    \"verify_winning_tile_3x_ms\": {ver_v2:.4},\n    \"distributed_decrypt_3pc_ms\": {ddec_v2:.3},\n    \"upload_bytes\": {up_v2},\n    \"miner_6plane_download_bytes\": {dl_v2},\n    \"silu_dpf_key_bytes\": {},\n    \"projections\": [\n{}\n    ]\n  }},\n  \"prompts\": [\n{}\n  ]\n}}\n",
-        dark_pouw::compact_mlwe::D_LWE,
-        17744.234 / e2e_v2, e2e_v1 / e2e_v2,
-        9552.270 / v2.silu_3pc_ms, v1.silu_3pc_ms / v2.silu_3pc_ms,
+"{{\n  \"workload\": \"Qwen/Qwen3.5-0.8B-Base Layer-0 SwiGLU MLP: V1 (Subring-RLWE + 4096-Linear-DPF) vs V2 (Compact-MLWE U_p=S_p*W + 256-Quadratic-DPF), both with O(r)-byte strip-opening tile proofs verified in O(r^2)\",\n{prov}  \"prompt_tokens_total\": {m_tok},\n  \"tile_r\": {TILE_R},\n  \"offline_key_weight_hint_precompute_ms\": {offline_hint_ms:.3},\n  \"speedups_and_reductions\": {{\n    \"same_run_v1_to_v2_e2e_speedup\": {:.4},\n    \"same_run_linear4096_to_quad256_silu_speedup\": {:.4},\n    \"miner_download_reduction_factor\": {:.4},\n    \"distributed_decrypt_speedup\": {:.4},\n    \"miner_solve_speedup\": {:.4},\n    \"crt9_speedup\": {:.4},\n    \"settle_dual_prime_speedup\": {:.4}\n  }},\n  \"v1_baseline\": {{\n    \"rows_pad\": {},\n    \"swiglu_cosine_vs_bf16_f32\": {:.8},\n    \"swiglu_max_abs_diff\": {:.6},\n    \"e2e_total_ms\": {e2e_v1:.3},\n    \"rmsnorm_3pc_ms\": {:.3},\n    \"silu_linear4096_3pc_ms\": {:.3},\n    \"hadamard_3pc_ms\": {:.3},\n    \"rescale_3pc_ms\": {:.3},\n    \"miner_solve9_wall_ms\": {solve_v1:.3},\n    \"crt9_ms\": {crt_v1:.3},\n    \"settle_dual_prime_ms\": {frv_v1:.3},\n    \"verify_winning_tile_3x_ms\": {ver_v1:.4},\n    \"distributed_decrypt_3pc_ms\": {ddec_v1:.3},\n    \"upload_bytes\": {up_v1},\n    \"miner_6plane_download_bytes\": {dl_v1},\n    \"silu_dpf_key_bytes\": {},\n    \"projections\": [\n{}\n    ]\n  }},\n  \"v2_compact_mlwe_quad256\": {{\n    \"m_pad\": {},\n    \"active_download_rows\": {m_tok},\n    \"swiglu_cosine_vs_bf16_f32\": {:.8},\n    \"swiglu_max_abs_diff\": {:.6},\n    \"e2e_total_ms\": {e2e_v2:.3},\n    \"rmsnorm_3pc_ms\": {:.3},\n    \"silu_quad256_3pc_ms\": {:.3},\n    \"hadamard_3pc_ms\": {:.3},\n    \"rescale_3pc_ms\": {:.3},\n    \"encrypt_3pc_ms\": {:.3},\n    \"miner_solve9_wall_ms\": {solve_v2:.3},\n    \"crt9_ms\": {crt_v2:.3},\n    \"settle_dual_prime_ms\": {frv_v2:.3},\n    \"verify_winning_tile_3x_ms\": {ver_v2:.4},\n    \"distributed_decrypt_3pc_ms\": {ddec_v2:.3},\n    \"upload_bytes\": {up_v2},\n    \"miner_6plane_download_bytes\": {dl_v2},\n    \"silu_dpf_key_bytes\": {},\n    \"projections\": [\n{}\n    ]\n  }},\n  \"prompts\": [\n{}\n  ]\n}}\n",
+        e2e_v1 / e2e_v2,
+        v1.silu_3pc_ms / v2.silu_3pc_ms,
         (dl_v1 as f64) / (dl_v2 as f64), ddec_v1 / ddec_v2, solve_v1 / solve_v2, crt_v1 / crt_v2, frv_v1 / frv_v2,
         v1.projs[0].dims.0, v1_acc.0, v1_acc.1, v1.rmsnorm_3pc_ms, v1.silu_3pc_ms, v1.hadamard_3pc_ms, v1.rescale_3pc_ms,
         v1.silu_dpf_bytes, fmt_projs(v1),
         v2.projs[0].dims.0, v2_acc.0, v2_acc.1, v2.rmsnorm_3pc_ms, v2.silu_3pc_ms, v2.hadamard_3pc_ms, v2.rescale_3pc_ms,
         sum_p(v2, |p| p.enc_3pc_ms), v2.silu_dpf_bytes, fmt_projs(v2),
-        prompt_json.join(",\n")
+        prompt_json.join(",\n"),
+        prov = provenance_json(),
     );
 
     let out_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/qwen35_dark_pouw_e2e_v2.json");

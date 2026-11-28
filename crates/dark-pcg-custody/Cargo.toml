@@ -1,0 +1,22 @@
+[package]
+name = "dark-pcg-custody"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+description = "Silent sparse Ring-LPN / GGM 3-custodian PCG and revocable secret-shared template custody"
+
+[dependencies]
+
+[[bin]]
+name = "bench_revocable_custody"
+path = "src/bin/bench_revocable_custody.rs"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+
+[profile.test]
+opt-level = 3
+
+[workspace]

@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Tier-1 Open-Weight Confidential LLM Prefill (`ct x pub W`):
 //! **6-Plane Structured `C_127^(7)[Y]/(Y^128+1)` RNS Subring RLWE** (`N_ring = 2,304`, `gcd(256, 127) = 1`)
-//! over exact 6-prime RNS modulus `Q_PT6 = 251 * 241 * 239 * 233 * 229 * 227 = 175,096,104,942,229` (`47.32b`).
+//! over exact 6-prime RNS modulus `Q_PT6 = 251 * 241 * 239 * 233 * 229 * 227 = 175,107,974,924,611` (`47.32b`).
 //!
 //! - Public weights `W in [-127, 127]^{K x N}` (`INT8`): `0 B` upload!
 //! - Private activations `X in [-127, 127]^{B_tok x K}` (`INT8`): `32 B` PRG seed `seed_a` + `B_tok x K` (6 B/entry)!
 //! - Exact RNS isomorphism `Z_{Q_PT6} ~= prod_{t=0}^5 GF(p_t)`: **only 6 prime INT8 planes** (`3.0x` fewer than 18)!
 //! - At `Delta = 2^20`, `K = 4096` `INT8 x INT8`: worst-case `|E*W| <= 520,192 < 524,288 = Delta/2` (**0 worst-case failures**!),
 //!   and client decryption runs in `O(N_ring log N_ring)` via exact integer lift through `P61` slot x NTT (`< 0.1%` of GEMM)!
+//! - The single-key bound above assumes `|e| <= 1`. The 3-custodian path sums three noise draws (`|e| <= 3`) and
+//!   rounds inside `[-Delta/4, Delta/4)`; its correctness is statistical, enforced per call by `dec_noise_tail_log2`.
+//! - Every encryption draws `seed_a` and its noise seeds from a `SeedSource` and takes a fresh per-key batch index.
 
 use crate::field::Prime;
 use crate::par::par_map;
-use crate::xof::{ds, Digest, Ts};
+use crate::xof::{ds, BatchCounter, Digest, FieldStream, SeedSource, Ts};
 use hfhss_benches::{add_p61, mul_p61, reduce_p61_u128, sub_p61, NegacyclicNtt, C127_DEG, P61};
 
 pub const PRIMES6_PT: [u32; 6] = [251, 241, 239, 233, 229, 227];
-pub const Q_PT6: u64 = 251 * 241 * 239 * 233 * 229 * 227; // 175,096,104,942,229 (~2^47.315)
+pub const Q_PT6: u64 = 251 * 241 * 239 * 233 * 229 * 227; // 175,107,974,924,611 (~2^47.315)
 pub const NY_PT: usize = 128;
 pub const RING_N_PT: usize = C127_DEG * NY_PT; // 2,304; gcd(256, 127) = 1 (zero splitting, lambda >= 138b!)
 pub const DELTA_PT6: u64 = 1u64 << 20;         // 1,048,576: 0 worst-case INT8xINT8 failures at K <= 4096!
@@ -135,12 +138,14 @@ impl SubringPt6Ctx {
 pub struct Pt6SecretKey {
     pub s_eval: Vec<u64>,
     pub l1_norm: usize,
+    pub batches: BatchCounter,
 }
 
-pub fn keygen_pt6(ctx: &SubringPt6Ctx, seed: &[u8]) -> Pt6SecretKey {
+pub fn keygen_pt6(ctx: &SubringPt6Ctx, seeds: &SeedSource) -> Pt6SecretKey {
+    let seed = seeds.draw(b"pt6/keygen");
     for attempt in 0u32.. {
         let mut h = Ts::new(ds::KEYGEN);
-        h.absorb(seed).absorb(b"pt6_sk").absorb_u32(attempt);
+        h.absorb(&seed).absorb(b"pt6_sk").absorb_u32(attempt);
         let mut st = h.reader();
         let mut l1 = 0usize;
         let s: Vec<i8> = (0..RING_N_PT)
@@ -151,27 +156,41 @@ pub fn keygen_pt6(ctx: &SubringPt6Ctx, seed: &[u8]) -> Pt6SecretKey {
             })
             .collect();
         if l1 <= 1720 {
-            return Pt6SecretKey { s_eval: ctx.eval_ternary(&s), l1_norm: l1 };
+            return Pt6SecretKey { s_eval: ctx.eval_ternary(&s), l1_norm: l1, batches: BatchCounter::default() };
         }
     }
     unreachable!()
 }
 
-/// Tier-1 Seeded `ct x pub W` Ciphertext (`6` bytes/entry on wire + `32 B` `seed_a`; `0 B` weight upload!).
+/// Public `a`-column `col` of batch `batch` (`RING_N_PT` coefficients in `[0, Q_PT6)`).
+fn expand_a_col(seed_a: &Digest, batch: u64, col: usize) -> Vec<u64> {
+    let mut ha = Ts::new(ds::KEYGEN);
+    ha.absorb(seed_a).absorb(b"pt6_a").absorb_u64(batch).absorb_u32(col as u32);
+    let mut sta = ha.reader();
+    (0..RING_N_PT).map(|_| sta.next_below(Q_PT6)).collect()
+}
+
+/// Tier-1 Seeded `ct x pub W` Ciphertext (`6` bytes/entry + `32 B` `seed_a` + `8 B` batch index on wire).
 #[derive(Clone)]
 pub struct SeededPt6ActCt {
     pub b_tok: usize,
     pub k: usize,
     pub seed_a: Digest,
+    pub batch: u64,
     pub b_body: Vec<u64>, // B_tok x K in [0, Q_PT6) (`48`-bit packed = 6 bytes/entry on wire)
 }
 
 impl SeededPt6ActCt {
     pub fn wan_bytes(&self) -> usize {
-        32 + 6 * self.b_body.len()
+        32 + 8 + 6 * self.b_body.len()
     }
     pub fn unseeded_wan_bytes(&self) -> usize {
         6 * (self.b_tok + RING_N_PT) * self.k
+    }
+
+    /// The `K` public `a`-columns this ciphertext was encrypted under.
+    pub fn a_cols(&self) -> Vec<Vec<u64>> {
+        par_map(self.k, |col| expand_a_col(&self.seed_a, self.batch, col))
     }
 
     pub fn encrypt(
@@ -180,19 +199,14 @@ impl SeededPt6ActCt {
         m_int8: &[i8],
         b_tok: usize,
         k: usize,
-        seed_a: Digest,
-        seed_e: Digest,
+        seeds: &SeedSource,
     ) -> Self {
         assert!(b_tok <= RING_N_PT && m_int8.len() == b_tok * k);
-        assert_ne!(seed_a, seed_e, "RLWE secret noise seed_e must be independent of public seed_a");
+        let (seed_a, seed_e, batch) = (seeds.draw(b"pt6/seed_a"), seeds.draw(b"pt6/seed_e"), sk.batches.next());
         let cols = par_map(k, |col| {
-            let mut ha = Ts::new(ds::KEYGEN);
-            ha.absorb(&seed_a).absorb(b"pt6_a").absorb_u32(col as u32);
-            let mut sta = ha.reader();
-            let a_col: Vec<u64> = (0..RING_N_PT).map(|_| sta.next_below(Q_PT6)).collect();
-            let sa = ctx.mul_mod_qpt6(&sk.s_eval, &a_col);
+            let sa = ctx.mul_mod_qpt6(&sk.s_eval, &expand_a_col(&seed_a, batch, col));
             let mut he = Ts::new(ds::NOISE);
-            he.absorb(&seed_e).absorb(b"pt6_e_col").absorb(&seed_a).absorb_u32(col as u32);
+            he.absorb(&seed_e).absorb(b"pt6_e_col").absorb(&seed_a).absorb_u64(batch).absorb_u32(col as u32);
             let mut ste = he.reader();
             (0..b_tok)
                 .map(|row| {
@@ -208,19 +222,14 @@ impl SeededPt6ActCt {
                 b_body[row * k + col] = bcol[row];
             }
         }
-        Self { b_tok, k, seed_a, b_body }
+        Self { b_tok, k, seed_a, batch, b_body }
     }
 
     pub fn expand_6planes(&self, pad_multiple: usize) -> (Vec<Vec<u8>>, usize) {
         let rows_pad = (self.b_tok + RING_N_PT).div_ceil(pad_multiple) * pad_multiple;
         let len = rows_pad * self.k;
         let mut planes = vec![vec![0u8; len]; 6];
-        let a_cols = par_map(self.k, |col| {
-            let mut ha = Ts::new(ds::KEYGEN);
-            ha.absorb(&self.seed_a).absorb(b"pt6_a").absorb_u32(col as u32);
-            let mut sta = ha.reader();
-            (0..RING_N_PT).map(|_| sta.next_below(Q_PT6)).collect::<Vec<u64>>()
-        });
+        let a_cols = self.a_cols();
         for idx in 0..self.b_tok * self.k {
             let v = self.b_body[idx];
             for (t, &p) in PRIMES6_PT.iter().enumerate() {
@@ -280,13 +289,21 @@ fn powmod_p61(mut base: u64, mut exp: u64) -> u64 {
     acc
 }
 
-/// 3-Custodian Distributed Keygen: `s = s_0 + s_1 + s_2` where each custodian `p` holds ONLY sparse
-/// ternary `s_p in {-1, 0, 1}^{2304}` (`||s_p||_1 <= 570`, `sum ||s_p||_1 <= 1710 <= 1720`).
-pub fn keygen_pt6_3custodian(ctx: &SubringPt6Ctx, seed: &[u8]) -> [Pt6SecretKey; 3] {
-    std::array::from_fn(|party| {
+/// Three custodian key shares `s = s_0 + s_1 + s_2` plus the joint key's batch counter.
+/// Generated by one dealer from one seed; each custodian is meant to hold only its own `s_p`.
+pub struct Pt6CustodianKeys {
+    pub shares: [Pt6SecretKey; 3],
+    pub batches: BatchCounter,
+}
+
+/// Dealer keygen for 3 custodians: sparse ternary `s_p in {-1, 0, 1}^{2304}`
+/// (`||s_p||_1 <= 570`, `sum ||s_p||_1 <= 1710 <= 1720`).
+pub fn keygen_pt6_3custodian(ctx: &SubringPt6Ctx, seeds: &SeedSource) -> Pt6CustodianKeys {
+    let seed = seeds.draw(b"pt6-3pc/keygen");
+    let shares = std::array::from_fn(|party| {
         for attempt in 0u32.. {
             let mut h = Ts::new(ds::KEYGEN);
-            h.absorb(seed).absorb(b"pt6_3pc_sk").absorb_u32(party as u32).absorb_u32(attempt);
+            h.absorb(&seed).absorb(b"pt6_3pc_sk").absorb_u32(party as u32).absorb_u32(attempt);
             let mut st = h.reader();
             let mut l1 = 0usize;
             let s: Vec<i8> = (0..RING_N_PT)
@@ -297,39 +314,225 @@ pub fn keygen_pt6_3custodian(ctx: &SubringPt6Ctx, seed: &[u8]) -> [Pt6SecretKey;
                 })
                 .collect();
             if (400..=570).contains(&l1) {
-                return Pt6SecretKey { s_eval: ctx.eval_ternary(&s), l1_norm: l1 };
+                return Pt6SecretKey { s_eval: ctx.eval_ternary(&s), l1_norm: l1, batches: BatchCounter::default() };
             }
         }
         unreachable!()
-    })
+    });
+    Pt6CustodianKeys { shares, batches: BatchCounter::default() }
+}
+
+/// Joint-rounding constants shared by every 3-custodian distributed decryption over `Z_{Q_PT6}`.
+pub const H_QPT6: u64 = (Q_PT6 - 1) / 2;
+pub const DEC_M_BIAS: u64 = 40_000_000;
+const DEC_OFFSET_QPT6: u64 = DEC_M_BIAS * DELTA_PT6 + (DELTA_PT6 / 4);
+/// Integer messages `m` with `DEC_MSG_MIN <= m <= DEC_MSG_MAX` keep `Delta * m + OFFSET + e` inside `[0, H_QPT6)`
+/// for every rounding noise `e in [-Delta/4, Delta/4)`, where the joint unwrap is exact for every dealer pad.
+/// Outside it the unwrap fails with probability growing to 1 with the distance from the window.
+pub const DEC_MSG_MIN: i64 = -(DEC_M_BIAS as i64);
+pub const DEC_MSG_MAX: i64 = ((H_QPT6 - DELTA_PT6 / 2) / DELTA_PT6) as i64 - DEC_M_BIAS as i64;
+/// Width of the integer masks splitting the dealer's `r_lo < H_QPT6` and wrap bit between custodians `a`, `b`.
+pub const DEC_RLO_MASK_BITS: u32 = 96;
+pub const DEC_BIT_MASK_BITS: u32 = 52;
+/// Largest admissible per-call decryption failure probability (`log2`, union over all entries).
+pub const DEC_FAIL_LOG2_MAX: f64 = -64.0;
+
+const _: () = {
+    assert!(DEC_MSG_MAX > 0);
+    assert!(DEC_OFFSET_QPT6 >= DEC_M_BIAS * DELTA_PT6 + DELTA_PT6 / 4);
+    // `x_pos_a = z_open - r_lo_a + bit_a * k_coeff` stays far inside `i128`.
+    assert!((DEC_BIT_MASK_BITS - 1) + 48 < 125 && DEC_RLO_MASK_BITS < 125);
+};
+
+const fn bit_len(x: u64) -> u32 {
+    64 - x.leading_zeros()
+}
+
+/// Every integer (non-modular) mask split in the joint rounding: `(name, mask_bits, value_bits)`.
+/// The statistical distance of the revealed share from uniform is `<= 2^(value_bits - mask_bits)`.
+pub const DEC_INTEGER_MASK_SPLITS: [(&str, u32, u32); 2] = [
+    ("r_lo", DEC_RLO_MASK_BITS, bit_len(H_QPT6 - 1)),
+    ("wrap_bit", DEC_BIT_MASK_BITS, bit_len(1)),
+];
+
+/// Hoeffding bound (`log2`) on `Pr[|sum_k w_k e_k| >= Delta/4]` for one output entry, with `K` independent
+/// zero-mean 3-custodian noise terms `|e_k| <= 3` and `INT8` weights `|w_k| <= 127`.
+pub fn dec_noise_tail_log2(k: usize) -> f64 {
+    let t = (DELTA_PT6 / 4 - 1) as f64;
+    let width = 2.0 * 3.0 * 127.0;
+    1.0 - 2.0 * t * t / ((k as f64) * width * width) / std::f64::consts::LN_2
+}
+
+/// Release-mode guard: refuse a distributed decryption whose union failure bound exceeds `2^DEC_FAIL_LOG2_MAX`.
+pub fn assert_dec_noise_budget(k: usize, entries: usize) {
+    let fail = dec_noise_tail_log2(k) + (entries.max(1) as f64).log2();
+    assert!(fail <= DEC_FAIL_LOG2_MAX, "3-custodian rounding failure bound 2^{fail:.1} > 2^{DEC_FAIL_LOG2_MAX} at K = {k}");
+}
+
+fn signed_mask(st: &mut FieldStream, bits: u32) -> i128 {
+    let lo = st.next_u64() as u128;
+    let hi = st.next_u64() as u128;
+    let v = ((hi << 64) | lo) & ((1u128 << bits) - 1);
+    (v as i128) - (1i128 << (bits - 1))
+}
+
+/// Public parameters of one rotating-dealer joint rounding `Z_Q -> Z -> F_{p61}` (`Q` odd, `Delta = 2^delta_bits`).
+/// Custodian shares of `phase + offset` (`offset = m_bias * Delta + Delta / 4`) become `Fp61` shares of
+/// `floor((phase + offset) / Delta) - m_bias`, exact whenever `phase = Delta * m + e` with `|e| < Delta / 4` and
+/// `msg_min() <= m <= msg_max()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JointRoundParams {
+    pub q: u64,
+    pub h: u64,
+    pub delta_bits: u32,
+    pub m_bias: u64,
+    pub inv_delta_p61: u64,
+}
+
+impl JointRoundParams {
+    pub fn new(q: u64, delta_bits: u32, m_bias: u64) -> Self {
+        assert!(q % 2 == 1 && q < (1u64 << 62), "Q must be odd and below 2^62");
+        assert!((2..=40).contains(&delta_bits));
+        let h = (q - 1) / 2;
+        let delta = 1u64 << delta_bits;
+        assert!(delta < h && (m_bias as u128) * (delta as u128) + (delta as u128) < h as u128, "empty message window");
+        // `x_pos_a = z_open - r_lo_a + bit_a * k_coeff` stays far inside `i128`.
+        assert!((DEC_BIT_MASK_BITS - 1) + bit_len(h) < 125 && DEC_RLO_MASK_BITS < 125 && bit_len(h) + 40 < DEC_RLO_MASK_BITS);
+        let inv_delta_p61 = powmod_p61(delta, P61 - 2);
+        debug_assert_eq!(mul_p61(delta, inv_delta_p61), 1);
+        Self { q, h, delta_bits, m_bias, inv_delta_p61 }
+    }
+
+    /// The 6-plane `Q_PT6`, `Delta = 2^20` instance used by `SeededPt6ActCt` and `CompactMlweActCt`.
+    pub fn pt6() -> Self {
+        Self::new(Q_PT6, 20, DEC_M_BIAS)
+    }
+
+    pub const fn delta(&self) -> u64 {
+        1u64 << self.delta_bits
+    }
+
+    pub const fn offset(&self) -> u64 {
+        self.m_bias * self.delta() + self.delta() / 4
+    }
+
+    pub const fn msg_min(&self) -> i64 {
+        -(self.m_bias as i64)
+    }
+
+    pub const fn msg_max(&self) -> i64 {
+        ((self.h - self.delta() / 2) / self.delta()) as i64 - self.m_bias as i64
+    }
+
+    /// Add the public rounding offset to custodian 0's share of the phase.
+    pub fn offset_share0(&self, x: u64) -> u64 {
+        ((x as u128 + self.offset() as u128) % (self.q as u128)) as u64
+    }
+
+    /// One entry: custodian shares `u_arr` of `phase + offset` (each in `[0, Q)`) become `Fp61` shares of
+    /// `floor((phase + offset) / Delta) - m_bias`. `stq` and `stp` hold the dealer's correlated randomness.
+    pub fn round_entry(&self, idx: usize, u_arr: [u64; 3], stq: &mut FieldStream, stp: &mut FieldStream) -> [u64; 3] {
+        let (q, h, db) = (self.q, self.h, self.delta_bits);
+        let (lo_mask, full_mask) = ((1u64 << (db - 1)) - 1, (1u64 << db) - 1);
+        let (d, a, b) = (idx % 3, (idx + 1) % 3, (idx + 2) % 3);
+        let r_lo = stq.next_below(h);
+        let bit = stq.next_u64() & 1;
+        let pad_q = r_lo + bit * (h + 1);
+        let pad_d = stq.next_below(q);
+        let pad_a = stq.next_below(q);
+        let pad_b = ((pad_q as i128 - pad_d as i128 - pad_a as i128).rem_euclid(q as i128)) as u64;
+        let r_lo_a = signed_mask(stq, DEC_RLO_MASK_BITS);
+        let r_lo_b = (r_lo as i128) - r_lo_a;
+        let bit_a = signed_mask(stq, DEC_BIT_MASK_BITS);
+        let bit_b = (bit as i128) - bit_a;
+
+        let z_d = (u_arr[d] + pad_d) % q;
+        let z_a = (u_arr[a] + pad_a) % q;
+        let z_b = (u_arr[b] + pad_b) % q;
+        let z_open = (z_d + z_a + z_b) % q;
+        let k_coeff: i128 = if z_open >= h { -((h + 1) as i128) } else { h as i128 };
+        let x_pos_a: i128 = (z_open as i128) - r_lo_a + bit_a * k_coeff;
+        let x_pos_b: i128 = -r_lo_b + bit_b * k_coeff;
+
+        // Shares of `x mod Delta` (top bit known to be 0) through a masked opening mod `2^delta_bits`.
+        let r_low = stp.next_u64() & lo_mask;
+        let b_low = stp.next_u64() & 1;
+        let pad_low = (r_low + (b_low << (db - 1))) & full_mask;
+        let p_low_a = stp.next_u64() & full_mask;
+        let p_low_b = pad_low.wrapping_sub(p_low_a) & full_mask;
+        let ring = 1i128 << db;
+        let z_low = ((x_pos_a.rem_euclid(ring) as u64 + p_low_a) + (x_pos_b.rem_euclid(ring) as u64 + p_low_b)) & full_mask;
+        let u_low = z_low & lo_mask;
+        let z_top = (z_low >> (db - 1)) & 1;
+        let r_low_a = stp.next_below(P61);
+        let r_low_b = sub_p61(r_low, r_low_a);
+        let b_low_a = stp.next_below(P61);
+        let b_low_b = sub_p61(b_low, b_low_a);
+        let c_a = if z_top == 0 { b_low_a } else { sub_p61(1, b_low_a) };
+        let c_b = if z_top == 0 { b_low_b } else { sub_p61(0, b_low_b) };
+        let half = 1u64 << (db - 1);
+        let e_pos_a = sub_p61(add_p61(u_low, mul_p61(half, c_a)), r_low_a);
+        let e_pos_b = sub_p61(mul_p61(half, c_b), r_low_b);
+
+        let xp_a = x_pos_a.rem_euclid(P61 as i128) as u64;
+        let xp_b = x_pos_b.rem_euclid(P61 as i128) as u64;
+        let mb_a = mul_p61(sub_p61(xp_a, e_pos_a), self.inv_delta_p61);
+        let mb_b = mul_p61(sub_p61(xp_b, e_pos_b), self.inv_delta_p61);
+        let zm0 = stp.next_below(P61);
+        let zm1 = stp.next_below(P61);
+        let mut out = [0u64; 3];
+        out[a] = add_p61(sub_p61(mb_a, self.m_bias), zm0);
+        out[b] = add_p61(mb_b, zm1);
+        out[d] = sub_p61(0, add_p61(zm0, zm1));
+        out
+    }
+}
+
+/// One entry of the rotating-dealer joint rounding `Z_{Q_PT6} -> Z -> F_{p61}` ([`JointRoundParams::pt6`]).
+pub(crate) fn joint_round_entry(idx: usize, u_arr: [u64; 3], stq: &mut FieldStream, stp: &mut FieldStream, inv_delta: u64) -> [u64; 3] {
+    let jr = JointRoundParams { q: Q_PT6, h: H_QPT6, delta_bits: 20, m_bias: DEC_M_BIAS, inv_delta_p61: inv_delta };
+    jr.round_entry(idx, u_arr, stq, stp)
+}
+
+/// Add the public rounding offset to custodian 0's share of the phase.
+pub(crate) fn offset_share0(x: u64) -> u64 {
+    ((x as u128 + DEC_OFFSET_QPT6 as u128) % (Q_PT6 as u128)) as u64
+}
+
+pub(crate) fn inv_delta_p61() -> u64 {
+    let inv = powmod_p61(DELTA_PT6, P61 - 2);
+    debug_assert_eq!(mul_p61(DELTA_PT6, inv), 1);
+    inv
+}
+
+/// Per-call dealer mask seed bound to the ciphertext it decrypts.
+pub(crate) fn dec_mask_seed(seeds: &SeedSource, label: &[u8], seed_a: &Digest, batch: u64) -> Digest {
+    let base = seeds.draw(label);
+    let mut h = Ts::new(ds::NOISE);
+    h.absorb(&base).absorb(label).absorb(seed_a).absorb_u64(batch);
+    h.digest()
 }
 
 impl SeededPt6ActCt {
     /// 3-Custodian Threshold RLWE Encryption from additive shares `m_shares[idx][0..3]` (`sum == m_int`):
-    /// Custodian `p` computes `b_p = m_sh_p * Delta - s_p * a + e_p (mod Q_PT6)` under its own secret `seed_e_p`.
+    /// custodian `p` computes `b_p = m_sh_p * Delta - s_p * a + e_p (mod Q_PT6)` with its own noise seed.
     pub fn encrypt_3custodian_shares(
         ctx: &SubringPt6Ctx,
-        sk_shares: &[Pt6SecretKey; 3],
+        keys: &Pt6CustodianKeys,
         m_shares: &[[i64; 3]],
         b_tok: usize,
         k: usize,
-        seed_a: Digest,
-        seed_e_shares: &[Digest; 3],
+        seeds: &SeedSource,
     ) -> Self {
         assert!(b_tok <= RING_N_PT && m_shares.len() == b_tok * k);
-        for se in seed_e_shares {
-            assert_ne!(&seed_a, se, "custodian secret seed_e_p must differ from public seed_a");
-        }
+        let (seed_a, seed_e, batch) = (seeds.draw(b"pt6-3pc/seed_a"), seeds.draw3(b"pt6-3pc/seed_e"), keys.batches.next());
         let cols = par_map(k, |col| {
-            let mut ha = Ts::new(ds::KEYGEN);
-            ha.absorb(&seed_a).absorb(b"pt6_a").absorb_u32(col as u32);
-            let mut sta = ha.reader();
-            let a_col: Vec<u64> = (0..RING_N_PT).map(|_| sta.next_below(Q_PT6)).collect();
+            let a_col = expand_a_col(&seed_a, batch, col);
             let mut b_col = vec![0u64; b_tok];
             for p in 0..3 {
-                let sa_p = ctx.mul_mod_qpt6(&sk_shares[p].s_eval, &a_col);
+                let sa_p = ctx.mul_mod_qpt6(&keys.shares[p].s_eval, &a_col);
                 let mut he = Ts::new(ds::NOISE);
-                he.absorb(&seed_e_shares[p]).absorb(b"pt6_3pc_e").absorb_u32(p as u32).absorb(&seed_a).absorb_u32(col as u32);
+                he.absorb(&seed_e[p]).absorb(b"pt6_3pc_e").absorb_u32(p as u32).absorb(&seed_a).absorb_u64(batch).absorb_u32(col as u32);
                 let mut ste = he.reader();
                 for (row, dst) in b_col.iter_mut().enumerate() {
                     let e_p = if ste.next_mod(4) == 0 { (ste.next_mod(2) as i128) * 2 - 1 } else { 0 };
@@ -346,26 +549,24 @@ impl SeededPt6ActCt {
                 b_body[row * k + col] = bcol[row];
             }
         }
-        Self { b_tok, k, seed_a, b_body }
+        Self { b_tok, k, seed_a, batch, b_body }
     }
 
-    /// 3-Custodian Distributed Decryption (`c_b + s_p * c_a` + Rotating-Dealer `Z_{Q_PT6} -> Z -> F_{p61}`
-    /// joint rounding) directly back to 3-of-3 uniform `Fp61` shares (`0` plaintext bits opened!).
+    /// 3-Custodian Distributed Decryption (`c_b + s_p * c_a` + rotating-dealer `Z_{Q_PT6} -> Z -> F_{p61}`
+    /// joint rounding) to 3-of-3 `Fp61` shares of the message, for messages in `[DEC_MSG_MIN, DEC_MSG_MAX]`.
     pub fn distributed_decrypt_6planes_3pc(
         &self,
         ctx: &SubringPt6Ctx,
-        sk_shares: &[Pt6SecretKey; 3],
+        keys: &Pt6CustodianKeys,
         c_planes: &[Vec<u32>],
         rows_pad: usize,
         n: usize,
-        mask_seed: &Digest,
+        seeds: &SeedSource,
     ) -> Vec<[u64; 3]> {
         assert_eq!(c_planes.len(), 6);
-        const H_QPT6: u64 = (Q_PT6 - 1) / 2;
-        const M_BIAS: u64 = 40_000_000;
-        const OFFSET_QPT6: u64 = M_BIAS * DELTA_PT6 + (DELTA_PT6 / 4);
-        let inv_delta = powmod_p61(DELTA_PT6, P61 - 2);
-        debug_assert_eq!(mul_p61(DELTA_PT6, inv_delta), 1);
+        assert_dec_noise_budget(self.k, self.b_tok * n);
+        let inv_delta = inv_delta_p61();
+        let mask_seed = dec_mask_seed(seeds, b"pt6-3pc/dec-mask", &self.seed_a, self.batch);
 
         let c_q = par_map(rows_pad * n, |idx| {
             let res: [u32; 6] = std::array::from_fn(|t| c_planes[t][idx]);
@@ -374,75 +575,20 @@ impl SeededPt6ActCt {
         let sa_by_col = par_map(n, |j| {
             let ca: Vec<u64> = (0..RING_N_PT).map(|l| c_q[(self.b_tok + l) * n + j]).collect();
             [
-                ctx.mul_mod_qpt6(&sk_shares[0].s_eval, &ca),
-                ctx.mul_mod_qpt6(&sk_shares[1].s_eval, &ca),
-                ctx.mul_mod_qpt6(&sk_shares[2].s_eval, &ca),
+                ctx.mul_mod_qpt6(&keys.shares[0].s_eval, &ca),
+                ctx.mul_mod_qpt6(&keys.shares[1].s_eval, &ca),
+                ctx.mul_mod_qpt6(&keys.shares[2].s_eval, &ca),
             ]
         });
 
         par_map(self.b_tok * n, |idx| {
             let (i, j) = (idx / n, idx % n);
-            let u_arr = [
-                ((c_q[idx] as u128 + sa_by_col[j][0][i] as u128 + OFFSET_QPT6 as u128) % (Q_PT6 as u128)) as u64,
-                sa_by_col[j][1][i],
-                sa_by_col[j][2][i],
-            ];
-            let (d, a, b) = (idx % 3, (idx + 1) % 3, (idx + 2) % 3);
-
+            let u_arr = [offset_share0((c_q[idx] + sa_by_col[j][0][i]) % Q_PT6), sa_by_col[j][1][i], sa_by_col[j][2][i]];
             let mut hq = Ts::new(ds::NOISE);
-            hq.absorb(mask_seed).absorb(b"pt6_dist_qpt6").absorb_u64(idx as u64);
-            let mut stq = hq.reader();
-            let r_lo = stq.next_below(H_QPT6);
-            let bit = stq.next_u64() & 1;
-            let pad_q = r_lo + bit * (H_QPT6 + 1);
-            let pad_d = stq.next_below(Q_PT6);
-            let pad_a = stq.next_below(Q_PT6);
-            let pad_b = ((pad_q as i128 - pad_d as i128 - pad_a as i128).rem_euclid(Q_PT6 as i128)) as u64;
-            let r_lo_a = ((stq.next_u64() >> 12) as i64) - (1i64 << 51);
-            let r_lo_b = (r_lo as i64) - r_lo_a;
-            let bit_a = ((stq.next_u64() >> 12) as i64) - (1i64 << 51);
-            let bit_b = (bit as i64) - bit_a;
-
-            let z_d = (u_arr[d] + pad_d) % Q_PT6;
-            let z_a = (u_arr[a] + pad_a) % Q_PT6;
-            let z_b = (u_arr[b] + pad_b) % Q_PT6;
-            let z_open = (z_d + z_a + z_b) % Q_PT6;
-            let k_coeff: i64 = if z_open >= H_QPT6 { -((H_QPT6 + 1) as i64) } else { H_QPT6 as i64 };
-            let x_pos_a: i128 = (z_open as i128) - (r_lo_a as i128) + (bit_a as i128) * (k_coeff as i128);
-            let x_pos_b: i128 = -(r_lo_b as i128) + (bit_b as i128) * (k_coeff as i128);
-
+            hq.absorb(&mask_seed).absorb(b"pt6_dist_qpt6").absorb_u64(idx as u64);
             let mut hp = Ts::new(ds::NOISE);
-            hp.absorb(mask_seed).absorb(b"pt6_dist_po2").absorb_u64(idx as u64);
-            let mut stp = hp.reader();
-            let r20 = stp.next_u64() & 0x7FFFF;
-            let b20 = stp.next_u64() & 1;
-            let pad20 = (r20 + (b20 << 19)) & 0xFFFFF;
-            let p20_a = stp.next_u64() & 0xFFFFF;
-            let p20_b = pad20.wrapping_sub(p20_a) & 0xFFFFF;
-            let z20 = ((x_pos_a.rem_euclid(1 << 20) as u64 + p20_a) + (x_pos_b.rem_euclid(1 << 20) as u64 + p20_b)) & 0xFFFFF;
-            let u20_lo = z20 & 0x7FFFF;
-            let z20_top = (z20 >> 19) & 1;
-            let r20_a = stp.next_below(P61);
-            let r20_b = sub_p61(r20, r20_a);
-            let b20_a = stp.next_below(P61);
-            let b20_b = sub_p61(b20, b20_a);
-            let c20_a = if z20_top == 0 { b20_a } else { sub_p61(1, b20_a) };
-            let c20_b = if z20_top == 0 { b20_b } else { sub_p61(0, b20_b) };
-            let e_pos_a = sub_p61(add_p61(u20_lo, mul_p61(1 << 19, c20_a)), r20_a);
-            let e_pos_b = sub_p61(mul_p61(1 << 19, c20_b), r20_b);
-
-            let xp_a = x_pos_a.rem_euclid(P61 as i128) as u64;
-            let xp_b = x_pos_b.rem_euclid(P61 as i128) as u64;
-            let mb_a = mul_p61(sub_p61(xp_a, e_pos_a), inv_delta);
-            let mb_b = mul_p61(sub_p61(xp_b, e_pos_b), inv_delta);
-            let zm0 = stp.next_below(P61);
-            let zm1 = stp.next_below(P61);
-            let zm2 = sub_p61(0, add_p61(zm0, zm1));
-            let mut out = [0u64; 3];
-            out[a] = add_p61(sub_p61(mb_a, M_BIAS), zm0);
-            out[b] = add_p61(mb_b, zm1);
-            out[d] = zm2;
-            out
+            hp.absorb(&mask_seed).absorb(b"pt6_dist_po2").absorb_u64(idx as u64);
+            joint_round_entry(idx, u_arr, &mut hq.reader(), &mut hp.reader(), inv_delta)
         })
     }
 }

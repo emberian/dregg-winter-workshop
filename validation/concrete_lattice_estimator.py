@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+"""Concrete lattice security estimator for every hfhss / dark-pouw RLWE parameter set.
+
+Self-contained (stdlib only). Writes `validation/results/concrete_lattice_security.json`.
+
+Attacks
+-------
+* primal uSVP   - Kannan embedding of the scaled q-ary lattice, BKZ profile from the
+                  Chen-Nguyen (CN11) simulator (45-dim HKZ tail table) and, for
+                  comparison, the GSA closed form; success when
+                  sigma_e * sqrt(beta) <= ||b*_{d-beta}|| (ADPS16 / AGVW17 criterion).
+* dual          - scaled dual lattice, short-vector length delta_0(beta)^d vol^(1/d),
+                  distinguishing advantage eps = exp(-2 pi^2 (sigma_e l / q)^2),
+                  2^(0.2075 beta) vectors per sieve call, repeat until 1/eps^2 samples.
+* hybrid        - (a) "drop": guess k coordinates of a sparse/ternary secret are zero,
+                      attack the remaining n-k dims, repeat 1/P[guess] times;
+                  (b) guess-and-reduce over k coordinates with Hamming weight <= w,
+                      meet-in-the-middle sqrt speed-up on the guessing table.
+* Arora-Ge      - linearisation over the error support: D = |supp(e)| gives a degree-D
+                  system with M = C(n+D, D) monomials; needs M samples, costs M^omega.
+* HEnbane       - (ePrint 2026/1460, Dumezy) automorphism-orbit-reduced search: the
+                  orbit of a key under Aut(R) is a single equivalence class, so every
+                  exhaustive/guessing component is credited log2|Aut(R)| bits; plus the
+                  Galois-fixed-subring check that the secret is not concentrated in a
+                  proper fixed subring of R (which would shrink the lattice rank).
+* CKS26         - (ePrint 2026/2546, Choe-Kang-Stehle) IND-CPA-D imperfect-scaling
+                  bias: residue r_t(q) = q mod t (resp. q mod Delta); zero iff t | q.
+
+Cost model: Core-SVP, 2^(0.292 beta) classical / 2^(0.257 beta) quantum sieving.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import time
+
+LN2 = math.log(2.0)
+P61 = (1 << 61) - (1 << 54) + 1
+Q_PT6 = 251 * 241 * 239 * 233 * 229 * 227
+Q_BONSAI4 = 257 * 251 * 241 * 239
+Q_TMHSS = (1 << 27) * P61
+
+CLASSICAL = 0.292
+QUANTUM = 0.257
+SIEVE_VECTORS = 0.2075  # log2 #short vectors returned by one sieve in dim beta, per beta
+
+# Chen-Nguyen log-norm profile of an HKZ-reduced 45-dimensional unit-volume lattice
+# (natural log of ||b*_i||), as used by the fpylll/lattice-estimator CN11 simulator.
+RK = (
+    0.789527997160000, 0.780003183804613, 0.750872218594458, 0.706520454592593,
+    0.696345241018901, 0.660533841808400, 0.626274718790505, 0.581480717333169,
+    0.553171463433503, 0.520811087419712, 0.487994338534253, 0.459541470573431,
+    0.414638319529319, 0.392811729940846, 0.339090376264829, 0.306561491936042,
+    0.276041187709516, 0.236698863270441, 0.196186341673080, 0.161214212092249,
+    0.110895134828114, 0.0678261623920553, 0.0272807162335610, -0.0234609979600137,
+    -0.0320527224746912, -0.0940331032784437, -0.129109087817554, -0.176965384290173,
+    -0.209405754915959, -0.265867993276493, -0.299031324494802, -0.349338597048432,
+    -0.380428160303508, -0.427399405474537, -0.474944677694975, -0.530140672818150,
+    -0.561625221138784, -0.612008793872032, -0.669011014635905, -0.713766731570930,
+    -0.754041787011810, -0.808609696192079, -0.859933249032210, -0.884479963601658,
+    -0.886666930030433,
+)
+
+
+# ---------------------------------------------------------------------------------------
+# BKZ models
+# ---------------------------------------------------------------------------------------
+
+_SMALL_DELTA = {2: 1.02190, 5: 1.01862, 10: 1.01616, 15: 1.01485, 20: 1.01420,
+                25: 1.01342, 28: 1.01331, 40: 1.01295}
+
+
+def delta_0(beta: float) -> float:
+    """Root-Hermite factor of BKZ-beta (Chen 2013 asymptotic for beta > 40, table below)."""
+    if beta <= 40:
+        ks = sorted(_SMALL_DELTA)
+        b = max(2.0, beta)
+        for lo, hi in zip(ks, ks[1:]):
+            if lo <= b <= hi:
+                t = (b - lo) / (hi - lo)
+                return _SMALL_DELTA[lo] * (1 - t) + _SMALL_DELTA[hi] * t
+        return _SMALL_DELTA[40]
+    return ((beta / (2 * math.pi * math.e)) * (math.pi * beta) ** (1.0 / beta)) ** (1.0 / (2.0 * (beta - 1)))
+
+
+def _cn11_constants(beta: int) -> list[float]:
+    c = [RK[-j] - sum(RK[-j:]) / j for j in range(1, 46)]
+    c += [math.lgamma(b / 2.0 + 1) / b - math.log(math.sqrt(math.pi)) for b in range(46, beta + 1)]
+    return c
+
+
+def cn11_simulate(logr: list[float], beta: int, tours: int = 1500) -> list[float]:
+    """Chen-Nguyen BKZ-beta simulator (fpylll `_simulate_cn11` recurrence) on natural-log norms."""
+    d = len(logr)
+    beta = min(beta, d)
+    c = _cn11_constants(max(beta, 45))
+    r1 = list(logr)
+    for _ in range(tours):
+        r2 = [0.0] * d
+        pre1 = [0.0] * (d + 1)
+        for i in range(d):
+            pre1[i + 1] = pre1[i] + r1[i]
+        phi = True
+        sum_r2 = 0.0
+        for k in range(d - min(45, beta)):
+            bk = min(beta, d - k)
+            lma = (pre1[k + bk] - sum_r2) / bk + c[bk - 1]
+            if phi:
+                if lma < r1[k]:
+                    r2[k] = lma
+                    phi = False
+                else:
+                    r2[k] = r1[k]
+            else:
+                r2[k] = lma
+            sum_r2 += r2[k]
+        if phi:
+            break
+        bk = min(45, beta)
+        logv = pre1[d] - sum_r2
+        if beta < 45:
+            tail = RK[-beta:]
+            mean = sum(tail) / beta
+            rk1 = [x - mean for x in tail]
+        else:
+            rk1 = list(RK)
+        for idx, k in enumerate(range(d - bk, d)):
+            r2[k] = logv / bk + rk1[idx]
+        moved = max(abs(x - y) for x, y in zip(r1, r2))
+        r1 = r2
+        if moved < 1e-4:
+            break
+    return r1
+
+
+# ---------------------------------------------------------------------------------------
+# Parameter sets
+# ---------------------------------------------------------------------------------------
+
+def ternary_hw_var(p_nonzero: float) -> float:
+    return p_nonzero  # values in {-1, 0, 1} with P(+-1) = p_nonzero / 2 each
+
+
+def param_sets() -> list[dict]:
+    sets = []
+    # TM-HSS (benches / validation custody): s uniform ternary over the Gaussian-period basis,
+    # e = bit - bit (P(+-1) = 1/4, var 1/2), q = 2^27 * p61.
+    for ny in (128, 256):
+        n = 18 * ny
+        sets.append(dict(
+            name=f"hfhss_tmhss_c127_n{n}_q2^27p61",
+            source="benches/src/lib.rs (TM_N_SEC, DELTA27, Q27P61), validation/src/custody.rs (sample_subring_secret, connector)",
+            ring="C_127^(7)[Y]/(Y^%d+1)" % ny, ny=ny, n=n, q=Q_TMHSS,
+            secret=dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0),
+            error=dict(kind="bit_minus_bit", var=0.5, support=3),
+            plaintext=dict(t=P61, delta=1 << 27), threshold_decryption=True,
+            note="N = 2304 is the half-size C_127^(7) ring at the same 88-bit modulus" if n == 2304 else "deployed TM-HSS ring",
+        ))
+    # dark-pouw Tier-1: joint secret s = s_0 + s_1 + s_2, each sparse ternary (P(+-1) = 1/9 each,
+    # L1 in [400, 570]); joint error e = e_0 + e_1 + e_2, e_p in {-1,0,1} with P(+-1) = 1/8 each.
+    sets.append(dict(
+        name="darkpouw_tier1_pt6_n2304_joint",
+        source="crates/dark-pouw/src/subring_ct_pt.rs (keygen_pt6_3custodian, encrypt_3custodian_shares)",
+        ring="C_127^(7)[Y]/(Y^128+1)", ny=128, n=2304, q=Q_PT6,
+        secret=dict(kind="sum_of_3_sparse_ternary", var=3 * 2.0 / 9.0, p_nonzero=1 - (7.0 / 9.0) ** 3),
+        error=dict(kind="sum_of_3_quarter_ternary", var=3 * 0.25, support=7),
+        plaintext=dict(t=None, delta=1 << 20), threshold_decryption=True,
+        note="view of an outsider / one corrupt custodian",
+    ))
+    sets.append(dict(
+        name="darkpouw_tier1_pt6_n2304_two_corrupt",
+        source="crates/dark-pouw/src/subring_ct_pt.rs (keygen_pt6_3custodian, encrypt_3custodian_shares)",
+        ring="C_127^(7)[Y]/(Y^128+1)", ny=128, n=2304, q=Q_PT6,
+        secret=dict(kind="sparse_ternary_hw512", var=2.0 / 9.0, p_nonzero=2.0 / 9.0, hw=512),
+        error=dict(kind="quarter_ternary", var=0.25, support=3),
+        plaintext=dict(t=None, delta=1 << 20), threshold_decryption=True,
+        note="two colluding custodians strip their own (s_p, e_p, m_p) and face the honest custodian's share alone",
+    ))
+    sets.append(dict(
+        name="darkpouw_tier2_ringfhe_n4608_p61",
+        source="crates/dark-pouw/src/ring_fhe.rs (RING_N, Q = P61, keygen_filtered, cbd21)",
+        ring="C_127^(7)[Y]/(Y^256+1)", ny=256, n=4608, q=P61,
+        secret=dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0),
+        error=dict(kind="cbd21", var=10.5, support=43),
+        plaintext=dict(t=None, delta=None), threshold_decryption=True,
+        note="Delta is a runtime argument; q = p61 is prime",
+    ))
+    sets.append(dict(
+        name="ternary_bonsai_4plane_n2304",
+        source="4-prime RNS plane variant of the Tier-1 subring ring: Q = 257*251*241*239 (2^31.79); no repo constant defines it",
+        ring="C_127^(7)[Y]/(Y^128+1)", ny=128, n=2304, q=Q_BONSAI4,
+        secret=dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0),
+        error=dict(kind="sum_of_3_quarter_ternary", var=0.75, support=7),
+        plaintext=dict(t=None, delta=None), threshold_decryption=True,
+        note="planes chosen as the four largest primes <= 257 whose product reaches 2^31.8",
+    ))
+    sets.append(dict(
+        name="darkpouw_compact_mlwe_n768_pt6",
+        source="crates/dark-pouw/src/compact_mlwe.rs (D_LWE = 768, keygen_3custodian, P(+-1)=1/6 each)",
+        ring="Z (plain LWE, A uniform)", ny=None, n=768, q=Q_PT6,
+        secret=dict(kind="sum_of_3_ternary_p1/3", var=3 * (1.0 / 3.0), p_nonzero=1 - (2.0 / 3.0) ** 3),
+        error=dict(kind="sum_of_3_quarter_ternary", var=0.75, support=7),
+        plaintext=dict(t=None, delta=1 << 20), threshold_decryption=True,
+        note="untracked work-in-progress file at the time of estimation",
+    ))
+    return sets
+
+
+# ---------------------------------------------------------------------------------------
+# Attacks
+# ---------------------------------------------------------------------------------------
+
+def _usvp_profile(n: int, m: int, logq: float, sigma_s: float, sigma_e: float) -> list[float]:
+    """LLL-reduced Z-shape of the scaled q-ary Kannan embedding: flat log q, LLL slope
+    (2 ln 1.0219 per index), flat log nu, with the volume of the original basis."""
+    nu = sigma_e / sigma_s
+    d = n + m + 1
+    lo, hi = math.log(nu), logq
+    slope = 2 * math.log(1.0219)
+    log_vol = m * logq + n * lo + math.log(sigma_e)
+    # find the start index s of the slope such that the clipped line preserves the volume
+    def vol_for(start: float) -> float:
+        return sum(min(hi, max(lo, hi - slope * (i - start))) for i in range(d))
+    a, b = -d * 1.0, d * 1.0
+    for _ in range(60):
+        mid = (a + b) / 2
+        if vol_for(mid) < log_vol:
+            a = mid
+        else:
+            b = mid
+    start = (a + b) / 2
+    return [min(hi, max(lo, hi - slope * (i - start))) for i in range(d)]
+
+
+def usvp_ok_gsa(n: int, m: int, logq: float, sigma_s: float, sigma_e: float, beta: int) -> bool:
+    d = n + m + 1
+    if beta > d:
+        return False
+    nu = sigma_e / sigma_s
+    log_vol = m * logq + n * math.log(nu) + math.log(sigma_e)
+    lhs = math.log(sigma_e) + 0.5 * math.log(beta)
+    rhs = (2 * beta - d) * math.log(delta_0(beta)) + log_vol / d
+    return lhs <= rhs
+
+
+def usvp_ok_cn11(n: int, m: int, logq: float, sigma_s: float, sigma_e: float, beta: int) -> bool:
+    d = n + m + 1
+    if beta > d:
+        return False
+    prof = cn11_simulate(_usvp_profile(n, m, logq, sigma_s, sigma_e), beta)
+    return math.log(sigma_e) + 0.5 * math.log(beta) <= prof[d - beta]
+
+
+def _min_beta(ok, lo: int = 40, hi: int = 4000) -> int | None:
+    if hi < lo or not ok(hi):
+        return None
+    if ok(lo):
+        return lo
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if ok(mid):
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def primal_usvp(n: int, logq: float, sigma_s: float, sigma_e: float, use_cn11: bool) -> dict:
+    best = None
+    ms = sorted(set(int(n * f) for f in (0.35, 0.5, 0.65, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5)))
+    # GSA pass locates the optimum; CN11 refines on a narrow m window around it.
+    gsa_rows = []
+    for m in ms:
+        b = _min_beta(lambda bb: usvp_ok_gsa(n, m, logq, sigma_s, sigma_e, bb), hi=min(4000, n + m + 1))
+        if b is not None:
+            gsa_rows.append((b, m))
+    gsa_rows.sort()
+    if not gsa_rows:
+        return dict(beta=None)
+    beta_gsa, m_gsa = gsa_rows[0]
+    out = dict(beta_gsa=beta_gsa, m_gsa=m_gsa, d_gsa=n + m_gsa + 1)
+    if use_cn11:
+        for m in (m_gsa,):
+            b = _min_beta(lambda bb: usvp_ok_cn11(n, m, logq, sigma_s, sigma_e, bb),
+                          lo=max(40, beta_gsa - 40), hi=min(n + m + 1, int(beta_gsa * 1.35) + 20))
+            if b is not None and (best is None or b < best[0]):
+                best = (b, m)
+    beta, m = best if best else (beta_gsa, m_gsa)
+    out.update(beta=beta, m=m, d=n + m + 1, model="cn11" if best else "gsa")
+    out.update(classical_bits=CLASSICAL * beta, quantum_bits=QUANTUM * beta)
+    return out
+
+
+def dual_attack(n: int, logq: float, sigma_s: float, sigma_e: float, coeff: float) -> dict:
+    nu = sigma_s / sigma_e
+    best = None
+    for beta in range(40, 3000, 2):
+        ld = math.log(delta_0(beta))
+        a = n * (logq + math.log(nu))
+        if a <= 0:
+            continue
+        d_opt = max(n + 1, int(math.sqrt(a / ld)))
+        for d in (d_opt, max(n + 1, int(d_opt * 0.9)), int(d_opt * 1.1)):
+            log_l = d * ld + a / d
+            x = sigma_e * math.exp(log_l) / math.exp(logq)
+            log2_inv_eps2 = (4 * math.pi ** 2 * x * x) / LN2  # -2 log2 eps
+            reps = max(0.0, log2_inv_eps2 - SIEVE_VECTORS * beta)
+            cost = coeff * beta + reps
+            if best is None or cost < best[0]:
+                best = (cost, beta, d, log2_inv_eps2)
+        if best and coeff * beta > best[0]:
+            break
+    cost, beta, d, adv = best
+    return dict(bits=cost, beta=beta, d=d, m=d - n, log2_inv_eps2=adv)
+
+
+def _log2_binom(n: int, k: int) -> float:
+    if k < 0 or k > n:
+        return -math.inf
+    return (math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)) / LN2
+
+
+def _log2_sum(xs: list[float]) -> float:
+    m = max(xs)
+    return m + math.log2(sum(2.0 ** (x - m) for x in xs))
+
+
+def hybrid_attacks(n: int, logq: float, sec: dict, sigma_e: float, coeff: float, aut_bits: float) -> dict:
+    pnz = sec["p_nonzero"]
+    h = int(round(sec.get("hw", pnz * n)))
+    sigma_s_full = math.sqrt(sec["var"])
+    best_drop = None
+    step = max(8, n // 96)
+    for k in range(step, n - 64, step):
+        lp = _log2_binom(n - h, k) - _log2_binom(n, k)  # log2 P[k guessed coords all zero]
+        if lp == -math.inf:
+            break
+        b = primal_usvp(n - k, logq, sigma_s_full, sigma_e, use_cn11=False)["beta"]
+        if b is None:
+            continue
+        bits = coeff * b - lp
+        if best_drop is None or bits < best_drop["bits"]:
+            best_drop = dict(bits=bits, k=k, beta=b, log2_success=lp)
+    best_mitm = None
+    nu = sigma_e / sigma_s_full
+    for k in range(16, min(n - 64, 1200), 16):
+        nk = n - k
+        for beta in range(60, 1400, 20):
+            # BKZ-beta on the (n-k)-dim scaled q-ary lattice, GSA profile; Babai nearest plane
+            # decodes Gaussian error iff every projection |<e, b*_i>|/||b*_i|| < ||b*_i|| / 2.
+            m = nk
+            dd = m + nk
+            log_vol = m * logq + nk * math.log(nu)
+            ld = math.log(delta_0(beta))
+            lp_babai = 0.0
+            for i in range(dd - 1, -1, -1):
+                log_bi = (dd - 1 - 2 * i) * ld + log_vol / dd
+                arg = math.exp(min(log_bi, 50.0)) / (2 * math.sqrt(2) * sigma_e)
+                if arg >= 6:
+                    break
+                pr = math.erf(arg)
+                if pr <= 0:
+                    lp_babai = -math.inf
+                    break
+                lp_babai += math.log2(pr)
+                if lp_babai < -200:
+                    break
+            if lp_babai < -200:
+                continue
+            if best_mitm is not None and coeff * beta > best_mitm["bits"]:
+                break
+            lat = coeff * beta
+            mean_w = pnz * k
+            for w in sorted(set(int(mean_w * f) for f in (0.5, 0.75, 1.0, 1.25))):
+                space = _log2_sum([_log2_binom(k, i) + i for i in range(0, w + 1)])
+                guess = 0.5 * space - aut_bits + math.log2(dd * dd)  # MitM sqrt, HEnbane orbit credit, Babai per guess
+                lp = _log2_sum([_log2_binom(k, i) + i * math.log2(pnz) + (k - i) * math.log2(1 - pnz)
+                                for i in range(0, w + 1)])
+                bits = _log2_sum([lat, max(guess, 0.0)]) - lp - lp_babai
+                if best_mitm is None or bits < best_mitm["bits"]:
+                    best_mitm = dict(bits=bits, k=k, w=w, beta=beta, guess_bits=guess,
+                                     log2_success=lp, log2_babai=lp_babai)
+    return dict(drop=best_drop, mitm=best_mitm)
+
+
+def arora_ge(n: int, support: int) -> dict:
+    deg = support
+    lm = _log2_binom(n + deg, deg)
+    return dict(degree=deg, log2_monomials=lm, log2_samples_needed=lm,
+                bits_omega_2_37=2.37 * lm, bits_omega_2_81=2.807 * lm)
+
+
+def henbane(ps: dict) -> dict:
+    ny = ps.get("ny")
+    if ny is None:
+        return dict(applicable=False, reason="plain LWE: no ring automorphisms")
+    aut = 18 * ny  # Gal(Q(zeta_127)^H / Q) = Z_18 times Gal(Q(zeta_{2 ny}) / Q) of order ny
+    # Z_18 acts on the 18 Gaussian periods by cyclic shift; a secret fixed by the order-p
+    # subgroup is constant on its 18/p-element orbits: P = (sum_x Pr[x]^2)^((18 - 18/p) * ny).
+    sec = ps["secret"]
+    pnz = sec["p_nonzero"]
+    coll = (1 - pnz) ** 2 + 2 * (pnz / 2) ** 2
+    fixed = {}
+    for p in (2, 3):
+        orbits = 18 // p
+        fixed[f"order_{p}"] = (18 - orbits) * ny * math.log2(coll)
+    return dict(
+        applicable=True,
+        aut_order=aut, aut_bits=math.log2(aut),
+        lattice_rank=18 * ny, ambient_rank=126 * ny,
+        rank_matches_n=(18 * ny == ps["n"]),
+        log2_prob_secret_in_proper_fixed_subring=fixed,
+        note=("security is charged at rank 18*ny (the fixed subring's Z-rank), never at the ambient 126*ny; "
+              "orbit-reduced search credits log2|Aut| bits to every exhaustive component"),
+    )
+
+
+def cks26(ps: dict) -> dict:
+    q = ps["q"]
+    t = ps["plaintext"]["t"]
+    delta = ps["plaintext"]["delta"]
+    out = dict(q=q, t=t, delta=delta, threshold_decryption=ps["threshold_decryption"])
+    if t is not None:
+        out.update(q_mod_t=q % t, divisible=(q % t == 0))
+    elif delta is not None:
+        out.update(q_mod_delta=q % delta, divisible=(q % delta == 0),
+                   residue_bits=math.log2(q % delta) if q % delta else None)
+    else:
+        out.update(divisible=None,
+                   prime_modulus=(q == P61),
+                   note="no Delta fixed at the parameter level; a prime q admits no Delta in (1, q) with Delta | q")
+    if out.get("divisible") is False and ps["threshold_decryption"]:
+        out["flag"] = "IND-CPA-D imperfect-scaling bias nonzero under threshold decryption"
+    return out
+
+
+# ---------------------------------------------------------------------------------------
+
+def evaluate(ps: dict) -> dict:
+    t0 = time.time()
+    n, q = ps["n"], ps["q"]
+    logq = math.log(q)
+    sigma_s = math.sqrt(ps["secret"]["var"])
+    sigma_e = math.sqrt(ps["error"]["var"])
+    hb = henbane(ps)
+    aut_bits = hb.get("aut_bits", 0.0)
+    primal = primal_usvp(n, logq, sigma_s, sigma_e, use_cn11=True)
+    dual_c = dual_attack(n, logq, sigma_s, sigma_e, CLASSICAL)
+    dual_q = dual_attack(n, logq, sigma_s, sigma_e, QUANTUM)
+    hyb_c = hybrid_attacks(n, logq, ps["secret"], sigma_e, CLASSICAL, aut_bits)
+    ag = arora_ge(n, ps["error"]["support"])
+    cands = {
+        "primal_usvp": primal.get("classical_bits"),
+        "dual": dual_c["bits"],
+        "hybrid_drop": (hyb_c["drop"] or {}).get("bits"),
+        "hybrid_mitm": (hyb_c["mitm"] or {}).get("bits"),
+        "arora_ge_omega_2_37": ag["bits_omega_2_37"],
+    }
+    cands = {k: v for k, v in cands.items() if v is not None}
+    best = min(cands, key=cands.get)
+    lattice_only = {k: v for k, v in cands.items() if not k.startswith("arora")}
+    best_lat = min(lattice_only, key=lattice_only.get)
+    return dict(
+        name=ps["name"], source=ps["source"], ring=ps["ring"], note=ps.get("note"),
+        n=n, log2_q=math.log2(q), q=q,
+        secret=ps["secret"], error=ps["error"],
+        log2_q_over_sigma_e=math.log2(q / sigma_e),
+        primal_usvp=primal,
+        dual=dict(classical=dual_c, quantum=dual_q),
+        hybrid=dict(classical=hyb_c),
+        arora_ge=ag,
+        henbane_2026_1460=hb,
+        cks26_2026_2546=cks26(ps),
+        summary=dict(
+            best_attack=best, classical_bits=cands[best],
+            best_lattice_attack=best_lat, lattice_classical_bits=lattice_only[best_lat],
+            lattice_quantum_bits_primal=primal.get("quantum_bits"),
+            arora_ge_samples_log2=ag["log2_samples_needed"],
+            meets_128_classical_lattice=lattice_only[best_lat] >= 128,
+        ),
+        seconds=time.time() - t0,
+    )
+
+
+def self_checks() -> dict:
+    """Reproduce known reference points so a regression in the models is visible."""
+    out = {}
+    # delta_0 sanity: BKZ-2.0 folklore values.
+    out["delta0_beta100"] = delta_0(100)
+    out["delta0_beta400"] = delta_0(400)
+    # Kyber-512 module-LWE as LWE(n=512, q=3329, eta=3 secret var 1.5, e var 1.5):
+    # lattice-estimator primal uSVP beta ~ 403-406 (Core-SVP ~118 classical).
+    k512 = primal_usvp(512, math.log(3329), math.sqrt(1.5), math.sqrt(1.5), use_cn11=True)
+    out["kyber512_primal_beta"] = k512["beta"]
+    out["kyber512_primal_beta_gsa"] = k512["beta_gsa"]
+    # HE-standard 128-bit row: n = 4096, log q = 109, ternary s, sigma = 3.2.
+    he = primal_usvp(4096, 109 * LN2, math.sqrt(2.0 / 3.0), 3.2, use_cn11=True)
+    out["he_std_4096_109_primal_bits"] = he["classical_bits"]
+    return out
+
+
+def findings(results: list[dict]) -> list[str]:
+    out = []
+    for r in results:
+        s = r["summary"]
+        if s["lattice_classical_bits"] < 128:
+            out.append(f"{r['name']}: best lattice attack ({s['best_lattice_attack']}) costs 2^{s['lattice_classical_bits']:.1f} "
+                       f"Core-SVP classical (< 128)")
+        ag = r["arora_ge"]
+        if ag["bits_omega_2_37"] < 128:
+            out.append(f"{r['name']}: Arora-Ge linearisation over |supp(e)| = {ag['degree']} costs 2^{ag['bits_omega_2_37']:.1f} "
+                       f"(omega = 2.37) given 2^{ag['log2_samples_needed']:.1f} known-plaintext samples under one secret")
+        c = r["cks26_2026_2546"]
+        if c.get("flag"):
+            out.append(f"{r['name']}: CKS26 {c['flag']} (q mod Delta = {c.get('q_mod_delta')})")
+    return out
+
+
+def main() -> int:
+    here = os.path.dirname(os.path.abspath(__file__))
+    out_path = os.path.join(here, "results", "concrete_lattice_security.json")
+    t0 = time.time()
+    checks = self_checks()
+    results = [evaluate(ps) for ps in param_sets()]
+    doc = dict(
+        estimator="validation/concrete_lattice_estimator.py",
+        cost_model=dict(classical="0.292*beta", quantum="0.257*beta", sieve_vectors="2^(0.2075*beta)"),
+        bkz_simulator="Chen-Nguyen CN11 (45-dim HKZ tail, fpylll recurrence) from the LLL Z-shape, <= 64 tours; GSA reported alongside",
+        reference_checks=checks,
+        findings=findings(results),
+        parameter_sets=results,
+        seconds=time.time() - t0,
+    )
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w") as fh:
+        json.dump(doc, fh, indent=2, sort_keys=False)
+        fh.write("\n")
+    for r in results:
+        s = r["summary"]
+        print(f"{r['name']:42s} log2q={r['log2_q']:6.2f}  lattice={s['lattice_classical_bits']:7.1f} ({s['best_lattice_attack']})"
+              f"  AG={r['arora_ge']['bits_omega_2_37']:7.1f} (2^{r['arora_ge']['log2_samples_needed']:.1f} samples)")
+    print("reference:", json.dumps(checks))
+    print("wrote", out_path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
