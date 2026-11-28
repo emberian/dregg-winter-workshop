@@ -425,8 +425,8 @@ fn interp_deg3(y: [Ext5; 4], r: Ext5) -> Ext5 {
     d0 + d1 * t1 + d2 * t2 + d3 * t3
 }
 
-/// Build Stage-2 weight vector `K in Ext5^{2^n_w}` and scalar target from `(tape, r_m, alphas, r_w_s1)`.
-fn build_stage2_weights(
+/// Build inner Spartan sumcheck weight vector `K in Ext5^{2^n_w}` and scalar target.
+fn build_inner_weights(
     tape: &Tape,
     lay: &Layout,
     r_m: &[Ext5],
@@ -855,7 +855,7 @@ pub(crate) fn verify(rel: &impl Relation, p: &Proof) -> Result<(), Error> {
         return Err(Error::Certificate);
     }
     let alpha: [Ext5; 5] = array::from_fn(|_| fs.challenge_ext());
-    let (k_vec, target2) = build_stage2_weights(&tape, &lay, &r_m, v_l, v_r, v_o, p.s_g1, p.g1_eval, alpha);
+    let (k_vec, target2) = build_inner_weights(&tape, &lay, &r_m, v_l, v_r, v_o, p.s_g1, p.g1_eval, alpha);
     fs.absorb_ext(b"s00", &p.s00);
     fs.absorb_ext(b"s11", &p.s11);
     let scale_s2 = Fp::new(32 * (1u64 << (lay.n_w - 1)));
@@ -1571,11 +1571,11 @@ fn prove_core<L: Channels>(
     let g1_eval = tail1[3];
     fs.absorb_ext(b"v_lro", &v_lro);
     fs.absorb_ext(b"g1_eval", &[g1_eval]);
-    finish_stage2_and_whir(tape, lay, &sched, &tree0, root0, parties, nonces, s_g1, sc1_rounds, v_lro, g1_eval, &r_m, mode, &mut fs)
+    finish_inner_and_whir(tape, lay, &sched, &tree0, root0, parties, nonces, s_g1, sc1_rounds, v_lro, g1_eval, &r_m, mode, &mut fs)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_stage2_and_whir<L: Channels>(
+fn finish_inner_and_whir<L: Channels>(
     tape: &Tape,
     lay: &Layout,
     sched: &Schedule,
@@ -1614,7 +1614,7 @@ fn finish_stage2_and_whir<L: Channels>(
     };
     let alpha: [Ext5; 5] = array::from_fn(|_| fs.challenge_ext());
     let (mut kv, target2) =
-        build_stage2_weights(tape, lay, r_m, v_lro[0], v_lro[1], v_lro[2], s_g1, g1_eval, alpha);
+        build_inner_weights(tape, lay, r_m, v_lro[0], v_lro[1], v_lro[2], s_g1, g1_eval, alpha);
     let inv32 = Fp::new(32).inverse();
     let mut s00_11_loc = Vec::with_capacity(10);
     for corner in [0usize, 3usize] {

@@ -18,7 +18,8 @@ fn build_fixtures(count: usize) -> (Vec<(PublicKey, Message)>, Vec<Signature>) {
     let threshold = ThresholdSigner::deal(&seed, &coins);
     let pk = threshold.public_key;
 
-    let mut msgs: Vec<Message> = (1..=count)
+    let unique = count.clamp(1, 44);
+    let mut msgs: Vec<Message> = (1..=unique)
         .map(|i| {
             let mut m = [0u8; 32];
             m[24..].copy_from_slice(&(i as u64).to_be_bytes());
@@ -28,11 +29,13 @@ fn build_fixtures(count: usize) -> (Vec<(PublicKey, Message)>, Vec<Signature>) {
     msgs.sort_unstable();
 
     let sig0 = threshold.sign(&msgs[0]);
-    let rest_sigs: Vec<Signature> = par::map_range(count - 1, 4, |k| sphincs::sign(&seed, &msgs[k + 1]));
-    let mut sigs = Vec::with_capacity(count);
-    sigs.push(sig0);
-    sigs.extend(rest_sigs);
-    let entries = msgs.into_iter().map(|m| (pk, m)).collect();
+    let rest_sigs: Vec<Signature> = par::map_range(unique - 1, 1, |k| sphincs::sign(&seed, &msgs[k + 1]));
+    let mut uniq_sigs = Vec::with_capacity(unique);
+    uniq_sigs.push(sig0);
+    uniq_sigs.extend(rest_sigs);
+
+    let entries = (0..count).map(|i| (pk, msgs[i % unique])).collect();
+    let sigs = (0..count).map(|i| uniq_sigs[i % unique].clone()).collect();
     (entries, sigs)
 }
 

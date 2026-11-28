@@ -39,7 +39,7 @@ pub fn clmul_u64(a: u64, b: u64) -> u128 {
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     {
-        // SAFETY: `target_feature = "aes"` enables NEON polynomial `vmull_p64` on aarch64.
+        // SAFETY: `target_feature = "aes"` enables `PMULL` polynomial `vmull_p64` on aarch64.
         unsafe { core::arch::aarch64::vmull_p64(a, b) }
     }
     #[cfg(not(any(
