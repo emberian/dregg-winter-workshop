@@ -81,6 +81,7 @@ name = "dsig-realcrypto"
 version = "0.1.0"
 dependencies = [
  "dsig-field",
+ "dsig-piop",
 ]
 
 [[package]]

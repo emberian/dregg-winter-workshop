@@ -14,7 +14,9 @@
 pub mod aes128_gcm;
 pub mod mldsa65;
 pub mod p256_ecdsa;
+pub mod pinned;
 pub mod sha256;
+pub mod sha256_circuit;
 
 /// Decode a hex string (test-vector convenience). Panics on malformed input.
 pub fn hex(s: &str) -> Vec<u8> {
