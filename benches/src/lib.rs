@@ -98,7 +98,7 @@ pub fn reduce_p61_lt_2p61sq(x: u128) -> u64 {
     let q_sub = (t3 + (t3 >> 56)) >> 7;
 
     let q = u + q_sub;
-    let r = (s + q_sub) - (q_sub << 7); // 0 <= 127 * q_sub <= s -> no u64 underflow; 0 <= r <= 131
+    let r = (s + q_sub) - (q_sub << 7); // 128 * q_sub <= s + q_sub < 2^64: zero debug underflow!
 
     let z = (r << 54) + c0 + TWO_P61 - q;
     let z1 = if z >= TWO_P61 { z - TWO_P61 } else { z };
@@ -1233,6 +1233,7 @@ pub fn c127_mul_period_y(
     assert!(u_yw.len() <= ny);
     let mut acc_d = vec![[0u64; C127_DEG]; ny];
     let mut acc_p = vec![[0u128; C127_DEG]; ny];
+    let mut unreduced_steps = 0usize;
 
     for (yu, uv) in u_yw.iter().enumerate() {
         // Precompute W-multiplication of uv[0..18] against all 18 basis elements eta_{wa}:
@@ -1283,13 +1284,15 @@ pub fn c127_mul_period_y(
                 }
             }
         }
-        // Reduce every 2 outer `yu` steps (`<= 36 * P61^2 < 2^127.17 < 2^128`, zero u128 overflow!):
-        if (yu & 1) == 1 {
+        // Reduce every 2 active `yu` steps (`<= 37 * P61^2 < 2^128`, never skipped by `!any_u`!):
+        unreduced_steps += 1;
+        if unreduced_steps == 2 {
             for row_ap in &mut acc_p {
                 for ap_w in row_ap.iter_mut() {
                     *ap_w = reduce_p61_u128(*ap_w) as u128;
                 }
             }
+            unreduced_steps = 0;
         }
     }
 
@@ -1366,7 +1369,11 @@ pub fn c127_encrypt_head_query(
     let sa_yw = c127_mul_period_y(tbl, s_conj_yw, &a_yw);
     let mut b_yw = vec![[Q27P61::ZERO; C127_DEG]; GDN_DIM];
     for z in 0..GDN_DIM {
-        let scaled = Q27P61::from_signed(vec_in[z] * (DELTA27 as i64));
+        let scaled = Q27P61::from_signed(
+            vec_in[z]
+                .checked_mul(DELTA27 as i64)
+                .expect("query coordinate exceeds i64 Q27 range"),
+        );
         for w in 0..C127_DEG {
             let err = ((rng.next_u64() % 3) as i64) - 1;
             let mut msg = Q27P61::from_signed(err);
@@ -1730,7 +1737,11 @@ impl TmSubringCt {
             let sa = negacyclic_mul_q27p61(&s_conj_slots[l], &a_slots[l]);
             for y in 0..GDN_NY {
                 let msg = if y < GDN_DIM {
-                    Q27P61::from_signed(vec_in[y] * (DELTA27 as i64))
+                    Q27P61::from_signed(
+                        vec_in[y]
+                            .checked_mul(DELTA27 as i64)
+                            .expect("query coordinate exceeds i64 Q27 range"),
+                    )
                 } else {
                     Q27P61::ZERO
                 };
@@ -2167,7 +2178,11 @@ pub fn m1_encrypt_query_poly(
         *c = Q27P61::rand(rng);
     }
     for i in 0..d {
-        msg[(d - 1 - i) * d] = Q27P61::from_signed(vec_in[i] * (DELTA27 as i64));
+        msg[(d - 1 - i) * d] = Q27P61::from_signed(
+            vec_in[i]
+                .checked_mul(DELTA27 as i64)
+                .expect("query coordinate exceeds i64 Q27 range"),
+        );
     }
     let mut sa = vec![Q27P61::ZERO; n];
     engine.poly_mul_32768_q27p61(s_poly, &a, &mut sa);
@@ -2670,4 +2685,87 @@ pub fn eval_mle_ext5(table: &[B61Ext5], challenges: &[B61Ext5]) -> B61Ext5 {
         cur.truncate(half);
     }
     cur[0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn riesel_series_reducer_exact_domain_and_debug_no_underflow() {
+        let p = P61 as u128;
+        let exact_max = 2 * p * p + ((1u128 << 54) - 1) * p - 1;
+        let cases = [
+            0u128,
+            1,
+            p - 1,
+            p,
+            p + 1,
+            p * p - 1,
+            2 * p * p - p - 2,
+            exact_max - 1,
+        ];
+        for &x in &cases {
+            let got = reduce_p61_lt_2p61sq(x);
+            assert!(got < P61);
+            assert_eq!(got as u128, x % p, "mismatch at x = {x}");
+        }
+
+        // Specifically hit large `s = u + c1` where the 5-term series rounds `q_sub` UP
+        // (`127 * q_sub == s`, so `s < 128 * q_sub` while `128 * q_sub == s + q_sub`),
+        // verifying zero debug-mode subtraction underflow in `(s + q_sub) - (q_sub << 7)`.
+        let u_hi = (1u128 << 62) + (1u128 << 61);
+        for delta in 0..256u128 {
+            let u = u_hi - delta;
+            for c1 in [0u128, 1, 63, 126, 127] {
+                for c0 in [0u128, 1, (1u128 << 54) - 1] {
+                    let x = (u << 61) | (c1 << 54) | c0;
+                    if x < exact_max {
+                        let got = reduce_p61_lt_2p61sq(x);
+                        assert_eq!(got as u128, x % p);
+                    }
+                    assert_eq!(reduce_p61_u128(x) as u128, x % p);
+                }
+            }
+        }
+        assert_eq!(reduce_p61_u128(u128::MAX) as u128, u128::MAX % p);
+    }
+
+    #[test]
+    fn c127_mul_period_y_sparse_skip_never_overflows_acc_p() {
+        let tbl = C127PeriodTable::new();
+        let ny = 8usize;
+        let max_elem = Q27P61(MASK27, P61 - 1);
+        let s_yw = vec![[max_elem; C127_DEG]; ny];
+        // Alternate nonzero and all-zero `yu` rows so odd `yu` hits `!any_u`!
+        let mut u_yw = vec![[Q27P61::ZERO; C127_DEG]; ny];
+        for yu in (0..ny).step_by(2) {
+            u_yw[yu] = [max_elem; C127_DEG];
+        }
+        let got = c127_mul_period_y(&tbl, &s_yw, &u_yw);
+        // Compare against linearity over single-active-row calls:
+        let mut want = vec![[Q27P61::ZERO; C127_DEG]; ny];
+        for yu in (0..ny).step_by(2) {
+            let mut single = vec![[Q27P61::ZERO; C127_DEG]; ny];
+            single[yu] = u_yw[yu];
+            let part = c127_mul_period_y(&tbl, &s_yw, &single);
+            for y in 0..ny {
+                for w in 0..C127_DEG {
+                    want[y][w] = want[y][w].add(part[y][w]);
+                }
+            }
+        }
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    #[should_panic(expected = "query coordinate exceeds i64 Q27 range")]
+    fn c127_encrypt_head_query_rejects_i64_overflow() {
+        let tbl = C127PeriodTable::new();
+        let s_conj = vec![[Q27P61::ZERO; C127_DEG]; GDN_NY];
+        let mut bad_q = [0i64; GDN_DIM];
+        bad_q[0] = i64::MAX;
+        let mut rng = SplitMix64::new(42);
+        let _ = c127_encrypt_head_query(&tbl, &s_conj, 0, &bad_q, &mut rng);
+    }
 }
