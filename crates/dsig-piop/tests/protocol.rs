@@ -63,7 +63,7 @@ fn statement_is_bound() {
     let (proof, _) = prove_box(&w);
     // Different public inputs under the same proof.
     let mut other = w.public_inputs();
-    other.set("world", "claim", fps(&[0; 16])).unwrap();
+    other.set("world", "claim_box", fps(&[0; 16])).unwrap();
     assert!(verify(&other, &proof, &mut Transcript::new(PROTOCOL)).is_err());
     // A different outer transcript.
     assert!(verify(&w.public_inputs(), &proof, &mut Transcript::new(b"other")).is_err());
@@ -110,9 +110,9 @@ fn claims_cover_every_committed_column_phase() {
     let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
     let claims = run(&honest(&desc)).unwrap();
     assert_eq!(claims.commitments.len(), 3);
-    // Committed columns per phase. world: zerocheck {box}, GKR {box, m_val}; rel: {use}, {use};
-    // edge: zerocheck {active, src_box, dst_val}, GKR all five.
-    assert_eq!(claims.evals.len(), (1 + 2) + (1 + 1) + (3 + 5));
+    // Committed columns per phase. world: zerocheck {box, dia}, GKR all five; rel: {use_box,
+    // m_dia} in both; edge: zerocheck {active, src_box, dst_p}, GKR all five.
+    assert_eq!(claims.evals.len(), (2 + 5) + (2 + 2) + (3 + 5));
 }
 
 #[test]

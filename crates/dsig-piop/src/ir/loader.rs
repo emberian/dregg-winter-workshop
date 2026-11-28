@@ -78,7 +78,7 @@ fn cbor_to_value(c: Cbor) -> Option<Value> {
 
 impl PiopDescriptor {
     /// Load a RFC 8949 §4.2 Deterministic CBOR (`.dsig.cbor`) descriptor (backed by `Dcbor.lean` /
-    /// `Proofs.lean` bijection theorems): checks `TurboSHAKE256(bytes, 0x21, 32) == pin` first,
+    /// `UnifiedSatAndDcbor.lean` bijection theorems): checks `TurboSHAKE256(bytes, 0x21, 32) == pin` first,
     /// verifies canonical dCBOR re-encoding, and validates the schema.
     pub fn from_canonical_dcbor(bytes: &[u8], pin: &[u8; 32]) -> Result<PiopDescriptor, DescriptorError> {
         if bytes.len() > MAX_BYTES {

@@ -1,29 +1,31 @@
-//! Width-16 `Poseidon2` sponge over `F_p` (`p = 2^61 - 2^54 + 1`, `gcd(3, p - 1) = 1`)
-//! with 244-bit capacity (`rate = 12, capacity = 4`), `R_F = 4` full MDS rounds (`circ(2*M4, M4, M4, M4)`)
-//! and `R_P = 14` internal rounds, binding 50-byte [`Digest`]s (`6` canonical `Fp` limbs + 16-bit
-//! `TurboSHAKE256` tail tag over bytes `0..48`).
+//! Width-16 `Poseidon2` sponge over `F_p` (`p = 2^61 - 2^54 + 1`, `gcd(3, p - 1) = 1`, S-box `x^3`)
+//! with 244-bit capacity (`rate = 12, capacity = 4`), `R_F = 8` full MDS rounds (`RF_HALF = 4`
+//! initial + `4` terminal external rounds over `circ(2*M4, M4, M4, M4)`) and `R_P = 22` internal
+//! partial rounds, binding 50-byte [`Digest`]s (`6` canonical `Fp` limbs + 16-bit
+//! `TurboSHAKE256` tail tag over bytes `0..48`). Round constants are derived once from a
+//! fixed `TurboSHAKE256` [`XofRng`] domain seed and shared across native, MPC, and R1CS paths.
 
 use crate::Digest;
 use dsig_field::Fp;
 use dsig_field::keccak::{DOMAIN_LEAF, Sponge};
-use dsig_field::rng::SplitMix64;
+use dsig_field::rng::XofRng;
 use std::sync::OnceLock;
 
 pub(crate) const WIDTH: usize = 16;
 pub(crate) const RATE: usize = 12;
-pub(crate) const RF_HALF: usize = 2;
-pub(crate) const RP: usize = 14;
+pub(crate) const RF_HALF: usize = 4;
+pub(crate) const RP: usize = 22;
 
-struct RoundConsts {
-    ext_init: [[Fp; WIDTH]; RF_HALF],
-    internal: [Fp; RP],
-    ext_term: [[Fp; WIDTH]; RF_HALF],
+pub(crate) struct RoundConsts {
+    pub ext_init: [[Fp; WIDTH]; RF_HALF],
+    pub internal: [Fp; RP],
+    pub ext_term: [[Fp; WIDTH]; RF_HALF],
 }
 
-fn consts() -> &'static RoundConsts {
+pub(crate) fn consts() -> &'static RoundConsts {
     static RC: OnceLock<RoundConsts> = OnceLock::new();
     RC.get_or_init(|| {
-        let mut rng = SplitMix64::new(0x504F_5332_4441_524B);
+        let mut rng = XofRng::from_seed(*b"dsig-dark-coord/poseidon2-rc-v2!");
         RoundConsts {
             ext_init: core::array::from_fn(|_| core::array::from_fn(|_| rng.fp())),
             internal: core::array::from_fn(|_| rng.fp()),

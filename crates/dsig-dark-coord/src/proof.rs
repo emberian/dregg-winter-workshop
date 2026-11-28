@@ -205,27 +205,22 @@ impl Tape {
         out
     }
 
-    /// Enforce `x` lies in `[0, 2^bits)` using `bits` base boolean wires (pushed BEFORE `mul`s?
-    /// Note: call `alloc_bits` during the base phase, then `push_lin_eq` anytime!).
+    /// Append the width-16 `Poseidon2` permutation (`R_F = 8`, `R_P = 22`, `x^3` S-box) over
+    /// `s`, reading the single shared round-constant table [`poseidon2::consts`].
     pub fn permute_poseidon2(&mut self, s: &mut [Lin; WIDTH]) {
-        let mut rng = dsig_field::rng::SplitMix64::new(0x504F_5332_4441_524B);
-        let ext_init: [[Fp; WIDTH]; RF_HALF] =
-            array::from_fn(|_| array::from_fn(|_| rng.fp()));
-        let internal: [Fp; RP] = array::from_fn(|_| rng.fp());
-        let ext_term: [[Fp; WIDTH]; RF_HALF] =
-            array::from_fn(|_| array::from_fn(|_| rng.fp()));
+        let rc = poseidon2::consts();
 
         poseidon2::mat_external(s);
         for r in 0..RF_HALF {
             for i in 0..WIDTH {
-                let x = s[i].add(&Lin::constant(ext_init[r][i]));
+                let x = s[i].add(&Lin::constant(rc.ext_init[r][i]));
                 let sq = self.mul(&x, &x);
                 s[i] = self.mul(&sq, &x);
             }
             poseidon2::mat_external(s);
         }
         for r in 0..RP {
-            let x = s[0].add(&Lin::constant(internal[r]));
+            let x = s[0].add(&Lin::constant(rc.internal[r]));
             let sq = self.mul(&x, &x);
             s[0] = self.mul(&sq, &x);
             let mut sum = Lin::zero();
@@ -239,7 +234,7 @@ impl Tape {
         }
         for r in 0..RF_HALF {
             for i in 0..WIDTH {
-                let x = s[i].add(&Lin::constant(ext_term[r][i]));
+                let x = s[i].add(&Lin::constant(rc.ext_term[r][i]));
                 let sq = self.mul(&x, &x);
                 s[i] = self.mul(&sq, &x);
             }
@@ -324,6 +319,9 @@ pub(crate) trait Relation {
     fn build_tape(&self, t: &mut Tape);
     fn fill_clear(&self, input: &[u64]) -> Result<Vec<Fp>, Error>;
     fn fill_mpc(&self, c: &mut impl Physical, input: &[Shares<u64>]) -> Result<Vec<Shares<Fp>>, Error>;
+    fn public_wire_claims(&self) -> Vec<(u32, Fp)> {
+        Vec::new()
+    }
 }
 
 pub(crate) struct Layout {
@@ -645,8 +643,13 @@ fn sample_whir_queries(t: &mut Transcript, spec: &RoundSpec) -> Vec<usize> {
     q
 }
 
-fn build_whir_claims(lay: &Layout, r_w: &[Ext5], p: &Proof) -> Vec<(Vec<Ext5>, Ext5)> {
-    let mut claims = Vec::with_capacity(1 + 10 + 5 * lay.n_w);
+fn build_whir_claims(
+    lay: &Layout,
+    r_w: &[Ext5],
+    p: &Proof,
+    pub_wires: &[(u32, Fp)],
+) -> Vec<(Vec<Ext5>, Ext5)> {
+    let mut claims = Vec::with_capacity(1 + 10 + 5 * lay.n_w + pub_wires.len());
     claims.push((r_w.to_vec(), p.w_eval));
     for l in 0..5 {
         claims.push((libra2_avg_point(lay.n_w, l, Fp::ZERO), p.s00[l]));
@@ -656,6 +659,10 @@ fn build_whir_claims(lay: &Layout, r_w: &[Ext5], p: &Proof) -> Vec<(Vec<Ext5>, E
         for l in 0..5 {
             claims.push((libra2_eval_point(lay.n_w, l, k, rk), p.g2_evals[k][l]));
         }
+    }
+    for &(wire_idx, pub_val) in pub_wires {
+        let pt: Vec<Ext5> = (0..lay.n_w).map(|b| bit_ext(wire_idx as usize, b)).collect();
+        claims.push((pt, Ext5::from_base(pub_val)));
     }
     claims
 }
@@ -886,7 +893,11 @@ pub(crate) fn verify(rel: &impl Relation, p: &Proof) -> Result<(), Error> {
     if kv[0] * p.w_eval + rho2 * g2_at_rw != claim2 {
         return Err(Error::Certificate);
     }
-    let claims = build_whir_claims(&lay, &r_w, p);
+    let pub_wires = rel.public_wire_claims();
+    if pub_wires.iter().any(|&(idx, _)| (idx as usize) >= (1usize << lay.n_w)) {
+        return Err(Error::Shape);
+    }
+    let claims = build_whir_claims(&lay, &r_w, p, &pub_wires);
     verify_collab_whir(&sched, p, &claims, &mut fs)
 }
 
@@ -1334,6 +1345,7 @@ fn eval_lin_p(lin: &Lin, w: &[Shares<Fp>], p: usize) -> Ext5 {
 
 fn prove_core<L: Channels>(
     statement: Digest,
+    pub_wires: &[(u32, Fp)],
     tape: &Tape,
     lay: &Layout,
     mut mode: Mode<'_, L>,
@@ -1571,13 +1583,14 @@ fn prove_core<L: Channels>(
     let g1_eval = tail1[3];
     fs.absorb_ext(b"v_lro", &v_lro);
     fs.absorb_ext(b"g1_eval", &[g1_eval]);
-    finish_inner_and_whir(tape, lay, &sched, &tree0, root0, parties, nonces, s_g1, sc1_rounds, v_lro, g1_eval, &r_m, mode, &mut fs)
+    finish_inner_and_whir(tape, lay, pub_wires, &sched, &tree0, root0, parties, nonces, s_g1, sc1_rounds, v_lro, g1_eval, &r_m, mode, &mut fs)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn finish_inner_and_whir<L: Channels>(
     tape: &Tape,
     lay: &Layout,
+    pub_wires: &[(u32, Fp)],
     sched: &Schedule,
     tree0: &MerkleTree,
     root0: Digest,
@@ -1679,7 +1692,7 @@ fn finish_inner_and_whir<L: Channels>(
         parties, root0, nonces: nonces.clone(), s_g1, sc1_rounds: Vec::new(), v_lro, g1_eval,
         s00, s11, sc2_rounds: Vec::new(), w_eval, g2_evals: g2_evals.clone(), whir_bytes: Vec::new(), extra_r0: Vec::new(),
     };
-    let claims = build_whir_claims(lay, &r_w, &dummy_p);
+    let claims = build_whir_claims(lay, &r_w, &dummy_p, pub_wires);
     fs.absorb(b"whir/claims", &(claims.len() as u64).to_le_bytes());
     for (z, v) in &claims {
         fs.absorb_ext(b"whir/claim-point", z);
@@ -1838,7 +1851,8 @@ pub(crate) fn prove_local(rel: &impl Relation, input: &[u64], rng: &mut XofRng) 
     let w = fill_random_blinds_clear(&tape, &lay, w0, rng);
     let sched = whir_schedule(lay.n_w);
     let r0 = PartyR0::commit(&sched, &w, rng);
-    prove_core::<DummyChan>(rel.statement(), &tape, &lay, Mode::Local { w, r0 })
+    let pub_wires = rel.public_wire_claims();
+    prove_core::<DummyChan>(rel.statement(), &pub_wires, &tape, &lay, Mode::Local { w, r0 })
 }
 
 pub(crate) fn prove(rel: &impl Relation, input: &[Shares<u64>], rng: &mut XofRng) -> Result<Proof, Error> {
@@ -1858,7 +1872,8 @@ pub(crate) fn prove(rel: &impl Relation, input: &[Shares<u64>], rng: &mut XofRng
         let evals: Vec<Fp> = w.iter().map(|s| s.0[p]).collect();
         PartyR0::commit(&sched, &evals, rng)
     });
-    prove_core::<DummyChan>(rel.statement(), &tape, &lay, Mode::Sim3 { w, r0s: Box::new(r0s) })
+    let pub_wires = rel.public_wire_claims();
+    prove_core::<DummyChan>(rel.statement(), &pub_wires, &tape, &lay, Mode::Sim3 { w, r0s: Box::new(r0s) })
 }
 
 pub(crate) fn prove_role<L: Channels>(
@@ -1882,7 +1897,8 @@ pub(crate) fn prove_role<L: Channels>(
     let mut rng = XofRng::from_os().map_err(|_| Error::Entropy)?;
     let evals: Vec<Fp> = w.iter().map(|s| s.0[role.index]).collect();
     let r0 = PartyR0::commit(&sched, &evals, &mut rng);
-    prove_core(statement, &tape, &lay, Mode::Role3 { w, r0, role })
+    let pub_wires = rel.public_wire_claims();
+    prove_core(statement, &pub_wires, &tape, &lay, Mode::Role3 { w, r0, role })
 }
 
 pub(crate) fn streamed_check(

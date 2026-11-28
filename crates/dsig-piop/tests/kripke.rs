@@ -1,4 +1,4 @@
-//! Kripke fixtures: `Box_a p` without omission, and the least fixpoint `mu X. p | <a> X`
+//! Kripke fixtures: `Box_a p` without omission, witnessed `Dia_a q`, and the least fixpoint `mu X. p | <a> X`
 //! with Before rank descent.
 
 mod common;
@@ -35,6 +35,41 @@ fn box_substituted_edge_attack_rejected_by_relation_pull() {
     let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
     let edges: Vec<(u64, u64)> = BOX_EDGES.iter().map(|e| if *e == (3, 5) { (3, 6) } else { *e }).collect();
     assert_rejected_by(run(&box_witness(&desc, &edges, &[3])), &["edge_in_rel"]);
+}
+
+#[test]
+fn dia_honest_witness_accepted() {
+    // 1 -> 4, 7 -> 9 and 12 -> 15 all end in a q-world; Box and Dia claims are proved together.
+    let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
+    let dia = honest_dia();
+    assert_eq!((dia.wit[1], dia.wit[7], dia.wit[12], dia.wit[0]), (Some(4), Some(9), Some(15), None));
+    let _ = run(&box_dia_witness(&desc, &BOX_EDGES, &[0, 4, 9], &dia, &[1, 7, 12])).unwrap();
+}
+
+#[test]
+fn dia_false_claim_without_witness_rejected_by_gate() {
+    // World 0 sees only 1 and 3, neither in q: with dia(0) = 0 the claim gate fails.
+    let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
+    let r = run(&box_dia_witness(&desc, &BOX_EDGES, &[], &honest_dia(), &[0]));
+    assert_eq!(r.unwrap_err(), Rejected::Verify(VerifyError::Zerocheck { table: "world".into() }));
+}
+
+#[test]
+fn dia_witness_along_a_non_edge_rejected_by_relation_pull() {
+    // World 0 offers the q-world 4 as its witness; q(4) = 1 checks out, (0, 4) is not an edge.
+    let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
+    let mut dia = honest_dia();
+    dia.wit[0] = Some(4);
+    assert_rejected_by(run(&box_dia_witness(&desc, &BOX_EDGES, &[], &dia, &[0])), &["dia_witness_edge"]);
+}
+
+#[test]
+fn dia_witness_outside_q_rejected_by_valuation_pull() {
+    // World 0 offers its real successor 1 as the witness, and q(1) = 0.
+    let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
+    let mut dia = honest_dia();
+    dia.wit[0] = Some(1);
+    assert_rejected_by(run(&box_dia_witness(&desc, &BOX_EDGES, &[], &dia, &[0])), &["dia_witness_val_q"]);
 }
 
 /// The frame of `kripke_mu.json`: `p` holds at 3 and 10; 5 and 6 form a cycle with no exit.

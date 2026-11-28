@@ -11,7 +11,7 @@ use dsig_whir::{ProverState, WhirParams, commit_os, open, stack_columns, stacked
 const DETVPA_CBOR: &[u8] = include_bytes!("../../descriptors/detvpa_json.dsig.cbor");
 const DETVPA_PIN: &str = "9b4f45701e0fff42068fb20abdd419909054e6f42ece0ce6b4361547dc8a194d";
 const UMEM_CBOR: &[u8] = include_bytes!("../../descriptors/umem_rw.dsig.cbor");
-const UMEM_PIN: &str = "c5e494d43da54babb63a785c7a0f76a52b170d66a29a40b43a837446787b12a9";
+const UMEM_PIN: &str = "4cf6022db23313b2fbb964dff9dbbd916a0353e419572cb6c5326f98fe7a6179";
 
 fn pin(hex: &str) -> [u8; 32] {
     core::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())

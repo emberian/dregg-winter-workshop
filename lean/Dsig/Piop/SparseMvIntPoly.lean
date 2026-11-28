@@ -478,6 +478,10 @@ inductive MvIntExpr where
   | pow (a : MvIntExpr) (k : Nat)
   deriving DecidableEq, Repr
 
+def mvPolyPow (p : SparseMvIntPoly) : Nat → SparseMvIntPoly
+  | 0 => insertMvTerm [] 1 []
+  | k + 1 => mvPolyMul p (mvPolyPow p k)
+
 def MvIntExpr.norm : MvIntExpr → SparseMvIntPoly
   | .zero => []
   | .one => insertMvTerm [] 1 []
@@ -487,8 +491,7 @@ def MvIntExpr.norm : MvIntExpr → SparseMvIntPoly
   | .sub a b => mvPolyAdd a.norm (mvPolyNeg b.norm)
   | .neg a => mvPolyNeg a.norm
   | .mul a b => mvPolyMul a.norm b.norm
-  | .pow _ 0 => insertMvTerm [] 1 []
-  | .pow a (k + 1) => mvPolyMul a.norm (MvIntExpr.pow a k).norm
+  | .pow a k => mvPolyPow a.norm k
 
 def MvIntExpr.eval {R : Type} [CommRingOps R] (env : Nat → R) : MvIntExpr → R
   | .zero => CommRingOps.zero
@@ -507,6 +510,14 @@ private theorem evalMon_var {R : Type} [LawfulCommRing R] :
   | i + 1, env => by
     simp [List.replicate_succ, evalMon, ringPow, LawfulCommRing.one_mul,
       evalMon_var i (fun k => env (k + 1))]
+
+private theorem evalMvPoly_pow {R : Type} [LawfulCommRing R] (env : Nat → R) (p : SparseMvIntPoly) :
+    ∀ k : Nat, evalMvPoly env (mvPolyPow p k) = ringPow (evalMvPoly env p) k
+  | 0 => by
+    simp [mvPolyPow, ringPow, evalMvPoly_insert, evalMvPoly, evalMon,
+      intToRing, natToRing, LawfulCommRing.add_zero, LawfulCommRing.mul_one]
+  | k + 1 => by
+    simp [mvPolyPow, ringPow, evalMvPoly_mul, evalMvPoly_pow env p k]
 
 theorem evalMvPoly_norm {R : Type} [LawfulCommRing R] (env : Nat → R) :
     ∀ e : MvIntExpr, evalMvPoly env e.norm = e.eval env
@@ -529,12 +540,8 @@ theorem evalMvPoly_norm {R : Type} [LawfulCommRing R] (env : Nat → R) :
     simp [MvIntExpr.norm, MvIntExpr.eval, evalMvPoly_neg, evalMvPoly_norm env a]
   | .mul a b => by
     simp [MvIntExpr.norm, MvIntExpr.eval, evalMvPoly_mul, evalMvPoly_norm env a, evalMvPoly_norm env b]
-  | .pow a 0 => by
-    simp [MvIntExpr.norm, MvIntExpr.eval, ringPow, evalMvPoly_insert, evalMvPoly, evalMon,
-      intToRing, natToRing, LawfulCommRing.add_zero, LawfulCommRing.mul_one]
-  | .pow a (k + 1) => by
-    simp [MvIntExpr.norm, MvIntExpr.eval, ringPow, evalMvPoly_mul,
-      evalMvPoly_norm env a, evalMvPoly_norm env (.pow a k)]
+  | .pow a k => by
+    simp [MvIntExpr.norm, MvIntExpr.eval, evalMvPoly_pow, evalMvPoly_norm env a]
 
 /-- **Polymorphic Multivariate Ring Reflection (`mvIntExpr_eq_of_norm_eq`)**:
     Equality of `Int`-normalized `SparseMvIntPoly` lists (`by rfl`!) proves universal equality in
@@ -551,7 +558,18 @@ theorem mvIntExpr_deg6_fp61_and_ext5 :
     let sumR : MvIntExpr := .add (.add (.var 3) (.var 2)) (.add (.var 1) (.var 0))
     (∀ env : Nat → Fp61, (MvIntExpr.mul (.pow sumL 3) (.pow sumL 3)).eval env = (MvIntExpr.pow sumR 6).eval env) ∧
     (∀ env : Nat → Ext5, (MvIntExpr.mul (.pow sumL 3) (.pow sumL 3)).eval env = (MvIntExpr.pow sumR 6).eval env) := by
-  dsimp +zetaDelta only
-  exact ⟨mvIntExpr_eq_of_norm_eq _ _ rfl, mvIntExpr_eq_of_norm_eq _ _ rfl⟩
+  have hSum {R : Type} [LawfulCommRing R] (env : Nat → R) :
+      (MvIntExpr.add (.add (.var 0) (.var 1)) (.add (.var 2) (.var 3))).eval env =
+      (MvIntExpr.add (.add (.var 3) (.var 2)) (.add (.var 1) (.var 0))).eval env :=
+    mvIntExpr_eq_of_norm_eq
+      (.add (.add (.var 0) (.var 1)) (.add (.var 2) (.var 3)))
+      (.add (.add (.var 3) (.var 2)) (.add (.var 1) (.var 0))) rfl env
+  have hPow {R : Type} [LawfulCommRing R] (y : R) :
+      CommRingOps.mul (ringPow y 3) (ringPow y 3) = ringPow y 6 :=
+    mvIntExpr_eq_of_norm_eq (.mul (.pow (.var 0) 3) (.pow (.var 0) 3)) (.pow (.var 0) 6) rfl (fun _ => y)
+  dsimp +zetaDelta only [MvIntExpr.eval]
+  refine ⟨fun env => ?_, fun env => ?_⟩
+  · have hs := hSum env; dsimp only [MvIntExpr.eval] at hs; rw [hs]; exact hPow _
+  · have hs := hSum env; dsimp only [MvIntExpr.eval] at hs; rw [hs]; exact hPow _
 
 end Dsig.Piop

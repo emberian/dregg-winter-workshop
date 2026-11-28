@@ -3,7 +3,7 @@ import Dsig.Ir.UnifiedSatAndDcbor
 /-! # `Dsig.Emit.DcborEmit` — Canonical `.dsig.cbor` Wire Emitter & Structural-Recursion RFC 9861 `TurboSHAKE256`
 
 Provides the sole wire serialization and pinning layer for `CanonicalDescriptor`:
-1. Pure total structural-recursion RFC 9861 `TurboSHAKE256` (`keccak_p[1600, 12]`, `PIN_DOMAIN = 0x1E`),
+1. Pure total structural-recursion RFC 9861 `TurboSHAKE256` (`keccak_p[1600, 12]`, `PIN_DOMAIN = 0x21`),
    free of `while` loops, `partial` definitions, or array-index bounds panics (`turboShake256_rfc9861_kat`).
 2. Verified `.dsig.cbor` byte serializer and 32-byte `TurboSHAKE256` pin generator
    (`descriptorCborBytesAndPin`), backed directly by `Dsig.Ir.encodeDescriptor` / `decodeDescriptor`
@@ -15,18 +15,37 @@ open Dsig.Piop
 open Dsig.Ir
 
 set_option autoImplicit false
-attribute [local instance high] instBEqOfDecidableEq
 
 def maxCanonBytes : Nat := 1 <<< 24
-def pinDomain : UInt8 := 0x1E
+def pinDomain : UInt8 := 0x21
 def keccakRate : Nat := 136
 
 private structure KeccakState where
-  a00 : UInt64 := 0; a01 : UInt64 := 0; a02 : UInt64 := 0; a03 : UInt64 := 0; a04 : UInt64 := 0
-  a05 : UInt64 := 0; a06 : UInt64 := 0; a07 : UInt64 := 0; a08 : UInt64 := 0; a09 : UInt64 := 0
-  a10 : UInt64 := 0; a11 : UInt64 := 0; a12 : UInt64 := 0; a13 : UInt64 := 0; a14 : UInt64 := 0
-  a15 : UInt64 := 0; a16 : UInt64 := 0; a17 : UInt64 := 0; a18 : UInt64 := 0; a19 : UInt64 := 0
-  a20 : UInt64 := 0; a21 : UInt64 := 0; a22 : UInt64 := 0; a23 : UInt64 := 0; a24 : UInt64 := 0
+  a00 : UInt64 := 0
+  a01 : UInt64 := 0
+  a02 : UInt64 := 0
+  a03 : UInt64 := 0
+  a04 : UInt64 := 0
+  a05 : UInt64 := 0
+  a06 : UInt64 := 0
+  a07 : UInt64 := 0
+  a08 : UInt64 := 0
+  a09 : UInt64 := 0
+  a10 : UInt64 := 0
+  a11 : UInt64 := 0
+  a12 : UInt64 := 0
+  a13 : UInt64 := 0
+  a14 : UInt64 := 0
+  a15 : UInt64 := 0
+  a16 : UInt64 := 0
+  a17 : UInt64 := 0
+  a18 : UInt64 := 0
+  a19 : UInt64 := 0
+  a20 : UInt64 := 0
+  a21 : UInt64 := 0
+  a22 : UInt64 := 0
+  a23 : UInt64 := 0
+  a24 : UInt64 := 0
 
 private def rotl64 (x r : UInt64) : UInt64 :=
   if r == 0 then x else (x <<< r) ||| (x >>> (64 - r))
@@ -49,19 +68,19 @@ private def keccakRound (s : KeccakState) (rc : UInt64) : KeccakState :=
   let b10 := rotl64 t01 1;   let b11 := rotl64 t07 6;  let b12 := rotl64 t13 25; let b13 := rotl64 t19 8;  let b14 := rotl64 t20 18
   let b15 := rotl64 t04 27;  let b16 := rotl64 t05 36; let b17 := rotl64 t11 10; let b18 := rotl64 t17 15; let b19 := rotl64 t23 56
   let b20 := rotl64 t02 62;  let b21 := rotl64 t08 55; let b22 := rotl64 t14 39; let b23 := rotl64 t15 41; let b24 := rotl64 t21 2
-  { a00 := (b00 ^^^ ((~~~ b01) &&& b02)) ^^^ rc
-    a01 := b01 ^^^ ((~~~ b02) &&& b03); a02 := b02 ^^^ ((~~~ b03) &&& b04)
-    a03 := b03 ^^^ ((~~~ b04) &&& b00); a04 := b04 ^^^ ((~~~ b00) &&& b01)
-    a05 := b05 ^^^ ((~~~ b06) &&& b07); a06 := b06 ^^^ ((~~~ b07) &&& b08)
-    a07 := b07 ^^^ ((~~~ b08) &&& b09); a08 := b08 ^^^ ((~~~ b09) &&& b05)
-    a09 := b09 ^^^ ((~~~ b05) &&& b06); a10 := b10 ^^^ ((~~~ b11) &&& b12)
-    a11 := b11 ^^^ ((~~~ b12) &&& b13); a12 := b12 ^^^ ((~~~ b13) &&& b14)
-    a13 := b13 ^^^ ((~~~ b14) &&& b10); a14 := b14 ^^^ ((~~~ b10) &&& b11)
-    a15 := b15 ^^^ ((~~~ b16) &&& b17); a16 := b16 ^^^ ((~~~ b17) &&& b18)
-    a17 := b17 ^^^ ((~~~ b18) &&& b19); a18 := b18 ^^^ ((~~~ b19) &&& b15)
-    a19 := b19 ^^^ ((~~~ b15) &&& b16); a20 := b20 ^^^ ((~~~ b21) &&& b22)
-    a21 := b21 ^^^ ((~~~ b22) &&& b23); a22 := b22 ^^^ ((~~~ b23) &&& b24)
-    a23 := b23 ^^^ ((~~~ b24) &&& b20); a24 := b24 ^^^ ((~~~ b20) &&& b21) }
+  { a00 := (b00 ^^^ ((~~~ b01) &&& b02)) ^^^ rc,
+    a01 := b01 ^^^ ((~~~ b02) &&& b03), a02 := b02 ^^^ ((~~~ b03) &&& b04),
+    a03 := b03 ^^^ ((~~~ b04) &&& b00), a04 := b04 ^^^ ((~~~ b00) &&& b01),
+    a05 := b05 ^^^ ((~~~ b06) &&& b07), a06 := b06 ^^^ ((~~~ b07) &&& b08),
+    a07 := b07 ^^^ ((~~~ b08) &&& b09), a08 := b08 ^^^ ((~~~ b09) &&& b05),
+    a09 := b09 ^^^ ((~~~ b05) &&& b06), a10 := b10 ^^^ ((~~~ b11) &&& b12),
+    a11 := b11 ^^^ ((~~~ b12) &&& b13), a12 := b12 ^^^ ((~~~ b13) &&& b14),
+    a13 := b13 ^^^ ((~~~ b14) &&& b10), a14 := b14 ^^^ ((~~~ b10) &&& b11),
+    a15 := b15 ^^^ ((~~~ b16) &&& b17), a16 := b16 ^^^ ((~~~ b17) &&& b18),
+    a17 := b17 ^^^ ((~~~ b18) &&& b19), a18 := b18 ^^^ ((~~~ b19) &&& b15),
+    a19 := b19 ^^^ ((~~~ b15) &&& b16), a20 := b20 ^^^ ((~~~ b21) &&& b22),
+    a21 := b21 ^^^ ((~~~ b22) &&& b23), a22 := b22 ^^^ ((~~~ b23) &&& b24),
+    a23 := b23 ^^^ ((~~~ b24) &&& b20), a24 := b24 ^^^ ((~~~ b20) &&& b21) }
 
 private def keccakP12 (s0 : KeccakState) : KeccakState :=
   let s1  := keccakRound s0  0x000000008000808B
@@ -157,7 +176,7 @@ theorem turboShake256_rfc9861_kat :
 def descriptorToCbor (d : CanonicalDescriptor) : Dcbor.Cbor :=
   encodeDescriptor d
 
-/-- Canonical `.dsig.cbor` wire bytes and 32-byte `TurboSHAKE256` (`0x1E`) pin. -/
+/-- Canonical `.dsig.cbor` wire bytes and 32-byte `TurboSHAKE256` (`0x21`) pin. -/
 def descriptorCborBytesAndPin (d : CanonicalDescriptor) : ByteArray × String :=
   let byteList := encodeDescriptorBytes d
   let pin := byteListToHexLower (turboShake256List byteList pinDomain 32)
