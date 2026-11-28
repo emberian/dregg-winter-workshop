@@ -425,11 +425,12 @@ fn prove_masked_sumcheck(
     let mut round_msgs = Vec::with_capacity(m);
     let mut mask_evals = Vec::with_capacity(m);
     let mut prefix_g_sum = Ext5::ZERO;
+    let mut f_claim = Ext5::ZERO;
 
     for i in 0..m {
         let half = tables[0].len() / 2;
         let tabs = &tables;
-        let f_evals = dsig_field::par::fold_range(
+        let mut f_evals = dsig_field::par::fold_range(
             half,
             256,
             || (vec![Ext5::ZERO; d_zk + 1], vec![Ext5::ZERO; k], vec![Ext5::ZERO; k]),
@@ -438,7 +439,7 @@ fn prove_masked_sumcheck(
                     cur[ti] = tab[2 * j];
                     step[ti] = tab[2 * j + 1] - tab[2 * j];
                 }
-                for x in 0..=d_zk {
+                for x in 0..=raw_deg {
                     if x != 1 {
                         acc[x] += f(&cur);
                     }
@@ -456,6 +457,10 @@ fn prove_masked_sumcheck(
             },
         )
         .0;
+        f_evals[1] = f_claim - f_evals[0];
+        for x in raw_deg + 1..=d_zk {
+            f_evals[x] = poly::interpolate_at(&f_evals[..=raw_deg], Ext5::from_u64(x as u64));
+        }
 
         // Contribution of `G` at `X_i = x`: `2^(m-1-i) * (prefix_g_sum + g_i(x)) + 2^(m-2-i) * sum_{j>i} (g_j(0)+g_j(1))`.
         let pow_rem = Ext5::from_base(Fp::TWO.pow((m - 1 - i) as u64));
@@ -477,6 +482,7 @@ fn prove_masked_sumcheck(
         }
         t.absorb_ext(b"dsig-piop/zk/sc-round", &msg);
         let r_i = t.challenge_ext();
+        f_claim = poly::interpolate_at(&f_evals[..=raw_deg], r_i);
         for tab in &mut tables {
             *tab = poly::fold(tab, r_i);
         }

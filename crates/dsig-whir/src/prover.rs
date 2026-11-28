@@ -92,6 +92,9 @@ fn residue(coeffs: &[Fp], k: usize, mono: &[Ext5]) -> Vec<Ext5> {
             let h1 = (h0 + 64).min(end);
             let mut acc = vec![[0u128; 5]; width];
             for h in h0..h1 {
+                if mono[h] == Ext5::ZERO {
+                    continue;
+                }
                 let m = mono[h].0.map(|x| x.value() as u128);
                 for (t, a) in acc.iter_mut().enumerate() {
                     if let Some(c) = coeffs.get(t + width * h) {
