@@ -1,0 +1,15 @@
+{
+  "what": "encrypted rank-r LoRA X*A*B via C127^(7) ct x ct (tensor, hybrid relinearization, W-trace, tensor), exact via CRT over two plaintext primes",
+  "ring": {"n": 512, "ring_dim": 9216, "deg_w": 18, "data_primes": [18014398506876929, 18014398492311553], "special_prime": 18014398489710593, "t_primes": [2096009, 2091437], "log2_q": 108.00},
+  "shape": {"t_tok": 512, "k": 5120, "r": 32, "n_out": 5120, "k1": 285},
+  "threads": 20,
+  "exact_mismatches": 0,
+  "outputs": 2621440,
+  "useful_macs": 167772160,
+  "cleartext_base_projection_ms": 330.8,
+  "cleartext_lora_ms": 20.01,
+  "per_plaintext_prime": [
+    {"t": 2096009, "keygen_ms": 770.6, "encrypt_adapter_ms": 267.2, "encrypt_x_ms": 263.5, "stage1_tensor_ms": 895.5, "relin_ms": 1030.7, "trace_ms": 2371.0, "extract_ms": 63.1, "stage2_tensor_ms": 177.1, "server_total_ms": 4537.5, "decrypt_ms": 350.8, "log2_measured": [52.51, 52.51, 56.46, 80.04], "log2_worst_case_bound": [59.22, 59.22, 63.39, 97.88], "ksk_bytes": 398297312, "x_upload_bytes": 36771872, "adapter_bytes": 40900672, "download_tensor_bytes": 264241152},
+    {"t": 2091437, "keygen_ms": 709.1, "encrypt_adapter_ms": 335.2, "encrypt_x_ms": 283.3, "stage1_tensor_ms": 893.0, "relin_ms": 1046.5, "trace_ms": 2364.3, "extract_ms": 65.5, "stage2_tensor_ms": 182.1, "server_total_ms": 4551.4, "decrypt_ms": 374.8, "log2_measured": [52.46, 52.46, 56.38, 79.92], "log2_worst_case_bound": [59.22, 59.22, 63.39, 97.87], "ksk_bytes": 398297312, "x_upload_bytes": 36771872, "adapter_bytes": 40900672, "download_tensor_bytes": 264241152}
+  ]
+}
