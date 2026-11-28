@@ -4,11 +4,13 @@
 use std::time::Instant;
 
 use dsig_agg::guardrail_envelope::{
-    AgentState, CallTerms, Policy, ProveError, Provider, Reject, StepError, TurnProof, VerifyError, call_challenge,
-    deposit_key, extract_slash_secret, prove_genesis, prove_turn, tier_of, verify_genesis, verify_turn,
+    Accumulator, AgentState, CallTerms, GenesisProof, IssuerToken, Policy, ProveError, Provider, Reject, SignedRoot,
+    StepError, TurnProof, TurnPublic, VerifyError, call_challenge, deposit_key, extract_slash_secret, nullifier_at,
+    prove_genesis, prove_turn, tier_of, verify_genesis, verify_turn,
 };
 use dsig_field::Fp;
 use dsig_field::rng::XofRng;
+use dsig_piop::ZkPiopProof;
 
 const GRANTED: u32 = 0b1011;
 const DEPOSIT: u64 = 1_000;
@@ -24,7 +26,7 @@ fn terms(score_q16: u32, cost: u64, tool: u8) -> CallTerms {
 /// A provider with one registered agent; returns the agent's state and leaf.
 fn registered(seed: u8) -> (Provider, AgentState, u64, XofRng) {
     let mut rng = XofRng::from_seed([seed; 32]);
-    let mut provider = Provider::new(policy(), &[seed ^ 0x5a; 32], 64);
+    let mut provider = Provider::new(policy(), &[seed ^ 0x5a; 32]);
     let state = AgentState::genesis(GRANTED, &mut rng);
     let genesis = prove_genesis(&state, &mut rng).unwrap();
     let leaf = provider.register(&genesis, GRANTED, DEPOSIT).unwrap();
@@ -126,9 +128,281 @@ fn a_single_use_leaves_the_deposit_and_the_secret_alone() {
         assert_ne!(public.slash_tag[limb], state.slash_secret_base[limb]);
         assert!(!public.nullifier.contains(&state.slash_secret_base[limb]));
     }
-    let leaked = [public.root, public.nullifier, public.next_commitment, public.slash_tag].concat();
-    assert!(!leaked.contains(&Fp::new(state.epoch)) || state.epoch == 0);
-    assert_ne!(public.next_commitment, state.commitment());
+}
+
+/// The hash outputs and tag limbs a turn publishes.
+fn view_elements(public: &TurnPublic) -> Vec<Fp> {
+    [public.nullifier, public.next_commitment, public.slash_tag].concat()
+}
+
+/// Every field element an agent keeps private in a state.
+fn private_elements(state: &AgentState) -> Vec<Fp> {
+    let mut out = vec![
+        Fp::new(state.spend_total),
+        Fp::new(u64::from(state.ewma_fast_q16)),
+        Fp::new(u64::from(state.ewma_slow_q16)),
+        Fp::new(u64::from(state.cap_mask)),
+    ];
+    out.extend_from_slice(&state.slash_secret_base);
+    out.extend_from_slice(&state.salt);
+    out
+}
+
+#[test]
+fn views_under_one_root_share_no_element_and_repeat_no_private_value() {
+    let mut rng = XofRng::from_seed([21; 32]);
+    let policy = policy();
+    let call = terms(12_000, 30, 0);
+    let a0 = AgentState::genesis(GRANTED, &mut rng);
+    let a1 = a0.step(&policy, &call, [rng.fp(), rng.fp()]).unwrap();
+    let b0 = AgentState::genesis(GRANTED, &mut rng);
+    let mut acc = Accumulator::new();
+    for state in [&a0, &a1, &b0] {
+        acc.append(state.commitment()).unwrap();
+    }
+    let root = acc.root();
+    let prove = |state: &AgentState, leaf: u64, rng: &mut XofRng| {
+        let (proof, next) = prove_turn(&policy, state, &acc.path(leaf).unwrap(), &root, b"same call", &call, rng).unwrap();
+        assert_eq!(verify_turn(&policy, &proof, b"same call"), Ok(()));
+        (proof, next)
+    };
+    let turns = [prove(&a0, 0, &mut rng), prove(&a1, 1, &mut rng), prove(&b0, 2, &mut rng)];
+
+    // Same root, same terms, same context: the three views have no element in common.
+    let views: Vec<Vec<Fp>> = turns.iter().map(|(t, _)| view_elements(&t.public)).collect();
+    let all: Vec<Fp> = views.concat();
+    for (i, x) in all.iter().enumerate() {
+        assert!(!all[i + 1..].contains(x), "a view element occurs twice");
+    }
+    // No view repeats a private value of any state involved, nor a spent commitment.
+    let mut private = Vec::new();
+    for state in [&a0, &a1, &b0] {
+        private.extend(private_elements(state));
+        private.extend(state.commitment());
+    }
+    for (_, next) in &turns {
+        private.extend(private_elements(next));
+    }
+    for x in &all {
+        assert!(!private.contains(x), "a view element is a private value");
+    }
+    for (t, _) in &turns {
+        assert_eq!(t.public.root, root);
+        assert_eq!(t.public.terms, call);
+    }
+
+    // Proving one state for one call again: a new salt and blinding, hence a new successor,
+    // challenge and tag and different proof bytes; the nullifier is the state's.
+    let (again, _) = prove(&a0, 0, &mut rng);
+    let first = &turns[0].0;
+    assert_eq!(again.public.nullifier, first.public.nullifier);
+    assert_ne!(again.public.next_commitment, first.public.next_commitment);
+    assert_ne!(again.public.slash_tag, first.public.slash_tag);
+    assert_ne!(again.proof.to_bytes(), first.proof.to_bytes());
+}
+
+#[test]
+fn forged_signed_roots_and_issuer_tokens_are_refused() {
+    let (mut provider, state, leaf, mut rng) = registered(7);
+    let key = provider.notary_key();
+    let before = provider.notary_remaining();
+    let signed = provider.checkpoint().unwrap();
+    assert!(signed.verify(&key));
+    assert_eq!(provider.notary_remaining(), before - 1);
+
+    let forged = |f: &dyn Fn(&mut SignedRoot)| {
+        let mut s = signed.clone();
+        f(&mut s);
+        s.verify(&key)
+    };
+    let last = signed.signature.wots.len() - 1;
+    assert!(!forged(&|s| s.signature.wots[0][0] ^= 1));
+    assert!(!forged(&|s| s.signature.wots[last][15] ^= 0x80));
+    assert!(!forged(&|s| s.signature.path[0][0] ^= 1));
+    assert!(!forged(&|s| s.signature.path[7][15] ^= 0x80));
+    assert!(!forged(&|s| s.signature.counter ^= 1));
+    assert!(!forged(&|s| s.signature.leaf ^= 1));
+    assert!(!forged(&|s| s.signature.leaf = 256));
+    assert!(!forged(&|s| s.leaves += 1));
+    assert!(!forged(&|s| s.root[0] += Fp::ONE));
+    assert!(!signed.verify(&registered(8).0.notary_key()));
+
+    // A token under an unchanged root reuses the signature.
+    let token = provider.issue_token(leaf).unwrap();
+    assert_eq!(token.signed, signed);
+    assert_eq!(provider.notary_remaining(), before - 1);
+    let commitment = state.commitment();
+    assert!(token.verify(&key, &commitment));
+    assert!(provider.issue_token(leaf + 1).is_none());
+
+    let call = terms(1_000, 10, 0);
+    let (proof, next) = turn(&provider, &state, leaf, b"t", &call, &mut rng);
+    let receipt = provider.accept_turn(&proof, b"t", &call).unwrap();
+    let successor = provider.issue_token(receipt.leaf).unwrap();
+    assert_eq!(provider.notary_remaining(), before - 2);
+    assert_eq!(successor.signed.leaves, 2);
+    assert!(successor.verify(&key, &next.commitment()));
+    // The earlier token still speaks for the earlier root.
+    assert!(token.verify(&key, &commitment));
+
+    let bent = |t: &IssuerToken, f: &dyn Fn(&mut IssuerToken)| {
+        let mut t = t.clone();
+        f(&mut t);
+        t
+    };
+    assert!(!token.verify(&key, &next.commitment()));
+    assert!(!successor.verify(&key, &commitment));
+    assert!(!successor.verify(&registered(8).0.notary_key(), &next.commitment()));
+    // The successor's path under the root signed before it existed.
+    assert!(!bent(&successor, &|t| t.signed = signed.clone()).verify(&key, &next.commitment()));
+    // A leaf number at or past the signed leaf count, with or without a matching path index.
+    assert!(!bent(&token, &|t| t.leaf = t.signed.leaves).verify(&key, &commitment));
+    assert!(!bent(&token, &|t| (t.leaf, t.path.index) = (t.signed.leaves, t.signed.leaves)).verify(&key, &commitment));
+    assert!(!bent(&token, &|t| (t.leaf, t.path.index) = (1 << 20, 1 << 20)).verify(&key, &commitment));
+    // Another leaf's path, a bent sibling, a forged signature.
+    let other_path = provider.path(receipt.leaf).unwrap();
+    assert!(!bent(&provider.issue_token(leaf).unwrap(), &|t| t.path = other_path.clone()).verify(&key, &commitment));
+    assert!(!bent(&token, &|t| t.path.siblings[5][2] += Fp::ONE).verify(&key, &commitment));
+    assert!(!bent(&token, &|t| t.signed.signature.wots[3][3] ^= 4).verify(&key, &commitment));
+    assert!(!bent(&token, &|t| t.signed.leaves += 1).verify(&key, &commitment));
+}
+
+/// Offsets covering both ends of an encoding and a stride through the rest.
+fn sweep(len: usize, strides: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = (0..8).chain(len - 8..len).collect();
+    out.extend((1..strides).map(|i| i * len / strides + i % 7));
+    out
+}
+
+#[test]
+fn corrupted_proof_encodings_are_rejected() {
+    let (provider, state, leaf, mut rng) = registered(11);
+    let call = terms(20_000, 25, 3);
+    let (proof, _) = turn(&provider, &state, leaf, b"ctx", &call, &mut rng);
+    let policy = *provider.policy();
+    let bytes = proof.proof.to_bytes();
+    let check = |bytes: &[u8]| match ZkPiopProof::from_bytes(bytes) {
+        Ok(decoded) => verify_turn(&policy, &TurnProof { public: proof.public.clone(), proof: decoded }, b"ctx").is_ok(),
+        Err(_) => false,
+    };
+    assert!(check(&bytes));
+    for offset in sweep(bytes.len(), 40) {
+        for mask in [0x01, 0x80] {
+            let mut bent = bytes.clone();
+            bent[offset] ^= mask;
+            assert!(!check(&bent), "flip {mask:#x} at byte {offset} of {} accepted", bytes.len());
+        }
+    }
+    for cut in [0, 1, bytes.len() / 2, bytes.len() - 1] {
+        assert!(ZkPiopProof::from_bytes(&bytes[..cut]).is_err());
+    }
+    for extra in [vec![0], vec![0; 8], bytes[..64].to_vec()] {
+        assert!(ZkPiopProof::from_bytes(&[bytes.clone(), extra].concat()).is_err());
+    }
+
+    let genesis = prove_genesis(&AgentState::genesis(GRANTED, &mut rng), &mut rng).unwrap();
+    let bytes = genesis.proof.to_bytes();
+    let check = |bytes: &[u8]| match ZkPiopProof::from_bytes(bytes) {
+        Ok(proof) => verify_genesis(&GenesisProof { proof, ..genesis.clone() }).is_ok(),
+        Err(_) => false,
+    };
+    assert!(check(&bytes));
+    for offset in sweep(bytes.len(), 12) {
+        let mut bent = bytes.clone();
+        bent[offset] ^= 0x10;
+        assert!(!check(&bent), "flip at byte {offset} of {} accepted", bytes.len());
+    }
+    assert!(ZkPiopProof::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+}
+
+#[test]
+fn a_slash_revokes_every_epoch_the_secret_can_hold() {
+    let (mut provider, genesis, leaf0, mut rng) = registered(12);
+    let bystander = AgentState::genesis(GRANTED, &mut rng);
+    let bystander_leaf = provider.register(&prove_genesis(&bystander, &mut rng).unwrap(), GRANTED, DEPOSIT).unwrap();
+    let call = terms(1_000, 10, 0);
+
+    let (t0, s1) = turn(&provider, &genesis, leaf0, b"0", &call, &mut rng);
+    let leaf1 = provider.accept_turn(&t0, b"0", &call).unwrap().leaf;
+    let (t1, s2) = turn(&provider, &s1, leaf1, b"1", &call, &mut rng);
+    let leaf2 = provider.accept_turn(&t1, b"1", &call).unwrap().leaf;
+    let base = genesis.slash_secret_base;
+    assert!((0..8).all(|e| !provider.is_revoked(&nullifier_at(&base, e))));
+
+    // Epoch 1 again, for another call. The accumulator holds four leaves at this point.
+    let (again, _) = turn(&provider, &s1, leaf1, b"1 again", &call, &mut rng);
+    let Err(Reject::DoubleSpend(evidence)) = provider.accept_turn(&again, b"1 again", &call) else {
+        panic!("a second use must be a double spend");
+    };
+    assert_eq!(evidence.slashed, Some(DEPOSIT));
+    assert!((0..4).all(|e| provider.is_revoked(&nullifier_at(&base, e))));
+    assert!(!provider.is_revoked(&nullifier_at(&base, 4)));
+
+    // The live state at epoch 2 is refused, and so the secret never reaches a later epoch.
+    assert_eq!(s2.epoch, 2);
+    let (t2, _) = turn(&provider, &s2, leaf2, b"2", &call, &mut rng);
+    assert_eq!(provider.accept_turn(&t2, b"2", &call), Err(Reject::Revoked));
+    // A third use of the spent state yields the secret again and takes nothing more.
+    let (third, _) = turn(&provider, &s1, leaf1, b"1 third", &call, &mut rng);
+    let Err(Reject::DoubleSpend(evidence)) = provider.accept_turn(&third, b"1 third", &call) else {
+        panic!("a third use must be a double spend");
+    };
+    assert_eq!((evidence.secret, evidence.slashed), (base, None));
+
+    // Another agent is untouched.
+    assert!(!provider.is_revoked(&bystander.nullifier()));
+    let (other, _) = turn(&provider, &bystander, bystander_leaf, b"b", &call, &mut rng);
+    provider.accept_turn(&other, b"b", &call).unwrap();
+    assert!(!provider.deposit(&bystander.deposit_key()).unwrap().slashed);
+}
+
+#[test]
+fn averages_at_the_top_of_their_range_are_proved_exactly() {
+    let mut rng = XofRng::from_seed([13; 32]);
+    let top = Policy { alpha_fast: 1, alpha_slow: 65_535, tau_fast: 65_536, tau_slow: 65_536, tier_cut: 65_535, spend_cap: 500 };
+    let run = |policy: &Policy, fast: u32, slow: u32, score: u32, rng: &mut XofRng| {
+        let mut state = AgentState::genesis(GRANTED, rng);
+        (state.ewma_fast_q16, state.ewma_slow_q16) = (fast, slow);
+        let mut acc = Accumulator::new();
+        acc.append(state.commitment()).unwrap();
+        let call = terms(score, 1, 0);
+        let got = prove_turn(policy, &state, &acc.path(0).unwrap(), &acc.root(), b"top", &call, rng);
+        if let Ok((proof, _)) = &got {
+            assert_eq!(verify_turn(policy, proof, b"top"), Ok(()));
+        }
+        got
+    };
+    let mean = |alpha: u64, ewma: u64, score: u64| (((65_536 - alpha) * ewma + alpha * score) >> 16) as u32;
+
+    // Everything at 65535 stays at 65535, the largest value below the largest threshold.
+    let (proof, next) = run(&top, 65_535, 65_535, 65_535, &mut rng).unwrap();
+    assert_eq!((next.ewma_fast_q16, next.ewma_slow_q16), (65_535, 65_535));
+    assert_eq!((next.ewma_fast_q16, next.ewma_slow_q16), (mean(1, 65_535, 65_535), mean(65_535, 65_535, 65_535)));
+    assert_eq!(proof.public.tier, 1);
+    // That proof is not a proof for a threshold of 65535.
+    let mut tight = top;
+    tight.tau_fast = 65_535;
+    assert!(matches!(verify_turn(&tight, &proof, b"top"), Err(VerifyError::Proof(_))));
+    assert_eq!(run(&tight, 65_535, 65_535, 65_535, &mut rng).map(|_| ()), Err(ProveError::Step(StepError::FastThreshold)));
+    tight = top;
+    tight.tau_slow = 65_535;
+    assert_eq!(run(&tight, 65_535, 65_535, 65_535, &mut rng).map(|_| ()), Err(ProveError::Step(StepError::SlowThreshold)));
+
+    // The heaviest and lightest weights against opposite extremes: the floor loses one unit.
+    let (proof, next) = run(&top, 65_535, 0, 0, &mut rng).unwrap();
+    assert_eq!((next.ewma_fast_q16, next.ewma_slow_q16), (65_534, 0));
+    assert_eq!((next.ewma_fast_q16, next.ewma_slow_q16), (mean(1, 65_535, 0), mean(65_535, 0, 0)));
+    assert_eq!(proof.public.tier, 0);
+    let (_, next) = run(&top, 0, 0, 65_535, &mut rng).unwrap();
+    assert_eq!((next.ewma_fast_q16, next.ewma_slow_q16), (0, 65_534));
+    assert_eq!((next.ewma_fast_q16, next.ewma_slow_q16), (mean(1, 0, 65_535), mean(65_535, 0, 65_535)));
+
+    // One over: a threshold equal to the new average refuses, one above admits.
+    let mut edge = top;
+    edge.tau_slow = 65_534;
+    assert_eq!(run(&edge, 0, 0, 65_535, &mut rng).map(|_| ()), Err(ProveError::Step(StepError::SlowThreshold)));
+    edge.tau_slow = 65_535;
+    assert!(run(&edge, 0, 0, 65_535, &mut rng).is_ok());
 }
 
 #[test]
@@ -217,7 +491,7 @@ fn tampered_turns_are_rejected() {
 #[test]
 fn registration_checks_the_grant_the_proof_and_the_deposit_key() {
     let mut rng = XofRng::from_seed([9; 32]);
-    let mut provider = Provider::new(policy(), &[10; 32], 8);
+    let mut provider = Provider::new(policy(), &[10; 32]);
     let state = AgentState::genesis(GRANTED, &mut rng);
     let started = Instant::now();
     let genesis = prove_genesis(&state, &mut rng).unwrap();
