@@ -48,4 +48,5 @@ import Dsig.Compiler.SlottedEgraph
 import Dsig.Compiler.ProofcellCatena
 import Dsig.Compiler.LcnfToRvsdg
 import Dsig.Compiler.MultiBackendPiop
+import Dsig.Compiler.PanCatenaWeld
 import Dsig.ZkStripe.CallTree
