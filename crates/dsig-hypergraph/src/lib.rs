@@ -8,6 +8,8 @@
 //! * [`optic_adjoint`]: the optic functor `f -> (fwd, rev)` with minimal forward residuals, and
 //!   a sumcheck prover that runs the same reverse pass on the verifier's random functional: one
 //!   commitment (the leaf wires), whatever the depth.
+//! * [`reverse_ad_grad`]: the SGD step `(y, L, dL/dW, dL/dx, W - eta dL/dW)` of a hypergraph, built
+//!   from the optic's reverse leg and proved as one reverse-adjoint sumcheck (inputs committed only).
 //! * [`shout_lookup`]: read-only memory checking with `d`-dimensional virtual one-hot addresses
 //!   (Shout), committing `{0, 1}` indicator columns over `F_p` and running every sumcheck over
 //!   `E`.
@@ -35,6 +37,7 @@ pub mod cospan_hexpr;
 pub mod open_hypergraph;
 pub mod optic_adjoint;
 pub mod proofcell_catena;
+pub mod reverse_ad_grad;
 pub mod row_sis;
 pub mod scalar;
 pub mod shout_lookup;

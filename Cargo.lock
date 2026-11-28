@@ -10,6 +10,7 @@ dependencies = [
  "dsig-field",
  "dsig-keccak-gkr",
  "dsig-piop",
+ "dsig-ring-switch",
  "dsig-whir",
 ]
 
@@ -25,6 +26,7 @@ name = "dsig-dark-coord"
 version = "0.1.0"
 dependencies = [
  "dsig-field",
+ "dsig-piop",
  "dsig-whir",
 ]
 
@@ -53,6 +55,8 @@ name = "dsig-lattice-pcs"
 version = "0.1.0"
 dependencies = [
  "dsig-field",
+ "dsig-hypergraph",
+ "dsig-whir",
 ]
 
 [[package]]
@@ -69,6 +73,7 @@ version = "0.1.0"
 dependencies = [
  "dsig-binfield",
  "dsig-field",
+ "dsig-keccak-gkr",
  "dsig-whir",
 ]
 
