@@ -14,10 +14,11 @@ mod flat_wire;
 
 use dark_nonlin::field61::{fp61_add, fp61_from_i64, fp61_mul, fp61_sub};
 use dark_nonlin::rmsnorm::{eval_rmsnorm_3pc, mul_fp61_3pc_ts256, share_f64_vec_q20};
-use dark_nonlin::spline3pc::{eval_spline_layer_3pc, FaultInjection, SpdzLayerContext};
-use dark_nonlin::tables::SplineTable4096;
+use dark_nonlin::spline3pc::{eval_quad_spline_layer_3pc, eval_spline_layer_3pc, FaultInjection, SpdzLayerContext};
+use dark_nonlin::tables::{SplineTable256Quad, SplineTable4096, QUAD_RING_MASK};
 use dark_nonlin::turboshake::{ts256_domain_words, ts256_fp61_vec};
 use dark_pouw::cheater::{solve_plane_honest, solve_plane_stacked_cheater};
+use dark_pouw::compact_mlwe::{CompactMlweActCt, CompactMlweKeyShare, CompactWeightHint};
 use dark_pouw::field::{Prime, PRIMES18};
 use dark_pouw::par::{num_threads, par_map, set_num_threads};
 use dark_pouw::pouw::{bare_plane, DigestMode, Dims, Header, Job, TranscriptMode};
@@ -214,6 +215,30 @@ pub fn gate_fp61_to_silu_u32_3pc(gate_sh: &[[u64; 3]], m_tok: usize, n_ff: usize
             let r0 = ((((s[0] as i128) * mq + (1i128 << 31)) >> 32) as i64 as u32).wrapping_add(0x8000_0000).wrapping_add(zm0);
             let r1 = ((((s[1] as i128) * mq + (1i128 << 31)) >> 32) as i64 as u32).wrapping_add(zm1);
             let r2 = ((((s[2] as i128) * mq + (1i128 << 31)) >> 32) as i64 as u32).wrapping_add(zm2);
+            out.push([r0, r1, r2]);
+        }
+    }
+    out
+}
+
+/// Pure-integer 3PC conversion from `[gate_int]` `Fp61` shares into `Z_{2^22}` shares for 256-bucket quadratic `SiLU`.
+pub fn gate_fp61_to_quad_u22_3pc(gate_sh: &[[u64; 3]], m_tok: usize, n_ff: usize, col_scales: &[f64], seed: &[u8]) -> Vec<[u32; 3]> {
+    let mult_q32: Vec<i128> = (0..n_ff)
+        .map(|j| ((col_scales[j] / ACT_SCALE_F64) * ((1u128 << 50) as f64)).round() as i128)
+        .collect();
+    let int_sh = rescale_fp61_to_int_shares_3pc(gate_sh, 0, seed, b"swiglu/qgate-unwrap");
+    let mut out = Vec::with_capacity(m_tok * n_ff);
+    for i in 0..m_tok {
+        for (j, &mq) in mult_q32.iter().enumerate() {
+            let idx = i * n_ff + j;
+            let s = int_sh[idx];
+            let zm = ts256_domain_words::<1>(seed, b"swiglu/qgate-u22-zmask", idx as u64)[0];
+            let zm0 = (zm as u32) & QUAD_RING_MASK;
+            let zm1 = ((zm >> 32) as u32) & QUAD_RING_MASK;
+            let zm2 = 0u32.wrapping_sub(zm0).wrapping_sub(zm1) & QUAD_RING_MASK;
+            let r0 = (((((s[0] as i128) * mq + (1i128 << 31)) >> 32) as i64 as u32).wrapping_add(1u32 << 21).wrapping_add(zm0)) & QUAD_RING_MASK;
+            let r1 = (((((s[1] as i128) * mq + (1i128 << 31)) >> 32) as i64 as u32).wrapping_add(zm1)) & QUAD_RING_MASK;
+            let r2 = (((((s[2] as i128) * mq + (1i128 << 31)) >> 32) as i64 as u32).wrapping_add(zm2)) & QUAD_RING_MASK;
             out.push([r0, r1, r2]);
         }
     }
@@ -780,6 +805,214 @@ pub fn run_layer0_swiglu_3custodian(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn mine_and_dist_decrypt_compact_mlwe_3pc(
+    ctx: &SubringPt6Ctx,
+    hints: &[CompactWeightHint; 3],
+    crt9: &Exact9PlaneCrt,
+    ct: &CompactMlweActCt,
+    enc_ms: f64,
+    w: &QuantWeight,
+    charge_upload: bool,
+    epoch_id: u64,
+    dec_mask_seed: &Digest,
+) -> (Vec<[u64; 3]>, ProjStats) {
+    let te = Instant::now();
+    let (b_planes9, b_p61, m_pad) = ct.expand_planes_for_miner(TILE_R, &crt9.primes);
+    let expand_ms = te.elapsed().as_secs_f64() * 1e3;
+
+    let d = Dims { m: m_pad, k: w.k_pad, n: w.n_pad, r: TILE_R };
+    let t0 = Instant::now();
+    let job = Job::commit(d, crt9.primes.to_vec(), b_planes9, w.w_planes9.clone());
+    let commit_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let tb = Instant::now();
+    let _ = par_map(6, |t| bare_plane(&job, t));
+    let bare6_ms = tb.elapsed().as_secs_f64() * 1e3;
+
+    let subtiles_per_nonce = (9 * d.transcript_subtiles()) as u64;
+    let target_pre = u64::MAX / (subtiles_per_nonce / 6).max(1);
+    let mut h_sig = Ts::new(ds::LEAF);
+    h_sig.absorb(b"qwen35-cmlwe-precommit").absorb(w.name.as_bytes()).absorb_u64(epoch_id).absorb_u64(target_pre);
+    let sigma = h_sig.digest();
+
+    let (mut nonces_tried, mut hdr, mut outs9) = (0u64, Header { sigma, eta: 0, root: job.root() }, Vec::new());
+    let (mut solve9_wall_ms, mut sum_n, mut sum_m, mut sum_d) = (0.0, 0.0, 0.0, 0.0);
+    let (mut best_t, mut best_at, mut honest_winners) = (0usize, (0, 0, 0, 0, 0), 0u64);
+    for eta in 1u64.. {
+        nonces_tried += 1;
+        hdr = Header { sigma, eta, root: job.root() };
+        let ts = Instant::now();
+        let res = par_map(9, |t| solve_plane_honest(&job, &hdr, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, target_pre, true));
+        solve9_wall_ms += ts.elapsed().as_secs_f64() * 1e3;
+        outs9.clear();
+        honest_winners = 0;
+        let mut best_val = u64::MAX;
+        for (t, (c_out, st, tm)) in res.into_iter().enumerate() {
+            outs9.push(c_out);
+            sum_n += tm.noise_ms;
+            sum_m += tm.mine_ms;
+            sum_d += tm.denoise_ms;
+            honest_winners += st.winners;
+            if st.best < best_val {
+                best_val = st.best;
+                best_t = t;
+                best_at = st.best_at;
+            }
+        }
+        if honest_winners > 0 { break; }
+    }
+    let scale_wall = solve9_wall_ms / (sum_n + sum_m + sum_d).max(1e-9);
+
+    let tch = Instant::now();
+    let ch_stats = par_map(9, |t| solve_plane_stacked_cheater(&d, &job.primes[t], &hdr, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, target_pre, true));
+    let cheater9_wall_ms = tch.elapsed().as_secs_f64() * 1e3;
+    let cheater_winners: u64 = ch_stats.iter().map(|s| s.winners).sum();
+
+    let tp = Instant::now();
+    let pf = prove_winning_tile(&job, &hdr, best_t, best_at.0 as usize, best_at.1 as usize, best_at.2 as usize, best_at.3 as usize, best_at.4 as usize);
+    let prove_tile_ms = tp.elapsed().as_secs_f64() * 1e3;
+    let tv = Instant::now();
+    assert!(verify_winning_tile(&hdr, &d, &job.primes, &pf, DigestMode::TurboShake256, target_pre));
+    let verify_tile_ms = tv.elapsed().as_secs_f64() * 1e3;
+
+    let cbor_bytes = pf.to_deterministic_cbor();
+    let flat_bytes = flat_wire::proof_to_flat_bytes(&pf);
+
+    let tcrt = Instant::now();
+    let c_p61 = par_map(d.m * d.n, |idx| crt9.reconstruct_mod_p61(&std::array::from_fn(|t| outs9[t][idx])));
+    let crt9_ms = tcrt.elapsed().as_secs_f64() * 1e3;
+
+    let tfr = Instant::now();
+    assert!(freivalds_mod_p61_ext5(&b_p61, &w.w_p61, &c_p61, d.m, d.k, d.n, &job.root()));
+    let freivalds_ext5_ms = tfr.elapsed().as_secs_f64() * 1e3;
+
+    // Miner transmits ONLY `ct.t_tok * d.n` active entries (`rows ct.t_tok..d.m` are zero!)
+    let active_len = ct.t_tok * d.n;
+    let y_active6: Vec<Vec<u32>> = outs9[..6].iter().map(|pl| pl[..active_len].to_vec()).collect();
+
+    let tdec = Instant::now();
+    let shares_fp61 = ct.distributed_decrypt_active_rows_3pc(ctx, hints, &y_active6, d.n, dec_mask_seed);
+    let dist_decrypt_3pc_ms = tdec.elapsed().as_secs_f64() * 1e3;
+
+    let st = ProjStats {
+        label: w.name.clone(), dims: (d.m, d.k, d.n), precommitted_target: target_pre,
+        nonces_tried, honest_winners, cheater_winners, subtiles_per_nonce,
+        upload_bytes: if charge_upload { ct.wan_upload_bytes() } else { 0 },
+        download_6p_bytes: ct.wan_download_6p_bytes(d.n),
+        proof_cbor_bytes: cbor_bytes.len(), proof_flat_bytes: flat_bytes.len(),
+        enc_3pc_ms: if charge_upload { enc_ms } else { 0.0 },
+        expand_ms: if charge_upload { expand_ms } else { 0.0 },
+        commit_ms, bare6_ms,
+        noise9_ms: sum_n * scale_wall, mine9_ms: sum_m * scale_wall, denoise9_ms: sum_d * scale_wall,
+        solve9_wall_ms, cheater9_wall_ms: cheater9_wall_ms * (nonces_tried as f64),
+        c_eff_ratio: solve9_wall_ms / (cheater9_wall_ms * (nonces_tried as f64)).max(1e-9),
+        prove_tile_ms, verify_tile_ms, crt9_ms, freivalds_ext5_ms, dist_decrypt_3pc_ms,
+        cbor_enc_us: 0.0, cbor_dec_us: 0.0, flat_enc_us: 0.0, flat_dec_us: 0.0,
+    };
+    (shares_fp61, st)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_layer0_swiglu_v2_compact_quad(
+    h_in: &[f32],
+    m_tok: usize,
+    pub_rms_prescale: f64,
+    post_ln_w: &[f32],
+    w_gate: &QuantWeight,
+    w_up: &QuantWeight,
+    w_down: &QuantWeight,
+    ctx: &SubringPt6Ctx,
+    sk_1024: &[CompactMlweKeyShare; 3],
+    sk_3584: &[CompactMlweKeyShare; 3],
+    hints_gate: &[CompactWeightHint; 3],
+    hints_up: &[CompactWeightHint; 3],
+    hints_down: &[CompactWeightHint; 3],
+    crt9: &Exact9PlaneCrt,
+) -> Swiglu3PcReport {
+    let rsqrt_tab = SplineTable4096::rsqrt_range(0.04, 16.0);
+    let qsilu_tab = SplineTable256Quad::silu();
+    let gamma: Vec<f64> = post_ln_w.iter().map(|&w| 1.0 + (w as f64)).collect();
+    let eps_scaled = pub_rms_prescale * pub_rms_prescale * (QWEN35_RMS_EPS as f64);
+
+    let tr0 = Instant::now();
+    let mut rms_spdz = SpdzLayerContext::new([0x21u8; 16]);
+    let mut x_q40_all = Vec::with_capacity(m_tok * QWEN35_D_MODEL);
+    let mut rms_kb = 0usize;
+    for i in 0..m_tok {
+        let row_f64: Vec<f64> = h_in[i * QWEN35_D_MODEL..(i + 1) * QWEN35_D_MODEL].iter().map(|&v| (v as f64) * pub_rms_prescale).collect();
+        let x_q20 = share_f64_vec_q20(&row_f64, &[0x30 + (i as u8); 16]);
+        let (rms_row, kb) = eval_rmsnorm_3pc(&x_q20, &gamma, eps_scaled, &rsqrt_tab, &mut rms_spdz).expect("rmsnorm 3pc");
+        rms_kb += 2 * kb;
+        x_q40_all.extend_from_slice(&rms_row);
+    }
+    rms_spdz.verify_layer_batch(b"qwen35-v2-rmsnorm-chal").expect("rmsnorm SPDZ valid");
+    let rmsnorm_3pc_ms = tr0.elapsed().as_secs_f64() * 1e3;
+
+    let trs0 = Instant::now();
+    let m_x_sh = rescale_fp61_to_int_shares_3pc(&x_q40_all, 40 - ACT_SCALE_BITS, &[0x41u8; 16], b"swiglu-v2/x1-q10");
+    let mut rescale_3pc_ms = trs0.elapsed().as_secs_f64() * 1e3;
+
+    let te1 = Instant::now();
+    let ct_x1 = CompactMlweActCt::encrypt_3custodian_shares(
+        sk_1024, &m_x_sh, m_tok, QWEN35_D_MODEL, [0x55u8; 32], &[[0x65u8; 32], [0x66u8; 32], [0x67u8; 32]],
+    );
+    let enc_x1_ms = te1.elapsed().as_secs_f64() * 1e3;
+    let dummy_pt6 = SeededPt6ActCt { b_tok: ct_x1.t_tok, k: ct_x1.k, seed_a: ct_x1.seed_a, b_body: ct_x1.b_body.clone() };
+    let ct_unif = check_ct_uniformity(&dummy_pt6);
+
+    let (gate_sh, st_gate) = mine_and_dist_decrypt_compact_mlwe_3pc(ctx, hints_gate, crt9, &ct_x1, enc_x1_ms, w_gate, true, 101, &[0x74u8; 32]);
+    let (up_sh, st_up) = mine_and_dist_decrypt_compact_mlwe_3pc(ctx, hints_up, crt9, &ct_x1, 0.0, w_up, false, 102, &[0x75u8; 32]);
+
+    let trs1 = Instant::now();
+    let gate_u22 = gate_fp61_to_quad_u22_3pc(&gate_sh, m_tok, QWEN35_D_FF, &w_gate.col_scales, &[0x81u8; 16]);
+    rescale_3pc_ms += trs1.elapsed().as_secs_f64() * 1e3;
+
+    let tsi = Instant::now();
+    let mut silu_spdz = SpdzLayerContext::new([0x87u8; 16]);
+    let (silu_q46, _views, silu_one_kb) = eval_quad_spline_layer_3pc(&qsilu_tab, &gate_u22, &mut silu_spdz, &FaultInjection::default()).expect("quad silu 3pc");
+    silu_spdz.verify_layer_batch(b"qwen35-v2-quad-silu-chal").expect("quad silu SPDZ valid");
+    let silu_3pc_ms = tsi.elapsed().as_secs_f64() * 1e3;
+    let silu_dpf_bytes = 2 * gate_u22.len() * silu_one_kb;
+
+    let thad = Instant::now();
+    let silu_q20_i64 = rescale_fp61_to_int_shares_3pc(&silu_q46, 26, &[0x88u8; 16], b"swiglu-v2/silu-q20");
+    let up_scale_q28: Vec<u64> = (0..QWEN35_D_FF).map(|j| ((w_up.col_scales[j] / ACT_SCALE_F64) * ((1u64 << 28) as f64)).round() as u64).collect();
+    let act_q48: Vec<[u64; 3]> = (0..m_tok * QWEN35_D_FF)
+        .map(|idx| {
+            let sc28 = up_scale_q28[idx % QWEN35_D_FF];
+            mul_fp61_3pc_ts256(silu_q20_i64[idx].map(fp61_from_i64), up_sh[idx].map(|v| fp61_mul(v, sc28)), &[0x89u8; 16], b"swiglu-v2/hadamard", idx as u64)
+        })
+        .collect();
+    let hadamard_3pc_ms = thad.elapsed().as_secs_f64() * 1e3;
+
+    let trs2 = Instant::now();
+    let m_act_sh = rescale_fp61_to_int_shares_3pc(&act_q48, 48 - ACT_SCALE_BITS, &[0x8Au8; 16], b"swiglu-v2/act-q10");
+    rescale_3pc_ms += trs2.elapsed().as_secs_f64() * 1e3;
+
+    let te2 = Instant::now();
+    let ct_act = CompactMlweActCt::encrypt_3custodian_shares(
+        sk_3584, &m_act_sh, m_tok, QWEN35_D_FF, [0x95u8; 32], &[[0xA5u8; 32], [0xA6u8; 32], [0xA7u8; 32]],
+    );
+    let enc_act_ms = te2.elapsed().as_secs_f64() * 1e3;
+    let (down_sh, st_down) = mine_and_dist_decrypt_compact_mlwe_3pc(ctx, hints_down, crt9, &ct_act, enc_act_ms, w_down, true, 103, &[0x76u8; 32]);
+
+    let mut y_dark = vec![0.0f32; m_tok * QWEN35_D_MODEL];
+    for i in 0..m_tok {
+        for j in 0..QWEN35_D_MODEL {
+            let sh = down_sh[i * QWEN35_D_MODEL + j];
+            let sum = fp61_add(fp61_add(sh[0], sh[1]), sh[2]);
+            let signed = if sum <= P61 / 2 { sum as i64 } else { -((P61 - sum) as i64) };
+            y_dark[i * QWEN35_D_MODEL + j] = ((signed as f64) * (w_down.col_scales[j] / ACT_SCALE_F64)) as f32;
+        }
+    }
+
+    Swiglu3PcReport {
+        y_dark, rmsnorm_3pc_ms, rmsnorm_dpf_bytes: rms_kb, silu_3pc_ms, silu_dpf_bytes,
+        hadamard_3pc_ms, rescale_3pc_ms, projs: [st_gate, st_up, st_down], ct_unif, sample_ct: dummy_pt6,
+    }
+}
+
 fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
     let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
     for (&x, &y) in a.iter().zip(b) {
@@ -848,24 +1081,41 @@ fn main() -> Result<(), String> {
     let h_l0 = layers[0].forward_mixer(&emb, &segments);
     let y_ref = layers[0].forward_swiglu_clear(&h_l0);
 
-    // 3-Custodian Keygen (`s = s_0 + s_1 + s_2`) + Full 3PC SwiGLU + Dark-PoUW Execution
+    // 1. Baseline: Subring-RLWE (`rows_pad = 2432`) + 4096-Bucket Linear DPF `SiLU`
     let ctx = SubringPt6Ctx::new();
     let sk_sh = keygen_pt6_3custodian(&ctx, b"qwen35-3custodian-key");
     println!(
-        "\n--- Running 3-Custodian RMSNorm -> Threshold RLWE -> Dark-PoUW(gate,up) -> 3PC SiLU*up -> Dark-PoUW(down) (sk_l1=[{},{},{}], pub_prescale={pub_rms_prescale:.2}) ---",
+        "\n--- [V1 Baseline] Subring-RLWE (rows_pad=2432) + 4096-Bucket Linear DPF (sk_l1=[{},{},{}]) ---",
         sk_sh[0].l1_norm, sk_sh[1].l1_norm, sk_sh[2].l1_norm
     );
     let rep = run_layer0_swiglu_3custodian(&h_l0, m_tok, pub_rms_prescale, post_ln_w, &qw_gate, &qw_up, &qw_down, &ctx, &sk_sh, &crt9);
-
     let y_cos = cosine_sim(&y_ref, &rep.y_dark);
     let y_max_abs = y_ref.iter().zip(&rep.y_dark).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-    println!("\nLayer-0 SwiGLU Output Fidelity (m_tok={m_tok}, dim=1024): cosine={y_cos:.8}, max_abs_diff={y_max_abs:.5}");
-    assert!(y_cos > 0.999, "Layer-0 SwiGLU cosine {y_cos} <= 0.999");
-    assert!(rep.ct_unif.quantile_z_score.abs() < 4.0, "Ciphertext chi-square failed");
+    println!("  V1 Layer-0 SwiGLU Fidelity: cosine={y_cos:.8}, max_abs_diff={y_max_abs:.5}");
+    assert!(y_cos > 0.999 && rep.ct_unif.quantile_z_score.abs() < 4.0);
 
-    // Propagate `h_l0 + y_ref` vs `h_l0 + y_dark` through real Layers 1..24 + final_norm + 248,320 LM-Head
+    // 2. Optimized V2: Offline `U_p = S_p * W` Key-Weight Hints + `CompactMlwe` (`T` rows!) + 256-Bucket Quadratic DPF `SiLU`
+    println!("\n--- [V2 Optimized] Compact-MLWE (`U_p = S_p * W`, m_pad=128, T=40 dl) + 256-Bucket Quadratic DPF ---");
+    let th_pre = Instant::now();
+    let sk_cmlwe_1024 = CompactMlweKeyShare::keygen_3custodian(QWEN35_D_MODEL, b"qwen35-cmlwe-k1024");
+    let sk_cmlwe_3584 = CompactMlweKeyShare::keygen_3custodian(QWEN35_D_FF, b"qwen35-cmlwe-k3584");
+    let hints_gate = CompactWeightHint::precompute_3custodian(&sk_cmlwe_1024, &qw_gate.b_int8, QWEN35_D_MODEL, QWEN35_D_FF);
+    let hints_up = CompactWeightHint::precompute_3custodian(&sk_cmlwe_1024, &qw_up.b_int8, QWEN35_D_MODEL, QWEN35_D_FF);
+    let hints_down = CompactWeightHint::precompute_3custodian(&sk_cmlwe_3584, &qw_down.b_int8, QWEN35_D_FF, QWEN35_D_MODEL);
+    let offline_hint_ms = th_pre.elapsed().as_secs_f64() * 1e3;
+
+    let rep_v2 = run_layer0_swiglu_v2_compact_quad(
+        &h_l0, m_tok, pub_rms_prescale, post_ln_w, &qw_gate, &qw_up, &qw_down,
+        &ctx, &sk_cmlwe_1024, &sk_cmlwe_3584, &hints_gate, &hints_up, &hints_down, &crt9,
+    );
+    let y_v2_cos = cosine_sim(&y_ref, &rep_v2.y_dark);
+    let y_v2_max_abs = y_ref.iter().zip(&rep_v2.y_dark).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    println!("  V2 Layer-0 SwiGLU Fidelity: cosine={y_v2_cos:.8}, max_abs_diff={y_v2_max_abs:.5} (offline hints={offline_hint_ms:.1}ms)");
+    assert!(y_v2_cos > 0.999 && rep_v2.ct_unif.quantile_z_score.abs() < 4.0);
+
+    // Propagate `h_l0 + y_ref` vs `h_l0 + y_v2` through real Layers 1..24 + final_norm + 248,320 LM-Head
     let mut h_clear: Vec<f32> = h_l0.iter().zip(&y_ref).map(|(a, b)| a + b).collect();
-    let mut h_hybrid: Vec<f32> = h_l0.iter().zip(&rep.y_dark).map(|(a, b)| a + b).collect();
+    let mut h_hybrid: Vec<f32> = h_l0.iter().zip(&rep_v2.y_dark).map(|(a, b)| a + b).collect();
     for l in &layers[1..] {
         h_clear = l.forward_full(&h_clear, &segments);
         h_hybrid = l.forward_full(&h_hybrid, &segments);
@@ -886,14 +1136,13 @@ fn main() -> Result<(), String> {
         assert_eq!(tc[0].0, td[0].0, "Top-1 next-token mismatch on {name}");
         assert!(l_cos > 0.999, "Logit cosine {l_cos} <= 0.999");
         let tok_s = tok.token_text(td[0].0 as u32);
-        println!("Prompt [{name}] top-1: {:?} (id={}, clear_logit={:.3}, dark_logit={:.3}, 248k_logit_cos={l_cos:.7})", tok_s, td[0].0, tc[0].1, td[0].1);
+        println!("Prompt [{name}] V2 top-1: {:?} (id={}, clear_logit={:.3}, dark_v2_logit={:.3}, 248k_logit_cos={l_cos:.7})", tok_s, td[0].0, tc[0].1, td[0].1);
         prompt_json.push(format!(
             "    {{\"name\": {name:?}, \"prompt\": {prompt:?}, \"tokens\": {}, \"top1_id\": {}, \"top1_token\": {tok_s:?}, \"clear_logit\": {:.4}, \"dark_logit\": {:.4}, \"logit_cosine_248k\": {l_cos:.8}}}",
             segments[p].1, td[0].0, tc[0].1, td[0].1
         ));
     }
 
-    // Wire framing shootout on `SeededPt6ActCt` + `WinningTileProof`
     let t0 = Instant::now();
     let ct_cbor = flat_wire::ct_to_cbor_uint_array(&rep.sample_ct);
     let ct_cbor_enc_us = t0.elapsed().as_secs_f64() * 1e6;
@@ -908,6 +1157,7 @@ fn main() -> Result<(), String> {
     let ct_flat_dec_us = t3.elapsed().as_secs_f64() * 1e6;
 
     write_results_json(load_s, m_tok, y_cos, y_max_abs, &sk_sh, &rep, &prompt_json, (ct_cbor.len(), ct_cbor_enc_us, ct_cbor_dec_us), (ct_flat.len(), ct_flat_enc_us, ct_flat_dec_us))?;
+    write_v2_comparison_json(m_tok, offline_hint_ms, (y_cos, y_max_abs), (y_v2_cos, y_v2_max_abs), &rep, &rep_v2, &prompt_json)?;
     Ok(())
 }
 
@@ -991,5 +1241,71 @@ fn write_results_json(
     }
     std::fs::write(&out_path, json).map_err(|e| format!("write {}: {e}", out_path.display()))?;
     println!("\nWrote machine-verified JSON results to {}", out_path.display());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_v2_comparison_json(
+    m_tok: usize,
+    offline_hint_ms: f64,
+    v1_acc: (f64, f32),
+    v2_acc: (f64, f32),
+    v1: &Swiglu3PcReport,
+    v2: &Swiglu3PcReport,
+    prompt_json: &[String],
+) -> Result<(), String> {
+    let tot_ms = |r: &Swiglu3PcReport| -> f64 {
+        let p_ms: f64 = r.projs.iter().map(|p| {
+            p.enc_3pc_ms + p.expand_ms + p.commit_ms + p.solve9_wall_ms + p.prove_tile_ms
+                + p.verify_tile_ms + p.crt9_ms + p.freivalds_ext5_ms + p.dist_decrypt_3pc_ms
+        }).sum();
+        p_ms + r.rmsnorm_3pc_ms + r.silu_3pc_ms + r.hadamard_3pc_ms + r.rescale_3pc_ms
+    };
+    let sum_p = |r: &Swiglu3PcReport, f: fn(&ProjStats) -> f64| -> f64 { r.projs.iter().map(f).sum() };
+    let sum_u = |r: &Swiglu3PcReport, f: fn(&ProjStats) -> usize| -> usize { r.projs.iter().map(f).sum() };
+
+    let (e2e_v1, e2e_v2) = (tot_ms(v1), tot_ms(v2));
+    let (solve_v1, solve_v2) = (sum_p(v1, |p| p.solve9_wall_ms), sum_p(v2, |p| p.solve9_wall_ms));
+    let (ddec_v1, ddec_v2) = (sum_p(v1, |p| p.dist_decrypt_3pc_ms), sum_p(v2, |p| p.dist_decrypt_3pc_ms));
+    let (ver_v1, ver_v2) = (sum_p(v1, |p| p.verify_tile_ms), sum_p(v2, |p| p.verify_tile_ms));
+    let (frv_v1, frv_v2) = (sum_p(v1, |p| p.freivalds_ext5_ms), sum_p(v2, |p| p.freivalds_ext5_ms));
+    let (crt_v1, crt_v2) = (sum_p(v1, |p| p.crt9_ms), sum_p(v2, |p| p.crt9_ms));
+    let (dl_v1, dl_v2) = (sum_u(v1, |p| p.download_6p_bytes), sum_u(v2, |p| p.download_6p_bytes));
+    let (up_v1, up_v2) = (sum_u(v1, |p| p.upload_bytes), sum_u(v2, |p| p.upload_bytes));
+
+    println!("\n=== V1 Baseline vs V2 (Compact-MLWE `U_p=S_p*W` + 256-Bucket Quadratic DPF + Associative Sumcheck) ===");
+    println!("  Total E2E Wall-Clock      : {:>9.2} ms -> {:>8.2} ms ({:.2}x speedup!)", e2e_v1, e2e_v2, e2e_v1 / e2e_v2);
+    println!("  3PC SiLU Spline (143,360) : {:>9.2} ms -> {:>8.2} ms ({:.2}x speedup!)", v1.silu_3pc_ms, v2.silu_3pc_ms, v1.silu_3pc_ms / v2.silu_3pc_ms);
+    println!("  SiLU DPF Key Material     : {:>9.2} MiB -> {:>8.2} MiB ({:.2}x smaller vs 62.34 MiB v0!)", v1.silu_dpf_bytes as f64 / 1048576.0, v2.silu_dpf_bytes as f64 / 1048576.0, (v1.silu_dpf_bytes as f64) / (v2.silu_dpf_bytes as f64));
+    println!("  Miner 9p PoUW Solve       : {:>9.2} ms -> {:>8.2} ms ({:.2}x speedup!)", solve_v1, solve_v2, solve_v1 / solve_v2);
+    println!("  3PC Distributed Decrypt   : {:>9.2} ms -> {:>8.2} ms ({:.2}x speedup!)", ddec_v1, ddec_v2, ddec_v1 / ddec_v2);
+    println!("  Miner 6-Plane WAN Download: {:>9.3} MiB -> {:>8.3} MiB ({:.2}x drop!)", dl_v1 as f64 / 1048576.0, dl_v2 as f64 / 1048576.0, (dl_v1 as f64) / (dl_v2 as f64));
+    println!("  WinningTile Verify (3x)   : {:>9.3} ms -> {:>8.3} ms (associative O(r) sumcheck)", ver_v1, ver_v2);
+
+    let fmt_projs = |r: &Swiglu3PcReport| -> String {
+        r.projs.iter().map(|p| format!(
+            "      {{\"label\": {:?}, \"dims\": [{}, {}, {}], \"upload_bytes\": {}, \"download_6p_bytes\": {}, \"proof_flat_bytes\": {}, \"enc_3pc_ms\": {:.3}, \"solve9_wall_ms\": {:.3}, \"cheater9_wall_ms\": {:.3}, \"c_eff_ratio\": {:.5}, \"verify_tile_ms\": {:.4}, \"crt9_ms\": {:.3}, \"freivalds_ext5_ms\": {:.3}, \"dist_decrypt_3pc_ms\": {:.3}}}",
+            p.label, p.dims.0, p.dims.1, p.dims.2, p.upload_bytes, p.download_6p_bytes, p.proof_flat_bytes,
+            p.enc_3pc_ms, p.solve9_wall_ms, p.cheater9_wall_ms, p.c_eff_ratio, p.verify_tile_ms,
+            p.crt9_ms, p.freivalds_ext5_ms, p.dist_decrypt_3pc_ms
+        )).collect::<Vec<_>>().join(",\n")
+    };
+
+    let json = format!(
+"{{\n  \"workload\": \"Qwen/Qwen3.5-0.8B-Base Layer-0 SwiGLU MLP: V1 (Subring-RLWE + 4096-Linear-DPF) vs V2 (Compact-MLWE U_p=S_p*W + 256-Quadratic-DPF + Associative O(r) Tile Verify)\",\n  \"prompt_tokens_total\": {m_tok},\n  \"tile_r\": {TILE_R},\n  \"d_lwe\": {},\n  \"offline_key_weight_hint_precompute_ms\": {offline_hint_ms:.3},\n  \"speedups_and_reductions\": {{\n    \"vs_pre_opt_17744ms_e2e_speedup\": {:.4},\n    \"same_run_v1_to_v2_e2e_speedup\": {:.4},\n    \"vs_pre_opt_9552ms_silu_speedup\": {:.4},\n    \"same_run_linear4096_to_quad256_silu_speedup\": {:.4},\n    \"miner_download_reduction_factor\": {:.4},\n    \"distributed_decrypt_speedup\": {:.4},\n    \"miner_solve_speedup\": {:.4},\n    \"crt9_speedup\": {:.4},\n    \"freivalds_ext5_speedup\": {:.4}\n  }},\n  \"v1_baseline\": {{\n    \"rows_pad\": {},\n    \"swiglu_cosine_vs_bf16_f32\": {:.8},\n    \"swiglu_max_abs_diff\": {:.6},\n    \"e2e_total_ms\": {e2e_v1:.3},\n    \"rmsnorm_3pc_ms\": {:.3},\n    \"silu_linear4096_3pc_ms\": {:.3},\n    \"hadamard_3pc_ms\": {:.3},\n    \"rescale_3pc_ms\": {:.3},\n    \"miner_solve9_wall_ms\": {solve_v1:.3},\n    \"crt9_ms\": {crt_v1:.3},\n    \"freivalds_ext5_ms\": {frv_v1:.3},\n    \"verify_winning_tile_3x_ms\": {ver_v1:.4},\n    \"distributed_decrypt_3pc_ms\": {ddec_v1:.3},\n    \"upload_bytes\": {up_v1},\n    \"miner_6plane_download_bytes\": {dl_v1},\n    \"silu_dpf_key_bytes\": {},\n    \"projections\": [\n{}\n    ]\n  }},\n  \"v2_compact_mlwe_quad256\": {{\n    \"m_pad\": {},\n    \"active_download_rows\": {m_tok},\n    \"swiglu_cosine_vs_bf16_f32\": {:.8},\n    \"swiglu_max_abs_diff\": {:.6},\n    \"e2e_total_ms\": {e2e_v2:.3},\n    \"rmsnorm_3pc_ms\": {:.3},\n    \"silu_quad256_3pc_ms\": {:.3},\n    \"hadamard_3pc_ms\": {:.3},\n    \"rescale_3pc_ms\": {:.3},\n    \"encrypt_3pc_ms\": {:.3},\n    \"miner_solve9_wall_ms\": {solve_v2:.3},\n    \"crt9_ms\": {crt_v2:.3},\n    \"freivalds_ext5_ms\": {frv_v2:.3},\n    \"verify_winning_tile_3x_ms\": {ver_v2:.4},\n    \"distributed_decrypt_3pc_ms\": {ddec_v2:.3},\n    \"upload_bytes\": {up_v2},\n    \"miner_6plane_download_bytes\": {dl_v2},\n    \"silu_dpf_key_bytes\": {},\n    \"projections\": [\n{}\n    ]\n  }},\n  \"prompts\": [\n{}\n  ]\n}}\n",
+        dark_pouw::compact_mlwe::D_LWE,
+        17744.234 / e2e_v2, e2e_v1 / e2e_v2,
+        9552.270 / v2.silu_3pc_ms, v1.silu_3pc_ms / v2.silu_3pc_ms,
+        (dl_v1 as f64) / (dl_v2 as f64), ddec_v1 / ddec_v2, solve_v1 / solve_v2, crt_v1 / crt_v2, frv_v1 / frv_v2,
+        v1.projs[0].dims.0, v1_acc.0, v1_acc.1, v1.rmsnorm_3pc_ms, v1.silu_3pc_ms, v1.hadamard_3pc_ms, v1.rescale_3pc_ms,
+        v1.silu_dpf_bytes, fmt_projs(v1),
+        v2.projs[0].dims.0, v2_acc.0, v2_acc.1, v2.rmsnorm_3pc_ms, v2.silu_3pc_ms, v2.hadamard_3pc_ms, v2.rescale_3pc_ms,
+        sum_p(v2, |p| p.enc_3pc_ms), v2.silu_dpf_bytes, fmt_projs(v2),
+        prompt_json.join(",\n")
+    );
+
+    let out_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/qwen35_dark_pouw_e2e_v2.json");
+    std::fs::write(&out_path, json).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    println!("Wrote V2 comparison JSON results to {}", out_path.display());
     Ok(())
 }

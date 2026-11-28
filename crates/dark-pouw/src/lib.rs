@@ -11,6 +11,7 @@
 
 pub mod cbor;
 pub mod cheater;
+pub mod compact_mlwe;
 pub mod crt;
 pub mod field;
 pub mod gemm;

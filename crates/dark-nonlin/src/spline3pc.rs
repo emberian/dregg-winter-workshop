@@ -61,17 +61,40 @@ impl SpdzLayerContext {
         AuthShare3 { val: [r0, r1, r2], mac: [m0, m1, m2] }
     }
 
-    /// Execute ONE batched `B61Ext5` SPDZ linear MAC check across all recorded layer broadcasts.
+    /// Execute ONE parallelized batched `B61Ext5` SPDZ linear MAC check across all recorded layer broadcasts.
     pub fn verify_layer_batch(&self, challenge_seed: &[u8]) -> Result<(), SplineError> {
         let ch_slice = &challenge_seed[..challenge_seed.len().min(64)];
-        let mut opened_sum = B61Ext5::ZERO;
-        let mut mac_acc = [B61Ext5::ZERO; 3];
-        for (idx, z) in self.zero_checks.iter().enumerate() {
-            let chi = B61Ext5(ts256_fp61_vec::<5>(ch_slice, b"dark-nonlin/spdz-chal", idx as u64 + 1));
-            let z_open = fp61_add(fp61_add(z.val[0], z.val[1]), z.val[2]);
-            opened_sum = opened_sum.add(chi.scale_base(z_open));
-            for (acc, &zm) in mac_acc.iter_mut().zip(z.mac.iter()) { *acc = acc.add(chi.mul(zm)); }
-        }
+        let n = self.zero_checks.len();
+        let workers = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).min(24);
+        let eval_slice = |base: usize, zs: &[AuthShare3]| -> (B61Ext5, [B61Ext5; 3]) {
+            let mut os = B61Ext5::ZERO;
+            let mut ma = [B61Ext5::ZERO; 3];
+            for (b3, trio) in zs.chunks(3).enumerate() {
+                let raw15 = ts256_fp61_vec::<15>(ch_slice, b"dark-nonlin/spdz-chal3", (base / 3 + b3) as u64 + 1);
+                for (sub, z) in trio.iter().enumerate() {
+                    let chi = B61Ext5(raw15[5 * sub..5 * (sub + 1)].try_into().unwrap());
+                    let z_open = fp61_add(fp61_add(z.val[0], z.val[1]), z.val[2]);
+                    os = os.add(chi.scale_base(z_open));
+                    for (acc, &zm) in ma.iter_mut().zip(z.mac.iter()) { *acc = acc.add(chi.mul(zm)); }
+                }
+            }
+            (os, ma)
+        };
+        let (opened_sum, mac_acc) = if n >= 96 && workers > 1 {
+            let chunk = (n.div_ceil(workers * 3)) * 3;
+            std::thread::scope(|s| {
+                let hs: Vec<_> = self.zero_checks.chunks(chunk).enumerate().map(|(ci, ch)| s.spawn(move || eval_slice(ci * chunk, ch))).collect();
+                let (mut os, mut ma) = (B61Ext5::ZERO, [B61Ext5::ZERO; 3]);
+                for h in hs {
+                    let (o, m) = h.join().unwrap();
+                    os = os.add(o);
+                    for k in 0..3 { ma[k] = ma[k].add(m[k]); }
+                }
+                (os, ma)
+            })
+        } else {
+            eval_slice(0, &self.zero_checks)
+        };
         let mut residual = B61Ext5::ZERO;
         for (&acc, &ash) in mac_acc.iter().zip(self.alpha_shares.iter()) {
             residual = residual.add(acc.sub(ash.mul(opened_sum)));
@@ -211,5 +234,158 @@ fn eval_linear_term(
     y[c] = 0;
     y[a] = fp61_sub(fp61_add(a0_a, fp61_mul(a1_a, hat_low)), prod_a);
     y[b] = fp61_sub(fp61_add(a0_b, fp61_mul(a1_b, hat_low)), prod_b);
+    y
+}
+
+use crate::tables::{
+    SplineTable256Quad, K_QUAD_BUCKETS, QUAD_BUCKET_BITS, QUAD_FRAC_BITS, QUAD_RING_BITS, QUAD_RING_MASK,
+};
+
+/// 3-Custodian 256-Bucket Degree-2 Quadratic Taylor `DPF` Spline (`c0 + c1*dx + c2*dx^2` over `Fp61`, `Q46`):
+/// `16x` fewer `EvalFull` leaves & dot-product iterations than 4096-bucket linear, `164 B` DPF keys!
+pub fn eval_quad_spline_layer_3pc(
+    table: &SplineTable256Quad,
+    x_shares: &[[u32; 3]],
+    ctx: &mut SpdzLayerContext,
+    faults: &FaultInjection,
+) -> SplineLayerResult {
+    let n = x_shares.len();
+    let (alpha_full, alpha_sh, prg_seed) = (ctx.alpha(), ctx.alpha_shares, ctx.prg_seed);
+    let workers = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).min(24);
+
+    let eval_chunk = |base_gate: usize, chunk_xs: &[[u32; 3]]| -> GateChunkResult {
+        let mut vec_a = [0u64; K_QUAD_BUCKETS];
+        let mut vec_b = [0u64; K_QUAD_BUCKETS];
+        let mut out = Vec::with_capacity(chunk_xs.len());
+        let two_pow_ring = 1u64 << QUAD_RING_BITS;
+        let frac_mask = (1u32 << QUAD_FRAC_BITS) - 1;
+
+        for (off, xs) in chunk_xs.iter().enumerate() {
+            let gate = base_gate + off;
+            let g64 = gate as u64;
+            let (c, a, b) = (gate % 3, (gate + 1) % 3, (gate + 2) % 3);
+
+            let dm = ts256_domain_words::<2>(&prg_seed, b"dark-nonlin/qspline/dealer-mask", g64);
+            let (r_a, r_b, r_c) = (dm[0] as u32 & QUAD_RING_MASK, (dm[0] >> 32) as u32 & QUAD_RING_MASK, dm[1] as u32 & QUAD_RING_MASK);
+            let r_full = r_a.wrapping_add(r_b).wrapping_add(r_c) & QUAD_RING_MASK;
+            let alpha_idx = (K_QUAD_BUCKETS - ((r_full >> QUAD_FRAC_BITS) as usize)) & (K_QUAD_BUCKETS - 1);
+            let r_low = (r_full & frac_mask) as u64;
+            let r_low_sq = (r_low * r_low) % P61;
+
+            let dpf_bytes = ts256_domain_bytes::<32>(&prg_seed, b"dark-nonlin/qspline/dpf-seeds", g64);
+            let seed0: [u8; 16] = dpf_bytes[0..16].try_into().unwrap();
+            let seed1: [u8; 16] = dpf_bytes[16..32].try_into().unwrap();
+            let (mut k_a, k_b): (DpfKey, DpfKey) = dpf_gen(QUAD_BUCKET_BITS, alpha_idx, 1, P61, seed0, seed1);
+            let kb = 20 + 16 * k_a.s_cw.len() + 64;
+            if let Some((fg, delta)) = faults.corrupt_dpf_leaf_delta {
+                if fg == gate { k_a.leaf_cw[0] = fp61_add(k_a.leaf_cw[0], delta % P61); }
+            }
+
+            let u_c = (xs[c] + r_c) & QUAD_RING_MASK;
+            let u_a_honest = (xs[a] + r_a) & QUAD_RING_MASK;
+            let u_b_honest = (xs[b] + r_b) & QUAD_RING_MASK;
+            let u_a_wire = match faults.corrupt_eval_a_u_delta {
+                Some((fg, d)) if fg == gate => u_a_honest.wrapping_add(d) & QUAD_RING_MASK,
+                _ => u_a_honest,
+            };
+            let hat_x = u_a_wire.wrapping_add(u_b_honest).wrapping_add(u_c) & QUAD_RING_MASK;
+
+            let blinds = ts256_fp61_vec::<2>(&prg_seed, b"dark-nonlin/qspline/blind-pads", g64);
+            let (s_a_clear, s_b_clear) = (blinds[0], blinds[1]);
+            let view = DealerTranscriptView {
+                blinded_pub_a: fp61_add(u_a_wire as u64, s_a_clear),
+                blinded_pub_b: fp61_add(u_b_honest as u64, s_b_clear),
+            };
+
+            let wires = [(c, xs[c], r_c, u_c, 0u64), (a, xs[a], r_a, u_a_wire, s_a_clear), (b, xs[b], r_b, u_b_honest, s_b_clear)];
+            let z_arr = std::array::from_fn(|wi| {
+                let (p_idx, x_p, r_p, u_w, s_bl) = wires[wi];
+                let carry_k = ((x_p + r_p) >> QUAD_RING_BITS) as u64;
+                let lhs_v = fp61_sub(fp61_add(fp61_add(x_p as u64, r_p as u64), s_bl), carry_k * two_pow_ring);
+                let auth_lhs = SpdzLayerContext::auth_det_scalar(&prg_seed, alpha_full, (1u64 << 56) + g64 * 4 + wi as u64, lhs_v);
+                let zero_sh = AuthShare3 { val: [0; 3], mac: [B61Ext5::ZERO; 3] };
+                let mut z = auth_lhs.sub(zero_sh.add_public(fp61_add(u_w as u64, s_bl), &alpha_sh));
+                if p_idx == a && faults.corrupt_eval_a_hide_clear && u_w != u_a_honest {
+                    z.val[a] = fp61_add(z.val[a], fp61_sub(u_w as u64, u_a_honest as u64));
+                }
+                z
+            });
+
+            dpf_eval_full_into(&k_a, &mut vec_a);
+            dpf_eval_full_into(&k_b, &mut vec_b);
+            let unit_sum = fp61_add(vec_a.iter().fold(0, |s, &v| fp61_add(s, v)), vec_b.iter().fold(0, |s, &v| fp61_add(s, v)));
+            if unit_sum != 1 { return Err(SplineError::MalformedDpfUnitSum { gate, got_sum: unit_sum }); }
+
+            let (hat_top, hat_low) = ((hat_x >> QUAD_FRAC_BITS) as usize, (hat_x & frac_mask) as u64);
+            let (mut c0_a, mut c1_a, mut c2_a, mut c0_b, mut c1_b, mut c2_b) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+            for i in 0..K_QUAD_BUCKETS {
+                let idx = (i + hat_top) & (K_QUAD_BUCKETS - 1);
+                c0_a = fp61_add(c0_a, fp61_mul(vec_a[i], table.c0[idx]));
+                c1_a = fp61_add(c1_a, fp61_mul(vec_a[i], table.c1[idx]));
+                c2_a = fp61_add(c2_a, fp61_mul(vec_a[i], table.c2[idx]));
+                c0_b = fp61_add(c0_b, fp61_mul(vec_b[i], table.c0[idx]));
+                c1_b = fp61_add(c1_b, fp61_mul(vec_b[i], table.c1[idx]));
+                c2_b = fp61_add(c2_b, fp61_mul(vec_b[i], table.c2[idx]));
+            }
+            let r_sh = ts256_fp61_vec::<2>(&prg_seed, b"dark-nonlin/qspline/rlow-shares", g64);
+            let bv = ts256_fp61_vec::<10>(&prg_seed, b"dark-nonlin/qspline/beaver-quad", g64);
+            let y = eval_quad_term(c, a, b, c0_a, c0_b, c1_a, c1_b, c2_a, c2_b, hat_low, r_low, r_low_sq, &r_sh, &bv);
+            out.push((y, view, z_arr, kb));
+        }
+        Ok(out)
+    };
+
+    let results: Vec<_> = if n >= 16 && workers > 1 {
+        let chunk = n.div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = x_shares.chunks(chunk).enumerate().map(|(ci, ch)| s.spawn(move || eval_chunk(ci * chunk, ch))).collect();
+            let mut all = Vec::with_capacity(n);
+            for h in handles { all.extend(h.join().unwrap()?); }
+            Ok(all)
+        })?
+    } else {
+        eval_chunk(0, x_shares)?
+    };
+
+    let (mut outputs, mut views, mut kb_out) = (Vec::with_capacity(n), Vec::with_capacity(n), 0);
+    for (y, v, zs, kb) in results { outputs.push(y); views.push(v); ctx.zero_checks.extend_from_slice(&zs); kb_out = kb; }
+    Ok((outputs, views, kb_out))
+}
+
+#[inline]
+fn beaver_mul_2pc(x_a: u64, x_b: u64, y_a: u64, y_b: u64, bv5: &[u64]) -> (u64, u64) {
+    let (ba_a, ba_b, bb_a, bb_b, bc_a) = (bv5[0], bv5[1], bv5[2], bv5[3], bv5[4]);
+    let bc_b = fp61_sub(fp61_mul(fp61_add(ba_a, ba_b), fp61_add(bb_a, bb_b)), bc_a);
+    let e = fp61_add(fp61_sub(x_a, ba_a), fp61_sub(x_b, ba_b));
+    let f = fp61_add(fp61_sub(y_a, bb_a), fp61_sub(y_b, bb_b));
+    let p_a = fp61_add(bc_a, fp61_add(fp61_mul(e, bb_a), fp61_mul(f, ba_a)));
+    let p_b = fp61_add(bc_b, fp61_add(fp61_mul(e, bb_b), fp61_add(fp61_mul(f, ba_b), fp61_mul(e, f))));
+    (p_a, p_b)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_quad_term(
+    c: usize, a: usize, b: usize,
+    c0_a: u64, c0_b: u64, c1_a: u64, c1_b: u64, c2_a: u64, c2_b: u64,
+    hat_low: u64, r_low: u64, r_low_sq: u64, r_sh: &[u64; 2], bv: &[u64; 10],
+) -> [u64; 3] {
+    let (r1_a, r1_b) = (r_sh[0], fp61_sub(r_low, r_sh[0]));
+    let (r2_a, r2_b) = (r_sh[1], fp61_sub(r_low_sq, r_sh[1]));
+    let hl_sq = (hat_low * hat_low) % P61;
+    let two_hl = fp61_add(hat_low, hat_low);
+
+    // `(c0 + c1*hat_low + c2*hat_low^2) - (c1 + 2*c2*hat_low)*r_low + c2*(r_low^2)`
+    let base_a = fp61_add(c0_a, fp61_add(fp61_mul(c1_a, hat_low), fp61_mul(c2_a, hl_sq)));
+    let base_b = fp61_add(c0_b, fp61_add(fp61_mul(c1_b, hat_low), fp61_mul(c2_b, hl_sq)));
+    let slope_a = fp61_add(c1_a, fp61_mul(c2_a, two_hl));
+    let slope_b = fp61_add(c1_b, fp61_mul(c2_b, two_hl));
+
+    let (lin_a, lin_b) = beaver_mul_2pc(slope_a, slope_b, r1_a, r1_b, &bv[0..5]);
+    let (quad_a, quad_b) = beaver_mul_2pc(c2_a, c2_b, r2_a, r2_b, &bv[5..10]);
+    let mut y = [0u64; 3];
+    y[c] = 0;
+    y[a] = fp61_add(fp61_sub(base_a, lin_a), quad_a);
+    y[b] = fp61_add(fp61_sub(base_b, lin_b), quad_b);
     y
 }

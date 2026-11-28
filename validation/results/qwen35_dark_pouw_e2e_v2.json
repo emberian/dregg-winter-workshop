@@ -1,0 +1,71 @@
+{
+  "workload": "Qwen/Qwen3.5-0.8B-Base Layer-0 SwiGLU MLP: V1 (Subring-RLWE + 4096-Linear-DPF) vs V2 (Compact-MLWE U_p=S_p*W + 256-Quadratic-DPF + Associative O(r) Tile Verify)",
+  "prompt_tokens_total": 40,
+  "tile_r": 128,
+  "d_lwe": 768,
+  "offline_key_weight_hint_precompute_ms": 188.138,
+  "speedups_and_reductions": {
+    "vs_pre_opt_17744ms_e2e_speedup": 9.4801,
+    "same_run_v1_to_v2_e2e_speedup": 9.4021,
+    "vs_pre_opt_9552ms_silu_speedup": 12.1911,
+    "same_run_linear4096_to_quad256_silu_speedup": 12.0549,
+    "miner_download_reduction_factor": 60.8000,
+    "distributed_decrypt_speedup": 20.8153,
+    "miner_solve_speedup": 6.5951,
+    "crt9_speedup": 18.0897,
+    "freivalds_ext5_speedup": 13.9850
+  },
+  "v1_baseline": {
+    "rows_pad": 2432,
+    "swiglu_cosine_vs_bf16_f32": 0.99981992,
+    "swiglu_max_abs_diff": 0.004785,
+    "e2e_total_ms": 17598.258,
+    "rmsnorm_3pc_ms": 36.467,
+    "silu_linear4096_3pc_ms": 9445.580,
+    "hadamard_3pc_ms": 60.030,
+    "rescale_3pc_ms": 102.331,
+    "miner_solve9_wall_ms": 3964.791,
+    "crt9_ms": 1414.558,
+    "freivalds_ext5_ms": 235.516,
+    "verify_winning_tile_3x_ms": 1.5082,
+    "distributed_decrypt_3pc_ms": 1797.805,
+    "upload_bytes": 1105984,
+    "miner_6plane_download_bytes": 119537664,
+    "silu_dpf_key_bytes": 65372160,
+    "projections": [
+      {"label": "layers.0.mlp.gate_proj", "dims": [2432, 1024, 3584], "upload_bytes": 245792, "download_6p_bytes": 52297728, "proof_flat_bytes": 8084, "enc_3pc_ms": 52.575, "solve9_wall_ms": 1293.100, "cheater9_wall_ms": 1072.704, "c_eff_ratio": 1.20546, "verify_tile_ms": 0.5718, "crt9_ms": 640.954, "freivalds_ext5_ms": 85.002, "dist_decrypt_3pc_ms": 809.611},
+      {"label": "layers.0.mlp.up_proj", "dims": [2432, 1024, 3584], "upload_bytes": 0, "download_6p_bytes": 52297728, "proof_flat_bytes": 8084, "enc_3pc_ms": 0.000, "solve9_wall_ms": 1409.324, "cheater9_wall_ms": 1058.354, "c_eff_ratio": 1.33162, "verify_tile_ms": 0.4474, "crt9_ms": 594.770, "freivalds_ext5_ms": 83.083, "dist_decrypt_3pc_ms": 754.980},
+      {"label": "layers.0.mlp.down_proj", "dims": [2432, 3584, 1024], "upload_bytes": 860192, "download_6p_bytes": 14942208, "proof_flat_bytes": 8148, "enc_3pc_ms": 203.969, "solve9_wall_ms": 1262.367, "cheater9_wall_ms": 1107.719, "c_eff_ratio": 1.13961, "verify_tile_ms": 0.4890, "crt9_ms": 178.834, "freivalds_ext5_ms": 67.432, "dist_decrypt_3pc_ms": 233.214}
+    ]
+  },
+  "v2_compact_mlwe_quad256": {
+    "m_pad": 128,
+    "active_download_rows": 40,
+    "swiglu_cosine_vs_bf16_f32": 0.99981859,
+    "swiglu_max_abs_diff": 0.005338,
+    "e2e_total_ms": 1871.744,
+    "rmsnorm_3pc_ms": 37.517,
+    "silu_quad256_3pc_ms": 783.547,
+    "hadamard_3pc_ms": 59.686,
+    "rescale_3pc_ms": 104.220,
+    "encrypt_3pc_ms": 60.227,
+    "miner_solve9_wall_ms": 601.169,
+    "crt9_ms": 78.197,
+    "freivalds_ext5_ms": 16.841,
+    "verify_winning_tile_3x_ms": 1.4465,
+    "distributed_decrypt_3pc_ms": 86.369,
+    "upload_bytes": 1105984,
+    "miner_6plane_download_bytes": 1966080,
+    "silu_dpf_key_bytes": 47022080,
+    "projections": [
+      {"label": "layers.0.mlp.gate_proj", "dims": [128, 1024, 3584], "upload_bytes": 245792, "download_6p_bytes": 860160, "proof_flat_bytes": 8084, "enc_3pc_ms": 17.063, "solve9_wall_ms": 214.373, "cheater9_wall_ms": 77.526, "c_eff_ratio": 2.76517, "verify_tile_ms": 0.4805, "crt9_ms": 34.632, "freivalds_ext5_ms": 5.928, "dist_decrypt_3pc_ms": 36.246},
+      {"label": "layers.0.mlp.up_proj", "dims": [128, 1024, 3584], "upload_bytes": 0, "download_6p_bytes": 860160, "proof_flat_bytes": 8084, "enc_3pc_ms": 0.000, "solve9_wall_ms": 196.294, "cheater9_wall_ms": 76.634, "c_eff_ratio": 2.56145, "verify_tile_ms": 0.4986, "crt9_ms": 33.917, "freivalds_ext5_ms": 5.886, "dist_decrypt_3pc_ms": 38.456},
+      {"label": "layers.0.mlp.down_proj", "dims": [128, 3584, 1024], "upload_bytes": 860192, "download_6p_bytes": 245760, "proof_flat_bytes": 8084, "enc_3pc_ms": 43.164, "solve9_wall_ms": 190.502, "cheater9_wall_ms": 135.708, "c_eff_ratio": 1.40376, "verify_tile_ms": 0.4675, "crt9_ms": 9.648, "freivalds_ext5_ms": 5.027, "dist_decrypt_3pc_ms": 11.668}
+    ]
+  },
+  "prompts": [
+    {"name": "france_capital", "prompt": "The capital of France is", "tokens": 5, "top1_id": 11751, "top1_token": " Paris", "clear_logit": 16.2758, "dark_logit": 16.2697, "logit_cosine_248k": 0.99999634},
+    {"name": "pqc_lwe", "prompt": "In post-quantum cryptography, Learning With Errors relies on", "tokens": 12, "top1_id": 279, "top1_token": " the", "clear_logit": 18.1022, "dark_logit": 18.1147, "logit_cosine_248k": 0.99999278},
+    {"name": "clinical_audit", "prompt": "Clinical audit note: Patient troponin is elevated and ECG shows ST-segment elevation consistent with acute myocardial", "tokens": 23, "top1_id": 3996, "top1_token": " inf", "clear_logit": 21.5137, "dark_logit": 21.5058, "logit_cosine_248k": 0.99999728}
+  ]
+}

@@ -178,3 +178,36 @@ fn bug3_turboshake256_domain_separation_and_uncorrelated_beaver_triples() {
         assert_eq!(zs, fp61_mul(xs, ys));
     }
 }
+
+#[test]
+fn quad_256_silu_spline_beats_linear_4096_accuracy_and_key_size() {
+    use dark_nonlin::spline3pc::eval_quad_spline_layer_3pc;
+    use dark_nonlin::tables::{share_u22_3pc, SplineTable256Quad};
+
+    let qtab = SplineTable256Quad::silu();
+    let xs: Vec<f64> = (0..1024).map(|i| -7.9 + 15.8 * (i as f64) / 1023.0).collect();
+    let shares: Vec<[u32; 3]> = xs
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| share_u22_3pc(qtab.encode_ring_u22(x), b"quad_silu", i as u64))
+        .collect();
+    let mut ctx = SpdzLayerContext::new([0x9C; 16]);
+    let (outs, _views, kb) = eval_quad_spline_layer_3pc(&qtab, &shares, &mut ctx, &FaultInjection::default()).unwrap();
+    ctx.verify_layer_batch(b"quad_silu_chal").unwrap();
+    assert_eq!(kb, 164, "256-bucket DPF key must be 164 B (< 228 B)");
+
+    let mut max_err = 0.0f64;
+    for (i, &x) in xs.iter().enumerate() {
+        let y_fp = fp61_add(fp61_add(outs[i][0], outs[i][1]), outs[i][2]);
+        let y_got = SplineTable256Quad::decode_fp61_f64(y_fp);
+        let y_ref = x / (1.0 + (-x).exp());
+        max_err = max_err.max((y_got - y_ref).abs());
+    }
+    assert!(max_err < 1.5e-5, "256-bucket quadratic SiLU max error {max_err:.3e} >= 1.5e-5");
+
+    // Verify SPDZ MAC catches tampered evaluator broadcast in quadratic spline too!
+    let mut bad_ctx = SpdzLayerContext::new([0x9D; 16]);
+    let bad_u = FaultInjection { corrupt_eval_a_u_delta: Some((3, 1)), corrupt_eval_a_hide_clear: true, ..Default::default() };
+    let _ = eval_quad_spline_layer_3pc(&qtab, &shares[..16], &mut bad_ctx, &bad_u).unwrap();
+    assert!(matches!(bad_ctx.verify_layer_batch(b"quad_tamper"), Err(SplineError::SpdzMacCheckFailed { .. })));
+}
