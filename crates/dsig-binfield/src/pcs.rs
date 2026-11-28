@@ -222,34 +222,68 @@ fn additive_fft(coeffs: &[GF2_64], d: usize, subs: &Subspaces) -> Vec<GF2_64> {
     let m = coeffs.len().trailing_zeros() as usize;
     assert_eq!(coeffs.len(), 1 << m);
     assert!(d >= m);
-    let mut cur: Vec<GF2_64> = par::map_range(1usize << d, 1 << 14, |idx| {
-        coeffs[bit_reverse(idx >> (d - m), m)]
+    let n = 1usize << d;
+    let mut cur = vec![GF2_64::ZERO; n];
+    par::for_each_chunk_mut(&mut cur, 1 << 14, |off, chunk| {
+        for (k, slot) in chunk.iter_mut().enumerate() {
+            *slot = coeffs[bit_reverse((off + k) >> (d - m), m)];
+        }
     });
+    if m == 0 {
+        return cur;
+    }
+    let mut next = vec![GF2_64::ZERO; n];
+    let pairs = 1usize << (d - 1);
+    let workers = par::threads().min(pairs.div_ceil(1 << 13)).max(1);
+    let per_pairs = pairs.div_ceil(workers);
     for s in (0..m).rev() {
         let half_bits = d - s - 1;
         let half = 1usize << half_bits;
         let half_mask = half - 1;
         let block = half << 1;
         let lut = subs.byte_luts(s);
-        let src = &cur;
-        let pairs: Vec<[GF2_64; 2]> = par::map_range(1usize << (d - 1), 1 << 13, |p| {
-            let b = p >> half_bits;
-            let j = p & half_mask;
-            let base = b * block;
-            let jb = (j as u32).to_le_bytes();
-            let tw = lut[0][jb[0] as usize]
-                ^ lut[1][jb[1] as usize]
-                ^ lut[2][jb[2] as usize]
-                ^ lut[3][jb[3] as usize];
-            let o = src[base + half + j];
-            let lo = src[base + j] ^ (tw * o);
-            [lo, lo ^ o]
-        });
-        cur.clear();
-        for [lo, hi] in pairs {
-            cur.push(lo);
-            cur.push(hi);
+        let src = &cur[..];
+        if workers == 1 {
+            for (p, out_pair) in next.chunks_exact_mut(2).enumerate() {
+                let b = p >> half_bits;
+                let j = p & half_mask;
+                let base = b * block;
+                let jb = (j as u32).to_le_bytes();
+                let tw = lut[0][jb[0] as usize]
+                    ^ lut[1][jb[1] as usize]
+                    ^ lut[2][jb[2] as usize]
+                    ^ lut[3][jb[3] as usize];
+                let o = src[base + half + j];
+                let lo = src[base + j] ^ (tw * o);
+                out_pair[0] = lo;
+                out_pair[1] = lo ^ o;
+            }
+        } else {
+            std::thread::scope(|scope| {
+                for (t_idx, out_chunk) in next.chunks_mut(2 * per_pairs).enumerate() {
+                    let p_start = t_idx * per_pairs;
+                    let lut = &lut;
+                    scope.spawn(move || {
+                        for (k, out_pair) in out_chunk.chunks_exact_mut(2).enumerate() {
+                            let p = p_start + k;
+                            let b = p >> half_bits;
+                            let j = p & half_mask;
+                            let base = b * block;
+                            let jb = (j as u32).to_le_bytes();
+                            let tw = lut[0][jb[0] as usize]
+                                ^ lut[1][jb[1] as usize]
+                                ^ lut[2][jb[2] as usize]
+                                ^ lut[3][jb[3] as usize];
+                            let o = src[base + half + j];
+                            let lo = src[base + j] ^ (tw * o);
+                            out_pair[0] = lo;
+                            out_pair[1] = lo ^ o;
+                        }
+                    });
+                }
+            });
         }
+        core::mem::swap(&mut cur, &mut next);
     }
     cur
 }
