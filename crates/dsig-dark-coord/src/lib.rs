@@ -14,6 +14,7 @@ pub mod dark_fba;
 mod gadgets;
 mod poseidon2;
 mod proof;
+pub mod tape_loader;
 
 pub use dsig_field::keccak::Digest;
 pub use proof::Proof;

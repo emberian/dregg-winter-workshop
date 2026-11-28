@@ -2,36 +2,42 @@ import Dsig.Piop.Ir
 import Dsig.DarkCoord.DarkMechanismAndOpt
 import Dsig.Tooth
 
-/-! # `Dsig.Crypto.StraightLineExtractor` — `OracleComp`, `Type`-Valued Straight-Line `QueryLog` Extraction, and Disjunct-Free `RatProb` Soundness
+/-! # `Dsig.Crypto.StraightLineExtractor` — Classical Random-Oracle Fiat–Shamir: Straight-Line `QueryLog` Extraction and `RatProb` Counting Bounds
 
-Layer-2 random-oracle compilation and straight-line knowledge extraction on top of the hash-free
-Layer-1 algebraic PIOP core (`Dsig.Piop.Core` / `Dsig.Piop.Ir`):
+Everything here is about a CLASSICAL, lazily-sampled random oracle: the oracle is a uniformly
+sampled function revealed one point at a time (`runOracleCompRO`, cache `ROLog`), and an
+adversary is an `OracleComp` decision tree with a bound on its number of classical queries
+(`QueryBounded`). Quantum (superposition) access to the oracle is not modelled and no statement
+in this file covers it.
 
-1. **Discrete Probability Distributions (`FinDist`) & `OracleComp` with `QueryLog`**:
-   - Constructive weighted finite distributions `FinDist α` valued in `RatProb`, plus functional
-     oracle trees `OracleComp Dom Cod α` (`evalOracleComp`, `queryLog`, `QueryBounded`,
-     `queryLog_length_le`, `pinOracle`, `evalOracleComp_pin_untouched`) and lazy random-oracle
-     execution `runOracleCompRO`.
-2. **Computable `Type`-Valued Straight-Line Extractor (`extractFromLog`)**:
-   - Given any deterministic oracle `H : FsDomain ... → Fin C`, query log `log`, and accepting
-     Fiat–Shamir proof `π`, `extractFromLog` deterministically computes a `Type`-valued sum
-     `ExtractionOutcome`:
-     - `.validWitness w hValid` (satisfying `spec.validWitness stmt w = true`),
-     - `.concreteLogCollision x₁ x₂ h₁ h₂ hne heq` (`x₁, x₂ ∈ log`, `x₁ ≠ x₂`, `H x₁ = H x₂`),
-     - `.unqueriedGuess q target hFresh hHit` (`q ∉ log` with `H q = target`), or
-     - `.rbrBadStep r pref m ch anchor w hInLog hHit hBad` (concrete RBR state-flip challenge in `log`).
-3. **Disjunct-Free Quantitative `RatProb` Soundness Bound & `Q = |Dom|` Non-Vacuity Dial**:
-   - `straightLine_fs_soundness_ratProb`: for any `Q`-query `OracleComp` adversary against a
-     uniform `C`-element random oracle on a false statement (`∀ w, validWitness stmt w = false`),
-     acceptance probability is bounded in `RatProb` by
-     `⟨Q * (Q - 1) + Q * B + 1 + numRounds * B, C, hCPos⟩` with zero collision disjunct.
-   - `nonvacuity_dial_full_domain`: dialing `Q = |Dom| = D` (`D > 0`) on domain `Fin D` with an
-     explicit `QueryBounded D` exhaustive-query adversary yields strictly positive winning
-     probability (`0 < prob.num`, `¬ RatProb.le prob RatProb.zero`) and achieves certainty on any
-     pinned target, confirming neither `QueryBounded` nor `RatProb` denominators are vacuously zero.
-4. **Layer-2 `QueryLog` Witness/Collision Upgrades for `BoundEnvelope` & `GuardedHolePort`**:
-   - `extractBoundEnvelopeSpliceFromLog` + `boundEnvelope_ro_collision_ratProb`
-   - `extractGuardedHolePortFromLog` + `guardedHolePort_ro_collision_ratProb`
+1. **`FinDist` and `OracleComp`** (§1–§3): finite weighted distributions valued in `RatProb`,
+   oracle computations (`evalOracleComp`, `queryLog`, `QueryBounded`, `pinOracle`), lazy
+   execution `runOracleCompRO`, the step-hit accumulator `runOracleCompRO_bad_bound` and the
+   birthday bound `oracleCompRO_collision_ratProb`.
+2. **Straight-line extractor** (§4): `extractFromLog` maps an accepting Fiat–Shamir proof, a
+   fixed oracle and a query log to a `Type`-valued `ExtractionOutcome`: a valid witness, an
+   in-log collision, an unqueried guess, or a round-by-round state flip at a logged challenge.
+3. **False-statement soundness** (§5): `straightLine_fs_soundness_ratProb` bounds the acceptance
+   probability of any `Q`-query adversary on a statement with no valid witness by
+   `(Q(Q-1) + Q·B + 1 + numRounds·B) / C`. §6 holds a smoke test (`toyZeroSpec`) and the
+   non-vacuity check `nonvacuity_dial_full_domain`.
+4. **`BoundEnvelope` / `GuardedHolePort` log classifiers** (§7).
+5. **Reachable outcomes and state restoration** (§8–§9): `RunsTo`, `runOracleCompRO_support`,
+   and `stateRestoration_freshHit_ratProb`, the per-step bound `Q·b/|cod|` for bad sets that
+   depend on the adversary's whole view.
+6. **Sumcheck instance** (§10–§11): the root bound `poly_roots_bound` / `agree_count_le` for
+   polynomials modulo any prime, the two-round sumcheck `sumcheckSpec` over `F_p` with hash
+   range `p·k`, its per-round bad-set bound `sumcheck_flip_count_le`, the closed bounds
+   `sumcheck_flat_fs_invalidOpening_ratProb` and `sumcheck_stateRestoration_ratProb`, and
+   completeness.
+7. **Merkle-committed opening** (§12–§13): a two-leaf Merkle tree hashed by the same oracle
+   (`merkleVerifyComp`), the generic bound `merkle_fs_invalidOpening_ratProb`, its sumcheck
+   instance `sumcheck_merkle_fs_invalidOpening_ratProb`, completeness, and falsifiers for a
+   dropped round check and a dropped root check.
+
+Scope limits of the instance: every proof carries its full opening (the whole coefficient
+table), so the commitment is opened in full rather than at one leaf, and the Merkle tree has
+exactly two leaves.
 -/
 namespace Dsig.Crypto
 
@@ -150,7 +156,7 @@ theorem bindRaw_weightSum {α β : Type} (xs : List (α × Nat)) (k : α → Fin
     weightSum (bindRaw xs k).1 = weightSum xs * (bindRaw xs k).2 := by
   induction xs with
   | nil => simp [bindRaw, weightSum]
-  | cons hd _ ih =>
+  | cons hd rest ih =>
     rcases hd with ⟨a, w⟩
     simp only [bindRaw, weightSum, weightSum_append, weightSum_scaleSupport, ih, totalWeight]
     rw [Nat.add_mul]
@@ -218,8 +224,6 @@ theorem bind_split_bad_le {α β : Type} (d : FinDist α) (k : α → FinDist β
       cases hba : bad a
       · simp only [Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
         have hGa := hGood a hba
-        unfold RatProb.le probEvent totalWeight at hGa
-        dsimp only at hGa
         rw [Nat.add_mul]
         have t1 : w * Drest * Ea * den ≤ w * Drest * (num₂ * Ta) := by
           rw [Nat.mul_assoc (w * Drest) Ea den]
@@ -232,7 +236,8 @@ theorem bind_split_bad_le {α β : Type} (d : FinDist α) (k : α → FinDist β
             (Brest * den + (w + Wrest) * num₂) * (Ta * Drest) := by
           simp only [Nat.add_mul, Nat.mul_add]
           have e1 : w * Drest * (num₂ * Ta) = w * num₂ * (Ta * Drest) := by
-            rw [← Nat.mul_assoc, Nat.mul_comm Drest num₂, ← Nat.mul_assoc,
+            rw [← Nat.mul_assoc (w * Drest) num₂ Ta, Nat.mul_assoc w Drest num₂,
+                Nat.mul_comm Drest num₂, ← Nat.mul_assoc w num₂ Drest,
                 Nat.mul_assoc (w * num₂) Drest Ta, Nat.mul_comm Drest Ta]
           have e2 : Ta * (Brest * den * Drest) = Brest * den * (Ta * Drest) := by
             rw [← Nat.mul_assoc, Nat.mul_comm Ta (Brest * den), Nat.mul_assoc]
@@ -355,7 +360,7 @@ theorem evalOracleComp_pin_untouched {Dom Cod α : Type} [DecidableEq Dom]
     obtain ⟨hEval, hLog⟩ := evalOracleComp_pin_untouched H x₀ v (next (H q)) hNotMem.2
     exact ⟨hEval, congrArg (q :: ·) hLog⟩
 
-/-! ## 3. Lazy Random Oracle Execution (`runOracleCompRO`) & Generic Step-Hit Accumulator -/
+/-! ## 3. Lazily-Sampled Classical Random Oracle (`runOracleCompRO`) & Generic Step-Hit Accumulator -/
 
 abbrev ROLog (Dom Cod : Type) := List (Dom × Cod)
 
@@ -375,6 +380,23 @@ def runOracleCompRO {Dom Cod α : Type} [DecidableEq Dom]
     | none =>
       (FinDist.uniform cod hne).bind fun y =>
         runOracleCompRO cod hne (next y) (hB y) ((q, y) :: log)
+
+theorem runOracleCompRO_q_irrel {Dom Cod α : Type} [DecidableEq Dom]
+    (cod : List Cod) (hne : cod ≠ []) :
+    ∀ {Q₁ Q₂ : Nat} (prog : OracleComp Dom Cod α)
+      (hB₁ : QueryBounded Q₁ prog) (hB₂ : QueryBounded Q₂ prog) (log : ROLog Dom Cod),
+      runOracleCompRO cod hne prog hB₁ log = runOracleCompRO cod hne prog hB₂ log
+  | _, _, .pure _, _, _, _ => by simp [runOracleCompRO]
+  | 0, _, .query _ _, hB₁, _, _ => False.elim hB₁
+  | _, 0, .query _ _, _, hB₂, _ => False.elim hB₂
+  | _ + 1, _ + 1, .query q next, hB₁, hB₂, log => by
+    rw [runOracleCompRO, runOracleCompRO]
+    cases roLookup q log with
+    | some y => exact runOracleCompRO_q_irrel cod hne (next y) (hB₁ y) (hB₂ y) log
+    | none =>
+      dsimp only
+      congr 1; funext y
+      exact runOracleCompRO_q_irrel cod hne (next y) (hB₁ y) (hB₂ y) ((q, y) :: log)
 
 def hasLogCollision {Dom Cod : Type} [DecidableEq Dom] [DecidableEq Cod] : ROLog Dom Cod → Bool
   | [] => false
@@ -410,13 +432,15 @@ theorem filter_mem_length_le_of_nodup {Cod : Type} [DecidableEq Cod]
       induction xs with
       | nil => exact Nat.zero_le 0
       | cons x xs ihS =>
-        simp only [List.filter]
         by_cases hx : x = y₀
         · subst hx
-          simp only [beq_self_eq_true, Bool.true_or]
-          cases rest.any (· == x) <;> simp at ihS ⊢ <;> omega
-        · simp only [beq_eq_false_iff_ne.mpr (Ne.symm hx), Bool.false_or]
-          cases rest.any (· == x) <;> simp at ihS ⊢ <;> omega
+          have hSelf : (x == x) = true := beq_self_eq_true x
+          cases hAny : rest.any (· == x) <;>
+            simp only [List.filter, hSelf, hAny, Bool.true_or, List.length_cons] <;> omega
+        · have h1 : (y₀ == x) = false := beq_eq_false_iff_ne.mpr (Ne.symm hx)
+          have h2 : (x == y₀) = false := beq_eq_false_iff_ne.mpr hx
+          cases hAny : rest.any (· == x) <;>
+            simp only [List.filter, h1, h2, hAny, Bool.false_or, List.length_cons] <;> omega
     have := hSub dom
     have := hCnt dom hNodup
     simp only [List.any_cons, List.length_cons]
@@ -438,10 +462,9 @@ theorem filter_imp_le {α : Type} {p q : α → Bool} (xs : List α)
   | cons x xs ih =>
     simp only [List.filter]
     cases hp : p x
-    · simp only [Bool.false_eq_true, ↓reduceIte]
-      cases q x <;> simp <;> omega
+    · cases q x <;> simp <;> omega
     · rw [hImp x hp]
-      simp only [↓reduceIte, List.length_cons]
+      simp only [List.length_cons]
       omega
 
 /-- Generic step-wise bad-event accumulator over `runOracleCompRO`:
@@ -476,15 +499,16 @@ theorem runOracleCompRO_bad_bound {Dom Cod α : Type} [DecidableEq Dom]
         cases Q with
         | zero => rfl
         | succ m => simp only [Nat.add_sub_cancel, Nat.mul_add, Nat.add_mul]; omega
-      calc 2 * c * L + b + (2 * c * Q * (L + 1) + c * Q * (Q - 1) + Q * b)
-        _ = (2 * c + 2 * c * Q) * L + c * (2 * Q + Q * (Q - 1)) + (1 + Q) * b := by
-          simp only [Nat.mul_add, Nat.add_mul, Nat.mul_one, Nat.one_mul]
-          omega
-        _ = 2 * c * (Q + 1) * L + c * (Q + 1) * Q + (Q + 1) * b := by
-          rw [hQ]
-          have h1 : 2 * c * (Q + 1) = 2 * c + 2 * c * Q := by rw [Nat.mul_add, Nat.mul_one]; omega
-          have h2 : Q + 1 = 1 + Q := by omega
-          rw [h1, h2]
+      have e1 : 2 * c * Q * (L + 1) = 2 * c * Q * L + c * (2 * Q) := by
+        rw [Nat.mul_add, Nat.mul_one, Nat.mul_assoc 2 c Q, Nat.mul_comm 2 (c * Q),
+            Nat.mul_assoc c Q 2, Nat.mul_comm Q 2]
+      have e2 : 2 * c * L + 2 * c * Q * L = 2 * c * (Q + 1) * L := by
+        rw [Nat.mul_add (2 * c) Q 1, Nat.mul_one, Nat.add_mul, Nat.add_comm (2 * c * Q * L)]
+      have e3 : c * (2 * Q) + c * Q * (Q - 1) = c * (Q + 1) * Q := by
+        rw [Nat.mul_assoc c Q (Q - 1), ← Nat.mul_add c (2 * Q), hQ, ← Nat.mul_assoc]
+      have e4 : b + Q * b = (Q + 1) * b := by
+        rw [Nat.add_mul, Nat.one_mul, Nat.add_comm]
+      omega
     by_cases hBad0 : bad log = true
     · simp only [hBad0, ↓reduceIte]
       unfold RatProb.le FinDist.probEvent RatProb.one
@@ -498,7 +522,10 @@ theorem runOracleCompRO_bad_bound {Dom Cod α : Type} [DecidableEq Dom]
         have ih := runOracleCompRO_bad_bound cod hne bad c b hStepHits (next y) (hB y) log L hLen
         simp only [hBadF, Bool.false_eq_true, ↓reduceIte] at ih
         have hMono : 2 * c * Q * L + c * Q * (Q - 1) + Q * b ≤
-            2 * c * (Q + 1) * L + c * (Q + 1) * Q + (Q + 1) * b := by omega
+            2 * c * (Q + 1) * L + c * (Q + 1) * Q + (Q + 1) * b := by
+          rw [← hStepArith]
+          have : 2 * c * Q * L ≤ 2 * c * Q * (L + 1) := Nat.mul_le_mul_left _ (by omega)
+          omega
         exact RatProb.le_trans ih (Nat.mul_le_mul_right cod.length hMono)
       | none =>
         simp only []
@@ -585,7 +612,9 @@ theorem runOracleCompRO_bad_bound {Dom Cod α : Type} [DecidableEq Dom]
             Nat.mul_le_mul_right Ddom hNum
           _ = (2 * c * (Q + 1) * L + c * (Q + 1) * Q + (Q + 1) * b) * (M * Ddom) := Nat.mul_assoc _ _ _
 
-/-- **Disjunct-Free Birthday Collision Bound for Any `Q`-Query `OracleComp`**. -/
+/-- Birthday bound: a `Q`-query `OracleComp` against the lazily-sampled classical oracle with
+    range `Fin C` produces two distinct queries with equal answers with probability at most
+    `Q(Q-1)/C`. -/
 theorem oracleCompRO_collision_ratProb {Dom α : Type} [DecidableEq Dom]
     (C : Nat) (hCPos : 0 < C) {Q : Nat}
     (prog : OracleComp Dom (Fin C) α) (hB : QueryBounded Q prog) :
@@ -611,7 +640,8 @@ theorem oracleCompRO_collision_ratProb {Dom α : Type} [DecidableEq Dom]
 
 /-! ## 4. `Type`-Valued Straight-Line `QueryLog` Extractor (`extractFromLog`) -/
 
-/-- Domain-separated Random Oracle input alphabet for Fiat–Shamir + commitment proofs. -/
+/-- Domain-separated input alphabet of the classical random oracle: commitment hashes and
+    Fiat–Shamir challenge derivations. -/
 inductive FsDomain (Stmt OpenInput Msg : Type) (numRounds : Nat) : Type where
   | commit (inp : OpenInput)
   | challenge (stmt : Stmt) (anchor : Nat) (round : Fin numRounds)
@@ -625,7 +655,9 @@ structure FsProof (OpenInput Msg : Type) (C : Nat) where
   messages : List Msg
   deriving DecidableEq, Repr
 
-/-- Layer-1 hash-free RBR specification compiled by Fiat–Shamir into a straight-line ROM proof system. -/
+/-- A hash-free round-by-round IOP specification, compiled by Fiat–Shamir into a non-interactive
+    proof system analysed against a classical random oracle. The proof carries the full opening
+    `OpenInput`, hashed once into the anchor. -/
 structure FsIopSpec (Stmt OpenInput W Msg : Type) (numRounds C : Nat) where
   hCPos : 0 < C
   decodeWitness : OpenInput → W
@@ -640,7 +672,7 @@ structure FsIopSpec (Stmt OpenInput W Msg : Type) (numRounds C : Nat) where
       tr.length = numRounds → verifyIop stmt inp tr = true →
       liveState stmt (decodeWitness inp) tr = true
   flip_count_le :
-    ∀ (stmt : Stmt) (w : W) (r : Fin numRounds) (pref : List (Msg × Nat)) (m : Msg),
+    ∀ (stmt : Stmt) (w : W) (_r : Fin numRounds) (pref : List (Msg × Nat)) (m : Msg),
       ((finRangeList C).filter fun ch =>
         !liveState stmt w pref && liveState stmt w (pref ++ [(m, ch.1)])).length ≤ badCardMax
 
@@ -777,6 +809,7 @@ private def extractRoundFlip {Stmt OpenInput W Msg : Type}
         let nextPref := pref ++ [(m, ch.1)]
         if hNextLive : spec.liveState stmt w nextPref = true then
           .rbrBadStep r pref m ch anchor w hInLog rfl (by
+            dsimp only [nextPref] at hNextLive
             simp [FsIopSpec.isBadChallenge, hPrefFalse, hNextLive])
         else
           have hNextFalse : spec.liveState stmt w nextPref = false :=
@@ -852,9 +885,9 @@ theorem extractFromLog_false_stmt_bad_event {Stmt OpenInput W Msg : Type}
     (hAccept : verifyFs spec H stmt π = true) :
     match extractFromLog spec H stmt π log hAccept with
     | .validWitness _ _ => False
-    | .concreteLogCollision x₁ x₂ h₁ h₂ hne heq => x₁ ∈ log ∧ x₂ ∈ log ∧ x₁ ≠ x₂ ∧ H x₁ = H x₂
-    | .unqueriedGuess q target hFresh hHit => q ∉ log ∧ H q = target
-    | .rbrBadStep r pref m ch anchor w hInLog hHit hBad =>
+    | .concreteLogCollision x₁ x₂ _ _ _ _ => x₁ ∈ log ∧ x₂ ∈ log ∧ x₁ ≠ x₂ ∧ H x₁ = H x₂
+    | .unqueriedGuess q target _ _ => q ∉ log ∧ H q = target
+    | .rbrBadStep r pref m ch anchor w _ _ _ =>
         FsDomain.challenge stmt anchor r pref m ∈ log ∧
         H (.challenge stmt anchor r pref m) = ch ∧
         spec.isBadChallenge stmt w r pref m ch = true := by
@@ -866,7 +899,7 @@ theorem extractFromLog_false_stmt_bad_event {Stmt OpenInput W Msg : Type}
   | unqueriedGuess q target hFresh hHit => exact ⟨hFresh, hHit⟩
   | rbrBadStep r pref m ch anchor w hInLog hHit hBad => exact ⟨hInLog, hHit, hBad⟩
 
-/-! ## 5. Disjunct-Free Quantitative `RatProb` Soundness Bound (`straightLine_fs_soundness_ratProb`) -/
+/-! ## 5. Classical-ROM False-Statement Soundness Bound (`straightLine_fs_soundness_ratProb`) -/
 
 /-- Oracle-query representation of `verifyFs` making `1 + numRounds` RO queries. -/
 def verifyFsRoundsComp {Stmt OpenInput W Msg : Type} {numRounds C : Nat}
@@ -912,16 +945,14 @@ theorem verifyFsRoundsComp_bounded {Stmt OpenInput W Msg : Type} {numRounds C : 
 theorem verifyFsComp_bounded {Stmt OpenInput W Msg : Type} {numRounds C : Nat}
     (spec : FsIopSpec Stmt OpenInput W Msg numRounds C)
     (stmt : Stmt) (π : FsProof OpenInput Msg C) :
-    QueryBounded (1 + numRounds) (verifyFsComp spec stmt π) := by
+    QueryBounded (numRounds + 1) (verifyFsComp spec stmt π) := by
   unfold verifyFsComp
   by_cases hLen : π.messages.length = numRounds
   · simp only [beq_iff_eq.mpr hLen, ↓reduceIte]
-    rw [Nat.add_comm 1 numRounds]
     intro cAnchor
     by_cases hEq : cAnchor = π.anchor
     · simp only [beq_iff_eq.mpr hEq, ↓reduceIte]
-      rw [← hLen]
-      exact verifyFsRoundsComp_bounded spec stmt π.openInput π.anchor.1 0 [] π.messages
+      simpa only [hLen] using verifyFsRoundsComp_bounded spec stmt π.openInput π.anchor.1 0 [] π.messages
     · simp [beq_eq_false_iff_ne.mpr hEq, QueryBounded]
   · simp only [beq_eq_false_iff_ne.mpr hLen, Bool.false_eq_true, ↓reduceIte, QueryBounded]
 
@@ -1003,9 +1034,8 @@ private theorem fsBadLog_step_hits {Stmt OpenInput W Msg : Type}
     (hLen : log.length ≤ L) :
     ((finRangeList C).filter (fun y => fsBadLog spec stmt ((q, y) :: log))).length ≤
       2 * 1 * L + spec.badCardMax := by
-  let cod := finRangeList C
   have hNd := finRangeList_nodup C
-  have hCollLe : (cod.filter (fun y => log.any (fun (x', y') => (q != x') && (y == y')))).length ≤ L := by
+  have hCollLe : ((finRangeList C).filter (fun y => log.any (fun (x', y') => (q != x') && (y == y')))).length ≤ L := by
     have hImp : ∀ y : Fin C,
         log.any (fun (x', y') => (q != x') && (y == y')) = true →
           (log.map Prod.snd).any (· == y) = true := by
@@ -1013,7 +1043,7 @@ private theorem fsBadLog_step_hits {Stmt OpenInput W Msg : Type}
       simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at hy
       rcases hy with ⟨⟨x', y'⟩, hMem, _, rfl⟩
       exact List.any_eq_true.mpr ⟨y, List.mem_map.mpr ⟨(x', y), hMem, rfl⟩, beq_self_eq_true y⟩
-    have h1 := filter_imp_le cod hImp
+    have h1 := filter_imp_le (finRangeList C) hImp
     have h2 := filter_mem_length_le_of_nodup hNd (log.map Prod.snd)
     simp only [List.length_map] at h2
     omega
@@ -1027,8 +1057,8 @@ private theorem fsBadLog_step_hits {Stmt OpenInput W Msg : Type}
     rw [hEqPred]
     have hSplit := filter_or_le
       (fun y : Fin C => log.any (fun (x', y') => ((.commit inp : FsDomain Stmt OpenInput Msg numRounds) != x') && (y == y')))
-      (fun y : Fin C => (challengeAnchors log).any (· == y.1)) cod
-    have hAncLe : (cod.filter (fun y : Fin C => (challengeAnchors log).any (· == y.1))).length ≤ L := by
+      (fun y : Fin C => (challengeAnchors log).any (· == y.1)) (finRangeList C)
+    have hAncLe : ((finRangeList C).filter (fun y : Fin C => (challengeAnchors log).any (· == y.1))).length ≤ L := by
       let finAncs : List (Fin C) := (challengeAnchors log).filterMap
         (fun a => if ha : a < C then some ⟨a, ha⟩ else none)
       have hFinLen : finAncs.length ≤ (challengeAnchors log).length := by
@@ -1040,7 +1070,7 @@ private theorem fsBadLog_step_hits {Stmt OpenInput W Msg : Type}
         simp only [List.any_eq_true, beq_iff_eq] at hy
         rcases hy with ⟨a, haMem, rfl⟩
         exact List.any_eq_true.mpr ⟨y, List.mem_filterMap.mpr ⟨y.1, haMem, by simp [y.2]⟩, beq_self_eq_true y⟩
-      have h1 := filter_imp_le cod hImp
+      have h1 := filter_imp_le (finRangeList C) hImp
       have h2 := filter_mem_length_le_of_nodup hNd finAncs
       have h3 := challengeAnchors_length_le log
       omega
@@ -1062,14 +1092,14 @@ private theorem fsBadLog_step_hits {Stmt OpenInput W Msg : Type}
       (fun y : Fin C => (s == stmt) &&
         match findCommitByAnchor anchor log with
         | some inp => spec.isBadChallenge stmt (spec.decodeWitness inp) r pref m y
-        | none => false) cod
-    have hRbrLe : (cod.filter (fun y : Fin C => (s == stmt) &&
+        | none => false) (finRangeList C)
+    have hRbrLe : ((finRangeList C).filter (fun y : Fin C => (s == stmt) &&
         match findCommitByAnchor anchor log with
         | some inp => spec.isBadChallenge stmt (spec.decodeWitness inp) r pref m y
         | none => false)).length ≤ spec.badCardMax := by
       cases findCommitByAnchor anchor log with
       | none =>
-        have hZero : cod.filter (fun _ : Fin C => (s == stmt) && false) = [] := by
+        have hZero : (finRangeList C).filter (fun _ : Fin C => (s == stmt) && false) = [] := by
           rw [List.filter_eq_nil_iff]
           intro _ _; simp
         rw [hZero]; exact Nat.zero_le _
@@ -1078,7 +1108,7 @@ private theorem fsBadLog_step_hits {Stmt OpenInput W Msg : Type}
         · subst hs
           simpa [FsIopSpec.isBadChallenge] using
             spec.flip_count_le s (spec.decodeWitness inp) r pref m
-        · have hZero : cod.filter (fun y : Fin C =>
+        · have hZero : (finRangeList C).filter (fun y : Fin C =>
               (s == stmt) && spec.isBadChallenge stmt (spec.decodeWitness inp) r pref m y) = [] := by
             rw [List.filter_eq_nil_iff]
             intro _ _; simp [beq_eq_false_iff_ne.mpr hs]
@@ -1154,17 +1184,15 @@ private theorem no_bad_challenge_in_good_log {Stmt OpenInput W Msg : Type}
   | (q, y) :: rest, hGood, hC, hCh => by
     simp only [fsBadLog, Bool.or_eq_false_iff] at hGood
     obtain ⟨⟨hNoColl, hHeadOk⟩, hRestGood⟩ := hGood
-    let qC : FsDomain Stmt OpenInput Msg numRounds := .commit inp
-    let qCh : FsDomain Stmt OpenInput Msg numRounds := .challenge stmt anchor.1 r pref m
-    by_cases hqC : q = qC
+    by_cases hqC : q = .commit inp
     · subst hqC
       simp only [roLookup, beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hC
       subst hC
-      have hNe : (qC == qCh) = false := by simp [qC, qCh]
+      have hNe : (FsDomain.commit inp == FsDomain.challenge stmt y.1 r pref m) = false := by simp
       simp only [roLookup, hNe, Bool.false_eq_true, ↓reduceIte] at hCh
       exfalso
       have hAncIn : ∀ (zs : ROLog (FsDomain Stmt OpenInput Msg numRounds) (Fin C)),
-          roLookup qCh zs = some ch → anchor.1 ∈ challengeAnchors zs := by
+          roLookup (.challenge stmt y.1 r pref m) zs = some ch → y.1 ∈ challengeAnchors zs := by
         intro zs
         induction zs with
         | nil => intro h; simp [roLookup] at h
@@ -1172,28 +1200,28 @@ private theorem no_bad_challenge_in_good_log {Stmt OpenInput W Msg : Type}
           rcases hd with ⟨k, v⟩
           cases k with
           | commit i' =>
-            have hne' : (FsDomain.commit i' == qCh) = false := by simp [qCh]
+            have hne' : (FsDomain.commit i' == FsDomain.challenge stmt y.1 r pref m) = false := by simp
             simp only [roLookup, hne', Bool.false_eq_true, ↓reduceIte, challengeAnchors]
             exact ihZ
           | challenge s' a' r' p' m' =>
             simp only [challengeAnchors, List.mem_cons]
-            by_cases hk : FsDomain.challenge s' a' r' p' m' = qCh
+            by_cases hk : FsDomain.challenge s' a' r' p' m' =
+                (.challenge stmt y.1 r pref m : FsDomain Stmt OpenInput Msg numRounds)
             · injection hk with _ ha _ _ _
               exact fun _ => .inl ha.symm
             · simp only [roLookup, beq_eq_false_iff_ne.mpr hk, Bool.false_eq_true, ↓reduceIte]
               exact fun h => .inr (ihZ h)
       have hAnyTrue : (challengeAnchors rest).any (· == y.1) = true :=
         List.any_eq_true.mpr ⟨y.1, hAncIn rest hCh, beq_self_eq_true y.1⟩
-      dsimp at hHeadOk
+      dsimp only at hHeadOk
       rw [hHeadOk] at hAnyTrue
       cases hAnyTrue
     · simp only [roLookup, beq_eq_false_iff_ne.mpr hqC, Bool.false_eq_true, ↓reduceIte] at hC
-      by_cases hqCh : q = qCh
+      by_cases hqCh : q = .challenge stmt anchor.1 r pref m
       · subst hqCh
         simp only [roLookup, beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hCh
         subst hCh
         have hFind := roLookup_commit_implies_findCommit rest hRestGood hC
-        dsimp [qCh] at hHeadOk
         simpa [hFind] using hHeadOk
       · simp only [roLookup, beq_eq_false_iff_ne.mpr hqCh, Bool.false_eq_true, ↓reduceIte] at hCh
         exact no_bad_challenge_in_good_log rest hRestGood hC hCh
@@ -1255,14 +1283,15 @@ private theorem verifyFsRoundsComp_good_bound {Stmt OpenInput W Msg : Type}
         let uDist := FinDist.uniform cod hne
         let badCh : Fin C → Bool := fun ch => spec.liveState stmt w (pref ++ [(m, ch.1)])
         have hBadChProb : RatProb.le (uDist.probEvent badCh) ⟨spec.badCardMax, C, spec.hCPos⟩ := by
-          unfold RatProb.le FinDist.probEvent FinDist.uniform FinDist.totalWeight uDist
-          dsimp only
+          dsimp only [RatProb.le, FinDist.probEvent, FinDist.uniform, FinDist.totalWeight, uDist]
           rw [FinDist.uniform_eventMass, FinDist.uniform_weightSum, finRangeList_length]
           have hFiltEq : cod.filter badCh =
               cod.filter (fun ch => !spec.liveState stmt w pref && spec.liveState stmt w (pref ++ [(m, ch.1)])) := by
-            congr 1
-            funext ch
-            simp [badCh, hPrefDoomed]
+            apply List.filter_congr
+            intro ch _
+            dsimp only [badCh, w]
+            rw [hPrefDoomed]
+            simp
           rw [hFiltEq]
           exact Nat.mul_le_mul_right C (spec.flip_count_le stmt w r pref m)
         have hSplit := FinDist.bind_split_bad_le uDist
@@ -1311,62 +1340,69 @@ private theorem verifyFsComp_good_bound {Stmt OpenInput W Msg : Type}
       ⟨1 + numRounds * spec.badCardMax, C, spec.hCPos⟩ := by
   let cod := finRangeList C
   let hne := finRangeList_ne_nil spec.hCPos
-  unfold verifyFsComp
-  by_cases hLen : π.messages.length = numRounds
-  · simp only [beq_iff_eq.mpr hLen, ↓reduceIte, runOracleCompRO]
-    cases hCommitLook : roLookup (.commit π.openInput) log with
-    | some cAnchor =>
-      simp only []
-      by_cases hAncEq : cAnchor = π.anchor
-      · subst hAncEq
-        simp only [beq_self_eq_true, ↓reduceIte]
-        have hDoomed0 : spec.liveState stmt (spec.decodeWitness π.openInput) [] = false :=
-          spec.doomed_if_invalid stmt _ (hFalse _)
-        have hRounds := verifyFsRoundsComp_good_bound spec stmt π.openInput cAnchor 0 [] π.messages log
-          (by simp [hLen])
-          (fun r' p' m' ch' _ hLookCh => no_bad_challenge_in_good_log log hGood hCommitLook hLookCh)
-          hDoomed0
-        rw [hLen] at hRounds
-        exact RatProb.le_trans hRounds (Nat.mul_le_mul_right C (Nat.le_add_left _ 1))
-      · simp [beq_eq_false_iff_ne.mpr hAncEq, runOracleCompRO, FinDist.pure,
-          FinDist.probEvent, eventMass, RatProb.le]
-    | none =>
-      simp only []
-      let uDist := FinDist.uniform cod hne
-      have hHitProb : RatProb.le (uDist.probEvent (fun y => y == π.anchor)) ⟨1, C, spec.hCPos⟩ := by
-        unfold RatProb.le FinDist.probEvent FinDist.uniform FinDist.totalWeight uDist
-        dsimp only
-        rw [FinDist.uniform_eventMass, FinDist.uniform_weightSum, finRangeList_length]
-        have hFilt1 : (cod.filter (fun y => y == π.anchor)).length ≤ 1 := by
-          have hImp : ∀ y : Fin C, (y == π.anchor) = true → [π.anchor].any (· == y) = true := by
-            intro y hy
-            simp only [beq_iff_eq] at hy
-            subst hy; simp
-          have h1 := filter_imp_le cod hImp
-          have h2 := filter_mem_length_le_of_nodup (finRangeList_nodup C) [π.anchor]
-          simp at h2
-          omega
-        exact Nat.mul_le_mul_right C hFilt1
-      have hSplit := FinDist.bind_split_bad_le uDist
-        (fun cAnchor =>
-          runOracleCompRO cod hne
-            (if cAnchor == π.anchor then
-               verifyFsRoundsComp spec stmt π.openInput π.anchor.1 0 [] π.messages
-             else .pure false)
-            (by
-              have hb := verifyFsComp_bounded spec stmt π
-              unfold verifyFsComp at hb
-              simp only [beq_iff_eq.mpr hLen, ↓reduceIte] at hb
-              exact hb cAnchor)
-            ((.commit π.openInput, cAnchor) :: log))
-        (fun y => y == π.anchor) Prod.fst spec.hCPos hHitProb
-        (fun cAnchor hNotEq => by
-          simp [hNotEq, runOracleCompRO, FinDist.pure, FinDist.probEvent, eventMass, RatProb.le])
-      exact RatProb.le_trans hSplit (Nat.mul_le_mul_right C (by omega))
-  · simp [beq_eq_false_iff_ne.mpr hLen, runOracleCompRO, FinDist.pure,
-      FinDist.probEvent, eventMass, RatProb.le]
+  have hGenB : ∀ (hb : QueryBounded (numRounds + 1) (verifyFsComp spec stmt π)),
+      RatProb.le
+        ((runOracleCompRO cod hne (verifyFsComp spec stmt π) hb log).probEvent Prod.fst)
+        ⟨1 + numRounds * spec.badCardMax, C, spec.hCPos⟩ := by
+    intro hb
+    unfold verifyFsComp at hb ⊢
+    by_cases hLen : π.messages.length = numRounds
+    · simp only [beq_iff_eq.mpr hLen, ↓reduceIte] at hb ⊢
+      unfold runOracleCompRO
+      cases hCommitLook : roLookup (.commit π.openInput) log with
+      | some cAnchor =>
+        by_cases hAncEq : cAnchor = π.anchor
+        · have hSub := hb cAnchor
+          subst hAncEq
+          dsimp only
+          simp only [beq_self_eq_true, ↓reduceIte] at hSub ⊢
+          have hDoomed0 : spec.liveState stmt (spec.decodeWitness π.openInput) [] = false :=
+            spec.doomed_if_invalid stmt _ (hFalse _)
+          have hRounds := verifyFsRoundsComp_good_bound spec stmt π.openInput π.anchor 0 [] π.messages log
+            (by simp [hLen])
+            (fun r' p' m' ch' _ hLookCh => no_bad_challenge_in_good_log log hGood hCommitLook hLookCh)
+            hDoomed0
+          rw [runOracleCompRO_q_irrel cod hne _ _
+            (verifyFsRoundsComp_bounded spec stmt π.openInput π.anchor.1 0 [] π.messages)]
+          exact RatProb.le_trans hRounds (Nat.mul_le_mul_right C (by dsimp; rw [hLen]; omega))
+        · simp [beq_eq_false_iff_ne.mpr hAncEq, runOracleCompRO, FinDist.pure,
+            FinDist.probEvent, eventMass, RatProb.le]
+      | none =>
+        let uDist := FinDist.uniform cod hne
+        have hHitProb : RatProb.le (uDist.probEvent (fun y => y == π.anchor)) ⟨1, C, spec.hCPos⟩ := by
+          dsimp only [RatProb.le, FinDist.probEvent, FinDist.uniform, FinDist.totalWeight, uDist]
+          rw [FinDist.uniform_eventMass, FinDist.uniform_weightSum, finRangeList_length]
+          have hFilt1 : (cod.filter (fun y => y == π.anchor)).length ≤ 1 := by
+            have hImp : ∀ y : Fin C, (y == π.anchor) = true → [π.anchor].any (· == y) = true := by
+              intro y hy
+              simp only [beq_iff_eq] at hy
+              subst hy; simp
+            have h1 := filter_imp_le (finRangeList C) hImp
+            have h2 := filter_mem_length_le_of_nodup (finRangeList_nodup C) [π.anchor]
+            have hLen1 : [π.anchor].length = 1 := rfl
+            dsimp only [cod]
+            omega
+          exact Nat.mul_le_mul_right C hFilt1
+        have hSplit := FinDist.bind_split_bad_le (num₂ := 0) uDist
+          (fun cAnchor =>
+            runOracleCompRO cod hne
+              (if cAnchor == π.anchor then
+                 verifyFsRoundsComp spec stmt π.openInput π.anchor.1 0 [] π.messages
+               else .pure false)
+              (hb cAnchor)
+              ((.commit π.openInput, cAnchor) :: log))
+          (fun y => y == π.anchor) Prod.fst spec.hCPos hHitProb
+          (fun cAnchor hNotEq => by
+            simp [hNotEq, runOracleCompRO, FinDist.pure, FinDist.probEvent, eventMass, RatProb.le])
+        exact RatProb.le_trans hSplit
+          (Nat.mul_le_mul_right C (Nat.add_le_add_left (Nat.zero_le _) 1))
+    · simp [beq_eq_false_iff_ne.mpr hLen, runOracleCompRO, FinDist.pure,
+        FinDist.probEvent, eventMass, RatProb.le]
+  exact hGenB (verifyFsComp_bounded spec stmt π)
 
-/-- Full ROM Fiat–Shamir soundness experiment: runs `adv` (`Q` queries) followed by `verifyFsComp`. -/
+/-- Classical-ROM Fiat–Shamir soundness experiment: run `adv` (at most `Q` classical queries)
+    against the lazily-sampled oracle, then `verifyFsComp` on its output with the same cache;
+    the outcome is the verdict. -/
 def fsSoundnessDist {Stmt OpenInput W Msg : Type} [DecidableEq Stmt] [DecidableEq OpenInput] [DecidableEq Msg]
     {numRounds C Q : Nat}
     (spec : FsIopSpec Stmt OpenInput W Msg numRounds C)
@@ -1379,11 +1415,13 @@ def fsSoundnessDist {Stmt OpenInput W Msg : Type} [DecidableEq Stmt] [DecidableE
     runOracleCompRO cod hne (verifyFsComp spec stmt π) (verifyFsComp_bounded spec stmt π) logA).map
     Prod.fst
 
-/-- **Master Disjunct-Free Quantitative `RatProb` Soundness Theorem (`straightLine_fs_soundness_ratProb`)**:
-    For any `Q`-query adaptive `OracleComp` adversary `adv` against a uniform `C`-element random oracle
-    on a false statement (`∀ w, spec.validWitness stmt w = false`), the probability that `verifyFs`
-    accepts `adv`'s output is bounded in `RatProb` by
-    `(Q * (Q - 1) + Q * badCardMax + 1 + numRounds * badCardMax) / C`—with ZERO `∨ Collision` disjunct! -/
+/-- **False-statement soundness against a classical random oracle.** For any `Q`-query
+    `OracleComp` adversary against a uniform, lazily-sampled oracle with range `Fin C`, and any
+    statement with no valid witness (`∀ w, spec.validWitness stmt w = false`), the probability
+    that `verifyFs` accepts the adversary's output is at most
+    `(Q * (Q - 1) + Q * badCardMax + 1 + numRounds * badCardMax) / C`. For a spec in which
+    every statement has some valid witness this hypothesis is unsatisfiable; use
+    `straightLine_fs_invalidOpening_ratProb`. -/
 theorem straightLine_fs_soundness_ratProb {Stmt OpenInput W Msg : Type}
     [DecidableEq Stmt] [DecidableEq OpenInput] [DecidableEq Msg]
     {numRounds C Q : Nat}
@@ -1399,22 +1437,25 @@ theorem straightLine_fs_soundness_ratProb {Stmt OpenInput W Msg : Type}
   unfold fsSoundnessDist
   rw [FinDist.probEvent_map]
   have hAdvBad : RatProb.le
-      ((runOracleCompRO cod hne adv hAdv []).probEvent (fun (_, logA) => fsBadLog spec stmt logA))
+      ((runOracleCompRO cod hne adv hAdv []).probEvent (fun p => fsBadLog spec stmt p.2))
       ⟨Q * (Q - 1) + Q * spec.badCardMax, C, spec.hCPos⟩ := by
     have hGen := runOracleCompRO_bad_bound cod hne (fsBadLog spec stmt) 1 spec.badCardMax
       (fsBadLog_step_hits spec stmt) adv hAdv [] 0 (Nat.le_refl 0)
-    simpa [fsBadLog, finRangeList_length] using hGen
+    dsimp only [cod] at hGen
+    simp only [fsBadLog, Bool.false_eq_true, ↓reduceIte, finRangeList_length,
+      Nat.mul_zero, Nat.one_mul, Nat.zero_add] at hGen
+    exact hGen
   exact FinDist.bind_split_bad_le
     (runOracleCompRO cod hne adv hAdv [])
     (fun (π, logA) => runOracleCompRO cod hne (verifyFsComp spec stmt π) (verifyFsComp_bounded spec stmt π) logA)
-    (fun (_, logA) => fsBadLog spec stmt logA)
+    (fun p => fsBadLog spec stmt p.2)
     Prod.fst spec.hCPos hAdvBad
     (fun (π, logA) hGood => verifyFsComp_good_bound spec stmt hFalse π logA hGood)
 
 /-! ## 6. Non-Vacuity Dial Test at `Q = |Dom|` & `#tooth` Falsifier -/
 
 /-- Exhaustive `Q = |Dom| = D` oracle query program scanning all `k : Fin D` for `H k == target`. -/
-def exhaustiveSearchAux (D : Nat) (target : Fin C) :
+def exhaustiveSearchAux (D : Nat) {C : Nat} (target : Fin C) :
     (rem : Nat) → rem ≤ D → OracleComp (Fin D) (Fin C) Bool
   | 0, _ => .pure false
   | k + 1, hk =>
@@ -1434,9 +1475,10 @@ theorem exhaustiveSearchComp_bounded (D : Nat) {C : Nat} (target : Fin C) :
     | zero => intro _; trivial
     | succ k ih =>
       intro hk y
+      change QueryBounded k (if y == target then .pure true else exhaustiveSearchAux D target k _)
       by_cases hy : y == target
-      · simp [exhaustiveSearchAux, hy, QueryBounded]
-      · simp [exhaustiveSearchAux, hy]
+      · simp [hy, QueryBounded]
+      · simp [hy]
         exact ih (by omega)
   exact aux D (Nat.le_refl D)
 
@@ -1460,10 +1502,11 @@ theorem exhaustiveSearchComp_planted_true {D C : Nat} (H : Fin D → Fin C)
       simp only [exhaustiveSearchAux, evalOracleComp]
       let cur : Fin D := ⟨D - (k + 1), by omega⟩
       by_cases hEq : cur = x₀
-      · have hPin : pinOracle H x₀ target cur = target := by simp [pinOracle, hEq]
-        simp [hPin, evalOracleComp]
-      · by_cases hHit : pinOracle H x₀ target cur == target
-        · simp [hHit, evalOracleComp]
+      · have hPin : pinOracle H x₀ target ⟨D - (k + 1), by omega⟩ = target := by
+          dsimp [cur] at hEq; simp [pinOracle, hEq]
+        rw [hPin]; simp [evalOracleComp]
+      · by_cases hHit : pinOracle H x₀ target ⟨D - (k + 1), by omega⟩ == target
+        · rw [hHit]; simp [evalOracleComp]
         · simp only [hHit, Bool.false_eq_true, ↓reduceIte]
           have hValNe : D - (k + 1) ≠ x₀.1 := fun hv => hEq (Fin.ext hv)
           exact ih (by omega) (by omega)
@@ -1481,17 +1524,19 @@ theorem nonvacuity_dial_full_domain {D C : Nat} (hD : 0 < D) (hC : 0 < C) (targe
       (runOracleCompRO cod hne (exhaustiveSearchComp D target)
         (exhaustiveSearchComp_bounded D target) []).probEvent Prod.fst
     let zeroQueryProb :=
-      (runOracleCompRO cod hne (OracleComp.pure false : OracleComp (Fin D) (Fin C) Bool)
+      (runOracleCompRO (Q := 0) cod hne (OracleComp.pure false : OracleComp (Fin D) (Fin C) Bool)
         trivial []).probEvent Prod.fst
     QueryBounded D (exhaustiveSearchComp D target) ∧
     0 < winProbAtFullDom.num ∧
     0 < winProbAtFullDom.den ∧
     ¬ RatProb.le winProbAtFullDom RatProb.zero ∧
     zeroQueryProb.num = 0 := by
-  intro cod hne winProbAtFullDom zeroQueryProb
-  refine ⟨exhaustiveSearchComp_bounded D target, ?_, winProbAtFullDom.den_pos, ?_, rfl⟩
-  · -- Show `0 < winProbAtFullDom.num`: when the very first query `⟨0, hD⟩` receives `target ∈ cod`,
-    -- `exhaustiveSearchComp` immediately returns `true` with positive weight `1 * denRest > 0`!
+  let cod := finRangeList C
+  let hne := finRangeList_ne_nil hC
+  let winProbAtFullDom :=
+    (runOracleCompRO cod hne (exhaustiveSearchComp D target)
+      (exhaustiveSearchComp_bounded D target) []).probEvent Prod.fst
+  have hPosNum : 0 < winProbAtFullDom.num := by
     cases D with
     | zero => omega
     | succ d =>
@@ -1510,20 +1555,19 @@ theorem nonvacuity_dial_full_domain {D C : Nat} (hD : 0 < D) (hC : 0 < C) (targe
               exact List.mem_cons_of_mem _
                 (List.mem_map.mpr ⟨⟨v', Nat.lt_of_succ_lt_succ hv⟩, ih _, rfl⟩)
         exact auxMem target
+      let kCont : Fin C → FinDist (Bool × ROLog (Fin (d + 1)) (Fin C)) := fun y =>
+        runOracleCompRO cod hne
+          (if y == target then .pure true else exhaustiveSearchAux (d + 1) target d (by omega))
+          (by
+            by_cases hy : y == target
+            · simp [hy, QueryBounded]
+            · simp [hy]
+              have hb := exhaustiveSearchComp_bounded (d + 1) target
+              unfold exhaustiveSearchComp exhaustiveSearchAux at hb
+              simpa [hy] using hb y)
+          [(⟨(d + 1) - (d + 1), by omega⟩, y)]
       have hPosOnCod : ∀ (ys : List (Fin C)), target ∈ ys →
-          0 < eventMass Prod.fst
-            (FinDist.bindRaw (ys.map (fun y => (y, 1))) fun y =>
-              runOracleCompRO cod hne
-                (if y == target then .pure true else exhaustiveSearchAux (d + 1) target d (by omega))
-                (by
-                  by_cases hy : y == target
-                  · simp [hy, QueryBounded]
-                  · simp [hy]
-                    have hb := exhaustiveSearchComp_bounded (d + 1) target
-                    unfold exhaustiveSearchComp exhaustiveSearchAux at hb
-                    have hbT := hb y
-                    simpa [hy] using hbT)
-                [(⟨(d + 1) - (d + 1), by omega⟩, y)]).1 := by
+          0 < eventMass Prod.fst (FinDist.bindRaw (ys.map (fun y => (y, 1))) kCont).1 := by
         intro ys
         induction ys with
         | nil => intro hm; cases hm
@@ -1532,68 +1576,29 @@ theorem nonvacuity_dial_full_domain {D C : Nat} (hD : 0 < D) (hC : 0 < C) (targe
           simp only [List.map_cons, FinDist.bindRaw, Nat.one_mul,
             FinDist.eventMass_append, FinDist.eventMass_scaleSupport]
           rcases List.mem_cons.mp hm with rfl | hTail
-          · simp only [beq_self_eq_true, ↓reduceIte, runOracleCompRO, FinDist.pure,
-              eventMass, Nat.add_zero]
-            have hDenPos := FinDist.bindRaw_den_pos (ys.map (fun z => (z, 1))) _
-            exact Nat.lt_of_lt_of_le (by omega) (Nat.le_add_right _ _)
+          · have hKy : kCont target = FinDist.pure (true, [(⟨(d + 1) - (d + 1), by omega⟩, target)]) := by
+              dsimp only [kCont]
+              simp only [beq_self_eq_true, ↓reduceIte, runOracleCompRO]
+            rw [hKy]
+            dsimp only [FinDist.pure, FinDist.totalWeight, eventMass, weightSum]
+            simp only [↓reduceIte, Nat.add_zero]
+            have hDenPos := FinDist.bindRaw_den_pos (ys.map (fun z => (z, 1))) kCont
+            omega
           · have hRec := ihY hTail
-            have hTotPos : 0 < (_ : FinDist _).totalWeight := (_ : FinDist _).total_pos
+            have hTotPos : 0 < (kCont y).totalWeight := (kCont y).total_pos
             have hMulPos := Nat.mul_pos hTotPos hRec
             omega
       exact hPosOnCod cod hMemTarget
-  · -- Derive `¬ RatProb.le winProbAtFullDom RatProb.zero` from `0 < winProbAtFullDom.num`
-    -- by reusing the first conjunct proof via contradiction if `num * 1 ≤ 0 * den`
-    intro hLeZero
-    unfold RatProb.le RatProb.zero at hLeZero
-    simp only [Nat.mul_one, Nat.zero_mul] at hLeZero
-    -- Wait: let's prove `0 < winProbAtFullDom.num` once via a `have` before `refine`?
-    -- Even directly: `cases D` is already short, or let's check `hLeZero : winProbAtFullDom.num ≤ 0`:
-    cases D with
-    | zero => omega
-    | succ d =>
-      dsimp only [winProbAtFullDom, exhaustiveSearchComp] at hLeZero
-      simp only [exhaustiveSearchAux, roLookup, runOracleCompRO, FinDist.probEvent, FinDist.bind] at hLeZero
-      have hMemTarget : target ∈ cod := by
-        have auxMem : ∀ {n : Nat} (z : Fin n), z ∈ finRangeList n := by
-          intro n; induction n with
-          | zero => intro z; exact Fin.elim0 z
-          | succ m ih =>
-            intro ⟨v, hv⟩
-            cases v with
-            | zero => exact List.mem_cons_self
-            | succ v' =>
-              exact List.mem_cons_of_mem _ (List.mem_map.mpr ⟨⟨v', Nat.lt_of_succ_lt_succ hv⟩, ih _, rfl⟩)
-        exact auxMem target
-      have hPosOnCod : ∀ (ys : List (Fin C)), target ∈ ys →
-          0 < eventMass Prod.fst
-            (FinDist.bindRaw (ys.map (fun y => (y, 1))) fun y =>
-              runOracleCompRO cod hne
-                (if y == target then .pure true else exhaustiveSearchAux (d + 1) target d (by omega))
-                (by
-                  by_cases hy : y == target
-                  · simp [hy, QueryBounded]
-                  · simp [hy]
-                    have hb := exhaustiveSearchComp_bounded (d + 1) target
-                    unfold exhaustiveSearchComp exhaustiveSearchAux at hb
-                    simpa [hy] using hb y)
-                [(⟨(d + 1) - (d + 1), by omega⟩, y)]).1 := by
-        intro ys; induction ys with
-        | nil => intro hm; cases hm
-        | cons y ys ihY =>
-          intro hm
-          simp only [List.map_cons, FinDist.bindRaw, Nat.one_mul,
-            FinDist.eventMass_append, FinDist.eventMass_scaleSupport]
-          rcases List.mem_cons.mp hm with rfl | hTail
-          · simp only [beq_self_eq_true, ↓reduceIte, runOracleCompRO, FinDist.pure, eventMass, Nat.add_zero]
-            have hDenPos := FinDist.bindRaw_den_pos (ys.map (fun z => (z, 1))) _
-            omega
-          · have hMulPos := Nat.mul_pos (_ : FinDist _).total_pos (ihY hTail)
-            omega
-      have := hPosOnCod cod hMemTarget
-      omega
+  dsimp +zetaDelta only
+  refine ⟨exhaustiveSearchComp_bounded D target, hPosNum, winProbAtFullDom.den_pos, ?_, rfl⟩
+  intro hLeZero
+  unfold RatProb.le RatProb.zero at hLeZero
+  simp only [Nat.mul_one, Nat.zero_mul] at hLeZero
+  change winProbAtFullDom.num ≤ 0 at hLeZero
+  omega
 
-/-- `#tooth`: An unqueried blind commitment forgery (`log = []`) that happens to guess `H (.commit 99) = 0`
-    on a false statement is deterministically classified by `extractFromLog` into `.unqueriedGuess`! -/
+/-- Smoke test only: a one-round toy spec (accept iff the single challenge is `0`) used to
+    exercise `extractFromLog` below. The real instance is `sumcheckSpec`. -/
 def toyZeroSpec : FsIopSpec Unit Nat Nat Unit 1 4 where
   hCPos := by decide
   decodeWitness := id
@@ -1616,7 +1621,7 @@ def toyZeroSpec : FsIopSpec Unit Nat Nat Unit 1 4 where
       cases tl with
       | nil =>
         rcases hd with ⟨_, ch⟩
-        simp only [verifyIop] at hv
+        dsimp only at hv
         simp [hv]
       | cons _ _ => simp at hLen
   flip_count_le := fun _ w _ pref _ => by
@@ -1631,6 +1636,8 @@ def toyZeroSpec : FsIopSpec Unit Nat Nat Unit 1 4 where
       | cons _ _ =>
         simp [finRangeList]
 
+/-- On the smoke-test spec, a commitment forgery with an empty query log that happens to satisfy
+    `H (.commit 99) = 0` is classified by `extractFromLog` as `.unqueriedGuess`. -/
 #tooth tooth_unqueried_forgery_classified_as_unqueriedGuess :
     let H : FsDomain Unit Nat Unit 1 → Fin 4 := fun _ => ⟨0, by decide⟩
     let forgedProof : FsProof Nat Unit 4 := ⟨⟨0, by decide⟩, 99, [()]⟩
@@ -1667,20 +1674,16 @@ def extractBoundEnvelopeSpliceFromLog {P W : Type} [DecidableEq P]
     (hAcc : verifyBoundEnvelope expectedVk expectedCommit commitFn checkRel payload env = true)
     (hNe : payload ≠ splicedPayload) :
     BoundEnvelopeLogOutcome expectedVk expectedCommit commitFn checkRel splicedPayload env log :=
-  match classifySpliceAttempt hAcc hNe with
-  | .rejected hRej => .rejected hRej
-  | .collision col =>
+  match hSplice : verifyBoundEnvelope expectedVk expectedCommit commitFn checkRel splicedPayload env with
+  | false => .rejected hSplice
+  | true =>
     if hSplicedIn : splicedPayload ∈ log then
       .inLogCollision payload splicedPayload hPayloadInLog hSplicedIn hNe
-        ((verifyBoundEnvelope_sound hAcc).2.2.1.trans
-          (by
-            have := col.eq_digest
-            exact (verifyBoundEnvelope_sound hAcc).2.2.1.symm.trans col.eq_digest).symm ▸ col.eq_digest)
+        ((verifyBoundEnvelope_sound hAcc).2.2.1.trans (verifyBoundEnvelope_sound hSplice).2.2.1.symm)
     else
-      .unqueriedSplice hSplicedIn
-        ((verifyBoundEnvelope_sound hAcc).2.2.1 ▸ col.eq_digest.symm)
+      .unqueriedSplice hSplicedIn (verifyBoundEnvelope_sound hSplice).2.2.1
 
-/-- Disjunct-free `RatProb` bound on `BoundEnvelope` commitment collisions in the Random Oracle Model. -/
+/-- `RatProb` bound on `BoundEnvelope` commitment collisions against a classical random oracle. -/
 theorem boundEnvelope_ro_collision_ratProb {P α : Type} [DecidableEq P]
     (C : Nat) (hCPos : 0 < C) {Q : Nat}
     (adv : OracleComp P (Fin C) α) (hB : QueryBounded Q adv) :
@@ -1735,7 +1738,8 @@ def extractGuardedHolePortFromLog {Y : Type} [DecidableEq Y]
     else
       .unqueriedOpening (.inr col.fst) (H (.inr col.snd)) hl col.eq_digest
 
-/-- Disjunct-free `RatProb` bound on `GuardedHolePort` RO collisions across both `freeze` and `commit`. -/
+/-- `RatProb` bound on `GuardedHolePort` collisions of a classical random oracle across both
+    `freeze` and `commit`. -/
 theorem guardedHolePort_ro_collision_ratProb {Y α : Type} [DecidableEq Y]
     (C : Nat) (hCPos : 0 < C) {Q : Nat}
     (adv : OracleComp (PortRoDomain Y) (Fin C) α) (hB : QueryBounded Q adv) :
@@ -1745,67 +1749,1436 @@ theorem guardedHolePort_ro_collision_ratProb {Y α : Type} [DecidableEq Y]
       ⟨Q * (Q - 1), C, hCPos⟩ :=
   oracleCompRO_collision_ratProb C hCPos adv hB
 
-/-! ## 6. Two-Way QIPM Sponge Collision Bound vs. Black-Box QROM Collapse
+/-! ## 8. Reachable Outcomes of the Lazily-Sampled Classical Random Oracle -/
 
-Formalizes the constructive `RatProb` bound of Carolan & Majenz (*Compressed Permutation Oracles
-and Quantum Sponge Security*, Sept 2026, `arXiv:2609.28469`, Theorem 5.5) for `TurboSHAKE400`
-(`d = 400`, `c = 512`, `b = 1600`) at $T = 2^{65}$ ($q = 2^{64}$ quantum queries), alongside a
-`#tooth` refutation demonstrating that black-box QROM sponge indifferentiability (`O(q^9 / 2^{c/4})`)
-already exceeds `1` at $q = 2^{15}$ for $c = 512$.
--/
+namespace FinDist
 
-set_option exponentiation.threshold 8192 in
-section QipmSpongeBounds
+theorem scaleSupport_map_fst {α : Type} (c : Nat) (xs : List (α × Nat)) :
+    (scaleSupport c xs).map Prod.fst = xs.map Prod.fst := by
+  induction xs with
+  | nil => rfl
+  | cons hd _ ih =>
+    rcases hd with ⟨a, w⟩
+    simp [scaleSupport, ih]
 
-private theorem two_pow_pos : ∀ n : Nat, 0 < 2 ^ n
-  | 0 => by decide
-  | n + 1 => by
-    rw [Nat.pow_succ]
-    have h := two_pow_pos n
+/-- Every outcome of `d.bind k` comes from an outcome `a` of `d` and an outcome of `k a`. -/
+theorem mem_bindRaw_fst {α β : Type} (k : α → FinDist β) (b : β) :
+    ∀ (xs : List (α × Nat)), b ∈ (bindRaw xs k).1.map Prod.fst →
+      ∃ a, a ∈ xs.map Prod.fst ∧ b ∈ (k a).support.map Prod.fst
+  | [], h => by simp [bindRaw] at h
+  | (a, w) :: rest, h => by
+    simp only [bindRaw, List.map_append, List.mem_append, scaleSupport_map_fst] at h
+    rcases h with h | h
+    · exact ⟨a, List.mem_cons_self, h⟩
+    · obtain ⟨a', ha', hb⟩ := mem_bindRaw_fst k b rest h
+      exact ⟨a', List.mem_cons_of_mem _ ha', hb⟩
+
+/-- Event monotonicity on the support: if `p` implies `q` on every outcome of `d`,
+    then `Pr[p] ≤ Pr[q]`. -/
+theorem probEvent_le_of_imp {α : Type} (d : FinDist α) (p q : α → Bool)
+    (hImp : ∀ a, a ∈ d.support.map Prod.fst → p a = true → q a = true) :
+    RatProb.le (d.probEvent p) (d.probEvent q) := by
+  have aux : ∀ (xs : List (α × Nat)),
+      (∀ a, a ∈ xs.map Prod.fst → p a = true → q a = true) →
+      eventMass p xs ≤ eventMass q xs := by
+    intro xs
+    induction xs with
+    | nil => intro _; exact Nat.le_refl _
+    | cons hd tl ih =>
+      rcases hd with ⟨a, w⟩
+      intro h
+      have hTl := ih (fun a' ha' => h a' (List.mem_cons_of_mem _ ha'))
+      have hHd := h a List.mem_cons_self
+      simp only [eventMass]
+      cases hp : p a
+      · simp only [Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
+        omega
+      · rw [hHd hp]
+        simp only [↓reduceIte]
+        omega
+  exact Nat.mul_le_mul_right _ (aux d.support hImp)
+
+end FinDist
+
+theorem QueryBounded.mono {Dom Cod α : Type} :
+    ∀ {Q Q' : Nat} {prog : OracleComp Dom Cod α}, QueryBounded Q prog → Q ≤ Q' →
+      QueryBounded Q' prog
+  | _, _, .pure _, _, _ => by simp [QueryBounded]
+  | 0, _, .query _ _, h, _ => False.elim h
+  | _ + 1, 0, .query _ _, _, hLe => by omega
+  | _ + 1, _ + 1, .query _ _, h, hLe => fun y => QueryBounded.mono (h y) (by omega)
+
+theorem queryBounded_bind {Dom Cod α β : Type} {V : Nat}
+    (k : α → OracleComp Dom Cod β) (hK : ∀ x, QueryBounded V (k x)) :
+    ∀ {Q : Nat} (a : OracleComp Dom Cod α), QueryBounded Q a → QueryBounded (Q + V) (a.bind k)
+  | _, .pure x, _ => QueryBounded.mono (hK x) (by omega)
+  | 0, .query _ _, h => False.elim h
+  | Q + 1, .query _ next, h => by
+    have hEq : Q + 1 + V = (Q + V) + 1 := by omega
+    rw [hEq]
+    exact fun y => queryBounded_bind k hK (next y) (h y)
+
+/-- `RunsTo prog log ret lf`: some sequence of answers to the fresh (uncached) queries takes the
+    lazily-sampled execution of `prog` from cache `log` to return value `ret` and final cache `lf`.
+    Cached queries are answered from `log`, exactly as in `runOracleCompRO`. -/
+def RunsTo {Dom Cod α : Type} [DecidableEq Dom] :
+    OracleComp Dom Cod α → ROLog Dom Cod → α → ROLog Dom Cod → Prop
+  | .pure r, log, ret, lf => ret = r ∧ lf = log
+  | .query q next, log, ret, lf =>
+    match roLookup q log with
+    | some y => RunsTo (next y) log ret lf
+    | none => ∃ y, RunsTo (next y) ((q, y) :: log) ret lf
+
+/-- Every outcome in the support of `runOracleCompRO` is reachable in the sense of `RunsTo`. -/
+theorem runOracleCompRO_support {Dom Cod α : Type} [DecidableEq Dom]
+    (cod : List Cod) (hne : cod ≠ []) :
+    ∀ {Q : Nat} (prog : OracleComp Dom Cod α) (hB : QueryBounded Q prog) (log : ROLog Dom Cod)
+      (x : α × ROLog Dom Cod),
+      x ∈ (runOracleCompRO cod hne prog hB log).support.map Prod.fst → RunsTo prog log x.1 x.2
+  | _, .pure r, _, log, x, h => by
+    simp only [runOracleCompRO, FinDist.pure, List.map_cons, List.map_nil,
+      List.mem_singleton] at h
+    subst h
+    exact ⟨rfl, rfl⟩
+  | 0, .query _ _, hB, _, _, _ => False.elim hB
+  | Q + 1, .query q next, hB, log, x, h => by
+    simp only [runOracleCompRO] at h
+    simp only [RunsTo]
+    cases hLook : roLookup q log with
+    | some y =>
+      simp only [hLook] at h ⊢
+      exact runOracleCompRO_support cod hne (next y) (hB y) log x h
+    | none =>
+      simp only [hLook] at h ⊢
+      obtain ⟨y, _, hy⟩ := FinDist.mem_bindRaw_fst _ x _ h
+      exact ⟨y, runOracleCompRO_support cod hne (next y) (hB y) ((q, y) :: log) x hy⟩
+
+theorem roLookup_some_mem {Dom Cod : Type} [DecidableEq Dom] (q : Dom) (y : Cod) :
+    ∀ (log : ROLog Dom Cod), roLookup q log = some y → (q, y) ∈ log
+  | [], h => by simp [roLookup] at h
+  | (k, v) :: rest, h => by
+    simp only [roLookup] at h
+    by_cases hk : k = q
+    · subst hk
+      simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at h
+      subst h
+      exact List.mem_cons_self
+    · simp only [beq_eq_false_iff_ne.mpr hk, Bool.false_eq_true, ↓reduceIte] at h
+      exact List.mem_cons_of_mem _ (roLookup_some_mem q y rest h)
+
+/-- The cache only grows along a run. -/
+theorem runsTo_subset {Dom Cod α : Type} [DecidableEq Dom] :
+    ∀ (prog : OracleComp Dom Cod α) (log : ROLog Dom Cod) (ret : α) (lf : ROLog Dom Cod),
+      RunsTo prog log ret lf → ∀ e, e ∈ log → e ∈ lf
+  | .pure _, _, _, _, h, e, he => by
+    simp only [RunsTo] at h
+    rw [h.2]
+    exact he
+  | .query q next, log, ret, lf, h, e, he => by
+    simp only [RunsTo] at h
+    cases hLook : roLookup q log with
+    | some y =>
+      simp only [hLook] at h
+      exact runsTo_subset (next y) log ret lf h e he
+    | none =>
+      simp only [hLook] at h
+      obtain ⟨y, hy⟩ := h
+      exact runsTo_subset (next y) _ ret lf hy e (List.mem_cons_of_mem _ he)
+
+/-- A run through a query records that query's answer `y` in the final cache and continues
+    with `next y`. -/
+theorem runsTo_query {Dom Cod α : Type} [DecidableEq Dom]
+    {q : Dom} {next : Cod → OracleComp Dom Cod α} {log : ROLog Dom Cod} {ret : α}
+    {lf : ROLog Dom Cod} (h : RunsTo (.query q next) log ret lf) :
+    ∃ y log', (q, y) ∈ lf ∧ RunsTo (next y) log' ret lf := by
+  simp only [RunsTo] at h
+  cases hLook : roLookup q log with
+  | some y =>
+    simp only [hLook] at h
+    exact ⟨y, log, runsTo_subset _ _ _ _ h _ (roLookup_some_mem q y log hLook), h⟩
+  | none =>
+    simp only [hLook] at h
+    obtain ⟨y, hy⟩ := h
+    exact ⟨y, (q, y) :: log, runsTo_subset _ _ _ _ hy _ List.mem_cons_self, hy⟩
+
+/-- A run of `a.bind k` splits into a run of `a` followed by a run of the continuation. -/
+theorem runsTo_bind {Dom Cod α β : Type} [DecidableEq Dom] (k : α → OracleComp Dom Cod β) :
+    ∀ (a : OracleComp Dom Cod α) (log : ROLog Dom Cod) (ret : β) (lf : ROLog Dom Cod),
+      RunsTo (a.bind k) log ret lf → ∃ x l₁, RunsTo a log x l₁ ∧ RunsTo (k x) l₁ ret lf
+  | .pure x, log, _, _, h => ⟨x, log, ⟨rfl, rfl⟩, h⟩
+  | .query q next, log, ret, lf, h => by
+    simp only [OracleComp.bind, RunsTo] at h ⊢
+    cases hLook : roLookup q log with
+    | some y =>
+      simp only [hLook] at h ⊢
+      exact runsTo_bind k (next y) log ret lf h
+    | none =>
+      simp only [hLook] at h ⊢
+      obtain ⟨y, hy⟩ := h
+      obtain ⟨x, l₁, h₁, h₂⟩ := runsTo_bind k (next y) _ ret lf hy
+      exact ⟨x, l₁, ⟨y, h₁⟩, h₂⟩
+
+/-! ## 9. State-Restoration Step Bound over the Classical Random Oracle -/
+
+/-- `anyFreshHit badAt lf`: some entry `(q, y)` of the final cache `lf` was sampled into the bad
+    set `badAt rest q` determined by the cache `rest` as it stood when `q` was first asked. -/
+def anyFreshHit {Dom Cod : Type} (badAt : ROLog Dom Cod → Dom → Cod → Bool) :
+    ROLog Dom Cod → Bool
+  | [] => false
+  | (q, y) :: rest => badAt rest q y || anyFreshHit badAt rest
+
+/-- **State-restoration step bound (classical, lazily-sampled oracle).**
+    The adversary is an arbitrary `OracleComp` tree: it may ask any domain point at any time, so
+    it can return to any earlier partial transcript and extend it differently. The cache at the
+    time of a fresh query is the whole of the adversary's view, and the bad set `badAt log q` may
+    depend on it. If every such bad set has at most `b` elements of `cod`, then the probability
+    that any fresh answer among at most `Q` queries lands in its bad set is at most
+    `Q * b / |cod|`. -/
+theorem stateRestoration_freshHit_ratProb {Dom Cod α : Type} [DecidableEq Dom]
+    (cod : List Cod) (hne : cod ≠ [])
+    (badAt : ROLog Dom Cod → Dom → Cod → Bool) (b : Nat)
+    (hBadCard : ∀ (log : ROLog Dom Cod) (q : Dom), roLookup q log = none →
+      (cod.filter (badAt log q)).length ≤ b)
+    {Q : Nat} (prog : OracleComp Dom Cod α) (hB : QueryBounded Q prog) :
+    RatProb.le
+      ((runOracleCompRO cod hne prog hB []).probEvent (fun x => anyFreshHit badAt x.2))
+      ⟨Q * b, cod.length, List.length_pos_iff.mpr hne⟩ := by
+  have hGen := runOracleCompRO_bad_bound cod hne (anyFreshHit badAt) 0 b
+    (fun q log L hGood hFresh _ => by
+      have hEq : (fun y => anyFreshHit badAt ((q, y) :: log)) = badAt log q := by
+        funext y
+        simp [anyFreshHit, hGood]
+      rw [hEq]
+      have := hBadCard log q hFresh
+      omega)
+    prog hB [] 0 (Nat.le_refl 0)
+  simpa [anyFreshHit] using hGen
+
+/-! ## 10. Univariate Polynomials Modulo a Prime: Agreement-Count Bound -/
+
+/-- Primality as used here: `p ≥ 2` and the only divisors of `p` are `1` and `p`. -/
+def PrimeNat (p : Nat) : Prop := 2 ≤ p ∧ ∀ m : Nat, m ∣ p → m = 1 ∨ m = p
+
+theorem PrimeNat.int_dvd_mul {p : Nat} (hp : PrimeNat p) {u v : Int}
+    (h : (p : Int) ∣ u * v) (hu : ¬ (p : Int) ∣ u) : (p : Int) ∣ v := by
+  rw [Int.ofNat_dvd_left] at h hu ⊢
+  rw [Int.natAbs_mul] at h
+  have hCop : Nat.Coprime p u.natAbs := by
+    rcases hp.2 _ (Nat.gcd_dvd_left p u.natAbs) with h1 | hpEq
+    · exact h1
+    · have hd : p.gcd u.natAbs ∣ u.natAbs := Nat.gcd_dvd_right p u.natAbs
+      rw [hpEq] at hd
+      exact absurd hd hu
+  exact Nat.Coprime.dvd_of_dvd_mul_left hCop h
+
+/-- Horner evaluation of a coefficient list (constant term first) over `Int`. -/
+def pEval : List Int → Int → Int
+  | [], _ => 0
+  | c :: cs, x => c + x * pEval cs x
+
+def pAdd : List Int → List Int → List Int
+  | [], v => v
+  | a :: u, [] => a :: u
+  | a :: u, b :: v => (a + b) :: pAdd u v
+
+def pScale (a : Int) (u : List Int) : List Int := u.map (a * ·)
+
+theorem pEval_pAdd : ∀ (u v : List Int) (x : Int),
+    pEval (pAdd u v) x = pEval u x + pEval v x
+  | [], v, x => by simp [pAdd, pEval]
+  | a :: u, [], x => by simp [pAdd, pEval]
+  | a :: u, b :: v, x => by
+    simp only [pAdd, pEval, pEval_pAdd u v x, Int.mul_add]
     omega
 
-/-- Exact rational sum on `RatProb`. -/
-def RatProb.add (p q : RatProb) : RatProb :=
-  ⟨p.num * q.den + q.num * p.den, p.den * q.den, Nat.mul_pos p.denPos q.denPos⟩
+theorem pEval_pScale (a : Int) : ∀ (u : List Int) (x : Int),
+    pEval (pScale a u) x = a * pEval u x
+  | [], x => by simp [pScale, pEval]
+  | c :: u, x => by
+    have ih := pEval_pScale a u x
+    simp only [pScale, List.map_cons, pEval] at ih ⊢
+    rw [ih, Int.mul_add, Int.mul_left_comm]
 
-/-- Exact strict inequality `p.num / p.den < q.num / q.den` on `RatProb`. -/
-def RatProb.lt (p q : RatProb) : Prop :=
-  p.num * q.den < q.num * p.den
+theorem pAdd_length_le : ∀ (n : Nat) (u v : List Int),
+    u.length ≤ n → v.length ≤ n → (pAdd u v).length ≤ n
+  | _, [], v, _, hv => by simpa [pAdd] using hv
+  | _, a :: u, [], hu, _ => by simpa [pAdd] using hu
+  | 0, a :: u, b :: v, hu, _ => by simp at hu
+  | n + 1, a :: u, b :: v, hu, hv => by
+    simp only [pAdd, List.length_cons] at hu hv ⊢
+    have := pAdd_length_le n u v (by omega) (by omega)
+    omega
 
-instance (p q : RatProb) : Decidable (RatProb.lt p q) :=
-  inferInstanceAs (Decidable (p.num * q.den < q.num * p.den))
+theorem pScale_length (a : Int) (u : List Int) : (pScale a u).length = u.length := by
+  simp [pScale]
 
-/-- **Carolan & Majenz (`arXiv:2609.28469`, Theorem 5.5) Two-Way QIPM Sponge Collision Bound**:
-    `32 * T^3 / 2^d + 128 * T^3 / 2^c + 32768 * T^2 / 2^b` over exact `RatProb`. -/
-def qipmSpongeColBound (T d c b : Nat) : RatProb :=
-  RatProb.add
-    (RatProb.add
-      ⟨32 * T ^ 3, 2 ^ d, two_pow_pos d⟩
-      ⟨128 * T ^ 3, 2 ^ c, two_pow_pos c⟩)
-    ⟨32768 * T ^ 2, 2 ^ b, two_pow_pos b⟩
+/-- Quotient of `f` by `X - a` (synthetic division). -/
+def pQuot (a : Int) : List Int → List Int
+  | [] => []
+  | _ :: cs => pAdd cs (pScale a (pQuot a cs))
 
-/-- Black-box QROM sponge indifferentiability leading term `q^9 / 2^{c / 4}` (`arXiv:2504.16887`). -/
-def blackBoxQromSpongeIndiff (q c : Nat) : RatProb :=
-  ⟨q ^ 9, 2 ^ (c / 4), two_pow_pos (c / 4)⟩
+theorem pEval_pQuot (a : Int) : ∀ (f : List Int) (x : Int),
+    pEval f x - pEval f a = (x - a) * pEval (pQuot a f) x
+  | [], x => by simp [pEval, pQuot]
+  | c :: cs, x => by
+    have ih := pEval_pQuot a cs x
+    have hGa : pEval cs a = pEval cs x - (x - a) * pEval (pQuot a cs) x := by omega
+    simp only [pEval, pQuot, pEval_pAdd, pEval_pScale]
+    rw [hGa]
+    simp only [Int.mul_sub, Int.sub_mul, Int.mul_add, Int.mul_left_comm]
+    omega
 
-/-- **`TurboSHAKE400` Post-Quantum Collision Margin (`turboShake400_qipm_col_bound_at_2pow64`)**:
-    For `TurboSHAKE400` (`d = 400`, `c = 512`, `b = 1600`) at $T = 2^{65}$ ($q = 2^{64}$ quantum queries),
-    `qipmSpongeColBound < 1 / 2^{199} < 1 / 2^{128}` (> 199 bits of post-quantum collision security). -/
-theorem turboShake400_qipm_col_bound_at_2pow64 :
-    RatProb.lt (qipmSpongeColBound (2 ^ 65) 400 512 1600) ⟨1, 2 ^ 199, two_pow_pos 199⟩ ∧
-    RatProb.lt ⟨1, 2 ^ 199, two_pow_pos 199⟩ ⟨1, 2 ^ 128, two_pow_pos 128⟩ ∧
-    RatProb.lt (qipmSpongeColBound (2 ^ 65) 400 512 1600) ⟨1, 2 ^ 128, two_pow_pos 128⟩ := by
+theorem pQuot_length_le (a : Int) : ∀ (f : List Int), (pQuot a f).length ≤ f.length - 1
+  | [] => by simp [pQuot]
+  | _ :: cs => by
+    have ih := pQuot_length_le a cs
+    simp only [pQuot, List.length_cons, Nat.add_sub_cancel]
+    exact pAdd_length_le cs.length cs _ (Nat.le_refl _) (by rw [pScale_length]; omega)
+
+/-- **Root bound modulo a prime.** A coefficient list of length `≤ n + 1` (degree `≤ n`) that
+    vanishes modulo `p` at `n + 1` pairwise incongruent points vanishes modulo `p` everywhere. -/
+theorem poly_roots_bound {p : Nat} (hp : PrimeNat p) :
+    ∀ (n : Nat) (f : List Int), f.length ≤ n + 1 →
+      ∀ (roots : List Int), roots.length = n + 1 →
+        roots.Pairwise (fun a b => ¬ (p : Int) ∣ a - b) →
+        (∀ a, a ∈ roots → (p : Int) ∣ pEval f a) →
+        ∀ x, (p : Int) ∣ pEval f x
+  | 0, f, hf, roots, hLen, _, hRoot, x => by
+    match f, hf with
+    | [], _ => simp [pEval]
+    | [c], _ =>
+      match roots, hLen with
+      | [a], _ =>
+        have h := hRoot a List.mem_cons_self
+        simpa [pEval] using h
+    | _ :: _ :: _, hf => simp at hf
+  | n + 1, f, hf, roots, hLen, hPw, hRoot, x => by
+    match roots, hLen, hPw, hRoot with
+    | a :: rest, hLen, hPw, hRoot =>
+      have hPw' := List.pairwise_cons.mp hPw
+      have hQLen : (pQuot a f).length ≤ n + 1 := by
+        have := pQuot_length_le a f
+        omega
+      have hQ : ∀ y, (p : Int) ∣ pEval (pQuot a f) y :=
+        poly_roots_bound hp n (pQuot a f) hQLen rest (by simpa using hLen) hPw'.2
+          (fun b hb => by
+            have hFb := hRoot b (List.mem_cons_of_mem _ hb)
+            have hFa := hRoot a List.mem_cons_self
+            have hDiff : (p : Int) ∣ (b - a) * pEval (pQuot a f) b := by
+              rw [← pEval_pQuot]
+              exact Int.dvd_sub hFb hFa
+            have hNe : ¬ (p : Int) ∣ b - a := fun h => hPw'.1 b hb (by
+              have hNeg : a - b = -(b - a) := by omega
+              rw [hNeg]
+              exact Int.dvd_neg.mpr h)
+            exact hp.int_dvd_mul hDiff hNe)
+      have hEq : pEval f x = pEval f a + (x - a) * pEval (pQuot a f) x := by
+        have := pEval_pQuot a f x
+        omega
+      rw [hEq]
+      exact Int.dvd_add (hRoot a List.mem_cons_self)
+        (Int.dvd_trans (hQ x) (Int.dvd_mul_left _ _))
+
+/-- Congruence modulo `p` as a Boolean test. -/
+def congB (p : Nat) (a b : Int) : Bool := (a - b) % (p : Int) == 0
+
+theorem congB_iff {p : Nat} {a b : Int} : congB p a b = true ↔ (p : Int) ∣ a - b := by
+  simp [congB, Int.dvd_iff_emod_eq_zero]
+
+/-- Number of `i < n` with `R i = true`. -/
+def countBelow : (Nat → Bool) → Nat → Nat
+  | _, 0 => 0
+  | R, n + 1 => (if R 0 then 1 else 0) + countBelow (fun i => R (i + 1)) n
+
+theorem finRangeList_filter_length : ∀ (n : Nat) (R : Nat → Bool),
+    ((finRangeList n).filter (fun i => R i.1)).length = countBelow R n
+  | 0, _ => rfl
+  | n + 1, R => by
+    have ih := finRangeList_filter_length n (fun i => R (i + 1))
+    simp only [finRangeList, List.filter_cons, List.filter_map, countBelow]
+    cases R 0 <;> simp [Function.comp_def, ih] <;> omega
+
+theorem countBelow_add : ∀ (a b : Nat) (R : Nat → Bool),
+    countBelow R (a + b) = countBelow R a + countBelow (fun i => R (i + a)) b
+  | 0, b, R => by simp [countBelow]
+  | a + 1, b, R => by
+    have ih := countBelow_add a b (fun i => R (i + 1))
+    have hEq : a + 1 + b = (a + b) + 1 := by omega
+    rw [hEq]
+    simp only [countBelow, ih]
+    have hFun : (fun i => R (i + a + 1)) = (fun i => R (i + (a + 1))) := rfl
+    rw [hFun]
+    omega
+
+theorem countBelow_congr : ∀ (n : Nat) (R R' : Nat → Bool),
+    (∀ i, i < n → R i = R' i) → countBelow R n = countBelow R' n
+  | 0, _, _, _ => rfl
+  | n + 1, R, R', h => by
+    simp only [countBelow, h 0 (by omega)]
+    rw [countBelow_congr n (fun i => R (i + 1)) (fun i => R' (i + 1))
+      (fun i hi => h (i + 1) (by omega))]
+
+theorem countBelow_periodic (p : Nat) (R : Nat → Bool) : ∀ (k : Nat),
+    countBelow (fun i => R (i % p)) (p * k) = k * countBelow R p
+  | 0 => by simp [countBelow]
+  | k + 1 => by
+    have hEq : p * (k + 1) = p + p * k := by rw [Nat.mul_succ, Nat.add_comm]
+    rw [hEq, countBelow_add]
+    have hShift : (fun i => R ((i + p) % p)) = (fun i => R (i % p)) := by
+      funext i
+      rw [Nat.add_mod_right]
+    rw [hShift, countBelow_periodic p R k,
+      countBelow_congr p (fun i => R (i % p)) R (fun i hi => by rw [Nat.mod_eq_of_lt hi]),
+      Nat.succ_mul]
+    omega
+
+/-- Counting over a `p * k`-element hash range through residues modulo `p`: a predicate that
+    only depends on `ch % p` and holds for at most `d` residues holds for at most `d * k`
+    hash values. -/
+theorem residue_filter_count_le {p k d : Nat} (R : Nat → Bool) (hR : countBelow R p ≤ d)
+    (P : Fin (p * k) → Bool) (hP : ∀ ch, P ch = true → R (ch.1 % p) = true) :
+    ((finRangeList (p * k)).filter P).length ≤ d * k := by
+  have h1 := filter_imp_le (finRangeList (p * k)) hP
+  have h2 := finRangeList_filter_length (p * k) (fun i => R (i % p))
+  have h3 := countBelow_periodic p R k
+  have h4 : k * countBelow R p ≤ d * k := by
+    rw [Nat.mul_comm d k]
+    exact Nat.mul_le_mul_left k hR
+  omega
+
+/-- **Agreement-count bound (univariate Schwartz–Zippel modulo a prime).** Two coefficient lists
+    of length `≤ d + 1` that are incongruent modulo `p` at some point agree modulo `p` on at most
+    `d` of the residues `0, …, p - 1`. -/
+theorem agree_count_le {p : Nat} (hp : PrimeNat p) (d : Nat) (f g : List Int)
+    (hf : f.length ≤ d + 1) (hg : g.length ≤ d + 1)
+    (hNe : ∃ x : Int, ¬ (p : Int) ∣ pEval f x - pEval g x) :
+    countBelow (fun i => congB p (pEval f (i : Int)) (pEval g (i : Int))) p ≤ d := by
+  apply Nat.le_of_not_lt
+  intro hGt
+  let R : Nat → Bool := fun i => congB p (pEval f (i : Int)) (pEval g (i : Int))
+  let D : List Int := pAdd f (pScale (-1) g)
+  have hDEval : ∀ x, pEval D x = pEval f x - pEval g x := by
+    intro x
+    simp only [D, pEval_pAdd, pEval_pScale]
+    omega
+  have hDLen : D.length ≤ d + 1 := pAdd_length_le (d + 1) f _ hf (by rw [pScale_length]; exact hg)
+  let L := (finRangeList p).filter (fun i => R i.1)
+  have hLLen : L.length = countBelow R p := finRangeList_filter_length p R
+  let roots : List Int := (L.take (d + 1)).map (fun i => (i.1 : Int))
+  have hRootsLen : roots.length = d + 1 := by
+    have hLe : d + 1 ≤ L.length := by
+      rw [hLLen]
+      exact hGt
+    show ((L.take (d + 1)).map (fun i => (i.1 : Int))).length = d + 1
+    rw [List.length_map, List.length_take]
+    exact Nat.min_eq_left hLe
+  have hPw : roots.Pairwise (fun a b => ¬ (p : Int) ∣ a - b) := by
+    refine List.Pairwise.map _ ?_
+      ((finRangeList_nodup p).sublist ((List.take_sublist _ _).trans List.filter_sublist))
+    intro i j hij hDvd
+    have hZero := Int.eq_zero_of_dvd_of_natAbs_lt_natAbs hDvd (by
+      have := i.2
+      have := j.2
+      omega)
+    exact hij (Fin.ext (by omega))
+  have hRoot : ∀ a, a ∈ roots → (p : Int) ∣ pEval D a := by
+    intro a ha
+    obtain ⟨i, hi, rfl⟩ := List.mem_map.mp ha
+    have hiL : i ∈ L := List.mem_of_mem_take hi
+    have hRi : R i.1 = true := (List.mem_filter.mp hiL).2
+    rw [hDEval]
+    exact congB_iff.mp hRi
+  obtain ⟨x, hx⟩ := hNe
+  exact hx (hDEval x ▸ poly_roots_bound hp d D hDLen roots hRootsLen hPw hRoot x)
+
+/-! ## 11. Two-Round Sumcheck over a Committed Coefficient Table as an `FsIopSpec` -/
+
+theorem filter_length_le_of_witness {α : Type} (xs : List α) (P : α → Bool) (n : Nat)
+    (h : ∀ x, P x = true → (xs.filter P).length ≤ n) : (xs.filter P).length ≤ n := by
+  cases hF : xs.filter P with
+  | nil => exact Nat.zero_le n
+  | cons x rest =>
+    have hx : x ∈ xs.filter P := by rw [hF]; exact List.mem_cons_self
+    have hLe := h x (List.mem_filter.mp hx).2
+    rw [hF] at hLe
+    exact hLe
+
+theorem int_dvd_sub_symm {q a b : Int} (h : q ∣ a - b) : q ∣ b - a := by
+  have hNeg : b - a = -(a - b) := by omega
+  rw [hNeg]
+  exact Int.dvd_neg.mpr h
+
+theorem int_dvd_sub_trans {q a b c : Int} (h₁ : q ∣ a - b) (h₂ : q ∣ b - c) : q ∣ a - c := by
+  have hSum : a - c = (a - b) + (b - c) := by omega
+  rw [hSum]
+  exact Int.dvd_add h₁ h₂
+
+theorem int_dvd_sub_add {q a a' b b' : Int} (h₁ : q ∣ a - a') (h₂ : q ∣ b - b') :
+    q ∣ (a + b) - (a' + b') := by
+  have hSum : (a + b) - (a' + b') = (a - a') + (b - b') := by omega
+  rw [hSum]
+  exact Int.dvd_add h₁ h₂
+
+/-- `w(x₁, x₂) = Σ_i x₁^i · row_i(x₂)` for a table `w` of coefficient rows. -/
+def bivEval (w : List (List Int)) (x₁ x₂ : Int) : Int :=
+  pEval (w.map (fun row => pEval row x₂)) x₁
+
+/-- Sum of `w` over the Boolean square `{0,1}²`. -/
+def cubeSum (w : List (List Int)) : Int :=
+  bivEval w 0 0 + bivEval w 0 1 + bivEval w 1 0 + bivEval w 1 1
+
+/-- Individual degree `≤ d` in both variables: at most `d + 1` rows of at most `d + 1`
+    coefficients each. -/
+def tableShapeOk (d : Nat) (w : List (List Int)) : Bool :=
+  decide (w.length ≤ d + 1) && w.all (fun row => decide (row.length ≤ d + 1))
+
+theorem tableShapeOk_iff {d : Nat} {w : List (List Int)} :
+    tableShapeOk d w = true ↔ w.length ≤ d + 1 ∧ ∀ row, row ∈ w → row.length ≤ d + 1 := by
+  simp [tableShapeOk, List.all_eq_true]
+
+/-- The round-1 polynomial `X ↦ w(X, 0) + w(X, 1)`. -/
+def round1Poly (w : List (List Int)) : List Int :=
+  w.map (fun row => pEval row 0 + pEval row 1)
+
+/-- The round-2 polynomial `X ↦ w(r₁, X)`. -/
+def round2Poly (r₁ : Int) : List (List Int) → List Int
+  | [] => []
+  | row :: rest => pAdd row (pScale r₁ (round2Poly r₁ rest))
+
+theorem pEval_round1Poly : ∀ (w : List (List Int)) (x : Int),
+    pEval (round1Poly w) x = bivEval w x 0 + bivEval w x 1
+  | [], x => by simp [round1Poly, bivEval, pEval]
+  | row :: rest, x => by
+    have ih := pEval_round1Poly rest x
+    simp only [round1Poly, bivEval, List.map_cons, pEval] at ih ⊢
+    rw [ih, Int.mul_add]
+    omega
+
+theorem pEval_round2Poly (r₁ : Int) : ∀ (w : List (List Int)) (x : Int),
+    pEval (round2Poly r₁ w) x = bivEval w r₁ x
+  | [], x => by simp [round2Poly, bivEval, pEval]
+  | row :: rest, x => by
+    have ih := pEval_round2Poly r₁ rest x
+    simp only [round2Poly, pEval_pAdd, pEval_pScale, ih, bivEval, List.map_cons, pEval]
+
+theorem round2Poly_length_le (n : Nat) (r₁ : Int) : ∀ (w : List (List Int)),
+    (∀ row, row ∈ w → row.length ≤ n) → (round2Poly r₁ w).length ≤ n
+  | [], _ => Nat.zero_le n
+  | row :: rest, h => by
+    simp only [round2Poly]
+    refine pAdd_length_le n row _ (h row List.mem_cons_self) ?_
+    rw [pScale_length]
+    exact round2Poly_length_le n r₁ rest (fun r hr => h r (List.mem_cons_of_mem _ hr))
+
+/-- Field challenge derived from a hash output: reduction modulo `p`. -/
+def fch (p ch : Nat) : Int := ((ch % p : Nat) : Int)
+
+/-- Round-1 check: degree bound and `s₁(0) + s₁(1) ≡ c`. -/
+def scRound1Ok (p d : Nat) (c : Int) (s₁ : List Int) : Bool :=
+  decide (s₁.length ≤ d + 1) && congB p (pEval s₁ 0 + pEval s₁ 1) c
+
+/-- Round-2 check: degree bound and `s₂(0) + s₂(1) ≡ s₁(r₁)`. -/
+def scRound2Ok (p d : Nat) (s₁ : List Int) (r₁ : Int) (s₂ : List Int) : Bool :=
+  decide (s₂.length ≤ d + 1) && congB p (pEval s₂ 0 + pEval s₂ 1) (pEval s₁ r₁)
+
+/-- Final evaluation check against the opened table: `s₂(r₂) ≡ w(r₁, r₂)`. -/
+def scFinalOk (p : Nat) (w : List (List Int)) (r₁ : Int) (s₂ : List Int) (r₂ : Int) : Bool :=
+  congB p (pEval s₂ r₂) (bivEval w r₁ r₂)
+
+/-- The sumcheck relation: `w` has individual degree `≤ d` and sums to `c` modulo `p` over
+    `{0,1}²`. -/
+def sumcheckValid (p d : Nat) (c : Int) (w : List (List Int)) : Bool :=
+  tableShapeOk d w && congB p (cubeSum w) c
+
+/-- The two-round sumcheck verifier on a full transcript `[(s₁, ch₁), (s₂, ch₂)]`. -/
+def sumcheckVerify (p d : Nat) (c : Int) (w : List (List Int)) :
+    List (List Int × Nat) → Bool
+  | [(s₁, c₁), (s₂, c₂)] =>
+    tableShapeOk d w && scRound1Ok p d c s₁ && scRound2Ok p d s₁ (fch p c₁) s₂ &&
+      scFinalOk p w (fch p c₁) s₂ (fch p c₂)
+  | _ => false
+
+/-- Round-by-round state: the checks so far pass and the current reduced claim is true of `w`. -/
+def sumcheckLive (p d : Nat) (c : Int) (w : List (List Int)) :
+    List (List Int × Nat) → Bool
+  | [] => sumcheckValid p d c w
+  | [(s₁, c₁)] =>
+    tableShapeOk d w && scRound1Ok p d c s₁ &&
+      congB p (pEval s₁ (fch p c₁)) (bivEval w (fch p c₁) 0 + bivEval w (fch p c₁) 1)
+  | [a, b] => sumcheckVerify p d c w [a, b]
+  | _ => false
+
+/-- **Per-round bad sets of the sumcheck.** For any table `w`, prefix and next message `m`, the
+    hash values in `Fin (p * k)` whose residue modulo `p` turns a dead round-by-round state
+    live number at most `d * k`: such a residue is an agreement point of the prover's polynomial
+    `m` with the true round polynomial, and the two differ modulo `p`. -/
+theorem sumcheck_flip_count_le {p k d : Nat} (hp : PrimeNat p) (c : Int) (w : List (List Int))
+    (pref : List (List Int × Nat)) (m : List Int) :
+    ((finRangeList (p * k)).filter fun ch =>
+      !sumcheckLive p d c w pref && sumcheckLive p d c w (pref ++ [(m, ch.1)])).length ≤ d * k := by
+  apply filter_length_le_of_witness
+  intro ch₀ h₀
+  match pref, h₀ with
+  | [], h₀ =>
+    simp only [List.nil_append, sumcheckLive, Bool.and_eq_true, Bool.not_eq_true'] at h₀
+    obtain ⟨hV, ⟨hS, hR1⟩, _⟩ := h₀
+    simp only [scRound1Ok, Bool.and_eq_true, decide_eq_true_eq, congB_iff] at hR1
+    obtain ⟨hmLen, hmSum⟩ := hR1
+    have hgLen : (round1Poly w).length ≤ d + 1 := by
+      simpa [round1Poly] using (tableShapeOk_iff.mp hS).1
+    have hNe : ∃ x : Int, ¬ (p : Int) ∣ pEval m x - pEval (round1Poly w) x := by
+      by_cases h0 : (p : Int) ∣ pEval m 0 - pEval (round1Poly w) 0
+      · by_cases h1 : (p : Int) ∣ pEval m 1 - pEval (round1Poly w) 1
+        · exfalso
+          have hG : (p : Int) ∣ (pEval (round1Poly w) 0 + pEval (round1Poly w) 1) - c :=
+            int_dvd_sub_trans (int_dvd_sub_symm (int_dvd_sub_add h0 h1)) hmSum
+          have hCube : cubeSum w = pEval (round1Poly w) 0 + pEval (round1Poly w) 1 := by
+            rw [pEval_round1Poly, pEval_round1Poly]
+            simp only [cubeSum]
+            omega
+          have hValid : sumcheckValid p d c w = true := by
+            simp only [sumcheckValid, hS, Bool.true_and]
+            exact congB_iff.mpr (hCube ▸ hG)
+          rw [hV] at hValid
+          cases hValid
+        · exact ⟨1, h1⟩
+      · exact ⟨0, h0⟩
+    refine residue_filter_count_le _ (agree_count_le hp d m (round1Poly w) hmLen hgLen hNe) _ ?_
+    intro ch hch
+    simp only [List.nil_append, sumcheckLive, Bool.and_eq_true] at hch
+    have hAgree := hch.2.2
+    rw [← pEval_round1Poly] at hAgree
+    exact hAgree
+  | [(s₁, c₁)], h₀ =>
+    simp only [List.cons_append, List.nil_append, sumcheckLive, sumcheckVerify, Bool.and_eq_true,
+      Bool.not_eq_true'] at h₀
+    obtain ⟨hDead, ⟨⟨hS, hR1⟩, hR2⟩, _⟩ := h₀
+    have hDead' : congB p (pEval s₁ (fch p c₁))
+        (bivEval w (fch p c₁) 0 + bivEval w (fch p c₁) 1) = false := by
+      simpa [hS, hR1] using hDead
+    simp only [scRound2Ok, Bool.and_eq_true, decide_eq_true_eq, congB_iff] at hR2
+    obtain ⟨hmLen, hmSum⟩ := hR2
+    have hgLen : (round2Poly (fch p c₁) w).length ≤ d + 1 :=
+      round2Poly_length_le (d + 1) _ w (tableShapeOk_iff.mp hS).2
+    have hNe : ∃ x : Int, ¬ (p : Int) ∣ pEval m x - pEval (round2Poly (fch p c₁) w) x := by
+      by_cases h0 : (p : Int) ∣ pEval m 0 - pEval (round2Poly (fch p c₁) w) 0
+      · by_cases h1 : (p : Int) ∣ pEval m 1 - pEval (round2Poly (fch p c₁) w) 1
+        · exfalso
+          have hG := int_dvd_sub_trans (int_dvd_sub_symm hmSum) (int_dvd_sub_add h0 h1)
+          rw [pEval_round2Poly, pEval_round2Poly] at hG
+          rw [congB_iff.mpr hG] at hDead'
+          cases hDead'
+        · exact ⟨1, h1⟩
+      · exact ⟨0, h0⟩
+    refine residue_filter_count_le _
+      (agree_count_le hp d m (round2Poly (fch p c₁) w) hmLen hgLen hNe) _ ?_
+    intro ch hch
+    simp only [List.cons_append, List.nil_append, sumcheckLive, sumcheckVerify, Bool.and_eq_true,
+      scFinalOk] at hch
+    have hAgree := hch.2.2
+    rw [← pEval_round2Poly] at hAgree
+    exact hAgree
+  | a :: b :: rest, h₀ =>
+    exfalso
+    cases rest with
+    | nil => simp [sumcheckLive] at h₀
+    | cons _ _ => simp [sumcheckLive] at h₀
+
+/-- Two-round, two-variable sumcheck of individual degree `≤ d` over `F_p`, with hash range
+    `p * k` and challenges obtained by reducing hash outputs modulo `p`. The statement is the
+    claimed sum `c`; the committed opening and the witness are the coefficient table `w`. -/
+def sumcheckSpec (p k d : Nat) (hp : PrimeNat p) (hk : 0 < k) :
+    FsIopSpec Int (List (List Int)) (List (List Int)) (List Int) 2 (p * k) where
+  hCPos := Nat.mul_pos (Nat.lt_of_lt_of_le (by decide) hp.1) hk
+  decodeWitness := id
+  validWitness := sumcheckValid p d
+  verifyIop := sumcheckVerify p d
+  liveState := sumcheckLive p d
+  badCardMax := d * k
+  doomed_if_invalid := fun _ _ h => h
+  accept_implies_live := fun c w tr hLen hv => by
+    match tr, hLen with
+    | [], h => simp at h
+    | [_], h => simp at h
+    | [_, _], _ => exact hv
+    | _ :: _ :: _ :: _, h => simp at h
+  flip_count_le := fun c w _ pref m => sumcheck_flip_count_le hp c w pref m
+
+/-- Knowledge-soundness wrapper. `spec.invalidOpeningVariant` accepts exactly when `spec`
+    accepts and the opened input does not decode to a valid witness, and it declares every
+    statement false. Applying a false-statement soundness theorem to it bounds the event
+    "verifier accepts and the opened witness is invalid" for the original `spec`. -/
+def FsIopSpec.invalidOpeningVariant {Stmt OpenInput W Msg : Type} {numRounds C : Nat}
+    (spec : FsIopSpec Stmt OpenInput W Msg numRounds C) :
+    FsIopSpec Stmt OpenInput W Msg numRounds C where
+  hCPos := spec.hCPos
+  decodeWitness := spec.decodeWitness
+  validWitness := fun _ _ => false
+  verifyIop := fun stmt inp tr =>
+    spec.verifyIop stmt inp tr && !spec.validWitness stmt (spec.decodeWitness inp)
+  liveState := fun stmt w tr => spec.liveState stmt w tr && !spec.validWitness stmt w
+  badCardMax := spec.badCardMax
+  doomed_if_invalid := fun stmt w _ => by
+    cases hv : spec.validWitness stmt w
+    · simp [spec.doomed_if_invalid stmt w hv]
+    · simp
+  accept_implies_live := fun stmt inp tr hLen hv => by
+    simp only [Bool.and_eq_true] at hv ⊢
+    exact ⟨spec.accept_implies_live stmt inp tr hLen hv.1, hv.2⟩
+  flip_count_le := fun stmt w r pref m => by
+    cases hv : spec.validWitness stmt w
+    · simpa using spec.flip_count_le stmt w r pref m
+    · simp only [Bool.not_true, Bool.and_false]
+      rw [List.filter_eq_nil_iff.mpr (fun _ _ => by simp)]
+      exact Nat.zero_le _
+
+theorem verifyFs_invalidOpeningVariant {Stmt OpenInput W Msg : Type} {numRounds C : Nat}
+    (spec : FsIopSpec Stmt OpenInput W Msg numRounds C)
+    (H : FsDomain Stmt OpenInput Msg numRounds → Fin C)
+    (stmt : Stmt) (π : FsProof OpenInput Msg C) :
+    verifyFs spec.invalidOpeningVariant H stmt π =
+      (verifyFs spec H stmt π &&
+        !spec.validWitness stmt (spec.decodeWitness π.openInput)) := by
+  unfold verifyFs
+  cases buildFsTranscript H stmt π.anchor.1 0 [] π.messages with
+  | none => simp
+  | some tr => simp [FsIopSpec.invalidOpeningVariant, Bool.and_assoc]
+
+/-- **Classical-ROM bound on "accept with an invalid opening" for any `FsIopSpec`.**
+    The experiment `fsSoundnessDist spec.invalidOpeningVariant` outputs `true` exactly when the
+    Fiat–Shamir verifier of `spec` accepts the adversary's proof and the opened input is not a
+    valid witness (`verifyFs_invalidOpeningVariant`). No hypothesis on the statement. -/
+theorem straightLine_fs_invalidOpening_ratProb {Stmt OpenInput W Msg : Type}
+    [DecidableEq Stmt] [DecidableEq OpenInput] [DecidableEq Msg]
+    {numRounds C Q : Nat}
+    (spec : FsIopSpec Stmt OpenInput W Msg numRounds C) (stmt : Stmt)
+    (adv : OracleComp (FsDomain Stmt OpenInput Msg numRounds) (Fin C) (FsProof OpenInput Msg C))
+    (hAdv : QueryBounded Q adv) :
+    RatProb.le
+      ((fsSoundnessDist spec.invalidOpeningVariant stmt adv hAdv).probEvent id)
+      ⟨Q * (Q - 1) + Q * spec.badCardMax + (1 + numRounds * spec.badCardMax), C, spec.hCPos⟩ :=
+  straightLine_fs_soundness_ratProb spec.invalidOpeningVariant stmt (fun _ => rfl) adv hAdv
+
+/-- **Sumcheck with a flat hash commitment, classical ROM.** For every prime `p`, every `k ≥ 1`
+    (hash range `p * k`), every degree bound `d`, every claimed sum `c` and every `Q`-query
+    adversary, the probability that the Fiat–Shamir sumcheck verifier accepts while the opened
+    coefficient table is not a degree-`≤ d` table summing to `c` is at most
+    `(Q(Q-1) + Q·d·k + 1 + 2·d·k) / (p·k)`. -/
+theorem sumcheck_flat_fs_invalidOpening_ratProb {p k d Q : Nat} (hp : PrimeNat p) (hk : 0 < k)
+    (c : Int)
+    (adv : OracleComp (FsDomain Int (List (List Int)) (List Int) 2) (Fin (p * k))
+      (FsProof (List (List Int)) (List Int) (p * k)))
+    (hAdv : QueryBounded Q adv) :
+    RatProb.le
+      ((fsSoundnessDist (sumcheckSpec p k d hp hk).invalidOpeningVariant c adv hAdv).probEvent id)
+      ⟨Q * (Q - 1) + Q * (d * k) + (1 + 2 * (d * k)), p * k, (sumcheckSpec p k d hp hk).hCPos⟩ :=
+  straightLine_fs_invalidOpening_ratProb (sumcheckSpec p k d hp hk) c adv hAdv
+
+/-- The honest sumcheck messages pass every verifier check, whatever the challenges. -/
+theorem sumcheck_honest_verify {p d : Nat} {c : Int} {w : List (List Int)}
+    (hValid : sumcheckValid p d c w = true) (c₁ c₂ : Nat) :
+    sumcheckVerify p d c w
+      [(round1Poly w, c₁), (round2Poly (fch p c₁) w, c₂)] = true := by
+  simp only [sumcheckValid, Bool.and_eq_true] at hValid
+  obtain ⟨hS, hSum⟩ := hValid
+  have hShape := tableShapeOk_iff.mp hS
+  have hCube : cubeSum w = pEval (round1Poly w) 0 + pEval (round1Poly w) 1 := by
+    rw [pEval_round1Poly, pEval_round1Poly]
+    simp only [cubeSum]
+    omega
+  have h1 : scRound1Ok p d c (round1Poly w) = true := by
+    simp only [scRound1Ok, Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨by simpa [round1Poly] using hShape.1, hCube ▸ hSum⟩
+  have h2 : scRound2Ok p d (round1Poly w) (fch p c₁) (round2Poly (fch p c₁) w) = true := by
+    simp only [scRound2Ok, Bool.and_eq_true, decide_eq_true_eq, congB_iff]
+    refine ⟨round2Poly_length_le (d + 1) _ w hShape.2, ?_⟩
+    rw [pEval_round2Poly, pEval_round2Poly, pEval_round1Poly, Int.sub_self]
+    exact Int.dvd_zero _
+  have h3 : scFinalOk p w (fch p c₁) (round2Poly (fch p c₁) w) (fch p c₂) = true := by
+    simp only [scFinalOk, congB_iff]
+    rw [pEval_round2Poly, Int.sub_self]
+    exact Int.dvd_zero _
+  simp [sumcheckVerify, hS, h1, h2, h3]
+
+/-- The honest Fiat–Shamir prover for `sumcheckSpec` against a fixed oracle `H`. -/
+def sumcheckHonestProof (p k : Nat)
+    (H : FsDomain Int (List (List Int)) (List Int) 2 → Fin (p * k))
+    (c : Int) (w : List (List Int)) : FsProof (List (List Int)) (List Int) (p * k) :=
+  let anchor := H (.commit w)
+  let s₁ := round1Poly w
+  let r₁ := fch p (H (.challenge c anchor.1 ⟨0, by decide⟩ [] s₁)).1
+  ⟨anchor, w, [s₁, round2Poly r₁ w]⟩
+
+/-- **Completeness (flat commitment).** For every oracle `H` and every valid table `w`, the
+    honest proof verifies. -/
+theorem sumcheck_flat_completeness {p k d : Nat} (hp : PrimeNat p) (hk : 0 < k)
+    (H : FsDomain Int (List (List Int)) (List Int) 2 → Fin (p * k))
+    (c : Int) (w : List (List Int)) (hValid : sumcheckValid p d c w = true) :
+    verifyFs (sumcheckSpec p k d hp hk) H c (sumcheckHonestProof p k H c w) = true := by
+  simp [verifyFs, sumcheckHonestProof, buildFsTranscript, sumcheckSpec,
+    sumcheck_honest_verify hValid]
+
+/-- State-dependent bad set of a fresh Fiat–Shamir challenge query: the answers that flip the
+    round-by-round state of the witness committed under the query's anchor in the current
+    cache `log`. Commitment queries have an empty bad set. -/
+def fsChallengeBadAt {Stmt OpenInput W Msg : Type} [DecidableEq Stmt] {numRounds C : Nat}
+    (spec : FsIopSpec Stmt OpenInput W Msg numRounds C) (stmt : Stmt)
+    (log : ROLog (FsDomain Stmt OpenInput Msg numRounds) (Fin C)) :
+    FsDomain Stmt OpenInput Msg numRounds → Fin C → Bool
+  | .commit _, _ => false
+  | .challenge s anchor r pref m, y =>
+    (s == stmt) &&
+    match findCommitByAnchor anchor log with
+    | some inp => spec.isBadChallenge stmt (spec.decodeWitness inp) r pref m y
+    | none => false
+
+/-- **State-restoration bound for any `FsIopSpec` (classical ROM).** A `Q`-query adversary may
+    query partial transcripts `(anchor, round, prefix, message)` in any order and as often as it
+    likes. The probability that some fresh challenge lands in the bad set of the witness
+    committed under its anchor at that moment is at most `Q * badCardMax / C`. -/
+theorem fs_stateRestoration_ratProb {Stmt OpenInput W Msg α : Type}
+    [DecidableEq Stmt] [DecidableEq OpenInput] [DecidableEq Msg]
+    {numRounds C Q : Nat}
+    (spec : FsIopSpec Stmt OpenInput W Msg numRounds C) (stmt : Stmt)
+    (adv : OracleComp (FsDomain Stmt OpenInput Msg numRounds) (Fin C) α)
+    (hAdv : QueryBounded Q adv) :
+    RatProb.le
+      ((runOracleCompRO (finRangeList C) (finRangeList_ne_nil spec.hCPos) adv hAdv []).probEvent
+        (fun x => anyFreshHit (fsChallengeBadAt spec stmt) x.2))
+      ⟨Q * spec.badCardMax, C, spec.hCPos⟩ := by
+  have hGen := stateRestoration_freshHit_ratProb (finRangeList C)
+    (finRangeList_ne_nil spec.hCPos) (fsChallengeBadAt spec stmt) spec.badCardMax
+    (fun log q _ => by
+      cases q with
+      | commit inp =>
+        rw [List.filter_eq_nil_iff.mpr (fun _ _ => by simp [fsChallengeBadAt])]
+        exact Nat.zero_le _
+      | challenge s anchor r pref m =>
+        by_cases hs : s = stmt
+        · subst hs
+          cases hFind : findCommitByAnchor anchor log with
+          | none =>
+            rw [List.filter_eq_nil_iff.mpr (fun _ _ => by simp [fsChallengeBadAt, hFind])]
+            exact Nat.zero_le _
+          | some inp =>
+            have hLe := spec.flip_count_le s (spec.decodeWitness inp) r pref m
+            have hEq : fsChallengeBadAt spec s log (.challenge s anchor r pref m) =
+                fun ch => !spec.liveState s (spec.decodeWitness inp) pref &&
+                  spec.liveState s (spec.decodeWitness inp) (pref ++ [(m, ch.1)]) := by
+              funext ch
+              simp [fsChallengeBadAt, hFind, FsIopSpec.isBadChallenge]
+            rw [hEq]
+            exact hLe
+        · rw [List.filter_eq_nil_iff.mpr (fun _ _ => by
+            simp [fsChallengeBadAt, beq_eq_false_iff_ne.mpr hs])]
+          exact Nat.zero_le _)
+    adv hAdv
+  simpa [finRangeList_length] using hGen
+
+/-- **State-restoration bound for the sumcheck: the `Q * d / p` term.** Against the two-round
+    sumcheck over `F_p` with hash range `p * k`, the probability that any of at most `Q` queries
+    draws a fresh challenge at which a wrong round polynomial agrees with the true one for the
+    table committed under the query's anchor is at most `Q * d / p`. -/
+theorem sumcheck_stateRestoration_ratProb {α : Type} {p k d Q : Nat}
+    (hp : PrimeNat p) (hk : 0 < k) (c : Int)
+    (adv : OracleComp (FsDomain Int (List (List Int)) (List Int) 2) (Fin (p * k)) α)
+    (hAdv : QueryBounded Q adv) :
+    RatProb.le
+      ((runOracleCompRO (finRangeList (p * k))
+          (finRangeList_ne_nil (sumcheckSpec p k d hp hk).hCPos) adv hAdv []).probEvent
+        (fun x => anyFreshHit (fsChallengeBadAt (sumcheckSpec p k d hp hk) c) x.2))
+      ⟨Q * d, p, Nat.lt_of_lt_of_le (by decide) hp.1⟩ := by
+  refine RatProb.le_trans (fs_stateRestoration_ratProb (sumcheckSpec p k d hp hk) c adv hAdv) ?_
+  show Q * (d * k) * p ≤ Q * d * (p * k)
+  exact Nat.le_of_eq (by ac_rfl)
+
+/-! ## 12. Two-Leaf Merkle Commitment Hashed by the Same Classical Random Oracle -/
+
+/-- Hash inputs of a two-leaf Merkle tree: a leaf, or an inner node holding two child digests. -/
+inductive MerkleNode (Leaf : Type) : Type where
+  | leaf (l : Leaf)
+  | inner (dl dr : Nat)
+  deriving DecidableEq, Repr
+
+/-- Oracle domain of the Merkle-committed protocol: the commitment slot of `FsDomain` carries
+    Merkle nodes, so leaf hashes, the node hash and the Fiat–Shamir challenges are all answered
+    by one random oracle. -/
+abbrev MerkleFsDomain (Stmt Leaf Msg : Type) (numRounds : Nat) : Type :=
+  FsDomain Stmt (MerkleNode Leaf) Msg numRounds
+
+/-- Fiat–Shamir round loop of the Merkle-committed verifier, with challenges bound to `root`. -/
+def merkleRoundsComp {Stmt Leaf Msg : Type} {numRounds C : Nat}
+    (fin : List (Msg × Nat) → Bool) (stmt : Stmt) (root : Nat) :
+    Nat → List (Msg × Nat) → List Msg →
+    OracleComp (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C) Bool
+  | _, pref, [] => .pure (fin pref)
+  | cur, pref, m :: ms =>
+    if hLt : cur < numRounds then
+      .query (.challenge stmt root ⟨cur, hLt⟩ pref m) fun ch =>
+        merkleRoundsComp fin stmt root (cur + 1) (pref ++ [(m, ch.1)]) ms
+    else
+      .pure false
+
+/-- Verifier of the Merkle-committed Fiat–Shamir protocol. The proof opens both leaves; the
+    verifier hashes each leaf, hashes the two digests, compares the result with the claimed
+    root, and then runs the Fiat–Shamir rounds bound to that root (`numRounds + 3` queries). -/
+def merkleVerifyComp {Stmt Leaf W Msg : Type} {numRounds C : Nat}
+    (spec : FsIopSpec Stmt (Leaf × Leaf) W Msg numRounds C)
+    (stmt : Stmt) (π : FsProof (Leaf × Leaf) Msg C) :
+    OracleComp (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C) Bool :=
+  if π.messages.length == numRounds then
+    .query (.commit (.leaf π.openInput.1)) fun da =>
+    .query (.commit (.leaf π.openInput.2)) fun db =>
+    .query (.commit (.inner da.1 db.1)) fun root =>
+      if root == π.anchor then
+        merkleRoundsComp (spec.verifyIop stmt π.openInput) stmt π.anchor.1 0 [] π.messages
+      else
+        .pure false
+  else
+    .pure false
+
+theorem merkleRoundsComp_bounded {Stmt Leaf Msg : Type} {numRounds C : Nat}
+    (fin : List (Msg × Nat) → Bool) (stmt : Stmt) (root : Nat) :
+    ∀ (cur : Nat) (pref : List (Msg × Nat)) (ms : List Msg),
+      QueryBounded ms.length
+        (merkleRoundsComp (Leaf := Leaf) (numRounds := numRounds) (C := C) fin stmt root cur pref ms)
+  | _, _, [] => trivial
+  | cur, pref, m :: ms => by
+    simp only [merkleRoundsComp, List.length_cons]
+    by_cases hLt : cur < numRounds
+    · simp only [hLt, ↓reduceDIte]
+      exact fun ch => merkleRoundsComp_bounded fin stmt root (cur + 1) (pref ++ [(m, ch.1)]) ms
+    · simp [hLt, QueryBounded]
+
+theorem merkleVerifyComp_bounded {Stmt Leaf W Msg : Type} {numRounds C : Nat}
+    (spec : FsIopSpec Stmt (Leaf × Leaf) W Msg numRounds C)
+    (stmt : Stmt) (π : FsProof (Leaf × Leaf) Msg C) :
+    QueryBounded (numRounds + 3) (merkleVerifyComp spec stmt π) := by
+  unfold merkleVerifyComp
+  by_cases hLen : π.messages.length = numRounds
+  · simp only [beq_iff_eq.mpr hLen, ↓reduceIte]
+    intro da db root
+    by_cases hEq : root = π.anchor
+    · simp only [beq_iff_eq.mpr hEq, ↓reduceIte]
+      simpa only [hLen] using
+        merkleRoundsComp_bounded (spec.verifyIop stmt π.openInput) stmt π.anchor.1 0 [] π.messages
+    · simp [beq_eq_false_iff_ne.mpr hEq, QueryBounded]
+  · simp only [beq_eq_false_iff_ne.mpr hLen, Bool.false_eq_true, ↓reduceIte, QueryBounded]
+
+/-- The whole experiment as one oracle computation: run the adversary, then the verifier on its
+    output, and return the proof together with the verdict. -/
+def merkleFsExperiment {Stmt Leaf W Msg : Type} {numRounds C : Nat}
+    (spec : FsIopSpec Stmt (Leaf × Leaf) W Msg numRounds C) (stmt : Stmt)
+    (adv : OracleComp (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C)
+      (FsProof (Leaf × Leaf) Msg C)) :
+    OracleComp (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C)
+      (FsProof (Leaf × Leaf) Msg C × Bool) :=
+  adv.bind fun π => (merkleVerifyComp spec stmt π).bind fun b => .pure (π, b)
+
+theorem merkleFsExperiment_bounded {Stmt Leaf W Msg : Type} {numRounds C Q : Nat}
+    (spec : FsIopSpec Stmt (Leaf × Leaf) W Msg numRounds C) (stmt : Stmt)
+    (adv : OracleComp (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C)
+      (FsProof (Leaf × Leaf) Msg C))
+    (hAdv : QueryBounded Q adv) :
+    QueryBounded (Q + (numRounds + 3)) (merkleFsExperiment spec stmt adv) :=
+  queryBounded_bind _ (fun π =>
+    queryBounded_bind (V := 0) _ (fun _ => by simp [QueryBounded])
+      (merkleVerifyComp spec stmt π) (merkleVerifyComp_bounded spec stmt π)) adv hAdv
+
+/-- Digests that a query commits to having seen: the children of an inner node, and the root a
+    challenge query is bound to. -/
+def digestMentions {Stmt Leaf Msg : Type} {numRounds : Nat} :
+    MerkleFsDomain Stmt Leaf Msg numRounds → List Nat
+  | .commit (.leaf _) => []
+  | .commit (.inner dl dr) => [dl, dr]
+  | .challenge _ root _ _ _ => [root]
+
+/-- Most recent query in the cache whose answer is the digest `d`. -/
+def findKeyByDigest {Dom : Type} {C : Nat} (d : Nat) : ROLog Dom (Fin C) → Option Dom
+  | [] => none
+  | (q, y) :: rest => if y.1 == d then some q else findKeyByDigest d rest
+
+/-- Straight-line extractor: read the two leaves under `root` off the query cache. -/
+def merkleExtract {Stmt Leaf Msg : Type} {numRounds C : Nat} (root : Nat)
+    (log : ROLog (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C)) : Option (Leaf × Leaf) :=
+  match findKeyByDigest root log with
+  | some (.commit (.inner dl dr)) =>
+    match findKeyByDigest dl log, findKeyByDigest dr log with
+    | some (.commit (.leaf a)), some (.commit (.leaf b)) => some (a, b)
+    | _, _ => none
+  | _ => none
+
+/-- Bad set of a fresh query given the cache `rest`: for a challenge query on `stmt`, the
+    answers that flip the round-by-round state of the witness extracted under its root. -/
+def merkleFlipHead {Stmt Leaf W Msg : Type} [DecidableEq Stmt] {numRounds C : Nat}
+    (spec : FsIopSpec Stmt (Leaf × Leaf) W Msg numRounds C) (stmt : Stmt)
+    (rest : ROLog (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C)) :
+    MerkleFsDomain Stmt Leaf Msg numRounds → Fin C → Bool
+  | .commit _, _ => false
+  | .challenge s root r pref m, y =>
+    (s == stmt) &&
+    match merkleExtract root rest with
+    | some ab => spec.isBadChallenge stmt (spec.decodeWitness ab) r pref m y
+    | none => false
+
+/-- Bad event on a query cache (newest entry first): some fresh answer repeated an earlier
+    answer, or equalled a digest already mentioned by an earlier query, or landed in the
+    challenge bad set `merkleFlipHead`. -/
+def merkleBadLog {Stmt Leaf W Msg : Type} [DecidableEq Stmt] {numRounds C : Nat}
+    (spec : FsIopSpec Stmt (Leaf × Leaf) W Msg numRounds C) (stmt : Stmt) :
+    ROLog (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C) → Bool
+  | [] => false
+  | (q, y) :: rest =>
+    rest.any (fun e => e.2 == y) ||
+    rest.any (fun e => (digestMentions e.1).any (· == y.1)) ||
+    merkleFlipHead spec stmt rest q y ||
+    merkleBadLog spec stmt rest
+
+theorem filter_fin_val_any_le {C : Nat} (ns : List Nat) :
+    ((finRangeList C).filter (fun y : Fin C => ns.any (· == y.1))).length ≤ ns.length := by
+  let finNs : List (Fin C) := ns.filterMap (fun a => if ha : a < C then some ⟨a, ha⟩ else none)
+  have hFinLen : finNs.length ≤ ns.length := List.length_filterMap_le _ _
+  have hImp : ∀ y : Fin C, ns.any (· == y.1) = true → finNs.any (· == y) = true := by
+    intro y hy
+    simp only [List.any_eq_true, beq_iff_eq] at hy
+    rcases hy with ⟨a, haMem, rfl⟩
+    exact List.any_eq_true.mpr
+      ⟨y, List.mem_filterMap.mpr ⟨y.1, haMem, by simp [y.2]⟩, beq_self_eq_true y⟩
+  have h1 := filter_imp_le (finRangeList C) hImp
+  have h2 := filter_mem_length_le_of_nodup (finRangeList_nodup C) finNs
+  omega
+
+private theorem merkleBadLog_step_hits {Stmt Leaf W Msg : Type}
+    [DecidableEq Stmt] [DecidableEq Leaf] [DecidableEq Msg] {numRounds C : Nat}
+    (spec : FsIopSpec Stmt (Leaf × Leaf) W Msg numRounds C) (stmt : Stmt)
+    (q : MerkleFsDomain Stmt Leaf Msg numRounds)
+    (log : ROLog (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C)) (L : Nat)
+    (hGood : merkleBadLog spec stmt log = false)
+    (_hFresh : roLookup q log = none)
+    (hLen : log.length ≤ L) :
+    ((finRangeList C).filter (fun y => merkleBadLog spec stmt ((q, y) :: log))).length ≤
+      2 * 2 * L + spec.badCardMax := by
+  have hEqPred : (fun y : Fin C => merkleBadLog spec stmt ((q, y) :: log)) =
+      (fun y => (log.any (fun e => e.2 == y) ||
+        log.any (fun e => (digestMentions e.1).any (· == y.1))) ||
+        merkleFlipHead spec stmt log q y) := by
+    funext y
+    simp only [merkleBadLog, hGood, Bool.or_false]
+  rw [hEqPred]
+  have hSplit₁ := filter_or_le
+    (fun y : Fin C => log.any (fun e => e.2 == y) ||
+      log.any (fun e => (digestMentions e.1).any (· == y.1)))
+    (fun y : Fin C => merkleFlipHead spec stmt log q y) (finRangeList C)
+  have hSplit₂ := filter_or_le
+    (fun y : Fin C => log.any (fun e => e.2 == y))
+    (fun y : Fin C => log.any (fun e => (digestMentions e.1).any (· == y.1))) (finRangeList C)
+  have hCollLe : ((finRangeList C).filter (fun y : Fin C => log.any (fun e => e.2 == y))).length
+      ≤ L := by
+    have hImp : ∀ y : Fin C, log.any (fun e => e.2 == y) = true →
+        (log.map Prod.snd).any (· == y) = true := by
+      intro y hy
+      simp only [List.any_eq_true, beq_iff_eq] at hy
+      rcases hy with ⟨e, hMem, rfl⟩
+      exact List.any_eq_true.mpr ⟨e.2, List.mem_map.mpr ⟨e, hMem, rfl⟩, beq_self_eq_true _⟩
+    have h1 := filter_imp_le (finRangeList C) hImp
+    have h2 := filter_mem_length_le_of_nodup (finRangeList_nodup C) (log.map Prod.snd)
+    simp only [List.length_map] at h2
+    omega
+  have hMentLe : ((finRangeList C).filter
+      (fun y : Fin C => log.any (fun e => (digestMentions e.1).any (· == y.1)))).length
+      ≤ 2 * L := by
+    let ns : List Nat := log.flatMap (fun e => digestMentions e.1)
+    have hNsLen : ∀ (l : ROLog (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C)),
+        (l.flatMap (fun e => digestMentions e.1)).length ≤ 2 * l.length := by
+      intro l
+      induction l with
+      | nil => simp
+      | cons e l ih =>
+        have hE : (digestMentions e.1).length ≤ 2 := by
+          rcases e with ⟨k, _⟩
+          cases k with
+          | commit n => cases n <;> simp [digestMentions]
+          | challenge _ _ _ _ _ => simp [digestMentions]
+        simp only [List.flatMap_cons, List.length_append, List.length_cons]
+        omega
+    have hImp : ∀ y : Fin C, log.any (fun e => (digestMentions e.1).any (· == y.1)) = true →
+        ns.any (· == y.1) = true := by
+      intro y hy
+      simp only [List.any_eq_true, beq_iff_eq] at hy
+      rcases hy with ⟨e, hMem, a, haMem, haEq⟩
+      exact List.any_eq_true.mpr
+        ⟨a, List.mem_flatMap.mpr ⟨e, hMem, haMem⟩, by simp [haEq]⟩
+    have h1 := filter_imp_le (finRangeList C) hImp
+    have h2 := filter_fin_val_any_le (C := C) ns
+    have h3 : ns.length ≤ 2 * log.length := hNsLen log
+    omega
+  have hFlipLe : ((finRangeList C).filter
+      (fun y : Fin C => merkleFlipHead spec stmt log q y)).length ≤ spec.badCardMax := by
+    cases q with
+    | commit n =>
+      rw [List.filter_eq_nil_iff.mpr (fun _ _ => by simp [merkleFlipHead])]
+      exact Nat.zero_le _
+    | challenge s root r pref m =>
+      by_cases hs : s = stmt
+      · subst hs
+        cases hExt : merkleExtract root log with
+        | none =>
+          rw [List.filter_eq_nil_iff.mpr (fun _ _ => by simp [merkleFlipHead, hExt])]
+          exact Nat.zero_le _
+        | some ab =>
+          have hLe := spec.flip_count_le s (spec.decodeWitness ab) r pref m
+          have hEq : (fun y : Fin C => merkleFlipHead spec s log (.challenge s root r pref m) y) =
+              fun ch => !spec.liveState s (spec.decodeWitness ab) pref &&
+                spec.liveState s (spec.decodeWitness ab) (pref ++ [(m, ch.1)]) := by
+            funext ch
+            simp [merkleFlipHead, hExt, FsIopSpec.isBadChallenge]
+          rw [hEq]
+          exact hLe
+      · rw [List.filter_eq_nil_iff.mpr (fun _ _ => by
+          simp [merkleFlipHead, beq_eq_false_iff_ne.mpr hs])]
+        exact Nat.zero_le _
+  omega
+
+private theorem merkleBadLog_suffix {Stmt Leaf W Msg : Type} [DecidableEq Stmt]
+    {numRounds C : Nat}
+    (spec : FsIopSpec Stmt (Leaf × Leaf) W Msg numRounds C) (stmt : Stmt) :
+    ∀ (s t : ROLog (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C)),
+      merkleBadLog spec stmt (s ++ t) = false → merkleBadLog spec stmt t = false
+  | [], _, h => h
+  | (_, _) :: s, t, h => by
+    simp only [List.cons_append, merkleBadLog, Bool.or_eq_false_iff] at h
+    exact merkleBadLog_suffix spec stmt s t h.2
+
+/-- In a cache that is not bad, an entry whose answer is mentioned by a query lying in the
+    suffix `t` (the older part) itself lies in `t`: digests are produced before they are used. -/
+private theorem merkle_mention_older {Stmt Leaf W Msg : Type} [DecidableEq Stmt]
+    {numRounds C : Nat}
+    (spec : FsIopSpec Stmt (Leaf × Leaf) W Msg numRounds C) (stmt : Stmt)
+    (k : MerkleFsDomain Stmt Leaf Msg numRounds) (v : Fin C)
+    (q : MerkleFsDomain Stmt Leaf Msg numRounds) (y : Fin C)
+    (hMent : y.1 ∈ digestMentions k) :
+    ∀ (s t : ROLog (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C)),
+      merkleBadLog spec stmt (s ++ t) = false → (k, v) ∈ t → (q, y) ∈ s ++ t → (q, y) ∈ t
+  | [], _, _, _, hMem => hMem
+  | (q', y') :: s, t, hBad, hK, hMem => by
+    simp only [List.cons_append, merkleBadLog, Bool.or_eq_false_iff] at hBad
+    obtain ⟨⟨⟨_, hNoMent⟩, _⟩, hRest⟩ := hBad
+    rcases List.mem_cons.mp hMem with hEq | hIn
+    · exfalso
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj hEq
+      have hTrue : (s ++ t).any (fun e => (digestMentions e.1).any (· == y.1)) = true :=
+        List.any_eq_true.mpr ⟨(k, v), List.mem_append_right s hK,
+          List.any_eq_true.mpr ⟨y.1, hMent, beq_self_eq_true _⟩⟩
+      rw [hNoMent] at hTrue
+      cases hTrue
+    · exact merkle_mention_older spec stmt k v q y hMent s t hRest hK hIn
+
+private theorem findKeyByDigest_of_mem {Stmt Leaf W Msg : Type} [DecidableEq Stmt]
+    {numRounds C : Nat}
+    (spec : FsIopSpec Stmt (Leaf × Leaf) W Msg numRounds C) (stmt : Stmt)
+    (q : MerkleFsDomain Stmt Leaf Msg numRounds) (y : Fin C) :
+    ∀ (log : ROLog (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C)),
+      merkleBadLog spec stmt log = false → (q, y) ∈ log → findKeyByDigest y.1 log = some q
+  | [], _, h => by cases h
+  | (q', y') :: rest, hBad, hMem => by
+    simp only [merkleBadLog, Bool.or_eq_false_iff] at hBad
+    obtain ⟨⟨⟨hNoColl, _⟩, _⟩, hRest⟩ := hBad
+    simp only [findKeyByDigest]
+    rcases List.mem_cons.mp hMem with hEq | hIn
+    · obtain ⟨rfl, rfl⟩ := Prod.mk.inj hEq
+      simp
+    · by_cases hy : y'.1 = y.1
+      · exfalso
+        have hyEq : y' = y := Fin.ext hy
+        subst hyEq
+        have hTrue : rest.any (fun e => e.2 == y') = true :=
+          List.any_eq_true.mpr ⟨(q, y'), hIn, by simp⟩
+        rw [hNoColl] at hTrue
+        cases hTrue
+      · simp only [beq_eq_false_iff_ne.mpr hy, Bool.false_eq_true, ↓reduceIte]
+        exact findKeyByDigest_of_mem spec stmt q y rest hRest hIn
+
+/-- An accepting run of the round loop from a dead state passes through a challenge entry of
+    the final cache that flipped the state. -/
+private theorem merkleRounds_flip {Stmt Leaf W Msg : Type}
+    [DecidableEq Stmt] [DecidableEq Leaf] [DecidableEq Msg] {numRounds C : Nat}
+    (spec : FsIopSpec Stmt (Leaf × Leaf) W Msg numRounds C) (stmt : Stmt)
+    (inp : Leaf × Leaf) (root : Nat) :
+    ∀ (cur : Nat) (pref : List (Msg × Nat)) (ms : List Msg)
+      (log lf : ROLog (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C)),
+      pref.length + ms.length = numRounds →
+      RunsTo (merkleRoundsComp (spec.verifyIop stmt inp) stmt root cur pref ms) log true lf →
+      spec.liveState stmt (spec.decodeWitness inp) pref = false →
+      ∃ (r : Fin numRounds) (pref' : List (Msg × Nat)) (m : Msg) (ch : Fin C),
+        ((FsDomain.challenge stmt root r pref' m : MerkleFsDomain Stmt Leaf Msg numRounds), ch) ∈ lf ∧
+        spec.isBadChallenge stmt (spec.decodeWitness inp) r pref' m ch = true
+  | _, pref, [], _, _, hLen, hRun, hDead => by
+    exfalso
+    simp only [merkleRoundsComp, RunsTo] at hRun
+    have hLive := spec.accept_implies_live stmt inp pref (by simpa using hLen) hRun.1.symm
+    rw [hDead] at hLive
+    cases hLive
+  | cur, pref, m :: ms, _, lf, hLen, hRun, hDead => by
+    simp only [merkleRoundsComp] at hRun
+    by_cases hLt : cur < numRounds
+    · simp only [hLt, ↓reduceDIte] at hRun
+      obtain ⟨ch, log', hMem, hNext⟩ := runsTo_query hRun
+      by_cases hLive : spec.liveState stmt (spec.decodeWitness inp) (pref ++ [(m, ch.1)]) = true
+      · exact ⟨⟨cur, hLt⟩, pref, m, ch, hMem, by simp [FsIopSpec.isBadChallenge, hDead, hLive]⟩
+      · exact merkleRounds_flip spec stmt inp root (cur + 1) _ ms log' lf
+          (by simp at hLen ⊢; omega) hNext (Bool.eq_false_iff.mpr hLive)
+    · simp only [hLt, ↓reduceDIte, RunsTo] at hRun
+      cases hRun.1
+
+/-- Deterministic core: if the Merkle verifier accepts a proof whose opened leaves do not decode
+    to a valid witness, the final query cache is bad. -/
+private theorem merkle_accept_invalid_bad {Stmt Leaf W Msg : Type}
+    [DecidableEq Stmt] [DecidableEq Leaf] [DecidableEq Msg] {numRounds C : Nat}
+    (spec : FsIopSpec Stmt (Leaf × Leaf) W Msg numRounds C) (stmt : Stmt)
+    (π : FsProof (Leaf × Leaf) Msg C)
+    (l₁ lf : ROLog (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C))
+    (hRun : RunsTo (merkleVerifyComp spec stmt π) l₁ true lf)
+    (hInv : spec.validWitness stmt (spec.decodeWitness π.openInput) = false) :
+    merkleBadLog spec stmt lf = true := by
+  cases hBad : merkleBadLog spec stmt lf with
+  | true => rfl
+  | false =>
+    exfalso
+    unfold merkleVerifyComp at hRun
+    by_cases hLen : π.messages.length = numRounds
+    · simp only [beq_iff_eq.mpr hLen, ↓reduceIte] at hRun
+      obtain ⟨da, _, hA, hRun⟩ := runsTo_query hRun
+      obtain ⟨db, _, hB, hRun⟩ := runsTo_query hRun
+      obtain ⟨root, _, hN, hRun⟩ := runsTo_query hRun
+      by_cases hRoot : root = π.anchor
+      · subst hRoot
+        simp only [beq_self_eq_true, ↓reduceIte] at hRun
+        obtain ⟨r, pref, m, ch, hC, hFlip⟩ := merkleRounds_flip spec stmt π.openInput π.anchor.1 0 []
+          π.messages _ lf (by simpa using hLen) hRun (spec.doomed_if_invalid stmt _ hInv)
+        obtain ⟨s, t, hSplit⟩ := List.append_of_mem hC
+        rw [hSplit] at hBad hA hB hN
+        have hBadCt := merkleBadLog_suffix spec stmt s _ hBad
+        have hN' := merkle_mention_older spec stmt _ ch _ π.anchor (by simp [digestMentions])
+          s _ hBad List.mem_cons_self hN
+        have hNt : ((FsDomain.commit (.inner da.1 db.1) :
+            MerkleFsDomain Stmt Leaf Msg numRounds), π.anchor) ∈ t := by
+          rcases List.mem_cons.mp hN' with h | h
+          · cases (Prod.mk.inj h).1
+          · exact h
+        have hLf : s ++ ((FsDomain.challenge stmt π.anchor.1 r pref m :
+            MerkleFsDomain Stmt Leaf Msg numRounds), ch) :: t =
+            (s ++ [((FsDomain.challenge stmt π.anchor.1 r pref m :
+              MerkleFsDomain Stmt Leaf Msg numRounds), ch)]) ++ t := by simp
+        rw [hLf] at hBad hA hB
+        have hAt := merkle_mention_older spec stmt _ π.anchor _ da (by simp [digestMentions])
+          _ t hBad hNt hA
+        have hBt := merkle_mention_older spec stmt _ π.anchor _ db (by simp [digestMentions])
+          _ t hBad hNt hB
+        simp only [merkleBadLog, Bool.or_eq_false_iff] at hBadCt
+        obtain ⟨⟨_, hFlipF⟩, hBadt⟩ := hBadCt
+        have e₁ := findKeyByDigest_of_mem spec stmt _ π.anchor t hBadt hNt
+        have e₂ := findKeyByDigest_of_mem spec stmt _ da t hBadt hAt
+        have e₃ := findKeyByDigest_of_mem spec stmt _ db t hBadt hBt
+        have hExt : merkleExtract π.anchor.1 t = some π.openInput := by
+          simp [merkleExtract, e₁, e₂, e₃]
+        simp [merkleFlipHead, hExt, hFlip] at hFlipF
+      · simp only [beq_eq_false_iff_ne.mpr hRoot, Bool.false_eq_true, ↓reduceIte, RunsTo] at hRun
+        cases hRun.1
+    · simp only [beq_eq_false_iff_ne.mpr hLen, Bool.false_eq_true, ↓reduceIte, RunsTo] at hRun
+      cases hRun.1
+
+/-- **Merkle-committed Fiat–Shamir, classical ROM: "accept with an invalid opening" bound.**
+    For every `FsIopSpec` whose opening is a pair of leaves, every statement and every `Q`-query
+    adversary against one lazily-sampled random oracle that answers leaf hashes, the node hash
+    and the round challenges, the probability that `merkleVerifyComp` accepts while the opened
+    leaves do not decode to a valid witness is at most
+    `(2·T·(T-1) + T·badCardMax) / C` with `T = Q + numRounds + 3` (adversary plus verifier
+    queries). -/
+theorem merkle_fs_invalidOpening_ratProb {Stmt Leaf W Msg : Type}
+    [DecidableEq Stmt] [DecidableEq Leaf] [DecidableEq Msg] {numRounds C Q : Nat}
+    (spec : FsIopSpec Stmt (Leaf × Leaf) W Msg numRounds C) (stmt : Stmt)
+    (adv : OracleComp (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C)
+      (FsProof (Leaf × Leaf) Msg C))
+    (hAdv : QueryBounded Q adv) :
+    RatProb.le
+      ((runOracleCompRO (finRangeList C) (finRangeList_ne_nil spec.hCPos)
+          (merkleFsExperiment spec stmt adv)
+          (merkleFsExperiment_bounded spec stmt adv hAdv) []).probEvent
+        (fun x => x.1.2 && !spec.validWitness stmt (spec.decodeWitness x.1.1.openInput)))
+      ⟨2 * (Q + (numRounds + 3)) * (Q + (numRounds + 3) - 1) +
+          (Q + (numRounds + 3)) * spec.badCardMax, C, spec.hCPos⟩ := by
+  have hBadBound := runOracleCompRO_bad_bound (finRangeList C) (finRangeList_ne_nil spec.hCPos)
+    (merkleBadLog spec stmt) 2 spec.badCardMax (merkleBadLog_step_hits spec stmt)
+    (merkleFsExperiment spec stmt adv) (merkleFsExperiment_bounded spec stmt adv hAdv)
+    [] 0 (Nat.le_refl 0)
+  simp only [merkleBadLog, Bool.false_eq_true, ↓reduceIte, finRangeList_length,
+    Nat.mul_zero, Nat.zero_add] at hBadBound
+  refine RatProb.le_trans (FinDist.probEvent_le_of_imp _ _ _ ?_) hBadBound
+  intro x hx hEv
+  show merkleBadLog spec stmt x.2 = true
+  have hRun := runOracleCompRO_support _ _ _ _ [] x hx
+  obtain ⟨π, l₁, _, hRun₂⟩ := runsTo_bind _ adv [] x.1 x.2 hRun
+  obtain ⟨b, l₂, hV, hPure⟩ := runsTo_bind _ (merkleVerifyComp spec stmt π) l₁ x.1 x.2 hRun₂
+  simp only [RunsTo] at hPure
+  obtain ⟨hx₁, hl₂⟩ := hPure
+  rw [hx₁] at hEv
+  simp only [Bool.and_eq_true, Bool.not_eq_true'] at hEv
+  obtain ⟨hb, hInv⟩ := hEv
+  subst hb
+  rw [← hl₂] at hV
+  exact merkle_accept_invalid_bad spec stmt π l₁ x.2 hV hInv
+
+/-! ## 13. Sumcheck with the Merkle-Committed Opening: Closed Bound, Completeness, Falsifiers -/
+
+/-- Re-read the opening through `f`: the same IOP over a differently shaped opened input. -/
+def FsIopSpec.comapOpen {Stmt OpenInput O' W Msg : Type} {numRounds C : Nat}
+    (f : O' → OpenInput) (spec : FsIopSpec Stmt OpenInput W Msg numRounds C) :
+    FsIopSpec Stmt O' W Msg numRounds C where
+  hCPos := spec.hCPos
+  decodeWitness := fun inp => spec.decodeWitness (f inp)
+  validWitness := spec.validWitness
+  verifyIop := fun stmt inp tr => spec.verifyIop stmt (f inp) tr
+  liveState := spec.liveState
+  badCardMax := spec.badCardMax
+  doomed_if_invalid := spec.doomed_if_invalid
+  accept_implies_live := fun stmt inp tr hLen hv =>
+    spec.accept_implies_live stmt (f inp) tr hLen hv
+  flip_count_le := spec.flip_count_le
+
+/-- `sumcheckSpec` with the coefficient table split into two Merkle leaves (two blocks of
+    rows); the table is their concatenation. -/
+def sumcheckMerkleSpec (p k d : Nat) (hp : PrimeNat p) (hk : 0 < k) :
+    FsIopSpec Int (List (List Int) × List (List Int)) (List (List Int)) (List Int) 2 (p * k) :=
+  (sumcheckSpec p k d hp hk).comapOpen (fun ab => ab.1 ++ ab.2)
+
+/-- **Sumcheck + two-leaf Merkle commitment + Fiat–Shamir, classical ROM.** For every prime
+    `p`, every `k ≥ 1` (hash range `p * k`), every degree bound `d`, every claimed sum `c` and
+    every `Q`-query adversary, the probability that the verifier accepts while the opened leaves
+    do not concatenate to a degree-`≤ d` coefficient table summing to `c` modulo `p` is at most
+    `(2·(Q+5)·(Q+4) + (Q+5)·d·k) / (p·k)`. -/
+theorem sumcheck_merkle_fs_invalidOpening_ratProb {p k d Q : Nat} (hp : PrimeNat p) (hk : 0 < k)
+    (c : Int)
+    (adv : OracleComp (MerkleFsDomain Int (List (List Int)) (List Int) 2) (Fin (p * k))
+      (FsProof (List (List Int) × List (List Int)) (List Int) (p * k)))
+    (hAdv : QueryBounded Q adv) :
+    RatProb.le
+      ((runOracleCompRO (finRangeList (p * k))
+          (finRangeList_ne_nil (sumcheckMerkleSpec p k d hp hk).hCPos)
+          (merkleFsExperiment (sumcheckMerkleSpec p k d hp hk) c adv)
+          (merkleFsExperiment_bounded (sumcheckMerkleSpec p k d hp hk) c adv hAdv) []).probEvent
+        (fun x => x.1.2 && !sumcheckValid p d c (x.1.1.openInput.1 ++ x.1.1.openInput.2)))
+      ⟨2 * (Q + 5) * (Q + 5 - 1) + (Q + 5) * (d * k), p * k,
+        (sumcheckMerkleSpec p k d hp hk).hCPos⟩ :=
+  merkle_fs_invalidOpening_ratProb (sumcheckMerkleSpec p k d hp hk) c adv hAdv
+
+theorem primeNat_p61 : PrimeNat p61 := ⟨by decide, p61_isPrime⟩
+
+/-- The bound of `sumcheck_merkle_fs_invalidOpening_ratProb` at the 61-bit prime `p61`, with
+    hash range equal to the field (`k = 1`). -/
+theorem sumcheck_merkle_fs_invalidOpening_p61 {d Q : Nat} (c : Int)
+    (adv : OracleComp (MerkleFsDomain Int (List (List Int)) (List Int) 2) (Fin (p61 * 1))
+      (FsProof (List (List Int) × List (List Int)) (List Int) (p61 * 1)))
+    (hAdv : QueryBounded Q adv) :
+    RatProb.le
+      ((runOracleCompRO (finRangeList (p61 * 1))
+          (finRangeList_ne_nil (sumcheckMerkleSpec p61 1 d primeNat_p61 Nat.one_pos).hCPos)
+          (merkleFsExperiment (sumcheckMerkleSpec p61 1 d primeNat_p61 Nat.one_pos) c adv)
+          (merkleFsExperiment_bounded
+            (sumcheckMerkleSpec p61 1 d primeNat_p61 Nat.one_pos) c adv hAdv) []).probEvent
+        (fun x => x.1.2 && !sumcheckValid p61 d c (x.1.1.openInput.1 ++ x.1.1.openInput.2)))
+      ⟨2 * (Q + 5) * (Q + 4) + (Q + 5) * d, p61, by decide⟩ := by
+  have h := sumcheck_merkle_fs_invalidOpening_ratProb (d := d) primeNat_p61 Nat.one_pos c adv hAdv
+  refine RatProb.le_trans h ?_
+  show (2 * (Q + 5) * (Q + 5 - 1) + (Q + 5) * (d * 1)) * p61 ≤
+    (2 * (Q + 5) * (Q + 4) + (Q + 5) * d) * (p61 * 1)
+  rw [Nat.mul_one, Nat.mul_one]
+  exact Nat.le_refl _
+
+/-- The honest prover of the Merkle-committed sumcheck against a fixed oracle `H`, for a table
+    split into leaves `a` and `b`. -/
+def sumcheckMerkleHonestProof (p k : Nat)
+    (H : MerkleFsDomain Int (List (List Int)) (List Int) 2 → Fin (p * k))
+    (c : Int) (a b : List (List Int)) :
+    FsProof (List (List Int) × List (List Int)) (List Int) (p * k) :=
+  let root := H (.commit (.inner (H (.commit (.leaf a))).1 (H (.commit (.leaf b))).1))
+  let s₁ := round1Poly (a ++ b)
+  let r₁ := fch p (H (.challenge c root.1 ⟨0, by decide⟩ [] s₁)).1
+  ⟨root, (a, b), [s₁, round2Poly r₁ (a ++ b)]⟩
+
+/-- **Completeness (Merkle commitment).** For every oracle `H` and every table `a ++ b` valid
+    for the claim `c`, the verifier accepts the honest proof. -/
+theorem sumcheck_merkle_completeness {p k d : Nat} (hp : PrimeNat p) (hk : 0 < k)
+    (H : MerkleFsDomain Int (List (List Int)) (List Int) 2 → Fin (p * k))
+    (c : Int) (a b : List (List Int)) (hValid : sumcheckValid p d c (a ++ b) = true) :
+    evalOracleComp H (merkleVerifyComp (sumcheckMerkleSpec p k d hp hk) c
+      (sumcheckMerkleHonestProof p k H c a b)) = true := by
+  simp [merkleVerifyComp, sumcheckMerkleHonestProof, merkleRoundsComp, evalOracleComp,
+    sumcheckMerkleSpec, FsIopSpec.comapOpen, sumcheckSpec, sumcheck_honest_verify hValid]
+
+theorem primeNat_seven : PrimeNat 7 :=
+  ⟨by decide, fun m hm =>
+    (by decide : ∀ m, m ≤ 7 → m ∣ 7 → m = 1 ∨ m = 7) m (Nat.le_of_dvd (by decide) hm) hm⟩
+
+/-- Concrete completeness check over `F_7`: for `w = 1 + 2·x₂ + 3·x₁ + 4·x₁·x₂` (sum `18` over
+    `{0,1}²`) the honest proof verifies for the claim `18` and the same messages are rejected
+    for the claim `19`, against the constant oracle `3`. -/
+#tooth tooth_sumcheck_honest_accepts_true_claim_only :
+    let H : FsDomain Int (List (List Int)) (List Int) 2 → Fin (7 * 1) := fun _ => ⟨3, by decide⟩
+    let spec := sumcheckSpec 7 1 1 primeNat_seven (by decide)
+    let w : List (List Int) := [[1, 2], [3, 4]]
+    verifyFs spec H 18 (sumcheckHonestProof 7 1 H 18 w) = true ∧
+    verifyFs spec H 19 (sumcheckHonestProof 7 1 H 19 w) = false := by
   decide
 
-/-- `#tooth` (`tooth_blackbox_qrom_sponge_indiff_collapses_at_2pow15`):
-    For capacity $c = 512$, black-box QROM sponge indifferentiability (`q^9 / 2^{c/4}`) already
-    exceeds `1` (`128 > 1`, completely vacuous!) at $q = 2^{15} = 32768$, whereas the direct QIPM
-    compressed-permutation bound at $T = 2 \cdot 2^{15} = 2^{16}$ remains `< 1 / 2^{346}`. -/
-#tooth tooth_blackbox_qrom_sponge_indiff_collapses_at_2pow15 :
-    RatProb.lt RatProb.one (blackBoxQromSpongeIndiff (2 ^ 15) 512) ∧
-    RatProb.lt (qipmSpongeColBound (2 ^ 16) 400 512 1600) ⟨1, 2 ^ 346, two_pow_pos 346⟩ := by
+/-- The sumcheck verifier with the round-2 consistency check `s₂(0) + s₂(1) ≡ s₁(r₁)` removed. -/
+def sumcheckVerifyNoRound2 (p d : Nat) (c : Int) (w : List (List Int)) :
+    List (List Int × Nat) → Bool
+  | [(s₁, c₁), (s₂, c₂)] =>
+    tableShapeOk d w && scRound1Ok p d c s₁ && scFinalOk p w (fch p c₁) s₂ (fch p c₂)
+  | _ => false
+
+/-- Falsifier for the round check. Over `F_7` with the constant oracle `3`, the table `w = 5`
+    (sum `20 ≢ 1`) with messages `s₁ = 4`, `s₂ = 5` is a correctly committed proof of the false
+    claim `1` that the verifier without the round-2 check accepts and `verifyFs` rejects. -/
+#tooth tooth_sumcheck_dropping_round_check_admits_forgery :
+    let H : FsDomain Int (List (List Int)) (List Int) 2 → Fin (7 * 1) := fun _ => ⟨3, by decide⟩
+    let spec := sumcheckSpec 7 1 1 primeNat_seven (by decide)
+    let π : FsProof (List (List Int)) (List Int) (7 * 1) := ⟨⟨3, by decide⟩, [[5]], [[4, 0], [5]]⟩
+    sumcheckValid 7 1 1 π.openInput = false ∧
+    H (.commit π.openInput) = π.anchor ∧
+    (match buildFsTranscript H (1 : Int) π.anchor.1 0 [] π.messages with
+     | some tr => sumcheckVerifyNoRound2 7 1 1 π.openInput tr
+     | none => false) = true ∧
+    verifyFs spec H 1 π = false := by
   decide
 
-end QipmSpongeBounds
+/-- `merkleVerifyComp` with the comparison of the recomputed Merkle root against the claimed
+    root removed. -/
+def merkleVerifyCompNoRootCheck {Stmt Leaf W Msg : Type} {numRounds C : Nat}
+    (spec : FsIopSpec Stmt (Leaf × Leaf) W Msg numRounds C)
+    (stmt : Stmt) (π : FsProof (Leaf × Leaf) Msg C) :
+    OracleComp (MerkleFsDomain Stmt Leaf Msg numRounds) (Fin C) Bool :=
+  if π.messages.length == numRounds then
+    .query (.commit (.leaf π.openInput.1)) fun da =>
+    .query (.commit (.leaf π.openInput.2)) fun db =>
+    .query (.commit (.inner da.1 db.1)) fun _ =>
+      merkleRoundsComp (spec.verifyIop stmt π.openInput) stmt π.anchor.1 0 [] π.messages
+  else
+    .pure false
+
+/-- Falsifier for the Merkle check. Over `F_7` with the constant oracle `3`, the claimed root
+    `0` is not the hash of the opened leaves, and the opened table `5` (sum `20 ≢ 1`) was fitted
+    to the challenges after the fact: every sumcheck check passes, so the verifier without the
+    root comparison accepts this proof of the false claim `1`, and `merkleVerifyComp` rejects. -/
+#tooth tooth_merkle_dropping_root_check_admits_forgery :
+    let H : MerkleFsDomain Int (List (List Int)) (List Int) 2 → Fin (7 * 1) :=
+      fun _ => ⟨3, by decide⟩
+    let spec := sumcheckMerkleSpec 7 1 1 primeNat_seven (by decide)
+    let π : FsProof (List (List Int) × List (List Int)) (List Int) (7 * 1) :=
+      ⟨⟨0, by decide⟩, ([[5]], []), [[0, 1], [5, 0]]⟩
+    sumcheckValid 7 1 1 (π.openInput.1 ++ π.openInput.2) = false ∧
+    evalOracleComp H (merkleVerifyCompNoRootCheck spec 1 π) = true ∧
+    evalOracleComp H (merkleVerifyComp spec 1 π) = false := by
+  decide
 
 end Dsig.Crypto

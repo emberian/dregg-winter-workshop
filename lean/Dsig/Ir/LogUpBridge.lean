@@ -11,7 +11,6 @@ namespace Dsig.Ir
 open Dsig.Piop
 
 set_option autoImplicit false
-attribute [local instance high] instBEqOfDecidableEq
 
 theorem fp61_ofNat_inj_lt {a b : Nat} (ha : a < p61) (hb : b < p61)
     (h : Fp61.ofNat a = Fp61.ofNat b) : a = b := by
@@ -26,21 +25,124 @@ theorem shiftLeft_one_pos : ∀ k : Nat, 1 ≤ 1 <<< k
     have hEq : (1 <<< (k + 1)) = (1 <<< k) * 2 := by simp [Nat.shiftLeft_eq, Nat.pow_succ]
     omega
 
-theorem perm_of_count_eq {α : Type} [DecidableEq α] :
+@[simp] theorem fp61_add_ofNat_zero (a : Fp61) :
+    CommRingOps.add a (Fp61.ofNat 0) = a :=
+  LawfulCommRing.add_zero a
+
+@[simp] theorem fp61_ofNat_zero_add (a : Fp61) :
+    CommRingOps.add (Fp61.ofNat 0) a = a :=
+  LawfulCommRing.zero_add a
+
+theorem nodup_getElem_inj {α : Type} {xs : List α} (hNd : xs.Nodup)
+    {i j : Nat} (hi : i < xs.length) (hj : j < xs.length) (hEq : xs[i] = xs[j]) : i = j := by
+  induction xs generalizing i j with
+  | nil => cases hi
+  | cons a as ih =>
+    rw [List.nodup_cons] at hNd
+    cases i <;> cases j
+    · rfl
+    · exfalso; simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hEq
+      exact hNd.1 (hEq ▸ List.getElem_mem _)
+    · exfalso; simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hEq
+      exact hNd.1 (hEq.symm ▸ List.getElem_mem _)
+    · simp only [List.getElem_cons_succ] at hEq
+      exact congrArg Nat.succ (ih hNd.2 (Nat.lt_of_succ_lt_succ hi) (Nat.lt_of_succ_lt_succ hj) hEq)
+
+theorem list_ofNat_inj :
+    ∀ {xs ys : List Nat},
+      (∀ x ∈ xs, x < p61) → (∀ y ∈ ys, y < p61) →
+      xs.map Fp61.ofNat = ys.map Fp61.ofNat → xs = ys
+  | [], [], _, _, _ => rfl
+  | [], _ :: _, _, _, h => by cases h
+  | _ :: _, [], _, _, h => by cases h
+  | x :: xs, y :: ys, hx, hy, h => by
+    simp only [List.map_cons, List.cons.injEq] at h
+    rw [fp61_ofNat_inj_lt (hx x List.mem_cons_self) (hy y List.mem_cons_self) h.1,
+      list_ofNat_inj (fun a ha => hx a (List.mem_cons_of_mem x ha))
+        (fun b hb => hy b (List.mem_cons_of_mem y hb)) h.2]
+
+theorem nodup_append_of_disj {α : Type} {l₁ l₂ : List α}
+    (h₁ : l₁.Nodup) (h₂ : l₂.Nodup) (hDisj : ∀ x, x ∈ l₁ → x ∈ l₂ → False) :
+    (l₁ ++ l₂).Nodup :=
+  List.nodup_append.mpr ⟨h₁, h₂, fun x hx _ hy hxy => hDisj x hx (hxy ▸ hy)⟩
+
+theorem nodup_map_inj_on {α β : Type} (f : α → β) :
+    ∀ {xs : List α}, xs.Nodup →
+      (∀ a ∈ xs, ∀ b ∈ xs, f a = f b → a = b) →
+      (xs.map f).Nodup
+  | [], _, _ => .nil
+  | x :: xs, hNd, hInj => by
+    rw [List.nodup_cons] at hNd
+    simp only [List.map_cons, List.nodup_cons, List.mem_map]
+    refine ⟨fun ⟨y, hy, hEq⟩ => hNd.1 (hInj y (List.mem_cons_of_mem x hy) x List.mem_cons_self hEq ▸ hy),
+      nodup_map_inj_on f hNd.2 (fun a ha b hb => hInj a (List.mem_cons_of_mem x ha) b (List.mem_cons_of_mem x hb))⟩
+
+theorem nodup_filterMap_inj {α β : Type} (f : α → Option β) :
+    ∀ {xs : List α}, xs.Nodup →
+      (∀ a ∈ xs, ∀ b ∈ xs, ∀ y, f a = some y → f b = some y → a = b) →
+      (xs.filterMap f).Nodup
+  | [], _, _ => .nil
+  | x :: xs, hNd, hInj => by
+    rw [List.nodup_cons] at hNd
+    have ih := nodup_filterMap_inj f hNd.2
+      (fun a ha b hb y h1 h2 => hInj a (List.mem_cons_of_mem x ha) b (List.mem_cons_of_mem x hb) y h1 h2)
+    cases hx : f x with
+    | none => simpa [List.filterMap, hx] using ih
+    | some y =>
+      simp only [List.filterMap, hx, List.nodup_cons, List.mem_filterMap]
+      refine ⟨fun ⟨b, hb, hbEq⟩ => hNd.1 (hInj b (List.mem_cons_of_mem x hb) x List.mem_cons_self y hbEq hx ▸ hb), ih⟩
+
+theorem nodup_flatMap_inj {α β : Type} (f : α → List β) :
+    ∀ {xs : List α}, xs.Nodup →
+      (∀ a ∈ xs, (f a).Nodup) →
+      (∀ a ∈ xs, ∀ b ∈ xs, ∀ y, y ∈ f a → y ∈ f b → a = b) →
+      (xs.flatMap f).Nodup
+  | [], _, _, _ => .nil
+  | x :: xs, hNd, hSub, hDisj => by
+    rw [List.nodup_cons] at hNd
+    exact nodup_append_of_disj
+      (hSub x List.mem_cons_self)
+      (nodup_flatMap_inj f hNd.2 (fun a ha => hSub a (List.mem_cons_of_mem x ha))
+        (fun a ha b hb y m1 m2 => hDisj a (List.mem_cons_of_mem x ha) b (List.mem_cons_of_mem x hb) y m1 m2))
+      (fun y hyx hyRest => by
+        rcases List.mem_flatMap.mp hyRest with ⟨b, hb, hyb⟩
+        exact hNd.1 (hDisj b (List.mem_cons_of_mem x hb) x List.mem_cons_self y hyb hyx ▸ hb))
+
+theorem perm_extract_beq {α : Type} [DecidableEq α] [BEq α] [LawfulBEq α] {a : α} {l : List α}
+    (hm : a ∈ l) : l.Perm (a :: l.erase a) := by
+  induction l with
+  | nil => cases hm
+  | cons b bs ih =>
+    by_cases he : b = a
+    · subst he; simp [List.erase_cons_head]
+    · have hbf : ¬ (b == a) = true := by rw [Bool.not_eq_true]; exact beq_eq_false_iff_ne.mpr he
+      rw [List.erase_cons_tail hbf]
+      exact ((ih ((List.mem_cons.mp hm).resolve_left (Ne.symm he))).cons b).trans (.swap a b _)
+
+theorem perm_of_count_eq {α : Type} [DecidableEq α] [BEq α] [LawfulBEq α] :
     ∀ {xs ys : List α}, (∀ a, xs.count a = ys.count a) → xs.Perm ys
   | [], ys, h => by
     cases ys with
     | nil => exact .nil
-    | cons y _ => have := h y; simp at this
+    | cons y _ =>
+      have hy := h y
+      simp only [List.count_nil, List.count_cons_self] at hy
+      omega
   | x :: xs, ys, h => by
-    have hxPos : 0 < ys.count x := by rw [← h x]; simp
+    have hxPos : 0 < ys.count x := by rw [← h x, List.count_cons_self]; omega
     have hxMem : x ∈ ys := List.count_pos_iff.mp hxPos
-    have hPermY := perm_extract hxMem
+    have hPermY := perm_extract_beq hxMem
     have ih := perm_of_count_eq (xs := xs) (ys := ys.erase x) fun a => by
       have hc := hPermY.count_eq (a := a)
       have ha := h a
       simp only [List.count_cons] at hc ha
-      by_cases hax : a = x <;> simp [hax] at hc ha <;> omega
+      by_cases hax : x = a
+      · subst hax
+        simp only [beq_self_eq_true, ↓reduceIte] at hc ha
+        omega
+      · have hxf : (x == a) = false := beq_eq_false_iff_ne.mpr hax
+        simp only [hxf, Bool.false_eq_true, ↓reduceIte, Nat.add_zero] at hc ha
+        omega
     exact (ih.cons x).trans hPermY.symm
 
 theorem tupleWeightSum_zero_of_no_match :
@@ -50,10 +152,12 @@ theorem tupleWeightSum_zero_of_no_match :
   | [], _, _ => rfl
   | (wt, t) :: rest, tup, hNo => by
     have ih := tupleWeightSum_zero_of_no_match rest tup (fun e he => hNo e (List.mem_cons_of_mem _ he))
-    simp only [tupleWeightSum, ih, LawfulCommRing.add_zero]
+    simp only [tupleWeightSum, ih, fp61_add_ofNat_zero]
     by_cases ht : t = tup
-    · subst ht; simp [hNo (wt, t) List.mem_cons_self rfl]
-    · simp [ht]
+    · subst ht
+      simp only [beq_self_eq_true, ↓reduceIte]
+      exact hNo (wt, t) List.mem_cons_self rfl
+    · simp [beq_eq_false_iff_ne.mpr ht]
 
 theorem tupleWeightSum_bool_map {α : Type} (sel : α → Fp61) (f : α → List Fp61) :
     ∀ (xs : List α) (tup : List Fp61),
@@ -66,13 +170,13 @@ theorem tupleWeightSum_bool_map {α : Type} (sel : α → Fp61) (f : α → List
     simp only [List.map_cons, tupleWeightSum, ih, List.filter]
     rcases hBool x List.mem_cons_self with h0 | h1
     · have h0ne1 : (Fp61.ofNat 0 == Fp61.ofNat 1) = false := by decide
-      simp only [h0, h0ne1, Bool.false_and, ↓reduceIte]
-      cases (f x == tup) <;> simp [LawfulCommRing.zero_add]
+      simp only [h0, h0ne1, Bool.false_and]
+      cases (f x == tup) <;> simp
     · simp only [h1, beq_self_eq_true, Bool.true_and]
       by_cases hx : f x = tup
       · simp only [hx, beq_self_eq_true, ↓reduceIte, List.length_cons]
         rw [Nat.add_comm _ 1, Fp61.ofNat_add_ring]
-      · simp [beq_eq_false_iff_ne.mpr hx, LawfulCommRing.zero_add]
+      · simp [beq_eq_false_iff_ne.mpr hx]
 
 /-- **General `Shape B` `LogUp` Soundness (`logupPullSat_sound_row`)**:
     Whenever `logupPullSat d pub w p = true` and `1 <<< src.logRows < p61`, every active source row
@@ -129,7 +233,7 @@ theorem logupPullSat_sound_row {d : CanonicalDescriptor} {pub : PublicAssign d} 
       (fun j => tupT j == tupS r && !(multT j == Fp61.ofNat 0)) with
   | some j =>
     have hMem := List.mem_range.mp (List.mem_of_find?_eq_some hFind)
-    have hPred := List.find?_some hFind
+    have hPred := (List.find?_eq_some_iff_append.mp hFind).1
     simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq, beq_eq_false_iff_ne] at hPred
     exact ⟨j, hMem, hPred.1, hPred.2⟩
   | none =>
@@ -139,8 +243,8 @@ theorem logupPullSat_sound_row {d : CanonicalDescriptor} {pub : PublicAssign d} 
     intro e he hEqT
     rcases List.mem_map.mp he with ⟨j, hj, rfl⟩
     have hNo := List.find?_eq_none.mp hFind j hj
-    simp only [hEqT, beq_self_eq_true, Bool.true_and, Bool.not_not, beq_iff_eq] at hNo
-    exact Decidable.byContradiction fun hNe => hNo (Bool.eq_false_iff.mpr fun hT => hNe hT)
+    rw [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true', beq_eq_false_iff_ne] at hNo
+    exact Decidable.byContradiction fun hNe => hNo ⟨hEqT, hNe⟩
 
 /-- **General `Shape B` `LogUp` Completeness (`logupPullSat_complete_of_rawRows`)**:
     When `rawRows` is a `Nodup` prefix of target tuples (`rawRows.length ≤ 1 <<< tgt.logRows`),
@@ -178,8 +282,12 @@ theorem logupPullSat_complete_of_rawRows {d : CanonicalDescriptor} {pub : Public
   refine ⟨?_, ?_⟩
   · rw [List.all_eq_true]
     rintro ⟨wt, _⟩ he
-    rcases List.mem_map.mp he with ⟨r, hr, rfl⟩
-    rcases hBool r (List.mem_range.mp hr) with h0 | h1 <;> simp [h0, h1]
+    rcases List.mem_map.mp he with ⟨r, hr, hProd⟩
+    have hWt : wt = selF r := (Prod.mk.inj hProd).1.symm
+    rw [hWt]
+    rcases hBool r (List.mem_range.mp hr) with h0 | h1
+    · dsimp only [selF]; simp [h0]
+    · dsimp only [selF]; simp [h1]
   · rw [List.all_eq_true]
     rintro ⟨_, tup⟩ _
     rw [beq_iff_eq,
@@ -187,7 +295,8 @@ theorem logupPullSat_complete_of_rawRows {d : CanonicalDescriptor} {pub : Public
     cases hFind : (List.range rawRows.length).find? (fun j => tupT j == tup) with
     | some j₀ =>
       have hj₀ : j₀ < rawRows.length := List.mem_range.mp (List.mem_of_find?_eq_some hFind)
-      have hj₀Eq : tupT j₀ = tup := beq_iff_eq.mp (List.find?_some hFind)
+      have hj₀Beq : (tupT j₀ == tup) = true := (List.find?_eq_some_iff_append.mp hFind).1
+      have hj₀Eq : tupT j₀ = tup := beq_iff_eq.mp hj₀Beq
       subst hj₀Eq
       have hSingle : ∀ (ks : List Nat), ks.Nodup → (∀ k ∈ ks, k < 1 <<< tgt.logRows) →
           tupleWeightSum (ks.map fun j => (multT j, tupT j)) (tupT j₀) =
@@ -200,20 +309,22 @@ theorem logupPullSat_complete_of_rawRows {d : CanonicalDescriptor} {pub : Public
           simp only [List.map_cons, tupleWeightSum,
             ih hNdK.2 (fun x hx => hBndK x (List.mem_cons_of_mem k hx)), List.mem_cons]
           by_cases hkj : k = j₀
-          · subst hkj; simp [hNdK.1, LawfulCommRing.add_zero]
-          · simp only [hkj, false_or]
+          · subst hkj; simp [hNdK.1]
+          · simp only [Ne.symm hkj, false_or]
             by_cases hEqK : tupT k = tupT j₀
             · have hkGe : ¬ k < rawRows.length := fun hkLt => by
                 have hRawEq : rawRows[k] = rawRows[j₀] :=
                   (hTgtRow k hkLt).symm.trans (hEqK.trans (hTgtRow j₀ hj₀))
-                exact hkj ((List.Nodup.getElem_inj_iff hNd).mp hRawEq)
+                exact hkj (nodup_getElem_inj hNd hkLt hj₀ hRawEq)
               have hZeroM : multT k = Fp61.ofNat 0 := by
+                dsimp only [multT]
                 rw [hTgtMult k (hBndK k List.mem_cons_self), dite_eq_right hkGe]
-              simp [hEqK, hZeroM, LawfulCommRing.zero_add]
-            · simp [beq_eq_false_iff_ne.mpr hEqK, LawfulCommRing.zero_add]
+              simp [hEqK, hZeroM]
+            · simp [beq_eq_false_iff_ne.mpr hEqK]
       rw [hSingle (List.range (1 <<< tgt.logRows)) List.nodup_range (fun k hk => List.mem_range.mp hk)]
       have hj₀Mem : j₀ ∈ List.range (1 <<< tgt.logRows) := List.mem_range.mpr (by omega)
       simp only [hj₀Mem, ↓reduceIte, multT, hTgtMult j₀ (by omega), dite_eq_left hj₀, tupT, hTgtRow j₀ hj₀]
+      rfl
     | none =>
       have hFiltNil : ((List.range (1 <<< src.logRows)).filter fun i =>
           selF i == Fp61.ofNat 1 && tupS i == tup) = [] := by
@@ -233,5 +344,127 @@ theorem logupPullSat_complete_of_rawRows {d : CanonicalDescriptor} {pub : Public
       · exact absurd (beq_iff_eq.mpr hEqT) (List.find?_eq_none.mp hFind j (List.mem_range.mpr hjRaw))
       · dsimp only [multT]
         rw [hTgtMult j (List.mem_range.mp hj), dite_eq_right hjRaw]
+
+/-- **General `Before` Bound Row Soundness (`beforeBoundSat_sound_row`)**:
+    Whenever `beforeBoundSat d pub w bb = true`, `1 <<< src.logRows < p61`, and `rng` uses a
+    preprocessed index column `bb.rangeColumn`, every active source row `r < 1 <<< src.logRows`
+    (`selector = 1`) has `upper - lower - 1 = Fp61.ofNat gap` for some `gap < 1 <<< rng.logRows`! -/
+theorem beforeBoundSat_sound_row {d : CanonicalDescriptor} {pub : PublicAssign d} {w : WitnessAssign d}
+    {bb : EmitBeforeBound} {src rng : EmitTable}
+    (hSrc : d.tables.find? (fun t => t.name == bb.table) = some src)
+    (hRng : d.tables.find? (fun t => t.name == bb.rangeTable) = some rng)
+    (hRngCol : ∀ j < 1 <<< rng.logRows, evalEmitColAt pub w rng j bb.rangeColumn = Fp61.ofNat j)
+    (hSrcLt : (1 <<< src.logRows) < p61)
+    (hSat : beforeBoundSat d pub w bb = true)
+    (r : Nat) (hr : r < 1 <<< src.logRows)
+    (hActive : evalEmitExpr (evalEmitColAt pub w src r) bb.selector = Fp61.ofNat 1) :
+    ∃ gap < 1 <<< rng.logRows,
+      CommRingOps.sub
+        (CommRingOps.sub
+          (evalEmitExpr (evalEmitColAt pub w src r) bb.upper)
+          (evalEmitExpr (evalEmitColAt pub w src r) bb.lower))
+        (Fp61.ofNat 1) = Fp61.ofNat gap := by
+  unfold beforeBoundSat at hSat
+  rw [hSrc, hRng] at hSat
+  dsimp only at hSat
+  simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at hSat
+  let selF (i : Nat) := evalEmitExpr (evalEmitColAt pub w src i) bb.selector
+  let gapF (i : Nat) : List Fp61 :=
+    let env := evalEmitColAt pub w src i
+    [CommRingOps.sub (CommRingOps.sub (evalEmitExpr env bb.upper) (evalEmitExpr env bb.lower)) (Fp61.ofNat 1)]
+  let multT (j : Nat) := evalEmitExpr (evalEmitColAt pub w rng j) (.col bb.multiplicity)
+  let tupT (j : Nat) : List Fp61 := [evalEmitExpr (evalEmitColAt pub w rng j) (.col bb.rangeColumn)]
+  let srcEntries := (List.range (1 <<< src.logRows)).map fun i => (selF i, gapF i)
+  let tgtEntries := (List.range (1 <<< rng.logRows)).map fun j => (multT j, tupT j)
+  have hBool : ∀ i ∈ List.range (1 <<< src.logRows), selF i = Fp61.ofNat 0 ∨ selF i = Fp61.ofNat 1 := by
+    intro i hi
+    have hb := hSat.1 (selF i, gapF i) (List.mem_map.mpr ⟨i, hi, rfl⟩)
+    simpa only [Bool.or_eq_true, beq_iff_eq] using hb
+  have hMemR : (selF r, gapF r) ∈ srcEntries ++ tgtEntries :=
+    List.mem_append.mpr (.inl (List.mem_map.mpr ⟨r, List.mem_range.mpr hr, rfl⟩))
+  have hWeightEq : tupleWeightSum srcEntries (gapF r) = tupleWeightSum tgtEntries (gapF r) :=
+    hSat.2 (selF r, gapF r) hMemR
+  have hSrcSum := tupleWeightSum_bool_map selF gapF (List.range (1 <<< src.logRows)) (gapF r) hBool
+  let filt := (List.range (1 <<< src.logRows)).filter (fun i => selF i == Fp61.ofNat 1 && gapF i == gapF r)
+  have hCntPos : 1 ≤ filt.length := by
+    have hm : r ∈ filt := List.mem_filter.mpr
+      ⟨List.mem_range.mpr hr, Bool.and_eq_true_iff.mpr ⟨beq_iff_eq.mpr hActive, beq_self_eq_true _⟩⟩
+    cases hf : filt with
+    | nil => rw [hf] at hm; cases hm
+    | cons _ _ => simp
+  have hCntLe : filt.length ≤ 1 <<< src.logRows := by
+    have hl := List.length_filter_le
+      (fun i => selF i == Fp61.ofNat 1 && gapF i == gapF r) (List.range (1 <<< src.logRows))
+    rwa [List.length_range] at hl
+  have hTgtNz : tupleWeightSum tgtEntries (gapF r) ≠ Fp61.ofNat 0 := by
+    rw [← hWeightEq, hSrcSum]
+    intro hZero
+    have := fp61_ofNat_inj_lt (by omega : filt.length < p61) (by decide : 0 < p61) hZero
+    omega
+  cases hFind : (List.range (1 <<< rng.logRows)).find?
+      (fun j => tupT j == gapF r && !(multT j == Fp61.ofNat 0)) with
+  | some j =>
+    have hjLt := List.mem_range.mp (List.mem_of_find?_eq_some hFind)
+    have hPred := (List.find?_eq_some_iff_append.mp hFind).1
+    simp only [Bool.and_eq_true, beq_iff_eq] at hPred
+    have hEq1 := hPred.1
+    dsimp only [tupT, gapF, evalEmitExpr] at hEq1
+    rw [hRngCol j hjLt] at hEq1
+    exact ⟨j, hjLt, (List.cons.inj hEq1).1.symm⟩
+  | none =>
+    exfalso
+    apply hTgtNz
+    apply tupleWeightSum_zero_of_no_match
+    intro e he hEqT
+    rcases List.mem_map.mp he with ⟨j, hj, rfl⟩
+    have hNo := List.find?_eq_none.mp hFind j hj
+    rw [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true', beq_eq_false_iff_ne] at hNo
+    exact Decidable.byContradiction fun hNe => hNo ⟨hEqT, hNe⟩
+
+/-- Arithmetic strict-inequality weld: if `Fp61.ofNat hi - Fp61.ofNat lo - 1 = Fp61.ofNat gap`
+    with `lo ≤ bound`, `hi ≤ bound`, `gap < rangeLen`, and `bound + rangeLen < p61`, then `lo < hi`! -/
+theorem nat_lt_of_fp61_gap {lo hi gap bound rangeLen : Nat}
+    (hLo : lo ≤ bound) (hHi : hi ≤ bound) (hGap : gap < rangeLen)
+    (hSafe : bound + rangeLen < p61)
+    (hEq : CommRingOps.sub (CommRingOps.sub (Fp61.ofNat hi) (Fp61.ofNat lo)) (Fp61.ofNat 1) = Fp61.ofNat gap) :
+    lo < hi := by
+  have h1 : CommRingOps.sub (Fp61.ofNat hi) (Fp61.ofNat lo) = CommRingOps.add (Fp61.ofNat gap) (Fp61.ofNat 1) := by
+    have hAdd := congrArg (fun z => CommRingOps.add z (Fp61.ofNat 1)) hEq
+    rwa [LawfulCommRing.sub_add_cancel] at hAdd
+  have h2 : Fp61.ofNat hi = CommRingOps.add (CommRingOps.add (Fp61.ofNat gap) (Fp61.ofNat 1)) (Fp61.ofNat lo) := by
+    have hAdd := congrArg (fun z => CommRingOps.add z (Fp61.ofNat lo)) h1
+    rwa [LawfulCommRing.sub_add_cancel] at hAdd
+  rw [← Fp61.ofNat_add_ring gap 1, ← Fp61.ofNat_add_ring (gap + 1) lo] at h2
+  have hNatEq := fp61_ofNat_inj_lt (by omega : hi < p61) (by omega : gap + 1 + lo < p61) h2
+  omega
+
+/-- **General `LinMem` Bus Multiset Soundness (`linmemBusSat_sound_counts`)**:
+    Whenever `linmemBusSat d pub w b = true`, `collectLinMemOp` produces `pushes` and `pops`
+    with identical counts on **every** tuple `tup : List Fp61` (`pushes.Perm pops`). -/
+theorem linmemBusSat_sound_counts {d : CanonicalDescriptor} {pub : PublicAssign d} {w : WitnessAssign d}
+    {b : EmitLinMemBus} (hSat : linmemBusSat d pub w b = true) :
+    ∃ pushes pops : List (List Fp61),
+      collectLinMemOp d pub w "push" b.terms = some pushes ∧
+      collectLinMemOp d pub w "pop" b.terms = some pops ∧
+      (∀ tup : List Fp61, pushes.count tup = pops.count tup) ∧
+      pushes.Perm pops := by
+  unfold linmemBusSat at hSat
+  simp only [Bool.and_eq_true] at hSat
+  obtain ⟨_, hMatch⟩ := hSat
+  cases hPush : collectLinMemOp d pub w "push" b.terms <;>
+    cases hPop : collectLinMemOp d pub w "pop" b.terms <;>
+    rw [hPush, hPop] at hMatch
+  · cases hMatch
+  · cases hMatch
+  · cases hMatch
+  · rename_i pushes pops
+    simp only [List.all_eq_true, decide_eq_true_eq] at hMatch
+    have hCnt : ∀ tup : List Fp61, pushes.count tup = pops.count tup := by
+      intro tup
+      by_cases hIn : tup ∈ pushes ++ pops
+      · exact hMatch tup hIn
+      · simp only [List.mem_append, not_or] at hIn
+        rw [List.count_eq_zero_of_not_mem hIn.1, List.count_eq_zero_of_not_mem hIn.2]
+    exact ⟨pushes, pops, rfl, rfl, hCnt, perm_of_count_eq hCnt⟩
 
 end Dsig.Ir

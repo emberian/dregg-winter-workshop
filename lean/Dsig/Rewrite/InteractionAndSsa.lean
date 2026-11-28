@@ -86,9 +86,9 @@ def SsaOp.wfOn (ok : SsaVal → Bool) : SsaOp → Bool
 def SsaTerm.wf (numBlocks : Nat) : SsaTerm → Bool
   | .jump nb o0 o1 o2 =>
     decide (nb ≤ numBlocks) && o0.wf && o1.wf && o2.wf
-  | .branchEq l r tb t0 t1 t2 eb e0 e1 e2 =>
+  | .branchEq l r tb th0 th1 th2 eb e0 e1 e2 =>
     decide (tb ≤ numBlocks ∧ eb ≤ numBlocks) &&
-    l.wf && r.wf && t0.wf && t1.wf && t2.wf && e0.wf && e1.wf && e2.wf
+    l.wf && r.wf && th0.wf && th1.wf && th2.wf && e0.wf && e1.wf && e2.wf
 
 /-- Static well-formedness of `SsaProg` (acyclic intra-block SSA def-use + valid target block IDs `≤ haltBb`). -/
 def SsaProg.wfBool (prog : SsaProg) : Bool :=
@@ -138,9 +138,9 @@ def stepSsaBlock (prog : SsaProg) (bb : Nat) (regs : RegTuple) : Option (Nat × 
     match blk.term with
     | .jump nb o0 o1 o2 =>
       some (nb, { r0 := ev o0, r1 := ev o1, r2 := ev o2 })
-    | .branchEq l r tb t0 t1 t2 eb e0 e1 e2 =>
+    | .branchEq l r tb th0 th1 th2 eb e0 e1 e2 =>
       if ev l == ev r then
-        some (tb, { r0 := ev t0, r1 := ev t1, r2 := ev t2 })
+        some (tb, { r0 := ev th0, r1 := ev th1, r2 := ev th2 })
       else
         some (eb, { r0 := ev e0, r1 := ev e1, r2 := ev e2 })
 
@@ -158,3 +158,5 @@ def runSsaSteps (prog : SsaProg) : Nat → Nat → RegTuple → Option (Nat × R
 def SsaExecutes (prog : SsaProg) (maxSteps : Nat) (io : SsaIoStmt) : Prop :=
   io.totalSteps ≤ maxSteps ∧
   runSsaSteps prog io.totalSteps prog.entryBb io.inRegs = some (prog.haltBb, io.outRegs)
+
+end Dsig.Rewrite

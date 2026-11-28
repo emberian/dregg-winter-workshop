@@ -1213,7 +1213,7 @@ theorem convexPlantKkt_local_optimal {d : ConvexDispatch} {i : Nat}
   let delta := fun t => (atN q t : Int) - (atN qStar t : Int)
   let prevDelta := fun t => if t = 0 then (0 : Int) else delta (t - 1)
   have tele : ∀ n, n ≤ T →
-      0 ≤ total (List.range n) (fun t => (atInt cert.subgrad t - d.price t g.bus) * delta t) +
+      0 ≤ total (List.range n) (fun t => (atInt cert.subgrad t - d.price t g.bus) * delta t) -
         netRamp n * prevDelta n := by
     intro n
     induction n with
@@ -1284,9 +1284,10 @@ theorem convexPlantKkt_local_optimal {d : ConvexDispatch} {i : Nat}
               exact Int.mul_nonneg (by omega) hDiffGe
           rw [Int.sub_mul]
           omega
-      have hAlg : (atInt cert.subgrad t - d.price t g.bus) * delta t + netRamp t * prevDelta t =
+      have hAlg : (atInt cert.subgrad t - d.price t g.bus) * delta t - netRamp (t + 1) * delta t =
+          -(netRamp t * prevDelta t) +
           (atInt cert.subgrad t - d.price t g.bus + netRamp t - netRamp (t + 1)) * delta t +
-          (-(netRamp t * (delta t - prevDelta t))) + netRamp (t + 1) * delta t := by
+          (-(netRamp t * (delta t - prevDelta t))) := by
         have hSub1 := Int.sub_mul (atInt cert.subgrad t - d.price t g.bus + netRamp t) (netRamp (t + 1)) (delta t)
         have hAdd1 := Int.add_mul (atInt cert.subgrad t - d.price t g.bus) (netRamp t) (delta t)
         have hMul1 := Int.mul_sub (netRamp t) (delta t) (prevDelta t)
@@ -1294,8 +1295,8 @@ theorem convexPlantKkt_local_optimal {d : ConvexDispatch} {i : Nat}
       have hNextPrev : prevDelta (t + 1) = delta t := rfl
       rw [total_succ, hNextPrev]
       have hRearr : total (List.range t) (fun t => (atInt cert.subgrad t - d.price t g.bus) * delta t) +
-          (atInt cert.subgrad t - d.price t g.bus) * delta t + netRamp (t + 1) * delta t =
-          (total (List.range t) (fun t => (atInt cert.subgrad t - d.price t g.bus) * delta t) +
+          (atInt cert.subgrad t - d.price t g.bus) * delta t - netRamp (t + 1) * delta t =
+          (total (List.range t) (fun t => (atInt cert.subgrad t - d.price t g.bus) * delta t) -
            netRamp t * prevDelta t) +
           (atInt cert.subgrad t - d.price t g.bus + netRamp t - netRamp (t + 1)) * delta t +
           (-(netRamp t * (delta t - prevDelta t))) := by
@@ -1306,7 +1307,7 @@ theorem convexPlantKkt_local_optimal {d : ConvexDispatch} {i : Nat}
       omega
   have hTeleT := tele T (Nat.le_refl T)
   have hNetRampT : netRamp T = 0 := by dsimp [netRamp]; simp
-  rw [hNetRampT, Int.zero_mul, Int.add_zero] at hTeleT
+  rw [hNetRampT, Int.zero_mul, Int.sub_zero] at hTeleT
   have hValEq : ∀ sched : List Nat,
       convexValuation d (fun t b => convexInjection d i t b sched) =
         total (List.range T) (fun t => d.price t g.bus * (atN sched t : Int)) := by

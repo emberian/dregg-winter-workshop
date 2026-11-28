@@ -827,12 +827,12 @@ def decodeBeforeBound : Dcbor.Cbor → Option EmitBeforeBound
   | _ => none
 
 def encodeMidpoint : Option (String × String) → Dcbor.Cbor
-  | none => .array []
-  | some p => .array [encodeColPair p]
+  | none => .bytes []
+  | some p => encodeColPair p
 
 def decodeMidpoint : Dcbor.Cbor → Option (Option (String × String))
-  | .array [] => some none
-  | .array [c] => (decodeColPair c).map some
+  | .bytes [] => some none
+  | .map kvs => (decodeColPair (.map kvs)).map some
   | _ => none
 
 def encodeKeccakCall (k : EmitKeccakCall) : Dcbor.Cbor :=
@@ -906,10 +906,9 @@ theorem decodeColumn_encodeColumn (c : EmitColumn) : decodeColumn (encodeColumn 
     have h2 : cborTextEq (kText "preprocessed") (kText "preprocessed") = true := by decide
     have h3 : cborTextEq (kText "name") (kText "name") = true := by decide
     have h4 : cborTextEq (kText "values") (kText "values") = true := by decide
-    have h5 : (("index").toByteArray.data.toList == ("index").toByteArray.data.toList) = true := by decide
     simp only [encodeColumn, decodeColumn, h1, h2, h3, h4, Bool.and_self, ↓reduceIte, decodeStr_encodeStr]
     dsimp only [kText]
-    simp [h5]
+    simp
   | preprocessedValues name vs =>
     have h1 : cborTextEq (kText "kind") (kText "kind") = true := by decide
     have h2 : cborTextEq (kText "preprocessed") (kText "preprocessed") = true := by decide
@@ -1270,18 +1269,25 @@ theorem decodeMidpoint_encodeMidpoint (m : Option (String × String)) :
     decodeMidpoint (encodeMidpoint m) = some m := by
   cases m with
   | none => rfl
-  | some p => simp [encodeMidpoint, decodeMidpoint, decodeColPair_encodeColPair]
+  | some p =>
+    have hDec := decodeColPair_encodeColPair p
+    dsimp only [encodeMidpoint, encodeColPair] at hDec ⊢
+    simp [decodeMidpoint, hDec]
 
 theorem encodeMidpoint_decodeMidpoint {cb : Dcbor.Cbor} {m : Option (String × String)}
     (h : decodeMidpoint cb = some m) : encodeMidpoint m = cb := by
-  unfold decodeMidpoint at h
-  split at h
-  · simp only [Option.some.injEq] at h; subst h; rfl
-  · rename_i c
-    simp only [Option.map_eq_some_iff] at h
+  cases cb with
+  | bytes bs =>
+    cases bs with
+    | nil =>
+      simp only [decodeMidpoint, Option.some.injEq] at h
+      subst h; rfl
+    | cons _ _ => cases h
+  | map kvs =>
+    simp only [decodeMidpoint, Option.map_eq_some_iff] at h
     obtain ⟨p, hp, rfl⟩ := h
-    simp [encodeMidpoint, encodeColPair_decodeColPair hp]
-  · cases h
+    exact encodeColPair_decodeColPair hp
+  | uint _ | nint _ | text _ | array _ => cases h
 
 theorem decodeBeforeBound_encodeBeforeBound (b : EmitBeforeBound) :
     decodeBeforeBound (encodeBeforeBound b) = some b := by
@@ -1312,7 +1318,6 @@ theorem encodeBeforeBound_decodeBeforeBound {cb : Dcbor.Cbor} {b : EmitBeforeBou
         rw [hn, htbl, hsel, hlo, hup, hrng, hm] at h <;> try (cases h)
       rename_i n tbl sel lo up rngPair m
       obtain ⟨rt, rc⟩ := rngPair
-      cases h
       simp [encodeBeforeBound, encodeStr_decodeStr hn, encodeStr_decodeStr htbl,
         encodeExpr_decodeExpr _ _ hsel, encodeExpr_decodeExpr _ _ hlo,
         encodeExpr_decodeExpr _ _ hup, encodeColPair_decodeColPair hrng, encodeStr_decodeStr hm]
@@ -1423,11 +1428,11 @@ theorem encodeDescriptorBytes_decodeDescriptorBytes {bs : List UInt8} {d : Canon
     rw [hEqCb]
     exact ⟨hEncCb, hWfCb⟩
 
+set_option maxRecDepth 200000 in
 /-- `#tooth` (`tooth_tampered_descriptor_cbor_rejected`):
     Swapping the first two map entries of an encoded `CanonicalDescriptor` violates RFC 8949 §4.2.1
     key order and is rejected on the wire by `decodeDescriptorBytes`! -/
-set_option maxRecDepth 200000 in
-#tooth tooth_tampered_descriptor_cbor_rejected :
+theorem tooth_tampered_descriptor_cbor_rejected :
     let d : CanonicalDescriptor := {
       tables := [{ name := "t", logRows := 1, columns := [.committed "x"] }]
       polyGates := [], logupPulls := [], linmemBuses := [], beforeBounds := [], keccakCalls := []

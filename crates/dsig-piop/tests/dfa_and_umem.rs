@@ -2,14 +2,8 @@
 
 mod common;
 
-use common::{load, run, set};
-use dsig_piop::Witness;
-
-const DFA_CBOR: &[u8] = include_bytes!("../descriptors/dfa_routing.dsig.cbor");
-const DFA_PIN: &str = "6a71d92e00ef010b437abca322caafc8ce0047372cf0d2812c904cac3a675fe4";
-
-const UMEM_CBOR: &[u8] = include_bytes!("../descriptors/umem_rw.dsig.cbor");
-const UMEM_PIN: &str = "c5e494d43da54babb63a785c7a0f76a52b170d66a29a40b43a837446787b12a9";
+use common::{DFA_CBOR, DFA_PIN, Rejected, UMEM_CBOR, UMEM_PIN, load, run, set};
+use dsig_piop::{VerifyError, Witness};
 
 fn dfa_step(q: u64, a: u64) -> u64 {
     if a == 3 {
@@ -37,7 +31,6 @@ fn dfa_witness<'d>(desc: &'d dsig_piop::PiopDescriptor, syms: &[u64; 16]) -> Wit
         q = qn;
     }
     set(&mut w, "step", "sym", syms);
-    set(&mut w, "step", "live", &[1; 16]);
     set(&mut w, "step", "st", &st);
     set(&mut w, "step", "nxt", &nxt);
     set(&mut w, "step", "nxt_acc", &nxt_acc);
@@ -56,7 +49,9 @@ fn dfa_routing_accepts_valid_packet_and_rejects_non_accepting_word() {
     // Ending with delimiter 3 resets to state 0 (non-accepting): because `is_last` is
     // preprocessed `[0..0, 1]`, the prover cannot zero `is_last` and must be rejected!
     let bad = [1, 0, 2, 0, 2, 1, 0, 2, 0, 1, 2, 0, 1, 2, 0, 3];
-    assert!(run(&dfa_witness(&desc, &bad)).is_err(), "rejected word must fail dfa_routing");
+    // The run itself is honest (`dfa_delta` and `dfa_run` balance), so only `final_accepts` fails.
+    let r = run(&dfa_witness(&desc, &bad));
+    assert_eq!(r.unwrap_err(), Rejected::Verify(VerifyError::Zerocheck { table: "step".into() }));
 }
 
 #[test]

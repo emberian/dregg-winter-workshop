@@ -1099,8 +1099,50 @@ def verifyKripkePiop (M : KripkeFrame) (φ : ModalFormula) (rootWorld : Nat)
     decide (tbl.entries.length + packedQueries.length < challenges.length) &&
     challenges.all (fun γ => checkShapeBAt tbl proof.edgeMults packedQueries γ)
 
-/-- Emit the canonical `Law #1` `PiopDescriptor` for `(M, _φ, rootWorld)`. -/
-def compileKripkeToPiop (M : KripkeFrame) (_φ : ModalFormula) (rootWorld : Nat) : PiopDescriptor :=
+/-- Flatten subformula spine of `φ : ModalFormula` into `[subIdx, tag, arg1, arg2]` rows so
+    `compileKripkeToPiop` binds `φ` structurally rather than ignoring the input formula. -/
+def subformulaSpine : ModalFormula → List (List Nat)
+  | .top => [[0, 0, 0]]
+  | .bot => [[1, 0, 0]]
+  | .atom p => [[2, p, 0]]
+  | .var x => [[3, x, 0]]
+  | .neg ψ =>
+    let sub := subformulaSpine ψ
+    sub ++ [[4, sub.length - 1, 0]]
+  | .and ψ₁ ψ₂ =>
+    let s1 := subformulaSpine ψ₁
+    let s2 := subformulaSpine ψ₂
+    s1 ++ s2 ++ [[5, s1.length - 1, s1.length + s2.length - 1]]
+  | .or ψ₁ ψ₂ =>
+    let s1 := subformulaSpine ψ₁
+    let s2 := subformulaSpine ψ₂
+    s1 ++ s2 ++ [[6, s1.length - 1, s1.length + s2.length - 1]]
+  | .dia a ψ =>
+    let sub := subformulaSpine ψ
+    sub ++ [[7, a, sub.length - 1]]
+  | .box a ψ =>
+    let sub := subformulaSpine ψ
+    sub ++ [[8, a, sub.length - 1]]
+  | .everyone gs ψ =>
+    let sub := subformulaSpine ψ
+    sub ++ [[9, gs.length, sub.length - 1]]
+  | .common gs ψ =>
+    let sub := subformulaSpine ψ
+    sub ++ [[10, gs.length, sub.length - 1]]
+  | .mu x ψ =>
+    let sub := subformulaSpine ψ
+    sub ++ [[11, x, sub.length - 1]]
+  | .nu x ψ =>
+    let sub := subformulaSpine ψ
+    sub ++ [[12, x, sub.length - 1]]
+
+def subformulaRows (φ : ModalFormula) : List (List Nat) :=
+  let sp := subformulaSpine φ
+  (List.range sp.length).map fun idx => idx :: (sp[idx]?.getD [0, 0, 0])
+
+/-- Emit the canonical `PiopDescriptor` for `(M, φ, rootWorld)`, binding `φ`'s `subformulaRows`
+    into `kripke_subformulas` and pinning `rootIdx = (subformulaRows φ).length - 1`. -/
+def compileKripkeToPiop (M : KripkeFrame) (φ : ModalFormula) (rootWorld : Nat) : PiopDescriptor :=
   let edgeTbl : StaticTableDecl := {
     tableId := 0
     name := "kripke_indexed_edges"
@@ -1117,19 +1159,29 @@ def compileKripkeToPiop (M : KripkeFrame) (_φ : ModalFormula) (rootWorld : Nat)
     multMode := "prover_supplied_mult"
     rows := valRows
   }
+  let subRows := subformulaRows φ
+  let rootSubIdx := subRows.length - 1
+  let subTbl : StaticTableDecl := {
+    tableId := 2
+    name := "kripke_subformulas"
+    arity := 4
+    multMode := "prover_supplied_mult"
+    rows := subRows
+  }
   {
     schemaVersion := 1
-    name := s!"kripke_modal_mu_w{rootWorld}"
+    name := s!"kripke_modal_mu_w{rootWorld}_n{subRows.length}"
     primeModulus := p61
     extensionDegree := 5
     sorts := [
-      { sortId := 0, name := "world_eval_and_ranks", width := 4 },
+      { sortId := 0, name := "world_eval_and_ranks", width := 5 },
       { sortId := 1, name := "dia_witness_pulls", width := 5 },
       { sortId := 2, name := "box_indexed_pulls", width := 5 }
     ]
-    staticTables := [edgeTbl, valTbl]
+    staticTables := [edgeTbl, valTbl, subTbl]
     constraints := [
       .PolyGate "root_world_accepts" 0 (some rootWorld) (.sub (.col 0 1 0) (.const 1)),
+      .PolyGate "root_subformula_pinned" 0 (some rootWorld) (.sub (.col 0 4 0) (.const rootSubIdx)),
       .PolyGate "world_truth_boolean" 0 none (.mul (.col 0 1 0) (.sub (.col 0 1 0) (.const 1))),
       .LookupPull "dia_edge_witness_pull" 1 0 (.col 1 0 0)
         [.col 1 1 0, .col 1 2 0, .col 1 3 0, .col 1 4 0],
@@ -1137,10 +1189,20 @@ def compileKripkeToPiop (M : KripkeFrame) (_φ : ModalFormula) (rootWorld : Nat)
         [.col 2 1 0, .col 2 2 0, .col 2 3 0, .col 2 4 0],
       .LookupPull "atom_valuation_pull" 0 1 (.const 1)
         [.col 0 0 0, .col 0 2 0, .col 0 1 0],
+      .LookupPull "subformula_ast_pull" 0 2 (.const 1)
+        [.col 0 4 0, .col 0 0 0, .col 0 2 0, .col 0 3 0],
       .BeforeBound "mu_strict_rank_descent" 0 (.col 0 3 0)
         (.col 0 2 1) (.col 0 2 0) kripkeRankBits
     ]
   }
+
+theorem compileKripkeToPiop_binds_formula (M : KripkeFrame) (φ₁ φ₂ : ModalFormula) (rootWorld : Nat)
+    (hEq : compileKripkeToPiop M φ₁ rootWorld = compileKripkeToPiop M φ₂ rootWorld) :
+    subformulaRows φ₁ = subformulaRows φ₂ := by
+  have hTbls := congrArg PiopDescriptor.staticTables hEq
+  dsimp only [compileKripkeToPiop] at hTbls
+  simp only [List.cons.injEq, StaticTableDecl.mk.injEq, true_and, and_true] at hTbls
+  exact hTbls
 
 /-! ## 4. End-to-End Soundness (`compileKripke_sound`) -/
 
@@ -1490,10 +1552,16 @@ theorem checkKripkeCert_sound (M : KripkeFrame) (hM : M.WF) :
           have hs := checkKripkeCert_sound M hM sub env ψ u false _ hWF.2 hSub
             (fun q hq => hEdges q (List.mem_cons_of_mem _ hq))
           refine ⟨hwu.1, ?_⟩
-          simp only [evalModal, hwu.1, decide_true, Bool.true_and, List.all_eq_false]
-          exact ⟨a, haMem, List.all_eq_false.mpr ⟨u, huNb, by rw [hs.2]; decide⟩⟩
+          simp only [evalModal, hwu.1, decide_true, Bool.true_and]
+          refine List.all_eq_false.mpr ⟨a, haMem, ?_⟩
+          rw [Bool.not_eq_true, List.all_eq_false]
+          exact ⟨u, huNb, by rw [hs.2]; decide⟩
       · have hNot : (decide (w < M.numWorlds) && decide (u < M.numWorlds)) = false := by
-          cases hw' : decide (w < M.numWorlds) <;> cases hu' : decide (u < M.numWorlds) <;> simp_all
+          cases hw' : decide (w < M.numWorlds)
+          · rfl
+          · cases hu' : decide (u < M.numWorlds)
+            · rfl
+            · exact absurd ⟨of_decide_eq_true hw', of_decide_eq_true hu'⟩ hwu
         simp [hNot] at hChk
   | .fixClosure setBits worldCerts, env, φ, w, val, qs, hWF, hChk, hEdges => by
     have walkClosure : ∀ (x : Nat) (body : ModalFormula) (act : Bool)
@@ -1787,7 +1855,7 @@ termination_by cert => sizeOf cert
 decreasing_by
   all_goals
     simp_wf
-    try simp +arith
+    try simp +arith [KripkeCert.fixRanked.sizeOf_spec, KripkeCert.fixClosure.sizeOf_spec] at *
     try omega
 
 /-- **End-to-End Kripke Modal $\mu$-Calculus PIOP Soundness (`compileKripke_sound`)**. -/
@@ -1812,6 +1880,9 @@ theorem compileKripke_sound (M : KripkeFrame) (hM : M.WF) (φ : ModalFormula) (r
     exact checkKripkeCert_sound M hM proof.cert emptyVarEnv φ rootWorld true rawQueries hφWF hCert hRawEdges
 
 /-! ## 5. Constructive Honest Prover & End-to-End Completeness (`compileKripke_complete`) -/
+
+set_option maxRecDepth 400000
+set_option maxHeartbeats 1200000
 
 def firstTrueIdx (p : Nat → Bool) : List Nat → Option (Nat × Nat)
   | [] => none
@@ -2760,14 +2831,13 @@ theorem proveKripkeCert_complete (M : KripkeFrame) (hM : M.WF)
           rw [hBodyVal] at hqz
           exact ⟨qz, hqz, hqM⟩)
       have hLwBits : bitsToPred N setBits w = true := (hLEq w hw).trans hLw
-      have hFiltEq : ∀ pred : WorldPred,
-          (List.range N).filter pred = (List.range N).filter (fun u => pred u == true) := by
-        intro pred; apply List.filter_congr; intro u _; cases pred u <;> rfl
-      dsimp +zetaDelta only [N, F, L, setBits] at hLwBits hqs hFiltEq ⊢
+      have hBeqTrue (b : Bool) : (b == true) = b := by cases b <;> rfl
+      dsimp +zetaDelta only [N, F, L, setBits] at hLwBits hqs ⊢
+      simp only [hBeqTrue] at hqs
       refine ⟨qs, ?_, hMem⟩
       unfold checkKripkeCert
       simp only [hw, hLwBits, List.length_map, List.length_range, decide_true, Bool.and_self,
-        beq_self_eq_true, ↓reduceIte, hFiltEq]
+        beq_self_eq_true, ↓reduceIte]
       exact hqs
   | .nu x body, env, w, hWF, hw => by
     simp only [ModalFormula.WF] at hWF

@@ -6,7 +6,7 @@ use super::*;
 use crate::ir::BusKind;
 
 const BOX_CBOR: &[u8] = include_bytes!("../../../descriptors/kripke_box.dsig.cbor");
-const BOX_PIN: &str = "bbc14e3bda9277bdc646cc943a6b848789ff3cca030a10e5cc446dee5e6ef3f3";
+const BOX_PIN: &str = "9540a6678bbd964571065357a0be73839b06670224df29445938a29ca2e5bb9b";
 const MU_CBOR: &[u8] = include_bytes!("../../../descriptors/kripke_mu.dsig.cbor");
 const MU_PIN: &str = "61185ef805266d422291a7393db3faadd25c56e28ffea44eab5346453480e647";
 const KECCAK_CBOR: &[u8] = include_bytes!("../../../descriptors/keccak_calls.dsig.cbor");
@@ -77,8 +77,9 @@ fn pins_match_and_fixtures_load() {
     let d = PiopDescriptor::from_canonical_dcbor(BOX_CBOR, &pin(BOX_PIN)).unwrap();
     assert_eq!(d.tables().len(), 3);
     let names: Vec<&str> = d.buses().iter().map(|b| b.name()).collect();
-    assert_eq!(names, ["box_degree", "dst_val", "edge_in_rel"]);
-    assert_eq!(d.poly_gates()[3].expr().degree(), 3);
+    assert_eq!(names, ["box_degree", "dst_val_p", "edge_in_rel", "dia_witness_edge", "dia_witness_val_q"]);
+    let successor = d.poly_gates().iter().find(|g| g.name() == "box_successor").unwrap();
+    assert_eq!(successor.expr().degree(), 3);
     let mu = PiopDescriptor::from_canonical_dcbor(MU_CBOR, &pin(MU_PIN)).unwrap();
     let before = &mu.before_bounds()[0];
     assert_eq!((before.name(), before.range_bits()), ("descent", 4));

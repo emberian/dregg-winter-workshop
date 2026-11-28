@@ -79,9 +79,12 @@ fn bench_tick(label: &str, stmt: &TickStatement, wit: &[TickWitness], prove_reps
     let sigs: Vec<String> = stmt
         .members
         .iter()
-        .map(|m| match m {
-            TickMember::Sphincs(e) => format!("{} leanSPHINCS", e.len()),
-            TickMember::Xmss(e) => format!("{} XMSS", e.len()),
+        .map(|m| {
+            let (count, scheme) = match m {
+                TickMember::Sphincs(e) => (e.len(), "leanSPHINCS"),
+                TickMember::Xmss(e) => (e.len(), "XMSS"),
+            };
+            [count.to_string().as_str(), scheme].join(" ")
         })
         .collect();
     println!(

@@ -268,7 +268,7 @@ pub enum DischargeError {
     UnsupportedVariant(String),
     RingSwitchParams(usize),
     ProofShape,
-    Gkr(String),
+    Gkr { call: String, cause: String },
     /// The two midpoint claims and the restriction polynomial disagree.
     LineReduction(String),
     RingSwitch { call: String, table: usize },
@@ -565,7 +565,7 @@ fn prove_discharge_inner(oracle: &mut SeamOracle, claims: &Claims, forge_line: b
         let mut tv = t.clone();
         let gkr = dsig_keccak_gkr::prove(variant, &statement, &inputs, &mut t).1;
         let bclaims = dsig_keccak_gkr::verify(variant, inputs.len(), &statement, &gkr, &mut tv)
-            .map_err(|e| DischargeError::Gkr(format!("{}: {e}", k.name)))?;
+            .map_err(|e| DischargeError::Gkr { call: k.name.clone(), cause: e.to_string() })?;
         t = tv;
         let (inp, mid, out) = boundary_by_side(variant, bclaims)?;
         let (mid, line) = match (mid, k.midpoint) {
@@ -620,7 +620,7 @@ pub fn verify_keccak_discharge(desc: &PiopDescriptor, claims: &Claims, proof: &K
         }
         let statement = statement_bytes(claims, k);
         let bclaims = dsig_keccak_gkr::verify(variant, 1 << (log_rows - 11), &statement, &cd.gkr, &mut t)
-            .map_err(|e| DischargeError::Gkr(format!("{}: {e}", k.name)))?;
+            .map_err(|e| DischargeError::Gkr { call: k.name.clone(), cause: e.to_string() })?;
         let (inp, mid, out) = boundary_by_side(variant, bclaims)?;
         let mid = match (mid, &cd.line) {
             (Some((a, b)), Some(q)) => Some(reduce_line(&a, &b, q, &k.name, &mut t)?),
