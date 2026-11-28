@@ -1,0 +1,151 @@
+"""Run each Linux measurement in a fresh process inside the build cgroup."""
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+BINARY = ROOT / "target/release/run_scaling_suite"
+RESULT = ROOT / "results/scaling_hbox.json"
+GROUP = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().strip().split("::")[1][1:]
+HZ = os.sysconf("SC_CLK_TCK")
+SAMPLES = 101
+
+
+def cases():
+    for d in (32, 64, 128, 256, 512):
+        for method in ("tm", "m1", "ozaki", "bsgs", "gemm"):
+            yield ["matrix", method, d, 16, 16, SAMPLES]
+    for h in (1, 4, 8, 32):
+        for method in ("tm", "m1", "ozaki", "bsgs"):
+            yield ["matrix", method, 128, h, 16, SAMPLES]
+    for t in (1, 4, 16, 64, 256, 1024):
+        for method in ("full", "adjoint"):
+            yield ["epoch", method, t, SAMPLES]
+    for cores in (1, 2, 4, 8, 16, 22):
+        for rtt in (0, 250, 5000, 30000):
+            for batch in (1, 32):
+                yield ["network", cores, rtt, batch, SAMPLES]
+
+
+def usage():
+    with open("/proc/stat") as f:
+        ticks = list(map(int, f.readline().split()[1:9]))
+    busy = sum(ticks) - ticks[3] - ticks[4]
+    ours = int((GROUP / "cpu.stat").read_text().splitlines()[0].split()[1])
+    return time.monotonic(), busy / HZ, ours / 1e6
+
+
+def external(before, after):
+    seconds, cpu, ours = (b - a for a, b in zip(before, after))
+    return max(0, (cpu - ours) / seconds)
+
+
+def ready():
+    before = usage()
+    time.sleep(2)
+    return external(before, usage()) <= 0.20
+
+
+def aggregate_rss():
+    total = 0
+    for pid in (GROUP / "cgroup.procs").read_text().split():
+        if int(pid) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{pid}/statm") as f:
+                total += int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") // 1024
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+    return total
+
+
+def capture(case):
+    cores = case[1] if case[0] == "network" else (16 if case[0] == "matrix" else 1)
+    cmd = ["taskset", "-c", f"0-{cores-1}", str(BINARY), *map(str, case)]
+    first = before = usage()
+    peak_other = peak_rss = 0
+    with tempfile.TemporaryFile() as out:
+        child = subprocess.Popen(cmd, stdout=out)
+        while child.poll() is None:
+            peak_rss = max(peak_rss, aggregate_rss())
+            time.sleep(0.05)
+            after = usage()
+            if after[0] - before[0] >= 1:
+                peak_other = max(peak_other, external(before, after))
+                before = after
+        if child.returncode:
+            raise subprocess.CalledProcessError(child.returncode, cmd)
+        out.seek(0)
+        row = json.load(out)
+    after = usage()
+    if after[0] - before[0] >= 0.25:
+        peak_other = max(peak_other, external(before, after))
+    avg = external(first, after)
+    if peak_other > 0.50 or avg > 0.20:
+        print(f"Discarding contested capture (external CPU {avg:.2f} mean, {peak_other:.2f} peak)", flush=True)
+        return None
+    row.update(command=case, external_mean_cores=round(avg, 3),
+               external_peak_cores=round(peak_other, 3), sampled_group_rss_kib=peak_rss)
+    return row
+
+
+def save(result):
+    RESULT.parent.mkdir(exist_ok=True)
+    tmp = RESULT.with_suffix(".tmp")
+    tmp.write_text(json.dumps(result, indent=2) + "\n")
+    tmp.replace(RESULT)
+    if result["rows"]:
+        fields = [k for k, v in result["rows"][0].items() if not isinstance(v, list)]
+        with RESULT.with_suffix(".csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, fields, extrasaction="ignore", lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(result["rows"])
+
+
+def main():
+    cpu = next(l.split(":")[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines() if l.startswith("model name"))
+    compiler = subprocess.check_output(["rustc", "+1.99.1", "-V"], text=True).strip()
+    if "i9-12900" not in cpu or os.sched_getaffinity(0) != set(range(22)) or (GROUP / "memory.max").read_text().strip() != str(8 << 30):
+        raise SystemExit("Expected the i9-12900 build scope with CPUs 0-21 and an 8 GiB cap")
+    disk = subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE", "-T", os.getenv("HFHSS_WAL_DIR", "/var/tmp")], text=True).strip()
+    if disk != "ext4":
+        raise SystemExit("Expected disk-backed ext4 for the WAL")
+    digest = hashlib.sha256(BINARY.read_bytes() + BINARY.with_name("custodian_worker").read_bytes() + Path(__file__).read_bytes()).hexdigest()
+    jobs = list(cases())
+    if RESULT.exists():
+        result = json.loads(RESULT.read_text())
+        if result["executable_and_driver_sha256"] != digest:
+            raise SystemExit("Existing capture belongs to a different build")
+    else:
+        live = json.loads(subprocess.check_output([BINARY, "validate"]))
+        result = dict(cpu=cpu, compiler=compiler, kernel=platform.release(), wal_filesystem=disk,
+                      memory_limit_bytes=8 << 30, executable_and_driver_sha256=digest,
+                      requested_cases=len(jobs), validation=live, rows=[])
+        save(result)
+    for case in jobs:
+        if any(row["command"] == case for row in result["rows"]):
+            continue
+        waiting = 0
+        while True:
+            if ready():
+                print("Measuring", *case, flush=True)
+                row = capture(case)
+                if row is not None:
+                    result["rows"].append(row)
+                    save(result)
+                    break
+            if waiting % 10 == 0:
+                print("Waiting for idle CPUs", flush=True)
+            waiting += 1
+            time.sleep(10)
+    print("Complete", len(jobs), flush=True)
+
+
+if __name__ == "__main__":
+    main()
