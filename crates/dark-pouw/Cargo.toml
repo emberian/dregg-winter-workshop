@@ -8,10 +8,15 @@ description = "Dark Proofs of Useful Work: Prime-Ozaki-II Matrix-FHE x Low-Rank 
 
 [dependencies]
 hfhss-benches = { path = "../../benches" }
+dark-nonlin = { path = "../dark-nonlin" }
 
 [[bin]]
 name = "bench_dark_pouw"
 path = "src/bin/bench_dark_pouw.rs"
+
+[[bin]]
+name = "qwen35_dark_pouw_e2e"
+path = "src/bin/qwen35_dark_pouw_e2e.rs"
 
 [profile.release]
 opt-level = 3

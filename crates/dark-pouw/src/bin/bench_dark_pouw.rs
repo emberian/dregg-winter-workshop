@@ -130,7 +130,7 @@ fn bench_e2e_tiers(quick: bool) {
     let sk1 = keygen_pt6(&ctx1, b"bench-pt6");
     let x1: Vec<i8> = (0..bt1 * k1).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
     let w1: Vec<i8> = (0..k1 * n1).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
-    let (ct1, t_enc1) = ms(|| SeededPt6ActCt::encrypt(&ctx1, &sk1, &x1, bt1, k1, [0x71u8; 32]));
+    let (ct1, t_enc1) = ms(|| SeededPt6ActCt::encrypt(&ctx1, &sk1, &x1, bt1, k1, [0x71u8; 32], [0x72u8; 32]));
     let ((a_pl6, rpad1), t_exp1) = ms(|| ct1.expand_6planes(r1));
     let primes6 = ctx1.primes_vec();
     let w1_pl: Vec<Vec<u8>> = primes6.iter().map(|f| w1.iter().map(|&w| f.from_i64(w as i64) as u8).collect()).collect();
@@ -152,7 +152,7 @@ fn bench_e2e_tiers(quick: bool) {
     let sk2 = keygen_filtered(&ctx2, b"bench-rlwe");
     let m2: Vec<i64> = (0..bt2 * k2).map(|_| ((rng.next_u64() % 255) as i64) - 127).collect();
     let w2: Vec<i64> = (0..k2 * n2).map(|_| ((rng.next_u64() % 255) as i64) - 127).collect();
-    let (ct2, t_enc2) = ms(|| SeededActCt::encrypt(&ctx2, &sk2, &m2, bt2, k2, 1u64 << 30, [0x91u8; 32]));
+    let (ct2, t_enc2) = ms(|| SeededActCt::encrypt(&ctx2, &sk2, &m2, bt2, k2, 1u64 << 30, [0x91u8; 32], [0x92u8; 32]));
     let ((xq, rpad2), t_exp2) = ms(|| ct2.expand_stacked(r2));
     let wq: Vec<u64> = w2.iter().map(|&w| w.rem_euclid(P61 as i64) as u64).collect();
     let ((ap2, bp2), t_sl2) = ms(|| (slice_planes(&xq, &crt), slice_planes(&wq, &crt)));

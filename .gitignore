@@ -1,12 +1,44 @@
-target/
+# Rust / Cargo
+/target/
 **/target/
 validation/target/
-.lake/
+crates/*/Cargo.lock
+
+# Lean 4 / Lake
+/lean/.lake/
 **/.lake/
+*.olean
+*.olean.server
+*.olean.private
+*.ilean
+*.ilean.private
+*.trace
+*.ltar
+
+# Hardware / simulation / profiling artifacts
 obj_dir/
 **/obj_dir/
-__pycache__/
-*.pyc
-.DS_Store
+*.vcd
+*.fst
+*.profraw
+*.profdata
+perf.data*
+flamegraph*.svg
 *.log
 *.pid
+*.tmp
+*.bak
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS and editor metadata
+.DS_Store
+._*
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

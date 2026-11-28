@@ -123,7 +123,7 @@ fn end_to_end_tier1_6plane_subring_ct_pt_and_tier2_18plane_rlwe() {
     let (b_tok, k, n, r) = (64usize, 128usize, 96usize, 32usize);
     let m_int8: Vec<i8> = (0..b_tok * k).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
     let w_int8: Vec<i8> = (0..k * n).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
-    let ct_pt6 = SeededPt6ActCt::encrypt(&ctx_pt6, &sk_pt6, &m_int8, b_tok, k, [0x11u8; 32]);
+    let ct_pt6 = SeededPt6ActCt::encrypt(&ctx_pt6, &sk_pt6, &m_int8, b_tok, k, [0x11u8; 32], [0x12u8; 32]);
     assert!(ct_pt6.wan_bytes() * 30 < ct_pt6.unseeded_wan_bytes(), "seeded upload >30x smaller at B_tok=64");
     let (a_planes6, rows_pad) = ct_pt6.expand_6planes(r);
     let primes6 = ctx_pt6.primes_vec();
@@ -150,7 +150,7 @@ fn end_to_end_tier1_6plane_subring_ct_pt_and_tier2_18plane_rlwe() {
     let (bt, kr, nr) = (64usize, 64usize, 64usize);
     let m_act: Vec<i64> = (0..bt * kr).map(|_| ((rng.next_u64() % 255) as i64) - 127).collect();
     let w_q_i64: Vec<i64> = (0..kr * nr).map(|_| ((rng.next_u64() % 255) as i64) - 127).collect();
-    let ct_rlwe = SeededActCt::encrypt(&ctx, &sk, &m_act, bt, kr, 1u64 << 30, [0x33u8; 32]);
+    let ct_rlwe = SeededActCt::encrypt(&ctx, &sk, &m_act, bt, kr, 1u64 << 30, [0x33u8; 32], [0x34u8; 32]);
     let (x_q, rpad) = ct_rlwe.expand_stacked(32);
     let w_q: Vec<u64> = w_q_i64.iter().map(|&w| w.rem_euclid(P61 as i64) as u64).collect();
     let job18 = Job::commit(Dims { m: rpad, k: kr, n: nr, r: 32 }, primes18(), slice_planes(&x_q, &crt), slice_planes(&w_q, &crt));
@@ -169,6 +169,114 @@ fn end_to_end_tier1_6plane_subring_ct_pt_and_tier2_18plane_rlwe() {
         for j in 0..nr {
             let want: i64 = (0..kr).map(|l| m_act[i * kr + l] * w_q_i64[l * nr + j]).sum();
             assert_eq!(dec[i * nr + j], want);
+        }
+    }
+}
+
+#[test]
+fn bug1_rlwe_secret_noise_seed_e_hidden_and_fresh_across_encryptions() {
+    let ctx6 = SubringPt6Ctx::new();
+    let sk6 = keygen_pt6(&ctx6, b"bug1-pt6");
+    let msg: Vec<i8> = (0..16 * 32).map(|i| ((i * 7) % 251) as i16 as i8).collect();
+    let seed_a = [0xAAu8; 32];
+    let seed_e1 = [0x51u8; 32];
+    let seed_e2 = [0x52u8; 32];
+    let ct1 = SeededPt6ActCt::encrypt(&ctx6, &sk6, &msg, 16, 32, seed_a, seed_e1);
+    let ct2 = SeededPt6ActCt::encrypt(&ctx6, &sk6, &msg, 16, 32, seed_a, seed_e2);
+
+    // Serialize ct1 raw bytes (`seed_a || b_body_le`) and verify `seed_e1` never appears!
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&ct1.seed_a);
+    for &v in &ct1.b_body {
+        raw.extend_from_slice(&v.to_le_bytes()[..6]);
+    }
+    assert!(!raw.windows(32).any(|w| w == seed_e1), "secret seed_e leaked into ciphertext bytes!");
+    assert_eq!(ct1.seed_a, ct2.seed_a);
+    assert_ne!(ct1.b_body, ct2.b_body, "distinct seed_e must produce distinct RLWE ciphertexts!");
+
+    // Difference `ct1.b_body - ct2.b_body mod Q_PT6` is strictly bounded ternary difference `e1 - e2 in [-2, 2]`!
+    let q = dark_pouw::subring_ct_pt::Q_PT6;
+    let mut non_zero_diffs = 0usize;
+    for (&b1, &b2) in ct1.b_body.iter().zip(&ct2.b_body) {
+        let diff = (b1 + q - b2) % q;
+        let signed = if diff > q / 2 { (diff as i64) - (q as i64) } else { diff as i64 };
+        assert!((-2..=2).contains(&signed), "unexpected diff {signed} outside [-2, 2]");
+        if signed != 0 {
+            non_zero_diffs += 1;
+        }
+    }
+    assert!(non_zero_diffs > 100, "noise difference had too few non-zero entries: {non_zero_diffs}");
+}
+
+#[test]
+fn bug2_freivalds_full_matrix_hash_rejects_non_stride_planted_fault() {
+    // 64 x 64 = 4096 entries -> old buggy `step_by(4096 / 256 = 16)` only hashed indices `0, 16, 32, ...`!
+    let (m, k, n) = (64usize, 64usize, 64usize);
+    let mut rng = SplitMix64::new(0xBEEF);
+    let a_q: Vec<u64> = (0..m * k).map(|_| rng.next_u64() % 1000).collect();
+    let b_q: Vec<u64> = (0..k * n).map(|_| rng.next_u64() % 1000).collect();
+    let mut c_q = vec![0u64; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            let s: u128 = (0..k).map(|l| (a_q[i * k + l] as u128) * (b_q[l * n + j] as u128)).sum();
+            c_q[i * n + j] = (s % (P61 as u128)) as u64;
+        }
+    }
+    let ctx_bind = [0x7Cu8; 32];
+    assert!(freivalds_mod_p61_ext5(&a_q, &b_q, &c_q, m, k, n, &ctx_bind));
+
+    // Plant single fault at non-stride index `idx = 1` (`1 % 16 != 0`) -> MUST be rejected!
+    let mut bad = c_q.clone();
+    bad[1] = add_p61(bad[1], 1);
+    assert!(!freivalds_mod_p61_ext5(&a_q, &b_q, &bad, m, k, n, &ctx_bind));
+}
+
+#[test]
+fn custodian_3pc_threshold_rlwe_encrypt_and_distributed_decrypt_to_shares() {
+    use dark_pouw::subring_ct_pt::keygen_pt6_3custodian;
+    let mut rng = SplitMix64::new(2026);
+    let ctx = SubringPt6Ctx::new();
+    let sk_sh = keygen_pt6_3custodian(&ctx, b"3pc-custodians");
+    let (b_tok, k, n, r) = (16usize, 128usize, 128usize, 32usize);
+
+    let m_clear: Vec<i64> = (0..b_tok * k).map(|_| ((rng.next_u64() % 511) as i64) - 255).collect();
+    let m_shares: Vec<[i64; 3]> = m_clear
+        .iter()
+        .map(|&v| {
+            let s0 = ((rng.next_u64() >> 20) as i64) - (1i64 << 43);
+            let s1 = ((rng.next_u64() >> 20) as i64) - (1i64 << 43);
+            [s0, s1, v - s0 - s1]
+        })
+        .collect();
+    let w_int8: Vec<i8> = (0..k * n).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
+
+    let ct = SeededPt6ActCt::encrypt_3custodian_shares(
+        &ctx,
+        &sk_sh,
+        &m_shares,
+        b_tok,
+        k,
+        [0x31u8; 32],
+        &[[0x41u8; 32], [0x42u8; 32], [0x43u8; 32]],
+    );
+    let (a_pl6, rows_pad) = ct.expand_6planes(r);
+    let primes6 = ctx.primes_vec();
+    let w_pl6: Vec<Vec<u8>> = primes6.iter().map(|f| w_int8.iter().map(|&w| f.from_i64(w as i64) as u8).collect()).collect();
+    let job = Job::commit(Dims { m: rows_pad, k, n, r }, primes6, a_pl6, w_pl6);
+    let h = Header { sigma: [0x66u8; 32], eta: 9, root: job.root() };
+    let outs6: Vec<Vec<u32>> = (0..6)
+        .map(|t| solve_plane_honest(&job, &h, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, true).0)
+        .collect();
+
+    let dec_shares = ct.distributed_decrypt_6planes_3pc(&ctx, &sk_sh, &outs6, rows_pad, n, &[0x77u8; 32]);
+    for i in 0..b_tok {
+        for j in 0..n {
+            let sh = dec_shares[i * n + j];
+            // Single custodian share is masked; 3-share sum equals exact integer dot product mod P61!
+            let sum_p61 = add_p61(add_p61(sh[0], sh[1]), sh[2]);
+            let got = if sum_p61 > P61 / 2 { (sum_p61 as i64) - (P61 as i64) } else { sum_p61 as i64 };
+            let want: i64 = (0..k).map(|l| m_clear[i * k + l] * (w_int8[l * n + j] as i64)).sum();
+            assert_eq!(got, want, "3PC distributed decrypt mismatch at ({i},{j})");
         }
     }
 }
