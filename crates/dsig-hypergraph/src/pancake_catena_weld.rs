@@ -2473,16 +2473,19 @@ impl Lower<'_> {
                     t.iter()
                         .zip(&e)
                         .map(|(tv, ev)| {
-                            if tv.wire == ev.wire {
-                                return *tv;
-                            }
-                            let d = self.sub(tv.wire, ev.wire);
-                            let m = self.b.mul(nz, d);
-                            let o = self.b.add(m, ev.wire);
+                            // Only the taken arm's width is enforced (the other arm's checks
+                            // are gated off), so the merged bound is the max over both arms,
+                            // also when both arms return the same wire with different tags.
                             let bits = match (tv.bits, ev.bits) {
                                 (Some(x), Some(y)) => Some(x.max(y)),
                                 _ => None,
                             };
+                            if tv.wire == ev.wire {
+                                return Lv { bits, ..*tv };
+                            }
+                            let d = self.sub(tv.wire, ev.wire);
+                            let m = self.b.mul(nz, d);
+                            let o = self.b.add(m, ev.wire);
                             Lv {
                                 wire: o,
                                 val: if taken { tv.val } else { ev.val },
@@ -4079,6 +4082,54 @@ mod tests {
             Err(WeldError::Width(_))
         ));
         let _ = prog;
+    }
+
+    /// Both arms narrow the same field wire to different widths: the merged width must be the
+    /// max, or `16 >>> 4` lowers to the constant `0` (the narrower tag came from a gated arm).
+    #[test]
+    fn gamma_same_wire_width_is_max_of_arms() {
+        let narrow = |bits| Region {
+            inputs: vec![Ty::Field],
+            nodes: vec![Node::Narrow {
+                bits,
+                arg: Port::In(0),
+            }],
+            outputs: vec![Port::Out(0, 0)],
+        };
+        let mut b = RegionBuilder::new(vec![Ty::Word, Ty::Field]);
+        let g = b.push1(Node::Gamma {
+            pred: Port::In(0),
+            args: vec![Port::In(1)],
+            arms: Box::new([narrow(4), narrow(8)]),
+        });
+        let s = b.push1(Node::Shift(PShift::Lsr, g, 4));
+        let r = b.finish(vec![s]);
+        let spec = ProofSpec {
+            input_bits: vec![1, 0],
+        };
+        let ins = [Val::W(0), Val::F(Fp::new(16))];
+        assert_eq!(r.eval(&ins).unwrap(), vec![Val::W(1)]);
+        let (circ, outs, proof) = prove_region(
+            &r,
+            &spec,
+            &ins,
+            &mut Transcript::new(b"m"),
+            &mut XofRng::from_seed([4; 32]),
+        )
+        .unwrap();
+        assert_eq!(outs, vec![Val::W(1)]);
+        assert_eq!(circ.output_bits, vec![Some(4)]);
+        verify_region(&circ, &ins, &outs, &proof, &mut Transcript::new(b"m")).unwrap();
+        assert!(
+            verify_region(
+                &circ,
+                &ins,
+                &[Val::W(0)],
+                &proof,
+                &mut Transcript::new(b"m")
+            )
+            .is_err()
+        );
     }
 
     /// Shifts by `>= 64` are `Error` in `panSem`.
