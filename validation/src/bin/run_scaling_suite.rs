@@ -3,7 +3,7 @@ mod cluster;
 use cluster::{enrollment, rss, Cluster};
 use hfhss_validation::{
     custody::*,
-    epoch::{adjoint_claim, adjoint_factors, check_round, Ext, Trace},
+    epoch::{adjoint_claim, adjoint_factors, check_round, small_state, Ext, Trace, Workload},
     matrix::MatrixSet,
     *,
 };
@@ -108,7 +108,12 @@ fn epoch(name: &str, t: usize, reps: usize) -> io::Result<()> {
     };
     let mut r = Entropy::open()?;
     let (d, h) = (128, 16);
-    let traces = (0..h).map(|i| Trace::fixture(d, t, i)).collect::<Vec<_>>();
+    let traces = (0..h)
+        .map(|i| {
+            let start = small_state(d, i as u64);
+            Trace::execute(&start, &Workload::delta_rule(&start, d, t, i as u64))
+        })
+        .collect::<Vec<_>>();
     let mut m = Metrics::new();
     for _ in 0..reps {
         let mut prover = Duration::ZERO;
@@ -351,7 +356,8 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
         _ => return Err(invalid("gdn mode must be pubk or shk")),
     };
     let nsec = nsec_for(d);
-    let total_steps = 1 + reps; // 1 untimed warmup + `reps` timed continual steps
+    // 1 untimed warmup + `reps` timed continual steps; untimed tail steps fill the proved epoch
+    let total_steps = (1 + reps).max(t_epoch);
     let mut c = Cluster::new()?;
     let mut rng = Entropy::open()?;
 
@@ -368,6 +374,7 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
 
     let mut s_conjs = Vec::with_capacity(h);
     let mut clear_states = Vec::with_capacity(h);
+    let mut epoch_starts: Vec<Vec<u64>> = Vec::with_capacity(h);
     for head in 0..h {
         let (s_slots, s_conj) = sample_subring_secret(d, &mut rng);
         let w: Vec<i64> = (0..d * d)
@@ -380,8 +387,12 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
             out.extend_from_slice(&parts);
         }
         s_conjs.push(s_conj);
+        epoch_starts.push(w.iter().map(|&x| x.rem_euclid(P as i64) as u64).collect());
         clear_states.push(w);
     }
+    let mut epoch_inputs: Vec<Workload> = (0..h)
+        .map(|_| Workload { d, k: vec![], v: vec![], q: vec![] })
+        .collect();
 
     let cp = correlations(&mut rng, total_steps * h * d);
     let cy = correlations(&mut rng, total_steps * h * d);
@@ -434,6 +445,11 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
                 .map(|i| ((step + i * 3 + head) % 5) as i64 - 2)
                 .collect();
 
+            if step < t_epoch {
+                let field = |v: &[i64]| v.iter().map(|&x| x.rem_euclid(P as i64) as u64).collect::<Vec<_>>();
+                epoch_inputs[head].k.extend(field(&k_vec));
+                epoch_inputs[head].q.extend(field(&q_vec));
+            }
             let (bk, ak) = connector(&s_conjs[head], d, &k_vec, &mut rng);
             let (bq, aq) = connector(&s_conjs[head], d, &q_vec, &mut rng);
             ct_k_all.extend(bk.iter().chain(&ak).flat_map(|v| v.words()));
@@ -448,6 +464,9 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
                 let p_f = pre.rem_euclid(P as i64) as u64;
                 let u_f = u_vec[i].rem_euclid(P as i64) as u64;
                 let v_f = add(p_f, u_f);
+                if step < t_epoch {
+                    epoch_inputs[head].v.push(v_f);
+                }
                 want_p.push(p_f);
                 let sh_v = rng.shares(v_f);
                 for c_idx in 0..3 {
@@ -494,52 +513,11 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
         step_want_y.push(want_y);
     }
 
-    // Measure amortized T-step Epoch Reverse-Time Adjoint + Sumcheck Prover/Verifier
-    let epoch_traces: Vec<Trace> = (0..h).map(|i| Trace::fixture(d, t_epoch, i)).collect();
-    let mut epoch_prove_ns = 0u64;
-    let mut epoch_verify_ns = 0u64;
-    let mut epoch_proof_bytes = 0usize;
-    for tr in &epoch_traces {
-        let t_v0 = Instant::now();
-        let mut samp = |n| (0..n).map(|_| Ext::random(&mut rng)).collect::<Vec<_>>();
-        let (vr, w, gamma, mu) = (samp(d), samp(d), samp(t_epoch), samp(t_epoch));
-        let (mut oracle, a0) = adjoint_factors(&tr.k, &tr.u, &tr.q, &vr, &w, &gamma, &mu);
-        let mut claim = adjoint_claim(
-            &tr.start, &tr.end, &tr.p, &tr.y, &vr, &w, &gamma, &mu, &a0,
-        );
-        epoch_verify_ns += t_v0.elapsed().as_nanos() as u64;
-
-        let t_p0 = Instant::now();
-        let (mut table, _) = adjoint_factors(&tr.k, &tr.u, &tr.q, &vr, &w, &gamma, &mu);
-        epoch_prove_ns += t_p0.elapsed().as_nanos() as u64;
-        while table.remaining() > 1 {
-            let t_p1 = Instant::now();
-            let poly = table.polynomial();
-            epoch_prove_ns += t_p1.elapsed().as_nanos() as u64;
-            epoch_proof_bytes += 120;
-
-            let t_v1 = Instant::now();
-            let chal = Ext::random(&mut rng);
-            claim = check_round(claim, poly, chal)?;
-            oracle.fold(chal);
-            epoch_verify_ns += t_v1.elapsed().as_nanos() as u64;
-
-            let t_p2 = Instant::now();
-            table.fold(chal);
-            epoch_prove_ns += t_p2.elapsed().as_nanos() as u64;
-        }
-        let t_v2 = Instant::now();
-        ensure(claim == oracle.terminal(), "gdn epoch adjoint rejected")?;
-        epoch_verify_ns += t_v2.elapsed().as_nanos() as u64;
-    }
-    let amort_prove_ns = epoch_prove_ns / (t_epoch as u64);
-    let amort_verify_ns = epoch_verify_ns / (t_epoch as u64);
-
-    let mut m = Metrics::new();
-    m.setup = setup_bytes;
-    m.proof = epoch_proof_bytes / t_epoch.max(1);
-
+    let mut step_durs = Vec::with_capacity(reps);
+    let mut epoch_p: Vec<Vec<u64>> = Vec::with_capacity(t_epoch);
+    let mut epoch_y: Vec<Vec<u64>> = Vec::with_capacity(t_epoch);
     let mut online_start_bytes = c.bytes;
+    let mut online_end_bytes = c.bytes;
     for step in 0..total_steps {
         if step == 1 {
             online_start_bytes = c.bytes;
@@ -601,25 +579,83 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
 
         let step_dur = tic.elapsed();
 
-        for j in 0..hd {
-            let got_p = add(add(r_fin[0][j], r_fin[1][j]), r_fin[2][j]);
-            let got_y = add(add(r_fin[0][hd + j], r_fin[1][hd + j]), r_fin[2][hd + j]);
-            ensure(
-                got_p == step_want_p[step][j] && got_y == step_want_y[step][j],
-                "GDN 3-OS-process readout mismatch",
-            )?;
+        let got_p: Vec<u64> = (0..hd).map(|j| add(add(r_fin[0][j], r_fin[1][j]), r_fin[2][j])).collect();
+        let got_y: Vec<u64> =
+            (0..hd).map(|j| add(add(r_fin[0][hd + j], r_fin[1][hd + j]), r_fin[2][hd + j])).collect();
+        ensure(
+            got_p == step_want_p[step] && got_y == step_want_y[step],
+            "GDN 3-OS-process readout mismatch",
+        )?;
+        if step < t_epoch {
+            epoch_p.push(got_p);
+            epoch_y.push(got_y);
         }
-
-        if step >= 1 {
-            let total_dur =
-                step_dur + Duration::from_nanos(amort_prove_ns + amort_verify_ns);
-            m.prove.push(amort_prove_ns);
-            m.verify.push(amort_verify_ns);
-            m.sample(total_dur, 1, 16 * 2 * h * d);
+        if (1..=reps).contains(&step) {
+            step_durs.push(step_dur);
+        }
+        if step == reps {
+            online_end_bytes = c.bytes;
         }
     }
 
-    m.bytes = c.bytes - online_start_bytes;
+    // Measure amortized T-step Epoch Reverse-Time Adjoint + Sumcheck Prover/Verifier
+    // Prove the trace each head actually executed: `p_t`, `y_t` as opened by the workers.
+    let epoch_traces: Vec<Trace> = (0..h)
+        .map(|hh| {
+            let take = |v: &[Vec<u64>]| -> Vec<u64> {
+                v.iter().flat_map(|s| s[hh * d..(hh + 1) * d].iter().copied()).collect()
+            };
+            Trace::executed(&epoch_starts[hh], &epoch_inputs[hh], &take(&epoch_p), &take(&epoch_y))
+        })
+        .collect();
+    let mut epoch_prove_ns = 0u64;
+    let mut epoch_verify_ns = 0u64;
+    let mut epoch_proof_bytes = 0usize;
+    for tr in &epoch_traces {
+        let t_v0 = Instant::now();
+        let mut samp = |n| (0..n).map(|_| Ext::random(&mut rng)).collect::<Vec<_>>();
+        let (vr, w, gamma, mu) = (samp(d), samp(d), samp(t_epoch), samp(t_epoch));
+        let (mut oracle, a0) = adjoint_factors(&tr.k, &tr.u, &tr.q, &vr, &w, &gamma, &mu);
+        let mut claim = adjoint_claim(
+            &tr.start, &tr.end, &tr.p, &tr.y, &vr, &w, &gamma, &mu, &a0,
+        );
+        epoch_verify_ns += t_v0.elapsed().as_nanos() as u64;
+
+        let t_p0 = Instant::now();
+        let (mut table, _) = adjoint_factors(&tr.k, &tr.u, &tr.q, &vr, &w, &gamma, &mu);
+        epoch_prove_ns += t_p0.elapsed().as_nanos() as u64;
+        while table.remaining() > 1 {
+            let t_p1 = Instant::now();
+            let poly = table.polynomial();
+            epoch_prove_ns += t_p1.elapsed().as_nanos() as u64;
+            epoch_proof_bytes += 120;
+
+            let t_v1 = Instant::now();
+            let chal = Ext::random(&mut rng);
+            claim = check_round(claim, poly, chal)?;
+            oracle.fold(chal);
+            epoch_verify_ns += t_v1.elapsed().as_nanos() as u64;
+
+            let t_p2 = Instant::now();
+            table.fold(chal);
+            epoch_prove_ns += t_p2.elapsed().as_nanos() as u64;
+        }
+        let t_v2 = Instant::now();
+        ensure(claim == oracle.terminal(), "gdn epoch adjoint rejected")?;
+        epoch_verify_ns += t_v2.elapsed().as_nanos() as u64;
+    }
+    let amort_prove_ns = epoch_prove_ns / (t_epoch as u64);
+    let amort_verify_ns = epoch_verify_ns / (t_epoch as u64);
+
+    let mut m = Metrics::new();
+    m.setup = setup_bytes;
+    m.proof = epoch_proof_bytes / t_epoch.max(1);
+    for dur in step_durs {
+        m.prove.push(amort_prove_ns);
+        m.verify.push(amort_verify_ns);
+        m.sample(dur + Duration::from_nanos(amort_prove_ns + amort_verify_ns), 1, 16 * 2 * h * d);
+    }
+    m.bytes = online_end_bytes - online_start_bytes;
     ensure(c.replies()?.iter().all(|v| v == &[OK]), "GDN_BENCH done")?;
     c.sample_rss()?;
     m.rss = c.peak;

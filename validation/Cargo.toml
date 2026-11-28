@@ -8,3 +8,6 @@ rust-version = "1.99"
 debug = false
 
 [workspace]
+
+[dependencies]
+dark-pcg-custody = { path = "../crates/dark-pcg-custody" }

@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "dark-pcg-custody"
+version = "0.1.0"
+
+[[package]]
 name = "hfhss-validation"
 version = "0.1.0"
+dependencies = [
+ "dark-pcg-custody",
+]

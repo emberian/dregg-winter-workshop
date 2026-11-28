@@ -3,6 +3,7 @@ pub mod custody;
 pub mod epoch;
 pub mod isolation;
 pub mod matrix;
+pub mod silent;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
@@ -46,7 +47,7 @@ pub fn reduce_p61_fast(x: u128) -> u64 {
     let q_sub = (t3 + (t3 >> 56)) >> 7;
 
     let q = u + q_sub;
-    let r = s - (q_sub << 7) + q_sub;
+    let r = (s + q_sub) - (q_sub << 7);
 
     let z = (r << 54) + c0 + TWO_P - q;
     let z1 = if z >= TWO_P { z - TWO_P } else { z };
