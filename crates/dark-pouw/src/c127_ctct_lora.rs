@@ -15,13 +15,29 @@
 //! `f ⊛ g = sum_k f_k(X) g_k(Z)`; in the evaluation domain the four traces are one
 //! `(2n x K) * (K x 2n)` modular GEMM per `(prime, W-slot)`.
 //!
-//! **Relinearization.** Hybrid key switching with one special prime `P` and RNS digits removes `c_2 s_Z`
-//! (`R2` key for `s_Z`) and `c_3 s_X s_Z` (`R2` key for `s_X s_Z`). The `ModDown` correction
-//! `delta = t [u t^{-1}]_P` keeps the plaintext modulo `t` unchanged.
+//! **Relinearization.** Hybrid key switching with one special prime `P` and RNS digits removes `c_2 s_Z` and
+//! `c_3 s_X s_Z`. The `ModDown` correction `delta = T [u T^{-1}]_P` keeps the plaintext modulo `T` unchanged. Two
+//! modes for `c_2 s_Z` ([`RelinMode`]):
+//! - `HybridR2`: one `R2`-sized key for `s_Z`.
+//! - `GaloisBsgs` (the twist / untwist of eprint 2026/3066, Theorem 5, read in the tensor ring): modulo a prime
+//!   `R2 = R_X (x) R_Z` is a product of `n` copies of `R`, one per orbit `{(alpha, alpha^g)}`, `g in (Z/2n)^*`, and
+//!   on orbit `g` the factor `s_Z` is the Galois conjugate `sigma_g(s_X)`. Each orbit is an `R` element switched
+//!   with `R`-sized keys, baby step `sigma_b` then giant step `sigma_G` (`g = G b`). Orbit noise is kept a multiple
+//!   of `t n`, since reassembling `R2` from its orbits divides by `n`.
+//!
+//! `c_3 s_X s_Z` keeps its `R2` hybrid key in both modes. Untwisting it to `s_X^2` (the 3066 order) multiplies
+//! the untwist noise by `s_X`, a factor `n gamma_W`, which this exact-plaintext budget cannot absorb.
+//!
+//! **Rank-`r` intermediates.** LoRA stage 1 needs only `r` of the `n` `Z`-coefficients of `X A`.
+//! [`C127CtCt::relinearize_extract`] runs the inner products over `R2`, then keeps `r` columns of the accumulators
+//! and runs `ModDown` there. The trace then runs on `r` `R`-ciphertexts instead of one `R2` ciphertext.
 //!
 //! **Trace over `W`.** `sigma: zeta -> zeta^3` acts on slots as a cyclic shift. `Tr = (1 + s^9)(1 + s^3 + s^6)
 //! (1 + s + s^2)` costs three hoisted key-switch passes (one `ModUp`, one `ModDown` each) with `R`-sized keys for
 //! `sigma^{9, 3, 6, 1, 2}`.
+//!
+//! **Output.** [`C127CtCt::relin_switch_out`] relinearizes the stage-2 tensor and divides by `P q_1` in one
+//! `ModDown`, so the client downloads two components modulo `q_0` (54 bits) instead of four modulo `Q`.
 //!
 //! **LoRA layout** (`X in Z^{T x K}`, `A in Z^{K x r}`, `B in Z^{r x N_out}`, `T <= n`, `r <= n`,
 //! `N_out <= 18 n`): `K` splits into `18` slot blocks of `K_1 = ceil(K / 18)`; `ct(X)` holds token `x` in
@@ -33,7 +49,7 @@
 //! **Exactness.** Results are exact integers via two plaintext primes `t in T_PRIMES` (`t = 1 mod 127`, all 18
 //! slots split) and CRT, provided `|X A B|_inf < t_0 t_1 / 2`. [`C127CtCt::lora_noise_bound_log2`] gives a
 //! worst-case `l_inf` bound per stage from the exact normal-basis expansion `gamma_W`, and
-//! [`C127CtCt::lora_forward`] asserts the final one is below `Q / 2`.
+//! [`C127CtCt::check_noise`] asserts the stage-2 bound is below `Q / 2` and the output bound below `q_0 / 2`.
 //!
 //! **Security** (`spikes/c127_ctct_lwe_estimate.py`, core-SVP): RLWE of dimension `9,216`, uniform ternary
 //! secret, CBD(1) noise, largest modulus `Q P` (`162` bits): primal and dual both above 128 bits classical.
@@ -329,7 +345,26 @@ impl PrimeRing {
         self.ctx().mul(a, b)
     }
 
-    /// `buf[l][.] <- sum_w mat[l][w] buf[w][.]` over `18` planes of `plane` points (`18 p^2 < p 2^64`).
+    /// One `256`-point strip of `dst[s0..] = sum_w mat[l][w] src[w * plane + p0 + s0..]` (`18 p^2 < p 2^64`).
+    #[inline(always)]
+    fn slot_strip(&self, row: &[u64; DEG_W], src: &[u64], plane: usize, p0: usize, dst: &mut [u64]) {
+        let mut acc = [0u128; 256];
+        for s0 in (0..dst.len()).step_by(256) {
+            let len = 256.min(dst.len() - s0);
+            acc[..len].fill(0);
+            for (w, &mw) in row.iter().enumerate() {
+                let r = &src[w * plane + p0 + s0..w * plane + p0 + s0 + len];
+                for (a, &x) in acc[..len].iter_mut().zip(r) {
+                    *a += mw as u128 * x as u128;
+                }
+            }
+            for (d, &a) in dst[s0..s0 + len].iter_mut().zip(&acc[..len]) {
+                *d = self.ctx().redc(a);
+            }
+        }
+    }
+
+    /// `buf[l][.] <- sum_w mat[l][w] buf[w][.]` over `18` planes of `plane` points, in parallel.
     fn slot_apply(&self, mat: &[[u64; DEG_W]; DEG_W], buf: &mut Vec<u64>, plane: usize) {
         assert_eq!(buf.len(), DEG_W * plane);
         let nb = (plane / 4096).max(1);
@@ -338,22 +373,19 @@ impl PrimeRing {
         let mut out = vec![0u64; buf.len()];
         par_chunks_mut(&mut out, chunk, |idx, dst| {
             let (l, p0) = (idx / nb, (idx % nb) * chunk);
-            let mut acc = [0u128; 256];
-            for s0 in (0..chunk).step_by(256) {
-                let len = 256.min(chunk - s0);
-                acc[..len].fill(0);
-                for (w, &mw) in mat[l].iter().enumerate() {
-                    let row = &src[w * plane + p0 + s0..w * plane + p0 + s0 + len];
-                    for (a, &x) in acc[..len].iter_mut().zip(row) {
-                        *a += mw as u128 * x as u128;
-                    }
-                }
-                for (d, &a) in dst[s0..s0 + len].iter_mut().zip(&acc[..len]) {
-                    *d = self.ctx().redc(a);
-                }
-            }
+            self.slot_strip(&mat[l], src, plane, p0, dst);
         });
         *buf = out;
+    }
+
+    /// The same map on one `R` element (`plane = n`), on the calling thread.
+    fn slot_apply_block(&self, mat: &[[u64; DEG_W]; DEG_W], blk: &mut [u64], plane: usize) {
+        debug_assert_eq!(blk.len(), DEG_W * plane);
+        let mut out = vec![0u64; blk.len()];
+        for (l, dst) in out.chunks_exact_mut(plane).enumerate() {
+            self.slot_strip(&mat[l], blk, plane, 0, dst);
+        }
+        blk.copy_from_slice(&out);
     }
 
     /// Negacyclic NTT along each contiguous length-`n` row.
@@ -383,6 +415,22 @@ impl PrimeRing {
             if inverse { self.fntt.inverse_strips(row) } else { self.fntt.forward_strips(row) }
         });
     }
+
+    fn fwd_block(&self, blk: &mut [u64]) {
+        let n = self.ntt.n;
+        self.slot_apply_block(&self.fwd, blk, n);
+        for row in blk.chunks_exact_mut(n) {
+            self.fntt.forward(row);
+        }
+    }
+
+    fn inv_block(&self, blk: &mut [u64]) {
+        let n = self.ntt.n;
+        for row in blk.chunks_exact_mut(n) {
+            self.fntt.inverse(row);
+        }
+        self.slot_apply_block(&self.inv, blk, n);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -398,14 +446,45 @@ impl SyncPtr {
 
 /// `out[i] = f(src[i])`, parallel over `2^14`-element chunks.
 fn par_map_slice<T: Sync, U: Send + Default + Clone>(src: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    par_map_index(src.len(), |i| f(&src[i]))
+}
+
+/// `out[i] = f(i)`, parallel over `2^14`-element chunks.
+fn par_map_index<U: Send + Default + Clone>(len: usize, f: impl Fn(usize) -> U + Sync) -> Vec<U> {
     const CH: usize = 1 << 14;
-    let mut out = vec![U::default(); src.len()];
+    let mut out = vec![U::default(); len];
     par_chunks_mut(&mut out, CH, |c, dst| {
-        for (d, x) in dst.iter_mut().zip(&src[c * CH..]) {
-            *d = f(x);
+        for (i, d) in dst.iter_mut().enumerate() {
+            *d = f(c * CH + i);
         }
     });
     out
+}
+
+/// Layout of a buffer in the evaluation domain.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shape {
+    /// One `R2` element, `[(l n + x) n + z]`.
+    R2,
+    /// `k` `R` elements, `[kk * 18 n + l n + x]`.
+    RVec(usize),
+}
+
+impl Shape {
+    /// Points sharing one `(slot, x)` pair: the `Z` fiber for `R2`, a single point for `R`.
+    fn fiber(self, n: usize) -> usize {
+        match self {
+            Shape::R2 => n,
+            Shape::RVec(_) => 1,
+        }
+    }
+
+    pub fn len(self, ring: &C127Ring) -> usize {
+        match self {
+            Shape::R2 => ring.r2len(),
+            Shape::RVec(k) => k * ring.rlen(),
+        }
+    }
 }
 
 /// RNS context for `R` and `R2` at ring degree `n` (`n | 1024`).
@@ -413,12 +492,41 @@ pub struct C127Ring {
     pub n: usize,
     pub pr: Vec<PrimeRing>,
     pub gamma_w: u64,
+    /// `exp_of[j][x] = e`: NTT output `x` modulo prime `j` is the evaluation at `omega_j^e`, `e` odd mod `2n`.
+    pub exp_of: Vec<Vec<usize>>,
+    /// Inverse of `exp_of` on odd exponents.
+    idx_of: Vec<Vec<usize>>,
+}
+
+/// Exponents `e(x)` with `NTT(f)[x] = f(omega^e(x))`, `omega` = the evaluation point of output `0`.
+fn ntt_exponents(pr: &PrimeRing, n: usize) -> (Vec<usize>, Vec<usize>) {
+    let c = pr.ctx();
+    let mut v = vec![0u64; n];
+    v[1] = c.to_mont(1);
+    pr.fntt.forward(&mut v);
+    let pts: Vec<u64> = v.iter().map(|&x| c.from_mont(x)).collect();
+    let mut by_val = std::collections::HashMap::new();
+    let mut acc = 1u64;
+    for e in 0..2 * n {
+        by_val.insert(acc, e);
+        acc = mulmod(acc, pts[0], pr.p);
+    }
+    assert!(acc == 1 && by_val.len() == 2 * n, "output 0 must be a primitive 2n-th root");
+    let exp: Vec<usize> = pts.iter().map(|w| by_val[w]).collect();
+    let mut idx = vec![usize::MAX; 2 * n];
+    for (x, &e) in exp.iter().enumerate() {
+        assert!(e % 2 == 1 && idx[e] == usize::MAX);
+        idx[e] = x;
+    }
+    (exp, idx)
 }
 
 impl C127Ring {
     pub fn new(n: usize) -> Self {
         assert!(n.is_power_of_two() && (4..=1024).contains(&n));
-        Self { n, pr: RNS_PRIMES.iter().map(|&p| PrimeRing::new(p, n)).collect(), gamma_w: gamma_w() }
+        let pr: Vec<PrimeRing> = RNS_PRIMES.iter().map(|&p| PrimeRing::new(p, n)).collect();
+        let (exp_of, idx_of) = pr.iter().map(|p| ntt_exponents(p, n)).unzip();
+        Self { n, pr, gamma_w: gamma_w(), exp_of, idx_of }
     }
 
     pub fn rlen(&self) -> usize {
@@ -434,16 +542,19 @@ impl C127Ring {
         RNS_PRIMES[0] as u128 * RNS_PRIMES[1] as u128
     }
 
-    pub fn fwd_r(&self, j: usize, buf: &mut Vec<u64>) {
-        let pr = &self.pr[j];
-        pr.slot_apply(&pr.fwd, buf, self.n);
-        pr.ntt_rows(buf, false);
+    /// NTT index of `omega_j^(h e(x))`: `(X -> X^h)(f)[x] = f[galois_index(j, h, x)]` in the evaluation domain.
+    #[inline(always)]
+    pub fn galois_index(&self, j: usize, h: usize, x: usize) -> usize {
+        self.idx_of[j][(h * self.exp_of[j][x]) % (2 * self.n)]
     }
 
-    pub fn inv_r(&self, j: usize, buf: &mut Vec<u64>) {
-        let pr = &self.pr[j];
-        pr.ntt_rows(buf, true);
-        pr.slot_apply(&pr.inv, buf, self.n);
+    /// One `R` element, on the calling thread.
+    pub fn fwd_r(&self, j: usize, buf: &mut [u64]) {
+        self.pr[j].fwd_block(buf);
+    }
+
+    pub fn inv_r(&self, j: usize, buf: &mut [u64]) {
+        self.pr[j].inv_block(buf);
     }
 
     pub fn fwd_r2(&self, j: usize, buf: &mut Vec<u64>) {
@@ -460,6 +571,20 @@ impl C127Ring {
         pr.slot_apply(&pr.inv, buf, self.n * self.n);
     }
 
+    pub fn fwd(&self, j: usize, shape: Shape, buf: &mut Vec<u64>) {
+        match shape {
+            Shape::R2 => self.fwd_r2(j, buf),
+            Shape::RVec(_) => par_chunks_mut(buf, self.rlen(), |_, b| self.pr[j].fwd_block(b)),
+        }
+    }
+
+    pub fn inv(&self, j: usize, shape: Shape, buf: &mut Vec<u64>) {
+        match shape {
+            Shape::R2 => self.inv_r2(j, buf),
+            Shape::RVec(_) => par_chunks_mut(buf, self.rlen(), |_, b| self.pr[j].inv_block(b)),
+        }
+    }
+
     fn uniform(&self, st: &mut FieldStream, j: usize, out: &mut [u64]) {
         let p = self.pr[j].p;
         for v in out {
@@ -474,6 +599,29 @@ impl C127Ring {
                 f(d, s);
             }
         });
+    }
+
+    /// The first `r` `Z`-coefficients of an `R2` element (`X` and slots stay evaluated) as `r` `R` elements.
+    fn extract_cols(&self, j: usize, buf: &[u64], r: usize) -> Vec<u64> {
+        let (n, rl) = (self.n, self.rlen());
+        assert!(r <= n);
+        let mut zc = buf.to_vec();
+        self.pr[j].ntt_rows(&mut zc, true);
+        let mut out = vec![0u64; r * rl];
+        par_chunks_mut(&mut out, rl, |zz, dst| {
+            for (row, d) in dst.iter_mut().enumerate() {
+                *d = zc[row * n + zz];
+            }
+        });
+        out
+    }
+
+    /// Rotates the `18` slot planes of every element left by `j` (`sigma^j`, `zeta -> zeta^(3^j)`).
+    fn sigma_slots(&self, v: &mut [u64], j: usize, shape: Shape) {
+        match shape {
+            Shape::R2 => v.rotate_left((j % DEG_W) * self.n * self.n),
+            Shape::RVec(_) => par_chunks_mut(v, self.rlen(), |_, b| b.rotate_left((j % DEG_W) * self.n)),
+        }
     }
 }
 
@@ -552,6 +700,12 @@ impl SecretKey {
             .collect();
         Self { s, s_eval }
     }
+
+    /// `(X -> X^h)(s)` in the evaluation domain modulo every prime of `Q P`.
+    fn galois(&self, ring: &C127Ring, h: usize) -> Vec<Vec<u64>> {
+        let (n, rl) = (ring.n, ring.rlen());
+        (0..=L).map(|j| (0..rl).map(|i| self.s_eval[j][(i / n) * n + ring.galois_index(j, h, i % n)]).collect()).collect()
+    }
 }
 
 /// `k` `R`-ciphertexts `(b_k, a_k)` in the evaluation domain, `[prime][k * 18n + l * n + x]`.
@@ -566,6 +720,11 @@ pub struct RVecCt {
 /// Bytes per `Z_Q` coefficient on the wire.
 pub fn q_bytes() -> usize {
     (RNS_PRIMES[..L].iter().map(|p| 64 - p.leading_zeros() as usize).sum::<usize>()).div_ceil(8)
+}
+
+/// Bytes per `Z_{q_0}` coefficient on the wire (the output modulus).
+pub fn q0_bytes() -> usize {
+    (64 - RNS_PRIMES[0].leading_zeros() as usize).div_ceil(8)
 }
 
 impl RVecCt {
@@ -598,13 +757,23 @@ pub struct Ct2 {
     pub d: [Vec<Vec<u64>>; 2],
 }
 
-impl Ct2 {
-    fn add_assign(&mut self, ring: &C127Ring, o: &Ct2) {
-        for (dc, oc) in self.d.iter_mut().zip(&o.d) {
-            for j in 0..L {
-                let pr = &ring.pr[j];
-                ring.par_zip2(&mut dc[j], &oc[j], |d, s| *d = pr.add(*d, s));
-            }
+/// `d_0 + d_1 s_X` over `R2` modulo the single prime `q_0`, decrypting to `q_1^{-1} m (mod t)`.
+pub struct OutCt {
+    pub d: [Vec<u64>; 2],
+}
+
+impl OutCt {
+    pub fn wire_bytes(&self) -> usize {
+        2 * self.d[0].len() * q0_bytes()
+    }
+}
+
+/// Coefficient-wise sum of two `[component][prime][point]` ciphertexts over the primes of `Q`.
+fn add_parts(ring: &C127Ring, a: &mut [Vec<Vec<u64>>; 2], b: &[Vec<Vec<u64>>; 2]) {
+    for (dc, oc) in a.iter_mut().zip(b) {
+        for j in 0..L {
+            let pr = &ring.pr[j];
+            ring.par_zip2(&mut dc[j], &oc[j], |d, s| *d = pr.add(*d, s));
         }
     }
 }
@@ -615,12 +784,14 @@ pub enum KeyShape {
     R2,
 }
 
-/// Hybrid key-switching key to `s_X`: digit `i`, prime `j`: `b = -a s_X + t e + [j == i] (P mod q_i) s'`
-/// modulo `q_0 q_1 P`, `a` expanded from `seed_a`.
+/// Hybrid key-switching key to `s_X`: digit `i`, prime `j`: `b = -a s_X + T e + [j == i] (P mod q_i) s'`
+/// modulo `q_0 q_1 P`, `a` expanded from `seed_a`, `T` the noise multiple (`t`, or `t n` for orbit keys).
 pub struct KsKey {
     pub shape: KeyShape,
     pub seed_a: Digest,
     pub b: Vec<Vec<Vec<u64>>>,
+    /// `R` keys only: the expansion of `seed_a`, `[i][j][18 n]`, kept by the evaluator.
+    a_r: Vec<Vec<Vec<u64>>>,
 }
 
 impl KsKey {
@@ -631,6 +802,7 @@ impl KsKey {
         }
     }
 
+    /// Wire size: the seed plus `b` at 7 bytes per coefficient of `Z_{q_0 q_1 P}` per digit.
     pub fn bytes(&self, ring: &C127Ring) -> usize {
         32 + L * (L + 1) * self.len(ring) * 7
     }
@@ -644,7 +816,15 @@ impl KsKey {
         }
     }
 
-    fn gen(ring: &C127Ring, sk: &SecretKey, t: u64, target: &[Vec<u64>], shape: KeyShape, seeds: &SeedSource, label: &[u8]) -> Self {
+    fn gen(
+        ring: &C127Ring,
+        sk: &SecretKey,
+        noise_mult: u64,
+        target: &[Vec<u64>],
+        shape: KeyShape,
+        seeds: &SeedSource,
+        label: &[u8],
+    ) -> Self {
         let n = ring.n;
         let seed_a = seeds.draw(&[b"c127ctct/ksk_a/".as_slice(), label].concat());
         let seed_e = seeds.draw(&[b"c127ctct/ksk_e/".as_slice(), label].concat());
@@ -652,7 +832,20 @@ impl KsKey {
             KeyShape::R => ring.rlen(),
             KeyShape::R2 => ring.r2len(),
         };
-        let mut key = KsKey { shape, seed_a, b: Vec::new() };
+        let mut key = KsKey { shape, seed_a, b: Vec::new(), a_r: Vec::new() };
+        if shape == KeyShape::R {
+            key.a_r = (0..L)
+                .map(|i| {
+                    (0..=L)
+                        .map(|j| {
+                            let mut a = vec![0u64; len];
+                            key.a_rows(ring, i, j, 0, &mut a);
+                            a
+                        })
+                        .collect()
+                })
+                .collect();
+        }
         let b = (0..L)
             .map(|i| {
                 (0..=L)
@@ -663,7 +856,7 @@ impl KsKey {
                             let mut tmp = vec![0i64; n];
                             cbd1(&mut stream(ds::NOISE, &seed_e, b"c127ctct_ksk_e", &[i as u64, row as u64]), &mut tmp);
                             for (d, &v) in dst.iter_mut().zip(&tmp) {
-                                *d = pr.from_i64(t as i64 * v);
+                                *d = pr.from_i64(noise_mult as i64 * v);
                             }
                         });
                         match shape {
@@ -674,7 +867,10 @@ impl KsKey {
                         let gadget = (j == i).then(|| pr.ctx().to_mont(RNS_PRIMES[L] % pr.p));
                         par_chunks_mut(&mut e, n, |row, dst| {
                             let mut a = vec![0u64; n];
-                            key.a_rows(ring, i, j, row, &mut a);
+                            match shape {
+                                KeyShape::R => a.copy_from_slice(&key.a_r[i][j][row * n..(row + 1) * n]),
+                                KeyShape::R2 => key.a_rows(ring, i, j, row, &mut a),
+                            }
                             for (z, d) in dst.iter_mut().enumerate() {
                                 let sx = match shape {
                                     KeyShape::R => s[row * n + z],
@@ -697,21 +893,98 @@ impl KsKey {
     }
 }
 
+/// How `c_2 s_Z` is switched back to `s_X`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RelinMode {
+    /// One `R2`-sized hybrid key for `s_Z`.
+    HybridR2,
+    /// Galois-orbit untwist: `R2 = R_X (x) R_Z` splits modulo each prime into `n` orbits
+    /// `{(alpha, alpha^g)}`, `g in (Z/2n)^*`, and `s_Z` restricted to orbit `g` is `(X -> X^g)(s_X)`. Each orbit is
+    /// switched as an `R` element by a baby-step key `sigma_b` and a giant-step key `sigma_G` (`g = G b`), all
+    /// `R`-sized.
+    GaloisBsgs,
+}
+
+/// Baby-step and giant-step Galois keys for [`RelinMode::GaloisBsgs`]; `(Z/2n)^* = <-1> x <5>`.
+pub struct GaloisKeys {
+    /// Baby powers of `5` per sign: `g = (-1)^a 5^k`, `b = (-1)^a 5^(k mod b5)`, `G = 5^(b5 floor(k / b5))`.
+    pub b5: usize,
+    /// `sigma_b` for `b = (-1)^a 5^kb`, index `a b5 + kb`.
+    pub baby: Vec<KsKey>,
+    /// `sigma_G` for `G = 5^(b5 m)`, `m >= 1`, index `m - 1`.
+    pub giant: Vec<KsKey>,
+}
+
+/// `5^e mod m`.
+fn pow5(e: usize, m: usize) -> usize {
+    powmod(5, e as u64, m as u64) as usize
+}
+
+/// Orbit `o` of `R2` modulo a prime, `o = a (n / 2) + k`: `(g, baby index, giant m, G, G^{-1})` with
+/// `g = (-1)^a 5^k mod 2n`.
+fn orbit_params(n: usize, b5: usize, o: usize) -> (usize, usize, usize, usize, usize) {
+    let (half, two_n) = (n / 2, 2 * n);
+    let (a, k) = (o / half, o % half);
+    let g = if a == 0 { pow5(k, two_n) } else { two_n - pow5(k, two_n) };
+    let m = k / b5;
+    let big = pow5(b5 * m, two_n);
+    let big_inv = pow5((half - (b5 * m) % half) % half, two_n);
+    (g, a * b5 + k % b5, m, big, big_inv)
+}
+
+impl GaloisKeys {
+    /// Baby block `b5 = 2^ceil(log2(n / 2) / 2)`, so `2 b5` baby and `n / (2 b5) - 1` giant keys.
+    pub fn split(n: usize) -> usize {
+        let lg = (n / 2).trailing_zeros() as usize;
+        1 << lg.div_ceil(2)
+    }
+
+    fn gen(ring: &C127Ring, sk: &SecretKey, t: u64, seeds: &SeedSource) -> Self {
+        let (n, two_n) = (ring.n, 2 * ring.n);
+        let b5 = Self::split(n).min(n / 2);
+        // Orbit noise must be a multiple of `t n`: reassembling `R2` from its orbits divides by `n`.
+        let tn = t * n as u64;
+        let baby = (0..2 * b5)
+            .map(|bi| {
+                let (a, kb) = (bi / b5, bi % b5);
+                let h = if a == 0 { pow5(kb, two_n) } else { two_n - pow5(kb, two_n) };
+                KsKey::gen(ring, sk, tn, &sk.galois(ring, h), KeyShape::R, seeds, format!("baby{a}_{kb}").as_bytes())
+            })
+            .collect();
+        let giant = (1..n / (2 * b5))
+            .map(|m| {
+                KsKey::gen(ring, sk, tn, &sk.galois(ring, pow5(b5 * m, two_n)), KeyShape::R, seeds, format!("giant{m}").as_bytes())
+            })
+            .collect();
+        Self { b5, baby, giant }
+    }
+
+    pub fn bytes(&self, ring: &C127Ring) -> usize {
+        self.baby.iter().chain(&self.giant).map(|k| k.bytes(ring)).sum()
+    }
+}
+
 /// Every key one plaintext modulus `t` needs.
 pub struct CtCtKeys {
     pub sk: SecretKey,
-    pub k_z: KsKey,
+    /// `s_Z` key for [`RelinMode::HybridR2`].
+    pub k_z: Option<KsKey>,
+    /// Orbit keys for [`RelinMode::GaloisBsgs`].
+    pub galois: Option<GaloisKeys>,
     pub k_xz: KsKey,
     /// `sigma^j` for `j` in [`TRACE_STEPS`].
     pub k_sigma: [KsKey; 5],
 }
 
-pub const TRACE_STEPS: [usize; 5] = [9, 3, 6, 1, 2];
-
-/// Rotate the `18` slot planes left by `j` (`sigma^j`, `zeta -> zeta^(3^j)`).
-fn sigma_planes(v: &mut [u64], j: usize, plane: usize) {
-    v.rotate_left((j % DEG_W) * plane);
+impl CtCtKeys {
+    /// `(s_Z key or orbit keys, s_X s_Z key, trace keys)` wire bytes.
+    pub fn bytes(&self, ring: &C127Ring) -> (usize, usize, usize) {
+        let z = self.k_z.as_ref().map_or(0, |k| k.bytes(ring)) + self.galois.as_ref().map_or(0, |g| g.bytes(ring));
+        (z, self.k_xz.bytes(ring), self.k_sigma.iter().map(|k| k.bytes(ring)).sum())
+    }
 }
+
+pub const TRACE_STEPS: [usize; 5] = [9, 3, 6, 1, 2];
 
 #[derive(Clone, Copy, Debug)]
 pub struct LoraShape {
@@ -729,26 +1002,48 @@ impl LoraShape {
     }
 }
 
+/// Worst-case `log2 |.|_inf` of the integer behind each decryption of [`C127CtCt::lora_forward`].
+#[derive(Clone, Copy, Debug)]
+pub struct NoiseBound {
+    /// The 4-component stage-1 tensor.
+    pub stage1: f64,
+    /// The `r` relinearized and extracted `R`-ciphertexts.
+    pub relin: f64,
+    /// After the trace over `W`.
+    pub trace: f64,
+    /// The 4-component stage-2 tensor (modulo `Q`).
+    pub stage2: f64,
+    /// The relinearized output modulo `q_0`.
+    pub out: f64,
+}
+
+type QpPair = [Vec<Vec<u64>>; 2];
+
 pub struct C127CtCt<'r> {
     pub ring: &'r C127Ring,
     pub tm: TMod,
+    pub mode: RelinMode,
     pub keys: CtCtKeys,
 }
 
 impl<'r> C127CtCt<'r> {
-    pub fn keygen(ring: &'r C127Ring, t: u64, seeds: &SeedSource) -> Self {
+    pub fn keygen(ring: &'r C127Ring, t: u64, mode: RelinMode, seeds: &SeedSource) -> Self {
         assert!(T_PRIMES.contains(&t) || ring.n < N_SECURE);
         let sk = SecretKey::keygen(ring, seeds);
         let (n, nn) = (ring.n, ring.n * ring.n);
-        let sz: Vec<Vec<u64>> =
-            (0..=L).map(|j| (0..ring.r2len()).map(|idx| sk.s_eval[j][(idx / nn) * n + idx % n]).collect()).collect();
-        let sxz: Vec<Vec<u64>> = (0..=L)
-            .map(|j| {
+        let sz = || -> Vec<Vec<u64>> {
+            (0..=L).map(|j| (0..ring.r2len()).map(|idx| sk.s_eval[j][(idx / nn) * n + idx % n]).collect()).collect()
+        };
+        let sxz: Vec<Vec<u64>> = sz()
+            .into_iter()
+            .enumerate()
+            .map(|(j, szj)| {
                 let pr = &ring.pr[j];
-                (0..ring.r2len()).map(|idx| pr.mul(sz[j][idx], sk.s_eval[j][idx / n])).collect()
+                szj.iter().enumerate().map(|(idx, &v)| pr.mul(v, sk.s_eval[j][idx / n])).collect()
             })
             .collect();
-        let k_z = KsKey::gen(ring, &sk, t, &sz, KeyShape::R2, seeds, b"z");
+        let k_z = (mode == RelinMode::HybridR2).then(|| KsKey::gen(ring, &sk, t, &sz(), KeyShape::R2, seeds, b"z"));
+        let galois = (mode == RelinMode::GaloisBsgs).then(|| GaloisKeys::gen(ring, &sk, t, seeds));
         let k_xz = KsKey::gen(ring, &sk, t, &sxz, KeyShape::R2, seeds, b"xz");
         let k_sigma = TRACE_STEPS.map(|st| {
             let tgt: Vec<Vec<u64>> = sk
@@ -756,13 +1051,13 @@ impl<'r> C127CtCt<'r> {
                 .iter()
                 .map(|s| {
                     let mut v = s.clone();
-                    sigma_planes(&mut v, st, n);
+                    v.rotate_left((st % DEG_W) * n);
                     v
                 })
                 .collect();
             KsKey::gen(ring, &sk, t, &tgt, KeyShape::R, seeds, format!("sigma{st}").as_bytes())
         });
-        Self { ring, tm: TMod::new(t), keys: CtCtKeys { sk, k_z, k_xz, k_sigma } }
+        Self { ring, tm: TMod::new(t), mode, keys: CtCtKeys { sk, k_z, galois, k_xz, k_sigma } }
     }
 
     pub fn t(&self) -> u64 {
@@ -838,21 +1133,22 @@ impl<'r> C127CtCt<'r> {
         TensorCt { c }
     }
 
-    fn mod_down(&self, mut u: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    /// `(u - delta) / P` modulo `Q`, `delta = T [u T^{-1}]_P`, so the result is unchanged modulo `T`.
+    fn mod_down(&self, mut u: Vec<Vec<u64>>, shape: Shape, tmul: u64) -> Vec<Vec<u64>> {
         let ring = self.ring;
-        let t = self.t();
         let pp = &ring.pr[L];
         let mut r = std::mem::take(&mut u[L]);
-        ring.inv_r2(L, &mut r);
-        let tinv = pp.ctx().to_mont(invmod(t % pp.p, pp.p));
+        ring.inv(L, shape, &mut r);
+        let tinv = pp.ctx().to_mont(invmod(tmul % pp.p, pp.p));
         let w: Vec<i64> = par_map_slice(&r, |&v| pp.centered(pp.mul(v, tinv)));
+        drop(r);
         (0..L)
             .map(|j| {
                 let pr = &ring.pr[j];
-                let tm = pr.ctx().to_mont(t);
+                let tm = pr.ctx().to_mont(tmul % pr.p);
                 let pinv = pr.ctx().to_mont(invmod(RNS_PRIMES[L] % pr.p, pr.p));
                 let mut delta: Vec<u64> = par_map_slice(&w, |&wv| pr.mul(pr.from_i64(wv), tm));
-                ring.fwd_r2(j, &mut delta);
+                ring.fwd(j, shape, &mut delta);
                 let mut v = std::mem::take(&mut u[j]);
                 ring.par_zip2(&mut v, &delta, |d, s| *d = pr.mul(pr.sub(*d, s), pinv));
                 v
@@ -861,14 +1157,15 @@ impl<'r> C127CtCt<'r> {
     }
 
     /// RNS digits `[c]_{q_i}` (centered) in the evaluation domain modulo every prime of `Q P`: `[i][j]`.
-    fn mod_up(&self, c: &[Vec<u64>]) -> Vec<Vec<Vec<u64>>> {
+    fn mod_up(&self, c: &[Vec<u64>], shape: Shape) -> Vec<Vec<Vec<u64>>> {
         let ring = self.ring;
         (0..L)
             .map(|i| {
                 let mut coef = c[i].clone();
-                ring.inv_r2(i, &mut coef);
+                ring.inv(i, shape, &mut coef);
                 let pri = &ring.pr[i];
                 let digit: Vec<i64> = par_map_slice(&coef, |&v| pri.centered(v));
+                drop(coef);
                 (0..=L)
                     .map(|j| {
                         if j == i {
@@ -876,7 +1173,7 @@ impl<'r> C127CtCt<'r> {
                         }
                         let pr = &ring.pr[j];
                         let mut d: Vec<u64> = par_map_slice(&digit, |&v| pr.from_i64(v));
-                        ring.fwd_r2(j, &mut d);
+                        ring.fwd(j, shape, &mut d);
                         d
                     })
                     .collect()
@@ -884,93 +1181,237 @@ impl<'r> C127CtCt<'r> {
             .collect()
     }
 
-    fn zero_qp(&self) -> [Vec<Vec<u64>>; 2] {
-        std::array::from_fn(|_| vec![vec![0u64; self.ring.r2len()]; L + 1])
+    fn zero_qp(&self, shape: Shape) -> QpPair {
+        std::array::from_fn(|_| vec![vec![0u64; shape.len(self.ring)]; L + 1])
     }
 
-    /// `u_0 += <sigma^rot(digits), b>`, `u_1 += <sigma^rot(digits), a>` modulo `Q P` (`rot` rotates slot planes,
-    /// so digits decomposed once serve every automorphism of the same ciphertext).
-    fn ks_accumulate(&self, digits: &[Vec<Vec<u64>>], rot: usize, key: &KsKey, u: &mut [Vec<Vec<u64>>; 2]) {
+    /// `u_0 += <digits, b>`, `u_1 += <digits, a>` modulo `Q P` for an `R2` key on `R2` data.
+    fn ks_acc_r2key(&self, digits: &[Vec<Vec<u64>>], key: &KsKey, u: &mut QpPair) {
+        assert_eq!(key.shape, KeyShape::R2);
         let ring = self.ring;
         let n = ring.n;
         let rows_per = (4096 / n).max(1);
-        let src_row = |row: usize| ((row / n + rot) % DEG_W) * n + row % n;
         for (i, di) in digits.iter().enumerate() {
             for (j, d) in di.iter().enumerate() {
                 let pr = &ring.pr[j];
                 let kb = &key.b[i][j];
-                let a_r = (key.shape == KeyShape::R).then(|| {
-                    let mut a = vec![0u64; ring.rlen()];
-                    key.a_rows(ring, i, j, 0, &mut a);
-                    a
-                });
                 let [u0, u1] = u;
                 par_chunks_mut(&mut u0[j], n * rows_per, |cidx, dst| {
-                    for (rr, drow) in dst.chunks_exact_mut(n).enumerate() {
-                        let row = cidx * rows_per + rr;
-                        let dr = &d[src_row(row) * n..(src_row(row) + 1) * n];
-                        match key.shape {
-                            KeyShape::R2 => {
-                                for ((o, &dv), &kv) in drow.iter_mut().zip(dr).zip(&kb[row * n..(row + 1) * n]) {
-                                    *o = pr.add(*o, pr.mul(dv, kv));
-                                }
-                            }
-                            KeyShape::R => {
-                                let kv = kb[row];
-                                for (o, &dv) in drow.iter_mut().zip(dr) {
-                                    *o = pr.add(*o, pr.mul(dv, kv));
-                                }
-                            }
-                        }
+                    let off = cidx * n * rows_per;
+                    for (k, o) in dst.iter_mut().enumerate() {
+                        *o = pr.add(*o, pr.mul(d[off + k], kb[off + k]));
                     }
                 });
                 par_chunks_mut(&mut u1[j], n * rows_per, |cidx, dst| {
-                    let mut a = vec![0u64; n * rows_per];
-                    if key.shape == KeyShape::R2 {
-                        key.a_rows(ring, i, j, cidx * rows_per, &mut a[..dst.len()]);
-                    }
-                    for (rr, drow) in dst.chunks_exact_mut(n).enumerate() {
-                        let row = cidx * rows_per + rr;
-                        let dr = &d[src_row(row) * n..(src_row(row) + 1) * n];
-                        match &a_r {
-                            Some(ar) => {
-                                let av = ar[row];
-                                for (o, &dv) in drow.iter_mut().zip(dr) {
-                                    *o = pr.add(*o, pr.mul(dv, av));
-                                }
-                            }
-                            None => {
-                                for ((o, &dv), &av) in drow.iter_mut().zip(dr).zip(&a[rr * n..(rr + 1) * n]) {
-                                    *o = pr.add(*o, pr.mul(dv, av));
-                                }
-                            }
-                        }
+                    let mut a = vec![0u64; dst.len()];
+                    key.a_rows(ring, i, j, cidx * rows_per, &mut a);
+                    let off = cidx * n * rows_per;
+                    for (k, o) in dst.iter_mut().enumerate() {
+                        *o = pr.add(*o, pr.mul(d[off + k], a[k]));
                     }
                 });
             }
         }
     }
 
-    fn mod_down_pair(&self, u: [Vec<Vec<u64>>; 2]) -> Ct2 {
+    /// `u_0 += <sigma^rot(digits), b>`, `u_1 += <sigma^rot(digits), a>` modulo `Q P` with `R`-sized keys
+    /// (`rot` rotates slot planes, so digits decomposed once serve every automorphism of the same ciphertext).
+    /// Element `blk` of an [`Shape::RVec`] uses `key_of(blk)` (`None` skips it); `R2` data is one element.
+    fn ks_acc_rkey<'k>(
+        &self,
+        digits: &[Vec<Vec<u64>>],
+        shape: Shape,
+        rot: usize,
+        key_of: impl Fn(usize) -> Option<&'k KsKey> + Sync,
+        u: &mut QpPair,
+    ) {
+        let ring = self.ring;
+        let (n, rl) = (ring.n, ring.rlen());
+        let f = shape.fiber(n);
+        let rows_per = (4096 / f).max(1);
+        let src_row = |row: usize| ((row / n + rot) % DEG_W) * n + row % n;
+        for (i, di) in digits.iter().enumerate() {
+            for (j, d) in di.iter().enumerate() {
+                let pr = &ring.pr[j];
+                for (comp, uc) in u.iter_mut().enumerate() {
+                    par_chunks_mut(&mut uc[j], f * rows_per, |cidx, dst| {
+                        for (rr, drow) in dst.chunks_exact_mut(f).enumerate() {
+                            let g = cidx * rows_per + rr;
+                            let (blk, row) = (g / rl, g % rl);
+                            let Some(key) = key_of(blk) else { continue };
+                            debug_assert_eq!(key.shape, KeyShape::R);
+                            let kv = if comp == 0 { key.b[i][j][row] } else { key.a_r[i][j][row] };
+                            let s0 = (blk * rl + src_row(row)) * f;
+                            for (o, &dv) in drow.iter_mut().zip(&d[s0..s0 + f]) {
+                                *o = pr.add(*o, pr.mul(dv, kv));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    fn mod_down_pair(&self, u: QpPair, shape: Shape) -> QpPair {
         let [u0, u1] = u;
-        Ct2 { d: [self.mod_down(u0), self.mod_down(u1)] }
+        [self.mod_down(u0, shape, self.t()), self.mod_down(u1, shape, self.t())]
     }
 
-    /// `(v_0, v_1)` with `v_0 + v_1 s_X = c s' + t N (mod Q)` for the key's target `s'`.
+    /// `(v_0, v_1)` with `v_0 + v_1 s_X = c s' + t N (mod Q)` for an `R2` key's target `s'`.
     pub fn key_switch(&self, c: &[Vec<u64>], key: &KsKey) -> Ct2 {
-        let mut u = self.zero_qp();
-        self.ks_accumulate(&self.mod_up(c), 0, key, &mut u);
-        self.mod_down_pair(u)
+        let mut u = self.zero_qp(Shape::R2);
+        self.ks_acc_r2key(&self.mod_up(c, Shape::R2), key, &mut u);
+        Ct2 { d: self.mod_down_pair(u, Shape::R2) }
     }
 
-    /// One `Switch_big` pass removing `c_2 s_Z` and `c_3 s_X s_Z`: both inner products share one `ModDown`.
+    /// `(X -> X^h)` applied to every `R` element of an [`Shape::RVec`] buffer, `h = hs(blk)`.
+    fn galois_blocks(&self, j: usize, v: &[u64], hs: impl Fn(usize) -> usize + Sync) -> Vec<u64> {
+        let ring = self.ring;
+        let (n, rl) = (ring.n, ring.rlen());
+        let mut out = vec![0u64; v.len()];
+        par_chunks_mut(&mut out, rl, |blk, dst| {
+            let h = hs(blk);
+            let perm: Vec<usize> = (0..n).map(|x| ring.galois_index(j, h, x)).collect();
+            let src = &v[blk * rl..(blk + 1) * rl];
+            for (l, dl) in dst.chunks_exact_mut(n).enumerate() {
+                for (x, d) in dl.iter_mut().enumerate() {
+                    *d = src[l * n + perm[x]];
+                }
+            }
+        });
+        out
+    }
+
+    /// Galois-orbit untwist of `c s_Z` ([`RelinMode::GaloisBsgs`]), added to `u` (`R2`, modulo `Q P`) so that
+    /// `u_0 + u_1 s_X = P c s_Z + t N`.
+    ///
+    /// Orbit `g = G b` is the `R` element `p_g(X) = c(X, X^g)`, and `p_g s_Z = p_g sigma_g(s)` there. Baby
+    /// step: switch `sigma_G^{-1}(p_g) sigma_b(s)` to `s` (`v_0` stays modulo `Q P`, `v_1` goes down by `ModDown`).
+    /// Giant step: `sigma_G(v_0) + P sigma_G(v_1) sigma_G(s)`, switching `sigma_G(v_1)` with `sigma_G`.
+    /// All orbit noise is a multiple of `t n`, so reassembling (`n Pi_g` is integral) leaves a multiple of `t`.
+    fn untwist_s_z(&self, c: &[Vec<u64>], u: &mut QpPair) {
+        let ring = self.ring;
+        let gk = self.keys.galois.as_ref().expect("orbit keys");
+        let (n, rl, b5) = (ring.n, ring.rlen(), gk.b5);
+        let orbits: Vec<_> = (0..n).map(|o| orbit_params(n, b5, o)).collect();
+        let shape = Shape::RVec(n);
+        // Gather `sigma_G^{-1}(p_g)`: entry `x` is `c(x', z_g(x'))` with `x' = index of G^{-1} e(x)`.
+        let gathered: Vec<Vec<u64>> = (0..L)
+            .map(|j| {
+                let mut out = vec![0u64; n * rl];
+                par_chunks_mut(&mut out, rl, |o, blk| {
+                    let (g, _, _, _, ginv) = orbits[o];
+                    for x in 0..n {
+                        let xp = ring.galois_index(j, ginv, x);
+                        let zp = ring.galois_index(j, g, xp);
+                        for l in 0..DEG_W {
+                            blk[l * n + x] = c[j][(l * n + xp) * n + zp];
+                        }
+                    }
+                });
+                out
+            })
+            .collect();
+        let mut v = self.zero_qp(shape);
+        self.ks_acc_rkey(&self.mod_up(&gathered, shape), shape, 0, |o| Some(&gk.baby[orbits[o].1]), &mut v);
+        drop(gathered);
+        let [v0, v1] = v;
+        let v1m = self.mod_down(v1, shape, self.t() * n as u64);
+        let mut w: QpPair = [
+            (0..=L).map(|j| self.galois_blocks(j, &v0[j], |o| orbits[o].3)).collect(),
+            vec![vec![0u64; n * rl]; L + 1],
+        ];
+        drop(v0);
+        let mut h: Vec<Vec<u64>> = (0..L).map(|j| self.galois_blocks(j, &v1m[j], |o| orbits[o].3)).collect();
+        for j in 0..L {
+            let pr = &ring.pr[j];
+            let pm = pr.ctx().to_mont(RNS_PRIMES[L] % pr.p);
+            for o in (0..n).filter(|&o| orbits[o].2 == 0) {
+                for (d, s) in w[1][j][o * rl..(o + 1) * rl].iter_mut().zip(&mut h[j][o * rl..(o + 1) * rl]) {
+                    *d = pr.mul(*s, pm);
+                    *s = 0;
+                }
+            }
+        }
+        self.ks_acc_rkey(&self.mod_up(&h, shape), shape, 0, |o| orbits[o].2.checked_sub(1).map(|m| &gk.giant[m]), &mut w);
+        drop(h);
+        // Scatter orbit `g`'s `R` element back to the points `(x, z_g(x))`.
+        for (uc, wc) in u.iter_mut().zip(&w) {
+            for j in 0..=L {
+                let pr = &ring.pr[j];
+                let src = &wc[j];
+                par_chunks_mut(&mut uc[j], n, |row, dst| {
+                    let x = row % n;
+                    for (o, orb) in orbits.iter().enumerate() {
+                        let z = ring.galois_index(j, orb.0, x);
+                        dst[z] = pr.add(dst[z], src[o * rl + row]);
+                    }
+                });
+            }
+        }
+    }
+
+    /// `u` modulo `Q P` with `u_0 + u_1 s_X = P (c_2 s_Z + c_3 s_X s_Z) + t N`.
+    fn relin_accumulate(&self, c2: &[Vec<u64>], c3: &[Vec<u64>]) -> QpPair {
+        let mut u = self.zero_qp(Shape::R2);
+        match self.mode {
+            RelinMode::HybridR2 => {
+                self.ks_acc_r2key(&self.mod_up(c2, Shape::R2), self.keys.k_z.as_ref().expect("s_Z key"), &mut u)
+            }
+            RelinMode::GaloisBsgs => self.untwist_s_z(c2, &mut u),
+        }
+        self.ks_acc_r2key(&self.mod_up(c3, Shape::R2), &self.keys.k_xz, &mut u);
+        u
+    }
+
+    /// One `Switch_big` pass removing `c_2 s_Z` and `c_3 s_X s_Z` over all of `R2`; both inner products share
+    /// one `ModDown`.
     pub fn relinearize(&self, tc: TensorCt) -> Ct2 {
-        let mut u = self.zero_qp();
-        self.ks_accumulate(&self.mod_up(&tc.c[2]), 0, &self.keys.k_z, &mut u);
-        self.ks_accumulate(&self.mod_up(&tc.c[3]), 0, &self.keys.k_xz, &mut u);
+        let u = self.relin_accumulate(&tc.c[2], &tc.c[3]);
         let [c0, c1, _, _] = tc.c;
-        let mut out = Ct2 { d: [c0, c1] };
-        out.add_assign(self.ring, &self.mod_down_pair(u));
+        let mut d = [c0, c1];
+        add_parts(self.ring, &mut d, &self.mod_down_pair(u, Shape::R2));
+        Ct2 { d }
+    }
+
+    /// Relinearization for a rank-`r` intermediate: the inner products run over `R2`, but only the first `r`
+    /// `Z`-coefficients of the accumulators (and of `c_0, c_1`) are kept, and `ModDown` runs on those `r`
+    /// `R` elements. Returns the `r` left-operand ciphertexts; bit-identical to `extract_left(relinearize(.))`.
+    pub fn relinearize_extract(&self, tc: TensorCt, r: usize) -> RVecCt {
+        let ring = self.ring;
+        let u = self.relin_accumulate(&tc.c[2], &tc.c[3]);
+        let u: QpPair = u.map(|uc| uc.iter().enumerate().map(|(j, v)| ring.extract_cols(j, v, r)).collect());
+        let ks = self.mod_down_pair(u, Shape::RVec(r));
+        let [c0, c1, _, _] = tc.c;
+        let mut d: QpPair = [c0, c1].map(|cc| cc.iter().enumerate().map(|(j, v)| ring.extract_cols(j, v, r)).collect());
+        add_parts(ring, &mut d, &ks);
+        let [b, a] = d;
+        RVecCt { k: r, b, a, seed_a: None }
+    }
+
+    /// `ct + sum_{s in steps} sigma^s(ct)`: one `ModUp` of `d_1` (hoisted across the automorphisms) and one
+    /// `ModDown` of the summed inner products.
+    fn add_automorphisms(&self, d: &QpPair, shape: Shape, steps: &[usize]) -> QpPair {
+        let ring = self.ring;
+        let digits = self.mod_up(&d[1], shape);
+        let mut u = self.zero_qp(shape);
+        for &st in steps {
+            self.ks_acc_rkey(&digits, shape, st, |_| Some(self.sigma_key(st)), &mut u);
+        }
+        drop(digits);
+        let mut out = d.clone();
+        for &st in steps {
+            let rot: Vec<Vec<u64>> = d[0]
+                .iter()
+                .map(|v| {
+                    let mut v = v.clone();
+                    ring.sigma_slots(&mut v, st, shape);
+                    v
+                })
+                .collect();
+            add_parts(ring, &mut out, &[rot, vec![vec![0u64; shape.len(ring)]; L]]);
+        }
+        add_parts(ring, &mut out, &self.mod_down_pair(u, shape));
         out
     }
 
@@ -979,63 +1420,91 @@ impl<'r> C127CtCt<'r> {
         &self.keys.k_sigma[ki]
     }
 
-    fn rotated(&self, d: &[Vec<u64>], step: usize) -> Vec<Vec<u64>> {
-        let nn = self.ring.n * self.ring.n;
-        d.iter()
-            .map(|v| {
-                let mut v = v.clone();
-                sigma_planes(&mut v, step, nn);
-                v
-            })
-            .collect()
+    /// `Tr_{O_W / Z}` slotwise, `(1 + s^9)(1 + s^3 + s^6)(1 + s + s^2)`: three hoisted key-switch passes.
+    fn trace_parts(&self, d: &QpPair, shape: Shape) -> QpPair {
+        let acc = self.add_automorphisms(d, shape, &[9]);
+        let acc = self.add_automorphisms(&acc, shape, &[3, 6]);
+        self.add_automorphisms(&acc, shape, &[1, 2])
     }
 
-    /// `ct + sum_{s in steps} sigma^s(ct)`: one `ModUp` of `d_1` (hoisted across the automorphisms) and one
-    /// `ModDown` of the summed inner products.
-    pub fn add_automorphisms(&self, ct: &Ct2, steps: &[usize]) -> Ct2 {
-        let digits = self.mod_up(&ct.d[1]);
-        let mut u = self.zero_qp();
-        for &st in steps {
-            self.ks_accumulate(&digits, st, self.sigma_key(st), &mut u);
-        }
-        let mut out = ct.clone();
-        for &st in steps {
-            let r = Ct2 { d: [self.rotated(&ct.d[0], st), vec![vec![0u64; self.ring.r2len()]; L]] };
-            out.add_assign(self.ring, &r);
-        }
-        out.add_assign(self.ring, &self.mod_down_pair(u));
-        out
-    }
-
-    /// `Tr_{O_W / Z}` applied slotwise, `(1 + s^9)(1 + s^3 + s^6)(1 + s + s^2)`: every slot ends up holding the
-    /// sum of all 18. Three hoisted key-switch passes.
+    /// Trace of an `R2` ciphertext: every slot ends up holding the sum of all 18.
     pub fn trace_w(&self, ct: &Ct2) -> Ct2 {
-        let acc = self.add_automorphisms(ct, &[9]);
-        let acc = self.add_automorphisms(&acc, &[3, 6]);
-        self.add_automorphisms(&acc, &[1, 2])
+        Ct2 { d: self.trace_parts(&ct.d, Shape::R2) }
+    }
+
+    /// Trace of `k` `R`-ciphertexts (the `R`-sized keys act on each element alone).
+    pub fn trace_w_rvec(&self, ct: &RVecCt) -> RVecCt {
+        let [b, a] = self.trace_parts(&[ct.b.clone(), ct.a.clone()], Shape::RVec(ct.k));
+        RVecCt { k: ct.k, b, a, seed_a: None }
     }
 
     /// The first `r` `Z`-coefficients of `d_0 + d_1 s_X` as `r` left-operand ciphertexts.
     pub fn extract_left(&self, ct: &Ct2, r: usize) -> RVecCt {
         let ring = self.ring;
-        let (n, rl) = (ring.n, ring.rlen());
-        assert!(r <= n);
-        let mut parts: [Vec<Vec<u64>>; 2] = std::array::from_fn(|_| Vec::with_capacity(L));
-        for (pi, comp) in ct.d.iter().enumerate() {
-            for (j, cj) in comp.iter().enumerate() {
-                let mut zc = cj.clone();
-                ring.pr[j].ntt_rows(&mut zc, true);
-                let mut out = vec![0u64; r * rl];
-                par_chunks_mut(&mut out, rl, |zz, dst| {
-                    for (row, d) in dst.iter_mut().enumerate() {
-                        *d = zc[row * n + zz];
-                    }
-                });
-                parts[pi].push(out);
+        let [b, a] = ct.d.clone().map(|c| c.iter().enumerate().map(|(j, v)| ring.extract_cols(j, v, r)).collect());
+        RVecCt { k: r, b, a, seed_a: None }
+    }
+
+    /// `(u - delta) / (P q_1)` modulo `q_0`, `delta = t [u t^{-1}]_{P q_1}`: drops `q_1` and `P` in one pass.
+    fn mod_down_to_q0(&self, mut u: Vec<Vec<u64>>) -> Vec<u64> {
+        let ring = self.ring;
+        let t = self.t();
+        let (q0, q1, p) = (RNS_PRIMES[0], RNS_PRIMES[1], RNS_PRIMES[L]);
+        let (pr0, pr1, pp) = (&ring.pr[0], &ring.pr[1], &ring.pr[L]);
+        let mut r1 = std::mem::take(&mut u[1]);
+        ring.inv_r2(1, &mut r1);
+        let mut rp = std::mem::take(&mut u[L]);
+        ring.inv_r2(L, &mut rp);
+        let (tinv_p, tinv_q1, pinv_q1) = (invmod(t % p, p), invmod(t % q1, q1), invmod(p % q1, q1));
+        let pq1 = p as u128 * q1 as u128;
+        let tm0 = pr0.ctx().to_mont(t % q0);
+        let mut delta: Vec<u64> = par_map_index(rp.len(), |i| {
+            let a = mulmod(pp.ctx().from_mont(rp[i]), tinv_p, p);
+            let b = mulmod(pr1.ctx().from_mont(r1[i]), tinv_q1, q1);
+            let h = mulmod((b + q1 - a % q1) % q1, pinv_q1, q1);
+            let x = a as u128 + p as u128 * h as u128;
+            let xc = if x > pq1 / 2 { x as i128 - pq1 as i128 } else { x as i128 };
+            pr0.mul(pr0.ctx().to_mont(xc.rem_euclid(q0 as i128) as u64), tm0)
+        });
+        drop((r1, rp));
+        ring.fwd_r2(0, &mut delta);
+        let inv = pr0.ctx().to_mont(invmod(((p as u128 * q1 as u128) % q0 as u128) as u64, q0));
+        let mut v = std::mem::take(&mut u[0]);
+        ring.par_zip2(&mut v, &delta, |d, s| *d = pr0.mul(pr0.sub(*d, s), inv));
+        v
+    }
+
+    /// Final relinearization fused with the output modulus switch: the stage-2 tensor `(c_0, .., c_3)` modulo `Q`
+    /// becomes `(d_0, d_1)` modulo the single prime `q_0`.
+    pub fn relin_switch_out(&self, tc: TensorCt) -> OutCt {
+        let ring = self.ring;
+        let mut u = self.relin_accumulate(&tc.c[2], &tc.c[3]);
+        let [c0, c1, _, _] = tc.c;
+        for (uc, cc) in u.iter_mut().zip([c0, c1]) {
+            for j in 0..L {
+                let pr = &ring.pr[j];
+                let pm = pr.ctx().to_mont(RNS_PRIMES[L] % pr.p);
+                ring.par_zip2(&mut uc[j], &cc[j], |d, s| *d = pr.add(*d, pr.mul(s, pm)));
             }
         }
-        let [b, a] = parts;
-        RVecCt { k: r, b, a, seed_a: None }
+        let [u0, u1] = u;
+        OutCt { d: [self.mod_down_to_q0(u0), self.mod_down_to_q0(u1)] }
+    }
+
+    /// Decrypts an [`OutCt`]: slot values `[l][x][z]` and `log2 max|integer modulo q_0|`.
+    pub fn decrypt_out(&self, ct: &OutCt) -> (Vec<i64>, f64) {
+        let ring = self.ring;
+        let (n, nn) = (ring.n, ring.n * ring.n);
+        let pr = &ring.pr[0];
+        let s = &self.keys.sk.s_eval[0];
+        let mut m: Vec<u64> = par_map_index(ring.r2len(), |idx| pr.add(ct.d[0][idx], pr.mul(ct.d[1][idx], s[idx / n])));
+        ring.inv_r2(0, &mut m);
+        let t = self.t() as i64;
+        let q1t = (RNS_PRIMES[1] % self.t()) as i64;
+        let cen: Vec<i64> = par_map_slice(&m, |&v| pr.centered(v));
+        let mx = cen.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+        let coef: Vec<i64> = cen.iter().map(|&v| (v.rem_euclid(t) * q1t).rem_euclid(t)).collect();
+        (self.tm.decode(&coef, nn), if mx == 0 { 0.0 } else { (mx as f64).log2() })
     }
 
     /// Decrypts a 2- or 4-component `R2` ciphertext: slot values `[l][x][z]` and `log2 max|noise + message|`.
@@ -1173,34 +1642,56 @@ impl<'r> C127CtCt<'r> {
         out
     }
 
-    /// Worst-case `log2 |.|_inf` of the integer behind each decryption: after stage 1, relinearization,
-    /// trace, and stage 2 (`|e| <= 1`, centered messages `<= t / 2`, digits `<= q_i / 2`).
-    pub fn lora_noise_bound_log2(&self, sh: &LoraShape) -> [f64; 4] {
-        let ring = self.ring;
-        let (t, n, g) = (self.t() as f64, ring.n as f64, ring.gamma_w as f64);
-        let qmax = RNS_PRIMES[..L].iter().copied().max().unwrap() as f64;
-        let p = RNS_PRIMES[L] as f64;
-        let fresh = 1.5 * t;
-        let b1 = sh.k1 as f64 * g * fresh * fresh;
-        let ks = |exp: f64| t * (L as f64 * (qmax / 2.0) * exp * g / p + 0.5 + 0.5 * n * g);
-        let (ks_r2, ks_r) = (ks(n * n), ks(n));
-        let b_relin = b1 + 2.0 * ks_r2;
-        let c1 = 2.0 * b_relin + ks_r;
-        let c2 = 3.0 * c1 + 2.0 * ks_r;
-        let c3 = 3.0 * c2 + 2.0 * ks_r;
-        let b2 = sh.r as f64 * g * c3 * fresh;
-        [b1.log2(), b_relin.log2(), c3.log2(), b2.log2()]
+    /// Worst-case bounds of this instance; see [`noise_bound`].
+    pub fn lora_noise_bound_log2(&self, sh: &LoraShape) -> NoiseBound {
+        noise_bound(self.ring.n, self.t(), self.ring.gamma_w, self.mode, sh)
     }
 
-    /// Stage 1, relinearize, trace, re-layout, stage 2. The returned tensor decrypts to `X A B mod t`.
-    pub fn lora_forward(&self, ct_x: &RVecCt, ct_a: &RVecCt, ct_b: &RVecCt, sh: &LoraShape) -> TensorCt {
-        let bound = self.lora_noise_bound_log2(sh)[3];
-        assert!(bound < (self.ring.q_data() as f64).log2() - 1.0, "worst-case noise 2^{bound:.1} exceeds Q / 2");
-        let xa = self.relinearize(self.tensor(ct_x, ct_a));
-        let xa = self.trace_w(&xa);
-        let left = self.extract_left(&xa, sh.r);
-        self.tensor(&left, ct_b)
+    /// Asserts the worst-case noise of every stage fits its modulus.
+    pub fn check_noise(&self, sh: &LoraShape) -> NoiseBound {
+        let b = self.lora_noise_bound_log2(sh);
+        let (lq, lq0) = ((self.ring.q_data() as f64).log2(), (RNS_PRIMES[0] as f64).log2());
+        assert!(b.stage2 < lq - 1.0, "worst-case stage-2 noise 2^{:.1} exceeds Q / 2", b.stage2);
+        assert!(b.out < lq0 - 1.0, "worst-case output noise 2^{:.1} exceeds q_0 / 2", b.out);
+        b
     }
+
+    /// Stage 1, rank-`r` relinearization, trace over `R`-ciphertexts, stage 2, and the fused final
+    /// relinearization / modulus switch. The result decrypts ([`Self::decrypt_out`]) to `X A B mod t`.
+    pub fn lora_forward(&self, ct_x: &RVecCt, ct_a: &RVecCt, ct_b: &RVecCt, sh: &LoraShape) -> OutCt {
+        self.check_noise(sh);
+        let left = self.relinearize_extract(self.tensor(ct_x, ct_a), sh.r);
+        let left = self.trace_w_rvec(&left);
+        self.relin_switch_out(self.tensor(&left, ct_b))
+    }
+}
+
+/// Worst-case `l_inf` bounds per stage (`|e| <= 1`, centered messages `<= t / 2`, digits `<= q_i / 2`,
+/// `ModDown` rounding `<= t / 2` per coefficient of both components).
+pub fn noise_bound(n: usize, t: u64, gamma_w: u64, mode: RelinMode, sh: &LoraShape) -> NoiseBound {
+    let (t, n, g) = (t as f64, n as f64, gamma_w as f64);
+    let qmax = RNS_PRIMES[..L].iter().copied().max().unwrap() as f64;
+    let (p, q1) = (RNS_PRIMES[L] as f64, RNS_PRIMES[1] as f64);
+    let fresh = 1.5 * t;
+    let b1 = sh.k1 as f64 * g * fresh * fresh;
+    let round = t * (0.5 + 0.5 * n * g);
+    // One hybrid key switch before its final rounding: digits times key noise over `exp` monomials, `/ P`.
+    let digit = |exp: f64| t * L as f64 * (qmax / 2.0) * exp * g / p;
+    let c2_term = match mode {
+        RelinMode::HybridR2 => digit(n * n),
+        // Per orbit, in units of `t n`: baby and giant digit terms, plus the baby `ModDown` rounding times
+        // `s`; reassembly sums `n` orbits.
+        RelinMode::GaloisBsgs => t * n * (2.0 * L as f64 * (qmax / 2.0) * n * g / p + 0.5 * (1.0 + n * g)),
+    };
+    let c3_term = digit(n * n);
+    let b_relin = b1 + c2_term + c3_term + round;
+    let ks_r = digit(n) + round;
+    let c1 = 2.0 * b_relin + ks_r;
+    let c2 = 3.0 * c1 + 2.0 * ks_r;
+    let c3 = 3.0 * c2 + 2.0 * ks_r;
+    let b2 = sh.r as f64 * g * c3 * fresh;
+    let out = (b2 + c2_term + c3_term) / q1 + round;
+    NoiseBound { stage1: b1.log2(), relin: b_relin.log2(), trace: c3.log2(), stage2: b2.log2(), out: out.log2() }
 }
 
 /// `out[i][j] = sum_k lm[i][k] rm[j][k] mod p` (Montgomery inputs and output; `lm`, `rm` row-major over `k`).
@@ -1255,7 +1746,6 @@ pub fn crt_t(r0: &[i64], r1: &[i64]) -> Vec<i64> {
         })
         .collect()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1407,10 +1897,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn ct_x_ct_tensor_relin_trace_and_lora_are_exact() {
-        let ring = C127Ring::new(16);
-        let seeds = SeedSource::FixedForBenchmark(b"c127-ctct-test");
+
+    fn lora_case(ring: &C127Ring) -> (LoraShape, Vec<i8>, Vec<i8>, Vec<i8>, Vec<i64>, Vec<i64>) {
         let sh = LoraShape::new(ring.n, 10, 50, 4, 70);
         let mut s = 0x1234_5678u64;
         let (x, a, b) = (rnd_i8(&mut s, sh.t_tok * sh.k_in), rnd_i8(&mut s, sh.k_in * sh.r), rnd_i8(&mut s, sh.r * sh.n_out));
@@ -1420,61 +1908,231 @@ mod tests {
         let want: Vec<i64> = (0..sh.t_tok * sh.n_out)
             .map(|i| (0..sh.r).map(|j| xa[(i / sh.n_out) * sh.r + j] * b[j * sh.n_out + i % sh.n_out] as i64).sum())
             .collect();
-        let mut per_t = Vec::new();
-        for &t in &T_PRIMES {
-            let fhe = C127CtCt::keygen(&ring, t, &seeds);
-            let ct_x = fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds);
-            let ct_a = fhe.encrypt(&fhe.encode_a(&a, &sh), sh.k1, &seeds);
-            let ct_b = fhe.encrypt(&fhe.encode_b(&b, &sh), sh.r, &seeds);
-            assert_eq!(RVecCt::expand_a(&ring, ct_x.seed_a.as_ref().unwrap(), sh.k1), ct_x.a);
-            let (dx, _) = fhe.decrypt_rvec(&ct_x);
-            let tt = t as i64;
-            assert!(dx.iter().zip(fhe.encode_x(&x, &sh)).all(|(&g, w)| (g - w).rem_euclid(tt) == 0));
+        (sh, x, a, b, xa, want)
+    }
 
-            // Stage 1: slot `l` of the tensor holds the partial product over inner block `l`.
-            let tc = fhe.tensor(&ct_x, &ct_a);
-            let (p1, _) = fhe.decrypt_r2(&[&tc.c[0], &tc.c[1], &tc.c[2], &tc.c[3]]);
-            let n = ring.n;
-            for l in 0..DEG_W {
-                for tok in 0..sh.t_tok {
-                    for j in 0..sh.r {
-                        let w: i64 = (0..sh.k1)
-                            .map(|kk| l * sh.k1 + kk)
-                            .filter(|&k| k < sh.k_in)
-                            .map(|k| x[tok * sh.k_in + k] as i64 * a[k * sh.r + j] as i64)
-                            .sum();
-                        assert_eq!((p1[(l * n + tok) * n + j] - w).rem_euclid(tt), 0);
-                    }
-                }
-            }
-            // #tooth: dropping `c_3` (the `a_u ⊛ a_v` trace) breaks decryption.
-            let zero = vec![vec![0u64; ring.r2len()]; L];
-            let (bad, _) = fhe.decrypt_r2(&[&tc.c[0], &tc.c[1], &tc.c[2], &zero]);
-            assert_ne!(bad, p1);
-
-            let rl = fhe.relinearize(tc);
-            let (p2, _) = fhe.decrypt_r2(&[&rl.d[0], &rl.d[1]]);
-            assert_eq!(p2, p1, "relinearization changed the plaintext");
-            let tr = fhe.trace_w(&rl);
-            let (p3, _) = fhe.decrypt_r2(&[&tr.d[0], &tr.d[1]]);
-            for l in 0..DEG_W {
-                for tok in 0..sh.t_tok {
-                    for j in 0..sh.r {
-                        assert_eq!((p3[(l * n + tok) * n + j] - xa[tok * sh.r + j]).rem_euclid(tt), 0, "trace slot {l}");
-                    }
-                }
-            }
-            let out = fhe.lora_forward(&ct_x, &ct_a, &ct_b, &sh);
-            let (slots, noise) = fhe.decrypt_r2(&[&out.c[0], &out.c[1], &out.c[2], &out.c[3]]);
-            let bound = fhe.lora_noise_bound_log2(&sh);
-            assert!(noise <= bound[3], "measured 2^{noise:.1} above worst-case 2^{:.1}", bound[3]);
-            per_t.push(fhe.decode_out(&slots, &sh));
-
-            // #tooth: a different secret key decrypts to garbage.
-            let other = C127CtCt::keygen(&ring, t, &SeedSource::FixedForBenchmark(b"other-key"));
-            let (wrong, _) = other.decrypt_r2(&[&out.c[0], &out.c[1], &out.c[2], &out.c[3]]);
-            assert_ne!(other.decode_out(&wrong, &sh), per_t[per_t.len() - 1]);
+    #[test]
+    fn ntt_exponents_partition_r2_into_galois_orbits() {
+        let ring = C127Ring::new(16);
+        let (n, two_n) = (ring.n, 2 * ring.n);
+        let b5 = GaloisKeys::split(n);
+        let mut gs: Vec<usize> = (0..n).map(|o| orbit_params(n, b5, o).0).collect();
+        for o in 0..n {
+            let (g, bi, m, big, big_inv) = orbit_params(n, b5, o);
+            let (a, kb) = (bi / b5, bi % b5);
+            let b = if a == 0 { pow5(kb, two_n) } else { two_n - pow5(kb, two_n) };
+            assert_eq!((big * b) % two_n, g, "g = G b");
+            assert_eq!((big * big_inv) % two_n, 1);
+            assert!(bi < 2 * b5 && m < n / (2 * b5));
         }
-        assert_eq!(crt_t(&per_t[0], &per_t[1]), want, "CRT of the two plaintext moduli must equal X A B exactly");
+        gs.sort();
+        assert_eq!(gs, (1..two_n).step_by(2).collect::<Vec<_>>(), "orbits are indexed by all of (Z/2n)^*");
+        for j in 0..=L {
+            let mut seen = vec![false; n * n];
+            for &g in &gs {
+                for x in 0..n {
+                    let z = ring.galois_index(j, g, x);
+                    assert!(!seen[x * n + z]);
+                    seen[x * n + z] = true;
+                }
+            }
+            assert!(seen.iter().all(|&v| v), "the n orbits partition the n x n evaluation points");
+        }
+    }
+
+    #[test]
+    fn galois_index_is_the_ring_automorphism() {
+        let ring = C127Ring::new(16);
+        let (n, two_n, rl) = (ring.n, 2 * ring.n, ring.rlen());
+        let f: Vec<i64> = (0..rl).map(|i| (i as i64 * 29) % 13 - 6).collect();
+        for h in [3usize, 5, 25, two_n - 1, two_n - 5] {
+            // Coefficient domain: `X^x -> X^(h x mod 2n)`, a sign flip past `n`.
+            let mut g = vec![0i64; rl];
+            for w in 0..DEG_W {
+                for x in 0..n {
+                    let e = (h * x) % two_n;
+                    let (pos, sign) = if e < n { (e, 1) } else { (e - n, -1) };
+                    g[w * n + pos] += sign * f[w * n + x];
+                }
+            }
+            for j in 0..=L {
+                let pr = &ring.pr[j];
+                let (mut fe, mut ge): (Vec<u64>, Vec<u64>) =
+                    (f.iter().map(|&v| pr.from_i64(v)).collect(), g.iter().map(|&v| pr.from_i64(v)).collect());
+                ring.fwd_r(j, &mut fe);
+                ring.fwd_r(j, &mut ge);
+                for i in 0..rl {
+                    assert_eq!(ge[i], fe[(i / n) * n + ring.galois_index(j, h, i % n)], "h={h} j={j}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ct_x_ct_lora_is_exact_in_both_relin_modes() {
+        let ring = C127Ring::new(16);
+        let n = ring.n;
+        let seeds = SeedSource::FixedForBenchmark(b"c127-ctct-test");
+        let (sh, x, a, b, xa, want) = lora_case(&ring);
+        let mut relin_plain: Vec<Vec<i64>> = Vec::new();
+        for mode in [RelinMode::HybridR2, RelinMode::GaloisBsgs] {
+            let mut per_t = Vec::new();
+            for (ti, &t) in T_PRIMES.iter().enumerate() {
+                let fhe = C127CtCt::keygen(&ring, t, mode, &seeds);
+                let ct_x = fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds);
+                let ct_a = fhe.encrypt(&fhe.encode_a(&a, &sh), sh.k1, &seeds);
+                let ct_b = fhe.encrypt(&fhe.encode_b(&b, &sh), sh.r, &seeds);
+                assert_eq!(RVecCt::expand_a(&ring, ct_x.seed_a.as_ref().unwrap(), sh.k1), ct_x.a);
+                let (dx, _) = fhe.decrypt_rvec(&ct_x);
+                let tt = t as i64;
+                assert!(dx.iter().zip(fhe.encode_x(&x, &sh)).all(|(&g, w)| (g - w).rem_euclid(tt) == 0));
+                let bound = fhe.check_noise(&sh);
+
+                // Stage 1: slot `l` of the tensor holds the partial product over inner block `l`.
+                let tc = fhe.tensor(&ct_x, &ct_a);
+                let (p1, noise1) = fhe.decrypt_r2(&[&tc.c[0], &tc.c[1], &tc.c[2], &tc.c[3]]);
+                assert!(noise1 <= bound.stage1);
+                for l in 0..DEG_W {
+                    for tok in 0..sh.t_tok {
+                        for j in 0..sh.r {
+                            let w: i64 = (0..sh.k1)
+                                .map(|kk| l * sh.k1 + kk)
+                                .filter(|&k| k < sh.k_in)
+                                .map(|k| x[tok * sh.k_in + k] as i64 * a[k * sh.r + j] as i64)
+                                .sum();
+                            assert_eq!((p1[(l * n + tok) * n + j] - w).rem_euclid(tt), 0);
+                        }
+                    }
+                }
+                // #tooth: dropping `c_3` (the `a_u ⊛ a_v` trace) breaks decryption.
+                let zero = vec![vec![0u64; ring.r2len()]; L];
+                let (bad, _) = fhe.decrypt_r2(&[&tc.c[0], &tc.c[1], &tc.c[2], &zero]);
+                assert_ne!(bad, p1);
+
+                let rl = fhe.relinearize(tc);
+                let (p2, _) = fhe.decrypt_r2(&[&rl.d[0], &rl.d[1]]);
+                assert_eq!(p2, p1, "relinearization changed the plaintext");
+                // Rank-`r` relinearization is the full one followed by extraction, bit for bit.
+                let left = fhe.relinearize_extract(fhe.tensor(&ct_x, &ct_a), sh.r);
+                let left_ref = fhe.extract_left(&rl, sh.r);
+                assert!(left.b == left_ref.b && left.a == left_ref.a, "relinearize_extract != extract_left(relinearize)");
+                let (pl, noise_rl) = fhe.decrypt_rvec(&left);
+                assert!(noise_rl <= bound.relin, "relin 2^{noise_rl:.1} above 2^{:.1}", bound.relin);
+                if ti == 0 {
+                    match mode {
+                        RelinMode::HybridR2 => relin_plain.push(pl.clone()),
+                        RelinMode::GaloisBsgs => assert_eq!(pl, relin_plain[0], "orbit untwist != hybrid key"),
+                    }
+                }
+                // The trace on `r` `R`-ciphertexts is the `R2` trace followed by extraction, bit for bit.
+                let tr_r = fhe.trace_w_rvec(&left);
+                let tr_ref = fhe.extract_left(&fhe.trace_w(&rl), sh.r);
+                assert!(tr_r.b == tr_ref.b && tr_r.a == tr_ref.a, "trace_w_rvec != extract_left(trace_w)");
+                drop((rl, tr_ref, left_ref));
+                let (p3, noise_tr) = fhe.decrypt_rvec(&tr_r);
+                assert!(noise_tr <= bound.trace);
+                let rln = ring.rlen();
+                for zz in 0..sh.r {
+                    for l in 0..DEG_W {
+                        for tok in 0..sh.t_tok {
+                            let got = p3[zz * rln + l * n + tok];
+                            assert_eq!((got - xa[tok * sh.r + zz]).rem_euclid(tt), 0, "trace slot {l}");
+                        }
+                    }
+                }
+                let tc2 = fhe.tensor(&tr_r, &ct_b);
+                let (_, noise2) = fhe.decrypt_r2(&[&tc2.c[0], &tc2.c[1], &tc2.c[2], &tc2.c[3]]);
+                assert!(noise2 <= bound.stage2);
+                let out = fhe.lora_forward(&ct_x, &ct_a, &ct_b, &sh);
+                assert_eq!(out.wire_bytes() * 4, 4 * ring.r2len() * q_bytes(), "two 7-byte components vs four 14-byte");
+                let (slots, noise) = fhe.decrypt_out(&out);
+                assert!(noise <= bound.out, "measured 2^{noise:.1} above worst-case 2^{:.1}", bound.out);
+                per_t.push(fhe.decode_out(&slots, &sh));
+
+                // #tooth: a different secret key decrypts to garbage.
+                let other = C127CtCt::keygen(&ring, t, mode, &SeedSource::FixedForBenchmark(b"other-key"));
+                let (wrong, _) = other.decrypt_out(&out);
+                assert_ne!(other.decode_out(&wrong, &sh), per_t[per_t.len() - 1]);
+                // #tooth: `d_1` is live: one changed coefficient changes the message.
+                let mut tampered = out;
+                tampered.d[1][7] = ring.pr[0].add(tampered.d[1][7], ring.pr[0].ctx().to_mont(1 << 30));
+                let (tw, _) = fhe.decrypt_out(&tampered);
+                assert_ne!(fhe.decode_out(&tw, &sh), per_t[per_t.len() - 1]);
+            }
+            assert_eq!(crt_t(&per_t[0], &per_t[1]), want, "{mode:?}: CRT of the two plaintext moduli must equal X A B");
+        }
+    }
+
+    #[test]
+    fn orbit_untwist_rejects_wrong_keys_and_noise_not_divisible_by_n() {
+        let ring = C127Ring::new(16);
+        let seeds = SeedSource::FixedForBenchmark(b"c127-orbit-tooth");
+        let (sh, x, a, _, xa, _) = lora_case(&ring);
+        let t = T_PRIMES[0];
+        let mut fhe = C127CtCt::keygen(&ring, t, RelinMode::GaloisBsgs, &seeds);
+        let ct_x = fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds);
+        let ct_a = fhe.encrypt(&fhe.encode_a(&a, &sh), sh.k1, &seeds);
+        let summed = |fhe: &C127CtCt| -> Vec<i64> {
+            let (p, _) = fhe.decrypt_rvec(&fhe.trace_w_rvec(&fhe.relinearize_extract(fhe.tensor(&ct_x, &ct_a), sh.r)));
+            p
+        };
+        let good = summed(&fhe);
+        let (n, rln, tt) = (ring.n, ring.rlen(), t as i64);
+        let matches = |p: &[i64]| {
+            (0..sh.r).all(|zz| (0..sh.t_tok).all(|tok| (p[zz * rln + tok] - xa[tok * sh.r + zz]).rem_euclid(tt) == 0))
+        };
+        assert!(matches(&good));
+        // #tooth: one coefficient of a baby key, then of a giant key.
+        let g = fhe.keys.galois.as_mut().unwrap();
+        g.baby[1].b[0][0][3] = ring.pr[0].add(g.baby[1].b[0][0][3], ring.pr[0].ctx().to_mont(1 << 20));
+        assert!(!matches(&summed(&fhe)), "tampered baby key went unnoticed");
+        let fresh = C127CtCt::keygen(&ring, t, RelinMode::GaloisBsgs, &seeds);
+        fhe.keys.galois = fresh.keys.galois;
+        assert!(matches(&summed(&fhe)));
+        let g = fhe.keys.galois.as_mut().unwrap();
+        assert!(!g.giant.is_empty());
+        g.giant[0].b[1][2][5] = ring.pr[2].add(g.giant[0].b[1][2][5], ring.pr[2].ctx().to_mont(1 << 40));
+        assert!(!matches(&summed(&fhe)), "tampered giant key went unnoticed");
+        // #tooth: orbit keys whose noise is a multiple of `t` but not of `t n`. Reassembling `R2` divides the
+        // orbit noise by `n` modulo `Q`, which destroys the plaintext.
+        let two_n = 2 * n;
+        let gk = fhe.keys.galois.as_mut().unwrap();
+        let b5 = gk.b5;
+        let sk = &fhe.keys.sk;
+        gk.baby = (0..2 * b5)
+            .map(|bi| {
+                let (a, kb) = (bi / b5, bi % b5);
+                let h = if a == 0 { pow5(kb, two_n) } else { two_n - pow5(kb, two_n) };
+                KsKey::gen(&ring, sk, t, &sk.galois(&ring, h), KeyShape::R, &seeds, format!("baby{a}_{kb}").as_bytes())
+            })
+            .collect();
+        gk.giant = (1..n / (2 * b5))
+            .map(|m| KsKey::gen(&ring, sk, t, &sk.galois(&ring, pow5(b5 * m, two_n)), KeyShape::R, &seeds, format!("giant{m}").as_bytes()))
+            .collect();
+        assert!(!matches(&summed(&fhe)), "orbit noise must be a multiple of t n");
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds")]
+    fn check_noise_rejects_an_oversized_contraction() {
+        let ring = C127Ring::new(16);
+        let fhe = C127CtCt::keygen(&ring, T_PRIMES[0], RelinMode::HybridR2, &SeedSource::FixedForBenchmark(b"bound"));
+        fhe.check_noise(&LoraShape::new(ring.n, 10, DEG_W << 22, 16, 70));
+    }
+
+    #[test]
+    fn secure_parameters_fit_both_relin_modes() {
+        let sh = LoraShape::new(N_SECURE, 512, 5120, 32, 5120);
+        let (lq, lq0) = (((RNS_PRIMES[0] as f64) * (RNS_PRIMES[1] as f64)).log2(), (RNS_PRIMES[0] as f64).log2());
+        for mode in [RelinMode::HybridR2, RelinMode::GaloisBsgs] {
+            for t in T_PRIMES {
+                let b = noise_bound(N_SECURE, t, gamma_w(), mode, &sh);
+                assert!(b.stage2 < lq - 1.0 && b.out < lq0 - 1.0, "{mode:?} t={t}: {b:?}");
+                assert!(b.stage1 <= b.relin && b.relin < b.trace && b.trace < b.stage2);
+            }
+        }
+        // Orbit keys: `2 b5` baby plus `n / (2 b5) - 1` giant `R` keys in place of one `R2` key.
+        let b5 = GaloisKeys::split(N_SECURE);
+        assert_eq!((2 * b5, N_SECURE / (2 * b5) - 1), (32, 15));
     }
 }
