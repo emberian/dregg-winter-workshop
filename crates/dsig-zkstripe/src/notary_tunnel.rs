@@ -293,6 +293,9 @@ impl KeygateNotary {
             signature: placeholder_signature(),
         };
         self.sign(&mut receipt)?;
+        // One action per session: the transcripts are spent.
+        s.hop1 = None;
+        s.hop2 = None;
         Ok((receipt, st.action))
     }
 

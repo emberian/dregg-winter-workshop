@@ -3,7 +3,8 @@
 //! the `dsig-piop` Keccak obligations through the ring-switch seam.
 //!
 //! `cargo run --release -p dsig-agg --example bench_leanvm_killer [sphincs] [xmss] [small_sphincs] [small_xmss]`
-//! (defaults `500 1400 8 64`; `0 0` runs only the PIOP discharge).
+//! (defaults `500 1400 8 64`; `0 0` runs only the PIOP discharge). The wired XMSS tick and the QUASI
+//! quorum fold run at `small_xmss` signatures and a `(n, f, d) = (310, 103, 3)` committee.
 
 use std::time::Instant;
 
@@ -13,6 +14,9 @@ use dsig_agg::symphony_tick::{
     verify_keccak_discharge, verify_tick,
 };
 use dsig_agg::xmss::{XMSS_LEAVES, XmssKey, XmssSignature};
+use dsig_agg::quasi::{self, QuasiCommittee, QuasiParams, QuasiSigningKey};
+use dsig_agg::sphincs::wots::OtsKey;
+use dsig_agg::symphony_tick::{prove_wired_tick, verify_wired_tick};
 use dsig_field::keccak::{RC, hash_leaf, keccak_p, round};
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript, par};
@@ -102,6 +106,81 @@ fn bench_tick(label: &str, stmt: &TickStatement, wit: &[TickWitness], prove_reps
     );
 }
 
+/// The same XMSS tick, unwired against wired (chain, leaf, Merkle and root wiring proven).
+fn bench_wired_tick(stmt: &TickStatement, wit: &[TickWitness]) {
+    let t = Instant::now();
+    let proof = prove_wired_tick(stmt, wit).expect("wired prove");
+    let prove_ms = ms(t);
+    let verify_ms = median(
+        (0..7)
+            .map(|_| {
+                let t = Instant::now();
+                verify_wired_tick(stmt, &proof).expect("wired verify");
+                ms(t)
+            })
+            .collect(),
+    );
+    println!(
+        "[wired-XMSS-tick] sigs={} active_perms={} padded_perms=2^{} prove_ms={prove_ms:.1} (trace included) verify_ms={verify_ms:.2} proof_KiB={:.1} (wiring sumcheck {:.1} KiB, hints {} B)",
+        proof.hints.len(),
+        stmt.permutations(),
+        stmt.padded_permutations().trailing_zeros(),
+        proof.byte_len() as f64 / 1024.0,
+        proof.wiring.byte_len() as f64 / 1024.0,
+        20 * proof.hints.len(),
+    );
+}
+
+/// QUASI: `2f + 1 = 207` shares of a `(310, 103, 3)` committee, standalone and folded.
+fn bench_quasi() {
+    let params = QuasiParams::new(310, 103, 3).unwrap();
+    let seed = [0x71u8; 32];
+    let keys: Vec<QuasiSigningKey> = par::map_range(params.n, 4, |i| {
+        let mut sk = [0u8; 32];
+        sk[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        QuasiSigningKey::generate(&params, &sk, OtsKey { layer: 0, tree: i as u64, leaf: 0 }, quasi::randomized_positions(&seed, i, params.d))
+    });
+    let committee = QuasiCommittee::new(params, keys.iter().map(|k| k.public.clone()).collect()).unwrap();
+    let statement: [u8; 32] = core::array::from_fn(|i| (i * 13 + 1) as u8);
+    let att: Vec<_> = (0..params.quorum()).map(|i| (i as u32, keys[i].sign(&params, &statement))).collect();
+    let signers: Vec<u32> = att.iter().map(|(i, _)| *i).collect();
+    let perms = quasi::tick_permutations(&committee, &statement, &signers);
+    let standalone_ms = median(
+        (0..7)
+            .map(|_| {
+                let t = Instant::now();
+                quasi::verify_quasi_quorum(&committee, &statement, &att).expect("quorum");
+                ms(t)
+            })
+            .collect(),
+    );
+    let anchor = hash_leaf(b"bench-quasi");
+    let t = Instant::now();
+    let proof = quasi::prove_quasi_tick(&committee, &statement, &anchor, &att).expect("quasi prove");
+    let prove_ms = ms(t);
+    let verify_ms = median(
+        (0..7)
+            .map(|_| {
+                let t = Instant::now();
+                quasi::verify_quasi_tick(&committee, &statement, &anchor, &proof).expect("quasi verify");
+                ms(t)
+            })
+            .collect(),
+    );
+    let q = params.quorum();
+    println!(
+        "[QUASI n=310 f=103 d=3] quorum={q} perms={perms} ({:.1}/share; leanSPHINCS quorum {} = {:.1}x, XMSS quorum {} = {:.1}x) share_bytes={} standalone_verify_ms={standalone_ms:.2} fold_prove_ms={prove_ms:.1} fold_verify_ms={verify_ms:.2} fold_proof_KiB={:.1} (attestation {:.1} KiB)",
+        perms as f64 / q as f64,
+        515 * q,
+        (515 * q) as f64 / perms as f64,
+        82 * q,
+        (82 * q) as f64 / perms as f64,
+        att[0].1.byte_len(),
+        proof.byte_len() as f64 / 1024.0,
+        (q * att[0].1.byte_len()) as f64 / 1024.0,
+    );
+}
+
 fn bench_piop_discharge() {
     let pin: [u8; 32] = core::array::from_fn(|i| u8::from_str_radix(&KECCAK_PIN[2 * i..2 * i + 2], 16).unwrap());
     let desc = PiopDescriptor::from_canonical_dcbor(KECCAK_CBOR, &pin).unwrap();
@@ -164,6 +243,11 @@ fn main() {
         members: vec![TickMember::Sphincs(se[..small_s].to_vec()), TickMember::Xmss(xe[..small_x].to_vec())],
     };
     bench_tick("small-tick", &small, &[TickWitness::Sphincs(&sph_sigs[..small_s]), TickWitness::Xmss(&xm_sigs[..small_x])], 5);
+
+    let small_xmss = TickStatement { anchor, members: vec![TickMember::Xmss(xe[..small_x].to_vec())] };
+    bench_tick("XMSS-unwired", &small_xmss, &[TickWitness::Xmss(&xm_sigs[..small_x])], 3);
+    bench_wired_tick(&small_xmss, &[TickWitness::Xmss(&xm_sigs[..small_x])]);
+    bench_quasi();
 
     let s_only = TickStatement { anchor, members: vec![TickMember::Sphincs(se[..n_sphincs].to_vec())] };
     bench_tick("leanSPHINCS", &s_only, &[TickWitness::Sphincs(&sph_sigs[..n_sphincs])], 1);

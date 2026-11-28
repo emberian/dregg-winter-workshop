@@ -15,8 +15,8 @@ use dsig_piop::{PiopDescriptor, PublicInputs, Witness, WitnessError};
 
 pub const CHUNK: usize = 8;
 pub const OUT_ROWS: usize = 1 << 9;
-pub const SEC_ROWS: usize = 1 << 7;
-pub const WIN_ROWS: usize = 1 << 12;
+pub const SEC_ROWS: usize = 1 << 8;
+pub const WIN_ROWS: usize = 1 << 13;
 /// `sid` of padding rows: no chunk has it.
 const PAD_SID: u64 = 1 << 20;
 
@@ -182,6 +182,12 @@ impl ExfilRun {
         for (r, &(c, k)) in p.sec_rows.iter().enumerate() {
             run.sb[r] = chunk_bytes(c)[k] as u64;
         }
+        // `sec` rows are laid out chunk after chunk: chunk `c` starts at `base[c]`.
+        let base: Vec<usize> = chunks.iter().scan(0, |acc, &(_, _, len)| {
+            let b = *acc;
+            *acc += len;
+            Some(b)
+        }).collect();
         for (r, &(c, start)) in p.windows.iter().enumerate() {
             let bytes = chunk_bytes(c);
             let k = (0..bytes.len())
@@ -197,8 +203,7 @@ impl ExfilRun {
             run.sv[r] = sv;
             run.inv[r] = (Fp::new(ov) - Fp::new(sv)).inverse();
             run.out_m[start + k] += 1;
-            let sec_row = p.sec_rows.iter().position(|&x| x == (c, k)).expect("chunk byte row");
-            run.sec_m[sec_row] += 1;
+            run.sec_m[base[c] + k] += 1;
         }
         Ok(run)
     }

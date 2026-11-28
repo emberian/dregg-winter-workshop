@@ -124,6 +124,20 @@ pub struct Statement {
 
 impl Statement {
     pub fn of(hops: &[HopTranscript; 3], call_id: &[u8; 16], delta: &DeltaRows) -> Result<Self, ReceiptError> {
+        // Every request names this call.
+        let call_header = [b"\r\nX-Call-Id: ".as_slice(), &hex(call_id), b"\r\n"].concat();
+        for (h, hop) in hops.iter().enumerate() {
+            let req: Vec<u8> = hop
+                .by_role(Role::Request)
+                .flat_map(|s| match s {
+                    Segment::Public { bytes, .. } => bytes.clone(),
+                    Segment::Private { len, .. } => vec![0; *len],
+                })
+                .collect();
+            if !req.windows(call_header.len()).any(|w| w == call_header) {
+                return Err(ReceiptError::Shape { hop: h as u8, what: "call id header" });
+            }
+        }
         // Hop 1: credential request, public head, body of public and private pieces.
         let (_, cred1, _) = credential_request(&hops[0], HOP_JSON)?;
         let head1 = hops[0].public_bytes(Role::Head).ok_or(ReceiptError::Shape { hop: HOP_JSON, what: "private head" })?;
