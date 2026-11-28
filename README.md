@@ -65,6 +65,7 @@ We treat published papers as untrusted specifications and verify every algebraic
   - [`high-speed-hss-ahmac-and-hybrid-fhe.md`](notes/high-speed-hss-ahmac-and-hybrid-fhe.md) — Matrix-HSS, reversed-column `Dark-GDN`, 3-party rounding-cliff refutations, and `2026/1058` 88-bit zero-cliff fix.
   - [`algebraic-substrates-and-vfhe-folding.md`](notes/algebraic-substrates-and-vfhe-folding.md) — Galois-ring subring shootout, `B61Ext5` / `p_R46` prime theory, and sub-second `Symphony × HoistedB61` epoch folding.
   - [`routing-first-asic-fpga-architecture.md`](notes/routing-first-asic-fpga-architecture.md) — Commercial FHE silicon audit, zero-multiplier 122b `p61` wire reducer, and `ASAP7` / `SG13G2` / `AWS F2` systolic array models.
+  - [`qwen35-real-continual-benchmark.md`](notes/qwen35-real-continual-benchmark.md) — Real `Qwen3.5-0.8B-Base` checkpoint (`BF16` frozen layers 0–2, HF-validated) feeding a 64-step 3-custodian `C_127^(7)` `TM-HSS` epoch: recall, exact Episode-B unlearning, and the `B61Ext5` adjoint proof.
 - [`spikes/`](spikes/) — Self-contained pure-Python verification & pricing suites (`python3 spikes/<script>.py`, all `exit 0`).
 - `lean/` — Standalone zero-`sorry`, standard-axioms-only (`#guard_msgs`-audited) Lean 4 mechanized proofs of core algebra, hardware reduction, rounding, and cryptanalytic falsifiers.
 - `benches/` & `rtl/` — Compiled Rust (`AdvSIMD` / `AVX2`) kernel & `Dark-GDN` system benchmarks alongside Verilator-tested, Yosys-synthesized `p61` systolic RTL.
