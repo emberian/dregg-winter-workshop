@@ -49,9 +49,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-lattice-pcs"
+version = "0.1.0"
+dependencies = [
+ "dsig-field",
+]
+
+[[package]]
 name = "dsig-piop"
 version = "0.1.0"
 dependencies = [
+ "dsig-field",
+ "dsig-whir",
+]
+
+[[package]]
+name = "dsig-ring-switch"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
  "dsig-field",
  "dsig-whir",
 ]

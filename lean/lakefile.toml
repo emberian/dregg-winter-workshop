@@ -1,0 +1,11 @@
+name = "dsig"
+version = "0.1.0"
+defaultTargets = ["Dsig", "dsig-emit"]
+
+[[lean_lib]]
+name = "Dsig"
+globs = ["Dsig", "Dsig.+"]
+
+[[lean_exe]]
+name = "dsig-emit"
+root = "Main"
