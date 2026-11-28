@@ -1,4 +1,5 @@
 import Dsig.Emit.Relations
+import Dsig.Emit.WotsMerkleWiring
 import Dsig.Emit.Kat
 import Dsig.DarkCoord.ClearingR1csEmit
 import Dsig.Emit.GuardrailDescriptor
@@ -16,7 +17,8 @@ open Dsig.DarkCoord
 
 Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the repository this
 `lean/` directory belongs to):
-* `dsig-piop/descriptors/<name>.dsig.cbor` for each of `allEmittedDescriptors`;
+* `dsig-piop/descriptors/<name>.dsig.cbor` for each of `allEmittedDescriptors` and
+  `wotsMerkleEmittedDescriptors`;
 * `dsig-piop/tests/kat/lean_kat.txt`;
 * `dsig-dark-coord/descriptors/clearing_r1cs.dsig.cbor`;
 * `dsig-dark-coord/tests/kat/clearing_r1cs.kat.txt`;
@@ -72,7 +74,7 @@ private def allArtifacts (root : System.FilePath) :
   let dark := root / "crates" / "dsig-dark-coord"
   let mut files : List (System.FilePath × ByteArray) := []
   let mut report : List String := []
-  for (name, desc) in allEmittedDescriptors do
+  for (name, desc) in allEmittedDescriptors ++ wotsMerkleEmittedDescriptors do
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(piop / "descriptors" / s!"{name}.dsig.cbor", bytes)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
