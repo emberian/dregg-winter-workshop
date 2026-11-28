@@ -545,7 +545,7 @@ impl C127Ring {
     /// NTT index of `omega_j^(h e(x))`: `(X -> X^h)(f)[x] = f[galois_index(j, h, x)]` in the evaluation domain.
     #[inline(always)]
     pub fn galois_index(&self, j: usize, h: usize, x: usize) -> usize {
-        self.idx_of[j][(h * self.exp_of[j][x]) % (2 * self.n)]
+        self.idx_of[j][(h * self.exp_of[j][x]) & (2 * self.n - 1)]
     }
 
     /// One `R` element, on the calling thread.
@@ -1455,16 +1455,27 @@ impl<'r> C127CtCt<'r> {
         ring.inv_r2(1, &mut r1);
         let mut rp = std::mem::take(&mut u[L]);
         ring.inv_r2(L, &mut rp);
-        let (tinv_p, tinv_q1, pinv_q1) = (invmod(t % p, p), invmod(t % q1, q1), invmod(p % q1, q1));
-        let pq1 = p as u128 * q1 as u128;
-        let tm0 = pr0.ctx().to_mont(t % q0);
+        // `v = [u t^{-1}]_{P q_1}` by CRT from its residues, centered, then `delta = t v` reduced modulo `q_0`
+        // without leaving Montgomery form: `v = a + P h - [v > P q_1 / 2] P q_1`.
+        let (c0, c1, cp) = (pr0.ctx(), pr1.ctx(), pp.ctx());
+        let tinv_p = cp.to_mont(invmod(t % p, p));
+        let tinv_q1 = c1.to_mont(invmod(t % q1, q1));
+        let pinv_q1 = c1.to_mont(invmod(p % q1, q1));
+        let half = (p as u128 * q1 as u128) / 2;
+        let p_q0 = c0.to_mont(p % q0);
+        let pq1_q0 = c0.to_mont(((p as u128 * q1 as u128) % q0 as u128) as u64);
+        let tm0 = c0.to_mont(t % q0);
+        // `a < P < q_0, q_1` and `h < q_1 < 2^64`, so `x r2` is a valid `redc` input for every target prime.
+        debug_assert!(p < q0 && p < q1);
         let mut delta: Vec<u64> = par_map_index(rp.len(), |i| {
-            let a = mulmod(pp.ctx().from_mont(rp[i]), tinv_p, p);
-            let b = mulmod(pr1.ctx().from_mont(r1[i]), tinv_q1, q1);
-            let h = mulmod((b + q1 - a % q1) % q1, pinv_q1, q1);
-            let x = a as u128 + p as u128 * h as u128;
-            let xc = if x > pq1 / 2 { x as i128 - pq1 as i128 } else { x as i128 };
-            pr0.mul(pr0.ctx().to_mont(xc.rem_euclid(q0 as i128) as u64), tm0)
+            let a = cp.from_mont(pp.mul(rp[i], tinv_p));
+            let b = pr1.mul(r1[i], tinv_q1);
+            let h = c1.from_mont(pr1.mul(pr1.sub(b, c1.mul(a, c1.r2)), pinv_q1));
+            let mut v = pr0.add(c0.mul(a, c0.r2), pr0.mul(c0.mul(h, c0.r2), p_q0));
+            if a as u128 + p as u128 * h as u128 > half {
+                v = pr0.sub(v, pq1_q0);
+            }
+            pr0.mul(v, tm0)
         });
         drop((r1, rp));
         ring.fwd_r2(0, &mut delta);
@@ -1501,9 +1512,14 @@ impl<'r> C127CtCt<'r> {
         ring.inv_r2(0, &mut m);
         let t = self.t() as i64;
         let q1t = (RNS_PRIMES[1] % self.t()) as i64;
-        let cen: Vec<i64> = par_map_slice(&m, |&v| pr.centered(v));
-        let mx = cen.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
-        let coef: Vec<i64> = cen.iter().map(|&v| (v.rem_euclid(t) * q1t).rem_euclid(t)).collect();
+        let mx = par_map(m.len().div_ceil(1 << 14), |c| {
+            m[c << 14..((c + 1) << 14).min(m.len())].iter().map(|&v| pr.centered(v).unsigned_abs()).max().unwrap_or(0)
+        })
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        // `q_1 m` modulo `t`, from the centered representative (`|v| q_1 < 2^63` after one reduction).
+        let coef: Vec<i64> = par_map_slice(&m, |&v| (pr.centered(v) % t) * q1t % t);
         (self.tm.decode(&coef, nn), if mx == 0 { 0.0 } else { (mx as f64).log2() })
     }
 
