@@ -15,8 +15,10 @@
 
 pub mod atl_tropical;
 pub mod delta_spine;
+pub mod farkas_circuit;
 pub mod lrat_farkas;
 pub mod nfa_absence;
 pub mod pinned;
 pub mod reg_aut;
 pub mod regex;
+pub mod tropical_circuit;

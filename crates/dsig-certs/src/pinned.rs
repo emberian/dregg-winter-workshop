@@ -1,5 +1,6 @@
 //! The Lean-emitted descriptors this crate proves against, each loaded only under its pin.
-//! Regenerate with `lake exe dsig-emit` (`Dsig.Emit.Certs.certEmittedDescriptors`).
+//! Regenerate with `lake exe dsig-emit` (`Dsig.Emit.Certs.certEmittedDescriptors`,
+//! `Dsig.Emit.Certs.lpEmittedDescriptors`).
 
 use dsig_piop::PiopDescriptor;
 
@@ -9,15 +10,22 @@ pub enum Pinned {
     NfaAbsenceKth20,
     /// `compileNfaAbsenceDescriptor akiaNfa 7`.
     NfaAbsenceAkia,
+    /// `compileTropicalDualDescriptor 4 3 10` (`Dsig.Emit.Certs.lpEmittedDescriptors`).
+    TropicalDualE16V8,
+    /// `compileFarkasDescriptor 3 3 10` (`Dsig.Emit.Certs.lpEmittedDescriptors`).
+    FarkasR8V3,
 }
 
 impl Pinned {
-    pub const ALL: [Pinned; 2] = [Pinned::NfaAbsenceKth20, Pinned::NfaAbsenceAkia];
+    pub const ALL: [Pinned; 4] =
+        [Pinned::NfaAbsenceKth20, Pinned::NfaAbsenceAkia, Pinned::TropicalDualE16V8, Pinned::FarkasR8V3];
 
     pub fn name(self) -> &'static str {
         match self {
             Pinned::NfaAbsenceKth20 => "nfa_absence_kth20",
             Pinned::NfaAbsenceAkia => "nfa_absence_akia",
+            Pinned::TropicalDualE16V8 => "tropical_dual_e16_v8",
+            Pinned::FarkasR8V3 => "farkas_r8_v3",
         }
     }
 
@@ -31,6 +39,14 @@ impl Pinned {
             Pinned::NfaAbsenceAkia => (
                 include_bytes!("../descriptors/nfa_absence_akia.dsig.cbor"),
                 "5589a77da1c95ef080dcd7a5b768501c99da38d47d2015fed0afc85854ad0330",
+            ),
+            Pinned::TropicalDualE16V8 => (
+                include_bytes!("../descriptors/tropical_dual_e16_v8.dsig.cbor"),
+                "7f7ae6ead2f79a146c8703052c1237b681ff53c5124966acfa3ade2d54675cc2",
+            ),
+            Pinned::FarkasR8V3 => (
+                include_bytes!("../descriptors/farkas_r8_v3.dsig.cbor"),
+                "3b7f2047d30c14d5a9d6586ab4304e44a978e69f31d3076bf06ff43e26106a58",
             ),
         }
     }
