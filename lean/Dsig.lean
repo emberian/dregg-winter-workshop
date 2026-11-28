@@ -22,6 +22,7 @@ import Dsig.Incremental.DeltaLogUp
 import Dsig.Policy.SurfaceRoundtrip
 import Dsig.Policy.PolicyCompilerPass
 import Dsig.DarkCoord.DarkMechanismAndOpt
+import Dsig.DarkCoord.ClearingR1csEmit
 import Dsig.Crypto.StraightLineExtractor
 import Dsig.Crypto.AkitaLatticePcs
 import Dsig.Crypto.HalfDimRingSwitch
@@ -31,7 +32,9 @@ import Dsig.Ir.UnifiedSatAndDcbor
 import Dsig.Emit.Dcbor
 import Dsig.Emit.Pass
 import Dsig.Emit.DcborEmit
+import Dsig.Emit.Generators
 import Dsig.Emit.Relations
+import Dsig.Emit.Kat
 import Dsig.Compiler.Rvsdg
 import Dsig.Compiler.SlottedEgraph
 import Dsig.Compiler.ProofcellCatena

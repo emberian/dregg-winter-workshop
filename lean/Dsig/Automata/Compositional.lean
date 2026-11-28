@@ -20,7 +20,7 @@ compiler suite on top of `Dsig.Piop.Core` and `Dsig.Piop.Ir`:
 3. **Ordered Bottom-Up Hedge `TreeAut` (`checkRun_sound` + `annotate_complete` + `compileTreeAutToPiop`)**:
    - Closes the `Dregg2/Tree/Automaton.lean:17-18` completeness gap: BOTH `checkRun_sound` AND
      `annotate_complete` (`eval A t = some q → checkRun A t (annotate A t) = some q`) mechanized,
-     plus `Shape B` `LogUp` node-local lowering (`treeAutPiop_sound_complete`,
+     plus `Shape B` `LogUp` node-local lowering (`compileTreeAutToPiop`, `Dsig.Automata.compileCborTreeAutDescriptor_sat_iff`,
      `tooth_treeAut_forged_label_rejected`).
 4. **Compositional Algebra**:
    - **Synchronous Product ($A_1 \otimes A_2$)**: `prodPiop_additive_width`

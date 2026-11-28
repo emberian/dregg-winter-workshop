@@ -1,38 +1,92 @@
 import Dsig.Emit.Relations
+import Dsig.Emit.Kat
+import Dsig.DarkCoord.ClearingR1csEmit
 
 open Dsig.Ir
 open Dsig.Emit
+open Dsig.DarkCoord
 
-private def resolveOutDir (args : List String) : IO System.FilePath := do
-  match args with
-  | dir :: _ => pure ⟨dir⟩
-  | [] =>
-    if ← (System.FilePath.mk "lakefile.toml").pathExists then
-      pure ⟨"../descriptors"⟩
-    else
-      pure ⟨"descriptors"⟩
+/-! `dsig-emit [--check] [WORKSPACE_ROOT]`
+
+Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the repository this
+`lean/` directory belongs to):
+* `dsig-piop/descriptors/<name>.dsig.cbor` for each of `allEmittedDescriptors`;
+* `dsig-piop/tests/kat/lean_kat.txt`;
+* `dsig-dark-coord/descriptors/clearing_r1cs.dsig.cbor`;
+* `dsig-dark-coord/tests/kat/clearing_r1cs.kat.txt`.
+
+With `--check` nothing is written: the files on disk must be byte-identical to what would be
+emitted, otherwise the exit code is `1`. -/
+
+private def resolveRoot : List String → IO System.FilePath
+  | root :: _ => pure ⟨root⟩
+  | [] => do
+    if ← (System.FilePath.mk "lakefile.toml").pathExists then pure ".." else pure "."
+
+/-- Validated descriptor bytes, or the reason the descriptor must not be emitted. -/
+private def descriptorArtifact (name : String) (desc : CanonicalDescriptor) :
+    Except String (ByteArray × String) := do
+  match validateDescriptor desc with
+  | .error err => throw s!"schema error in {name}: {err}"
+  | .ok () => pure ()
+  unless Dcbor.WF (encodeDescriptor desc) do
+    throw s!"non-canonical CBOR in {name}"
+  unless decodeDescriptorBytes (encodeDescriptorBytes desc) == some desc do
+    throw s!"wire decode roundtrip failed in {name}"
+  let (bytes, pin) := descriptorCborBytesAndPin desc
+  if bytes.size > maxCanonBytes then
+    throw s!"descriptor {name} exceeds size limit"
+  pure (bytes, pin)
+
+private def clearingArtifact : Except String (ByteArray × String) := do
+  let tape := emittedClearingR1csTape
+  unless Dcbor.WF (encodeR1csTape tape) do
+    throw "non-canonical CBOR in clearing_r1cs"
+  unless decodeR1csTapeBytes (encodeR1csTapeBytes tape) == some tape do
+    throw "wire decode roundtrip failed in clearing_r1cs"
+  let (bytes, pin) := r1csTapeCborBytesAndPin tape
+  if bytes.size > maxCanonBytes then
+    throw "clearing_r1cs exceeds size limit"
+  pure (bytes, pin)
+
+/-- Every output file with its contents, plus the `name / size / pin` report lines. -/
+private def allArtifacts (root : System.FilePath) :
+    Except String (List (System.FilePath × ByteArray) × List String) := do
+  let piop := root / "crates" / "dsig-piop"
+  let dark := root / "crates" / "dsig-dark-coord"
+  let mut files : List (System.FilePath × ByteArray) := []
+  let mut report : List String := []
+  for (name, desc) in allEmittedDescriptors do
+    let (bytes, pin) ← descriptorArtifact name desc
+    files := files ++ [(piop / "descriptors" / s!"{name}.dsig.cbor", bytes)]
+    report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
+  files := files ++ [(piop / "tests" / "kat" / "lean_kat.txt", (Kat.renderLines Kat.piopKatLines).toUTF8)]
+  let (r1csBytes, r1csPin) ← clearingArtifact
+  files := files ++ [(dark / "descriptors" / "clearing_r1cs.dsig.cbor", r1csBytes),
+    (dark / "tests" / "kat" / "clearing_r1cs.kat.txt", (Kat.renderLines Kat.clearingKatLines).toUTF8)]
+  report := report ++ [s!"clearing_r1cs\tcbor_bytes={r1csBytes.size}\tcbor_pin={r1csPin}"]
+  pure (files, report)
 
 def main (args : List String) : IO UInt32 := do
-  let outDir ← resolveOutDir args
-  IO.FS.createDirAll outDir
-  for (name, desc) in allEmittedDescriptors do
-    match validateDescriptor desc with
-    | .error err =>
-      IO.eprintln s!"dsig-emit: schema error in {name}: {err}"
-      return 1
-    | .ok () => pure ()
-    let cbor := encodeDescriptor desc
-    unless Dcbor.WF cbor do
-      IO.eprintln s!"dsig-emit: non-canonical CBOR in {name}"
-      return 1
-    let wireBytes := encodeDescriptorBytes desc
-    unless decodeDescriptorBytes wireBytes == some desc do
-      IO.eprintln s!"dsig-emit: wire decode roundtrip failed in {name}"
-      return 1
-    let (cborBytes, cborPin) := descriptorCborBytesAndPin desc
-    if cborBytes.size > maxCanonBytes then
-      IO.eprintln s!"dsig-emit: descriptor {name} exceeds size limit"
-      return 1
-    IO.FS.writeBinFile (outDir / s!"{name}.dsig.cbor") cborBytes
-    IO.println s!"{name}\tcbor_bytes={cborBytes.size}\tcbor_pin={cborPin}"
-  return 0
+  let check := args.contains "--check"
+  let root ← resolveRoot (args.filter (· != "--check"))
+  match allArtifacts root with
+  | .error err =>
+    IO.eprintln s!"dsig-emit: {err}"
+    return 1
+  | .ok (files, report) =>
+    if check then
+      let mut stale := false
+      for (path, bytes) in files do
+        let onDisk ← (some <$> IO.FS.readBinFile path) <|> pure none
+        unless onDisk == some bytes do
+          IO.eprintln s!"dsig-emit: {path} is not the Lean-emitted artifact"
+          stale := true
+      if stale then return 1
+    else
+      for (path, bytes) in files do
+        if let some dir := path.parent then IO.FS.createDirAll dir
+        IO.FS.writeBinFile path bytes
+    for line in report do
+      IO.println line
+    return 0
