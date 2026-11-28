@@ -36,6 +36,8 @@ import Dsig.Emit.DcborEmit
 import Dsig.Emit.Generators
 import Dsig.Emit.GuardrailDescriptor
 import Dsig.Emit.CertDescriptors
+import Dsig.Emit.CertLpDescriptors
+import Dsig.Emit.RealCryptoDescriptors
 import Dsig.Emit.Relations
 import Dsig.Emit.Kat
 import Dsig.Compiler.Rvsdg
