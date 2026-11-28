@@ -1,0 +1,1159 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Minimal zero-dependency Vulkan 1.2 compute runner loaded with `dlopen("libvulkan.so.1")`.
+//!
+//! One instance, one device (a discrete GPU with a compute queue and `shaderInt64`, unless `DPW_VK_DEVICE`
+//! selects an index), one compute pipeline with `n` storage-buffer bindings and a push-constant block.
+//! Buffers are device-local; uploads and downloads go through one host-visible staging buffer. Every
+//! submission waits on a fence, so a returned call has no work in flight.
+//!
+//! Every `unsafe` block of the crate's GPU path is in this module.
+
+use core::ffi::{c_char, c_void};
+use core::mem::size_of;
+use core::ptr::{null, null_mut};
+
+const RTLD_NOW: i32 = 2;
+
+#[cfg_attr(target_os = "linux", link(name = "dl"))]
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
+}
+
+const VK_SUCCESS: i32 = 0;
+const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
+const ST_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: u32 = 1_000_280_000;
+
+const ST_APPLICATION_INFO: u32 = 0;
+const ST_INSTANCE_CREATE_INFO: u32 = 1;
+const ST_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
+const ST_DEVICE_CREATE_INFO: u32 = 3;
+const ST_SUBMIT_INFO: u32 = 4;
+const ST_MEMORY_ALLOCATE_INFO: u32 = 5;
+const ST_FENCE_CREATE_INFO: u32 = 8;
+const ST_BUFFER_CREATE_INFO: u32 = 12;
+const ST_SHADER_MODULE_CREATE_INFO: u32 = 16;
+const ST_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
+const ST_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
+const ST_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
+const ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
+const ST_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
+const ST_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
+const ST_WRITE_DESCRIPTOR_SET: u32 = 35;
+const ST_COMMAND_POOL_CREATE_INFO: u32 = 39;
+const ST_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
+const ST_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
+const ST_MEMORY_BARRIER: u32 = 46;
+
+const DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
+const QUEUE_COMPUTE_BIT: u32 = 2;
+const MEM_DEVICE_LOCAL: u32 = 1;
+const MEM_HOST_VISIBLE: u32 = 2;
+const MEM_HOST_COHERENT: u32 = 4;
+const BUF_TRANSFER_SRC: u32 = 1;
+const BUF_TRANSFER_DST: u32 = 2;
+const BUF_STORAGE: u32 = 32;
+const STAGE_COMPUTE: u32 = 32;
+const DESC_STORAGE_BUFFER: u32 = 7;
+const BIND_POINT_COMPUTE: u32 = 1;
+const POOL_RESET_CMD: u32 = 2;
+const PIPE_COMPUTE: u32 = 2048;
+const PIPE_TRANSFER: u32 = 4096;
+const PIPE_HOST: u32 = 16384;
+const ACC_SHADER_READ: u32 = 32;
+const ACC_SHADER_WRITE: u32 = 64;
+const ACC_TRANSFER_READ: u32 = 2048;
+const ACC_TRANSFER_WRITE: u32 = 4096;
+const ACC_HOST_READ: u32 = 8192;
+const FEATURE_SHADER_INT64: usize = 40;
+
+type Handle = *mut c_void;
+type U64Handle = u64;
+
+#[repr(C)]
+struct ApplicationInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    p_application_name: *const c_char,
+    application_version: u32,
+    p_engine_name: *const c_char,
+    engine_version: u32,
+    api_version: u32,
+}
+
+#[repr(C)]
+struct InstanceCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    p_application_info: *const ApplicationInfo,
+    enabled_layer_count: u32,
+    pp_enabled_layer_names: *const *const c_char,
+    enabled_extension_count: u32,
+    pp_enabled_extension_names: *const *const c_char,
+}
+
+#[repr(C, align(8))]
+struct PhysicalDeviceProperties {
+    api_version: u32,
+    driver_version: u32,
+    vendor_id: u32,
+    device_id: u32,
+    device_type: u32,
+    device_name: [u8; 256],
+    pipeline_cache_uuid: [u8; 16],
+    _rest: [u8; 532],
+}
+const _: () = assert!(size_of::<PhysicalDeviceProperties>() == 824);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PhysicalDeviceFeatures {
+    flags: [u32; 55],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MemoryType {
+    property_flags: u32,
+    heap_index: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MemoryHeap {
+    size: u64,
+    flags: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MemoryProperties {
+    memory_type_count: u32,
+    memory_types: [MemoryType; 32],
+    memory_heap_count: u32,
+    memory_heaps: [MemoryHeap; 16],
+}
+const _: () = assert!(size_of::<MemoryProperties>() == 520);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QueueFamilyProperties {
+    queue_flags: u32,
+    queue_count: u32,
+    timestamp_valid_bits: u32,
+    min_image_transfer_granularity: [u32; 3],
+}
+
+#[repr(C)]
+struct DeviceQueueCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    queue_family_index: u32,
+    queue_count: u32,
+    p_queue_priorities: *const f32,
+}
+
+#[repr(C)]
+struct DeviceCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    queue_create_info_count: u32,
+    p_queue_create_infos: *const DeviceQueueCreateInfo,
+    enabled_layer_count: u32,
+    pp_enabled_layer_names: *const *const c_char,
+    enabled_extension_count: u32,
+    pp_enabled_extension_names: *const *const c_char,
+    p_enabled_features: *const PhysicalDeviceFeatures,
+}
+const _: () = assert!(size_of::<DeviceCreateInfo>() == 72);
+
+#[repr(C)]
+struct ShaderIntegerDotProductFeatures {
+    s_type: u32,
+    p_next: *mut c_void,
+    shader_integer_dot_product: u32,
+}
+
+#[repr(C)]
+struct BufferCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    size: u64,
+    usage: u32,
+    sharing_mode: u32,
+    queue_family_index_count: u32,
+    p_queue_family_indices: *const u32,
+}
+const _: () = assert!(size_of::<BufferCreateInfo>() == 56);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MemoryRequirements {
+    size: u64,
+    alignment: u64,
+    memory_type_bits: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+struct MemoryAllocateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    allocation_size: u64,
+    memory_type_index: u32,
+}
+
+#[repr(C)]
+struct ShaderModuleCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    code_size: usize,
+    p_code: *const u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DescriptorSetLayoutBinding {
+    binding: u32,
+    descriptor_type: u32,
+    descriptor_count: u32,
+    stage_flags: u32,
+    p_immutable_samplers: *const c_void,
+}
+
+#[repr(C)]
+struct DescriptorSetLayoutCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    binding_count: u32,
+    p_bindings: *const DescriptorSetLayoutBinding,
+}
+
+#[repr(C)]
+struct PushConstantRange {
+    stage_flags: u32,
+    offset: u32,
+    size: u32,
+}
+
+#[repr(C)]
+struct PipelineLayoutCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    set_layout_count: u32,
+    p_set_layouts: *const U64Handle,
+    push_constant_range_count: u32,
+    p_push_constant_ranges: *const PushConstantRange,
+}
+
+#[repr(C)]
+struct PipelineShaderStageCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    stage: u32,
+    module: U64Handle,
+    p_name: *const c_char,
+    p_specialization_info: *const c_void,
+}
+
+#[repr(C)]
+struct ComputePipelineCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    stage: PipelineShaderStageCreateInfo,
+    layout: U64Handle,
+    base_pipeline_handle: U64Handle,
+    base_pipeline_index: i32,
+}
+const _: () = assert!(size_of::<ComputePipelineCreateInfo>() == 96);
+
+#[repr(C)]
+struct DescriptorPoolSize {
+    ty: u32,
+    descriptor_count: u32,
+}
+
+#[repr(C)]
+struct DescriptorPoolCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    max_sets: u32,
+    pool_size_count: u32,
+    p_pool_sizes: *const DescriptorPoolSize,
+}
+
+#[repr(C)]
+struct DescriptorSetAllocateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    descriptor_pool: U64Handle,
+    descriptor_set_count: u32,
+    p_set_layouts: *const U64Handle,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DescriptorBufferInfo {
+    buffer: U64Handle,
+    offset: u64,
+    range: u64,
+}
+
+#[repr(C)]
+struct WriteDescriptorSet {
+    s_type: u32,
+    p_next: *const c_void,
+    dst_set: U64Handle,
+    dst_binding: u32,
+    dst_array_element: u32,
+    descriptor_count: u32,
+    descriptor_type: u32,
+    p_image_info: *const c_void,
+    p_buffer_info: *const DescriptorBufferInfo,
+    p_texel_buffer_view: *const c_void,
+}
+const _: () = assert!(size_of::<WriteDescriptorSet>() == 64);
+
+#[repr(C)]
+struct CommandPoolCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    queue_family_index: u32,
+}
+
+#[repr(C)]
+struct CommandBufferAllocateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    command_pool: U64Handle,
+    level: u32,
+    command_buffer_count: u32,
+}
+
+#[repr(C)]
+struct CommandBufferBeginInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    p_inheritance_info: *const c_void,
+}
+
+#[repr(C)]
+struct BufferCopy {
+    src_offset: u64,
+    dst_offset: u64,
+    size: u64,
+}
+
+#[repr(C)]
+struct MemoryBarrier {
+    s_type: u32,
+    p_next: *const c_void,
+    src_access_mask: u32,
+    dst_access_mask: u32,
+}
+
+#[repr(C)]
+struct FenceCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+}
+
+#[repr(C)]
+struct SubmitInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    wait_semaphore_count: u32,
+    p_wait_semaphores: *const u64,
+    p_wait_dst_stage_mask: *const u32,
+    command_buffer_count: u32,
+    p_command_buffers: *const Handle,
+    signal_semaphore_count: u32,
+    p_signal_semaphores: *const u64,
+}
+const _: () = assert!(size_of::<SubmitInfo>() == 72);
+
+type FnGetInstanceProcAddr = unsafe extern "C" fn(Handle, *const c_char) -> *mut c_void;
+type FnCreateInstance = unsafe extern "C" fn(*const InstanceCreateInfo, *const c_void, *mut Handle) -> i32;
+type FnDestroyInstance = unsafe extern "C" fn(Handle, *const c_void);
+type FnEnumeratePhysicalDevices = unsafe extern "C" fn(Handle, *mut u32, *mut Handle) -> i32;
+type FnGetPhysicalDeviceProperties = unsafe extern "C" fn(Handle, *mut PhysicalDeviceProperties);
+type FnGetPhysicalDeviceFeatures = unsafe extern "C" fn(Handle, *mut PhysicalDeviceFeatures);
+type FnGetPhysicalDeviceMemoryProperties = unsafe extern "C" fn(Handle, *mut MemoryProperties);
+type FnGetPhysicalDeviceQueueFamilyProperties = unsafe extern "C" fn(Handle, *mut u32, *mut QueueFamilyProperties);
+type FnCreateDevice = unsafe extern "C" fn(Handle, *const DeviceCreateInfo, *const c_void, *mut Handle) -> i32;
+type FnGetDeviceProcAddr = unsafe extern "C" fn(Handle, *const c_char) -> *mut c_void;
+type FnDestroyDevice = unsafe extern "C" fn(Handle, *const c_void);
+type FnGetDeviceQueue = unsafe extern "C" fn(Handle, u32, u32, *mut Handle);
+type FnCreateBuffer = unsafe extern "C" fn(Handle, *const BufferCreateInfo, *const c_void, *mut U64Handle) -> i32;
+type FnDestroyBuffer = unsafe extern "C" fn(Handle, U64Handle, *const c_void);
+type FnGetBufferMemoryRequirements = unsafe extern "C" fn(Handle, U64Handle, *mut MemoryRequirements);
+type FnAllocateMemory = unsafe extern "C" fn(Handle, *const MemoryAllocateInfo, *const c_void, *mut U64Handle) -> i32;
+type FnFreeMemory = unsafe extern "C" fn(Handle, U64Handle, *const c_void);
+type FnBindBufferMemory = unsafe extern "C" fn(Handle, U64Handle, U64Handle, u64) -> i32;
+type FnMapMemory = unsafe extern "C" fn(Handle, U64Handle, u64, u64, u32, *mut *mut c_void) -> i32;
+type FnUnmapMemory = unsafe extern "C" fn(Handle, U64Handle);
+type FnCreateShaderModule = unsafe extern "C" fn(Handle, *const ShaderModuleCreateInfo, *const c_void, *mut U64Handle) -> i32;
+type FnDestroyShaderModule = unsafe extern "C" fn(Handle, U64Handle, *const c_void);
+type FnCreateDescriptorSetLayout =
+    unsafe extern "C" fn(Handle, *const DescriptorSetLayoutCreateInfo, *const c_void, *mut U64Handle) -> i32;
+type FnDestroyDescriptorSetLayout = unsafe extern "C" fn(Handle, U64Handle, *const c_void);
+type FnCreatePipelineLayout = unsafe extern "C" fn(Handle, *const PipelineLayoutCreateInfo, *const c_void, *mut U64Handle) -> i32;
+type FnDestroyPipelineLayout = unsafe extern "C" fn(Handle, U64Handle, *const c_void);
+type FnCreateComputePipelines =
+    unsafe extern "C" fn(Handle, U64Handle, u32, *const ComputePipelineCreateInfo, *const c_void, *mut U64Handle) -> i32;
+type FnDestroyPipeline = unsafe extern "C" fn(Handle, U64Handle, *const c_void);
+type FnCreateDescriptorPool = unsafe extern "C" fn(Handle, *const DescriptorPoolCreateInfo, *const c_void, *mut U64Handle) -> i32;
+type FnDestroyDescriptorPool = unsafe extern "C" fn(Handle, U64Handle, *const c_void);
+type FnAllocateDescriptorSets = unsafe extern "C" fn(Handle, *const DescriptorSetAllocateInfo, *mut U64Handle) -> i32;
+type FnUpdateDescriptorSets = unsafe extern "C" fn(Handle, u32, *const WriteDescriptorSet, u32, *const c_void);
+type FnCreateCommandPool = unsafe extern "C" fn(Handle, *const CommandPoolCreateInfo, *const c_void, *mut U64Handle) -> i32;
+type FnDestroyCommandPool = unsafe extern "C" fn(Handle, U64Handle, *const c_void);
+type FnAllocateCommandBuffers = unsafe extern "C" fn(Handle, *const CommandBufferAllocateInfo, *mut Handle) -> i32;
+type FnBeginCommandBuffer = unsafe extern "C" fn(Handle, *const CommandBufferBeginInfo) -> i32;
+type FnEndCommandBuffer = unsafe extern "C" fn(Handle) -> i32;
+type FnResetCommandBuffer = unsafe extern "C" fn(Handle, u32) -> i32;
+type FnCmdBindPipeline = unsafe extern "C" fn(Handle, u32, U64Handle);
+type FnCmdBindDescriptorSets = unsafe extern "C" fn(Handle, u32, U64Handle, u32, u32, *const U64Handle, u32, *const u32);
+type FnCmdPushConstants = unsafe extern "C" fn(Handle, U64Handle, u32, u32, u32, *const c_void);
+type FnCmdDispatch = unsafe extern "C" fn(Handle, u32, u32, u32);
+type FnCmdCopyBuffer = unsafe extern "C" fn(Handle, U64Handle, U64Handle, u32, *const BufferCopy);
+type FnCmdPipelineBarrier =
+    unsafe extern "C" fn(Handle, u32, u32, u32, u32, *const MemoryBarrier, u32, *const c_void, u32, *const c_void);
+type FnCreateFence = unsafe extern "C" fn(Handle, *const FenceCreateInfo, *const c_void, *mut U64Handle) -> i32;
+type FnDestroyFence = unsafe extern "C" fn(Handle, U64Handle, *const c_void);
+type FnResetFences = unsafe extern "C" fn(Handle, u32, *const U64Handle) -> i32;
+type FnWaitForFences = unsafe extern "C" fn(Handle, u32, *const U64Handle, u32, u64) -> i32;
+type FnQueueSubmit = unsafe extern "C" fn(Handle, u32, *const SubmitInfo, U64Handle) -> i32;
+type FnDeviceWaitIdle = unsafe extern "C" fn(Handle) -> i32;
+
+struct DeviceFns {
+    destroy_device: FnDestroyDevice,
+    get_device_queue: FnGetDeviceQueue,
+    create_buffer: FnCreateBuffer,
+    destroy_buffer: FnDestroyBuffer,
+    get_buffer_memory_requirements: FnGetBufferMemoryRequirements,
+    allocate_memory: FnAllocateMemory,
+    free_memory: FnFreeMemory,
+    bind_buffer_memory: FnBindBufferMemory,
+    map_memory: FnMapMemory,
+    unmap_memory: FnUnmapMemory,
+    create_shader_module: FnCreateShaderModule,
+    destroy_shader_module: FnDestroyShaderModule,
+    create_descriptor_set_layout: FnCreateDescriptorSetLayout,
+    destroy_descriptor_set_layout: FnDestroyDescriptorSetLayout,
+    create_pipeline_layout: FnCreatePipelineLayout,
+    destroy_pipeline_layout: FnDestroyPipelineLayout,
+    create_compute_pipelines: FnCreateComputePipelines,
+    destroy_pipeline: FnDestroyPipeline,
+    create_descriptor_pool: FnCreateDescriptorPool,
+    destroy_descriptor_pool: FnDestroyDescriptorPool,
+    allocate_descriptor_sets: FnAllocateDescriptorSets,
+    update_descriptor_sets: FnUpdateDescriptorSets,
+    create_command_pool: FnCreateCommandPool,
+    destroy_command_pool: FnDestroyCommandPool,
+    allocate_command_buffers: FnAllocateCommandBuffers,
+    begin_command_buffer: FnBeginCommandBuffer,
+    end_command_buffer: FnEndCommandBuffer,
+    reset_command_buffer: FnResetCommandBuffer,
+    cmd_bind_pipeline: FnCmdBindPipeline,
+    cmd_bind_descriptor_sets: FnCmdBindDescriptorSets,
+    cmd_push_constants: FnCmdPushConstants,
+    cmd_dispatch: FnCmdDispatch,
+    cmd_copy_buffer: FnCmdCopyBuffer,
+    cmd_pipeline_barrier: FnCmdPipelineBarrier,
+    create_fence: FnCreateFence,
+    destroy_fence: FnDestroyFence,
+    reset_fences: FnResetFences,
+    wait_for_fences: FnWaitForFences,
+    queue_submit: FnQueueSubmit,
+    device_wait_idle: FnDeviceWaitIdle,
+}
+
+fn check(op: &str, code: i32) -> Result<(), String> {
+    if code == VK_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("{op} failed: VkResult {code}"))
+    }
+}
+
+/// A device-local storage buffer.
+pub struct GpuBuffer {
+    buf: U64Handle,
+    mem: U64Handle,
+    size: u64,
+}
+
+impl GpuBuffer {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+struct Staging {
+    buf: U64Handle,
+    mem: U64Handle,
+    size: u64,
+    ptr: *mut u8,
+}
+
+/// Loaded library, device, and one compute pipeline.
+pub struct VkCompute {
+    lib: *mut c_void,
+    instance: Handle,
+    destroy_instance: FnDestroyInstance,
+    device: Handle,
+    queue: Handle,
+    mem_props: MemoryProperties,
+    f: DeviceFns,
+    shader: U64Handle,
+    dsl: U64Handle,
+    playout: U64Handle,
+    pipeline: U64Handle,
+    dpool: U64Handle,
+    dset: U64Handle,
+    cpool: U64Handle,
+    cmd: Handle,
+    fence: U64Handle,
+    staging: Option<Staging>,
+    n_bindings: u32,
+    push_size: u32,
+    pub device_name: String,
+    pub api_version: (u32, u32, u32),
+    pub vendor_id: u32,
+    pub device_id: u32,
+}
+
+fn library_candidates() -> Vec<&'static [u8]> {
+    if cfg!(target_os = "macos") {
+        vec![b"/opt/homebrew/lib/libvulkan.1.dylib\0", b"/opt/homebrew/lib/libMoltenVK.dylib\0", b"libvulkan.1.dylib\0"]
+    } else {
+        vec![b"libvulkan.so.1\0", b"libvulkan.so\0"]
+    }
+}
+
+unsafe fn sym<F: Copy>(lib: *mut c_void, name: &[u8]) -> Result<F, String> {
+    let p = unsafe { dlsym(lib, name.as_ptr() as *const c_char) };
+    if p.is_null() {
+        return Err(format!("missing symbol {}", String::from_utf8_lossy(&name[..name.len() - 1])));
+    }
+    Ok(unsafe { core::mem::transmute_copy::<*mut c_void, F>(&p) })
+}
+
+unsafe fn inst_fn<F: Copy>(gipa: FnGetInstanceProcAddr, inst: Handle, name: &[u8]) -> Result<F, String> {
+    let p = unsafe { gipa(inst, name.as_ptr() as *const c_char) };
+    if p.is_null() {
+        return Err(format!("vkGetInstanceProcAddr({}) returned null", String::from_utf8_lossy(&name[..name.len() - 1])));
+    }
+    Ok(unsafe { core::mem::transmute_copy::<*mut c_void, F>(&p) })
+}
+
+unsafe fn dev_fn<F: Copy>(gdpa: FnGetDeviceProcAddr, dev: Handle, name: &[u8]) -> Result<F, String> {
+    let p = unsafe { gdpa(dev, name.as_ptr() as *const c_char) };
+    if p.is_null() {
+        return Err(format!("vkGetDeviceProcAddr({}) returned null", String::from_utf8_lossy(&name[..name.len() - 1])));
+    }
+    Ok(unsafe { core::mem::transmute_copy::<*mut c_void, F>(&p) })
+}
+
+macro_rules! dfn {
+    ($g:expr, $d:expr, $name:literal) => {
+        unsafe { dev_fn($g, $d, concat!($name, "\0").as_bytes())? }
+    };
+}
+
+impl VkCompute {
+    /// Load the loader, pick a device, and build a compute pipeline from `spv` (entry `main`) with
+    /// `n_bindings` storage buffers at set 0 and a `push_size`-byte push-constant block. `int_dot` enables the
+    /// Vulkan 1.3 `shaderIntegerDotProduct` feature (device creation fails if the device lacks it).
+    pub fn new(spv: &[u32], n_bindings: u32, push_size: u32, int_dot: bool) -> Result<Self, String> {
+        if spv.first() != Some(&0x0723_0203) {
+            return Err("not a SPIR-V module (bad magic)".into());
+        }
+        let lib = library_candidates()
+            .into_iter()
+            .map(|n| unsafe { dlopen(n.as_ptr() as *const c_char, RTLD_NOW) })
+            .find(|h| !h.is_null())
+            .ok_or_else(|| "no Vulkan loader found (libvulkan.so.1)".to_string())?;
+        let gipa: FnGetInstanceProcAddr = unsafe { sym(lib, b"vkGetInstanceProcAddr\0")? };
+        let create_instance: FnCreateInstance = unsafe { inst_fn(gipa, null_mut(), b"vkCreateInstance\0")? };
+        let app = ApplicationInfo {
+            s_type: ST_APPLICATION_INFO,
+            p_next: null(),
+            p_application_name: b"dark-pouw\0".as_ptr() as *const c_char,
+            application_version: 1,
+            p_engine_name: b"dark-pouw\0".as_ptr() as *const c_char,
+            engine_version: 1,
+            api_version: VK_API_VERSION_1_3,
+        };
+        let ici = InstanceCreateInfo {
+            s_type: ST_INSTANCE_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            p_application_info: &app,
+            enabled_layer_count: 0,
+            pp_enabled_layer_names: null(),
+            enabled_extension_count: 0,
+            pp_enabled_extension_names: null(),
+        };
+        let mut instance: Handle = null_mut();
+        check("vkCreateInstance", unsafe { create_instance(&ici, null(), &mut instance) })?;
+        let destroy_instance: FnDestroyInstance = unsafe { inst_fn(gipa, instance, b"vkDestroyInstance\0")? };
+        let result = Self::with_instance(lib, gipa, instance, destroy_instance, spv, n_bindings, push_size, int_dot);
+        if result.is_err() {
+            unsafe {
+                destroy_instance(instance, null());
+                dlclose(lib);
+            }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_instance(
+        lib: *mut c_void, gipa: FnGetInstanceProcAddr, instance: Handle, destroy_instance: FnDestroyInstance, spv: &[u32],
+        n_bindings: u32, push_size: u32, int_dot: bool,
+    ) -> Result<Self, String> {
+        let enum_pd: FnEnumeratePhysicalDevices = unsafe { inst_fn(gipa, instance, b"vkEnumeratePhysicalDevices\0")? };
+        let get_props: FnGetPhysicalDeviceProperties = unsafe { inst_fn(gipa, instance, b"vkGetPhysicalDeviceProperties\0")? };
+        let get_feats: FnGetPhysicalDeviceFeatures = unsafe { inst_fn(gipa, instance, b"vkGetPhysicalDeviceFeatures\0")? };
+        let get_mem: FnGetPhysicalDeviceMemoryProperties =
+            unsafe { inst_fn(gipa, instance, b"vkGetPhysicalDeviceMemoryProperties\0")? };
+        let get_qf: FnGetPhysicalDeviceQueueFamilyProperties =
+            unsafe { inst_fn(gipa, instance, b"vkGetPhysicalDeviceQueueFamilyProperties\0")? };
+        let create_device: FnCreateDevice = unsafe { inst_fn(gipa, instance, b"vkCreateDevice\0")? };
+        let gdpa: FnGetDeviceProcAddr = unsafe { inst_fn(gipa, instance, b"vkGetDeviceProcAddr\0")? };
+
+        let mut count = 0u32;
+        check("vkEnumeratePhysicalDevices", unsafe { enum_pd(instance, &mut count, null_mut()) })?;
+        let mut pds = vec![null_mut(); count as usize];
+        check("vkEnumeratePhysicalDevices", unsafe { enum_pd(instance, &mut count, pds.as_mut_ptr()) })?;
+        pds.truncate(count as usize);
+        if pds.is_empty() {
+            return Err("no Vulkan physical devices".into());
+        }
+        let props: Vec<PhysicalDeviceProperties> = pds
+            .iter()
+            .map(|&pd| {
+                let mut p: PhysicalDeviceProperties = unsafe { core::mem::zeroed() };
+                unsafe { get_props(pd, &mut p) };
+                p
+            })
+            .collect();
+        let forced = std::env::var("DPW_VK_DEVICE").ok().map(|s| s.parse::<usize>().map_err(|e| format!("DPW_VK_DEVICE: {e}")));
+        let idx = match forced {
+            Some(r) => {
+                let i = r?;
+                if i >= pds.len() {
+                    return Err(format!("DPW_VK_DEVICE={i} but only {} devices", pds.len()));
+                }
+                i
+            }
+            None => props
+                .iter()
+                .position(|p| p.device_type == DEVICE_TYPE_DISCRETE_GPU)
+                .ok_or_else(|| "no discrete GPU (set DPW_VK_DEVICE to choose another device)".to_string())?,
+        };
+        let pd = pds[idx];
+        let pr = &props[idx];
+        let name_len = pr.device_name.iter().position(|&b| b == 0).unwrap_or(256);
+        let device_name = String::from_utf8_lossy(&pr.device_name[..name_len]).into_owned();
+        let api_version = (pr.api_version >> 22 & 0x7f, pr.api_version >> 12 & 0x3ff, pr.api_version & 0xfff);
+
+        let mut feats: PhysicalDeviceFeatures = unsafe { core::mem::zeroed() };
+        unsafe { get_feats(pd, &mut feats) };
+        if feats.flags[FEATURE_SHADER_INT64] == 0 {
+            return Err(format!("{device_name}: shaderInt64 not supported"));
+        }
+        let mut enabled = PhysicalDeviceFeatures { flags: [0; 55] };
+        enabled.flags[FEATURE_SHADER_INT64] = 1;
+
+        let mut mem_props: MemoryProperties = unsafe { core::mem::zeroed() };
+        unsafe { get_mem(pd, &mut mem_props) };
+        let mut qn = 0u32;
+        unsafe { get_qf(pd, &mut qn, null_mut()) };
+        let mut qfs = vec![QueueFamilyProperties { queue_flags: 0, queue_count: 0, timestamp_valid_bits: 0, min_image_transfer_granularity: [0; 3] }; qn as usize];
+        unsafe { get_qf(pd, &mut qn, qfs.as_mut_ptr()) };
+        let qfi = qfs
+            .iter()
+            .position(|q| q.queue_flags & QUEUE_COMPUTE_BIT != 0 && q.queue_count > 0)
+            .ok_or_else(|| format!("{device_name}: no compute queue"))? as u32;
+
+        let prio = 1.0f32;
+        let qci = DeviceQueueCreateInfo {
+            s_type: ST_DEVICE_QUEUE_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            queue_family_index: qfi,
+            queue_count: 1,
+            p_queue_priorities: &prio,
+        };
+        if int_dot && pr.api_version < VK_API_VERSION_1_3 {
+            return Err(format!("{device_name}: shaderIntegerDotProduct needs Vulkan 1.3, device reports {api_version:?}"));
+        }
+        let mut dot = ShaderIntegerDotProductFeatures {
+            s_type: ST_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+            p_next: null_mut(),
+            shader_integer_dot_product: 1,
+        };
+        let dci = DeviceCreateInfo {
+            s_type: ST_DEVICE_CREATE_INFO,
+            p_next: if int_dot { &mut dot as *mut _ as *const c_void } else { null() },
+            flags: 0,
+            queue_create_info_count: 1,
+            p_queue_create_infos: &qci,
+            enabled_layer_count: 0,
+            pp_enabled_layer_names: null(),
+            enabled_extension_count: 0,
+            pp_enabled_extension_names: null(),
+            p_enabled_features: &enabled,
+        };
+        let mut device: Handle = null_mut();
+        check("vkCreateDevice", unsafe { create_device(pd, &dci, null(), &mut device) })?;
+        let f = match Self::load_device_fns(gdpa, device) {
+            Ok(f) => f,
+            Err(e) => {
+                if let Ok(dd) = unsafe { dev_fn::<FnDestroyDevice>(gdpa, device, b"vkDestroyDevice\0") } {
+                    unsafe { dd(device, null()) };
+                }
+                return Err(e);
+            }
+        };
+        let mut queue: Handle = null_mut();
+        unsafe { (f.get_device_queue)(device, qfi, 0, &mut queue) };
+
+        let mut me = Self {
+            lib,
+            instance,
+            destroy_instance,
+            device,
+            queue,
+            mem_props,
+            f,
+            shader: 0,
+            dsl: 0,
+            playout: 0,
+            pipeline: 0,
+            dpool: 0,
+            dset: 0,
+            cpool: 0,
+            cmd: null_mut(),
+            fence: 0,
+            staging: None,
+            n_bindings,
+            push_size,
+            device_name,
+            api_version,
+            vendor_id: pr.vendor_id,
+            device_id: pr.device_id,
+        };
+        // From here `Drop` releases whatever was created.
+        me.build_pipeline(spv, qfi)?;
+        Ok(me)
+    }
+
+    fn load_device_fns(g: FnGetDeviceProcAddr, d: Handle) -> Result<DeviceFns, String> {
+        Ok(DeviceFns {
+            destroy_device: dfn!(g, d, "vkDestroyDevice"),
+            get_device_queue: dfn!(g, d, "vkGetDeviceQueue"),
+            create_buffer: dfn!(g, d, "vkCreateBuffer"),
+            destroy_buffer: dfn!(g, d, "vkDestroyBuffer"),
+            get_buffer_memory_requirements: dfn!(g, d, "vkGetBufferMemoryRequirements"),
+            allocate_memory: dfn!(g, d, "vkAllocateMemory"),
+            free_memory: dfn!(g, d, "vkFreeMemory"),
+            bind_buffer_memory: dfn!(g, d, "vkBindBufferMemory"),
+            map_memory: dfn!(g, d, "vkMapMemory"),
+            unmap_memory: dfn!(g, d, "vkUnmapMemory"),
+            create_shader_module: dfn!(g, d, "vkCreateShaderModule"),
+            destroy_shader_module: dfn!(g, d, "vkDestroyShaderModule"),
+            create_descriptor_set_layout: dfn!(g, d, "vkCreateDescriptorSetLayout"),
+            destroy_descriptor_set_layout: dfn!(g, d, "vkDestroyDescriptorSetLayout"),
+            create_pipeline_layout: dfn!(g, d, "vkCreatePipelineLayout"),
+            destroy_pipeline_layout: dfn!(g, d, "vkDestroyPipelineLayout"),
+            create_compute_pipelines: dfn!(g, d, "vkCreateComputePipelines"),
+            destroy_pipeline: dfn!(g, d, "vkDestroyPipeline"),
+            create_descriptor_pool: dfn!(g, d, "vkCreateDescriptorPool"),
+            destroy_descriptor_pool: dfn!(g, d, "vkDestroyDescriptorPool"),
+            allocate_descriptor_sets: dfn!(g, d, "vkAllocateDescriptorSets"),
+            update_descriptor_sets: dfn!(g, d, "vkUpdateDescriptorSets"),
+            create_command_pool: dfn!(g, d, "vkCreateCommandPool"),
+            destroy_command_pool: dfn!(g, d, "vkDestroyCommandPool"),
+            allocate_command_buffers: dfn!(g, d, "vkAllocateCommandBuffers"),
+            begin_command_buffer: dfn!(g, d, "vkBeginCommandBuffer"),
+            end_command_buffer: dfn!(g, d, "vkEndCommandBuffer"),
+            reset_command_buffer: dfn!(g, d, "vkResetCommandBuffer"),
+            cmd_bind_pipeline: dfn!(g, d, "vkCmdBindPipeline"),
+            cmd_bind_descriptor_sets: dfn!(g, d, "vkCmdBindDescriptorSets"),
+            cmd_push_constants: dfn!(g, d, "vkCmdPushConstants"),
+            cmd_dispatch: dfn!(g, d, "vkCmdDispatch"),
+            cmd_copy_buffer: dfn!(g, d, "vkCmdCopyBuffer"),
+            cmd_pipeline_barrier: dfn!(g, d, "vkCmdPipelineBarrier"),
+            create_fence: dfn!(g, d, "vkCreateFence"),
+            destroy_fence: dfn!(g, d, "vkDestroyFence"),
+            reset_fences: dfn!(g, d, "vkResetFences"),
+            wait_for_fences: dfn!(g, d, "vkWaitForFences"),
+            queue_submit: dfn!(g, d, "vkQueueSubmit"),
+            device_wait_idle: dfn!(g, d, "vkDeviceWaitIdle"),
+        })
+    }
+
+    fn build_pipeline(&mut self, spv: &[u32], qfi: u32) -> Result<(), String> {
+        let d = self.device;
+        let smci = ShaderModuleCreateInfo {
+            s_type: ST_SHADER_MODULE_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            code_size: spv.len() * 4,
+            p_code: spv.as_ptr(),
+        };
+        check("vkCreateShaderModule", unsafe { (self.f.create_shader_module)(d, &smci, null(), &mut self.shader) })?;
+        let bindings: Vec<DescriptorSetLayoutBinding> = (0..self.n_bindings)
+            .map(|b| DescriptorSetLayoutBinding {
+                binding: b,
+                descriptor_type: DESC_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: STAGE_COMPUTE,
+                p_immutable_samplers: null(),
+            })
+            .collect();
+        let dslci = DescriptorSetLayoutCreateInfo {
+            s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            binding_count: self.n_bindings,
+            p_bindings: bindings.as_ptr(),
+        };
+        check("vkCreateDescriptorSetLayout", unsafe {
+            (self.f.create_descriptor_set_layout)(d, &dslci, null(), &mut self.dsl)
+        })?;
+        let pcr = PushConstantRange { stage_flags: STAGE_COMPUTE, offset: 0, size: self.push_size };
+        let plci = PipelineLayoutCreateInfo {
+            s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            set_layout_count: 1,
+            p_set_layouts: &self.dsl,
+            push_constant_range_count: 1,
+            p_push_constant_ranges: &pcr,
+        };
+        check("vkCreatePipelineLayout", unsafe { (self.f.create_pipeline_layout)(d, &plci, null(), &mut self.playout) })?;
+        let cpci = ComputePipelineCreateInfo {
+            s_type: ST_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            stage: PipelineShaderStageCreateInfo {
+                s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                stage: STAGE_COMPUTE,
+                module: self.shader,
+                p_name: b"main\0".as_ptr() as *const c_char,
+                p_specialization_info: null(),
+            },
+            layout: self.playout,
+            base_pipeline_handle: 0,
+            base_pipeline_index: -1,
+        };
+        check("vkCreateComputePipelines", unsafe {
+            (self.f.create_compute_pipelines)(d, 0, 1, &cpci, null(), &mut self.pipeline)
+        })?;
+        let ps = DescriptorPoolSize { ty: DESC_STORAGE_BUFFER, descriptor_count: self.n_bindings };
+        let dpci = DescriptorPoolCreateInfo {
+            s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            max_sets: 1,
+            pool_size_count: 1,
+            p_pool_sizes: &ps,
+        };
+        check("vkCreateDescriptorPool", unsafe { (self.f.create_descriptor_pool)(d, &dpci, null(), &mut self.dpool) })?;
+        let dsai = DescriptorSetAllocateInfo {
+            s_type: ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: null(),
+            descriptor_pool: self.dpool,
+            descriptor_set_count: 1,
+            p_set_layouts: &self.dsl,
+        };
+        check("vkAllocateDescriptorSets", unsafe { (self.f.allocate_descriptor_sets)(d, &dsai, &mut self.dset) })?;
+        let cpi = CommandPoolCreateInfo {
+            s_type: ST_COMMAND_POOL_CREATE_INFO,
+            p_next: null(),
+            flags: POOL_RESET_CMD,
+            queue_family_index: qfi,
+        };
+        check("vkCreateCommandPool", unsafe { (self.f.create_command_pool)(d, &cpi, null(), &mut self.cpool) })?;
+        let cbai = CommandBufferAllocateInfo {
+            s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
+            p_next: null(),
+            command_pool: self.cpool,
+            level: 0,
+            command_buffer_count: 1,
+        };
+        check("vkAllocateCommandBuffers", unsafe { (self.f.allocate_command_buffers)(d, &cbai, &mut self.cmd) })?;
+        let fci = FenceCreateInfo { s_type: ST_FENCE_CREATE_INFO, p_next: null(), flags: 0 };
+        check("vkCreateFence", unsafe { (self.f.create_fence)(d, &fci, null(), &mut self.fence) })?;
+        Ok(())
+    }
+
+    fn memory_type(&self, bits: u32, want: u32) -> Result<u32, String> {
+        (0..self.mem_props.memory_type_count)
+            .find(|&i| bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags & want == want)
+            .ok_or_else(|| format!("no memory type with flags {want:#x} in mask {bits:#x}"))
+    }
+
+    fn raw_buffer(&self, size: u64, usage: u32, want: u32) -> Result<(U64Handle, U64Handle), String> {
+        let bci = BufferCreateInfo {
+            s_type: ST_BUFFER_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            size: size.max(16),
+            usage,
+            sharing_mode: 0,
+            queue_family_index_count: 0,
+            p_queue_family_indices: null(),
+        };
+        let mut buf = 0;
+        check("vkCreateBuffer", unsafe { (self.f.create_buffer)(self.device, &bci, null(), &mut buf) })?;
+        let mut req = MemoryRequirements::default();
+        unsafe { (self.f.get_buffer_memory_requirements)(self.device, buf, &mut req) };
+        let ty = match self.memory_type(req.memory_type_bits, want) {
+            Ok(t) => t,
+            Err(e) => {
+                unsafe { (self.f.destroy_buffer)(self.device, buf, null()) };
+                return Err(e);
+            }
+        };
+        let mai = MemoryAllocateInfo { s_type: ST_MEMORY_ALLOCATE_INFO, p_next: null(), allocation_size: req.size, memory_type_index: ty };
+        let mut mem = 0;
+        let r = unsafe { (self.f.allocate_memory)(self.device, &mai, null(), &mut mem) };
+        if r != VK_SUCCESS {
+            unsafe { (self.f.destroy_buffer)(self.device, buf, null()) };
+            return Err(format!("vkAllocateMemory({} bytes) failed: VkResult {r}", req.size));
+        }
+        let r = unsafe { (self.f.bind_buffer_memory)(self.device, buf, mem, 0) };
+        if r != VK_SUCCESS {
+            unsafe {
+                (self.f.destroy_buffer)(self.device, buf, null());
+                (self.f.free_memory)(self.device, mem, null());
+            }
+            return Err(format!("vkBindBufferMemory failed: VkResult {r}"));
+        }
+        Ok((buf, mem))
+    }
+
+    /// A device-local storage buffer of `size` bytes (rounded up to a multiple of 4).
+    pub fn alloc(&self, size: u64) -> Result<GpuBuffer, String> {
+        let size = size.div_ceil(4) * 4;
+        let (buf, mem) = self.raw_buffer(size, BUF_STORAGE | BUF_TRANSFER_SRC | BUF_TRANSFER_DST, MEM_DEVICE_LOCAL)?;
+        Ok(GpuBuffer { buf, mem, size })
+    }
+
+    pub fn free(&self, b: GpuBuffer) {
+        unsafe {
+            (self.f.destroy_buffer)(self.device, b.buf, null());
+            (self.f.free_memory)(self.device, b.mem, null());
+        }
+    }
+
+    fn ensure_staging(&mut self, size: u64) -> Result<(), String> {
+        if self.staging.as_ref().is_some_and(|s| s.size >= size) {
+            return Ok(());
+        }
+        if let Some(s) = self.staging.take() {
+            unsafe {
+                core::ptr::write_bytes(s.ptr, 0, s.size as usize);
+                (self.f.unmap_memory)(self.device, s.mem);
+                (self.f.destroy_buffer)(self.device, s.buf, null());
+                (self.f.free_memory)(self.device, s.mem, null());
+            }
+        }
+        let size = size.max(1 << 20).next_power_of_two();
+        let (buf, mem) = self.raw_buffer(size, BUF_TRANSFER_SRC | BUF_TRANSFER_DST, MEM_HOST_VISIBLE | MEM_HOST_COHERENT)?;
+        let mut ptr: *mut c_void = null_mut();
+        let r = unsafe { (self.f.map_memory)(self.device, mem, 0, size, 0, &mut ptr) };
+        if r != VK_SUCCESS {
+            unsafe {
+                (self.f.destroy_buffer)(self.device, buf, null());
+                (self.f.free_memory)(self.device, mem, null());
+            }
+            return Err(format!("vkMapMemory failed: VkResult {r}"));
+        }
+        self.staging = Some(Staging { buf, mem, size, ptr: ptr as *mut u8 });
+        Ok(())
+    }
+
+    fn begin(&self) -> Result<(), String> {
+        check("vkResetCommandBuffer", unsafe { (self.f.reset_command_buffer)(self.cmd, 0) })?;
+        let bi = CommandBufferBeginInfo { s_type: ST_COMMAND_BUFFER_BEGIN_INFO, p_next: null(), flags: 1, p_inheritance_info: null() };
+        check("vkBeginCommandBuffer", unsafe { (self.f.begin_command_buffer)(self.cmd, &bi) })
+    }
+
+    fn submit_wait(&self) -> Result<(), String> {
+        check("vkEndCommandBuffer", unsafe { (self.f.end_command_buffer)(self.cmd) })?;
+        check("vkResetFences", unsafe { (self.f.reset_fences)(self.device, 1, &self.fence) })?;
+        let si = SubmitInfo {
+            s_type: ST_SUBMIT_INFO,
+            p_next: null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: null(),
+            p_wait_dst_stage_mask: null(),
+            command_buffer_count: 1,
+            p_command_buffers: &self.cmd,
+            signal_semaphore_count: 0,
+            p_signal_semaphores: null(),
+        };
+        check("vkQueueSubmit", unsafe { (self.f.queue_submit)(self.queue, 1, &si, self.fence) })?;
+        check("vkWaitForFences", unsafe { (self.f.wait_for_fences)(self.device, 1, &self.fence, 1, u64::MAX) })
+    }
+
+    fn barrier(&self, src_stage: u32, src: u32, dst_stage: u32, dst: u32) {
+        let mb = MemoryBarrier { s_type: ST_MEMORY_BARRIER, p_next: null(), src_access_mask: src, dst_access_mask: dst };
+        unsafe { (self.f.cmd_pipeline_barrier)(self.cmd, src_stage, dst_stage, 0, 1, &mb, 0, null(), 0, null()) };
+    }
+
+    /// Copy `data` into `dst` (through the staging buffer); returns after the copy completed.
+    pub fn upload(&mut self, dst: &GpuBuffer, data: &[u8]) -> Result<(), String> {
+        let n = data.len() as u64;
+        if n > dst.size {
+            return Err(format!("upload of {n} bytes into a {}-byte buffer", dst.size));
+        }
+        let padded = n.div_ceil(4) * 4;
+        self.ensure_staging(padded.max(4))?;
+        let st = self.staging.as_ref().unwrap();
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), st.ptr, data.len());
+            core::ptr::write_bytes(st.ptr.add(data.len()), 0, (padded - n) as usize);
+        }
+        let (sbuf, dbuf) = (st.buf, dst.buf);
+        self.begin()?;
+        let region = BufferCopy { src_offset: 0, dst_offset: 0, size: padded.max(4) };
+        unsafe { (self.f.cmd_copy_buffer)(self.cmd, sbuf, dbuf, 1, &region) };
+        self.barrier(PIPE_TRANSFER, ACC_TRANSFER_WRITE, PIPE_COMPUTE, ACC_SHADER_READ);
+        self.submit_wait()
+    }
+
+    /// Copy the first `out.len()` bytes of `src` back to the host.
+    pub fn download(&mut self, src: &GpuBuffer, out: &mut [u8]) -> Result<(), String> {
+        let n = out.len() as u64;
+        if n > src.size {
+            return Err(format!("download of {n} bytes from a {}-byte buffer", src.size));
+        }
+        let padded = n.div_ceil(4) * 4;
+        self.ensure_staging(padded.max(4))?;
+        let sbuf = self.staging.as_ref().unwrap().buf;
+        self.begin()?;
+        self.barrier(PIPE_COMPUTE, ACC_SHADER_WRITE, PIPE_TRANSFER, ACC_TRANSFER_READ);
+        let region = BufferCopy { src_offset: 0, dst_offset: 0, size: padded.max(4) };
+        unsafe { (self.f.cmd_copy_buffer)(self.cmd, src.buf, sbuf, 1, &region) };
+        self.barrier(PIPE_TRANSFER, ACC_TRANSFER_WRITE, PIPE_HOST, ACC_HOST_READ);
+        self.submit_wait()?;
+        let st = self.staging.as_ref().unwrap();
+        unsafe {
+            core::ptr::copy_nonoverlapping(st.ptr, out.as_mut_ptr(), out.len());
+            core::ptr::write_bytes(st.ptr, 0, padded as usize);
+        }
+        Ok(())
+    }
+
+    /// Bind `bufs[b]` to binding `b` of the pipeline's descriptor set.
+    pub fn bind(&self, bufs: &[&GpuBuffer]) -> Result<(), String> {
+        if bufs.len() != self.n_bindings as usize {
+            return Err(format!("{} buffers for {} bindings", bufs.len(), self.n_bindings));
+        }
+        let infos: Vec<DescriptorBufferInfo> =
+            bufs.iter().map(|b| DescriptorBufferInfo { buffer: b.buf, offset: 0, range: u64::MAX }).collect();
+        let writes: Vec<WriteDescriptorSet> = infos
+            .iter()
+            .enumerate()
+            .map(|(b, info)| WriteDescriptorSet {
+                s_type: ST_WRITE_DESCRIPTOR_SET,
+                p_next: null(),
+                dst_set: self.dset,
+                dst_binding: b as u32,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: DESC_STORAGE_BUFFER,
+                p_image_info: null(),
+                p_buffer_info: info,
+                p_texel_buffer_view: null(),
+            })
+            .collect();
+        unsafe { (self.f.update_descriptor_sets)(self.device, writes.len() as u32, writes.as_ptr(), 0, null()) };
+        Ok(())
+    }
+
+    /// Dispatch a `gx x gy` grid with push constants `push`; returns the host wall time of submit + fence wait.
+    pub fn dispatch(&self, push: &[u8], gx: u32, gy: u32) -> Result<f64, String> {
+        if push.len() != self.push_size as usize {
+            return Err(format!("push block of {} bytes, pipeline expects {}", push.len(), self.push_size));
+        }
+        self.begin()?;
+        unsafe {
+            (self.f.cmd_bind_pipeline)(self.cmd, BIND_POINT_COMPUTE, self.pipeline);
+            (self.f.cmd_bind_descriptor_sets)(self.cmd, BIND_POINT_COMPUTE, self.playout, 0, 1, &self.dset, 0, null());
+            (self.f.cmd_push_constants)(self.cmd, self.playout, STAGE_COMPUTE, 0, self.push_size, push.as_ptr() as *const c_void);
+            (self.f.cmd_dispatch)(self.cmd, gx, gy, 1);
+        }
+        self.barrier(PIPE_COMPUTE, ACC_SHADER_WRITE, PIPE_COMPUTE | PIPE_TRANSFER, ACC_SHADER_READ | ACC_TRANSFER_READ);
+        let t0 = std::time::Instant::now();
+        self.submit_wait()?;
+        Ok(t0.elapsed().as_secs_f64() * 1e3)
+    }
+}
+
+impl Drop for VkCompute {
+    fn drop(&mut self) {
+        let d = self.device;
+        unsafe {
+            let idle = (self.f.device_wait_idle)(d) == VK_SUCCESS;
+            if idle {
+                if let Some(s) = self.staging.take() {
+                    core::ptr::write_bytes(s.ptr, 0, s.size as usize);
+                    (self.f.unmap_memory)(d, s.mem);
+                    (self.f.destroy_buffer)(d, s.buf, null());
+                    (self.f.free_memory)(d, s.mem, null());
+                }
+                if self.fence != 0 {
+                    (self.f.destroy_fence)(d, self.fence, null());
+                }
+                if self.cpool != 0 {
+                    (self.f.destroy_command_pool)(d, self.cpool, null());
+                }
+                if self.dpool != 0 {
+                    (self.f.destroy_descriptor_pool)(d, self.dpool, null());
+                }
+                if self.pipeline != 0 {
+                    (self.f.destroy_pipeline)(d, self.pipeline, null());
+                }
+                if self.playout != 0 {
+                    (self.f.destroy_pipeline_layout)(d, self.playout, null());
+                }
+                if self.dsl != 0 {
+                    (self.f.destroy_descriptor_set_layout)(d, self.dsl, null());
+                }
+                if self.shader != 0 {
+                    (self.f.destroy_shader_module)(d, self.shader, null());
+                }
+                (self.f.destroy_device)(d, null());
+                (self.destroy_instance)(self.instance, null());
+                dlclose(self.lib);
+            }
+            // If the device did not go idle its memory may still be in use; leave it to process exit.
+        }
+    }
+}
