@@ -6,7 +6,10 @@
 //! ([`Call`]), each call's message a sequence of public bytes, copies of an earlier call's
 //! truncated 16-byte digest, and free witness bytes ([`Seg`]); optionally the call's digest must
 //! equal a public value. [`prove`] and [`verify`] then show that the committed table satisfies
-//! every resulting linear equation over `GF(2)`:
+//! every resulting linear equation over `GF(2)`. The relation is the Lean-proved
+//! `wots_merkle_wiring` descriptor loaded by [`wots_merkle_descriptor`]; both sides absorb its pin
+//! before the call-graph statement. This module is its layout-specialized backend, avoiding a
+//! second generic-PIOP commitment to the derived `block` and `prev` columns:
 //!
 //! * block 0 of a call: the input state is the padded message block with a zero capacity;
 //! * block `b >= 1`: the input state is the previous block's output state XOR the padded block
@@ -43,11 +46,13 @@
 //! evaluates `X_g~` in time linear in the number of permutations and `Y_g~` in `O(2^11)`.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::keccak::{RATE, permutations};
 use dsig_field::par;
+use dsig_piop::PiopDescriptor;
 
 /// Bytes of a truncated digest (`n`).
 pub const DIGEST_BYTES: usize = 16;
@@ -56,7 +61,20 @@ pub const ROW_VARS: usize = 11;
 const STATE_BYTES: usize = 200;
 const LANES: usize = 25;
 const WORDS_PER_STATE: usize = 32;
-const PROTOCOL: &[u8] = b"dsig-agg/wiring/v1";
+const PROTOCOL: &[u8] = b"dsig-agg/wiring/v2";
+const WOTS_MERKLE_CBOR: &[u8] = include_bytes!("../../dsig-piop/descriptors/wots_merkle_wiring.dsig.cbor");
+const WOTS_MERKLE_PIN: &str = "ca5a5e1ab4c7806fcba466fc33d40e7da8c22b24d9c44f437bcb06afd5803008";
+
+/// The pinned Lean relation implemented by the layout-specialized GF(2) sumcheck below.
+pub fn wots_merkle_descriptor() -> &'static PiopDescriptor {
+    static DESCRIPTOR: OnceLock<PiopDescriptor> = OnceLock::new();
+    DESCRIPTOR.get_or_init(|| {
+        let pin = core::array::from_fn(|i| {
+            u8::from_str_radix(&WOTS_MERKLE_PIN[2 * i..2 * i + 2], 16).expect("WOTS Merkle descriptor pin")
+        });
+        PiopDescriptor::from_canonical_dcbor(WOTS_MERKLE_CBOR, &pin).expect("pinned WOTS Merkle descriptor")
+    })
+}
 
 /// One segment of a call's message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -402,6 +420,8 @@ impl Tables {
 }
 
 fn bind_statement(t: &mut BinTranscript, calls: &[Call], instances: usize) -> Vec<BinExt> {
+    let descriptor = wots_merkle_descriptor();
+    t.absorb(b"wiring/lean-descriptor", descriptor.pin());
     let mut bytes = Vec::with_capacity(16 + 64 * calls.len());
     bytes.extend_from_slice(&(instances as u64).to_le_bytes());
     bytes.extend_from_slice(&(calls.len() as u64).to_le_bytes());

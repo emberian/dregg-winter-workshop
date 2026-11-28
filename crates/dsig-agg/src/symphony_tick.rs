@@ -865,8 +865,7 @@ mod tests {
     }
 
     /// #tooth: the unwired tick accepts `2^m` valid Keccak pairs that verify a different key's
-    /// signature, or the right signature's permutations in another order; the wired tick rejects
-    /// both.
+    /// signature or break one WOTS chain step; the wired tick rejects both.
     #[test]
     fn tooth_wired_tick_rejects_valid_pairs_with_wrong_wiring() {
         let (a, b) = (XmssKey::generate(&[1; 32], 1), XmssKey::generate(&[2; 32], 2));
@@ -887,12 +886,13 @@ mod tests {
             assert!(verify_wired_tick(&stmt, &wired).is_err());
         }
 
-        // The right verification with two chain steps swapped.
-        let mut swapped = trace_tick(&stmt, &[TickWitness::Xmss(core::slice::from_ref(&sig_a))]).unwrap();
-        swapped.swap(2, 40);
-        let unwired = prove_tick_traced(&stmt, &swapped).unwrap();
+        // Break exactly one WOTS chain step. Its input is still committed with its correct
+        // Keccak output, so the unwired check accepts; the descriptor-backed wiring rejects.
+        let mut broken = trace_tick(&stmt, &[TickWitness::Xmss(core::slice::from_ref(&sig_a))]).unwrap();
+        broken[2][0] ^= 1;
+        let unwired = prove_tick_traced(&stmt, &broken).unwrap();
         assert_eq!(verify_tick(&stmt, &unwired), Ok(()));
-        let wired = prove_wired_tick_traced(&stmt, &[honest_hint], &swapped).unwrap();
+        let wired = prove_wired_tick_traced(&stmt, &[honest_hint], &broken).unwrap();
         assert!(verify_wired_tick(&stmt, &wired).is_err());
 
         // And the untouched trace verifies.
