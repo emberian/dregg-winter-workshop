@@ -1,4 +1,4 @@
-use crate::{ensure, invalid};
+use crate::invalid;
 use std::{io, os::unix::net::UnixStream, path::Path};
 
 #[cfg(all(
@@ -7,6 +7,7 @@ use std::{io, os::unix::net::UnixStream, path::Path};
 ))]
 mod linux {
     use super::*;
+    use crate::ensure;
     use std::{
         fs::File,
         os::{

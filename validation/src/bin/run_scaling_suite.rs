@@ -46,6 +46,7 @@ impl Metrics {
         self.steps += steps;
         self.bits += bits;
     }
+    #[allow(clippy::too_many_arguments)]
     fn print(
         &self,
         kind: &str,
@@ -60,10 +61,27 @@ impl Metrics {
         let mut v = self.latency.clone();
         v.sort_unstable();
         let q = |n: usize| v[(v.len() * n).div_ceil(100) - 1] as f64 / 1e6;
-        println!("{{\"sweep\":\"{kind}\",\"method\":\"{name}\",\"d\":{d},\"heads\":{h},\"horizon\":{t},\"threads\":{threads},\"batch\":{b},\"rtt_us\":{rtt},\"samples\":{},\"p50_ms\":{:.6},\"p95_ms\":{:.6},\"p99_ms\":{:.6},\"steps_s\":{:.4},\"payload_gbps\":{:.8},\"socket_gbps\":{:.8},\"socket_bytes\":{},\"setup_socket_bytes\":{},\"wall_ns\":{},\"proof_bytes_per_sample\":{},\"peak_rss_kib\":{},\"elapsed_ns\":{:?},\"prover_ns\":{:?},\"verifier_ns\":{:?}}}",
-        v.len(),q(50),q(95),q(99),1e9*self.steps as f64/self.wall as f64,self.bits as f64/self.wall as f64,8.*self.bytes as f64/self.wall as f64,self.bytes,self.setup,self.wall,self.proof,self.rss,self.latency,self.prove,self.verify);
+        println!(
+            "{{\"sweep\":\"{kind}\",\"method\":\"{name}\",\"d\":{d},\"heads\":{h},\"horizon\":{t},\"threads\":{threads},\"batch\":{b},\"rtt_us\":{rtt},\"samples\":{},\"p50_ms\":{:.6},\"p95_ms\":{:.6},\"p99_ms\":{:.6},\"steps_s\":{:.4},\"payload_gbps\":{:.8},\"socket_gbps\":{:.8},\"socket_bytes\":{},\"setup_socket_bytes\":{},\"wall_ns\":{},\"proof_bytes_per_sample\":{},\"peak_rss_kib\":{},\"elapsed_ns\":{:?},\"prover_ns\":{:?},\"verifier_ns\":{:?}}}",
+            v.len(),
+            q(50),
+            q(95),
+            q(99),
+            1e9 * self.steps as f64 / self.wall as f64,
+            self.bits as f64 / self.wall as f64,
+            8. * self.bytes as f64 / self.wall as f64,
+            self.bytes,
+            self.setup,
+            self.wall,
+            self.proof,
+            self.rss,
+            self.latency,
+            self.prove,
+            self.verify
+        );
     }
 }
+
 fn matrix(name: &str, d: usize, h: usize, threads: usize, reps: usize) -> io::Result<()> {
     let bench = MatrixSet::new(name, d, h);
     bench.run(threads);
@@ -81,6 +99,7 @@ fn matrix(name: &str, d: usize, h: usize, threads: usize, reps: usize) -> io::Re
     m.print("matrix", name, d, h, 1, threads, 1, 0);
     Ok(())
 }
+
 fn epoch(name: &str, t: usize, reps: usize) -> io::Result<()> {
     let full = match name {
         "full" => true,
@@ -110,12 +129,16 @@ fn epoch(name: &str, t: usize, reps: usize) -> io::Result<()> {
             for tr in &traces {
                 let check = Instant::now();
                 let mut sample = |n| (0..n).map(|_| Ext::random(&mut r)).collect::<Vec<_>>();
-                let (vr, w, gamma) = (sample(d), sample(d), sample(t));
-                let (mut oracle, a) = adjoint_factors(&tr.k, &tr.u, &tr.q, &vr, &w, &gamma);
-                let mut claim = adjoint_claim(&tr.start, &tr.end, &tr.y, &vr, &w, &gamma, &a);
+                let (vr, w, gamma, mu) = (sample(d), sample(d), sample(t), sample(t));
+                let (mut oracle, a) =
+                    adjoint_factors(&tr.k, &tr.u, &tr.q, &vr, &w, &gamma, &mu);
+                let mut claim = adjoint_claim(
+                    &tr.start, &tr.end, &tr.p, &tr.y, &vr, &w, &gamma, &mu, &a,
+                );
                 verifier += check.elapsed();
                 let tic = Instant::now();
-                let (mut table, _) = adjoint_factors(&tr.k, &tr.u, &tr.q, &vr, &w, &gamma);
+                let (mut table, _) =
+                    adjoint_factors(&tr.k, &tr.u, &tr.q, &vr, &w, &gamma, &mu);
                 prover += tic.elapsed();
                 while table.remaining() > 1 {
                     let tic = Instant::now();
@@ -130,8 +153,9 @@ fn epoch(name: &str, t: usize, reps: usize) -> io::Result<()> {
                     m.proof += msg.len();
                     let check = Instant::now();
                     let elems = decode(&msg)?;
-                    let poly =
-                        std::array::from_fn(|j| Ext(elems[5 * j..5 * j + 5].try_into().unwrap()));
+                    let poly = std::array::from_fn(|j| {
+                        Ext(elems[5 * j..5 * j + 5].try_into().unwrap())
+                    });
                     let chal = Ext::random(&mut r);
                     claim = check_round(claim, poly, chal)?;
                     oracle.fold(chal);
@@ -153,8 +177,11 @@ fn epoch(name: &str, t: usize, reps: usize) -> io::Result<()> {
     m.print("epoch", name, d, h, t, 1, 1, 0);
     Ok(())
 }
+
 fn network(threads: usize, rtt: usize, b: usize, reps: usize) -> io::Result<()> {
     let (h, d) = (16, 128);
+    let nsec = nsec_for(d);
+    let ct_q_head = d + nsec;
     let mut c = Cluster::new()?;
     let mut rng = Entropy::open()?;
     let mut sets: [Vec<u64>; 3] = std::array::from_fn(|i| {
@@ -168,19 +195,20 @@ fn network(threads: usize, rtt: usize, b: usize, reps: usize) -> io::Result<()> 
     });
     let mut queries = vec![];
     let mut expected = vec![];
-    let mut secrets = vec![];
+    let mut s_conjs = vec![];
     let mut matrices = vec![];
     for head in 0..h {
-        let secret = (0..d)
-            .map(|_| Q::small((rng.word() % 3) as i64 - 1))
-            .collect::<Vec<_>>();
+        let (s_slots, s_conj) = sample_subring_secret(d, &mut rng);
         let w = (0..d * d)
             .map(|i| ((i * 71 + i / d + head) % 17) as i64 - 8)
             .collect::<Vec<_>>();
-        for (out, parts) in sets.iter_mut().zip(enrollment(d, &w, &secret, &mut rng)) {
-            out.extend_from_slice(&parts[2 * d..]);
+        for (out, parts) in sets
+            .iter_mut()
+            .zip(enrollment(d, &w, &s_slots, &mut rng))
+        {
+            out.extend_from_slice(&parts[2 * nsec..]);
         }
-        secrets.push(secret);
+        s_conjs.push(s_conj);
         matrices.push(w);
     }
     for user in 0..b {
@@ -188,7 +216,7 @@ fn network(threads: usize, rtt: usize, b: usize, reps: usize) -> io::Result<()> 
             let query = (0..d)
                 .map(|i| ((user + i * 11 + i / 9 + head) % 13) as i64 - 6)
                 .collect::<Vec<_>>();
-            let (bb, aa) = connector(&secrets[head], &query, &mut rng);
+            let (bb, aa) = connector(&s_conjs[head], d, &query, &mut rng);
             queries.extend(bb.iter().chain(&aa).flat_map(|v| v.words()));
             expected.extend(matrices[head].chunks_exact(d).map(|w| {
                 w.iter()
@@ -209,6 +237,7 @@ fn network(threads: usize, rtt: usize, b: usize, reps: usize) -> io::Result<()> 
     let attempts = reps.div_ceil(b);
     let mut sessions = Vec::new();
     let mut prep_bytes = c.bytes;
+    let query_words = 2 * h * ct_q_head;
     for user in 0..b {
         let mut sockets = vec![];
         let pads = correlations(&mut rng, (1 + attempts) * h * d);
@@ -220,7 +249,7 @@ fn network(threads: usize, rtt: usize, b: usize, reps: usize) -> io::Result<()> 
             sockets.push(sock);
         }
         let mut query = vec![0];
-        query.extend_from_slice(&queries[user * 4 * h * d..(user + 1) * 4 * h * d]);
+        query.extend_from_slice(&queries[user * query_words..(user + 1) * query_words]);
         sessions.push((sockets, query, &expected[user * h * d..(user + 1) * h * d]));
     }
     let barrier = Barrier::new(b);
@@ -309,6 +338,296 @@ fn network(threads: usize, rtt: usize, b: usize, reps: usize) -> io::Result<()> 
     m.print("network", "tm", d, h, 1, threads, b, rtt);
     Ok(())
 }
+
+/// Full 3-OS-process `Dark-GDN` continual step benchmark (`q = 2^27 * p61`, `C_{127}^{(7)}` `N_sec = 4,608`):
+/// executes BOTH encrypted `⊛` contractions (`p_t = S_{t-1} k_t` and `y_t = S_t q_t`), worker-private
+/// `[u_t]_{p61} = [v_t]_{p61} - [p_t]_{p61}`, 2-round Riesel-slice lift `[u_t]_{p61} -> [u_t]_q`, and
+/// zero-leakage Beaver dual-share rank-1 update in either `pubk` (`public-k / shared-u`) or
+/// `shk` (`dual-shared (k_sh, u_sh)`) mode, plus amortized `T`-step epoch Adjoint + Sumcheck verification!
+fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps: usize) -> io::Result<()> {
+    let mode = match mode_name {
+        "pubk" => 0u64,
+        "shk" => 1u64,
+        _ => return Err(invalid("gdn mode must be pubk or shk")),
+    };
+    let nsec = nsec_for(d);
+    let total_steps = 1 + reps; // 1 untimed warmup + `reps` timed continual steps
+    let mut c = Cluster::new()?;
+    let mut rng = Entropy::open()?;
+
+    let mut setup_msgs: [Vec<u64>; 3] = std::array::from_fn(|i| {
+        vec![
+            GDN_BENCH,
+            d as u64,
+            h as u64,
+            (threads / 3 + usize::from(i < threads % 3)).max(1) as u64,
+            mode,
+            total_steps as u64,
+        ]
+    });
+
+    let mut s_conjs = Vec::with_capacity(h);
+    let mut clear_states = Vec::with_capacity(h);
+    for head in 0..h {
+        let (s_slots, s_conj) = sample_subring_secret(d, &mut rng);
+        let w: Vec<i64> = (0..d * d)
+            .map(|i| ((i * 37 + head) % 9) as i64 - 4)
+            .collect();
+        for (out, parts) in setup_msgs
+            .iter_mut()
+            .zip(enrollment(d, &w, &s_slots, &mut rng))
+        {
+            out.extend_from_slice(&parts);
+        }
+        s_conjs.push(s_conj);
+        clear_states.push(w);
+    }
+
+    let cp = correlations(&mut rng, total_steps * h * d);
+    let cy = correlations(&mut rng, total_steps * h * d);
+    let lc = lift_correlations(&mut rng, total_steps * h * d);
+    for i in 0..3 {
+        setup_msgs[i].extend_from_slice(&cp[i]);
+        setup_msgs[i].extend_from_slice(&cy[i]);
+        setup_msgs[i].extend_from_slice(&lc[i]);
+    }
+    for _ in 0..h {
+        let bv = if mode == 0 {
+            beaver_pubk_correlations(d, nsec, &mut rng)
+        } else {
+            beaver_shk_correlations(d, &mut rng)
+        };
+        for i in 0..3 {
+            setup_msgs[i].extend_from_slice(&bv[i]);
+        }
+    }
+
+    let replies = c.send_each(&setup_msgs)?;
+    ensure(replies.iter().all(|v| v == &[OK]), "GDN_BENCH setup failed")?;
+    drop(setup_msgs);
+    let setup_bytes = c.bytes;
+
+    // Pre-encrypt queries and secret-share v_t (and k_t in shk mode) outside the custodian step timer
+    let mut step_r1_msgs = Vec::with_capacity(total_steps);
+    let mut step_ctq_words = Vec::with_capacity(total_steps);
+    let mut step_want_p = Vec::with_capacity(total_steps);
+    let mut step_want_y = Vec::with_capacity(total_steps);
+
+    for step in 0..total_steps {
+        let sgn = if step.is_multiple_of(2) { 1i64 } else { -1i64 };
+        let mut ct_k_all = Vec::with_capacity(2 * h * (d + nsec));
+        let mut ct_q_all = Vec::with_capacity(2 * h * (d + nsec));
+        let mut v_sh_step: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::with_capacity(h * d));
+        let mut k_pub_step = Vec::with_capacity(h * d);
+        let mut k_sh_step: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::with_capacity(2 * h * d));
+        let mut want_p = Vec::with_capacity(h * d);
+        let mut want_y = Vec::with_capacity(h * d);
+
+        for head in 0..h {
+            let k_vec: Vec<i64> = (0..d)
+                .map(|j| sgn * (((step + j * 5 + head) % 5) as i64 - 2))
+                .collect();
+            let q_vec: Vec<i64> = (0..d)
+                .map(|j| ((step + j * 7 + head) % 7) as i64 - 3)
+                .collect();
+            let u_vec: Vec<i64> = (0..d)
+                .map(|i| ((step + i * 3 + head) % 5) as i64 - 2)
+                .collect();
+
+            let (bk, ak) = connector(&s_conjs[head], d, &k_vec, &mut rng);
+            let (bq, aq) = connector(&s_conjs[head], d, &q_vec, &mut rng);
+            ct_k_all.extend(bk.iter().chain(&ak).flat_map(|v| v.words()));
+            ct_q_all.extend(bq.iter().chain(&aq).flat_map(|v| v.words()));
+
+            let st = &mut clear_states[head];
+            for i in 0..d {
+                let mut pre = 0i64;
+                for j in 0..d {
+                    pre += st[i * d + j] * k_vec[j];
+                }
+                let p_f = pre.rem_euclid(P as i64) as u64;
+                let u_f = u_vec[i].rem_euclid(P as i64) as u64;
+                let v_f = add(p_f, u_f);
+                want_p.push(p_f);
+                let sh_v = rng.shares(v_f);
+                for c_idx in 0..3 {
+                    v_sh_step[c_idx].push(sh_v[c_idx]);
+                }
+
+                let mut post = 0i64;
+                for j in 0..d {
+                    st[i * d + j] += u_vec[i] * k_vec[j];
+                    post += st[i * d + j] * q_vec[j];
+                }
+                want_y.push(post.rem_euclid(P as i64) as u64);
+            }
+
+            if mode == 0 {
+                for &kv in &k_vec {
+                    k_pub_step.push(kv.rem_euclid(P as i64) as u64);
+                }
+            } else {
+                let kq: Vec<Q> = k_vec.iter().map(|&kv| Q::small(kv)).collect();
+                let ksh = share_q_vec(&kq, &mut rng);
+                for c_idx in 0..3 {
+                    k_sh_step[c_idx].extend(ksh[c_idx].iter().flat_map(|q| q.words()));
+                }
+            }
+        }
+
+        let r1_msgs: [Vec<u64>; 3] = std::array::from_fn(|i| {
+            let mut m = Vec::with_capacity(
+                ct_k_all.len() + h * d + if mode == 0 { h * d } else { 2 * h * d },
+            );
+            m.extend_from_slice(&ct_k_all);
+            m.extend_from_slice(&v_sh_step[i]);
+            if mode == 0 {
+                m.extend_from_slice(&k_pub_step);
+            } else {
+                m.extend_from_slice(&k_sh_step[i]);
+            }
+            m
+        });
+        step_r1_msgs.push(r1_msgs);
+        step_ctq_words.push(ct_q_all);
+        step_want_p.push(want_p);
+        step_want_y.push(want_y);
+    }
+
+    // Measure amortized T-step Epoch Reverse-Time Adjoint + Sumcheck Prover/Verifier
+    let epoch_traces: Vec<Trace> = (0..h).map(|i| Trace::fixture(d, t_epoch, i)).collect();
+    let mut epoch_prove_ns = 0u64;
+    let mut epoch_verify_ns = 0u64;
+    let mut epoch_proof_bytes = 0usize;
+    for tr in &epoch_traces {
+        let t_v0 = Instant::now();
+        let mut samp = |n| (0..n).map(|_| Ext::random(&mut rng)).collect::<Vec<_>>();
+        let (vr, w, gamma, mu) = (samp(d), samp(d), samp(t_epoch), samp(t_epoch));
+        let (mut oracle, a0) = adjoint_factors(&tr.k, &tr.u, &tr.q, &vr, &w, &gamma, &mu);
+        let mut claim = adjoint_claim(
+            &tr.start, &tr.end, &tr.p, &tr.y, &vr, &w, &gamma, &mu, &a0,
+        );
+        epoch_verify_ns += t_v0.elapsed().as_nanos() as u64;
+
+        let t_p0 = Instant::now();
+        let (mut table, _) = adjoint_factors(&tr.k, &tr.u, &tr.q, &vr, &w, &gamma, &mu);
+        epoch_prove_ns += t_p0.elapsed().as_nanos() as u64;
+        while table.remaining() > 1 {
+            let t_p1 = Instant::now();
+            let poly = table.polynomial();
+            epoch_prove_ns += t_p1.elapsed().as_nanos() as u64;
+            epoch_proof_bytes += 120;
+
+            let t_v1 = Instant::now();
+            let chal = Ext::random(&mut rng);
+            claim = check_round(claim, poly, chal)?;
+            oracle.fold(chal);
+            epoch_verify_ns += t_v1.elapsed().as_nanos() as u64;
+
+            let t_p2 = Instant::now();
+            table.fold(chal);
+            epoch_prove_ns += t_p2.elapsed().as_nanos() as u64;
+        }
+        let t_v2 = Instant::now();
+        ensure(claim == oracle.terminal(), "gdn epoch adjoint rejected")?;
+        epoch_verify_ns += t_v2.elapsed().as_nanos() as u64;
+    }
+    let amort_prove_ns = epoch_prove_ns / (t_epoch as u64);
+    let amort_verify_ns = epoch_verify_ns / (t_epoch as u64);
+
+    let mut m = Metrics::new();
+    m.setup = setup_bytes;
+    m.proof = epoch_proof_bytes / t_epoch.max(1);
+
+    let mut online_start_bytes = c.bytes;
+    for step in 0..total_steps {
+        if step == 1 {
+            online_start_bytes = c.bytes;
+        }
+        let tic = Instant::now();
+
+        // Round 1 -> Round 2 (z_p + optional ds, dk)
+        let hd = h * d;
+        let r_p = c.send_each(&step_r1_msgs[step])?;
+        let mut r2_msg = Vec::with_capacity(
+            hd + if mode == 0 { 0 } else { 2 * h * (nsec + d) },
+        );
+        for ((&a, &b), &cc) in r_p[0][..hd].iter().zip(&r_p[1][..hd]).zip(&r_p[2][..hd]) {
+            r2_msg.push((a + b + cc) & LOW);
+        }
+        if mode == 1 {
+            let q0 = read_q(&r_p[0][hd..])?;
+            let q1 = read_q(&r_p[1][hd..])?;
+            let q2 = read_q(&r_p[2][hd..])?;
+            for idx in 0..q0.len() {
+                r2_msg.extend(q0[idx].plus(q1[idx]).plus(q2[idx]).words());
+            }
+        }
+        let r_l1 = c.all(&r2_msg)?;
+
+        // Round 3 (z_l)
+        let mut z_l = Vec::with_capacity(hd);
+        for ((&a, &b), &cc) in r_l1[0][..hd].iter().zip(&r_l1[1][..hd]).zip(&r_l1[2][..hd]) {
+            z_l.push((a + b + cc) & 0xffff);
+        }
+        let r_l2 = c.all(&z_l)?;
+
+        // Round 4 (k_plus_rk)
+        let mut kpr = Vec::with_capacity(hd);
+        for ((&a, &b), &cc) in r_l2[0][..hd].iter().zip(&r_l2[1][..hd]).zip(&r_l2[2][..hd]) {
+            let msum = a.wrapping_add(b).wrapping_add(cc) & MASK43;
+            ensure(msum & 0xffff == 0, "GDN Riesel lift remainder nonzero")?;
+            kpr.push((msum >> 16) & LOW);
+        }
+        let r_upd = c.all(&kpr)?;
+
+        // Round 5 (du, dsk + ct_q)
+        let dd0 = read_q(&r_upd[0])?;
+        let dd1 = read_q(&r_upd[1])?;
+        let dd2 = read_q(&r_upd[2])?;
+        let mut r5_msg = Vec::with_capacity(2 * dd0.len() + step_ctq_words[step].len());
+        for idx in 0..dd0.len() {
+            r5_msg.extend(dd0[idx].plus(dd1[idx]).plus(dd2[idx]).words());
+        }
+        r5_msg.extend_from_slice(&step_ctq_words[step]);
+        let r_y = c.all(&r5_msg)?;
+
+        // Round 6 (z_y -> [p_sh || y_sh])
+        let mut z_y = Vec::with_capacity(hd);
+        for ((&a, &b), &cc) in r_y[0][..hd].iter().zip(&r_y[1][..hd]).zip(&r_y[2][..hd]) {
+            z_y.push((a + b + cc) & LOW);
+        }
+        let r_fin = c.all(&z_y)?;
+
+        let step_dur = tic.elapsed();
+
+        for j in 0..hd {
+            let got_p = add(add(r_fin[0][j], r_fin[1][j]), r_fin[2][j]);
+            let got_y = add(add(r_fin[0][hd + j], r_fin[1][hd + j]), r_fin[2][hd + j]);
+            ensure(
+                got_p == step_want_p[step][j] && got_y == step_want_y[step][j],
+                "GDN 3-OS-process readout mismatch",
+            )?;
+        }
+
+        if step >= 1 {
+            let total_dur =
+                step_dur + Duration::from_nanos(amort_prove_ns + amort_verify_ns);
+            m.prove.push(amort_prove_ns);
+            m.verify.push(amort_verify_ns);
+            m.sample(total_dur, 1, 16 * 2 * h * d);
+        }
+    }
+
+    m.bytes = c.bytes - online_start_bytes;
+    ensure(c.replies()?.iter().all(|v| v == &[OK]), "GDN_BENCH done")?;
+    c.sample_rss()?;
+    m.rss = c.peak;
+    c.close()?;
+    m.print("gdn", mode_name, d, h, t_epoch, threads, 1, 0);
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let n = |i: usize| -> io::Result<usize> {
@@ -317,11 +636,14 @@ fn main() -> io::Result<()> {
             .parse()
             .map_err(io::Error::other)
     };
-    match args.first().map(String::as_str){
-        Some("validate") if args.len()==1=>cluster::validate(),
-        Some("matrix") if args.len()==6=>matrix(&args[1],n(2)?,n(3)?,n(4)?,n(5)?),
-        Some("epoch") if args.len()==4=>epoch(&args[1],n(2)?,n(3)?),
-        Some("network") if args.len()==5=>network(n(1)?,n(2)?,n(3)?,n(4)?),
-        _=>Err(invalid("usage: run_scaling_suite validate | matrix METHOD D H THREADS SAMPLES | epoch METHOD T SAMPLES | network THREADS RTT_US BATCH SAMPLES"))
+    match args.first().map(String::as_str) {
+        Some("validate") if args.len() == 1 => cluster::validate(),
+        Some("matrix") if args.len() == 6 => matrix(&args[1], n(2)?, n(3)?, n(4)?, n(5)?),
+        Some("epoch") if args.len() == 4 => epoch(&args[1], n(2)?, n(3)?),
+        Some("network") if args.len() == 5 => network(n(1)?, n(2)?, n(3)?, n(4)?),
+        Some("gdn") if args.len() == 7 => gdn(&args[1], n(2)?, n(3)?, n(4)?, n(5)?, n(6)?),
+        _ => Err(invalid(
+            "usage: run_scaling_suite validate | matrix METHOD D H THREADS SAMPLES | epoch METHOD T SAMPLES | network THREADS RTT_US BATCH SAMPLES | gdn MODE D H T THREADS SAMPLES",
+        )),
     }
 }

@@ -31,6 +31,9 @@ def cases():
         for rtt in (0, 250, 5000, 30000):
             for batch in (1, 32):
                 yield ["network", cores, rtt, batch, SAMPLES]
+    for mode in ("pubk", "shk"):
+        for cores in (3, 16, 22):
+            yield ["gdn", mode, 128, 16, 64, cores, 31]
 
 
 def usage():
@@ -66,7 +69,14 @@ def aggregate_rss():
 
 
 def capture(case):
-    cores = case[1] if case[0] == "network" else (16 if case[0] == "matrix" else 1)
+    if case[0] == "network":
+        cores = case[1]
+    elif case[0] == "gdn":
+        cores = case[5]
+    elif case[0] == "matrix":
+        cores = 16
+    else:
+        cores = 1
     cmd = ["taskset", "-c", f"0-{cores-1}", str(BINARY), *map(str, case)]
     first = before = usage()
     peak_other = peak_rss = 0

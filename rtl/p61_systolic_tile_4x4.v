@@ -4,8 +4,11 @@
 // Architectural invariants enforced by construction:
 //   - Zero global data broadcast buses: every PE connects strictly to its North/South
 //     and West/East neighbor (data net fanout == 1 everywhere inside the array).
-//   - Perimeter I/O scales linearly with side M = 4 (Rent p = 0.50 on tile boundary),
+//   - Perimeter I/O scales linearly with side M = 4 (tile-boundary I/O exponent = 0.50),
 //     while compute scales quadratically as M^2 = 16 PEs (16 * 12 = 192 DSP48E2s on xcup).
+//   - Scheduling contract: each PE has a 3-stage internal MAC pipeline (`DSP -> wire_reducer -> 68b acc`),
+//     so in West->East systolic chaining mode (`chain_mode = 1`), North column `c` inputs must be
+//     delayed by `3 * c` clock cycles relative to column `0`.
 
 `default_nettype none
 

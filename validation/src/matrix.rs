@@ -1,8 +1,10 @@
 // Every timed crossing returns the dense W x vector, including all d coordinates.
+use crate::custody::{C127_DEG, C127_OMEGA_P61, C127_W0_P61};
 use crate::*;
 use std::sync::Arc;
 const SCALE: u64 = 1 << 27;
 const PT: u64 = 65537;
+
 fn modpow(mut a: u64, mut e: u64, p: u64) -> u64 {
     let mut r = 1;
     while e != 0 {
@@ -14,6 +16,7 @@ fn modpow(mut a: u64, mut e: u64, p: u64) -> u64 {
     }
     r
 }
+
 struct Ntt {
     n: usize,
     twist: Vec<u64>,
@@ -95,6 +98,7 @@ impl Ntt {
         }
     }
 }
+
 fn clear(d: usize, h: usize) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
     let mut st = 41 + h as u64;
     let mut values = |n| {
@@ -113,6 +117,7 @@ fn clear(d: usize, h: usize) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
         .collect();
     (w, x, y)
 }
+
 fn noise(r: &mut Entropy) -> u64 {
     sub(r.word() & 1, r.word() & 1)
 }
@@ -135,68 +140,156 @@ fn shares(r: &mut Entropy, a: &[u64]) -> [Vec<u64>; 3] {
     }
     s
 }
+
+fn period_to_slots_p61(per: &[u64; C127_DEG]) -> [u64; C127_DEG] {
+    let mut slots = [0u64; C127_DEG];
+    for (l, slot) in slots.iter_mut().enumerate() {
+        let mut acc = 0u128;
+        for (w, &pw) in per.iter().enumerate() {
+            acc += (C127_OMEGA_P61[(l + w) % C127_DEG] as u128) * (pw as u128);
+        }
+        *slot = reduce_p61_u128(acc);
+    }
+    slots
+}
+
+/// Odd-conductor `C_{127}^{(7)}` (`deg_W = 18`, `n_Y = max(d, 256)`, `gcd(2*n_Y, 127) = 1`,
+/// `N_sec = 18 * n_Y >= 4,608`) dual-share `TM-HSS` head with strict per-custodian contraction.
 struct TraceHead {
     left: [Vec<u64>; 3],
     right: [Vec<u64>; 3],
-    b: Vec<u64>,
-    a: Vec<u64>,
+    b_l0: Vec<u64>,
+    a_weighted: Vec<u64>,
     d: usize,
+    nsec: usize,
 }
 impl TraceHead {
     fn new(d: usize, w: &[u64], x: &[u64], r: &mut Entropy) -> Self {
-        let q = Ntt::new(d, P);
-        let mut s = (0..d).map(|_| small_secret(r)).collect::<Vec<_>>();
-        q.transform(&mut s, false);
-        let mut sw = w.to_vec();
-        for row in sw.chunks_exact_mut(d) {
-            q.transform(row, false);
-            for (a, b) in row.iter_mut().zip(&s) {
-                *a = mul(*a, *b);
+        let ny = d.max(256).next_power_of_two();
+        let nsec = C127_DEG * ny;
+        let q_ntt = Ntt::new(ny, P);
+
+        // Sample ternary secret in O_M[Y]/(Y^{ny} + 1), map to 18 W-slots, and compute s_conj
+        let mut s_slots = vec![vec![0u64; ny]; C127_DEG];
+        let mut s_conj_ntt = vec![vec![0u64; ny]; C127_DEG];
+        for y in 0..ny {
+            let per: [u64; C127_DEG] = std::array::from_fn(|_| small_secret(r));
+            let sl = period_to_slots_p61(&per);
+            for (slot_row, &sl_l) in s_slots.iter_mut().zip(&sl) {
+                slot_row[y] = sl_l;
             }
-            q.transform(row, true);
         }
-        let a = (0..d).map(|_| r.field()).collect::<Vec<_>>();
-        let mut sa = a.clone();
-        q.transform(&mut sa, false);
-        for (v, t) in sa.iter_mut().zip(s.iter().rev()) {
-            *v = mul(*v, *t);
+        for l in 0..C127_DEG {
+            s_conj_ntt[l][0] = s_slots[l][0];
+            for y in 1..ny {
+                s_conj_ntt[l][y] = sub(0, s_slots[l][ny - y]);
+            }
+            q_ntt.transform(&mut s_slots[l], false);
+            q_ntt.transform(&mut s_conj_ntt[l], false);
         }
-        q.transform(&mut sa, true);
-        let b = sa
-            .iter()
-            .zip(x)
-            .map(|(&v, &x)| sub(add(SCALE * x, noise(r)), v))
-            .collect();
+
+        // Compute right = s(Y, eta) * W_row for each of the d rows across all 18 W-slots
+        let mut sw = Vec::with_capacity(d * nsec);
+        let mut row_ntt = vec![0u64; ny];
+        let mut prod = vec![0u64; ny];
+        for row in w.chunks_exact(d) {
+            row_ntt.fill(0);
+            row_ntt[..d].copy_from_slice(row);
+            q_ntt.transform(&mut row_ntt, false);
+            for s_slot_l in &s_slots {
+                for y in 0..ny {
+                    prod[y] = mul(row_ntt[y], s_slot_l[y]);
+                }
+                q_ntt.transform(&mut prod, true);
+                sw.extend_from_slice(&prod);
+            }
+        }
+
+        // Encrypt query x in O_M[Y]/(Y^{ny} + 1) and project via L_0 weights
+        let mut a_slots = vec![vec![0u64; ny]; C127_DEG];
+        let mut e_slots = vec![vec![0u64; ny]; C127_DEG];
+        for y in 0..ny {
+            let a_per: [u64; C127_DEG] = std::array::from_fn(|_| r.field());
+            let e_per: [u64; C127_DEG] = std::array::from_fn(|_| noise(r));
+            let asl = period_to_slots_p61(&a_per);
+            let esl = period_to_slots_p61(&e_per);
+            for l in 0..C127_DEG {
+                a_slots[l][y] = asl[l];
+                e_slots[l][y] = esl[l];
+            }
+        }
+
+        let mut b_slots = vec![vec![0u64; d]; C127_DEG];
+        for l in 0..C127_DEG {
+            let mut a_ntt = a_slots[l].clone();
+            q_ntt.transform(&mut a_ntt, false);
+            for y in 0..ny {
+                a_ntt[y] = mul(a_ntt[y], s_conj_ntt[l][y]);
+            }
+            q_ntt.transform(&mut a_ntt, true);
+            for j in 0..d {
+                b_slots[l][j] = sub(add(SCALE * x[j], e_slots[l][j]), a_ntt[j]);
+            }
+        }
+
+        let mut b_l0 = vec![0u64; d];
+        for (j, dst) in b_l0.iter_mut().enumerate() {
+            let mut acc = 0u128;
+            for (l, b_sl) in b_slots.iter().enumerate() {
+                acc += (C127_W0_P61[l] as u128) * (b_sl[j] as u128);
+            }
+            *dst = reduce_p61_u128(acc);
+        }
+
+        let mut a_weighted = Vec::with_capacity(nsec);
+        for (l, a_sl) in a_slots.iter().enumerate() {
+            let w0 = C127_W0_P61[l];
+            for &ay in a_sl {
+                a_weighted.push(mul(w0, ay));
+            }
+        }
+
         Self {
             left: shares(r, w),
             right: shares(r, &sw),
-            b,
-            a,
+            b_l0,
+            a_weighted,
             d,
+            nsec,
         }
     }
-    fn run(&self) -> Vec<u64> {
-        let mut y = vec![0; self.d];
-        for c in 0..3 {
-            for (i, (u, su)) in self.left[c]
+
+    fn contract_custodian(&self, c: usize, out: &mut [u64]) {
+        for (dst, (u, su)) in out.iter_mut().zip(
+            self.left[c]
                 .chunks_exact(self.d)
-                .zip(self.right[c].chunks_exact(self.d))
-                .enumerate()
-            {
-                for j in 0..self.d {
-                    y[i] = add(y[i], add(mul(u[j], self.b[j]), mul(su[j], self.a[j])));
-                }
-            }
+                .zip(self.right[c].chunks_exact(self.nsec)),
+        ) {
+            *dst = add(dot_p61(u, &self.b_l0), dot_p61(su, &self.a_weighted));
         }
+    }
+
+    fn run(&self) -> Vec<u64> {
+        let mut c0 = vec![0u64; self.d];
+        let mut c1 = vec![0u64; self.d];
+        let mut c2 = vec![0u64; self.d];
+        self.contract_custodian(0, &mut c0);
+        self.contract_custodian(1, &mut c1);
+        self.contract_custodian(2, &mut c2);
+        let y: Vec<u64> = (0..self.d)
+            .map(|i| add(add(c0[i], c1[i]), c2[i]))
+            .collect();
         round(y)
     }
 }
+
 fn round(mut y: Vec<u64>) -> Vec<u64> {
     for v in &mut y {
         *v = add(*v, SCALE / 2) / SCALE;
     }
     y
 }
+
 struct M1 {
     ntt: Arc<Ntt>,
     left: [Vec<u64>; 3],
@@ -248,13 +341,14 @@ impl M1 {
                 .map(|j| add(mul(self.left[c][j], b[j]), mul(self.right[c][j], a[j])))
                 .collect::<Vec<_>>();
             self.ntt.transform(&mut prod, true);
-            for i in 0..self.d {
-                y[i] = add(y[i], prod[(i + 1) * self.d]);
+            for (i, yi) in y.iter_mut().enumerate() {
+                *yi = add(*yi, prod[(i + 1) * self.d]);
             }
         }
         round(y)
     }
 }
+
 const MODS: [u64; 8] = [256, 255, 253, 251, 247, 241, 239, 233];
 const Q28: u64 = 268435399;
 #[cfg(target_arch = "x86_64")]
@@ -262,7 +356,7 @@ const Q28: u64 = 268435399;
 unsafe fn dot8_avx(a: &[u8], b: &[u8]) -> u32 {
     use std::arch::x86_64::*;
     let mut acc = _mm256_setzero_si256();
-    for (a, b) in a.chunks_exact(16).zip(b.chunks_exact(16)) {
+    for (a, b) in a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
         let a = _mm256_cvtepu8_epi16(_mm_loadu_si128(a.as_ptr().cast()));
         let b = _mm256_cvtepu8_epi16(_mm_loadu_si128(b.as_ptr().cast()));
         acc = _mm256_add_epi32(acc, _mm256_madd_epi16(a, b));
@@ -278,6 +372,7 @@ fn dot8(a: &[u8], b: &[u8]) -> u32 {
     }
     a.iter().zip(b).map(|(&x, &y)| x as u32 * y as u32).sum()
 }
+
 struct Ozaki {
     a: [Vec<u8>; 8],
     bt: [Vec<u8>; 8],
@@ -306,7 +401,6 @@ impl Ozaki {
         let mut out = vec![0; d * cols];
         for i in 0..d {
             for j in 0..cols {
-                // 128*(q28-1)^2 fits the product of the eight moduli.
                 for off in (0..d).step_by(128) {
                     let len = 128.min(d - off);
                     let mut x = 0u64;
@@ -327,6 +421,7 @@ impl Ozaki {
         out
     }
 }
+
 type Cipher = [Vec<u64>; 2];
 struct Rotation {
     perm: Vec<usize>,
@@ -377,7 +472,6 @@ impl Bsgs {
         };
         let mut secret = (0..n).map(|_| small_secret(r)).collect::<Vec<_>>();
         ntt.transform(&mut secret, false);
-        // BGV encryption of a polynomial already in evaluation representation.
         let mut encrypt = |msg: &[u64]| {
             let a = (0..n).map(|_| r.field()).collect::<Vec<_>>();
             let mut b = (0..n).map(|_| mul(PT, noise(r))).collect::<Vec<_>>();
@@ -476,8 +570,8 @@ impl Bsgs {
             }
         }
         let mut msg = result[0].clone();
-        for i in 0..n {
-            msg[i] = add(msg[i], mul(result[1][i], self.secret[i]));
+        for (i, m_i) in msg.iter_mut().enumerate() {
+            *m_i = add(*m_i, mul(result[1][i], self.secret[i]));
         }
         self.ntt.transform(&mut msg, true);
         for v in &mut msg {
@@ -491,12 +585,14 @@ impl Bsgs {
         self.slots[..self.d].iter().map(|&i| msg[i]).collect()
     }
 }
+
 enum Head {
     Tm(TraceHead),
     M1(M1),
-    Crt(Ozaki),
-    Rlwe(Bsgs),
+    Crt(Box<Ozaki>),
+    Rlwe(Box<Bsgs>),
 }
+
 pub struct MatrixSet {
     heads: Vec<(Head, Vec<u64>)>,
 }
@@ -504,7 +600,7 @@ impl MatrixSet {
     pub fn new(name: &str, d: usize, h: usize) -> Self {
         let mut r = Entropy::open().unwrap();
         let ntt = match name {
-            "m1" => Some(Arc::new(Ntt::new(2 * d * d, P))),
+            "m1" => Some(Arc::new(Ntt::new((2 * d * d).max(4096), P))),
             "bsgs" => Some(Arc::new(Ntt::new(4096, P))),
             _ => None,
         };
@@ -515,7 +611,7 @@ impl MatrixSet {
                 let head = match name {
                     "tm" => Head::Tm(TraceHead::new(d, &w, &x, &mut r)),
                     "m1" => Head::M1(M1::new(ntt.clone().unwrap(), d, &w, &x, &mut r)),
-                    "ozaki" => Head::Crt(Ozaki::new(d, &w, &x)),
+                    "ozaki" => Head::Crt(Box::new(Ozaki::new(d, &w, &x))),
                     "gemm" => {
                         let bt = (0..d * d)
                             .map(|j| (w[j] * 30_000_011 + (j % d) as u64) % Q28)
@@ -531,16 +627,16 @@ impl MatrixSet {
                                     .rem_euclid(Q28 as u128) as u64
                             })
                             .collect();
-                        Head::Crt(Ozaki::new(d, &aa, &bt))
+                        Head::Crt(Box::new(Ozaki::new(d, &aa, &bt)))
                     }
-                    "bsgs" => Head::Rlwe(Bsgs::new(
+                    "bsgs" => Head::Rlwe(Box::new(Bsgs::new(
                         ntt.clone().unwrap(),
                         plain.clone().unwrap(),
                         d,
                         &w,
                         &x,
                         &mut r,
-                    )),
+                    ))),
                     _ => panic!("unknown matrix workload"),
                 };
                 (head, y)
