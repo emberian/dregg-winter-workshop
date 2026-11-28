@@ -40,6 +40,11 @@
 //!   table load. The emitted source is re-parsed with the front end and executed by
 //!   [`PanMachine`], and must agree bit for bit with [`Region::eval`] and the proved outputs.
 //!
+//! `Lookup` hyperedges inside a `Box` are not gated (their addresses are public `Index` inputs),
+//! so an out-of-range address fails the proof even in an untaken `Gamma` arm; the emitted Pancake
+//! raises `Oob` on it, as `Op::Lookup` evaluation errors. (The Lean model in
+//! `Dsig.Compiler.PanCatenaWeld` instead totalises out-of-range reads to `0`.)
+//!
 //! The proof is partial in a precise sense: it exists only when every word value stays inside
 //! the static widths and every subtraction is non-negative. When it exists, its outputs equal
 //! the Pancake semantics exactly.
@@ -60,14 +65,24 @@ use crate::reverse_ad_grad::splice;
 /// The base-field modulus `p = 2^61 - 2^54 + 1`, as the emitted Pancake helpers see it.
 pub const FP_MODULUS: u64 = (1 << 61) - (1 << 54) + 1;
 /// Largest static width of a word wire in the proof regime.
-pub const MAX_PROOF_BITS: u32 = 60;
+/// Largest static width of a word wire in the proof regime. Every gadget identity is a sum of at
+/// most three terms of magnitude `< 2^59` (or `q d + r < 2^59`), so it lies strictly inside
+/// `(-p, p)` and holds in `F_p` iff it holds in `Z` (`2^60 < p`). At 60 bits `x - y - d` can equal
+/// `-p` and a forged comparison or underflowing subtraction verifies.
+pub const MAX_PROOF_BITS: u32 = 59;
 /// Limb width of a Shout range check; the shared table is `[0, 2^RANGE_BITS)`.
 pub const RANGE_BITS: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WeldError {
-    Lex { line: usize, msg: String },
-    Parse { line: usize, msg: String },
+    Lex {
+        line: usize,
+        msg: String,
+    },
+    Parse {
+        line: usize,
+        msg: String,
+    },
     /// A Pancake program went wrong at run time (unbound variable, shape, fuel, raise).
     Pan(String),
     /// A construct outside the fragment a pass handles.
@@ -196,8 +211,9 @@ const SINGLETONS: &str = "(),;:[]{}.*+-^@";
 const GROUP_BEGIN: &str = "#=><!&|";
 const GROUP_IN: &str = "=<>|&+";
 const KNOWN_SYMS: &[&str] = &[
-    "&&", "||", "&", "|", "^", "==", "!=", "<", ">", ">=", "<=", "<+", ">+", ">=+", "<=+", "=>", "!", "+", "-", "*",
-    "<<", ">>>", ">>", "#>>", "(", ")", ",", ";", ":", "[", "]", "{", "}", "=", ".",
+    "&&", "||", "&", "|", "^", "==", "!=", "<", ">", ">=", "<=", "<+", ">+", ">=+", "<=+", "=>",
+    "!", "+", "-", "*", "<<", ">>>", ">>", "#>>", "(", ")", ",", ";", ":", "[", "]", "{", "}", "=",
+    ".",
 ];
 
 fn lex_pancake(src: &str) -> Result<Vec<(Tok, usize)>, WeldError> {
@@ -212,7 +228,8 @@ fn lex_pancake(src: &str) -> Result<Vec<(Tok, usize)>, WeldError> {
             i += 1;
         } else if c.is_whitespace() {
             i += 1;
-        } else if c.is_ascii_digit() || (c == '-' && i + 1 < cs.len() && cs[i + 1].is_ascii_digit()) {
+        } else if c.is_ascii_digit() || (c == '-' && i + 1 < cs.len() && cs[i + 1].is_ascii_digit())
+        {
             let neg = c == '-';
             let start = if neg { i + 1 } else { i };
             let mut j = start;
@@ -220,7 +237,9 @@ fn lex_pancake(src: &str) -> Result<Vec<(Tok, usize)>, WeldError> {
                 j += 1;
             }
             let digits: String = cs[start..j].iter().collect();
-            let n: u128 = digits.parse().map_err(|_| err(line, format!("number {digits}")))?;
+            let n: u128 = digits
+                .parse()
+                .map_err(|_| err(line, format!("number {digits}")))?;
             let w = (n % (1u128 << 64)) as u64;
             out.push((Tok::Num(if neg { w.wrapping_neg() } else { w }), line));
             i = j;
@@ -243,7 +262,9 @@ fn lex_pancake(src: &str) -> Result<Vec<(Tok, usize)>, WeldError> {
                 j += 1;
             }
             i = j + 2;
-        } else if c.is_ascii_alphabetic() || (c == '@' && i + 1 < cs.len() && cs[i + 1].is_ascii_alphabetic()) {
+        } else if c.is_ascii_alphabetic()
+            || (c == '@' && i + 1 < cs.len() && cs[i + 1].is_ascii_alphabetic())
+        {
             let mut j = i + 1;
             while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_') {
                 j += 1;
@@ -272,9 +293,9 @@ fn lex_pancake(src: &str) -> Result<Vec<(Tok, usize)>, WeldError> {
 }
 
 const KEYWORDS: &[&str] = &[
-    "skip", "st", "stw", "st8", "st16", "st32", "if", "else", "while", "break", "continue", "raise", "return", "tick",
-    "var", "in", "with", "handle", "lds", "ldw", "ld8", "ld16", "ld32", "@base", "@top", "@biw", "true", "false", "fun",
-    "export", "inline",
+    "skip", "st", "stw", "st8", "st16", "st32", "if", "else", "while", "break", "continue",
+    "raise", "return", "tick", "var", "in", "with", "handle", "lds", "ldw", "ld8", "ld16", "ld32",
+    "@base", "@top", "@biw", "true", "false", "fun", "export", "inline",
 ];
 
 struct Parser {
@@ -284,11 +305,17 @@ struct Parser {
 
 impl Parser {
     fn line(&self) -> usize {
-        self.toks.get(self.pos).or(self.toks.last()).map_or(0, |t| t.1)
+        self.toks
+            .get(self.pos)
+            .or(self.toks.last())
+            .map_or(0, |t| t.1)
     }
 
     fn err<T>(&self, msg: impl Into<String>) -> Result<T, WeldError> {
-        Err(WeldError::Parse { line: self.line(), msg: msg.into() })
+        Err(WeldError::Parse {
+            line: self.line(),
+            msg: msg.into(),
+        })
     }
 
     fn peek(&self) -> Option<&Tok> {
@@ -407,7 +434,13 @@ impl Parser {
             self.eat_sym(")")?;
             self.eat_sym("{")?;
             let body = self.prog()?;
-            funs.push(PFun { name, export, ret, params, body });
+            funs.push(PFun {
+                name,
+                export,
+                ret,
+                params,
+                body,
+            });
         }
         Ok(PanProgram { funs })
     }
@@ -779,12 +812,16 @@ pub fn eval_pcmp(op: PCmp, a: u64, b: u64) -> u64 {
     })
 }
 
-pub fn eval_pshift(op: PShift, a: u64, n: u32) -> u64 {
-    match op {
-        PShift::Lsl => a.checked_shl(n).unwrap_or(0),
-        PShift::Lsr => a.checked_shr(n).unwrap_or(0),
-        PShift::Asr => ((a as i64) >> n.min(63)) as u64,
+/// `word_sh`: shifts by `n >= 64` are an error in `panSem` (`None`).
+pub fn eval_pshift(op: PShift, a: u64, n: u32) -> Option<u64> {
+    if n >= 64 {
+        return None;
     }
+    Some(match op {
+        PShift::Lsl => a << n,
+        PShift::Lsr => a >> n,
+        PShift::Asr => ((a as i64) >> n) as u64,
+    })
 }
 
 enum Flow {
@@ -805,12 +842,21 @@ pub struct PanMachine<'a> {
 
 impl<'a> PanMachine<'a> {
     pub fn new(prog: &'a PanProgram) -> Self {
-        Self { prog, mem: HashMap::new(), base: 1 << 20, fuel: 1 << 32, depth: 0 }
+        Self {
+            prog,
+            mem: HashMap::new(),
+            base: 1 << 20,
+            fuel: 1 << 32,
+            depth: 0,
+        }
     }
 
     /// Call `name` on word arguments laid out as its parameters' shapes.
     pub fn run(&mut self, name: &str, flat: &[u64]) -> Result<PVal, WeldError> {
-        let f = self.prog.get(name).ok_or_else(|| WeldError::Pan(format!("no function {name}")))?;
+        let f = self
+            .prog
+            .get(name)
+            .ok_or_else(|| WeldError::Pan(format!("no function {name}")))?;
         let mut it = flat.iter().copied();
         let mut args = Vec::new();
         for (_, sh) in &f.params {
@@ -818,7 +864,11 @@ impl<'a> PanMachine<'a> {
             if ws.len() != *sh {
                 return Err(WeldError::Pan("argument count".into()));
             }
-            args.push(if *sh == 1 { PVal::W(ws[0]) } else { PVal::S(ws.into_iter().map(PVal::W).collect()) });
+            args.push(if *sh == 1 {
+                PVal::W(ws[0])
+            } else {
+                PVal::S(ws.into_iter().map(PVal::W).collect())
+            });
         }
         if it.next().is_some() {
             return Err(WeldError::Pan("argument count".into()));
@@ -827,26 +877,41 @@ impl<'a> PanMachine<'a> {
     }
 
     fn call(&mut self, name: &str, args: Vec<PVal>) -> Result<PVal, WeldError> {
-        let f = self.prog.get(name).ok_or_else(|| WeldError::Pan(format!("no function {name}")))?;
-        if f.params.len() != args.len() || f.params.iter().zip(&args).any(|((_, s), a)| *s != a.shape()) {
+        let f = self
+            .prog
+            .get(name)
+            .ok_or_else(|| WeldError::Pan(format!("no function {name}")))?;
+        if f.params.len() != args.len()
+            || f.params
+                .iter()
+                .zip(&args)
+                .any(|((_, s), a)| *s != a.shape())
+        {
             return Err(WeldError::Pan(format!("call shape mismatch for {name}")));
         }
         self.depth += 1;
         if self.depth > 256 {
             return Err(WeldError::Pan("call depth".into()));
         }
-        let mut env: Vec<(String, PVal)> = f.params.iter().map(|(n, _)| n.clone()).zip(args).collect();
+        let mut env: Vec<(String, PVal)> =
+            f.params.iter().map(|(n, _)| n.clone()).zip(args).collect();
         let r = self.block(&f.body, &mut env)?;
         self.depth -= 1;
         match r {
             Flow::Return(v) if v.shape() == f.ret => Ok(v),
             Flow::Return(_) => Err(WeldError::Pan(format!("{name} returned the wrong shape"))),
-            _ => Err(WeldError::Pan(format!("{name} fell off its end without `return`"))),
+            _ => Err(WeldError::Pan(format!(
+                "{name} fell off its end without `return`"
+            ))),
         }
     }
 
     fn lookup(env: &[(String, PVal)], x: &str) -> Result<PVal, WeldError> {
-        env.iter().rev().find(|(n, _)| n == x).map(|(_, v)| v.clone()).ok_or_else(|| WeldError::Pan(format!("unbound {x}")))
+        env.iter()
+            .rev()
+            .find(|(n, _)| n == x)
+            .map(|(_, v)| v.clone())
+            .ok_or_else(|| WeldError::Pan(format!("unbound {x}")))
     }
 
     fn exp(&mut self, e: &PExp, env: &[(String, PVal)]) -> Result<PVal, WeldError> {
@@ -854,7 +919,11 @@ impl<'a> PanMachine<'a> {
             PExp::Const(c) => PVal::W(*c),
             PExp::Var(x) => Self::lookup(env, x)?,
             PExp::Base => PVal::W(self.base),
-            PExp::Struct(es) => PVal::S(es.iter().map(|e| self.exp(e, env)).collect::<Result<_, _>>()?),
+            PExp::Struct(es) => PVal::S(
+                es.iter()
+                    .map(|e| self.exp(e, env))
+                    .collect::<Result<_, _>>()?,
+            ),
             PExp::Field(i, e) => match self.exp(e, env)? {
                 PVal::S(mut v) if *i < v.len() => v.swap_remove(*i),
                 _ => return Err(WeldError::Pan("field of a non-struct".into())),
@@ -864,16 +933,36 @@ impl<'a> PanMachine<'a> {
                 if a % 8 != 0 {
                     return Err(WeldError::Pan(format!("unaligned load {a:#x}")));
                 }
-                PVal::W(*self.mem.get(&a).ok_or_else(|| WeldError::Pan(format!("load of unwritten {a:#x}")))?)
+                PVal::W(
+                    *self
+                        .mem
+                        .get(&a)
+                        .ok_or_else(|| WeldError::Pan(format!("load of unwritten {a:#x}")))?,
+                )
             }
-            PExp::Bin(op, a, b) => PVal::W(eval_pbin(*op, self.exp(a, env)?.word()?, self.exp(b, env)?.word()?)),
-            PExp::Cmp(op, a, b) => PVal::W(eval_pcmp(*op, self.exp(a, env)?.word()?, self.exp(b, env)?.word()?)),
-            PExp::Shift(op, a, n) => PVal::W(eval_pshift(*op, self.exp(a, env)?.word()?, *n)),
+            PExp::Bin(op, a, b) => PVal::W(eval_pbin(
+                *op,
+                self.exp(a, env)?.word()?,
+                self.exp(b, env)?.word()?,
+            )),
+            PExp::Cmp(op, a, b) => PVal::W(eval_pcmp(
+                *op,
+                self.exp(a, env)?.word()?,
+                self.exp(b, env)?.word()?,
+            )),
+            PExp::Shift(op, a, n) => PVal::W(
+                eval_pshift(*op, self.exp(a, env)?.word()?, *n)
+                    .ok_or_else(|| WeldError::Pan(format!("shift by {n} >= 64")))?,
+            ),
         })
     }
 
     fn assign(env: &mut [(String, PVal)], x: &str, v: PVal) -> Result<(), WeldError> {
-        let slot = env.iter_mut().rev().find(|(n, _)| n == x).ok_or_else(|| WeldError::Pan(format!("assign to undeclared {x}")))?;
+        let slot = env
+            .iter_mut()
+            .rev()
+            .find(|(n, _)| n == x)
+            .ok_or_else(|| WeldError::Pan(format!("assign to undeclared {x}")))?;
         if slot.1.shape() != v.shape() {
             return Err(WeldError::Pan(format!("assign shape mismatch for {x}")));
         }
@@ -904,7 +993,10 @@ impl<'a> PanMachine<'a> {
                     env.push((x.clone(), v));
                 }
                 PStmt::DecCall(x, sh, f, a) => {
-                    let args = a.iter().map(|e| self.exp(e, env)).collect::<Result<Vec<_>, _>>()?;
+                    let args = a
+                        .iter()
+                        .map(|e| self.exp(e, env))
+                        .collect::<Result<Vec<_>, _>>()?;
                     let v = self.call(f, args)?;
                     if v.shape() != *sh {
                         return Err(WeldError::Pan(format!("declared shape of {x}")));
@@ -916,12 +1008,18 @@ impl<'a> PanMachine<'a> {
                     Self::assign(env, x, v)?;
                 }
                 PStmt::AssignCall(x, f, a) => {
-                    let args = a.iter().map(|e| self.exp(e, env)).collect::<Result<Vec<_>, _>>()?;
+                    let args = a
+                        .iter()
+                        .map(|e| self.exp(e, env))
+                        .collect::<Result<Vec<_>, _>>()?;
                     let v = self.call(f, args)?;
                     Self::assign(env, x, v)?;
                 }
                 PStmt::Call(f, a) => {
-                    let args = a.iter().map(|e| self.exp(e, env)).collect::<Result<Vec<_>, _>>()?;
+                    let args = a
+                        .iter()
+                        .map(|e| self.exp(e, env))
+                        .collect::<Result<Vec<_>, _>>()?;
                     self.call(f, args)?;
                 }
                 PStmt::Store(a, v) => {
@@ -956,7 +1054,9 @@ impl<'a> PanMachine<'a> {
                 PStmt::Break => return Ok(Flow::Break),
                 PStmt::Continue => return Ok(Flow::Continue),
                 PStmt::Return(e) => return Ok(Flow::Return(self.exp(e, env)?)),
-                PStmt::Raise(eid, _) => return Err(WeldError::Pan(format!("uncaught exception {eid}"))),
+                PStmt::Raise(eid, _) => {
+                    return Err(WeldError::Pan(format!("uncaught exception {eid}")));
+                }
                 PStmt::Block(b) => match self.block(b, env)? {
                     Flow::Normal => {}
                     f => return Ok(f),
@@ -1002,15 +1102,30 @@ pub enum Node {
     Word(WOp, Port, Port),
     Shift(PShift, Port, u32),
     /// `pred != 0` runs `arms[0]`, else `arms[1]`; both arms take `args` and have equal outputs.
-    Gamma { pred: Port, args: Vec<Port>, arms: Box<[Region; 2]> },
+    Gamma {
+        pred: Port,
+        args: Vec<Port>,
+        arms: Box<[Region; 2]>,
+    },
     /// `body` applied `trip` times to `args` (its inputs and outputs are the carries).
-    Theta { trip: u32, args: Vec<Port>, body: Box<Region> },
+    Theta {
+        trip: u32,
+        args: Vec<Port>,
+        body: Box<Region>,
+    },
     /// Word to field: `w mod p`.
     Embed(Port),
     /// Field to word: the canonical representative. `bits` is the proof-side bound `< 2^bits`.
-    Narrow { bits: u32, arg: Port },
+    Narrow {
+        bits: u32,
+        arg: Port,
+    },
     /// An `F_p` open hypergraph (catgrad tensor graph, `to_optic` training step, Catena field kernel).
-    Box { label: String, hg: Box<OpenHypergraph>, args: Vec<Port> },
+    Box {
+        label: String,
+        hg: Box<OpenHypergraph>,
+        args: Vec<Port>,
+    },
 }
 
 /// A single-entry single-exit region: typed inputs, topologically ordered nodes, outputs.
@@ -1046,7 +1161,9 @@ impl Val {
 
 /// Restoring long division, the semantics of `udivrem` in the emitted Pancake.
 pub fn udivrem(a: u64, d: u64) -> (u64, u64) {
-    a.checked_div(d).zip(a.checked_rem(d)).unwrap_or((u64::MAX, a))
+    a.checked_div(d)
+        .zip(a.checked_rem(d))
+        .unwrap_or((u64::MAX, a))
 }
 
 impl WOp {
@@ -1072,10 +1189,28 @@ impl Region {
         self.inputs.len()
     }
 
+    /// Type of output `k` of node `n`, without building the whole output list.
+    fn node_out_ty(&self, n: usize, k: usize) -> Option<Ty> {
+        match &self.nodes[n] {
+            Node::Const(_) | Node::Word(..) | Node::Shift(..) | Node::Narrow { .. } => {
+                (k == 0).then_some(Ty::Word)
+            }
+            Node::Embed(_) => (k == 0).then_some(Ty::Field),
+            Node::Gamma { arms, .. } => {
+                let p = *arms[0].outputs.get(k)?;
+                arms[0].port_ty(p, arms[0].nodes.len()).ok()
+            }
+            Node::Theta { body, .. } => body.inputs.get(k).copied(),
+            Node::Box { hg, .. } => (k < hg.outputs.len()).then_some(Ty::Field),
+        }
+    }
+
     /// Output types of node `n` (requires the node to be well formed).
     pub fn node_out_tys(&self, n: usize) -> Vec<Ty> {
         match &self.nodes[n] {
-            Node::Const(_) | Node::Word(..) | Node::Shift(..) | Node::Narrow { .. } => vec![Ty::Word],
+            Node::Const(_) | Node::Word(..) | Node::Shift(..) | Node::Narrow { .. } => {
+                vec![Ty::Word]
+            }
             Node::Embed(_) => vec![Ty::Field],
             Node::Gamma { arms, .. } => arms[0].output_tys(),
             Node::Theta { body, .. } => body.inputs.clone(),
@@ -1085,28 +1220,39 @@ impl Region {
 
     fn port_ty(&self, p: Port, upto: usize) -> Result<Ty, WeldError> {
         match p {
-            Port::In(i) => self.inputs.get(i as usize).copied().ok_or_else(|| WeldError::Port(format!("input {i} out of range"))),
+            Port::In(i) => self
+                .inputs
+                .get(i as usize)
+                .copied()
+                .ok_or_else(|| WeldError::Port(format!("input {i} out of range"))),
             Port::Out(n, k) => {
                 if n as usize >= upto {
                     return Err(WeldError::Port(format!("node {n} used before definition")));
                 }
-                self.node_out_tys(n as usize)
-                    .get(k as usize)
-                    .copied()
+                self.node_out_ty(n as usize, k as usize)
                     .ok_or_else(|| WeldError::Port(format!("node {n} has no output {k}")))
             }
         }
     }
 
     pub fn output_tys(&self) -> Vec<Ty> {
-        self.outputs.iter().map(|p| self.port_ty(*p, self.nodes.len()).unwrap_or(Ty::Word)).collect()
+        self.outputs
+            .iter()
+            .map(|p| self.port_ty(*p, self.nodes.len()).unwrap_or(Ty::Word))
+            .collect()
     }
 
     /// Type-check every port, boundary and loop carry, recursively.
     pub fn check(&self) -> Result<(), WeldError> {
         let want = |r: &Self, p: Port, n: usize, t: Ty, what: &str| -> Result<(), WeldError> {
             let got = r.port_ty(p, n)?;
-            if got == t { Ok(()) } else { Err(WeldError::Port(format!("{what}: expected {t:?}, found {got:?} at {p:?}"))) }
+            if got == t {
+                Ok(())
+            } else {
+                Err(WeldError::Port(format!(
+                    "{what}: expected {t:?}, found {got:?} at {p:?}"
+                )))
+            }
         };
         for (n, node) in self.nodes.iter().enumerate() {
             match node {
@@ -1115,7 +1261,14 @@ impl Region {
                     want(self, *a, n, Ty::Word, "word op")?;
                     want(self, *b, n, Ty::Word, "word op")?;
                 }
-                Node::Shift(_, a, _) => want(self, *a, n, Ty::Word, "shift")?,
+                Node::Shift(_, a, k) => {
+                    want(self, *a, n, Ty::Word, "shift")?;
+                    if *k >= 64 {
+                        return Err(WeldError::Port(format!(
+                            "shift by {k} >= 64 is an error in panSem"
+                        )));
+                    }
+                }
                 Node::Embed(a) => want(self, *a, n, Ty::Word, "embed")?,
                 Node::Narrow { arg, bits } => {
                     want(self, *arg, n, Ty::Field, "narrow")?;
@@ -1125,10 +1278,16 @@ impl Region {
                 }
                 Node::Gamma { pred, args, arms } => {
                     want(self, *pred, n, Ty::Word, "gamma predicate")?;
-                    let tys = args.iter().map(|p| self.port_ty(*p, n)).collect::<Result<Vec<_>, _>>()?;
+                    let tys = args
+                        .iter()
+                        .map(|p| self.port_ty(*p, n))
+                        .collect::<Result<Vec<_>, _>>()?;
                     for arm in arms.iter() {
                         if arm.inputs != tys {
-                            return Err(WeldError::Port(format!("gamma arm inputs {:?} != args {tys:?}", arm.inputs)));
+                            return Err(WeldError::Port(format!(
+                                "gamma arm inputs {:?} != args {tys:?}",
+                                arm.inputs
+                            )));
                         }
                         arm.check()?;
                     }
@@ -1137,9 +1296,15 @@ impl Region {
                     }
                 }
                 Node::Theta { args, body, .. } => {
-                    let tys = args.iter().map(|p| self.port_ty(*p, n)).collect::<Result<Vec<_>, _>>()?;
+                    let tys = args
+                        .iter()
+                        .map(|p| self.port_ty(*p, n))
+                        .collect::<Result<Vec<_>, _>>()?;
                     if body.inputs != tys {
-                        return Err(WeldError::LoopCarry(format!("theta body inputs {:?} != args {tys:?}", body.inputs)));
+                        return Err(WeldError::LoopCarry(format!(
+                            "theta body inputs {:?} != args {tys:?}",
+                            body.inputs
+                        )));
                     }
                     body.check()?;
                     if body.output_tys() != body.inputs {
@@ -1153,7 +1318,11 @@ impl Region {
                 Node::Box { hg, args, label } => {
                     hg.validate()?;
                     if args.len() != hg.inputs.len() {
-                        return Err(WeldError::Port(format!("box {label}: {} args for {} inputs", args.len(), hg.inputs.len())));
+                        return Err(WeldError::Port(format!(
+                            "box {label}: {} args for {} inputs",
+                            args.len(),
+                            hg.inputs.len()
+                        )));
                     }
                     for (a, s) in args.iter().zip(hg.input_sorts()) {
                         want(self, *a, n, box_in_ty(s), "box argument")?;
@@ -1173,7 +1342,11 @@ impl Region {
     /// Denotational semantics (Pancake word semantics; `F_p` inside boxes).
     pub fn eval(&self, ins: &[Val]) -> Result<Vec<Val>, WeldError> {
         if ins.len() != self.inputs.len() {
-            return Err(WeldError::Port(format!("{} inputs for {}", ins.len(), self.inputs.len())));
+            return Err(WeldError::Port(format!(
+                "{} inputs for {}",
+                ins.len(),
+                self.inputs.len()
+            )));
         }
         let mut vals: Vec<Vec<Val>> = Vec::with_capacity(self.nodes.len());
         let get = |vals: &Vec<Vec<Val>>, p: Port| -> Val {
@@ -1185,13 +1358,23 @@ impl Region {
         for node in &self.nodes {
             let out = match node {
                 Node::Const(c) => vec![Val::W(*c)],
-                Node::Word(op, a, b) => vec![Val::W(op.eval(get(&vals, *a).as_word(), get(&vals, *b).as_word()))],
-                Node::Shift(op, a, k) => vec![Val::W(eval_pshift(*op, get(&vals, *a).as_word(), *k))],
+                Node::Word(op, a, b) => vec![Val::W(
+                    op.eval(get(&vals, *a).as_word(), get(&vals, *b).as_word()),
+                )],
+                Node::Shift(op, a, k) => {
+                    let w = eval_pshift(*op, get(&vals, *a).as_word(), *k)
+                        .ok_or_else(|| WeldError::Port(format!("shift by {k} >= 64")))?;
+                    vec![Val::W(w)]
+                }
                 Node::Embed(a) => vec![Val::F(Fp::new(get(&vals, *a).as_word()))],
                 Node::Narrow { arg, .. } => vec![Val::W(get(&vals, *arg).as_fp().value())],
                 Node::Gamma { pred, args, arms } => {
                     let a: Vec<Val> = args.iter().map(|p| get(&vals, *p)).collect();
-                    let arm = if get(&vals, *pred).as_word() != 0 { &arms[0] } else { &arms[1] };
+                    let arm = if get(&vals, *pred).as_word() != 0 {
+                        &arms[0]
+                    } else {
+                        &arms[1]
+                    };
                     arm.eval(&a)?
                 }
                 Node::Theta { trip, args, body } => {
@@ -1214,7 +1397,11 @@ impl Region {
     /// Sequential composition `self ; g` (outputs of `self` feed the inputs of `g`).
     pub fn seq(&self, g: &Region) -> Result<Region, WeldError> {
         if self.output_tys() != g.inputs {
-            return Err(WeldError::Port(format!("seq boundary {:?} != {:?}", self.output_tys(), g.inputs)));
+            return Err(WeldError::Port(format!(
+                "seq boundary {:?} != {:?}",
+                self.output_tys(),
+                g.inputs
+            )));
         }
         let mut b = RegionBuilder::new(self.inputs.clone());
         let ins = b.inputs();
@@ -1238,7 +1425,9 @@ impl Region {
         self.nodes
             .iter()
             .map(|n| match n {
-                Node::Gamma { arms, .. } => 1 + arms[0].deep_node_count() + arms[1].deep_node_count(),
+                Node::Gamma { arms, .. } => {
+                    1 + arms[0].deep_node_count() + arms[1].deep_node_count()
+                }
                 Node::Theta { body, .. } => 1 + body.deep_node_count(),
                 _ => 1,
             })
@@ -1253,7 +1442,13 @@ pub struct RegionBuilder {
 
 impl RegionBuilder {
     pub fn new(inputs: Vec<Ty>) -> Self {
-        Self { r: Region { inputs, nodes: Vec::new(), outputs: Vec::new() } }
+        Self {
+            r: Region {
+                inputs,
+                nodes: Vec::new(),
+                outputs: Vec::new(),
+            },
+        }
     }
 
     pub fn inputs(&self) -> Vec<Port> {
@@ -1286,7 +1481,11 @@ impl RegionBuilder {
     /// Inline `g` with its inputs bound to `args`.
     pub fn call(&mut self, g: &Region, args: &[Port]) -> Result<Vec<Port>, WeldError> {
         if args.len() != g.inputs.len() {
-            return Err(WeldError::Port(format!("call: {} args for {} inputs", args.len(), g.inputs.len())));
+            return Err(WeldError::Port(format!(
+                "call: {} args for {} inputs",
+                args.len(),
+                g.inputs.len()
+            )));
         }
         let base = self.r.nodes.len() as u32;
         let map = |p: Port| match p {
@@ -1299,16 +1498,25 @@ impl RegionBuilder {
                 Node::Word(op, a, b) => Node::Word(*op, map(*a), map(*b)),
                 Node::Shift(op, a, k) => Node::Shift(*op, map(*a), *k),
                 Node::Embed(a) => Node::Embed(map(*a)),
-                Node::Narrow { bits, arg } => Node::Narrow { bits: *bits, arg: map(*arg) },
-                Node::Gamma { pred, args, arms } => {
-                    Node::Gamma { pred: map(*pred), args: args.iter().map(|p| map(*p)).collect(), arms: arms.clone() }
-                }
-                Node::Theta { trip, args, body } => {
-                    Node::Theta { trip: *trip, args: args.iter().map(|p| map(*p)).collect(), body: body.clone() }
-                }
-                Node::Box { label, hg, args } => {
-                    Node::Box { label: label.clone(), hg: hg.clone(), args: args.iter().map(|p| map(*p)).collect() }
-                }
+                Node::Narrow { bits, arg } => Node::Narrow {
+                    bits: *bits,
+                    arg: map(*arg),
+                },
+                Node::Gamma { pred, args, arms } => Node::Gamma {
+                    pred: map(*pred),
+                    args: args.iter().map(|p| map(*p)).collect(),
+                    arms: arms.clone(),
+                },
+                Node::Theta { trip, args, body } => Node::Theta {
+                    trip: *trip,
+                    args: args.iter().map(|p| map(*p)).collect(),
+                    body: body.clone(),
+                },
+                Node::Box { label, hg, args } => Node::Box {
+                    label: label.clone(),
+                    hg: hg.clone(),
+                    args: args.iter().map(|p| map(*p)).collect(),
+                },
             };
             self.r.nodes.push(n);
         }
@@ -1342,7 +1550,9 @@ impl Sym {
     fn word(&self) -> Result<Port, WeldError> {
         match self {
             Sym::W(p) => Ok(*p),
-            Sym::S(_) => Err(WeldError::Unsupported("struct where a word was expected".into())),
+            Sym::S(_) => Err(WeldError::Unsupported(
+                "struct where a word was expected".into(),
+            )),
         }
     }
 
@@ -1370,7 +1580,11 @@ struct PanLower<'a> {
 fn assigned_vars(stmts: &[PStmt], out: &mut Vec<String>) {
     for s in stmts {
         match s {
-            PStmt::Assign(x, _) | PStmt::AssignCall(x, ..) => out.push(x.clone()),
+            // A redeclaration shadows the name for the rest of the block: treat it as a write.
+            PStmt::Assign(x, _)
+            | PStmt::AssignCall(x, ..)
+            | PStmt::Dec(x, ..)
+            | PStmt::DecCall(x, ..) => out.push(x.clone()),
             PStmt::If(_, t, e) => {
                 assigned_vars(t, out);
                 assigned_vars(e, out);
@@ -1392,7 +1606,12 @@ fn const_of(b: &RegionBuilder, p: Port) -> Option<u64> {
 }
 
 impl PanLower<'_> {
-    fn exp(&mut self, b: &mut RegionBuilder, e: &PExp, env: &[(String, Sym)]) -> Result<Sym, WeldError> {
+    fn exp(
+        &mut self,
+        b: &mut RegionBuilder,
+        e: &PExp,
+        env: &[(String, Sym)],
+    ) -> Result<Sym, WeldError> {
         Ok(match e {
             PExp::Const(c) => Sym::W(b.constant(*c)),
             PExp::Var(x) => env
@@ -1401,7 +1620,11 @@ impl PanLower<'_> {
                 .find(|(n, _)| n == x)
                 .map(|(_, s)| s.clone())
                 .ok_or_else(|| WeldError::Pan(format!("unbound {x}")))?,
-            PExp::Struct(es) => Sym::S(es.iter().map(|e| self.exp(b, e, env)).collect::<Result<_, _>>()?),
+            PExp::Struct(es) => Sym::S(
+                es.iter()
+                    .map(|e| self.exp(b, e, env))
+                    .collect::<Result<_, _>>()?,
+            ),
             PExp::Field(i, e) => match self.exp(b, e, env)? {
                 Sym::S(mut v) if *i < v.len() => v.swap_remove(*i),
                 _ => return Err(WeldError::Pan("field of a non-struct".into())),
@@ -1419,22 +1642,39 @@ impl PanLower<'_> {
                 Sym::W(b.push1(Node::Shift(*op, x, *k)))
             }
             PExp::Load(_) | PExp::Base => {
-                return Err(WeldError::Unsupported("memory access in a region-lowered function".into()));
+                return Err(WeldError::Unsupported(
+                    "memory access in a region-lowered function".into(),
+                ));
             }
         })
     }
 
-    fn call(&mut self, b: &mut RegionBuilder, f: &str, args: &[PExp], env: &[(String, Sym)]) -> Result<Sym, WeldError> {
-        let fun = self.prog.get(f).ok_or_else(|| WeldError::Pan(format!("no function {f}")))?;
-        let a = args.iter().map(|e| self.exp(b, e, env)).collect::<Result<Vec<_>, _>>()?;
-        if fun.params.len() != a.len() || fun.params.iter().zip(&a).any(|((_, s), v)| *s != v.shape()) {
+    fn call(
+        &mut self,
+        b: &mut RegionBuilder,
+        f: &str,
+        args: &[PExp],
+        env: &[(String, Sym)],
+    ) -> Result<Sym, WeldError> {
+        let fun = self
+            .prog
+            .get(f)
+            .ok_or_else(|| WeldError::Pan(format!("no function {f}")))?;
+        let a = args
+            .iter()
+            .map(|e| self.exp(b, e, env))
+            .collect::<Result<Vec<_>, _>>()?;
+        if fun.params.len() != a.len()
+            || fun.params.iter().zip(&a).any(|((_, s), v)| *s != v.shape())
+        {
             return Err(WeldError::Pan(format!("call shape mismatch for {f}")));
         }
         self.depth += 1;
         if self.depth > 64 {
             return Err(WeldError::Unsupported("recursion".into()));
         }
-        let mut fenv: Vec<(String, Sym)> = fun.params.iter().map(|(n, _)| n.clone()).zip(a).collect();
+        let mut fenv: Vec<(String, Sym)> =
+            fun.params.iter().map(|(n, _)| n.clone()).zip(a).collect();
         let r = self.body(b, &fun.body, &mut fenv)?;
         self.depth -= 1;
         if r.shape() != fun.ret {
@@ -1444,23 +1684,43 @@ impl PanLower<'_> {
     }
 
     /// A function body: statements then a final `return`.
-    fn body(&mut self, b: &mut RegionBuilder, stmts: &[PStmt], env: &mut Vec<(String, Sym)>) -> Result<Sym, WeldError> {
-        let (last, init) = stmts.split_last().ok_or_else(|| WeldError::Unsupported("empty function body".into()))?;
+    fn body(
+        &mut self,
+        b: &mut RegionBuilder,
+        stmts: &[PStmt],
+        env: &mut Vec<(String, Sym)>,
+    ) -> Result<Sym, WeldError> {
+        let (last, init) = stmts
+            .split_last()
+            .ok_or_else(|| WeldError::Unsupported("empty function body".into()))?;
         let PStmt::Return(e) = last else {
-            return Err(WeldError::Unsupported("a region-lowered function must end with `return`".into()));
+            return Err(WeldError::Unsupported(
+                "a region-lowered function must end with `return`".into(),
+            ));
         };
         self.stmts(b, init, env)?;
         self.exp(b, e, env)
     }
 
     /// Lower `stmts` as a sub-region over the flattened environment; returns its region.
-    fn arm(&mut self, b: &RegionBuilder, stmts: &[PStmt], env: &[(String, Sym)]) -> Result<Region, WeldError> {
+    fn arm(
+        &mut self,
+        b: &RegionBuilder,
+        stmts: &[PStmt],
+        env: &[(String, Sym)],
+    ) -> Result<Region, WeldError> {
         let mut flat = Vec::new();
         env.iter().for_each(|(_, s)| s.flatten(&mut flat));
-        let tys = flat.iter().map(|p| b.port_ty(*p)).collect::<Result<Vec<_>, _>>()?;
+        let tys = flat
+            .iter()
+            .map(|p| b.port_ty(*p))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut ab = RegionBuilder::new(tys);
         let mut it = ab.inputs().into_iter();
-        let mut aenv: Vec<(String, Sym)> = env.iter().map(|(n, s)| (n.clone(), s.rebuild(&mut it))).collect();
+        let mut aenv: Vec<(String, Sym)> = env
+            .iter()
+            .map(|(n, s)| (n.clone(), s.rebuild(&mut it)))
+            .collect();
         let mark = aenv.len();
         self.stmts(&mut ab, stmts, &mut aenv)?;
         aenv.truncate(mark);
@@ -1477,7 +1737,11 @@ impl PanLower<'_> {
     }
 
     fn set(env: &mut [(String, Sym)], x: &str, v: Sym) -> Result<(), WeldError> {
-        let slot = env.iter_mut().rev().find(|(n, _)| n == x).ok_or_else(|| WeldError::Pan(format!("assign to undeclared {x}")))?;
+        let slot = env
+            .iter_mut()
+            .rev()
+            .find(|(n, _)| n == x)
+            .ok_or_else(|| WeldError::Pan(format!("assign to undeclared {x}")))?;
         if slot.1.shape() != v.shape() {
             return Err(WeldError::Pan(format!("assign shape mismatch for {x}")));
         }
@@ -1486,7 +1750,12 @@ impl PanLower<'_> {
     }
 
     /// Lower `stmts` into the current scope (their `var`s stay bound; callers truncate).
-    fn stmts(&mut self, b: &mut RegionBuilder, stmts: &[PStmt], env: &mut Vec<(String, Sym)>) -> Result<(), WeldError> {
+    fn stmts(
+        &mut self,
+        b: &mut RegionBuilder,
+        stmts: &[PStmt],
+        env: &mut Vec<(String, Sym)>,
+    ) -> Result<(), WeldError> {
         for s in stmts {
             match s {
                 PStmt::Skip => {}
@@ -1525,7 +1794,11 @@ impl PanLower<'_> {
                     let arms = [self.arm(b, t, env)?, self.arm(b, e, env)?];
                     let mut flat = Vec::new();
                     env.iter().for_each(|(_, s)| s.flatten(&mut flat));
-                    let outs = b.push(Node::Gamma { pred, args: flat, arms: Box::new(arms) });
+                    let outs = b.push(Node::Gamma {
+                        pred,
+                        args: flat,
+                        arms: Box::new(arms),
+                    });
                     Self::rebind(env, &outs);
                 }
                 PStmt::While(c, body) => {
@@ -1533,15 +1806,33 @@ impl PanLower<'_> {
                     let region = self.arm(b, body, env)?;
                     let mut flat = Vec::new();
                     env.iter().for_each(|(_, s)| s.flatten(&mut flat));
-                    let outs = b.push(Node::Theta { trip, args: flat, body: Box::new(region) });
+                    let outs = b.push(Node::Theta {
+                        trip,
+                        args: flat,
+                        body: Box::new(region),
+                    });
                     Self::rebind(env, &outs);
                 }
-                PStmt::Store(..) => return Err(WeldError::Unsupported("`st` in a region-lowered function".into())),
-                PStmt::Return(_) => return Err(WeldError::Unsupported("`return` before the end of the function".into())),
-                PStmt::Break | PStmt::Continue => {
-                    return Err(WeldError::Unsupported("`break`/`continue` (only counted loops lower to theta)".into()));
+                PStmt::Store(..) => {
+                    return Err(WeldError::Unsupported(
+                        "`st` in a region-lowered function".into(),
+                    ));
                 }
-                PStmt::Raise(..) => return Err(WeldError::Unsupported("`raise` in a region-lowered function".into())),
+                PStmt::Return(_) => {
+                    return Err(WeldError::Unsupported(
+                        "`return` before the end of the function".into(),
+                    ));
+                }
+                PStmt::Break | PStmt::Continue => {
+                    return Err(WeldError::Unsupported(
+                        "`break`/`continue` (only counted loops lower to theta)".into(),
+                    ));
+                }
+                PStmt::Raise(..) => {
+                    return Err(WeldError::Unsupported(
+                        "`raise` in a region-lowered function".into(),
+                    ));
+                }
             }
         }
         Ok(())
@@ -1556,10 +1847,20 @@ impl PanLower<'_> {
         body: &[PStmt],
         env: &[(String, Sym)],
     ) -> Result<(u32, String), WeldError> {
-        let unsupported = || WeldError::Unsupported("only counted loops `while i < N { ...; i = i + 1; }` lower to theta".into());
-        let PExp::Cmp(op @ (PCmp::Less | PCmp::Lower), lhs, rhs) = c else { return Err(unsupported()) };
-        let (PExp::Var(i), PExp::Const(n)) = (&**lhs, &**rhs) else { return Err(unsupported()) };
-        let Some(PStmt::Assign(x, PExp::Bin(PBin::Add, inc_l, inc_r))) = body.last() else { return Err(unsupported()) };
+        let unsupported = || {
+            WeldError::Unsupported(
+                "only counted loops `while i < N { ...; i = i + 1; }` lower to theta".into(),
+            )
+        };
+        let PExp::Cmp(op @ (PCmp::Less | PCmp::Lower), lhs, rhs) = c else {
+            return Err(unsupported());
+        };
+        let (PExp::Var(i), PExp::Const(n)) = (&**lhs, &**rhs) else {
+            return Err(unsupported());
+        };
+        let Some(PStmt::Assign(x, PExp::Bin(PBin::Add, inc_l, inc_r))) = body.last() else {
+            return Err(unsupported());
+        };
         if x != i || **inc_l != PExp::Var(i.clone()) || **inc_r != PExp::Const(1) {
             return Err(unsupported());
         }
@@ -1568,8 +1869,17 @@ impl PanLower<'_> {
         if assigned.contains(i) {
             return Err(unsupported());
         }
-        let start = env.iter().rev().find(|(name, _)| name == i).and_then(|(_, s)| s.word().ok()).and_then(|p| const_of(b, p));
-        let Some(i0) = start else { return Err(WeldError::Unsupported(format!("loop counter {i} is not a known constant"))) };
+        let start = env
+            .iter()
+            .rev()
+            .find(|(name, _)| name == i)
+            .and_then(|(_, s)| s.word().ok())
+            .and_then(|p| const_of(b, p));
+        let Some(i0) = start else {
+            return Err(WeldError::Unsupported(format!(
+                "loop counter {i} is not a known constant"
+            )));
+        };
         let trip = if *op == PCmp::Less {
             ((*n as i64).saturating_sub(i0 as i64)).max(0) as u64
         } else {
@@ -1582,7 +1892,9 @@ impl PanLower<'_> {
 
 /// Lower Pancake function `entry` (pure fragment) to a region over its flattened parameters.
 pub fn pan_to_region(prog: &PanProgram, entry: &str) -> Result<Region, WeldError> {
-    let f = prog.get(entry).ok_or_else(|| WeldError::Pan(format!("no function {entry}")))?;
+    let f = prog
+        .get(entry)
+        .ok_or_else(|| WeldError::Pan(format!("no function {entry}")))?;
     let n: usize = f.params.iter().map(|(_, s)| *s).sum();
     let mut b = RegionBuilder::new(vec![Ty::Word; n]);
     let mut it = b.inputs().into_iter();
@@ -1590,7 +1902,11 @@ pub fn pan_to_region(prog: &PanProgram, entry: &str) -> Result<Region, WeldError
         .params
         .iter()
         .map(|(name, sh)| {
-            let s = if *sh == 1 { Sym::W(it.next().unwrap()) } else { Sym::S((0..*sh).map(|_| Sym::W(it.next().unwrap())).collect()) };
+            let s = if *sh == 1 {
+                Sym::W(it.next().unwrap())
+            } else {
+                Sym::S((0..*sh).map(|_| Sym::W(it.next().unwrap())).collect())
+            };
             (name.clone(), s)
         })
         .collect();
@@ -1620,8 +1936,16 @@ pub fn catena_to_region(kernel: &LoweredCatenaKernel) -> Result<Region, WeldErro
             CatenaSimInstr::Less(x, y) => b.word(WOp::Cmp(PCmp::Lower), port[x], port[y]),
             CatenaSimInstr::Equal(x, y) => b.word(WOp::Cmp(PCmp::Equal), port[x], port[y]),
             CatenaSimInstr::Select(c, y, n) => {
-                let pass = |k: u32| Region { inputs: vec![Ty::Word; 2], nodes: vec![], outputs: vec![Port::In(k)] };
-                b.push1(Node::Gamma { pred: port[c], args: vec![port[y], port[n]], arms: Box::new([pass(0), pass(1)]) })
+                let pass = |k: u32| Region {
+                    inputs: vec![Ty::Word; 2],
+                    nodes: vec![],
+                    outputs: vec![Port::In(k)],
+                };
+                b.push1(Node::Gamma {
+                    pred: port[c],
+                    args: vec![port[y], port[n]],
+                    arms: Box::new([pass(0), pass(1)]),
+                })
             }
         };
         port.push(p);
@@ -1637,7 +1961,11 @@ pub fn box_region(label: &str, hg: OpenHypergraph) -> Result<Region, WeldError> 
     let inputs: Vec<Ty> = hg.input_sorts().into_iter().map(box_in_ty).collect();
     let mut b = RegionBuilder::new(inputs);
     let args = b.inputs();
-    let outs = b.push(Node::Box { label: label.into(), hg: Box::new(hg), args });
+    let outs = b.push(Node::Box {
+        label: label.into(),
+        hg: Box::new(hg),
+        args,
+    });
     let r = b.finish(outs);
     r.check()?;
     Ok(r)
@@ -1698,7 +2026,8 @@ fn bitlen(x: u64) -> u32 {
 impl Lower<'_> {
     fn wit(&mut self, sort: Sort, v: Fp) -> WireId {
         let w = self.b.wire(sort);
-        self.witness.push((w, if self.honest { v } else { Fp::ZERO }));
+        self.witness
+            .push((w, if self.honest { v } else { Fp::ZERO }));
         w
     }
 
@@ -1759,7 +2088,11 @@ impl Lower<'_> {
                 let d = self.sub(shifted, lc);
                 self.zero(d, act);
             }
-            let term = if i == 0 { limb } else { self.b.scale(Fp::new(1u64 << (RANGE_BITS * i)), limb) };
+            let term = if i == 0 {
+                limb
+            } else {
+                self.b.scale(Fp::new(1u64 << (RANGE_BITS * i)), limb)
+            };
             acc = Some(match acc {
                 None => term,
                 Some(a) => self.b.add(a, term),
@@ -1773,7 +2106,11 @@ impl Lower<'_> {
         let (w, _) = self.alloc_ranged(v, bits, act);
         let d = self.sub(x.wire, w);
         self.zero(d, act);
-        Lv { wire: x.wire, val: x.val, bits: Some(bits) }
+        Lv {
+            wire: x.wire,
+            val: x.val,
+            bits: Some(bits),
+        }
     }
 
     fn boolean(&mut self, v: bool, act: Option<WireId>) -> WireId {
@@ -1786,7 +2123,11 @@ impl Lower<'_> {
     }
 
     fn width(x: Lv) -> Result<u32, WeldError> {
-        x.bits.ok_or_else(|| WeldError::Width("an unbounded field value reached a word operation (insert Narrow)".into()))
+        x.bits.ok_or_else(|| {
+            WeldError::Width(
+                "an unbounded field value reached a word operation (insert Narrow)".into(),
+            )
+        })
     }
 
     fn val(x: Lv) -> u64 {
@@ -1795,16 +2136,29 @@ impl Lower<'_> {
 
     fn mk(&self, wire: WireId, val: Option<u64>, bits: u32) -> Result<Lv, WeldError> {
         if bits > MAX_PROOF_BITS {
-            return Err(WeldError::Width(format!("word wire of {bits} bits exceeds {MAX_PROOF_BITS}")));
+            return Err(WeldError::Width(format!(
+                "word wire of {bits} bits exceeds {MAX_PROOF_BITS}"
+            )));
         }
-        Ok(Lv { wire, val: val.map(Fp::new), bits: Some(bits) })
+        Ok(Lv {
+            wire,
+            val: val.map(Fp::new),
+            bits: Some(bits),
+        })
     }
 
     /// `x == y` as a Boolean wire.
     fn eq(&mut self, x: Lv, y: Lv, act: Option<WireId>) -> WireId {
         let (xv, yv) = (x.val.unwrap_or(Fp::ZERO), y.val.unwrap_or(Fp::ZERO));
         let e = self.wit(Sort::Field, if xv == yv { Fp::ONE } else { Fp::ZERO });
-        let inv = self.wit(Sort::Field, if xv == yv { Fp::ZERO } else { (xv - yv).inverse() });
+        let inv = self.wit(
+            Sort::Field,
+            if xv == yv {
+                Fp::ZERO
+            } else {
+                (xv - yv).inverse()
+            },
+        );
         let d = self.sub(x.wire, y.wire);
         let one = self.one();
         let p = self.b.mul(d, inv);
@@ -1840,15 +2194,18 @@ impl Lower<'_> {
     /// Euclidean `x = q d + r`, `0 <= r < d` (so `d >= 1`).
     fn divrem(&mut self, x: Lv, d: Lv, act: Option<WireId>) -> Result<(Lv, Lv), WeldError> {
         let (bx, bd) = (Self::width(x)?, Self::width(d)?);
-        if bx + bd > MAX_PROOF_BITS && !self.consts.contains_key(&d.wire) {
-            return Err(WeldError::Width(format!("division of {bx}-bit by {bd}-bit words")));
-        }
         let (xv, dv) = (Self::val(x), Self::val(d));
         // A constant divisor bounds the quotient: `q <= (2^bx - 1) / d`, so `q d + r < 2^bx`.
         let (bq, br) = match self.consts.get(&d.wire).map(|f| f.value()) {
             Some(c) if c > 0 => (bitlen(((1u64 << bx) - 1) / c), bitlen(c - 1)),
             _ => (bx, bd),
         };
+        // `x - (q d + r)` must stay inside `(-p, p)`: `q d < 2^(bq + bd)`.
+        if bq + bd > MAX_PROOF_BITS || bx > MAX_PROOF_BITS {
+            return Err(WeldError::Width(format!(
+                "division of {bx}-bit by {bd}-bit words ({bq}-bit quotient)"
+            )));
+        }
         if dv == 0 && self.honest && self.active {
             return Err(WeldError::Witness("division by zero".into()));
         }
@@ -1874,8 +2231,17 @@ impl Lower<'_> {
         if w == 1 {
             return Ok(vec![x.wire]);
         }
+        // A constant decomposes into constant wires: no witnesses, nothing to enforce.
+        if let Some(c) = self.consts.get(&x.wire).map(|f| f.value()) {
+            return Ok((0..w).map(|i| self.konst(Fp::new((c >> i) & 1))).collect());
+        }
+        if w == 0 {
+            return Ok(Vec::new());
+        }
         let v = Self::val(x);
-        let bs: Vec<WireId> = (0..w).map(|i| self.boolean((v >> i) & 1 == 1, act)).collect();
+        let bs: Vec<WireId> = (0..w)
+            .map(|i| self.boolean((v >> i) & 1 == 1, act))
+            .collect();
         let mut acc = bs[0];
         for (i, &bw) in bs.iter().enumerate().skip(1) {
             let t = self.b.scale(Fp::new(1u64 << i), bw);
@@ -1896,14 +2262,18 @@ impl Lower<'_> {
             }
             WOp::Bin(PBin::Mul) => {
                 if bx + by > MAX_PROOF_BITS {
-                    return Err(WeldError::Width(format!("product of {bx}-bit and {by}-bit words")));
+                    return Err(WeldError::Width(format!(
+                        "product of {bx}-bit and {by}-bit words"
+                    )));
                 }
                 let w = self.b.mul(x.wire, y.wire);
                 self.mk(w, Some(xv * yv), bx + by)
             }
             WOp::Bin(PBin::Sub) => {
                 if xv < yv && self.honest && self.active {
-                    return Err(WeldError::Witness(format!("word subtraction underflow ({xv} - {yv})")));
+                    return Err(WeldError::Witness(format!(
+                        "word subtraction underflow ({xv} - {yv})"
+                    )));
                 }
                 let (r, rv) = self.alloc_ranged(xv.saturating_sub(yv), bx, act);
                 let yr = self.b.add(y.wire, r);
@@ -1953,7 +2323,11 @@ impl Lower<'_> {
                             self.sub(s, two)
                         }
                     };
-                    let t = if i == 0 { bit } else { self.b.scale(Fp::new(1u64 << i), bit) };
+                    let t = if i == 0 {
+                        bit
+                    } else {
+                        self.b.scale(Fp::new(1u64 << i), bit)
+                    };
                     acc = Some(match acc {
                         None => t,
                         Some(s) => self.b.add(s, t),
@@ -2001,11 +2375,15 @@ impl Lower<'_> {
         self.zero(d, act);
         Ok((self.mk(q, Some(qv), bx - k)?, self.mk(r, Some(rv), k)?))
     }
-
 }
 
 impl Lower<'_> {
-    fn region(&mut self, r: &Region, ins: &[Lv], act: Option<WireId>) -> Result<Vec<Lv>, WeldError> {
+    fn region(
+        &mut self,
+        r: &Region,
+        ins: &[Lv],
+        act: Option<WireId>,
+    ) -> Result<Vec<Lv>, WeldError> {
         let mut vals: Vec<Vec<Lv>> = Vec::with_capacity(r.nodes.len());
         let get = |vals: &Vec<Vec<Lv>>, p: Port| -> Lv {
             match p {
@@ -2017,19 +2395,25 @@ impl Lower<'_> {
             let out = match node {
                 Node::Const(c) => {
                     if bitlen(*c) > MAX_PROOF_BITS {
-                        return Err(WeldError::Width(format!("constant {c:#x} wider than {MAX_PROOF_BITS} bits")));
+                        return Err(WeldError::Width(format!(
+                            "constant {c:#x} wider than {MAX_PROOF_BITS} bits"
+                        )));
                     }
                     let w = self.konst(Fp::new(*c));
                     vec![self.mk(w, Some(*c), bitlen(*c))?]
                 }
-                Node::Word(op, a, b) => vec![self.word_op(*op, get(&vals, *a), get(&vals, *b), act)?],
+                Node::Word(op, a, b) => {
+                    vec![self.word_op(*op, get(&vals, *a), get(&vals, *b), act)?]
+                }
                 Node::Shift(op, a, k) => {
                     let x = get(&vals, *a);
                     let bx = Self::width(x)?;
                     match op {
                         PShift::Lsl => {
                             if bx + k > MAX_PROOF_BITS {
-                                return Err(WeldError::Width(format!("{bx}-bit word shifted left by {k}")));
+                                return Err(WeldError::Width(format!(
+                                    "{bx}-bit word shifted left by {k}"
+                                )));
                             }
                             let w = self.b.scale(Fp::new(1u64 << k), x.wire);
                             vec![self.mk(w, Some(Self::val(x).wrapping_shl(*k)), bx + k)?]
@@ -2045,7 +2429,10 @@ impl Lower<'_> {
                         vec![x]
                     } else {
                         if self.honest && self.active && bitlen(Self::val(x)) > *bits {
-                            return Err(WeldError::Witness(format!("narrow: {} does not fit {bits} bits", Self::val(x))));
+                            return Err(WeldError::Witness(format!(
+                                "narrow: {} does not fit {bits} bits",
+                                Self::val(x)
+                            )));
                         }
                         vec![self.check_range(x, *bits, act)]
                     }
@@ -2057,7 +2444,11 @@ impl Lower<'_> {
                         p.wire
                     } else {
                         let z = self.konst(Fp::ZERO);
-                        let zl = Lv { wire: z, val: Some(Fp::ZERO), bits: Some(0) };
+                        let zl = Lv {
+                            wire: z,
+                            val: Some(Fp::ZERO),
+                            bits: Some(0),
+                        };
                         let e = self.eq(p, zl, act);
                         let one = self.one();
                         self.sub(one, e)
@@ -2092,7 +2483,11 @@ impl Lower<'_> {
                                 (Some(x), Some(y)) => Some(x.max(y)),
                                 _ => None,
                             };
-                            Lv { wire: o, val: if taken { tv.val } else { ev.val }, bits }
+                            Lv {
+                                wire: o,
+                                val: if taken { tv.val } else { ev.val },
+                                bits,
+                            }
                         })
                         .collect()
                 }
@@ -2117,7 +2512,14 @@ impl Lower<'_> {
                     } else {
                         None
                     };
-                    outs.iter().enumerate().map(|(k, w)| Lv { wire: *w, val: ov.as_ref().map(|v| v[k]), bits: None }).collect()
+                    outs.iter()
+                        .enumerate()
+                        .map(|(k, w)| Lv {
+                            wire: *w,
+                            val: ov.as_ref().map(|v| v[k]),
+                            bits: None,
+                        })
+                        .collect()
                 }
             };
             vals.push(out);
@@ -2155,10 +2557,16 @@ fn range_table() -> Vec<Fp> {
     (0..1u64 << RANGE_BITS).map(Fp::new).collect()
 }
 
-fn lower_impl(region: &Region, spec: &ProofSpec, inputs: Option<&[Val]>) -> Result<(RegionCircuit, Vec<Fp>), WeldError> {
+fn lower_impl(
+    region: &Region,
+    spec: &ProofSpec,
+    inputs: Option<&[Val]>,
+) -> Result<(RegionCircuit, Vec<Fp>), WeldError> {
     region.check()?;
     if spec.input_bits.len() != region.inputs.len() {
-        return Err(WeldError::Port("proof spec has the wrong number of input widths".into()));
+        return Err(WeldError::Port(
+            "proof spec has the wrong number of input widths".into(),
+        ));
     }
     let table = range_table();
     let mut lw = Lower {
@@ -2175,7 +2583,11 @@ fn lower_impl(region: &Region, spec: &ProofSpec, inputs: Option<&[Val]>) -> Resu
     };
     let mut ins = Vec::with_capacity(region.inputs.len());
     for (i, ty) in region.inputs.iter().enumerate() {
-        let sort = if *ty == Ty::Index { Sort::Index } else { Sort::Field };
+        let sort = if *ty == Ty::Index {
+            Sort::Index
+        } else {
+            Sort::Field
+        };
         let w = lw.b.wire(sort);
         lw.public.push(w);
         let val = inputs.map(|v| v[i].as_fp());
@@ -2192,9 +2604,18 @@ fn lower_impl(region: &Region, spec: &ProofSpec, inputs: Option<&[Val]>) -> Resu
         ins.push(Lv { wire: w, val, bits });
     }
     let outs = lw.region(region, &ins, None)?;
-    let output_bits: Vec<Option<u32>> =
-        region.output_tys().iter().zip(&outs).map(|(t, l)| if *t == Ty::Word { l.bits } else { None }).collect();
-    if region.output_tys().iter().zip(&output_bits).any(|(t, b)| *t == Ty::Word && b.is_none()) {
+    let output_bits: Vec<Option<u32>> = region
+        .output_tys()
+        .iter()
+        .zip(&outs)
+        .map(|(t, l)| if *t == Ty::Word { l.bits } else { None })
+        .collect();
+    if region
+        .output_tys()
+        .iter()
+        .zip(&output_bits)
+        .any(|(t, b)| *t == Ty::Word && b.is_none())
+    {
         return Err(WeldError::Width("a word output has no static width".into()));
     }
     let n_outputs = outs.len();
@@ -2205,7 +2626,12 @@ fn lower_impl(region: &Region, spec: &ProofSpec, inputs: Option<&[Val]>) -> Resu
     for z in lw.zero_checks.clone() {
         lw.b.output(z);
     }
-    let all_in: Vec<WireId> = lw.public.iter().copied().chain(lw.witness.iter().map(|(w, _)| *w)).collect();
+    let all_in: Vec<WireId> = lw
+        .public
+        .iter()
+        .copied()
+        .chain(lw.witness.iter().map(|(w, _)| *w))
+        .collect();
     let mut all_vals: Vec<Fp> = ins.iter().map(|l| l.val.unwrap_or(Fp::ZERO)).collect();
     all_vals.extend(lw.witness.iter().map(|(_, v)| *v));
     let lookups = lw.lookups;
@@ -2228,13 +2654,20 @@ fn lower_impl(region: &Region, spec: &ProofSpec, inputs: Option<&[Val]>) -> Resu
 }
 
 /// The verifier's circuit for `region` (no witness values).
-pub fn lower_region_to_circuit(region: &Region, spec: &ProofSpec) -> Result<RegionCircuit, WeldError> {
+pub fn lower_region_to_circuit(
+    region: &Region,
+    spec: &ProofSpec,
+) -> Result<RegionCircuit, WeldError> {
     Ok(lower_impl(region, spec, None)?.0)
 }
 
 fn check_public(circ: &RegionCircuit, inputs: &[Val]) -> Result<Vec<Fp>, WeldError> {
     if inputs.len() != circ.n_public {
-        return Err(WeldError::Port(format!("{} public inputs for {}", inputs.len(), circ.n_public)));
+        return Err(WeldError::Port(format!(
+            "{} public inputs for {}",
+            inputs.len(),
+            circ.n_public
+        )));
     }
     inputs
         .iter()
@@ -2245,7 +2678,9 @@ fn check_public(circ: &RegionCircuit, inputs: &[Val]) -> Result<Vec<Fp>, WeldErr
             (Val::W(w), Ty::Word) if bitlen(*w) <= *b => Ok(Fp::new(*w)),
             (Val::W(w), Ty::Index) if *w < FP_MODULUS => Ok(Fp::new(*w)),
             (Val::F(f), Ty::Field) => Ok(*f),
-            _ => Err(WeldError::Port(format!("public input {i} has the wrong type or width"))),
+            _ => Err(WeldError::Port(format!(
+                "public input {i} has the wrong type or width"
+            ))),
         })
         .collect()
 }
@@ -2260,7 +2695,9 @@ fn outputs_to_fp(circ: &RegionCircuit, outputs: &[Val]) -> Result<Vec<Fp>, WeldE
         .map(|(v, b)| match (v, b) {
             (Val::W(w), Some(b)) if bitlen(*w) <= *b => Ok(Fp::new(*w)),
             (Val::F(f), None) => Ok(*f),
-            _ => Err(WeldError::Port("output has the wrong type or exceeds its static width".into())),
+            _ => Err(WeldError::Port(
+                "output has the wrong type or exceeds its static width".into(),
+            )),
         })
         .collect::<Result<_, _>>()?;
     full.resize(circ.hg.outputs.len(), Fp::ZERO);
@@ -2292,15 +2729,38 @@ pub fn prove_region(
     check_public(&circ, inputs)?;
     let (full, inner) = prove_optic_with_shout(&circ.hg, &all_in, circ.n_public, t, rng)?;
     if let Some(&z) = circ.zero_outputs.iter().find(|&&z| full[z] != Fp::ZERO) {
-        return Err(WeldError::Witness(format!("gadget constraint {z} unsatisfied")));
+        return Err(WeldError::Witness(format!(
+            "gadget constraint {z} unsatisfied"
+        )));
     }
     let tys = region.output_tys();
-    let outs: Vec<Val> =
-        full[..circ.n_outputs].iter().zip(&tys).map(|(f, t)| if *t == Ty::Field { Val::F(*f) } else { Val::W(f.value()) }).collect();
+    let outs: Vec<Val> = full[..circ.n_outputs]
+        .iter()
+        .zip(&tys)
+        .map(|(f, t)| {
+            if *t == Ty::Field {
+                Val::F(*f)
+            } else {
+                Val::W(f.value())
+            }
+        })
+        .collect();
     let reference = region.eval(inputs)?;
-    let reference: Vec<Val> = reference.iter().zip(&tys).map(|(v, t)| if *t == Ty::Field { Val::F(v.as_fp()) } else { *v }).collect();
+    let reference: Vec<Val> = reference
+        .iter()
+        .zip(&tys)
+        .map(|(v, t)| {
+            if *t == Ty::Field {
+                Val::F(v.as_fp())
+            } else {
+                *v
+            }
+        })
+        .collect();
     if reference != outs {
-        return Err(WeldError::Witness("circuit outputs disagree with the region semantics".into()));
+        return Err(WeldError::Witness(
+            "circuit outputs disagree with the region semantics".into(),
+        ));
     }
     Ok((circ, outs, RegionProof { inner }))
 }
@@ -2315,7 +2775,14 @@ pub fn verify_region(
 ) -> Result<(), WeldError> {
     let pub_fp = check_public(circ, public_inputs)?;
     let full = outputs_to_fp(circ, outputs)?;
-    verify_optic_with_shout(&circ.hg, &pub_fp, &full, &circ.zero_outputs, &proof.inner, t)?;
+    verify_optic_with_shout(
+        &circ.hg,
+        &pub_fp,
+        &full,
+        &circ.zero_outputs,
+        &proof.inner,
+        t,
+    )?;
     Ok(())
 }
 
@@ -2492,7 +2959,10 @@ impl Emitter {
                             let qr = self.name("qr");
                             let v = self.name("w");
                             self.line(&format!("var 2 {qr} = udivrem({a}, {b});"));
-                            self.line(&format!("var {v} = {qr}.{};", if *op == WOp::Div { 0 } else { 1 }));
+                            self.line(&format!(
+                                "var {v} = {qr}.{};",
+                                if *op == WOp::Div { 0 } else { 1 }
+                            ));
                             vec![v]
                         }
                     }
@@ -2589,7 +3059,11 @@ impl Emitter {
     /// Choose how to address `wires` (slots `base + w`): a run if consecutive, else a gather table.
     fn access(&mut self, base: usize, wires: &[WireId]) -> Access {
         let first = wires.first().map_or(0, |w| *w as usize);
-        if wires.iter().enumerate().all(|(k, w)| *w as usize == first + k) {
+        if wires
+            .iter()
+            .enumerate()
+            .all(|(k, w)| *w as usize == first + k)
+        {
             Access::Run(base + first)
         } else {
             let g = self.alloc(wires.len());
@@ -2624,7 +3098,11 @@ impl Emitter {
             self.line(&format!("while {v} <+ {full} {{"));
             self.depth += 1;
             for u in 0..4 {
-                let idx = if u == 0 { v.to_string() } else { format!("({v} + {u})") };
+                let idx = if u == 0 {
+                    v.to_string()
+                } else {
+                    format!("({v} + {u})")
+                };
                 body(self, &idx);
             }
             self.line(&format!("{v} = {v} + 4;"));
@@ -2639,15 +3117,27 @@ impl Emitter {
         self.line("}");
     }
 
-    fn emit_box(&mut self, label: &str, hg: &OpenHypergraph, args: &[String]) -> Result<Vec<String>, WeldError> {
+    fn emit_box(
+        &mut self,
+        label: &str,
+        hg: &OpenHypergraph,
+        args: &[String],
+    ) -> Result<Vec<String>, WeldError> {
         let layers = hg.stratify_parallel_layers()?;
         let base = self.alloc(hg.num_wires());
-        let sanitized: String = label.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-        self.line(&format!("// box {sanitized}: {} wires, {} hyperedges", hg.num_wires(), hg.num_edges()));
+        let sanitized: String = label
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        self.line(&format!(
+            "// box {sanitized}: {} wires, {} hyperedges",
+            hg.num_wires(),
+            hg.num_edges()
+        ));
         for (w, a) in hg.inputs.iter().zip(args) {
             self.line(&format!("st @base + {}, {a};", (base + *w as usize) * 8));
         }
-        let mut payload_slot: HashMap<usize, usize> = HashMap::new();
+        let mut payload_slot: HashMap<(usize, u32), usize> = HashMap::new();
         for l in 1..layers.depth() {
             for &e in layers.layer(l) {
                 let e = e as usize;
@@ -2670,14 +3160,14 @@ impl Emitter {
                     }
                     Op::Lookup { len, .. } => {
                         let at = hg.ops[e].payload_at();
-                        let tbl = match payload_slot.get(&at) {
+                        let tbl = match payload_slot.get(&(at, len)) {
                             Some(t) => *t,
                             None => {
                                 let tslot = self.alloc(len as usize);
                                 for (k, v) in hg.payload(e).iter().enumerate() {
                                     self.store_init(tslot + k, v.value());
                                 }
-                                payload_slot.insert(at, tslot);
+                                payload_slot.insert((at, len), tslot);
                                 tslot
                             }
                         };
@@ -2685,7 +3175,11 @@ impl Emitter {
                         self.line(&format!("if bx >=+ {len} {{"));
                         self.line("  raise Oob bx;");
                         self.line("}");
-                        self.line(&format!("st @base + {}, (lds 1 @base + ({} + (bx << 3)));", st(t[0]), tbl * 8));
+                        self.line(&format!(
+                            "st @base + {}, (lds 1 @base + ({} + (bx << 3)));",
+                            st(t[0]),
+                            tbl * 8
+                        ));
                     }
                     Op::MatVec { rows, cols, .. } => {
                         let (r, c) = (rows as usize, cols as usize);
@@ -2714,21 +3208,36 @@ impl Emitter {
                         self.depth -= 1;
                         self.line("}");
                     }
-                    Op::VarMatVec { rows, cols, transpose } => {
+                    Op::VarMatVec {
+                        rows,
+                        cols,
+                        transpose,
+                    } => {
                         let (r, c) = (rows as usize, cols as usize);
                         let mat = self.access(base, &s[..r * c]);
                         let vec = self.access(base, &s[r * c..]);
                         let dst = self.access(base, t);
                         self.loop_nests += 1;
                         let (outer, inner) = if transpose { (c, r) } else { (r, c) };
-                        self.line(&format!("// VarMatVec {r}x{c}{}", if transpose { " transposed" } else { "" }));
+                        self.line(&format!(
+                            "// VarMatVec {r}x{c}{}",
+                            if transpose { " transposed" } else { "" }
+                        ));
                         self.line("bi = 0;");
                         self.line(&format!("while bi <+ {outer} {{"));
                         self.depth += 1;
                         self.line("acc = 0;");
                         self.counted("bj", inner, &mut |em, j| {
-                            let midx = if transpose { format!("(({j} * {c}) + bi)") } else { format!("((bi * {c}) + {j})") };
-                            em.line(&format!("bx = fp_mul({}, {});", Self::load(&mat, &midx), Self::load(&vec, j)));
+                            let midx = if transpose {
+                                format!("(({j} * {c}) + bi)")
+                            } else {
+                                format!("((bi * {c}) + {j})")
+                            };
+                            em.line(&format!(
+                                "bx = fp_mul({}, {});",
+                                Self::load(&mat, &midx),
+                                Self::load(&vec, j)
+                            ));
                             em.line("acc = fp_add(acc, bx);");
                         });
                         self.line(&format!("st {}, acc;", Self::addr(&dst, "bi")));
@@ -2747,8 +3256,15 @@ impl Emitter {
                         self.line(&format!("while bi <+ {r} {{"));
                         self.depth += 1;
                         self.counted("bj", c, &mut |em, j| {
-                            em.line(&format!("bx = fp_mul({}, {});", Self::load(&a, "bi"), Self::load(&b, j)));
-                            em.line(&format!("st {}, bx;", Self::addr(&dst, &format!("((bi * {c}) + {j})"))));
+                            em.line(&format!(
+                                "bx = fp_mul({}, {});",
+                                Self::load(&a, "bi"),
+                                Self::load(&b, j)
+                            ));
+                            em.line(&format!(
+                                "st {}, bx;",
+                                Self::addr(&dst, &format!("((bi * {c}) + {j})"))
+                            ));
                         });
                         self.line("bi = bi + 1;");
                         self.depth -= 1;
@@ -2769,7 +3285,11 @@ impl Emitter {
                         self.counted("bj", d, &mut |em, j| {
                             let ij = format!("((bi * {d}) + {j})");
                             em.line(&format!("acc = fp_mul({a}, {});", Self::load(&sm, &ij)));
-                            em.line(&format!("bx = fp_mul({}, {});", Self::load(&u, "bi"), Self::load(&k, j)));
+                            em.line(&format!(
+                                "bx = fp_mul({}, {});",
+                                Self::load(&u, "bi"),
+                                Self::load(&k, j)
+                            ));
                             em.line("acc = fp_add(acc, bx);");
                             em.line(&format!("st {}, acc;", Self::addr(&dst, &ij)));
                         });
@@ -2785,7 +3305,10 @@ impl Emitter {
             .iter()
             .map(|w| {
                 let v = self.name("b");
-                self.line(&format!("var {v} = {};", Self::slot_load(base + *w as usize)));
+                self.line(&format!(
+                    "var {v} = {};",
+                    Self::slot_load(base + *w as usize)
+                ));
                 v
             })
             .collect())
@@ -2795,17 +3318,32 @@ impl Emitter {
 /// Emit `region` as `panLang` source with entry function `entry`.
 pub fn emit_pancake_source(region: &Region, entry: &str) -> Result<PancakeEmission, WeldError> {
     region.check()?;
-    let mut em = Emitter { body: String::new(), init: String::new(), depth: 1, fresh: 0, mem: 0, loop_nests: 0 };
+    let mut em = Emitter {
+        body: String::new(),
+        init: String::new(),
+        depth: 1,
+        fresh: 0,
+        mem: 0,
+        loop_nests: 0,
+    };
     let ins: Vec<String> = (0..region.inputs.len()).map(|i| format!("in{i}")).collect();
     let outs = em.region(region, &ins)?;
     let mut src = String::new();
-    let _ = writeln!(src, "// Emitted by dsig-hypergraph pancake_catena_weld: region with {} nodes.", region.deep_node_count());
+    let _ = writeln!(
+        src,
+        "// Emitted by dsig-hypergraph pancake_catena_weld: region with {} nodes.",
+        region.deep_node_count()
+    );
     src.push_str(&pancake_helpers());
     let _ = writeln!(src, "\nfun init_mem() {{");
     src.push_str(&em.init);
     let _ = writeln!(src, "  return 0;\n}}\n");
     let params: Vec<String> = ins.iter().map(|i| format!("1 {i}")).collect();
-    let ret = if outs.len() == 1 { String::new() } else { format!("{} ", outs.len()) };
+    let ret = if outs.len() == 1 {
+        String::new()
+    } else {
+        format!("{} ", outs.len())
+    };
     let _ = writeln!(src, "export fun {ret}{entry}({}) {{", params.join(", "));
     src.push_str("  init_mem();\n  var bi = 0;\n  var bj = 0;\n  var acc = 0;\n  var bx = 0;\n");
     src.push_str(&em.body);
@@ -2902,8 +3440,12 @@ pub const LORA_PARAMS: usize = LORA_RANK * LORA_D_IN + LORA_D_OUT * LORA_RANK;
 pub fn lora_forward(w0: &[Fp]) -> OpenHypergraph {
     assert_eq!(w0.len(), LORA_D_OUT * LORA_D_IN);
     let mut b = Builder::new();
-    let a: Vec<WireId> = (0..LORA_RANK * LORA_D_IN).map(|_| b.input(Sort::Field)).collect();
-    let bm: Vec<WireId> = (0..LORA_D_OUT * LORA_RANK).map(|_| b.input(Sort::Field)).collect();
+    let a: Vec<WireId> = (0..LORA_RANK * LORA_D_IN)
+        .map(|_| b.input(Sort::Field))
+        .collect();
+    let bm: Vec<WireId> = (0..LORA_D_OUT * LORA_RANK)
+        .map(|_| b.input(Sort::Field))
+        .collect();
     let x: Vec<WireId> = (0..LORA_D_IN).map(|_| b.input(Sort::Field)).collect();
     let ax = b.var_mat_vec(LORA_RANK, LORA_D_IN, false, &a, &x);
     let bax = b.var_mat_vec(LORA_D_OUT, LORA_RANK, false, &bm, &ax);
@@ -2952,7 +3494,8 @@ pub fn agentic_pipeline(w0: &[Fp], eta: Fp) -> Result<AgenticPipeline, WeldError
     let pancake = parse_pancake(&src)?;
     let pre = pan_to_region(&pancake, "preprocess_packet")?;
     let post = pan_to_region(&pancake, "post_guardrail")?;
-    let module = CatenaModule::parse(QWEN35_QUANTIZED_GROUP_DELTA_HEX).map_err(|e| WeldError::Unsupported(format!("{e:?}")))?;
+    let module = CatenaModule::parse(QWEN35_QUANTIZED_GROUP_DELTA_HEX)
+        .map_err(|e| WeldError::Unsupported(format!("{e:?}")))?;
     let catena = lower_catena_def(&module, "stdlib.qwen35.quantized.group-project-delta")
         .map_err(|e| WeldError::Unsupported(format!("{e:?}")))?;
     let cat = catena_to_region(&catena)?;
@@ -2972,16 +3515,38 @@ pub fn agentic_pipeline(w0: &[Fp], eta: Fp) -> Result<AgenticPipeline, WeldError
     // [row, n0, n1, tid, x0, x1, w0_0, w0_1, w1_0, w1_1, s0, s1, k0, k1, q0, q1, decay, rate]
     let cat_in: Vec<Port> = [&m[..3], &[pre_out[1], pre_out[2], pre_out[3]], &m[3..]].concat();
     let cat_out = b.call(&cat, &cat_in)?;
-    let xs: Vec<Port> = pre_out[2..6].iter().map(|p| b.push1(Node::Embed(*p))).collect();
+    let xs: Vec<Port> = pre_out[2..6]
+        .iter()
+        .map(|p| b.push1(Node::Embed(*p)))
+        .collect();
     let step_args: Vec<Port> = [&ins[PARAMS..TARGET], &xs, &ins[TARGET..BUDGET]].concat();
-    let step_out = b.push(Node::Box { label: "lora_sgd_step".into(), hg: Box::new(step.hg.clone()), args: step_args });
+    let step_out = b.push(Node::Box {
+        label: "lora_sgd_step".into(),
+        hg: Box::new(step.hg.clone()),
+        args: step_args,
+    });
     let loss = step_out[LORA_D_OUT];
-    let loss2 = b.push1(Node::Box { label: "twice".into(), hg: Box::new(twice.finish()), args: vec![loss] });
-    let loss2w = b.push1(Node::Narrow { bits: 40, arg: loss2 });
-    let post_out = b.call(&post, &[pre_out[0], cat_out[2], loss2w, ins[BUDGET], ins[PRICE]])?;
+    let loss2 = b.push1(Node::Box {
+        label: "twice".into(),
+        hg: Box::new(twice.finish()),
+        args: vec![loss],
+    });
+    let loss2w = b.push1(Node::Narrow {
+        bits: 40,
+        arg: loss2,
+    });
+    let post_out = b.call(
+        &post,
+        &[pre_out[0], cat_out[2], loss2w, ins[BUDGET], ins[PRICE]],
+    )?;
     let w_next = &step_out[LORA_D_OUT + 1 + LORA_PARAMS + LORA_D_IN..];
-    let outs: Vec<Port> =
-        [&post_out[..], &[cat_out[0], cat_out[1], cat_out[3], pre_out[6]], &step_out[..=LORA_D_OUT], w_next].concat();
+    let outs: Vec<Port> = [
+        &post_out[..],
+        &[cat_out[0], cat_out[1], cat_out[3], pre_out[6]],
+        &step_out[..=LORA_D_OUT],
+        w_next,
+    ]
+    .concat();
     let region = b.finish(outs);
     region.check()?;
     let mut input_bits = vec![0u32; LEN];
@@ -2990,7 +3555,12 @@ pub fn agentic_pipeline(w0: &[Fp], eta: Fp) -> Result<AgenticPipeline, WeldError
     input_bits[MODEL..PARAMS].iter_mut().for_each(|b| *b = 16);
     input_bits[BUDGET] = 32;
     input_bits[PRICE] = 16;
-    Ok(AgenticPipeline { region, spec: ProofSpec { input_bits }, pancake, catena })
+    Ok(AgenticPipeline {
+        region,
+        spec: ProofSpec { input_bits },
+        pancake,
+        catena,
+    })
 }
 
 /// The keyed tag [`PREPROCESS_PACKET_PAN`] expects for `pkt` (for building honest packets).
@@ -3027,19 +3597,40 @@ mod tests {
     fn pancake_helpers_are_exact() {
         let prog = helpers_prog();
         let mut rng = SplitMix64::new(7);
-        let edge = [0, 1, 2, FP_MODULUS - 1, FP_MODULUS - 2, 1 << 60, (1 << 61) - 1, u64::MAX, 1 << 63];
+        let edge = [
+            0,
+            1,
+            2,
+            FP_MODULUS - 1,
+            FP_MODULUS - 2,
+            1 << 60,
+            (1 << 61) - 1,
+            u64::MAX,
+            1 << 63,
+        ];
         let mut xs: Vec<u64> = edge.to_vec();
         xs.extend((0..200).map(|_| rng.next_u64()));
         for &x in &xs {
             let mut m = PanMachine::new(&prog);
-            assert_eq!(m.run("fp_red", &[x]).unwrap(), PVal::W(Fp::new(x).value()), "fp_red {x}");
+            assert_eq!(
+                m.run("fp_red", &[x]).unwrap(),
+                PVal::W(Fp::new(x).value()),
+                "fp_red {x}"
+            );
         }
         let canon: Vec<u64> = xs.iter().map(|x| Fp::new(*x).value()).collect();
         for (i, &a) in canon.iter().enumerate() {
             let b = canon[(i * 7 + 3) % canon.len()];
             let mut m = PanMachine::new(&prog);
-            assert_eq!(m.run("fp_add", &[a, b]).unwrap(), PVal::W((Fp::new(a) + Fp::new(b)).value()));
-            assert_eq!(m.run("fp_mul", &[a, b]).unwrap(), PVal::W(fp_mul_ref(a, b)), "fp_mul {a} {b}");
+            assert_eq!(
+                m.run("fp_add", &[a, b]).unwrap(),
+                PVal::W((Fp::new(a) + Fp::new(b)).value())
+            );
+            assert_eq!(
+                m.run("fp_mul", &[a, b]).unwrap(),
+                PVal::W(fp_mul_ref(a, b)),
+                "fp_mul {a} {b}"
+            );
         }
         for (i, &a) in xs.iter().enumerate() {
             let d = match i % 4 {
@@ -3050,7 +3641,11 @@ mod tests {
             };
             let (q, r) = udivrem(a, d);
             let mut m = PanMachine::new(&prog);
-            assert_eq!(m.run("udivrem", &[a, d]).unwrap(), PVal::S(vec![PVal::W(q), PVal::W(r)]), "udivrem {a} {d}");
+            assert_eq!(
+                m.run("udivrem", &[a, d]).unwrap(),
+                PVal::S(vec![PVal::W(q), PVal::W(r)]),
+                "udivrem {a} {d}"
+            );
         }
     }
 
@@ -3067,7 +3662,10 @@ mod tests {
         let mut m = PanMachine::new(&p);
         let (a, b) = (5u64, 9u64);
         let x = ((a + b) << 2) & 255;
-        assert_eq!(m.run("f", &[a, b]).unwrap(), PVal::S(vec![PVal::W(x), PVal::W(2), PVal::W(x)]));
+        assert_eq!(
+            m.run("f", &[a, b]).unwrap(),
+            PVal::S(vec![PVal::W(x), PVal::W(2), PVal::W(x)])
+        );
         // `<<` inside a struct literal lexes as a shift: Pancake needs `< <`.
         assert!(parse_pancake("fun f() { var 2 s = <<1, 2>, 3>; return 0; }").is_err());
         assert!(parse_pancake("fun f() { return a && b; }").is_err());
@@ -3099,37 +3697,74 @@ mod tests {
             }
             let flat: Vec<u64> = pkt.iter().copied().chain([key]).collect();
             let mut out = Vec::new();
-            PanMachine::new(&prog).run("preprocess_packet", &flat).unwrap().flatten(&mut out);
+            PanMachine::new(&prog)
+                .run("preprocess_packet", &flat)
+                .unwrap()
+                .flatten(&mut out);
             let vals: Vec<Val> = flat.iter().map(|w| Val::W(*w)).collect();
-            let got: Vec<u64> = pre.eval(&vals).unwrap().iter().map(|v| v.as_word()).collect();
+            let got: Vec<u64> = pre
+                .eval(&vals)
+                .unwrap()
+                .iter()
+                .map(|v| v.as_word())
+                .collect();
             assert_eq!(got, out);
             if trial % 3 == 0 {
                 assert_eq!(out[0], 1, "honest packet accepted");
             }
-            let args = [out[0], rng.next_u64() % 5000, rng.next_u64() % 2_000_000, rng.next_u64() & 0xFFFF_FFFF, rng.next_u64() % 1000];
+            let args = [
+                out[0],
+                rng.next_u64() % 5000,
+                rng.next_u64() % 2_000_000,
+                rng.next_u64() & 0xFFFF_FFFF,
+                rng.next_u64() % 1000,
+            ];
             let mut o2 = Vec::new();
-            PanMachine::new(&prog).run("post_guardrail", &args).unwrap().flatten(&mut o2);
+            PanMachine::new(&prog)
+                .run("post_guardrail", &args)
+                .unwrap()
+                .flatten(&mut o2);
             let v2: Vec<Val> = args.iter().map(|w| Val::W(*w)).collect();
-            assert_eq!(post.eval(&v2).unwrap().iter().map(|v| v.as_word()).collect::<Vec<_>>(), o2);
+            assert_eq!(
+                post.eval(&v2)
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_word())
+                    .collect::<Vec<_>>(),
+                o2
+            );
         }
     }
 
     /// The Catena import agrees with the reference `.hex` interpreter.
     #[test]
     fn catena_to_region_matches_hex_oracle() {
-        use crate::catena_lowering::{QWEN35_QUANTIZED_GROUP_DELTA_HEX, eval_catena_u64, lower_catena_def};
+        use crate::catena_lowering::{
+            QWEN35_QUANTIZED_GROUP_DELTA_HEX, eval_catena_u64, lower_catena_def,
+        };
         use crate::cospan_hexpr::CatenaModule;
         let module = CatenaModule::parse(QWEN35_QUANTIZED_GROUP_DELTA_HEX).unwrap();
         let name = "stdlib.qwen35.quantized.group-project-delta";
         let kern = lower_catena_def(&module, name).unwrap();
         let r = catena_to_region(&kern).unwrap();
         for args in [
-            [1u64, 2, 2, 69, 300, 200, 128, 192, 64, 64, 40, 50, 3, 2, 180, 140, 200, 160],
-            [9, 2, 2, 95, 300, 200, 128, 192, 220, 180, 30, 25, 4, 3, 150, 210, 192, 128],
+            [
+                1u64, 2, 2, 69, 300, 200, 128, 192, 64, 64, 40, 50, 3, 2, 180, 140, 200, 160,
+            ],
+            [
+                9, 2, 2, 95, 300, 200, 128, 192, 220, 180, 30, 25, 4, 3, 150, 210, 192, 128,
+            ],
         ] {
             let want = eval_catena_u64(&module, name, &args).unwrap();
             let vals: Vec<Val> = args.iter().map(|w| Val::W(*w)).collect();
-            assert_eq!(r.eval(&vals).unwrap().iter().map(|v| v.as_word()).collect::<Vec<_>>(), want);
+            assert_eq!(
+                r.eval(&vals)
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_word())
+                    .collect::<Vec<_>>(),
+                want
+            );
         }
     }
 
@@ -3160,43 +3795,85 @@ mod tests {
     #[test]
     fn tooth_port_and_carry_mismatches_rejected() {
         // Loop carry: a body mapping (Word, Word) -> (Word) is not a carry map.
-        let body = Region { inputs: vec![Ty::Word; 2], nodes: vec![], outputs: vec![Port::In(0)] };
+        let body = Region {
+            inputs: vec![Ty::Word; 2],
+            nodes: vec![],
+            outputs: vec![Port::In(0)],
+        };
         let mut b = RegionBuilder::new(vec![Ty::Word; 2]);
         let ins = b.inputs();
-        let o = b.push(Node::Theta { trip: 2, args: ins, body: Box::new(body) });
+        let o = b.push(Node::Theta {
+            trip: 2,
+            args: ins,
+            body: Box::new(body),
+        });
         assert!(matches!(b.finish(o).check(), Err(WeldError::LoopCarry(_))));
         // Carry type swap: (Word, Field) -> (Field, Word).
-        let body = Region { inputs: vec![Ty::Word, Ty::Field], nodes: vec![], outputs: vec![Port::In(1), Port::In(0)] };
+        let body = Region {
+            inputs: vec![Ty::Word, Ty::Field],
+            nodes: vec![],
+            outputs: vec![Port::In(1), Port::In(0)],
+        };
         let mut b = RegionBuilder::new(vec![Ty::Word, Ty::Field]);
         let ins = b.inputs();
-        let o = b.push(Node::Theta { trip: 1, args: ins, body: Box::new(body) });
+        let o = b.push(Node::Theta {
+            trip: 1,
+            args: ins,
+            body: Box::new(body),
+        });
         assert!(matches!(b.finish(o).check(), Err(WeldError::LoopCarry(_))));
         // Boundary: a word fed to a field box port.
         let hg = lora_forward(&[Fp::ONE; LORA_D_OUT * LORA_D_IN]);
         let mut b = RegionBuilder::new(vec![Ty::Word; LORA_PARAMS + LORA_D_IN]);
         let ins = b.inputs();
-        let o = b.push(Node::Box { label: "lora".into(), hg: Box::new(hg.clone()), args: ins });
+        let o = b.push(Node::Box {
+            label: "lora".into(),
+            hg: Box::new(hg.clone()),
+            args: ins,
+        });
         assert!(matches!(b.finish(o).check(), Err(WeldError::Port(_))));
         // Shape: one argument short.
         let mut b = RegionBuilder::new(vec![Ty::Field; LORA_PARAMS + LORA_D_IN - 1]);
         let ins = b.inputs();
-        let o = b.push(Node::Box { label: "lora".into(), hg: Box::new(hg), args: ins });
+        let o = b.push(Node::Box {
+            label: "lora".into(),
+            hg: Box::new(hg),
+            args: ins,
+        });
         assert!(matches!(b.finish(o).check(), Err(WeldError::Port(_))));
         // Gamma arms that disagree on their outputs.
-        let arm0 = Region { inputs: vec![Ty::Word], nodes: vec![Node::Embed(Port::In(0))], outputs: vec![Port::Out(0, 0)] };
-        let arm1 = Region { inputs: vec![Ty::Word], nodes: vec![], outputs: vec![Port::In(0)] };
+        let arm0 = Region {
+            inputs: vec![Ty::Word],
+            nodes: vec![Node::Embed(Port::In(0))],
+            outputs: vec![Port::Out(0, 0)],
+        };
+        let arm1 = Region {
+            inputs: vec![Ty::Word],
+            nodes: vec![],
+            outputs: vec![Port::In(0)],
+        };
         let mut b = RegionBuilder::new(vec![Ty::Word; 2]);
-        let o = b.push(Node::Gamma { pred: Port::In(0), args: vec![Port::In(1)], arms: Box::new([arm0, arm1]) });
+        let o = b.push(Node::Gamma {
+            pred: Port::In(0),
+            args: vec![Port::In(1)],
+            arms: Box::new([arm0, arm1]),
+        });
         assert!(matches!(b.finish(o).check(), Err(WeldError::Port(_))));
         // Seq across a mismatched boundary.
-        let two = Region { inputs: vec![Ty::Word], nodes: vec![], outputs: vec![Port::In(0), Port::In(0)] };
+        let two = Region {
+            inputs: vec![Ty::Word],
+            nodes: vec![],
+            outputs: vec![Port::In(0), Port::In(0)],
+        };
         assert!(matches!(two.seq(&two), Err(WeldError::Port(_))));
     }
 
     /// Arrow 2 on a standalone LUT box: the bounds-checked table load equals `Op::Lookup`.
     #[test]
     fn emitted_lookup_box_matches_hypergraph() {
-        let table: Vec<Fp> = (0..16u64).map(|i| Fp::new((i * i * 37 + 5) % 1009)).collect();
+        let table: Vec<Fp> = (0..16u64)
+            .map(|i| Fp::new((i * i * 37 + 5) % 1009))
+            .collect();
         let mut b = Builder::new();
         let i = b.input(Sort::Index);
         let x = b.input(Sort::Field);
@@ -3210,7 +3887,10 @@ mod tests {
             let want: Vec<u64> = r.eval(&ins).unwrap().iter().map(|v| v.as_word()).collect();
             assert_eq!(run_emitted(&em, &ins).unwrap(), want);
         }
-        assert!(matches!(run_emitted(&em, &[Val::W(16), Val::F(Fp::ONE)]), Err(WeldError::Pan(_))));
+        assert!(matches!(
+            run_emitted(&em, &[Val::W(16), Val::F(Fp::ONE)]),
+            Err(WeldError::Pan(_))
+        ));
     }
 
     fn pipeline_inputs(pkt: &[u64; 16], key: u64, rng: &mut SplitMix64) -> Vec<Val> {
@@ -3221,7 +3901,9 @@ mod tests {
         }
         v[KEY] = Val::W(key);
         // row n0 n1 w0_0 w0_1 w1_0 w1_1 s0 s1 k0 k1 q0 q1 decay rate
-        let model = [1u64, 2, 2, 128, 192, 64, 64, 40, 50, 3, 2, 180, 140, 200, 160];
+        let model = [
+            1u64, 2, 2, 128, 192, 64, 64, 40, 50, 3, 2, 180, 140, 200, 160,
+        ];
         for (k, m) in model.iter().enumerate() {
             v[MODEL + k] = Val::W(*m);
         }
@@ -3236,7 +3918,10 @@ mod tests {
     }
 
     fn w0() -> Vec<Fp> {
-        [1u64, 2, 0, 1, 0, 1, 3, 2].iter().map(|x| Fp::new(*x)).collect()
+        [1u64, 2, 0, 1, 0, 1, 3, 2]
+            .iter()
+            .map(|x| Fp::new(*x))
+            .collect()
     }
 
     /// Arrow 2 on the whole composite: emitted Pancake == region semantics, bit for bit.
@@ -3244,7 +3929,11 @@ mod tests {
     fn emitted_pipeline_matches_region_semantics() {
         let p = agentic_pipeline(&w0(), Fp::new(1024).inverse()).unwrap();
         let em = emit_pancake_source(&p.region, "agent_step").unwrap();
-        assert!(em.loop_nests >= 6, "forward + VJP tensor loop nests: {}", em.loop_nests);
+        assert!(
+            em.loop_nests >= 6,
+            "forward + VJP tensor loop nests: {}",
+            em.loop_nests
+        );
         let mut rng = SplitMix64::new(21);
         for trial in 0..3 {
             let key = rng.next_u64() & 0xFFFF;
@@ -3253,7 +3942,13 @@ mod tests {
                 pkt[3] = 0x80;
             }
             let ins = pipeline_inputs(&pkt, key, &mut rng);
-            let want: Vec<u64> = p.region.eval(&ins).unwrap().iter().map(|v| v.as_word()).collect();
+            let want: Vec<u64> = p
+                .region
+                .eval(&ins)
+                .unwrap()
+                .iter()
+                .map(|v| v.as_word())
+                .collect();
             assert_eq!(run_emitted(&em, &ins).unwrap(), want);
         }
     }
@@ -3270,14 +3965,27 @@ mod tests {
         let y = p.region.eval(&ins).unwrap();
         ins[layout::TARGET] = Val::F(y[7].as_fp() - Fp::new(3));
         ins[layout::TARGET + 1] = Val::F(y[8].as_fp() + Fp::new(5));
-        let (circ, outs, proof) =
-            prove_region(&p.region, &p.spec, &ins, &mut Transcript::new(b"weld"), &mut XofRng::from_seed([3; 32])).unwrap();
-        assert_eq!(outs[0], Val::W(1), "guardrail accepts the honest step: {outs:?}");
+        let (circ, outs, proof) = prove_region(
+            &p.region,
+            &p.spec,
+            &ins,
+            &mut Transcript::new(b"weld"),
+            &mut XofRng::from_seed([3; 32]),
+        )
+        .unwrap();
+        assert_eq!(
+            outs[0],
+            Val::W(1),
+            "guardrail accepts the honest step: {outs:?}"
+        );
         let vc = lower_region_to_circuit(&p.region, &p.spec).unwrap();
         assert_eq!(vc, circ, "prover and verifier circuits are identical");
         verify_region(&vc, &ins, &outs, &proof, &mut Transcript::new(b"weld")).unwrap();
         let em = emit_pancake_source(&p.region, "agent_step").unwrap();
-        assert_eq!(run_emitted(&em, &ins).unwrap(), outs.iter().map(|v| v.as_word()).collect::<Vec<_>>());
+        assert_eq!(
+            run_emitted(&em, &ins).unwrap(),
+            outs.iter().map(|v| v.as_word()).collect::<Vec<_>>()
+        );
         let mut bad = outs.clone();
         bad[1] = Val::W(outs[1].as_word() + 1);
         assert!(verify_region(&vc, &ins, &bad, &proof, &mut Transcript::new(b"weld")).is_err());
@@ -3290,6 +3998,100 @@ mod tests {
         assert!(verify_region(&vc, &ins, &bad_w, &proof, &mut Transcript::new(b"weld")).is_err());
     }
 
+    /// Bitwise operations with constant (including zero-width) operands, and a loop whose body
+    /// shadows its counter (not a counted loop).
+    #[test]
+    fn bitwise_constants_and_shadowed_counter() {
+        let prog = parse_pancake(
+            "fun f(1 a) { var x = (a | 0) ^ 0; x = x & 6; x = x | (a ^ 255); return x; }
+             fun g(1 a) { var i = 0; while i < 3 { var i = 7; a = a + i; i = i + 1; } return a; }",
+        )
+        .unwrap();
+        let f = pan_to_region(&prog, "f").unwrap();
+        let spec = ProofSpec {
+            input_bits: vec![8],
+        };
+        for a in [0u64, 1, 6, 200, 255] {
+            let ins = [Val::W(a)];
+            let (circ, outs, proof) = prove_region(
+                &f,
+                &spec,
+                &ins,
+                &mut Transcript::new(b"b"),
+                &mut XofRng::from_seed([2; 32]),
+            )
+            .unwrap();
+            assert_eq!(outs, vec![Val::W((a & 6) | (a ^ 255))]);
+            verify_region(&circ, &ins, &outs, &proof, &mut Transcript::new(b"b")).unwrap();
+        }
+        assert!(matches!(
+            pan_to_region(&prog, "g"),
+            Err(WeldError::Unsupported(_))
+        ));
+    }
+
+    /// 60-bit words are refused: at that width `x - y - d` can equal `-p`, so a forged `<`, an
+    /// underflowing subtraction, or a constant-divisor quotient would verify.
+    #[test]
+    fn sixty_bit_words_are_refused() {
+        let prog = parse_pancake(
+            "fun lt(1 a, 1 b) { return a <+ b; }
+             fun sub(1 a, 1 b) { return a - b; }
+             fun div(1 a) { var 2 x = <a, 0>; return 0; }",
+        )
+        .unwrap();
+        for f in ["lt", "sub"] {
+            let r = pan_to_region(&prog, f).unwrap();
+            let e = lower_region_to_circuit(
+                &r,
+                &ProofSpec {
+                    input_bits: vec![60, 60],
+                },
+            );
+            assert!(matches!(e, Err(WeldError::Width(_))), "{f}");
+            lower_region_to_circuit(
+                &r,
+                &ProofSpec {
+                    input_bits: vec![59, 59],
+                },
+            )
+            .unwrap();
+        }
+        // Constant divisor: a 50-bit dividend by 65535 is fine, a 59-bit one overflows q d.
+        let mut b = RegionBuilder::new(vec![Ty::Word]);
+        let c = b.constant(65535);
+        let q = b.word(WOp::Div, Port::In(0), c);
+        let r = b.finish(vec![q]);
+        lower_region_to_circuit(
+            &r,
+            &ProofSpec {
+                input_bits: vec![50],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            lower_region_to_circuit(
+                &r,
+                &ProofSpec {
+                    input_bits: vec![59]
+                }
+            ),
+            Err(WeldError::Width(_))
+        ));
+        let _ = prog;
+    }
+
+    /// Shifts by `>= 64` are `Error` in `panSem`.
+    #[test]
+    fn wide_shift_is_an_error() {
+        let prog = parse_pancake("fun f(1 a) { return a >>> 64; }").unwrap();
+        assert!(matches!(
+            PanMachine::new(&prog).run("f", &[1]),
+            Err(WeldError::Pan(_))
+        ));
+        assert!(matches!(pan_to_region(&prog, "f"), Err(WeldError::Port(_))));
+    }
+
     /// Gated gamma arms: the untaken arm's underflow does not block the honest prover, and the
     /// taken arm's does.
     #[test]
@@ -3300,16 +4102,30 @@ mod tests {
         )
         .unwrap();
         let f = pan_to_region(&prog, "f").unwrap();
-        let spec = ProofSpec { input_bits: vec![16, 16] };
+        let spec = ProofSpec {
+            input_bits: vec![16, 16],
+        };
         for (a, b) in [(3u64, 10u64), (10, 3), (7, 7)] {
             let ins = [Val::W(a), Val::W(b)];
-            let (circ, outs, proof) =
-                prove_region(&f, &spec, &ins, &mut Transcript::new(b"g"), &mut XofRng::from_seed([1; 32])).unwrap();
+            let (circ, outs, proof) = prove_region(
+                &f,
+                &spec,
+                &ins,
+                &mut Transcript::new(b"g"),
+                &mut XofRng::from_seed([1; 32]),
+            )
+            .unwrap();
             assert_eq!(outs, vec![Val::W(a.abs_diff(b))]);
             verify_region(&circ, &ins, &outs, &proof, &mut Transcript::new(b"g")).unwrap();
         }
         let g = pan_to_region(&prog, "g").unwrap();
-        let r = prove_region(&g, &spec, &[Val::W(3), Val::W(10)], &mut Transcript::new(b"g"), &mut XofRng::from_seed([1; 32]));
+        let r = prove_region(
+            &g,
+            &spec,
+            &[Val::W(3), Val::W(10)],
+            &mut Transcript::new(b"g"),
+            &mut XofRng::from_seed([1; 32]),
+        );
         assert!(matches!(r, Err(WeldError::Witness(_))));
     }
 }
