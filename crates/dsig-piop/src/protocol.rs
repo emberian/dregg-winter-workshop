@@ -2,7 +2,7 @@
 //! zerocheck, which run a GKR, which columns each phase evaluates, and the leaf and gate
 //! formulas both sides apply.
 
-use crate::ir::{BusTerm, ColumnKind, PiopDescriptor, Table};
+use crate::ir::{BusTerm, ColumnKind, Cubic, PiopDescriptor, Table};
 use dsig_field::{Ext5, Fp, Transcript};
 
 pub(crate) const LABEL_STATEMENT: &[u8] = b"dsig-piop/v1/statement";
@@ -13,6 +13,7 @@ pub(crate) const LABEL_EVALS: &[u8] = b"dsig-piop/evals";
 pub(crate) struct Zerocheck {
     pub(crate) table: usize,
     pub(crate) gates: Vec<usize>,
+    pub(crate) cubic: Vec<Option<Cubic>>,
     pub(crate) refs: Vec<usize>,
     pub(crate) degree: usize,
 }
@@ -46,7 +47,8 @@ impl Schedule {
                 refs.sort_unstable();
                 refs.dedup();
                 let degree = gates.iter().map(|&g| desc.poly_gates()[g].expr().degree()).max().unwrap() + 1;
-                zerochecks.push(Zerocheck { table: ti, gates, refs, degree });
+                let cubic = gates.iter().map(|&g| desc.poly_gates()[g].expr().cubic_affine()).collect();
+                zerochecks.push(Zerocheck { table: ti, gates, cubic, refs, degree });
             }
             let terms: Vec<(usize, usize)> = desc
                 .buses()
@@ -99,6 +101,67 @@ pub(crate) fn slots(table: &Table, refs: &[usize]) -> Vec<usize> {
 /// `sum_j gamma^j g_j`.
 pub(crate) fn gate_combination(desc: &PiopDescriptor, gates: &[usize], gpows: &[Ext5], col: impl Fn(usize) -> Ext5) -> Ext5 {
     gates.iter().zip(gpows).map(|(&g, p)| *p * desc.poly_gates()[g].expr().eval(&col)).sum()
+}
+
+/// Evaluate a zerocheck at every point on one adjacent-pair line, reusing each cubic gate's
+/// affine input and slope. `work` has `(degree + 1) * (lo.len() + 1)` cells.
+pub(crate) fn gate_line(
+    desc: &PiopDescriptor,
+    zc: &Zerocheck,
+    gpows: &[Ext5],
+    slot: &[usize],
+    lo: &[Ext5],
+    step: &[Ext5],
+    degree: usize,
+    out: &mut [Ext5],
+    work: &mut [Ext5],
+) {
+    let k = lo.len();
+    let points = degree + 1;
+    for x in 0..points {
+        for c in 0..k {
+            work[x * k + c] = if x == 0 { lo[c] } else { work[(x - 1) * k + c] + step[c] };
+        }
+    }
+    let sums = points * k;
+    work[sums..sums + points].fill(Ext5::ZERO);
+    for (g, cubic) in zc.cubic.iter().enumerate() {
+        if let Some(cubic) = cubic {
+            let mut input = cubic.input.eval(&|c| lo[2 + slot[c]]);
+            let input_step = cubic.input.eval_step(&|c| step[2 + slot[c]]);
+            let mut output = lo[2 + slot[cubic.output]];
+            let output_step = step[2 + slot[cubic.output]];
+            for x in 0..points {
+                if x != 1 {
+                    let cube = input * input * input;
+                    let value = if cubic.negated { cube - output } else { output - cube };
+                    let row = &work[x * k..(x + 1) * k];
+                    debug_assert_eq!(
+                        value,
+                        desc.poly_gates()[zc.gates[g]].expr().eval(|c| row[2 + slot[c]]),
+                        "gate {} at {x}: {cubic:?}",
+                        desc.poly_gates()[zc.gates[g]].name()
+                    );
+                    work[sums + x] += gpows[g] * value;
+                }
+                input += input_step;
+                output += output_step;
+            }
+        } else {
+            for x in 0..points {
+                if x != 1 {
+                    let row = &work[x * k..(x + 1) * k];
+                    let value = desc.poly_gates()[zc.gates[g]].expr().eval(|c| row[2 + slot[c]]);
+                    work[sums + x] += gpows[g] * value;
+                }
+            }
+        }
+    }
+    for x in 0..points {
+        if x != 1 {
+            out[x] += work[x * k] * work[x * k + 1] * work[sums + x];
+        }
+    }
 }
 
 /// A term's leaf `(numerator, alpha - sum_k beta^k tuple_k)` at one row or point.

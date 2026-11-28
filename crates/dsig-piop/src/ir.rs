@@ -273,7 +273,95 @@ impl Node {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct Affine {
+    constant: Fp,
+    terms: Vec<(usize, Fp)>,
+}
+
+impl Affine {
+    fn scale(mut self, c: Fp) -> Self {
+        self.constant *= c;
+        for (_, a) in &mut self.terms {
+            *a *= c;
+        }
+        self
+    }
+
+    fn add(&mut self, other: Self, subtract: bool) {
+        self.constant = if subtract { self.constant - other.constant } else { self.constant + other.constant };
+        self.terms.extend(other.terms.into_iter().map(|(c, a)| (c, if subtract { -a } else { a })));
+    }
+
+    pub(crate) fn eval<T: Scalar>(&self, col: &impl Fn(usize) -> T) -> T {
+        self.terms.iter().fold(T::from_fp(self.constant), |acc, &(c, a)| acc + col(c).mul_fp(a))
+    }
+
+    pub(crate) fn eval_step<T: Scalar>(&self, col: &impl Fn(usize) -> T) -> T {
+        self.terms.iter().fold(T::from_fp(Fp::ZERO), |acc, &(c, a)| acc + col(c).mul_fp(a))
+    }
+}
+
+fn affine(node: &Node) -> Option<Affine> {
+    match node {
+        Node::Col(c) => Some(Affine { constant: Fp::ZERO, terms: vec![(*c, Fp::ONE)] }),
+        Node::Const(c) => Some(Affine { constant: *c, terms: Vec::new() }),
+        Node::Add(xs) => {
+            let mut out = Affine { constant: Fp::ZERO, terms: Vec::new() };
+            for x in xs {
+                out.add(affine(x)?, false);
+            }
+            Some(out)
+        }
+        Node::Mul(xs) => {
+            let mut constant = Fp::ONE;
+            let mut linear = None;
+            for x in xs {
+                if let Node::Const(c) = x {
+                    constant *= *c;
+                } else if linear.is_some() {
+                    return None;
+                } else {
+                    linear = Some(affine(x)?);
+                }
+            }
+            Some(match linear {
+                Some(v) => v.scale(constant),
+                None => Affine { constant, terms: Vec::new() },
+            })
+        }
+        Node::Sub(a, b) => {
+            let mut out = affine(a)?;
+            out.add(affine(b)?, true);
+            Some(out)
+        }
+        Node::Neg(a) => affine(a).map(|v| v.scale(-Fp::ONE)),
+        Node::Pow(a, 1) => affine(a),
+        Node::Pow(_, _) => None,
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Cubic {
+    pub(crate) output: usize,
+    pub(crate) input: Affine,
+    pub(crate) negated: bool,
+}
+
 impl Expr {
+    pub(crate) fn cubic_affine(&self) -> Option<Cubic> {
+        let Node::Sub(a, b) = &self.0 else { return None };
+        match (&**a, &**b) {
+            (Node::Col(output), Node::Pow(input, 3)) => {
+                Some(Cubic { output: *output, input: affine(input)?, negated: false })
+            }
+            (Node::Pow(input, 3), Node::Col(output)) => {
+                Some(Cubic { output: *output, input: affine(input)?, negated: true })
+            }
+            _ => None,
+        }
+    }
+
     /// Evaluate with `col(c)` supplying the value of column `c` of the expression's table.
     pub fn eval<T: Scalar>(&self, col: impl Fn(usize) -> T) -> T {
         self.0.eval(&col)

@@ -163,8 +163,16 @@ impl Sponge {
                 continue;
             }
             let take = (RATE - self.pos).min(data.len());
-            for (k, &b) in data[..take].iter().enumerate() {
-                self.xor_byte(self.pos + k, b);
+            let mut k = 0;
+            while k < take {
+                let at = self.pos + k;
+                if at % 8 == 0 && take - k >= 8 {
+                    self.state[at / 8] ^= u64::from_le_bytes(data[k..k + 8].try_into().unwrap());
+                    k += 8;
+                } else {
+                    self.xor_byte(at, data[k]);
+                    k += 1;
+                }
             }
             self.pos += take;
             data = &data[take..];
