@@ -253,31 +253,40 @@ def peek : M Obj := do
   | o :: _ => return o
   | [] => throw "peek on an empty stack"
 
-def internTy (kind : TyKind) : M HolType := do
+def internTy (kind : TyKind) : M HolType := fun s =>
   let key := tyKey kind
-  let s ← get
-  if let some found := s.tys.get? key then
-    return found
-  let id := s.tyCount
-  let ty := HolType.mk id kind
-  modify fun s => { s with tyCount := id + 1, tys := s.tys.insert key ty }
-  return ty
+  match s.tys.get? key with
+  | some found => .ok found s
+  | none =>
+    let ty := HolType.mk s.tyCount kind
+    .ok ty { s with tyCount := s.tyCount + 1, tys := s.tys.insert key ty }
 
-def internTm (kind : TKind) : M Term := do
+def internTm (kind : TKind) : M Term := fun s =>
   let key := tmKey kind
-  let s ← get
-  if let some found := s.tms.get? key then
-    return found
-  let id := s.tmCount
-  let tm := Term.mk id kind
-  modify fun s => { s with tmCount := id + 1, tms := s.tms.insert key tm }
-  return tm
+  match s.tms.get? key with
+  | some found => .ok found s
+  | none =>
+    let tm := Term.mk s.tmCount kind
+    .ok tm { s with tmCount := s.tmCount + 1, tms := s.tms.insert key tm }
 
 def mkTyVar (n : String) : M HolType := internTy (.var n)
 
 def mkBool : M HolType := internTy (.op boolName .undef [])
 
 def mkArrow (a b : HolType) : M HolType := internTy (.op arrowName .undef [a, b])
+
+def mkApp (f a : Term) : M Term := fun s =>
+  match f.typeOf.kind with
+  | .op name .undef [dom, cod] =>
+    if name != arrowName then .error "app: function type" s
+    else if dom.id != a.typeOf.id then .error "app: argument type mismatch" s
+    else internTm (.app f a cod) s
+  | _ => .error "app: function type" s
+
+def mkAbs (bty : HolType) (body : Term) : M Term := fun s =>
+  match mkArrow bty body.typeOf s with
+  | .ok ty s' => internTm (.abs bty body ty) s'
+  | .error e s' => .error e s'
 
 def destArrow (t : HolType) : M (HolType × HolType) := do
   match t.kind with
@@ -289,21 +298,10 @@ def mkBvar (i : Nat) (ty : HolType) : M Term := internTm (.bvar i ty)
 
 def mkFvar (name : OTName) (ty : HolType) : M Term := internTm (.fvar name ty)
 
-def mkApp (f a : Term) : M Term := do
-  match f.typeOf.kind with
-  | .op name .undef [dom, cod] =>
-    if name != arrowName then throw "app: function type"
-    else if dom.id != a.typeOf.id then throw "app: argument type mismatch"
-    else internTm (.app f a cod)
-  | _ => throw "app: function type"
-
-def mkAbs (bty : HolType) (body : Term) : M Term := do
-  internTm (.abs bty body (← mkArrow bty body.typeOf))
-
-def destApp (t : Term) : M (Term × Term) := do
+def destApp (t : Term) : M (Term × Term) := fun s =>
   match t.kind with
-  | .app f a _ => return (f, a)
-  | _ => throw "not an application"
+  | .app f a _ => .ok (f, a) s
+  | _ => .error "not an application" s
 
 def destAbs (t : Term) : M (HolType × Term) := do
   match t.kind with
@@ -315,16 +313,33 @@ def isEqConst (t : Term) : Bool :=
   | .const name .undef _ => name == eqName
   | _ => false
 
-def destEq (t : Term) : M (Term × Term) := do
-  let (f, r) ← destApp t
-  let (eq, l) ← destApp f
-  if isEqConst eq then return (l, r) else throw "not an equality"
+def destEq (t : Term) : M (Term × Term) := fun s =>
+  match destApp t s with
+  | .error e s => .error e s
+  | .ok (f, r) s =>
+    match destApp f s with
+    | .error e s => .error e s
+    | .ok (eq, l) s =>
+      if isEqConst eq then .ok (l, r) s else .error "not an equality" s
 
-def mkEq (l r : Term) : M Term := do
-  if l.typeOf.id != r.typeOf.id then throw "eq: side types differ"
-  let eqTy ← mkArrow l.typeOf (← mkArrow l.typeOf (← mkBool))
-  let eq ← internTm (.const eqName .undef eqTy)
-  mkApp (← mkApp eq l) r
+def mkEq (l r : Term) : M Term := fun s =>
+  if l.typeOf.id != r.typeOf.id then .error "eq: side types differ" s
+  else
+    match mkBool s with
+    | .error e s => .error e s
+    | .ok b s =>
+      match mkArrow l.typeOf b s with
+      | .error e s => .error e s
+      | .ok arr s =>
+        match mkArrow l.typeOf arr s with
+        | .error e s => .error e s
+        | .ok eqTy s =>
+          match internTm (.const eqName .undef eqTy) s with
+          | .error e s => .error e s
+          | .ok eqc s =>
+            match mkApp eqc l s with
+            | .error e s => .error e s
+            | .ok el s => mkApp el r s
 
 mutual
 def substTy (sigma : HashMap String HolType) (t : HolType) : M HolType := do
@@ -508,20 +523,30 @@ def defEq : DefTag → DefTag → Bool
 def mergeDefs (a b : List DefTag) : List DefTag :=
   (a ++ b).foldl (fun acc d => if acc.any (defEq d) then acc else acc ++ [d]) []
 
-def mkThm (hyps : List Term) (concl : Term) (axs : List Ax) (defs : List DefTag) : M Thm := do
+def hypsBool (b : HolType) : List Term → Bool
+  | [] => true
+  | h :: hs => h.typeOf.id == b.id && hypsBool b hs
+
+def mkThm (hyps : List Term) (concl : Term) (axs : List Ax) (defs : List DefTag) : M Thm := fun s =>
   let hyps := normalizeHyps hyps
-  let b ← mkBool
-  if concl.typeOf.id != b.id then throw "conclusion is not boolean"
-  for h in hyps do
-    if h.typeOf.id != b.id then throw "hypothesis is not boolean"
-  return { hyps, concl, axioms := axs, defs }
+  match mkBool s with
+  | .error e s => .error e s
+  | .ok b s =>
+    if concl.typeOf.id != b.id then .error "conclusion is not boolean" s
+    else if hypsBool b hyps = false then .error "hypothesis is not boolean" s
+    else .ok { hyps, concl, axioms := axs, defs := defs } s
 
-def ruleRefl (t : Term) : M Thm := do
-  mkThm [] (← mkEq t t) [] []
+def ruleRefl (t : Term) : M Thm := fun s =>
+  match mkEq t t s with
+  | .error e s => .error e s
+  | .ok eq s => mkThm [] eq [] [] s
 
-def ruleAssume (t : Term) : M Thm := do
-  if t.typeOf.id != (← mkBool).id then throw "assume: term is not boolean"
-  mkThm [t] t [] []
+def ruleAssume (t : Term) : M Thm := fun s =>
+  match mkBool s with
+  | .error e s => .error e s
+  | .ok b s =>
+    if t.typeOf.id != b.id then .error "assume: term is not boolean" s
+    else mkThm [t] t [] [] s
 
 def ruleAxiom (hs : List Term) (concl : Term) : M Thm := do
   let hyps ← sortUnique "alpha-equivalent hypotheses in sequent" hs
@@ -543,19 +568,24 @@ def ruleApp (th1 th2 : Thm) : M Thm := do
   mkThm (unionHyps th1.hyps th2.hyps) concl (mergeAxs th1.axioms th2.axioms)
     (mergeDefs th1.defs th2.defs)
 
-def ruleEqMp (th1 th2 : Thm) : M Thm := do
-  let (lhs, rhs) ← destEq th1.concl
-  let weak := (← get).options.weakEqMp
-  if !weak && lhs.id != th2.concl.id then
-    throw "eqMp: left-hand side is not alpha-equivalent to the theorem"
-  mkThm (unionHyps th1.hyps th2.hyps) rhs (mergeAxs th1.axioms th2.axioms)
-    (mergeDefs th1.defs th2.defs)
+def ruleEqMp (th1 th2 : Thm) : M Thm := fun s =>
+  match destEq th1.concl s with
+  | .error e s => .error e s
+  | .ok (lhs, rhs) s =>
+    if !s.options.weakEqMp && lhs.id != th2.concl.id then
+      .error "eqMp: left-hand side is not alpha-equivalent to the theorem" s
+    else
+      mkThm (unionHyps th1.hyps th2.hyps) rhs (mergeAxs th1.axioms th2.axioms)
+        (mergeDefs th1.defs th2.defs) s
 
-def ruleDeduct (th1 th2 : Thm) : M Thm := do
+def ruleDeduct (th1 th2 : Thm) : M Thm := fun s =>
   let t := th1.concl
   let u := th2.concl
   let hyps := unionHyps (diffHyps th1.hyps [u]) (diffHyps th2.hyps [t])
-  mkThm hyps (← mkEq t u) (mergeAxs th1.axioms th2.axioms) (mergeDefs th1.defs th2.defs)
+  match mkEq t u s with
+  | .error e s => .error e s
+  | .ok eq s =>
+    mkThm hyps eq (mergeAxs th1.axioms th2.axioms) (mergeDefs th1.defs th2.defs) s
 
 def ruleBeta (t : Term) : M Thm := do
   let (f, arg) ← destApp t
