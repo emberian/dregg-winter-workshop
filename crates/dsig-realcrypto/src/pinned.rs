@@ -23,7 +23,7 @@ impl Pinned {
         match self {
             Pinned::Sha256Compress => (
                 include_bytes!("../descriptors/sha256_compress.dsig.cbor"),
-                "561c1f5ce68898897d70b9dee59d1439dd3ca7493b040c5258d85ad2c9e5de98",
+                "36d0ff34a68055f76870400f5df88a7ebc0e57f73d9878cb8c4bd1c0e3f29565",
             ),
         }
     }
