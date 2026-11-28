@@ -608,7 +608,9 @@ def verify_pillar_1_tm_hss() -> Dict[str, object]:
         [(delta * s_y_mat[i][j] + e_ks[i][j] - sx_aks_bad[i][j]) % q for j in range(n)]
         for i in range(n)
     ]
-    leaked_s_tail = [round_div(center_mod(b_ks_bad[0][j], q), delta) for j in range(1, n)]
+    leaked_s_tail = [
+        (2 * center_mod(b_ks_bad[0][j], q) + delta) // (2 * delta) for j in range(1, n)
+    ]
     assert leaked_s_tail == s[1:], "Falsifier T2b: 1D a_ks failed to exhibit Y>=1 secret leak!"
 
     # Path A (Secure): Restore Type-Y via a SINGLE RLWE key-switch sample (b_ks(X,Y), a_ks(X,Y))
@@ -622,7 +624,9 @@ def verify_pillar_1_tm_hss() -> Dict[str, object]:
         for i in range(n)
     ]
     # Verify full-2D b_ks_mat does NOT leak s[1..n-1] via direct rounding:
-    masked_s_tail = [round_div(center_mod(b_ks_mat[0][j], q), delta) for j in range(1, n)]
+    masked_s_tail = [
+        (2 * center_mod(b_ks_mat[0][j], q) + delta) // (2 * delta) for j in range(1, n)
+    ]
     assert masked_s_tail != s[1:], "Full-2D a_ks unexpectedly leaked s[1..n-1]!"
 
     ks_w_parties = []
