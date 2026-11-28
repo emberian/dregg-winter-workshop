@@ -7,11 +7,13 @@
 //        A (61b) = A0 (21b) + A1 (20b) << 21 + A2 (20b) << 41   (each <= 26b unsigned DSP A-port)
 //        B (61b) = B0 (16b) + B1 (15b) << 16 + B2 (15b) << 31 + B3 (15b) << 46 (each <= 17b DSP B-port)
 //      Synthesizes deterministically to EXACTLY 12 DSP48E2 slices on UltraScale+ (`xcup`).
-//   2. Feedforward zero-multiplier `p61_wire_reducer` reduces each 122-bit product to [0, p61).
-//   3. 68-bit lazy guard-band accumulator (`acc_reg[67:0]`) absorbs up to 128 MACs
+//   2. Feedforward multiplier-free `p61_wire_reducer` reduces each 122-bit product to [0, p61).
+//   3. 68-bit lazy guard-band accumulator (`psum_e_out[67:0]`) absorbs up to 128 MACs
 //      (either stationary in-PE accumulation or West->East 68-bit systolic psum chaining)
-//      with ZERO modular reduction inside the accumulator feedback loop, folding the
-//      7-bit guard band `acc[67:61]` via `(ovf << 54) - ovf` only on canonical readout.
+//      with zero modular reduction on the 0..126 normal path, plus hardware guard-band
+//      saturation protection (`ovf == 7'd127 -> 127*2^61 == p61 - 128 mod p61` pre-fold
+//      and a live 7-bit MAC counter `mac_guard_cnt_q`) so stationary K > 128 or
+//      mixed chain schedules never wrap modulo 2^68.
 //   4. Strictly registered North->South and West->East ports (zero global broadcast fanout).
 
 `default_nettype none
@@ -166,22 +168,10 @@ module p61_systolic_pe (
         end
     end
 
-    // Stage 3: 68-bit lazy guard-band MAC (absorbs up to 128 products without feedback mod!)
-    wire [67:0] base_acc = chain_s2_q ? psum_w_s2_q : (clr_s2_q ? 68'd0 : psum_e_out);
-    wire [67:0] next_acc = v_s2_q ? (base_acc + {7'd0, prod_red_s2_q})
-                                  : (clr_s2_q ? 68'd0 : psum_e_out);
-
-    always @(posedge clk) begin
-        if (!rst_n) begin
-            psum_e_out <= 68'd0;
-        end else begin
-            psum_e_out <= next_acc;
-        end
-    end
-
-    // Canonical 68-bit -> 61-bit guard-band fold: 2^61 == 2^54 - 1 (mod p61)
-    // For ovf = psum_e_out[67:61] in [0, 127], (ovf << 54) <= 127 * 2^54 = P61 - 1,
-    // and lo + (ovf << 54) - ovf lies in (-127, 2*P61).
+    // Canonical 68-bit -> 61-bit guard-band fold: 2^61 == 2^54 - 1 (mod p61).
+    // For acc_lo in [0, 2^61 - 1] and acc_ovf = psum_e_out[67:61] in [0, 127],
+    // (acc_ovf << 54) <= 127 * 2^54 = P61 - 1, so acc_lo + (acc_ovf << 54) - acc_ovf
+    // lies in [-127, 2*P61 + 2^54 - 130] (strictly < 3*P61), handled exactly by the 4-way select.
     wire [60:0] acc_lo  = psum_e_out[60:0];
     wire [6:0]  acc_ovf = psum_e_out[67:61];
     wire signed [62:0] folded_s =
@@ -194,6 +184,34 @@ module p61_systolic_pe (
     assign canon_acc_out = folded_s[62] ? f_plus_p_61
                          : ((folded_s >= $signed(TWO_P61)) ? f_minus_2p_61
                          : ((folded_s >= $signed(P61))     ? f_minus_p_61 : folded_s[60:0]));
+
+    // Stage 3: 68-bit lazy guard-band MAC with live 7-bit MAC counter (`mac_guard_cnt_q`)
+    // AND hardware `ovf == 127` pre-fold (`127 * 2^61 == P61 - 128 mod P61`), enforcing the
+    // 128-MAC guard band in hardware across both stationary K > 128 and mixed W->E chain schedules.
+    localparam [67:0] OVF127_FOLD = {7'd0, P61[60:0] - 61'd128};
+
+    reg  [6:0]  mac_guard_cnt_q;
+    wire        cnt_fold  = !chain_s2_q && !clr_s2_q && (mac_guard_cnt_q == 7'd127);
+    wire [67:0] base_acc  = chain_s2_q ? psum_w_s2_q : (clr_s2_q ? 68'd0 : psum_e_out);
+    wire        guard_sat = &base_acc[67:61];
+    wire [67:0] safe_base = cnt_fold  ? {7'd0, canon_acc_out}
+                          : (guard_sat ? ({7'd0, base_acc[60:0]} + OVF127_FOLD) : base_acc);
+    wire [67:0] next_acc  = v_s2_q ? (safe_base + {7'd0, prod_red_s2_q})
+                                   : (clr_s2_q ? 68'd0 : psum_e_out);
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            psum_e_out      <= 68'd0;
+            mac_guard_cnt_q <= 7'd0;
+        end else begin
+            psum_e_out <= next_acc;
+            if (clr_s2_q || chain_s2_q) begin
+                mac_guard_cnt_q <= v_s2_q ? 7'd1 : 7'd0;
+            end else if (v_s2_q) begin
+                mac_guard_cnt_q <= (cnt_fold || guard_sat) ? 7'd1 : (mac_guard_cnt_q + 7'd1);
+            end
+        end
+    end
 endmodule
 
 `default_nettype wire

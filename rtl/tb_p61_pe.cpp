@@ -167,10 +167,11 @@ int main(int argc, char** argv) {
     pe->rst_n = 1;
 
     uint64_t total_mac_ops = 0;
-    // Run 64 independent stationary MAC bursts of lengths 1..128 (including max-value 128*(p61-1)^2)
-    for (int burst = 0; burst < 64; ++burst) {
-        int len = (burst == 0) ? 128 : ((burst == 1) ? 128 : (1 + (burst * 2) % 128));
-        uint64_t w_b = (burst == 0) ? (P61 - 1ULL) : (rng.next() % P61);
+    // Run 65 independent stationary MAC bursts: lengths 1..128 PLUS burst 64 of length K = 512
+    // at max norm `(p61 - 1)^2` to verify hardware guard-band saturation pre-fold beyond 128 MACs!
+    for (int burst = 0; burst < 65; ++burst) {
+        int len = (burst == 64) ? 512 : ((burst <= 1) ? 128 : (1 + (burst * 2) % 128));
+        uint64_t w_b = (burst == 0 || burst == 64) ? (P61 - 1ULL) : (rng.next() % P61);
 
         // Load stationary weight B (1 clock) and clear accumulator
         pe->b_n_in = w_b;
@@ -187,7 +188,7 @@ int main(int argc, char** argv) {
 
         __uint128_t ref_acc = 0;
         for (int step = 0; step < len; ++step) {
-            uint64_t a_val = (burst == 0) ? (P61 - 1ULL)
+            uint64_t a_val = (burst == 0 || burst == 64) ? (P61 - 1ULL)
                            : ((burst == 1) ? ((step & 1) ? (P61 - 1ULL) : 1ULL)
                                            : (rng.next() % P61));
             pe->a_n_in = a_val;
@@ -195,7 +196,7 @@ int main(int argc, char** argv) {
             tick_pe(pe);
 
             __uint128_t prod = (static_cast<__uint128_t>(a_val) * static_cast<__uint128_t>(w_b)) % p61_128;
-            ref_acc += prod;
+            ref_acc = (ref_acc + prod) % p61_128;
             ++total_mac_ops;
         }
         pe->valid_n_in = 0;
@@ -226,9 +227,11 @@ int main(int argc, char** argv) {
     std::vector<uint64_t> expected_pipe;
     for (int i = 0; i < 1000; ++i) {
         uint64_t a_val = rng.next() % P61;
-        // Simulate upstream sum of 120 unreduced p61 products (< 127 * p61)
-        __uint128_t w_psum = static_cast<__uint128_t>(i % 120) * static_cast<__uint128_t>(P61 - 1ULL)
-                           + (rng.next() % P61);
+        // Include saturated ovf == 127 incoming W->E psums (`(127 << 61) | ...`) to test guard pre-fold!
+        __uint128_t w_psum = (i % 8 == 0)
+                           ? ((static_cast<__uint128_t>(127) << 61) | ((1ULL << 61) - 1ULL))
+                           : (static_cast<__uint128_t>(i % 127) * static_cast<__uint128_t>(P61 - 1ULL)
+                              + (rng.next() % P61));
         pe->a_n_in = a_val;
         pe->valid_n_in = 1;
         pe->chain_mode_n_in = 1;

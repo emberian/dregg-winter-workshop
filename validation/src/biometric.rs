@@ -92,9 +92,9 @@ impl Ring {
     // Bounded nonnegative scores fit 63 bits. Only the final sign bit is opened.
     fn at_most(&mut self, x: Pair, bound: u64) -> io::Result<Pair> {
         let mut a = x;
-        for j in 0..2 {
-            if (self.id + j) % 3 == 0 {
-                a.0[j] = a.0[j].wrapping_sub(bound + 1);
+        for (j, aj) in a.0.iter_mut().enumerate() {
+            if (self.id + j).is_multiple_of(3) {
+                *aj = aj.wrapping_sub(bound + 1);
             }
         }
         let terms: [Pair; 3] = std::array::from_fn(|k| {
@@ -117,7 +117,7 @@ impl Ring {
 }
 fn pairs(v: &[u64]) -> io::Result<Vec<Pair>> {
     ensure(v.len().is_multiple_of(2), "partial share")?;
-    Ok(v.chunks_exact(2).map(|v| Pair([v[0], v[1]])).collect())
+    Ok(v.as_chunks::<2>().0.iter().map(|&p| Pair(p)).collect())
 }
 fn sum(xs: &[Pair]) -> Pair {
     xs.iter().copied().fold(Pair::default(), Pair::plus)
@@ -168,7 +168,12 @@ pub fn worker(id: usize, dir: &Path, ctrl: &mut UnixStream, initial: &[u64]) -> 
             .map(|i| diff[(i / (D * D)) * D + i % D])
             .collect();
         let terms = ring.products(&state[2 * N..], &features, false)?;
-        let px = terms.chunks_exact(D).map(sum).collect::<Vec<_>>();
+        let px = terms
+            .as_chunks::<D>()
+            .0
+            .iter()
+            .map(|ch| sum(ch))
+            .collect::<Vec<_>>();
         let score = sum(&ring.products(&px, &diff, false)?);
         let gate = ring.at_most(score, AUTH_LIMIT)?;
         let norm = sum(&ring.products(&diff, &diff, false)?);

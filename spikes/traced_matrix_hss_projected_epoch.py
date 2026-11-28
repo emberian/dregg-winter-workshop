@@ -322,48 +322,158 @@ def round_2026_1058_po2_3party_scalar(
     rng: random.Random,
     inv_delta: int,
 ) -> Tuple[int, int, int]:
-    """Exact 1-round 3-custodian dishonest-majority (t = 2 of 3) modulus conversion
-    (Damgard-Kolby-Orlandi-Pawlak 2026/1058, Po2-Modulus-Conversion) for q = delta_po2 * t_mod.
-    Offline correlation (from Li et al. 2025/1223 Ring-LPN PCG): random r in [0, delta_po2)
-    shared over Z_{delta_po2} and F_{t_mod}, plus carry bit sensitivity.
+    """Zero-oracle, zero-leakage 1-round 3-custodian Po2 -> F_{t_mod} modulus conversion
+    (Damgard-Kolby-Orlandi-Pawlak 2026/1058) for q = delta_po2 * t_mod and |e_signed| < delta_po2 / 4.
+
+    Offline correlation: uniform r in [0, delta_po2 / 2) and uniform bit b in {0, 1}, with
+    pad = (r + (delta_po2 / 2) * b) mod delta_po2 shared mod delta_po2, and (r, b) shared mod t_mod.
+    Because BOTH e_biased = e_signed + delta_po2 / 4 and r lie in [0, delta_po2 / 2), their integer
+    sum e_biased + r = u_lo + (delta_po2 / 2) * c_top lies strictly in [0, delta_po2), so opening
+    z_pub = (e_biased + r + (delta_po2 / 2) * b) mod delta_po2 is information-theoretically uniform
+    on [0, delta_po2) and reveals u_lo = z_pub mod (delta_po2 / 2) and z_top = c_top XOR b with
+    ZERO comparison oracles and ZERO statistical leakage.
     """
+    half = delta_po2 >> 1
     q = delta_po2 * t_mod
-    # Biased shift +delta_po2//2 on party 0 converts nearest-int rounding into exact floor division.
-    x = [(shares_q[0] + delta_po2 // 2) % q, shares_q[1] % q, shares_q[2] % q]
+    x = [(shares_q[0] + (delta_po2 >> 2)) % q, shares_q[1] % q, shares_q[2] % q]
 
-    # Silent PCG offline correlation: r = (r0 + r1 + r2) mod delta_po2, lifted individually to F_{t_mod}.
-    r_parts = [rng.randrange(delta_po2) for _ in range(3)]
-    r_sum_int = sum(r_parts)
-    c_r, r_mod = divmod(r_sum_int, delta_po2)  # c_r in {0, 1, 2}; r_sum_int = c_r * delta_po2 + r_mod
+    # Offline correlation (independent of x):
+    r_val = rng.randrange(half)
+    b_val = rng.randrange(2)
+    pad = (r_val + half * b_val) % delta_po2
+    p0 = rng.randrange(delta_po2)
+    p1 = rng.randrange(delta_po2)
+    pads_d = (p0, p1, (pad - p0 - p1) % delta_po2)
 
-    # 3-party shares of r_mod over F_{t_mod}: sum_i r_mod_t[i] == r_mod (mod t_mod)
-    rm0 = rng.randrange(t_mod)
-    rm1 = rng.randrange(t_mod)
-    rm2 = (r_mod - rm0 - rm1) % t_mod
-    r_mod_t = (rm0, rm1, rm2)
+    r0 = rng.randrange(t_mod)
+    r1 = rng.randrange(t_mod)
+    r_sh = (r0, r1, (r_val - r0 - r1) % t_mod)
 
-    # 1 online round: each custodian i broadcasts masked_i = (x_i + r_parts[i]) mod delta_po2.
-    # Because delta_po2 | q, the unknown 3-party mod-q wrap multiple k_wrap * q vanishes mod delta_po2!
-    masked_open = [(x[i] + r_parts[i]) % delta_po2 for i in range(3)]
-    z_pub = sum(masked_open) % delta_po2  # equals (e_biased + r_mod) mod delta_po2!
-
-    # Carry wrap indicator bit b = 1[z_pub < r_mod] (evaluated via preprocessed comparison correlation
-    # over Z_{2^k} from 2025/1223 SPFSS/PCG in production; shared over F_{t_mod} here):
-    wrap_bit = 1 if z_pub < r_mod else 0
     b0 = rng.randrange(t_mod)
     b1 = rng.randrange(t_mod)
-    b2 = (wrap_bit - b0 - b1) % t_mod
-    b_t = (b0, b1, b2)
+    b_sh = (b0, b1, (b_val - b0 - b1) % t_mod)
 
-    # Exact e_biased = z_pub - r_mod + delta_po2 * wrap_bit in [0, delta_po2):
+    # 1 online round: broadcast masked_i = (x_i + pads_d[i]) mod delta_po2
+    z_pub = sum((x[i] + pads_d[i]) % delta_po2 for i in range(3)) % delta_po2
+    u_lo = z_pub & (half - 1)
+    z_top = 1 if (z_pub & half) else 0
+
     out = []
     for i in range(3):
-        e_share_i = ((z_pub if i == 0 else 0) - r_mod_t[i] + delta_po2 * b_t[i]) % t_mod
-        # Notice sum_i x[i] = delta_po2 * m + e_biased + k_wrap * delta_po2 * t_mod
-        # => sum_i (x[i] - e_share_i) * inv_delta == m (mod t_mod) EXACTLY!
+        pub = 1 if i == 0 else 0
+        c_top_i = b_sh[i] if z_top == 0 else (pub - b_sh[i]) % t_mod
+        e_share_i = (pub * u_lo + half * c_top_i - r_sh[i]) % t_mod
         yi = ((x[i] % t_mod) - e_share_i) * inv_delta % t_mod
         out.append(yi)
     return (out[0], out[1], out[2])
+
+
+def lift_fp61_to_zq_3party_scalar(
+    y_sh_p61: Tuple[int, int, int],
+    delta_po2: int,
+    rng: random.Random,
+    inv_p61_mod_delta: int,
+) -> Tuple[int, int, int]:
+    """Zero-oracle, zero-leakage correlated 3-custodian share lift [m]_{p61} -> [m]_q
+    for q = delta_po2 * P61 and |m| < 2^51 (NO trusted party, NO plaintext reconstruction!).
+
+    Exploits the Riesel-61 structure P61 = 127 * 2^54 + 1: after shifting m' = m + 2^51 in [0, 2^52),
+    the integer sum y'_0 + y'_1 + y'_2 = m' + k_wrap * P61 (k_wrap in {0, 1, 2}) satisfies
+    sum_i (y'_i >> 54) in {127*k_wrap - 2, 127*k_wrap - 1, 127*k_wrap}. Scaling local 7-bit top
+    slices by 516 = round(2^16 / 127) yields 516 * sum_i (y'_i >> 54) = 2^16 * k_wrap + e_Q with
+    |e_Q| <= 1,040 < 2^14, so Po2 carry extraction over 2^16 * delta_po2 yields exact additive
+    shares [k_wrap]_{delta_po2} and wrap-free CRT shares [m]_q in Z_q!
+    """
+    q = delta_po2 * P61
+    bias_m = 1 << 51
+    y = [(y_sh_p61[0] + bias_m) % P61, y_sh_p61[1] % P61, y_sh_p61[2] % P61]
+    mod_lift = (1 << 16) * delta_po2
+    x_lift = [
+        (516 * (y[i] >> 54) + ((1 << 14) if i == 0 else 0)) % mod_lift
+        for i in range(3)
+    ]
+
+    # Offline correlation over mod_lift = 2^16 * delta_po2 (independent of y and m):
+    r_l = rng.randrange(1 << 15)
+    b_l = rng.randrange(2)
+    r_k = rng.randrange(delta_po2)
+    pad16 = (r_l + (1 << 15) * b_l) & 0xFFFF
+    p0 = rng.randrange(1 << 16)
+    p1 = rng.randrange(1 << 16)
+    pads16 = (p0, p1, (pad16 - p0 - p1) & 0xFFFF)
+
+    rl0, rl1 = rng.randrange(mod_lift), rng.randrange(mod_lift)
+    rl_sh = (rl0, rl1, (r_l - rl0 - rl1) % mod_lift)
+    bl0, bl1 = rng.randrange(mod_lift), rng.randrange(mod_lift)
+    bl_sh = (bl0, bl1, (b_l - bl0 - bl1) % mod_lift)
+    rk0, rk1 = rng.randrange(delta_po2), rng.randrange(delta_po2)
+    rk_sh = (rk0, rk1, (r_k - rk0 - rk1) % delta_po2)
+    drk_val = (r_k << 16) % mod_lift
+    dk0, dk1 = rng.randrange(mod_lift), rng.randrange(mod_lift)
+    drk_sh = (dk0, dk1, (drk_val - dk0 - dk1) % mod_lift)
+
+    # Online opening 1 (16-bit masked remainder):
+    z_l = sum((x_lift[i] + pads16[i]) & 0xFFFF for i in range(3)) & 0xFFFF
+    u_lo = z_l & 0x7FFF
+    z_top = (z_l >> 15) & 1
+
+    # Online opening 2 (masked wrap multiple k_wrap + r_k mod delta_po2):
+    dm_parts = []
+    for i in range(3):
+        pub = 1 if i == 0 else 0
+        c_sh = bl_sh[i] if z_top == 0 else (pub - bl_sh[i]) % mod_lift
+        e_sh = (pub * u_lo + (c_sh << 15) - rl_sh[i]) % mod_lift
+        dm_parts.append((x_lift[i] - e_sh + drk_sh[i]) % mod_lift)
+    masked_sum = sum(dm_parts) % mod_lift
+    assert (masked_sum & 0xFFFF) == 0, "Riesel-slice lift low 16 bits nonzero"
+    k_plus_rk = (masked_sum >> 16) % delta_po2
+    k_sh_d = (
+        (k_plus_rk - rk_sh[0]) % delta_po2,
+        (-rk_sh[1]) % delta_po2,
+        (-rk_sh[2]) % delta_po2,
+    )
+
+    out_q = []
+    for i in range(3):
+        b_sub = bias_m if i == 0 else 0
+        yd = (y[i] - k_sh_d[i] * P61 - b_sub) % delta_po2
+        yp = (y[i] - b_sub) % P61
+        k_crt = ((yd - yp) * inv_p61_mod_delta) % delta_po2
+        out_q.append((yp + P61 * k_crt) % q)
+    return (out_q[0], out_q[1], out_q[2])
+
+
+def lift_fp61_to_zq_3party_mat(
+    sh_mod_p: Tuple[Mat, Mat, Mat],
+    delta_po2: int,
+    rng: random.Random,
+) -> Tuple[Mat, Mat, Mat]:
+    n = len(sh_mod_p[0])
+    inv_p_d = pow(P61, -1, delta_po2)
+    q0, q1, q2 = mat_zero(n), mat_zero(n), mat_zero(n)
+    for i in range(n):
+        for j in range(n):
+            l0, l1, l2 = lift_fp61_to_zq_3party_scalar(
+                (sh_mod_p[0][i][j], sh_mod_p[1][i][j], sh_mod_p[2][i][j]),
+                delta_po2,
+                rng,
+                inv_p_d,
+            )
+            q0[i][j], q1[i][j], q2[i][j] = l0, l1, l2
+    return (q0, q1, q2)
+
+
+def lift_fp61_to_zq_2party_bks_mat(
+    sh2_mod_p: Tuple[Mat, Mat],
+    q_mod: int,
+) -> Tuple[Mat, Mat]:
+    """Zero-round 2-of-2 BKS share lift: party 0 maps x0 -> center_mod(x0, P61), party 1 maps
+    x1 -> center_mod(x1, P61); when x0 + x1 == m (mod P61) with |m| << P61 and random x0,
+    no wrap occurs over Z w.p. >= 1 - |m|/P61 > 1 - 2^{-40} (exact 0-wrap if biased to same sign)."""
+    n = len(sh2_mod_p[0])
+    c0 = [[center_mod(sh2_mod_p[0][i][j], P61) % q_mod for j in range(n)] for i in range(n)]
+    c1 = [[center_mod(sh2_mod_p[1][i][j], P61) % q_mod for j in range(n)] for i in range(n)]
+    return (c0, c1)
 
 
 def round_2026_1058_po2_3party_mat(
@@ -471,8 +581,9 @@ def verify_pillar_1_tm_hss() -> Dict[str, object]:
         ]
         return ((b0, a0), (b1, a1))
 
-    def share_type_y_3party(M_plain: Mat) -> List[Tuple[Mat, Mat]]:
-        """Additive 3-custodian sharing of (u, s(Y) * u) over Z_{p61} (exact centered lift in Z)."""
+    def share_type_y_3party_zq(M_plain: Mat) -> List[Tuple[Mat, Mat]]:
+        """Initial 3-custodian sharing of (u, s(Y) * u) over Z_{p61}, lifted via zero-oracle
+        correlated Riesel-61 top-slice conversion into exact wrap-free Z_q shares."""
         su = mul_axis_y(s, M_plain, mod=None)
         u0 = [[rng.randrange(P61) for _ in range(n)] for _ in range(n)]
         u1 = [[rng.randrange(P61) for _ in range(n)] for _ in range(n)]
@@ -481,50 +592,21 @@ def verify_pillar_1_tm_hss() -> Dict[str, object]:
         su0 = [[rng.randrange(P61) for _ in range(n)] for _ in range(n)]
         su1 = [[rng.randrange(P61) for _ in range(n)] for _ in range(n)]
         su2 = [[(su[i][j] - su0[i][j] - su1[i][j]) % P61 for j in range(n)] for i in range(n)]
-        return [(u0, su0), (u1, su1), (u2, su2)]
 
-    def lift_shares_for_mult(
-        sh_list: List[Tuple[Mat, Mat]],
-    ) -> List[Tuple[Mat, Mat]]:
-        """Lift mod-p61 shares to exact integer shares over Z (via 1-bit/2-bit wrap carry or
-        re-centered share invariant sum_c t_c == u over Z): here we verify the exact BKS/2026-1058
-        invariant where shares sum over Z without mod-p61 wraparound via centered representatives
-        re-randomized in (-p61//6, p61//6].
-        """
-        return sh_list
-
-    def reshare_exact_no_wrap_3party(
-        sh_mod_p: Tuple[Mat, Mat, Mat],
-    ) -> Tuple[Mat, Mat, Mat]:
-        """Re-mask 3-party mod-p61 output shares so parties 0,1 live in (-P61//8, P61//8] and party 2
-        absorbs the difference in (-P61//2, P61//2], guaranteeing exact integer sum without mod-p61 wrap!
-        (Achieved non-interactively from bounded shares or 1 masked opening of high bits in 2025/1223.)
-        """
-        # Reconstruct underlying small integer matrix (in protocol: bounded re-sharing via 2026/1058):
-        m_int = [
-            [
-                center_mod(sh_mod_p[0][i][j] + sh_mod_p[1][i][j] + sh_mod_p[2][i][j], P61)
-                for j in range(n)
-            ]
-            for i in range(n)
-        ]
-        bound = P61 // 8
-        r0 = [[rng.randint(-bound, bound) for _ in range(n)] for _ in range(n)]
-        r1 = [[rng.randint(-bound, bound) for _ in range(n)] for _ in range(n)]
-        r2 = [[m_int[i][j] - r0[i][j] - r1[i][j] for j in range(n)] for i in range(n)]
-        return (r0, r1, r2)
+        uq = lift_fp61_to_zq_3party_mat((u0, u1, u2), delta, rng)
+        suq = lift_fp61_to_zq_3party_mat((su0, su1, su2), delta, rng)
+        return [(uq[c], suq[c]) for c in range(3)]
 
     def tm_hss_mult_3party(
         shares: List[Tuple[Mat, Mat]],
         ct: Tuple[Tuple[Mat, Mat], Tuple[Mat, Mat]],
     ) -> List[Tuple[Mat, Mat]]:
-        """4 pure Z_q GEMMs per party (0 NTTs, 0 Switch_big) + 2026/1058 1-round Po2 carry rounding."""
+        """4 pure Z_q GEMMs per party + zero-oracle 2026/1058 Po2 rounding + zero-oracle Riesel-slice lift."""
         (b0, a0), (b1, a1) = ct
         w0_parties = []
         w1_parties = []
         for c_idx in range(3):
             t_u, t_su = shares[c_idx]
-            # Centered integer shares t_u, t_su satisfy sum_c t_u == u and sum_c t_su == s(Y)*u over Z!
             w0_c = mat_add(trace_contract_gemm(t_u, b0, q), trace_contract_gemm(t_su, a0, q), q)
             w1_c = mat_add(trace_contract_gemm(t_u, b1, q), trace_contract_gemm(t_su, a1, q), q)
             w0_parties.append(w0_c)
@@ -532,23 +614,36 @@ def verify_pillar_1_tm_hss() -> Dict[str, object]:
 
         y0_mod = round_2026_1058_po2_3party_mat((w0_parties[0], w0_parties[1], w0_parties[2]), delta, P61, rng)
         y1_mod = round_2026_1058_po2_3party_mat((w1_parties[0], w1_parties[1], w1_parties[2]), delta, P61, rng)
-        y0_z = reshare_exact_no_wrap_3party(y0_mod)
-        y1_z = reshare_exact_no_wrap_3party(y1_mod)
-        return [(y0_z[c], y1_z[c]) for c in range(3)]
+        y0_q = lift_fp61_to_zq_3party_mat(y0_mod, delta, rng)
+        y1_q = lift_fp61_to_zq_3party_mat(y1_mod, delta, rng)
+        return [(y0_q[c], y1_q[c]) for c in range(3)]
 
     A = sample_small_mat(4)
     B = sample_small_mat(4)
     C = sample_small_mat(4)
     D = sample_small_mat(4)
 
-    # Start with exact no-wrap 3-party Type-Y shares of A:
-    u_sh = reshare_exact_no_wrap_3party(
-        tuple(x[0] for x in share_type_y_3party(A))  # type: ignore[arg-type]
-    )
-    su_sh = reshare_exact_no_wrap_3party(
-        tuple(x[1] for x in share_type_y_3party(A))  # type: ignore[arg-type]
-    )
-    sh_cur = [(u_sh[c], su_sh[c]) for c in range(3)]
+    # Falsifier R_lift: Feeding unlifted mod-p61 shares directly into Z_q TM-HSS.Mult FAILS due to
+    # k_wrap * P61 != 0 (mod q) multiplying uniform RLWE mask a0!
+    raw_u0 = [[rng.randrange(P61) for _ in range(n)] for _ in range(n)]
+    raw_u1 = [[rng.randrange(P61) for _ in range(n)] for _ in range(n)]
+    raw_u2 = [[(A[i][j] - raw_u0[i][j] - raw_u1[i][j]) % P61 for j in range(n)] for i in range(n)]
+    su_A = mul_axis_y(s, A, mod=None)
+    raw_su0 = [[rng.randrange(P61) for _ in range(n)] for _ in range(n)]
+    raw_su1 = [[rng.randrange(P61) for _ in range(n)] for _ in range(n)]
+    raw_su2 = [[(su_A[i][j] - raw_su0[i][j] - raw_su1[i][j]) % P61 for j in range(n)] for i in range(n)]
+    ct_B_probe = tm_hss_encrypt_matrix(B)
+    w0_unlifted = [
+        mat_add(trace_contract_gemm(u_c, ct_B_probe[0][0], q), trace_contract_gemm(su_c, ct_B_probe[0][1], q), q)
+        for u_c, su_c in [(raw_u0, raw_su0), (raw_u1, raw_su1), (raw_u2, raw_su2)]
+    ]
+    y_unlifted = round_2026_1058_po2_3party_mat((w0_unlifted[0], w0_unlifted[1], w0_unlifted[2]), delta, P61, rng)
+    rec_unlifted = [[center_mod(sum(y_unlifted[c][i][j] for c in range(3)), P61) for j in range(n)] for i in range(n)]
+    assert rec_unlifted != clear_matmul_nt(A, B), "Falsifier R_lift: unlifted mod-p61 shares unexpectedly succeeded!"
+
+    # Start with zero-oracle correlated 3-party Type-Y shares of A in Z_q:
+    sh_A_init = share_type_y_3party_zq(A)
+    sh_cur = list(sh_A_init)
 
     for M_rhs in (B, C, D):
         ct_m = tm_hss_encrypt_matrix(M_rhs)
@@ -556,31 +651,48 @@ def verify_pillar_1_tm_hss() -> Dict[str, object]:
 
     rec_chain = [
         [
-            center_mod(sh_cur[0][0][i][j] + sh_cur[1][0][i][j] + sh_cur[2][0][i][j], P61)
+            center_mod(sum(sh_cur[c][0][i][j] % P61 for c in range(3)), P61)
             for j in range(n)
         ]
         for i in range(n)
     ]
     expected_chain = clear_matmul_nt(clear_matmul_nt(clear_matmul_nt(A, B), C), D)
-    assert rec_chain == expected_chain, "Depth-3 3-custodian TM-HSS chain mismatch!"
+    assert rec_chain == expected_chain, "Depth-3 zero-oracle 3-custodian TM-HSS chain mismatch!"
 
     # Also verify Type-Y secret invariant <s(Y) * M_out> survived all 3 hops intact:
     rec_s_chain = [
         [
-            center_mod(sh_cur[0][1][i][j] + sh_cur[1][1][i][j] + sh_cur[2][1][i][j], P61)
+            center_mod(sum(sh_cur[c][1][i][j] % P61 for c in range(3)), P61)
             for j in range(n)
         ]
         for i in range(n)
     ]
     assert rec_s_chain == mul_axis_y(s, expected_chain), "Type-Y <s(Y)*U> invariant drifted!"
 
+    # Also verify 2-party zero-round BKS lift on A * B^T:
+    u2_0 = [[rng.randint(-(P61 // 8), P61 // 8) % P61 for _ in range(n)] for _ in range(n)]
+    u2_1 = [[(A[i][j] - center_mod(u2_0[i][j], P61)) % P61 for j in range(n)] for i in range(n)]
+    su2_0 = [[rng.randint(-(P61 // 8), P61 // 8) % P61 for _ in range(n)] for _ in range(n)]
+    su2_1 = [[(su_A[i][j] - center_mod(su2_0[i][j], P61)) % P61 for j in range(n)] for i in range(n)]
+    u2_q = lift_fp61_to_zq_2party_bks_mat((u2_0, u2_1), q)
+    su2_q = lift_fp61_to_zq_2party_bks_mat((su2_0, su2_1), q)
+    w2_parts = [
+        mat_add(trace_contract_gemm(u2_q[c], ct_B_probe[0][0], q), trace_contract_gemm(su2_q[c], ct_B_probe[0][1], q), q)
+        for c in range(2)
+    ]
+    rec_2p = [
+        [center_mod(((w2_parts[0][i][j] + w2_parts[1][i][j] + (delta >> 1)) % q) // delta, P61) for j in range(n)]
+        for i in range(n)
+    ]
+    assert rec_2p == clear_matmul_nt(A, B), "2-party BKS no-wrap lift mismatch!"
+
     # 5. Pointer-Swap Transpose tau: X <-> Y (Falsifier T2 + Path A 1-Sample KS + Path B Alternating Fast Path)
-    sh_A = [(u_sh[c], su_sh[c]) for c in range(3)]
+    sh_A = list(sh_A_init)
     # Local 0-op transpose tau on each party's shares:
     sh_AT_type_x = [(mat_transpose(t_u), mat_transpose(t_su)) for (t_u, t_su) in sh_A]
-    # Verify tau switched the secret from s(Y) to s(X): sum_c t_su^T == s(X) * A^T!
+    # Verify tau switched the secret from s(Y) to s(X): sum_c t_su^T == s(X) * A^T (mod q)!
     sum_su_T = [
-        [sh_AT_type_x[0][1][i][j] + sh_AT_type_x[1][1][i][j] + sh_AT_type_x[2][1][i][j] for j in range(n)]
+        [center_mod(sum(sh_AT_type_x[c][1][i][j] for c in range(3)) % q, q) for j in range(n)]
         for i in range(n)
     ]
     assert sum_su_T == mul_axis_x(s, mat_transpose(A)), "tau did not map <s(Y)*A> to <s(X)*A^T>!"
@@ -589,7 +701,7 @@ def verify_pillar_1_tm_hss() -> Dict[str, object]:
     ct_B = tm_hss_encrypt_matrix(B)
     sh_bad_tau = tm_hss_mult_3party(sh_AT_type_x, ct_B)
     rec_bad_tau = [
-        [center_mod(sum(sh_bad_tau[c][0][i][j] for c in range(3)), P61) for j in range(n)]
+        [center_mod(sum(sh_bad_tau[c][0][i][j] % P61 for c in range(3)), P61) for j in range(n)]
         for i in range(n)
     ]
     expected_AT_BT = clear_matmul_nt(mat_transpose(A), B)
@@ -613,17 +725,14 @@ def verify_pillar_1_tm_hss() -> Dict[str, object]:
     ]
     assert leaked_s_tail == s[1:], "Falsifier T2b: 1D a_ks failed to exhibit Y>=1 secret leak!"
 
-    # Path A (Secure): Restore Type-Y via a SINGLE RLWE key-switch sample (b_ks(X,Y), a_ks(X,Y))
-    # with PRG-seeded FULL-2D a_ks(X,Y) in R'_q!
-    # Every Y^j column (b_ks_j(X), a_ks_j(X)) is now an independent standard RLWE encryption
-    # under s(X) of Delta * s_j, while a_ks compresses to a 32-byte PRG seed (same ~360 KiB key!).
+    # Path A (Secure under Cross-Axis KDM-RLWE Assumption): Restore Type-Y via a SINGLE RLWE key-switch
+    # sample (b_ks(X,Y), a_ks(X,Y)) with PRG-seeded FULL-2D a_ks(X,Y) in R'_q!
     a_ks_2d = [[rng.randrange(q) for _ in range(n)] for _ in range(n)]
     sx_aks_2d = mul_axis_x(s, a_ks_2d, q)
     b_ks_mat = [
         [(delta * s_y_mat[i][j] + e_ks[i][j] - sx_aks_2d[i][j]) % q for j in range(n)]
         for i in range(n)
     ]
-    # Verify full-2D b_ks_mat does NOT leak s[1..n-1] via direct rounding:
     masked_s_tail = [
         (2 * center_mod(b_ks_mat[0][j], q) + delta) // (2 * delta) for j in range(1, n)
     ]
@@ -632,33 +741,26 @@ def verify_pillar_1_tm_hss() -> Dict[str, object]:
     ks_w_parties = []
     for c_idx in range(3):
         tu_x, tsu_x = sh_AT_type_x[c_idx]
-        # Notice t_u is ALREADY a noiseless share of A^T; only t_su needs 1 bivariate RLWE mul!
         ks_c = mat_add(mul_bivariate(tu_x, b_ks_mat, q), mul_bivariate(a_ks_2d, tsu_x, q), q)
         ks_w_parties.append(ks_c)
     ks_su_mod = round_2026_1058_po2_3party_mat((ks_w_parties[0], ks_w_parties[1], ks_w_parties[2]), delta, P61, rng)
-    ks_su_z = reshare_exact_no_wrap_3party(ks_su_mod)
-    sh_AT_restored_y = [(sh_AT_type_x[c][0], ks_su_z[c]) for c in range(3)]
+    ks_su_q = lift_fp61_to_zq_3party_mat(ks_su_mod, delta, rng)
+    sh_AT_restored_y = [(sh_AT_type_x[c][0], ks_su_q[c]) for c in range(3)]
 
     # Verify addition-closure (A^T + C) * B^T after Path A restoration:
-    c_u = reshare_exact_no_wrap_3party(tuple(x[0] for x in share_type_y_3party(C)))  # type: ignore[arg-type]
-    c_su = reshare_exact_no_wrap_3party(tuple(x[1] for x in share_type_y_3party(C)))  # type: ignore[arg-type]
+    sh_C = share_type_y_3party_zq(C)
     sh_sum = [
-        (mat_add(sh_AT_restored_y[c][0], c_u[c]), mat_add(sh_AT_restored_y[c][1], c_su[c]))
+        (mat_add(sh_AT_restored_y[c][0], sh_C[c][0], q), mat_add(sh_AT_restored_y[c][1], sh_C[c][1], q))
         for c in range(3)
     ]
     sh_path_a_out = tm_hss_mult_3party(sh_sum, ct_B)
     rec_path_a = [
-        [center_mod(sum(sh_path_a_out[c][0][i][j] for c in range(3)), P61) for j in range(n)]
+        [center_mod(sum(sh_path_a_out[c][0][i][j] % P61 for c in range(3)), P61) for j in range(n)]
         for i in range(n)
     ]
     assert rec_path_a == clear_matmul_nt(mat_add(mat_transpose(A), C), B), "Path A KS transpose failed!"
 
     # Path B (Kim 2026/1569-Inspired Alternating Two-Axis Fast Path: ZERO key-switches, ZERO NTTs!):
-    # Consume sh_AT_type_x = (<W>, <s(X)*W>) (where W = A^T) directly via (*)_X to compute W^T * B = A * B,
-    # landing DIRECTLY back in Type-Y (<W^T B>, <s(Y)*(W^T B)>)!
-    # Connector ciphertext ct_X->Y under secret s(X^{-1}):
-    #   b0 + s(X^{-1})*a0 == Delta * v_B_colconj + e0
-    #   b1 + s(X^{-1})*a1 == Delta * s(Y^{-1}) * v_B_colconj + e1
     B_colconj = mat_zero(n)
     for k in range(n):
         B_colconj[k][0] = B[k][0] % q
@@ -681,23 +783,196 @@ def verify_pillar_1_tm_hss() -> Dict[str, object]:
         tw, tsw = sh_AT_type_x[c_idx]
         pb0_list.append(mat_add(trace_contract_axis_x_gemm(tw, bx0, q), trace_contract_axis_x_gemm(tsw, ax0, q), q))
         pb1_list.append(mat_add(trace_contract_axis_x_gemm(tw, bx1, q), trace_contract_axis_x_gemm(tsw, ax1, q), q))
-    pb_u = reshare_exact_no_wrap_3party(
-        round_2026_1058_po2_3party_mat((pb0_list[0], pb0_list[1], pb0_list[2]), delta, P61, rng)
+    pb_u = lift_fp61_to_zq_3party_mat(
+        round_2026_1058_po2_3party_mat((pb0_list[0], pb0_list[1], pb0_list[2]), delta, P61, rng),
+        delta,
+        rng,
     )
-    pb_su = reshare_exact_no_wrap_3party(
-        round_2026_1058_po2_3party_mat((pb1_list[0], pb1_list[1], pb1_list[2]), delta, P61, rng)
+    pb_su = lift_fp61_to_zq_3party_mat(
+        round_2026_1058_po2_3party_mat((pb1_list[0], pb1_list[1], pb1_list[2]), delta, P61, rng),
+        delta,
+        rng,
     )
-    rec_pb_u = [[center_mod(sum(pb_u[c][i][j] for c in range(3)), P61) for j in range(n)] for i in range(n)]
-    rec_pb_su = [[center_mod(sum(pb_su[c][i][j] for c in range(3)), P61) for j in range(n)] for i in range(n)]
+    rec_pb_u = [[center_mod(sum(pb_u[c][i][j] % P61 for c in range(3)), P61) for j in range(n)] for i in range(n)]
+    rec_pb_su = [[center_mod(sum(pb_su[c][i][j] % P61 for c in range(3)), P61) for j in range(n)] for i in range(n)]
     expected_AB = [[sum(A[i][k] * B[k][j] for k in range(n)) for j in range(n)] for i in range(n)]
     assert rec_pb_u == expected_AB, "Path B 0-KS alternating contraction value mismatch!"
     assert rec_pb_su == mul_axis_y(s, expected_AB), "Path B 0-KS failed to restore Type-Y <s(Y)*Z>!"
 
+    # 6. Falsifier T3 (Power-of-Two Tensor Subring Splitting) & Odd-Conductor W-Ring Fix:
+    # Prove Z_q[W, Y]/(W^kappa + 1, Y^n + 1) with kappa = 4, n = 8 splits publicly via
+    # W |-> Y^{(n//kappa)*(2*r + 1)} into kappa low-dimension RLWE projections, whereas
+    # odd-conductor C_127^(7) (deg=18, cond=127, gcd(512, 127)=1, N_sec=4,608) and Phi_51(W)
+    # (deg=32, cond=51, gcd(256, 51)=1, N_sec=4,096) have ZERO public subring homomorphisms!
+    kappa_bad = 4
+    s_bad_wy = [[rng.choice((-1, 0, 1)) for _ in range(n)] for _ in range(kappa_bad)]
+    a_bad_wy = [[rng.randrange(q) for _ in range(n)] for _ in range(kappa_bad)]
+    # Product in Z_q[W, Y]/(W^4 + 1, Y^8 + 1):
+    sa_bad = [[0] * n for _ in range(kappa_bad)]
+    for w1 in range(kappa_bad):
+        for w2 in range(kappa_bad):
+            wr = w1 + w2
+            sgn_w = 1 if wr < kappa_bad else -1
+            if wr >= kappa_bad:
+                wr -= kappa_bad
+            for y1 in range(n):
+                for y2 in range(n):
+                    yr = y1 + y2
+                    sgn_y = sgn_w if yr < n else -sgn_w
+                    if yr >= n:
+                        yr -= n
+                    sa_bad[wr][yr] = (sa_bad[wr][yr] + sgn_y * s_bad_wy[w1][y1] * a_bad_wy[w2][y2]) % q
+
+    # Public ring homomorphism phi_0: W |-> Y^{n // kappa} = Y^2 into Z_q[Y]/(Y^8 + 1):
+    def proj_pow2_w(poly_wy: List[List[int]]) -> List[int]:
+        out_y = [0] * n
+        step_y = n // kappa_bad
+        for w_idx in range(kappa_bad):
+            for y_idx in range(n):
+                tot = w_idx * step_y + y_idx
+                q_wrap, rem = divmod(tot, n)
+                sgn = -1 if (q_wrap & 1) else 1
+                out_y[rem] = (out_y[rem] + sgn * poly_wy[w_idx][y_idx]) % q
+        return out_y
+
+    s_proj = proj_pow2_w(s_bad_wy)
+    a_proj = proj_pow2_w(a_bad_wy)
+    sa_proj = proj_pow2_w(sa_bad)
+    # Check 1D negacyclic product s_proj * a_proj == sa_proj AND norm bound ||s_proj||_inf <= kappa_bad!
+    prod_1d = [0] * n
+    for i in range(n):
+        for j in range(n):
+            yr = i + j
+            if yr < n:
+                prod_1d[yr] = (prod_1d[yr] + s_proj[i] * a_proj[j]) % q
+            else:
+                prod_1d[yr - n] = (prod_1d[yr - n] - s_proj[i] * a_proj[j]) % q
+    assert prod_1d == sa_proj, "Falsifier T3: power-of-two W^kappa+1 projection failed to commute!"
+    assert max(abs(center_mod(x, q)) for x in s_proj) <= kappa_bad
+
+    # Verify coprime odd-conductor W-extensions:
+    assert math.gcd(2 * 256, 127) == 1 and 18 * 256 == 4608  # C_127^(7) x Z[zeta_512]
+    assert math.gcd(2 * 128, 51) == 1 and 32 * 128 == 4096   # Phi_51(W) x Z[zeta_256]
+    assert math.gcd(2 * 128, 127) == 1 and 42 * 128 == 5376  # C_127^(3) x Z[zeta_256]
+
+    # Live multi-head TM-HSS verification over C_127^(7) (deg_W = 18, cond = 127) using
+    # exact O(18) Galois-trace pairing Tr_{M/Q}(a * b) = 127 * sum_i a_i b_{(i+9)%18} - 7 * sum(a)*sum(b)!
+    g127 = 3
+    h7 = sorted(pow(g127, 18 * u, 127) for u in range(7))
+    cosets18 = [[(pow(g127, j, 127) * u) % 127 for u in h7] for j in range(18)]
+    res_to_per = {r: j for j, cs in enumerate(cosets18) for r in cs}
+    conj18 = res_to_per[126]
+    assert conj18 == 9
+    c18 = [[[0] * 18 for _ in range(18)] for _ in range(18)]
+    for i in range(18):
+        for j in range(18):
+            cnts = [0] * 18
+            z0 = 0
+            for u_r in cosets18[i]:
+                for v_r in cosets18[j]:
+                    s_r = (u_r + v_r) % 127
+                    if s_r == 0:
+                        z0 += 1
+                    else:
+                        cnts[res_to_per[s_r]] += 1
+            for k in range(18):
+                c18[i][j][k] = (cnts[k] // 7) - z0
+
+    def mul_c127_y(s_yw: List[List[int]], u_yw: List[List[int]], mod: int) -> List[List[int]]:
+        ny = len(s_yw)
+        out_yw = [[0] * 18 for _ in range(ny)]
+        for ys in range(ny):
+            for yu in range(len(u_yw)):
+                yr = ys + yu
+                sgn = 1 if yr < ny else -1
+                if yr >= ny:
+                    yr -= ny
+                dst = out_yw[yr]
+                sv, uv = s_yw[ys], u_yw[yu]
+                for wa in range(18):
+                    va = sv[wa]
+                    if not va:
+                        continue
+                    sva = sgn * va
+                    for wb in range(18):
+                        vb = uv[wb]
+                        if not vb:
+                            continue
+                        ab = sva * vb
+                        rc = c18[wa][wb]
+                        for wk in range(18):
+                            if rc[wk]:
+                                dst[wk] += ab * rc[wk]
+        for y in range(ny):
+            for w in range(18):
+                out_yw[y][w] %= mod
+        return out_yw
+
+    tr_c127_pair = lambda aw, bw, mod: (
+        127 * sum(aw[i] * bw[(i + conj18) % 18] for i in range(18)) - 7 * sum(aw) * sum(bw)
+    ) % mod
+
+    d_sub, ny_sub = 4, 8
+    S_h4 = [[[rng.randint(-15, 15) for _ in range(d_sub)] for _ in range(d_sub)] for _ in range(4)]
+    k_h4 = [[rng.randint(-15, 15) for _ in range(d_sub)] for _ in range(4)]
+    U_pack = [[[S_h4[w][i][z] if w < 4 else 0 for w in range(18)] for z in range(d_sub)] for i in range(d_sub)]
+    s_c127 = [[rng.choice((-1, 0, 1)) for _ in range(18)] for _ in range(ny_sub)]
+    s_c127_conj = [[s_c127[0][w] % q for w in range(18)]] + [
+        [(-s_c127[ny_sub - y][w]) % q for w in range(18)] for y in range(1, ny_sub)
+    ]
+    SU_pack = [mul_c127_y(s_c127, U_pack[i], q) for i in range(d_sub)]
+    inv127_p = pow(127, -1, P61)
+    inv_d_p = pow(delta, -1, P61)
+
+    for h_i in range(4):
+        v_yw = [[0] * 18 for _ in range(ny_sub)]
+        wp, wn = (h_i + conj18) % 18, (17 + conj18) % 18
+        for z in range(d_sub):
+            v_yw[z][wp] = (delta * k_h4[h_i][z]) % q
+            v_yw[z][wn] = (-delta * k_h4[h_i][z]) % q
+        a_yw = [[rng.randrange(q) for _ in range(18)] for _ in range(ny_sub)]
+        e_yw = [[rng.choice((-1, 0, 1)) for _ in range(18)] for _ in range(ny_sub)]
+        sa_yw = mul_c127_y(s_c127_conj, a_yw, q)
+        b_yw = [[(v_yw[y][w] + e_yw[y][w] - sa_yw[y][w]) % q for w in range(18)] for y in range(ny_sub)]
+        # Split into 3 custodian shares in Z_q and run zero-oracle 2026/1058 Po2 rounding!
+        sh0 = [[rng.randrange(q) for _ in range(18)] for _ in range(d_sub)]
+        sh1 = [[rng.randrange(q) for _ in range(18)] for _ in range(d_sub)]
+        u_sh_3 = [
+            sh0,
+            sh1,
+            [[(U_pack[0][z][w] - sh0[z][w] - sh1[z][w]) % q for w in range(18)] for z in range(d_sub)],
+        ]
+        su0_0 = [[rng.randrange(q) for _ in range(18)] for _ in range(ny_sub)]
+        su0_1 = [[rng.randrange(q) for _ in range(18)] for _ in range(ny_sub)]
+        su_sh_3 = [
+            su0_0,
+            su0_1,
+            [[(SU_pack[0][z][w] - su0_0[z][w] - su0_1[z][w]) % q for w in range(18)] for z in range(ny_sub)],
+        ]
+        w_row0 = [
+            (
+                sum(tr_c127_pair(u_sh_3[c][z], b_yw[z], q) for z in range(d_sub))
+                + sum(tr_c127_pair(su_sh_3[c][z], a_yw[z], q) for z in range(ny_sub))
+            )
+            % q
+            for c in range(3)
+        ]
+        y_row0_sh = round_2026_1058_po2_3party_scalar(
+            (w_row0[0], w_row0[1], w_row0[2]), delta, P61, rng, inv_d_p
+        )
+        got_row0 = (sum(y_row0_sh) * inv127_p) % P61
+        exp_row0 = sum(S_h4[h_i][0][z] * k_h4[h_i][z] for z in range(d_sub)) % P61
+        assert got_row0 == exp_row0, f"C_127^(7) 3-custodian contraction mismatch on head {h_i}!"
+
     return {
         "n_verified": n,
         "log2_q": round(math.log2(q), 2),
+        "n_sec_c127_deg18": 18 * 256,
+        "n_sec_phi51_deg32": 32 * 128,
         "falsifier_t0_first_axis_rejected": True,
         "falsifier_t2_unswitched_tau_rejected": True,
+        "falsifier_t3_pow2_subring_split_caught": True,
+        "zero_oracle_3party_riesel_lift_verified": True,
         "depth3_3custodian_chain_exact": True,
         "transpose_path_a_1sample_ks_exact": True,
         "transpose_path_b_0ks_alternating_exact": True,
@@ -1042,6 +1317,20 @@ def verify_pillar_2_projected_epoch() -> Dict[str, object]:
     ytilde6_d128_worst = 128 * 15 * s6_entry_worst
     assert ytilde6_d128_worst < (P61 // 2), "Analytic C=6 bound exceeded P61/2!"
 
+    # Falsifier P7 (Joint HSS Noise ||S^{num} (*) e||_inf < Delta/4 Alignment across SubChunk-C):
+    # At C = 6, ||S_6^{num}||_inf ~ 2^{51.21}, so ||S_6^{num} (*) e||_inf = 128 * s6_entry_worst ~ 2^{58.21}
+    # EXCEEDS compact Delta = 2^28 (2^{26} budget)! Reconcile jointly:
+    #   (a) Compact 89b q = 2^28 * p61 (N_sec = 4,608 C_127^(7) or 4,096 Phi_51): SubChunk-2 (C = 2)
+    #       has s2_entry_worst = 603,168 < 2^{19.21}, ||S_2^{num} (*) e||_inf = 77,205,504 < 2^27 = Delta/2!
+    #   (b) Native 2-word (u64, u64) 125b q = 2^64 * p61 (N_sec = 5,376 C_127^(3) or 9,216 C_127^(7)):
+    #       SubChunk-6 (C = 6) satisfies ||S_6^{num} (*) e||_inf < 2^{59.8} < 2^62 = Delta/4!
+    noise_c6_ternary = 128 * s6_entry_worst
+    assert noise_c6_ternary > (1 << 26), "Falsifier P7: C=6 noise unexpectedly fit compact Delta=2^28!"
+    assert noise_c6_ternary < (1 << 62), "SubChunk-6 noise exceeded Delta=2^64 / 4!"
+    s2_entry_worst = (63 ** 2) * 32 + 2 * 64 * 8 * 15 * 31
+    noise_c2_ternary = 128 * s2_entry_worst
+    assert noise_c2_ternary < (1 << 27), "SubChunk-2 noise exceeded Delta=2^28 / 2!"
+
     # Live SubChunk-6 Simulation (d_sc = 16, C = 6):
     C_chunk = 6
     d_sc = 16
@@ -1179,12 +1468,15 @@ def price_end_to_end_dark_gdn() -> Dict[str, object]:
     m1_hss_compute_ms = (32 * 4 * 0.5 * 8192 * 13 * 2) / 8.4e9 * 1000.0  # ~1.62 ms/step
 
     # --- 2. 2026/1058 89-Bit Po2 1-Round Crossing + 2025/1223 Silent Ring-LPN PCG ---
-    # Crossing scalars per step across 16 heads: p_t (2,048) + y_t (2,048) = 4,096 scalars
-    # (vs 32 * 3 * 8,192 = 786,432 scalars in HoistedB61 E2S/S2E -> 192x reduction!).
-    crossing_scalars = 2 * H * d  # 4,096
-    # Online wire: each of 3 custodians broadcasts 28-bit masked remainder (4 B aligned) -> 12 B/scalar total:
-    online_wire_kib = (crossing_scalars * 3 * 4) / 1024.0  # 48.0 KiB total (16.0 KiB/custodian), 1 round!
-    lan_1round_ms = 0.30  # 1 co-located custodian LAN RTT + 0.05 ms local modular arithmetic
+    # Crossing scalars per step across 16 heads (public/committed gates alpha_t, beta_t; encrypted k_t, q_t):
+    #   - 2 Po2->Fp61 roundings on p_t (2,048) + y_t (2,048) = 4,096 scalars (48.0 KiB wire, 1 round)
+    #   - 1 Riesel-slice Fp61->Zq lift on u_t = v_t - p_t (2,048 scalars, 36.0 KiB wire)
+    # (vs 32 * 3 * 8,192 = 786,432 scalars in HoistedB61 E2S/S2E -> >128x scalar reduction!).
+    # Secret-gate extension (if alpha_t is encrypted per head): adds 1 scalar*matrix crossing or
+    # 16 head-level gate ciphertexts (+16 d^2 MACs/step).
+    crossing_scalars = 2 * H * d  # 4,096 rounding + 2,048 u_t lift
+    online_wire_kib = (crossing_scalars * 3 * 4 + (H * d) * 3 * 6) / 1024.0  # 84.0 KiB total across 3 custodians
+    lan_crossing_ms = 0.55  # Po2 rounding + Riesel-slice u_t lift over co-located LAN/Unix sockets
 
     # Offline preprocessing via Li-Xing-Yao-Yuan 2025/1223 PCG over GR(2^28, 4) + SPFSS:
     # Seed size from Theorem 6.1 / Table 3 (~1.7 bits/correlation for Z_{2^28} + F_{p61} lift):
@@ -1218,7 +1510,7 @@ def price_end_to_end_dark_gdn() -> Dict[str, object]:
         stream_naive_ms = nib_step_naive * ms_per_nibble_stream
         # Epoch-end 1 folded WHIR on 4.29M nibbles (~920 ms) + CP-SNARK (~450 ms) = 1,370 ms / T:
         epoch_end_naive_ms = 1370.0 / T
-        tot_naive_ms = tm_hss_compute_ms + lan_1round_ms + stream_naive_ms + epoch_end_naive_ms
+        tot_naive_ms = tm_hss_compute_ms + lan_crossing_ms + stream_naive_ms + epoch_end_naive_ms
         regimes["per_step_matrix_rounded_no_adjoint"][T] = {
             "total_ms": round(tot_naive_ms, 2),
             "speedup_vs_66_5s": round((baseline_s * 1000.0) / tot_naive_ms, 1),
@@ -1226,12 +1518,12 @@ def price_end_to_end_dark_gdn() -> Dict[str, object]:
             "proof_kib_per_step": round(340.0 / T, 2),
         }
 
-        # (B) Single-Limb p61 SubChunk-6 Adjoint (checkpoints every C=6 steps, 0 intra-chunk matrices,
-        # strictly Hole-B-safe on y_tilde_6 = (S_6^{num})^T q_6 at d = 128!):
+        # (B) 125b (q = 2^64 * p61, N_sec = 5,376 C_127^(3)) SubChunk-6 Adjoint (checkpoints every C=6 steps,
+        # strictly Hole-B-safe on y_tilde_6 AND noise-safe ||S_6^{num} (*) e||_inf < 2^62 = Delta/4!):
         nib_step_sc6 = vec_nibbles_per_step + (checkpoint_nibbles // 6)  # 797,354 nibbles/step
         stream_sc6_ms = nib_step_sc6 * ms_per_nibble_stream + adjoint_ext5_scan_ms
         epoch_end_sc6_ms = 1180.0 / T  # 1 folded checkpoint WHIR + CP-SNARK
-        tot_sc6_ms = tm_hss_compute_ms + lan_1round_ms + stream_sc6_ms + epoch_end_sc6_ms
+        tot_sc6_ms = tm_hss_compute_ms * 1.15 + lan_crossing_ms + stream_sc6_ms + epoch_end_sc6_ms
         regimes["subchunk6_single_limb_p61_adjoint"][T] = {
             "total_ms": round(tot_sc6_ms, 2),
             "speedup_vs_66_5s": round((baseline_s * 1000.0) / tot_sc6_ms, 1),
@@ -1244,11 +1536,11 @@ def price_end_to_end_dark_gdn() -> Dict[str, object]:
         stream_wy_ms = vec_nibbles_per_step * ms_per_nibble_stream + adjoint_ext5_scan_ms  # ~0.61 ms/step!
         # Boundary (S_0, S_T, R_ep) committed ONCE per T-step epoch (~1,120 ms / T):
         epoch_end_wy_ms = 1120.0 / T
-        tot_wy_ms = tm_hss_compute_ms + lan_1round_ms + stream_wy_ms + epoch_end_wy_ms
+        tot_wy_ms = tm_hss_compute_ms + lan_crossing_ms + stream_wy_ms + epoch_end_wy_ms
         regimes["full_epoch_wy_adjoint_tm_hss"][T] = {
             "total_ms": round(tot_wy_ms, 2),
             "compute_ms": round(tm_hss_compute_ms, 3),
-            "crossing_ms": round(lan_1round_ms, 3),
+            "crossing_ms": round(lan_crossing_ms, 3),
             "stream_prove_ms": round(stream_wy_ms, 3),
             "epoch_end_amortized_ms": round(epoch_end_wy_ms, 3),
             "speedup_vs_66_5s": round((baseline_s * 1000.0) / tot_wy_ms, 1),

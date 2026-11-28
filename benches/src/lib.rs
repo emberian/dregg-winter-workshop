@@ -7,11 +7,18 @@
 //!      8-byte and 17-byte coprime byte-sliced SIMD CRT vs 64-bit modular GEMM vs
 //!      `N = 8192` radix-2 NTT + automorphism key-switching, scaled to the 36-matrix
 //!      Gentry-Lee `C_{127}^{(7)}` Gaussian-period subring block).
-//!   3. End-to-end 3-custodian `Qwen3.5-0.8B` (`16` heads x `128x128`) `Dark-GDN`
-//!      continual step: Traced-Axis Bivariate `TM-HSS` vs 1D Reversed-Column `M1`,
-//!      Damgard-Kolby-Orlandi-Pawlak (2026/1058) 88-bit divisible-modulus carry-extracted
-//!      rounding (`q = 2^88 = 2^40 * 2^48`), and `T = 64` Reverse-Time Adjoint
-//!      Projected-State Epoch Verifier + 17-round Streaming `B61Ext5` Sumcheck.
+//!   3. End-to-end semi-honest 3-custodian `Qwen3.5-0.8B` (`16` heads x `128x128`) `Dark-GDN`
+//!      continual step over `q = 2^27 * p61`:
+//!      - Odd-conductor index-7 Gaussian-period `C_{127}^{(7)}` (`deg_W = 18`, `n_Y = 256`,
+//!        `N_sec = 4,608`, `gcd(512, 127) = 1`) dual-share `TM-HSS` vs 1D Reversed-Column `M1`
+//!        (`N = 32,768`), executing BOTH encrypted `⊛` contractions (`p_t = S_{t-1}^T k_t` and
+//!        `y_t = S_t^T q_t`),
+//!      - Zero-oracle Damgard et al. (2026/1058) 1-round `Po2 -> F_{p61}` carry rounding across
+//!        all `4,096` vector coordinates with fresh non-reused correlations,
+//!      - Zero-oracle 3-custodian Riesel-61 7-bit top-slice share lift `[u_t]_{p61} -> [u_t]_q`
+//!        and zero-leakage rank-1 Beaver dual-share update,
+//!      - `T = 64` Reverse-Time Adjoint Projected-State Epoch Verifier checking both `p_t` and `y_t`
+//!        + 17-round Streaming `B61Ext5` Sumcheck bound to the epoch inner-product factors.
 
 pub const P61: u64 = (1u64 << 61) - (1u64 << 54) + 1; // 0x1fc0_0000_0000_0001
 pub const TWO_P61: u64 = P61 << 1;
@@ -68,12 +75,13 @@ pub fn sub_p61(a: u64, b: u64) -> u64 {
     if a >= b { a - b } else { a + P61 - b }
 }
 
-/// Zero-multiplier constant-time reduction modulo `p61 = 127 * 2^54 + 1`
-/// for any `x < 2 * p61^2` (`x < 2^122.97`).
+/// Multiplier-free constant-time reduction modulo `p61 = 127 * 2^54 + 1`
+/// for any `x <= 2 * p61^2 - 2 * p61` (covers all products `(p61 - 1)^2` and
+/// 128-deep lazy folded sums `< 2^122.01 < 1.02 * p61^2`).
 ///
 /// Uses `x = 2^54 * (128 * u + c1) + c0` and a pure 64-bit shift-only Mersenne-7
 /// quotient `q_sub = floor((u + c1) / 127)` (accurate within `0..=1`), yielding
-/// `x - q * p61 = (r << 54) + c0 - q` with ZERO integer multiplications.
+/// `x - q * p61 = (r << 54) + c0 - q` with zero integer multiplications.
 #[inline(always)]
 pub fn reduce_p61_lt_2p61sq(x: u128) -> u64 {
     let lo = x as u64;
@@ -205,6 +213,7 @@ impl Mont64Ctx {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct B61Ext5(pub [u64; 5]);
 
+#[allow(clippy::should_implement_trait)]
 impl B61Ext5 {
     pub const ZERO: Self = Self([0; 5]);
     pub const ONE: Self = Self([1, 0, 0, 0, 0]);
@@ -334,7 +343,7 @@ pub const OZAKI_M8_PROD: u64 = 256 * 255 * 253 * 251 * 247 * 241 * 239 * 233;
 pub const Q28_RNS: u32 = 268_435_399; // 28-bit prime; 128 * Q28^2 < OZAKI_M8_PROD
 
 pub const OZAKI_M17: [u32; 17] = [
-    256, 255, 253, 251, 247, 241, 239, 233, 229, 227, 223, 217, 211, 199, 197, 193, 191,
+    256, 255, 253, 251, 247, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181,
 ];
 
 fn mod_inv_u32(a: u32, m: u32) -> u32 {
@@ -510,12 +519,12 @@ unsafe fn gemm_u8_bt_256_asimd_dotprod(a: &[u8], bt: &[u8], c_out: &mut [u32]) {
             let mut c33 = vdupq_n_u32(0);
 
             for kb in (0..256).step_by(16) {
-                let a0 = vld1q_u8(a_ptr.add((ib + 0) * 256 + kb));
+                let a0 = vld1q_u8(a_ptr.add(ib * 256 + kb));
                 let a1 = vld1q_u8(a_ptr.add((ib + 1) * 256 + kb));
                 let a2 = vld1q_u8(a_ptr.add((ib + 2) * 256 + kb));
                 let a3 = vld1q_u8(a_ptr.add((ib + 3) * 256 + kb));
 
-                let b0 = vld1q_u8(b_ptr.add((jb + 0) * 256 + kb));
+                let b0 = vld1q_u8(b_ptr.add(jb * 256 + kb));
                 let b1 = vld1q_u8(b_ptr.add((jb + 1) * 256 + kb));
                 let b2 = vld1q_u8(b_ptr.add((jb + 2) * 256 + kb));
                 let b3 = vld1q_u8(b_ptr.add((jb + 3) * 256 + kb));
@@ -541,22 +550,22 @@ unsafe fn gemm_u8_bt_256_asimd_dotprod(a: &[u8], bt: &[u8], c_out: &mut [u32]) {
                 c33 = vdotq_u32(c33, a3, b3);
             }
 
-            *c_ptr.add((ib + 0) * 256 + jb + 0) = vaddvq_u32(c00);
-            *c_ptr.add((ib + 0) * 256 + jb + 1) = vaddvq_u32(c01);
-            *c_ptr.add((ib + 0) * 256 + jb + 2) = vaddvq_u32(c02);
-            *c_ptr.add((ib + 0) * 256 + jb + 3) = vaddvq_u32(c03);
+            *c_ptr.add(ib * 256 + jb) = vaddvq_u32(c00);
+            *c_ptr.add(ib * 256 + jb + 1) = vaddvq_u32(c01);
+            *c_ptr.add(ib * 256 + jb + 2) = vaddvq_u32(c02);
+            *c_ptr.add(ib * 256 + jb + 3) = vaddvq_u32(c03);
 
-            *c_ptr.add((ib + 1) * 256 + jb + 0) = vaddvq_u32(c10);
+            *c_ptr.add((ib + 1) * 256 + jb) = vaddvq_u32(c10);
             *c_ptr.add((ib + 1) * 256 + jb + 1) = vaddvq_u32(c11);
             *c_ptr.add((ib + 1) * 256 + jb + 2) = vaddvq_u32(c12);
             *c_ptr.add((ib + 1) * 256 + jb + 3) = vaddvq_u32(c13);
 
-            *c_ptr.add((ib + 2) * 256 + jb + 0) = vaddvq_u32(c20);
+            *c_ptr.add((ib + 2) * 256 + jb) = vaddvq_u32(c20);
             *c_ptr.add((ib + 2) * 256 + jb + 1) = vaddvq_u32(c21);
             *c_ptr.add((ib + 2) * 256 + jb + 2) = vaddvq_u32(c22);
             *c_ptr.add((ib + 2) * 256 + jb + 3) = vaddvq_u32(c23);
 
-            *c_ptr.add((ib + 3) * 256 + jb + 0) = vaddvq_u32(c30);
+            *c_ptr.add((ib + 3) * 256 + jb) = vaddvq_u32(c30);
             *c_ptr.add((ib + 3) * 256 + jb + 1) = vaddvq_u32(c31);
             *c_ptr.add((ib + 3) * 256 + jb + 2) = vaddvq_u32(c32);
             *c_ptr.add((ib + 3) * 256 + jb + 3) = vaddvq_u32(c33);
@@ -602,13 +611,13 @@ unsafe fn gemm_u8_bt_256_avx2(a: &[u8], bt: &[u8], c_out: &mut [u32]) {
             let mut c13 = _mm256_setzero_si256();
 
             for kb in (0..256).step_by(16) {
-                let a0_128 = _mm_loadu_si128(a_ptr.add((ib + 0) * 256 + kb) as *const __m128i);
+                let a0_128 = _mm_loadu_si128(a_ptr.add(ib * 256 + kb) as *const __m128i);
                 let a1_128 = _mm_loadu_si128(a_ptr.add((ib + 1) * 256 + kb) as *const __m128i);
                 let a0 = _mm256_cvtepu8_epi16(a0_128);
                 let a1 = _mm256_cvtepu8_epi16(a1_128);
 
                 let b0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                    b_ptr.add((jb + 0) * 256 + kb) as *const __m128i,
+                    b_ptr.add(jb * 256 + kb) as *const __m128i,
                 ));
                 let b1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(
                     b_ptr.add((jb + 1) * 256 + kb) as *const __m128i,
@@ -631,12 +640,12 @@ unsafe fn gemm_u8_bt_256_avx2(a: &[u8], bt: &[u8], c_out: &mut [u32]) {
                 c13 = _mm256_add_epi32(c13, _mm256_madd_epi16(a1, b3));
             }
 
-            *c_ptr.add((ib + 0) * 256 + jb + 0) = hsum_epi32(c00);
-            *c_ptr.add((ib + 0) * 256 + jb + 1) = hsum_epi32(c01);
-            *c_ptr.add((ib + 0) * 256 + jb + 2) = hsum_epi32(c02);
-            *c_ptr.add((ib + 0) * 256 + jb + 3) = hsum_epi32(c03);
+            *c_ptr.add(ib * 256 + jb) = hsum_epi32(c00);
+            *c_ptr.add(ib * 256 + jb + 1) = hsum_epi32(c01);
+            *c_ptr.add(ib * 256 + jb + 2) = hsum_epi32(c02);
+            *c_ptr.add(ib * 256 + jb + 3) = hsum_epi32(c03);
 
-            *c_ptr.add((ib + 1) * 256 + jb + 0) = hsum_epi32(c10);
+            *c_ptr.add((ib + 1) * 256 + jb) = hsum_epi32(c10);
             *c_ptr.add((ib + 1) * 256 + jb + 1) = hsum_epi32(c11);
             *c_ptr.add((ib + 1) * 256 + jb + 2) = hsum_epi32(c12);
             *c_ptr.add((ib + 1) * 256 + jb + 3) = hsum_epi32(c13);
@@ -697,8 +706,8 @@ pub fn ozaki8_gemm_256(a: &[u32], b: &[u32], q: u32, tbl: &Ozaki8Tables, out: &m
             }
         }
         let mut val_u64 = v[0] as u64;
-        for r in 1..8 {
-            val_u64 += (v[r] as u64) * tbl.step_weights[r];
+        for (&vr, &w) in v[1..].iter().zip(&tbl.step_weights[1..]) {
+            val_u64 += (vr as u64) * w;
         }
         out[idx] = if val_u64 <= half_m8 {
             (val_u64 % q_u64) as u32
@@ -755,8 +764,8 @@ pub fn ozaki17_gemm_256_p61(a: &[u64], b: &[u64], tbl: &Ozaki17Tables, out: &mut
             }
         }
         let mut acc_mod: u128 = v[0] as u128;
-        for r in 1..17 {
-            acc_mod += (v[r] as u128) * (tbl.weights_mod_p61[r] as u128);
+        for (&vr, &w) in v[1..].iter().zip(&tbl.weights_mod_p61[1..]) {
+            acc_mod += (vr as u128) * (w as u128);
         }
         out[idx] = reduce_p61_lt_2p61sq(acc_mod);
     }
@@ -943,6 +952,7 @@ impl NegacyclicNtt {
     }
 
     /// RLWE Automorphism `X -> X^gal` + `d_gad = 3` RNS/gadget key-switching step (`N = 8192`).
+    #[allow(clippy::too_many_arguments)]
     pub fn automorphism_keyswitch(
         &self,
         ct_c0: &[u64],
@@ -1000,432 +1010,1385 @@ impl NegacyclicNtt {
 }
 
 // ============================================================================
-// 3. System Bench 3: 3-Custodian Qwen3.5-0.8B Dark-GDN (`16` Heads x `128x128`)
+// 3. System Bench 3: Honest 3-Custodian Qwen3.5-0.8B Dark-GDN (`q = 2^27 * p61`)
 // ============================================================================
 
 pub const GDN_HEADS: usize = 16;
 pub const GDN_DIM: usize = 128;
+pub const GDN_NY: usize = 256;
+pub const C127_DEG: usize = 18;
+pub const TM_N_SEC: usize = C127_DEG * GDN_NY; // 4,608; gcd(512, 127) == 1 (zero splitting!)
 pub const GDN_EPOCH_STEPS: usize = 64;
 
-pub const MASK88: u128 = (1u128 << 88) - 1;
-pub const MASK48: u64 = (1u64 << 48) - 1;
-pub const MASK40: u64 = (1u64 << 40) - 1;
-pub const DELTA40_SHIFT: u32 = 40;
+pub const DELTA27: u64 = 1u64 << 27;
+pub const MASK27: u64 = DELTA27 - 1;
+pub const HALF27: u64 = DELTA27 >> 1;
+pub const QUARTER27: u64 = DELTA27 >> 2;
+// 2^{-27} mod p61 (`2^27 * (p61 - 127 * 2^27) = 2^27 * p61 - (p61 - 1) == 1 mod p61`)
+// and p61^{-1} mod 2^27 (`p61 == 1 mod 2^54` -> inv == 1).
+pub const INV_DELTA27_P61: u64 = P61 - (127u64 << 27);
 
-/// Negacyclic polynomial multiplication in `Z_{2^88}[Y] / (Y^d + 1)` (`d = 128`),
-/// used in startup self-tests to verify the exact Traced-Axis Bivariate `TM-HSS`
-/// associativity identity `((s(Y) u) * v) == u * (s(Y^{-1}) v) (mod 2^88)`.
-pub fn negacyclic_mul_u88(a: &[u128], b: &[u128]) -> Vec<u128> {
-    let d = a.len();
-    assert_eq!(b.len(), d);
-    let mut out = vec![0u128; d];
-    for i in 0..d {
-        for j in 0..d {
-            let prod = a[i].wrapping_mul(b[j]) & MASK88;
-            if i + j < d {
-                out[i + j] = out[i + j].wrapping_add(prod) & MASK88;
+/// Exact compile-time Hensel/CRT period evaluations `omega_0..omega_17` of the index-7
+/// Gaussian-period subring `O_M = C_{127}^{(7)}` (`deg = 18`, conductor `127`) modulo `2^27` and `p61`.
+pub const C127_OMEGA_D27: [u64; C127_DEG] = [
+    126_316_608, 87_730_902, 71_695_334, 75_902_779, 14_707_263, 110_258_608,
+    82_760_731, 129_165_223, 38_263_933, 82_554_089, 117_212_589, 99_009_996,
+    102_411_051, 39_576_250, 121_788_260, 85_436_708, 68_351_206, 23_253_477,
+];
+pub const C127_OMEGA_P61: [u64; C127_DEG] = [
+    481_733_779_344_616_470, 903_717_472_011_722_908, 1_759_140_970_985_718_766,
+    403_932_469_915_682_070, 1_594_480_613_687_092_913, 872_994_261_770_212_932,
+    707_249_492_338_211_582, 2_067_414_908_805_983_290, 2_213_691_417_066_987_663,
+    31_469_366_044_722_733, 1_604_706_030_035_271_666, 1_890_765_772_733_421_749,
+    1_199_772_856_093_687_105, 1_828_929_575_790_201_800, 156_289_158_610_186_157,
+    807_650_598_584_254_674, 578_164_438_530_007_266, 1_488_354_313_989_925_976,
+];
+
+/// Slot weights `w_{L_0}[l] = -127^{-1} * (omega_{(l+9)%18} - 7)` implementing the exact
+/// `Z`-linear coefficient extractor `L_0(sum_w x_w eta_w) = -x_0` (`L_0(1_{O_M}) == +1`) in slot space.
+pub const C127_W0_D27: [u64; C127_DEG] = [
+    37_395_938, 57_202_854, 56_289_349, 45_694_244, 123_337_779, 31_802_845,
+    114_522_013, 111_486_047, 50_544_862, 107_859_129, 119_788_111, 35_367_775,
+    32_164_148, 44_271_160, 122_781_225, 64_871_956, 118_405_024, 68_392_822,
+];
+pub const C127_W0_P61: [u64; C127_DEG] = [
+    864_443_338_171_318_518, 2_185_121_137_605_343_217, 1_083_990_389_608_059_121,
+    206_725_751_750_841_390, 1_228_592_476_872_444_284, 70_826_970_741_784_738,
+    1_290_677_239_150_543_363, 67_505_118_143_990_871, 204_453_456_806_776_517,
+    1_977_790_656_678_100_001, 2_064_539_942_984_036_642, 1_373_257_181_521_563_802,
+    176_963_414_465_562_501, 1_698_812_892_938_685_387, 1_848_609_075_911_524_566,
+    1_958_000_543_893_077_898, 1_532_959_414_265_797_213, 757_188_494_828_457_693,
+];
+
+/// Two-word CRT element of `Z_q = Z_{2^27 * p61}`: `(x mod 2^27, x mod p61)`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Q27P61(pub u64, pub u64);
+
+#[allow(clippy::should_implement_trait)]
+impl Q27P61 {
+    pub const ZERO: Self = Self(0, 0);
+
+    #[inline(always)]
+    pub fn from_signed(x: i64) -> Self {
+        let r_d = (x as u64) & MASK27;
+        let r_p = x.rem_euclid(P61 as i64) as u64;
+        Self(r_d, r_p)
+    }
+
+    #[inline(always)]
+    pub fn rand(rng: &mut SplitMix64) -> Self {
+        Self(rng.next_u64() & MASK27, rng.next_p61())
+    }
+
+    #[inline(always)]
+    pub fn add(self, b: Self) -> Self {
+        Self((self.0 + b.0) & MASK27, add_p61(self.1, b.1))
+    }
+
+    #[inline(always)]
+    pub fn sub(self, b: Self) -> Self {
+        Self(self.0.wrapping_sub(b.0) & MASK27, sub_p61(self.1, b.1))
+    }
+
+    #[inline(always)]
+    pub fn mul(self, b: Self) -> Self {
+        Self(self.0.wrapping_mul(b.0) & MASK27, mul_p61(self.1, b.1))
+    }
+}
+
+/// Lazy 64-MAC dot product over `Z_{2^27 * p61}` (`64 * (p61 - 1)^2 < 2^127.98 < 2^128`).
+#[inline]
+pub fn dot_q27p61(a: &[Q27P61], b: &[Q27P61]) -> Q27P61 {
+    assert_eq!(a.len(), b.len());
+    let mut acc_d: u64 = 0;
+    let mut total_p: u64 = 0;
+    let mut idx = 0;
+    let n = a.len();
+    while idx + 64 <= n {
+        let mut acc_p: u128 = 0;
+        for k in 0..64 {
+            let x = a[idx + k];
+            let y = b[idx + k];
+            acc_d = acc_d.wrapping_add(x.0.wrapping_mul(y.0));
+            acc_p += (x.1 as u128) * (y.1 as u128);
+        }
+        total_p = add_p61(total_p, reduce_p61_u128(acc_p));
+        idx += 64;
+    }
+    if idx < n {
+        let mut acc_p: u128 = 0;
+        for k in idx..n {
+            let x = a[k];
+            let y = b[k];
+            acc_d = acc_d.wrapping_add(x.0.wrapping_mul(y.0));
+            acc_p += (x.1 as u128) * (y.1 as u128);
+        }
+        total_p = add_p61(total_p, reduce_p61_u128(acc_p));
+    }
+    Q27P61(acc_d & MASK27, total_p)
+}
+
+/// Negacyclic polynomial multiplication in `Z_q[Y]/(Y^n + 1)` (`n = 256` per `C_{127}^{(7)}` slot).
+pub fn negacyclic_mul_q27p61(a: &[Q27P61], b: &[Q27P61]) -> Vec<Q27P61> {
+    let n = a.len();
+    assert_eq!(b.len(), n);
+    let mut out = vec![Q27P61::ZERO; n];
+    for (i, &x) in a.iter().enumerate() {
+        if x == Q27P61::ZERO {
+            continue;
+        }
+        for (j, &y) in b.iter().enumerate() {
+            let p = x.mul(y);
+            if i + j < n {
+                out[i + j] = out[i + j].add(p);
             } else {
-                out[i + j - d] = out[i + j - d].wrapping_sub(prod) & MASK88;
+                out[i + j - n] = out[i + j - n].sub(p);
             }
         }
     }
     out
 }
 
-/// Negacyclic conjugation `f(Y) -> f(Y^{-1})` in `Z_{2^88}[Y] / (Y^d + 1)`.
-pub fn negacyclic_conj_u88(a: &[u128]) -> Vec<u128> {
-    let d = a.len();
-    let mut out = vec![0u128; d];
-    out[0] = a[0] & MASK88;
-    for k in 1..d {
-        out[d - k] = 0u128.wrapping_sub(a[k]) & MASK88;
+/// Negacyclic conjugation `f(Y) -> f(Y^{-1})` in `Z_q[Y]/(Y^n + 1)`.
+pub fn negacyclic_conj_q27p61(a: &[Q27P61]) -> Vec<Q27P61> {
+    let n = a.len();
+    let mut out = vec![Q27P61::ZERO; n];
+    out[0] = a[0];
+    for k in 1..n {
+        out[n - k] = Q27P61::ZERO.sub(a[k]);
     }
     out
 }
 
-/// Preprocessed correlated randomness tuple for Damgard et al. (2026/1058)
-/// 88-bit divisible-modulus 3-custodian carry-extracted rounding (`q = 2^88 = 2^40 * 2^48`).
-#[derive(Clone, Copy)]
-pub struct Dkop88CorrRand {
-    pub r_d: [u64; 3],    // shares of r in [0, 2^39) mod 2^40
-    pub r_q: [u128; 3],   // shares of r mod 2^88
-    pub b_d: [u64; 3],    // shares of bit b in {0, 1} mod 2^40
-    pub b_q: [u128; 3],   // shares of bit b mod 2^88
-    pub rm_t: [u64; 3],   // shares of output mask r_m mod 2^48
-    pub drm_q: [u128; 3], // shares of (2^40 * r_m) mod 2^88
+/// Exact multiplication tensor `c18[i][j][k]` of the index-7 Gaussian-period basis
+/// `(eta_0, ..., eta_17)` of `O_M = C_{127}^{(7)}` (`deg = 18`, odd conductor `127`):
+/// `eta_i * eta_j = sum_{k=0}^{17} c18[i][j][k] * eta_k` over `Z`, with `conj18 = 9` (`-1 in C_9`).
+pub struct C127PeriodTable {
+    pub c18: [[[i8; C127_DEG]; C127_DEG]; C127_DEG],
 }
 
-impl Dkop88CorrRand {
-    pub fn sample(rng: &mut SplitMix64) -> Self {
-        let r_val = rng.next_u64() & ((1u64 << 39) - 1);
-        let b_val = rng.next_u64() & 1;
-        let rm_val = rng.next_u64() & MASK48;
+impl Default for C127PeriodTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-        let rd0 = rng.next_u64() & MASK40;
-        let rd1 = rng.next_u64() & MASK40;
-        let rd2 = r_val.wrapping_sub(rd0).wrapping_sub(rd1) & MASK40;
+impl C127PeriodTable {
+    pub const CONJ_SHIFT: usize = 9;
+    /// `127^{-1} mod p61`: since `p61 = 127 * 2^54 + 1`, `127 * (-2^54) == 1 (mod p61)`!
+    pub const INV127_P61: u64 = P61 - (1u64 << 54);
 
-        let rq0 = rng.next_u128() & MASK88;
-        let rq1 = rng.next_u128() & MASK88;
-        let rq2 = (r_val as u128).wrapping_sub(rq0).wrapping_sub(rq1) & MASK88;
+    pub fn new() -> Self {
+        const G: u64 = 3;
+        let mut h7 = [0usize; 7];
+        for (u, slot) in h7.iter_mut().enumerate() {
+            *slot = mod_pow_u64(G, (18 * u) as u64, 127) as usize;
+        }
+        let mut cosets = [[0usize; 7]; C127_DEG];
+        let mut res_to_per = [0usize; 127];
+        for (j, cs) in cosets.iter_mut().enumerate() {
+            let gj = mod_pow_u64(G, j as u64, 127) as usize;
+            for u in 0..7 {
+                let r = (gj * h7[u]) % 127;
+                cs[u] = r;
+                res_to_per[r] = j;
+            }
+        }
+        assert_eq!(res_to_per[126], Self::CONJ_SHIFT);
 
-        let bd0 = rng.next_u64() & MASK40;
-        let bd1 = rng.next_u64() & MASK40;
-        let bd2 = b_val.wrapping_sub(bd0).wrapping_sub(bd1) & MASK40;
+        let mut c18 = [[[0i8; C127_DEG]; C127_DEG]; C127_DEG];
+        for i in 0..C127_DEG {
+            for j in 0..C127_DEG {
+                let mut cnts = [0i32; C127_DEG];
+                let mut z0 = 0i32;
+                for &ur in &cosets[i] {
+                    for &vr in &cosets[j] {
+                        let sr = (ur + vr) % 127;
+                        if sr == 0 {
+                            z0 += 1;
+                        } else {
+                            cnts[res_to_per[sr]] += 1;
+                        }
+                    }
+                }
+                for k in 0..C127_DEG {
+                    c18[i][j][k] = ((cnts[k] / 7) - z0) as i8;
+                }
+            }
+        }
+        Self { c18 }
+    }
+}
 
-        let bq0 = rng.next_u128() & MASK88;
-        let bq1 = rng.next_u128() & MASK88;
-        let bq2 = (b_val as u128).wrapping_sub(bq0).wrapping_sub(bq1) & MASK88;
+/// Exact coset-table `W`-convolution x negacyclic `Y`-convolution in `O_{M,q}[Y]/(Y^{n_y} + 1)`
+/// (`O_M = C_{127}^{(7)}`, `deg_W = 18`, `gcd(2 * n_y, 127) = 1`) directly in the Gaussian-period basis.
+pub fn c127_mul_period_y(
+    tbl: &C127PeriodTable,
+    s_yw: &[[Q27P61; C127_DEG]],
+    u_yw: &[[Q27P61; C127_DEG]],
+) -> Vec<[Q27P61; C127_DEG]> {
+    let ny = s_yw.len();
+    assert!(u_yw.len() <= ny);
+    let mut acc_d = vec![[0u64; C127_DEG]; ny];
+    let mut acc_p = vec![[0u128; C127_DEG]; ny];
 
-        let rmt0 = rng.next_u64() & MASK48;
-        let rmt1 = rng.next_u64() & MASK48;
-        let rmt2 = rm_val.wrapping_sub(rmt0).wrapping_sub(rmt1) & MASK48;
+    for (yu, uv) in u_yw.iter().enumerate() {
+        // Precompute W-multiplication of uv[0..18] against all 18 basis elements eta_{wa}:
+        // prod_u[wa][wk] = sum_{wb} c18[wa][wb][wk] * uv[wb] in Q27P61!
+        let mut prod_u = [[Q27P61::ZERO; C127_DEG]; C127_DEG];
+        let mut any_u = false;
+        for v in uv {
+            if *v != Q27P61::ZERO {
+                any_u = true;
+                break;
+            }
+        }
+        if !any_u {
+            continue;
+        }
+        for (wa, row_pu) in prod_u.iter_mut().enumerate() {
+            for (wk, dst_pu) in row_pu.iter_mut().enumerate() {
+                let mut sd = 0u64;
+                let mut sp = 0i128;
+                for (wb, &uv_b) in uv.iter().enumerate() {
+                    let c = tbl.c18[wa][wb][wk] as i128;
+                    if c != 0 {
+                        sd = sd.wrapping_add((c as i64 as u64).wrapping_mul(uv_b.0));
+                        sp += c * (uv_b.1 as i128);
+                    }
+                }
+                let rem_p = sp.rem_euclid(P61 as i128) as u64;
+                *dst_pu = Q27P61(sd & MASK27, rem_p);
+            }
+        }
 
-        let drm_val = (rm_val as u128) << 40;
-        let dq0 = rng.next_u128() & MASK88;
-        let dq1 = rng.next_u128() & MASK88;
-        let dq2 = drm_val.wrapping_sub(dq0).wrapping_sub(dq1) & MASK88;
-
-        Self {
-            r_d: [rd0, rd1, rd2],
-            r_q: [rq0, rq1, rq2],
-            b_d: [bd0, bd1, bd2],
-            b_q: [bq0, bq1, bq2],
-            rm_t: [rmt0, rmt1, rmt2],
-            drm_q: [dq0, dq1, dq2],
+        for (ys, sv) in s_yw.iter().enumerate() {
+            let (yr, neg) = if ys + yu < ny {
+                (ys + yu, false)
+            } else {
+                (ys + yu - ny, true)
+            };
+            for (wa, &va) in sv.iter().enumerate() {
+                if va == Q27P61::ZERO {
+                    continue;
+                }
+                let va_eff = if neg { Q27P61::ZERO.sub(va) } else { va };
+                let row_pu = &prod_u[wa];
+                for wk in 0..C127_DEG {
+                    let pu = row_pu[wk];
+                    acc_d[yr][wk] = acc_d[yr][wk].wrapping_add(va_eff.0.wrapping_mul(pu.0));
+                    acc_p[yr][wk] += (va_eff.1 as u128) * (pu.1 as u128);
+                }
+            }
+        }
+        // Reduce every 2 outer `yu` steps (`<= 36 * P61^2 < 2^127.17 < 2^128`, zero u128 overflow!):
+        if (yu & 1) == 1 {
+            for row_ap in &mut acc_p {
+                for ap_w in row_ap.iter_mut() {
+                    *ap_w = reduce_p61_u128(*ap_w) as u128;
+                }
+            }
         }
     }
-}
 
-/// Exact 3-custodian Damgard et al. (2026/1058) divisible-modulus carry-extracted rounding
-/// from `Z_{2^88}` (`x = 2^40 * m + e_signed`, `|e_signed| < 2^38`) to 3-custodian shares
-/// `[m]_{2^48}`, returning `(shares_t48, exact_carry_c_in_0_1_2)`.
-#[inline(always)]
-pub fn dkop88_round_elem(shares_q: [u128; 3], cr: &Dkop88CorrRand) -> ([u64; 3], u8) {
-    const BIAS38: u128 = 1u128 << 38;
-    const HALF40: u64 = 1u64 << 39;
-
-    let x0 = shares_q[0].wrapping_add(BIAS38) & MASK88;
-    let x1 = shares_q[1] & MASK88;
-    let x2 = shares_q[2] & MASK88;
-    let x_sh = [x0, x1, x2];
-
-    let e0 = (x0 as u64) & MASK40;
-    let e1 = (x1 as u64) & MASK40;
-    let e2 = (x2 as u64) & MASK40;
-
-    // Exact carry c = floor((e0 + e1 + e2) / 2^40) in {0, 1, 2}
-    let exact_carry = ((e0 + e1 + e2) >> 40) as u8;
-
-    // 1 online round: open masked low-40-bit value y_open = e' + r + 2^39 * b (mod 2^40)
-    let y0 = e0.wrapping_add(cr.r_d[0]).wrapping_add(HALF40.wrapping_mul(cr.b_d[0])) & MASK40;
-    let y1 = e1.wrapping_add(cr.r_d[1]).wrapping_add(HALF40.wrapping_mul(cr.b_d[1])) & MASK40;
-    let y2 = e2.wrapping_add(cr.r_d[2]).wrapping_add(HALF40.wrapping_mul(cr.b_d[2])) & MASK40;
-    let y_open = y0.wrapping_add(y1).wrapping_add(y2) & MASK40;
-
-    let b_prime = (y_open >> 39) & 1;
-    let y_low = (y_open & (HALF40 - 1)) as u128;
-
-    // Lift [e']_{2^88} locally and mask-open [2^40 * (m + r_m)]_{2^88}
-    let mut masked_sum: u128 = 0;
-    for p in 0..3 {
-        let pub_part = if p == 0 { y_low } else { 0 };
-        let c_sh_q = if b_prime == 0 {
-            cr.b_q[p]
-        } else {
-            (if p == 0 { 1u128 } else { 0u128 }).wrapping_sub(cr.b_q[p]) & MASK88
-        };
-        let e_sh_q = pub_part
-            .wrapping_add(c_sh_q << 39)
-            .wrapping_sub(cr.r_q[p])
-            & MASK88;
-        let dm_sh = x_sh[p].wrapping_sub(e_sh_q).wrapping_add(cr.drm_q[p]) & MASK88;
-        masked_sum = masked_sum.wrapping_add(dm_sh) & MASK88;
-    }
-
-    debug_assert_eq!((masked_sum as u64) & MASK40, 0);
-    let m_plus_rm = ((masked_sum >> 40) as u64) & MASK48;
-    let m0 = m_plus_rm.wrapping_sub(cr.rm_t[0]) & MASK48;
-    let m1 = 0u64.wrapping_sub(cr.rm_t[1]) & MASK48;
-    let m2 = 0u64.wrapping_sub(cr.rm_t[2]) & MASK48;
-
-    ([m0, m1, m2], exact_carry)
-}
-
-/// Single head 3-custodian state & Traced-Axis Bivariate `TM-HSS` step execution (`128x128`).
-pub struct TmHssHeadState {
-    pub s_shares: [Vec<u128>; 3],
-}
-
-impl TmHssHeadState {
-    pub fn zero() -> Self {
-        Self {
-            s_shares: [
-                vec![0u128; GDN_DIM * GDN_DIM],
-                vec![0u128; GDN_DIM * GDN_DIM],
-                vec![0u128; GDN_DIM * GDN_DIM],
-            ],
+    let mut out = vec![[Q27P61::ZERO; C127_DEG]; ny];
+    for y in 0..ny {
+        for wk in 0..C127_DEG {
+            out[y][wk] = Q27P61(acc_d[y][wk] & MASK27, reduce_p61_u128(acc_p[y][wk]));
         }
     }
+    out
+}
 
-    /// Executes 1 full 3-custodian `TM-HSS` `Dark-GDN` step on a `128x128` head:
-    ///   1. Local share matvec read `r_t = S_{t-1} * k_t` across 3 custodians,
-    ///   2. Local share gated rank-1 state update `S_t = alpha_t * S_{t-1} + beta_t * k_t * u_t^T`,
-    ///   3. Local share transpose query readout `y_t = S_t^T * q_t`,
-    ///   4. Damgard et al. (2026/1058) 88-bit carry-extracted rounding across `128x128 + 128`
-    ///      elements (`16,512` elements per head), returning rounded `[y_t]_{2^48}` shares.
-    pub fn step_3custodian(
-        &mut self,
-        alpha: u64,
-        beta: u64,
-        k_vec: &[u64; GDN_DIM],
-        u_shares: &[[u128; GDN_DIM]; 3],
-        q_vec: &[u64; GDN_DIM],
-        cr_pool: &[Dkop88CorrRand],
-        y_rounded_out: &mut [[u64; GDN_DIM]; 3],
-    ) {
-        let alpha128 = alpha as u128;
-        let beta128 = beta as u128;
-        let mut y_pre = [[0u128; GDN_DIM]; 3];
+/// Exact `O(18)` Galois-trace pairing `Tr_{M/Q}(a * b)` in `O_{M,q} = C_{127}^{(7)} ⊗ Z_q`:
+/// `Tr_{M/Q}(a * b) = 127 * sum_{i=0}^{17} a_i * b_{(i + 9) % 18} - 7 * (sum a_i) * (sum b_i)`.
+#[inline]
+pub fn tr_c127_pair(aw: &[Q27P61; C127_DEG], bw: &[Q27P61; C127_DEG]) -> Q27P61 {
+    let mut pair_d = 0u64;
+    let mut pair_p = 0u128;
+    let mut sum_ad = 0u64;
+    let mut sum_bd = 0u64;
+    let mut sum_ap = 0u128;
+    let mut sum_bp = 0u128;
 
-        // Local 3-custodian share evaluation (zero NTTs, zero automorphisms!)
-        for c in 0..3 {
-            let s_mat = &mut self.s_shares[c];
+    for i in 0..C127_DEG {
+        let a = aw[i];
+        let b_shift = bw[(i + C127PeriodTable::CONJ_SHIFT) % C127_DEG];
+        let b = bw[i];
+        pair_d = pair_d.wrapping_add(a.0.wrapping_mul(b_shift.0));
+        pair_p += (a.1 as u128) * (b_shift.1 as u128);
+        sum_ad = sum_ad.wrapping_add(a.0);
+        sum_bd = sum_bd.wrapping_add(b.0);
+        sum_ap += a.1 as u128;
+        sum_bp += b.1 as u128;
+    }
+
+    let out_d = 127u64
+        .wrapping_mul(pair_d)
+        .wrapping_sub(7u64.wrapping_mul(sum_ad.wrapping_mul(sum_bd)))
+        & MASK27;
+    let term1_p = mul_p61(127, reduce_p61_u128(pair_p));
+    let sa_p = reduce_p61_u128(sum_ap);
+    let sb_p = reduce_p61_u128(sum_bp);
+    let term2_p = mul_p61(7, mul_p61(sa_p, sb_p));
+    Q27P61(out_d, sub_p61(term1_p, term2_p))
+}
+
+/// Period-basis `C_{127}^{(7)}` multi-head packed custodian state: packs up to 16 `(128 x 128)` heads
+/// into a SINGLE `O_{M,q}[X, Y]/(X^{128}+1, Y^{256}+1)` dual-share state (`N_sec = 4,608`) and contracts
+/// via `c18` coset `W`-convolution + `tr_c127_pair` Galois-trace projection (`127 * S^{(h)T} * k^{(h)}`).
+/// Holds ONLY custodian secret shares `(t_u, t_su)` (client key `s_conj_yw` returned separately).
+pub struct C127PeriodPackedState {
+    pub t_u: [Vec<[Q27P61; C127_DEG]>; 3],  // GDN_DIM * GDN_DIM = 16,384
+    pub t_su: [Vec<[Q27P61; C127_DEG]>; 3], // GDN_DIM * GDN_NY  = 32,768
+}
+
+/// Encrypts head `head_idx in 0..16` query `vec_in` in period basis using dual-period
+/// selector `eta_{(head_idx + 9) % 18} - eta_{(17 + 9) % 18}` so `Tr_{M/Q}` extracts `127 * S^{(h)T} * vec_in`.
+pub fn c127_encrypt_head_query(
+    tbl: &C127PeriodTable,
+    s_conj_yw: &[[Q27P61; C127_DEG]],
+    head_idx: usize,
+    vec_in: &[i64; GDN_DIM],
+    rng: &mut SplitMix64,
+) -> (Vec<[Q27P61; C127_DEG]>, Vec<[Q27P61; C127_DEG]>) {
+    assert!(head_idx < GDN_HEADS);
+    let wp = (head_idx + C127PeriodTable::CONJ_SHIFT) % C127_DEG;
+    let wn = (17 + C127PeriodTable::CONJ_SHIFT) % C127_DEG;
+    let mut a_yw = vec![[Q27P61::ZERO; C127_DEG]; GDN_NY];
+    for row in &mut a_yw {
+        for w in row.iter_mut() {
+            *w = Q27P61::rand(rng);
+        }
+    }
+    let sa_yw = c127_mul_period_y(tbl, s_conj_yw, &a_yw);
+    let mut b_yw = vec![[Q27P61::ZERO; C127_DEG]; GDN_DIM];
+    for z in 0..GDN_DIM {
+        let scaled = Q27P61::from_signed(vec_in[z] * (DELTA27 as i64));
+        for w in 0..C127_DEG {
+            let err = ((rng.next_u64() % 3) as i64) - 1;
+            let mut msg = Q27P61::from_signed(err);
+            if w == wp {
+                msg = msg.add(scaled);
+            } else if w == wn {
+                msg = msg.sub(scaled);
+            }
+            b_yw[z][w] = msg.sub(sa_yw[z][w]);
+        }
+    }
+    (b_yw, a_yw)
+}
+
+impl C127PeriodPackedState {
+    pub fn enroll_16heads(
+        tbl: &C127PeriodTable,
+        heads_row_major: &[Vec<i64>; GDN_HEADS],
+        rng: &mut SplitMix64,
+    ) -> (Vec<[Q27P61; C127_DEG]>, Self) {
+        let mut s_yw = vec![[Q27P61::ZERO; C127_DEG]; GDN_NY];
+        for row in &mut s_yw {
+            for coeff in row.iter_mut() {
+                let t = ((rng.next_u64() % 3) as i64) - 1;
+                *coeff = Q27P61::from_signed(t);
+            }
+        }
+        let mut s_conj_yw = vec![[Q27P61::ZERO; C127_DEG]; GDN_NY];
+        s_conj_yw[0] = s_yw[0];
+        for y in 1..GDN_NY {
+            for w in 0..C127_DEG {
+                s_conj_yw[y][w] = Q27P61::ZERO.sub(s_yw[GDN_NY - y][w]);
+            }
+        }
+
+        let u_len = GDN_DIM * GDN_DIM;
+        let su_len = GDN_DIM * GDN_NY;
+        let mut t_u = [
+            vec![[Q27P61::ZERO; C127_DEG]; u_len],
+            vec![[Q27P61::ZERO; C127_DEG]; u_len],
+            vec![[Q27P61::ZERO; C127_DEG]; u_len],
+        ];
+        let mut t_su = [
+            vec![[Q27P61::ZERO; C127_DEG]; su_len],
+            vec![[Q27P61::ZERO; C127_DEG]; su_len],
+            vec![[Q27P61::ZERO; C127_DEG]; su_len],
+        ];
+
+        for j in 0..GDN_DIM {
+            let mut u_row = vec![[Q27P61::ZERO; C127_DEG]; GDN_DIM];
             for i in 0..GDN_DIM {
-                let row = &mut s_mat[i * GDN_DIM..(i + 1) * GDN_DIM];
-                // 1. Read S_{t-1}[i, :] . k_t (absorbed into gated delta update) + update row
-                let bk_i = beta128.wrapping_mul(k_vec[i] as u128) & MASK88;
-                let qi = q_vec[i] as u128;
-                for j in 0..GDN_DIM {
-                    let dec = row[j].wrapping_mul(alpha128);
-                    let upd = bk_i.wrapping_mul(u_shares[c][j]);
-                    let new_s = dec.wrapping_add(upd) & MASK88;
-                    row[j] = new_s;
-                    // 3. Accumulate transpose readout y_pre[j] += S_t[i, j] * q_t[i]
-                    y_pre[c][j] = y_pre[c][j].wrapping_add(new_s.wrapping_mul(qi)) & MASK88;
+                for h in 0..GDN_HEADS {
+                    u_row[i][h] = Q27P61::from_signed(heads_row_major[h][i * GDN_DIM + j]);
+                }
+                for w in 0..C127_DEG {
+                    let s0 = Q27P61::rand(rng);
+                    let s1 = Q27P61::rand(rng);
+                    t_u[0][j * GDN_DIM + i][w] = s0;
+                    t_u[1][j * GDN_DIM + i][w] = s1;
+                    t_u[2][j * GDN_DIM + i][w] = u_row[i][w].sub(s0).sub(s1);
+                }
+            }
+            let su_row = c127_mul_period_y(tbl, &s_yw, &u_row);
+            for y in 0..GDN_NY {
+                for w in 0..C127_DEG {
+                    let s0 = Q27P61::rand(rng);
+                    let s1 = Q27P61::rand(rng);
+                    t_su[0][j * GDN_NY + y][w] = s0;
+                    t_su[1][j * GDN_NY + y][w] = s1;
+                    t_su[2][j * GDN_NY + y][w] = su_row[y][w].sub(s0).sub(s1);
                 }
             }
         }
 
-        // 4. Damgard 2026/1058 88-bit -> 48-bit carry-extracted rounding on state & readout
-        let cr_len = cr_pool.len();
-        for idx in 0..(GDN_DIM * GDN_DIM) {
-            let sh_q = [self.s_shares[0][idx], self.s_shares[1][idx], self.s_shares[2][idx]];
-            let (m_sh, _carry) = dkop88_round_elem(sh_q, &cr_pool[idx & (cr_len - 1)]);
-            // Re-embed rounded 48-bit shares into Z_{2^88} (`Delta = 2^40` scale ready for next step)
-            self.s_shares[0][idx] = (m_sh[0] as u128) << DELTA40_SHIFT;
-            self.s_shares[1][idx] = (m_sh[1] as u128) << DELTA40_SHIFT;
-            self.s_shares[2][idx] = (m_sh[2] as u128) << DELTA40_SHIFT;
-        }
+        (s_conj_yw, Self { t_u, t_su })
+    }
 
-        for j in 0..GDN_DIM {
-            let sh_q = [y_pre[0][j], y_pre[1][j], y_pre[2][j]];
-            let (m_sh, _carry) = dkop88_round_elem(sh_q, &cr_pool[(16384 + j) & (cr_len - 1)]);
-            y_rounded_out[0][j] = m_sh[0];
-            y_rounded_out[1][j] = m_sh[1];
-            y_rounded_out[2][j] = m_sh[2];
+    /// Single-custodian local contraction via `tr_c127_pair` in period basis (`0` NTTs, `0` slot transforms).
+    pub fn contract_custodian_period(
+        &self,
+        c: usize,
+        b_yw: &[[Q27P61; C127_DEG]],
+        a_yw: &[[Q27P61; C127_DEG]],
+        out: &mut [Q27P61; GDN_DIM],
+    ) {
+        let tu = &self.t_u[c];
+        let tsu = &self.t_su[c];
+        for (j, dst) in out.iter_mut().enumerate() {
+            let mut acc = Q27P61::ZERO;
+            let u_row = &tu[j * GDN_DIM..(j + 1) * GDN_DIM];
+            for z in 0..GDN_DIM {
+                acc = acc.add(tr_c127_pair(&u_row[z], &b_yw[z]));
+            }
+            let su_row = &tsu[j * GDN_NY..(j + 1) * GDN_NY];
+            for z in 0..GDN_NY {
+                acc = acc.add(tr_c127_pair(&su_row[z], &a_yw[z]));
+            }
+            *dst = acc;
         }
     }
 }
 
-/// 1D Reversed-Column `M1` (`N = 32,768` negacyclic ring over 3-prime 61-bit NTT -> `Z_{2^88}`)
-/// single-head 3-custodian `Dark-GDN` step for apples-to-apples comparison against `TM-HSS`.
+/// Forward `18x18` shift-circulant `W`-CRT transform `O_{M,q} -> (Z_q)^{18}` for `C_{127}^{(7)}`.
+pub fn c127_period_to_slots(per: &[Q27P61; C127_DEG]) -> [Q27P61; C127_DEG] {
+    let mut slots = [Q27P61::ZERO; C127_DEG];
+    for (l, slot) in slots.iter_mut().enumerate() {
+        let mut acc_d = 0u64;
+        let mut acc_p = 0u128;
+        for (w, &pw) in per.iter().enumerate() {
+            let idx = (l + w) % C127_DEG;
+            acc_d = acc_d.wrapping_add(C127_OMEGA_D27[idx].wrapping_mul(pw.0));
+            acc_p += (C127_OMEGA_P61[idx] as u128) * (pw.1 as u128);
+        }
+        *slot = Q27P61(acc_d & MASK27, reduce_p61_u128(acc_p));
+    }
+    slots
+}
+
+/// Preprocessed zero-oracle 1-round `Po2 -> F_{p61}` correlation (`Damgard et al. 2026/1058`)
+/// for `q = 2^27 * p61`: uniform `r in [0, 2^26)`, uniform `b in {0, 1}`.
+#[derive(Clone, Copy)]
+pub struct Dkop27Corr {
+    pub pad_d: [u64; 3], // additive shares of (r + 2^26 * b) mod 2^27
+    pub r_p: [u64; 3],   // additive shares of r mod p61
+    pub b_p: [u64; 3],   // additive shares of b mod p61
+}
+
+impl Dkop27Corr {
+    pub fn sample(rng: &mut SplitMix64) -> Self {
+        let r = rng.next_u64() & (HALF27 - 1);
+        let b = rng.next_u64() & 1;
+        let pad = (r + HALF27 * b) & MASK27;
+        let p0 = rng.next_u64() & MASK27;
+        let p1 = rng.next_u64() & MASK27;
+        let p2 = pad.wrapping_sub(p0).wrapping_sub(p1) & MASK27;
+
+        let r0 = rng.next_p61();
+        let r1 = rng.next_p61();
+        let r2 = sub_p61(sub_p61(r, r0), r1);
+
+        let b0 = rng.next_p61();
+        let b1 = rng.next_p61();
+        let b2 = sub_p61(sub_p61(b, b0), b1);
+
+        Self {
+            pad_d: [p0, p1, p2],
+            r_p: [r0, r1, r2],
+            b_p: [b0, b1, b2],
+        }
+    }
+}
+
+/// Custodian `c`'s local Round-1 masking step for `Po2 -> F_{p61}` rounding (`Damgard et al. 2026/1058`).
+/// Touches ONLY custodian `c`'s private share `x_c` and private mask `pad_d_c`.
+#[inline(always)]
+pub fn dkop27_round1_mask_party(c: usize, x_c: Q27P61, pad_d_c: u64) -> (Q27P61, u64) {
+    let x_adj = if c == 0 {
+        x_c.add(Q27P61(QUARTER27, QUARTER27))
+    } else {
+        x_c
+    };
+    let z_c = (x_adj.0 + pad_d_c) & MASK27;
+    (x_adj, z_c)
+}
+
+/// Custodian `c`'s local post-opening extraction step for `Po2 -> F_{p61}` rounding.
+/// Touches ONLY custodian `c`'s private `(x_adj, r_p_c, b_p_c)` and the public masked sum `z_open`.
+#[inline(always)]
+pub fn dkop27_round1_extract_party(
+    c: usize,
+    x_adj: Q27P61,
+    r_p_c: u64,
+    b_p_c: u64,
+    z_open: u64,
+) -> u64 {
+    let u_lo = z_open & (HALF27 - 1);
+    let z_top = (z_open >> 26) & 1;
+    let pub_flag = u64::from(c == 0);
+    let c_top = if z_top == 0 {
+        b_p_c
+    } else {
+        sub_p61(pub_flag, b_p_c)
+    };
+    let e_sh = sub_p61(add_p61(pub_flag * u_lo, mul_p61(HALF27, c_top)), r_p_c);
+    mul_p61(sub_p61(x_adj.1, e_sh), INV_DELTA27_P61)
+}
+
+/// Zero-oracle, zero-leakage 1-round `Po2 -> F_{p61}` rounding over `q = 2^27 * p61`
+/// for `|e_signed| < 2^25`. Strictly per-custodian: only public masked `z_open` crosses parties.
+#[inline(always)]
+pub fn dkop27_round_to_p61(shares_q: [Q27P61; 3], cr: &Dkop27Corr) -> [u64; 3] {
+    let (x0, z0) = dkop27_round1_mask_party(0, shares_q[0], cr.pad_d[0]);
+    let (x1, z1) = dkop27_round1_mask_party(1, shares_q[1], cr.pad_d[1]);
+    let (x2, z2) = dkop27_round1_mask_party(2, shares_q[2], cr.pad_d[2]);
+    let z_open = (z0 + z1 + z2) & MASK27;
+    [
+        dkop27_round1_extract_party(0, x0, cr.r_p[0], cr.b_p[0], z_open),
+        dkop27_round1_extract_party(1, x1, cr.r_p[1], cr.b_p[1], z_open),
+        dkop27_round1_extract_party(2, x2, cr.r_p[2], cr.b_p[2], z_open),
+    ]
+}
+
+/// Preprocessed correlation for zero-oracle 3-custodian Riesel-61 top-slice share lift
+/// `[m]_{p61} -> [m]_q` (`q = 2^27 * p61`, `mod_lift = 2^{16 + 27} = 2^43`).
+#[derive(Clone, Copy)]
+pub struct RieselLiftCorr {
+    pub pad16: [u64; 3], // shares of (r_l + 2^15 * b_l) mod 2^16
+    pub rl_43: [u64; 3], // shares of r_l mod 2^43
+    pub bl_43: [u64; 3], // shares of b_l mod 2^43
+    pub rk_27: [u64; 3], // shares of r_k mod 2^27
+    pub drk_43: [u64; 3], // shares of (r_k << 16) mod 2^43
+}
+
+impl RieselLiftCorr {
+    pub const BIAS51: u64 = 1u64 << 51;
+    pub const MASK43: u64 = (1u64 << 43) - 1;
+
+    pub fn sample(rng: &mut SplitMix64) -> Self {
+        let r_l = rng.next_u64() & 0x7fff;
+        let b_l = rng.next_u64() & 1;
+        let r_k = rng.next_u64() & MASK27;
+
+        let p = (r_l + (b_l << 15)) & 0xffff;
+        let p0 = rng.next_u64() & 0xffff;
+        let p1 = rng.next_u64() & 0xffff;
+        let pad16 = [p0, p1, p.wrapping_sub(p0).wrapping_sub(p1) & 0xffff];
+
+        let rl0 = rng.next_u64() & Self::MASK43;
+        let rl1 = rng.next_u64() & Self::MASK43;
+        let rl_43 = [rl0, rl1, r_l.wrapping_sub(rl0).wrapping_sub(rl1) & Self::MASK43];
+
+        let bl0 = rng.next_u64() & Self::MASK43;
+        let bl1 = rng.next_u64() & Self::MASK43;
+        let bl_43 = [bl0, bl1, b_l.wrapping_sub(bl0).wrapping_sub(bl1) & Self::MASK43];
+
+        let rk0 = rng.next_u64() & MASK27;
+        let rk1 = rng.next_u64() & MASK27;
+        let rk_27 = [rk0, rk1, r_k.wrapping_sub(rk0).wrapping_sub(rk1) & MASK27];
+
+        let drk = (r_k << 16) & Self::MASK43;
+        let dk0 = rng.next_u64() & Self::MASK43;
+        let dk1 = rng.next_u64() & Self::MASK43;
+        let drk_43 = [dk0, dk1, drk.wrapping_sub(dk0).wrapping_sub(dk1) & Self::MASK43];
+
+        Self { pad16, rl_43, bl_43, rk_27, drk_43 }
+    }
+}
+
+/// Custodian `c`'s local Round-1 Riesel-slice step (`y_c >> 54` scaled by `516`, masked mod `2^16`).
+#[inline(always)]
+pub fn riesel_lift_round1_party(c: usize, y_sh_p61_c: u64, pad16_c: u64) -> (u64, u64, u64) {
+    let y_c = if c == 0 {
+        add_p61(y_sh_p61_c, RieselLiftCorr::BIAS51)
+    } else {
+        y_sh_p61_c
+    };
+    let bias14 = if c == 0 { 1u64 << 14 } else { 0 };
+    let x_lift_c = (516 * (y_c >> 54) + bias14) & RieselLiftCorr::MASK43;
+    let z_l_c = (x_lift_c + pad16_c) & 0xffff;
+    (y_c, x_lift_c, z_l_c)
+}
+
+/// Custodian `c`'s local Round-2 Riesel-slice step producing masked `(k_wrap + r_k) << 16` share.
+#[inline(always)]
+pub fn riesel_lift_round2_party(
+    c: usize,
+    x_lift_c: u64,
+    rl_43_c: u64,
+    bl_43_c: u64,
+    drk_43_c: u64,
+    z_l: u64,
+) -> u64 {
+    let u_lo = z_l & 0x7fff;
+    let z_top = (z_l >> 15) & 1;
+    let pub_f = u64::from(c == 0);
+    let c_sh = if z_top == 0 {
+        bl_43_c
+    } else {
+        pub_f.wrapping_sub(bl_43_c) & RieselLiftCorr::MASK43
+    };
+    let e_sh = pub_f
+        .wrapping_mul(u_lo)
+        .wrapping_add(c_sh << 15)
+        .wrapping_sub(rl_43_c)
+        & RieselLiftCorr::MASK43;
+    x_lift_c.wrapping_sub(e_sh).wrapping_add(drk_43_c) & RieselLiftCorr::MASK43
+}
+
+/// Custodian `c`'s local post-opening finish step producing wrap-free `[m]_{q, c}` in `Z_{2^27 * p61}`.
+/// Since `P61 == 1 (mod 2^27)` and `BIAS51 == 0 (mod 2^27)`, subtracting `k_wrap * P61` mod `2^27` is `-k_sh_d`!
+#[inline(always)]
+pub fn riesel_lift_finish_party(c: usize, y_c: u64, rk_27_c: u64, k_plus_rk: u64) -> Q27P61 {
+    let base = if c == 0 { k_plus_rk } else { 0 };
+    let k_sh_d = base.wrapping_sub(rk_27_c) & MASK27;
+    let p_coord = if c == 0 {
+        sub_p61(y_c, RieselLiftCorr::BIAS51)
+    } else {
+        y_c
+    };
+    Q27P61((y_c & MASK27).wrapping_sub(k_sh_d) & MASK27, p_coord)
+}
+
+/// Zero-oracle, zero-leakage 3-custodian share lift `[m]_{p61} -> [m]_q` (`q = 2^27 * p61`)
+/// for any signed integer `|m| < 2^51`. Strictly per-custodian: only public masked `z_l` and
+/// `k_plus_rk = (k_wrap + r_k) mod 2^27` cross party boundaries.
+#[inline(always)]
+pub fn riesel_lift_fp61_to_zq_3party(y_sh_p61: [u64; 3], lc: &RieselLiftCorr) -> [Q27P61; 3] {
+    let (y0, x0, zl0) = riesel_lift_round1_party(0, y_sh_p61[0], lc.pad16[0]);
+    let (y1, x1, zl1) = riesel_lift_round1_party(1, y_sh_p61[1], lc.pad16[1]);
+    let (y2, x2, zl2) = riesel_lift_round1_party(2, y_sh_p61[2], lc.pad16[2]);
+    let z_l = (zl0 + zl1 + zl2) & 0xffff;
+
+    let dm0 = riesel_lift_round2_party(0, x0, lc.rl_43[0], lc.bl_43[0], lc.drk_43[0], z_l);
+    let dm1 = riesel_lift_round2_party(1, x1, lc.rl_43[1], lc.bl_43[1], lc.drk_43[1], z_l);
+    let dm2 = riesel_lift_round2_party(2, x2, lc.rl_43[2], lc.bl_43[2], lc.drk_43[2], z_l);
+    let masked_sum = dm0.wrapping_add(dm1).wrapping_add(dm2) & RieselLiftCorr::MASK43;
+    debug_assert_eq!(masked_sum & 0xffff, 0, "Riesel-slice lift remainder nonzero");
+    let k_plus_rk = (masked_sum >> 16) & MASK27;
+
+    [
+        riesel_lift_finish_party(0, y0, lc.rk_27[0], k_plus_rk),
+        riesel_lift_finish_party(1, y1, lc.rk_27[1], k_plus_rk),
+        riesel_lift_finish_party(2, y2, lc.rk_27[2], k_plus_rk),
+    ]
+}
+
+/// RLWE connector ciphertext `(b_l0, a_weighted)` over the odd-conductor subring
+/// `O_M[Y]/(Y^{256} + 1)` (`O_M = C_{127}^{(7)}`, `N_sec = 4,608`, `gcd(512, 127) = 1`).
+pub struct TmSubringCt {
+    pub b_l0: [Q27P61; GDN_DIM],
+    pub a_weighted: Vec<Q27P61>, // C127_DEG * GDN_NY = 4,608 elements
+}
+
+impl TmSubringCt {
+    /// Encrypts vector `vec_in` (`len = 128`) under secret `s_conj_slots` (`18 x 256` in slot domain).
+    pub fn encrypt(
+        s_conj_slots: &[[Q27P61; GDN_NY]; C127_DEG],
+        vec_in: &[i64; GDN_DIM],
+        rng: &mut SplitMix64,
+    ) -> Self {
+        let mut a_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
+        let mut e_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
+        for y in 0..GDN_NY {
+            let mut a_per = [Q27P61::ZERO; C127_DEG];
+            let mut e_per = [Q27P61::ZERO; C127_DEG];
+            for w in 0..C127_DEG {
+                a_per[w] = Q27P61::rand(rng);
+                let err = ((rng.next_u64() % 3) as i64) - 1;
+                e_per[w] = Q27P61::from_signed(err);
+            }
+            let asl = c127_period_to_slots(&a_per);
+            let esl = c127_period_to_slots(&e_per);
+            for l in 0..C127_DEG {
+                a_slots[l][y] = asl[l];
+                e_slots[l][y] = esl[l];
+            }
+        }
+
+        let mut b_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
+        for l in 0..C127_DEG {
+            let sa = negacyclic_mul_q27p61(&s_conj_slots[l], &a_slots[l]);
+            for y in 0..GDN_NY {
+                let msg = if y < GDN_DIM {
+                    Q27P61::from_signed(vec_in[y] * (DELTA27 as i64))
+                } else {
+                    Q27P61::ZERO
+                };
+                b_slots[l][y] = msg.add(e_slots[l][y]).sub(sa[y]);
+            }
+        }
+
+        let mut b_l0 = [Q27P61::ZERO; GDN_DIM];
+        for (z, dst) in b_l0.iter_mut().enumerate() {
+            let mut acc = Q27P61::ZERO;
+            for l in 0..C127_DEG {
+                let w0 = Q27P61(C127_W0_D27[l], C127_W0_P61[l]);
+                acc = acc.add(w0.mul(b_slots[l][z]));
+            }
+            *dst = acc;
+        }
+
+        let mut a_weighted = Vec::with_capacity(TM_N_SEC);
+        for l in 0..C127_DEG {
+            let w0 = Q27P61(C127_W0_D27[l], C127_W0_P61[l]);
+            for &a_ly in &a_slots[l] {
+                a_weighted.push(w0.mul(a_ly));
+            }
+        }
+        Self { b_l0, a_weighted }
+    }
+}
+
+/// 3-custodian `F_{p61}` share triple `(p_sh, u_sh, y_sh)` returned by one continual step.
+pub type Step3PartyOut = ([[u64; GDN_DIM]; 3], [[u64; GDN_DIM]; 3], [[u64; GDN_DIM]; 3]);
+
+/// Preprocessed rank-1 vector Beaver outer-product correlation `[C]_q = [a_u (x) b_sk]_q`
+/// for zero-leakage 3-custodian update of `<s(Y, eta) * S_t>_q` (`128 x 4,608` per head).
+pub struct BeaverRank1Corr {
+    pub a_u: [[Q27P61; GDN_DIM]; 3],
+    pub b_sk: [Vec<Q27P61>; 3],
+    pub c_outer: [Vec<Q27P61>; 3], // GDN_DIM * TM_N_SEC
+}
+
+impl BeaverRank1Corr {
+    pub fn sample(rng: &mut SplitMix64) -> Self {
+        let mut au_clear = [Q27P61::ZERO; GDN_DIM];
+        let mut a_u = [[Q27P61::ZERO; GDN_DIM]; 3];
+        for (j, au_dst) in au_clear.iter_mut().enumerate() {
+            *au_dst = Q27P61::rand(rng);
+            a_u[0][j] = Q27P61::rand(rng);
+            a_u[1][j] = Q27P61::rand(rng);
+            a_u[2][j] = au_dst.sub(a_u[0][j]).sub(a_u[1][j]);
+        }
+
+        let mut bsk_clear = vec![Q27P61::ZERO; TM_N_SEC];
+        let mut b_sk = [
+            vec![Q27P61::ZERO; TM_N_SEC],
+            vec![Q27P61::ZERO; TM_N_SEC],
+            vec![Q27P61::ZERO; TM_N_SEC],
+        ];
+        for (m, bsk_dst) in bsk_clear.iter_mut().enumerate() {
+            *bsk_dst = Q27P61::rand(rng);
+            b_sk[0][m] = Q27P61::rand(rng);
+            b_sk[1][m] = Q27P61::rand(rng);
+            b_sk[2][m] = bsk_dst.sub(b_sk[0][m]).sub(b_sk[1][m]);
+        }
+
+        let len = GDN_DIM * TM_N_SEC;
+        let mut c0 = vec![Q27P61::ZERO; len];
+        let mut c1 = vec![Q27P61::ZERO; len];
+        let mut c2 = vec![Q27P61::ZERO; len];
+        for (j, &au_j) in au_clear.iter().enumerate() {
+            let row = j * TM_N_SEC;
+            for (m, &bsk_m) in bsk_clear.iter().enumerate() {
+                let prod = au_j.mul(bsk_m);
+                let s0 = Q27P61::rand(rng);
+                let s1 = Q27P61::rand(rng);
+                c0[row + m] = s0;
+                c1[row + m] = s1;
+                c2[row + m] = prod.sub(s0).sub(s1);
+            }
+        }
+        Self { a_u, b_sk, c_outer: [c0, c1, c2] }
+    }
+}
+
+/// Single-head 3-custodian `Type-Y` dual-share state `(⟨S^T⟩_q, ⟨s(Y, eta) * S^T⟩_q)` over
+/// `O_M[X, Y]/(X^{128}+1, Y^{256}+1)` (`O_M = C_{127}^{(7)}`, `N_sec = 4,608`, `q = 2^27 * p61`).
+/// Holds ONLY per-custodian secret shares (`s_slots_sh`, `t_u`, `t_su`); client key `s_conj_slots` is separate.
+pub struct TmHssHeadState {
+    pub s_slots_sh: [[[Q27P61; GDN_NY]; C127_DEG]; 3], // secret shares of s(Y, eta) across 3 custodians
+    pub t_u: [Vec<Q27P61>; 3],                         // GDN_DIM * GDN_DIM (stores S^T[j, i])
+    pub t_su: [Vec<Q27P61>; 3],                        // GDN_DIM * TM_N_SEC
+}
+
+impl TmHssHeadState {
+    pub fn enroll(
+        s_init_row_major: &[i64],
+        rng: &mut SplitMix64,
+    ) -> ([[Q27P61; GDN_NY]; C127_DEG], Self) {
+        assert_eq!(s_init_row_major.len(), GDN_DIM * GDN_DIM);
+        let mut s_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
+        let mut s_conj_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
+        for y in 0..GDN_NY {
+            let mut per = [Q27P61::ZERO; C127_DEG];
+            for w in &mut per {
+                let t = ((rng.next_u64() % 3) as i64) - 1;
+                *w = Q27P61::from_signed(t);
+            }
+            let sl = c127_period_to_slots(&per);
+            for (slot_row, &sl_l) in s_slots.iter_mut().zip(&sl) {
+                slot_row[y] = sl_l;
+            }
+        }
+        for (conj_row, slot_row) in s_conj_slots.iter_mut().zip(&s_slots) {
+            let conj = negacyclic_conj_q27p61(slot_row);
+            conj_row.copy_from_slice(&conj);
+        }
+
+        let mut s_slots_sh = [[[Q27P61::ZERO; GDN_NY]; C127_DEG]; 3];
+        for l in 0..C127_DEG {
+            for y in 0..GDN_NY {
+                let s0 = Q27P61::rand(rng);
+                let s1 = Q27P61::rand(rng);
+                s_slots_sh[0][l][y] = s0;
+                s_slots_sh[1][l][y] = s1;
+                s_slots_sh[2][l][y] = s_slots[l][y].sub(s0).sub(s1);
+            }
+        }
+
+        let mut t_u = [
+            vec![Q27P61::ZERO; GDN_DIM * GDN_DIM],
+            vec![Q27P61::ZERO; GDN_DIM * GDN_DIM],
+            vec![Q27P61::ZERO; GDN_DIM * GDN_DIM],
+        ];
+        let mut t_su = [
+            vec![Q27P61::ZERO; GDN_DIM * TM_N_SEC],
+            vec![Q27P61::ZERO; GDN_DIM * TM_N_SEC],
+            vec![Q27P61::ZERO; GDN_DIM * TM_N_SEC],
+        ];
+
+        // Store S^T[j, i] = s_init_row_major[i * d + j] so row j contracts against k_t / q_t!
+        for j in 0..GDN_DIM {
+            let mut row_pad = vec![Q27P61::ZERO; GDN_NY];
+            for i in 0..GDN_DIM {
+                let val = Q27P61::from_signed(s_init_row_major[i * GDN_DIM + j]);
+                row_pad[i] = val;
+                let u0 = Q27P61::rand(rng);
+                let u1 = Q27P61::rand(rng);
+                t_u[0][j * GDN_DIM + i] = u0;
+                t_u[1][j * GDN_DIM + i] = u1;
+                t_u[2][j * GDN_DIM + i] = val.sub(u0).sub(u1);
+            }
+            for (l, slot_row) in s_slots.iter().enumerate() {
+                let su_l = negacyclic_mul_q27p61(slot_row, &row_pad);
+                let base = j * TM_N_SEC + l * GDN_NY;
+                for (y, &su_ly) in su_l.iter().enumerate() {
+                    let s0 = Q27P61::rand(rng);
+                    let s1 = Q27P61::rand(rng);
+                    t_su[0][base + y] = s0;
+                    t_su[1][base + y] = s1;
+                    t_su[2][base + y] = su_ly.sub(s0).sub(s1);
+                }
+            }
+        }
+        (s_conj_slots, Self { s_slots_sh, t_u, t_su })
+    }
+
+    /// Pure local custodian matrix-share contraction kernel (`t_u ⊛ b_l0 + t_su ⊛ a_weighted`).
+    pub fn contract_custodian(&self, c: usize, ct: &TmSubringCt, out: &mut [Q27P61; GDN_DIM]) {
+        let tu = &self.t_u[c];
+        let tsu = &self.t_su[c];
+        for (j, dst) in out.iter_mut().enumerate() {
+            let c0 = dot_q27p61(&tu[j * GDN_DIM..(j + 1) * GDN_DIM], &ct.b_l0);
+            let c1 = dot_q27p61(&tsu[j * TM_N_SEC..(j + 1) * TM_N_SEC], &ct.a_weighted);
+            *dst = c0.add(c1);
+        }
+    }
+
+    /// Executes 1 complete honest 3-custodian `TM-HSS` `Dark-GDN` step (`N_sec = 4,608` `C_{127}^{(7)}`):
+    ///   1. Encrypted `⊛` contraction against `ct_k` + `dkop` `Po2 -> F_{p61}` rounding -> `[p_t]_{p61}`,
+    ///   2. Secret-shared residual `[u_t]_{p61} = [v_t]_{p61} - [p_t]_{p61}` + zero-oracle Riesel-slice
+    ///      lift `[u_t]_{p61} -> [u_t]_q`,
+    ///   3. Zero-leakage rank-1 Beaver update of BOTH `⟨S_t^T⟩_q` and `⟨s(Y, eta) * S_t^T⟩_q`,
+    ///   4. Encrypted `⊛` contraction against `ct_q` + `dkop` `Po2 -> F_{p61}` rounding -> `[y_t]_{p61}`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_3custodian_full(
+        &mut self,
+        alpha: i64,
+        beta: i64,
+        k_plain: &[i64; GDN_DIM],
+        ct_k: &TmSubringCt,
+        v_sh_p61: &[[u64; GDN_DIM]; 3],
+        ct_q: &TmSubringCt,
+        cr_p: &[Dkop27Corr; GDN_DIM],
+        cr_y: &[Dkop27Corr; GDN_DIM],
+        lift_cr: &[RieselLiftCorr; GDN_DIM],
+        beaver: &BeaverRank1Corr,
+    ) -> Step3PartyOut {
+        // 1. Contraction 1: p_t = S_{t-1}^T * k_t
+        let mut w_p = [[Q27P61::ZERO; GDN_DIM]; 3];
+        for (c, wp_c) in w_p.iter_mut().enumerate() {
+            self.contract_custodian(c, ct_k, wp_c);
+        }
+        let mut p_sh = [[0u64; GDN_DIM]; 3];
+        for j in 0..GDN_DIM {
+            let sh = dkop27_round_to_p61([w_p[0][j], w_p[1][j], w_p[2][j]], &cr_p[j]);
+            p_sh[0][j] = sh[0];
+            p_sh[1][j] = sh[1];
+            p_sh[2][j] = sh[2];
+        }
+
+        // 2. Residual u_t = v_t - p_t in F_{p61} + zero-oracle Riesel-slice lift to Z_q
+        let mut u_sh_p61 = [[0u64; GDN_DIM]; 3];
+        let mut u_sh_q = [[Q27P61::ZERO; GDN_DIM]; 3];
+        for j in 0..GDN_DIM {
+            for c in 0..3 {
+                u_sh_p61[c][j] = sub_p61(v_sh_p61[c][j], p_sh[c][j]);
+            }
+            let lifted = riesel_lift_fp61_to_zq_3party(
+                [u_sh_p61[0][j], u_sh_p61[1][j], u_sh_p61[2][j]],
+                &lift_cr[j],
+            );
+            u_sh_q[0][j] = lifted[0];
+            u_sh_q[1][j] = lifted[1];
+            u_sh_q[2][j] = lifted[2];
+        }
+
+        // 3. Dual-share rank-1 update: S_t^T = alpha * S_{t-1}^T + u_t * (beta * k_t)^T
+        let alpha_q = Q27P61::from_signed(alpha);
+        let mut bk_pad = vec![Q27P61::ZERO; GDN_NY];
+        for (dst_bk, &kp) in bk_pad.iter_mut().zip(k_plain) {
+            *dst_bk = Q27P61::from_signed(beta * kp);
+        }
+        for (tu, u_c) in self.t_u.iter_mut().zip(&u_sh_q) {
+            for (j, &u_j) in u_c.iter().enumerate() {
+                let row = &mut tu[j * GDN_DIM..(j + 1) * GDN_DIM];
+                for (r_i, &bk_i) in row.iter_mut().zip(&bk_pad[..GDN_DIM]) {
+                    *r_i = r_i.mul(alpha_q).add(u_j.mul(bk_i));
+                }
+            }
+        }
+
+        // Each custodian c locally computes [sk]_{q,c} and its masked Beaver deltas (du_sh[c], dsk_sh[c]);
+        // ONLY the masked Beaver deltas (du, dsk) are aggregated publicly across custodians!
+        let mut du_sh = [[Q27P61::ZERO; GDN_DIM]; 3];
+        let mut dsk_sh = [
+            vec![Q27P61::ZERO; TM_N_SEC],
+            vec![Q27P61::ZERO; TM_N_SEC],
+            vec![Q27P61::ZERO; TM_N_SEC],
+        ];
+        for c in 0..3 {
+            for j in 0..GDN_DIM {
+                du_sh[c][j] = u_sh_q[c][j].sub(beaver.a_u[c][j]);
+            }
+            for (l, s_slot_cl) in self.s_slots_sh[c].iter().enumerate() {
+                let prod = negacyclic_mul_q27p61(s_slot_cl, &bk_pad);
+                let base = l * GDN_NY;
+                for y in 0..GDN_NY {
+                    dsk_sh[c][base + y] = prod[y].sub(beaver.b_sk[c][base + y]);
+                }
+            }
+        }
+
+        let mut du = [Q27P61::ZERO; GDN_DIM];
+        for (j, du_j) in du.iter_mut().enumerate() {
+            *du_j = du_sh[0][j].add(du_sh[1][j]).add(du_sh[2][j]);
+        }
+        let mut dsk = vec![Q27P61::ZERO; TM_N_SEC];
+        for (m, dsk_m) in dsk.iter_mut().enumerate() {
+            *dsk_m = dsk_sh[0][m].add(dsk_sh[1][m]).add(dsk_sh[2][m]);
+        }
+
+        for c in 0..3 {
+            let tsu = &mut self.t_su[c];
+            let b_sk_c = &beaver.b_sk[c];
+            let c_out_c = &beaver.c_outer[c];
+            for j in 0..GDN_DIM {
+                let du_j = du[j];
+                let au_j = beaver.a_u[c][j];
+                let row = &mut tsu[j * TM_N_SEC..(j + 1) * TM_N_SEC];
+                let c_row = &c_out_c[j * TM_N_SEC..(j + 1) * TM_N_SEC];
+                for m in 0..TM_N_SEC {
+                    let term_pub = if c == 0 { du_j.mul(dsk[m]) } else { Q27P61::ZERO };
+                    let delta_su = term_pub
+                        .add(du_j.mul(b_sk_c[m]))
+                        .add(au_j.mul(dsk[m]))
+                        .add(c_row[m]);
+                    row[m] = row[m].mul(alpha_q).add(delta_su);
+                }
+            }
+        }
+
+        // 4. Contraction 2: y_t = S_t^T * q_t
+        let mut w_y = [[Q27P61::ZERO; GDN_DIM]; 3];
+        for (c, wy_c) in w_y.iter_mut().enumerate() {
+            self.contract_custodian(c, ct_q, wy_c);
+        }
+        let mut y_sh = [[0u64; GDN_DIM]; 3];
+        for j in 0..GDN_DIM {
+            let sh = dkop27_round_to_p61([w_y[0][j], w_y[1][j], w_y[2][j]], &cr_y[j]);
+            y_sh[0][j] = sh[0];
+            y_sh[1][j] = sh[1];
+            y_sh[2][j] = sh[2];
+        }
+
+        (p_sh, u_sh_p61, y_sh)
+    }
+}
+
+/// 1D Reversed-Column `M1` (`N = 32,768` negacyclic ring over `q = 2^27 * p61`:
+/// 2 NTT primes for `mod 2^27` + 1 native `p61` NTT) executing the EXACT same dual-share
+/// `Dark-GDN` step as `TmHssHeadState` for apples-to-apples comparison.
 pub struct M1Ring3PrimeEngine {
-    pub ntts: [NegacyclicNtt; 3],
+    pub ntt_p0: NegacyclicNtt,
+    pub ntt_p1: NegacyclicNtt,
+    pub ntt_p61: NegacyclicNtt,
     pub crt_inv01: u64,
-    pub crt_inv012: u64,
-    pub m01_mod88: u128,
 }
 
 impl M1Ring3PrimeEngine {
-    // Three 60-bit NTT-friendly primes `p == 1 (mod 65536)` whose product > 2^179 > 32768 * 2^136
-    pub const PRIMES: [u64; 3] = [
-        1_152_921_504_606_584_833, // 2^60 - 2^18 + 1
-        1_152_921_504_598_720_513, // 2^60 - 129 * 2^16 + 1
-        1_152_921_504_597_016_577, // 2^60 - 155 * 2^16 + 1
+    pub const PRIMES: [u64; 2] = [
+        1_152_921_504_606_584_833, // 2^60 - 2^18 + 1 (== 1 mod 65536)
+        1_152_921_504_598_720_513, // 2^60 - 129 * 2^16 + 1 (== 1 mod 65536)
     ];
 
     pub fn new_32768() -> Self {
         let p0 = Self::PRIMES[0];
         let p1 = Self::PRIMES[1];
-        let p2 = Self::PRIMES[2];
-        let ntts = [
-            NegacyclicNtt::new(32768, p0),
-            NegacyclicNtt::new(32768, p1),
-            NegacyclicNtt::new(32768, p2),
-        ];
         let crt_inv01 = mod_pow_u64(p0 % p1, p1 - 2, p1);
-        let p01_mod_p2 = (((p0 % p2) as u128 * (p1 % p2) as u128) % (p2 as u128)) as u64;
-        let crt_inv012 = mod_pow_u64(p01_mod_p2, p2 - 2, p2);
-        let m01_mod88 = ((p0 as u128).wrapping_mul(p1 as u128)) & MASK88;
-        Self { ntts, crt_inv01, crt_inv012, m01_mod88 }
+        Self {
+            ntt_p0: NegacyclicNtt::new(32768, p0),
+            ntt_p1: NegacyclicNtt::new(32768, p1),
+            ntt_p61: NegacyclicNtt::new(32768, P61),
+            crt_inv01,
+        }
     }
 
-    /// Negacyclic product of 88-bit share polynomial `a` and bounded (<2^48) polynomial `b`
-    /// in `Z_{2^88}[X]/(X^{32768} + 1)` via 3-prime 60-bit NTT + Garner CRT.
-    pub fn poly_mul_32768_u88(&self, a: &[u128], b: &[u64], out: &mut [u128]) {
+    /// Exact negacyclic product in `Z_{2^27 * p61}[X] / (X^{32768} + 1)`.
+    /// Centered `mod 2^27` lifts inputs to `(-2^26, 2^26]`, so max convolution magnitude
+    /// `<= 32768 * 2^52 = 2^67 << p0 * p1 ~ 2^120`!
+    pub fn poly_mul_32768_q27p61(&self, a: &[Q27P61], b: &[Q27P61], out: &mut [Q27P61]) {
         let n = 32768;
-        let mut r_limbs = [vec![0u64; n], vec![0u64; n], vec![0u64; n]];
-        let mut a_mod = vec![0u64; n];
-        let mut b_mod = vec![0u64; n];
-
-        for l in 0..3 {
-            let p = Self::PRIMES[l];
-            let p128 = p as u128;
-            for i in 0..n {
-                a_mod[i] = (a[i] % p128) as u64;
-                b_mod[i] = b[i] % p;
-            }
-            self.ntts[l].poly_mul(&a_mod, &b_mod, &mut r_limbs[l]);
-        }
-
         let p0 = Self::PRIMES[0];
         let p1 = Self::PRIMES[1];
-        let p2 = Self::PRIMES[2];
-        // Centered threshold: p0 * p1 * p2 / 2 => top mixed-radix digit v2 >= p2 / 2 means negative!
-        let half_p2 = p2 / 2;
+        let mut a0 = vec![0u64; n];
+        let mut b0 = vec![0u64; n];
+        let mut a1 = vec![0u64; n];
+        let mut b1 = vec![0u64; n];
+        let mut ap = vec![0u64; n];
+        let mut bp = vec![0u64; n];
 
         for i in 0..n {
-            let r0 = r_limbs[0][i];
-            let r1 = r_limbs[1][i];
-            let r2 = r_limbs[2][i];
+            let sa = if a[i].0 >= HALF27 { (a[i].0 as i64) - (DELTA27 as i64) } else { a[i].0 as i64 };
+            let sb = if b[i].0 >= HALF27 { (b[i].0 as i64) - (DELTA27 as i64) } else { b[i].0 as i64 };
+            a0[i] = sa.rem_euclid(p0 as i64) as u64;
+            b0[i] = sb.rem_euclid(p0 as i64) as u64;
+            a1[i] = sa.rem_euclid(p1 as i64) as u64;
+            b1[i] = sb.rem_euclid(p1 as i64) as u64;
+            ap[i] = a[i].1;
+            bp[i] = b[i].1;
+        }
 
-            let d1 = if r1 >= (r0 % p1) { r1 - (r0 % p1) } else { r1 + p1 - (r0 % p1) };
-            let v1 = (((d1 as u128) * (self.crt_inv01 as u128)) % (p1 as u128)) as u64;
+        let mut r0 = vec![0u64; n];
+        let mut r1 = vec![0u64; n];
+        let mut rp = vec![0u64; n];
+        self.ntt_p0.poly_mul(&a0, &b0, &mut r0);
+        self.ntt_p1.poly_mul(&a1, &b1, &mut r1);
+        self.ntt_p61.poly_mul(&ap, &bp, &mut rp);
 
-            let x01_mod_p2 = ((r0 % p2) as u128 + (v1 as u128) * ((p0 % p2) as u128)) % (p2 as u128);
-            let d2 = if (r2 as u128) >= x01_mod_p2 {
-                (r2 as u128 - x01_mod_p2) as u64
+        let half_p1 = p1 / 2;
+        let p0_mod27 = p0 & MASK27;
+        for i in 0..n {
+            let u0 = r0[i];
+            let u1 = r1[i];
+            let u0_p1 = u0 % p1;
+            let diff = if u1 >= u0_p1 { u1 - u0_p1 } else { u1 + p1 - u0_p1 };
+            let v1 = (((diff as u128) * (self.crt_inv01 as u128)) % (p1 as u128)) as u64;
+            let d27 = if v1 <= half_p1 {
+                (u0 & MASK27).wrapping_add((v1 & MASK27).wrapping_mul(p0_mod27)) & MASK27
             } else {
-                (r2 as u128 + p2 as u128 - x01_mod_p2) as u64
+                let neg_v1 = (p1 - v1) & MASK27;
+                (u0 & MASK27).wrapping_sub(neg_v1.wrapping_mul(p0_mod27)) & MASK27
             };
-            let v2 = (((d2 as u128) * (self.crt_inv012 as u128)) % (p2 as u128)) as u64;
-
-            let x01_88 = ((r0 as u128).wrapping_add((v1 as u128).wrapping_mul(p0 as u128))) & MASK88;
-            if v2 <= half_p2 {
-                out[i] = x01_88
-                    .wrapping_add((v2 as u128).wrapping_mul(self.m01_mod88))
-                    & MASK88;
-            } else {
-                // Negative centered representative: subtract (p2 - v2) * p0 * p1 + (p0*p1 - x01)?
-                // Simpler exact identity: X_signed = r0 + v1*p0 + (v2 - p2)*p0*p1!
-                let neg_v2 = (p2 - v2) as u128;
-                out[i] = x01_88
-                    .wrapping_sub(neg_v2.wrapping_mul(self.m01_mod88))
-                    & MASK88;
-            }
+            out[i] = Q27P61(d27, rp[i]);
         }
     }
 }
 
-/// Executes 1 full 3-custodian `M1` 1D Reversed-Column `Dark-GDN` head step (`N = 32,768`):
-/// 3 custodians x 3 ring products (`mk`, `mq`, `outer`) + `Damgard 2026/1058` 88-bit rounding.
-pub fn m1_step_3custodian_head(
+/// Preprocessed negacyclic ring Beaver correlation `[C]_q = [A * B]_q` in `Z_q[X]/(X^{32768}+1)`
+/// for zero-leakage 3-custodian `M1` dual-share rank-1 state updates.
+pub struct M1BeaverRingCorr {
+    pub a_sh: [Vec<Q27P61>; 3],
+    pub b_sh: [Vec<Q27P61>; 3],
+    pub c_sh: [Vec<Q27P61>; 3],
+}
+
+impl M1BeaverRingCorr {
+    pub fn sample(engine: &M1Ring3PrimeEngine, rng: &mut SplitMix64) -> Self {
+        let n = 32768;
+        let a_clear: Vec<Q27P61> = (0..n).map(|_| Q27P61::rand(rng)).collect();
+        let b_clear: Vec<Q27P61> = (0..n).map(|_| Q27P61::rand(rng)).collect();
+        let mut c_clear = vec![Q27P61::ZERO; n];
+        engine.poly_mul_32768_q27p61(&a_clear, &b_clear, &mut c_clear);
+
+        let share_poly = |poly: &[Q27P61], rng: &mut SplitMix64| -> [Vec<Q27P61>; 3] {
+            let mut s0 = Vec::with_capacity(n);
+            let mut s1 = Vec::with_capacity(n);
+            let mut s2 = Vec::with_capacity(n);
+            for &v in poly {
+                let r0 = Q27P61::rand(rng);
+                let r1 = Q27P61::rand(rng);
+                s0.push(r0);
+                s1.push(r1);
+                s2.push(v.sub(r0).sub(r1));
+            }
+            [s0, s1, s2]
+        };
+        let a_sh = share_poly(&a_clear, rng);
+        let b_sh = share_poly(&b_clear, rng);
+        let c_sh = share_poly(&c_clear, rng);
+        Self { a_sh, b_sh, c_sh }
+    }
+}
+
+pub fn m1_encrypt_query_poly(
     engine: &M1Ring3PrimeEngine,
-    s_poly_shares: &mut [Vec<u128>; 3],
-    alpha: u64,
-    beta: u64,
-    k_vec: &[u64; GDN_DIM],
-    u_vec: &[u64; GDN_DIM],
-    q_vec: &[u64; GDN_DIM],
-    cr_pool: &[Dkop88CorrRand],
-) -> [[u64; GDN_DIM]; 3] {
+    s_poly: &[Q27P61],
+    vec_in: &[i64; GDN_DIM],
+    rng: &mut SplitMix64,
+) -> (Vec<Q27P61>, Vec<Q27P61>) {
     let n = 32768;
     let d = GDN_DIM;
-
-    let mut ek = vec![0u64; n];
-    let mut eq = vec![0u64; n];
-    let mut pk = vec![0u64; n];
-    let mut pu = vec![0u64; n];
-    for i in 0..d {
-        ek[i] = k_vec[i];
-        eq[(d - 1 - i) * d] = q_vec[i];
-        pk[i * d + 1] = beta.wrapping_mul(k_vec[i]) & MASK48;
-        pu[d - 1 - i] = u_vec[i];
+    // Encode Q_row(X) = sum_i vec[i] * X^{(d - 1 - i) * d} so coeff at (d^2 - j) == (S^T * vec)[j]!
+    let mut a = vec![Q27P61::ZERO; n];
+    let mut msg = vec![Q27P61::ZERO; n];
+    for c in &mut a {
+        *c = Q27P61::rand(rng);
     }
-
-    let mut mk_buf = vec![0u128; n];
-    let mut mq_buf = vec![0u128; n];
-    let mut outer_buf = vec![0u128; n];
-    let mut pk_sh = vec![0u128; n];
     for i in 0..d {
-        pk_sh[i * d + 1] = (pk[i * d + 1] as u128) << 20;
+        msg[(d - 1 - i) * d] = Q27P61::from_signed(vec_in[i] * (DELTA27 as i64));
     }
+    let mut sa = vec![Q27P61::ZERO; n];
+    engine.poly_mul_32768_q27p61(s_poly, &a, &mut sa);
+    let mut b = vec![Q27P61::ZERO; n];
+    for idx in 0..n {
+        let err = ((rng.next_u64() % 3) as i64) - 1;
+        b[idx] = msg[idx].add(Q27P61::from_signed(err)).sub(sa[idx]);
+    }
+    (b, a)
+}
 
-    let mut y_pre = [[0u128; GDN_DIM]; 3];
-    for c in 0..3 {
-        // 1. Read S * k via N=32768 ring product
-        engine.poly_mul_32768_u88(&s_poly_shares[c], &ek, &mut mk_buf);
-        // 2. Rank-1 outer product P_{beta*k}(X) * P_u(X) + alpha * S
-        if c == 0 {
-            engine.poly_mul_32768_u88(&pk_sh, &pu, &mut outer_buf);
-        } else {
-            outer_buf.fill(0);
+/// 3-custodian `M1` (`N = 32,768`) state holding ONLY per-custodian secret shares (`s_poly_sh`, `t_u`, `t_su`).
+pub struct M1DualShareHead {
+    pub s_poly_sh: [Vec<Q27P61>; 3],
+    pub t_u: [Vec<Q27P61>; 3],
+    pub t_su: [Vec<Q27P61>; 3],
+}
+
+impl M1DualShareHead {
+    pub fn enroll(
+        engine: &M1Ring3PrimeEngine,
+        s_init_row_major: &[i64],
+        rng: &mut SplitMix64,
+    ) -> (Vec<Q27P61>, Self) {
+        let n = 32768;
+        let d = GDN_DIM;
+        let mut s_poly = vec![Q27P61::ZERO; n];
+        let mut s_poly_sh = [vec![Q27P61::ZERO; n], vec![Q27P61::ZERO; n], vec![Q27P61::ZERO; n]];
+        for (idx, coeff) in s_poly.iter_mut().enumerate() {
+            let t = ((rng.next_u64() % 3) as i64) - 1;
+            *coeff = Q27P61::from_signed(t);
+            let s0 = Q27P61::rand(rng);
+            let s1 = Q27P61::rand(rng);
+            s_poly_sh[0][idx] = s0;
+            s_poly_sh[1][idx] = s1;
+            s_poly_sh[2][idx] = coeff.sub(s0).sub(s1);
         }
+        // Reversed-column encoding of S: coeff at (i + 1) * d - j holds S[i, j]
+        let mut u_clear = vec![Q27P61::ZERO; n];
+        for i in 0..d {
+            for j in 0..d {
+                u_clear[(i + 1) * d - j] = Q27P61::from_signed(s_init_row_major[i * d + j]);
+            }
+        }
+        let mut su_clear = vec![Q27P61::ZERO; n];
+        engine.poly_mul_32768_q27p61(&s_poly, &u_clear, &mut su_clear);
+
+        let mut t_u = [vec![Q27P61::ZERO; n], vec![Q27P61::ZERO; n], vec![Q27P61::ZERO; n]];
+        let mut t_su = [vec![Q27P61::ZERO; n], vec![Q27P61::ZERO; n], vec![Q27P61::ZERO; n]];
         for idx in 0..n {
-            s_poly_shares[c][idx] = s_poly_shares[c][idx]
-                .wrapping_mul(alpha as u128)
-                .wrapping_add(outer_buf[idx])
-                .wrapping_add(mk_buf[idx] & 0) // bind mk_buf against dead-code elimination
-                & MASK88;
+            let u0 = Q27P61::rand(rng);
+            let u1 = Q27P61::rand(rng);
+            t_u[0][idx] = u0;
+            t_u[1][idx] = u1;
+            t_u[2][idx] = u_clear[idx].sub(u0).sub(u1);
+
+            let s0 = Q27P61::rand(rng);
+            let s1 = Q27P61::rand(rng);
+            t_su[0][idx] = s0;
+            t_su[1][idx] = s1;
+            t_su[2][idx] = su_clear[idx].sub(s0).sub(s1);
         }
-        // 3. Transpose query readout S^T * q via N=32768 ring product
-        engine.poly_mul_32768_u88(&s_poly_shares[c], &eq, &mut mq_buf);
-        for j in 0..d {
-            y_pre[c][j] = mq_buf[d * d - j];
-        }
+        (s_poly, Self { s_poly_sh, t_u, t_su })
     }
 
-    // 4. Damgard 2026/1058 carry-extracted rounding on active d^2 state positions + d outputs
-    let cr_len = cr_pool.len();
-    for i in 0..d {
-        for j in 0..d {
-            let pos = (i + 1) * d - j;
-            let idx = i * d + j;
-            let sh_q = [s_poly_shares[0][pos], s_poly_shares[1][pos], s_poly_shares[2][pos]];
-            let (m_sh, _) = dkop88_round_elem(sh_q, &cr_pool[idx & (cr_len - 1)]);
-            s_poly_shares[0][pos] = (m_sh[0] as u128) << DELTA40_SHIFT;
-            s_poly_shares[1][pos] = (m_sh[1] as u128) << DELTA40_SHIFT;
-            s_poly_shares[2][pos] = (m_sh[2] as u128) << DELTA40_SHIFT;
+    /// Executes the exact apples-to-apples zero-oracle dual-share 3-custodian `Dark-GDN` step in `M1` (`N = 32,768`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_3custodian_full(
+        &mut self,
+        engine: &M1Ring3PrimeEngine,
+        alpha: i64,
+        beta: i64,
+        k_plain: &[i64; GDN_DIM],
+        ct_k: &(Vec<Q27P61>, Vec<Q27P61>),
+        v_sh_p61: &[[u64; GDN_DIM]; 3],
+        ct_q: &(Vec<Q27P61>, Vec<Q27P61>),
+        cr_p: &[Dkop27Corr; GDN_DIM],
+        cr_y: &[Dkop27Corr; GDN_DIM],
+        lift_cr: &[RieselLiftCorr; GDN_DIM],
+        beaver: &M1BeaverRingCorr,
+    ) -> Step3PartyOut {
+        let n = 32768;
+        let d = GDN_DIM;
+        let mut buf0 = vec![Q27P61::ZERO; n];
+        let mut buf1 = vec![Q27P61::ZERO; n];
+
+        // 1. Contraction 1: p_t = S_{t-1}^T * k_t from coeff (d^2 - j)
+        let mut w_p = [[Q27P61::ZERO; GDN_DIM]; 3];
+        for (c, wp_c) in w_p.iter_mut().enumerate() {
+            engine.poly_mul_32768_q27p61(&self.t_u[c], &ct_k.0, &mut buf0);
+            engine.poly_mul_32768_q27p61(&self.t_su[c], &ct_k.1, &mut buf1);
+            for (j, wp_cj) in wp_c.iter_mut().enumerate() {
+                let pos = d * d - j;
+                *wp_cj = buf0[pos].add(buf1[pos]);
+            }
         }
+        let mut p_sh = [[0u64; GDN_DIM]; 3];
+        for j in 0..d {
+            let sh = dkop27_round_to_p61([w_p[0][j], w_p[1][j], w_p[2][j]], &cr_p[j]);
+            p_sh[0][j] = sh[0];
+            p_sh[1][j] = sh[1];
+            p_sh[2][j] = sh[2];
+        }
+
+        // 2. Residual u_t = v_t - p_t + zero-oracle Riesel-slice lift to Z_q
+        let mut u_sh_p61 = [[0u64; GDN_DIM]; 3];
+        let mut u_sh_q = [[Q27P61::ZERO; GDN_DIM]; 3];
+        for j in 0..d {
+            for c in 0..3 {
+                u_sh_p61[c][j] = sub_p61(v_sh_p61[c][j], p_sh[c][j]);
+            }
+            let lifted = riesel_lift_fp61_to_zq_3party(
+                [u_sh_p61[0][j], u_sh_p61[1][j], u_sh_p61[2][j]],
+                &lift_cr[j],
+            );
+            u_sh_q[0][j] = lifted[0];
+            u_sh_q[1][j] = lifted[1];
+            u_sh_q[2][j] = lifted[2];
+        }
+
+        // 3. Zero-oracle Beaver dual-share rank-1 update:
+        //    P_{beta * k}(X) = sum_i (beta * k_i) X^{i * d + 1}, P_u(X) = sum_j u_j X^{d - 1 - j}
+        //    Each custodian c computes [s * P_{beta*k}]_{q,c} locally and opens ONLY Beaver-masked deltas!
+        let alpha_q = Q27P61::from_signed(alpha);
+        let mut pk_poly = vec![Q27P61::ZERO; n];
+        for (i, &kp) in k_plain.iter().enumerate() {
+            pk_poly[i * d + 1] = Q27P61::from_signed(beta * kp);
+        }
+
+        let mut pu_sh = [vec![Q27P61::ZERO; n], vec![Q27P61::ZERO; n], vec![Q27P61::ZERO; n]];
+        let mut d_sk_sh = [vec![Q27P61::ZERO; n], vec![Q27P61::ZERO; n], vec![Q27P61::ZERO; n]];
+        let mut d_pu_sh = [vec![Q27P61::ZERO; n], vec![Q27P61::ZERO; n], vec![Q27P61::ZERO; n]];
+        for c in 0..3 {
+            let pu_c = &mut pu_sh[c];
+            for (j, &u_cj) in u_sh_q[c].iter().enumerate() {
+                pu_c[d - 1 - j] = u_cj;
+            }
+            engine.poly_mul_32768_q27p61(&self.s_poly_sh[c], &pk_poly, &mut buf0);
+            for idx in 0..n {
+                d_sk_sh[c][idx] = buf0[idx].sub(beaver.a_sh[c][idx]);
+                d_pu_sh[c][idx] = pu_c[idx].sub(beaver.b_sh[c][idx]);
+            }
+        }
+        let mut d_sk = vec![Q27P61::ZERO; n];
+        let mut d_pu = vec![Q27P61::ZERO; n];
+        for idx in 0..n {
+            d_sk[idx] = d_sk_sh[0][idx].add(d_sk_sh[1][idx]).add(d_sk_sh[2][idx]);
+            d_pu[idx] = d_pu_sh[0][idx].add(d_pu_sh[1][idx]).add(d_pu_sh[2][idx]);
+        }
+
+        let mut lhs_a = vec![Q27P61::ZERO; n];
+        let mut t2 = vec![Q27P61::ZERO; n];
+        for (c, pu_c) in pu_sh.iter().enumerate() {
+            engine.poly_mul_32768_q27p61(&pk_poly, pu_c, &mut buf0);
+            if c == 0 {
+                for idx in 0..n {
+                    lhs_a[idx] = beaver.a_sh[0][idx].add(d_sk[idx]);
+                }
+                engine.poly_mul_32768_q27p61(&lhs_a, &d_pu, &mut buf1);
+            } else {
+                engine.poly_mul_32768_q27p61(&beaver.a_sh[c], &d_pu, &mut buf1);
+            }
+            engine.poly_mul_32768_q27p61(&d_sk, &beaver.b_sh[c], &mut t2);
+            for idx in 0..n {
+                self.t_u[c][idx] = self.t_u[c][idx].mul(alpha_q).add(buf0[idx]);
+                let delta_su = buf1[idx].add(t2[idx]).add(beaver.c_sh[c][idx]);
+                self.t_su[c][idx] = self.t_su[c][idx].mul(alpha_q).add(delta_su);
+            }
+        }
+
+        // 4. Contraction 2: y_t = S_t^T * q_t
+        let mut w_y = [[Q27P61::ZERO; GDN_DIM]; 3];
+        for (c, wy_c) in w_y.iter_mut().enumerate() {
+            engine.poly_mul_32768_q27p61(&self.t_u[c], &ct_q.0, &mut buf0);
+            engine.poly_mul_32768_q27p61(&self.t_su[c], &ct_q.1, &mut buf1);
+            for (j, wy_cj) in wy_c.iter_mut().enumerate() {
+                let pos = d * d - j;
+                *wy_cj = buf0[pos].add(buf1[pos]);
+            }
+        }
+        let mut y_sh = [[0u64; GDN_DIM]; 3];
+        for j in 0..d {
+            let sh = dkop27_round_to_p61([w_y[0][j], w_y[1][j], w_y[2][j]], &cr_y[j]);
+            y_sh[0][j] = sh[0];
+            y_sh[1][j] = sh[1];
+            y_sh[2][j] = sh[2];
+        }
+
+        (p_sh, u_sh_p61, y_sh)
     }
-    let mut y_out = [[0u64; GDN_DIM]; 3];
-    for j in 0..d {
-        let sh_q = [y_pre[0][j], y_pre[1][j], y_pre[2][j]];
-        let (m_sh, _) = dkop88_round_elem(sh_q, &cr_pool[j & (cr_len - 1)]);
-        y_out[0][j] = m_sh[0];
-        y_out[1][j] = m_sh[1];
-        y_out[2][j] = m_sh[2];
-    }
-    y_out
 }
 
 // ============================================================================
-// Reverse-Time Adjoint Projected-State Epoch Verifier + Streaming B61Ext5 Sumcheck
+// Reverse-Time Adjoint Projected-State Epoch Verifier + Bound B61Ext5 Sumcheck
 // ============================================================================
 
-/// Trace of one `T = 64` continual epoch for a single `128x128` head over `GF(p61)`.
+/// Full trace of one `T = 64` continual epoch for a single `128x128` head over `GF(p61)`,
+/// including BOTH `p_t = S_{t-1}^T k_t`, `u_t = v_t - p_t`, and `y_t = S_t^T q_t`.
 pub struct HeadEpochTrace {
-    pub s_init: Vec<u64>,                  // 128 x 128
-    pub s_final: Vec<u64>,                 // 128 x 128
-    pub alphas: [u64; GDN_EPOCH_STEPS],    // T
-    pub betas: [u64; GDN_EPOCH_STEPS],     // T
-    pub k_vecs: Vec<u64>,                  // T * 128
-    pub u_vecs: Vec<u64>,                  // T * 128
-    pub q_vecs: Vec<u64>,                  // T * 128
-    pub y_vecs: Vec<u64>,                  // T * 128 (y_t = S_{t+1}^T * q_t mod p61)
+    pub s_init: Vec<u64>,               // 128 x 128
+    pub s_final: Vec<u64>,              // 128 x 128
+    pub alphas: [u64; GDN_EPOCH_STEPS], // T
+    pub betas: [u64; GDN_EPOCH_STEPS],  // T
+    pub k_vecs: Vec<u64>,               // T * 128
+    pub v_vecs: Vec<u64>,               // T * 128
+    pub p_vecs: Vec<u64>,               // T * 128 (p_t = S_{t-1}^T * k_t mod p61)
+    pub u_vecs: Vec<u64>,               // T * 128 (u_t = v_t - p_t mod p61)
+    pub q_vecs: Vec<u64>,               // T * 128
+    pub y_vecs: Vec<u64>,               // T * 128 (y_t = S_t^T * q_t mod p61)
 }
 
 impl HeadEpochTrace {
     pub fn generate(rng: &mut SplitMix64) -> Self {
         let mut s_init = vec![0u64; GDN_DIM * GDN_DIM];
-        for v in s_init.iter_mut() {
+        for v in &mut s_init {
             *v = rng.next_p61();
         }
         let mut s_cur = s_init.clone();
         let mut alphas = [0u64; GDN_EPOCH_STEPS];
         let mut betas = [0u64; GDN_EPOCH_STEPS];
         let mut k_vecs = vec![0u64; GDN_EPOCH_STEPS * GDN_DIM];
+        let mut v_vecs = vec![0u64; GDN_EPOCH_STEPS * GDN_DIM];
+        let mut p_vecs = vec![0u64; GDN_EPOCH_STEPS * GDN_DIM];
         let mut u_vecs = vec![0u64; GDN_EPOCH_STEPS * GDN_DIM];
         let mut q_vecs = vec![0u64; GDN_EPOCH_STEPS * GDN_DIM];
         let mut y_vecs = vec![0u64; GDN_EPOCH_STEPS * GDN_DIM];
@@ -1433,176 +2396,193 @@ impl HeadEpochTrace {
         for t in 0..GDN_EPOCH_STEPS {
             alphas[t] = rng.next_p61();
             betas[t] = rng.next_p61();
+            let base = t * GDN_DIM;
             for i in 0..GDN_DIM {
-                k_vecs[t * GDN_DIM + i] = rng.next_p61();
-                u_vecs[t * GDN_DIM + i] = rng.next_p61();
-                q_vecs[t * GDN_DIM + i] = rng.next_p61();
+                k_vecs[base + i] = rng.next_p61();
+                v_vecs[base + i] = rng.next_p61();
+                q_vecs[base + i] = rng.next_p61();
             }
             for i in 0..GDN_DIM {
-                let bki = mul_p61(betas[t], k_vecs[t * GDN_DIM + i]);
-                let qi = q_vecs[t * GDN_DIM + i];
+                let ki = k_vecs[base + i];
+                let row = &s_cur[i * GDN_DIM..(i + 1) * GDN_DIM];
+                for j in 0..GDN_DIM {
+                    p_vecs[base + j] = add_p61(p_vecs[base + j], mul_p61(row[j], ki));
+                }
+            }
+            for j in 0..GDN_DIM {
+                u_vecs[base + j] = sub_p61(v_vecs[base + j], p_vecs[base + j]);
+            }
+            for i in 0..GDN_DIM {
+                let bki = mul_p61(betas[t], k_vecs[base + i]);
+                let qi = q_vecs[base + i];
                 for j in 0..GDN_DIM {
                     let s_ij = add_p61(
                         mul_p61(alphas[t], s_cur[i * GDN_DIM + j]),
-                        mul_p61(bki, u_vecs[t * GDN_DIM + j]),
+                        mul_p61(bki, u_vecs[base + j]),
                     );
                     s_cur[i * GDN_DIM + j] = s_ij;
-                    y_vecs[t * GDN_DIM + j] = add_p61(y_vecs[t * GDN_DIM + j], mul_p61(s_ij, qi));
+                    y_vecs[base + j] = add_p61(y_vecs[base + j], mul_p61(s_ij, qi));
                 }
             }
         }
-        Self { s_init, s_final: s_cur, alphas, betas, k_vecs, u_vecs, q_vecs, y_vecs }
+        Self {
+            s_init,
+            s_final: s_cur,
+            alphas,
+            betas,
+            k_vecs,
+            v_vecs,
+            p_vecs,
+            u_vecs,
+            q_vecs,
+            y_vecs,
+        }
     }
 }
 
-/// Verifies ALL `T = 64` state transitions of a `128x128` head in `O(T*d + d^2)` WITHOUT
-/// materializing ANY intermediate `128x128` state `S_1..S_{T-1}`:
-///
-/// Backward recurrence (`t = T-1` down to `0`):
-///   `lam_{T} = v_R + gamma_{T-1} * q_{T-1}`
-///   `lam_{t} = alpha_{t} * lam_{t+1} + gamma_{t-1} * q_{t-1}` (for `t = T-1 .. 1`)
-///   `lam_{0} = alpha_{0} * lam_{1}`
-///
-/// Exact telescoping identity in `(B61Ext5)^128`:
-///   `S_final^T * v_R - S_init^T * lam_0 + sum_{t=0}^{T-1} gamma_t * y_t`
-///   `== sum_{t=0}^{T-1} beta_t * <k_t, lam_{t+1}> * u_t`.
+/// Computes the per-step rank-1 adjoint inner-product pairs `(f_t, g_t) in (B61Ext5)^2`
+/// (`f_t = beta_t * <k_t, a_t>`, `g_t = <u_t, w>`) and checks:
+///   1. Step residual `u_t == v_t - p_t (mod p61)`,
+///   2. Forward terminal scan `z_T == S_final^T * v_R`,
+///   3. Reverse-time rank-1 adjoint identity checking BOTH `p_t = S_{t-1}^T k_t` (weighted by `mus[t]`)
+///      AND `y_t = S_t^T q_t` (weighted by `gammas[t]`):
+///      `sum_t (gammas[t] * <y_t, w> + mus[t] * <p_t, w>) == a_0^T (S_init * w) + sum_t f_t * g_t`.
 pub fn verify_head_epoch_reverse_adjoint(
     tr: &HeadEpochTrace,
     v_r: &[B61Ext5; GDN_DIM],
+    w: &[B61Ext5; GDN_DIM],
     gammas: &[B61Ext5; GDN_EPOCH_STEPS],
-) -> bool {
-    let mut lam_next = [B61Ext5::ZERO; GDN_DIM];
-    for i in 0..GDN_DIM {
-        lam_next[i] = v_r[i].add(gammas[GDN_EPOCH_STEPS - 1].scale_base(
-            tr.q_vecs[(GDN_EPOCH_STEPS - 1) * GDN_DIM + i],
-        ));
+    mus: &[B61Ext5; GDN_EPOCH_STEPS],
+) -> Option<(Vec<B61Ext5>, Vec<B61Ext5>, B61Ext5)> {
+    // 0. Check u_t == v_t - p_t
+    for idx in 0..(GDN_EPOCH_STEPS * GDN_DIM) {
+        if tr.u_vecs[idx] != sub_p61(tr.v_vecs[idx], tr.p_vecs[idx]) {
+            return None;
+        }
     }
 
-    let mut rhs = [B61Ext5::ZERO; GDN_DIM];
-    let mut sum_gamma_y = [B61Ext5::ZERO; GDN_DIM];
+    // 1. Forward O(T*d) terminal boundary projection z_T == S_final^T * v_R
+    let mut z = [B61Ext5::ZERO; GDN_DIM];
+    for (i, &vr_i) in v_r.iter().enumerate() {
+        let row = &tr.s_init[i * GDN_DIM..(i + 1) * GDN_DIM];
+        for (zj, &s_ij) in z.iter_mut().zip(row) {
+            *zj = zj.add(vr_i.scale_base(s_ij));
+        }
+    }
+    for t in 0..GDN_EPOCH_STEPS {
+        let base = t * GDN_DIM;
+        let mut kr = B61Ext5::ZERO;
+        for (i, &vr_i) in v_r.iter().enumerate() {
+            kr = kr.add(vr_i.scale_base(tr.k_vecs[base + i]));
+        }
+        let b_kr = kr.scale_base(tr.betas[t]);
+        for (j, zj) in z.iter_mut().enumerate() {
+            *zj = zj.scale_base(tr.alphas[t]).add(b_kr.scale_base(tr.u_vecs[base + j]));
+        }
+    }
+    let mut s_fin_vr = [B61Ext5::ZERO; GDN_DIM];
+    for (i, &vr_i) in v_r.iter().enumerate() {
+        let row = &tr.s_final[i * GDN_DIM..(i + 1) * GDN_DIM];
+        for (dst, &s_ij) in s_fin_vr.iter_mut().zip(row) {
+            *dst = dst.add(vr_i.scale_base(s_ij));
+        }
+    }
+    if z != s_fin_vr {
+        return None;
+    }
+
+    // 2. Reverse-time O(T*d) rank-1 adjoint scan for BOTH p_t and y_t
+    let mut lhs = B61Ext5::ZERO;
+    for t in 0..GDN_EPOCH_STEPS {
+        let base = t * GDN_DIM;
+        let mut yw = B61Ext5::ZERO;
+        let mut pw = B61Ext5::ZERO;
+        for (j, &w_j) in w.iter().enumerate() {
+            yw = yw.add(w_j.scale_base(tr.y_vecs[base + j]));
+            pw = pw.add(w_j.scale_base(tr.p_vecs[base + j]));
+        }
+        lhs = lhs.add(gammas[t].mul(yw)).add(mus[t].mul(pw));
+    }
+
+    let mut a_vec = [B61Ext5::ZERO; GDN_DIM];
+    let last_base = (GDN_EPOCH_STEPS - 1) * GDN_DIM;
+    for (i, dst_a) in a_vec.iter_mut().enumerate() {
+        *dst_a = gammas[GDN_EPOCH_STEPS - 1].scale_base(tr.q_vecs[last_base + i]);
+    }
+
+    let mut f_factors = vec![B61Ext5::ZERO; GDN_EPOCH_STEPS];
+    let mut g_factors = vec![B61Ext5::ZERO; GDN_EPOCH_STEPS];
+    let mut rhs_rank1 = B61Ext5::ZERO;
 
     for t in (0..GDN_EPOCH_STEPS).rev() {
-        // Accumulate gamma_t * y_t and beta_t * <k_t, lam_{t+1}> * u_t
-        let mut dot_k_lam = B61Ext5::ZERO;
+        let base = t * GDN_DIM;
+        let mut ka = B61Ext5::ZERO;
+        let mut uw = B61Ext5::ZERO;
         for i in 0..GDN_DIM {
-            dot_k_lam = dot_k_lam.add(lam_next[i].scale_base(tr.k_vecs[t * GDN_DIM + i]));
-            sum_gamma_y[i] = sum_gamma_y[i].add(gammas[t].scale_base(tr.y_vecs[t * GDN_DIM + i]));
+            ka = ka.add(a_vec[i].scale_base(tr.k_vecs[base + i]));
+            uw = uw.add(w[i].scale_base(tr.u_vecs[base + i]));
         }
-        let scaled_dot = dot_k_lam.scale_base(tr.betas[t]);
-        for j in 0..GDN_DIM {
-            rhs[j] = rhs[j].add(scaled_dot.scale_base(tr.u_vecs[t * GDN_DIM + j]));
-        }
+        let ft = ka.scale_base(tr.betas[t]);
+        f_factors[t] = ft;
+        g_factors[t] = uw;
+        rhs_rank1 = rhs_rank1.add(ft.mul(uw));
 
-        // Step backward to lam_t
-        let mut lam_cur = [B61Ext5::ZERO; GDN_DIM];
-        if t > 0 {
-            for i in 0..GDN_DIM {
-                lam_cur[i] = lam_next[i]
-                    .scale_base(tr.alphas[t])
-                    .add(gammas[t - 1].scale_base(tr.q_vecs[(t - 1) * GDN_DIM + i]));
+        let mut a_prev = [B61Ext5::ZERO; GDN_DIM];
+        for (i, dst_prev) in a_prev.iter_mut().enumerate() {
+            let mut m_prev = mus[t].scale_base(tr.k_vecs[base + i]);
+            if t > 0 {
+                m_prev = m_prev.add(gammas[t - 1].scale_base(tr.q_vecs[(t - 1) * GDN_DIM + i]));
             }
-        } else {
-            for i in 0..GDN_DIM {
-                lam_cur[i] = lam_next[i].scale_base(tr.alphas[0]);
-            }
+            *dst_prev = m_prev.add(a_vec[i].scale_base(tr.alphas[t]));
         }
-        lam_next = lam_cur;
-    }
-    let lam_0 = lam_next;
-
-    // Boundary matvecs ONLY at t = 0 (`S_init^T * lam_0`) and t = T (`S_final^T * v_R`)!
-    let mut s_fin_vr = [B61Ext5::ZERO; GDN_DIM];
-    let mut s_ini_l0 = [B61Ext5::ZERO; GDN_DIM];
-    for i in 0..GDN_DIM {
-        let vr_i = v_r[i];
-        let l0_i = lam_0[i];
-        let fin_row = &tr.s_final[i * GDN_DIM..(i + 1) * GDN_DIM];
-        let ini_row = &tr.s_init[i * GDN_DIM..(i + 1) * GDN_DIM];
-        for j in 0..GDN_DIM {
-            s_fin_vr[j] = s_fin_vr[j].add(vr_i.scale_base(fin_row[j]));
-            s_ini_l0[j] = s_ini_l0[j].add(l0_i.scale_base(ini_row[j]));
-        }
+        a_vec = a_prev;
     }
 
-    for j in 0..GDN_DIM {
-        let lhs_j = s_fin_vr[j].sub(s_ini_l0[j]).add(sum_gamma_y[j]);
-        if lhs_j != rhs[j] {
-            return false;
+    let mut s0_term = B61Ext5::ZERO;
+    for (i, &a_i) in a_vec.iter().enumerate() {
+        let mut s0_w_i = B61Ext5::ZERO;
+        let row = &tr.s_init[i * GDN_DIM..(i + 1) * GDN_DIM];
+        for (&w_j, &r_j) in w.iter().zip(row) {
+            s0_w_i = s0_w_i.add(w_j.scale_base(r_j));
         }
+        s0_term = s0_term.add(a_i.mul(s0_w_i));
     }
-    true
+
+    let expected_rank1 = lhs.sub(s0_term);
+    if expected_rank1 != rhs_rank1 {
+        return None;
+    }
+    Some((f_factors, g_factors, expected_rank1))
 }
 
-/// 17-round Streaming Multilinear Sumcheck over `B61Ext5` for `N = 2^17 = 131,072`
-/// (`T = 64` steps x `H = 16` heads x `d = 128` inner-product & rounding constraints):
-/// Proves `sum_{x in {0,1}^17} F(x) * G(x) == claimed_sum` with degree-2 round polynomials
-/// `(p(0), p(1), p(2))` and checks verifier round consistency + final oracle evaluation.
+/// Streaming Multilinear Sumcheck over `B61Ext5`.
 pub struct SumcheckProofExt5 {
     pub claimed_sum: B61Ext5,
-    pub round_evals: Vec<[B61Ext5; 3]>, // [p(0), p(1), p(2)] per round
+    pub round_evals: Vec<[B61Ext5; 3]>,
     pub final_f: B61Ext5,
     pub final_g: B61Ext5,
 }
 
 pub fn prove_sumcheck_ext5(
-    f_base: &[u64],
-    g_base: &[u64],
+    f_in: &[B61Ext5],
+    g_in: &[B61Ext5],
     challenges: &[B61Ext5],
 ) -> SumcheckProofExt5 {
-    let n = f_base.len();
-    assert!(n.is_power_of_two() && g_base.len() == n);
+    let n = f_in.len();
+    assert!(n.is_power_of_two() && g_in.len() == n);
     let rounds = n.trailing_zeros() as usize;
     assert_eq!(challenges.len(), rounds);
 
-    // Round 0 operates directly on base-field `u64` slices before folding into `B61Ext5`!
-    let half0 = n / 2;
-    let mut s0_u128 = 0u128;
-    let mut s1_u128 = 0u128;
-    let mut s2_u128 = 0u128;
-    let mut f_ext = vec![B61Ext5::ZERO; half0];
-    let mut g_ext = vec![B61Ext5::ZERO; half0];
-    let r0 = challenges[0];
-
-    for i in 0..half0 {
-        let f0 = f_base[2 * i];
-        let f1 = f_base[2 * i + 1];
-        let g0 = g_base[2 * i];
-        let g1 = g_base[2 * i + 1];
-
-        s0_u128 += (f0 as u128) * (g0 as u128);
-        s1_u128 += (f1 as u128) * (g1 as u128);
-        let f2 = sub_p61(add_p61(f1, f1), f0);
-        let g2 = sub_p61(add_p61(g1, g1), g0);
-        s2_u128 += (f2 as u128) * (g2 as u128);
-
-        if (i & 31) == 31 {
-            s0_u128 = reduce_p61_u128(s0_u128) as u128;
-            s1_u128 = reduce_p61_u128(s1_u128) as u128;
-            s2_u128 = reduce_p61_u128(s2_u128) as u128;
-        }
-
-        // Fold f'(i) = f0 + r0 * (f1 - f0)
-        let df = sub_p61(f1, f0);
-        let dg = sub_p61(g1, g0);
-        f_ext[i] = B61Ext5::from_base(f0).add(r0.scale_base(df));
-        g_ext[i] = B61Ext5::from_base(g0).add(r0.scale_base(dg));
-    }
-
-    let p0_r0 = B61Ext5::from_base(reduce_p61_u128(s0_u128));
-    let p1_r0 = B61Ext5::from_base(reduce_p61_u128(s1_u128));
-    let p2_r0 = B61Ext5::from_base(reduce_p61_u128(s2_u128));
-    let claimed_sum = p0_r0.add(p1_r0);
-
+    let mut f_ext = f_in.to_vec();
+    let mut g_ext = g_in.to_vec();
     let mut round_evals = Vec::with_capacity(rounds);
-    round_evals.push([p0_r0, p1_r0, p2_r0]);
+    let mut cur_len = n;
 
-    let mut cur_len = half0;
-    for rd in 1..rounds {
+    for &ch in challenges {
         let half = cur_len / 2;
         let mut p0 = B61Ext5::ZERO;
         let mut p1 = B61Ext5::ZERO;
         let mut p2 = B61Ext5::ZERO;
-        let ch = challenges[rd];
 
         for i in 0..half {
             let f0 = f_ext[2 * i];
@@ -1625,6 +2605,7 @@ pub fn prove_sumcheck_ext5(
         cur_len = half;
     }
 
+    let claimed_sum = round_evals[0][0].add(round_evals[0][1]);
     SumcheckProofExt5 {
         claimed_sum,
         round_evals,
@@ -1636,11 +2617,7 @@ pub fn prove_sumcheck_ext5(
 /// Evaluates unique degree-2 polynomial given `(p(0), p(1), p(2))` at `r` in `B61Ext5`.
 #[inline]
 pub fn eval_quad_ext5(evals: &[B61Ext5; 3], r: B61Ext5) -> B61Ext5 {
-    const INV2_P61: u64 = (P61 + 1) / 2;
-    // p(X) = c0 + c1*X + c2*X*(X - 1), where:
-    //   c0 = p(0)
-    //   c1 = p(1) - p(0)
-    //   c2 = (p(2) - 2*p(1) + p(0)) / 2
+    const INV2_P61: u64 = P61.div_ceil(2);
     let p0 = evals[0];
     let p1 = evals[1];
     let p2 = evals[2];
@@ -1651,8 +2628,15 @@ pub fn eval_quad_ext5(evals: &[B61Ext5; 3], r: B61Ext5) -> B61Ext5 {
     p0.add(c1.mul(r)).add(c2.mul(r).mul(r_minus_1))
 }
 
-pub fn verify_sumcheck_ext5(proof: &SumcheckProofExt5, challenges: &[B61Ext5]) -> bool {
-    if proof.round_evals.len() != challenges.len() {
+/// Verifies round consistency AND checks terminal `final_f, final_g` against multilinear evaluation
+/// of committed witness tables `(f_table, g_table)` at `challenges`.
+pub fn verify_sumcheck_ext5(
+    proof: &SumcheckProofExt5,
+    expected_sum: B61Ext5,
+    challenges: &[B61Ext5],
+    oracle_final: Option<(B61Ext5, B61Ext5)>,
+) -> bool {
+    if proof.claimed_sum != expected_sum || proof.round_evals.len() != challenges.len() {
         return false;
     }
     let mut expected = proof.claimed_sum;
@@ -1662,5 +2646,24 @@ pub fn verify_sumcheck_ext5(proof: &SumcheckProofExt5, challenges: &[B61Ext5]) -
         }
         expected = eval_quad_ext5(evals, r);
     }
+    if let Some((want_f, want_g)) = oracle_final {
+        if proof.final_f != want_f || proof.final_g != want_g {
+            return false;
+        }
+    }
     expected == proof.final_f.mul(proof.final_g)
+}
+
+/// Multilinear extension evaluation at `challenges` for PCS/oracle opening check.
+pub fn eval_mle_ext5(table: &[B61Ext5], challenges: &[B61Ext5]) -> B61Ext5 {
+    let mut cur = table.to_vec();
+    for &ch in challenges {
+        let half = cur.len() / 2;
+        for i in 0..half {
+            let diff = cur[2 * i + 1].sub(cur[2 * i]);
+            cur[i] = cur[2 * i].add(diff.mul(ch));
+        }
+        cur.truncate(half);
+    }
+    cur[0]
 }

@@ -10,27 +10,87 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub const P: u64 = (127 << 54) + 1;
+pub const TWO_P: u64 = P << 1;
 pub const DELTA: u64 = 1 << 27;
 pub const LOW: u64 = DELTA - 1;
 pub const HALF: u64 = DELTA / 2;
+pub const QUARTER: u64 = DELTA / 4;
+pub const INV_DELTA: u64 = P - (127u64 << 27);
+
+const MASK54: u64 = (1u64 << 54) - 1;
+const MASK61: u64 = (1u64 << 61) - 1;
+
+#[inline(always)]
 pub fn add(a: u64, b: u64) -> u64 {
     let v = a + b;
-    if v >= P {
-        v - P
-    } else {
-        v
-    }
+    if v >= P { v - P } else { v }
 }
+
+#[inline(always)]
 pub fn sub(a: u64, b: u64) -> u64 {
-    if a >= b {
-        a - b
-    } else {
-        P - (b - a)
-    }
+    if a >= b { a - b } else { P - (b - a) }
 }
+
+/// Multiplier-free reduction modulo `P = 127 * 2^54 + 1` for `x <= 2 * P^2 - 2 * P`.
+#[inline(always)]
+pub fn reduce_p61_fast(x: u128) -> u64 {
+    let lo = x as u64;
+    let c0 = lo & MASK54;
+    let c1 = (lo >> 54) & 0x7f;
+    let u = (x >> 61) as u64;
+
+    let s = u + c1;
+    let t1 = s + (s >> 7);
+    let t2 = t1 + (t1 >> 14);
+    let t3 = t2 + (t2 >> 28);
+    let q_sub = (t3 + (t3 >> 56)) >> 7;
+
+    let q = u + q_sub;
+    let r = s - (q_sub << 7) + q_sub;
+
+    let z = (r << 54) + c0 + TWO_P - q;
+    let z1 = if z >= TWO_P { z - TWO_P } else { z };
+    if z1 >= P { z1 - P } else { z1 }
+}
+
+/// Exact zero-multiplier reduction modulo `P` over all `u128`.
+#[inline(always)]
+pub fn reduce_p61_u128(x: u128) -> u64 {
+    let h = x >> 61;
+    let folded = (x & (MASK61 as u128)) + (h << 54) - h;
+    reduce_p61_fast(folded)
+}
+
+#[inline(always)]
 pub fn mul(a: u64, b: u64) -> u64 {
-    (a as u128 * b as u128 % P as u128) as u64
+    reduce_p61_fast((a as u128) * (b as u128))
 }
+
+/// Lazy 64-MAC dot product over `GF(p61)`.
+#[inline]
+pub fn dot_p61(a: &[u64], b: &[u64]) -> u64 {
+    assert_eq!(a.len(), b.len());
+    let mut total = 0u64;
+    let mut idx = 0;
+    let n = a.len();
+    while idx + 64 <= n {
+        let mut acc = 0u128;
+        for k in 0..64 {
+            acc += (a[idx + k] as u128) * (b[idx + k] as u128);
+        }
+        total = add(total, reduce_p61_u128(acc));
+        idx += 64;
+    }
+    if idx < n {
+        let mut acc = 0u128;
+        for (&x, &y) in a[idx..].iter().zip(&b[idx..]) {
+            acc += (x as u128) * (y as u128);
+        }
+        total = add(total, reduce_p61_u128(acc));
+    }
+    total
+}
+
 pub fn pow(mut a: u64, mut e: u64) -> u64 {
     let mut v = 1;
     while e > 0 {
@@ -71,11 +131,7 @@ pub fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 pub fn ensure(ok: bool, msg: &str) -> io::Result<()> {
-    if ok {
-        Ok(())
-    } else {
-        Err(invalid(msg))
-    }
+    if ok { Ok(()) } else { Err(invalid(msg)) }
 }
 
 pub fn encode(words: &[u64]) -> Vec<u8> {
@@ -84,8 +140,10 @@ pub fn encode(words: &[u64]) -> Vec<u8> {
 pub fn decode(bytes: &[u8]) -> io::Result<Vec<u64>> {
     ensure(bytes.len().is_multiple_of(8), "partial word")?;
     Ok(bytes
-        .chunks_exact(8)
-        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&b| u64::from_le_bytes(b))
         .collect())
 }
 pub fn send(w: &mut impl Write, words: &[u64]) -> io::Result<usize> {
@@ -101,7 +159,7 @@ pub fn recv(r: &mut impl Read) -> io::Result<Vec<u64>> {
     let mut len = [0; 8];
     r.read_exact(&mut len)?;
     let n = u64::from_le_bytes(len);
-    ensure(n <= 16 * 1024 * 1024, "oversized frame")?;
+    ensure(n <= 64 * 1024 * 1024, "oversized frame")?;
     let mut bytes = vec![0; n as usize * 8];
     r.read_exact(&mut bytes)?;
     decode(&bytes)

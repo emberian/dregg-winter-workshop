@@ -990,8 +990,14 @@ def verify_ozaki_scheme_ii_and_bat_crt() -> Dict[str, float]:
     p61_bound = 2 * n_inner * (P61 // 2) ** 2
     assert m17_prod > p61_bound
     n_max_p61_m17 = (m17_prod - 1) // (2 * (P61 // 2) ** 2)
-    h_max_p61_m18 = (m18_prod - 1) // (2 * n_inner * (P61 // 2) ** 2)
-    assert h_max_p61_m18 >= 588  # Supports H = 16 and H = 64 block-hoisted int32 accumulation!
+    h_crt_p61_m18 = (m18_prod - 1) // (2 * n_inner * (P61 // 2) ** 2)
+    assert h_crt_p61_m18 >= 588
+    # Signed int32 channel cap on m_0 = 256 (symmetric residues in [-128, 127], (-128)^2 = 16,384):
+    # H * 256 * 128^2 <= INT32_MAX = 2^31 - 1 => H_i32 = 511 (H = 512 reaches 2^31 and overflows int32!).
+    h_i32_m256 = INT32_MAX // (n_inner * 128 * 128)
+    assert h_i32_m256 == 511 and (512 * n_inner * 128 * 128) > INT32_MAX
+    h_max_p61_m18 = min(h_crt_p61_m18, h_i32_m256)
+    assert h_max_p61_m18 == 511  # Supports H = 16 and H = 64 block-hoisted int32 accumulation!
 
     def run_ozaki_mxu_bat_gemm(
         a_mat: List[List[int]],
