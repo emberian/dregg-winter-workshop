@@ -841,7 +841,7 @@
         ok: both,
         ms: legMs,
         detail: both
-          ? `all ${pub.t_tok} rows agree in both fields; probes hashed from root, dims and every (Y5, Z) entry`
+          ? `all ${pub.t_tok} rows agree in both fields; probes hashed from root, operand digests, dims and every (Y5, Z) entry`
           : `p61 leg fails on rows [${sres.badRows.p61.join(",")}], M61 leg fails on rows [${sres.badRows.m61.join(",")}]`,
       });
       if (!both) return finish(false, "REJECTED: p61·M61 Freivalds check failed");

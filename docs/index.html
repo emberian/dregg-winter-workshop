@@ -54,11 +54,11 @@
   <div class="grid3">
     <article class="card num" data-n="01">
       <h3>Blind useful mining</h3>
-      <p>Activations are split three ways between custodians, rotated by the layer's own H<sub>1024</sub>, and encrypted under five-plane Q5 Matrix-LWE (<code>d = 2048</code>, core-SVP estimate 144 bits classical, at most 2<sup>16</sup> rows per key). The miner runs the ternary GEMM that <code>llama.cpp</code> would run anyway, routed through <code>LLAMA_MUL_MAT_HOOK_LIB</code>, on residues it cannot open. The fused kernel keeps each K-slab in 24 KB of threadgroup memory.</p>
+      <p>Activations are split three ways between custodians, rotated by the layer's own H<sub>1024</sub>, and encrypted under five-plane Q5 Matrix-LWE (<code>d = 2048</code>, lattice-only estimate 143.1 bits classical, at most 2<sup>16</sup> rows per key). The miner runs the ternary GEMM that <code>llama.cpp</code> would run anyway, routed through <code>LLAMA_MUL_MAT_HOOK_LIB</code>, on residues it cannot open. The fused kernel keeps each K-slab in 24 KB of threadgroup memory.</p>
     </article>
     <article class="card num" data-n="02">
       <h3>Tickets from inside the K-loop</h3>
-      <p>Every 16×16 sub-tile of every 128-wide K-slab of the low-rank-noised product is hashed with TurboSHAKE256 (two Keccak-p[1600,12] calls per ticket). The smallest ticket wins. The proof is two strips, their Merkle paths and the sub-tile, about 5 KB, and it is verified in O(r²). You cannot win without doing the multiply.</p>
+      <p>Every 16×16 sub-tile of every 128-wide K-slab of the low-rank-noised product is hashed with full TurboSHAKE256 (two Keccak-p[1600,12] calls per ticket) by default. The labelled NH fast mode instead uses a per-header keyed Toeplitz-NH compressor and one sponge call; proofs verify only in their mined mode. The smallest ticket wins. The proof is two strips, their Merkle paths and the sub-tile, about 5 KB, and it is verified in O(r²). You cannot win without doing the multiply.</p>
     </article>
     <article class="card num" data-n="03">
       <h3>Exact integer settlement</h3>
@@ -117,7 +117,7 @@
       <p class="tag">Tier 2 · private weights &amp; LoRAs</p>
       <h3>Confidential model markets</h3>
       <p>Here nobody who may see <code>X</code> may see <code>W</code>, so no one can do the multiply locally. That is the setting where outsourcing has a buyer. The <code>C<sub>127</sub><sup>(7)</sup></code> ct×ct matrix FHE path runs an encrypted rank-32 LoRA over 512×5120 activations: <strong id="lora-out">2,621,440</strong> exact integer outputs and <strong id="lora-mis">0</strong> mismatches.</p>
-      <p>The cost is about 4.5 s of server time per plaintext prime, against 20 ms in the clear. That is the price of keeping the weights private. The baseline it competes with is three-party computation at 36–128 int8-plane equivalents, not 8.</p>
+      <p>HybridR2 takes <strong>5.04–5.06 s</strong> of server time per plaintext prime on a 32-core EPYC server, against 20.2 ms in the clear—10.1 s over the two primes. That is the price of keeping the weights private. The relevant comparison is confidential three-party computation, not the 8-plane open-weight path.</p>
     </article>
   </div>
 
@@ -152,7 +152,7 @@
           <svg id="chart" viewBox="0 0 640 260" role="img" aria-label="overhead versus batch size"></svg>
           <div class="tip" id="tip" hidden></div>
         </figure>
-        <p class="formula">factor = P · (M/T) · (1 + 2r(1/M + 1/K + 1/N) + ρ/r), M = ⌈T/128⌉·128, r = 128. The miner curve counts mining only. It leaves out encryption, the custodians' decryption (A·U<sub>p</sub> and joint rounding) and the network; decryption alone was measured at 4–14× the cost of evaluating on shares. So even where the curve dips under 8×, outsourcing open-weight layers still costs the custodians more. Recorded end to end for the whole Bonsai layer-0 MLP, including 3PC SiLU and decryption: <b>56.8×</b> slower than f32 at T = 40 and <b>23.6×</b> at T = 512.</p>
+        <p class="formula">factor = P · (M/T) · (1 + 2r(1/M + 1/K + 1/N) + ρ/r), M = ⌈T/128⌉·128, r = 128. The miner curve counts mining only. It leaves out encryption, the custodians' decryption (A·U<sub>p</sub> and joint rounding) and the network; at T = 512, decryption alone took 11.8 s for gate|up and 2.8 s for down. So even where the curve dips under 8×, outsourcing open-weight layers still costs the custodians more. Recorded end to end for the whole Bonsai layer-0 MLP, including 3PC SiLU and decryption: <b>56.8×</b> slower than f32 at T = 40 and <b>23.6×</b> at T = 512. A separate 48-token full layer-0 run, Gated-DeltaNet included, used three custodian OS processes: <b>13.7 s</b> with local-share projections and <b>17.0 s</b> with <code>out_proj</code> outsourced to a miner process, against a 2.59 s f64 reference.</p>
         <details class="table-view"><summary>Table view</summary><table id="calc-table"><thead><tr><th>T</th><th>M</th><th>factor</th><th>useful</th></tr></thead><tbody></tbody></table></details>
       </div>
     </div>
@@ -167,7 +167,7 @@
            σ ‖ η ‖ root ‖ 0⁶⁴          ← 136 B = one rate block (midstate, reused)
          ‖ t ‖ i ‖ l ‖ j (u16 LE) ‖ su ‖ sv ‖ M_sub[16×16]   ← 266 B tail ) [0..8] )
 win  ⇔ ticket &lt; target,   target = ⌊(2⁶⁴−1) / (subtiles/4)⌋</pre>
-    <p>σ binds the previous block, the coinbase and the transaction root, and is fixed before the commitment. <code>root</code> is the Merkle root over every A- and W-strip of every plane, so the miner cannot pick operands after seeing the noise. <code>η</code> is the nonce.</p>
+    <p>σ binds the previous block, the coinbase and the transaction root, and is fixed before the commitment. <code>root</code> is the Merkle root over every A- and W-strip of every plane, so the miner cannot pick operands after seeing the noise. <code>η</code> is the nonce. The fast mode replaces the 256-byte sub-tile in the tail with a 32-byte, four-lane Toeplitz-NH digest keyed from (σ, η, root), uses D = 0x18 and needs one permutation. Full and NH tickets are different consensus modes, not interchangeable encodings.</p>
   </details>
   <details>
     <summary>Low-rank noise: why skipping work does not win</summary>
@@ -184,7 +184,8 @@ node(x, y)       = TurboSHAKE256(0x11; x ‖ y)       leaves: all A strips of al
     <pre>accept ⇔ |B_c|, |Y5| ≤ (Q5−1)/2,  |Z| ≤ z_max = ⌊H5(‖W‖₁+1)/Q5⌋ + 1,  2·bound &lt; p61·M61
        ∧ B_c (W v) ≡ (Y5 + Q5 Z) v   (mod p61, v ∈ F_{p61^5}^N)
        ∧ B_c (W u) ≡ (Y5 + Q5 Z) u   (mod M61, u ∈ (F_{M61}^N)³)
-v, u = TurboSHAKE256(0x14; "dark-pouw/q5-lift-settlement/v1" ‖ root ‖ T,K,N,Q5,z_max ‖ every (Y5, Z))</pre>
+v, u = TurboSHAKE256(0x14; "dark-pouw/q5-lift-settlement/v2" ‖ root ‖ H(B_c) ‖ H(W)
+                     ‖ T,K,N,Q5,z_max ‖ every (Y5, Z))</pre>
     <p>All terms stay below <code>p61·M61/2 ≈ 2<sup>121</sup></code>, so agreement modulo both primes pins the integer identity, and with it <code>Y5 = B·W mod Q5</code>. A single uniform probe errs with probability <code>1/p61<sup>5</sup></code> on the first leg and <code>1/M61<sup>3</sup> ≈ 2<sup>−183</sup></code> on the second. Under Fiat-Shamir, a prover making <code>Q<sub>H</sub></code> hash queries succeeds with probability at most <code>Q<sub>H</sub>·2<sup>−183</sup></code>. The extension-field bounds are not mechanized; the Lean development proves the base-field 1/p single-probe bound. The verifier's cost is <code>O(K·N + T·(K+N))</code>, against <code>T·K·N</code> for the product.</p>
   </details>
   <details>
@@ -192,7 +193,7 @@ v, u = TurboSHAKE256(0x14; "dark-pouw/q5-lift-settlement/v1" ‖ root ‖ T,K,N,
     <ul>
       <li><b>Miner</b>: ciphertext residue planes, the public <code>A</code> seed, the public weights and the header. It never sees an activation in the clear.</li>
       <li><b>Custodian p</b>: its ternary key share <code>S<sub>p</sub></code> and its hint <code>U<sub>p</sub> = S<sub>p</sub>W</code>. Its partial decryption alone opens nothing, and joint rounding returns F<sub>p61</sub> shares of <code>X·W</code>, never the value.</li>
-      <li><b>Assumptions</b>: Matrix-LWE at <code>d = 2048</code>, Q5 ≈ 2<sup>39.5</sup>, ≤ 2<sup>16</sup> rows per key (core-SVP estimate 144 bits classical, 131 bits quantum), custodians that do not collude, and a decryption failure bound ≤ 2<sup>−64</sup> (Bernstein tail, union over entries).</li>
+      <li><b>Parameters and estimates</b>: Matrix-LWE at <code>d = 2048</code>, Q5 ≈ 2<sup>39.5</sup>, ≤ 2<sup>16</sup> rows per key. The lattice-only outsider estimate is 143.1 bits classical and 125.7 quantum—not an overall 128-bit security claim. At ω = 2.37, modeled Arora–Ge costs are 114.0 bits with one corrupt custodian and 72.1 bits with two, requiring 2<sup>48.1</sup> and 2<sup>30.4</sup> known-plaintext samples under one secret. The estimator also flags nonzero imperfect-scaling bias under threshold decryption. The deployed decryption failure bound is ≤ 2<sup>−64</sup> (Bernstein tail, union over entries).</li>
     </ul>
   </details>
 </section>
@@ -201,10 +202,10 @@ v, u = TurboSHAKE256(0x14; "dark-pouw/q5-lift-settlement/v1" ‖ root ‖ T,K,N,
   <h2>What this is not (yet)</h2>
   <ul>
     <li>Tier 1 is <b>not</b> cheaper than computing in the clear, and not cheaper than custodians evaluating on their own shares. It is mining that happens to be useful, and block rewards pay for it.</li>
-    <li>A <b>stacked-H cheater</b> that mines <code>H<sub>i,l</sub>F<sub>R,j</sub></code> with zeroed operands gets 1.3–1.8× more tickets per second on CPU. The problem is open, measured and documented.</li>
+    <li>A <b>stacked-H cheater</b> that mines <code>H<sub>i,l</sub>F<sub>R,j</sub></code> with zeroed operands remains shape-dependent: measured honest/cheater time ratios were 1.16–1.39× on Qwen3.5 layer-0 projections and 0.66–1.64× on the skinny compact variant. The problem is open, measured and documented.</li>
     <li>On an <b>RX 6750 XT workstation</b> (Mesa RADV, Vulkan 1.3.289), the fused Vulkan kernel matched the CPU miner bit for bit on all five planes at both batch sizes. At M = 128, full TurboSHAKE took <b>13.1–14.0 ms/plane</b> (1.6–1.7 effective TMAC/s, 25–27 million tickets/s), and NH + TurboSHAKE took <b>11.1–11.7 ms</b> (2.0–2.1 TMAC/s, 30–32 million tickets/s). At M = 512 the corresponding results were <b>30.3–30.8 ms</b> (3.0 TMAC/s, 45–46 million tickets/s) and <b>23.3–24.0 ms</b> (3.8–3.9 TMAC/s, 58–60 million tickets/s). These are kernel medians, excluding host preparation. The same SPIR-V took about 37 ms/plane at M = 128 under AMDVLK 2025.Q2.1; the other figures are RADV only.</li>
-    <li>This page's vector is a <b>1024 × 256 slice</b> of layer-0 <code>gate_proj</code> with T = 8 embedding rows; RMSNorm and the Gated-DeltaNet mixer are not applied. The full-width job, 5120 × 34816, produces 5,547–5,612 B proofs that Rust verifies in 0.6–1.9 ms.</li>
-    <li>Tier 2 privacy costs about 450× over cleartext for the LoRA delta. It is sold on confidentiality, not speed.</li>
+    <li>This page's vector is a <b>1024 × 256 slice</b> of layer-0 <code>gate_proj</code> with T = 8 embedding rows; RMSNorm and the Gated-DeltaNet mixer are not applied. The full-width job, 5120 × 34816, produces 5,547–5,612 B proofs that Rust verifies in 0.6–2.0 ms.</li>
+    <li>Tier 2 privacy costs about 500× over cleartext for the LoRA delta. It is sold on confidentiality, not speed.</li>
   </ul>
   <pre class="repro"># reproduce this page's vector (fresh key, fresh proof every run)
 cargo run --release --manifest-path crates/dark-pouw/Cargo.toml \
