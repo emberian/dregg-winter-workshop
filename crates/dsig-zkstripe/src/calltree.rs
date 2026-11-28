@@ -359,3 +359,11 @@ pub fn verify_statement(
         proof_bytes: [r.proofs[0].len(), r.proofs[1].len(), r.proofs[2].len()],
     })
 }
+
+impl core::fmt::Display for ReceiptError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "call-tree receipt refused: {self:?}")
+    }
+}
+
+impl std::error::Error for ReceiptError {}

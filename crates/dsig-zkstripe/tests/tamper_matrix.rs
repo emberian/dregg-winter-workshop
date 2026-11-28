@@ -108,7 +108,8 @@ fn relaxed_run(delta: &DeltaRows, bytes: &[u8], red: &[bool]) -> JsonRun {
                 run.m_delta[k] += 1;
                 row
             }
-            None => delta.find(st, run.ch[i], 0).expect("clear transition").1,
+            // No transition at all: stay put; the tuple is left unmatched.
+            None => delta.find(st, run.ch[i], 0).map_or([st, run.ch[i], run.red[i], st, 0, 0, 0], |r| r.1),
         };
         let [_, _, _, nxt, call, ret, ssym] = row;
         (run.st[i], run.depth[i], run.nxt[i], run.call[i], run.ret[i], run.ssym[i]) = (st, depth, nxt, call, ret, ssym);
@@ -126,6 +127,26 @@ fn relaxed_run(delta: &DeltaRows, bytes: &[u8], red: &[bool]) -> JsonRun {
         st = nxt;
     }
     run
+}
+
+/// The honest run of the clear document with `span` then marked redacted: every row keeps its
+/// clear transition, and a row whose redacted twin exists in `delta` is counted there instead.
+fn redact_run(delta: &DeltaRows, bytes: &[u8], span: core::ops::Range<usize>) -> (JsonRun, Vec<bool>) {
+    let clear = vec![false; bytes.len()];
+    let mut run = JsonRun::honest(delta, bytes, &clear).expect("clear document parses");
+    let mut red = clear;
+    for i in span {
+        red[i] = true;
+        run.red[i] = 1;
+        let (k, _) = delta.find(run.st[i], run.ch[i], 0).unwrap();
+        run.m_delta[k] -= 1;
+        if let Some((k, row)) = delta.find(run.st[i], run.ch[i], 1)
+            && row[3] == run.nxt[i]
+        {
+            run.m_delta[k] += 1;
+        }
+    }
+    (run, red)
 }
 
 fn json_verdict(bytes: &[u8], red: &[bool], run: &JsonRun) -> Result<(), ZkVerifyError> {
@@ -244,16 +265,22 @@ fn t01_escape_crossing_a_redaction_edge_has_no_run() {
     // the clear bytes would see the quote close the string.
     let body = br#"{"note":"ab\"cd","amount":5}"#.to_vec();
     let at = body.windows(3).position(|w| w == br#"ab\"#).unwrap();
-    let red = json::redaction_mask(body.len(), &[at..at + 3]).unwrap();
+    let red = json::redaction_mask(body.len(), core::slice::from_ref(&(at..at + 3))).unwrap();
     let d = desc();
     let delta = DeltaRows::of(&d.json);
     assert_eq!(JsonRun::honest(&delta, &body, &red).unwrap_err(), Hop1Error::NoTransition { at: at + 3 });
-    // The attacker's best run leaves the redacted backslash's tuple unmatched: `delta` refuses.
-    let verdict = json_verdict(&body, &red, &relaxed_run(&delta, &body, &red));
-    assert!(verdict.is_err(), "forged run accepted");
+    // The attacker keeps the clear run under the redaction: the backslash's tuple (redacted,
+    // entering the clear escape state 2) is in no transition row, and `delta` refuses.
+    let (forged, red2) = redact_run(&delta, &body, at..at + 3);
+    assert_eq!(red2, red);
+    assert!(json_verdict(&body, &red, &forged).is_err(), "forged run accepted");
+    assert!(json_verdict(&body, &red, &relaxed_run(&delta, &body, &red)).is_err());
+    // The same construction on a span that stays inside the string body is accepted.
+    let (fine, red3) = redact_run(&delta, &body, at..at + 2);
+    assert!(json_verdict(&body, &red3, &fine).is_ok());
     // A redacted closing quote is refused the same way.
     let at = body.windows(4).position(|w| w == br#"cd","#).unwrap();
-    let red = json::redaction_mask(body.len(), &[at..at + 3]).unwrap();
+    let red = json::redaction_mask(body.len(), core::slice::from_ref(&(at..at + 3))).unwrap();
     assert!(JsonRun::honest(&delta, &body, &red).is_err());
     assert!(json_verdict(&body, &red, &relaxed_run(&delta, &body, &red)).is_err());
 }
@@ -549,7 +576,13 @@ fn t10_truncated_response_refused_and_rejected() {
     let full = scenario::dispute_body(NOTE);
     let cut = &full[..full.len() - 10];
     let clear = vec![false; cut.len()];
-    assert!(matches!(JsonRun::honest(&delta, cut, &clear), Err(Hop1Error::Unterminated { .. })));
+    // Cut inside the last string: the first padding row has no transition from the string state.
+    assert_eq!(JsonRun::honest(&delta, cut, &clear).unwrap_err(), Hop1Error::NoTransition { at: cut.len() });
+    // Cut after a complete value: the run ends with the object frame open.
+    let at = full.windows(7).position(|w| w == b",\"phone").unwrap();
+    let open = &full[..at];
+    assert_eq!(JsonRun::honest(&delta, open, &vec![false; open.len()]).unwrap_err(), Hop1Error::Unterminated { state: 0, depth: 1 });
+    assert!(json_verdict(open, &vec![false; open.len()], &relaxed_run(&delta, open, &vec![false; open.len()])).is_err());
     assert!(json_verdict(cut, &clear, &relaxed_run(&delta, cut, &clear)).is_err());
     // A receipt whose Hop-1 body is cut, re-signed.
     let (mut r, mut n, _, _) = honest(13);
