@@ -595,23 +595,41 @@ def verify_pillar_1_tm_hss() -> Dict[str, object]:
     expected_AT_BT = clear_matmul_nt(mat_transpose(A), B)
     assert rec_bad_tau != expected_AT_BT, "Falsifier T2: un-switched Type-X share unexpectedly succeeded!"
 
-    # Path A: Restore Type-Y via a SINGLE RLWE key-switch sample (b_ks, a_ks) where a_ks is 1D in X!
-    # b_ks(X,Y) + s(X)*a_ks(X) == Delta * s(Y) + e_ks(X,Y) (mod q)
-    a_ks_1d = [rng.randrange(q) for _ in range(n)]
-    # Embed 1D a_ks(X) as column 0 of an n x n matrix:
-    a_ks_mat = [[a_ks_1d[i] if j == 0 else 0 for j in range(n)] for i in range(n)]
+    # Falsifier T2b: Choosing a 1D mask a_ks(X) (supported only on Y^0) in
+    #   b_ks(X,Y) + s(X)*a_ks(X) == Delta * s(Y) + e_ks(X,Y)
+    # leaves columns j = 1..n-1 UNMASKED (since s(X)*a_ks(X) has zero Y^j terms for j >= 1),
+    # leaking s[1..n-1] directly from round(b_ks[0][j] / Delta)!
+    a_ks_1d_bad = [rng.randrange(q) for _ in range(n)]
+    a_ks_1d_mat = [[a_ks_1d_bad[i] if j == 0 else 0 for j in range(n)] for i in range(n)]
     s_y_mat = [[s[j] if i == 0 else 0 for j in range(n)] for i in range(n)]
     e_ks = sample_small_mat(2)
-    sx_aks = mul_axis_x(s, a_ks_mat, q)
-    b_ks_mat = [
-        [(delta * s_y_mat[i][j] + e_ks[i][j] - sx_aks[i][j]) % q for j in range(n)]
+    sx_aks_bad = mul_axis_x(s, a_ks_1d_mat, q)
+    b_ks_bad = [
+        [(delta * s_y_mat[i][j] + e_ks[i][j] - sx_aks_bad[i][j]) % q for j in range(n)]
         for i in range(n)
     ]
+    leaked_s_tail = [round_div(center_mod(b_ks_bad[0][j], q), delta) for j in range(1, n)]
+    assert leaked_s_tail == s[1:], "Falsifier T2b: 1D a_ks failed to exhibit Y>=1 secret leak!"
+
+    # Path A (Secure): Restore Type-Y via a SINGLE RLWE key-switch sample (b_ks(X,Y), a_ks(X,Y))
+    # with PRG-seeded FULL-2D a_ks(X,Y) in R'_q!
+    # Every Y^j column (b_ks_j(X), a_ks_j(X)) is now an independent standard RLWE encryption
+    # under s(X) of Delta * s_j, while a_ks compresses to a 32-byte PRG seed (same ~360 KiB key!).
+    a_ks_2d = [[rng.randrange(q) for _ in range(n)] for _ in range(n)]
+    sx_aks_2d = mul_axis_x(s, a_ks_2d, q)
+    b_ks_mat = [
+        [(delta * s_y_mat[i][j] + e_ks[i][j] - sx_aks_2d[i][j]) % q for j in range(n)]
+        for i in range(n)
+    ]
+    # Verify full-2D b_ks_mat does NOT leak s[1..n-1] via direct rounding:
+    masked_s_tail = [round_div(center_mod(b_ks_mat[0][j], q), delta) for j in range(1, n)]
+    assert masked_s_tail != s[1:], "Full-2D a_ks unexpectedly leaked s[1..n-1]!"
+
     ks_w_parties = []
     for c_idx in range(3):
         tu_x, tsu_x = sh_AT_type_x[c_idx]
-        # Notice t_u is ALREADY a noiseless share of A^T; only t_su needs 1 key-switch!
-        ks_c = mat_add(mul_bivariate(tu_x, b_ks_mat, q), mul_axis_x(a_ks_1d, tsu_x, q), q)
+        # Notice t_u is ALREADY a noiseless share of A^T; only t_su needs 1 bivariate RLWE mul!
+        ks_c = mat_add(mul_bivariate(tu_x, b_ks_mat, q), mul_bivariate(a_ks_2d, tsu_x, q), q)
         ks_w_parties.append(ks_c)
     ks_su_mod = round_2026_1058_po2_3party_mat((ks_w_parties[0], ks_w_parties[1], ks_w_parties[2]), delta, P61, rng)
     ks_su_z = reshare_exact_no_wrap_3party(ks_su_mod)

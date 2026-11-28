@@ -1,0 +1,55 @@
+# Automated Yosys synthesis, multiplier/DSP48E2 count, and pre-P&R wire-invariant check
+# Run via: yosys -q -s rtl/synth_check.ys
+
+# ---------------------------------------------------------------------------
+# 1. p61_wire_reducer: Prove ZERO $mul cells before techmap & measure gate area
+# ---------------------------------------------------------------------------
+design -reset
+read_verilog rtl/p61_wire_reducer.v
+hierarchy -check -top p61_wire_reducer
+proc; opt
+# Hard assertion: zero word-level multipliers ($mul) in 122-bit modular reducer!
+select -assert-none t:$mul
+synth -top p61_wire_reducer
+stat
+
+# Map p61_wire_reducer to Virtex UltraScale+ (`xcup` / AWS F2 VU47P) and assert 0 DSP48E2s!
+design -reset
+read_verilog rtl/p61_wire_reducer.v
+synth_xilinx -family xcup -noiopad -top p61_wire_reducer
+select -assert-none t:DSP48E2
+stat -tech xilinx
+
+# ---------------------------------------------------------------------------
+# 2. p61_systolic_pe: Map to Virtex UltraScale+ (`xcup`) and assert EXACTLY 12 DSP48E2s!
+# ---------------------------------------------------------------------------
+design -reset
+read_verilog rtl/p61_wire_reducer.v rtl/p61_systolic_pe.v
+synth_xilinx -family xcup -noiopad -top p61_systolic_pe
+flatten
+select -assert-count 12 t:DSP48E2
+select -assert-none t:LDCE
+stat -tech xilinx
+
+# ---------------------------------------------------------------------------
+# 3. p61_systolic_tile_4x4: Verify 16 PEs = 192 DSP48E2s on `xcup` + 0 latches
+# ---------------------------------------------------------------------------
+design -reset
+read_verilog rtl/p61_wire_reducer.v rtl/p61_systolic_pe.v rtl/p61_systolic_tile_4x4.v
+hierarchy -check -top p61_systolic_tile_4x4
+proc; opt
+# Assert inter-PE hierarchy has exact 16 PE instances before flatten
+select -assert-count 16 t:p61_systolic_pe
+synth_xilinx -family xcup -noiopad -top p61_systolic_tile_4x4
+flatten
+select -assert-count 192 t:DSP48E2
+select -assert-none t:LDCE
+stat -tech xilinx
+
+# Generic gate-level synthesis of 4x4 tile for technology-independent cell/FF/wire audit
+design -reset
+read_verilog rtl/p61_wire_reducer.v rtl/p61_systolic_pe.v rtl/p61_systolic_tile_4x4.v
+synth -noabc -top p61_systolic_tile_4x4
+flatten
+select -assert-none t:$_DLATCH_*
+stat
