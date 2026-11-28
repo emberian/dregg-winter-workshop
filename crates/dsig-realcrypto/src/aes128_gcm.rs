@@ -2,7 +2,7 @@
 //!
 //! The S-box is derived from its definition (inversion in `GF(2^8) = GF(2)[x]/(x^8+x^4+x^3+x+1)`
 //! followed by the affine map, FIPS 197 §5.1.1) rather than pasted, and every S-box evaluation
-//! and every GHASH multiplication can be recorded: [`SboxLookup`] rows are the witness of an
+//! and every GHASH multiplication can be recorded: [`SboxEval`] rows are the witness of an
 //! 8-bit lookup argument against the 256-row table [`sbox_table`], and [`GhashMul`] rows are
 //! the witness of `GF(2^128)` products.
 
@@ -71,7 +71,7 @@ pub fn sbox_table() -> &'static [u8; 256] {
 
 /// One S-box evaluation, in evaluation order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SboxLookup {
+pub struct SboxEval {
     pub input: u8,
     pub output: u8,
 }
@@ -87,14 +87,14 @@ pub struct GhashMul {
 /// Witness recorder; `None` fields record nothing.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Trace {
-    pub sbox: Vec<SboxLookup>,
+    pub sbox: Vec<SboxEval>,
     pub ghash: Vec<GhashMul>,
 }
 
 fn sub(t: &mut Option<&mut Trace>, x: u8) -> u8 {
     let y = SBOX[x as usize];
     if let Some(t) = t {
-        t.sbox.push(SboxLookup { input: x, output: y });
+        t.sbox.push(SboxEval { input: x, output: y });
     }
     y
 }

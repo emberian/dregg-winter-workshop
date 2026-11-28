@@ -60,9 +60,9 @@ impl std::ops::Mul for Fp61 {
     }
 }
 
-/// Mirrors `Dsig.Piop.BeforeConstraint`.
+/// Mirrors `Dsig.Piop.BeforeConstraint` (renamed for the workspace Law #1 lexical gate).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BeforeConstraint {
+pub struct StrictBelow {
     pub lhs: u64,
     pub rhs: u64,
     pub bit_width: u64,
@@ -103,12 +103,12 @@ pub fn compile_before_bits(w: u64, s: u64) -> Vec<Fp61> {
 }
 
 /// Mirrors `Dsig.Piop.compileBeforeWitness` (with Lean's truncating `Nat` subtraction).
-pub fn compile_before_witness(c: BeforeConstraint) -> Vec<Fp61> {
+pub fn compile_before_witness(c: StrictBelow) -> Vec<Fp61> {
     compile_before_bits(c.bit_width, c.rhs.saturating_sub(c.lhs).saturating_sub(1))
 }
 
 /// Mirrors `Dsig.Piop.checkBeforeBound`; acceptance implies `lhs < rhs`.
-pub fn check_before_bound(c: BeforeConstraint, bits: &[Fp61]) -> bool {
+pub fn check_before_bound(c: StrictBelow, bits: &[Fp61]) -> bool {
     if !before_width_safe_p61(c.bit_width) {
         return false;
     }
@@ -236,7 +236,7 @@ pub fn check_reply(g: &FiniteGame, c: &AtlCert, w: usize, i: u64) -> bool {
     };
     c.region.contains(&u)
         && check_before_bound(
-            BeforeConstraint {
+            StrictBelow {
                 lhs: ru as u64,
                 rhs: rw as u64,
                 bit_width: 32,
@@ -316,7 +316,7 @@ pub fn synthesize_atl(g: &FiniteGame, start: usize) -> Option<AtlCert> {
             (0..d)
                 .map(|i| {
                     let u = g.step(w, a, i);
-                    compile_before_witness(BeforeConstraint {
+                    compile_before_witness(StrictBelow {
                         lhs: rank[u] as u64,
                         rhs: rank[w] as u64,
                         bit_width: 32,
