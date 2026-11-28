@@ -3,7 +3,17 @@ import Dsig.Piop.Ir
 /-! An open module denotes the relation on valuations induced by its two port
 maps and its private constraints. Gluing the port maps forms a cospan of wires.
 On valuations the same operation is a pullback. Boundaries are lists so repeated
-queries and overlapping supply tables survive composition. -/
+queries and overlapping supply tables survive composition.
+
+The fractional bus is treated at three levels. `balance` is the signed net flow at a
+key, additive under concatenation (`balance_append`). A bus is balanced at every key
+exactly when its demanded keys are a permutation of its supplied keys
+(`balanced_iff_perm`). Interactions tagged with a port give the shared-port laws
+(`sharedPort_kirchhoff`, `sharedPort_internal_cancels`, `sharedPort_closed_perm`).
+The verifier's cleared polynomial is `D(γ)` times the difference of the two
+fractional sums `Σ m / (γ - k)` off the poles (`cleared_eval_eq_zero_iff_fracSum`),
+and an unbalanced bus passes at no more than `|poles| - 1` distinct challenges
+(`unbalanced_bus_fracSum_agreement_le`). -/
 namespace Dsig.Category
 
 open Dsig.Piop
@@ -356,13 +366,29 @@ def sealOutput {L Y : Type} (a : OpenPiop L Y) (commit : Y → WideAnchor)
     (anchor : WideAnchor) : OpenPiop L Y where
   accepts l y u := commit y = anchor ∧ a.accepts l y u
 
-theorem sharedPort_compose_zero_bindAdv {L R : Type} {n : Nat}
+/-- Unfolding of `compose` after `sealOutput`: the hidden port value is one that
+opens the anchor. This says nothing about how hard it is to open an anchor twice. -/
+theorem sealOutput_compose_accepts_iff {L R : Type} {n : Nat}
     (a : OpenPiop L (WitnessPort n)) (b : OpenPiop (WitnessPort n) R)
-    (commit : WitnessPort n → WideAnchor) (anchor : WideAnchor) {l r bus}
-    (h : ((sealOutput a commit anchor).compose b).accepts l r bus) :
-    ∃ y u v, commit y = anchor ∧ a.accepts l y u ∧ b.accepts y r v ∧ bus = u ++ v := by
-  obtain ⟨y,u,v,⟨hc,ha⟩,hb,he⟩ := h
-  exact ⟨y,u,v,hc,ha,hb,he⟩
+    (commit : WitnessPort n → WideAnchor) (anchor : WideAnchor) {l r bus} :
+    ((sealOutput a commit anchor).compose b).accepts l r bus ↔
+      ∃ y u v, commit y = anchor ∧ a.accepts l y u ∧ b.accepts y r v ∧ bus = u ++ v :=
+  ⟨fun ⟨y,u,v,⟨hc,ha⟩,hb,he⟩ => ⟨y,u,v,hc,ha,hb,he⟩,
+   fun ⟨y,u,v,hc,ha,hb,he⟩ => ⟨y,u,v,⟨hc,ha⟩,hb,he⟩⟩
+
+/-- Two runs made without sharing the port, each opening the same anchor at its own
+port value, either compose along a common port value or hand back two distinct port
+values with one commitment. -/
+def sealedRunsComposeOrCollision {L Y R : Type} [DecidableEq Y]
+    (a : OpenPiop L Y) (b : OpenPiop Y R) (commit : Y → WideAnchor) (anchor : WideAnchor)
+    {l : L} {r : R} {y₁ y₂ : Y} {u v : Boundary}
+    (ha : (sealOutput a commit anchor).accepts l y₁ u)
+    (hb : b.accepts y₂ r v) (h₂ : commit y₂ = anchor) :
+    Sum (PLift ((a.compose b).accepts l r (u ++ v))) (ConcreteCollision commit) :=
+  if he : y₁ = y₂ then
+    .inl ⟨⟨y₁, u, v, ha.2, he ▸ hb, rfl⟩⟩
+  else
+    .inr ⟨y₁, y₂, he, ha.1.trans h₂.symm⟩
 
 theorem tooth_disjoint_commits_without_port_allows_splice :
     let commit := fun b : Bool => WideAnchor.mk [if b then 1 else 0]
@@ -382,10 +408,11 @@ theorem tooth_open_bus_unbalanced_rejected :
     checkBoundary p S (a ++ b) = false ∧
     checkBoundary p S (a ++ b ++ b) = true := by decide
 
-/-- **Layer-1 Ideal Anchor Interpolant Soundness (`frameA_to_frameB_interpolant_ideal`)**:
-    Against an ideal / value-binding commitment oracle, two frames agreeing on `anchor` unconditionally
-    discharge `A x y₁ ∧ B y₂ z → Goal` via Craig/port interpolant `I` (zero collision disjunct). -/
-theorem frameA_to_frameB_interpolant_ideal {X Y Z Salt : Type}
+/-- Cut along the port for a commitment assumed injective in its value component
+(`hValInj`): two openings of `anchor` carry the same value, so the interpolant `I`
+established by frame `A` feeds frame `B`. The injectivity is a hypothesis here.
+`extractFrameInterpolant` is the form without it. -/
+theorem frame_cut_of_value_injective_commit {X Y Z Salt : Type}
     (commit : Y × Salt → WideAnchor)
     (hValInj : ∀ y₁ y₂ r₁ r₂, commit (y₁, r₁) = commit (y₂, r₂) → y₁ = y₂)
     (anchor : WideAnchor)
@@ -399,7 +426,7 @@ theorem frameA_to_frameB_interpolant_ideal {X Y Z Salt : Type}
   subst hy
   exact fun ⟨ha, hb⟩ => legB y₁ z r₂ h₂ (legA x y₁ r₁ h₁ ha) hb
 
-/-- **Layer-2 Computable `Type`-Valued Interpolant / Collision Extractor (`extractFrameInterpolant`)**:
+/-- **Computable `Type`-Valued Interpolant / Collision Extractor (`extractFrameInterpolant`)**:
     Deterministically returns either the composed goal witness `PLift (A x y₁ ∧ B y₂ z → Goal)` or
     an explicit `ConcreteCollision commit` pair in `Type` (different salts for `y₁ = y₂` are harmless). -/
 def extractFrameInterpolant {X Y Z Salt : Type} [DecidableEq Y]
@@ -624,5 +651,337 @@ theorem tooth_pcm_overflow_or_nullifier_reuse_blocked :
     paddResourceGrade nearMax oneMore = none ∧
     paddResourceGrade okLeft dupNull = none ∧
     (paddResourceGrade okLeft okRight).isSome = true := by decide
+
+/-! ## Fractional-bus Kirchhoff conservation
+
+`query k` receives one copy of `k` from the bus and `table k m` sends `m` copies. -/
+
+/-- Net flow at key `k`: copies received minus copies sent. -/
+def balance (k : Fp61) (es : Boundary) : Int :=
+  (mass BusInteraction.demand k es : Int) - (mass BusInteraction.supply k es : Int)
+
+/-- Composition concatenates boundaries, and balances add. -/
+theorem balance_append (k : Fp61) (u v : Boundary) :
+    balance k (u ++ v) = balance k u + balance k v := by
+  unfold balance
+  rw [mass_append, mass_append]
+  omega
+
+/-- The multiset of received keys, one entry per query. -/
+def demandKeys : Boundary → List Fp61
+  | [] => []
+  | .query k :: es => k :: demandKeys es
+  | .table _ _ :: es => demandKeys es
+
+/-- The multiset of sent keys, `m` entries per `table k m`. -/
+def supplyKeys : Boundary → List Fp61
+  | [] => []
+  | .query _ :: es => supplyKeys es
+  | .table k m :: es => List.replicate m k ++ supplyKeys es
+
+theorem count_demandKeys (k : Fp61) (es : Boundary) :
+    (demandKeys es).count k = mass BusInteraction.demand k es := by
+  induction es with
+  | nil => rfl
+  | cons e es ih =>
+    cases e with
+    | query x =>
+      by_cases h : k = x
+      · subst h
+        simp [demandKeys, mass, BusInteraction.key, BusInteraction.demand, ih, Nat.add_comm]
+      · have h' : ¬ x = k := fun e => h e.symm
+        simp [demandKeys, mass, BusInteraction.key, ih, h, h']
+    | table x m => simp [demandKeys, mass, BusInteraction.demand, ih]
+
+theorem count_supplyKeys (k : Fp61) (es : Boundary) :
+    (supplyKeys es).count k = mass BusInteraction.supply k es := by
+  induction es with
+  | nil => rfl
+  | cons e es ih =>
+    cases e with
+    | query x => simp [supplyKeys, mass, BusInteraction.supply, ih]
+    | table x m =>
+      by_cases h : k = x
+      · subst h
+        simp [supplyKeys, mass, BusInteraction.key, BusInteraction.supply, ih]
+      · have h' : ¬ x = k := fun e => h e.symm
+        simp [supplyKeys, mass, BusInteraction.key, ih, h, h', List.count_replicate]
+
+private theorem perm_of_count_eq {α : Type} [DecidableEq α] :
+    ∀ (l₁ l₂ : List α), (∀ a, l₁.count a = l₂.count a) → l₁.Perm l₂
+  | [], [], _ => .nil
+  | [], b :: l, h => by
+    have hb := h b
+    rw [List.count_cons_self] at hb
+    exact absurd hb.symm (Nat.succ_ne_zero _)
+  | a :: l₁, l₂, h => by
+    have hm : a ∈ l₂ := List.count_pos_iff.mp (by
+      rw [← h a, List.count_cons_self]
+      exact Nat.succ_pos _)
+    have hp := perm_extract hm
+    have ih := perm_of_count_eq l₁ (l₂.erase a) (fun k => by
+      have h1 := h k
+      have h2 := hp.count_eq k
+      rw [List.count_cons] at h1 h2
+      generalize (if (a == k) = true then 1 else 0) = t at h1 h2
+      omega)
+    exact (ih.cons a).trans hp.symm
+
+/-- A bus has zero net flow at every key exactly when the received keys are a
+rearrangement of the sent keys, counted with multiplicity. -/
+theorem balanced_iff_perm (es : Boundary) :
+    (∀ k, balance k es = 0) ↔ (demandKeys es).Perm (supplyKeys es) := by
+  constructor
+  · intro h
+    apply perm_of_count_eq
+    intro k
+    have hk := h k
+    unfold balance at hk
+    rw [count_demandKeys, count_supplyKeys]
+    omega
+  · intro h k
+    have hk := h.count_eq k
+    rw [count_demandKeys, count_supplyKeys] at hk
+    unfold balance
+    omega
+
+/-- A passing boundary check yields equality of the received and sent multisets. -/
+theorem checkBoundary_perm {p S : List Fp61} {es : Boundary}
+    (h : checkBoundary p S es = true) : (demandKeys es).Perm (supplyKeys es) :=
+  (balanced_iff_perm es).1 fun k => by
+    have hk := checkBoundary_sound (a := []) (b := es) h k
+    unfold balance
+    exact Int.sub_eq_zero.mpr (congrArg Int.ofNat hk)
+
+/-! ### Ports -/
+
+/-- Interactions tagged with the port they travel on. -/
+abbrev PortBus (P : Type) := List (P × BusInteraction)
+
+section Ports
+variable {P : Type} [DecidableEq P]
+
+/-- The interactions of `es` on port `π`. -/
+def onPort (π : P) (es : PortBus P) : Boundary :=
+  (es.filter fun e => decide (e.1 = π)).map Prod.snd
+
+/-- `es` with port `π` made internal: its interactions are dropped from the interface. -/
+def hidePort (π : P) (es : PortBus P) : PortBus P :=
+  es.filter fun e => decide (e.1 ≠ π)
+
+/-- Every interaction of `es`, whatever its port. -/
+def untag (es : PortBus P) : Boundary := es.map Prod.snd
+
+theorem onPort_append (π : P) (u v : PortBus P) :
+    onPort π (u ++ v) = onPort π u ++ onPort π v := by
+  simp only [onPort, List.filter_append, List.map_append]
+
+theorem hidePort_append (π : P) (u v : PortBus P) :
+    hidePort π (u ++ v) = hidePort π u ++ hidePort π v := by
+  simp only [hidePort, List.filter_append]
+
+omit [DecidableEq P] in
+theorem untag_append (u v : PortBus P) : untag (u ++ v) = untag u ++ untag v := by
+  simp only [untag, List.map_append]
+
+omit [DecidableEq P] in
+private theorem filter_nil_of_all_false {α : Type} {p : α → Bool} :
+    ∀ {l : List α}, (∀ x ∈ l, p x = false) → l.filter p = []
+  | [], _ => rfl
+  | x :: xs, h => by
+    rw [List.filter_cons, h x List.mem_cons_self]
+    exact filter_nil_of_all_false fun y hy => h y (List.mem_cons_of_mem x hy)
+
+/-- A hidden port carries nothing on the interface, and the other ports are untouched. -/
+theorem onPort_hidePort (ρ π : P) (es : PortBus P) :
+    onPort ρ (hidePort π es) = if ρ = π then [] else onPort ρ es := by
+  unfold onPort hidePort
+  rw [List.filter_filter]
+  by_cases h : ρ = π
+  · subst h
+    rw [ite_eq_left rfl, filter_nil_of_all_false (fun e _ => by
+      by_cases he : e.1 = ρ <;> simp [he])]
+    rfl
+  · rw [ite_eq_right h]
+    congr 1
+    apply List.filter_congr
+    intro e _
+    by_cases he : e.1 = ρ
+    · simp [he, h]
+    · simp [he]
+
+/-- The total net flow of a component splits into its flow on port `π` and its flow
+on the remaining ports. -/
+theorem balance_untag_split (π : P) (k : Fp61) (es : PortBus P) :
+    balance k (untag es) = balance k (untag (hidePort π es)) + balance k (onPort π es) := by
+  induction es with
+  | nil => rfl
+  | cons e es ih =>
+    have hcons (x : BusInteraction) (xs : Boundary) :
+        balance k (x :: xs) = balance k [x] + balance k xs := balance_append k [x] xs
+    simp only [untag, hidePort, onPort] at ih ⊢
+    by_cases h : e.1 = π
+    · simp only [List.filter_cons, List.map_cons, h, decide_true, ↓reduceIte, ne_eq,
+        not_true_eq_false, decide_false, Bool.false_eq_true] at ih ⊢
+      rw [hcons, hcons e.2 (List.map _ _), ih]
+      omega
+    · simp only [List.filter_cons, List.map_cons, h, decide_false, ↓reduceIte, ne_eq,
+        not_false_eq_true, decide_true, Bool.false_eq_true] at ih ⊢
+      rw [hcons, hcons e.2 (List.map _ _), ih]
+      omega
+
+/-- **Kirchhoff's law on a shared port.** The port is closed in the composite (zero
+net flow at every key) exactly when, at every key, what `u` sends beyond what it
+receives is what `v` receives beyond what it sends. -/
+theorem sharedPort_kirchhoff (π : P) (u v : PortBus P) :
+    (∀ k, balance k (onPort π (u ++ v)) = 0) ↔
+      ∀ k, (mass BusInteraction.supply k (onPort π u) : Int)
+            - mass BusInteraction.demand k (onPort π u) =
+          (mass BusInteraction.demand k (onPort π v) : Int)
+            - mass BusInteraction.supply k (onPort π v) := by
+  constructor <;> intro h k <;> have hk := h k
+  · rw [onPort_append, balance_append] at hk
+    unfold balance at hk
+    omega
+  · rw [onPort_append, balance_append]
+    unfold balance
+    omega
+
+/-- The interface of a composite, with the shared port hidden, has the sum of the two
+components' interface balances. -/
+theorem hidePort_balance_append (π : P) (k : Fp61) (u v : PortBus P) :
+    balance k (untag (hidePort π (u ++ v))) =
+      balance k (untag (hidePort π u)) + balance k (untag (hidePort π v)) := by
+  rw [hidePort_append, untag_append, balance_append]
+
+/-- **Exact cancellation on a closed shared port.** When port `π` is closed in the
+composite, the flows the two components exchange on it drop out: the composite's
+interface balance equals the sum of the components' total balances, port `π`
+included. -/
+theorem sharedPort_internal_cancels (π : P) (u v : PortBus P)
+    (closed : ∀ k, balance k (onPort π (u ++ v)) = 0) (k : Fp61) :
+    balance k (untag (hidePort π (u ++ v))) = balance k (untag u) + balance k (untag v) := by
+  have hk := closed k
+  rw [onPort_append, balance_append] at hk
+  rw [hidePort_balance_append, balance_untag_split π k u, balance_untag_split π k v]
+  omega
+
+/-- A passing fractional check on the shared port gives multiset equality across the
+seam: the keys the two components receive on the port are a rearrangement of the keys
+they send on it. -/
+theorem sharedPort_closed_perm (π : P) (u v : PortBus P) {p S : List Fp61}
+    (h : checkBoundary p S (onPort π (u ++ v)) = true) :
+    (demandKeys (onPort π u) ++ demandKeys (onPort π v)).Perm
+      (supplyKeys (onPort π u) ++ supplyKeys (onPort π v)) := by
+  have hb := (balanced_iff_perm _).2 (checkBoundary_perm h)
+  apply perm_of_count_eq
+  intro k
+  have hk := hb k
+  rw [onPort_append, balance_append] at hk
+  unfold balance at hk
+  rw [List.count_append, List.count_append, count_demandKeys, count_demandKeys,
+    count_supplyKeys, count_supplyKeys]
+  omega
+
+end Ports
+
+/-! ### The fractional sum and its cleared form -/
+
+/-- `Σ weight(e) / (γ - key(e))` over the interactions of a boundary. -/
+def fracSum (weight : BusInteraction → Nat) (γ : Fp61) : Boundary → Fp61
+  | [] => zero
+  | e :: es => add (mul (Fp61.ofNat (weight e)) (LawfulField.inv (sub γ e.key)))
+      (fracSum weight γ es)
+
+/-- Off the pole `k`, the numerator basis is `D(γ) / (γ - k)`. -/
+theorem basis_eval_off_pole {p : List Fp61} {k γ : Fp61} (hk : k ∈ p) (hγ : γ ≠ k) :
+    (basis p k).eval γ = mul ((charPoly p).eval γ) (LawfulField.inv (sub γ k)) := by
+  have hne : sub γ k ≠ zero := fun h => hγ ((LawfulIntegralDomain.sub_eq_zero_iff γ k).1 h)
+  rw [← basis_clears p hk, eval_mulLinFactor, mul_comm (sub γ k), mul_assoc,
+    LawfulField.mul_inv_cancel _ hne, mul_one]
+
+theorem numerator_eval_off_poles (p : List Fp61) (w : BusInteraction → Nat) (es : Boundary)
+    (cover : ∀ e ∈ es, e.key ∈ p) {γ : Fp61} (hγ : γ ∉ p) :
+    (numerator p w es).eval γ = mul ((charPoly p).eval γ) (fracSum w γ es) := by
+  induction es with
+  | nil => exact (mul_zero _).symm
+  | cons e es ih =>
+    have hk := cover e (.head _)
+    have hne : γ ≠ e.key := fun h => hγ (h ▸ hk)
+    simp only [numerator, fracSum, UniPoly.eval_add, UniPoly.eval_scale,
+      ih (fun t ht => cover t (.tail _ ht)), basis_eval_off_pole hk hne, left_distrib]
+    rw [← mul_assoc, mul_comm (Fp61.ofNat (w e)), mul_assoc]
+
+/-- Off the poles the cleared polynomial vanishes exactly when the two fractional
+sums `Σ demand / (γ - k)` and `Σ supply / (γ - k)` agree. -/
+theorem cleared_eval_eq_zero_iff_fracSum (p : List Fp61) (es : Boundary)
+    (cover : ∀ e ∈ es, e.key ∈ p) {γ : Fp61} (hγ : γ ∉ p) :
+    (cleared p es).eval γ = zero ↔
+      fracSum BusInteraction.demand γ es = fracSum BusInteraction.supply γ es := by
+  rw [cleared, UniPoly.eval_sub, numerator_eval_off_poles p _ es cover hγ,
+    numerator_eval_off_poles p _ es cover hγ, ← mul_sub,
+    LawfulIntegralDomain.mul_eq_zero_iff, LawfulIntegralDomain.sub_eq_zero_iff]
+  exact ⟨fun h => h.resolve_left (charPoly_eval_ne_zero_of_not_mem hγ), Or.inr⟩
+
+/-- **Detection of an unbalanced bus, cleared form.** If some key has nonzero net
+flow, the cleared polynomial vanishes on at most `|poles| - 1` of any list of
+distinct challenges. -/
+theorem unbalanced_bus_cleared_roots_le (p S : List Fp61) (es : Boundary)
+    (unique : p.Nodup) (cover : ∀ e ∈ es, e.key ∈ p)
+    (bounded : ∀ k ∈ p, mass BusInteraction.demand k es < p61 ∧
+      mass BusInteraction.supply k es < p61)
+    (samples : S.Nodup) {k : Fp61} (unbalanced : balance k es ≠ 0) :
+    (S.filter fun γ => decide ((cleared p es).eval γ = zero)).length ≤ p.length - 1 := by
+  apply Nat.le_of_not_lt
+  intro hgt
+  have len := cleared_length p es cover
+  have trim := trimZeros_length (cleared p es).coeffs
+  have hbal := openPiop_kirchhoff_sound [] es p
+    (S.filter fun γ => decide ((cleared p es).eval γ = zero)) (p.length - 1) unique cover
+    (nodup_filter _ samples) (by unfold degree; change (trimZeros (cleared p es).coeffs).length - 1 ≤ _; omega) hgt bounded
+    (fun γ hγ => of_decide_eq_true (List.mem_filter.mp hγ).2) k
+  apply unbalanced
+  unfold balance
+  exact Int.sub_eq_zero.mpr (congrArg Int.ofNat hbal)
+
+/-- **Detection of an unbalanced bus, fractional form.** If some key has nonzero net
+flow, then among any distinct challenges avoiding the poles, the LogUp identity
+`Σ demand / (γ - k) = Σ supply / (γ - k)` holds for at most `|poles| - 1` of them. -/
+theorem unbalanced_bus_fracSum_agreement_le (p S : List Fp61) (es : Boundary)
+    (unique : p.Nodup) (cover : ∀ e ∈ es, e.key ∈ p)
+    (bounded : ∀ k ∈ p, mass BusInteraction.demand k es < p61 ∧
+      mass BusInteraction.supply k es < p61)
+    (samples : S.Nodup) (offPoles : ∀ γ ∈ S, γ ∉ p)
+    {k : Fp61} (unbalanced : balance k es ≠ 0) :
+    (S.filter fun γ => decide (fracSum BusInteraction.demand γ es =
+        fracSum BusInteraction.supply γ es)).length ≤ p.length - 1 := by
+  have hfilter : (S.filter fun γ => decide (fracSum BusInteraction.demand γ es =
+        fracSum BusInteraction.supply γ es)) =
+      S.filter fun γ => decide ((cleared p es).eval γ = zero) :=
+    List.filter_congr fun γ hγ =>
+      decide_eq_decide.mpr (cleared_eval_eq_zero_iff_fracSum p es cover (offPoles γ hγ)).symm
+  rw [hfilter]
+  exact unbalanced_bus_cleared_roots_le p S es unique cover bounded samples unbalanced
+
+/-- Two components share port `0`, where the first sends one copy of key `7` and the
+second receives two. The port has net flow `1` at that key, the boundary check on it
+rejects at challenge `11`, the fractional sums differ there, and the received keys are
+not a rearrangement of the sent keys. Port `1`, where one copy of key `9` is sent and
+received, passes. -/
+theorem tooth_shared_port_unbalanced_rejected :
+    let u : PortBus Nat := [(0, .table (Fp61.ofNat 7) 1), (1, .query (Fp61.ofNat 9))]
+    let v : PortBus Nat := [(0, .query (Fp61.ofNat 7)), (0, .query (Fp61.ofNat 7)),
+      (1, .table (Fp61.ofNat 9) 1)]
+    let γ := Fp61.ofNat 11
+    balance (Fp61.ofNat 7) (onPort 0 (u ++ v)) = 1 ∧
+    checkBoundary [Fp61.ofNat 7] [γ] (onPort 0 (u ++ v)) = false ∧
+    fracSum BusInteraction.demand γ (onPort 0 (u ++ v)) ≠
+      fracSum BusInteraction.supply γ (onPort 0 (u ++ v)) ∧
+    ¬ (demandKeys (onPort 0 (u ++ v))).Perm (supplyKeys (onPort 0 (u ++ v))) ∧
+    checkBoundary [Fp61.ofNat 9] [γ] (onPort 1 (u ++ v)) = true :=
+  ⟨by decide, by decide,
+   fun h => absurd ((cleared_eval_eq_zero_iff_fracSum [Fp61.ofNat 7] _ (by decide)
+     (by decide)).2 h) (by decide),
+   fun h => absurd h.length_eq (by decide), by decide⟩
 
 end Dsig.Category
