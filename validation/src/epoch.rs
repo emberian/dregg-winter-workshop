@@ -35,6 +35,7 @@ impl Ext {
     }
 }
 
+#[derive(Clone)]
 pub struct ProductSum {
     pub f: Vec<Ext>,
     pub g: Vec<Ext>,
@@ -177,6 +178,58 @@ pub fn adjoint_claim(
     total
 }
 
+/// Owner-chosen inputs of one epoch: per step `k_s`, `v_s`, `q_s` (`t * d` words each).
+pub struct Workload {
+    pub d: usize,
+    pub k: Vec<u64>,
+    pub v: Vec<u64>,
+    pub q: Vec<u64>,
+}
+
+fn small_entries(seed: &mut u64, n: usize, mask: u64) -> Vec<u64> {
+    (0..n)
+        .map(|_| {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            1 + ((*seed >> 60) & mask)
+        })
+        .collect()
+}
+
+/// Initial `d x d` state with entries in `[1, 8]`.
+pub fn small_state(d: usize, seed: u64) -> Vec<u64> {
+    small_entries(&mut seed.clone(), d * d, 7)
+}
+
+impl Workload {
+    /// Delta-rule inputs with `k, q in [1, 4]^d` and target residual `u in [1, 4]^d`:
+    /// `v_s = S^{(s)} k_s + u_s`, predicted from the owner's clear copy of `start`.
+    pub fn delta_rule(start: &[u64], d: usize, t: usize, seed: u64) -> Self {
+        let mut seed = seed;
+        let k = small_entries(&mut seed, t * d, 3);
+        let u = small_entries(&mut seed, t * d, 3);
+        let q = small_entries(&mut seed, t * d, 3);
+        let mut w = Self { d, k, v: u.clone(), q };
+        let mut s = start.to_vec();
+        for step in 0..t {
+            let kk = &w.k[step * d..(step + 1) * d];
+            for i in 0..d {
+                let p = dot_p61(&s[i * d..(i + 1) * d], kk);
+                w.v[step * d + i] = add(p, u[step * d + i]);
+                for j in 0..d {
+                    s[i * d + j] = add(s[i * d + j], mul(u[step * d + i], kk[j]));
+                }
+            }
+        }
+        w
+    }
+
+    pub fn steps(&self) -> usize {
+        self.k.len() / self.d
+    }
+}
+
+/// One epoch of the delta-rule recurrence `p_s = S k_s`, `u_s = v_s - p_s`,
+/// `S <- S + u_s k_s^T`, `y_s = S q_s` over `F_p61`.
 pub struct Trace {
     pub d: usize,
     pub start: Vec<u64>,
@@ -189,79 +242,87 @@ pub struct Trace {
     pub y: Vec<u64>,
 }
 impl Trace {
-    pub fn fixture(d: usize, t: usize, head: usize) -> Self {
-        let mut seed = 1 + head as u64;
-        let mut entries = |n: usize, mask: u64| {
-            (0..n)
-                .map(|_| {
-                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    1 + ((seed >> 60) & mask)
-                })
-                .collect::<Vec<_>>()
-        };
-        let start = entries(d * d, 7);
-        let (k, u, q) = (entries(t * d, 3), entries(t * d, 3), entries(t * d, 3));
-        let mut end = start.clone();
-        let mut p = Vec::with_capacity(d * t);
-        let mut v = Vec::with_capacity(d * t);
-        let mut y = Vec::with_capacity(d * t);
-        for s in 0..t {
+    /// Clear reference execution of `w` from `start`.
+    pub fn execute(start: &[u64], w: &Workload) -> Self {
+        let d = w.d;
+        let t = w.steps();
+        assert!(start.len() == d * d && [&w.v, &w.q].iter().all(|x| x.len() == t * d));
+        let mut s = start.to_vec();
+        let mut p = Vec::with_capacity(t * d);
+        let mut u = Vec::with_capacity(t * d);
+        let mut y = Vec::with_capacity(t * d);
+        for step in 0..t {
+            let r = step * d..(step + 1) * d;
             for i in 0..d {
-                let row = &mut end[i * d..(i + 1) * d];
-                let mut pre_dot = 0u64;
-                for (&rj, &kj) in row.iter().zip(&k[s * d..(s + 1) * d]) {
-                    pre_dot += rj * kj;
+                let row = &mut s[i * d..(i + 1) * d];
+                let pi = dot_p61(row, &w.k[r.clone()]);
+                let ui = sub(w.v[step * d + i], pi);
+                for (x, &kj) in row.iter_mut().zip(&w.k[r.clone()]) {
+                    *x = add(*x, mul(ui, kj));
                 }
-                let ui = u[s * d + i];
-                p.push(pre_dot);
-                v.push(pre_dot + ui);
-                let mut post_dot = 0u64;
-                for (j, rj) in row.iter_mut().enumerate() {
-                    *rj += ui * k[s * d + j];
-                    post_dot += *rj * q[s * d + j];
-                }
-                y.push(post_dot);
+                p.push(pi);
+                u.push(ui);
+                y.push(dot_p61(row, &w.q[r.clone()]));
             }
         }
-        assert!((8 + 16 * t as u128) * 4 * (d as u128) < P as u128);
-        Self {
-            d,
-            start,
-            end,
-            k,
-            v,
-            p,
-            u,
-            q,
-            y,
-        }
+        Self { d, start: start.to_vec(), end: s, k: w.k.clone(), v: w.v.clone(), p, u, q: w.q.clone(), y }
     }
 
-    pub fn advance_epoch(&mut self) {
-        let d = self.d;
-        let t = self.u.len() / d;
-        self.start = self.end.clone();
-        self.p.clear();
-        self.v.clear();
-        self.y.clear();
-        for s in 0..t {
+    /// The trace an execution of `w` from `start` reported: the readouts `p`, `y` as opened,
+    /// `u = v - p` as the custodians applied it, and `end` the state those updates produce.
+    pub fn executed(start: &[u64], w: &Workload, p: &[u64], y: &[u64]) -> Self {
+        let d = w.d;
+        let t = w.steps();
+        assert!(start.len() == d * d && p.len() == t * d && y.len() == t * d && w.v.len() == t * d);
+        let u: Vec<u64> = w.v.iter().zip(p).map(|(&v, &p)| sub(v, p)).collect();
+        let mut s = start.to_vec();
+        for step in 0..t {
             for i in 0..d {
-                let row = &mut self.end[i * d..(i + 1) * d];
-                let mut pre_dot = 0u64;
-                for (&rj, &kj) in row.iter().zip(&self.k[s * d..(s + 1) * d]) {
-                    pre_dot += rj * kj;
+                let ui = u[step * d + i];
+                for (x, &kj) in s[i * d..(i + 1) * d].iter_mut().zip(&w.k[step * d..(step + 1) * d]) {
+                    *x = add(*x, mul(ui, kj));
                 }
-                let ui = self.u[s * d + i];
-                self.p.push(pre_dot);
-                self.v.push(pre_dot + ui);
-                let mut post_dot = 0u64;
-                for (j, rj) in row.iter_mut().enumerate() {
-                    *rj += ui * self.k[s * d + j];
-                    post_dot += *rj * self.q[s * d + j];
-                }
-                self.y.push(post_dot);
             }
         }
+        Self { d, start: start.to_vec(), end: s, k: w.k.clone(), v: w.v.clone(), p: p.to_vec(), u, q: w.q.clone(), y: y.to_vec() }
+    }
+
+    pub fn workload(&self) -> Workload {
+        Workload { d: self.d, k: self.k.clone(), v: self.v.clone(), q: self.q.clone() }
+    }
+
+    /// Adaptive lie at readout `idx`: `p_idx + 1`, with `u`, every later `p`, `y` and `end`
+    /// recomputed consistently from the forged value.
+    pub fn forge_p(&self, idx: usize) -> Self {
+        let d = self.d;
+        let w = self.workload();
+        let mut s = self.start.clone();
+        let mut p = Vec::with_capacity(self.p.len());
+        let mut y = Vec::with_capacity(self.y.len());
+        for step in 0..w.steps() {
+            let r = step * d..(step + 1) * d;
+            for i in 0..d {
+                let row = &mut s[i * d..(i + 1) * d];
+                let mut pi = dot_p61(row, &w.k[r.clone()]);
+                if step * d + i == idx {
+                    pi = add(pi, 1);
+                }
+                let ui = sub(w.v[step * d + i], pi);
+                for (x, &kj) in row.iter_mut().zip(&w.k[r.clone()]) {
+                    *x = add(*x, mul(ui, kj));
+                }
+                p.push(pi);
+                y.push(dot_p61(row, &w.q[r.clone()]));
+            }
+        }
+        Self::executed(&self.start, &w, &p, &y)
+    }
+
+    /// Synthetic trace for tests: small random start and delta-rule workload.
+    pub fn fixture(d: usize, t: usize, head: usize) -> Self {
+        let start = small_state(d, 1 + head as u64);
+        let w = Workload::delta_rule(&start, d, t, 0x5eed ^ head as u64);
+        Self::execute(&start, &w)
     }
 
     pub fn full_witness(&self) -> Vec<u8> {
@@ -317,5 +378,98 @@ impl Trace {
             }
         }
         s == self.end
+    }
+}
+
+/// Adjoint sumcheck in which the prover folds the factors of `prover` (`k`, `u`, `q`) and
+/// every verifier checks the same rounds against its own claim from `claimed`
+/// (`start`, `end`, `p`, `y`), ending at the prover's terminal value. Returns per-claim
+/// acceptance and the proof bytes.
+pub fn adjoint_sumcheck(prover: &Trace, claims: &[&Trace], r: &mut Entropy) -> (Vec<bool>, usize) {
+    let d = prover.d;
+    let t = prover.u.len() / d;
+    let vr: Vec<Ext> = (0..d).map(|_| Ext::random(r)).collect();
+    let w: Vec<Ext> = (0..d).map(|_| Ext::random(r)).collect();
+    let gamma: Vec<Ext> = (0..t).map(|_| Ext::random(r)).collect();
+    let mu: Vec<Ext> = (0..t).map(|_| Ext::random(r)).collect();
+    let (mut table, a) = adjoint_factors(&prover.k, &prover.u, &prover.q, &vr, &w, &gamma, &mu);
+    let mut state: Vec<Option<Ext>> = claims
+        .iter()
+        .map(|c| {
+            (c.d == d && c.k == prover.k && c.q == prover.q)
+                .then(|| adjoint_claim(&c.start, &c.end, &c.p, &c.y, &vr, &w, &gamma, &mu, &a))
+        })
+        .collect();
+    let mut bytes = 0;
+    while table.remaining() > 1 {
+        let poly = table.polynomial();
+        bytes += 120;
+        let chal = Ext::random(r);
+        for c in state.iter_mut() {
+            *c = c.and_then(|v| check_round(v, poly, chal).ok());
+        }
+        table.fold(chal);
+    }
+    let term = table.terminal();
+    (state.into_iter().map(|c| c == Some(term)).collect(), bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executed_trace_reconstructs_reference_run() {
+        let (d, t) = (8, 5);
+        let start = small_state(d, 3);
+        let w = Workload::delta_rule(&start, d, t, 17);
+        let reference = Trace::execute(&start, &w);
+        assert!(reference.u.iter().all(|&u| (1..=4).contains(&u)));
+        let ex = Trace::executed(&start, &w, &reference.p, &reference.y);
+        assert_eq!(ex.u, reference.u);
+        assert_eq!(ex.end, reference.end);
+        let mut p = reference.p.clone();
+        p[d + 1] = add(p[d + 1], 1);
+        assert_ne!(Trace::executed(&start, &w, &p, &reference.y).end, reference.end);
+        assert!(reference.verify_full(&reference.full_witness()));
+    }
+
+    #[test]
+    fn adjoint_rejects_traces_other_than_the_executed_one() {
+        let mut r = Entropy::open().unwrap();
+        let (d, t) = (8, 4);
+        let start = small_state(d, 5);
+        let w = Workload::delta_rule(&start, d, t, 23);
+        let ex = Trace::execute(&start, &w);
+        let n = t * d;
+
+        let mut y_forged = Trace::executed(&start, &w, &ex.p, &ex.y);
+        y_forged.y[n / 2] = add(y_forged.y[n / 2], 1);
+        let mut end_forged = Trace::executed(&start, &w, &ex.p, &ex.y);
+        end_forged.end[3] = add(end_forged.end[3], 1);
+        let p_lie = ex.forge_p(d + 2);
+        let mut other_start = start.clone();
+        other_start[0] += 1;
+        let other_run = Trace::execute(&other_start, &w);
+        let fixture = Trace::fixture(d, t, 9);
+
+        for _ in 0..4 {
+            let (ok, bytes) =
+                adjoint_sumcheck(&ex, &[&ex, &y_forged, &end_forged, &p_lie, &other_run, &fixture], &mut r);
+            assert_eq!(ok, [true, false, false, false, false, false]);
+            assert_eq!(bytes, 120 * 2);
+            // a prover holding the adaptive lie cannot prove it either
+            assert_eq!(adjoint_sumcheck(&p_lie, &[&p_lie], &mut r).0, [false]);
+        }
+    }
+
+    #[test]
+    fn adjoint_single_step_epoch() {
+        let mut r = Entropy::open().unwrap();
+        let start = small_state(4, 8);
+        let w = Workload::delta_rule(&start, 4, 1, 2);
+        let ex = Trace::execute(&start, &w);
+        let lie = ex.forge_p(1);
+        assert_eq!(adjoint_sumcheck(&ex, &[&ex, &lie], &mut r).0, [true, false]);
     }
 }

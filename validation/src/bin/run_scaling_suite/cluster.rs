@@ -17,6 +17,18 @@ pub struct Cluster {
     pub workers: Vec<(Child, UnixStream)>,
     pub bytes: u64,
     pub peak: u64,
+    pub pcg: PcgStats,
+}
+
+/// Measured cost of the dealerless correlation expansion (worker-reported).
+#[derive(Default)]
+pub struct PcgStats {
+    pub setups: u64,
+    pub key_bytes: u64,
+    pub peer_bytes: u64,
+    pub epochs: u64,
+    pub expand_ns: Vec<u64>,
+    pub rejected_claims: u64,
 }
 
 pub fn rss(pid: u32) -> io::Result<u64> {
@@ -45,6 +57,7 @@ impl Cluster {
             workers: vec![],
             bytes: 0,
             peak: 0,
+            pcg: PcgStats::default(),
         };
         for i in 0..3 {
             fs::DirBuilder::new()
@@ -117,6 +130,21 @@ impl Cluster {
         Ok(())
     }
 
+    /// Links the workers into a peer ring and has each pair agree its own seed; the
+    /// controller relays nothing but the peers' PIDs.
+    pub fn pcg_setup(&mut self) -> io::Result<()> {
+        let pids: Vec<u64> = self.workers.iter().map(|w| w.0.id() as u64).collect();
+        for i in 0..3 {
+            self.write(i, &[PCG_SETUP, pids[(i + 2) % 3], pids[(i + 1) % 3]])?;
+        }
+        ensure(self.replies()?.iter().all(|v| v == &[OK]), "pcg listeners")?;
+        let keys = self.all(&[OK])?;
+        ensure(keys.iter().all(|v| v.len() == 2 && v[0] == OK), "pcg setup")?;
+        self.pcg.key_bytes = keys.iter().map(|v| v[1]).max().unwrap();
+        self.pcg.setups += 1;
+        Ok(())
+    }
+
     fn restart(&mut self, id: usize, kill: bool, fault: bool) -> io::Result<()> {
         if kill {
             let pid = fs::read_to_string(self.root.join(id.to_string()).join("worker.pid"))?;
@@ -144,7 +172,7 @@ impl Cluster {
             )?;
         }
         self.workers[id] = self.spawn(id, fault)?;
-        Ok(())
+        self.pcg_setup()
     }
 
     pub fn close(&mut self) -> io::Result<()> {
@@ -238,66 +266,44 @@ fn range(c: &mut Cluster, starts: &[Vec<u64>; 3], r: &mut Entropy) -> io::Result
     Ok(proof_bytes)
 }
 
-/// Runs `BEGIN` + `t` multi-round zero-cleartext-`u` steps (`STEP_P` -> `STEP_L1` -> `STEP_L2` -> `STEP_UPD` -> `STEP_Y`),
-/// returning `(per_worker_all_openings, opened_z_y)` ready for `range()` and `FINISH`!
+/// Runs `BEGIN` (each worker expands its own correlations from its pair seeds) + `t`
+/// multi-round zero-cleartext-`u` steps (`STEP_P` -> `STEP_L1` -> `STEP_L2` -> `STEP_UPD` ->
+/// `STEP_Y`) on the owner's inputs `w`, returning `(per_worker_all_openings, opened_z_y)`.
 fn run_epoch_steps(
     c: &mut Cluster,
     s_conj: &[Q],
-    trace: &Trace,
+    w: &Workload,
     epoch: u64,
     parent: u64,
     mode: u64,
     r: &mut Entropy,
 ) -> io::Result<([Vec<u64>; 3], Vec<u64>)> {
-    let d = trace.d;
+    let d = w.d;
     let nsec = nsec_for(d);
-    let t = trace.y.len() / d;
-    let adj_rounds = t.next_power_of_two().trailing_zeros() as usize;
+    let t = w.steps();
 
-    let cp = correlations(r, t * d);
-    let cy = correlations(r, t * d);
-    let lc = lift_correlations(r, t * d);
-    let masks = zero_sum_poly_masks(adj_rounds, r);
-    let mut bv_parts: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::new());
-    for _ in 0..t {
-        let step_bv = if mode == 0 {
-            beaver_pubk_correlations(d, nsec, r)
-        } else {
-            beaver_shk_correlations(d, r)
-        };
-        for i in 0..3 {
-            bv_parts[i].extend_from_slice(&step_bv[i]);
-        }
-    }
-
-    let begin_msgs: [Vec<u64>; 3] = std::array::from_fn(|i| {
-        let mut m = vec![BEGIN, epoch, parent, d as u64, t as u64, mode];
-        m.extend_from_slice(&cp[i]);
-        m.extend_from_slice(&cy[i]);
-        m.extend_from_slice(&lc[i]);
-        m.extend_from_slice(&masks[i]);
-        m.extend_from_slice(&bv_parts[i]);
-        m
-    });
-    let replies = c.send_each(&begin_msgs)?;
+    let replies = c.all(&[BEGIN, epoch, parent, d as u64, t as u64, mode])?;
     if replies.iter().all(|v| v == &[STALE]) {
         return Ok((replies, vec![]));
     }
-    ensure(replies.iter().all(|v| v == &[OK]), "BEGIN rejected")?;
+    ensure(replies.iter().all(|v| v.len() == 3 && v[0] == OK), "BEGIN rejected")?;
+    c.pcg.peer_bytes += replies.iter().map(|v| v[1]).sum::<u64>();
+    c.pcg.expand_ns.push(replies.iter().map(|v| v[2]).max().unwrap());
+    c.pcg.epochs += 1;
 
     let mut all_openings: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::with_capacity(2 * t * d));
     let mut z_y_all = Vec::with_capacity(t * d);
 
     for step in 0..t {
         let base = step * d;
-        let k_i64: Vec<i64> = trace.k[base..base + d].iter().map(|&v| v as i64).collect();
-        let q_i64: Vec<i64> = trace.q[base..base + d].iter().map(|&v| v as i64).collect();
+        let k_i64: Vec<i64> = w.k[base..base + d].iter().map(|&v| v as i64).collect();
+        let q_i64: Vec<i64> = w.q[base..base + d].iter().map(|&v| v as i64).collect();
         let (bk, ak) = connector(s_conj, d, &k_i64, r);
         let (bq, aq) = connector(s_conj, d, &q_i64, r);
 
         // Secret-share v_t across the 3 workers (NEVER send u_t!)
         let mut v_sh: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::with_capacity(d));
-        for &vj in &trace.v[base..base + d] {
+        for &vj in &w.v[base..base + d] {
             let sh = r.shares(vj);
             for i in 0..3 {
                 v_sh[i].push(sh[i]);
@@ -312,7 +318,7 @@ fn run_epoch_steps(
             m.extend_from_slice(&ct_k_words);
             m.extend_from_slice(&v_sh[i]);
             if mode == 0 {
-                m.extend_from_slice(&trace.k[base..base + d]);
+                m.extend_from_slice(&w.k[base..base + d]);
             } else {
                 m.extend(k_sh_q[i].iter().flat_map(|q| q.words()));
             }
@@ -372,19 +378,24 @@ fn run_epoch_steps(
     Ok((all_openings, z_y_all))
 }
 
+/// Executes epoch `epoch` on the owner's inputs `w` from committed state `start`, then proves
+/// the trace that execution produced: `p`, `y` as opened by the workers, `u = v - p` as the
+/// workers applied it, and the `end` state those updates give. Claims that differ from the
+/// execution must fail against the same prover messages. Returns `(proof bytes, end)`.
 #[allow(clippy::too_many_arguments)]
 fn verify_epoch(
     c: &mut Cluster,
     s_conj: &[Q],
-    trace: &Trace,
+    start: &[u64],
+    w: &Workload,
     epoch: u64,
     parent: u64,
     mode: u64,
     r: &mut Entropy,
     interrupt_commit: bool,
-) -> io::Result<u64> {
-    let (starts, z_y_all) = run_epoch_steps(c, s_conj, trace, epoch, parent, mode, r)?;
-    let n = trace.y.len();
+) -> io::Result<(u64, Vec<u64>)> {
+    let (starts, z_y_all) = run_epoch_steps(c, s_conj, w, epoch, parent, mode, r)?;
+    let n = w.v.len();
     ensure(starts.iter().all(|v| v.len() == 2 * n), "epoch rejected")?;
     let bytes = range(c, &starts, r)?;
 
@@ -400,105 +411,48 @@ fn verify_epoch(
     let p_rec: Vec<u64> = (0..n)
         .map(|j| add(add(shares[0][j], shares[1][j]), shares[2][j]))
         .collect();
-    let mut y_rec: Vec<u64> = (0..n)
+    let y_rec: Vec<u64> = (0..n)
         .map(|j| add(add(shares[0][n + j], shares[1][n + j]), shares[2][n + j]))
         .collect();
-    ensure(p_rec == trace.p && y_rec == trace.y, "clear readout mismatch")?;
+    let reference = Trace::execute(start, w);
+    ensure(p_rec == reference.p && y_rec == reference.y, "clear readout mismatch")?;
 
-    let d = trace.d;
-    let t = n / d;
-    let vr: Vec<Ext> = (0..d).map(|_| Ext::random(r)).collect();
-    let w: Vec<Ext> = (0..d).map(|_| Ext::random(r)).collect();
-    let gammas: Vec<Ext> = (0..t).map(|_| Ext::random(r)).collect();
-    let mus: Vec<Ext> = (0..t).map(|_| Ext::random(r)).collect();
-
-    let (oracle_table, a0) =
-        adjoint_factors(&trace.k, &trace.u, &trace.q, &vr, &w, &gammas, &mus);
-    let mut claim = adjoint_claim(
-        &trace.start,
-        &trace.end,
-        &p_rec,
-        &y_rec,
-        &vr,
-        &w,
-        &gammas,
-        &mus,
-        &a0,
-    );
-
-    // Tamper check 1: y_t forgery
-    y_rec[n / 2] = add(y_rec[n / 2], 1);
+    let executed = Trace::executed(start, w, &p_rec, &y_rec);
+    let mut y_forged = Trace::executed(start, w, &p_rec, &y_rec);
+    y_forged.y[n / 2] = add(y_forged.y[n / 2], 1);
+    let mut end_forged = Trace::executed(start, w, &p_rec, &y_rec);
+    end_forged.end[1] = add(end_forged.end[1], 1);
+    let p_lie = executed.forge_p(0);
+    let synthetic = Trace::fixture(w.d, w.steps(), epoch as usize);
+    let claims = [&executed, &y_forged, &end_forged, &p_lie, &synthetic];
     ensure(
-        adjoint_claim(
-            &trace.start,
-            &trace.end,
-            &p_rec,
-            &y_rec,
-            &vr,
-            &w,
-            &gammas,
-            &mus,
-            &a0,
-        ) != claim,
-        "changed y_t collision",
+        !adjoint_sumcheck(&p_lie, &[&p_lie], r).0[0],
+        "adaptive p_t lie proved by its own prover",
     )?;
-    y_rec[n / 2] = sub(y_rec[n / 2], 1);
 
-    // Tamper check 2 (Falsifier P1): adaptive mid-epoch p_t lie where u_t = v_t - p_t, y_t, and S_end
-    // are ALL consistently recomputed from the forged p_t!
-    {
-        let mut p_lie = trace.p.clone();
-        let mut u_lie = trace.u.clone();
-        let mut y_lie = vec![0u64; n];
-        let mut s_lie = trace.start.clone();
-        for s in 0..t {
-            for i in 0..d {
-                let mut pdot = 0u64;
-                for j in 0..d {
-                    pdot = add(pdot, mul(s_lie[i * d + j], trace.k[s * d + j]));
-                }
-                if s == 0 && i == 0 {
-                    pdot = add(pdot, 1);
-                }
-                p_lie[s * d + i] = pdot;
-                u_lie[s * d + i] = sub(trace.v[s * d + i], pdot);
-                let mut ydot = 0u64;
-                for j in 0..d {
-                    s_lie[i * d + j] =
-                        add(s_lie[i * d + j], mul(u_lie[s * d + i], trace.k[s * d + j]));
-                    ydot = add(ydot, mul(s_lie[i * d + j], trace.q[s * d + j]));
-                }
-                y_lie[s * d + i] = ydot;
-            }
-        }
-        let (lie_tab, lie_a0) =
-            adjoint_factors(&trace.k, &u_lie, &trace.q, &vr, &w, &gammas, &mus);
-        let lie_claim = adjoint_claim(
-            &trace.start,
-            &s_lie,
-            &p_lie,
-            &y_lie,
-            &vr,
-            &w,
-            &gammas,
-            &mus,
-            &lie_a0,
-        );
-        let mut lie_sum = Ext::default();
-        for (&fi, &gi) in lie_tab.f.iter().zip(&lie_tab.g) {
-            lie_sum = lie_sum.plus(fi.times(gi));
-        }
-        ensure(lie_claim != lie_sum, "Falsifier P1 adaptive p_t lie accepted")?;
-    }
-
+    let d = w.d;
+    let t = w.steps();
     let mut adjoint_bytes = 0u64;
-    if mode == 0 {
-        // 3-party zero-knowledge distributed ADJOINT sumcheck over workers' secret-shared u_sh_p61!
+    let accepted: Vec<bool> = if mode == 0 {
+        // Distributed adjoint sumcheck: `g` factors come from the workers' own `[u]_{p61}`.
+        let vr: Vec<Ext> = (0..d).map(|_| Ext::random(r)).collect();
+        let wv: Vec<Ext> = (0..d).map(|_| Ext::random(r)).collect();
+        let gammas: Vec<Ext> = (0..t).map(|_| Ext::random(r)).collect();
+        let mus: Vec<Ext> = (0..t).map(|_| Ext::random(r)).collect();
+        let (oracle_table, a0) = adjoint_factors(&w.k, &executed.u, &w.q, &vr, &wv, &gammas, &mus);
+        let mut state: Vec<Option<Ext>> = claims
+            .iter()
+            .map(|tr| {
+                Some(adjoint_claim(
+                    &tr.start, &tr.end, &tr.p, &tr.y, &vr, &wv, &gammas, &mus, &a0,
+                ))
+            })
+            .collect();
         let mut request = vec![ADJOINT];
-        request.extend_from_slice(&trace.q);
+        request.extend_from_slice(&w.q);
         request.extend(
             vr.iter()
-                .chain(&w)
+                .chain(&wv)
                 .chain(&gammas)
                 .chain(&mus)
                 .flat_map(|v| v.0),
@@ -525,7 +479,9 @@ fn verify_epoch(
                     adjoint_bytes += 120;
                 }
                 let challenge = Ext::random(r);
-                claim = check_round(claim, poly, challenge)?;
+                for cl in state.iter_mut() {
+                    *cl = cl.and_then(|v| check_round(v, poly, challenge).ok());
+                }
                 let mut f_msg = vec![FOLD];
                 f_msg.extend(challenge.0);
                 term_frames = c.all(&f_msg)?;
@@ -548,8 +504,20 @@ fn verify_epoch(
             }
             g_sum = g_sum.plus(gi);
         }
-        ensure(claim == f_term.times(g_sum), "invalid distributed adjoint proof")?;
-    }
+        let term = f_term.times(g_sum);
+        state.into_iter().map(|cl| cl == Some(term)).collect()
+    } else {
+        // Dual-shared `k`: the owner proves the executed trace from its clear `u = v - p`.
+        let (ok, b) = adjoint_sumcheck(&executed, &claims, r);
+        adjoint_bytes += b as u64;
+        ok
+    };
+    ensure(accepted[0], "executed trace rejected")?;
+    ensure(
+        accepted[1..].iter().all(|&a| !a),
+        "trace differing from the execution accepted",
+    )?;
+    c.pcg.rejected_claims += (claims.len() - 1) as u64;
 
     durable(&c.root, "decision", &epoch.to_le_bytes())?;
     if interrupt_commit {
@@ -566,7 +534,7 @@ fn verify_epoch(
         c.all(&[COMMIT, decided])?.iter().all(|v| v == &[OK]),
         "commit failed",
     )?;
-    Ok(bytes + adjoint_bytes)
+    Ok((bytes + adjoint_bytes, executed.end))
 }
 
 fn bio_run(c: &mut Cluster, r: &mut Entropy) -> io::Result<()> {
@@ -648,11 +616,12 @@ fn bio_run(c: &mut Cluster, r: &mut Entropy) -> io::Result<()> {
 
 pub fn validate() -> io::Result<()> {
     let mut c = Cluster::new()?;
+    c.pcg_setup()?;
     let mut r = Entropy::open()?;
-    let d = 16;
-    let mut trace = Trace::fixture(d, 4, 1);
+    let (d, t) = (16, 4);
+    let mut state = small_state(d, 2);
     let (s_slots, s_conj) = sample_subring_secret(d, &mut r);
-    let w: Vec<i64> = trace.start.iter().map(|&v| v as i64).collect();
+    let w: Vec<i64> = state.iter().map(|&v| v as i64).collect();
     for (i, mut p) in enrollment(d, &w, &s_slots, &mut r).into_iter().enumerate() {
         p.insert(0, INIT);
         c.write(i, &p)?;
@@ -660,13 +629,15 @@ pub fn validate() -> io::Result<()> {
     ensure(c.replies()?.iter().all(|v| v == &[OK]), "enrollment failed")?;
 
     // Epoch 1: public-k / secret-shared-u (`mode = 0`) + Riesel lift + distributed ZK Adjoint
-    let mut proof = verify_epoch(&mut c, &s_conj, &trace, 1, 0, 0, &mut r, false)?;
+    let w1 = Workload::delta_rule(&state, d, t, 1);
+    let (mut proof, end) = verify_epoch(&mut c, &s_conj, &state, &w1, 1, 0, 0, &mut r, false)?;
+    state = end;
 
-    // Advance trace for Epoch 2 crash/replay test
-    trace.advance_epoch();
-    let (half_open, _) = run_epoch_steps(&mut c, &s_conj, &trace, 2, 1, 0, &mut r)?;
+    // Epoch 2: crash after every opening, then a replay with different inputs
+    let w2 = Workload::delta_rule(&state, d, t, 2);
+    let (half_open, _) = run_epoch_steps(&mut c, &s_conj, &w2, 2, 1, 0, &mut r)?;
     ensure(
-        half_open.iter().all(|v| v.len() == 8 * d),
+        half_open.iter().all(|v| v.len() == 2 * t * d),
         "no opening before fault",
     )?;
     c.restart(1, true, false)?;
@@ -675,8 +646,7 @@ pub fn validate() -> io::Result<()> {
         old.iter().all(|v| v[..2] == [2, 1]),
         "incorrect crash boundary",
     )?;
-    let mut changed = Trace::fixture(d, 4, 6);
-    changed.start = trace.start.clone();
+    let changed = Workload::delta_rule(&state, d, t, 6);
     ensure(
         run_epoch_steps(&mut c, &s_conj, &changed, 2, 1, 0, &mut r)?
             .0
@@ -688,7 +658,7 @@ pub fn validate() -> io::Result<()> {
 
     // Epoch 3: malicious worker 1 corrupts opening[0] = DELTA -> rejected by 27-bit range sumcheck!
     c.restart(1, false, true)?;
-    let (bad, _) = run_epoch_steps(&mut c, &s_conj, &trace, 3, 1, 0, &mut r)?;
+    let (bad, _) = run_epoch_steps(&mut c, &s_conj, &w2, 3, 1, 0, &mut r)?;
     ensure(
         bad[1][0] == DELTA
             && range(&mut c, &bad, &mut r).unwrap_err().to_string() == "range sumcheck rejected",
@@ -704,11 +674,17 @@ pub fn validate() -> io::Result<()> {
     c.restart(1, false, false)?;
 
     // Epoch 4: dual-shared `(k_sh, u_sh)` (`mode = 1`) + SIGKILL during commit broadcast!
-    proof += verify_epoch(&mut c, &s_conj, &trace, 4, 1, 1, &mut r, true)?;
+    let w4 = Workload::delta_rule(&state, d, t, 4);
+    let (b4, end) = verify_epoch(&mut c, &s_conj, &state, &w4, 4, 1, 1, &mut r, true)?;
+    proof += b4;
+    state = end;
 
     // Epoch 5: post-recovery public-k / shared-u (`mode = 0`) continuity check!
-    trace.advance_epoch();
-    proof += verify_epoch(&mut c, &s_conj, &trace, 5, 4, 0, &mut r, false)?;
+    let w5 = Workload::delta_rule(&state, d, t, 5);
+    let (b5, end) = verify_epoch(&mut c, &s_conj, &state, &w5, 5, 4, 0, &mut r, false)?;
+    proof += b5;
+    state = end;
+    ensure(state.iter().all(|&x| x < QUARTER), "state left the opening range")?;
 
     bio_run(&mut c, &mut r)?;
     let status = c.all(&[STATUS])?;
@@ -746,9 +722,19 @@ pub fn validate() -> io::Result<()> {
         let missing = target.wrapping_sub(known);
         ensure(known.wrapping_add(missing) == target, "share completion")?;
     }
+    let pcg = &c.pcg;
+    let mut expand = pcg.expand_ns.clone();
+    expand.sort_unstable();
     println!(
-        "{{\"committed_epoch\":5,\"crash_signal\":9,\"burned_attempts\":[2,3],\"prover_message_bytes\":{proof},\"control_socket_bytes\":{},\"biometric_sessions\":9,\"survivor_chi2_df30\":{chi:.5},\"survivor_mi_bits\":{mi:.8},\"sum_peak_rss_kib\":{}}}",
-        c.bytes, c.peak
+        "{{\"committed_epoch\":5,\"crash_signal\":9,\"burned_attempts\":[2,3],\"prover_message_bytes\":{proof},\"control_socket_bytes\":{},\"biometric_sessions\":9,\"survivor_chi2_df30\":{chi:.5},\"survivor_mi_bits\":{mi:.8},\"sum_peak_rss_kib\":{},\"correlations\":\"dealerless pairwise silent Ring-LPN PCG\",\"pcg_mesh_setups\":{},\"pcg_key_bytes_per_worker\":{},\"pcg_epochs_expanded\":{},\"pcg_peer_bytes\":{},\"pcg_expand_ms_max_worker\":{:?},\"proved_trace\":\"executed\",\"divergent_claims_rejected\":{}}}",
+        c.bytes,
+        c.peak,
+        pcg.setups,
+        pcg.key_bytes,
+        pcg.epochs,
+        pcg.peer_bytes,
+        expand.iter().map(|&n| (n as f64 / 1e4).round() / 1e2).collect::<Vec<_>>(),
+        pcg.rejected_claims
     );
     Ok(())
 }

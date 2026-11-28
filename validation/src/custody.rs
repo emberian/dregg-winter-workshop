@@ -1,5 +1,6 @@
 // q = 2^27 * p61 in its two CRT coordinates over odd-conductor subring C_{127}^{(7)} (deg_W = 18,
 // n_Y = max(d, 256), gcd(2*n_Y, 127) = 1, N_sec >= 4,608). Zero cleartext `u` ever touches a worker.
+use crate::silent::{BeaverPubK, BeaverShK, Mesh, StepBeaver};
 use crate::*;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -362,23 +363,6 @@ pub fn beaver_shk_correlations(d: usize, rng: &mut Entropy) -> [Vec<u64>; 3] {
     })
 }
 
-/// Zero-sum degree-2 `Ext` polynomial masks across 3 custodians so 3-party `ADJOINT` sumcheck
-/// reveals `P(0), P(1), P(2)` with zero leakage of any custodian's private `u_sh`.
-pub fn zero_sum_poly_masks(rounds: usize, rng: &mut Entropy) -> [Vec<u64>; 3] {
-    let mut out = std::array::from_fn(|_| Vec::with_capacity(15 * rounds));
-    for _ in 0..rounds {
-        for _ in 0..3 {
-            let m0 = epoch::Ext::random(rng);
-            let m1 = epoch::Ext::random(rng);
-            let m2 = epoch::Ext::default().minus(m0).minus(m1);
-            out[0].extend(m0.0);
-            out[1].extend(m1.0);
-            out[2].extend(m2.0);
-        }
-    }
-    out
-}
-
 #[inline]
 pub fn masked(x: &[Q], pads: &[u64]) -> Vec<u64> {
     x.iter()
@@ -480,6 +464,7 @@ pub const STEP_L2: u64 = 15;
 pub const STEP_UPD: u64 = 16;
 pub const STEP_Y: u64 = 17;
 pub const GDN_BENCH: u64 = 18;
+pub const PCG_SETUP: u64 = 19;
 pub const OK: u64 = 0;
 
 pub fn read_q(words: &[u64]) -> io::Result<Vec<Q>> {
@@ -493,27 +478,6 @@ pub fn read_q(words: &[u64]) -> io::Result<Vec<Q>> {
             Ok(Q(p[0], p[1]))
         })
         .collect()
-}
-
-struct BeaverPubK {
-    a_u: Vec<Q>,
-    b_sk: Vec<Q>,
-    c_usk: Vec<Q>,
-}
-
-struct BeaverShK {
-    a_s: Vec<Q>,
-    b_k: Vec<Q>,
-    c_sk: Vec<Q>,
-    a_u: Vec<Q>,
-    c_uk: Vec<Q>,
-    b_sk: Vec<Q>,
-    c_usk: Vec<Q>,
-}
-
-enum StepBeaver {
-    PubK(Vec<BeaverPubK>),
-    ShK(Vec<BeaverShK>),
 }
 
 struct PendingStep {
@@ -685,6 +649,7 @@ pub fn serve(id: usize, dir: &Path, mut ctrl: UnixStream, malicious_range: bool)
     let mut range: Option<epoch::ProductSum> = None;
     let mut adj_prover: Option<AdjointProver> = None;
     let mut rank_info: Option<RankInfo> = None;
+    let mut mesh: Option<Mesh> = None;
 
     loop {
         let req = recv(&mut ctrl)?;
@@ -706,8 +671,15 @@ pub fn serve(id: usize, dir: &Path, mut ctrl: UnixStream, malicious_range: bool)
                 v.extend(&previous);
                 v
             }
+            PCG_SETUP => {
+                drop(mesh.take());
+                let m = Mesh::setup(id, dir, &mut ctrl, p)?;
+                let bytes = m.silent.key_bytes() as u64;
+                mesh = Some(m);
+                vec![OK, bytes]
+            }
             BEGIN => {
-                ensure(p.len() >= 5, "short begin")?;
+                ensure(p.len() == 5, "invalid begin")?;
                 let (epoch, parent, d, t, mode) =
                     (p[0], p[1], p[2] as usize, p[3] as usize, p[4]);
                 if epoch <= high || parent != base {
@@ -722,42 +694,13 @@ pub fn serve(id: usize, dir: &Path, mut ctrl: UnixStream, malicious_range: bool)
                             && state.len() == nsec + d * (d + nsec),
                         "invalid crossing shape",
                     )?;
-                    let adj_rounds = t.next_power_of_two().trailing_zeros() as usize;
-                    let c_p_len = 3 * t * d;
-                    let c_y_len = 3 * t * d;
-                    let l_len = 5 * t * d;
-                    let m_len = 15 * adj_rounds;
-                    let header_off = 5 + c_p_len + c_y_len + l_len + m_len;
-                    ensure(p.len() > header_off, "short offline correlations")?;
-
-                    let corr_p = p[5..5 + c_p_len].to_vec();
-                    let corr_y = p[5 + c_p_len..5 + c_p_len + c_y_len].to_vec();
-                    let lift_corr = p[5 + c_p_len + c_y_len..5 + c_p_len + c_y_len + l_len].to_vec();
-                    let mask_words = &p[5 + c_p_len + c_y_len + l_len..header_off];
-                    ensure(
-                        corr_p
-                            .as_chunks::<3>()
-                            .0
-                            .iter()
-                            .chain(corr_y.as_chunks::<3>().0)
-                            .all(|v| v[0] < DELTA && v[1] < P && v[2] < P)
-                            && mask_words.iter().all(|&v| v < P),
-                        "invalid correlation residue",
-                    )?;
-                    let mut poly_masks = Vec::with_capacity(adj_rounds);
-                    for r_words in mask_words.as_chunks::<15>().0 {
-                        poly_masks.push(std::array::from_fn(|j| {
-                            epoch::Ext(r_words[5 * j..5 * j + 5].try_into().unwrap())
-                        }));
-                    }
-                    let beaver = if mode == 0 {
-                        StepBeaver::PubK(parse_beaver_pubk(&p[header_off..], d, nsec, t)?)
-                    } else {
-                        StepBeaver::ShK(parse_beaver_shk(&p[header_off..], d, nsec, t)?)
-                    };
-
+                    let mesh = mesh.as_mut().ok_or_else(|| invalid("no PCG mesh"))?;
                     high = epoch;
                     durable(dir, "spent", &high.to_le_bytes())?;
+                    let sent0 = mesh.sent;
+                    let tic = std::time::Instant::now();
+                    let corr = mesh.epoch(epoch, d, t, mode)?;
+                    let expand_ns = tic.elapsed().as_nanos() as u64;
                     active = Some(ActiveEpoch {
                         d,
                         ny,
@@ -766,11 +709,11 @@ pub fn serve(id: usize, dir: &Path, mut ctrl: UnixStream, malicious_range: bool)
                         mode,
                         step: 0,
                         next: state.clone(),
-                        corr_p,
-                        corr_y,
-                        lift_corr,
-                        beaver,
-                        poly_masks,
+                        corr_p: corr.corr_p,
+                        corr_y: corr.corr_y,
+                        lift_corr: corr.lift,
+                        beaver: corr.beaver,
+                        poly_masks: corr.masks,
                         all_openings: Vec::with_capacity(2 * t * d),
                         p_shares: Vec::with_capacity(t * d),
                         u_shares_p61: Vec::with_capacity(t * d),
@@ -783,7 +726,7 @@ pub fn serve(id: usize, dir: &Path, mut ctrl: UnixStream, malicious_range: bool)
                     range = None;
                     adj_prover = None;
                     rank_info = None;
-                    vec![OK]
+                    vec![OK, mesh.sent - sent0, expand_ns]
                 }
             }
             STEP_P => {
