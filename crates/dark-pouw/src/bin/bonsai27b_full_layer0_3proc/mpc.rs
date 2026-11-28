@@ -19,12 +19,11 @@ use super::net::*;
 use dark_nonlin::aes_ggm::{AesGgm, VdpfKey};
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_reduce128, fp61_sub, P61};
 use dark_nonlin::vec_spline3pc::{
-    check_open_share, check_tuple_shares, check_z_share, cw_digest, vspline_deal, vspline_eval_share, CheckTupleShare, OneHotBatch,
+    blend_adjacent_leaf_slots, check_open_share, check_tuple_shares, check_z_share, cw_digest, vspline_deal, vspline_eval_share, CheckTupleShare, OneHotBatch,
     SketchShare, VecSplineScratch, VecSplineTable,
 };
 use dark_pouw::par::par_map;
 
-pub const H61: u64 = (P61 - 1) / 2;
 pub const STAT_BITS: u32 = 40;
 
 #[inline]
@@ -62,11 +61,13 @@ pub struct Party {
     pub ggm: AesGgm,
     pub one_hot_gates: u64,
     pub spline_gates: u64,
+    /// Malicious-dealer test: blend the first key of this custodian's first dealt spline call.
+    pub tamper_onehot: bool,
 }
 
 impl Party {
     pub fn new(net: Mesh, pair: [[u8; 32]; 3], own: [u8; 32]) -> Self {
-        Self { id: net.id, net, pair, own, call: 0, ggm: AesGgm::new(), one_hot_gates: 0, spline_gates: 0 }
+        Self { id: net.id, net, pair, own, call: 0, ggm: AesGgm::new(), one_hot_gates: 0, spline_gates: 0, tamper_onehot: false }
     }
 
     /// Next call index and its dealer (rotating unless forced).
@@ -80,6 +81,11 @@ impl Party {
     fn ps(&self, j: usize, label: &str, call: u64) -> Stream {
         assert_ne!(j, self.id);
         Stream::new(&self.pair[j], label, call)
+    }
+
+    /// A stream from this custodian's private seed (keys, noise seeds) outside the call sequence.
+    pub fn own_stream(&self, label: &str) -> Stream {
+        Stream::new(&self.own, label, u64::MAX)
     }
 
     fn os(&self, label: &str, call: u64) -> Stream {
@@ -163,7 +169,8 @@ impl Party {
 
     /// Shares mod `q` of `V = x + offset in [0, (q-1)/2)` -> `Fp61` shares of `floor((V + half)/2^shift) - sub_after`
     /// (error `-1` with small probability per entry), where `V >> shift < 2^out_bits`.
-    pub fn trunc_mod(&mut self, x: &[u64], q: u64, offset: u64, shift: u32, round_half: bool, out_bits: u32, sub_after: u64, dealer: Option<usize>) -> Vec<u64> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn trunc_mod(&mut self, x: &[u64], q: u64, offset: u64, shift: u32, round_half: bool, out_bits: u32, sub_after: u64, dealer: Option<usize>, out_mod: u64) -> Vec<u64> {
         let n = x.len();
         let (c, _d, a, b, sh) = self.unwrap_core(x, q, offset, dealer);
         let Some(sh) = sh else {
@@ -180,7 +187,11 @@ impl Party {
             let w = dec_u128(&self.net.exchange(Vec::new(), &[b], Traffic::Online).pop().unwrap());
             (0..n).map(|i| {
                 let wv = tr[i].wrapping_add(w[i]) & mmask;
-                fp61_sub(fp61_reduce128(wv), fp61_reduce128(sub_after as u128))
+                if out_mod == P61 {
+                    fp61_sub(fp61_reduce128(wv), fp61_reduce128(sub_after as u128))
+                } else {
+                    ((wv % out_mod as u128 + out_mod as u128 - (sub_after as u128 % out_mod as u128)) % out_mod as u128) as u64
+                }
             }).collect()
         } else {
             let mut own = self.os("trunc/R", c);
@@ -190,7 +201,7 @@ impl Party {
             for &s in &sh {
                 let r = own.u128() & rmask;
                 wv.push(((s >> shift).wrapping_add(r)) & mmask);
-                out.push(fp61_sub(0, fp61_reduce128(r)));
+                out.push(if out_mod == P61 { fp61_sub(0, fp61_reduce128(r)) } else { ((out_mod as u128 - r % out_mod as u128) % out_mod as u128) as u64 });
             }
             self.net.exchange(vec![(a, enc_u128(&wv))], &[], Traffic::Online);
             out
@@ -207,7 +218,7 @@ impl Party {
             return x.to_vec();
         }
         assert!(val_bits <= 58 && shift <= val_bits);
-        self.trunc_mod(x, P61, 1u64 << val_bits, shift, true, val_bits - shift + 1, 1u64 << (val_bits - shift), dealer)
+        self.trunc_mod(x, P61, 1u64 << val_bits, shift, true, val_bits - shift + 1, 1u64 << (val_bits - shift), dealer, P61)
     }
 
     // --------------------------------------------------------------------------------------------------
@@ -250,6 +261,7 @@ impl Party {
             let pb = self.pair[b];
             let own = self.own;
             let g = &self.ggm;
+            let tamper = std::mem::replace(&mut self.tamper_onehot, false);
             let per: Vec<(Vec<u8>, Vec<u8>)> = par_map(chunks, |ch| {
                 let mut sa = Stream::new(&pa, "spline/a", (c << 20) | ch as u64);
                 let mut sb = Stream::new(&pb, "spline/b", (c << 20) | ch as u64);
@@ -259,7 +271,13 @@ impl Party {
                     let (r_a, r_b) = (sa.u128() & rmask, sb.u128() & rmask);
                     let (seed_a, seed_b) = (sa.seed16(), sb.seed16());
                     let r_full = ((r_a + r_b) & rmask) as u32;
-                    let (ka, _kb) = vspline_deal(g, tab(i), r_full, seed_a, seed_b);
+                    let (mut ka, _kb) = vspline_deal(g, tab(i), r_full, seed_a, seed_b);
+                    if tamper && i == 0 {
+                        // (1 - delta) e_alpha + delta e_{alpha+1}: unit sum unchanged.
+                        let kk = tab(i).buckets();
+                        let alpha = (kk - (r_full >> tab(i).frac_bits) as usize) & (kk - 1);
+                        blend_adjacent_leaf_slots(&mut ka, alpha, 0x1234_5678);
+                    }
                     let cw = ka.cw_bytes();
                     to_a.extend_from_slice(&cw);
                     to_b.extend_from_slice(&cw);
@@ -595,6 +613,130 @@ impl Party {
             z
         });
         outs
+    }
+
+    /// Gated-delta-rule core in chunked form with dealer `d` fixed (inputs 2-of-2 between `a`, `b`):
+    /// `delta_t = bv_t - sum_{s<t} L_ts delta_s` (forward substitution), then `core_t = sum_{s<=t} P_ts delta_s`.
+    /// `l`/`p` are per-head `t x t` matrices (row-major, `L` strictly lower at `2^fl`, `P` lower at `2^fp`), `bv` per-head
+    /// `t x hd` at `2^fd`. One matrix-Beaver mask `B` on `Delta` serves both products: `F_s = delta_s - B_s` is opened
+    /// once, right after `delta_s` exists, and `E = L - A`, `E' = P - A'` once at the start.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_forward_sub(&mut self, d: usize, l: &[Vec<u64>], p: &[Vec<u64>], bv: &[Vec<u64>], t: usize, hd: usize, fl: u32, fp: u32, fd: u32, core_frac: u32, delta_int_bits: u32, core_int_bits: u32) -> Vec<Vec<u64>> {
+        let h = l.len();
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let c = self.call;
+        self.call += 1;
+        let me = self.id;
+        let tt = t * t;
+        let gen = |s: &mut Stream| -> (Vec<Vec<u64>>, Vec<Vec<u64>>, Vec<Vec<u64>>) {
+            let am = (0..h).map(|_| s.fps(tt)).collect();
+            let ap = (0..h).map(|_| s.fps(tt)).collect();
+            let bm = (0..h).map(|_| s.fps(t * hd)).collect();
+            (am, ap, bm)
+        };
+        // C_t = sum_{s<t} A_ts B_s ; C'_t = sum_{s<=t} A'_ts B_s
+        let cprod = |am: &[u64], bm: &[u64], incl: bool| -> Vec<u64> {
+            let mut out = vec![0u64; t * hd];
+            for ti in 0..t {
+                let lim = if incl { ti + 1 } else { ti };
+                for si in 0..lim {
+                    let av = am[ti * t + si];
+                    for j in 0..hd {
+                        out[ti * hd + j] = fp61_add(out[ti * hd + j], fp61_mul(av, bm[si * hd + j]));
+                    }
+                }
+            }
+            out
+        };
+        if me == d {
+            let mut sa = self.ps(a, "fs/a", c);
+            let mut sb = self.ps(b, "fs/b", c);
+            let (aa, apa, ba) = gen(&mut sa);
+            let (ca, cpa): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ((0..h).map(|_| sa.fps(t * hd)).collect(), (0..h).map(|_| sa.fps(t * hd)).collect());
+            let (ab, apb, bb) = gen(&mut sb);
+            let mut corr = Vec::new();
+            for hh in 0..h {
+                let am: Vec<u64> = (0..tt).map(|i| fp61_add(aa[hh][i], ab[hh][i])).collect();
+                let ap: Vec<u64> = (0..tt).map(|i| fp61_add(apa[hh][i], apb[hh][i])).collect();
+                let bm: Vec<u64> = (0..t * hd).map(|i| fp61_add(ba[hh][i], bb[hh][i])).collect();
+                let cf = cprod(&am, &bm, false);
+                let cpf = cprod(&ap, &bm, true);
+                corr.extend(enc_u64(&(0..t * hd).map(|i| fp61_sub(cf[i], ca[hh][i])).collect::<Vec<_>>()));
+                corr.extend(enc_u64(&(0..t * hd).map(|i| fp61_sub(cpf[i], cpa[hh][i])).collect::<Vec<_>>()));
+            }
+            self.net.exchange(vec![(b, corr)], &[], Traffic::Offline);
+            for _ in 0..t {
+                self.trunc_d(&vec![0u64; h * hd], fl + fd + delta_int_bits, fl, Some(d));
+            }
+            let z = vec![0u64; h * t * hd];
+            let out = self.trunc_d(&z, fp + fd + core_int_bits, fp + fd - core_frac, Some(d));
+            return (0..h).map(|hh| out[hh * t * hd..(hh + 1) * t * hd].to_vec()).collect();
+        }
+        let other = if me == a { b } else { a };
+        let lead = me == a;
+        let mut s = self.ps(d, if lead { "fs/a" } else { "fs/b" }, c);
+        let (am, ap, bm) = gen(&mut s);
+        let (cm, cpm): (Vec<Vec<u64>>, Vec<Vec<u64>>) = if lead {
+            ((0..h).map(|_| s.fps(t * hd)).collect(), (0..h).map(|_| s.fps(t * hd)).collect())
+        } else {
+            let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+            let blk = t * hd;
+            ((0..h).map(|hh| v[2 * hh * blk..(2 * hh + 1) * blk].to_vec()).collect(), (0..h).map(|hh| v[(2 * hh + 1) * blk..(2 * hh + 2) * blk].to_vec()).collect())
+        };
+        // Open E = L - A (s < t) and E' = P - A' (s <= t).
+        let mut msg = Vec::with_capacity(2 * h * tt);
+        for hh in 0..h {
+            msg.extend((0..tt).map(|i| fp61_sub(l[hh][i], am[hh][i])));
+            msg.extend((0..tt).map(|i| fp61_sub(p[hh][i], ap[hh][i])));
+        }
+        let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&msg))], &[other], Traffic::Online).pop().unwrap());
+        let e: Vec<Vec<u64>> = (0..h).map(|hh| (0..tt).map(|i| fp61_add(msg[2 * hh * tt + i], th[2 * hh * tt + i])).collect()).collect();
+        let ep: Vec<Vec<u64>> = (0..h).map(|hh| (0..tt).map(|i| fp61_add(msg[(2 * hh + 1) * tt + i], th[(2 * hh + 1) * tt + i])).collect()).collect();
+        let mut f: Vec<Vec<u64>> = (0..h).map(|_| vec![0u64; t * hd]).collect();
+        let mut delta: Vec<Vec<u64>> = (0..h).map(|_| vec![0u64; t * hd]).collect();
+        let up = 1u64 << fl;
+        for ti in 0..t {
+            let pre: Vec<u64> = (0..h * hd)
+                .map(|ij| {
+                    let (hh, j) = (ij / hd, ij % hd);
+                    let mut acc = cm[hh][ti * hd + j];
+                    for si in 0..ti {
+                        let (ev, av, fv, bv_) = (e[hh][ti * t + si], am[hh][ti * t + si], f[hh][si * hd + j], bm[hh][si * hd + j]);
+                        acc = fp61_add(acc, fp61_add(fp61_mul(ev, bv_), fp61_mul(av, fv)));
+                        if lead {
+                            acc = fp61_add(acc, fp61_mul(ev, fv));
+                        }
+                    }
+                    fp61_sub(fp61_mul(bv[hh][ti * hd + j], up), acc)
+                })
+                .collect();
+            let dt = self.trunc_d(&pre, fl + fd + delta_int_bits, fl, Some(d));
+            let mine: Vec<u64> = (0..h * hd).map(|ij| fp61_sub(dt[ij], bm[ij / hd][ti * hd + ij % hd])).collect();
+            let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&mine))], &[other], Traffic::Online).pop().unwrap());
+            for ij in 0..h * hd {
+                let (hh, j) = (ij / hd, ij % hd);
+                f[hh][ti * hd + j] = fp61_add(mine[ij], th[ij]);
+                delta[hh][ti * hd + j] = dt[ij];
+            }
+        }
+        let pre: Vec<u64> = (0..h * t * hd)
+            .map(|idx| {
+                let (hh, r) = (idx / (t * hd), idx % (t * hd));
+                let (ti, j) = (r / hd, r % hd);
+                let mut acc = cpm[hh][r];
+                for si in 0..=ti {
+                    let (ev, av, fv, bv_) = (ep[hh][ti * t + si], ap[hh][ti * t + si], f[hh][si * hd + j], bm[hh][si * hd + j]);
+                    acc = fp61_add(acc, fp61_add(fp61_mul(ev, bv_), fp61_mul(av, fv)));
+                    if lead {
+                        acc = fp61_add(acc, fp61_mul(ev, fv));
+                    }
+                }
+                acc
+            })
+            .collect();
+        let _ = &delta;
+        let out = self.trunc_d(&pre, fp + fd + core_int_bits, fp + fd - core_frac, Some(d));
+        (0..h).map(|hh| out[hh * t * hd..(hh + 1) * t * hd].to_vec()).collect()
     }
 
     /// Send my share to the client.

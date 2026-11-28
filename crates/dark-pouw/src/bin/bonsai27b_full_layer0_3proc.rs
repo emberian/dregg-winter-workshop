@@ -1,43 +1,387 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Stage-1 scaffold (reference only); replaced by the full 3-process binary.
+//! `Ternary Bonsai 2.5 27B` full layer 0 (Gated-DeltaNet + SwiGLU) on three custodian OS processes.
+//!
+//! The client (this process) tokenizes a real chat-templated prompt with the pack's BPE tokenizer, looks up
+//! the real embedding rows, splits them into additive `Fp61` shares and sends one share to each of three
+//! custodian processes (`--custodian i`, self-exec), which form a `UnixStream` mesh and evaluate
+//! `Embedding -> RMSNorm -> Gated-DeltaNet -> residual -> RMSNorm -> SwiGLU -> residual` on shares
+//! ([`layer::run_block`]). Every byte on every socket is counted. The client reconstructs the output and
+//! compares it with the `f64` reference forward of the same weights.
+//!
+//! - Mode A: every projection is evaluated by each custodian on its own share (8 `u8 x s8` byte-limb planes,
+//!   0 bytes); products and nonlinearities use dealer-assisted 3PC with one-round vector-payload `DPF` splines.
+//! - Mode B: as Mode A, but `out_proj` is outsourced to a fourth OS process (miner) as a `Q5` Matrix-LWE
+//!   `Dark-PoUW` job ([`modeb`]).
+//!
+//! Usage: `bonsai27b_full_layer0_3proc [--mode a|b|both] [--threads N] [--t N] [--trace] [--json PATH]`
+//! Model directory: `$BONSAI27B_DIR`, else `$HOME/hfhss/models/Ternary-Bonsai-2.5-27B`.
 
+#[path = "bonsai27b_full_layer0_3proc/layer.rs"]
+mod layer;
 #[path = "bonsai27b_full_layer0_3proc/model.rs"]
 mod model;
+#[path = "bonsai27b_full_layer0_3proc/modeb.rs"]
+mod modeb;
+#[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
+mod mpc;
+#[path = "bonsai27b_full_layer0_3proc/net.rs"]
+mod net;
 
+use dark_nonlin::field61::{fp61_add, fp61_sub, P61};
+use dark_pouw::bonsai_ternary_pouw::{signed_fwht_f32, Dec5Plan, IntWeight, HADAMARD_BLOCK};
 use model::*;
-use std::path::PathBuf;
+use mpc::{fp_from_i128, fp_signed, Party};
+use net::*;
+use std::collections::BTreeMap;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::time::Instant;
 
-fn main() -> Result<(), String> {
-    let dir = std::env::var("BONSAI27B_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("hfhss/models/Ternary-Bonsai-2.5-27B")
-    });
-    dark_pouw::par::set_num_threads(4);
-    let t = Instant::now();
+const CALIB: &str = "Calibration text for public activation bounds: The quick brown fox jumps over the lazy dog while a committee of engineers reviews quarterly budgets, renewable energy contracts, and the maintenance schedule for regional rail lines, then drafts a memo summarizing risks, open questions, and next steps for each department.";
+
+fn urandom32() -> [u8; 32] {
+    use std::io::Read;
+    let mut b = [0u8; 32];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("urandom");
+    b
+}
+
+fn model_dir() -> PathBuf {
+    std::env::var("BONSAI27B_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("hfhss/models/Ternary-Bonsai-2.5-27B"))
+}
+
+fn arg(args: &[String], k: &str) -> Option<String> {
+    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Custodian
+// ------------------------------------------------------------------------------------------------------
+
+fn custodian_main(args: &[String]) -> Result<(), String> {
+    let id: usize = arg(args, "--custodian").unwrap().parse().unwrap();
+    let dir = PathBuf::from(arg(args, "--dir").unwrap());
+    let mode_b = arg(args, "--mode").as_deref() == Some("b");
+    let trace = args.iter().any(|a| a == "--trace");
+    let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(3);
+    let fb: u32 = arg(args, "--fb").map(|s| s.parse().unwrap()).unwrap_or(10);
+    dark_pouw::par::set_num_threads(threads);
+    let t_off = Instant::now();
+    let mut net = Mesh::start(id, &dir, mode_b).map_err(|e| format!("mesh: {e}"))?;
+    // Pairwise seeds: the lower id samples and sends (setup traffic, not visible to the client).
+    let mut pair = [[0u8; 32]; 3];
+    for j in 0..3 {
+        if j == id {
+            continue;
+        }
+        if id < j {
+            pair[j] = urandom32();
+            net.send_to(j, pair[j].to_vec(), Traffic::Offline);
+        } else {
+            pair[j].copy_from_slice(&net.recv_from(j, Traffic::Offline));
+        }
+    }
+    let mut p = Party::new(net, pair, urandom32());
+    p.tamper_onehot = args.iter().any(|a| a == "--tamper-onehot") && id == 0;
+    let m = Layer0::load(&model_dir())?;
+    let plan = layer::Plan::new(&m);
+    // Client input: t, then this custodian's share of x0.
+    let hdr = p.net.client.recv().map_err(|e| e.to_string())?;
+    let t = u64::from_le_bytes(hdr[..8].try_into().unwrap()) as usize;
+    let x0 = dec_u64(&hdr[8..]);
+    assert_eq!(x0.len(), t * D);
+    let mut mb = if mode_b { Some(modeb::ModeBCustodian::new(&p, &m.out, fb, t)) } else { None };
+    drop(m);
+    let offline_ms = t_off.elapsed().as_secs_f64() * 1e3;
+    // Self-check of the limb GEMM against the exact i128 sum on a few entries of this share.
+    let xr = layer::rotate(&x0.iter().map(|&v| v).collect::<Vec<_>>()[..t.min(2) * D].to_vec(), t.min(2), &plan.gate.signs);
+    let probe = plan.gate.gemm(&xr, t.min(2));
+    for &(r, j) in &[(0usize, 0usize), (0, 1234), (t.min(2) - 1, 17407)] {
+        assert_eq!(probe[r * plan.gate.n + j], plan.gate.entry_ref(&xr, r, j), "limb GEMM self-check");
+    }
+    let t_on = Instant::now();
+    p.net.set_stage("start");
+    let y = {
+        let mut hook = |pp: &mut Party, gr: &[u64], tt: usize| mb.as_mut().unwrap().run(pp, gr, tt);
+        let h: layer::OutProjHook = if mode_b { Some(&mut hook) } else { None };
+        layer::run_block(&mut p, &plan, &x0, t, trace, h)
+    };
+    let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
+    p.open_to_client("y", layer::FX, &y);
+    let peer = p.net.peer_bytes();
+    let stages: Vec<String> = p
+        .net
+        .stats
+        .iter()
+        .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds))
+        .collect();
+    let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
+    let json = format!(
+        "{{\"id\":{id},\"threads\":{threads},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"one_hot_checked_gates_as_evaluator\":{},\
+\"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
+        p.spline_gates,
+        p.one_hot_gates,
+        p.ggm.backend(),
+        peer.iter().map(|(s, r)| format!("{{\"sent\":{s},\"recv\":{r}}}")).collect::<Vec<_>>().join(","),
+        p.net.client.sent,
+        p.net.client.recv,
+        stages.join(","),
+    );
+    p.net.client.send(format!("STATS{json}").as_bytes()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Client
+// ------------------------------------------------------------------------------------------------------
+
+struct ModeResult {
+    mode: String,
+    wall_ms: f64,
+    cos_y: f64,
+    max_abs_err_y: f64,
+    stage_cos: Vec<(String, f64)>,
+    custodians: Vec<String>,
+    miner: Option<String>,
+}
+
+fn decode(v: u64, frac: u32) -> f64 {
+    fp_signed(v) as f64 / (2f64).powi(frac as i32)
+}
+
+/// Reference tensor for a traced stage, in the layout the custodians open.
+fn ref_stage(r: &RefOut, name: &str) -> Option<Vec<f32>> {
+    let t = r.t;
+    Some(match name {
+        "xn1" => r.xn1.clone(),
+        "qkv" => r.qkv.clone(),
+        "conv_act" => r.conv_act.clone(),
+        "qkn" => (0..t).flat_map(|i| r.q[i * KEY_DIM..(i + 1) * KEY_DIM].iter().chain(&r.k[i * KEY_DIM..(i + 1) * KEY_DIM]).copied().collect::<Vec<_>>()).collect(),
+        "beta" => r.beta.clone(),
+        "g" => r.g.clone(),
+        "core" => r.core.clone(),
+        "gated" => r.gated.clone(),
+        "attn" => r.attn.clone(),
+        "h1" => r.h1.clone(),
+        "xn2" => r.xn2.clone(),
+        "gate" => r.gate.clone(),
+        "act" => r.act.clone(),
+        "down" => r.down.clone(),
+        "y" => r.y.clone(),
+        _ => return None,
+    })
+}
+
+fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &RefOut, fb: u32, tamper: bool) -> Result<ModeResult, String> {
+    let dir = std::env::temp_dir().join(format!("b3p-{}-{}", std::process::id(), urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let listener = UnixListener::bind(dir.join("client.sock")).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut children: Vec<Child> = Vec::new();
+    let t_wall = Instant::now();
+    if mode == "b" {
+        children.push(Command::new(&exe).args(["--miner", "--dir"]).arg(&dir).args(["--threads", &threads.to_string()]).spawn().map_err(|e| e.to_string())?);
+    }
+    for i in 0..3 {
+        let mut c = Command::new(&exe);
+        c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(["--mode", mode, "--threads", &threads.to_string(), "--fb", &fb.to_string()]);
+        if trace {
+            c.arg("--trace");
+        }
+        if tamper {
+            c.arg("--tamper-onehot");
+        }
+        children.push(c.spawn().map_err(|e| e.to_string())?);
+    }
+    let mut links: Vec<Option<Link>> = vec![None, None, None];
+    for _ in 0..3 {
+        let (s, _) = listener.accept().map_err(|e| e.to_string())?;
+        let mut l = Link::new(s).map_err(|e| e.to_string())?;
+        let id = l.recv().map_err(|e| e.to_string())?[0] as usize;
+        links[id] = Some(l);
+    }
+    let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
+    // Share x0 at 2^24.
+    let mut s0 = Stream::new(&urandom32(), "client/share0", 0);
+    let mut s1 = Stream::new(&urandom32(), "client/share1", 0);
+    let mut sh: [Vec<u64>; 3] = [Vec::with_capacity(t * D), Vec::with_capacity(t * D), Vec::with_capacity(t * D)];
+    for &v in x0.iter().take(t * D) {
+        let xv = fp_from_i128((v as f64 * (1u64 << layer::FX) as f64).round() as i128);
+        let (a, b) = (s0.fp(), s1.fp());
+        sh[0].push(a);
+        sh[1].push(b);
+        sh[2].push(fp61_sub(fp61_sub(xv, a), b));
+    }
+    for (i, l) in links.iter_mut().enumerate() {
+        let mut msg = (t as u64).to_le_bytes().to_vec();
+        msg.extend_from_slice(&enc_u64(&sh[i]));
+        l.send(&msg).map_err(|e| e.to_string())?;
+    }
+    // Receive traced openings, the output, and stats.
+    let mut stage_cos = Vec::new();
+    let mut stats = vec![String::new(); 3];
+    let (mut cos_y, mut max_err) = (0f64, 0f64);
+    loop {
+        let msgs: Result<Vec<Vec<u8>>, _> = links.iter_mut().map(|l| l.recv()).collect();
+        let Ok(msgs) = msgs else {
+            // A custodian aborted: stop the processes this client started (by their own handles), report it.
+            let mut codes = Vec::new();
+            for c in children.iter_mut() {
+                if c.try_wait().ok().flatten().is_none() {
+                    let _ = c.kill();
+                }
+                codes.push(c.wait().map(|s| s.code()).unwrap_or(None));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("CUSTODIAN_ABORT exit codes {codes:?}"));
+        };
+        if msgs[0].starts_with(b"STATS") {
+            for (i, m) in msgs.iter().enumerate() {
+                stats[i] = String::from_utf8_lossy(&m[5..]).to_string();
+            }
+            break;
+        }
+        let parse = |m: &[u8]| -> (String, u32, Vec<u64>) {
+            let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
+            let tag = String::from_utf8_lossy(&m[4..4 + tl]).to_string();
+            let frac = u32::from_le_bytes(m[4 + tl..8 + tl].try_into().unwrap());
+            (tag, frac, dec_u64(&m[8 + tl..]))
+        };
+        let parts: Vec<_> = msgs.iter().map(|m| parse(m)).collect();
+        let (tag, frac) = (parts[0].0.clone(), parts[0].1);
+        let val: Vec<f32> = (0..parts[0].2.len()).map(|i| decode(fp61_add(fp61_add(parts[0].2[i], parts[1].2[i]), parts[2].2[i]), frac) as f32).collect();
+        if let Some(rv) = ref_stage(r, &tag) {
+            let c = cosine(&val, &rv);
+            let me = val.iter().zip(&rv).fold(0f64, |m, (&a, &b)| m.max((a as f64 - b as f64).abs()));
+            println!("  [{mode}] stage {tag:>9}: cos {c:.6}  max|err| {me:.3e}");
+            if tag == "y" {
+                cos_y = c;
+                max_err = me;
+            }
+            stage_cos.push((tag, c));
+        }
+    }
+    for c in children.iter_mut() {
+        let st = c.wait().map_err(|e| e.to_string())?;
+        if !st.success() {
+            return Err(format!("child exited with {st}"));
+        }
+    }
+    let wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
+    let miner = if mode == "b" { std::fs::read_to_string(dir.join("miner_stats.json")).ok() } else { None };
+    for f in ["client.sock", "peer0.sock", "peer1.sock", "peer2.sock", "miner.sock", "miner_stats.json"] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+    let _ = std::fs::remove_dir(&dir);
+    Ok(ModeResult { mode: mode.into(), wall_ms, cos_y, max_abs_err_y: max_err, stage_cos, custodians: stats, miner })
+}
+
+fn client_main(args: &[String]) -> Result<(), String> {
+    let modes: Vec<&str> = match arg(args, "--mode").as_deref() {
+        Some("a") => vec!["a"],
+        Some("b") => vec!["b"],
+        _ => vec!["a", "b"],
+    };
+    let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(3);
+    let trace = args.iter().any(|a| a == "--trace");
+    let json_path = arg(args, "--json").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/bonsai27b_full_layer0_3proc.json"));
+    let dir = model_dir();
+    dark_pouw::par::set_num_threads(threads.max(4));
+    let tl = Instant::now();
     let m = Layer0::load(&dir)?;
-    println!("load {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
     let tok = hfhss_benches::qwen35_bridge::QwenBpeTokenizer::from_file(&dir.join("tokenizer.json"))?;
     let ids = tok.encode_with_specials(&chat_render(None, PROMPT))?;
-    println!("tokens {}", ids.len());
-    let x = embed_rows(&dir, &ids)?;
-    let t = Instant::now();
-    let r = reference_forward(&m, &x, ids.len());
-    println!("reference {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
-    r.print_stats();
-    let mut hist = [0usize; 16];
-    for c in r.core.chunks_exact(HD) {
-        let ms = c.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / HD as f64;
-        let b = ((ms.max(1e-16).log10() + 16.0).floor() as usize).min(15);
-        hist[b] += 1;
+    let t: usize = arg(args, "--t").map(|s| s.parse().unwrap()).unwrap_or(ids.len()).min(ids.len());
+    let ids = &ids[..t];
+    let x0 = embed_rows(&dir, ids)?;
+    let tr = Instant::now();
+    let r = reference_forward(&m, &x0, t);
+    let ref_ms = tr.elapsed().as_secs_f64() * 1e3;
+    println!("client: {t} tokens, model load {:.0} ms, f64 reference {ref_ms:.0} ms", tl.elapsed().as_secs_f64() * 1e3 - ref_ms);
+    // Public calibration on a different text: rsqrt site bounds and the Mode B integer scale.
+    let cids = tok.encode_with_specials(&chat_render(None, CALIB))?;
+    let rc = reference_forward(&m, &embed_rows(&dir, &cids)?, cids.len());
+    let ms_rows = |v: &[f32], w: usize| -> (f64, f64) {
+        let s: Vec<f64> = v.chunks_exact(w).map(|c| c.iter().map(|&x| (x as f64).powi(2)).sum::<f64>()).collect();
+        (s.iter().cloned().fold(f64::MAX, f64::min), s.iter().cloned().fold(0.0, f64::max))
+    };
+    let checks = [("rs_in (ss x0)", ms_rows(&rc.x0, D), 4.0 - 4.0 / 64.0), ("rs_post (ss h1)", ms_rows(&rc.h1, D), 2048.0 - 32.0), ("rs_g (ss core)", ms_rows(&rc.core, HD), 128.0 - 2.0)];
+    for (name, (lo, hi), lim) in checks {
+        println!("calibration {name}: [{lo:.3e}, {hi:.3e}] (table top {lim})");
+        if hi >= lim {
+            return Err(format!("calibration bound exceeded for {name}"));
+        }
     }
-    println!("core per-head ms log10 histogram (bin i = [1e(i-16), 1e(i-15))): {hist:?}");
-    let t0: Vec<f64> = r.core[..VAL_DIM].chunks_exact(HD).map(|c| c.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / HD as f64).collect();
-    println!("token 0 ms min {:.2e} max {:.2e}", t0.iter().cloned().fold(f64::MAX, f64::min), t0.iter().cloned().fold(0.0, f64::max));
-    let rest: Vec<f64> = r.core[VAL_DIM..].chunks_exact(HD).map(|c| c.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / HD as f64).collect();
-    println!("tokens 1.. ms min {:.2e}", rest.iter().cloned().fold(f64::MAX, f64::min));
-    let qkms: Vec<f64> = r.conv_act.chunks_exact(QKV).flat_map(|row| row[..2 * KEY_DIM].chunks_exact(HD).map(|c| c.iter().map(|&x| (x as f64).powi(2)).sum::<f64>()).collect::<Vec<_>>()).collect();
-    println!("q/k pre-norm sumsq min {:.3e} max {:.3e}", qkms.iter().cloned().fold(f64::MAX, f64::min), qkms.iter().cloned().fold(0.0, f64::max));
-    let gm: Vec<f64> = (0..ids.len()).map(|t| r.g[t * NV..(t + 1) * NV].iter().map(|&x| x as f64).fold(0.0, f64::min)).collect();
-    println!("g per token min: {:?}", gm.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>());
+    let wout = IntWeight::from_ternary("out_proj", &m.out.codes, &m.out.scales, m.out.rows, m.out.cols, modeb::LQ);
+    let plan_b = Dec5Plan::for_weight(&wout, 2 * t * D);
+    let mut gr = rc.gated.clone();
+    for row in gr.chunks_exact_mut(VAL_DIM) {
+        signed_fwht_f32(row, &m.out.signs, HADAMARD_BLOCK);
+    }
+    let l2max = gr.chunks_exact(VAL_DIM).map(|c| c.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max);
+    let fb = ((plan_b.x_l2_max / (2.0 * l2max)).log2().floor() as i64).clamp(4, 24) as u32;
+    println!("mode B: Delta = 2^{}, x_l2_max {:.1}, calibration max row L2 {l2max:.3} -> high limb 2^{fb}, low limb +{} bits, failure bound 2^{:.1}", plan_b.jr.delta_bits, plan_b.x_l2_max, modeb::LIMB_BITS, plan_b.fail_log2);
+    drop(m);
+
+    let mut results = Vec::new();
+    for mode in modes {
+        println!("== mode {mode}: spawning {} processes", if mode == "b" { 4 } else { 3 });
+        let res = run_mode(mode, threads, trace, &x0, t, &r, fb, false)?;
+        println!("== mode {mode}: wall {:.0} ms, cos(y, ref) = {:.6}, max|err| = {:.3e}", res.wall_ms, res.cos_y, res.max_abs_err_y);
+        results.push(res);
+    }
+    // Malicious dealer: custodian 0 blends one key of its first dealt spline call (unit sum kept). The evaluators
+    // must abort on the one-hot check.
+    let tamper = run_mode("a", threads, false, &x0, t.min(4), &r, fb, true); // causal: the first 4 reference rows are the 4-token reference
+    let tamper_rejected = matches!(&tamper, Err(e) if e.starts_with("CUSTODIAN_ABORT"));
+    println!("== malicious-dealer one-hot test: {}", match &tamper { Err(e) => format!("rejected ({e})"), Ok(_) => "ACCEPTED (check failed to fire)".into() });
+    let modes_json: Vec<String> = results
+        .iter()
+        .map(|res| {
+            format!(
+                "{{\"mode\":\"{}\",\"description\":\"{}\",\"wall_ms\":{:.1},\"cos_y_vs_f64_reference\":{:.7},\"max_abs_err_y\":{:.4e},\"stage_cosine\":{{{}}},\"custodians\":[{}]{}}}",
+                res.mode,
+                if res.mode == "a" { "every projection local on each share (8 u8 x s8 byte-limb planes, 0 B); products and nonlinearities in dealer-assisted 3PC with one-round vector-payload AES-DPF splines and the one-hot check" } else { "as mode a, with out_proj outsourced to a miner OS process as a Q5 Matrix-LWE Dark-PoUW job (encrypt per custodian, mine + settle, joint decryption over sockets)" },
+                res.wall_ms,
+                res.cos_y,
+                res.max_abs_err_y,
+                res.stage_cos.iter().map(|(k, c)| format!("\"{k}\":{c:.7}")).collect::<Vec<_>>().join(","),
+                res.custodians.join(","),
+                res.miner.as_ref().map(|m| format!(",\"miner\":{m}")).unwrap_or_default(),
+            )
+        })
+        .collect();
+    let mut tag_counts = BTreeMap::new();
+    for &i in ids {
+        *tag_counts.entry(i).or_insert(0usize) += 1;
+    }
+    let json = format!(
+        "{{\n\"benchmark\":\"bonsai27b_full_layer0_3proc\",\n\"model\":\"Ternary-Bonsai-2.5-27B layer 0 (Gated-DeltaNet + SwiGLU), real weights\",\n\"prompt\":{:?},\n\"tokens\":{t},\n\"distinct_tokens\":{},\n\"processes\":\"client + 3 custodian OS processes (self-exec) over UnixStream; mode b adds a miner process\",\n\"threads_per_process\":{threads},\n\"trace_openings_to_client\":{trace},\n\"reference\":\"f64 forward of the same weights (transformers Qwen3_5GatedDeltaNet semantics, recurrent gated delta rule)\",\n\"reference_ms\":{ref_ms:.1},\n\"malicious_dealer_onehot_test\":{{\"tokens\":{},\"blended_key\":\"(1-delta) e_alpha + delta e_alpha+1, unit sum preserved\",\"rejected_by_custodians\":{tamper_rejected}}},\n\"modes\":[\n{}\n]\n}}\n",
+        PROMPT,
+        tag_counts.len(),
+        t.min(4),
+        modes_json.join(",\n"),
+    );
+    std::fs::write(&json_path, json).map_err(|e| e.to_string())?;
+    println!("wrote {}", json_path.display());
     Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let res = if args.iter().any(|a| a == "--custodian") {
+        custodian_main(&args)
+    } else if args.iter().any(|a| a == "--miner") {
+        let dir = PathBuf::from(arg(&args, "--dir").unwrap());
+        let threads = arg(&args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(3);
+        modeb::miner_main(&dir, &model_dir(), threads)
+    } else {
+        client_main(&args)
+    };
+    if let Err(e) = res {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+    let _ = (P61, Path::new("."));
 }
