@@ -14,7 +14,9 @@ use core::fmt;
 use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use std::sync::OnceLock;
 
-use crate::fp::{Fp, P};
+use crate::fp::Fp;
+#[cfg(test)]
+use crate::fp::P;
 
 /// Bytes of a canonical encoding: five little-endian base limbs.
 pub const EXT_BYTES: usize = 40;
@@ -146,33 +148,140 @@ fn mul_unreduced(a: &[Fp; 5], b: &[Fp; 5]) -> [u128; 5] {
 
 /// `frobenius_matrices()[k][i]` is `X^(i p^k)` in the power basis.
 fn frobenius_matrices() -> &'static [[[Fp; 5]; 5]; 5] {
-    static TABLE: OnceLock<[[[Fp; 5]; 5]; 5]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let x = Ext5([Fp::ZERO, Fp::ONE, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
-        let pow_p = |a: Ext5| {
-            // a^p by square-and-multiply on the 61-bit exponent.
-            let (mut base, mut acc, mut e) = (a, Ext5::ONE, P);
-            while e > 0 {
-                if e & 1 == 1 {
-                    acc *= base;
-                }
-                base = base.square();
-                e >>= 1;
-            }
-            acc
-        };
-        let mut table = [[[Fp::ZERO; 5]; 5]; 5];
-        let mut xpk = x; // X^(p^k)
-        for row in table.iter_mut() {
-            let mut power = Ext5::ONE;
-            for entry in row.iter_mut() {
-                *entry = power.0;
-                power *= xpk;
-            }
-            xpk = pow_p(xpk);
-        }
-        table
-    })
+    static TABLE: [[[Fp; 5]; 5]; 5] = [
+        [
+            [Fp::new(1), Fp::new(0), Fp::new(0), Fp::new(0), Fp::new(0)],
+            [Fp::new(0), Fp::new(1), Fp::new(0), Fp::new(0), Fp::new(0)],
+            [Fp::new(0), Fp::new(0), Fp::new(1), Fp::new(0), Fp::new(0)],
+            [Fp::new(0), Fp::new(0), Fp::new(0), Fp::new(1), Fp::new(0)],
+            [Fp::new(0), Fp::new(0), Fp::new(0), Fp::new(0), Fp::new(1)],
+        ],
+        [
+            [Fp::new(1), Fp::new(0), Fp::new(0), Fp::new(0), Fp::new(0)],
+            [
+                Fp::new(358849933776054606),
+                Fp::new(1957677310554157243),
+                Fp::new(464174903907991454),
+                Fp::new(325348485005159850),
+                Fp::new(695351888132037727),
+            ],
+            [
+                Fp::new(941765957504644616),
+                Fp::new(598308291763902112),
+                Fp::new(2094133007400322981),
+                Fp::new(1138867420249752507),
+                Fp::new(1110621163823406199),
+            ],
+            [
+                Fp::new(408741144611537274),
+                Fp::new(2069441018928592694),
+                Fp::new(1343902834231795195),
+                Fp::new(275629825520288321),
+                Fp::new(632987874587684392),
+            ],
+            [
+                Fp::new(258992059793918081),
+                Fp::new(1614523466021263973),
+                Fp::new(1227378376894855882),
+                Fp::new(1579244273504634298),
+                Fp::new(248217077933655392),
+            ],
+        ],
+        [
+            [Fp::new(1), Fp::new(0), Fp::new(0), Fp::new(0), Fp::new(0)],
+            [
+                Fp::new(1514291266516021554),
+                Fp::new(831613607293503207),
+                Fp::new(1747876190208594593),
+                Fp::new(581595478051413336),
+                Fp::new(1538878832911291011),
+            ],
+            [
+                Fp::new(1168504977553023020),
+                Fp::new(210142468663879127),
+                Fp::new(598880713623285336),
+                Fp::new(1175644717231524525),
+                Fp::new(827197388762933194),
+            ],
+            [
+                Fp::new(909047071525362286),
+                Fp::new(63416810855647332),
+                Fp::new(2066878834557634030),
+                Fp::new(840423341761605146),
+                Fp::new(7605465945403127),
+            ],
+            [
+                Fp::new(1359168408001872559),
+                Fp::new(555005274538442664),
+                Fp::new(1104034233741587908),
+                Fp::new(1533294429463810185),
+                Fp::new(16910948025818279),
+            ],
+        ],
+        [
+            [Fp::new(1), Fp::new(0), Fp::new(0), Fp::new(0), Fp::new(0)],
+            [
+                Fp::new(98734093387803492),
+                Fp::new(2279476597895246581),
+                Fp::new(692488389245705285),
+                Fp::new(1819633845522349060),
+                Fp::new(2164410993969457604),
+            ],
+            [
+                Fp::new(1505729815631317004),
+                Fp::new(31419355352515834),
+                Fp::new(159452269724570791),
+                Fp::new(1703518990396161246),
+                Fp::new(405666341165065714),
+            ],
+            [
+                Fp::new(2233438297115776354),
+                Fp::new(2197304053834054576),
+                Fp::new(2091509453393762786),
+                Fp::new(2036611740201705047),
+                Fp::new(639945044661597511),
+            ],
+            [
+                Fp::new(835038153412163574),
+                Fp::new(1906737230777381486),
+                Fp::new(1552239859633621378),
+                Fp::new(189583325304884222),
+                Fp::new(100116613586901518),
+            ],
+        ],
+        [
+            [Fp::new(1), Fp::new(0), Fp::new(0), Fp::new(0), Fp::new(0)],
+            [
+                Fp::new(315953317024332317),
+                Fp::new(1794718316369728875),
+                Fp::new(1671117738046132606),
+                Fp::new(1849079412829501692),
+                Fp::new(177015506395637596),
+            ],
+            [
+                Fp::new(959656470719439298),
+                Fp::new(1447958494923914896),
+                Fp::new(1723191230660244829),
+                Fp::new(557626093530985660),
+                Fp::new(2232172327657018831),
+            ],
+            [
+                Fp::new(1024430708155748024),
+                Fp::new(245495337790129336),
+                Fp::new(1361194709929443896),
+                Fp::new(1422992313924825423),
+                Fp::new(1007290225509526939),
+            ],
+            [
+                Fp::new(2122458600200469728),
+                Fp::new(499391250071335815),
+                Fp::new(692004751138358770),
+                Fp::new(1273535193135095233),
+                Fp::new(1922583971157836779),
+            ],
+        ],
+    ];
+    &TABLE
 }
 
 impl Add for Ext5 {

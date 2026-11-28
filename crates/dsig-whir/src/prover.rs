@@ -118,15 +118,22 @@ fn residue(coeffs: &[Fp], k: usize, mono: &[Ext5]) -> Vec<Ext5> {
     })
 }
 
-/// `sum_i c_i x^i`: Horner on parallel chunks, recombined with `x^(chunk start)`.
-fn eval_base_poly(coeffs: &[Fp], x: Ext5) -> Ext5 {
+/// `sum_i c_i x^i` at every point: shared parallel chunks, recombined with `x^(chunk start)`.
+fn eval_base_polys(coeffs: &[Fp], xs: &[Ext5]) -> Vec<Ext5> {
     let chunk = 1usize << 14;
     let parts = par::map_range(coeffs.len().div_ceil(chunk), 1, |k| {
         let end = ((k + 1) * chunk).min(coeffs.len());
-        coeffs[k * chunk..end].iter().rev().fold(Ext5::ZERO, |acc, c| acc * x + *c)
+        xs.iter()
+            .map(|&x| coeffs[k * chunk..end].iter().rev().fold(Ext5::ZERO, |acc, c| acc * x + *c))
+            .collect::<Vec<_>>()
     });
-    let step = x.pow(chunk as u64);
-    parts.iter().rev().fold(Ext5::ZERO, |acc, p| acc * step + *p)
+    let steps: Vec<Ext5> = xs.iter().map(|x| x.pow(chunk as u64)).collect();
+    parts.iter().rev().fold(vec![Ext5::ZERO; xs.len()], |mut acc, part| {
+        for ((a, step), p) in acc.iter_mut().zip(&steps).zip(part) {
+            *a = *a * *step + *p;
+        }
+        acc
+    })
 }
 
 fn padded_zeta(coeffs: &[Ext5], vars: usize) -> Vec<Ext5> {
@@ -191,7 +198,7 @@ pub fn open(
     let k0 = r0.fold_vars;
 
     let omegas = t.challenge_exts(s.ood0);
-    let ood: Vec<Ext5> = omegas.iter().map(|w| eval_base_poly(&state.coeffs, *w)).collect();
+    let ood = eval_base_polys(&state.coeffs, &omegas);
     t.absorb_ext(b"whir/ood", &ood);
     let gamma = t.challenge_ext();
 
@@ -204,31 +211,34 @@ pub fn open(
 
     // Round 0 sumcheck, term by term on the k0-variate residues.
     let mono_len = r0.dim.div_ceil(1 << k0);
-    let mut tables: Vec<(Vec<Ext5>, Vec<Ext5>)> = points
-        .iter()
-        .map(|p| {
-            let mut res = residue(&state.coeffs, k0, &mono_table(&p[k0..], mono_len));
-            zeta(&mut res);
-            (res, dsig_field::poly::eq_table(&p[..k0]))
-        })
-        .collect();
+    let mut tables: Vec<(Vec<Ext5>, Vec<Ext5>)> = par::map_range(points.len(), 4, |j| {
+        let p = &points[j];
+        let mut res = residue(&state.coeffs, k0, &mono_table(&p[k0..], mono_len));
+        zeta(&mut res);
+        (res, dsig_field::poly::eq_table(&p[..k0]))
+    });
     let mut first = RoundProof { sumcheck: Vec::new(), mask_claim: None, next_root: None, next_ood: Vec::new(), opening: Opening::default() };
     let mut r_round = Vec::with_capacity(k0);
     for _ in 0..k0 {
+        let messages = par::map_range(tables.len(), 16, |j| {
+            let [a, b] = dense_message(&tables[j].0, &tables[j].1);
+            [coefs[j] * a, coefs[j] * b]
+        });
         let mut msg = [Ext5::ZERO; 2];
-        for ((tz, te), c) in tables.iter().zip(&coefs) {
-            let [a, b] = dense_message(tz, te);
-            msg[0] += *c * a;
-            msg[1] += *c * b;
+        for m in messages {
+            msg[0] += m[0];
+            msg[1] += m[1];
         }
         let (r, next) = sumcheck_step(t, sigma, msg);
         first.sumcheck.push(msg);
         sigma = next;
         r_round.push(r);
-        for (tz, te) in tables.iter_mut() {
-            *tz = fold_hyper(tz, r);
-            *te = fold_hyper(te, r);
-        }
+        par::for_each_chunk_mut(&mut tables, 16, |_, part| {
+            for (tz, te) in part {
+                *tz = fold_hyper(tz, r);
+                *te = fold_hyper(te, r);
+            }
+        });
     }
     let mono_r = mono_table(&r_round, 1 << k0);
     let rem0 = m - k0;

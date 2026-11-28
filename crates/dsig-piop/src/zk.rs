@@ -319,6 +319,22 @@ fn pad_table_evals(mut evals: Vec<Fp>, target_vars: usize) -> Vec<Fp> {
     evals
 }
 
+fn batch_inverse(values: &mut [Ext5]) {
+    let mut products = Vec::with_capacity(values.len() + 1);
+    products.push(Ext5::ONE);
+    for &v in values.iter() {
+        products.push(if v == Ext5::ZERO { products.last().copied().unwrap() } else { products.last().copied().unwrap() * v });
+    }
+    let mut inverse = products.last().copied().unwrap().inverse();
+    for i in (0..values.len()).rev() {
+        let v = values[i];
+        if v != Ext5::ZERO {
+            values[i] = inverse * products[i];
+            inverse *= v;
+        }
+    }
+}
+
 fn pad_point(mut pt: Vec<Ext5>, target_vars: usize) -> Vec<Ext5> {
     pt.resize(target_vars, Ext5::ZERO);
     pt
@@ -453,7 +469,7 @@ fn prove_masked_sumcheck(
         let tabs = &tables;
         let mut f_evals = dsig_field::par::fold_range(
             half,
-            256,
+            1,
             || {
                 (
                     vec![Ext5::ZERO; d_zk + 1],
@@ -669,8 +685,9 @@ pub fn prove_zk(
                 let mut psi = vec![Ext5::ZERO; 4 * rows];
                 for x in 0..rows {
                     let (_, den) = protocol::leaf_base(term, alpha, &bpows, |c| tc[c][x]);
-                    psi[x] = den.inverse();
+                    psi[x] = den;
                 }
+                batch_inverse(&mut psi[..rows]);
                 for slot in &mut psi[rows..] {
                     *slot = rng.ext5();
                 }
@@ -970,20 +987,30 @@ pub fn prove_zk(
     if !unreferenced_evals.is_empty() {
         t.absorb_ext(b"dsig-piop/zk/unref-evals", &unreferenced_evals);
     }
-    let mut table_whir_proofs = Vec::with_capacity(table_states.len());
+    let table_count = table_states.len();
+    let mut jobs = Vec::with_capacity(table_count + 2);
     for ((_, _, _, params, state), claims) in table_states.into_iter().zip(per_table_claims) {
-        let wp = dsig_whir::open(&params, state, &claims, t).expect("WHIR table open");
-        table_whir_proofs.push(wp);
+        jobs.push((params, Some(state), claims, None));
     }
-    let libra_whir_proof =
-        dsig_whir::open(&libra_params, libra_state, &libra_whir_claims, t).expect("WHIR Libra open");
-    let (psi_commit, psi_whir_proof) = match psi_bundle {
+    jobs.push((libra_params, Some(libra_state), libra_whir_claims, None));
+    let psi_commit = match psi_bundle {
         Some((comm, params, state, _, _)) => {
-            let wp = dsig_whir::open(&params, state, &psi_whir_claims, t).expect("WHIR psi open");
-            (Some(comm), Some(wp))
+            jobs.push((params, Some(state), psi_whir_claims, None));
+            Some(comm)
         }
-        None => (None, None),
+        None => None,
     };
+    dsig_field::par::for_each_chunk_mut(&mut jobs, 1, |off, part| {
+        for (j, (params, state, claims, out)) in part.iter_mut().enumerate() {
+            let mut branch = t.clone();
+            branch.absorb(b"dsig-piop/zk/open-v2", &((off + j) as u64).to_le_bytes());
+            *out = Some(dsig_whir::open(params, state.take().unwrap(), claims, &mut branch).expect("WHIR open"));
+        }
+    });
+    let mut opened = jobs.into_iter().map(|(_, _, _, proof)| proof.unwrap());
+    let table_whir_proofs = opened.by_ref().take(table_count).collect();
+    let libra_whir_proof = opened.next().expect("Libra opening");
+    let psi_whir_proof = opened.next();
 
     let keccak = crate::oracle::Claims::new(desc).keccak;
     Ok((
@@ -1286,17 +1313,26 @@ pub fn verify_zk(
     if !proof.unreferenced_evals.is_empty() {
         t.absorb_ext(b"dsig-piop/zk/unref-evals", &proof.unreferenced_evals);
     }
+    let mut jobs = Vec::with_capacity(table_infos.len() + 2);
     for (((_, _, params), comm), (wp, claims)) in table_infos
         .into_iter()
         .zip(&proof.table_commits)
         .zip(proof.table_whir_proofs.iter().zip(per_table_claims))
     {
-        dsig_whir::verify(&params, comm, &claims, wp, t).map_err(ZkVerifyError::Whir)?;
+        jobs.push((params, comm, claims, wp));
     }
-    dsig_whir::verify(&libra_params, &proof.libra_commit, &libra_whir_claims, &proof.libra_whir_proof, t)
-        .map_err(ZkVerifyError::Whir)?;
+    jobs.push((libra_params, &proof.libra_commit, libra_whir_claims, &proof.libra_whir_proof));
     if let (Some((params, _, _)), Some(comm), Some(wp)) = (&psi_info, &proof.psi_commit, &proof.psi_whir_proof) {
-        dsig_whir::verify(params, comm, &psi_whir_claims, wp, t).map_err(ZkVerifyError::Whir)?;
+        jobs.push((params.clone(), comm, psi_whir_claims, wp));
+    }
+    let checks = dsig_field::par::map_range(jobs.len(), 1, |j| {
+        let (params, comm, claims, wp) = &jobs[j];
+        let mut branch = t.clone();
+        branch.absorb(b"dsig-piop/zk/open-v2", &(j as u64).to_le_bytes());
+        dsig_whir::verify(params, comm, claims, wp, &mut branch).map_err(ZkVerifyError::Whir)
+    });
+    for check in checks {
+        check?;
     }
 
     Ok(crate::oracle::Claims::new(desc).keccak)

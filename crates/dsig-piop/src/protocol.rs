@@ -103,6 +103,68 @@ pub(crate) fn gate_combination(desc: &PiopDescriptor, gates: &[usize], gpows: &[
     gates.iter().zip(gpows).map(|(&g, p)| *p * desc.poly_gates()[g].expr().eval(&col)).sum()
 }
 
+fn gate_line_base(
+    desc: &PiopDescriptor,
+    zc: &Zerocheck,
+    gpows: &[Ext5],
+    slot: &[usize],
+    lo: &[Ext5],
+    step: &[Ext5],
+    degree: usize,
+    out: &mut [Ext5],
+    work: &mut [Ext5],
+) -> bool {
+    if !lo[2..].iter().chain(&step[2..]).all(|v| v.as_base().is_some()) {
+        return false;
+    }
+    let points = degree + 1;
+    let cols = lo.len() - 2;
+    let mut rows = vec![Fp::ZERO; points * cols];
+    for x in 0..points {
+        for c in 0..cols {
+            rows[x * cols + c] = if x == 0 {
+                lo[c + 2].as_base().unwrap()
+            } else {
+                rows[(x - 1) * cols + c] + step[c + 2].as_base().unwrap()
+            };
+        }
+    }
+    work[..points].fill(Ext5::ZERO);
+    for (g, cubic) in zc.cubic.iter().enumerate() {
+        if let Some(cubic) = cubic {
+            let mut input = cubic.input.eval(&|c| lo[2 + slot[c]].as_base().unwrap());
+            let input_step = cubic.input.eval_step(&|c| step[2 + slot[c]].as_base().unwrap());
+            let mut output = lo[2 + slot[cubic.output]].as_base().unwrap();
+            let output_step = step[2 + slot[cubic.output]].as_base().unwrap();
+            for x in 0..points {
+                if x != 1 {
+                    let cube = input * input * input;
+                    let value = if cubic.negated { cube - output } else { output - cube };
+                    work[x] += gpows[g].mul_base(value);
+                }
+                input += input_step;
+                output += output_step;
+            }
+        } else {
+            for x in 0..points {
+                if x != 1 {
+                    let value = desc.poly_gates()[zc.gates[g]].expr().eval(|c| rows[x * cols + slot[c]]);
+                    work[x] += gpows[g].mul_base(value);
+                }
+            }
+        }
+    }
+    let (mut eq, mut mask) = (lo[0], lo[1]);
+    for x in 0..points {
+        if x != 1 {
+            out[x] += eq * mask * work[x];
+        }
+        eq += step[0];
+        mask += step[1];
+    }
+    true
+}
+
 /// Evaluate a zerocheck at every point on one adjacent-pair line, reusing each cubic gate's
 /// affine input and slope. `work` has `(degree + 1) * (lo.len() + 1)` cells.
 pub(crate) fn gate_line(
@@ -116,6 +178,9 @@ pub(crate) fn gate_line(
     out: &mut [Ext5],
     work: &mut [Ext5],
 ) {
+    if gate_line_base(desc, zc, gpows, slot, lo, step, degree, out, work) {
+        return;
+    }
     let k = lo.len();
     let points = degree + 1;
     for x in 0..points {

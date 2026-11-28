@@ -62,8 +62,8 @@ impl XofRng {
         Ok(Self::from_seed(seed))
     }
 
-    pub fn fill(&mut self, out: &mut [u8]) {
-        for o in out.iter_mut() {
+    pub fn fill(&mut self, mut out: &mut [u8]) {
+        while !out.is_empty() {
             if self.used == self.block.len() {
                 let mut input = [0u8; 40];
                 input[..32].copy_from_slice(&self.seed);
@@ -72,8 +72,10 @@ impl XofRng {
                 self.counter += 1;
                 self.used = 0;
             }
-            *o = self.block[self.used];
-            self.used += 1;
+            let take = (self.block.len() - self.used).min(out.len());
+            out[..take].copy_from_slice(&self.block[self.used..self.used + take]);
+            self.used += take;
+            out = &mut out[take..];
         }
     }
 
