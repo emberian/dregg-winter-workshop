@@ -338,8 +338,8 @@ pub struct SafetensorsShard {
 
 fn dtype_size(dtype: &str) -> Option<usize> {
     match dtype {
-        "BF16" | "F16" => Some(2),
-        "F32" | "I32" => Some(4),
+        "BF16" | "F16" | "U16" | "I16" => Some(2),
+        "F32" | "I32" | "U32" => Some(4),
         "F64" | "I64" => Some(8),
         "U8" | "I8" | "BOOL" => Some(1),
         _ => None,
@@ -450,6 +450,36 @@ impl SafetensorsShard {
             .read_exact_at(&mut raw, self.data_start + m.begin)
             .map_err(|e| format!("read {name}: {e}"))?;
         Ok((m.shape.clone(), decode_f32(&m.dtype, &raw)?))
+    }
+
+    /// Raw little-endian bytes of a whole tensor (any dtype).
+    pub fn read_raw(&self, name: &str) -> Result<Vec<u8>, String> {
+        let m = self.meta(name)?;
+        let mut raw = vec![0u8; (m.end - m.begin) as usize];
+        self.file
+            .read_exact_at(&mut raw, self.data_start + m.begin)
+            .map_err(|e| format!("read {name}: {e}"))?;
+        Ok(raw)
+    }
+
+    /// Raw bytes of selected rows of a 2D tensor of a fixed-size dtype, concatenated in `rows` order.
+    pub fn read_rows_raw(&self, name: &str, rows: &[usize]) -> Result<Vec<u8>, String> {
+        let m = self.meta(name)?;
+        if m.shape.len() != 2 {
+            return Err(format!("{name}: expected a 2D tensor"));
+        }
+        let sz = dtype_size(&m.dtype).ok_or_else(|| format!("{name}: unknown dtype"))?;
+        let row_bytes = m.shape[1] * sz;
+        let mut out = vec![0u8; rows.len() * row_bytes];
+        for (dst, &r) in out.chunks_exact_mut(row_bytes).zip(rows) {
+            if r >= m.shape[0] {
+                return Err(format!("{name}: row {r} out of range {}", m.shape[0]));
+            }
+            self.file
+                .read_exact_at(dst, self.data_start + m.begin + (r * row_bytes) as u64)
+                .map_err(|e| format!("read {name}[{r}]: {e}"))?;
+        }
+        Ok(out)
     }
 
     /// Reads selected rows of a 2D `BF16`/`F32` tensor (row-major) into `f32`.
@@ -757,6 +787,40 @@ impl QwenBpeTokenizer {
         let mut out = Vec::new();
         for piece in pretokenize_ascii(text)? {
             self.bpe(piece.as_bytes(), &mut out);
+        }
+        Ok(out)
+    }
+
+    /// Id of an added (special) token such as `<|im_start|>`.
+    pub fn added_token_id(&self, content: &str) -> Option<u32> {
+        if !self.added_contents.iter().any(|c| c == content) {
+            return None;
+        }
+        self.id_to_token.iter().find(|(_, t)| t.as_str() == content).map(|(&id, _)| id)
+    }
+
+    /// Encodes ASCII text that may contain added tokens: added tokens map to their ids (longest match
+    /// first), every span between them is BPE-encoded with [`Self::encode`].
+    pub fn encode_with_specials(&self, text: &str) -> Result<Vec<u32>, String> {
+        let mut specials: Vec<&String> = self.added_contents.iter().filter(|c| !c.is_empty()).collect();
+        specials.sort_by_key(|c| std::cmp::Reverse(c.len()));
+        let mut out = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let hit = specials.iter().filter_map(|c| rest.find(c.as_str()).map(|pos| (pos, *c))).min_by_key(|&(pos, c)| (pos, std::cmp::Reverse(c.len())));
+            match hit {
+                Some((pos, c)) => {
+                    if pos > 0 {
+                        out.extend(self.encode(&rest[..pos])?);
+                    }
+                    out.push(self.added_token_id(c).ok_or_else(|| format!("no id for {c}"))?);
+                    rest = &rest[pos + c.len()..];
+                }
+                None => {
+                    out.extend(self.encode(rest)?);
+                    break;
+                }
+            }
         }
         Ok(out)
     }
