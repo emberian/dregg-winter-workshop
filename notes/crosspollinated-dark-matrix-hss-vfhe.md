@@ -108,7 +108,7 @@ Because $M_t = m_t w^\top$ shares the right factor $w^\top$ across all $t$, ever
 
 **Exact No-Wrap Sub-Chunk Theorem (`[EXECUTED]` at $d = 128$):**
 Enforcing $C \cdot b_\alpha + b_S + b_q + \log_2 d < 60.98 L - 1$ over an $L$-limb 61-bit CRT basis ($b_\alpha = 6$) yields:
-- **$L = 1$ (Single-Limb `p61`, `SubChunk-6`):** $C_{\max} = \mathbf{6}$ (`50.9` bits peak $|\tilde{y}_6|$ at $d=128$, **`>9` bits** spare margin below $p_{61}/2$, max readout drift `1.52` LSBs vs. `float64`), checkpointing $S_{6m}$ once every 6 steps and folding all checkpoints via `Symphony` into **1 epoch WHIR** (`8.97–9.91 ms/step` at $T=256$).
+- **$L = 1$ (Single-Limb `p61`, `SubChunk-6`):** $C_{\max} = \mathbf{6}$ (`55.47` bits worst-case $|\tilde{y}_6|$ at $d=128$, **`4.52` bits** worst-case spare margin below $p_{61}/2$, **exact `0` intra-chunk matrix-rounding drift** vs. real-decay recurrence on quantized crossings, `< 1.5` LSBs vs. unquantized `float64`), checkpointing $S_{6m}$ once every 6 steps and folding all checkpoints via `Symphony` into **1 epoch WHIR** (`9.91 ms/step` at $T=256$).
 - **$L = 2$ (`(p61, p_Sol61)` `122`-bit CRT, `SubChunk-16`):** $C_{\max} = \mathbf{16}$ (`16×` fewer matrix checkpoints).
 - **Full-Epoch WY (`WY-64` / `WY-256`):** Using `7`-limb Garner CRT (`427` bits) or `dark_gdn_continual`'s division-free Neumann WY representation $(I + L)^{-1}(V - K S_0^\top)$ where $S_t$ rescales **once per $T$-step epoch**, **zero intermediate $d \times d$ matrices** appear across all $T$ steps (`5.94 ms/step` at $T=256$).
 
