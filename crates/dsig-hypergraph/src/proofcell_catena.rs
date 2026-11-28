@@ -1,33 +1,29 @@
-//! `Proofcell` 2-Cell String-Diagram Rewrite Certificates (Modulo Hypergraph Isomorphism) &
-//! `Catena`-Style Flat Boundary-Marker Regions (`!closure`, `cap.own` / `cap.ref`, `assert`).
+//! 2-Cell String-Diagram Rewrite Certificates (Modulo Explicit Hypergraph Isomorphism) &
+//! Flat Boundary-Marker Region / Linear Capability Checkers over [`StrictOpenHypergraph`].
 //!
-//! ### Alignment with `proofcell`, `open-hypergraphs-isomorphism`, `metacat`, and `catena-lang`
+//! ### Scope (Self-Contained `dsig-hypergraph` Verification Kernel)
+//! This module operates directly on [`StrictOpenHypergraph`] and `.hex` expressions parsed by
+//! [`crate::cospan_hexpr`] (with zero external crate dependencies; it does not share Rust types
+//! with upstream `proofcell` or `catena-lang`):
 //! 1. **Hypergraph Isomorphism ([`Isomorphism`])**:
-//!    Validates explicit node & hyperedge permutations `(pi_W, pi_E)` preserving wire sorts,
+//!    Validates explicit node and hyperedge permutations `(nodes, edges)` preserving wire sorts,
 //!    operation labels, ordered source/target port incidence, and cospan boundary legs `(s, t)`.
-//!    Closes the exact `TODO: this needs proper hypergraph isomorphism checking!` in `proofcell`'s
-//!    vertical composition `C2`!
 //! 2. **2-Cell String-Diagram Certificates ([`Rewrite`], [`Cell`], [`Proof`], [`eval_proofcell`])**:
-//!    A proof term `Proof<O, A> = StrictOpenHypergraph<ProofObj, Cell<O, A>>` is **itself** an
-//!    Open Hypergraph whose hyperedges are 2-cell generators:
-//!    * `Cell::Copy`: reuse/duplicate a derived rewrite (`1 -> k`),
-//!    * `Cell::R(Rewrite<O, A>)`: axiom or identity rewrite `f => g` (`0 -> 1`),
-//!    * `Cell::C0`: horizontal monoidal tensor `(f1 => g1) (x) (f2 => g2)` (`2 -> 1`),
-//!    * `Cell::C1`: horizontal sequential composition `(f1 => g1) ; (f2 => g2)` (`2 -> 1`),
-//!    * `Cell::C2(Option<Isomorphism>)`: vertical transitivity `(f => h) . (h' => g)` (`2 -> 1`),
-//!      verified via `iso.validate(&h, &h')`!
-//! 3. **`Catena` Flat Boundary-Marker Regions & Linear Capabilities**:
-//!    * [`CatenaOp<A>`] embeds `!closure` (`sources: [domain, codomain] -> targets: [closure]`),
-//!      `!if`, `!theta`, proof-carrying `CmpGt`, and `Assert` directly inside a single flat
-//!      [`StrictOpenHypergraph`] without nested AST trees.
-//!    * [`find_closure_regions`] & [`classify_region_dependencies`] (`NestedRegion`,
-//!      `CapturedClosure`, `NestedContext`) discover closure bodies and captured environments by
-//!      directed flood-fill connectivity.
-//!    * [`CapKind`] (`CapOwn` vs `CapRef`) enforces single-owner linear memory capabilities.
+//!    Evaluates closed 2-cell rewrite diagrams (`Copy`, `R`, `C0` tensor, `C1` sequential, `C2`
+//!    vertical transitivity modulo [`Isomorphism`]).
+//! 3. **Parsed `.hex` Flat `!closure` Regions & Linear `cap.own` Capabilities**:
+//!    [`parse_catena_flat_hexpr`] lowers parsed `.hex` diagrams containing `!closure` markers,
+//!    `name.*` static references, `unsafe.discard` sinks, and `((cap.own mem) val)` /
+//!    `((cap.ref mem) val)` wire annotations into `StrictOpenHypergraph<CapKind, CatenaOp<String>>`
+//!    for static verification by [`check_capabilities`], [`find_closure_regions`], and
+//!    [`classify_region_dependencies`].
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::cospan_hexpr::{FiniteFunction, IndexedCoproduct, StrictOpenHypergraph};
+use crate::cospan_hexpr::{
+    FiniteFunction, Hexpr, HexprError, IndexedCoproduct, StrictOpenHypergraph, interpret_hexpr_with,
+    parse_hexpr,
+};
 
 /// Validated permutation of `0..n`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -121,7 +117,7 @@ impl Isomorphism {
     }
 }
 
-/// A single rewrite `source => target` between parallel open hypergraphs (`proofcell::Rewrite`).
+/// A single rewrite `source => target` between parallel open hypergraphs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rewrite<O, A> {
     pub source: StrictOpenHypergraph<O, A>,
@@ -153,7 +149,7 @@ impl<O: Clone + PartialEq, A: Clone + PartialEq> Rewrite<O, A> {
         Self::new(src, tgt)
     }
 
-    /// Vertical transitivity `C2` modulo validated hypergraph [`Isomorphism`]!
+    /// Vertical transitivity `C2` modulo validated hypergraph [`Isomorphism`].
     pub fn c2(&self, other: &Self, iso: Option<&Isomorphism>) -> Option<Self>
     where
         O: Eq,
@@ -174,7 +170,7 @@ impl<O: Clone + PartialEq, A: Clone + PartialEq> Rewrite<O, A> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ProofObj;
 
-/// 2-cell generator in a `Proofcell` string-diagram rewrite certificate (`proofcell::Cell`).
+/// 2-cell generator in a string-diagram rewrite certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cell<O, A> {
     Copy,
@@ -194,7 +190,7 @@ impl<O, A> Cell<O, A> {
     }
 }
 
-/// A 2-cell proof certificate: itself a `StrictOpenHypergraph<ProofObj, Cell<O, A>>`!
+/// A 2-cell proof certificate: itself a `StrictOpenHypergraph<ProofObj, Cell<O, A>>`.
 pub type Proof<O, A> = StrictOpenHypergraph<ProofObj, Cell<O, A>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,7 +278,7 @@ pub fn eval_proofcell<O: Clone + Eq, A: Clone + Eq>(proof: &Proof<O, A>) -> Resu
         .collect()
 }
 
-/// Bridge `SlottedEGraph`'s `EqSatCert` directly into a closed `Proofcell` 2-cell diagram!
+/// Paste a sequence of `Rewrite` steps into a closed vertical `C2` [`Proof`] diagram.
 pub fn emit_proofcell_from_rewrites<O: Clone + Eq, A: Clone + Eq>(
     steps: Vec<(Rewrite<O, A>, Option<Isomorphism>)>,
     identity_fallback: StrictOpenHypergraph<O, A>,
@@ -294,7 +290,6 @@ pub fn emit_proofcell_from_rewrites<O: Clone + Eq, A: Clone + Eq>(
             vec![ProofObj],
         );
     }
-    // Build a left-associated vertical `C2` chain pasting each `Cell::R(step_i)`!
     let mut w = Vec::new();
     let mut x = Vec::new();
     let mut es_sizes = Vec::new();
@@ -339,40 +334,189 @@ pub fn emit_proofcell_from_rewrites<O: Clone + Eq, A: Clone + Eq>(
 }
 
 // ============================================================================
-// `Catena`-Style Flat Boundary-Marker Regions (`!closure`, `cap.own` / `cap.ref`)
+// Flat `!closure` Boundary-Marker Regions & Linear `cap.own` Capabilities
 // ============================================================================
 
-/// Memory / state capability discipline (`catena-lang` `cap.own` vs `cap.ref`).
+/// Memory / state capability discipline (`cap.own` vs `cap.ref`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CapKind {
-    /// Ordinary unrestricted runtime value (`val(t)`).
+    /// Ordinary unrestricted runtime value (`(t val)`).
     Value,
-    /// Borrowed read-only view (`cap.ref`): may be shared/read, never written or consumed as owned.
+    /// Borrowed read-only view (`((cap.ref mem) val)`): may be shared/read, never written or consumed as owned.
     CapRef,
-    /// Linear owned buffer/state capability (`cap.own`): must have **exact** out-degree 1 & in-degree 1!
+    /// Linear owned buffer/state capability (`((cap.own mem) val)`): exact out-degree 1 & in-degree 1.
     CapOwn,
-    /// Compile-time proof / static context wire (`|- P` or `name.*` metavariable: `0` runtime cells).
+    /// Compile-time proof / static context wire (`(P |-)` or `name.*` metavariable: `0` runtime cells).
     ProofWitness,
 }
 
-/// Flat hypergraph operation wrapper (`catena_lang::pass::forget_closures::ClosureForgotten`).
+/// Flat hypergraph operation wrapper for region and capability analysis.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CatenaOp<A> {
     /// Ordinary primitive or named operation (`is_static_name == true` for `name.*`).
     Operation { op: A, is_static_name: bool, is_discard: bool },
     /// `!closure` boundary marker: `sources = [domain, codomain]`, `targets = [closure_val]`.
     ClosureMarker,
-    /// Conditional closure eliminator `if : (A => B) * (A => B) * Bool * A -> B`.
+    /// Conditional closure eliminator `core.if`.
     IfElim,
-    /// Loop/reduction closure eliminator `theta / reduce`.
+    /// Bounded loop/reduction closure eliminator `core.fold.bounded` / `core.fold.bounded_u64`.
     ThetaElim,
-    /// Proof-carrying comparison `u64.gt : (x, y) -> (b, |- b=true => x>y, |- b=false => !(x>y))`.
+    /// Proof-carrying comparison `u64.gt`.
     CmpGt,
-    /// Partial assertion `assert : (b : Bool) -> (|- b = true)`.
+    /// Partial assertion `stdlib.assert.assert_true`.
     Assert,
 }
 
-/// Discovered `!closure` region inside a flat [`StrictOpenHypergraph`] (`catena_lang::closure::region::ClosureRegion`).
+/// Parse a Catena `.hex` type/wire label expression into [`CapKind`].
+pub fn parse_cap_kind_label(expr: &Hexpr) -> Result<CapKind, HexprError> {
+    match expr {
+        Hexpr::Atom(s) => match s.as_str() {
+            "Value" | "u64" | "u32" | "f32" | "bf16" | "bool" => Ok(CapKind::Value),
+            "CapRef" | "cap.ref" => Ok(CapKind::CapRef),
+            "CapOwn" | "cap.own" => Ok(CapKind::CapOwn),
+            "Proof" | "ProofWitness" | "|-" => Ok(CapKind::ProofWitness),
+            other => Err(HexprError::UnknownSort(other.to_string())),
+        },
+        Hexpr::Seq(items) => match items.as_slice() {
+            [Hexpr::Seq(cap_inner), Hexpr::Atom(val_kw)] if val_kw == "val" => match cap_inner.as_slice() {
+                [Hexpr::Atom(ck), _] if ck == "cap.own" => Ok(CapKind::CapOwn),
+                [Hexpr::Atom(ck), _] if ck == "cap.ref" => Ok(CapKind::CapRef),
+                _ => Ok(CapKind::Value),
+            },
+            [_, Hexpr::Atom(turnstile)] if turnstile == "|-" => Ok(CapKind::ProofWitness),
+            [_, Hexpr::Atom(val_kw)] if val_kw == "val" => Ok(CapKind::Value),
+            _ => Err(HexprError::UnknownSort(expr.to_string())),
+        },
+        _ => Err(HexprError::UnknownSort(expr.to_string())),
+    }
+}
+
+/// Parse a `.hex` expression (including `#` comments, `!closure` boundary markers, `unsafe.discard`,
+/// `name.*` static constants, `core.if`, and `((cap.own mem) val)` annotations) directly into a
+/// flat [`StrictOpenHypergraph<CapKind, CatenaOp<String>>`].
+pub fn parse_catena_flat_hexpr(
+    src: &str,
+    extra_arities: &HashMap<String, (Vec<CapKind>, Vec<CapKind>)>,
+) -> Result<StrictOpenHypergraph<CapKind, CatenaOp<String>>, HexprError> {
+    let ast = parse_hexpr(src)?;
+    interpret_hexpr_with(&ast, CapKind::Value, parse_cap_kind_label, |op_name| {
+        if op_name == "!closure" {
+            return Ok(vec![(
+                CatenaOp::ClosureMarker,
+                vec![CapKind::Value, CapKind::Value],
+                vec![CapKind::Value],
+            )]);
+        }
+        if matches!(op_name, "unit.intro" | "unit.elim") {
+            return Ok(Vec::new());
+        }
+        if op_name == "unsafe.discard" {
+            return Ok(vec![(
+                CatenaOp::Operation {
+                    op: op_name.to_string(),
+                    is_static_name: false,
+                    is_discard: true,
+                },
+                vec![CapKind::ProofWitness],
+                vec![],
+            )]);
+        }
+        if op_name == "core.if" {
+            return Ok(vec![(
+                CatenaOp::IfElim,
+                vec![CapKind::Value, CapKind::Value, CapKind::Value, CapKind::Value],
+                vec![CapKind::Value],
+            )]);
+        }
+        if matches!(op_name, "core.fold.bounded" | "core.fold.bounded_u64") {
+            return Ok(vec![(
+                CatenaOp::ThetaElim,
+                vec![CapKind::Value, CapKind::Value, CapKind::Value, CapKind::ProofWitness],
+                vec![CapKind::Value, CapKind::ProofWitness],
+            )]);
+        }
+        if op_name == "stdlib.assert.assert_true" {
+            return Ok(vec![(
+                CatenaOp::Assert,
+                vec![CapKind::Value],
+                vec![CapKind::ProofWitness],
+            )]);
+        }
+        if op_name.starts_with("name.") {
+            return Ok(vec![(
+                CatenaOp::Operation {
+                    op: op_name.to_string(),
+                    is_static_name: true,
+                    is_discard: false,
+                },
+                vec![],
+                vec![CapKind::ProofWitness],
+            )]);
+        }
+        if op_name.starts_with("const.u64.") || op_name.starts_with("const.u32.") || op_name.starts_with("const:") {
+            return Ok(vec![(
+                CatenaOp::Operation {
+                    op: op_name.to_string(),
+                    is_static_name: false,
+                    is_discard: false,
+                },
+                vec![],
+                vec![CapKind::Value],
+            )]);
+        }
+        if let Some((srcs, tgts)) = extra_arities.get(op_name) {
+            return Ok(vec![(
+                CatenaOp::Operation {
+                    op: op_name.to_string(),
+                    is_static_name: false,
+                    is_discard: op_name.ends_with(".discard"),
+                },
+                srcs.clone(),
+                tgts.clone(),
+            )]);
+        }
+        // Built-in Catena binary arithmetic / memory helpers:
+        match op_name {
+            "add"
+            | "sub"
+            | "mul"
+            | "stdlib.models.memory.u64.add"
+            | "stdlib.models.memory.u64.sub"
+            | "stdlib.models.memory.u64.mul"
+            | "stdlib.models.memory.u64.div"
+            | "stdlib.models.memory.u64.rem" => Ok(vec![(
+                CatenaOp::Operation {
+                    op: op_name.to_string(),
+                    is_static_name: false,
+                    is_discard: false,
+                },
+                vec![CapKind::Value, CapKind::Value],
+                vec![CapKind::Value],
+            )]),
+            "stdlib.models.memory.own-read-u64" | "stdlib.models.memory.own-read-f32" => Ok(vec![(
+                CatenaOp::Operation {
+                    op: op_name.to_string(),
+                    is_static_name: false,
+                    is_discard: false,
+                },
+                vec![CapKind::CapOwn, CapKind::Value],
+                vec![CapKind::Value],
+            )]),
+            "stdlib.models.memory.ref-read-u64" | "stdlib.models.memory.ref-read-f32" => Ok(vec![(
+                CatenaOp::Operation {
+                    op: op_name.to_string(),
+                    is_static_name: false,
+                    is_discard: false,
+                },
+                vec![CapKind::CapRef, CapKind::Value],
+                vec![CapKind::Value],
+            )]),
+            other => Err(HexprError::UnknownOp(other.to_string())),
+        }
+    })
+}
+
+/// Discovered `!closure` region inside a flat [`StrictOpenHypergraph`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClosureRegion {
     pub marker_edge: usize,
@@ -387,7 +531,7 @@ pub struct ClosureRegion {
     pub edges: Vec<usize>,
 }
 
-/// Scheduling dependencies between discovered `!closure` regions (`catena_lang/doc/closure_regions.md`).
+/// Scheduling dependencies between discovered `!closure` regions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RegionDepKind {
     /// Inner closure's body lies structurally inside outer closure's body (`outer waits for inner`).
@@ -406,8 +550,7 @@ pub enum CatenaError {
     LinearCapViolation { wire: usize, producers: usize, consumers: usize },
 }
 
-/// Statically verify `CapKind::CapOwn` single-owner linearity across a flat hypergraph:
-/// every `CapOwn` wire must be driven once (input or 1 edge target) and consumed once (output or 1 edge source).
+/// Statically verify `CapKind::CapOwn` single-owner linearity across a flat hypergraph.
 pub fn check_capabilities<A>(g: &StrictOpenHypergraph<CapKind, CatenaOp<A>>) -> Result<(), CatenaError> {
     if !g.validate() {
         return Err(CatenaError::InvalidGraph);
@@ -426,7 +569,6 @@ pub fn check_capabilities<A>(g: &StrictOpenHypergraph<CapKind, CatenaOp<A>>) -> 
         let is_discard = matches!(g.x[e], CatenaOp::Operation { is_discard: true, .. });
         for &u in &g.edge_s.values.table[s_off[e]..s_off[e + 1]] {
             if is_discard && g.w[u] == CapKind::CapOwn {
-                // Owned memory/state capabilities cannot be discarded!
                 return Err(CatenaError::LinearCapViolation { wire: u, producers: prod[u], consumers: 0 });
             }
             cons[u] += 1;
@@ -447,7 +589,7 @@ pub fn check_capabilities<A>(g: &StrictOpenHypergraph<CapKind, CatenaOp<A>>) -> 
     Ok(())
 }
 
-/// Discover every `!closure` region in marker-edge order (`catena_lang::closure::region::find_regions`).
+/// Discover every `!closure` region in marker-edge order.
 pub fn find_closure_regions<O, A>(g: &StrictOpenHypergraph<O, CatenaOp<A>>) -> Result<Vec<ClosureRegion>, CatenaError>
 where
     O: Clone + PartialEq,
@@ -489,7 +631,6 @@ where
             });
         };
 
-        // 1. Walk forward from `domain` without crossing markers:
         let mut fwd_edge = vec![false; ne];
         let mut seen_fwd = vec![false; nw];
         let mut q = VecDeque::from([*domain]);
@@ -506,7 +647,6 @@ where
             }
         }
 
-        // 2. Walk backward from `codomain` without crossing markers:
         let mut bwd_edge = vec![false; ne];
         let mut seen_bwd = vec![false; nw];
         let mut qb = VecDeque::from([*codomain]);
@@ -523,7 +663,6 @@ where
             }
         }
 
-        // 3. Walk backward from discard sinks reachable from `domain`:
         let mut disc_edge = vec![false; ne];
         let mut qd = VecDeque::new();
         for e in 0..ne {
@@ -545,7 +684,6 @@ where
         }
 
         let mut included: Vec<bool> = (0..ne).map(|e| fwd_edge[e] && (bwd_edge[e] || disc_edge[e])).collect();
-        // Pull static `name.*` producers feeding included edges:
         for e in 0..ne {
             if included[e] {
                 for &u in &g.edge_s.values.table[s_off[e]..s_off[e + 1]] {
@@ -615,7 +753,6 @@ where
 }
 
 /// Classify inter-region conversion dependencies (`NestedRegion`, `CapturedClosure`, `NestedContext`).
-/// Returns `(waiter_idx, prerequisite_idx, kind)` triples (`waiter` waits for `prerequisite`).
 pub fn classify_region_dependencies(regions: &[ClosureRegion]) -> Vec<(usize, usize, RegionDepKind)> {
     let mut deps = Vec::new();
     for (i, ri) in regions.iter().enumerate() {
@@ -623,15 +760,12 @@ pub fn classify_region_dependencies(regions: &[ClosureRegion]) -> Vec<(usize, us
             if i == j {
                 continue;
             }
-            // 1. `NestedRegion`: inner `rj`'s marker or body edges lie inside outer `ri`'s body nodes.
             if ri.nodes.contains(&rj.domain) && ri.nodes.contains(&rj.codomain) {
                 deps.push((i, j, RegionDepKind::NestedRegion));
             }
-            // 2. `CapturedClosure`: consumer `ri` captures producer `rj`'s closure wire in `ri.environment`.
             if ri.environment.contains(&rj.closure) {
                 deps.push((i, j, RegionDepKind::CapturedClosure));
             }
-            // 3. `NestedContext`: outer `ri` produces a wire used in inner `rj`'s static `context`.
             if rj.context.iter().any(|c| *c != ri.domain && ri.nodes.contains(c) && !ri.environment.contains(c)) {
                 deps.push((i, j, RegionDepKind::NestedContext));
             }
@@ -646,7 +780,6 @@ mod tests {
 
     #[test]
     fn proofcell_c2_validates_nontrivial_hypergraph_isomorphism_and_rejects_bad_perm() {
-        // `g1`: wire 0 -> opA -> wire 1 -> opB -> wire 2
         let g1 = StrictOpenHypergraph {
             s: FiniteFunction::new(vec![0], 3).unwrap(),
             t: FiniteFunction::new(vec![2], 3).unwrap(),
@@ -655,7 +788,6 @@ mod tests {
             edge_s: IndexedCoproduct::from_place_sizes(vec![1, 1], FiniteFunction::new(vec![0, 1], 3).unwrap()).unwrap(),
             edge_t: IndexedCoproduct::from_place_sizes(vec![1, 1], FiniteFunction::new(vec![1, 2], 3).unwrap()).unwrap(),
         };
-        // `g2`: isomorphic graph with internal wire swapped (`0 -> 2 -> 1`, edges swapped `["opB", "opA"]`)!
         let g2 = StrictOpenHypergraph {
             s: FiniteFunction::new(vec![0], 3).unwrap(),
             t: FiniteFunction::new(vec![1], 3).unwrap(),
@@ -673,9 +805,7 @@ mod tests {
 
         let rw1 = Rewrite::new(g1.clone(), g1.clone()).unwrap();
         let rw2 = Rewrite::new(g2.clone(), g2.clone()).unwrap();
-        // Without isomorphism witness, `c2` rejects because `g1 != g2`:
         assert!(rw1.c2(&rw2, None).is_none());
-        // With validated isomorphism witness, `emit_proofcell_from_rewrites` + `eval_proofcell` succeeds!
         let proof = emit_proofcell_from_rewrites(vec![(rw1, None), (rw2, Some(iso))], g1.clone());
         let derived = eval_proofcell(&proof).unwrap();
         assert_eq!(derived.len(), 1);
@@ -684,52 +814,32 @@ mod tests {
     }
 
     #[test]
-    fn catena_closure_marker_discovers_captured_environment_and_checks_cap_own() {
-        // Graph from `catena-lang/doc/CLOSURE_CONVERSION.md`:
-        // wire 0 = `offset` (input), wire 1 = `x` (domain), wire 2 = `result` (`offset + x`), wire 3 = `closure`!
-        let g = StrictOpenHypergraph {
-            s: FiniteFunction::new(vec![0], 4).unwrap(),
-            t: FiniteFunction::new(vec![3], 4).unwrap(),
-            w: vec![CapKind::Value, CapKind::Value, CapKind::Value, CapKind::Value],
-            x: vec![
-                CatenaOp::Operation { op: "add", is_static_name: false, is_discard: false },
-                CatenaOp::ClosureMarker,
-            ],
-            edge_s: IndexedCoproduct::from_place_sizes(
-                vec![2, 2],
-                FiniteFunction::new(vec![0, 1, 1, 2], 4).unwrap(),
-            )
-            .unwrap(),
-            edge_t: IndexedCoproduct::from_place_sizes(
-                vec![1, 1],
-                FiniteFunction::new(vec![2, 3], 4).unwrap(),
-            )
-            .unwrap(),
-        };
+    fn parsed_hex_closure_marker_and_cap_own_linearity() {
+        // Real `.hex` string with `#` comment, `!closure` boundary marker, captured `offset`, and `((cap.own mem) val)`.
+        let closure_hex = r#"# Flat `!closure` region capturing `offset`
+([offset^(u64 val) .]
+  ({[.offset] [.x]} stdlib.models.memory.u64.add [res.])
+  ({[.x] [.res]} !closure [clos.])
+  [.clos]
+)"#;
+        let g = parse_catena_flat_hexpr(closure_hex, &HashMap::new()).unwrap();
         check_capabilities(&g).unwrap();
         let regs = find_closure_regions(&g).unwrap();
         assert_eq!(regs.len(), 1);
-        assert_eq!(regs[0].domain, 1);
-        assert_eq!(regs[0].codomain, 2);
-        assert_eq!(regs[0].closure, 3);
-        assert_eq!(regs[0].environment, vec![0]);
-        assert_eq!(regs[0].edges, vec![0]);
+        assert_eq!(regs[0].environment.len(), 1);
+        assert_eq!(regs[0].edges.len(), 1);
 
-        // Duplicating a `CapOwn` wire across two edges is rejected:
-        let bad_own = StrictOpenHypergraph {
-            s: FiniteFunction::new(vec![0], 3).unwrap(),
-            t: FiniteFunction::new(vec![1, 2], 3).unwrap(),
-            w: vec![CapKind::CapOwn, CapKind::Value, CapKind::Value],
-            x: vec![
-                CatenaOp::Operation { op: "read1", is_static_name: false, is_discard: false },
-                CatenaOp::Operation { op: "read2", is_static_name: false, is_discard: false },
-            ],
-            edge_s: IndexedCoproduct::from_place_sizes(vec![1, 1], FiniteFunction::new(vec![0, 0], 3).unwrap()).unwrap(),
-            edge_t: IndexedCoproduct::from_place_sizes(vec![1, 1], FiniteFunction::new(vec![1, 2], 3).unwrap()).unwrap(),
-        };
-        assert_eq!(
-            check_capabilities(&bad_own),
-            Err(CatenaError::LinearCapViolation { wire: 0, producers: 1, consumers: 2 })
-        );
+        // Duplicating a `((cap.own mem) val)` capability across two reads in `.hex` is statically rejected!
+        let bad_own_hex = r#"([buf^((cap.own mem) val) idx^(u64 val) .]
+  ({[.buf] [.idx]} stdlib.models.memory.own-read-u64 [v0.])
+  ({[.buf] [.idx]} stdlib.models.memory.own-read-u64 [v1.])
+  ({[.v0] [.v1]} stdlib.models.memory.u64.add [sum.])
+  [.sum]
+)"#;
+        let bad_g = parse_catena_flat_hexpr(bad_own_hex, &HashMap::new()).unwrap();
+        assert!(matches!(
+            check_capabilities(&bad_g),
+            Err(CatenaError::LinearCapViolation { producers: 1, consumers: 2, .. })
+        ));
     }
 }

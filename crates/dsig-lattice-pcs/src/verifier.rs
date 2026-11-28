@@ -13,7 +13,7 @@ use crate::labrador::verify_labrador;
 use crate::params::{AkitaParams, ColumnKind, GENERAL_LIMBS, LIMB_BITS};
 use crate::prover::AkitaProof;
 use crate::ring64::RING_DIM;
-use crate::sumcheck::{FOLD_LANES, Subring4Chal, verify_batched_sumcheck};
+use crate::sumcheck::{FOLD_LANES, Subring4Chal, verify_batched_sumcheck_ext};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AkitaVerifyError {
@@ -52,10 +52,12 @@ fn verify_open_impl(
     let shape = params.shape;
     let gw = proof.kind.limb_count();
     let (d0, d1) = (shape.d0, shape.d1);
+    let expected_trit_len = if proof.kind == ColumnKind::Ternary { shape.num_vars } else { 0 };
     if point.len() != shape.num_vars
         || proof.limb_eval_claims.len() != gw
         || proof.limb_sq_norms.len() != gw
         || proof.sumcheck_msgs.len() != shape.num_vars
+        || proof.trit_round_eval4.len() != expected_trit_len
         || proof.sumcheck_final_limbs.len() != gw
         || proof.tier0_e4.len() != d0
         || proof.tier1_e4.iter().any(|v| v.len() != d1)
@@ -97,10 +99,11 @@ fn verify_open_impl(
     let jl_fp = jl_to_fp(&proof.jl_proj);
     tr.absorb_fp(b"akita/jl_proj", &jl_fp);
 
-    // 3. Verify batched degree-3 sumcheck in `O(sqrt(N))` (`<= 2.5 ms` at `N = 2^24`!).
+    // 3. Verify batched sumcheck in `O(sqrt(N))` (`<= 2.5 ms` at `N = 2^24`!).
     let alpha_eval = tr.challenge_ext();
     let alpha_jl = tr.challenge_ext();
     let alpha_bool = if proof.kind == ColumnKind::Bit { tr.challenge_ext() } else { Ext5::ZERO };
+    let alpha_trit = if proof.kind == ColumnKind::Ternary { tr.challenge_ext() } else { Ext5::ZERO };
     let gamma_limb = tr.challenge_ext();
     let gamma_sq = tr.challenge_ext();
     let beta_jl: [Ext5; JL_ROWS] = core::array::from_fn(|_| tr.challenge_ext());
@@ -117,7 +120,8 @@ fn verify_open_impl(
     let jl_dot: Ext5 = beta_jl.iter().zip(&jl_fp).map(|(&b, &p)| b.mul_base(p)).sum();
     initial_claim += alpha_jl * jl_dot;
 
-    let (final_sc_claim, z_star) = verify_batched_sumcheck(tr, initial_claim, &proof.sumcheck_msgs);
+    let (final_sc_claim, z_star) =
+        verify_batched_sumcheck_ext(tr, initial_claim, &proof.sumcheck_msgs, &proof.trit_round_eval4);
     let eq_eval_z = eq_eval(point, &z_star);
     let eq_tau_z = eq_eval(&tau, &z_star);
     let jl_eval_z = jl_mat.eval_combined_succinct(&beta_jl, &z_star);
@@ -135,6 +139,10 @@ fn verify_open_impl(
     if alpha_bool != Ext5::ZERO {
         let w0 = proof.sumcheck_final_limbs[0];
         expected_final += alpha_bool * eq_tau_z * w0 * (Ext5::ONE - w0);
+    }
+    if alpha_trit != Ext5::ZERO {
+        let w0 = proof.sumcheck_final_limbs[0];
+        expected_final += alpha_trit * eq_tau_z * w0 * (w0 - Ext5::ONE) * (w0 + Ext5::ONE);
     }
     if expected_final != final_sc_claim {
         return Err(AkitaVerifyError::SumcheckFinalMismatch);

@@ -24,9 +24,12 @@ pub fn verify_ring_switch_piop(
     proof: &RingSwitchProof,
     t: &mut Transcript,
 ) -> Result<(WhirClaims, WhirClaims), RingSwitchError> {
+    params.validate()?;
     if claim.r_p.len() != params.log_n
         || claim.r_bin.len() != params.log_n
         || proof.aux_blinded_evals.len() != params.aux_cols - 1
+        || comm.0.tree_nonce.is_some() != params.b_whir.zk()
+        || proof.aux_commit.tree_nonce.is_some() != params.aux_whir.zk()
     {
         return Err(RingSwitchError::Shape);
     }
@@ -54,7 +57,7 @@ pub fn verify_ring_switch_piop(
 
     let (rounds_a, rounds_b) = (params.log_n + 1, LOG_BIN_SLOTS + params.l2 + 1);
     let slot_vars = (rounds_a + rounds_b).next_power_of_two().trailing_zeros() as usize;
-    let mut aux_claims = Vec::with_capacity(5 * (rounds_a + rounds_b) + params.aux_cols);
+    let mut aux_claims = Vec::with_capacity(rounds_a + rounds_b + params.aux_cols);
 
     let (pt_a, reduced_a) = replay_sumcheck(
         rounds_a,

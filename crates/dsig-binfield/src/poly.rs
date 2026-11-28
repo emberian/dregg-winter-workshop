@@ -1,47 +1,18 @@
-//! Binary-characteristic multilinear helpers over [`GF2_64`] and [`BinExt`].
+//! Binary-characteristic multilinear helpers over [`GF2_64`], [`BinExt`], and packed bit-tables.
 //!
-//! In characteristic 2, `1 - x = 1 + x`, `eq(a, b) = prod_i (1 + a_i + b_i)`, and the hypercube
-//! Möbius and zeta transforms are identical (`m * 2^(m-1)` bitwise XORs, zero multiplications).
+//! Generic multilinear operations ([`eq_table`], [`eq_eval`], [`fold`], [`mle_eval`],
+//! [`interpolate_at`]) are re-exported directly from [`dsig_field::poly`]; this module retains
+//! only the packed-bit byte-LUT evaluator, base-to-extension `GF2_64 -> BinExt` folding, and the
+//! multiplication-free binary Möbius/zeta transform.
+
+pub use dsig_field::poly::{
+    eq_at_index, eq_eval, eq_table, fold, horner, interpolate_at, interpolate_coeffs, mle_eval,
+};
 
 use dsig_field::par;
 
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;
-
-/// `eq(point, x)` for all `x in {0, 1}^k`, little-endian.
-pub fn eq_table(point: &[BinExt]) -> Vec<BinExt> {
-    let mut table = vec![BinExt::ONE];
-    for (i, &r) in point.iter().enumerate() {
-        let mut next = vec![BinExt::ZERO; 2 << i];
-        for (j, &t) in table.iter().enumerate() {
-            let hi = t * r;
-            next[j] = t ^ hi;
-            next[j | (1 << i)] = hi;
-        }
-        table = next;
-    }
-    table
-}
-
-/// `eq(a, b) = prod_i (1 ^ a_i ^ b_i)`? Wait: `(1 + a)(1 + b) + a b = 1 + a + b` ONLY when
-/// `b in {0, 1}`! For general `a, b in E`, `(1 + a)(1 + b) + a b = 1 + a + b + 2ab = 1 + a + b`
-/// ALSO IN CHARACTERISTIC 2 (`2ab = 0`)!!
-#[inline(always)]
-pub fn eq_eval(a: &[BinExt], b: &[BinExt]) -> BinExt {
-    assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b)
-        .map(|(&x, &y)| BinExt::ONE ^ x ^ y)
-        .product()
-}
-
-/// Fold variable 0 of an extension table at `r`: `v'[j] = v[2j] ^ r * (v[2j] ^ v[2j+1])`.
-pub fn fold(v: &[BinExt], r: BinExt) -> Vec<BinExt> {
-    par::map_range(v.len() / 2, 1 << 13, |j| {
-        let (lo, hi) = (v[2 * j], v[2 * j + 1]);
-        lo ^ (r * (lo ^ hi))
-    })
-}
 
 /// Fold variable 0 of a `GF2_64` table into `BinExt` at `r`.
 pub fn fold_gf64(v: &[GF2_64], r: BinExt) -> Vec<BinExt> {
@@ -49,16 +20,6 @@ pub fn fold_gf64(v: &[GF2_64], r: BinExt) -> Vec<BinExt> {
         let (lo, hi) = (v[2 * j], v[2 * j + 1]);
         BinExt::from_gf64(lo) ^ r.mul_gf64(lo ^ hi)
     })
-}
-
-/// Multilinear extension of `v` at `point`.
-pub fn mle_eval(v: &[BinExt], point: &[BinExt]) -> BinExt {
-    assert_eq!(v.len(), 1 << point.len());
-    let mut cur = v.to_vec();
-    for &r in point {
-        cur = fold(&cur, r);
-    }
-    cur[0]
 }
 
 /// Multilinear extension of a `GF2_64` table at `point`.
@@ -88,7 +49,6 @@ pub fn mle_eval_bits(words: &[u64], point: &[BinExt]) -> BinExt {
     }
     assert_eq!(words.len(), 1 << (n - 6));
     let eq_lo = eq_table(&point[..6]);
-    // Four 256-entry byte lookup tables for bits 0..32 and four for bits 32..64.
     let mut lut = [[BinExt::ZERO; 256]; 8];
     for b in 0..8 {
         for m in 1usize..256 {
@@ -154,6 +114,7 @@ pub fn mobius_gf64(values: &mut [GF2_64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_field::Field;
     use dsig_field::rng::SplitMix64;
 
     #[test]
@@ -169,6 +130,13 @@ mod tests {
             .filter(|&i| (words[i / 64] >> (i % 64)) & 1 == 1)
             .fold(BinExt::ZERO, |acc, i| acc ^ full_eq[i]);
         assert_eq!(mle_eval_bits(&words, &p1), direct);
+
+        // Generic Lagrange interpolation over characteristic-2 `BinExt` domain nodes.
+        let coeffs: Vec<BinExt> = (0..6).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+        let evals: Vec<BinExt> = (0..6).map(|i| horner(&coeffs, BinExt::domain_node(i))).collect();
+        let r = BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
+        assert_eq!(interpolate_at(&evals, r), horner(&coeffs, r));
+        assert_eq!(interpolate_coeffs(&evals), coeffs);
 
         // Self-inverse property of binary Möbius transform.
         let orig: Vec<GF2_64> = (0..256).map(|_| GF2_64(rng.next_u64())).collect();

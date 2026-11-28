@@ -133,6 +133,10 @@ pub fn prove_with_aux_columns(
     rng: &mut XofRng,
     t: &mut Transcript,
 ) -> Result<RingSwitchProof, RingSwitchError> {
+    params.validate()?;
+    if claim.r_p.len() != params.log_n || claim.r_bin.len() != params.log_n {
+        return Err(RingSwitchError::Shape);
+    }
     bind_statement(params, comm, claim, t);
     let (n, n2, stride) = (1usize << params.log_n, 1usize << params.l2, 1usize << LOG_BIN_SLOTS);
     let rows0 = stride * n2;

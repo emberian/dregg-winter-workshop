@@ -6,6 +6,7 @@
 //! then absorbed back, so every later challenge depends on every earlier one.
 
 use crate::ext5::Ext5;
+use crate::field::{Field, FromXof};
 use crate::fp::{Fp, P};
 use crate::keccak::{DOMAIN_TRANSCRIPT, Digest, Sponge};
 
@@ -17,10 +18,15 @@ pub struct Transcript {
 }
 
 impl Transcript {
-    /// A transcript bound to a protocol label.
+    /// A transcript bound to a protocol label under the default domain `"dsig-v2/transcript"`.
     pub fn new(protocol: &[u8]) -> Self {
+        Self::with_domain(b"dsig-v2/transcript", protocol)
+    }
+
+    /// A transcript bound to an explicit domain separator and protocol label.
+    pub fn with_domain(domain: &[u8], protocol: &[u8]) -> Self {
         let mut t = Self { sponge: Sponge::new(12), buffer: [0; 136], used: 136 };
-        t.absorb(b"dsig-v2/transcript", protocol);
+        t.absorb(domain, protocol);
         t
     }
 
@@ -32,14 +38,20 @@ impl Transcript {
         self.used = self.buffer.len();
     }
 
-    pub fn absorb_fp(&mut self, label: &[u8], values: &[Fp]) {
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_bytes()).collect();
+    pub fn absorb_field<F: Field>(&mut self, label: &[u8], values: &[F]) {
+        let mut bytes = Vec::with_capacity(8 * values.len());
+        for v in values {
+            v.append_bytes(&mut bytes);
+        }
         self.absorb(label, &bytes);
     }
 
+    pub fn absorb_fp(&mut self, label: &[u8], values: &[Fp]) {
+        self.absorb_field(label, values);
+    }
+
     pub fn absorb_ext(&mut self, label: &[u8], values: &[Ext5]) {
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_bytes()).collect();
-        self.absorb(label, &bytes);
+        self.absorb_field(label, values);
     }
 
     pub fn absorb_digest(&mut self, label: &[u8], digest: &Digest) {
@@ -55,13 +67,25 @@ impl Transcript {
         self.used = 0;
     }
 
-    fn next_u64(&mut self) -> u64 {
+    /// Squeeze the next 64 bits from the duplex stream.
+    pub fn next_u64(&mut self) -> u64 {
         if self.used + 8 > self.buffer.len() {
             self.refill();
         }
         let v = u64::from_le_bytes(self.buffer[self.used..self.used + 8].try_into().unwrap());
         self.used += 8;
         v
+    }
+
+    /// Squeeze a generic challenge implementing [`FromXof`].
+    #[inline]
+    pub fn challenge<C: FromXof>(&mut self) -> C {
+        C::from_transcript(self)
+    }
+
+    /// Squeeze `n` generic challenges implementing [`FromXof`].
+    pub fn challenges<C: FromXof>(&mut self, n: usize) -> Vec<C> {
+        (0..n).map(|_| self.challenge()).collect()
     }
 
     /// A uniform base-field element (rejection sampling on 61-bit words).
@@ -80,12 +104,15 @@ impl Transcript {
     }
 
     pub fn challenge_exts(&mut self, n: usize) -> Vec<Ext5> {
-        (0..n).map(|_| self.challenge_ext()).collect()
+        self.challenges(n)
     }
 
     /// A uniform index in `[0, 2^bits)`.
     pub fn challenge_index(&mut self, bits: usize) -> usize {
         assert!(bits < 64);
+        if bits == 0 {
+            return 0;
+        }
         (self.next_u64() & ((1u64 << bits) - 1)) as usize
     }
 }
@@ -103,8 +130,8 @@ mod tests {
         assert_ne!(a.challenge_ext(), b.challenge_ext());
         let mut c = Transcript::new(b"t");
         c.absorb(b"x", b"12");
-        let first = c.challenge_ext();
-        assert_ne!(first, c.challenge_ext());
+        let first: Ext5 = c.challenge();
+        assert_ne!(first, c.challenge());
         let mut d = Transcript::new(b"t");
         d.absorb(b"x", b"12");
         assert_eq!(first, d.challenge_ext());

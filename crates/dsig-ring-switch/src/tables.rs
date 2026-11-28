@@ -183,7 +183,16 @@ pub fn bind_statement(
     claim: &RingSwitchClaim,
     t: &mut Transcript,
 ) {
-    let geom = [params.log_n as u64, params.l1 as u64, params.l2 as u64];
+    let geom = [
+        params.log_n as u64,
+        params.l1 as u64,
+        params.l2 as u64,
+        params.k1 as u64,
+        params.top_radix1 as u64,
+        params.k2 as u64,
+        params.top_radix2 as u64,
+        params.aux_cols as u64,
+    ];
     let gbytes: Vec<u8> = geom.iter().flat_map(|x| x.to_le_bytes()).collect();
     t.absorb(b"dsig-rs/geom", &gbytes);
     t.absorb(b"dsig-rs/b-whir", &params.b_whir.descriptor());

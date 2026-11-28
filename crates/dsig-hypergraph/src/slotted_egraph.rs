@@ -1,4 +1,4 @@
-//! Post-`egglog` Slotted E-Graphs, Cranelift-style Acyclic E-Graphs (`AeGraph`), Multi-Backend
+//! Slotted E-Graphs, Cranelift-style Acyclic E-Graphs (`AeGraph`), Multi-Backend
 //! Cost Extraction, and RFC 8949 §4.2 Deterministic CBOR (`dCBOR`) Equality-Saturation Certificates.
 //!
 //! ### Architecture
@@ -78,7 +78,7 @@ pub enum SlottedEnode {
 
 /// Selected `~>PIOP` backend for a static lookup / relation node under [`CostModel`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LookupBackendChoice {
+pub enum TableBackendChoice {
     /// `Shout(d, B)` virtual one-hot indicators (`d * B < word_crossover_bits`).
     Shout { d: u8, log_b: u8 },
     /// `Shape B` multiplicity-carrying `LogUp` (`d * B >= word_crossover_bits`).
@@ -116,7 +116,7 @@ impl Default for CostModel {
 
 impl CostModel {
     /// Choose the minimum-cost `~>PIOP` lookup backend and return `(backend, cost_per_query)`.
-    pub fn select_lookup_backend(&self, table_len: u32, active_m: u32, num_queries: u32) -> (LookupBackendChoice, u64) {
+    pub fn select_lookup_backend(&self, table_len: u32, active_m: u32, num_queries: u32) -> (TableBackendChoice, u64) {
         let k = (table_len.max(2) as usize).next_power_of_two();
         let log_k = k.trailing_zeros().max(1) as u8;
         let d = self.default_shout_d.min(log_k).max(1);
@@ -132,14 +132,14 @@ impl CostModel {
             None
         };
         let (mut best_choice, mut best_cost) = if shout_bits_per_query < shape_b_bits_per_query {
-            (LookupBackendChoice::Shout { d, log_b }, shout_bits_per_query)
+            (TableBackendChoice::Shout { d, log_b }, shout_bits_per_query)
         } else {
-            (LookupBackendChoice::ShapeBLogUp, shape_b_bits_per_query)
+            (TableBackendChoice::ShapeBLogUp, shape_b_bits_per_query)
         };
         if let Some(p_cost) = prony_total
             && p_cost < best_cost
         {
-            best_choice = LookupBackendChoice::PronySyndrome { active_m };
+            best_choice = TableBackendChoice::PronySyndrome { active_m };
             best_cost = p_cost;
         }
         (best_choice, best_cost)
@@ -214,7 +214,7 @@ pub struct CertStep {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtractedNode {
     pub op: SlottedEnode,
-    pub backend: Option<LookupBackendChoice>,
+    pub backend: Option<TableBackendChoice>,
 }
 
 /// Compact translation-validation certificate emitted by [`SlottedEGraph::extract_certified`]
@@ -822,7 +822,7 @@ impl SlottedEGraph {
     pub fn extract_certified(&self, num_inputs: u32, outputs: &[AppliedId], model: &CostModel, num_queries: u32) -> EqSatCert {
         let n_classes = self.classes.len();
         let mut best_cost: Vec<u64> = vec![u64::MAX / 4; n_classes];
-        let mut best_node: Vec<Option<(SlottedEnode, Option<LookupBackendChoice>)>> = vec![None; n_classes];
+        let mut best_node: Vec<Option<(SlottedEnode, Option<TableBackendChoice>)>> = vec![None; n_classes];
 
         for _ in 0..n_classes + 1 {
             let mut updated = false;
@@ -884,7 +884,7 @@ impl SlottedEGraph {
         fn emit_rec(
             g: &SlottedEGraph,
             app: &AppliedId,
-            best_node: &[Option<(SlottedEnode, Option<LookupBackendChoice>)>],
+            best_node: &[Option<(SlottedEnode, Option<TableBackendChoice>)>],
             visited: &mut HashMap<AppliedId, usize>,
             out: &mut Vec<ExtractedNode>,
         ) {
@@ -960,9 +960,9 @@ impl SlottedEGraph {
             .iter()
             .map(|en| match en.backend {
                 None => 0,
-                Some(LookupBackendChoice::Shout { d, log_b }) => (d as u64) * (1u64 << log_b) * (num_queries.max(1) as u64),
-                Some(LookupBackendChoice::ShapeBLogUp) => 2 * (num_queries.max(1) as u64),
-                Some(LookupBackendChoice::PronySyndrome { active_m }) => 2 * (active_m as u64),
+                Some(TableBackendChoice::Shout { d, log_b }) => (d as u64) * (1u64 << log_b) * (num_queries.max(1) as u64),
+                Some(TableBackendChoice::ShapeBLogUp) => 2 * (num_queries.max(1) as u64),
+                Some(TableBackendChoice::PronySyndrome { active_m }) => 2 * (active_m as u64),
             })
             .sum();
 
@@ -1347,23 +1347,23 @@ fn read_enode(bytes: &[u8], pos: &mut usize) -> Option<SlottedEnode> {
     }
 }
 
-fn put_backend(out: &mut Vec<u8>, b: Option<LookupBackendChoice>) {
+fn put_backend(out: &mut Vec<u8>, b: Option<TableBackendChoice>) {
     match b {
         None => {
             put_cbor_head(out, 4, 1);
             put_uint(out, 0);
         }
-        Some(LookupBackendChoice::Shout { d, log_b }) => {
+        Some(TableBackendChoice::Shout { d, log_b }) => {
             put_cbor_head(out, 4, 3);
             put_uint(out, 1);
             put_uint(out, d as u64);
             put_uint(out, log_b as u64);
         }
-        Some(LookupBackendChoice::ShapeBLogUp) => {
+        Some(TableBackendChoice::ShapeBLogUp) => {
             put_cbor_head(out, 4, 1);
             put_uint(out, 2);
         }
-        Some(LookupBackendChoice::PronySyndrome { active_m }) => {
+        Some(TableBackendChoice::PronySyndrome { active_m }) => {
             put_cbor_head(out, 4, 2);
             put_uint(out, 3);
             put_uint(out, active_m as u64);
@@ -1371,7 +1371,7 @@ fn put_backend(out: &mut Vec<u8>, b: Option<LookupBackendChoice>) {
     }
 }
 
-fn read_backend(bytes: &[u8], pos: &mut usize) -> Option<Option<LookupBackendChoice>> {
+fn read_backend(bytes: &[u8], pos: &mut usize) -> Option<Option<TableBackendChoice>> {
     let (m, len) = read_cbor_head(bytes, pos)?;
     if m != 4 || !(1..=3).contains(&len) {
         return None;
@@ -1379,12 +1379,12 @@ fn read_backend(bytes: &[u8], pos: &mut usize) -> Option<Option<LookupBackendCho
     let tag = read_uint(bytes, pos)?;
     match (tag, len) {
         (0, 1) => Some(None),
-        (1, 3) => Some(Some(LookupBackendChoice::Shout {
+        (1, 3) => Some(Some(TableBackendChoice::Shout {
             d: read_uint(bytes, pos)? as u8,
             log_b: read_uint(bytes, pos)? as u8,
         })),
-        (2, 1) => Some(Some(LookupBackendChoice::ShapeBLogUp)),
-        (3, 2) => Some(Some(LookupBackendChoice::PronySyndrome {
+        (2, 1) => Some(Some(TableBackendChoice::ShapeBLogUp)),
+        (3, 2) => Some(Some(TableBackendChoice::PronySyndrome {
             active_m: read_uint(bytes, pos)? as u32,
         })),
         _ => None,
@@ -1569,18 +1569,18 @@ mod tests {
         let model = CostModel::default();
         // K = 256 (`d = 4, B = 4` => `d * B = 16 < 128`), dense active support `m = 200` => Shout!
         let (c1, cost1) = model.select_lookup_backend(256, 200, 64);
-        assert_eq!(c1, LookupBackendChoice::Shout { d: 4, log_b: 2 });
+        assert_eq!(c1, TableBackendChoice::Shout { d: 4, log_b: 2 });
         assert_eq!(cost1, 16);
 
         // K = 65536 (`d = 4, B = 16` => `d * B = 64 < 128`) vs `d = 2` (`2 * 256 = 512 >= 128 => ShapeB`):
         let model_d2 = CostModel { default_shout_d: 2, ..CostModel::default() };
         let (c2, cost2) = model_d2.select_lookup_backend(65536, 10000, 64);
-        assert_eq!(c2, LookupBackendChoice::ShapeBLogUp);
+        assert_eq!(c2, TableBackendChoice::ShapeBLogUp);
         assert_eq!(cost2, 128);
 
         // Ultra-sparse witness `active_m = 2` over `K = 65536` with `N = 256` queries => PronySyndrome!
         let (c3, _) = model_d2.select_lookup_backend(65536, 2, 256);
-        assert_eq!(c3, LookupBackendChoice::PronySyndrome { active_m: 2 });
+        assert_eq!(c3, TableBackendChoice::PronySyndrome { active_m: 2 });
     }
 
     #[test]
