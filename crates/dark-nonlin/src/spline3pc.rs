@@ -23,7 +23,7 @@
 //! Fiat–Shamir challenge use `TurboSHAKE256` ([`crate::turboshake`]).
 
 use crate::dpf::{dpf_eval_full_into, dpf_gen, DpfKey};
-use crate::field61::{fp61_add, fp61_mul, fp61_neg, fp61_sub, AuthShare3, B61Ext5, P61};
+use crate::field61::{fp61_add, fp61_dot_rot, fp61_mul, fp61_neg, fp61_reduce_u64, fp61_sub, AuthShare3, B61Ext5, P61};
 use crate::prg::DrawRange;
 use crate::tables::{SplineTable4096, BUCKET_BITS, FRAC_BITS, K_BUCKETS};
 
@@ -35,6 +35,8 @@ pub enum SplineError {
     DealerBroadcastMismatch { gate: usize },
     SpdzMacCheckFailed { residual: B61Ext5, opened_sum: B61Ext5 },
     ResidualCommitmentMismatch { party: usize },
+    /// The vector-payload one-hot check ([`crate::vec_spline3pc`]) opened a non-zero batched residual.
+    OneHotCheckFailed { gates: usize, residual: u64 },
 }
 
 /// Structural view observed by Dealer `c` during gate execution: contains ONLY blinded `pub_a, pub_b`
@@ -52,6 +54,8 @@ pub struct FaultInjection {
     pub corrupt_dpf_leaf_delta: Option<(usize, u64)>,
     pub corrupt_eval_a_u_delta: Option<(usize, u32)>,
     pub corrupt_eval_a_hide_clear: bool,
+    /// Malicious dealer: `+delta` / `-delta` on two adjacent leaf slots of payload component 0 (unit sum kept).
+    pub blend_adjacent_leaf_delta: Option<(usize, u64)>,
 }
 
 pub(crate) type GateChunkResult = Result<Vec<([u64; 3], DealerTranscriptView, [AuthShare3; 3], usize)>, SplineError>;
@@ -143,7 +147,7 @@ pub fn eval_spline_layer_3pc(
             let (mut k_a, k_b): (DpfKey, DpfKey) = dpf_gen(BUCKET_BITS, alpha_idx, 1, P61, seed0, seed1);
             let kb = 20 + 16 * k_a.s_cw.len() + 64;
             if let Some((fg, delta)) = faults.corrupt_dpf_leaf_delta {
-                if fg == gate { k_a.leaf_cw[0] = fp61_add(k_a.leaf_cw[0], delta % P61); }
+                if fg == gate { k_a.leaf_cw[0] = fp61_add(k_a.leaf_cw[0], fp61_reduce_u64(delta)); }
             }
 
             let (u_c, u_a_honest, u_b_honest) = (xs[c].wrapping_add(r_c), xs[a].wrapping_add(r_a), xs[b].wrapping_add(r_b));
@@ -175,14 +179,9 @@ pub fn eval_spline_layer_3pc(
             if unit_sum != 1 { return Err(SplineError::MalformedDpfUnitSum { gate, got_sum: unit_sum }); }
 
             let (hat_top, hat_low) = ((hat_x >> FRAC_BITS) as usize, (hat_x & ((1u32 << FRAC_BITS) - 1)) as u64);
-            let (mut a0_a, mut a1_a, mut a0_b, mut a1_b) = (0u64, 0u64, 0u64, 0u64);
-            for i in 0..K_BUCKETS {
-                let idx = (i + hat_top) & (K_BUCKETS - 1);
-                a0_a = fp61_add(a0_a, fp61_mul(vec_a[i], table.a0[idx]));
-                a1_a = fp61_add(a1_a, fp61_mul(vec_a[i], table.a1[idx]));
-                a0_b = fp61_add(a0_b, fp61_mul(vec_b[i], table.a0[idx]));
-                a1_b = fp61_add(a1_b, fp61_mul(vec_b[i], table.a1[idx]));
-            }
+            let hat_top = hat_top & (K_BUCKETS - 1);
+            let (a0_a, a1_a) = (fp61_dot_rot(&vec_a, &table.a0, hat_top), fp61_dot_rot(&vec_a, &table.a1, hat_top));
+            let (a0_b, a1_b) = (fp61_dot_rot(&vec_b, &table.a0, hat_top), fp61_dot_rot(&vec_b, &table.a1, hat_top));
             // 4. `r_low` share and 2PC Beaver triple
             let rlow_sh0 = rng.fp61::<1>(b"dark-nonlin/spline/rlow-share", g64)[0];
             let bv = rng.fp61::<5>(b"dark-nonlin/spline/beaver-2pc", g64);
@@ -238,7 +237,7 @@ pub fn eval_quad_spline_layer_3pc(
             let r_full = r_a.wrapping_add(r_b).wrapping_add(r_c) & QUAD_RING_MASK;
             let alpha_idx = (K_QUAD_BUCKETS - ((r_full >> QUAD_FRAC_BITS) as usize)) & (K_QUAD_BUCKETS - 1);
             let r_low = (r_full & frac_mask) as u64;
-            let r_low_sq = (r_low * r_low) % P61;
+            let r_low_sq = fp61_reduce_u64(r_low * r_low);
 
             let dpf_bytes = rng.bytes::<32>(b"dark-nonlin/qspline/dpf-seeds", g64);
             let seed0: [u8; 16] = dpf_bytes[0..16].try_into().unwrap();
@@ -246,7 +245,7 @@ pub fn eval_quad_spline_layer_3pc(
             let (mut k_a, k_b): (DpfKey, DpfKey) = dpf_gen(QUAD_BUCKET_BITS, alpha_idx, 1, P61, seed0, seed1);
             let kb = 20 + 16 * k_a.s_cw.len() + 64;
             if let Some((fg, delta)) = faults.corrupt_dpf_leaf_delta {
-                if fg == gate { k_a.leaf_cw[0] = fp61_add(k_a.leaf_cw[0], delta % P61); }
+                if fg == gate { k_a.leaf_cw[0] = fp61_add(k_a.leaf_cw[0], fp61_reduce_u64(delta)); }
             }
 
             let u_c = (xs[c] + r_c) & QUAD_RING_MASK;
@@ -285,16 +284,10 @@ pub fn eval_quad_spline_layer_3pc(
             if unit_sum != 1 { return Err(SplineError::MalformedDpfUnitSum { gate, got_sum: unit_sum }); }
 
             let (hat_top, hat_low) = ((hat_x >> QUAD_FRAC_BITS) as usize, (hat_x & frac_mask) as u64);
-            let (mut c0_a, mut c1_a, mut c2_a, mut c0_b, mut c1_b, mut c2_b) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-            for i in 0..K_QUAD_BUCKETS {
-                let idx = (i + hat_top) & (K_QUAD_BUCKETS - 1);
-                c0_a = fp61_add(c0_a, fp61_mul(vec_a[i], table.c0[idx]));
-                c1_a = fp61_add(c1_a, fp61_mul(vec_a[i], table.c1[idx]));
-                c2_a = fp61_add(c2_a, fp61_mul(vec_a[i], table.c2[idx]));
-                c0_b = fp61_add(c0_b, fp61_mul(vec_b[i], table.c0[idx]));
-                c1_b = fp61_add(c1_b, fp61_mul(vec_b[i], table.c1[idx]));
-                c2_b = fp61_add(c2_b, fp61_mul(vec_b[i], table.c2[idx]));
-            }
+            let hat_top = hat_top & (K_QUAD_BUCKETS - 1);
+            let dot = |v: &[u64], t: &[u64]| fp61_dot_rot(v, t, hat_top);
+            let (c0_a, c1_a, c2_a) = (dot(&vec_a, &table.c0), dot(&vec_a, &table.c1), dot(&vec_a, &table.c2));
+            let (c0_b, c1_b, c2_b) = (dot(&vec_b, &table.c0), dot(&vec_b, &table.c1), dot(&vec_b, &table.c2));
             let r_sh = rng.fp61::<2>(b"dark-nonlin/qspline/rlow-shares", g64);
             let bv = rng.fp61::<10>(b"dark-nonlin/qspline/beaver-quad", g64);
             let y = eval_quad_term(c, a, b, c0_a, c0_b, c1_a, c1_b, c2_a, c2_b, hat_low, r_low, r_low_sq, &r_sh, &bv);
@@ -324,7 +317,7 @@ fn eval_quad_term(
 ) -> [u64; 3] {
     let (r1_a, r1_b) = (r_sh[0], fp61_sub(r_low, r_sh[0]));
     let (r2_a, r2_b) = (r_sh[1], fp61_sub(r_low_sq, r_sh[1]));
-    let hl_sq = (hat_low * hat_low) % P61;
+    let hl_sq = fp61_reduce_u64(hat_low * hat_low);
     let two_hl = fp61_add(hat_low, hat_low);
 
     // `(c0 + c1*hat_low + c2*hat_low^2) - (c1 + 2*c2*hat_low)*r_low + c2*(r_low^2)`

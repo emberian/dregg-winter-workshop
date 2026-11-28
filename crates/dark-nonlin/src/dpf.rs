@@ -2,6 +2,7 @@
 //! with Early Termination (`2^3 = 8` group elements per leaf block) & 4-way SIMD `EvalFull`.
 //! Key size: `16 + 16*(n - 3) + 4 + 64` bytes = `228 B` (n=12) .. `292 B < 300 B` (n=16).
 
+use crate::field61::{fp61_add, fp61_reduce128, fp61_reduce_u64, fp61_sub, P61};
 use crate::turboshake::{prg_ggm_children, prg_ggm_children_x4, prg_leaf_words8, prg_leaf_words8_x4};
 
 pub const DPF_LEAF_BITS: usize = 3;
@@ -20,26 +21,105 @@ pub struct DpfKey {
     pub leaf_cw: [u64; DPF_LEAF_SLOTS],
 }
 
-#[inline]
-fn ring_add(a: u64, b: u64, m: u64) -> u64 {
-    if m == 0 { a.wrapping_add(b) } else { ((a as u128 + b as u128) % m as u128) as u64 }
+/// Output group of a key, resolved once per key instead of once per lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ring {
+    /// `Z_{2^64}` (`modulus == 0`).
+    Wrap64,
+    /// `Z_{2^k}`, `mask = 2^k - 1`.
+    Pow2(u64),
+    /// `F_{p61}`: shift-subtract reduction.
+    P61,
+    /// Any other modulus (generic `u128` remainder; no in-tree caller uses one).
+    Other(u64),
+}
+
+impl Ring {
+    #[inline(always)]
+    fn of(m: u64) -> Self {
+        if m == 0 {
+            Ring::Wrap64
+        } else if m == P61 {
+            Ring::P61
+        } else if m.is_power_of_two() {
+            Ring::Pow2(m - 1)
+        } else {
+            Ring::Other(m)
+        }
+    }
+
+    /// Uniform-to-`2^-64` image of a 128-bit PRG word.
+    #[inline(always)]
+    fn convert(self, raw: u128) -> u64 {
+        match self {
+            Ring::Wrap64 => raw as u64,
+            Ring::Pow2(mask) => raw as u64 & mask,
+            Ring::P61 => fp61_reduce128(raw),
+            Ring::Other(m) => (raw % m as u128) as u64,
+        }
+    }
+
+    #[inline(always)]
+    fn reduce(self, a: u64) -> u64 {
+        match self {
+            Ring::Wrap64 => a,
+            Ring::Pow2(mask) => a & mask,
+            Ring::P61 => fp61_reduce_u64(a),
+            Ring::Other(m) => a % m,
+        }
+    }
+
+    /// `a + b` for reduced `a, b`.
+    #[inline(always)]
+    fn add(self, a: u64, b: u64) -> u64 {
+        match self {
+            Ring::Wrap64 => a.wrapping_add(b),
+            Ring::Pow2(mask) => a.wrapping_add(b) & mask,
+            Ring::P61 => fp61_add(a, b),
+            Ring::Other(m) => ((a as u128 + b as u128) % m as u128) as u64,
+        }
+    }
+
+    /// `a - b` for reduced `a, b`.
+    #[inline(always)]
+    fn sub(self, a: u64, b: u64) -> u64 {
+        match self {
+            Ring::Wrap64 => a.wrapping_sub(b),
+            Ring::Pow2(mask) => a.wrapping_sub(b) & mask,
+            Ring::P61 => fp61_sub(a, b),
+            Ring::Other(m) => ((a as u128 + m as u128 - b as u128) % m as u128) as u64,
+        }
+    }
+
+    #[inline(always)]
+    fn neg(self, a: u64) -> u64 {
+        self.sub(0, a)
+    }
 }
 
 #[inline]
-fn ring_sub(a: u64, b: u64, m: u64) -> u64 {
-    if m == 0 { a.wrapping_sub(b) } else { ((a as u128 + m as u128 - (b % m) as u128) % m as u128) as u64 }
-}
-
-#[inline]
-#[allow(unknown_lints, clippy::manual_is_multiple_of)]
-fn ring_neg(a: u64, m: u64) -> u64 {
-    if m == 0 { a.wrapping_neg() } else if a % m == 0 { 0 } else { m - (a % m) }
-}
-
-#[inline]
-fn convert_leaf(seed: &[u8; 16], m: u64) -> [u64; DPF_LEAF_SLOTS] {
+fn convert_leaf(seed: &[u8; 16], ring: Ring) -> [u64; DPF_LEAF_SLOTS] {
     let raw = prg_leaf_words8(seed, DOM_DPF_LEAF);
-    std::array::from_fn(|i| if m == 0 { raw[i] as u64 } else { (raw[i] % m as u128) as u64 })
+    std::array::from_fn(|i| ring.convert(raw[i]))
+}
+
+/// Reusable `EvalFull` frontier buffers: hoist one per worker and pass it to every gate.
+#[derive(Default, Debug)]
+pub struct DpfScratch {
+    a: Vec<([u8; 16], bool)>,
+    b: Vec<([u8; 16], bool)>,
+    a4: Vec<[([u8; 16], bool); 4]>,
+    b4: Vec<[([u8; 16], bool); 4]>,
+}
+
+impl DpfScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+thread_local! {
+    static TLS_SCRATCH: std::cell::RefCell<DpfScratch> = std::cell::RefCell::new(DpfScratch::new());
 }
 
 #[inline]
@@ -92,12 +172,13 @@ pub fn dpf_gen(domain_bits: usize, alpha: usize, beta: u64, modulus: u64, seed0:
         if t1 { k1s = xor16(&k1s, &cw_s); k1t ^= cw_tk; }
         s0 = k0s; s1 = k1s; t0 = k0t; t1 = k1t;
     }
-    let (c0, c1) = (convert_leaf(&s0, modulus), convert_leaf(&s1, modulus));
+    let ring = Ring::of(modulus);
+    let (c0, c1) = (convert_leaf(&s0, ring), convert_leaf(&s1, ring));
     let low = alpha & (DPF_LEAF_SLOTS - 1);
-    let beta_mod = if modulus == 0 { beta } else { beta % modulus };
+    let beta_mod = ring.reduce(beta);
     let leaf_cw = std::array::from_fn(|j| {
-        let diff = ring_add(ring_sub(if j == low { beta_mod } else { 0 }, c0[j], modulus), c1[j], modulus);
-        if t1 { ring_neg(diff, modulus) } else { diff }
+        let diff = ring.add(ring.sub(if j == low { beta_mod } else { 0 }, c0[j]), c1[j]);
+        if t1 { ring.neg(diff) } else { diff }
     });
     (
         DpfKey { domain_bits, party: 0, modulus, root_seed: seed0, s_cw: s_cw.clone(), t_cw_packed, leaf_cw },
@@ -118,18 +199,29 @@ pub fn dpf_eval(key: &DpfKey, x: usize) -> u64 {
         }
         s = ns; t = nt;
     }
+    let ring = Ring::of(key.modulus);
     let j = x & (DPF_LEAF_SLOTS - 1);
-    let mut v = convert_leaf(&s, key.modulus)[j];
-    if t { v = ring_add(v, key.leaf_cw[j], key.modulus); }
-    if key.party == 1 { ring_neg(v, key.modulus) } else { v }
+    let mut v = convert_leaf(&s, ring)[j];
+    if t { v = ring.add(v, key.leaf_cw[j]); }
+    if key.party == 1 { ring.neg(v) } else { v }
 }
 
-/// 4-way SIMD `EvalFull` (`dpf_eval_full_into` avoids intermediate heap allocations).
+/// 4-way SIMD `EvalFull` into `out`, reusing this thread's [`DpfScratch`] (no allocation after the first
+/// call on a thread at a given depth).
 pub fn dpf_eval_full_into(key: &DpfKey, out: &mut [u64]) {
+    TLS_SCRATCH.with(|sc| dpf_eval_full_into_scratch(key, out, &mut sc.borrow_mut()));
+}
+
+/// 4-way SIMD `EvalFull` into `out` with caller-owned frontier buffers.
+pub fn dpf_eval_full_into_scratch(key: &DpfKey, out: &mut [u64], scratch: &mut DpfScratch) {
     let depth = key.domain_bits - DPF_LEAF_BITS;
-    assert_eq!(out.len(), (1usize << depth) * DPF_LEAF_SLOTS);
-    let mut buf_a = vec![([0u8; 16], false); 1usize << depth];
-    let mut buf_b = vec![([0u8; 16], false); 1usize << depth];
+    let leaves = 1usize << depth;
+    assert_eq!(out.len(), leaves * DPF_LEAF_SLOTS);
+    let DpfScratch { a: buf_a, b: buf_b, .. } = scratch;
+    buf_a.clear();
+    buf_a.resize(leaves, ([0u8; 16], false));
+    buf_b.clear();
+    buf_b.resize(leaves, ([0u8; 16], false));
     buf_a[0] = (key.root_seed, key.party == 1);
     for lvl in 0..depth {
         let len = 1usize << lvl;
@@ -155,35 +247,29 @@ pub fn dpf_eval_full_into(key: &DpfKey, out: &mut [u64]) {
                 buf_b[2 * i + 1] = (sr, tr);
             }
         }
-        std::mem::swap(&mut buf_a, &mut buf_b);
+        std::mem::swap(buf_a, buf_b);
     }
-    let leaves = 1usize << depth;
-    let m = key.modulus;
+    let ring = Ring::of(key.modulus);
     let is_p1 = key.party == 1;
-    for base in (0..leaves).step_by(4) {
-        if base + 4 <= leaves {
-            let seeds = [buf_a[base].0, buf_a[base + 1].0, buf_a[base + 2].0, buf_a[base + 3].0];
-            let raws = prg_leaf_words8_x4(&seeds, DOM_DPF_LEAF);
-            for k in 0..4 {
-                let t = buf_a[base + k].1;
-                let dst = &mut out[(base + k) * DPF_LEAF_SLOTS..(base + k + 1) * DPF_LEAF_SLOTS];
-                for j in 0..DPF_LEAF_SLOTS {
-                    let mut v = if m == 0 { raws[k][j] as u64 } else { (raws[k][j] % m as u128) as u64 };
-                    if t { v = ring_add(v, key.leaf_cw[j], m); }
-                    dst[j] = if is_p1 { ring_neg(v, m) } else { v };
-                }
-            }
-        } else {
-            for idx in base..leaves {
-                let blk = convert_leaf(&buf_a[idx].0, m);
-                let t = buf_a[idx].1;
-                for j in 0..DPF_LEAF_SLOTS {
-                    let mut v = blk[j];
-                    if t { v = ring_add(v, key.leaf_cw[j], m); }
-                    out[idx * DPF_LEAF_SLOTS + j] = if is_p1 { ring_neg(v, m) } else { v };
-                }
-            }
+    let finish = |raw: &[u128; 8], t: bool, dst: &mut [u64]| {
+        for j in 0..DPF_LEAF_SLOTS {
+            let mut v = ring.convert(raw[j]);
+            if t { v = ring.add(v, key.leaf_cw[j]); }
+            dst[j] = if is_p1 { ring.neg(v) } else { v };
         }
+    };
+    let mut base = 0;
+    while base + 4 <= leaves {
+        let seeds = [buf_a[base].0, buf_a[base + 1].0, buf_a[base + 2].0, buf_a[base + 3].0];
+        let raws = prg_leaf_words8_x4(&seeds, DOM_DPF_LEAF);
+        for k in 0..4 {
+            finish(&raws[k], buf_a[base + k].1, &mut out[(base + k) * DPF_LEAF_SLOTS..(base + k + 1) * DPF_LEAF_SLOTS]);
+        }
+        base += 4;
+    }
+    for idx in base..leaves {
+        let raw = prg_leaf_words8(&buf_a[idx].0, DOM_DPF_LEAF);
+        finish(&raw, buf_a[idx].1, &mut out[idx * DPF_LEAF_SLOTS..(idx + 1) * DPF_LEAF_SLOTS]);
     }
 }
 
@@ -198,21 +284,30 @@ pub fn dpf_eval_full(key: &DpfKey) -> Vec<u64> {
 /// from the root down (a single key's [`dpf_eval_full_into`] can only use it once a level has 4 nodes).
 /// Output `outs[k]` equals `dpf_eval_full(keys[k])`.
 pub fn dpf_eval_full_batch4(keys: [&DpfKey; 4], outs: [&mut [u64]; 4]) {
+    TLS_SCRATCH.with(|sc| dpf_eval_full_batch4_scratch(keys, outs, &mut sc.borrow_mut()));
+}
+
+/// [`dpf_eval_full_batch4`] with caller-owned frontier buffers (pre-sized, filled in place, no `push`).
+pub fn dpf_eval_full_batch4_scratch(keys: [&DpfKey; 4], outs: [&mut [u64]; 4], scratch: &mut DpfScratch) {
     let domain_bits = keys[0].domain_bits;
     let m = keys[0].modulus;
     assert!(keys.iter().all(|k| k.domain_bits == domain_bits && k.modulus == m));
     let depth = domain_bits - DPF_LEAF_BITS;
     let leaves = 1usize << depth;
     assert!(outs.iter().all(|o| o.len() == leaves * DPF_LEAF_SLOTS));
-    let mut cur: Vec<[([u8; 16], bool); 4]> = vec![std::array::from_fn(|k| (keys[k].root_seed, keys[k].party == 1))];
-    let mut next: Vec<[([u8; 16], bool); 4]> = Vec::with_capacity(leaves);
+    let DpfScratch { a4: cur, b4: next, .. } = scratch;
+    cur.clear();
+    cur.resize(leaves, [([0u8; 16], false); 4]);
+    next.clear();
+    next.resize(leaves, [([0u8; 16], false); 4]);
+    cur[0] = std::array::from_fn(|k| (keys[k].root_seed, keys[k].party == 1));
     for lvl in 0..depth {
-        next.clear();
         let cw: [(bool, bool, &[u8; 16]); 4] = std::array::from_fn(|k| {
             let key = keys[k];
             (((key.t_cw_packed >> (2 * lvl)) & 1) != 0, ((key.t_cw_packed >> (2 * lvl + 1)) & 1) != 0, &key.s_cw[lvl])
         });
-        for node in &cur {
+        for i in 0..(1usize << lvl) {
+            let node = cur[i];
             let ch = prg_ggm_children_x4(&std::array::from_fn(|k| node[k].0), DOM_DPF_TREE);
             let mut left = [([0u8; 16], false); 4];
             let mut right = [([0u8; 16], false); 4];
@@ -228,22 +323,23 @@ pub fn dpf_eval_full_batch4(keys: [&DpfKey; 4], outs: [&mut [u64]; 4]) {
                 left[k] = (sl, tl);
                 right[k] = (sr, tr);
             }
-            next.push(left);
-            next.push(right);
+            next[2 * i] = left;
+            next[2 * i + 1] = right;
         }
-        std::mem::swap(&mut cur, &mut next);
+        std::mem::swap(cur, next);
     }
-    for (idx, node) in cur.iter().enumerate() {
+    let ring = Ring::of(m);
+    for (idx, node) in cur.iter().enumerate().take(leaves) {
         let raws = prg_leaf_words8_x4(&std::array::from_fn(|k| node[k].0), DOM_DPF_LEAF);
         for k in 0..4 {
             let (key, t) = (keys[k], node[k].1);
             let dst = &mut outs[k][idx * DPF_LEAF_SLOTS..(idx + 1) * DPF_LEAF_SLOTS];
             for j in 0..DPF_LEAF_SLOTS {
-                let mut v = if m == 0 { raws[k][j] as u64 } else { (raws[k][j] % m as u128) as u64 };
+                let mut v = ring.convert(raws[k][j]);
                 if t {
-                    v = ring_add(v, key.leaf_cw[j], m);
+                    v = ring.add(v, key.leaf_cw[j]);
                 }
-                dst[j] = if key.party == 1 { ring_neg(v, m) } else { v };
+                dst[j] = if key.party == 1 { ring.neg(v) } else { v };
             }
         }
     }

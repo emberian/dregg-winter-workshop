@@ -17,7 +17,7 @@
 //!   to bucket 0, and inputs outside the ring window wrap mod `2^18`. Callers pick `width` from a public bound.
 
 use crate::dpf::{dpf_eval_full_batch4, dpf_eval_full_into, dpf_gen, DpfKey};
-use crate::field61::{fp61_add, fp61_from_i64, fp61_mul, fp61_sub, P61};
+use crate::field61::{fp61_add, fp61_dot_rot, fp61_from_i64, fp61_mul, fp61_reduce_u64, fp61_sub, P61};
 use crate::prg::DrawRange;
 use crate::spline3pc::{
     beaver_mul_2pc, run_gates, wire_zero_check, DealerTranscriptView, FaultInjection, SpdzLayerContext, SplineError,
@@ -169,7 +169,7 @@ fn prep_gate(ctx: &SpdzLayerContext, rng: &DrawRange, auth: &DrawRange, gate: us
     let (mut k_a, k_b) = dpf_gen(BUCKET_BITS64, alpha_idx, 1, P61, dpf_bytes[0..16].try_into().unwrap(), dpf_bytes[16..32].try_into().unwrap());
     if let Some((fg, delta)) = faults.corrupt_dpf_leaf_delta {
         if fg == gate {
-            k_a.leaf_cw[0] = fp61_add(k_a.leaf_cw[0], delta % P61);
+            k_a.leaf_cw[0] = fp61_add(k_a.leaf_cw[0], fp61_reduce_u64(delta));
         }
     }
 
@@ -214,14 +214,9 @@ fn finish_gate(table: &SplineTable64Cubic, rng: &DrawRange, p: Prep, vec_a: &[u6
     }
     let hat_top = (p.hat_x >> FRAC_BITS64) as usize;
     let hl = (p.hat_x & ((1u32 << FRAC_BITS64) - 1)) as u64;
-    let (mut ca, mut cb) = ([0u64; 4], [0u64; 4]);
-    for i in 0..K64 {
-        let idx = (i + hat_top) & (K64 - 1);
-        for j in 0..4 {
-            ca[j] = fp61_add(ca[j], fp61_mul(vec_a[i], table.c[j][idx]));
-            cb[j] = fp61_add(cb[j], fp61_mul(vec_b[i], table.c[j][idx]));
-        }
-    }
+    let hat_top = hat_top & (K64 - 1);
+    let ca: [u64; 4] = std::array::from_fn(|j| fp61_dot_rot(vec_a, &table.c[j], hat_top));
+    let cb: [u64; 4] = std::array::from_fn(|j| fp61_dot_rot(vec_b, &table.c[j], hat_top));
     // Dealer's 2-of-2 shares of `r_low^j`, then local shares of `dx^j = (hl - r_low)^j`.
     let rs = rng.fp61::<3>(b"dark-nonlin/cspline64/rpow-shares", g64);
     let r = p.r_low;
@@ -229,7 +224,7 @@ fn finish_gate(table: &SplineTable64Cubic, rng: &DrawRange, p: Prep, vec_a: &[u6
     let (r1a, r2a, r3a) = (rs[0], rs[1], rs[2]);
     let (r1b, r2b, r3b) = (fp61_sub(r1, r1a), fp61_sub(r2, r2a), fp61_sub(r3, r3a));
     let (hl2, hl3) = (hl * hl, hl * hl * hl);
-    let m = |x: u64, y: u64| fp61_mul(x % P61, y);
+    let m = |x: u64, y: u64| fp61_mul(fp61_reduce_u64(x), y);
     let d1a = fp61_sub(hl, r1a);
     let d1b = fp61_sub(0, r1b);
     let d2a = fp61_add(fp61_sub(hl2, m(2 * hl, r1a)), r2a);

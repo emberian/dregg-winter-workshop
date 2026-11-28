@@ -15,7 +15,7 @@
 //!    the commitments are opened and checked, and the check passes iff `sum_i chi_i y_i = 0` and
 //!    `sum_p sigma_p = 0`.
 
-use crate::field61::{AuthShare3, B61Ext5, P61};
+use crate::field61::{AuthShare3, B61Ext5};
 use crate::prg::{DealerPrg, DrawRange};
 use crate::spline3pc::SplineError;
 use crate::turboshake::{ts256_fp61_vec, turboshake256};
@@ -69,7 +69,7 @@ impl SpdzLayerContext {
     /// Dealer authenticates a value it sampled itself.
     #[inline]
     pub(crate) fn dealer_auth(&self, rng: &DrawRange, label: &'static [u8], k: u64, dealer_value: u64) -> AuthShare3 {
-        let v = dealer_value % P61;
+        let v = crate::field61::fp61_reduce_u64(dealer_value);
         let st = rng.fp61::<12>(label, k);
         let (r0, r1) = (st[0], st[1]);
         let r2 = crate::field61::fp61_sub(v, crate::field61::fp61_add(r0, r1));

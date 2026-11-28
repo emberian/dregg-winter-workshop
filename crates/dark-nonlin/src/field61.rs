@@ -22,20 +22,82 @@ pub fn fp61_neg(a: u64) -> u64 {
     if a == 0 { 0 } else { P61 - a }
 }
 
-/// Exact Riesel-61 reduction for any `z: u128` (compiled by LLVM to magic-constant `mulhi`, zero `div`).
-#[inline]
-pub fn fp61_reduce128(z: u128) -> u64 {
-    (z % (P61 as u128)) as u64
+const MASK54: u64 = (1u64 << 54) - 1;
+const MASK61: u128 = (1u128 << 61) - 1;
+const TWO_P61: u64 = 2 * P61;
+
+/// Multiplier-free shift-subtract reduction, exact on `x <= 2 p61^2 + (2^54 - 1) p61 - 1`
+/// (`riesel_series_exact_domain`, `lean/Hfhss/DeepSoundness.lean`). The quotient
+/// `q = floor(x / p61)` is the geometric series `u (1 + 2^-7 + 2^-14 + ...)` in `u = x >> 61`, summed with
+/// three shift-adds; every product `a * b` of two reduced elements lies in the domain.
+#[inline(always)]
+pub fn reduce_p61_lt_2p61sq(x: u128) -> u64 {
+    let lo = x as u64;
+    let c0 = lo & MASK54;
+    let c1 = (lo >> 54) & 0x7f;
+    let u = (x >> 61) as u64;
+    let s = u + c1;
+    let t1 = s + (s >> 7);
+    let t2 = t1 + (t1 >> 14);
+    let t3 = t2 + (t2 >> 28);
+    let q_sub = (t3 + (t3 >> 56)) >> 7;
+    let q = u + q_sub;
+    let r = (s + q_sub) - (q_sub << 7);
+    let z = (r << 54) + c0 + TWO_P61 - q;
+    let z1 = if z >= TWO_P61 { z - TWO_P61 } else { z };
+    if z1 >= P61 { z1 - P61 } else { z1 }
 }
 
-#[inline]
+/// Exact reduction of any `z: u128`: one `2^61 = 2^54 - 1 (mod p61)` pre-fold brings `z` below
+/// `2^61 + 2^121 < 2 p61^2`, then [`reduce_p61_lt_2p61sq`]. No division, no multiplication.
+#[inline(always)]
+pub fn fp61_reduce128(z: u128) -> u64 {
+    let h = z >> 61;
+    reduce_p61_lt_2p61sq((z & MASK61) + (h << 54) - h)
+}
+
+/// `x mod p61` for a `u64`.
+#[inline(always)]
+pub fn fp61_reduce_u64(x: u64) -> u64 {
+    reduce_p61_lt_2p61sq(x as u128)
+}
+
+#[inline(always)]
 pub fn fp61_mul(a: u64, b: u64) -> u64 {
-    fp61_reduce128((a as u128) * (b as u128))
+    reduce_p61_lt_2p61sq((a as u128) * (b as u128))
+}
+
+/// `sum_i a[i] * b[i] mod p61` for reduced inputs: products accumulate lazily in `u128`, one reduction per
+/// 32 products (`32 (p61 - 1)^2 < 2^127`, so the running sum never wraps).
+#[inline]
+pub fn fp61_dot_lazy(a: &[u64], b: &[u64]) -> u64 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc = 0u64;
+    for (ca, cb) in a.chunks(32).zip(b.chunks(32)) {
+        let mut s = 0u128;
+        for (&x, &y) in ca.iter().zip(cb) {
+            s += (x as u128) * (y as u128);
+        }
+        acc = fp61_add(acc, fp61_reduce128(s));
+    }
+    acc
+}
+
+/// `sum_i v[i] * tab[(i + rot) mod tab.len()]`: the rotated table is read as two contiguous spans
+/// `tab[rot..]` and `tab[..rot]`, each a lazy [`fp61_dot_lazy`] (no wrapped gather, no per-product reduce).
+#[inline]
+pub fn fp61_dot_rot(v: &[u64], tab: &[u64], rot: usize) -> u64 {
+    let k = tab.len();
+    debug_assert_eq!(v.len(), k);
+    let rot = rot % k;
+    let (head, tail) = tab.split_at(rot);
+    let (v_lo, v_hi) = v.split_at(k - rot);
+    fp61_add(fp61_dot_lazy(v_lo, tail), fp61_dot_lazy(v_hi, head))
 }
 
 #[inline]
 pub fn fp61_from_i64(v: i64) -> u64 {
-    if v >= 0 { (v as u64) % P61 } else { fp61_neg(((-v) as u64) % P61) }
+    if v >= 0 { fp61_reduce_u64(v as u64) } else { fp61_neg(fp61_reduce_u64(v.unsigned_abs())) }
 }
 
 /// Element of `B61Ext5 = Fp61[X] / (X^5 - X - 5)` (`|B61Ext5| = p61^5 > 2^304`).
@@ -48,7 +110,7 @@ impl B61Ext5 {
     pub const ONE: Self = Self([1, 0, 0, 0, 0]);
 
     #[inline]
-    pub fn from_base(c0: u64) -> Self { Self([c0 % P61, 0, 0, 0, 0]) }
+    pub fn from_base(c0: u64) -> Self { Self([fp61_reduce_u64(c0), 0, 0, 0, 0]) }
 
     #[inline]
     pub fn add(self, rhs: Self) -> Self {
@@ -62,7 +124,7 @@ impl B61Ext5 {
 
     #[inline]
     pub fn scale_base(self, s: u64) -> Self {
-        let s = s % P61;
+        let s = fp61_reduce_u64(s);
         Self(std::array::from_fn(|i| fp61_mul(self.0[i], s)))
     }
 
@@ -96,7 +158,7 @@ impl B61Ext5 {
         let mut o = [0u64; 5];
         for i in 0..5 {
             let w = u128::from_le_bytes(raw[16 * i..16 * i + 16].try_into().unwrap());
-            o[i] = (w % (P61 as u128)) as u64;
+            o[i] = fp61_reduce128(w);
         }
         Self(o)
     }
@@ -129,7 +191,7 @@ impl AuthShare3 {
 
     #[inline]
     pub fn add_public(self, pub_c: u64, alpha_shares: &[B61Ext5; 3]) -> Self {
-        let c = pub_c % P61;
+        let c = fp61_reduce_u64(pub_c);
         Self {
             val: [fp61_add(self.val[0], c), self.val[1], self.val[2]],
             mac: [self.mac[0].add(alpha_shares[0].scale_base(c)), self.mac[1].add(alpha_shares[1].scale_base(c)), self.mac[2].add(alpha_shares[2].scale_base(c))],
@@ -141,6 +203,42 @@ impl AuthShare3 {
         Self {
             val: [fp61_mul(self.val[0], s), fp61_mul(self.val[1], s), fp61_mul(self.val[2], s)],
             mac: [self.mac[0].scale_base(s), self.mac[1].scale_base(s), self.mac[2].scale_base(s)],
+        }
+    }
+}
+
+#[cfg(test)]
+mod reduce_tests {
+    use super::*;
+
+    #[test]
+    fn shift_reducer_matches_rem_on_edges_and_stream() {
+        let pm = P61 as u128;
+        let mut edges: Vec<u128> = vec![0, 1, pm - 1, pm, pm + 1, 2 * pm - 1, 2 * pm, (pm - 1) * (pm - 1), u64::MAX as u128, u128::MAX, u128::MAX - 1, 1u128 << 127, (1u128 << 122) - 1];
+        for k in 0..64 { edges.push(1u128 << (2 * k)); edges.push((1u128 << (2 * k)) - 1); }
+        let mut x = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834u128;
+        for _ in 0..200_000 {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            edges.push(x);
+            edges.push(x % (pm * pm));
+        }
+        for &z in &edges {
+            assert_eq!(fp61_reduce128(z) as u128, z % pm, "z = {z}");
+            if z <= (pm - 1) * (pm - 1) { assert_eq!(reduce_p61_lt_2p61sq(z) as u128, z % pm); }
+        }
+        for &v in &[i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX, -(P61 as i64), P61 as i64] {
+            assert_eq!(fp61_from_i64(v) as i128, (v as i128).rem_euclid(P61 as i128));
+        }
+    }
+
+    #[test]
+    fn lazy_rotated_dot_matches_wrapped_scalar_gather() {
+        let k = 256;
+        let v: Vec<u64> = (0..k as u64).map(|i| fp61_reduce_u64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ).map(|x| P61 - 1 - (x % 7)).collect();
+        let t: Vec<u64> = (0..k as u64).map(|i| P61 - 1 - i).collect();
+        for rot in [0usize, 1, 5, 127, 255] {
+            let want = (0..k).fold(0u64, |s, i| fp61_add(s, fp61_mul(v[i], t[(i + rot) % k])));
+            assert_eq!(fp61_dot_rot(&v, &t, rot), want);
         }
     }
 }
