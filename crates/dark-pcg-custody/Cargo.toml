@@ -7,10 +7,20 @@ license = "Apache-2.0 OR MIT"
 description = "Silent sparse Ring-LPN / GGM 3-custodian PCG and revocable secret-shared template custody"
 
 [dependencies]
+# Real Bonsai tokenizer / safetensors reader for the plastic-memory demo only.
+hfhss-benches = { path = "../../benches", optional = true }
+
+[features]
+bonsai = ["dep:hfhss-benches"]
 
 [[bin]]
 name = "bench_revocable_custody"
 path = "src/bin/bench_revocable_custody.rs"
+
+[[bin]]
+name = "sovereign_plastic_agent_demo"
+path = "src/bin/sovereign_plastic_agent_demo.rs"
+required-features = ["bonsai"]
 
 [profile.release]
 opt-level = 3
