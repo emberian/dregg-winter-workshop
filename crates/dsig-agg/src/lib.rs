@@ -1,0 +1,18 @@
+//! Standalone signature, capability-envelope, and post-quantum batch coprocessor layer of `dsig-v2`:
+//!
+//! * [`sphincs`]: byte-exact 515-permutation `Keccak-256` SLH-DSA + WOTS+C post-quantum signatures
+//!   with traced permutation state recording (`verify_traced`).
+//! * [`threshold`]: semi-honest 2-of-3 replicated XOR-shared bitsliced `Keccak-f[1600]` signing at
+//!   the secret cut (`SecretCut`), producing signatures byte-identical to single-signer `sign`.
+//! * [`envelope`]: native `dsig` wide-anchored capability and dependency envelopes (`BoundEnvelope`,
+//!   L0 caller-supplied `VkDigest` and 400-bit commitment anchor).
+//! * [`batch`]: binary-tower `Keccak-f[1600]` GKR + 1-bit-per-bit `TurboSHAKE256` `BinPcs` batch
+//!   prover/verifier over traced post-quantum signature batches (e.g. 500 signatures = 257,500
+//!   permutations).
+
+#![deny(warnings)]
+
+pub mod batch;
+pub mod envelope;
+pub mod sphincs;
+pub mod threshold;

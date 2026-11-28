@@ -1,0 +1,359 @@
+//! The base field `F_p`, `p = 2^61 - 2^54 + 1 = 127 * 2^54 + 1`.
+//!
+//! `p - 1 = 127 * 2^54`, so `F_p^*` has a cyclic subgroup of order `2^54`: radix-2 evaluation
+//! domains up to `2^54` points. Elements are stored canonically (`< p`).
+//!
+//! Reduction uses no integer multiplication: `x = 2^61 u + 2^54 c1 + c0` and
+//! `127 * 2^54 = -1 (mod p)` reduce `x` to `2^54 r + c0 - q` where the quotient `q` comes from a
+//! shift-only division by 127 (see [`reduce122`]).
+
+use core::fmt;
+use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
+
+/// The modulus.
+pub const P: u64 = (1 << 61) - (1 << 54) + 1;
+const TWO_P: u64 = P << 1;
+const MASK54: u64 = (1 << 54) - 1;
+const MASK61: u64 = (1 << 61) - 1;
+
+/// The two-adicity of `p - 1`.
+pub const TWO_ADICITY: usize = 54;
+
+/// Reduce `x < 2^122` to `[0, p)` without multiplication.
+///
+/// With `x = 2^54 (128 u + c1) + c0` (`c1 < 2^7`, `c0 < 2^54`) and `s = u + c1`, the quotient
+/// `q = u + floor(s / 127)` satisfies `x - q p = 2^54 (s - 127 floor(s/127)) + c0 - q`. The shift
+/// cascade under-estimates `floor(s / 127)` by at most a small constant, which only enlarges the
+/// remainder `r`; the result before the final conditional subtractions is in `[0, 6p)`.
+#[inline(always)]
+pub const fn reduce122(x: u128) -> u64 {
+    let lo = x as u64;
+    let c0 = lo & MASK54;
+    let c1 = (lo >> 54) & 0x7f;
+    let u = (x >> 61) as u64;
+    let s = u + c1;
+    let t1 = s + (s >> 7);
+    let t2 = t1 + (t1 >> 14);
+    let t3 = t2 + (t2 >> 28);
+    let q_sub = (t3 + (t3 >> 56)) >> 7;
+    let q = u + q_sub;
+    let r = s + q_sub - (q_sub << 7);
+    let mut z = (r << 54) + c0 + TWO_P - q;
+    if z >= TWO_P {
+        z -= TWO_P;
+    }
+    if z >= TWO_P {
+        z -= TWO_P;
+    }
+    if z >= P {
+        z -= P;
+    }
+    z
+}
+
+/// Reduce any `x < 2^128`: fold `2^61 = 2^54 - 1 (mod p)` once, then [`reduce122`].
+#[inline(always)]
+pub const fn reduce128(x: u128) -> u64 {
+    let h = x >> 61;
+    reduce122((x & MASK61 as u128) + (h << 54) - h)
+}
+
+/// An element of `F_p`, canonical.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Fp(u64);
+
+impl Fp {
+    pub const ZERO: Self = Self(0);
+    pub const ONE: Self = Self(1);
+    pub const TWO: Self = Self(2);
+    /// A generator of `F_p^*` (checked in tests: `3^((p-1)/2) != 1` and `3^((p-1)/127) != 1`).
+    pub const GENERATOR: Self = Self(3);
+    /// Bytes of a canonical encoding.
+    pub const BYTES: usize = 8;
+
+    /// Reduce an arbitrary `u64`.
+    #[inline(always)]
+    pub const fn new(x: u64) -> Self {
+        Self(reduce122(x as u128))
+    }
+
+    /// Accept only a canonical value.
+    #[inline]
+    pub const fn from_canonical(x: u64) -> Option<Self> {
+        if x < P { Some(Self(x)) } else { None }
+    }
+
+    #[inline(always)]
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub const fn from_u128(x: u128) -> Self {
+        Self(reduce128(x))
+    }
+
+    #[inline(always)]
+    pub const fn add_c(self, rhs: Self) -> Self {
+        let s = self.0 + rhs.0;
+        Self(if s >= P { s - P } else { s })
+    }
+
+    #[inline(always)]
+    pub const fn sub_c(self, rhs: Self) -> Self {
+        Self(if self.0 >= rhs.0 { self.0 - rhs.0 } else { self.0 + P - rhs.0 })
+    }
+
+    #[inline(always)]
+    pub const fn mul_c(self, rhs: Self) -> Self {
+        Self(reduce122(self.0 as u128 * rhs.0 as u128))
+    }
+
+    pub const fn pow(self, mut e: u64) -> Self {
+        let mut base = self;
+        let mut acc = Self::ONE;
+        while e > 0 {
+            if e & 1 == 1 {
+                acc = acc.mul_c(base);
+            }
+            base = base.mul_c(base);
+            e >>= 1;
+        }
+        acc
+    }
+
+    /// `self^-1`, with `0^-1 = 0`.
+    pub const fn inverse(self) -> Self {
+        self.pow(P - 2)
+    }
+
+    /// A primitive `2^log_n`-th root of unity.
+    pub const fn two_adic_generator(log_n: usize) -> Self {
+        assert!(log_n <= TWO_ADICITY);
+        Self::GENERATOR.pow(127).pow(1 << (TWO_ADICITY - log_n))
+    }
+
+    #[inline]
+    pub const fn to_bytes(self) -> [u8; 8] {
+        self.0.to_le_bytes()
+    }
+
+    /// Strict decoding: rejects `>= p`.
+    #[inline]
+    pub fn from_bytes(bytes: &[u8; 8]) -> Option<Self> {
+        Self::from_canonical(u64::from_le_bytes(*bytes))
+    }
+}
+
+impl fmt::Debug for Fp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<u64> for Fp {
+    fn from(x: u64) -> Self {
+        Self::new(x)
+    }
+}
+
+impl From<bool> for Fp {
+    fn from(b: bool) -> Self {
+        Self(b as u64)
+    }
+}
+
+impl Add for Fp {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        self.add_c(rhs)
+    }
+}
+
+impl Sub for Fp {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        self.sub_c(rhs)
+    }
+}
+
+impl Mul for Fp {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        self.mul_c(rhs)
+    }
+}
+
+impl Neg for Fp {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self::ZERO.sub_c(self)
+    }
+}
+
+impl AddAssign for Fp {
+    #[inline(always)]
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
+}
+
+impl SubAssign for Fp {
+    #[inline(always)]
+    fn sub_assign(&mut self, rhs: Self) {
+        *self = *self - rhs;
+    }
+}
+
+impl MulAssign for Fp {
+    #[inline(always)]
+    fn mul_assign(&mut self, rhs: Self) {
+        *self = *self * rhs;
+    }
+}
+
+impl core::iter::Sum for Fp {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::ZERO, Add::add)
+    }
+}
+
+/// `sum a_i b_i` with one reduction per 64 products: `64 (p-1)^2 < 2^128`.
+pub fn dot(a: &[Fp], b: &[Fp]) -> Fp {
+    assert_eq!(a.len(), b.len());
+    let mut total = Fp::ZERO;
+    for (ca, cb) in a.chunks(64).zip(b.chunks(64)) {
+        let acc: u128 = ca.iter().zip(cb).map(|(x, y)| x.0 as u128 * y.0 as u128).sum();
+        total += Fp::from_u128(acc);
+    }
+    total
+}
+
+/// In-place radix-2 NTT (natural order in, natural order out) of length `2^k` over the
+/// subgroup generated by `Fp::two_adic_generator(k)`.
+pub fn ntt(values: &mut [Fp]) {
+    let n = values.len();
+    assert!(n.is_power_of_two());
+    bit_reverse_permute(values);
+    let mut len = 2;
+    while len <= n {
+        let w_len = Fp::two_adic_generator(len.trailing_zeros() as usize);
+        let half = len / 2;
+        let twiddles: Vec<Fp> = core::iter::successors(Some(Fp::ONE), |w| Some(*w * w_len)).take(half).collect();
+        for chunk in values.chunks_mut(len) {
+            let (lo, hi) = chunk.split_at_mut(half);
+            for ((a, b), w) in lo.iter_mut().zip(hi.iter_mut()).zip(&twiddles) {
+                let t = *b * *w;
+                *b = *a - t;
+                *a += t;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+/// Inverse of [`ntt`].
+pub fn intt(values: &mut [Fp]) {
+    let n = values.len();
+    ntt(values);
+    values[1..].reverse();
+    let n_inv = Fp::new(n as u64).inverse();
+    for v in values.iter_mut() {
+        *v *= n_inv;
+    }
+}
+
+/// Bit-reversal permutation of a power-of-two slice.
+pub fn bit_reverse_permute<T>(values: &mut [T]) {
+    let n = values.len();
+    if n <= 2 {
+        return;
+    }
+    let shift = usize::BITS - n.trailing_zeros();
+    for i in 0..n {
+        let j = i.reverse_bits() >> shift;
+        if i < j {
+            values.swap(i, j);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::SplitMix64;
+
+    #[test]
+    fn reduction_matches_modulo() {
+        let mut rng = SplitMix64::new(1);
+        let edges = [0u128, 1, P as u128 - 1, P as u128, TWO_P as u128, (P as u128 - 1) * (P as u128 - 1)];
+        for &x in &edges {
+            assert_eq!(reduce122(x) as u128, x % P as u128, "{x}");
+        }
+        for _ in 0..200_000 {
+            let x = rng.next_u128() >> 6;
+            assert_eq!(reduce122(x) as u128, x % P as u128);
+            let y = rng.next_u128();
+            assert_eq!(reduce128(y) as u128, y % P as u128);
+        }
+        assert_eq!(reduce128(u128::MAX) as u128, u128::MAX % P as u128);
+        for k in 0..=6u128 {
+            let x = (k * P as u128) * (P as u128 - 1);
+            if x >> 122 == 0 {
+                assert_eq!(reduce122(x) as u128, x % P as u128);
+            }
+        }
+    }
+
+    #[test]
+    fn generator_and_roots() {
+        let g = Fp::GENERATOR;
+        assert_ne!(g.pow((P - 1) / 2), Fp::ONE);
+        assert_ne!(g.pow((P - 1) / 127), Fp::ONE);
+        let w = Fp::two_adic_generator(TWO_ADICITY);
+        assert_ne!(w.pow(1 << (TWO_ADICITY - 1)), Fp::ONE);
+        assert_eq!(w.pow(1 << TWO_ADICITY), Fp::ONE);
+    }
+
+    #[test]
+    fn canonical_decoding_rejects_overflow() {
+        assert!(Fp::from_bytes(&(P - 1).to_le_bytes()).is_some());
+        assert!(Fp::from_bytes(&P.to_le_bytes()).is_none());
+        assert!(Fp::from_bytes(&u64::MAX.to_le_bytes()).is_none());
+    }
+
+    #[test]
+    fn field_laws_and_dot() {
+        let mut rng = SplitMix64::new(2);
+        for _ in 0..1000 {
+            let (a, b) = (rng.fp(), rng.fp());
+            assert_eq!(a * a.inverse(), if a == Fp::ZERO { Fp::ZERO } else { Fp::ONE });
+            assert_eq!((a - b) + b, a);
+            assert_eq!(-(-a), a);
+        }
+        let xs: Vec<Fp> = (0..300).map(|_| rng.fp()).collect();
+        let ys: Vec<Fp> = (0..300).map(|_| rng.fp()).collect();
+        let naive = xs.iter().zip(&ys).fold(Fp::ZERO, |s, (x, y)| s + *x * *y);
+        assert_eq!(dot(&xs, &ys), naive);
+    }
+
+    #[test]
+    fn ntt_is_evaluation() {
+        let mut rng = SplitMix64::new(3);
+        let coeffs: Vec<Fp> = (0..16).map(|_| rng.fp()).collect();
+        let mut evals = coeffs.clone();
+        ntt(&mut evals);
+        let w = Fp::two_adic_generator(4);
+        for (i, e) in evals.iter().enumerate() {
+            let x = w.pow(i as u64);
+            let direct = coeffs.iter().rev().fold(Fp::ZERO, |acc, c| acc * x + *c);
+            assert_eq!(*e, direct);
+        }
+        intt(&mut evals);
+        assert_eq!(evals, coeffs);
+    }
+}

@@ -1,0 +1,312 @@
+//! Reed–Solomon encoding and the multilinear/univariate dictionary WHIR runs on.
+//!
+//! A multilinear polynomial in `m` variables with monomial coefficients `c` (little-endian: bit
+//! `i` of the index is variable `i`) is the univariate `c(x) = sum_i c_i x^i`, and
+//! `c(x) = mle(x, x^2, x^4, ..., x^(2^(m-1)))`. Domains are the subgroups `L = <w>` of `F_p^*`
+//! with `w = Fp::two_adic_generator(log |L|)`; [`encode`] returns a codeword in bit-reversed
+//! order (`code[bit_reverse(i)] = c(w^i)`), which makes every fiber a contiguous block. The fiber (leaf) `j` of a fold by `2^k` is
+//! `{w^j zeta^s : s < 2^k}`, `zeta = w^(|L| / 2^k)`, all mapping to `y_j = w^(j 2^k)`.
+
+use core::ops::{Add, Mul, Sub};
+
+use dsig_field::{Ext5, Fp, par};
+
+/// Run `f(offset, part)` in parallel over parts of `data` whose lengths are multiples of
+/// `block` (and at least `min_len` long unless `data` is shorter).
+pub fn for_each_block_mut<T: Send>(data: &mut [T], block: usize, min_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let blocks = data.len() / block;
+    let per = blocks.div_ceil(par::threads()).max(min_len.div_ceil(block)).max(1);
+    if per >= blocks {
+        f(0, data);
+        return;
+    }
+    std::thread::scope(|s| {
+        for (k, part) in data.chunks_mut(per * block).enumerate() {
+            let f = &f;
+            s.spawn(move || f(k * per * block, part));
+        }
+    });
+}
+
+/// Hypercube evaluations to monomial coefficients (in place, base field).
+pub fn mobius(v: &mut [Fp]) {
+    let n = v.len();
+    let mut bit = 1;
+    while bit < n {
+        for_each_block_mut(v, 2 * bit, 1 << 14, |_, chunk| {
+            for block in chunk.chunks_exact_mut(2 * bit) {
+                let (lo, hi) = block.split_at_mut(bit);
+                for (h, l) in hi.iter_mut().zip(lo.iter()) {
+                    *h -= *l;
+                }
+            }
+        });
+        bit <<= 1;
+    }
+}
+
+/// Monomial coefficients to hypercube evaluations (in place, extension field).
+pub fn zeta(v: &mut [Ext5]) {
+    let n = v.len();
+    let mut bit = 1;
+    while bit < n {
+        for_each_block_mut(v, 2 * bit, 1 << 12, |_, chunk| {
+            for block in chunk.chunks_exact_mut(2 * bit) {
+                let (lo, hi) = block.split_at_mut(bit);
+                for (h, l) in hi.iter_mut().zip(lo.iter()) {
+                    *h += *l;
+                }
+            }
+        });
+        bit <<= 1;
+    }
+}
+
+/// `prod_{i in bits(h)} point_i` for `h < len` (the monomial weights of `point`).
+pub fn mono_table(point: &[Ext5], len: usize) -> Vec<Ext5> {
+    let mut table = Vec::with_capacity(len.max(1));
+    table.push(Ext5::ONE);
+    for p in point {
+        if table.len() >= len {
+            break;
+        }
+        let cur = table.len();
+        for j in 0..cur.min(len - cur) {
+            let v = table[j] * *p;
+            table.push(v);
+        }
+    }
+    table.truncate(len);
+    table
+}
+
+/// `(y, y^2, y^4, ...)` of length `len`.
+pub fn pow_point(y: Ext5, len: usize) -> Vec<Ext5> {
+    core::iter::successors(Some(y), |v| Some(v.square())).take(len).collect()
+}
+
+/// `(y, y^2, ..., y^(2^(len-1)))` over the base field.
+pub fn pow_point_base(y: Fp, len: usize) -> Vec<Fp> {
+    core::iter::successors(Some(y), |v| Some(*v * *v)).take(len).collect()
+}
+
+/// The multilinear polynomial with monomial coefficients `coeffs` (zero beyond) at `point`.
+pub fn mle_eval_coeffs(coeffs: &[Ext5], point: &[Ext5]) -> Ext5 {
+    let mut cur = coeffs.to_vec();
+    for p in point {
+        if cur.len() <= 1 {
+            break;
+        }
+        cur = cur.chunks(2).map(|c| if c.len() == 2 { c[0] + *p * c[1] } else { c[0] }).collect();
+    }
+    cur.first().copied().unwrap_or(Ext5::ZERO)
+}
+
+/// The low `bits` bits of `i`, reversed.
+pub fn bit_reverse(i: usize, bits: usize) -> usize {
+    if bits == 0 { 0 } else { i.reverse_bits() >> (usize::BITS as usize - bits) }
+}
+
+/// Values an NTT can run on: `Fp`, and `Ext5` with base-field twiddles.
+pub trait NttValue: Copy + Default + Send + Sync + Add<Output = Self> + Sub<Output = Self> + Mul<Fp, Output = Self> {}
+impl<T: Copy + Default + Send + Sync + Add<Output = T> + Sub<Output = T> + Mul<Fp, Output = T>> NttValue for T {}
+
+/// Parallel Gentleman–Sande NTT on the subgroup of `values.len()` points: natural-order
+/// coefficients in, `values[i] = c(w^bit_reverse(i))` out (no permutation pass).
+pub fn ntt_dif<T: NttValue>(values: &mut [T]) {
+    ntt_dif_with(values, true);
+}
+
+fn ntt_dif_with<T: NttValue>(values: &mut [T], parallel: bool) {
+    let n = values.len();
+    assert!(n.is_power_of_two());
+    let parts = if n < 1 << 14 || !parallel { 1 } else { par::threads().next_power_of_two().min(n / 2) };
+    let part = n / parts;
+    let mut len = n;
+    while len >= 2 {
+        let w_len = Fp::two_adic_generator(len.trailing_zeros() as usize);
+        let half = len / 2;
+        if len <= part {
+            if parts == 1 {
+                dif_blocks(values, len, w_len);
+            } else {
+                std::thread::scope(|s| {
+                    for piece in values.chunks_mut(part) {
+                        s.spawn(move || dif_blocks(piece, len, w_len));
+                    }
+                });
+            }
+        } else {
+            let split = (half / parts).max(1);
+            for block in values.chunks_mut(len) {
+                let (lo, hi) = block.split_at_mut(half);
+                std::thread::scope(|s| {
+                    for (k, (l, h)) in lo.chunks_mut(split).zip(hi.chunks_mut(split)).enumerate() {
+                        s.spawn(move || {
+                            let mut w = w_len.pow((k * split) as u64);
+                            for (a, b) in l.iter_mut().zip(h.iter_mut()) {
+                                let (x, y) = (*a, *b);
+                                *a = x + y;
+                                *b = (x - y) * w;
+                                w *= w_len;
+                            }
+                        });
+                    }
+                });
+            }
+        }
+        len /= 2;
+    }
+}
+
+fn dif_blocks<T: NttValue>(values: &mut [T], len: usize, w_len: Fp) {
+    let half = len / 2;
+    let twiddles: Vec<Fp> = core::iter::successors(Some(Fp::ONE), |w| Some(*w * w_len)).take(half).collect();
+    for chunk in values.chunks_mut(len) {
+        let (lo, hi) = chunk.split_at_mut(half);
+        for ((a, b), w) in lo.iter_mut().zip(hi.iter_mut()).zip(&twiddles) {
+            let (x, y) = (*a, *b);
+            *a = x + y;
+            *b = (x - y) * *w;
+        }
+    }
+}
+
+/// The codeword of `coeffs` on the subgroup of `2^log_domain` points, in bit-reversed order:
+/// `code[bit_reverse(i, log_domain)] = c(w^i)`.
+///
+/// When `coeffs` fits in `2^(log_domain - s)` entries, the first `s` DIF levels only spread
+/// it: block `b` of size `2^(log_domain - s)` becomes `(c_j w^(j bit_reverse(b, s)))_j`, and each
+/// block is finished by its own NTT (in parallel across blocks when there are enough).
+pub fn encode<T: NttValue>(coeffs: &[T], log_domain: usize) -> Vec<T> {
+    let n = 1usize << log_domain;
+    let fit = coeffs.len().max(1).next_power_of_two().trailing_zeros() as usize;
+    let s = log_domain - fit.min(log_domain);
+    let block = n >> s;
+    let w = Fp::two_adic_generator(log_domain);
+    let mut v = vec![T::default(); n];
+    let fill = |b: usize, blk: &mut [T], parallel: bool| {
+        let shift = w.pow(bit_reverse(b, s) as u64);
+        let mut g = Fp::ONE;
+        for (o, c) in blk.iter_mut().zip(coeffs) {
+            *o = *c * g;
+            g *= shift;
+        }
+        ntt_dif_with(blk, parallel);
+    };
+    if 1 << s >= par::threads() {
+        for_each_block_mut(&mut v, block, block, |off, part| {
+            for (k, blk) in part.chunks_mut(block).enumerate() {
+                fill(off / block + k, blk, false);
+            }
+        });
+    } else {
+        for (b, blk) in v.chunks_mut(block).enumerate() {
+            fill(b, blk, true);
+        }
+    }
+    v
+}
+
+/// Leaves of a bit-reversed codeword: leaf `j` lists `c(w^j zeta^s)` for `s < 2^k`. In
+/// bit-reversed order, leaf `j` is the block at `bit_reverse(j) 2^k`, permuted within.
+pub fn to_fibers<T: Copy + Default + Send + Sync>(code_br: &[T], k: usize) -> Vec<T> {
+    let log_domain = code_br.len().trailing_zeros() as usize;
+    let width = 1 << k;
+    let mut out = vec![T::default(); code_br.len()];
+    for_each_block_mut(&mut out, width, width * 256, |off, chunk| {
+        for (local, leaf) in chunk.chunks_exact_mut(width).enumerate() {
+            let block = bit_reverse(off / width + local, log_domain - k) << k;
+            for (s, o) in leaf.iter_mut().enumerate() {
+                *o = code_br[block | bit_reverse(s, k)];
+            }
+        }
+    });
+    out
+}
+
+/// The fiber generator data of leaf `j`: `(x_0 = w^j, zeta)` on `2^log_domain` points.
+pub fn fiber_base(log_domain: usize, k: usize, j: usize) -> (Fp, Fp) {
+    let w = Fp::two_adic_generator(log_domain);
+    (w.pow(j as u64), w.pow(1 << (log_domain - k)))
+}
+
+/// `y_j = w^(j 2^k)`, the point leaf `j` folds to.
+pub fn fiber_point(log_domain: usize, k: usize, j: usize) -> Fp {
+    Fp::two_adic_generator(log_domain - k).pow(j as u64)
+}
+
+/// Fold the values of one fiber (`values[s] = f(x_0 zeta^s)`) by `r` (variable 0 first):
+/// `f'(x^2) = (f(x) + f(-x)) / 2 + r (f(x) - f(-x)) / (2x)`. Returns `Fold(f, r)(x_0^(2^k))`.
+pub fn fold_fiber(values: &[Ext5], x0: Fp, zeta: Fp, r: &[Ext5]) -> Ext5 {
+    assert_eq!(values.len(), 1 << r.len());
+    let mut cur = values.to_vec();
+    let inv_two = Fp::TWO.inverse();
+    let (mut x0_inv, mut zeta_inv) = (x0.inverse(), zeta.inverse());
+    for ri in r {
+        let half = cur.len() / 2;
+        let mut scale = x0_inv * inv_two;
+        let mut next = Vec::with_capacity(half);
+        for s in 0..half {
+            let (a, b) = (cur[s], cur[s + half]);
+            next.push((a + b) * inv_two + *ri * ((a - b) * scale));
+            scale *= zeta_inv;
+        }
+        cur = next;
+        x0_inv = x0_inv * x0_inv;
+        zeta_inv = zeta_inv * zeta_inv;
+    }
+    cur[0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsig_field::poly::{eq_table, horner, mle_eval_base};
+    use dsig_field::rng::SplitMix64;
+
+    #[test]
+    fn dictionary_and_folding_agree() {
+        let mut rng = SplitMix64::new(7);
+        let evals: Vec<Fp> = (0..64).map(|_| rng.fp()).collect();
+        let mut coeffs = evals.clone();
+        mobius(&mut coeffs);
+        let lifted: Vec<Ext5> = coeffs.iter().map(|c| Ext5::from_base(*c)).collect();
+        let mut back = lifted.clone();
+        zeta(&mut back);
+        assert_eq!(back, evals.iter().map(|e| Ext5::from_base(*e)).collect::<Vec<_>>());
+        let w = rng.ext5();
+        assert_eq!(horner(&lifted, w), mle_eval_base(&evals, &pow_point(w, 6)));
+        let z: Vec<Ext5> = (0..6).map(|_| rng.ext5()).collect();
+        assert_eq!(mle_eval_coeffs(&lifted, &z), mle_eval_base(&evals, &z));
+        let m = mono_table(&z, 64);
+        let eq = eq_table(&z);
+        let via_mono: Ext5 = lifted.iter().zip(&m).map(|(c, t)| *c * *t).sum();
+        let via_eq: Ext5 = evals.iter().zip(&eq).map(|(e, t)| *t * *e).sum();
+        assert_eq!(via_mono, via_eq);
+
+        // Encode, fold one fiber by 2^3, compare with the folded coefficients.
+        let log_domain = 8;
+        let code = encode(&coeffs, log_domain);
+        for big_log in [8, 15] {
+            let mut naive = vec![Fp::ZERO; 1 << big_log];
+            naive[..64].copy_from_slice(&coeffs);
+            dsig_field::fp::ntt(&mut naive);
+            let dif = encode(&coeffs, big_log);
+            assert!((0..1 << big_log).all(|i| dif[bit_reverse(i, big_log)] == naive[i]));
+        }
+        let fib = to_fibers(&code, 3);
+        let r: Vec<Ext5> = (0..3).map(|_| rng.ext5()).collect();
+        let rm = mono_table(&r, 8);
+        let folded: Vec<Ext5> = lifted.chunks(8).map(|c| c.iter().zip(&rm).map(|(a, b)| *a * *b).sum()).collect();
+        for j in [0usize, 1, 17, 31] {
+            let (x0, zt) = fiber_base(log_domain, 3, j);
+            let vals: Vec<Ext5> = fib[8 * j..8 * j + 8].iter().map(|v| Ext5::from_base(*v)).collect();
+            let y = fiber_point(log_domain, 3, j);
+            assert_eq!(fold_fiber(&vals, x0, zt, &r), horner(&folded, Ext5::from_base(y)));
+        }
+        let ext_code = encode(&folded, 5);
+        let wy = Fp::two_adic_generator(5).pow(3);
+        assert_eq!(ext_code[bit_reverse(3, 5)], horner(&folded, Ext5::from_base(wy)));
+    }
+}

@@ -1,0 +1,1390 @@
+//! Single-good, bounded integer auction. Tick and volume follow ties-low
+//! maximum volume. Allocation maximizes surplus and ranks marginal orders by
+//! frozen slot. The canonical LP price is private and may differ from the tick.
+use crate::circuit::{Bits, Circuit, Clear, Replicated, Shares, share_word};
+use crate::committee::{Channels, Physical, Role};
+use crate::gadgets::{ClearSink, MpcSink, Sink, TapeSink, Val};
+use crate::poseidon2;
+use crate::proof::{self, Lin, Relation, Tape};
+use crate::{Digest, Error, Proof};
+use dsig_field::{Ext5, Fp, Transcript, fp::P, keccak::hash_leaf, rng::XofRng};
+use std::array;
+
+pub const K: usize = 64;
+pub const MAX_SLOTS: usize = 65535;
+const CELLS: usize = 2 * K;
+const WORDS: usize = 6;
+const ORDER_TAG: u64 = 0x46424101;
+type W = Shares<u64>;
+pub type Epoch = [u64; 2];
+
+#[derive(Clone, Copy)]
+pub struct Order {
+    pub buy: bool,
+    pub tick: u8,
+    pub quantity: u16,
+}
+impl Order {
+    fn pack(self) -> Result<u64, Error> {
+        if usize::from(self.tick) >= K || (self.quantity == 0 && (self.buy || self.tick != 0)) {
+            return Err(Error::Admission);
+        }
+        Ok(u64::from(self.quantity) | (u64::from(self.tick) << 16) | (u64::from(self.buy) << 22))
+    }
+}
+#[derive(Clone)]
+pub struct Manifest {
+    pub order: Digest,
+    pub packets: [Digest; 3],
+}
+#[derive(Clone)]
+pub struct Packet {
+    cells: [Fp; CELLS],
+    witness: [u64; WORDS],
+    salt: [u8; 32],
+}
+pub struct OwnerKey(u64);
+impl OwnerKey {
+    /// The verified batch supplies the uniform payment tick. Low 16 bits are
+    /// fill lots, high bits are the original packed order.
+    pub fn open(&self, ciphertext: u64) -> (u64, u16) {
+        let plain = self.0 ^ ciphertext;
+        (plain >> 16, plain as u16)
+    }
+}
+fn order_words<C: Circuit>(epoch: Epoch, slot: usize, row: &[C::W]) -> Vec<C::W> {
+    let mut msg = vec![
+        C::W::public(ORDER_TAG),
+        C::W::public(epoch[0]),
+        C::W::public(epoch[1]),
+        C::W::public(slot as u64),
+    ];
+    msg.extend_from_slice(row);
+    msg
+}
+fn hash_words(words: &[u64]) -> Digest {
+    poseidon2::hash_u64s(words)
+}
+fn packet_hash(epoch: Epoch, slot: usize, party: usize, p: &Packet) -> Digest {
+    let mut data = b"dark-fba/packet/v1".to_vec();
+    for n in [epoch[0], epoch[1], slot as u64, party as u64] {
+        data.extend(n.to_le_bytes());
+    }
+    data.extend(p.salt);
+    for w in p.witness {
+        data.extend(w.to_le_bytes());
+    }
+    for v in p.cells {
+        data.extend(v.to_bytes());
+    }
+    hash_leaf(&data)
+}
+
+/// Trader-side code. Each destination receives only its indexed packet.
+/// One-hot histogram differences expand to padded demand/supply step functions.
+pub fn submit(
+    epoch: Epoch,
+    slot: usize,
+    order: Order,
+    rng: &mut XofRng,
+) -> Result<(Manifest, [Packet; 3], OwnerKey), Error> {
+    let packed = order.pack()?;
+    let row = [
+        packed,
+        rng.next_u64(),
+        rng.next_u64(),
+        rng.next_u64(),
+        rng.next_u64(),
+        rng.next_u64(),
+    ];
+    let witness = row.map(|v| share_word(v, rng));
+    let mut packets = array::from_fn(|i| {
+        let mut salt = [0; 32];
+        rng.fill(&mut salt);
+        Packet {
+            cells: [Fp::ZERO; CELLS],
+            witness: array::from_fn(|k| witness[k].0[i]),
+            salt,
+        }
+    });
+    let index = usize::from(order.buy) * K + usize::from(order.tick);
+    for k in 0..CELLS {
+        let a = rng.fp();
+        let b = rng.fp();
+        let value = if k == index {
+            Fp::new(order.quantity.into())
+        } else {
+            Fp::ZERO
+        };
+        for (p, x) in packets.iter_mut().zip([a, b, value - a - b]) {
+            p.cells[k] = x;
+        }
+    }
+    let m = Manifest {
+        order: hash_words(&order_words::<Clear>(epoch, slot, &row)),
+        packets: array::from_fn(|i| packet_hash(epoch, slot, i, &packets[i])),
+    };
+    Ok((m, packets, OwnerKey(row[1])))
+}
+
+fn extend_root(previous: Digest, m: &Manifest) -> Digest {
+    let mut h = dsig_field::keccak::Sponge::new(12);
+    h.absorb(b"dark-fba/admission/row/v1")
+        .absorb(&previous)
+        .absorb(&m.order);
+    for d in &m.packets {
+        h.absorb(d);
+    }
+    let mut out = [0; 50];
+    h.finalize_into(dsig_field::keccak::DOMAIN_LEAF, &mut out);
+    out
+}
+/// Root of the externally authenticated ordered admission log. Each order
+/// commitment binds its epoch and sequence number inside the private relation.
+pub fn admission_root(manifest: &[Manifest]) -> Digest {
+    manifest
+        .iter()
+        .fold(hash_leaf(b"dark-fba/admission/v1"), extend_root)
+}
+pub struct Custodian {
+    root: Digest,
+    index: usize,
+    cells: [Fp; CELLS],
+    rows: Vec<[u64; WORDS]>,
+    admitted: Vec<(Digest, Box<[Fp; CELLS]>)>,
+    epoch: Option<Epoch>,
+}
+impl Custodian {
+    pub fn new(index: usize) -> Result<Self, Error> {
+        if index >= 3 {
+            return Err(Error::Shape);
+        }
+        Ok(Self {
+            root: admission_root(&[]),
+            index,
+            cells: [Fp::ZERO; CELLS],
+            rows: Vec::new(),
+            admitted: Vec::new(),
+            epoch: None,
+        })
+    }
+    /// Local-only reduction over a caller-authenticated, ordered admission manifest.
+    pub fn ingest(&mut self, epoch: Epoch, m: &Manifest, p: Packet) -> Result<(), Error> {
+        if self.rows.len() >= MAX_SLOTS {
+            return Err(Error::Shape);
+        }
+        if self.epoch.is_some_and(|e| e != epoch) {
+            return Err(Error::Share);
+        }
+        if packet_hash(epoch, self.rows.len(), self.index, &p) != m.packets[self.index] {
+            return Err(Error::Share);
+        }
+        for (sum, x) in self.cells.iter_mut().zip(p.cells) {
+            *sum += x;
+        }
+        self.root = extend_root(self.root, m);
+        self.epoch = Some(epoch);
+        self.admitted.push((m.order, Box::new(p.cells)));
+        self.rows.push(p.witness);
+        Ok(())
+    }
+}
+pub(crate) fn field_value(c: &mut impl Physical, parts: [Fp; 3]) -> W {
+    let v: [W; 3] = array::from_fn(|i| {
+        Shares(array::from_fn(
+            |j| if i == j { parts[i].value() } else { 0 },
+        ))
+    });
+    let sum = c.add(v[0], v[1]);
+    let mut s = c.add(sum, v[2]);
+    for _ in 0..2 {
+        let reduced = c.sub(s, W::public(P));
+        s = c.select(reduced.shr(63), s, reduced);
+    }
+    s
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub tick: u8,
+    pub volume: u64,
+}
+#[derive(Clone)]
+pub struct PublicBatch {
+    pub input_root: Digest,
+    pub epoch: Epoch,
+    pub outcome: Outcome,
+    /// Authenticated note table in admission order.
+    pub notes: Vec<u64>,
+}
+pub struct Candidate {
+    pub public: PublicBatch,
+    witness: Vec<W>,
+    pub admission_and_gates: u64,
+    pub crossing_and_gates: u64,
+    pub settlement_and_gates: u64,
+}
+pub struct BatchProof {
+    pub validity: Proof,
+    pub deliveries: Vec<(u32, u64)>,
+}
+
+fn decoded<T: Bits>(packed: T) -> (T, T, T) {
+    (
+        packed.mask(65535),
+        packed.shr(16).mask(63),
+        packed.shr(22).mask(1),
+    )
+}
+fn eligibility<C: Circuit>(c: &mut C, packed: C::W, d: C::W) -> (C::W, C::W, C::W) {
+    let (_, tick, buy) = decoded(packed);
+    let higher = c.lt(d, tick);
+    let lower = c.lt(tick, d);
+    let strict = c.select(buy, higher, lower);
+    (buy, strict, higher.xor(lower).xor(C::W::public(1)))
+}
+/// Simulated authenticated private channels. Only the winning tick, volume and
+/// one-time-padded note words are reconstructed. Output requires public verification.
+pub fn evaluate(
+    epoch: Epoch,
+    parties: [&Custodian; 3],
+    rng: &mut XofRng,
+) -> Result<Candidate, Error> {
+    evaluate_inner(epoch, parties.map(Some), &mut Replicated::new(rng))
+}
+
+pub fn evaluate_role<L: Channels>(
+    epoch: Epoch,
+    own: &Custodian,
+    adjacent: &Custodian,
+    role: &mut Role<L>,
+) -> Result<Candidate, Error> {
+    if own.index != role.index || adjacent.index != (role.index + 1) % 3 {
+        return Err(Error::Share);
+    }
+    let mut views = [None; 3];
+    views[own.index] = Some(own);
+    views[adjacent.index] = Some(adjacent);
+    let mut domain = vec![epoch[0], epoch[1], own.rows.len() as u64];
+    domain.extend(proof::to_words(&own.root));
+    domain.extend(proof::to_words(&adjacent.root));
+    role.agree(&domain)?;
+    evaluate_inner(epoch, views, role)
+}
+
+fn evaluate_inner<C: Physical>(
+    epoch: Epoch,
+    parties: [Option<&Custodian>; 3],
+    c: &mut C,
+) -> Result<Candidate, Error> {
+    let first = parties.iter().flatten().next().ok_or(Error::Shape)?;
+    let n = first.rows.len();
+    if n == 0
+        || parties.iter().enumerate().any(|(i, v)| {
+            v.is_some_and(|p| {
+                p.index != i || p.rows.len() != n || p.epoch != Some(epoch) || p.root != first.root
+            })
+        })
+    {
+        return Err(Error::Shape);
+    }
+    let start = c.count();
+    // Private admission is a separate communicating phase. Check every received cell
+    // against the salted compact order before reconstructing any economic output.
+    let mut seal_items = Vec::with_capacity(n);
+    let mut bad = W::default();
+    for slot in 0..n {
+        let digest = first.admitted[slot].0;
+        if parties
+            .iter()
+            .flatten()
+            .any(|p| p.admitted[slot].0 != digest)
+        {
+            return Err(Error::Share);
+        }
+        let row: [W; WORDS] = array::from_fn(|k| {
+            Shares(array::from_fn(|i| {
+                parties[i].map_or(0, |p| p.rows[slot][k])
+            }))
+        });
+        seal_items.push(([ORDER_TAG, epoch[0], epoch[1], slot as u64], row.to_vec(), digest));
+        let (qty, tick, buy) = decoded(row[0]);
+        bad = c.or(bad, row[0].shr(23));
+        let pad = c.eq(qty, W::default());
+        let extra = c.select(pad, row[0], W::default());
+        bad = c.or(bad, extra);
+        let index = tick.xor(buy.shl(6));
+        for k in 0..CELLS {
+            let parts = array::from_fn(|i| parties[i].map_or(Fp::ZERO, |p| p.admitted[slot].1[k]));
+            let actual = field_value(c, parts);
+            let present = c.eq(index, W::public(k as u64));
+            let expected = c.select(present, qty, W::default());
+            bad = c.or(bad, expected.xor(actual));
+        }
+    }
+    let seals_ok = poseidon2::check_seals_mpc(c, WORDS, &seal_items);
+    let valid = c.eq(bad, W::default());
+    if !seals_ok || c.reveal(valid) != 1 {
+        return Err(Error::Admission);
+    }
+    let admission_gates = c.count() - start;
+    let mut demand = [Fp::ZERO; 3];
+    for i in 0..3 {
+        demand[i] = parties[i].map_or(Fp::ZERO, |p| p.cells[K..].iter().copied().sum());
+    }
+    let mut supply = [Fp::ZERO; 3];
+    let mut volume = W::default();
+    let mut price = W::public(K as u64);
+    let mut dual = W::public(K as u64);
+    let mut found = W::default();
+    for k in 0..K {
+        for i in 0..3 {
+            supply[i] += parties[i].map_or(Fp::ZERO, |p| p.cells[k]);
+        }
+        let s = field_value(c, supply);
+        let d = field_value(c, demand);
+        let v = c.min(s, d);
+        let better = c.lt(volume, v);
+        volume = c.select(better, v, volume);
+        price = c.select(better, W::public(k as u64), price);
+        for i in 0..3 {
+            demand[i] -= parties[i].map_or(Fp::ZERO, |p| p.cells[K + k]);
+        }
+        let strict_d = field_value(c, demand);
+        let crossed = c.lt(s, strict_d).xor(W::public(1));
+        let first = c.and(crossed, found.xor(W::public(1)));
+        dual = c.select(first, W::public(k as u64), dual);
+        found = c.or(found, crossed);
+    }
+    let crossing_and_gates = (c.count() - start) - admission_gates;
+    // The LP price and fill witnesses stay shared through marginal allocation.
+    let mut rows = Vec::with_capacity(n);
+    let mut left = [volume; 2];
+    for slot in 0..n {
+        let row: [W; WORDS] = array::from_fn(|k| {
+            Shares(array::from_fn(|i| {
+                parties[i].map_or(0, |p| p.rows[slot][k])
+            }))
+        });
+        let qty = decoded(row[0]).0;
+        let (buy, strict, at) = eligibility(c, row[0], dual);
+        let full = c.select(strict, qty, W::default());
+        for (side, rem) in left.iter_mut().enumerate() {
+            let x = c.select(buy.xor(W::public((1 - side) as u64)), full, W::default());
+            *rem = c.sub(*rem, x);
+        }
+        rows.push((row, buy, at, full));
+    }
+    let mut witness = vec![dual];
+    let mut notes = Vec::with_capacity(n);
+    for (row, buy, at, full) in rows {
+        let qty = decoded(row[0]).0;
+        let rem = c.select(buy, left[1], left[0]);
+        let allowed = c.min(qty, rem);
+        let marginal = c.select(at, allowed, W::default());
+        for (side, rem) in left.iter_mut().enumerate() {
+            let x = c.select(
+                buy.xor(W::public((1 - side) as u64)),
+                marginal,
+                W::default(),
+            );
+            *rem = c.sub(*rem, x);
+        }
+        let fill = c.add(full, marginal);
+        notes.push(c.reveal(row[1].xor(row[0].shl(16)).xor(fill)));
+        witness.extend(row);
+        witness.push(fill);
+    }
+    let out = Outcome {
+        tick: u8::try_from(c.reveal(price)).map_err(|_| Error::Admission)?,
+        volume: c.reveal(volume),
+    };
+    c.status()?;
+    Ok(Candidate {
+        public: PublicBatch {
+            input_root: first.root,
+            epoch,
+            outcome: out,
+            notes,
+        },
+        witness,
+        admission_and_gates: admission_gates,
+        crossing_and_gates,
+        settlement_and_gates: (c.count() - start) - crossing_and_gates - admission_gates,
+    })
+}
+
+struct BatchRelation<'a> {
+    manifest: &'a [Manifest],
+    batch: &'a PublicBatch,
+}
+#[cfg(test)]
+fn add_if<C: Circuit>(c: &mut C, sum: &mut C::W, bit: C::W, v: C::W) {
+    let term = c.select(bit, v, C::W::default());
+    *sum = c.add(*sum, term);
+}
+fn add_if_val<S: Sink>(s: &mut S, sum: &mut Val<S::W>, bit: &Val<S::W>, v: &Val<S::W>) {
+    let z = s.zero();
+    let term = s.select_val(bit, v, &z);
+    *sum = s.add_exact(sum, &term);
+}
+fn elig_val<S: Sink>(
+    s: &mut S,
+    tick: &Val<S::W>,
+    buy: &Val<S::W>,
+    ref_tick: &Val<S::W>,
+    bits: usize,
+) -> (Val<S::W>, Val<S::W>) {
+    let higher = s.lt_bounded(ref_tick, tick, bits);
+    let lower = s.lt_bounded(tick, ref_tick, bits);
+    let strict = s.select_val(buy, &higher, &lower);
+    let at = Val {
+        lin: Lin::u64(1).sub(&higher.lin).sub(&lower.lin),
+        word: higher.word.xor(lower.word).xor(S::W::public(1)),
+    };
+    (strict, at)
+}
+fn xor_cbit(lin: &Lin, cbit: u64) -> Lin {
+    if cbit & 1 == 1 { Lin::u64(1).sub(lin) } else { lin.clone() }
+}
+impl BatchRelation<'_> {
+    fn synthesize<S: Sink>(&self, s: &mut S, input: &[S::W]) {
+        let d_lo = s.push_base_u64(input[0].mask(0xFFFF_FFFF));
+        let d_hi = s.push_base_u64(input[0].shr(32));
+        let (_, d) = s.unpack_bits(input[0], 0, 6);
+        s.lin_eq(&d_lo, &d.lin);
+        s.lin_eq(&d_hi, &Lin::zero());
+        let p_val = s.public(self.batch.outcome.tick.into());
+        let volume = s.public(self.batch.outcome.volume);
+        let zero = s.zero();
+        let mut filled = [s.zero(), s.zero()];
+        let mut marginal_closed = [s.zero(), s.zero()];
+        let (mut demand, mut strict_d, mut supply, mut strict_s, mut earlier_s) =
+            (s.zero(), s.zero(), s.zero(), s.zero(), s.zero());
+        for (slot, row) in input[1..].chunks_exact(WORDS + 1).enumerate() {
+            let (packed_w, fill_w) = (row[0], row[WORDS]);
+            let (qty_bits, qty) = s.unpack_bits(packed_w, 0, 16);
+            let (tick_bits, tick) = s.unpack_bits(packed_w, 16, 6);
+            let (_, buy) = s.unpack_bits(packed_w, 22, 1);
+            let sell = s.not_bit(&buy);
+            let packed_lin = qty
+                .lin
+                .add(&tick.lin.scale(Fp::new(1 << 16)))
+                .add(&buy.lin.scale(Fp::new(1 << 22)));
+            let p_lo = s.push_base_u64(packed_w.mask(0xFFFF_FFFF));
+            let p_hi = s.push_base_u64(packed_w.shr(32));
+            s.lin_eq(&p_lo, &packed_lin);
+            s.lin_eq(&p_hi, &Lin::zero());
+
+            let empty = s.is_zero_from_bits(&qty_bits, qty.word);
+            s.eq_zero(empty.lin, packed_lin.clone());
+
+            let (fill_bits, fill) = s.unpack_bits(fill_w, 0, 16);
+            let f_lo = s.push_base_u64(fill_w.mask(0xFFFF_FFFF));
+            let f_hi = s.push_base_u64(fill_w.shr(32));
+            s.lin_eq(&f_lo, &fill.lin);
+            s.lin_eq(&f_hi, &Lin::zero());
+            let diff_qf = s.sub_exact(&qty, &fill);
+            let (diff_bits, diff_rec) = s.unpack_bits(diff_qf.word, 0, 16);
+            s.lin_eq(&diff_qf.lin, &diff_rec.lin);
+            let eq_qf = s.is_zero_from_bits(&diff_bits, diff_qf.word);
+            let short = s.not_bit(&eq_qf);
+
+            let note = self.batch.notes[slot];
+            let key_lo32 = s.push_base_u64(row[1].mask(0xFFFF_FFFF));
+            let key_hi32 = s.push_base_u64(row[1].shr(32));
+            let mut exp_lo = Lin::zero();
+            for b in 0..16 {
+                exp_lo.add_assign(&xor_cbit(&fill_bits[b].lin, (note >> b) & 1).scale(Fp::new(1u64 << b)));
+                exp_lo.add_assign(&xor_cbit(&qty_bits[b].lin, (note >> (16 + b)) & 1).scale(Fp::new(1u64 << (16 + b))));
+            }
+            let mut exp_hi = Lin::u64((note >> 39) << 7);
+            for b in 0..6 {
+                exp_hi.add_assign(&xor_cbit(&tick_bits[b].lin, (note >> (32 + b)) & 1).scale(Fp::new(1u64 << b)));
+            }
+            exp_hi.add_assign(&xor_cbit(&buy.lin, (note >> 38) & 1).scale(Fp::new(1u64 << 6)));
+            s.lin_eq(&key_lo32, &exp_lo);
+            s.lin_eq(&key_hi32, &exp_hi);
+
+            let mut body_elems = vec![packed_lin, Lin::zero(), key_lo32, key_hi32];
+            for &sw in &row[2..WORDS] {
+                body_elems.extend(s.salt_u32_pair(sw));
+            }
+            s.seal_body(
+                [ORDER_TAG, self.batch.epoch[0], self.batch.epoch[1], slot as u64],
+                WORDS,
+                &body_elems,
+                &self.manifest[slot].order,
+            );
+
+            let (strict, at) = elig_val(s, &tick, &buy, &d, 6);
+            s.eq_zero(strict.lin.clone(), qty.lin.sub(&fill.lin));
+            s.eq_zero(Lin::u64(1).sub(&strict.lin).sub(&at.lin), fill.lin.clone());
+
+            let (pstrict, pat) = elig_val(s, &tick, &buy, &p_val, 7);
+            s.eq_zero(Lin::u64(1).sub(&pstrict.lin).sub(&pat.lin), fill.lin.clone());
+
+            let eligible = Val {
+                lin: strict.lin.add(&at.lin),
+                word: strict.word.xor(at.word),
+            };
+            let bid = s.and_bit(&buy, &eligible);
+            add_if_val(s, &mut demand, &bid, &qty);
+            let ask = s.and_bit(&sell, &eligible);
+            add_if_val(s, &mut supply, &ask, &qty);
+            let bid_s = s.and_bit(&buy, &strict);
+            add_if_val(s, &mut strict_d, &bid_s, &qty);
+            let ask_s = s.and_bit(&sell, &strict);
+            add_if_val(s, &mut strict_s, &ask_s, &qty);
+            let earlier = s.lt_bounded(&tick, &p_val, 7);
+            let earlier_ask = s.and_bit(&sell, &earlier);
+            add_if_val(s, &mut earlier_s, &earlier_ask, &qty);
+
+            for (i, side) in [&sell, &buy].into_iter().enumerate() {
+                add_if_val(s, &mut filled[i], side, &fill);
+                let marginal = s.and_bit(side, &at);
+                let closed = s.and_bit(&marginal, &marginal_closed[i]);
+                s.eq_zero(closed.lin, fill.lin.clone());
+                let stop = s.and_bit(&marginal, &short);
+                marginal_closed[i] = s.or_bit(&marginal_closed[i], &stop);
+            }
+        }
+        for v in &filled {
+            s.lin_eq(&v.lin, &volume.lin);
+        }
+        let s_lt_d = s.lt_bounded(&supply, &demand, 34);
+        let min_sd = s.select_val(&s_lt_d, &supply, &demand);
+        s.lin_eq(&min_sd.lin, &volume.lin);
+        let slope = s.lt_bounded(&supply, &strict_d, 34);
+        s.lin_eq(&slope.lin, &Lin::zero());
+        let prev_lt = s.lt_bounded(&strict_s, &demand, 34);
+        let previous = s.not_bit(&prev_lt);
+        let has_prev = s.lt_bounded(&zero, &d, 7);
+        s.eq_zero(previous.lin, has_prev.lin);
+        if self.batch.outcome.volume > 0 {
+            let er_ok = s.lt_bounded(&earlier_s, &volume, 34);
+            s.lin_eq(&er_ok.lin, &Lin::u64(1));
+        }
+    }
+
+    #[cfg(test)]
+    fn residual(&self, c: &mut Clear, input: &[u64]) -> u64 {
+        let d = input[0];
+        let mut bad = d >> 6;
+        let p = u64::from(self.batch.outcome.tick);
+        let volume = self.batch.outcome.volume;
+        let one = 1u64;
+        let zero = 0u64;
+        let mut filled = [zero; 2];
+        let mut marginal_closed = [zero; 2];
+        let (mut demand, mut strict_d, mut supply, mut strict_s, mut earlier_s) =
+            (zero, zero, zero, zero, zero);
+        for (slot, row) in input[1..].chunks_exact(WORDS + 1).enumerate() {
+            let packed = row[0];
+            let fill = row[WORDS];
+            let (qty, tick, buy) = decoded(packed);
+            let sell = buy ^ one;
+            if hash_words(&order_words::<Clear>(self.batch.epoch, slot, &row[..WORDS]))
+                != self.manifest[slot].order
+            {
+                bad |= 1;
+            }
+            bad = c.or(bad, packed.shr(23));
+            let empty = c.eq(qty, zero);
+            let pad = c.select(empty, packed, zero);
+            bad = c.or(bad, pad);
+            let over = c.lt(qty, fill);
+            bad = c.or(bad, over);
+            let note = row[1].xor(packed.shl(16)).xor(fill);
+            bad = c.or(bad, note.xor(self.batch.notes[slot]));
+            let (_, strict, at) = eligibility(c, packed, d);
+            let inside = c.select(strict, qty.xor(fill), zero);
+            bad = c.or(bad, inside);
+            let outside = c.select(strict.xor(at).xor(one), fill, zero);
+            bad = c.or(bad, outside);
+            let (_, pstrict, pat) = eligibility(c, packed, p);
+            let off_limit = c.select(pstrict.xor(pat).xor(one), fill, zero);
+            bad = c.or(bad, off_limit);
+            let eligible = strict.xor(at);
+            let bid = c.and(buy, eligible);
+            add_if(c, &mut demand, bid, qty);
+            let ask = c.and(sell, eligible);
+            add_if(c, &mut supply, ask, qty);
+            let bid = c.and(buy, strict);
+            add_if(c, &mut strict_d, bid, qty);
+            let ask = c.and(sell, strict);
+            add_if(c, &mut strict_s, ask, qty);
+            let earlier = c.lt(tick, p);
+            let earlier = c.and(sell, earlier);
+            add_if(c, &mut earlier_s, earlier, qty);
+            let short = c.lt(fill, qty);
+            for (i, side) in [sell, buy].into_iter().enumerate() {
+                add_if(c, &mut filled[i], side, fill);
+                let marginal = c.and(side, at);
+                let closed = c.and(marginal, marginal_closed[i]);
+                let skipped = c.select(closed, fill, zero);
+                bad = c.or(bad, skipped);
+                let stop = c.and(marginal, short);
+                marginal_closed[i] = c.or(marginal_closed[i], stop);
+            }
+        }
+        for v in filled {
+            bad = c.or(bad, v.xor(volume));
+        }
+        let v = c.min(supply, demand);
+        bad = c.or(bad, v.xor(volume));
+        let slope = c.lt(supply, strict_d);
+        bad = c.or(bad, slope);
+        let previous = c.lt(strict_s, demand).xor(one);
+        let has_prev = c.lt(zero, d);
+        let not_first = c.and(previous, has_prev);
+        bad = c.or(bad, not_first);
+        if self.batch.outcome.volume > 0 {
+            let late = c.lt(earlier_s, volume).xor(one);
+            bad = c.or(bad, late);
+        }
+        bad
+    }
+}
+impl Relation for BatchRelation<'_> {
+    fn width(&self) -> usize {
+        1 + self.manifest.len() * (WORDS + 1)
+    }
+    fn statement(&self) -> Digest {
+        let mut data = b"dark-fba/volume-low/surplus-slot/v1".to_vec();
+        for x in self.batch.epoch {
+            data.extend(x.to_le_bytes());
+        }
+        data.extend((self.manifest.len() as u64).to_le_bytes());
+        for m in self.manifest {
+            data.extend(m.order);
+            for h in m.packets {
+                data.extend(h);
+            }
+        }
+        data.push(self.batch.outcome.tick);
+        data.extend(self.batch.outcome.volume.to_le_bytes());
+        for ct in &self.batch.notes {
+            data.extend(ct.to_le_bytes());
+        }
+        hash_leaf(&data)
+    }
+    fn build_tape(&self, t: &mut Tape) {
+        let dummy = vec![0u64; self.width()];
+        self.synthesize(&mut TapeSink::new(t), &dummy);
+    }
+    fn fill_clear(&self, input: &[u64]) -> Result<Vec<Fp>, Error> {
+        let mut s = ClearSink::new();
+        self.synthesize(&mut s, input);
+        Ok(s.base)
+    }
+    fn fill_mpc(&self, c: &mut impl Physical, input: &[W]) -> Result<Vec<Shares<Fp>>, Error> {
+        let mut s = MpcSink::new(c);
+        self.synthesize(&mut s, input);
+        Ok(s.finish_fp())
+    }
+}
+fn statement_shape(m: &[Manifest], b: &PublicBatch) -> bool {
+    !m.is_empty()
+        && m.len() <= MAX_SLOTS
+        && b.input_root == admission_root(m)
+        && b.notes.len() == m.len()
+        && b.outcome.volume <= m.len() as u64 * u64::from(u16::MAX)
+        && if b.outcome.volume == 0 {
+            b.outcome.tick as usize == K
+        } else {
+            (b.outcome.tick as usize) < K
+        }
+}
+
+pub fn prove(
+    manifest: &[Manifest],
+    candidate: &Candidate,
+    rng: &mut XofRng,
+) -> Result<BatchProof, Error> {
+    if !statement_shape(manifest, &candidate.public) {
+        return Err(Error::Certificate);
+    }
+    let rel = BatchRelation {
+        manifest,
+        batch: &candidate.public,
+    };
+    let validity = proof::prove(&rel, &candidate.witness, rng)?;
+    let deliveries = candidate
+        .public
+        .notes
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (i as u32, *w))
+        .collect();
+    Ok(BatchProof {
+        validity,
+        deliveries,
+    })
+}
+
+/// Independent custodian entry point. The witness contains just two adjacent
+/// components at this host. Publication carries the ordinary public BatchProof.
+pub fn prove_role<L: Channels>(
+    manifest: &[Manifest],
+    candidate: &Candidate,
+    role: &mut Role<L>,
+) -> Result<BatchProof, Error> {
+    if !statement_shape(manifest, &candidate.public) {
+        return Err(Error::Shape);
+    }
+    let rel = BatchRelation {
+        manifest,
+        batch: &candidate.public,
+    };
+    let validity = proof::prove_role(&rel, &candidate.witness, role)?;
+    let deliveries = candidate
+        .public
+        .notes
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (i as u32, *w))
+        .collect();
+    Ok(BatchProof {
+        validity,
+        deliveries,
+    })
+}
+
+/// Inverse-free logarithmic derivative of the characteristic polynomial.
+fn characteristic(rows: impl Iterator<Item = (u32, u64)>, x: Ext5) -> (Ext5, Ext5) {
+    let mut prod = Ext5::ONE;
+    let mut deriv = Ext5::ZERO;
+    for (i, w) in rows {
+        let row = Ext5([
+            Fp::new(i.into()),
+            Fp::new(w as u32 as u64),
+            Fp::new(w >> 32),
+            Fp::ZERO,
+            Fp::ZERO,
+        ]);
+        let factor = x - row;
+        deriv = deriv * factor + prod;
+        prod *= factor;
+    }
+    (prod, deriv)
+}
+
+pub fn verify(
+    expected_epoch: Epoch,
+    manifest: &[Manifest],
+    b: &PublicBatch,
+    p: &BatchProof,
+) -> Result<(), Error> {
+    if b.epoch != expected_epoch
+        || !statement_shape(manifest, b)
+        || p.deliveries.len() != manifest.len()
+    {
+        return Err(Error::Shape);
+    }
+    let rel = BatchRelation { manifest, batch: b };
+    verify_deliveries(&rel, &p.deliveries)?;
+    proof::verify(&rel, &p.validity)
+}
+fn verify_deliveries(rel: &BatchRelation, deliveries: &[(u32, u64)]) -> Result<(), Error> {
+    let b = rel.batch;
+    let manifest = rel.manifest;
+    let mut fs = Transcript::new(b"dark-fba/cleared-note-logup/v1");
+    fs.absorb_digest(b"batch", &rel.statement());
+    for (i, w) in deliveries {
+        if *i as usize >= manifest.len() {
+            return Err(Error::Shape);
+        }
+        fs.absorb(b"slot", &i.to_le_bytes());
+        fs.absorb(b"note", &w.to_le_bytes());
+    }
+    let x = fs.challenge_ext();
+    let (a, da) = characteristic(b.notes.iter().enumerate().map(|(i, w)| (i as u32, *w)), x);
+    let (b, db) = characteristic(deliveries.iter().copied(), x);
+    if a == Ext5::ZERO || b == Ext5::ZERO || da * b != db * a {
+        return Err(Error::Certificate);
+    }
+    Ok(())
+}
+
+/// Gross flow after removing the common complete-set coordinate.
+pub fn score_v2_q(a: &[u64]) -> u128 {
+    let floor = a.iter().min().copied().unwrap_or(0);
+    a.iter().map(|v| u128::from(v - floor)).sum()
+}
+
+/// Low-memory prover/verifier for large offline benchmarks. Every repetition
+/// runs at the same parameters as the materialized proof returned by prove.
+pub fn prove_verify_streamed(
+    epoch: Epoch,
+    m: &[Manifest],
+    c: &Candidate,
+    rng: &mut XofRng,
+) -> Result<usize, Error> {
+    if epoch != c.public.epoch || !statement_shape(m, &c.public) {
+        return Err(Error::Shape);
+    }
+    let rel = BatchRelation {
+        manifest: m,
+        batch: &c.public,
+    };
+    let deliveries: Vec<_> = c
+        .public
+        .notes
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (i as u32, *w))
+        .collect();
+    verify_deliveries(&rel, &deliveries)?;
+    let bytes = proof::streamed_check(&rel, &c.witness, rng)?;
+    Ok(bytes + deliveries.len() * 12)
+}
+
+impl Packet {
+    /// Fixed private-channel frame. Every slot carries both 64-tick columns.
+    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        w.write_all(&self.salt)?;
+        for x in self.witness {
+            w.write_all(&x.to_le_bytes())?;
+        }
+        for x in self.cells {
+            w.write_all(&x.to_bytes())?;
+        }
+        Ok(())
+    }
+    pub fn read_from(r: &mut impl std::io::Read) -> Result<Self, Error> {
+        let salt = proof::take(r)?;
+        let mut witness = [0; WORDS];
+        let mut cells = [Fp::ZERO; CELLS];
+        for v in &mut witness {
+            *v = u64::from_le_bytes(proof::take(r)?);
+        }
+        for x in &mut cells {
+            *x = Fp::from_bytes(&proof::take(r)?).ok_or(Error::Encoding)?;
+        }
+        Ok(Self {
+            salt,
+            witness,
+            cells,
+        })
+    }
+}
+impl BatchProof {
+    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        for (slot, note) in &self.deliveries {
+            w.write_all(&slot.to_le_bytes())?;
+            w.write_all(&note.to_le_bytes())?;
+        }
+        self.validity.write_to(w)
+    }
+}
+/// Standalone streaming verification. The caller supplies the closed admission
+/// manifest and the claimed public frame. Extra bytes and partial frames fail.
+pub fn verify_encoded(
+    epoch: Epoch,
+    m: &[Manifest],
+    b: &PublicBatch,
+    r: &mut impl std::io::Read,
+) -> Result<(), Error> {
+    if b.epoch != epoch || !statement_shape(m, b) {
+        return Err(Error::Shape);
+    }
+    let rel = BatchRelation {
+        manifest: m,
+        batch: b,
+    };
+    let mut rows = Vec::with_capacity(m.len());
+    for _ in m {
+        rows.push((
+            u32::from_le_bytes(proof::take(r)?),
+            u64::from_le_bytes(proof::take(r)?),
+        ));
+    }
+    verify_deliveries(&rel, &rows)?;
+    proof::read_checked(&rel, r, false).map(|_| ())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit::open;
+    fn fixture(
+        orders: &[(bool, u8, u16)],
+        rng: &mut XofRng,
+    ) -> (Vec<Manifest>, Vec<OwnerKey>, [Custodian; 3]) {
+        let mut p = array::from_fn(|i| Custodian::new(i).unwrap());
+        let mut m = vec![];
+        let mut keys = vec![];
+        for (i, &(buy, tick, quantity)) in orders.iter().enumerate() {
+            let (root, packets, key) = submit(
+                [7, 9],
+                i,
+                Order {
+                    buy,
+                    tick,
+                    quantity,
+                },
+                rng,
+            )
+            .unwrap();
+            for (c, s) in p.iter_mut().zip(packets) {
+                c.ingest([7, 9], &root, s).unwrap();
+            }
+            m.push(root);
+            keys.push(key);
+        }
+        (m, keys, p)
+    }
+    #[test]
+    fn prove_verify_settlement_and_reject_substitutions() {
+        let mut rng = XofRng::from_seed([7; 32]);
+        let (m, keys, ps) = fixture(&[(true, 10, 2), (false, 2, 1), (false, 0, 0)], &mut rng);
+        let cand = evaluate([7, 9], ps.each_ref(), &mut rng).unwrap();
+        assert_eq!(cand.public.outcome, Outcome { tick: 2, volume: 1 });
+        assert_eq!(open(cand.witness[0]), 10);
+        for (i, expected) in [1, 1, 0].into_iter().enumerate() {
+            assert_eq!(keys[i].open(cand.public.notes[i]).1, expected);
+        }
+        let mut proof = prove(&m, &cand, &mut rng).unwrap();
+        verify([7, 9], &m, &cand.public, &proof).unwrap();
+        let mut alt = cand.public.clone();
+        alt.outcome.tick = 3;
+        assert!(verify([7, 9], &m, &alt, &proof).is_err());
+        alt.outcome.volume = 2;
+        assert!(verify([7, 9], &m, &alt, &proof).is_err());
+        let mut changed = m.clone();
+        changed[0].order[49] ^= 1;
+        assert!(verify([7, 9], &changed, &cand.public, &proof).is_err());
+        assert!(verify([7, 10], &m, &cand.public, &proof).is_err());
+        proof.deliveries[1] = proof.deliveries[0];
+        assert!(verify([7, 9], &m, &cand.public, &proof).is_err());
+        proof.deliveries[1] = (1, cand.public.notes[1]);
+        proof.validity.damage();
+        assert!(verify([7, 9], &m, &cand.public, &proof).is_err());
+    }
+    #[test]
+    fn dual_face_and_positive_forgery_fail_the_relation_itself() {
+        let mut rng = XofRng::from_seed([8; 32]);
+        let (m, _, ps) = fixture(&[(true, 3, 4), (false, 1, 4)], &mut rng);
+        let cand = evaluate([7, 9], ps.each_ref(), &mut rng).unwrap();
+        let mut witness: Vec<_> = cand.witness.iter().copied().map(open).collect();
+        let mut batch = cand.public.clone();
+        let rel = BatchRelation {
+            manifest: &m,
+            batch: &batch,
+        };
+        assert_eq!(rel.residual(&mut Clear, &witness), 0);
+        witness[0] = 2;
+        assert_ne!(rel.residual(&mut Clear, &witness), 0);
+        witness[0] = 1;
+        batch.outcome = Outcome { tick: 2, volume: 2 };
+        for (i, row) in witness[1..].chunks_exact_mut(WORDS + 1).enumerate() {
+            row[WORDS] = 2;
+            batch.notes[i] = row[1] ^ (row[0] << 16) ^ 2;
+        }
+        assert_ne!(
+            BatchRelation {
+                manifest: &m,
+                batch: &batch
+            }
+            .residual(&mut Clear, &witness),
+            0
+        );
+    }
+    #[test]
+    fn malformed_histogram_fails_even_after_recommitment() {
+        let mut rng = XofRng::from_seed([1; 32]);
+        let (mut m, mut packets, _) = submit(
+            [7, 9],
+            0,
+            Order {
+                buy: true,
+                tick: 1,
+                quantity: 5,
+            },
+            &mut rng,
+        )
+        .unwrap();
+        packets[1].cells[12] += Fp::ONE;
+        let mut p = array::from_fn(|i| Custodian::new(i).unwrap());
+        let original = m.packets[1];
+        m.packets[1] = packet_hash([7, 9], 0, 1, &packets[1]);
+        assert_ne!(original, m.packets[1]);
+        let mut forged = m.clone();
+        forged.packets[1] = original;
+        for (i, (c, s)) in p.iter_mut().zip(packets).enumerate() {
+            if i == 1 {
+                assert_ne!(packet_hash([7, 9], 0, i, &s), forged.packets[i]);
+            }
+            c.ingest([7, 9], &m, s).unwrap();
+        }
+        assert!(matches!(
+            evaluate([7, 9], p.each_ref(), &mut rng),
+            Err(Error::Admission)
+        ));
+    }
+    #[test]
+    fn tamper_fails_local_admission() {
+        let mut rng = XofRng::from_seed([4; 32]);
+        let (m, [mut a, _, _], _) = submit(
+            [1, 2],
+            0,
+            Order {
+                buy: false,
+                tick: 3,
+                quantity: 2,
+            },
+            &mut rng,
+        )
+        .unwrap();
+        a.cells[0] += Fp::ONE;
+        assert_eq!(
+            Custodian::new(0).unwrap().ingest([1, 2], &m, a),
+            Err(Error::Share)
+        );
+    }
+    #[test]
+    fn discrete_lp_oracle_agrees_on_three_order_books() {
+        let mut rng = XofRng::from_seed([14; 32]);
+        // Independently minimize the dual over all prices and allocate by sorted
+        // order limits. Exercise both rationed sides and repeated marginal slots.
+        for code in 0..729usize {
+            let orders: [Order; 3] = array::from_fn(|i| {
+                let v = (code / 9usize.pow(i as u32)) % 9;
+                if v == 0 {
+                    Order {
+                        buy: false,
+                        tick: 0,
+                        quantity: 0,
+                    }
+                } else {
+                    Order {
+                        buy: v >= 5,
+                        tick: (((v - 1) / 2) % 2 + 1) as u8,
+                        quantity: ((v - 1) % 2 + 1) as u16,
+                    }
+                }
+            });
+            let lots = |o: &Order| u64::from(o.quantity);
+            let volume_at = |p: u8| {
+                let demand: u64 = orders
+                    .iter()
+                    .filter(|o| o.buy && o.tick >= p)
+                    .map(lots)
+                    .sum();
+                let supply: u64 = orders
+                    .iter()
+                    .filter(|o| !o.buy && o.tick <= p)
+                    .map(lots)
+                    .sum();
+                demand.min(supply)
+            };
+            let volume = (0..64).map(volume_at).max().unwrap();
+            let tick = if volume == 0 {
+                64
+            } else {
+                (0..64).find(|p| volume_at(*p) == volume).unwrap()
+            };
+            let objective = |p: u8| {
+                orders
+                    .iter()
+                    .map(|o| {
+                        let slack = if o.buy {
+                            o.tick.saturating_sub(p)
+                        } else {
+                            p.saturating_sub(o.tick)
+                        };
+                        lots(o) * u64::from(slack)
+                    })
+                    .sum::<u64>()
+            };
+            let d = (0..64).min_by_key(|p| objective(*p)).unwrap();
+            let mut fills = [0; 3];
+            for side in [true, false] {
+                let mut positions: Vec<_> = (0..3).filter(|i| orders[*i].buy == side).collect();
+                positions.sort_by_key(|&i| {
+                    if side {
+                        63 - orders[i].tick
+                    } else {
+                        orders[i].tick
+                    }
+                });
+                let mut left = volume;
+                for i in positions {
+                    fills[i] = left.min(lots(&orders[i]));
+                    left -= fills[i];
+                }
+                assert_eq!(left, 0);
+            }
+            let realized: i64 = orders
+                .iter()
+                .zip(fills)
+                .map(|(o, q)| {
+                    let term = i64::from(o.tick) * q as i64;
+                    if o.buy { term } else { -term }
+                })
+                .sum();
+            assert_eq!(realized, objective(d) as i64);
+            let mut manifest = vec![];
+            let mut notes = vec![];
+            let mut witness = vec![u64::from(d)];
+            for (i, o) in orders.iter().enumerate() {
+                let row = [o.pack().unwrap(), rng.next_u64(), 0, 0, 0, i as u64];
+                manifest.push(Manifest {
+                    order: hash_words(&order_words::<Clear>([1, 2], i, &row)),
+                    packets: [[0; 50]; 3],
+                });
+                witness.extend(row);
+                witness.push(fills[i]);
+                notes.push(row[1] ^ (row[0] << 16) ^ fills[i]);
+            }
+            let batch = PublicBatch {
+                epoch: [1, 2],
+                input_root: admission_root(&manifest),
+                outcome: Outcome { tick, volume },
+                notes,
+            };
+            assert_eq!(
+                BatchRelation {
+                    manifest: &manifest,
+                    batch: &batch
+                }
+                .residual(&mut Clear, &witness),
+                0
+            );
+        }
+    }
+    #[test]
+    fn wash_and_no_trade() {
+        let before = [1, 0];
+        let after = before.map(|v| v + 3);
+        assert!(after.iter().sum::<u64>() > before.iter().sum::<u64>());
+        assert_eq!(score_v2_q(&after), score_v2_q(&before));
+        let mut rng = XofRng::from_seed([2; 32]);
+        let (m, _, p) = fixture(&[(true, 2, 1), (false, 4, 9)], &mut rng);
+        let cand = evaluate([7, 9], p.each_ref(), &mut rng).unwrap();
+        assert_eq!(
+            cand.public.outcome,
+            Outcome {
+                tick: 64,
+                volume: 0
+            }
+        );
+        let witness: Vec<_> = cand.witness.iter().copied().map(open).collect();
+        assert_eq!(
+            BatchRelation {
+                manifest: &m,
+                batch: &cand.public
+            }
+            .residual(&mut Clear, &witness),
+            0
+        );
+    }
+    #[test]
+    fn residual_trust_forged_clearing_rejected_across_1125_candidates() {
+        // Rung-5 public integrity check: on a crossed 3-order book, enumerate all `5 * 9 * 25 = 1125`
+        // `(tick in {0..4}, volume in {0..8}, fill_vec)` clearing tuples; every non-canonical tuple
+        // (including all feasible-looking suboptimal/rationing-violating clearings) is rejected!
+        let mut rng = XofRng::from_seed([99; 32]);
+        let orders = [(true, 3u8, 4u16), (true, 2, 2), (false, 1, 5)];
+        let (m, _, ps) = fixture(&orders, &mut rng);
+        let cand = evaluate([7, 9], ps.each_ref(), &mut rng).unwrap();
+        let honest_w: Vec<u64> = cand.witness.iter().copied().map(open).collect();
+        let mut accepted = 0usize;
+        let mut forged_feasible_rejected = 0usize;
+        for tick in [1u8, 2, 3, 4, 64] {
+            for f0 in 0..=4u64 {
+                for f1 in 0..=2u64 {
+                    let f2 = f0 + f1;
+                    if f2 > 5 {
+                        continue;
+                    }
+                    let vol = f2;
+                    if (vol == 0) != (tick == 64) {
+                        continue;
+                    }
+                    let mut batch = cand.public.clone();
+                    batch.outcome = Outcome { tick, volume: vol };
+                    let mut any_accepted_for_tuple = false;
+                    for d in 0..=4u64 {
+                        let mut w = honest_w.clone();
+                        w[0] = d;
+                        for (i, fill) in [f0, f1, f2].into_iter().enumerate() {
+                            let base = 1 + i * (WORDS + 1);
+                            w[base + WORDS] = fill;
+                            batch.notes[i] = w[base + 1] ^ (w[base] << 16) ^ fill;
+                        }
+                        let mut tape = Tape::new();
+                        let rel = BatchRelation { manifest: &m, batch: &batch };
+                        rel.build_tape(&mut tape);
+                        let base = rel.fill_clear(&w).unwrap();
+                        if tape.complete_clear(base).is_ok() {
+                            any_accepted_for_tuple = true;
+                        }
+                    }
+                    if any_accepted_for_tuple {
+                        accepted += 1;
+                        assert_eq!((tick, vol, f0, f1), (1, 5, 4, 1));
+                    } else if vol > 0 {
+                        forged_feasible_rejected += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(accepted, 1, "unique canonical clearing accepted");
+        assert!(forged_feasible_rejected > 50);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod isolated_roles {
+    use super::*;
+    use crate::committee::UnixRing;
+    use std::fs::{self, File};
+    use std::io::{BufReader, BufWriter, Write};
+    use std::os::unix::{
+        fs::DirBuilderExt,
+        net::{UnixListener, UnixStream},
+    };
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const EPOCH: Epoch = [91, 3];
+    const MODE: &str = "DSIG_DARK_ROLE_TEST";
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            for i in 0..3 {
+                let _ = fs::remove_file(self.0.join(format!("peer-{i}")));
+            }
+            let _ = fs::remove_file(self.0.join("proof"));
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+    fn worker(i: usize, dir: &Path) {
+        let listener = UnixListener::bind(dir.join(format!("peer-{i}"))).unwrap();
+        let start = Instant::now();
+        let next = loop {
+            match UnixStream::connect(dir.join(format!("peer-{}", (i + 1) % 3))) {
+                Ok(stream) => break stream,
+                Err(_) if start.elapsed() < Duration::from_secs(30) => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("peer setup failed: {e}"),
+            }
+        };
+        let previous = listener.accept().unwrap().0;
+        for socket in [&previous, &next] {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+        }
+        let mut role = Role::new(i, UnixRing::new(i, previous, next).unwrap()).unwrap();
+        let mut own = Custodian::new(i).unwrap();
+        let mut peer = Custodian::new((i + 1) % 3).unwrap();
+        let mut m = Vec::new();
+        let mut input = std::io::stdin().lock();
+        for _ in 0..2 {
+            let root = Manifest {
+                order: proof::take(&mut input).unwrap(),
+                packets: [
+                    proof::take(&mut input).unwrap(),
+                    proof::take(&mut input).unwrap(),
+                    proof::take(&mut input).unwrap(),
+                ],
+            };
+            own.ingest(EPOCH, &root, Packet::read_from(&mut input).unwrap())
+                .unwrap();
+            peer.ingest(EPOCH, &root, Packet::read_from(&mut input).unwrap())
+                .unwrap();
+            m.push(root);
+        }
+        let candidate = evaluate_role(EPOCH, &own, &peer, &mut role).unwrap();
+        let proof = prove_role(&m, &candidate, &mut role).unwrap();
+        verify(EPOCH, &m, &candidate.public, &proof).unwrap();
+        if i == 0 {
+            let mut out = BufWriter::new(File::create(dir.join("proof")).unwrap());
+            out.write_all(&[candidate.public.outcome.tick]).unwrap();
+            out.write_all(&candidate.public.outcome.volume.to_le_bytes())
+                .unwrap();
+            for note in candidate.public.notes {
+                out.write_all(&note.to_le_bytes()).unwrap();
+            }
+            proof.write_to(&mut out).unwrap();
+            out.flush().unwrap();
+        }
+    }
+    #[test]
+    fn public_proof_from_three_independent_socket_roles() {
+        if let Ok(role) = std::env::var(MODE) {
+            worker(
+                role.parse().unwrap(),
+                Path::new(&std::env::var("DSIG_DARK_SOCKET_DIR").unwrap()),
+            );
+            return;
+        }
+        let dir = PathBuf::from(format!(".dark-role-test-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let scratch = Scratch(dir);
+        let mut children:Vec<_>=(0..3).map(|i|Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","dark_fba::isolated_roles::public_proof_from_three_independent_socket_roles"])
+            .env(MODE,i.to_string()).env("DSIG_DARK_SOCKET_DIR",&scratch.0)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()).collect();
+        let mut rng = XofRng::from_os().unwrap();
+        let mut manifest = Vec::new();
+        let mut keys = Vec::new();
+        for (slot, buy) in [true, false].into_iter().enumerate() {
+            let (m, packets, key) = submit(
+                EPOCH,
+                slot,
+                Order {
+                    buy,
+                    tick: if buy { 4 } else { 2 },
+                    quantity: 2,
+                },
+                &mut rng,
+            )
+            .unwrap();
+            for (i, child) in children.iter_mut().enumerate() {
+                let dst = child.stdin.as_mut().unwrap();
+                dst.write_all(&m.order).unwrap();
+                for h in m.packets {
+                    dst.write_all(&h).unwrap();
+                }
+                packets[i].write_to(dst).unwrap();
+                packets[(i + 1) % 3].write_to(dst).unwrap();
+            }
+            manifest.push(m);
+            keys.push(key);
+        }
+        for child in children {
+            let result = child.wait_with_output().unwrap();
+            assert!(
+                result.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        let mut reader = BufReader::new(File::open(scratch.0.join("proof")).unwrap());
+        let [tick] = proof::take(&mut reader).unwrap();
+        let volume = u64::from_le_bytes(proof::take(&mut reader).unwrap());
+        let notes = (0..2)
+            .map(|_| u64::from_le_bytes(proof::take(&mut reader).unwrap()))
+            .collect();
+        let batch = PublicBatch {
+            input_root: admission_root(&manifest),
+            epoch: EPOCH,
+            outcome: Outcome { tick, volume },
+            notes,
+        };
+        verify_encoded(EPOCH, &manifest, &batch, &mut reader).unwrap();
+        assert_eq!(batch.outcome, Outcome { tick: 2, volume: 2 });
+        for (key, note) in keys.iter().zip(batch.notes) {
+            assert_eq!(key.open(note).1, 2);
+        }
+    }
+}

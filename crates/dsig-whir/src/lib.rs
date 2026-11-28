@@ -1,0 +1,35 @@
+//! Multilinear WHIR (Arnon, Chiesa, Fenzi, Yogev, ePrint 2024/1586) over `F_p`,
+//! `p = 2^61 - 2^54 + 1`, with challenges in `E = F_p[X]/(X^5 - X - 5)`: a polynomial
+//! commitment to base-field hypercube tables, opened at points of `E^n`, rate `1/2` at the
+//! start, TurboSHAKE256 Merkle trees with 400-bit digests, no proof-of-work grinding, and
+//! honest-verifier zero knowledge on by default ([`zk`]).
+//!
+//! ```text
+//! let params = WhirParams::new(n, true)?;                    // schedule from the calculator
+//! let (commitment, state) = commit_os(&params, &evals)?;
+//! let proof = open(&params, state, &claims, &mut transcript)?;
+//! verify(&params, &commitment, &claims, &proof, &mut transcript)?;
+//! ```
+//!
+//! The security numbers come from [`schedule`]; the regime in force is in
+//! `params.schedule.config.regime`.
+
+#![deny(warnings)]
+
+pub mod domain;
+pub mod merkle;
+pub mod params;
+pub mod proof;
+pub mod prover;
+pub mod schedule;
+pub mod stack;
+pub mod sumcheck;
+pub mod verifier;
+pub mod zk;
+
+pub use params::WhirParams;
+pub use proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
+pub use prover::{ProverState, commit, commit_os, open};
+pub use schedule::{Config, Regime, Schedule, ScheduleError};
+pub use stack::{column_vars, stack_columns, stacked_point};
+pub use verifier::verify;
