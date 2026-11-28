@@ -83,9 +83,15 @@ pub fn add_ext_term(w: &mut [Ext5], coef: Ext5, point: &[Ext5]) {
     let width = lo.len();
     crate::domain::for_each_block_mut(w, width, 1 << 12, |off, part| {
         for (k, row) in part.chunks_exact_mut(width).enumerate() {
-            let s = coef * hi[off / width + k];
+            let h = hi[off / width + k];
+            if h == Ext5::ZERO {
+                continue;
+            }
+            let s = coef * h;
             for (o, l) in row.iter_mut().zip(&lo) {
-                *o += s * *l;
+                if *l != Ext5::ZERO {
+                    *o += s * *l;
+                }
             }
         }
     });
