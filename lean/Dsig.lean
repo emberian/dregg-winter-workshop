@@ -41,6 +41,7 @@ import Dsig.Emit.NfaSpec
 import Dsig.Emit.CertLpDescriptors
 import Dsig.Emit.RealCryptoDescriptors
 import Dsig.Emit.Relations
+import Dsig.Emit.WotsMerkleWiring
 import Dsig.Emit.Kat
 import Dsig.Compiler.Rvsdg
 import Dsig.Compiler.SlottedEgraph
