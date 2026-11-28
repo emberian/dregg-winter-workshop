@@ -75,7 +75,7 @@
   #v(8pt)
   #block(inset: (x: 14pt))[
     #set par(justify: true, leading: 0.45em)
-    *Abstract.* Linear-recurrence memory adapters—such as Gated DeltaNet (`GDN`) fast-weight matrices $S_t in ZZ^(d times d)$—enable continual test-time personalization while keeping dense transformer backbone weights frozen. Custodially splitting $S_t$ across $c$ servers with threshold confidentiality and public execution integrity faces three obstacles: threshold BFV decrypts full-ring ciphertexts at every nonlinear crossing (`66.50 s/step` measured for $16 times 128 times 128$ fast weights), published interval-encoded Homomorphic Secret Sharing (`HSS`) schemes suffer rounding cliffs and unexamined algebraic key-recovery flaws, and proving $T$-step recurrences in zero knowledge naively materializes $O(T d^2)$ state witnesses. We first exhibit four constructive cryptanalytic falsifiers: first-axis secrets fail to commute across Gentry–Lee trace contraction (`T0`), tensoring $Y^128 + 1$ with a power-of-two subring $W^32 + 1$ admits a keyless norm-preserving ring split into 32 degree-128 RLWE projections (`C2`), 1D transpose key-switching leaks $n - 1$ secret coordinates directly (`T2b`), and three-party local rounding fails on $1 slash 4$ of coordinates while static-key boundary passes leak half-spaces even on zero-error steps (`R1`, `R2`). We repair custody via odd-conductor _Traced-Axis Matrix-HSS_ (`TM-HSS`) over the index-7 Gaussian-period subring $C_127^((7))$ ($deg_W = 18, N_"sec" = "4,608", gcd(512, 127) = 1$), achieving exact zero-NTT matrix contractions under an explicit cross-axis KDM assumption, paired with one-round zero-oracle `Po2` carry rounding (`2026/1058`) and a Riesel-slice $FF_(p_61) -> ZZ_q$ share lift over $p_61 = 2^61 - 2^54 + 1$. For public integrity, a _rank-one reverse-time adjoint_ verifier checks all $T$ state transitions and readouts in $O(d^2 + T d)$ operations (`128×` state-witness compression at $d = 128$) over the quintic challenge field $"B61Ext5" = FF_(p_61)[X] slash (X^5 - X - 5)$. Core algebra, hardware reduction, carry rounding, adjoint completeness, and literature falsifiers are mechanized in 42 `#guard_msgs`-audited Lean 4 theorems (`v4.35.0`, zero Mathlib, `0 sorry`). On an Intel Core `i9-12900`, eliminating the `32,768`-point NTT accelerates plastic GDN memory-adapter kernels by `109.9×` (`0.777 ms` vs. `85.362 ms`), while full modeled public-ZK epoch accounting (`Symphony` Ajtai folding + `WhirPcs61` + exact `D1b` LogUp) reaches `6.19–19.31 ms/step`.
+    *Abstract.* Linear-recurrence memory adapters—such as Gated DeltaNet (`GDN`) fast-weight matrices $S_t in ZZ^(d times d)$—enable continual test-time personalization while keeping dense transformer backbone weights frozen. Custodially splitting $S_t$ across $c$ servers with threshold confidentiality and public execution integrity faces three obstacles: threshold BFV decrypts full-ring ciphertexts at every nonlinear crossing (`66.50 s/step` measured for $16 times 128 times 128$ fast weights), published interval-encoded Homomorphic Secret Sharing (`HSS`) schemes suffer rounding cliffs and unexamined algebraic key-recovery flaws, and proving $T$-step recurrences in zero knowledge naively materializes $O(T d^2)$ state witnesses. We first exhibit four constructive cryptanalytic falsifiers: first-axis secrets fail to commute across Gentry–Lee trace contraction (`T0`), tensoring $Y^128 + 1$ with a power-of-two subring $W^32 + 1$ admits a keyless norm-preserving ring split into 32 degree-128 RLWE projections (`C2`), 1D transpose key-switching leaks $n - 1$ secret coordinates directly (`T2b`), and three-party local rounding fails on $1 slash 4$ of coordinates while static-key boundary passes leak half-spaces even on zero-error steps (`R1`, `R2`). We repair custody via odd-conductor _Traced-Axis Matrix-HSS_ (`TM-HSS`) over the index-7 Gaussian-period subring $C_127^((7))$ ($deg_W = 18, N_"sec" = "4,608", gcd(512, 127) = 1$), achieving exact zero-NTT matrix contractions under an explicit cross-axis KDM assumption, paired with one-round zero-oracle `Po2` carry rounding (`2026/1058`) and a Riesel-slice $FF_(p_61) -> ZZ_q$ share lift over $p_61 = 2^61 - 2^54 + 1$. For public integrity, a _rank-one reverse-time adjoint_ verifier checks all $T$ state transitions and readouts in $O(d^2 + T d)$ operations (`128×` state-witness compression at $d = 128$) over the quintic challenge field $"B61Ext5" = FF_(p_61)[X] slash (X^5 - X - 5)$. Core algebra, hardware reduction, carry rounding, adjoint completeness, and literature falsifiers are mechanized in 42 `#guard_msgs`-audited Lean 4 theorems (`v4.35.0`, zero Mathlib, `0 sorry`). Across three Landlock-isolated OS processes over Unix sockets (`d = 128, H = 16, T = 64`), end-to-end `Dark-GDN` custody achieves `95.084 ms/step` p50 (`699.4×` vs. `66.50 s` FHE, `180 B/step` amortized proof) under public keys (`pubk`) and `119.080 ms/step` p50 (`558.5×`) with zero cleartext $k_t$ or $u_t$ (`shk`), beating 1D `32,768`-NTT custody by `4.7×–7.9×` and compressing $T = 1024$ epoch witnesses `111,848×` (`2.0 GiB -> 19,200 B`, `10.72×` faster).
   ]
 ]
 
@@ -148,7 +148,7 @@ At the `Qwen3.5-0.8B` linear-attention geometry ($H = 16$ heads, $d = 128$), the
 2. *Repaired Odd-Conductor Bivariate `TM-HSS` (§4).* Placing the secret on the traced second axis over an odd-conductor Gaussian-period subring $cal(O)_W = C_127^((7))$ ($deg_W = 18, n_Y = 256, N_"sec" = "4,608", gcd(512, 127) = 1$) gives an exact commutation and secret-restoration law $((s(Y) u) cstar v) = u cstar (s(Y^(-1)) v)$ with *zero NTTs*, *zero `Switch_big` relinearization keys*, uniform ternary secrets, and two exact transpose modes (PRG-seeded 2D `Path A` and zero-key-switch alternating `Path B`), resting on an explicitly stated `Cross-Axis KDM-RLWE` assumption (or standard RLWE under leveled keys for bounded depth).
 3. *Zero-Oracle 3-Party Carry Rounding and Riesel-Slice Share Lift (§5).* Pairing divisible modulus $q = Delta dot p_61$ ($Delta = 2^27$) with Damgård et al. (`2026/1058`) [DKOP26] one-round `Po2` carry extraction eliminates the 3-party rounding cliff without trusted-dealer reconstruction. To close the reciprocal $FF_(p_61) -> ZZ_q$ wrap hazard (`Falsifier R_lift`), we construct a zero-oracle 3-party Riesel-61 7-bit top-slice share lift exploiting $516 dot 127 = 2^16 - 4$ and $p_61 equiv 1 (mod 2^27)$.
 4. *Rank-One Reverse-Time Adjoint Verifier and Reconciled Fixed-Point Budgets (§6).* By propagating a backward vector adjoint $a_(t-1) = m_(t-1) + alpha_t a_t$ over $"B61Ext5" = FF_(p_61)[X] slash (X^5 - X - 5)$ ($abs(E) approx 2^304.94$), we verify all $T$ matrix transitions and readouts in $O(d^2 + T d)$ operations without materializing $S_1, dots, S_(T-1)$. We reconcile fixed-point readout non-overflow (`P6`) jointly with HSS noise bounds (`P7`), pinning `SubChunk-2` ($q = 2^27 p_61$), `SubChunk-6` ($q = 2^64 p_61$), and division-free `WY` regimes alongside `Symphony` $Phi_81$ folding and exact `D1b` LogUp.
-5. *Mechanized Lean 4 Audit and Honest Decomposed Evaluation (§7).* We verify 42 theorems in standalone Lean 4 (`v4.35.0`, zero Mathlib, `0 sorry`), pinned via `#guard_msgs` to standard kernel axioms, and evaluate compiled Rust AVX2/AdvSIMD kernels separately from modeled full-epoch PCS costs.
+5. *Mechanized Lean 4 Audit and Multi-Process Custody Evaluation (§7).* We verify 42 theorems in standalone Lean 4 (`v4.35.0`, zero Mathlib, `0 sorry`), pinned via `#guard_msgs` to standard kernel axioms, and evaluate live 3-OS-process socket custody (`pubk` and zero-cleartext `shk`), epoch witness compression ($T = 1..1024$), and WAN RTT scaling (`0..30 ms`) separately from modeled `WhirPcs61` PCS openings.
 
 = Algebraic Substrate and Threat Model
 
@@ -187,7 +187,7 @@ We separate confidentiality during online MPC execution from integrity of the pu
 - *Unconditional $3$-of-$3$ public epoch integrity (post-commitment).* Before verification challenges are squeezed, custodians publish binding commitments to boundary states $(S_0, S_T)$ and step vectors ${(alpha_t, beta_t, k_t, v_t, p_t, u_t, q_t, y_t)}_(t=1)^T$. Even if *all three* custodians collude maliciously and adaptively re-propagate subsequent states from a forged intermediate value, the public verifier rejects except with soundness error $<= 2 slash abs(E) + epsilon_"PCS"$.
 - *Gate and query visibility regimes.* Because `GDN` gates $(alpha_t, beta_t)$ and keys $(k_t, q_t)$ derive from upstream layer activations, we distinguish three concrete regimes rather than silently assuming cleartext gates:
   1. *`G-Pub` (Public/committed gates & keys, private values/state):* $(alpha_t, beta_t, k_t, q_t)$ are public to custodians and committed to the verifier; $v_t, S_t, p_t, u_t, y_t$ are secret-shared. Online crossings touch strictly $2 H d = "4,096"$ rounding scalars and $H d = "2,048"$ lift scalars per step.
-  2. *`G-EncQuery` (Encrypted $k_t, q_t$, public scalar decay $alpha_t$):* Queries $k_t, q_t$ arrive encrypted under $s(Y^(-1))$ via `TM-HSS.Encrypt`, evaluated via dual-share `cstar` contractions (`2` MatVecs/head) with the *same* `4,096`-scalar vector crossing volume, plus Beaver dual-share updates (§5.2).
+  2. *`G-EncQuery` (Encrypted $k_t, q_t$, public scalar decay $alpha_t$):* Queries $k_t, q_t$ arrive as RLWE connector ciphertexts under $s(Y^(-1))$ via `TM-HSS.Encrypt`, evaluated via dual-share `cstar` contractions (`2` MatVecs/head) with `4,096` rounding + `2,048` lift scalars, plus rank-1 Beaver dual-share updates (§5.2)—instantiated in `validation/` both with public/committed $k_t$ (`pubk`) and with dual-shared $(share(k_t), share(u_t))$ exposing *zero cleartext $k_t, v_t,$ or $u_t$* to any custodian (`shk`).
   3. *`G-EncGate` (Encrypted scalar gate $alpha_t$):* If $alpha_t$ is also secret, computing $alpha_t S_(t-1)$ requires a ciphertext-by-share scalar-matrix multiplication across all $d^2$ state entries per head (`262,144` MACs/step) and forces sub-chunk/per-step rescaling on $S_t$.
 
 = Cryptanalytic Falsifiers and Literature Flaws
@@ -246,7 +246,7 @@ Under traced-axis `TM-HSS` (§4), transposing a matrix locally via $tau : X <-> 
   caption: [Cryptanalytic falsifiers and primary-source bugs uncovered, verified in Python/Lean 4, and repaired in this work.],
 ) <falstbl>
 
-Our primary-source audit of `2026/485` [KLLL26] additionally caught four specification bugs: (i) Construction 8 Eq. (5) flips signs to evaluate $"ct"_(s,x) dot (1, s)^top = -Delta(x, s x)^top + "err"$ (`okdm_2026_485_sign_erratum`), fixed by restoring `BKS19` signs; (ii) Algorithm 3 divides `ClearCoeff` by $2^S$ instead of $2^(log_2 S) = S$ (fixed on shares via exact floor identity $floor((u_0 + S w) slash S) - floor(u_0 slash S) = w$); (iii) §5.7 `SIMDMultTag` writes $x share(x)_1 + y share(y)_1$ for cross-term $x share(y)_1 + y share(x)_1$; and (iv) Construction 1 omits pre-rounding masking when $2 log_2 p < log_2 q$ (`168 < 266` bits), fixed at zero wire cost by adding $"PRF"_q (K, "id")$ prior to division. Separately, we mechanized the characteristic-2 zero-divisor bug in Wu et al. (`2025/1767`) [WZD+25] together with its Teichmüller $T'_i = zeta T_i$ unit inverse `0xaaaaaaaaaaaaaaab` $dot (2 + U)$ (`wu2025_char2_bug_and_teichmuller_fix`), and the Gentry–Szydlo autocorrelation leak $N h bar(h) equiv g bar(g) - delta h bar(h) (mod q)$ on ultraflat Littlewood NTRU secrets [GS02] (`f076_ultraflat_ntru_autocorrelation_leak`).
+Our primary-source audit of `2026/485` [KLLL26] additionally caught four specification bugs: (i) Construction 8 Eq. (5) flips signs to evaluate $"ct"_(s,x) dot (1, s)^top = -Delta(x, s x)^top + "err"$ (`okdm_2026_485_sign_erratum`), fixed by restoring `BKS19` signs; (ii) Algorithm 3 divides `ClearCoeff` by $2^S$ instead of $2^(log_2 S) = S$ (fixed on shares via exact floor identity $floor((u_0 + S w) slash S) - floor(u_0 slash S) = w$); (iii) §5.7 `SIMDMultTag` writes $x share(x)_1 + y share(y)_1$ for cross-term $x share(y)_1 + y share(x)_1$; and (iv) Construction 1 omits pre-rounding masking when $2 log_2 p < log_2 q$ (`168 < 266` bits), fixed at zero wire cost by adding $"PRF"_q (K, "id")$ prior to division. Separately, we mechanized the characteristic-2 zero-divisor bug in Wu et al. (`2025/1767`) [WZD+25] together with its Teichmüller $T'_i = zeta T_i$ unit inverse `0xaaaaaaaaaaaaaaab` $dot (2 + U)$ (`wu2025_char2_bug_and_teichmuller_fix`), and the Gentry–Szydlo autocorrelation leak $N h bar(h) equiv g bar(g) - delta h bar(h) (mod q)$ on ultraflat Littlewood NTRU secrets [GS02] (`f076_ultraflat_ntru_autocorrelation_leak`)—mirroring how public-rewrite "noise-free" group FHE (`GRAFHEN`) collapses under $"Aut"(T)$-orbit reduction (`HEnbane` [Dum26], `25.4 s` on $S_11$ and `37.7 s` on $"SL"_2 (343)$) and Todd–Coxeter coset enumeration (`Maverick` [GS26]).
 
 = Odd-Conductor Traced-Axis Matrix-HSS
 
@@ -365,7 +365,7 @@ To eliminate `Falsifier R1` and `Falsifier R2` across three custodians, we choos
   For any $Delta > 0, t > 0$, and $z_0 + z_1 + z_2 = x + k (Delta t)$ over $NN$, letting $q_c = floor(z_c slash Delta)$, $r_c = z_c mod Delta$, and $c = floor((r_0 + r_1 + r_2) slash Delta)$ satisfies $c <= 2$ and $(q_0 + q_1 + q_2 + c) mod t = floor(x slash Delta) mod t$, cancelling $k$ identically.
 ]
 
-Lean 4's `damgard_divisible_modulus_carry_rounding` proves the exact Euclidean carry identity. Computing $c$ securely *without* an oracle that sees $r_0, r_1, r_2$ uses Damgård et al.'s 1-round `Po2` conversion [DKOP26]: offline, a silent Ring-LPN Pseudorandom Correlation Generator (`PCG`) over Galois rings (`2025/1223` [LXYY25]—chosen specifically over constant-locality Goldreich `NC^0` maps because `F378` Corollary C.2 inverts $d$-local maps in $2^(o(n))$ time) deals shares of uniform $r in [0, Delta slash 2)$ and $b in {0, 1}$ across both $ZZ_Delta$ and $FF_(p_61)$. Online, custodian $c$ broadcasts the `27`-bit masked remainder $z_c = (x'_c + [r + (Delta slash 2) b]_Delta) mod Delta$ (`1` round). From $z_"pub" = sum_c z_c mod Delta$, parties read $b' = msb(z_"pub") = msb(e' + r) xor b$ and $y_"low" = z_"pub" mod (Delta slash 2)$, form $[e']_(p_61) = y_"low" + (Delta slash 2)[b xor b']_(p_61) - [r]_(p_61)$ locally (where $[b xor b'] = [b]$ if $b' = 0$ else $1 - [b]$), and output $y_c = (x'_c - [e']_(p_61)) dot Delta^(-1) mod p_61$. Because $e' + r in [0, Delta)$, no bit of $e'$ leaks ($0$ cliff TVD over unbounded steps).
+Lean 4's `damgard_divisible_modulus_carry_rounding` proves the exact Euclidean carry identity. Computing $c$ securely *without* an oracle that sees $r_0, r_1, r_2$ uses Damgård et al.'s 1-round `Po2` conversion [DKOP26]: offline, a silent Ring-LPN Pseudorandom Correlation Generator (`PCG`) over Galois rings (`2025/1223` [LXYY25]—chosen over constant-locality Goldreich `NC^0` maps because `F378` Corollary C.2 inverts $d$-local maps in $2^(o(n))$ time, and directly compatible with Boyle et al.'s sparse-weight $w << N$ PIR-authenticated PCG verification in $O(m^2 w)$ without $O(m^3 n)$ AMTs [BGH+26]) deals shares of uniform $r in [0, Delta slash 2)$ and $b in {0, 1}$ across both $ZZ_Delta$ and $FF_(p_61)$. Online, custodian $c$ broadcasts the `27`-bit masked remainder $z_c = (x'_c + [r + (Delta slash 2) b]_Delta) mod Delta$ (`1` round). From $z_"pub" = sum_c z_c mod Delta$, parties read $b' = msb(z_"pub") = msb(e' + r) xor b$ and $y_"low" = z_"pub" mod (Delta slash 2)$, form $[e']_(p_61) = y_"low" + (Delta slash 2)[b xor b']_(p_61) - [r]_(p_61)$ locally (where $[b xor b'] = [b]$ if $b' = 0$ else $1 - [b]$), and output $y_c = (x'_c - [e']_(p_61)) dot Delta^(-1) mod p_61$. Because $e' + r in [0, Delta)$, no bit of $e'$ leaks ($0$ cliff TVD over unbounded steps). Crucially, exact divisibility $q = Delta dot p_61$ ($t = p_61 mid q$) also defends against Choe, Kang, and Stehlé's recent exact-BFV/BGV `IND-CPA-D` attacks [CKS26]: because $r_t (q) = q mod t = 0$, `TM-HSS` is algebraically immune to Attack 3's imperfect-scaling message-bias seed $nu(mu) = q mu - t Delta(mu) equiv 0$, while enforcing $C_127^((7))$'s worst-case normal-basis bound `239` (never average-case $sqrt(N)$ heuristics) plus KeyGen canonical-norm filtering ($max_omega abs(s(omega)) <= 3.0 sqrt(2 N_"sec" slash 3)$) blocks Attack 2/3 canonical-spike decryption failures.
 
 == Closing the 3-party share-lift gap (`Falsifier R_lift`)
 
@@ -384,18 +384,19 @@ We eliminate any trusted reshare oracle via an exact algebraic consequence of Ri
 
 #figure(
   tbl(
-    (1.6fr, 0.7fr, 0.7fr, 1.05fr, 1.15fr),
+    (1.75fr, 0.62fr, 0.62fr, 1.05fr, 1.15fr),
     [*Crossing Regime ($H=16, d=128$)*], [*Parties*], [*Rounds*], [*Scalars / Step*], [*Online Wire / Step*], table.hline(),
-    [Threshold BFV `E2S`+`S2E` (`HoistedB61`)], [`2-of-3`], [`2`], [`786,432` (`32` cts)], [`~5,376 KiB`],
+    [Threshold BFV `E2S`+`S2E` (`HoistedB61`)], [`2-of-3`], [`2`], [`786,432` (`32` cts)], [`~5,376 KiB` (`E2S` only)],
     [2-Server BKS `TM-HSS` (centered lift)], [`1-of-2`], [`0` / `1`], [`4,096` (`p_t, y_t`)], [`0`–`32.0 KiB`],
     [3P `TM-HSS` (`G-Pub`: `Po2` + Riesel lift)], [`2-of-3`], [`3`], [`4,096` + `2,048`], [`84.0 KiB` (`64×` < BFV)],
-    [3P `TM-HSS` (`G-EncQuery` + Beaver upd.)], [`2-of-3`], [`4`], [`6,144` + Beaver], [`~1,216 KiB` (`4.4×` < BFV)],
+    [3P `TM-HSS` `pubk` (6-rd IPC + `128×4608` Beaver)], [`2-of-3`], [`6`], [`6,144` + `9.44M`], [`15.14 MB` (`95.1 ms` p50)],
+    [3P `TM-HSS` `shk` (zero cleartext `k_t, u_t`)], [`2-of-3`], [`6`], [`6,144` + `14.16M`], [`22.46 MB` (`119.1 ms` p50)],
   ),
   placement: top,
-  caption: [Online crossing rounds, scalar counts, and wire traffic across 16 heads.],
+  caption: [Online crossing rounds, scalar counts, and socket traffic across 16 heads (`15.14 MB` and `22.46 MB` include full `ct_k, ct_q` ingress and $128 times 4,608$ Beaver dual-share updates across 3 OS processes).],
 ) <crosstbl>
 
-@crosstbl compares crossing traffic across regimes: under `G-Pub`, online wire drops `64×` in bytes (`>128×` in scalar count) relative to threshold BFV while maintaining zero trusted-party plaintext exposure.
+@crosstbl compares crossing traffic across regimes: under `G-Pub`, online wire drops `64×` in bytes (`>128×` in scalar count) relative to threshold BFV, while full `G-EncQuery` 3-process custody (`pubk` and zero-cleartext `shk`) streams `15.14–22.46 MB/step` across 6 framed socket rounds with zero trusted-party plaintext exposure.
 
 = Reverse-Time Adjoint Verification and Exactness
 
@@ -493,81 +494,86 @@ We mechanized the algebraic core of `hfhss` in standalone Lean 4 (`leanprover/le
   caption: [Complete inventory of the 42 `#guard_msgs`-audited theorems in `lean/Hfhss/AuditAxioms.lean` (`Lean v4.35.0`, zero Mathlib, `0 sorry`).],
 ) <leantbl>
 
-== Measured plastic-adapter kernel benchmarks
+== Measured 3-custodian kernels, 3-OS-process custody, and scaling sweeps
 
-We evaluate compiled Rust 2021 kernels (`rustc 1.99.1`, `-C opt-level=3`, `lto="thin"`, deterministic self-tests prior to timing) on an uncontended Intel Core `i9-12900` (`x86_64` AVX2, 22 hardware threads, 8 GiB Linux cgroup) and an Apple M2 Max (`aarch64` AdvSIMD `udot`, 12 threads; captured under concurrent host load `543.8`, which dilates single-thread wall times while preserving intra-host algorithmic ratios).
-
-#figure(
-  tbl(
-    (2.15fr, 0.88fr, 0.88fr, 0.95fr, 0.95fr),
-    [*Measured Rust Kernel (`benches/`)*], [*`i9-12900` 1T*], [*`i9-12900` MT*], [*M2 Max 1T#super[†]*], [*Speedup / Ratio*], table.hline(),
-    [`Mont64` 64-bit Montgomery mul (REDC)], [`1.106 ns`], [—], [`34.13 ns`], [`1.00×` (base)],
-    [`p61` Lazy-128 dot (`1` red / `128` MACs)], [*`0.493 ns`*], [—], [*`26.86 ns`*], [*`2.25×`* vs. `Mont64`],
-    [`Mont64Ext5` quintic mul ($X^5 - X - 5$)], [`43.513 ns`], [—], [`1,307.0 ns`], [`1.00×` (base)],
-    [*`B61Ext5` Karatsuba-15 + `0`-mul fold*], [*`16.723 ns`*], [—], [*`563.3 ns`*], [*`2.60×`* vs. `Mont64Ext5`], table.hline(),
-    [1D `M1` (`N=32,768` 3-prime NTT) + `DKOP`], [`619.89 ms`], [`85.362 ms`], [`12,961.8 ms`], [`1.00×` (32k NTT)],
-    [*0-NTT Bivariate Share + `DKOP` (`16` heads)*], [*`4.293 ms`*], [*`0.777 ms`*], [*`159.69 ms`*], [*`109.9×` MT / `144.4×` 1T*],
-    [`T=64` `B61Ext5` Sumcheck Prover (`2^17` / step)], [`0.131 ms`], [`0.131 ms`], [`0.347 ms`], [`8.371 ms` / epoch],
-    [`T=64` Reverse-Time Adjoint Verifier (/ step)], [`0.145 ms`], [*`0.040 ms`*], [`0.368 ms`], [`2.572 ms` / epoch],
-  ),
-  placement: top,
-  caption: [`[Measured]` arithmetic and `16 × 128 × 128` plastic GDN adapter kernel latencies (`16T` on `i9-12900` for GDN heads). #super[†]M2 Max captured under shared system load (`12T` bivariate step = `7.330 ms` vs. `1,398.36 ms` `M1` = `190.8×`).],
-) <kerneltbl>
-
-*Dissecting the `109.9×` kernel speedup and its exact boundaries (@kerneltbl).* Deferring Riesel-61 reduction across 128 `u128` MACs reaches `2.030 GMAC/s` (`0.493 ns/MAC`, `2.25×` over Montgomery REDC), and `B61Ext5`'s shift-add $X^5 = X + 5$ reduction accelerates quintic extension products by `2.60×` (`16.723 ns`). Across 16 `GDN` heads ($d = 128$), replacing `M1`'s three `N = 32,768` 3-prime NTT products per custodian with direct bivariate matrix operations cuts 16-thread execution + `2026/1058` 88-bit carry rounding from `85.362 ms/step` to `0.777 ms/step` (`109.86×`, or `144.4×` on 1 thread). For full transparency (`Gate H1`), note what this in-process kernel benchmark isolates and what it omits: it benchmarks *additive-share public-gate matrix updates + 88-bit `DKOP` carry rounding* against `M1`'s `32,768`-point NTT overhead on the same host, without inter-custodian socket RTT, without the $N_"sec" = "4,608"$ encrypted query contraction of `G-EncQuery`, and without outer `WhirPcs61` polynomial commitment openings.
-
-== Honest end-to-end public-ZK step accounting
-
-@e2etbl and @e2efig combine our measured single-step baseline and kernel measurements with the full modeled outer public-ZK cost (`Symphony` streaming Module-SIS Ajtai commitment over $Phi_81$, epoch-end `WhirPcs61` Reed–Solomon opening, `D1b` exact `2^20`-entry LogUp range proof, and `0.55 ms` co-located LAN crossing + Riesel-slice lift on calibrated 8-thread Apple M2 Max throughput).
+We evaluate two standalone Rust 2021 suites (`rustc 1.99`, `opt-level = 3`, `lto = "thin"`, zero `clippy` warnings) on Linux `x86_64` (`Intel Core i9-12900`, AVX2, `22` hardware threads, `16 GiB` cgroup): (i) `benches/` (`bench_hfhss`), benchmarking arithmetic primitives and full 3-custodian `C_127^((7))` vs. 1D `M1` (`N = 32,768` 3-prime NTT) `Dark-GDN` steps over $q = 2^27 dot p_61$; and (ii) `validation/` (`run_scaling_suite`), executing three separate `custodian_worker` OS processes over framed `UnixStream` sockets, each confined via *Linux Landlock ABI 3* (`PR_SET_NO_NEW_PRIVS` + `0700` directory scope) and kernel `SO_PEERCRED` peer authentication.
 
 #figure(
   placement: top, scope: "parent",
   tbl(
-    (2.15fr, 0.42fr, 0.72fr, 0.65fr, 0.65fr, 0.72fr, 0.78fr, 0.78fr, 0.72fr),
-    [*Plastic `GDN` Adapter Stack ($16 times 128^2$)*], [*$T$*], [* Provenance*], [*Compute*], [*Cross+Lift*], [*Stream ZK*], [*Epoch ZK/$T$*], [*Total / Step*], [*Proof / Step*], table.hline(),
-    [Single-Step Threshold BFV (`dark_gdn_continual`)], [`1`], [`[Measured]`], [`631.7 ms`], [`58,591 ms`], [—], [`7,281.4 ms`], [*`66,504.1 ms`*], [`478.1 KiB`],
-    [Eager Full-Succinct `HoistedB61 + WhirPcs61`], [`1`], [`[Modeled]`], [`631.7 ms`], [`58,591 ms`], [—], [`47,401 ms`], [`106,624 ms`], [`7,319.8 KiB`],
-    [`Symphony × HoistedB61` (Threshold BFV, Rayon)], [`64`], [`[Modeled]`], [`140.0 ms`], [`520.0 ms`], [`280.0 ms`], [`176.0 ms`], [`1,117.0 ms`], [`9.97 KiB`],
-    [`Symphony × HoistedB61` (Threshold BFV, Rayon)], [`256`], [`[Modeled]`], [`140.0 ms`], [`520.0 ms`], [`280.0 ms`], [`49.0 ms`], [`989.0 ms`], [`2.49 KiB`],
-    [`TM-HSS` + Per-Step Matrix Round (No Adjoint)], [`256`], [`[Modeled]`], [`0.655 ms`], [`0.550 ms`], [`22.94 ms`], [`5.35 ms`], [`29.49 ms`], [`1.33 KiB`],
-    [*`TM-HSS` ($q=2^64 p_61, C_127^((3))$) + `SubChunk-6` Adjoint*], [`64`], [`[Modeled]`], [`0.753 ms`], [`0.550 ms`], [`4.341 ms`], [`18.44 ms`], [*`24.08 ms`*], [`4.97 KiB`],
-    [*`TM-HSS` ($q=2^64 p_61, C_127^((3))$) + `SubChunk-6` Adjoint*], [`256`], [`[Modeled]`], [`0.753 ms`], [`0.550 ms`], [`4.341 ms`], [`4.609 ms`], [*`10.25 ms`*], [`1.24 KiB`],
-    [*`TM-HSS` ($C_127^((7))$) + Full-Epoch `WY` Adjoint*], [`64`], [`[Modeled]`], [`0.655 ms`], [`0.550 ms`], [`0.605 ms`], [`17.50 ms`], [*`19.31 ms`*], [`4.62 KiB`],
-    [*`TM-HSS` ($C_127^((7))$) + Full-Epoch `WY` Adjoint*], [`256`], [`[Modeled]`], [`0.655 ms`], [`0.550 ms`], [`0.605 ms`], [`4.375 ms`], [*`6.19 ms`*], [*`1.16 KiB`*],
+    (2.35fr, 0.72fr, 0.88fr, 0.92fr, 1.05fr),
+    [*Pipeline Stage (`16 × 128 × 128` `Dark-GDN`, $q = 2^27 p_61$)*], [*Provenance*], [*`i9-12900` `1T`*], [*`i9-12900` `16T`*], [*Speedup / Comparison*], table.hline(),
+    [`Mont64` REDC mul / `p61` Lazy-128 dot (`1` red / `128` MACs)], [`[Measured]`], [`1.106` / *`0.493 ns`*], [—], [*`2.25×–3.08×`* (`2.03 GMAC/s`)],
+    [`Mont64Ext5` / `B61Ext5` Karatsuba-15 + `0`-mul $X^5 = X + 5$], [`[Measured]`], [`43.51` / *`16.72 ns`*], [—], [*`2.60×–2.62×`* faster], table.hline(),
+    [Single-Server Threshold BFV Baseline (`dark_gdn_continual`)], [`[Measured]`], [`66,504.11 ms`], [`66,504.11 ms`], [`1.0×` (`32` $N=8192$ cts)],
+    [Local `TM-HSS` Contraction (`p_t + y_t`, 1 cust., Slot-CRT `L_0`)], [`[Measured]`], [—], [`14.871 ms`], [18-slot projection],
+    [*Local `TM-HSS` Contraction (`p_t + y_t`, Period `c18 + tr_c127_pair`)*], [`[Measured]`], [—], [*`10.429 ms`*], [Coset W-conv `14.78 ms`],
+    [3-Party `dkop27` Rounding (`4,096`) + Riesel Lift (`2,048`)], [`[Measured]`], [*`0.034 + 0.006 ms`*], [—], [`0` oracle, `0` cliff],
+    [Full 3-Custodian `M1` (`N = 32,768` 3-Prime NTT + Lift + Beaver)], [`[Measured]`], [`7,408.751 ms`], [`1,203.457 ms`], [`55.3×` vs. `66.5 s`],
+    [*Full In-Process 3-Custodian `C_127^((7))` `TM-HSS` Step*], [`[Measured]`], [*`939.864 ms`*], [*`258.359 ms`*], [*`4.7×` (`16T`) / `7.9×` (`1T`) vs. `M1`*],
+    [`T = 64` `B61Ext5` Sumcheck Prover (`131,072` constr., / step)], [`[Measured]`], [`0.3717 ms`], [`0.3717 ms`], [`23.788 ms` / epoch],
+    [`T = 64` Reverse-Time Adjoint (`p_t + y_t`) + SC Verifier (/ step)], [`[Measured]`], [`0.7351 ms`], [*`0.1008 ms`*], [`6.454 ms` / epoch (`16T`)],
+    [*End-to-End In-Process `TM-HSS` + Adjoint + Sumcheck*], [`[Measured]`], [*`940.970 ms`*], [*`258.832 ms`*], [*`256.9×`* vs. `66.5 s`],
+    [*End-to-End In-Process + `Symphony` + `WhirPcs61` + `D1b` ($T=64 slash 256$)*], [`[Meas.+Mod.]`], [—], [*`276.94 / 263.81 ms`*], [*`240.1×` / `252.1×`*],
   ),
-  caption: [Decomposed per-step latency and proof size for `16 × 128 × 128` continual fast-weight custody (`G-Pub` / `G-EncQuery` vector crossings), explicitly separating `[Measured]` baseline execution from `[Modeled]` full-epoch `Symphony + WhirPcs61 + D1b LogUp` public-ZK proving.],
-) <e2etbl>
+  caption: [Decomposed `benches/` arithmetic and 3-custodian `C_127^((7))` ($N_"sec" = "4,608"$) `Dark-GDN` pipeline latencies on Intel Core `i9-12900`, executing encrypted `ct_k` & `ct_q` contractions, `dkop27` rounding, Riesel-slice lifting, and $128 times 4,608$ Beaver dual-share updates.],
+) <kerneltbl>
+
+*In-process `C_127^((7))` vs. `M1` (`32k` NTT) and live 3-OS-process socket custody (@kerneltbl, @ipctbl).* In `benches/`, a single custodian's pure `C_127^((7))` local contraction (`p_t + y_t`) runs in `10.429 ms/step` using period-basis `c18` coset W-convolution + `tr_c127_pair` Galois trace (`14.871 ms` in Slot-CRT `L_0`), while `4,096` `dkop27` roundings and `2,048` Riesel-slice lifts take `0.034 ms + 0.006 ms`. Executing all three custodians with fresh $128 times 4,608$ Beaver dual-share updates in one process takes `258.359 ms/step` (`16T`) vs. `1,203.457 ms/step` for apples-to-apples `M1` (`N = 32,768` 3-prime NTT)—*`4.7×` faster at `16T` and `7.9×` faster at `1T`* (`939.86 ms` vs. `7,408.75 ms`). Adding modeled outer `Symphony` Ajtai + `WhirPcs61` + `D1b` LogUp brings total `G-EncQuery` in-process step time to `276.937 ms` ($T = 64$) and `263.812 ms` ($T = 256$).
+
+When each custodian runs in its own isolated OS address space and thread pool (`validation/`, @ipctbl), executing all 6 online socket rounds per step plus distributed 3-party zero-sum-masked `ADJOINT` sumcheck (`14,400 B` prover messages) achieves *`95.084 ms/step` p50* (`16T`, `699.4×` vs. `66.5 s` FHE, `15.14 MB/step` socket, `180 B/step` amortized proof) in `pubk` mode and *`119.080 ms/step` p50* (`22T`, `558.5×`, `22.46 MB/step` socket) in `shk` mode with *zero cleartext $k_t, v_t,$ or $u_t$* exposed to any worker. Live fault-injection tests (`run_scaling_suite validate`) verify WAL anti-rollback (`STALE` rejection after mid-commit `SIGKILL`), malicious `DELTA` range-fault rejection, `Falsifier P1` adaptive `p_t`-lie rejection, and 2-of-3 cryptographic erasure (survivor $chi^2_30 = 27.44$, $I = 9.57 times 10^(-5)$ bits).
 
 #figure(
-  kind: image, supplement: [Figure],
-  {
-    set text(size: 7.3pt)
-    set par(justify: false)
-    panel([
-      *Log-Scale Wall-Clock Progression (`16 × 128 × 128` Plastic GDN Adapter Step, Public ZK Integrity):*\
-      #v(3pt)
-      #grid(columns: (1.5fr, 2.2fr, 0.85fr), row-gutter: 4pt, column-gutter: 5pt,
-        [Eager BFV (`66.5 s` `[Meas.]`)], [#box(width: 100%, height: 7pt, fill: luma(150), radius: 1pt)], [`1.0×`],
-        [`Symphony × BFV` (`989 ms`)], [#box(width: 62%, height: 7pt, fill: rgb("#64748b"), radius: 1pt)], [`67.2×`],
-        [`TM-HSS` No-Adjoint (`29.5 ms`)], [#box(width: 38%, height: 7pt, fill: rgb("#d97706"), radius: 1pt)], [`2,255×`],
-        [`TM-HSS SubChunk-6` (`10.25 ms`)], [#box(width: 28%, height: 7pt, fill: rgb("#2563eb"), radius: 1pt)], [`6,486×`],
-        [`TM-HSS WY` $T=256$ (`6.19 ms`)], [#box(width: 22%, height: 7pt, fill: rgb("#16a34a"), radius: 1pt)], [`10,752×`],
-      )
-    ])
-  },
-  caption: [Why all four layers are jointly required: `Symphony` alone stalls near `1 s/step` due to `786k`-scalar BFV crossings; `TM-HSS` without the rank-1 adjoint stalls near `30 ms/step` on `4.29M` Ajtai nibbles; combining both reaches `6.19–10.25 ms/step` (`[Modeled]` at $T = 256$).],
-) <e2efig>
+  placement: top, scope: "parent",
+  tbl(
+    (2.05fr, 0.45fr, 0.78fr, 0.78fr, 0.68fr, 0.72fr, 0.78fr, 0.65fr),
+    [*Live 3-OS-Process Mode (`validation/`, `[Measured]`)*], [*Thr*], [*`p50` / Step*], [*`p95` / Step*], [*`steps/s`*], [*vs. `66.5 s`*], [*Socket / Step*], [*Proof / Step*], table.hline(),
+    [`pubk` (public/committed `k_t`, shared `v_sh, u_sh`)], [`3`], [`245.615 ms`], [`417.369 ms`], [`3.82`], [`270.8×`], [`15.14 MB`], [`180 B`],
+    [*`pubk` (public/committed `k_t`, shared `v_sh, u_sh`)*], [*`16`*], [*`95.084 ms`*], [*`100.873 ms`*], [*`10.47`*], [*`699.4×`*], [*`15.14 MB`*], [*`180 B`*],
+    [`shk` (dual-shared `(k_sh, u_sh)`, zero cleartext `k_t, u_t`)], [`3`], [`279.899 ms`], [`405.614 ms`], [`3.44`], [`237.6×`], [`22.46 MB`], [`180 B`],
+    [*`shk` (dual-shared `(k_sh, u_sh)`, zero cleartext `k_t, u_t`)*], [*`22`*], [*`119.080 ms`*], [*`137.915 ms`*], [*`8.24`*], [*`558.5×`*], [*`22.46 MB`*], [*`180 B`*],
+  ),
+  caption: [`[Measured]` end-to-end 3-OS-process `Dark-GDN` custody (`d=128, H=16, T=64`) over Landlock-confined `UnixStream` sockets (`3.03–3.10 GiB` cluster peak RSS), executing all 6 online rounds + amortized Reverse-Time Adjoint/Sumcheck.],
+) <ipctbl>
 
-Three engineering lessons stand out in @e2etbl:
-1. *Why epoch folding alone plateaus at `~1 s/step`:* Amortizing `WhirPcs61` via `Symphony` cuts threshold-BFV step time by `67.2×` (`66.5 s -> 989 ms`), yet `520 ms` of raw 32-ciphertext `E2S`/`S2E` mask encryption and `280 ms` of `52.4M`-nibble Ajtai commitment remain every step.
-2. *Why `TM-HSS` + Riesel lift without the rank-1 adjoint plateaus at `~30 ms/step`:* Replacing BFV crossings with zero-NTT `TM-HSS` drops online compute + crossing + lift to `1.21 ms/step`, but committing all `262,144` intermediate fast-weight scalars still costs `22.94 ms/step` in streaming Ajtai commitments.
-3. *Honest full-ZK total (`6.19–24.08 ms/step`):* Compressing intermediate matrices via the reverse-time rank-1 adjoint cuts streaming Ajtai work `38×` (`22.94 -> 0.605 ms/step`), leaving amortized epoch-end `WhirPcs61` + `D1b` LogUp (`17.50 ms` at $T = 64$; `4.38 ms` at $T = 256$) as the dominant term—delivering `19.31 ms/step` ($T = 64$) and `6.19 ms/step` ($T = 256$) in `WY` mode (`10.25 ms/step` in `125b` `SubChunk-6`) at `1.16–4.97 KiB/step` public proof size. Over wide-area networks (`RTT` $in {5, 30}$ ms), sequential 3-round crossings add $3 times "RTT"$ per token unless pipelined across multi-request batches.
+== Epoch witness compression, WAN RTT, and `G-Pub` ZK ablation
+
+@epochtbl and @wantbl report `[Measured]` scaling across epoch horizons $T in [16, 1024]$, matrix dimensions $d in [32, 512]$, and injected wide-area network latencies `RTT` $in [0, 30]$ ms:
+1. *`111,848×` witness compression at $T = 1024$ (@epochtbl):* Materializing intermediate $128 times 128$ states grows witness size to `512 MiB` ($T = 256$) and `2.0 GiB` (`2.15 GiB` peak RSS, `4,543.1 ms` at $T = 1024$). Our rank-1 reverse-time adjoint sumcheck shrinks the proof to *`15,360 B` (`34,953×` smaller, `14.34×` faster, `82.76 ms`)* at $T = 256$ and *`19,200 B` (`111,848×` smaller, `10.72×` faster, `423.72 ms`, `105.4 MiB` RSS)* at $T = 1024$.
+2. *Dimension crossing ($d = 32..512$) and cross-region WAN pipelining (@wantbl):* Across $d = 32..512$ (`16` heads, `16T`), `TM-HSS` scales to `58.366 ms` at $d = 512$ vs. `391.329 ms` for `M1` (*`6.70×` faster*) and `261.128 ms` for `RLWE BSGS` (*`4.47×` faster*). Under injected `RTT = 30 ms` cross-region WAN latency (`d = 128, H = 16`), pipelining a batch of $B = 32$ requests amortizes socket round-trips from `17.13 steps/s` (`B = 1`, `58.74 ms`) to *`59.53 steps/s` (`p50 = 388.05 ms`, `1.32 Gbps` sustained socket bandwidth)*—within `10%` of `0 µs` Unix-socket throughput (`66.03 steps/s` at `16T`, `66.18 steps/s` at `22T`).
+3. *Architectural `G-Pub` ZK ablation:* Under public-gate vector crossings (`G-Pub`, `84.0 KiB/step` wire, modeled 8-thread M2 Max cost model), `Symphony × HoistedB61` alone plateaus at `989.0 ms/step` ($T = 256$) due to `786k`-scalar BFV `E2S`/`S2E` crossings (`520 ms`) and `52.4M`-nibble Ajtai commitments (`280 ms`); `TM-HSS` without the rank-1 adjoint plateaus at `29.49 ms/step` (`22.94 ms` streaming Ajtai); combining `TM-HSS` + Riesel lift + Reverse-Time Adjoint + `WhirPcs61` + `D1b` LogUp reaches `10.25 ms/step` (`SubChunk-6`, `1.24 KiB`) and `6.19 ms/step` (`WY`, `1.16 KiB` at $T = 256$).
+
+#figure(
+  tbl(
+    (0.44fr, 0.90fr, 0.88fr, 0.68fr, 0.82fr, 0.82fr, 1.00fr),
+    [*$T$*], [*`Full` `p50`*], [*`Adjoint` `p50`*], [*Speedup*], [*`Full` Size*], [*`Adj.` Proof*], [*Compression*], table.hline(),
+    [`16`], [`79.62 ms`], [*`17.58 ms`*], [*`4.53×`*], [`32.0 MiB`], [`7,680 B`], [*`4,369×`*],
+    [`64`], [`212.98 ms`], [*`25.92 ms`*], [*`8.22×`*], [`128 MiB`], [`11,520 B`], [*`11,651×`*],
+    [`256`], [`1,186.87 ms`], [*`82.76 ms`*], [*`14.34×`*], [`512 MiB`], [*`15,360 B`*], [*`34,953×`*],
+    [*`1024`*], [`4,543.12 ms`], [*`423.72 ms`*], [*`10.72×`*], [`2.00 GiB`], [*`19,200 B`*], [*`111,848×`*],
+  ),
+  placement: top,
+  caption: [`[Measured]` epoch witness verification scaling (`16 × 128 × 128`, `1T` `i9-12900`; `Adjoint` peak RSS = `105.4 MiB` vs. `2.15 GiB` `Full` at $T = 1024$).],
+) <epochtbl>
+
+#figure(
+  tbl(
+    (1.25fr, 1.15fr, 1.25fr, 0.95fr),
+    [*Injected 1-Round RTT*], [*`B = 1` `p50` (`steps/s`)*], [*`B = 32` `p50` (`steps/s`)*], [*Socket BW*], table.hline(),
+    [`0 µs` (Unix, `22T` / `16T`)], [`27.16 ms` (`36.83/s`)], [`331.7 / 302.9 ms` (*`66.2/s`*)], [`1.46 Gbps`],
+    [`250 µs` (co-located LAN)], [`27.95 ms` (`35.87/s`)], [`334.90 ms` (`61.87/s`)], [`1.37 Gbps`],
+    [`5 ms` (metro WAN)], [`33.72 ms` (`29.33/s`)], [`372.95 ms` (`59.78/s`)], [`1.32 Gbps`],
+    [*`30 ms` (cross-region WAN)*], [`58.74 ms` (`17.13/s`)], [*`388.05 ms` (`59.53/s`)*], [*`1.32 Gbps`*],
+  ),
+  placement: top,
+  caption: [`[Measured]` 3-process `TM-HSS` readout crossing throughput (`d = 128, H = 16`, `16T`) under injected WAN latency.],
+) <wantbl>
 
 = Related Work, Limitations, and Conclusion
 
 *Related work.* Boyle, Kohl, and Scholl [BKS19] introduced RLWE-based RMS HSS with subtractive noiseless memory shares. Kim, Li, Lin, and Liu (`2026/485`) [KLLL26] packed $Theta(sqrt(n))$ slots via interval encoding, and Kim (`2026/1569`) [Kim26] eliminated zero-padded secrets via tensor encodings over mixed-radix FFTs (`N = 41,472`); `TM-HSS` instead exploits Gentry–Lee's trace contraction [GL25] over odd-conductor Gaussian periods [PP25, HLS+26] to achieve *zero NTTs* and *zero relinearization keys* for dense matrices. Damgård et al. (`2026/1058`) [DKOP26] introduced divisible-modulus `Po2` conversion for threshold FHE decryption, which we extend with a Riesel-slice $FF_(p_61) -> ZZ_q$ lift to close multi-hop 3-party HSS chains using Ring-LPN PCGs [LXYY25]. Chen's `Symphony` (`2025/1905`) [Che25] introduced high-arity Commit-and-Open lattice folding; we port its ring to inert $Phi_81 mod p_61$, repair its `Hole B` range-slack vulnerability via Epoch-Wide `D1b` LogUp, and compress stateful recurrence witnesses by $d times$ via reverse-time rank-1 adjoints.
 
-*Limitations and open seams.* (1) *Adapter vs. full-model scope:* Our protocols execute and prove linear-recurrence memory adapters (`GDN` / SSMs); secret-sharing nonlinearities (`SiLU`, `RMSNorm`, softmax) across a full LLM requires separate function-secret-sharing (`DPF`/`DCF`) or MPC garbling protocols. (2) *Semi-honest crossings:* Online `Po2` rounding and Riesel-slice lifting assume semi-honest custodians; active abort security requires authenticated SPDZ/`aHMAC` shares. (3) *Secret decay gates and circularity:* Encrypting scalar gates $alpha_t$ (`G-EncGate`) incurs $O(H d^2)$ ciphertext-share products per step, and unbounded-horizon custody under a static key relies on `Cross-Axis KDM-RLWE` unless periodic key rotation is run. (4) *Collaborative ZK proving:* Generating the epoch-end `Symphony`/`WhirPcs61` proof without any single prover seeing $u_t$ requires collaborative linear/MPC-in-the-head sumcheck masking across the 3 custodians (`zero_sum_poly_masks` in `custody.rs`).
+*Limitations and open seams.* (1) *Adapter vs. full-model scope:* Our protocols execute and prove linear-recurrence memory adapters (`GDN` / SSMs); secret-sharing nonlinearities (`SiLU`, `RMSNorm`, softmax) across a full LLM requires separate function-secret-sharing (`DPF`/`DCF`) or MPC garbling protocols. (2) *Semi-honest crossings:* Online `Po2` rounding and Riesel-slice lifting assume semi-honest custodians; active abort security upgrades our sparse-tensored Ring-LPN PCG via `O(m^2 w)` PIR-authenticated MACs [BGH+26] and SPDZ/`aHMAC` checks [DPSZ12]. (3) *Secret decay gates and circularity:* Encrypting scalar gates $alpha_t$ (`G-EncGate`) incurs $O(H d^2)$ ciphertext-share products per step, and unbounded-horizon custody under a static key relies on `Cross-Axis KDM-RLWE` unless periodic key rotation is run. (4) *Collaborative outer PCS opening:* While `validation/` implements distributed 3-party zero-sum-masked `ADJOINT` and range sumchecks (`14,400 B` without revealing $u_t$), extending zero-knowledge masking through the outer `WhirPcs61` Reed–Solomon LDE opening remains modeled rather than wired end-to-end across sockets.
 
 *Conclusion.* Placing an odd-conductor Gaussian-period secret on the traced axis of a bivariate ring turns homomorphic secret-shared matrix multiplication into plain integer GEMMs with zero NTTs, while rank-one reverse-time adjoints verify moving $d times d$ fast-weight states from 1D boundary and vector commitments alone. Pairing algebraic falsifiers with mechanized Lean 4 proofs keeps every cryptographic shortcut anchored to exact arithmetic invariants.
 
@@ -576,15 +582,19 @@ Three engineering lessons stand out in @e2etbl:
   set text(size: 7.3pt)
   set par(justify: false, leading: 0.37em, spacing: 2.5pt, hanging-indent: 1.55em)
   let refs = (
+    [[BGH+26] E. Boyle, N. Gilboa, M. Hamilis, Y. Ishai, A. Nof, "Dishonest-Majority Secure Computation via PIR-Authenticated Multiplication Triples", CRYPTO 2026 (IACR ePrint 2026/257).],
     [[BKS19] E. Boyle, L. Kohl, P. Scholl, "Homomorphic Secret Sharing from Lattices Without FHE", EUROCRYPT 2019 (IACR ePrint 2019/129).],
     [[CDHZ25] A. Chiesa, Z. Dai, S. Humphreys, N. Ward, "Multi-Round State-Restoration Soundness in the Quantum Random Oracle Model", 2025.],
     [[Che25] B. Chen, "Symphony: Scalable SNARKs in the Random Oracle Model from Lattice-Based High-Arity Folding", IACR ePrint 2025/1905 (rev. 2026).],
+    [[CKS26] H. Choe, M. Kang, D. Stehlé, "New IND-CPA-D Attacks on BFV and BGV", ACM CCS 2026 (IACR ePrint 2026/2546).],
     [[DKOP26] I. Damgård, S. Kolby, C. Orlandi, S. Pawlak, "Efficient MPC-Based Modulus Conversion for Threshold FHE Decryption", IACR ePrint 2026/1058, 2026.],
     [[DPSZ12] I. Damgård, V. Pastro, N. Smart, S. Zakarias, "Multiparty Computation from Somewhat Homomorphic Encryption", CRYPTO 2012.],
+    [[Dum26] J. Dumezy, "A Practical Key-Recovery Attack on GRAFHEN (HEnbane)", IACR ePrint 2026/1460, 2026.],
     [[F076] OpenAI Math Corpus, "Ultraflat Real Littlewood Polynomials" (`F076`), Oct 2026.],
     [[F378] OpenAI Math Corpus, "The Exponential Time Hypothesis is False" (`F378`, Appendix C.2 & D.4.2), Oct 2026.],
     [[GL25] C. Gentry, Y. Lee, "Fully Homomorphic Encryption for Matrix Arithmetic", IACR ePrint 2025/1935, Oct 2025.],
     [[GS02] C. Gentry, M. Szydlo, "Cryptanalysis of the Revised NTRU Signature Scheme", EUROCRYPT 2002.],
+    [[GS26] R. Géraud-Stewart, "GRAFHEN is not IND-CPA secure" & "Practical Equivalent-Key Recovery in GRAFHEN (Maverick)", IACR ePrint 2026/700 & 2026/1518, 2026.],
     [[HLS+26] Y. He, S. Ling, Y. Shi, B. H. M. Tan, H. Wang, A. S. Yang, "Fully Homomorphic Encryption on the Ring of Gaussian Periods", IACR ePrint 2026/927, May 2026.],
     [[ILL24] R. Ishai, H. Lin, Z. Liu, "Algebraic Homomorphic MACs and Succinct 2PC from Lattices", IACR ePrint 2024/2073.],
     [[Kim26] J. Kim, "Tensor Encodings for SIMD HSS", IACR ePrint 2026/1569, 2026.],
