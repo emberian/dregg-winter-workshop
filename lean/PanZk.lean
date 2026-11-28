@@ -1,2 +1,4 @@
 import PanZk.OpenTheory.Check
 import PanZk.OpenTheory.Tooth
+import PanZk.HolMeta.Intern
+import PanZk.HolMeta.Sound
