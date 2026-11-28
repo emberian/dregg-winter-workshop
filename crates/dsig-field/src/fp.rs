@@ -127,10 +127,22 @@ impl Fp {
         self.pow(P - 2)
     }
 
+    const TWO_ADIC_GENERATORS: [Fp; TWO_ADICITY + 1] = {
+        let mut roots = [Fp::ONE; TWO_ADICITY + 1];
+        let mut root = Fp::GENERATOR.pow(127);
+        let mut i = TWO_ADICITY + 1;
+        while i > 0 {
+            i -= 1;
+            roots[i] = root;
+            root = root.mul_c(root);
+        }
+        roots
+    };
+
     /// A primitive `2^log_n`-th root of unity.
     pub const fn two_adic_generator(log_n: usize) -> Self {
         assert!(log_n <= TWO_ADICITY);
-        Self::GENERATOR.pow(127).pow(1 << (TWO_ADICITY - log_n))
+        Self::TWO_ADIC_GENERATORS[log_n]
     }
 
     #[inline]

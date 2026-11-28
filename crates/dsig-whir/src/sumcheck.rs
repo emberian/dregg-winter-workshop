@@ -64,7 +64,10 @@ pub fn dense_message(g: &[Ext5], w: &[Ext5]) -> [Ext5; 2] {
 
 /// Fold variable 0 of a hypercube table at `r`, in parallel.
 pub fn fold_hyper(v: &[Ext5], r: Ext5) -> Vec<Ext5> {
-    par::map_range(v.len() / 2, 1 << 13, |j| v[2 * j] + r * (v[2 * j + 1] - v[2 * j]))
+    par::map_range(v.len() / 2, 1 << 13, |j| {
+        let (lo, hi) = (v[2 * j], v[2 * j + 1]);
+        if lo == hi { lo } else { lo + r * (hi - lo) }
+    })
 }
 
 /// Fold variable 0 of monomial coefficients at `r`: `c'_j = c_2j + r c_2j+1`.

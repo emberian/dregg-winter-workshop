@@ -16,7 +16,7 @@ pub fn eq_table<F: Field>(point: &[F]) -> Vec<F> {
     for (i, &r) in point.iter().enumerate() {
         let mut next = vec![F::ZERO; 2 << i];
         for (j, &t) in table.iter().enumerate() {
-            let hi = t * r;
+            let hi = if t == F::ZERO || r == F::ZERO { F::ZERO } else { t * r };
             next[j] = t - hi;
             next[j | (1 << i)] = hi;
         }
@@ -50,14 +50,12 @@ pub fn eq_at_index<F: Field>(point: &[F], idx: usize) -> F {
 /// Fold variable 0 of a table at `r`: `v'[j] = v[2j] + r (v[2j+1] - v[2j])`.
 /// Small tables run inline on the calling thread; large tables parallelize across worker threads.
 pub fn fold<F: Field>(v: &[F], r: F) -> Vec<F> {
+    let interpolate = |lo, hi| if lo == hi { lo } else { lo + r * (hi - lo) };
     let half = v.len() / 2;
     if half < (1 << 13) {
-        v.chunks_exact(2).map(|p| p[0] + r * (p[1] - p[0])).collect()
+        v.chunks_exact(2).map(|p| interpolate(p[0], p[1])).collect()
     } else {
-        par::map_range(half, 1 << 13, |j| {
-            let (lo, hi) = (v[2 * j], v[2 * j + 1]);
-            lo + r * (hi - lo)
-        })
+        par::map_range(half, 1 << 13, |j| interpolate(v[2 * j], v[2 * j + 1]))
     }
 }
 
@@ -68,14 +66,16 @@ pub fn fold_into<F: Field>(src: &[F], r: F, dst: &mut [F]) {
     par::for_each_chunk_mut(dst, 1 << 13, |off, part| {
         for (k, d) in part.iter_mut().enumerate() {
             let (lo, hi) = (src[2 * (off + k)], src[2 * (off + k) + 1]);
-            *d = lo + r * (hi - lo);
+            *d = if lo == hi { lo } else { lo + r * (hi - lo) };
         }
     });
 }
 
 /// [`fold`] of a base-field `Fp` table into `Ext5`.
 pub fn fold_base(v: &[Fp], r: Ext5) -> Vec<Ext5> {
-    v.chunks_exact(2).map(|p| r * (p[1] - p[0]) + p[0]).collect()
+    v.chunks_exact(2)
+        .map(|p| if p[0] == p[1] { Ext5::from_base(p[0]) } else { r * (p[1] - p[0]) + p[0] })
+        .collect()
 }
 
 /// The multilinear extension of `v` at `point`.
