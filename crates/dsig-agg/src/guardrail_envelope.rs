@@ -5,13 +5,20 @@
 //! per state, kept as a leaf of an append-only Merkle accumulator whose roots a stateful
 //! hash-based notary ([`crate::xmss`]) signs.
 //!
+//! **Issuer token.** For any commitment it has admitted the provider hands out an
+//! [`IssuerToken`]: the notary's signature on `(root, leaves)` together with the commitment's
+//! authentication path. It states that the commitment is leaf `leaf` of the accumulator at issuer
+//! epoch `leaves`. One signature serves every leaf under that root, so a token costs a one-time
+//! key only when the accumulator has grown since the last signature. The agent's own epoch is
+//! inside the commitment and is not part of the signed message.
+//!
 //! **Turn.** For a tool call the provider names a risk score and a cost. The agent answers with
 //! a [`TurnProof`]: an honest-verifier zero-knowledge proof ([`dsig_piop::prove_zk`]) of the
 //! Lean-emitted `guardrail_turn` descriptor, stating that some leaf under a public root opens to a
 //! state whose successor (a) has both risk averages
 //! `ewma' = ((2^16 - alpha) * ewma + alpha * score) >> 16` below their thresholds, (b) has
-//! `spend_total + cost <= spend_cap`, (c) holds the requested capability bit, and (d) commits to
-//! the public `next_commitment` under a fresh salt. The provider learns the epoch nullifier, the
+//! `spend_total + cost <= spend_cap`, (c) holds the requested capability bit, (d) has an epoch
+//! below [`EPOCH_BOUND`], and (e) commits to the public `next_commitment` under a fresh salt. The provider learns the epoch nullifier, the
 //! successor commitment, one tier bit, and a slash tag; no leaf index and no state field.
 //!
 //! **Rollback.** A state's nullifier `Poseidon2(dom, epoch, base)` is fixed, so using one state
@@ -19,7 +26,9 @@
 //! `tag = base + slope * x` with `slope = Poseidon2(dom', epoch, base)` and `x` the call
 //! challenge: two uses are two points on one line and [`extract_slash_secret`] returns `base`,
 //! which opens the deposit registered under `Poseidon2(dom'', base)`. One use is one point on a
-//! line with a pseudorandom slope.
+//! line with a pseudorandom slope. A slash refuses every state of that secret from then on: a
+//! state at epoch `e` has `e + 1` leaves of history, so the nullifiers of the epochs below the
+//! accumulator's length cover every state of the secret that exists, and none can be added.
 //!
 //! **What is and is not proved here.** The proof system is the HVZK PIOP of `dsig-piop` over
 //! `dsig-whir`; its soundness and zero-knowledge are that crate's. Unlinkability is within the
@@ -27,7 +36,7 @@
 //! protocol. The provider scores each call it answers, so it sees that call; it cannot tie calls
 //! to each other or to an account.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use dsig_dark_coord::{POSEIDON2_SBOXES, poseidon2_permute, poseidon2_permute_traced};
@@ -40,7 +49,7 @@ use crate::sphincs::SecretKey;
 use crate::xmss::{self, XMSS_LEAVES, XmssKey, XmssPublicKey, XmssSignature};
 
 const TURN_CBOR: &[u8] = include_bytes!("../descriptors/guardrail_turn.dsig.cbor");
-const TURN_PIN: &str = "7eaaad3d91869992a4c73b47def608a3d8f014fd95befd33dcac7b2caa6d1c17";
+const TURN_PIN: &str = "2944558460a846d7b442315884a6f4a48f8ffd52fc865756f608ed316e0e8d26";
 
 const GENESIS_CBOR: &[u8] = include_bytes!("../descriptors/guardrail_genesis.dsig.cbor");
 const GENESIS_PIN: &str = "de54307ccd9286b3cf6736ac1a2941ccb2f76eb256509ee32e5a9773c5082adf";
@@ -53,6 +62,8 @@ pub const CAP_BITS: usize = 32;
 pub const SCORE_BOUND: u64 = 1 << 16;
 /// Spend totals, costs and caps are below this bound.
 pub const SPEND_BOUND: u64 = 1 << 40;
+/// Epochs are below this bound; a state at `EPOCH_BOUND - 1` has no successor.
+pub const EPOCH_BOUND: u64 = 1 << 40;
 
 const DOM_STATE: u64 = 1;
 const DOM_NULLIFIER: u64 = 2;
@@ -62,6 +73,7 @@ const DOM_DEPOSIT_KEY: u64 = 5;
 
 const EWMA_BITS: usize = 16;
 const SPEND_BITS: usize = 40;
+const EPOCH_BITS: usize = 40;
 const TURN_IO_ROWS: usize = 4;
 const TURN_PERM_ROWS: usize = 32;
 
@@ -183,6 +195,8 @@ impl CallTerms {
 pub enum StepError {
     Policy,
     CallRange,
+    /// The successor's epoch would reach [`EPOCH_BOUND`].
+    EpochExhausted,
     FastThreshold,
     SlowThreshold,
     SpendCap,
@@ -265,6 +279,9 @@ impl AgentState {
         }
         if !terms.in_range() {
             return Err(StepError::CallRange);
+        }
+        if self.epoch + 1 >= EPOCH_BOUND {
+            return Err(StepError::EpochExhausted);
         }
         let (fast, _) = ewma_step(policy.alpha_fast, self.ewma_fast_q16, terms.score_q16);
         let (slow, _) = ewma_step(policy.alpha_slow, self.ewma_slow_q16, terms.score_q16);
@@ -416,6 +433,27 @@ impl SignedRoot {
     }
 }
 
+/// The issuer's statement that a commitment is leaf `leaf` of the accumulator at issuer epoch
+/// `signed.leaves`: a signed root and the commitment's authentication path under it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuerToken {
+    pub leaf: u64,
+    pub signed: SignedRoot,
+    pub path: MerklePath,
+}
+
+impl IssuerToken {
+    /// Whether `notary` signed a root of `signed.leaves` leaves under which `commitment` is
+    /// leaf `leaf`.
+    pub fn verify(&self, notary: &XmssPublicKey, commitment: &Digest4) -> bool {
+        self.path.index == self.leaf
+            && self.leaf >> TREE_DEPTH == 0
+            && self.leaf < self.signed.leaves
+            && self.path.root(commitment) == self.signed.root
+            && self.signed.verify(notary)
+    }
+}
+
 /// The stateful hash-based key that signs accumulator roots, one leaf per signature.
 pub struct Notary {
     key: XmssKey,
@@ -527,27 +565,30 @@ fn indexed(prefix: &str, i: usize) -> String {
 }
 
 /// Names of the S-box columns in application order.
-fn sbox_columns() -> Vec<String> {
-    let mut out = Vec::with_capacity(POSEIDON2_SBOXES);
-    let full = |tag: &str, out: &mut Vec<String>| {
-        for r in 0..4 {
-            for i in 0..16 {
-                let mut s = String::from(tag);
-                s.push_str(&r.to_string());
-                s.push('_');
-                s.push_str(&i.to_string());
-                out.push(s);
+fn sbox_columns() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut out = Vec::with_capacity(POSEIDON2_SBOXES);
+        let full = |tag: &str, out: &mut Vec<String>| {
+            for r in 0..4 {
+                for i in 0..16 {
+                    let mut s = String::from(tag);
+                    s.push_str(&r.to_string());
+                    s.push('_');
+                    s.push_str(&i.to_string());
+                    out.push(s);
+                }
             }
+        };
+        full("f", &mut out);
+        for r in 0..22 {
+            let mut s = String::from("p");
+            s.push_str(&r.to_string());
+            out.push(s);
         }
-    };
-    full("f", &mut out);
-    for r in 0..22 {
-        let mut s = String::from("p");
-        s.push_str(&r.to_string());
-        out.push(s);
-    }
-    full("g", &mut out);
-    out
+        full("g", &mut out);
+        out
+    })
 }
 
 /// One row of the permutation table.
@@ -682,6 +723,7 @@ fn turn_witness(
     let cut = u64::from(policy.tier_cut);
     let tier_gap = if public.tier == 1 { fast.wrapping_sub(cut) } else { cut.wrapping_sub(1 + fast) };
     row.bits("trb", tier_gap, EWMA_BITS)?;
+    row.bits("epb", next.epoch, EPOCH_BITS)?;
 
     let mut rows = [PermRow::default(); TURN_PERM_ROWS];
     rows[0].input = state.commitment_input();
@@ -853,18 +895,16 @@ pub struct Provider {
     notary: Notary,
     roots: HashMap<Digest4, u64>,
     spent: HashMap<Digest4, Spend>,
-    revoked: HashMap<Digest4, ()>,
+    revoked: HashSet<Digest4>,
     deposits: HashMap<Digest4, Deposit>,
-    revoke_epochs: u64,
+    /// The signature on the current root, if one was made since the last append.
+    signed: Option<SignedRoot>,
 }
 
 impl Provider {
-    /// `revoke_epochs`: after a slash, the nullifiers of the slashed secret for epochs below
-    /// this bound are refused.
-    ///
     /// # Panics
     /// If `policy` is not well formed.
-    pub fn new(policy: Policy, notary_seed: &SecretKey, revoke_epochs: u64) -> Self {
+    pub fn new(policy: Policy, notary_seed: &SecretKey) -> Self {
         assert!(policy.is_well_formed());
         let accumulator = Accumulator::new();
         let roots = HashMap::from([(accumulator.root(), 0)]);
@@ -874,9 +914,9 @@ impl Provider {
             notary: Notary::new(notary_seed, 0),
             roots,
             spent: HashMap::new(),
-            revoked: HashMap::new(),
+            revoked: HashSet::new(),
             deposits: HashMap::new(),
-            revoke_epochs,
+            signed: None,
         }
     }
 
@@ -900,13 +940,36 @@ impl Provider {
         self.deposits.get(key).copied()
     }
 
-    /// Sign the current root; `None` once the notary key is exhausted.
+    /// Whether turns showing this nullifier are refused because its secret was slashed.
+    pub fn is_revoked(&self, nullifier: &Digest4) -> bool {
+        self.revoked.contains(nullifier)
+    }
+
+    /// One-time notary signatures left.
+    pub fn notary_remaining(&self) -> usize {
+        self.notary.remaining()
+    }
+
+    /// The signed current root. Signs only if the accumulator changed since the last signature;
+    /// `None` once the notary key is exhausted.
     pub fn checkpoint(&mut self) -> Option<SignedRoot> {
-        self.notary.sign_root(self.accumulator.root(), self.accumulator.len())
+        if self.signed.is_none() {
+            self.signed = self.notary.sign_root(self.accumulator.root(), self.accumulator.len());
+        }
+        self.signed.clone()
+    }
+
+    /// A token for the commitment at `leaf` under the current root. `None` if there is no such
+    /// leaf or the notary key is exhausted.
+    pub fn issue_token(&mut self, leaf: u64) -> Option<IssuerToken> {
+        let path = self.accumulator.path(leaf)?;
+        let signed = self.checkpoint()?;
+        Some(IssuerToken { leaf, signed, path })
     }
 
     fn insert(&mut self, commitment: Digest4) -> Result<u64, Reject> {
         let leaf = self.accumulator.append(commitment).ok_or(Reject::TreeFull)?;
+        self.signed = None;
         self.roots.insert(self.accumulator.root(), self.accumulator.len());
         Ok(leaf)
     }
@@ -935,8 +998,9 @@ impl Provider {
             _ => None,
         };
         if slashed.is_some() {
-            for epoch in 0..self.revoke_epochs {
-                self.revoked.insert(nullifier_at(&secret, epoch), ());
+            // A state at epoch `e` is the last of `e + 1` leaves, so these are all that exist.
+            for epoch in 0..self.accumulator.len() {
+                self.revoked.insert(nullifier_at(&secret, epoch));
             }
         }
         SlashEvidence { nullifier, secret, deposit_key: key, slashed }
@@ -961,7 +1025,7 @@ impl Provider {
             };
             return Err(Reject::DoubleSpend(self.slash(public.nullifier, secret)));
         }
-        if self.revoked.contains_key(&public.nullifier) {
+        if self.revoked.contains(&public.nullifier) {
             return Err(Reject::Revoked);
         }
         let leaf = self.insert(public.next_commitment)?;
@@ -1094,6 +1158,29 @@ mod tests {
         let mut f = fixture();
         f.next.epoch = f.state.epoch + 2;
         assert!(!accepted(f));
+    }
+
+    #[test]
+    fn an_epoch_at_the_bound_is_rejected() {
+        let terms = fixture().public.terms;
+        let at = |epoch: u64| {
+            let mut f = fixture();
+            f.state.epoch = epoch;
+            f.next.epoch = epoch + 1;
+            f.public.nullifier = f.state.nullifier();
+            let mut acc = Accumulator::new();
+            acc.append(f.state.commitment()).unwrap();
+            f.path = acc.path(0).unwrap();
+            f.public.root = acc.root();
+            f
+        };
+        // The successor epoch 2^40 - 1 is the last one; 2^40 has no 40-bit decomposition.
+        assert!(accepted(at(EPOCH_BOUND - 2)));
+        assert!(!accepted(at(EPOCH_BOUND - 1)));
+        let f = at(EPOCH_BOUND - 1);
+        assert_eq!(f.state.step(&f.policy, &terms, f.next.salt).map(|_| ()), Err(StepError::EpochExhausted));
+        let f = at(EPOCH_BOUND - 2);
+        assert_eq!(f.state.step(&f.policy, &terms, f.next.salt).map(|s| s.epoch), Ok(EPOCH_BOUND - 1));
     }
 
     #[test]
