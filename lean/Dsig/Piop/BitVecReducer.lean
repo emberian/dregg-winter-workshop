@@ -14,8 +14,8 @@ Three reducers, each modelled at the bit level and proved equal to `x % p61`:
   `rtlReduceP61Bv_eq_mod` is its restriction to products `x < p61 * p61`.
 * `rustReduce122 : BitVec 128 → BitVec 64` — the shift-cascade series-quotient reducer with two
   conditional `- 2 * p61` and one `- p61`, in wrapping `u64` arithmetic.
-* `hfhssReduce : BitVec 128 → BitVec 64` — `reduce_p61_lt_2p61sq`, with one conditional
-  `- 2 * p61` and one `- p61`.
+* `hfhssReduce : BitVec 128 → BitVec 64` — `reduce_p61_lt_2p61sq` of
+  `hfhss/benches/src/lib.rs`, with one conditional `- 2 * p61` and one `- p61`.
 
 Both Rust reducers are exact for every `x < firstFailure = 2^54 * (255 * p61 + 127)` and wrong at
 `x = firstFailure`, where `z = (r << 54) + c0 + 2 * p61 - q` underflows. The domain contains
@@ -28,9 +28,15 @@ Two further facts about the Rust sources:
 
 * the second `if z >= TWO_P` of `rustReduce122` never fires on the domain
   (`rustReduce122_second_sub_dead`);
-* `reduce_p61_lt_2p61sq` computes `r` as `s - (q_sub << 7) + q_sub`, whose first subtraction
-  wraps for ordinary products (`tooth_hfhss_r_intermediate_wraps`): the function relies on
-  wrapping arithmetic and traps under overflow checks.
+* `reduce_p61_lt_2p61sq` computes `r` as `(s + q_sub) - (q_sub << 7)`, the same expression as
+  `reduce122`, so `hfhssZ` and `rustZ` are the same term. On the domain no step of that line
+  wraps: `s + q_sub < 2^64`, `128 * q_sub < 2^64` and `128 * q_sub ≤ s + q_sub`
+  (`hfhss_r_exact`, `hfhssReduce_r_no_wrap`).
+* An earlier revision of `reduce_p61_lt_2p61sq` computed `r` as `s - (q_sub << 7) + q_sub`.
+  That ordering is kept as `hfhssZLegacy`. It returns the same word on every input
+  (`hfhssZLegacy_eq_hfhssZ`), but its first subtraction wraps for ordinary products and traps
+  under overflow checks (`tooth_hfhssLegacy_r_intermediate_wraps`), which is what the reorder
+  removed.
 -/
 
 namespace Dsig.Piop.BitVecReducer
@@ -452,9 +458,21 @@ def rustZ (x : BitVec 128) : BitVec 64 :=
 def rustReduce122 (x : BitVec 128) : BitVec 64 :=
   condSub P (condSub TWO_P (condSub TWO_P (rustZ x)))
 
-/-- `z` of `reduce_p61_lt_2p61sq`; it differs from `rustZ` only in the order
-`s - (q_sub << 7) + q_sub` of the operations producing `r`. -/
+/-- `z` of `reduce_p61_lt_2p61sq` (`hfhss/benches/src/lib.rs`), with
+`let r = (s + q_sub) - (q_sub << 7);`. -/
 def hfhssZ (x : BitVec 128) : BitVec 64 :=
+  let c0 := limbC0 x
+  let c1 := limbC1 x
+  let u := limbU x
+  let s := u + c1
+  let q_sub := seriesQuot s
+  let q := u + q_sub
+  let r := (s + q_sub) - (q_sub <<< 7)
+  (r <<< 54) + c0 + TWO_P - q
+
+/-- `z` of the retired revision of `reduce_p61_lt_2p61sq`, whose `r` line read
+`let r = s - (q_sub << 7) + q_sub;`. No current source computes this. -/
+def hfhssZLegacy (x : BitVec 128) : BitVec 64 :=
   let c0 := limbC0 x
   let c1 := limbC1 x
   let u := limbU x
@@ -584,10 +602,61 @@ private theorem sub_add_swap (s a b : BitVec 64) : s - a + b = s + b - a := by
   rw [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_sub, BitVec.toNat_add]
   omega
 
-/-- The two sources compute the same `z` on every input. -/
-theorem hfhssZ_eq_rustZ (x : BitVec 128) : hfhssZ x = rustZ x := by
-  unfold hfhssZ rustZ
+/-- `reduce_p61_lt_2p61sq` and `reduce122` now compute `z` by the same sequence of operations,
+so the two models are the same term. -/
+theorem hfhssZ_eq_rustZ (x : BitVec 128) : hfhssZ x = rustZ x := rfl
+
+/-- In wrapping `u64` arithmetic the retired ordering returns the same word as the current one,
+on every input. -/
+theorem hfhssZLegacy_eq_hfhssZ (x : BitVec 128) : hfhssZLegacy x = hfhssZ x := by
+  unfold hfhssZLegacy hfhssZ
   simp only [sub_add_swap]
+
+/-- The line `let r = (s + q_sub) - (q_sub << 7);` is exact whenever `s < 2^62 + 2^61`: the
+addition and the shift stay below `2^64`, the subtrahend does not exceed the minuend, and the
+`u64` result is the natural number `s + q_sub - 128 * q_sub`. -/
+theorem hfhss_r_exact (s : BitVec 64) (hs : s.toNat < 2 ^ 62 + 2 ^ 61) :
+    s.toNat + (seriesQuot s).toNat < 2 ^ 64 ∧
+    128 * (seriesQuot s).toNat < 2 ^ 64 ∧
+    (s + seriesQuot s).toNat = s.toNat + (seriesQuot s).toNat ∧
+    (seriesQuot s <<< 7).toNat = 128 * (seriesQuot s).toNat ∧
+    (seriesQuot s <<< 7).toNat ≤ (s + seriesQuot s).toNat ∧
+    ((s + seriesQuot s) - (seriesQuot s <<< 7)).toNat =
+      s.toNat + (seriesQuot s).toNat - 128 * (seriesQuot s).toNat := by
+  have h := (seriesQuot_spec s hs).1
+  generalize seriesQuot s = q at h ⊢
+  rw [BitVec.toNat_sub, BitVec.toNat_add, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> omega
+
+/-- The comment on the `r` line of `reduce_p61_lt_2p61sq`, for every input below
+`firstFailure`: with `u`, `c1`, `s`, `q_sub` as the function computes them, `u + c1` and
+`s + q_sub` do not exceed `u64`, `q_sub << 7` loses no bits, `128 * q_sub ≤ s + q_sub`, and `r`
+is the natural number `s + q_sub - 128 * q_sub`. -/
+theorem hfhssReduce_r_no_wrap (x : BitVec 128) (hx : x.toNat < firstFailure) :
+    let u := limbU x
+    let c1 := limbC1 x
+    let s := u + c1
+    let q_sub := seriesQuot s
+    u.toNat + c1.toNat < 2 ^ 64 ∧
+    s.toNat + q_sub.toNat < 2 ^ 64 ∧
+    128 * q_sub.toNat < 2 ^ 64 ∧
+    128 * q_sub.toNat ≤ s.toNat + q_sub.toNat ∧
+    ((s + q_sub) - (q_sub <<< 7)).toNat = s.toNat + q_sub.toNat - 128 * q_sub.toNat := by
+  intro u c1 s q_sub
+  rw [firstFailure_eq] at hx
+  have hx125 : x.toNat < 2 ^ 125 := by omega
+  have hsb : x.toNat / 2 ^ 61 + x.toNat / 2 ^ 54 % 2 ^ 7 < 2 ^ 62 + 2 ^ 61 := by omega
+  have hu : u.toNat = x.toNat / 2 ^ 61 := limbU_toNat x hx125
+  have hc1 : c1.toNat = x.toNat / 2 ^ 54 % 2 ^ 7 := limbC1_toNat x
+  have huc : u.toNat + c1.toNat < 2 ^ 64 := by
+    rw [hu, hc1]; exact Nat.lt_trans hsb (by decide)
+  have hs : s.toNat = u.toNat + c1.toNat := add_toNat_of_lt u c1 huc
+  have e := hfhss_r_exact s (by rw [hs, hu, hc1]; exact hsb)
+  have hle : 128 * q_sub.toNat ≤ s.toNat + q_sub.toNat := by
+    have h := e.2.2.2.2.1
+    rw [e.2.2.2.1, e.2.2.1] at h
+    exact h
+  exact ⟨huc, e.1, e.2.1, hle, e.2.2.2.2.2⟩
 
 private theorem z_toNat (r c0 q : BitVec 64) (hr : r.toNat ≤ 131) (hc : c0.toNat < 2 ^ 54)
     (hq : q.toNat ≤ r.toNat * 2 ^ 54 + c0.toNat + 4575657221408423938) :
@@ -781,21 +850,28 @@ smaller input is reduced exactly (`rustReduce122_toNat`, `hfhssReduce_toNat`). -
     (hfhssReduce (BitVec.ofNat 128 (firstFailure - 1))).toNat = (firstFailure - 1) % p61 := by
   decide
 
-/-- `reduce_p61_lt_2p61sq` computes `r` as `s - (q_sub << 7) + q_sub`. For the in-range product
-`x = 127000 * 2^61 < p61^2` the first subtraction has `s < q_sub << 7`: the result is right only
-because `u64` arithmetic wraps, and a build with overflow checks traps. -/
-#tooth tooth_hfhss_r_intermediate_wraps :
+/-- The retired ordering `s - (q_sub << 7) + q_sub` of `hfhssZLegacy`, at the in-range product
+`x = 127000 * 2^61 < p61^2`: its first subtraction has `s < q_sub << 7`, so it is right only
+because `u64` arithmetic wraps, and a build with overflow checks traps. At the same input the
+current ordering subtracts `q_sub << 7` from `s + q_sub`, which is at least as large
+(`hfhssReduce_r_no_wrap` gives this for every input below `firstFailure`). -/
+#tooth tooth_hfhssLegacy_r_intermediate_wraps :
     let x : BitVec 128 := BitVec.ofNat 128 (127000 * 2 ^ 61)
     let s := limbU x + limbC1 x
-    x.toNat < p61 * p61 ∧ s.toNat < (seriesQuot s <<< 7).toNat ∧
-      (hfhssReduce x).toNat = x.toNat % p61 := by
+    x.toNat < p61 * p61 ∧
+      s.toNat < (seriesQuot s <<< 7).toNat ∧
+      (seriesQuot s <<< 7).toNat ≤ (s + seriesQuot s).toNat ∧
+      (condSub P (condSub TWO_P (hfhssZLegacy x))).toNat = x.toNat % p61 := by
   decide
 
 /-- info: 'Dsig.Piop.BitVecReducer.tooth_rust_reducers_fail_at_firstFailure' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms tooth_rust_reducers_fail_at_firstFailure
 
-/-- info: 'Dsig.Piop.BitVecReducer.tooth_hfhss_r_intermediate_wraps' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms tooth_hfhss_r_intermediate_wraps
+/-- info: 'Dsig.Piop.BitVecReducer.tooth_hfhssLegacy_r_intermediate_wraps' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms tooth_hfhssLegacy_r_intermediate_wraps
+
+/-- info: 'Dsig.Piop.BitVecReducer.hfhssReduce_r_no_wrap' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms hfhssReduce_r_no_wrap
 
 /-! ## 4. Unified Four-Way `p61` Reducer Equivalence (`Core.Fp61` ↔ RTL ↔ `rustReduce122` ↔ `hfhssReduce`) -/
 
