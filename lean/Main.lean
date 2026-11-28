@@ -4,6 +4,7 @@ import Dsig.DarkCoord.ClearingR1csEmit
 import Dsig.Emit.GuardrailDescriptor
 import Dsig.ZkStripe.CallTree
 import Dsig.Emit.CertDescriptors
+import Dsig.Emit.NfaSpec
 import Dsig.Emit.CertLpDescriptors
 import Dsig.Emit.RealCryptoDescriptors
 
@@ -27,6 +28,8 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
   and `Dsig.Emit.Certs.lpEmittedDescriptors`;
 * `dsig-realcrypto/descriptors/<name>.dsig.cbor` for each of
   `Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors`.
+
+`dsig-emit nfa SPEC OUT` instead compiles one user NFA spec (see `Dsig.Emit.NfaSpec`).
 
 With `--check` nothing is written: the files on disk must be byte-identical to what would be
 emitted, otherwise the exit code is `1`. -/
@@ -102,7 +105,26 @@ private def allArtifacts (root : System.FilePath) :
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
   pure (files, report)
 
+/-- `dsig-emit nfa SPEC OUT`: compile a user NFA spec (`Dsig.Emit.Certs.parseNfaSpec`) with
+`compileNfaAbsenceDescriptor`, write the descriptor to `OUT`, and print its size and pin. -/
+private def emitNfaSpec (spec out : System.FilePath) : IO UInt32 := do
+  match Dsig.Emit.Certs.parseNfaSpec (← IO.FS.readFile spec) with
+  | .error err =>
+    IO.eprintln s!"dsig-emit nfa: {spec}: {err}"
+    return 1
+  | .ok s =>
+    match descriptorArtifact "nfa_spec" s.descriptor with
+    | .error err =>
+      IO.eprintln s!"dsig-emit nfa: {err}"
+      return 1
+    | .ok (bytes, pin) =>
+      IO.FS.writeBinFile out bytes
+      IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"
+      return 0
+
 def main (args : List String) : IO UInt32 := do
+  if let "nfa" :: spec :: out :: _ := args then
+    return ← emitNfaSpec spec out
   let check := args.contains "--check"
   let root ← resolveRoot (args.filter (· != "--check"))
   match allArtifacts root with

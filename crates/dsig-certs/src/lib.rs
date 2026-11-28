@@ -19,3 +19,4 @@ pub mod lrat_farkas;
 pub mod nfa_absence;
 pub mod pinned;
 pub mod reg_aut;
+pub mod regex;
