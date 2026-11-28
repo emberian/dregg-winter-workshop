@@ -30,7 +30,6 @@ General-purpose von Neumann zkVMs force the prover to commit to sequential instr
 
 ## Repository Layout
 
-- [`GROUNDING.md`](GROUNDING.md) — Primary-source lineage map, soundness invariants (`L0`–`L5`), and measured architectural tradeoffs.
-- [`docs/REALISTIC_DEPLOYMENTS.md`](docs/REALISTIC_DEPLOYMENTS.md) — End-to-end bandwidth, memory, latency, and cryptanalytic parameterizations.
-- `lean/` — Zero-Mathlib Lean `4.36.0` (`0 sorry`, `0 native_decide`, `#tooth` mutant refutations) formalization and `lake exe dsig-emit` `.dsig.cbor` emitter.
-- `crates/` — 8-crate zero-external-dependency Rust workspace (`dsig-field`, `dsig-binfield`, `dsig-whir`, `dsig-piop`, `dsig-keccak-gkr`, `dsig-hypergraph`, `dsig-agg`, `dsig-dark-coord`).
+- [`GROUNDING.md`](GROUNDING.md) — Primary-source lineage map, soundness invariants, and architectural tradeoffs.
+- `lean/` — Zero-Mathlib Lean `4.36.0` (`0 sorry`, `0 native_decide`) formalization and `lake exe dsig-emit` `.dsig.cbor` emitter.
+- `crates/` — 10-crate Rust workspace (`dsig-field`, `dsig-binfield`, `dsig-whir`, `dsig-piop`, `dsig-keccak-gkr`, `dsig-hypergraph`, `dsig-lattice-pcs`, `dsig-ring-switch`, `dsig-agg`, `dsig-dark-coord`).

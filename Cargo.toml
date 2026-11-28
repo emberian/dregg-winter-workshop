@@ -9,6 +9,8 @@ members = [
     "crates/dsig-agg",
     "crates/dsig-dark-coord",
     "crates/dsig-hypergraph",
+    "crates/dsig-lattice-pcs",
+    "crates/dsig-ring-switch",
 ]
 
 [workspace.package]
