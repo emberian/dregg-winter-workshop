@@ -104,7 +104,12 @@ fn sparse_tree_ticks_match_map_model_and_are_accepted() {
     }
 }
 
-fn setup() -> (SpineTree<TurboShakeSpine>, Vec<Change>, Vec<Row<[u8; 50]>>, [u8; 50], [u8; 50]) {
+type Anchor = <TurboShakeSpine as SpineHash>::Anchor;
+
+/// A seeded tree, then one legal tick: `(tree, changes, rows, root before, root after)`.
+type Fixture = (SpineTree<TurboShakeSpine>, Vec<Change>, Vec<Row<Anchor>>, Anchor, Anchor);
+
+fn setup() -> Fixture {
     let depth = 20;
     let mut tree = SpineTree::new(TurboShakeSpine, depth);
     tree.tick(&[Change { key: key_of(5, depth), amount: 3 }, Change { key: key_of(9, depth), amount: 1 }]).expect("seed");
