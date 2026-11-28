@@ -1,0 +1,15 @@
+name = "panzk"
+version = "0.1.0"
+defaultTargets = ["PanZk"]
+
+[[lean_lib]]
+name = "PanZk"
+globs = ["PanZk.+"]
+
+[[lean_exe]]
+name = "panzk-art"
+root = "ArtCheck"
+
+[[lean_exe]]
+name = "panzk-emit"
+root = "Emit"
