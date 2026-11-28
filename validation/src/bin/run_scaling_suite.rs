@@ -23,6 +23,7 @@ struct Metrics {
     setup: u64,
     proof: usize,
     rss: u64,
+    extra: String,
 }
 impl Metrics {
     fn new() -> Self {
@@ -37,6 +38,7 @@ impl Metrics {
             setup: 0,
             proof: 0,
             rss: 0,
+            extra: String::new(),
         }
     }
     fn sample(&mut self, elapsed: Duration, steps: usize, bits: usize) {
@@ -62,7 +64,7 @@ impl Metrics {
         v.sort_unstable();
         let q = |n: usize| v[(v.len() * n).div_ceil(100) - 1] as f64 / 1e6;
         println!(
-            "{{\"sweep\":\"{kind}\",\"method\":\"{name}\",\"d\":{d},\"heads\":{h},\"horizon\":{t},\"threads\":{threads},\"batch\":{b},\"rtt_us\":{rtt},\"samples\":{},\"p50_ms\":{:.6},\"p95_ms\":{:.6},\"p99_ms\":{:.6},\"steps_s\":{:.4},\"payload_gbps\":{:.8},\"socket_gbps\":{:.8},\"socket_bytes\":{},\"setup_socket_bytes\":{},\"wall_ns\":{},\"proof_bytes_per_sample\":{},\"peak_rss_kib\":{},\"elapsed_ns\":{:?},\"prover_ns\":{:?},\"verifier_ns\":{:?}}}",
+            "{{\"sweep\":\"{kind}\",\"method\":\"{name}\",\"d\":{d},\"heads\":{h},\"horizon\":{t},\"threads\":{threads},\"batch\":{b},\"rtt_us\":{rtt},\"samples\":{},\"p50_ms\":{:.6},\"p95_ms\":{:.6},\"p99_ms\":{:.6},\"steps_s\":{:.4},\"payload_gbps\":{:.8},\"socket_gbps\":{:.8},\"socket_bytes\":{},\"setup_socket_bytes\":{},\"wall_ns\":{},\"proof_bytes_per_sample\":{},\"peak_rss_kib\":{},\"elapsed_ns\":{:?},\"prover_ns\":{:?},\"verifier_ns\":{:?}{}}}",
             v.len(),
             q(50),
             q(95),
@@ -77,7 +79,8 @@ impl Metrics {
             self.rss,
             self.latency,
             self.prove,
-            self.verify
+            self.verify,
+            self.extra
         );
     }
 }
@@ -188,7 +191,9 @@ fn network(threads: usize, rtt: usize, b: usize, reps: usize) -> io::Result<()> 
     let nsec = nsec_for(d);
     let ct_q_head = d + nsec;
     let mut c = Cluster::new()?;
+    c.pcg_setup()?;
     let mut rng = Entropy::open()?;
+    let attempts = reps.div_ceil(b);
     let mut sets: [Vec<u64>; 3] = std::array::from_fn(|i| {
         vec![
             NETWORK,
@@ -196,6 +201,7 @@ fn network(threads: usize, rtt: usize, b: usize, reps: usize) -> io::Result<()> 
             h as u64,
             (threads / 3 + usize::from(i < threads % 3)).max(1) as u64,
             b as u64,
+            1 + attempts as u64,
         ]
     });
     let mut queries = vec![];
@@ -239,16 +245,14 @@ fn network(threads: usize, rtt: usize, b: usize, reps: usize) -> io::Result<()> 
     ensure(c.replies()?.iter().all(|v| v == &[0]), "network setup")?;
     use std::os::unix::net::UnixStream;
     use std::sync::Barrier;
-    let attempts = reps.div_ceil(b);
     let mut sessions = Vec::new();
     let mut prep_bytes = c.bytes;
     let query_words = 2 * h * ct_q_head;
     for user in 0..b {
         let mut sockets = vec![];
-        let pads = correlations(&mut rng, (1 + attempts) * h * d);
-        for (i, pad) in pads.iter().enumerate() {
+        for i in 0..3 {
             let mut sock = UnixStream::connect(c.root.join(i.to_string()).join("network"))?;
-            prep_bytes += send(&mut sock, pad)? as u64;
+            prep_bytes += send(&mut sock, &[1 + attempts as u64])? as u64;
             ensure(recv(&mut sock)? == [0], "stale network session")?;
             prep_bytes += 16;
             sockets.push(sock);
@@ -359,6 +363,7 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
     // 1 untimed warmup + `reps` timed continual steps; untimed tail steps fill the proved epoch
     let total_steps = (1 + reps).max(t_epoch);
     let mut c = Cluster::new()?;
+    c.pcg_setup()?;
     let mut rng = Entropy::open()?;
 
     let mut setup_msgs: [Vec<u64>; 3] = std::array::from_fn(|i| {
@@ -393,25 +398,6 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
     let mut epoch_inputs: Vec<Workload> = (0..h)
         .map(|_| Workload { d, k: vec![], v: vec![], q: vec![] })
         .collect();
-
-    let cp = correlations(&mut rng, total_steps * h * d);
-    let cy = correlations(&mut rng, total_steps * h * d);
-    let lc = lift_correlations(&mut rng, total_steps * h * d);
-    for i in 0..3 {
-        setup_msgs[i].extend_from_slice(&cp[i]);
-        setup_msgs[i].extend_from_slice(&cy[i]);
-        setup_msgs[i].extend_from_slice(&lc[i]);
-    }
-    for _ in 0..h {
-        let bv = if mode == 0 {
-            beaver_pubk_correlations(d, nsec, &mut rng)
-        } else {
-            beaver_shk_correlations(d, &mut rng)
-        };
-        for i in 0..3 {
-            setup_msgs[i].extend_from_slice(&bv[i]);
-        }
-    }
 
     let replies = c.send_each(&setup_msgs)?;
     ensure(replies.iter().all(|v| v == &[OK]), "GDN_BENCH setup failed")?;
@@ -518,9 +504,19 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
     let mut epoch_y: Vec<Vec<u64>> = Vec::with_capacity(t_epoch);
     let mut online_start_bytes = c.bytes;
     let mut online_end_bytes = c.bytes;
+    let (mut offline_ns, mut offline_ctrl_bytes, mut peer_bytes) = (Vec::new(), 0u64, 0u64);
     for step in 0..total_steps {
+        // Offline: every worker expands this step's pads and per-head Beaver sets from its
+        // pair seeds (GGM batch `step + 1`, punctured after use).
+        let b0 = c.bytes;
+        let off = c.all(&[step as u64 + 1])?;
+        ensure(off.iter().all(|v| v.len() == 3 && v[0] == OK), "GDN step expansion")?;
+        peer_bytes += off.iter().map(|v| v[1]).sum::<u64>();
+        offline_ns.push(off.iter().map(|v| v[2]).max().unwrap());
         if step == 1 {
             online_start_bytes = c.bytes;
+        } else if step > 1 && step <= reps {
+            offline_ctrl_bytes += c.bytes - b0;
         }
         let tic = Instant::now();
 
@@ -655,8 +651,18 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
         m.verify.push(amort_verify_ns);
         m.sample(dur + Duration::from_nanos(amort_prove_ns + amort_verify_ns), 1, 16 * 2 * h * d);
     }
-    m.bytes = online_end_bytes - online_start_bytes;
+    m.bytes = online_end_bytes - online_start_bytes - offline_ctrl_bytes;
+    // a consumed step's batch must not expand again on any worker
+    ensure(c.all(&[1])?.iter().all(|v| v == &[STALE]), "consumed GDN correlations re-expanded")?;
     ensure(c.replies()?.iter().all(|v| v == &[OK]), "GDN_BENCH done")?;
+    offline_ns.sort_unstable();
+    m.extra = format!(
+        ",\"correlations\":\"dealerless pairwise silent Ring-LPN PCG, fresh per step\",\"offline_steps\":{},\"offline_p50_ms\":{:.3},\"offline_max_ms\":{:.3},\"pcg_peer_bytes\":{peer_bytes},\"pcg_key_bytes_per_worker\":{},\"replayed_batch_refused\":true",
+        offline_ns.len(),
+        offline_ns[offline_ns.len() / 2] as f64 / 1e6,
+        offline_ns[offline_ns.len() - 1] as f64 / 1e6,
+        c.pcg.key_bytes
+    );
     c.sample_rss()?;
     m.rss = c.peak;
     c.close()?;

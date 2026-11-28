@@ -1,6 +1,6 @@
 // q = 2^27 * p61 in its two CRT coordinates over odd-conductor subring C_{127}^{(7)} (deg_W = 18,
 // n_Y = max(d, 256), gcd(2*n_Y, 127) = 1, N_sec >= 4,608). Zero cleartext `u` ever touches a worker.
-use crate::silent::{BeaverPubK, BeaverShK, Mesh, StepBeaver};
+use crate::silent::{Mesh, StepBeaver};
 use crate::*;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -234,135 +234,6 @@ pub fn share_q_vec(vals: &[Q], rng: &mut Entropy) -> [Vec<Q>; 3] {
     out
 }
 
-pub fn correlations(rng: &mut Entropy, n: usize) -> [Vec<u64>; 3] {
-    let mut out = std::array::from_fn(|_| Vec::with_capacity(3 * n));
-    for _ in 0..n {
-        let r = rng.word() & (HALF - 1);
-        let b = rng.word() & 1;
-        let pad = (r + (HALF * b)) & LOW;
-        let a0 = rng.word() & LOW;
-        let a1 = rng.word() & LOW;
-        let low = [a0, a1, pad.wrapping_sub(a0 + a1) & LOW];
-        let rs = rng.shares(r);
-        let bs = rng.shares(b);
-        for i in 0..3 {
-            out[i].extend([low[i], rs[i], bs[i]]);
-        }
-    }
-    out
-}
-
-/// Offline correlations for zero-oracle 3-party Riesel-61 top-slice share lift `[m]_{p61} -> [m]_q`
-/// (`5` words per scalar: `[pad16, rl_43, bl_43, rk_27, drk_43]`).
-pub fn lift_correlations(rng: &mut Entropy, n: usize) -> [Vec<u64>; 3] {
-    let mut out = std::array::from_fn(|_| Vec::with_capacity(5 * n));
-    for _ in 0..n {
-        let r_l = rng.word() & 0x7fff;
-        let b_l = rng.word() & 1;
-        let r_k = rng.word() & LOW;
-
-        let p = (r_l + (b_l << 15)) & 0xffff;
-        let p0 = rng.word() & 0xffff;
-        let p1 = rng.word() & 0xffff;
-        let pad16 = [p0, p1, p.wrapping_sub(p0).wrapping_sub(p1) & 0xffff];
-
-        let rl0 = rng.word() & MASK43;
-        let rl1 = rng.word() & MASK43;
-        let rl = [rl0, rl1, r_l.wrapping_sub(rl0).wrapping_sub(rl1) & MASK43];
-
-        let bl0 = rng.word() & MASK43;
-        let bl1 = rng.word() & MASK43;
-        let bl = [bl0, bl1, b_l.wrapping_sub(bl0).wrapping_sub(bl1) & MASK43];
-
-        let rk0 = rng.word() & LOW;
-        let rk1 = rng.word() & LOW;
-        let rk = [rk0, rk1, r_k.wrapping_sub(rk0).wrapping_sub(rk1) & LOW];
-
-        let drk_v = (r_k << 16) & MASK43;
-        let dk0 = rng.word() & MASK43;
-        let dk1 = rng.word() & MASK43;
-        let drk = [dk0, dk1, drk_v.wrapping_sub(dk0).wrapping_sub(dk1) & MASK43];
-
-        for i in 0..3 {
-            out[i].extend([pad16[i], rl[i], bl[i], rk[i], drk[i]]);
-        }
-    }
-    out
-}
-
-/// Offline Beaver correlation for `public-k / shared-u` rank-1 dual-share update:
-/// `[a_u (d), b_sk (nsec), c_usk = a_u ⊗ b_sk (d * nsec)]` in `Q`s.
-pub fn beaver_pubk_correlations(d: usize, nsec: usize, rng: &mut Entropy) -> [Vec<u64>; 3] {
-    let au: Vec<Q> = (0..d).map(|_| Q::rand(rng)).collect();
-    let bsk: Vec<Q> = (0..nsec).map(|_| Q::rand(rng)).collect();
-    let mut c_usk = Vec::with_capacity(d * nsec);
-    for &u in &au {
-        for &s in &bsk {
-            c_usk.push(u.times(s));
-        }
-    }
-    let au_s = share_q_vec(&au, rng);
-    let bsk_s = share_q_vec(&bsk, rng);
-    let c_s = share_q_vec(&c_usk, rng);
-    std::array::from_fn(|i| {
-        au_s[i]
-            .iter()
-            .chain(&bsk_s[i])
-            .chain(&c_s[i])
-            .flat_map(|q| q.words())
-            .collect()
-    })
-}
-
-/// Offline Beaver correlation for `dual-shared (k_sh, u_sh)` rank-1 update:
-/// `[a_s (nsec), b_k (d), c_sk = a_s * b_k (nsec), a_u (d), c_uk = a_u ⊗ b_k (d*d), b_sk (nsec), c_usk = a_u ⊗ b_sk (d*nsec)]`.
-pub fn beaver_shk_correlations(d: usize, rng: &mut Entropy) -> [Vec<u64>; 3] {
-    let ny = ny_for(d);
-    let nsec = C127_DEG * ny;
-    let a_s: Vec<Q> = (0..nsec).map(|_| Q::rand(rng)).collect();
-    let b_k: Vec<Q> = (0..d).map(|_| Q::rand(rng)).collect();
-    let mut c_sk = Vec::with_capacity(nsec);
-    for l in 0..C127_DEG {
-        let prod = negacyclic_sparse(&a_s[l * ny..(l + 1) * ny], &b_k);
-        c_sk.extend_from_slice(&prod);
-    }
-    let a_u: Vec<Q> = (0..d).map(|_| Q::rand(rng)).collect();
-    let mut c_uk = Vec::with_capacity(d * d);
-    for &u in &a_u {
-        for &k in &b_k {
-            c_uk.push(u.times(k));
-        }
-    }
-    let b_sk: Vec<Q> = (0..nsec).map(|_| Q::rand(rng)).collect();
-    let mut c_usk = Vec::with_capacity(d * nsec);
-    for &u in &a_u {
-        for &s in &b_sk {
-            c_usk.push(u.times(s));
-        }
-    }
-
-    let as_sh = share_q_vec(&a_s, rng);
-    let bk_sh = share_q_vec(&b_k, rng);
-    let csk_sh = share_q_vec(&c_sk, rng);
-    let au_sh = share_q_vec(&a_u, rng);
-    let cuk_sh = share_q_vec(&c_uk, rng);
-    let bsk_sh = share_q_vec(&b_sk, rng);
-    let cusk_sh = share_q_vec(&c_usk, rng);
-
-    std::array::from_fn(|i| {
-        as_sh[i]
-            .iter()
-            .chain(&bk_sh[i])
-            .chain(&csk_sh[i])
-            .chain(&au_sh[i])
-            .chain(&cuk_sh[i])
-            .chain(&bsk_sh[i])
-            .chain(&cusk_sh[i])
-            .flat_map(|q| q.words())
-            .collect()
-    })
-}
-
 #[inline]
 pub fn masked(x: &[Q], pads: &[u64]) -> Vec<u64> {
     x.iter()
@@ -467,6 +338,10 @@ pub const GDN_BENCH: u64 = 18;
 pub const PCG_SETUP: u64 = 19;
 pub const OK: u64 = 0;
 
+fn local_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+}
+
 pub fn read_q(words: &[u64]) -> io::Result<Vec<Q>> {
     ensure(words.len().is_multiple_of(2), "partial CRT word")?;
     words
@@ -537,48 +412,6 @@ struct RankInfo {
     keys_pub: Vec<u64>,
     u_sh_p61: Vec<u64>,
     poly_masks: Vec<[epoch::Ext; 3]>,
-}
-
-fn parse_beaver_pubk(words: &[u64], d: usize, nsec: usize, t: usize) -> io::Result<Vec<BeaverPubK>> {
-    let q_per = d + nsec + d * nsec;
-    ensure(words.len() == 2 * q_per * t, "invalid pubk beaver size")?;
-    let mut out = Vec::with_capacity(t);
-    for chunk in words.chunks_exact(2 * q_per) {
-        let qs = read_q(chunk)?;
-        let (a_u, rest) = qs.split_at(d);
-        let (b_sk, c_usk) = rest.split_at(nsec);
-        out.push(BeaverPubK {
-            a_u: a_u.to_vec(),
-            b_sk: b_sk.to_vec(),
-            c_usk: c_usk.to_vec(),
-        });
-    }
-    Ok(out)
-}
-
-fn parse_beaver_shk(words: &[u64], d: usize, nsec: usize, t: usize) -> io::Result<Vec<BeaverShK>> {
-    let q_per = nsec + d + nsec + d + d * d + nsec + d * nsec;
-    ensure(words.len() == 2 * q_per * t, "invalid shk beaver size")?;
-    let mut out = Vec::with_capacity(t);
-    for chunk in words.chunks_exact(2 * q_per) {
-        let qs = read_q(chunk)?;
-        let (a_s, r1) = qs.split_at(nsec);
-        let (b_k, r2) = r1.split_at(d);
-        let (c_sk, r3) = r2.split_at(nsec);
-        let (a_u, r4) = r3.split_at(d);
-        let (c_uk, r5) = r4.split_at(d * d);
-        let (b_sk, c_usk) = r5.split_at(nsec);
-        out.push(BeaverShK {
-            a_s: a_s.to_vec(),
-            b_k: b_k.to_vec(),
-            c_sk: c_sk.to_vec(),
-            a_u: a_u.to_vec(),
-            c_uk: c_uk.to_vec(),
-            b_sk: b_sk.to_vec(),
-            c_usk: c_usk.to_vec(),
-        });
-    }
-    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -699,7 +532,7 @@ pub fn serve(id: usize, dir: &Path, mut ctrl: UnixStream, malicious_range: bool)
                     durable(dir, "spent", &high.to_le_bytes())?;
                     let sent0 = mesh.sent;
                     let tic = std::time::Instant::now();
-                    let corr = mesh.epoch(epoch, d, t, mode)?;
+                    let corr = mesh.epoch(epoch, d, t, mode, local_threads())?;
                     let expand_ns = tic.elapsed().as_nanos() as u64;
                     active = Some(ActiveEpoch {
                         d,
@@ -1149,11 +982,13 @@ pub fn serve(id: usize, dir: &Path, mut ctrl: UnixStream, malicious_range: bool)
                 vec![OK]
             }
             NETWORK => {
-                network(id, dir, &mut ctrl, p)?;
+                let m = mesh.as_mut().ok_or_else(|| invalid("no PCG mesh"))?;
+                network(id, dir, &mut ctrl, p, m)?;
                 vec![OK]
             }
             GDN_BENCH => {
-                gdn_bench_worker(id, &mut ctrl, p)?;
+                let m = mesh.as_mut().ok_or_else(|| invalid("no PCG mesh"))?;
+                gdn_bench_worker(id, &mut ctrl, p, m)?;
                 vec![OK]
             }
             BIO => {
@@ -1172,11 +1007,11 @@ pub fn serve(id: usize, dir: &Path, mut ctrl: UnixStream, malicious_range: bool)
 
 // Independent socket sessions share a bounded head-computation pool inside
 // this worker over odd-conductor C_{127}^{(7)} (N_sec = 18 * ny >= 4,608).
-fn network(id: usize, dir: &Path, c: &mut UnixStream, p: &[u64]) -> io::Result<()> {
+fn network(id: usize, dir: &Path, c: &mut UnixStream, p: &[u64], mesh: &mut Mesh) -> io::Result<()> {
     use std::os::unix::net::UnixListener;
     use std::sync::{mpsc, Arc, Mutex};
-    ensure(p.len() >= 4, "network setup")?;
-    let (d, h, threads, b) = (p[0] as usize, p[1] as usize, p[2] as usize, p[3] as usize);
+    ensure(p.len() >= 5, "network setup")?;
+    let (d, h, threads, b, rounds) = (p[0] as usize, p[1] as usize, p[2] as usize, p[3] as usize, p[4] as usize);
     let nsec = nsec_for(d);
     let head_q = d * (d + nsec);
     let ct_q_head = d + nsec;
@@ -1185,10 +1020,14 @@ fn network(id: usize, dir: &Path, c: &mut UnixStream, p: &[u64]) -> io::Result<(
             && (1..=64).contains(&h)
             && (1..=22).contains(&threads)
             && (1..=32).contains(&b)
-            && p.len() == 4 + 2 * h * head_q,
+            && (1..=1024).contains(&rounds)
+            && p.len() == 5 + 2 * h * head_q,
         "network geometry",
     )?;
-    let state = read_q(&p[4..])?;
+    let state = read_q(&p[5..])?;
+    // every (session, round) opening gets its own pads, expanded from the pair seeds
+    let spec = crate::silent::Spec { pads: b * rounds * h * d, lifts: 0, rounds: 0, beaver: None };
+    let pads_all = mesh.expand(1, &spec, threads)?.pads;
     let controller = isolation::peer(c)?;
     let addr = dir.join("network");
     let listen = UnixListener::bind(&addr)?;
@@ -1223,19 +1062,11 @@ fn network(id: usize, dir: &Path, c: &mut UnixStream, p: &[u64]) -> io::Result<(
                 "network peer identity",
             )?;
             let q = queue.clone();
+            let pads_all = &pads_all;
             clients.push(scope.spawn(move || -> io::Result<()> {
-                let prep = recv(&mut sock)?;
+                ensure(recv(&mut sock)? == [rounds as u64], "network session rounds")?;
                 let stride = 3 * h * d;
-                ensure(
-                    !prep.is_empty()
-                        && prep.len().is_multiple_of(stride)
-                        && prep
-                            .as_chunks::<3>()
-                            .0
-                            .iter()
-                            .all(|p| p[0] < DELTA && p[1] < P && p[2] < P),
-                    "invalid masks",
-                )?;
+                let prep = &pads_all[slot * rounds * stride..(slot + 1) * rounds * stride];
                 let latch = format!("network-{slot}");
                 let base = if dir.join(&latch).exists() {
                     u64::from_le_bytes(
@@ -1296,7 +1127,7 @@ fn network(id: usize, dir: &Path, c: &mut UnixStream, p: &[u64]) -> io::Result<(
 /// Multi-head 3-OS-process `Dark-GDN` continual step worker (`C_{127}^{(7)}`, `N_sec = 4,608`)
 /// executing real multi-round socket crossings (`ct_k -> p_t -> u_sh -> Riesel lift -> Beaver update -> ct_q -> y_t`)
 /// in BOTH `pubk` (`mode = 0`) and `shk` (`mode = 1`, dual-shared `(k_sh, u_sh)`) modes!
-fn gdn_bench_worker(id: usize, ctrl: &mut UnixStream, p: &[u64]) -> io::Result<()> {
+fn gdn_bench_worker(id: usize, ctrl: &mut UnixStream, p: &[u64], mesh: &mut Mesh) -> io::Result<()> {
     ensure(p.len() >= 5, "short GDN_BENCH setup")?;
     let (d, h, threads, mode, total_steps) = (
         p[0] as usize,
@@ -1308,18 +1139,15 @@ fn gdn_bench_worker(id: usize, ctrl: &mut UnixStream, p: &[u64]) -> io::Result<(
     let ny = ny_for(d);
     let nsec = C127_DEG * ny;
     let head_state_q = nsec + d * (d + nsec);
-    let cp_len = 3 * total_steps * h * d;
-    let cy_len = 3 * total_steps * h * d;
-    let lc_len = 5 * total_steps * h * d;
     let state_words = 2 * h * head_state_q;
     let off0 = 5 + state_words;
-    let off1 = off0 + cp_len + cy_len + lc_len;
     ensure(
         (1..=256).contains(&d)
             && (1..=32).contains(&h)
             && (1..=22).contains(&threads)
             && (mode == 0 || mode == 1)
-            && p.len() > off1,
+            && total_steps < (1 << 20) - 1
+            && p.len() == off0,
         "invalid GDN_BENCH geometry",
     )?;
 
@@ -1327,15 +1155,24 @@ fn gdn_bench_worker(id: usize, ctrl: &mut UnixStream, p: &[u64]) -> io::Result<(
         .chunks_exact(2 * head_state_q)
         .map(read_q)
         .collect::<io::Result<_>>()?;
-    let corr_p = &p[off0..off0 + cp_len];
-    let corr_y = &p[off0 + cp_len..off0 + cp_len + cy_len];
-    let lift_corr = &p[off0 + cp_len + cy_len..off1];
-
-    // Parse per-head Beaver bank (cycled cleanly across benchmark steps; fresh dkop + lift pads per step)
-    let beaver = if mode == 0 {
-        StepBeaver::PubK(parse_beaver_pubk(&p[off1..], d, nsec, h)?)
-    } else {
-        StepBeaver::ShK(parse_beaver_shk(&p[off1..], d, nsec, h)?)
+    let spec = crate::silent::Spec { pads: 2 * h * d, lifts: h * d, rounds: 0, beaver: Some((d, h, mode)) };
+    // Offline phase of one step: expand batch `b` (`[b]` from the controller). A batch that was
+    // already expanded is punctured, so it is refused on every worker.
+    let prep = |ctrl: &mut UnixStream, mesh: &mut Mesh| -> io::Result<Option<crate::silent::Material>> {
+        let req = recv(ctrl)?;
+        ensure(req.len() == 1, "GDN prep request")?;
+        let sent0 = mesh.sent;
+        let tic = std::time::Instant::now();
+        match mesh.expand(req[0], &spec, threads) {
+            Ok(m) => {
+                send(ctrl, &[OK, mesh.sent - sent0, tic.elapsed().as_nanos() as u64])?;
+                Ok(Some(m))
+            }
+            Err(_) => {
+                send(ctrl, &[STALE])?;
+                Ok(None)
+            }
+        }
     };
 
     send(ctrl, &[OK])?;
@@ -1343,7 +1180,13 @@ fn gdn_bench_worker(id: usize, ctrl: &mut UnixStream, p: &[u64]) -> io::Result<(
     let chunk_h = h.div_ceil(threads);
     let ct_h_q = d + nsec;
 
-    for step in 0..total_steps {
+    for _step in 0..total_steps {
+        let Some(mat) = prep(ctrl, mesh)? else {
+            return Err(invalid("GDN step correlations refused"));
+        };
+        let (cp_step, cy_step) = mat.pads.split_at(3 * h * d);
+        let lc_step = &mat.lift[..];
+        let beaver = mat.beaver.expect("step Beaver sets");
         // Round 1: recv [ct_k (h * ct_h_q Qs), v_sh (h * d u64s), k_pub (h*d) OR k_sh (h*d Qs)]
         let r1 = recv(ctrl)?;
         let ct_words = 2 * h * ct_h_q;
@@ -1387,7 +1230,6 @@ fn gdn_bench_worker(id: usize, ctrl: &mut UnixStream, p: &[u64]) -> io::Result<(
                 *v = v.plus(Q::small(QUARTER as i64));
             }
         }
-        let cp_step = &corr_p[step * 3 * h * d..(step + 1) * 3 * h * d];
         let mut msg1 = masked(&x_p, cp_step);
         if let StepBeaver::ShK(ref bvs) = beaver {
             for hh in 0..h {
@@ -1476,7 +1318,6 @@ fn gdn_bench_worker(id: usize, ctrl: &mut UnixStream, p: &[u64]) -> io::Result<(
             }
         });
 
-        let lc_step = &lift_corr[step * 5 * h * d..(step + 1) * 5 * h * d];
         let (y_adj, x_lift, z_l) = lift_round1_vec(id, &u_sh_p61, lc_step);
         send(ctrl, &z_l)?;
 
@@ -1606,7 +1447,6 @@ fn gdn_bench_worker(id: usize, ctrl: &mut UnixStream, p: &[u64]) -> io::Result<(
                 *v = v.plus(Q::small(QUARTER as i64));
             }
         }
-        let cy_step = &corr_y[step * 3 * h * d..(step + 1) * 3 * h * d];
         send(ctrl, &masked(&x_y, cy_step))?;
 
         // Round 6: recv z_y -> return [p_sh || y_sh]
@@ -1617,6 +1457,8 @@ fn gdn_bench_worker(id: usize, ctrl: &mut UnixStream, p: &[u64]) -> io::Result<(
         out_py.extend_from_slice(&y_sh);
         send(ctrl, &out_py)?;
     }
+    // replay probe: re-expanding any consumed step must be refused
+    ensure(prep(ctrl, mesh)?.is_none(), "consumed GDN batch expanded twice")?;
 
     Ok(())
 }
