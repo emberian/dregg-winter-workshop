@@ -155,6 +155,7 @@ pub trait Scalar:
     Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Neg<Output = Self> + sealed::Sealed
 {
     fn from_fp(c: Fp) -> Self;
+    fn mul_fp(self, c: Fp) -> Self;
 }
 
 mod sealed {
@@ -167,11 +168,19 @@ impl Scalar for Fp {
     fn from_fp(c: Fp) -> Self {
         c
     }
+
+    fn mul_fp(self, c: Fp) -> Self {
+        self * c
+    }
 }
 
 impl Scalar for Ext5 {
     fn from_fp(c: Fp) -> Self {
         Ext5::from_base(c)
+    }
+
+    fn mul_fp(self, c: Fp) -> Self {
+        self.mul_base(c)
     }
 }
 
@@ -196,7 +205,23 @@ impl Node {
             Node::Col(c) => col(*c),
             Node::Const(c) => T::from_fp(*c),
             Node::Add(xs) => xs[1..].iter().fold(xs[0].eval(col), |a, x| a + x.eval(col)),
-            Node::Mul(xs) => xs[1..].iter().fold(xs[0].eval(col), |a, x| a * x.eval(col)),
+            Node::Mul(xs) => {
+                let mut constant = Fp::ONE;
+                let mut value = None;
+                for x in xs {
+                    if let Node::Const(c) = x {
+                        constant *= *c;
+                    } else {
+                        let v = x.eval(col);
+                        value = Some(value.map_or(v, |acc| acc * v));
+                    }
+                }
+                match value {
+                    Some(v) if constant != Fp::ONE => v.mul_fp(constant),
+                    Some(v) => v,
+                    None => T::from_fp(constant),
+                }
+            }
             Node::Sub(a, b) => a.eval(col) - b.eval(col),
             Node::Neg(a) => -a.eval(col),
             Node::Pow(a, k) => {
