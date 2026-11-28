@@ -20,6 +20,8 @@
 //!      - `T = 64` Reverse-Time Adjoint Projected-State Epoch Verifier checking both `p_t` and `y_t`
 //!        + 17-round Streaming `B61Ext5` Sumcheck bound to the epoch inner-product factors.
 
+pub mod qwen35_bridge;
+
 pub const P61: u64 = (1u64 << 61) - (1u64 << 54) + 1; // 0x1fc0_0000_0000_0001
 pub const TWO_P61: u64 = P61 << 1;
 const MASK54: u64 = (1u64 << 54) - 1;
@@ -2364,6 +2366,7 @@ impl M1DualShareHead {
 
 /// Full trace of one `T = 64` continual epoch for a single `128x128` head over `GF(p61)`,
 /// including BOTH `p_t = S_{t-1}^T k_t`, `u_t = v_t - p_t`, and `y_t = S_t^T q_t`.
+#[derive(Clone)]
 pub struct HeadEpochTrace {
     pub s_init: Vec<u64>,               // 128 x 128
     pub s_final: Vec<u64>,              // 128 x 128
@@ -2556,6 +2559,7 @@ pub fn verify_head_epoch_reverse_adjoint(
 }
 
 /// Streaming Multilinear Sumcheck over `B61Ext5`.
+#[derive(Clone)]
 pub struct SumcheckProofExt5 {
     pub claimed_sum: B61Ext5,
     pub round_evals: Vec<[B61Ext5; 3]>,
