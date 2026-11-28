@@ -216,13 +216,13 @@ pub fn commit_ternary_packed(
     let d2 = shape.d2;
     let neg_one_fp = fp_from_signed(-1);
 
-    let p_i128 = dsig_field::fp::P as i128;
     let slices: Vec<(Vec<Ring64Coeff>, [Ring64Ntt; SIS_RANK], usize, usize)> =
         par::map_range(num_slices, 1, |s| {
-            // Unbranched L1-resident `i128` NTT-slot accumulator (`|sum| <= 64 * d2 * p61 < 2^81 << 2^127`):
-            // performs pure integer `+` on `+1`, `-` on `-1`, `0` ops on `0`, and `0` multiplications,
-            // deferring modular reduction to ONE pass at the end of the `d2` slice!
-            let mut acc_i128 = [[0i128; RING_DIM]; SIS_RANK];
+            // `+1` and `-1` columns go to separate nonnegative accumulators with branch-free
+            // modular adds (`a + b < 2p < 2^62`, one compare-select per slot); one subtraction
+            // per slot at the end.
+            let mut pos = [Ring64Ntt::ZERO; SIS_RANK];
+            let mut neg = [Ring64Ntt::ZERO; SIS_RANK];
             let mut limbs = vec![Ring64Coeff::ZERO; d2];
             let mut p_adds = 0usize;
             let mut n_subs = 0usize;
@@ -239,13 +239,8 @@ pub fn commit_ternary_packed(
                     let k = pm.trailing_zeros() as usize;
                     pm &= pm - 1;
                     cf[k] = Fp::ONE;
-                    let col_add = &params.a2_bit_add[i2][k];
-                    for r in 0..SIS_RANK {
-                        let src = &col_add[r].0;
-                        let dst = &mut acc_i128[r];
-                        for slot in 0..RING_DIM {
-                            dst[slot] += src[slot].value() as i128;
-                        }
+                    for (a, c) in pos.iter_mut().zip(&params.a2_bit_add[i2][k]) {
+                        a.add_assign(c);
                     }
                     p_adds += 1;
                 }
@@ -253,23 +248,14 @@ pub fn commit_ternary_packed(
                     let k = nm.trailing_zeros() as usize;
                     nm &= nm - 1;
                     cf[k] = neg_one_fp;
-                    let col_sub = &params.a2_bit_add[i2][k];
-                    for r in 0..SIS_RANK {
-                        let src = &col_sub[r].0;
-                        let dst = &mut acc_i128[r];
-                        for slot in 0..RING_DIM {
-                            dst[slot] -= src[slot].value() as i128;
-                        }
+                    for (a, c) in neg.iter_mut().zip(&params.a2_bit_add[i2][k]) {
+                        a.add_assign(c);
                     }
                     n_subs += 1;
                 }
                 limbs[i2] = Ring64Coeff(cf);
             }
-            let acc: [Ring64Ntt; SIS_RANK] = core::array::from_fn(|r| {
-                Ring64Ntt(core::array::from_fn(|slot| {
-                    Fp::new(acc_i128[r][slot].rem_euclid(p_i128) as u64)
-                }))
-            });
+            let acc: [Ring64Ntt; SIS_RANK] = core::array::from_fn(|r| pos[r].sub(&neg[r]));
             (limbs, acc, p_adds, n_subs)
         });
 

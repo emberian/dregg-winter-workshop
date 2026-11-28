@@ -15,8 +15,20 @@
 //! bound to the tick statement (anchor and every member's public keys and messages). What it does
 //! NOT establish: that those permutations are wired into valid verifications of the stated
 //! signatures (the chain/Merkle data flow between permutations). The prover checks that before
-//! proving; proving it needs a wiring PIOP over the committed boundary, which this module does
-//! not provide.
+//! proving, but a [`verify_tick`] accept is equally consistent with `2^m` unrelated valid pairs.
+//!
+//! # Wired ticks ([`prove_wired_tick`] / [`verify_wired_tick`])
+//!
+//! The wired tick closes that gap for XMSS members. Each verification is laid out as a
+//! [`crate::wiring::Call`] graph from the statement and a 20-byte public hint per signature
+//! (leaf index and WOTS+C encoding digest, [`XmssHint`]), and a [`crate::wiring`] sumcheck over the
+//! same committed table proves (a) WOTS+C chain continuity (each step's input carries the
+//! previous step's digest under the right chain and hash addresses), (b) leaf compression (the
+//! eight-block `T_v` absorb of the chain ends, sponge-chained), (c) Merkle path compression
+//! (each node hashes the running digest at the side the leaf index selects), and (d) root
+//! equality against the stated `XmssPublicKey`, with the message, `PK.seed` and every address
+//! fixed by the statement. The wiring claim joins the GKR's two boundary claims in the single
+//! `BinPcs` opening. `leanSPHINCS` members are not wired ([`TickError::Unwired`]).
 //!
 //! # PIOP Keccak discharge ([`SeamOracle`], [`prove_keccak_discharge`], [`verify_keccak_discharge`])
 //!
@@ -51,6 +63,9 @@ use dsig_whir::Commitment as WhirCommitment;
 
 use crate::sphincs::{self, Message, PublicKey, Signature, VERIFY_PERMUTATIONS};
 use crate::xmss::{self, XMSS_VERIFY_PERMUTATIONS, XmssPublicKey, XmssSignature};
+use crate::wiring::xmss_calls::{self, XmssHint};
+use crate::wiring::{self, Call, WiringError, WiringProof};
+use dsig_keccak_gkr::{prove_committed_with, verify_committed_with, GkrError};
 
 // ------------------------------------------------------------------------------------------------
 // Tick folding
@@ -156,6 +171,30 @@ pub enum TickError {
     InvalidSignature { member: usize, entry: usize },
     Pcs,
     Rejected,
+    /// A member kind without a wiring layout (`leanSPHINCS`).
+    Unwired { member: usize },
+    /// The hints do not match the statement's XMSS entries in number, or one cannot describe a
+    /// valid verification.
+    Hint { entry: usize },
+    Wiring(WiringError),
+}
+
+impl From<GkrError> for TickError {
+    fn from(_: GkrError) -> Self {
+        TickError::Rejected
+    }
+}
+
+impl From<dsig_binfield::BinPcsError> for TickError {
+    fn from(_: dsig_binfield::BinPcsError) -> Self {
+        TickError::Pcs
+    }
+}
+
+impl From<WiringError> for TickError {
+    fn from(e: WiringError) -> Self {
+        TickError::Wiring(e)
+    }
 }
 
 /// Committed-cell accounting of a tick.
@@ -242,6 +281,127 @@ pub fn verify_tick(stmt: &TickStatement, proof: &BatchCommitProof) -> Result<(),
     let mut t = stmt.transcript();
     verify_committed(Variant::Keccak24, stmt.padded_permutations(), &proof.commitment, proof, &mut t)
         .map_err(|_| TickError::Rejected)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wired ticks
+// ------------------------------------------------------------------------------------------------
+
+const WIRED_PROTOCOL: &[u8] = b"dsig-agg/symphony-wired-tick/v1";
+
+/// A tick proof whose permutations are proven wired into the stated verifications.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WiredTickProof {
+    /// One committed `Keccak-GKR` whose `BinPcs` opening also carries the wiring claim.
+    pub batch: BatchCommitProof,
+    /// One hint per XMSS entry, in statement order.
+    pub hints: Vec<XmssHint>,
+    pub wiring: WiringProof,
+}
+
+impl WiredTickProof {
+    pub fn byte_len(&self) -> usize {
+        self.batch.to_bytes().len() + XmssHint::BYTES * self.hints.len() + self.wiring.byte_len()
+    }
+}
+
+/// The call graph of every verification in `stmt`, laid out by `hints` (one per XMSS entry).
+pub fn wired_calls(stmt: &TickStatement, hints: &[XmssHint]) -> Result<Vec<Call>, TickError> {
+    if stmt.members.is_empty() || stmt.members.iter().all(TickMember::is_empty) {
+        return Err(TickError::Empty);
+    }
+    let mut calls = Vec::with_capacity(stmt.permutations());
+    let mut next = 0usize;
+    for (i, m) in stmt.members.iter().enumerate() {
+        let TickMember::Xmss(entries) = m else {
+            return Err(TickError::Unwired { member: i });
+        };
+        for (pk, msg) in entries {
+            let h = hints.get(next).ok_or(TickError::Hint { entry: next })?;
+            xmss_calls::append(&mut calls, pk, msg, h).ok_or(TickError::Hint { entry: next })?;
+            next += 1;
+        }
+    }
+    if next != hints.len() {
+        return Err(TickError::Hint { entry: next });
+    }
+    Ok(calls)
+}
+
+fn wired_transcript(protocol: &[u8], statement: &Digest, hint_bytes: &[u8]) -> BinTranscript {
+    let mut t = BinTranscript::new(protocol);
+    t.absorb_digest(b"tick-statement", statement);
+    t.absorb(b"tick-hints", &hint_bytes.len().to_le_bytes());
+    t.absorb(b"tick-hints", hint_bytes);
+    t
+}
+
+/// Prove `calls` over the traced permutation inputs `inputs` (a power-of-two count, padding
+/// included): one committed `Keccak-GKR`, the wiring sumcheck, and one `BinPcs` opening for the
+/// GKR boundary and wiring claims. The transcript `t` must already bind the public statement.
+pub fn prove_wired_calls(calls: &[Call], inputs: &[State], t: &mut BinTranscript) -> Result<(BatchCommitProof, WiringProof), TickError> {
+    let instances = inputs.len();
+    if !instances.is_power_of_two() || instances < 4 {
+        return Err(TickError::WitnessShape(0));
+    }
+    let (_, batch, wiring) = prove_committed_with(Variant::Keccak24, inputs, BinTarget::Qrom128, t, |t, words, _| {
+        let (proof, claim) = wiring::prove(calls, words, instances, t)?;
+        Ok::<_, TickError>((vec![claim], proof))
+    })?;
+    Ok((batch, wiring))
+}
+
+/// Verify [`prove_wired_calls`] against `calls` and a table of `instances` permutations.
+pub fn verify_wired_calls(
+    calls: &[Call],
+    instances: usize,
+    batch: &BatchCommitProof,
+    wiring_proof: &WiringProof,
+    t: &mut BinTranscript,
+) -> Result<(), TickError> {
+    verify_committed_with(Variant::Keccak24, instances, BinTarget::Qrom128, &batch.commitment, batch, t, |t| {
+        Ok::<_, TickError>(vec![wiring::verify(calls, instances, wiring_proof, t)?])
+    })
+}
+
+/// Prove a wired tick: trace and check every verification, derive the hints, and prove the
+/// committed permutations and their wiring.
+pub fn prove_wired_tick(stmt: &TickStatement, witnesses: &[TickWitness]) -> Result<WiredTickProof, TickError> {
+    let inputs = trace_tick(stmt, witnesses)?;
+    let mut hints = Vec::new();
+    for (i, (m, w)) in stmt.members.iter().zip(witnesses).enumerate() {
+        match (m, w) {
+            (TickMember::Xmss(e), TickWitness::Xmss(sigs)) => {
+                for ((pk, msg), sig) in e.iter().zip(sigs.iter()) {
+                    hints.push(XmssHint::of(pk, msg, sig).ok_or(TickError::Hint { entry: hints.len() })?);
+                }
+            }
+            _ => return Err(TickError::Unwired { member: i }),
+        }
+    }
+    prove_wired_tick_traced(stmt, &hints, &inputs)
+}
+
+/// [`prove_wired_tick`] from explicit hints and traced inputs, without checking them: the
+/// proof verifies only if the inputs really are the hinted verifications.
+pub fn prove_wired_tick_traced(stmt: &TickStatement, hints: &[XmssHint], inputs: &[State]) -> Result<WiredTickProof, TickError> {
+    if inputs.len() != stmt.padded_permutations() {
+        return Err(TickError::WitnessShape(0));
+    }
+    let calls = wired_calls(stmt, hints)?;
+    let hint_bytes: Vec<u8> = hints.iter().flat_map(XmssHint::to_bytes).collect();
+    let mut t = wired_transcript(WIRED_PROTOCOL, &stmt.digest(), &hint_bytes);
+    let (batch, wiring) = prove_wired_calls(&calls, inputs, &mut t)?;
+    Ok(WiredTickProof { batch, hints: hints.to_vec(), wiring })
+}
+
+/// Verify a wired tick: the committed permutations are exactly the stated XMSS verifications,
+/// chained, compressed and ending at each stated root.
+pub fn verify_wired_tick(stmt: &TickStatement, proof: &WiredTickProof) -> Result<(), TickError> {
+    let calls = wired_calls(stmt, &proof.hints)?;
+    let hint_bytes: Vec<u8> = proof.hints.iter().flat_map(XmssHint::to_bytes).collect();
+    let mut t = wired_transcript(WIRED_PROTOCOL, &stmt.digest(), &hint_bytes);
+    verify_wired_calls(&calls, stmt.padded_permutations(), &proof.batch, &proof.wiring, &mut t)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -677,6 +837,76 @@ mod tests {
 
     const KECCAK_CBOR: &[u8] = include_bytes!("../../dsig-piop/descriptors/keccak_calls.dsig.cbor");
     const KECCAK_PIN: &str = "1f7ad576ba8747391fef24080640ad498a43ac14cf8908739336df237016e7c3";
+
+    use crate::xmss::XmssKey;
+
+    fn xmss_stmt(entries: Vec<(XmssPublicKey, Message)>) -> TickStatement {
+        TickStatement { anchor: [7; 50], members: vec![TickMember::Xmss(entries)] }
+    }
+
+    #[test]
+    fn wired_tick_accepts_honest_xmss_verifications() {
+        let (a, b) = (XmssKey::generate(&[1; 32], 1), XmssKey::generate(&[2; 32], 2));
+        let (m1, m2) = ([0x11u8; 32], [0x22u8; 32]);
+        let sigs = vec![a.sign(5, &m1), b.sign(200, &m2)];
+        let stmt = xmss_stmt(vec![(a.public_key(), m1), (b.public_key(), m2)]);
+        let proof = prove_wired_tick(&stmt, &[TickWitness::Xmss(&sigs)]).unwrap();
+        verify_wired_tick(&stmt, &proof).unwrap();
+
+        // The proof is bound to the statement and to the hints.
+        let other = xmss_stmt(vec![(a.public_key(), m2), (b.public_key(), m2)]);
+        assert!(verify_wired_tick(&other, &proof).is_err());
+        let mut moved = proof.clone();
+        moved.hints[0].leaf ^= 1;
+        assert!(verify_wired_tick(&stmt, &moved).is_err());
+        let mut bad = proof;
+        bad.wiring.table_eval ^= BinExt::ONE;
+        assert!(verify_wired_tick(&stmt, &bad).is_err());
+    }
+
+    /// #tooth: the unwired tick accepts `2^m` valid Keccak pairs that verify a different key's
+    /// signature, or the right signature's permutations in another order; the wired tick rejects
+    /// both.
+    #[test]
+    fn tooth_wired_tick_rejects_valid_pairs_with_wrong_wiring() {
+        let (a, b) = (XmssKey::generate(&[1; 32], 1), XmssKey::generate(&[2; 32], 2));
+        let m = [0x33u8; 32];
+        let stmt = xmss_stmt(vec![(a.public_key(), m)]);
+        let sig_a = a.sign(9, &m);
+        let honest_hint = XmssHint::of(&a.public_key(), &m, &sig_a).unwrap();
+
+        // Another key's valid verification of the same message.
+        let sig_b = b.sign(9, &m);
+        let stmt_b = xmss_stmt(vec![(b.public_key(), m)]);
+        let foreign = trace_tick(&stmt_b, &[TickWitness::Xmss(core::slice::from_ref(&sig_b))]).unwrap();
+        let unwired = prove_tick_traced(&stmt, &foreign).unwrap();
+        assert_eq!(verify_tick(&stmt, &unwired), Ok(()), "the unwired tick cannot see the key swap");
+        let hint_b = XmssHint::of(&b.public_key(), &m, &sig_b).unwrap();
+        for hint in [honest_hint, hint_b] {
+            let wired = prove_wired_tick_traced(&stmt, &[hint], &foreign).unwrap();
+            assert!(verify_wired_tick(&stmt, &wired).is_err());
+        }
+
+        // The right verification with two chain steps swapped.
+        let mut swapped = trace_tick(&stmt, &[TickWitness::Xmss(core::slice::from_ref(&sig_a))]).unwrap();
+        swapped.swap(2, 40);
+        let unwired = prove_tick_traced(&stmt, &swapped).unwrap();
+        assert_eq!(verify_tick(&stmt, &unwired), Ok(()));
+        let wired = prove_wired_tick_traced(&stmt, &[honest_hint], &swapped).unwrap();
+        assert!(verify_wired_tick(&stmt, &wired).is_err());
+
+        // And the untouched trace verifies.
+        let honest = trace_tick(&stmt, &[TickWitness::Xmss(core::slice::from_ref(&sig_a))]).unwrap();
+        let wired = prove_wired_tick_traced(&stmt, &[honest_hint], &honest).unwrap();
+        verify_wired_tick(&stmt, &wired).unwrap();
+    }
+
+    #[test]
+    fn wired_tick_refuses_unwired_members() {
+        let pk = crate::sphincs::key_gen(&[4; 32]);
+        let stmt = TickStatement { anchor: [0; 50], members: vec![TickMember::Sphincs(vec![(pk, [0; 32])])] };
+        assert_eq!(wired_calls(&stmt, &[]), Err(TickError::Unwired { member: 0 }));
+    }
 
     /// A cheating prover with a wrong committed midpoint forges `q` to pass the line checks; the
     /// reduced claim is then false on `C_p` and the midpoint ring-switch opening rejects.

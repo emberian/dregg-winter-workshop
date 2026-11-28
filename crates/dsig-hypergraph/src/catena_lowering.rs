@@ -965,6 +965,24 @@ pub struct LoweredCatenaKernel {
     pub hg: OpenHypergraph,
     sim_nodes: Vec<SimOp>,
     recipes: Vec<WitnessRecipe>,
+    output_sims: Vec<usize>,
+}
+
+/// Public view of the lowered kernel's reference `u64` program: one SSA instruction per node,
+/// operands are indices of earlier instructions. `Sub` is checked (no underflow), `Div`/`Rem`
+/// require a non-zero divisor, `Less`/`Equal` return `0`/`1`, `Select(c, y, n)` is `c != 0 ? y : n`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatenaSimInstr {
+    Input(usize),
+    Const(u64),
+    Add(usize, usize),
+    Sub(usize, usize),
+    Mul(usize, usize),
+    Div(usize, usize),
+    Rem(usize, usize),
+    Less(usize, usize),
+    Equal(usize, usize),
+    Select(usize, usize, usize),
 }
 
 #[derive(Clone, Debug)]
@@ -990,6 +1008,17 @@ impl SymVal {
                 Box::new(Self::from_inputs(l, b, sim_nodes, next_in)),
                 Box::new(Self::from_inputs(r, b, sim_nodes, next_in)),
             ),
+        }
+    }
+
+    fn flatten_sims(&self, out: &mut Vec<usize>) {
+        match self {
+            Self::Unit => {}
+            Self::Scalar { sim, .. } => out.push(*sim),
+            Self::Pair(a, b) => {
+                a.flatten_sims(out);
+                b.flatten_sims(out);
+            }
         }
     }
 
@@ -1304,8 +1333,10 @@ pub fn lower_catena_def(module: &CatenaModule, def_name: &str) -> Result<Lowered
     let mut env = HashMap::new();
     let sym_outs = ctx.lower_expr(&def.body, sym_inputs, &mut env)?;
     let mut flat_out_wires = Vec::new();
+    let mut output_sims = Vec::new();
     for o in &sym_outs {
         o.flatten_wires(&mut flat_out_wires);
+        o.flatten_sims(&mut output_sims);
     }
     // `optic_adjoint` requires at least 1 output wire; if a `1 -> ...` or `... -> 1` kernel has 0 outputs, add constant 0.
     let num_kernel_outputs = flat_out_wires.len();
@@ -1333,10 +1364,35 @@ pub fn lower_catena_def(module: &CatenaModule, def_name: &str) -> Result<Lowered
         hg,
         sim_nodes: ctx.sim_nodes,
         recipes: ctx.recipes,
+        output_sims,
     })
 }
 
 impl LoweredCatenaKernel {
+    /// The reference `u64` program the kernel was lowered from (see [`CatenaSimInstr`]).
+    pub fn sim_program(&self) -> Vec<CatenaSimInstr> {
+        self.sim_nodes
+            .iter()
+            .map(|n| match *n {
+                SimOp::Input(i) => CatenaSimInstr::Input(i),
+                SimOp::Const(c) => CatenaSimInstr::Const(c),
+                SimOp::Add(a, b) => CatenaSimInstr::Add(a, b),
+                SimOp::Sub(a, b) => CatenaSimInstr::Sub(a, b),
+                SimOp::Mul(a, b) => CatenaSimInstr::Mul(a, b),
+                SimOp::Div(a, b) => CatenaSimInstr::Div(a, b),
+                SimOp::Rem(a, b) => CatenaSimInstr::Rem(a, b),
+                SimOp::Less(a, b) => CatenaSimInstr::Less(a, b),
+                SimOp::Equal(a, b) => CatenaSimInstr::Equal(a, b),
+                SimOp::Select(c, y, n) => CatenaSimInstr::Select(c, y, n),
+            })
+            .collect()
+    }
+
+    /// The [`Self::sim_program`] instruction computing each kernel output, in output order.
+    pub fn output_sims(&self) -> &[usize] {
+        &self.output_sims
+    }
+
     /// Populate `[public_inputs || auxiliary_limb_and_comparison_witnesses]` for honest `u64` inputs.
     pub fn witness_inputs(&self, public_u64: &[u64]) -> Result<Vec<Fp>, HexprError> {
         if public_u64.len() != self.num_public_inputs {

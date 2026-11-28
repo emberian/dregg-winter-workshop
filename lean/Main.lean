@@ -2,6 +2,7 @@ import Dsig.Emit.Relations
 import Dsig.Emit.Kat
 import Dsig.DarkCoord.ClearingR1csEmit
 import Dsig.Emit.GuardrailDescriptor
+import Dsig.ZkStripe.CallTree
 
 open Dsig.Ir
 open Dsig.Emit
@@ -15,6 +16,8 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 * `dsig-piop/tests/kat/lean_kat.txt`;
 * `dsig-dark-coord/descriptors/clearing_r1cs.dsig.cbor`;
 * `dsig-dark-coord/tests/kat/clearing_r1cs.kat.txt`;
+* `dsig-zkstripe/descriptors/<name>.dsig.cbor` for each of `Dsig.ZkStripe.zkstripeDescriptors`;
+* `dsig-zkstripe/tests/kat/zkstripe_kat.txt`;
 * `dsig-agg/descriptors/<name>.dsig.cbor` for each of
   `Dsig.Emit.Guardrail.guardrailEmittedDescriptors`.
 
@@ -68,6 +71,13 @@ private def allArtifacts (root : System.FilePath) :
   files := files ++ [(dark / "descriptors" / "clearing_r1cs.dsig.cbor", r1csBytes),
     (dark / "tests" / "kat" / "clearing_r1cs.kat.txt", (Kat.renderLines Kat.clearingKatLines).toUTF8)]
   report := report ++ [s!"clearing_r1cs\tcbor_bytes={r1csBytes.size}\tcbor_pin={r1csPin}"]
+  let zk := root / "crates" / "dsig-zkstripe"
+  for (name, desc) in Dsig.ZkStripe.zkstripeDescriptors do
+    let (bytes, pin) ← descriptorArtifact name desc
+    files := files ++ [(zk / "descriptors" / s!"{name}.dsig.cbor", bytes)]
+    report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
+  files := files ++ [(zk / "tests" / "kat" / "zkstripe_kat.txt",
+    (Kat.renderLines Dsig.ZkStripe.zkstripeKatLines).toUTF8)]
   let agg := root / "crates" / "dsig-agg"
   for (name, desc) in Dsig.Emit.Guardrail.guardrailEmittedDescriptors do
     let (bytes, pin) ← descriptorArtifact name desc

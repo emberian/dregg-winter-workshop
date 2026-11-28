@@ -132,7 +132,7 @@ fn adversarial_mutations_all_rejected() {
     assert!(run(&bad_t2, v_claim).is_err());
 
     let mut bad_final_w = proof.clone();
-    bad_final_w.labrador.final_witness[0][0] += 1;
+    bad_final_w.labrador.final_witness[0] ^= 1;
     assert!(matches!(run(&bad_final_w, v_claim), Err(AkitaVerifyError::Labrador(_))));
 
     let mut bad_blocks = proof.clone();
@@ -140,7 +140,8 @@ fn adversarial_mutations_all_rejected() {
     assert!(matches!(run(&bad_blocks, v_claim), Err(AkitaVerifyError::Labrador(_))));
 
     let mut short = proof.clone();
-    short.labrador.final_witness.pop();
+    let keep = short.labrador.final_witness.len() - crate::labrador::FINAL_RING_BYTES;
+    short.labrador.final_witness.truncate(keep);
     assert_eq!(run(&short, v_claim), Err(AkitaVerifyError::Labrador(LabradorError::Shape)));
 
     // Non-boolean `{0, 1, -1}` witness: weight 1, yet `(-1)(1 - (-1)) != 0` violates `b(1 - b) = 0`.
@@ -178,5 +179,124 @@ fn proof_size_report() {
             pf.labrador.rounds.len(),
             pf.wire_bytes()
         );
+    }
+}
+
+/// Known-answer digests: commitments, proofs and the prover's continuation challenge are pinned
+/// for fixed seeds, so prover refactors that must not change the proof are checked byte for byte.
+mod kat {
+    use super::*;
+    use crate::commit::AkitaProverState;
+    use crate::labrador::{LabradorCrs, LabradorProof, LIN_LANES, labrador_commit, prove_labrador};
+    use crate::prover::AkitaProof;
+    use crate::ternary_bonsai::{PackedTernaryTile, commit_ternary_packed};
+
+    fn hex(tr: &mut Transcript) -> String {
+        (0..4).map(|_| format!("{:016x}", tr.challenge_fp().value())).collect()
+    }
+
+    fn labrador_z(pf: &LabradorProof) -> Vec<[i64; crate::ring64::RING_DIM]> {
+        let rings = pf.final_witness.len() / crate::labrador::FINAL_RING_BYTES;
+        crate::labrador::unpack_final_witness(&pf.final_witness, rings).unwrap()
+    }
+
+    fn absorb_labrador(tr: &mut Transcript, pf: &LabradorProof) {
+        tr.absorb(b"lab/blocks", format!("{:?}", pf.initial_blocks).as_bytes());
+        tr.absorb(b"lab/rounds", format!("{:?}", pf.rounds).as_bytes());
+        tr.absorb(b"lab/z", format!("{:?}", labrador_z(pf)).as_bytes());
+    }
+
+    fn akita_digest(st: &AkitaProverState, v: Ext5, pf: &AkitaProof, after: &mut Transcript) -> String {
+        let mut tr = Transcript::new(b"kat");
+        tr.absorb(b"root", &st.root.to_wire_bytes());
+        tr.absorb(b"tier1", format!("{:?}", st.tier1).as_bytes());
+        tr.absorb(b"counts", format!("{} {}", st.tier1_muls, st.tier1_adds).as_bytes());
+        tr.absorb_ext(b"v", &[v]);
+        tr.absorb(
+            b"pf",
+            format!(
+                "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+                pf.kind,
+                pf.weight,
+                pf.sumcheck_msgs,
+                pf.sumcheck_p4,
+                pf.sumcheck_final,
+                pf.tier0_e4,
+                pf.t2_folded,
+                pf.tier1_e4,
+                pf.t1_folded,
+                pf.eval_rings
+            )
+            .as_bytes(),
+        );
+        absorb_labrador(&mut tr, &pf.labrador);
+        tr.absorb(b"after", hex(after).as_bytes());
+        hex(&mut tr)
+    }
+
+    fn open_and_digest(params: &AkitaParams, st: &AkitaProverState, kind: ColumnKind, seed: u64) -> (String, usize) {
+        let mut rng = SplitMix64::new(seed);
+        let point = random_point(&mut rng, params.shape.num_vars);
+        let mut tr = Transcript::new(b"kat-open");
+        let (v, pf) = prove_open(params, st, &point, &mut tr);
+        verify_open(params, &st.root, &point, v, kind, None, &pf, &mut Transcript::new(b"kat-open")).unwrap();
+        (akita_digest(st, v, &pf, &mut tr), pf.wire_bytes())
+    }
+
+    fn report(name: &str, got: &(String, usize), want: &str) {
+        eprintln!("kat {name}: digest={} wire_bytes={}", got.0, got.1);
+        assert_eq!(got.0, want, "{name} digest changed");
+    }
+
+    #[test]
+    fn kat_akita_general_fp() {
+        let params = AkitaParams::setup(12, [1u8; 32]).unwrap();
+        let mut rng = SplitMix64::new(10);
+        let evals: Vec<Fp> = (0..params.shape.num_scalars()).map(|_| rng.fp()).collect();
+        let st = commit_fp(&params, &evals, [2u8; 32]);
+        report("general_fp", &open_and_digest(&params, &st, ColumnKind::GeneralFp, 11), "14b766a5ec56372318e211c4a3f71e0e07a005d256e344981f02ac7572dc18c5");
+    }
+
+    #[test]
+    fn kat_akita_bits_and_sparse() {
+        let params = AkitaParams::setup_norm1(12, [3u8; 32]).unwrap();
+        let mut rng = SplitMix64::new(20);
+        let packed: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64() & rng.next_u64()).collect();
+        let st = commit_bits_packed(&params, &packed, [4u8; 32]);
+        report("bits", &open_and_digest(&params, &st, ColumnKind::Bit, 21), "033cce40c04dae4d009f098fd04893f00a32ee5886ebf10f1b87a584aa5b0e1b");
+        let ones: Vec<usize> = (0..40).map(|i| (i * 977 + 5) % params.shape.num_scalars()).collect();
+        let st = commit_sparse_ones(&params, &ones, [5u8; 32]);
+        report("sparse", &open_and_digest(&params, &st, ColumnKind::Bit, 22), "1f7b773836b4f2fb17147de3e7100a6e1b4935bc3fdeb00e16fbe9aaf1e0ecfb");
+    }
+
+    #[test]
+    fn kat_akita_ternary() {
+        let params = AkitaParams::setup_norm1(12, [6u8; 32]).unwrap();
+        let tile = PackedTernaryTile::sample_bonsai_tile(1, 3000, 12, 0x5eed);
+        let (st, stats) = commit_ternary_packed(&params, &tile, [7u8; 32]);
+        eprintln!("kat ternary stats: {stats:?}");
+        report("ternary", &open_and_digest(&params, &st, ColumnKind::Ternary, 23), "0d1c4d0a876e9c9f040f1eaf748b0a5a136d3a0ffcefc3eb059a06037cc72386");
+    }
+
+    #[test]
+    fn kat_labrador_three_rounds() {
+        let n0: usize = 2600;
+        let mut rng = SplitMix64::new(30);
+        let crs = LabradorCrs::setup(n0.div_ceil(crate::labrador::LAB_ARITY), [8u8; 32]);
+        let witness: Vec<Ring64Coeff> = (0..n0)
+            .map(|_| Ring64Coeff::from_signed(core::array::from_fn(|_| (rng.next_u64() % 2049) as i64 - 1024)))
+            .collect();
+        let lanes: [Vec<Ring64Ntt>; LIN_LANES] =
+            core::array::from_fn(|_| (0..n0).map(|_| Ring64Ntt(core::array::from_fn(|_| rng.fp()))).collect());
+        let w_ntt: Vec<Ring64Ntt> = witness.iter().map(Ring64Coeff::to_ntt).collect();
+        let rhs = core::array::from_fn(|k| crate::ring64::dot_ring_ntt(&lanes[k], &w_ntt));
+        let mut tr = Transcript::new(b"kat-lab");
+        let committed = labrador_commit(&crs, &mut tr, &witness);
+        let pf = prove_labrador(&crs, &mut tr, committed, lanes, rhs);
+        assert_eq!(pf.rounds.len(), 3);
+        let mut d = Transcript::new(b"kat");
+        absorb_labrador(&mut d, &pf);
+        d.absorb(b"after", hex(&mut tr).as_bytes());
+        report("labrador", &(hex(&mut d), pf.wire_bytes()), "0d6ec0d321742dd10f1415a3b92463301ce2be59306fb5ca045b4691a7092cd7");
     }
 }

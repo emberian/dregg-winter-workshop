@@ -61,6 +61,18 @@ pub fn fold<F: Field>(v: &[F], r: F) -> Vec<F> {
     }
 }
 
+/// [`fold`] into a caller buffer: `dst[j] = src[2j] + r (src[2j+1] - src[2j])` for
+/// `j < src.len() / 2` (`dst` must not alias `src`; ping-pong two buffers across rounds).
+pub fn fold_into<F: Field>(src: &[F], r: F, dst: &mut [F]) {
+    assert_eq!(dst.len(), src.len() / 2);
+    par::for_each_chunk_mut(dst, 1 << 13, |off, part| {
+        for (k, d) in part.iter_mut().enumerate() {
+            let (lo, hi) = (src[2 * (off + k)], src[2 * (off + k) + 1]);
+            *d = lo + r * (hi - lo);
+        }
+    });
+}
+
 /// [`fold`] of a base-field `Fp` table into `Ext5`.
 pub fn fold_base(v: &[Fp], r: Ext5) -> Vec<Ext5> {
     v.chunks_exact(2).map(|p| r * (p[1] - p[0]) + p[0]).collect()

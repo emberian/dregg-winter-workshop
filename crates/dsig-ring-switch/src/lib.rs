@@ -11,6 +11,7 @@
 
 #![deny(warnings)]
 
+pub mod bitz_gkr;
 mod libra;
 pub mod params;
 pub mod prover;

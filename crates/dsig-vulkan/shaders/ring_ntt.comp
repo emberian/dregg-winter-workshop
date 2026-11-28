@@ -1,0 +1,87 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Batched width-64 negacyclic NTT over R_p = F_p[X]/(X^64 + 1), bit-identical to
+// dsig_lattice_pcs::ring64: forward = Ring64Coeff::to_ntt (psi twist, then cyclic NTT),
+// inverse = Ring64Ntt::to_coeff (cyclic NTT, reverse slots 1..64, scale by psi^-i / 64).
+// Two rings per 64-thread workgroup, one butterfly per thread per stage.
+// Inputs >= p are counted in err[0] and the lowest offending word index is atomicMin'd into
+// err[1]; the output is then unspecified and the host must reject it.
+// Tables layout (u64): psi_pow[64] | inv_psi_scaled[64] | omega_stages[6][32].
+
+#include "include/fp61.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Inp { uint64_t inp[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Outp { uint64_t outp[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Tables { uint64_t tables[]; };
+layout(std430, set = 0, binding = 3) buffer Err { uint err[]; };
+
+layout(push_constant) uniform Push {
+    uint rings;
+    uint inverse;
+    uint pad0;
+    uint pad1;
+} pc;
+
+shared uint64_t a[128];
+
+uint rev6(uint i) {
+    return bitfieldReverse(i) >> 26;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint half_sel = t >> 5;          // which of the two rings
+    uint b = t & 31u;                // butterfly index
+    uint ring = gl_WorkGroupID.x * 2u + half_sel;
+    bool active = ring < pc.rings;
+    uint off = half_sel * 64u;
+
+    // Each thread loads coefficients b and b + 32 of its ring.
+    [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+        uint i = b + 32u * h;
+        uint64_t v = 0ul;
+        if (active) {
+            uint idx = ring * 64u + i;
+            v = inp[idx];
+            if (v >= FP_P) {
+                atomicAdd(err[0], 1u);
+                atomicMin(err[1], idx);
+                v = 0ul;
+            }
+            if (pc.inverse == 0u) {
+                v = fp_mul(v, tables[i]);
+            }
+        }
+        a[off + rev6(i)] = v;
+    }
+    barrier();
+    [[unroll]] for (uint s = 0u; s < 6u; ++s) {
+        uint half_len = 1u << s;
+        uint len = half_len << 1;
+        uint base = (b / half_len) * len;
+        uint j = b % half_len;
+        uint64_t u = a[off + base + j];
+        uint64_t v = fp_mul(a[off + base + j + half_len], tables[128u + 32u * s + j]);
+        barrier();
+        a[off + base + j] = fp_add(u, v);
+        a[off + base + j + half_len] = fp_sub(u, v);
+        barrier();
+    }
+    if (active) {
+        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+            uint i = b + 32u * h;
+            uint64_t v;
+            if (pc.inverse == 0u) {
+                v = a[off + i];
+            } else {
+                v = fp_mul(a[off + ((64u - i) & 63u)], tables[64u + i]);
+            }
+            outp[ring * 64u + i] = v;
+        }
+    }
+}

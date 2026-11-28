@@ -1,0 +1,73 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Batched Keccak-p[1600] trace for the binary-field Keccak GKR prover.
+// One workgroup = one 64-instance block; thread t runs instance 64 * block + t through
+// `rounds` rounds starting at round constant `rc_start` and records every layer 0..=rounds:
+//   * flag bit 0: natural states, states_out[(inst * (rounds + 1) + layer) * 25 + lane];
+//   * flag bit 1: bitsliced blocks, bits_out[(block * (rounds + 1) + layer) * 1600 + j], where
+//     bit `i` of word `j = 64 * lane + z` is bit `z` of lane `lane` of instance `64 * block + i`
+//     (the layout of the prover's `Trace::blocks`). Instances >= count are all-zero.
+
+#include "include/keccak.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Inputs { uint64_t inputs[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer StatesOut { uint64_t states_out[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BitsOut { uint64_t bits_out[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint rounds;
+    uint rc_start;
+    uint flags;
+} pc;
+
+shared uint64_t sh[64 * 25];
+
+void emit(uint layer, uint t, uint inst, bool active, uint64_t a[25]) {
+    uint layers = pc.rounds + 1u;
+    if ((pc.flags & 1u) != 0u && active) {
+        uint base = (inst * layers + layer) * 25u;
+        for (uint w = 0u; w < 25u; ++w) {
+            states_out[base + w] = a[w];
+        }
+    }
+    if ((pc.flags & 2u) != 0u) {
+        for (uint w = 0u; w < 25u; ++w) {
+            sh[t * 25u + w] = a[w];
+        }
+        barrier();
+        uint block = gl_WorkGroupID.x;
+        uint out_base = (block * layers + layer) * 1600u;
+        // Thread t assembles bit z = t of every lane.
+        for (uint w = 0u; w < 25u; ++w) {
+            uint64_t word = 0ul;
+            for (uint i = 0u; i < 64u; ++i) {
+                word |= ((sh[i * 25u + w] >> t) & 1ul) << i;
+            }
+            bits_out[out_base + 64u * w + t] = word;
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint inst = gl_WorkGroupID.x * 64u + t;
+    bool active = inst < pc.count;
+    uint64_t a[25];
+    for (uint w = 0u; w < 25u; ++w) {
+        a[w] = active ? inputs[inst * 25u + w] : 0ul;
+    }
+    emit(0u, t, inst, active, a);
+    for (uint l = 1u; l <= pc.rounds; ++l) {
+        if (active) {
+            keccak_round(a, KECCAK_RC[pc.rc_start + l - 1u]);
+        }
+        emit(l, t, inst, active, a);
+    }
+}

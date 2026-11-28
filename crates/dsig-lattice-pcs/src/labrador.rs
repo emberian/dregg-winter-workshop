@@ -32,7 +32,7 @@ use dsig_field::transcript::Transcript;
 use crate::challenge::{FOLD_CHALLENGE_L1, sample_fold_challenge, sample_uniform_ring};
 use crate::commit::AkitaCommitment;
 use crate::params::{COMMIT_WIRE_BYTES, SIS_RANK, balanced_coverage};
-use crate::ring64::{RING_DIM, RING_WIRE_BYTES, Ring64Coeff, Ring64Ntt, decompose_balanced, dot_ring_ntt};
+use crate::ring64::{RING_DIM, RING_WIRE_BYTES, Ring64Coeff, Ring64Ntt, decompose_balanced_into, dot_ring_ntt};
 
 pub const LAB_ARITY: usize = 4;
 pub const LIN_LANES: usize = 3;
@@ -57,6 +57,13 @@ const fn fold_growth() -> i64 {
 pub const FINAL_MAX_ABS: i64 = fold_growth() * LAB_INPUT_INF;
 const _: () = assert!(balanced_coverage(LAB_DECOMP_BITS, LAB_DECOMP_LIMBS) >= FINAL_MAX_ABS as u128);
 const _: () = assert!((2 * FINAL_MAX_ABS as u64) < dsig_field::fp::P / 2);
+
+/// Two's-complement width of every final-witness coefficient on the wire (`FINAL_MAX_ABS < 2^25`).
+pub const FINAL_SIGNED_BITS: u32 = 26;
+/// Wire bytes of one final ring (`64 * 26 = 1664` bits, no padding).
+pub const FINAL_RING_BYTES: usize = RING_DIM * FINAL_SIGNED_BITS as usize / 8;
+const _: () = assert!(FINAL_MAX_ABS < 1 << (FINAL_SIGNED_BITS - 1));
+const _: () = assert!(FINAL_RING_BYTES * 8 == RING_DIM * FINAL_SIGNED_BITS as usize);
 
 /// Fold until the block width is at most this. Another round costs
 /// `a * SIS_RANK + LIN_LANES * (2a - 2) = 66` rings (`32,208` bytes) and saves `bw / 2` final rings of
@@ -84,8 +91,76 @@ pub struct LabradorProof {
     /// Block commitments of the input witness, absorbed before the caller's batching challenges.
     pub initial_blocks: Vec<AkitaCommitment>,
     pub rounds: Vec<LabradorRoundProof>,
-    /// Final folded witness `z` (centered coefficients, `||z||_inf <= FINAL_MAX_ABS`).
-    pub final_witness: Vec<[i64; RING_DIM]>,
+    /// Final folded witness `z` (`||z||_inf <= FINAL_MAX_ABS`), `FINAL_SIGNED_BITS`-bit two's
+    /// complement, coefficient-major, low bit first ([`pack_final_witness`]).
+    pub final_witness: Vec<u8>,
+}
+
+/// Pack signed coefficients as `bits`-bit two's complement, low bit first. Every value must lie
+/// in `[-2^(bits-1), 2^(bits-1))`.
+pub fn pack_signed(words: &[[i64; RING_DIM]], bits: u32) -> Vec<u8> {
+    assert!((2..=32).contains(&bits));
+    let mask = (1u64 << bits) - 1;
+    let mut out = Vec::with_capacity((words.len() * RING_DIM * bits as usize).div_ceil(8));
+    let (mut acc, mut n) = (0u64, 0u32);
+    for &v in words.iter().flatten() {
+        debug_assert!((-(1i64 << (bits - 1))..(1i64 << (bits - 1))).contains(&v));
+        // `n < 8` here and `bits <= 32`, so the window never exceeds 40 bits.
+        acc |= ((v as u64) & mask) << n;
+        n += bits;
+        while n >= 8 {
+            out.push(acc as u8);
+            acc >>= 8;
+            n -= 8;
+        }
+    }
+    if n > 0 {
+        out.push(acc as u8);
+    }
+    out
+}
+
+/// Inverse of [`pack_signed`] for exactly `rings` rings, sign-extending each field. A ring is
+/// `64 * bits` bits, a whole number of bytes, so the only malformed encoding is a wrong length.
+pub fn unpack_signed(bytes: &[u8], bits: u32, rings: usize) -> Option<Vec<[i64; RING_DIM]>> {
+    assert!((2..=32).contains(&bits));
+    if bytes.len() != (rings * RING_DIM * bits as usize).div_ceil(8) {
+        return None;
+    }
+    let mask = (1u64 << bits) - 1;
+    let shift = 64 - bits;
+    let mut out = vec![[0i64; RING_DIM]; rings];
+    let mut src = bytes.iter();
+    let (mut acc, mut n) = (0u64, 0u32);
+    for v in out.iter_mut().flatten() {
+        while n < bits {
+            acc |= (*src.next()? as u64) << n;
+            n += 8;
+        }
+        *v = (((acc & mask) << shift) as i64) >> shift;
+        acc >>= bits;
+        n -= bits;
+    }
+    debug_assert!(n == 0 && src.next().is_none());
+    Some(out)
+}
+
+/// Wire encoding of the final witness, or `None` if some `|z| > FINAL_MAX_ABS`.
+pub fn pack_final_witness(z: &[[i64; RING_DIM]]) -> Option<Vec<u8>> {
+    z.iter()
+        .flatten()
+        .all(|v| v.unsigned_abs() <= FINAL_MAX_ABS as u64)
+        .then(|| pack_signed(z, FINAL_SIGNED_BITS))
+}
+
+/// Decode the final witness of `rings` rings: `Shape` on a malformed encoding, `NormBound` on
+/// any coefficient with `|z| > FINAL_MAX_ABS`.
+pub fn unpack_final_witness(bytes: &[u8], rings: usize) -> Result<Vec<[i64; RING_DIM]>, LabradorError> {
+    let z = unpack_signed(bytes, FINAL_SIGNED_BITS, rings).ok_or(LabradorError::Shape)?;
+    if z.iter().flatten().any(|v| v.unsigned_abs() > FINAL_MAX_ABS as u64) {
+        return Err(LabradorError::NormBound);
+    }
+    Ok(z)
 }
 
 pub struct LabradorCrs {
@@ -340,18 +415,27 @@ pub fn prove_labrador(
 
         if rnd + 1 == schedule.len() {
             rounds.push(LabradorRoundProof { laurent_cross, next_blocks: None });
-            let final_witness = z_coeff.iter().map(Ring64Coeff::centered_coeffs).collect();
+            let z: Vec<[i64; RING_DIM]> = z_coeff.iter().map(Ring64Coeff::centered_coeffs).collect();
+            let final_witness = pack_final_witness(&z).expect("honest ||z||_inf <= FINAL_MAX_ABS");
             return LabradorProof { initial_blocks, rounds, final_witness };
         }
 
         let next_bw = schedule[rnd + 1];
-        let mut next_ntt: Vec<Ring64Ntt> = par::map_range(bw, 64, |j| {
-            decompose_balanced(&z_coeff[j], LAB_DECOMP_BITS, LAB_DECOMP_LIMBS)
-        })
-        .into_iter()
-        .flatten()
-        .map(|c| c.to_ntt())
-        .collect();
+        let mut next_ntt: Vec<Ring64Ntt> = Vec::with_capacity(LAB_ARITY * next_bw);
+        next_ntt.resize(LAB_DECOMP_LIMBS * bw, Ring64Ntt::ZERO);
+        par::for_each_chunk_mut(&mut next_ntt, 64 * LAB_DECOMP_LIMBS, |off, part| {
+            // `off` and `part.len()` need not be multiples of `LAB_DECOMP_LIMBS`: index per slot.
+            let mut digits = [Ring64Coeff::ZERO; LAB_DECOMP_LIMBS];
+            let mut cached = usize::MAX;
+            for (q, slot) in part.iter_mut().enumerate() {
+                let (j, m) = ((off + q) / LAB_DECOMP_LIMBS, (off + q) % LAB_DECOMP_LIMBS);
+                if j != cached {
+                    decompose_balanced_into(&z_coeff[j], LAB_DECOMP_BITS, &mut digits);
+                    cached = j;
+                }
+                *slot = digits[m].to_ntt();
+            }
+        });
         next_ntt.resize(LAB_ARITY * next_bw, Ring64Ntt::ZERO);
         let next_blocks = block_commits(crs, &next_ntt, next_bw);
         absorb_blocks(tr, &next_blocks);
@@ -407,7 +491,8 @@ pub fn verify_labrador(
         let t_z = fold_commitments(blocks, &x_pow);
 
         if is_final {
-            return check_final(crs, &lf, &rhs_f, &t_z, &proof.final_witness);
+            let z = unpack_final_witness(&proof.final_witness, bw)?;
+            return check_final(crs, &lf, &rhs_f, &t_z, &z);
         }
         let next_blocks = step.next_blocks.as_ref().expect("checked above");
         absorb_blocks(tr, next_blocks);
@@ -459,10 +544,7 @@ impl LabradorProof {
             .iter()
             .map(|r| r.laurent_cross.iter().map(Vec::len).sum::<usize>())
             .sum();
-        let max_abs = self.final_witness.iter().flatten().map(|v| v.unsigned_abs()).max().unwrap_or(0);
-        let signed_bits = (64 - max_abs.leading_zeros() as usize).max(1) + 1;
-        let final_bytes = (self.final_witness.len() * RING_DIM * signed_bits).div_ceil(8) + 1;
-        commits * COMMIT_WIRE_BYTES + cross * RING_WIRE_BYTES + final_bytes
+        commits * COMMIT_WIRE_BYTES + cross * RING_WIRE_BYTES + self.final_witness.len()
     }
 }
 
@@ -517,7 +599,9 @@ mod tests {
         for n0 in [7usize, 1500, 2600] {
             let (crs, lanes, rhs, proof) = prove(n0, n0 as u64);
             assert_eq!(proof.rounds.len(), default_schedule(n0).len());
-            assert!(proof.final_witness.iter().flatten().all(|v| v.abs() <= FINAL_MAX_ABS));
+            let bw = *default_schedule(n0).last().unwrap();
+            assert_eq!(proof.final_witness.len(), bw * FINAL_RING_BYTES);
+            assert!(unpack_final_witness(&proof.final_witness, bw).is_ok());
             verify(&crs, &lanes, rhs, &proof).unwrap();
             let mut bad = rhs;
             bad[2] = bad[2].add(&Ring64Ntt::ONE);
@@ -556,7 +640,8 @@ mod tests {
         let rhs_f: [Ring64Ntt; LIN_LANES] =
             core::array::from_fn(|k| fold_rhs(&rhs[k], &proof.rounds[0].laurent_cross[k], &x_pow));
         let t_z = fold_commitments(&proof.initial_blocks, &x_pow);
-        check_final(&crs, &lf, &rhs_f, &t_z, &proof.final_witness).unwrap();
+        let z = unpack_final_witness(&proof.final_witness, bw).unwrap();
+        check_final(&crs, &lf, &rhs_f, &t_z, &z).unwrap();
 
         // Slot-wise kernel of the 3 x 4 system `lf[k][0..4]`: delta_j = (-1)^j det(minor_j).
         let det3 = |m: [[Fp; 3]; 3]| {
@@ -572,7 +657,7 @@ mod tests {
                 delta[j].0[s] = if j % 2 == 0 { d } else { -d };
             }
         }
-        let mut forged = proof.final_witness.clone();
+        let mut forged = z.clone();
         for j in 0..4 {
             let sum = Ring64Coeff::from_signed(forged[j]).to_ntt().add(&delta[j]);
             forged[j] = sum.to_coeff().centered_coeffs();
@@ -585,9 +670,53 @@ mod tests {
             check_final(&crs, &lf, &rhs_f, &t_z, &forged),
             Err(LabradorError::AjtaiCommitment)
         );
+        // The kernel shift has full-size coefficients, so the forgery is not even encodable on
+        // the 26-bit wire; its two's-complement truncation is rejected as well.
+        assert!(pack_final_witness(&forged).is_none());
+        let truncated: Vec<[i64; RING_DIM]> =
+            forged.iter().map(|r| r.map(|v| ((v << 38) >> 38).clamp(-FINAL_MAX_ABS, FINAL_MAX_ABS))).collect();
         let mut forged_proof = proof.clone();
-        forged_proof.final_witness = forged;
-        assert_eq!(verify(&crs, &lanes, rhs, &forged_proof), Err(LabradorError::AjtaiCommitment));
+        forged_proof.final_witness = pack_final_witness(&truncated).unwrap();
+        assert!(verify(&crs, &lanes, rhs, &forged_proof).is_err());
+    }
+
+    #[test]
+    fn final_witness_26_bit_codec_roundtrips_and_rejects_bad_encodings() {
+        let mut rng = SplitMix64::new(4);
+        let mut z: Vec<[i64; RING_DIM]> = (0..5)
+            .map(|_| core::array::from_fn(|_| (rng.next_u64() % (2 * FINAL_MAX_ABS as u64 + 1)) as i64 - FINAL_MAX_ABS))
+            .collect();
+        z[0][..4].copy_from_slice(&[FINAL_MAX_ABS, -FINAL_MAX_ABS, -1, 0]);
+        let bytes = pack_final_witness(&z).unwrap();
+        assert_eq!(bytes.len(), 5 * FINAL_RING_BYTES);
+        assert_eq!(unpack_final_witness(&bytes, 5).unwrap(), z);
+        // An odd width round-trips as well (13-bit fields straddle byte boundaries).
+        let z13: Vec<[i64; RING_DIM]> = z.iter().map(|r| r.map(|v| (v << 51) >> 51)).collect();
+        assert_eq!(unpack_signed(&pack_signed(&z13, 13), 13, 5).unwrap(), z13);
+
+        // Wrong length, and in range for 26 bits but above `FINAL_MAX_ABS`.
+        assert_eq!(unpack_final_witness(&bytes[1..], 5), Err(LabradorError::Shape));
+        assert_eq!(unpack_final_witness(&bytes, 4), Err(LabradorError::Shape));
+        let mut over = z.clone();
+        over[3][7] = FINAL_MAX_ABS + 1;
+        assert!(pack_final_witness(&over).is_none());
+        let over_bytes = pack_signed(&over, FINAL_SIGNED_BITS);
+        assert_eq!(unpack_final_witness(&over_bytes, 5), Err(LabradorError::NormBound));
+        over[3][7] = -(1 << 25);
+        let over_bytes = pack_signed(&over, FINAL_SIGNED_BITS);
+        assert_eq!(unpack_signed(&over_bytes, FINAL_SIGNED_BITS, 5).unwrap()[3][7], -(1 << 25));
+        assert_eq!(unpack_final_witness(&over_bytes, 5), Err(LabradorError::NormBound));
+
+        // Through the verifier: a proof whose final witness decodes above the bound is rejected.
+        let (crs, lanes, rhs, proof) = prove(40, 12);
+        let mut bad = proof.clone();
+        let mut zf = unpack_final_witness(&proof.final_witness, 10).unwrap();
+        zf[2][9] = FINAL_MAX_ABS + 3;
+        bad.final_witness = pack_signed(&zf, FINAL_SIGNED_BITS);
+        assert_eq!(verify(&crs, &lanes, rhs, &bad), Err(LabradorError::NormBound));
+        let mut short = proof.clone();
+        short.final_witness.truncate(proof.final_witness.len() - 1);
+        assert_eq!(verify(&crs, &lanes, rhs, &short), Err(LabradorError::Shape));
     }
 
     #[test]

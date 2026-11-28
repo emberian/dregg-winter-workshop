@@ -178,6 +178,136 @@ impl ZkPiopProof {
         }
         out
     }
+
+    /// The inverse of [`ZkPiopProof::to_bytes`]. Rejects truncated input, trailing bytes,
+    /// non-canonical field limbs, flag bytes other than `0`/`1`, and lengths that exceed the
+    /// remaining input. Shape against a descriptor is checked by [`verify_zk`], not here.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ZkVerifyError> {
+        let mut r = ProofReader(bytes);
+        let n = r.count(4)?;
+        let mut table_commits = Vec::with_capacity(n);
+        for _ in 0..n {
+            table_commits.push(r.commitment()?);
+        }
+        let libra_commit = r.commitment()?;
+        let psi_commit = if r.flag()? { Some(r.commitment()?) } else { None };
+        let n = r.count(4)?;
+        let mut zerochecks = Vec::with_capacity(n);
+        for _ in 0..n {
+            let sumcheck = r.sumcheck()?;
+            zerochecks.push(TableRoundProof { sumcheck, committed_evals: r.exts()? });
+        }
+        let n = r.count(4)?;
+        let mut inv_checks = Vec::with_capacity(n);
+        for _ in 0..n {
+            let sumcheck = r.sumcheck()?;
+            let committed_evals = r.exts()?;
+            inv_checks.push(InverseRoundProof { sumcheck, committed_evals, psi_evals: r.exts()? });
+        }
+        let channel_check = if r.flag()? {
+            let sumcheck = r.sumcheck()?;
+            let n = r.count(8)?;
+            let mut table_evals = Vec::with_capacity(n);
+            for _ in 0..n {
+                let ce = r.exts()?;
+                table_evals.push((ce, r.exts()?));
+            }
+            Some(GlobalChannelProof { sumcheck, table_evals })
+        } else {
+            None
+        };
+        let unreferenced_evals = r.exts()?;
+        let n = r.count(4)?;
+        let mut table_whir_proofs = Vec::with_capacity(n);
+        for _ in 0..n {
+            table_whir_proofs.push(r.whir()?);
+        }
+        let libra_whir_proof = r.whir()?;
+        let psi_whir_proof = if r.flag()? { Some(r.whir()?) } else { None };
+        if !r.0.is_empty() {
+            return Err(ZkVerifyError::Whir(WhirError::Encoding));
+        }
+        Ok(Self {
+            table_commits,
+            libra_commit,
+            psi_commit,
+            zerochecks,
+            inv_checks,
+            channel_check,
+            unreferenced_evals,
+            table_whir_proofs,
+            libra_whir_proof,
+            psi_whir_proof,
+        })
+    }
+}
+
+/// Cursor over [`ZkPiopProof::to_bytes`] output.
+struct ProofReader<'a>(&'a [u8]);
+
+impl<'a> ProofReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ZkVerifyError> {
+        if self.0.len() < n {
+            return Err(ZkVerifyError::Whir(WhirError::Encoding));
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Ok(head)
+    }
+
+    fn u32(&mut self) -> Result<usize, ZkVerifyError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize)
+    }
+
+    /// A length prefix for items of at least `min_item` bytes each, bounded by the input left.
+    fn count(&mut self, min_item: usize) -> Result<usize, ZkVerifyError> {
+        let n = self.u32()?;
+        if n.saturating_mul(min_item) > self.0.len() {
+            return Err(ZkVerifyError::Whir(WhirError::Encoding));
+        }
+        Ok(n)
+    }
+
+    fn flag(&mut self) -> Result<bool, ZkVerifyError> {
+        match self.take(1)?[0] {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(ZkVerifyError::Whir(WhirError::Encoding)),
+        }
+    }
+
+    fn ext(&mut self) -> Result<Ext5, ZkVerifyError> {
+        let b: &[u8; dsig_field::ext5::EXT_BYTES] = self.take(dsig_field::ext5::EXT_BYTES)?.try_into().unwrap();
+        Ext5::from_bytes(b).ok_or(ZkVerifyError::Whir(WhirError::Encoding))
+    }
+
+    fn exts(&mut self) -> Result<Vec<Ext5>, ZkVerifyError> {
+        let n = self.count(dsig_field::ext5::EXT_BYTES)?;
+        (0..n).map(|_| self.ext()).collect()
+    }
+
+    fn sumcheck(&mut self) -> Result<MaskedSumcheckProof, ZkVerifyError> {
+        let mask_sum = self.ext()?;
+        let n = self.count(4)?;
+        let mut rounds = Vec::with_capacity(n);
+        for _ in 0..n {
+            rounds.push(self.exts()?);
+        }
+        Ok(MaskedSumcheckProof { mask_sum, rounds, mask_evals: self.exts()? })
+    }
+
+    fn blob(&mut self) -> Result<&'a [u8], ZkVerifyError> {
+        let n = self.count(1)?;
+        self.take(n)
+    }
+
+    fn commitment(&mut self) -> Result<WhirCommitment, ZkVerifyError> {
+        WhirCommitment::from_bytes(self.blob()?).map_err(ZkVerifyError::Whir)
+    }
+
+    fn whir(&mut self) -> Result<WhirProof, ZkVerifyError> {
+        WhirProof::from_bytes(self.blob()?).map_err(ZkVerifyError::Whir)
+    }
 }
 
 fn padded_whir_vars(raw_vars: usize) -> usize {
