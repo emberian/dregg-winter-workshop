@@ -1229,19 +1229,30 @@ impl<'r> C127CtCt<'r> {
         let (n, rl) = (ring.n, ring.rlen());
         let f = shape.fiber(n);
         let rows_per = (4096 / f).max(1);
-        let src_row = |row: usize| ((row / n + rot) % DEG_W) * n + row % n;
+        debug_assert!(n.is_power_of_two());
+        let (sh, mask) = (n.trailing_zeros(), n - 1);
+        // Source row of `sigma^rot`, per slot: `((l + rot) mod 18) n`.
+        let rot_base: [usize; DEG_W] = std::array::from_fn(|l| ((l + rot) % DEG_W) * n);
+        let src_row = |row: usize| rot_base[row >> sh] + (row & mask);
         for (i, di) in digits.iter().enumerate() {
             for (j, d) in di.iter().enumerate() {
                 let pr = &ring.pr[j];
                 for (comp, uc) in u.iter_mut().enumerate() {
                     par_chunks_mut(&mut uc[j], f * rows_per, |cidx, dst| {
-                        for (rr, drow) in dst.chunks_exact_mut(f).enumerate() {
-                            let g = cidx * rows_per + rr;
-                            let (blk, row) = (g / rl, g % rl);
-                            let Some(key) = key_of(blk) else { continue };
+                        let g0 = cidx * rows_per;
+                        let (mut blk, mut row) = (g0 / rl, g0 % rl);
+                        let mut key = key_of(blk);
+                        for drow in dst.chunks_exact_mut(f) {
+                            if row == rl {
+                                (blk, row) = (blk + 1, 0);
+                                key = key_of(blk);
+                            }
+                            let r = row;
+                            row += 1;
+                            let Some(key) = key else { continue };
                             debug_assert_eq!(key.shape, KeyShape::R);
-                            let kv = if comp == 0 { key.b[i][j][row] } else { key.a_r[i][j][row] };
-                            let s0 = (blk * rl + src_row(row)) * f;
+                            let kv = if comp == 0 { key.b[i][j][r] } else { key.a_r[i][j][r] };
+                            let s0 = (blk * rl + src_row(r)) * f;
                             for (o, &dv) in drow.iter_mut().zip(&d[s0..s0 + f]) {
                                 *o = pr.add(*o, pr.mul(dv, kv));
                             }
