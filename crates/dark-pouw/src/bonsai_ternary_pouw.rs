@@ -12,8 +12,9 @@
 //!   it to its own additive share ([`signed_fwht_fp61`]): no communication and no multiplications.
 //! - **Encryption.** `B = A * S + Delta * X + E mod Q5`, `A` expanded from a public seed, `S = S_0 + S_1 + S_2`
 //!   with ternary shares, three independent noise draws (`|e| <= 3`). A key refuses more than [`SAMPLE_CAP5`]
-//!   rows. Core-SVP (`spikes/compact_mlwe_lwe_estimate.py` with `q = Q5`, `n = 2048`, `m <= 2^16`):
-//!   `beta = 494`, 144 bits classical, 131 bits quantum.
+//!   rows. Core-SVP (`spikes/compact_mlwe_lwe_estimate.py` with `q = Q5`, `n = 2048`, `m <= 2^16`) against one
+//!   corrupt custodian, minimum over attacks including the probability-ordered hybrid of ePrint 2026/2117:
+//!   139.7 bits classical, 125.9 bits quantum. The quantum figure is below 128 bits.
 //! - **Planes.** The miner works on the five residue planes of `B` and `W_int`, which are exactly
 //!   `Z_{Q5} ~= prod GF(p_t)`: CRT of the five plane products is `B * W_int mod Q5`, all that decryption needs.
 //!   Stacking several projections that read the same activation (`[W_gate | W_up]`) into one weight makes the
@@ -28,12 +29,17 @@
 //!   shares of `X W`. `Delta` is the smallest power of two whose Bernstein tail bound on `|E W| >= Delta / 4`,
 //!   unioned over all decrypted entries, is below `2^-64` for the actual column norms of `W_int`.
 
+use crate::barrett::Barrett;
 use crate::cheater::solve_plane_honest;
 use crate::compact_mlwe::{noise_stream, sample_noise, SampleCapExceeded};
 use crate::field::Prime;
-use crate::par::par_map;
+use crate::limb_gemm::{gemm_at_w, split_limbs_transposed, transpose};
+use crate::par::{par_chunks_mut, par_map};
 use crate::pouw::{DigestMode, Dims, Header, Job, TranscriptMode};
-use crate::proof_freivalds::{prove_winning_tile, verify_winning_tile, WinningTileProof, M61};
+use crate::proof_freivalds::{
+    prove_winning_tile, res_i128_m61, res_i128_p61, signed_operand_digest, small_res, verify_winning_tile, weight_digest_i8, Settled,
+    SettledRelation, SettledStatement, SettlementMismatch, WinningTileProof, M61,
+};
 use crate::subring_ct_pt::JointRoundParams;
 use crate::xof::{ds, BatchCounter, Digest, FieldStream, SeedSource, Ts};
 use hfhss_benches::{add_p61, reduce_p61_u128, B61Ext5, P61};
@@ -52,6 +58,37 @@ pub const TILE_R5: usize = 128;
 pub const DEC5_FAIL_LOG2_MAX: f64 = -64.0;
 /// High-limb shift of the miner's quotient lift (`B = B_hi * 2^LIFT_SHIFT + B_lo`).
 pub const LIFT_SHIFT: u32 = 8;
+/// `A < Q5 < 2^40` enters the `i32` kernels as `A = A_hi * 2^A5_LIMB + A_lo`.
+const A5_LIMB: u32 = 20;
+/// Division-free reduction modulo `Q5` for `|x| < 2^80`.
+const BQ5: Barrett = Barrett::new(Q5);
+const TWO64_MOD_Q5: u64 = ((1u128 << 64) % Q5 as u128) as u64;
+
+/// `x mod Q5` for any `i128` (`|x| = hi * 2^64 + lo`, each part below the Barrett input range).
+#[inline(always)]
+fn reduce_q5_any(x: i128) -> u64 {
+    let u = x.unsigned_abs();
+    let hi = BQ5.reduce_u128(BQ5.reduce_u128(u >> 64) as u128 * TWO64_MOD_Q5 as u128);
+    let r = BQ5.reduce_u128(hi as u128 + (u as u64) as u128);
+    if x < 0 && r != 0 { Q5 - r } else { r }
+}
+
+#[inline(always)]
+fn add_q5(a: u64, b: u64) -> u64 {
+    let s = a + b;
+    if s >= Q5 { s - Q5 } else { s }
+}
+
+/// Recombines the `2T x n` limb product `[A_lo | A_hi] * R` into `A * R` as `i128`.
+#[inline(always)]
+fn limb5_combine(c: &[i64], t_tok: usize, n: usize, t: usize, j: usize) -> i128 {
+    c[t * n + j] as i128 + ((c[(t_tok + t) * n + j] as i128) << A5_LIMB)
+}
+
+/// `A^T` as `[A_lo | A_hi]` limbs, `D_LWE5 x 2T`.
+fn a5_limbs_t(a_mat: &[u64], t_tok: usize) -> Vec<i32> {
+    split_limbs_transposed(a_mat, t_tok, D_LWE5, A5_LIMB)
+}
 
 pub fn primes5() -> Vec<Prime> {
     PRIMES5.iter().map(|&p| Prime::new(p)).collect()
@@ -316,65 +353,6 @@ impl IntWeight {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Exact blocked integer GEMM (`i32 x i32 -> i64`)
-// ---------------------------------------------------------------------------------------------------------
-
-const GEMM_TB: usize = 32;
-const GEMM_NB: usize = 256;
-
-/// `C[t][j] = sum_k A[t][k] * W[k][j]` exactly in `i64` for `A` given transposed (`at` is `kdim x t`).
-/// The caller guarantees `kdim * max|a| * max|w| < 2^63`.
-pub fn gemm_at_w_i64<W: Copy + Into<i32> + Sync>(at: &[i32], t: usize, kdim: usize, w: &[W], n: usize) -> Vec<i64> {
-    assert_eq!(at.len(), kdim * t);
-    assert_eq!(w.len(), kdim * n);
-    let (tb_cnt, nb_cnt) = (t.div_ceil(GEMM_TB), n.div_ceil(GEMM_NB));
-    let blocks = par_map(tb_cnt * nb_cnt, |blk| {
-        let (tb, nb) = (blk / nb_cnt, blk % nb_cnt);
-        let (t0, t1) = (tb * GEMM_TB, ((tb + 1) * GEMM_TB).min(t));
-        let (n0, n1) = (nb * GEMM_NB, ((nb + 1) * GEMM_NB).min(n));
-        let (tl, nl) = (t1 - t0, n1 - n0);
-        let mut acc = vec![0i64; tl * nl];
-        let mut wrow = vec![0i32; nl];
-        for kk in 0..kdim {
-            for (dst, &src) in wrow.iter_mut().zip(&w[kk * n + n0..kk * n + n1]) {
-                *dst = src.into();
-            }
-            let arow = &at[kk * t + t0..kk * t + t1];
-            for (tt, &a) in arow.iter().enumerate() {
-                if a == 0 {
-                    continue;
-                }
-                let a = a as i64;
-                for (c, &wv) in acc[tt * nl..(tt + 1) * nl].iter_mut().zip(&wrow) {
-                    *c += a * (wv as i64);
-                }
-            }
-        }
-        acc
-    });
-    let mut out = vec![0i64; t * n];
-    for (blk, acc) in blocks.into_iter().enumerate() {
-        let (tb, nb) = (blk / nb_cnt, blk % nb_cnt);
-        let (t0, n0) = (tb * GEMM_TB, nb * GEMM_NB);
-        let nl = (n - n0).min(GEMM_NB);
-        for (tt, row) in acc.chunks_exact(nl).enumerate() {
-            out[(t0 + tt) * n + n0..(t0 + tt) * n + n0 + nl].copy_from_slice(row);
-        }
-    }
-    out
-}
-
-fn transpose_i32(a: &[i32], rows: usize, cols: usize) -> Vec<i32> {
-    let mut out = vec![0i32; rows * cols];
-    for r in 0..rows {
-        for c in 0..cols {
-            out[c * rows + r] = a[r * cols + c];
-        }
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------------------------------------
 // Matrix-LWE over `Q5`
 // ---------------------------------------------------------------------------------------------------------
 
@@ -391,13 +369,16 @@ impl Mlwe5Key {
     pub fn keygen_3custodian(k: usize, seeds: &SeedSource) -> Self {
         let seed = seeds.draw(b"mlwe5/keygen");
         let shares = std::array::from_fn(|party| {
-            par_map(D_LWE5, |d| {
+            let mut s = vec![0i8; D_LWE5 * k];
+            par_chunks_mut(&mut s, k.max(1), |d, row| {
                 let mut h = Ts::new(ds::KEYGEN);
                 h.absorb(&seed).absorb(b"mlwe5_sk").absorb_u32(party as u32).absorb_u32(d as u32);
                 let mut st = h.reader();
-                (0..k).map(|_| match st.next_mod(6) { 0 => -1i8, 1 => 1i8, _ => 0i8 }).collect::<Vec<i8>>()
-            })
-            .concat()
+                for v in row {
+                    *v = match st.next_mod(6) { 0 => -1, 1 => 1, _ => 0 };
+                }
+            });
+            s
         });
         Self { k, shares, batches: BatchCounter::default(), rows_used: AtomicU64::new(0) }
     }
@@ -429,30 +410,23 @@ impl Mlwe5Key {
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| used.checked_add(req).filter(|&n| n <= SAMPLE_CAP5))
             .map_err(|used| SampleCapExceeded { requested_rows: req, rows_used: used, cap: SAMPLE_CAP5 })?;
         let (seed_a, seed_e, batch) = (seeds.draw(b"mlwe5/seed_a"), seeds.draw3(b"mlwe5/seed_e"), self.batches.next());
-        let a_mat = expand_a5(&seed_a, batch, t_tok);
-        let (a_lo_t, a_hi_t) = split_a_transposed(&a_mat, t_tok);
+        let at = a5_limbs_t(&expand_a5(&seed_a, batch, t_tok), t_tok);
         let delta = jr.delta() as i128;
         let mut body = vec![0u64; t_tok * k];
         let mut party_ms = [0f64; 3];
         for (p, share) in self.shares.iter().enumerate() {
             let tp = Instant::now();
             // `|A_limb S_p| <= 2048 * 2^20 < 2^31` per limb.
-            let lo = gemm_at_w_i64(&a_lo_t, t_tok, D_LWE5, share, k);
-            let hi = gemm_at_w_i64(&a_hi_t, t_tok, D_LWE5, share, k);
-            let rows = par_map(t_tok, |t| {
+            let as_p: Vec<i64> = gemm_at_w(&at, 2 * t_tok, D_LWE5, share, k);
+            par_chunks_mut(&mut body, k.max(1), |t, b_row| {
                 let mut st = noise_stream(&seed_e[p], p, &seed_a, batch, t);
-                (0..k)
-                    .map(|col| {
-                        let idx = t * k + col;
-                        let as_p = (hi[idx] as i128) * (1i128 << 20) + lo[idx] as i128;
-                        let e_p = sample_noise(&mut st) as i128;
-                        (as_p + delta * m_shares[idx][p] + e_p).rem_euclid(Q5 as i128) as u64
-                    })
-                    .collect::<Vec<u64>>()
+                for (col, dst) in b_row.iter_mut().enumerate() {
+                    let e_p = sample_noise(&mut st) as i128;
+                    // `|A S_p| < 2^52`, `Delta * (m mod Q5) < 2^37 * 2^40`: inside the `2^80` Barrett range.
+                    let msg = delta * reduce_q5_any(m_shares[t * k + col][p]) as i128;
+                    *dst = add_q5(*dst, BQ5.reduce_i128(limb5_combine(&as_p, t_tok, k, t, col) + msg + e_p));
+                }
             });
-            for (dst, src) in body.iter_mut().zip(rows.concat()) {
-                *dst = (*dst + src) % Q5;
-            }
             party_ms[p] = tp.elapsed().as_secs_f64() * 1e3;
         }
         Ok((Mlwe5Ct { t_tok, k, seed_a, batch, b_body: body }, party_ms))
@@ -461,20 +435,16 @@ impl Mlwe5Key {
 
 /// Public `A in Z_{Q5}^{t_tok x D_LWE5}` of batch `batch`.
 pub fn expand_a5(seed_a: &Digest, batch: u64, t_tok: usize) -> Vec<u64> {
-    par_map(t_tok, |t| {
+    let mut a = vec![0u64; t_tok * D_LWE5];
+    par_chunks_mut(&mut a, D_LWE5, |t, row| {
         let mut ha = Ts::new(ds::KEYGEN);
         ha.absorb(seed_a).absorb(b"mlwe5_a").absorb_u64(batch).absorb_u32(t as u32);
         let mut st = ha.reader();
-        (0..D_LWE5).map(|_| st.next_below(Q5)).collect::<Vec<u64>>()
-    })
-    .concat()
-}
-
-/// `A = A_hi * 2^20 + A_lo` (`A_lo, A_hi < 2^20`), both transposed to `D_LWE5 x t_tok`.
-fn split_a_transposed(a: &[u64], t_tok: usize) -> (Vec<i32>, Vec<i32>) {
-    let lo: Vec<i32> = a.iter().map(|&v| (v & 0xF_FFFF) as i32).collect();
-    let hi: Vec<i32> = a.iter().map(|&v| (v >> 20) as i32).collect();
-    (transpose_i32(&lo, t_tok, D_LWE5), transpose_i32(&hi, t_tok, D_LWE5))
+        for v in row {
+            *v = st.next_below(Q5);
+        }
+    });
+    a
 }
 
 #[derive(Clone)]
@@ -493,7 +463,7 @@ impl Mlwe5Ct {
     }
 
     pub fn centered(&self) -> Vec<i64> {
-        self.b_body.iter().map(|&v| if v > H5 { v as i64 - Q5 as i64 } else { v as i64 }).collect()
+        self.b_body.iter().map(|&v| v as i64 - (Q5 as i64) * ((v > H5) as i64)).collect()
     }
 
     /// Residue planes of the centered body zero-padded to `m_pad = ceil(T / pad) * pad` rows.
@@ -515,14 +485,17 @@ impl Mlwe5Ct {
 pub struct Hint5 {
     pub n: usize,
     pub u: Vec<i32>,
+    /// [`weight_digest_i8`] of the `W_int` this hint was computed from; decryption requires the settled weight to match.
+    pub w_digest: Digest,
 }
 
 impl Hint5 {
     pub fn precompute(key: &Mlwe5Key, p: usize, w: &IntWeight) -> Self {
         assert_eq!(key.k, w.k);
-        let s_t: Vec<i32> = transpose_i32(&key.shares[p].iter().map(|&v| v as i32).collect::<Vec<_>>(), D_LWE5, w.k);
-        let u64s = gemm_at_w_i64(&s_t, D_LWE5, w.k, &w.w, w.n);
-        Self { n: w.n, u: u64s.into_iter().map(|v| v as i32).collect() }
+        assert!(w.k * 127 < (1 << 31), "U_p entries overflow i32");
+        let s_t: Vec<i32> = transpose(&key.shares[p].iter().map(|&v| v as i32).collect::<Vec<_>>(), D_LWE5, w.k);
+        let u: Vec<i32> = gemm_at_w(&s_t, D_LWE5, w.k, &w.w, w.n);
+        Self { n: w.n, u, w_digest: weight_digest_i8(&w.w, w.k, w.n) }
     }
 
     pub fn bytes(&self) -> usize {
@@ -574,34 +547,45 @@ pub fn assert_dec5_budget(plan: &Dec5Plan, w: &IntWeight, entries: usize) {
     assert!(fail <= DEC5_FAIL_LOG2_MAX, "decryption failure bound 2^{fail:.1} > 2^{DEC5_FAIL_LOG2_MAX} for {}", w.name);
 }
 
-/// 3-custodian distributed decryption of the `T` active rows `Y5` (centered, `T x N`) into `Fp61` shares of
-/// `X * W_int`. Returns the shares and the per-custodian `A * U_p` wall-clock (ms) plus the joint-rounding time.
+/// 3-custodian distributed decryption of the `T` active rows of a settled `Y5` (centered, `T x N`) into `Fp61`
+/// shares of `X * W_int`. Refuses a token whose statement is not this ciphertext times the weight the hints were
+/// computed from. Returns the shares and the per-custodian `A * U_p` wall-clock (ms) plus the joint-rounding time.
 pub fn distributed_decrypt5(
     ct: &Mlwe5Ct,
     hints: &[Hint5; 3],
-    y5_active: &[i64],
+    settled: &Settled<Vec<i64>>,
     w: &IntWeight,
     plan: &Dec5Plan,
     seeds: &SeedSource,
-) -> (Vec<[u64; 3]>, [f64; 3], f64) {
+) -> Result<(Vec<[u64; 3]>, [f64; 3], f64), SettlementMismatch> {
     let (t_tok, n) = (ct.t_tok, w.n);
-    assert_eq!(y5_active.len(), t_tok * n);
-    assert!(hints.iter().all(|h| h.n == n));
+    let st = settled.statement();
+    if st.relation != SettledRelation::Q5Lift || st.m != t_tok || st.k != ct.k || st.n != n || w.k != ct.k || st.a_abs_max != H5 || hints.iter().any(|h| h.n != n) {
+        return Err(SettlementMismatch::Shape);
+    }
+    if hints.iter().any(|h| h.w_digest != st.w_digest) {
+        return Err(SettlementMismatch::Weight);
+    }
+    if signed_operand_digest(&ct.centered(), t_tok, ct.k, H5) != st.a_digest {
+        return Err(SettlementMismatch::Ciphertext);
+    }
+    let y5_active = settled.value();
     assert_dec5_budget(plan, w, t_tok * n);
     let jr = plan.jr;
-    let a_mat = expand_a5(&ct.seed_a, ct.batch, t_tok);
-    let (a_lo_t, a_hi_t) = split_a_transposed(&a_mat, t_tok);
+    let at = a5_limbs_t(&expand_a5(&ct.seed_a, ct.batch, t_tok), t_tok);
     let mut neg_au: Vec<Vec<u64>> = Vec::with_capacity(3);
     let mut party_ms = [0f64; 3];
     for (p, hint) in hints.iter().enumerate() {
         let tp = Instant::now();
-        // `|A_limb U_p| <= 2048 * 2^20 * 2^23 = 2^54`.
-        let lo = gemm_at_w_i64(&a_lo_t, t_tok, D_LWE5, &hint.u, n);
-        let hi = gemm_at_w_i64(&a_hi_t, t_tok, D_LWE5, &hint.u, n);
-        neg_au.push(par_map(t_tok * n, |idx| {
-            let au = (hi[idx] as i128) * (1i128 << 20) + lo[idx] as i128;
-            (-au).rem_euclid(Q5 as i128) as u64
-        }));
+        // `|A_limb U_p| <= 2048 * 2^20 * 2^23 = 2^54`; `|A U_p| < 2^75`, inside the `2^80` Barrett range.
+        let c: Vec<i64> = gemm_at_w(&at, 2 * t_tok, D_LWE5, &hint.u, n);
+        let mut out = vec![0u64; t_tok * n];
+        par_chunks_mut(&mut out, n.max(1), |t, row| {
+            for (j, dst) in row.iter_mut().enumerate() {
+                *dst = BQ5.reduce_i128(-limb5_combine(&c, t_tok, n, t, j));
+            }
+        });
+        neg_au.push(out);
         party_ms[p] = tp.elapsed().as_secs_f64() * 1e3;
     }
     let tr = Instant::now();
@@ -611,25 +595,23 @@ pub fn distributed_decrypt5(
         h.absorb(&base).absorb(b"mlwe5/dec-mask").absorb(&ct.seed_a).absorb_u64(ct.batch);
         h.digest()
     };
-    let len = t_tok * n;
-    let out = par_map(len.div_ceil(64), |blk| {
-        let (start, end) = (blk * 64, ((blk + 1) * 64).min(len));
+    let mut out = vec![[0u64; 3]; t_tok * n];
+    par_chunks_mut(&mut out, 64, |blk, chunk| {
         let mut hq = Ts::new(ds::NOISE);
         hq.absorb(&mask_seed).absorb(b"mlwe5_dist_q_blk").absorb_u64(blk as u64);
         let mut stq: FieldStream = hq.reader();
         let mut hp = Ts::new(ds::NOISE);
         hp.absorb(&mask_seed).absorb(b"mlwe5_dist_po2_blk").absorb_u64(blk as u64);
         let mut stp = hp.reader();
-        (start..end)
-            .map(|idx| {
-                let y = y5_active[idx].rem_euclid(Q5 as i64) as u64;
-                let u_arr = [jr.offset_share0((y + neg_au[0][idx]) % Q5), neg_au[1][idx], neg_au[2][idx]];
-                jr.round_entry(idx, u_arr, &mut stq, &mut stp)
-            })
-            .collect::<Vec<_>>()
-    })
-    .concat();
-    (out, party_ms, tr.elapsed().as_secs_f64() * 1e3)
+        for (off, dst) in chunk.iter_mut().enumerate() {
+            let idx = blk * 64 + off;
+            // Settled `|Y5| <= H5 < Q5`.
+            let y = small_res(y5_active[idx], Q5);
+            let u_arr = [jr.offset_share0(add_q5(y, neg_au[0][idx])), neg_au[1][idx], neg_au[2][idx]];
+            *dst = jr.round_entry(idx, u_arr, &mut stq, &mut stp);
+        }
+    });
+    Ok((out, party_ms, tr.elapsed().as_secs_f64() * 1e3))
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -646,8 +628,8 @@ pub fn lift_quotient(b_c: &[i64], t_tok: usize, w: &IntWeight, y5: &[i64]) -> Ve
     let slack = (1u64 << LIFT_SHIFT) * w.col_l1_max;
     assert!(2 * slack < H5, "lift slack {slack} too close to Q5 / 2");
     let b_hi: Vec<i32> = b_c.iter().map(|&v| (v >> LIFT_SHIFT) as i32).collect();
-    let b_hi_t = transpose_i32(&b_hi, t_tok, k);
-    let y_hi = gemm_at_w_i64(&b_hi_t, t_tok, k, &w.w, n);
+    let b_hi_t = transpose(&b_hi, t_tok, k);
+    let y_hi: Vec<i64> = gemm_at_w(&b_hi_t, t_tok, k, &w.w, n);
     par_map(t_tok * n, |idx| {
         let approx = (y_hi[idx] as i128) << LIFT_SHIFT;
         let diff = approx - y5[idx] as i128;
@@ -723,34 +705,23 @@ fn w_times_m61x3(w: &IntWeight, v: &[[u64; 3]]) -> Vec<[u64; 3]> {
     })
 }
 
-#[inline]
-fn res_p(v: i128, p: u64) -> u64 {
-    v.rem_euclid(p as i128) as u64
+/// Exact `max_n sum_k |W[k, n]|`, recomputed from the entries (the settlement does not trust the cached norm).
+fn col_l1_max_of(w: &IntWeight) -> u64 {
+    let mut l1 = vec![0u64; w.n];
+    for row in w.w.chunks_exact(w.n.max(1)) {
+        for (acc, &v) in l1.iter_mut().zip(row) {
+            *acc += v.unsigned_abs() as u64;
+        }
+    }
+    l1.into_iter().max().unwrap_or(0)
 }
 
-/// Public settlement of `Y5 = B_c * W mod Q5` via the integer identity `B_c * W = Y5 + Q5 * Z`.
-/// Hard range checks: `|B_c|, |Y5| <= H5`, `|Z| <= z_max`; then Freivalds modulo `p61` (one `B61Ext5`
-/// probe) and `M61` (three probes) under challenges hashed from `context_bind`, the dims and all of `(Y5, Z)`.
-pub fn settle_q5_lift(b_c: &[i64], w: &IntWeight, y5: &[i64], z: &[i32], t_tok: usize, context_bind: &Digest) -> bool {
-    let (k, n) = (w.k, w.n);
-    if b_c.len() != t_tok * k || y5.len() != t_tok * n || z.len() != t_tok * n || w.w.len() != k * n {
-        return false;
-    }
-    if w.w.iter().any(|&v| v == i8::MIN) || b_c.iter().any(|&v| v.unsigned_abs() > H5) || y5.iter().any(|&v| v.unsigned_abs() > H5) {
-        return false;
-    }
-    // `|B_c W| <= H5 * ||W_n||_1`; the identity bounds `|Z| <= (H5 * l1 + H5) / Q5 + 1`.
-    let z_max = ((H5 as u128) * (w.col_l1_max as u128 + 1) / (Q5 as u128) + 1) as u64;
-    if z.iter().any(|&v| v.unsigned_abs() as u64 > z_max) {
-        return false;
-    }
-    let total_bound = (H5 as u128) * (w.col_l1_max as u128) + (H5 as u128) + (Q5 as u128) * (z_max as u128);
-    if total_bound.checked_mul(2).is_none_or(|b| b >= (P61 as u128) * (M61 as u128)) {
-        return false;
-    }
+/// Fiat-Shamir probes of one `Q5`-lift settlement: hashed from the statement (context and the digests of
+/// `B_c` and `W`), dims, `Q5`, `z_max` and every entry of `(Y5, Z)`.
+fn q5_lift_probes(st: &SettledStatement, z_max: u64, y5: &[i64], z: &[i32]) -> (Vec<B61Ext5>, Vec<[u64; 3]>) {
     let mut h = Ts::new(ds::FREIVALDS);
-    h.absorb(b"dark-pouw/q5-lift-settlement/v1").absorb(context_bind);
-    h.absorb_u64(t_tok as u64).absorb_u64(k as u64).absorb_u64(n as u64).absorb_u64(Q5).absorb_u64(z_max);
+    h.absorb(b"dark-pouw/q5-lift-settlement/v2").absorb(&st.context).absorb(&st.a_digest).absorb(&st.w_digest);
+    h.absorb_u64(st.m as u64).absorb_u64(st.k as u64).absorb_u64(st.n as u64).absorb_u64(Q5).absorb_u64(z_max);
     let mut buf = Vec::with_capacity(12 * 512);
     for (yc, zc) in y5.chunks(512).zip(z.chunks(512)) {
         buf.clear();
@@ -761,8 +732,44 @@ pub fn settle_q5_lift(b_c: &[i64], w: &IntWeight, y5: &[i64], z: &[i32], t_tok: 
         h.absorb(&buf);
     }
     let mut rd = h.reader();
-    let v_p: Vec<B61Ext5> = (0..n).map(|_| B61Ext5(std::array::from_fn(|_| rd.next_below(P61)))).collect();
-    let v_m: Vec<[u64; 3]> = (0..n).map(|_| std::array::from_fn(|_| rd.next_below(M61))).collect();
+    let v_p: Vec<B61Ext5> = (0..st.n).map(|_| B61Ext5(std::array::from_fn(|_| rd.next_below(P61)))).collect();
+    let v_m: Vec<[u64; 3]> = (0..st.n).map(|_| std::array::from_fn(|_| rd.next_below(M61))).collect();
+    (v_p, v_m)
+}
+
+/// Public settlement of `Y5 = B_c * W mod Q5` via the integer identity `B_c * W = Y5 + Q5 * Z`.
+/// Hard range checks: `|B_c|, |Y5| <= H5`, `|Z| <= z_max` (from the column `L1` norm of `W`, recomputed here);
+/// then Freivalds modulo `p61` (one `B61Ext5` probe) and `M61` (three probes) under challenges hashed from the
+/// statement (`context_bind` and the digests of `B_c` and `W` computed here), the dims and all of `(Y5, Z)`.
+/// On success returns the settled `Y5` as a token for [`distributed_decrypt5`].
+pub fn settle_q5_lift(
+    b_c: &[i64], w: &IntWeight, y5: &[i64], z: &[i32], t_tok: usize, context_bind: &Digest,
+) -> Option<Settled<Vec<i64>>> {
+    let (k, n) = (w.k, w.n);
+    if b_c.len() != t_tok * k || y5.len() != t_tok * n || z.len() != t_tok * n || w.w.len() != k * n {
+        return None;
+    }
+    if w.w.iter().any(|&v| v == i8::MIN) || b_c.iter().any(|&v| v.unsigned_abs() > H5) || y5.iter().any(|&v| v.unsigned_abs() > H5) {
+        return None;
+    }
+    let l1 = col_l1_max_of(w);
+    // `|B_c W| <= H5 * ||W_n||_1`; the identity bounds `|Z| <= (H5 * l1 + H5) / Q5 + 1`.
+    let z_max = ((H5 as u128) * (l1 as u128 + 1) / (Q5 as u128) + 1) as u64;
+    if z.iter().any(|&v| v.unsigned_abs() as u64 > z_max) {
+        return None;
+    }
+    let total_bound = (H5 as u128) * (l1 as u128) + (H5 as u128) + (Q5 as u128) * (z_max as u128);
+    if total_bound.checked_mul(2).is_none_or(|b| b >= (P61 as u128) * (M61 as u128)) {
+        return None;
+    }
+    let statement = SettledStatement {
+        relation: SettledRelation::Q5Lift,
+        m: t_tok, k, n, a_abs_max: H5,
+        a_digest: signed_operand_digest(b_c, t_tok, k, H5),
+        w_digest: weight_digest_i8(&w.w, k, n),
+        context: *context_bind,
+    };
+    let (v_p, v_m) = q5_lift_probes(&statement, z_max, y5, z);
 
     let wv_p = w_times_ext5(w, &v_p);
     let wv_m = w_times_m61x3(w, &v_m);
@@ -770,23 +777,23 @@ pub fn settle_q5_lift(b_c: &[i64], w: &IntWeight, y5: &[i64], z: &[i32], t_tok: 
         let (mut lhs_p, mut rhs_p) = (B61Ext5::ZERO, B61Ext5::ZERO);
         let (mut lhs_m, mut rhs_m) = ([0u64; 3], [0u64; 3]);
         for (kk, &b) in b_c[t * k..(t + 1) * k].iter().enumerate() {
-            lhs_p = lhs_p.add(wv_p[kk].scale_base(res_p(b as i128, P61)));
-            let bm = res_p(b as i128, M61) as u128;
+            lhs_p = lhs_p.add(wv_p[kk].scale_base(small_res(b, P61)));
+            let bm = small_res(b, M61) as u128;
             for l in 0..3 {
                 lhs_m[l] = add_m61(lhs_m[l], reduce_m61_u128(bm * wv_m[kk][l] as u128));
             }
         }
         for j in 0..n {
             let x = y5[t * n + j] as i128 + (Q5 as i128) * (z[t * n + j] as i128);
-            rhs_p = rhs_p.add(v_p[j].scale_base(res_p(x, P61)));
-            let xm = res_p(x, M61) as u128;
+            rhs_p = rhs_p.add(v_p[j].scale_base(res_i128_p61(x)));
+            let xm = res_i128_m61(x) as u128;
             for l in 0..3 {
                 rhs_m[l] = add_m61(rhs_m[l], reduce_m61_u128(xm * v_m[j][l] as u128));
             }
         }
         lhs_p == rhs_p && lhs_m == rhs_m
     });
-    rows_ok.into_iter().all(|ok| ok)
+    rows_ok.into_iter().all(|ok| ok).then(|| Settled::issue(y5.to_vec(), statement))
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -816,11 +823,15 @@ pub struct Proj5Stats {
     pub settle_claim_z_bytes: usize,
 }
 
-/// Miner output of one projection: the `T` active rows of `Y5` (centered) and the settled lift `Z`.
+/// Miner output of one projection: the settled `T` active rows of `Y5` (centered) and the lift `Z`.
 pub struct Proj5Output {
-    pub y5: Vec<i64>,
+    /// `Y5` with its settlement statement; the only form [`distributed_decrypt5`] accepts.
+    pub settled: Settled<Vec<i64>>,
     pub z: Vec<i32>,
     pub proof: WinningTileProof,
+    /// Winning challenge header (`sigma`, `eta`, `root`) and the ticket target the proof verifies against.
+    pub header: Header,
+    pub target: u64,
     pub stats: Proj5Stats,
 }
 
@@ -889,12 +900,13 @@ pub fn mine_and_settle5(ct: &Mlwe5Ct, w: &IntWeight, w_planes: &[Vec<u8>], epoch
     st.lift_ms = tl.elapsed().as_secs_f64() * 1e3;
 
     let tsl = Instant::now();
-    st.settle_ok = settle_q5_lift(&b_c, w, &y5, &z, ct.t_tok, &job.root());
+    let settled = settle_q5_lift(&b_c, w, &y5, &z, ct.t_tok, &job.root());
     st.settle_ms = tsl.elapsed().as_secs_f64() * 1e3;
-    assert!(st.settle_ok, "public settlement rejected the honest miner");
+    st.settle_ok = settled.is_some();
+    let settled = settled.expect("public settlement rejected the honest miner");
     st.download_y5_bytes = 5 * active;
     st.settle_claim_z_bytes = 3 * active;
-    Proj5Output { y5, z, proof, stats: st }
+    Proj5Output { settled, z, proof, header: hdr, target, stats: st }
 }
 
 #[cfg(test)]
@@ -965,7 +977,7 @@ mod tests {
         assert!(out.stats.settle_ok && out.stats.winners > 0);
 
         let hints: [Hint5; 3] = std::array::from_fn(|p| Hint5::precompute(&key, p, &w));
-        let (sh, _, _) = distributed_decrypt5(&ct, &hints, &out.y5, &w, &plan, &seeds);
+        let (sh, _, _) = distributed_decrypt5(&ct, &hints, &out.settled, &w, &plan, &seeds).expect("own token");
         for t in 0..t_tok {
             for j in 0..n {
                 let want: i64 = (0..k).map(|kk| x[t * k + kk] * w.w[kk * n + j] as i64).sum();
@@ -978,17 +990,235 @@ mod tests {
         // Teeth: a single wrong plane entry, a shifted lift, or an out-of-range `Z` all fail settlement.
         let b_c = ct.centered();
         let root = [9u8; 32];
-        assert!(settle_q5_lift(&b_c, &w, &out.y5, &out.z, t_tok, &root));
-        let mut y_bad = out.y5.clone();
+        let y5 = out.settled.value();
+        assert!(settle_q5_lift(&b_c, &w, y5, &out.z, t_tok, &root).is_some());
+        let mut y_bad = y5.clone();
         y_bad[17] += 1;
-        assert!(!settle_q5_lift(&b_c, &w, &y_bad, &out.z, t_tok, &root));
-        let mut y_wrap = out.y5.clone();
+        assert!(settle_q5_lift(&b_c, &w, &y_bad, &out.z, t_tok, &root).is_none());
+        let mut y_wrap = y5.clone();
         let mut z_wrap = out.z.clone();
         if y_wrap[3] > 0 { y_wrap[3] -= Q5 as i64; z_wrap[3] += 1; } else { y_wrap[3] += Q5 as i64; z_wrap[3] -= 1; }
-        assert!(!settle_q5_lift(&b_c, &w, &y_wrap, &z_wrap, t_tok, &root), "out-of-range Y5 accepted");
+        assert!(settle_q5_lift(&b_c, &w, &y_wrap, &z_wrap, t_tok, &root).is_none(), "out-of-range Y5 accepted");
         let mut z_bad = out.z.clone();
         z_bad[5] += 1;
-        assert!(!settle_q5_lift(&b_c, &w, &out.y5, &z_bad, t_tok, &root));
+        assert!(settle_q5_lift(&b_c, &w, y5, &z_bad, t_tok, &root).is_none());
+    }
+
+    /// Honest `Y5 = B_c * W mod Q5` (centered) computed directly, for tests that do not need a mined job.
+    fn honest_y5(b_c: &[i64], w: &IntWeight, t_tok: usize) -> Vec<i64> {
+        let (k, n) = (w.k, w.n);
+        (0..t_tok * n)
+            .map(|idx| {
+                let (t, j) = (idx / n, idx % n);
+                let s: i128 = (0..k).map(|kk| b_c[t * k + kk] as i128 * w.w[kk * n + j] as i128).sum();
+                let r = s.rem_euclid(Q5 as i128) as i64;
+                if r > H5 as i64 { r - Q5 as i64 } else { r }
+            })
+            .collect()
+    }
+
+    fn small_shares(x: &[i64]) -> Vec<[i128; 3]> {
+        x.iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let a = ((i as i128 * 0x1234_5678_9abc) % (1i128 << 50)) - (1i128 << 49);
+                let b = ((i as i128 * 0x0fed_cba9_8765) % (1i128 << 50)) - (1i128 << 49);
+                [a, b, v as i128 - a - b]
+            })
+            .collect()
+    }
+
+    /// #tooth H1: the same `(Y5, Z)` settles for `(B_c, W)` and is rejected once one entry of `B_c` or `W` changes;
+    /// both changes move the Freivalds challenge itself.
+    #[test]
+    fn tooth_q5_settlement_challenge_binds_operands() {
+        let (k, n, t_tok) = (256usize, 128usize, 3usize);
+        let w = toy_weight(k, n, 6, 21);
+        let seeds = SeedSource::FixedForBenchmark(b"mlwe5-h1");
+        let key = Mlwe5Key::keygen_3custodian(k, &seeds);
+        let plan = Dec5Plan::for_weight(&w, t_tok * n);
+        let x: Vec<i64> = (0..t_tok * k).map(|i| ((i as i64 * 31) % 41) - 20).collect();
+        let (ct, _) = key.encrypt_3custodian_shares(&small_shares(&x), t_tok, &plan.jr, &seeds).unwrap();
+        let b_c = ct.centered();
+        let y5 = honest_y5(&b_c, &w, t_tok);
+        let z = lift_quotient(&b_c, t_tok, &w, &y5);
+        let ctx = [0x31u8; 32];
+        let tok = settle_q5_lift(&b_c, &w, &y5, &z, t_tok, &ctx).expect("honest lift settles");
+        assert_eq!(tok.value(), &y5);
+        let st = *tok.statement();
+        assert_eq!((st.m, st.k, st.n, st.a_abs_max, st.context), (t_tok, k, n, H5, ctx));
+
+        let mut b_bad = b_c.clone();
+        b_bad[k + 40] += if b_bad[k + 40] > 0 { -1 } else { 1 };
+        let mut w_bad = w.clone();
+        let idx = (0..k * n).find(|&i| w_bad.w[i] != 0 && w_bad.w[i].abs() < 127).unwrap();
+        w_bad.w[idx] += w_bad.w[idx].signum();
+        w_bad.recompute_norms();
+        assert!(settle_q5_lift(&b_bad, &w, &y5, &z, t_tok, &ctx).is_none(), "modified B_c settled");
+        assert!(settle_q5_lift(&b_c, &w_bad, &y5, &z, t_tok, &ctx).is_none(), "modified W settled");
+
+        let z_max = ((H5 as u128) * (col_l1_max_of(&w) as u128 + 1) / (Q5 as u128) + 1) as u64;
+        let p0 = q5_lift_probes(&st, z_max, &y5, &z);
+        let pa = q5_lift_probes(&SettledStatement { a_digest: signed_operand_digest(&b_bad, t_tok, k, H5), ..st }, z_max, &y5, &z);
+        let pw = q5_lift_probes(&SettledStatement { w_digest: weight_digest_i8(&w_bad.w, k, n), ..st }, z_max, &y5, &z);
+        for (label, p) in [("B_c", pa), ("W", pw)] {
+            assert_ne!(p.0, p0.0, "p61 probe ignores {label}");
+            assert_ne!(p.1, p0.1, "M61 probes ignore {label}");
+        }
+        // A stale cached norm does not widen the range: the settlement recomputes `||W_n||_1`.
+        let mut w_stale = w.clone();
+        w_stale.col_l1_max *= 4;
+        assert_eq!(settle_q5_lift(&b_c, &w_stale, &y5, &z, t_tok, &ctx).map(|t| *t.statement()), Some(st));
+    }
+
+    /// #tooth H2: a settlement token decrypts only the ciphertext and weight it settled. A token for another
+    /// ciphertext, for a true statement about a different `B_c` with the same `Y5`, for a different weight, or for
+    /// a different row count is refused before any custodian work.
+    #[test]
+    fn tooth_q5_settled_token_refuses_foreign_ciphertext_weight_and_shape() {
+        let (k, n, t_tok) = (256usize, 128usize, 3usize);
+        let mut w = toy_weight(k, n, 6, 22);
+        // Row `KZ` of `W` is zero, so changing column `KZ` of `B_c` leaves `B_c * W` unchanged.
+        const KZ: usize = 77;
+        w.w[KZ * n..(KZ + 1) * n].fill(0);
+        w.recompute_norms();
+        let seeds = SeedSource::FixedForBenchmark(b"mlwe5-h2");
+        let key = Mlwe5Key::keygen_3custodian(k, &seeds);
+        let plan = Dec5Plan::for_weight(&w, t_tok * n);
+        let hints: [Hint5; 3] = std::array::from_fn(|p| Hint5::precompute(&key, p, &w));
+        let ctx = [0x42u8; 32];
+        let settle_ct = |ct: &Mlwe5Ct| {
+            let b_c = ct.centered();
+            let y5 = honest_y5(&b_c, &w, t_tok);
+            let z = lift_quotient(&b_c, t_tok, &w, &y5);
+            (settle_q5_lift(&b_c, &w, &y5, &z, t_tok, &ctx).expect("honest"), b_c, y5, z)
+        };
+        let x1: Vec<i64> = (0..t_tok * k).map(|i| ((i as i64 * 31) % 41) - 20).collect();
+        let x2: Vec<i64> = (0..t_tok * k).map(|i| ((i as i64 * 17) % 37) - 18).collect();
+        let (ct1, _) = key.encrypt_3custodian_shares(&small_shares(&x1), t_tok, &plan.jr, &seeds).unwrap();
+        let (ct2, _) = key.encrypt_3custodian_shares(&small_shares(&x2), t_tok, &plan.jr, &seeds).unwrap();
+        let (tok1, b_c1, y1, z1) = settle_ct(&ct1);
+        let (tok2, _, _, _) = settle_ct(&ct2);
+
+        let (sh, _, _) = distributed_decrypt5(&ct1, &hints, &tok1, &w, &plan, &seeds).expect("own token decrypts");
+        let open = |s: &[u64; 3]| {
+            let v = s.iter().fold(0u64, |a, &x| add_p61(a, x));
+            if v > P61 / 2 { -((P61 - v) as i64) } else { v as i64 }
+        };
+        assert_eq!(open(&sh[n + 5]), (0..k).map(|kk| x1[k + kk] * w.w[kk * n + 5] as i64).sum::<i64>());
+        assert!(distributed_decrypt5(&ct2, &hints, &tok2, &w, &plan, &seeds).is_ok());
+
+        assert_eq!(distributed_decrypt5(&ct2, &hints, &tok1, &w, &plan, &seeds).err(), Some(SettlementMismatch::Ciphertext));
+        assert_eq!(distributed_decrypt5(&ct1, &hints, &tok2, &w, &plan, &seeds).err(), Some(SettlementMismatch::Ciphertext));
+
+        // A true settlement about `B_c'` (one entry of the dead column changed) with ct1's own `Y5` and `Z`.
+        let mut b_shift = b_c1.clone();
+        b_shift[KZ] = if b_shift[KZ] == H5 as i64 { b_shift[KZ] - 1 } else { b_shift[KZ] + 1 };
+        let tok_shift = settle_q5_lift(&b_shift, &w, &y1, &z1, t_tok, &ctx).expect("B_c' * W = Y5 + Q5 Z holds");
+        assert_eq!(tok_shift.value(), tok1.value());
+        assert_ne!(tok_shift.statement().a_digest, tok1.statement().a_digest);
+        assert_eq!(distributed_decrypt5(&ct1, &hints, &tok_shift, &w, &plan, &seeds).err(), Some(SettlementMismatch::Ciphertext));
+
+        // Hints computed from a different weight.
+        let w_other = toy_weight(k, n, 6, 23);
+        let hints_other: [Hint5; 3] = std::array::from_fn(|p| Hint5::precompute(&key, p, &w_other));
+        assert_eq!(distributed_decrypt5(&ct1, &hints_other, &tok1, &w_other, &plan, &seeds).err(), Some(SettlementMismatch::Weight));
+
+        // A settlement of only the first `T - 1` rows.
+        let rows = t_tok - 1;
+        let tok_short = settle_q5_lift(&b_c1[..rows * k], &w, &y1[..rows * n], &z1[..rows * n], rows, &ctx).expect("prefix settles");
+        assert_eq!(distributed_decrypt5(&ct1, &hints, &tok_short, &w, &plan, &seeds).err(), Some(SettlementMismatch::Shape));
+    }
+
+    fn digest_words(vals: impl IntoIterator<Item = u64>) -> String {
+        let mut h = Ts::new(ds::LEAF);
+        for v in vals {
+            h.absorb(&v.to_le_bytes());
+        }
+        h.digest().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Fixed-seed key shares, `A`, ciphertext body, hints, lift and decryption shares, pinned byte for byte.
+    #[test]
+    fn mlwe5_fixed_seed_encrypt_hint_lift_decrypt_bytes_pinned() {
+        let (k, n, t_tok) = (256usize, 128usize, 3usize);
+        let w = toy_weight(k, n, 6, 11);
+        let seeds = SeedSource::FixedForBenchmark(b"mlwe5-byte-pin");
+        let key = Mlwe5Key::keygen_3custodian(k, &seeds);
+        let plan = Dec5Plan::for_weight(&w, t_tok * n);
+        let x: Vec<i64> = (0..t_tok * k).map(|i| ((i as i64 * 7919) % 41) - 20).collect();
+        // Mask shares span `2^49` and, at every 17th entry, `2^100` (beyond the `Q5` Barrett input range).
+        let shares: Vec<[i128; 3]> = x
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let span = if i % 17 == 0 { 100 } else { 49 };
+                let a = ((i as i128 * 0x1234_5678_9abc_def1) % (1i128 << span)) - (1i128 << (span - 1));
+                let b = ((i as i128 * 0x0fed_cba9_8765_4321) % (1i128 << span)) - (1i128 << (span - 1));
+                [a, b, v as i128 - a - b]
+            })
+            .collect();
+        let (ct, _) = key.encrypt_3custodian_shares(&shares, t_tok, &plan.jr, &seeds).unwrap();
+        let a_mat = expand_a5(&ct.seed_a, ct.batch, t_tok);
+        let hints: [Hint5; 3] = std::array::from_fn(|p| Hint5::precompute(&key, p, &w));
+        let b_c = ct.centered();
+        let y5: Vec<i64> = (0..t_tok * n)
+            .map(|idx| {
+                let (t, j) = (idx / n, idx % n);
+                let s: i128 = (0..k).map(|kk| b_c[t * k + kk] as i128 * w.w[kk * n + j] as i128).sum();
+                let r = s.rem_euclid(Q5 as i128) as i64;
+                if r > H5 as i64 { r - Q5 as i64 } else { r }
+            })
+            .collect();
+        let z = lift_quotient(&b_c, t_tok, &w, &y5);
+        let tok = settle_q5_lift(&b_c, &w, &y5, &z, t_tok, &[3u8; 32]).expect("honest lift settles");
+        let (sh, _, _) = distributed_decrypt5(&ct, &hints, &tok, &w, &plan, &seeds).expect("own token");
+        for idx in 0..t_tok * n {
+            let (t, j) = (idx / n, idx % n);
+            let want: i64 = (0..k).map(|kk| x[t * k + kk] * w.w[kk * n + j] as i64).sum();
+            let s = sh[idx].iter().fold(0u64, |a, &v| add_p61(a, v));
+            assert_eq!(if s > P61 / 2 { -((P61 - s) as i64) } else { s as i64 }, want);
+        }
+        let got = [
+            digest_words(key.shares.iter().flatten().map(|&v| v as u64)),
+            digest_words(a_mat.iter().copied()),
+            digest_words(ct.b_body.iter().copied()),
+            digest_words(hints.iter().flat_map(|h| h.u.iter().map(|&v| v as u64))),
+            digest_words(z.iter().map(|&v| v as u64)),
+            digest_words(sh.iter().flatten().copied()),
+        ];
+        let want = [
+            "5cfb372f5f7f63803e1004d3487dce906cce6bb61dd39b6233e24be04c28a51b",
+            "a69c6ff520f2ef9b3b86efcc145480714825171897b7738337d97853ee7f0802",
+            "9e720edae83a74227fc7085dcd592aad55b44743e7b92fcf1421ae456f1c0771",
+            "dd75b55be8a3bb50481adefadb514582917db400119c42272adeb704f401c85c",
+            "87dca7a53394d7fb19772885a50236d5a4237d73dfb4f430e5a7a52f35a015bf",
+            "f0617a17595d0164ba3d4aa8628ec598b8c5532c4d94c50f8a143d86922e9bb7",
+        ];
+        for (name, (g, w)) in ["key shares", "A", "ciphertext", "hints", "lift Z", "decryption shares"].iter().zip(got.iter().zip(want)) {
+            assert_eq!(g, w, "{name} bytes changed");
+        }
+    }
+
+    /// Known answer for the `Q5`-lift settlement transcript (operand digests and the first probe of each prime),
+    /// shared with the browser verifier `docs/verifier.js`.
+    #[test]
+    fn q5_lift_transcript_known_answer() {
+        let h5 = H5 as i64;
+        let (bc, w) = (vec![1i64, -2, h5, -h5, 0, 77], vec![127i8, -127, 0, 5, -1, 3]);
+        let (y5, z) = (vec![3i64, -4, 5, -6], vec![0i32, 1, -1, 2]);
+        let st = SettledStatement {
+            relation: SettledRelation::Q5Lift,
+            m: 2, k: 3, n: 2, a_abs_max: H5,
+            a_digest: signed_operand_digest(&bc, 2, 3, H5),
+            w_digest: weight_digest_i8(&w, 3, 2),
+            context: [7u8; 32],
+        };
+        let (vp, vm) = q5_lift_probes(&st, 9, &y5, &z);
+        let hex = |d: &Digest| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(&st.a_digest), "591beb2bb81141493e1eb30eb44b8c219690d8183f80f348f7e30d4bf0de40be");
+        assert_eq!(hex(&st.w_digest), "c3abc0e34694f8e91b67efe8eed521710b4d24c759c84d2226bac8466d4cbc16");
+        assert_eq!((vp[0].0[0], vm[0][0]), (791_973_122_791_134_058, 56_359_847_569_286_415));
     }
 
     #[test]

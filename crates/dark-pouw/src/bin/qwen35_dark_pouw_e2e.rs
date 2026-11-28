@@ -25,7 +25,9 @@ use dark_pouw::compact_mlwe::{CompactMlweActCt, CompactMlweKey, CompactWeightHin
 use dark_pouw::field::{Prime, PRIMES18};
 use dark_pouw::par::{num_threads, par_map, set_num_threads};
 use dark_pouw::pouw::{bare_plane, DigestMode, Dims, Header, Job, TranscriptMode};
-use dark_pouw::proof_freivalds::{integer_gemm_bound, prove_winning_tile, settle_integer_gemm, verify_winning_tile, WinningTileProof};
+use dark_pouw::proof_freivalds::{
+    integer_gemm_bound, prove_winning_tile, settle_integer_gemm, verify_winning_tile, Settled, WinningTileProof,
+};
 use dark_pouw::subring_ct_pt::{
     keygen_pt6_3custodian, Pt6CustodianKeys, SeededPt6ActCt, SubringPt6Ctx, PRIMES6_PT, Q_PT6,
 };
@@ -106,10 +108,10 @@ impl Exact9PlaneCrt {
 /// Settle the miner's 9-plane output over `Z`: lift every entry to `(-Q_PT9/2, Q_PT9/2]`, then require
 /// `|X_ij| <= K * (Q_PT6 - 1)/2 * 127` and `X = A_centered * W` modulo both `p61` and `M61`. Since that bound is
 /// below `Q_PT9/2`, an accepted output fixes every plane residue, including the six the custodians decrypt.
-/// Returns `(crt9_ms, settle_ms)`.
+/// Returns the settled `X` and `(crt9_ms, settle_ms)`.
 fn settle_9plane_output(
     crt9: &Exact9PlaneCrt, outs9: &[Vec<u32>], a_centered: &[i64], w: &QuantWeight, d: &Dims, root: &Digest, plant_tooth: bool,
-) -> (f64, f64) {
+) -> (Settled<Vec<i128>>, f64, f64) {
     let a_abs_max = Q_PT6 / 2;
     let bound = integer_gemm_bound(d.k, a_abs_max).expect("range bound fits u128");
     assert!(bound < crt9.q_pt9 / 2, "range bound {bound} not below Q_PT9/2: 9 planes cannot pin X");
@@ -117,15 +119,16 @@ fn settle_9plane_output(
     let x = par_map(d.m * d.n, |idx| crt9.reconstruct_centered_i128(&std::array::from_fn(|t| outs9[t][idx])));
     let crt9_ms = tcrt.elapsed().as_secs_f64() * 1e3;
     let tfr = Instant::now();
-    assert!(settle_integer_gemm(a_centered, &w.b_int8, &x, d.m, d.k, d.n, a_abs_max, root), "integer settlement rejected honest miner output");
+    let settled = settle_integer_gemm(a_centered, &w.b_int8, &x, d.m, d.k, d.n, a_abs_max, root)
+        .expect("integer settlement rejected honest miner output");
     let settle_ms = tfr.elapsed().as_secs_f64() * 1e3;
     if plant_tooth {
         // `X + p61` at non-stride index 1: invisible modulo `p61`, a different phase modulo `Q_PT6`.
         let mut bad = x.clone();
         bad[1] += if bad[1] > 0 { -(P61 as i128) } else { P61 as i128 };
-        assert!(!settle_integer_gemm(a_centered, &w.b_int8, &bad, d.m, d.k, d.n, a_abs_max, root));
+        assert!(settle_integer_gemm(a_centered, &w.b_int8, &bad, d.m, d.k, d.n, a_abs_max, root).is_none());
     }
-    (crt9_ms, settle_ms)
+    (settled, crt9_ms, settle_ms)
 }
 
 pub struct QuantWeight {
@@ -423,10 +426,11 @@ pub fn mine_and_dist_decrypt_3pc(
     assert_eq!(pf, flat_wire::proof_from_flat_bytes(&flat_bytes).expect("flat"));
     let flat_dec_us = tf2.elapsed().as_secs_f64() * 1e6;
 
-    let (crt9_ms, settle_ms) = settle_9plane_output(crt9, &outs9, &enc.a_centered, w, &d, &job.root(), epoch_id == 1);
+    let (settled, crt9_ms, settle_ms) = settle_9plane_output(crt9, &outs9, &enc.a_centered, w, &d, &job.root(), epoch_id == 1);
 
     let tdec = Instant::now();
-    let shares_fp61 = enc.ct.distributed_decrypt_6planes_3pc(ctx, keys, &outs9[..6], d.m, d.n, seeds);
+    let shares_fp61 = enc.ct.distributed_decrypt_6planes_3pc(ctx, keys, &settled, &w.b_int8, seeds)
+        .expect("settled token matches the ciphertext");
     let dist_decrypt_3pc_ms = tdec.elapsed().as_secs_f64() * 1e3;
 
     let st = ProjStats {
@@ -796,7 +800,6 @@ pub fn run_layer0_swiglu_3custodian(
 
 #[allow(clippy::too_many_arguments)]
 fn mine_and_dist_decrypt_compact_mlwe_3pc(
-    ctx: &SubringPt6Ctx,
     hints: &[CompactWeightHint; 3],
     crt9: &Exact9PlaneCrt,
     ct: &CompactMlweActCt,
@@ -868,14 +871,11 @@ fn mine_and_dist_decrypt_compact_mlwe_3pc(
     let cbor_bytes = pf.to_deterministic_cbor();
     let flat_bytes = flat_wire::proof_to_flat_bytes(&pf);
 
-    let (crt9_ms, settle_ms) = settle_9plane_output(crt9, &outs9, &b_centered, w, &d, &job.root(), epoch_id == 101);
+    let (settled, crt9_ms, settle_ms) = settle_9plane_output(crt9, &outs9, &b_centered, w, &d, &job.root(), epoch_id == 101);
 
-    // Miner transmits ONLY `ct.t_tok * d.n` active entries (`rows ct.t_tok..d.m` are zero!)
-    let active_len = ct.t_tok * d.n;
-    let y_active6: Vec<Vec<u32>> = outs9[..6].iter().map(|pl| pl[..active_len].to_vec()).collect();
-
+    // Custodians decrypt ONLY the `ct.t_tok * d.n` active entries of the settled product.
     let tdec = Instant::now();
-    let shares_fp61 = ct.distributed_decrypt_active_rows_3pc(ctx, hints, &y_active6, d.n, seeds);
+    let shares_fp61 = ct.distributed_decrypt_active_rows_3pc(hints, &settled, d.n, seeds).expect("settled token matches the ciphertext");
     let dist_decrypt_3pc_ms = tdec.elapsed().as_secs_f64() * 1e3;
 
     let st = ProjStats {
@@ -905,7 +905,6 @@ pub fn run_layer0_swiglu_v2_compact_quad(
     w_gate: &QuantWeight,
     w_up: &QuantWeight,
     w_down: &QuantWeight,
-    ctx: &SubringPt6Ctx,
     sk_1024: &CompactMlweKey,
     sk_3584: &CompactMlweKey,
     hints_gate: &[CompactWeightHint; 3],
@@ -944,8 +943,8 @@ pub fn run_layer0_swiglu_v2_compact_quad(
     let dummy_pt6 = SeededPt6ActCt { b_tok: ct_x1.t_tok, k: ct_x1.k, seed_a: ct_x1.seed_a, batch: ct_x1.batch, b_body: ct_x1.b_body.clone() };
     let ct_unif = check_ct_uniformity(&dummy_pt6);
 
-    let (gate_sh, st_gate) = mine_and_dist_decrypt_compact_mlwe_3pc(ctx, hints_gate, crt9, &ct_x1, enc_x1_ms, w_gate, true, 101, &SeedSource::OsEntropy);
-    let (up_sh, st_up) = mine_and_dist_decrypt_compact_mlwe_3pc(ctx, hints_up, crt9, &ct_x1, 0.0, w_up, false, 102, &SeedSource::OsEntropy);
+    let (gate_sh, st_gate) = mine_and_dist_decrypt_compact_mlwe_3pc(hints_gate, crt9, &ct_x1, enc_x1_ms, w_gate, true, 101, &SeedSource::OsEntropy);
+    let (up_sh, st_up) = mine_and_dist_decrypt_compact_mlwe_3pc(hints_up, crt9, &ct_x1, 0.0, w_up, false, 102, &SeedSource::OsEntropy);
 
     let trs1 = Instant::now();
     let gate_u22 = gate_fp61_to_quad_u22_3pc(&gate_sh, m_tok, QWEN35_D_FF, &w_gate.col_scales, &conv_prg);
@@ -976,7 +975,7 @@ pub fn run_layer0_swiglu_v2_compact_quad(
     let te2 = Instant::now();
     let ct_act = sk_3584.encrypt_3custodian_shares(&m_act_sh, m_tok, &SeedSource::OsEntropy).expect("within sample cap");
     let enc_act_ms = te2.elapsed().as_secs_f64() * 1e3;
-    let (down_sh, st_down) = mine_and_dist_decrypt_compact_mlwe_3pc(ctx, hints_down, crt9, &ct_act, enc_act_ms, w_down, true, 103, &SeedSource::OsEntropy);
+    let (down_sh, st_down) = mine_and_dist_decrypt_compact_mlwe_3pc(hints_down, crt9, &ct_act, enc_act_ms, w_down, true, 103, &SeedSource::OsEntropy);
 
     let mut y_dark = vec![0.0f32; m_tok * QWEN35_D_MODEL];
     for i in 0..m_tok {
@@ -1088,7 +1087,7 @@ fn main() -> Result<(), String> {
 
     let rep_v2 = run_layer0_swiglu_v2_compact_quad(
         &h_l0, m_tok, pub_rms_prescale, post_ln_w, &qw_gate, &qw_up, &qw_down,
-        &ctx, &sk_cmlwe_1024, &sk_cmlwe_3584, &hints_gate, &hints_up, &hints_down, &crt9,
+        &sk_cmlwe_1024, &sk_cmlwe_3584, &hints_gate, &hints_up, &hints_down, &crt9,
     );
     let y_v2_cos = cosine_sim(&y_ref, &rep_v2.y_dark);
     let y_v2_max_abs = y_ref.iter().zip(&rep_v2.y_dark).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);

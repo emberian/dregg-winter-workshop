@@ -4,6 +4,7 @@
 //! Every encryption draws `seed_a` and `seed_e` from a `SeedSource` and takes a fresh per-key batch index.
 
 use crate::par::par_map;
+use crate::proof_freivalds::{residue_operand_digest, weight_digest_i8, Settled, SettledRelation, SettlementMismatch};
 use crate::xof::{ds, BatchCounter, Digest, FieldStream, SeedSource, Ts};
 use hfhss_benches::{add_p61, reduce_p61_u128, sub_p61, NegacyclicNtt, C127_DEG, C127_OMEGA_P61, P61};
 
@@ -223,9 +224,14 @@ impl SeededActCt {
 
     /// Miner-side expansion into stacked `rows_pad x K` (`rows_pad = (B_tok + RING_N)` rounded up to `r`).
     pub fn expand_stacked(&self, pad_multiple: usize) -> (Vec<u64>, usize) {
-        let raw_rows = self.b_tok + RING_N;
-        let rows_pad = raw_rows.div_ceil(pad_multiple) * pad_multiple;
-        let mut x = vec![0u64; rows_pad * self.k];
+        let rows_pad = (self.b_tok + RING_N).div_ceil(pad_multiple) * pad_multiple;
+        (self.stacked_rows(rows_pad), rows_pad)
+    }
+
+    /// Stacked `[B; A_cols; 0]` with exactly `rows >= B_tok + RING_N` rows.
+    pub fn stacked_rows(&self, rows: usize) -> Vec<u64> {
+        assert!(rows >= self.b_tok + RING_N);
+        let mut x = vec![0u64; rows * self.k];
         x[..self.b_tok * self.k].copy_from_slice(&self.b_body);
         let a_cols = par_map(self.k, |col| expand_a_col(&self.seed_a, self.batch, col));
         for (col, acol) in a_cols.iter().enumerate() {
@@ -233,12 +239,26 @@ impl SeededActCt {
                 x[(self.b_tok + l) * self.k + col] = acol[l];
             }
         }
-        (x, rows_pad)
+        x
     }
 
-    /// Customer decryption of `C_stacked = [C_B; C_A; pad]` (`rows_pad x N`) -> `(decrypted i64, max_noise)`.
-    pub fn decrypt(&self, ctx: &RingCtx, sk: &SecretKey, c_stacked: &[u64], rows_pad: usize, n: usize) -> (Vec<i64>, u64) {
-        assert_eq!(c_stacked.len(), rows_pad * n);
+    /// Customer decryption of a settled `C_stacked = [C_B; C_A; pad] = [B; A_cols; 0] * W mod p61` ->
+    /// `(decrypted i64, max_noise)`. Decryption is modulo `p61`, so the `mod p61` settlement suffices. Refuses a
+    /// token whose statement is not this ciphertext's stacked operand times `w_int8` before any key work.
+    pub fn decrypt(
+        &self, ctx: &RingCtx, sk: &SecretKey, settled: &Settled<Vec<u64>>, w_int8: &[i8],
+    ) -> Result<(Vec<i64>, u64), SettlementMismatch> {
+        let st = settled.statement();
+        if st.relation != SettledRelation::GemmModP61 || st.k != self.k || st.m < self.b_tok + RING_N || w_int8.len() != self.k * st.n {
+            return Err(SettlementMismatch::Shape);
+        }
+        if weight_digest_i8(w_int8, self.k, st.n) != st.w_digest {
+            return Err(SettlementMismatch::Weight);
+        }
+        if residue_operand_digest(&self.stacked_rows(st.m), st.m, self.k) != st.a_digest {
+            return Err(SettlementMismatch::Ciphertext);
+        }
+        let (n, c_stacked) = (st.n, settled.value());
         let sa_cols = par_map(n, |j| {
             let c_a: Vec<u64> = (0..RING_N).map(|l| c_stacked[(self.b_tok + l) * n + j]).collect();
             ctx.mul(&sk.s, &c_a)
@@ -257,6 +277,6 @@ impl SeededActCt {
                 out[i * n + j] = msg as i64;
             }
         }
-        (out, max_err)
+        Ok((out, max_err))
     }
 }

@@ -12,6 +12,46 @@ use crate::xof::{ds, ticket_value, Digest, Merkle, Ts, RATE};
 pub const SUB_R: usize = 16; // Matches AVX2 `NR = 16`; keeps proofs < 20 KiB up to r = 512!
 pub const TICKET_TAIL_LEN: usize = 10 + SUB_R * SUB_R; // 266 bytes (< 2 * 136 = 272 -> 2 Keccak perms!)
 
+/// Toeplitz-NH iterations; each gives 64 bits with collision probability `2^-32` over 32-bit words.
+pub const NH_ROUNDS: usize = 4;
+/// 32-bit message words per sub-tile.
+pub const NH_MSG_WORDS: usize = SUB_R * SUB_R / 4;
+/// Toeplitz key: iteration `r` uses words `4r .. 4r + NH_MSG_WORDS`.
+pub const NH_KEY_WORDS: usize = NH_MSG_WORDS + 4 * (NH_ROUNDS - 1);
+/// `t, i, l, j, su, sv` followed by the NH digest.
+pub const NH_TAIL_LEN: usize = 10 + 8 * NH_ROUNDS;
+
+/// `NH_r(m) = sum_i ((m_{2i} + k_{4r+2i}) mod 2^32) * ((m_{2i+1} + k_{4r+2i+1}) mod 2^32) mod 2^64`, with `m` the
+/// sub-tile read as little-endian 32-bit words.
+#[inline]
+pub fn nh_digest(key: &[u32; NH_KEY_WORDS], sub: &[u8; 256]) -> [u64; NH_ROUNDS] {
+    let mut m = [0u32; NH_MSG_WORDS];
+    for (w, c) in m.iter_mut().zip(sub.chunks_exact(4)) {
+        *w = u32::from_le_bytes(c.try_into().unwrap());
+    }
+    std::array::from_fn(|r| {
+        let k = &key[4 * r..4 * r + NH_MSG_WORDS];
+        let mut acc = 0u64;
+        for i in 0..NH_MSG_WORDS / 2 {
+            let x = m[2 * i].wrapping_add(k[2 * i]) as u64;
+            let y = m[2 * i + 1].wrapping_add(k[2 * i + 1]) as u64;
+            acc = acc.wrapping_add(x * y);
+        }
+        acc
+    })
+}
+
+/// `NH` ticket tail: `t, i, l, j, su, sv` then the digest words little-endian.
+#[inline]
+pub fn pack_nh_tail(meta: &[u8; 10], nh: &[u64; NH_ROUNDS]) -> [u8; NH_TAIL_LEN] {
+    let mut out = [0u8; NH_TAIL_LEN];
+    out[..10].copy_from_slice(meta);
+    for (c, w) in out[10..].chunks_exact_mut(8).zip(nh) {
+        c.copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TranscriptMode {
     /// `Remark 2.1`: hashes reduced tile product `M_{i,l,j} = A'_{i,l} B'_{l,j} mod p_t`.
@@ -26,6 +66,12 @@ pub enum DigestMode {
     TurboShake256 = 0,
     /// Hardware-neutral register-only ARX heuristic benchmark control (`0` LUTs, `0` GPU bank conflicts).
     ArxFold = 1,
+    /// Labelled fast mode, not the consensus default: the 256 reduced sub-tile bytes are compressed by a
+    /// Toeplitz-NH universal hash (`NH_ROUNDS x 64` bits, collision probability `<= 2^-128` for two distinct
+    /// sub-tiles under the per-header key) and the digest, the header and the tile index go through one
+    /// `TurboSHAKE256` call (one `Keccak-p[1600,12]` from the header midstate instead of two).
+    /// The key is unstructured and derived once per header `(sigma, eta, root)` ([`Header::nh_key`]).
+    NhUniversalTurboShake = 2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +196,14 @@ impl Header {
         let d = h.digest();
         std::array::from_fn(|k| u64::from_le_bytes(d[8 * k..8 * (k + 1)].try_into().unwrap()))
     }
+
+    /// Unstructured per-header Toeplitz-NH key for [`DigestMode::NhUniversalTurboShake`].
+    pub fn nh_key(&self) -> [u32; NH_KEY_WORDS] {
+        let mut h = Ts::new(ds::TICKET_NH);
+        h.absorb(b"dpw/nh-key/v1").absorb(&self.sigma).absorb_u64(self.eta).absorb(&self.root);
+        let mut st = h.reader();
+        std::array::from_fn(|_| u32::from_le_bytes(std::array::from_fn(|_| st.next_byte())))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -245,7 +299,19 @@ pub fn single_ticket(h: &Header, t: usize, i: usize, l: usize, j: usize, su: usi
             let meta: &[u8; 10] = tail[..10].try_into().unwrap();
             ticket_value(&arx_universal_fold_digest(ds::TICKET, &h.fold_keys(), meta, sub))
         }
+        DigestMode::NhUniversalTurboShake => {
+            let meta: &[u8; 10] = tail[..10].try_into().unwrap();
+            nh_ticket(&pre, meta, &nh_digest(&h.nh_key(), sub))
+        }
     }
+}
+
+/// `TurboSHAKE256(TICKET_NH; header prefix || t, i, l, j, su, sv || NH digest)`.
+#[inline]
+pub fn nh_ticket(pre: &[u8; RATE], meta: &[u8; 10], nh: &[u64; NH_ROUNDS]) -> u64 {
+    let mut x = Ts::new(ds::TICKET_NH);
+    x.absorb(pre).absorb(&pack_nh_tail(meta, nh));
+    ticket_value(&x.digest())
 }
 
 pub fn to_i16<T: Copy + Into<u32> + Sync>(x: &[T]) -> Vec<i16> {

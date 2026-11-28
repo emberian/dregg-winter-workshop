@@ -17,6 +17,8 @@ pub mod ds {
     pub const FREIVALDS: u8 = 0x14;
     pub const KEYGEN: u8 = 0x15;
     pub const SEED: u8 = 0x17;
+    /// Labelled fast ticket mode: NH universal compression of the sub-tile, then one `TurboSHAKE256` call.
+    pub const TICKET_NH: u8 = 0x18;
 }
 
 /// 32 bytes from the operating system CSPRNG (`/dev/urandom`, `std` only).

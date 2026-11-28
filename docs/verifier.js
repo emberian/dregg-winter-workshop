@@ -4,7 +4,8 @@
 //   pouw.rs           strip leaves, header rate prefix, GL_r noise blocks, sub-tile tickets
 //   proof_freivalds.rs verify_winning_tile
 //   cbor.rs           strict deterministic CBOR decoding of WinningTileProof (schema v2)
-//   bonsai_ternary_pouw.rs settle_q5_lift (range checks + Freivalds mod p61 (Ext5 probe) and mod M61 (3 probes))
+//   bonsai_ternary_pouw.rs settle_q5_lift (range checks + Freivalds mod p61 (Ext5 probe) and mod M61 (3 probes),
+//   challenges bound to the digests of B_c and W)
 // Big products are accumulated exactly in float64 limbs (every partial sum stays below 2^53); BigInt is
 // used only for the final reductions, the ticket comparison and the range bounds.
 (function (root) {
@@ -559,6 +560,31 @@
     return m;
   }
 
+  // Statement digests (proof_freivalds.rs signed_operand_digest / weight_digest_i8): a tree hash over leaves of
+  // 2^16 entries, every entry packed as `width` little-endian two's-complement bytes.
+  const OPERAND_LEAF_ENTRIES = 65536;
+  function operandWidth(absMax) {
+    const bits = absMax === 0n ? 0 : absMax.toString(2).length;
+    return Math.min(8, Math.ceil((bits + 1) / 8));
+  }
+  function operandDigest(tag, vals, rows, cols, width) {
+    if (width > 6) throw new Error("operand width above 6 bytes is not exact in float64");
+    const span = 2 ** (8 * width);
+    const leaves = [];
+    for (let lo = 0, li = 0; lo < vals.length; lo += OPERAND_LEAF_ENTRIES, li++) {
+      const hi = Math.min(vals.length, lo + OPERAND_LEAF_ENTRIES);
+      const buf = new Uint8Array((hi - lo) * width);
+      for (let q = lo; q < hi; q++) {
+        let u = vals[q] < 0 ? vals[q] + span : vals[q];
+        for (let b = 0; b < width; b++) { buf[(q - lo) * width + b] = u % 256; u = Math.floor(u / 256); }
+      }
+      leaves.push(new Ts(DS.FREIVALDS).absorb(enc("dark-pouw/operand-leaf/v1")).absorb(new Uint8Array([tag])).absorbU64(li).absorb(buf).digest());
+    }
+    const h = new Ts(DS.FREIVALDS).absorb(enc("dark-pouw/operand/v1")).absorb(new Uint8Array([tag, width])).absorbU64(rows).absorbU64(cols);
+    for (const d of leaves) h.absorb(d);
+    return h.digest();
+  }
+
   /**
    * Public settlement of Y5 = B_c W mod Q5 through B_c W = Y5 + Q5 Z over Z.
    * Returns { ok, reason, detail, timings }.
@@ -579,10 +605,12 @@
     if (2n * total >= P61 * M61) return { ok: false, reason: "bound exceeds p61*M61/2" };
     tm.range = now() - t0;
 
-    // Fiat-Shamir probes over (context, dims, Q5, z_max, every (Y5, Z) entry).
+    // Fiat-Shamir probes over (context, digests of B_c and W, dims, Q5, z_max, every (Y5, Z) entry).
     t0 = now();
+    const aDigest = operandDigest(0x41, bc, t, k, operandWidth(H5));
+    const wDigest = operandDigest(0x57, w, k, n, 1);
     const h = new Ts(DS.FREIVALDS);
-    h.absorb(enc("dark-pouw/q5-lift-settlement/v1")).absorb(root);
+    h.absorb(enc("dark-pouw/q5-lift-settlement/v2")).absorb(root).absorb(aDigest).absorb(wDigest);
     h.absorbU64(t).absorbU64(k).absorbU64(n).absorbU64(Q5).absorbU64(zMax);
     const claim = new Uint8Array(12 * t * n);
     const dv = new DataView(claim.buffer);
@@ -938,6 +966,7 @@
   const api = {
     encodeProof, tampers,
     Ts, FieldStream, keccakP12, hex, unhex, decodeProof, cborDecode, verifyAll, settleQ5Lift, selfTest, loadVector,
+    operandDigest, operandWidth,
     ticketMidstate, ticketFrom, bareSubtile, noisedSubtile, stripLeafHash, merkleRoot,
     PRIMES5, Q5, H5, P61, M61, SUB_R,
     perms: () => permCount,

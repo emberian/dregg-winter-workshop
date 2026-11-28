@@ -22,6 +22,7 @@ pub struct PlaneTimings {
 fn digest_tile_subblocks(
     pre: &[u8; RATE],
     fold_keys: &[u64; 4],
+    nh_key: &[u32; NH_KEY_WORDS],
     t: usize,
     i: usize,
     l: usize,
@@ -93,6 +94,10 @@ fn digest_tile_subblocks(
                     let meta: &[u8; 10] = full_msgs[0][RATE..RATE + 10].try_into().unwrap();
                     ticket_value(&arx_universal_fold_digest(ds::TICKET, fold_keys, meta, &sub_bufs[0]))
                 }
+                DigestMode::NhUniversalTurboShake => {
+                    let meta: &[u8; 10] = full_msgs[0][RATE..RATE + 10].try_into().unwrap();
+                    nh_ticket(pre, meta, &nh_digest(nh_key, &sub_bufs[0]))
+                }
             };
             let (su, sv) = (idx / subs, idx % subs);
             st.subtiles += 1;
@@ -108,7 +113,7 @@ fn digest_tile_subblocks(
     }
 }
 
-fn noised_a(a: Option<&[u8]>, el16: &[i16], er: &[u32], d: &Dims, f: &Prime) -> Vec<i16> {
+pub(crate) fn noised_a(a: Option<&[u8]>, el16: &[i16], er: &[u32], d: &Dims, f: &Prime) -> Vec<i16> {
     let erp = PackedB::pack(er, d.r, d.k);
     let mut out = vec![0i16; d.m * d.k];
     par_chunks_mut(&mut out, d.r * d.k, |bi, ob| {
@@ -122,7 +127,7 @@ fn noised_a(a: Option<&[u8]>, el16: &[i16], er: &[u32], d: &Dims, f: &Prime) -> 
     out
 }
 
-fn noised_b_packed(b: Option<&[u8]>, fl16: &[i16], fr: &[u32], d: &Dims, f: &Prime) -> PackedB {
+pub(crate) fn noised_b_packed(b: Option<&[u8]>, fl16: &[i16], fr: &[u32], d: &Dims, f: &Prime) -> PackedB {
     let frp = PackedB::pack(fr, d.r, d.n);
     let mut data = vec![0i32; (d.k / 2) * d.n];
     par_chunks_mut(&mut data, (d.k / 2) * NR, |strip, out| {
@@ -149,6 +154,7 @@ pub fn mine_plane_fused(
     let (r, mt, kt, nt) = (d.r, d.m / d.r, d.k / d.r, d.n / d.r);
     let pre = h.rate_prefix();
     let fkeys = h.fold_keys();
+    let nh_key = h.nh_key();
     let tile_results = par_map(mt * nt, |ij| {
         let (i, j) = (ij / nt, ij % nt);
         let mut ctile = vec![0u32; r * r];
@@ -175,7 +181,7 @@ pub fn mine_plane_fused(
                     }
                 }
             }
-            digest_tile_subblocks(&pre, &fkeys, t, i, l, j, r, &bytes, dm, target, &mut st);
+            digest_tile_subblocks(&pre, &fkeys, &nh_key, t, i, l, j, r, &bytes, dm, target, &mut st);
         }
         if tm == TranscriptMode::ProductTile || !do_hash {
             for c in &mut ctile {
@@ -286,6 +292,7 @@ pub fn solve_plane_stacked_cheater(
     let fr_packed = PackedB::pack(&nz.fr, r, d.n);
     let pre = h.rate_prefix();
     let fkeys = h.fold_keys();
+    let nh_key = h.nh_key();
     // 4. Stream stacked `H_{i,l}` against L1/L2-pinned `fr_packed` with zero `M x N` output matrix!
     let stats_vec = par_map(mt * kt, |il| {
         let (i, l) = (il / kt, il % kt);
@@ -306,7 +313,7 @@ pub fn solve_plane_stacked_cheater(
                     *b_out = f.red(v) as u8;
                 }
             }
-            digest_tile_subblocks(&pre, &fkeys, t, i, l, j, r, &tile_bytes, dm, target, &mut st);
+            digest_tile_subblocks(&pre, &fkeys, &nh_key, t, i, l, j, r, &tile_bytes, dm, target, &mut st);
         }
         st
     });

@@ -186,11 +186,44 @@ pub fn verify_winning_tile(
     sums.iter().zip(&pf.m_sub).all(|(&s, &m)| s % (f.p as u128) == m as u128)
 }
 
+
 fn sample_ext5_vec(st: &mut FieldStream, len: usize) -> Vec<B61Ext5> {
     (0..len).map(|_| B61Ext5(std::array::from_fn(|_| st.next_below(P61)))).collect()
 }
 
-fn matvec_p61_ext5(mat: &[u64], rows: usize, cols: usize, v: &[B61Ext5]) -> Vec<B61Ext5> {
+fn sample_m61x3_vec(st: &mut FieldStream, len: usize) -> Vec<[u64; 3]> {
+    (0..len).map(|_| std::array::from_fn(|_| st.next_below(M61))).collect()
+}
+
+/// Residue in `[0, p)` of `|a| < p`: one branch-free conditional add.
+#[inline(always)]
+pub(crate) fn small_res(a: i64, p: u64) -> u64 {
+    debug_assert!(a.unsigned_abs() < p);
+    (a + ((a >> 63) & p as i64)) as u64
+}
+
+#[inline(always)]
+pub(crate) fn res_i128_p61(x: i128) -> u64 {
+    let r = reduce_p61_u128(x.unsigned_abs());
+    if x < 0 && r != 0 { P61 - r } else { r }
+}
+
+#[inline(always)]
+pub(crate) fn res_i128_m61(x: i128) -> u64 {
+    let r = reduce_m61_u128(x.unsigned_abs());
+    if x < 0 && r != 0 { M61 - r } else { r }
+}
+
+#[inline(always)]
+fn identity_res(x: u64) -> u64 {
+    x
+}
+
+/// `mat * v` over `B61Ext5`, `res` mapping each entry to its residue `< p61`. Every product is below
+/// `p61^2 < 2^122`, so 64 of them accumulate in `u128` limbs before one reduction per limb.
+fn matvec_p61_ext5<E: Copy + Sync>(
+    mat: &[E], rows: usize, cols: usize, v: &[B61Ext5], res: impl Fn(E) -> u64 + Sync,
+) -> Vec<B61Ext5> {
     assert_eq!(mat.len(), rows * cols);
     assert_eq!(v.len(), cols);
     par_map(rows, |i| {
@@ -198,8 +231,8 @@ fn matvec_p61_ext5(mat: &[u64], rows: usize, cols: usize, v: &[B61Ext5]) -> Vec<
         let mut total = [0u64; 5];
         for (rchunk, vchunk) in row.chunks(64).zip(v.chunks(64)) {
             let mut acc = [0u128; 5];
-            for (&s, vx) in rchunk.iter().zip(vchunk) {
-                let su = s as u128;
+            for (&e, vx) in rchunk.iter().zip(vchunk) {
+                let su = res(e) as u128;
                 for (dst, &limb) in acc.iter_mut().zip(&vx.0) {
                     *dst += su * (limb as u128);
                 }
@@ -210,15 +243,6 @@ fn matvec_p61_ext5(mat: &[u64], rows: usize, cols: usize, v: &[B61Ext5]) -> Vec<
         }
         B61Ext5(total)
     })
-}
-
-/// `A * (B * v) == C * v` over `B61Ext5` for residues `< p61`.
-fn freivalds_leg_p61(a_q: &[u64], b_q: &[u64], c_q: &[u64], m: usize, k: usize, n: usize, v: &[B61Ext5]) -> bool {
-    let bv = matvec_p61_ext5(b_q, k, n, v);
-    let abv = par_map(m, |i| {
-        a_q[i * k..(i + 1) * k].iter().zip(&bv).fold(B61Ext5::ZERO, |tot, (&s, bvx)| tot.add(bvx.scale_base(s)))
-    });
-    abv == matvec_p61_ext5(c_q, m, n, v)
 }
 
 #[inline]
@@ -235,8 +259,11 @@ fn add_m61(a: u64, b: u64) -> u64 {
     if s >= M61 { s - M61 } else { s }
 }
 
-/// `rows x 3` product of a residue matrix (`< M61`) with three independent probe columns over `GF(M61)`.
-fn matvec_m61_x3(mat: &[u64], rows: usize, cols: usize, v: &[[u64; 3]]) -> Vec<[u64; 3]> {
+/// `rows x 3` product of a matrix (`res` mapping entries to residues `< M61`) with three independent probe
+/// columns over `GF(M61)`; same lazy 64-term `u128` accumulation as [`matvec_p61_ext5`].
+fn matvec_m61_x3<E: Copy + Sync>(
+    mat: &[E], rows: usize, cols: usize, v: &[[u64; 3]], res: impl Fn(E) -> u64 + Sync,
+) -> Vec<[u64; 3]> {
     assert_eq!(mat.len(), rows * cols);
     assert_eq!(v.len(), cols);
     par_map(rows, |i| {
@@ -244,8 +271,8 @@ fn matvec_m61_x3(mat: &[u64], rows: usize, cols: usize, v: &[[u64; 3]]) -> Vec<[
         let mut total = [0u64; 3];
         for (rchunk, vchunk) in row.chunks(64).zip(v.chunks(64)) {
             let mut acc = [0u128; 3];
-            for (&s, vx) in rchunk.iter().zip(vchunk) {
-                let su = s as u128;
+            for (&e, vx) in rchunk.iter().zip(vchunk) {
+                let su = res(e) as u128;
                 for (dst, &limb) in acc.iter_mut().zip(vx) {
                     *dst += su * (limb as u128);
                 }
@@ -258,10 +285,24 @@ fn matvec_m61_x3(mat: &[u64], rows: usize, cols: usize, v: &[[u64; 3]]) -> Vec<[
     })
 }
 
-fn freivalds_leg_m61(a_q: &[u64], b_q: &[u64], c_q: &[u64], m: usize, k: usize, n: usize, v: &[[u64; 3]]) -> bool {
-    let bv = matvec_m61_x3(b_q, k, n, v);
-    let abv = matvec_m61_x3(a_q, m, k, &bv);
-    abv == matvec_m61_x3(c_q, m, n, v)
+/// `A * (B * v) == C * v` over `B61Ext5`; `ra`, `rb`, `rc` map entries to residues `< p61`.
+#[allow(clippy::too_many_arguments)]
+fn freivalds_leg_p61<A: Copy + Sync, B: Copy + Sync, C: Copy + Sync>(
+    a: &[A], b: &[B], c: &[C], m: usize, k: usize, n: usize, v: &[B61Ext5],
+    ra: impl Fn(A) -> u64 + Sync, rb: impl Fn(B) -> u64 + Sync, rc: impl Fn(C) -> u64 + Sync,
+) -> bool {
+    let bv = matvec_p61_ext5(b, k, n, v, rb);
+    matvec_p61_ext5(a, m, k, &bv, ra) == matvec_p61_ext5(c, m, n, v, rc)
+}
+
+/// `A * (B * v) == C * v` over `GF(M61)^3`; `ra`, `rb`, `rc` map entries to residues `< M61`.
+#[allow(clippy::too_many_arguments)]
+fn freivalds_leg_m61<A: Copy + Sync, B: Copy + Sync, C: Copy + Sync>(
+    a: &[A], b: &[B], c: &[C], m: usize, k: usize, n: usize, v: &[[u64; 3]],
+    ra: impl Fn(A) -> u64 + Sync, rb: impl Fn(B) -> u64 + Sync, rc: impl Fn(C) -> u64 + Sync,
+) -> bool {
+    let bv = matvec_m61_x3(b, k, n, v, rb);
+    matvec_m61_x3(a, m, k, &bv, ra) == matvec_m61_x3(c, m, n, v, rc)
 }
 
 fn absorb_u64_matrix(h: &mut Ts, x: &[u64]) {
@@ -275,68 +316,224 @@ fn absorb_u64_matrix(h: &mut Ts, x: &[u64]) {
 }
 
 /// Key-free Freivalds check of `C_q = A_q * B_q mod p61` with one `B61Ext5` probe derived from
-/// `context_bind`, dims and every entry of `C_q`. Binds `C` only modulo `p61`.
+/// `context_bind`, dims and every entry of `C_q`. Binds `C` only modulo `p61`. Entries must be residues.
 pub fn freivalds_mod_p61_ext5(
     a_q: &[u64], b_q: &[u64], c_q: &[u64], m: usize, k: usize, n: usize, context_bind: &Digest,
 ) -> bool {
-    if a_q.len() != m * k || b_q.len() != k * n || c_q.len() != m * n || c_q.iter().any(|&x| x >= P61) {
+    if a_q.len() != m * k || b_q.len() != k * n || c_q.len() != m * n {
+        return false;
+    }
+    if a_q.iter().chain(b_q).chain(c_q).any(|&x| x >= P61) {
         return false;
     }
     let mut h = Ts::new(ds::FREIVALDS);
     h.absorb(context_bind).absorb_u32(m as u32).absorb_u32(k as u32).absorb_u32(n as u32);
     absorb_u64_matrix(&mut h, c_q);
     let v = sample_ext5_vec(&mut h.reader(), n);
-    freivalds_leg_p61(a_q, b_q, c_q, m, k, n, &v)
+    freivalds_leg_p61(a_q, b_q, c_q, m, k, n, &v, identity_res, identity_res, identity_res)
 }
 
 /// Key-free Freivalds check of `C_q = A_q * B_q mod M61` with three independent `GF(M61)` probes derived
-/// from `context_bind`, dims and every entry of `C_q`. Binds `C` only modulo `M61`.
+/// from `context_bind`, dims and every entry of `C_q`. Binds `C` only modulo `M61`. Entries must be residues.
 pub fn freivalds_mod_m61_x3(
     a_q: &[u64], b_q: &[u64], c_q: &[u64], m: usize, k: usize, n: usize, context_bind: &Digest,
 ) -> bool {
-    if a_q.len() != m * k || b_q.len() != k * n || c_q.len() != m * n || c_q.iter().any(|&x| x >= M61) {
+    if a_q.len() != m * k || b_q.len() != k * n || c_q.len() != m * n {
+        return false;
+    }
+    if a_q.iter().chain(b_q).chain(c_q).any(|&x| x >= M61) {
         return false;
     }
     let mut h = Ts::new(ds::FREIVALDS);
     h.absorb(b"m61x3").absorb(context_bind).absorb_u32(m as u32).absorb_u32(k as u32).absorb_u32(n as u32);
     absorb_u64_matrix(&mut h, c_q);
-    let mut rd = h.reader();
-    let v: Vec<[u64; 3]> = (0..n).map(|_| std::array::from_fn(|_| rd.next_below(M61))).collect();
-    freivalds_leg_m61(a_q, b_q, c_q, m, k, n, &v)
+    let v = sample_m61x3_vec(&mut h.reader(), n);
+    freivalds_leg_m61(a_q, b_q, c_q, m, k, n, &v, identity_res, identity_res, identity_res)
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Statement digests and the settlement token
+// ---------------------------------------------------------------------------------------------------------
+
+/// Entries per leaf of the operand tree hash (leaves are hashed in parallel, then their digests in order).
+const OPERAND_LEAF_ENTRIES: usize = 1 << 16;
+const OPERAND_PACK: usize = 512;
+
+/// Bytes of the little-endian two's-complement encoding that holds every `|v| <= abs_max` exactly:
+/// 6 for centered `Q_PT6` residues, 5 for centered `Q5` residues, 1 for `INT8` weights.
+pub const fn operand_width(abs_max: u64) -> usize {
+    let bits = (64 - abs_max.leading_zeros()) as usize + 1;
+    let w = bits.div_ceil(8);
+    if w > 8 { 8 } else { w }
+}
+
+/// Tree digest of a `rows x cols` operand, each entry packed into its low `width` bytes (`word(e)` is its
+/// two's-complement `u64`). Injective for a fixed `(tag, width, rows, cols)` whenever every entry fits.
+fn operand_digest<E: Copy + Sync>(
+    tag: u8, vals: &[E], rows: usize, cols: usize, width: usize, word: impl Fn(E) -> u64 + Sync,
+) -> Digest {
+    assert_eq!(vals.len(), rows * cols);
+    assert!((1..=8).contains(&width));
+    let leaves = par_map(vals.len().div_ceil(OPERAND_LEAF_ENTRIES), |li| {
+        let chunk = &vals[li * OPERAND_LEAF_ENTRIES..((li + 1) * OPERAND_LEAF_ENTRIES).min(vals.len())];
+        let mut h = Ts::new(ds::FREIVALDS);
+        h.absorb(b"dark-pouw/operand-leaf/v1").absorb(&[tag]).absorb_u64(li as u64);
+        // Each entry writes 8 bytes at `width`-byte stride; the next entry overwrites the spill.
+        let mut buf = [0u8; OPERAND_PACK * 8 + 8];
+        for sub in chunk.chunks(OPERAND_PACK) {
+            for (i, &e) in sub.iter().enumerate() {
+                buf[i * width..i * width + 8].copy_from_slice(&word(e).to_le_bytes());
+            }
+            h.absorb(&buf[..sub.len() * width]);
+        }
+        h.digest()
+    });
+    let mut h = Ts::new(ds::FREIVALDS);
+    h.absorb(b"dark-pouw/operand/v1").absorb(&[tag, width as u8]).absorb_u64(rows as u64).absorb_u64(cols as u64);
+    for d in &leaves {
+        h.absorb(d);
+    }
+    h.digest()
+}
+
+/// Digest of a centered left operand (`rows x cols`, every `|a| <= abs_max`), `operand_width(abs_max)` bytes per entry.
+pub fn signed_operand_digest(a: &[i64], rows: usize, cols: usize, abs_max: u64) -> Digest {
+    assert!(a.iter().all(|&v| v.unsigned_abs() <= abs_max), "operand entry outside |a| <= {abs_max}");
+    operand_digest(b'A', a, rows, cols, operand_width(abs_max), |v| v as u64)
+}
+
+/// Digest of an `INT8` weight (`rows x cols`), one byte per entry.
+pub fn weight_digest_i8(w: &[i8], rows: usize, cols: usize) -> Digest {
+    operand_digest(b'W', w, rows, cols, 1, |v| v as u8 as u64)
+}
+
+/// Digest of a residue left operand (`rows x cols`, every entry `< p61`), eight bytes per entry.
+pub fn residue_operand_digest(a: &[u64], rows: usize, cols: usize) -> Digest {
+    assert!(a.iter().all(|&v| v < P61), "operand entry is not a residue modulo p61");
+    operand_digest(b'R', a, rows, cols, 8, |v| v)
+}
+
+/// Which relation a settlement checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettledRelation {
+    /// `X = A * W` over `Z` ([`settle_integer_gemm`]).
+    IntegerGemm,
+    /// `B_c * W = Y5 + Q5 * Z` over `Z` (`bonsai_ternary_pouw::settle_q5_lift`).
+    Q5Lift,
+    /// `C = A * W mod p61` ([`settle_gemm_mod_p61`]); binds the product only modulo `p61`.
+    GemmModP61,
+}
+
+/// What one settlement established: the product of the operands with these digests, shapes and range,
+/// under `context`. Both digests are computed by the settlement from the operands it checked.
+/// `a_abs_max` bounds `|a|` (for [`SettledRelation::GemmModP61`] the entries are residues `<= p61 - 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettledStatement {
+    pub relation: SettledRelation,
+    pub m: usize,
+    pub k: usize,
+    pub n: usize,
+    pub a_abs_max: u64,
+    pub a_digest: Digest,
+    pub w_digest: Digest,
+    pub context: Digest,
+}
+
+/// Unforgeable evidence that `value` passed public settlement for `statement`.
+///
+/// Distributed decryption takes `&Settled<_>`, never a bare product, so custodians only ever decrypt a value
+/// whose integer relation to the ciphertext was checked first (the verify-before-decrypt order of
+/// ePrint 2026/3039). Decryption also compares the statement with its own ciphertext and weight hints.
+///
+/// Fields are private, there is no `Clone`, and the only constructor is crate-private. Crate invariant:
+/// `Settled::issue` is called only by [`settle_integer_gemm`], [`settle_gemm_mod_p61`] and
+/// `bonsai_ternary_pouw::settle_q5_lift`, each after every check passed.
+///
+/// ```
+/// use dark_pouw::proof_freivalds::{settle_integer_gemm, Settled};
+/// let (a, w, x) = (vec![3i64, -2], vec![5i8, 7], vec![3i128 * 5 - 2 * 7]);
+/// let s: Settled<Vec<i128>> = settle_integer_gemm(&a, &w, &x, 1, 2, 1, 3, &[0u8; 32]).unwrap();
+/// assert_eq!(s.value(), &x);
+/// assert!(settle_integer_gemm(&a, &w, &[x[0] + 1], 1, 2, 1, 3, &[0u8; 32]).is_none());
+/// ```
+///
+/// Outside the crate a token cannot be built from parts:
+/// ```compile_fail,E0451
+/// use dark_pouw::proof_freivalds::{Settled, SettledStatement};
+/// fn forge(value: Vec<i128>, statement: SettledStatement) -> Settled<Vec<i128>> {
+///     Settled { value, statement }
+/// }
+/// ```
+/// nor through the crate-private constructor:
+/// ```compile_fail,E0624
+/// use dark_pouw::proof_freivalds::{Settled, SettledStatement};
+/// fn forge(value: Vec<i128>, statement: SettledStatement) -> Settled<Vec<i128>> {
+///     Settled::issue(value, statement)
+/// }
+/// ```
+/// nor duplicated:
+/// ```compile_fail,E0277
+/// use dark_pouw::proof_freivalds::Settled;
+/// fn dup(s: &Settled<Vec<i128>>) -> Settled<Vec<i128>> {
+///     <Settled<Vec<i128>> as Clone>::clone(s)
+/// }
+/// ```
+pub struct Settled<T> {
+    value: T,
+    statement: SettledStatement,
+}
+
+impl<T> Settled<T> {
+    /// See the type-level invariant: only the three settlement functions call this, on success.
+    pub(crate) fn issue(value: T, statement: SettledStatement) -> Self {
+        Self { value, statement }
+    }
+
+    pub fn value(&self) -> &T {
+        &self.value
+    }
+
+    pub fn statement(&self) -> &SettledStatement {
+        &self.statement
+    }
+
+    pub fn into_value(self) -> T {
+        self.value
+    }
+}
+
+impl<T> std::fmt::Debug for Settled<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settled").field("statement", &self.statement).finish_non_exhaustive()
+    }
+}
+
+/// Why a distributed decryption refused a settlement token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettlementMismatch {
+    /// Rows, inner or output dimension, or the operand range differ from what is being decrypted.
+    Shape,
+    /// The settled left operand is not this ciphertext.
+    Ciphertext,
+    /// The settled weight is not the one the custodian hints were computed from.
+    Weight,
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Integer settlement
+// ---------------------------------------------------------------------------------------------------------
 
 /// Range bound `K * a_abs_max * 127` on every honest entry of `X = A * W` (`None` on `u128` overflow).
 pub fn integer_gemm_bound(k: usize, a_abs_max: u64) -> Option<u128> {
     (k as u128).checked_mul(a_abs_max as u128)?.checked_mul(W_ABS_MAX as u128)
 }
 
-/// Public integer settlement of `X = A * W` for centered `A` (`|a| <= a_abs_max`) and `INT8` `W`
-/// (`|w| <= 127`), `X` given exactly as `i128`. Accepts iff every `|X_ij| <= K * a_abs_max * 127` and
-/// Freivalds holds modulo both `p61` and `M61` under probes hashed from the whole claim.
-#[allow(clippy::too_many_arguments)]
-pub fn settle_integer_gemm(
-    a: &[i64], w: &[i8], x: &[i128], m: usize, k: usize, n: usize, a_abs_max: u64, context_bind: &Digest,
-) -> bool {
-    if a.len() != m * k || w.len() != k * n || x.len() != m * n {
-        return false;
-    }
-    let Some(bound) = integer_gemm_bound(k, a_abs_max) else {
-        return false;
-    };
-    // `|X - A W| <= 2 * bound` must stay below `p61 * M61` for the two residues to pin the integer.
-    if bound.checked_mul(2).is_none_or(|b2| b2 >= (P61 as u128) * (M61 as u128)) {
-        return false;
-    }
-    if a.iter().any(|&v| v.unsigned_abs() > a_abs_max) || w.iter().any(|&v| v.unsigned_abs() as u64 > W_ABS_MAX) {
-        return false;
-    }
-    if x.iter().any(|&v| v.unsigned_abs() > bound) {
-        return false;
-    }
-
+/// Fiat-Shamir probes of one integer settlement: hashed from the statement (context and both operand
+/// digests), dims, range bound, both primes and every entry of `X`.
+fn integer_gemm_probes(st: &SettledStatement, bound: u128, x: &[i128]) -> (Vec<B61Ext5>, Vec<[u64; 3]>) {
     let mut h = Ts::new(ds::FREIVALDS);
-    h.absorb(b"dark-pouw/integer-gemm-settlement/v1").absorb(context_bind);
-    h.absorb_u64(m as u64).absorb_u64(k as u64).absorb_u64(n as u64).absorb_u64(a_abs_max);
+    h.absorb(b"dark-pouw/integer-gemm-settlement/v2").absorb(&st.context).absorb(&st.a_digest).absorb(&st.w_digest);
+    h.absorb_u64(st.m as u64).absorb_u64(st.k as u64).absorb_u64(st.n as u64).absorb_u64(st.a_abs_max);
     h.absorb(&bound.to_le_bytes()).absorb_u64(P61).absorb_u64(M61);
     let mut raw_buf = [0u8; 4096];
     for chunk in x.chunks(256) {
@@ -346,13 +543,222 @@ pub fn settle_integer_gemm(
         h.absorb(&raw_buf[..16 * chunk.len()]);
     }
     let mut rd = h.reader();
-    let v_p61 = sample_ext5_vec(&mut rd, n);
-    let v_m61: Vec<[u64; 3]> = (0..n).map(|_| std::array::from_fn(|_| rd.next_below(M61))).collect();
+    let v_p61 = sample_ext5_vec(&mut rd, st.n);
+    (v_p61, sample_m61x3_vec(&mut rd, st.n))
+}
 
-    let res = |vals: &[i64], p: u64| -> Vec<u64> { vals.iter().map(|&v| v.rem_euclid(p as i64) as u64).collect() };
-    let res8 = |vals: &[i8], p: u64| -> Vec<u64> { vals.iter().map(|&v| (v as i64).rem_euclid(p as i64) as u64).collect() };
-    let res128 = |vals: &[i128], p: u64| -> Vec<u64> { vals.iter().map(|&v| v.rem_euclid(p as i128) as u64).collect() };
+/// Public integer settlement of `X = A * W` for centered `A` (`|a| <= a_abs_max < p61`) and `INT8` `W`
+/// (`|w| <= 127`), `X` given exactly as `i128`. Succeeds iff every `|X_ij| <= K * a_abs_max * 127` and
+/// Freivalds holds modulo both `p61` and `M61` under probes hashed from the statement (`context_bind` and the
+/// digests of `A` and `W` computed here) and all of `X`. On success returns the settled `X` as a token.
+#[allow(clippy::too_many_arguments)]
+pub fn settle_integer_gemm(
+    a: &[i64], w: &[i8], x: &[i128], m: usize, k: usize, n: usize, a_abs_max: u64, context_bind: &Digest,
+) -> Option<Settled<Vec<i128>>> {
+    if a.len() != m * k || w.len() != k * n || x.len() != m * n {
+        return None;
+    }
+    // `|a| < p61 < M61` keeps both residue maps of `A` a single conditional add.
+    if a_abs_max >= P61 {
+        return None;
+    }
+    let bound = integer_gemm_bound(k, a_abs_max)?;
+    // `|X - A W| <= 2 * bound` must stay below `p61 * M61` for the two residues to pin the integer.
+    if bound.checked_mul(2).is_none_or(|b2| b2 >= (P61 as u128) * (M61 as u128)) {
+        return None;
+    }
+    if a.iter().any(|&v| v.unsigned_abs() > a_abs_max) || w.iter().any(|&v| v.unsigned_abs() as u64 > W_ABS_MAX) {
+        return None;
+    }
+    if x.iter().any(|&v| v.unsigned_abs() > bound) {
+        return None;
+    }
+    let statement = SettledStatement {
+        relation: SettledRelation::IntegerGemm,
+        m, k, n, a_abs_max,
+        a_digest: signed_operand_digest(a, m, k, a_abs_max),
+        w_digest: weight_digest_i8(w, k, n),
+        context: *context_bind,
+    };
+    let (v_p61, v_m61) = integer_gemm_probes(&statement, bound, x);
+    let ok = freivalds_leg_p61(a, w, x, m, k, n, &v_p61, |e| small_res(e, P61), |e: i8| small_res(e as i64, P61), res_i128_p61)
+        && freivalds_leg_m61(a, w, x, m, k, n, &v_m61, |e| small_res(e, M61), |e: i8| small_res(e as i64, M61), res_i128_m61);
+    ok.then(|| Settled::issue(x.to_vec(), statement))
+}
 
-    freivalds_leg_p61(&res(a, P61), &res8(w, P61), &res128(x, P61), m, k, n, &v_p61)
-        && freivalds_leg_m61(&res(a, M61), &res8(w, M61), &res128(x, M61), m, k, n, &v_m61)
+/// Public settlement of `C = A * W mod p61` for residue `A` (`< p61`), `INT8` `W` (`|w| <= 127`) and residue `C`,
+/// with one `B61Ext5` probe hashed from the statement (`context_bind` and the digests of `A` and `W` computed
+/// here) and all of `C`. Binds `C` only modulo `p61`: sound for decryption only where decryption is itself
+/// modulo `p61` (Tier-2).
+#[allow(clippy::too_many_arguments)]
+pub fn settle_gemm_mod_p61(
+    a_q: &[u64], w: &[i8], c_q: &[u64], m: usize, k: usize, n: usize, context_bind: &Digest,
+) -> Option<Settled<Vec<u64>>> {
+    if a_q.len() != m * k || w.len() != k * n || c_q.len() != m * n {
+        return None;
+    }
+    if a_q.iter().chain(c_q).any(|&v| v >= P61) || w.iter().any(|&v| v.unsigned_abs() as u64 > W_ABS_MAX) {
+        return None;
+    }
+    let statement = SettledStatement {
+        relation: SettledRelation::GemmModP61,
+        m, k, n, a_abs_max: P61 - 1,
+        a_digest: residue_operand_digest(a_q, m, k),
+        w_digest: weight_digest_i8(w, k, n),
+        context: *context_bind,
+    };
+    let mut h = Ts::new(ds::FREIVALDS);
+    h.absorb(b"dark-pouw/gemm-mod-p61-settlement/v1").absorb(context_bind).absorb(&statement.a_digest).absorb(&statement.w_digest);
+    h.absorb_u64(m as u64).absorb_u64(k as u64).absorb_u64(n as u64).absorb_u64(P61);
+    absorb_u64_matrix(&mut h, c_q);
+    let v = sample_ext5_vec(&mut h.reader(), n);
+    freivalds_leg_p61(a_q, w, c_q, m, k, n, &v, identity_res, |e: i8| small_res(e as i64, P61), identity_res)
+        .then(|| Settled::issue(c_q.to_vec(), statement))
+}
+
+/// Exact `A * W` over `Z` for centered `|a| < 2^47` and `INT8` `W` (an honest miner's integer output), through one
+/// signed 24-bit limb GEMM: `a = a_hi * 2^24 + a_lo`, `0 <= a_lo < 2^24`, `|a_hi| <= 2^23`.
+pub fn exact_int_gemm(a: &[i64], w: &[i8], m: usize, k: usize, n: usize) -> Vec<i128> {
+    assert_eq!(a.len(), m * k);
+    assert_eq!(w.len(), k * n);
+    assert!(a.iter().all(|&v| v.unsigned_abs() < 1 << 47), "exact_int_gemm needs |a| < 2^47");
+    assert!((k as u128) << (24 + 7) < 1 << 63, "limb sums overflow i64");
+    let mut at = vec![0i32; 2 * m * k];
+    for (r, row) in a.chunks_exact(k.max(1)).enumerate() {
+        for (c, &v) in row.iter().enumerate() {
+            at[c * 2 * m + r] = (v & 0xFF_FFFF) as i32;
+            at[c * 2 * m + m + r] = (v >> 24) as i32;
+        }
+    }
+    let c: Vec<i64> = crate::limb_gemm::gemm_at_w(&at, 2 * m, k, w, n);
+    (0..m * n).map(|idx| c[idx] as i128 + ((c[m * n + idx] as i128) << 24)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hfhss_benches::SplitMix64;
+
+    /// Residue materialization and `scale_base` fold that the lazy kernels replaced (reference only).
+    fn old_res(vals: &[i64], p: u64) -> Vec<u64> {
+        vals.iter().map(|&v| v.rem_euclid(p as i64) as u64).collect()
+    }
+    fn old_res8(vals: &[i8], p: u64) -> Vec<u64> {
+        vals.iter().map(|&v| (v as i64).rem_euclid(p as i64) as u64).collect()
+    }
+    fn old_res128(vals: &[i128], p: u64) -> Vec<u64> {
+        vals.iter().map(|&v| v.rem_euclid(p as i128) as u64).collect()
+    }
+    fn old_fold_p61(a_q: &[u64], m: usize, k: usize, bv: &[B61Ext5]) -> Vec<B61Ext5> {
+        (0..m).map(|i| a_q[i * k..(i + 1) * k].iter().zip(bv).fold(B61Ext5::ZERO, |t, (&s, b)| t.add(b.scale_base(s)))).collect()
+    }
+
+    fn rand_case(seed: u64, m: usize, k: usize, n: usize, a_abs_max: u64) -> (Vec<i64>, Vec<i8>, Vec<i128>) {
+        let mut rng = SplitMix64::new(seed);
+        let mut a: Vec<i64> = (0..m * k).map(|_| (rng.next_u64() % (2 * a_abs_max + 1)) as i64 - a_abs_max as i64).collect();
+        let mut w: Vec<i8> = (0..k * n).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
+        // Range edges.
+        a[0] = a_abs_max as i64;
+        a[1] = -(a_abs_max as i64);
+        a[2] = 0;
+        w[0] = 127;
+        w[1] = -127;
+        w[2] = 0;
+        let x = (0..m * n).map(|idx| (0..k).map(|l| a[(idx / n) * k + l] as i128 * w[l * n + idx % n] as i128).sum()).collect();
+        (a, w, x)
+    }
+
+    #[test]
+    fn lazy_residue_kernels_match_materialized_rem_euclid_formula() {
+        let (m, k, n) = (37usize, 131usize, 70usize);
+        for (seed, a_abs_max) in [(1u64, (1u64 << 46) + 12345), (2, P61 - 1), (3, 1)] {
+            let (a, w, mut x) = rand_case(seed, m, k, n, a_abs_max);
+            let bound = integer_gemm_bound(k, a_abs_max).unwrap();
+            x[3] = bound as i128;
+            x[4] = -(bound as i128);
+            x[5] = x[5] + P61 as i128;
+            let mut t = Ts::new(ds::FREIVALDS);
+            t.absorb_u64(seed);
+            let mut rd = t.reader();
+            let (vp, vm) = (sample_ext5_vec(&mut rd, n), sample_m61x3_vec(&mut rd, n));
+
+            let (a_p, w_p, x_p) = (old_res(&a, P61), old_res8(&w, P61), old_res128(&x, P61));
+            let wv_old = matvec_p61_ext5(&w_p, k, n, &vp, identity_res);
+            let wv_new = matvec_p61_ext5(&w, k, n, &vp, |e: i8| small_res(e as i64, P61));
+            assert_eq!(wv_new, wv_old);
+            assert_eq!(matvec_p61_ext5(&a, m, k, &wv_new, |e| small_res(e, P61)), old_fold_p61(&a_p, m, k, &wv_old));
+            assert_eq!(matvec_p61_ext5(&x, m, n, &vp, res_i128_p61), matvec_p61_ext5(&x_p, m, n, &vp, identity_res));
+
+            let (a_m, w_m, x_m) = (old_res(&a, M61), old_res8(&w, M61), old_res128(&x, M61));
+            let wm_old = matvec_m61_x3(&w_m, k, n, &vm, identity_res);
+            assert_eq!(matvec_m61_x3(&w, k, n, &vm, |e: i8| small_res(e as i64, M61)), wm_old);
+            assert_eq!(matvec_m61_x3(&a, m, k, &wm_old, |e| small_res(e, M61)), matvec_m61_x3(&a_m, m, k, &wm_old, identity_res));
+            assert_eq!(matvec_m61_x3(&x, m, n, &vm, res_i128_m61), matvec_m61_x3(&x_m, m, n, &vm, identity_res));
+            for &v in &x {
+                assert_eq!(res_i128_p61(v), v.rem_euclid(P61 as i128) as u64);
+                assert_eq!(res_i128_m61(v), v.rem_euclid(M61 as i128) as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn operand_width_and_digest_pack_exactly() {
+        assert_eq!(operand_width(crate::subring_ct_pt::Q_PT6 / 2), 6);
+        assert_eq!(operand_width(crate::bonsai_ternary_pouw::H5), 5);
+        assert_eq!(operand_width(127), 1);
+        assert_eq!(operand_width(128), 2);
+        assert_eq!(operand_width(0), 1);
+        assert_eq!(operand_width(u64::MAX), 8);
+        // Leaf boundaries and the packing spill: one entry changed anywhere changes the digest; a reshape too.
+        let len = OPERAND_LEAF_ENTRIES + 3;
+        let a: Vec<i64> = (0..len as i64).map(|i| (i * 7919) % 255 - 127).collect();
+        let d0 = signed_operand_digest(&a, 1, len, 127);
+        for idx in [0, OPERAND_PACK - 1, OPERAND_PACK, OPERAND_LEAF_ENTRIES - 1, OPERAND_LEAF_ENTRIES, len - 1] {
+            let mut b = a.clone();
+            b[idx] = if b[idx] == 127 { -127 } else { b[idx] + 1 };
+            assert_ne!(signed_operand_digest(&b, 1, len, 127), d0, "entry {idx}");
+        }
+        assert_ne!(signed_operand_digest(&a, len, 1, 127), d0);
+        assert_ne!(signed_operand_digest(&a, 1, len, 128), d0);
+        let w: Vec<i8> = a.iter().map(|&v| v as i8).collect();
+        assert_ne!(weight_digest_i8(&w, 1, len), d0);
+    }
+
+    /// #tooth H1: the Freivalds probes are functions of `(A, W)`, so a correct `X` settles only for the operands
+    /// it was computed from. A changed `A` or `W` entry, with `X` held fixed, is rejected, and each one moves the
+    /// challenge itself.
+    #[test]
+    fn tooth_integer_settlement_challenge_binds_operands() {
+        let (m, k, n) = (24usize, 96usize, 40usize);
+        let a_abs_max = crate::subring_ct_pt::Q_PT6 / 2;
+        let (a, w, x) = rand_case(0xB1, m, k, n, a_abs_max);
+        let ctx = [0x5Au8; 32];
+        assert_eq!(exact_int_gemm(&a, &w, m, k, n), x);
+        let honest = settle_integer_gemm(&a, &w, &x, m, k, n, a_abs_max, &ctx).expect("honest product settles");
+        let st = *honest.statement();
+        assert_eq!((st.m, st.k, st.n, st.a_abs_max, st.context), (m, k, n, a_abs_max, ctx));
+        assert_eq!(st.a_digest, signed_operand_digest(&a, m, k, a_abs_max));
+        assert_eq!(st.w_digest, weight_digest_i8(&w, k, n));
+        assert_eq!(honest.value(), &x);
+
+        let mut a_bad = a.clone();
+        a_bad[5 * k + 17] += if a_bad[5 * k + 17] > 0 { -1 } else { 1 };
+        let mut w_bad = w.clone();
+        w_bad[9 * n + 3] = if w_bad[9 * n + 3] == 127 { 126 } else { w_bad[9 * n + 3] + 1 };
+        assert!(settle_integer_gemm(&a_bad, &w, &x, m, k, n, a_abs_max, &ctx).is_none(), "modified A settled");
+        assert!(settle_integer_gemm(&a, &w_bad, &x, m, k, n, a_abs_max, &ctx).is_none(), "modified W settled");
+
+        let bound = integer_gemm_bound(k, a_abs_max).unwrap();
+        let probes = |a: &[i64], w: &[i8]| {
+            let s = SettledStatement {
+                a_digest: signed_operand_digest(a, m, k, a_abs_max), w_digest: weight_digest_i8(w, k, n), ..st
+            };
+            integer_gemm_probes(&s, bound, &x)
+        };
+        let p0 = probes(&a, &w);
+        for (label, p) in [("A", probes(&a_bad, &w)), ("W", probes(&a, &w_bad))] {
+            assert_ne!(p.0, p0.0, "p61 probe ignores {label}");
+            assert_ne!(p.1, p0.1, "M61 probes ignore {label}");
+        }
+    }
 }
