@@ -303,54 +303,64 @@ theorem telescoping_suffix_sum_identity {xHi : Nat} (hxHi : xHi < 2 ^ 61) :
              u0_eq, u1_eq, u2_eq, u3_eq, u4_eq, u5_eq, u6_eq, u7_eq, u8_eq]
   omega
 
+/-- Arithmetic form of `reduceP61Raw` after rewriting shifts, masks, and wire concatenations. -/
+theorem reduceP61Raw_eq_arith (x : Nat) :
+    let xHi := x / 2305843009213693952
+    let s0 := suffixSumP61 xHi 0
+    let rq := s0 % 128 + s0 / 128
+    let q127 := if rq ≥ 127 then s0 / 128 + 1 else s0 / 128
+    let r127 := if rq ≥ 127 then rq - 127 else rq
+    reduceP61Raw x =
+      ((x % 2305843009213693952 : Nat) : Int) + ((r127 * 18014398509481984 : Nat) : Int) -
+        (q127 : Int) - (dEvenArith xHi : Int) - (dOddArith xHi : Int) := by
+  dsimp only
+  unfold reduceP61Raw
+  have hm61 : ((1 <<< 61) - 1 : Nat) = 2 ^ 61 - 1 := rfl
+  have hm7 : (0x7F : Nat) = 2 ^ 7 - 1 := rfl
+  have hp61_2 : (2 ^ 61 : Nat) = 2305843009213693952 := rfl
+  have hp7_2 : (2 ^ 7 : Nat) = 128 := rfl
+  have hp54_2 : (2 ^ 54 : Nat) = 18014398509481984 := rfl
+  have hxLo : (x &&& ((1 <<< 61) - 1)) = x % 2305843009213693952 := by
+    rw [hm61, land_two_pow_sub_one_eq_mod, hp61_2]
+  have hxHi : (x >>> 61) = x / 2305843009213693952 := by
+    rw [shiftRight_eq_div_pow, hp61_2]
+  have hwire := wire_concat_eq_arith_suffix_sums (x / 2305843009213693952)
+  have hqa : (suffixSumP61 (x / 2305843009213693952) 0 >>> 7) =
+      suffixSumP61 (x / 2305843009213693952) 0 / 128 := by
+    rw [shiftRight_eq_div_pow, hp7_2]
+  have hra : (suffixSumP61 (x / 2305843009213693952) 0 &&& 0x7F) =
+      suffixSumP61 (x / 2305843009213693952) 0 % 128 := by
+    rw [hm7, land_two_pow_sub_one_eq_mod, hp7_2]
+  dsimp only
+  rw [hxLo, hxHi, hwire.1, hwire.2, hqa, hra]
+  simp only [shiftLeft_eq_mul_pow, hp54_2]
+
 /-- Exact quotient-remainder decomposition `(x : Int) = reduceP61Raw x + k * p61` and tight bounds. -/
 theorem reduceP61Raw_quot_and_bounds {x : Nat} (hx : x < 2 ^ 122) :
     (∃ k : Int, (x : Int) = reduceP61Raw x + k * (p61 : Int)) ∧
     -(2 * (p61 : Int)) < reduceP61Raw x ∧
     reduceP61Raw x < 2 * (p61 : Int) := by
-  unfold reduceP61Raw
-  dsimp only
+  have harith := reduceP61Raw_eq_arith x
+  dsimp only at harith
+  rw [harith]
   have hp : p61 = 2287828610704211969 := rfl
-  have hxLo_eq : (x &&& ((1 <<< 61) - 1)) = x % 2305843009213693952 :=
-    land_two_pow_sub_one_eq_mod 61 x
-  have hxHi_eq : (x >>> 61) = x / 2305843009213693952 :=
-    shiftRight_eq_div_pow 61 x
-  rw [hxLo_eq, hxHi_eq]
-  let xHi := x / 2305843009213693952
-  have hxHi : xHi < 2 ^ 61 := by dsimp [xHi]; omega
-  have hwire := wire_concat_eq_arith_suffix_sums xHi
-  change
-    (∃ k : Int,
-      (x : Int) =
-        ((x % 2305843009213693952 : Nat) : Int) +
-          (((if (suffixSumP61 xHi 0 &&& 0x7F) + (suffixSumP61 xHi 0 >>> 7) ≥ 127 then
-               (suffixSumP61 xHi 0 &&& 0x7F) + (suffixSumP61 xHi 0 >>> 7) - 127
-             else (suffixSumP61 xHi 0 &&& 0x7F) + (suffixSumP61 xHi 0 >>> 7)) <<< 54 : Nat) : Int) -
-          ((if (suffixSumP61 xHi 0 &&& 0x7F) + (suffixSumP61 xHi 0 >>> 7) ≥ 127 then
-              (suffixSumP61 xHi 0 >>> 7) + 1
-            else (suffixSumP61 xHi 0 >>> 7) : Nat) : Int) -
-          (dEvenWire xHi : Int) - (dOddWire xHi : Int) + k * (p61 : Int)) ∧ _
-  rw [hwire.1, hwire.2]
-  have hqa_eq : (suffixSumP61 xHi 0 >>> 7) = suffixSumP61 xHi 0 / 128 :=
-    shiftRight_eq_div_pow 7 (suffixSumP61 xHi 0)
-  have hra_eq : (suffixSumP61 xHi 0 &&& 0x7F) = suffixSumP61 xHi 0 % 128 :=
-    land_two_pow_sub_one_eq_mod 7 (suffixSumP61 xHi 0)
-  rw [hqa_eq, hra_eq]
-  simp only [shiftLeft_eq_mul_pow]
+  have hxHi : x / 2305843009213693952 < 2 ^ 61 := by omega
   have htele := telescoping_suffix_sum_identity hxHi
-  have hs0_lt : suffixSumP61 xHi 0 < 2 ^ 11 := suffixSumP61_lt_2048 xHi 0
+  have hs0_lt : suffixSumP61 (x / 2305843009213693952) 0 < 2 ^ 11 :=
+    suffixSumP61_lt_2048 _ 0
   rw [hp]
-  by_cases h127 : suffixSumP61 xHi 0 % 128 + suffixSumP61 xHi 0 / 128 ≥ 127
+  by_cases h127 : suffixSumP61 (x / 2305843009213693952) 0 % 128 +
+                  suffixSumP61 (x / 2305843009213693952) 0 / 128 ≥ 127
   · simp only [h127, ↓reduceIte]
-    refine ⟨⟨((suffixSumP61 xHi 0 / 128 + 1) + dEvenArith xHi + dOddArith xHi : Nat), ?_⟩, ?_, ?_⟩
-    · dsimp [xHi] at htele hs0_lt ⊢; omega
-    · dsimp [xHi] at htele hs0_lt ⊢; omega
-    · dsimp [xHi] at htele hs0_lt ⊢; omega
+    refine ⟨⟨((suffixSumP61 (x / 2305843009213693952) 0 / 128 + 1) +
+               dEvenArith (x / 2305843009213693952) +
+               dOddArith (x / 2305843009213693952) : Nat), by omega⟩,
+            by omega, by omega⟩
   · simp only [h127, ↓reduceIte]
-    refine ⟨⟨(suffixSumP61 xHi 0 / 128 + dEvenArith xHi + dOddArith xHi : Nat), ?_⟩, ?_, ?_⟩
-    · dsimp [xHi] at htele hs0_lt ⊢; omega
-    · dsimp [xHi] at htele hs0_lt ⊢; omega
-    · dsimp [xHi] at htele hs0_lt ⊢; omega
+    refine ⟨⟨(suffixSumP61 (x / 2305843009213693952) 0 / 128 +
+              dEvenArith (x / 2305843009213693952) +
+              dOddArith (x / 2305843009213693952) : Nat), by omega⟩,
+            by omega, by omega⟩
 
 /-- Universal soundness of `reduceP61` across ALL 122-bit inputs `x < 2^122`. -/
 theorem reduceP61_spec (x : Nat) (hx : x < 2 ^ 122) :
@@ -375,14 +385,14 @@ theorem reduceP61_spec (x : Nat) (hx : x < 2 ^ 122) :
       refine ⟨by omega, ⟨(k - 2).toNat, by omega⟩⟩
     · by_cases hc2 : reduceP61Raw x < 0
       · simp only [hc1, hc2, ↓reduceIte]
-        rw [hp] at hk hlo hhi hc1 hc2 ⊢
+        rw [hp] at hk hlo hhi hc1 ⊢
         refine ⟨by omega, ⟨(k - 1).toNat, by omega⟩⟩
       · by_cases hc3 : reduceP61Raw x ≥ (p61 : Int)
         · simp only [hc1, hc2, hc3, ↓reduceIte]
-          rw [hp] at hk hlo hhi hc1 hc2 hc3 ⊢
+          rw [hp] at hk hlo hhi hc1 hc3 ⊢
           refine ⟨by omega, ⟨(k + 1).toNat, by omega⟩⟩
         · simp only [hc1, hc2, hc3, ↓reduceIte]
-          rw [hp] at hk hlo hhi hc1 hc2 hc3 ⊢
+          rw [hp] at hk hlo hhi hc1 hc3 ⊢
           refine ⟨by omega, ⟨k.toNat, by omega⟩⟩
   rcases h_canon with ⟨hlt, m, hm⟩
   refine ⟨hlt, ?_⟩
@@ -401,49 +411,44 @@ theorem reduceP61_eq_3way_of_lt_sq (x : Nat) (hx : x < p61 * p61) :
     reduceP61_3way x = x % p61 := by
   have hx122 : x < 2 ^ 122 := Nat.lt_trans hx p61_sq_lt_two_pow_122
   have hraw_gt : -(p61 : Int) < reduceP61Raw x := by
-    unfold reduceP61Raw
+    have harith := reduceP61Raw_eq_arith x
+    dsimp only at harith
     have hp : p61 = 2287828610704211969 := rfl
-    have hxLo_eq : (x &&& ((1 <<< 61) - 1)) = x % 2305843009213693952 :=
-      land_two_pow_sub_one_eq_mod 61 x
-    have hxHi_eq : (x >>> 61) = x / 2305843009213693952 :=
-      shiftRight_eq_div_pow 61 x
     let xHi := x / 2305843009213693952
-    have hxHi : xHi < 2 ^ 61 := by dsimp [xHi]; omega
-    have hwire := wire_concat_eq_arith_suffix_sums xHi
-    change
-      -(p61 : Int) <
-        ((x &&& ((1 <<< 61) - 1) : Nat) : Int) +
-          (((if (suffixSumP61 (x >>> 61) 0 &&& 0x7F) + (suffixSumP61 (x >>> 61) 0 >>> 7) ≥ 127 then
-               (suffixSumP61 (x >>> 61) 0 &&& 0x7F) + (suffixSumP61 (x >>> 61) 0 >>> 7) - 127
-             else (suffixSumP61 (x >>> 61) 0 &&& 0x7F) + (suffixSumP61 (x >>> 61) 0 >>> 7)) <<< 54 : Nat) : Int) -
-          ((if (suffixSumP61 (x >>> 61) 0 &&& 0x7F) + (suffixSumP61 (x >>> 61) 0 >>> 7) ≥ 127 then
-              (suffixSumP61 (x >>> 61) 0 >>> 7) + 1
-            else (suffixSumP61 (x >>> 61) 0 >>> 7) : Nat) : Int) -
-          (dEvenWire (x >>> 61) : Int) - (dOddWire (x >>> 61) : Int)
-    rw [hxLo_eq, hxHi_eq]
-    change
-      -(p61 : Int) <
-        ((x % 2305843009213693952 : Nat) : Int) +
-          (((if (suffixSumP61 xHi 0 &&& 0x7F) + (suffixSumP61 xHi 0 >>> 7) ≥ 127 then
-               (suffixSumP61 xHi 0 &&& 0x7F) + (suffixSumP61 xHi 0 >>> 7) - 127
-             else (suffixSumP61 xHi 0 &&& 0x7F) + (suffixSumP61 xHi 0 >>> 7)) <<< 54 : Nat) : Int) -
-          ((if (suffixSumP61 xHi 0 &&& 0x7F) + (suffixSumP61 xHi 0 >>> 7) ≥ 127 then
-              (suffixSumP61 xHi 0 >>> 7) + 1
-            else (suffixSumP61 xHi 0 >>> 7) : Nat) : Int) -
-          (dEvenWire xHi : Int) - (dOddWire xHi : Int)
-    rw [hwire.1, hwire.2]
-    have hqa_eq : (suffixSumP61 xHi 0 >>> 7) = suffixSumP61 xHi 0 / 128 :=
-      shiftRight_eq_div_pow 7 (suffixSumP61 xHi 0)
-    have hra_eq : (suffixSumP61 xHi 0 &&& 0x7F) = suffixSumP61 xHi 0 % 128 :=
-      land_two_pow_sub_one_eq_mod 7 (suffixSumP61 xHi 0)
-    rw [hqa_eq, hra_eq]
-    simp only [shiftLeft_eq_mul_pow]
-    have htele := telescoping_suffix_sum_identity hxHi
-    have hs0_lt : suffixSumP61 xHi 0 < 2 ^ 11 := suffixSumP61_lt_2048 xHi 0
-    rw [hp] at hx ⊢
-    by_cases h127 : suffixSumP61 xHi 0 % 128 + suffixSumP61 xHi 0 / 128 ≥ 127
-    · simp only [h127, ↓reduceIte]; dsimp [xHi] at htele hs0_lt ⊢; omega
-    · simp only [h127, ↓reduceIte]; dsimp [xHi] at htele hs0_lt ⊢; omega
+    let s0 := suffixSumP61 xHi 0
+    let rq := s0 % 128 + s0 / 128
+    let q127 := if rq ≥ 127 then s0 / 128 + 1 else s0 / 128
+    let r127 := if rq ≥ 127 then rq - 127 else rq
+    let qd := q127 + dEvenArith xHi + dOddArith xHi
+    have hxHi_lt : xHi < 2 ^ 61 := by dsimp [xHi]; omega
+    have htele := telescoping_suffix_sum_identity hxHi_lt
+    have hs0_lt : s0 < 2 ^ 11 := suffixSumP61_lt_2048 xHi 0
+    have hs0_div : 127 * q127 + r127 = s0 := by
+      dsimp [q127, r127, rq]
+      by_cases h127 : s0 % 128 + s0 / 128 ≥ 127 <;> simp only [h127, ↓reduceIte] <;> omega
+    have h127_qd : 127 * qd ≤ 128 * xHi := by dsimp [qd]; omega
+    have hraw_id : reduceP61Raw x = (x : Int) - (p61 : Int) * (qd : Int) := by
+      rw [harith, hp]
+      dsimp [qd, q127, r127, rq, s0, xHi] at hs0_div htele ⊢
+      by_cases h127 : suffixSumP61 (x / 2305843009213693952) 0 % 128 +
+                      suffixSumP61 (x / 2305843009213693952) 0 / 128 ≥ 127
+      · simp only [h127, ↓reduceIte] at hs0_div ⊢; omega
+      · simp only [h127, ↓reduceIte] at hs0_div ⊢; omega
+    have hxHi_max : xHi ≤ 2269954949683085313 := by
+      dsimp [xHi]; rw [hp] at hx; omega
+    have hqd_le_p61 : qd ≤ 2287828610704211969 := by omega
+    have hmul54 : 2287828610704211968 * qd ≤ x := by
+      have h1 : 18014398509481984 * (127 * qd) ≤ 18014398509481984 * (128 * xHi) :=
+        Nat.mul_le_mul_left 18014398509481984 h127_qd
+      have h2 : 2305843009213693952 * xHi ≤ x := by dsimp [xHi]; omega
+      omega
+    rw [hraw_id, hp]
+    by_cases hqd_eq : qd = 2287828610704211969
+    · have hxHi_eq : xHi = 2269954949683085313 := by omega
+      have hx_ge : 2305843009213693952 * 2269954949683085313 ≤ x := by
+        dsimp [xHi] at hxHi_eq; omega
+      omega
+    · omega
   obtain ⟨_, _, hhi⟩ := reduceP61Raw_quot_and_bounds hx122
   refine ⟨hraw_gt, hhi, ?_⟩
   have heq : reduceP61_3way x = reduceP61 x := by
