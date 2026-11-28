@@ -50,8 +50,9 @@ the stage agreement threshold and has `ringDot P kernel = claim`.
 bounds (`HemStageFoldCert`). `hemWelchBerlekampStageCert` proves a stage certificate in the
 unique-decoding regime with no further hypothesis, and
 `inhabited_hemMultistage_state_restoration` instantiates everything on a 64/32/16-point chain.
-At the Johnson radius the stage certificate needs the same `NonExcludedDecompBound` hypothesis as
-`hemCwyz26JohnsonCert`.
+At the Johnson radius `hemCwyz26JohnsonStageCert` takes a `NonExcludedDecompBound` hypothesis, and
+`hemCwyz26JohnsonStageCert_sliced` discharges it with `nonExcludedDecompBound_sliced`, leaving
+only numerical side conditions on the stage geometry.
 
 The acceptance bridge to `verifyHemAffineWhir` goes from the checker to this IOP: a checker
 transcript that also passes the fold checks is accepted here. The converse is false, because the
@@ -1338,8 +1339,8 @@ theorem hemWelchBerlekampStageCert (S : List QuinticGoldilocks)
   list_hi_bound := overlap_unique_decode_le_one st.domainPts st.degBound
     (st.minAgree - 1) hD (by omega) (by omega)
 
-/-- **Johnson-radius stage certificate**, conditional on the same `NonExcludedDecompBound`
-    hypothesis as `hemCwyz26JohnsonCert`; the list sizes are the Johnson bounds. -/
+/-- **Johnson-radius stage certificate** from a supplied `NonExcludedDecompBound`; the list
+    sizes are the Johnson bounds. `hemCwyz26JohnsonStageCert_sliced` supplies that bound. -/
 theorem hemCwyz26JohnsonStageCert (S : List QuinticGoldilocks)
     (st : HemWhirStageSpec QuinticGoldilocks) (m Wx Dy rest : Nat)
     (hD : st.domainPts.Nodup) (hS : S.Nodup)
@@ -1362,6 +1363,36 @@ theorem hemCwyz26JohnsonStageCert (S : List QuinticGoldilocks)
   list_hi_bound := fun word =>
     gsDecodeList_length_le_johnson st.domainPts word st.degBound (st.minAgree - 1) hD
       (by omega) hDen
+
+/-- **Johnson-radius stage certificate without a residual hypothesis.** For
+    `st.degBound + 1 ≤ B < st.minAgree` with `|D|·(st.degBound + 1) < B²`, the interpolation
+    count (4.5), `Wx + Dy ≤ m·st.minAgree` and `1 ≤ Dy < p`, the decomposition count is
+    `Dy` plus the residual proved by `nonExcludedDecompBound_sliced`. -/
+theorem hemCwyz26JohnsonStageCert_sliced (S : List QuinticGoldilocks)
+    (st : HemWhirStageSpec QuinticGoldilocks) (B m Wx Dy : Nat)
+    (hD : st.domainPts.Nodup) (hS : S.Nodup)
+    (hCount : st.domainPts.length * Poly3.triCount 1 m Dy m <
+      Poly3.triCount st.degBound Wx Dy (Dy + 1))
+    (hWA : Wx + Dy ≤ m * st.minAgree)
+    (hd : 1 ≤ st.degBound) (hB : st.degBound + 1 ≤ B)
+    (hDen : st.domainPts.length * (st.degBound + 1) < B * B) (hAB : B < st.minAgree)
+    (hDy : 1 ≤ Dy) (hDyP : Dy < goldilocksPrime) :
+    HemStageFoldCert S st
+      ⟨Dy + (((st.domainPts.length * (B - (st.degBound + 1))) /
+            (B * B - st.domainPts.length * (st.degBound + 1))) *
+          Nat.max S.length (st.domainPts.length * (st.domainPts.length - 1) / 2) +
+        S.length * ((Nat.min Dy ((Wx + Dy - 1) / st.degBound)) *
+          (Dy * (st.domainPts.length *
+            ((Nat.min Dy ((Wx + Dy - 1) / st.degBound)) * (2 * st.degBound * Dy)) /
+              (st.minAgree - B) + 1)))),
+        JohnsonBound.johnsonBound st.domainPts.length (st.minAgree - 1) (st.degBound - 1),
+        JohnsonBound.johnsonBound st.domainPts.length (st.minAgree - 1) st.degBound⟩ :=
+  hemCwyz26JohnsonStageCert S st m Wx Dy _ hD hS (by omega) hCount hWA
+    (nonExcludedDecompBound_sliced st.domainPts S st.degBound st.minAgree B m Wx Dy hD hS hCount
+      hd hDy hB hDen hAB
+      (fun k h1 h2 => QuinticGoldilocks.natCast_ne_zero k h1 (Nat.lt_of_le_of_lt h2 hDyP)))
+    (Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ (Nat.le_succ st.degBound))
+      (Nat.lt_of_lt_of_le hDen (Nat.mul_le_mul (by omega) (by omega))))
 
 /-- The zero-stage case: a `HemCascadeRbrCert` is a multi-stage certificate for `stages = []`,
     and the IOP then has the two rounds (cascade, final) of `HemRbrSoundness`. -/

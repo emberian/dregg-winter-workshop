@@ -899,3 +899,5 @@ run_cmd do
 #print axioms Qsag.SpongeIndiff.byte_completed_two_way_431_bits
 #print axioms Qsag.MacBlind.multiSession_blindedMac_tower128_bound
 #print axioms Qsag.Top.certCustody_adaptive_unsafe_release_bound
+#print axioms Qsag.hemCwyz26JohnsonCert_sliced
+#print axioms Qsag.hemCwyz26JohnsonStageCert_sliced

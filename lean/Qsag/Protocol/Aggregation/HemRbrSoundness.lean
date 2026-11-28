@@ -24,7 +24,10 @@ per-stage geometry `HemStageChainWellFormed`; the two-round IOP of this file sti
 instance with a fold stage (its verifier checks `inst.stages = []`). The IOP that runs the fold
 stages, and its round-by-round soundness, is `Qsag.Protocol.Aggregation.HemMultistageCascadeRbr`.
 
-Johnson-radius claim preservation remains conditional on NonExcludedDecompBound. The final
+Johnson-radius claim preservation is stated here from a supplied `NonExcludedDecompBound`
+(`hemCwyz26JohnsonCert`). That bound is proved by `nonExcludedDecompBound_sliced`, giving the
+hypothesis-free `hemCwyz26JohnsonCert_sliced` (cascade) and `hemCwyz26JohnsonStageCert_sliced`
+(fold stages), whose remaining hypotheses are numerical conditions on the parameters. The final
 QROM lemma is only a union bound from supplied event bounds and coverage. It neither derives
 Fiat–Shamir challenges from transcript bytes nor constructs quantum Merkle extraction, and
 must not be read as deployed verifier soundness.
