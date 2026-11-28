@@ -8,6 +8,8 @@
 //! * [`optic_adjoint`]: the optic functor `f -> (fwd, rev)` with minimal forward residuals, and
 //!   a sumcheck prover that runs the same reverse pass on the verifier's random functional: one
 //!   commitment (the leaf wires), whatever the depth.
+//! * [`chained_training`]: `K` SGD steps as a chain of hiding commitments `C(W_0) -> ... -> C(W_K)`,
+//!   each step a Libra-masked reverse-adjoint proof that reads `W_t` and `W_{t+1}` from them.
 //! * [`reverse_ad_grad`]: the SGD step `(y, L, dL/dW, dL/dx, W - eta dL/dW)` of a hypergraph, built
 //!   from the optic's reverse leg and proved as one reverse-adjoint sumcheck (inputs committed only).
 //! * [`shout_lookup`]: read-only memory checking with `d`-dimensional virtual one-hot addresses
@@ -36,6 +38,7 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod catena_lowering;
+pub mod chained_training;
 pub mod cospan_hexpr;
 pub mod open_hypergraph;
 pub mod optic_adjoint;
