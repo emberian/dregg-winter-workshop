@@ -930,6 +930,60 @@ mod tests {
         verify_optic_adjoint(&hg, &outs, &pf, &mut Transcript::new(b"h1024")).unwrap();
     }
 
+    fn kat_of(label: &str, dbg: String) -> String {
+        let mut tr = Transcript::new(b"kat");
+        tr.absorb(label.as_bytes(), dbg.as_bytes());
+        let h: String = (0..4).map(|_| format!("{:016x}", tr.challenge_fp().value())).collect();
+        eprintln!("kat {label}: {h}");
+        h
+    }
+
+    /// Known-answer digests for the dense trit GEMV paths and the committed-weight prover (an
+    /// honest ternary witness, and one with a `2` and a random field value planted).
+    #[test]
+    fn kat_bonsai_gemv_and_witness_trits() {
+        let layer = TernaryGroupMatrix::sample_bonsai_layer(8, 256, 0x4b41);
+        let mut rng = SplitMix64::new(61);
+        let x: Vec<Fp> = (0..256).map(|_| rng.fp()).collect();
+        let mut q: Vec<Ext5> = (0..8).map(|_| rng.ext5()).collect();
+        q[3] = Ext5::ZERO;
+        let (y, fs) = layer.forward_eval(&x, 256);
+        let (cx, ps) = layer.pull_cotangent(&q, 256);
+        let gemv = kat_of("gemv", format!("{y:?}{fs:?}{cx:?}{}", ps.trit_adds_subs + ps.trit_skips_zero));
+
+        let (rows, cols, block) = (4usize, 256usize, 256usize);
+        let mut w_fp: Vec<Fp> = (0..rows * cols)
+            .map(|_| match rng.next_u64() % 3 {
+                0 => Fp::ZERO,
+                1 => Fp::ONE,
+                _ => Fp::ZERO - Fp::ONE,
+            })
+            .collect();
+        let scales: Vec<Fp> = (0..rows * (cols / 128)).map(|_| Fp::new((rng.next_u64() & 0xFF) + 1)).collect();
+        let signs: Vec<i8> = (0..cols).map(|_| if (rng.next_u64() & 1) == 0 { 1 } else { -1 }).collect();
+        let run = |w: &[Fp], tag: &str| {
+            let mut t = Transcript::new(b"kat-wit");
+            let (y, pf) = prove_bonsai_witness_trits(
+                rows, cols, w, &scales, &signs, &x, block, &mut t, &mut XofRng::from_seed([9; 32]),
+            )
+            .unwrap();
+            let after: String = (0..2).map(|_| format!("{:?}", t.challenge_ext())).collect();
+            kat_of(tag, format!("{y:?}{pf:?}{after}"))
+        };
+        let honest = run(&w_fp, "witness_trits");
+        w_fp[5] = Fp::new(2);
+        w_fp[700] = Fp::new(0x1234_5678_9abc);
+        let planted = run(&w_fp, "witness_non_trits");
+        assert_eq!(
+            [gemv, honest, planted],
+            [
+                "0fac4e062de0bfb8114c71f635162c220220475a73d23b4f02f9bba8ed010f07",
+                "0635e1d032738db3082837af1af75ecb0cf2c70c03608b1b0fddd1dd91bb944f",
+                "1d88f0f200d79a9c147e1c7778ec702c0b10d6b5faba48a1064f2de8f279252c",
+            ]
+        );
+    }
+
     #[test]
     fn witness_trit_prover_verifies_honest_ternary_and_rejects_non_ternary_weight() {
         let (rows, cols, block) = (16usize, 1024usize, 1024usize);

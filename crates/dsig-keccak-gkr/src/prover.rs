@@ -103,6 +103,26 @@ pub fn prove_committed(
     target: BinTarget,
     transcript: &mut BinTranscript,
 ) -> Result<(Vec<State>, BatchCommitProof), BinPcsError> {
+    prove_committed_with(variant, inputs, target, transcript, |_, _, _| Ok((Vec::new(), ())))
+        .map(|(outputs, proof, ())| (outputs, proof))
+}
+
+/// [`prove_committed`] with further multilinear claims on the same committed table batched into
+/// its single `BinPcs` opening.
+///
+/// After the GKR, `extra(transcript, stacked, outputs)` runs on the GKR transcript with the
+/// committed `Input || Output` bit table (`stacked`, the [`stacked_boundary_words`] layout:
+/// `ROW_VARS + log2(B)` row-and-instance variables, then the top variable `0 = Input`,
+/// `1 = Output`) and returns claims `(z, table~(z))` plus its own proof data. The opening then
+/// covers `[Output, Input, extra...]` in that order, so the verifier side
+/// ([`crate::verify_committed_with`]) must derive the same claims from the same transcript state.
+pub fn prove_committed_with<X, E: From<BinPcsError>>(
+    variant: Variant,
+    inputs: &[State],
+    target: BinTarget,
+    transcript: &mut BinTranscript,
+    extra: impl FnOnce(&mut BinTranscript, &[u64], &[State]) -> Result<(Vec<(Vec<BinExt>, BinExt)>, X), E>,
+) -> Result<(Vec<State>, BatchCommitProof, X), E> {
     assert!(!variant.mixed(), "prove_committed uses direct midpoint-free variants");
     let count = inputs.len();
     let log_b = count.trailing_zeros() as usize;
@@ -121,9 +141,14 @@ pub fn prove_committed(
     out_pt.push(BinExt::ONE);
     let mut in_pt = bottom_point;
     in_pt.push(BinExt::ZERO);
-    let pcs_claims = vec![(out_pt, out_val), (in_pt, in_val)];
+    let mut pcs_claims = vec![(out_pt, out_val), (in_pt, in_val)];
+    let (more, x) = extra(transcript, &stacked, &outputs)?;
+    if more.iter().any(|(z, _)| z.len() != bit_vars) {
+        return Err(BinPcsError::Claims.into());
+    }
+    pcs_claims.extend(more);
     let pcs = pcs::open(&pcs_params, &pcs_state, &pcs_claims, transcript)?;
-    Ok((outputs, BatchCommitProof { commitment, gkr, pcs }))
+    Ok((outputs, BatchCommitProof { commitment, gkr, pcs }, x))
 }
 
 pub(crate) fn prove_trace(

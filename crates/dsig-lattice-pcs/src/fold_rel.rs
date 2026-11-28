@@ -70,8 +70,10 @@ pub fn build_superneo_shared_poly(
 ) -> Vec<Ring64Ntt> {
     let elo_ntt = precompute_e_lo_conj_ntt(e_lo);
     let d2 = e_2.len();
+    debug_assert!(d2.is_power_of_two());
+    let l2 = d2.trailing_zeros();
     par::map_range(limb_w.len() * d2, 256, |j| {
-        let dual = dual_theta_weights(limb_w[j / d2] * e_2[j % d2], theta);
+        let dual = dual_theta_weights(limb_w[j >> l2] * e_2[j & (d2 - 1)], theta);
         let mut acc = [0u128; RING_DIM];
         for c in 0..5 {
             let dc = dual[c].value() as u128;
@@ -204,7 +206,7 @@ impl AkitaFoldPublic<'_> {
             let e_2 = self.e_2;
             let thetas = self.thetas;
             let leaf_coeffs: Vec<Ring64Ntt> = par::map_range(raw_leaf, 256, |j| {
-                let scale_ext = limb_w[j / d2] * e_2[j % d2];
+                let scale_ext = limb_w[j >> shape.l2] * e_2[j & (d2 - 1)];
                 let mut acc = [0u128; RING_DIM];
                 for r in 0..SIS_RANK {
                     let a_ring = &params.a2_ntt[r][j];

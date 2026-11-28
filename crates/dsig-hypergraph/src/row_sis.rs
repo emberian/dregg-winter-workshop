@@ -822,6 +822,65 @@ mod tests {
         (0..rows * cols).map(|_| (rng.next_u64() & 1) as u8).collect()
     }
 
+    fn kat_hex(tr: &mut Transcript) -> String {
+        (0..4).map(|_| format!("{:016x}", tr.challenge_fp().value())).collect()
+    }
+
+    fn kat_of(label: &str, dbg: String) -> String {
+        let mut tr = Transcript::new(b"kat");
+        tr.absorb(label.as_bytes(), dbg.as_bytes());
+        let h = kat_hex(&mut tr);
+        eprintln!("kat {label}: {h}");
+        h
+    }
+
+    /// Known-answer digests for fixed seeds. Commitments and the transcript-free `open_fp` output
+    /// pin the arithmetic; the transcript continuations pin the Fiat-Shamir wire.
+    #[test]
+    fn kat_row_sis_commit_open_and_binary() {
+        let (rows, cols) = (16, 32);
+        let key = RowSisKey::for_fp([51u8; 32], rows, cols);
+        let mut rng = SplitMix64::new(52);
+        let matrix: Vec<Fp> = (0..rows * cols).map(|_| rng.fp()).collect();
+        let (comm, state) = commit_fp(&key, rows, cols, &matrix).unwrap();
+        let u_row: Vec<Fp> = (0..rows).map(|_| rng.fp()).collect();
+        let u_col: Vec<Ext5> = (0..cols).map(|_| rng.ext5()).collect();
+        let (eval, opening) = open_fp(&comm, &state, &u_row, &u_col).unwrap();
+        let mut tp = Transcript::new(b"kat-fp");
+        prove_fp_opening(&key, &comm, &state, &u_row, &u_col, &mut tp).unwrap();
+        let got = [
+            kat_of("commit_fp", format!("{:?}", comm.limbs)),
+            kat_of("open_fp", format!("{eval:?}{:?}", opening.folded)),
+            kat_of("fp_transcript", kat_hex(&mut tp)),
+        ];
+
+        let bkey = RowSisKey::from_seed([53u8; 32], cols);
+        let bits = random_binary(rows, cols, 54);
+        let (bcomm, stats) = commit_binary(&bkey, rows, cols, &bits).unwrap();
+        let mut tb = Transcript::new(b"kat-bin");
+        let (beval, bproof) = prove_binary_opening(&bkey, &bcomm, &bits, &u_row, &u_col, &mut tb).unwrap();
+        verify_binary_opening(&bkey, &bcomm, &u_row, &u_col, beval, &bproof, &mut Transcript::new(b"kat-bin")).unwrap();
+        let bin = [
+            kat_of("commit_binary", format!("{:?}{stats:?}", bcomm.limbs)),
+            kat_of("binary_proof", format!("{beval:?}{bproof:?}{}", kat_hex(&mut tb))),
+        ];
+        assert_eq!(
+            got,
+            [
+                "120f88785be005c71635c0c2daea05d61f25c1c43e62d61312b671300d7acba1",
+                "0d21fbf5c0bc361113452001bcda4e09112511b816cfba6e0355d75976d29553",
+                "182e66bdef29ad3611cf3a204b4161201a57486f03e1c2070f09bacb0525b2ff",
+            ]
+        );
+        assert_eq!(
+            bin,
+            [
+                "109e4160318c48a60cbabbee84e14587199702ce3f1a8d0c1b2104750defcab7",
+                "10ee914c42277795198970200cf7d886022a8e4cc3cb0d630506d9b20619689a",
+            ]
+        );
+    }
+
     #[test]
     fn shout_one_hot_pay_per_bit_commits_with_zero_multiplications() {
         // Simulate Shout(d = 4, B = 16) over N = 64 queries:

@@ -2531,80 +2531,91 @@ def evalHedgeKids (A : HedgeTreeAutSpec) (hb : Nat) : List OrderedTree → Nat
   | c :: cs => evalHedgeKids A (A.hstep hb (evalHedgeTree A c)) cs
 end
 
-/-- Public-input embedding specification connecting `t : OrderedTree` to `"node"` and `"hstep"`. -/
+/-- Induction on `OrderedTree` with the hypothesis available for every child. -/
+theorem OrderedTree.induct_mem {P : OrderedTree → Prop}
+    (h : ∀ id label kids, (∀ c ∈ kids, P c) → P (.mk id label kids)) : ∀ t, P t := by
+  intro t
+  refine OrderedTree.rec (motive_1 := P) (motive_2 := fun ks => ∀ c ∈ ks, P c) ?_ ?_ ?_ t
+  · intro id label kids ih
+    exact h id label kids ih
+  · intro c hc
+    cases hc
+  · intro head tail ihh iht c hc
+    rcases List.mem_cons.mp hc with hEq | hc'
+    · exact hEq ▸ ihh
+    · exact iht c hc'
+
+mutual
+/-- `pub` lays out the subtree `v` in the `"node"` and `"hstep"` tables. For the node
+    `.mk pid sym kids`: row `pid` of `"node"` is live and carries `label = sym` and
+    `nch = kids.length`; the live `"hstep"` rows whose `parent` is `pid` are exactly the child
+    edges (each position `j < kids.length` has a row with `pos = j` and `child = kids[j].id`, and
+    every such row is one of these); and every child is laid out the same way.
+
+    The predicate mentions the public columns only. Nothing is assumed about the committed
+    columns (`q`, `hfin`, `hb`, `lab`, `ha`) or about the buses. -/
+def SubtreeValidOn (logNodes logSteps : Nat) (pub : TableAssignment) : OrderedTree → Prop
+  | .mk pid sym kids =>
+    pid < 1 <<< logNodes ∧ sym < p61 ∧ kids.length < p61 ∧
+    pub "node" "live" pid = Fp61.ofNat 1 ∧
+    pub "node" "label" pid = Fp61.ofNat sym ∧
+    pub "node" "nch" pid = Fp61.ofNat kids.length ∧
+    (∀ j < kids.length, ∃ s < 1 <<< logSteps, ∃ c, kids[j]? = some c ∧
+      pub "hstep" "live" s = Fp61.ofNat 1 ∧
+      pub "hstep" "parent" s = Fp61.ofNat pid ∧
+      pub "hstep" "pos" s = Fp61.ofNat j ∧
+      pub "hstep" "child" s = Fp61.ofNat c.id) ∧
+    (∀ s < 1 <<< logSteps, pub "hstep" "live" s = Fp61.ofNat 1 →
+      pub "hstep" "parent" s = Fp61.ofNat pid →
+      ∃ j c, kids[j]? = some c ∧
+        pub "hstep" "pos" s = Fp61.ofNat j ∧
+        pub "hstep" "child" s = Fp61.ofNat c.id) ∧
+    SubtreeListValidOn logNodes logSteps pub kids
+
+def SubtreeListValidOn (logNodes logSteps : Nat) (pub : TableAssignment) : List OrderedTree → Prop
+  | [] => True
+  | c :: cs => SubtreeValidOn logNodes logSteps pub c ∧ SubtreeListValidOn logNodes logSteps pub cs
+end
+
+theorem SubtreeListValidOn.of_mem {logNodes logSteps : Nat} {pub : TableAssignment} :
+    ∀ {ks : List OrderedTree}, SubtreeListValidOn logNodes logSteps pub ks →
+      ∀ c ∈ ks, SubtreeValidOn logNodes logSteps pub c
+  | [], _, c, hc => by cases hc
+  | k :: ks, h, c, hc => by
+    simp only [SubtreeListValidOn] at h
+    rcases List.mem_cons.mp hc with hEq | hc'
+    · exact hEq ▸ h.1
+    · exact SubtreeListValidOn.of_mem h.2 c hc'
+
+/-- The public input `pub` embeds the tree `root`, marks its root row with `is_root = 1`, and the
+    automaton `A` and table sizes fit in `Fp61` (`hstep` / `vstep` stay inside `numH` / `numQ`). -/
 def TreeEmbeddedIn (A : HedgeTreeAutSpec) (logNodes logSteps : Nat)
     (pub : TableAssignment) (root : OrderedTree) : Prop :=
-  let N := 1 <<< logNodes
-  let S := 1 <<< logSteps
-  N < p61 ∧ S < p61 ∧
+  (1 <<< logNodes) < p61 ∧ (1 <<< logSteps) < p61 ∧
   (∀ hb < A.numH, ∀ q < A.numQ, A.hstep hb q < A.numH) ∧
   (∀ sym, ∀ hf < A.numH, A.vstep sym hf < A.numQ) ∧
   A.numH < p61 ∧ A.numQ < p61 ∧ (∀ s ∈ A.symbols, s < p61) ∧ A.padSym < p61 ∧
   0 < A.numH ∧
-  root.id < N ∧
   pub "node" "is_root" root.id = Fp61.ofNat 1 ∧
-  -- Node-local invariants on every subtree `v` of `root` (packed inductively below via `SubtreeWF`):
-  True
+  SubtreeValidOn logNodes logSteps pub root
 
-/-- Direct structural embedding predicate on `v : OrderedTree` with respect to `pub` AND global
-    bus isolation (each child ID `c` is pushed once by `"node"` and popped once by `"hstep"`,
-    and each parent `p`'s horizontal steps `0 .. kids.length - 1` match uniquely on `"hrun"`). -/
-def SubtreeValidOn (A : HedgeTreeAutSpec) (logNodes logSteps logHtab logVtab : Nat)
-    (pub wit : TableAssignment) : OrderedTree → Prop
-  | .mk pid sym kids =>
-    let N := 1 <<< logNodes
-    let S := 1 <<< logSteps
-    pid < N ∧ kids.length < S ∧
-    pub "node" "live" pid = Fp61.ofNat 1 ∧
-    pub "node" "label" pid = Fp61.ofNat sym ∧
-    pub "node" "nch" pid = Fp61.ofNat kids.length ∧
-    -- Unique `hrun` rows for `pid`:
-    ((List.range N).filter (fun i => pub "node" "live" i == Fp61.ofNat 1 && i == pid)) = [pid] ∧
-    (∀ j < kids.length, ∃ sIdx < S,
-      ((List.range S).filter (fun s =>
-        pub "hstep" "live" s == Fp61.ofNat 1 &&
-        pub "hstep" "parent" s == Fp61.ofNat pid &&
-        pub "hstep" "pos" s == Fp61.ofNat j)) = [sIdx] ∧
-      ((List.range S).filter (fun s =>
-        pub "hstep" "live" s == Fp61.ofNat 1 &&
-        pub "hstep" "parent" s == Fp61.ofNat pid &&
-        CommRingOps.add (pub "hstep" "pos" s) (Fp61.ofNat 1) == Fp61.ofNat (j + 1))) = [sIdx] ∧
-      pub "hstep" "child" sIdx = Fp61.ofNat (kids[j]?.map OrderedTree.id |>.getD 0) ∧
-      wit "hstep" "lab" sIdx = wit "node" "q" (kids[j]?.map OrderedTree.id |>.getD 0)) ∧
-    ((List.range S).filter (fun s =>
-      pub "hstep" "live" s == Fp61.ofNat 1 &&
-      pub "hstep" "parent" s == Fp61.ofNat pid &&
-      CommRingOps.add (pub "hstep" "pos" s) (Fp61.ofNat 1) == Fp61.ofNat 0)) = [] ∧
-    ((List.range S).filter (fun s =>
-      pub "hstep" "live" s == Fp61.ofNat 1 &&
-      pub "hstep" "parent" s == Fp61.ofNat pid &&
-      pub "hstep" "pos" s == Fp61.ofNat kids.length)) = [] ∧
-    SubtreeListValidOn A logNodes logSteps logHtab logVtab pub wit kids
-where
-  SubtreeListValidOn (A : HedgeTreeAutSpec) (logNodes logSteps logHtab logVtab : Nat)
-      (pub wit : TableAssignment) : List OrderedTree → Prop
-    | [] => True
-    | c :: cs =>
-      SubtreeValidOn A logNodes logSteps logHtab logVtab pub wit c ∧
-      SubtreeListValidOn A logNodes logSteps logHtab logVtab pub wit cs
-
-private theorem treeAut_ofNat_ne {a b : Nat} (ha : a < p61) (hb : b < p61) (hne : a ≠ b) :
+theorem treeAut_ofNat_ne {a b : Nat} (ha : a < p61) (hb : b < p61) (hne : a ≠ b) :
     Fp61.ofNat a ≠ Fp61.ofNat b :=
   fun h => hne (fp61_ofNat_inj_lt ha hb h)
 
-private theorem treeAut_list3_inj {α : Type} {a b c x y z : α} (h : [a, b, c] = [x, y, z]) :
+theorem treeAut_list3_inj {α : Type} {a b c x y z : α} (h : [a, b, c] = [x, y, z]) :
     a = x ∧ b = y ∧ c = z := by
   cases h
   exact ⟨rfl, rfl, rfl⟩
 
 /-- Row `j` of column `k` of a table padded out of `rows` reads row `j` of `rows` (or the pad). -/
-private theorem treeAut_padded_col (rows : List (List Nat)) (pad : List Nat) (n k j : Nat) (hj : j < n) :
+theorem treeAut_padded_col (rows : List (List Nat)) (pad : List Nat) (n k j : Nat) (hj : j < n) :
     (((List.range n).map fun i => rows[i]?.getD pad).map fun r => r[k]?.getD 0)[j]?.getD 0 =
       (rows[j]?.getD pad)[k]?.getD 0 := by
   simp only [List.getElem?_map, List.getElem?_range hj, Option.map_some, Option.getD_some]
 
 /-- `logupPullSat_sound_row` with the satisfaction hypothesis first, so the tables are inferred. -/
-private theorem treeAut_pull_row {d : CanonicalDescriptor} {pub : PublicAssign d} {w : WitnessAssign d}
+theorem treeAut_pull_row {d : CanonicalDescriptor} {pub : PublicAssign d} {w : WitnessAssign d}
     {p : EmitLogUpPull} (hSat : logupPullSat d pub w p = true) {src tgt : EmitTable}
     (hSrc : d.tables.find? (fun t => t.name == p.source) = some src)
     (hTgt : d.tables.find? (fun t => t.name == p.target) = some tgt)
@@ -2618,7 +2629,7 @@ private theorem treeAut_pull_row {d : CanonicalDescriptor} {pub : PublicAssign d
   logupPullSat_sound_row hSrc hTgt hSrcLt hSat r hr hActive
 
 /-- A tuple collected from one `LinMem` term comes from an active row of that term's table. -/
-private theorem treeAut_mem_termCollect {d : CanonicalDescriptor} {pub : PublicAssign d}
+theorem treeAut_mem_termCollect {d : CanonicalDescriptor} {pub : PublicAssign d}
     {w : WitnessAssign d} {term : EmitLinMemTerm} {l : List (List Fp61)}
     (h : linmemTermCollect d pub w term = some l) (tup : List Fp61) :
     tup ∈ l ↔ ∃ t, d.tables.find? (fun t => t.name == term.table) = some t ∧
@@ -2646,7 +2657,7 @@ private theorem treeAut_mem_termCollect {d : CanonicalDescriptor} {pub : PublicA
 
 /-- A tuple is among the collected `op` tuples of a `LinMem` bus exactly when some `op` term of
     the bus emits it on an active row. -/
-private theorem treeAut_mem_collect {d : CanonicalDescriptor} {pub : PublicAssign d}
+theorem treeAut_mem_collect {d : CanonicalDescriptor} {pub : PublicAssign d}
     {w : WitnessAssign d} (op : String) :
     ∀ (terms : List EmitLinMemTerm) (L : List (List Fp61)),
       collectLinMemOp d pub w op terms = some L →
@@ -2697,7 +2708,7 @@ private theorem treeAut_mem_collect {d : CanonicalDescriptor} {pub : PublicAssig
             · exact absurd ho hop
             · exact ⟨tm, hm', ho, hx⟩
 
-private theorem treeAut_mem_push_of_mem_pop {pushes pops : List (List Fp61)}
+theorem treeAut_mem_push_of_mem_pop {pushes pops : List (List Fp61)}
     (hCnt : ∀ tup : List Fp61, pushes.count tup = pops.count tup) {tup : List Fp61}
     (h : tup ∈ pops) : tup ∈ pushes :=
   List.count_pos_iff.mp (by rw [hCnt tup]; exact List.count_pos_iff.mpr h)
@@ -2851,12 +2862,264 @@ theorem compileHedgeTreeAutDescriptor_sound (A : HedgeTreeAutSpec)
   obtain ⟨sym, hf, _, _, hLab, hHf, hQ⟩ := hNodeSound rid hRid hLiveR
   exact ⟨sym, hf, hLab, hHf, hQ.symm.trans hQ1⟩
 
+/-! ### Global soundness: `Sat` on an embedded tree forces `evalHedgeTree A root = 1` -/
+
+theorem evalHedgeKids_append (A : HedgeTreeAutSpec) :
+    ∀ (xs : List OrderedTree) (hb : Nat) (c : OrderedTree),
+      evalHedgeKids A hb (xs ++ [c]) = A.hstep (evalHedgeKids A hb xs) (evalHedgeTree A c)
+  | [], hb, c => by simp only [List.nil_append, evalHedgeKids]
+  | x :: xs, hb, c => by
+    simp only [List.cons_append, evalHedgeKids]
+    exact evalHedgeKids_append A xs _ c
+
+theorem treeAut_take_succ {α : Type} :
+    ∀ (l : List α) (j : Nat) (c : α), l[j]? = some c → l.take (j + 1) = l.take j ++ [c]
+  | [], j, c, h => by cases h
+  | x :: xs, 0, c, h => by
+    have hx : x = c := Option.some.inj h
+    rw [hx]; rfl
+  | x :: xs, j + 1, c, h => by
+    have ih := treeAut_take_succ xs j c h
+    show x :: xs.take (j + 1) = x :: (xs.take j ++ [c])
+    rw [ih]
+
+theorem evalHedgeKids_take_succ (A : HedgeTreeAutSpec) (kids : List OrderedTree) (j : Nat)
+    (c : OrderedTree) (h : kids[j]? = some c) :
+    evalHedgeKids A 0 (kids.take (j + 1)) =
+      A.hstep (evalHedgeKids A 0 (kids.take j)) (evalHedgeTree A c) := by
+  rw [treeAut_take_succ kids j c h, evalHedgeKids_append]
+
+theorem evalHedgeKids_lt (A : HedgeTreeAutSpec)
+    (hH : ∀ hb < A.numH, ∀ q < A.numQ, A.hstep hb q < A.numH) :
+    ∀ (ks : List OrderedTree), (∀ c ∈ ks, evalHedgeTree A c < A.numQ) →
+      ∀ hb < A.numH, evalHedgeKids A hb ks < A.numH
+  | [], _, hb, hhb => by simpa only [evalHedgeKids] using hhb
+  | k :: ks, hQ, hb, hhb => by
+    simp only [evalHedgeKids]
+    exact evalHedgeKids_lt A hH ks (fun c hc => hQ c (List.mem_cons_of_mem _ hc)) _
+      (hH hb hhb _ (hQ k List.mem_cons_self))
+
+theorem evalHedgeTree_lt (A : HedgeTreeAutSpec)
+    (hH : ∀ hb < A.numH, ∀ q < A.numQ, A.hstep hb q < A.numH)
+    (hV : ∀ sym, ∀ hf < A.numH, A.vstep sym hf < A.numQ) (h0 : 0 < A.numH) :
+    ∀ t : OrderedTree, evalHedgeTree A t < A.numQ := by
+  refine OrderedTree.induct_mem ?_
+  intro id label kids ih
+  simp only [evalHedgeTree]
+  exact hV label _ (evalHedgeKids_lt A hH kids ih 0 h0)
+
+theorem treeAut_htabWF (A : HedgeTreeAutSpec) (hH : A.numH < p61) (hQ : A.numQ < p61) :
+    ∀ r ∈ A.htabRows, ∃ hb lab, r = [hb, lab, A.hstep hb lab] ∧ hb < p61 ∧ lab < p61 := by
+  intro r hr
+  rcases List.mem_flatMap.mp hr with ⟨hb, hhb, hr2⟩
+  rcases List.mem_map.mp hr2 with ⟨lab, hlab, rfl⟩
+  exact ⟨hb, lab, rfl, Nat.lt_trans (List.mem_range.mp hhb) hH,
+    Nat.lt_trans (List.mem_range.mp hlab) hQ⟩
+
+theorem treeAut_vtabWF (A : HedgeTreeAutSpec) (hH : A.numH < p61)
+    (hSyms : ∀ s ∈ A.symbols, s < p61) :
+    ∀ r ∈ A.vtabRows, ∃ sym hf, r = [sym, hf, A.vstep sym hf] ∧ sym < p61 ∧ hf < p61 := by
+  intro r hr
+  rcases List.mem_flatMap.mp hr with ⟨sym, hSymMem, hrSub⟩
+  have hSymLt : sym < p61 := hSyms sym hSymMem
+  have hrSub' : r ∈ (if (sym == 3 || sym == 4) = true then [[sym, 0, A.vstep sym 0]]
+      else (List.range A.numH).map fun hf => [sym, hf, A.vstep sym hf]) := hrSub
+  split at hrSub'
+  · obtain rfl := List.mem_singleton.mp hrSub'
+    exact ⟨sym, 0, rfl, hSymLt, by decide⟩
+  · rcases List.mem_map.mp hrSub' with ⟨hf, hhf, rfl⟩
+    exact ⟨sym, hf, rfl, hSymLt, Nat.lt_trans (List.mem_range.mp hhf) hH⟩
+
+theorem treeAut_pos_succ (j : Nat) :
+    CommRingOps.add (Fp61.ofNat j) (CommRingOps.add (Fp61.ofNat 1) CommRingOps.zero) =
+      Fp61.ofNat (j + 1) := by
+  rw [LawfulCommRing.add_zero, ← Fp61.ofNat_add_ring]
+
+/-- `hrun` bus: every popped triple (a live node's `[id, nch, hfin]` or a live step's
+    `[parent, pos, hb]`) is pushed by a live node as `[id, 0, 0]` or by a live step as
+    `[parent, pos + 1, ha]`. -/
+theorem treeAut_hrun_pop_source (A : HedgeTreeAutSpec)
+    (logNodes logSteps logHtab logVtab : Nat) (pub wit : TableAssignment)
+    (hSat : Sat (compileHedgeTreeAutDescriptor A logNodes logSteps logHtab logVtab) pub wit)
+    (a b c : Fp61)
+    (hPop :
+      (∃ i < 1 <<< logNodes, pub "node" "live" i = Fp61.ofNat 1 ∧
+        Fp61.ofNat i = a ∧ pub "node" "nch" i = b ∧ wit "node" "hfin" i = c) ∨
+      (∃ s < 1 <<< logSteps, pub "hstep" "live" s = Fp61.ofNat 1 ∧
+        pub "hstep" "parent" s = a ∧ pub "hstep" "pos" s = b ∧ wit "hstep" "hb" s = c)) :
+    (∃ i < 1 <<< logNodes, pub "node" "live" i = Fp61.ofNat 1 ∧
+      Fp61.ofNat i = a ∧ Fp61.ofNat 0 = b ∧ Fp61.ofNat 0 = c) ∨
+    (∃ s < 1 <<< logSteps, pub "hstep" "live" s = Fp61.ofNat 1 ∧
+      pub "hstep" "parent" s = a ∧
+      CommRingOps.add (pub "hstep" "pos" s)
+        (CommRingOps.add (Fp61.ofNat 1) CommRingOps.zero) = b ∧
+      wit "hstep" "ha" s = c) := by
+  obtain ⟨pushes, pops, hPH, hQH, hCnt, _⟩ :=
+    linmemBusSat_sound_counts (hSat.2.2.1 _ (List.Mem.tail _ (List.Mem.head _)))
+  have hIn : [a, b, c] ∈ pops := by
+    rw [treeAut_mem_collect "pop" _ _ hQH]
+    rcases hPop with ⟨i, hi, hL, hA, hB, hC⟩ | ⟨s, hs, hL, hA, hB, hC⟩
+    · refine ⟨_, List.Mem.tail _ (List.Mem.head _), rfl, _, rfl, i, hi, hL, ?_⟩
+      show [Fp61.ofNat i, pub "node" "nch" i, wit "node" "hfin" i] = _
+      rw [hA, hB, hC]
+    · refine ⟨_, List.Mem.tail _ (List.Mem.tail _ (List.Mem.tail _ (List.Mem.head _))), rfl,
+        _, rfl, s, hs, hL, ?_⟩
+      show [pub "hstep" "parent" s, pub "hstep" "pos" s, wit "hstep" "hb" s] = _
+      rw [hA, hB, hC]
+  have hPush := treeAut_mem_push_of_mem_pop hCnt hIn
+  rw [treeAut_mem_collect "push" _ _ hPH] at hPush
+  obtain ⟨term, hMem, hOp, t, hFind, r, hr, hLive, hTup⟩ := hPush
+  rcases hMem with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | ⟨_, ⟨⟩⟩⟩⟩⟩
+  · obtain rfl := Option.some.inj hFind
+    have hTup' : [Fp61.ofNat r, Fp61.ofNat 0, Fp61.ofNat 0] = [a, b, c] := hTup
+    obtain ⟨h1, h2, h3⟩ := treeAut_list3_inj hTup'
+    exact .inl ⟨r, hr, hLive, h1, h2, h3⟩
+  · exact absurd hOp (by decide)
+  · obtain rfl := Option.some.inj hFind
+    have hTup' : [pub "hstep" "parent" r,
+        CommRingOps.add (pub "hstep" "pos" r) (CommRingOps.add (Fp61.ofNat 1) CommRingOps.zero),
+        wit "hstep" "ha" r] = [a, b, c] := hTup
+    obtain ⟨h1, h2, h3⟩ := treeAut_list3_inj hTup'
+    exact .inr ⟨r, hr, hLive, h1, h2, h3⟩
+  · exact absurd hOp (by decide)
+
+/-- One node of the induction: if every child's committed `q` is its `evalHedgeTree` value, then
+    the `hrun` bus forces `hfin` to be the horizontal fold over the children and `vertical`
+    forces `q` to be the node's `evalHedgeTree` value. -/
+theorem treeAut_node_q (A : HedgeTreeAutSpec) (logNodes logSteps logHtab logVtab : Nat)
+    (pub wit : TableAssignment) (root : OrderedTree)
+    (hEmb : TreeEmbeddedIn A logNodes logSteps pub root)
+    (hSat : Sat (compileHedgeTreeAutDescriptor A logNodes logSteps logHtab logVtab) pub wit)
+    (pid sym : Nat) (kids : List OrderedTree)
+    (hV : SubtreeValidOn logNodes logSteps pub (.mk pid sym kids))
+    (ih : ∀ c ∈ kids, wit "node" "q" c.id = Fp61.ofNat (evalHedgeTree A c)) :
+    wit "node" "q" pid = Fp61.ofNat (evalHedgeTree A (.mk pid sym kids)) := by
+  obtain ⟨hNLt, hSLt, hHcl, hVcl, hHLt, hQLt, hSyms, hPad, h0, _, _⟩ := hEmb
+  simp only [SubtreeValidOn] at hV
+  obtain ⟨hPid, hSym, hLen, hLive, hLabel, hNch, _, hOnly, hKids⟩ := hV
+  have hKidV := SubtreeListValidOn.of_mem hKids
+  obtain ⟨hStepS, hNodeS, _⟩ := compileHedgeTreeAutDescriptor_sound A logNodes logSteps logHtab
+    logVtab hNLt hSLt (treeAut_htabWF A hHLt hQLt) (treeAut_vtabWF A hHLt hSyms) ⟨hPad, h0⟩
+    pub wit hSat
+  have hTreeLt : ∀ t : OrderedTree, evalHedgeTree A t < A.numQ := evalHedgeTree_lt A hHcl hVcl h0
+  have hPreLt : ∀ j, evalHedgeKids A 0 (kids.take j) < A.numH := fun j =>
+    evalHedgeKids_lt A hHcl _ (fun c _ => hTreeLt c) 0 h0
+  -- Every live step under `pid` at position `j` carries the fold before and after child `j`.
+  have hFold : ∀ j, ∀ s < 1 <<< logSteps, pub "hstep" "live" s = Fp61.ofNat 1 →
+      pub "hstep" "parent" s = Fp61.ofNat pid → pub "hstep" "pos" s = Fp61.ofNat j →
+      j < kids.length →
+      wit "hstep" "hb" s = Fp61.ofNat (evalHedgeKids A 0 (kids.take j)) ∧
+      wit "hstep" "ha" s = Fp61.ofNat (evalHedgeKids A 0 (kids.take (j + 1))) := by
+    intro j
+    induction j using Nat.strongRecOn with
+    | _ j ihj =>
+      intro s hs hL hP hPos hj
+      have hHb : wit "hstep" "hb" s = Fp61.ofNat (evalHedgeKids A 0 (kids.take j)) := by
+        rcases treeAut_hrun_pop_source A logNodes logSteps logHtab logVtab pub wit hSat
+            (Fp61.ofNat pid) (Fp61.ofNat j) (wit "hstep" "hb" s)
+            (.inr ⟨s, hs, hL, hP, hPos, rfl⟩) with
+          ⟨_, _, _, _, hB, hC⟩ | ⟨s', hs', hL', hP', hB, hC⟩
+        · have hj0 : 0 = j := fp61_ofNat_inj_lt (by decide) (Nat.lt_trans hj hLen) hB
+          subst hj0
+          exact hC.symm
+        · obtain ⟨j', c', hGet', hPos', _⟩ := hOnly s' hs' hL' hP'
+          have hj'Len : j' < kids.length := (List.getElem?_eq_some_iff.mp hGet').1
+          rw [hPos', treeAut_pos_succ] at hB
+          have hjEq : j' + 1 = j :=
+            fp61_ofNat_inj_lt (Nat.lt_of_le_of_lt hj'Len hLen) (Nat.lt_trans hj hLen) hB
+          subst hjEq
+          exact hC.symm.trans (ihj j' (Nat.lt_succ_self j') s' hs' hL' hP' hPos' hj'Len).2
+      refine ⟨hHb, ?_⟩
+      obtain ⟨j2, c, hGet, hPos2, hChild⟩ := hOnly s hs hL hP
+      have hj2Len : j2 < kids.length := (List.getElem?_eq_some_iff.mp hGet).1
+      have hj2 : j2 = j :=
+        fp61_ofNat_inj_lt (Nat.lt_trans hj2Len hLen) (Nat.lt_trans hj hLen) (hPos2.symm.trans hPos)
+      subst hj2
+      have hcMem : c ∈ kids := List.mem_of_getElem? hGet
+      have hcV := hKidV c hcMem
+      have hcId : c.id < 1 <<< logNodes := by
+        cases c with
+        | mk cid csym ckids =>
+          simp only [SubtreeValidOn] at hcV
+          exact hcV.1
+      have hLab : wit "hstep" "lab" s = Fp61.ofNat (evalHedgeTree A c) :=
+        (treeAut_child_label_eq A logNodes logSteps logHtab logVtab hNLt pub wit hSat
+          c.id s hcId hs hL hChild).trans (ih c hcMem)
+      obtain ⟨hbv, labv, hbvLt, labvLt, hHbEq, hLabEq, hHaEq⟩ := hStepS s hs hL
+      have hbvEq : hbv = evalHedgeKids A 0 (kids.take j2) :=
+        fp61_ofNat_inj_lt hbvLt (Nat.lt_trans (hPreLt j2) hHLt) (hHbEq.symm.trans hHb)
+      have labvEq : labv = evalHedgeTree A c :=
+        fp61_ofNat_inj_lt labvLt (Nat.lt_trans (hTreeLt c) hQLt) (hLabEq.symm.trans hLab)
+      rw [hHaEq, hbvEq, labvEq, evalHedgeKids_take_succ A kids j2 c hGet]
+  -- `hfin(pid)` is the fold over all children.
+  have hHfin : wit "node" "hfin" pid = Fp61.ofNat (evalHedgeKids A 0 kids) := by
+    rcases treeAut_hrun_pop_source A logNodes logSteps logHtab logVtab pub wit hSat
+        (Fp61.ofNat pid) (Fp61.ofNat kids.length) (wit "node" "hfin" pid)
+        (.inl ⟨pid, hPid, hLive, rfl, hNch, rfl⟩) with
+      ⟨_, _, _, _, hB, hC⟩ | ⟨s', hs', hL', hP', hB, hC⟩
+    · have hLen0 : 0 = kids.length := fp61_ofNat_inj_lt (by decide) hLen hB
+      have hNil : kids = [] := List.eq_nil_of_length_eq_zero hLen0.symm
+      rw [hNil]
+      exact hC.symm
+    · obtain ⟨j', c', hGet', hPos', _⟩ := hOnly s' hs' hL' hP'
+      have hj'Len : j' < kids.length := (List.getElem?_eq_some_iff.mp hGet').1
+      rw [hPos', treeAut_pos_succ] at hB
+      have hjEq : j' + 1 = kids.length :=
+        fp61_ofNat_inj_lt (Nat.lt_of_le_of_lt hj'Len hLen) hLen hB
+      have hHa := (hFold j' s' hs' hL' hP' hPos' hj'Len).2
+      rw [hjEq, List.take_length] at hHa
+      exact hC.symm.trans hHa
+  obtain ⟨symv, hfv, hSymvLt, hHfvLt, hLabEq, hHfEq, hQEq⟩ := hNodeS pid hPid hLive
+  have hSymEq : symv = sym := fp61_ofNat_inj_lt hSymvLt hSym (hLabEq.symm.trans hLabel)
+  have hHfvEq : hfv = evalHedgeKids A 0 kids :=
+    fp61_ofNat_inj_lt hHfvLt
+      (Nat.lt_trans (evalHedgeKids_lt A hHcl kids (fun c _ => hTreeLt c) 0 h0) hHLt)
+      (hHfEq.symm.trans hHfin)
+  rw [hQEq, hSymEq, hHfvEq]
+  simp only [evalHedgeTree]
+
+/-- Every node `v` of an embedded tree carries `q(v.id) = evalHedgeTree A v`. -/
+theorem treeAut_subtree_q (A : HedgeTreeAutSpec) (logNodes logSteps logHtab logVtab : Nat)
+    (pub wit : TableAssignment) (root : OrderedTree)
+    (hEmb : TreeEmbeddedIn A logNodes logSteps pub root)
+    (hSat : Sat (compileHedgeTreeAutDescriptor A logNodes logSteps logHtab logVtab) pub wit) :
+    ∀ v : OrderedTree, SubtreeValidOn logNodes logSteps pub v →
+      wit "node" "q" v.id = Fp61.ofNat (evalHedgeTree A v) := by
+  refine OrderedTree.induct_mem ?_
+  intro pid sym kids ih hV
+  have hKids : SubtreeListValidOn logNodes logSteps pub kids := by
+    simp only [SubtreeValidOn] at hV
+    exact hV.2.2.2.2.2.2.2.2
+  exact treeAut_node_q A logNodes logSteps logHtab logVtab pub wit root hEmb hSat pid sym kids hV
+    (fun c hc => ih c hc (SubtreeListValidOn.of_mem hKids c hc))
+
+/-- **Global hedge `TreeAut` soundness (`compileHedgeTreeAutDescriptor_tree_sound`)**:
+    if the public input embeds `root` and some witness satisfies the descriptor, then the
+    automaton accepts the tree: `evalHedgeTree A root = 1`. -/
+theorem compileHedgeTreeAutDescriptor_tree_sound (A : HedgeTreeAutSpec)
+    (logNodes logSteps logHtab logVtab : Nat) (pub wit : TableAssignment) (root : OrderedTree)
+    (hEmb : TreeEmbeddedIn A logNodes logSteps pub root)
+    (hSat : Sat (compileHedgeTreeAutDescriptor A logNodes logSteps logHtab logVtab) pub wit) :
+    evalHedgeTree A root = 1 := by
+  have hQ := treeAut_subtree_q A logNodes logSteps logHtab logVtab pub wit root hEmb hSat root
+    hEmb.2.2.2.2.2.2.2.2.2.2
+  obtain ⟨_, _, hHcl, hVcl, _, hQLt, _, _, h0, hIsRoot, hRootV⟩ := hEmb
+  have hRid : root.id < 1 <<< logNodes := by
+    cases root with
+    | mk rid rsym rkids =>
+      simp only [SubtreeValidOn] at hRootV
+      exact hRootV.1
+  have hQ1 := treeAut_root_q_eq_one A logNodes logSteps logHtab logVtab pub wit hSat root.id hRid
+    hIsRoot
+  exact fp61_ofNat_inj_lt (Nat.lt_trans (evalHedgeTree_lt A hHcl hVcl h0 root) hQLt) (by decide)
+    (hQ.symm.trans hQ1)
+
 /-- Mutant `treeaut_bool` descriptor omitting `"child_label"` (tampered child-state forgery). -/
 def mutantNoChildLabelTreeAutDescriptor : CanonicalDescriptor :=
   let base := compileHedgeTreeAutDescriptor boolHedgeTreeAutSpec 1 1 3 4
   { base with linmemBuses := base.linmemBuses.filter (fun b => b.name != "child_label") }
 
-private theorem treeAut_bool_htabWF :
+theorem treeAut_bool_htabWF :
     ∀ r ∈ boolHedgeTreeAutSpec.htabRows,
       ∃ hb lab, r = [hb, lab, boolHedgeTreeAutSpec.hstep hb lab] ∧ hb < p61 ∧ lab < p61 := by
   intro r hr
@@ -2867,7 +3130,7 @@ private theorem treeAut_bool_htabWF :
   exact ⟨hb, lab, rfl, Nat.lt_trans (List.mem_range.mp hhb) (by decide),
     Nat.lt_trans (List.mem_range.mp hlab) (by decide)⟩
 
-private theorem treeAut_bool_vtabWF :
+theorem treeAut_bool_vtabWF :
     ∀ r ∈ boolHedgeTreeAutSpec.vtabRows,
       ∃ sym hf, r = [sym, hf, boolHedgeTreeAutSpec.vstep sym hf] ∧ sym < p61 ∧ hf < p61 := by
   intro r hr
@@ -2888,109 +3151,109 @@ private theorem treeAut_bool_vtabWF :
   · rcases List.mem_map.mp hrSub' with ⟨hf, hhf, rfl⟩
     exact ⟨sym, hf, rfl, hSymLt, Nat.lt_trans (List.mem_range.mp hhf) (by decide)⟩
 
-/-- `#tooth` (`tooth_treeaut_unbound_child_label_forges`):
-    2-node tree `AND(FALSE)`: root `0` (`label = 1` AND, `nch = 1`), child `1` (`label = 4` FALSE):
-    1. Dropping `"child_label"` allows `hstep` to consume `lab = 1` (TRUE) while child `1` produced `q = 0`.
-    2. Under the real `compileHedgeTreeAutDescriptor boolHedgeTreeAutSpec 1 1 3 4`, no witness satisfies `Sat`. -/
+/-- Public input laying out the two-node tree `AND(leaf)`: root row `0` (`label = 1`, one child)
+    and child row `1` (`label = leafSym`, no children), joined by `hstep` row `0`. -/
+def treeAutAndLeafPub (leafSym : Nat) : TableAssignment := fun tbl col r =>
+  if tbl == "node" then
+    if col == "live" then Fp61.ofNat 1
+    else if r == 0 && col == "label" then Fp61.ofNat 1
+    else if r == 0 && col == "nch" then Fp61.ofNat 1
+    else if r == 0 && col == "is_root" then Fp61.ofNat 1
+    else if r == 1 && col == "label" then Fp61.ofNat leafSym
+    else if r == 1 && col == "is_child" then Fp61.ofNat 1
+    else Fp61.ofNat 0
+  else if tbl == "hstep" && r == 0 then
+    if col == "live" || col == "child" then Fp61.ofNat 1
+    else Fp61.ofNat 0
+  else Fp61.ofNat 0
+
+theorem treeAutAndLeaf_embedded (leafSym : Nat) (hLeaf : leafSym < p61) :
+    TreeEmbeddedIn boolHedgeTreeAutSpec 1 1 (treeAutAndLeafPub leafSym)
+      (.mk 0 1 [.mk 1 leafSym []]) := by
+  have hNoStep1 : ¬ treeAutAndLeafPub leafSym "hstep" "live" 1 = Fp61.ofNat 1 := fun h =>
+    absurd (show (Fp61.ofNat 0 : Fp61) = Fp61.ofNat 1 from h) (by decide)
+  refine ⟨by decide, by decide, by decide, ?_, by decide, by decide, by decide, by decide,
+    by decide, rfl, ?_⟩
+  · intro sym hf _
+    simp only [boolHedgeTreeAutSpec]
+    split <;> decide
+  · simp only [SubtreeValidOn, SubtreeListValidOn, and_true]
+    refine ⟨by decide, by decide, (by decide : 1 < p61), rfl, rfl, rfl, ?_, ?_,
+      ⟨by decide, hLeaf, (by decide : 0 < p61), rfl, rfl, rfl, ?_, ?_⟩⟩
+    · intro j hj
+      have hj0 : j = 0 := by
+        simp only [List.length_cons, List.length_nil] at hj
+        omega
+      subst hj0
+      exact ⟨0, by decide, .mk 1 leafSym [], rfl, rfl, rfl, rfl, rfl⟩
+    · intro s hs hL _
+      have hs2 : s < 2 := hs
+      have hs01 : s = 0 ∨ s = 1 := by omega
+      rcases hs01 with rfl | rfl
+      · exact ⟨0, .mk 1 leafSym [], rfl, rfl, rfl⟩
+      · exact absurd hL hNoStep1
+    · intro j hj
+      exact absurd hj (Nat.not_lt_zero j)
+    · intro s hs hL hP
+      have hs2 : s < 2 := hs
+      have hs01 : s = 0 ∨ s = 1 := by omega
+      rcases hs01 with rfl | rfl
+      · exact absurd (show (Fp61.ofNat 0 : Fp61) = Fp61.ofNat 1 from hP) (by decide)
+      · exact absurd hL hNoStep1
+
+/-- Witness for `AND(TRUE)` (`leafSym = 3`): `q(1) = 1`, `lab(0) = 1`, `ha(0) = hfin(0) = 1`, `q(0) = 1`. -/
+def treeAutAndTrueWit : TableAssignment := fun tbl col r =>
+  if tbl == "node" then
+    if r == 0 && (col == "q" || col == "hfin") then Fp61.ofNat 1
+    else if r == 1 && col == "q" then Fp61.ofNat 1
+    else Fp61.ofNat 0
+  else if tbl == "hstep" && r == 0 then
+    if col == "lab" || col == "ha" then Fp61.ofNat 1 else Fp61.ofNat 0
+  else if tbl == "htab" && col == "m" && r == 1 then Fp61.ofNat 1
+  else if tbl == "vtab" && col == "m" && (r == 1 || r == 8) then Fp61.ofNat 1
+  else Fp61.ofNat 0
+
+/-- Forged witness for `AND(FALSE)` (`leafSym = 4`): the child row keeps its true state `q(1) = 0`,
+    but `hstep` row `0` consumes `lab = 1`. -/
+def treeAutAndFalseForgedWit : TableAssignment := fun tbl col r =>
+  if tbl == "node" then
+    if r == 0 && (col == "q" || col == "hfin") then Fp61.ofNat 1
+    else Fp61.ofNat 0
+  else if tbl == "hstep" && r == 0 then
+    if col == "lab" || col == "ha" then Fp61.ofNat 1 else Fp61.ofNat 0
+  else if tbl == "htab" && col == "m" && r == 1 then Fp61.ofNat 1
+  else if tbl == "vtab" && col == "m" && (r == 1 || r == 9) then Fp61.ofNat 1
+  else Fp61.ofNat 0
+
+/-- The hypotheses of `compileHedgeTreeAutDescriptor_tree_sound` are jointly satisfiable:
+    `AND(TRUE)` is embedded, evaluates to `1`, and has a satisfying witness. -/
+#tooth tooth_treeaut_embedded_true_tree_accepts :
+    let tree : OrderedTree := .mk 0 1 [.mk 1 3 []]
+    TreeEmbeddedIn boolHedgeTreeAutSpec 1 1 (treeAutAndLeafPub 3) tree ∧
+    evalHedgeTree boolHedgeTreeAutSpec tree = 1 ∧
+    descriptorSat (compileHedgeTreeAutDescriptor boolHedgeTreeAutSpec 1 1 3 4)
+      (treeAutAndLeafPub 3) treeAutAndTrueWit = true := by
+  exact ⟨treeAutAndLeaf_embedded 3 (by decide), by decide, by decide⟩
+
+/-- `#tooth` (`tooth_treeaut_unbound_child_label_forges`): the embedded tree `AND(FALSE)` evaluates
+    to `0`.
+    1. Dropping `"child_label"` lets `treeAutAndFalseForgedWit` through (`hstep` reads `lab = 1`
+       while the child produced `q = 0`).
+    2. Under the real descriptor no witness satisfies `Sat`, by
+       `compileHedgeTreeAutDescriptor_tree_sound`. -/
 #tooth tooth_treeaut_unbound_child_label_forges :
-    let pub : TableAssignment := fun tbl col r =>
-      if tbl == "node" then
-        if col == "live" then Fp61.ofNat 1
-        else if r == 0 && col == "label" then Fp61.ofNat 1
-        else if r == 0 && col == "nch" then Fp61.ofNat 1
-        else if r == 0 && col == "is_root" then Fp61.ofNat 1
-        else if r == 1 && col == "label" then Fp61.ofNat 4
-        else if r == 1 && col == "is_child" then Fp61.ofNat 1
-        else Fp61.ofNat 0
-      else if tbl == "hstep" && r == 0 then
-        if col == "live" || col == "child" then Fp61.ofNat 1
-        else Fp61.ofNat 0
-      else Fp61.ofNat 0
-    let forgedWit : TableAssignment := fun tbl col r =>
-      if tbl == "node" then
-        if r == 0 && (col == "q" || col == "hfin") then Fp61.ofNat 1
-        else Fp61.ofNat 0
-      else if tbl == "hstep" && r == 0 then
-        if col == "lab" || col == "ha" then Fp61.ofNat 1 else Fp61.ofNat 0
-      else if tbl == "htab" && col == "m" && r == 1 then Fp61.ofNat 1
-      else if tbl == "vtab" && col == "m" && (r == 1 || r == 9) then Fp61.ofNat 1
-      else Fp61.ofNat 0
-    descriptorSat mutantNoChildLabelTreeAutDescriptor pub forgedWit = true ∧
+    let tree : OrderedTree := .mk 0 1 [.mk 1 4 []]
+    TreeEmbeddedIn boolHedgeTreeAutSpec 1 1 (treeAutAndLeafPub 4) tree ∧
+    evalHedgeTree boolHedgeTreeAutSpec tree = 0 ∧
+    descriptorSat mutantNoChildLabelTreeAutDescriptor (treeAutAndLeafPub 4)
+      treeAutAndFalseForgedWit = true ∧
     (∀ anyWit : TableAssignment,
-      descriptorSat (compileHedgeTreeAutDescriptor boolHedgeTreeAutSpec 1 1 3 4) pub anyWit = false) := by
-  refine ⟨by decide, fun anyWit => ?_⟩
-  refine Bool.eq_false_iff.mpr (fun hS => ?_)
-  have hSat := (checkSatBool_iff_sat _ _ _).mp hS
-  obtain ⟨hStepS, hNodeS, _⟩ := compileHedgeTreeAutDescriptor_sound boolHedgeTreeAutSpec
-    1 1 3 4 (by decide) (by decide) treeAut_bool_htabWF treeAut_bool_vtabWF
-    ⟨by decide, by decide⟩ _ anyWit hSat
-  -- Child `1` has `label = 4` (FALSE), so `q(1) = vstep 4 _ = 0`:
-  obtain ⟨sym1, hf1, hSym1Lt, _, hLab1, _, hQ1⟩ := hNodeS 1 (by decide) rfl
-  have hSym1Eq4 : sym1 = 4 := fp61_ofNat_inj_lt hSym1Lt (by decide) hLab1.symm
-  subst hSym1Eq4
-  have hQ1' : anyWit "node" "q" 1 = Fp61.ofNat 0 := hQ1
-  -- `child_label` forces `lab(0) = q(1) = 0`:
-  have hLab0 : anyWit "hstep" "lab" 0 = Fp61.ofNat 0 :=
-    (treeAut_child_label_eq boolHedgeTreeAutSpec 1 1 3 4 (by decide) _ anyWit hSat
-      1 0 (by decide) (by decide) rfl rfl).trans hQ1'
-  -- `hrun` bus:
-  obtain ⟨pushesH, popsH, hPH, hQH, hCntH, _⟩ :=
-    linmemBusSat_sound_counts (hSat.2.2.1 _ (List.Mem.tail _ (List.Mem.head _)))
-  -- Pop `[0, 0, hb(0)]` at `hstep` row 0 must match the push `[0, 0, 0]` of `node` row 0:
-  have hPopHb : [Fp61.ofNat 0, Fp61.ofNat 0, anyWit "hstep" "hb" 0] ∈ popsH := by
-    rw [treeAut_mem_collect "pop" _ _ hQH]
-    exact ⟨_, List.Mem.tail _ (List.Mem.tail _ (List.Mem.tail _ (List.Mem.head _))), rfl, _, rfl,
-      0, by decide, rfl, rfl⟩
-  have hPushHb := treeAut_mem_push_of_mem_pop hCntH hPopHb
-  rw [treeAut_mem_collect "push" _ _ hPH] at hPushHb
-  have hHb0 : anyWit "hstep" "hb" 0 = Fp61.ofNat 0 := by
-    obtain ⟨term, hMem, hOp, t, hFind, r, hr, hLive, hTup⟩ := hPushHb
-    rcases hMem with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | ⟨_, ⟨⟩⟩⟩⟩⟩
-    · obtain rfl := Option.some.inj hFind
-      exact (treeAut_list3_inj hTup).2.2.symm
-    · exact absurd hOp (by decide)
-    · obtain rfl := Option.some.inj hFind
-      have hr2 : r < 2 := hr
-      have hr01 : r = 0 ∨ r = 1 := by omega
-      rcases hr01 with rfl | rfl
-      · exact absurd (show CommRingOps.add (Fp61.ofNat 0)
-            (CommRingOps.add (Fp61.ofNat 1) CommRingOps.zero) = Fp61.ofNat 0
-          from (treeAut_list3_inj hTup).2.1) (by decide)
-      · exact absurd (show (Fp61.ofNat 0 : Fp61) = Fp61.ofNat 1 from hLive) (by decide)
-    · exact absurd hOp (by decide)
-  -- `hstep_delta` at `s = 0` (`hb = 0`, `lab = 0`) gives `ha(0) = hstep 0 0 = 2`:
-  obtain ⟨hbv, labv, hbvLt, labvLt, hHbEq, hLabEq, hHaEq⟩ := hStepS 0 (by decide) rfl
-  have hbv0 : hbv = 0 := fp61_ofNat_inj_lt hbvLt (by decide) (hHbEq.symm.trans hHb0)
-  have labv0 : labv = 0 := fp61_ofNat_inj_lt labvLt (by decide) (hLabEq.symm.trans hLab0)
-  subst hbv0 labv0
-  have hHa2 : anyWit "hstep" "ha" 0 = Fp61.ofNat 2 := hHaEq
-  -- Pop `[0, 1, hfin(0)]` at `node` row 0 must match the push `[0, 1, ha(0)]` of `hstep` row 0:
-  have hPopHfin : [Fp61.ofNat 0, Fp61.ofNat 1, anyWit "node" "hfin" 0] ∈ popsH := by
-    rw [treeAut_mem_collect "pop" _ _ hQH]
-    exact ⟨_, List.Mem.tail _ (List.Mem.head _), rfl, _, rfl, 0, by decide, rfl, rfl⟩
-  have hPushHfin := treeAut_mem_push_of_mem_pop hCntH hPopHfin
-  rw [treeAut_mem_collect "push" _ _ hPH] at hPushHfin
-  have hHfin2 : anyWit "node" "hfin" 0 = Fp61.ofNat 2 := by
-    obtain ⟨term, hMem, hOp, t, hFind, r, hr, hLive, hTup⟩ := hPushHfin
-    rcases hMem with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | ⟨_, ⟨⟩⟩⟩⟩⟩
-    · exact absurd (show (Fp61.ofNat 0 : Fp61) = Fp61.ofNat 1
-        from (treeAut_list3_inj hTup).2.1) (by decide)
-    · exact absurd hOp (by decide)
-    · obtain rfl := Option.some.inj hFind
-      have hr2 : r < 2 := hr
-      have hr01 : r = 0 ∨ r = 1 := by omega
-      rcases hr01 with rfl | rfl
-      · exact ((treeAut_list3_inj hTup).2.2.symm.trans hHa2)
-      · exact absurd (show (Fp61.ofNat 0 : Fp61) = Fp61.ofNat 1 from hLive) (by decide)
-    · exact absurd hOp (by decide)
-  -- Root `0` (`label = 1` AND, `hfin = 2`) evaluates to `vstep 1 2 = 0`, but `root_accepts` needs `1`:
-  obtain ⟨sym0, hf0, hSym0Lt, hHf0Lt, hLab0', hHf0, hQ0⟩ := hNodeS 0 (by decide) rfl
-  have hSym0Eq1 : sym0 = 1 := fp61_ofNat_inj_lt hSym0Lt (by decide) hLab0'.symm
-  have hHf0Eq2 : hf0 = 2 := fp61_ofNat_inj_lt hHf0Lt (by decide) (hHf0.symm.trans hHfin2)
-  subst hSym0Eq1 hHf0Eq2
-  have hQ0' : anyWit "node" "q" 0 = Fp61.ofNat 0 := hQ0
-  have hQ0One := treeAut_root_q_eq_one boolHedgeTreeAutSpec 1 1 3 4 _ anyWit hSat 0 (by decide) rfl
-  exact absurd (hQ0'.symm.trans hQ0One) (by decide)
+      ¬ Sat (compileHedgeTreeAutDescriptor boolHedgeTreeAutSpec 1 1 3 4)
+        (treeAutAndLeafPub 4) anyWit) := by
+  refine ⟨treeAutAndLeaf_embedded 4 (by decide), by decide, by decide, fun anyWit hSat => ?_⟩
+  have hAcc := compileHedgeTreeAutDescriptor_tree_sound boolHedgeTreeAutSpec 1 1 3 4
+    (treeAutAndLeafPub 4) anyWit (.mk 0 1 [.mk 1 4 []]) (treeAutAndLeaf_embedded 4 (by decide)) hSat
+  exact absurd hAcc (by decide)
 
 /-! ## 8. `compileKeccakCallsDescriptor_sound` (`keccak_calls`) + Mutation Refutation -/
 
@@ -3069,22 +3332,40 @@ theorem compileCborTreeAutDescriptor_sat_sound (A : CborTreeAut) (hBnd : A.Bound
 def mutantUnboundWiresCborTreeDescriptor : CanonicalDescriptor :=
   { (compileCborTreeAutDescriptor sampleCborPacketAut 3 4) with linmemBuses := [] }
 
+/-- Rejected packet `["ok", "ok"]`: both leaves are valid `text` leaves (state `1`), but the array
+    hedge needs a `uint` first (`hstepArr 0 1 = none`). Linearized rows:
+    `0` array start, `1` leaf, `2` step `(h ← row 0, q ← row 1)`, `3` leaf,
+    `4` step `(h ← row 2, q ← row 3)`, `5` array end `(h ← row 4)`. -/
+def forgedCborPacket : Dcbor.Cbor := .array [.text [111, 107], .text [111, 107]]
+
+/-- Forged witness: every row is a valid `aut_delta` transition, but step row `2` claims its
+    element state is `arg2 = 0` (a `uint`) although row `1` produced `out_val = 1`. -/
+def forgedCborWireWit : TableAssignment := fun tbl col r =>
+  if tbl == "cbor_step" then
+    if col == "arg1" then Fp61.ofNat (if r == 1 || r == 3 || r == 4 then 1 else if r == 5 then 2 else 0)
+    else if col == "arg2" then Fp61.ofNat (if r == 4 then 1 else 0)
+    else if col == "out_val" then
+      Fp61.ofNat (if r == 1 || r == 2 || r == 3 then 1 else if r == 4 || r == 5 then 2 else 0)
+    else if col == "out_acc" then Fp61.ofNat (if r == 5 then 1 else 0)
+    else Fp61.ofNat 0
+  else if tbl == "aut_delta" && col == "m" then
+    Fp61.ofNat (if r == 1 then 2 else if r == 2 || r == 3 || r == 4 || r == 5 then 1 else 0)
+  else Fp61.ofNat 0
+
+/-- `#tooth` (`tooth_cbor_treeaut_unbound_wires_forges`): the automaton rejects `forgedCborPacket`;
+    without `"tree_wires"` the forged witness is accepted for that packet's public input; with the
+    real descriptor no witness is. -/
 #tooth tooth_cbor_treeaut_unbound_wires_forges :
-    let forgedPkt : Dcbor.Cbor := .array [.uint 99, .text [111, 107]]
-    let pub := cborTreePub sampleCborPacketAut 3 forgedPkt
-    acceptsCbor sampleCborPacketAut forgedPkt = false ∧
+    let pub := cborTreePub sampleCborPacketAut 3 forgedCborPacket
+    acceptsCbor sampleCborPacketAut forgedCborPacket = false ∧
+    descriptorSat mutantUnboundWiresCborTreeDescriptor pub forgedCborWireWit = true ∧
+    descriptorSat (compileCborTreeAutDescriptor sampleCborPacketAut 3 4) pub forgedCborWireWit = false ∧
     (∀ anyWit : TableAssignment,
-      descriptorSat (compileCborTreeAutDescriptor sampleCborPacketAut 3 4) pub anyWit = false) := by
-  refine ⟨by decide, fun anyWit => ?_⟩
-  let forgedPkt : Dcbor.Cbor := .array [.uint 99, .text [111, 107]]
-  cases hS : descriptorSat (compileCborTreeAutDescriptor sampleCborPacketAut 3 4)
-      (cborTreePub sampleCborPacketAut 3 forgedPkt) anyWit
-  · rfl
-  · exfalso
-    have hAcc := compileCborTreeAutDescriptor_sat_sound sampleCborPacketAut sampleCborPacketAut_bounded
-      3 4 (by decide) forgedPkt (by decide) anyWit ((checkSatBool_iff_sat _ _ _).mp hS)
-    have hRej : acceptsCbor sampleCborPacketAut forgedPkt = false := by decide
-    rw [hRej] at hAcc; cases hAcc
+      ¬ Sat (compileCborTreeAutDescriptor sampleCborPacketAut 3 4) pub anyWit) := by
+  refine ⟨by decide, by decide, by decide, fun anyWit hSat => ?_⟩
+  have hAcc := compileCborTreeAutDescriptor_sat_sound sampleCborPacketAut sampleCborPacketAut_bounded
+    3 4 (by decide) forgedCborPacket (by decide) anyWit hSat
+  exact absurd hAcc (by decide)
 
 /-- **Parametric `Policy` Datalog Soundness Bridge (`compilePolicyDescriptor_sat_sound`)**:
     Whenever `Sat (compilePolicyDescriptor ps logRows) (datalogBasePub ps (edbToBaseFacts edb ps)) w`

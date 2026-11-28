@@ -12,9 +12,7 @@ use crate::params::{
     AkitaParams, COMMIT_WIRE_BYTES, ColumnKind, DECOMP_BITS, DECOMP_INF, DECOMP_LIMBS, GENERAL_LIMBS,
     LIMB_BITS, SIS_RANK,
 };
-use crate::ring64::{
-    RING_DIM, RING_WIRE_BYTES, Ring64Coeff, Ring64Ntt, decompose_balanced, dot_ring_ntt,
-};
+use crate::ring64::{RING_DIM, RING_WIRE_BYTES, Ring64Coeff, Ring64Ntt, decompose_balanced_into, dot_ring_ntt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AkitaCommitment(pub [Ring64Ntt; SIS_RANK]);
@@ -72,8 +70,9 @@ fn decompose_commit_slice(commits: &[[Ring64Ntt; SIS_RANK]]) -> Vec<Ring64Coeff>
     let mut out = Vec::with_capacity(commits.len() * SIS_RANK * DECOMP_LIMBS);
     for c in commits {
         for r in 0..SIS_RANK {
-            let coeff = c[r].to_coeff();
-            out.extend(decompose_balanced(&coeff, DECOMP_BITS, DECOMP_LIMBS));
+            let start = out.len();
+            out.resize(start + DECOMP_LIMBS, Ring64Coeff::ZERO);
+            decompose_balanced_into(&c[r].to_coeff(), DECOMP_BITS, &mut out[start..]);
         }
     }
     out
@@ -156,8 +155,8 @@ pub fn commit_bits_packed(
                     w &= w - 1;
                     cf[k] = Fp::ONE;
                     let col_add = &params.a2_bit_add[i2][k];
-                    for r in 0..SIS_RANK {
-                        acc[r] = acc[r].add(&col_add[r]);
+                    for (a, c) in acc.iter_mut().zip(col_add) {
+                        a.add_assign(c);
                     }
                     adds += 1;
                 }
@@ -191,6 +190,7 @@ pub fn commit_sparse_ones(
     let n = shape.num_scalars();
     let num_slices = shape.d0 * shape.d1;
     let d2 = shape.d2;
+    debug_assert_eq!(d2, 1 << shape.l2);
 
     let mut evals = vec![Fp::ZERO; n];
     let mut leaf_limbs: Vec<Vec<Ring64Coeff>> =
@@ -206,12 +206,11 @@ pub fn commit_sparse_ones(
         evals[idx] = Fp::ONE;
         let ring_idx = idx >> 6;
         let k = idx & 63;
-        let s = ring_idx / d2;
-        let i2 = ring_idx % d2;
+        let s = ring_idx >> shape.l2;
+        let i2 = ring_idx & (d2 - 1);
         leaf_limbs[s][i2].0[k] = Fp::ONE;
-        let col_add = &params.a2_bit_add[i2][k];
-        for r in 0..SIS_RANK {
-            tier1[s][r] = tier1[s][r].add(&col_add[r]);
+        for (t, c) in tier1[s].iter_mut().zip(&params.a2_bit_add[i2][k]) {
+            t.add_assign(c);
         }
         total_adds += 1;
     }
@@ -234,13 +233,13 @@ pub fn commit_fp(
     let slices: Vec<(Vec<Ring64Coeff>, [Ring64Ntt; SIS_RANK])> =
         par::map_range(num_slices, 2, |s| {
             let mut limbs = vec![Ring64Coeff::ZERO; GENERAL_LIMBS * d2];
+            let mut split = [Ring64Coeff::ZERO; GENERAL_LIMBS];
             for i2 in 0..d2 {
                 let base = (s * d2 + i2) * RING_DIM;
-                let mut raw = [Fp::ZERO; RING_DIM];
-                raw.copy_from_slice(&evals[base..base + RING_DIM]);
-                let split = decompose_balanced(&Ring64Coeff(raw), LIMB_BITS, GENERAL_LIMBS);
-                for l in 0..GENERAL_LIMBS {
-                    limbs[l * d2 + i2] = split[l];
+                let raw: [Fp; RING_DIM] = evals[base..base + RING_DIM].try_into().expect("ring-sized chunk");
+                decompose_balanced_into(&Ring64Coeff(raw), LIMB_BITS, &mut split);
+                for (l, limb) in split.iter().enumerate() {
+                    limbs[l * d2 + i2] = *limb;
                 }
             }
             let ntt_vec: Vec<Ring64Ntt> = limbs.iter().map(Ring64Coeff::to_ntt).collect();

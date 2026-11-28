@@ -71,9 +71,31 @@ pub const fn centered_fp(x: Fp) -> i64 {
     if v <= HALF_P { v as i64 } else { -((P - v) as i64) }
 }
 
+/// Residue of any `i64` (`|x| <= 2^63`, so one shift-subtract reduction and no division).
 #[inline(always)]
 pub const fn fp_from_signed(x: i64) -> Fp {
-    if x >= 0 { Fp::new(x as u64) } else { Fp::new(P - ((-x) as u64 % P)) }
+    let m = Fp::new(x.unsigned_abs());
+    if x >= 0 { m } else { Fp::ZERO.sub_c(m) }
+}
+
+/// Residue of `x` with `|x| < p` (balanced digits, folded short vectors): no reduction at all.
+#[inline(always)]
+pub fn fp_from_small(x: i64) -> Fp {
+    let m = x.unsigned_abs();
+    debug_assert!(m < P);
+    Fp::from_canonical(if x >= 0 { m } else { P - m }).expect("|x| < p")
+}
+
+/// One balanced base-`2^bits` digit: `(d, (cur - d) >> bits)` with `d in (-2^(bits-1), 2^(bits-1)]`
+/// and `d == cur (mod 2^bits)` (`cur & (2^bits - 1)` is `rem_euclid` in two's complement).
+#[inline(always)]
+pub const fn digit_pow2(cur: i64, bits: u32) -> (i64, i64) {
+    let base = 1i64 << bits;
+    let mut rem = cur & (base - 1);
+    if rem > (base >> 1) {
+        rem -= base;
+    }
+    (rem, (cur - rem) >> bits)
 }
 
 fn cyclic_ntt64(a: &mut [Fp; RING_DIM], stages: &[[Fp; RING_DIM / 2]; 6]) {
@@ -190,6 +212,14 @@ impl Ring64Ntt {
         Self(out)
     }
 
+    /// In-place `self += rhs` (64 branch-free modular adds, no copy of the ring).
+    #[inline]
+    pub fn add_assign(&mut self, rhs: &Self) {
+        for (a, &b) in self.0.iter_mut().zip(&rhs.0) {
+            *a += b;
+        }
+    }
+
     #[inline]
     pub fn sub(&self, rhs: &Self) -> Self {
         let mut out = [Fp::ZERO; RING_DIM];
@@ -289,20 +319,21 @@ pub fn dot_ring_ntt(a: &[Ring64Ntt], b: &[Ring64Ntt]) -> Ring64Ntt {
 /// Balanced signed decomposition of a `Ring64Coeff` element into `limbs` base-`2^bits` short polynomials
 /// with `||limb||_inf <= 2^(bits - 1)` and `sum_l 2^(bits*l) * limb[l] == self (mod p61)`.
 pub fn decompose_balanced(elem: &Ring64Coeff, bits: u32, limbs: usize) -> Vec<Ring64Coeff> {
-    let base = 1i128 << bits;
-    let half = base >> 1;
-    let mut out = vec![[0i64; RING_DIM]; limbs];
-    for (k, &c) in elem.centered_coeffs().iter().enumerate() {
-        let mut cur = c as i128;
-        for l in 0..limbs {
-            let mut rem = cur.rem_euclid(base);
-            if rem > half {
-                rem -= base;
-            }
-            out[l][k] = rem as i64;
-            cur = (cur - rem) >> bits;
+    let mut out = vec![Ring64Coeff::ZERO; limbs];
+    decompose_balanced_into(elem, bits, &mut out);
+    out
+}
+
+/// [`decompose_balanced`] into `out` (`out.len()` limbs, every one overwritten).
+pub fn decompose_balanced_into(elem: &Ring64Coeff, bits: u32, out: &mut [Ring64Coeff]) {
+    debug_assert!((1..32).contains(&bits));
+    for (k, &c) in elem.0.iter().enumerate() {
+        let mut cur = centered_fp(c);
+        for limb in out.iter_mut() {
+            let (d, next) = digit_pow2(cur, bits);
+            limb.0[k] = fp_from_small(d);
+            cur = next;
         }
-        debug_assert_eq!(cur, 0, "value {c} exceeds {limbs} limbs of 2^{bits}");
+        debug_assert_eq!(cur, 0, "value {c:?} exceeds {} limbs of 2^{bits}", out.len());
     }
-    out.into_iter().map(Ring64Coeff::from_signed).collect()
 }

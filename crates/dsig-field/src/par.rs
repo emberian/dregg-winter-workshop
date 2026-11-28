@@ -32,15 +32,21 @@ pub fn for_each_chunk_mut<T: Send>(data: &mut [T], min_chunk: usize, f: impl Fn(
     });
 }
 
-/// `(0..n).map(f).collect()` in parallel, in order.
+/// `(0..n).map(f).collect()` in parallel, in order, written straight into the output buffer.
+///
+/// If `f` panics the panic propagates out of the scope before the length is set, so the
+/// already-written values are leaked (never dropped, never read) and the buffer is freed empty.
 pub fn map_range<R: Send>(n: usize, min_chunk: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
-    let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
-    for_each_chunk_mut(&mut out, min_chunk, |off, part| {
-        for (k, o) in part.iter_mut().enumerate() {
-            *o = Some(f(off + k));
+    let mut out: Vec<R> = Vec::with_capacity(n);
+    for_each_chunk_mut(&mut out.spare_capacity_mut()[..n], min_chunk, |off, part| {
+        for (k, slot) in part.iter_mut().enumerate() {
+            slot.write(f(off + k));
         }
     });
-    out.into_iter().map(|o| o.expect("every slot is written")).collect()
+    // SAFETY: `for_each_chunk_mut` returned normally, so its chunks (which tile `0..n`) were all
+    // visited and every slot in `0..n` was initialized exactly once by `slot.write`.
+    unsafe { out.set_len(n) };
+    out
 }
 
 /// Reduce `(0..n)` in parallel: each worker folds a contiguous range with `f`, the partial

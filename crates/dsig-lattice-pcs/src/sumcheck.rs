@@ -4,7 +4,7 @@
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
 use dsig_field::par;
-use dsig_field::poly::{fold, horner, interpolate_coeffs};
+use dsig_field::poly::{fold_into, horner, interpolate_coeffs};
 use dsig_field::transcript::Transcript;
 
 use crate::ring64::{RING_DIM, Ring64Coeff, fp_from_signed};
@@ -62,17 +62,19 @@ impl Subring4Chal {
 }
 
 /// Compute `E_4(w)_a = <e_lo, cf(X^{16 a} * w)>` for `a = 0..4` (`160` bytes total!).
+///
+/// `X^{16 a} w` has coefficient `w[k]` at `k + 16 a` for `k < 64 - 16 a` and `-w[k]` at
+/// `k + 16 a - 64` above, so each `a` is two branch-free spans.
 pub fn eval_e4_ring(e_lo: &[Ext5; RING_DIM], w: &Ring64Coeff) -> [Ext5; 4] {
     core::array::from_fn(|a| {
         let shift = 16 * a;
+        let split = RING_DIM - shift;
         let mut acc = Ext5::ZERO;
-        for k in 0..RING_DIM {
-            let dst = k + shift;
-            if dst < RING_DIM {
-                acc += e_lo[dst].mul_base(w.0[k]);
-            } else {
-                acc -= e_lo[dst - RING_DIM].mul_base(w.0[k]);
-            }
+        for (e, &c) in e_lo[shift..].iter().zip(&w.0[..split]) {
+            acc += e.mul_base(c);
+        }
+        for (e, &c) in e_lo[..shift].iter().zip(&w.0[split..]) {
+            acc -= e.mul_base(c);
         }
         acc
     })
@@ -101,6 +103,15 @@ impl ZeroCheck {
             Self::Trit => w * (w - Ext5::ONE) * (w + Ext5::ONE),
         }
     }
+
+    #[inline]
+    fn eval_base(self, w: Fp) -> Fp {
+        match self {
+            Self::None => Fp::ZERO,
+            Self::Bool => w * (Fp::ONE - w),
+            Self::Trit => w * (w - Fp::ONE) * (w + Fp::ONE),
+        }
+    }
 }
 
 /// Batching coefficients of the opening sumcheck
@@ -123,33 +134,92 @@ impl OpeningTerms {
         }
         t
     }
+
+    /// [`Self::summand`] at a base-field `w` (the same value, with `Fp x Ext5` products).
+    #[inline]
+    pub fn summand_base(&self, w: Fp, eq_eval: Ext5, eq_tau: Ext5) -> Ext5 {
+        let mut t = self.c_sq.mul_base(w * w) + (self.c_eval * eq_eval).mul_base(w);
+        if self.zero != ZeroCheck::None {
+            t += (self.c_zero * eq_tau).mul_base(self.zero.eval_base(w));
+        }
+        t
+    }
 }
 
-/// Run the `num_vars`-round opening sumcheck. Returns `(round msgs, p(4) per round if Trit, point, w(point))`.
+/// Fold `v` at `r` into `scratch`, then swap: `v` becomes the half-length table and `scratch`
+/// keeps the old buffer for the next fold (no allocation after the first round).
+fn fold_swap(v: &mut Vec<Ext5>, scratch: &mut Vec<Ext5>, r: Ext5) {
+    scratch.resize(v.len() / 2, Ext5::ZERO);
+    fold_into(v, r, scratch);
+    core::mem::swap(v, scratch);
+}
+
+/// Run the `num_vars`-round opening sumcheck on the base-field witness `w`. Round 0 reads `w`
+/// directly; only the `N / 2` folded values are lifted to `Ext5`. Returns
+/// `(round msgs, p(4) per round if Trit, point, w(point))`.
 pub fn prove_opening_sumcheck(
     tr: &mut Transcript,
-    mut w: Vec<Ext5>,
+    w_base: &[Fp],
     mut eq_eval: Vec<Ext5>,
     mut eq_tau: Vec<Ext5>,
     terms: &OpeningTerms,
 ) -> (Vec<Deg3RoundMsg>, Vec<Ext5>, Vec<Ext5>, Ext5) {
-    let num_vars = w.len().trailing_zeros() as usize;
-    assert_eq!(w.len(), 1 << num_vars);
-    assert_eq!(eq_eval.len(), w.len());
+    let num_vars = w_base.len().trailing_zeros() as usize;
+    assert!(num_vars >= 1 && w_base.len() == 1 << num_vars);
+    assert_eq!(eq_eval.len(), w_base.len());
     let has_zero = terms.zero != ZeroCheck::None;
     if has_zero {
-        assert_eq!(eq_tau.len(), w.len());
+        assert_eq!(eq_tau.len(), w_base.len());
     }
     let has_p4 = terms.zero == ZeroCheck::Trit;
     let pts: &[usize] = if has_p4 { &[0, 2, 3, 4] } else { &[0, 2, 3] };
     let mut msgs = Vec::with_capacity(num_vars);
     let mut eval4 = Vec::new();
     let mut point = Vec::with_capacity(num_vars);
+    let mut send = |tr: &mut Transcript, evals: [Ext5; 5]| {
+        let msg = Deg3RoundMsg([evals[0], evals[2], evals[3]]);
+        tr.absorb_ext(b"akita/sc_round", &msg.0);
+        if has_p4 {
+            tr.absorb_ext(b"akita/sc_p4", &[evals[4]]);
+            eval4.push(evals[4]);
+        }
+        msgs.push(msg);
+        let r = tr.challenge_ext();
+        point.push(r);
+        r
+    };
+    let combine = |a: [Ext5; 5], b: [Ext5; 5]| core::array::from_fn(|i| a[i] + b[i]);
+    let tf: [Fp; 5] = core::array::from_fn(|t| Fp::new(t as u64));
 
-    for _ in 0..num_vars {
-        let half = w.len() / 2;
+    let evals = par::fold_range(
+        w_base.len() / 2,
+        2048,
+        || [Ext5::ZERO; 5],
+        |mut acc, j| {
+            let (w0, dw) = (w_base[2 * j], w_base[2 * j + 1] - w_base[2 * j]);
+            let (e0, de) = (eq_eval[2 * j], eq_eval[2 * j + 1] - eq_eval[2 * j]);
+            let (t0, dt) =
+                if has_zero { (eq_tau[2 * j], eq_tau[2 * j + 1] - eq_tau[2 * j]) } else { (Ext5::ZERO, Ext5::ZERO) };
+            for &t in pts {
+                acc[t] += terms.summand_base(w0 + tf[t] * dw, e0 + de.mul_base(tf[t]), t0 + dt.mul_base(tf[t]));
+            }
+            acc
+        },
+        combine,
+    );
+    let r = send(tr, evals);
+    let mut w: Vec<Ext5> = par::map_range(w_base.len() / 2, 4096, |j| {
+        r.mul_base(w_base[2 * j + 1] - w_base[2 * j]) + Ext5::from_base(w_base[2 * j])
+    });
+    let mut scratch = Vec::new();
+    fold_swap(&mut eq_eval, &mut scratch, r);
+    if has_zero {
+        fold_swap(&mut eq_tau, &mut scratch, r);
+    }
+
+    for _ in 1..num_vars {
         let evals = par::fold_range(
-            half,
+            w.len() / 2,
             2048,
             || [Ext5::ZERO; 5],
             |mut acc, j| {
@@ -162,28 +232,13 @@ pub fn prove_opening_sumcheck(
                 }
                 acc
             },
-            |a, b| core::array::from_fn(|i| a[i] + b[i]),
+            combine,
         );
-        let msg = Deg3RoundMsg([evals[0], evals[2], evals[3]]);
-        tr.absorb_ext(b"akita/sc_round", &msg.0);
-        if has_p4 {
-            tr.absorb_ext(b"akita/sc_p4", &[evals[4]]);
-            eval4.push(evals[4]);
-        }
-        let r = tr.challenge_ext();
-        msgs.push(msg);
-        point.push(r);
-        let fold_par = |v: &[Ext5]| -> Vec<Ext5> {
-            if v.len() >= 8192 {
-                par::map_range(v.len() / 2, 4096, |j| v[2 * j] + r * (v[2 * j + 1] - v[2 * j]))
-            } else {
-                fold(v, r)
-            }
-        };
-        w = fold_par(&w);
-        eq_eval = fold_par(&eq_eval);
+        let r = send(tr, evals);
+        fold_swap(&mut w, &mut scratch, r);
+        fold_swap(&mut eq_eval, &mut scratch, r);
         if has_zero {
-            eq_tau = fold_par(&eq_tau);
+            fold_swap(&mut eq_tau, &mut scratch, r);
         }
     }
     (msgs, eval4, point, w[0])

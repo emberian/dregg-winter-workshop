@@ -14,7 +14,7 @@ use crate::commit::{AkitaCommitment, AkitaProverState};
 use crate::fold_rel::{AkitaFoldPublic, build_superneo_shared_poly, limb_weights};
 use crate::labrador::{LIN_LANES, LabradorProof, labrador_commit, prove_labrador};
 use crate::params::{AkitaParams, COMMIT_WIRE_BYTES, ColumnKind, DECOMP_BITS, SIS_RANK};
-use crate::ring64::{RING_DIM, RING_WIRE_BYTES, Ring64Coeff, Ring64Ntt, decompose_balanced, dot_ring_ntt};
+use crate::ring64::{RING_DIM, RING_WIRE_BYTES, Ring64Coeff, Ring64Ntt, decompose_balanced_into, dot_ring_ntt};
 use crate::sumcheck::{
     Deg3RoundMsg, FOLD_LANES, OpeningTerms, Subring4Chal, ZeroCheck, eval_e4_ring, prove_opening_sumcheck,
 };
@@ -113,6 +113,7 @@ pub fn prove_open(
     assert_eq!(point.len(), shape.num_vars);
     assert!(shape.supports(kind));
     let (d0, d1, d2) = (shape.d0, shape.d1, shape.d2);
+    debug_assert!(d1 == 1 << shape.l1 && d2 == 1 << shape.l2);
     let gw = kind.limb_count();
 
     absorb_open_header(tr, params, kind, &state.root, point);
@@ -127,10 +128,9 @@ pub fn prove_open(
 
     // Phase 1: reduce `f(point)` (and the weight / range claims) to `f(z*)`.
     let (terms, tau) = sample_opening_terms(tr, kind, shape.num_vars);
-    let w_ext: Vec<Ext5> = par::map_range(state.evals.len(), 4096, |i| Ext5::from_base(state.evals[i]));
     let eq_tau = if tau.is_empty() { Vec::new() } else { eq_table(&tau) };
     let (sumcheck_msgs, sumcheck_p4, z_star, sumcheck_final) =
-        prove_opening_sumcheck(tr, w_ext, eq_table(point), eq_tau, &terms);
+        prove_opening_sumcheck(tr, &state.evals, eq_table(point), eq_tau, &terms);
     tr.absorb_ext(b"akita/sc_final", &[sumcheck_final]);
 
     // Phase 2: 3-tier `Akita` Subring4 folding at `z*`.
@@ -228,14 +228,16 @@ pub fn prove_open(
         });
         debug_assert!(z1.iter().all(|r| r.norm_inf() as u128 <= shape.z1_inf_bound()));
         for r in &z1 {
-            witness.extend(decompose_balanced(r, DECOMP_BITS, k1));
+            let start = witness.len();
+            witness.resize(start + k1, Ring64Coeff::ZERO);
+            decompose_balanced_into(r, DECOMP_BITS, &mut witness[start..]);
         }
     }
     let mut t1_folded = [AkitaCommitment::ZERO; FOLD_LANES];
     let mut w_raw_ntt: Vec<Vec<Ring64Ntt>> = Vec::with_capacity(FOLD_LANES);
     for ln in 0..FOLD_LANES {
         let weights: Vec<Ring64Ntt> = (0..d0 * d1)
-            .map(|s| c0_ntt[ln][s / d1].mul(&c1_ntt[ln][s % d1]))
+            .map(|s| c0_ntt[ln][s >> shape.l1].mul(&c1_ntt[ln][s & (d1 - 1)]))
             .collect();
         let mut acc_t1 = [Ring64Ntt::ZERO; SIS_RANK];
         for (s, wt) in weights.iter().enumerate() {
@@ -276,15 +278,16 @@ pub fn prove_open(
         }
     }
     for w_ntt in &w_raw_ntt {
-        let digits: Vec<Ring64Coeff> = par::map_range(raw_leaf, 64, |j| {
-            let c = w_ntt[j].to_coeff();
-            debug_assert!(c.norm_inf() as u128 <= shape.leaf_fold_inf_bound(kind));
-            decompose_balanced(&c, DECOMP_BITS, kw)
-        })
-        .into_iter()
-        .flatten()
-        .collect();
-        witness.extend(digits);
+        let start = witness.len();
+        witness.resize(start + raw_leaf * kw, Ring64Coeff::ZERO);
+        let mut per_ring: Vec<&mut [Ring64Coeff]> = witness[start..].chunks_exact_mut(kw).collect();
+        par::for_each_chunk_mut(&mut per_ring, 64, |off, part| {
+            for (q, digits) in part.iter_mut().enumerate() {
+                let c = w_ntt[off + q].to_coeff();
+                debug_assert!(c.norm_inf() as u128 <= shape.leaf_fold_inf_bound(kind));
+                decompose_balanced_into(&c, DECOMP_BITS, digits);
+            }
+        });
     }
     debug_assert_eq!(witness.len(), shape.labrador_witness_len(kind));
 

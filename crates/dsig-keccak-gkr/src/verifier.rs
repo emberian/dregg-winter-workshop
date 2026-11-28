@@ -197,17 +197,34 @@ pub fn verify_committed_with_target(
     proof: &BatchCommitProof,
     transcript: &mut BinTranscript,
 ) -> Result<(), GkrError> {
+    verify_committed_with(variant, num_instances, target, expected_commitment, proof, transcript, |_| Ok(Vec::new()))
+}
+
+/// Verifier of [`crate::prove_committed_with`]: after the GKR, `extra(transcript)` replays the
+/// extra protocol on the GKR transcript and returns its claims `(z, table~(z))` on the committed
+/// `Input || Output` table; the single `BinPcs` opening must then prove
+/// `[Output, Input, extra...]` together.
+pub fn verify_committed_with<E: From<GkrError>>(
+    variant: Variant,
+    num_instances: usize,
+    target: BinTarget,
+    expected_commitment: &BinCommitment,
+    proof: &BatchCommitProof,
+    transcript: &mut BinTranscript,
+    extra: impl FnOnce(&mut BinTranscript) -> Result<Vec<(Vec<BinExt>, BinExt)>, E>,
+) -> Result<(), E> {
     if variant.mixed() {
-        return Err(GkrError::ProofShape);
+        return Err(GkrError::ProofShape.into());
     }
     if !num_instances.is_power_of_two() {
-        return Err(GkrError::InstanceCount);
+        return Err(GkrError::InstanceCount.into());
     }
     if proof.commitment != *expected_commitment {
-        return Err(GkrError::CommitmentMismatch);
+        return Err(GkrError::CommitmentMismatch.into());
     }
     let log_b = num_instances.trailing_zeros() as usize;
-    let pcs_params = BinPcsParams::new(ROW_VARS + log_b + 1, 2, 3, target).map_err(GkrError::Pcs)?;
+    let bit_vars = ROW_VARS + log_b + 1;
+    let pcs_params = BinPcsParams::new(bit_vars, 2, 3, target).map_err(GkrError::Pcs)?;
 
     transcript.absorb(b"keccak-bin-gkr/target", &[(target == BinTarget::Qrom128) as u8]);
     let claims = verify(variant, num_instances, &expected_commitment.root, &proof.gkr, transcript)?;
@@ -217,6 +234,12 @@ pub fn verify_committed_with_target(
     out_pt.push(BinExt::ONE);
     let mut in_pt = claims[1].point.clone();
     in_pt.push(BinExt::ZERO);
-    let pcs_claims = vec![(out_pt, claims[0].value), (in_pt, claims[1].value)];
-    pcs::verify(&pcs_params, expected_commitment, &pcs_claims, &proof.pcs, transcript).map_err(GkrError::Pcs)
+    let mut pcs_claims = vec![(out_pt, claims[0].value), (in_pt, claims[1].value)];
+    let more = extra(transcript)?;
+    if more.iter().any(|(z, _)| z.len() != bit_vars) {
+        return Err(GkrError::Pcs(BinPcsError::Claims).into());
+    }
+    pcs_claims.extend(more);
+    pcs::verify(&pcs_params, expected_commitment, &pcs_claims, &proof.pcs, transcript)
+        .map_err(|e| GkrError::Pcs(e).into())
 }

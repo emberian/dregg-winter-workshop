@@ -11,6 +11,9 @@ members = [
     "crates/dsig-hypergraph",
     "crates/dsig-lattice-pcs",
     "crates/dsig-ring-switch",
+    "crates/dsig-zkstripe",
+    "crates/dsig-certs",
+    "crates/dsig-realcrypto",
 ]
 
 [workspace.package]
