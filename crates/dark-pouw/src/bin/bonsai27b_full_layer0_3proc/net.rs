@@ -305,11 +305,6 @@ impl Stream {
         u128::from_le_bytes(self.block())
     }
 
-    #[inline]
-    pub fn u64(&mut self) -> u64 {
-        self.u128() as u64
-    }
-
     /// Uniform `Fp61` (bias `< 2^-67`).
     #[inline]
     pub fn fp(&mut self) -> u64 {

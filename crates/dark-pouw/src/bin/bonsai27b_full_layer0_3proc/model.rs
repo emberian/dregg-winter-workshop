@@ -255,9 +255,6 @@ pub struct RefOut {
     pub x0: Vec<f32>,
     pub xn1: Vec<f32>,
     pub qkv: Vec<f32>,
-    pub z: Vec<f32>,
-    pub a: Vec<f32>,
-    pub b: Vec<f32>,
     pub conv_act: Vec<f32>,
     pub q: Vec<f32>,
     pub k: Vec<f32>,
@@ -269,7 +266,6 @@ pub struct RefOut {
     pub h1: Vec<f32>,
     pub xn2: Vec<f32>,
     pub gate: Vec<f32>,
-    pub up: Vec<f32>,
     pub act: Vec<f32>,
     pub down: Vec<f32>,
     pub y: Vec<f32>,
@@ -372,15 +368,7 @@ pub fn reference_forward(m: &Layer0, x0: &[f32], t: usize) -> RefOut {
     let act: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| (silu(g as f64) * u as f64) as f32).collect();
     let down = m.down.apply_rotated(&act, t);
     let y: Vec<f32> = h1.iter().zip(&down).map(|(&a, &b)| a + b).collect();
-    RefOut { t, x0: x0.to_vec(), xn1, qkv, z, a, b, conv_act, q, k, beta, g, core, gated, attn, h1, xn2, gate, up, act, down, y }
-}
-
-pub fn absmax(v: &[f32]) -> f64 {
-    v.iter().fold(0f64, |m, &x| m.max((x as f64).abs()))
-}
-
-pub fn rms(v: &[f32]) -> f64 {
-    (v.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / v.len().max(1) as f64).sqrt()
+    RefOut { t, x0: x0.to_vec(), xn1, qkv, conv_act, q, k, beta, g, core, gated, attn, h1, xn2, gate, act, down, y }
 }
 
 pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
@@ -391,43 +379,4 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
         bb += (y as f64).powi(2);
     }
     ab / (aa.sqrt() * bb.sqrt()).max(1e-300)
-}
-
-impl RefOut {
-    pub fn stages(&self) -> Vec<(&'static str, &Vec<f32>)> {
-        vec![
-            ("x0", &self.x0),
-            ("xn1", &self.xn1),
-            ("qkv", &self.qkv),
-            ("z", &self.z),
-            ("a", &self.a),
-            ("b", &self.b),
-            ("conv_act", &self.conv_act),
-            ("q", &self.q),
-            ("k", &self.k),
-            ("beta", &self.beta),
-            ("g", &self.g),
-            ("core", &self.core),
-            ("gated", &self.gated),
-            ("attn", &self.attn),
-            ("h1", &self.h1),
-            ("xn2", &self.xn2),
-            ("gate", &self.gate),
-            ("up", &self.up),
-            ("act", &self.act),
-            ("down", &self.down),
-            ("y", &self.y),
-        ]
-    }
-
-    pub fn print_stats(&self) {
-        for (name, v) in self.stages() {
-            println!("  {name:>9}: absmax {:>10.4} rms {:>10.5}", absmax(v), rms(v));
-        }
-        let ms: Vec<f64> = self.x0.chunks_exact(D).map(|r| r.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / D as f64).collect();
-        let ms2: Vec<f64> = self.h1.chunks_exact(D).map(|r| r.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / D as f64).collect();
-        println!("  mean-square x0 rows [{:.3e}, {:.3e}], h1 rows [{:.3e}, {:.3e}]", ms.iter().cloned().fold(f64::MAX, f64::min), ms.iter().cloned().fold(0.0, f64::max), ms2.iter().cloned().fold(f64::MAX, f64::min), ms2.iter().cloned().fold(0.0, f64::max));
-        let gsum: f64 = self.g.iter().map(|&x| x as f64).fold(0.0, f64::min);
-        println!("  min g {gsum:.3}; core rms per head min {:.3e}", self.core.chunks_exact(HD).map(|c| rms(c)).fold(f64::MAX, f64::min));
-    }
 }
