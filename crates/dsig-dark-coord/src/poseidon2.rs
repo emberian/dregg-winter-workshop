@@ -107,6 +107,35 @@ pub(crate) fn permute_fp(s: &mut [Fp; WIDTH]) {
     }
 }
 
+/// [`permute_fp`], appending every S-box output to `sboxes` in application order
+/// (`4 x 16` initial, `22` internal, `4 x 16` terminal).
+pub(crate) fn permute_fp_traced(s: &mut [Fp; WIDTH], sboxes: &mut Vec<Fp>) {
+    let rc = consts();
+    mat_external(s);
+    for r in 0..RF_HALF {
+        for i in 0..WIDTH {
+            let x = s[i] + rc.ext_init[r][i];
+            s[i] = x * x * x;
+            sboxes.push(s[i]);
+        }
+        mat_external(s);
+    }
+    for r in 0..RP {
+        let x = s[0] + rc.internal[r];
+        s[0] = x * x * x;
+        sboxes.push(s[0]);
+        mat_internal_fp(s);
+    }
+    for r in 0..RF_HALF {
+        for i in 0..WIDTH {
+            let x = s[i] + rc.ext_term[r][i];
+            s[i] = x * x * x;
+            sboxes.push(s[i]);
+        }
+        mat_external(s);
+    }
+}
+
 fn tail_tag(prefix48: &[u8]) -> [u8; 2] {
     let mut h = Sponge::new(12);
     h.absorb(b"dark-coord/poseidon2-tail/v1").absorb(prefix48);
@@ -375,5 +404,19 @@ mod tests {
             bad[byte_idx] ^= 1;
             assert!(unpack_digest(&bad).is_none() || unpack_digest(&bad) != Some(limbs));
         }
+    }
+
+    #[test]
+    fn traced_permutation_matches_and_known_answer() {
+        let mut a: [Fp; WIDTH] = core::array::from_fn(|i| if i < RATE { Fp::new(i as u64 + 1) } else { Fp::ZERO });
+        let mut b = a;
+        let mut sboxes = Vec::new();
+        permute_fp(&mut a);
+        permute_fp_traced(&mut b, &mut sboxes);
+        assert_eq!(a, b);
+        assert_eq!(sboxes.len(), 2 * RF_HALF * WIDTH + RP);
+        // Shared with the Lean permutation (`permuteKatOutput`).
+        let head: Vec<u64> = a[..4].iter().map(|x| x.value()).collect();
+        assert_eq!(head, [906882944078304346, 485323831055847716, 2135443702795363075, 887161628451085632]);
     }
 }

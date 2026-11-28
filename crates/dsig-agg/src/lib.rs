@@ -12,11 +12,15 @@
 //! * [`xmss`]: stateful WOTS+C + height-8 Merkle XMSS on the `leanSPHINCS` hash and parameters.
 //! * [`symphony_tick`]: one committed `Keccak-GKR` + `BinPcs` opening folding several signature
 //!   envelopes, and the ring-switch discharge of `dsig-piop` Keccak obligations.
+//! * [`guardrail_envelope`]: stateful capability and risk envelopes: `Poseidon2` state
+//!   commitments under an XMSS-notarized accumulator, zero-knowledge per-turn transition proofs
+//!   of the Lean-emitted `guardrail_turn` descriptor, and rollback slashing.
 
 #![deny(warnings)]
 
 pub mod batch;
 pub mod envelope;
+pub mod guardrail_envelope;
 pub mod sphincs;
 pub mod symphony_tick;
 pub mod threshold;

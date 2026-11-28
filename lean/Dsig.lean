@@ -21,6 +21,7 @@ import Dsig.CertCheckers.LratAndFarkas
 import Dsig.Incremental.DeltaLogUp
 import Dsig.Policy.SurfaceRoundtrip
 import Dsig.Policy.PolicyCompilerPass
+import Dsig.Policy.StatefulGuardrail
 import Dsig.DarkCoord.DarkMechanismAndOpt
 import Dsig.DarkCoord.ClearingR1csEmit
 import Dsig.Crypto.StraightLineExtractor
@@ -33,6 +34,7 @@ import Dsig.Emit.Dcbor
 import Dsig.Emit.Pass
 import Dsig.Emit.DcborEmit
 import Dsig.Emit.Generators
+import Dsig.Emit.GuardrailDescriptor
 import Dsig.Emit.Relations
 import Dsig.Emit.Kat
 import Dsig.Compiler.Rvsdg
