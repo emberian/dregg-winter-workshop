@@ -7,7 +7,12 @@
 //! - [`revocable_custody`]: secret-shared template store with Beaver dot-product queries,
 //!   `revoke_episode` (GGM puncture + zero-share refresh) and a `< 2 KiB` `B61Ext5`
 //!   fingerprint proof that the revoked state equals the state enrolled without the target.
+//! - [`verifiable_unlearn`]: secret-shared plastic fast-weight memory with per-episode gradient
+//!   receipts and `revoke_episode` erasure receipts (counterfactual-exact unlearning).
 
+#[cfg(feature = "bonsai")]
+pub mod bonsai_keys;
+pub mod dcbor;
 pub mod entropy;
 pub mod field;
 pub mod ggm;
@@ -15,4 +20,5 @@ pub mod ntt;
 pub mod revocable_custody;
 pub mod silent_pcg;
 pub mod turboshake;
+pub mod verifiable_unlearn;
 pub mod wire;
