@@ -55,10 +55,19 @@ struct VaultEntry {
     secret: Vec<u8>,
 }
 
+/// The notarized Hop-1 exchange: transcript, clear body, redaction mask, injected credential.
+#[derive(Clone)]
+struct Hop1Record {
+    transcript: HopTranscript,
+    body: Vec<u8>,
+    red: Vec<bool>,
+    credential: Vec<u8>,
+}
+
 /// One workflow in progress.
 pub struct Session {
     pub call_id: [u8; 16],
-    hop1: Option<(HopTranscript, Vec<u8>, Vec<bool>, Vec<u8>)>,
+    hop1: Option<Hop1Record>,
     hop2: Option<HopTranscript>,
 }
 
@@ -199,7 +208,7 @@ impl KeygateNotary {
         let red = json::redaction_mask(msg.body.len(), &spans).map_err(NotaryError::Hop1)?;
         let hop = self.transcript(HOP_JSON, (&pre, Some(&secret), &suf), &msg, &raw, &spans);
         let body = msg.body.clone();
-        s.hop1 = Some((hop, msg.body, red, secret));
+        s.hop1 = Some(Hop1Record { transcript: hop, body: msg.body, red, credential: secret });
         Ok(body)
     }
 
@@ -228,7 +237,9 @@ impl KeygateNotary {
         host: &str,
         template: &[u8],
     ) -> Result<(Receipt, PublicAction), NotaryError> {
-        let (Some((hop1, body1, red1, secret1)), Some(hop2)) = (s.hop1.clone(), s.hop2.clone()) else {
+        let (Some(Hop1Record { transcript: hop1, body: body1, red: red1, credential: secret1 }), Some(hop2)) =
+            (s.hop1.clone(), s.hop2.clone())
+        else {
             return Err(NotaryError::Sequence);
         };
         let slot = template.windows(CREDENTIAL_SLOT.len()).position(|w| w == CREDENTIAL_SLOT).ok_or(NotaryError::Template("no slot"))?;
@@ -321,4 +332,24 @@ impl KeygateNotary {
 /// A signature value that verifies under no key (replaced by [`KeygateNotary::sign`]).
 pub fn placeholder_signature() -> XmssSignature {
     XmssSignature { leaf: u32::MAX, counter: 0, wots: [[0; N]; V], path: [[0; N]; XMSS_HEIGHT] }
+}
+
+impl core::fmt::Display for NotaryError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            NotaryError::Transport(e) => write!(f, "notary transport: {e}"),
+            NotaryError::Refused(r) => write!(f, "notary refused: {r}"),
+            other => write!(f, "notary: {other:?}"),
+        }
+    }
+}
+
+impl std::error::Error for NotaryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            NotaryError::Transport(e) => Some(e),
+            NotaryError::Refused(r) => Some(r),
+            _ => None,
+        }
+    }
 }
