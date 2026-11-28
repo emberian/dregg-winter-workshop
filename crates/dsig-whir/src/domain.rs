@@ -72,7 +72,7 @@ pub fn mono_table(point: &[Ext5], len: usize) -> Vec<Ext5> {
         }
         let cur = table.len();
         for j in 0..cur.min(len - cur) {
-            let v = table[j] * *p;
+            let v = if *p == Ext5::ZERO || table[j] == Ext5::ZERO { Ext5::ZERO } else { table[j] * *p };
             table.push(v);
         }
     }
