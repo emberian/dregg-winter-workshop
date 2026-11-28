@@ -13,7 +13,7 @@ Standalone zero-Mathlib mechanization of:
    exact Euclidean quotient-remainder uniqueness, and universal `Hole B` quotient forgery under
    approximate digit bounds.
 3. **Theorem 3 (`ozaki_crt8_and_crt17_injective` & `crt_unique_of_pairwise_coprime`)**:
-   Pairwise coprimality of the 8-byte and 17-byte Ozaki CRT bases, dynamic-range Dominance over
+   Pairwise coprimality of the 8-byte and 17-byte Ozaki CRT bases, dynamic-range dominance over
    `2 * 256 * ((p61 - 1)/2)^2`, `i32` diagonal non-overflow, and universal CRT injectivity.
 4. **Theorem 4 (`phi81_monomial_constant_term_lookup`)**: Exact signed-range monomial lookup
    in `Z[X]/(X^54 + X^27 + 1)` via `t_Φ(X) = -∑_{i=1}^{26} i X^{54 - i}`.
@@ -69,13 +69,16 @@ theorem damgard_carry_quotient_eq
   · have hle : Δ * (q0 + q1 + q2 + c + 1) ≤ Δ * (x / Δ + k * t) :=
       Nat.mul_le_mul_left Δ (by omega)
     rw [Nat.left_distrib, Nat.mul_one] at hle
+    dsimp [q0, q1, q2, r0, r1, r2, c, rSum] at *
     omega
   · by_cases hgt : x / Δ + k * t < q0 + q1 + q2 + c
     · have hle : Δ * (x / Δ + k * t + 1) ≤ Δ * (q0 + q1 + q2 + c) :=
         Nat.mul_le_mul_left Δ (by omega)
       rw [Nat.left_distrib, Nat.mul_one] at hle
+      dsimp [q0, q1, q2, r0, r1, r2, c, rSum] at *
       omega
-    · omega
+    · dsimp [q0, q1, q2, r0, r1, r2, c] at hlt hgt ⊢
+      omega
 
 /-- **Universal Theorem 1 (`2026/1058`)**: 2-bit carry bound and exact zero-cliff rounding mod `t`. -/
 theorem damgard_divisible_modulus_carry_rounding
@@ -149,18 +152,23 @@ private theorem base_decomp3_nat (w Q : Nat) :
     Nat.div_add_mod (Q / 2 ^ w) (2 ^ w)
   have hdiv2 : (Q / 2 ^ w) / 2 ^ w = Q / 2 ^ (2 * w) := by
     rw [Nat.div_div_eq_div_mul, ← Nat.pow_add]
-    congr 1; omega
+    exact congrArg (fun k => Q / 2 ^ k) (by omega)
   have hpow2 : 2 ^ w * 2 ^ w = 2 ^ (2 * w) := by
-    rw [← Nat.pow_add]; congr 1; omega
+    rw [← Nat.pow_add]
+    exact congrArg (2 ^ ·) (by omega)
   rw [hdiv2] at h2
+  have hterm3 : (Q / 2 ^ (2 * w)) * 2 ^ (2 * w) = 2 ^ w * (2 ^ w * (Q / 2 ^ (2 * w))) := by
+    rw [← hpow2, Nat.mul_comm _ (2 ^ w * 2 ^ w), Nat.mul_assoc]
+  have hterm2 : ((Q / 2 ^ w) % 2 ^ w) * 2 ^ w = 2 ^ w * ((Q / 2 ^ w) % 2 ^ w) :=
+    Nat.mul_comm _ _
   calc
     (Q % 2 ^ w) + ((Q / 2 ^ w) % 2 ^ w) * 2 ^ w + (Q / 2 ^ (2 * w)) * 2 ^ (2 * w)
-      = Q % 2 ^ w + 2 ^ w * (2 ^ w * (Q / 2 ^ (2 * w)) + (Q / 2 ^ w) % 2 ^ w) := by
-        rw [Nat.left_distrib, ← Nat.mul_assoc, hpow2]
-        rw [Nat.mul_comm (2 ^ w) ((Q / 2 ^ w) % 2 ^ w), Nat.mul_comm (2 ^ (2 * w))]
-        omega
+      = Q % 2 ^ w + (2 ^ w * ((Q / 2 ^ w) % 2 ^ w) + 2 ^ w * (2 ^ w * (Q / 2 ^ (2 * w)))) := by
+        rw [hterm2, hterm3, Nat.add_assoc]
+    _ = Q % 2 ^ w + 2 ^ w * (2 ^ w * (Q / 2 ^ (2 * w)) + (Q / 2 ^ w) % 2 ^ w) := by
+        rw [← Nat.left_distrib, Nat.add_comm ((Q / 2 ^ w) % 2 ^ w)]
     _ = Q % 2 ^ w + 2 ^ w * (Q / 2 ^ w) := by rw [h2]
-    _ = Q := by omega
+    _ = Q := by rw [Nat.add_comm]; exact h1
 
 /-- **Theorem 2b**: Relaxed approximate digit bounds `|d'_i| ≤ B'` (`B' ≥ 2 * 2^w`) admit explicit
     `Hole B` quotient forgery `y' = y - 1, s' = s + Q` while satisfying the rescale identity. -/
@@ -183,14 +191,18 @@ theorem symphony_approx_slack_forgery
   have hq1_lt : q1 < 2 ^ w := Nat.mod_lt _ hbw_pos
   have hq2_lt : q2 < 2 ^ w := by
     have hpow3 : 2 ^ (3 * w) = 2 ^ (2 * w) * 2 ^ w := by
-      rw [← Nat.pow_add]; congr 1; omega
+      rw [← Nat.pow_add]
+      exact congrArg (2 ^ ·) (by omega)
     apply Classical.byContradiction
     intro hge
     have hle : 2 ^ (2 * w) * 2 ^ w ≤ 2 ^ (2 * w) * q2 :=
       Nat.mul_le_mul_left (2 ^ (2 * w)) (by omega)
     have hdiv := Nat.div_add_mod Q (2 ^ (2 * w))
+    dsimp [q2] at hle
+    rw [← hpow3] at hle
     omega
   have hQ_decomp := base_decomp3_nat w Q
+  have hpow_cast : (2 ^ w : Int) = ((2 ^ w : Nat) : Int) := (Int.natCast_pow 2 w).symm
   refine ⟨y - 1, (d0 + q0 : Nat), (d1 + q1 : Nat), (d2 + q2 : Nat), rfl, by omega, ?_, ?_, ?_, ?_⟩
   · unfold evalDigits3
     have hQ_int :
@@ -207,9 +219,15 @@ theorem symphony_approx_slack_forgery
             omega
       _ = (Q : Int) * y + ((d0 : Int) + (d1 : Int) * (2 ^ w : Int) + (d2 : Int) * (2 ^ (2 * w) : Int)) := by
             rw [hQ_int]; omega
-  · omega
-  · omega
-  · omega
+  · rw [hpow_cast] at hB'
+    have : ((d0 + q0 : Nat) : Int).natAbs = d0 + q0 := rfl
+    rw [this]; omega
+  · rw [hpow_cast] at hB'
+    have : ((d1 + q1 : Nat) : Int).natAbs = d1 + q1 := rfl
+    rw [this]; omega
+  · rw [hpow_cast] at hB'
+    have : ((d2 + q2 : Nat) : Int).natAbs = d2 + q2 := rfl
+    rw [this]; omega
 
 /-! ## 3. Theorem 3: Ozaki 8-Byte & 17-Byte CRT Injectivity & `i32` Non-Overflow -/
 
@@ -256,31 +274,61 @@ theorem prodList_dvd_of_pairwise_coprime : ∀ (mods : List Nat) (d : Nat),
 
 theorem int_euclid_decomp_nat (x : Int) (m : Nat) :
     x = (m : Int) * (x / (m : Int)) + x % (m : Int) := by
-  by_cases hm : m = 0
-  · subst hm
+  cases m with
+  | zero =>
     simp
-  · cases x with
+  | succ m' =>
+    cases x with
     | ofNat n =>
-      have hn : m * (n / m) + n % m = n := Nat.div_add_mod n m
-      have hed : (Int.ofNat n) / (m : Int) = Int.ofNat (n / m) := rfl
-      have hem : (Int.ofNat n) % (m : Int) = Int.ofNat (n % m) := rfl
+      have hn : (m' + 1) * (n / (m' + 1)) + n % (m' + 1) = n := Nat.div_add_mod n (m' + 1)
+      have hed : (Int.ofNat n) / ((m' + 1 : Nat) : Int) = Int.ofNat (n / (m' + 1)) := rfl
+      have hem : (Int.ofNat n) % ((m' + 1 : Nat) : Int) = Int.ofNat (n % (m' + 1)) := rfl
       rw [hed, hem]
       have hc := congrArg (fun k : Nat => (k : Int)) hn.symm
       simp only [Int.natCast_add, Int.natCast_mul] at hc
       exact hc
     | negSucc n =>
-      have hn : m * (n / m) + n % m = n := Nat.div_add_mod n m
-      have hrem_lt : n % m < m := Nat.mod_lt n (Nat.pos_of_ne_zero hm)
-      have hed : (Int.negSucc n) / (m : Int) = -((n / m + 1 : Nat) : Int) := rfl
-      have hem : (Int.negSucc n) % (m : Int) = Int.subNatNat m (n % m + 1) := rfl
-      have hsub : Int.subNatNat m (n % m + 1) = ((m - (n % m + 1) : Nat) : Int) := by
+      have hn : (m' + 1) * (n / (m' + 1)) + n % (m' + 1) = n := Nat.div_add_mod n (m' + 1)
+      have hrem_lt : n % (m' + 1) < m' + 1 := Nat.mod_lt n (by omega)
+      have hed : (Int.negSucc n) / ((m' + 1 : Nat) : Int) = Int.negSucc (n / (m' + 1)) := rfl
+      have hem : (Int.negSucc n) % ((m' + 1 : Nat) : Int) =
+          Int.subNatNat (m' + 1) (n % (m' + 1) + 1) := rfl
+      have hsub : Int.subNatNat (m' + 1) (n % (m' + 1) + 1) =
+          (((m' + 1) - (n % (m' + 1) + 1) : Nat) : Int) := by
         unfold Int.subNatNat
-        have hle : (n % m + 1) - m = 0 := by omega
+        have hle : (n % (m' + 1) + 1) - (m' + 1) = 0 := by omega
         simp [hle]
       rw [hed, hem, hsub]
-      have hneg : Int.negSucc n = -((n : Int) + 1) := rfl
-      rw [hneg]
+      have hneg1 : Int.negSucc n = -((n : Int) + 1) := rfl
+      have hneg2 : Int.negSucc (n / (m' + 1)) = -(((n / (m' + 1) : Nat) : Int) + 1) := rfl
+      rw [hneg1, hneg2]
+      have hmul_neg : ((m' + 1 : Nat) : Int) * -(((n / (m' + 1) : Nat) : Int) + 1) =
+          -(((m' + 1) * (n / (m' + 1)) + (m' + 1) : Nat) : Int) := by
+        simp only [Int.natCast_add, Int.natCast_mul, Int.mul_neg, Int.mul_add, Int.mul_one]
+      rw [hmul_neg]
       omega
+
+theorem int_emod_nat_bounds {m : Nat} (hm : 0 < m) (x : Int) :
+    0 ≤ x % (m : Int) ∧ x % (m : Int) < (m : Int) := by
+  cases m with
+  | zero => omega
+  | succ m' =>
+    cases x with
+    | ofNat n =>
+      have hem : ((n : Int)) % ((m' + 1 : Nat) : Int) = ((n % (m' + 1) : Nat) : Int) := rfl
+      have hlt : n % (m' + 1) < m' + 1 := Nat.mod_lt n (by omega)
+      change 0 ≤ ((n : Int)) % ((m' + 1 : Nat) : Int) ∧ ((n : Int)) % ((m' + 1 : Nat) : Int) < ((m' + 1 : Nat) : Int)
+      rw [hem]; omega
+    | negSucc n =>
+      have hem : (Int.negSucc n) % ((m' + 1 : Nat) : Int) =
+          Int.subNatNat (m' + 1) (n % (m' + 1) + 1) := rfl
+      have hlt : n % (m' + 1) < m' + 1 := Nat.mod_lt n (by omega)
+      have hsub : Int.subNatNat (m' + 1) (n % (m' + 1) + 1) =
+          (((m' + 1) - (n % (m' + 1) + 1) : Nat) : Int) := by
+        unfold Int.subNatNat
+        have hle : (n % (m' + 1) + 1) - (m' + 1) = 0 := by omega
+        simp [hle]
+      rw [hem, hsub]; omega
 
 private theorem dvd_natAbs_sub_of_emod_eq {x y : Int} {m : Nat}
     (h : x % (m : Int) = y % (m : Int)) :
@@ -316,19 +364,19 @@ theorem crt_unique_of_pairwise_coprime
 theorem crt8_pairwise_coprime : PairwiseCoprime crt8Moduli := by
   simp only [crt8Moduli, PairwiseCoprime, List.mem_cons, List.not_mem_nil,
              or_false, forall_eq_or_imp, forall_eq, and_true]
-  repeat (first | constructor | rfl)
+  repeat (first | constructor | rfl | (intro _ h; exact False.elim h))
 
 theorem crt17_pairwise_coprime : PairwiseCoprime crt17Moduli := by
   simp only [crt17Moduli, PairwiseCoprime, List.mem_cons, List.not_mem_nil,
              or_false, forall_eq_or_imp, forall_eq, and_true]
-  repeat (first | constructor | rfl)
+  repeat (first | constructor | rfl | (intro _ h; exact False.elim h))
 
 theorem crt17_prod_gt_ozaki_bound :
     prodList crt17Moduli > 2 * 256 * ((p61 - 1) / 2) ^ 2 := by
   have hp : prodList crt17Moduli =
       256 * 255 * 253 * 251 * 247 * 241 * 239 * 233 * 229 *
       227 * 223 * 211 * 199 * 197 * 193 * 191 * 181 := by
-    simp [crt17Moduli, prodList, Nat.mul_assoc]
+    simp [crt17Moduli, prodList]
   have hrhs : 2 * 256 * ((p61 - 1) / 2) ^ 2 = 2 * 256 * ((2287828610704211969 - 1) / 2) ^ 2 := rfl
   rw [hp, hrhs]
   omega
@@ -410,7 +458,7 @@ theorem mulPhi81_monomial_reduction_sound (u v : Fin 54) (x : Int) :
         have h81_eq : x ^ 81 = x ^ 27 * (x ^ 27 * x ^ 27) := by
           rw [← h54_eq, ← Int.pow_add]
         rw [h54_eq, h81_eq]
-        simp only [Int.sub_mul, Int.mul_add, Int.one_mul, Int.mul_one, Int.mul_assoc]
+        simp only [Int.sub_mul, Int.mul_add, Int.one_mul, Int.mul_one]
         omega
       calc
         x ^ e = x ^ ((e - 81) + 81) := by rw [he81]
@@ -437,9 +485,9 @@ theorem phi81_monomial_constant_term_lookup (k : Fin 54) :
       apply finSum_eq_zero
       intro v
       by_cases hv : 27 < v.val
-      · have h54 : 0 + v.val < 54 := by have := v.isLt; omega
-        have hne0 : 0 + v.val ≠ 0 := by omega
-        simp [hv, h54, hne0]
+      · have hv0 : v.val ≠ 0 := by omega
+        have hlt54 : v.val < 54 := v.isLt
+        simp [hv, hv0, hlt54]
       · simp [hv]
     · by_cases hk27 : k.val = 27
       · simp only [hk27, or_true, ↓reduceIte]
@@ -448,9 +496,9 @@ theorem phi81_monomial_constant_term_lookup (k : Fin 54) :
         by_cases hv : 27 < v.val
         · have hnot54 : ¬ (27 + v.val < 54) := by omega
           have h81 : 27 + v.val < 81 := by have := v.isLt; omega
-          have h1 : 27 + v.val - 27 ≠ 0 := by omega
+          have hv0 : v.val ≠ 0 := by omega
           have h2 : 27 + v.val - 54 ≠ 0 := by omega
-          simp [hv, hnot54, h81, h1, h2]
+          simp [hv, hnot54, h81, hv0, h2]
         · simp [hv]
       · by_cases hlt27 : k.val < 27
         · have hor : ¬ (k.val = 0 ∨ k.val = 27) := by omega
@@ -465,8 +513,8 @@ theorem phi81_monomial_constant_term_lookup (k : Fin 54) :
             have hvv : v.val ≠ 54 - k.val := fun hv_eq => hv_ne (Fin.ext hv_eq)
             by_cases hv_gt : 27 < v.val
             · by_cases he54 : k.val + v.val < 54
-              · have hne0 : k.val + v.val ≠ 0 := by omega
-                simp [hv_gt, he54, hne0]
+              · have hv0 : v.val ≠ 0 := by omega
+                simp [hv_gt, he54, hk0, hv0]
               · have he81 : k.val + v.val < 81 := by have := v.isLt; omega
                 have h1 : k.val + v.val - 27 ≠ 0 := by omega
                 have h2 : k.val + v.val - 54 ≠ 0 := by omega
@@ -583,7 +631,6 @@ theorem adjoint_projected_gdn_step_identity
       matInner S0 (A 0) +
       rangeSum T (fun t => β t * matInner (outerProd (k t) (u t)) (A (t + 1))) := by
   intro S A
-  -- Telescoping invariant: ∑_{t < n} (⟨S_{t+1}, A_{t+1}⟩ - ⟨S_t, A_t⟩) = ⟨S_n, A_n⟩ - ⟨S_0, A_0⟩
   have htele : ∀ n : Nat, n ≤ T →
       matInner (S n) (A n) + rangeSum n (fun t => matInner (S t) (M t)) =
         matInner S0 (A 0) +
@@ -597,7 +644,7 @@ theorem adjoint_projected_gdn_step_identity
       have hn_lt : n < T := by omega
       have hAn : A n = addMat (scaleMat (α n) (A (n + 1))) (M n) := by
         dsimp [A]
-        unfold gdnAdjointStep
+        conv => lhs; unfold gdnAdjointStep
         simp [hn_lt]
       have hSn : S (n + 1) = addMat (scaleMat (α n) (S n)) (scaleMat (β n) (outerProd (k n) (u n))) :=
         rfl
@@ -612,7 +659,7 @@ theorem adjoint_projected_gdn_step_identity
   have hT := htele T (Nat.le_refl T)
   have hAT : A T = zeroMat := by
     dsimp [A]
-    unfold gdnAdjointStep
+    conv => lhs; unfold gdnAdjointStep
     simp
   rw [hAT, matInner_zero_right] at hT
   omega
@@ -621,6 +668,16 @@ theorem adjoint_projected_gdn_step_identity
     (`A_{T+1} = 0`, `A_s = α_s A_{s+1} + M_s` for `1 ≤ s ≤ T`, and `A_0 = α_0 A_1`). -/
 def gdnAdjointPost {d : Nat} (T : Nat) (α : Nat → Int) (M : Nat → Mat d) : Nat → Mat d :=
   gdnAdjointStep (T + 1) α (fun s => if s = 0 then zeroMat else M s)
+
+private theorem rangeSum_succ_shift (f : Nat → Int) : ∀ n : Nat,
+    rangeSum (n + 1) (fun s => if s = 0 then 0 else f (s - 1)) = rangeSum n f
+  | 0 => by simp [rangeSum]
+  | n + 1 => by
+    change rangeSum (n + 1) (fun s => if s = 0 then 0 else f (s - 1)) +
+             (if n + 1 = 0 then 0 else f ((n + 1) - 1)) = rangeSum n f + f n
+    rw [rangeSum_succ_shift f n]
+    have hsub : (n + 1) - 1 = n := by omega
+    simp [hsub]
 
 /-- **Universal Theorem 5 (`adjoint_projected_gdn_identity`)**: Backward adjoint identity for
     post-update probes `∑_{t < T} ⟨S_{t+1}, M_{t+1}⟩` over ANY horizon `T` and dimension `d`. -/
@@ -634,29 +691,32 @@ theorem adjoint_projected_gdn_identity
       rangeSum T (fun t => β t * matInner (outerProd (k t) (u t)) (A (t + 1))) := by
   intro S A
   let M' : Nat → Mat d := fun s => if s = 0 then zeroMat else M s
-  have hstep := adjoint_projected_gdn_step_identity (T + 1) S0 α β k u M'
-  -- Shift LHS sum: rangeSum (T + 1) (t ↦ ⟨S_t, M'_t⟩) = 0 + rangeSum T (t ↦ ⟨S_{t+1}, M_{t+1}⟩)
   have hlhs : rangeSum (T + 1) (fun s => matInner (S s) (M' s)) =
       rangeSum T (fun t => matInner (S (t + 1)) (M (t + 1))) := by
-    induction T with
-    | zero =>
-      simp [rangeSum, M', matInner_zero_right]
-    | succ T ih =>
-      -- Note M' independent of T!
-      simp only [rangeSum] at ih ⊢
-      rw [ih]
-      simp [M']
-  -- Last term t = T of RHS vanishes because A (T + 1) = 0!
+    have hcongr : rangeSum (T + 1) (fun s => matInner (S s) (M' s)) =
+        rangeSum (T + 1) (fun s => if s = 0 then 0 else matInner (S ((s - 1) + 1)) (M ((s - 1) + 1))) := by
+      apply rangeSum_congr
+      intro s _
+      by_cases hs0 : s = 0
+      · subst hs0; simp [M', matInner_zero_right]
+      · have hs_eq : (s - 1) + 1 = s := by omega
+        simp [hs0, M', hs_eq]
+    rw [hcongr, rangeSum_succ_shift (fun t => matInner (S (t + 1)) (M (t + 1))) T]
   have hAT1 : A (T + 1) = zeroMat := by
     dsimp [A, gdnAdjointPost]
-    unfold gdnAdjointStep
+    conv => lhs; unfold gdnAdjointStep
     simp
   have hrhs :
       rangeSum (T + 1) (fun t => β t * matInner (outerProd (k t) (u t)) (A (t + 1))) =
       rangeSum T (fun t => β t * matInner (outerProd (k t) (u t)) (A (t + 1))) := by
     simp [rangeSum, hAT1, matInner_zero_right]
-  dsimp [A, gdnAdjointPost] at hrhs ⊢
-  omega
+  have hstep := adjoint_projected_gdn_step_identity (T + 1) S0 α β k u M'
+  dsimp only at hstep
+  change rangeSum (T + 1) (fun t => matInner (S t) (M' t)) =
+    matInner S0 (A 0) +
+      rangeSum (T + 1) (fun t => β t * matInner (outerProd (k t) (u t)) (A (t + 1))) at hstep
+  rw [hlhs, hrhs] at hstep
+  exact hstep
 
 /-- Rank-1 probe reduction: `⟨k ⊗ uᵀ, A⟩_F = ⟨k, A u⟩`, eliminating intermediate `d × d` matrices. -/
 theorem matInner_outerProd_eq_vecDot_matVec {d : Nat} (k u : Fin d → Int) (A : Mat d) :
@@ -678,8 +738,15 @@ theorem adjoint_rank1_probe_matvec_step
     let M_t := addMat (outerProd q_t lam_t) (outerProd k_next mu_next)
     matVec (addMat (scaleMat α_t A_next) M_t) v i =
       α_t * matVec A_next v i + vecDot lam_t v * q_t i + vecDot mu_next v * k_next i := by
+  intro M_t
+  dsimp only [M_t]
   unfold matVec addMat scaleMat outerProd vecDot
-  rw [finSum_add, finSum_add]
+  have hdist :
+      (finSum fun j : Fin d => (α_t * A_next i j + (q_t i * lam_t j + k_next i * mu_next j)) * v j) =
+      (finSum fun j : Fin d => α_t * A_next i j * v j + (q_t i * lam_t j * v j + k_next i * mu_next j * v j)) := by
+    apply finSum_congr; intro j
+    rw [Int.add_mul, Int.add_mul]
+  rw [hdist, finSum_add, finSum_add]
   have h1 : finSum (fun j : Fin d => α_t * A_next i j * v j) =
       α_t * finSum (fun j : Fin d => A_next i j * v j) := by
     rw [← finSum_mul_left]
@@ -695,5 +762,6 @@ theorem adjoint_rank1_probe_matvec_step
     apply finSum_congr; intro j
     rw [Int.mul_assoc, Int.mul_comm (k_next i), Int.mul_assoc]
   rw [h1, h2, h3]
+  omega
 
 end Hfhss
