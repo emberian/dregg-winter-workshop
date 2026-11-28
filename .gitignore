@@ -1,0 +1,6 @@
+/target/
+/lean/.lake/
+*.olean
+*.ilean
+*.c
+.DS_Store
