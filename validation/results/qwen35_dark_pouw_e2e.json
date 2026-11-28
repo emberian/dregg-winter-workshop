@@ -1,0 +1,66 @@
+{
+  "workload": "Qwen/Qwen3.5-0.8B-Base Layer-0 SwiGLU MLP (3-Custodian Threshold RLWE + Verifiable DPF Splines + Dark-PoUW)",
+  "tile_r": 128,
+  "threads": 12,
+  "prompt_tokens_total": 40,
+  "rows_pad": 2432,
+  "custodian_key_l1_norms": [544, 529, 500],
+  "checkpoint_load_s": 0.5735,
+  "swiglu_cosine_vs_bf16_f32": 0.99981992,
+  "swiglu_max_abs_diff": 0.004785,
+  "ciphertext_uniformity": {
+    "samples": 40960,
+    "quantile_chi2_df255": 245.8000,
+    "quantile_z_score": -0.4074,
+    "quantile_entropy_bits": 7.995699,
+    "plane0_chi2_df250": 266.8726,
+    "plane0_entropy_bits": 7.966855
+  },
+  "totals_ms": {
+    "e2e_total_ms": 17744.234,
+    "rmsnorm_3pc_ms": 39.124,
+    "silu_3pc_ms": 9552.270,
+    "hadamard_3pc_ms": 72.710,
+    "rescale_3pc_ms": 112.571,
+    "encrypt_3pc_ms": 270.512,
+    "miner_expand_ms": 213.167,
+    "miner_commit_ms": 75.260,
+    "bare6_gemm_ms": 1659.005,
+    "miner_noise9_ms": 620.548,
+    "miner_fused_gemm_ts256_9_ms": 2711.193,
+    "miner_skinny_denoise9_ms": 599.204,
+    "miner_solve9_wall_ms": 3930.945,
+    "stacked_cheater9_wall_ms": 3158.387,
+    "aggregate_c_eff_ratio": 1.244605,
+    "prove_winning_tile_ms": 1.855,
+    "verify_winning_tile_ms": 1.769,
+    "crt9_reconstruct_ms": 1450.356,
+    "freivalds_ext5_full_hash_ms": 226.736,
+    "distributed_decrypt_3pc_ms": 1796.960
+  },
+  "wan_bytes": {
+    "weight_upload_bytes": 0,
+    "rlwe_act_upload_bytes": 1105984,
+    "miner_6plane_download_bytes": 119537664,
+    "proofs_cbor_bytes": 21343,
+    "proofs_flat_bytes": 21244,
+    "rmsnorm_dpf_key_bytes": 18240,
+    "silu_dpf_key_bytes": 65372160
+  },
+  "wire_framing_comparison": {
+    "proof_dcbor_bytes": 7093, "proof_dcbor_enc_us": 14.292, "proof_dcbor_dec_us": 4.334,
+    "proof_flat_bytes": 7060, "proof_flat_enc_us": 0.834, "proof_flat_dec_us": 6.084,
+    "act_ct_dcbor_uint_bytes": 368687, "act_ct_dcbor_enc_us": 263.459, "act_ct_dcbor_dec_us": 258.000,
+    "act_ct_flat_u48_bytes": 245804, "act_ct_flat_enc_us": 22.292, "act_ct_flat_dec_us": 30.458
+  },
+  "prompts": [
+    {"name": "france_capital", "prompt": "The capital of France is", "tokens": 5, "top1_id": 11751, "top1_token": " Paris", "clear_logit": 16.2758, "dark_logit": 16.2776, "logit_cosine_248k": 0.99999587},
+    {"name": "pqc_lwe", "prompt": "In post-quantum cryptography, Learning With Errors relies on", "tokens": 12, "top1_id": 279, "top1_token": " the", "clear_logit": 18.1022, "dark_logit": 18.1069, "logit_cosine_248k": 0.99999213},
+    {"name": "clinical_audit", "prompt": "Clinical audit note: Patient troponin is elevated and ECG shows ST-segment elevation consistent with acute myocardial", "tokens": 23, "top1_id": 3996, "top1_token": " inf", "clear_logit": 21.5137, "dark_logit": 21.4997, "logit_cosine_248k": 0.99999636}
+  ],
+  "projections": [
+    {"label": "layers.0.mlp.gate_proj", "dims": [2432, 1024, 3584], "precommitted_target": 45148868444817, "nonces_tried": 1, "honest_winners": 5, "cheater_winners": 1, "subtiles_per_nonce": 2451456, "upload_bytes": 245792, "download_6p_bytes": 52297728, "proof_cbor_bytes": 7093, "proof_flat_bytes": 7060, "enc_3pc_ms": 55.5890, "expand_ms": 52.6510, "commit_ms": 22.0100, "bare6_ms": 548.8015, "noise9_ms": 181.5702, "mine9_ms": 898.9785, "denoise9_ms": 239.5288, "solve9_wall_ms": 1320.0776, "cheater9_wall_ms": 1001.5822, "c_eff_ratio": 1.317992, "prove_tile_ms": 0.6795, "verify_tile_ms": 0.6480, "crt9_ms": 641.8223, "freivalds_ext5_ms": 80.5896, "dist_decrypt_3pc_ms": 796.5465, "cbor_enc_us": 14.292, "cbor_dec_us": 4.334, "flat_enc_us": 0.834, "flat_dec_us": 6.084},
+    {"label": "layers.0.mlp.up_proj", "dims": [2432, 1024, 3584], "precommitted_target": 45148868444817, "nonces_tried": 1, "honest_winners": 4, "cheater_winners": 4, "subtiles_per_nonce": 2451456, "upload_bytes": 0, "download_6p_bytes": 52297728, "proof_cbor_bytes": 7093, "proof_flat_bytes": 7060, "enc_3pc_ms": 0.0000, "expand_ms": 0.0000, "commit_ms": 17.5072, "bare6_ms": 545.4849, "noise9_ms": 173.9860, "mine9_ms": 910.2632, "denoise9_ms": 239.2434, "solve9_wall_ms": 1323.4926, "cheater9_wall_ms": 1025.1931, "c_eff_ratio": 1.290969, "prove_tile_ms": 0.5965, "verify_tile_ms": 0.5698, "crt9_ms": 630.7205, "freivalds_ext5_ms": 79.3666, "dist_decrypt_3pc_ms": 774.6535, "cbor_enc_us": 11.625, "cbor_dec_us": 9.042, "flat_enc_us": 2.417, "flat_dec_us": 4.833},
+    {"label": "layers.0.mlp.down_proj", "dims": [2432, 3584, 1024], "precommitted_target": 45148868444817, "nonces_tried": 1, "honest_winners": 5, "cheater_winners": 8, "subtiles_per_nonce": 2451456, "upload_bytes": 860192, "download_6p_bytes": 14942208, "proof_cbor_bytes": 7157, "proof_flat_bytes": 7124, "enc_3pc_ms": 214.9228, "expand_ms": 160.5160, "commit_ms": 35.7428, "bare6_ms": 564.7182, "noise9_ms": 264.9917, "mine9_ms": 901.9513, "denoise9_ms": 120.4318, "solve9_wall_ms": 1287.3748, "cheater9_wall_ms": 1131.6120, "c_eff_ratio": 1.137647, "prove_tile_ms": 0.5785, "verify_tile_ms": 0.5512, "crt9_ms": 177.8134, "freivalds_ext5_ms": 66.7795, "dist_decrypt_3pc_ms": 225.7600, "cbor_enc_us": 12.667, "cbor_dec_us": 9.084, "flat_enc_us": 1.208, "flat_dec_us": 1.583}
+  ]
+}

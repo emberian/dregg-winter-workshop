@@ -247,8 +247,12 @@ pub fn freivalds_mod_p61_ext5(
     }
     let mut h = Ts::new(ds::FREIVALDS);
     h.absorb(context_bind).absorb_u32(m as u32).absorb_u32(k as u32).absorb_u32(n as u32);
-    for &x in c_q.iter().step_by((c_q.len() / 256).max(1)) {
-        h.absorb_u64(x);
+    let mut raw_buf = [0u8; 4096];
+    for chunk in c_q.chunks(512) {
+        for (idx, &x) in chunk.iter().enumerate() {
+            raw_buf[8 * idx..8 * (idx + 1)].copy_from_slice(&x.to_le_bytes());
+        }
+        h.absorb(&raw_buf[..8 * chunk.len()]);
     }
     let v = sample_ext5_vec(&mut h.reader(), n);
     let bv = matvec_p61_ext5(b_q, k, n, &v);

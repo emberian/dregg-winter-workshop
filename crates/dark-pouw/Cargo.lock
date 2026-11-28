@@ -3,9 +3,14 @@
 version = 4
 
 [[package]]
+name = "dark-nonlin"
+version = "0.1.0"
+
+[[package]]
 name = "dark-pouw"
 version = "0.1.0"
 dependencies = [
+ "dark-nonlin",
  "hfhss-benches",
 ]
 

@@ -176,16 +176,26 @@ impl SeededActCt {
         8 * (self.b_tok + RING_N) * self.k
     }
 
-    pub fn encrypt(ctx: &RingCtx, sk: &SecretKey, m_act: &[i64], b_tok: usize, k: usize, delta: u64, seed_a: Digest) -> Self {
+    pub fn encrypt(
+        ctx: &RingCtx,
+        sk: &SecretKey,
+        m_act: &[i64],
+        b_tok: usize,
+        k: usize,
+        delta: u64,
+        seed_a: Digest,
+        seed_e: Digest,
+    ) -> Self {
         assert!(b_tok <= RING_N && m_act.len() == b_tok * k);
+        assert_ne!(seed_a, seed_e, "RLWE secret noise seed_e must be independent of public seed_a");
         let cols = par_map(k, |col| {
             let mut ha = Ts::new(ds::KEYGEN);
             ha.absorb(&seed_a).absorb(b"a_col").absorb_u32(col as u32);
             let mut sta = ha.reader();
             let a_col: Vec<u64> = (0..RING_N).map(|_| sta.next_below(Q)).collect();
             let sa = ctx.mul(&sk.s, &a_col);
-            let mut he = Ts::new(ds::KEYGEN);
-            he.absorb(&seed_a).absorb(b"e_col").absorb_u32(col as u32);
+            let mut he = Ts::new(ds::NOISE);
+            he.absorb(&seed_e).absorb(b"rlwe_e_col").absorb(&seed_a).absorb_u32(col as u32);
             let mut ste = he.reader();
             (0..b_tok)
                 .map(|row| {
