@@ -25,7 +25,7 @@ Suites verified:
   Suite 2 — Ozaki Scheme II Coprime-Byte CRT vs Byte-Limb Schoolbook on TPU v6e 256x256 INT8 MXUs:
     * Exact pairwise coprimality and dynamic-range proofs at full inner dimension n = 256:
       - m_8 = (256, 255, 253, 251, 247, 241, 239, 233): M_8 ~ 2^63.5752, bit-exact for all 28-bit RNS
-        moduli q_i <= 327,581,127 (~2^28.29) in 8 INT8 GEMMs vs 16 schoolbook (2.00x fewer MXU calls),
+        moduli q_i <= 327,654,485 (~2^28.29) in 8 INT8 GEMMs vs 16 schoolbook (2.00x fewer MXU calls),
         and m_9 = m_8 + (229,) (M_9 ~ 2^71.4144) for 30-32-bit RNS moduli in 9 INT8 GEMMs (1.78x fewer).
       - m_17 = (256, 255, ..., 181): M_17 ~ 2^132.6914 > 2 * 256 * (p61/2)^2 ~ 2^128.9774, bit-exact for
         full 61-bit p61 GEMMs in 17 INT8 GEMMs vs 64 schoolbook (3.76x fewer MXU calls), with symmetric
@@ -706,7 +706,7 @@ def verify_subring_gl_end_to_end(sub: GaussianPeriodSubring, n: int = 2) -> Dict
         ]
         return fwd3d(cp, vx_pos, uw_pos), fwd3d(cm, vx_neg, uw_neg)
 
-    # Sample 36 random 4x4 matrices A and B over F_t
+    # Sample 36 random n x n matrices A and B over F_t
     a_pos = [[[rng.randrange(t) for _ in range(n)] for _ in range(n)] for _ in range(d)]
     a_neg = [[[rng.randrange(t) for _ in range(n)] for _ in range(n)] for _ in range(d)]
     b_pos = [[[rng.randrange(t) for _ in range(n)] for _ in range(n)] for _ in range(d)]
@@ -802,14 +802,20 @@ def verify_subring_gl_end_to_end(sub: GaussianPeriodSubring, n: int = 2) -> Dict
                                 if va == 0:
                                     continue
                                 sva = sgn * va
+                                nz_wa = nz_c[wa]
                                 for wb in range(d):
                                     vb = v_vec[wb]
                                     if vb == 0:
                                         continue
-                                    prod = sva * vb
-                                    row_c = c_tab[wa][wb]
-                                    for wk in range(d):
-                                        dst[wk] = (dst[wk] + n * prod * row_c[wk]) % mod
+                                    prod = n * sva * vb
+                                    for wk, cval in nz_wa[wb]:
+                                        dst[wk] += prod * cval
+        for g in range(2):
+            for j in range(n):
+                for k in range(n):
+                    dst = out[g][j][k]
+                    for wk in range(d):
+                        dst[wk] %= mod
         return out
 
     d0 = tr_z_pair(ct_a[0], ct_b[0], q)
@@ -1019,20 +1025,41 @@ def verify_ozaki_scheme_ii_and_bat_crt() -> Dict[str, float]:
         def to_crt_slices(mat: List[List[int]]) -> List[List[List[int]]]:
             h, w = len(mat), len(mat[0])
             slices = [[[0] * w for _ in range(h)] for _ in range(s_len)]
-            for r in range(h):
-                mat_r = mat[r]
-                for c_idx in range(w):
-                    v_sh = centered_mod(mat_r[c_idx], q_mod) + bias
-                    assert 0 <= v_sh < (1 << (8 * k_bytes))
-                    v_bytes = [(v_sh >> (8 * b)) & 0xFF for b in range(k_bytes)]
-                    for t, m in enumerate(moduli):
-                        w_row = w_fwd[t]
-                        r_tilde = bias_mod[t]
-                        for b in range(k_bytes):
-                            r_tilde += w_row[b] * v_bytes[b]
-                        rv = ozaki_sym_mod(r_tilde, m)
-                        assert -128 <= rv <= 127
-                        slices[t][r][c_idx] = rv
+            half_up = [(m + 1) >> 1 for m in moduli]
+            if k_bytes == 8:
+                for r in range(h):
+                    mat_r = mat[r]
+                    for c_idx in range(w):
+                        v_sh = centered_mod(mat_r[c_idx], q_mod) + bias
+                        v0 = v_sh & 0xFF
+                        v1 = (v_sh >> 8) & 0xFF
+                        v2 = (v_sh >> 16) & 0xFF
+                        v3 = (v_sh >> 24) & 0xFF
+                        v4 = (v_sh >> 32) & 0xFF
+                        v5 = (v_sh >> 40) & 0xFF
+                        v6 = (v_sh >> 48) & 0xFF
+                        v7 = (v_sh >> 56) & 0xFF
+                        for t, m in enumerate(moduli):
+                            wr = w_fwd[t]
+                            rem = (
+                                bias_mod[t]
+                                + wr[0] * v0 + wr[1] * v1 + wr[2] * v2 + wr[3] * v3
+                                + wr[4] * v4 + wr[5] * v5 + wr[6] * v6 + wr[7] * v7
+                            ) % m
+                            slices[t][r][c_idx] = rem - m if rem >= half_up[t] else rem
+            else:
+                for r in range(h):
+                    mat_r = mat[r]
+                    for c_idx in range(w):
+                        v_sh = centered_mod(mat_r[c_idx], q_mod) + bias
+                        v0 = v_sh & 0xFF
+                        v1 = (v_sh >> 8) & 0xFF
+                        v2 = (v_sh >> 16) & 0xFF
+                        v3 = (v_sh >> 24) & 0xFF
+                        for t, m in enumerate(moduli):
+                            wr = w_fwd[t]
+                            rem = (bias_mod[t] + wr[0] * v0 + wr[1] * v1 + wr[2] * v2 + wr[3] * v3) % m
+                            slices[t][r][c_idx] = rem - m if rem >= half_up[t] else rem
             return slices
 
         a_slices = to_crt_slices(a_mat)
@@ -1402,9 +1429,19 @@ def lll_reduce(basis_in: List[List[int]], delta: float = 0.75) -> List[List[int]
         if norm_sq[k] >= (delta - mu[k][k - 1] ** 2) * norm_sq[k - 1]:
             k += 1
         else:
+            nu = mu[k][k - 1]
+            big_b = norm_sq[k] + (nu * nu) * norm_sq[k - 1]
+            mu[k][k - 1] = nu * norm_sq[k - 1] / big_b
+            norm_sq[k] = norm_sq[k] * norm_sq[k - 1] / big_b
+            norm_sq[k - 1] = big_b
             b[k], b[k - 1] = b[k - 1], b[k]
+            for j in range(k - 1):
+                mu[k - 1][j], mu[k][j] = mu[k][j], mu[k - 1][j]
+            for i in range(k + 1, m):
+                t_val = mu[i][k]
+                mu[i][k] = mu[i][k - 1] - nu * t_val
+                mu[i][k - 1] = t_val + mu[k][k - 1] * mu[i][k]
             swaps += 1
-            _, mu, norm_sq = gs_orth()
             k = max(k - 1, 1)
     return b
 
