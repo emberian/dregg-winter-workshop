@@ -58,12 +58,16 @@ pub const FINAL_MAX_ABS: i64 = fold_growth() * LAB_INPUT_INF;
 const _: () = assert!(balanced_coverage(LAB_DECOMP_BITS, LAB_DECOMP_LIMBS) >= FINAL_MAX_ABS as u128);
 const _: () = assert!((2 * FINAL_MAX_ABS as u64) < dsig_field::fp::P / 2);
 
-/// Two's-complement width of every final-witness coefficient on the wire (`FINAL_MAX_ABS < 2^25`).
+/// Widest two's-complement field a final-witness coefficient may use on the wire
+/// (`FINAL_MAX_ABS < 2^25`); `LAB_STOP_WIDTH` prices final rings at this width.
 pub const FINAL_SIGNED_BITS: u32 = 26;
-/// Wire bytes of one final ring (`64 * 26 = 1664` bits, no padding).
-pub const FINAL_RING_BYTES: usize = RING_DIM * FINAL_SIGNED_BITS as usize / 8;
 const _: () = assert!(FINAL_MAX_ABS < 1 << (FINAL_SIGNED_BITS - 1));
-const _: () = assert!(FINAL_RING_BYTES * 8 == RING_DIM * FINAL_SIGNED_BITS as usize);
+
+/// Signed field width the final witness is packed at: `bitlen(max |z|) + 1` (at least `2`).
+pub const fn final_width(max_abs: u64) -> u32 {
+    let len = 64 - max_abs.leading_zeros();
+    (if len == 0 { 1 } else { len }) + 1
+}
 
 /// Fold until the block width is at most this. Another round costs
 /// `a * SIS_RANK + LIN_LANES * (2a - 2) = 66` rings (`32,208` bytes) and saves `bw / 2` final rings of
@@ -91,8 +95,9 @@ pub struct LabradorProof {
     /// Block commitments of the input witness, absorbed before the caller's batching challenges.
     pub initial_blocks: Vec<AkitaCommitment>,
     pub rounds: Vec<LabradorRoundProof>,
-    /// Final folded witness `z` (`||z||_inf <= FINAL_MAX_ABS`), `FINAL_SIGNED_BITS`-bit two's
-    /// complement, coefficient-major, low bit first ([`pack_final_witness`]).
+    /// Final folded witness `z` (`||z||_inf <= FINAL_MAX_ABS`): one width byte
+    /// `w = final_width(||z||_inf) <= FINAL_SIGNED_BITS`, then every coefficient as `w`-bit two's
+    /// complement, low bit first ([`pack_final_witness`]).
     pub final_witness: Vec<u8>,
 }
 
@@ -147,18 +152,32 @@ pub fn unpack_signed(bytes: &[u8], bits: u32, rings: usize) -> Option<Vec<[i64; 
 
 /// Wire encoding of the final witness, or `None` if some `|z| > FINAL_MAX_ABS`.
 pub fn pack_final_witness(z: &[[i64; RING_DIM]]) -> Option<Vec<u8>> {
-    z.iter()
-        .flatten()
-        .all(|v| v.unsigned_abs() <= FINAL_MAX_ABS as u64)
-        .then(|| pack_signed(z, FINAL_SIGNED_BITS))
+    let max_abs = z.iter().flatten().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+    if max_abs > FINAL_MAX_ABS as u64 {
+        return None;
+    }
+    let width = final_width(max_abs);
+    let mut out = vec![width as u8];
+    out.extend(pack_signed(z, width));
+    Some(out)
 }
 
-/// Decode the final witness of `rings` rings: `Shape` on a malformed encoding, `NormBound` on
-/// any coefficient with `|z| > FINAL_MAX_ABS`.
+/// Decode the final witness of `rings` rings. `Shape` on a malformed encoding: wrong length, a
+/// width outside `2..=FINAL_SIGNED_BITS`, or a width other than `final_width` of the decoded
+/// values (so each witness has exactly one encoding); `NormBound` on any `|z| > FINAL_MAX_ABS`.
 pub fn unpack_final_witness(bytes: &[u8], rings: usize) -> Result<Vec<[i64; RING_DIM]>, LabradorError> {
-    let z = unpack_signed(bytes, FINAL_SIGNED_BITS, rings).ok_or(LabradorError::Shape)?;
-    if z.iter().flatten().any(|v| v.unsigned_abs() > FINAL_MAX_ABS as u64) {
+    let (&width, body) = bytes.split_first().ok_or(LabradorError::Shape)?;
+    let width = width as u32;
+    if !(2..=FINAL_SIGNED_BITS).contains(&width) {
+        return Err(LabradorError::Shape);
+    }
+    let z = unpack_signed(body, width, rings).ok_or(LabradorError::Shape)?;
+    let max_abs = z.iter().flatten().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+    if max_abs > FINAL_MAX_ABS as u64 {
         return Err(LabradorError::NormBound);
+    }
+    if final_width(max_abs) != width {
+        return Err(LabradorError::Shape);
     }
     Ok(z)
 }
@@ -600,7 +619,9 @@ mod tests {
             let (crs, lanes, rhs, proof) = prove(n0, n0 as u64);
             assert_eq!(proof.rounds.len(), default_schedule(n0).len());
             let bw = *default_schedule(n0).last().unwrap();
-            assert_eq!(proof.final_witness.len(), bw * FINAL_RING_BYTES);
+            let width = proof.final_witness[0] as usize;
+            assert!(width <= FINAL_SIGNED_BITS as usize);
+            assert_eq!(proof.final_witness.len(), 1 + bw * RING_DIM * width / 8);
             assert!(unpack_final_witness(&proof.final_witness, bw).is_ok());
             verify(&crs, &lanes, rhs, &proof).unwrap();
             let mut bad = rhs;
@@ -688,31 +709,48 @@ mod tests {
             .collect();
         z[0][..4].copy_from_slice(&[FINAL_MAX_ABS, -FINAL_MAX_ABS, -1, 0]);
         let bytes = pack_final_witness(&z).unwrap();
-        assert_eq!(bytes.len(), 5 * FINAL_RING_BYTES);
+        assert_eq!(bytes[0] as u32, FINAL_SIGNED_BITS);
+        assert_eq!(bytes.len(), 1 + 5 * 208);
         assert_eq!(unpack_final_witness(&bytes, 5).unwrap(), z);
+        // Short witnesses shrink: `|z| <= 5` packs at 4 bits per coefficient.
+        let small: Vec<[i64; RING_DIM]> = vec![core::array::from_fn(|k| (k as i64 % 11) - 5); 3];
+        let small_bytes = pack_final_witness(&small).unwrap();
+        assert_eq!(small_bytes.len(), 1 + 3 * 32);
+        assert_eq!(unpack_final_witness(&small_bytes, 3).unwrap(), small);
+        // Non-canonical: the same values at a wider width, a width above 26, an empty string.
+        let mut wide = vec![9u8];
+        wide.extend(pack_signed(&small, 9));
+        assert_eq!(unpack_final_witness(&wide, 3), Err(LabradorError::Shape));
+        let mut too_wide = vec![27u8];
+        too_wide.extend(pack_signed(&small, 27));
+        assert_eq!(unpack_final_witness(&too_wide, 3), Err(LabradorError::Shape));
+        assert_eq!(unpack_final_witness(&[], 0), Err(LabradorError::Shape));
         // An odd width round-trips as well (13-bit fields straddle byte boundaries).
         let z13: Vec<[i64; RING_DIM]> = z.iter().map(|r| r.map(|v| (v << 51) >> 51)).collect();
         assert_eq!(unpack_signed(&pack_signed(&z13, 13), 13, 5).unwrap(), z13);
 
         // Wrong length, and in range for 26 bits but above `FINAL_MAX_ABS`.
-        assert_eq!(unpack_final_witness(&bytes[1..], 5), Err(LabradorError::Shape));
+        assert_eq!(unpack_final_witness(&bytes[..bytes.len() - 1], 5), Err(LabradorError::Shape));
         assert_eq!(unpack_final_witness(&bytes, 4), Err(LabradorError::Shape));
         let mut over = z.clone();
         over[3][7] = FINAL_MAX_ABS + 1;
         assert!(pack_final_witness(&over).is_none());
-        let over_bytes = pack_signed(&over, FINAL_SIGNED_BITS);
-        assert_eq!(unpack_final_witness(&over_bytes, 5), Err(LabradorError::NormBound));
+        let packed26 = |z: &[[i64; RING_DIM]]| {
+            let mut out = vec![FINAL_SIGNED_BITS as u8];
+            out.extend(pack_signed(z, FINAL_SIGNED_BITS));
+            out
+        };
+        assert_eq!(unpack_final_witness(&packed26(&over), 5), Err(LabradorError::NormBound));
         over[3][7] = -(1 << 25);
-        let over_bytes = pack_signed(&over, FINAL_SIGNED_BITS);
-        assert_eq!(unpack_signed(&over_bytes, FINAL_SIGNED_BITS, 5).unwrap()[3][7], -(1 << 25));
-        assert_eq!(unpack_final_witness(&over_bytes, 5), Err(LabradorError::NormBound));
+        assert_eq!(unpack_signed(&packed26(&over)[1..], FINAL_SIGNED_BITS, 5).unwrap()[3][7], -(1 << 25));
+        assert_eq!(unpack_final_witness(&packed26(&over), 5), Err(LabradorError::NormBound));
 
         // Through the verifier: a proof whose final witness decodes above the bound is rejected.
         let (crs, lanes, rhs, proof) = prove(40, 12);
         let mut bad = proof.clone();
         let mut zf = unpack_final_witness(&proof.final_witness, 10).unwrap();
         zf[2][9] = FINAL_MAX_ABS + 3;
-        bad.final_witness = pack_signed(&zf, FINAL_SIGNED_BITS);
+        bad.final_witness = packed26(&zf);
         assert_eq!(verify(&crs, &lanes, rhs, &bad), Err(LabradorError::NormBound));
         let mut short = proof.clone();
         short.final_witness.truncate(proof.final_witness.len() - 1);

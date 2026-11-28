@@ -42,7 +42,7 @@
 //!    digits, so the bound holds for every `u in F_{p61}^n` (caller point or Fiat-Shamir output).
 //!    `binary_norm_bound(n)` / `general_norm_bound(n)` are what `verify_opening_core` checks.
 //!
-//!    No wrap-around mod `p61`: the verifier reads each `w` entry as an `i64` and rejects
+//!    No wrap-around mod `p61`: each `w` entry is a 4-byte `i32` on the wire; the verifier rejects
 //!    `|w| > beta` before reducing. With `beta <= 2^30`:
 //!    * the honest integer sum `M_l^T u_b` stays in `[-beta, beta]`, so its residue equals the
 //!      mod-`p` product and `A w == T_l u_b (mod p)` holds exactly;
@@ -96,11 +96,11 @@
 //!    coordinate claims before the batching scalars; the folded vectors of the booleanity
 //!    opening before returning, so challenges a caller draws afterwards depend on them.
 
-use dsig_field::poly::{eq_eval, eq_table};
+use dsig_field::poly::{eq_eval, eq_table, fold_into};
 use dsig_field::rng::XofRng;
-use dsig_field::{Ext5, Fp, Transcript};
+use dsig_field::{Ext5, Fp, Transcript, par};
 
-use crate::sumcheck::{prove_product, verify_product};
+use crate::sumcheck::verify_product;
 
 /// SIS output rows of the binary path, and the floor of the general path (`768` `Fp61`
 /// elements per column image).
@@ -228,32 +228,34 @@ impl RowSisKey {
         t.absorb(b"rowsis/key", &buf);
     }
 
-    /// Compute `A * w mod p61` (`w` has length `self.cols`) returning a `kappa`-vector.
-    pub fn mul_vec_i64(&self, w: &[i64]) -> Vec<Fp> {
+    /// Compute `A * w mod p61` (`w` has length `self.cols`) returning a `kappa`-vector: one `i128`
+    /// lane per output and one reduction per output (`|w_j a_j| < 2^31 * 2^61 = 2^92`, and the
+    /// key holds `kappa * cols < 2^35` elements, so `|sum| < 2^127`).
+    pub fn mul_vec_i32(&self, w: &[i32]) -> Vec<Fp> {
         assert_eq!(w.len(), self.cols);
-        let mut out = vec![Fp::ZERO; self.kappa];
+        debug_assert!(self.cols < 1 << 35);
+        let mut acc = vec![0i128; self.kappa];
         for (j, &wj) in w.iter().enumerate() {
-            if wj == 0 {
-                continue;
-            }
-            let col = self.col(j);
-            if wj == 1 {
-                for (o, &a) in out.iter_mut().zip(col) {
-                    *o += a;
-                }
-            } else if wj == -1 {
-                for (o, &a) in out.iter_mut().zip(col) {
-                    *o -= a;
-                }
-            } else {
-                let coeff = i64_to_fp(wj);
-                for (o, &a) in out.iter_mut().zip(col) {
-                    *o += a * coeff;
-                }
-            }
+            saxpy_i128(&mut acc, wj as i64, self.col(j));
         }
-        out
+        acc.into_iter().map(fp_from_i128).collect()
     }
+}
+
+/// `acc += c * col` over `i128` lanes (no reduction).
+#[inline(always)]
+fn saxpy_i128(acc: &mut [i128], c: i64, col: &[Fp]) {
+    let c = c as i128;
+    for (a, &x) in acc.iter_mut().zip(col) {
+        *a += c * x.value() as i128;
+    }
+}
+
+/// Residue of an `i128` with `|x| < 2^127` (one `reduce128`).
+#[inline(always)]
+fn fp_from_i128(x: i128) -> Fp {
+    let m = Fp::from_u128(x.unsigned_abs());
+    if x < 0 { -m } else { m }
 }
 
 /// Residue of `x` mod `p61` (defined for every `i64`, including `i64::MIN`).
@@ -275,15 +277,18 @@ pub fn fp_to_centered_i64(v: Fp) -> i64 {
     }
 }
 
-/// Balanced base-`2^8` decomposition of `v in F_{p61}` into `8` digits in `[-127, 128]`.
-pub fn decompose_base256_signed(v: Fp) -> [i64; RADIX_DIGITS] {
+/// Balanced base-`2^8` decomposition of `v in F_{p61}` into `8` digits in `[-127, 128]`
+/// (`cur & 255` is `rem_euclid(256)` in two's complement).
+pub fn decompose_base256_signed(v: Fp) -> [i16; RADIX_DIGITS] {
     let mut cur = fp_to_centered_i64(v);
-    let mut digits = [0i64; RADIX_DIGITS];
+    let mut digits = [0i16; RADIX_DIGITS];
     for d in &mut digits {
-        let rem = cur.rem_euclid(1 << RADIX_BITS);
-        let signed = if rem > DIGIT_BOUND { rem - (1 << RADIX_BITS) } else { rem };
-        *d = signed;
-        cur = (cur - signed) >> RADIX_BITS;
+        let mut rem = cur & ((1 << RADIX_BITS) - 1);
+        if rem > DIGIT_BOUND {
+            rem -= 1 << RADIX_BITS;
+        }
+        *d = rem as i16;
+        cur = (cur - rem) >> RADIX_BITS;
     }
     debug_assert_eq!(cur, 0);
     digits
@@ -379,10 +384,14 @@ pub struct RowSisFpState {
     pub rows: usize,
     pub cols: usize,
     /// `digits[l]` (`l in 0..RADIX_DIGITS`) holds `rows * cols` signed digits in `[-127, 128]`.
-    pub digits: [Vec<i64>; RADIX_DIGITS],
+    pub digits: [Vec<i16>; RADIX_DIGITS],
 }
 
 /// Commit a general `Fp61` witness matrix (`rows * cols` row-major) via 8-digit signed base-`2^8` Row-SIS.
+///
+/// Rows are independent: each worker keeps one `i128` lane per `(digit, output)` and reduces
+/// once per output (`|d a| <= 2^7 * 2^61`, so `|sum| <= cols * 2^68 < 2^127` for any `cols`
+/// whose `kappa * cols` key fits in memory).
 pub fn commit_fp(
     key: &RowSisKey,
     rows: usize,
@@ -396,24 +405,26 @@ pub fn commit_fp(
     if key.kappa != kappa {
         return Err(RowSisError::Shape);
     }
-    let mut digits: [Vec<i64>; RADIX_DIGITS] = std::array::from_fn(|_| vec![0i64; rows * cols]);
-    let mut limbs: Vec<Vec<Fp>> = (0..RADIX_DIGITS).map(|_| vec![Fp::ZERO; kappa * rows]).collect();
-    for r in 0..rows {
+    debug_assert!(cols < 1 << 59);
+    let per_row: Vec<(Vec<i16>, Vec<Fp>)> = par::map_range(rows, 1, |r| {
+        let mut row_digits = vec![0i16; RADIX_DIGITS * cols];
+        let mut acc = vec![0i128; RADIX_DIGITS * kappa];
         for j in 0..cols {
             let ds = decompose_base256_signed(matrix[r * cols + j]);
-            let a_col = key.col(j);
-            for l in 0..RADIX_DIGITS {
-                let dl = ds[l];
-                digits[l][r * cols + j] = dl;
-                if dl == 0 {
-                    continue;
-                }
-                let coeff = i64_to_fp(dl);
-                let t_row = &mut limbs[l][r * kappa..(r + 1) * kappa];
-                for (dst, &a) in t_row.iter_mut().zip(a_col) {
-                    *dst += a * coeff;
-                }
+            let col = key.col(j);
+            for (l, &d) in ds.iter().enumerate() {
+                row_digits[l * cols + j] = d;
+                saxpy_i128(&mut acc[l * kappa..(l + 1) * kappa], d as i64, col);
             }
+        }
+        (row_digits, acc.into_iter().map(fp_from_i128).collect())
+    });
+    let mut digits: [Vec<i16>; RADIX_DIGITS] = std::array::from_fn(|_| Vec::with_capacity(rows * cols));
+    let mut limbs: Vec<Vec<Fp>> = (0..RADIX_DIGITS).map(|_| Vec::with_capacity(kappa * rows)).collect();
+    for (row_digits, t_row) in &per_row {
+        for l in 0..RADIX_DIGITS {
+            digits[l].extend_from_slice(&row_digits[l * cols..(l + 1) * cols]);
+            limbs[l].extend_from_slice(&t_row[l * kappa..(l + 1) * kappa]);
         }
     }
     Ok((
@@ -431,7 +442,7 @@ pub fn commit_fp(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowSisOpening {
     /// `folded[l][b]` (`l` in `0..num_limbs`, `b` in `0..RADIX_DIGITS`) has length `cols`.
-    pub folded: Vec<[Vec<i64>; RADIX_DIGITS]>,
+    pub folded: Vec<[Vec<i32>; RADIX_DIGITS]>,
 }
 
 impl RowSisOpening {
@@ -443,7 +454,8 @@ impl RowSisOpening {
             .sum()
     }
 
-    /// Absorb every folded vector (as little-endian `i64`s, one framed message per `(l, b)`).
+    /// Absorb every folded vector (as little-endian `i32`s, exactly the bytes [`Self::size_bytes`]
+    /// charges, one framed message per `(l, b)`).
     pub fn bind_to_transcript(&self, t: &mut Transcript) {
         t.absorb(b"rowsis/folded/limbs", &(self.folded.len() as u64).to_le_bytes());
         let mut buf = Vec::new();
@@ -460,9 +472,9 @@ impl RowSisOpening {
 }
 
 /// Decompose a row vector `u_row in F_{p61}^rows` into `8` signed base-`2^8` digit vectors.
-fn decompose_row_challenge(u_row: &[Fp]) -> [Vec<i64>; RADIX_DIGITS] {
+fn decompose_row_challenge(u_row: &[Fp]) -> [Vec<i16>; RADIX_DIGITS] {
     let rows = u_row.len();
-    let mut out: [Vec<i64>; RADIX_DIGITS] = std::array::from_fn(|_| vec![0i64; rows]);
+    let mut out: [Vec<i16>; RADIX_DIGITS] = std::array::from_fn(|_| vec![0i16; rows]);
     for (r, &u) in u_row.iter().enumerate() {
         let ds = decompose_base256_signed(u);
         for b in 0..RADIX_DIGITS {
@@ -472,46 +484,53 @@ fn decompose_row_challenge(u_row: &[Fp]) -> [Vec<i64>; RADIX_DIGITS] {
     out
 }
 
-/// Compute `T_l * u_b mod p61` (`kappa` elements) where `t_limb` has length `kappa * rows`.
-fn fold_commitment_limb(t_limb: &[Fp], kappa: usize, rows: usize, u_b: &[i64]) -> Vec<Fp> {
-    let mut acc = vec![Fp::ZERO; kappa];
-    for r in 0..rows {
-        let ur = u_b[r];
-        if ur == 0 {
-            continue;
-        }
-        let coeff = i64_to_fp(ur);
-        let t_row = &t_limb[r * kappa..(r + 1) * kappa];
-        for (dst, &tv) in acc.iter_mut().zip(t_row) {
-            *dst += tv * coeff;
-        }
+/// Compute `T_l * u_b mod p61` (`kappa` elements) where `t_limb` has length `kappa * rows`:
+/// `i128` lanes, one reduction per output (`|u t| < 2^7 * 2^61`, `rows <= 2^16`).
+fn fold_commitment_limb(t_limb: &[Fp], kappa: usize, rows: usize, u_b: &[i16]) -> Vec<Fp> {
+    let mut acc = vec![0i128; kappa];
+    for (r, &ur) in u_b.iter().enumerate().take(rows) {
+        saxpy_i128(&mut acc, ur as i64, &t_limb[r * kappa..(r + 1) * kappa]);
     }
-    acc
+    acc.into_iter().map(fp_from_i128).collect()
 }
 
-/// Fold one digit matrix `m` (`rows * cols`, row-major) against the digits of `u_row`, returning
-/// `[M^T u_b]_b` and `sum_b 2^{8b} <M^T u_b, u_col>`.
-fn fold_digit_matrix(rows: usize, cols: usize, m: &[i64], u_digits: &[Vec<i64>; RADIX_DIGITS], u_col: &[Ext5]) -> ([Vec<i64>; RADIX_DIGITS], Ext5) {
+/// `<w, u_col>` for an integer vector `w` (`|w| < 2^31 < p`).
+fn dot_col_i32(w: &[i32], u_col: &[Ext5]) -> Ext5 {
+    w.iter().zip(u_col).map(|(&wj, &cj)| cj.mul_base(i64_to_fp(wj as i64))).sum()
+}
+
+/// Fold one digit matrix `m` (`rows * cols`, row-major, small integer entries) against the digits
+/// of `u_row`, returning `[M^T u_b]_b` and `sum_b 2^{8b} <M^T u_b, u_col>`. `Err` if a folded
+/// entry leaves the `i32` wire range (only possible for a state with oversized digits).
+fn fold_digit_matrix<T: Copy + Into<i64>>(
+    rows: usize,
+    cols: usize,
+    m: &[T],
+    u_digits: &[Vec<i16>; RADIX_DIGITS],
+    u_col: &[Ext5],
+) -> Result<([Vec<i32>; RADIX_DIGITS], Ext5), RowSisError> {
     let radix = Fp::new(1 << RADIX_BITS);
-    let mut limb_vecs: [Vec<i64>; RADIX_DIGITS] = std::array::from_fn(|_| vec![0i64; cols]);
     let mut pow_b = Fp::ONE;
     let mut eval = Ext5::ZERO;
-    for (w, ub) in limb_vecs.iter_mut().zip(u_digits) {
-        for r in 0..rows {
-            let ur = ub[r];
-            if ur == 0 {
-                continue;
-            }
-            let row_slice = &m[r * cols..(r + 1) * cols];
-            for (wj, &mj) in w.iter_mut().zip(row_slice) {
-                *wj += mj * ur;
+    let mut wide = vec![0i64; cols];
+    let mut out: [Vec<i32>; RADIX_DIGITS] = std::array::from_fn(|_| Vec::new());
+    for (b, ub) in u_digits.iter().enumerate() {
+        wide.fill(0);
+        for (r, &ur) in ub.iter().enumerate().take(rows) {
+            let ur = ur as i64;
+            for (wj, &mj) in wide.iter_mut().zip(&m[r * cols..(r + 1) * cols]) {
+                *wj += mj.into() * ur;
             }
         }
-        let dot_col: Ext5 = w.iter().zip(u_col).map(|(&wj, &cj)| cj.mul_base(i64_to_fp(wj))).sum();
-        eval += dot_col.mul_base(pow_b);
+        let w: Vec<i32> = wide.iter().map(|&x| i32::try_from(x)).collect::<Result<_, _>>().map_err(|_| {
+            let observed = wide.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+            RowSisError::NormOverflow { limb: 0, chal_digit: b, observed, limit: i32::MAX as u64 }
+        })?;
+        eval += dot_col_i32(&w, u_col).mul_base(pow_b);
         pow_b *= radix;
+        out[b] = w;
     }
-    (limb_vecs, eval)
+    Ok((out, eval))
 }
 
 /// Prove evaluation `<M * u_col, u_row>` of a general `Fp61` `rows x cols` matrix
@@ -537,8 +556,13 @@ pub fn open_fp(
     let mut folded = Vec::with_capacity(RADIX_DIGITS);
     let mut eval = Ext5::ZERO;
     let mut pow_l = Fp::ONE;
-    for m_l in &state.digits {
-        let (limb_vecs, e) = fold_digit_matrix(comm.rows, comm.cols, m_l, &u_digits, u_col);
+    for (l, m_l) in state.digits.iter().enumerate() {
+        let (limb_vecs, e) = fold_digit_matrix(comm.rows, comm.cols, m_l, &u_digits, u_col).map_err(|e| match e {
+            RowSisError::NormOverflow { chal_digit, observed, limit, .. } => {
+                RowSisError::NormOverflow { limb: l, chal_digit, observed, limit }
+            }
+            other => other,
+        })?;
         eval += e.mul_base(pow_l);
         folded.push(limb_vecs);
         pow_l *= radix_l;
@@ -583,7 +607,7 @@ pub fn verify_opening_core(
             if w.len() != comm.cols {
                 return Err(RowSisError::Shape);
             }
-            let max_abs = w.iter().map(|&x| x.unsigned_abs()).max().unwrap_or(0);
+            let max_abs = w.iter().map(|&x| x.unsigned_abs() as u64).max().unwrap_or(0);
             if max_abs > norm_limit {
                 return Err(RowSisError::NormOverflow {
                     limb: l,
@@ -592,13 +616,12 @@ pub fn verify_opening_core(
                     limit: norm_limit,
                 });
             }
-            let lhs = key.mul_vec_i64(w);
+            let lhs = key.mul_vec_i32(w);
             let rhs = fold_commitment_limb(&comm.limbs[l], key.kappa, comm.rows, &u_digits[b]);
             if lhs != rhs {
                 return Err(RowSisError::LinearBinding { limb: l, chal_digit: b });
             }
-            let dot_col: Ext5 = w.iter().zip(u_col).map(|(&wj, &cj)| cj.mul_base(i64_to_fp(wj))).sum();
-            recomputed += dot_col.mul_base(pow_lb);
+            recomputed += dot_col_i32(w, u_col).mul_base(pow_lb);
             pow_lb *= radix;
         }
         pow_l *= radix;
@@ -663,16 +686,109 @@ pub struct BinaryRowSisProof {
     pub bool_opening: RowSisOpening,
 }
 
-fn fold_i64_matrix(rows: usize, cols: usize, matrix: &[i64], u_row: &[Fp], u_col: &[Ext5]) -> (Ext5, RowSisOpening) {
+fn fold_small_matrix<T: Copy + Into<i64>>(
+    rows: usize,
+    cols: usize,
+    matrix: &[T],
+    u_row: &[Fp],
+    u_col: &[Ext5],
+) -> Result<(Ext5, RowSisOpening), RowSisError> {
     let u_digits = decompose_row_challenge(u_row);
-    let (limb_vecs, eval) = fold_digit_matrix(rows, cols, matrix, &u_digits, u_col);
-    (eval, RowSisOpening { folded: vec![limb_vecs] })
+    let (limb_vecs, eval) = fold_digit_matrix(rows, cols, matrix, &u_digits, u_col)?;
+    Ok((eval, RowSisOpening { folded: vec![limb_vecs] }))
 }
 
 fn ext5_basis_mul(k: usize, val: Ext5) -> Ext5 {
     let mut xk = [Fp::ZERO; 5];
     xk[k] = Fp::ONE;
     Ext5(xk) * val
+}
+
+/// Largest product length [`prove_eq_shifted_product`] supports (`eq` plus up to 6 shifts).
+const MAX_SHIFTED_DEGREE: usize = 7;
+
+/// `sum_x eq(x) prod_s (w(x) + shifts[s])` as a product sumcheck whose transcript and outputs are
+/// those of `prove_product(t, vec![eq, w + shifts[0], w + shifts[1], ..])`. Round 0 reads the
+/// base-field `w(i)` (`i < n`) directly, so only `eq` and one folded `Ext5` copy of `w` (from
+/// `n / 2` on) are ever materialized. Returns `(rounds, point, eq(point), w(point))`.
+pub(crate) fn prove_eq_shifted_product(
+    t: &mut Transcript,
+    mut eq: Vec<Ext5>,
+    w: impl Fn(usize) -> Fp + Sync,
+    shifts: &[Fp],
+) -> (Vec<Vec<Ext5>>, Vec<Ext5>, Ext5, Ext5) {
+    let n = eq.len();
+    let degree = 1 + shifts.len();
+    assert!(n.is_power_of_two() && degree <= MAX_SHIFTED_DEGREE);
+    let vars = n.trailing_zeros() as usize;
+    if vars == 0 {
+        return (Vec::new(), Vec::new(), eq[0], Ext5::from_base(w(0)));
+    }
+    let mut msgs = Vec::with_capacity(vars);
+    let mut point = Vec::with_capacity(vars);
+    type Acc = [Ext5; MAX_SHIFTED_DEGREE + 1];
+    let combine = |a: Acc, b: Acc| -> Acc { std::array::from_fn(|i| a[i] + b[i]) };
+    let mut send = |t: &mut Transcript, evals: Acc| {
+        let (msg, r) = crate::sumcheck::prover_round(t, &evals[..=degree]);
+        msgs.push(msg);
+        point.push(r);
+        r
+    };
+
+    let evals = par::fold_range(
+        n / 2,
+        1 << 12,
+        || [Ext5::ZERO; MAX_SHIFTED_DEGREE + 1],
+        |mut acc, m| {
+            let (w0, w1) = (w(2 * m), w(2 * m + 1));
+            let (dw, e0) = (w1 - w0, eq[2 * m]);
+            let de = eq[2 * m + 1] - e0;
+            let (mut wt, mut et) = (w0, e0);
+            for a in acc.iter_mut().take(degree + 1) {
+                let prod = shifts.iter().fold(Fp::ONE, |p, &c| p * (wt + c));
+                *a += et.mul_base(prod);
+                wt += dw;
+                et += de;
+            }
+            acc
+        },
+        combine,
+    );
+    let r = send(t, evals);
+    let mut wv: Vec<Ext5> =
+        par::map_range(n / 2, 1 << 12, |m| r.mul_base(w(2 * m + 1) - w(2 * m)) + Ext5::from_base(w(2 * m)));
+    let mut scratch = vec![Ext5::ZERO; n / 2];
+    fold_into(&eq, r, &mut scratch);
+    std::mem::swap(&mut eq, &mut scratch);
+    let shifts_ext: Vec<Ext5> = shifts.iter().map(|&c| Ext5::from_base(c)).collect();
+
+    for _ in 1..vars {
+        let evals = par::fold_range(
+            wv.len() / 2,
+            1 << 12,
+            || [Ext5::ZERO; MAX_SHIFTED_DEGREE + 1],
+            |mut acc, m| {
+                let (w0, e0) = (wv[2 * m], eq[2 * m]);
+                let (dw, de) = (wv[2 * m + 1] - w0, eq[2 * m + 1] - e0);
+                let (mut wt, mut et) = (w0, e0);
+                for a in acc.iter_mut().take(degree + 1) {
+                    let prod = shifts_ext.iter().fold(et, |p, &c| p * (wt + c));
+                    *a += prod;
+                    wt += dw;
+                    et += de;
+                }
+                acc
+            },
+            combine,
+        );
+        let r = send(t, evals);
+        for v in [&mut wv, &mut eq] {
+            scratch.truncate(v.len() / 2);
+            fold_into(v, r, &mut scratch);
+            std::mem::swap(v, &mut scratch);
+        }
+    }
+    (msgs, point, eq[0], wv[0])
 }
 
 /// Prove evaluation `<M * u_col, u_row>` AND `{0, 1}` booleanity of a committed `2^log_rows x 2^log_cols` matrix.
@@ -692,69 +808,47 @@ pub fn prove_binary_opening(
     {
         return Err(RowSisError::Shape);
     }
-    let m_i64: Vec<i64> = matrix.iter().map(|&b| b as i64).collect();
-    prove_binary_from_i64(key, comm, &m_i64, u_row, u_col, t)
+    prove_binary_from_small(key, comm, matrix, u_row, u_col, t)
 }
 
-fn prove_binary_from_i64(
+fn prove_binary_from_small<T: Copy + Into<i64> + Sync>(
     key: &RowSisKey,
     comm: &RowSisCommitment,
-    m_i64: &[i64],
+    m: &[T],
     u_row: &[Fp],
     u_col: &[Ext5],
     t: &mut Transcript,
 ) -> Result<(Ext5, BinaryRowSisProof), RowSisError> {
-    if u_row.len() != comm.rows || u_col.len() != comm.cols {
+    if u_row.len() != comm.rows || u_col.len() != comm.cols || m.len() != comm.rows * comm.cols {
         return Err(RowSisError::Shape);
     }
-    let (eval, eval_opening) = fold_i64_matrix(comm.rows, comm.cols, m_i64, u_row, u_col);
+    let (eval, eval_opening) = fold_small_matrix(comm.rows, comm.cols, m, u_row, u_col)?;
     absorb_statement(key, comm, u_row, u_col, eval, t);
     eval_opening.bind_to_transcript(t);
 
     let log_cols = comm.cols.trailing_zeros() as usize;
     let log_rows = comm.rows.trailing_zeros() as usize;
     let z = t.challenge_exts(log_cols + log_rows);
-    let eq_z = eq_table(&z);
-    let m_ext: Vec<Ext5> = m_i64.iter().map(|&x| Ext5::from_base(i64_to_fp(x))).collect();
-    let m_m1: Vec<Ext5> = m_ext.iter().map(|&x| x - Ext5::ONE).collect();
-    let (bool_rounds, rho, _) = prove_product(t, vec![eq_z, m_ext, m_m1]);
+    let (bool_rounds, rho, _, _) =
+        prove_eq_shifted_product(t, eq_table(&z), |i| i64_to_fp(m[i].into()), &[Fp::ZERO, -Fp::ONE]);
 
     let eq_col = eq_table(&rho[..log_cols]);
     let eq_row = eq_table(&rho[log_cols..]);
-    let mut coords: [Vec<Fp>; 5] = std::array::from_fn(|_| vec![Fp::ZERO; comm.rows]);
-    for (r, er) in eq_row.iter().enumerate() {
-        for k in 0..5 {
-            coords[k][r] = er.0[k];
-        }
-    }
-    let mut bool_coord_evals = [Ext5::ZERO; 5];
-    for k in 0..5 {
-        let mut vk = Ext5::ZERO;
-        for r in 0..comm.rows {
-            let ck = coords[k][r];
-            if ck == Fp::ZERO {
-                continue;
-            }
-            let mut row_dot = Ext5::ZERO;
-            let row_slice = &m_i64[r * comm.cols..(r + 1) * comm.cols];
-            for j in 0..comm.cols {
-                if row_slice[j] != 0 {
-                    row_dot += eq_col[j].mul_base(i64_to_fp(row_slice[j]));
-                }
-            }
-            vk += row_dot.mul_base(ck);
-        }
-        bool_coord_evals[k] = vk;
-    }
+    // `<M[r, .], eq_col>` once per row; the 5 coordinate claims are dot products with it.
+    let row_dots: Vec<Ext5> = par::map_range(comm.rows, 16, |r| {
+        m[r * comm.cols..(r + 1) * comm.cols]
+            .iter()
+            .zip(&eq_col)
+            .map(|(&v, e)| e.mul_base(i64_to_fp(v.into())))
+            .sum()
+    });
+    let bool_coord_evals: [Ext5; 5] =
+        std::array::from_fn(|k| row_dots.iter().zip(&eq_row).map(|(d, er)| d.mul_base(er.0[k])).sum());
     t.absorb_ext(b"rowsis/bool_coords", &bool_coord_evals);
     let gammas: [Fp; 5] = std::array::from_fn(|_| t.challenge_fp());
-    let mut u_bool = vec![Fp::ZERO; comm.rows];
-    for r in 0..comm.rows {
-        for k in 0..5 {
-            u_bool[r] += gammas[k] * coords[k][r];
-        }
-    }
-    let (_, bool_opening) = fold_i64_matrix(comm.rows, comm.cols, m_i64, &u_bool, &eq_col);
+    let u_bool: Vec<Fp> =
+        eq_row.iter().map(|er| (0..5).fold(Fp::ZERO, |acc, k| acc + gammas[k] * er.0[k])).collect();
+    let (_, bool_opening) = fold_small_matrix(comm.rows, comm.cols, m, &u_bool, &eq_col)?;
     bool_opening.bind_to_transcript(t);
     Ok((
         eval,
@@ -869,14 +963,16 @@ mod tests {
             [
                 "120f88785be005c71635c0c2daea05d61f25c1c43e62d61312b671300d7acba1",
                 "0d21fbf5c0bc361113452001bcda4e09112511b816cfba6e0355d75976d29553",
-                "182e66bdef29ad3611cf3a204b4161201a57486f03e1c2070f09bacb0525b2ff",
+                // 4-byte folded-entry wire (was `182e66bd...` with 8-byte entries).
+                "0da89f3d3149302402ead8f69dc2d89e1644f428a687a8750c3eb0220e149f91",
             ]
         );
         assert_eq!(
             bin,
             [
                 "109e4160318c48a60cbabbee84e14587199702ce3f1a8d0c1b2104750defcab7",
-                "10ee914c42277795198970200cf7d886022a8e4cc3cb0d630506d9b20619689a",
+                // 4-byte folded-entry wire (was `10ee914c...` with 8-byte entries).
+                "051e37bf87625a851278829f795e99aa06453f6b4d4b82fc1cbea9bbd8515e3e",
             ]
         );
     }
@@ -937,7 +1033,7 @@ mod tests {
         let u_row: Vec<Fp> = (0..rows).map(|_| rng.fp()).collect();
         let u_col: Vec<Ext5> = (0..cols).map(|_| rng.ext5()).collect();
         let (eval, proof) =
-            prove_binary_from_i64(&key, &comm, &bad_i64, &u_row, &u_col, &mut Transcript::new(b"cheat")).unwrap();
+            prove_binary_from_small(&key, &comm, &bad_i64, &u_row, &u_col, &mut Transcript::new(b"cheat")).unwrap();
         // The raw Ajtai opening alone passes (`|-1|, |2|` are small integers):
         assert!(verify_opening_core(&key, &comm, &u_row, &u_col, eval, &proof.eval_opening).is_ok());
         let res = verify_binary_opening(&key, &comm, &u_row, &u_col, eval, &proof, &mut Transcript::new(b"cheat"));
@@ -953,7 +1049,7 @@ mod tests {
             let ds = decompose_base256_signed(v);
             let mut acc: i128 = 0;
             for (l, &d) in ds.iter().enumerate() {
-                assert!((-(DIGIT_BOUND - 1)..=DIGIT_BOUND).contains(&d));
+                assert!((-(DIGIT_BOUND - 1)..=DIGIT_BOUND).contains(&(d as i64)));
                 acc += (d as i128) << (8 * l);
             }
             assert_eq!(acc, fp_to_centered_i64(v) as i128);
@@ -971,7 +1067,7 @@ mod tests {
         let u_col: Vec<Ext5> = (0..cols).map(|_| rng.ext5()).collect();
         let (eval, mut opening) = open_fp(&comm, &state, &u_row, &u_col).unwrap();
         verify_opening_core(&key, &comm, &u_row, &u_col, eval, &opening).unwrap();
-        let max_abs = opening.folded.iter().flatten().flatten().map(|x| x.unsigned_abs()).max().unwrap();
+        let max_abs = opening.folded.iter().flatten().flatten().map(|x| x.unsigned_abs() as u64).max().unwrap();
         assert!(max_abs <= general_norm_bound(rows));
 
         let mut expected = Ext5::ZERO;
@@ -986,7 +1082,9 @@ mod tests {
 
         // `w + p` has the same residue, so it passes the linear check and the evaluation; only
         // the integer norm bound rejects it.
-        opening.folded[0][0][0] += dsig_field::fp::P as i64;
+        // `w + p` is not representable on the 4-byte wire; any entry above the bound is
+        // rejected before the linear check.
+        opening.folded[0][0][0] = general_norm_bound(rows) as i32 + 1;
         assert!(matches!(
             verify_opening_core(&key, &comm, &u_row, &u_col, eval, &opening),
             Err(RowSisError::NormOverflow { limb: 0, chal_digit: 0, .. })
@@ -1000,13 +1098,13 @@ mod tests {
         // `general_norm_bound(32) = 32 * 2^14 = 524_288` (and below the former `2^40` bound).
         let (rows, cols) = (32, 32);
         let key = RowSisKey::for_fp([21u8; 32], rows, cols);
-        let mut digits: [Vec<i64>; RADIX_DIGITS] = std::array::from_fn(|_| vec![0i64; rows * cols]);
+        let mut digits: [Vec<i16>; RADIX_DIGITS] = std::array::from_fn(|_| vec![0i16; rows * cols]);
         digits[0] = vec![4096; rows * cols];
         let k = key.kappa;
         let mut limbs: Vec<Vec<Fp>> = (0..RADIX_DIGITS).map(|_| vec![Fp::ZERO; k * rows]).collect();
         for r in 0..rows {
             for j in 0..cols {
-                let c = i64_to_fp(digits[0][r * cols + j]);
+                let c = i64_to_fp(digits[0][r * cols + j] as i64);
                 for (dst, &a) in limbs[0][r * k..(r + 1) * k].iter_mut().zip(key.col(j)) {
                     *dst += a * c;
                 }
@@ -1149,7 +1247,7 @@ mod tests {
             is_binary: false,
             limbs: vec![vec![Fp::ZERO; KAPPA * rows]; RADIX_DIGITS],
         };
-        let opening = RowSisOpening { folded: vec![std::array::from_fn(|_| vec![0i64; cols]); RADIX_DIGITS] };
+        let opening = RowSisOpening { folded: vec![std::array::from_fn(|_| vec![0i32; cols]); RADIX_DIGITS] };
         let u_row = vec![Fp::ZERO; rows];
         let u_col = vec![Ext5::ZERO; cols];
         assert_eq!(

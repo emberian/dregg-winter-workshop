@@ -140,7 +140,8 @@ fn adversarial_mutations_all_rejected() {
     assert!(matches!(run(&bad_blocks, v_claim), Err(AkitaVerifyError::Labrador(_))));
 
     let mut short = proof.clone();
-    let keep = short.labrador.final_witness.len() - crate::labrador::FINAL_RING_BYTES;
+    let ring_bytes = 8 * short.labrador.final_witness[0] as usize;
+    let keep = short.labrador.final_witness.len() - ring_bytes;
     short.labrador.final_witness.truncate(keep);
     assert_eq!(run(&short, v_claim), Err(AkitaVerifyError::Labrador(LabradorError::Shape)));
 
@@ -196,7 +197,7 @@ mod kat {
     }
 
     fn labrador_z(pf: &LabradorProof) -> Vec<[i64; crate::ring64::RING_DIM]> {
-        let rings = pf.final_witness.len() / crate::labrador::FINAL_RING_BYTES;
+        let rings = (pf.final_witness.len() - 1) / (8 * pf.final_witness[0] as usize);
         crate::labrador::unpack_final_witness(&pf.final_witness, rings).unwrap()
     }
 
