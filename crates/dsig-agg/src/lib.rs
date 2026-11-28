@@ -9,10 +9,15 @@
 //! * [`batch`]: binary-tower `Keccak-f[1600]` GKR + 1-bit-per-bit `TurboSHAKE256` `BinPcs` batch
 //!   prover/verifier over traced post-quantum signature batches (e.g. 500 signatures = 257,500
 //!   permutations).
+//! * [`xmss`]: stateful WOTS+C + height-8 Merkle XMSS on the `leanSPHINCS` hash and parameters.
+//! * [`symphony_tick`]: one committed `Keccak-GKR` + `BinPcs` opening folding several signature
+//!   envelopes, and the ring-switch discharge of `dsig-piop` Keccak obligations.
 
 #![deny(warnings)]
 
 pub mod batch;
 pub mod envelope;
 pub mod sphincs;
+pub mod symphony_tick;
 pub mod threshold;
+pub mod xmss;

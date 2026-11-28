@@ -11,6 +11,7 @@ dsig-binfield = { path = "../dsig-binfield" }
 dsig-piop = { path = "../dsig-piop" }
 dsig-keccak-gkr = { path = "../dsig-keccak-gkr" }
 dsig-whir = { path = "../dsig-whir" }
+dsig-ring-switch = { path = "../dsig-ring-switch" }
 
 [lints]
 workspace = true
