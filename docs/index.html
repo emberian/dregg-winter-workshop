@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dark-PoUW — mine the matmul, never see the prompt</title>
+<meta name="description" content="Proof of useful work on encrypted tensors: blind Ternary Bonsai 27B matrix mining, K-loop TurboSHAKE256 tickets, exact dual-prime integer settlement. Verify a real proof in your browser.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#">DARK<span>-</span>PoUW</a>
+  <nav>
+    <a href="#verify">Verify</a>
+    <a href="#markets">Markets</a>
+    <a href="#deep">Internals</a>
+    <a href="#limits">Limits</a>
+  </nav>
+</header>
+
+<main>
+<section class="hero">
+  <p class="kicker">Proof of useful work on encrypted tensors</p>
+  <h1>Mine the matmul.<br><em>Never see the prompt.</em></h1>
+  <p class="lede">Miners multiply <strong>Ternary Bonsai 2.5 27B</strong> weights against Matrix-LWE ciphertexts. Their lottery tickets come from inside the GEMM's K-loop, and they are paid only when an exact integer settlement checks out. Below, a real proof from a real layer is verified in your browser, with no server involved.</p>
+  <div class="tiles" id="hero-tiles">
+    <div class="tile"><b id="t-proof">—</b><span>winning-tile proof, this vector<br><i>5,547–5,612 B at full 5120×34816</i></span></div>
+    <div class="tile"><b id="t-verify">—</b><span>your browser, tile + settlement<br><i>measured live, this page</i></span></div>
+    <div class="tile"><b>2<sup>−183</sup></b><span>per-probe forgery bound, M61 leg<br><i>plus 1/p61<sup>5</sup> on the p61 leg</i></span></div>
+    <div class="tile"><b id="t-dec">—</b><span>custodian decryption mismatches<br><i>exact integers, no float drift</i></span></div>
+  </div>
+  <div class="cta">
+    <a class="btn primary" href="#verify">Verify a real proof ↓</a>
+    <a class="btn" href="#markets">See the two-tier economics</a>
+  </div>
+</section>
+
+<section class="problem">
+  <h2>The problem</h2>
+  <div class="grid2">
+    <article class="card">
+      <h3>Proof-of-work burns power on hashes nobody needs.</h3>
+      <p>Bitcoin and Kaspa spend gigawatts on SHA-256d and kHeavyHash preimages. The work exists only to be thrown away.</p>
+    </article>
+    <article class="card">
+      <h3>“Decentralized AI” hands miners your prompt.</h3>
+      <p>In typical decentralized-inference designs, Bittensor subnets among them, the miner receives the prompt in plaintext, so no enterprise can send it real data. Validators score answers with spot checks or similarity. That scoring can be gamed with cached outputs and low-rank shortcuts, and float drift looks the same as cheating.</p>
+    </article>
+  </div>
+</section>
+
+<section class="achieves">
+  <h2>What Dark-PoUW does</h2>
+  <div class="grid3">
+    <article class="card num" data-n="01">
+      <h3>Blind useful mining</h3>
+      <p>Activations are split three ways between custodians, rotated by the layer's own H<sub>1024</sub>, and encrypted under five-plane Q5 Matrix-LWE (<code>d = 2048</code>, core-SVP estimate 144 bits classical, at most 2<sup>16</sup> rows per key). The miner runs the ternary GEMM that <code>llama.cpp</code> would run anyway, routed through <code>LLAMA_MUL_MAT_HOOK_LIB</code>, on residues it cannot open. The fused kernel keeps each K-slab in 24 KB of threadgroup memory.</p>
+    </article>
+    <article class="card num" data-n="02">
+      <h3>Tickets from inside the K-loop</h3>
+      <p>Every 16×16 sub-tile of every 128-wide K-slab of the low-rank-noised product is hashed with TurboSHAKE256 (two Keccak-p[1600,12] calls per ticket). The smallest ticket wins. The proof is two strips, their Merkle paths and the sub-tile, about 5 KB, and it is verified in O(r²). You cannot win without doing the multiply.</p>
+    </article>
+    <article class="card num" data-n="03">
+      <h3>Exact integer settlement</h3>
+      <p>The miner returns <code>Y5</code> and a quotient lift <code>Z</code> with <code>B·W = Y5 + Q5·Z</code> over ℤ. Freivalds checks modulo p61 = 2<sup>61</sup>−2<sup>54</sup>+1 and M61 = 2<sup>61</sup>−1, with probes hashed from the whole claim, pin that integer identity. There is no tolerance and no “close enough”: one wrong output bit fails.</p>
+    </article>
+  </div>
+</section>
+
+<section id="verify" class="verify">
+  <h2>Verify a real proof</h2>
+  <p class="sub">The vector below was exported by <code>crates/dark-pouw/examples/export_web_proof_vector.rs</code> from the real layer-0 <code>gate_proj</code> of Ternary Bonsai 2.5 27B. Everything on this page is recomputed by <code>verifier.js</code>, a zero-dependency port of the crate. Each verdict is also compared with the one the Rust crate reached on the same input.</p>
+
+  <div class="prov" id="prov"><div class="loading">loading vector…</div></div>
+
+  <div class="selftest" id="selftest"></div>
+
+  <div class="buttons" role="group" aria-label="verifier actions">
+    <button class="act honest" id="b-honest" disabled>Verify honest Bonsai 27B proof</button>
+    <button class="act tamper" id="b-t1" disabled><small>Tamper 1</small>Low-rank shortcut tile</button>
+    <button class="act tamper" id="b-t2" disabled><small>Tamper 2</small>Flip 1 ternary weight trit</button>
+    <button class="act tamper" id="b-t3" disabled><small>Tamper 3</small>Replay losing nonce</button>
+    <button class="act tamper" id="b-t4" disabled><small>Tamper 4</small>Forge output Y[0,0] + 1</button>
+  </div>
+
+  <div class="console" id="console" aria-live="polite">
+    <div class="verdict idle" id="verdict">Pick an action. Every check runs here, in this tab.</div>
+    <div class="what" id="what"></div>
+    <ol class="steps" id="steps"></ol>
+    <div class="foot" id="foot"></div>
+  </div>
+
+  <div class="bytes">
+    <h3>What the 5 KB proof is made of</h3>
+    <div class="segbar" id="segbar" role="img" aria-label="proof byte breakdown"></div>
+    <div class="seglegend" id="seglegend"></div>
+  </div>
+
+  <div class="noise">
+    <h3>What the miner saw</h3>
+    <p class="sub">The first 8 ciphertext rows × 1024 columns, plane <span id="noise-p">p</span>, one pixel per residue. Under it are the eight prompt tokens they encrypt. The key was drawn from OS entropy and thrown away once the exporter had checked that the custodians decrypt all 2,048 outputs exactly, so nobody can open these residues now.</p>
+    <canvas id="noise" width="1024" height="8" aria-label="ciphertext residues rendered as pixels"></canvas>
+    <div class="toks" id="toks"></div>
+  </div>
+</section>
+
+<section id="markets" class="markets">
+  <h2>Two tiers, honestly priced</h2>
+  <div class="grid2">
+    <article class="card tier">
+      <p class="tag">Tier 1 · open weights</p>
+      <h3>Subsidized blind proof-of-work</h3>
+      <p>With public weights, the three custodians could each evaluate <code>[X]·W</code> on their own share for about 8 int8 GEMM-equivalents and zero bytes on the wire. Outsourcing to a miner does <strong>not</strong> save them compute. Tier 1 is a <strong>proof-of-work workload</strong>. The block reward pays for it, and the chain gets useful, privately computed Bonsai 27B / Qwen3.5 matmuls instead of burned hashes.</p>
+      <p>Batching sets the price. The miner pads to 128-row slabs, so a <code>T = 1</code> decode step costs as much as <code>T = 128</code>. Batched MTP speculative drafts fill those slabs with tokens a model can actually use.</p>
+    </article>
+    <article class="card tier t2">
+      <p class="tag">Tier 2 · private weights &amp; LoRAs</p>
+      <h3>Confidential model markets</h3>
+      <p>Here nobody who may see <code>X</code> may see <code>W</code>, so no one can do the multiply locally. That is the setting where outsourcing has a buyer. The <code>C<sub>127</sub><sup>(7)</sup></code> ct×ct matrix FHE path runs an encrypted rank-32 LoRA over 512×5120 activations: <strong id="lora-out">2,621,440</strong> exact integer outputs and <strong id="lora-mis">0</strong> mismatches.</p>
+      <p>The cost is about 4.5 s of server time per plaintext prime, against 20 ms in the clear. That is the price of keeping the weights private. The baseline it competes with is three-party computation at 36–128 int8-plane equivalents, not 8.</p>
+    </article>
+  </div>
+
+  <div class="calc" id="calc">
+    <h3>Batch size &amp; subsidy calculator <span class="model">model · editable</span></h3>
+    <div class="calc-grid">
+      <form class="inputs" id="calc-form" onsubmit="return false">
+        <label>Batch rows <code>T</code> <output id="o-T">512</output>
+          <input type="range" id="i-T" min="0" max="13" step="0.25" value="9"></label>
+        <label>Projection
+          <select id="i-shape">
+            <option value="5120,34816">Bonsai 27B gate|up · 5120 × 34816</option>
+            <option value="17408,5120">Bonsai 27B down · 17408 × 5120</option>
+            <option value="1024,256">This page's vector · 1024 × 256</option>
+          </select></label>
+        <label>Residue planes <code>P</code>
+          <select id="i-P"><option value="5">5 (Q5, Bonsai g128 integer scales)</option><option value="6">6</option><option value="7">7 (Q7, L = 127)</option></select></label>
+        <label>Ticket digest cost <code>ρ</code> (MAC-equivalents per entry)
+          <select id="i-rho"><option value="3">3 · NH-class compressor</option><option value="24" selected>24 · mod-p + TurboSHAKE, measured CPU</option><option value="108">108 · TurboSHAKE per byte, worst</option></select></label>
+        <label>Miner int8 throughput (TOPS) <input type="number" id="i-tops" value="200" min="1" step="1"></label>
+        <label>Miner all-in cost ($ / hour) <input type="number" id="i-cost" value="0.60" min="0" step="0.05"></label>
+      </form>
+      <div class="outputs">
+        <div class="kpis">
+          <div><b id="k-factor">—</b><span>miner plane-MACs per useful MAC</span></div>
+          <div><b id="k-useful">—</b><span>of miner work is the useful product</span></div>
+          <div><b id="k-cost">—</b><span>miner cost per useful PetaMAC</span></div>
+          <div><b id="k-subsidy">—</b><span>block subsidy per useful PetaMAC vs. cleartext</span></div>
+        </div>
+        <figure class="chart">
+          <figcaption>Miner work per useful MAC vs. batch rows <code>T</code> <span class="legend"><i class="sw s1"></i>Dark-PoUW miner (model) <i class="sw s2"></i>custodians evaluate on shares (8×)</span></figcaption>
+          <svg id="chart" viewBox="0 0 640 260" role="img" aria-label="overhead versus batch size"></svg>
+          <div class="tip" id="tip" hidden></div>
+        </figure>
+        <p class="formula">factor = P · (M/T) · (1 + 2r(1/M + 1/K + 1/N) + ρ/r), M = ⌈T/128⌉·128, r = 128. The miner curve counts mining only. It leaves out encryption, the custodians' decryption (A·U<sub>p</sub> and joint rounding) and the network; decryption alone was measured at 4–14× the cost of evaluating on shares. So even where the curve dips under 8×, outsourcing open-weight layers still costs the custodians more. Recorded end to end for the whole Bonsai layer-0 MLP, including 3PC SiLU and decryption: <b>56.8×</b> slower than f32 at T = 40 and <b>23.6×</b> at T = 512.</p>
+        <details class="table-view"><summary>Table view</summary><table id="calc-table"><thead><tr><th>T</th><th>M</th><th>factor</th><th>useful</th></tr></thead><tbody></tbody></table></details>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="deep" class="deep">
+  <h2>For cryptographers</h2>
+  <details>
+    <summary>Ticket: what exactly is hashed</summary>
+    <pre>ticket = LE64( TurboSHAKE256(D = 0x13;
+           σ ‖ η ‖ root ‖ 0⁶⁴          ← 136 B = one rate block (midstate, reused)
+         ‖ t ‖ i ‖ l ‖ j (u16 LE) ‖ su ‖ sv ‖ M_sub[16×16]   ← 266 B tail ) [0..8] )
+win  ⇔ ticket &lt; target,   target = ⌊(2⁶⁴−1) / (subtiles/4)⌋</pre>
+    <p>σ binds the previous block, the coinbase and the transaction root, and is fixed before the commitment. <code>root</code> is the Merkle root over every A- and W-strip of every plane, so the miner cannot pick operands after seeing the noise. <code>η</code> is the nonce.</p>
+  </details>
+  <details>
+    <summary>Low-rank noise: why skipping work does not win</summary>
+    <p>The miner hashes tiles of <code>A' B'</code>, where <code>A' = A + E<sub>L</sub>E<sub>R</sub></code> and <code>B' = W + F<sub>L</sub>F<sub>R</sub></code>. The four noise matrices are expanded from the header, and <code>E<sub>R</sub></code> and <code>F<sub>L</sub></code> are rejection-sampled into <code>GL<sub>128</sub>(F<sub>p</sub>)</code>, so the tile map is a bijection. The denoised product <code>C = C' − (A F<sub>L</sub>)F<sub>R</sub> − E<sub>L</sub>(E<sub>R</sub>B')</code> costs <code>4n²r</code>. A miner that hashes the noise-free product, or any tile it did not compute, has to recompute the true noised tile eventually, or the verifier's O(r²) recomputation exposes it. That is Tamper 1 above, ground to a winning ticket and still rejected.</p>
+  </details>
+  <details>
+    <summary>Commitment layout</summary>
+    <pre>leaf_A(t,i,l,su) = TurboSHAKE256(0x10; 'A' ‖ t ‖ su ‖ i ‖ l ‖ A^(t)[16 rows × 128])
+leaf_W(t,l,j,sv) = TurboSHAKE256(0x10; 'B' ‖ t ‖ sv ‖ l ‖ j ‖ W^(t)[128 rows × 16])
+node(x, y)       = TurboSHAKE256(0x11; x ‖ y)       leaves: all A strips of all planes, then all W strips</pre>
+  </details>
+  <details>
+    <summary>Settlement: the integer identity and its soundness</summary>
+    <pre>accept ⇔ |B_c|, |Y5| ≤ (Q5−1)/2,  |Z| ≤ z_max = ⌊H5(‖W‖₁+1)/Q5⌋ + 1,  2·bound &lt; p61·M61
+       ∧ B_c (W v) ≡ (Y5 + Q5 Z) v   (mod p61, v ∈ F_{p61^5}^N)
+       ∧ B_c (W u) ≡ (Y5 + Q5 Z) u   (mod M61, u ∈ (F_{M61}^N)³)
+v, u = TurboSHAKE256(0x14; "dark-pouw/q5-lift-settlement/v1" ‖ root ‖ T,K,N,Q5,z_max ‖ every (Y5, Z))</pre>
+    <p>All terms stay below <code>p61·M61/2 ≈ 2<sup>121</sup></code>, so agreement modulo both primes pins the integer identity, and with it <code>Y5 = B·W mod Q5</code>. A single uniform probe errs with probability <code>1/p61<sup>5</sup></code> on the first leg and <code>1/M61<sup>3</sup> ≈ 2<sup>−183</sup></code> on the second. Under Fiat-Shamir, a prover making <code>Q<sub>H</sub></code> hash queries succeeds with probability at most <code>Q<sub>H</sub>·2<sup>−183</sup></code>. The extension-field bounds are not mechanized; the Lean development proves the base-field 1/p single-probe bound. The verifier's cost is <code>O(K·N + T·(K+N))</code>, against <code>T·K·N</code> for the product.</p>
+  </details>
+  <details>
+    <summary>Who learns what</summary>
+    <ul>
+      <li><b>Miner</b>: ciphertext residue planes, the public <code>A</code> seed, the public weights and the header. It never sees an activation in the clear.</li>
+      <li><b>Custodian p</b>: its ternary key share <code>S<sub>p</sub></code> and its hint <code>U<sub>p</sub> = S<sub>p</sub>W</code>. Its partial decryption alone opens nothing, and joint rounding returns F<sub>p61</sub> shares of <code>X·W</code>, never the value.</li>
+      <li><b>Assumptions</b>: Matrix-LWE at <code>d = 2048</code>, Q5 ≈ 2<sup>39.5</sup>, ≤ 2<sup>16</sup> rows per key (core-SVP estimate 144 bits classical, 131 bits quantum), custodians that do not collude, and a decryption failure bound ≤ 2<sup>−64</sup> (Bernstein tail, union over entries).</li>
+    </ul>
+  </details>
+</section>
+
+<section id="limits" class="limits">
+  <h2>What this is not (yet)</h2>
+  <ul>
+    <li>Tier 1 is <b>not</b> cheaper than computing in the clear, and not cheaper than custodians evaluating on their own shares. It is mining that happens to be useful, and block rewards pay for it.</li>
+    <li>A <b>stacked-H cheater</b> that mines <code>H<sub>i,l</sub>F<sub>R,j</sub></code> with zeroed operands gets 1.3–1.8× more tickets per second on CPU. The problem is open, measured and documented.</li>
+    <li>The fused Metal kernel matches the CPU reference bit for bit under an emulator. It has <b>not</b> yet been benchmarked on GPU hardware.</li>
+    <li>This page's vector is a <b>1024 × 256 slice</b> of layer-0 <code>gate_proj</code> with T = 8 embedding rows; RMSNorm and the Gated-DeltaNet mixer are not applied. The full-width job, 5120 × 34816, produces 5,547–5,612 B proofs that Rust verifies in 0.6–1.9 ms.</li>
+    <li>Tier 2 privacy costs about 450× over cleartext for the LoRA delta. It is sold on confidentiality, not speed.</li>
+  </ul>
+  <pre class="repro"># reproduce this page's vector (fresh key, fresh proof every run)
+cargo run --release --manifest-path crates/dark-pouw/Cargo.toml \
+  --example export_web_proof_vector -- docs/vectors/real_bonsai27b_proof.json</pre>
+</section>
+</main>
+
+<footer>
+  <span>Dark-PoUW · <code>hfhss</code> · Apache-2.0 OR MIT</span>
+  <span id="foot-perm"></span>
+</footer>
+
+<script src="verifier.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

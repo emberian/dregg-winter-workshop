@@ -1,0 +1,947 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Dark-PoUW browser verifier. Zero dependencies. A line-by-line port of the `dark-pouw` crate:
+//   xof.rs            Keccak-p[1600,12], TurboSHAKE256 sponge, rejection-sampled field streams, Merkle
+//   pouw.rs           strip leaves, header rate prefix, GL_r noise blocks, sub-tile tickets
+//   proof_freivalds.rs verify_winning_tile
+//   cbor.rs           strict deterministic CBOR decoding of WinningTileProof (schema v2)
+//   bonsai_ternary_pouw.rs settle_q5_lift (range checks + Freivalds mod p61 (Ext5 probe) and mod M61 (3 probes))
+// Big products are accumulated exactly in float64 limbs (every partial sum stays below 2^53); BigInt is
+// used only for the final reductions, the ticket comparison and the range bounds.
+(function (root) {
+  "use strict";
+
+  // ---------------------------------------------------------------- Keccak-p[1600, 12]
+  const RC12 = [
+    [0x8000808b, 0x00000000], [0x0000008b, 0x80000000], [0x00008089, 0x80000000], [0x00008003, 0x80000000],
+    [0x00008002, 0x80000000], [0x00000080, 0x80000000], [0x0000800a, 0x00000000], [0x8000000a, 0x80000000],
+    [0x80008081, 0x80000000], [0x00008080, 0x80000000], [0x80000001, 0x00000000], [0x80008008, 0x80000000],
+  ];
+  const RATE = 136;
+  let permCount = 0;
+
+  const RCF = new Int32Array(24);
+  RC12.forEach(([lo, hi], r) => { RCF[2 * r] = lo; RCF[2 * r + 1] = hi; });
+  // State: Uint32Array(50), lane i = (lo = s[2i], hi = s[2i+1]). Fully unrolled theta / rho-pi / chi / iota;
+  // rho-pi follows the crate's (PI, RHO) chain starting from lane 1.
+  function keccakP12(s) {
+    permCount++;
+    let a0=s[0],a1=s[1],a2=s[2],a3=s[3],a4=s[4],a5=s[5],a6=s[6],a7=s[7],a8=s[8],a9=s[9],a10=s[10],a11=s[11],a12=s[12],a13=s[13],a14=s[14],a15=s[15],a16=s[16],a17=s[17],a18=s[18],a19=s[19],a20=s[20],a21=s[21],a22=s[22],a23=s[23],a24=s[24],a25=s[25],a26=s[26],a27=s[27],a28=s[28],a29=s[29],a30=s[30],a31=s[31],a32=s[32],a33=s[33],a34=s[34],a35=s[35],a36=s[36],a37=s[37],a38=s[38],a39=s[39],a40=s[40],a41=s[41],a42=s[42],a43=s[43],a44=s[44],a45=s[45],a46=s[46],a47=s[47],a48=s[48],a49=s[49];
+    let b0=0,b1=0,b2=0,b3=0,b4=0,b5=0,b6=0,b7=0,b8=0,b9=0,b10=0,b11=0,b12=0,b13=0,b14=0,b15=0,b16=0,b17=0,b18=0,b19=0,b20=0,b21=0,b22=0,b23=0,b24=0,b25=0,b26=0,b27=0,b28=0,b29=0,b30=0,b31=0,b32=0,b33=0,b34=0,b35=0,b36=0,b37=0,b38=0,b39=0,b40=0,b41=0,b42=0,b43=0,b44=0,b45=0,b46=0,b47=0,b48=0,b49=0;
+    let c0=0,c1=0,c2=0,c3=0,c4=0,c5=0,c6=0,c7=0,c8=0,c9=0,dl=0,dh=0;
+    for (let r = 0; r < 24; r += 2) {
+      c0=a0^a10^a20^a30^a40;c1=a1^a11^a21^a31^a41;
+      c2=a2^a12^a22^a32^a42;c3=a3^a13^a23^a33^a43;
+      c4=a4^a14^a24^a34^a44;c5=a5^a15^a25^a35^a45;
+      c6=a6^a16^a26^a36^a46;c7=a7^a17^a27^a37^a47;
+      c8=a8^a18^a28^a38^a48;c9=a9^a19^a29^a39^a49;
+      dl=c8^((c2<<1)|(c3>>>31));dh=c9^((c3<<1)|(c2>>>31));a0^=dl;a1^=dh;a10^=dl;a11^=dh;a20^=dl;a21^=dh;a30^=dl;a31^=dh;a40^=dl;a41^=dh;
+      dl=c0^((c4<<1)|(c5>>>31));dh=c1^((c5<<1)|(c4>>>31));a2^=dl;a3^=dh;a12^=dl;a13^=dh;a22^=dl;a23^=dh;a32^=dl;a33^=dh;a42^=dl;a43^=dh;
+      dl=c2^((c6<<1)|(c7>>>31));dh=c3^((c7<<1)|(c6>>>31));a4^=dl;a5^=dh;a14^=dl;a15^=dh;a24^=dl;a25^=dh;a34^=dl;a35^=dh;a44^=dl;a45^=dh;
+      dl=c4^((c8<<1)|(c9>>>31));dh=c5^((c9<<1)|(c8>>>31));a6^=dl;a7^=dh;a16^=dl;a17^=dh;a26^=dl;a27^=dh;a36^=dl;a37^=dh;a46^=dl;a47^=dh;
+      dl=c6^((c0<<1)|(c1>>>31));dh=c7^((c1<<1)|(c0>>>31));a8^=dl;a9^=dh;a18^=dl;a19^=dh;a28^=dl;a29^=dh;a38^=dl;a39^=dh;a48^=dl;a49^=dh;
+      b0=a0;b1=a1;
+      b20=(a2<<1)|(a3>>>31);b21=(a3<<1)|(a2>>>31);
+      b14=(a20<<3)|(a21>>>29);b15=(a21<<3)|(a20>>>29);
+      b22=(a14<<6)|(a15>>>26);b23=(a15<<6)|(a14>>>26);
+      b34=(a22<<10)|(a23>>>22);b35=(a23<<10)|(a22>>>22);
+      b36=(a34<<15)|(a35>>>17);b37=(a35<<15)|(a34>>>17);
+      b6=(a36<<21)|(a37>>>11);b7=(a37<<21)|(a36>>>11);
+      b10=(a6<<28)|(a7>>>4);b11=(a7<<28)|(a6>>>4);
+      b32=(a11<<4)|(a10>>>28);b33=(a10<<4)|(a11>>>28);
+      b16=(a33<<13)|(a32>>>19);b17=(a32<<13)|(a33>>>19);
+      b42=(a17<<23)|(a16>>>9);b43=(a16<<23)|(a17>>>9);
+      b48=(a42<<2)|(a43>>>30);b49=(a43<<2)|(a42>>>30);
+      b8=(a48<<14)|(a49>>>18);b9=(a49<<14)|(a48>>>18);
+      b30=(a8<<27)|(a9>>>5);b31=(a9<<27)|(a8>>>5);
+      b46=(a31<<9)|(a30>>>23);b47=(a30<<9)|(a31>>>23);
+      b38=(a47<<24)|(a46>>>8);b39=(a46<<24)|(a47>>>8);
+      b26=(a38<<8)|(a39>>>24);b27=(a39<<8)|(a38>>>24);
+      b24=(a26<<25)|(a27>>>7);b25=(a27<<25)|(a26>>>7);
+      b4=(a25<<11)|(a24>>>21);b5=(a24<<11)|(a25>>>21);
+      b40=(a5<<30)|(a4>>>2);b41=(a4<<30)|(a5>>>2);
+      b28=(a40<<18)|(a41>>>14);b29=(a41<<18)|(a40>>>14);
+      b44=(a29<<7)|(a28>>>25);b45=(a28<<7)|(a29>>>25);
+      b18=(a45<<29)|(a44>>>3);b19=(a44<<29)|(a45>>>3);
+      b12=(a18<<20)|(a19>>>12);b13=(a19<<20)|(a18>>>12);
+      b2=(a13<<12)|(a12>>>20);b3=(a12<<12)|(a13>>>20);
+      a0=b0^(~b2&b4);a1=b1^(~b3&b5);
+      a2=b2^(~b4&b6);a3=b3^(~b5&b7);
+      a4=b4^(~b6&b8);a5=b5^(~b7&b9);
+      a6=b6^(~b8&b0);a7=b7^(~b9&b1);
+      a8=b8^(~b0&b2);a9=b9^(~b1&b3);
+      a10=b10^(~b12&b14);a11=b11^(~b13&b15);
+      a12=b12^(~b14&b16);a13=b13^(~b15&b17);
+      a14=b14^(~b16&b18);a15=b15^(~b17&b19);
+      a16=b16^(~b18&b10);a17=b17^(~b19&b11);
+      a18=b18^(~b10&b12);a19=b19^(~b11&b13);
+      a20=b20^(~b22&b24);a21=b21^(~b23&b25);
+      a22=b22^(~b24&b26);a23=b23^(~b25&b27);
+      a24=b24^(~b26&b28);a25=b25^(~b27&b29);
+      a26=b26^(~b28&b20);a27=b27^(~b29&b21);
+      a28=b28^(~b20&b22);a29=b29^(~b21&b23);
+      a30=b30^(~b32&b34);a31=b31^(~b33&b35);
+      a32=b32^(~b34&b36);a33=b33^(~b35&b37);
+      a34=b34^(~b36&b38);a35=b35^(~b37&b39);
+      a36=b36^(~b38&b30);a37=b37^(~b39&b31);
+      a38=b38^(~b30&b32);a39=b39^(~b31&b33);
+      a40=b40^(~b42&b44);a41=b41^(~b43&b45);
+      a42=b42^(~b44&b46);a43=b43^(~b45&b47);
+      a44=b44^(~b46&b48);a45=b45^(~b47&b49);
+      a46=b46^(~b48&b40);a47=b47^(~b49&b41);
+      a48=b48^(~b40&b42);a49=b49^(~b41&b43);
+      a0^=RCF[r];a1^=RCF[r+1];
+    }
+    s[0]=a0;s[1]=a1;s[2]=a2;s[3]=a3;s[4]=a4;s[5]=a5;s[6]=a6;s[7]=a7;s[8]=a8;s[9]=a9;s[10]=a10;s[11]=a11;s[12]=a12;s[13]=a13;s[14]=a14;s[15]=a15;s[16]=a16;s[17]=a17;s[18]=a18;s[19]=a19;s[20]=a20;s[21]=a21;s[22]=a22;s[23]=a23;s[24]=a24;s[25]=a25;s[26]=a26;s[27]=a27;s[28]=a28;s[29]=a29;s[30]=a30;s[31]=a31;s[32]=a32;s[33]=a33;s[34]=a34;s[35]=a35;s[36]=a36;s[37]=a37;s[38]=a38;s[39]=a39;s[40]=a40;s[41]=a41;s[42]=a42;s[43]=a43;s[44]=a44;s[45]=a45;s[46]=a46;s[47]=a47;s[48]=a48;s[49]=a49;
+  }
+
+  function xorBlock(s, buf) {
+    for (let i = 0; i < RATE / 8; i++) {
+      const o = 8 * i;
+      s[2 * i] ^= buf[o] | (buf[o + 1] << 8) | (buf[o + 2] << 16) | (buf[o + 3] << 24);
+      s[2 * i + 1] ^= buf[o + 4] | (buf[o + 5] << 8) | (buf[o + 6] << 16) | (buf[o + 7] << 24);
+    }
+  }
+
+  function stateBytes(s, out, len) {
+    for (let i = 0; i < len; i++) {
+      const w = s[i >> 2];
+      out[i] = (w >>> (8 * (i & 3))) & 0xff;
+    }
+    return out;
+  }
+
+  // ---------------------------------------------------------------- TurboSHAKE256 (RFC 9861)
+  class Ts {
+    constructor(domain) {
+      if (!(domain >= 0x01 && domain <= 0x7f)) throw new Error("domain byte out of range");
+      this.st = new Uint32Array(50);
+      this.buf = new Uint8Array(RATE);
+      this.pos = 0;
+      this.domain = domain;
+    }
+    clone() {
+      const c = new Ts(this.domain);
+      c.st.set(this.st); c.buf.set(this.buf); c.pos = this.pos;
+      return c;
+    }
+    absorb(data) {
+      let off = 0;
+      while (off < data.length) {
+        const take = Math.min(RATE - this.pos, data.length - off);
+        this.buf.set(data.subarray(off, off + take), this.pos);
+        this.pos += take; off += take;
+        if (this.pos === RATE) {
+          xorBlock(this.st, this.buf);
+          keccakP12(this.st);
+          this.pos = 0;
+        }
+      }
+      return this;
+    }
+    absorbU32(x) {
+      return this.absorb(new Uint8Array([x & 0xff, (x >>> 8) & 0xff, (x >>> 16) & 0xff, (x >>> 24) & 0xff]));
+    }
+    absorbU64(x) {
+      return this.absorb(u64le(BigInt(x)));
+    }
+    finalize() {
+      this.buf.fill(0, this.pos);
+      this.buf[this.pos] ^= this.domain;
+      this.buf[RATE - 1] ^= 0x80;
+      xorBlock(this.st, this.buf);
+      keccakP12(this.st);
+    }
+    digest() {
+      this.finalize();
+      return stateBytes(this.st, new Uint8Array(32), 32);
+    }
+    reader() {
+      this.finalize();
+      return new FieldStream(this.st);
+    }
+  }
+
+  class FieldStream {
+    constructor(st) {
+      this.st = st;
+      this.buf = stateBytes(st, new Uint8Array(RATE), RATE);
+      this.pos = 0;
+    }
+    nextByte() {
+      if (this.pos === RATE) {
+        keccakP12(this.st);
+        stateBytes(this.st, this.buf, RATE);
+        this.pos = 0;
+      }
+      return this.buf[this.pos++];
+    }
+    /** Fill `out` with next_mod(p) draws (same sequence as repeated nextMod). */
+    fillMod(out, p) {
+      let n = 0;
+      const len = out.length;
+      while (n < len) {
+        if (this.pos === RATE) { keccakP12(this.st); stateBytes(this.st, this.buf, RATE); this.pos = 0; }
+        const b = this.buf[this.pos++];
+        if (b < p) out[n++] = b;
+      }
+      return out;
+    }
+    skipMod(count, p) {
+      while (count > 0) {
+        if (this.pos === RATE) { keccakP12(this.st); stateBytes(this.st, this.buf, RATE); this.pos = 0; }
+        if (this.buf[this.pos++] < p) count--;
+      }
+    }
+    /** Rejection-sampled uniform element of [0, p), p <= 256. */
+    nextMod(p) {
+      for (;;) {
+        const b = this.nextByte();
+        if (b < p) return b;
+      }
+    }
+    /** next_below(q) for q in (2^60, 2^61]: 61-bit mask, rejection. Returns [lo32, hi29]. */
+    nextBelow61(q) {
+      for (;;) {
+        let lo, hi;
+        if (this.pos + 8 <= RATE) {
+          const b = this.buf, o = this.pos;
+          lo = b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
+          hi = b[o + 4] | (b[o + 5] << 8) | (b[o + 6] << 16) | (b[o + 7] << 24);
+          this.pos += 8;
+        } else {
+          lo = 0; hi = 0;
+          for (let i = 0; i < 4; i++) lo |= this.nextByte() << (8 * i);
+          for (let i = 0; i < 4; i++) hi |= this.nextByte() << (8 * i);
+        }
+        lo >>>= 0;
+        hi = (hi >>> 0) & 0x1fffffff;
+        if (hi < q.hi || (hi === q.hi && lo < q.lo)) return [lo, hi];
+      }
+    }
+  }
+
+  function u64le(v) {
+    const out = new Uint8Array(8);
+    let x = BigInt.asUintN(64, v);
+    for (let i = 0; i < 8; i++) { out[i] = Number(x & 0xffn); x >>= 8n; }
+    return out;
+  }
+  function leU64(b, off) {
+    let v = 0n;
+    for (let i = 7; i >= 0; i--) v = (v << 8n) | BigInt(b[off + i]);
+    return v;
+  }
+  function hex(b) {
+    let s = "";
+    for (const x of b) s += x.toString(16).padStart(2, "0");
+    return s;
+  }
+  function unhex(s) {
+    if (s.length % 2) throw new Error("odd hex");
+    const out = new Uint8Array(s.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(s.substr(2 * i, 2), 16);
+    return out;
+  }
+  function unb64(s) {
+    if (typeof atob === "function") {
+      const bin = atob(s);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    return new Uint8Array(Buffer.from(s, "base64"));
+  }
+  function bytesEq(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  const enc = (s) => new TextEncoder().encode(s);
+
+  // ---------------------------------------------------------------- domain separation (xof::ds)
+  const DS = { LEAF: 0x10, NODE: 0x11, NOISE: 0x12, TICKET: 0x13, FREIVALDS: 0x14 };
+  const SUB_R = 16;
+  const KIND = { EL: 0, ER: 1, FL: 2, FR: 3 };
+
+  function nodeHash(l, r) {
+    return new Ts(DS.NODE).absorb(l).absorb(r).digest();
+  }
+  function merkleRoot(leaf, idx, path) {
+    let acc = leaf;
+    for (const sib of path) {
+      acc = (idx & 1) === 0 ? nodeHash(acc, sib) : nodeHash(sib, acc);
+      idx = Math.floor(idx / 2);
+    }
+    return { root: acc, idxLeft: idx };
+  }
+  function stripLeafHash(which, t, b0, b1, sub, data) {
+    return new Ts(DS.LEAF).absorb(new Uint8Array([which, t, sub])).absorbU32(b0).absorbU32(b1).absorb(data).digest();
+  }
+
+  // ---------------------------------------------------------------- strict deterministic CBOR (cbor.rs)
+  function cborDecode(src) {
+    let pos = 0;
+    function head() {
+      if (pos >= src.length) throw new Error("CBOR: unexpected EOF");
+      const b0 = src[pos++], major = b0 >> 5, ai = b0 & 0x1f;
+      let val;
+      if (ai < 24) val = ai;
+      else if (ai === 24) { val = src[pos++]; if (val < 24) throw new Error("CBOR: non-minimal integer"); }
+      else if (ai === 25) { val = (src[pos] << 8) | src[pos + 1]; pos += 2; if (val <= 0xff) throw new Error("CBOR: non-minimal integer"); }
+      else if (ai === 26) { val = ((src[pos] << 24) | (src[pos + 1] << 16) | (src[pos + 2] << 8) | src[pos + 3]) >>> 0; pos += 4; if (val <= 0xffff) throw new Error("CBOR: non-minimal integer"); }
+      else if (ai === 27) { throw new Error("CBOR: 64-bit lengths not used by this schema"); }
+      else if (ai === 31) throw new Error("CBOR: indefinite length forbidden");
+      else throw new Error("CBOR: invalid additional info " + ai);
+      if (pos > src.length) throw new Error("CBOR: unexpected EOF");
+      return [major, val];
+    }
+    function item() {
+      const start = pos;
+      const [major, val] = head();
+      switch (major) {
+        case 0: return { t: "uint", v: val };
+        case 2: {
+          if (pos + val > src.length) throw new Error("CBOR: unexpected EOF");
+          const v = src.subarray(pos, pos + val); pos += val;
+          return { t: "bytes", v, at: [pos - val, pos] };
+        }
+        case 3: {
+          if (pos + val > src.length) throw new Error("CBOR: unexpected EOF");
+          const v = new TextDecoder("utf-8", { fatal: true }).decode(src.subarray(pos, pos + val)); pos += val;
+          return { t: "text", v };
+        }
+        case 4: {
+          const items = [];
+          for (let i = 0; i < val; i++) items.push(item());
+          return { t: "array", v: items };
+        }
+        case 5: {
+          const entries = [];
+          let prev = null;
+          for (let i = 0; i < val; i++) {
+            const ks = pos;
+            const k = item();
+            const kb = src.subarray(ks, pos);
+            if (prev && cmpBytes(prev, kb) >= 0) throw new Error("CBOR: unsorted or duplicate map keys");
+            prev = kb;
+            entries.push([k, item()]);
+          }
+          return { t: "map", v: entries };
+        }
+        default: throw new Error("CBOR: unsupported major type " + major + " at " + start);
+      }
+    }
+    const v = item();
+    if (pos !== src.length) throw new Error("CBOR: trailing bytes");
+    return v;
+  }
+  function cmpBytes(a, b) {
+    const n = Math.min(a.length, b.length);
+    for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] - b[i];
+    return a.length - b.length;
+  }
+
+  /** WinningTileProof::from_deterministic_cbor plus a byte breakdown of the encoding. */
+  function decodeProof(cbor) {
+    const root = cborDecode(cbor);
+    if (root.t !== "map") throw new Error("schema: root must be map");
+    if (root.v.length !== 7) throw new Error("schema: unexpected key set");
+    const get = (k) => {
+      const e = root.v.find(([ek]) => ek.t === "text" && ek.v === k);
+      if (!e) throw new Error("schema: missing key " + k);
+      return e[1];
+    };
+    const ver = get("v");
+    if (ver.t !== "uint" || ver.v !== 2) throw new Error("schema: unsupported version");
+    const idx = get("idx");
+    if (idx.t !== "array" || idx.v.length !== 6 || idx.v.some((x) => x.t !== "uint")) throw new Error("schema: idx");
+    const [t, i, l, j, su, sv] = idx.v.map((x) => x.v);
+    if (t > 0xffff || i > 0xffff || l > 0xffff || j > 0xffff || su > 0xff || sv > 0xff) throw new Error("schema: idx range");
+    const bytesOf = (k) => { const v = get(k); if (v.t !== "bytes") throw new Error("schema: " + k); return v.v; };
+    const m = bytesOf("m");
+    if (m.length !== 256) throw new Error("schema: m len");
+    const path = (k) => {
+      const raw = bytesOf(k);
+      if (raw.length % 32) throw new Error("schema: path len");
+      const out = [];
+      for (let o = 0; o < raw.length; o += 32) out.push(raw.slice(o, o + 32));
+      return out;
+    };
+    const proof = {
+      t, i, l, j, su, sv,
+      m_sub: m.slice(), a_strip: bytesOf("a").slice(), b_strip: bytesOf("b").slice(),
+      a_path: path("pa"), b_path: path("pb"),
+    };
+    const sizes = { m_sub: 256, a_strip: proof.a_strip.length, b_strip: proof.b_strip.length, a_path: 32 * proof.a_path.length, b_path: 32 * proof.b_path.length };
+    sizes.cbor_framing = cbor.length - Object.values(sizes).reduce((a, b) => a + b, 0);
+    sizes.total = cbor.length;
+    return { proof, sizes };
+  }
+
+  // ---------------------------------------------------------------- GF(p) noise, GL_r test
+  function invTable(p) {
+    const inv = new Int32Array(p);
+    for (let a = 1; a < p; a++) {
+      let r = 1, b = a, e = p - 2;
+      while (e > 0) { if (e & 1) r = (r * b) % p; b = (b * b) % p; e >>= 1; }
+      inv[a] = r;
+    }
+    return inv;
+  }
+  function isInvertible(m, r, p, inv) {
+    const a = Int32Array.from(m);
+    for (let col = 0; col < r; col++) {
+      let piv = -1;
+      for (let row = col; row < r; row++) if (a[row * r + col] % p !== 0) { piv = row; break; }
+      if (piv < 0) return false;
+      if (piv !== col) for (let k = col; k < r; k++) { const tmp = a[piv * r + k]; a[piv * r + k] = a[col * r + k]; a[col * r + k] = tmp; }
+      // Pivot row reduced; other rows accumulate lazily (each step adds < p^2, r steps < 2^31), as in field.rs.
+      for (let k = col; k < r; k++) a[col * r + k] %= p;
+      const pinv = inv[a[col * r + col]];
+      for (let row = col + 1; row < r; row++) {
+        const e = a[row * r + col] % p;
+        if (e === 0) continue;
+        const f = p - ((e * pinv) % p);
+        const ro = row * r, co = col * r;
+        for (let k = col + 1; k < r; k++) a[ro + k] += f * a[co + k];
+        a[ro + col] = 0;
+      }
+    }
+    return true;
+  }
+  function noiseHasher(h, t, kind, idx, attempt) {
+    const x = new Ts(DS.NOISE);
+    x.absorb(h.sigma).absorbU64(h.eta).absorb(h.root);
+    x.absorb(new Uint8Array([t, kind])).absorbU32(idx).absorbU32(attempt);
+    return x.reader();
+  }
+  function noiseBlock(h, t, kind, idx, p, r, inv, stats) {
+    const needUnit = kind === KIND.ER || kind === KIND.FL;
+    for (let attempt = 0; ; attempt++) {
+      const st = noiseHasher(h, t, kind, idx, attempt);
+      const blk = st.fillMod(new Int32Array(r * r), p);
+      if (!needUnit || isInvertible(blk, r, p, inv)) { if (stats) stats.attempts.push(attempt + 1); return blk; }
+    }
+  }
+  function noiseElSubrows(h, t, i, su, r, p) {
+    const st = noiseHasher(h, t, KIND.EL, i, 0);
+    st.skipMod(su * SUB_R * r, p);
+    return st.fillMod(new Int32Array(SUB_R * r), p);
+  }
+  function noiseFrSubcols(h, t, j, sv, r, p) {
+    const st = noiseHasher(h, t, KIND.FR, j, 0);
+    const out = new Int32Array(r * SUB_R);
+    const c0 = sv * SUB_R;
+    for (let row = 0; row < r; row++) {
+      st.skipMod(c0, p);
+      st.fillMod(out.subarray(row * SUB_R, (row + 1) * SUB_R), p);
+      st.skipMod(r - c0 - SUB_R, p);
+    }
+    return out;
+  }
+  /** 16x16 sub-tile of (A_strip + EL_sub ER)(B_strip + FL FR_sub) mod p, reduced early (same value mod p). */
+  function noisedSubtile(h, pf, r, p, a_strip, b_strip, stats) {
+    const inv = invTable(p);
+    const el = noiseElSubrows(h, pf.t, pf.i, pf.su, r, p);
+    const er = noiseBlock(h, pf.t, KIND.ER, pf.l, p, r, inv, stats);
+    const fl = noiseBlock(h, pf.t, KIND.FL, pf.l, p, r, inv, stats);
+    const fr = noiseFrSubcols(h, pf.t, pf.j, pf.sv, r, p);
+    const ta = new Int32Array(SUB_R * r), tb = new Int32Array(r * SUB_R);
+    for (let u = 0; u < SUB_R; u++) {
+      for (let k = 0; k < r; k++) {
+        let acc = a_strip[u * r + k];
+        for (let z = 0; z < r; z++) acc += el[u * r + z] * er[z * r + k];
+        ta[u * r + k] = acc % p;
+      }
+    }
+    for (let k = 0; k < r; k++) {
+      for (let v = 0; v < SUB_R; v++) {
+        let acc = b_strip[k * SUB_R + v];
+        for (let z = 0; z < r; z++) acc += fl[k * r + z] * fr[z * SUB_R + v];
+        tb[k * SUB_R + v] = acc % p;
+      }
+    }
+    const out = new Uint8Array(256);
+    for (let u = 0; u < SUB_R; u++) {
+      for (let v = 0; v < SUB_R; v++) {
+        let s = 0;
+        for (let k = 0; k < r; k++) s += ta[u * r + k] * tb[k * SUB_R + v];
+        out[u * SUB_R + v] = s % p;
+      }
+    }
+    return out;
+  }
+  /** The same product without the low-rank GL_r noise: what a miner who skips the noise would hash. */
+  function bareSubtile(r, p, a_strip, b_strip) {
+    const out = new Uint8Array(256);
+    for (let u = 0; u < SUB_R; u++) for (let v = 0; v < SUB_R; v++) {
+      let s = 0;
+      for (let k = 0; k < r; k++) s += a_strip[u * r + k] * b_strip[k * SUB_R + v];
+      out[u * SUB_R + v] = s % p;
+    }
+    return out;
+  }
+
+  // ---------------------------------------------------------------- tickets
+  function ratePrefix(h) {
+    const b = new Uint8Array(RATE);
+    b.set(h.sigma, 0); b.set(u64le(BigInt(h.eta)), 32); b.set(h.root, 40);
+    return b;
+  }
+  function ticketTail(pf, sub) {
+    const out = new Uint8Array(10 + 256);
+    const put16 = (o, v) => { out[o] = v & 0xff; out[o + 1] = (v >>> 8) & 0xff; };
+    put16(0, pf.t); put16(2, pf.i); put16(4, pf.l); put16(6, pf.j);
+    out[8] = pf.su; out[9] = pf.sv; out.set(sub, 10);
+    return out;
+  }
+  /** Ticket midstate after the 136-byte header prefix (exactly one rate block). */
+  function ticketMidstate(h) {
+    return new Ts(DS.TICKET).absorb(ratePrefix(h));
+  }
+  function ticketFrom(mid, pf, sub) {
+    return leU64(mid.clone().absorb(ticketTail(pf, sub)).digest(), 0);
+  }
+
+  // ---------------------------------------------------------------- 61-bit moduli
+  const P61 = (1n << 61n) - (1n << 54n) + 1n;
+  const M61 = (1n << 61n) - 1n;
+  const Q61 = {
+    p61: { big: P61, hi: Number(P61 >> 32n), lo: Number(P61 & 0xffffffffn) },
+    m61: { big: M61, hi: Number(M61 >> 32n), lo: Number(M61 & 0xffffffffn) },
+  };
+  const L21 = 2097152; // 2^21
+  const MASK21 = 0x1fffff;
+  const M21n = 0x1fffffn;
+  /** [lo32, hi29] -> three 21-bit limbs. */
+  function limbs3(lohi) {
+    const [lo, hi] = lohi;
+    return [lo & MASK21, ((lo >>> 21) | ((hi & 0x3ff) << 11)), hi >>> 10];
+  }
+  const L19 = 524288; // 2^19
+  // q in base-2^21 limbs: p61 = 2^61 - 2^54 + 1, M61 = 2^61 - 1.
+  const QL = { p61: [1, 0, L19 - 4096], m61: [MASK21, MASK21, L19 - 1] };
+  /**
+   * Exact reduction of V = a0 + a1 2^21 + a2 2^42 (signed float64 integers, |a_i| < 2^50) modulo p61 or M61,
+   * using 2^61 = 2^54 - 1 (mod p61) and 2^61 = 1 (mod M61). Writes three canonical 21-bit limbs.
+   */
+  function reduce61(a0, a1, a2, isP, out, o) {
+    for (;;) {
+      let c = Math.floor(a0 / L21); a0 -= c * L21; a1 += c;
+      c = Math.floor(a1 / L21); a1 -= c * L21; a2 += c;
+      const h = Math.floor(a2 / L19); a2 -= h * L19;
+      if (h === 0) break;
+      if (isP) { a2 += h * 4096; a0 -= h; } else { a0 += h; }
+    }
+    const q = isP ? QL.p61 : QL.m61;
+    if (a2 > q[2] || (a2 === q[2] && (a1 > q[1] || (a1 === q[1] && a0 >= q[0])))) {
+      a0 -= q[0]; a1 -= q[1]; a2 -= q[2];
+      if (a0 < 0) { a0 += L21; a1 -= 1; }
+      if (a1 < 0) { a1 += L21; a2 -= 1; }
+    }
+    out[o] = a0; out[o + 1] = a1; out[o + 2] = a2;
+  }
+  function modq(v, q) {
+    const r = v % q;
+    return r < 0n ? r + q : r;
+  }
+
+  // ---------------------------------------------------------------- settlement (settle_q5_lift)
+  const PRIMES5 = [251, 241, 239, 233, 229];
+  const Q5 = 251n * 241n * 239n * 233n * 229n;
+  const H5 = (Q5 - 1n) / 2n;
+
+  function colL1Max(w, k, n) {
+    const l1 = new Float64Array(n);
+    for (let kk = 0; kk < k; kk++) for (let j = 0; j < n; j++) l1[j] += Math.abs(w[kk * n + j]);
+    let m = 0;
+    for (const v of l1) if (v > m) m = v;
+    return m;
+  }
+
+  /**
+   * Public settlement of Y5 = B_c W mod Q5 through B_c W = Y5 + Q5 Z over Z.
+   * Returns { ok, reason, detail, timings }.
+   */
+  function settleQ5Lift(bc, w, y5, z, t, k, n, root) {
+    const tm = {};
+    let t0 = now();
+    if (bc.length !== t * k || y5.length !== t * n || z.length !== t * n || w.length !== k * n) return { ok: false, reason: "shape mismatch" };
+    for (let q = 0; q < w.length; q++) if (w[q] === -128) return { ok: false, reason: "W contains -128" };
+    const H5n = Number(H5);
+    for (let q = 0; q < bc.length; q++) { const v = bc[q]; if (!Number.isSafeInteger(v) || Math.abs(v) > H5n) return { ok: false, reason: "|B_c| exceeds (Q5-1)/2" }; }
+    for (let q = 0; q < y5.length; q++) { const v = y5[q]; if (!Number.isSafeInteger(v) || Math.abs(v) > H5n) return { ok: false, reason: "|Y5| exceeds (Q5-1)/2" }; }
+    const l1 = BigInt(colL1Max(w, k, n));
+    const zMax = (H5 * (l1 + 1n)) / Q5 + 1n;
+    const zMaxN = Number(zMax);
+    for (let q = 0; q < z.length; q++) { const v = z[q]; if (!Number.isSafeInteger(v) || v > 2147483647 || v < -2147483648 || Math.abs(v) > zMaxN) return { ok: false, reason: "|Z| exceeds z_max = " + zMax }; }
+    const total = H5 * l1 + H5 + Q5 * zMax;
+    if (2n * total >= P61 * M61) return { ok: false, reason: "bound exceeds p61*M61/2" };
+    tm.range = now() - t0;
+
+    // Fiat-Shamir probes over (context, dims, Q5, z_max, every (Y5, Z) entry).
+    t0 = now();
+    const h = new Ts(DS.FREIVALDS);
+    h.absorb(enc("dark-pouw/q5-lift-settlement/v1")).absorb(root);
+    h.absorbU64(t).absorbU64(k).absorbU64(n).absorbU64(Q5).absorbU64(zMax);
+    const claim = new Uint8Array(12 * t * n);
+    const dv = new DataView(claim.buffer);
+    for (let q = 0; q < t * n; q++) {
+      const hiw = Math.floor(y5[q] / 4294967296); // i64 little-endian, two's complement (|y| < 2^40)
+      dv.setUint32(12 * q, y5[q] - hiw * 4294967296, true);
+      dv.setUint32(12 * q + 4, hiw >>> 0, true);
+      dv.setInt32(12 * q + 8, z[q], true);
+    }
+    h.absorb(claim);
+    const rd = h.reader();
+    // 8 probe columns: 5 limbs of one B61Ext5 probe (mod p61), then 3 base probes (mod M61).
+    const LEGS = 8;
+    const mods = [Q61.p61, Q61.p61, Q61.p61, Q61.p61, Q61.p61, Q61.m61, Q61.m61, Q61.m61];
+    const v = new Float64Array(n * LEGS * 3); // 21-bit limbs, v[(j*8 + leg)*3 + limb]
+    const v2 = new Float64Array(n * LEGS * 2); // 31 + 30-bit limbs for W v
+    const draw = (j, leg, q) => {
+      const lohi = rd.nextBelow61(q);
+      v.set(limbs3(lohi), (j * LEGS + leg) * 3);
+      v2[(j * LEGS + leg) * 2] = lohi[0] & 0x7fffffff;
+      v2[(j * LEGS + leg) * 2 + 1] = (lohi[0] >>> 31) + lohi[1] * 2;
+    };
+    for (let j = 0; j < n; j++) for (let leg = 0; leg < 5; leg++) draw(j, leg, Q61.p61);
+    for (let j = 0; j < n; j++) for (let leg = 5; leg < 8; leg++) draw(j, leg, Q61.m61);
+    tm.probes = now() - t0;
+
+    // W v: 16 exact accumulators per row (|w| <= 127, limbs < 2^31: N terms stay < 2^53 for N < 2^15).
+    t0 = now();
+    if (n >= 32768) return { ok: false, reason: "N too large for exact float64 accumulation" };
+    const wv = new Float64Array(k * LEGS * 3);
+    const acc = new Float64Array(LEGS * 2);
+    for (let kk = 0; kk < k; kk++) {
+      acc.fill(0);
+      const row = kk * n;
+      for (let j = 0; j < n; j++) {
+        const wj = w[row + j];
+        if (wj === 0) continue;
+        const vo = j * LEGS * 2;
+        for (let q = 0; q < LEGS * 2; q++) acc[q] += wj * v2[vo + q];
+      }
+      for (let leg = 0; leg < LEGS; leg++) {
+        // a0 + a1 2^31 = a0 + (a1 mod 2^11) 2^10 2^21 + floor(a1 / 2^11) 2^42
+        const a0 = acc[leg * 2], a1 = acc[leg * 2 + 1];
+        const a1h = Math.floor(a1 / 2048), a1l = a1 - a1h * 2048;
+        reduce61(a0, a1l * 1024, a1h, leg < 5, wv, (kk * LEGS + leg) * 3);
+      }
+    }
+    tm.w_times_v = now() - t0;
+
+    // Per row: lhs = B_c[t] . (W v), rhs = (Y5 + Q5 Z)[t] . v, both mod q, per leg.
+    t0 = now();
+    const Q5f = Number(Q5);
+    const badRows = { p61: [], m61: [] };
+    const L20 = 1048576, L18 = 262144;
+    const lhsAcc = new Float64Array(LEGS * 6), rhsAcc = new Float64Array(LEGS * 9);
+    for (let tt = 0; tt < t; tt++) {
+      lhsAcc.fill(0); rhsAcc.fill(0);
+      for (let kk = 0; kk < k; kk++) {
+        const b = bc[tt * k + kk];
+        if (b === 0) continue;
+        const s = b < 0 ? -1 : 1, ab = Math.abs(b);
+        const b0 = s * (ab % L20), b1 = s * Math.floor(ab / L20);
+        const o = kk * LEGS * 3;
+        for (let leg = 0; leg < LEGS; leg++) {
+          const w0 = wv[o + leg * 3], w1 = wv[o + leg * 3 + 1], w2 = wv[o + leg * 3 + 2];
+          const a = leg * 6;
+          lhsAcc[a] += b0 * w0; lhsAcc[a + 1] += b0 * w1; lhsAcc[a + 2] += b0 * w2;
+          lhsAcc[a + 3] += b1 * w0; lhsAcc[a + 4] += b1 * w1; lhsAcc[a + 5] += b1 * w2;
+        }
+      }
+      for (let j = 0; j < n; j++) {
+        const x = y5[tt * n + j] + Q5f * z[tt * n + j]; // |x| < 2^53: exact
+        if (x === 0) continue;
+        const s = x < 0 ? -1 : 1, ax = Math.abs(x);
+        const x0 = s * (ax % L18), x1 = s * (Math.floor(ax / L18) % L18), x2 = s * Math.floor(ax / (L18 * L18));
+        const o = j * LEGS * 3;
+        for (let leg = 0; leg < LEGS; leg++) {
+          const v0 = v[o + leg * 3], v1 = v[o + leg * 3 + 1], v2 = v[o + leg * 3 + 2];
+          const a = leg * 9;
+          rhsAcc[a] += x0 * v0; rhsAcc[a + 1] += x0 * v1; rhsAcc[a + 2] += x0 * v2;
+          rhsAcc[a + 3] += x1 * v0; rhsAcc[a + 4] += x1 * v1; rhsAcc[a + 5] += x1 * v2;
+          rhsAcc[a + 6] += x2 * v0; rhsAcc[a + 7] += x2 * v1; rhsAcc[a + 8] += x2 * v2;
+        }
+      }
+      let okP = true, okM = true;
+      for (let leg = 0; leg < LEGS; leg++) {
+        const q = mods[leg].big;
+        const la = leg * 6, ra = leg * 9;
+        let lhs = 0n, rhs = 0n;
+        for (let bi = 0; bi < 2; bi++) for (let vi = 0; vi < 3; vi++) lhs += BigInt(lhsAcc[la + bi * 3 + vi]) << BigInt(20 * bi + 21 * vi);
+        for (let xi = 0; xi < 3; xi++) for (let vi = 0; vi < 3; vi++) rhs += BigInt(rhsAcc[ra + xi * 3 + vi]) << BigInt(18 * xi + 21 * vi);
+        if (modq(lhs, q) !== modq(rhs, q)) { if (leg < 5) okP = false; else okM = false; }
+      }
+      if (!okP) badRows.p61.push(tt);
+      if (!okM) badRows.m61.push(tt);
+    }
+    tm.rows = now() - t0;
+    const ok = badRows.p61.length === 0 && badRows.m61.length === 0;
+    return { ok, reason: ok ? null : "Freivalds", badRows, zMax, colL1: l1, timings: tm };
+  }
+
+  // ---------------------------------------------------------------- the full public check
+  function now() {
+    return typeof performance !== "undefined" ? performance.now() : Date.now();
+  }
+
+  /** Parse the exported vector into typed public data. */
+  function loadVector(js) {
+    const s = js.settlement;
+    const wBytes = unb64(s.w_int8_b64);
+    return {
+      raw: js,
+      header: { sigma: unhex(js.header.sigma), eta: BigInt(js.header.eta), root: unhex(js.header.root) },
+      target: BigInt(js.target),
+      dims: js.dims,
+      t_tok: js.t_tok,
+      primes: js.primes,
+      cbor: unhex(js.proof_cbor_hex),
+      bc: s.b_c.slice(),
+      w: new Int8Array(wBytes.buffer, wBytes.byteOffset, wBytes.length).slice(),
+      y5: s.y5.slice(),
+      z: s.z.slice(),
+    };
+  }
+
+  /**
+   * Run every public check in order and stop at the first failure (as the crate's `&&` chain does).
+   * `pub` = { header, target, dims, t_tok, primes, cbor | proof, bc, w, y5, z }.
+   */
+  function verifyAll(pub) {
+    const steps = [];
+    const T0 = now();
+    const perm0 = permCount;
+    const step = (name, fn) => {
+      const t0 = now();
+      let res;
+      try { res = fn(); } catch (e) { res = { ok: false, detail: String(e.message || e) }; }
+      steps.push({ name, ok: res.ok, detail: res.detail, ms: now() - t0 });
+      return res.ok;
+    };
+    const { header: h, target, dims: d, primes } = pub;
+    const r = d.r;
+    let pf = pub.proof, sizes = pub.sizes;
+    const finish = (ok, verdict) => ({ ok, verdict, steps, totalMs: now() - T0, perms: permCount - perm0, sizes, proof: pf });
+
+    if (!pf) {
+      if (!step("Decode deterministic CBOR (RFC 8949 §4.2)", () => {
+        const dec = decodeProof(pub.cbor);
+        pf = dec.proof; sizes = dec.sizes;
+        return { ok: true, detail: `${pub.cbor.length} B, 7 keys sorted, minimal heads, schema v2` };
+      })) return finish(false, "REJECTED: malformed proof encoding");
+    }
+
+    const subs = r / SUB_R;
+    if (!step("Coordinates, strip lengths, residue ranges", () => {
+      if (r < SUB_R || r % SUB_R) return { ok: false, detail: "bad r" };
+      if (pf.t >= primes.length || pf.i >= d.m / r || pf.l >= d.k / r || pf.j >= d.n / r || pf.su >= subs || pf.sv >= subs) return { ok: false, detail: "coordinates out of range" };
+      if (pf.a_strip.length !== SUB_R * r || pf.b_strip.length !== r * SUB_R) return { ok: false, detail: "strip length" };
+      const p = primes[pf.t];
+      for (const arr of [pf.m_sub, pf.a_strip, pf.b_strip]) for (const x of arr) if (x >= p) return { ok: false, detail: `byte ${x} >= p = ${p}` };
+      return { ok: true, detail: `plane t=${pf.t} (p=${p}), tile (i,l,j)=(${pf.i},${pf.l},${pf.j}), sub (${pf.su},${pf.sv})` };
+    })) return finish(false, "REJECTED: proof out of range");
+    const p = primes[pf.t];
+
+    let ticket;
+    if (!step("TurboSHAKE256 ticket < difficulty target", () => {
+      ticket = ticketFrom(ticketMidstate(h), pf, pf.m_sub);
+      const detail = `ticket 0x${ticket.toString(16).padStart(16, "0")} ${ticket < target ? "<" : "≥"} target 0x${target.toString(16).padStart(16, "0")}`;
+      return { ok: ticket < target, detail };
+    })) return finish(false, "REJECTED: ticket ≥ difficulty target");
+
+    const spa = (d.m / SUB_R) * (d.k / r), spb = (d.k / r) * (d.n / SUB_R);
+    const idxA = pf.t * spa + (pf.i * (d.k / r) + pf.l) * subs + pf.su;
+    const idxB = primes.length * spa + pf.t * spb + (pf.l * (d.n / r) + pf.j) * subs + pf.sv;
+    let merkleFail = null;
+    for (const [which, leaf, idx, path, label] of [
+      [0x41, () => stripLeafHash(0x41, pf.t, pf.i, pf.l, pf.su, pf.a_strip), idxA, pf.a_path, "A' (ciphertext)"],
+      [0x42, () => stripLeafHash(0x42, pf.t, pf.l, pf.j, pf.sv, pf.b_strip), idxB, pf.b_path, "W (weights)"],
+    ]) {
+      if (!step(`Merkle path, ${label} strip → header.root`, () => {
+        const { root: got, idxLeft } = merkleRoot(leaf(), idx, path);
+        const ok = idxLeft === 0 && bytesEq(got, h.root);
+        if (!ok) merkleFail = { which: String.fromCharCode(which), depth: path.length, got: hex(got), idx };
+        return { ok, detail: ok ? `leaf #${idx}, depth ${path.length}, root 0x${hex(h.root).slice(0, 16)}…` : `leaf #${idx}, depth-${path.length} path recomputes root 0x${hex(got).slice(0, 16)}… ≠ header.root 0x${hex(h.root).slice(0, 16)}…` };
+      })) return Object.assign(finish(false, `REJECTED: Merkle root mismatch on the ${label} strip (depth-${path.length} path)`), { merkleFail });
+    }
+
+    if (pub.bc && pub.w) {
+      if (!step("Opened strips = public ciphertext B_c and public weights W (mod p)", () => {
+        const t = pub.t_tok, k = d.k, n = d.n;
+        for (let u = 0; u < SUB_R; u++) {
+          const row = pf.i * r + pf.su * SUB_R + u;
+          for (let kk = 0; kk < r; kk++) {
+            const col = pf.l * r + kk;
+            const want = row < t ? ((pub.bc[row * k + col] % p) + p) % p : 0;
+            if (pf.a_strip[u * r + kk] !== want) return { ok: false, detail: `A-strip byte (${u},${kk}) ≠ B_c mod p` };
+          }
+        }
+        for (let kk = 0; kk < r; kk++) for (let v = 0; v < SUB_R; v++) {
+          const wv = pub.w[(pf.l * r + kk) * n + pf.j * r + pf.sv * SUB_R + v];
+          if (pf.b_strip[kk * SUB_R + v] !== ((wv % p) + p) % p) return { ok: false, detail: `W-strip byte (${kk},${v}) ≠ W mod p` };
+        }
+        return { ok: true, detail: `${SUB_R * r} + ${r * SUB_R} strip bytes match` };
+      })) return finish(false, "REJECTED: opened strip is not the public data");
+    }
+
+    let diff = 0;
+    const noiseStats = { attempts: [] };
+    if (!step(`Recompute 16×16 sub-tile A'·B' mod ${p} (GL_${r} noise from header)`, () => {
+      const got = noisedSubtile(h, pf, r, p, pf.a_strip, pf.b_strip, noiseStats);
+      for (let q = 0; q < 256; q++) if (got[q] !== pf.m_sub[q]) diff++;
+      return { ok: diff === 0, detail: diff === 0 ? `256/256 entries exact; E_R, F_L ∈ GL_${r}(F_${p}) after ${noiseStats.attempts.join(" / ")} draw(s)` : `${diff}/256 entries differ from A'_strip · B'_strip mod ${p}` };
+    })) return Object.assign(finish(false, `REJECTED: sub-tile ≠ A'_strip · B'_strip mod ${p} (${diff}/256 entries wrong)`), { diff });
+
+    if (pub.y5) {
+      let sres;
+      if (!step("Settlement range checks: |B_c|, |Y5| ≤ (Q5−1)/2, |Z| ≤ z_max, bound < p61·M61/2", () => {
+        sres = settleQ5Lift(pub.bc, pub.w, pub.y5, pub.z, pub.t_tok, d.k, d.n, h.root);
+        if (!sres.ok && sres.reason !== "Freivalds") return { ok: false, detail: sres.reason };
+        return { ok: true, detail: `${pub.t_tok}×${d.n} outputs, max column L1 norm of W = ${sres.colL1}, z_max = ${sres.zMax}` };
+      })) return finish(false, "REJECTED: settlement claim out of range");
+      const tm = sres.timings;
+      steps[steps.length - 1].ms -= tm.probes + tm.w_times_v + tm.rows;
+      const legMs = tm.probes + tm.w_times_v + tm.rows;
+      const both = !sres.badRows.p61.length && !sres.badRows.m61.length;
+      steps.push({
+        name: "Freivalds mod p61 (B61Ext5 probe) and mod M61 (3 probes): B_c·(W v) = (Y5 + Q5·Z)·v",
+        ok: both,
+        ms: legMs,
+        detail: both
+          ? `all ${pub.t_tok} rows agree in both fields; probes hashed from root, dims and every (Y5, Z) entry`
+          : `p61 leg fails on rows [${sres.badRows.p61.join(",")}], M61 leg fails on rows [${sres.badRows.m61.join(",")}]`,
+      });
+      if (!both) return finish(false, "REJECTED: p61·M61 Freivalds check failed");
+    }
+    return finish(true, "VERIFIED (exact bit match)");
+  }
+
+  /** Self-test against the crate's known answers (TurboSHAKE256 digests, next_mod, next_below). */
+  function selfTest(kats) {
+    const res = [];
+    for (const k of kats.turboshake256) {
+      const got = hex(new Ts(k.domain).absorb(unhex(k.msg)).digest());
+      res.push({ name: `TurboSHAKE256(D=0x${k.domain.toString(16)}, ${k.msg.length / 2} B)`, ok: got === k.digest });
+    }
+    const rd = () => new Ts(DS.FREIVALDS).absorb(enc("web-kat")).reader();
+    const st = rd();
+    const mods = Array.from({ length: 64 }, () => st.nextMod(251));
+    res.push({ name: "FieldStream.next_mod(251) ×64", ok: mods.every((x, i) => x === kats.next_mod_251[i]) });
+    const below = Array.from({ length: 16 }, () => { const [lo, hi] = st.nextBelow61(Q61.p61); return ((BigInt(hi) << 32n) | BigInt(lo)).toString(); });
+    res.push({ name: "FieldStream.next_below(p61) ×16", ok: below.every((x, i) => x === kats.next_below_p61[i]) });
+    return res;
+  }
+
+  // ---------------------------------------------------------------- deterministic CBOR encoder (cbor.rs)
+  function cborHead(major, val) {
+    const hi = major << 5;
+    if (val < 24) return [hi | val];
+    if (val <= 0xff) return [hi | 24, val];
+    if (val <= 0xffff) return [hi | 25, val >> 8, val & 0xff];
+    return [hi | 26, (val >>> 24) & 0xff, (val >>> 16) & 0xff, (val >>> 8) & 0xff, val & 0xff];
+  }
+  function cborEncode(v) {
+    const out = [];
+    const put = (x) => { for (const b of x) out.push(b); };
+    switch (v.t) {
+      case "uint": put(cborHead(0, v.v)); break;
+      case "bytes": put(cborHead(2, v.v.length)); put(v.v); break;
+      case "text": { const b = enc(v.v); put(cborHead(3, b.length)); put(b); break; }
+      case "array": put(cborHead(4, v.v.length)); for (const it of v.v) put(cborEncode(it)); break;
+      case "map": {
+        const pairs = v.v.map(([k, x]) => [cborEncode(k), cborEncode(x)]).sort((a, b) => cmpBytes(a[0], b[0]));
+        put(cborHead(5, pairs.length));
+        for (const [k, x] of pairs) { put(k); put(x); }
+        break;
+      }
+      default: throw new Error("cbor encode");
+    }
+    return Uint8Array.from(out);
+  }
+  /** WinningTileProof::to_deterministic_cbor. */
+  function encodeProof(pf) {
+    const T = (s) => ({ t: "text", v: s }), U = (n) => ({ t: "uint", v: n }), B = (b) => ({ t: "bytes", v: b });
+    const cat = (ps) => { const o = new Uint8Array(32 * ps.length); ps.forEach((p, i) => o.set(p, 32 * i)); return o; };
+    return cborEncode({ t: "map", v: [
+      [T("v"), U(2)],
+      [T("idx"), { t: "array", v: [pf.t, pf.i, pf.l, pf.j, pf.su, pf.sv].map(U) }],
+      [T("m"), B(pf.m_sub)], [T("a"), B(pf.a_strip)], [T("b"), B(pf.b_strip)],
+      [T("pa"), B(cat(pf.a_path))], [T("pb"), B(cat(pf.b_path))],
+    ] });
+  }
+
+  // ---------------------------------------------------------------- the four forgeries
+  function clonePub(v) {
+    return { ...v, header: { ...v.header }, bc: v.bc, w: v.w, y5: v.y5, z: v.z };
+  }
+  function cloneProof(pf) {
+    return { ...pf, m_sub: pf.m_sub.slice(), a_strip: pf.a_strip.slice(), b_strip: pf.b_strip.slice(), a_path: pf.a_path.slice(), b_path: pf.b_path.slice() };
+  }
+  const tampers = {
+    /** Hash the noise-free product A_strip·B_strip (skipping the GL_r noise), then grind two bytes until the ticket wins. */
+    shortcut(v) {
+      const pub = clonePub(v);
+      const pf = cloneProof(decodeProof(v.cbor).proof);
+      const p = v.primes[pf.t];
+      const forged = bareSubtile(v.dims.r, p, pf.a_strip, pf.b_strip);
+      const mid = ticketMidstate(v.header);
+      const t0 = now();
+      let tries = 0, won = false;
+      outer: for (let a = 0; a < p; a++) for (let b = 0; b < p; b++) {
+        forged[254] = a; forged[255] = b; tries++;
+        if (ticketFrom(mid, pf, forged) < v.target) { won = true; break outer; }
+      }
+      pf.m_sub = forged;
+      pub.cbor = encodeProof(pf);
+      return { pub, info: { tries, won, grindMs: now() - t0 } };
+    },
+    /** Negate the first nonzero ternary trit inside the opened W strip, in W and in the proof. */
+    flipTrit(v) {
+      const pub = clonePub(v);
+      const pf = cloneProof(decodeProof(v.cbor).proof);
+      const { r, n } = v.dims;
+      const p = v.primes[pf.t];
+      const c0 = pf.j * r + pf.sv * SUB_R;
+      let at = null;
+      outer: for (let row = 0; row < r; row++) for (let vv = 0; vv < SUB_R; vv++) {
+        const kk = pf.l * r + row, nn = c0 + vv;
+        if (v.w[kk * n + nn] !== 0) { at = { kk, nn, row, vv }; break outer; }
+      }
+      const w = v.w.slice();
+      const before = w[at.kk * n + at.nn];
+      w[at.kk * n + at.nn] = -before;
+      pf.b_strip[at.row * SUB_R + at.vv] = ((-before % p) + p) % p;
+      pub.w = w;
+      pub.cbor = encodeProof(pf);
+      return { pub, info: { k: at.kk, n: at.nn, before, after: -before } };
+    },
+    /** Replay the winning proof under the next nonce. */
+    replayNonce(v) {
+      const pub = clonePub(v);
+      pub.header.eta = v.header.eta + 1n;
+      return { pub, info: { eta: pub.header.eta } };
+    },
+    /** Claim Y[0,0] + 1. */
+    forgeY(v) {
+      const pub = clonePub(v);
+      pub.y5 = v.y5.slice();
+      pub.y5[0] += 1;
+      return { pub, info: { before: v.y5[0], after: pub.y5[0] } };
+    },
+  };
+
+  const api = {
+    encodeProof, tampers,
+    Ts, FieldStream, keccakP12, hex, unhex, decodeProof, cborDecode, verifyAll, settleQ5Lift, selfTest, loadVector,
+    ticketMidstate, ticketFrom, bareSubtile, noisedSubtile, stripLeafHash, merkleRoot,
+    PRIMES5, Q5, H5, P61, M61, SUB_R,
+    perms: () => permCount,
+  };
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  else root.DarkPoUW = api;
+})(typeof self !== "undefined" ? self : this);
