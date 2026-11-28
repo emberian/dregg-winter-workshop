@@ -1,4 +1,9 @@
 target/
+**/target/
+.lake/
+**/.lake/
+obj_dir/
+**/obj_dir/
 __pycache__/
 *.pyc
 .DS_Store

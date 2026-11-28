@@ -1,0 +1,119 @@
+# Primary-Source Mathematical & Cryptographic Evaluation of the 2026 `openai/math` Results (`F076`–`F379`)
+
+**Companion executable verification & falsifier suite:** [`spikes/ozaki_subring_matrix_boot_spike.py`](../spikes/ozaki_subring_matrix_boot_spike.py) (`Suites 4 & 5`, pure Python 3 standard library, `exit 0` in `< 1 s`).
+
+---
+
+## Executive Summary
+
+Between September and November 2026, the `openai/math` corpus released nine landmark papers resolving long-standing asymptotic conjectures across harmonic analysis, bilinear complexity, exponential-time algorithms, and spectral/topological expansion (`F076`, `F107`, `F109`, `F130`, `F138`, `F177`, `F178`, `F378`, `F379`). For high-throughput homomorphic encryption (`Matrix-FHE`, `Matrix-HSS`), lattice-based post-quantum cryptography (`NTRU`, `RLWE`, `MSIS`), and succinct execution proofs (`HoistedB61`, `WhirPcs61`, silent `PCG`s), conflating *asymptotic existence theorems* with *concrete arithmetic/security crossovers* can lead to two opposite engineering errors:
+- **False hope /galactic-constant LARP:** Treating $o(n \log n)$ DFT/multiplication (`F109`, `F130`, `F379`) or $\omega = 9/4$ (`F107`) as drop-in speedups for $N \le 2^{26}$ NTTs or $n = 256$ systolic GEMMs when the concrete crossovers exceed $2^{2^{182}}$, OR misusing ultraflat Littlewood polynomials (`F076`) as NTRU secret keys—which **catastrophically leaks integer autocorrelations**!
+- **Missed structural hazards & real obstructions:** Overlooking `F379`'s unconditional lower bound $\omega_{\mathbb{F}} \ge 9/4$ (which **permanently blocks** Cohn–Umans group-algebra homomorphic matmul `ePrint 2026/1592` from ever reaching $n^{2+o(1)}$), or overlooking `F378` Corollary C.2's deterministic $2^{O_d(n \log\log n / \sqrt{\log n})}$ inversion of constant-locality Boolean maps (which invalidates $2^{\Omega(n)}$ security assumptions on Goldreich-style `NC^0` local PRGs/OWFs and favors **Ring/Module-LPN** silent PCGs).
+
+| Corpus ID | Primary Theorem (Sep–Nov 2026) | Exact Primary-Source Constants / Crossover | Concrete Verdict for `hfhss` (`Matrix-FHE` / `HSS` / `vFHE`) |
+|---|---|---|---|
+| **`F076`** | Real Littlewood $f \in \{\pm 1\}^N$ with $(1-\varepsilon)\sqrt{N} \le |f(z)| \le (1+\varepsilon)\sqrt{N}$ $\forall |z|=1$, $N \ge N_0(\varepsilon)$ | Erdélyi lower bound $\max |f|^2 \ge N + \frac{(N-1)^{1/3}}{38}$ still holds; non-constructive $N_0(\varepsilon)$ via Lovett–Meka discrepancy | **FATAL as NTRU secret key** (`Suite 4` leaks $g\bar{g}, f\bar{f}$ over $\mathbb{Z}$ via $K^+$ norm lattice + Gentry–Szydlo!). **SAFE & useful as public preconditioner** ($\kappa \le \frac{1+\varepsilon}{1-\varepsilon} \approx 1$). |
+| **`F107` & `F379`** | Exact square matmul exponent **$\omega_{\mathbb{F}} = 9/4$ over every field**; circuit gates $\ge \lceil n^{9/4}/2\rceil$; border rank $\ge n^{9/4}$ | Rectangular $\alpha_{\mathbb{F}} \in [1/2, 2/3]$; exact bilinear rank $\ge \lceil n^{9/4}\rceil$ for **every** $n \ge 2$ (`131,072` at $n=256$) | **Kills $n^{2+o(1)}$ Cohn–Umans FHE matmul (`2026/1592`)** unconditionally; vindicates **2D systolic `Gentry–Lee`/`Matrix-HSS`**, which executes $n^3$ MACs in **$n = 256$ systolic cycles** ($O(n^2)$ silicon area-time!). |
+| **`F130`, `F109` & `F379`** | Exact complex DFT $O(n(\log n)^{1-10^{-13}})$; Turing int mul $O(n(\lg n)^{1-2^{-182}})$ $\to$ tight $n(\log n)^{1/2+o(1)}$ (`F379`) | `F130`: $m=10^6, W_*=2^{71}, \Delta \approx 6.87\times 10^{15} \implies 1-\theta = 2.11\times 10^{-13}$ (`2×` saving at $n = 2^{2^{10^{13}}}$); `F109`: $\kappa = 2^{-182}$ | **Zero concrete speedup** at $N \le 2^{30}$; `F379` Theorem 1.1 proves an unconditional **$\Omega(J N \sqrt{\log N})$ lower bound** even for batched/mixed linear NTT circuits. Keep layout-stationary `BAT` / 2-step systolic DFTs. |
+| **`F378`** | **ETH, SETH, Gap-ETH, #ETH are FALSE:** `#k-SAT` in deterministic $(n+m)^{O_k(1)} 2^{O_k(n\log\log n/\sqrt{\log n})}$ (`2^{O_{k,D}(n/\sqrt{\log n})}$ sparse) | App. `D.4.2`: $\varepsilon = 2^{-17} = \frac{1}{131072}$, $r = 64$, active depth $u_0 \ge 1$ requires $\log_2 s \ge \mathbf{131,072}$; **Cor. C.2** inverts $d$-local $G:\{0,1\}^n \to \{0,1\}^m$ in $2^{o(n)}$ | **128-bit RLWE/MSIS, AES, and degree-$5^R$ Poseidon2 untouched.** **Actionable hazard:** Cor. C.2 refutes $2^{\Omega(n)}$ hardness for constant-locality Goldreich `NC^0` OWFs/PRGs $\implies$ anchor silent VOLE/OT PCGs on **Ring/Module-LPN (`2025/1223`)**. |
+| **`F138`** | Worst-case Subset Sum in $O(2^{0.49 n})$ word-RAM time; low-space $O^*(2^{n/2})$ time in $O(2^{0.199 n})$ space | Exact exponent $2^{0.489995 n}\mathrm{poly}(n+b)$ (`Capped MitM` at $2^{0.489985 n}$ + MVV isolation + alias checksum) | **Cryptographic ternary/binary LWE/NTRU untouched:** average-case lattice/knapsack solvers (`BCJ` $2^{0.291 n}$, `May21` $2^{0.242 n}$) are already **far faster** than $2^{0.49 n}$ ($2^{74.5}$ vs. $2^{125.4}$ at $n=256$) and already priced into HE Standard limits. |
+| **`F177` & `F178`** | Bounded-degree $\mathbb{F}_2$ coboundary expanders $\forall d \ge 3$ (`SL_{2d+1}(\mathbb{F}_q[t]/(t^m))`); deterministic Ramanujan graphs $\forall d \ge 3$, even $n \ge n_0(d)$ | `F178`: strict $|\lambda| < 2\sqrt{d-1}$ in $O_d(n^{k_d})$ bit ops ($a = 10^{-4}$, $e = n^{-2/3+a}$); `F177`: requires prime $q \ge 2^{2d-1}$ | `F178` gives seedless public exact-order Ramanujan graphs for linear-time expander PCS/LPN, **but** `Riesel p61 + WhirPcs61` still beats expander codes by **`19.0×` (`>16×`) in proof size** (`218 KB` vs. `4.15 MB` at $N = 2^{26}$). |
+
+---
+
+## 1. `F076` (*Ultraflat Real Littlewood Polynomials*): The NTRU Secret-Key Norm-Leakage Falsifier vs. Public Preconditioning
+
+### 1.1 Primary-Source Statement
+Resolving Erdős's 1957 Problem 26 and strengthening the preceding constant-factor bounds ($\frac{1}{16}\sqrt{N} \le |P(z)| \le (1+\eta)\sqrt{N}$), `F076` (Theorem 1, Oct 5, 2026) proves that for every $\varepsilon \in (0, 1)$ and every integer $N \ge N_0(\varepsilon)$, there exist real signs $\varepsilon_0, \dots, \varepsilon_{N-1} \in \{-1, +1\}$ such that $f(z) = \sum_{k=0}^{N-1} \varepsilon_k z^k$ satisfies:
+$$(1 - \varepsilon)\sqrt{N} \le |f(z)| \le (1 + \varepsilon)\sqrt{N} \qquad \text{for every } |z| = 1.$$
+
+### 1.2 Constructive Falsifier: Why Ultraflat Polynomials Are Fatal as NTRU Secret Keys (`Suite 4`, `[EXECUTED]`)
+
+In NTRU-based FHE, NTRU-HSS (`ePrint 2026/1854`), and Falcon/Hawk trapdoor samplers, the secret key $f \in R$ must have a short inverse $f^{-1}$ in $\mathbb{Q} \otimes R$ so that decryption noise $\|f \cdot c\|_\infty$ or Gram-Schmidt norms remain minimal. An ultraflat Littlewood polynomial achieves the **asymptotically optimal inverse canonical norm** $\|f^{-1}\|_{\mathrm{can}} \le \frac{1}{(1-\varepsilon)\sqrt{N}}$—making it an extraordinarily seductive trap for NTRU key generation.
+
+**Theorem (NTRU Ultraflat Norm-Leakage / Inhomogeneous $K^+$ Lattice + Gentry–Szydlo Attack):**
+Let $f \in \{\pm 1\}^N$ satisfy $(1-\varepsilon)\sqrt{N} \le |f(z)| \le (1+\varepsilon)\sqrt{N}$ on $|z| = 1$. On the unit circle $\bar{z} = z^{-1}$, $|f(z)|^2 = f(z) f(z^{-1}) \in [(1-\varepsilon)^2 N, (1+\varepsilon)^2 N]$, so in $R = \mathbb{Z}[X]/(X^N \pm 1)$:
+$$f(X) f(X^{-1}) = N + \delta(X), \qquad \|\delta\|_{\mathrm{can}} \le (2\varepsilon + \varepsilon^2) N, \qquad \|\delta\|_2 \le (2\varepsilon + \varepsilon^2) N \ll N \quad \text{(by Parseval!)}.$$
+Given the public key $h(X) \equiv g(X) f(X)^{-1} \pmod q$, form the **public $K^+$ relative norm** $H_{\mathrm{pub}}(X) := h(X) h(X^{-1}) \bmod q \in \mathcal{O}_{K^+}/q\mathcal{O}_{K^+}$. Two attack regimes arise (both verified bit-exact in `Suite 4` of [`ozaki_subring_matrix_boot_spike.py`](../spikes/ozaki_subring_matrix_boot_spike.py)):
+
+1. **Regime A — Instantaneous 1-Multiply Leak on Cyclotomic Flat Keys ($\mathbb{Z}_q[X]/(X^p - 1)$):**
+   For prime $p \equiv 3 \pmod 4$ (classic NTRU / NTRU-Prime degree), the Legendre/Paley Littlewood polynomial $f_{\mathrm{Leg}}(X) = 1 + \sum_{k=1}^{p-1} \bigl(\frac{k}{p}\bigr) X^k \in \{\pm 1\}^p$ satisfies $|f_{\mathrm{Leg}}(\zeta_p^j)|^2 = p + 1$ **with zero variance across all $p - 1$ nontrivial roots**, giving the exact public identity $f_{\mathrm{Leg}}(X) f_{\mathrm{Leg}}(X^{-1}) = (p+1) - \sum_{k=0}^{p-1} X^k$. Multiplying $H_{\mathrm{pub}}(X)$ by $(p+1) - \sum_{k=0}^{p-1} X^k \pmod q$ for any $q > 2p$ (`p = 23, q = 257` in `Suite 4`) **prints out the exact integer autocorrelation $g(X)g(X^{-1})$ over $\mathbb{Z}$ in a single polynomial multiplication**!
+2. **Regime B — Inhomogeneous Kannan-LLL $K^+$ Norm-Lattice Attack on Negacyclic Rings ($\mathbb{Z}_q[X]/(X^N + 1)$, $N = 2^k$):**
+   *Subtlety caught in `Suite 4`:* Over $\mathbb{Z}_q[X]/(X^N + 1)$ ($N \ge 8$), Erdélyi's lower bound forces $\delta(X) \neq 0$ over $\mathbb{Z}$; therefore naive modular scaling $\lfloor N \cdot H_{\mathrm{pub}}(X) \bmod q \rceil$ wraps modulo $q$ because $(1 + \delta(X)/N)^{-1}$ has rational denominators! **However**, multiplying $H_{\mathrm{pub}}(X) \cdot f(X)f(X^{-1}) \equiv g(X)g(X^{-1}) \pmod q$ in the maximal real subfield $\mathcal{O}_{K^+}$ (`dim = N/2`, where $\delta_0 = 0$ and $\delta_{N/2} = 0$ leaves only $N/2 - 1$ integer unknowns!) yields the **inhomogeneous linear congruence**:
+   $$H_{\mathrm{pub}}(X)\,\delta(X) - \gamma_0(X) \equiv -N\bigl(H_{\mathrm{pub}}(X) - 1\bigr) \pmod{q}, \qquad \gamma_0(X) := g(X)g(X^{-1}) - N.$$
+   When $f, g$ are $\varepsilon$-ultraflat, the target secret vector $(\delta, \gamma_0)$ has Euclidean norm $\le \sqrt{2}(2\varepsilon + \varepsilon^2)N \to 0$ as $\varepsilon \to 0$, falling far below the rank-$N$ Gaussian heuristic $\sim \sqrt{\frac{N}{2\pi e}\, q}$. In `Suite 4` ($N = 16, q = 41 > 2N$), a 16-dimensional Kannan-LLL call recovers **100% of both exact integer autocorrelations $f(X)f(X^{-1})$ and $g(X)g(X^{-1})$** on ultra-low-defect Littlewood keys ($\|\delta\|_2 = 5.66$), while recovering **`0 / 8`** on standard random Littlewood keys (mean $\|\delta\|_2 \approx 16.5$) at the exact same $(N, q)$! Once $(f\bar{f}, h = g/f \bmod q)$ are known over $\mathbb{Z}$, the **Gentry–Szydlo algorithm** (`Eurocrypt 2002`) recovers the secret key $(f, g)$ in deterministic polynomial time.
+
+### 1.3 Safe Cryptographic Use: Public Ultraflat Preconditioning
+Whereas *secret* ultraflatness is fatal, multiplying a plaintext, witness, or CRS polynomial $w(X)$ by a **public** ultraflat unit $P(X) \in \{\pm 1\}^N$ is completely safe and isometric up to $O(\varepsilon)$:
+- Its spectral condition number across every cyclotomic root is bounded by $\kappa(P) = \frac{\max_{|z|=1} |P(z)|}{\min_{|z|=1} |P(z)|} \le \frac{1 + \varepsilon}{1 - \varepsilon} = 1 + 2\varepsilon + O(\varepsilon^2)$ (`1.318` already at $N = 16$ in `Suite 4`), spreading sparse worst-case witness spikes uniformly across frequency coordinates with `0` secret state and $\pm 1$ addition-only time-domain application.
+
+---
+
+## 2. `F107`, `F379`, `F130` & `F109`: Exact $\omega = 9/4$ Obstruction vs. 2D Systolic Silicon, and Galactic Transform Crossovers
+
+### 2.1 $\omega_{\mathbb{F}} = 9/4$ (`F107` + `F379`) Kills $n^{2+o(1)}$ Cohn–Umans FHE MatMul (`2026/1592`) — While 2D Systolic Arrays Still Win
+
+- **Upper & Matching Lower Bound:** `F107` (Oct 2, 2026) proved $\omega_{\mathbb{C}} \le 9/4$ via shared-leg finite tensor separation (`Proposition 3.1`) and polynomial-multiplication profile concavity; `F379` (*The matrix multiplication exponent is nine fourths*, Nov 24, 2026, Theorem 1.1 & Corollary 1.2) proved the **matching unconditional lower bound $\omega_{\mathbb{F}} = 9/4$ over every field $\mathbb{F}$** (including $\mathbb{F}_{p_{61}}$ and $\mathbb{F}_2$!), establishing that for **every $n \ge 2$**:
+  $$\underline{R}_{\mathbb{F}}(T_n) \ge n^{9/4} \quad \text{and every formal arithmetic circuit over }\mathbb{F}\text{ requires } \ge \left\lceil \frac{n^{9/4}}{2} \right\rceil \text{ nonscalar }\times/\div\text{ gates}.$$
+  *(Corollary 1.3 further pins the rectangular exponent to $1/2 \le \alpha_{\mathbb{F}} \le 2/3$, refuting $\omega = 2$ and $\alpha = 1$ unconditionally.)*
+- **Direct Consequence for Algebraic FHE MatMul (`İzbudak et al. ePrint 2026/1592`):** A long research program (`Cohn–Umans 2003` $\to$ `2026/1592`) sought to embed $n \times n$ homomorphic matrix multiplication into a single ring product in a commutative cyclotomic/Galois ring of dimension $N_{\mathrm{ring}} = n^{2+o(1)}$. Theorem 1 of `2026/1592` already showed that pure abelian Triple Product Property (`TPP`) monomial embeddings require $m \ge n^3$ ($16,777,216$ at $n = 256$), forcing `2026/1592` Theorem 4 to fall back to CRT-Strassen hybrids of degree $\widetilde{\Omega}(n^{\log_2 7})$. **`F379` Corollary 1.2 seals this door permanently:** because any single-multiplication ring embedding over $\mathbb{F}_q$ has bilinear border rank $\le N_{\mathrm{ring}}$ (over $\overline{\mathbb{F}}_q$), **no group-algebra, coherent-configuration, or CRT-hybrid FHE embedding can ever achieve ring degree below $n^{9/4}$** (`262,144` slots minimum at $n = 256$, plus deep client/homomorphic Strassen recombination).
+- **Why Gentry–Lee / `Matrix-HSS` on 2D Systolic Silicon Bypasses Scalar Gate Counts:** `F379` counts *total scalar multiplication gates* ($\ge \lceil n^{9/4}/2\rceil = 131,072$ at $n=256$). On physical 2D CMOS (`TPU v6e` `256 × 256` MXU or our `ASAP7` `64 × 64` `p61` systolic tile), an $n \times n$ spatial grid of MAC PEs streams standard $n^3$ matrix multiplication with **nearest-neighbor planar wires ($p_{\mathrm{eff}} \approx 0.44$)** in **$O(n)$ pipelined latency cycles** (`256` cycles per $256 \times 256$ tile!) and zero irregular Strassen/Cohn–Umans routing!
+
+### 2.2 Galactic Constants in `F130`, `F109`, and `F379` (Fourier & Integer Multiplication)
+
+1. **`F130` (*Explicit Power Saving for Exact DFT*, Sep 25, 2026, Eq. 1.1):** Constructs a block network on $m = 10^6$ binary coordinates ($h = 100$, $v = \binom{100}{3} = 161,700$) across $W_* = 2^{71}$ role arrays with saving $\Delta = 6,871,402,692,000,000$, yielding exponent:
+   $$\theta = \log_{10^6}\!\left(10^6 - \frac{\Delta}{2^{71}}\right) = 1 - \mathbf{2.1064 \times 10^{-13}} \implies O\!\left(n (\log n)^{1 - 10^{-13}}\right).$$
+   Achieving even a $2\times$ factor from $(\log_2 n)^{-2.1\times 10^{-13}}$ requires $\log_2 n \approx 2^{4.75 \times 10^{12}}$ bits—and the model assumes **unbounded-precision exact $\mathbb{C}$ registers** (explicitly excluding finite fields $\mathbb{F}_{p_{61}}$ and fixed-point stability!).
+2. **`F109` (*Integer Multiplication Below $n \log n$*, Sep 23, 2026, Theorem 1):** Proves $O(n (\lg n)^{1 - \kappa})$ worst-case multitape Turing bit operations with **$\kappa = 2^{-182}$** (`2×` factor requires $n \ge 2^{2^{182}}$ bits).
+3. **`F379` (*Logarithmic Exponent of Finite Fourier Transforms & Tape Multiplication*, Nov 24, 2026):** Collapses the asymptotic exponent all the way to **$1/2$** over **every field $K$** ($\gcd(N, \mathrm{char}\,K) = 1$):
+   $$c\, J N \sqrt{\log_2 N} \le C_K(T^{\oplus J}) \le C_\varepsilon\, J N (1 + \log_2 N)^{1/2 + \varepsilon}.$$
+   - **Upper bound (`Part II`):** Still relies on large-batch binomial sign-parity polynomial predictors and index-coding axis routing whose constants only beat radix-2/4 Cooley–Tukey ($2 N \log_2 N$) well past $N \gg 2^{64}$.
+   - **Lower bound (`Theorem 1.1 & 1.2`):** Immediately actionable! Even if a hardware designer batches $J \gg 1$ independent NTTs together and allows cross-signal linear mixing + feedback + low-rank/sparse approximations (`Zariski closure`), **every length-$N$ NTT still costs $\Omega(N \sqrt{\log N})$ gates per signal**. Eliminating $N = 2^{16}$ 1D NTTs in favor of Gentry–Lee short axes ($n = 256, d_W = 18$) is therefore the right architectural move both asymptotically and physically.
+
+---
+
+## 3. `F378` (*ETH is False*) & `F138` (*Worst-Case Subset Sum $O(2^{0.49 n})$*): Security Margins & The `NC^0` PCG Warning
+
+### 3.1 `F378` Exact Constants & Why Lattice, Symmetric, and Algebraic Hash Margins Hold
+`F378` (Oct 17 / rev. Oct 25, 2026, Theorem 1.1) deterministically counts `#k-SAT` on $n$ variables and $m$ clauses in $(n+m)^{O_k(1)} 2^{O_k(n \log\log n / \sqrt{\log n})}$ bit operations (and $(n+m)^{O_k(1)} 2^{O_{k,D}(n/\sqrt{\log n})}$ when $m \le D n$), refuting **ETH, SETH, Gap-ETH, NSETH, and #ETH**.
+
+Inspecting **Appendix D.4.2 (`Parameters and collision packing`, p. 58)** reveals why 128-bit cryptographic primitives at concrete sizes are completely untouched:
+- The Boolean tensor-network contraction algorithm (`Theorem D.1`) sets:
+  $$\varepsilon = \frac{1}{128 \cdot 1024} = \mathbf{2^{-17}}, \qquad r = \mathbf{64}, \qquad H = \frac{s}{\lfloor \sqrt{\lceil \log_2 s \rceil} \rfloor}, \qquad u_d = \left\lfloor \frac{\varepsilon \lceil \log_2 s \rceil}{2^d} \right\rfloor,$$
+  where $s \approx n + m$ is the number of bipartite tensor wires.
+- **Concrete threshold (`Suite 5`):** Any instance with $M \le H$ edges is evaluated by **brute-force leaf summation**! Even to enter depth $d = 0$ with a single retained 2-adic valuation level $u_0 \ge 1$ requires $\lceil \log_2 s \rceil \ge 2^{17} = \mathbf{131,072} \implies s \ge \mathbf{2^{131,072}}$ wires!
+- **Clause-width / degree barrier for AES & Poseidon2:** Theorem 1.1 requires **constant** clause width $k$. Algebraic primitives like `Poseidon2` over $\mathbb{F}_{p_{61}}$ ($x^5$ S-box over $R_F + R_P$ rounds) either have degree $5^R \gg n$ without intermediate variables, or introduce $s = \Theta(R \cdot w \cdot \log_2 p_{61}) \gg 10^4$ Tseitin/arithmetic-circuit wires when encoded as 3-CNF—where $2^{O(s / \sqrt{\log s})} \gg 2^{128}$. Likewise, `RLWE` ($N = 9,216$) and `MSIS` are governed by Euclidean lattice reduction (`BKZ` sieve $2^{0.292 \beta}$), not sparse Boolean $k$-CNFs.
+
+### 3.2 Actionable Cryptographic Design Rule: `F378` Corollary C.2 vs. `NC^0` Local PRGs / PCGs
+
+> [!WARNING]
+> **Direct Hit on Constant-Locality `NC^0` OWFs/PRGs (`F378` Appendix C.2, p. 52):**
+> **Corollary C.2** proves that for **any Boolean map $G: \{0,1\}^n \to \{0,1\}^m$ of constant output locality $d$** ($G(x)_i = g_i(x|_{S_i})$, $|S_i| \le d$), the exact preimage count $|G^{-1}(b)|$ and a uniform preimage are computable deterministically in **$(n+m)^{O_d(1)} 2^{O_d(n(\log\log n)^2 / \sqrt{\log n})} = 2^{o(n)}$ time** and polynomial space—because each $d$-local output bit translates into $\le 2^d$ clauses of width $d$ **directly on the original $n$ seed bits with zero auxiliary Tseitin variables**!
+>
+> `F378` explicitly notes (p. 53) that this **refutes $2^{\Omega(n)}$ inversion hardness for constant-locality Goldreich candidate OWFs/PRGs** (`[Gol00]`). In silent Pseudorandom Correlation Generators (`PCG`s for `VOLE`/`OT` in `Matrix-HSS` and 3-custodian `2026/1058` carry extraction), `Expand` templates built from Goldreich-style $d$-local predicates (`xor-maj` / `xor-tri-sum` in `NC^0`) can no longer claim linear-exponent $2^{\Omega(n)}$ seed security as stretch $m = n^c$ grows!
+> - **Mandatory Mitigation for `hfhss`:** Anchor all silent VOLE/OT `PCG`s on **Ring-LPN / Module-LPN** over $\mathcal{O}_M$ or $\mathbb{Z}_q[X]/(X^N + 1)$ (`ePrint 2025/1223`), where every output coordinates mixes $\Theta(N)$ dense ring/subring terms (locality $d = \Theta(N)$, completely immune to Corollary C.2!) while running natively on our systolic/NTT datapath.
+
+### 3.3 `F138` (*Worst-Case Subset Sum in $O(2^{0.49 n})$ & Low-Space $O(2^{0.199 n})$*): Why Lattice/Ternary Keys Are Safe
+`F138` (Oct 4, 2026, Theorem 1.1) breaks the 1974 Horowitz–Sahni $2^{n/2}$ *worst-case* Subset Sum barrier, achieving $2^{0.489995 n}\mathrm{poly}(n+b)$ word-RAM time (and companion `F138-low-space` achieves $O^*(2^{n/2})$ time in $O(2^{0.199 n})$ space).
+- **Why LWE/NTRU parameters need zero adjustment (`Suite 5`):** `F138` solves *worst-case* high-deficiency vs. low-deficiency knapsacks. Cryptographic binary/ternary secret keys live in the **random average-case low-density / representation regime**, where Becker–Coron–Joux (`Eurocrypt 2011`, $2^{0.291 n}$) and May (`Crypto 2021`, $2^{0.242 n}$ for ternary keys) are **already orders of magnitude faster** than $2^{0.489995 n}$ (at $n = 256$: `BCJ` $= 2^{74.5}$ vs. `F138` $= 2^{125.4}$; at $N_{\mathrm{RLWE}} = 9,216$: `May21` $> 2^{2200}$, so BKZ lattice reduction at $\approx 128$ bits remains the sole binding attack).
+
+---
+
+## 4. `F177` (Coboundary Expanders) & `F178` (Deterministic Ramanujan Graphs): Linear-Time Codes vs. `WhirPcs61`
+
+1. **`F178` (*Deterministic Nonbipartite Ramanujan Graphs*, Sep 23, 2026, Theorem 1.1):** Gives a deterministic $O_d(n^{k_d})$ algorithm producing a simple $d$-regular nonbipartite graph on **every sufficiently large even vertex count $n$** with strict optimal spectrum $|\lambda| < 2\sqrt{d-1}$ on $\mathbf{1}^\perp$.
+   - *Where it helps:* Eliminates prime-power order restrictions ($q+1$ LPS/Morgenstern) and randomized failure probabilities when instantiating public, transparent Spielman/Brakedown linear-time expander codes or sparse-LPN matrices at exact power-of-two witness dimensions $n = 2^k$.
+   - *Why `Riesel p61 + WhirPcs61` (`B61Ext5`) still wins for `vFHE`:* Expander-based linear-time PCS (`Brakedown`/`Orion`) suffer poor minimum distance $\delta$ relative to Reed–Solomon codes, requiring $\sim 400+$ column openings of length $\sqrt{N}$ (`~4.15 MB` proof at $N = 2^{26}$). Over $p_{61} = 127 \cdot 2^{54} + 1$ (`2-adicity = 54`), radix-2 Reed–Solomon `WhirPcs61` (`B61Ext5`) achieves **`~218 KB` proofs (`19.0×` smaller!)** while `Symphony × HoistedB61` folds $T = 64$ steps so commitment is `< 2%` of epoch runtime.
+2. **`F177` (*Bounded-Degree $\mathbb{F}_2$ Coboundary Expanders $\forall d \ge 3$*, Sep 24, 2026, Theorem 1.1):** Constructs pure $d$-dimensional coset complexes $X_m = \mathrm{skel}_d\,\mathrm{CC}(U/\Gamma_{2d+1}(m); (\overline{H}_i))$ inside $\mathrm{SL}_{2d+1}(\mathbb{F}_q[t]/(t^m))$ with bounded vertex degree $D$ and uniform $\mathbb{F}_2$ coboundary expansion $\|\delta_i f\| \ge \varepsilon\,\mathrm{dist}(f, B^i(X_m))$ for all $0 \le i < d$.
+   - *Practical limitation:* Lemma 3.1 (`Eq. 3.4`) sets local subgroup order $|H_i| = q^{\binom{2d+1}{2}}$ with odd prime $q \ge 2^{2d-1}$ (`Section 3.3`). Even at the smallest new dimension $d = 3$ ($2d+1 = 7$, $q \ge 37$), a single stabilizer has size $37^{21} \approx 2^{109}$, making $D$ astronomically large—a landmark existence resolution for topological property testing/quantum LDPC theory, not a concrete PCS replacement.
+
+---
+
+## Primary References
+
+- OpenAI, *"Ultraflat real Littlewood polynomials,"* Oct 5, 2026 (`F076`); *"An Upper Bound of 9/4 for the Matrix Multiplication Exponent,"* Oct 2, 2026 (`F107`); *"The matrix multiplication exponent is nine fourths,"* Nov 24, 2026 (`F379`).
+- OpenAI, *"Integer multiplication below $n \log n$,"* Sep 23, 2026 (`F109`); *"An explicit power saving for the exact discrete Fourier transform,"* Sep 25, 2026 (`F130`); *"The logarithmic exponent of finite Fourier transforms"* & *"The logarithmic exponent of integer multiplication on tapes,"* Nov 24, 2026 (`F379`).
+- OpenAI, *"The Exponential Time Hypothesis is False,"* Oct 17 / rev. Oct 25, 2026 (`F378`); *"Subset Sum in Time $O(2^{0.49n})$,"* Oct 4, 2026 & *"A Low-Space Algorithm for Worst-Case Subset Sum,"* Sep 26, 2026 (`F138`).
+- OpenAI, *"Bounded-degree coboundary expanders in every dimension,"* Sep 24, 2026 (`F177`); *"Deterministic nonbipartite Ramanujan graphs in every fixed degree,"* Sep 23, 2026 (`F178`).
+- C. Gentry and M. Szydlo, *"Cryptanalysis of the Revised NTRU Signature Scheme,"* EUROCRYPT 2002; M. Albrecht, S. Bai, and L. Ducas, *"A Subfield Lattice Attack on Overstretched NTRU Assumptions,"* CRYPTO 2016 (`[ABD16]`).
+- İ. İzbudak et al., *"Sub-Cubic Homomorphic Matrix Multiplication via Self-Dual Normal Bases and Galois Rings,"* IACR ePrint `2026/1592`, 2026.
