@@ -26,6 +26,33 @@ pub enum RingSwitchError {
     WhirAux(WhirError),
 }
 
+/// Sumcheck rounds of stage 1 (`log_n` bit variables + 1 blinding variable) and stage 2
+/// (`LOG_BIN_SLOTS + l2` aux variables + 1 blinding variable).
+pub(crate) const fn sumcheck_rounds(log_n: usize, l2: usize) -> (usize, usize) {
+    (log_n + 1, LOG_BIN_SLOTS + l2 + 1)
+}
+
+/// Variables of the `Libra` slot index: one slot per sumcheck round, padded to a power of two.
+pub(crate) fn libra_slot_vars(log_n: usize, l2: usize) -> usize {
+    let (a, b) = sumcheck_rounds(log_n, l2);
+    (a + b).next_power_of_two().trailing_zeros() as usize
+}
+
+/// Variables of every stacked `aux_whir` column: `2 * 512 * 2^l2` rows (`rows0` plus its blinding half).
+pub(crate) const fn aux_column_vars(l2: usize) -> usize {
+    sumcheck_rounds(0, l2).1
+}
+
+/// Variables of the packed `Libra` limb bank: 5 limbs (`column_vars(5) = 3`), each holding
+/// `2^libra_slot_vars` slots of `2^LIBRA_SLOT_VARS` coefficients. The bank must fit in one aux
+/// column, so `with_split` requires
+/// `LIBRA_SLOT_VARS + libra_slot_vars + 3 <= LOG_BIN_SLOTS + l2 + 1`, which with
+/// `libra_slot_vars = ceil(log2(log_n + l2 + 11))` reduces to `log_n <= 2^(l2 + 3) - l2 - 11`
+/// (`l2 = 2`: `log_n <= 19`; `l2 >= 3` holds for every `log_n <= 28`).
+pub(crate) fn libra_column_vars(log_n: usize, l2: usize) -> usize {
+    LIBRA_SLOT_VARS + libra_slot_vars(log_n, l2) + dsig_whir::column_vars(5)
+}
+
 /// Parameters for opening a `2^log_n` bit-vector across `Fp61/Ext5` and `GF(2^64)/BinExt`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RingSwitchParams {
@@ -66,6 +93,9 @@ impl RingSwitchParams {
         }
         let half_p = (dsig_field::fp::P as u128) / 2;
         if (1u128 << l1) >= half_p || (1u128 << (l2 + 8)) >= half_p {
+            return Err(RingSwitchError::InvalidParams);
+        }
+        if libra_column_vars(log_n, l2) > aux_column_vars(l2) {
             return Err(RingSwitchError::InvalidParams);
         }
         let k1 = l1.div_ceil(3);

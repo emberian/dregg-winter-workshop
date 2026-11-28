@@ -5,14 +5,6 @@ use dsig_field::transcript::Transcript;
 
 use crate::ring64::{RING_DIM, Ring64Coeff, Ring64Ntt, centered_fp, fp_from_signed};
 
-/// Maximum `l_1` norm `||c||_1 <= CHALLENGE_TAU` (`32` nonzero `{-1, +1}` or `{-2..+2}` coeffs).
-pub const CHALLENGE_TAU: u128 = 36;
-/// Certified complex operator-norm bound `||c||_op <= CHALLENGE_OP_BOUND` (`> 99.9%` first-draw acceptance).
-pub const CHALLENGE_OP_BOUND: f64 = 19.5;
-/// Operator-norm bound `<= 19.5` for 3-round un-decomposed `arity = 4` `LaBRADOR` blocks
-/// (`(4 * 19.5^3)^3 * 2^15 = 8.55e17 < (p61 - 1)/2 = 1.1439e18`: zero mod-`p61` wrap across 3
-/// consecutive rounds, with `> 99.9%` first-draw acceptance!).
-pub const LABRADOR_STEP_OP_BOUND: f64 = 19.5;
 /// Subring `Z[X^16]/(X^64 + 1)` coefficient bound `B_SUB4 = 16384` (`2 * B_SUB4 = 32768 < 34471`,
 /// where `34471` is the exact minimum `l_inf` of all nonzero root-kernel vectors mod `p61`!).
 pub const SUBRING4_MAX_ABS: i64 = 16_384;
@@ -75,25 +67,47 @@ impl SignedMonomial {
     }
 }
 
-/// Sample a `LaBRADOR` short challenge `c in R_{p61}` from `Transcript` with:
-/// - `c_k in {-2, -1, 0, +1, +2}`,
-/// - `||c||_1 <= CHALLENGE_TAU` (`36`),
-/// - `||c||_op <= CHALLENGE_OP_BOUND` (`15.0`), and
-/// - `c.to_ntt().is_unit()` (all 64 NTT slots nonzero in `F_{p61}`).
+/// Sample a short challenge `c in R_{p61}` with exactly `32` coefficients `+-1` and `12` coefficients
+/// `+-2` (`||c||_1 = CHALLENGE_TAU = 56`), filtered to `c.to_ntt().is_unit()`.
+/// `|C| = C(64, 32) * C(32, 12) * 2^44 ~ 2^132.4`.
 pub fn sample_short_challenge(tr: &mut Transcript, label: &[u8]) -> (Ring64Coeff, Ring64Ntt) {
-    sample_bounded_challenge(tr, b"akita/short_chal", label, 24, 3, CHALLENGE_OP_BOUND)
+    sample_sparse_challenge(tr, b"akita/short_chal", label, SHORT_ONES, SHORT_TWOS)
 }
 
-fn sample_bounded_challenge(
+/// `LaBRADOR` folding challenge: exactly `FOLD_CHALLENGE_L1 = 16` coefficients `+-1`, unit filtered.
+/// `|C| = C(64, 16) * 2^16 ~ 2^64.8 > p61`, so the per-NTT-slot distribution (at most `p61` values) is
+/// what limits a single Laurent identity check, not the size of `C`.
+pub fn sample_fold_challenge(tr: &mut Transcript, label: &[u8]) -> (Ring64Coeff, Ring64Ntt) {
+    sample_sparse_challenge(tr, b"akita/fold_chal", label, FOLD_CHALLENGE_L1 as usize, 0)
+}
+
+/// A uniform element of `R_{p61}` (`64` independent uniform NTT slots), for batching linear
+/// constraints whose coefficients are public (the challenge never multiplies a witness).
+pub fn sample_uniform_ring(tr: &mut Transcript, label: &[u8]) -> Ring64Ntt {
+    tr.absorb(b"akita/uniform_ring", label);
+    Ring64Ntt(core::array::from_fn(|_| tr.challenge_fp()))
+}
+
+pub const SHORT_ONES: usize = 32;
+pub const SHORT_TWOS: usize = 12;
+/// `||c||_1` of every [`sample_short_challenge`] output.
+pub const CHALLENGE_TAU: u128 = (SHORT_ONES + 2 * SHORT_TWOS) as u128;
+/// `||x||_1` of every [`sample_fold_challenge`] output.
+pub const FOLD_CHALLENGE_L1: u128 = 16;
+
+/// Places `ones` coefficients `+-1` then `twos` coefficients `+-2` at distinct positions. Each
+/// placement consumes `7` uniform bits (`6` position, `1` sign) taken from `challenge_index(56)`, so
+/// positions and signs are unbiased; collisions are rejected and redrawn.
+fn sample_sparse_challenge(
     tr: &mut Transcript,
     domain: &[u8],
     label: &[u8],
     ones: usize,
     twos: usize,
-    op_bound: f64,
 ) -> (Ring64Coeff, Ring64Ntt) {
     tr.absorb(domain, label);
     let total = ones + twos;
+    assert!(total <= RING_DIM);
     for attempt in 0u64.. {
         tr.absorb(b"attempt", &attempt.to_le_bytes());
         let mut c = [0i64; RING_DIM];
@@ -102,7 +116,7 @@ fn sample_bounded_challenge(
         let mut bits_left = 0usize;
         while placed < total {
             if bits_left < 7 {
-                bit_pool = tr.challenge_fp().value();
+                bit_pool = tr.challenge_index(56) as u64;
                 bits_left = 56;
             }
             let idx = (bit_pool & 63) as usize;
@@ -117,11 +131,9 @@ fn sample_bounded_challenge(
             }
         }
         let coeff = Ring64Coeff::from_signed(c);
-        if coeff.operator_norm_upper() <= op_bound {
-            let ntt = coeff.to_ntt();
-            if ntt.is_unit() {
-                return (coeff, ntt);
-            }
+        let ntt = coeff.to_ntt();
+        if ntt.is_unit() {
+            return (coeff, ntt);
         }
     }
     unreachable!()
@@ -162,10 +174,4 @@ pub fn verify_short_difference_unit(a: &Ring64Coeff, b: &Ring64Coeff) -> bool {
     let dc = Ring64Coeff(diff);
     let non_zero = dc.0.iter().any(|&x| centered_fp(x) != 0);
     non_zero && dc.norm_l1() <= 2 * CHALLENGE_TAU && dc.to_ntt().is_unit()
-}
-
-/// Sample a `LaBRADOR` folding challenge `x in R_{p61}` (`22` `+-1`s + `4` `+-2`s -> `|C| > 2^128`)
-/// filtered to `||x||_op <= LABRADOR_STEP_OP_BOUND` (`8.5`) and `is_unit()`.
-pub fn sample_labrador_challenge(tr: &mut Transcript, label: &[u8]) -> (Ring64Coeff, Ring64Ntt) {
-    sample_bounded_challenge(tr, b"akita/lab_chal", label, 24, 3, LABRADOR_STEP_OP_BOUND)
 }

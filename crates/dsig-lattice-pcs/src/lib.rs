@@ -1,12 +1,13 @@
-//! `dsig-lattice-pcs`: Sub-`64 KiB` Multi-Tier `Akita` / `LaBRADOR` Outer Lattice Polynomial
-//! Commitment Scheme over `R_{p61} = Z_{p61}[X] / (X^64 + 1)` (`2^54 | p61 - 1`).
+//! `dsig-lattice-pcs`: multi-tier `Akita` / `LaBRADOR` lattice polynomial commitment scheme over
+//! `R_{p61} = Z_{p61}[X] / (X^64 + 1)` (`2^54 | p61 - 1`, so `X^64 + 1` splits into 64 linear factors).
+//!
+//! Binding rests on rank-`SIS_RANK` Module-SIS over `R_{p61}`; the scheme is not hiding.
 
 #![deny(warnings)]
 
 pub mod challenge;
 pub mod commit;
 pub mod fold_rel;
-pub mod jl_norm;
 pub mod labrador;
 pub mod params;
 pub mod prover;
@@ -25,7 +26,7 @@ mod ring_tests {
     use dsig_field::transcript::Transcript;
 
     use crate::challenge::{
-        CHALLENGE_OP_BOUND, CHALLENGE_TAU, SignedMonomial, sample_short_challenge,
+        CHALLENGE_TAU, SignedMonomial, sample_short_challenge,
         sample_subring4_challenge, subring4_to_ring, verify_short_difference_unit,
     };
     use crate::ring64::{
@@ -114,8 +115,8 @@ mod ring_tests {
         let mut tr = Transcript::new(b"test-chal");
         let (c_a, n_a) = sample_short_challenge(&mut tr, b"a");
         let (c_b, _) = sample_short_challenge(&mut tr, b"b");
-        assert!(c_a.norm_l1() <= CHALLENGE_TAU);
-        assert!(c_a.operator_norm_upper() <= CHALLENGE_OP_BOUND);
+        assert_eq!(c_a.norm_l1(), CHALLENGE_TAU);
+        assert_eq!(c_a.0.iter().filter(|&&v| centered_fp(v).abs() == 2).count(), 12);
         assert!(n_a.is_unit());
         assert!(verify_short_difference_unit(&c_a, &c_b));
 

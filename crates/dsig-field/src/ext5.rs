@@ -284,6 +284,27 @@ impl core::iter::Product for Ext5 {
     }
 }
 
+/// Point `z in E^3` and scale `c in E` with `eq(z, l) = c * X^l` for every `l in 0..8`, where
+/// `l` is read little-endian as the 3 column-selector bits of a stack of base-field columns.
+///
+/// `z = (X/(1+X), X^2/(1+X^2), X^4/(1+X^4))`, so `1 - z_b = 1/(1+X^(2^b))` and
+/// `eq(z, l) = X^l / ((1+X)(1+X^2)(1+X^4))`; `c` is that inverse product.
+///
+/// If `M` stacks the 5 limb columns `L_0..L_4` of an `E`-valued table (columns `5..8` zero),
+/// `M~(u, z) = c * sum_l X^l L_l~(u) = c * L~(u)`: one multilinear claim on the stack opens the
+/// `E` value `L~(u)` and nothing else.
+pub fn limb_kronecker_point() -> &'static ([Ext5; 3], Ext5) {
+    static KRON: OnceLock<([Ext5; 3], Ext5)> = OnceLock::new();
+    KRON.get_or_init(|| {
+        let x1 = Ext5([Fp::ZERO, Fp::ONE, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
+        let x2 = x1.square();
+        let x4 = x2.square();
+        let (d0, d1, d2) = (Ext5::ONE + x1, Ext5::ONE + x2, Ext5::ONE + x4);
+        let z = [x1 * d0.inverse(), x2 * d1.inverse(), x4 * d2.inverse()];
+        (z, (d0 * d1 * d2).inverse())
+    })
+}
+
 /// `sum a_i b_i` over `E`.
 pub fn dot(a: &[Ext5], b: &[Ext5]) -> Ext5 {
     assert_eq!(a.len(), b.len());
@@ -325,6 +346,16 @@ mod tests {
             c[k - 5] += t * Fp::new(5);
         }
         Ext5([c[0], c[1], c[2], c[3], c[4]])
+    }
+
+    #[test]
+    fn limb_kronecker_point_selects_powers_of_x() {
+        let (z, c) = limb_kronecker_point();
+        let x = Ext5([Fp::ZERO, Fp::ONE, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
+        for l in 0..8u64 {
+            let bits: Vec<Ext5> = (0..3).map(|b| Ext5::from_u64((l >> b) & 1)).collect();
+            assert_eq!(crate::poly::eq_eval(z, &bits), *c * x.pow(l), "limb {l}");
+        }
     }
 
     #[test]

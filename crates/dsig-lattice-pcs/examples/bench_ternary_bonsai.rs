@@ -6,7 +6,7 @@
 //!    - Full Bonsai MLP `gate_proj` / `up_proj` / `down_proj` matrix `5120 x 17408` (`89,128,960`
 //!      trits across `3 x 2^25` tiles),
 //!    - Side-by-side comparison at `N = 2^20` and `N = 2^24` against dense `Fp61` `dsig-whir` and
-//!      4-limb `GeneralFp` `Akita` (`commit ms`, `tier1_muls == 0`, `proof KiB`, `prove ms`,
+//!      6-limb `GeneralFp` `Akita` (`commit ms`, `tier1_muls == 0`, `proof KiB`, `prove ms`,
 //!      `verify ms`, and peak state memory `MiB`).
 //! 2. **Self-Adjoint `Hadamard-1024 + Ternary g128` `Optic` Prover (`K = 5120, N = 17408`)**:
 //!    - Measures forward eval, `prove_bonsai_public_optic`, `verify_bonsai_public_optic`, proof
@@ -31,7 +31,7 @@ use dsig_hypergraph::{
     lower_catena_def, prove_bonsai_public_optic, verify_bonsai_public_optic,
 };
 use dsig_lattice_pcs::commit::commit_fp;
-use dsig_lattice_pcs::params::{AkitaParams, COMMIT_WIRE_BYTES};
+use dsig_lattice_pcs::params::{AkitaParams, COMMIT_WIRE_BYTES, ColumnKind};
 use dsig_lattice_pcs::prover::prove_open;
 use dsig_lattice_pcs::ternary_bonsai::{
     PackedTernaryTile, TiledBonsaiMatrix, akita_prover_state_bytes, commit_ternary_packed,
@@ -186,7 +186,7 @@ fn main() {
 
     println!("====================================================================================================");
     println!(
-        "  3. Norm-1 Akita Ring-SIS Ternary Weight Commitment vs 4-Limb Akita & Dense Fp61 WHIR (Root={:.2} KiB)",
+        "  3. Norm-1 Akita Ring-SIS Ternary Weight Commitment vs 6-Limb Akita & Dense Fp61 WHIR (Root={:.2} KiB)",
         COMMIT_WIRE_BYTES as f64 / 1024.0
     );
     println!("====================================================================================================");
@@ -196,7 +196,7 @@ fn main() {
     );
     println!("  {}", "-".repeat(106));
 
-    // Compare at N = 2^20 (`1024 x 1024`) and N = 2^24 (`4096 x 4096`): Norm-1 Ternary Akita vs 4L Akita vs Dense WHIR!
+    // Compare at N = 2^20 (`1024 x 1024`) and N = 2^24 (`4096 x 4096`): Norm-1 Ternary Akita vs 6L Akita vs Dense WHIR.
     for &(label, rows, cols, log_n) in &[
         ("Tile 1024x1024 (2^20)", 1024usize, 1024usize, 20usize),
         ("Tile 4096x4096 (2^24)", 4096usize, 4096usize, 24usize),
@@ -214,7 +214,7 @@ fn main() {
         let prv_t_ms = tp.elapsed().as_secs_f64() * 1000.0;
 
         let tv = Instant::now();
-        verify_open(&params_n1, &st_t.root, &point, v_t, 1u128 << log_n, &pf_t, &mut Transcript::new(b"akita-t"))
+        verify_open(&params_n1, &st_t.root, &point, v_t, ColumnKind::Ternary, None, &pf_t, &mut Transcript::new(b"akita-t"))
             .unwrap();
         let vfy_t_ms = tv.elapsed().as_secs_f64() * 1000.0;
         println!(
@@ -230,7 +230,7 @@ fn main() {
         );
         drop(params_n1);
 
-        // 4-limb GeneralFp Akita on identical table size:
+        // 6-limb GeneralFp Akita on identical table size:
         let params_fp = AkitaParams::setup(log_n, [0x42; 32]).unwrap();
         let tc_f = Instant::now();
         let st_fp = commit_fp(&params_fp, &st_t.evals, [0x22; 32]);
@@ -244,7 +244,8 @@ fn main() {
             &st_fp.root,
             &point,
             v_f,
-            (1u128 << log_n) * (1u128 << 30),
+            ColumnKind::GeneralFp,
+            None,
             &pf_f,
             &mut Transcript::new(b"akita-fp"),
         )
@@ -254,7 +255,7 @@ fn main() {
         println!(
             "  {:<24} {:<18} {:>9} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
             label,
-            "Akita General(4L)",
+            "Akita General(6L)",
             st_fp.tier1_muls,
             com_f_ms,
             prv_f_ms,
@@ -299,7 +300,7 @@ fn main() {
         let (v25, pf25) = prove_open(&params_25, &st25, &pt25, &mut Transcript::new(b"b5120x4096"));
         let prv25_ms = tp.elapsed().as_secs_f64() * 1000.0;
         let tv = Instant::now();
-        verify_open(&params_25, &st25.root, &pt25, v25, 1u128 << 25, &pf25, &mut Transcript::new(b"b5120x4096"))
+        verify_open(&params_25, &st25.root, &pt25, v25, ColumnKind::Ternary, None, &pf25, &mut Transcript::new(b"b5120x4096"))
             .unwrap();
         let vfy25_ms = tv.elapsed().as_secs_f64() * 1000.0;
         println!(
@@ -328,7 +329,17 @@ fn main() {
         let (v_full, op_full) = tiled.prove_open_tiled(&params_25, &pt27, &mut Transcript::new(b"b5120x17408"));
         let prv_full_ms = tp.elapsed().as_secs_f64() * 1000.0;
         let tv = Instant::now();
-        verify_open_tiled(&params_25, &tiled.roots, &pt27, v_full, &op_full, &mut Transcript::new(b"b5120x17408"))
+        verify_open_tiled(
+            &params_25,
+            tiled.rows,
+            tiled.cols,
+            &tiled.roots,
+            &pt27,
+            v_full,
+            ColumnKind::Ternary,
+            &op_full,
+            &mut Transcript::new(b"b5120x17408"),
+        )
             .unwrap();
         let vfy_full_ms = tv.elapsed().as_secs_f64() * 1000.0;
         println!(

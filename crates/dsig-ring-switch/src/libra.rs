@@ -1,8 +1,7 @@
 //! Committed `Libra` univariate-sum sumcheck masking packed into `aux_whir` and verified via
 //! [`dsig_field::sumcheck`] + Kronecker basis projection.
 
-use std::sync::OnceLock;
-
+use dsig_field::ext5::limb_kronecker_point;
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{prover_round, verifier_round};
 use dsig_field::{Ext5, Fp, Transcript, par, poly};
@@ -26,25 +25,8 @@ fn slot_pow_point(x: Ext5, ell: usize) -> [Ext5; LIBRA_SLOT_VARS] {
     p
 }
 
-/// Kronecker evaluation coordinates `(z_0, z_1, z_2)` and inverse scale `s^-1` satisfying
-/// `s * eq((z_0, z_1, z_2), limb) == X^limb` for all `limb in 0..8` in `Ext5 = F_p[X]/(X^5 - X - 5)`.
-/// Discharges all 5 base-field limbs `sum_{limb=0..4} X^limb * M(limb, row_pt) = g_i(r_i)` via ONE
-/// multilinear evaluation claim on `aux_whir` instead of 5 separate limb openings.
-fn limb_kronecker_coords() -> &'static ([Ext5; 3], Ext5) {
-    static KRON: OnceLock<([Ext5; 3], Ext5)> = OnceLock::new();
-    KRON.get_or_init(|| {
-        let x1 = Ext5([Fp::ZERO, Fp::ONE, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
-        let x2 = x1.square();
-        let x4 = x2.square();
-        let d0 = Ext5::ONE + x1;
-        let d1 = Ext5::ONE + x2;
-        let d2 = Ext5::ONE + x4;
-        let coords = [x1 * d0.inverse(), x2 * d1.inverse(), x4 * d2.inverse()];
-        let s_inv = (d0 * d1 * d2).inverse();
-        (coords, s_inv)
-    })
-}
-
+/// Stack point of `g_i(r_i) * s^-1` for one round: `(pt4, slot bits, z)` with `(z, s^-1)` from
+/// [`limb_kronecker_point`], so one multilinear claim on `aux_whir` opens `g_i(r_i)` and not the 5 limbs.
 fn libra_combined_claim_in_aux(
     slot: usize,
     slot_vars: usize,
@@ -54,7 +36,7 @@ fn libra_combined_claim_in_aux(
     total_aux_cols: usize,
     aux_whir_vars: usize,
 ) -> (Vec<Ext5>, Ext5) {
-    let (z_limbs, s_inv) = limb_kronecker_coords();
+    let (z_limbs, s_inv) = limb_kronecker_point();
     let mut in_libra = Vec::with_capacity(LIBRA_SLOT_VARS + slot_vars + 3);
     in_libra.extend_from_slice(pt4);
     for b in 0..slot_vars {

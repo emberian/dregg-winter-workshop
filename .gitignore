@@ -14,6 +14,14 @@ crates/*/Cargo.lock
 *.trace
 *.ltar
 
+# Model weights and large binary fixtures
+*.safetensors
+*.gguf
+*.part
+*.onnx
+*.pt
+*.pth
+
 # Profiling, coverage, and local run artifacts
 *.profraw
 *.profdata
@@ -29,7 +37,10 @@ __pycache__/
 *.py[cod]
 .venv/
 
-# OS and editor metadata
+# Agent / editor / OS metadata
+.claude/
+.grok/
+.cursor/
 .DS_Store
 ._*
 .vscode/
