@@ -18,10 +18,12 @@
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState};
 use dsig_binfield::poly::mle_eval_bits;
-use dsig_binfield::{BinExt, BinTranscript};
+use dsig_binfield::{BinExt, BinTarget, BinTranscript};
 use dsig_field::Ext5;
 use dsig_field::rng::XofRng;
-use dsig_keccak_gkr::{Boundary, BoundaryClaim};
+use dsig_keccak_gkr::{BatchCommitProof, Boundary, BoundaryClaim, GkrError, State, Variant, prove_committed_with, verify_committed_with};
+
+use crate::bitz_bridge::{self, BitzError, BitzParams, BitzProof};
 
 use crate::params::{
     RingSwitchClaim, RingSwitchError, RingSwitchParams, RingSwitchProof, WitnessCommitment,
@@ -47,6 +49,26 @@ pub enum SeamError {
     Shape,
     RingSwitch(RingSwitchError),
     BinPcs(BinPcsError),
+    Bitz(BitzError),
+    Gkr(GkrError),
+}
+
+impl From<BitzError> for SeamError {
+    fn from(e: BitzError) -> Self {
+        SeamError::Bitz(e)
+    }
+}
+
+impl From<GkrError> for SeamError {
+    fn from(e: GkrError) -> Self {
+        SeamError::Gkr(e)
+    }
+}
+
+impl From<BinPcsError> for SeamError {
+    fn from(e: BinPcsError) -> Self {
+        SeamError::BinPcs(e)
+    }
 }
 
 impl From<RingSwitchError> for SeamError {
@@ -180,4 +202,97 @@ pub fn verify_dual_committed_seam(
         pcs::verify(bp, cb, &[(r_seam.clone(), proof.v_bin)], op, t).map_err(SeamError::BinPcs)?;
     }
     Ok(r_seam)
+}
+
+/// One committed Keccak batch whose single `BinPcs` opening discharges both the GKR boundary
+/// claims and a prime-field claim on the same table through the [`crate::bitz_bridge`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitzKeccakProof {
+    pub batch: BatchCommitProof,
+    pub bitz: BitzProof,
+}
+
+impl BitzKeccakProof {
+    pub fn byte_len(&self) -> usize {
+        self.batch.to_bytes().len() + bitz_bridge::proof_bytes(&self.bitz)
+    }
+}
+
+/// Bridge parameters for the stacked `Input || Output` table of `instances` states. Needs
+/// `instances >= 2` (13 table variables), the same floor as the table's `BinPcs` commitment
+/// itself (`BinPcsParams` requires at least 13 bit variables, so one-instance batches are not
+/// committable either way).
+pub fn bitz_keccak_params(instances: usize) -> Result<BitzParams, SeamError> {
+    if !instances.is_power_of_two() {
+        return Err(SeamError::Shape);
+    }
+    Ok(BitzParams::new(dsig_keccak_gkr::ROW_VARS + instances.trailing_zeros() as usize + 1)?)
+}
+
+/// Commit `inputs || Keccak(inputs)` once at one bit per bit, prove the batched `Keccak-GKR`, and
+/// prove `table~(r_p) = v_p` over `Ext5` with the bridge; every claim on the table (GKR output,
+/// GKR input, bridge) is opened together. `r_p` addresses the whole stacked table (its last
+/// coordinate selects `Input = 0` / `Output = 1`). Returns `v_p` and the proof.
+pub fn prove_keccak_bitz(
+    variant: Variant,
+    inputs: &[State],
+    r_p: &[Ext5],
+    rng: &mut XofRng,
+    t: &mut BinTranscript,
+) -> Result<(Ext5, BitzKeccakProof), SeamError> {
+    let params = bitz_keccak_params(inputs.len())?;
+    let (_, batch, (v_p, bitz)) = prove_committed_with(variant, inputs, BinTarget::Qrom128, t, |t, words, _| {
+        let (v_p, bitz, claim) = bitz_bridge::prove(&params, words, r_p, rng, t)?;
+        Ok::<_, SeamError>((vec![claim], (v_p, bitz)))
+    })?;
+    Ok((v_p, BitzKeccakProof { batch, bitz }))
+}
+
+/// Verify [`prove_keccak_bitz`] for `instances` permutations and the claim `table~(r_p) = v_p`.
+pub fn verify_keccak_bitz(
+    variant: Variant,
+    instances: usize,
+    r_p: &[Ext5],
+    v_p: Ext5,
+    proof: &BitzKeccakProof,
+    t: &mut BinTranscript,
+) -> Result<(), SeamError> {
+    let params = bitz_keccak_params(instances)?;
+    verify_committed_with(variant, instances, BinTarget::Qrom128, &proof.batch.commitment, &proof.batch, t, |t| {
+        Ok::<_, SeamError>(vec![bitz_bridge::verify(&params, r_p, v_p, &proof.bitz, t)?])
+    })
+}
+
+#[cfg(test)]
+mod bitz_tests {
+    use super::*;
+    use dsig_keccak_gkr::stacked_boundary_words;
+
+    #[test]
+    fn keccak_bitz_one_opening_serves_gkr_and_ext5() {
+        let mut rng = XofRng::from_seed([3; 32]);
+        let inputs: Vec<State> = (0..4).map(|_| core::array::from_fn(|_| rng.next_u64())).collect();
+        let log_n = 11 + 2 + 1;
+        let mut r_p: Vec<Ext5> = (0..log_n).map(|_| rng.ext5()).collect();
+        r_p[log_n - 1] = Ext5::ZERO; // the Input half
+        let (v_p, proof) = prove_keccak_bitz(Variant::Keccak24, &inputs, &r_p, &mut rng, &mut BinTranscript::new(b"seam-bitz")).unwrap();
+        let outputs: Vec<State> = inputs
+            .iter()
+            .map(|s| {
+                let mut o = *s;
+                dsig_field::keccak::keccak_f(&mut o);
+                o
+            })
+            .collect();
+        let params = bitz_keccak_params(4).unwrap();
+        assert_eq!(v_p, bitz_bridge::ext5_eval(&params, &stacked_boundary_words(&inputs, &outputs), &r_p));
+        verify_keccak_bitz(Variant::Keccak24, 4, &r_p, v_p, &proof, &mut BinTranscript::new(b"seam-bitz")).unwrap();
+        assert!(verify_keccak_bitz(Variant::Keccak24, 4, &r_p, v_p + Ext5::ONE, &proof, &mut BinTranscript::new(b"seam-bitz")).is_err());
+        let mut bad = proof.clone();
+        bad.bitz.bits_eval ^= BinExt::ONE;
+        assert!(verify_keccak_bitz(Variant::Keccak24, 4, &r_p, v_p, &bad, &mut BinTranscript::new(b"seam-bitz")).is_err());
+        let mut bad = proof;
+        bad.batch.pcs.final_coeffs[0] ^= BinExt::ONE;
+        assert!(verify_keccak_bitz(Variant::Keccak24, 4, &r_p, v_p, &bad, &mut BinTranscript::new(b"seam-bitz")).is_err());
+    }
 }

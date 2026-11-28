@@ -1133,9 +1133,9 @@ mod tests {
         let mut lie = honest();
         lie.correction[2] = lie.correction[2].checked_add(shift).unwrap();
         let (v_p, op) = open_round(&params, &words, &r_p, lie);
-        assert_ne!(v_p, true_v);
-        assert_eq!(verify_opening(&params, &r_p, true_v, &op), Err(BitzError::IntegerRound));
+        assert_eq!(v_p, true_v, "the R mutant passes the Ext5 check");
         assert_eq!(verify_opening(&params, &r_p, v_p, &op), Err(BitzError::CorrectionProducts));
+        assert_eq!(verify_opening(&params, &r_p, v_p + Ext5::ONE, &op), Err(BitzError::IntegerRound));
 
         // A lie on R compensated in hat keeps the Ext5 value: hat[5 j + k] += d, R[c] += M[c][k] d.
         let public = Public::new(&params, &r_p);

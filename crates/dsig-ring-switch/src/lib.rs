@@ -8,6 +8,13 @@
 //! with **zero seam hashing**, statistical **HVZK** (`Libra` coupled sumcheck bridge + 1-bit
 //! hypercube column blinding + HVZK `dsig-whir`), and **`O(320 * sqrt(N))` (`< 3 ms`)** verifier
 //! complexity via a two-stage tensor-split parity-quotient decomposition and `lambda_s` combiner.
+//!
+//! [`bitz_bridge`] is the BitZ (ePrint 2026/2141) alternative: the bits are committed once at one
+//! bit per bit in `BinPcs`, the `Ext5` claim becomes `5 * 2^l2` masked integer column sums proven
+//! in the exponent of a generator of `GF(2^320)^*` by a batched grand-product GKR
+//! ([`bitz_gkr`]), and the residual `GF(2^320)` claim joins the table's single `BinPcs` opening
+//! ([`prove_keccak_bitz`] shares it with a Keccak-GKR). Only its integer round is masked; it is
+//! not HVZK as a whole.
 
 #![deny(warnings)]
 
@@ -26,7 +33,7 @@ pub use params::{
 };
 pub use prover::{prove_ring_switch, prove_ring_switch_os};
 pub use seam::{
-    DualSeamProof, SeamError, bits_from_words, prove_dual_committed_seam, verify_dual_committed_seam,
+    BitzKeccakProof, DualSeamProof, bitz_keccak_params, prove_keccak_bitz, verify_keccak_bitz, SeamError, bits_from_words, prove_dual_committed_seam, verify_dual_committed_seam,
     verify_keccak_hvzk_via_ring_switch,
 };
 pub use verifier::{WhirClaims, verify_ring_switch, verify_ring_switch_piop};
