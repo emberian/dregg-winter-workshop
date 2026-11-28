@@ -38,14 +38,14 @@ void main() {
     uint half_sel = t >> 5;          // which of the two rings
     uint b = t & 31u;                // butterfly index
     uint ring = gl_WorkGroupID.x * 2u + half_sel;
-    bool active = ring < pc.rings;
+    bool live = ring < pc.rings;
     uint off = half_sel * 64u;
 
     // Each thread loads coefficients b and b + 32 of its ring.
     [[unroll]] for (uint h = 0u; h < 2u; ++h) {
         uint i = b + 32u * h;
         uint64_t v = 0ul;
-        if (active) {
+        if (live) {
             uint idx = ring * 64u + i;
             v = inp[idx];
             if (v >= FP_P) {
@@ -72,7 +72,7 @@ void main() {
         a[off + base + j + half_len] = fp_sub(u, v);
         barrier();
     }
-    if (active) {
+    if (live) {
         [[unroll]] for (uint h = 0u; h < 2u; ++h) {
             uint i = b + 32u * h;
             uint64_t v;
