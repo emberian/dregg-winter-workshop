@@ -2,14 +2,16 @@ import Hfhss.Riesel61
 import Hfhss.TracedMatrixHss
 import Hfhss.CarryRoundingAndFolding
 import Hfhss.CryptanalysisFalsifiers
+import Hfhss.DeepSoundness
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
 
 Enforces via `#guard_msgs` during `lake build` that every main theorem across
-`Riesel61`, `TracedMatrixHss`, `CarryRoundingAndFolding`, and `CryptanalysisFalsifiers`
-depends exclusively on standard Lean kernel axioms (`propext`, `Classical.choice`,
-`Quot.sound`) with zero unproved placeholders and zero custom `axiom` declarations.
+`Riesel61`, `TracedMatrixHss`, `CarryRoundingAndFolding`, `CryptanalysisFalsifiers`,
+and `DeepSoundness` depends exclusively on standard Lean kernel axioms (`propext`,
+`Classical.choice`, `Quot.sound`) with zero unproved placeholders, zero `Lean.ofReduceBool`,
+and zero custom `axiom` declarations.
 -/
 
 -- 1. Riesel61: 122-bit multiplier-free reducer, roots of unity, quintic dichotomy, and B61Ext5
@@ -183,3 +185,116 @@ depends exclusively on standard Lean kernel axioms (`propext`, `Classical.choice
 /-- info: 'Hfhss.f076_ultraflat_ntru_autocorrelation_leak' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.f076_ultraflat_ntru_autocorrelation_leak
+
+-- 5. DeepSoundness: Y⁻¹ conjugation, C127 period trace, CKS26, RatProb adjoint soundness, Riesel series reducer
+/-- info: 'Hfhss.monoY_mul_conjY_eq_one' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.monoY_mul_conjY_eq_one
+
+/-- info: 'Hfhss.Y_mul_neg_Y_pow_pred_eq_one' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.Y_mul_neg_Y_pow_pred_eq_one
+
+/-- info: 'Hfhss.negMulY_conj_const_eq_dot' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.negMulY_conj_const_eq_dot
+
+/-- info: 'Hfhss.negMulY_unconj_const_eq_rev_conv' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.negMulY_unconj_const_eq_rev_conv
+
+/-- info: 'Hfhss.tooth_unconjugated_negacyclic_rev_conv' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.tooth_unconjugated_negacyclic_rev_conv
+
+/-- info: 'Hfhss.c127_coset_trace_matches_pair_formula' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.c127_coset_trace_matches_pair_formula
+
+/-- info: 'Hfhss.c127Y_conj_trace_eq_sum_pair' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.c127Y_conj_trace_eq_sum_pair
+
+/-- info: 'Hfhss.c127_head_selector_extracts_exact_dot' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.c127_head_selector_extracts_exact_dot
+
+/-- info: 'Hfhss.divisible_modulus_kills_cks26_bias' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.divisible_modulus_kills_cks26_bias
+
+/-- info: 'Hfhss.tooth_indivisible_u64_has_cks26_bias' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.tooth_indivisible_u64_has_cks26_bias
+
+/-- info: 'Hfhss.FinFieldSpec.pow_card_sub_one_eq_one' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.FinFieldSpec.pow_card_sub_one_eq_one
+
+/-- info: 'Hfhss.FinFieldSpec.poly_roots_count_le_deg' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.FinFieldSpec.poly_roots_count_le_deg
+
+/-- info: 'Hfhss.p61_is_prime' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.p61_is_prime
+
+/-- info: 'Hfhss.three_qnr_mod_p61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.three_qnr_mod_p61
+
+/-- info: 'Hfhss.fp61Sq_card_gt_2_pow_121' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.fp61Sq_card_gt_2_pow_121
+
+/-- info: 'Hfhss.fp61Ext5_rabin_bezout_certs' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.fp61Ext5_rabin_bezout_certs
+
+/-- info: 'Hfhss.dotE_zero_count_le_pow_pred' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.dotE_zero_count_le_pow_pred
+
+/-- info: 'Hfhss.adjoint_epoch_soundness_random_vec' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.adjoint_epoch_soundness_random_vec
+
+/-- info: 'Hfhss.adjoint_epoch_soundness_vandermonde' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.adjoint_epoch_soundness_vandermonde
+
+/-- info: 'Hfhss.vandermonde_vs_random_vec_strict_gap' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.vandermonde_vs_random_vec_strict_gap
+
+/-- info: 'Hfhss.tooth_leaked_r_rank1_forgery_prob_one' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.tooth_leaked_r_rank1_forgery_prob_one
+
+/-- info: 'Hfhss.fp61Sq_epoch_soundness_lt_2_pow_neg121' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.fp61Sq_epoch_soundness_lt_2_pow_neg121
+
+/-- info: 'Hfhss.p61_pow5_gt_2_pow_304' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.p61_pow5_gt_2_pow_304
+
+/-- info: 'Hfhss.riesel_series_exact_domain' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.riesel_series_exact_domain
+
+/-- info: 'Hfhss.tooth_riesel_series_exact_boundary' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.tooth_riesel_series_exact_boundary
+
+/-- info: 'Hfhss.tooth_p61_wire_reducer_122bit_truncation' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.tooth_p61_wire_reducer_122bit_truncation
+
+/-- info: 'Hfhss.reduce_p61_u128_and_lazy_guard_bounds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.reduce_p61_u128_and_lazy_guard_bounds
+
+/-- info: 'Hfhss.ovf127_prefold_sound_and_no_wrap' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ovf127_prefold_sound_and_no_wrap
