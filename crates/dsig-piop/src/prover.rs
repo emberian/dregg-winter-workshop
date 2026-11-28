@@ -1,0 +1,94 @@
+//! The prover. It does not check that the witness satisfies the descriptor: it runs the
+//! protocol on whatever it is given, and an unsatisfying witness yields a proof the verifier
+//! rejects.
+
+use crate::ir::{ColumnKind, PiopDescriptor};
+use crate::logup;
+use crate::oracle::{Claims, Commitment, EvalClaim, Oracle};
+use crate::proof::{Proof, Writer};
+use crate::protocol::{self, LABEL_COMMIT, LABEL_EVALS, Schedule};
+use crate::sumcheck;
+use crate::witness::{Witness, WitnessError};
+use dsig_field::{Ext5, Fp, Transcript, poly};
+
+/// Prove that `witness` satisfies its descriptor. The transcript should be freshly created
+/// (or carry an outer protocol's prefix); the statement (pin and public inputs) is absorbed
+/// first. Returns the proof and the claims a commitment scheme must discharge.
+pub fn prove(witness: &Witness, oracle: &mut impl Oracle, t: &mut Transcript) -> Result<(Proof, Claims), WitnessError> {
+    witness.check()?;
+    let desc = witness.descriptor();
+    let cols = witness.columns();
+    let plan = Schedule::new(desc);
+    protocol::bind_statement(desc, cols, t);
+    let mut w = Writer::default();
+    let mut claims = Claims::new(desc);
+
+    for &ti in &plan.committed {
+        let committed: Vec<(usize, &[Fp])> = desc.tables()[ti]
+            .columns()
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.kind() == ColumnKind::Committed)
+            .map(|(ci, _)| (ci, cols[ti][ci].as_slice()))
+            .collect();
+        let bytes = oracle.commit(ti, &committed);
+        w.blob(t, LABEL_COMMIT, &bytes);
+        claims.commitments.push(Commitment { table: ti, bytes });
+    }
+
+    let alpha = t.challenge_ext();
+    let bpows = protocol::powers(t.challenge_ext(), protocol::max_arity(desc));
+
+    for zc in &plan.zerochecks {
+        let table = &desc.tables()[zc.table];
+        let gpows = protocol::powers(t.challenge_ext(), zc.gates.len());
+        let tau = t.challenge_exts(table.log_rows());
+        let slot = protocol::slots(table, &zc.refs);
+        let mut tables = vec![poly::eq_table(&tau)];
+        tables.extend(zc.refs.iter().map(|&c| cols[zc.table][c].iter().map(|v| Ext5::from_base(*v)).collect()));
+        let f = |v: &[Ext5]| v[0] * protocol::gate_combination(desc, &zc.gates, &gpows, |c| v[1 + slot[c]]);
+        let (point, finals) = sumcheck::prove(tables, zc.degree, f, &mut w, t);
+        emit_evals(desc, zc.table, &zc.refs, &finals[1..], point, &mut w, t, &mut claims);
+    }
+
+    for g in &plan.gkrs {
+        let rows = desc.tables()[g.table].rows();
+        let tc = &cols[g.table];
+        let leaves = g
+            .terms
+            .iter()
+            .map(|&(b, k)| {
+                let term = &desc.buses()[b].terms()[k];
+                (0..rows).map(|x| protocol::leaf_base(term, alpha, &bpows, |c| tc[c][x])).unzip()
+            })
+            .collect();
+        let point = logup::prove(leaves, &mut w, t);
+        let finals: Vec<Ext5> = g.refs.iter().map(|&c| poly::mle_eval_base(&tc[c], &point)).collect();
+        emit_evals(desc, g.table, &g.refs, &finals, point, &mut w, t, &mut claims);
+    }
+    Ok((w.finish(), claims))
+}
+
+/// Send the committed columns' values among `refs` at `point` and record their claims.
+fn emit_evals(
+    desc: &PiopDescriptor,
+    table: usize,
+    refs: &[usize],
+    values: &[Ext5],
+    point: Vec<Ext5>,
+    w: &mut Writer,
+    t: &mut Transcript,
+    claims: &mut Claims,
+) {
+    let columns = desc.tables()[table].columns();
+    let sent: Vec<(usize, Ext5)> = refs
+        .iter()
+        .zip(values)
+        .filter(|(c, _)| columns[**c].kind() == ColumnKind::Committed)
+        .map(|(c, v)| (*c, *v))
+        .collect();
+    w.exts(t, LABEL_EVALS, &sent.iter().map(|(_, v)| *v).collect::<Vec<_>>());
+    for (column, value) in sent {
+        claims.evals.push(EvalClaim { table, column, point: point.clone(), value });
+    }
+}

@@ -1,0 +1,232 @@
+use dsig_binfield::poly::mle_eval_bits;
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTarget, BinTranscript};
+use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_NODE, Digest, RATE, RC, hash_node, keccak_f, keccak_p, round};
+use dsig_field::rng::SplitMix64;
+use dsig_keccak_gkr::{
+    BatchCommitProof, Boundary, BoundaryClaim, GkrError, GkrProof, State, Variant, boundary_words,
+    prove, prove_committed, verify, verify_committed, verify_committed_with_target,
+};
+
+fn random_states(count: usize, seed: u64) -> Vec<State> {
+    let mut rng = SplitMix64::new(seed);
+    (0..count).map(|_| [(); 25].map(|_| rng.next_u64())).collect()
+}
+
+fn transcript() -> BinTranscript {
+    BinTranscript::new(b"keccak-bin-gkr test")
+}
+
+struct Tables {
+    input: Vec<u64>,
+    midpoint: Vec<u64>,
+    output: Vec<u64>,
+}
+
+impl Tables {
+    fn get(&self, b: Boundary) -> &[u64] {
+        match b {
+            Boundary::Input => &self.input,
+            Boundary::Midpoint => &self.midpoint,
+            Boundary::Output => &self.output,
+        }
+    }
+
+    fn get_mut(&mut self, b: Boundary) -> &mut Vec<u64> {
+        match b {
+            Boundary::Input => &mut self.input,
+            Boundary::Midpoint => &mut self.midpoint,
+            Boundary::Output => &mut self.output,
+        }
+    }
+
+    fn failing(&self, claims: &[BoundaryClaim]) -> Vec<usize> {
+        claims
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| mle_eval_bits(self.get(c.table), &c.point) != c.value)
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+struct Run {
+    proof: GkrProof,
+    claims: Vec<BoundaryClaim>,
+    tables: Tables,
+}
+
+fn run(variant: Variant, count: usize, seed: u64) -> Run {
+    let inputs = random_states(count, seed);
+    let (states, proof) = prove(variant, b"gkr-test-boundary", &inputs, &mut transcript());
+    for (b, input) in inputs.iter().enumerate() {
+        let mut s = *input;
+        match variant {
+            Variant::TurboShake12 => keccak_p(&mut s, 12),
+            Variant::Keccak24 => keccak_f(&mut s),
+            Variant::Keccak24Checkpointed => {
+                let mut half = *input;
+                for &rc in &RC[..12] {
+                    round(&mut half, rc);
+                }
+                assert_eq!(states.midpoints[b], half, "midpoint {b}");
+                keccak_f(&mut s);
+            }
+        }
+        assert_eq!(states.outputs[b], s, "output {b}");
+    }
+    let bytes = proof.to_bytes();
+    assert_eq!(bytes.len(), proof.proof_size_bytes());
+    assert_eq!(GkrProof::from_bytes(&bytes).as_ref(), Some(&proof));
+    let claims = verify(variant, count, b"gkr-test-boundary", &proof, &mut transcript()).expect("honest proof verifies");
+    let expected: Vec<Boundary> = match variant {
+        Variant::TurboShake12 | Variant::Keccak24 => vec![Boundary::Output, Boundary::Input],
+        Variant::Keccak24Checkpointed => vec![Boundary::Output, Boundary::Midpoint, Boundary::Midpoint, Boundary::Input],
+    };
+    assert_eq!(claims.iter().map(|c| c.table).collect::<Vec<_>>(), expected);
+    let tables = Tables {
+        input: boundary_words(&inputs),
+        midpoint: if states.midpoints.is_empty() { Vec::new() } else { boundary_words(&states.midpoints) },
+        output: boundary_words(&states.outputs),
+    };
+    assert_eq!(tables.failing(&claims), Vec::<usize>::new(), "honest claims discharge");
+    Run { proof, claims, tables }
+}
+
+fn bit_flips(r: &mut Run, variant: Variant, count: usize) {
+    let mut rng = SplitMix64::new(count as u64);
+    let mut tables = vec![Boundary::Input, Boundary::Output];
+    if variant == Variant::Keccak24Checkpointed {
+        tables.push(Boundary::Midpoint);
+    }
+    for t in tables {
+        let inst = rng.next_u64() as usize % count;
+        let bit_in_state = rng.next_u64() as usize % 1600;
+        let word_idx = inst * 32 + bit_in_state / 64;
+        let bit_mask = 1u64 << (bit_in_state % 64);
+        r.tables.get_mut(t)[word_idx] ^= bit_mask;
+        let failing = r.tables.failing(&r.claims);
+        let on_table: Vec<usize> = r.claims.iter().enumerate().filter(|(_, c)| c.table == t).map(|(i, _)| i).collect();
+        assert_eq!(failing, on_table, "{t:?} inst {inst} bit {bit_in_state}");
+        r.tables.get_mut(t)[word_idx] ^= bit_mask;
+    }
+}
+
+fn tamper_element(proof: &GkrProof, e: usize) -> GkrProof {
+    let mut bytes = proof.to_bytes();
+    let off = 2 + BIN_EXT_BYTES * e;
+    let x = BinExt::from_bytes(bytes[off..off + BIN_EXT_BYTES].try_into().unwrap()) ^ BinExt::ONE;
+    bytes[off..off + BIN_EXT_BYTES].copy_from_slice(&x.to_bytes());
+    GkrProof::from_bytes(&bytes).unwrap()
+}
+
+fn tampering(r: &Run, variant: Variant, count: usize) {
+    let elements = (r.proof.proof_size_bytes() - 2) / BIN_EXT_BYTES;
+    let mut rng = SplitMix64::new(7);
+    let mut picks = vec![0, 1, elements - 1];
+    picks.extend((0..12).map(|_| rng.next_u64() as usize % elements));
+    for e in picks {
+        let bad = tamper_element(&r.proof, e);
+        match verify(variant, count, b"gkr-test-boundary", &bad, &mut transcript()) {
+            Err(_) => {}
+            Ok(claims) => assert!(!r.tables.failing(&claims).is_empty(), "element {e} tamper accepted"),
+        }
+    }
+}
+
+fn full_check(variant: Variant, count: usize, seed: u64) {
+    let mut r = run(variant, count, seed);
+    bit_flips(&mut r, variant, count);
+    tampering(&r, variant, count);
+}
+
+#[test]
+fn turboshake_64_and_512() {
+    full_check(Variant::TurboShake12, 64, 1);
+    full_check(Variant::TurboShake12, 512, 2);
+}
+
+#[test]
+fn keccak24_64_and_512() {
+    full_check(Variant::Keccak24, 64, 4);
+    full_check(Variant::Keccak24, 512, 5);
+    full_check(Variant::Keccak24Checkpointed, 64, 6);
+}
+
+#[test]
+fn small_batches() {
+    for count in [1, 2, 4, 8, 16, 32] {
+        run(Variant::TurboShake12, count, 10 + count as u64);
+        run(Variant::Keccak24, count, 20 + count as u64);
+        run(Variant::Keccak24Checkpointed, count, 30 + count as u64);
+    }
+}
+
+#[test]
+fn tampered_round_coefficient_and_wrong_midpoint_caught() {
+    let r = run(Variant::TurboShake12, 64, 30);
+    let bad = tamper_element(&r.proof, 1);
+    assert_eq!(verify(Variant::TurboShake12, 64, b"gkr-test-boundary", &bad, &mut transcript()), Err(GkrError::MainSumcheck { layer: 12 }));
+    let main = 2 * (11 + 6);
+    let bad = tamper_element(&r.proof, 1 + main + 3);
+    assert_eq!(verify(Variant::TurboShake12, 64, b"gkr-test-boundary", &bad, &mut transcript()), Err(GkrError::Wiring { layer: 12 }));
+
+    let mut rc = run(Variant::Keccak24Checkpointed, 64, 31);
+    rc.tables.midpoint[17 * 32 + 3] ^= 1u64 << 40;
+    assert_eq!(rc.tables.failing(&rc.claims), vec![1, 2]);
+}
+
+#[test]
+fn committed_gkr_plus_binpcs_end_to_end() {
+    let inputs = random_states(64, 99);
+    for target in [BinTarget::Classical128, BinTarget::Qrom128] {
+        let (outs, proof) = prove_committed(Variant::Keccak24, &inputs, target, &mut transcript()).unwrap();
+        assert_eq!(outs.len(), 64);
+        let bytes = proof.to_bytes();
+        let decoded = BatchCommitProof::from_bytes(&bytes).expect("round-trip decode");
+        verify_committed_with_target(Variant::Keccak24, 64, target, &decoded.commitment, &decoded, &mut transcript()).unwrap();
+        if target == BinTarget::Classical128 {
+            // A Classical128 proof MUST be rejected by mandatory Qrom128 `verify_committed`!
+            assert!(verify_committed(Variant::Keccak24, 64, &decoded.commitment, &decoded, &mut transcript()).is_err());
+        } else {
+            verify_committed(Variant::Keccak24, 64, &decoded.commitment, &decoded, &mut transcript()).unwrap();
+        }
+
+        let mut bad = bytes.clone();
+        bad[60] ^= 1;
+        if let Some(p) = BatchCommitProof::from_bytes(&bad) {
+            assert!(verify_committed_with_target(Variant::Keccak24, 64, target, &decoded.commitment, &p, &mut transcript()).is_err());
+        }
+    }
+}
+
+#[test]
+fn turboshake_matches_hash_node() {
+    let mut rng = SplitMix64::new(40);
+    let mut pairs = Vec::new();
+    let mut inputs = Vec::new();
+    for _ in 0..16 {
+        let mut l: Digest = [0; DIGEST_BYTES];
+        let mut r: Digest = [0; DIGEST_BYTES];
+        rng.fill(&mut l);
+        rng.fill(&mut r);
+        let mut block = [0u8; RATE];
+        block[..DIGEST_BYTES].copy_from_slice(&l);
+        block[DIGEST_BYTES..2 * DIGEST_BYTES].copy_from_slice(&r);
+        block[2 * DIGEST_BYTES] = DOMAIN_NODE;
+        block[RATE - 1] |= 0x80;
+        let mut s = [0u64; 25];
+        for (word, chunk) in s.iter_mut().zip(block.chunks_exact(8)) {
+            *word = u64::from_le_bytes(chunk.try_into().unwrap());
+        }
+        inputs.push(s);
+        pairs.push((l, r));
+    }
+    let (states, proof) = prove(Variant::TurboShake12, b"hash-node-boundary", &inputs, &mut transcript());
+    let claims = verify(Variant::TurboShake12, 16, b"hash-node-boundary", &proof, &mut transcript()).unwrap();
+    let tables = Tables { input: boundary_words(&inputs), midpoint: Vec::new(), output: boundary_words(&states.outputs) };
+    assert!(tables.failing(&claims).is_empty());
+    for ((l, r), out) in pairs.iter().zip(&states.outputs) {
+        let bytes: Vec<u8> = out.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(&bytes[..DIGEST_BYTES], &hash_node(l, r)[..]);
+    }
+}

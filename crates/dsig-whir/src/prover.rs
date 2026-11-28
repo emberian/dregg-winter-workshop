@@ -1,0 +1,348 @@
+//! Commitment and opening.
+
+use dsig_field::ext5::dot_base;
+use dsig_field::keccak::Digest;
+use dsig_field::poly::horner;
+use dsig_field::rng::XofRng;
+use dsig_field::{Ext5, Fp, Transcript, par};
+
+use crate::domain::{bit_reverse, encode, fiber_point, mobius, mono_table, pow_point, to_fibers, zeta};
+use crate::merkle::{MerkleTree, hash_leaf0, hash_leaf_ext, hash_leaves};
+use crate::params::WhirParams;
+use crate::proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
+use crate::sumcheck::{
+    add_base_pow_terms, add_ext_term, dense_message, fold_coeffs, fold_hyper, inner, powers_from_one, sumcheck_step,
+};
+use crate::verifier::{bind_statement, claim_point, sample_queries};
+use crate::zk::Blinding;
+
+/// Everything the prover keeps between [`commit`] and [`open`]. With zero knowledge, open a
+/// given state at most once: the blinding covers one opening.
+pub struct ProverState {
+    params: WhirParams,
+    commitment: Commitment,
+    /// Monomial coefficients `c_f || B` of the committed polynomial.
+    coeffs: Vec<Fp>,
+    /// The initial codeword in fiber order.
+    leaves: Vec<Fp>,
+    blinding: Option<Blinding>,
+    /// `R^(y_j)` per initial leaf (zero knowledge only).
+    mask_values: Vec<Ext5>,
+    tree: MerkleTree,
+}
+
+impl ProverState {
+    pub fn commitment(&self) -> &Commitment {
+        &self.commitment
+    }
+}
+
+/// Commit using fresh OS entropy (`XofRng::from_os()`) for zero-knowledge blinding.
+pub fn commit_os(params: &WhirParams, evals: &[Fp]) -> Result<(Commitment, ProverState), std::io::Error> {
+    let mut rng = XofRng::from_os()?;
+    Ok(commit(params, evals, &mut rng))
+}
+
+/// Commit to the multilinear polynomial with hypercube evaluations `evals` (length
+/// `2^num_vars`, little-endian variables). `rng` supplies the blinding in zero-knowledge mode.
+pub fn commit(params: &WhirParams, evals: &[Fp], rng: &mut XofRng) -> (Commitment, ProverState) {
+    let s = &params.schedule;
+    assert_eq!(evals.len(), 1 << params.num_vars(), "evaluation table length");
+    let r0 = s.rounds[0];
+    let mut coeffs = evals.to_vec();
+    mobius(&mut coeffs);
+    let fibers = r0.fibers();
+    let blinding = params.zk().then(|| Blinding::sample(rng, s.blind_cells, s.mask_dim, fibers));
+    if let Some(b) = &blinding {
+        coeffs.extend_from_slice(&b.blinders);
+    }
+    debug_assert_eq!(coeffs.len(), r0.dim);
+    let leaves = to_fibers(&encode(&coeffs, r0.log_domain), r0.fold_vars);
+    let mask_values = match &blinding {
+        Some(b) => {
+            let log = r0.log_domain - r0.fold_vars;
+            let code = encode(&b.mask, log);
+            par::map_range(fibers, 1 << 12, |j| code[bit_reverse(j, log)])
+        }
+        None => Vec::new(),
+    };
+    let width = 1 << r0.fold_vars;
+    let digests = hash_leaves(fibers, |j| {
+        let values = &leaves[j * width..(j + 1) * width];
+        match &blinding {
+            Some(b) => hash_leaf0(Some(&b.tree_nonce), Some(&b.salts[j]), values, Some(mask_values[j])),
+            None => hash_leaf0(None, None, values, None),
+        }
+    });
+    let tree = MerkleTree::new(digests);
+    let commitment = Commitment { root: tree.root(), tree_nonce: blinding.as_ref().map(|b| b.tree_nonce) };
+    let state = ProverState { params: params.clone(), commitment, coeffs, leaves, blinding, mask_values, tree };
+    (commitment, state)
+}
+
+/// `out[t] = sum_h mono[h] c[t + 2^k h]`: the `k`-variate residue, monomial coefficients.
+fn residue(coeffs: &[Fp], k: usize, mono: &[Ext5]) -> Vec<Ext5> {
+    let width = 1usize << k;
+    let block = 4096usize;
+    let parts = par::map_range(mono.len().div_ceil(block), 1, |ci| {
+        let mut out = vec![Ext5::ZERO; width];
+        let end = ((ci + 1) * block).min(mono.len());
+        let mut h0 = ci * block;
+        while h0 < end {
+            let h1 = (h0 + 64).min(end);
+            let mut acc = vec![[0u128; 5]; width];
+            for h in h0..h1 {
+                let m = mono[h].0.map(|x| x.value() as u128);
+                for (t, a) in acc.iter_mut().enumerate() {
+                    if let Some(c) = coeffs.get(t + width * h) {
+                        let cv = c.value() as u128;
+                        for (al, ml) in a.iter_mut().zip(&m) {
+                            *al += ml * cv;
+                        }
+                    }
+                }
+            }
+            for (o, a) in out.iter_mut().zip(&acc) {
+                *o += Ext5(a.map(Fp::from_u128));
+            }
+            h0 = h1;
+        }
+        out
+    });
+    parts.into_iter().fold(vec![Ext5::ZERO; width], |mut s, p| {
+        s.iter_mut().zip(&p).for_each(|(a, b)| *a += *b);
+        s
+    })
+}
+
+/// `sum_i c_i x^i`: Horner on parallel chunks, recombined with `x^(chunk start)`.
+fn eval_base_poly(coeffs: &[Fp], x: Ext5) -> Ext5 {
+    let chunk = 1usize << 14;
+    let parts = par::map_range(coeffs.len().div_ceil(chunk), 1, |k| {
+        let end = ((k + 1) * chunk).min(coeffs.len());
+        coeffs[k * chunk..end].iter().rev().fold(Ext5::ZERO, |acc, c| acc * x + *c)
+    });
+    let step = x.pow(chunk as u64);
+    parts.iter().rev().fold(Ext5::ZERO, |acc, p| acc * step + *p)
+}
+
+fn padded_zeta(coeffs: &[Ext5], vars: usize) -> Vec<Ext5> {
+    let mut v = vec![Ext5::ZERO; 1 << vars];
+    v[..coeffs.len()].copy_from_slice(coeffs);
+    zeta(&mut v);
+    v
+}
+
+/// The oracle being queried in the current round.
+enum Oracle<'a> {
+    Initial(&'a ProverState),
+    Later { fibers: Vec<Ext5>, tree: MerkleTree, fold_vars: usize },
+}
+
+impl Oracle<'_> {
+    fn open(&self, queries: &[usize]) -> Opening {
+        match self {
+            Oracle::Initial(st) => {
+                let width = 1 << st.params.schedule.rounds[0].fold_vars;
+                let mut o = Opening { siblings: st.tree.open(queries), ..Opening::default() };
+                for &q in queries {
+                    o.base.extend_from_slice(&st.leaves[q * width..(q + 1) * width]);
+                    if let Some(b) = &st.blinding {
+                        o.ext.push(st.mask_values[q]);
+                        o.salts.push(b.salts[q]);
+                    }
+                }
+                o
+            }
+            Oracle::Later { fibers, tree, fold_vars } => {
+                let width = 1 << fold_vars;
+                let mut o = Opening { siblings: tree.open(queries), ..Opening::default() };
+                for &q in queries {
+                    o.ext.extend_from_slice(&fibers[q * width..(q + 1) * width]);
+                }
+                o
+            }
+        }
+    }
+}
+
+/// Prove `f(point_i) = value_i` for every claim on the committed polynomial. Consumes `state`
+/// by value (`ProverState` is deliberately `!Clone`) so a zero-knowledge mask `R` can NEVER be
+/// opened twice under distinct challenges `(beta - beta') R`.
+pub fn open(
+    params: &WhirParams,
+    state: ProverState,
+    claims: &[(Vec<Ext5>, Ext5)],
+    transcript: &mut Transcript,
+) -> Result<WhirProof, WhirError> {
+    if *params != state.params {
+        return Err(WhirError::Shape);
+    }
+    let state = &state;
+    let t = transcript;
+    bind_statement(params, &state.commitment, claims, t)?;
+    let s = &params.schedule;
+    let m = s.vars;
+    let rounds = &s.rounds;
+    let r0 = rounds[0];
+    let k0 = r0.fold_vars;
+
+    let omegas = t.challenge_exts(s.ood0);
+    let ood: Vec<Ext5> = omegas.iter().map(|w| eval_base_poly(&state.coeffs, *w)).collect();
+    t.absorb_ext(b"whir/ood", &ood);
+    let gamma = t.challenge_ext();
+
+    // Initial weight terms: claims, then out-of-domain points.
+    let mut points: Vec<Vec<Ext5>> = claims.iter().map(|(z, _)| claim_point(z, m)).collect();
+    points.extend(omegas.iter().map(|w| pow_point(*w, m)));
+    let values: Vec<Ext5> = claims.iter().map(|c| c.1).chain(ood.iter().copied()).collect();
+    let coefs: Vec<Ext5> = core::iter::successors(Some(Ext5::ONE), |g| Some(*g * gamma)).take(points.len()).collect();
+    let mut sigma: Ext5 = coefs.iter().zip(&values).map(|(c, v)| *c * *v).sum();
+
+    // Round 0 sumcheck, term by term on the k0-variate residues.
+    let mono_len = r0.dim.div_ceil(1 << k0);
+    let mut tables: Vec<(Vec<Ext5>, Vec<Ext5>)> = points
+        .iter()
+        .map(|p| {
+            let mut res = residue(&state.coeffs, k0, &mono_table(&p[k0..], mono_len));
+            zeta(&mut res);
+            (res, dsig_field::poly::eq_table(&p[..k0]))
+        })
+        .collect();
+    let mut first = RoundProof { sumcheck: Vec::new(), mask_claim: None, next_root: None, next_ood: Vec::new(), opening: Opening::default() };
+    let mut r_round = Vec::with_capacity(k0);
+    for _ in 0..k0 {
+        let mut msg = [Ext5::ZERO; 2];
+        for ((tz, te), c) in tables.iter().zip(&coefs) {
+            let [a, b] = dense_message(tz, te);
+            msg[0] += *c * a;
+            msg[1] += *c * b;
+        }
+        let (r, next) = sumcheck_step(t, sigma, msg);
+        first.sumcheck.push(msg);
+        sigma = next;
+        r_round.push(r);
+        for (tz, te) in tables.iter_mut() {
+            *tz = fold_hyper(tz, r);
+            *te = fold_hyper(te, r);
+        }
+    }
+    let mono_r = mono_table(&r_round, 1 << k0);
+    let rem0 = m - k0;
+    let mut coef: Vec<Ext5> = par::map_range(mono_len, 1 << 10, |h| {
+        let lo = h << k0;
+        let hi = (lo + (1 << k0)).min(state.coeffs.len());
+        dot_base(&mono_r[..hi - lo], &state.coeffs[lo..hi])
+    });
+    let mut w = vec![Ext5::ZERO; 1 << rem0];
+    for ((p, c), (_, te)) in points.iter().zip(&coefs).zip(&tables) {
+        add_ext_term(&mut w, *c * te[0], &p[k0..]);
+    }
+    if let Some(b) = &state.blinding {
+        let mu = inner(&padded_zeta(&b.mask, rem0), &w);
+        t.absorb_ext(b"whir/mask", &[mu]);
+        let beta = t.challenge_ext();
+        first.mask_claim = Some(mu);
+        coef.iter_mut().zip(&b.mask).for_each(|(c, r)| *c += beta * *r);
+        sigma += beta * mu;
+    }
+    let mut hyp = padded_zeta(&coef, rem0);
+
+    let mut proofs = Vec::with_capacity(rounds.len());
+    let mut oracle = Oracle::Initial(state);
+    let mut pending = Some(first);
+    for (i, spec) in rounds.iter().enumerate() {
+        let mut rp = pending.take().unwrap_or(RoundProof {
+            sumcheck: Vec::new(),
+            mask_claim: None,
+            next_root: None,
+            next_ood: Vec::new(),
+            opening: Opening::default(),
+        });
+        if i > 0 {
+            for _ in 0..spec.fold_vars {
+                let msg = dense_message(&hyp, &w);
+                let (r, next) = sumcheck_step(t, sigma, msg);
+                rp.sumcheck.push(msg);
+                sigma = next;
+                hyp = fold_hyper(&hyp, r);
+                w = fold_hyper(&w, r);
+                coef = fold_coeffs(&coef, r);
+            }
+        }
+        if i + 1 < rounds.len() {
+            let next = rounds[i + 1];
+            let code = encode(&coef, next.log_domain);
+            let width = 1 << next.fold_vars;
+            let fibers = to_fibers(&code, next.fold_vars);
+            let tree = MerkleTree::new(hash_leaves(next.fibers(), |j| hash_leaf_ext(&fibers[j * width..(j + 1) * width])));
+            let root: Digest = tree.root();
+            t.absorb_digest(b"whir/root", &root);
+            rp.next_root = Some(root);
+            let omegas = t.challenge_exts(spec.ood_next);
+            rp.next_ood = omegas.iter().map(|x| horner(&coef, *x)).collect();
+            t.absorb_ext(b"whir/ood", &rp.next_ood);
+            let queries = sample_queries(t, spec);
+            rp.opening = oracle.open(&queries);
+            let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(spec.log_domain, spec.fold_vars, q)).collect();
+            let shift: Vec<Ext5> = queries.iter().map(|&q| code[bit_reverse(q << (spec.fold_vars - 1), next.log_domain)]).collect();
+            let gamma = t.challenge_ext();
+            let cs = powers_from_one(gamma, omegas.len() + ys.len());
+            sigma += cs.iter().zip(rp.next_ood.iter().chain(&shift)).map(|(c, v)| *c * *v).sum::<Ext5>();
+            let rem = w.len().trailing_zeros() as usize;
+            for (c, x) in cs.iter().zip(&omegas) {
+                add_ext_term(&mut w, *c, &pow_point(*x, rem));
+            }
+            add_base_pow_terms(&mut w, &cs[omegas.len()..], &ys);
+            oracle = Oracle::Later { fibers, tree, fold_vars: next.fold_vars };
+        } else {
+            t.absorb_ext(b"whir/final", &coef);
+            let queries = sample_queries(t, spec);
+            rp.opening = oracle.open(&queries);
+        }
+        proofs.push(rp);
+    }
+    debug_assert_eq!(coef.len(), s.final_dim);
+    Ok(WhirProof { ood, rounds: proofs, final_poly: coef })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify;
+
+    /// A committed word far from the code: half the initial fibers replaced by noise, the tree
+    /// rebuilt over them, everything else honest. The shift queries land on corrupted fibers.
+    #[test]
+    fn far_from_code_word_is_rejected() {
+        for zk in [false, true] {
+            let params = WhirParams::new(10, zk).unwrap();
+            let mut rng = XofRng::from_seed([4; 32]);
+            let evals: Vec<Fp> = (0..1 << 10).map(|_| rng.fp()).collect();
+            let (_, mut st) = commit(&params, &evals, &mut rng);
+            let r0 = params.schedule.rounds[0];
+            let width = 1 << r0.fold_vars;
+            for j in (0..r0.fibers()).step_by(2) {
+                for v in &mut st.leaves[j * width..(j + 1) * width] {
+                    *v = rng.fp();
+                }
+            }
+            let digests = hash_leaves(r0.fibers(), |j| {
+                let values = &st.leaves[j * width..(j + 1) * width];
+                match &st.blinding {
+                    Some(b) => hash_leaf0(Some(&b.tree_nonce), Some(&b.salts[j]), values, Some(st.mask_values[j])),
+                    None => hash_leaf0(None, None, values, None),
+                }
+            });
+            st.tree = MerkleTree::new(digests);
+            st.commitment.root = st.tree.root();
+            let z: Vec<Ext5> = (0..10).map(|_| rng.ext5()).collect();
+            let v = dsig_field::poly::mle_eval_base(&evals, &z);
+            let claims = vec![(z, v)];
+            let commitment = st.commitment;
+            let proof = open(&params, st, &claims, &mut Transcript::new(b"far")).unwrap();
+            let got = verify(&params, &commitment, &claims, &proof, &mut Transcript::new(b"far"));
+            assert!(got.is_err(), "zk={zk}: {got:?}");
+        }
+    }
+}

@@ -1,0 +1,440 @@
+//! The constraint IR. Every type here has private fields and no public constructor: the only
+//! way to obtain one is [`PiopDescriptor::from_canonical_dcbor`], which checks the pinned digest
+//! before it reads a single byte of the descriptor's semantics. Rust code can inspect and
+//! evaluate the IR; it cannot author it.
+
+mod loader;
+
+use core::ops::{Add, Mul, Neg, Sub};
+use dsig_field::{Ext5, Fp, poly};
+
+pub use loader::{DCBOR_PIN_DOMAIN, DescriptorError};
+
+/// A loaded, validated descriptor.
+#[derive(Debug)]
+pub struct PiopDescriptor {
+    pin: [u8; 32],
+    tables: Vec<Table>,
+    gates: Vec<PolyGate>,
+    buses: Vec<Bus>,
+    before: Vec<BeforeBound>,
+    keccak: Vec<KeccakGkrCall>,
+}
+
+impl PiopDescriptor {
+    /// The descriptor format version (always 1).
+    pub fn version(&self) -> u64 {
+        1
+    }
+
+    /// The pinned digest the bytes were checked against.
+    pub fn pin(&self) -> &[u8; 32] {
+        &self.pin
+    }
+
+    pub fn tables(&self) -> &[Table] {
+        &self.tables
+    }
+
+    /// A table and its index, by name.
+    pub fn table(&self, name: &str) -> Option<(usize, &Table)> {
+        self.tables.iter().enumerate().find(|(_, t)| t.name == name)
+    }
+
+    pub fn poly_gates(&self) -> &[PolyGate] {
+        &self.gates
+    }
+
+    /// Every fractional-sum bus: the LogUp pulls, then the LinMem buses, then the bus each
+    /// Before bound compiles to, in descriptor order.
+    pub fn buses(&self) -> &[Bus] {
+        &self.buses
+    }
+
+    pub fn before_bounds(&self) -> &[BeforeBound] {
+        &self.before
+    }
+
+    pub fn keccak_gkr_calls(&self) -> &[KeccakGkrCall] {
+        &self.keccak
+    }
+}
+
+/// How a column's values reach the verifier.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ColumnKind {
+    /// Witness, bound through the [`crate::Oracle`].
+    Committed,
+    /// Supplied to the verifier as a public input.
+    Public,
+    /// Fixed by the descriptor itself.
+    Preprocessed,
+}
+
+#[derive(Debug)]
+pub struct Table {
+    name: String,
+    log_rows: usize,
+    columns: Vec<Column>,
+}
+
+impl Table {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn log_rows(&self) -> usize {
+        self.log_rows
+    }
+
+    pub fn rows(&self) -> usize {
+        1 << self.log_rows
+    }
+
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    /// A column and its index, by name.
+    pub fn column(&self, name: &str) -> Option<(usize, &Column)> {
+        self.columns.iter().enumerate().find(|(_, c)| c.name == name)
+    }
+
+    /// The values of a preprocessed column.
+    pub fn preprocessed_values(&self, column: usize) -> Option<Vec<Fp>> {
+        match &self.columns.get(column)?.fill {
+            Fill::Index => Some((0..self.rows() as u64).map(Fp::new).collect()),
+            Fill::Values(v) => Some(v.clone()),
+            Fill::Witness => None,
+        }
+    }
+
+    /// The multilinear extension of a preprocessed column at `point` (`O(log n)` for an
+    /// index column).
+    pub fn preprocessed_eval(&self, column: usize, point: &[Ext5]) -> Option<Ext5> {
+        assert_eq!(point.len(), self.log_rows);
+        match &self.columns.get(column)?.fill {
+            Fill::Index => Some(point.iter().enumerate().map(|(k, r)| r.mul_base(Fp::new(1 << k))).sum()),
+            Fill::Values(v) => Some(poly::mle_eval_base(v, point)),
+            Fill::Witness => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Column {
+    name: String,
+    kind: ColumnKind,
+    fill: Fill,
+}
+
+#[derive(Debug)]
+enum Fill {
+    Witness,
+    Index,
+    Values(Vec<Fp>),
+}
+
+impl Column {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn kind(&self) -> ColumnKind {
+        self.kind
+    }
+
+    /// Whether this is a preprocessed column holding its row index.
+    pub fn is_index(&self) -> bool {
+        matches!(self.fill, Fill::Index)
+    }
+}
+
+/// The scalars an [`Expr`] evaluates over: `Fp` (rows) and `Ext5` (random points). Sealed.
+pub trait Scalar:
+    Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Neg<Output = Self> + sealed::Sealed
+{
+    fn from_fp(c: Fp) -> Self;
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for dsig_field::Fp {}
+    impl Sealed for dsig_field::Ext5 {}
+}
+
+impl Scalar for Fp {
+    fn from_fp(c: Fp) -> Self {
+        c
+    }
+}
+
+impl Scalar for Ext5 {
+    fn from_fp(c: Fp) -> Self {
+        Ext5::from_base(c)
+    }
+}
+
+/// A polynomial over the columns of one table.
+#[derive(Debug)]
+pub struct Expr(Node);
+
+#[derive(Debug)]
+enum Node {
+    Col(usize),
+    Const(Fp),
+    Add(Vec<Node>),
+    Mul(Vec<Node>),
+    Sub(Box<Node>, Box<Node>),
+    Neg(Box<Node>),
+    Pow(Box<Node>, u32),
+}
+
+impl Node {
+    fn eval<T: Scalar>(&self, col: &impl Fn(usize) -> T) -> T {
+        match self {
+            Node::Col(c) => col(*c),
+            Node::Const(c) => T::from_fp(*c),
+            Node::Add(xs) => xs[1..].iter().fold(xs[0].eval(col), |a, x| a + x.eval(col)),
+            Node::Mul(xs) => xs[1..].iter().fold(xs[0].eval(col), |a, x| a * x.eval(col)),
+            Node::Sub(a, b) => a.eval(col) - b.eval(col),
+            Node::Neg(a) => -a.eval(col),
+            Node::Pow(a, k) => {
+                let base = a.eval(col);
+                (1..*k).fold(base, |acc, _| acc * base)
+            }
+        }
+    }
+
+    fn degree(&self) -> usize {
+        match self {
+            Node::Col(_) => 1,
+            Node::Const(_) => 0,
+            Node::Add(xs) => xs.iter().map(Node::degree).max().unwrap_or(0),
+            Node::Mul(xs) => xs.iter().map(Node::degree).sum(),
+            Node::Sub(a, b) => a.degree().max(b.degree()),
+            Node::Neg(a) => a.degree(),
+            Node::Pow(a, k) => a.degree() * *k as usize,
+        }
+    }
+
+    /// `Some(c)` if this is `c (c - 1)` or `c (1 - c)` (either factor order): the gate that
+    /// forces column `c` into `{0, 1}`.
+    fn booleanity_of(&self) -> Option<usize> {
+        let Node::Mul(xs) = self else { return None };
+        let [a, b] = xs.as_slice() else { return None };
+        let one = |n: &Node| matches!(n, Node::Const(c) if *c == Fp::ONE);
+        let pair = |col: &Node, sub: &Node| match (col, sub) {
+            (Node::Col(c), Node::Sub(x, y)) => {
+                let same = |n: &Node| matches!(n, Node::Col(d) if d == c);
+                ((same(x) && one(y)) || (one(x) && same(y))).then_some(*c)
+            }
+            _ => None,
+        };
+        pair(a, b).or_else(|| pair(b, a))
+    }
+
+    fn collect_columns(&self, out: &mut Vec<usize>) {
+        match self {
+            Node::Col(c) => out.push(*c),
+            Node::Const(_) => {}
+            Node::Add(xs) | Node::Mul(xs) => xs.iter().for_each(|x| x.collect_columns(out)),
+            Node::Sub(a, b) => {
+                a.collect_columns(out);
+                b.collect_columns(out);
+            }
+            Node::Neg(a) | Node::Pow(a, _) => a.collect_columns(out),
+        }
+    }
+}
+
+impl Expr {
+    /// Evaluate with `col(c)` supplying the value of column `c` of the expression's table.
+    pub fn eval<T: Scalar>(&self, col: impl Fn(usize) -> T) -> T {
+        self.0.eval(&col)
+    }
+
+    /// The total degree in the columns.
+    pub fn degree(&self) -> usize {
+        self.0.degree()
+    }
+
+    /// The columns referenced, sorted and deduplicated.
+    pub fn columns(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.0.collect_columns(&mut out);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// A polynomial that must vanish on every row of its table.
+#[derive(Debug)]
+pub struct PolyGate {
+    name: String,
+    table: usize,
+    expr: Expr,
+}
+
+impl PolyGate {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn table(&self) -> usize {
+        self.table
+    }
+
+    pub fn expr(&self) -> &Expr {
+        &self.expr
+    }
+}
+
+/// Which descriptor section a bus came from.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BusKind {
+    Logup,
+    LinMem,
+    Before,
+}
+
+/// A fractional-sum identity: over all terms, the sum over the term's table rows of
+/// `numerator / (alpha - sum_k beta^k tuple_k)` is zero.
+#[derive(Debug)]
+pub struct Bus {
+    name: String,
+    kind: BusKind,
+    terms: Vec<BusTerm>,
+}
+
+impl Bus {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn kind(&self) -> BusKind {
+        self.kind
+    }
+
+    pub fn terms(&self) -> &[BusTerm] {
+        &self.terms
+    }
+}
+
+/// One side of a bus over one table. Numerator and tuple entries have degree at most 1, so
+/// their multilinear extensions are the same affine forms of the column extensions.
+#[derive(Debug)]
+pub struct BusTerm {
+    table: usize,
+    numerator: Expr,
+    tuple: Vec<Expr>,
+}
+
+impl BusTerm {
+    pub fn table(&self) -> usize {
+        self.table
+    }
+
+    pub fn numerator(&self) -> &Expr {
+        &self.numerator
+    }
+
+    pub fn tuple(&self) -> &[Expr] {
+        &self.tuple
+    }
+
+    /// The columns the numerator and tuple reference, sorted and deduplicated.
+    pub fn columns(&self) -> Vec<usize> {
+        let mut out = self.numerator.columns();
+        for e in &self.tuple {
+            out.extend(e.columns());
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// A strict rank descent `lower < upper` on selected rows of `table`, compiled to the bus
+/// `bus()` that pulls `upper - lower - 1` into the index column of a `2^range_bits` table.
+#[derive(Debug)]
+pub struct BeforeBound {
+    name: String,
+    table: usize,
+    range_table: usize,
+    range_bits: usize,
+    bus: usize,
+}
+
+impl BeforeBound {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn table(&self) -> usize {
+        self.table
+    }
+
+    pub fn range_table(&self) -> usize {
+        self.range_table
+    }
+
+    pub fn range_bits(&self) -> usize {
+        self.range_bits
+    }
+
+    /// Index of the compiled bus in [`PiopDescriptor::buses`].
+    pub fn bus(&self) -> usize {
+        self.bus
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KeccakVariant {
+    /// 12-round `Keccak-p[1600]` (TurboSHAKE); no midpoint.
+    TurboShake12,
+    /// 24-round `Keccak-f[1600]`, optionally checkpointed after round 12.
+    Keccak24,
+}
+
+/// Keccak instances size the bit tables: instance `i` occupies rows `2048 i .. 2048 (i+1)`.
+pub const KECCAK_BITS_PER_INSTANCE: usize = 2048;
+
+/// A Keccak GKR coprocessor boundary. Each side is a `(table, column)` pair naming a committed
+/// bit column; the tables share `log_rows >= 11`.
+#[derive(Debug)]
+pub struct KeccakGkrCall {
+    name: String,
+    variant: KeccakVariant,
+    input: (usize, usize),
+    midpoint: Option<(usize, usize)>,
+    output: (usize, usize),
+    log_rows: usize,
+}
+
+impl KeccakGkrCall {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn variant(&self) -> KeccakVariant {
+        self.variant
+    }
+
+    pub fn input(&self) -> (usize, usize) {
+        self.input
+    }
+
+    pub fn midpoint(&self) -> Option<(usize, usize)> {
+        self.midpoint
+    }
+
+    pub fn output(&self) -> (usize, usize) {
+        self.output
+    }
+
+    pub fn instances(&self) -> usize {
+        (1 << self.log_rows) / KECCAK_BITS_PER_INSTANCE
+    }
+}
