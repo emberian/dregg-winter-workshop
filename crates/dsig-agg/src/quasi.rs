@@ -370,12 +370,20 @@ impl QuasiParams {
 
     /// An explicit regime (e.g. deterministic): `3f + 1` rows of `d` distinct positions.
     pub fn with_positions(f: usize, d: usize, instance: u64, positions: Vec<Vec<u8>>) -> Result<Self, QuasiError> {
-        Self::check_shape(f, d)?;
-        if positions.len() != 3 * f + 1 {
+        let params = Self { f, d, instance, positions };
+        params.validate()?;
+        Ok(params)
+    }
+
+    /// Check the shape invariants (the fields are public, so every consumer that indexes by them
+    /// re-checks): `f >= 1`, `1 <= d <= 96`, `3f + 1` rows of `d` distinct positions below 96.
+    pub fn validate(&self) -> Result<(), QuasiError> {
+        Self::check_shape(self.f, self.d)?;
+        if self.positions.len() != 3 * self.f + 1 {
             return Err(QuasiError::Params("need 3f + 1 assignment rows"));
         }
-        for row in &positions {
-            if row.len() != d {
+        for row in &self.positions {
+            if row.len() != self.d {
                 return Err(QuasiError::Params("an assignment row is not d positions"));
             }
             let mut used = [false; QUASI_CODE_LEN];
@@ -385,7 +393,7 @@ impl QuasiParams {
                 }
             }
         }
-        Ok(Self { f, d, instance, positions })
+        Ok(())
     }
 
     fn check_shape(f: usize, d: usize) -> Result<(), QuasiError> {
@@ -409,6 +417,9 @@ impl QuasiParams {
     /// `a_i(M)`: party `party`'s symbols of `c(M)`, in assignment order.
     pub fn word(&self, party: u32, statement: &Statement) -> Option<Vec<u8>> {
         let row = self.positions.get(party as usize)?;
+        if row.len() != self.d || row.iter().any(|&p| p as usize >= QUASI_CODE_LEN) {
+            return None;
+        }
         let c = rs_encode(statement);
         Some(row.iter().map(|&p| c[p as usize]).collect())
     }
@@ -421,6 +432,7 @@ impl QuasiParams {
     /// The exact coverage condition: enumerate every `(f + 1)`-subset `H` and require
     /// `|U(H)| >= 32`. Refuses committees with more than [`MAX_COVERAGE_SUBSETS`] subsets.
     pub fn exact_coverage(&self) -> Result<Coverage, QuasiError> {
+        self.validate()?;
         let (n, k) = (self.n(), self.f + 1);
         let subsets = binomial(n, k);
         if subsets > MAX_COVERAGE_SUBSETS {
@@ -462,6 +474,7 @@ pub struct QuasiCommittee {
 
 impl QuasiCommittee {
     pub fn new(params: QuasiParams, keys: Vec<QuasiVk>) -> Result<Self, QuasiError> {
+        params.validate()?;
         if keys.len() != params.n() {
             return Err(QuasiError::KeyCount { got: keys.len(), need: params.n() });
         }
@@ -562,6 +575,10 @@ impl QuasiAttestation {
 
 /// Exactly `2f + 1` distinct registered parties in ascending order.
 pub fn check_signers(committee: &QuasiCommittee, signers: &[u32]) -> Result<(), QuasiError> {
+    committee.params.validate()?;
+    if committee.keys.len() != committee.params.n() {
+        return Err(QuasiError::KeyCount { got: committee.keys.len(), need: committee.params.n() });
+    }
     let need = committee.params.quorum();
     if signers.len() != need {
         return Err(QuasiError::QuorumSize { got: signers.len(), need });
@@ -977,6 +994,13 @@ mod tests {
         assert_eq!(verify_quasi_quorum(&c, &m, &unreg), Err(QuasiError::UnregisteredParty(4)));
         let unordered = QuasiAttestation { shares: vec![share(2), share(0), share(3)] };
         assert_eq!(verify_quasi_quorum(&c, &m, &unordered), Err(QuasiError::NonCanonicalOrder));
+        // A committee whose public fields were edited out of shape is refused, not indexed.
+        let mut broken = c.clone();
+        broken.params.positions[0][0] = 200;
+        assert!(matches!(verify_quasi_quorum(&broken, &m, &att), Err(QuasiError::Params(_))));
+        let mut broken = c.clone();
+        broken.params.positions[1].pop();
+        assert!(matches!(verify_quasi_quorum(&broken, &m, &att), Err(QuasiError::Params(_))));
 
         // A tampered chain value, and a truncated share.
         let mut bad = att.clone();
