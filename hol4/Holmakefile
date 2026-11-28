@@ -1,0 +1,18 @@
+# Build with a HOL4 configured with the OpenTheory proof-logging kernel
+# (bin/build --otknl).  `panZkArticle.art` is the raw article written by the
+# logging kernel while it replays every primitive inference of the theory.
+#
+# The source of truth is panZkArticleExportScript.sml; Holmake wants the
+# script of theory `panZkArticle` to be called panZkArticleScript.sml, so it
+# is copied to that name first.
+all: panZkArticleTheory.uo panZkArticle.art
+.PHONY: all
+
+# The theory is [bare] and depends only on bool, so the kernel-only heap is
+# enough (and is the only one a core-only build has).
+HOLHEAP = $(HOLDIR)/bin/hol.state0
+
+panZkArticleScript.sml: panZkArticleExportScript.sml
+	cp $< $@
+
+EXTRA_CLEANS = panZkArticleScript.sml panZkArticle.art panZkArticle.thms.txt

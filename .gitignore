@@ -1,6 +1,11 @@
-/target/
-/lean/.lake/
-*.olean
-*.ilean
-*.c
+/target
+/lean/.lake
+**/.hol/
+**/.HOLMK/
+*Theory.sig
+*Theory.sml
+*Theory.dat
+*.ui
+*.uo
 .DS_Store
+/.cargo/
