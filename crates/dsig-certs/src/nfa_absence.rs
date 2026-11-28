@@ -14,6 +14,7 @@
 
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
+use crate::pinned;
 use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk};
 
 /// A state set over `n` states.
@@ -236,17 +237,6 @@ pub fn akia_class(b: u8) -> usize {
 
 pub const LIMB_BITS: usize = 30;
 
-/// Lean-emitted `nfa_absence_kth20.dsig.cbor` (`compileNfaAbsenceDescriptor (kthFromEndNfa 20) 6`).
-pub const KTH20_CBOR: &[u8] = include_bytes!("../descriptors/nfa_absence_kth20.dsig.cbor");
-pub const KTH20_PIN: &str = "9193f6b1efa83f6c3a34b442ada3cb0b21193e04889c9b6d7cb1af7760dda0e3";
-/// Lean-emitted `nfa_absence_akia.dsig.cbor` (`compileNfaAbsenceDescriptor akiaNfa 7`).
-pub const AKIA_CBOR: &[u8] = include_bytes!("../descriptors/nfa_absence_akia.dsig.cbor");
-pub const AKIA_PIN: &str = "5589a77da1c95ef080dcd7a5b768501c99da38d47d2015fed0afc85854ad0330";
-
-pub(crate) fn pin(hex: &str) -> [u8; 32] {
-    core::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex pin"))
-}
-
 pub const PROTOCOL: &[u8] = b"dsig-certs/nfa-absence";
 
 /// A pinned NFA-absence descriptor together with the automaton it was compiled from.
@@ -267,15 +257,14 @@ pub struct Trace {
 
 impl NfaAbsenceCircuit {
     pub fn kth20() -> Self {
-        Self::load(KTH20_CBOR, KTH20_PIN, kth_from_end_nfa(20))
+        Self::load(pinned::Pinned::NfaAbsenceKth20.load(), kth_from_end_nfa(20))
     }
 
     pub fn akia() -> Self {
-        Self::load(AKIA_CBOR, AKIA_PIN, akia_nfa())
+        Self::load(pinned::Pinned::NfaAbsenceAkia.load(), akia_nfa())
     }
 
-    fn load(cbor: &[u8], pin_hex: &str, nfa: Nfa) -> Self {
-        let desc = PiopDescriptor::from_canonical_dcbor(cbor, &pin(pin_hex)).expect("pinned descriptor");
+    fn load(desc: PiopDescriptor, nfa: Nfa) -> Self {
         let (_, step) = desc.table("step").expect("step table");
         let rows = step.rows();
         let sel = (0..=nfa.sigma).all(|x| step.column(&format!("s{x}")).is_some());

@@ -34,7 +34,7 @@ fn tooth_missing_nfa_edge_rejected() {
 fn random_nfa(rng: &mut SplitMix64) -> Nfa {
     let n = 1 + (rng.next_u64() % 6) as usize;
     let sigma = 1 + (rng.next_u64() % 3) as usize;
-    let bits: Vec<bool> = (0..n * sigma * n + 2 * n).map(|_| rng.next_u64() % 4 == 0).collect();
+    let bits: Vec<bool> = (0..n * sigma * n + 2 * n).map(|_| rng.next_u64().is_multiple_of(4)).collect();
     Nfa::new(n, sigma, |q| bits[q], |q| bits[n + q], |q, x, r| bits[2 * n + (q * sigma + x) * n + r])
 }
 
@@ -62,20 +62,17 @@ fn synthesizer_is_complete_and_checker_sound_on_random_nfas() {
             Some((start, rows)) => {
                 assert!(!truth);
                 assert!(check_nfa_upper_subset(&a, &w, &start, &rows));
-                // Any upper-closed enlargement that still avoids acceptance stays valid.
-                let mut big = rows.clone();
-                if let Some(last) = big.first_mut() {
+                // Enlarging the first row to all states keeps the certificate valid exactly when
+                // the enlarged chain is still closed and still avoids acceptance.
+                if !rows.is_empty() {
+                    let mut big = rows.clone();
                     for q in 0..a.num_states() {
-                        last.insert(q);
+                        big[0].insert(q);
                     }
-                }
-                let still_absent = big.len() > 1 || big.iter().all(|r| r.iter().all(|q| !a.accept().contains(q)));
-                if big.len() > 1 && !rows.is_empty() {
-                    let ok = check_nfa_upper_subset(&a, &w, &start, &big);
                     let closed = (1..big.len()).all(|i| a.step_set(&big[i - 1], w[i]).is_subset(&big[i]));
-                    assert_eq!(ok, closed && big.last().expect("row").iter().all(|q| !a.accept().contains(q)));
+                    let absent = big.last().expect("row").iter().all(|q| !a.accept().contains(q));
+                    assert_eq!(check_nfa_upper_subset(&a, &w, &start, &big), closed && absent);
                 }
-                let _ = still_absent;
             }
             None => assert!(truth),
         }
@@ -115,13 +112,20 @@ fn kth20_zk_proof_accepts_absent_word_and_rejects_forgeries() {
     // Forge: run the honest trace of `present` but erase the accepting state from the final set.
     let pad = c.nfa().alphabet();
     let mut forged = forged_trace(&c, &present, pad);
-    let last = c.capacity() - 1;
-    forged.nxt[last].remove(21);
+    forged.nxt[present.len() - 1].remove(21);
     for i in present.len()..c.capacity() {
         forged.cur[i].remove(21);
         forged.nxt[i].remove(21);
     }
     assert!(matches!(c.verify(&c.prove(&forged, &mut zk)), Err(ZkVerifyError::Zerocheck { .. })));
+
+    // Forge the same final set without touching the closure rows: the chain no longer links.
+    let mut unlinked = forged_trace(&c, &present, pad);
+    for i in present.len()..c.capacity() {
+        unlinked.cur[i].remove(21);
+        unlinked.nxt[i].remove(21);
+    }
+    assert!(matches!(c.verify(&c.prove(&unlinked, &mut zk)), Err(ZkVerifyError::ChannelBalance)));
 }
 
 /// The honest reachable sets of any word, padded, without the absence check.
@@ -179,21 +183,20 @@ fn tooth_akia_secret_scanner_proves_clean_document_and_rejects_leak() {
 }
 
 #[test]
-fn tooth_non_onehot_letter_rejected() {
-    // A row claiming no letter at all (all selectors zero) would let the prover skip a step.
+fn tooth_letterless_row_rejected() {
+    // A row with every selector zero would let the prover skip the 'A' that completes "AKIA".
     let c = NfaAbsenceCircuit::akia();
     let mut zk = XofRng::from_seed([3; 32]);
     let w = classes(b"AKIA1234");
+    assert!(c.nfa().accepts(&w));
     let mut f = forged_trace(&c, &w, c.nfa().alphabet());
-    // Turn row 3 (the final 'A') into the padding letter and keep the sets stuck before it.
-    f.sym[3] = c.nfa().alphabet();
-    for i in 3..c.capacity() {
-        f.cur[i] = f.cur[3].clone();
-        f.nxt[i] = f.cur[3].clone();
+    f.sym[3] = c.nfa().alphabet() + 1;
+    f.nxt[3] = f.cur[3].clone();
+    let a = c.nfa();
+    for i in 4..c.capacity() {
+        f.cur[i] = f.nxt[i - 1].clone();
+        f.nxt[i] = if f.sym[i] == a.alphabet() { f.cur[i].clone() } else { a.step_set(&f.cur[i], f.sym[i]) };
     }
-    // That is a valid proof about a *different* word ("AKI" + padding + "1234" is not this
-    // trace either) only if the letters agree with the selectors; here they do, so it verifies:
-    // padding is a real letter of the padded automaton.
-    let honest_shape = c.verify(&c.prove(&f, &mut zk));
-    assert!(honest_shape.is_ok() || matches!(honest_shape, Err(ZkVerifyError::Zerocheck { .. })));
+    assert!(f.nxt[c.capacity() - 1].iter().all(|q| !a.accept().contains(q)));
+    assert!(matches!(c.verify(&c.prove(&f, &mut zk)), Err(ZkVerifyError::Zerocheck { .. })));
 }

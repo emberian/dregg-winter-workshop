@@ -110,13 +110,13 @@ fn tooth_atl_rank_not_descending_on_one_reply_rejected() {
     assert!(check_atl_reach_cert(&g, 0, &c));
     assert_eq!(c.rank, vec![2, 1, 1, 0]);
     c.rank[2] = 2;
-    c.bits[2][0] = compile_before_witness(BeforeConstraint {
+    c.bits[2][0] = compile_before_witness(StrictBelow {
         lhs: 0,
         rhs: 2,
         bit_width: 32,
     });
     assert!(check_reply(&g, &c, 2, 0));
-    c.bits[0][1] = compile_before_witness(BeforeConstraint {
+    c.bits[0][1] = compile_before_witness(StrictBelow {
         lhs: 2,
         rhs: 2,
         bit_width: 32,
@@ -128,7 +128,7 @@ fn tooth_atl_rank_not_descending_on_one_reply_rejected() {
     c.rank[0] = 3;
     for i in 0..2 {
         let u = g.step(0, 0, i);
-        c.bits[0][i as usize] = compile_before_witness(BeforeConstraint {
+        c.bits[0][i as usize] = compile_before_witness(StrictBelow {
             lhs: c.rank[u] as u64,
             rhs: 3,
             bit_width: 32,
@@ -148,13 +148,13 @@ fn tooth_atl_reply_out_of_range_rejected() {
 
 #[test]
 fn tooth_before_bits_forged_slack_rejected() {
-    let c = BeforeConstraint {
+    let c = StrictBelow {
         lhs: 3,
         rhs: 3,
         bit_width: 32,
     };
     assert!(!check_before_bound(c, &compile_before_witness(c)));
-    let ok = BeforeConstraint {
+    let ok = StrictBelow {
         lhs: 2,
         rhs: 3,
         bit_width: 32,
@@ -174,7 +174,7 @@ fn tooth_before_wraparound_rejected() {
     assert!(forged.iter().all(|&b| bool_bit_residual(b) == Fp61::ZERO));
     assert_eq!(before_slack_residual(a, 0, &forged), Fp61::ZERO);
     assert!(!check_before_bound(
-        BeforeConstraint {
+        StrictBelow {
             lhs: a,
             rhs: 0,
             bit_width: 60
