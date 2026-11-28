@@ -42,7 +42,7 @@ pub fn proof_to_flat_bytes(pf: &WinningTileProof) -> Vec<u8> {
     assert_eq!(pf.q_sub.len(), 256);
     assert_eq!(pf.a_strip.len(), pf.b_strip.len());
     let rounds = pf.sumcheck.round_evals.len();
-    let total = 20 + 256 + 768 + 2 * pf.a_strip.len() + 32 * (pf.a_path.len() + pf.b_path.len()) + 40 * (3 + 3 * rounds);
+    let total = 20 + 256 + 1792 + 2 * pf.a_strip.len() + 32 * (pf.a_path.len() + pf.b_path.len()) + 40 * (3 + 3 * rounds);
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(b"DPW1");
     for v in [pf.t, pf.i, pf.l, pf.j] {
@@ -53,8 +53,8 @@ pub fn proof_to_flat_bytes(pf: &WinningTileProof) -> Vec<u8> {
     out.extend_from_slice(&pf.m_sub);
     for &q in &pf.q_sub {
         let le = q.to_le_bytes();
-        assert_eq!(le[3], 0);
-        out.extend_from_slice(&le[..3]);
+        assert_eq!(le[7], 0);
+        out.extend_from_slice(&le[..7]);
     }
     out.extend_from_slice(&pf.a_strip);
     out.extend_from_slice(&pf.b_strip);
@@ -74,7 +74,7 @@ pub fn proof_to_flat_bytes(pf: &WinningTileProof) -> Vec<u8> {
 }
 
 pub fn proof_from_flat_bytes(src: &[u8]) -> Result<WinningTileProof, FlatWireError> {
-    if src.len() < 20 + 256 + 768 {
+    if src.len() < 20 + 256 + 1792 {
         return Err(FlatWireError::Truncated);
     }
     if &src[0..4] != b"DPW1" {
@@ -90,8 +90,13 @@ pub fn proof_from_flat_bytes(src: &[u8]) -> Result<WinningTileProof, FlatWireErr
     let mut off = 20usize;
     let m_sub: [u8; 256] = src[off..off + 256].try_into().unwrap();
     off += 256;
-    let q_sub: Vec<u32> = src[off..off + 768].as_chunks::<3>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], 0])).collect();
-    off += 768;
+    let q_sub: Vec<u64> = src[off..off + 1792]
+        .as_chunks::<7>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], 0]))
+        .collect();
+    off += 1792;
     let need = off + 2 * strip_len + 32 * (a_dep + b_dep) + 40 * (3 + 3 * rounds);
     if src.len() < need {
         return Err(FlatWireError::Truncated);

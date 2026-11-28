@@ -218,8 +218,10 @@ pub fn ts256_domain_bytes<const N: usize>(seed: &[u8], label: &[u8], counter: u6
     out
 }
 
-/// Domain-separated `TurboSHAKE256` `u64` word expander (`N` independent 64-bit words).
+/// Domain-separated zero-alloc `TurboSHAKE256` `u64` word expander (`N <= 32` independent 64-bit words).
+#[inline]
 pub fn ts256_domain_words<const N: usize>(seed: &[u8], label: &[u8], counter: u64) -> [u64; N] {
+    assert!(N <= 32);
     let mut inp = [0u8; 136];
     assert!(seed.len() + label.len() + 16 <= inp.len(), "seed + label exceeds inline frame");
     let mut p = 0usize;
@@ -233,31 +235,50 @@ pub fn ts256_domain_words<const N: usize>(seed: &[u8], label: &[u8], counter: u6
     p += label.len();
     inp[p..p + 8].copy_from_slice(&counter.to_le_bytes());
     p += 8;
-    let mut raw = vec![0u8; 8 * N];
-    turboshake256(&inp[..p], 0x1F, &mut raw);
+    let mut raw = [0u8; 256];
+    turboshake256(&inp[..p], 0x1F, &mut raw[..8 * N]);
     std::array::from_fn(|i| u64::from_le_bytes(raw[8 * i..8 * i + 8].try_into().unwrap()))
 }
 
-/// Domain-separated `TurboSHAKE256` uniform `Fp61` sampler (`128` bits squeezed per element -> `< 2^-67` bias).
+/// Domain-separated zero-alloc `TurboSHAKE256` rejection-sampled exact uniform `Fp61` expander (`0` bias, `0` heap alloc).
+#[inline]
 pub fn ts256_fp61_vec<const N: usize>(seed: &[u8], label: &[u8], counter: u64) -> [u64; N] {
-    const P61_U128: u128 = ((1u64 << 61) - (1u64 << 54) + 1) as u128;
-    let mut inp = [0u8; 136];
-    assert!(seed.len() + label.len() + 16 <= inp.len(), "seed + label exceeds inline frame");
+    const P61: u64 = (1u64 << 61) - (1u64 << 54) + 1;
+    const MASK61: u64 = (1u64 << 61) - 1;
+    let mut pad = [0u8; 136];
+    assert!(seed.len() + label.len() + 16 < 136, "seed + label exceeds single-block TurboSHAKE256 rate");
     let mut p = 0usize;
-    inp[p..p + 4].copy_from_slice(&(seed.len() as u32).to_le_bytes());
+    pad[p..p + 4].copy_from_slice(&(seed.len() as u32).to_le_bytes());
     p += 4;
-    inp[p..p + seed.len()].copy_from_slice(seed);
+    pad[p..p + seed.len()].copy_from_slice(seed);
     p += seed.len();
-    inp[p..p + 4].copy_from_slice(&(label.len() as u32).to_le_bytes());
+    pad[p..p + 4].copy_from_slice(&(label.len() as u32).to_le_bytes());
     p += 4;
-    inp[p..p + label.len()].copy_from_slice(label);
+    pad[p..p + label.len()].copy_from_slice(label);
     p += label.len();
-    inp[p..p + 8].copy_from_slice(&counter.to_le_bytes());
+    pad[p..p + 8].copy_from_slice(&counter.to_le_bytes());
     p += 8;
-    let mut raw = vec![0u8; 16 * N];
-    turboshake256(&inp[..p], 0x1F, &mut raw);
-    std::array::from_fn(|i| {
-        let w = u128::from_le_bytes(raw[16 * i..16 * i + 16].try_into().unwrap());
-        (w % P61_U128) as u64
-    })
+    pad[p] ^= 0x1F;
+    pad[135] ^= 0x80;
+
+    let mut st = [0u64; 25];
+    for (i, lane) in st.iter_mut().enumerate().take(17) {
+        *lane = u64::from_le_bytes(pad[8 * i..8 * i + 8].try_into().unwrap());
+    }
+    let mut out = [0u64; N];
+    let mut idx = 0usize;
+    let mut lane = 17usize;
+    while idx < N {
+        if lane == 17 {
+            keccak_p1600_12(&mut st);
+            lane = 0;
+        }
+        let cand = st[lane] & MASK61;
+        lane += 1;
+        if cand < P61 {
+            out[idx] = cand;
+            idx += 1;
+        }
+    }
+    out
 }

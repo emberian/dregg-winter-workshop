@@ -220,11 +220,11 @@ fn ext5_from_bytes(b: &[u8]) -> Result<B61Ext5, CborError> {
 
 impl WinningTileProof {
     pub fn to_deterministic_cbor(&self) -> Vec<u8> {
-        let mut q_bytes = Vec::with_capacity(self.q_sub.len() * 3);
+        let mut q_bytes = Vec::with_capacity(self.q_sub.len() * 7);
         for &q in &self.q_sub {
-            assert!(q < (1 << 24));
+            assert!(q < (1u64 << 56));
             let le = q.to_le_bytes();
-            q_bytes.extend_from_slice(&le[..3]);
+            q_bytes.extend_from_slice(&le[..7]);
         }
         let mut sc_bytes = Vec::with_capacity(40 * (3 + 3 * self.sumcheck.round_evals.len()));
         sc_bytes.extend_from_slice(&ext5_to_bytes(self.sumcheck.claimed_sum));
@@ -278,10 +278,13 @@ impl WinningTileProof {
         let CborVal::Bytes(mb) = get("m")? else { return Err(CborError::SchemaMismatch("m")); };
         let m_sub: [u8; 256] = mb.as_slice().try_into().map_err(|_| CborError::SchemaMismatch("m len"))?;
         let CborVal::Bytes(qb) = get("q")? else { return Err(CborError::SchemaMismatch("q")); };
-        if qb.len() != 256 * 3 {
+        if qb.len() != 256 * 7 {
             return Err(CborError::SchemaMismatch("q len"));
         }
-        let q_sub: Vec<u32> = qb.chunks_exact(3).map(|c| u32::from_le_bytes([c[0], c[1], c[2], 0])).collect();
+        let q_sub: Vec<u64> = qb
+            .chunks_exact(7)
+            .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], 0]))
+            .collect();
         let CborVal::Bytes(a_strip) = get("a")? else { return Err(CborError::SchemaMismatch("a")); };
         let CborVal::Bytes(b_strip) = get("b")? else { return Err(CborError::SchemaMismatch("b")); };
         let parse_path = |v: &CborVal| -> Result<Vec<Digest>, CborError> {

@@ -280,3 +280,68 @@ fn custodian_3pc_threshold_rlwe_encrypt_and_distributed_decrypt_to_shares() {
         }
     }
 }
+
+#[test]
+fn compact_mlwe_precomputed_hints_and_associative_tile_sumcheck_e2e() {
+    use dark_pouw::compact_mlwe::{CompactMlweActCt, CompactMlweKeyShare, CompactWeightHint};
+    use hfhss_benches::eval_mle_ext5;
+
+    // 1. Verify `eq_basis_ext5` matches `eval_mle_ext5` identically across random tables!
+    let mut rng = SplitMix64::new(0x1337);
+    let chals: Vec<B61Ext5> = (0..7).map(|_| B61Ext5(std::array::from_fn(|_| rng.next_p61()))).collect();
+    let table: Vec<B61Ext5> = (0..128).map(|_| B61Ext5(std::array::from_fn(|_| rng.next_p61()))).collect();
+    let w = eq_basis_ext5(&chals);
+    let via_eq = table.iter().zip(&w).fold(B61Ext5::ZERO, |acc, (&t, &wk)| acc.add(t.mul(wk)));
+    assert_eq!(via_eq, eval_mle_ext5(&table, &chals));
+
+    // 2. Verify CompactMlwe `T`-row download (`40` rows vs `2432` -> >50x smaller!) & bit-exact 3PC distributed decrypt!
+    let (t_tok, k, n, r) = (40usize, 128usize, 128usize, 64usize);
+    let ctx = SubringPt6Ctx::new();
+    let sk_sh = CompactMlweKeyShare::keygen_3custodian(k, b"cmlwe-test");
+    let w_int8: Vec<i8> = (0..k * n).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
+    let hints = CompactWeightHint::precompute_3custodian(&sk_sh, &w_int8, k, n);
+
+    let m_clear: Vec<i64> = (0..t_tok * k).map(|_| ((rng.next_u64() % 1023) as i64) - 511).collect();
+    let m_shares: Vec<[i64; 3]> = m_clear
+        .iter()
+        .map(|&v| {
+            let (s0, s1) = ((rng.next_u64() as i64) >> 24, (rng.next_u64() as i64) >> 24);
+            [s0, s1, v - s0 - s1]
+        })
+        .collect();
+
+    let ct = CompactMlweActCt::encrypt_3custodian_shares(
+        &sk_sh, &m_shares, t_tok, k, [0x17u8; 32], &[[0x27u8; 32], [0x28u8; 32], [0x29u8; 32]],
+    );
+    assert!(ct.wan_download_6p_bytes(n) * 58 < 6 * 2432 * n, "download must shrink >58x at T=40!");
+
+    let primes6 = ctx.primes_vec();
+    let (b_planes6, _, m_pad) = ct.expand_planes_for_miner(r, &primes6);
+    let w_planes6: Vec<Vec<u8>> = primes6.iter().map(|f| w_int8.iter().map(|&w| f.from_i64(w as i64) as u8).collect()).collect();
+    let job = Job::commit(Dims { m: m_pad, k, n, r }, primes6.clone(), b_planes6, w_planes6);
+    let hdr = Header { sigma: [0x88u8; 32], eta: 1, root: job.root() };
+
+    let mut outs6_active = Vec::with_capacity(6);
+    for t in 0..6 {
+        let (c_full, st, _) = solve_plane_honest(&job, &hdr, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, true);
+        if t == 0 {
+            let (bi, bl, bj, su, sv) = st.best_at;
+            let pf = prove_winning_tile(&job, &hdr, 0, bi as usize, bl as usize, bj as usize, su as usize, sv as usize);
+            assert!(verify_winning_tile(&hdr, &job.dims, &primes6, &pf, DigestMode::TurboShake256, st.best + 1));
+        }
+        // Miner transmits ONLY the `t_tok` active rows; trailing `m_pad - t_tok` rows are identically zero!
+        assert!(c_full[t_tok * n..].iter().all(|&x| x == 0));
+        outs6_active.push(c_full[..t_tok * n].to_vec());
+    }
+
+    let dec_shares = ct.distributed_decrypt_active_rows_3pc(&ctx, &hints, &outs6_active, n, &[0x99u8; 32]);
+    for i in 0..t_tok {
+        for j in 0..n {
+            let sh = dec_shares[i * n + j];
+            let sum_p61 = add_p61(add_p61(sh[0], sh[1]), sh[2]);
+            let got = if sum_p61 > P61 / 2 { (sum_p61 as i64) - (P61 as i64) } else { sum_p61 as i64 };
+            let want: i64 = (0..k).map(|l| m_clear[i * k + l] * (w_int8[l * n + j] as i64)).sum();
+            assert_eq!(got, want, "CompactMlwe 3PC decrypt mismatch at ({i},{j})");
+        }
+    }
+}
