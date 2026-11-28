@@ -145,6 +145,29 @@ impl Nfa {
     }
 }
 
+impl Nfa {
+    /// The `dsig-emit nfa` spec of this automaton (`Dsig.Emit.Certs.parseNfaSpec`).
+    pub fn to_spec(&self, log_rows: usize) -> String {
+        let mut s = String::from("nfa v1\n");
+        s.push_str(&std::format!("states {}\nalphabet {}\nlog_rows {log_rows}\n", self.n, self.sigma));
+        let list = |set: &StateSet| set.iter().map(|q| q.to_string()).collect::<Vec<_>>().join(" ");
+        if self.init.iter().next().is_some() {
+            s.push_str(&std::format!("init {}\n", list(&self.init)));
+        }
+        if self.accept.iter().next().is_some() {
+            s.push_str(&std::format!("accept {}\n", list(&self.accept)));
+        }
+        for q in 0..self.n {
+            for x in 0..self.sigma {
+                for &r in &self.succ[q][x] {
+                    s.push_str(&std::format!("edge {q} {x} {r}\n"));
+                }
+            }
+        }
+        s
+    }
+}
+
 /// Mirrors `Dsig.Automata.checkNfaPath` (sound by `checkNfaPath_sound`): `path` is a run of
 /// `|w| + 1` states from an initial to an accepting state.
 pub fn check_nfa_path(a: &Nfa, w: &[usize], path: &[usize]) -> bool {
@@ -262,6 +285,12 @@ impl NfaAbsenceCircuit {
 
     pub fn akia() -> Self {
         Self::load(pinned::Pinned::NfaAbsenceAkia.load(), akia_nfa())
+    }
+
+    /// A descriptor emitted by `dsig-emit nfa SPEC OUT` from `nfa.to_spec(..)`, loaded under the
+    /// pin `dsig-emit` printed. Fails if the bytes do not match the pin.
+    pub fn from_user(cbor: &[u8], pin: &[u8; 32], nfa: Nfa) -> Result<Self, dsig_piop::DescriptorError> {
+        Ok(Self::load(pinned::load_user(cbor, pin)?, nfa))
     }
 
     fn load(desc: PiopDescriptor, nfa: Nfa) -> Self {

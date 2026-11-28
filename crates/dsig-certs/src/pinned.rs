@@ -41,6 +41,11 @@ impl Pinned {
     }
 }
 
+/// A descriptor whose pin the caller supplies (Law `L0`), e.g. one printed by `dsig-emit nfa`.
+pub fn load_user(bytes: &[u8], pin: &[u8; 32]) -> Result<PiopDescriptor, dsig_piop::DescriptorError> {
+    PiopDescriptor::from_canonical_dcbor(bytes, pin)
+}
+
 fn pin(hex: &str) -> [u8; 32] {
     core::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex pin"))
 }
