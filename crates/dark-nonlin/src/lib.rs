@@ -2,12 +2,16 @@
 //! 3-Custodian Verifiable `DPF`-Shifted Taylor Splines (`SiLU`, `RMSNorm`) with `B61Ext5` SPDZ MACs,
 //! and `DarkCoord` Exact Integer Pro-Rata Fills (`0` `1.6B`-entry Beaver tables!).
 
+pub mod convert;
 pub mod dcf;
 pub mod dpf;
 pub mod field61;
+pub mod prg;
 pub mod pro_rata;
 pub mod rmsnorm;
+pub mod spdz;
 pub mod spline3pc;
+pub mod spline64;
 pub mod tables;
 pub mod turboshake;
 

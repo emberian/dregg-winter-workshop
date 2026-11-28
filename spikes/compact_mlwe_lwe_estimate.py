@@ -32,9 +32,11 @@ import argparse
 import math
 
 Q_PT6 = 251 * 241 * 239 * 233 * 229 * 227
+Q5 = 251 * 241 * 239 * 233 * 229  # `bonsai_ternary_pouw::Q5` (5 planes, `D_LWE5 = 2048`)
 SIGMA_S = math.sqrt(3 * (1 / 6 + 1 / 6))  # 1.0
 SIGMA_E = math.sqrt(3 * (1 / 4))           # 0.8660
 SAMPLE_CAP_DEFAULT = 1 << 16               # must equal `compact_mlwe::SAMPLE_CAP`
+D_LWE_DEPLOYED = 2304                      # must equal `compact_mlwe::D_LWE`
 
 
 def delta_of_beta(beta):
@@ -100,10 +102,12 @@ def dual(n, q, cap):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cap", type=int, default=SAMPLE_CAP_DEFAULT, help="sample cap m (rows per key S)")
-    ap.add_argument("--n", type=int, nargs="*", default=[768, 2048], help="LWE dimensions d_LWE")
+    ap.add_argument("--n", type=int, nargs="*", default=[768, 2048, D_LWE_DEPLOYED, 4096],
+                    help="LWE dimensions d_LWE")
+    ap.add_argument("--q5", action="store_true", help="use the 5-plane modulus Q5 instead of Q_PT6")
     args = ap.parse_args()
-    q = Q_PT6
-    print(f"q = Q_PT6 = {q} (log2 q = {math.log2(q):.3f})")
+    q, qname = (Q5, "Q5") if args.q5 else (Q_PT6, "Q_PT6")
+    print(f"q = {qname} = {q} (log2 q = {math.log2(q):.3f})")
     print(f"sigma_s = {SIGMA_S:.4f} (sum of 3 shares, P(+-1) = 1/6 each)")
     print(f"sigma_e = {SIGMA_E:.4f} (sum of 3 parties, P(nonzero) = 1/4)")
     print(f"sample cap m = {args.cap} rows per key S")
@@ -119,6 +123,8 @@ def main():
         qu = min(p["quantum"], d["quantum"])
         verdict = "PASS" if cl >= 128 else "FAIL"
         print(f"  min         : classical = {cl:6.1f} b  quantum = {qu:6.1f} b  -> {verdict} (128-bit classical core-SVP)")
+        if n == D_LWE_DEPLOYED and not args.q5:
+            assert cl >= 128, f"deployed D_LWE = {n} is below 128-bit classical core-SVP ({cl:.1f} b)"
 
 
 if __name__ == "__main__":

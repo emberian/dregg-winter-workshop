@@ -6,9 +6,15 @@
 //!   - 18 all-prime 8-bit `Ozaki-II` finite-field planes `p_t in [251..=157]` (`field`, `crt`),
 //!   - Honest fused L1/register tile-digest mining (`ProductTile` & `RunningSum`) + `4 n^2 r`
 //!     skinny denoising alongside our **Stacked-`H_{i,l}` Cache-Reuse Cheater** (`pouw`, `cheater`),
-//!   - `< 20 KiB`, `< 1 ms` winning sub-tile proofs (`B61Ext5` sumcheck + `TurboSHAKE256` Merkle)
-//!     in strict Deterministic CBOR (`RFC 8949 §4.2`) + key-free `B61Ext5` Freivalds (`proof_freivalds`, `cbor`).
+//!   - Winning sub-tile strip openings (`O(r)` bytes, `O(r^2)` verify, `TurboSHAKE256` Merkle) in strict
+//!     Deterministic CBOR (`RFC 8949 §4.2`), and key-free integer GEMM settlement (range check + Freivalds
+//!     modulo `p61` and `M61`) (`proof_freivalds`, `cbor`),
+//!   - Compact Matrix-LWE activations with offline key-weight hints and an enforced per-key sample cap (`compact_mlwe`).
+//!   - Five-plane `Q5` Matrix-LWE (`d_LWE = 2048`) for ternary-basis (`Ternary Bonsai` g128) weights: local signed
+//!     `H_1024` on shares, stacked projections, quotient-lift dual-prime settlement (`bonsai_ternary_pouw`).
 
+pub mod barrett;
+pub mod bonsai_ternary_pouw;
 pub mod cbor;
 pub mod cheater;
 pub mod compact_mlwe;
@@ -16,6 +22,7 @@ pub mod crt;
 pub mod field;
 pub mod gemm;
 pub mod keccak_x4;
+pub mod limb_gemm;
 pub mod par;
 pub mod pouw;
 pub mod proof_freivalds;

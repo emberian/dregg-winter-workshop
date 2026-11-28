@@ -3,25 +3,43 @@
 //!   - Encrypts short activation batches `X in Z^{T x K}` (`T` tokens) as `B = A * S + Delta * X + E mod Q_PT6`
 //!     (`A in Z_{Q_PT6}^{T x d_LWE}` from public `(seed_a, batch)`, `S = S_0 + S_1 + S_2`, `d_LWE = D_LWE`).
 //!   - Every column of `S` is an LWE secret of dimension `D_LWE` that sees one sample per encrypted row, all
-//!     sharing `A`. A key refuses to encrypt more than `SAMPLE_CAP` rows in total. At `D_LWE = 4096`,
+//!     sharing `A`. A key refuses to encrypt more than `SAMPLE_CAP` rows in total. At `D_LWE = 2304`,
 //!     `log2 Q_PT6 = 47.3`, `sigma_s = 1`, `sigma_e = 0.866` and `m <= SAMPLE_CAP`, the core-SVP estimate
-//!     (`spikes/compact_mlwe_lwe_estimate.py`) is `beta = 970`: 283 bits classical, 257 bits quantum
-//!     (`D_LWE = 2048` gives 113 bits and fails 128-bit).
+//!     (`spikes/compact_mlwe_lwe_estimate.py`) is `beta = 456`: 133.2 bits classical, 120.8 bits quantum
+//!     (dual attack; `D_LWE = 2048` gives 113 bits and fails 128-bit, `D_LWE = 4096` gives 283 bits).
 //!   - Each custodian `p` precomputes `U_p = S_p * W in Z^{d_LWE x N}` (exact `i32`) once, when `W` loads.
 //!   - The miner computes `Y = B * W` and returns only the `T` active rows (`6 * T * N` bytes, independent of
 //!     `d_LWE`); custodians decrypt them in `O(T * d_LWE * N)` to 3PC shares.
 
+use crate::barrett::Barrett;
 use crate::field::Prime;
-use crate::par::par_map;
+use crate::limb_gemm::{gemm_at_w, split_limbs_transposed};
+use crate::par::{par_chunks_mut, par_map};
 use crate::subring_ct_pt::{
     assert_dec_noise_budget, dec_mask_seed, inv_delta_p61, joint_round_entry, offset_share0, SubringPt6Ctx, DELTA_PT6,
     PRIMES6_PT, Q_PT6,
 };
 use crate::xof::{ds, BatchCounter, Digest, SeedSource, Ts};
 
-pub const D_LWE: usize = 4096;
+pub const D_LWE: usize = 2304;
 /// Total rows one key `S` may ever encrypt (the sample count `m` of the security estimate).
 pub const SAMPLE_CAP: u64 = 1 << 16;
+/// `A < Q_PT6 < 2^48` enters the `i32` kernels as `A = A_hi * 2^A_LIMB + A_lo`.
+const A_LIMB: u32 = 24;
+const BQ: Barrett = Barrett::new(Q_PT6);
+const HINT_ROWS: usize = 16;
+const HINT_COLS: usize = 1024;
+
+/// `A^T` as `[A_lo | A_hi]` limbs, `D_LWE x 2T`.
+fn a_limbs_t(a_mat: &[u64], t_tok: usize) -> Vec<i32> {
+    split_limbs_transposed(a_mat, t_tok, D_LWE, A_LIMB)
+}
+
+/// Recombines the `2T x n` limb product into `A * R` (`|.| < 2^(A_LIMB + 1) * max|lo-limb sum|`) as `i128`.
+#[inline(always)]
+fn limb_combine(c: &[i64], t_tok: usize, n: usize, t: usize, j: usize) -> i128 {
+    c[t * n + j] as i128 + ((c[(t_tok + t) * n + j] as i128) << A_LIMB)
+}
 
 pub struct CompactMlweKeyShare {
     pub d_lwe: usize,
@@ -49,19 +67,20 @@ impl CompactMlweKey {
     pub fn keygen_3custodian(k: usize, seeds: &SeedSource) -> Self {
         let seed = seeds.draw(b"cmlwe/keygen");
         let shares = std::array::from_fn(|party| {
-            let rows = par_map(D_LWE, |d| {
+            let mut s_flat = vec![0i8; D_LWE * k];
+            par_chunks_mut(&mut s_flat, k, |d, row| {
                 let mut h = Ts::new(ds::KEYGEN);
                 h.absorb(&seed).absorb(b"compact_mlwe_sk").absorb_u32(party as u32).absorb_u32(d as u32);
                 let mut st = h.reader();
-                (0..k)
-                    .map(|_| match st.next_mod(6) {
-                        0 => -1i8,
-                        1 => 1i8,
-                        _ => 0i8,
-                    })
-                    .collect::<Vec<i8>>()
+                for v in row {
+                    *v = match st.next_mod(6) {
+                        0 => -1,
+                        1 => 1,
+                        _ => 0,
+                    };
+                }
             });
-            CompactMlweKeyShare { d_lwe: D_LWE, k, s_flat: rows.concat() }
+            CompactMlweKeyShare { d_lwe: D_LWE, k, s_flat }
         });
         Self { shares, k, batches: BatchCounter::default(), rows_used: std::sync::atomic::AtomicU64::new(0) }
     }
@@ -89,30 +108,23 @@ impl CompactMlweKey {
             .map_err(|used| SampleCapExceeded { requested_rows: req, rows_used: used, cap: SAMPLE_CAP })?;
         let (seed_a, seed_e, batch) = (seeds.draw(b"cmlwe/seed_a"), seeds.draw3(b"cmlwe/seed_e"), self.batches.next());
 
-        let a_mat = expand_a_matrix(&seed_a, batch, t_tok, D_LWE);
-        let rows = par_map(t_tok, |t| {
-            let a_row = &a_mat[t * D_LWE..(t + 1) * D_LWE];
-            let mut b_row = vec![0u64; k];
-            for (p, share) in self.shares.iter().enumerate() {
-                // `|sum_d a_d s_d| < D_LWE * Q_PT6 < 2^60`: exact in `i64`.
-                let mut acc = vec![0i64; k];
-                for (d, &av) in a_row.iter().enumerate() {
-                    let av = av as i64;
-                    for (dst, &sv) in acc.iter_mut().zip(&share.s_flat[d * k..(d + 1) * k]) {
-                        *dst += av * (sv as i64);
-                    }
-                }
+        let at = a_limbs_t(&expand_a_matrix(&seed_a, batch, t_tok, D_LWE), t_tok);
+        // Per-limb sums are `< D_LWE * 2^A_LIMB < 2^36` (ternary `S_p`); `|A S_p| < D_LWE * Q_PT6 < 2^60`.
+        let as_p: [Vec<i64>; 3] = std::array::from_fn(|p| gemm_at_w(&at, 2 * t_tok, D_LWE, &self.shares[p].s_flat, k));
+        let mut b_body = vec![0u64; t_tok * k];
+        par_chunks_mut(&mut b_body, k, |t, b_row| {
+            for p in 0..3 {
                 let mut ste = noise_stream(&seed_e[p], p, &seed_a, batch, t);
                 for (col, dst) in b_row.iter_mut().enumerate() {
                     let e_p = sample_noise(&mut ste);
                     let msg_p = (m_shares[t * k + col][p] as i128) * (DELTA_PT6 as i128);
-                    let part = (acc[col] as i128 + msg_p + e_p as i128).rem_euclid(Q_PT6 as i128) as u64;
-                    *dst = (*dst + part) % Q_PT6;
+                    let part = BQ.reduce_i128(limb_combine(&as_p[p], t_tok, k, t, col) + msg_p + e_p as i128);
+                    let sum = *dst + part;
+                    *dst = if sum >= Q_PT6 { sum - Q_PT6 } else { sum };
                 }
             }
-            b_row
         });
-        Ok(CompactMlweActCt { t_tok, k, seed_a, batch, b_body: rows.concat() })
+        Ok(CompactMlweActCt { t_tok, k, seed_a, batch, b_body })
     }
 }
 
@@ -128,7 +140,7 @@ pub fn sample_noise(st: &mut crate::xof::FieldStream) -> i64 {
     if st.next_mod(4) == 0 { (st.next_mod(2) as i64) * 2 - 1 } else { 0 }
 }
 
-/// Offline per-custodian weight hint `U_p = S_p * W in Z^{d_LWE x N}` (`|U_p| <= K * 127 < 2^19`, exact `i32`).
+/// Offline per-custodian weight hint `U_p = S_p * W in Z^{d_LWE x N}` (`|U_p| <= K * 128`, exact `i32`).
 pub struct CompactWeightHint {
     pub d_lwe: usize,
     pub n: usize,
@@ -139,38 +151,66 @@ impl CompactWeightHint {
     pub fn precompute_3custodian(key: &CompactMlweKey, w_int8: &[i8], k: usize, n: usize) -> [Self; 3] {
         assert_eq!(w_int8.len(), k * n);
         assert_eq!(key.k, k);
+        assert!(k <= MAX_K, "U_p limb products overflow i64 beyond K = {MAX_K}");
+        // `S_p` is ternary with `P(0) = 2/3`: each hint row is a signed sum of `~K/3` rows of `W`, taken from
+        // per-row `+1` / `-1` index lists so the column loop stays dense and the zero rows cost nothing.
         std::array::from_fn(|p| {
             let s_p = &key.shares[p].s_flat;
-            let u_rows = par_map(D_LWE, |d| {
-                let s_row = &s_p[d * k..(d + 1) * k];
-                let mut out_row = vec![0i32; n];
-                for (l, &sv) in s_row.iter().enumerate() {
-                    if sv == 0 {
-                        continue;
+            let mut u_i32 = vec![0i32; D_LWE * n];
+            par_chunks_mut(&mut u_i32, HINT_ROWS * n, |blk, out| {
+                let d0 = blk * HINT_ROWS;
+                let rows = out.len() / n;
+                let (mut pos, mut neg) = (Vec::with_capacity(k), Vec::with_capacity(k));
+                for r in 0..rows {
+                    pos.clear();
+                    neg.clear();
+                    for (l, &sv) in s_p[(d0 + r) * k..(d0 + r + 1) * k].iter().enumerate() {
+                        match sv {
+                            1 => pos.push(l),
+                            -1 => neg.push(l),
+                            _ => {}
+                        }
                     }
-                    let w_row = &w_int8[l * n..(l + 1) * n];
-                    if sv > 0 {
-                        for (dst, &wv) in out_row.iter_mut().zip(w_row) { *dst += wv as i32; }
-                    } else {
-                        for (dst, &wv) in out_row.iter_mut().zip(w_row) { *dst -= wv as i32; }
+                    let out_row = &mut out[r * n..(r + 1) * n];
+                    for c0 in (0..n).step_by(HINT_COLS) {
+                        let c1 = (c0 + HINT_COLS).min(n);
+                        let dst = &mut out_row[c0..c1];
+                        for &l in &pos {
+                            for (o, &wv) in dst.iter_mut().zip(&w_int8[l * n + c0..l * n + c1]) {
+                                *o += wv as i32;
+                            }
+                        }
+                        for &l in &neg {
+                            for (o, &wv) in dst.iter_mut().zip(&w_int8[l * n + c0..l * n + c1]) {
+                                *o -= wv as i32;
+                            }
+                        }
                     }
                 }
-                out_row
             });
-            Self { d_lwe: D_LWE, n, u_i32: u_rows.concat() }
+            Self { d_lwe: D_LWE, n, u_i32 }
         })
     }
 }
 
+/// Largest `K` for which the decrypt limb sums `D_LWE * 2^A_LIMB * K * 128` stay below `2^63`.
+pub const MAX_K: usize = (1usize << (63 - A_LIMB - 7)) / D_LWE;
+
 /// Public `A in Z_{Q_PT6}^{t_tok x d_lwe}` of batch `batch`.
 pub fn expand_a_matrix(seed_a: &Digest, batch: u64, t_tok: usize, d_lwe: usize) -> Vec<u64> {
-    par_map(t_tok, |t| {
+    let mut a = vec![0u64; t_tok * d_lwe];
+    if d_lwe == 0 {
+        return a;
+    }
+    par_chunks_mut(&mut a, d_lwe, |t, row| {
         let mut ha = Ts::new(ds::KEYGEN);
         ha.absorb(seed_a).absorb(b"compact_mlwe_a").absorb_u64(batch).absorb_u32(t as u32);
         let mut sta = ha.reader();
-        (0..d_lwe).map(|_| sta.next_below(Q_PT6)).collect::<Vec<u64>>()
-    })
-    .concat()
+        for v in row {
+            *v = sta.next_below(Q_PT6);
+        }
+    });
+    a
 }
 
 #[derive(Clone)]
@@ -224,42 +264,50 @@ impl CompactMlweActCt {
         let mask_seed = dec_mask_seed(seeds, b"cmlwe/dec-mask", &self.seed_a, self.batch);
 
         let y_q = par_map(active_len, |idx| ctx.crt6_reconstruct(&std::array::from_fn(|t| y_active_planes6[t][idx])));
-        let a_mat = expand_a_matrix(&self.seed_a, self.batch, self.t_tok, D_LWE);
+        assert!(self.k <= MAX_K && hints.iter().all(|h| h.n == n && h.d_lwe == D_LWE));
+        let at = a_limbs_t(&expand_a_matrix(&self.seed_a, self.batch, self.t_tok, D_LWE), self.t_tok);
 
-        // `-A * U_p mod Q_PT6` across all `3 * t_tok` `(party, row)` pairs (`|a * u| < 2^67`: `i128` accumulators).
-        let pt_rows = par_map(3 * self.t_tok, |pt| {
-            let (p, t) = (pt / self.t_tok, pt % self.t_tok);
-            let u_p = &hints[p].u_i32;
-            let a_row = &a_mat[t * D_LWE..(t + 1) * D_LWE];
-            let mut acc_row = vec![0i128; n];
-            for (d, &av) in a_row.iter().enumerate() {
-                let av128 = av as i128;
-                let u_row = &u_p[d * n..(d + 1) * n];
-                for (dst, &uv) in acc_row.iter_mut().zip(u_row) {
-                    *dst -= av128 * (uv as i128);
+        // `-A * U_p mod Q_PT6` for each custodian: one pass over `U_p` for all `2T` limb rows.
+        let neg_au: [Vec<u64>; 3] = std::array::from_fn(|p| {
+            let c: Vec<i64> = gemm_at_w(&at, 2 * self.t_tok, D_LWE, &hints[p].u_i32, n);
+            let mut out = vec![0u64; active_len];
+            par_chunks_mut(&mut out, n, |t, row| {
+                for (j, dst) in row.iter_mut().enumerate() {
+                    *dst = BQ.reduce_i128(-limb_combine(&c, self.t_tok, n, t, j));
                 }
-            }
-            acc_row.into_iter().map(|v| v.rem_euclid(Q_PT6 as i128) as u64).collect::<Vec<u64>>()
+            });
+            out
         });
-        let neg_au: [Vec<u64>; 3] = std::array::from_fn(|p| pt_rows[p * self.t_tok..(p + 1) * self.t_tok].concat());
 
         // One `TurboSHAKE256` reader pair per 64 entries.
-        par_map(active_len.div_ceil(64), |blk| {
+        let mut out = vec![[0u64; 3]; active_len];
+        par_chunks_mut(&mut out, 64, |blk, chunk| {
             let start = blk * 64;
-            let end = (start + 64).min(active_len);
             let mut hq = Ts::new(ds::NOISE);
             hq.absorb(&mask_seed).absorb(b"cmlwe_dist_qpt6_blk").absorb_u64(blk as u64);
             let mut stq = hq.reader();
             let mut hp = Ts::new(ds::NOISE);
             hp.absorb(&mask_seed).absorb(b"cmlwe_dist_po2_blk").absorb_u64(blk as u64);
             let mut stp = hp.reader();
-            (start..end)
-                .map(|idx| {
-                    let u_arr = [offset_share0((y_q[idx] + neg_au[0][idx]) % Q_PT6), neg_au[1][idx], neg_au[2][idx]];
-                    joint_round_entry(idx, u_arr, &mut stq, &mut stp, inv_delta)
-                })
-                .collect::<Vec<_>>()
-        })
-        .concat()
+            for (off, dst) in chunk.iter_mut().enumerate() {
+                let idx = start + off;
+                let u_arr = [offset_share0((y_q[idx] + neg_au[0][idx]) % Q_PT6), neg_au[1][idx], neg_au[2][idx]];
+                *dst = joint_round_entry(idx, u_arr, &mut stq, &mut stp, inv_delta);
+            }
+        });
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d_lwe_and_sample_cap_pinned_to_security_estimate() {
+        let py = include_str!("../../../spikes/compact_mlwe_lwe_estimate.py");
+        assert!(py.contains(&format!("D_LWE_DEPLOYED = {D_LWE} ")), "spikes estimator must assert the deployed D_LWE");
+        assert_eq!(SAMPLE_CAP, 1 << 16);
+        assert!(py.contains("SAMPLE_CAP_DEFAULT = 1 << 16 "));
     }
 }

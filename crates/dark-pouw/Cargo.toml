@@ -18,6 +18,10 @@ path = "src/bin/bench_dark_pouw.rs"
 name = "qwen35_dark_pouw_e2e"
 path = "src/bin/qwen35_dark_pouw_e2e.rs"
 
+[[bin]]
+name = "bonsai27b_dark_pouw_e2e"
+path = "src/bin/bonsai27b_dark_pouw_e2e.rs"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
