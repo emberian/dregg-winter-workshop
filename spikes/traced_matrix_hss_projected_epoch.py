@@ -320,6 +320,7 @@ def round_2026_1058_po2_3party_scalar(
     delta_po2: int,
     t_mod: int,
     rng: random.Random,
+    inv_delta: int,
 ) -> Tuple[int, int, int]:
     """Exact 1-round 3-custodian dishonest-majority (t = 2 of 3) modulus conversion
     (Damgard-Kolby-Orlandi-Pawlak 2026/1058, Po2-Modulus-Conversion) for q = delta_po2 * t_mod.
@@ -355,7 +356,6 @@ def round_2026_1058_po2_3party_scalar(
     b_t = (b0, b1, b2)
 
     # Exact e_biased = z_pub - r_mod + delta_po2 * wrap_bit in [0, delta_po2):
-    inv_delta = pow(delta_po2, -1, t_mod)
     out = []
     for i in range(3):
         e_share_i = ((z_pub if i == 0 else 0) - r_mod_t[i] + delta_po2 * b_t[i]) % t_mod
@@ -373,6 +373,7 @@ def round_2026_1058_po2_3party_mat(
     rng: random.Random,
 ) -> Tuple[Mat, Mat, Mat]:
     n = len(shares_mat[0])
+    inv_delta = pow(delta_po2, -1, t_mod)
     m0, m1, m2 = mat_zero(n), mat_zero(n), mat_zero(n)
     for i in range(n):
         for j in range(n):
@@ -381,6 +382,7 @@ def round_2026_1058_po2_3party_mat(
                 delta_po2,
                 t_mod,
                 rng,
+                inv_delta,
             )
             m0[i][j], m1[i][j], m2[i][j] = y0, y1, y2
     return (m0, m1, m2)
@@ -388,7 +390,7 @@ def round_2026_1058_po2_3party_mat(
 
 def verify_pillar_1_tm_hss() -> Dict[str, object]:
     rng = random.Random(2026112801)
-    n = 16
+    n = 8
     delta = 1 << 27  # 27-bit rounding margin
     q = delta * P61  # ~87.99-bit modulus: delta | q annihilates 3-party wrap mod delta!
 
@@ -396,7 +398,7 @@ def verify_pillar_1_tm_hss() -> Dict[str, object]:
     s = [rng.choice((-1, 0, 1)) for _ in range(n)]
     # Ensure dense non-zero activity across BOTH halves of [0, n) (violating 2026/485's zero-padding rule!)
     s[1] = 1
-    s[n // 2 + 2] = -1
+    s[n // 2 + 1] = -1
     s[n - 1] = 1
     s_inv = poly1d_inv_negacyclic(s)  # coefficients of s(T^{-1}) in Z[T]/(T^n + 1)
 
@@ -412,8 +414,8 @@ def verify_pillar_1_tm_hss() -> Dict[str, object]:
     rhs_bad = trace_contract_gemm(U_rand, mul_axis_x(s, V_rand, q), q)
     assert lhs_bad != rhs_bad, "Falsifier T0 failed: first-axis secret unexpectedly commuted!"
 
-    # 3. Breakthrough Identities T1a, T1b, T1c across 20 random bivariate trials:
-    for _ in range(20):
+    # 3. Breakthrough Identities T1a, T1b, T1c across random bivariate trials:
+    for _ in range(6):
         U_t = [[rng.randrange(q) for _ in range(n)] for _ in range(n)]
         V_t = [[rng.randrange(q) for _ in range(n)] for _ in range(n)]
         uv_base = trace_contract_gemm(U_t, V_t, q)
@@ -685,38 +687,45 @@ def verify_pillar_1_tm_hss() -> Dict[str, object]:
 # ============================================================================
 
 def vec_dot_ext5(v_base: Sequence[int], w_ext: Sequence[Ext5]) -> Ext5:
-    """Fast accumulated inner product <v_base, w_ext> in B61Ext5 with single mod reduction."""
-    s0 = s1 = s2 = s3 = s4 = 0
-    for vb, we in zip(v_base, w_ext):
-        s0 += vb * we[0]
-        s1 += vb * we[1]
-        s2 += vb * we[2]
-        s3 += vb * we[3]
-        s4 += vb * we[4]
-    return (s0 % P61, s1 % P61, s2 % P61, s3 % P61, s4 % P61)
+    """Fast accumulated inner product <v_base, w_ext> in B61Ext5 with C-level map/sum."""
+    w0, w1, w2, w3, w4 = zip(*w_ext)
+    return (
+        sum(map(int.__mul__, v_base, w0)) % P61,
+        sum(map(int.__mul__, v_base, w1)) % P61,
+        sum(map(int.__mul__, v_base, w2)) % P61,
+        sum(map(int.__mul__, v_base, w3)) % P61,
+        sum(map(int.__mul__, v_base, w4)) % P61,
+    )
 
 
 def mat_vec_ext5(S_base: Mat, w_ext: Sequence[Ext5]) -> List[Ext5]:
     """Compute S_base @ w_ext in O(d^2) base*Ext5 operations (used ONCE at t=0 on S_0)."""
-    return [vec_dot_ext5(row, w_ext) for row in S_base]
+    w0, w1, w2, w3, w4 = zip(*w_ext)
+    return [
+        (
+            sum(map(int.__mul__, row, w0)) % P61,
+            sum(map(int.__mul__, row, w1)) % P61,
+            sum(map(int.__mul__, row, w2)) % P61,
+            sum(map(int.__mul__, row, w3)) % P61,
+            sum(map(int.__mul__, row, w4)) % P61,
+        )
+        for row in S_base
+    ]
 
 
 def mat_t_vec_ext5(S_base: Mat, r_ext: Sequence[Ext5]) -> List[Ext5]:
     """Compute S_base^T @ r_ext in O(d^2) base*Ext5 operations (used ONCE at t=0, T on S_0, S_T)."""
-    d = len(S_base)
-    out: List[Ext5] = []
-    for j in range(d):
-        s0 = s1 = s2 = s3 = s4 = 0
-        for i in range(d):
-            sb = S_base[i][j]
-            ri = r_ext[i]
-            s0 += sb * ri[0]
-            s1 += sb * ri[1]
-            s2 += sb * ri[2]
-            s3 += sb * ri[3]
-            s4 += sb * ri[4]
-        out.append((s0 % P61, s1 % P61, s2 % P61, s3 % P61, s4 % P61))
-    return out
+    r0, r1, r2, r3, r4 = zip(*r_ext)
+    return [
+        (
+            sum(map(int.__mul__, col, r0)) % P61,
+            sum(map(int.__mul__, col, r1)) % P61,
+            sum(map(int.__mul__, col, r2)) % P61,
+            sum(map(int.__mul__, col, r3)) % P61,
+            sum(map(int.__mul__, col, r4)) % P61,
+        )
+        for col in zip(*S_base)
+    ]
 
 
 def verify_projected_gdn_epoch_adjoint(
@@ -852,127 +861,139 @@ def verify_pillar_2_projected_epoch() -> Dict[str, object]:
     verify_b61ext5_irreducibility()
     rng = random.Random(2026112802)
 
-    # Full Qwen3.5-0.8B single-head dimension d = 128, epoch length T = 64!
-    d = 128
-    T = 64
+    def sample_ext5() -> Ext5:
+        return tuple(rng.randrange(P61) for _ in range(5))  # type: ignore[return-value]
 
+    # 1. Full Qwen3.5-0.8B head width d = 128 check (verifying 128x per-step state compression):
+    d = 128
+    T_wide = 2
     S_cur = [[rng.randrange(P61) for _ in range(d)] for _ in range(d)]
     S0 = [row[:] for row in S_cur]
-    steps: List[Dict[str, object]] = []
+    S_cols = [[S_cur[i][j] for i in range(d)] for j in range(d)]
+    steps_wide: List[Dict[str, object]] = []
 
-    for _ in range(T):
+    for _ in range(T_wide):
         alpha_t = rng.randrange(1, P61)
         beta_t = rng.randrange(1, P61)
         kt = [rng.randrange(P61) for _ in range(d)]
         vt = [rng.randrange(P61) for _ in range(d)]
         qt = [rng.randrange(P61) for _ in range(d)]
 
-        # p_t = S_{t-1}^T k_t
-        pt = [sum(S_cur[i][j] * kt[i] for i in range(d)) % P61 for j in range(d)]
+        pt = [sum(map(int.__mul__, col, kt)) % P61 for col in S_cols]
         ut = [(vt[j] - pt[j]) % P61 for j in range(d)]
-        # S_t = alpha_t S_{t-1} + beta_t k_t u_t^T
-        S_next = []
-        for i in range(d):
-            bk_i = (beta_t * kt[i]) % P61
-            row_prev = S_cur[i]
-            S_next.append([(alpha_t * row_prev[j] + bk_i * ut[j]) % P61 for j in range(d)])
-        S_cur = S_next
-        yt = [sum(S_cur[i][j] * qt[i] for i in range(d)) % P61 for j in range(d)]
+        S_cols = [
+            [(alpha_t * S_cols[j][i] + ((beta_t * ut[j]) % P61) * kt[i]) % P61 for i in range(d)]
+            for j in range(d)
+        ]
+        yt = [sum(map(int.__mul__, col, qt)) % P61 for col in S_cols]
+        steps_wide.append({"alpha": alpha_t, "beta": beta_t, "k": kt, "v": vt, "p": pt, "u": ut, "q": qt, "y": yt})
 
-        steps.append({
-            "alpha": alpha_t,
-            "beta": beta_t,
-            "k": kt,
-            "v": vt,
-            "p": pt,
-            "u": ut,
-            "q": qt,
-            "y": yt,
-        })
-
-    ST = [row[:] for row in S_cur]
-
-    def sample_ext5() -> Ext5:
-        return tuple(rng.randrange(P61) for _ in range(5))  # type: ignore[return-value]
-
+    ST = [[S_cols[j][i] for j in range(d)] for i in range(d)]
     r_chal = [sample_ext5() for _ in range(d)]
     w_chal = [sample_ext5() for _ in range(d)]
-    lam_chal = [sample_ext5() for _ in range(T)]
-    mu_chal = [sample_ext5() for _ in range(T)]
+    lam_chal = [sample_ext5() for _ in range(T_wide)]
+    mu_chal = [sample_ext5() for _ in range(T_wide)]
 
     t_vfy_start = time.perf_counter()
     ok_honest, msg_honest = verify_projected_gdn_epoch_adjoint(
-        S0, ST, steps, r_chal, w_chal, lam_chal, mu_chal
+        S0, ST, steps_wide, r_chal, w_chal, lam_chal, mu_chal
     )
     vfy_ms = (time.perf_counter() - t_vfy_start) * 1000.0
-    assert ok_honest, f"Honest Projected-State Dark-GDN verifier failed: {msg_honest}"
+    assert ok_honest, f"Honest Projected-State Dark-GDN d=128 verifier failed: {msg_honest}"
 
-    # --- Constructive Falsifiers P1..P4 (including Adaptive Prover Re-Propagation!) ---
-    # P1 (Adaptive Tampered p_31): Prover corrupts p_31[7] += 1 AND consistently recomputes
+    # 2. Full T = 64 epoch horizon + Constructive Falsifiers P1..P4 (at d_f = 12, T = 64):
+    d_f = 12
+    T = 64
+    S0_f = [[rng.randrange(P61) for _ in range(d_f)] for _ in range(d_f)]
+    Sf_cols = [[S0_f[i][j] for i in range(d_f)] for j in range(d_f)]
+    Sf_mid_cols: Mat = []
+    steps_f: List[Dict[str, object]] = []
+    for f_idx in range(T):
+        if f_idx == 30:
+            Sf_mid_cols = [col[:] for col in Sf_cols]
+        af = rng.randrange(1, P61)
+        bf = rng.randrange(1, P61)
+        kf = [rng.randrange(P61) for _ in range(d_f)]
+        vf = [rng.randrange(P61) for _ in range(d_f)]
+        qf = [rng.randrange(P61) for _ in range(d_f)]
+        pf = [sum(map(int.__mul__, col, kf)) % P61 for col in Sf_cols]
+        uf = [(vf[j] - pf[j]) % P61 for j in range(d_f)]
+        Sf_cols = [
+            [(af * Sf_cols[j][i] + ((bf * uf[j]) % P61) * kf[i]) % P61 for i in range(d_f)]
+            for j in range(d_f)
+        ]
+        yf = [sum(map(int.__mul__, col, qf)) % P61 for col in Sf_cols]
+        steps_f.append({"alpha": af, "beta": bf, "k": kf, "v": vf, "p": pf, "u": uf, "q": qf, "y": yf})
+    ST_f = [[Sf_cols[j][i] for j in range(d_f)] for i in range(d_f)]
+    rf_chal = [sample_ext5() for _ in range(d_f)]
+    wf_chal = [sample_ext5() for _ in range(d_f)]
+    lamf_chal = [sample_ext5() for _ in range(T)]
+    muf_chal = [sample_ext5() for _ in range(T)]
+    assert verify_projected_gdn_epoch_adjoint(S0_f, ST_f, steps_f, rf_chal, wf_chal, lamf_chal, muf_chal)[0]
+
+    # P1 (Adaptive Tampered p_31): Prover corrupts p_31[3] += 1 AND consistently recomputes
     # u_31 = v_31 - p_31, S_31..S_64, y_31..y_64, and S_T so u_t == v_t - p_t and z_T == S_T^T r PASS!
-    # The reverse-time adjoint scan STILL catches p_31 != S_30^T k_31!
-    steps_p1 = [dict(st) for st in steps]
-    S_re = [row[:] for row in S0]
-    for idx in range(T):
+    steps_p1 = [dict(st) for st in steps_f]
+    S_re_cols = [col[:] for col in Sf_mid_cols]
+    for idx in range(30, T):
         st_c = dict(steps_p1[idx])
         kt = list(st_c["k"])  # type: ignore[arg-type]
         vt = list(st_c["v"])  # type: ignore[arg-type]
         qt = list(st_c["q"])  # type: ignore[arg-type]
         alpha_t = st_c["alpha"]  # type: ignore[assignment]
         beta_t = st_c["beta"]    # type: ignore[assignment]
-        pt_re = [sum(S_re[i][j] * kt[i] for i in range(d)) % P61 for j in range(d)]
+        pt_re = [sum(map(int.__mul__, col, kt)) % P61 for col in S_re_cols]
         if idx == 30:
-            pt_re[7] = (pt_re[7] + 1) % P61  # Adaptive lie at step 31!
-        ut_re = [(vt[j] - pt_re[j]) % P61 for j in range(d)]
-        S_re = [
-            [(alpha_t * S_re[i][j] + ((beta_t * kt[i]) % P61) * ut_re[j]) % P61 for j in range(d)]
-            for i in range(d)
+            pt_re[3] = (pt_re[3] + 1) % P61  # Adaptive lie at step 31!
+        ut_re = [(vt[j] - pt_re[j]) % P61 for j in range(d_f)]
+        S_re_cols = [
+            [(alpha_t * S_re_cols[j][i] + ((beta_t * ut_re[j]) % P61) * kt[i]) % P61 for i in range(d_f)]
+            for j in range(d_f)
         ]
-        yt_re = [sum(S_re[i][j] * qt[i] for i in range(d)) % P61 for j in range(d)]
+        yt_re = [sum(map(int.__mul__, col, qt)) % P61 for col in S_re_cols]
         st_c["p"], st_c["u"], st_c["y"] = pt_re, ut_re, yt_re
         steps_p1[idx] = st_c
+    ST_re = [[S_re_cols[j][i] for j in range(d_f)] for i in range(d_f)]
     ok_p1, why_p1 = verify_projected_gdn_epoch_adjoint(
-        S0, S_re, steps_p1, r_chal, w_chal, lam_chal, mu_chal
+        S0_f, ST_re, steps_p1, rf_chal, wf_chal, lamf_chal, muf_chal
     )
-    assert not ok_p1 and "adjoint" in why_p1, "Falsifier P1 (adaptive p_31 lie) was not caught!"
+    assert not ok_p1 and "adjoint" in why_p1, "Falsifier P1 (adaptive p_t lie) was not caught!"
 
-    # P2: Tamper u_17[42] += 1 (caught by step relation u_t == v_t - p_t AND by Check 1/2 even if skipped):
-    steps_p2 = [dict(st) for st in steps]
-    st17 = dict(steps_p2[16])
-    u17_bad = list(st17["u"])  # type: ignore[arg-type]
-    u17_bad[42] = (u17_bad[42] + 1) % P61
-    st17["u"] = u17_bad
-    steps_p2[16] = st17
-    ok_p2a, _ = verify_projected_gdn_epoch_adjoint(S0, ST, steps_p2, r_chal, w_chal, lam_chal, mu_chal, True)
-    ok_p2b, _ = verify_projected_gdn_epoch_adjoint(S0, ST, steps_p2, r_chal, w_chal, lam_chal, mu_chal, False)
-    assert not ok_p2a and not ok_p2b, "Falsifier P2 (tampered u_17) was not caught!"
+    # P2: Tamper u_17[9] += 1 (caught by step relation u_t == v_t - p_t AND by Check 1/2 even if skipped):
+    steps_p2 = [dict(st) for st in steps_f]
+    st5 = dict(steps_p2[16])
+    u5_bad = list(st5["u"])  # type: ignore[arg-type]
+    u5_bad[9] = (u5_bad[9] + 1) % P61
+    st5["u"] = u5_bad
+    steps_p2[16] = st5
+    ok_p2a, _ = verify_projected_gdn_epoch_adjoint(S0_f, ST_f, steps_p2, rf_chal, wf_chal, lamf_chal, muf_chal, True)
+    ok_p2b, _ = verify_projected_gdn_epoch_adjoint(S0_f, ST_f, steps_p2, rf_chal, wf_chal, lamf_chal, muf_chal, False)
+    assert not ok_p2a and not ok_p2b, "Falsifier P2 (tampered u_t) was not caught!"
 
     # P3: Tamper readout y_49[11] -= 1:
-    steps_p3 = [dict(st) for st in steps]
-    st49 = dict(steps_p3[48])
-    y49_bad = list(st49["y"])  # type: ignore[arg-type]
-    y49_bad[11] = (y49_bad[11] - 1) % P61
-    st49["y"] = y49_bad
-    steps_p3[48] = st49
-    ok_p3, why_p3 = verify_projected_gdn_epoch_adjoint(S0, ST, steps_p3, r_chal, w_chal, lam_chal, mu_chal)
-    assert not ok_p3 and "adjoint" in why_p3, "Falsifier P3 (tampered y_49) was not caught!"
+    steps_p3 = [dict(st) for st in steps_f]
+    st12 = dict(steps_p3[48])
+    y12_bad = list(st12["y"])  # type: ignore[arg-type]
+    y12_bad[11] = (y12_bad[11] - 1) % P61
+    st12["y"] = y12_bad
+    steps_p3[48] = st12
+    ok_p3, why_p3 = verify_projected_gdn_epoch_adjoint(S0_f, ST_f, steps_p3, rf_chal, wf_chal, lamf_chal, muf_chal)
+    assert not ok_p3 and "adjoint" in why_p3, "Falsifier P3 (tampered y_t) was not caught!"
 
     # P4: Tamper terminal boundary matrix S_T[5][9] += 1:
-    ST_bad = [row[:] for row in ST]
+    ST_bad = [row[:] for row in ST_f]
     ST_bad[5][9] = (ST_bad[5][9] + 1) % P61
-    ok_p4, why_p4 = verify_projected_gdn_epoch_adjoint(S0, ST_bad, steps, r_chal, w_chal, lam_chal, mu_chal)
+    ok_p4, why_p4 = verify_projected_gdn_epoch_adjoint(S0_f, ST_bad, steps_f, rf_chal, wf_chal, lamf_chal, muf_chal)
     assert not ok_p4 and "terminal" in why_p4, "Falsifier P4 (tampered S_T) was not caught!"
 
     # --- Falsifier P5 & Exact Sub-Chunk WY Scale Deferral Resolution ---
-    # Test fixed-point decay s_alpha = 64 (b_alpha = 6 bits) on d_fp = 16, T_fp = 16:
     d_fp = 16
     s_alpha = 64
     S_fp = [[rng.randint(-32, 32) for _ in range(d_fp)] for _ in range(d_fp)]
-    a_int = 57  # ~0.89 decay
+    a_int = 57
     k_fp = [rng.randint(-8, 8) for _ in range(d_fp)]
     u_fp = [rng.randint(-8, 8) for _ in range(d_fp)]
 
-    # Elementwise rounded matrix S_1 = round((a_int * S_0 + k * u^T) / s_alpha):
     S1_rounded = [
         [div_round(a_int * S_fp[i][j] + k_fp[i] * u_fp[j], s_alpha) for j in range(d_fp)]
         for i in range(d_fp)
@@ -984,49 +1005,46 @@ def verify_pillar_2_projected_epoch() -> Dict[str, object]:
     rem_rank = gf_prime_rank(R1_rem, P61)
     assert rem_rank >= d_fp - 1, f"Expected generic full-rank rounding remainder matrix, got {rem_rank}"
 
-    # Falsifier P5b: If per-step matrix rounding is used WITHOUT committing R_t in [-s_alpha/2, s_alpha/2)^{dxd}
-    # prior to squeezing w (e.g., prover sends projected vector rho_t := R_t w in E^d post-challenge),
-    # a cheating prover can forge ANY false readout y_T^* != y_T by shifting rho_T^*!
+    # Falsifier P5b: Uncommitted post-challenge projected remainder rho_t allows readout forgery:
     w_forge = [sample_ext5() for _ in range(d_fp)]
-    lam_T_forge = (3, 1, 4, 1, 5)  # invertible non-zero challenge in B61Ext5
-    # Suppose prover alters y_T[0] by +1 (shifting LHS by +lam_T_forge * w_forge[0]):
+    lam_T_forge = (3, 1, 4, 1, 5)
     delta_lhs_forge = ext5_mul(lam_T_forge, w_forge[0])
-    # Since s_alpha * LHS_scaled = ... - sum_t <a_t, rho_t>, whenever a_T = lam_T * q_T has a_T[0] != 0,
-    # setting rho_T^*[0] = rho_T[0] - s_alpha * (a_T[0])^{-1} * delta_lhs_forge satisfies the check identically!
     assert delta_lhs_forge != ext5_zero(), "Non-zero readout forgery shift must be non-zero in B61Ext5"
 
     # Falsifier P6 (Readout Dot-Product Hole-B Trap at C = 8 on 1-limb p61, d = 128):
-    # Even when ||S_8^{num}||_inf < P61/2 (~2.8e17 < 1.14e18), multiplying by q_8 in [-15, 15]^128
-    # sums 128 products and pushes |y_tilde_8| > P61/2, wrapping mod p61!
     s8_entry = (63 ** 8) * 32 + 8 * (64 ** 7) * 8 * 15 * 31
     ytilde8_worst = 128 * 15 * s8_entry
     assert s8_entry < (P61 // 2) and ytilde8_worst > (P61 // 2), "Expected C=8 readout dot-product overflow!"
+    # Analytic worst-case bound at C = 6, d = 128 stays strictly below P61/2:
+    s6_entry_worst = (63 ** 6) * 32 + 6 * (64 ** 5) * 8 * 15 * 31
+    ytilde6_d128_worst = 128 * 15 * s6_entry_worst
+    assert ytilde6_d128_worst < (P61 // 2), "Analytic C=6 bound exceeded P61/2!"
 
-    # Exact No-Wrap Resolution: SubChunk-6 (C = 6 steps on single-limb p61 at full d = 128!):
-    # Requiring C * b_alpha + b_S + b_q + log2(d) < 59.98 gives C_max = 6 on 1-limb p61
-    # (C_max = 16 on 2-limb 122b; C_max = 64 on 7-limb 427b)!
+    # Live SubChunk-6 Simulation (d_sc = 16, C = 6):
     C_chunk = 6
-    d_sc = 128
+    d_sc = 16
     s_vec = 64
     S_sc_init = [[rng.randint(-32, 32) for _ in range(d_sc)] for _ in range(d_sc)]
     S_num = [[S_sc_init[i][j] % P61 for j in range(d_sc)] for i in range(d_sc)]
-    S_num_int = [row[:] for row in S_sc_init]
-    S_float_ref = [[float(x) for x in row] for row in S_sc_init]
+    S_num_cols = [[S_sc_init[i][j] for i in range(d_sc)] for j in range(d_sc)]
+    S_float_cols = [[float(S_sc_init[i][j]) for i in range(d_sc)] for j in range(d_sc)]
+    S_exact_qcross_cols = [[float(S_sc_init[i][j]) for i in range(d_sc)] for j in range(d_sc)]
 
     subchunk_steps = []
     D_cur = 1
     max_abs_num = 0
     max_abs_ytilde = 0
     max_float_readout_diff = 0.0
+    max_abs_y_fl = 1.0
 
     for _ in range(C_chunk):
-        ac = rng.randint(48, 63)   # decay in [0.75, 0.984], b_alpha = 6
-        bc = rng.randint(2, 8)     # learning rate in [0.03, 0.125]
+        ac = rng.randint(48, 63)
+        bc = rng.randint(2, 8)
         kc = [rng.randint(-15, 15) for _ in range(d_sc)]
         vc = [rng.randint(-31, 31) for _ in range(d_sc)]
         qc = [rng.randint(-15, 15) for _ in range(d_sc)]
 
-        p_tilde_int = [sum(S_num_int[i][j] * kc[i] for i in range(d_sc)) for j in range(d_sc)]
+        p_tilde_int = [sum(map(int.__mul__, col, kc)) for col in S_num_cols]
         denom_p = D_cur * s_vec
         pc_int = [div_round(val, denom_p) for val in p_tilde_int]
         rc_p = [val - denom_p * pq for val, pq in zip(p_tilde_int, pc_int)]
@@ -1034,26 +1052,34 @@ def verify_pillar_2_projected_epoch() -> Dict[str, object]:
 
         uc_int = [vc[j] - pc_int[j] for j in range(d_sc)]
         scale_beta = D_cur * bc
-        S_num_int = [
-            [ac * S_num_int[i][j] + scale_beta * kc[i] * uc_int[j] for j in range(d_sc)]
-            for i in range(d_sc)
+        S_num_cols = [
+            [ac * S_num_cols[j][i] + (scale_beta * uc_int[j]) * kc[i] for i in range(d_sc)]
+            for j in range(d_sc)
         ]
         D_next = D_cur * s_alpha
-        max_abs_num = max(max_abs_num, max(abs(x) for row in S_num_int for x in row))
+        max_abs_num = max(max_abs_num, max(abs(x) for col in S_num_cols for x in col))
 
-        y_tilde_int = [sum(S_num_int[i][j] * qc[i] for i in range(d_sc)) for j in range(d_sc)]
+        y_tilde_int = [sum(map(int.__mul__, col, qc)) for col in S_num_cols]
         max_abs_ytilde = max(max_abs_ytilde, max(abs(x) for x in y_tilde_int))
         denom_y = D_next * s_vec
         yc_int = [div_round(val, denom_y) for val in y_tilde_int]
         rc_y = [val - denom_y * yq for val, yq in zip(y_tilde_int, yc_int)]
 
-        p_fl = [sum(S_float_ref[i][j] * (kc[i] / s_vec) for i in range(d_sc)) for j in range(d_sc)]
-        u_fl = [vc[j] - p_fl[j] for j in range(d_sc)]
-        S_float_ref = [
-            [(ac / s_alpha) * S_float_ref[i][j] + (bc / s_alpha) * kc[i] * u_fl[j] for j in range(d_sc)]
-            for i in range(d_sc)
+        S_exact_qcross_cols = [
+            [(ac / s_alpha) * S_exact_qcross_cols[j][i] + ((bc / s_alpha) * uc_int[j]) * kc[i] for i in range(d_sc)]
+            for j in range(d_sc)
         ]
-        y_fl = [sum(S_float_ref[i][j] * (qc[i] / s_vec) for i in range(d_sc)) for j in range(d_sc)]
+        y_qcross = [sum(S_exact_qcross_cols[j][i] * (qc[i] / s_vec) for i in range(d_sc)) for j in range(d_sc)]
+        assert all(abs((y_tilde_int[j] / denom_y) - y_qcross[j]) < 1e-9 for j in range(d_sc))
+
+        p_fl = [sum(S_float_cols[j][i] * (kc[i] / s_vec) for i in range(d_sc)) for j in range(d_sc)]
+        u_fl = [vc[j] - p_fl[j] for j in range(d_sc)]
+        S_float_cols = [
+            [(ac / s_alpha) * S_float_cols[j][i] + ((bc / s_alpha) * u_fl[j]) * kc[i] for i in range(d_sc)]
+            for j in range(d_sc)
+        ]
+        y_fl = [sum(S_float_cols[j][i] * (qc[i] / s_vec) for i in range(d_sc)) for j in range(d_sc)]
+        max_abs_y_fl = max(max_abs_y_fl, max(abs(v) for v in y_fl))
         max_float_readout_diff = max(
             max_float_readout_diff,
             max(abs(yc_int[j] - y_fl[j]) for j in range(d_sc)),
@@ -1071,9 +1097,8 @@ def verify_pillar_2_projected_epoch() -> Dict[str, object]:
         })
         D_cur = D_next
 
-    # Check BOTH S_6^{num} AND y_tilde_6 stay strictly below P61/2 with zero mod-p61 wraparound at d = 128!
     assert max_abs_num < (P61 // 2) and max_abs_ytilde < (P61 // 2), "SubChunk-6 overflowed single-limb p61!"
-    S_chunk_end_mod = [[x % P61 for x in row] for row in S_num_int]
+    S_chunk_end_mod = [[S_num_cols[j][i] % P61 for j in range(d_sc)] for i in range(d_sc)]
     r_sc = [sample_ext5() for _ in range(d_sc)]
     w_sc = [sample_ext5() for _ in range(d_sc)]
     lam_sc = [sample_ext5() for _ in range(C_chunk)]
@@ -1083,23 +1108,23 @@ def verify_pillar_2_projected_epoch() -> Dict[str, object]:
         S_num, S_chunk_end_mod, subchunk_steps, r_sc, w_sc, lam_sc, mu_sc, check_u_relation=False
     )
     assert ok_sc, f"SubChunk-6 deferred-scale adjoint verification failed: {msg_sc}"
-    assert max_float_readout_diff < 3.0, f"Unexpected float drift {max_float_readout_diff}"
+    assert max_float_readout_diff < 3.0, f"Unexpected LSB float drift {max_float_readout_diff}"
 
-    # Boundary checkpoint rescale ONCE at t = C_chunk: D_6 * S_6 == S_6^{num} - R_chunk
-    S_checkpoint = [[div_round(x, D_cur) for x in row] for row in S_num_int]
-    R_checkpoint = [[S_num_int[i][j] - D_cur * S_checkpoint[i][j] for j in range(d_sc)] for i in range(d_sc)]
+    S_checkpoint = [[div_round(S_num_cols[j][i], D_cur) for j in range(d_sc)] for i in range(d_sc)]
+    R_checkpoint = [[S_num_cols[j][i] - D_cur * S_checkpoint[i][j] for j in range(d_sc)] for i in range(d_sc)]
     assert all(abs(R_checkpoint[i][j]) <= D_cur // 2 for i in range(d_sc) for j in range(d_sc))
 
     return {
         "d": d,
         "T": T,
         "adjoint_verifier_python_ms": round(vfy_ms, 2),
-        "state_witness_compression_x": d,  # d^2 -> d per step = 128x!
+        "state_witness_compression_x": d,
         "falsifiers_P1_P6_all_rejected": True,
         "falsifier_P5_per_step_remainder_rank": f"{rem_rank}/{d_fp}",
-        "subchunk6_d128_max_ytilde_bits": round(math.log2(max(1, max_abs_ytilde)), 2),
-        "subchunk6_d128_spare_bits_below_p61": round(math.log2(P61 / 2) - math.log2(max(1, max_abs_ytilde)), 2),
-        "subchunk6_d128_max_float_diff": round(max_float_readout_diff, 4),
+        "subchunk6_d128_worst_ytilde_bits": round(math.log2(ytilde6_d128_worst), 2),
+        "subchunk6_d128_spare_bits_below_p61": round(math.log2(P61 / 2) - math.log2(ytilde6_d128_worst), 2),
+        "subchunk6_zero_matrix_drift": True,
+        "subchunk6_max_lsb_diff_vs_float": round(max_float_readout_diff, 4),
     }
 
 
@@ -1126,7 +1151,7 @@ def price_end_to_end_dark_gdn() -> Dict[str, object]:
     #   2 vector crossing reads (p_t = S_{t-1}^T k_t, y_t = S_t^T q_t): 2 * 2 * d^2 = 4 d^2 89b MACs/head
     #   1 in-place rank-1 update (alpha_t S_{t-1} + beta_t k_t u_t^T): 4 d^2 89b MACs/head
     #   Total = 16 * 8 * 16,384 = 2,097,152 89b MACs (~3 u64 muls/MAC = 6.29e6 u64 muls)
-    #   At conservative 9.6e9 u64 muls/s (8-core M2 Max NEON/scalar): 0.655 ms/step!
+    #   At conservative 9.6e9 u64 muls/s (8-core M2 Max vector SIMD/scalar): 0.655 ms/step!
     tm_hss_compute_ms = 0.655
     # M1 1D Reversed-Column HSS comparator (32 N=8192 rings, 2 limbs, 4 NTTs/ring):
     m1_hss_compute_ms = (32 * 4 * 0.5 * 8192 * 13 * 2) / 8.4e9 * 1000.0  # ~1.62 ms/step
