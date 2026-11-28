@@ -50,8 +50,13 @@ fn fold(v: &[BinExt], r: BinExt) -> Vec<BinExt> {
 
 /// Prove the products of `leaves` (`2^(batch_vars + prod_vars)` entries). Returns the outputs
 /// `V_0` (in batch order), the proof, and the final leaf claim `(point, V_d~(point))`.
+///
+/// `published` are the outputs the prover asserts (`None`: the true products). The verifier
+/// receives them out of band (e.g. recomputed from published integers); a false assertion makes
+/// the first layer's final check fail with overwhelming probability.
 pub fn prove(
     leaves: Vec<BinExt>,
+    published: Option<Vec<BinExt>>,
     batch_vars: usize,
     prod_vars: usize,
     label: &[u8],
@@ -64,7 +69,9 @@ pub fn prove(
         let next = halve(layers_v.last().expect("layer"));
         layers_v.push(next);
     }
-    let outputs = layers_v.pop().expect("outputs");
+    let actual = layers_v.pop().expect("outputs");
+    let outputs = published.unwrap_or(actual);
+    assert_eq!(outputs.len(), 1 << batch_vars);
     t.absorb(label, &[batch_vars as u8, prod_vars as u8]);
     t.absorb_ext(b"bitz-gkr/outputs", &outputs);
     let mut point = t.challenge_exts(batch_vars);
@@ -105,7 +112,6 @@ pub fn prove(
             b = fold(&b, r);
         }
         let children = [a[0], b[0]];
-        debug_assert_eq!(e[0] * children[0] * children[1], claim);
         t.absorb_ext(b"bitz-gkr/children", &children);
         let lambda = t.challenge_ext();
         claim = children[0] ^ lambda * (children[0] ^ children[1]);
@@ -182,7 +188,7 @@ mod tests {
             let expect: Vec<BinExt> =
                 (0..1 << bv).map(|c| l[c << pv..(c + 1) << pv].iter().copied().product()).collect();
             let mut tp = BinTranscript::new(b"gp");
-            let (out, proof, (pt, v)) = prove(l.clone(), bv, pv, b"t", &mut tp);
+            let (out, proof, (pt, v)) = prove(l.clone(), None, bv, pv, b"t", &mut tp);
             assert_eq!(out, expect);
             assert_eq!(mle_eval(&l, &pt), v);
             let mut tv = BinTranscript::new(b"gp");
@@ -194,7 +200,13 @@ mod tests {
     fn grand_product_rejects_wrong_output_and_tampered_layer() {
         let l = leaves(1 << 6, 3);
         let mut tp = BinTranscript::new(b"gp");
-        let (out, proof, _) = prove(l, 2, 4, b"t", &mut tp);
+        let (out, proof, _) = prove(l.clone(), None, 2, 4, b"t", &mut tp);
+        // A prover asserting a false output runs the honest algorithm on its false claim.
+        let mut lie = out.clone();
+        lie[2] ^= BinExt::ONE;
+        let (lout, lproof, _) = prove(l, Some(lie.clone()), 2, 4, b"t", &mut BinTranscript::new(b"gp"));
+        assert_eq!(lout, lie);
+        assert!(verify(&lie, 2, 4, b"t", &lproof, &mut BinTranscript::new(b"gp")).is_none());
         let mut bad = out.clone();
         bad[1] ^= BinExt::ONE;
         assert!(verify(&bad, 2, 4, b"t", &proof, &mut BinTranscript::new(b"gp")).is_none());

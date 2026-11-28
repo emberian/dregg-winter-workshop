@@ -3,6 +3,7 @@ import Dsig.Emit.Kat
 import Dsig.DarkCoord.ClearingR1csEmit
 import Dsig.Emit.GuardrailDescriptor
 import Dsig.ZkStripe.CallTree
+import Dsig.Emit.CertDescriptors
 
 open Dsig.Ir
 open Dsig.Emit
@@ -19,7 +20,8 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 * `dsig-zkstripe/descriptors/<name>.dsig.cbor` for each of `Dsig.ZkStripe.zkstripeDescriptors`;
 * `dsig-zkstripe/tests/kat/zkstripe_kat.txt`;
 * `dsig-agg/descriptors/<name>.dsig.cbor` for each of
-  `Dsig.Emit.Guardrail.guardrailEmittedDescriptors`.
+  `Dsig.Emit.Guardrail.guardrailEmittedDescriptors`;
+* `dsig-certs/descriptors/<name>.dsig.cbor` for each of `Dsig.Emit.Certs.certEmittedDescriptors`.
 
 With `--check` nothing is written: the files on disk must be byte-identical to what would be
 emitted, otherwise the exit code is `1`. -/
@@ -82,6 +84,11 @@ private def allArtifacts (root : System.FilePath) :
   for (name, desc) in Dsig.Emit.Guardrail.guardrailEmittedDescriptors do
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(agg / "descriptors" / s!"{name}.dsig.cbor", bytes)]
+    report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
+  let certs := root / "crates" / "dsig-certs"
+  for (name, desc) in Dsig.Emit.Certs.certEmittedDescriptors do
+    let (bytes, pin) ← descriptorArtifact name desc
+    files := files ++ [(certs / "descriptors" / s!"{name}.dsig.cbor", bytes)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
   pure (files, report)
 

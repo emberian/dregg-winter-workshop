@@ -12,9 +12,9 @@ pub const JSON_PIN: &str = "9bd3aa8f481e555818520d128d73e9602a2eef8192865d9708da
 pub const POLICY_CBOR: &[u8] = include_bytes!("../descriptors/zkstripe_policy.dsig.cbor");
 pub const POLICY_PIN: &str = "737e5dd79a987d474cd202104e6c3a72b9df599136a4b2aa63c29464af970bd1";
 
-/// Hop 3: `□ ¬ exfiltrate` window cover (`compileZkStripeExfilDescriptor 9 7 12`).
+/// Hop 3: `□ ¬ exfiltrate` window cover (`compileZkStripeExfilDescriptor 9 8 13`).
 pub const EXFIL_CBOR: &[u8] = include_bytes!("../descriptors/zkstripe_exfil.dsig.cbor");
-pub const EXFIL_PIN: &str = "8a24535c1d4869229e72741f2c19fed9fe69a53704865ca0916e60969202beb0";
+pub const EXFIL_PIN: &str = "0e520bf35647025db2dcef9844ca0dc28a3eeb8b665b8b6ade0233bf57eaeead";
 
 /// Parse a 64-character lowercase hex pin.
 pub fn pin_from_hex(hex: &str) -> Option<[u8; 32]> {

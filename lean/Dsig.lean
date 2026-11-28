@@ -35,6 +35,7 @@ import Dsig.Emit.Pass
 import Dsig.Emit.DcborEmit
 import Dsig.Emit.Generators
 import Dsig.Emit.GuardrailDescriptor
+import Dsig.Emit.CertDescriptors
 import Dsig.Emit.Relations
 import Dsig.Emit.Kat
 import Dsig.Compiler.Rvsdg

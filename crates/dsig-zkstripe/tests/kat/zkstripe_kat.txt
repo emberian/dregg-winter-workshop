@@ -1,7 +1,7 @@
 # Lean-computed known-answer vectors (written by `lake exe dsig-emit`; do not edit).
 pin zkstripe_json 2551 9bd3aa8f481e555818520d128d73e9602a2eef8192865d9708da0b9db00e032d
 pin zkstripe_policy 2444 737e5dd79a987d474cd202104e6c3a72b9df599136a4b2aa63c29464af970bd1
-pin zkstripe_exfil 1438 8a24535c1d4869229e72741f2c19fed9fe69a53704865ca0916e60969202beb0
+pin zkstripe_exfil 1438 0e520bf35647025db2dcef9844ca0dc28a3eeb8b665b8b6ade0233bf57eaeead
 byteclass 0 13
 byteclass 1 13
 byteclass 2 13

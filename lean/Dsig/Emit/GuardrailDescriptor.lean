@@ -276,6 +276,7 @@ def saltLimbs : Nat := 2
 def capBits : Nat := 32
 def ewmaBits : Nat := 16
 def spendBits : Nat := 40
+def epochBits : Nat := 40
 
 def names (pfx : String) (n : Nat) : List String := (List.range n).map fun i => s!"{pfx}_{i}"
 def cols (pfx : String) (n : Nat) : List EmitExpr := (names pfx n).map EmitExpr.col
@@ -356,7 +357,8 @@ def turnCommittedColumns : List String :=
   names "slope" secretLimbs ++
   names "efb" ewmaBits ++ names "rfb" ewmaBits ++ names "gfb" ewmaBits ++
   names "esb" ewmaBits ++ names "rsb" ewmaBits ++ names "gsb" ewmaBits ++
-  names "spb" spendBits ++ names "slb" spendBits ++ names "cpb" capBits ++ names "trb" ewmaBits
+  names "spb" spendBits ++ names "slb" spendBits ++ names "cpb" capBits ++ names "trb" ewmaBits ++
+  names "epb" epochBits
 
 /-- `(2^16 - alpha) · old + alpha · score = new · 2^16 + rem`, with `new`, `rem` and
     `tau - 1 - new` all 16-bit. -/
@@ -372,7 +374,7 @@ def turnGates : List EmitPolyGate :=
   let bitCols := ["efb", "rfb", "gfb", "esb", "rsb", "gsb", "trb"]
   bitCols.flatMap (fun pfx => boolGates "turn" pfx ewmaBits) ++
   boolGates "turn" "spb" spendBits ++ boolGates "turn" "slb" spendBits ++
-  boolGates "turn" "cpb" capBits ++
+  boolGates "turn" "cpb" capBits ++ boolGates "turn" "epb" epochBits ++
   ewmaGates "f" "alpha_f" "tau_f" "ef" "ef_n" "efb" "rfb" "gfb" ++
   ewmaGates "s" "alpha_s" "tau_s" "es" "es_n" "esb" "rsb" "gsb" ++
   [ eqGate "spend_bits" "turn" (.add [.col "spend", .col "cost"]) (bitSum "spb" spendBits),
@@ -388,7 +390,8 @@ def turnGates : List EmitPolyGate :=
         .mul [.sub (.const 1) (.col "tier"),
               .sub (.sub (.col "tier_cut") (.const 1)) (.col "ef_n")],
         .mul [.col "tier", .sub (.col "ef_n") (.col "tier_cut")]])
-      (bitSum "trb" ewmaBits) ] ++
+      (bitSum "trb" ewmaBits),
+    eqGate "epoch_bits" "turn" (.add [.col "epoch", .const 1]) (bitSum "epb" epochBits) ] ++
   (List.range secretLimbs).map fun j =>
     eqGate s!"slash_line_{j}" "turn" (.col s!"tag_{j}")
       (.add [.col s!"base_{j}", .mul [.col s!"slope_{j}", .col "x"]])

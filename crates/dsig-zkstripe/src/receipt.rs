@@ -15,8 +15,10 @@ use dsig_piop::dcbor::{self, Cbor};
 use crate::ZKSTRIPE_DOMAIN;
 
 pub const RECEIPT_VERSION: u64 = 1;
-/// Largest receipt a verifier reads.
-pub const MAX_RECEIPT_BYTES: usize = 200 * 1024;
+/// Largest receipt a verifier reads. Honest receipts are about 6 MB: each of the three HVZK
+/// proofs carries one `dsig-whir` opening per committed table plus its Libra and inverse-column
+/// openings, each 0.2 to 1 MB at the 128-bit QROM schedule `WhirParams::new` selects.
+pub const MAX_RECEIPT_BYTES: usize = 16 << 20;
 /// Where the outbound template carries the credential the notary injects.
 pub const CREDENTIAL_SLOT: &[u8] = b"{{cap}}";
 

@@ -23,6 +23,9 @@
 //! * [`row_sis`]: inner-Ajtai Pay-Per-Bit Transpose-Dual `Row-SIS` commitment (`T = A * M^T mod p61`,
 //!   `kappa = 768` binary / `768..=1152` general, balanced `rows = 2^{floor(log_n / 2)}`), skipping
 //!   `0` entries (`0` ops) and using pure additions on `{0, 1}` entries.
+//! * [`pancake_catena_weld`]: one open region hypergraph (`Gamma`/`Theta` regions, word nodes
+//!   with Pancake semantics, `F_p` boxes) between Pancake source, Catena `.hex` and catgrad
+//!   hypergraphs: lowered to one `Optic + Shout` proof, and emitted back as `panLang` source.
 //! * [`slotted_egraph`]: Slotted E-Graphs + Cranelift-style Acyclic E-Graphs (`AeGraph`),
 //!   multi-backend cost-model extraction, and RFC 8949 §4.2 `dCBOR` certificates (`EqSatCert`).
 //!
@@ -36,6 +39,7 @@ pub mod catena_lowering;
 pub mod cospan_hexpr;
 pub mod open_hypergraph;
 pub mod optic_adjoint;
+pub mod pancake_catena_weld;
 pub mod proofcell_catena;
 pub mod reverse_ad_grad;
 pub mod row_sis;

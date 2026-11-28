@@ -35,6 +35,7 @@ pub mod net;
 pub mod notary_tunnel;
 pub mod policy;
 pub mod receipt;
+pub mod scenario;
 
 pub use calltree::{PublicAction, ReceiptError, VerifiedCallTree, verify_zkstripe_calltree_receipt};
 pub use capability::{CapToken, Caveat};

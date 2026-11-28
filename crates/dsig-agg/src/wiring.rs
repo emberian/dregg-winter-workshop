@@ -524,8 +524,7 @@ fn dense_u(layout: &Layout, tab: &Tables, words: &[u64], rows_hi: usize) -> Vec<
     let g_count = layout.families();
     let lanes = layout.lane_families.len();
     let mut u = vec![BinExt::ZERO; rows_hi * g_count];
-    par::for_each_chunk_mut(&mut u, 256 * g_count, |off, part| {
-        let first = off / g_count;
+    for_each_rows_mut(&mut u, g_count, 256, |first, part| {
         for (k, row) in part.chunks_exact_mut(g_count).enumerate() {
             let hi = first + k;
             for (g, fam) in layout.lane_families.iter().enumerate() {
@@ -547,6 +546,24 @@ fn dense_u(layout: &Layout, tab: &Tables, words: &[u64], rows_hi: usize) -> Vec<
         }
     });
     u
+}
+
+/// Run `f(first_row, rows)` over contiguous whole rows (`width` entries each) of `data` in
+/// parallel; at least `min_rows` rows per worker.
+fn for_each_rows_mut<T: Send>(data: &mut [T], width: usize, min_rows: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let rows = data.len() / width;
+    let workers = par::threads().min(rows.div_ceil(min_rows.max(1))).max(1);
+    if workers == 1 {
+        f(0, data);
+        return;
+    }
+    let per = rows.div_ceil(workers);
+    std::thread::scope(|s| {
+        for (k, part) in data.chunks_mut(per * width).enumerate() {
+            let f = &f;
+            s.spawn(move || f(k * per, part));
+        }
+    });
 }
 
 /// `T~(hi = r_hi, lo)` for every row `lo`.

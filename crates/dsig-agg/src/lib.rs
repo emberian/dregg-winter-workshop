@@ -12,6 +12,8 @@
 //! * [`xmss`]: stateful WOTS+C + height-8 Merkle XMSS on the `leanSPHINCS` hash and parameters.
 //! * [`symphony_tick`]: one committed `Keccak-GKR` + `BinPcs` opening folding several signature
 //!   envelopes, and the ring-switch discharge of `dsig-piop` Keccak obligations.
+//! * [`quasi`]: QUASI quorum attestation (`[96, 32]` Reed-Solomon over `GF(2^8)`, `d`-symbol one-time
+//!   shares) and its folding into one wired tick proof.
 //! * [`wiring`]: the sponge data flow between committed `Keccak-f[1600]` permutations (chains,
 //!   multi-block absorbs, digest copies, expected roots) as one sumcheck claim on the boundary table.
 //! * [`guardrail_envelope`]: stateful capability and risk envelopes: `Poseidon2` state
@@ -23,6 +25,7 @@
 pub mod batch;
 pub mod envelope;
 pub mod guardrail_envelope;
+pub mod quasi;
 pub mod sphincs;
 pub mod symphony_tick;
 pub mod threshold;
