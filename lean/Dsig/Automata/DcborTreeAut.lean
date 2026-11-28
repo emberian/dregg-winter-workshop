@@ -98,7 +98,7 @@ inductive CborRun where
   | leaf (q : Nat)
   | arrNode (q : Nat) (kids : List CborRun)
   | mapNode (q : Nat) (entries : List (CborRun × CborRun))
-  deriving DecidableEq, Repr
+  deriving Repr
 
 def CborRun.state : CborRun → Nat
   | .leaf q | .arrNode q _ | .mapNode q _ => q
@@ -566,7 +566,7 @@ def allRefs (ops : List CborStepSpec) : List Nat :=
 mutual
 theorem linearizeCborFrom_len_pos (A : CborTreeAut) :
     ∀ (v : Dcbor.Cbor) (base : Nat), 1 ≤ (linearizeCborFrom A base v).length
-  | .uint _, _ | .nint _, _ | .bytes _, _ | .text _, _ => by decide
+  | .uint _, _ | .nint _, _ | .bytes _, _ | .text _, _ => by simp [linearizeCborFrom]
   | .array xs, base => by
     have _ := linearizeArrFrom_spec A xs (base + 1) base
     simp [linearizeCborFrom]
@@ -583,35 +583,32 @@ theorem linearizeArrFrom_spec (A : CborTreeAut) :
         (if k = hIdx then 1 else 0) + (if cur ≤ k ∧ k < cur + ops.length then 1 else 0)
   | [], cur, hIdx, _ => by
     refine ⟨.inl ⟨rfl, rfl⟩, fun k => ?_⟩
-    simp only [linearizeArrFrom, allRefs, List.flatMap_nil, List.nil_append, List.length_nil,
-      Nat.add_zero, List.count_singleton]
-    by_cases hk : k = hIdx <;> simp [hk] <;> omega
+    simp only [allRefs, List.flatMap_nil, List.nil_append, List.length_nil,
+      Nat.add_zero, List.count_cons, List.count_nil, beq_iff_eq]
+    by_cases hk : hIdx = k <;> simp [hk, eq_comm] <;> omega
   | x :: xs, cur, hIdx, hLt => by
     dsimp only [linearizeArrFrom]
-    let sub := linearizeCborFrom A cur x
-    have hSubPos : 1 ≤ sub.length := linearizeCborFrom_len_pos A x cur
+    have hSubPos : 1 ≤ (linearizeCborFrom A cur x).length := linearizeCborFrom_len_pos A x cur
     have hSubCnt := linearizeCborFrom_refs_count A x cur
-    let stepIdx := cur + sub.length
+    let stepIdx := cur + (linearizeCborFrom A cur x).length
     obtain ⟨hBndRest, hCntRest⟩ := linearizeArrFrom_spec A xs (stepIdx + 1) stepIdx (by omega)
     rcases hr : linearizeArrFrom A (stepIdx + 1) stepIdx xs with ⟨rest, hFinal⟩
     rw [hr] at hBndRest hCntRest
     dsimp only at hBndRest hCntRest ⊢
     refine ⟨?_, fun k => ?_⟩
     · rcases hBndRest with ⟨rfl, rfl⟩ | ⟨h1, h2⟩
-      · right; simp [stepIdx]; omega
-      · right; simp [stepIdx] at h1 h2 ⊢; omega
-    · have hSplit : allRefs (sub ++ [{ tag := 2, in1 := some hIdx, in2 := some (cur + sub.length - 1) }] ++ rest) ++ [hFinal] =
-          allRefs sub ++ [hIdx, cur + sub.length - 1] ++ (allRefs rest ++ [hFinal]) := by
+      · right; dsimp only [stepIdx]; simp
+      · right; dsimp only [stepIdx] at h1 h2 ⊢; simp; omega
+    · have hSplit : allRefs (linearizeCborFrom A cur x ++
+          [{ tag := 2, in1 := some hIdx, in2 := some (cur + (linearizeCborFrom A cur x).length - 1) }] ++ rest) ++ [hFinal] =
+          allRefs (linearizeCborFrom A cur x) ++
+            [hIdx, cur + (linearizeCborFrom A cur x).length - 1] ++ (allRefs rest ++ [hFinal]) := by
         simp [allRefs, opRefs, Option.toList, List.append_assoc]
       rw [hSplit, List.count_append, List.count_append, hSubCnt k, hCntRest k]
       simp only [List.count_cons, List.count_nil, List.length_append, List.length_singleton, beq_iff_eq]
       dsimp only [stepIdx]
-      by_cases hk1 : k = hIdx <;> by_cases hk2 : k = cur + sub.length - 1 <;>
-        by_cases hk3 : k = cur + sub.length <;>
-        by_cases hk4 : cur ≤ k ∧ k < cur + sub.length - 1 <;>
-        by_cases hk5 : cur + sub.length + 1 ≤ k ∧ k < cur + sub.length + 1 + rest.length <;>
-        by_cases hk6 : cur ≤ k ∧ k < cur + (sub.length + 1 + rest.length) <;>
-        simp only [hk1, hk2, hk3, hk4, hk5, hk6, and_self, not_false_eq_true, ↓reduceIte] <;> omega
+      repeat' split
+      all_goals omega
 
 theorem linearizeMapFrom_spec (A : CborTreeAut) :
     ∀ (kvs : List (Dcbor.Cbor × Dcbor.Cbor)) (cur hIdx : Nat),
@@ -622,45 +619,40 @@ theorem linearizeMapFrom_spec (A : CborTreeAut) :
         (if k = hIdx then 1 else 0) + (if cur ≤ k ∧ k < cur + ops.length then 1 else 0)
   | [], cur, hIdx, _ => by
     refine ⟨.inl ⟨rfl, rfl⟩, fun k => ?_⟩
-    simp only [linearizeMapFrom, allRefs, List.flatMap_nil, List.nil_append, List.length_nil,
-      Nat.add_zero, List.count_singleton]
-    by_cases hk : k = hIdx <;> simp [hk] <;> omega
+    simp only [allRefs, List.flatMap_nil, List.nil_append, List.length_nil,
+      Nat.add_zero, List.count_cons, List.count_nil, beq_iff_eq]
+    by_cases hk : hIdx = k <;> simp [hk, eq_comm] <;> omega
   | (key, val) :: kvs, cur, hIdx, hLt => by
     dsimp only [linearizeMapFrom]
-    let subK := linearizeCborFrom A cur key
-    have hKPos : 1 ≤ subK.length := linearizeCborFrom_len_pos A key cur
+    have hKPos : 1 ≤ (linearizeCborFrom A cur key).length := linearizeCborFrom_len_pos A key cur
     have hKCnt := linearizeCborFrom_refs_count A key cur
-    let curV := cur + subK.length
-    let subV := linearizeCborFrom A curV val
-    have hVPos : 1 ≤ subV.length := linearizeCborFrom_len_pos A val curV
+    let curV := cur + (linearizeCborFrom A cur key).length
+    have hVPos : 1 ≤ (linearizeCborFrom A curV val).length := linearizeCborFrom_len_pos A val curV
     have hVCnt := linearizeCborFrom_refs_count A val curV
-    let stepIdx := curV + subV.length
+    let stepIdx := curV + (linearizeCborFrom A curV val).length
     obtain ⟨hBndRest, hCntRest⟩ := linearizeMapFrom_spec A kvs (stepIdx + 1) stepIdx (by omega)
     rcases hr : linearizeMapFrom A (stepIdx + 1) stepIdx kvs with ⟨rest, hFinal⟩
     rw [hr] at hBndRest hCntRest
     dsimp only at hBndRest hCntRest ⊢
     refine ⟨?_, fun k => ?_⟩
     · rcases hBndRest with ⟨rfl, rfl⟩ | ⟨h1, h2⟩
-      · right; simp [stepIdx, curV]; omega
-      · right; simp [stepIdx, curV] at h1 h2 ⊢; omega
-    · have hSplit : allRefs (subK ++ subV ++
-          [{ tag := 5, in1 := some hIdx, in2 := some (cur + subK.length - 1),
-             in3 := some (curV + subV.length - 1) }] ++ rest) ++ [hFinal] =
-          allRefs subK ++ allRefs subV ++
-            [hIdx, cur + subK.length - 1, curV + subV.length - 1] ++ (allRefs rest ++ [hFinal]) := by
-        simp [allRefs, opRefs, Option.toList, List.append_assoc]
+      · right; dsimp only [stepIdx, curV] at *; simp; omega
+      · right; dsimp only [stepIdx, curV] at *; simp; omega
+    · have hSplit : allRefs (linearizeCborFrom A cur key ++ linearizeCborFrom A curV val ++
+          [{ tag := 5, in1 := some hIdx, in2 := some (cur + (linearizeCborFrom A cur key).length - 1),
+             in3 := some (curV + (linearizeCborFrom A curV val).length - 1) }] ++ rest) ++ [hFinal] =
+          allRefs (linearizeCborFrom A cur key) ++ allRefs (linearizeCborFrom A curV val) ++
+            [hIdx, cur + (linearizeCborFrom A cur key).length - 1,
+             curV + (linearizeCborFrom A curV val).length - 1] ++ (allRefs rest ++ [hFinal]) := by
+        simp [allRefs, opRefs, Option.toList, List.append_assoc, curV]
+      change List.count k (allRefs (linearizeCborFrom A cur key ++ linearizeCborFrom A curV val ++
+          [{ tag := 5, in1 := some hIdx, in2 := some (cur + (linearizeCborFrom A cur key).length - 1),
+             in3 := some (curV + (linearizeCborFrom A curV val).length - 1) }] ++ rest) ++ [hFinal]) = _
       rw [hSplit, List.count_append, List.count_append, List.count_append, hKCnt k, hVCnt k, hCntRest k]
       simp only [List.count_cons, List.count_nil, List.length_append, List.length_singleton, beq_iff_eq]
-      dsimp only [stepIdx, curV]
-      by_cases hk1 : k = hIdx <;> by_cases hk2 : k = cur + subK.length - 1 <;>
-        by_cases hk3 : k = cur + subK.length + subV.length - 1 <;>
-        by_cases hk4 : k = cur + subK.length + subV.length <;>
-        by_cases hk5 : cur ≤ k ∧ k < cur + subK.length - 1 <;>
-        by_cases hk6 : cur + subK.length ≤ k ∧ k < cur + subK.length + subV.length - 1 <;>
-        by_cases hk7 : cur + subK.length + subV.length + 1 ≤ k ∧
-          k < cur + subK.length + subV.length + 1 + rest.length <;>
-        by_cases hk8 : cur ≤ k ∧ k < cur + (subK.length + subV.length + 1 + rest.length) <;>
-        simp only [hk1, hk2, hk3, hk4, hk5, hk6, hk7, hk8, and_self, not_false_eq_true, ↓reduceIte] <;> omega
+      dsimp only [stepIdx, curV] at hVPos ⊢
+      repeat' split
+      all_goals omega
 
 theorem linearizeCborFrom_refs_count (A : CborTreeAut) :
     ∀ (v : Dcbor.Cbor) (base : Nat) (k : Nat),
@@ -669,39 +661,35 @@ theorem linearizeCborFrom_refs_count (A : CborTreeAut) :
   | .uint _, base, k | .nint _, base, k | .bytes _, base, k | .text _, base, k => by
     simp only [linearizeCborFrom, allRefs, List.flatMap_cons, List.flatMap_nil, opRefs,
       Option.toList, List.append_nil, List.count_nil, List.length_singleton]
-    by_cases hk : base ≤ k ∧ k < base + 1 - 1 <;> simp [hk] <;> omega
+    simp [show ¬ (base ≤ k ∧ k < base) by omega]
   | .array xs, base, k => by
     obtain ⟨_, hCnt⟩ := linearizeArrFrom_spec A xs (base + 1) base (by omega)
     rcases hr : linearizeArrFrom A (base + 1) base xs with ⟨ops, hFinal⟩
     rw [hr] at hCnt
-    dsimp only [linearizeCborFrom]
-    rw [hr]
+    simp only [linearizeCborFrom, hr]
     have hEq : allRefs ({ tag := 1 } :: (ops ++ [{ tag := 3, in1 := some hFinal }])) =
         allRefs ops ++ [hFinal] := by
       simp [allRefs, opRefs, Option.toList]
     rw [hEq, hCnt k]
-    simp only [List.length_cons, List.length_append, List.length_singleton]
-    by_cases hk1 : k = base <;> by_cases hk2 : base + 1 ≤ k ∧ k < base + 1 + ops.length <;>
-      by_cases hk3 : base ≤ k ∧ k < base + (ops.length + 1 + 1) - 1 <;>
-      simp only [hk1, hk2, hk3, and_self, not_false_eq_true, ↓reduceIte] <;> omega
+    simp only [List.length_cons, List.length_append, List.length_nil]
+    repeat' split
+    all_goals omega
   | .map kvs, base, k => by
     obtain ⟨_, hCnt⟩ := linearizeMapFrom_spec A kvs (base + 1) base (by omega)
     rcases hr : linearizeMapFrom A (base + 1) base kvs with ⟨ops, hFinal⟩
     rw [hr] at hCnt
-    dsimp only [linearizeCborFrom]
-    rw [hr]
+    simp only [linearizeCborFrom, hr]
     have hEq : allRefs ({ tag := 4 } :: (ops ++ [{ tag := 6, in1 := some hFinal }])) =
         allRefs ops ++ [hFinal] := by
       simp [allRefs, opRefs, Option.toList]
     rw [hEq, hCnt k]
-    simp only [List.length_cons, List.length_append, List.length_singleton]
-    by_cases hk1 : k = base <;> by_cases hk2 : base + 1 ≤ k ∧ k < base + 1 + ops.length <;>
-      by_cases hk3 : base ≤ k ∧ k < base + (ops.length + 1 + 1) - 1 <;>
-      simp only [hk1, hk2, hk3, and_self, not_false_eq_true, ↓reduceIte] <;> omega
+    simp only [List.length_cons, List.length_append, List.length_nil]
+    repeat' split
+    all_goals omega
 end
 
 /-- Public assignment encoding a linearized `Dcbor.Cbor` AST `v` into `"cbor_step"`. -/
-def cborTreePub (A : CborTreeAut) (logTraceRows : Nat) (v : Dcbor.Cbor) : TableAssignment :=
+def cborTreePub (A : CborTreeAut) (_logTraceRows : Nat) (v : Dcbor.Cbor) : TableAssignment :=
   let ops := linearizeCborFrom A 0 v
   let M := ops.length
   fun tbl col r =>
@@ -792,10 +780,10 @@ theorem evalStepOps_linearize (A : CborTreeAut) :
       simp only [linearizeCborFrom, evalStepOps, evalCbor] at hSome ⊢
       rw [hSome]
       refine ⟨acc ++ [q], rfl, by simp, ⟨[q], rfl⟩, ?_⟩
-      simp [List.getElem?_append_right]
+      simp
   | .array xs, acc => by
     have hArr := evalStepOps_linearizeArr A xs (acc ++ [A.hstartArr]) acc.length A.hstartArr
-      (by simp) (by simp [List.getElem?_append_right])
+      (by simp) (by simp)
     rcases hr : linearizeArrFrom A (acc.length + 1) acc.length xs with ⟨ops, hLast⟩
     have hLen1 : (acc ++ [A.hstartArr]).length = acc.length + 1 := by simp
     rw [hLen1, hr] at hArr
@@ -810,23 +798,23 @@ theorem evalStepOps_linearize (A : CborTreeAut) :
         simp only [Option.bind_some] at hNone
         obtain ⟨mid, hMid, hMidLen, _, hMidLast⟩ := hArr.2 hfin hev
         rw [hMid, Option.bind_some]
-        simp [evalStepOps, hMidLast, hNone]
+        simp [hMidLast, hNone]
     · intro q hSome
       simp only [evalCbor, Option.bind_eq_some_iff] at hSome
       rcases hSome with ⟨hfin, hev, hFinal⟩
       obtain ⟨mid, hMid, hMidLen, hMidPfx, hMidLast⟩ := hArr.2 hfin hev
       refine ⟨mid ++ [q], ?_, ?_, ?_, ?_⟩
       · simp only [linearizeCborFrom, hr, evalStepOps, evalStepOps_append, hMid, Option.bind_some]
-        simp [evalStepOps, hMidLast, hFinal]
+        simp [hMidLast, hFinal]
       · simp [linearizeCborFrom, hr] at hMidLen ⊢; omega
       · rcases hMidPfx with ⟨sfx, rfl⟩
         exact ⟨A.hstartArr :: (sfx ++ [q]), by simp [List.append_assoc]⟩
       · have hIdxEq : acc.length + (linearizeCborFrom A acc.length (.array xs)).length - 1 = mid.length := by
           simp [linearizeCborFrom, hr] at hMidLen ⊢; omega
-        rw [hIdxEq]; simp [List.getElem?_append_right]
+        rw [hIdxEq]; simp
   | .map kvs, acc => by
     have hMap := evalStepOps_linearizeMap A kvs (acc ++ [A.hstartMap]) acc.length A.hstartMap
-      (by simp) (by simp [List.getElem?_append_right])
+      (by simp) (by simp)
     rcases hr : linearizeMapFrom A (acc.length + 1) acc.length kvs with ⟨ops, hLast⟩
     have hLen1 : (acc ++ [A.hstartMap]).length = acc.length + 1 := by simp
     rw [hLen1, hr] at hMap
@@ -841,20 +829,20 @@ theorem evalStepOps_linearize (A : CborTreeAut) :
         simp only [Option.bind_some] at hNone
         obtain ⟨mid, hMid, hMidLen, _, hMidLast⟩ := hMap.2 hfin hev
         rw [hMid, Option.bind_some]
-        simp [evalStepOps, hMidLast, hNone]
+        simp [hMidLast, hNone]
     · intro q hSome
       simp only [evalCbor, Option.bind_eq_some_iff] at hSome
       rcases hSome with ⟨hfin, hev, hFinal⟩
       obtain ⟨mid, hMid, hMidLen, hMidPfx, hMidLast⟩ := hMap.2 hfin hev
       refine ⟨mid ++ [q], ?_, ?_, ?_, ?_⟩
       · simp only [linearizeCborFrom, hr, evalStepOps, evalStepOps_append, hMid, Option.bind_some]
-        simp [evalStepOps, hMidLast, hFinal]
+        simp [hMidLast, hFinal]
       · simp [linearizeCborFrom, hr] at hMidLen ⊢; omega
       · rcases hMidPfx with ⟨sfx, rfl⟩
         exact ⟨A.hstartMap :: (sfx ++ [q]), by simp [List.append_assoc]⟩
       · have hIdxEq : acc.length + (linearizeCborFrom A acc.length (.map kvs)).length - 1 = mid.length := by
           simp [linearizeCborFrom, hr] at hMidLen ⊢; omega
-        rw [hIdxEq]; simp [List.getElem?_append_right]
+        rw [hIdxEq]; simp
 
 theorem evalStepOps_linearizeArr (A : CborTreeAut) :
     ∀ (xs : List Dcbor.Cbor) (acc : List Nat) (hIdx hVal : Nat),
@@ -883,42 +871,42 @@ theorem evalStepOps_linearizeArr (A : CborTreeAut) :
     · intro hNone
       simp only [evalCborArr] at hNone
       rw [List.append_assoc, evalStepOps_append]
-      cases hx : evalCbor A x <;> rw [hx] at hNone
+      cases hx : evalCbor A x <;> rw [hx] at hNone <;> dsimp only at hNone
       · rw [ihX.1 hx]; rfl
       · rename_i qx
         obtain ⟨acc1, hAcc1, hLen1, hPfx1, hLast1⟩ := ihX.2 qx hx
         rw [hAcc1, Option.bind_some, evalStepOps_append]
         have hGetH1 : acc1[hIdx]? = some hVal := (getElem?_of_isPrefix hPfx1 hLt).trans hGet
-        cases hst : A.hstepArr hVal qx <;> rw [hst] at hNone
+        cases hst : A.hstepArr hVal qx <;> rw [hst] at hNone <;> dsimp only at hNone
         · simp [evalStepOps, hGetH1, hLast1, hst]
         · rename_i h'
           simp only [evalStepOps, hGetH1, hLast1, hst, Option.bind_some]
-          have hStepLen : (acc1 ++ [h']).length = stepIdx + 1 := by simp [stepIdx, hLen1]
+          have hStepLen : (acc1 ++ [h']).length = stepIdx + 1 := by simp [stepIdx, sub, hLen1]
           have ihRest := evalStepOps_linearizeArr A xs (acc1 ++ [h']) stepIdx h'
             (by rw [hStepLen]; omega)
-            (by rw [← hLen1]; simp [stepIdx, List.getElem?_append_right])
+            (by rw [show stepIdx = acc1.length from hLen1.symm]; simp)
           rw [hStepLen, hr] at ihRest
           exact ihRest.1 hNone
     · intro hfin hSome
       simp only [evalCborArr] at hSome
-      cases hx : evalCbor A x <;> rw [hx] at hSome
+      cases hx : evalCbor A x <;> rw [hx] at hSome <;> dsimp only at hSome
       · cases hSome
       · rename_i qx
-        cases hst : A.hstepArr hVal qx <;> rw [hst] at hSome
+        cases hst : A.hstepArr hVal qx <;> rw [hst] at hSome <;> dsimp only at hSome
         · cases hSome
         · rename_i h'
           obtain ⟨acc1, hAcc1, hLen1, hPfx1, hLast1⟩ := ihX.2 qx hx
           have hGetH1 : acc1[hIdx]? = some hVal := (getElem?_of_isPrefix hPfx1 hLt).trans hGet
-          have hStepLen : (acc1 ++ [h']).length = stepIdx + 1 := by simp [stepIdx, hLen1]
+          have hStepLen : (acc1 ++ [h']).length = stepIdx + 1 := by simp [stepIdx, sub, hLen1]
           have ihRest := evalStepOps_linearizeArr A xs (acc1 ++ [h']) stepIdx h'
             (by rw [hStepLen]; omega)
-            (by rw [← hLen1]; simp [stepIdx, List.getElem?_append_right])
+            (by rw [show stepIdx = acc1.length from hLen1.symm]; simp)
           rw [hStepLen, hr] at ihRest
           obtain ⟨out, hOut, hOutLen, hOutPfx, hOutLast⟩ := ihRest.2 hfin hSome
           refine ⟨out, ?_, ?_, ?_, hOutLast⟩
           · rw [List.append_assoc, evalStepOps_append, hAcc1, Option.bind_some, evalStepOps_append]
             simp [evalStepOps, hGetH1, hLast1, hst, hOut]
-          · simp [stepIdx, hLen1] at hOutLen ⊢; omega
+          · simp [stepIdx, sub] at hOutLen ⊢; omega
           · rcases hPfx1 with ⟨s1, rfl⟩; rcases hOutPfx with ⟨s2, rfl⟩
             exact ⟨s1 ++ [h'] ++ s2, by simp [List.append_assoc]⟩
 
@@ -957,33 +945,33 @@ theorem evalStepOps_linearizeMap (A : CborTreeAut) :
         rw [hAcc1, Option.bind_some, evalStepOps_append]
         have ihV := evalStepOps_linearize A val acc1
         rw [hLen1] at ihV
-        cases hv : evalCbor A val <;> rw [hv] at hNone
+        cases hv : evalCbor A val <;> rw [hv] at hNone <;> dsimp only at hNone
         · rw [ihV.1 hv]; rfl
         · rename_i qv
           obtain ⟨acc2, hAcc2, hLen2, hPfx2, hLast2⟩ := ihV.2 qv hv
           rw [hAcc2, Option.bind_some, evalStepOps_append]
           have hGetH2 : acc2[hIdx]? = some hVal :=
             (getElem?_of_isPrefix hPfx2 (by omega)).trans ((getElem?_of_isPrefix hPfx1 hLt).trans hGet)
-          have hGetK2 : acc2[acc.length + subK.length - 1]? = some qk :=
+          have hGetK2 : acc2[acc.length + (linearizeCborFrom A acc.length key).length - 1]? = some qk :=
             (getElem?_of_isPrefix hPfx2 (by have := linearizeCborFrom_len_pos A key acc.length; omega)).trans hLast1
-          cases hst : A.hstepMap hVal qk qv <;> rw [hst] at hNone
+          cases hst : A.hstepMap hVal qk qv <;> rw [hst] at hNone <;> dsimp only at hNone
           · simp [evalStepOps, hGetH2, hGetK2, hLast2, hst]
           · rename_i h'
             simp only [evalStepOps, hGetH2, hGetK2, hLast2, hst, Option.bind_some]
-            have hStepLen : (acc2 ++ [h']).length = stepIdx + 1 := by simp [stepIdx, curV, hLen2]
+            have hStepLen : (acc2 ++ [h']).length = stepIdx + 1 := by simp [stepIdx, curV, subK, subV, hLen2]
             have ihRest := evalStepOps_linearizeMap A kvs (acc2 ++ [h']) stepIdx h'
               (by rw [hStepLen]; omega)
-              (by rw [← hLen2]; simp [stepIdx, curV, List.getElem?_append_right])
+              (by rw [show stepIdx = acc2.length from hLen2.symm]; simp)
             rw [hStepLen, hr] at ihRest
             exact ihRest.1 hNone
     · intro hfin hSome
       simp only [evalCborMap] at hSome
-      cases hk : evalCbor A key <;> cases hv : evalCbor A val <;> rw [hk, hv] at hSome
+      cases hk : evalCbor A key <;> cases hv : evalCbor A val <;> rw [hk, hv] at hSome <;> dsimp only at hSome
       · cases hSome
       · cases hSome
       · cases hSome
       · rename_i qk qv
-        cases hst : A.hstepMap hVal qk qv <;> rw [hst] at hSome
+        cases hst : A.hstepMap hVal qk qv <;> rw [hst] at hSome <;> dsimp only at hSome
         · cases hSome
         · rename_i h'
           obtain ⟨acc1, hAcc1, hLen1, hPfx1, hLast1⟩ := ihK.2 qk hk
@@ -992,19 +980,19 @@ theorem evalStepOps_linearizeMap (A : CborTreeAut) :
           obtain ⟨acc2, hAcc2, hLen2, hPfx2, hLast2⟩ := ihV.2 qv hv
           have hGetH2 : acc2[hIdx]? = some hVal :=
             (getElem?_of_isPrefix hPfx2 (by omega)).trans ((getElem?_of_isPrefix hPfx1 hLt).trans hGet)
-          have hGetK2 : acc2[acc.length + subK.length - 1]? = some qk :=
+          have hGetK2 : acc2[acc.length + (linearizeCborFrom A acc.length key).length - 1]? = some qk :=
             (getElem?_of_isPrefix hPfx2 (by have := linearizeCborFrom_len_pos A key acc.length; omega)).trans hLast1
-          have hStepLen : (acc2 ++ [h']).length = stepIdx + 1 := by simp [stepIdx, curV, hLen2]
+          have hStepLen : (acc2 ++ [h']).length = stepIdx + 1 := by simp [stepIdx, curV, subK, subV, hLen2]
           have ihRest := evalStepOps_linearizeMap A kvs (acc2 ++ [h']) stepIdx h'
             (by rw [hStepLen]; omega)
-            (by rw [← hLen2]; simp [stepIdx, curV, List.getElem?_append_right])
+            (by rw [show stepIdx = acc2.length from hLen2.symm]; simp)
           rw [hStepLen, hr] at ihRest
           obtain ⟨out, hOut, hOutLen, hOutPfx, hOutLast⟩ := ihRest.2 hfin hSome
           refine ⟨out, ?_, ?_, ?_, hOutLast⟩
           · rw [List.append_assoc, List.append_assoc, evalStepOps_append, hAcc1, Option.bind_some,
                 evalStepOps_append, hAcc2, Option.bind_some, evalStepOps_append]
             simp [evalStepOps, hGetH2, hGetK2, hLast2, hst, hOut]
-          · simp [stepIdx, curV, hLen2] at hOutLen ⊢; omega
+          · simp [stepIdx, curV, subK, subV] at hOutLen ⊢; omega
           · rcases hPfx1 with ⟨s1, rfl⟩; rcases hPfx2 with ⟨s2, rfl⟩; rcases hOutPfx with ⟨s3, rfl⟩
             exact ⟨s1 ++ s2 ++ [h'] ++ s3, by simp [List.append_assoc]⟩
 end
@@ -1028,18 +1016,18 @@ theorem linearizeCborFrom_refs_lt (A : CborTreeAut) :
     have hSub := linearizeArrFrom_refs_lt A xs (base + 1) base (by omega)
     rcases hr : linearizeArrFrom A (base + 1) base xs with ⟨ops, hFinal⟩
     rw [hr] at hSpec hSub
-    dsimp only [linearizeCborFrom] at hLt hs
-    simp only [hr] at hLt hs
+    dsimp only at hSpec hSub
+    simp only [linearizeCborFrom, hr] at hLt hs
     cases i with
     | zero => simp [opRefs, Option.toList] at hs
     | succ j =>
-      simp only [List.length_cons, List.length_append, List.length_singleton] at hLt
+      simp only [List.length_cons, List.length_append] at hLt
       simp only [List.getElem_cons_succ] at hs
       by_cases hj : j < ops.length
       · rw [List.getElem_append_left hj] at hs
         have := hSub j hj s hs
         omega
-      · have hjEq : j = ops.length := by omega
+      · have hjEq : j = ops.length := by simp at hLt; omega
         subst hjEq
         simp only [Nat.sub_self, List.getElem_append_right (Nat.le_refl _),
           List.getElem_cons_zero, opRefs, Option.toList, List.append_nil, List.mem_singleton] at hs
@@ -1050,18 +1038,18 @@ theorem linearizeCborFrom_refs_lt (A : CborTreeAut) :
     have hSub := linearizeMapFrom_refs_lt A kvs (base + 1) base (by omega)
     rcases hr : linearizeMapFrom A (base + 1) base kvs with ⟨ops, hFinal⟩
     rw [hr] at hSpec hSub
-    dsimp only [linearizeCborFrom] at hLt hs
-    simp only [hr] at hLt hs
+    dsimp only at hSpec hSub
+    simp only [linearizeCborFrom, hr] at hLt hs
     cases i with
     | zero => simp [opRefs, Option.toList] at hs
     | succ j =>
-      simp only [List.length_cons, List.length_append, List.length_singleton] at hLt
+      simp only [List.length_cons, List.length_append] at hLt
       simp only [List.getElem_cons_succ] at hs
       by_cases hj : j < ops.length
       · rw [List.getElem_append_left hj] at hs
         have := hSub j hj s hs
         omega
-      · have hjEq : j = ops.length := by omega
+      · have hjEq : j = ops.length := by simp at hLt; omega
         subst hjEq
         simp only [Nat.sub_self, List.getElem_append_right (Nat.le_refl _),
           List.getElem_cons_zero, opRefs, Option.toList, List.append_nil, List.mem_singleton] at hs
@@ -1074,26 +1062,27 @@ theorem linearizeArrFrom_refs_lt (A : CborTreeAut) :
         (s : Nat), s ∈ opRefs ((linearizeArrFrom A cur hIdx xs).1[i]) → s < cur + i
   | [], _, _, _, i, hLt, _, _ => by simp [linearizeArrFrom] at hLt
   | x :: xs, cur, hIdx, hCur, i, hLt, s, hs => by
-    dsimp only [linearizeArrFrom] at hLt hs
-    let sub := linearizeCborFrom A cur x
     have hSubPos := linearizeCborFrom_len_pos A x cur
+    let sub := linearizeCborFrom A cur x
     let stepIdx := cur + sub.length
     have ihX := linearizeCborFrom_refs_lt A x cur
     have ihRest := linearizeArrFrom_refs_lt A xs (stepIdx + 1) stepIdx (by omega)
     rcases hr : linearizeArrFrom A (stepIdx + 1) stepIdx xs with ⟨rest, hFinal⟩
     rw [hr] at ihRest
-    simp only [hr, List.append_assoc, List.singleton_append, List.length_append, List.length_cons] at hLt hs
+    dsimp only at ihRest
+    have hFstEq : (linearizeArrFrom A cur hIdx (x :: xs)).1 =
+        sub ++ ({ tag := 2, in1 := some hIdx, in2 := some (cur + sub.length - 1) } :: rest) := by
+      simp [linearizeArrFrom, sub, stepIdx, hr, List.append_assoc]
+    simp only [hFstEq, List.length_append, List.length_cons] at hLt hs
     by_cases hi1 : i < sub.length
     · rw [List.getElem_append_left hi1] at hs
       exact ihX i hi1 s hs
     · rw [List.getElem_append_right (Nat.le_of_not_lt hi1)] at hs
       cases hk : i - sub.length with
       | zero =>
-        have hiEq : i = sub.length := by omega
-        simp only [hk, List.getElem_cons_zero, opRefs, Option.toList] at hs
-        rcases List.mem_append.mp hs with h1 | h2
-        · simp at h1; omega
-        · simp at h2; omega
+        simp only [hk, List.getElem_cons_zero, opRefs, Option.toList,
+          List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hs
+        rcases hs with rfl | rfl <;> omega
       | succ j =>
         simp only [hk, List.getElem_cons_succ] at hs
         have hjLt : j < rest.length := by omega
@@ -1107,19 +1096,23 @@ theorem linearizeMapFrom_refs_lt (A : CborTreeAut) :
         (s : Nat), s ∈ opRefs ((linearizeMapFrom A cur hIdx kvs).1[i]) → s < cur + i
   | [], _, _, _, i, hLt, _, _ => by simp [linearizeMapFrom] at hLt
   | (key, val) :: kvs, cur, hIdx, hCur, i, hLt, s, hs => by
-    dsimp only [linearizeMapFrom] at hLt hs
     let subK := linearizeCborFrom A cur key
-    have hKPos := linearizeCborFrom_len_pos A key cur
+    have hKPos : 1 ≤ subK.length := linearizeCborFrom_len_pos A key cur
     let curV := cur + subK.length
     let subV := linearizeCborFrom A curV val
-    have hVPos := linearizeCborFrom_len_pos A val curV
+    have hVPos : 1 ≤ subV.length := linearizeCborFrom_len_pos A val curV
     let stepIdx := curV + subV.length
     have ihK := linearizeCborFrom_refs_lt A key cur
     have ihV := linearizeCborFrom_refs_lt A val curV
     have ihRest := linearizeMapFrom_refs_lt A kvs (stepIdx + 1) stepIdx (by omega)
     rcases hr : linearizeMapFrom A (stepIdx + 1) stepIdx kvs with ⟨rest, hFinal⟩
     rw [hr] at ihRest
-    simp only [hr, List.append_assoc, List.singleton_append, List.length_append, List.length_cons] at hLt hs
+    dsimp only at ihRest
+    have hFstEq : (linearizeMapFrom A cur hIdx ((key, val) :: kvs)).1 =
+        subK ++ (subV ++ (({ tag := 5, in1 := some hIdx, in2 := some (cur + subK.length - 1),
+                             in3 := some (curV + subV.length - 1) } : CborStepSpec) :: rest)) := by
+      simp [linearizeMapFrom, subK, curV, subV, stepIdx, hr, List.append_assoc]
+    simp only [hFstEq, List.length_append, List.length_cons] at hLt hs
     by_cases hi1 : i < subK.length
     · rw [List.getElem_append_left hi1] at hs
       exact ihK i hi1 s hs
@@ -1131,9 +1124,10 @@ theorem linearizeMapFrom_refs_lt (A : CborTreeAut) :
       · rw [List.getElem_append_right (Nat.le_of_not_lt hi2)] at hs
         cases hk : i - subK.length - subV.length with
         | zero =>
-          simp only [hk, List.getElem_cons_zero, opRefs, Option.toList] at hs
-          simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
-          rcases hs with rfl | rfl | rfl <;> dsimp only [curV] <;> omega
+          simp only [hk, List.getElem_cons_zero, opRefs, Option.toList,
+            List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hs
+          have hcv : curV = cur + subK.length := rfl
+          rcases hs with rfl | rfl | rfl <;> omega
         | succ j =>
           simp only [hk, List.getElem_cons_succ] at hs
           have hjLt : j < rest.length := by omega
@@ -1142,31 +1136,113 @@ theorem linearizeMapFrom_refs_lt (A : CborTreeAut) :
 end
 
 theorem linearizeCborFrom_last_tag (A : CborTreeAut) (base : Nat) (v : Dcbor.Cbor) :
-    let ops := linearizeCborFrom A base v
-    let hPos := linearizeCborFrom_len_pos A v base
-    (ops[ops.length - 1]'(by omega)).tag = 0 ∨
-    (ops[ops.length - 1]'(by omega)).tag = 3 ∨
-    (ops[ops.length - 1]'(by omega)).tag = 6 := by
+    ((linearizeCborFrom A base v)[(linearizeCborFrom A base v).length - 1]'(by
+      have := linearizeCborFrom_len_pos A v base; omega)).tag = 0 ∨
+    ((linearizeCborFrom A base v)[(linearizeCborFrom A base v).length - 1]'(by
+      have := linearizeCborFrom_len_pos A v base; omega)).tag = 3 ∨
+    ((linearizeCborFrom A base v)[(linearizeCborFrom A base v).length - 1]'(by
+      have := linearizeCborFrom_len_pos A v base; omega)).tag = 6 := by
   cases v with
   | uint _ | nint _ | bytes _ | text _ => left; rfl
   | array xs =>
     right; left
-    dsimp only [linearizeCborFrom]
-    rcases linearizeArrFrom A (base + 1) base xs with ⟨ops, hLast⟩
-    simp [List.getElem_cons_succ, List.getElem_append_right]
+    rcases hr : linearizeArrFrom A (base + 1) base xs with ⟨ops, hLast⟩
+    simp [linearizeCborFrom, hr, List.getElem_cons_succ, List.getElem_append_right]
   | map kvs =>
     right; right
-    dsimp only [linearizeCborFrom]
-    rcases linearizeMapFrom A (base + 1) base kvs with ⟨ops, hLast⟩
-    simp [List.getElem_cons_succ, List.getElem_append_right]
+    rcases hr : linearizeMapFrom A (base + 1) base kvs with ⟨ops, hLast⟩
+    simp [linearizeCborFrom, hr, List.getElem_cons_succ, List.getElem_append_right]
 
-theorem ValidStepSpec.refs_lt {A : CborTreeAut} {op : CborStepSpec} {i : Nat}
+/-- Shape invariant of every step emitted by `linearizeCborFrom`: the tag fixes which of
+    `sym`, `in1`, `in2`, `in3` are populated. -/
+inductive ValidStepSpec (A : CborTreeAut) : CborStepSpec → Prop where
+  | leaf (s : Nat) (hs : s < A.numLeafSym) : ValidStepSpec A { tag := 0, sym := s }
+  | arrStart : ValidStepSpec A { tag := 1 }
+  | arrStep (s1 s2 : Nat) : ValidStepSpec A { tag := 2, in1 := some s1, in2 := some s2 }
+  | arrEnd (s1 : Nat) : ValidStepSpec A { tag := 3, in1 := some s1 }
+  | mapStart : ValidStepSpec A { tag := 4 }
+  | mapStep (s1 s2 s3 : Nat) :
+      ValidStepSpec A { tag := 5, in1 := some s1, in2 := some s2, in3 := some s3 }
+  | mapEnd (s1 : Nat) : ValidStepSpec A { tag := 6, in1 := some s1 }
+
+mutual
+theorem linearizeCborFrom_validStep (A : CborTreeAut) (hWF : A.WF) :
+    ∀ (v : Dcbor.Cbor) (base : Nat) (op : CborStepSpec),
+      op ∈ linearizeCborFrom A base v → ValidStepSpec A op
+  | .uint _, _, op, h | .nint _, _, op, h | .bytes _, _, op, h | .text _, _, op, h => by
+    simp only [linearizeCborFrom, List.mem_singleton] at h; subst h
+    exact .leaf _ (hWF.2.2.2.2.2.1 _)
+  | .array xs, base, op, h => by
+    have ih := linearizeArrFrom_validStep A hWF xs (base + 1) base op
+    rcases hr : linearizeArrFrom A (base + 1) base xs with ⟨ops, hLast⟩
+    rw [hr] at ih
+    simp [linearizeCborFrom, hr] at h
+    rcases h with rfl | h | rfl
+    · exact .arrStart
+    · exact ih h
+    · exact .arrEnd _
+  | .map kvs, base, op, h => by
+    have ih := linearizeMapFrom_validStep A hWF kvs (base + 1) base op
+    rcases hr : linearizeMapFrom A (base + 1) base kvs with ⟨ops, hLast⟩
+    rw [hr] at ih
+    simp [linearizeCborFrom, hr] at h
+    rcases h with rfl | h | rfl
+    · exact .mapStart
+    · exact ih h
+    · exact .mapEnd _
+
+theorem linearizeArrFrom_validStep (A : CborTreeAut) (hWF : A.WF) :
+    ∀ (xs : List Dcbor.Cbor) (cur hIdx : Nat) (op : CborStepSpec),
+      op ∈ (linearizeArrFrom A cur hIdx xs).1 → ValidStepSpec A op
+  | [], _, _, _, h => by simp [linearizeArrFrom] at h
+  | x :: xs, cur, hIdx, op, h => by
+    have ihX := linearizeCborFrom_validStep A hWF x cur op
+    have ihR := linearizeArrFrom_validStep A hWF xs (cur + (linearizeCborFrom A cur x).length + 1)
+      (cur + (linearizeCborFrom A cur x).length) op
+    rcases hr : linearizeArrFrom A (cur + (linearizeCborFrom A cur x).length + 1)
+      (cur + (linearizeCborFrom A cur x).length) xs with ⟨rest, hFinal⟩
+    rw [hr] at ihR
+    simp [linearizeArrFrom, hr] at h
+    rcases h with h | rfl | h
+    · exact ihX h
+    · exact .arrStep _ _
+    · exact ihR h
+
+theorem linearizeMapFrom_validStep (A : CborTreeAut) (hWF : A.WF) :
+    ∀ (kvs : List (Dcbor.Cbor × Dcbor.Cbor)) (cur hIdx : Nat) (op : CborStepSpec),
+      op ∈ (linearizeMapFrom A cur hIdx kvs).1 → ValidStepSpec A op
+  | [], _, _, _, h => by simp [linearizeMapFrom] at h
+  | (key, val) :: kvs, cur, hIdx, op, h => by
+    have ihK := linearizeCborFrom_validStep A hWF key cur op
+    have ihV := linearizeCborFrom_validStep A hWF val (cur + (linearizeCborFrom A cur key).length) op
+    have ihR := linearizeMapFrom_validStep A hWF kvs
+      (cur + (linearizeCborFrom A cur key).length +
+        (linearizeCborFrom A (cur + (linearizeCborFrom A cur key).length) val).length + 1)
+      (cur + (linearizeCborFrom A cur key).length +
+        (linearizeCborFrom A (cur + (linearizeCborFrom A cur key).length) val).length) op
+    rcases hr : linearizeMapFrom A
+      (cur + (linearizeCborFrom A cur key).length +
+        (linearizeCborFrom A (cur + (linearizeCborFrom A cur key).length) val).length + 1)
+      (cur + (linearizeCborFrom A cur key).length +
+        (linearizeCborFrom A (cur + (linearizeCborFrom A cur key).length) val).length) kvs
+      with ⟨rest, hFinal⟩
+    rw [hr] at ihR
+    simp [linearizeMapFrom, hr] at h
+    rcases h with h | h | rfl | h
+    · exact ihK h
+    · exact ihV h
+    · exact .mapStep _ _ _
+    · exact ihR h
+end
+
+theorem ValidStepSpec.refs_lt {op : CborStepSpec} {i : Nat}
     (hRef : ∀ s ∈ opRefs op, s < i) :
     (∀ s1, op.in1 = some s1 → s1 < i) ∧
     (∀ s2, op.in2 = some s2 → s2 < i) ∧
     (∀ s3, op.in3 = some s3 → s3 < i) := by
-  refine ⟨fun s1 h1 => hRef s1 ?_, fun s2 h2 => hRef s2 ?_, fun s3 h3 => hRef s3 ?_⟩ <;>
-    simp [opRefs, h1, h2, h3, Option.toList]
+  refine ⟨fun s1 h1 => hRef s1 (by simp [opRefs, h1, Option.toList]),
+          fun s2 h2 => hRef s2 (by simp [opRefs, h2, Option.toList]),
+          fun s3 h3 => hRef s3 (by simp [opRefs, h3, Option.toList])⟩
 
 theorem mem_cborAutTransitionRows_iff (A : CborTreeAut) (row : List Nat) :
     row ∈ cborAutTransitionRows A ↔
@@ -1203,6 +1279,7 @@ theorem mem_cborAutTransitionRows_iff (A : CborTreeAut) (row : List Nat) :
 
 theorem cborAutTransitionRows_bounds {A : CborTreeAut} (hBnd : A.BoundedFp61) :
     ∀ row ∈ cborAutTransitionRows A, row.length = 6 ∧ ∀ x ∈ row, x < p61 := by
+  have hp61 : p61 = 2287828610704211969 := rfl
   obtain ⟨⟨_, _, _, hhA, hhM, _, hLD, hSA, hFA, hSM, hFM⟩, hQLt, hHLt, hSLt⟩ := hBnd
   intro row hMem
   have h01 : ∀ b : Bool, (if b then 1 else 0) < p61 := fun b => by cases b <;> decide
@@ -1210,27 +1287,27 @@ theorem cborAutTransitionRows_bounds {A : CborTreeAut} (hBnd : A.BoundedFp61) :
     ⟨s, hs, q, hd, rfl⟩ | rfl | ⟨h, hh, q, hq, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ |
     rfl | ⟨h, hh, qk, hqk, qv, hqv, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩
   · have hq := hLD s hs q hd
-    refine ⟨rfl, ?_⟩; simp only [List.mem_cons, List.not_mem_nil, or_false]
-    rintro (rfl | rfl | rfl | rfl | rfl | rfl) <;> try exact h01 _
-    all_goals omega
-  · refine ⟨rfl, ?_⟩; simp only [List.mem_cons, List.not_mem_nil, or_false]
-    rintro (rfl | rfl | rfl | rfl | rfl | rfl) <;> omega
+    refine ⟨rfl, ?_⟩; intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl <;> first | exact h01 _ | omega
+  · refine ⟨rfl, ?_⟩; intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl <;> omega
   · have hh' := hSA h hh q hq h' hst
-    refine ⟨rfl, ?_⟩; simp only [List.mem_cons, List.not_mem_nil, or_false]
-    rintro (rfl | rfl | rfl | rfl | rfl | rfl) <;> omega
+    refine ⟨rfl, ?_⟩; intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl <;> omega
   · have hq := hFA h hh q hf
-    refine ⟨rfl, ?_⟩; simp only [List.mem_cons, List.not_mem_nil, or_false]
-    rintro (rfl | rfl | rfl | rfl | rfl | rfl) <;> try exact h01 _
-    all_goals omega
-  · refine ⟨rfl, ?_⟩; simp only [List.mem_cons, List.not_mem_nil, or_false]
-    rintro (rfl | rfl | rfl | rfl | rfl | rfl) <;> omega
+    refine ⟨rfl, ?_⟩; intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl <;> first | exact h01 _ | omega
+  · refine ⟨rfl, ?_⟩; intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl <;> omega
   · have hh' := hSM h hh qk hqk qv hqv h' hst
-    refine ⟨rfl, ?_⟩; simp only [List.mem_cons, List.not_mem_nil, or_false]
-    rintro (rfl | rfl | rfl | rfl | rfl | rfl) <;> omega
+    refine ⟨rfl, ?_⟩; intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl <;> omega
   · have hq := hFM h hh q hf
-    refine ⟨rfl, ?_⟩; simp only [List.mem_cons, List.not_mem_nil, or_false]
-    rintro (rfl | rfl | rfl | rfl | rfl | rfl) <;> try exact h01 _
-    all_goals omega
+    refine ⟨rfl, ?_⟩; intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl <;> first | exact h01 _ | omega
+
+private theorem row_idx_eq {r1 r2 : List Nat} (h : r1 = r2) (i : Nat) : r1[i]? = r2[i]? := by
+  rw [h]
 
 theorem cborAutTransitionRows_nodup (A : CborTreeAut) :
     (cborAutTransitionRows A).Nodup := by
@@ -1239,23 +1316,23 @@ theorem cborAutTransitionRows_nodup (A : CborTreeAut) :
       (A.leafDelta s).map fun q => [0, s, 0, 0, q, if A.acc q then 1 else 0]).Nodup :=
     nodup_filterMap_inj _ List.nodup_range fun a _ b _ _ h1 h2 => by
       simp only [Option.map_eq_some_iff] at h1 h2
-      rcases h1 with ⟨_, _, rfl⟩; rcases h2 with ⟨_, _, hEq⟩; injection hEq with _ hEq'; injection hEq'
+      rcases h1 with ⟨_, _, rfl⟩; rcases h2 with ⟨_, _, hEq⟩; have e := row_idx_eq hEq 1; simp at e; omega
   have hNd2 : ((List.range A.numH).flatMap fun h => (List.range A.numQ).filterMap fun q =>
       (A.hstepArr h q).map fun h' => [2, h, q, 0, h', 0]).Nodup :=
     nodup_flatMap_inj _ List.nodup_range
       (fun h _ => nodup_filterMap_inj _ List.nodup_range fun q1 _ q2 _ _ h1 h2 => by
         simp only [Option.map_eq_some_iff] at h1 h2
         rcases h1 with ⟨_, _, rfl⟩; rcases h2 with ⟨_, _, hEq⟩
-        injection hEq with _ e1; injection e1 with _ e2; injection e2)
+        have e := row_idx_eq hEq 2; simp at e; omega)
       (fun h1 _ h2 _ _ m1 m2 => by
         simp only [List.mem_filterMap, Option.map_eq_some_iff] at m1 m2
         rcases m1 with ⟨_, _, _, _, rfl⟩; rcases m2 with ⟨_, _, _, _, hEq⟩
-        injection hEq with _ e1; injection e1)
+        have e := row_idx_eq hEq 1; simp at e; omega)
   have hNd3 : ((List.range A.numH).filterMap fun h =>
       (A.hfinalArr h).map fun q => [3, h, 0, 0, q, if A.acc q then 1 else 0]).Nodup :=
     nodup_filterMap_inj _ List.nodup_range fun a _ b _ _ h1 h2 => by
       simp only [Option.map_eq_some_iff] at h1 h2
-      rcases h1 with ⟨_, _, rfl⟩; rcases h2 with ⟨_, _, hEq⟩; injection hEq with _ e1; injection e1
+      rcases h1 with ⟨_, _, rfl⟩; rcases h2 with ⟨_, _, hEq⟩; have e := row_idx_eq hEq 1; simp at e; omega
   have hNd5 : ((List.range A.numH).flatMap fun h => (List.range A.numQ).flatMap fun qk =>
       (List.range A.numQ).filterMap fun qv => (A.hstepMap h qk qv).map fun h' => [5, h, qk, qv, h', 0]).Nodup :=
     nodup_flatMap_inj _ List.nodup_range
@@ -1263,20 +1340,20 @@ theorem cborAutTransitionRows_nodup (A : CborTreeAut) :
         (fun qk _ => nodup_filterMap_inj _ List.nodup_range fun qv1 _ qv2 _ _ h1 h2 => by
           simp only [Option.map_eq_some_iff] at h1 h2
           rcases h1 with ⟨_, _, rfl⟩; rcases h2 with ⟨_, _, hEq⟩
-          injection hEq with _ e1; injection e1 with _ e2; injection e2 with _ e3; injection e3)
+          have e := row_idx_eq hEq 3; simp at e; omega)
         (fun qk1 _ qk2 _ _ m1 m2 => by
           simp only [List.mem_filterMap, Option.map_eq_some_iff] at m1 m2
           rcases m1 with ⟨_, _, _, _, rfl⟩; rcases m2 with ⟨_, _, _, _, hEq⟩
-          injection hEq with _ e1; injection e1 with _ e2; injection e2))
+          have e := row_idx_eq hEq 2; simp at e; omega))
       (fun h1 _ h2 _ _ m1 m2 => by
         simp only [List.mem_flatMap, List.mem_filterMap, Option.map_eq_some_iff] at m1 m2
         rcases m1 with ⟨_, _, _, _, _, _, rfl⟩; rcases m2 with ⟨_, _, _, _, _, _, hEq⟩
-        injection hEq with _ e1; injection e1)
+        have e := row_idx_eq hEq 1; simp at e; omega)
   have hNd6 : ((List.range A.numH).filterMap fun h =>
       (A.hfinalMap h).map fun q => [6, h, 0, 0, q, if A.acc q then 1 else 0]).Nodup :=
     nodup_filterMap_inj _ List.nodup_range fun a _ b _ _ h1 h2 => by
       simp only [Option.map_eq_some_iff] at h1 h2
-      rcases h1 with ⟨_, _, rfl⟩; rcases h2 with ⟨_, _, hEq⟩; injection hEq with _ e1; injection e1
+      rcases h1 with ⟨_, _, rfl⟩; rcases h2 with ⟨_, _, hEq⟩; have e := row_idx_eq hEq 1; simp at e; omega
   have hT0 : ∀ r ∈ (List.range A.numLeafSym).filterMap (fun s =>
       (A.leafDelta s).map fun q => [0, s, 0, 0, q, if A.acc q then 1 else 0]), r.head? = some 0 := by
     intro r hr; simp only [List.mem_filterMap, Option.map_eq_some_iff] at hr
@@ -1302,33 +1379,39 @@ theorem cborAutTransitionRows_nodup (A : CborTreeAut) :
       (A.hfinalMap h).map fun q => [6, h, 0, 0, q, if A.acc q then 1 else 0]), r.head? = some 6 := by
     intro r hr; simp only [List.mem_filterMap, Option.map_eq_some_iff] at hr
     rcases hr with ⟨_, _, _, _, rfl⟩; rfl
-  repeat' rw [List.nodup_append]
-  refine ⟨⟨⟨⟨⟨⟨hNd0, List.nodup_singleton _, ?_⟩, hNd2, ?_⟩, hNd3, ?_⟩, List.nodup_singleton _, ?_⟩, hNd5, ?_⟩, hNd6, ?_⟩
-  · intro r hL hR; have e := (hT0 r hL).symm.trans (hT1 r hR); cases e
-  · intro r hL hR; rcases List.mem_append.mp hL with h | h
-    · have e := (hT0 r h).symm.trans (hT2 r hR); cases e
-    · have e := (hT1 r h).symm.trans (hT2 r hR); cases e
-  · intro r hL hR; rcases List.mem_append.mp hL with hL | h
-    · rcases List.mem_append.mp hL with h | h
-      · have e := (hT0 r h).symm.trans (hT3 r hR); cases e
-      · have e := (hT1 r h).symm.trans (hT3 r hR); cases e
-    · have e := (hT2 r h).symm.trans (hT3 r hR); cases e
-  · intro r hL hR; rcases List.mem_append.mp hL with hL | h
-    · rcases List.mem_append.mp hL with hL | h
-      · rcases List.mem_append.mp hL with h | h
-        · have e := (hT0 r h).symm.trans (hT4 r hR); cases e
-        · have e := (hT1 r h).symm.trans (hT4 r hR); cases e
-      · have e := (hT2 r h).symm.trans (hT4 r hR); cases e
-    · have e := (hT3 r h).symm.trans (hT4 r hR); cases e
-  · intro r hL hR; rcases List.mem_append.mp hL with hL | h
-    · rcases List.mem_append.mp hL with hL | h
+  have hNd1 : ([[1, 0, 0, 0, A.hstartArr, 0]] : List (List Nat)).Nodup := by simp
+  have hNd4 : ([[4, 0, 0, 0, A.hstartMap, 0]] : List (List Nat)).Nodup := by simp
+  apply nodup_append_of_disj ?_ hNd6 ?_
+  · apply nodup_append_of_disj ?_ hNd5 ?_
+    · apply nodup_append_of_disj ?_ hNd4 ?_
+      · apply nodup_append_of_disj ?_ hNd3 ?_
+        · apply nodup_append_of_disj ?_ hNd2 ?_
+          · exact nodup_append_of_disj hNd0 hNd1 fun r hL hR => by
+              have e := (hT0 r hL).symm.trans (hT1 r hR); cases e
+          · intro r hL hR; rcases List.mem_append.mp hL with h | h
+            · have e := (hT0 r h).symm.trans (hT2 r hR); cases e
+            · have e := (hT1 r h).symm.trans (hT2 r hR); cases e
+        · intro r hL hR; rcases List.mem_append.mp hL with hL | h
+          · rcases List.mem_append.mp hL with h | h
+            · have e := (hT0 r h).symm.trans (hT3 r hR); cases e
+            · have e := (hT1 r h).symm.trans (hT3 r hR); cases e
+          · have e := (hT2 r h).symm.trans (hT3 r hR); cases e
+      · intro r hL hR; rcases List.mem_append.mp hL with hL | h
+        · rcases List.mem_append.mp hL with hL | h
+          · rcases List.mem_append.mp hL with h | h
+            · have e := (hT0 r h).symm.trans (hT4 r hR); cases e
+            · have e := (hT1 r h).symm.trans (hT4 r hR); cases e
+          · have e := (hT2 r h).symm.trans (hT4 r hR); cases e
+        · have e := (hT3 r h).symm.trans (hT4 r hR); cases e
+    · intro r hL hR; rcases List.mem_append.mp hL with hL | h
       · rcases List.mem_append.mp hL with hL | h
-        · rcases List.mem_append.mp hL with h | h
-          · have e := (hT0 r h).symm.trans (hT5 r hR); cases e
-          · have e := (hT1 r h).symm.trans (hT5 r hR); cases e
-        · have e := (hT2 r h).symm.trans (hT5 r hR); cases e
-      · have e := (hT3 r h).symm.trans (hT5 r hR); cases e
-    · have e := (hT4 r h).symm.trans (hT5 r hR); cases e
+        · rcases List.mem_append.mp hL with hL | h
+          · rcases List.mem_append.mp hL with h | h
+            · have e := (hT0 r h).symm.trans (hT5 r hR); cases e
+            · have e := (hT1 r h).symm.trans (hT5 r hR); cases e
+          · have e := (hT2 r h).symm.trans (hT5 r hR); cases e
+        · have e := (hT3 r h).symm.trans (hT5 r hR); cases e
+      · have e := (hT4 r h).symm.trans (hT5 r hR); cases e
   · intro r hL hR; rcases List.mem_append.mp hL with hL | h
     · rcases List.mem_append.mp hL with hL | h
       · rcases List.mem_append.mp hL with hL | h
@@ -1380,37 +1463,14 @@ def honestCborTreeWitness (A : CborTreeAut) (logTraceRows : Nat) (v : Dcbor.Cbor
       else Fp61.ofNat 0
     else Fp61.ofNat 0
 
-private theorem padded_delta_mem (A : CborTreeAut) (logDeltaRows j : Nat) (hj : j < 1 <<< logDeltaRows) :
-    let rawRows := cborAutTransitionRows A
-    let padded := (List.range (1 <<< logDeltaRows)).map fun idx => rawRows[idx]?.getD [1, 0, 0, 0, A.hstartArr, 0]
-    padded[j]'(by simp [hj]) ∈ cborAutTransitionRows A := by
-  simp only [List.getElem_map, List.getElem_range]
-  by_cases hLt : j < (cborAutTransitionRows A).length
-  · simp [List.getElem?_eq_getElem hLt, List.getElem_mem]
-  · simp only [List.getElem?_eq_none (Nat.le_of_not_lt hLt), Option.getD_none]
-    exact (mem_cborAutTransitionRows_iff A _).mpr (.inr (.inl rfl))
 
-private theorem cbor_step_col_eval (A : CborTreeAut) (logT logD : Nat)
-    (pub w : TableAssignment) (r : Nat) :
-    let t := (compileCborTreeAutDescriptor A logT logD).tables[0]'(by decide)
-    evalEmitColAt pub w t r "idx" = Fp61.ofNat r ∧
-    evalEmitColAt pub w t r "live" = pub "cbor_step" "live" r ∧
-    evalEmitColAt pub w t r "is_root" = pub "cbor_step" "is_root" r ∧
-    evalEmitColAt pub w t r "push_wire" = pub "cbor_step" "push_wire" r ∧
-    evalEmitColAt pub w t r "tag" = pub "cbor_step" "tag" r ∧
-    evalEmitColAt pub w t r "sym" = pub "cbor_step" "sym" r ∧
-    evalEmitColAt pub w t r "has1" = pub "cbor_step" "has1" r ∧
-    evalEmitColAt pub w t r "src1" = pub "cbor_step" "src1" r ∧
-    evalEmitColAt pub w t r "has2" = pub "cbor_step" "has2" r ∧
-    evalEmitColAt pub w t r "src2" = pub "cbor_step" "src2" r ∧
-    evalEmitColAt pub w t r "has3" = pub "cbor_step" "has3" r ∧
-    evalEmitColAt pub w t r "src3" = pub "cbor_step" "src3" r ∧
-    evalEmitColAt pub w t r "arg1" = w "cbor_step" "arg1" r ∧
-    evalEmitColAt pub w t r "arg2" = w "cbor_step" "arg2" r ∧
-    evalEmitColAt pub w t r "arg3" = w "cbor_step" "arg3" r ∧
-    evalEmitColAt pub w t r "out_val" = w "cbor_step" "out_val" r ∧
-    evalEmitColAt pub w t r "out_acc" = w "cbor_step" "out_acc" r := by
-  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+private theorem take_succ_append {α : Type} :
+    ∀ (xs : List α) (k : Nat) (hk : k < xs.length), xs.take (k + 1) = xs.take k ++ [xs[k]]
+  | [], _, hk => by cases hk
+  | x :: _, 0, _ => rfl
+  | x :: xs, k + 1, hk => by
+    simp only [List.take_succ_cons, List.getElem_cons_succ, List.cons_append]
+    exact congrArg (x :: ·) (take_succ_append xs k (Nat.lt_of_succ_lt_succ hk))
 
 private theorem evalStepOps_from_steps (A : CborTreeAut) (ops : List CborStepSpec) (wVals : List Nat)
     (hLen : wVals.length = ops.length)
@@ -1418,18 +1478,731 @@ private theorem evalStepOps_from_steps (A : CborTreeAut) (ops : List CborStepSpe
       evalStepOps A [ops[r]] (wVals.take r) = some (wVals.take r ++ [wVals[r]'(by omega)])) :
     evalStepOps A ops [] = some wVals := by
   suffices ∀ k ≤ ops.length, evalStepOps A (ops.take k) [] = some (wVals.take k) by
-    simpa [List.take_of_length_le (Nat.le_refl _), List.take_of_length_le (Nat.le_of_eq hLen.symm)]
-      using this ops.length (Nat.le_refl _)
+    have hFull := this ops.length (Nat.le_refl _)
+    rwa [List.take_length, ← hLen, List.take_length] at hFull
   intro k hk
   induction k with
   | zero => rfl
   | succ k ih =>
     have hkLt : k < ops.length := Nat.lt_of_lt_of_le (Nat.lt_succ_self k) hk
-    have hTakeOp : ops.take (k + 1) = ops.take k ++ [ops[k]] := by simp [List.take_add_one, hkLt]
-    have hTakeW : wVals.take (k + 1) = wVals.take k ++ [wVals[k]'(by omega)] := by
-      simp [List.take_add_one, show k < wVals.length by omega]
-    rw [hTakeOp, hTakeW, evalStepOps_append, ih (Nat.le_of_lt hkLt), Option.bind_some]
+    rw [take_succ_append ops k hkLt, take_succ_append wVals k (by omega),
+        evalStepOps_append, ih (Nat.le_of_lt hkLt), Option.bind_some]
     exact hStep k hkLt
+
+/-! ### Small `Fp61` facts used by the gate arguments -/
+
+private theorem fp61_ofNat_zero : (Fp61.ofNat 0 : Fp61) = CommRingOps.zero := by
+  apply Fp61.ext; decide
+
+private theorem fp61_ofNat_one : (Fp61.ofNat 1 : Fp61) = CommRingOps.one := by
+  apply Fp61.ext; decide
+
+private theorem fp61_val_of_ofNat_eq {q : Nat} {x : Fp61} (hq : q < p61) (h : Fp61.ofNat q = x) :
+    x.val = q := by
+  rw [← h]; exact Nat.mod_eq_of_lt hq
+
+private theorem fp61_bool_ite (c : Prop) [Decidable c] :
+    Fp61.ofNat (if c then 1 else 0) = Fp61.ofNat 0 ∨ Fp61.ofNat (if c then 1 else 0) = Fp61.ofNat 1 := by
+  by_cases h : c
+  · exact .inr (by rw [ite_eq_left h])
+  · exact .inl (by rw [ite_eq_right h])
+
+private theorem fp61_bool_gate {x : Fp61} (hx : x = Fp61.ofNat 0 ∨ x = Fp61.ofNat 1) :
+    CommRingOps.mul x (CommRingOps.mul (CommRingOps.sub (Fp61.ofNat 1) x) CommRingOps.one) =
+      Fp61.ofNat 0 := by
+  rcases hx with rfl | rfl <;> decide
+
+private theorem fp61_zero_mul (b : Fp61) : CommRingOps.mul (Fp61.ofNat 0) b = Fp61.ofNat 0 := by
+  rw [fp61_ofNat_zero, LawfulCommRing.zero_mul]
+
+private theorem fp61_mul_sub_one_one (a c : Fp61) :
+    CommRingOps.mul a (CommRingOps.mul (CommRingOps.sub (Fp61.ofNat 1) (Fp61.ofNat 1)) c) =
+      Fp61.ofNat 0 := by
+  rw [fp61_ofNat_zero, LawfulCommRing.sub_self, LawfulCommRing.zero_mul, LawfulCommRing.mul_zero]
+
+private theorem fp61_mul_mul_sub_self (a b x : Fp61) :
+    CommRingOps.mul a (CommRingOps.mul b (CommRingOps.mul (CommRingOps.sub x x) CommRingOps.one)) =
+      Fp61.ofNat 0 := by
+  rw [fp61_ofNat_zero, LawfulCommRing.sub_self, LawfulCommRing.zero_mul, LawfulCommRing.mul_zero,
+    LawfulCommRing.mul_zero]
+
+private theorem fp61_mul_mul_zero (a b : Fp61) :
+    CommRingOps.mul a (CommRingOps.mul b (CommRingOps.mul (Fp61.ofNat 0) CommRingOps.one)) =
+      Fp61.ofNat 0 := by
+  rw [fp61_ofNat_zero, LawfulCommRing.zero_mul, LawfulCommRing.mul_zero, LawfulCommRing.mul_zero]
+
+private theorem fp61_leaf_gate_inv {x y : Fp61}
+    (h : CommRingOps.mul (Fp61.ofNat 1) (CommRingOps.mul (CommRingOps.sub (Fp61.ofNat 1) (Fp61.ofNat 0))
+      (CommRingOps.mul (CommRingOps.sub x y) CommRingOps.one)) = Fp61.ofNat 0) : x = y := by
+  rw [fp61_ofNat_one, fp61_ofNat_zero, LawfulCommRing.sub_zero, LawfulCommRing.one_mul,
+    LawfulCommRing.one_mul, LawfulCommRing.mul_one] at h
+  exact LawfulCommRing.eq_of_sub_eq_zero h
+
+private theorem fp61_root_gate_inv {y : Fp61}
+    (h : CommRingOps.mul (Fp61.ofNat 1) (CommRingOps.mul (CommRingOps.sub (Fp61.ofNat 1) y)
+      CommRingOps.one) = Fp61.ofNat 0) : y = Fp61.ofNat 1 := by
+  rw [fp61_ofNat_one, fp61_ofNat_zero, LawfulCommRing.one_mul, LawfulCommRing.mul_one] at h
+  rw [fp61_ofNat_one]
+  exact (LawfulCommRing.eq_of_sub_eq_zero h).symm
+
+/-! ### Generic `LinMem` collection lemmas -/
+
+private theorem linmemTermCollect_mem {d : CanonicalDescriptor} {pub : PublicAssign d}
+    {w : WitnessAssign d} {term : EmitLinMemTerm} {tups : List (List Fp61)}
+    (h : linmemTermCollect d pub w term = some tups) (tup : List Fp61) :
+    tup ∈ tups ↔ ∃ t, d.tables.find? (fun t' => t'.name == term.table) = some t ∧
+      ∃ r, r < 1 <<< t.logRows ∧
+        evalEmitExpr (evalEmitColAt pub w t r) term.multiplicity = Fp61.ofNat 1 ∧
+        tup = evalEmitTuple (evalEmitColAt pub w t r) term.tuple := by
+  unfold linmemTermCollect at h
+  cases hF : d.tables.find? (fun t' => t'.name == term.table) with
+  | none => rw [hF] at h; cases h
+  | some t =>
+    rw [hF] at h
+    dsimp only at h
+    split at h
+    · injection h with h; subst h
+      simp only [List.mem_map, List.mem_filter, List.mem_range, beq_iff_eq, Option.some.injEq]
+      constructor
+      · rintro ⟨r, ⟨hr, hm⟩, rfl⟩; exact ⟨t, rfl, r, hr, hm, rfl⟩
+      · rintro ⟨t', rfl, r, hr, hm, rfl⟩; exact ⟨r, ⟨hr, hm⟩, rfl⟩
+    · cases h
+
+private theorem linmemTermCollect_eq {d : CanonicalDescriptor} {pub : PublicAssign d}
+    {w : WitnessAssign d} {term : EmitLinMemTerm} {t : EmitTable}
+    (hFind : d.tables.find? (fun t' => t'.name == term.table) = some t)
+    (hBool : ∀ r, r < 1 <<< t.logRows →
+      evalEmitExpr (evalEmitColAt pub w t r) term.multiplicity = Fp61.ofNat 0 ∨
+      evalEmitExpr (evalEmitColAt pub w t r) term.multiplicity = Fp61.ofNat 1) :
+    linmemTermCollect d pub w term = some (((List.range (1 <<< t.logRows)).filter (fun r =>
+      evalEmitExpr (evalEmitColAt pub w t r) term.multiplicity == Fp61.ofNat 1)).map
+      (fun r => evalEmitTuple (evalEmitColAt pub w t r) term.tuple)) := by
+  unfold linmemTermCollect
+  rw [hFind]
+  dsimp only
+  split
+  · rfl
+  · rename_i hneg
+    exact absurd (List.all_eq_true.mpr fun r hr => by
+      rcases hBool r (List.mem_range.mp hr) with h | h <;> simp [h]) hneg
+
+private theorem collectLinMemOp_mem {d : CanonicalDescriptor} {pub : PublicAssign d}
+    {w : WitnessAssign d} (op : String) :
+    ∀ (terms : List EmitLinMemTerm) (L : List (List Fp61)),
+      collectLinMemOp d pub w op terms = some L → ∀ tup : List Fp61, tup ∈ L ↔
+        ∃ term, term ∈ terms ∧ term.op = op ∧
+          ∃ t, d.tables.find? (fun t' => t'.name == term.table) = some t ∧
+            ∃ r, r < 1 <<< t.logRows ∧
+              evalEmitExpr (evalEmitColAt pub w t r) term.multiplicity = Fp61.ofNat 1 ∧
+              tup = evalEmitTuple (evalEmitColAt pub w t r) term.tuple
+  | [], L, h, tup => by
+    simp only [collectLinMemOp, Option.some.injEq] at h; subst h; simp
+  | term :: rest, L, h, tup => by
+    simp only [collectLinMemOp] at h
+    cases hT : linmemTermCollect d pub w term <;>
+      cases hR : collectLinMemOp d pub w op rest <;> rw [hT, hR] at h
+    · cases h
+    · cases h
+    · cases h
+    · rename_i tups restTups
+      dsimp only at h
+      have ih := collectLinMemOp_mem op rest restTups hR tup
+      have hQ := linmemTermCollect_mem hT tup
+      by_cases hop : term.op = op
+      · have hb : (term.op == op) = true := beq_iff_eq.mpr hop
+        rw [ite_eq_left hb] at h; injection h with h; subst h
+        rw [List.mem_append, ih, hQ]
+        constructor
+        · rintro (hq | ⟨t2, ht2, hop2, hq2⟩)
+          · exact ⟨term, List.mem_cons_self, hop, hq⟩
+          · exact ⟨t2, List.mem_cons_of_mem _ ht2, hop2, hq2⟩
+        · rintro ⟨t2, ht2, hop2, hq2⟩
+          rcases List.mem_cons.mp ht2 with heq | ht2
+          · subst heq; exact .inl hq2
+          · exact .inr ⟨t2, ht2, hop2, hq2⟩
+      · have hb : ¬ (term.op == op) = true := fun hc => hop (beq_iff_eq.mp hc)
+        rw [ite_eq_right hb] at h; injection h with h; subst h
+        rw [ih]
+        constructor
+        · rintro ⟨t2, ht2, hop2, hq2⟩
+          exact ⟨t2, List.mem_cons_of_mem _ ht2, hop2, hq2⟩
+        · rintro ⟨t2, ht2, hop2, hq2⟩
+          rcases List.mem_cons.mp ht2 with heq | ht2
+          · subst heq; exact absurd hop2 hop
+          · exact ⟨t2, ht2, hop2, hq2⟩
+
+private theorem collectLinMemOp_cons_pos {d : CanonicalDescriptor} {pub : PublicAssign d}
+    {w : WitnessAssign d} {op : String} {term : EmitLinMemTerm} {rest : List EmitLinMemTerm}
+    {tups restTups : List (List Fp61)}
+    (hT : linmemTermCollect d pub w term = some tups)
+    (hR : collectLinMemOp d pub w op rest = some restTups) (hop : term.op = op) :
+    collectLinMemOp d pub w op (term :: rest) = some (tups ++ restTups) := by
+  simp only [collectLinMemOp, hT, hR]
+  rw [ite_eq_left (beq_iff_eq.mpr hop)]
+
+private theorem collectLinMemOp_cons_neg {d : CanonicalDescriptor} {pub : PublicAssign d}
+    {w : WitnessAssign d} {op : String} {term : EmitLinMemTerm} {rest : List EmitLinMemTerm}
+    {tups restTups : List (List Fp61)}
+    (hT : linmemTermCollect d pub w term = some tups)
+    (hR : collectLinMemOp d pub w op rest = some restTups) (hop : term.op ≠ op) :
+    collectLinMemOp d pub w op (term :: rest) = some restTups := by
+  simp only [collectLinMemOp, hT, hR]
+  rw [ite_eq_right (fun hc => hop (beq_iff_eq.mp hc))]
+
+private theorem linmemBusSat_of_counts {d : CanonicalDescriptor} {pub : PublicAssign d}
+    {w : WitnessAssign d} {b : EmitLinMemBus} {pushes pops : List (List Fp61)}
+    (hOps : b.terms.all (fun tm => tm.op == "push" || tm.op == "pop") = true)
+    (hPush : collectLinMemOp d pub w "push" b.terms = some pushes)
+    (hPop : collectLinMemOp d pub w "pop" b.terms = some pops)
+    (hCnt : ∀ tup : List Fp61, pushes.count tup = pops.count tup) :
+    linmemBusSat d pub w b = true := by
+  unfold linmemBusSat
+  rw [hOps, hPush, hPop]
+  exact (Bool.true_and _).trans (List.all_eq_true.mpr fun tup _ => decide_eq_true (hCnt tup))
+
+/-! ### Named pieces of `compileCborTreeAutDescriptor` -/
+
+private def cborStepTbl (A : CborTreeAut) (logT logD : Nat) : EmitTable :=
+  (compileCborTreeAutDescriptor A logT logD).tables[0]'(by simp [compileCborTreeAutDescriptor])
+
+private def cborDeltaTbl (A : CborTreeAut) (logT logD : Nat) : EmitTable :=
+  (compileCborTreeAutDescriptor A logT logD).tables[1]'(by simp [compileCborTreeAutDescriptor])
+
+private theorem cbor_find_step (A : CborTreeAut) (logT logD : Nat) :
+    (compileCborTreeAutDescriptor A logT logD).tables.find? (fun t => t.name == "cbor_step") = some (cborStepTbl A logT logD) := rfl
+
+private theorem cbor_find_delta (A : CborTreeAut) (logT logD : Nat) :
+    (compileCborTreeAutDescriptor A logT logD).tables.find? (fun t => t.name == "aut_delta") = some (cborDeltaTbl A logT logD) := rfl
+
+private theorem cborStepTbl_logRows (A : CborTreeAut) (logT logD : Nat) : (cborStepTbl A logT logD).logRows = logT := rfl
+
+private theorem cborDeltaTbl_logRows (A : CborTreeAut) (logT logD : Nat) : (cborDeltaTbl A logT logD).logRows = logD := rfl
+
+/-- Column-by-column evaluation of the `"cbor_step"` table at row `r`. -/
+private structure CborStepColSpec (d : CanonicalDescriptor) (pub w : TableAssignment) (t : EmitTable)
+    (r : Nat) : Prop where
+  idx : evalEmitColAt (d := d) pub w t r "idx" = Fp61.ofNat r
+  live : evalEmitColAt (d := d) pub w t r "live" = pub "cbor_step" "live" r
+  is_root : evalEmitColAt (d := d) pub w t r "is_root" = pub "cbor_step" "is_root" r
+  push_wire : evalEmitColAt (d := d) pub w t r "push_wire" = pub "cbor_step" "push_wire" r
+  tag : evalEmitColAt (d := d) pub w t r "tag" = pub "cbor_step" "tag" r
+  sym : evalEmitColAt (d := d) pub w t r "sym" = pub "cbor_step" "sym" r
+  has1 : evalEmitColAt (d := d) pub w t r "has1" = pub "cbor_step" "has1" r
+  src1 : evalEmitColAt (d := d) pub w t r "src1" = pub "cbor_step" "src1" r
+  has2 : evalEmitColAt (d := d) pub w t r "has2" = pub "cbor_step" "has2" r
+  src2 : evalEmitColAt (d := d) pub w t r "src2" = pub "cbor_step" "src2" r
+  has3 : evalEmitColAt (d := d) pub w t r "has3" = pub "cbor_step" "has3" r
+  src3 : evalEmitColAt (d := d) pub w t r "src3" = pub "cbor_step" "src3" r
+  arg1 : evalEmitColAt (d := d) pub w t r "arg1" = w "cbor_step" "arg1" r
+  arg2 : evalEmitColAt (d := d) pub w t r "arg2" = w "cbor_step" "arg2" r
+  arg3 : evalEmitColAt (d := d) pub w t r "arg3" = w "cbor_step" "arg3" r
+  out_val : evalEmitColAt (d := d) pub w t r "out_val" = w "cbor_step" "out_val" r
+  out_acc : evalEmitColAt (d := d) pub w t r "out_acc" = w "cbor_step" "out_acc" r
+
+private theorem cbor_step_col_eval (A : CborTreeAut) (logT logD : Nat)
+    (pub w : TableAssignment) (r : Nat) : CborStepColSpec (compileCborTreeAutDescriptor A logT logD) pub w (cborStepTbl A logT logD) r :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private def cborPaddedRows (A : CborTreeAut) (logD : Nat) : List (List Nat) :=
+  (List.range (1 <<< logD)).map fun idx =>
+    (cborAutTransitionRows A)[idx]?.getD [1, 0, 0, 0, A.hstartArr, 0]
+
+private theorem cborPaddedRows_getElem? (A : CborTreeAut) (logD j : Nat) (hj : j < 1 <<< logD) :
+    ∃ row, (cborPaddedRows A logD)[j]? = some row ∧ row ∈ cborAutTransitionRows A ∧
+      (j < (cborAutTransitionRows A).length → (cborAutTransitionRows A)[j]? = some row) := by
+  by_cases hLt : j < (cborAutTransitionRows A).length
+  · refine ⟨(cborAutTransitionRows A)[j], ?_, List.getElem_mem hLt,
+      fun _ => List.getElem?_eq_getElem hLt⟩
+    simp [cborPaddedRows, List.getElem?_map, List.getElem?_range hj, List.getElem?_eq_getElem hLt]
+  · refine ⟨[1, 0, 0, 0, A.hstartArr, 0], ?_,
+      (mem_cborAutTransitionRows_iff A _).mpr (.inr (.inl rfl)), fun h => absurd h hLt⟩
+    simp [cborPaddedRows, List.getElem?_map, List.getElem?_range hj,
+      List.getElem?_eq_none (Nat.le_of_not_lt hLt)]
+
+private theorem cbor_delta_col_eval (A : CborTreeAut) (logT logD : Nat)
+    (pub w : TableAssignment) (j : Nat) :
+    evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborDeltaTbl A logT logD) j "tag" =
+      Fp61.ofNat (((cborPaddedRows A logD).map fun r => r[0]?.getD 0)[j]?.getD 0) ∧
+    evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborDeltaTbl A logT logD) j "a1" =
+      Fp61.ofNat (((cborPaddedRows A logD).map fun r => r[1]?.getD 0)[j]?.getD 0) ∧
+    evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborDeltaTbl A logT logD) j "a2" =
+      Fp61.ofNat (((cborPaddedRows A logD).map fun r => r[2]?.getD 0)[j]?.getD 0) ∧
+    evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborDeltaTbl A logT logD) j "a3" =
+      Fp61.ofNat (((cborPaddedRows A logD).map fun r => r[3]?.getD 0)[j]?.getD 0) ∧
+    evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborDeltaTbl A logT logD) j "out_val" =
+      Fp61.ofNat (((cborPaddedRows A logD).map fun r => r[4]?.getD 0)[j]?.getD 0) ∧
+    evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborDeltaTbl A logT logD) j "out_acc" =
+      Fp61.ofNat (((cborPaddedRows A logD).map fun r => r[5]?.getD 0)[j]?.getD 0) ∧
+    evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborDeltaTbl A logT logD) j "m" = w "aut_delta" "m" j :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private def cborPull : EmitLogUpPull :=
+  { name := "cbor_aut_delta"
+    source := "cbor_step"
+    target := "aut_delta"
+    selector := .col "live"
+    multiplicity := "m"
+    sourceTuple := [.col "tag", .col "arg1", .col "arg2", .col "arg3", .col "out_val", .col "out_acc"]
+    targetTuple := [.col "tag", .col "a1", .col "a2", .col "a3", .col "out_val", .col "out_acc"] }
+
+private theorem cborPull_mem (A : CborTreeAut) (logT logD : Nat) : cborPull ∈ (compileCborTreeAutDescriptor A logT logD).logupPulls :=
+  List.mem_singleton.mpr rfl
+
+private theorem cbor_delta_tuple_eval (A : CborTreeAut) (hBnd : A.BoundedFp61) (logT logD : Nat)
+    (pub w : TableAssignment) (j : Nat) (hj : j < 1 <<< logD) :
+    ∃ row, row ∈ cborAutTransitionRows A ∧
+      (j < (cborAutTransitionRows A).length → (cborAutTransitionRows A)[j]? = some row) ∧
+      evalEmitTuple (evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborDeltaTbl A logT logD) j) cborPull.targetTuple =
+        row.map Fp61.ofNat := by
+  obtain ⟨row, hGet, hMem, hRaw⟩ := cborPaddedRows_getElem? A logD j hj
+  obtain ⟨hLen6, _⟩ := cborAutTransitionRows_bounds hBnd row hMem
+  obtain ⟨e0, e1, e2, e3, e4, e5, _⟩ := cbor_delta_col_eval A logT logD pub w j
+  refine ⟨row, hMem, hRaw, ?_⟩
+  simp only [cborPull, evalEmitTuple, List.map_cons, List.map_nil, evalEmitExpr]
+  rw [e0, e1, e2, e3, e4, e5]
+  rcases row with _ | ⟨c0, _ | ⟨c1, _ | ⟨c2, _ | ⟨c3, _ | ⟨c4, _ | ⟨c5, _ | ⟨c6, tl⟩⟩⟩⟩⟩⟩⟩ <;>
+    simp at hLen6
+  simp [List.getElem?_map, hGet]
+
+private def cborLeafGate : EmitPolyGate :=
+  { name := "leaf_sym_bind"
+    table := "cbor_step"
+    expr := .mul [.col "live", .sub (.const 1) (.col "has1"), .sub (.col "arg1") (.col "sym")] }
+
+private def cborRootGate : EmitPolyGate :=
+  { name := "root_accepts"
+    table := "cbor_step"
+    expr := .mul [.col "is_root", .sub (.const 1) (.col "out_acc")] }
+
+private theorem cborLeafGate_mem (A : CborTreeAut) (logT logD : Nat) :
+    cborLeafGate ∈ (compileCborTreeAutDescriptor A logT logD).polyGates := by
+  simp [compileCborTreeAutDescriptor, cborLeafGate]
+
+private theorem cborRootGate_mem (A : CborTreeAut) (logT logD : Nat) :
+    cborRootGate ∈ (compileCborTreeAutDescriptor A logT logD).polyGates := by
+  simp [compileCborTreeAutDescriptor, cborRootGate]
+
+private theorem cbor_gate_row {A : CborTreeAut} {logT logD : Nat} {pub w : TableAssignment}
+    {g : EmitPolyGate} (hSat : Sat (compileCborTreeAutDescriptor A logT logD) pub w) (hg : g ∈ (compileCborTreeAutDescriptor A logT logD).polyGates)
+    (hTbl : g.table = "cbor_step") (r : Nat) (hr : r < 1 <<< logT) :
+    evalEmitExpr (evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborStepTbl A logT logD) r) g.expr = Fp61.ofNat 0 := by
+  have h := hSat.1 g hg
+  unfold polyGateSat at h
+  rw [hTbl, cbor_find_step] at h
+  exact beq_iff_eq.mp (List.all_eq_true.mp h r (List.mem_range.mpr hr))
+
+private theorem cbor_gate_sat_of_rows {A : CborTreeAut} {logT logD : Nat} {pub w : TableAssignment}
+    {g : EmitPolyGate} (hTbl : g.table = "cbor_step")
+    (h : ∀ r, r < 1 <<< logT →
+      evalEmitExpr (evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborStepTbl A logT logD) r) g.expr = Fp61.ofNat 0) :
+    polyGateSat (compileCborTreeAutDescriptor A logT logD) pub w g = true := by
+  unfold polyGateSat
+  rw [hTbl, cbor_find_step]
+  exact List.all_eq_true.mpr fun r hr => beq_iff_eq.mpr (h r (List.mem_range.mp hr))
+
+private def cborPushTerm : EmitLinMemTerm :=
+  { op := "push"
+    table := "cbor_step"
+    multiplicity := .col "push_wire"
+    tuple := [.col "idx", .col "out_val"] }
+
+private def cborPopTerm (colH colS colA : String) : EmitLinMemTerm :=
+  { op := "pop"
+    table := "cbor_step"
+    multiplicity := .col colH
+    tuple := [.col colS, .col colA] }
+
+private def cborWireBus : EmitLinMemBus :=
+  { name := "tree_wires"
+    terms := [cborPushTerm, cborPopTerm "has1" "src1" "arg1", cborPopTerm "has2" "src2" "arg2",
+      cborPopTerm "has3" "src3" "arg3"] }
+
+private theorem cborWireBus_mem (A : CborTreeAut) (logT logD : Nat) :
+    cborWireBus ∈ (compileCborTreeAutDescriptor A logT logD).linmemBuses :=
+  List.mem_singleton.mpr rfl
+
+private theorem cbor_push_mult (A : CborTreeAut) (logT logD : Nat) (pub w : TableAssignment) (r : Nat) :
+    evalEmitExpr (evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborStepTbl A logT logD) r) cborPushTerm.multiplicity =
+      pub "cbor_step" "push_wire" r := by
+  simp only [cborPushTerm, evalEmitExpr]
+  exact (cbor_step_col_eval A logT logD pub w r).push_wire
+
+private theorem cbor_push_tup (A : CborTreeAut) (logT logD : Nat) (pub w : TableAssignment) (r : Nat) :
+    evalEmitTuple (evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborStepTbl A logT logD) r) cborPushTerm.tuple =
+      [Fp61.ofNat r, w "cbor_step" "out_val" r] := by
+  simp only [cborPushTerm, evalEmitTuple, List.map_cons, List.map_nil, evalEmitExpr]
+  rw [(cbor_step_col_eval A logT logD pub w r).idx, (cbor_step_col_eval A logT logD pub w r).out_val]
+
+private theorem cbor_pop1_mult (A : CborTreeAut) (logT logD : Nat) (pub w : TableAssignment) (r : Nat) :
+    evalEmitExpr (evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborStepTbl A logT logD) r)
+      (cborPopTerm "has1" "src1" "arg1").multiplicity = pub "cbor_step" "has1" r := by
+  simp only [cborPopTerm, evalEmitExpr]
+  exact (cbor_step_col_eval A logT logD pub w r).has1
+
+private theorem cbor_pop1_tup (A : CborTreeAut) (logT logD : Nat) (pub w : TableAssignment) (r : Nat) :
+    evalEmitTuple (evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborStepTbl A logT logD) r)
+      (cborPopTerm "has1" "src1" "arg1").tuple =
+      [pub "cbor_step" "src1" r, w "cbor_step" "arg1" r] := by
+  simp only [cborPopTerm, evalEmitTuple, List.map_cons, List.map_nil, evalEmitExpr]
+  rw [(cbor_step_col_eval A logT logD pub w r).src1, (cbor_step_col_eval A logT logD pub w r).arg1]
+
+private theorem cbor_pop1_mem {A : CborTreeAut} {logT logD : Nat} {pub w : TableAssignment}
+    {pops : List (List Fp61)}
+    (hPop : collectLinMemOp (compileCborTreeAutDescriptor A logT logD) pub w "pop" cborWireBus.terms = some pops)
+    (r : Nat) (hr : r < 1 <<< logT) (hH : pub "cbor_step" "has1" r = Fp61.ofNat 1) :
+    [pub "cbor_step" "src1" r, w "cbor_step" "arg1" r] ∈ pops := by
+  refine (collectLinMemOp_mem "pop" _ _ hPop _).mpr
+    ⟨cborPopTerm "has1" "src1" "arg1", ?_, rfl, (cborStepTbl A logT logD), cbor_find_step A logT logD, r, hr, ?_, ?_⟩
+  · simp [cborWireBus]
+  · rw [cbor_pop1_mult]; exact hH
+  · rw [cbor_pop1_tup]
+
+private theorem cbor_pop2_mult (A : CborTreeAut) (logT logD : Nat) (pub w : TableAssignment) (r : Nat) :
+    evalEmitExpr (evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborStepTbl A logT logD) r)
+      (cborPopTerm "has2" "src2" "arg2").multiplicity = pub "cbor_step" "has2" r := by
+  simp only [cborPopTerm, evalEmitExpr]
+  exact (cbor_step_col_eval A logT logD pub w r).has2
+
+private theorem cbor_pop2_tup (A : CborTreeAut) (logT logD : Nat) (pub w : TableAssignment) (r : Nat) :
+    evalEmitTuple (evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborStepTbl A logT logD) r)
+      (cborPopTerm "has2" "src2" "arg2").tuple =
+      [pub "cbor_step" "src2" r, w "cbor_step" "arg2" r] := by
+  simp only [cborPopTerm, evalEmitTuple, List.map_cons, List.map_nil, evalEmitExpr]
+  rw [(cbor_step_col_eval A logT logD pub w r).src2, (cbor_step_col_eval A logT logD pub w r).arg2]
+
+private theorem cbor_pop2_mem {A : CborTreeAut} {logT logD : Nat} {pub w : TableAssignment}
+    {pops : List (List Fp61)}
+    (hPop : collectLinMemOp (compileCborTreeAutDescriptor A logT logD) pub w "pop" cborWireBus.terms = some pops)
+    (r : Nat) (hr : r < 1 <<< logT) (hH : pub "cbor_step" "has2" r = Fp61.ofNat 1) :
+    [pub "cbor_step" "src2" r, w "cbor_step" "arg2" r] ∈ pops := by
+  refine (collectLinMemOp_mem "pop" _ _ hPop _).mpr
+    ⟨cborPopTerm "has2" "src2" "arg2", ?_, rfl, (cborStepTbl A logT logD), cbor_find_step A logT logD, r, hr, ?_, ?_⟩
+  · simp [cborWireBus]
+  · rw [cbor_pop2_mult]; exact hH
+  · rw [cbor_pop2_tup]
+
+private theorem cbor_pop3_mult (A : CborTreeAut) (logT logD : Nat) (pub w : TableAssignment) (r : Nat) :
+    evalEmitExpr (evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborStepTbl A logT logD) r)
+      (cborPopTerm "has3" "src3" "arg3").multiplicity = pub "cbor_step" "has3" r := by
+  simp only [cborPopTerm, evalEmitExpr]
+  exact (cbor_step_col_eval A logT logD pub w r).has3
+
+private theorem cbor_pop3_tup (A : CborTreeAut) (logT logD : Nat) (pub w : TableAssignment) (r : Nat) :
+    evalEmitTuple (evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborStepTbl A logT logD) r)
+      (cborPopTerm "has3" "src3" "arg3").tuple =
+      [pub "cbor_step" "src3" r, w "cbor_step" "arg3" r] := by
+  simp only [cborPopTerm, evalEmitTuple, List.map_cons, List.map_nil, evalEmitExpr]
+  rw [(cbor_step_col_eval A logT logD pub w r).src3, (cbor_step_col_eval A logT logD pub w r).arg3]
+
+private theorem cbor_pop3_mem {A : CborTreeAut} {logT logD : Nat} {pub w : TableAssignment}
+    {pops : List (List Fp61)}
+    (hPop : collectLinMemOp (compileCborTreeAutDescriptor A logT logD) pub w "pop" cborWireBus.terms = some pops)
+    (r : Nat) (hr : r < 1 <<< logT) (hH : pub "cbor_step" "has3" r = Fp61.ofNat 1) :
+    [pub "cbor_step" "src3" r, w "cbor_step" "arg3" r] ∈ pops := by
+  refine (collectLinMemOp_mem "pop" _ _ hPop _).mpr
+    ⟨cborPopTerm "has3" "src3" "arg3", ?_, rfl, (cborStepTbl A logT logD), cbor_find_step A logT logD, r, hr, ?_, ?_⟩
+  · simp [cborWireBus]
+  · rw [cbor_pop3_mult]; exact hH
+  · rw [cbor_pop3_tup]
+
+private theorem cbor_push_mem_inv {A : CborTreeAut} {logT logD : Nat} {pub w : TableAssignment}
+    {pushes : List (List Fp61)}
+    (hPush : collectLinMemOp (compileCborTreeAutDescriptor A logT logD) pub w "push" cborWireBus.terms = some pushes)
+    {tup : List Fp61} (h : tup ∈ pushes) :
+    ∃ k, k < 1 <<< logT ∧ tup = [Fp61.ofNat k, w "cbor_step" "out_val" k] := by
+  obtain ⟨term, hMem, hOp, t, hFind, k, hk, _, hTup⟩ := (collectLinMemOp_mem "push" _ _ hPush tup).mp h
+  simp only [cborWireBus, List.mem_cons, List.not_mem_nil, or_false] at hMem
+  rcases hMem with rfl | rfl | rfl | rfl
+  · have hT : t = (cborStepTbl A logT logD) := Option.some.inj (hFind.symm.trans (cbor_find_step A logT logD))
+    subst hT
+    exact ⟨k, hk, hTup.trans (cbor_push_tup A logT logD pub w k)⟩
+  · exact absurd hOp (by decide)
+  · exact absurd hOp (by decide)
+  · exact absurd hOp (by decide)
+
+/-! ### Row-level facts about `cborTreePub` and `honestCborTreeWitness` -/
+
+private structure CborPubRowSpec (pub : TableAssignment) (ops : List CborStepSpec) (r : Nat) : Prop where
+  live : pub "cbor_step" "live" r = Fp61.ofNat 1
+  is_root : pub "cbor_step" "is_root" r = Fp61.ofNat (if r + 1 = ops.length then 1 else 0)
+  push_wire : pub "cbor_step" "push_wire" r = Fp61.ofNat (if r + 1 < ops.length then 1 else 0)
+  tag : pub "cbor_step" "tag" r = Fp61.ofNat (ops[r]?.getD { tag := 0 }).tag
+  sym : pub "cbor_step" "sym" r = Fp61.ofNat (ops[r]?.getD { tag := 0 }).sym
+  has1 : pub "cbor_step" "has1" r = Fp61.ofNat (if (ops[r]?.getD { tag := 0 }).in1.isSome then 1 else 0)
+  src1 : pub "cbor_step" "src1" r = Fp61.ofNat ((ops[r]?.getD { tag := 0 }).in1.getD 0)
+  has2 : pub "cbor_step" "has2" r = Fp61.ofNat (if (ops[r]?.getD { tag := 0 }).in2.isSome then 1 else 0)
+  src2 : pub "cbor_step" "src2" r = Fp61.ofNat ((ops[r]?.getD { tag := 0 }).in2.getD 0)
+  has3 : pub "cbor_step" "has3" r = Fp61.ofNat (if (ops[r]?.getD { tag := 0 }).in3.isSome then 1 else 0)
+  src3 : pub "cbor_step" "src3" r = Fp61.ofNat ((ops[r]?.getD { tag := 0 }).in3.getD 0)
+
+private theorem cborTreePub_in (A : CborTreeAut) (logT : Nat) (v : Dcbor.Cbor) (r : Nat)
+    (hr : r < (linearizeCborFrom A 0 v).length) : CborPubRowSpec (cborTreePub A logT v) (linearizeCborFrom A 0 v) r := by
+  constructor <;> simp [cborTreePub, hr]
+
+private theorem cborTreePub_out (A : CborTreeAut) (logT : Nat) (v : Dcbor.Cbor) (r : Nat)
+    (hr : ¬ r < (linearizeCborFrom A 0 v).length) (col : String) : (cborTreePub A logT v) "cbor_step" col r = Fp61.ofNat 0 := by
+  simp [cborTreePub, hr]
+
+private theorem cborOpAt_eq (ops : List CborStepSpec) (r : Nat) (hr : r < ops.length) :
+    (ops[r]?.getD { tag := 0 }) = ops[r] := by
+  rw [List.getElem?_eq_getElem hr, Option.getD_some]
+
+/-- Soundness-side reading of `cbor_wire_eq`: popped `(src, arg)` pairs are pushed `(idx, out_val)` pairs. -/
+private theorem cbor_wire_eq (A : CborTreeAut) (logT logD : Nat) (hTraceLt : 1 <<< logT < p61)
+    (v : Dcbor.Cbor) (hFit : (linearizeCborFrom A 0 v).length ≤ 1 <<< logT) (w : TableAssignment)
+    (hSat : Sat (compileCborTreeAutDescriptor A logT logD) (cborTreePub A logT v) w) :
+    ∀ (r : Nat) (hr : r < (linearizeCborFrom A 0 v).length) (s : Nat),
+      ((linearizeCborFrom A 0 v)[r].in1 = some s → w "cbor_step" "arg1" r = w "cbor_step" "out_val" s) ∧
+      ((linearizeCborFrom A 0 v)[r].in2 = some s → w "cbor_step" "arg2" r = w "cbor_step" "out_val" s) ∧
+      ((linearizeCborFrom A 0 v)[r].in3 = some s → w "cbor_step" "arg3" r = w "cbor_step" "out_val" s) := by
+  obtain ⟨pushes, pops, hPush, hPop, hCnt, _⟩ :=
+    linmemBusSat_sound_counts (hSat.2.2.1 cborWireBus (cborWireBus_mem A logT logD))
+  have key : ∀ (a : Nat) (b : Fp61), a < p61 → [Fp61.ofNat a, b] ∈ pops →
+      b = w "cbor_step" "out_val" a := by
+    intro a b ha hIn
+    have hInPush : [Fp61.ofNat a, b] ∈ pushes :=
+      List.count_pos_iff.mp (by rw [hCnt]; exact List.count_pos_iff.mpr hIn)
+    obtain ⟨k, hk, hEq⟩ := cbor_push_mem_inv hPush hInPush
+    simp only [List.cons.injEq, and_true] at hEq
+    have hak : a = k := fp61_ofNat_inj_lt ha (Nat.lt_trans hk hTraceLt) hEq.1
+    rw [hEq.2, hak]
+  intro r hr s
+  have hr2 : r < 1 <<< logT := Nat.lt_of_lt_of_le hr hFit
+  have hp := cborTreePub_in A logT v r hr
+  have hOp := cborOpAt_eq (linearizeCborFrom A 0 v) r hr
+  have hRefs := ValidStepSpec.refs_lt (linearizeCborFrom_refs_lt A v 0 r hr)
+  refine ⟨fun h1 => ?_, fun h2 => ?_, fun h3 => ?_⟩
+  · have hsLt : s < p61 := by have := hRefs.1 s h1; omega
+    have hIn := cbor_pop1_mem hPop r hr2 (by rw [hp.has1, hOp, h1]; rfl)
+    rw [hp.src1, hOp, h1] at hIn
+    exact key s _ hsLt hIn
+  · have hsLt : s < p61 := by have := hRefs.2.1 s h2; omega
+    have hIn := cbor_pop2_mem hPop r hr2 (by rw [hp.has2, hOp, h2]; rfl)
+    rw [hp.src2, hOp, h2] at hIn
+    exact key s _ hsLt hIn
+  · have hsLt : s < p61 := by have := hRefs.2.2 s h3; omega
+    have hIn := cbor_pop3_mem hPop r hr2 (by rw [hp.has3, hOp, h3]; rfl)
+    rw [hp.src3, hOp, h3] at hIn
+    exact key s _ hsLt hIn
+
+private theorem cbor_row_delta (A : CborTreeAut) (hBnd : A.BoundedFp61) (logT logD : Nat)
+    (hTraceLt : 1 <<< logT < p61) (v : Dcbor.Cbor) (hFit : (linearizeCborFrom A 0 v).length ≤ 1 <<< logT)
+    (w : TableAssignment) (hSat : Sat (compileCborTreeAutDescriptor A logT logD) (cborTreePub A logT v) w) :
+    ∀ (r : Nat) (hr : r < (linearizeCborFrom A 0 v).length), ∃ row ∈ cborAutTransitionRows A,
+      row.map Fp61.ofNat = [Fp61.ofNat (linearizeCborFrom A 0 v)[r].tag, w "cbor_step" "arg1" r,
+        w "cbor_step" "arg2" r, w "cbor_step" "arg3" r, w "cbor_step" "out_val" r,
+        w "cbor_step" "out_acc" r] := by
+  intro r hr
+  have hr2 : r < 1 <<< logT := Nat.lt_of_lt_of_le hr hFit
+  have hp := cborTreePub_in A logT v r hr
+  have hc := cbor_step_col_eval A logT logD (cborTreePub A logT v) w r
+  have hAct : evalEmitExpr (evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) (cborTreePub A logT v) w (cborStepTbl A logT logD) r) cborPull.selector =
+      Fp61.ofNat 1 := by
+    simp only [cborPull, evalEmitExpr]; rw [hc.live, hp.live]
+  obtain ⟨j, hj, hTupEq, _⟩ := logupPullSat_sound_row (p := cborPull) (cbor_find_step A logT logD)
+    (cbor_find_delta A logT logD) hTraceLt (hSat.2.1 cborPull (cborPull_mem A logT logD)) r hr2 hAct
+  obtain ⟨row, hMem, _, hTgt⟩ := cbor_delta_tuple_eval A hBnd logT logD (cborTreePub A logT v) w j hj
+  refine ⟨row, hMem, ?_⟩
+  rw [← hTgt, hTupEq]
+  simp only [cborPull, evalEmitTuple, List.map_cons, List.map_nil, evalEmitExpr]
+  rw [hc.tag, hc.arg1, hc.arg2, hc.arg3, hc.out_val, hc.out_acc, hp.tag, cborOpAt_eq _ r hr]
+
+private theorem cbor_leaf_bind (A : CborTreeAut) (logT logD : Nat) (v : Dcbor.Cbor)
+    (hFit : (linearizeCborFrom A 0 v).length ≤ 1 <<< logT) (w : TableAssignment) (hSat : Sat (compileCborTreeAutDescriptor A logT logD) (cborTreePub A logT v) w) :
+    ∀ (r : Nat) (hr : r < (linearizeCborFrom A 0 v).length), (linearizeCborFrom A 0 v)[r].in1 = none →
+      w "cbor_step" "arg1" r = Fp61.ofNat (linearizeCborFrom A 0 v)[r].sym := by
+  intro r hr hin
+  have hp := cborTreePub_in A logT v r hr
+  have hc := cbor_step_col_eval A logT logD (cborTreePub A logT v) w r
+  have hg := cbor_gate_row hSat (cborLeafGate_mem A logT logD) rfl r (Nat.lt_of_lt_of_le hr hFit)
+  simp only [cborLeafGate, evalEmitExpr, evalEmitMul] at hg
+  rw [hc.live, hc.has1, hc.arg1, hc.sym, hp.live, hp.has1, hp.sym, cborOpAt_eq _ r hr, hin] at hg
+  exact fp61_leaf_gate_inv hg
+
+private theorem cbor_root_gate (A : CborTreeAut) (logT logD : Nat) (v : Dcbor.Cbor)
+    (hFit : (linearizeCborFrom A 0 v).length ≤ 1 <<< logT) (w : TableAssignment) (hSat : Sat (compileCborTreeAutDescriptor A logT logD) (cborTreePub A logT v) w) :
+    w "cbor_step" "out_acc" ((linearizeCborFrom A 0 v).length - 1) = Fp61.ofNat 1 := by
+  have hMPos := linearizeCborFrom_len_pos A v 0
+  have hr : (linearizeCborFrom A 0 v).length - 1 < (linearizeCborFrom A 0 v).length := by omega
+  have hp := cborTreePub_in A logT v ((linearizeCborFrom A 0 v).length - 1) hr
+  have hc := cbor_step_col_eval A logT logD (cborTreePub A logT v) w ((linearizeCborFrom A 0 v).length - 1)
+  have hg := cbor_gate_row hSat (cborRootGate_mem A logT logD) rfl ((linearizeCborFrom A 0 v).length - 1)
+    (Nat.lt_of_lt_of_le hr hFit)
+  simp only [cborRootGate, evalEmitExpr, evalEmitMul] at hg
+  rw [hc.is_root, hc.out_acc, hp.is_root,
+    ite_eq_left (by omega : (linearizeCborFrom A 0 v).length - 1 + 1 = (linearizeCborFrom A 0 v).length)] at hg
+  exact fp61_root_gate_inv hg
+
+/-- Combinatorial core of soundness: wire equalities, per-row transition-table membership and the
+    leaf symbol binding force the committed `out_val` column to be the `evalStepOps` trace. -/
+private theorem cbor_steps_sound_core (A : CborTreeAut) (hBnd : A.BoundedFp61)
+    (ops : List CborStepSpec) (out a1 a2 a3 acc : Nat → Fp61)
+    (hValid : ∀ (r : Nat) (hr : r < ops.length), ValidStepSpec A ops[r])
+    (hRefs : ∀ (r : Nat) (hr : r < ops.length) (s : Nat), s ∈ opRefs ops[r] → s < r)
+    (hWire : ∀ (r : Nat) (hr : r < ops.length) (s : Nat),
+      (ops[r].in1 = some s → a1 r = out s) ∧ (ops[r].in2 = some s → a2 r = out s) ∧
+      (ops[r].in3 = some s → a3 r = out s))
+    (hRow : ∀ (r : Nat) (hr : r < ops.length), ∃ row ∈ cborAutTransitionRows A,
+      row.map Fp61.ofNat = [Fp61.ofNat ops[r].tag, a1 r, a2 r, a3 r, out r, acc r])
+    (hLeaf : ∀ (r : Nat) (hr : r < ops.length), ops[r].in1 = none → a1 r = Fp61.ofNat ops[r].sym) :
+    evalStepOps A ops [] = some ((List.range ops.length).map fun i => (out i).val) ∧
+    ∀ (r : Nat) (hr : r < ops.length),
+      (ops[r].tag = 0 ∨ ops[r].tag = 3 ∨ ops[r].tag = 6) →
+      acc r = Fp61.ofNat (if A.acc (out r).val then 1 else 0) := by
+  obtain ⟨⟨_, _, _, hSA, hSM, _, hLD, hStA, hFA, hStM, hFM⟩, hQP, hHP, hSP⟩ := hBnd
+  refine ⟨?_, ?_⟩
+  · refine evalStepOps_from_steps A ops _ (by simp) ?_
+    intro r hr
+    have hIdx : ((List.range ops.length).map fun i => (out i).val)[r]'(by simpa using hr) =
+        (out r).val := by simp
+    have hTakeAt : ∀ (s : Nat), s < r →
+        (((List.range ops.length).map fun i => (out i).val).take r)[s]? = some (out s).val := by
+      intro s hs
+      simp [hs, List.getElem?_range (Nat.lt_trans hs hr)]
+    rw [hIdx]
+    generalize ((List.range ops.length).map fun i => (out i).val).take r = T at hTakeAt ⊢
+    obtain ⟨row, hMem, hMapEq⟩ := hRow r hr
+    have hV := hValid r hr
+    have hRf := ValidStepSpec.refs_lt (hRefs r hr)
+    have hWr := hWire r hr
+    have hLf := hLeaf r hr
+    generalize ops[r] = op at hMapEq hV hRf hWr hLf ⊢
+    cases hV with
+    | leaf s hs =>
+      have hArg : a1 r = Fp61.ofNat s := hLf rfl
+      rw [hArg] at hMapEq
+      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
+        ⟨s', hs', q', hd', rfl⟩ | rfl | ⟨h, hh, q, hq, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ |
+        rfl | ⟨h, hh, qk, hqk, qv, hqv, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ <;>
+        simp only [List.map_cons, List.cons.injEq] at hMapEq
+      all_goals first
+        | exact absurd hMapEq.1 (by decide)
+        | (have hsEq := fp61_ofNat_inj_lt (Nat.lt_trans hs' hSP) (Nat.lt_trans hs hSP) hMapEq.2.1
+           have hv := fp61_val_of_ofNat_eq (Nat.lt_trans (hLD s' hs' q' hd') hQP) hMapEq.2.2.2.2.1
+           subst hsEq
+           rw [hv]
+           simp [evalStepOps, hd'])
+    | arrStart =>
+      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
+        ⟨s', hs', q', hd', rfl⟩ | rfl | ⟨h, hh, q, hq, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ |
+        rfl | ⟨h, hh, qk, hqk, qv, hqv, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ <;>
+        simp only [List.map_cons, List.cons.injEq] at hMapEq
+      all_goals first
+        | exact absurd hMapEq.1 (by decide)
+        | (have hv := fp61_val_of_ofNat_eq (Nat.lt_trans hSA hHP) hMapEq.2.2.2.2.1
+           rw [hv]
+           simp [evalStepOps])
+    | arrStep s1 s2 =>
+      have hs1 : s1 < r := hRf.1 s1 rfl
+      have hs2 : s2 < r := hRf.2.1 s2 rfl
+      have hw1 : a1 r = out s1 := (hWr s1).1 rfl
+      have hw2 : a2 r = out s2 := (hWr s2).2.1 rfl
+      rw [hw1, hw2] at hMapEq
+      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
+        ⟨s', hs', q', hd', rfl⟩ | rfl | ⟨h, hh, q, hq, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ |
+        rfl | ⟨h, hh, qk, hqk, qv, hqv, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ <;>
+        simp only [List.map_cons, List.cons.injEq] at hMapEq
+      all_goals first
+        | exact absurd hMapEq.1 (by decide)
+        | (have e1 := fp61_val_of_ofNat_eq (Nat.lt_trans hh hHP) hMapEq.2.1
+           have e2 := fp61_val_of_ofNat_eq (Nat.lt_trans hq hQP) hMapEq.2.2.1
+           have e3 := fp61_val_of_ofNat_eq (Nat.lt_trans (hStA h hh q hq h' hst) hHP) hMapEq.2.2.2.2.1
+           rw [e3]
+           simp [evalStepOps, hTakeAt s1 hs1, hTakeAt s2 hs2, e1, e2, hst])
+    | arrEnd s1 =>
+      have hs1 : s1 < r := hRf.1 s1 rfl
+      have hw1 : a1 r = out s1 := (hWr s1).1 rfl
+      rw [hw1] at hMapEq
+      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
+        ⟨s', hs', q', hd', rfl⟩ | rfl | ⟨h, hh, q, hq, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ |
+        rfl | ⟨h, hh, qk, hqk, qv, hqv, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ <;>
+        simp only [List.map_cons, List.cons.injEq] at hMapEq
+      all_goals first
+        | exact absurd hMapEq.1 (by decide)
+        | (have e1 := fp61_val_of_ofNat_eq (Nat.lt_trans hh hHP) hMapEq.2.1
+           have e2 := fp61_val_of_ofNat_eq (Nat.lt_trans (hFA h hh q hf) hQP) hMapEq.2.2.2.2.1
+           rw [e2]
+           simp [evalStepOps, hTakeAt s1 hs1, e1, hf])
+    | mapStart =>
+      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
+        ⟨s', hs', q', hd', rfl⟩ | rfl | ⟨h, hh, q, hq, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ |
+        rfl | ⟨h, hh, qk, hqk, qv, hqv, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ <;>
+        simp only [List.map_cons, List.cons.injEq] at hMapEq
+      all_goals first
+        | exact absurd hMapEq.1 (by decide)
+        | (have hv := fp61_val_of_ofNat_eq (Nat.lt_trans hSM hHP) hMapEq.2.2.2.2.1
+           rw [hv]
+           simp [evalStepOps])
+    | mapStep s1 s2 s3 =>
+      have hs1 : s1 < r := hRf.1 s1 rfl
+      have hs2 : s2 < r := hRf.2.1 s2 rfl
+      have hs3 : s3 < r := hRf.2.2 s3 rfl
+      have hw1 : a1 r = out s1 := (hWr s1).1 rfl
+      have hw2 : a2 r = out s2 := (hWr s2).2.1 rfl
+      have hw3 : a3 r = out s3 := (hWr s3).2.2 rfl
+      rw [hw1, hw2, hw3] at hMapEq
+      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
+        ⟨s', hs', q', hd', rfl⟩ | rfl | ⟨h, hh, q, hq, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ |
+        rfl | ⟨h, hh, qk, hqk, qv, hqv, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ <;>
+        simp only [List.map_cons, List.cons.injEq] at hMapEq
+      all_goals first
+        | exact absurd hMapEq.1 (by decide)
+        | (have e1 := fp61_val_of_ofNat_eq (Nat.lt_trans hh hHP) hMapEq.2.1
+           have e2 := fp61_val_of_ofNat_eq (Nat.lt_trans hqk hQP) hMapEq.2.2.1
+           have e3 := fp61_val_of_ofNat_eq (Nat.lt_trans hqv hQP) hMapEq.2.2.2.1
+           have e4 := fp61_val_of_ofNat_eq (Nat.lt_trans (hStM h hh qk hqk qv hqv h' hst) hHP) hMapEq.2.2.2.2.1
+           rw [e4]
+           simp [evalStepOps, hTakeAt s1 hs1, hTakeAt s2 hs2, hTakeAt s3 hs3, e1, e2, e3, hst])
+    | mapEnd s1 =>
+      have hs1 : s1 < r := hRf.1 s1 rfl
+      have hw1 : a1 r = out s1 := (hWr s1).1 rfl
+      rw [hw1] at hMapEq
+      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
+        ⟨s', hs', q', hd', rfl⟩ | rfl | ⟨h, hh, q, hq, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ |
+        rfl | ⟨h, hh, qk, hqk, qv, hqv, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ <;>
+        simp only [List.map_cons, List.cons.injEq] at hMapEq
+      all_goals first
+        | exact absurd hMapEq.1 (by decide)
+        | (have e1 := fp61_val_of_ofNat_eq (Nat.lt_trans hh hHP) hMapEq.2.1
+           have e2 := fp61_val_of_ofNat_eq (Nat.lt_trans (hFM h hh q hf) hQP) hMapEq.2.2.2.2.1
+           rw [e2]
+           simp [evalStepOps, hTakeAt s1 hs1, e1, hf])
+  · intro r hr hTag
+    obtain ⟨row, hMem, hMapEq⟩ := hRow r hr
+    have hV := hValid r hr
+    generalize ops[r] = op at hMapEq hV hTag
+    cases hV with
+    | leaf s hs =>
+      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
+        ⟨s', hs', q', hd', rfl⟩ | rfl | ⟨h, hh, q, hq, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ |
+        rfl | ⟨h, hh, qk, hqk, qv, hqv, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ <;>
+        simp only [List.map_cons, List.cons.injEq] at hMapEq
+      all_goals first
+        | exact absurd hMapEq.1 (by decide)
+        | (rw [← hMapEq.2.2.2.2.2.1,
+           fp61_val_of_ofNat_eq (Nat.lt_trans (hLD s' hs' q' hd') hQP) hMapEq.2.2.2.2.1])
+    | arrStart => exact absurd hTag (by decide)
+    | arrStep s1 s2 => exact absurd hTag (by simp)
+    | arrEnd s1 =>
+      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
+        ⟨s', hs', q', hd', rfl⟩ | rfl | ⟨h, hh, q, hq, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ |
+        rfl | ⟨h, hh, qk, hqk, qv, hqv, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ <;>
+        simp only [List.map_cons, List.cons.injEq] at hMapEq
+      all_goals first
+        | exact absurd hMapEq.1 (by decide)
+        | (rw [← hMapEq.2.2.2.2.2.1,
+           fp61_val_of_ofNat_eq (Nat.lt_trans (hFA h hh q hf) hQP) hMapEq.2.2.2.2.1])
+    | mapStart => exact absurd hTag (by decide)
+    | mapStep s1 s2 s3 => exact absurd hTag (by simp)
+    | mapEnd s1 =>
+      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
+        ⟨s', hs', q', hd', rfl⟩ | rfl | ⟨h, hh, q, hq, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ |
+        rfl | ⟨h, hh, qk, hqk, qv, hqv, h', hst, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ <;>
+        simp only [List.map_cons, List.cons.injEq] at hMapEq
+      all_goals first
+        | exact absurd hMapEq.1 (by decide)
+        | (rw [← hMapEq.2.2.2.2.2.1,
+           fp61_val_of_ofNat_eq (Nat.lt_trans (hFM h hh q hf) hQP) hMapEq.2.2.2.2.1])
 
 /-- **Soundness of `compileCborTreeAutDescriptor`**:
     Any witness `w` satisfying `Sat (compileCborTreeAutDescriptor A logT logD) (cborTreePub A logT v) w`
@@ -1440,718 +2213,474 @@ theorem compileCborTreeAutDescriptor_sound (A : CborTreeAut) (hBnd : A.BoundedFp
     (w : TableAssignment)
     (hSat : Sat (compileCborTreeAutDescriptor A logT logD) (cborTreePub A logT v) w) :
     acceptsCbor A v = true := by
-  let d := compileCborTreeAutDescriptor A logT logD
-  let pub := cborTreePub A logT v
-  let ops := linearizeCborFrom A 0 v
-  let M := ops.length
-  have hMPos : 1 ≤ M := linearizeCborFrom_len_pos A v 0
-  let stepTbl := d.tables[0]'(by decide)
-  let deltaTbl := d.tables[1]'(by decide)
-  have hFindStep : d.tables.find? (fun t => t.name == "cbor_step") = some stepTbl := rfl
-  have hFindDelta : d.tables.find? (fun t => t.name == "aut_delta") = some deltaTbl := rfl
-  -- 1. Extract `LinMem` `"tree_wires"` wire-equality for `in1`, `in2`, `in3`:
-  have hBus := hSat.2.2.1 {
-    name := "tree_wires"
-    terms := [
-      { op := "push", table := "cbor_step", multiplicity := .col "push_wire", tuple := [.col "idx", .col "out_val"] },
-      { op := "pop", table := "cbor_step", multiplicity := .col "has1", tuple := [.col "src1", .col "arg1"] },
-      { op := "pop", table := "cbor_step", multiplicity := .col "has2", tuple := [.col "src2", .col "arg2"] },
-      { op := "pop", table := "cbor_step", multiplicity := .col "has3", tuple := [.col "src3", .col "arg3"] }
-    ] } (by dsimp [d, compileCborTreeAutDescriptor]; simp)
-  unfold linmemBusSat at hBus
-  have hPubBool : ∀ colName ∈ ["push_wire", "has1", "has2", "has3"], ∀ i ∈ List.range (1 <<< logT),
-      (let wt := evalEmitExpr (evalEmitColAt pub w stepTbl i) (.col colName)
-       wt == Fp61.ofNat 0 || wt == Fp61.ofNat 1) = true := by
-    intro colName hc i _
-    obtain ⟨_, _, _, hPW, _, _, hH1, _, hH2, _, hH3, _, _, _, _, _, _⟩ := cbor_step_col_eval A logT logD pub w i
-    rcases List.mem_cons.mp hc with rfl | hc
-    · simp only [evalEmitExpr, hPW, pub, cborTreePub]
-      split <;> try decide
-      split <;> decide
-    · rcases List.mem_cons.mp hc with rfl | hc
-      · simp only [evalEmitExpr, hH1, pub, cborTreePub]
-        split <;> try decide
-        split <;> try decide
-        split <;> try decide
-        split <;> try decide
-        split <;> try decide
-        split <;> decide
-      · rcases List.mem_cons.mp hc with rfl | hc
-        · simp only [evalEmitExpr, hH2, pub, cborTreePub]
-          repeat' (first | decide | split)
-        · simp only [List.mem_singleton] at hc; subst hc
-          simp only [evalEmitExpr, hH3, pub, cborTreePub]
-          repeat' (first | decide | split)
-  have hWireEq : ∀ (r : Nat) (hr : r < M) (s : Nat),
-      (ops[r].in1 = some s → w "cbor_step" "arg1" r = w "cbor_step" "out_val" s) ∧
-      (ops[r].in2 = some s → w "cbor_step" "arg2" r = w "cbor_step" "out_val" s) ∧
-      (ops[r].in3 = some s → w "cbor_step" "arg3" r = w "cbor_step" "out_val" s) := by
-    dsimp only [collectLinMemOp, linmemTermCollect] at hBus
-    simp only [hFindStep, List.all_eq_true.mpr (hPubBool "push_wire" (by simp)),
-      List.all_eq_true.mpr (hPubBool "has1" (by simp)),
-      List.all_eq_true.mpr (hPubBool "has2" (by simp)),
-      List.all_eq_true.mpr (hPubBool "has3" (by simp)), ↓reduceIte,
-      Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hBus
-    obtain ⟨_, hCountEq⟩ := hBus
-    have hPopMemPush : ∀ {tup}, tup ∈
-        ((List.range (1 <<< logT)).filter (fun i => evalEmitExpr (evalEmitColAt pub w stepTbl i) (.col "has1") == Fp61.ofNat 1)).map
-          (fun i => evalEmitTuple (evalEmitColAt pub w stepTbl i) [.col "src1", .col "arg1"]) ++
-        (((List.range (1 <<< logT)).filter (fun i => evalEmitExpr (evalEmitColAt pub w stepTbl i) (.col "has2") == Fp61.ofNat 1)).map
-          (fun i => evalEmitTuple (evalEmitColAt pub w stepTbl i) [.col "src2", .col "arg2"]) ++
-         (((List.range (1 <<< logT)).filter (fun i => evalEmitExpr (evalEmitColAt pub w stepTbl i) (.col "has3") == Fp61.ofNat 1)).map
-          (fun i => evalEmitTuple (evalEmitColAt pub w stepTbl i) [.col "src3", .col "arg3"]) ++ [])) →
-        ∃ k < 1 <<< logT, tup = [Fp61.ofNat k, w "cbor_step" "out_val" k] := by
-      intro tup hInPops
-      have hCnt := hCountEq tup (List.mem_append.mpr (.inr hInPops))
-      have hPos : 0 < (_ ++ []).count tup := by rw [hCnt]; exact List.count_pos_iff.mpr hInPops
-      have hInPush := List.count_pos_iff.mp hPos
-      rw [List.append_nil] at hInPush
-      rcases List.mem_map.mp hInPush with ⟨k, hkF, hTupEq⟩
-      have hkLt := List.mem_range.mp (List.mem_of_mem_filter hkF)
-      obtain ⟨hIdx, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hOV, _⟩ := cbor_step_col_eval A logT logD pub w k
-      exact ⟨k, hkLt, by simpa [evalEmitTuple, evalEmitExpr, hIdx, hOV] using hTupEq.symm⟩
-    intro r hr s
-    have hrRange : r ∈ List.range (1 <<< logT) := List.mem_range.mpr (Nat.lt_of_lt_of_le hr hFit)
-    obtain ⟨_, _, _, _, _, _, hH1, hS1, hH2, hS2, hH3, hS3, hA1, hA2, hA3, _, _⟩ := cbor_step_col_eval A logT logD pub w r
-    have hRefs := ValidStepSpec.refs_lt (linearizeCborFrom_refs_lt A v 0 r hr)
-    refine ⟨fun hin1 => ?_, fun hin2 => ?_, fun hin3 => ?_⟩
-    · have hsLt : s < p61 := by have := hRefs.1 s hin1; omega
-      have hF1 : evalEmitExpr (evalEmitColAt pub w stepTbl r) (.col "has1") == Fp61.ofNat 1 := by
-        simp [evalEmitExpr, hH1, pub, cborTreePub, show r < M from hr, List.getElem?_eq_getElem hr, hin1]
-      have hS1V : pub "cbor_step" "src1" r = Fp61.ofNat s := by
-        simp [pub, cborTreePub, show r < M from hr, List.getElem?_eq_getElem hr, hin1]
-      obtain ⟨k, hkLt, hkEq⟩ := hPopMemPush (List.mem_append.mpr (.inl (List.mem_map.mpr
-        ⟨r, List.mem_filter.mpr ⟨hrRange, hF1⟩, by simp [evalEmitTuple, evalEmitExpr, hS1, hA1, hS1V]⟩)))
-      simp only [List.cons.injEq, and_true] at hkEq
-      rw [fp61_ofNat_inj_lt hsLt (Nat.lt_trans hkLt hTraceLt) hkEq.1, hkEq.2]
-    · have hsLt : s < p61 := by have := hRefs.2.1 s hin2; omega
-      have hF2 : evalEmitExpr (evalEmitColAt pub w stepTbl r) (.col "has2") == Fp61.ofNat 1 := by
-        simp [evalEmitExpr, hH2, pub, cborTreePub, show r < M from hr, List.getElem?_eq_getElem hr, hin2]
-      have hS2V : pub "cbor_step" "src2" r = Fp61.ofNat s := by
-        simp [pub, cborTreePub, show r < M from hr, List.getElem?_eq_getElem hr, hin2]
-      obtain ⟨k, hkLt, hkEq⟩ := hPopMemPush (List.mem_append.mpr (.inr (List.mem_append.mpr (.inl (List.mem_map.mpr
-        ⟨r, List.mem_filter.mpr ⟨hrRange, hF2⟩, by simp [evalEmitTuple, evalEmitExpr, hS2, hA2, hS2V]⟩)))))
-      simp only [List.cons.injEq, and_true] at hkEq
-      rw [fp61_ofNat_inj_lt hsLt (Nat.lt_trans hkLt hTraceLt) hkEq.1, hkEq.2]
-    · have hsLt : s < p61 := by have := hRefs.2.2 s hin3; omega
-      have hF3 : evalEmitExpr (evalEmitColAt pub w stepTbl r) (.col "has3") == Fp61.ofNat 1 := by
-        simp [evalEmitExpr, hH3, pub, cborTreePub, show r < M from hr, List.getElem?_eq_getElem hr, hin3]
-      have hS3V : pub "cbor_step" "src3" r = Fp61.ofNat s := by
-        simp [pub, cborTreePub, show r < M from hr, List.getElem?_eq_getElem hr, hin3]
-      obtain ⟨k, hkLt, hkEq⟩ := hPopMemPush (List.mem_append.mpr (.inr (List.mem_append.mpr (.inr (List.mem_append.mpr (.inl (List.mem_map.mpr
-        ⟨r, List.mem_filter.mpr ⟨hrRange, hF3⟩, by simp [evalEmitTuple, evalEmitExpr, hS3, hA3, hS3V]⟩)))))))
-      simp only [List.cons.injEq, and_true] at hkEq
-      rw [fp61_ofNat_inj_lt hsLt (Nat.lt_trans hkLt hTraceLt) hkEq.1, hkEq.2]
-  -- 2. Extract `LogUp` `"cbor_aut_delta"` + polynomial gates on each active row `r < M`:
-  let pull := d.logupPulls[0]'(by decide)
-  have hPullSat := hSat.2.1 pull (by dsimp [d, pull, compileCborTreeAutDescriptor]; simp)
-  have hRowDelta : ∀ (r : Nat) (hr : r < M),
-      ∃ row ∈ cborAutTransitionRows A,
-        row.map Fp61.ofNat = [Fp61.ofNat ops[r].tag, w "cbor_step" "arg1" r,
-          w "cbor_step" "arg2" r, w "cbor_step" "arg3" r,
-          w "cbor_step" "out_val" r, w "cbor_step" "out_acc" r] := by
-    intro r hr
-    obtain ⟨_, hLv, _, _, hTg, _, _, _, _, _, _, _, hA1, hA2, hA3, hOV, hOA⟩ := cbor_step_col_eval A logT logD pub w r
-    have hAct : evalEmitExpr (evalEmitColAt pub w stepTbl r) pull.selector = Fp61.ofNat 1 := by
-      simp [pull, compileCborTreeAutDescriptor, evalEmitExpr, hLv, pub, cborTreePub, show r < M from hr]
-    obtain ⟨j, hj, hTupEq, _⟩ := logupPullSat_sound_row hFindStep hFindDelta hTraceLt hPullSat
-      r (Nat.lt_of_lt_of_le hr hFit) hAct
-    let rawRows := cborAutTransitionRows A
-    let padded := (List.range (1 <<< logD)).map fun idx => rawRows[idx]?.getD [1, 0, 0, 0, A.hstartArr, 0]
-    have hPadMem : padded[j]'(by simp [padded, hj]) ∈ cborAutTransitionRows A := padded_delta_mem A logD j hj
-    obtain ⟨hLen6, _⟩ := cborAutTransitionRows_bounds hBnd _ hPadMem
-    rcases hpj : padded[j]'(by simp [padded, hj]) with _ | ⟨c0, _ | ⟨c1, _ | ⟨c2, _ | ⟨c3, _ | ⟨c4, _ | ⟨c5, _ | _⟩⟩⟩⟩⟩⟩ <;>
-      simp [hpj] at hLen6
-    refine ⟨[c0, c1, c2, c3, c4, c5], hpj ▸ hPadMem, ?_⟩
-    have hTgtEval : evalEmitTuple (evalEmitColAt pub w deltaTbl j) pull.targetTuple =
-        [Fp61.ofNat c0, Fp61.ofNat c1, Fp61.ofNat c2, Fp61.ofNat c3, Fp61.ofNat c4, Fp61.ofNat c5] := by
-      dsimp only [pull, deltaTbl, d, compileCborTreeAutDescriptor, evalEmitTuple, evalEmitExpr, evalEmitColAt, List.find?]
-      simp [List.getElem?_map, show padded[j]? = some [c0, c1, c2, c3, c4, c5] by
-        rw [List.getElem?_eq_getElem (by simp [padded, hj])]; exact congrArg some hpj]
-    have hSrcEval : evalEmitTuple (evalEmitColAt pub w stepTbl r) pull.sourceTuple =
-        [Fp61.ofNat ops[r].tag, w "cbor_step" "arg1" r, w "cbor_step" "arg2" r,
-         w "cbor_step" "arg3" r, w "cbor_step" "out_val" r, w "cbor_step" "out_acc" r] := by
-      dsimp only [pull, compileCborTreeAutDescriptor, evalEmitTuple, evalEmitExpr]
-      rw [hTg, hA1, hA2, hA3, hOV, hOA]
-      simp [pub, cborTreePub, show r < M from hr, List.getElem?_eq_getElem hr]
-    exact hTgtEval.symm.trans (hTupEq.trans hSrcEval)
-  -- 3. Deduce `evalStepOps A ops [] = some wVals` and `acceptsCbor A v = true`:
-  let wVals := (List.range M).map fun i => (w "cbor_step" "out_val" i).val
-  have hOutValFp : ∀ (i : Nat) (hi : i < M), Fp61.ofNat (wVals[i]'(by simp [wVals, hi])) = w "cbor_step" "out_val" i ∧
-      wVals[i]'(by simp [wVals, hi]) < p61 := by
-    intro i hi
-    obtain ⟨row, hMem, hMapEq⟩ := hRowDelta i hi
-    obtain ⟨hL6, hLtP⟩ := cborAutTransitionRows_bounds hBnd row hMem
-    rcases row with _ | ⟨c0, _ | ⟨c1, _ | ⟨c2, _ | ⟨c3, _ | ⟨c4, _ | ⟨c5, _ | _⟩⟩⟩⟩⟩⟩ <;> simp at hL6
-    simp only [List.map_cons, List.cons.injEq] at hMapEq
-    have hc4 : c4 < p61 := hLtP c4 (by simp)
-    have hValEq : (w "cbor_step" "out_val" i).val = c4 := by
-      rw [← hMapEq.2.2.2.2.1]; exact Nat.mod_eq_of_lt hc4
-    simp only [wVals, List.getElem_map, List.getElem_range, hValEq]
-    exact ⟨hMapEq.2.2.2.2.1, hc4⟩
-  have hStepAll : ∀ (r : Nat) (hr : r < M),
-      evalStepOps A [ops[r]] (wVals.take r) = some (wVals.take r ++ [wVals[r]'(by simp [wVals, hr])]) := by
-    intro r hr
-    obtain ⟨row, hMem, hMapEq⟩ := hRowDelta r hr
-    have hValidOp := linearizeCborFrom_validStep A hBnd.1 v 0 ops[r] (List.getElem_mem hr)
-    have hRefs := ValidStepSpec.refs_lt (linearizeCborFrom_refs_lt A v 0 r hr)
-    have hSymGate := hSat.1 { name := "leaf_sym_bind", table := "cbor_step",
-      expr := .mul [.col "live", .sub (.const 1) (.col "has1"), .sub (.col "arg1") (.col "sym")] }
-      (by dsimp [d, compileCborTreeAutDescriptor]; simp)
-    unfold polyGateSat at hSymGate; rw [hFindStep] at hSymGate; dsimp only at hSymGate
-    have hSymR := beq_iff_eq.mp (List.all_eq_true.mp hSymGate r (List.mem_range.mpr (Nat.lt_of_lt_of_le hr hFit)))
-    obtain ⟨_, hLv, _, _, _, hSy, hH1, _, _, _, _, _, hA1, _, _, _, _⟩ := cbor_step_col_eval A logT logD pub w r
-    simp only [evalEmitExpr, evalEmitMul, hLv, hH1, hA1, hSy] at hSymR
-    have hTakeAt : ∀ (s : Nat) (hs : s < r), (wVals.take r)[s]? = some (wVals[s]'(by simp [wVals]; omega)) := by
-      intro s hs; rw [List.getElem?_take_of_lt hs, List.getElem?_eq_getElem (by simp [wVals]; omega)]
-    cases hop : ops[r] with | mk tg sy i1 i2 i3 =>
-    rw [hop] at hValidOp hMapEq
-    cases hValidOp with
-    | leaf s hs =>
-      have hArgSym : w "cbor_step" "arg1" r = Fp61.ofNat s := by
-        simp only [pub, cborTreePub, show r < M from hr, List.getElem?_eq_getElem hr, hop, Option.isSome,
-          ↓reduceIte, CommRingOps.sub_zero, LawfulCommRing.one_mul, LawfulCommRing.mul_one] at hSymR
-        exact (CommRingOps.sub_eq_zero_iff _ _).mp hSymR
-      rw [hArgSym, ← (hOutValFp r hr).1] at hMapEq
-      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
-        ⟨s', hs', q', hd', rfl⟩ | rfl | ⟨_, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩ |
-        rfl | ⟨_, _, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩ <;>
-        simp only [List.map_cons, List.cons.injEq] at hMapEq
-      · have hsEq := fp61_ofNat_inj_lt hs' (Nat.lt_trans hs hBnd.2.2.2) hMapEq.2.1
-        have hqEq := fp61_ofNat_inj_lt (hBnd.1.2.2.2.2.2.2.1 s' hs' q' hd') (hOutValFp r hr).2 hMapEq.2.2.2.2.1
-        subst hsEq hqEq; simp [evalStepOps, hd']
-      all_goals exact absurd hMapEq.1 (by decide)
-    | arrStart =>
-      rw [← (hOutValFp r hr).1] at hMapEq
-      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
-        ⟨_, _, _, _, rfl⟩ | rfl | ⟨_, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩ |
-        rfl | ⟨_, _, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩ <;>
-        simp only [List.map_cons, List.cons.injEq] at hMapEq
-      · exact absurd hMapEq.1 (by decide)
-      · have hEq := fp61_ofNat_inj_lt (Nat.lt_trans hBnd.1.2.2.2.1 hBnd.2.2.1) (hOutValFp r hr).2 hMapEq.2.2.2.2.1
-        rw [← hEq]; rfl
-      all_goals exact absurd hMapEq.1 (by decide)
-    | arrStep s1 s2 =>
-      have hs1Lt : s1 < r := hRefs.1 s1 (by simp [hop])
-      have hs2Lt : s2 < r := hRefs.2.1 s2 (by simp [hop])
-      have hw1 := (hWireEq r hr s1).1 (by simp [hop])
-      have hw2 := (hWireEq r hr s2).2.1 (by simp [hop])
-      rw [hw1, hw2, ← (hOutValFp s1 (by omega)).1, ← (hOutValFp s2 (by omega)).1, ← (hOutValFp r hr).1] at hMapEq
-      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
-        ⟨_, _, _, _, rfl⟩ | rfl | ⟨h, hh, q, hq, h', hst, rfl⟩ | ⟨_, _, _, _, rfl⟩ |
-        rfl | ⟨_, _, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩ <;>
-        simp only [List.map_cons, List.cons.injEq] at hMapEq
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · have e1 := fp61_ofNat_inj_lt (Nat.lt_trans hh hBnd.2.2.1) (hOutValFp s1 (by omega)).2 hMapEq.2.1
-        have e2 := fp61_ofNat_inj_lt (Nat.lt_trans hq hBnd.2.1) (hOutValFp s2 (by omega)).2 hMapEq.2.2.1
-        have e3 := fp61_ofNat_inj_lt (Nat.lt_trans (hBnd.1.2.2.2.2.2.2.2.1 h hh q hq h' hst) hBnd.2.2.1)
-          (hOutValFp r hr).2 hMapEq.2.2.2.2.1
-        subst e1 e2 e3; simp [evalStepOps, hTakeAt s1 hs1Lt, hTakeAt s2 hs2Lt, hst]
-      all_goals exact absurd hMapEq.1 (by decide)
-    | arrEnd s1 =>
-      have hs1Lt : s1 < r := hRefs.1 s1 (by simp [hop])
-      have hw1 := (hWireEq r hr s1).1 (by simp [hop])
-      rw [hw1, ← (hOutValFp s1 (by omega)).1, ← (hOutValFp r hr).1] at hMapEq
-      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
-        ⟨_, _, _, _, rfl⟩ | rfl | ⟨_, _, _, _, _, _, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ |
-        rfl | ⟨_, _, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩ <;>
-        simp only [List.map_cons, List.cons.injEq] at hMapEq
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · have e1 := fp61_ofNat_inj_lt (Nat.lt_trans hh hBnd.2.2.1) (hOutValFp s1 (by omega)).2 hMapEq.2.1
-        have e2 := fp61_ofNat_inj_lt (Nat.lt_trans (hBnd.1.2.2.2.2.2.2.2.2.1 h hh q hf) hBnd.2.1)
-          (hOutValFp r hr).2 hMapEq.2.2.2.2.1
-        subst e1 e2; simp [evalStepOps, hTakeAt s1 hs1Lt, hf]
-      all_goals exact absurd hMapEq.1 (by decide)
-    | mapStart =>
-      rw [← (hOutValFp r hr).1] at hMapEq
-      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
-        ⟨_, _, _, _, rfl⟩ | rfl | ⟨_, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩ |
-        rfl | ⟨_, _, _, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩ <;>
-        simp only [List.map_cons, List.cons.injEq] at hMapEq
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · have hEq := fp61_ofNat_inj_lt (Nat.lt_trans hBnd.1.2.2.2.2.1 hBnd.2.2.1) (hOutValFp r hr).2 hMapEq.2.2.2.2.1
-        rw [← hEq]; rfl
-      all_goals exact absurd hMapEq.1 (by decide)
-    | mapStep s1 s2 s3 =>
-      have hs1Lt : s1 < r := hRefs.1 s1 (by simp [hop])
-      have hs2Lt : s2 < r := hRefs.2.1 s2 (by simp [hop])
-      have hs3Lt : s3 < r := hRefs.2.2 s3 (by simp [hop])
-      rw [(hWireEq r hr s1).1 (by simp [hop]), (hWireEq r hr s2).2.1 (by simp [hop]),
-          (hWireEq r hr s3).2.2 (by simp [hop]),
-          ← (hOutValFp s1 (by omega)).1, ← (hOutValFp s2 (by omega)).1,
-          ← (hOutValFp s3 (by omega)).1, ← (hOutValFp r hr).1] at hMapEq
-      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
-        ⟨_, _, _, _, rfl⟩ | rfl | ⟨_, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩ |
-        rfl | ⟨h, hh, qk, hqk, qv, hqv, h', hst, rfl⟩ | ⟨_, _, _, _, rfl⟩ <;>
-        simp only [List.map_cons, List.cons.injEq] at hMapEq
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · have e1 := fp61_ofNat_inj_lt (Nat.lt_trans hh hBnd.2.2.1) (hOutValFp s1 (by omega)).2 hMapEq.2.1
-        have e2 := fp61_ofNat_inj_lt (Nat.lt_trans hqk hBnd.2.1) (hOutValFp s2 (by omega)).2 hMapEq.2.2.1
-        have e3 := fp61_ofNat_inj_lt (Nat.lt_trans hqv hBnd.2.1) (hOutValFp s3 (by omega)).2 hMapEq.2.2.2.1
-        have e4 := fp61_ofNat_inj_lt (Nat.lt_trans (hBnd.1.2.2.2.2.2.2.2.2.2.1 h hh qk hqk qv hqv h' hst) hBnd.2.2.1)
-          (hOutValFp r hr).2 hMapEq.2.2.2.2.1
-        subst e1 e2 e3 e4; simp [evalStepOps, hTakeAt s1 hs1Lt, hTakeAt s2 hs2Lt, hTakeAt s3 hs3Lt, hst]
-      · exact absurd hMapEq.1 (by decide)
-    | mapEnd s1 =>
-      have hs1Lt : s1 < r := hRefs.1 s1 (by simp [hop])
-      rw [(hWireEq r hr s1).1 (by simp [hop]), ← (hOutValFp s1 (by omega)).1, ← (hOutValFp r hr).1] at hMapEq
-      rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
-        ⟨_, _, _, _, rfl⟩ | rfl | ⟨_, _, _, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩ |
-        rfl | ⟨_, _, _, _, _, _, _, _, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ <;>
-        simp only [List.map_cons, List.cons.injEq] at hMapEq
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · exact absurd hMapEq.1 (by decide)
-      · have e1 := fp61_ofNat_inj_lt (Nat.lt_trans hh hBnd.2.2.1) (hOutValFp s1 (by omega)).2 hMapEq.2.1
-        have e2 := fp61_ofNat_inj_lt (Nat.lt_trans (hBnd.1.2.2.2.2.2.2.2.2.2.2 h hh q hf) hBnd.2.1)
-          (hOutValFp r hr).2 hMapEq.2.2.2.2.1
-        subst e1 e2; simp [evalStepOps, hTakeAt s1 hs1Lt, hf]
-  have hEvalOps := evalStepOps_from_steps A ops wVals (by simp [wVals, M]) hStepAll
+  have hMPos : 1 ≤ (linearizeCborFrom A 0 v).length := linearizeCborFrom_len_pos A v 0
+  obtain ⟨hEvalOps, hAccAll⟩ := cbor_steps_sound_core A hBnd (linearizeCborFrom A 0 v)
+    (w "cbor_step" "out_val") (w "cbor_step" "arg1") (w "cbor_step" "arg2") (w "cbor_step" "arg3")
+    (w "cbor_step" "out_acc")
+    (fun r hr => linearizeCborFrom_validStep A hBnd.1 v 0 _ (List.getElem_mem hr))
+    (fun r hr s hs => by have := linearizeCborFrom_refs_lt A v 0 r hr s hs; omega)
+    (cbor_wire_eq A logT logD hTraceLt v hFit w hSat)
+    (cbor_row_delta A hBnd logT logD hTraceLt v hFit w hSat)
+    (cbor_leaf_bind A logT logD v hFit w hSat)
   have hLin := evalStepOps_linearize A v []
-  dsimp only [List.length_nil, Nat.zero_add] at hLin
   cases hEv : evalCbor A v with
   | none =>
-    have hNone := hLin.1 hEv
+    have hNone : evalStepOps A (linearizeCborFrom A 0 v) [] = none := hLin.1 hEv
     rw [hEvalOps] at hNone; cases hNone
   | some qRoot =>
-    obtain ⟨out, hOut, _, _, hLastOut⟩ := hLin.2 qRoot hEv
-    rw [hEvalOps] at hOut; injection hOut with hWOut; subst hWOut
-    rw [List.getElem?_eq_getElem (by simp [wVals, M]; omega), Option.some.injEq] at hLastOut
-    have hrLast : M - 1 < M := by omega
-    have hRootGate := hSat.1 { name := "root_accepts", table := "cbor_step",
-      expr := .mul [.col "is_root", .sub (.const 1) (.col "out_acc")] }
-      (by dsimp [d, compileCborTreeAutDescriptor]; simp)
-    unfold polyGateSat at hRootGate; rw [hFindStep] at hRootGate; dsimp only at hRootGate
-    have hRootR := beq_iff_eq.mp (List.all_eq_true.mp hRootGate (M - 1) (List.mem_range.mpr (by omega)))
-    obtain ⟨_, _, hRt, _, _, _, _, _, _, _, _, _, _, _, _, _, hOA⟩ := cbor_step_col_eval A logT logD pub w (M - 1)
-    simp only [evalEmitExpr, evalEmitMul, hRt, hOA, pub, cborTreePub, show M - 1 < M from hrLast,
-      show M - 1 + 1 = M by omega, beq_self_eq_true, ↓reduceIte, LawfulCommRing.one_mul,
-      LawfulCommRing.mul_one] at hRootR
-    have hAccOne : w "cbor_step" "out_acc" (M - 1) = Fp61.ofNat 1 :=
-      ((CommRingOps.sub_eq_zero_iff _ _).mp hRootR).symm
-    obtain ⟨row, hMem, hMapEq⟩ := hRowDelta (M - 1) hrLast
-    rw [← (hOutValFp (M - 1) hrLast).1, hLastOut, hAccOne] at hMapEq
-    have hTagLast := linearizeCborFrom_last_tag A 0 v
-    rcases (mem_cborAutTransitionRows_iff A row).mp hMem with
-      ⟨_, _, q, hd, rfl⟩ | rfl | ⟨_, _, _, _, _, _, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ |
-      rfl | ⟨_, _, _, _, _, _, _, _, rfl⟩ | ⟨h, hh, q, hf, rfl⟩ <;>
-      simp only [List.map_cons, List.cons.injEq] at hMapEq
-    · have hqEq := fp61_ofNat_inj_lt (Nat.lt_trans (hBnd.1.2.2.2.2.2.2.1 _ ‹_› q hd) hBnd.2.1)
-        (hLastOut ▸ (hOutValFp (M - 1) hrLast).2) hMapEq.2.2.2.2.1
-      subst hqEq; unfold acceptsCbor; rw [hEv]
-      cases hA : A.acc q <;> simp [hA] at hMapEq ⊢
-      exact absurd hMapEq.2.2.2.2.2.1 (by decide)
-    · rcases hTagLast with h0 | h3 | h6 <;> [rw [h0] at hMapEq; rw [h3] at hMapEq; rw [h6] at hMapEq] <;>
-        exact absurd hMapEq.1 (by decide)
-    · rcases hTagLast with h0 | h3 | h6 <;> [rw [h0] at hMapEq; rw [h3] at hMapEq; rw [h6] at hMapEq] <;>
-        exact absurd hMapEq.1 (by decide)
-    · have hqEq := fp61_ofNat_inj_lt (Nat.lt_trans (hBnd.1.2.2.2.2.2.2.2.2.1 h hh q hf) hBnd.2.1)
-        (hLastOut ▸ (hOutValFp (M - 1) hrLast).2) hMapEq.2.2.2.2.1
-      subst hqEq; unfold acceptsCbor; rw [hEv]
-      cases hA : A.acc q <;> simp [hA] at hMapEq ⊢
-      exact absurd hMapEq.2.2.2.2.2.1 (by decide)
-    · rcases hTagLast with h0 | h3 | h6 <;> [rw [h0] at hMapEq; rw [h3] at hMapEq; rw [h6] at hMapEq] <;>
-        exact absurd hMapEq.1 (by decide)
-    · rcases hTagLast with h0 | h3 | h6 <;> [rw [h0] at hMapEq; rw [h3] at hMapEq; rw [h6] at hMapEq] <;>
-        exact absurd hMapEq.1 (by decide)
-    · have hqEq := fp61_ofNat_inj_lt (Nat.lt_trans (hBnd.1.2.2.2.2.2.2.2.2.2.2 h hh q hf) hBnd.2.1)
-        (hLastOut ▸ (hOutValFp (M - 1) hrLast).2) hMapEq.2.2.2.2.1
-      subst hqEq; unfold acceptsCbor; rw [hEv]
-      cases hA : A.acc q <;> simp [hA] at hMapEq ⊢
-      exact absurd hMapEq.2.2.2.2.2.1 (by decide)
+    obtain ⟨outL, hOut, _, _, hLastOut⟩ := hLin.2 qRoot hEv
+    have hOut' : evalStepOps A (linearizeCborFrom A 0 v) [] = some outL := hOut
+    have hLast' : outL[(linearizeCborFrom A 0 v).length - 1]? = some qRoot := by simpa using hLastOut
+    rw [hEvalOps] at hOut'; injection hOut' with hOut'; subst hOut'
+    have hrLast : (linearizeCborFrom A 0 v).length - 1 < (linearizeCborFrom A 0 v).length := by omega
+    rw [List.getElem?_map, List.getElem?_range hrLast] at hLast'
+    have hq : (w "cbor_step" "out_val" ((linearizeCborFrom A 0 v).length - 1)).val = qRoot := Option.some.inj hLast'
+    have hAccFp := hAccAll ((linearizeCborFrom A 0 v).length - 1) hrLast (linearizeCborFrom_last_tag A 0 v)
+    rw [cbor_root_gate A logT logD v hFit w hSat, hq] at hAccFp
+    unfold acceptsCbor
+    rw [hEv]
+    show A.acc qRoot = true
+    cases hA : A.acc qRoot
+    · rw [hA] at hAccFp; exact absurd hAccFp (by decide)
+    · rfl
 
 private def isHedgeTag (t : Nat) : Bool := t == 1 || t == 2 || t == 4 || t == 5
 private def isStateTag (t : Nat) : Bool := t == 0 || t == 3 || t == 6
 
-private def StepRefSorts (ops : List CborStepSpec) : Prop :=
-  ∀ (r : Nat) (hr : r < ops.length),
-    (∀ s1, ops[r].in1 = some s1 → ∃ hs1 : s1 < r, isHedgeTag (ops[s1]'(by omega)).tag = true) ∧
-    (∀ s2, ops[r].in2 = some s2 → ∃ hs2 : s2 < r, isStateTag (ops[s2]'(by omega)).tag = true) ∧
-    (∀ s3, ops[r].in3 = some s3 → ∃ hs3 : s3 < r, isStateTag (ops[s3]'(by omega)).tag = true)
+/-- Row `i` of `ops` exists and its tag satisfies `p`. -/
+private def TagAt (p : Nat → Bool) (ops : List CborStepSpec) (i : Nat) : Prop :=
+  (ops[i]?.map fun o => p o.tag) = some true
 
-private theorem isStateTag_of_last (A : CborTreeAut) (base : Nat) (v : Dcbor.Cbor) :
-    let ops := linearizeCborFrom A base v
-    isStateTag (ops[ops.length - 1]'(by have := linearizeCborFrom_len_pos A v base; omega)).tag = true := by
-  rcases linearizeCborFrom_last_tag A base v with h0 | h3 | h6 <;> simp [isStateTag, h0, h3, h6]
+private theorem TagAt_lt {p : Nat → Bool} {ops : List CborStepSpec} {i : Nat} (h : TagAt p ops i) :
+    i < ops.length := by
+  rcases Nat.lt_or_ge i ops.length with hlt | hge
+  · exact hlt
+  · unfold TagAt at h; rw [List.getElem?_eq_none hge] at h; cases h
+
+private theorem TagAt_append {p : Nat → Bool} {ops : List CborStepSpec} {i : Nat}
+    (ext : List CborStepSpec) (h : TagAt p ops i) : TagAt p (ops ++ ext) i := by
+  have hi := TagAt_lt h
+  unfold TagAt at h ⊢
+  rw [List.getElem?_append_left hi]; exact h
+
+private theorem TagAt_concat (p : Nat → Bool) (ops : List CborStepSpec) (op : CborStepSpec) (i : Nat)
+    (hi : i = ops.length) (h : p op.tag = true) : TagAt p (ops ++ [op]) i := by
+  subst hi; simp [TagAt, h]
+
+private theorem TagAt_get {p : Nat → Bool} {ops : List CborStepSpec} {i : Nat} (h : TagAt p ops i)
+    (hi : i < ops.length) : p ops[i].tag = true := by
+  unfold TagAt at h
+  rw [List.getElem?_eq_getElem hi] at h
+  exact Option.some.inj h
+
+/-- Sort discipline of the references of step `op` sitting at row `r` of `ops`:
+    `in1` points at an earlier hedge-valued step, `in2`/`in3` at earlier state-valued steps. -/
+private structure RefOK (ops : List CborStepSpec) (r : Nat) (op : CborStepSpec) : Prop where
+  in1 : ∀ s, op.in1 = some s → s < r ∧ TagAt isHedgeTag ops s
+  in2 : ∀ s, op.in2 = some s → s < r ∧ TagAt isStateTag ops s
+  in3 : ∀ s, op.in3 = some s → s < r ∧ TagAt isStateTag ops s
+
+private def StepRefSorts (ops : List CborStepSpec) : Prop :=
+  ∀ (r : Nat) (op : CborStepSpec), ops[r]? = some op → RefOK ops r op
+
+private theorem RefOK_mono {ops : List CborStepSpec} {r : Nat} {op : CborStepSpec}
+    (ext : List CborStepSpec) (h : RefOK ops r op) : RefOK (ops ++ ext) r op :=
+  ⟨fun s e => ⟨(h.in1 s e).1, TagAt_append ext (h.in1 s e).2⟩,
+   fun s e => ⟨(h.in2 s e).1, TagAt_append ext (h.in2 s e).2⟩,
+   fun s e => ⟨(h.in3 s e).1, TagAt_append ext (h.in3 s e).2⟩⟩
+
+private theorem StepRefSorts_snoc {ops : List CborStepSpec} {op : CborStepSpec}
+    (h : StepRefSorts ops) (hOp : RefOK ops ops.length op) : StepRefSorts (ops ++ [op]) := by
+  intro r o hr
+  rcases Nat.lt_trichotomy r ops.length with hlt | heq | hgt
+  · rw [List.getElem?_append_left hlt] at hr
+    exact RefOK_mono [op] (h r o hr)
+  · subst heq
+    have hAt : (ops ++ [op])[ops.length]? = some op := by simp
+    rw [hAt] at hr
+    have hEq : op = o := Option.some.inj hr
+    subst hEq
+    exact RefOK_mono [op] hOp
+  · have hLe : (ops ++ [op]).length ≤ r := by
+      rw [List.length_append, List.length_singleton]; omega
+    rw [List.getElem?_eq_none hLe] at hr; cases hr
+
+private theorem RefOK_noRefs (ops : List CborStepSpec) (r : Nat) (op : CborStepSpec)
+    (h1 : op.in1 = none) (h2 : op.in2 = none) (h3 : op.in3 = none) : RefOK ops r op :=
+  ⟨fun s e => (by rw [h1] at e; cases e), fun s e => (by rw [h2] at e; cases e),
+   fun s e => (by rw [h3] at e; cases e)⟩
 
 mutual
 private theorem linearizeCborFrom_sorts (A : CborTreeAut) :
     ∀ (v : Dcbor.Cbor) (base : Nat) (pfx : List CborStepSpec),
-      pfx.length = base →
-      StepRefSorts (pfx ++ linearizeCborFrom A base v) ↔ StepRefSorts pfx
-  | .uint _, base, pfx, hPfx | .nint _, base, pfx, hPfx
-  | .bytes _, base, pfx, hPfx | .text _, base, pfx, hPfx => by
-    constructor
-    · intro h r hr
-      have hr' : r < (pfx ++ linearizeCborFrom A base _).length := by simp; omega
-      obtain ⟨h1, h2, h3⟩ := h r hr'
-      simp only [List.getElem_append_left hr] at h1 h2 h3
-      exact ⟨fun s1 e => let ⟨hlt, hs⟩ := h1 s1 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hr)] using hs⟩,
-             fun s2 e => let ⟨hlt, hs⟩ := h2 s2 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hr)] using hs⟩,
-             fun s3 e => let ⟨hlt, hs⟩ := h3 s3 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hr)] using hs⟩⟩
-    · intro h r hr
-      simp only [linearizeCborFrom, List.length_append, List.length_singleton] at hr
-      by_cases hrP : r < pfx.length
-      · obtain ⟨h1, h2, h3⟩ := h r hrP
-        simp only [List.getElem_append_left hrP]
-        exact ⟨fun s1 e => let ⟨hlt, hs⟩ := h1 s1 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrP)] using hs⟩,
-               fun s2 e => let ⟨hlt, hs⟩ := h2 s2 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrP)] using hs⟩,
-               fun s3 e => let ⟨hlt, hs⟩ := h3 s3 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrP)] using hs⟩⟩
-      · have hrEq : r = pfx.length := by omega
-        subst hrEq; simp [linearizeCborFrom, List.getElem_append_right]
-  | .array xs, base, pfx, hPfx => by
-    constructor
-    · intro h r hr
-      have hr' : r < (pfx ++ linearizeCborFrom A base (.array xs)).length := by simp; omega
-      obtain ⟨h1, h2, h3⟩ := h r hr'
-      simp only [List.getElem_append_left hr] at h1 h2 h3
-      exact ⟨fun s1 e => let ⟨hlt, hs⟩ := h1 s1 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hr)] using hs⟩,
-             fun s2 e => let ⟨hlt, hs⟩ := h2 s2 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hr)] using hs⟩,
-             fun s3 e => let ⟨hlt, hs⟩ := h3 s3 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hr)] using hs⟩⟩
-    · intro hPfxOk
-      dsimp only [linearizeCborFrom]
-      have hPfx1 : StepRefSorts (pfx ++ [{ tag := 1 }]) := by
-        intro r hr
-        by_cases hrP : r < pfx.length
-        · obtain ⟨h1, h2, h3⟩ := hPfxOk r hrP
-          simp only [List.getElem_append_left hrP]
-          exact ⟨fun s1 e => let ⟨hlt, hs⟩ := h1 s1 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrP)] using hs⟩,
-                 fun s2 e => let ⟨hlt, hs⟩ := h2 s2 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrP)] using hs⟩,
-                 fun s3 e => let ⟨hlt, hs⟩ := h3 s3 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrP)] using hs⟩⟩
-        · have hrEq : r = pfx.length := by simp at hr; omega
-          subst hrEq; simp [List.getElem_append_right]
-      obtain ⟨hMidOk, hLastLt, hLastHedge⟩ := linearizeArrFrom_sorts A xs (base + 1) base
-        (pfx ++ [{ tag := 1 }]) (by simp [hPfx]) (by simp [hPfx])
-        (by simp [hPfx, List.getElem_append_right, isHedgeTag]) hPfx1
-      rcases hr : linearizeArrFrom A (base + 1) base xs with ⟨ops, hFinal⟩
-      rw [hr] at hMidOk hLastLt hLastHedge ⊢
-      have hAssoc : pfx ++ ({ tag := 1 } :: (ops ++ [{ tag := 3, in1 := some hFinal }])) =
-          ((pfx ++ [{ tag := 1 }]) ++ ops) ++ [{ tag := 3, in1 := some hFinal }] := by simp [List.append_assoc]
-      rw [hAssoc]
-      intro r hrLen
-      let mid := (pfx ++ [{ tag := 1 }]) ++ ops
-      by_cases hrM : r < mid.length
-      · obtain ⟨h1, h2, h3⟩ := hMidOk r hrM
-        simp only [List.getElem_append_left hrM]
-        exact ⟨fun s1 e => let ⟨hlt, hs⟩ := h1 s1 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrM)] using hs⟩,
-               fun s2 e => let ⟨hlt, hs⟩ := h2 s2 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrM)] using hs⟩,
-               fun s3 e => let ⟨hlt, hs⟩ := h3 s3 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrM)] using hs⟩⟩
-      · have hrEq : r = mid.length := by simp [mid] at hrLen ⊢; omega
-        subst hrEq
-        simp only [List.getElem_append_right (Nat.le_refl _), Nat.sub_self, List.getElem_cons_zero]
-        refine ⟨fun s1 e => ?_, fun _ e => by cases e, fun _ e => by cases e⟩
-        injection e with e; subst e
-        exact ⟨by simpa [mid, hPfx] using hLastLt, by simpa [List.getElem_append_left hLastLt] using hLastHedge⟩
-  | .map kvs, base, pfx, hPfx => by
-    constructor
-    · intro h r hr
-      have hr' : r < (pfx ++ linearizeCborFrom A base (.map kvs)).length := by simp; omega
-      obtain ⟨h1, h2, h3⟩ := h r hr'
-      simp only [List.getElem_append_left hr] at h1 h2 h3
-      exact ⟨fun s1 e => let ⟨hlt, hs⟩ := h1 s1 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hr)] using hs⟩,
-             fun s2 e => let ⟨hlt, hs⟩ := h2 s2 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hr)] using hs⟩,
-             fun s3 e => let ⟨hlt, hs⟩ := h3 s3 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hr)] using hs⟩⟩
-    · intro hPfxOk
-      dsimp only [linearizeCborFrom]
-      have hPfx1 : StepRefSorts (pfx ++ [{ tag := 4 }]) := by
-        intro r hr
-        by_cases hrP : r < pfx.length
-        · obtain ⟨h1, h2, h3⟩ := hPfxOk r hrP
-          simp only [List.getElem_append_left hrP]
-          exact ⟨fun s1 e => let ⟨hlt, hs⟩ := h1 s1 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrP)] using hs⟩,
-                 fun s2 e => let ⟨hlt, hs⟩ := h2 s2 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrP)] using hs⟩,
-                 fun s3 e => let ⟨hlt, hs⟩ := h3 s3 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrP)] using hs⟩⟩
-        · have hrEq : r = pfx.length := by simp at hr; omega
-          subst hrEq; simp [List.getElem_append_right]
-      obtain ⟨hMidOk, hLastLt, hLastHedge⟩ := linearizeMapFrom_sorts A kvs (base + 1) base
-        (pfx ++ [{ tag := 4 }]) (by simp [hPfx]) (by simp [hPfx])
-        (by simp [hPfx, List.getElem_append_right, isHedgeTag]) hPfx1
-      rcases hr : linearizeMapFrom A (base + 1) base kvs with ⟨ops, hFinal⟩
-      rw [hr] at hMidOk hLastLt hLastHedge ⊢
-      have hAssoc : pfx ++ ({ tag := 4 } :: (ops ++ [{ tag := 6, in1 := some hFinal }])) =
-          ((pfx ++ [{ tag := 4 }]) ++ ops) ++ [{ tag := 6, in1 := some hFinal }] := by simp [List.append_assoc]
-      rw [hAssoc]
-      intro r hrLen
-      let mid := (pfx ++ [{ tag := 4 }]) ++ ops
-      by_cases hrM : r < mid.length
-      · obtain ⟨h1, h2, h3⟩ := hMidOk r hrM
-        simp only [List.getElem_append_left hrM]
-        exact ⟨fun s1 e => let ⟨hlt, hs⟩ := h1 s1 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrM)] using hs⟩,
-               fun s2 e => let ⟨hlt, hs⟩ := h2 s2 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrM)] using hs⟩,
-               fun s3 e => let ⟨hlt, hs⟩ := h3 s3 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrM)] using hs⟩⟩
-      · have hrEq : r = mid.length := by simp [mid] at hrLen ⊢; omega
-        subst hrEq
-        simp only [List.getElem_append_right (Nat.le_refl _), Nat.sub_self, List.getElem_cons_zero]
-        refine ⟨fun s1 e => ?_, fun _ e => by cases e, fun _ e => by cases e⟩
-        injection e with e; subst e
-        exact ⟨by simpa [mid, hPfx] using hLastLt, by simpa [List.getElem_append_left hLastLt] using hLastHedge⟩
+      pfx.length = base → StepRefSorts pfx →
+      StepRefSorts (pfx ++ linearizeCborFrom A base v) ∧
+      TagAt isStateTag (pfx ++ linearizeCborFrom A base v)
+        (base + (linearizeCborFrom A base v).length - 1)
+  | .uint n, base, pfx, hLen, hP | .nint n, base, pfx, hLen, hP | .bytes n, base, pfx, hLen, hP | .text n, base, pfx, hLen, hP => by
+    subst hLen
+    simp only [linearizeCborFrom]
+    exact ⟨StepRefSorts_snoc hP (RefOK_noRefs _ _ _ rfl rfl rfl),
+      TagAt_concat _ _ _ _ (by simp) rfl⟩
+  | .array xs, base, pfx, hLen, hP => by
+    subst hLen
+    have hP1 : StepRefSorts (pfx ++ [({ tag := 1 } : CborStepSpec)]) :=
+      StepRefSorts_snoc hP (RefOK_noRefs _ _ _ rfl rfl rfl)
+    have ih := linearizeArrFrom_sorts A xs (pfx.length + 1) pfx.length (pfx ++ [{ tag := 1 }])
+      (by simp) (TagAt_concat _ _ _ _ rfl rfl) hP1
+    rcases hr : linearizeArrFrom A (pfx.length + 1) pfx.length xs with ⟨ops, hLast⟩
+    rw [hr] at ih
+    obtain ⟨ihS, ihT⟩ := ih
+    have hShape : pfx ++ linearizeCborFrom A pfx.length (.array xs) =
+        ((pfx ++ [{ tag := 1 }]) ++ ops) ++ [{ tag := 3, in1 := some hLast }] := by
+      simp [linearizeCborFrom, hr]
+    have hLenEq : pfx.length + (linearizeCborFrom A pfx.length (.array xs)).length - 1 =
+        ((pfx ++ [({ tag := 1 } : CborStepSpec)]) ++ ops).length := by
+      simp only [linearizeCborFrom, hr, List.length_cons, List.length_append, List.length_nil]
+      omega
+    rw [hShape, hLenEq]
+    exact ⟨StepRefSorts_snoc ihS
+      ⟨fun s e => (by
+          have e' : hLast = s := Option.some.inj e
+          subst e'; exact ⟨TagAt_lt ihT, ihT⟩),
+       fun s e => (by cases e), fun s e => (by cases e)⟩,
+      TagAt_concat _ _ _ _ rfl rfl⟩
+  | .map kvs, base, pfx, hLen, hP => by
+    subst hLen
+    have hP1 : StepRefSorts (pfx ++ [({ tag := 4 } : CborStepSpec)]) :=
+      StepRefSorts_snoc hP (RefOK_noRefs _ _ _ rfl rfl rfl)
+    have ih := linearizeMapFrom_sorts A kvs (pfx.length + 1) pfx.length (pfx ++ [{ tag := 4 }])
+      (by simp) (TagAt_concat _ _ _ _ rfl rfl) hP1
+    rcases hr : linearizeMapFrom A (pfx.length + 1) pfx.length kvs with ⟨ops, hLast⟩
+    rw [hr] at ih
+    obtain ⟨ihS, ihT⟩ := ih
+    have hShape : pfx ++ linearizeCborFrom A pfx.length (.map kvs) =
+        ((pfx ++ [{ tag := 4 }]) ++ ops) ++ [{ tag := 6, in1 := some hLast }] := by
+      simp [linearizeCborFrom, hr]
+    have hLenEq : pfx.length + (linearizeCborFrom A pfx.length (.map kvs)).length - 1 =
+        ((pfx ++ [({ tag := 4 } : CborStepSpec)]) ++ ops).length := by
+      simp only [linearizeCborFrom, hr, List.length_cons, List.length_append, List.length_nil]
+      omega
+    rw [hShape, hLenEq]
+    exact ⟨StepRefSorts_snoc ihS
+      ⟨fun s e => (by
+          have e' : hLast = s := Option.some.inj e
+          subst e'; exact ⟨TagAt_lt ihT, ihT⟩),
+       fun s e => (by cases e), fun s e => (by cases e)⟩,
+      TagAt_concat _ _ _ _ rfl rfl⟩
 
 private theorem linearizeArrFrom_sorts (A : CborTreeAut) :
     ∀ (xs : List Dcbor.Cbor) (cur hIdx : Nat) (pfx : List CborStepSpec),
-      pfx.length = cur → (hh : hIdx < pfx.length) → isHedgeTag pfx[hIdx].tag = true →
-      StepRefSorts pfx →
-      let (ops, hFinal) := linearizeArrFrom A cur hIdx xs
-      StepRefSorts (pfx ++ ops) ∧
-      ∃ hf : hFinal < (pfx ++ ops).length, isHedgeTag ((pfx ++ ops)[hFinal]).tag = true
-  | [], cur, hIdx, pfx, _, hh, hHedge, hPfx => by
-    simp [linearizeArrFrom, hPfx, hh, hHedge]
-  | x :: xs, cur, hIdx, pfx, hLen, hh, hHedge, hPfx => by
-    dsimp only [linearizeArrFrom]
-    let sub := linearizeCborFrom A cur x
-    have hSubPos := linearizeCborFrom_len_pos A x cur
-    have hPfxSub : StepRefSorts (pfx ++ sub) := (linearizeCborFrom_sorts A x cur pfx hLen).mpr hPfx
-    let qIdx := cur + sub.length - 1
-    let stepOp : CborStepSpec := { tag := 2, in1 := some hIdx, in2 := some qIdx }
-    have hQState : isStateTag ((pfx ++ sub)[qIdx]'(by simp [qIdx, hLen]; omega)).tag = true := by
-      have hSt := isStateTag_of_last A cur x
-      simpa [qIdx, hLen, List.getElem_append_right (Nat.le_sub_one_of_lt (by omega : cur < cur + sub.length)),
-        show cur + sub.length - 1 - cur = sub.length - 1 by omega] using hSt
-    have hPfxStep : StepRefSorts ((pfx ++ sub) ++ [stepOp]) := by
-      intro r hr
-      by_cases hrL : r < (pfx ++ sub).length
-      · obtain ⟨h1, h2, h3⟩ := hPfxSub r hrL
-        simp only [List.getElem_append_left hrL]
-        exact ⟨fun s1 e => let ⟨hlt, hs⟩ := h1 s1 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrL)] using hs⟩,
-               fun s2 e => let ⟨hlt, hs⟩ := h2 s2 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrL)] using hs⟩,
-               fun s3 e => let ⟨hlt, hs⟩ := h3 s3 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrL)] using hs⟩⟩
-      · have hrEq : r = (pfx ++ sub).length := by simp at hr; omega
-        subst hrEq
-        simp only [List.getElem_append_right (Nat.le_refl _), Nat.sub_self, List.getElem_cons_zero, stepOp]
-        refine ⟨fun s1 e => ?_, fun s2 e => ?_, fun _ e => by cases e⟩
-        · injection e with e; subst e
-          have hh' : hIdx < (pfx ++ sub).length := by simp; omega
-          exact ⟨hh', by simpa [List.getElem_append_left hh, List.getElem_append_left hh'] using hHedge⟩
-        · injection e with e; subst e
-          have hq' : qIdx < (pfx ++ sub).length := by simp [qIdx, hLen]; omega
-          exact ⟨hq', by simpa [List.getElem_append_left hq'] using hQState⟩
-    let stepIdx := cur + sub.length
-    have ih := linearizeArrFrom_sorts A xs (stepIdx + 1) stepIdx ((pfx ++ sub) ++ [stepOp])
-      (by simp [stepIdx, hLen]) (by simp [stepIdx, hLen])
-      (by simp [stepIdx, hLen, List.getElem_append_right, stepOp, isHedgeTag]) hPfxStep
-    rcases hr : linearizeArrFrom A (stepIdx + 1) stepIdx xs with ⟨rest, hFinal⟩
+      pfx.length = cur → TagAt isHedgeTag pfx hIdx → StepRefSorts pfx →
+      StepRefSorts (pfx ++ (linearizeArrFrom A cur hIdx xs).1) ∧
+      TagAt isHedgeTag (pfx ++ (linearizeArrFrom A cur hIdx xs).1) (linearizeArrFrom A cur hIdx xs).2
+  | [], cur, hIdx, pfx, _, hH, hP => by
+    simp only [linearizeArrFrom, List.append_nil]
+    exact ⟨hP, hH⟩
+  | x :: xs, cur, hIdx, pfx, hLen, hH, hP => by
+    subst hLen
+    obtain ⟨ihS, ihT⟩ := linearizeCborFrom_sorts A x pfx.length pfx rfl hP
+    have hStep : StepRefSorts ((pfx ++ (linearizeCborFrom A pfx.length x)) ++
+        [({ tag := 2, in1 := some hIdx, in2 := some (pfx.length + (linearizeCborFrom A pfx.length x).length - 1) } : CborStepSpec)]) :=
+      StepRefSorts_snoc ihS
+        ⟨fun s e => (by
+            have e' : hIdx = s := Option.some.inj e
+            subst e'
+            exact ⟨Nat.lt_of_lt_of_le (TagAt_lt hH) (by simp), TagAt_append _ hH⟩),
+         fun s e => (by
+            have e' : pfx.length + (linearizeCborFrom A pfx.length x).length - 1 = s := Option.some.inj e
+            subst e'
+            exact ⟨TagAt_lt ihT, ihT⟩),
+         fun s e => (by cases e)⟩
+    have ih := linearizeArrFrom_sorts A xs (pfx.length + (linearizeCborFrom A pfx.length x).length + 1) (pfx.length + (linearizeCborFrom A pfx.length x).length)
+      ((pfx ++ (linearizeCborFrom A pfx.length x)) ++
+        [({ tag := 2, in1 := some hIdx, in2 := some (pfx.length + (linearizeCborFrom A pfx.length x).length - 1) } : CborStepSpec)])
+      (by simp <;> omega) (TagAt_concat _ _ _ _ (by simp <;> omega) rfl) hStep
+    rcases hr : linearizeArrFrom A (pfx.length + (linearizeCborFrom A pfx.length x).length + 1) (pfx.length + (linearizeCborFrom A pfx.length x).length) xs with
+      ⟨rest, hFinal⟩
     rw [hr] at ih
-    simpa [List.append_assoc] using ih
+    have hShape : pfx ++ (linearizeArrFrom A pfx.length hIdx (x :: xs)).1 =
+        ((pfx ++ (linearizeCborFrom A pfx.length x)) ++
+          [({ tag := 2, in1 := some hIdx, in2 := some (pfx.length + (linearizeCborFrom A pfx.length x).length - 1) } : CborStepSpec)]) ++
+          rest := by
+      simp [linearizeArrFrom, hr]
+    have hSnd : (linearizeArrFrom A pfx.length hIdx (x :: xs)).2 = hFinal := by
+      simp [linearizeArrFrom, hr]
+    rw [hShape, hSnd]
+    exact ih
 
 private theorem linearizeMapFrom_sorts (A : CborTreeAut) :
     ∀ (kvs : List (Dcbor.Cbor × Dcbor.Cbor)) (cur hIdx : Nat) (pfx : List CborStepSpec),
-      pfx.length = cur → (hh : hIdx < pfx.length) → isHedgeTag pfx[hIdx].tag = true →
-      StepRefSorts pfx →
-      let (ops, hFinal) := linearizeMapFrom A cur hIdx kvs
-      StepRefSorts (pfx ++ ops) ∧
-      ∃ hf : hFinal < (pfx ++ ops).length, isHedgeTag ((pfx ++ ops)[hFinal]).tag = true
-  | [], cur, hIdx, pfx, _, hh, hHedge, hPfx => by
-    simp [linearizeMapFrom, hPfx, hh, hHedge]
-  | (key, val) :: kvs, cur, hIdx, pfx, hLen, hh, hHedge, hPfx => by
-    dsimp only [linearizeMapFrom]
-    let subK := linearizeCborFrom A cur key
-    have hKPos := linearizeCborFrom_len_pos A key cur
-    let curV := cur + subK.length
-    let subV := linearizeCborFrom A curV val
-    have hVPos := linearizeCborFrom_len_pos A val curV
-    have hPfxK : StepRefSorts (pfx ++ subK) := (linearizeCborFrom_sorts A key cur pfx hLen).mpr hPfx
-    have hPfxKV : StepRefSorts ((pfx ++ subK) ++ subV) :=
-      (linearizeCborFrom_sorts A val curV (pfx ++ subK) (by simp [curV, hLen])).mpr hPfxK
-    let qkIdx := cur + subK.length - 1
-    let qvIdx := curV + subV.length - 1
-    let stepOp : CborStepSpec := { tag := 5, in1 := some hIdx, in2 := some qkIdx, in3 := some qvIdx }
-    have hQkState : isStateTag (((pfx ++ subK) ++ subV)[qkIdx]'(by simp [qkIdx, hLen]; omega)).tag = true := by
-      have hSt := isStateTag_of_last A cur key
-      have hLtK : qkIdx < (pfx ++ subK).length := by simp [qkIdx, hLen]; omega
-      rw [List.getElem_append_left hLtK]
-      simpa [qkIdx, hLen, List.getElem_append_right (by omega : pfx.length ≤ qkIdx),
-        show cur + subK.length - 1 - cur = subK.length - 1 by omega] using hSt
-    have hQvState : isStateTag (((pfx ++ subK) ++ subV)[qvIdx]'(by simp [qvIdx, curV, hLen]; omega)).tag = true := by
-      have hSt := isStateTag_of_last A curV val
-      simpa [qvIdx, curV, hLen, List.getElem_append_right (by simp [curV, hLen]; omega : (pfx ++ subK).length ≤ qvIdx),
-        show cur + subK.length + subV.length - 1 - (cur + subK.length) = subV.length - 1 by omega] using hSt
-    have hPfxStep : StepRefSorts (((pfx ++ subK) ++ subV) ++ [stepOp]) := by
-      intro r hr
-      let baseKV := (pfx ++ subK) ++ subV
-      by_cases hrL : r < baseKV.length
-      · obtain ⟨h1, h2, h3⟩ := hPfxKV r hrL
-        simp only [List.getElem_append_left hrL]
-        exact ⟨fun s1 e => let ⟨hlt, hs⟩ := h1 s1 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrL)] using hs⟩,
-               fun s2 e => let ⟨hlt, hs⟩ := h2 s2 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrL)] using hs⟩,
-               fun s3 e => let ⟨hlt, hs⟩ := h3 s3 e; ⟨hlt, by simpa [List.getElem_append_left (Nat.lt_trans hlt hrL)] using hs⟩⟩
-      · have hrEq : r = baseKV.length := by simp [baseKV] at hr; omega
-        subst hrEq
-        simp only [List.getElem_append_right (Nat.le_refl _), Nat.sub_self, List.getElem_cons_zero, stepOp]
-        refine ⟨fun s1 e => ?_, fun s2 e => ?_, fun s3 e => ?_⟩
-        · injection e with e; subst e
-          have hh' : hIdx < baseKV.length := by simp [baseKV]; omega
-          have hh1 : hIdx < (pfx ++ subK).length := by simp; omega
-          exact ⟨hh', by simpa [baseKV, List.getElem_append_left hh', List.getElem_append_left hh1, List.getElem_append_left hh] using hHedge⟩
-        · injection e with e; subst e
-          have hqk' : qkIdx < baseKV.length := by simp [baseKV, qkIdx, hLen]; omega
-          exact ⟨hqk', by simpa [baseKV, List.getElem_append_left hqk'] using hQkState⟩
-        · injection e with e; subst e
-          have hqv' : qvIdx < baseKV.length := by simp [baseKV, qvIdx, curV, hLen]; omega
-          exact ⟨hqv', by simpa [baseKV, List.getElem_append_left hqv'] using hQvState⟩
-    let stepIdx := curV + subV.length
-    have ih := linearizeMapFrom_sorts A kvs (stepIdx + 1) stepIdx (((pfx ++ subK) ++ subV) ++ [stepOp])
-      (by simp [stepIdx, curV, hLen]) (by simp [stepIdx, curV, hLen])
-      (by simp [stepIdx, curV, hLen, List.getElem_append_right, stepOp, isHedgeTag]) hPfxStep
-    rcases hr : linearizeMapFrom A (stepIdx + 1) stepIdx kvs with ⟨rest, hFinal⟩
+      pfx.length = cur → TagAt isHedgeTag pfx hIdx → StepRefSorts pfx →
+      StepRefSorts (pfx ++ (linearizeMapFrom A cur hIdx kvs).1) ∧
+      TagAt isHedgeTag (pfx ++ (linearizeMapFrom A cur hIdx kvs).1) (linearizeMapFrom A cur hIdx kvs).2
+  | [], cur, hIdx, pfx, _, hH, hP => by
+    simp only [linearizeMapFrom, List.append_nil]
+    exact ⟨hP, hH⟩
+  | (key, val) :: kvs, cur, hIdx, pfx, hLen, hH, hP => by
+    subst hLen
+    obtain ⟨ihKS, ihKT⟩ := linearizeCborFrom_sorts A key pfx.length pfx rfl hP
+    obtain ⟨ihVS, ihVT⟩ := linearizeCborFrom_sorts A val (pfx.length + (linearizeCborFrom A pfx.length key).length) (pfx ++ (linearizeCborFrom A pfx.length key))
+      (by simp <;> omega) ihKS
+    have hStep : StepRefSorts (((pfx ++ (linearizeCborFrom A pfx.length key)) ++ (linearizeCborFrom A (pfx.length + (linearizeCborFrom A pfx.length key).length) val)) ++ [({ tag := 5, in1 := some hIdx, in2 := some (pfx.length + (linearizeCborFrom A pfx.length key).length - 1), in3 := some (pfx.length + (linearizeCborFrom A pfx.length key).length + (linearizeCborFrom A (pfx.length + (linearizeCborFrom A pfx.length key).length) val).length - 1) } : CborStepSpec)]) :=
+      StepRefSorts_snoc ihVS
+        ⟨fun s e => (by
+            have e' : hIdx = s := Option.some.inj e
+            subst e'
+            exact ⟨Nat.lt_of_lt_of_le (TagAt_lt hH) (by simp <;> omega),
+              TagAt_append _ (TagAt_append _ hH)⟩),
+         fun s e => (by
+            have e' : pfx.length + (linearizeCborFrom A pfx.length key).length - 1 = s := Option.some.inj e
+            subst e'
+            exact ⟨Nat.lt_of_lt_of_le (TagAt_lt ihKT) (by simp), TagAt_append _ ihKT⟩),
+         fun s e => (by
+            have e' : pfx.length + (linearizeCborFrom A pfx.length key).length + (linearizeCborFrom A (pfx.length + (linearizeCborFrom A pfx.length key).length) val).length - 1 = s := Option.some.inj e
+            subst e'
+            exact ⟨TagAt_lt ihVT, ihVT⟩)⟩
+    have ih := linearizeMapFrom_sorts A kvs (pfx.length + (linearizeCborFrom A pfx.length key).length + (linearizeCborFrom A (pfx.length + (linearizeCborFrom A pfx.length key).length) val).length + 1)
+      (pfx.length + (linearizeCborFrom A pfx.length key).length + (linearizeCborFrom A (pfx.length + (linearizeCborFrom A pfx.length key).length) val).length) (((pfx ++ (linearizeCborFrom A pfx.length key)) ++ (linearizeCborFrom A (pfx.length + (linearizeCborFrom A pfx.length key).length) val)) ++ [({ tag := 5, in1 := some hIdx, in2 := some (pfx.length + (linearizeCborFrom A pfx.length key).length - 1), in3 := some (pfx.length + (linearizeCborFrom A pfx.length key).length + (linearizeCborFrom A (pfx.length + (linearizeCborFrom A pfx.length key).length) val).length - 1) } : CborStepSpec)])
+      (by simp <;> omega) (TagAt_concat _ _ _ _ (by simp <;> omega) rfl) hStep
+    rcases hr : linearizeMapFrom A (pfx.length + (linearizeCborFrom A pfx.length key).length + (linearizeCborFrom A (pfx.length + (linearizeCborFrom A pfx.length key).length) val).length + 1)
+      (pfx.length + (linearizeCborFrom A pfx.length key).length + (linearizeCborFrom A (pfx.length + (linearizeCborFrom A pfx.length key).length) val).length) kvs with ⟨rest, hFinal⟩
     rw [hr] at ih
-    simpa [List.append_assoc] using ih
+    have hShape : pfx ++ (linearizeMapFrom A pfx.length hIdx ((key, val) :: kvs)).1 =
+        (((pfx ++ (linearizeCborFrom A pfx.length key)) ++ (linearizeCborFrom A (pfx.length + (linearizeCborFrom A pfx.length key).length) val)) ++ [({ tag := 5, in1 := some hIdx, in2 := some (pfx.length + (linearizeCborFrom A pfx.length key).length - 1), in3 := some (pfx.length + (linearizeCborFrom A pfx.length key).length + (linearizeCborFrom A (pfx.length + (linearizeCborFrom A pfx.length key).length) val).length - 1) } : CborStepSpec)]) ++ rest := by
+      simp [linearizeMapFrom, hr]
+    have hSnd : (linearizeMapFrom A pfx.length hIdx ((key, val) :: kvs)).2 = hFinal := by
+      simp [linearizeMapFrom, hr]
+    rw [hShape, hSnd]
+    exact ih
 end
 
-private theorem evalStepOps_step_in_delta (A : CborTreeAut) (hBnd : A.BoundedFp61)
-    (v : Dcbor.Cbor) (outVals : List Nat)
-    (hEval : evalStepOps A (linearizeCborFrom A 0 v) [] = some outVals) :
-    let ops := linearizeCborFrom A 0 v
-    outVals.length = ops.length ∧
+/-- Argument value read by a step: the referenced earlier output, or `dflt` when unreferenced. -/
+private def cborArgVal (outVals : List Nat) (dflt : Nat) : Option Nat → Nat
+  | some s => outVals[s]?.getD 0
+  | none => dflt
+
+private theorem cborStepSrcTuple_eq (A : CborTreeAut) (ops : List CborStepSpec) (outVals : List Nat)
+    (r : Nat) :
+    cborStepSrcTuple A ops outVals r =
+      [Fp61.ofNat (ops[r]?.getD { tag := 0 }).tag,
+       Fp61.ofNat (cborArgVal outVals (ops[r]?.getD { tag := 0 }).sym (ops[r]?.getD { tag := 0 }).in1),
+       Fp61.ofNat (cborArgVal outVals 0 (ops[r]?.getD { tag := 0 }).in2),
+       Fp61.ofNat (cborArgVal outVals 0 (ops[r]?.getD { tag := 0 }).in3),
+       Fp61.ofNat (outVals[r]?.getD 0),
+       Fp61.ofNat (if ((ops[r]?.getD { tag := 0 }).tag == 0 || (ops[r]?.getD { tag := 0 }).tag == 3 || (ops[r]?.getD { tag := 0 }).tag == 6) &&
+         A.acc (outVals[r]?.getD 0) then 1 else 0)] := by
+  unfold cborStepSrcTuple
+  dsimp only
+  cases (ops[r]?.getD { tag := 0 }).in1 <;> cases (ops[r]?.getD { tag := 0 }).in2 <;> cases (ops[r]?.getD { tag := 0 }).in3 <;> rfl
+
+private theorem getElem?_some_getD (xs : List Nat) (s : Nat) (h : s < xs.length) :
+    xs[s]? = some (xs[s]?.getD 0) := by
+  simp [List.getElem?_eq_getElem h]
+
+/-- Converse of `evalStepOps_from_steps`: a successful run decomposes into single steps. -/
+private theorem evalStepOps_step_at (A : CborTreeAut) (ops : List CborStepSpec) (out : List Nat)
+    (hEval : evalStepOps A ops [] = some out) (r : Nat) (hr : r < ops.length) :
+    ∃ (pre : List Nat) (v : Nat), evalStepOps A [ops[r]] pre = some (pre ++ [v]) ∧
+      pre.length = r ∧ (∀ s, s < r → pre[s]? = out[s]?) ∧ out[r]? = some v := by
+  have hSplit : ops = ops.take r ++ ([ops[r]] ++ ops.drop (r + 1)) := by
+    rw [List.singleton_append, ← List.drop_eq_getElem_cons hr, List.take_append_drop]
+  have h1 : evalStepOps A (ops.take r ++ ([ops[r]] ++ ops.drop (r + 1))) [] = some out := by
+    rw [← hSplit]; exact hEval
+  rw [evalStepOps_append] at h1
+  obtain ⟨pre, hPre, h2⟩ := Option.bind_eq_some_iff.mp h1
+  rw [evalStepOps_append] at h2
+  obtain ⟨mid, hMid, h3⟩ := Option.bind_eq_some_iff.mp h2
+  obtain ⟨hPreLen, _⟩ := evalStepOps_len_ge A _ _ _ hPre
+  obtain ⟨hMidLen, hMidPfx⟩ := evalStepOps_len_ge A _ _ _ hMid
+  obtain ⟨_, hOutPfx⟩ := evalStepOps_len_ge A _ _ _ h3
+  rw [List.length_nil, Nat.zero_add, List.length_take, Nat.min_eq_left (Nat.le_of_lt hr)] at hPreLen
+  obtain ⟨sfx, rfl⟩ := hMidPfx
+  rw [List.length_append, List.length_singleton] at hMidLen
+  have hSfx : sfx.length = 1 := by omega
+  rcases sfx with _ | ⟨v, _ | ⟨_, _⟩⟩ <;> simp at hSfx
+  refine ⟨pre, v, hMid, hPreLen, fun s hs => ?_, ?_⟩
+  · exact (getElem?_of_isPrefix ((List.prefix_append pre [v]).trans hOutPfx) (by omega)).symm
+  · rw [getElem?_of_isPrefix hOutPfx (by rw [List.length_append, List.length_singleton]; omega)]
+    subst hPreLen; simp
+
+/-- Completeness core: along a successful `evalStepOps` run of sort-disciplined valid steps, hedge
+    steps produce hedge states, state steps produce automaton states, and every row's source tuple
+    is a row of the static transition table. -/
+private theorem evalStepOps_rows_core (A : CborTreeAut) (hBnd : A.BoundedFp61)
+    (ops : List CborStepSpec) (outVals : List Nat)
+    (hValid : ∀ (r : Nat) (hr : r < ops.length), ValidStepSpec A ops[r])
+    (hSorts : StepRefSorts ops) (hEval : evalStepOps A ops [] = some outVals) :
     ∀ (r : Nat) (hr : r < ops.length),
-      (isHedgeTag ops[r].tag = true → outVals[r]'(by have := (evalStepOps_len_ge A ops [] outVals hEval).1; omega) < A.numH) ∧
-      (isStateTag ops[r].tag = true → outVals[r]'(by have := (evalStepOps_len_ge A ops [] outVals hEval).1; omega) < A.numQ) ∧
+      (isHedgeTag ops[r].tag = true → outVals[r]?.getD 0 < A.numH) ∧
+      (isStateTag ops[r].tag = true → outVals[r]?.getD 0 < A.numQ) ∧
       cborStepSrcTuple A ops outVals r ∈ (cborAutTransitionRows A).map fun rw => rw.map Fp61.ofNat := by
-  let ops := linearizeCborFrom A 0 v
+  obtain ⟨⟨_, _, _, hSA, hSM, _, hLD, hStA, hFA, hStM, hFM⟩, _, _, _⟩ := hBnd
   have hLen : outVals.length = ops.length := by
-    simpa using (evalStepOps_len_ge A ops [] outVals hEval).1
-  have hSorts : StepRefSorts ops := by
-    simpa [ops] using (linearizeCborFrom_sorts A v 0 [] rfl).mpr (fun _ h => nomatch h)
-  refine ⟨hLen, fun r => ?_⟩
+    have := (evalStepOps_len_ge A ops [] outVals hEval).1
+    rw [List.length_nil, Nat.zero_add] at this; exact this
+  intro r
   induction r using Nat.strongRecOn with
   | ind r ih =>
     intro hr
-    have hSplit : ops = ops.take r ++ (ops[r] :: ops.drop (r + 1)) := by
-      conv_lhs => rw [← List.take_append_drop r ops, List.drop_eq_getElem_cons hr]
-    have hEvSplit := hEval
-    rw [hSplit, evalStepOps_append] at hEvSplit
-    simp only [Option.bind_eq_some_iff] at hEvSplit
-    rcases hEvSplit with ⟨pre, hPre, hRest⟩
-    obtain ⟨hPreLen, hPrePfx⟩ := evalStepOps_len_ge A (ops.take r) [] pre hPre
-    simp only [List.length_nil, Nat.zero_add, List.length_take_of_le (Nat.le_of_lt hr)] at hPreLen
-    dsimp only [evalStepOps] at hRest
-    split at hRest
-    · cases hRest
-    · rename_i stepV hNext
-      obtain ⟨_, hPostPfx⟩ := evalStepOps_len_ge A (ops.drop (r + 1)) (pre ++ [stepV]) outVals hRest
-      have hOutR : outVals[r]'(by omega) = stepV := by
-        have h1 := getElem?_of_isPrefix hPostPfx (by simp [hPreLen] : r < (pre ++ [stepV]).length)
-        rw [List.getElem?_eq_getElem (by omega), List.getElem?_append_right (Nat.le_of_eq hPreLen.symm)] at h1
-        simpa [hPreLen] using Option.some.inj h1
-      have hPreAt : ∀ (s : Nat) (hs : s < r), pre[s]? = some (outVals[s]'(by omega)) := by
-        intro s hs
-        rw [← getElem?_of_isPrefix hPrePfx (by omega), List.getElem?_eq_getElem (by omega)]
-      have hValid := linearizeCborFrom_validStep A hBnd.1 v 0 ops[r] (List.getElem_mem hr)
-      obtain ⟨hRef1, hRef2, hRef3⟩ := hSorts r hr
-      have hSrcUnfold : cborStepSrcTuple A ops outVals r =
-          [Fp61.ofNat ops[r].tag,
-           Fp61.ofNat (match ops[r].in1 with | some s1 => outVals[s1]?.getD 0 | none => ops[r].sym),
-           Fp61.ofNat (match ops[r].in2 with | some s2 => outVals[s2]?.getD 0 | none => 0),
-           Fp61.ofNat (match ops[r].in3 with | some s3 => outVals[s3]?.getD 0 | none => 0),
-           Fp61.ofNat stepV,
-           Fp61.ofNat (if (ops[r].tag == 0 || ops[r].tag == 3 || ops[r].tag == 6) && A.acc stepV then 1 else 0)] := by
-        simp [cborStepSrcTuple, List.getElem?_eq_getElem hr,
-          List.getElem?_eq_getElem (by omega : r < outVals.length), hOutR]
-      rw [hSrcUnfold]
-      simp only [hOutR]
-      cases hop : ops[r] with | mk tg sy i1 i2 i3 =>
-      rw [hop] at hValid hNext hRef1 hRef2 hRef3 ⊢
-      cases hValid with
-      | leaf s hs =>
-        dsimp only at hNext
-        have hq := hBnd.1.2.2.2.2.2.2.1 s hs stepV hNext
-        refine ⟨by simp [isHedgeTag], fun _ => hq, List.mem_map.mpr ⟨[0, s, 0, 0, stepV, if A.acc stepV then 1 else 0],
-          (mem_cborAutTransitionRows_iff A _).mpr (.inl ⟨s, hs, stepV, hNext, rfl⟩), by simp⟩⟩
-      | arrStart =>
-        injection hNext with hNext; subst hNext
-        exact ⟨fun _ => hBnd.1.2.2.2.1, by simp [isStateTag],
-          List.mem_map.mpr ⟨[1, 0, 0, 0, A.hstartArr, 0],
-            (mem_cborAutTransitionRows_iff A _).mpr (.inr (.inl rfl)), by simp⟩⟩
-      | arrStep s1 s2 =>
-        obtain ⟨hs1, hH1⟩ := hRef1 s1 rfl
-        obtain ⟨hs2, hS2⟩ := hRef2 s2 rfl
-        have hh := (ih s1 hs1 (by omega)).1 hH1
-        have hq := (ih s2 hs2 (by omega)).2.1 hS2
-        simp only [Option.bind_some, hPreAt s1 hs1, hPreAt s2 hs2] at hNext
-        have hh' := hBnd.1.2.2.2.2.2.2.2.1 _ hh _ hq stepV hNext
-        refine ⟨fun _ => hh', by simp [isStateTag], List.mem_map.mpr ⟨[2, outVals[s1]'(by omega), outVals[s2]'(by omega), 0, stepV, 0],
-          (mem_cborAutTransitionRows_iff A _).mpr (.inr (.inr (.inl ⟨_, hh, _, hq, stepV, hNext, rfl⟩))), ?_⟩⟩
-        simp [List.getElem?_eq_getElem (by omega : s1 < outVals.length),
-          List.getElem?_eq_getElem (by omega : s2 < outVals.length)]
-      | arrEnd s1 =>
-        obtain ⟨hs1, hH1⟩ := hRef1 s1 rfl
-        have hh := (ih s1 hs1 (by omega)).1 hH1
-        simp only [Option.bind_some, hPreAt s1 hs1] at hNext
-        have hq := hBnd.1.2.2.2.2.2.2.2.2.1 _ hh stepV hNext
-        refine ⟨by simp [isHedgeTag], fun _ => hq, List.mem_map.mpr ⟨[3, outVals[s1]'(by omega), 0, 0, stepV, if A.acc stepV then 1 else 0],
-          (mem_cborAutTransitionRows_iff A _).mpr (.inr (.inr (.inr (.inl ⟨_, hh, stepV, hNext, rfl⟩)))), ?_⟩⟩
-        simp [List.getElem?_eq_getElem (by omega : s1 < outVals.length)]
-      | mapStart =>
-        injection hNext with hNext; subst hNext
-        exact ⟨fun _ => hBnd.1.2.2.2.2.1, by simp [isStateTag],
-          List.mem_map.mpr ⟨[4, 0, 0, 0, A.hstartMap, 0],
-            (mem_cborAutTransitionRows_iff A _).mpr (.inr (.inr (.inr (.inr (.inl rfl))))), by simp⟩⟩
-      | mapStep s1 s2 s3 =>
-        obtain ⟨hs1, hH1⟩ := hRef1 s1 rfl
-        obtain ⟨hs2, hS2⟩ := hRef2 s2 rfl
-        obtain ⟨hs3, hS3⟩ := hRef3 s3 rfl
-        have hh := (ih s1 hs1 (by omega)).1 hH1
-        have hqk := (ih s2 hs2 (by omega)).2.1 hS2
-        have hqv := (ih s3 hs3 (by omega)).2.1 hS3
-        simp only [Option.bind_some, hPreAt s1 hs1, hPreAt s2 hs2, hPreAt s3 hs3] at hNext
-        have hh' := hBnd.1.2.2.2.2.2.2.2.2.2.1 _ hh _ hqk _ hqv stepV hNext
-        refine ⟨fun _ => hh', by simp [isStateTag], List.mem_map.mpr
-          ⟨[5, outVals[s1]'(by omega), outVals[s2]'(by omega), outVals[s3]'(by omega), stepV, 0],
-           (mem_cborAutTransitionRows_iff A _).mpr (.inr (.inr (.inr (.inr (.inr (.inl ⟨_, hh, _, hqk, _, hqv, stepV, hNext, rfl⟩)))))), ?_⟩⟩
-        simp [List.getElem?_eq_getElem (by omega : s1 < outVals.length),
-          List.getElem?_eq_getElem (by omega : s2 < outVals.length),
-          List.getElem?_eq_getElem (by omega : s3 < outVals.length)]
-      | mapEnd s1 =>
-        obtain ⟨hs1, hH1⟩ := hRef1 s1 rfl
-        have hh := (ih s1 hs1 (by omega)).1 hH1
-        simp only [Option.bind_some, hPreAt s1 hs1] at hNext
-        have hq := hBnd.1.2.2.2.2.2.2.2.2.2.2 _ hh stepV hNext
-        refine ⟨by simp [isHedgeTag], fun _ => hq, List.mem_map.mpr ⟨[6, outVals[s1]'(by omega), 0, 0, stepV, if A.acc stepV then 1 else 0],
-          (mem_cborAutTransitionRows_iff A _).mpr (.inr (.inr (.inr (.inr (.inr (.inr ⟨_, hh, stepV, hNext, rfl⟩)))))), ?_⟩⟩
-        simp [List.getElem?_eq_getElem (by omega : s1 < outVals.length)]
+    obtain ⟨pre, stepV, hStep, _, hPreAt, hOutR⟩ := evalStepOps_step_at A ops outVals hEval r hr
+    have hOutR' : outVals[r]?.getD 0 = stepV := by rw [hOutR]; rfl
+    have hPre : ∀ s, s < r → pre[s]? = some (outVals[s]?.getD 0) := fun s hs =>
+      (hPreAt s hs).trans (getElem?_some_getD outVals s (by omega))
+    have hV := hValid r hr
+    have hSo := hSorts r ops[r] (List.getElem?_eq_getElem hr)
+    rw [cborStepSrcTuple_eq, cborOpAt_eq ops r hr, hOutR']
+    generalize ops[r] = op at hV hSo hStep ⊢
+    cases hV with
+    | leaf s hs =>
+      cases hd : A.leafDelta s with
+      | none => simp [evalStepOps, hd] at hStep
+      | some q =>
+        simp [evalStepOps, hd] at hStep
+        subst hStep
+        exact ⟨fun h => by simp [isHedgeTag] at h, fun _ => hLD s hs q hd,
+          List.mem_map.mpr ⟨[0, s, 0, 0, q, if A.acc q then 1 else 0],
+            (mem_cborAutTransitionRows_iff A _).mpr (.inl ⟨s, hs, q, hd, rfl⟩), by simp [cborArgVal]⟩⟩
+    | arrStart =>
+      simp [evalStepOps] at hStep
+      subst hStep
+      exact ⟨fun _ => hSA, fun h => by simp [isStateTag] at h,
+        List.mem_map.mpr ⟨[1, 0, 0, 0, A.hstartArr, 0], (mem_cborAutTransitionRows_iff A _).mpr (.inr (.inl rfl)),
+          by simp [cborArgVal]⟩⟩
+    | arrStep s1 s2 =>
+      obtain ⟨hs1, hT1⟩ := hSo.in1 s1 rfl
+      obtain ⟨hs2, hT2⟩ := hSo.in2 s2 rfl
+      have hh := (ih s1 hs1 (by omega)).1 (TagAt_get hT1 (by omega))
+      have hq := (ih s2 hs2 (by omega)).2.1 (TagAt_get hT2 (by omega))
+      cases hd : A.hstepArr (outVals[s1]?.getD 0) (outVals[s2]?.getD 0) with
+      | none => simp [evalStepOps, hPre s1 hs1, hPre s2 hs2, hd] at hStep
+      | some h' =>
+        simp [evalStepOps, hPre s1 hs1, hPre s2 hs2, hd] at hStep
+        subst hStep
+        exact ⟨fun _ => hStA _ hh _ hq _ hd, fun h => by simp [isStateTag] at h,
+          List.mem_map.mpr ⟨[2, outVals[s1]?.getD 0, outVals[s2]?.getD 0, 0, h', 0],
+            (mem_cborAutTransitionRows_iff A _).mpr (.inr (.inr (.inl ⟨_, hh, _, hq, h', hd, rfl⟩))), by simp [cborArgVal]⟩⟩
+    | arrEnd s1 =>
+      obtain ⟨hs1, hT1⟩ := hSo.in1 s1 rfl
+      have hh := (ih s1 hs1 (by omega)).1 (TagAt_get hT1 (by omega))
+      cases hd : A.hfinalArr (outVals[s1]?.getD 0) with
+      | none => simp [evalStepOps, hPre s1 hs1, hd] at hStep
+      | some q =>
+        simp [evalStepOps, hPre s1 hs1, hd] at hStep
+        subst hStep
+        exact ⟨fun h => by simp [isHedgeTag] at h, fun _ => hFA _ hh q hd,
+          List.mem_map.mpr ⟨[3, outVals[s1]?.getD 0, 0, 0, q, if A.acc q then 1 else 0],
+            (mem_cborAutTransitionRows_iff A _).mpr (.inr (.inr (.inr (.inl ⟨_, hh, q, hd, rfl⟩)))), by simp [cborArgVal]⟩⟩
+    | mapStart =>
+      simp [evalStepOps] at hStep
+      subst hStep
+      exact ⟨fun _ => hSM, fun h => by simp [isStateTag] at h,
+        List.mem_map.mpr ⟨[4, 0, 0, 0, A.hstartMap, 0], (mem_cborAutTransitionRows_iff A _).mpr (.inr (.inr (.inr (.inr (.inl rfl))))),
+          by simp [cborArgVal]⟩⟩
+    | mapStep s1 s2 s3 =>
+      obtain ⟨hs1, hT1⟩ := hSo.in1 s1 rfl
+      obtain ⟨hs2, hT2⟩ := hSo.in2 s2 rfl
+      obtain ⟨hs3, hT3⟩ := hSo.in3 s3 rfl
+      have hh := (ih s1 hs1 (by omega)).1 (TagAt_get hT1 (by omega))
+      have hqk := (ih s2 hs2 (by omega)).2.1 (TagAt_get hT2 (by omega))
+      have hqv := (ih s3 hs3 (by omega)).2.1 (TagAt_get hT3 (by omega))
+      cases hd : A.hstepMap (outVals[s1]?.getD 0) (outVals[s2]?.getD 0) (outVals[s3]?.getD 0) with
+      | none => simp [evalStepOps, hPre s1 hs1, hPre s2 hs2, hPre s3 hs3, hd] at hStep
+      | some h' =>
+        simp [evalStepOps, hPre s1 hs1, hPre s2 hs2, hPre s3 hs3, hd] at hStep
+        subst hStep
+        exact ⟨fun _ => hStM _ hh _ hqk _ hqv _ hd, fun h => by simp [isStateTag] at h,
+          List.mem_map.mpr
+            ⟨[5, outVals[s1]?.getD 0, outVals[s2]?.getD 0, outVals[s3]?.getD 0, h', 0],
+             (mem_cborAutTransitionRows_iff A _).mpr (.inr (.inr (.inr (.inr (.inr (.inl ⟨_, hh, _, hqk, _, hqv, h', hd, rfl⟩)))))),
+             by simp [cborArgVal]⟩⟩
+    | mapEnd s1 =>
+      obtain ⟨hs1, hT1⟩ := hSo.in1 s1 rfl
+      have hh := (ih s1 hs1 (by omega)).1 (TagAt_get hT1 (by omega))
+      cases hd : A.hfinalMap (outVals[s1]?.getD 0) with
+      | none => simp [evalStepOps, hPre s1 hs1, hd] at hStep
+      | some q =>
+        simp [evalStepOps, hPre s1 hs1, hd] at hStep
+        subst hStep
+        exact ⟨fun h => by simp [isHedgeTag] at h, fun _ => hFM _ hh q hd,
+          List.mem_map.mpr ⟨[6, outVals[s1]?.getD 0, 0, 0, q, if A.acc q then 1 else 0],
+            (mem_cborAutTransitionRows_iff A _).mpr (.inr (.inr (.inr (.inr (.inr (.inr ⟨_, hh, q, hd, rfl⟩)))))),
+            by simp [cborArgVal]⟩⟩
 
-private theorem range_succ_cons : ∀ n : Nat, List.range (n + 1) = 0 :: (List.range n).map (· + 1)
-  | 0 => rfl
+private theorem evalStepOps_step_in_delta (A : CborTreeAut) (hBnd : A.BoundedFp61)
+    (v : Dcbor.Cbor) (outVals : List Nat)
+    (hEval : evalStepOps A (linearizeCborFrom A 0 v) [] = some outVals)
+    (r : Nat) (hr : r < (linearizeCborFrom A 0 v).length) :
+    cborStepSrcTuple A (linearizeCborFrom A 0 v) outVals r ∈
+      (cborAutTransitionRows A).map fun rw => rw.map Fp61.ofNat := by
+  have hSorts : StepRefSorts (linearizeCborFrom A 0 v) := by
+    have h := (linearizeCborFrom_sorts A v 0 [] rfl (fun r o h => by simp at h)).1
+    rw [List.nil_append] at h; exact h
+  exact ((evalStepOps_rows_core A hBnd _ outVals
+    (fun r hr => linearizeCborFrom_validStep A hBnd.1 v 0 _ (List.getElem_mem hr)) hSorts hEval) r hr).2.2
+
+/-! ### Completeness-side list combinatorics -/
+
+private theorem fp61_zero_beq_one : (Fp61.ofNat 0 == Fp61.ofNat 1) = false := by decide
+
+private theorem filter_range_restrict :
+    ∀ (N M : Nat) (p q : Nat → Bool), M ≤ N → (∀ r, p r = (decide (r < M) && q r)) →
+      (List.range N).filter p = (List.range M).filter q
+  | 0, M, p, q, h, _ => by
+    have hM : M = 0 := by omega
+    subst hM; rfl
+  | N + 1, M, p, q, h, hp => by
+    by_cases hM : M ≤ N
+    · have hpN : p N = false := by
+        have := hp N
+        rw [decide_eq_false (by omega : ¬ N < M), Bool.false_and] at this; exact this
+      rw [List.range_succ, List.filter_append, filter_range_restrict N M p q hM hp]
+      simp [hpN]
+    · have hEq : M = N + 1 := by omega
+      subst hEq
+      have h1 : (List.range N).filter p = (List.range N).filter q :=
+        List.filter_congr fun r hr => by
+          have := hp r
+          rw [decide_eq_true (by have := List.mem_range.mp hr; omega : r < N + 1),
+            Bool.true_and] at this
+          exact this
+      have h2 : p N = q N := by
+        have := hp N
+        rw [decide_eq_true (Nat.lt_succ_self N), Bool.true_and] at this; exact this
+      rw [List.range_succ, List.filter_append, List.filter_append, h1]
+      simp only [List.filter_cons, List.filter_nil, h2]
+
+private theorem map_range_getD {α : Type} (xs : List α) (d : α) :
+    (List.range xs.length).map (fun r => xs[r]?.getD d) = xs := by
+  apply List.ext_getElem (by simp)
+  intro i h1 h2
+  simp [List.getElem?_eq_getElem h2]
+
+private theorem filter_map_range_eq {α β : Type} (xs : List α) (d : α) (proj : α → Option Nat)
+    (F : Nat → β) :
+    ((List.range xs.length).filter (fun r => (proj (xs[r]?.getD d)).isSome)).map
+      (fun r => F ((proj (xs[r]?.getD d)).getD 0)) = (xs.filterMap proj).map F := by
+  have h2 : ∀ ys : List α, ((ys.filter (fun x => (proj x).isSome)).map
+      (fun x => F ((proj x).getD 0))) = (ys.filterMap proj).map F := by
+    intro ys
+    induction ys with
+    | nil => rfl
+    | cons y ys ih => cases hy : proj y <;> simp [hy, ih]
+  have h3 : ((List.range xs.length).filter (fun r => (proj (xs[r]?.getD d)).isSome)).map
+      (fun r => F ((proj (xs[r]?.getD d)).getD 0)) =
+      (((List.range xs.length).map (fun r => xs[r]?.getD d)).filter (fun x => (proj x).isSome)).map
+        (fun x => F ((proj x).getD 0)) := by
+    simp only [List.filter_map, List.map_map, Function.comp_def]
+  rw [h3, map_range_getD, h2]
+
+private theorem count_range_eq (k : Nat) : ∀ n : Nat, (List.range n).count k = if k < n then 1 else 0
+  | 0 => by simp
   | n + 1 => by
-    rw [List.range_succ, range_succ_cons n, List.map_append, List.map_singleton, List.cons_append]
-    simp [List.range_succ]
-
-private theorem filter_range_lt_eq {N M : Nat} (hLe : M ≤ N) (P : Nat → Bool) :
-    (List.range N).filter (fun r => decide (r < M) && P r) = (List.range M).filter P := by
-  obtain ⟨k, rfl⟩ := Nat.exists_eq_add_of_le hLe
-  induction k with
-  | zero =>
-    simp only [Nat.add_zero]
-    exact List.filter_congr fun r hr => by simp [List.mem_range.mp hr]
-  | succ k ih =>
-    rw [Nat.add_succ, List.range_succ, List.filter_append, ih]
-    simp [show ¬ (M + k < M) by omega]
-
-private theorem filter_map_option_eq {α : Type} (proj : α → Option Nat) (dflt : α) :
-    ∀ xs : List α,
-      ((List.range xs.length).filter (fun r => (proj (xs[r]?.getD dflt)).isSome)).map
-        (fun r => (proj (xs[r]?.getD dflt)).getD 0) = xs.filterMap proj
-  | [] => rfl
-  | x :: xs => by
-    rw [List.length_cons, range_succ_cons, List.filter_cons, List.filter_map, List.map_map]
-    have hSub : (List.map ((fun r => (proj ((x :: xs)[r]?.getD dflt)).getD 0) ∘ (· + 1))
-        ((List.range xs.length).filter (fun r => (proj ((x :: xs)[r + 1]?.getD dflt)).isSome))) =
-        xs.filterMap proj := by
-      simpa [Function.comp_def] using filter_map_option_eq proj dflt xs
-    cases hx : proj x <;> simp [hx, Function.comp_def]
-    · exact filter_map_option_eq proj dflt xs
-    · exact filter_map_option_eq proj dflt xs
+    rw [List.range_succ, List.count_append, count_range_eq k n]
+    by_cases h1 : k < n
+    · have hne : ¬ n = k := by omega
+      simp [h1, hne, show k < n + 1 by omega]
+    · by_cases h2 : k = n
+      · subst h2; simp
+      · have hne : ¬ n = k := fun h => h2 h.symm
+        simp [h1, hne, show ¬ k < n + 1 by omega]
 
 private theorem filterMap_refs_count :
     ∀ (ops : List CborStepSpec) (k : Nat),
@@ -2159,305 +2688,426 @@ private theorem filterMap_refs_count :
         (allRefs ops).count k
   | [], _ => rfl
   | op :: rest, k => by
+    have hA : allRefs (op :: rest) = opRefs op ++ allRefs rest := by simp [allRefs]
     have ih := filterMap_refs_count rest k
-    simp only [allRefs, List.flatMap_cons, opRefs, List.count_append] at ih ⊢
-    cases op.in1 <;> cases op.in2 <;> cases op.in3 <;>
-      simp [Option.toList, List.count_append, List.count_cons] at ih ⊢ <;> omega
+    rw [hA]
+    simp only [List.count_append] at ih ⊢
+    rw [← ih]
+    cases h1 : op.in1 <;> cases h2 : op.in2 <;> cases h3 : op.in3 <;>
+      simp [opRefs, h1, h2, h3, List.count_cons] <;> omega
 
-private theorem count_map_pair_fp61 (g : Nat → Fp61) :
-    ∀ (ks : List Nat), (∀ k ∈ ks, k < p61) → ∀ tup : List Fp61,
-      (ks.map fun k => [Fp61.ofNat k, g k]).count tup =
-        match tup with
-        | [a, b] => if g a.val = b then ks.count a.val else 0
-        | _ => 0
-  | [], _, tup => by cases tup with | nil => rfl | cons a rest => cases rest with | nil => rfl | cons b tl => cases tl <;> simp
-  | k :: ks, hLt, tup => by
-    have hk : k < p61 := hLt k List.mem_cons_self
-    have ih := count_map_pair_fp61 g ks (fun x hx => hLt x (List.mem_cons_of_mem k hx)) tup
-    simp only [List.map_cons, List.count_cons, ih, beq_iff_eq]
-    cases tup with
-    | nil => simp
-    | cons a rest =>
-      cases rest with
-      | nil => simp
-      | cons b tl =>
-        cases tl with
-        | cons _ _ => simp
-        | nil =>
-          by_cases hkv : k = a.val
-          · subst hkv
-            have hFpA : Fp61.ofNat a.val = a := Fp61.ext (Nat.mod_eq_of_lt a.isLt)
-            by_cases hgb : g a.val = b <;> simp [hFpA, hgb]
-          · have hNeFp : Fp61.ofNat k ≠ a := fun hEq =>
-              hkv (fp61_ofNat_inj_lt hk a.isLt (hEq.trans (Fp61.ext (Nat.mod_eq_of_lt a.isLt)).symm))
-            by_cases hgb : g a.val = b <;> simp [hNeFp, hkv, hgb]
+/-! ### Honest witness row facts -/
+
+private structure CborWitRowSpec (A : CborTreeAut) (w : TableAssignment) (ops : List CborStepSpec)
+    (outVals : List Nat) (r : Nat) : Prop where
+  arg1 : w "cbor_step" "arg1" r = Fp61.ofNat (cborArgVal outVals (ops[r]?.getD { tag := 0 }).sym (ops[r]?.getD { tag := 0 }).in1)
+  arg2 : w "cbor_step" "arg2" r = Fp61.ofNat (cborArgVal outVals 0 (ops[r]?.getD { tag := 0 }).in2)
+  arg3 : w "cbor_step" "arg3" r = Fp61.ofNat (cborArgVal outVals 0 (ops[r]?.getD { tag := 0 }).in3)
+  out_val : w "cbor_step" "out_val" r = Fp61.ofNat (outVals[r]?.getD 0)
+  out_acc : w "cbor_step" "out_acc" r = Fp61.ofNat
+    (if ((ops[r]?.getD { tag := 0 }).tag == 0 || (ops[r]?.getD { tag := 0 }).tag == 3 || (ops[r]?.getD { tag := 0 }).tag == 6) && A.acc (outVals[r]?.getD 0) then 1 else 0)
+
+private theorem honestCborTreeWitness_in (A : CborTreeAut) (logT : Nat) (v : Dcbor.Cbor) (r : Nat)
+    (hr : r < (linearizeCborFrom A 0 v).length) : CborWitRowSpec A (honestCborTreeWitness A logT v) (linearizeCborFrom A 0 v) ((evalStepOps A (linearizeCborFrom A 0 v) []).getD []) r := by
+  constructor
+  · rw [cborOpAt_eq (linearizeCborFrom A 0 v) r hr]
+    cases h : (linearizeCborFrom A 0 v)[r].in1 <;> simp [honestCborTreeWitness, hr, h, cborArgVal]
+  · rw [cborOpAt_eq (linearizeCborFrom A 0 v) r hr]
+    cases h : (linearizeCborFrom A 0 v)[r].in2 <;> simp [honestCborTreeWitness, hr, h, cborArgVal]
+  · rw [cborOpAt_eq (linearizeCborFrom A 0 v) r hr]
+    cases h : (linearizeCborFrom A 0 v)[r].in3 <;> simp [honestCborTreeWitness, hr, h, cborArgVal]
+  · simp [honestCborTreeWitness, hr]
+  · simp [honestCborTreeWitness, hr]
+
+private theorem honestCborTreeWitness_m (A : CborTreeAut) (logT : Nat) (v : Dcbor.Cbor) (j : Nat) :
+    (honestCborTreeWitness A logT v) "aut_delta" "m" j =
+      if hj : j < ((cborAutTransitionRows A).map fun rw => rw.map Fp61.ofNat).length then
+        Fp61.ofNat (((List.range (1 <<< logT)).filter fun i =>
+          decide (i < (linearizeCborFrom A 0 v).length) && cborStepSrcTuple A (linearizeCborFrom A 0 v) ((evalStepOps A (linearizeCborFrom A 0 v) []).getD []) i == ((cborAutTransitionRows A).map fun rw => rw.map Fp61.ofNat)[j]).length)
+      else Fp61.ofNat 0 := rfl
+
+private structure CborPubBoolSpec (pub : TableAssignment) (r : Nat) : Prop where
+  live : pub "cbor_step" "live" r = Fp61.ofNat 0 ∨ pub "cbor_step" "live" r = Fp61.ofNat 1
+  is_root : pub "cbor_step" "is_root" r = Fp61.ofNat 0 ∨ pub "cbor_step" "is_root" r = Fp61.ofNat 1
+  push_wire : pub "cbor_step" "push_wire" r = Fp61.ofNat 0 ∨ pub "cbor_step" "push_wire" r = Fp61.ofNat 1
+  has1 : pub "cbor_step" "has1" r = Fp61.ofNat 0 ∨ pub "cbor_step" "has1" r = Fp61.ofNat 1
+  has2 : pub "cbor_step" "has2" r = Fp61.ofNat 0 ∨ pub "cbor_step" "has2" r = Fp61.ofNat 1
+  has3 : pub "cbor_step" "has3" r = Fp61.ofNat 0 ∨ pub "cbor_step" "has3" r = Fp61.ofNat 1
+
+private theorem cborTreePub_bool (A : CborTreeAut) (logT : Nat) (v : Dcbor.Cbor) (r : Nat) :
+    CborPubBoolSpec (cborTreePub A logT v) r := by
+  by_cases hr : r < (linearizeCborFrom A 0 v).length
+  · have hp := cborTreePub_in A logT v r hr
+    exact ⟨.inr hp.live, (by rw [hp.is_root]; exact fp61_bool_ite _),
+      (by rw [hp.push_wire]; exact fp61_bool_ite _), (by rw [hp.has1]; exact fp61_bool_ite _),
+      (by rw [hp.has2]; exact fp61_bool_ite _), (by rw [hp.has3]; exact fp61_bool_ite _)⟩
+  · exact ⟨.inl (cborTreePub_out A logT v r hr _), .inl (cborTreePub_out A logT v r hr _),
+      .inl (cborTreePub_out A logT v r hr _), .inl (cborTreePub_out A logT v r hr _),
+      .inl (cborTreePub_out A logT v r hr _), .inl (cborTreePub_out A logT v r hr _)⟩
+
+private theorem cborTreePub_push_beq (A : CborTreeAut) (logT : Nat) (v : Dcbor.Cbor) (r : Nat) :
+    ((cborTreePub A logT v) "cbor_step" "push_wire" r == Fp61.ofNat 1) = decide (r < (linearizeCborFrom A 0 v).length - 1) := by
+  by_cases hr : r < (linearizeCborFrom A 0 v).length
+  · rw [(cborTreePub_in A logT v r hr).push_wire]
+    by_cases h1 : r + 1 < (linearizeCborFrom A 0 v).length
+    · simp [h1, show r < (linearizeCborFrom A 0 v).length - 1 by omega]
+    · simp [h1, show ¬ r < (linearizeCborFrom A 0 v).length - 1 by omega, fp61_zero_beq_one]
+  · rw [cborTreePub_out A logT v r hr]
+    simp [show ¬ r < (linearizeCborFrom A 0 v).length - 1 by omega, fp61_zero_beq_one]
+
+private theorem cborTreePub_has1_beq (A : CborTreeAut) (logT : Nat) (v : Dcbor.Cbor) (r : Nat) :
+    ((cborTreePub A logT v) "cbor_step" "has1" r == Fp61.ofNat 1) =
+      (decide (r < (linearizeCborFrom A 0 v).length) && ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in1.isSome) := by
+  by_cases hr : r < (linearizeCborFrom A 0 v).length
+  · rw [(cborTreePub_in A logT v r hr).has1, decide_eq_true hr, Bool.true_and]
+    cases ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in1 <;> simp [fp61_zero_beq_one]
+  · rw [cborTreePub_out A logT v r hr, decide_eq_false hr, Bool.false_and]
+    exact fp61_zero_beq_one
+
+private theorem cbor_pop1_collect (A : CborTreeAut) (logT logD : Nat) (pub w : TableAssignment)
+    (hB : ∀ r, r < 1 <<< logT →
+      pub "cbor_step" "has1" r = Fp61.ofNat 0 ∨ pub "cbor_step" "has1" r = Fp61.ofNat 1) :
+    linmemTermCollect (compileCborTreeAutDescriptor A logT logD) pub w (cborPopTerm "has1" "src1" "arg1") =
+      some (((List.range (1 <<< logT)).filter fun r => pub "cbor_step" "has1" r == Fp61.ofNat 1).map
+        fun r => [pub "cbor_step" "src1" r, w "cbor_step" "arg1" r]) := by
+  rw [linmemTermCollect_eq (term := cborPopTerm "has1" "src1" "arg1") (cbor_find_step A logT logD)
+    (fun r hr => by rw [cbor_pop1_mult]; exact hB r hr)]
+  simp only [cbor_pop1_mult, cbor_pop1_tup, cborStepTbl_logRows]
+
+private theorem cbor_pop1_list (A : CborTreeAut) (logT : Nat) (v : Dcbor.Cbor)
+    (hFit : (linearizeCborFrom A 0 v).length ≤ 1 <<< logT) (outVals : List Nat)
+    (hW : ∀ (r : Nat), r < (linearizeCborFrom A 0 v).length → CborWitRowSpec A (honestCborTreeWitness A logT v) (linearizeCborFrom A 0 v) outVals r) :
+    ((List.range (1 <<< logT)).filter fun r => (cborTreePub A logT v) "cbor_step" "has1" r == Fp61.ofNat 1).map
+        (fun r => [(cborTreePub A logT v) "cbor_step" "src1" r, (honestCborTreeWitness A logT v) "cbor_step" "arg1" r]) =
+      ((linearizeCborFrom A 0 v).filterMap (·.in1)).map (fun k => [Fp61.ofNat k, (honestCborTreeWitness A logT v) "cbor_step" "out_val" k]) := by
+  rw [filter_range_restrict (1 <<< logT) (linearizeCborFrom A 0 v).length _
+      (fun r => ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in1.isSome) hFit (fun r => cborTreePub_has1_beq A logT v r),
+    ← filter_map_range_eq (linearizeCborFrom A 0 v) { tag := 0 } (·.in1) (fun k => [Fp61.ofNat k, (honestCborTreeWitness A logT v) "cbor_step" "out_val" k])]
+  apply List.map_congr_left
+  intro r hrF
+  obtain ⟨hrR, hIs⟩ := List.mem_filter.mp hrF
+  have hr : r < (linearizeCborFrom A 0 v).length := List.mem_range.mp hrR
+  have hIs' : ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in1.isSome = true := hIs
+  have hp := cborTreePub_in A logT v r hr
+  have hw := hW r hr
+  have hOpEq := cborOpAt_eq (linearizeCborFrom A 0 v) r hr
+  cases h : ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in1 with
+  | none => rw [h] at hIs'; cases hIs'
+  | some s =>
+    have hsLt : s < r := by
+      have := (ValidStepSpec.refs_lt (linearizeCborFrom_refs_lt A v 0 r hr)).1 s
+        (by rw [← hOpEq]; exact h)
+      omega
+    have hws := hW s (by omega)
+    rw [hp.src1, hw.arg1, h]
+    show [Fp61.ofNat s, Fp61.ofNat (outVals[s]?.getD 0)] = [Fp61.ofNat s, (honestCborTreeWitness A logT v) "cbor_step" "out_val" s]
+    rw [hws.out_val]
+
+private theorem cborTreePub_has2_beq (A : CborTreeAut) (logT : Nat) (v : Dcbor.Cbor) (r : Nat) :
+    ((cborTreePub A logT v) "cbor_step" "has2" r == Fp61.ofNat 1) =
+      (decide (r < (linearizeCborFrom A 0 v).length) && ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in2.isSome) := by
+  by_cases hr : r < (linearizeCborFrom A 0 v).length
+  · rw [(cborTreePub_in A logT v r hr).has2, decide_eq_true hr, Bool.true_and]
+    cases ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in2 <;> simp [fp61_zero_beq_one]
+  · rw [cborTreePub_out A logT v r hr, decide_eq_false hr, Bool.false_and]
+    exact fp61_zero_beq_one
+
+private theorem cbor_pop2_collect (A : CborTreeAut) (logT logD : Nat) (pub w : TableAssignment)
+    (hB : ∀ r, r < 1 <<< logT →
+      pub "cbor_step" "has2" r = Fp61.ofNat 0 ∨ pub "cbor_step" "has2" r = Fp61.ofNat 1) :
+    linmemTermCollect (compileCborTreeAutDescriptor A logT logD) pub w (cborPopTerm "has2" "src2" "arg2") =
+      some (((List.range (1 <<< logT)).filter fun r => pub "cbor_step" "has2" r == Fp61.ofNat 1).map
+        fun r => [pub "cbor_step" "src2" r, w "cbor_step" "arg2" r]) := by
+  rw [linmemTermCollect_eq (term := cborPopTerm "has2" "src2" "arg2") (cbor_find_step A logT logD)
+    (fun r hr => by rw [cbor_pop2_mult]; exact hB r hr)]
+  simp only [cbor_pop2_mult, cbor_pop2_tup, cborStepTbl_logRows]
+
+private theorem cbor_pop2_list (A : CborTreeAut) (logT : Nat) (v : Dcbor.Cbor)
+    (hFit : (linearizeCborFrom A 0 v).length ≤ 1 <<< logT) (outVals : List Nat)
+    (hW : ∀ (r : Nat), r < (linearizeCborFrom A 0 v).length → CborWitRowSpec A (honestCborTreeWitness A logT v) (linearizeCborFrom A 0 v) outVals r) :
+    ((List.range (1 <<< logT)).filter fun r => (cborTreePub A logT v) "cbor_step" "has2" r == Fp61.ofNat 1).map
+        (fun r => [(cborTreePub A logT v) "cbor_step" "src2" r, (honestCborTreeWitness A logT v) "cbor_step" "arg2" r]) =
+      ((linearizeCborFrom A 0 v).filterMap (·.in2)).map (fun k => [Fp61.ofNat k, (honestCborTreeWitness A logT v) "cbor_step" "out_val" k]) := by
+  rw [filter_range_restrict (1 <<< logT) (linearizeCborFrom A 0 v).length _
+      (fun r => ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in2.isSome) hFit (fun r => cborTreePub_has2_beq A logT v r),
+    ← filter_map_range_eq (linearizeCborFrom A 0 v) { tag := 0 } (·.in2) (fun k => [Fp61.ofNat k, (honestCborTreeWitness A logT v) "cbor_step" "out_val" k])]
+  apply List.map_congr_left
+  intro r hrF
+  obtain ⟨hrR, hIs⟩ := List.mem_filter.mp hrF
+  have hr : r < (linearizeCborFrom A 0 v).length := List.mem_range.mp hrR
+  have hIs' : ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in2.isSome = true := hIs
+  have hp := cborTreePub_in A logT v r hr
+  have hw := hW r hr
+  have hOpEq := cborOpAt_eq (linearizeCborFrom A 0 v) r hr
+  cases h : ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in2 with
+  | none => rw [h] at hIs'; cases hIs'
+  | some s =>
+    have hsLt : s < r := by
+      have := (ValidStepSpec.refs_lt (linearizeCborFrom_refs_lt A v 0 r hr)).2.1 s
+        (by rw [← hOpEq]; exact h)
+      omega
+    have hws := hW s (by omega)
+    rw [hp.src2, hw.arg2, h]
+    show [Fp61.ofNat s, Fp61.ofNat (outVals[s]?.getD 0)] = [Fp61.ofNat s, (honestCborTreeWitness A logT v) "cbor_step" "out_val" s]
+    rw [hws.out_val]
+
+private theorem cborTreePub_has3_beq (A : CborTreeAut) (logT : Nat) (v : Dcbor.Cbor) (r : Nat) :
+    ((cborTreePub A logT v) "cbor_step" "has3" r == Fp61.ofNat 1) =
+      (decide (r < (linearizeCborFrom A 0 v).length) && ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in3.isSome) := by
+  by_cases hr : r < (linearizeCborFrom A 0 v).length
+  · rw [(cborTreePub_in A logT v r hr).has3, decide_eq_true hr, Bool.true_and]
+    cases ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in3 <;> simp [fp61_zero_beq_one]
+  · rw [cborTreePub_out A logT v r hr, decide_eq_false hr, Bool.false_and]
+    exact fp61_zero_beq_one
+
+private theorem cbor_pop3_collect (A : CborTreeAut) (logT logD : Nat) (pub w : TableAssignment)
+    (hB : ∀ r, r < 1 <<< logT →
+      pub "cbor_step" "has3" r = Fp61.ofNat 0 ∨ pub "cbor_step" "has3" r = Fp61.ofNat 1) :
+    linmemTermCollect (compileCborTreeAutDescriptor A logT logD) pub w (cborPopTerm "has3" "src3" "arg3") =
+      some (((List.range (1 <<< logT)).filter fun r => pub "cbor_step" "has3" r == Fp61.ofNat 1).map
+        fun r => [pub "cbor_step" "src3" r, w "cbor_step" "arg3" r]) := by
+  rw [linmemTermCollect_eq (term := cborPopTerm "has3" "src3" "arg3") (cbor_find_step A logT logD)
+    (fun r hr => by rw [cbor_pop3_mult]; exact hB r hr)]
+  simp only [cbor_pop3_mult, cbor_pop3_tup, cborStepTbl_logRows]
+
+private theorem cbor_pop3_list (A : CborTreeAut) (logT : Nat) (v : Dcbor.Cbor)
+    (hFit : (linearizeCborFrom A 0 v).length ≤ 1 <<< logT) (outVals : List Nat)
+    (hW : ∀ (r : Nat), r < (linearizeCborFrom A 0 v).length → CborWitRowSpec A (honestCborTreeWitness A logT v) (linearizeCborFrom A 0 v) outVals r) :
+    ((List.range (1 <<< logT)).filter fun r => (cborTreePub A logT v) "cbor_step" "has3" r == Fp61.ofNat 1).map
+        (fun r => [(cborTreePub A logT v) "cbor_step" "src3" r, (honestCborTreeWitness A logT v) "cbor_step" "arg3" r]) =
+      ((linearizeCborFrom A 0 v).filterMap (·.in3)).map (fun k => [Fp61.ofNat k, (honestCborTreeWitness A logT v) "cbor_step" "out_val" k]) := by
+  rw [filter_range_restrict (1 <<< logT) (linearizeCborFrom A 0 v).length _
+      (fun r => ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in3.isSome) hFit (fun r => cborTreePub_has3_beq A logT v r),
+    ← filter_map_range_eq (linearizeCborFrom A 0 v) { tag := 0 } (·.in3) (fun k => [Fp61.ofNat k, (honestCborTreeWitness A logT v) "cbor_step" "out_val" k])]
+  apply List.map_congr_left
+  intro r hrF
+  obtain ⟨hrR, hIs⟩ := List.mem_filter.mp hrF
+  have hr : r < (linearizeCborFrom A 0 v).length := List.mem_range.mp hrR
+  have hIs' : ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in3.isSome = true := hIs
+  have hp := cborTreePub_in A logT v r hr
+  have hw := hW r hr
+  have hOpEq := cborOpAt_eq (linearizeCborFrom A 0 v) r hr
+  cases h : ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in3 with
+  | none => rw [h] at hIs'; cases hIs'
+  | some s =>
+    have hsLt : s < r := by
+      have := (ValidStepSpec.refs_lt (linearizeCborFrom_refs_lt A v 0 r hr)).2.2 s
+        (by rw [← hOpEq]; exact h)
+      omega
+    have hws := hW s (by omega)
+    rw [hp.src3, hw.arg3, h]
+    show [Fp61.ofNat s, Fp61.ofNat (outVals[s]?.getD 0)] = [Fp61.ofNat s, (honestCborTreeWitness A logT v) "cbor_step" "out_val" s]
+    rw [hws.out_val]
+
+private theorem cbor_push_collect (A : CborTreeAut) (logT logD : Nat) (pub w : TableAssignment)
+    (hB : ∀ r, r < 1 <<< logT →
+      pub "cbor_step" "push_wire" r = Fp61.ofNat 0 ∨ pub "cbor_step" "push_wire" r = Fp61.ofNat 1) :
+    linmemTermCollect (compileCborTreeAutDescriptor A logT logD) pub w cborPushTerm =
+      some (((List.range (1 <<< logT)).filter fun r =>
+        pub "cbor_step" "push_wire" r == Fp61.ofNat 1).map
+        fun r => [Fp61.ofNat r, w "cbor_step" "out_val" r]) := by
+  rw [linmemTermCollect_eq (term := cborPushTerm) (cbor_find_step A logT logD)
+    (fun r hr => by rw [cbor_push_mult]; exact hB r hr)]
+  simp only [cbor_push_mult, cbor_push_tup, cborStepTbl_logRows]
+
+private theorem cbor_push_list (A : CborTreeAut) (logT : Nat) (v : Dcbor.Cbor)
+    (hFit : (linearizeCborFrom A 0 v).length ≤ 1 <<< logT) :
+    ((List.range (1 <<< logT)).filter fun r => (cborTreePub A logT v) "cbor_step" "push_wire" r == Fp61.ofNat 1).map
+        (fun r => [Fp61.ofNat r, (honestCborTreeWitness A logT v) "cbor_step" "out_val" r]) =
+      (List.range ((linearizeCborFrom A 0 v).length - 1)).map (fun k => [Fp61.ofNat k, (honestCborTreeWitness A logT v) "cbor_step" "out_val" k]) := by
+  rw [filter_range_restrict (1 <<< logT) ((linearizeCborFrom A 0 v).length - 1) _ (fun _ => true) (by omega)
+      (fun r => (cborTreePub_push_beq A logT v r).trans (Bool.and_true _).symm),
+    List.filter_eq_self.mpr (fun _ _ => rfl)]
+
+private theorem cbor_pull_sel (A : CborTreeAut) (logT logD : Nat) (pub w : TableAssignment) (r : Nat) :
+    evalEmitExpr (evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) pub w (cborStepTbl A logT logD) r) cborPull.selector =
+      pub "cbor_step" "live" r := by
+  simp only [cborPull, evalEmitExpr]
+  exact (cbor_step_col_eval A logT logD pub w r).live
+
+private theorem cbor_src_tuple_honest (A : CborTreeAut) (logT logD : Nat) (v : Dcbor.Cbor) (i : Nat)
+    (hi : i < (linearizeCborFrom A 0 v).length) :
+    evalEmitTuple (evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) (cborTreePub A logT v) (honestCborTreeWitness A logT v) (cborStepTbl A logT logD) i) cborPull.sourceTuple =
+      cborStepSrcTuple A (linearizeCborFrom A 0 v) ((evalStepOps A (linearizeCborFrom A 0 v) []).getD []) i := by
+  have hc := cbor_step_col_eval A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) i
+  have hp := cborTreePub_in A logT v i hi
+  have hw := honestCborTreeWitness_in A logT v i hi
+  simp only [cborPull, evalEmitTuple, List.map_cons, List.map_nil, evalEmitExpr]
+  rw [hc.tag, hc.arg1, hc.arg2, hc.arg3, hc.out_val, hc.out_acc, hp.tag, hw.arg1, hw.arg2, hw.arg3,
+    hw.out_val, hw.out_acc, cborStepSrcTuple_eq]
 
 /-- **Completeness of `compileCborTreeAutDescriptor`**:
     Whenever `acceptsCbor A v = true`, `honestCborTreeWitness A logT v` satisfies `Sat`! -/
 theorem compileCborTreeAutDescriptor_complete (A : CborTreeAut) (hBnd : A.BoundedFp61)
-    (logT logD : Nat) (hTraceLt : 1 <<< logT < p61)
+    (logT logD : Nat) (_hTraceLt : 1 <<< logT < p61)
     (hDeltaFit : (cborAutTransitionRows A).length ≤ 1 <<< logD)
     (v : Dcbor.Cbor) (hFit : (linearizeCborFrom A 0 v).length ≤ 1 <<< logT)
     (hAcc : acceptsCbor A v = true) :
     Sat (compileCborTreeAutDescriptor A logT logD)
         (cborTreePub A logT v) (honestCborTreeWitness A logT v) := by
-  let d := compileCborTreeAutDescriptor A logT logD
-  let pub := cborTreePub A logT v
-  let w := honestCborTreeWitness A logT v
-  let ops := linearizeCborFrom A 0 v
-  let M := ops.length
-  have hMPos : 1 ≤ M := linearizeCborFrom_len_pos A v 0
+  have hMPos : 1 ≤ (linearizeCborFrom A 0 v).length := linearizeCborFrom_len_pos A v 0
   unfold acceptsCbor at hAcc
-  cases hEv : evalCbor A v <;> rw [hEv] at hAcc
-  · cases hAcc
-  · rename_i qRoot
-    obtain ⟨outVals, hEval, hOutLen, _, hOutLast⟩ := (evalStepOps_linearize A v []).2 qRoot hEv
-    dsimp only [List.length_nil, Nat.zero_add] at hEval hOutLen hOutLast
-    have hGetDOut : (evalStepOps A ops []).getD [] = outVals := by simp [ops, hEval]
-    let stepTbl := d.tables[0]'(by decide)
-    let deltaTbl := d.tables[1]'(by decide)
-    have hFindStep : d.tables.find? (fun t => t.name == "cbor_step") = some stepTbl := rfl
-    have hFindDelta : d.tables.find? (fun t => t.name == "aut_delta") = some deltaTbl := rfl
-    refine ⟨?_, ?_, ?_, fun _ h => nomatch h⟩
-    · -- 1. `polyGates`:
+  cases hEv : evalCbor A v with
+  | none => rw [hEv] at hAcc; cases hAcc
+  | some qRoot =>
+    rw [hEv] at hAcc
+    have hAcc' : A.acc qRoot = true := hAcc
+    obtain ⟨outVals, hEval0, _, _, hOutLast0⟩ := (evalStepOps_linearize A v []).2 qRoot hEv
+    have hEval : evalStepOps A (linearizeCborFrom A 0 v) [] = some outVals := hEval0
+    have hOutLast : outVals[(linearizeCborFrom A 0 v).length - 1]? = some qRoot := by simpa using hOutLast0
+    have hGetD : ((evalStepOps A (linearizeCborFrom A 0 v) []).getD []) = outVals := by rw [hEval]; rfl
+    have hW : ∀ (r : Nat), r < (linearizeCborFrom A 0 v).length → CborWitRowSpec A (honestCborTreeWitness A logT v) (linearizeCborFrom A 0 v) outVals r := fun r hr => by
+      have h := honestCborTreeWitness_in A logT v r hr
+      rw [hGetD] at h; exact h
+    have hB := cborTreePub_bool A logT v
+    refine ⟨?_, ?_, ?_, fun bb h => by simp [compileCborTreeAutDescriptor] at h⟩
+    · -- 1. `polyGates`
       intro g hg
-      dsimp only [d, compileCborTreeAutDescriptor] at hg
-      rcases hg with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | hNil
-      · unfold polyGateSat mkBoolGate; rw [hFindStep]; dsimp only; rw [List.all_eq_true]; intro r _
-        obtain ⟨_, hLv, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := cbor_step_col_eval A logT logD pub w r
-        simp only [evalEmitExpr, evalEmitMul, hLv, pub, cborTreePub]; split <;> decide
-      · unfold polyGateSat mkBoolGate; rw [hFindStep]; dsimp only; rw [List.all_eq_true]; intro r _
-        obtain ⟨_, _, hRt, _, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := cbor_step_col_eval A logT logD pub w r
-        simp only [evalEmitExpr, evalEmitMul, hRt, pub, cborTreePub]; repeat' (first | decide | split)
-      · unfold polyGateSat mkBoolGate; rw [hFindStep]; dsimp only; rw [List.all_eq_true]; intro r _
-        obtain ⟨_, _, _, hPW, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := cbor_step_col_eval A logT logD pub w r
-        simp only [evalEmitExpr, evalEmitMul, hPW, pub, cborTreePub]; repeat' (first | decide | split)
-      · unfold polyGateSat mkBoolGate; rw [hFindStep]; dsimp only; rw [List.all_eq_true]; intro r _
-        obtain ⟨_, _, _, _, _, _, hH1, _, _, _, _, _, _, _, _, _, _⟩ := cbor_step_col_eval A logT logD pub w r
-        simp only [evalEmitExpr, evalEmitMul, hH1, pub, cborTreePub]; repeat' (first | decide | split)
-      · unfold polyGateSat mkBoolGate; rw [hFindStep]; dsimp only; rw [List.all_eq_true]; intro r _
-        obtain ⟨_, _, _, _, _, _, _, _, hH2, _, _, _, _, _, _, _, _⟩ := cbor_step_col_eval A logT logD pub w r
-        simp only [evalEmitExpr, evalEmitMul, hH2, pub, cborTreePub]; repeat' (first | decide | split)
-      · unfold polyGateSat mkBoolGate; rw [hFindStep]; dsimp only; rw [List.all_eq_true]; intro r _
-        obtain ⟨_, _, _, _, _, _, _, _, _, _, hH3, _, _, _, _, _, _⟩ := cbor_step_col_eval A logT logD pub w r
-        simp only [evalEmitExpr, evalEmitMul, hH3, pub, cborTreePub]; repeat' (first | decide | split)
-      · unfold polyGateSat; rw [hFindStep]; dsimp only; rw [List.all_eq_true]; intro r _
-        obtain ⟨_, hLv, _, _, _, hSy, hH1, _, _, _, _, _, hA1, _, _, _, _⟩ := cbor_step_col_eval A logT logD pub w r
-        simp only [evalEmitExpr, evalEmitMul, hLv, hH1, hA1, hSy, beq_iff_eq]
-        by_cases hrM : r < M
-        · simp only [pub, cborTreePub, w, honestCborTreeWitness, hrM, Bool.true_and, ↓reduceIte, beq_self_eq_true]
-          cases (ops[r]?.getD { tag := 0 }).in1 <;>
-            simp [CommRingOps.sub_self, show Fp61.ofNat 0 = (CommRingOps.zero : Fp61) by decide,
-              LawfulCommRing.zero_mul, LawfulCommRing.mul_zero]
-        · simp [pub, cborTreePub, hrM, show Fp61.ofNat 0 = (CommRingOps.zero : Fp61) by decide, LawfulCommRing.zero_mul]
-      · unfold polyGateSat; rw [hFindStep]; dsimp only; rw [List.all_eq_true]; intro r _
-        obtain ⟨_, hLv, _, _, _, _, _, _, hH2, _, _, _, _, hA2, _, _, _⟩ := cbor_step_col_eval A logT logD pub w r
-        simp only [evalEmitExpr, evalEmitMul, hLv, hH2, hA2, beq_iff_eq]
-        by_cases hrM : r < M
-        · simp only [pub, cborTreePub, w, honestCborTreeWitness, hrM, Bool.true_and, ↓reduceIte]
-          cases (ops[r]?.getD { tag := 0 }).in2 <;>
-            simp [CommRingOps.sub_self, show Fp61.ofNat 0 = (CommRingOps.zero : Fp61) by decide,
-              LawfulCommRing.zero_mul, LawfulCommRing.mul_zero]
-        · simp [pub, cborTreePub, hrM, show Fp61.ofNat 0 = (CommRingOps.zero : Fp61) by decide, LawfulCommRing.zero_mul]
-      · unfold polyGateSat; rw [hFindStep]; dsimp only; rw [List.all_eq_true]; intro r _
-        obtain ⟨_, hLv, _, _, _, _, _, _, _, _, hH3, _, _, _, hA3, _, _⟩ := cbor_step_col_eval A logT logD pub w r
-        simp only [evalEmitExpr, evalEmitMul, hLv, hH3, hA3, beq_iff_eq]
-        by_cases hrM : r < M
-        · simp only [pub, cborTreePub, w, honestCborTreeWitness, hrM, Bool.true_and, ↓reduceIte]
-          cases (ops[r]?.getD { tag := 0 }).in3 <;>
-            simp [CommRingOps.sub_self, show Fp61.ofNat 0 = (CommRingOps.zero : Fp61) by decide,
-              LawfulCommRing.zero_mul, LawfulCommRing.mul_zero]
-        · simp [pub, cborTreePub, hrM, show Fp61.ofNat 0 = (CommRingOps.zero : Fp61) by decide, LawfulCommRing.zero_mul]
-      · unfold polyGateSat; rw [hFindStep]; dsimp only; rw [List.all_eq_true]; intro r _
-        obtain ⟨_, _, hRt, _, _, _, _, _, _, _, _, _, _, _, _, _, hOA⟩ := cbor_step_col_eval A logT logD pub w r
-        simp only [evalEmitExpr, evalEmitMul, hRt, hOA, beq_iff_eq]
-        by_cases hrLast : r < M ∧ r + 1 = M
-        · have hrEq : r = M - 1 := by omega
-          subst hrEq
-          have hTag := linearizeCborFrom_last_tag A 0 v
-          simp only [pub, cborTreePub, w, honestCborTreeWitness, hrLast.1, hrLast.2, beq_self_eq_true,
-            Bool.true_and, ↓reduceIte, hGetDOut, hOutLast, Option.getD_some, hAcc, Bool.and_true,
-            List.getElem?_eq_getElem hrLast.1]
-          rcases hTag with h0 | h3 | h6 <;> [rw [h0]; rw [h3]; rw [h6]] <;>
-            simp [CommRingOps.sub_self, show Fp61.ofNat 0 = (CommRingOps.zero : Fp61) by decide,
-              LawfulCommRing.mul_zero]
-        · have hRtZero : pub "cbor_step" "is_root" r = Fp61.ofNat 0 := by
-            simp only [pub, cborTreePub]
-            by_cases hrM : r < M
-            · have hNe : (r + 1 == M) = false := beq_eq_false_iff_ne.mpr (fun e => hrLast ⟨hrM, e⟩)
-              simp [hrM, hNe]
-            · simp [hrM]
-          simp [hRtZero, show Fp61.ofNat 0 = (CommRingOps.zero : Fp61) by decide, LawfulCommRing.zero_mul]
-      · cases hNil
-    · -- 2. `logupPulls`:
+      simp only [compileCborTreeAutDescriptor, List.mem_cons, List.not_mem_nil, or_false] at hg
+      rcases hg with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+      · refine cbor_gate_sat_of_rows rfl fun r _ => ?_
+        simp only [mkBoolGate, evalEmitExpr, evalEmitMul]
+        rw [(cbor_step_col_eval A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) r).live]
+        exact fp61_bool_gate (hB r).live
+      · refine cbor_gate_sat_of_rows rfl fun r _ => ?_
+        simp only [mkBoolGate, evalEmitExpr, evalEmitMul]
+        rw [(cbor_step_col_eval A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) r).is_root]
+        exact fp61_bool_gate (hB r).is_root
+      · refine cbor_gate_sat_of_rows rfl fun r _ => ?_
+        simp only [mkBoolGate, evalEmitExpr, evalEmitMul]
+        rw [(cbor_step_col_eval A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) r).push_wire]
+        exact fp61_bool_gate (hB r).push_wire
+      · refine cbor_gate_sat_of_rows rfl fun r _ => ?_
+        simp only [mkBoolGate, evalEmitExpr, evalEmitMul]
+        rw [(cbor_step_col_eval A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) r).has1]
+        exact fp61_bool_gate (hB r).has1
+      · refine cbor_gate_sat_of_rows rfl fun r _ => ?_
+        simp only [mkBoolGate, evalEmitExpr, evalEmitMul]
+        rw [(cbor_step_col_eval A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) r).has2]
+        exact fp61_bool_gate (hB r).has2
+      · refine cbor_gate_sat_of_rows rfl fun r _ => ?_
+        simp only [mkBoolGate, evalEmitExpr, evalEmitMul]
+        rw [(cbor_step_col_eval A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) r).has3]
+        exact fp61_bool_gate (hB r).has3
+      · refine cbor_gate_sat_of_rows rfl fun r _ => ?_
+        have hc := cbor_step_col_eval A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) r
+        simp only [evalEmitExpr, evalEmitMul]
+        rw [hc.live, hc.has1, hc.arg1, hc.sym]
+        by_cases hr : r < (linearizeCborFrom A 0 v).length
+        · have hp := cborTreePub_in A logT v r hr
+          have hw := hW r hr
+          rw [hp.has1, hp.sym, hw.arg1]
+          cases ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in1 with
+          | none => exact fp61_mul_mul_sub_self _ _ _
+          | some s => exact fp61_mul_sub_one_one _ _
+        · rw [cborTreePub_out A logT v r hr "live"]; exact fp61_zero_mul _
+      · refine cbor_gate_sat_of_rows rfl fun r _ => ?_
+        have hc := cbor_step_col_eval A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) r
+        simp only [evalEmitExpr, evalEmitMul]
+        rw [hc.live, hc.has2, hc.arg2]
+        by_cases hr : r < (linearizeCborFrom A 0 v).length
+        · have hp := cborTreePub_in A logT v r hr
+          have hw := hW r hr
+          rw [hp.has2, hw.arg2]
+          cases ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in2 with
+          | none => exact fp61_mul_mul_zero _ _
+          | some s => exact fp61_mul_sub_one_one _ _
+        · rw [cborTreePub_out A logT v r hr "live"]; exact fp61_zero_mul _
+      · refine cbor_gate_sat_of_rows rfl fun r _ => ?_
+        have hc := cbor_step_col_eval A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) r
+        simp only [evalEmitExpr, evalEmitMul]
+        rw [hc.live, hc.has3, hc.arg3]
+        by_cases hr : r < (linearizeCborFrom A 0 v).length
+        · have hp := cborTreePub_in A logT v r hr
+          have hw := hW r hr
+          rw [hp.has3, hw.arg3]
+          cases ((linearizeCborFrom A 0 v)[r]?.getD { tag := 0 }).in3 with
+          | none => exact fp61_mul_mul_zero _ _
+          | some s => exact fp61_mul_sub_one_one _ _
+        · rw [cborTreePub_out A logT v r hr "live"]; exact fp61_zero_mul _
+      · refine cbor_gate_sat_of_rows rfl fun r _ => ?_
+        have hc := cbor_step_col_eval A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) r
+        simp only [evalEmitExpr, evalEmitMul]
+        rw [hc.is_root, hc.out_acc]
+        by_cases hr : r < (linearizeCborFrom A 0 v).length
+        · have hp := cborTreePub_in A logT v r hr
+          have hw := hW r hr
+          rw [hp.is_root]
+          by_cases hLast : r + 1 = (linearizeCborFrom A 0 v).length
+          · have hrEq : r = (linearizeCborFrom A 0 v).length - 1 := by omega
+            have hOV : outVals[r]?.getD 0 = qRoot := by simp [hrEq, hOutLast]
+            have hAccOne : (honestCborTreeWitness A logT v) "cbor_step" "out_acc" r = Fp61.ofNat 1 := by
+              rw [hw.out_acc, hOV, hAcc', cborOpAt_eq _ r hr]
+              subst hrEq
+              rcases linearizeCborFrom_last_tag A 0 v with h | h | h <;> simp [h]
+            rw [hAccOne]; exact fp61_mul_sub_one_one _ _
+          · simp only [hLast, ↓reduceIte]; exact fp61_zero_mul _
+        · rw [cborTreePub_out A logT v r hr "is_root"]; exact fp61_zero_mul _
+    · -- 2. `logupPulls`
       intro p hp
-      dsimp only [d, compileCborTreeAutDescriptor] at hp
-      rcases hp with rfl | hNil
-      · let rawFp := (cborAutTransitionRows A).map fun rw => rw.map Fp61.ofNat
-        have hSrcTupEq : ∀ i < M,
-            evalEmitTuple (evalEmitColAt pub w stepTbl i)
-              [.col "tag", .col "arg1", .col "arg2", .col "arg3", .col "out_val", .col "out_acc"] =
-              cborStepSrcTuple A ops outVals i := by
-          intro i hi
-          obtain ⟨_, _, _, _, hTg, _, _, _, _, _, _, _, hA1, hA2, hA3, hOV, hOA⟩ := cbor_step_col_eval A logT logD pub w i
-          simp [evalEmitTuple, evalEmitExpr, hTg, hA1, hA2, hA3, hOV, hOA, pub, cborTreePub, w,
-            honestCborTreeWitness, hi, hGetDOut, cborStepSrcTuple]
-        apply logupPullSat_complete_of_rawRows rawFp hFindStep hFindDelta
-          (cborAutTransitionRows_fp61_nodup hBnd) (by simpa [rawFp] using hDeltaFit)
-        · intro j hj
-          simp only [rawFp, List.length_map] at hj
-          obtain ⟨hL6, _⟩ := cborAutTransitionRows_bounds hBnd _ (List.getElem_mem hj)
-          rcases hRj : (cborAutTransitionRows A)[j] with _ | ⟨c0, _ | ⟨c1, _ | ⟨c2, _ | ⟨c3, _ | ⟨c4, _ | ⟨c5, _ | _⟩⟩⟩⟩⟩⟩ <;>
-            simp [hRj] at hL6
-          dsimp only [deltaTbl, d, compileCborTreeAutDescriptor, evalEmitTuple, evalEmitExpr, evalEmitColAt, List.find?]
-          have hjD : j < 1 <<< logD := Nat.lt_of_lt_of_le hj hDeltaFit
-          simp [rawFp, List.getElem?_map, List.getElem?_range hjD, List.getElem?_eq_getElem hj, hRj]
-        · intro j hjD
-          have hMCol : evalEmitColAt pub w deltaTbl j "m" = w "aut_delta" "m" j := rfl
-          simp only [evalEmitExpr, hMCol, w, honestCborTreeWitness,
-            show ("aut_delta" == "cbor_step") = false by decide, Bool.false_and, ↓reduceIte, beq_self_eq_true, hGetDOut]
-          split
-          · congr 2; apply List.filter_congr; intro i _
-            obtain ⟨_, hLv, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := cbor_step_col_eval A logT logD pub w i
-            by_cases hiM : i < M
-            · simp [evalEmitExpr, hLv, pub, cborTreePub, hiM, hSrcTupEq i hiM]
-            · simp [evalEmitExpr, hLv, pub, cborTreePub, hiM, show (Fp61.ofNat 0 == Fp61.ofNat 1) = false by decide]
-          · rfl
-        · intro r _; obtain ⟨_, hLv, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := cbor_step_col_eval A logT logD pub w r
-          simp only [evalEmitExpr, hLv, pub, cborTreePub]; split <;> [right; left] <;> rfl
-        · intro r _ hAct
-          obtain ⟨_, hLv, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := cbor_step_col_eval A logT logD pub w r
-          have hrM : r < M := by
-            by_contra hGe
-            simp [evalEmitExpr, hLv, pub, cborTreePub, hGe] at hAct
-            exact absurd hAct (by decide)
-          rw [hSrcTupEq r hrM]
-          exact ((evalStepOps_step_in_delta A hBnd v outVals hEval).2 r hrM).2.2
-      · cases hNil
-    · -- 3. `linmemBuses`:
+      have hpEq : p = cborPull := List.mem_singleton.mp hp
+      subst hpEq
+      refine logupPullSat_complete_of_rawRows ((cborAutTransitionRows A).map fun rw => rw.map Fp61.ofNat)
+        (cbor_find_step A logT logD) (cbor_find_delta A logT logD)
+        (cborAutTransitionRows_fp61_nodup hBnd) (by rw [List.length_map]; exact hDeltaFit) ?_ ?_ ?_ ?_
+      · intro j hj
+        have hj' : j < (cborAutTransitionRows A).length := by simpa using hj
+        obtain ⟨row, _, hRaw, hTgt⟩ := cbor_delta_tuple_eval A hBnd logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) j
+          (Nat.lt_of_lt_of_le hj' hDeltaFit)
+        have hRow := hRaw hj'
+        rw [List.getElem?_eq_getElem hj'] at hRow
+        rw [hTgt, List.getElem_map, Option.some.inj hRow]
+      · intro j _
+        simp only [evalEmitExpr]
+        rw [show evalEmitColAt (d := (compileCborTreeAutDescriptor A logT logD)) (cborTreePub A logT v) (honestCborTreeWitness A logT v) (cborDeltaTbl A logT logD) j cborPull.multiplicity =
+            (honestCborTreeWitness A logT v) "aut_delta" "m" j from (cbor_delta_col_eval A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) j).2.2.2.2.2.2,
+          honestCborTreeWitness_m]
+        by_cases hj : j < ((cborAutTransitionRows A).map fun rw => rw.map Fp61.ofNat).length
+        · rw [dite_eq_left hj, dite_eq_left hj]
+          congr 2
+          rw [cborStepTbl_logRows]
+          apply List.filter_congr
+          intro i _
+          rw [cbor_pull_sel]
+          by_cases hi : i < (linearizeCborFrom A 0 v).length
+          · simp only [(cborTreePub_in A logT v i hi).live, cbor_src_tuple_honest A logT logD v i hi,
+              decide_eq_true hi, beq_self_eq_true, Bool.true_and]
+          · simp only [cborTreePub_out A logT v i hi "live", decide_eq_false hi, fp61_zero_beq_one,
+              Bool.false_and]
+        · rw [dite_eq_right hj, dite_eq_right hj]
+      · intro r _
+        rw [cbor_pull_sel]
+        exact (hB r).live
+      · intro r _ hAct
+        rw [cbor_pull_sel] at hAct
+        by_cases hr : r < (linearizeCborFrom A 0 v).length
+        · rw [cbor_src_tuple_honest A logT logD v r hr, hGetD]
+          exact evalStepOps_step_in_delta A hBnd v outVals hEval r hr
+        · rw [cborTreePub_out A logT v r hr "live"] at hAct
+          exact absurd hAct (by decide)
+    · -- 3. `linmemBuses`
       intro b hb
-      dsimp only [d, compileCborTreeAutDescriptor] at hb
-      rcases hb with rfl | hNil
-      · unfold linmemBusSat
-        have hBoolCol : ∀ colName ∈ ["push_wire", "has1", "has2", "has3"],
-            (List.range (1 <<< logT)).all (fun r =>
-              let wt := evalEmitExpr (evalEmitColAt pub w stepTbl r) (.col colName)
-              wt == Fp61.ofNat 0 || wt == Fp61.ofNat 1) = true := by
-          intro colName hc; rw [List.all_eq_true]; intro i _
-          obtain ⟨_, _, _, hPW, _, _, hH1, _, hH2, _, hH3, _, _, _, _, _, _⟩ := cbor_step_col_eval A logT logD pub w i
-          rcases List.mem_cons.mp hc with rfl | hc
-          · simp only [evalEmitExpr, hPW, pub, cborTreePub]; repeat' (first | decide | split)
-          · rcases List.mem_cons.mp hc with rfl | hc
-            · simp only [evalEmitExpr, hH1, pub, cborTreePub]; repeat' (first | decide | split)
-            · rcases List.mem_cons.mp hc with rfl | hc
-              · simp only [evalEmitExpr, hH2, pub, cborTreePub]; repeat' (first | decide | split)
-              · simp only [List.mem_singleton] at hc; subst hc
-                simp only [evalEmitExpr, hH3, pub, cborTreePub]; repeat' (first | decide | split)
-        dsimp only [collectLinMemOp, linmemTermCollect]
-        simp only [hFindStep, hBoolCol "push_wire" (by simp), hBoolCol "has1" (by simp),
-          hBoolCol "has2" (by simp), hBoolCol "has3" (by simp), ↓reduceIte, Bool.and_eq_true,
-          List.all_eq_true, decide_eq_true_eq, List.append_nil]
-        refine ⟨by decide, fun tup _ => ?_⟩
-        let g (k : Nat) : Fp61 := Fp61.ofNat (outVals[k]?.getD 0)
-        have hPushEq : ((List.range (1 <<< logT)).filter (fun r =>
-            evalEmitExpr (evalEmitColAt pub w stepTbl r) (.col "push_wire") == Fp61.ofNat 1)).map
-            (fun r => evalEmitTuple (evalEmitColAt pub w stepTbl r) [.col "idx", .col "out_val"]) =
-            (List.range (M - 1)).map (fun k => [Fp61.ofNat k, g k]) := by
-          have hF : (List.range (1 <<< logT)).filter (fun r =>
-              evalEmitExpr (evalEmitColAt pub w stepTbl r) (.col "push_wire") == Fp61.ofNat 1) =
-              List.range (M - 1) := by
-            have hSub := filter_range_lt_eq (M := M - 1) (N := 1 <<< logT) (by omega) (fun _ => true)
-            rw [List.filter_true] at hSub
-            rw [← hSub]; apply List.filter_congr; intro r _
-            obtain ⟨_, _, _, hPW, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := cbor_step_col_eval A logT logD pub w r
-            simp only [evalEmitExpr, hPW, pub, cborTreePub, Bool.and_true]
-            by_cases hr1 : r < M - 1
-            · simp [show r < M by omega, show r + 1 < M by omega, hr1]
-            · by_cases hrM : r < M
-              · simp [hrM, show ¬ (r + 1 < M) by omega, hr1, show (Fp61.ofNat 0 == Fp61.ofNat 1) = false by decide]
-              · simp [hrM, hr1, show (Fp61.ofNat 0 == Fp61.ofNat 1) = false by decide]
-          rw [hF]; apply List.map_congr_left; intro k hk
-          have hkM : k < M := by have := List.mem_range.mp hk; omega
-          obtain ⟨hIdx, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hOV, _⟩ := cbor_step_col_eval A logT logD pub w k
-          simp [evalEmitTuple, evalEmitExpr, hIdx, hOV, w, honestCborTreeWitness, hkM, hGetDOut, g]
-        have hPopTerm : ∀ (colH colS colA : String) (proj : CborStepSpec → Option Nat),
-            (∀ r < M, pub "cbor_step" colH r = Fp61.ofNat (if (proj (ops[r]?.getD { tag := 0 })).isSome then 1 else 0) ∧
-                      pub "cbor_step" colS r = Fp61.ofNat ((proj (ops[r]?.getD { tag := 0 })).getD 0) ∧
-                      ((proj (ops[r]?.getD { tag := 0 })).isSome = true →
-                        w "cbor_step" colA r = g ((proj (ops[r]?.getD { tag := 0 })).getD 0))) →
-            (∀ r, ¬ r < M → pub "cbor_step" colH r = Fp61.ofNat 0) →
-            (∀ r, evalEmitColAt pub w stepTbl r colH = pub "cbor_step" colH r ∧
-                  evalEmitColAt pub w stepTbl r colS = pub "cbor_step" colS r ∧
-                  evalEmitColAt pub w stepTbl r colA = w "cbor_step" colA r) →
-            ((List.range (1 <<< logT)).filter (fun r =>
-              evalEmitExpr (evalEmitColAt pub w stepTbl r) (.col colH) == Fp61.ofNat 1)).map
-              (fun r => evalEmitTuple (evalEmitColAt pub w stepTbl r) [.col colS, .col colA]) =
-            (ops.filterMap proj).map (fun k => [Fp61.ofNat k, g k]) := by
-          intro colH colS colA proj hInM hOutM hCols
-          have hF : (List.range (1 <<< logT)).filter (fun r =>
-              evalEmitExpr (evalEmitColAt pub w stepTbl r) (.col colH) == Fp61.ofNat 1) =
-              (List.range M).filter (fun r => (proj (ops[r]?.getD { tag := 0 })).isSome) := by
-            rw [← filter_range_lt_eq hFit]
-            apply List.filter_congr; intro r _
-            obtain ⟨eH, _, _⟩ := hCols r
-            by_cases hrM : r < M
-            · obtain ⟨pH, _, _⟩ := hInM r hrM
-              simp only [evalEmitExpr, eH, pH, decide_eq_true hrM, Bool.true_and]
-              cases (proj (ops[r]?.getD { tag := 0 })).isSome <;> decide
-            · simp [evalEmitExpr, eH, hOutM r hrM, hrM, show (Fp61.ofNat 0 == Fp61.ofNat 1) = false by decide]
-          rw [hF, ← filter_map_option_eq proj { tag := 0 } ops, List.map_map]
-          apply List.map_congr_left; intro r hrF
-          obtain ⟨hrR, hIsSome⟩ := List.mem_filter.mp hrF
-          have hrM : r < M := List.mem_range.mp hrR
-          obtain ⟨_, eS, eA⟩ := hCols r
-          obtain ⟨_, pS, pA⟩ := hInM r hrM
-          simp [evalEmitTuple, evalEmitExpr, eS, eA, pS, pA hIsSome]
-        have hPop1 := hPopTerm "has1" "src1" "arg1" (·.in1)
-          (fun r hr => ⟨by simp [pub, cborTreePub, hr], by simp [pub, cborTreePub, hr], fun hs => by
-            cases hOpt : (ops[r]?.getD { tag := 0 }).in1 <;> simp [hOpt] at hs
-            simp [w, honestCborTreeWitness, hr, hOpt, hGetDOut, g]⟩)
-          (fun r hr => by simp [pub, cborTreePub, hr])
-          (fun r => ⟨rfl, rfl, rfl⟩)
-        have hPop2 := hPopTerm "has2" "src2" "arg2" (·.in2)
-          (fun r hr => ⟨by simp [pub, cborTreePub, hr], by simp [pub, cborTreePub, hr], fun hs => by
-            cases hOpt : (ops[r]?.getD { tag := 0 }).in2 <;> simp [hOpt] at hs
-            simp [w, honestCborTreeWitness, hr, hOpt, hGetDOut, g]⟩)
-          (fun r hr => by simp [pub, cborTreePub, hr])
-          (fun r => ⟨rfl, rfl, rfl⟩)
-        have hPop3 := hPopTerm "has3" "src3" "arg3" (·.in3)
-          (fun r hr => ⟨by simp [pub, cborTreePub, hr], by simp [pub, cborTreePub, hr], fun hs => by
-            cases hOpt : (ops[r]?.getD { tag := 0 }).in3 <;> simp [hOpt] at hs
-            simp [w, honestCborTreeWitness, hr, hOpt, hGetDOut, g]⟩)
-          (fun r hr => by simp [pub, cborTreePub, hr])
-          (fun r => ⟨rfl, rfl, rfl⟩)
-        rw [hPushEq, hPop1, hPop2, hPop3, ← List.map_append, ← List.map_append]
-        have hPopAllLt : ∀ k ∈ ops.filterMap (·.in1) ++ (ops.filterMap (·.in2) ++ ops.filterMap (·.in3)), k < p61 := by
-          intro k hk
-          have hPos : 0 < (allRefs ops).count k := by
-            rw [← filterMap_refs_count]; exact List.count_pos_iff.mpr hk
-          have hCnt := linearizeCborFrom_refs_count A v 0 k
-          dsimp only [Nat.zero_add] at hCnt
-          by_cases hkM : k < M - 1
-          · omega
-          · simp [hkM] at hCnt; rw [hCnt] at hPos; omega
-        rw [count_map_pair_fp61 g (List.range (M - 1)) (fun k hk => by have := List.mem_range.mp hk; omega) tup,
-            count_map_pair_fp61 g _ hPopAllLt tup]
-        cases tup with
-        | nil => rfl
-        | cons a rest =>
-          cases rest with
-          | nil => rfl
-          | cons b tl =>
-            cases tl with
-            | cons _ _ => rfl
-            | nil =>
-              by_cases hgb : g a.val = b <;> simp only [hgb, ↓reduceIte]
-              rw [filterMap_refs_count, linearizeCborFrom_refs_count A v 0 a.val]
-              simp only [Nat.zero_le, true_and, Nat.zero_add]
-              by_cases haLt : a.val < M - 1
-              · simp [haLt, List.count_eq_one_of_mem List.nodup_range (List.mem_range.mpr haLt)]
-              · simp [haLt, List.count_eq_zero_of_not_mem (fun hm => haLt (List.mem_range.mp hm))]
-      · cases hNil
+      have hbEq : b = cborWireBus := List.mem_singleton.mp hb
+      subst hbEq
+      have hC0 := cbor_push_collect A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) (fun r _ => (hB r).push_wire)
+      have hC1 := cbor_pop1_collect A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) (fun r _ => (hB r).has1)
+      have hC2 := cbor_pop2_collect A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) (fun r _ => (hB r).has2)
+      have hC3 := cbor_pop3_collect A logT logD (cborTreePub A logT v) (honestCborTreeWitness A logT v) (fun r _ => (hB r).has3)
+      refine linmemBusSat_of_counts (by decide)
+        (collectLinMemOp_cons_pos hC0 (collectLinMemOp_cons_neg hC1 (collectLinMemOp_cons_neg hC2
+          (collectLinMemOp_cons_neg hC3 rfl (by decide)) (by decide)) (by decide)) rfl)
+        (collectLinMemOp_cons_neg hC0 (collectLinMemOp_cons_pos hC1 (collectLinMemOp_cons_pos hC2
+          (collectLinMemOp_cons_pos hC3 rfl rfl) rfl) rfl) (by decide)) ?_
+      intro tup
+      have hCountNat : ∀ k : Nat, (List.range ((linearizeCborFrom A 0 v).length - 1)).count k =
+          ((linearizeCborFrom A 0 v).filterMap (·.in1) ++ ((linearizeCborFrom A 0 v).filterMap (·.in2) ++ (linearizeCborFrom A 0 v).filterMap (·.in3))).count k := by
+        intro k
+        rw [count_range_eq, filterMap_refs_count, linearizeCborFrom_refs_count A v 0 k]
+        simp
+      rw [List.append_nil, List.append_nil, cbor_push_list A logT v hFit,
+        cbor_pop1_list A logT v hFit outVals hW, cbor_pop2_list A logT v hFit outVals hW,
+        cbor_pop3_list A logT v hFit outVals hW, ← List.map_append, ← List.map_append]
+      exact ((perm_of_count_eq hCountNat).map _).count_eq tup
 
 /-- **End-to-End `CborTreeAut` Descriptor Equivalence (`compileCborTreeAutDescriptor_sat_iff`)**:
     `compileCborTreeAutDescriptor A logT logD` is satisfiable (`∃ w, Sat ... w`) on `cborTreePub A logT v`
@@ -2539,10 +3189,11 @@ def sampleCborPacketAut : CborTreeAut where
 theorem sampleCborPacketAut_bounded : sampleCborPacketAut.BoundedFp61 := by
   refine ⟨⟨by decide, by decide, by decide, by decide, by decide, ?_, ?_, ?_, ?_, ?_, ?_⟩,
     by decide, by decide, by decide⟩
-  · intro v; cases v <;> simp [sampleCborPacketAut] <;> split <;> omega
+  · intro v; cases v <;> simp only [sampleCborPacketAut] <;> (try split) <;> decide
   · intro s hs q hd
     match s with
-    | 0 | 1 | 2 => simp [sampleCborPacketAut] at hd; subst hd; decide
+    | 0 | 1 => simp [sampleCborPacketAut] at hd; subst hd; decide
+    | 2 => simp [sampleCborPacketAut] at hd
     | s + 3 => simp [sampleCborPacketAut] at hs; omega
   · intro h hh q hq h' hst
     match h, q with
