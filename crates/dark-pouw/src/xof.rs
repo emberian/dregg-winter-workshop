@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Pure-Rust RFC 9861 `TurboSHAKE256` (`Keccak-p[1600, 12]`, rate 136 bytes), rejection-sampled
+//! finite-field XOF streams, and domain-separated binary Merkle trees.
+
+use crate::par::par_map;
+
+pub type Digest = [u8; 32];
+pub const RATE: usize = 136;
+
+/// Domain-separation bytes in `0x01..=0x7F` (RFC 9861 §2.1).
+pub mod ds {
+    pub const LEAF: u8 = 0x10;
+    pub const NODE: u8 = 0x11;
+    pub const NOISE: u8 = 0x12;
+    pub const TICKET: u8 = 0x13;
+    pub const FREIVALDS: u8 = 0x14;
+    pub const KEYGEN: u8 = 0x15;
+    pub const SUMCHECK: u8 = 0x16;
+}
+
+const RC12: [u64; 12] = [
+    0x0000_0000_8000_808B, 0x8000_0000_0000_008B, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800A, 0x8000_0000_8000_000A,
+    0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
+];
+
+const RHO: [u32; 24] = [
+    1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
+];
+const PI: [usize; 24] = [
+    10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
+];
+
+#[inline]
+pub fn keccak_p12(st: &mut [u64; 25]) {
+    for &rc in &RC12 {
+        let mut c = [0u64; 5];
+        for x in 0..5 {
+            c[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
+        }
+        for x in 0..5 {
+            let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+            for y in 0..5 {
+                st[x + 5 * y] ^= d;
+            }
+        }
+        let mut cur = st[1];
+        for t in 0..24 {
+            let dst = PI[t];
+            let tmp = st[dst];
+            st[dst] = cur.rotate_left(RHO[t]);
+            cur = tmp;
+        }
+        for y in 0..5 {
+            let base = 5 * y;
+            let row = [st[base], st[base + 1], st[base + 2], st[base + 3], st[base + 4]];
+            for x in 0..5 {
+                st[base + x] = row[x] ^ ((!row[(x + 1) % 5]) & row[(x + 2) % 5]);
+            }
+        }
+        st[0] ^= rc;
+    }
+}
+
+#[derive(Clone)]
+pub struct Ts {
+    st: [u64; 25],
+    buf: [u8; RATE],
+    pos: usize,
+    domain: u8,
+}
+
+impl Ts {
+    #[inline]
+    pub fn new(domain: u8) -> Self {
+        debug_assert!((0x01..=0x7F).contains(&domain));
+        Self { st: [0u64; 25], buf: [0u8; RATE], pos: 0, domain }
+    }
+
+    #[inline]
+    pub fn absorb(&mut self, mut data: &[u8]) -> &mut Self {
+        while !data.is_empty() {
+            let take = (RATE - self.pos).min(data.len());
+            self.buf[self.pos..self.pos + take].copy_from_slice(&data[..take]);
+            self.pos += take;
+            data = &data[take..];
+            if self.pos == RATE {
+                self.xor_block();
+                keccak_p12(&mut self.st);
+                self.pos = 0;
+            }
+        }
+        self
+    }
+
+    #[inline]
+    pub fn absorb_u32(&mut self, x: u32) -> &mut Self {
+        self.absorb(&x.to_le_bytes())
+    }
+
+    #[inline]
+    pub fn absorb_u64(&mut self, x: u64) -> &mut Self {
+        self.absorb(&x.to_le_bytes())
+    }
+
+    #[inline]
+    fn xor_block(&mut self) {
+        for (lane, chunk) in self.st[..RATE / 8].iter_mut().zip(self.buf.chunks_exact(8)) {
+            *lane ^= u64::from_le_bytes(chunk.try_into().unwrap());
+        }
+    }
+
+    #[inline]
+    fn finalize_state(&mut self) {
+        for b in &mut self.buf[self.pos..] {
+            *b = 0;
+        }
+        self.buf[self.pos] ^= self.domain;
+        self.buf[RATE - 1] ^= 0x80;
+        self.xor_block();
+        keccak_p12(&mut self.st);
+    }
+
+    #[inline]
+    pub fn digest(mut self) -> Digest {
+        self.finalize_state();
+        let mut out = [0u8; 32];
+        for (k, chunk) in out.chunks_exact_mut(8).enumerate() {
+            chunk.copy_from_slice(&self.st[k].to_le_bytes());
+        }
+        out
+    }
+
+    pub fn reader(mut self) -> FieldStream {
+        self.finalize_state();
+        let mut out_buf = [0u8; RATE];
+        for (k, chunk) in out_buf.chunks_exact_mut(8).enumerate() {
+            chunk.copy_from_slice(&self.st[k].to_le_bytes());
+        }
+        FieldStream { st: self.st, buf: out_buf, pos: 0 }
+    }
+}
+
+pub struct FieldStream {
+    st: [u64; 25],
+    buf: [u8; RATE],
+    pos: usize,
+}
+
+impl FieldStream {
+    #[inline]
+    pub fn next_byte(&mut self) -> u8 {
+        if self.pos == RATE {
+            keccak_p12(&mut self.st);
+            for (k, chunk) in self.buf.chunks_exact_mut(8).enumerate() {
+                chunk.copy_from_slice(&self.st[k].to_le_bytes());
+            }
+            self.pos = 0;
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        b
+    }
+
+    /// Exact rejection-sampled uniform element in `[0, p)` (`p <= 256`).
+    #[inline]
+    pub fn next_mod(&mut self, p: u32) -> u32 {
+        loop {
+            let b = self.next_byte() as u32;
+            if b < p {
+                return b;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        for x in &mut b {
+            *x = self.next_byte();
+        }
+        u64::from_le_bytes(b)
+    }
+
+    /// Bit-tight rejection-sampled uniform element in `[0, q)` (`0 < q <= 2^63`).
+    #[inline]
+    pub fn next_below(&mut self, q: u64) -> u64 {
+        let mask = q.next_power_of_two().wrapping_sub(1);
+        loop {
+            let x = self.next_u64() & mask;
+            if x < q {
+                return x;
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn ticket_value(d: &Digest) -> u64 {
+    u64::from_le_bytes(d[..8].try_into().unwrap())
+}
+
+pub fn node_hash(l: &Digest, r: &Digest) -> Digest {
+    let mut h = Ts::new(ds::NODE);
+    h.absorb(l).absorb(r);
+    h.digest()
+}
+
+pub struct Merkle {
+    pub levels: Vec<Vec<Digest>>,
+}
+
+impl Merkle {
+    pub fn build(mut leaves: Vec<Digest>) -> Self {
+        let n = leaves.len().next_power_of_two().max(1);
+        leaves.resize(n, [0u8; 32]);
+        let mut levels = vec![leaves];
+        while levels.last().unwrap().len() > 1 {
+            let prev = levels.last().unwrap();
+            let half = prev.len() / 2;
+            let next = par_map(half, |i| node_hash(&prev[2 * i], &prev[2 * i + 1]));
+            levels.push(next);
+        }
+        Self { levels }
+    }
+
+    pub fn root(&self) -> Digest {
+        self.levels.last().unwrap()[0]
+    }
+
+    pub fn path(&self, mut idx: usize) -> Vec<Digest> {
+        let mut out = Vec::with_capacity(self.levels.len() - 1);
+        for lvl in &self.levels[..self.levels.len() - 1] {
+            out.push(lvl[idx ^ 1]);
+            idx >>= 1;
+        }
+        out
+    }
+}
+
+pub fn merkle_verify(root: &Digest, leaf: Digest, mut idx: usize, path: &[Digest]) -> bool {
+    let mut acc = leaf;
+    for sib in path {
+        acc = if idx & 1 == 0 { node_hash(&acc, sib) } else { node_hash(sib, &acc) };
+        idx >>= 1;
+    }
+    idx == 0 && &acc == root
+}

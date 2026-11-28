@@ -98,7 +98,7 @@ pub fn reduce_p61_lt_2p61sq(x: u128) -> u64 {
     let q_sub = (t3 + (t3 >> 56)) >> 7;
 
     let q = u + q_sub;
-    let r = s - (q_sub << 7) + q_sub; // 0 <= r <= 131
+    let r = (s + q_sub) - (q_sub << 7); // 0 <= 127 * q_sub <= s -> no u64 underflow; 0 <= r <= 131
 
     let z = (r << 54) + c0 + TWO_P61 - q;
     let z1 = if z >= TWO_P61 { z - TWO_P61 } else { z };

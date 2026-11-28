@@ -2,6 +2,7 @@ import Hfhss.Riesel61
 import Hfhss.TracedMatrixHss
 import Hfhss.CarryRoundingAndFolding
 import Hfhss.CryptanalysisFalsifiers
+import Hfhss.DarkPouw
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -183,3 +184,101 @@ depends exclusively on standard Lean kernel axioms (`propext`, `Classical.choice
 /-- info: 'Hfhss.f076_ultraflat_ntru_autocorrelation_leak' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.f076_ultraflat_ntru_autocorrelation_leak
+
+
+-- 5. DarkPouw: Skinny denoising, prime Ozaki CRT, tile bijection, stacked cheater, economic dominance & Freivalds
+/-- info: 'Hfhss.DarkPouw.skinny_denoise_ring' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.skinny_denoise_ring
+
+/-- info: 'Hfhss.DarkPouw.skinny_denoise_exact' depends on axioms: [Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.skinny_denoise_exact
+
+/-- info: 'Hfhss.DarkPouw.prime_ozaki18_crt_injective' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.prime_ozaki18_crt_injective
+
+/-- info: 'Hfhss.DarkPouw.prime8_covers_q40_int8_k5120' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.prime8_covers_q40_int8_k5120
+
+/-- info: 'Hfhss.DarkPouw.tooth_prime6_fails_q40_int8_k5120' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.tooth_prime6_fails_q40_int8_k5120
+
+/-- info: 'Hfhss.DarkPouw.tooth_pvw2_overflows_int8_k5120' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.tooth_pvw2_overflows_int8_k5120
+
+/-- info: 'Hfhss.DarkPouw.tier1_6plane_rns_zero_worstcase_failure_k4096' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.tier1_6plane_rns_zero_worstcase_failure_k4096
+
+/-- info: 'Hfhss.DarkPouw.tooth_prime_ozaki17_insufficient' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.tooth_prime_ozaki17_insufficient
+
+/-- info: 'Hfhss.DarkPouw.marginal_tile_uniform_bijection' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.marginal_tile_uniform_bijection
+
+/-- info: 'Hfhss.DarkPouw.marginal_tile_uniform_bijection_mat' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.marginal_tile_uniform_bijection_mat
+
+/-- info: 'Hfhss.DarkPouw.tooth_identity_units_collapse' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.tooth_identity_units_collapse
+
+/-- info: 'Hfhss.DarkPouw.tooth_selfcancel_aligned_seed_independent' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.tooth_selfcancel_aligned_seed_independent
+
+/-- info: 'Hfhss.DarkPouw.tooth_z256_tile_not_injective' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.tooth_z256_tile_not_injective
+
+/-- info: 'Hfhss.DarkPouw.tooth_composite256_lsb_bias' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.tooth_composite256_lsb_bias
+
+/-- info: 'Hfhss.DarkPouw.stacked_cheater_strictly_beats_naive_zero' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.stacked_cheater_strictly_beats_naive_zero
+
+/-- info: 'Hfhss.DarkPouw.overhead_amgm' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.overhead_amgm
+
+/-- info: 'Hfhss.DarkPouw.honest_dominates_iff_fee_exceeds_overhead' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.honest_dominates_iff_fee_exceeds_overhead
+
+/-- info: 'Hfhss.DarkPouw.public_freivalds_sound_ratProb' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.public_freivalds_sound_ratProb
+
+/-- info: 'Hfhss.DarkPouw.public_freivalds_k18_error_lt_2pow_neg128' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.public_freivalds_k18_error_lt_2pow_neg128
+
+/-- info: 'Hfhss.DarkPouw.tooth_freivalds_z256_half_error' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.tooth_freivalds_z256_half_error
+
+/-- info: 'Hfhss.DarkPouw.tooth_reaction_bit_distinguishes_keys' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.tooth_reaction_bit_distinguishes_keys
+
+/-- info: 'Hfhss.DarkPouw.native_rns_int4_5planes_and_int8_7planes' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.native_rns_int4_5planes_and_int8_7planes
+
+/-- info: 'Hfhss.DarkPouw.rect_tile_ratio' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.rect_tile_ratio
+
+/-- info: 'Hfhss.DarkPouw.kernel_trick_threshold_r64' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.kernel_trick_threshold_r64

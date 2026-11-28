@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! `dark-pouw`: End-to-end Encrypted Prime-`Ozaki-II` Matrix-FHE x Low-Rank Tile-Transcript
+//! Proofs of Useful Work (`Dark-PoUW`), featuring:
+//!   - Gaussian-period `C_127^(7)[Y]/(Y^256+1)` (`N_sec = 4608`, `Q = p61`) RLWE matrix encryption
+//!     with 32-byte PRG-seeded `a`-masks and L1-norm-filtered keys (`ring_fhe`),
+//!   - 18 all-prime 8-bit `Ozaki-II` finite-field planes `p_t in [251..=157]` (`field`, `crt`),
+//!   - Honest fused L1/register tile-digest mining (`ProductTile` & `RunningSum`) + `4 n^2 r`
+//!     skinny denoising alongside our **Stacked-`H_{i,l}` Cache-Reuse Cheater** (`pouw`, `cheater`),
+//!   - `< 20 KiB`, `< 1 ms` winning sub-tile proofs (`B61Ext5` sumcheck + `TurboSHAKE256` Merkle)
+//!     in strict Deterministic CBOR (`RFC 8949 §4.2`) + key-free `B61Ext5` Freivalds (`proof_freivalds`, `cbor`).
+
+pub mod cbor;
+pub mod cheater;
+pub mod crt;
+pub mod field;
+pub mod gemm;
+pub mod keccak_x4;
+pub mod par;
+pub mod pouw;
+pub mod proof_freivalds;
+pub mod ring_fhe;
+pub mod subring_ct_pt;
+pub mod xof;
+
+use crate::crt::{centered_residue, Crt};
+use crate::field::{Prime, NUM_PLANES, PRIMES18};
+use crate::par::par_map;
+
+/// Slice a matrix over `Z_{p61}` (`[0, p61)`) into its 18 centered all-prime residue planes.
+pub fn slice_planes(x: &[u64], crt: &Crt) -> Vec<Vec<u8>> {
+    par_map(NUM_PLANES, |t| {
+        let f = &crt.primes[t];
+        x.iter().map(|&v| centered_residue(v, f) as u8).collect()
+    })
+}
+
+/// Reconstruct exact centered integer products across 18 prime planes and project modulo `p61`.
+pub fn crt_mod_p61(planes: &[Vec<u32>], crt: &Crt) -> Vec<u64> {
+    assert_eq!(planes.len(), NUM_PLANES);
+    let len = planes[0].len();
+    par_map(len, |idx| {
+        let res: [u32; NUM_PLANES] = std::array::from_fn(|t| planes[t][idx]);
+        crt.to_mod_p61(&res)
+    })
+}
+
+/// Reconstruct centered integer products and apply BFV rescaling `round(2^tb * P / p61) mod p61`.
+pub fn crt_scale_p61(planes: &[Vec<u32>], crt: &Crt, tb: u32) -> Vec<u64> {
+    assert_eq!(planes.len(), NUM_PLANES);
+    let len = planes[0].len();
+    par_map(len, |idx| {
+        let res: [u32; NUM_PLANES] = std::array::from_fn(|t| planes[t][idx]);
+        crt.scale_round_p61(&res, tb)
+    })
+}
+
+pub fn primes18() -> Vec<Prime> {
+    PRIMES18.iter().map(|&p| Prime::new(p)).collect()
+}
