@@ -28,9 +28,9 @@ layout(push_constant) uniform Push {
 
 shared uint64_t sh[64 * 25];
 
-void emit(uint layer, uint t, uint inst, bool active, uint64_t a[25]) {
+void emit(uint layer, uint t, uint inst, bool live, uint64_t a[25]) {
     uint layers = pc.rounds + 1u;
-    if ((pc.flags & 1u) != 0u && active) {
+    if ((pc.flags & 1u) != 0u && live) {
         uint base = (inst * layers + layer) * 25u;
         for (uint w = 0u; w < 25u; ++w) {
             states_out[base + w] = a[w];
@@ -58,16 +58,16 @@ void emit(uint layer, uint t, uint inst, bool active, uint64_t a[25]) {
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint inst = gl_WorkGroupID.x * 64u + t;
-    bool active = inst < pc.count;
+    bool live = inst < pc.count;
     uint64_t a[25];
     for (uint w = 0u; w < 25u; ++w) {
-        a[w] = active ? inputs[inst * 25u + w] : 0ul;
+        a[w] = live ? inputs[inst * 25u + w] : 0ul;
     }
-    emit(0u, t, inst, active, a);
+    emit(0u, t, inst, live, a);
     for (uint l = 1u; l <= pc.rounds; ++l) {
-        if (active) {
+        if (live) {
             keccak_round(a, KECCAK_RC[pc.rc_start + l - 1u]);
         }
-        emit(l, t, inst, active, a);
+        emit(l, t, inst, live, a);
     }
 }

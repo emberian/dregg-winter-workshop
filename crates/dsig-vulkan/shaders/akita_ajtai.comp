@@ -1,0 +1,60 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Ajtai accumulate in the NTT domain, bit-identical to ajtai_mul / ring64::dot_ring_ntt:
+//   out[s][r][k] = sum_{c < cols} A[r][c][k] * V[s][c][k]  (mod p), r < 12 = SIS_RANK.
+// One 64-thread workgroup per slice s, thread k owns NTT slot k and keeps 12 lazily reduced
+// 128-bit accumulators (reduced every 64 products, 64 (p-1)^2 < 2^128).
+// A layout: [12][cols][64]; V layout: [slices][cols][64]; out: [slices][12][64].
+
+#include "include/fp61.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Mat { uint64_t mat[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Vec { uint64_t vecs[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Outp { uint64_t outp[]; };
+
+layout(push_constant) uniform Push {
+    uint slices;
+    uint cols;
+    uint pad0;
+    uint pad1;
+} pc;
+
+const uint RANK = 12u;
+
+void main() {
+    uint k = gl_LocalInvocationID.x;
+    uint s = gl_WorkGroupID.x;
+    if (s >= pc.slices) {
+        return;
+    }
+    uint64_t total[12];
+    uint64_t hi[12];
+    uint64_t lo[12];
+    [[unroll]] for (uint r = 0u; r < RANK; ++r) {
+        total[r] = 0ul; hi[r] = 0ul; lo[r] = 0ul;
+    }
+    uint vbase = s * pc.cols * 64u;
+    for (uint c0 = 0u; c0 < pc.cols; c0 += 64u) {
+        uint c1 = min(c0 + 64u, pc.cols);
+        for (uint c = c0; c < c1; ++c) {
+            uint64_t v = vecs[vbase + c * 64u + k];
+            [[unroll]] for (uint r = 0u; r < RANK; ++r) {
+                uint64_t ph, pl;
+                mul_wide(mat[(r * pc.cols + c) * 64u + k], v, ph, pl);
+                acc128_add(hi[r], lo[r], ph, pl);
+            }
+        }
+        [[unroll]] for (uint r = 0u; r < RANK; ++r) {
+            total[r] = fp_add(total[r], fp_reduce128(hi[r], lo[r]));
+            hi[r] = 0ul; lo[r] = 0ul;
+        }
+    }
+    [[unroll]] for (uint r = 0u; r < RANK; ++r) {
+        outp[(s * RANK + r) * 64u + k] = total[r];
+    }
+}
