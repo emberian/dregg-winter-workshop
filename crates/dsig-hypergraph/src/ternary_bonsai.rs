@@ -40,6 +40,7 @@ use dsig_whir::{Commitment, WhirError, WhirParams, WhirProof, commit, open, veri
 
 use crate::open_hypergraph::{Builder, OpenHypergraph, Sort, WireId};
 use crate::scalar::Scalar;
+use crate::row_sis::prove_eq_shifted_product;
 use crate::sumcheck::{prove_product, verify_product};
 
 /// `Ternary Bonsai 2.5 27B` (`Qwen3.8-27B` hybrid) architectural constants.
@@ -193,6 +194,62 @@ pub fn construct_hadamard_hypergraph(signs: &[i8], block: usize) -> OpenHypergra
     b.finish()
 }
 
+/// `sum_{k in bits} z[k]` as an unreduced `u128` (`64 * 2^61 < 2^67`).
+///
+/// Walks the set bits even for the ~75%-dense Bonsai words: measured on aarch64 at
+/// `1024 x 4096`, a branch-free masked pass over all 64 positions (8 `u64` lanes per sign) took
+/// `1.90 ms` against `1.32 ms` for this walk, whose adds are independent `u128` accumulations.
+#[inline]
+fn masked_sum_u128(z: &[Fp], bits: u64) -> u128 {
+    let (mut acc, mut b) = (0u128, bits);
+    while b != 0 {
+        acc += z[b.trailing_zeros() as usize].value() as u128;
+        b &= b - 1;
+    }
+    acc
+}
+
+/// `sum_{k in pos} z[k] - sum_{k in neg} z[k]` over one 64-trit word (`z.len() == 64`).
+#[inline]
+fn trit_word_sum(z: &[Fp], pos: u64, neg: u64) -> Fp {
+    Fp::from_u128(masked_sum_u128(z, pos)) - Fp::from_u128(masked_sum_u128(z, neg))
+}
+
+/// [`trit_word_sum`] over `Ext5` values: five unreduced `u128` coordinate lanes per sign.
+#[inline]
+fn trit_word_sum_ext(e: &[Ext5], pos: u64, neg: u64) -> Ext5 {
+    let lanes = |bits: u64| {
+        let (mut acc, mut b) = ([0u128; 5], bits);
+        while b != 0 {
+            let x = &e[b.trailing_zeros() as usize].0;
+            for (a, c) in acc.iter_mut().zip(x) {
+                *a += c.value() as u128;
+            }
+            b &= b - 1;
+        }
+        acc
+    };
+    let (p, n) = (lanes(pos), lanes(neg));
+    Ext5(std::array::from_fn(|c| Fp::from_u128(p[c]) - Fp::from_u128(n[c])))
+}
+
+/// `dst[k] += q` for `k in pos`, `dst[k] -= q` for `k in neg` (`dst.len() == 64`). A scatter
+/// has no reduction to vectorize, so it walks the set bits at every density (a branch-free
+/// `[0, q, -q]` table pass over all 64 slots measured slower).
+#[inline]
+fn trit_word_scatter(dst: &mut [Ext5], q: Ext5, pos: u64, neg: u64) {
+    let mut pm = pos;
+    while pm != 0 {
+        dst[pm.trailing_zeros() as usize] += q;
+        pm &= pm - 1;
+    }
+    let mut nm = neg;
+    while nm != 0 {
+        dst[nm.trailing_zeros() as usize] -= q;
+        nm &= nm - 1;
+    }
+}
+
 impl TernaryGroupMatrix {
     pub fn from_trits(
         rows: usize,
@@ -316,20 +373,9 @@ impl TernaryGroupMatrix {
                 for sub in 0..2 {
                     let w_idx = row_w + 2 * g + sub;
                     let z_base = g * 128 + sub * 64;
-                    let mut pm = self.pos_words[w_idx];
-                    nz += pm.count_ones() as usize;
-                    while pm != 0 {
-                        let k = pm.trailing_zeros() as usize;
-                        pm &= pm - 1;
-                        g_acc += z[z_base + k];
-                    }
-                    let mut nm = self.neg_words[w_idx];
-                    nz += nm.count_ones() as usize;
-                    while nm != 0 {
-                        let k = nm.trailing_zeros() as usize;
-                        nm &= nm - 1;
-                        g_acc -= z[z_base + k];
-                    }
+                    let (pm, nm) = (self.pos_words[w_idx], self.neg_words[w_idx]);
+                    nz += (pm.count_ones() + nm.count_ones()) as usize;
+                    g_acc += trit_word_sum(&z[z_base..z_base + 64], pm, nm);
                 }
                 total += g_acc * self.scales_g128[row_g + g];
             }
@@ -368,33 +414,16 @@ impl TernaryGroupMatrix {
             || (vec![Ext5::ZERO; self.cols], 0usize),
             |(mut acc_cz, mut nz), i| {
                 let qi = q_out[i];
-                if qi == Ext5::ZERO {
-                    return (acc_cz, nz);
-                }
                 let row_w = i * words_per_row;
                 let row_g = i * groups_per_row;
                 for g in 0..groups_per_row {
                     let qt = qi.mul_base(self.scales_g128[row_g + g]);
-                    if qt == Ext5::ZERO {
-                        continue;
-                    }
                     for sub in 0..2 {
                         let w_idx = row_w + 2 * g + sub;
                         let z_base = g * 128 + sub * 64;
-                        let mut pm = self.pos_words[w_idx];
-                        nz += pm.count_ones() as usize;
-                        while pm != 0 {
-                            let k = pm.trailing_zeros() as usize;
-                            pm &= pm - 1;
-                            acc_cz[z_base + k] += qt;
-                        }
-                        let mut nm = self.neg_words[w_idx];
-                        nz += nm.count_ones() as usize;
-                        while nm != 0 {
-                            let k = nm.trailing_zeros() as usize;
-                            nm &= nm - 1;
-                            acc_cz[z_base + k] -= qt;
-                        }
+                        let (pm, nm) = (self.pos_words[w_idx], self.neg_words[w_idx]);
+                        nz += (pm.count_ones() + nm.count_ones()) as usize;
+                        trit_word_scatter(&mut acc_cz[z_base..z_base + 64], qt, pm, nm);
                     }
                 }
                 (acc_cz, nz)
@@ -614,18 +643,42 @@ pub fn prove_bonsai_witness_trits(
 
     let (z, _) = apply_rotated_hadamard(x, signs, block);
     let groups = cols / BONSAI_GROUP_SIZE;
-    let mut y = vec![Fp::ZERO; rows];
-    for i in 0..rows {
+    // `W = P - N + O`: `{+1}` / `{-1}` bitmasks over 64-cell words, plus the (for an honest
+    // witness, empty) list of entries outside `{-1, 0, +1}`.
+    let mut pos = vec![0u64; w_fp.len() / 64];
+    let mut neg = vec![0u64; w_fp.len() / 64];
+    let mut other: Vec<(usize, Fp)> = Vec::new();
+    let minus_one = Fp::ZERO - Fp::ONE;
+    for (idx, &wv) in w_fp.iter().enumerate() {
+        let bit = 1u64 << (idx & 63);
+        if wv == Fp::ONE {
+            pos[idx >> 6] |= bit;
+        } else if wv == minus_one {
+            neg[idx >> 6] |= bit;
+        } else if wv != Fp::ZERO {
+            other.push((idx, wv));
+        }
+    }
+    let words = |i: usize, g: usize, sub: usize| {
+        let w = (i * cols + g * 128) / 64 + sub;
+        (pos[w], neg[w])
+    };
+    let mut y: Vec<Fp> = par::map_range(rows, 16, |i| {
         let mut acc = Fp::ZERO;
         for g in 0..groups {
             let mut g_sum = Fp::ZERO;
-            let base = i * cols + g * 128;
-            for u in 0..128 {
-                g_sum += w_fp[base + u] * z[g * 128 + u];
+            for sub in 0..2 {
+                let (pm, nm) = words(i, g, sub);
+                let zb = g * 128 + sub * 64;
+                g_sum += trit_word_sum(&z[zb..zb + 64], pm, nm);
             }
             acc += scales_g128[i * groups + g] * g_sum;
         }
-        y[i] = acc;
+        acc
+    });
+    for &(idx, wv) in &other {
+        let (i, j) = (idx / cols, idx % cols);
+        y[i] += scales_g128[i * groups + j / 128] * (wv * z[j]);
     }
 
     let x_vars = input_table_vars(cols);
@@ -661,18 +714,16 @@ pub fn prove_bonsai_witness_trits(
         let qi = eq_y[i];
         for g in 0..groups {
             let qt = qi.mul_base(scales_g128[i * groups + g]);
-            let base = i * cols + g * 128;
-            for u in 0..128 {
-                let wv = w_fp[base + u];
-                if wv == Fp::ONE {
-                    u_vec[g * 128 + u] += qt;
-                } else if wv == Fp::ZERO - Fp::ONE {
-                    u_vec[g * 128 + u] -= qt;
-                } else if wv != Fp::ZERO {
-                    u_vec[g * 128 + u] += qt.mul_base(wv);
-                }
+            for sub in 0..2 {
+                let (pm, nm) = words(i, g, sub);
+                let zb = g * 128 + sub * 64;
+                trit_word_scatter(&mut u_vec[zb..zb + 64], qt, pm, nm);
             }
         }
+    }
+    for &(idx, wv) in &other {
+        let (i, j) = (idx / cols, idx % cols);
+        u_vec[j] += eq_y[i].mul_base(scales_g128[i * groups + j / 128]).mul_base(wv);
     }
     let z_ext: Vec<Ext5> = z.iter().map(|&v| Ext5::from_base(v)).collect();
     let (act_rounds, rho_k, act_finals) = prove_product(t, vec![u_vec, z_ext]);
@@ -702,20 +753,13 @@ pub fn prove_bonsai_witness_trits(
         for g in 0..groups {
             let ig = i * groups + g;
             m_sc[ig] = (qi * eq_hi[g]).mul_base(scales_g128[ig]);
-            let base = i * cols + g * 128;
-            let mut acc = Ext5::ZERO;
-            for u in 0..128 {
-                let wv = w_fp[base + u];
-                if wv == Fp::ONE {
-                    acc += eq_lo[u];
-                } else if wv == Fp::ZERO - Fp::ONE {
-                    acc -= eq_lo[u];
-                } else if wv != Fp::ZERO {
-                    acc += eq_lo[u].mul_base(wv);
-                }
-            }
-            w_fold[ig] = acc;
+            let (p0, n0) = words(i, g, 0);
+            let (p1, n1) = words(i, g, 1);
+            w_fold[ig] = trit_word_sum_ext(&eq_lo[..64], p0, n0) + trit_word_sum_ext(&eq_lo[64..], p1, n1);
         }
+    }
+    for &(idx, wv) in &other {
+        w_fold[idx / 128] += eq_lo[idx % 128].mul_base(wv);
     }
     let (group_rounds, rho_ng, grp_finals) = prove_product(t, vec![m_sc, w_fold]);
     let w_lin_eval = grp_finals[1];
@@ -723,12 +767,9 @@ pub fn prove_bonsai_witness_trits(
 
     // Phase 3: Degree-3 trit validity zerocheck `sum_e eq(tau, e) * W(e) * (W(e) - 1) * (W(e) + 1) == 0`:
     let tau = t.challenge_exts(w_vars);
-    let eq_tau = eq_table(&tau);
-    let w_ext: Vec<Ext5> = w_pad.iter().map(|&v| Ext5::from_base(v)).collect();
-    let wm1: Vec<Ext5> = w_ext.iter().map(|&v| v - Ext5::ONE).collect();
-    let wp1: Vec<Ext5> = w_ext.iter().map(|&v| v + Ext5::ONE).collect();
-    let (trit_rounds, rho_trit, trit_finals) = prove_product(t, vec![eq_tau, w_ext, wm1, wp1]);
-    let w_trit_eval = trit_finals[1];
+    // Same transcript as `prove_product(t, [eq_tau, w, w - 1, w + 1])`, streamed off `w_pad`.
+    let (trit_rounds, rho_trit, _, w_trit_eval) =
+        prove_eq_shifted_product(t, eq_table(&tau), |i| w_pad[i], &[Fp::ZERO, minus_one, Fp::ONE]);
     t.absorb_ext(b"bonsai-wit/w_trit", &[w_trit_eval]);
 
     let mut w_lin_point = Vec::with_capacity(w_vars);
