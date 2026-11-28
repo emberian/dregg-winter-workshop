@@ -50,6 +50,12 @@ pub fn eq_at_index<F: Field>(point: &[F], idx: usize) -> F {
 /// Fold variable 0 of a table at `r`: `v'[j] = v[2j] + r (v[2j+1] - v[2j])`.
 /// Small tables run inline on the calling thread; large tables parallelize across worker threads.
 pub fn fold<F: Field>(v: &[F], r: F) -> Vec<F> {
+    if r == F::ZERO {
+        return v.iter().step_by(2).copied().collect();
+    }
+    if r == F::ONE {
+        return v.iter().skip(1).step_by(2).copied().collect();
+    }
     let interpolate = |lo, hi| if lo == hi { lo } else { lo + r * (hi - lo) };
     let half = v.len() / 2;
     if half < (1 << 13) {
@@ -66,13 +72,19 @@ pub fn fold_into<F: Field>(src: &[F], r: F, dst: &mut [F]) {
     par::for_each_chunk_mut(dst, 1 << 13, |off, part| {
         for (k, d) in part.iter_mut().enumerate() {
             let (lo, hi) = (src[2 * (off + k)], src[2 * (off + k) + 1]);
-            *d = if lo == hi { lo } else { lo + r * (hi - lo) };
+            *d = if r == F::ZERO || lo == hi { lo } else if r == F::ONE { hi } else { lo + r * (hi - lo) };
         }
     });
 }
 
 /// [`fold`] of a base-field `Fp` table into `Ext5`.
 pub fn fold_base(v: &[Fp], r: Ext5) -> Vec<Ext5> {
+    if r == Ext5::ZERO {
+        return v.iter().step_by(2).map(|&x| Ext5::from_base(x)).collect();
+    }
+    if r == Ext5::ONE {
+        return v.iter().skip(1).step_by(2).map(|&x| Ext5::from_base(x)).collect();
+    }
     v.chunks_exact(2)
         .map(|p| if p[0] == p[1] { Ext5::from_base(p[0]) } else { r * (p[1] - p[0]) + p[0] })
         .collect()

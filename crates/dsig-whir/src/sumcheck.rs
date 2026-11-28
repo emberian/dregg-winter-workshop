@@ -64,6 +64,12 @@ pub fn dense_message(g: &[Ext5], w: &[Ext5]) -> [Ext5; 2] {
 
 /// Fold variable 0 of a hypercube table at `r`, in parallel.
 pub fn fold_hyper(v: &[Ext5], r: Ext5) -> Vec<Ext5> {
+    if r == Ext5::ZERO {
+        return v.iter().step_by(2).copied().collect();
+    }
+    if r == Ext5::ONE {
+        return v.iter().skip(1).step_by(2).copied().collect();
+    }
     par::map_range(v.len() / 2, 1 << 13, |j| {
         let (lo, hi) = (v[2 * j], v[2 * j + 1]);
         if lo == hi { lo } else { lo + r * (hi - lo) }

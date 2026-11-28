@@ -28,7 +28,7 @@
 //!    sumcheck over `{0,1}^(n_max + 2)` across all fractional channels simultaneously, revealing
 //!    zero per-table sums and zero intermediate GKR tree layers.
 
-use dsig_field::ext5::limb_kronecker_point;
+use dsig_field::ext5::{dot_base, limb_kronecker_point};
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript, poly};
 use dsig_whir::{
@@ -359,9 +359,9 @@ impl LibraPool {
 
 /// `g_slot(x) = sum_l X^l limbs[l][slot]~(pt_u(x, ell))`.
 fn eval_libra_slot(limbs: &[Vec<Fp>; 5], slot: usize, x: Ext5, ell: usize) -> Ext5 {
-    let pt = power_point_4(x, ell);
-    let cells = (slot << LIBRA_SLOT_VARS)..((slot + 1) << LIBRA_SLOT_VARS);
-    combine_ext5_limbs(&core::array::from_fn(|l| poly::mle_eval_base(&limbs[l][cells.clone()], &pt)))
+    let weights = poly::eq_table(&power_point_4(x, ell));
+    let start = slot << LIBRA_SLOT_VARS;
+    combine_ext5_limbs(&core::array::from_fn(|l| dot_base(&weights, &limbs[l][start..start + 16])))
 }
 
 /// The WHIR claim on the Libra commitment that opens `g_slot(r_i)` and nothing else.
@@ -391,12 +391,33 @@ fn combine_ext5_limbs(limb_vals: &[Ext5; 5]) -> Ext5 {
     total
 }
 
+fn eval_line(
+    lo: &[Ext5],
+    step: &[Ext5],
+    degree: usize,
+    f: impl Fn(&[Ext5]) -> Ext5,
+    out: &mut [Ext5],
+    work: &mut [Ext5],
+) {
+    let k = lo.len();
+    for x in 0..=degree {
+        for c in 0..k {
+            work[x * k + c] = if x == 0 { lo[c] } else { work[(x - 1) * k + c] + step[c] };
+        }
+    }
+    for x in 0..=degree {
+        if x != 1 {
+            out[x] += f(&work[x * k..(x + 1) * k]);
+        }
+    }
+}
+
 /// Run a Libra-masked `m`-round sumcheck on `sum_x f(T_0(x), ..., T_{k-1}(x)) = 0`, pushing one
 /// [`libra_claim`] per round onto `libra_claims`.
 fn prove_masked_sumcheck(
     mut tables: Vec<Vec<Ext5>>,
     raw_deg: usize,
-    f: impl Fn(&[Ext5]) -> Ext5 + Sync,
+    f: impl Fn(&[Ext5], &[Ext5], usize, &mut [Ext5], &mut [Ext5]) + Sync,
     pool: &mut LibraPool,
     whir_vars: usize,
     libra_claims: &mut Vec<(Vec<Ext5>, Ext5)>,
@@ -433,27 +454,27 @@ fn prove_masked_sumcheck(
         let mut f_evals = dsig_field::par::fold_range(
             half,
             256,
-            || (vec![Ext5::ZERO; d_zk + 1], vec![Ext5::ZERO; k], vec![Ext5::ZERO; k]),
-            |(mut acc, mut cur, mut step), j| {
+            || {
+                (
+                    vec![Ext5::ZERO; d_zk + 1],
+                    vec![Ext5::ZERO; k],
+                    vec![Ext5::ZERO; k],
+                    vec![Ext5::ZERO; (raw_deg + 1) * (k + 1)],
+                )
+            },
+            |(mut acc, mut lo, mut step, mut work), j| {
                 for (ti, tab) in tabs.iter().enumerate() {
-                    cur[ti] = tab[2 * j];
+                    lo[ti] = tab[2 * j];
                     step[ti] = tab[2 * j + 1] - tab[2 * j];
                 }
-                for x in 0..=raw_deg {
-                    if x != 1 {
-                        acc[x] += f(&cur);
-                    }
-                    for ti in 0..k {
-                        cur[ti] += step[ti];
-                    }
-                }
-                (acc, cur, step)
+                f(&lo, &step, raw_deg, &mut acc, &mut work);
+                (acc, lo, step, work)
             },
-            |(mut a, c, s), (b, _, _)| {
+            |(mut a, c, s, w), (b, _, _, _)| {
                 for (x, y) in a.iter_mut().zip(b) {
                     *x += y;
                 }
-                (a, c, s)
+                (a, c, s, w)
             },
         )
         .0;
@@ -711,7 +732,7 @@ pub fn prove_zk(
         let (point, finals, sc) = prove_masked_sumcheck(
             tables,
             raw_deg,
-            |v| v[0] * v[1] * protocol::gate_combination(desc, &zc.gates, &gpows, |c| v[2 + slot[c]]),
+            |lo, step, degree, out, work| protocol::gate_line(desc, zc, &gpows, &slot, lo, step, degree, out, work),
             &mut pool,
             libra_wvars,
             &mut libra_whir_claims,
@@ -761,15 +782,24 @@ pub fn prove_zk(
         let (point, finals, sc) = prove_masked_sumcheck(
             tables,
             raw_deg,
-            |v| {
-                let mut s = Ext5::ZERO;
-                for (ti_local, &(b, k)) in g.terms.iter().enumerate() {
-                    let term = &desc.buses()[b].terms()[k];
-                    let (_, den) = protocol::leaf(term, alpha, &bpows, |c| v[2 + slot[c]]);
-                    let psi_v = v[psi_start_in_tabs + ti_local];
-                    s += ipows[ti_local] * (den * psi_v - Ext5::ONE);
-                }
-                v[0] * v[1] * s
+            |lo, step, degree, out, work| {
+                eval_line(
+                    lo,
+                    step,
+                    degree,
+                    |v| {
+                        let mut s = Ext5::ZERO;
+                        for (ti_local, &(b, k)) in g.terms.iter().enumerate() {
+                            let term = &desc.buses()[b].terms()[k];
+                            let (_, den) = protocol::leaf(term, alpha, &bpows, |c| v[2 + slot[c]]);
+                            let psi_v = v[psi_start_in_tabs + ti_local];
+                            s += ipows[ti_local] * (den * psi_v - Ext5::ONE);
+                        }
+                        v[0] * v[1] * s
+                    },
+                    out,
+                    work,
+                )
             },
             &mut pool,
             libra_wvars,
@@ -860,12 +890,21 @@ pub fn prove_zk(
         let (pt_bus, _, sc) = prove_masked_sumcheck(
             tables,
             raw_deg,
-            |v| {
-                let mut s = Ext5::ZERO;
-                for (idx, &w) in weights.iter().enumerate() {
-                    s += w * v[1 + 2 * idx] * v[2 + 2 * idx];
-                }
-                v[0] * s
+            |lo, step, degree, out, work| {
+                eval_line(
+                    lo,
+                    step,
+                    degree,
+                    |v| {
+                        let mut s = Ext5::ZERO;
+                        for (idx, &w) in weights.iter().enumerate() {
+                            s += w * v[1 + 2 * idx] * v[2 + 2 * idx];
+                        }
+                        v[0] * s
+                    },
+                    out,
+                    work,
+                )
             },
             &mut pool,
             libra_wvars,
@@ -1291,7 +1330,7 @@ mod tests {
             let (point, finals, sc) = prove_masked_sumcheck(
                 vec![table],
                 raw_deg,
-                |v| v[0],
+                |lo, step, degree, out, work| eval_line(lo, step, degree, |v| v[0], out, work),
                 &mut pool,
                 wvars,
                 &mut p_claims,
