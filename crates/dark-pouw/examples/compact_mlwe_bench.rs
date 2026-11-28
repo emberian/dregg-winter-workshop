@@ -3,7 +3,7 @@
 //! `cargo run --release --example compact_mlwe_bench [K N T]`
 
 use dark_pouw::compact_mlwe::{CompactMlweKey, CompactWeightHint, D_LWE};
-use dark_pouw::subring_ct_pt::{SubringPt6Ctx, PRIMES6_PT};
+use dark_pouw::proof_freivalds::settle_integer_gemm;
 use dark_pouw::xof::{SeedSource, Ts};
 use std::time::Instant;
 
@@ -41,10 +41,9 @@ fn main() {
     let ct = key.encrypt_3custodian_shares(&m_sh, t_tok, &seeds).unwrap();
     let t_enc = t0.elapsed();
 
-    // Honest miner output: the `T` active rows of `B * W` in the 6 residue planes.
+    // Honest miner output: the `T` active rows of `B * W`, settled publicly before decryption.
     let half = dark_pouw::subring_ct_pt::Q_PT6 / 2;
-    let q = dark_pouw::subring_ct_pt::Q_PT6 as i64;
-    let bc: Vec<i64> = ct.b_body.iter().map(|&v| if v > half { v as i64 - q } else { v as i64 }).collect();
+    let bc = ct.centered_padded(t_tok);
     let mut y = vec![0i128; t_tok * n];
     for i in 0..t_tok {
         for l in 0..k {
@@ -54,11 +53,11 @@ fn main() {
             }
         }
     }
-    let planes: Vec<Vec<u32>> =
-        PRIMES6_PT.iter().map(|&p| y.iter().map(|&v| v.rem_euclid(p as i128) as u32).collect()).collect();
-    let ctx = SubringPt6Ctx::new();
     let t0 = Instant::now();
-    let dec = ct.distributed_decrypt_active_rows_3pc(&ctx, &hints, &planes, n, &seeds);
+    let settled = settle_integer_gemm(&bc, &w, &y, t_tok, k, n, half, &[0u8; 32]).expect("honest product settles");
+    let t_settle = t0.elapsed();
+    let t0 = Instant::now();
+    let dec = ct.distributed_decrypt_active_rows_3pc(&hints, &settled, n, &seeds).expect("own token");
     let t_dec = t0.elapsed();
 
     const P61: u128 = hfhss_benches::P61 as u128;
@@ -73,10 +72,11 @@ fn main() {
     }
     let hint_mb = 3.0 * (D_LWE * n * 4) as f64 / 1e6;
     println!(
-        "D_LWE={D_LWE} K={k} N={n} T={t_tok}: keygen {:.1} ms, hints {:.1} ms ({hint_mb:.1} MB), encrypt {:.1} ms, decrypt {:.1} ms, mismatches {bad}",
+        "D_LWE={D_LWE} K={k} N={n} T={t_tok}: keygen {:.1} ms, hints {:.1} ms ({hint_mb:.1} MB), encrypt {:.1} ms, settle {:.1} ms, decrypt {:.1} ms, mismatches {bad}",
         t_keygen.as_secs_f64() * 1e3,
         t_hint.as_secs_f64() * 1e3,
         t_enc.as_secs_f64() * 1e3,
+        t_settle.as_secs_f64() * 1e3,
         t_dec.as_secs_f64() * 1e3
     );
     let mut h = Ts::new(0x55);

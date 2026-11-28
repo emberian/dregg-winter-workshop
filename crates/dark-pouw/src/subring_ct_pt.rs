@@ -12,16 +12,31 @@
 //!   rounds inside `[-Delta/4, Delta/4)`; its correctness is statistical, enforced per call by `dec_noise_tail_log2`.
 //! - Every encryption draws `seed_a` and its noise seeds from a `SeedSource` and takes a fresh per-key batch index.
 
+use crate::barrett::Barrett;
 use crate::field::Prime;
-use crate::par::par_map;
+use crate::par::{par_chunks_mut, par_map};
+use crate::proof_freivalds::{signed_operand_digest, weight_digest_i8, Settled, SettledRelation, SettlementMismatch};
 use crate::xof::{ds, BatchCounter, Digest, FieldStream, SeedSource, Ts};
 use hfhss_benches::{add_p61, mul_p61, reduce_p61_u128, sub_p61, NegacyclicNtt, C127_DEG, P61};
 
 pub const PRIMES6_PT: [u32; 6] = [251, 241, 239, 233, 229, 227];
 pub const Q_PT6: u64 = 251 * 241 * 239 * 233 * 229 * 227; // 175,107,974,924,611 (~2^47.315)
 pub const NY_PT: usize = 128;
-pub const RING_N_PT: usize = C127_DEG * NY_PT; // 2,304; gcd(256, 127) = 1 (zero splitting, lambda >= 138b!)
+/// `2,304`; `gcd(256, 127) = 1` (zero splitting). At `Q_PT6`, one corrupt custodian, this set estimates to
+/// 128.1 bits classical (`validation/concrete_lattice_estimator.py`): 0.1 bit of margin over 128.
+pub const RING_N_PT: usize = C127_DEG * NY_PT;
 pub const DELTA_PT6: u64 = 1u64 << 20;         // 1,048,576: 0 worst-case INT8xINT8 failures at K <= 4096!
+/// Division-free reduction modulo `Q_PT6` for `|x| < 2^96`.
+const BQPT6: Barrett = Barrett::new(Q_PT6);
+/// `|(s * x)_Z| <= 128 * 18 * 2 * (Q_PT6 / 2)` for every ring product formed by [`SubringPt6Ctx::mul_mod_qpt6`].
+const RING_PRODUCT_BOUND: u64 = 128 * 18 * 2 * (Q_PT6 / 2);
+const _: () = assert!(RING_PRODUCT_BOUND < P61 / 2);
+
+/// Residue mod `P61` of `v in [0, Q_PT6)` read as its centered representative (`v - Q_PT6` above `Q_PT6 / 2`).
+#[inline(always)]
+fn centered_qpt6_mod_p61(v: u64) -> u64 {
+    v + (P61 - Q_PT6) * ((v > Q_PT6 / 2) as u64)
+}
 
 pub struct SubringPt6Ctx {
     fwd: [[u64; C127_DEG]; C127_DEG],
@@ -54,19 +69,29 @@ impl SubringPt6Ctx {
         self.primes.to_vec()
     }
 
-    pub fn eval_ternary(&self, s_signed: &[i8]) -> Vec<u64> {
-        assert_eq!(s_signed.len(), RING_N_PT);
-        let mut out = vec![0u64; RING_N_PT];
-        for y in 0..NY_PT {
-            for l in 0..C127_DEG {
-                let mut acc = 0i128;
-                for w in 0..C127_DEG {
-                    acc += (self.fwd[l][w] as i128) * (s_signed[w * NY_PT + y] as i128);
-                }
-                let rem = acc.rem_euclid(P61 as i128) as u64;
-                out[l * NY_PT + y] = self.ntt.ctx.to_mont(rem);
+    /// `fwd * x` per `Y`-slot for `x` given as residues mod `P61`, `[w][y]` row-major. Every product is below
+    /// `P61^2 < 2^122`, so the 18-term sum stays in `u128` and reduces once.
+    fn forward_slots(&self, x_res: &[u64]) -> Vec<u64> {
+        let mut x_yw = vec![0u64; RING_N_PT];
+        for (w, row) in x_res.chunks_exact(NY_PT).enumerate() {
+            for (y, &v) in row.iter().enumerate() {
+                x_yw[y * C127_DEG + w] = v;
             }
         }
+        let mut out = vec![0u64; RING_N_PT];
+        for (y, xr) in x_yw.chunks_exact(C127_DEG).enumerate() {
+            for (l, f_row) in self.fwd.iter().enumerate() {
+                let acc: u128 = f_row.iter().zip(xr).map(|(&f, &x)| (f as u128) * (x as u128)).sum();
+                out[l * NY_PT + y] = self.ntt.ctx.to_mont(reduce_p61_u128(acc));
+            }
+        }
+        out
+    }
+
+    pub fn eval_ternary(&self, s_signed: &[i8]) -> Vec<u64> {
+        assert_eq!(s_signed.len(), RING_N_PT);
+        let s_res: Vec<u64> = s_signed.iter().map(|&v| (v as i64 + ((v as i64 >> 63) & P61 as i64)) as u64).collect();
+        let mut out = self.forward_slots(&s_res);
         for l in 0..C127_DEG {
             self.ntt.forward(&mut out[l * NY_PT..(l + 1) * NY_PT]);
         }
@@ -77,19 +102,10 @@ impl SubringPt6Ctx {
     /// (`|(s * x)_Z| <= 128 * 18 * 2 * (Q_PT6 / 2) = 4.03e17 < P61 / 2 = 1.14e18` -> zero P61 wrap!).
     pub fn mul_mod_qpt6(&self, s_eval: &[u64], x_qpt6: &[u64]) -> Vec<u64> {
         assert_eq!(x_qpt6.len(), RING_N_PT);
-        let half = Q_PT6 / 2;
-        let mut e = vec![0u64; RING_N_PT];
-        for y in 0..NY_PT {
-            for l in 0..C127_DEG {
-                let mut acc = 0i128;
-                for w in 0..C127_DEG {
-                    let xv = x_qpt6[w * NY_PT + y];
-                    let xc = if xv > half { (xv as i128) - (Q_PT6 as i128) } else { xv as i128 };
-                    acc += (self.fwd[l][w] as i128) * xc;
-                }
-                e[l * NY_PT + y] = self.ntt.ctx.to_mont(acc.rem_euclid(P61 as i128) as u64);
-            }
-        }
+        // `fwd` entries are full-size residues mod `P61`, so the forward sums need a true reduction; the
+        // `P61 / 2` bound above applies only to the integer product recovered after the inverse transform.
+        let x_res: Vec<u64> = x_qpt6.iter().map(|&v| centered_qpt6_mod_p61(v)).collect();
+        let mut e = self.forward_slots(&x_res);
         for l in 0..C127_DEG {
             self.ntt.forward(&mut e[l * NY_PT..(l + 1) * NY_PT]);
         }
@@ -110,8 +126,9 @@ impl SubringPt6Ctx {
                     acc += (self.inv[w][l] as u128) * (e[l * NY_PT + y] as u128);
                 }
                 let p_rep = reduce_p61_u128(acc);
-                let z_int = if p_rep > P61 / 2 { (p_rep as i128) - (P61 as i128) } else { p_rep as i128 };
-                out[w * NY_PT + y] = z_int.rem_euclid(Q_PT6 as i128) as u64;
+                let z_int = p_rep as i64 - (P61 as i64) * ((p_rep > P61 / 2) as i64);
+                debug_assert!(z_int.unsigned_abs() <= RING_PRODUCT_BOUND, "ring product left its P61 / 2 lift window");
+                out[w * NY_PT + y] = BQPT6.reduce_i64(z_int);
             }
         }
         out
@@ -247,14 +264,51 @@ impl SeededPt6ActCt {
         (planes, rows_pad)
     }
 
+    /// The miner's stacked left operand `[B; A_cols; 0]` (`rows >= b_tok + RING_N_PT` rows, `K` columns), centered
+    /// to `|v| <= (Q_PT6 - 1) / 2`: the `A` of the integer settlement.
+    pub fn stacked_centered(&self, rows: usize) -> Vec<i64> {
+        assert!(rows >= self.b_tok + RING_N_PT);
+        let k = self.k;
+        let cen = |v: u64| v as i64 - (Q_PT6 as i64) * ((v > Q_PT6 / 2) as i64);
+        let mut out = vec![0i64; rows * k];
+        for (dst, &v) in out.iter_mut().zip(&self.b_body) {
+            *dst = cen(v);
+        }
+        for (col, acol) in self.a_cols().iter().enumerate() {
+            for (l, &v) in acol.iter().enumerate() {
+                out[(self.b_tok + l) * k + col] = cen(v);
+            }
+        }
+        out
+    }
+
+    /// Checks that `settled` is the integer settlement of exactly this ciphertext's stacked operand (any zero
+    /// padding) times `w_int8`; returns the settled `(rows, N)` and `Y mod Q_PT6` for the unpadded rows.
+    fn settled_phase(&self, settled: &Settled<Vec<i128>>, w_int8: &[i8]) -> Result<(usize, Vec<u64>), SettlementMismatch> {
+        let st = settled.statement();
+        let raw_rows = self.b_tok + RING_N_PT;
+        if st.relation != SettledRelation::IntegerGemm || st.k != self.k || st.m < raw_rows || st.a_abs_max != Q_PT6 / 2
+            || w_int8.len() != self.k * st.n
+        {
+            return Err(SettlementMismatch::Shape);
+        }
+        if weight_digest_i8(w_int8, self.k, st.n) != st.w_digest {
+            return Err(SettlementMismatch::Weight);
+        }
+        if signed_operand_digest(&self.stacked_centered(st.m), st.m, self.k, st.a_abs_max) != st.a_digest {
+            return Err(SettlementMismatch::Ciphertext);
+        }
+        // `|Y| <= K * (Q_PT6 - 1) / 2 * 127 < 2^96`, inside the Barrett input range.
+        let y = settled.value();
+        Ok((st.n, par_map(raw_rows * st.n, |idx| BQPT6.reduce_i128(y[idx]))))
+    }
+
+    /// Single-key decryption of a settled `Y = [B; A_cols; 0] * W`. Refuses a token whose statement is not this
+    /// ciphertext times `w_int8` before any key work.
     pub fn decrypt_6planes(
-        &self, ctx: &SubringPt6Ctx, sk: &Pt6SecretKey, c_planes: &[Vec<u32>], rows_pad: usize, n: usize,
-    ) -> (Vec<i64>, u64) {
-        assert_eq!(c_planes.len(), 6);
-        let c_q = par_map(rows_pad * n, |idx| {
-            let res: [u32; 6] = std::array::from_fn(|t| c_planes[t][idx]);
-            ctx.crt6_reconstruct(&res)
-        });
+        &self, ctx: &SubringPt6Ctx, sk: &Pt6SecretKey, settled: &Settled<Vec<i128>>, w_int8: &[i8],
+    ) -> Result<(Vec<i64>, u64), SettlementMismatch> {
+        let (n, c_q) = self.settled_phase(settled, w_int8)?;
         let sa_cols = par_map(n, |j| {
             let ca: Vec<u64> = (0..RING_N_PT).map(|l| c_q[(self.b_tok + l) * n + j]).collect();
             ctx.mul_mod_qpt6(&sk.s_eval, &ca)
@@ -273,7 +327,7 @@ impl SeededPt6ActCt {
                 out[i * n + j] = msg as i64;
             }
         }
-        (out, max_err)
+        Ok((out, max_err))
     }
 }
 
@@ -537,8 +591,10 @@ impl SeededPt6ActCt {
                 for (row, dst) in b_col.iter_mut().enumerate() {
                     let e_p = if ste.next_mod(4) == 0 { (ste.next_mod(2) as i128) * 2 - 1 } else { 0 };
                     let msg_p = (m_shares[row * k + col][p] as i128) * (DELTA_PT6 as i128);
-                    let part = (msg_p + e_p - (sa_p[row] as i128)).rem_euclid(Q_PT6 as i128) as u64;
-                    *dst = (*dst + part) % Q_PT6;
+                    // `|msg_p| < 2^84`, inside the `2^96` Barrett range.
+                    let part = BQPT6.reduce_i128(msg_p + e_p - (sa_p[row] as i128));
+                    let sum = *dst + part;
+                    *dst = if sum >= Q_PT6 { sum - Q_PT6 } else { sum };
                 }
             }
             b_col
@@ -553,25 +609,22 @@ impl SeededPt6ActCt {
     }
 
     /// 3-Custodian Distributed Decryption (`c_b + s_p * c_a` + rotating-dealer `Z_{Q_PT6} -> Z -> F_{p61}`
-    /// joint rounding) to 3-of-3 `Fp61` shares of the message, for messages in `[DEC_MSG_MIN, DEC_MSG_MAX]`.
+    /// joint rounding) to 3-of-3 `Fp61` shares of the message, for messages in `[DEC_MSG_MIN, DEC_MSG_MAX]`, of a
+    /// settled `Y = [B; A_cols; 0] * W`. Refuses a token whose statement is not this ciphertext times `w_int8`
+    /// before any custodian work.
     pub fn distributed_decrypt_6planes_3pc(
         &self,
         ctx: &SubringPt6Ctx,
         keys: &Pt6CustodianKeys,
-        c_planes: &[Vec<u32>],
-        rows_pad: usize,
-        n: usize,
+        settled: &Settled<Vec<i128>>,
+        w_int8: &[i8],
         seeds: &SeedSource,
-    ) -> Vec<[u64; 3]> {
-        assert_eq!(c_planes.len(), 6);
+    ) -> Result<Vec<[u64; 3]>, SettlementMismatch> {
+        let (n, c_q) = self.settled_phase(settled, w_int8)?;
         assert_dec_noise_budget(self.k, self.b_tok * n);
         let inv_delta = inv_delta_p61();
         let mask_seed = dec_mask_seed(seeds, b"pt6-3pc/dec-mask", &self.seed_a, self.batch);
 
-        let c_q = par_map(rows_pad * n, |idx| {
-            let res: [u32; 6] = std::array::from_fn(|t| c_planes[t][idx]);
-            ctx.crt6_reconstruct(&res)
-        });
         let sa_by_col = par_map(n, |j| {
             let ca: Vec<u64> = (0..RING_N_PT).map(|l| c_q[(self.b_tok + l) * n + j]).collect();
             [
@@ -581,14 +634,74 @@ impl SeededPt6ActCt {
             ]
         });
 
-        par_map(self.b_tok * n, |idx| {
-            let (i, j) = (idx / n, idx % n);
-            let u_arr = [offset_share0((c_q[idx] + sa_by_col[j][0][i]) % Q_PT6), sa_by_col[j][1][i], sa_by_col[j][2][i]];
+        // One `TurboSHAKE256` reader pair per 64 entries.
+        let mut out = vec![[0u64; 3]; self.b_tok * n];
+        par_chunks_mut(&mut out, 64, |blk, chunk| {
             let mut hq = Ts::new(ds::NOISE);
-            hq.absorb(&mask_seed).absorb(b"pt6_dist_qpt6").absorb_u64(idx as u64);
+            hq.absorb(&mask_seed).absorb(b"pt6_dist_qpt6_blk").absorb_u64(blk as u64);
+            let mut stq = hq.reader();
             let mut hp = Ts::new(ds::NOISE);
-            hp.absorb(&mask_seed).absorb(b"pt6_dist_po2").absorb_u64(idx as u64);
-            joint_round_entry(idx, u_arr, &mut hq.reader(), &mut hp.reader(), inv_delta)
-        })
+            hp.absorb(&mask_seed).absorb(b"pt6_dist_po2_blk").absorb_u64(blk as u64);
+            let mut stp = hp.reader();
+            for (off, dst) in chunk.iter_mut().enumerate() {
+                let idx = blk * 64 + off;
+                let (i, j) = (idx / n, idx % n);
+                let ph = c_q[idx] + sa_by_col[j][0][i];
+                let u_arr = [offset_share0(if ph >= Q_PT6 { ph - Q_PT6 } else { ph }), sa_by_col[j][1][i], sa_by_col[j][2][i]];
+                *dst = joint_round_entry(idx, u_arr, &mut stq, &mut stp, inv_delta);
+            }
+        });
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest_u64s(vals: &[u64]) -> String {
+        let mut h = Ts::new(ds::LEAF);
+        for v in vals {
+            h.absorb(&v.to_le_bytes());
+        }
+        h.digest().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Fixed-seed key evaluations, one ring product over edge and uniform inputs, and a 3-custodian
+    /// encryption, pinned byte for byte.
+    #[test]
+    fn ring_eval_product_and_encrypt_bytes_pinned() {
+        let ctx = SubringPt6Ctx::new();
+        let seeds = SeedSource::FixedForBenchmark(b"pt6-byte-pin");
+        let keys = keygen_pt6_3custodian(&ctx, &seeds);
+        let s_eval: Vec<u64> = keys.shares.iter().flat_map(|s| s.s_eval.iter().copied()).collect();
+        let mut st = {
+            let mut h = Ts::new(ds::SEED);
+            h.absorb(b"pt6-byte-pin/x");
+            h.reader()
+        };
+        let half = Q_PT6 / 2;
+        let mut x: Vec<u64> = (0..RING_N_PT).map(|_| st.next_below(Q_PT6)).collect();
+        for (i, v) in [0, 1, half - 1, half, half + 1, Q_PT6 - 1].into_iter().enumerate() {
+            x[i * 97] = v;
+        }
+        let prod = ctx.mul_mod_qpt6(&keys.shares[1].s_eval, &x);
+        let (b_tok, k) = (5usize, 16usize);
+        let m_shares: Vec<[i64; 3]> = (0..b_tok * k)
+            .map(|i| {
+                let (a, b) = ((st.next_u64() >> 21) as i64 - (1 << 42), (st.next_u64() >> 21) as i64 - (1 << 42));
+                [a, b, (i as i64 % 255) - 127 - a - b]
+            })
+            .collect();
+        let ct = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &m_shares, b_tok, k, &seeds);
+        let got = [digest_u64s(&s_eval), digest_u64s(&prod), digest_u64s(&ct.b_body)];
+        let want = [
+            "866706de37512452c68998e745ec3b854e8faaac1daa1dee9ae5ad68e8f8924f",
+            "0d45c3e6ebc364d35c95ca3f5555a75d39797e18708c1231d66e84b0a12c3858",
+            "a92547e380a444b19d148351ddede7d0dd41a3d2bd5f0b68de804540a390be91",
+        ];
+        for (name, (g, w)) in ["key evaluations", "ring product", "ciphertext"].iter().zip(got.iter().zip(want)) {
+            assert_eq!(g, w, "{name} bytes changed");
+        }
     }
 }

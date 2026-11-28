@@ -11,7 +11,7 @@ use dark_pouw::par::{num_threads, par_map, set_num_threads};
 use dark_pouw::pouw::*;
 use dark_pouw::proof_freivalds::*;
 use dark_pouw::ring_fhe::{keygen_filtered, RingCtx, SeededActCt};
-use dark_pouw::subring_ct_pt::{keygen_pt6, SeededPt6ActCt, SubringPt6Ctx, DELTA_PT6};
+use dark_pouw::subring_ct_pt::{keygen_pt6, SeededPt6ActCt, SubringPt6Ctx, DELTA_PT6, PRIMES6_PT, Q_PT6};
 use dark_pouw::xof::{ds, SeedSource, Ts, RATE};
 use dark_pouw::{crt_mod_p61, primes18, slice_planes};
 use hfhss_benches::{SplitMix64, P61};
@@ -138,10 +138,16 @@ fn bench_e2e_tiers(quick: bool) {
     let h1 = Header { sigma: [0x81u8; 32], eta: 1, root: job1.root() };
     let (_, t_bare1) = ms(|| par_map(6, |t| bare_plane(&job1, t)));
     let (outs1, t_hon1) = ms(|| par_map(6, |t| solve_plane_honest(&job1, &h1, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, true).0));
-    let ((_, err1), t_dec1) = ms(|| ct1.decrypt_6planes(&ctx1, &sk1, &outs1, rpad1, n1));
+    // Settlement needs the exact integer product (a deployment mines three more planes for it, as the Qwen3.5
+    // end-to-end does); here it is computed directly and checked against the six mined planes.
+    let a_st1 = ct1.stacked_centered(rpad1);
+    let x1_int = exact_int_gemm(&a_st1, &w1, rpad1, k1, n1);
+    assert!(PRIMES6_PT.iter().zip(&outs1).all(|(&p, pl)| pl.iter().zip(&x1_int).all(|(&r, &x)| r as i128 == x.rem_euclid(p as i128))));
+    let (settled1, t_set1) = ms(|| settle_integer_gemm(&a_st1, &w1, &x1_int, rpad1, k1, n1, Q_PT6 / 2, &job1.root()).expect("honest product settles"));
+    let ((_, err1), t_dec1) = ms(|| ct1.decrypt_6planes(&ctx1, &sk1, &settled1, &w1).expect("own token"));
     assert!(err1 < DELTA_PT6 / 2);
     println!(
-        "Tier-1 C_127^(7) 6-Plane (`ct x pub W`, {bt1}x{k1}x{n1}, r={r1}, rows_pad={rpad1}, sk_l1={}): WAN {:.2} MiB (vs {:.2} MiB unseeded, {:.2}x; W=0B!), enc {t_enc1:.1}ms, exp {t_exp1:.1}ms, com {t_com1:.1}ms, bare {t_bare1:.1}ms, solve {t_hon1:.1}ms ({:.1}%), dec {t_dec1:.1}ms, max_err={err1}/{}",
+        "Tier-1 C_127^(7) 6-Plane (`ct x pub W`, {bt1}x{k1}x{n1}, r={r1}, rows_pad={rpad1}, sk_l1={}): WAN {:.2} MiB (vs {:.2} MiB unseeded, {:.2}x; W=0B!), enc {t_enc1:.1}ms, exp {t_exp1:.1}ms, com {t_com1:.1}ms, bare {t_bare1:.1}ms, solve {t_hon1:.1}ms ({:.1}%), settle {t_set1:.1}ms, dec {t_dec1:.1}ms, max_err={err1}/{}",
         sk1.l1_norm, ct1.wan_bytes() as f64 / 1048576.0, ct1.unseeded_wan_bytes() as f64 / 1048576.0,
         ct1.unseeded_wan_bytes() as f64 / ct1.wan_bytes() as f64, (t_hon1 / t_bare1 - 1.0) * 100.0, DELTA_PT6 / 2
     );
@@ -161,9 +167,10 @@ fn bench_e2e_tiers(quick: bool) {
     let (_, t_bare2) = ms(|| par_map(NUM_PLANES, |t| bare_plane(&job2, t)));
     let (outs2, t_hon2) = ms(|| par_map(NUM_PLANES, |t| solve_plane_honest(&job2, &h2, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, true).0));
     let (cq, t_crt2) = ms(|| crt_mod_p61(&outs2, &crt));
-    let (f_ok, t_frv2) = ms(|| freivalds_mod_p61_ext5(&xq, &wq, &cq, rpad2, k2, n2, &job2.root()));
-    assert!(f_ok);
-    let ((_, err2), t_dec2) = ms(|| ct2.decrypt(&ctx2, &sk2, &cq, rpad2, n2));
+    let w2_i8: Vec<i8> = w2.iter().map(|&v| v as i8).collect();
+    let (settled2, t_frv2) = ms(|| settle_gemm_mod_p61(&xq, &w2_i8, &cq, rpad2, k2, n2, &job2.root()));
+    let settled2 = settled2.expect("honest product settles");
+    let ((_, err2), t_dec2) = ms(|| ct2.decrypt(&ctx2, &sk2, &settled2, &w2_i8).expect("own token"));
     assert!(err2 < (1u64 << 29));
     println!(
         "Tier-2 C_127^(7) 18-Plane (`p61`, {bt2}x{k2}x{n2}, r={r2}, rows_pad={rpad2}, sk_l1={}): WAN {:.2} MiB (vs {:.2} MiB unseeded, {:.2}x), enc {t_enc2:.1}ms, exp {t_exp2:.1}ms, slice {t_sl2:.1}ms, com {t_com2:.1}ms, bare {t_bare2:.1}ms, solve {t_hon2:.1}ms ({:.1}%), CRT {t_crt2:.1}ms, Freivalds_Ext5 {t_frv2:.2}ms, dec {t_dec2:.1}ms",

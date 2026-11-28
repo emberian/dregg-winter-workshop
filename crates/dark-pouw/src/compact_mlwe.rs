@@ -3,10 +3,13 @@
 //!   - Encrypts short activation batches `X in Z^{T x K}` (`T` tokens) as `B = A * S + Delta * X + E mod Q_PT6`
 //!     (`A in Z_{Q_PT6}^{T x d_LWE}` from public `(seed_a, batch)`, `S = S_0 + S_1 + S_2`, `d_LWE = D_LWE`).
 //!   - Every column of `S` is an LWE secret of dimension `D_LWE` that sees one sample per encrypted row, all
-//!     sharing `A`. A key refuses to encrypt more than `SAMPLE_CAP` rows in total. At `D_LWE = 2304`,
-//!     `log2 Q_PT6 = 47.3`, `sigma_s = 1`, `sigma_e = 0.866` and `m <= SAMPLE_CAP`, the core-SVP estimate
-//!     (`spikes/compact_mlwe_lwe_estimate.py`) is `beta = 456`: 133.2 bits classical, 120.8 bits quantum
-//!     (dual attack; `D_LWE = 2048` gives 113 bits and fails 128-bit, `D_LWE = 4096` gives 283 bits).
+//!     sharing `A`. A key refuses to encrypt more than `SAMPLE_CAP` rows in total. The threat model is one
+//!     corrupt custodian, which strips its own `S_p`, `E_p` and faces two honest shares (`sigma_s = sqrt(2/3)`,
+//!     `sigma_e = sqrt(1/2)`, `P(s_i = 0) = 1/2`). At `D_LWE = 2560`, `log2 Q_PT6 = 47.3` and `m <= SAMPLE_CAP`
+//!     the core-SVP estimate (`spikes/compact_mlwe_lwe_estimate.py`, min over primal uSVP, dual and the
+//!     probability-ordered dual hybrid of ePrint 2026/2117) is 149.5 bits classical, 134.8 bits quantum
+//!     (hybrid, 20 guessed coordinates). The joint key gives 152.3 bits; `D_LWE = 2304` gives 129.7 bits
+//!     one-corrupt, under 2 bits of margin, and `D_LWE = 2048` fails 128-bit.
 //!   - Each custodian `p` precomputes `U_p = S_p * W in Z^{d_LWE x N}` (exact `i32`) once, when `W` loads.
 //!   - The miner computes `Y = B * W` and returns only the `T` active rows (`6 * T * N` bytes, independent of
 //!     `d_LWE`); custodians decrypt them in `O(T * d_LWE * N)` to 3PC shares.
@@ -15,13 +18,14 @@ use crate::barrett::Barrett;
 use crate::field::Prime;
 use crate::limb_gemm::{gemm_at_w, split_limbs_transposed};
 use crate::par::{par_chunks_mut, par_map};
+use crate::proof_freivalds::{signed_operand_digest, weight_digest_i8, Settled, SettledRelation, SettlementMismatch};
 use crate::subring_ct_pt::{
-    assert_dec_noise_budget, dec_mask_seed, inv_delta_p61, joint_round_entry, offset_share0, SubringPt6Ctx, DELTA_PT6,
+    assert_dec_noise_budget, dec_mask_seed, inv_delta_p61, joint_round_entry, offset_share0, DELTA_PT6,
     PRIMES6_PT, Q_PT6,
 };
 use crate::xof::{ds, BatchCounter, Digest, SeedSource, Ts};
 
-pub const D_LWE: usize = 2304;
+pub const D_LWE: usize = 2560;
 /// Total rows one key `S` may ever encrypt (the sample count `m` of the security estimate).
 pub const SAMPLE_CAP: u64 = 1 << 16;
 /// `A < Q_PT6 < 2^48` enters the `i32` kernels as `A = A_hi * 2^A_LIMB + A_lo`.
@@ -128,6 +132,11 @@ impl CompactMlweKey {
     }
 }
 
+#[inline(always)]
+fn centered_qpt6(v: u64) -> i64 {
+    v as i64 - (Q_PT6 as i64) * ((v > Q_PT6 / 2) as i64)
+}
+
 /// Party `p`'s noise stream for row `t`: keyed by its secret `seed_e_p`, bound to `(seed_a, batch, t)`.
 pub fn noise_stream(seed_e_p: &Digest, p: usize, seed_a: &Digest, batch: u64, t: usize) -> crate::xof::FieldStream {
     let mut he = Ts::new(ds::NOISE);
@@ -145,6 +154,8 @@ pub struct CompactWeightHint {
     pub d_lwe: usize,
     pub n: usize,
     pub u_i32: Vec<i32>, // row-major d_lwe x n
+    /// [`weight_digest_i8`] of the `W` this hint was computed from; decryption requires the settled weight to match.
+    pub w_digest: Digest,
 }
 
 impl CompactWeightHint {
@@ -152,6 +163,7 @@ impl CompactWeightHint {
         assert_eq!(w_int8.len(), k * n);
         assert_eq!(key.k, k);
         assert!(k <= MAX_K, "U_p limb products overflow i64 beyond K = {MAX_K}");
+        let w_digest = weight_digest_i8(w_int8, k, n);
         // `S_p` is ternary with `P(0) = 2/3`: each hint row is a signed sum of `~K/3` rows of `W`, taken from
         // per-row `+1` / `-1` index lists so the column loop stays dense and the zero rows cost nothing.
         std::array::from_fn(|p| {
@@ -188,7 +200,7 @@ impl CompactWeightHint {
                     }
                 }
             });
-            Self { d_lwe: D_LWE, n, u_i32 }
+            Self { d_lwe: D_LWE, n, u_i32, w_digest }
         })
     }
 }
@@ -234,9 +246,8 @@ impl CompactMlweActCt {
         let len = m_pad * self.k;
         let mut planes: Vec<Vec<u8>> = (0..primes.len()).map(|_| vec![0u8; len]).collect();
         let mut b_centered = vec![0i64; len];
-        let half = Q_PT6 / 2;
         for (idx, &v) in self.b_body.iter().enumerate() {
-            let vc = if v > half { (v as i64) - (Q_PT6 as i64) } else { v as i64 };
+            let vc = centered_qpt6(v);
             b_centered[idx] = vc;
             for (pl, pr) in planes.iter_mut().zip(primes) {
                 pl[idx] = pr.from_i64(vc) as u8;
@@ -245,25 +256,51 @@ impl CompactMlweActCt {
         (planes, b_centered, m_pad)
     }
 
-    /// `O(T * d_LWE * N)` 3-custodian distributed decryption from only the `T` active rows of `Y = B * W`.
+    /// The centered body (`|b| <= (Q_PT6 - 1) / 2`) zero-padded to `rows >= t_tok` rows, as the miner settles it.
+    pub fn centered_padded(&self, rows: usize) -> Vec<i64> {
+        assert!(rows >= self.t_tok);
+        let mut out = vec![0i64; rows * self.k];
+        for (dst, &v) in out.iter_mut().zip(&self.b_body) {
+            *dst = centered_qpt6(v);
+        }
+        out
+    }
+
+    /// Checks that `settled` is the integer settlement of exactly this ciphertext (any zero padding) times the
+    /// weight behind `hints`.
+    fn check_settled(&self, settled: &Settled<Vec<i128>>, hints: &[CompactWeightHint; 3], n: usize) -> Result<(), SettlementMismatch> {
+        let st = settled.statement();
+        if st.relation != SettledRelation::IntegerGemm || st.k != self.k || st.n != n || st.m < self.t_tok || st.a_abs_max != Q_PT6 / 2 {
+            return Err(SettlementMismatch::Shape);
+        }
+        if hints.iter().any(|h| h.w_digest != st.w_digest) {
+            return Err(SettlementMismatch::Weight);
+        }
+        if signed_operand_digest(&self.centered_padded(st.m), st.m, self.k, st.a_abs_max) != st.a_digest {
+            return Err(SettlementMismatch::Ciphertext);
+        }
+        Ok(())
+    }
+
+    /// `O(T * d_LWE * N)` 3-custodian distributed decryption of the `T` active rows of a settled `Y = B * W`.
+    /// Refuses a token whose statement is not this ciphertext (zero-padded to the settled row count) times the
+    /// weight the hints were computed from. `Y mod Q_PT6` is taken from the settled integers themselves.
     pub fn distributed_decrypt_active_rows_3pc(
         &self,
-        ctx: &SubringPt6Ctx,
         hints: &[CompactWeightHint; 3],
-        y_active_planes6: &[Vec<u32>],
+        settled: &Settled<Vec<i128>>,
         n: usize,
         seeds: &SeedSource,
-    ) -> Vec<[u64; 3]> {
-        assert_eq!(y_active_planes6.len(), 6);
+    ) -> Result<Vec<[u64; 3]>, SettlementMismatch> {
+        self.check_settled(settled, hints, n)?;
         let active_len = self.t_tok * n;
-        for pl in y_active_planes6 {
-            assert_eq!(pl.len(), active_len);
-        }
         assert_dec_noise_budget(self.k, active_len);
         let inv_delta = inv_delta_p61();
         let mask_seed = dec_mask_seed(seeds, b"cmlwe/dec-mask", &self.seed_a, self.batch);
 
-        let y_q = par_map(active_len, |idx| ctx.crt6_reconstruct(&std::array::from_fn(|t| y_active_planes6[t][idx])));
+        // `|Y| <= K * (Q_PT6 - 1) / 2 * 127 < 2^96`, inside the Barrett input range.
+        let y = settled.value();
+        let y_q = par_map(active_len, |idx| BQ.reduce_i128(y[idx]));
         assert!(self.k <= MAX_K && hints.iter().all(|h| h.n == n && h.d_lwe == D_LWE));
         let at = a_limbs_t(&expand_a_matrix(&self.seed_a, self.batch, self.t_tok, D_LWE), self.t_tok);
 
@@ -295,7 +332,7 @@ impl CompactMlweActCt {
                 *dst = joint_round_entry(idx, u_arr, &mut stq, &mut stp, inv_delta);
             }
         });
-        out
+        Ok(out)
     }
 }
 
@@ -306,8 +343,27 @@ mod tests {
     #[test]
     fn d_lwe_and_sample_cap_pinned_to_security_estimate() {
         let py = include_str!("../../../spikes/compact_mlwe_lwe_estimate.py");
+        assert_eq!(D_LWE, 2560);
         assert!(py.contains(&format!("D_LWE_DEPLOYED = {D_LWE} ")), "spikes estimator must assert the deployed D_LWE");
         assert_eq!(SAMPLE_CAP, 1 << 16);
         assert!(py.contains("SAMPLE_CAP_DEFAULT = 1 << 16 "));
+        // One-corrupt-custodian min over attacks at (Q_PT6, D_LWE, SAMPLE_CAP); the script re-derives and
+        // asserts these, so moving D_LWE or the share distributions without re-running it fails here.
+        assert!(py.contains("ONE_CORRUPT_CLASSICAL_BITS = 149.5\n"));
+        assert!(py.contains("ONE_CORRUPT_QUANTUM_BITS = 134.8\n"));
+        // The script models exactly the distributions `keygen_3custodian` and `sample_noise` draw.
+        assert!(py.contains("SHARE_PMF = {-1: 1 / 6, 0: 2 / 3, 1: 1 / 6}"));
+        assert!(py.contains("NOISE_PMF = {-1: 1 / 8, 0: 3 / 4, 1: 1 / 8}"));
+    }
+
+    #[test]
+    fn d_lwe_keeps_kernel_bounds() {
+        assert_eq!(D_LWE % HINT_ROWS, 0);
+        // encrypt: per-limb sums `< D_LWE * 2^A_LIMB < 2^36`, `|A S_p| < D_LWE * Q_PT6 < 2^60`
+        assert!((D_LWE as u128) << A_LIMB < 1u128 << 36);
+        assert!((D_LWE as u128) * (Q_PT6 as u128) < 1u128 << 60);
+        // decrypt: `D_LWE * 2^A_LIMB * MAX_K * 128 < 2^63`, and `MAX_K` still covers every deployed `K`
+        assert!((D_LWE as u128) * (1u128 << A_LIMB) * (MAX_K as u128) * 128 < 1u128 << 63);
+        assert_eq!(MAX_K, 1_677_721);
     }
 }

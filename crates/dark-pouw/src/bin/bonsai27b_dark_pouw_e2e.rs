@@ -420,7 +420,8 @@ fn dark_forward(
 
     // 6. Distributed decryption.
     let t6 = Instant::now();
-    let (m_gu, dec_ms, _round_ms) = distributed_decrypt5(&ct_gu, &c.hints_gu, &out_gu.y5, &c.w_gu, &plan_gu, &seeds);
+    let (m_gu, dec_ms, _round_ms) = distributed_decrypt5(&ct_gu, &c.hints_gu, &out_gu.settled, &c.w_gu, &plan_gu, &seeds)
+        .expect("settled token matches the ciphertext");
     rep.stage("decrypt_gu_3pc", ms_since(t6));
     rep.msg_util_gu = m_gu.iter().map(|s| open_fp61(s).unsigned_abs()).max().unwrap_or(0) as f64 / plan_gu.msg_abs_max as f64;
     rep.dec_party_ms.push(dec_ms);
@@ -519,7 +520,8 @@ fn dark_forward(
     rep.wan("public_settlement_claim_down", out_d.stats.settle_claim_z_bytes + out_d.stats.proof_cbor_bytes);
     rep.proj.push(out_d.stats.clone());
     let t14 = Instant::now();
-    let (m_d, dec_d_ms, _) = distributed_decrypt5(&ct_d, &c.hints_d, &out_d.y5, &c.w_d, &plan_d, &seeds);
+    let (m_d, dec_d_ms, _) = distributed_decrypt5(&ct_d, &c.hints_d, &out_d.settled, &c.w_d, &plan_d, &seeds)
+        .expect("settled token matches the ciphertext");
     rep.stage("decrypt_down_3pc", ms_since(t14));
     rep.msg_util_d = m_d.iter().map(|s| open_fp61(s).unsigned_abs()).max().unwrap_or(0) as f64 / plan_d.msg_abs_max as f64;
     rep.dec_party_ms.push(dec_d_ms);

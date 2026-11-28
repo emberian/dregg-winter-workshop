@@ -157,7 +157,8 @@ fn end_to_end_tier1_6plane_subring_ct_pt_and_tier2_18plane_rlwe() {
     let outs6: Vec<Vec<u32>> = (0..6)
         .map(|t| solve_plane_honest(&job6, &h6, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, true).0)
         .collect();
-    let (got_pt6, err_pt6) = ct_pt6.decrypt_6planes(&ctx_pt6, &sk_pt6, &outs6, rows_pad, n);
+    let settled6 = settle_stacked_pt6(&ct_pt6, &w_int8, rows_pad, n, &job6.root(), &outs6);
+    let (got_pt6, err_pt6) = ct_pt6.decrypt_6planes(&ctx_pt6, &sk_pt6, &settled6, &w_int8).expect("own token");
     assert!(err_pt6 < DELTA_PT6 / 2, "noise {err_pt6} >= DELTA/2");
     for i in 0..b_tok {
         for j in 0..n {
@@ -187,7 +188,10 @@ fn end_to_end_tier1_6plane_subring_ct_pt_and_tier2_18plane_rlwe() {
     let mut bad_cq = c_q.clone();
     bad_cq[5] = add_p61(bad_cq[5], 1);
     assert!(!freivalds_mod_p61_ext5(&x_q, &w_q, &bad_cq, rpad, kr, nr, &job18.root()));
-    let (dec, max_err) = ct_rlwe.decrypt(&ctx, &sk, &c_q, rpad, nr);
+    let w_i8: Vec<i8> = w_q_i64.iter().map(|&v| v as i8).collect();
+    assert!(settle_gemm_mod_p61(&x_q, &w_i8, &bad_cq, rpad, kr, nr, &job18.root()).is_none());
+    let settled18 = settle_gemm_mod_p61(&x_q, &w_i8, &c_q, rpad, kr, nr, &job18.root()).expect("honest product settles");
+    let (dec, max_err) = ct_rlwe.decrypt(&ctx, &sk, &settled18, &w_i8).expect("own token");
     assert!(max_err < (1u64 << 29));
     for i in 0..bt {
         for j in 0..nr {
@@ -399,7 +403,7 @@ fn f1_integer_settlement_rejects_p61_shift_and_out_of_range_tooth() {
         .collect();
     let ctx_bind = [0xC4u8; 32];
     let bound = integer_gemm_bound(k, a_abs_max).unwrap();
-    assert!(settle_integer_gemm(&a, &w, &x, m, k, n, a_abs_max, &ctx_bind));
+    assert!(settle_integer_gemm(&a, &w, &x, m, k, n, a_abs_max, &ctx_bind).is_some());
 
     let res = |v: &[i64], p: u64| v.iter().map(|&z| z.rem_euclid(p as i64) as u64).collect::<Vec<u64>>();
     let res8 = |v: &[i8], p: u64| v.iter().map(|&z| (z as i64).rem_euclid(p as i64) as u64).collect::<Vec<u64>>();
@@ -413,7 +417,7 @@ fn f1_integer_settlement_rejects_p61_shift_and_out_of_range_tooth() {
     forged[idx] += if forged[idx] > 0 { -(P61 as i128) } else { P61 as i128 };
     assert!(forged[idx].unsigned_abs() <= bound);
     assert!(freivalds_mod_p61_ext5(&a_p, &w_p, &res128(&forged, P61), m, k, n, &ctx_bind), "old check must accept");
-    assert!(!settle_integer_gemm(&a, &w, &forged, m, k, n, a_abs_max, &ctx_bind), "integer settlement must reject");
+    assert!(settle_integer_gemm(&a, &w, &forged, m, k, n, a_abs_max, &ctx_bind).is_none(), "integer settlement must reject");
     // The forged phase differs modulo `Q_PT6`, i.e. it would decrypt to a different message.
     assert_ne!(forged[idx].rem_euclid(Q_PT6 as i128), x[idx].rem_euclid(Q_PT6 as i128));
 
@@ -424,15 +428,15 @@ fn f1_integer_settlement_rejects_p61_shift_and_out_of_range_tooth() {
     assert!(freivalds_mod_p61_ext5(&a_p, &w_p, &res128(&wide, P61), m, k, n, &ctx_bind));
     assert!(freivalds_mod_m61_x3(&a_m, &w_m, &res128(&wide, M61), m, k, n, &ctx_bind));
     assert!(wide[idx].unsigned_abs() > bound);
-    assert!(!settle_integer_gemm(&a, &w, &wide, m, k, n, a_abs_max, &ctx_bind), "range check must reject");
+    assert!(settle_integer_gemm(&a, &w, &wide, m, k, n, a_abs_max, &ctx_bind).is_none(), "range check must reject");
 
     // Inputs outside the declared domains are refused too.
     let mut a_bad = a.clone();
     a_bad[0] = a_abs_max as i64 + 1;
-    assert!(!settle_integer_gemm(&a_bad, &w, &x, m, k, n, a_abs_max, &ctx_bind));
+    assert!(settle_integer_gemm(&a_bad, &w, &x, m, k, n, a_abs_max, &ctx_bind).is_none());
     let mut w_bad = w.clone();
     w_bad[0] = i8::MIN;
-    assert!(!settle_integer_gemm(&a, &w_bad, &x, m, k, n, a_abs_max, &ctx_bind));
+    assert!(settle_integer_gemm(&a, &w_bad, &x, m, k, n, a_abs_max, &ctx_bind).is_none());
 }
 
 #[test]
@@ -463,7 +467,8 @@ fn custodian_3pc_threshold_rlwe_encrypt_and_distributed_decrypt_to_shares() {
         .map(|t| solve_plane_honest(&job, &h, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, true).0)
         .collect();
 
-    let dec_shares = ct.distributed_decrypt_6planes_3pc(&ctx, &keys, &outs6, rows_pad, n, &OS);
+    let settled = settle_stacked_pt6(&ct, &w_int8, rows_pad, n, &job.root(), &outs6);
+    let dec_shares = ct.distributed_decrypt_6planes_3pc(&ctx, &keys, &settled, &w_int8, &OS).expect("own token");
     for i in 0..b_tok {
         for j in 0..n {
             let want: i64 = (0..k).map(|l| m_clear[i * k + l] * (w_int8[l * n + j] as i64)).sum();
@@ -492,13 +497,32 @@ fn n6_integer_mask_slack_and_r6_noise_budget() {
     assert!(DEC_MSG_MIN < 0 && DEC_MSG_MAX > 40_000_000);
 }
 
+/// Integer settlement of the Tier-1 stacked product, after checking that the six mined planes are its residues.
+fn settle_stacked_pt6(ct: &SeededPt6ActCt, w: &[i8], rows: usize, n: usize, ctx: &Digest, planes6: &[Vec<u32>]) -> Settled<Vec<i128>> {
+    let a = ct.stacked_centered(rows);
+    let y = exact_int_gemm(&a, w, rows, ct.k, n);
+    for (t, pl) in planes6.iter().enumerate() {
+        assert!(pl.iter().zip(&y).all(|(&r, &v)| r as i128 == v.rem_euclid(PRIMES6_PT[t] as i128)), "plane {t} is not a residue of Y");
+    }
+    settle_integer_gemm(&a, w, &y, rows, ct.k, n, Q_PT6 / 2, ctx).expect("honest product settles")
+}
+
+/// Exact integer `Y = A * W` for row-major `A` (`rows x k`).
+fn int_gemm(a: &[i64], w: &[i8], rows: usize, k: usize, n: usize) -> Vec<i128> {
+    (0..rows * n).map(|idx| (0..k).map(|l| (a[(idx / n) * k + l] as i128) * (w[l * n + idx % n] as i128)).sum()).collect()
+}
+
 /// Exact 6-plane residues of `Y = B * W` for the `T` active rows (what an honest miner returns).
 fn active_rows_planes6(ct: &CompactMlweActCt, w: &[i8], n: usize) -> Vec<Vec<u32>> {
-    let k = ct.k;
-    let y: Vec<i128> = (0..ct.t_tok * n)
-        .map(|idx| (0..k).map(|l| (centered_q(ct.b_body[(idx / n) * k + l]) as i128) * (w[l * n + idx % n] as i128)).sum())
-        .collect();
+    let y = int_gemm(&ct.centered_padded(ct.t_tok), w, ct.t_tok, ct.k, n);
     PRIMES6_PT.iter().map(|&p| y.iter().map(|&v| v.rem_euclid(p as i128) as u32).collect()).collect()
+}
+
+/// Public integer settlement of `B * W` for `ct` zero-padded to `rows` rows (what the miner's verifier runs).
+fn settle_compact(ct: &CompactMlweActCt, w: &[i8], rows: usize, n: usize, ctx: &Digest) -> Settled<Vec<i128>> {
+    let b = ct.centered_padded(rows);
+    let y = int_gemm(&b, w, rows, ct.k, n);
+    settle_integer_gemm(&b, w, &y, rows, ct.k, n, Q_PT6 / 2, ctx).expect("honest product settles")
 }
 
 #[test]
@@ -540,7 +564,13 @@ fn compact_mlwe_precomputed_hints_e2e_and_message_window_tooth() {
     }
     assert_eq!(outs6_active, active_rows_planes6(&ct, &w_int8, n));
 
-    let dec_shares = ct.distributed_decrypt_active_rows_3pc(&ctx, &hints, &outs6_active, n, &OS);
+    let settled = settle_compact(&ct, &w_int8, m_pad, n, &job.root());
+    assert_eq!(&ct.centered_padded(m_pad), &b_centered);
+    for (t, pl) in outs6_active.iter().enumerate() {
+        let p = PRIMES6_PT[t] as i128;
+        assert!(pl.iter().zip(settled.value()).all(|(&r, &y)| r as i128 == y.rem_euclid(p)), "settled Y disagrees with plane {t}");
+    }
+    let dec_shares = ct.distributed_decrypt_active_rows_3pc(&hints, &settled, n, &OS).expect("own token");
     for i in 0..t_tok {
         for j in 0..n {
             let want: i64 = (0..k).map(|l| m_clear[i * k + l] * (w_int8[l * n + j] as i64)).sum();
@@ -566,11 +596,138 @@ fn compact_mlwe_precomputed_hints_e2e_and_message_window_tooth() {
     }
     let sh2: Vec<[i64; 3]> = x2.iter().map(|&v| random_shares(&mut rng, v)).collect();
     let ct2 = key2.encrypt_3custodian_shares(&sh2, t2, &OS).unwrap();
-    let dec2 = ct2.distributed_decrypt_active_rows_3pc(&ctx, &hints2, &active_rows_planes6(&ct2, &w_e0, n2), n2, &OS);
+    let settled2 = settle_compact(&ct2, &w_e0, t2, n2, &[0x22u8; 32]);
+    let dec2 = ct2.distributed_decrypt_active_rows_3pc(&hints2, &settled2, n2, &OS).expect("own token");
     let got: Vec<i64> = (0..t2).map(|i| sum_shares_p61(dec2[i * n2])).collect();
     assert_eq!(got[0], DEC_MSG_MIN);
     assert_eq!(got[1], DEC_MSG_MAX);
     assert_ne!(got[2], probes[2]);
     assert_ne!(got[3], probes[3]);
     let _ = RING_N_PT;
+}
+
+/// #tooth H2 (Compact-MLWE): a settlement token decrypts only the ciphertext and weight it settled. Tokens for
+/// another ciphertext, for this ciphertext with a nonzero padding row (a true statement, same active rows), for
+/// a different weight, or for a different output width are refused before any custodian work.
+#[test]
+fn tooth_compact_settled_token_refuses_foreign_ciphertext_padding_and_weight() {
+    let mut rng = SplitMix64::new(0x5E77);
+    let (t_tok, k, n) = (6usize, 128usize, 64usize);
+    let key = CompactMlweKey::keygen_3custodian(k, &SeedSource::FixedForBenchmark(b"cmlwe-h2"));
+    let w: Vec<i8> = (0..k * n).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
+    let hints = CompactWeightHint::precompute_3custodian(&key, &w, k, n);
+    let x1: Vec<i64> = (0..t_tok * k).map(|_| ((rng.next_u64() % 255) as i64) - 127).collect();
+    let x2: Vec<i64> = (0..t_tok * k).map(|_| ((rng.next_u64() % 255) as i64) - 127).collect();
+    let ct1 = key.encrypt_3custodian_shares(&x1.iter().map(|&v| random_shares(&mut rng, v)).collect::<Vec<_>>(), t_tok, &OS).unwrap();
+    let ct2 = key.encrypt_3custodian_shares(&x2.iter().map(|&v| random_shares(&mut rng, v)).collect::<Vec<_>>(), t_tok, &OS).unwrap();
+    let ctx = [0x9Au8; 32];
+    let (tok1, tok2) = (settle_compact(&ct1, &w, t_tok + 2, n, &ctx), settle_compact(&ct2, &w, t_tok, n, &ctx));
+
+    let dec = ct1.distributed_decrypt_active_rows_3pc(&hints, &tok1, n, &OS).expect("own token decrypts");
+    for (idx, sh) in dec.iter().enumerate() {
+        let want: i64 = (0..k).map(|l| x1[(idx / n) * k + l] * w[l * n + idx % n] as i64).sum();
+        assert_eq!(sum_shares_p61(*sh), want);
+    }
+    assert!(ct2.distributed_decrypt_active_rows_3pc(&hints, &tok2, n, &OS).is_ok());
+    assert_eq!(ct2.distributed_decrypt_active_rows_3pc(&hints, &tok1, n, &OS).err(), Some(SettlementMismatch::Ciphertext));
+    assert_eq!(ct1.distributed_decrypt_active_rows_3pc(&hints, &tok2, n, &OS).err(), Some(SettlementMismatch::Ciphertext));
+
+    // Same active rows, one nonzero padding row: a true settlement, but not of this ciphertext.
+    let mut b_pad = ct1.centered_padded(t_tok + 1);
+    b_pad[t_tok * k + 3] = 1;
+    let y_pad = int_gemm(&b_pad, &w, t_tok + 1, k, n);
+    let tok_pad = settle_integer_gemm(&b_pad, &w, &y_pad, t_tok + 1, k, n, Q_PT6 / 2, &ctx).expect("true statement settles");
+    assert_eq!(&tok_pad.value()[..t_tok * n], &tok1.value()[..t_tok * n]);
+    assert_eq!(ct1.distributed_decrypt_active_rows_3pc(&hints, &tok_pad, n, &OS).err(), Some(SettlementMismatch::Ciphertext));
+
+    // Hints from a different weight, and a token whose operand range is not the `Q_PT6` ciphertext range.
+    let w_other: Vec<i8> = w.iter().map(|&v| v.saturating_add(1).min(127)).collect();
+    let hints_other = CompactWeightHint::precompute_3custodian(&key, &w_other, k, n);
+    assert_eq!(ct1.distributed_decrypt_active_rows_3pc(&hints_other, &tok1, n, &OS).err(), Some(SettlementMismatch::Weight));
+    let b1 = ct1.centered_padded(t_tok);
+    let y1 = int_gemm(&b1, &w, t_tok, k, n);
+    let tok_wide = settle_integer_gemm(&b1, &w, &y1, t_tok, k, n, Q_PT6, &ctx).expect("wider range settles");
+    assert_eq!(ct1.distributed_decrypt_active_rows_3pc(&hints, &tok_wide, n, &OS).err(), Some(SettlementMismatch::Shape));
+    // A token for the first `n - 1` output columns.
+    let w_narrow: Vec<i8> = (0..k).flat_map(|l| w[l * n..l * n + n - 1].to_vec()).collect();
+    let tok_narrow = settle_compact(&ct1, &w_narrow, t_tok, n - 1, &ctx);
+    assert_eq!(ct1.distributed_decrypt_active_rows_3pc(&hints, &tok_narrow, n, &OS).err(), Some(SettlementMismatch::Shape));
+}
+
+/// #tooth H2 (Tier-1 and Tier-2): a settlement token decrypts only the ciphertext and weight it settled, for the
+/// single-key and 3-custodian Tier-1 paths and the Tier-2 `p61` path. Foreign ciphertext, foreign weight, a true
+/// statement with a nonzero padding row and a narrower weight are all refused before any key work. (A Tier-2
+/// decrypt takes `Settled<Vec<u64>>`, which only the `p61` settlement issues, so an integer token does not type-check.)
+#[test]
+fn tooth_tier1_tier2_settled_token_refuses_foreign_ciphertext_weight_and_padding() {
+    let mut rng = SplitMix64::new(0x71E1);
+    let ctx = SubringPt6Ctx::new();
+    let keys = keygen_pt6_3custodian(&ctx, &SeedSource::FixedForBenchmark(b"tier1-h2"));
+    let sk = keygen_pt6(&ctx, &SeedSource::FixedForBenchmark(b"tier1-h2-single"));
+    let (b_tok, k, n) = (8usize, 32usize, 16usize);
+    let rows = b_tok + RING_N_PT;
+    let w: Vec<i8> = (0..k * n).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
+    let m1: Vec<i64> = (0..b_tok * k).map(|_| ((rng.next_u64() % 255) as i64) - 127).collect();
+    let sh1: Vec<[i64; 3]> = m1.iter().map(|&v| random_shares(&mut rng, v)).collect();
+    let sh2: Vec<[i64; 3]> = m1.iter().map(|&v| random_shares(&mut rng, -v)).collect();
+    let ct1 = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &sh1, b_tok, k, &OS);
+    let ct2 = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &sh2, b_tok, k, &OS);
+    let cx = [0x7Eu8; 32];
+    let settle = |ct: &SeededPt6ActCt, w: &[i8], rows: usize| {
+        let a = ct.stacked_centered(rows);
+        let y = exact_int_gemm(&a, w, rows, k, n);
+        settle_integer_gemm(&a, w, &y, rows, k, n, Q_PT6 / 2, &cx).expect("honest product settles")
+    };
+    let (tok1, tok2) = (settle(&ct1, &w, rows + 3), settle(&ct2, &w, rows));
+    let dec = ct1.distributed_decrypt_6planes_3pc(&ctx, &keys, &tok1, &w, &OS).expect("own token decrypts");
+    for (idx, s) in dec.iter().enumerate() {
+        let want: i64 = (0..k).map(|l| m1[(idx / n) * k + l] * w[l * n + idx % n] as i64).sum();
+        assert_eq!(sum_shares_p61(*s), want);
+    }
+    assert!(ct2.distributed_decrypt_6planes_3pc(&ctx, &keys, &tok2, &w, &OS).is_ok());
+    assert_eq!(ct2.distributed_decrypt_6planes_3pc(&ctx, &keys, &tok1, &w, &OS).err(), Some(SettlementMismatch::Ciphertext));
+    assert_eq!(ct1.distributed_decrypt_6planes_3pc(&ctx, &keys, &tok2, &w, &OS).err(), Some(SettlementMismatch::Ciphertext));
+    assert_eq!(ct1.decrypt_6planes(&ctx, &sk, &tok2, &w).err(), Some(SettlementMismatch::Ciphertext));
+
+    // A true settlement of ct1's operand plus one nonzero padding row: same B and A rows, not this ciphertext.
+    let mut a_pad = ct1.stacked_centered(rows + 1);
+    a_pad[rows * k] = 5;
+    let y_pad = exact_int_gemm(&a_pad, &w, rows + 1, k, n);
+    let tok_pad = settle_integer_gemm(&a_pad, &w, &y_pad, rows + 1, k, n, Q_PT6 / 2, &cx).expect("true statement settles");
+    assert_eq!(&tok_pad.value()[..rows * n], &tok1.value()[..rows * n]);
+    assert_eq!(ct1.distributed_decrypt_6planes_3pc(&ctx, &keys, &tok_pad, &w, &OS).err(), Some(SettlementMismatch::Ciphertext));
+
+    // The settled weight must be the one the caller decrypts under; shapes must match.
+    let w_other: Vec<i8> = w.iter().map(|&v| if v == 127 { 126 } else { v + 1 }).collect();
+    assert_eq!(ct1.distributed_decrypt_6planes_3pc(&ctx, &keys, &tok1, &w_other, &OS).err(), Some(SettlementMismatch::Weight));
+    assert_eq!(ct1.decrypt_6planes(&ctx, &sk, &tok1, &w_other).err(), Some(SettlementMismatch::Weight));
+    assert_eq!(ct1.distributed_decrypt_6planes_3pc(&ctx, &keys, &tok1, &w[..k * (n - 1)], &OS).err(), Some(SettlementMismatch::Shape));
+    let tok_short = settle(&ct1, &w, rows);
+    let a_short = tok_short.statement().a_digest;
+    assert_ne!(a_short, tok1.statement().a_digest, "padding is part of the statement");
+
+    // Tier-2: a `p61` token for ct_a refuses ct_b and a foreign weight.
+    let rctx = RingCtx::new();
+    let rsk = keygen_filtered(&rctx, &SeedSource::FixedForBenchmark(b"tier2-h2"));
+    let (bt, kr, nr) = (4usize, 8usize, 8usize);
+    let wr: Vec<i8> = (0..kr * nr).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
+    let ma: Vec<i64> = (0..bt * kr).map(|_| ((rng.next_u64() % 255) as i64) - 127).collect();
+    let cta = SeededActCt::encrypt(&rctx, &rsk, &ma, bt, kr, 1u64 << 30, &OS);
+    let ctb = SeededActCt::encrypt(&rctx, &rsk, &ma, bt, kr, 1u64 << 30, &OS);
+    let settle_r = |ct: &SeededActCt| {
+        let (xq, rp) = ct.expand_stacked(8);
+        let cq: Vec<u64> = (0..rp * nr)
+            .map(|idx| {
+                let s: i128 = (0..kr).map(|l| xq[(idx / nr) * kr + l] as i128 * wr[l * nr + idx % nr] as i128).sum();
+                s.rem_euclid(P61 as i128) as u64
+            })
+            .collect();
+        settle_gemm_mod_p61(&xq, &wr, &cq, rp, kr, nr, &cx).expect("honest product settles")
+    };
+    let (ra, rb) = (settle_r(&cta), settle_r(&ctb));
+    let (dec_a, _) = cta.decrypt(&rctx, &rsk, &ra, &wr).expect("own token decrypts");
+    assert_eq!(dec_a[3], (0..kr).map(|l| ma[l] * wr[l * nr + 3] as i64).sum::<i64>());
+    assert_eq!(cta.decrypt(&rctx, &rsk, &rb, &wr).err(), Some(SettlementMismatch::Ciphertext));
+    let wr_other: Vec<i8> = wr.iter().map(|&v| if v == 127 { 126 } else { v + 1 }).collect();
+    assert_eq!(cta.decrypt(&rctx, &rsk, &ra, &wr_other).err(), Some(SettlementMismatch::Weight));
 }
