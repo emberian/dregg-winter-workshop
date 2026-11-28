@@ -16,7 +16,13 @@ Attacks
 * hybrid        - (a) "drop": guess k coordinates of a sparse/ternary secret are zero,
                       attack the remaining n-k dims, repeat 1/P[guess] times;
                   (b) guess-and-reduce over k coordinates with Hamming weight <= w,
-                      meet-in-the-middle sqrt speed-up on the guessing table.
+                      meet-in-the-middle sqrt speed-up on the guessing table;
+                  (c) probability-ordered dual hybrid (ePrint 2026/2117): enumerate g coordinates
+                      in decreasing probability under the exact share-sum pmf, one dual
+                      reduction on the remaining n-g dims distinguishes every candidate.
+* views         - secrets and errors are sums of three custodian shares; every dark-pouw set is
+                  evaluated jointly, with one corrupt custodian (the threat model: two honest shares
+                  remain) and with two corrupt (one share remains).
 * Arora-Ge      - linearisation over the error support: D = |supp(e)| gives a degree-D
                   system with M = C(n+D, D) monomials; needs M samples, costs M^omega.
 * HEnbane       - (ePrint 2026/1460, Dumezy) automorphism-orbit-reduced search: the
@@ -38,11 +44,28 @@ import os
 import sys
 import time
 
+# Exact probability-ordered candidate-list sizes over a share-sum pmf (one implementation, shared with
+# the Compact-MLWE spike so both estimators charge the same guessing term).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "spikes"))
+from compact_mlwe_lwe_estimate import ordered_guess_curve  # noqa: E402
+
 LN2 = math.log(2.0)
 P61 = (1 << 61) - (1 << 54) + 1
 Q_PT6 = 251 * 241 * 239 * 233 * 229 * 227
 Q_BONSAI4 = 257 * 251 * 241 * 239
 Q_TMHSS = (1 << 27) * P61
+Q5 = 251 * 241 * 239 * 233 * 229
+CMLWE_SAMPLE_CAP = 1 << 16
+
+# Per-custodian share distributions (exact pmfs) and what each view leaves the attacker.
+UNIFORM_TERNARY_PMF = {-1: 1.0 / 3.0, 0: 1.0 / 3.0, 1: 1.0 / 3.0}
+TIER1_SHARE_PMF = {-1: 1.0 / 9.0, 0: 7.0 / 9.0, 1: 1.0 / 9.0}   # subring_ct_pt: next_mod(9) in {0, 1}
+CMLWE_SHARE_PMF = {-1: 1.0 / 6.0, 0: 2.0 / 3.0, 1: 1.0 / 6.0}   # compact_mlwe: next_mod(6) in {0, 1}
+VIEW_NOTES = {
+    "joint": "outsider view: all three custodian shares unknown",
+    "one_corrupt": "threat model: one corrupt custodian strips its own (s_p, e_p) and faces two honest shares",
+    "two_corrupt": "two colluding custodians strip their own (s_p, e_p) and face the honest custodian's share alone",
+}
 
 CLASSICAL = 0.292
 QUANTUM = 0.257
@@ -145,6 +168,18 @@ def ternary_hw_var(p_nonzero: float) -> float:
     return p_nonzero  # values in {-1, 0, 1} with P(+-1) = p_nonzero / 2 each
 
 
+def share_sum_pmf(share: dict, honest: int) -> dict:
+    """Exact pmf of the sum of `honest` independent custodian shares."""
+    out = {0: 1.0}
+    for _ in range(honest):
+        nxt: dict = {}
+        for x, px in out.items():
+            for y, py in share.items():
+                nxt[x + y] = nxt.get(x + y, 0.0) + px * py
+        out = nxt
+    return out
+
+
 def param_sets() -> list[dict]:
     sets = []
     # TM-HSS (benches / validation custody): s uniform ternary over the Gaussian-period basis,
@@ -155,36 +190,30 @@ def param_sets() -> list[dict]:
             name=f"hfhss_tmhss_c127_n{n}_q2^27p61",
             source="benches/src/lib.rs (TM_N_SEC, DELTA27, Q27P61), validation/src/custody.rs (sample_subring_secret, connector)",
             ring="C_127^(7)[Y]/(Y^%d+1)" % ny, ny=ny, n=n, q=Q_TMHSS,
-            secret=dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0),
+            secret=dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0, pmf=UNIFORM_TERNARY_PMF),
             error=dict(kind="bit_minus_bit", var=0.5, support=3),
             plaintext=dict(t=P61, delta=1 << 27), threshold_decryption=True,
             note="N = 2304 is the half-size C_127^(7) ring at the same 88-bit modulus" if n == 2304 else "deployed TM-HSS ring",
         ))
-    # dark-pouw Tier-1: joint secret s = s_0 + s_1 + s_2, each sparse ternary (P(+-1) = 1/9 each,
-    # L1 in [400, 570]); joint error e = e_0 + e_1 + e_2, e_p in {-1,0,1} with P(+-1) = 1/8 each.
-    sets.append(dict(
-        name="darkpouw_tier1_pt6_n2304_joint",
-        source="crates/dark-pouw/src/subring_ct_pt.rs (keygen_pt6_3custodian, encrypt_3custodian_shares)",
-        ring="C_127^(7)[Y]/(Y^128+1)", ny=128, n=2304, q=Q_PT6,
-        secret=dict(kind="sum_of_3_sparse_ternary", var=3 * 2.0 / 9.0, p_nonzero=1 - (7.0 / 9.0) ** 3),
-        error=dict(kind="sum_of_3_quarter_ternary", var=3 * 0.25, support=7),
-        plaintext=dict(t=None, delta=1 << 20), threshold_decryption=True,
-        note="view of an outsider / one corrupt custodian",
-    ))
-    sets.append(dict(
-        name="darkpouw_tier1_pt6_n2304_two_corrupt",
-        source="crates/dark-pouw/src/subring_ct_pt.rs (keygen_pt6_3custodian, encrypt_3custodian_shares)",
-        ring="C_127^(7)[Y]/(Y^128+1)", ny=128, n=2304, q=Q_PT6,
-        secret=dict(kind="sparse_ternary_hw512", var=2.0 / 9.0, p_nonzero=2.0 / 9.0, hw=512),
-        error=dict(kind="quarter_ternary", var=0.25, support=3),
-        plaintext=dict(t=None, delta=1 << 20), threshold_decryption=True,
-        note="two colluding custodians strip their own (s_p, e_p, m_p) and face the honest custodian's share alone",
-    ))
+    # dark-pouw Tier-1: s = s_0 + s_1 + s_2, each sparse ternary (P(+-1) = 1/9 each, L1 in [400, 570]);
+    # e = e_0 + e_1 + e_2, e_p in {-1,0,1} with P(+-1) = 1/8 each. Threat model: one corrupt custodian.
+    for honest, view in ((3, "joint"), (2, "one_corrupt"), (1, "two_corrupt")):
+        sec_pmf = share_sum_pmf(TIER1_SHARE_PMF, honest)
+        sets.append(dict(
+            name=f"darkpouw_tier1_pt6_n2304_{view}",
+            source="crates/dark-pouw/src/subring_ct_pt.rs (keygen_pt6_3custodian, encrypt_3custodian_shares)",
+            ring="C_127^(7)[Y]/(Y^128+1)", ny=128, n=2304, q=Q_PT6,
+            secret=dict(kind=f"sum_of_{honest}_sparse_ternary_p2/9", var=honest * 2.0 / 9.0,
+                        p_nonzero=1 - sec_pmf[0], pmf=sec_pmf),
+            error=dict(kind=f"sum_of_{honest}_quarter_ternary", var=honest * 0.25, support=2 * honest + 1),
+            plaintext=dict(t=None, delta=1 << 20), threshold_decryption=True,
+            note=VIEW_NOTES[view],
+        ))
     sets.append(dict(
         name="darkpouw_tier2_ringfhe_n4608_p61",
         source="crates/dark-pouw/src/ring_fhe.rs (RING_N, Q = P61, keygen_filtered, cbd21)",
         ring="C_127^(7)[Y]/(Y^256+1)", ny=256, n=4608, q=P61,
-        secret=dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0),
+        secret=dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0, pmf=UNIFORM_TERNARY_PMF),
         error=dict(kind="cbd21", var=10.5, support=43),
         plaintext=dict(t=None, delta=None), threshold_decryption=True,
         note="Delta is a runtime argument; q = p61 is prime",
@@ -193,20 +222,31 @@ def param_sets() -> list[dict]:
         name="ternary_bonsai_4plane_n2304",
         source="4-prime RNS plane variant of the Tier-1 subring ring: Q = 257*251*241*239 (2^31.79); no repo constant defines it",
         ring="C_127^(7)[Y]/(Y^128+1)", ny=128, n=2304, q=Q_BONSAI4,
-        secret=dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0),
+        secret=dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0, pmf=UNIFORM_TERNARY_PMF),
         error=dict(kind="sum_of_3_quarter_ternary", var=0.75, support=7),
         plaintext=dict(t=None, delta=None), threshold_decryption=True,
         note="planes chosen as the four largest primes <= 257 whose product reaches 2^31.8",
     ))
-    sets.append(dict(
-        name="darkpouw_compact_mlwe_n768_pt6",
-        source="crates/dark-pouw/src/compact_mlwe.rs (D_LWE = 768, keygen_3custodian, P(+-1)=1/6 each)",
-        ring="Z (plain LWE, A uniform)", ny=None, n=768, q=Q_PT6,
-        secret=dict(kind="sum_of_3_ternary_p1/3", var=3 * (1.0 / 3.0), p_nonzero=1 - (2.0 / 3.0) ** 3),
-        error=dict(kind="sum_of_3_quarter_ternary", var=0.75, support=7),
-        plaintext=dict(t=None, delta=1 << 20), threshold_decryption=True,
-        note="untracked work-in-progress file at the time of estimation",
-    ))
+    # Compact Matrix-LWE (`compact_mlwe.rs`, D_LWE = 2560 deployed, 2304 the previous value) and the
+    # 5-plane Bonsai key (`bonsai_ternary_pouw.rs`, Q5, D_LWE5 = 2048): share P(+-1) = 1/6 each,
+    # noise P(+-1) = 1/8 per party, at most 2^16 samples per key.
+    for label, q, n, src in (
+        ("compact_mlwe_pt6_n2304", Q_PT6, 2304, "crates/dark-pouw/src/compact_mlwe.rs (previous D_LWE = 2304)"),
+        ("compact_mlwe_pt6_n2560", Q_PT6, 2560, "crates/dark-pouw/src/compact_mlwe.rs (D_LWE = 2560, keygen_3custodian, sample_noise)"),
+        ("bonsai_q5_n2048", Q5, 2048, "crates/dark-pouw/src/bonsai_ternary_pouw.rs (Q5, D_LWE5 = 2048)"),
+    ):
+        for honest, view in ((3, "joint"), (2, "one_corrupt"), (1, "two_corrupt")):
+            sec_pmf = share_sum_pmf(CMLWE_SHARE_PMF, honest)
+            sets.append(dict(
+                name=f"darkpouw_{label}_{view}",
+                source=src,
+                ring="Z (plain LWE, A uniform)", ny=None, n=n, q=q, sample_cap=CMLWE_SAMPLE_CAP,
+                secret=dict(kind=f"sum_of_{honest}_ternary_p1/3", var=honest / 3.0,
+                            p_nonzero=1 - sec_pmf[0], pmf=sec_pmf),
+                error=dict(kind=f"sum_of_{honest}_quarter_ternary", var=honest * 0.25, support=2 * honest + 1),
+                plaintext=dict(t=None, delta=1 << 20), threshold_decryption=True,
+                note=VIEW_NOTES[view],
+            ))
     return sets
 
 
@@ -387,6 +427,55 @@ def hybrid_attacks(n: int, logq: float, sec: dict, sigma_e: float, coeff: float,
     return dict(drop=best_drop, mitm=best_mitm)
 
 
+def ordered_dual_hybrid(n: int, logq: float, sec: dict, sigma_e: float, coeff: float, aut_bits: float,
+                        sample_cap: int | None, quantum_search: bool = False) -> dict:
+    """Probability-ordered dual hybrid (ePrint 2026/2117, third ingredient): guess g secret coordinates
+    by enumerating the exact share-sum distribution in decreasing probability until the list holds mass
+    P, and distinguish each candidate with one set of dual vectors on the remaining n - g coordinates
+    (the dual vectors depend only on A, so one reduction serves every candidate). With N candidates the
+    union bound needs max(1, ln N) / eps^2 dual vectors; guessing costs one inner product per
+    (candidate, vector), less the orbit credit `aut_bits`; total cost / P, minimised over (g, beta, P).
+    `quantum_search` replaces N by sqrt(N) (Grover over the candidate list). P = p_0^g with N = 1 is
+    the drop-zeros hybrid with the dual as its lattice step."""
+    pmf = sec["pmf"]
+    sigma_s = math.sqrt(sec["var"])
+    nu = sigma_s / sigma_e
+    p_grid = [-0.01, -0.02, -0.05] + [-0.1 * i for i in range(1, 20)] + [-0.5 * i for i in range(4, 40)] \
+        + [-1.0 * i for i in range(20, 121)]
+    g_grid = list(range(0, min(160, n - 64), 4)) + list(range(160, n - 64, max(8, n // 64)))
+    best = None
+    for g in g_grid:
+        nr = n - g
+        curve = ordered_guess_curve(g, pmf, p_grid) if g else {lp: 0.0 for lp in p_grid}
+        pts = sorted(curve.items(), reverse=True)
+        g_best = None
+        for beta in range(40, 3000, 2):
+            ld = math.log(delta_0(beta))
+            a = nr * (logq + math.log(nu))
+            if a <= 0:
+                continue
+            d = max(nr + 1, int(math.sqrt(a / ld)))
+            if sample_cap is not None:
+                d = min(d, nr + sample_cap)
+            x = sigma_e * math.exp(d * ld + a / d) / math.exp(logq)
+            log2_inv_eps2 = (4 * math.pi ** 2 * x * x) / LN2
+            if g_best is not None and coeff * beta > g_best["bits"]:
+                break
+            for lp, ln in pts:
+                lnvec = log2_inv_eps2 + math.log2(max(1.0, ln * LN2))
+                lat = coeff * beta + max(0.0, lnvec - SIEVE_VECTORS * beta)
+                guess = max((0.5 * ln if quantum_search else ln) - aut_bits, 0.0) + lnvec
+                bits = _log2_sum([lat, guess]) - lp
+                if g_best is None or bits < g_best["bits"]:
+                    g_best = dict(bits=bits, g=g, beta=beta, d=d, log2_success=lp, log2_candidates=ln,
+                                  log2_dual_vectors=lnvec, lattice_bits=lat, guess_bits=guess)
+        if g_best and (best is None or g_best["bits"] < best["bits"]):
+            best = g_best
+        if best is not None and g_best is not None and g_best["bits"] > best["bits"] + 6:
+            break
+    return best
+
+
 def arora_ge(n: int, support: int) -> dict:
     deg = support
     lm = _log2_binom(n + deg, deg)
@@ -452,12 +541,17 @@ def evaluate(ps: dict) -> dict:
     dual_c = dual_attack(n, logq, sigma_s, sigma_e, CLASSICAL)
     dual_q = dual_attack(n, logq, sigma_s, sigma_e, QUANTUM)
     hyb_c = hybrid_attacks(n, logq, ps["secret"], sigma_e, CLASSICAL, aut_bits)
+    cap = ps.get("sample_cap")
+    hyb_c["ordered_dual"] = ordered_dual_hybrid(n, logq, ps["secret"], sigma_e, CLASSICAL, aut_bits, cap)
+    hyb_q = dict(ordered_dual=ordered_dual_hybrid(n, logq, ps["secret"], sigma_e, QUANTUM, aut_bits, cap,
+                                                   quantum_search=True))
     ag = arora_ge(n, ps["error"]["support"])
     cands = {
         "primal_usvp": primal.get("classical_bits"),
         "dual": dual_c["bits"],
         "hybrid_drop": (hyb_c["drop"] or {}).get("bits"),
         "hybrid_mitm": (hyb_c["mitm"] or {}).get("bits"),
+        "hybrid_ordered_dual": (hyb_c["ordered_dual"] or {}).get("bits"),
         "arora_ge_omega_2_37": ag["bits_omega_2_37"],
     }
     cands = {k: v for k, v in cands.items() if v is not None}
@@ -471,7 +565,7 @@ def evaluate(ps: dict) -> dict:
         log2_q_over_sigma_e=math.log2(q / sigma_e),
         primal_usvp=primal,
         dual=dict(classical=dual_c, quantum=dual_q),
-        hybrid=dict(classical=hyb_c),
+        hybrid=dict(classical=hyb_c, quantum=hyb_q),
         arora_ge=ag,
         henbane_2026_1460=hb,
         cks26_2026_2546=cks26(ps),
@@ -479,6 +573,8 @@ def evaluate(ps: dict) -> dict:
             best_attack=best, classical_bits=cands[best],
             best_lattice_attack=best_lat, lattice_classical_bits=lattice_only[best_lat],
             lattice_quantum_bits_primal=primal.get("quantum_bits"),
+            lattice_quantum_bits=min(v for v in (primal.get("quantum_bits"), dual_q["bits"],
+                                                 (hyb_q["ordered_dual"] or {}).get("bits")) if v is not None),
             arora_ge_samples_log2=ag["log2_samples_needed"],
             meets_128_classical_lattice=lattice_only[best_lat] >= 128,
         ),
@@ -541,7 +637,8 @@ def main() -> int:
         fh.write("\n")
     for r in results:
         s = r["summary"]
-        print(f"{r['name']:42s} log2q={r['log2_q']:6.2f}  lattice={s['lattice_classical_bits']:7.1f} ({s['best_lattice_attack']})"
+        print(f"{r['name']:46s} log2q={r['log2_q']:6.2f}  lattice={s['lattice_classical_bits']:7.1f} ({s['best_lattice_attack']})"
+              f"  quantum={s['lattice_quantum_bits']:7.1f}"
               f"  AG={r['arora_ge']['bits_omega_2_37']:7.1f} (2^{r['arora_ge']['log2_samples_needed']:.1f} samples)")
     print("reference:", json.dumps(checks))
     print("wrote", out_path)
