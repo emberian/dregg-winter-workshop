@@ -12,7 +12,7 @@ open Dsig.Compiler.RegionDescriptor
   (default `4`, 32 bytes) as a crepLang program, in the S-expression syntax of `spec/FORMAT.md`. `crates/panzk-zkvm/sha-msg.py` wraps it in a
   `crep-eval` vector with the states of one run, and `panzk-emit` compiles that vector.
 * `panzk-zkvm-emit gates VECTOR`: print the binary gate table of the vector's program, the
-  `rows` of `regionGates (fragRegion L p)` for the program `p` and layout `L` that `panzk-emit`
+  `rows` of `regionGatesBit (fragRegion L p)` for the program `p` and layout `L` that `panzk-emit`
   recognizes in the same vector. The first line is `gates N inputs I outputs O`; then one line
   per gate, `live c0 c1x c1y c2 opx opy` with bits as `0`/`1`. This table is what
   `binary_region_sound` speaks about and what `crates/dsig-spine` checks. -/
@@ -31,7 +31,7 @@ def gatesOf (text : String) : Except String String := do
     let some p := FStmt.ofCrep initial.clock prog | throw "program is outside the compiled fragment"
     let some (base, sIn) := MSt.ofCrep initial | throw "initial state is outside the compiled fragment"
     let L := layoutOf base sIn
-    let gs := regionGates (fragRegion L p)
+    let gs := regionGatesBit (fragRegion L p)
     let header := s!"gates {gs.length} inputs {64 * nPorts L} outputs {64 * nPorts L}"
     return String.intercalate "\n" (header :: (rows gs).map renderRow) ++ "\n"
   | .ok _ => throw "expected a crep-eval vector"
