@@ -353,27 +353,40 @@ def packU (nm : String) : List EmitExpr :=
 
 def zeros (n : Nat) : List EmitExpr := List.replicate n (.const 0)
 
+/-- Row `0` starts the ladder at `(O, 0, 0)` with index `1`. -/
+def stateSeed : EmitLinMemTerm :=
+  { op := "push", table := ecT, multiplicity := col "kg"
+    tuple := [.const 1, .const 1] ++ zeros c.L ++ zeros c.L ++ zeros c.UL ++ zeros c.UL }
+
+/-- Row `r ≥ 1` takes its first input and accumulators. -/
+def statePop : EmitLinMemTerm :=
+  { op := "pop", table := ecT, multiplicity := col "chl"
+    tuple := [col "i", col "inf1"] ++ (limbCols "x1" c.L ++ limbCols "y1" c.L ++ c.uaCols "ua" ++
+      c.uaCols "ub").map .col }
+
+/-- Row `r ≥ 1` hands its output and accumulators to row `r + 1`. -/
+def statePush : EmitLinMemTerm :=
+  { op := "push", table := ecT, multiplicity := col "chl"
+    tuple := [.add [col "i", .const 1], col "inf3"] ++ (limbCols "x3" c.L ++ limbCols "y3" c.L ++
+      c.uaCols "uan" ++ c.uaCols "ubn").map .col }
+
+/-- `fin` takes the result of the last row and the bits of `u1`, `u2`. -/
+def stateFin : EmitLinMemTerm :=
+  { op := "pop", table := finT, multiplicity := col "live"
+    tuple := [.const c.rows, .const 0] ++ (limbCols "xr" c.L ++ limbCols "yr" c.L).map .col ++
+      c.packU "u1" ++ c.packU "u2" }
+
 def stateBus : EmitLinMemBus :=
-  { name := "ec_state"
-    terms := [
-      { op := "push", table := ecT, multiplicity := col "kg"
-        tuple := [.const 1, .const 1] ++ zeros c.L ++ zeros c.L ++ zeros c.UL ++ zeros c.UL },
-      { op := "pop", table := ecT, multiplicity := col "chl"
-        tuple := [col "i", col "inf1"] ++ (limbCols "x1" c.L ++ limbCols "y1" c.L ++ c.uaCols "ua" ++
-          c.uaCols "ub").map .col },
-      { op := "push", table := ecT, multiplicity := col "chl"
-        tuple := [.add [col "i", .const 1], col "inf3"] ++ (limbCols "x3" c.L ++ limbCols "y3" c.L ++
-          c.uaCols "uan" ++ c.uaCols "ubn").map .col },
-      { op := "pop", table := finT, multiplicity := col "live"
-        tuple := [.const c.rows, .const 0] ++ (limbCols "xr" c.L ++ limbCols "yr" c.L).map .col ++
-          c.packU "u1" ++ c.packU "u2" }] }
+  { name := "ec_state", terms := [c.stateSeed, c.statePop, c.statePush, c.stateFin] }
 
 /-- `fin` reads the canonical abscissa `xc` from `key`. -/
-def xcBus : EmitLinMemBus :=
-  { name := "fin_xc"
-    terms := [
-      { op := "push", table := keyT, multiplicity := col "live", tuple := (limbCols "xc" c.L).map .col },
-      { op := "pop", table := finT, multiplicity := col "live", tuple := (limbCols "xc" c.L).map .col }] }
+def xcPush : EmitLinMemTerm :=
+  { op := "push", table := keyT, multiplicity := col "live", tuple := (limbCols "xc" c.L).map .col }
+
+def xcPop : EmitLinMemTerm :=
+  { op := "pop", table := finT, multiplicity := col "live", tuple := (limbCols "xc" c.L).map .col }
+
+def xcBus : EmitLinMemBus := { name := "fin_xc", terms := [c.xcPush, c.xcPop] }
 
 /-- Addition rows read `G + Q` from row `0`. -/
 def gqPull : EmitLogUpPull :=
