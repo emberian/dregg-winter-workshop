@@ -42,7 +42,7 @@
    "ver": 6.042,
    "norange": 3.961
   },
-  "idle_build_box_48_tokens": "requested (BUILD_REQ for revs 2012d40, 4a194e3, 1bab473, 1bab473 without range checks, 1bab473 --dealer-free); not yet returned"
+  "idle_build_box_48_tokens": "see idle_build_box_48_tokens"
  },
  "mac_layer_t48_local": {
   "benchmark": "bonsai27b_3proc_mac_overhead",
@@ -169,6 +169,135 @@
     722,
     911
    ]
+  }
+ },
+ "idle_build_box_48_tokens": {
+  "what": "honest Mode A, 48 tokens, 3 custodian processes x 8 threads on a 32-core build box (load average about 10 at the end), two runs each",
+  "revs": {
+   "2012d40": "semi-honest",
+   "4a194e3": "first MAC layer",
+   "1bab473": "verified gates, all checks",
+   "1bab473_norange": "verified gates without precondition range checks",
+   "1bab473_df": "verified gates, --dealer-free"
+  },
+  "runs": {
+   "1bab473_df_r1": {
+    "wall_ms": 425970.9,
+    "cos_y": 0.9999987,
+    "peer_bytes": 44706979547,
+    "online_bytes": 3454214872,
+    "offline_bytes": 41252764675,
+    "online_rounds_max": 1660
+   },
+   "1bab473_df_r2": {
+    "wall_ms": 415372.7,
+    "cos_y": 0.9999991,
+    "peer_bytes": 44706979547,
+    "online_bytes": 3454214872,
+    "offline_bytes": 41252764675,
+    "online_rounds_max": 1660
+   },
+   "1bab473_norange_r1": {
+    "wall_ms": 41392.8,
+    "cos_y": 0.999999,
+    "peer_bytes": 7126189355,
+    "online_bytes": 1848006872,
+    "offline_bytes": 5278182483,
+    "online_rounds_max": 875
+   },
+   "1bab473_norange_r2": {
+    "wall_ms": 43605.9,
+    "cos_y": 0.9999991,
+    "peer_bytes": 7126189355,
+    "online_bytes": 1848006872,
+    "offline_bytes": 5278182483,
+    "online_rounds_max": 875
+   },
+   "1bab473_r1": {
+    "wall_ms": 57259.6,
+    "cos_y": 0.9999991,
+    "peer_bytes": 10873980843,
+    "online_bytes": 3454214872,
+    "offline_bytes": 7419765971,
+    "online_rounds_max": 1660
+   },
+   "1bab473_r2": {
+    "wall_ms": 55233.9,
+    "cos_y": 0.9999991,
+    "peer_bytes": 10873980843,
+    "online_bytes": 3454214872,
+    "offline_bytes": 7419765971,
+    "online_rounds_max": 1660
+   },
+   "2012d40_r1": {
+    "wall_ms": 16779.2,
+    "cos_y": 0.9999992,
+    "peer_bytes": 1803632495,
+    "online_bytes": 442991676,
+    "offline_bytes": 1360640819,
+    "online_rounds_max": 722
+   },
+   "2012d40_r2": {
+    "wall_ms": 15717.0,
+    "cos_y": 0.9999989,
+    "peer_bytes": 1803632495,
+    "online_bytes": 442991676,
+    "offline_bytes": 1360640819,
+    "online_rounds_max": 722
+   },
+   "4a194e3_r1": {
+    "wall_ms": 25375.5,
+    "cos_y": 0.9999991,
+    "peer_bytes": 2504763671,
+    "online_bytes": 825545636,
+    "offline_bytes": 1679218035,
+    "online_rounds_max": 911
+   },
+   "4a194e3_r2": {
+    "wall_ms": 23540.3,
+    "cos_y": 0.9999987,
+    "peer_bytes": 2504763671,
+    "online_bytes": 825545636,
+    "offline_bytes": 1679218035,
+    "online_rounds_max": 911
+   }
+  },
+  "summary": {
+   "2012d40": {
+    "wall_s_mean": 16.2,
+    "peer_GB": 1.8,
+    "bytes_ratio": 1.0,
+    "wall_ratio": 1.0,
+    "rounds": 722
+   },
+   "4a194e3": {
+    "wall_s_mean": 24.5,
+    "peer_GB": 2.5,
+    "bytes_ratio": 1.39,
+    "wall_ratio": 1.51,
+    "rounds": 911
+   },
+   "1bab473": {
+    "wall_s_mean": 56.2,
+    "peer_GB": 10.87,
+    "bytes_ratio": 6.03,
+    "wall_ratio": 3.46,
+    "rounds": 1660
+   },
+   "1bab473_norange": {
+    "wall_s_mean": 42.5,
+    "peer_GB": 7.13,
+    "bytes_ratio": 3.95,
+    "wall_ratio": 2.62,
+    "rounds": 875
+   },
+   "1bab473_df": {
+    "wall_s_mean": 420.7,
+    "peer_GB": 44.71,
+    "bytes_ratio": 24.79,
+    "wall_ratio": 25.89,
+    "rounds": 1660
+   }
   }
  }
 }

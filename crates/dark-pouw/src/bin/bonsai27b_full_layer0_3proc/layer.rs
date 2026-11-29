@@ -235,7 +235,10 @@ impl Plan {
             silu16: VecSplineTable::quad256(-16.0, 32.0, silu),
             sigmoid: VecSplineTable::quad256(-32.0, 64.0, sigmoid),
             gtabs,
-            exp: VecSplineTable::from_fn(12, 10, 2, 46, -512.0, 1024.0, |x| x.min(0.5).exp()),
+            // exp on [-1023.5, 0.5): the decay arguments c_t - c_s are negative. A smooth function on the whole window keeps
+            // the verified spline's adjacent-bucket tolerance at the interpolation error (the earlier exp(min(x, 0.5)) had
+            // a kink at 0.5 that set the tolerance for every input).
+            exp: VecSplineTable::from_fn(12, 10, 2, 46, -1023.5, 1024.0, |x: f64| x.exp()),
             //                 W      fw  val  fy int newton fwn
             rs_in: RsqrtSite::new(4.0, 48, 51, 20, 3, 2, 30),
             rs_qk: RsqrtSite::new(4096.0, 32, 45, 20, 4, 16, 30),
