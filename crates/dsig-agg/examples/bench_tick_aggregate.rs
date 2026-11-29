@@ -2,7 +2,7 @@
 //! `Keccak-GKR` + `BinPcs` proof (128-bit QROM, 400-bit `TurboSHAKE256` roots), and discharge of
 //! the `dsig-piop` Keccak obligations through the ring-switch seam.
 //!
-//! `cargo run --release -p dsig-agg --example bench_leanvm_killer [sphincs] [xmss] [small_sphincs] [small_xmss]`
+//! `cargo run --release -p dsig-agg --example bench_tick_aggregate [sphincs] [xmss] [small_sphincs] [small_xmss]`
 //! (defaults `500 1400 8 64`; `0 0` runs only the PIOP discharge). The wired XMSS tick and the QUASI
 //! quorum fold run at `small_xmss` signatures and a `(n, f, d) = (310, 103, 3)` committee.
 
@@ -236,7 +236,7 @@ fn main() {
     let (sph, sph_sigs) = sphincs_fixture(n_sphincs.max(small_s));
     let (xm, xm_sigs) = xmss_fixture(n_xmss.max(small_x));
     println!("fixture_sign_ms={:.0}", ms(t));
-    let anchor = hash_leaf(b"bench-leanvm-killer");
+    let anchor = hash_leaf(b"bench-tick-aggregate");
     let (TickMember::Sphincs(se), TickMember::Xmss(xe)) = (&sph, &xm) else { unreachable!() };
 
     let small = TickStatement {
