@@ -275,6 +275,11 @@ val crep_vectors = [
   crep_eval "while-timeout" ``While (Const 1w) Skip``
     (crep_state [(0,9)] [] [] [] 2 0),
   crep_eval "while-break" ``While (Const 1w) Break`` empty_crep,
+  crep_eval "while-continue-timeout" ``While (Const 1w) Continue``
+    (crep_state [(0,9)] [] [] [] 2 0),
+  crep_eval "if-true" ``If (Const 2w) (Return (Const 1w)) (Return (Const 0w))`` empty_crep,
+  crep_eval "if-false" ``If (Const 0w) (Return (Const 1w)) (Return (Const 0w))`` empty_crep,
+  crep_eval "and-empty" (crep_return ``Op And []``) empty_crep,
   crep_eval "tick" ``Tick`` empty_crep,
   crep_eval "tick-timeout" ``Tick`` (crep_state [(0,9)] [] [] [] 0 0),
   crep_eval "call-return" ``crepLang$Call NONE «f» [Const 41w]``
@@ -329,6 +334,18 @@ val pan_vectors = [
   pan_eval "pan-store-struct" ``Seq (Store (Const 0w) (Struct [Const 11w; Const 12w]))
     (Return (Load (Comb [One;One]) (Const 0w)))``
     (pan_state [] [] [] [(0,0),(8,0)] [] 10 0),
+  pan_eval "pan-load32" (pan_return ``Load32 (Const 0w)``)
+    (pan_state [] [] [] [(0,0x0102030405060708)] [] 10 0),
+  pan_eval "pan-load-byte" (pan_return ``LoadByte (Const 1w)``)
+    (pan_state [] [] [] [(0,0x0102030405060708)] [] 10 0),
+  pan_eval "pan-store32" ``Seq (Store32 (Const 4w) (Const 0xAABBCCDDw)) (Return (Load One (Const 0w)))``
+    (pan_state [] [] [] [(0,0x0102030405060708)] [] 10 0),
+  pan_eval "pan-store-byte" ``Seq (StoreByte (Const 2w) (Const 0xAAw)) (Return (Load One (Const 0w)))``
+    (pan_state [] [] [] [(0,0x0102030405060708)] [] 10 0),
+  pan_eval "pan-if-true" ``If (Const 2w) (Return (Const 1w)) (Return (Const 0w))`` empty_pan,
+  pan_eval "pan-if-false" ``If (Const 0w) (Return (Const 1w)) (Return (Const 0w))`` empty_pan,
+  pan_eval "pan-continue-timeout" ``While (Const 1w) Continue``
+    (pan_state [("x",pword 1)] [] [] [] [] 2 0),
   pan_eval "pan-dec" ``Dec «x» One (Const 5w) (Return (Var Local «x»))``
     (pan_state [("x",pword 9)] [] [] [] [] 10 0),
   pan_eval "pan-assign-error" ``Assign Local «x» (Const 5w)``
