@@ -2,20 +2,24 @@
 //! tampering a named weakening of the verifier accepts it.
 
 use dsig_field::rng::XofRng;
-use dsig_realcrypto::sha256::sha256;
+use dsig_realcrypto::sha256::{H0, compress_trace, hash_trace, pad, sha256};
 use panzk_zkvm::program::*;
 use panzk_zkvm::{Checks, Message, SliceError, Statement, System, le_words};
 
 const BASE: u64 = 4096;
 
-fn payload() -> [u8; 32] {
-    core::array::from_fn(|i| (7 * i + 3) as u8)
+fn payload(bytes: usize) -> Vec<u8> {
+    (0..bytes).map(|i| (7 * i + 3) as u8).collect()
+}
+
+fn setup_k(k: usize) -> (System, Statement, Message) {
+    let system = System::embedded(k).expect("artifacts");
+    let msg = Message::well_formed(&payload(8 * k));
+    (system, Statement { base: BASE, digest: sha256(&msg.payload) }, msg)
 }
 
 fn setup() -> (System, Statement, Message) {
-    let system = System::embedded().expect("artifacts");
-    let msg = Message::well_formed(payload());
-    (system, Statement { base: BASE, digest: sha256(&msg.payload) }, msg)
+    setup_k(4)
 }
 
 fn rejected_by(result: Result<(), SliceError>) -> &'static str {
@@ -39,32 +43,34 @@ fn the_generated_wires_are_the_emitters() {
     assert_eq!(wires, emitted);
 }
 
-/// The tables of `program.rs` describe the program: on an honest run, every request variable
-/// ends as the address of its event's cell and every response variable starts as the value
-/// its cycle reads.
+/// `program.rs` describes the program for every embedded size: on an honest run, every
+/// request variable ends as the address of its event's cell and every response variable starts
+/// as the value its cycle reads.
 #[test]
 fn the_schedule_matches_the_program() {
-    let (system, stmt, msg) = setup();
-    let trace = system.trace(&msg).unwrap();
-    let input = system.input_words(&stmt, &trace);
-    let output = system.output_words(&system.wires(&input));
-    let digest = le_words(&stmt.digest);
-    assert_eq!(input[VAR_BASE], BASE);
-    assert_eq!(input[VAR_DIGEST..VAR_DIGEST + 4], digest);
-    assert_eq!((output[VAR_RESULT], output[WORD_OK], output[WORD_CLOCK]), (0, 1, 0));
-    for (cycle, event) in SCHEDULE.iter().enumerate() {
-        match *event {
-            Event::Load { request, cell } | Event::CallRead { request, cell } | Event::CallWrite { request, cell, .. } => {
-                assert_eq!(output[request], BASE + 8 * cell as u64, "request of cycle {cycle}");
+    for k in [4, 8, 16] {
+        let (system, stmt, msg) = setup_k(k);
+        let sh = system.shape();
+        let trace = system.trace(&msg).unwrap();
+        let input = system.input_words(&stmt, &trace);
+        let output = system.output_words(&system.wires(&input));
+        let digest = le_words(&stmt.digest);
+        assert_eq!(input[VAR_BASE], BASE);
+        assert_eq!(input[VAR_DIGEST..VAR_DIGEST + 4], digest[..]);
+        assert_eq!((output[VAR_RESULT], output[sh.word_ok()], output[sh.word_clock()]), (0, 1, 0), "k = {k}");
+        for (cycle, event) in sh.schedule().into_iter().enumerate() {
+            match event {
+                Event::Load { request, cell } | Event::CallRead { request, cell, .. } | Event::CallWrite { request, cell, .. } => {
+                    assert_eq!(output[request], BASE + 8 * cell as u64, "k = {k}, request of cycle {cycle}");
+                }
+                // An idle cycle reads the last cell, which nothing writes.
+                Event::Idle => assert_eq!(trace.rv[cycle], 0),
+                Event::Input(_) => {}
             }
-            // An idle cycle reads the last cell, which nothing writes, so no response variable
-            // can be matched to an idle cycle by accident.
-            Event::Idle => assert_eq!(trace.rv[cycle], 0),
-            Event::Input(_) => {}
         }
+        assert_eq!(trace.rv[sh.call_reads()..sh.call_reads() + k], le_words(&msg.payload)[..]);
+        assert_eq!(trace.wv[sh.call_writes()..sh.call_writes() + 4], digest[..]);
     }
-    assert_eq!(trace.rv[CALL_READS..CALL_READS + 4], le_words(&msg.payload));
-    assert_eq!(trace.wv[CALL_WRITES..CALL_WRITES + 4], digest);
 }
 
 #[test]
@@ -74,17 +80,59 @@ fn an_honest_run_is_accepted() {
     system.verify(&stmt, &proof).unwrap();
 }
 
-/// Not one fixed input: a random payload at another base proves and verifies.
+/// Not one fixed input: a random payload at another base proves and verifies, for 32, 64 and
+/// 128 bytes (one, two and three SHA-256 blocks).
 #[test]
 fn any_payload_is_accepted() {
-    let system = System::embedded().unwrap();
     let mut rng = XofRng::from_seed([11; 32]);
-    let mut payload = [0u8; 32];
-    rng.fill(&mut payload);
-    let msg = Message::well_formed(payload);
-    let stmt = Statement { base: 1 << 20, digest: sha256(&payload) };
-    let proof = system.prove(&stmt, &msg, [8; 32]).unwrap();
-    system.verify(&stmt, &proof).unwrap();
+    for k in [4, 8, 16] {
+        let system = System::embedded(k).unwrap();
+        assert_eq!(system.shape().blocks(), [1, 2, 3][[4, 8, 16].iter().position(|&x| x == k).unwrap()]);
+        let mut payload = vec![0u8; 8 * k];
+        rng.fill(&mut payload);
+        let msg = Message::well_formed(&payload);
+        let stmt = Statement { base: 1 << 20, digest: sha256(&payload) };
+        let proof = system.prove(&stmt, &msg, [8; 32]).unwrap();
+        system.verify(&stmt, &proof).unwrap();
+    }
+}
+
+/// Tooth: a 64-byte payload whose second compression starts from the initial value instead of
+/// the first compression's output. Both compressions are honest for their own inputs, the memory
+/// holds the second one's output as the digest, and the program accepts it. Only the copies of
+/// the second block's `H_in` from the first block's `H_out` see the break.
+#[test]
+fn tooth_broken_chain() {
+    let (system, _, msg) = setup_k(8);
+    let blocks = pad(&msg.payload);
+    assert_eq!(blocks.len(), 2);
+    let mut cts = hash_trace(&msg.payload);
+    cts[1] = compress_trace(&H0, &blocks[1]);
+    let forged_digest: [u8; 32] = core::array::from_fn(|i| (cts[1].h_out[i / 4] >> (24 - 8 * (i % 4))) as u8);
+    assert_ne!(forged_digest, sha256(&msg.payload));
+    let stmt = Statement { base: BASE, digest: forged_digest };
+    let sh = system.shape();
+    let mut trace = system.trace(&msg).unwrap();
+    let claimed = le_words(&forged_digest);
+    let (cw, dl) = (sh.call_writes(), sh.digest_loads());
+    for i in 0..4 {
+        trace.wv[cw + i] = claimed[i];
+        trace.inc[cw + i] = claimed[i];
+        trace.rv[dl + i] = claimed[i];
+        trace.wv[dl + i] = claimed[i];
+    }
+    let wires = system.wires(&system.input_words(&stmt, &trace));
+    let words = system.table_with(&trace, &wires, &cts).unwrap();
+    let checks = system.checks(&stmt);
+    let proof = system.prove_table_with(&stmt, words.clone(), &cts, &checks, [12; 32]).unwrap();
+    assert_eq!(rejected_by(system.verify(&stmt, &proof)), "wiring");
+
+    let mut weak = checks.clone();
+    let chain = system.wiring_chain_positions(1);
+    weak.wiring.equal.retain(|(p, _)| !chain.contains(p));
+    assert_eq!(weak.wiring.equal.len(), checks.wiring.equal.len() - 256);
+    let proof = system.prove_table_with(&stmt, words, &cts, &weak, [12; 32]).unwrap();
+    system.verify_with(&stmt, &proof, &weak).unwrap();
 }
 
 /// A verifier with another digest, or another base, rejects an honest proof.
@@ -110,7 +158,7 @@ fn a_different_statement_is_rejected() {
 #[test]
 fn the_prover_refuses_runs_that_do_not_fit() {
     let (system, stmt, msg) = setup();
-    let wrong_magic = Message { magic: MAGIC ^ 1, ..msg };
+    let wrong_magic = Message { magic: MAGIC ^ 1, ..msg.clone() };
     assert!(matches!(system.prove(&stmt, &wrong_magic, [3; 32]), Err(SliceError::WitnessMismatch(_))));
     let mut other_payload = msg;
     other_payload.payload[0] ^= 1;
@@ -123,7 +171,7 @@ fn the_prover_refuses_runs_that_do_not_fit() {
 #[test]
 fn tooth_wrong_magic() {
     let (system, stmt, msg) = setup();
-    let forged = Message { magic: MAGIC ^ (1 << 40), ..msg };
+    let forged = Message { magic: MAGIC ^ (1 << 40), ..msg.clone() };
     let honest_wires = system.wires(&system.input_words(&stmt, &system.trace(&msg).unwrap()));
     let words = system.table_from(&forged, &system.trace(&forged).unwrap(), &honest_wires).unwrap();
     let checks = system.checks(&stmt);
@@ -131,7 +179,8 @@ fn tooth_wrong_magic() {
     assert_eq!(rejected_by(system.verify(&stmt, &proof)), "wiring");
 
     // The checker without those 64 copy constraints accepts.
-    let response = (0..IO_WORDS).find(|&w| input_role(w) == Input::Response(6)).unwrap();
+    let sh = system.shape();
+    let response = (0..sh.io_words()).find(|&w| sh.input_role(w) == Input::Response(6)).unwrap();
     let full = checks.wiring.equal.len();
     let mut weak = checks.clone();
     let row = system.wiring_input_position(response);
@@ -146,11 +195,11 @@ fn tooth_wrong_magic() {
 #[test]
 fn tooth_forged_result() {
     let (system, stmt, msg) = setup();
-    let forged = Message { magic: MAGIC ^ 1, ..msg };
+    let forged = Message { magic: MAGIC ^ 1, ..msg.clone() };
     let trace = system.trace(&forged).unwrap();
     let mut wires = system.wires(&system.input_words(&stmt, &trace));
     assert_ne!(system.output_words(&wires)[VAR_RESULT], 0);
-    let first = system.gates() - 64 * IO_WORDS + 64 * VAR_RESULT;
+    let first = system.gates() - 64 * system.shape().io_words() + 64 * VAR_RESULT;
     wires[first..first + 64].iter_mut().for_each(|b| *b = false);
     let words = system.table_from(&forged, &trace, &wires).unwrap();
     let checks = system.checks(&stmt);
@@ -170,7 +219,7 @@ fn tooth_forged_result() {
 #[test]
 fn tooth_stale_digest_reads() {
     let (system, stmt, msg) = setup();
-    let mut forged = msg;
+    let mut forged = msg.clone();
     forged.payload[9] ^= 0x20;
     assert_ne!(sha256(&forged.payload), stmt.digest);
     let mut trace = system.trace(&forged).unwrap();
@@ -179,10 +228,11 @@ fn tooth_stale_digest_reads() {
     // Their increments are the honest ones for writing that value over the real digest, so the
     // read value is the only thing in the trace that is false.
     let real = le_words(&sha256(&forged.payload));
-    trace.rv[16..20].copy_from_slice(&claimed);
-    trace.wv[16..20].copy_from_slice(&claimed);
+    let dl = system.shape().digest_loads();
+    trace.rv[dl..dl + 4].copy_from_slice(&claimed);
+    trace.wv[dl..dl + 4].copy_from_slice(&claimed);
     for i in 0..4 {
-        trace.inc[16 + i] = claimed[i] ^ real[i];
+        trace.inc[dl + i] = claimed[i] ^ real[i];
     }
     let wires = system.wires(&system.input_words(&stmt, &trace));
     let words = system.table_from(&forged, &trace, &wires).unwrap();
@@ -204,14 +254,15 @@ fn tooth_stale_digest_reads() {
 fn tooth_call_hashes_another_block() {
     let (system, stmt, msg) = setup();
     // Memory holds a different payload; the compression (and so the digest) is of the original.
-    let mut forged = msg;
+    let mut forged = msg.clone();
     forged.payload[31] ^= 0x80;
     let mut trace = system.trace(&forged).unwrap();
     let digest = le_words(&stmt.digest);
-    trace.wv[CALL_WRITES..CALL_WRITES + 4].copy_from_slice(&digest);
-    trace.inc[CALL_WRITES..CALL_WRITES + 4].copy_from_slice(&digest);
-    trace.rv[16..20].copy_from_slice(&digest);
-    trace.wv[16..20].copy_from_slice(&digest);
+    let (cw, dl) = (system.shape().call_writes(), system.shape().digest_loads());
+    trace.wv[cw..cw + 4].copy_from_slice(&digest);
+    trace.inc[cw..cw + 4].copy_from_slice(&digest);
+    trace.rv[dl..dl + 4].copy_from_slice(&digest);
+    trace.wv[dl..dl + 4].copy_from_slice(&digest);
     let wires = system.wires(&system.input_words(&stmt, &trace));
     let words = system.table_from(&msg, &trace, &wires).unwrap();
     let checks = system.checks(&stmt);

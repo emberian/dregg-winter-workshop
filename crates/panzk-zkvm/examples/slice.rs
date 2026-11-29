@@ -1,7 +1,9 @@
 //! Prove and verify the embedded slice and print the measurements quoted in
 //! `docs/SEMANTIC_ZKVM.md`.
 //!
-//!     cargo run --release -p panzk-zkvm --example slice
+//!     cargo run --release -p panzk-zkvm --example slice [K]
+//!
+//! `K` is the payload in words (4, 8 or 16: 32, 64 or 128 bytes; default 4).
 
 use std::time::Instant;
 
@@ -9,9 +11,11 @@ use dsig_realcrypto::sha256::sha256;
 use panzk_zkvm::{Message, Statement, System};
 
 fn main() {
-    let system = System::embedded().expect("artifacts");
-    let payload: [u8; 32] = core::array::from_fn(|i| (7 * i + 3) as u8);
-    let msg = Message::well_formed(payload);
+    let k: usize = std::env::args().nth(1).map_or(4, |a| a.parse().expect("K is a number"));
+    let system = System::embedded(k).expect("artifacts");
+    let payload: Vec<u8> = (0..8 * k).map(|i| (7 * i + 3) as u8).collect();
+    let msg = Message::well_formed(&payload);
+    println!("payload: {} bytes, {} SHA-256 blocks", payload.len(), system.shape().blocks());
     let stmt = Statement { base: 4096, digest: sha256(&payload) };
     let layout = system.layout();
     println!("table: 2^{} bits ({} bytes committed)", layout.bit_vars(), layout.words() * 8);
@@ -30,7 +34,8 @@ fn main() {
         let start = Instant::now();
         let words = system.table(&stmt, &msg).expect("table");
         witness.push(start.elapsed());
-        let (p, times) = system.prove_table_timed(&stmt, &msg, words, &checks, [i as u8; 32]).expect("prove");
+        let cts = dsig_realcrypto::sha256::hash_trace(&msg.payload);
+        let (p, times) = system.prove_table_timed(&stmt, words, &cts, &checks, [i as u8; 32]).expect("prove");
         prove.push(start.elapsed());
         phases = times;
         let start = Instant::now();
@@ -42,7 +47,7 @@ fn main() {
     verify.sort();
     witness.sort();
     let proof = proof.unwrap();
-    println!("bridges: {} for sha256; the program is checked over GF(2) with none", proof.sha.groups.len());
+    println!("bridges: {} for sha256; the program is checked over GF(2) with none", proof.sha.iter().map(|p| p.groups.len()).sum::<usize>());
     let (total, [opening, prog, sha, ram, wiring]) = proof.byte_len();
     println!("threads: {}, clmul: {:?}", dsig_field::par::threads(), dsig_binfield::clmul::backend());
     println!("prove:  median {:?} (min {:?}, max {:?}) over {runs} runs", prove[runs / 2], prove[0], prove[runs - 1]);
