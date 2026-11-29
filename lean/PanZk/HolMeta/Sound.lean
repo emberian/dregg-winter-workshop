@@ -325,6 +325,53 @@ theorem false_proves_true_not_valid (fTm tTm : Term)
       exact hF)
   simp [semConst, eval, isPrimEq, isTrue, M] at hT
 
+private theorem normalizeHyps_singleton (t : Term) : normalizeHyps [t] = [t] := by
+  simp [normalizeHyps, insertHyp]
+
+/-- A successful `assume` returns the sequent `t ⊢ t`. -/
+theorem ruleAssume_shape (t : Term) (s : Store) (th : Thm) (s' : Store)
+    (h : ruleAssume t s = .ok th s') :
+    th.hyps = [t] ∧ th.concl = t ∧ th.axioms = [] ∧ th.defs = [] := by
+  cases hb : mkBool s with
+  | error e s1 =>
+    simp only [ruleAssume, hb] at h
+    cases h
+  | ok b s1 =>
+    cases hty : (t.typeOf.id != b.id) with
+    | true =>
+      simp only [ruleAssume, hb, hty] at h
+      cases h
+    | false =>
+      simp only [ruleAssume, hb, hty, mkThm, normalizeHyps_singleton] at h
+      cases hb2 : mkBool s1 with
+      | error e s2 =>
+        simp only [hb2] at h
+        cases h
+      | ok b2 s2 =>
+        cases hc : (t.typeOf.id != b2.id) with
+        | true =>
+          simp only [hb2, hc] at h
+          cases h
+        | false =>
+          cases hhyp : hypsBool b2 [t] with
+          | false =>
+            simp only [hb2, hc, hhyp] at h
+            cases h
+          | true =>
+            simp only [hb2, hc, hhyp] at h
+            cases h
+            simp
+
+/-- The sequent returned by `assume` is true in every model. -/
+theorem ruleAssume_valid (M : Model) (t : Term) (s : Store) (th : Thm) (s' : Store)
+    (h : ruleAssume t s = .ok th s') : sequentTrue M th.hyps th.concl := by
+  obtain ⟨hh, hc, _, _⟩ := ruleAssume_shape t s th s' h
+  intro _ hall
+  rw [hc]
+  apply hall
+  rw [hh]
+  exact List.mem_cons_self
+
 /-!
 ## Not proved
 
@@ -343,7 +390,10 @@ Also not proved here:
   a predicate.
 * Boolean type preservation: a term of type `bool` denotes `U.prop`.
   `deductAntisym_sound` assumes the two conclusions do.
-* The bridge from `checkText` to `Deriv`. The derivation above joins
+* The bridge from `checkText` to `Deriv`, except `assume`. A successful
+  `ruleAssume` returns `t ⊢ t`, which is `ruleAssume_valid`. `refl` is not
+  connected to `refl_true`: `mkEq` builds an interned term, and `eval` of
+  that term is not yet shown to be `semEq`. The derivation above joins
   hypotheses with `++` and compares the `eqMp` side by term equality. The
   checker uses `unionHyps` and interned ids. `InternInv` holds of the empty
   store and is preserved by `internTm` and `internTy`. The other kernel
