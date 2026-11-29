@@ -15,9 +15,11 @@ open PanZk.OpenTheory
 abbrev VarInterp := String → Type
 
 /-- Interpretations of type operators other than `bool` and `->`. The arguments
-are the syntactic argument types. -/
-abbrev OpInterp := OTName → TyProv → List HolType → Type
+are the carriers of the argument types, so an operator's carrier does not
+change when a type variable is instantiated by a type with the same carrier. -/
+abbrev OpInterp := OTName → TyProv → List Type → Type
 
+mutual
 def semTy (V : VarInterp) (O : OpInterp) : HolType → Type
   | .mk _ (.var n) => V n
   | .mk _ (.op name prov args) =>
@@ -27,11 +29,18 @@ def semTy (V : VarInterp) (O : OpInterp) : HolType → Type
     match prov, args with
     | .undef, [] =>
       if name.comps = ["bool"] then Prop else O name .undef []
-    | .undef, [a] => O name .undef [a]
+    | .undef, [a] => O name .undef [semTy V O a]
     | .undef, [a, b] =>
-      if name.comps = ["->"] then semTy V O a → semTy V O b else O name .undef [a, b]
-    | .undef, a :: b :: c :: rest => O name .undef (a :: b :: c :: rest)
-    | .def p vs, args => O name (.def p vs) args
+      if name.comps = ["->"] then semTy V O a → semTy V O b
+      else O name .undef [semTy V O a, semTy V O b]
+    | .undef, a :: b :: c :: rest =>
+      O name .undef (semTy V O a :: semTy V O b :: semTy V O c :: semTyList V O rest)
+    | .def p vs, args => O name (.def p vs) (semTyList V O args)
+
+def semTyList (V : VarInterp) (O : OpInterp) : List HolType → List Type
+  | [] => []
+  | t :: ts => semTy V O t :: semTyList V O ts
+end
 
 def boolAt (i : Nat) : HolType := .mk i (.op boolName .undef [])
 
@@ -825,70 +834,50 @@ theorem typeOp_off_subset :
 
 `substTy` re-interns, and it does not walk into a type operator's defining
 predicate. `tySubst` is that operation on kinds. `semTy` ignores identifiers,
-so the two agree as carriers. The operator interpretation receives the
-substituted argument types: leaving `O` fixed is false, and
-`tySubst_needs_op_inst` is a counterexample.
+so the two agree as carriers. An operator is applied to the carriers of its
+arguments, so substitution is composition with the variable interpretation
+and the operator interpretation stays fixed.
 -/
 
+mutual
 def tySubst (σ : String → HolType) : HolType → HolType
   | .mk _ (.var n) => σ n
-  | .mk i (.op name prov args) =>
-    .mk i (.op name prov (args.map (tySubst σ)))
+  | .mk i (.op name prov args) => .mk i (.op name prov (tySubstList σ args))
+
+def tySubstList (σ : String → HolType) : List HolType → List HolType
+  | [] => []
+  | t :: ts => tySubst σ t :: tySubstList σ ts
+end
 
 def varInst (V : VarInterp) (O : OpInterp) (σ : String → HolType) : VarInterp :=
   fun n => semTy V O (σ n)
 
-def opInst (O : OpInterp) (σ : String → HolType) : OpInterp :=
-  fun name prov args => O name prov (args.map (tySubst σ))
-
+mutual
 theorem semTy_tySubst (V : VarInterp) (O : OpInterp) (σ : String → HolType) :
-    (t : HolType) → semTy V O (tySubst σ t) = semTy (varInst V O σ) (opInst O σ) t
+    (t : HolType) → semTy V O (tySubst σ t) = semTy (varInst V O σ) O t
   | .mk _ (.var _) => by
     simp [tySubst, semTy, varInst]
   | .mk _ (.op name prov args) => by
     match prov, args with
     | .undef, [] =>
-      by_cases h : name.comps = ["bool"]
-      · simp [tySubst, semTy, h]
-      · simp [tySubst, semTy, opInst, h]
+      simp [tySubst, tySubstList, semTy]
     | .undef, [a] =>
-      simp [tySubst, semTy, opInst]
+      simp [tySubst, tySubstList, semTy, semTy_tySubst V O σ a]
     | .undef, [a, b] =>
-      by_cases h : name.comps = ["->"]
-      · simp [tySubst, semTy, h, semTy_tySubst V O σ a, semTy_tySubst V O σ b]
-      · simp [tySubst, semTy, opInst, h]
-    | .undef, _ :: _ :: _ :: _ =>
-      simp [tySubst, semTy, opInst]
-    | .def _ _, _ =>
-      simp [tySubst, semTy, opInst]
-termination_by t => sizeOf t
+      simp [tySubst, tySubstList, semTy, semTy_tySubst V O σ a, semTy_tySubst V O σ b]
+    | .undef, a :: b :: c :: rest =>
+      simp [tySubst, tySubstList, semTy, semTy_tySubst V O σ a, semTy_tySubst V O σ b,
+        semTy_tySubst V O σ c, semTyList_tySubst V O σ rest]
+    | .def _ _, args =>
+      simp [tySubst, semTy, semTyList_tySubst V O σ args]
 
-/-- `O` sees syntactic arguments. Instantiating `foo a` to `foo bool` changes
-the carrier when `O` distinguishes those arguments, so the plain `O` cannot
-stay on the right-hand side. -/
-theorem tySubst_needs_op_inst :
-    ∃ (O : OpInterp) (σ : String → HolType) (t : HolType),
-      semTy (fun _ => Unit) O (tySubst σ t) ≠
-        semTy (varInst (fun _ => Unit) O σ) O t := by
-  let foo : OTName := ⟨["foo"]⟩
-  let t : HolType := .mk 0 (.op foo .undef [.mk 1 (.var "a")])
-  let σ : String → HolType := fun n =>
-    if n = "a" then boolAt 0 else .mk 2 (.var n)
-  let O : OpInterp := fun _ _ args =>
-    match args with
-    | [.mk _ (.var "a")] => Unit
-    | _ => Empty
-  refine ⟨O, σ, t, ?_⟩
-  have hσ : σ "a" = boolAt 0 := by
-    simp [σ, boolAt]
-  have hL : semTy (fun _ => Unit) O (tySubst σ t) = Empty := by
-    simp [t, tySubst, hσ, foo, O, boolAt, List.map, semTy]
-  have hR : semTy (varInst (fun _ => Unit) O σ) O t = Unit := by
-    simp [t, foo, O, semTy]
-  rw [hL, hR]
-  intro hEq
-  have : Nonempty Empty := hEq.symm ▸ (⟨()⟩ : Nonempty Unit)
-  exact this.elim fun e => nomatch e
+theorem semTyList_tySubst (V : VarInterp) (O : OpInterp) (σ : String → HolType) :
+    (ts : List HolType) →
+      semTyList V O (tySubstList σ ts) = semTyList (varInst V O σ) O ts
+  | [] => by simp [tySubstList, semTyList]
+  | t :: ts => by
+    simp [tySubstList, semTyList, semTy_tySubst V O σ t, semTyList_tySubst V O σ ts]
+end
 
 /-!
 ## defineConst
