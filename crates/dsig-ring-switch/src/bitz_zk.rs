@@ -14,12 +14,12 @@
 //!
 //! # 1. Zero-knowledge sumcheck in characteristic two
 //!
-//! Libra's mask `g = sum_k g_k(x_k)` [XZZPS19, §4.1] has hypercube sum `2^(n-1) sum_k (g_k(0) +
+//! Libra's mask `g = sum_k g_k(x_k)` \[XZZPS19, §4.1\] has hypercube sum `2^(n-1) sum_k (g_k(0) +
 //! g_k(1))` and round-`k` contribution `2^(n-k-1) g_k(X) + const`; in characteristic 2 every
 //! power of two above `2^0` vanishes, so only the last round is masked. This is the failure that
 //! `dsig_field::libra` refuses (commit "Libra refuses characteristic two") and that the Binius64
-//! specification works around by restricting to `eq`-weighted MLE-checks [Binius64, §6.3,
-//! following Gru24]. We use a mask that works for an arbitrary summand:
+//! specification works around by restricting to `eq`-weighted MLE-checks \[Binius64, §6.3,
+//! following Gru24\]. We use a mask that works for an arbitrary summand:
 //!
 //! ```text
 //! g(x) = sum_k g_k(x_k) * prod_{j != k} x_j,        deg g_k = d_k.
@@ -52,7 +52,7 @@
 //!
 //! [`crate::bitz_gkr`] reveals, per layer `m`, the children `V_m~(0, y*)`, `V_m~(1, y*)`, which are
 //! multilinear evaluations of the product tree. Following Libra's randomized low-degree extension
-//! [XZZPS19, §4.1] (the vanishing factor `x (1 + x)` of `{0, 1}` in characteristic 2), layer `m`
+//! \[XZZPS19, §4.1\] (the vanishing factor `x (1 + x)` of `{0, 1}` in characteristic 2), layer `m`
 //! (variables `(x_0, y)`, `x_0` the child bit) is replaced by
 //!
 //! ```text
@@ -98,20 +98,20 @@
 //! # 4. Hiding commitments to bit tables
 //!
 //! `BinPcs` opens a claim `m~(z) = v` by sending the 64 lane values `s_u = m~(u, z_hi)`
-//! (ring switching [DP24, §3]), a sumcheck on the packed table `P`, and BaseFold [ZCF24, DP24 §4]
+//! (ring switching \[DP24, §3\]), a sumcheck on the packed table `P`, and BaseFold \[ZCF24, DP24 §4\]
 //! symbols. The zero-knowledge variant (opt-in; the default mode keeps its bytes):
 //!
-//! * **Packed oracle: zero-knowledge BaseFold** [Dia25, Cons. 4.1] as specialised in
-//!   [Binius64, §7.2]: the packed polynomial gets `kappa >= 2 * queries * 2^fold` uniform high
+//! * **Packed oracle: zero-knowledge BaseFold** \[Dia25, Cons. 4.1\] as specialised in
+//!   \[Binius64, §7.2\]: the packed polynomial gets `kappa >= 2 * queries * 2^fold` uniform high
 //!   coefficients in the novel basis (a free shift by `2^l` positions), the code lives on an
 //!   affine subspace disjoint from `span(beta_0, ..., beta_(l-1))` (so the high part's evaluations
-//!   are a nonsingular scaled Vandermonde of the pads [Dia25, Lemma 4.4]), a uniform `K`-valued
+//!   are a nonsingular scaled Vandermonde of the pads \[Dia25, Lemma 4.4\]), a uniform `K`-valued
 //!   mask polynomial `omega` of the same length is committed in the same Merkle leaves (its symbol
 //!   salts each leaf), the prover sends `s' = <omega, T>`, the verifier draws `gamma`, and the
 //!   ring-switching sumcheck and BaseFold both run on `(1 + gamma) P + gamma omega`, uniform for
 //!   `gamma != 0`. The linear query is the ring-switching target directly, so there is no
-//!   separate ring sumcheck and no `p_eval` in the clear. Simulator: [Dia25, Thm. 4.3].
-//! * **Ring switching.** Zero-knowledge ring switching is open in the literature [Dia25, §5]; the
+//!   separate ring sumcheck and no `p_eval` in the clear. Simulator: \[Dia25, Thm. 4.3\].
+//! * **Ring switching.** Zero-knowledge ring switching is open in the literature \[Dia25, §5\]; the
 //!   lane vector `s` must be revealed in full to form the tensor-algebra target. We hide it with
 //!   the blinding cells of §3: at a claim point whose top coordinate `b*` is uniform,
 //!   `s_u = (1 + b*) D_u + b* B~(u, z')` and the lanes `B~(u, z')` are independent and uniform as
@@ -130,7 +130,7 @@
 //! All `K`-valued masks (§1's `g_k` coefficients, §2's `(a_m, b_m, c_m)`) live in one
 //! `K`-valued oracle committed with the zero-knowledge BaseFold of §4 before the first challenge
 //! that depends on them; every mask value the protocol reveals (`e_k`, `C_m`) is a linear query
-//! on that oracle, discharged in the single batched opening. The simulator of [Dia25] reveals only
+//! on that oracle, discharged in the single batched opening. The simulator of \[Dia25\] reveals only
 //! the query targets, which §1–§2 already simulate.
 //!
 //! # 6. Composition and cost
@@ -152,20 +152,20 @@
 //! | char-2 sumcheck mask | `dsig_binfield::zk_sumcheck` | `char2_masked_sumcheck_simulator_bijection` |
 //! | GKR layer masks | [`crate::bitz_gkr::prove_zk`] | open |
 //! | leaf reductions with blinding cells | open | open |
-//! | zero-knowledge BaseFold, mask oracle | open | [Dia25, Thm. 4.3] (paper) |
+//! | zero-knowledge BaseFold, mask oracle | open | \[Dia25, Thm. 4.3\] (paper) |
 //! | ring-switch lane blinding | open | span bound (paper) |
 //!
 //! # References
 //!
-//! * [XZZPS19] Xie, Zhang, Zhang, Papamanthou, Song. Libra: Succinct zero-knowledge proofs with
+//! * \[XZZPS19\] Xie, Zhang, Zhang, Papamanthou, Song. Libra: Succinct zero-knowledge proofs with
 //!   optimal prover computation. CRYPTO 2019.
-//! * [CFS17] Chiesa, Forbes, Spooner. A zero knowledge sumcheck and its applications. arXiv
+//! * \[CFS17\] Chiesa, Forbes, Spooner. A zero knowledge sumcheck and its applications. arXiv
 //!   1704.02086.
-//! * [DP24] Diamond, Posen. Polylogarithmic proofs for multilinears over binary towers. ePrint
+//! * \[DP24\] Diamond, Posen. Polylogarithmic proofs for multilinears over binary towers. ePrint
 //!   2024/504.
-//! * [Dia25] Diamond. Zero-knowledge polynomial commitment in binary fields. ePrint 2025/1015.
-//! * [ZCF24] Zeilberger, Chen, Fisch. BaseFold. CRYPTO 2024.
-//! * [Binius64] Irreducible. Binius64 blueprint, §6.3 (zero-knowledge sumcheck machinery) and
+//! * \[Dia25\] Diamond. Zero-knowledge polynomial commitment in binary fields. ePrint 2025/1015.
+//! * \[ZCF24\] Zeilberger, Chen, Fisch. BaseFold. CRYPTO 2024.
+//! * \[Binius64\] Irreducible. Binius64 blueprint, §6.3 (zero-knowledge sumcheck machinery) and
 //!   §7.2 (batched zero-knowledge BaseFold).
-//! * [Gru24] Gruen. Some improvements for the PIOP for ZeroCheck. ePrint 2024/108.
-//! * [BitZ] ePrint 2026/2141.
+//! * \[Gru24\] Gruen. Some improvements for the PIOP for ZeroCheck. ePrint 2024/108.
+//! * \[BitZ\] ePrint 2026/2141.
