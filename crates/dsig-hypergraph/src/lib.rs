@@ -51,7 +51,10 @@ pub mod ternary_bonsai;
 pub use optic_shout::{
     OpticShoutError, OpticShoutProof, prove_optic_with_shout, verify_optic_with_shout,
 };
-pub use open_hypergraph::loader::{LoadError, load_pinned_bundle, test_circuit, test_circuits};
+pub use open_hypergraph::loader::{
+    LoadError, load_pinned_bundle, load_pinned_optics, optic_of, test_circuit, test_circuits, test_optic,
+    test_optics,
+};
 pub use open_hypergraph::{Builder, HgError, Layers, Op, OpenHypergraph, QTerm, Sort, WireId};
 pub use optic_adjoint::{
     AdjointError, AdjointProof, OpticHypergraph, prove_optic_adjoint, to_optic,

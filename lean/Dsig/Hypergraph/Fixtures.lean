@@ -289,6 +289,26 @@ def lookupNet : Net :=
     let y ← Bld.edge .mul [] [t.headD 0, x]
     Bld.output (y.headD 0))).1
 
+/-- `tests/optic_adjoint.rs` `residuals_are_minimal`: `w = 3 ((M x)_0 + (M x)_1)` with
+`M = [[1, 2, 3, 4], [5, 6, 7, 8]]`, linear, so its optic saves nothing. -/
+def opticLinearNet : Net :=
+  (runBld 0 (do
+    let x ← (List.range 4).mapM fun _ => Bld.input .field
+    let y ← Bld.edge (.matVec 2 4 0) ((List.range 8).map fun i => Fp61.ofNat (i + 1)) x
+    let z ← Bld.edge .add [] [y.getD 0 0, y.getD 1 0]
+    let w ← Bld.edge (.scale (Fp61.ofNat 3)) [] [z.headD 0]
+    Bld.output (w.headD 0))).1
+
+/-- `tests/optic_adjoint.rs` `index_wires_carry_no_cotangent`: `T[i] * x` for the public table
+`T[k] = 3 k + 1`, `k < 8`, with `i` an `Index` input. -/
+def opticIndexNet : Net :=
+  (runBld 0 (do
+    let i ← Bld.input .index
+    let x ← Bld.input .field
+    let t ← Bld.edge (.lookup 8 0) ((List.range 8).map fun k => Fp61.ofNat (3 * k + 1)) [i]
+    let y ← Bld.edge .mul [] [t.headD 0, x]
+    Bld.output (y.headD 0))).1
+
 /-- One circuit generator call of a test; a test's calls share one `rng` stream. -/
 inductive Gen where
   | rand (inputs edges outputs : Nat)
@@ -334,9 +354,12 @@ def testNets : List (String × Net) :=
    ("recurrence_t16_d4_a5_readout", recurrenceNet 16 4 (Fp61.ofNat 5) true),
    ("recurrence_t16_d4_a1", recurrenceNet 16 4 Fp61.one false),
    ("recurrence_t32_d8_a2_readout", recurrenceNet 32 8 (Fp61.ofNat 2) true),
-   ("recurrence_t8_d3_a4_readout", recurrenceNet 8 3 (Fp61.ofNat 4) true)]
+   ("recurrence_t8_d3_a4_readout", recurrenceNet 8 3 (Fp61.ofNat 4) true),
+   ("optic_linear", opticLinearNet),
+   ("optic_index", opticIndexNet)]
 
-/-- Name, netlist, KAT input (`[2, 9]` for the lookup fixture, whose first input is an index). -/
+/-- Name, netlist, KAT input (`[2, 9]` and `[5, 9]` for the lookup fixtures, whose first input
+is an index). -/
 def hgFixtures : List (String × Net × List Fp61) :=
   let inputsOf (seed : UInt64) (n : Nat) : List Fp61 :=
     ((List.range n).foldl (fun (acc : List Fp61 × UInt64) _ =>
@@ -344,6 +367,7 @@ def hgFixtures : List (String × Net × List Fp61) :=
       (acc.1 ++ [Fp61.ofNat (z.toNat % p61)], s)) ([], seed)).1
   testNets.zipIdx.map fun ((name, n), k) =>
     if name = "lookup_table5" then (name, n, [Fp61.ofNat 2, Fp61.ofNat 9])
+    else if name = "optic_index" then (name, n, [Fp61.ofNat 5, Fp61.ofNat 9])
     else (name, n, inputsOf (UInt64.ofNat (1000 + k)) n.inputs.length)
 
 def encodeHgBundle (fs : List (String × Hg)) : Dcbor.Cbor :=

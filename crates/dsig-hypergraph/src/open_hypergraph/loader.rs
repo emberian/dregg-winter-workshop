@@ -8,17 +8,30 @@
 //! ([`OpenHypergraph::stratify_parallel_layers`]) with its edges listed in a topological order
 //! (every source an input or a target of an earlier edge): exactly `Hg.wf` and `Hg.ordered` of the
 //! Lean side, the hypotheses of `evalWires_holds`, `evalWires_unique` and `evalWires_complete`.
+//!
+//! [`load_pinned_optics`] loads the optics `Dsig.Hypergraph.toOptic` emits
+//! (`lean/Dsig/Hypergraph/OpticEmit.lean`): both legs pass the same checks, and the legs must fit
+//! together (the forward leg's outputs end with the residual wires, the reverse leg takes one input
+//! per residual and per output and returns one cotangent per input). `toOptic_vjp` proves that
+//! every emitted reverse leg computes `J^T q`; Rust derives no adjoint itself, [`optic_of`] only
+//! looks one up.
 
 use dsig_field::Fp;
 use dsig_field::dcbor::{self, Cbor};
 use dsig_field::keccak::turboshake256;
 
 use super::{HgError, Op, OpenHypergraph, Sort};
+use crate::optic_adjoint::OpticHypergraph;
 
 /// The test-circuit bundle (`Dsig.Hypergraph.hgBundle`, written by `lake exe dsig-emit`).
 pub const TEST_CIRCUITS_CBOR: &[u8] = include_bytes!("../../descriptors/test_circuits.dsig.cbor");
 /// `TurboSHAKE256(TEST_CIRCUITS_CBOR, 0x21, 32)`.
-pub const TEST_CIRCUITS_PIN: &str = "8c255f07d948357fde21fb1904bd10ddfb59ce1a0c8cf61f76f07f3683103ae3";
+pub const TEST_CIRCUITS_PIN: &str = "34b363c2845eef8ce358e0f0c9606a0635492db971a0caf128ab970a9538ddc9";
+
+/// The optics of the differentiated test circuits (`Dsig.Hypergraph.opticFixtures`).
+pub const OPTICS_CBOR: &[u8] = include_bytes!("../../descriptors/optics.dsig.cbor");
+/// `TurboSHAKE256(OPTICS_CBOR, 0x21, 32)`.
+pub const OPTICS_PIN: &str = "311078e71d8d7a7f613213d0560a070bd3b10e68c27285ccf0fe4ed2f87f7ca7";
 
 const MAX_BYTES: usize = 1 << 24;
 
@@ -36,6 +49,10 @@ pub enum LoadError {
     Name,
     /// Edge `edge` reads a wire that no input or earlier edge drives (`Hg.ordered` fails).
     Order { edge: usize },
+    /// The two legs of an optic do not fit together.
+    Optic,
+    /// No pinned optic has this hypergraph as its source.
+    Unpinned,
 }
 
 fn parse_pin(hex: &str) -> Result<[u8; 32], LoadError> {
@@ -208,4 +225,66 @@ pub fn test_circuits() -> &'static [(String, OpenHypergraph)] {
 /// A named circuit of the pinned test bundle.
 pub fn test_circuit(name: &str) -> Result<OpenHypergraph, LoadError> {
     test_circuits().iter().find(|(n, _)| n == name).map(|(_, g)| g.clone()).ok_or(LoadError::Name)
+}
+
+/// One optic entry: the legs fit together (see the module docs).
+fn optic_of_entry(fwd: OpenHypergraph, rev: OpenHypergraph, residual_wires: Vec<u32>) -> Result<OpticHypergraph, LoadError> {
+    let n_res = residual_wires.len();
+    let n_out = fwd.outputs.len().checked_sub(n_res).ok_or(LoadError::Optic)?;
+    if fwd.outputs[n_out..] != residual_wires[..]
+        || rev.inputs.len() != n_res + n_out
+        || rev.outputs.len() != fwd.inputs.len()
+        || rev.wires.iter().any(|s| *s != Sort::Field)
+    {
+        return Err(LoadError::Optic);
+    }
+    Ok(OpticHypergraph { fwd, rev, residual_wires })
+}
+
+/// Load a pinned optic bundle `[[name, fwd, rev, residuals], ..]` (`Dsig.Hypergraph.encodeOpticBundle`).
+pub fn load_pinned_optics(bytes: &[u8], pin_hex: &str) -> Result<Vec<(String, OpticHypergraph)>, LoadError> {
+    let item = pinned_cbor(bytes, pin_hex)?;
+    array(&item)?
+        .iter()
+        .map(|entry| match array(entry)? {
+            [Cbor::Text(name), f, r, res] => Ok((
+                String::from_utf8(name.clone()).map_err(|_| LoadError::Shape)?,
+                optic_of_entry(hypergraph_of(f)?, hypergraph_of(r)?, u32s(res)?)?,
+            )),
+            _ => Err(LoadError::Shape),
+        })
+        .collect()
+}
+
+/// The pinned optic bundle, loaded once.
+pub fn test_optics() -> &'static [(String, OpticHypergraph)] {
+    static BUNDLE: std::sync::OnceLock<Vec<(String, OpticHypergraph)>> = std::sync::OnceLock::new();
+    BUNDLE.get_or_init(|| load_pinned_optics(OPTICS_CBOR, OPTICS_PIN).expect("the pinned optic bundle loads"))
+}
+
+/// The optic of a named test circuit.
+pub fn test_optic(name: &str) -> Result<OpticHypergraph, LoadError> {
+    test_optics().iter().find(|(n, _)| n == name).map(|(_, o)| o.clone()).ok_or(LoadError::Name)
+}
+
+/// The pinned optic whose source is `hg` (its forward leg without the residual outputs).
+pub fn optic_of(hg: &OpenHypergraph) -> Result<OpticHypergraph, LoadError> {
+    test_optics()
+        .iter()
+        .map(|(_, o)| o)
+        .find(|o| {
+            let f = &o.fwd;
+            let n_out = f.outputs.len() - o.residual_wires.len();
+            f.wires == hg.wires
+                && f.ops == hg.ops
+                && f.s_offsets == hg.s_offsets
+                && f.s_wires == hg.s_wires
+                && f.t_offsets == hg.t_offsets
+                && f.t_wires == hg.t_wires
+                && f.inputs == hg.inputs
+                && f.params == hg.params
+                && f.outputs[..n_out] == hg.outputs[..]
+        })
+        .cloned()
+        .ok_or(LoadError::Unpinned)
 }
