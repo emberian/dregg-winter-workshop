@@ -118,7 +118,7 @@ The 3-custodian protocol no longer needs it (section 3). It remains the right to
 
 ## 7. Open
 
-- **Mode B wiring is not committed yet.** It touches `modeb.rs`, `mpc.rs` and the main `.rs`, which carry the malicious-security lane's uncommitted Freivalds hunks. It waits for that lane.
+- **The full malicious-custodian suite** (`--suite`, Mode A classes plus the updated `modeb_body`/`modeb_dec` rows) was not rerun after this change. Only `--suite-modeb` was.
 - **Selective failure inside the verified gates (MPC side, reported to that lane).** This affects the wrap decode of step 5 too. `trunc_v` returns the first dealer's run and only checks `delta^3 = delta` against the second. A first dealer that adds 1 to both floor parts (MACs consistent) makes the residual `c1 - c2 - 1`, which aborts exactly when `c1 = 0, c2 = 1`. Both carries depend on the input's low bits, so the abort probability depends on the phase. The fix belongs in `trunc_v` (an exact check of both runs).
   - A truncation dealer that tampers only `F_lo` (not `F_hi`) changes the output iff the opened `z' < H`. Knowing its mask `u`, it thereby chooses a threshold on the secret `x`, so the dual check's abort leaks one comparison bit.
   - The `trunc_mod` unwrap dealer has the same shape. It feeds the message components, so a data-dependent error there makes the message check abort data-dependently.
