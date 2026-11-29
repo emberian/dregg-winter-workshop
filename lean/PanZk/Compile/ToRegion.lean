@@ -97,9 +97,11 @@ def andE {k : Nat} (a b : PureExp k) : PureExp k := .bin .and a b
 /-- The complement of a flag. -/
 def notE {k : Nat} (a : PureExp k) : PureExp k := .bin .xor a (cw 1)
 
+/-- `x` when the flag `h` is set and zero otherwise: `0 - h` is all ones or zero. -/
+def maskE {k : Nat} (h x : PureExp k) : PureExp k := .bin .and (.bin .sub (cw 0) h) x
+
 /-- `x` when the flag `h` is set and `y` otherwise. -/
-def muxE {k : Nat} (h x y : PureExp k) : PureExp k :=
-  .bin .add (.bin .mul h x) (.bin .mul (notE h) y)
+def muxE {k : Nat} (h x y : PureExp k) : PureExp k := .bin .xor y (maskE h (.bin .xor x y))
 
 def binE : Binop → BOp
   | .Add => .add
@@ -158,12 +160,24 @@ theorem notE_eval {a : PureExp k} {x : Bool} (ha : a.toP.eval σ = (boolWord x).
   rw [notE, bin_eval σ ha (cw_eval σ 1)]
   cases x <;> rfl
 
+theorem maskE_eval {h a : PureExp k} {c : Bool} {x : Word}
+    (hh : h.toP.eval σ = (boolWord c).toNat) (ha : a.toP.eval σ = x.toNat) :
+    (maskE h a).toP.eval σ = (if c then x else 0).toNat := by
+  rw [maskE, bin_eval σ (bin_eval σ (cw_eval σ 0) hh) ha]
+  cases c
+  · simp [bvOp, boolWord]
+  · show ((0 - 1) &&& x).toNat = x.toNat
+    rw [show (0 : Word) - 1 = BitVec.allOnes 64 by decide, BitVec.allOnes_and]
+
 theorem muxE_eval {h a b : PureExp k} {c : Bool} {x y : Word}
     (hh : h.toP.eval σ = (boolWord c).toNat) (ha : a.toP.eval σ = x.toNat)
     (hb : b.toP.eval σ = y.toNat) :
     (muxE h a b).toP.eval σ = (if c then x else y).toNat := by
-  rw [muxE, bin_eval σ (bin_eval σ hh ha) (bin_eval σ (notE_eval σ hh) hb)]
-  cases c <;> simp [bvOp, boolWord]
+  rw [muxE, bin_eval σ hb (maskE_eval σ hh (bin_eval σ ha hb))]
+  cases c
+  · simp [bvOp]
+  · simp only [bvOp, ↓reduceIte]
+    rw [BitVec.xor_comm x y, ← BitVec.xor_assoc, BitVec.xor_self, BitVec.zero_xor]
 
 theorem binE_eval (o : Binop) {a b : PureExp k} {x y : Word}
     (ha : a.toP.eval σ = x.toNat) (hb : b.toP.eval σ = y.toNat) :
@@ -962,9 +976,12 @@ theorem expOk_andE {a b : PureExp k} (ha : expOk a) (hb : expOk b) : expOk (andE
 
 theorem expOk_notE {a : PureExp k} (ha : expOk a) : expOk (notE a) := ⟨trivial, ha, expOk_cw 1⟩
 
+theorem expOk_maskE {h a : PureExp k} (hh : expOk h) (ha : expOk a) : expOk (maskE h a) :=
+  ⟨trivial, ⟨trivial, expOk_cw 0, hh⟩, ha⟩
+
 theorem expOk_muxE {h a b : PureExp k} (hh : expOk h) (ha : expOk a) (hb : expOk b) :
     expOk (muxE h a b) :=
-  ⟨trivial, ⟨trivial, hh, ha⟩, ⟨trivial, expOk_notE hh, hb⟩⟩
+  ⟨trivial, hb, expOk_maskE hh ⟨trivial, ha, hb⟩⟩
 
 theorem expOk_cmpE (c : Cmp) {a b : PureExp k} (ha : expOk a) (hb : expOk b) :
     expOk (cmpE c a b) := by
