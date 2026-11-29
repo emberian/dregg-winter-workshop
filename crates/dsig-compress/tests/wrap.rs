@@ -354,8 +354,8 @@ fn checkpointed_wrap_verifies_with_half_the_gkr() {
 
 /// The midpoint is committed and constrained: a table whose midpoint slot is not the state after
 /// twelve rounds (one bit flipped) fails where the GKR's midpoint claims meet the table, although
-/// the `Input || Output` half, which is all the wiring sees, is honest. A wrap that left the
-/// midpoint claims out of the batch would accept this table.
+/// the `Input || Output` half, which is all the wiring sees, is honest. The second half of the test
+/// runs the same discharge with the midpoint claims left out and shows it accepts this table.
 #[test]
 fn tooth_a_wrong_midpoint_is_rejected() {
     use dsig_compress::{prove_batch, prove_bridge};
@@ -423,4 +423,21 @@ fn tooth_a_wrong_midpoint_is_rejected() {
     let (_, opening) = prove_open_linear(&params.akita, &state, form.weights(), t.inner_mut());
     let forged = WrappedProof { root: state.root, gkr, batch, bridge, opening };
     assert!(matches!(verify_v(&params, &forged), Err(WrapError::Batch(_))));
+
+    // The ablation: the same tampered table, discharged by a verifier that batches only the
+    // input and output claims (the wrap's own steps, with the midpoint claims dropped), accepts.
+    // So it is the midpoint claims in the batch that reject the table above.
+    use dsig_compress::{verify_batch, verify_bridge};
+    use dsig_lattice_pcs::params::ColumnKind;
+    use dsig_lattice_pcs::verifier::verify_open_linear;
+    let io_only: Vec<BinClaim> = vec![lifted[0].clone(), lifted[3].clone()];
+    let mut pt = BinTranscript::new(b"wrap-test/ablation");
+    let (batch, point) = prove_batch(&table, &io_only, &mut pt).unwrap();
+    let (bridge, form) = prove_bridge(&table, &point, params.bridge_l1, &mut pt).unwrap();
+    let (_, opening) = prove_open_linear(&params.akita, &state, form.weights(), pt.inner_mut());
+    let mut vt = BinTranscript::new(b"wrap-test/ablation");
+    let (vpoint, vvalue) = verify_batch(&io_only, &batch, &mut vt).unwrap();
+    let vform = verify_bridge(&vpoint, vvalue, params.bridge_l1, &bridge, &mut vt).unwrap();
+    verify_open_linear(&params.akita, &state.root, |z| vform.weight_at(z), vform.value, ColumnKind::Bit, None, &opening, vt.inner_mut())
+        .unwrap();
 }
