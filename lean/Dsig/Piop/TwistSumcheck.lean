@@ -412,27 +412,29 @@ one without:
 * `r'` (`tau` coordinates): the defects of (R), (W), (S), (O) are multilinear in `r'`, 1 each;
 * `rho`, `sigma` (`kappa` coordinates each): the defect of (O) is multilinear in each
   coordinate, 1 each; with no wide digit nothing depends on them, 0 each;
-* the scalar `g` and two scalars per one-hot column: the batched defect is linear in each, 1;
+* the scalar `g`, two scalars per one-hot column, and then one link scalar per digit bit of
+  each one-hot column (`links` in total, in `wide_columns` order): the batched defect is linear
+  in each, 1;
 * first sum-check: `kappa` address rounds of degree 3 (2 with no wide digit) and `tau` cycle
   rounds of degree `d + 2`;
 * one scalar `z` per one-hot column: linear, 1;
 * second sum-check: `tau` rounds of degree `max (d + 2) 3` (`d + 2` with no wide digit);
 * four lane scalars: linear, 1 each; lane sum-check: 6 rounds of degree 2. -/
-def twistSchedule (kappa tau d wide : Nat) : List Nat :=
+def twistSchedule (kappa tau d wide links : Nat) : List Nat :=
   List.replicate tau 1 ++ List.replicate (2 * kappa) (if wide = 0 then 0 else 1)
-    ++ List.replicate (1 + 2 * wide) 1
+    ++ List.replicate (1 + 2 * wide) 1 ++ List.replicate links 1
     ++ List.replicate kappa (if wide = 0 then 2 else 3) ++ List.replicate tau (d + 2)
     ++ List.replicate wide 1
     ++ List.replicate tau (if wide = 0 then d + 2 else max (d + 2) 3)
     ++ List.replicate 4 1 ++ List.replicate 6 2
 
 /-- The Twist soundness-error numerator. -/
-def twistErrorNumerator (kappa tau d wide : Nat) : Nat :=
-  if wide = 0 then 2 * kappa + (d + 2) * tau + (d + 3) * tau + 17
-  else 5 * kappa + (d + 3) * tau + max (d + 2) 3 * tau + 3 * wide + 17
+def twistErrorNumerator (kappa tau d wide links : Nat) : Nat :=
+  if wide = 0 then 2 * kappa + (d + 2) * tau + (d + 3) * tau + links + 17
+  else 5 * kappa + (d + 3) * tau + max (d + 2) 3 * tau + 3 * wide + links + 17
 
-theorem twist_error_numerator (kappa tau d wide : Nat) :
-    (twistSchedule kappa tau d wide).sum = twistErrorNumerator kappa tau d wide := by
+theorem twist_error_numerator (kappa tau d wide links : Nat) :
+    (twistSchedule kappa tau d wide links).sum = twistErrorNumerator kappa tau d wide links := by
   by_cases hw : wide = 0
   · subst hw
     simp only [twistSchedule, twistErrorNumerator, List.sum_append, List.sum_replicate_nat,
@@ -447,22 +449,22 @@ on challenge prefixes whose flip counts obey `twistSchedule`, a run that starts 
 statement) ends live (the verifier accepts) on at most a
 `twistErrorNumerator / |S|` fraction of the challenge tuples, as an exact `RatProb`
 inequality. -/
-theorem twist_rbr_sound {α : Type} (S : List α) (hSpos : 0 < S.length) (kappa tau d wide : Nat)
+theorem twist_rbr_sound {α : Type} (S : List α) (hSpos : 0 < S.length) (kappa tau d wide links : Nat)
     (live : List α → Bool)
-    (hflip : ∀ pref : List α, pref.length < (twistSchedule kappa tau d wide).length →
+    (hflip : ∀ pref : List α, pref.length < (twistSchedule kappa tau d wide links).length →
       live pref = false →
       (S.filter (fun r => live (pref ++ [r]))).length
-        ≤ (twistSchedule kappa tau d wide).getD pref.length 0)
+        ≤ (twistSchedule kappa tau d wide links).getD pref.length 0)
     (hdead : live [] = false) :
     RatProb.le
-      ⟨((tuples S (twistSchedule kappa tau d wide).length).filter live).length,
-        S.length ^ (twistSchedule kappa tau d wide).length, Nat.pow_pos hSpos⟩
-      ⟨twistErrorNumerator kappa tau d wide, S.length, hSpos⟩ := by
-  have h := rbr_count S live (fun i => (twistSchedule kappa tau d wide).getD i 0)
-    (twistSchedule kappa tau d wide).length hflip (twistSchedule kappa tau d wide).length []
+      ⟨((tuples S (twistSchedule kappa tau d wide links).length).filter live).length,
+        S.length ^ (twistSchedule kappa tau d wide links).length, Nat.pow_pos hSpos⟩
+      ⟨twistErrorNumerator kappa tau d wide links, S.length, hSpos⟩ := by
+  have h := rbr_count S live (fun i => (twistSchedule kappa tau d wide links).getD i 0)
+    (twistSchedule kappa tau d wide links).length hflip (twistSchedule kappa tau d wide links).length []
     (by simp) hdead
   rw [countLive_eq_filter_length, List.length_nil,
-    degSum_getD (twistSchedule kappa tau d wide) _ 0 (fun i => by simp),
+    degSum_getD (twistSchedule kappa tau d wide links) _ 0 (fun i => by simp),
     twist_error_numerator] at h
   simpa only [RatProb.le, List.nil_append] using h
 

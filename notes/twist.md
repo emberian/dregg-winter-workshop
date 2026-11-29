@@ -51,10 +51,16 @@ low variables first.
 | `ra_i`, `wa_i`, `c_i=1`| `tau`           | the address bit of cycle `j`                           |
 | `ra_i`, `wa_i`, `c_i>1`| `c_i + tau`     | bit `(k, j)` is 1 iff digit `i` of the address is `k`  |
 | `rv`, `wv`, `inc`      | `6 + tau`       | bit `(u, j)` is bit `u` of the word of cycle `j`       |
+| `ra_bit_b`, `wa_bit_b` | `tau`           | bit `b` of the address, for each bit `b` of a digit with `c_i > 1` |
 
 `inc_j = wv_j + Val(wa_j, j)` is the only column that exists purely for Twist. It is one word
 per cycle (not a `K x T` table as in Figure 9 of the paper, which relies on a commitment that
 is free on zeros): the paper's `Inc(k, j)` is the virtual product `wa(k, j) * inc(j)`.
+
+The address bit columns of one-hot digits are the addresses a system constrains elsewhere
+(the machine's register indices and pointers); the argument ties each one-hot column to them
+(identity (L) below). For a one-bit digit the digit column is itself the address bit, so no
+separate bit column exists.
 
 For a digit column `A_i` write `A_i~(x, y)` for its multilinear extension; a one-bit digit
 with address bit column `a` has `A_i~(x, y) = 1 + x + a~(y)`. The address indicator is
@@ -81,27 +87,36 @@ and for every digit column `A_i` with `c_i > 1`, every `j`, and all `x, y`:
 
     (S)  sum_k A_i(k, j) = 1
     (O)  A_i~(x, j) * A_i~(y, j) = sum_k A_i(k, j) * eq(x, k) * eq(y, k)
+    (L)  a_b(j) = sum_k A_i(k, j) * k_t        for each bit b = off_i + t of digit i
 
 (S) and (O) together hold iff `A_i(., j)` is a unit vector: (O) is an identity of polynomials
 multilinear in `x` and in `y`, and comparing it on Boolean `(x, y) = (k, l)` gives
 `A_i(k, j) A_i(l, j) = [k = l] A_i(k, j)`, so at most one entry is 1; (S) makes the number of
-ones odd. Given unit vectors, (R) and (W) for all `j` hold iff the trace is consistent
-(induction on `j`; Lean: `Dsig.Piop.Twist`).
+ones odd. For a unit vector at `k*`, (L) says `a_b(j) = k*_t`: the binary address bits name the
+cell the one-hot column selects. Without (L) the one-hot columns would define addresses of
+their own, unrelated to the address bits the rest of a system checks. (S) and (L) alone do not
+exclude a vector of weight three whose indices XOR to the address, e.g. `{k* ^ 1, k* ^ 2,
+k* ^ 3}`; that is what (O) is for (tooth `tooth_address_column_of_weight_three`). Given unit
+vectors, (R) and (W) for all `j` hold iff the trace is consistent (induction on `j`; Lean:
+`Dsig.Piop.Twist`).
 
 ### 4.2 Sum-checks
 
 1. The verifier draws `r' in E^tau`, `rho, sigma in E^kappa` and batching scalars. The prover
-   sends `rv^(r')`, `wv^(r')`, `inc^(r')`, and for each wide digit column `A` the value
-   `L_A = sum_j eq(r', j) A~(rho_i, j) A~(sigma_i, j)`.
+   sends `rv^(r')`, `wv^(r')`, `inc^(r')`, for each wide digit column `A` the value
+   `L_A = sum_j eq(r', j) A~(rho_i, j) A~(sigma_i, j)`, and for each bit `b` of its digit the
+   value `a_b~(r')` of the matching address bit column.
 2. **Address-and-cycle sum-check** over `(k, j)`, `kappa + tau` rounds, address bits first:
 
        sum_{k, j} eq(r', j) * [ ra(k, j) Val(k, j) + g * wa(k, j) Val(k, j)
-            + sum_A ( g_{A,1} + g_{A,2} q_i(k_i) ) * A(k_i, j) * Z_i(k) ]
-       = rv^(r') + g * (wv^(r') + inc^(r')) + sum_A ( g_{A,1} + g_{A,2} L_A )
+            + sum_A ( g_{A,1} + g_{A,2} q_i(k_i) + sum_t lambda_{A,t} k_(off_i + t) ) * A(k_i, j) * Z_i(k) ]
+       = rv^(r') + g * (wv^(r') + inc^(r')) + sum_A ( g_{A,1} + g_{A,2} L_A + sum_t lambda_{A,t} a_b~(r') )
 
    with `q_i(k_i) = eq(rho_i, k_i) eq(sigma_i, k_i)` and `Z_i(k) = prod_{b not in digit i} (1 + k_b)`
    (the selector of `k = 0` outside digit `i`; summing a digit-`i` term over the other address
-   bits without it would multiply by a power of two, which is zero here). Round degree is 3 in
+   bits without it would multiply by a power of two, which is zero here). The link form
+   `sum_t lambda_t k_(off_i + t)` is linear in the digit bits, so it does not raise the degree,
+   which is 3 in
    address rounds (2 with no wide digit) and `d + 2` in cycle rounds. It ends at
    `(r_addr, r_cycle)` with prover-supplied `ra_i~(r_addr_i, r_cycle)`,
    `wa_i~(r_addr_i, r_cycle)` and `v = Val~(r_addr, r_cycle)`.
@@ -256,6 +271,7 @@ challenge can make every outstanding claim true again.
 | `r'`                               | `tau`        | 1          | defects of (R), (W), (S), (O), each multilinear in the coordinates of `r'` |
 | `rho`, `sigma`                     | `2 kappa`    | 1 (0 if `wide = 0`) | defect of (O), multilinear in each coordinate; nothing depends on them without wide digits |
 | `g`, then `g_1, g_2` per column    | `1 + 2 wide` | 1          | batched defect `D_R + g D_W + sum (g_1 D_S + g_2 D_O)`, linear in each scalar (the read term has coefficient 1) |
+| `lambda_t` per digit bit of each one-hot column | `links` | 1 | link defect `sum_t lambda_t (a_b~(r') - true a_b~(r'))` added to the same batch, linear in each `lambda_t` |
 | first sum-check, address rounds    | `kappa`      | 3 (2 if `wide = 0`) | round polynomial of section 4.2 step 2 |
 | first sum-check, cycle rounds      | `tau`        | `d + 2`    | `eq * prod of d digit tables * Val`        |
 | `z` per column                     | `wide`       | 1          | `(v - Val~) + sum z_A (L_A - true L_A)`, linear in each `z_A` |
@@ -265,10 +281,11 @@ challenge can make every outstanding claim true again.
 
 `twist_error_numerator` proves that the schedule sums to
 
-    2*kappa + (d + 2)*tau + (d + 3)*tau + 17                      if wide = 0,
-    5*kappa + (d + 3)*tau + max(d + 2, 3)*tau + 3*wide + 17       otherwise,
+    2*kappa + (d + 2)*tau + (d + 3)*tau + links + 17                  if wide = 0,
+    5*kappa + (d + 3)*tau + max(d + 2, 3)*tau + 3*wide + links + 17   otherwise,
 
-so the soundness error is at most that over `|F| = 2^320`. `twist_rbr_sound` turns a state
+where `links` is the number of link scalars `verify_mode` draws (one per digit bit of each
+one-hot column, so `links = 0` when `wide = 0`), so the soundness error is at most that over `|F| = 2^320`. `twist_rbr_sound` turns a state
 function with these flip bounds into the `RatProb` inequality
 `accepting tuples / |S|^n <= numerator / |S|`.
 
@@ -417,10 +434,10 @@ Choosing `d`:
   Right for small memories such as register files, and wherever committed bits are the scarce
   resource.
 * Fewer, wider digits cut the degree to `d + 2` and cost `2 d 2^(log K / d)` committed bits per
-  cycle. The one-hot columns are extra columns: the machine's binary address is not tied to
-  them by this crate (OPEN: an address-linking term, the paper's `raf` evaluation, is not
-  implemented), so wide digits are usable today only where the one-hot columns are themselves
-  what the rest of the system constrains.
+  cycle for the one-hot columns, plus the address bit columns `ra_bit_b`, `wa_bit_b`
+  (`ColumnId::RaBit`, `ColumnId::WaBit`) which a machine has anyway. Identity (L) ties the
+  one-hot columns to those bits (the characteristic-2 counterpart of the paper's `raf`
+  evaluation), so the address the machine constrains is the one Twist uses.
 
 Limits of the present crate, all OPEN:
 
