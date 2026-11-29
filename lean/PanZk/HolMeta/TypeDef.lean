@@ -364,6 +364,90 @@ def Interp.Local (I : Interp) : Prop :=
     tyVarsAll (fun n => V.1 n = V'.1 n) ty →
       HEq (I.const V c prov ty) (I.const V' c prov ty)
 
+/-!
+## An interpretation to extend
+
+Every undefined operator is `Unit`, primitive equality is Lean equality, and
+every other constant is an arbitrary element. It is local, so the hypotheses
+of `typeDefInterp_repAbs` have an instance.
+-/
+
+theorem heq_eqFn {A A' : Type} (h : A = A') :
+    HEq (fun x y : A => x = y) (fun x y : A' => x = y) := by
+  subst h
+  rfl
+
+theorem heq_choice {A A' : Type} (h : A = A') (n : Nonempty A) (n' : Nonempty A') :
+    HEq (Classical.choice n) (Classical.choice n') := by
+  subst h
+  rfl
+
+theorem eqRec_heq_symm {A B : Type} (h : A = B) (x : B) : HEq (h.symm ▸ x : A) x := by
+  subst h
+  rfl
+
+noncomputable def stdConst (V : NeVar) (O : OpInterp)
+    (hO : ∀ n prov As, (∀ A, A ∈ As → Nonempty A) → Nonempty (O n prov As))
+    (n : OTName) (prov : CProv) (ty : HolType) : semTy V.1 O ty :=
+  match eqAt? V.1 O n prov ty with
+  | some e => e
+  | none => Classical.choice (semTy_nonempty V.1 O V.2 hO ty)
+
+theorem eqAt?_cases (V : VarInterp) (O : OpInterp) (n : OTName) (prov : CProv)
+    (ty : HolType) :
+    (∃ i j k α, ty = arrowAt i α (arrowAt j α (boolAt k)) ∧ n = eqName ∧ prov = .undef) ∨
+      eqAt? V O n prov ty = none := by
+  unfold eqAt?
+  split
+  · rename_i i na α j nb β k nc
+    by_cases h : n = eqName ∧ prov = .undef ∧
+        na = arrowName ∧ nb = arrowName ∧ nc = boolName ∧ α = β
+    · obtain ⟨hn, hp, rfl, rfl, rfl, rfl⟩ := h
+      exact Or.inl ⟨i, j, k, α, rfl, hn, hp⟩
+    · exact Or.inr (dite_eq_right h)
+  · exact Or.inr rfl
+
+theorem stdConst_local (V V' : NeVar) (O : OpInterp)
+    (hO : ∀ n prov As, (∀ A, A ∈ As → Nonempty A) → Nonempty (O n prov As))
+    (n : OTName) (prov : CProv) (ty : HolType)
+    (hty : tyVarsAll (fun m => V.1 m = V'.1 m) ty) :
+    HEq (stdConst V O hO n prov ty) (stdConst V' O hO n prov ty) := by
+  have hcar := semTy_congrV V.1 V'.1 O ty hty
+  have hstd : ∀ i j k α, ty = arrowAt i α (arrowAt j α (boolAt k)) → n = eqName →
+      prov = .undef → HEq (stdConst V O hO n prov ty) (stdConst V' O hO n prov ty) := by
+    intro i j k α hty' hn hp
+    subst hty' hn hp
+    unfold stdConst
+    rw [eqAt?_std, eqAt?_std]
+    simp only [arrowAt, tyVarsAll, tyVarsAllList] at hty
+    exact heq_eqFn (semTy_congrV V.1 V'.1 O α hty.1)
+  cases eqAt?_cases V.1 O n prov ty with
+  | inl h =>
+    obtain ⟨i, j, k, α, h1, h2, h3⟩ := h
+    exact hstd i j k α h1 h2 h3
+  | inr h =>
+    cases eqAt?_cases V'.1 O n prov ty with
+    | inl h' =>
+      obtain ⟨i, j, k, α, h1, h2, h3⟩ := h'
+      exact hstd i j k α h1 h2 h3
+    | inr h' =>
+      unfold stdConst
+      rw [h, h']
+      exact heq_choice hcar _ _
+
+noncomputable def baseInterp : Interp where
+  op := fun _ _ _ => Unit
+  opNe := fun _ _ _ _ => ⟨()⟩
+  const := fun V n prov ty => stdConst V (fun _ _ _ => Unit) (fun _ _ _ _ => ⟨()⟩) n prov ty
+  eqStd := by
+    intro V α iArr iArrB iBool
+    unfold stdConst
+    rw [eqAt?_std]
+
+theorem baseInterp_local : baseInterp.Local :=
+  fun V V' c prov ty hty =>
+    stdConst_local V V' (fun _ _ _ => Unit) (fun _ _ _ _ => ⟨()⟩) c prov ty hty
+
 section TypeDef
 
 variable (I : Interp) (name : OTName) (p : Term) (vs : List String) (rTy : HolType)
@@ -546,12 +630,7 @@ noncomputable def tdConst (V : NeVar) (n : OTName) (pr : CProv) (ty : HolType) :
       ty = arrowAt 0 (tdTy name p vs) rTy then
     h.2.symm ▸ cast (tdRepTy_carrier I name p vs rTy wp hr V) typeOpRep
   else
-    match eqAt? V.1 (tdOp I name p vs rTy wp) n pr ty with
-    | some e => e
-    | none =>
-      Classical.choice
-        (semTy_nonempty V.1 (tdOp I name p vs rTy wp) V.2
-          (tdOp_ne I name p vs rTy wp hw) ty)
+    stdConst V (tdOp I name p vs rTy wp) (tdOp_ne I name p vs rTy wp hw) n pr ty
 
 theorem tdTy_not_avoid : ¬ tyAvoid name (TyProv.def p vs) (tdTy name p vs) := by
   simp [tdTy, tyAvoid]
@@ -602,7 +681,7 @@ noncomputable def tdInterp : Interp where
       have h2 : ¬ (CProv.undef = CProv.rep name (TyProv.def p vs) ∧
           arrowAt iArr α (arrowAt iArrB α (boolAt iBool)) =
             arrowAt 0 (tdTy name p vs) rTy) := fun hc => CProv.noConfusion hc.1
-      unfold tdConst
+      unfold tdConst stdConst
       rw [dite_eq_right h, dite_eq_right h1, dite_eq_right h2, eqAt?_std]
 
 end TypeDefConst
@@ -928,5 +1007,71 @@ theorem typeDefInterp_repAbs (hloc : I.Local) (hc : closedTm p) (hv : tyVarsIn v
     (tdOld_leaves name p vs hc hv) V φ
 
 end TypeDefSyntax
+
+/-!
+## The extension is local
+
+So a second type can be defined on top of the first.
+-/
+
+theorem tyVarsAllList_tvars (P : String → Prop) :
+    (vs : List String) → tyVarsAllList P (tvars vs) → ∀ v, v ∈ vs → P v
+  | [], _, _, hv => by cases hv
+  | _ :: vs, h, v, hv => by
+    simp only [tvars, List.map, tyVarsAllList, tyVarsAll] at h
+    cases hv with
+    | head => exact h.1
+    | tail _ hv => exact tyVarsAllList_tvars P vs h.2 v hv
+
+theorem tdBind_congr (vs : List String) (V V' : NeVar)
+    (h : ∀ v, v ∈ vs → V.1 v = V'.1 v) : tdBind vs V = tdBind vs V' := by
+  have hm : vs.map V.1 = vs.map V'.1 := List.map_congr_left h
+  unfold tdBind
+  exact Subtype.ext (by simp only [hm])
+
+section TypeDefLocal
+
+variable (I : Interp) (name : OTName) (p : Term) (vs : List String) (rTy : HolType)
+  (wp : Wt [] p (arrowAt 0 rTy (boolAt 0)))
+  (hw : ∀ W : NeVar, ∃ x, tdPred I p rTy wp W x) (hr : tdOld name p vs rTy)
+
+theorem tdInterp_local (hloc : I.Local) : (tdInterp I name p vs rTy wp hw hr).Local := by
+  intro V V' n pr ty hty
+  show HEq (tdConst I name p vs rTy wp hw hr V n pr ty)
+    (tdConst I name p vs rTy wp hw hr V' n pr ty)
+  have habs : ∀ W W' : NeVar, W = W' →
+      HEq (typeOpAbs (Classical.choose (hw W)) (Classical.choose_spec (hw W)))
+        (typeOpAbs (Classical.choose (hw W')) (Classical.choose_spec (hw W'))) := by
+    intro W W' h
+    subst h
+    rfl
+  have hrep : ∀ W W' : NeVar, W = W' →
+      HEq (typeOpRep (P := tdPred I p rTy wp W)) (typeOpRep (P := tdPred I p rTy wp W')) := by
+    intro W W' h
+    subst h
+    rfl
+  by_cases h : tyAvoid name (TyProv.def p vs) ty
+  · unfold tdConst
+    rw [dite_eq_left h, dite_eq_left h]
+    exact (cast_heq _ _).trans ((hloc V V' n pr ty hty).trans (cast_heq _ _).symm)
+  · by_cases h1 : pr = CProv.abs name (TyProv.def p vs) ∧ ty = arrowAt 0 rTy (tdTy name p vs)
+    · obtain ⟨rfl, rfl⟩ := h1
+      rw [tdConst_abs, tdConst_abs]
+      simp only [arrowAt, tdTy, tyVarsAll, tyVarsAllList] at hty
+      have hB := tdBind_congr vs V V' (tyVarsAllList_tvars _ vs hty.2.1)
+      exact (cast_heq _ _).trans ((habs _ _ hB).trans (cast_heq _ _).symm)
+    · by_cases h2 : pr = CProv.rep name (TyProv.def p vs) ∧
+          ty = arrowAt 0 (tdTy name p vs) rTy
+      · obtain ⟨rfl, rfl⟩ := h2
+        rw [tdConst_rep, tdConst_rep]
+        simp only [arrowAt, tdTy, tyVarsAll, tyVarsAllList] at hty
+        have hB := tdBind_congr vs V V' (tyVarsAllList_tvars _ vs hty.1)
+        exact (cast_heq _ _).trans ((hrep _ _ hB).trans (cast_heq _ _).symm)
+      · unfold tdConst
+        rw [dite_eq_right h, dite_eq_right h1, dite_eq_right h2,
+          dite_eq_right h, dite_eq_right h1, dite_eq_right h2]
+        exact stdConst_local V V' _ _ n pr ty hty
+
+end TypeDefLocal
 
 end PanZk.HolMeta
