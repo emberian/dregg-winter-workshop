@@ -302,16 +302,16 @@ pub(crate) fn word_of_lanes(lanes: &[E]) -> E {
 /// One address round's inputs: round `m`, the cycles in the order increments accumulate, the
 /// addresses and increments, the weights bound so far, and the initial memory folded to
 /// `K / 2^m` cells.
-struct AddressRound<'a> {
-    m: usize,
-    order: &'a [u32],
-    ra: &'a [u32],
-    wa: &'a [u32],
-    inc: &'a [u64],
-    read_w: &'a [E],
-    write_w: &'a [E],
-    write_plain: &'a [E],
-    init_bound: &'a [E],
+pub(crate) struct AddressRound<'a> {
+    pub m: usize,
+    pub order: &'a [u32],
+    pub ra: &'a [u32],
+    pub wa: &'a [u32],
+    pub inc: &'a [u64],
+    pub read_w: &'a [E],
+    pub write_w: &'a [E],
+    pub write_plain: &'a [E],
+    pub init_bound: &'a [E],
 }
 
 /// The read and write terms of one address round, each as `(s(0), s(1), leading coefficient)`.
@@ -325,7 +325,7 @@ struct AddressRound<'a> {
 /// With fewer than four threads the bucketing costs more than it saves, and the round is one
 /// pass in time order ([`address_round_sums_serial`]); with few pairs the cycles are split by
 /// time instead ([`address_round_sums_by_time`]). All three give the same sums.
-fn address_round_sums(r: &AddressRound, read: bool, write: bool) -> ([E; 3], [E; 3]) {
+pub(crate) fn address_round_sums(r: &AddressRound, read: bool, write: bool) -> ([E; 3], [E; 3]) {
     let pairs = r.init_bound.len() / 2;
     if par::threads() < 4 {
         return address_round_sums_serial(r, read, write);
@@ -551,7 +551,7 @@ fn bucket_sums(buckets: usize, weights: &[E], key: impl Fn(usize) -> usize + Syn
 }
 
 /// `weights[j] *= eq(r, bit(j))`.
-fn scale_by_bit(weights: &mut [E], r: E, bit: impl Fn(usize) -> bool + Sync) {
+pub(crate) fn scale_by_bit(weights: &mut [E], r: E, bit: impl Fn(usize) -> bool + Sync) {
     let r1 = r + E::ONE;
     par::for_each_chunk_mut(weights, 1 << 12, |off, part| {
         for (n, w) in part.iter_mut().enumerate() {

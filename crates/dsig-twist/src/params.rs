@@ -23,6 +23,10 @@ pub enum TwistError {
     CycleSumcheck,
     /// The lane reduction is inconsistent.
     LaneSumcheck,
+    /// The zero-knowledge prover refuses: the blinding functionals of the increment column do
+    /// not span, or a blinding coordinate is zero (`notes/twist.md` 8.3, [`crate::zk`]). This
+    /// costs completeness, never hiding.
+    BlindingSpan,
 }
 
 /// `K = 2^log_k` cells, `T = 2^log_t` cycles, and the split of an address into digits
@@ -57,7 +61,9 @@ pub enum ColumnId {
 }
 
 /// The claim `column~(point) = value` on the multilinear extension of a committed bit column,
-/// variables in the order of [`ColumnId`].
+/// variables in the order of [`ColumnId`]. In the zero-knowledge variant ([`crate::zk`]) the claim
+/// is on the blinded column, whatever the [`ColumnId`]: the point has one more coordinate, last,
+/// for the blinding variable `b`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColumnClaim {
     pub column: ColumnId,
