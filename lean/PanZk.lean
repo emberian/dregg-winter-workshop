@@ -10,6 +10,7 @@ import PanZk.HolMeta.Teeth
 import PanZk.HolMeta.Erase
 import PanZk.HolMeta.Store
 import PanZk.HolMeta.Refine
+import PanZk.HolMeta.Rules
 import PanZk.Pancake.Vector
 import PanZk.Pancake.Pan
 import PanZk.Pancake.Compile
