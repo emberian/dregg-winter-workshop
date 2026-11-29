@@ -277,6 +277,41 @@ fn expand_a(rho: &[u8; 32], log: &mut KeccakLog) -> Vec<[Poly; L]> {
         .collect()
 }
 
+/// Algorithm 32 `ExpandA(rho)`: `A_hat[r][s]` for `r < k`, `s < l`, coefficients in `[0, q)`.
+pub fn expand_a_hat(rho: &[u8; 32]) -> Vec<[[i64; N]; L]> {
+    expand_a(rho, &mut KeccakLog::default())
+}
+
+/// Algorithm 8 step 9: `w'_approx = NTT^{-1}(A_hat o NTT(z) - NTT(c) o NTT(t1 * 2^d))`,
+/// coefficients in `[0, q)`. `z` and `c` are centered.
+pub fn w_approx(a_hat: &[[[i64; N]; L]], t1: &[[u16; N]], c: &[i32; N], z: &[[i32; N]]) -> Vec<[i64; N]> {
+    let to_poly = |f: &dyn Fn(usize) -> i64| -> Poly { core::array::from_fn(|i| f(i).rem_euclid(Q)) };
+    let mut c_hat = to_poly(&|i| c[i] as i64);
+    ntt(&mut c_hat);
+    let z_hat: Vec<Poly> = z
+        .iter()
+        .map(|zi| {
+            let mut p = to_poly(&|j| zi[j] as i64);
+            ntt(&mut p);
+            p
+        })
+        .collect();
+    (0..K)
+        .map(|r| {
+            let mut t_hat = to_poly(&|j| (t1[r][j] as i64) << D);
+            ntt(&mut t_hat);
+            let mut acc: Poly = core::array::from_fn(|j| (Q - c_hat[j] * t_hat[j] % Q) % Q);
+            for (a, zs) in a_hat[r].iter().zip(&z_hat) {
+                for j in 0..N {
+                    acc[j] = (acc[j] + a[j] * zs[j]) % Q;
+                }
+            }
+            ntt_inv(&mut acc);
+            acc
+        })
+        .collect()
+}
+
 /// Algorithm 29 `SampleInBall(rho)` on the full `lambda / 4`-byte `c_tilde`. Coefficients in
 /// `{-1, 0, 1}`.
 fn sample_in_ball(c_tilde: &[u8; CTILDE_BYTES], log: &mut KeccakLog) -> [i32; N] {
@@ -521,33 +556,9 @@ pub fn verify_trace(pk: &[u8], m_prime: &[u8], sig: &[u8]) -> Option<VerifyTrace
     let mu: [u8; 64] = h_logged(&[&tr, m_prime], KeccakSite::Mu, &mut log);
     let c = sample_in_ball(&c_tilde, &mut log);
 
-    let to_poly = |f: &dyn Fn(usize) -> i64| -> Poly { core::array::from_fn(|i| f(i).rem_euclid(Q)) };
-    let mut c_hat = to_poly(&|i| c[i] as i64);
-    ntt(&mut c_hat);
-    let z_hat: Vec<Poly> = z
-        .iter()
-        .map(|zi| {
-            let mut p = to_poly(&|j| zi[j] as i64);
-            ntt(&mut p);
-            p
-        })
-        .collect();
-
-    let mut w_approx = Vec::with_capacity(K);
-    let mut w1 = Vec::with_capacity(K);
-    for r in 0..K {
-        let mut t_hat = to_poly(&|j| (pk.t1[r][j] as i64) << D);
-        ntt(&mut t_hat);
-        let mut acc: Poly = core::array::from_fn(|j| (Q - c_hat[j] * t_hat[j] % Q) % Q);
-        for (a, zs) in a_hat[r].iter().zip(&z_hat) {
-            for j in 0..N {
-                acc[j] = (acc[j] + a[j] * zs[j]) % Q;
-            }
-        }
-        ntt_inv(&mut acc);
-        w1.push(core::array::from_fn(|j| use_hint(h[r][j], acc[j]) as u8));
-        w_approx.push(acc);
-    }
+    let w_approx = w_approx(&a_hat, &pk.t1, &c, &z);
+    let w1: Vec<[u8; N]> =
+        w_approx.iter().zip(&h).map(|(w, hr)| core::array::from_fn(|j| use_hint(hr[j], w[j]) as u8)).collect();
 
     let c_tilde_prime: [u8; CTILDE_BYTES] =
         h_logged(&[&mu, &w1_encode(&w1)], KeccakSite::Commitment, &mut log);
