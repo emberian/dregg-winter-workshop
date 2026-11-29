@@ -402,7 +402,8 @@ descriptor and its two bridges were 2.03 s, with a 1,121,300-byte proof over a `
 **x86 builds.** `clmul_u64` used `PCLMULQDQ` only when the build enabled it, which the default
 `x86_64` target does not, so a plain `cargo build` on x86 ran a 64-step software product for
 every binary-field multiplication: the slice at one thread on an EPYC did not finish in 23
-minutes. It now finds the instruction at run time (dsig-v2 `407b9c2`); the example prints the
+minutes. It now finds the instruction at run time (dsig-v2 `407b9c2`; `434efdd` fixes the build
+when the feature is enabled at compile time, which `407b9c2` broke); the example prints the
 backend it used. A timing run of the fixed build on that EPYC is queued and not yet back.
 
 **Across payload sizes** (timings on the shared machine were too noisy to quote, so only the
