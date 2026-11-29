@@ -493,3 +493,23 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     let _ = P61;
     y
 }
+
+/// Every spline call [`run_block`] makes for `t` tokens, in order: `(table shape, gate count)`. The dealer-free
+/// preprocessing phase generates exactly these correlations before the input exists; `Party::spline` pops one entry
+/// per call and aborts if the call does not match it.
+pub fn spline_schedule(plan: &Plan, t: usize) -> Vec<(dark_nonlin::dpf_dkg3::Shape, usize)> {
+    use dark_nonlin::dpf_dkg3::Shape;
+    let sh = Shape::of;
+    vec![
+        (sh(&plan.rs_in.table), t),                    // input RMSNorm: one row sum per token
+        (sh(&plan.silu64), t * QKV),                   // conv SiLU
+        (sh(&plan.rs_qk.table), t * 2 * KEY_DIM / HD), // q/k L2 norms, one per head
+        (sh(&plan.sigmoid), t * NV),                   // beta
+        (sh(&plan.gtabs[0]), t * NV),                  // g (one table per head, one shape)
+        (sh(&plan.exp), NV * t * (t - 1) / 2),         // decay matrix
+        (sh(&plan.rs_g.table), t * VAL_DIM / HD),      // gated RMSNorm
+        (sh(&plan.silu64), t * plan.z.n),              // SiLU(z)
+        (sh(&plan.rs_post.table), t),                  // post RMSNorm
+        (sh(&plan.silu16), t * plan.gate.n),           // MLP SiLU
+    ]
+}
