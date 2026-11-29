@@ -207,6 +207,48 @@ fn cmd_ops(path: &str) {
     );
 }
 
+/// Known answers for `evm/` as a Solidity file: field products, one `Keccak-p[1600, 12]` and one
+/// Merkle node, computed by the Rust the verifier uses.
+fn cmd_evm_vectors() {
+    use dsig_binfield::{BinExt, GF2_64};
+    use dsig_field::keccak::{hash_node, keccak_p};
+    let mut x = 0x0123_4567_89ab_cdefu64;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let list = |v: &[u64]| v.iter().map(|w| format!("0x{w:016x}")).collect::<Vec<_>>().join(", ");
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    println!("// SPDX-License-Identifier: MIT OR Apache-2.0\n// Written by `eth-h2h evm-vectors` (bench/eth-h2h). Do not edit.\npragma solidity ^0.8.30;\n\nlibrary Vectors {{");
+    // Edge cases first: the top coefficients exercise every reduction path.
+    let mut ext: Vec<([u64; 5], [u64; 5])> = vec![([u64::MAX; 5], [u64::MAX; 5]), ([1 << 63, 0, 0, 0, 1 << 63], [0, 0, 0, 0, 1 << 63])];
+    ext.extend((0..6).map(|_| (core::array::from_fn(|_| next()), core::array::from_fn(|_| next()))));
+    println!("    uint256 internal constant EXT_CASES = {};\n\n    /// `a`, `b` and `a * b` in GF(2^320), five limbs each.\n    function ext(uint256 i) internal pure returns (uint64[15] memory) {{", ext.len());
+    for (i, (a, b)) in ext.iter().enumerate() {
+        let c = BinExt(a.map(GF2_64)) * BinExt(b.map(GF2_64));
+        println!("        if (i == {i}) return [{}, {}, {}];", list(&a[..]).replacen("0x", "uint64(0x", 1).replacen(',', "),", 1), list(&b[..]), list(&c.0.map(|l| l.0)));
+    }
+    println!("        revert();\n    }}\n");
+    let mut base: Vec<(u64, u64)> = vec![(u64::MAX, u64::MAX), (1 << 63, 1 << 63), (1, 0x1b)];
+    base.extend((0..5).map(|_| (next(), next())));
+    println!("    uint256 internal constant BASE_CASES = {};\n\n    /// `a`, `b` and `a * b` in GF(2^64).\n    function base(uint256 i) internal pure returns (uint64[3] memory) {{", base.len());
+    for (i, (a, b)) in base.iter().enumerate() {
+        println!("        if (i == {i}) return [uint64(0x{a:016x}), 0x{b:016x}, 0x{:016x}];", (GF2_64(*a) * GF2_64(*b)).0);
+    }
+    println!("        revert();\n    }}\n");
+    let state: [u64; 25] = core::array::from_fn(|_| next());
+    let mut out = state;
+    keccak_p(&mut out, 12);
+    println!("    /// A state and its image under Keccak-p[1600, 12].\n    function permutation() internal pure returns (uint64[25] memory input, uint64[25] memory output) {{");
+    println!("        input = [{}];", list(&state).replacen("0x", "uint64(0x", 1).replacen(',', "),", 1));
+    println!("        output = [{}];\n    }}\n", list(&out).replacen("0x", "uint64(0x", 1).replacen(',', "),", 1));
+    let (l, r): ([u8; 50], [u8; 50]) = (core::array::from_fn(|_| next() as u8), core::array::from_fn(|_| next() as u8));
+    println!("    /// Two 50-byte children and their Merkle node.\n    function node() internal pure returns (bytes memory left, bytes memory right, bytes memory digest) {{");
+    println!("        left = hex\"{}\";\n        right = hex\"{}\";\n        digest = hex\"{}\";\n    }}\n}}", hex(&l), hex(&r), hex(&hash_node(&l, &r)));
+}
+
 /// Random signatures near valid ones: both verifiers must agree on every one.
 fn cmd_differential(path: &str, trials: usize) {
     let signers = load(path, std::fs::metadata(path).expect("signers file").len() as usize / RECORD);
@@ -256,8 +298,9 @@ fn main() {
         (Some("verify"), Some(path)) => cmd_verify(path, num(2, 7)),
         (Some("differential"), Some(path)) => cmd_differential(path, num(2, 2000)),
         (Some("ops"), Some(path)) => cmd_ops(path),
+        (Some("evm-vectors"), _) => cmd_evm_vectors(),
         _ => {
-            eprintln!("usage: eth-h2h signers N FILE | prove FILE N [REPS [PROOF]] | verify PROOF [REPS] | differential FILE [TRIALS] | ops PROOF");
+            eprintln!("usage: eth-h2h signers N FILE | prove FILE N [REPS [PROOF]] | verify PROOF [REPS] | differential FILE [TRIALS] | ops PROOF | evm-vectors");
             std::process::exit(2);
         }
     }
