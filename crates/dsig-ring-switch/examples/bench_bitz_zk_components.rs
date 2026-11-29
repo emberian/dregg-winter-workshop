@@ -10,6 +10,12 @@
 //!   with a blinding variable, padded up to the smallest size for which `zk_bitpcs` has
 //!   parameters).
 //!
+//! A second estimate replaces the three hiding openings by one: the two lifted tables and the mask
+//! bank in a single `zk_pcs` oracle, every query batched into one opening.
+//!
+//! The leaf sumcheck is measured as a dense product of three tables over the whole aligned leaf
+//! space; a sumcheck that exploits the summand's structure would be cheaper to prove.
+//!
 //! The masked integer round and the plain leaf rounds stay in the plain total, so the estimate
 //! overcounts by those rounds. Nothing here is a zero-knowledge bridge; it is a cost model.
 //!
@@ -214,6 +220,56 @@ fn run(log_n: usize) {
     let (zk_mask, zk_mask_cw) = zk_bit_pcs(zm_vars, &mut rng);
     let added = gkrs + leaf + bank_cost + zk_data + zk_mask;
 
+    // Merged variant: the two lifted bit tables and the mask bank in ONE zk_pcs oracle, opened
+    // once with every query batched. The tables then need only the span condition
+    // (`zk_bitpcs::LANE_VARS + MIN_SPAN_VARS + 1` variables), not room for their own pads.
+    let min_bits = zk_bitpcs::LANE_VARS + zk_bitpcs::MIN_SPAN_VARS + 1;
+    let (md_vars, mm_vars) = ((log_n + 1).max(min_bits), (mvars + 1).max(min_bits));
+    let regions = [1usize << (md_vars - 6), 1 << (mm_vars - 6), bank.values.len()];
+    let mut merged_vars = regions.iter().sum::<usize>().next_power_of_two().trailing_zeros() as usize;
+    while zk_pcs::ZkPcsParams::qrom_128(merged_vars).is_err() {
+        merged_vars += 1;
+    }
+    let merged_params = zk_pcs::ZkPcsParams::qrom_128(merged_vars).unwrap();
+    let mut message: Vec<BinExt> = (0..regions[0] + regions[1])
+        .map(|_| BinExt::from_gf64(GF2_64(rng.next_u64())))
+        .collect();
+    let bank_at = message.len();
+    message.extend_from_slice(&bank.values);
+    message.resize(1 << merged_vars, BinExt::ZERO);
+    let mut mq: Vec<zk_pcs::LinearQuery> = sparse
+        .iter()
+        .map(|q| {
+            let mut w = vec![BinExt::ZERO; 1 << merged_vars];
+            for &(slot, c) in &q.terms {
+                w[bank_at + slot] += c;
+            }
+            (w, q.value)
+        })
+        .collect();
+    // The two ring queries: dense weights over each table's region.
+    let mut start = 0;
+    for &len in &regions[..2] {
+        let mut w = vec![BinExt::ZERO; 1 << merged_vars];
+        for x in &mut w[start..start + len] {
+            *x = ext(&mut rng);
+        }
+        let value = w.iter().zip(&message).map(|(&a, &b)| a * b).sum();
+        mq.push((w, value));
+        start += len;
+    }
+    let mut seed = XofRng::from_seed([11; 32]);
+    let t0 = Instant::now();
+    let (mcom, mstate) = zk_pcs::commit(&merged_params, &message, || ext(&mut seed));
+    let mproof = zk_pcs::open(mstate, &mq, &mut BinTranscript::new(b"c")).unwrap();
+    let m_prove = t0.elapsed();
+    let t0 = Instant::now();
+    zk_pcs::verify(&merged_params, &mcom, &mq, &mproof, &mut BinTranscript::new(b"c")).unwrap();
+    // 2 x 64 revealed lanes travel next to the opening.
+    let merged = Cost { bytes: mproof.byte_len() + 32 + 2 * 64 * dsig_binfield::BIN_EXT_BYTES, prove: m_prove, verify: t0.elapsed() };
+    let merged_cw = dsig_binfield::BIN_EXT_BYTES << (merged_params.vars + merged_params.log_inv_rate);
+    let added_merged = gkrs + leaf + merged;
+
     let est_bytes = plain.bytes + added.bytes - removed.bytes;
     let est_prove = plain.prove + added.prove - removed.prove.min(plain.prove);
     let est_verify = plain.verify + added.verify - removed.verify.min(plain.verify);
@@ -233,6 +289,17 @@ fn run(log_n: usize) {
     println!(
         "N=2^{log_n}   ESTIMATE zk bridge: proof {:.1} KiB, prove {:.1} ms, verify {:.2} ms, codewords {:.1} KiB",
         kib(est_bytes), ms(est_prove), ms(est_verify), kib(zk_data_cw + zk_mask_cw + bank_cw)
+    );
+    println!(
+        "N=2^{log_n}   added one merged zk_pcs opening (tables {md_vars} and {mm_vars} vars + bank, {merged_vars} vars, {} queries): {:.1} KiB, prove {:.1} ms, verify {:.2} ms",
+        mq.len(), kib(merged.bytes), ms(merged.prove), ms(merged.verify)
+    );
+    println!(
+        "N=2^{log_n}   ESTIMATE zk bridge, merged opening: proof {:.1} KiB, prove {:.1} ms, verify {:.2} ms, codewords {:.1} KiB",
+        kib(plain.bytes + added_merged.bytes - removed.bytes),
+        ms(plain.prove + added_merged.prove - removed.prove.min(plain.prove)),
+        ms(plain.verify + added_merged.verify - removed.verify.min(plain.verify)),
+        kib(merged_cw)
     );
 }
 

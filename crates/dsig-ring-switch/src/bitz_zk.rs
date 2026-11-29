@@ -138,7 +138,9 @@
 //!   when `{eq(z', y)}_y` spans `K` over `GF(2)`. That needs at least 9 variables between the 6
 //!   lane variables and `b`. `dsig_binfield::zk_bitpcs` implements this (with Lean
 //!   `Dsig.Crypto.ZkBitPcs.lanes_blinding_bijection`), with the packed polynomial lifted to `K`
-//!   for `dsig_binfield::zk_pcs` (five times the `GF(2^64)` code), from 16 table variables up.
+//!   for `dsig_binfield::zk_pcs` (five times the `GF(2^64)` code). It needs 18 table variables:
+//!   the span condition alone needs 16, and the other two make room for the pads of its own
+//!   `zk_pcs` oracle.
 //!
 //! # 5. Mask commitments
 //!
@@ -226,15 +228,54 @@
 //! | 14 | BitZ bridge (not HVZK) | 24 KiB | 63 ms | 3.3 ms | 76 KiB |
 //! | 16 | `Fp61` WHIR ring switch (HVZK) | 4096 KiB | 374 ms | 13.1 ms | 849 KiB |
 //! | 16 | BitZ bridge (not HVZK) | 64 KiB | 140 ms | 4.7 ms | 149 KiB |
+//! | 18 | `Fp61` WHIR ring switch (HVZK) | 12288 KiB | 2372 ms | 16.6 ms | 993 KiB |
+//! | 18 | BitZ bridge (not HVZK) | 192 KiB | 1233 ms | 15.1 ms | 271 KiB |
+//! | 20 | `Fp61` WHIR ring switch (HVZK) | 40960 KiB | 3245 ms | 18.0 ms | 1132 KiB |
+//! | 20 | BitZ bridge (not HVZK) | 640 KiB | 2060 ms | 17.0 ms | 454 KiB |
 //!
-//! A zero-knowledge bridge would add the `K`-valued mask opening (about 440 KB at the log_n = 13
-//! GKR shapes, §6) and two `zk_bitpcs` openings (about 440 kB each at their 16-variable minimum),
-//! so its proof would be larger than the WHIR route's. Its committed codewords would grow too:
-//! the tables double (blinding half), pad up to 16 variables, and are lifted to `K` (five times
-//! the bytes). At log_n = 13 that is two 16-variable tables, each a `K` codeword of `2^10` symbols
-//! before the rate, against the WHIR route's 2560 KiB. Nothing of this is measured; the bridge's
-//! remaining advantage would be in the committed size at large log_n, by less than the non-ZK
-//! ratios above.
+//! **Estimate for a zero-knowledge bridge** (not a measurement of one: none exists). The example
+//! `examples/bench_bitz_zk_components` measures each component at the bridge's shapes and prints
+//! `plain bridge - removed + added`. It removes the two plain GKRs and the two `BinPcs` openings.
+//! It adds the two masked GKRs (§2), a degree-3 zero-knowledge leaf sumcheck over the aligned leaf
+//! space plus the blinding variable (§3), and the hiding openings. Proof sizes are deterministic.
+//! Times are from a laptop with 2 threads and other load, one run each, and vary by up to 2x
+//! between runs.
+//!
+//! The hiding openings come in two layouts:
+//! * **separate** (as the pieces exist today): a `zk_pcs` opening of the mask bank and one
+//!   `zk_bitpcs` opening per bit table. Each table is padded to 18 variables, the least for which
+//!   `zk_bitpcs` has parameters (its pads must fit in the table);
+//! * **merged** (not built): the two lifted bit tables and the mask bank in one `zk_pcs` oracle,
+//!   all queries batched into one opening. The tables then need only the span condition
+//!   (16 variables).
+//!
+//! | log_n | layout | committed codewords | prove | verify | proof |
+//! |---|---|---|---|---|---|
+//! | 13 | separate | 1920 KiB | 0.8 s | 58 ms | 1346 KiB |
+//! | 13 | merged | 640 KiB | 0.8 s | 151 ms | 489 KiB |
+//! | 16 | separate | 1920 KiB | 1.8 s | 54 ms | 1361 KiB |
+//! | 16 | merged | 1280 KiB | 1.7 s | 243 ms | 561 KiB |
+//! | 18 | separate | 2560 KiB | 6.4 s | 81 ms | 1451 KiB |
+//! | 18 | merged | 2560 KiB | 15 s (loaded run) | 1080 ms | 654 KiB |
+//!
+//! Against the WHIR route:
+//! * **Proof size.** The separate layout is larger than WHIR at every measured size: three
+//!   hiding openings of about 430 KiB each. The merged layout ties at log_n = 13 (489 vs 506 KiB)
+//!   and is smaller from 16 on (561 vs 849 KiB; 654 vs 993 KiB at 18).
+//! * **Committed codewords.** The merged layout's are 4x smaller than WHIR's at 13 and 16, and 5x
+//!   smaller at 18.
+//! * **Prover time** is lost as measured. The leaf sumcheck is measured as a dense product of three
+//!   tables over `2^(log_n + 5)` points (4 to 9 s at 18). A sumcheck that uses the summand's
+//!   structure (an `eq` factor, a mostly-constant weight, a bit-valued table) would be cheaper,
+//!   but how much is not measured. The masked GKRs cost about twice the plain ones. Without the
+//!   leaf term the estimate is near WHIR's 2.4 s at 18.
+//! * **Verifier time** is lost as measured, because `zk_pcs::verify` takes dense weight tables
+//!   (work = queries x `2^vars`). The mask bank's queries are sparse and the ring queries are eq
+//!   tensors, so a verifier that keeps their structure would avoid that work; this is not built.
+//!
+//! So a zero-knowledge bridge can only beat the WHIR route with the merged opening, a structured
+//! leaf prover and a structured-query verifier. With them it would win on proof size from
+//! log_n = 16 and on committed size everywhere. Prover time would then be roughly a tie.
 //!
 //! # Status
 //!
