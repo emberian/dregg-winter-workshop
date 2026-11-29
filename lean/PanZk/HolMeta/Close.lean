@@ -1,3 +1,4 @@
+import Std.Data.HashSet.Lemmas
 import PanZk.HolMeta.Inst
 
 /-!
@@ -222,5 +223,206 @@ theorem closeAt_rel (name : OTName) (ty : HolType) : ∀ (n : Nat) (t : Term), s
           ⟨hri, typeOf_abs hrk, ?_⟩
         rw [eraseTm_kind hrk, eraseTKind, rb.2.2]
         simp [eraseTm, eraseTKind, closeFv]
+
+theorem closeTerm_rel {s s' : Store} {name : OTName} {ty : HolType} {body r : Term}
+    {Γ : List HolType} (hs : StoreOk s) (hty : tyImage s ty) (hb : TmIn s Γ body)
+    (h : closeTerm name ty body s = .ok r s') :
+    StoreOk s' ∧ Ext s s' ∧ CloseRel name ty s' 0 body r := by
+  unfold closeTerm at h
+  simp only [bind, EStateM.bind, modify, modifyGet, MonadStateOf.modifyGet,
+    EStateM.modifyGet] at h
+  have hs₀ : StoreOk { s with closeCache := ∅ } :=
+    ⟨⟨hs.inv.tmLt, hs.inv.tmKeyOk, hs.inv.tmUniq, hs.inv.tyLt, hs.inv.tyKeyOk,
+      hs.inv.tyUniq⟩, hs.tmOk, hs.tyOk⟩
+  have e₀ : Ext s { s with closeCache := ∅ } :=
+    ⟨fun _ h => h, fun _ h => h, rfl, rfl, rfl, rfl, rfl⟩
+  have ho : CloseCacheOk name ty { s with closeCache := ∅ } := by
+    intro k id r hg
+    simp at hg
+  obtain ⟨h₁, h₂, _, h₄⟩ := closeAt_rel name ty (sizeOf body) body (Nat.le_refl _) 0 _ s' r
+    Γ hs₀ hty hb ho h
+  exact ⟨h₁, e₀.trans h₂, h₄⟩
+
+/-- `mkAbsVar` binds the variable: the result erases to the abstraction of the
+closed body, and it is closed and well typed when the body is. -/
+theorem mkAbsVar_rel {s s' : Store} {name : OTName} {ty : HolType} {body r : Term}
+    (hs : StoreOk s) (hty : tyImage s ty) (hb : TmIn s [] body)
+    (h : mkAbsVar name ty body s = .ok r s') :
+    StoreOk s' ∧ Ext s s' ∧ TmIn s' [] r ∧
+      eraseTm r = mkAbsT (eraseTy ty) (closeFv 0 name (eraseTy ty) (eraseTm body))
+        (eraseTy body.typeOf) ∧
+      eraseTy r.typeOf = arrowAt 0 (eraseTy ty) (eraseTy body.typeOf) := by
+  unfold mkAbsVar at h
+  obtain ⟨c, s₁, hc, k⟩ := bind_ok h
+  obtain ⟨hs₁, e₁, hci, hcty, hce⟩ := closeTerm_rel hs hty hb hc
+  obtain ⟨hs₂, e₂, hri, aty, haty, hrk⟩ := mkAbs_rel hs₁ (e₁.ty _ hty) hci k
+  rw [hcty] at haty
+  have hre : eraseTm r = mkAbsT (eraseTy ty) (closeFv 0 name (eraseTy ty) (eraseTm body))
+      (eraseTy body.typeOf) := by
+    rw [eraseTm_kind hrk, eraseTKind, hce, eraseTy_arrow_kind haty]
+    rfl
+  have hrt : eraseTy r.typeOf = arrowAt 0 (eraseTy ty) (eraseTy body.typeOf) := by
+    rw [typeOf_abs hrk, eraseTy_arrow_kind haty]
+  refine ⟨hs₂, e₁.trans e₂, ⟨hri, ?_⟩, hre, hrt⟩
+  obtain ⟨w⟩ := hb.2
+  rw [hre, hrt]
+  exact ⟨Wt.abs [] _ _ _ 0 0 (closeWt name (eraseTy ty) w)⟩
+
+/-!
+## `collectFree`
+-/
+
+/-- Every free variable of the term is in `acc`, by name and type identifier. -/
+def FvIn (acc : Std.HashSet TmVarKey) (t : Term) : Prop :=
+  leafAll (fun _ _ _ => True) (fun n ty => acc.contains ⟨n, ty.id⟩ = true) (fun _ => True) t
+
+theorem FvIn.mono {acc acc' : Std.HashSet TmVarKey}
+    (h : ∀ x, acc.contains x = true → acc'.contains x = true) {t : Term}
+    (ht : FvIn acc t) : FvIn acc' t :=
+  leafAll_mono (fun _ _ _ h => h) (fun _ _ hx => h _ hx) (fun _ h => h) t ht
+
+/-- A visited identifier belongs to a term that is still being traversed, or
+to one whose free variables are all collected. -/
+def GoInv (s : Store) (seen : Std.HashSet Nat) (acc : Std.HashSet TmVarKey)
+    (pend : List Term) : Prop :=
+  ∀ u, tmImage s u → seen.contains u.id = true → u ∈ pend ∨ FvIn acc u
+
+theorem collectFree_go {s : Store} (hs : StoreOk s) : ∀ (n : Nat) (t : Term), sizeOf t ≤ n →
+    ∀ (seen : Std.HashSet Nat) (acc : Std.HashSet TmVarKey) (pend : List Term),
+    tmImage s t → (∀ p, p ∈ pend → sizeOf t < sizeOf p) → GoInv s seen acc pend →
+    GoInv s (collectFree.go t seen acc).1 (collectFree.go t seen acc).2 pend ∧
+      FvIn (collectFree.go t seen acc).2 t ∧
+      (∀ x, acc.contains x = true → (collectFree.go t seen acc).2.contains x = true) := by
+  intro n
+  induction n with
+  | zero =>
+    intro t hsz
+    cases t
+    simp at hsz
+  | succ n ih =>
+    intro t hsz seen acc pend ht hp hinv
+    unfold collectFree.go
+    by_cases hc : seen.contains t.id = true
+    · rw [if_pos hc]
+      refine ⟨hinv, ?_, fun _ h => h⟩
+      cases hinv t ht hc with
+      | inl h => exact absurd (hp t h) (Nat.lt_irrefl _)
+      | inr h => exact h
+    · rw [if_neg hc]
+      have hn := hs.tmOk t ht
+      have hseen : ∀ u, tmImage s u → (seen.insert t.id).contains u.id = true →
+          u = t ∨ seen.contains u.id = true := by
+        intro u hu hcu
+        rw [Std.HashSet.contains_insert] at hcu
+        cases hbeq : (t.id == u.id) with
+        | true =>
+          have hid : t.id = u.id := by simpa using hbeq
+          exact Or.inl (hs.inv.tmUniq u t hu ht hid.symm)
+        | false =>
+          rw [hbeq] at hcu
+          exact Or.inr (by simpa using hcu)
+      obtain ⟨i, kind⟩ := t
+      cases kind with
+      | fvar m ty =>
+        dsimp only
+        refine ⟨?_, ?_, ?_⟩
+        · intro u hu hcu
+          cases hseen u hu hcu with
+          | inl h =>
+            subst h
+            exact Or.inr (by simp [FvIn, leafAll])
+          | inr h =>
+            cases hinv u hu h with
+            | inl h' => exact Or.inl h'
+            | inr h' =>
+              exact Or.inr (h'.mono fun x hx => by
+                rw [Std.HashSet.contains_insert]
+                simp [hx])
+        · simp [FvIn, leafAll]
+        · intro x hx
+          rw [Std.HashSet.contains_insert]
+          simp [hx]
+      | bvar j ty =>
+        dsimp only
+        refine ⟨?_, trivial, fun _ h => h⟩
+        intro u hu hcu
+        cases hseen u hu hcu with
+        | inl h =>
+          subst h
+          exact Or.inr trivial
+        | inr h => exact hinv u hu h
+      | const m prov ty =>
+        dsimp only
+        refine ⟨?_, trivial, fun _ h => h⟩
+        intro u hu hcu
+        cases hseen u hu hcu with
+        | inl h =>
+          subst h
+          exact Or.inr trivial
+        | inr h => exact hinv u hu h
+      | app f a ty =>
+        dsimp only
+        have hsz' : sizeOf (Term.mk i (.app f a ty)) =
+            1 + sizeOf i + (1 + sizeOf f + sizeOf a + sizeOf ty) := by simp
+        have hinv₁ : GoInv s (seen.insert i) acc (Term.mk i (.app f a ty) :: pend) := by
+          intro u hu hcu
+          cases hseen u hu hcu with
+          | inl h => exact Or.inl (h ▸ List.mem_cons_self)
+          | inr h =>
+            cases hinv u hu h with
+            | inl h' => exact Or.inl (List.mem_cons_of_mem _ h')
+            | inr h' => exact Or.inr h'
+        have hpf : ∀ p, p ∈ Term.mk i (.app f a ty) :: pend → sizeOf f < sizeOf p := by
+          intro p hp'
+          cases hp' with
+          | head => omega
+          | tail _ h => have := hp p h; omega
+        have hpa : ∀ p, p ∈ Term.mk i (.app f a ty) :: pend → sizeOf a < sizeOf p := by
+          intro p hp'
+          cases hp' with
+          | head => omega
+          | tail _ h => have := hp p h; omega
+        obtain ⟨g₁, f₁, m₁⟩ := ih f (by omega) (seen.insert i) acc _ hn.1 hpf hinv₁
+        obtain ⟨g₂, f₂, m₂⟩ := ih a (by omega) _ _ _ hn.2.1 hpa g₁
+        refine ⟨?_, ⟨f₁.mono m₂, f₂⟩, fun x hx => m₂ x (m₁ x hx)⟩
+        intro u hu hcu
+        cases g₂ u hu hcu with
+        | inl h =>
+          cases h with
+          | head => exact Or.inr ⟨f₁.mono m₂, f₂⟩
+          | tail _ h => exact Or.inl h
+        | inr h => exact Or.inr h
+      | abs bty body ty =>
+        dsimp only
+        have hsz' : sizeOf (Term.mk i (.abs bty body ty)) =
+            1 + sizeOf i + (1 + sizeOf bty + sizeOf body + sizeOf ty) := by simp
+        have hinv₁ : GoInv s (seen.insert i) acc (Term.mk i (.abs bty body ty) :: pend) := by
+          intro u hu hcu
+          cases hseen u hu hcu with
+          | inl h => exact Or.inl (h ▸ List.mem_cons_self)
+          | inr h =>
+            cases hinv u hu h with
+            | inl h' => exact Or.inl (List.mem_cons_of_mem _ h')
+            | inr h' => exact Or.inr h'
+        have hpb : ∀ p, p ∈ Term.mk i (.abs bty body ty) :: pend → sizeOf body < sizeOf p := by
+          intro p hp'
+          cases hp' with
+          | head => omega
+          | tail _ h => have := hp p h; omega
+        obtain ⟨g₁, f₁, m₁⟩ := ih body (by omega) (seen.insert i) acc _ hn.2.1 hpb hinv₁
+        refine ⟨?_, ⟨trivial, f₁⟩, m₁⟩
+        intro u hu hcu
+        cases g₁ u hu hcu with
+        | inl h =>
+          cases h with
+          | head => exact Or.inr ⟨trivial, f₁⟩
+          | tail _ h => exact Or.inl h
+        | inr h => exact Or.inr h
+
+/-- `collectFree` returns every free variable of an interned term. -/
+theorem collectFree_complete {s : Store} (hs : StoreOk s) {t : Term} (ht : tmImage s t) :
+    FvIn (collectFree t) t :=
+  (collectFree_go hs (sizeOf t) t (Nat.le_refl _) ∅ ∅ [] ht (fun _ h => by cases h)
+    (fun _ _ h => by simp at h)).2.1
 
 end PanZk.HolMeta
