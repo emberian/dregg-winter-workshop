@@ -1,6 +1,7 @@
 //! Public parameters, commitments, claims, and proof structures for `dsig-ring-switch`.
 
 use dsig_binfield::BinExt;
+use dsig_field::libra::LIMB_SLOT_VARS;
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp};
 use dsig_whir::{
@@ -11,7 +12,6 @@ use dsig_whir::{
 pub const MIN_WHIR_VARS: usize = 10;
 pub const BIN_BITS: usize = 320;
 pub const LOG_BIN_SLOTS: usize = 9; // 2^9 = 512 >= 320
-pub const LIBRA_SLOT_VARS: usize = 4; // supports padded sumcheck degree <= 15
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RingSwitchError {
@@ -44,13 +44,13 @@ pub(crate) const fn aux_column_vars(l2: usize) -> usize {
 }
 
 /// Variables of the packed `Libra` limb bank: 5 limbs (`column_vars(5) = 3`), each holding
-/// `2^libra_slot_vars` slots of `2^LIBRA_SLOT_VARS` coefficients. The bank must fit in one aux
+/// `2^libra_slot_vars` slots of `2^LIMB_SLOT_VARS` coefficients. The bank must fit in one aux
 /// column, so `with_split` requires
-/// `LIBRA_SLOT_VARS + libra_slot_vars + 3 <= LOG_BIN_SLOTS + l2 + 1`, which with
+/// `LIMB_SLOT_VARS + libra_slot_vars + 3 <= LOG_BIN_SLOTS + l2 + 1`, which with
 /// `libra_slot_vars = ceil(log2(log_n + l2 + 11))` reduces to `log_n <= 2^(l2 + 3) - l2 - 11`
 /// (`l2 = 2`: `log_n <= 19`; `l2 >= 3` holds for every `log_n <= 28`).
 pub(crate) fn libra_column_vars(log_n: usize, l2: usize) -> usize {
-    LIBRA_SLOT_VARS + libra_slot_vars(log_n, l2) + dsig_whir::column_vars(5)
+    LIMB_SLOT_VARS + libra_slot_vars(log_n, l2) + dsig_whir::column_vars(5)
 }
 
 /// Parameters for opening a `2^log_n` bit-vector across `Fp61/Ext5` and `GF(2^64)/BinExt`.
