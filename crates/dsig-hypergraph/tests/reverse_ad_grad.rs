@@ -6,7 +6,7 @@ use dsig_field::{Fp, Transcript};
 use dsig_hypergraph::{model_circuit, test_circuit, training_steps};
 use dsig_hypergraph::optic_adjoint::jvp;
 use dsig_hypergraph::reverse_ad_grad::{LoraBonsaiBlock, StepOutputs, TrainingStep, prove_training_step, training_step, verify_training_step};
-use dsig_hypergraph::{AdjointError, OpenHypergraph};
+use dsig_hypergraph::{AdjointError, HgError, OpenHypergraph};
 
 
 /// `dL/dw_j = <y - t, J e_j>` and `W' = W - eta g` from forward-mode derivatives only.
@@ -120,10 +120,10 @@ fn proved_step_rejects_tampered_gradients_and_updates() {
 }
 
 /// `tests/kat/step_kat.txt`: Lean evaluations of the emitted training steps
-/// (`Dsig.Hypergraph.trainingStep`, whose outputs `trainingStep_eval` proves). The Rust step of
-/// the same source, built with Rust `to_optic`, agrees on every output.
+/// (`Dsig.Hypergraph.trainingStep`, whose outputs `trainingStep_eval` proves). The Rust evaluator
+/// on each pinned step agrees on every output.
 #[test]
-fn rust_step_agrees_with_the_lean_training_step() {
+fn pinned_steps_agree_with_the_lean_evaluator() {
     const KAT: &str = include_str!("kat/step_kat.txt");
     let csv = |s: &str| -> Vec<Fp> { s.split(',').filter(|x| !x.is_empty()).map(|x| Fp::from_canonical(x.parse().unwrap()).unwrap()).collect() };
     let mut n = 0;
@@ -132,13 +132,29 @@ fn rust_step_agrees_with_the_lean_training_step() {
         assert_eq!(f.len(), 5, "step line {line}");
         assert_ne!(f[4], "none", "Lean evaluator failed on {}", f[0]);
         let s = training_steps().iter().find(|s| s.name == f[0]).unwrap();
-        let p: usize = f[1].parse().unwrap();
-        let eta = Fp::from_canonical(f[2].parse().unwrap()).unwrap();
-        assert_eq!((s.n_params, s.eta), (p, eta));
+        assert_eq!((s.n_params, s.eta), (f[1].parse::<usize>().unwrap(), Fp::from_canonical(f[2].parse().unwrap()).unwrap()));
         let src = test_circuit(&s.source).or_else(|_| model_circuit(&s.source)).unwrap();
-        let step = training_step(&src, p, eta).unwrap();
+        let step = training_step(&src, s.n_params, s.eta).unwrap();
+        assert_eq!(step.hg, s.hg);
         assert_eq!(step.hg.eval(&csv(f[3])).unwrap(), csv(f[4]), "{}", f[0]);
         n += 1;
     }
     assert_eq!(n, training_steps().len() - 1, "every step but the bench one has a KAT line");
+}
+
+/// A source, parameter count or learning rate with no emitted step is refused.
+#[test]
+fn unpinned_steps_are_refused() {
+    let f = test_circuit("grad_0").unwrap();
+    let eta = Fp::new(3).inverse();
+    assert!(training_step(&f, 4, eta).is_ok());
+    assert_eq!(training_step(&f, 3, eta).unwrap_err(), HgError::Unpinned);
+    assert_eq!(training_step(&f, 4, eta + Fp::ONE).unwrap_err(), HgError::Unpinned);
+    assert_eq!(training_step(&f, 9, eta).unwrap_err(), HgError::Boundary);
+    // A changed base-matrix entry of a pinned LoRA source has no step.
+    let block = lora(false);
+    let mut g = block.hypergraph().unwrap();
+    assert!(training_step(&g, block.n_params(), eta).is_ok());
+    g.params[0] += Fp::ONE;
+    assert_eq!(training_step(&g, block.n_params(), eta).unwrap_err(), HgError::Unpinned);
 }
