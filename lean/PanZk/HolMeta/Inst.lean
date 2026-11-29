@@ -341,4 +341,79 @@ theorem instAt_rel (arg : Term) : ∀ (n : Nat) (t : Term), sizeOf t ≤ n →
         rw [eraseTm_kind hrk, eraseTKind, rb.2.2]
         simp [eraseTm, eraseTKind, termSubst]
 
+/-!
+## `betaConv`
+-/
+
+theorem destAbs_rel {s s' : Store} {t body : Term} {bty : HolType}
+    (h : destAbs t s = .ok (bty, body) s') : s' = s ∧ ∃ ty, t.kind = .abs bty body ty := by
+  obtain ⟨i, kind⟩ := t
+  unfold destAbs at h
+  cases kind <;> simp only [Term.kind] at h
+  case abs bty' body' ty =>
+    obtain ⟨hp, hs⟩ := pure_ok h
+    cases hp
+    exact ⟨hs.symm, ty, rfl⟩
+  all_goals cases h
+
+theorem instTerm_rel {s s' : Store} {arg body r : Term} {Γo : List HolType}
+    (hs : StoreOk s) (harg : tmImage s arg)
+    (hb : TmIn s (eraseTy arg.typeOf :: Γo) body) (h : instTerm arg body s = .ok r s') :
+    StoreOk s' ∧ Ext s s' ∧ InstRel arg s' 0 body r := by
+  unfold instTerm at h
+  simp only [bind, EStateM.bind, modify, modifyGet, MonadStateOf.modifyGet,
+    EStateM.modifyGet] at h
+  have hs₀ : StoreOk { s with instCache := ∅ } :=
+    ⟨⟨hs.inv.tmLt, hs.inv.tmKeyOk, hs.inv.tmUniq, hs.inv.tyLt, hs.inv.tyKeyOk,
+      hs.inv.tyUniq⟩, hs.tmOk, hs.tyOk⟩
+  have e₀ : Ext s { s with instCache := ∅ } :=
+    ⟨fun _ h => h, fun _ h => h, rfl, rfl, rfl, rfl, rfl⟩
+  have ho : InstCacheOk arg { s with instCache := ∅ } := by
+    intro k id r hg
+    simp at hg
+  obtain ⟨h₁, h₂, _, h₄⟩ := instAt_rel arg (sizeOf body) body (Nat.le_refl _) 0 _ s' r []
+    Γo hs₀ harg hb rfl ho h
+  exact ⟨h₁, e₀.trans h₂, h₄⟩
+
+theorem ruleBeta_rel {s s' : Store} {t : Term} {th : Thm} (hs : StoreOk s)
+    (ht : TmIn s [] t) (h : ruleBeta t s = .ok th s') :
+    StoreOk s' ∧ Ext s s' ∧ ThmOk s' th := by
+  unfold ruleBeta at h
+  obtain ⟨⟨f, arg⟩, s₁, hd₁, k₁⟩ := bind_ok h
+  clear h
+  obtain ⟨hse, ty, hkt⟩ := destApp_rel hd₁
+  subst hse
+  dsimp only at k₁
+  obtain ⟨⟨bty, body⟩, s₂, hd₂, k₂⟩ := bind_ok k₁
+  clear k₁
+  obtain ⟨hse, fty, hkf⟩ := destAbs_rel hd₂
+  subst hse
+  dsimp only at k₂
+  obtain ⟨hf, ha⟩ := tmIn_app hs ht hkt
+  have hfty := tmIn_app_ty ht hkt
+  obtain ⟨hbtyi, hftyi, hbody, hftye⟩ := tmIn_abs hs hf hkf
+  rw [typeOf_abs hkf, hftye] at hfty
+  obtain ⟨_, hbe, hce⟩ := arrowAt_inj hfty
+  obtain ⟨r, s₃, hi, k₃⟩ := bind_ok k₂
+  clear k₂
+  obtain ⟨hs₃, e₃, hri, hrty, hre⟩ := instTerm_rel hs ha.1 (hbe ▸ hbody) hi
+  obtain ⟨eq, s₄, he, k₄⟩ := bind_ok k₃
+  clear k₃
+  obtain ⟨hs₄, e₄, hei, _, hee, _⟩ := mkEq_rel hs₃ (e₃.tm _ ht.1) hri he
+  obtain ⟨hs₅, e₅, rfl⟩ := mkThm_rel hs₄ k₄
+  refine ⟨hs₅, (e₃.trans e₄).trans e₅, thmOk_finish hs₅ (D := []) (fun _ hm => by cases hm)
+    (e₅.tm _ hei) (fun _ ha => by cases ha) (fun _ hd => by cases hd) ?_
+    (fun _ he => by cases he) (fun _ hm => by cases hm)⟩
+  obtain ⟨wb⟩ := hbody.2
+  obtain ⟨wa⟩ := ha.2
+  rw [← hbe] at wa
+  have hd := Deriv.beta (axs := thAxs [] []) _ _ _ _ ⟨wb⟩ ⟨wa⟩
+  rw [hee, hre, typeOf_app hkt, ← hce]
+  have hte : eraseTm t = mkAppT (mkAbsT (eraseTy bty) (eraseTm body) (eraseTy body.typeOf))
+      (eraseTm arg) (eraseTy body.typeOf) := by
+    rw [eraseTm_kind hkt, eraseTKind, eraseTm_kind hkf, eraseTKind, hftye, ← hce]
+    rfl
+  rw [hte]
+  exact hd
+
 end PanZk.HolMeta
