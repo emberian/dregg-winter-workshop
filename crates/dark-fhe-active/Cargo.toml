@@ -1,0 +1,30 @@
+[package]
+name = "dark-fhe-active"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+description = "Actively secure 3-custodian threshold Matrix-LWE: key-share well-formedness proofs, co-held key components and fingerprint-checked encryption and partial decryption"
+
+[dependencies]
+dark-pouw = { path = "../dark-pouw" }
+dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "602dd6826bb351b611f2a0adb69faea094d99af5" }
+dsig-lattice-pcs = { git = "https://github.com/emberian/dsig-v2", rev = "602dd6826bb351b611f2a0adb69faea094d99af5" }
+
+[[bin]]
+name = "fhe_active_3proc"
+path = "src/bin/fhe_active_3proc.rs"
+
+[[bin]]
+name = "bench_fhe_active"
+path = "src/bin/bench_fhe_active.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.test]
+opt-level = 3
+
+[workspace]
