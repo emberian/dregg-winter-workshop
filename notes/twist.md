@@ -381,56 +381,62 @@ The model differs from the Rust in these respects:
 **Assumed:** nothing beyond the statement's hypotheses. `twist_rbr_sound` (5.3) is no longer
 on the path; the one-bit theorem does not use it.
 
-**One-hot (wide) digits: the pieces that are proved.**
+**One-hot (wide) digits: proved end to end.** `TwistWideVerifier.lean` models `verify_mode`
+with `Mode::SOUND` for any digit widths `cs` (`kappa = Σ cs`, `d = |cs|`). The challenge tuple is
+`r' · rho · sigma · g · (g₁, g₂) per one-hot column · λ per digit bit of each one-hot column ·
+first sum-check · z per one-hot column · second sum-check · e · lane rounds`. The verifier
+carries the batched claim with `wide_claim` and the final check with `linear`, and `ClaimsHold`
+is the list `assemble_claims` returns: the digit claims (`digClaim`: on the one-hot table for a
+wide digit, on the address bit column for a one-bit digit), the two orthogonality claims per
+column, the address bit claims at `r'` and the lane claims. `linear` is written as a sum over
+the one-hot columns; `wide_coefficients` puts the same coefficients at the columns' digits and
+zero elsewhere.
 
-* `TwistWideTerms.lean` covers the first sum-check for any digit widths `cs` (`kappa = Σ cs`).
-  A one-bit digit's table comes from its address bit column and a wider digit's from its
-  committed one-hot table. Each one-hot column contributes the sum-is-one, orthogonality and
-  link terms, with `Z_i(k) = Π_{b ∉ digit i} (1 - k_b)` and
-  `q_i = eq(rho_i, k_i) eq(sigma_i, k_i)` (`mainTermsW`).
-  - `mainTermsW_valid` and `mainTermsW_deg`: the flags give degree 3 in every address round and
-    `d + 2` in every cycle round.
-  - `z_collapse`: `Z_i` collapses the address sum onto digit `i`.
-  - `mainTermsW_cubeSum`: the cube sum is the extension at `r'` of the read and write sums.
-    Per column, it adds the extensions at `r'` of the digit sum, the `q`-weighted sum and the
-    bit-weighted sums.
-  - `mainTermsW_evalMle`: the final value is
-    `eq_points(r', r_cycle) · (rw · val_eval + Σ coef · A~)`, where the coefficient is the one
-    `wide_coefficients` computes (`wideCoefW`).
-* `TwistWideDefects.lean`:
-  - `mle_oTab`: the extension of the (O) defect table at `(r', rho, sigma)` is the prover's
-    orthogonality value minus the `q` term. This is the step from `orth_lhs` to `O~ = 0`.
-  - `wide_onehot`, `onebit_onehot`, `indTab_onehot`: a unit vector tied to the address bits by
-    (L) is the indicator of the address digit, and the address indicator
-    `Π_i a_i(k_i, j)` is `[k = a j]`.
-  - `vtW_eq_val`: `Val` built from the committed columns is the semantic `val`.
-* `TwistWideZeroCheck.lean`:
-  - `wide_defect_of_bad`: assume the one-hot columns are 0/1-valued and the widths are
-    positive. If it is not the case that every one-hot vector is a unit vector, (L) holds and
-    the trace is consistent, then one of the defect tables is non-zero on the cube. The
-    tables are (R), (W), and per column (S), (O) and (L) per digit bit.
-  - `twist_wide_zero_check`: with challenges `r', rho, sigma, g, (g1, g2)` per column and the
-    `λ`s, the batched defect then vanishes on at most
-    `(tau + 2 kappa + 1 + 2 wide + links) / |S|` of the tuples. That is the first block of
-    `twistSchedule`.
+```
+twist_wide_sound (I : WInst R) (S) (hS : S.Nodup) (node) (h0 : node 0 = 0) (h1 : node 1 = 1)
+    (hnd : NodesDistinct node (d + 3)) (hwide : 0 < wide) (hw : every width positive)
+    (h01 : one-hot tables 0/1-valued on the cube) (hra hwa : addresses below 2^kappa)
+    (hlw : 6 lane bits) (P : WProver R)
+    (hbad : ¬ (every one-hot digit vector is a unit vector ∧ (L) ∧ TrueInc ∧ Consistent)) :
+  #{t ∈ S^n : Accepts I P node t ∧ ClaimsHold I P t} * |S|
+    ≤ twistErrorNumerator kappa tau d wide links * |S|^n
+```
+
+`twist_wide_sound_binExt` is the same statement at `BinExt320` with `domain_node(i) =
+GF2_64(i)`, assuming `d + 3 <= 2^64`. `#print axioms` lists `propext`, `Classical.choice` and
+`Quot.sound`. The proof chains six stages with `count_compose` (`TwistWideStages.lean`,
+`TwistWideEndToEnd.lean`):
+
+1. `stage1`: `r'`, `rho`, `sigma`, `g`, the `(g₁, g₂)` and the `λ`s
+   (`tau + 2 kappa + 1 + 2 wide + links`), through `twist_wide_zero_check`. `batched_eq` gives
+   the identity: when the word, orthogonality and link values are true, the first claim minus
+   the cube sum of `mainTermsW` is the batched defect combination.
+2. `stage2`: the first sum-check (`3 kappa + (d + 2) tau`). Its final value is the verifier's,
+   through `mainTermsW_evalMle` and the digit claims.
+3. `stagez`: the `z` weights (`wide`). The term is `(val_eval - Val~) + Σ_A z_A (L_A - true
+   L_A)`, bounded by `batched_zero_count` with no point coordinates.
+4. `stage3`: the second sum-check with the orthogonality terms (`max(d + 2, 3) tau`,
+   `secondTerms` in `TwistWideCycle.lean`). Its cube sum (`cycle_cube`) is
+   `Val~(r_addr, r_cycle) - Init~(r_addr)` plus the `z`-weighted true `L_A`. It uses the
+   product rule `wa~(x, j) = Π_i wa_i~(x_i, j)` (`mle_digitProd`, `mle_indTab`) and `Val` from
+   the committed write columns at a field point (`mle_vtW`).
+5. `stage4`, `stage5`: the lane scalars (4) and the lane sum-check (12), as for one-bit digits.
+
+The building blocks are as before:
+
+* `TwistWideTerms.lean`: the first sum-check's summand `mainTermsW`, its flags, its degrees
+  (3 per address round, `d + 2` per cycle round), `z_collapse`, `mainTermsW_cubeSum` and
+  `mainTermsW_evalMle`.
+* `TwistWideDefects.lean`: `mle_oTab` (from `orth_lhs` to `O~ = 0`), `wide_onehot`,
+  `indTab_onehot` and `vtW_eq_val`.
+* `TwistWideZeroCheck.lean`: `wide_defect_of_bad` and `twist_wide_zero_check`.
 
 **OPEN:**
 
-1. **One-hot digits: no end-to-end theorem.** Four steps are missing:
-   - **The verifier model for `wide > 0`.** This is the challenge layout with the flattened
-     batching scalars, the `z` weights, and the claims `RaBit`/`WaBit` at `r'` and the two
-     orthogonality claims per column. It also needs the identity: true word, orthogonality
-     and link values imply that the first claim minus `mainTermsW_cubeSum` is the batched
-     combination of `twist_wide_zero_check`. The block algebra for that identity
-     (`linComb_catL`, `linComb_range`, `mle_oTab`, `mle_padHigh`) is proved; the assembly is
-     not.
-   - **The second sum-check with the orthogonality terms.** This is degree `max(d + 2, 3)`,
-     with its cube sum and final value. It needs the product rule
-     `wa~(x, j) = Π_i wa_i~(x_i, j)` for the column-built indicator; that rule is not proved.
-   - **The `z` stage.** It would use `batched_zero_count` with `n = 0`.
-   - **The composition** with `count_compose`, as in `twist_one_bit_sound`.
-2. **Characteristic 2 for `wide > 0`.** The Rust-form verifier exists only for `wide = 0`.
-3. **No Law #1 descriptor.** `PiopDescriptor` describes row constraints over `Fp61` tables and
+1. **Characteristic 2 for `wide > 0`.** The Rust-form verifier (`AcceptsRs`, the
+   characteristic-2 forms of `TwistChar2.lean`) exists only for `wide = 0`. The one-hot theorem
+   is stated in the general-characteristic forms.
+2. **No Law #1 descriptor.** `PiopDescriptor` describes row constraints over `Fp61` tables and
    has no construct for a characteristic-2 sum-check over a virtual polynomial.
 
 ## 6. Measurements
