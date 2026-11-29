@@ -190,8 +190,10 @@ fn function_parts(ty: &Obj) -> Option<(&Obj, &Obj)> {
     }
 }
 
+/// A `1`-headed type, with or without arguments: what upstream `Value::flatten` drops
+/// (`children(ty, "1").is_some()`).
 fn is_unit(ty: &Obj) -> bool {
-    node(ty, "1").is_some_and(<[Obj]>::is_empty)
+    node(ty, "1").is_some()
 }
 
 /// What an upstream operation means, given its operand slots and result types.

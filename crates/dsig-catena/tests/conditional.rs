@@ -122,25 +122,34 @@ fn conditional_lowers_to_gamma_and_agrees() {
     }
 }
 
-/// Both arms prove; the other arm's value is rejected for the same inputs.
+/// Both arms prove. For `dz 9 2` the untaken arm's value `9 + 7 = 16` is rejected. For
+/// `dz 9 0` the untaken arm `9 / 0` has no value upstream (a trap); the claims `0` and
+/// `u64::MAX` (what `Region::eval` totalises `9 / 0` to) are rejected.
 #[test]
-fn both_arms_prove_and_bind_the_predicate() {
+fn both_arms_prove_and_reject_other_values() {
     let region = catena_to_region(&program(), DEF).unwrap();
-    for (ins, want, other) in [([9u64, 2], 4u64, 16u64), ([9, 0], 16, 0)] {
+    for (ins, want, others) in [
+        ([9u64, 2], 4u64, vec![16u64]),
+        ([9, 0], 16, vec![0, u64::MAX]),
+    ] {
         let ins = w(&ins);
         let (outs, proof) = prove(&region, &ins);
         assert_eq!(outs, w(&[want]));
         assert!(verify(&region, &ins, &outs, &proof));
-        assert!(
-            !verify(&region, &ins, &w(&[other]), &proof),
-            "the untaken arm's value must be rejected"
-        );
+        for other in others {
+            assert!(
+                !verify(&region, &ins, &w(&[other]), &proof),
+                "{other} must be rejected"
+            );
+        }
     }
 }
 
-/// Tooth (lowering): a region with the arms swapped proves under its own circuit, and the
-/// genuine kernel's verifier rejects that proof. A verifier that took the circuit from the
-/// prover, or a lowering that dropped the predicate, would accept it.
+/// Tooth (circuit binding): a region with the arms swapped proves under its own circuit, and
+/// the genuine kernel's verifier rejects that proof; a verifier that took the circuit from the
+/// prover would accept it. This binds the arms' order into the verified statement. It does not
+/// exercise the predicate's constraints: a lowering that dropped the predicate would also
+/// produce two different circuits here.
 #[test]
 fn swapped_arms_are_rejected() {
     let genuine = catena_to_region(&program(), DEF).unwrap();

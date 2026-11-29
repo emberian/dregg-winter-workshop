@@ -7,8 +7,8 @@ use dsig_catena::{CatenaProgram, catena_to_region, eval_u64, sources};
 use dsig_field::rng::{SplitMix64, XofRng};
 use dsig_field::{Fp, Transcript};
 use dsig_hypergraph::pancake_catena_weld::{
-    LORA_PARAMS, Ty, Val, agentic_pipeline, emit_pancake_source, layout, lower_region_to_circuit,
-    packet_tag, prove_region, run_emitted, verify_region,
+    LORA_PARAMS, ProofSpec, Ty, Val, agentic_pipeline, emit_pancake_source, layout,
+    lower_region_to_circuit, packet_tag, prove_region, run_emitted, verify_region,
 };
 
 const DEF: &str = "stdlib.qwen35.quantized.group-project-delta";
@@ -36,8 +36,9 @@ fn honest_packet(key: u64) -> [u64; 16] {
     pkt
 }
 
-/// The Catena region agrees with the upstream-semantics evaluator on the inputs the weld's
-/// former in-tree `.hex` interpreter was checked on.
+/// The Catena region agrees with the upstream-semantics evaluator on the in-group vector
+/// (`row = 1`) and the clamp vector (`row = 9 >= n0 + n1`) the former in-tree tests used, and
+/// proves both with a tampered `out_q8` rejected.
 #[test]
 fn catena_stage_matches_upstream_semantics() {
     let prog = program();
@@ -52,6 +53,40 @@ fn catena_stage_matches_upstream_semantics() {
     ] {
         let want = eval_u64(&prog, DEF, &args).unwrap();
         let vals: Vec<Val> = args.iter().map(|w| Val::W(*w)).collect();
+        // Proved, and a tampered `out_q8` (output 2) is rejected.
+        let spec = ProofSpec {
+            input_bits: vec![10; 18],
+        };
+        let (_, outs, proof) = prove_region(
+            &r,
+            &spec,
+            &vals,
+            &mut Transcript::new(b"group delta"),
+            &mut XofRng::from_seed([4; 32]),
+        )
+        .unwrap();
+        assert_eq!(outs.iter().map(|v| v.as_word()).collect::<Vec<_>>(), want);
+        let vc = lower_region_to_circuit(&r, &spec).unwrap();
+        verify_region(
+            &vc,
+            &vals,
+            &outs,
+            &proof,
+            &mut Transcript::new(b"group delta"),
+        )
+        .unwrap();
+        let mut bad = outs.clone();
+        bad[2] = Val::W(outs[2].as_word() + 1);
+        assert!(
+            verify_region(
+                &vc,
+                &vals,
+                &bad,
+                &proof,
+                &mut Transcript::new(b"group delta")
+            )
+            .is_err()
+        );
         assert_eq!(
             r.eval(&vals)
                 .unwrap()

@@ -463,3 +463,155 @@ fn inputs_wider_than_declared_are_refused() {
         other => panic!("a 33-bit input must be refused by the width check, got {other:?}"),
     }
 }
+
+/// Forge the Euclidean witness of `kernel(x, ..)` (whose only output is a quotient) from
+/// `(q, r)` to `(q2, r2)` with `q2 d + r2 = x` still true, so only the `r < d` gap pin fails.
+/// The forged limbs stay inside their declared widths. Checks: the forged trace violates
+/// exactly one constraint pin; a checker
+/// without that pin accepts the forged output; the real checker rejects it.
+fn forge_remainder(
+    region: &Region,
+    spec: &ProofSpec,
+    ins: &[Val],
+    (q, r): (u64, u64),
+    (q2, r2): (u64, u64),
+) {
+    let circ = lower_region_to_circuit(region, spec).unwrap();
+    let honest = region_witness(region, spec, ins).unwrap();
+    let honest_out = circ.hg.eval(&honest).unwrap();
+    assert_eq!(honest_out[0], Fp::new(q));
+    let sorts = circ.hg.input_sorts();
+    let limbs: Vec<usize> = (circ.n_public..honest.len())
+        .filter(|&i| sorts[i] == Sort::Index)
+        .collect();
+    let honest_ref = &honest;
+    let limbs_ref = &limbs;
+    let pairs: Vec<(usize, usize)> = limbs
+        .iter()
+        .filter(|&&i| honest_ref[i] == Fp::new(q))
+        .flat_map(|&i| {
+            limbs_ref
+                .iter()
+                .filter(move |&&j| j != i && honest_ref[j] == Fp::new(r))
+                .map(move |&j| (i, j))
+        })
+        .collect();
+    // Of the candidate (quotient limb, remainder limb) pairs, keep the forgery that violates the
+    // fewest constraint pins (as a cheater would).
+    let (forged, violated) = pairs
+        .into_iter()
+        .filter_map(|(i, j)| {
+            let mut f = honest.clone();
+            f[i] = Fp::new(q2);
+            f[j] = Fp::new(r2);
+            // A partial-width limb `r < 2^k` has a shifted lookup `r + 256 - 2^k` pinned to it;
+            // a cheater whose `r2` still fits `k` bits moves it along.
+            for k in 1..8 {
+                let off = 256 - (1u64 << k);
+                if r2 < 1 << k {
+                    for &l in limbs_ref {
+                        if l != i && l != j && honest[l] == Fp::new(r + off) {
+                            f[l] = Fp::new(r2 + off);
+                        }
+                    }
+                }
+            }
+            let out = circ.hg.eval(&f).ok()?;
+            let violated: Vec<usize> = circ
+                .zero_outputs
+                .iter()
+                .copied()
+                .filter(|&z| out[z] != Fp::ZERO)
+                .collect();
+            (out[0] == Fp::new(q2)).then_some((f, violated))
+        })
+        .min_by_key(|(_, v)| v.len())
+        .expect("the low limbs of q and r are witness inputs");
+    assert_eq!(violated.len(), 1, "only the gap pin fails: {violated:?}");
+    let public: Vec<Fp> = forged[..circ.n_public].to_vec();
+    let (full, proof) = prove_optic_with_shout(
+        &circ.hg,
+        &forged,
+        circ.n_public,
+        &mut Transcript::new(b"gap"),
+        &mut XofRng::from_seed([11; 32]),
+    )
+    .unwrap();
+    let weakened: Vec<usize> = circ
+        .zero_outputs
+        .iter()
+        .copied()
+        .filter(|z| *z != violated[0])
+        .collect();
+    verify_optic_with_shout(
+        &circ.hg,
+        &public,
+        &full,
+        &weakened,
+        &proof,
+        &mut Transcript::new(b"gap"),
+    )
+    .expect("a checker without the gap pin accepts the forged quotient");
+    assert!(
+        verify_optic_with_shout(
+            &circ.hg,
+            &public,
+            &full,
+            &circ.zero_outputs,
+            &proof,
+            &mut Transcript::new(b"gap")
+        )
+        .is_err()
+    );
+    let proof = dsig_hypergraph::pancake_catena_weld::RegionProof { inner: proof };
+    assert!(
+        verify_region(
+            &circ,
+            ins,
+            &[Val::W(q2)],
+            &proof,
+            &mut Transcript::new(b"gap")
+        )
+        .is_err(),
+        "r = {r2} >= d must be rejected"
+    );
+}
+
+fn div_kernel(body: &str) -> CatenaProgram {
+    let src = format!(
+        "(def program test.div : {{(u64 val) (u64 val)}} -> (u64 val) =\n ([a b.]\n  {body}\n  [.q]\n ))\n"
+    );
+    CatenaProgram::compile(
+        sources::with_core_stdlib(&[sources::MEMORY_HEX, sources::NUMERIC_HEX, &src]),
+        &["test.div"],
+        GpuDialect::Hip,
+    )
+    .unwrap()
+}
+
+/// Tooth (`r < d`): `9 / 2` with the witness `q = 0, r = 9`. `9 = 0 * 2 + 9` holds, so the
+/// Euclidean equation is satisfied and only the gap pin `r + g = d - 1` rejects the claim
+/// `9 / 2 = 0`. The divisor is a variable, so `r` is ranged to its 16 bits, not to `d - 1`.
+#[test]
+fn remainder_at_least_divisor_is_rejected_for_a_variable_divisor() {
+    let prog = div_kernel("({[.a] [.b]} stdlib.models.memory.u64.div [q.])");
+    let region = catena_to_region(&prog, "test.div").unwrap();
+    let spec = ProofSpec {
+        input_bits: vec![16, 16],
+    };
+    forge_remainder(&region, &spec, &[Val::W(9), Val::W(2)], (4, 1), (0, 9));
+}
+
+/// Tooth (`r < d`, constant divisor that is not a power of two): `40 / 17` with `q = 1,
+/// r = 23`. `r` is ranged to `bitlen(16) = 5` bits, so `23` is a legal limb and only the gap
+/// pin rejects it. (For `16`, `32`, `256` the limb width alone forces `r < d`.)
+#[test]
+fn remainder_at_least_divisor_is_rejected_for_a_non_power_of_two_constant() {
+    let prog =
+        div_kernel("({[.a] (const.u64.0x0000000000000011)} stdlib.models.memory.u64.div [q.])");
+    let region = catena_to_region(&prog, "test.div").unwrap();
+    let spec = ProofSpec {
+        input_bits: vec![16, 16],
+    };
+    forge_remainder(&region, &spec, &[Val::W(40), Val::W(0)], (2, 6), (1, 23));
+}
