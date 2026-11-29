@@ -311,6 +311,11 @@ impl dsig_field::Field for BinExt {
     }
 
     #[inline(always)]
+    fn mul_node(self, i: u64) -> Self {
+        self.mul_gf64(GF2_64(i))
+    }
+
+    #[inline(always)]
     fn append_bytes(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_bytes());
     }
@@ -412,6 +417,11 @@ mod tests {
         use dsig_field::sumcheck::{multivariate_message, product_message};
         assert!(!<BinExt as Field>::INTEGER_NODES && !<GF2_64 as Field>::INTEGER_NODES);
         assert_ne!(BinExt::domain_node(3) + BinExt::ONE, BinExt::domain_node(4));
+        let mut rng = SplitMix64::new(90);
+        for i in [0u64, 1, 2, 3, 7, 31] {
+            let v = rand_ext(&mut rng);
+            assert_eq!(v.mul_node(i), v * BinExt::domain_node(i), "mul_node({i})");
+        }
         let mut rng = SplitMix64::new(91);
         let tables: Vec<Vec<BinExt>> = (0..3).map(|_| (0..32).map(|_| rand_ext(&mut rng)).collect()).collect();
         let at = |x: u64, f: &dyn Fn(&[BinExt]) -> BinExt| -> BinExt {
