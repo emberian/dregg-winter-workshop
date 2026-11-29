@@ -1,6 +1,6 @@
-//! Data-parallel open hypergraphs over `F_p`, real `Catena` `.hex` lowering with composed
-//! `Optic + Shout` Euclidean division proofs, `Ternary Bonsai 2.5 27B` self-adjoint Hadamard-1024
-//! provers, slotted e-graphs, and Pay-Per-Bit Transpose-Dual `Row-SIS` commitments.
+//! Data-parallel open hypergraphs over `F_p`, composed `Optic + Shout` lookup proofs,
+//! `Ternary Bonsai 2.5 27B` self-adjoint Hadamard-1024 provers, slotted e-graphs, and Pay-Per-Bit
+//! Transpose-Dual `Row-SIS` commitments.
 //!
 //! * [`open_hypergraph`]: morphisms of a symmetric monoidal category as flat CSR arrays (no
 //!   pointers), with tensor, cospan composition, topological layering for segmented evaluation,
@@ -15,10 +15,8 @@
 //! * [`shout_lookup`]: read-only memory checking with `d`-dimensional virtual one-hot addresses
 //!   (Shout), committing `{0, 1}` indicator columns over `F_p` and running every sumcheck over
 //!   `E`.
-//! * [`cospan_hexpr`] & [`catena_lowering`]: complete `hexpr/src/grammar.pest` + Catena `.hex`
-//!   module parser (`#` comments, dotted/symbolic ops, `(theory ...)`, `(def ...)`, `[...]`
-//!   spiders, `!closure`), reference `u64` oracle, and composed `Optic + Shout` proofs for real
-//!   `qwen35_tile_hip.hex` and quantized group-projection / GDN delta kernels.
+//! * [`optic_shout`]: `Optic + Shout` proofs of hypergraphs with lookup hyperedges (the region
+//!   circuits' range checks).
 //! * [`ternary_bonsai`]: `Ternary Bonsai 2.5 27B` (`prism_hadamard_qwen35`, `K = 5120`,
 //!   `N = 17408`, `block = 1024`) self-adjoint Hadamard-1024 + `g128` ternary `Optic` prover
 //!   (`0` butterfly muls, `0` committed butterfly wires, degree-3 trit validity `w(w-1)(w+1)=0`).
@@ -26,8 +24,9 @@
 //!   `kappa = 768` binary / `768..=1152` general, balanced `rows = 2^{floor(log_n / 2)}`), skipping
 //!   `0` entries (`0` ops) and using pure additions on `{0, 1}` entries.
 //! * [`pancake_catena_weld`]: one open region hypergraph (`Gamma`/`Theta` regions, word nodes
-//!   with Pancake semantics, `F_p` boxes) between Pancake source, Catena `.hex` and catgrad
-//!   hypergraphs: lowered to one `Optic + Shout` proof, and emitted back as `panLang` source.
+//!   with Pancake semantics, `F_p` boxes) between Pancake source, Catena kernels (regions built by
+//!   the `dsig-catena` crate from the upstream catena-lang compiler) and catgrad hypergraphs:
+//!   lowered to one `Optic + Shout` proof, and emitted back as `panLang` source.
 //! * [`slotted_egraph`]: Slotted E-Graphs + Cranelift-style Acyclic E-Graphs (`AeGraph`),
 //!   multi-backend cost-model extraction, and RFC 8949 §4.2 `dCBOR` certificates (`EqSatCert`).
 //!
@@ -37,13 +36,11 @@
 #![deny(warnings)]
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
-pub mod catena_lowering;
 pub mod chained_training;
-pub mod cospan_hexpr;
 pub mod open_hypergraph;
 pub mod optic_adjoint;
+pub mod optic_shout;
 pub mod pancake_catena_weld;
-pub mod proofcell_catena;
 pub mod reverse_ad_grad;
 pub mod row_sis;
 pub mod scalar;
@@ -51,27 +48,14 @@ pub mod shout_lookup;
 pub mod slotted_egraph;
 pub mod ternary_bonsai;
 
-pub use catena_lowering::{
-    CatenaType, LoweredCatenaKernel, OpticShoutError, OpticShoutProof,
-    QWEN35_QUANTIZED_GROUP_DELTA_HEX, QWEN35_TILE_HIP_HEX, eval_catena_u64, lower_catena_def,
-    prove_optic_with_shout, verify_optic_with_shout,
-};
-pub use cospan_hexpr::{
-    CatenaArrowDecl, CatenaDef, CatenaModule, CatenaTheory, FiniteFunction, Hexpr, HexprError,
-    IndexedCoproduct, LVar, OpWithPayload, StrictOpenHypergraph, format_hexpr, interpret_hexpr,
-    interpret_hexpr_with, parse_hexpr, parse_hexprs,
+pub use optic_shout::{
+    OpticShoutError, OpticShoutProof, prove_optic_with_shout, verify_optic_with_shout,
 };
 pub use open_hypergraph::loader::{LoadError, load_pinned_bundle, test_circuit, test_circuits};
 pub use open_hypergraph::{Builder, HgError, Layers, Op, OpenHypergraph, QTerm, Sort, WireId};
 pub use optic_adjoint::{
     AdjointError, AdjointProof, OpticHypergraph, prove_optic_adjoint, to_optic,
     verify_optic_adjoint,
-};
-pub use proofcell_catena::{
-    CapKind, CatenaError, CatenaOp, Cell, ClosureRegion, Isomorphism, Permutation, Proof,
-    ProofEvalError, ProofObj, RegionDepKind, Rewrite, check_capabilities,
-    classify_region_dependencies, emit_proofcell_from_rewrites, eval_proofcell,
-    find_closure_regions, parse_catena_flat_hexpr,
 };
 pub use row_sis::{
     BINARY_NORM_BOUND, BinaryRowSisProof, GENERAL_KAPPA, GENERAL_NORM_BOUND, KAPPA, MAX_ROWS,

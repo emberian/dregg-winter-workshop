@@ -8,6 +8,7 @@ use dsig_hypergraph::open_hypergraph::Sort;
 use dsig_hypergraph::pancake_catena_weld::{
     ProofSpec, Region, Val, lower_region_to_circuit, prove_region, region_witness, verify_region,
 };
+use dsig_hypergraph::optic_shout::prove_optic_with_shout_from_wires;
 use dsig_hypergraph::{prove_optic_with_shout, verify_optic_with_shout};
 
 use catena_lang::codegen::GpuDialect;
@@ -326,6 +327,43 @@ fn forged_division_witness_is_rejected() {
             &claimed,
             &proof,
             &mut Transcript::new(b"forge")
+        )
+        .is_err()
+    );
+
+    // The prover also lies in the proof itself: it is made from the forged wire trace with the
+    // claimed outputs set to the forged value and every constraint pin claimed zero.
+    let wires = circ.hg.eval_wires(&forged).unwrap();
+    let lied = prove_optic_with_shout_from_wires(
+        &circ.hg,
+        &forged,
+        &wires,
+        circ.n_public,
+        &padded,
+        &mut Transcript::new(b"forge-lie"),
+        &mut XofRng::from_seed([10; 32]),
+    )
+    .unwrap();
+    assert!(
+        verify_optic_with_shout(
+            &circ.hg,
+            &public,
+            &padded,
+            &circ.zero_outputs,
+            &lied,
+            &mut Transcript::new(b"forge-lie")
+        )
+        .is_err(),
+        "claimed-zero constraint pins over a nonzero trace must be rejected"
+    );
+    let lied = dsig_hypergraph::pancake_catena_weld::RegionProof { inner: lied };
+    assert!(
+        verify_region(
+            &circ,
+            &ins,
+            &claimed,
+            &lied,
+            &mut Transcript::new(b"forge-lie")
         )
         .is_err()
     );

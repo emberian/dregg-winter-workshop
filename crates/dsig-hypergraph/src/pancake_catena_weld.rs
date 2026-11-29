@@ -3,7 +3,7 @@
 //! ```text
 //! [Pancake source] --(pan_to_region)--------\
 //!                                            +==> [Region] ==> lower_region_to_circuit ==> Optic + Shout + WHIR proof
-//! [Catena .hex def] --(catena_to_region)----/        |
+//! [Catena def] --(dsig_catena::catena_to_region)-/   |
 //! [catgrad hypergraph / to_optic step] -(Box)-/       +==> emit_pancake_source ==> panLang source
 //! ```
 //!
@@ -20,8 +20,8 @@
 //!   unsigned, `>>>` logical, `>>` arithmetic, `if`/`while` test `!= 0`, block-scoped `var`,
 //!   word memory), and [`pan_to_region`], which lowers the pure fragment (struct parameters,
 //!   `var`, assignment, `if`/`else`, counted `while`, calls inlined, final `return`).
-//! * [`catena_to_region`] imports a lowered Catena `.hex` definition through its reference
-//!   `u64` program ([`LoweredCatenaKernel::sim_program`]).
+//! * Catena definitions enter as regions built by the `dsig-catena` crate, which lowers the
+//!   runtime graphs of the upstream catena-lang compiler (this crate parses no `.hex`).
 //! * Arrow 1 ([`lower_region_to_circuit`], [`prove_region`], [`verify_region`]): the whole
 //!   region becomes ONE [`OpenHypergraph`], proved by [`prove_optic_with_shout`]. Word operations
 //!   become exact `F_p` gadgets under a static bit-width discipline (every word wire carries a
@@ -55,11 +55,10 @@ use std::fmt::Write as _;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 
-use crate::catena_lowering::{
-    CatenaSimInstr, LoweredCatenaKernel, OpticShoutError, OpticShoutProof, prove_optic_with_shout,
-    verify_optic_with_shout,
-};
 use crate::open_hypergraph::{Builder, HgError, Op, OpenHypergraph, Sort, WireId};
+use crate::optic_shout::{
+    OpticShoutError, OpticShoutProof, prove_optic_with_shout, verify_optic_with_shout,
+};
 use crate::reverse_ad_grad::splice;
 
 /// The base-field modulus `p = 2^61 - 2^54 + 1`, as the emitted Pancake helpers see it.
@@ -1919,43 +1918,6 @@ pub fn pan_to_region(prog: &PanProgram, entry: &str) -> Result<Region, WeldError
     Ok(region)
 }
 
-/// Import a lowered Catena `.hex` definition as a word region (its reference `u64` program).
-pub fn catena_to_region(kernel: &LoweredCatenaKernel) -> Result<Region, WeldError> {
-    let prog = kernel.sim_program();
-    let mut b = RegionBuilder::new(vec![Ty::Word; kernel.num_public_inputs]);
-    let mut port: Vec<Port> = Vec::with_capacity(prog.len());
-    for ins in &prog {
-        let p = match *ins {
-            CatenaSimInstr::Input(i) => Port::In(i as u32),
-            CatenaSimInstr::Const(c) => b.constant(c),
-            CatenaSimInstr::Add(x, y) => b.word(WOp::Bin(PBin::Add), port[x], port[y]),
-            CatenaSimInstr::Sub(x, y) => b.word(WOp::Bin(PBin::Sub), port[x], port[y]),
-            CatenaSimInstr::Mul(x, y) => b.word(WOp::Bin(PBin::Mul), port[x], port[y]),
-            CatenaSimInstr::Div(x, y) => b.word(WOp::Div, port[x], port[y]),
-            CatenaSimInstr::Rem(x, y) => b.word(WOp::Rem, port[x], port[y]),
-            CatenaSimInstr::Less(x, y) => b.word(WOp::Cmp(PCmp::Lower), port[x], port[y]),
-            CatenaSimInstr::Equal(x, y) => b.word(WOp::Cmp(PCmp::Equal), port[x], port[y]),
-            CatenaSimInstr::Select(c, y, n) => {
-                let pass = |k: u32| Region {
-                    inputs: vec![Ty::Word; 2],
-                    nodes: vec![],
-                    outputs: vec![Port::In(k)],
-                };
-                b.push1(Node::Gamma {
-                    pred: port[c],
-                    args: vec![port[y], port[n]],
-                    arms: Box::new([pass(0), pass(1)]),
-                })
-            }
-        };
-        port.push(p);
-    }
-    let outs = kernel.output_sims().iter().map(|&s| port[s]).collect();
-    let r = b.finish(outs);
-    r.check()?;
-    Ok(r)
-}
-
 /// A single-box region around an `F_p` hypergraph (inputs `Field`/`Index` per its sorts).
 pub fn box_region(label: &str, hg: OpenHypergraph) -> Result<Region, WeldError> {
     let inputs: Vec<Ty> = hg.input_sorts().into_iter().map(box_in_ty).collect();
@@ -3496,25 +3458,27 @@ pub struct AgenticPipeline {
     pub region: Region,
     pub spec: ProofSpec,
     pub pancake: PanProgram,
-    pub catena: LoweredCatenaKernel,
 }
 
-/// Pancake packet parser -> Catena `qwen35.quantized.group-project-delta` (real `.hex`) and a
-/// LoRA forward + `to_optic` reverse-AD SGD step -> Pancake guardrail, as ONE region.
-pub fn agentic_pipeline(w0: &[Fp], eta: Fp) -> Result<AgenticPipeline, WeldError> {
-    use crate::catena_lowering::{QWEN35_QUANTIZED_GROUP_DELTA_HEX, lower_catena_def};
-    use crate::cospan_hexpr::CatenaModule;
+/// Pancake packet parser -> Catena `stdlib.qwen35.quantized.group-project-delta` and a LoRA
+/// forward + `to_optic` reverse-AD SGD step -> Pancake guardrail, as ONE region.
+///
+/// `catena` is the region of the Catena kernel (`dsig-catena` builds it from the upstream
+/// catena-lang compiler's graph): 18 word inputs `row n0 n1 tid x0 x1 w0_0 w0_1 w1_0 w1_1 s0 s1
+/// k0 k1 q0 q1 decay rate`, 4 word outputs `next_s0 next_s1 h thread_tag`.
+pub fn agentic_pipeline(w0: &[Fp], eta: Fp, catena: &Region) -> Result<AgenticPipeline, WeldError> {
     use crate::reverse_ad_grad::training_step;
+
+    if catena.inputs != [Ty::Word; 18] || catena.output_tys() != [Ty::Word; 4] {
+        return Err(WeldError::Unsupported(
+            "the Catena stage must be a region of 18 word inputs and 4 word outputs".into(),
+        ));
+    }
 
     let src = format!("{PREPROCESS_PACKET_PAN}\n{POST_GUARDRAIL_PAN}");
     let pancake = parse_pancake(&src)?;
     let pre = pan_to_region(&pancake, "preprocess_packet")?;
     let post = pan_to_region(&pancake, "post_guardrail")?;
-    let module = CatenaModule::parse(QWEN35_QUANTIZED_GROUP_DELTA_HEX)
-        .map_err(|e| WeldError::Unsupported(format!("{e:?}")))?;
-    let catena = lower_catena_def(&module, "stdlib.qwen35.quantized.group-project-delta")
-        .map_err(|e| WeldError::Unsupported(format!("{e:?}")))?;
-    let cat = catena_to_region(&catena)?;
     let step = training_step(&lora_forward(w0), LORA_PARAMS, eta)?;
     let mut twice = Builder::new();
     let l = twice.input(Sort::Field);
@@ -3530,7 +3494,7 @@ pub fn agentic_pipeline(w0: &[Fp], eta: Fp) -> Result<AgenticPipeline, WeldError
     let m = &ins[MODEL..PARAMS];
     // [row, n0, n1, tid, x0, x1, w0_0, w0_1, w1_0, w1_1, s0, s1, k0, k1, q0, q1, decay, rate]
     let cat_in: Vec<Port> = [&m[..3], &[pre_out[1], pre_out[2], pre_out[3]], &m[3..]].concat();
-    let cat_out = b.call(&cat, &cat_in)?;
+    let cat_out = b.call(catena, &cat_in)?;
     let xs: Vec<Port> = pre_out[2..6]
         .iter()
         .map(|p| b.push1(Node::Embed(*p)))
@@ -3575,7 +3539,6 @@ pub fn agentic_pipeline(w0: &[Fp], eta: Fp) -> Result<AgenticPipeline, WeldError
         region,
         spec: ProofSpec { input_bits },
         pancake,
-        catena,
     })
 }
 
@@ -3752,38 +3715,6 @@ mod tests {
         }
     }
 
-    /// The Catena import agrees with the reference `.hex` interpreter.
-    #[test]
-    fn catena_to_region_matches_hex_oracle() {
-        use crate::catena_lowering::{
-            QWEN35_QUANTIZED_GROUP_DELTA_HEX, eval_catena_u64, lower_catena_def,
-        };
-        use crate::cospan_hexpr::CatenaModule;
-        let module = CatenaModule::parse(QWEN35_QUANTIZED_GROUP_DELTA_HEX).unwrap();
-        let name = "stdlib.qwen35.quantized.group-project-delta";
-        let kern = lower_catena_def(&module, name).unwrap();
-        let r = catena_to_region(&kern).unwrap();
-        for args in [
-            [
-                1u64, 2, 2, 69, 300, 200, 128, 192, 64, 64, 40, 50, 3, 2, 180, 140, 200, 160,
-            ],
-            [
-                9, 2, 2, 95, 300, 200, 128, 192, 220, 180, 30, 25, 4, 3, 150, 210, 192, 128,
-            ],
-        ] {
-            let want = eval_catena_u64(&module, name, &args).unwrap();
-            let vals: Vec<Val> = args.iter().map(|w| Val::W(*w)).collect();
-            assert_eq!(
-                r.eval(&vals)
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_word())
-                    .collect::<Vec<_>>(),
-                want
-            );
-        }
-    }
-
     /// Region laws hold semantically: `seq` associativity, `par` interchange, theta additivity.
     #[test]
     fn region_composition_laws() {
@@ -3907,111 +3838,6 @@ mod tests {
             run_emitted(&em, &[Val::W(16), Val::F(Fp::ONE)]),
             Err(WeldError::Pan(_))
         ));
-    }
-
-    fn pipeline_inputs(pkt: &[u64; 16], key: u64, rng: &mut SplitMix64) -> Vec<Val> {
-        use layout::*;
-        let mut v = vec![Val::W(0); LEN];
-        for (k, b) in pkt.iter().enumerate() {
-            v[PKT + k] = Val::W(*b);
-        }
-        v[KEY] = Val::W(key);
-        // row n0 n1 w0_0 w0_1 w1_0 w1_1 s0 s1 k0 k1 q0 q1 decay rate
-        let model = [
-            1u64, 2, 2, 128, 192, 64, 64, 40, 50, 3, 2, 180, 140, 200, 160,
-        ];
-        for (k, m) in model.iter().enumerate() {
-            v[MODEL + k] = Val::W(*m);
-        }
-        for k in 0..LORA_PARAMS {
-            v[PARAMS + k] = Val::F(Fp::new(rng.next_u64() % 4));
-        }
-        v[TARGET] = Val::F(Fp::new(900));
-        v[TARGET + 1] = Val::F(Fp::new(700));
-        v[BUDGET] = Val::W(5_000_000);
-        v[PRICE] = Val::W(37);
-        v
-    }
-
-    fn w0() -> Vec<Fp> {
-        [1u64, 2, 0, 1, 0, 1, 3, 2]
-            .iter()
-            .map(|x| Fp::new(*x))
-            .collect()
-    }
-
-    /// Arrow 2 on the whole composite: emitted Pancake == region semantics, bit for bit.
-    #[test]
-    fn emitted_pipeline_matches_region_semantics() {
-        let p = agentic_pipeline(&w0(), Fp::new(1024).inverse()).unwrap();
-        let em = emit_pancake_source(&p.region, "agent_step").unwrap();
-        assert!(
-            em.loop_nests >= 6,
-            "forward + VJP tensor loop nests: {}",
-            em.loop_nests
-        );
-        let mut rng = SplitMix64::new(21);
-        for trial in 0..3 {
-            let key = rng.next_u64() & 0xFFFF;
-            let mut pkt = honest_packet(key);
-            if trial == 2 {
-                pkt[3] = 0x80;
-            }
-            let ins = pipeline_inputs(&pkt, key, &mut rng);
-            let want: Vec<u64> = p
-                .region
-                .eval(&ins)
-                .unwrap()
-                .iter()
-                .map(|v| v.as_word())
-                .collect();
-            assert_eq!(run_emitted(&em, &ins).unwrap(), want);
-        }
-    }
-
-    /// Arrow 1: the composite (Pancake -> Catena + LoRA optic step -> Pancake) is ONE proof whose
-    /// outputs equal both the region semantics and the emitted Pancake; tampering is rejected.
-    #[test]
-    fn composite_pipeline_proves_and_agrees_with_pancake() {
-        let p = agentic_pipeline(&w0(), Fp::new(1024).inverse()).unwrap();
-        let mut rng = SplitMix64::new(5);
-        let key = 0xBEEF & 0xFFFF;
-        let mut ins = pipeline_inputs(&honest_packet(key), key, &mut rng);
-        // Targets near the model's own forward output, so the loss head passes the guardrail.
-        let y = p.region.eval(&ins).unwrap();
-        ins[layout::TARGET] = Val::F(y[7].as_fp() - Fp::new(3));
-        ins[layout::TARGET + 1] = Val::F(y[8].as_fp() + Fp::new(5));
-        let (circ, outs, proof) = prove_region(
-            &p.region,
-            &p.spec,
-            &ins,
-            &mut Transcript::new(b"weld"),
-            &mut XofRng::from_seed([3; 32]),
-        )
-        .unwrap();
-        assert_eq!(
-            outs[0],
-            Val::W(1),
-            "guardrail accepts the honest step: {outs:?}"
-        );
-        let vc = lower_region_to_circuit(&p.region, &p.spec).unwrap();
-        assert_eq!(vc, circ, "prover and verifier circuits are identical");
-        verify_region(&vc, &ins, &outs, &proof, &mut Transcript::new(b"weld")).unwrap();
-        let em = emit_pancake_source(&p.region, "agent_step").unwrap();
-        assert_eq!(
-            run_emitted(&em, &ins).unwrap(),
-            outs.iter().map(|v| v.as_word()).collect::<Vec<_>>()
-        );
-        let mut bad = outs.clone();
-        bad[1] = Val::W(outs[1].as_word() + 1);
-        assert!(verify_region(&vc, &ins, &bad, &proof, &mut Transcript::new(b"weld")).is_err());
-        let mut bad_in = ins.clone();
-        bad_in[layout::PRICE] = Val::W(38);
-        assert!(verify_region(&vc, &bad_in, &outs, &proof, &mut Transcript::new(b"weld")).is_err());
-        let mut bad_w = outs.clone();
-        let last = bad_w.len() - 1;
-        bad_w[last] = Val::F(outs[last].as_fp() + Fp::ONE);
-        assert!(verify_region(&vc, &ins, &bad_w, &proof, &mut Transcript::new(b"weld")).is_err());
     }
 
     /// Bitwise operations with constant (including zero-width) operands, and a loop whose body
