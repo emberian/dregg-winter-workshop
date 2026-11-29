@@ -1,0 +1,689 @@
+{
+ "what": "C127 HybridR2 kernel sweep over T at private-LoRA product shapes (keys T_K_N, r = 32), 32-core EPYC-Milan build box, commit 79c528c (includes the CRT slot convolution 6b8d594 and the persistent thread pool b33b8cb), one run each",
+ "runs": {
+  "16_3584_1024": {
+   "what": "encrypted rank-r LoRA X*A*B via C127^(7) ct x ct: rank-r tensor (b_v as Z-coefficients for c_0, c_1), rank-r relinearization + extraction, W-trace on r R-ciphertexts, tensor, fused relinearization + ModSwitch to q_0, then BGV switch to the 39-bit q_out (bit-packed download); exact via CRT over two plaintext primes",
+   "ring": {
+    "n": 512,
+    "ring_dim": 9216,
+    "deg_w": 18,
+    "data_primes": [
+     18014398506876929,
+     18014398492311553
+    ],
+    "special_prime": 18014398489710593,
+    "output_prime": 274876735489,
+    "t_primes": [
+     2096009,
+     2091437
+    ],
+    "log2_q": 108.0
+   },
+   "shape": {
+    "t_tok": 16,
+    "k": 3584,
+    "r": 32,
+    "n_out": 1024,
+    "k1": 200
+   },
+   "threads": 32,
+   "outputs": 16384,
+   "useful_macs": 2359296,
+   "cleartext_base_projection_ms": 6.7,
+   "cleartext_lora_ms": 1.32,
+   "modes": [
+    {
+     "relin_mode": "HybridR2",
+     "exact_mismatches": 0,
+     "ksk_bytes": 398297312,
+     "per_plaintext_prime": [
+      {
+       "t": 2096009,
+       "keygen_ms": 636.1,
+       "encrypt_adapter_ms": 30.9,
+       "encrypt_x_ms": 23.9,
+       "stage1_tensor_ms": 294.1,
+       "relin_extract_ms": 1077.5,
+       "trace_ms": 247.6,
+       "stage2_tensor_ms": 211.0,
+       "out_relin_switch_ms": 1189.2,
+       "server_total_ms": 3019.5,
+       "decrypt_ms": 403.9,
+       "log2_measured": [
+        52.16,
+        52.16,
+        56.15,
+        79.63,
+        30.72
+       ],
+       "log2_worst_case_bound": [
+        58.71,
+        58.71,
+        62.88,
+        97.37,
+        36.9
+       ],
+       "log2_worst_case_bound_before_q_out_switch": 43.39,
+       "ksk_bytes": 398297312,
+       "ksk_s_z_bytes": 198180896,
+       "ksk_s_xz_bytes": 198180896,
+       "ksk_trace_bytes": 1935520,
+       "x_upload_bytes": 25804832,
+       "adapter_bytes": 29933632,
+       "download_bytes": 44826624,
+       "download_bytes_2comp_q0": 66060288,
+       "download_bytes_4comp_q": 264241152
+      },
+      {
+       "t": 2091437,
+       "keygen_ms": 687.7,
+       "encrypt_adapter_ms": 32.9,
+       "encrypt_x_ms": 26.4,
+       "stage1_tensor_ms": 285.6,
+       "relin_extract_ms": 1133.3,
+       "trace_ms": 228.0,
+       "stage2_tensor_ms": 224.7,
+       "out_relin_switch_ms": 1232.3,
+       "server_total_ms": 3103.8,
+       "decrypt_ms": 398.8,
+       "log2_measured": [
+        52.11,
+        52.11,
+        56.03,
+        79.65,
+        30.73
+       ],
+       "log2_worst_case_bound": [
+        58.71,
+        58.71,
+        62.88,
+        97.36,
+        36.9
+       ],
+       "log2_worst_case_bound_before_q_out_switch": 43.38,
+       "ksk_bytes": 398297312,
+       "ksk_s_z_bytes": 198180896,
+       "ksk_s_xz_bytes": 198180896,
+       "ksk_trace_bytes": 1935520,
+       "x_upload_bytes": 25804832,
+       "adapter_bytes": 29933632,
+       "download_bytes": 44826624,
+       "download_bytes_2comp_q0": 66060288,
+       "download_bytes_4comp_q": 264241152
+      }
+     ]
+    }
+   ]
+  },
+  "1_17408_5120": {
+   "what": "encrypted rank-r LoRA X*A*B via C127^(7) ct x ct: rank-r tensor (b_v as Z-coefficients for c_0, c_1), rank-r relinearization + extraction, W-trace on r R-ciphertexts, tensor, fused relinearization + ModSwitch to q_0, then BGV switch to the 39-bit q_out (bit-packed download); exact via CRT over two plaintext primes",
+   "ring": {
+    "n": 512,
+    "ring_dim": 9216,
+    "deg_w": 18,
+    "data_primes": [
+     18014398506876929,
+     18014398492311553
+    ],
+    "special_prime": 18014398489710593,
+    "output_prime": 274876735489,
+    "t_primes": [
+     2096009,
+     2091437
+    ],
+    "log2_q": 108.0
+   },
+   "shape": {
+    "t_tok": 1,
+    "k": 17408,
+    "r": 32,
+    "n_out": 5120,
+    "k1": 968
+   },
+   "threads": 32,
+   "outputs": 5120,
+   "useful_macs": 720896,
+   "cleartext_base_projection_ms": 10.5,
+   "cleartext_lora_ms": 1.22,
+   "modes": [
+    {
+     "relin_mode": "HybridR2",
+     "exact_mismatches": 0,
+     "ksk_bytes": 398297312,
+     "per_plaintext_prime": [
+      {
+       "t": 2096009,
+       "keygen_ms": 877.8,
+       "encrypt_adapter_ms": 203.2,
+       "encrypt_x_ms": 152.1,
+       "stage1_tensor_ms": 1117.7,
+       "relin_extract_ms": 1216.8,
+       "trace_ms": 266.8,
+       "stage2_tensor_ms": 198.9,
+       "out_relin_switch_ms": 1265.6,
+       "server_total_ms": 4065.8,
+       "decrypt_ms": 442.8,
+       "log2_measured": [
+        53.25,
+        53.19,
+        57.08,
+        80.74,
+        30.68
+       ],
+       "log2_worst_case_bound": [
+        60.99,
+        60.99,
+        65.16,
+        99.64,
+        36.91
+       ],
+       "log2_worst_case_bound_before_q_out_switch": 45.65,
+       "ksk_bytes": 398297312,
+       "ksk_s_z_bytes": 198180896,
+       "ksk_s_xz_bytes": 198180896,
+       "ksk_trace_bytes": 1935520,
+       "x_upload_bytes": 124895264,
+       "adapter_bytes": 129024064,
+       "download_bytes": 44826624,
+       "download_bytes_2comp_q0": 66060288,
+       "download_bytes_4comp_q": 264241152
+      },
+      {
+       "t": 2091437,
+       "keygen_ms": 744.8,
+       "encrypt_adapter_ms": 134.2,
+       "encrypt_x_ms": 108.3,
+       "stage1_tensor_ms": 1016.2,
+       "relin_extract_ms": 1141.3,
+       "trace_ms": 268.6,
+       "stage2_tensor_ms": 199.4,
+       "out_relin_switch_ms": 1197.3,
+       "server_total_ms": 3822.9,
+       "decrypt_ms": 405.7,
+       "log2_measured": [
+        53.37,
+        53.2,
+        57.01,
+        80.7,
+        30.71
+       ],
+       "log2_worst_case_bound": [
+        60.98,
+        60.98,
+        65.15,
+        99.63,
+        36.91
+       ],
+       "log2_worst_case_bound_before_q_out_switch": 45.64,
+       "ksk_bytes": 398297312,
+       "ksk_s_z_bytes": 198180896,
+       "ksk_s_xz_bytes": 198180896,
+       "ksk_trace_bytes": 1935520,
+       "x_upload_bytes": 124895264,
+       "adapter_bytes": 129024064,
+       "download_bytes": 44826624,
+       "download_bytes_2comp_q0": 66060288,
+       "download_bytes_4comp_q": 264241152
+      }
+     ]
+    }
+   ]
+  },
+  "1_3584_1024": {
+   "what": "encrypted rank-r LoRA X*A*B via C127^(7) ct x ct: rank-r tensor (b_v as Z-coefficients for c_0, c_1), rank-r relinearization + extraction, W-trace on r R-ciphertexts, tensor, fused relinearization + ModSwitch to q_0, then BGV switch to the 39-bit q_out (bit-packed download); exact via CRT over two plaintext primes",
+   "ring": {
+    "n": 512,
+    "ring_dim": 9216,
+    "deg_w": 18,
+    "data_primes": [
+     18014398506876929,
+     18014398492311553
+    ],
+    "special_prime": 18014398489710593,
+    "output_prime": 274876735489,
+    "t_primes": [
+     2096009,
+     2091437
+    ],
+    "log2_q": 108.0
+   },
+   "shape": {
+    "t_tok": 1,
+    "k": 3584,
+    "r": 32,
+    "n_out": 1024,
+    "k1": 200
+   },
+   "threads": 32,
+   "outputs": 1024,
+   "useful_macs": 147456,
+   "cleartext_base_projection_ms": 2.2,
+   "cleartext_lora_ms": 0.5,
+   "modes": [
+    {
+     "relin_mode": "HybridR2",
+     "exact_mismatches": 0,
+     "ksk_bytes": 398297312,
+     "per_plaintext_prime": [
+      {
+       "t": 2096009,
+       "keygen_ms": 687.3,
+       "encrypt_adapter_ms": 38.5,
+       "encrypt_x_ms": 28.5,
+       "stage1_tensor_ms": 309.4,
+       "relin_extract_ms": 1101.6,
+       "trace_ms": 256.0,
+       "stage2_tensor_ms": 206.5,
+       "out_relin_switch_ms": 1179.8,
+       "server_total_ms": 3053.3,
+       "decrypt_ms": 412.1,
+       "log2_measured": [
+        52.16,
+        52.1,
+        55.81,
+        79.68,
+        30.65
+       ],
+       "log2_worst_case_bound": [
+        58.71,
+        58.71,
+        62.88,
+        97.37,
+        36.9
+       ],
+       "log2_worst_case_bound_before_q_out_switch": 43.39,
+       "ksk_bytes": 398297312,
+       "ksk_s_z_bytes": 198180896,
+       "ksk_s_xz_bytes": 198180896,
+       "ksk_trace_bytes": 1935520,
+       "x_upload_bytes": 25804832,
+       "adapter_bytes": 29933632,
+       "download_bytes": 44826624,
+       "download_bytes_2comp_q0": 66060288,
+       "download_bytes_4comp_q": 264241152
+      },
+      {
+       "t": 2091437,
+       "keygen_ms": 633.7,
+       "encrypt_adapter_ms": 28.8,
+       "encrypt_x_ms": 22.2,
+       "stage1_tensor_ms": 292.4,
+       "relin_extract_ms": 1112.8,
+       "trace_ms": 255.8,
+       "stage2_tensor_ms": 207.3,
+       "out_relin_switch_ms": 1172.7,
+       "server_total_ms": 3040.9,
+       "decrypt_ms": 397.5,
+       "log2_measured": [
+        52.04,
+        52.02,
+        55.94,
+        79.53,
+        30.66
+       ],
+       "log2_worst_case_bound": [
+        58.71,
+        58.71,
+        62.88,
+        97.36,
+        36.9
+       ],
+       "log2_worst_case_bound_before_q_out_switch": 43.38,
+       "ksk_bytes": 398297312,
+       "ksk_s_z_bytes": 198180896,
+       "ksk_s_xz_bytes": 198180896,
+       "ksk_trace_bytes": 1935520,
+       "x_upload_bytes": 25804832,
+       "adapter_bytes": 29933632,
+       "download_bytes": 44826624,
+       "download_bytes_2comp_q0": 66060288,
+       "download_bytes_4comp_q": 264241152
+      }
+     ]
+    }
+   ]
+  },
+  "512_17408_5120": {
+   "what": "encrypted rank-r LoRA X*A*B via C127^(7) ct x ct: rank-r tensor (b_v as Z-coefficients for c_0, c_1), rank-r relinearization + extraction, W-trace on r R-ciphertexts, tensor, fused relinearization + ModSwitch to q_0, then BGV switch to the 39-bit q_out (bit-packed download); exact via CRT over two plaintext primes",
+   "ring": {
+    "n": 512,
+    "ring_dim": 9216,
+    "deg_w": 18,
+    "data_primes": [
+     18014398506876929,
+     18014398492311553
+    ],
+    "special_prime": 18014398489710593,
+    "output_prime": 274876735489,
+    "t_primes": [
+     2096009,
+     2091437
+    ],
+    "log2_q": 108.0
+   },
+   "shape": {
+    "t_tok": 512,
+    "k": 17408,
+    "r": 32,
+    "n_out": 5120,
+    "k1": 968
+   },
+   "threads": 32,
+   "outputs": 2621440,
+   "useful_macs": 369098752,
+   "cleartext_base_projection_ms": 607.8,
+   "cleartext_lora_ms": 32.06,
+   "modes": [
+    {
+     "relin_mode": "HybridR2",
+     "exact_mismatches": 0,
+     "ksk_bytes": 398297312,
+     "per_plaintext_prime": [
+      {
+       "t": 2096009,
+       "keygen_ms": 662.4,
+       "encrypt_adapter_ms": 122.5,
+       "encrypt_x_ms": 114.7,
+       "stage1_tensor_ms": 1051.0,
+       "relin_extract_ms": 1190.0,
+       "trace_ms": 247.4,
+       "stage2_tensor_ms": 210.1,
+       "out_relin_switch_ms": 1178.0,
+       "server_total_ms": 3876.6,
+       "decrypt_ms": 469.0,
+       "log2_measured": [
+        53.39,
+        53.27,
+        57.19,
+        80.82,
+        30.69
+       ],
+       "log2_worst_case_bound": [
+        60.99,
+        60.99,
+        65.16,
+        99.64,
+        36.91
+       ],
+       "log2_worst_case_bound_before_q_out_switch": 45.65,
+       "ksk_bytes": 398297312,
+       "ksk_s_z_bytes": 198180896,
+       "ksk_s_xz_bytes": 198180896,
+       "ksk_trace_bytes": 1935520,
+       "x_upload_bytes": 124895264,
+       "adapter_bytes": 129024064,
+       "download_bytes": 44826624,
+       "download_bytes_2comp_q0": 66060288,
+       "download_bytes_4comp_q": 264241152
+      },
+      {
+       "t": 2091437,
+       "keygen_ms": 639.3,
+       "encrypt_adapter_ms": 105.7,
+       "encrypt_x_ms": 108.4,
+       "stage1_tensor_ms": 1005.9,
+       "relin_extract_ms": 1182.0,
+       "trace_ms": 223.0,
+       "stage2_tensor_ms": 204.5,
+       "out_relin_switch_ms": 1151.2,
+       "server_total_ms": 3766.6,
+       "decrypt_ms": 442.2,
+       "log2_measured": [
+        53.44,
+        53.42,
+        57.38,
+        80.81,
+        30.68
+       ],
+       "log2_worst_case_bound": [
+        60.98,
+        60.98,
+        65.15,
+        99.63,
+        36.91
+       ],
+       "log2_worst_case_bound_before_q_out_switch": 45.64,
+       "ksk_bytes": 398297312,
+       "ksk_s_z_bytes": 198180896,
+       "ksk_s_xz_bytes": 198180896,
+       "ksk_trace_bytes": 1935520,
+       "x_upload_bytes": 124895264,
+       "adapter_bytes": 129024064,
+       "download_bytes": 44826624,
+       "download_bytes_2comp_q0": 66060288,
+       "download_bytes_4comp_q": 264241152
+      }
+     ]
+    }
+   ]
+  },
+  "512_3584_1024": {
+   "what": "encrypted rank-r LoRA X*A*B via C127^(7) ct x ct: rank-r tensor (b_v as Z-coefficients for c_0, c_1), rank-r relinearization + extraction, W-trace on r R-ciphertexts, tensor, fused relinearization + ModSwitch to q_0, then BGV switch to the 39-bit q_out (bit-packed download); exact via CRT over two plaintext primes",
+   "ring": {
+    "n": 512,
+    "ring_dim": 9216,
+    "deg_w": 18,
+    "data_primes": [
+     18014398506876929,
+     18014398492311553
+    ],
+    "special_prime": 18014398489710593,
+    "output_prime": 274876735489,
+    "t_primes": [
+     2096009,
+     2091437
+    ],
+    "log2_q": 108.0
+   },
+   "shape": {
+    "t_tok": 512,
+    "k": 3584,
+    "r": 32,
+    "n_out": 1024,
+    "k1": 200
+   },
+   "threads": 32,
+   "outputs": 524288,
+   "useful_macs": 75497472,
+   "cleartext_base_projection_ms": 51.5,
+   "cleartext_lora_ms": 11.34,
+   "modes": [
+    {
+     "relin_mode": "HybridR2",
+     "exact_mismatches": 0,
+     "ksk_bytes": 398297312,
+     "per_plaintext_prime": [
+      {
+       "t": 2096009,
+       "keygen_ms": 708.7,
+       "encrypt_adapter_ms": 36.1,
+       "encrypt_x_ms": 31.2,
+       "stage1_tensor_ms": 307.7,
+       "relin_extract_ms": 1235.2,
+       "trace_ms": 242.2,
+       "stage2_tensor_ms": 231.3,
+       "out_relin_switch_ms": 1434.7,
+       "server_total_ms": 3451.0,
+       "decrypt_ms": 635.0,
+       "log2_measured": [
+        52.3,
+        52.15,
+        56.01,
+        79.64,
+        30.74
+       ],
+       "log2_worst_case_bound": [
+        58.71,
+        58.71,
+        62.88,
+        97.37,
+        36.9
+       ],
+       "log2_worst_case_bound_before_q_out_switch": 43.39,
+       "ksk_bytes": 398297312,
+       "ksk_s_z_bytes": 198180896,
+       "ksk_s_xz_bytes": 198180896,
+       "ksk_trace_bytes": 1935520,
+       "x_upload_bytes": 25804832,
+       "adapter_bytes": 29933632,
+       "download_bytes": 44826624,
+       "download_bytes_2comp_q0": 66060288,
+       "download_bytes_4comp_q": 264241152
+      },
+      {
+       "t": 2091437,
+       "keygen_ms": 945.7,
+       "encrypt_adapter_ms": 56.3,
+       "encrypt_x_ms": 33.1,
+       "stage1_tensor_ms": 319.8,
+       "relin_extract_ms": 1325.8,
+       "trace_ms": 292.0,
+       "stage2_tensor_ms": 216.8,
+       "out_relin_switch_ms": 1452.4,
+       "server_total_ms": 3606.8,
+       "decrypt_ms": 624.5,
+       "log2_measured": [
+        52.22,
+        52.22,
+        56.14,
+        79.71,
+        30.62
+       ],
+       "log2_worst_case_bound": [
+        58.71,
+        58.71,
+        62.88,
+        97.36,
+        36.9
+       ],
+       "log2_worst_case_bound_before_q_out_switch": 43.38,
+       "ksk_bytes": 398297312,
+       "ksk_s_z_bytes": 198180896,
+       "ksk_s_xz_bytes": 198180896,
+       "ksk_trace_bytes": 1935520,
+       "x_upload_bytes": 25804832,
+       "adapter_bytes": 29933632,
+       "download_bytes": 44826624,
+       "download_bytes_2comp_q0": 66060288,
+       "download_bytes_4comp_q": 264241152
+      }
+     ]
+    }
+   ]
+  },
+  "512_5120_5120": {
+   "what": "encrypted rank-r LoRA X*A*B via C127^(7) ct x ct: rank-r tensor (b_v as Z-coefficients for c_0, c_1), rank-r relinearization + extraction, W-trace on r R-ciphertexts, tensor, fused relinearization + ModSwitch to q_0, then BGV switch to the 39-bit q_out (bit-packed download); exact via CRT over two plaintext primes",
+   "ring": {
+    "n": 512,
+    "ring_dim": 9216,
+    "deg_w": 18,
+    "data_primes": [
+     18014398506876929,
+     18014398492311553
+    ],
+    "special_prime": 18014398489710593,
+    "output_prime": 274876735489,
+    "t_primes": [
+     2096009,
+     2091437
+    ],
+    "log2_q": 108.0
+   },
+   "shape": {
+    "t_tok": 512,
+    "k": 5120,
+    "r": 32,
+    "n_out": 5120,
+    "k1": 285
+   },
+   "threads": 32,
+   "outputs": 2621440,
+   "useful_macs": 167772160,
+   "cleartext_base_projection_ms": 183.3,
+   "cleartext_lora_ms": 20.89,
+   "modes": [
+    {
+     "relin_mode": "HybridR2",
+     "exact_mismatches": 0,
+     "ksk_bytes": 398297312,
+     "per_plaintext_prime": [
+      {
+       "t": 2096009,
+       "keygen_ms": 607.1,
+       "encrypt_adapter_ms": 38.3,
+       "encrypt_x_ms": 33.1,
+       "stage1_tensor_ms": 369.7,
+       "relin_extract_ms": 1084.8,
+       "trace_ms": 212.2,
+       "stage2_tensor_ms": 205.3,
+       "out_relin_switch_ms": 1173.0,
+       "server_total_ms": 3045.0,
+       "decrypt_ms": 440.6,
+       "log2_measured": [
+        52.57,
+        52.33,
+        56.29,
+        79.96,
+        30.79
+       ],
+       "log2_worst_case_bound": [
+        59.22,
+        59.22,
+        63.39,
+        97.88,
+        36.9
+       ],
+       "log2_worst_case_bound_before_q_out_switch": 43.89,
+       "ksk_bytes": 398297312,
+       "ksk_s_z_bytes": 198180896,
+       "ksk_s_xz_bytes": 198180896,
+       "ksk_trace_bytes": 1935520,
+       "x_upload_bytes": 36771872,
+       "adapter_bytes": 40900672,
+       "download_bytes": 44826624,
+       "download_bytes_2comp_q0": 66060288,
+       "download_bytes_4comp_q": 264241152
+      },
+      {
+       "t": 2091437,
+       "keygen_ms": 618.6,
+       "encrypt_adapter_ms": 37.6,
+       "encrypt_x_ms": 33.2,
+       "stage1_tensor_ms": 376.8,
+       "relin_extract_ms": 1081.6,
+       "trace_ms": 214.8,
+       "stage2_tensor_ms": 220.2,
+       "out_relin_switch_ms": 1189.0,
+       "server_total_ms": 3082.3,
+       "decrypt_ms": 445.6,
+       "log2_measured": [
+        52.51,
+        52.39,
+        56.36,
+        79.98,
+        30.66
+       ],
+       "log2_worst_case_bound": [
+        59.22,
+        59.22,
+        63.39,
+        97.87,
+        36.9
+       ],
+       "log2_worst_case_bound_before_q_out_switch": 43.88,
+       "ksk_bytes": 398297312,
+       "ksk_s_z_bytes": 198180896,
+       "ksk_s_xz_bytes": 198180896,
+       "ksk_trace_bytes": 1935520,
+       "x_upload_bytes": 36771872,
+       "adapter_bytes": 40900672,
+       "download_bytes": 44826624,
+       "download_bytes_2comp_q0": 66060288,
+       "download_bytes_4comp_q": 264241152
+      }
+     ]
+    }
+   ]
+  }
+ }
+}

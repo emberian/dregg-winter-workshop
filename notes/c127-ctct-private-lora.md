@@ -65,7 +65,10 @@ Setup:
 - Shape `T = 512`, `K = 5120`, `r = 32`, `N_out = 5120`; random INT8 `X`, `A`, `B`.
 - AMD EPYC-Milan, 32 dedicated vCPU, `rustc 1.99.1`. One run per build, OS-entropy seeds.
 - "Before" is commit `b24e791`. "After" is `f45b94a`: 38-bit output prime, in-place slot transform, rank-`r` stage-1 tensor, fused `R2`-key inner product. Both ran on the same machine in the same session.
-- Not yet re-timed on this machine: `6b8d594` (slot transform as a CRT convolution) and `b33b8cb` (persistent thread pool).
+- Later, at `79c528c` on the same machine, with the CRT slot convolution (`6b8d594`) and the persistent thread pool (`b33b8cb`), the same shape ran in **3,045 / 3,082 ms** server time (`HybridR2`), exact (`validation/results/c127_shape_sweep_epyc.json`):
+  - trace `481 / 443 -> 212 / 215 ms` (thread spawns gone);
+  - relinearize + extract `1,202 -> 1,085 ms`; output step `1,255 -> 1,173 / 1,189 ms`;
+  - stage 1 `422 / 387 -> 370 / 377 ms`.
 - Result: **all 2,621,440 outputs exact** in both modes, before and after. `validation/results/c127_ctct_lora.json` holds the `f45b94a` run, with the `b24e791` run as its baseline.
 
 | per plaintext prime, ms (`t_0` / `t_1`) | `HybridR2` before | `HybridR2` after | `GaloisBsgs` before | `GaloisBsgs` after |
