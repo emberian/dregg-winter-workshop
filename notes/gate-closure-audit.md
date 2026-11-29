@@ -1,0 +1,94 @@
+# Gate closure audit: odd-conductor ring, share lift, noise budget, Bench 3, precision fixes
+
+Status of the gates raised by the external review of the `TM-HSS` / `Dark-GDN` custody path, checked against the
+code at the commits cited. A gate is **CLOSED** when the claim is implemented, has a proof or test of its exact
+statement, and has a tooth: a concrete mutated input that the real code rejects (or gets wrong) and that a
+weakened version would accept. Everything else is **OPEN**.
+
+| Gate | Status | Evidence |
+| :--- | :---: | :--- |
+| G1: odd-conductor `W`-ring, no public subring splitting | CLOSED | below |
+| G3: 3-party `Z_p61 → Z_q` share lift without plaintext reconstruction | CLOSED (correctness); privacy argued, not mechanized | below |
+| G4: `(Δ, q, C)` noise and scale reconciliation | CLOSED for `validation/`; the earlier compact `C = 2` claim was wrong and is corrected | below |
+| G5: apples-to-apples Bench 3, local kernel separated from the 3-process path | OPEN: archived run requested | below |
+| `OZAKI_M17` table | CLOSED | below |
+| `H_max = 511` | CLOSED | below |
+| Lazy-MAC guard in `rtl/p61_systolic_pe.v` | CLOSED; the 7-bit counter is redundant | below |
+
+## G1: odd-conductor ring
+
+`63205b1` moved `validation/`, `benches/`, `spikes/traced_matrix_hss_projected_epoch.py` and
+`notes/crosspollinated-dark-matrix-hss-vfhe.md` from a power-of-two `W^κ + 1` to the index-7 Gaussian-period subring
+`C_127^(7)` (`deg_W = 18`, conductor `127`, `n_Y = max(d, 256)`, `gcd(2 n_Y, 127) = 1`, `N_sec = 18 n_Y ≥ 4,608`).
+In `validation/src/custody.rs` the ring enters only through the two slot tables `C127_OMEGA_D27` and
+`C127_OMEGA_P61` (the period basis evaluated at the 18 split primes over `Z_{2^27}` and `F_p61`; both split
+completely because `2` has order `7` mod `127` and `127 | p61 - 1`).
+
+- Test `custody::gate_tests::c127_slot_tables_are_one_integral_ring_in_both_coordinates` (`9665752`): for every
+  pair of basis elements the slot products have the same small integer structure constants (`|n| ≤ 14`) in both
+  coordinates, and the periods sum to `-1`. Tooth: changing one entry of either table fails the check.
+- Spike Falsifier T3 (`spikes/traced_matrix_hss_projected_epoch.py`, section 6) exhibits the public projection
+  `W ↦ Y^{(n/κ)(2r+1)}` that splits `Z_q[W, Y]/(W^4 + 1, Y^8 + 1)`.
+
+The test establishes that the tables are one rank-18 integral ring in both CRT coordinates. That the ring is the
+conductor-127 period ring rests on how the tables were generated, not on a check in this repository.
+
+## G3: share lift
+
+Protocol: `lift_round1_vec`, `lift_round2_vec`, `lift_finish_vec` in `validation/src/custody.rs` (`63205b1`),
+with lift pads from the dealerless Ring-LPN PCG since `21e9933`. Custodians open only `X mod 2^16` masked by a
+uniform 16-bit pad and `κ + r_k mod 2^27` masked by a uniform `r_k`; no custodian or controller sees `u`.
+
+- `lean/Hfhss/ValidationLiftAndRounding.lean` (`a4cf4ba`): `lift_carry_exact`, `lift_exact`. For every share split
+  and every pad the lift is exact iff `-29 · 2^54 - 3 ≤ u + 2^51 ≤ 32 · 2^54 - 3`. Teeth `tooth_lift_high_edge`,
+  `tooth_lift_low_edge`: one step outside either end, a concrete split and pad give the wrong `Z_{2^27}`
+  coordinate, so the window is sharp.
+- Rust `lift_is_exact_across_its_whole_window` and `lift_breaks_one_past_each_edge_of_its_window` (`9665752`) run
+  the real functions on the window edges, every reachable wrap count, extreme splits and extreme pads.
+- The `Dark-GDN` residuals the code lifts are tiny (`|u| ≤ 2` in the benchmark).
+
+**Open:** the privacy of the two openings (a uniform pad on each) is argued above but not mechanized.
+
+## G4: noise and scale
+
+The readout rounding (`masked` / `extract`) adds `Δ/4` and is exact only for noise in `[-Δ/4, Δ/4)`.
+
+- `readout_exact`, `readout_worstcase`, `readout_d128` (`|S| < 2^18`), `readout_d256` (`|S| < 2^17`) at
+  `Δ = 2^27`; tooth `tooth_readout_d256` (`a4cf4ba`).
+- Rust `w0_functional_reads_minus_eta0` and `connector_readout_noise_is_bounded_by_the_row_l1_norm` (`9665752`):
+  through the real `connector` and `contract`, the readout noise of a row is `Σ_j S_ij ε_j` with `|ε_j| ≤ 1`
+  (checked at `d = 256`, entries `2^17 - 1`), so the budget is `‖S_i‖_1 < 2^25`.
+- `readout_budget_ok` guards every `S_{t-1}` and `S_t` row in the `gdn` benchmark controller; tooth
+  `readout_budget_rejects_the_first_row_past_quarter`.
+- **Correction (`3c4fb18`):** Falsifier P7 had checked the compact regime against `Δ/2` and concluded that
+  `SubChunk-2` fits `q = 2^28 p61`. Against `Δ/4` it does not (`77,205,504 ≈ 2^26.20 > 2^26`). `C = 1` fits
+  `Δ = 2^27`, and `C = 2` needs `Δ = 2^29`. The spike asserts this; the dark-matrix note and `paper/` are updated.
+
+**Open:** the connector-noise identity is tested, not mechanized. Sub-chunked recurrences (`C > 1`) are modeled in
+the spike only; `validation/` runs `C = 1` with `α_t = 1`.
+
+## G5: Bench 3
+
+`notes/benchmarks-and-rtl-synthesis.md` §3 separates the single-custodian local contraction, the in-process
+3-custodian step and (by reference) the 3-OS-process `validation/` cluster. Two problems remain:
+
+1. None of the "measured" `i9-12900` figures in that note or in `notes/scaling-and-custody-validation.md` has an
+   archived result file. `validation/measure.py` gained `HFHSS_CASES=headline` (`41f9907`) and a run on the
+   `i9-12900` has been requested; until it lands those figures are `[Reported]`.
+2. The `66.5 s/step` reference is an earlier single-server prototype (`dark_gdn_continual.rs`, Apple M2 Max). It is
+   not in this repository and was never re-measured, so every "speedup vs `66.5 s`" divides an `i9-12900` number by
+   an external number from another machine.
+
+## Precision fixes
+
+- `OZAKI_M17` (`63205b1`): `benches/src/lib.rs:347` is
+  `[256, 255, 253, 251, 247, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181]`; pairwise coprimality is
+  asserted when the tables are built (`benches/src/lib.rs:365`).
+- `H_max = 511` (`63205b1`): `spikes/ozaki_subring_matrix_boot_spike.py` asserts `h_i32_m256 == 511` and that
+  `H = 512` overflows `int32`; `notes/crosspollinated-ozaki-subring-matrix-fhe.md` states `H_max = 511`.
+- Lazy-MAC guard (`63205b1`): `rtl/p61_systolic_pe.v` has the `ovf == 127` pre-fold (`guard_sat`) and a 7-bit MAC
+  counter (`cnt_fold`). `rtl/check_guard_tooth.sh` (`4d1f9b0`, log `validation/results/rtl_guard_tooth.log`):
+  the committed PE passes the Verilator cosimulation, and with the pre-fold tied off it fails. With only the counter
+  tied off it still passes. The pre-fold alone keeps the 68-bit accumulator wrap-free for any `K` (if `ovf ≤ 126`,
+  base plus product `< 2^68`), so the counter costs area and changes no output. Removing it would change the
+  synthesized figures in `paper2/`, so it stays until the RTL is re-synthesized.
