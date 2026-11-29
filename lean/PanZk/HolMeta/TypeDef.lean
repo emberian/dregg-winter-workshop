@@ -767,4 +767,166 @@ theorem typeDef_repAbs (hloc : I.Local)
 
 end TypeDefThms
 
+/-!
+## The hypotheses, from the syntax
+
+A type's provenance contains the defining predicate, so the predicate is
+strictly smaller than any type built from the new operator and cannot mention
+it. What remains is what `defineTypeOp` checks: the predicate has no free
+variables, and its type variables are the listed ones.
+-/
+
+theorem leafAll_and {pc pc' : OTName → CProv → HolType → Prop}
+    {pf pf' : OTName → HolType → Prop} {pt pt' : HolType → Prop} :
+    (t : Term) → leafAll pc pf pt t → leafAll pc' pf' pt' t →
+      leafAll (fun n p ty => pc n p ty ∧ pc' n p ty) (fun n ty => pf n ty ∧ pf' n ty)
+        (fun ty => pt ty ∧ pt' ty) t
+  | .mk _ (.const _ _ _), h, h' => ⟨h, h'⟩
+  | .mk _ (.fvar _ _), h, h' => ⟨h, h'⟩
+  | .mk _ (.bvar _ _), _, _ => trivial
+  | .mk _ (.app f a _), h, h' => ⟨leafAll_and f h.1 h'.1, leafAll_and a h.2 h'.2⟩
+  | .mk _ (.abs _ body _), h, h' => ⟨⟨h.1, h'.1⟩, leafAll_and body h.2 h'.2⟩
+
+mutual
+theorem tyAvoid_of_size (name : OTName) (prov : TyProv) :
+    (t : HolType) → sizeOf t ≤ sizeOf prov → tyAvoid name prov t
+  | .mk _ (.var _), _ => trivial
+  | .mk i (.op n pr args), h => by
+    simp only [tyAvoid]
+    have hsz : sizeOf (HolType.mk i (.op n pr args)) =
+        1 + sizeOf i + (1 + sizeOf n + sizeOf pr + sizeOf args) := by simp
+    refine ⟨?_, tyAvoidList_of_size name prov args (by omega)⟩
+    intro hc
+    have hpr := hc.2
+    subst hpr
+    omega
+
+theorem tyAvoidList_of_size (name : OTName) (prov : TyProv) :
+    (ts : List HolType) → sizeOf ts ≤ sizeOf prov → tyAvoidList name prov ts
+  | [], _ => trivial
+  | t :: ts, h => by
+    have hsz : sizeOf (t :: ts) = 1 + sizeOf t + sizeOf ts := by simp
+    exact ⟨tyAvoid_of_size name prov t (by omega), tyAvoidList_of_size name prov ts (by omega)⟩
+end
+
+/-- Every type at a leaf or binder of a term is smaller than the term. -/
+theorem leafAll_size (N : Nat) : (t : Term) → sizeOf t ≤ N →
+    leafAll (fun _ _ ty => sizeOf ty < N) (fun _ ty => sizeOf ty < N)
+      (fun ty => sizeOf ty < N) t
+  | .mk i (.const n p ty), h => by
+    have : sizeOf (Term.mk i (.const n p ty)) =
+        1 + sizeOf i + (1 + sizeOf n + sizeOf p + sizeOf ty) := by simp
+    simp only [leafAll]
+    omega
+  | .mk i (.fvar n ty), h => by
+    have : sizeOf (Term.mk i (.fvar n ty)) = 1 + sizeOf i + (1 + sizeOf n + sizeOf ty) := by
+      simp
+    simp only [leafAll]
+    omega
+  | .mk _ (.bvar _ _), _ => trivial
+  | .mk i (.app f a ty), h => by
+    have : sizeOf (Term.mk i (.app f a ty)) =
+        1 + sizeOf i + (1 + sizeOf f + sizeOf a + sizeOf ty) := by simp
+    exact ⟨leafAll_size N f (by omega), leafAll_size N a (by omega)⟩
+  | .mk i (.abs bty body ty), h => by
+    have : sizeOf (Term.mk i (.abs bty body ty)) =
+        1 + sizeOf i + (1 + sizeOf bty + sizeOf body + sizeOf ty) := by simp
+    exact ⟨by omega, leafAll_size N body (by omega)⟩
+
+/-- A well-typed term's type is recorded in the term, so it is smaller. -/
+theorem wt_size : {Γ : List HolType} → {t : Term} → {ty : HolType} → Wt Γ t ty →
+    sizeOf ty < sizeOf t
+  | _, _, _, .bvar _ _ _ _ _ => by simp; omega
+  | _, _, _, .fvar _ _ _ _ => by simp; omega
+  | _, _, _, .const _ _ _ _ _ => by simp; omega
+  | _, _, _, .app _ _ _ _ _ _ _ _ _ => by simp; omega
+  | _, _, _, .abs _ _ _ _ _ _ _ => by simp; omega
+
+/-- The type variables of a well-typed term's type are among those of its
+leaves, binders and context. -/
+theorem wt_tyVars (P : String → Prop) :
+    {Γ : List HolType} → {t : Term} → {ty : HolType} → Wt Γ t ty →
+    leafAll (fun _ _ ty => tyVarsAll P ty) (fun _ ty => tyVarsAll P ty) (tyVarsAll P) t →
+    (∀ x, x ∈ Γ → tyVarsAll P x) → tyVarsAll P ty
+  | _, _, _, .bvar _ _ ty _ h, _, hΓ => hΓ ty (List.mem_of_getElem? h)
+  | _, _, _, .fvar _ _ _ _, hl, _ => hl
+  | _, _, _, .const _ _ _ _ _, hl, _ => hl
+  | _, _, _, .app _ _ _ _ _ _ _ wf _, hl, hΓ => by
+    have hf := wt_tyVars P wf hl.1 hΓ
+    simp only [arrowAt, tyVarsAll, tyVarsAllList] at hf
+    exact hf.2.1
+  | _, _, _, .abs _ _ _ _ _ _ wb, hl, hΓ => by
+    have hb := wt_tyVars P wb hl.2 (by
+      intro x hx
+      cases hx with
+      | head => exact hl.1
+      | tail _ hx => exact hΓ x hx)
+    simp only [arrowAt, tyVarsAll, tyVarsAllList]
+    exact ⟨hl.1, hb, trivial⟩
+
+section TypeDefSyntax
+
+variable (I : Interp) (name absN repN : OTName) (p : Term) (vs : List String) (rTy : HolType)
+  (wp : Wt [] p (arrowAt 0 rTy (boolAt 0)))
+
+/-- No free variable occurs in the term. -/
+def closedTm (t : Term) : Prop :=
+  leafAll (fun _ _ _ => True) (fun _ _ => False) (fun _ => True) t
+
+/-- Every type variable at a leaf or binder of the term is in `vs`. -/
+def tyVarsIn (vs : List String) (t : Term) : Prop :=
+  leafAll (fun _ _ ty => tyVarsAll (fun n => n ∈ vs) ty)
+    (fun _ ty => tyVarsAll (fun n => n ∈ vs) ty) (tyVarsAll (fun n => n ∈ vs)) t
+
+include wp in
+theorem tdOld_rTy (hv : tyVarsIn vs p) : tdOld name p vs rTy := by
+  have hsz := wt_size wp
+  have hav : tyAvoid name (TyProv.def p vs) (arrowAt 0 rTy (boolAt 0)) :=
+    tyAvoid_of_size name _ _ (by
+      have : sizeOf (TyProv.def p vs) = 1 + sizeOf p + sizeOf vs := by simp
+      omega)
+  have hvar := wt_tyVars (fun n => n ∈ vs) wp hv (by intro x hx; cases hx)
+  simp only [arrowAt, tyAvoid, tyAvoidList] at hav
+  simp only [arrowAt, tyVarsAll, tyVarsAllList] at hvar
+  exact ⟨hav.2.1, hvar.1⟩
+
+theorem tdOld_leaves (hc : closedTm p) (hv : tyVarsIn vs p) :
+    leafAll (fun _ _ ty => tdOld name p vs ty) (fun _ _ => False) (tdOld name p vs) p := by
+  have hsize := leafAll_size (sizeOf p) p (Nat.le_refl _)
+  have hav : ∀ ty, sizeOf ty < sizeOf p → tyAvoid name (TyProv.def p vs) ty := by
+    intro ty hty
+    exact tyAvoid_of_size name _ ty (by
+      have : sizeOf (TyProv.def p vs) = 1 + sizeOf p + sizeOf vs := by simp
+      omega)
+  exact leafAll_mono
+    (fun _ _ ty h => ⟨hav ty h.1.2, h.2⟩)
+    (fun _ _ h => h.1.1.elim)
+    (fun ty h => ⟨hav ty h.1.2, h.2⟩) p
+    (leafAll_and p (leafAll_and p hc hsize) hv)
+
+variable (hw : ∀ W : NeVar, ∃ x, tdPred I p rTy wp W x)
+
+/-- The extension by a type defined from a closed predicate whose type
+variables are `vs`. -/
+noncomputable def typeDefInterp (hv : tyVarsIn vs p) : Interp :=
+  tdInterp I name p vs rTy wp hw (tdOld_rTy name p vs rTy wp hv)
+
+theorem typeDefInterp_absRep (hv : tyVarsIn vs p) (V : NeVar)
+    (φ : (n : OTName) → (ty : HolType) →
+      semTy V.1 (typeDefInterp I name p vs rTy wp hw hv).op ty) :
+    holds ((typeDefInterp I name p vs rTy wp hw hv).at V φ)
+      (wtSemEq (wtAbsRepL name absN repN p vs rTy) (wtAbsRepR name p vs)) () :=
+  typeDef_absRep I name absN repN p vs rTy wp hw _ V φ
+
+theorem typeDefInterp_repAbs (hloc : I.Local) (hc : closedTm p) (hv : tyVarsIn vs p)
+    (V : NeVar)
+    (φ : (n : OTName) → (ty : HolType) →
+      semTy V.1 (typeDefInterp I name p vs rTy wp hw hv).op ty) :
+    holds ((typeDefInterp I name p vs rTy wp hw hv).at V φ)
+      (wtSemEq (wtRepAbsL name absN repN p vs rTy) (wtRepAbsR p rTy wp)) () :=
+  typeDef_repAbs I name absN repN p vs rTy wp hw _ hloc
+    (tdOld_leaves name p vs hc hv) V φ
+
+end TypeDefSyntax
+
 end PanZk.HolMeta
