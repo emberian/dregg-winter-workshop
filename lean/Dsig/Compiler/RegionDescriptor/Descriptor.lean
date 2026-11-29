@@ -103,7 +103,7 @@ def yiOf (r : Nat) : Option Gate → Nat
 def ipOf (len nOut : Nat) (r : Nat) (g : Option Gate) : Nat :=
   (g.isSome && (g == some Gate.inp || decide (len - nOut ≤ r))).toNat
 
-def nRows (c : Circuit) : Nat := 1 <<< rowsLog c.gates.length
+def nRowsBit (c : Circuit) : Nat := 1 <<< rowsLog c.gates.length
 
 def xiAt (c : Circuit) (r : Nat) : Nat := xiOf r c.gates[r]?
 def yiAt (c : Circuit) (r : Nat) : Nat := yiOf r c.gates[r]?
@@ -111,7 +111,7 @@ def ipAt (c : Circuit) (r : Nat) : Nat := (c.isPub r).toNat
 
 /-- The gate of every row of the table: the circuit's gates, then no gate on the padding. -/
 def rowGates (c : Circuit) : List (Option Gate) :=
-  c.gates.map some ++ List.replicate (nRows c - c.gates.length) none
+  c.gates.map some ++ List.replicate (nRowsBit c - c.gates.length) none
 
 /-- A preprocessed column: `f r g` on every row `r` holding gate `g`. -/
 def colVals (c : Circuit) (f : Nat → Option Gate → Nat) : List Nat :=
@@ -168,13 +168,13 @@ def PubMatches (c : Circuit) (pub : TableAssignment) (vals : List Bool) : Prop :
 
 /-! ## Reading the table -/
 
-theorem length_le_nRows (c : Circuit) : c.gates.length ≤ nRows c := le_rowsLog _
+theorem length_le_nRowsBit (c : Circuit) : c.gates.length ≤ nRowsBit c := le_rowsLog _
 
-theorem rowGates_length (c : Circuit) : (rowGates c).length = nRows c := by
-  have := length_le_nRows c
+theorem rowGates_length (c : Circuit) : (rowGates c).length = nRowsBit c := by
+  have := length_le_nRowsBit c
   simp [rowGates]; omega
 
-theorem rowGates_get (c : Circuit) (r : Nat) (hr : r < nRows c) : (rowGates c)[r]? = some c.gates[r]? := by
+theorem rowGates_get (c : Circuit) (r : Nat) (hr : r < nRowsBit c) : (rowGates c)[r]? = some c.gates[r]? := by
   unfold rowGates
   by_cases h : r < c.gates.length
   · rw [List.getElem?_append_left (by simpa using h)]
@@ -183,18 +183,18 @@ theorem rowGates_get (c : Circuit) (r : Nat) (hr : r < nRows c) : (rowGates c)[r
     simp only [List.length_map, List.getElem?_replicate]
     rw [ite_eq_left (by omega), List.getElem?_eq_none (by omega)]
 
-theorem colVals_length (c : Circuit) (f : Nat → Option Gate → Nat) : (colVals c f).length = nRows c := by
+theorem colVals_length (c : Circuit) (f : Nat → Option Gate → Nat) : (colVals c f).length = nRowsBit c := by
   simp [colVals, rowGates_length]
 
-theorem colVals_get (c : Circuit) (r : Nat) (f : Nat → Option Gate → Nat) (hr : r < nRows c) :
+theorem colVals_get (c : Circuit) (r : Nat) (f : Nat → Option Gate → Nat) (hr : r < nRowsBit c) :
     (colVals c f)[r]?.getD 0 = f r c.gates[r]? := by
   simp [colVals, List.getElem?_zipIdx, rowGates_get c r hr]
 
 theorem colVals_eq_map (c : Circuit) (f : Nat → Option Gate → Nat) :
-    colVals c f = (List.range (nRows c)).map fun r => f r c.gates[r]? := by
+    colVals c f = (List.range (nRowsBit c)).map fun r => f r c.gates[r]? := by
   apply List.ext_getElem?
   intro r
-  by_cases hr : r < nRows c
+  by_cases hr : r < nRowsBit c
   · have h := colVals_get c r f hr
     have hl : r < (colVals c f).length := by rw [colVals_length]; exact hr
     rw [List.getElem?_eq_getElem hl] at h ⊢
@@ -221,35 +221,35 @@ theorem col_my : evalEmitColAt (d := d) pub wit (gTable c) r "my" = wit "g" "my"
 theorem col_pub : evalEmitColAt (d := d) pub wit (gTable c) r "pub" = pub "g" "pub" r := rfl
 theorem col_idx : evalEmitColAt (d := d) pub wit (gTable c) r "idx" = Fp61.ofNat r := rfl
 
-theorem col_qg (hr : r < nRows c) :
+theorem col_qg (hr : r < nRowsBit c) :
     evalEmitColAt (d := d) pub wit (gTable c) r "qg" = Fp61.ofNat (qgOf c.gates[r]?) := by
   show Fp61.ofNat ((colVals c fun _ g => qgOf g)[r]?.getD 0) = _
   rw [colVals_get c r _ hr]
-theorem col_qc (hr : r < nRows c) :
+theorem col_qc (hr : r < nRowsBit c) :
     evalEmitColAt (d := d) pub wit (gTable c) r "qc" = Fp61.ofNat (qcOf c.gates[r]?) := by
   show Fp61.ofNat ((colVals c fun _ g => qcOf g)[r]?.getD 0) = _
   rw [colVals_get c r _ hr]
-theorem col_ql (hr : r < nRows c) :
+theorem col_ql (hr : r < nRowsBit c) :
     evalEmitColAt (d := d) pub wit (gTable c) r "ql" = Fp61.ofNat (qlOf c.gates[r]?) := by
   show Fp61.ofNat ((colVals c fun _ g => qlOf g)[r]?.getD 0) = _
   rw [colVals_get c r _ hr]
-theorem col_qa (hr : r < nRows c) :
+theorem col_qa (hr : r < nRowsBit c) :
     evalEmitColAt (d := d) pub wit (gTable c) r "qa" = Fp61.ofNat (qaOf c.gates[r]?) := by
   show Fp61.ofNat ((colVals c fun _ g => qaOf g)[r]?.getD 0) = _
   rw [colVals_get c r _ hr]
-theorem col_qm (hr : r < nRows c) :
+theorem col_qm (hr : r < nRowsBit c) :
     evalEmitColAt (d := d) pub wit (gTable c) r "qm" = Fp61.ofNat (qmOf c.gates[r]?) := by
   show Fp61.ofNat ((colVals c fun _ g => qmOf g)[r]?.getD 0) = _
   rw [colVals_get c r _ hr]
-theorem col_xi (hr : r < nRows c) :
+theorem col_xi (hr : r < nRowsBit c) :
     evalEmitColAt (d := d) pub wit (gTable c) r "xi" = Fp61.ofNat (xiAt c r) := by
   show Fp61.ofNat ((colVals c xiOf)[r]?.getD 0) = _
   rw [colVals_get c r _ hr]; rfl
-theorem col_yi (hr : r < nRows c) :
+theorem col_yi (hr : r < nRowsBit c) :
     evalEmitColAt (d := d) pub wit (gTable c) r "yi" = Fp61.ofNat (yiAt c r) := by
   show Fp61.ofNat ((colVals c yiOf)[r]?.getD 0) = _
   rw [colVals_get c r _ hr]; rfl
-theorem col_ip (hr : r < nRows c) :
+theorem col_ip (hr : r < nRowsBit c) :
     evalEmitColAt (d := d) pub wit (gTable c) r "ip" = Fp61.ofNat (ipAt c r) := by
   show Fp61.ofNat ((colVals c (ipOf c.gates.length c.nOut))[r]?.getD 0) = _
   rw [colVals_get c r _ hr, ipOf_eq]
@@ -343,11 +343,11 @@ theorem solve_not (a : Bool) :
 
 /-! ## What a satisfying assignment says row by row -/
 
-theorem nRows_lt_p61 (c : Circuit) (hfit : c.gates.length ≤ 2 ^ 24) : nRows c < p61 := by
+theorem nRowsBit_lt_p61 (c : Circuit) (hfit : c.gates.length ≤ 2 ^ 24) : nRowsBit c < p61 := by
   have h := rowsLog_le c.gates.length 24 hfit (by decide)
   have h2 : 2 ^ rowsLog c.gates.length ≤ 2 ^ 24 := Nat.pow_le_pow_right (by decide) h
   have h3 : (2 : Nat) ^ 24 < p61 := by decide
-  unfold nRows
+  unfold nRowsBit
   rw [Nat.one_shiftLeft]
   omega
 
@@ -357,14 +357,14 @@ theorem find_gTable (c : Circuit) :
 theorem polyGateSat_eval_iff (c : Circuit) (pub wit : TableAssignment) :
     polyGateSat (circuitDescriptor c) pub wit
         { name := "gate_eval", table := "g", expr := evalGateExpr } = true ↔
-      ∀ r, r < nRows c →
+      ∀ r, r < nRowsBit c →
         gatePoly (Fp61.ofNat (qgOf c.gates[r]?)) (Fp61.ofNat (qcOf c.gates[r]?))
           (Fp61.ofNat (qlOf c.gates[r]?)) (Fp61.ofNat (qaOf c.gates[r]?))
           (Fp61.ofNat (qmOf c.gates[r]?)) (wit "g" "o" r) (wit "g" "x" r) (wit "g" "y" r) =
           Fp61.ofNat 0 := by
   have hdef : polyGateSat (circuitDescriptor c) pub wit
       { name := "gate_eval", table := "g", expr := evalGateExpr } =
-      (List.range (nRows c)).all fun r =>
+      (List.range (nRowsBit c)).all fun r =>
         evalEmitExpr (evalEmitColAt (d := circuitDescriptor c) pub wit (gTable c) r) evalGateExpr ==
           Fp61.ofNat 0 := rfl
   rw [hdef, List.all_eq_true]
@@ -382,11 +382,11 @@ theorem polyGateSat_eval_iff (c : Circuit) (pub wit : TableAssignment) :
 theorem polyGateSat_pub_iff (c : Circuit) (pub wit : TableAssignment) :
     polyGateSat (circuitDescriptor c) pub wit
         { name := "gate_pub", table := "g", expr := pubGateExpr } = true ↔
-      ∀ r, r < nRows c →
+      ∀ r, r < nRowsBit c →
         pubPoly (Fp61.ofNat (ipAt c r)) (wit "g" "o" r) (pub "g" "pub" r) = Fp61.ofNat 0 := by
   have hdef : polyGateSat (circuitDescriptor c) pub wit
       { name := "gate_pub", table := "g", expr := pubGateExpr } =
-      (List.range (nRows c)).all fun r =>
+      (List.range (nRowsBit c)).all fun r =>
         evalEmitExpr (evalEmitColAt (d := circuitDescriptor c) pub wit (gTable c) r) pubGateExpr ==
           Fp61.ofNat 0 := rfl
   rw [hdef, List.all_eq_true]
@@ -399,8 +399,8 @@ theorem polyGateSat_pub_iff (c : Circuit) (pub wit : TableAssignment) :
     rw [beq_iff_eq, pubGateExpr_eval, col_ip c pub wit r hr', col_o, col_pub]
     exact h r hr'
 
-theorem xiAt_lt (c : Circuit) (hwf : GatesWF c.gates) (r : Nat) (hr : r < nRows c) :
-    xiAt c r < nRows c := by
+theorem xiAt_lt (c : Circuit) (hwf : GatesWF c.gates) (r : Nat) (hr : r < nRowsBit c) :
+    xiAt c r < nRowsBit c := by
   unfold xiAt
   by_cases h : r < c.gates.length
   · have hw := hwf r h
@@ -409,8 +409,8 @@ theorem xiAt_lt (c : Circuit) (hwf : GatesWF c.gates) (r : Nat) (hr : r < nRows 
   · rw [List.getElem?_eq_none (by omega)]
     exact hr
 
-theorem yiAt_lt (c : Circuit) (hwf : GatesWF c.gates) (r : Nat) (hr : r < nRows c) :
-    yiAt c r < nRows c := by
+theorem yiAt_lt (c : Circuit) (hwf : GatesWF c.gates) (r : Nat) (hr : r < nRowsBit c) :
+    yiAt c r < nRowsBit c := by
   unfold yiAt
   by_cases h : r < c.gates.length
   · have hw := hwf r h
@@ -422,9 +422,9 @@ theorem yiAt_lt (c : Circuit) (hwf : GatesWF c.gates) (r : Nat) (hr : r < nRows 
 /-- The first pull makes every `x` the value of the wire `xi` names. -/
 theorem pullX_row (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24)
     (pub wit : TableAssignment)
-    (h : logupPullSat (circuitDescriptor c) pub wit pullX = true) (r : Nat) (hr : r < nRows c) :
+    (h : logupPullSat (circuitDescriptor c) pub wit pullX = true) (r : Nat) (hr : r < nRowsBit c) :
     wit "g" "x" r = wit "g" "o" (xiAt c r) := by
-  have hN := nRows_lt_p61 c hfit
+  have hN := nRowsBit_lt_p61 c hfit
   obtain ⟨j, hj, htup, _⟩ := logupPullSat_sound_row (find_gTable c) (find_gTable c)
     (show 1 <<< (gTable c).logRows < p61 from hN) h r hr rfl
   have htup' : [evalEmitColAt (d := circuitDescriptor c) pub wit (gTable c) j "idx",
@@ -434,16 +434,16 @@ theorem pullX_row (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.length �
   rw [col_idx, col_o, col_xi c pub wit r hr, col_x] at htup'
   simp only [List.cons.injEq, and_true] at htup'
   have hx := xiAt_lt c hwf r hr
-  have hj' : j < nRows c := hj
+  have hj' : j < nRowsBit c := hj
   have e := fp61_ofNat_inj_lt (by omega) (by omega) htup'.1
   rw [← e]
   exact htup'.2.symm
 
 theorem pullY_row (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24)
     (pub wit : TableAssignment)
-    (h : logupPullSat (circuitDescriptor c) pub wit pullY = true) (r : Nat) (hr : r < nRows c) :
+    (h : logupPullSat (circuitDescriptor c) pub wit pullY = true) (r : Nat) (hr : r < nRowsBit c) :
     wit "g" "y" r = wit "g" "o" (yiAt c r) := by
-  have hN := nRows_lt_p61 c hfit
+  have hN := nRowsBit_lt_p61 c hfit
   obtain ⟨j, hj, htup, _⟩ := logupPullSat_sound_row (find_gTable c) (find_gTable c)
     (show 1 <<< (gTable c).logRows < p61 from hN) h r hr rfl
   have htup' : [evalEmitColAt (d := circuitDescriptor c) pub wit (gTable c) j "idx",
@@ -453,7 +453,7 @@ theorem pullY_row (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.length �
   rw [col_idx, col_o, col_yi c pub wit r hr, col_y] at htup'
   simp only [List.cons.injEq, and_true] at htup'
   have hy := yiAt_lt c hwf r hr
-  have hj' : j < nRows c := hj
+  have hj' : j < nRowsBit c := hj
   have e := fp61_ofNat_inj_lt (by omega) (by omega) htup'.1
   rw [← e]
   exact htup'.2.symm
@@ -487,12 +487,12 @@ theorem sat_wire_values (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.le
   have hX := pullX_row c hwf hfit pub wit (hsat.2.1 pullX List.mem_cons_self)
   have hY := pullY_row c hwf hfit pub wit
     (hsat.2.1 pullY (List.mem_cons_of_mem _ List.mem_cons_self))
-  have hle := length_le_nRows c
+  have hle := length_le_nRowsBit c
   intro r
   induction r using Nat.strongRecOn with
   | _ r ih =>
     intro hr
-    have hrN : r < nRows c := by omega
+    have hrN : r < nRowsBit c := by omega
     have hg := hGate r hrN
     have hx := hX r hrN
     have hy := hY r hrN
@@ -560,7 +560,7 @@ theorem circuitDescriptor_sound (c : Circuit) (hwf : GatesWF c.gates)
   have hr := isPub_lt hp
   have hPub := (polyGateSat_pub_iff c pub wit).mp
     (hsat.1 _ (List.mem_cons_of_mem _ List.mem_cons_self))
-  have h := hPub r (Nat.lt_of_lt_of_le hr (length_le_nRows c))
+  have h := hPub r (Nat.lt_of_lt_of_le hr (length_le_nRowsBit c))
   rw [ipAt_of_isPub hp] at h
   rw [← pubPoly_active h]
   exact sat_wire_values c hwf hfit pub wit pin hin hsat r hr
@@ -595,9 +595,9 @@ def witnessColumns (c : Circuit) (pin : Nat → Bool) : List (String × List Nat
   let vals := evalGatesA pin c.gates
   let xs := colVals c xiOf
   let ys := colVals c yiOf
-  let rows := List.range (nRows c)
-  let mx := tally (nRows c) xs
-  let my := tally (nRows c) ys
+  let rows := List.range (nRowsBit c)
+  let mx := tally (nRowsBit c) xs
+  let my := tally (nRowsBit c) ys
   [("o", rows.map fun r => (vals[r]?.getD false).toNat),
    ("x", xs.map fun i => (vals[i]?.getD false).toNat),
    ("y", ys.map fun i => (vals[i]?.getD false).toNat),
@@ -611,7 +611,7 @@ def witnessOf (c : Circuit) (pin : Nat → Bool) : TableAssignment := fun _ col 
   | none => Fp61.ofNat 0
 
 theorem count_colVals (c : Circuit) (f : Nat → Option Gate → Nat) (r : Nat) :
-    (colVals c f).count r = ((List.range (nRows c)).filter fun i => f i c.gates[i]? == r).length := by
+    (colVals c f).count r = ((List.range (nRowsBit c)).filter fun i => f i c.gates[i]? == r).length := by
   rw [colVals_eq_map, List.count_eq_countP, List.countP_map, List.countP_eq_length_filter]
   rfl
 
@@ -619,18 +619,18 @@ section Witness
 
 variable (c : Circuit) (pin : Nat → Bool) (t : String) (r : Nat)
 
-theorem witnessOf_o : witnessOf c pin t "o" r = Fp61.ofNat (((List.range (nRows c)).map fun r =>
+theorem witnessOf_o : witnessOf c pin t "o" r = Fp61.ofNat (((List.range (nRowsBit c)).map fun r =>
     ((evalGatesA pin c.gates)[r]?.getD false).toNat).getD r 0) := rfl
 theorem witnessOf_x : witnessOf c pin t "x" r = Fp61.ofNat (((colVals c xiOf).map fun i =>
     ((evalGatesA pin c.gates)[i]?.getD false).toNat).getD r 0) := rfl
 theorem witnessOf_y : witnessOf c pin t "y" r = Fp61.ofNat (((colVals c yiOf).map fun i =>
     ((evalGatesA pin c.gates)[i]?.getD false).toNat).getD r 0) := rfl
-theorem witnessOf_mx : witnessOf c pin t "mx" r = Fp61.ofNat (((List.range (nRows c)).map fun r =>
-    (tally (nRows c) (colVals c xiOf))[r]?.getD 0).getD r 0) := rfl
-theorem witnessOf_my : witnessOf c pin t "my" r = Fp61.ofNat (((List.range (nRows c)).map fun r =>
-    (tally (nRows c) (colVals c yiOf))[r]?.getD 0).getD r 0) := rfl
+theorem witnessOf_mx : witnessOf c pin t "mx" r = Fp61.ofNat (((List.range (nRowsBit c)).map fun r =>
+    (tally (nRowsBit c) (colVals c xiOf))[r]?.getD 0).getD r 0) := rfl
+theorem witnessOf_my : witnessOf c pin t "my" r = Fp61.ofNat (((List.range (nRowsBit c)).map fun r =>
+    (tally (nRowsBit c) (colVals c yiOf))[r]?.getD 0).getD r 0) := rfl
 
-variable (hr : r < nRows c)
+variable (hr : r < nRowsBit c)
 include hr
 
 theorem wit_o : witnessOf c pin t "o" r = bit ((c.eval pin).getD r false) := by
@@ -642,11 +642,11 @@ theorem wit_y : witnessOf c pin t "y" r = bit ((c.eval pin).getD (yiAt c r) fals
   simp [witnessOf_y, colVals_eq_map, hr, bit, List.getD_eq_getElem?_getD, yiAt, evalGatesA_getD,
     Circuit.eval]
 theorem wit_mx : witnessOf c pin t "mx" r =
-    Fp61.ofNat ((List.range (nRows c)).filter fun i => xiAt c i == r).length := by
+    Fp61.ofNat ((List.range (nRowsBit c)).filter fun i => xiAt c i == r).length := by
   have h := count_colVals c xiOf r
   simp [witnessOf_mx, hr, List.getD_eq_getElem?_getD, tally_get _ _ r hr, h, xiAt]
 theorem wit_my : witnessOf c pin t "my" r =
-    Fp61.ofNat ((List.range (nRows c)).filter fun i => yiAt c i == r).length := by
+    Fp61.ofNat ((List.range (nRowsBit c)).filter fun i => yiAt c i == r).length := by
   have h := count_colVals c yiOf r
   simp [witnessOf_my, hr, List.getD_eq_getElem?_getD, tally_get _ _ r hr, h, yiAt]
 
@@ -705,10 +705,10 @@ theorem witness_pub_row (c : Circuit) (pub : TableAssignment) (pin : Nat → Boo
 theorem pullX_complete (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24)
     (pub : TableAssignment) (pin : Nat → Bool) :
     logupPullSat (circuitDescriptor c) pub (witnessOf c pin) pullX = true := by
-  have hN := nRows_lt_p61 c hfit
+  have hN := nRowsBit_lt_p61 c hfit
   let rawRows : List (List Fp61) :=
-    (List.range (nRows c)).map fun j => [Fp61.ofNat j, bit ((c.eval pin).getD j false)]
-  have hlen : rawRows.length = nRows c := by simp [rawRows]
+    (List.range (nRowsBit c)).map fun j => [Fp61.ofNat j, bit ((c.eval pin).getD j false)]
+  have hlen : rawRows.length = nRowsBit c := by simp [rawRows]
   have hraw : ∀ (j : Nat) (hj : j < rawRows.length),
       rawRows[j] = [Fp61.ofNat j, bit ((c.eval pin).getD j false)] := by
     intro j hj; simp [rawRows]
@@ -749,7 +749,7 @@ theorem pullX_complete (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.len
     · intro e; rw [e]; exact ⟨rfl, rfl⟩
     · intro h
       exact fp61_ofNat_inj_lt (by have := xiAt_lt c hwf i hi'; omega)
-        (by have : j < nRows c := hj; omega) h.1
+        (by have : j < nRowsBit c := hj; omega) h.1
   · intro r _; exact Or.inr rfl
   · intro r hr _
     show [evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) r "xi",
@@ -760,10 +760,10 @@ theorem pullX_complete (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.len
 theorem pullY_complete (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24)
     (pub : TableAssignment) (pin : Nat → Bool) :
     logupPullSat (circuitDescriptor c) pub (witnessOf c pin) pullY = true := by
-  have hN := nRows_lt_p61 c hfit
+  have hN := nRowsBit_lt_p61 c hfit
   let rawRows : List (List Fp61) :=
-    (List.range (nRows c)).map fun j => [Fp61.ofNat j, bit ((c.eval pin).getD j false)]
-  have hlen : rawRows.length = nRows c := by simp [rawRows]
+    (List.range (nRowsBit c)).map fun j => [Fp61.ofNat j, bit ((c.eval pin).getD j false)]
+  have hlen : rawRows.length = nRowsBit c := by simp [rawRows]
   have hraw : ∀ (j : Nat) (hj : j < rawRows.length),
       rawRows[j] = [Fp61.ofNat j, bit ((c.eval pin).getD j false)] := by
     intro j hj; simp [rawRows]
@@ -804,7 +804,7 @@ theorem pullY_complete (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.len
     · intro e; rw [e]; exact ⟨rfl, rfl⟩
     · intro h
       exact fp61_ofNat_inj_lt (by have := yiAt_lt c hwf i hi'; omega)
-        (by have : j < nRows c := hj; omega) h.1
+        (by have : j < nRowsBit c := hj; omega) h.1
   · intro r _; exact Or.inr rfl
   · intro r hr _
     show [evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) r "yi",
@@ -853,7 +853,7 @@ theorem le_rowsLogFrom (n : Nat) : ∀ (f k : Nat), k ≤ rowsLogFrom n f k
 theorem one_le_rowsLog (n : Nat) : 1 ≤ rowsLog n := le_rowsLogFrom n n 1
 
 theorem colVals_lt (c : Circuit) (f : Nat → Option Gate → Nat) (B : Nat)
-    (h : ∀ r, r < nRows c → f r c.gates[r]? < B) : ∀ x ∈ colVals c f, x < B := by
+    (h : ∀ r, r < nRowsBit c → f r c.gates[r]? < B) : ∀ x ∈ colVals c f, x < B := by
   intro x hx
   rw [colVals_eq_map] at hx
   obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hx
@@ -928,7 +928,7 @@ theorem circuitDescriptor_valid (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.
     validateDescriptor (circuitDescriptor c) = .ok () := by
   have h1 := one_le_rowsLog c.gates.length
   have h2 := rowsLog_le c.gates.length 24 hfit (by decide)
-  have hN := nRows_lt_p61 c hfit
+  have hN := nRowsBit_lt_p61 c hfit
   have hlen : ∀ f, (colVals c f).length = 1 <<< rowsLog c.gates.length := colVals_length c
   have v1 := eq_true (colVals_lt c (fun _ g => qgOf g) p61 (fun _ _ => qgOf_lt _))
   have v2 := eq_true (colVals_lt c (fun _ g => qcOf g) p61 (fun _ _ => qcOf_lt _))

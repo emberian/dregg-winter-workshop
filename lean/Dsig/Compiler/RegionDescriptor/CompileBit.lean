@@ -1,21 +1,24 @@
 import Dsig.Compiler.RegionDescriptor.Lower
 import Dsig.Compiler.RegionDescriptor.Descriptor
 
-/-! # `Dsig.Compiler.RegionDescriptor.Compile` — word regions to a `CanonicalDescriptor`
+/-! # `Dsig.Compiler.RegionDescriptor.CompileBit` — word regions to a bit-gate `CanonicalDescriptor`
 
-`compileRegion r` is the descriptor of the gate circuit of `r : Region a b`: `64 * a` public
+`compileRegionBit r` is the descriptor of the gate circuit of `r : Region a b`: `64 * a` public
 input rows first (the bits of the input words, least significant first), two constant rows, the
 gates of `lowerRegion`, and `64 * b` public output rows last (copies of the output wires).
 
-* `compileRegion_sound`: a satisfying assignment for the statement of `ins` and `outs` forces
+* `compileRegionBit_sound`: a satisfying assignment for the statement of `ins` and `outs` forces
   `outs = r.eval ins`.
-* `compileRegion_complete`: `regionWitness r ins` satisfies the statement of `ins` and
+* `compileRegionBit_complete`: `regionWitnessBit r ins` satisfies the statement of `ins` and
   `r.eval ins`.
 
-Both are for `IsWord` regions with `regionCost r ≤ 2 ^ 24`, a bound on the row count that is a
-plain recursive function of the region; under the same hypotheses `compileRegion_valid` says the
+Both are for `IsWord` regions with `regionCostBit r ≤ 2 ^ 24`, a bound on the row count that is a
+plain recursive function of the region; under the same hypotheses `compileRegionBit_valid` says the
 descriptor passes `validateDescriptor`. The statement and the witness are lookups into the
-computable lists `publicColumn` and `regionWitnessColumns`. -/
+computable lists `publicColumnBit` and `regionWitnessColumnsBit`.
+
+This is the bit-gate backend, kept for the GF(2) gate path; `compileRegion` (`Compile`) is the
+word-level backend, with a constant number of rows per 64-bit operation. -/
 
 namespace Dsig.Compiler.RegionDescriptor
 
@@ -84,56 +87,56 @@ def inputWords (a : Nat) : Words a := fun i => wireWord (fun j => 64 * i.val + j
 
 /-- `64 * a` input gates, the constants `true` and `false`, the gates of the region, and one
 copy gate per output wire. -/
-def regionGates {a b : Nat} (r : Region a b) : Gs :=
+def regionGatesBit {a b : Nat} (r : Region a b) : Gs :=
   let t := bConst true (List.replicate (64 * a) Gate.inp)
   let f := bConst false t.2
   let res := lowerRegion ⟨t.1, f.1⟩ r (inputWords a) f.2
   copyOut b res.1 res.2
 
-def regionCircuit {a b : Nat} (r : Region a b) : Circuit :=
-  { gates := regionGates r, nOut := 64 * b }
+def regionCircuitBit {a b : Nat} (r : Region a b) : Circuit :=
+  { gates := regionGatesBit r, nOut := 64 * b }
 
 /-- The descriptor of a region. -/
-def compileRegion {a b : Nat} (r : Region a b) : CanonicalDescriptor :=
-  circuitDescriptor (regionCircuit r)
+def compileRegionBit {a b : Nat} (r : Region a b) : CanonicalDescriptor :=
+  circuitDescriptor (regionCircuitBit r)
 
 /-- A cheap structural bound on the number of gate rows. -/
-def regionCost {a b : Nat} (r : Region a b) : Nat := 64 * a + 2 + gateCost r + 64 * b
+def regionCostBit {a b : Nat} (r : Region a b) : Nat := 64 * a + 2 + gateCost r + 64 * b
 
 /-- Bit `w % 64` of word `w / 64`: the bits of a vector of words in row order. -/
-def regionPin {n : Nat} (v : Fin n → Nat) : Nat → Bool := fun w =>
+def regionPinBit {n : Nat} (v : Fin n → Nat) : Nat → Bool := fun w =>
   if h : w / 64 < n then (v ⟨w / 64, h⟩).testBit (w % 64) else false
 
 /-- The public column, one entry per row of the table: the bits of `ins` on the first
 `64 * a` rows, the bits of `outs` on the last `64 * b` gate rows, and `0` elsewhere. -/
-def publicColumn {a b : Nat} (r : Region a b) (ins : Fin a → Nat) (outs : Fin b → Nat) : List Nat :=
-  let c := regionCircuit r
+def publicColumnBit {a b : Nat} (r : Region a b) (ins : Fin a → Nat) (outs : Fin b → Nat) : List Nat :=
+  let c := regionCircuitBit r
   let base := c.gates.length - 64 * b
-  (List.range (nRows c)).map fun row =>
-    if row < 64 * a then (regionPin ins row).toNat
-    else if base ≤ row then (regionPin outs (row - base)).toNat
+  (List.range (nRowsBit c)).map fun row =>
+    if row < 64 * a then (regionPinBit ins row).toNat
+    else if base ≤ row then (regionPinBit outs (row - base)).toNat
     else 0
 
 /-- Public column: bits of `ins` on the input rows, bits of `outs` on the output rows. -/
-def regionStatement {a b : Nat} (r : Region a b) (ins : Fin a → Nat) (outs : Fin b → Nat) :
+def regionStatementBit {a b : Nat} (r : Region a b) (ins : Fin a → Nat) (outs : Fin b → Nat) :
     TableAssignment :=
-  fun _ _ row => Fp61.ofNat ((publicColumn r ins outs).getD row 0)
+  fun _ _ row => Fp61.ofNat ((publicColumnBit r ins outs).getD row 0)
 
 /-- The committed columns of the honest witness of a region on the inputs `ins`. -/
-def regionWitnessColumns {a b : Nat} (r : Region a b) (ins : Fin a → Nat) : List (String × List Nat) :=
-  witnessColumns (regionCircuit r) (regionPin ins)
+def regionWitnessColumnsBit {a b : Nat} (r : Region a b) (ins : Fin a → Nat) : List (String × List Nat) :=
+  witnessColumns (regionCircuitBit r) (regionPinBit ins)
 
-/-- The honest witness: the entries of `regionWitnessColumns`. -/
-def regionWitness {a b : Nat} (r : Region a b) (ins : Fin a → Nat) : TableAssignment :=
-  witnessOf (regionCircuit r) (regionPin ins)
+/-- The honest witness: the entries of `regionWitnessColumnsBit`. -/
+def regionWitnessBit {a b : Nat} (r : Region a b) (ins : Fin a → Nat) : TableAssignment :=
+  witnessOf (regionCircuitBit r) (regionPinBit ins)
 
 /-! ## What the circuit computes -/
 
-theorem regionPin_word {n : Nat} (v : Fin n → Nat) (i : Fin n) (j : Nat) (hj : j < 64) :
-    regionPin v (64 * i.val + j) = (v i).testBit j := by
+theorem regionPinBit_word {n : Nat} (v : Fin n → Nat) (i : Fin n) (j : Nat) (hj : j < 64) :
+    regionPinBit v (64 * i.val + j) = (v i).testBit j := by
   have h1 : (64 * i.val + j) / 64 = i.val := by omega
   have h2 : (64 * i.val + j) % 64 = j := by omega
-  simp only [regionPin, h1, h2, i.isLt, ↓reduceDIte]
+  simp only [regionPinBit, h1, h2, i.isLt, ↓reduceDIte]
 
 theorem replicate_inp_wf (n : Nat) : GatesWF (List.replicate n Gate.inp) := by
   intro r h
@@ -150,73 +153,73 @@ theorem replicate_inp_bitR (pin : Nat → Bool) (n w : Nat) (hw : w < n) :
   rw [Nat.min_eq_left (Nat.le_of_lt hw)]
 
 theorem inputWords_spec {a : Nat} (ins : Fin a → Nat) (i : Fin a) :
-    WordR (regionPin ins) (List.replicate (64 * a) Gate.inp) (inputWords a i)
+    WordR (regionPinBit ins) (List.replicate (64 * a) Gate.inp) (inputWords a i)
       (BitVec.ofNat 64 (ins i)) := by
   refine wireWord_spec (fun j hj => ?_)
-  refine (replicate_inp_bitR (regionPin ins) (64 * a) (64 * i.val + j)
+  refine (replicate_inp_bitR (regionPinBit ins) (64 * a) (64 * i.val + j)
     (by have := i.isLt; omega)).cast ?_
-  rw [regionPin_word ins i j hj, BitVec.getLsbD_ofNat]
+  rw [regionPinBit_word ins i j hj, BitVec.getLsbD_ofNat]
   simp [hj]
 
 /-- The gate list of a word region: its shape, its size, and the values of its input and
 output rows on the inputs `ins`. -/
-theorem regionGates_facts {a b : Nat} (r : Region a b) (hr : r.IsWord) (ins : Fin a → Nat)
+theorem regionGatesBit_facts {a b : Nat} (r : Region a b) (hr : r.IsWord) (ins : Fin a → Nat)
     (hin : ∀ i, ins i < W64) :
-    (∃ e, regionGates r = List.replicate (64 * a) Gate.inp ++ e ∧ ∀ g ∈ e, g ≠ Gate.inp) ∧
-    GatesWF (regionGates r) ∧
-    (regionGates r).length ≤ regionCost r ∧
-    64 * a + 2 + 64 * b ≤ (regionGates r).length ∧
-    (∀ w, w < 64 * a → bv (regionPin ins) (regionGates r) w = regionPin ins w) ∧
-    (∀ d, d < 64 * b → bv (regionPin ins) (regionGates r) ((regionGates r).length - 64 * b + d) =
-      regionPin (r.eval ins) d) ∧
+    (∃ e, regionGatesBit r = List.replicate (64 * a) Gate.inp ++ e ∧ ∀ g ∈ e, g ≠ Gate.inp) ∧
+    GatesWF (regionGatesBit r) ∧
+    (regionGatesBit r).length ≤ regionCostBit r ∧
+    64 * a + 2 + 64 * b ≤ (regionGatesBit r).length ∧
+    (∀ w, w < 64 * a → bv (regionPinBit ins) (regionGatesBit r) w = regionPinBit ins w) ∧
+    (∀ d, d < 64 * b → bv (regionPinBit ins) (regionGatesBit r) ((regionGatesBit r).length - 64 * b + d) =
+      regionPinBit (r.eval ins) d) ∧
     ∀ j, r.eval ins j < W64 := by
-  obtain ⟨st, bt⟩ := bConst_spec (regionPin ins) true (List.replicate (64 * a) Gate.inp)
-  obtain ⟨sf, bf⟩ := bConst_spec (regionPin ins) false (bConst true (List.replicate (64 * a) Gate.inp)).2
+  obtain ⟨st, bt⟩ := bConst_spec (regionPinBit ins) true (List.replicate (64 * a) Gate.inp)
+  obtain ⟨sf, bf⟩ := bConst_spec (regionPinBit ins) false (bConst true (List.replicate (64 * a) Gate.inp)).2
   have lt := bConst_length true (List.replicate (64 * a) Gate.inp)
   have lf := bConst_length false (bConst true (List.replicate (64 * a) Gate.inp)).2
   have s0 := st.trans sf
-  have hk : ConstsR (regionPin ins) (bConst false (bConst true (List.replicate (64 * a) Gate.inp)).2).2
+  have hk : ConstsR (regionPinBit ins) (bConst false (bConst true (List.replicate (64 * a) Gate.inp)).2).2
       ⟨(bConst true (List.replicate (64 * a) Gate.inp)).1,
         (bConst false (bConst true (List.replicate (64 * a) Gate.inp)).2).1⟩ := ⟨bt.mono sf, bf⟩
   obtain ⟨s1, w1, v1, l1⟩ := lowerRegion_spec r hr (inputWords a) ins _ hk hin
     (fun i => (inputWords_spec ins i).mono s0)
-  obtain ⟨s2, l2, b2⟩ := copyOut_spec (regionPin ins) b _ _ _ w1
+  obtain ⟨s2, l2, b2⟩ := copyOut_spec (regionPinBit ins) b _ _ _ w1
   have sAll := s0.trans (s1.trans s2)
   have hlen := Step.length_le s1
   rw [lf, lt, List.length_replicate] at l1 hlen
-  have hfin : regionGates r = copyOut b _ _ := rfl
+  have hfin : regionGatesBit r = copyOut b _ _ := rfl
   rw [← hfin] at l2 b2 sAll
   generalize List.length (lowerRegion _ r _ _).2 = L at l1 hlen l2 b2
-  refine ⟨sAll.ext, sAll.wf (replicate_inp_wf _), by unfold regionCost; omega, by omega,
-    fun w hw => ((replicate_inp_bitR (regionPin ins) (64 * a) w hw).mono sAll).2, fun d hd => ?_, v1⟩
+  refine ⟨sAll.ext, sAll.wf (replicate_inp_wf _), by unfold regionCostBit; omega, by omega,
+    fun w hw => ((replicate_inp_bitR (regionPinBit ins) (64 * a) w hw).mono sAll).2, fun d hd => ?_, v1⟩
   have hj : d / 64 < b := by omega
   have := (b2 ⟨d / 64, hj⟩ (d % 64) (Nat.mod_lt _ (by decide))).2
-  rw [show (regionGates r).length - 64 * b + d = L + 64 * (d / 64) + d % 64 by omega, this,
+  rw [show (regionGatesBit r).length - 64 * b + d = L + 64 * (d / 64) + d % 64 by omega, this,
     BitVec.getLsbD_ofNat]
-  simp [regionPin, hj, Nat.mod_lt d (show 0 < 64 by decide)]
+  simp [regionPinBit, hj, Nat.mod_lt d (show 0 < 64 by decide)]
 
 /-- The circuit of a word region within the row bound is well formed and fits the table. -/
-theorem regionCircuit_wf_fit {a b : Nat} (r : Region a b) (hr : r.IsWord) (hfit : regionCost r ≤ 2 ^ 24) :
-    GatesWF (regionCircuit r).gates ∧ (regionCircuit r).gates.length ≤ 2 ^ 24 := by
-  obtain ⟨_, hwf, hcost, _⟩ := regionGates_facts r hr (fun _ => 0) (fun _ => by decide)
+theorem regionCircuitBit_wf_fit {a b : Nat} (r : Region a b) (hr : r.IsWord) (hfit : regionCostBit r ≤ 2 ^ 24) :
+    GatesWF (regionCircuitBit r).gates ∧ (regionCircuitBit r).gates.length ≤ 2 ^ 24 := by
+  obtain ⟨_, hwf, hcost, _⟩ := regionGatesBit_facts r hr (fun _ => 0) (fun _ => by decide)
   exact ⟨hwf, Nat.le_trans hcost hfit⟩
 
 /-- The descriptor of a word region within the row bound passes the schema validator. -/
-theorem compileRegion_valid {a b : Nat} (r : Region a b) (hr : r.IsWord) (hfit : regionCost r ≤ 2 ^ 24) :
-    validateDescriptor (compileRegion r) = .ok () := by
-  obtain ⟨h1, h2⟩ := regionCircuit_wf_fit r hr hfit
-  exact circuitDescriptor_valid (regionCircuit r) h1 h2
+theorem compileRegionBit_valid {a b : Nat} (r : Region a b) (hr : r.IsWord) (hfit : regionCostBit r ≤ 2 ^ 24) :
+    validateDescriptor (compileRegionBit r) = .ok () := by
+  obtain ⟨h1, h2⟩ := regionCircuitBit_wf_fit r hr hfit
+  exact circuitDescriptor_valid (regionCircuitBit r) h1 h2
 
 /-! ## The statement on input and output rows -/
 
-theorem publicColumn_get {a b : Nat} (r : Region a b) (ins : Fin a → Nat) (outs : Fin b → Nat)
-    (row : Nat) (hrow : row < nRows (regionCircuit r)) :
-    regionStatement r ins outs "g" "pub" row =
-      Fp61.ofNat (if row < 64 * a then (regionPin ins row).toNat
-        else if (regionGates r).length - 64 * b ≤ row then
-          (regionPin outs (row - ((regionGates r).length - 64 * b))).toNat
+theorem publicColumnBit_get {a b : Nat} (r : Region a b) (ins : Fin a → Nat) (outs : Fin b → Nat)
+    (row : Nat) (hrow : row < nRowsBit (regionCircuitBit r)) :
+    regionStatementBit r ins outs "g" "pub" row =
+      Fp61.ofNat (if row < 64 * a then (regionPinBit ins row).toNat
+        else if (regionGatesBit r).length - 64 * b ≤ row then
+          (regionPinBit outs (row - ((regionGatesBit r).length - 64 * b))).toNat
         else 0) := by
-  simp only [regionStatement, publicColumn, List.getD_eq_getElem?_getD, List.getElem?_map,
+  simp only [regionStatementBit, publicColumnBit, List.getD_eq_getElem?_getD, List.getElem?_map,
     List.getElem?_range hrow, Option.map_some, Option.getD_some]
   rfl
 
@@ -240,57 +243,57 @@ theorem bit_inj {x y : Bool} (h : bit x = bit y) : x = y := by
 
 /-- **Soundness.** On a word region within the row bound, a satisfying assignment for the
 statement of the words `ins` and `outs` forces `outs` to be the region's value on `ins`. -/
-theorem compileRegion_sound {a b : Nat} (r : Region a b) (hr : r.IsWord) (hfit : regionCost r ≤ 2 ^ 24)
+theorem compileRegionBit_sound {a b : Nat} (r : Region a b) (hr : r.IsWord) (hfit : regionCostBit r ≤ 2 ^ 24)
     (ins : Fin a → Nat) (hin : ∀ i, ins i < W64) (outs : Fin b → Nat) (hout : ∀ j, outs j < W64)
-    (wit : TableAssignment) (hsat : Sat (compileRegion r) (regionStatement r ins outs) wit) :
+    (wit : TableAssignment) (hsat : Sat (compileRegionBit r) (regionStatementBit r ins outs) wit) :
     outs = r.eval ins := by
-  obtain ⟨⟨e, hgs, he⟩, hwf, hcost, hlen, _, hOut, hlt⟩ := regionGates_facts r hr ins hin
-  have hN := length_le_nRows (regionCircuit r)
-  have hN' : (regionGates r).length ≤ nRows (regionCircuit r) := hN
-  have hpub := circuitDescriptor_sound (regionCircuit r) hwf (Nat.le_trans hcost hfit)
-    (regionStatement r ins outs) wit (regionPin ins) (fun row hrow => by
+  obtain ⟨⟨e, hgs, he⟩, hwf, hcost, hlen, _, hOut, hlt⟩ := regionGatesBit_facts r hr ins hin
+  have hN := length_le_nRowsBit (regionCircuitBit r)
+  have hN' : (regionGatesBit r).length ≤ nRowsBit (regionCircuitBit r) := hN
+  have hpub := circuitDescriptor_sound (regionCircuitBit r) hwf (Nat.le_trans hcost hfit)
+    (regionStatementBit r ins outs) wit (regionPinBit ins) (fun row hrow => by
       have h1 := inp_row_lt hgs he hrow
-      rw [publicColumn_get r ins outs row (by omega), ite_eq_left h1]; rfl) hsat
+      rw [publicColumnBit_get r ins outs row (by omega), ite_eq_left h1]; rfl) hsat
   funext j
   apply (ofNat_inj (hout j) (hlt j)).mp
   apply BitVec.eq_of_getLsbD_eq
   intro i hi
   have hd : 64 * j.val + i < 64 * b := by have := j.isLt; omega
-  have hrow : (regionGates r).length - 64 * b + (64 * j.val + i) < (regionGates r).length := by omega
-  have hp := hpub ((regionGates r).length - 64 * b + (64 * j.val + i))
-    (isPub_out (regionCircuit r) _ hrow (by show (regionGates r).length - 64 * b ≤ _; omega))
-  rw [publicColumn_get r ins outs _ (by omega), ite_eq_right (by omega), ite_eq_left (by omega)] at hp
-  have hv : ((regionCircuit r).eval (regionPin ins)).getD
-      ((regionGates r).length - 64 * b + (64 * j.val + i)) false =
-      regionPin (r.eval ins) (64 * j.val + i) := hOut _ hd
-  rw [hv, show (regionGates r).length - 64 * b + (64 * j.val + i) - ((regionGates r).length - 64 * b) =
+  have hrow : (regionGatesBit r).length - 64 * b + (64 * j.val + i) < (regionGatesBit r).length := by omega
+  have hp := hpub ((regionGatesBit r).length - 64 * b + (64 * j.val + i))
+    (isPub_out (regionCircuitBit r) _ hrow (by show (regionGatesBit r).length - 64 * b ≤ _; omega))
+  rw [publicColumnBit_get r ins outs _ (by omega), ite_eq_right (by omega), ite_eq_left (by omega)] at hp
+  have hv : ((regionCircuitBit r).eval (regionPinBit ins)).getD
+      ((regionGatesBit r).length - 64 * b + (64 * j.val + i)) false =
+      regionPinBit (r.eval ins) (64 * j.val + i) := hOut _ hd
+  rw [hv, show (regionGatesBit r).length - 64 * b + (64 * j.val + i) - ((regionGatesBit r).length - 64 * b) =
     64 * j.val + i by omega] at hp
   have := bit_inj hp
-  rw [regionPin_word outs j i hi, regionPin_word (r.eval ins) j i hi] at this
+  rw [regionPinBit_word outs j i hi, regionPinBit_word (r.eval ins) j i hi] at this
   rw [BitVec.getLsbD_ofNat, BitVec.getLsbD_ofNat, this]
 
 /-- **Completeness.** On a word region within the row bound, the honest witness satisfies the
 statement of the words `ins` and the region's value on them. -/
-theorem compileRegion_complete {a b : Nat} (r : Region a b) (hr : r.IsWord) (hfit : regionCost r ≤ 2 ^ 24)
+theorem compileRegionBit_complete {a b : Nat} (r : Region a b) (hr : r.IsWord) (hfit : regionCostBit r ≤ 2 ^ 24)
     (ins : Fin a → Nat) (hin : ∀ i, ins i < W64) :
-    Sat (compileRegion r) (regionStatement r ins (r.eval ins)) (regionWitness r ins) := by
-  obtain ⟨⟨e, hgs, he⟩, hwf, hcost, hlen, hIn, hOut, _⟩ := regionGates_facts r hr ins hin
-  have hN : (regionGates r).length ≤ nRows (regionCircuit r) := length_le_nRows (regionCircuit r)
-  refine circuitDescriptor_complete (regionCircuit r) hwf (Nat.le_trans hcost hfit) _ _ ?_
+    Sat (compileRegionBit r) (regionStatementBit r ins (r.eval ins)) (regionWitnessBit r ins) := by
+  obtain ⟨⟨e, hgs, he⟩, hwf, hcost, hlen, hIn, hOut, _⟩ := regionGatesBit_facts r hr ins hin
+  have hN : (regionGatesBit r).length ≤ nRowsBit (regionCircuitBit r) := length_le_nRowsBit (regionCircuitBit r)
+  refine circuitDescriptor_complete (regionCircuitBit r) hwf (Nat.le_trans hcost hfit) _ _ ?_
   intro row hp
   obtain ⟨hrow, hp⟩ := isPub_cases _ _ hp
-  have hrow' : row < (regionGates r).length := hrow
-  rw [publicColumn_get r ins _ row (by omega)]
+  have hrow' : row < (regionGatesBit r).length := hrow
+  rw [publicColumnBit_get r ins _ row (by omega)]
   by_cases h1 : row < 64 * a
   · rw [ite_eq_left h1]
     exact congrArg bit (hIn row h1).symm
-  · have h2 : (regionGates r).length - 64 * b ≤ row := by
+  · have h2 : (regionGatesBit r).length - 64 * b ≤ row := by
       rcases hp with hp | hp
       · exact absurd (inp_row_lt hgs he hp) h1
       · exact hp
     rw [ite_eq_right h1, ite_eq_left h2]
-    have := hOut (row - ((regionGates r).length - 64 * b)) (by omega)
-    rw [show (regionGates r).length - 64 * b + (row - ((regionGates r).length - 64 * b)) = row by omega]
+    have := hOut (row - ((regionGatesBit r).length - 64 * b)) (by omega)
+    rw [show (regionGatesBit r).length - 64 * b + (row - ((regionGatesBit r).length - 64 * b)) = row by omega]
       at this
     exact congrArg bit this.symm
 
@@ -322,10 +325,10 @@ theorem noPubGate_accepts (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.
 /-- A region's descriptor without the public-row gate is satisfied by the honest witness
 whatever the statement. -/
 theorem noPubGate_region_accepts {a b : Nat} (r : Region a b) (hr : r.IsWord)
-    (hfit : regionCost r ≤ 2 ^ 24) (pub : TableAssignment) (ins : Fin a → Nat) :
-    Sat (noPubGate (regionCircuit r)) pub (regionWitness r ins) := by
-  obtain ⟨h1, h2⟩ := regionCircuit_wf_fit r hr hfit
-  exact noPubGate_accepts (regionCircuit r) h1 h2 pub (regionPin ins)
+    (hfit : regionCostBit r ≤ 2 ^ 24) (pub : TableAssignment) (ins : Fin a → Nat) :
+    Sat (noPubGate (regionCircuitBit r)) pub (regionWitnessBit r ins) := by
+  obtain ⟨h1, h2⟩ := regionCircuitBit_wf_fit r hr hfit
+  exact noPubGate_accepts (regionCircuitBit r) h1 h2 pub (regionPinBit ins)
 
 /-- Two inputs, their conjunction, and one public output row copying it. -/
 def andCircuit : Circuit := { gates := [.inp, .inp, .and 0 1, .and 2 2], nOut := 1 }
@@ -355,22 +358,22 @@ theorem addIns_lt (i : Fin 2) : addIns i < W64 := by
 /-- No witness satisfies the compiled descriptor of `2 + 3` for the claimed output `6`. -/
 #tooth tooth_wrong_sum_rejected :
     ∀ wit : TableAssignment,
-      ¬ Sat (compileRegion addRegion) (regionStatement addRegion addIns fun _ => 6) wit := by
+      ¬ Sat (compileRegionBit addRegion) (regionStatementBit addRegion addIns fun _ => 6) wit := by
   intro wit hsat
-  have h := congrFun (compileRegion_sound addRegion trivial (by decide) addIns addIns_lt (fun _ => 6)
+  have h := congrFun (compileRegionBit_sound addRegion trivial (by decide) addIns addIns_lt (fun _ => 6)
     (fun _ => (by decide : (6 : Nat) < W64)) wit hsat) ⟨0, by decide⟩
   have h5 : addRegion.eval addIns ⟨0, by decide⟩ = 5 := rfl
   exact absurd (show (6 : Nat) = 5 from h.trans h5) (by decide)
 
 /-- The same false statement is satisfied once the public-row gate is removed. -/
 #tooth tooth_wrong_sum_accepted_without_pub_gate :
-    Sat (noPubGate (regionCircuit addRegion)) (regionStatement addRegion addIns fun _ => 6)
-      (regionWitness addRegion addIns) :=
+    Sat (noPubGate (regionCircuitBit addRegion)) (regionStatementBit addRegion addIns fun _ => 6)
+      (regionWitnessBit addRegion addIns) :=
   noPubGate_region_accepts addRegion trivial (by decide) _ addIns
 
-theorem regionCircuit_const_W64 : regionCircuit (.const W64) = regionCircuit (.const 0) := by
+theorem regionCircuitBit_const_W64 : regionCircuitBit (.const W64) = regionCircuitBit (.const 0) := by
   have h : BitVec.ofNat 64 W64 = BitVec.ofNat 64 0 := by decide
-  simp only [regionCircuit, regionGates, lowerRegion, h]
+  simp only [regionCircuitBit, regionGatesBit, lowerRegion, h]
 
 /-- `IsWord` is needed: the constant `2 ^ 64` is not a word region, its descriptor is the
 descriptor of the constant `0`, and the statement with the word `0` as output is satisfied
@@ -378,18 +381,18 @@ although the region evaluates to `2 ^ 64`. -/
 #tooth tooth_nonword_const_breaks_soundness :
     ¬ (Region.const W64).IsWord ∧
     ∃ outs : Fin 1 → Nat, (∀ j, outs j < W64) ∧
-      Sat (compileRegion (.const W64)) (regionStatement (.const W64) (fun i => i.elim0) outs)
-        (regionWitness (.const 0) fun i => i.elim0) ∧
+      Sat (compileRegionBit (.const W64)) (regionStatementBit (.const W64) (fun i => i.elim0) outs)
+        (regionWitnessBit (.const 0) fun i => i.elim0) ∧
       outs ≠ (Region.const W64).eval fun i => i.elim0 := by
   refine ⟨fun h => Nat.lt_irrefl _ h, fun _ => 0, fun _ => (by decide : (0 : Nat) < W64), ?_, fun h => ?_⟩
-  · have hc := compileRegion_complete (.const 0) (show (0 : Nat) < W64 by decide) (by decide)
+  · have hc := compileRegionBit_complete (.const 0) (show (0 : Nat) < W64 by decide) (by decide)
       (fun i => i.elim0) (fun i => i.elim0)
-    have e1 : compileRegion (.const W64) = compileRegion (.const 0) :=
-      congrArg circuitDescriptor regionCircuit_const_W64
-    have e2 : regionStatement (.const W64) (fun i : Fin 0 => i.elim0) (fun _ => 0) =
-        regionStatement (.const 0) (fun i : Fin 0 => i.elim0) (fun _ => 0) := by
-      unfold regionStatement publicColumn
-      rw [regionCircuit_const_W64]
+    have e1 : compileRegionBit (.const W64) = compileRegionBit (.const 0) :=
+      congrArg circuitDescriptor regionCircuitBit_const_W64
+    have e2 : regionStatementBit (.const W64) (fun i : Fin 0 => i.elim0) (fun _ => 0) =
+        regionStatementBit (.const 0) (fun i : Fin 0 => i.elim0) (fun _ => 0) := by
+      unfold regionStatementBit publicColumnBit
+      rw [regionCircuitBit_const_W64]
     rw [e1, e2]
     exact hc
   · exact absurd (show (0 : Nat) = W64 from congrFun h ⟨0, by decide⟩) (by decide)

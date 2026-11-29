@@ -122,6 +122,7 @@ import Dsig.Compiler.LcnfToRvsdg
 import Dsig.Compiler.MultiBackendPiop
 import Dsig.Compiler.PanCatenaWeld
 import Dsig.Compiler.CatenaRegions
+import Dsig.Compiler.RegionDescriptor.CompileBit
 import Dsig.Compiler.RegionDescriptor.Compile
 import Dsig.Compiler.RegionDescriptor.WordCompile
 import Dsig.Compiler.RegionDescriptor.WordTeeth
