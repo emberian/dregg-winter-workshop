@@ -519,4 +519,107 @@ theorem ruleEqMp_rel {s s' : Store} {th₁ th₂ th : Thm} (hs : StoreOk s) (hn 
           obtain ⟨x, hx, rfl⟩ := List.mem_map.mp he
           exact List.mem_map_of_mem ((unionHyps_mem hs t₁.hyps t₂.hyps x).mpr (Or.inr hx))
 
+theorem mem_diffHyps {x u : Term} {xs : List Term} :
+    x ∈ diffHyps xs [u] ↔ x ∈ xs ∧ x.id ≠ u.id := by
+  simp [diffHyps]
+
+theorem ruleDeduct_rel {s s' : Store} {th₁ th₂ th : Thm} (hs : StoreOk s)
+    (t₁ : ThmOk s th₁) (t₂ : ThmOk s th₂) (h : ruleDeduct th₁ th₂ s = .ok th s') :
+    StoreOk s' ∧ Ext s s' ∧ ThmOk s' th := by
+  unfold ruleDeduct at h
+  dsimp only at h
+  split at h
+  · cases h
+  · rename_i eq s₁ heq
+    obtain ⟨hs₁, e₁, hei, _, hee, _⟩ := mkEq_rel hs t₁.concl t₂.concl heq
+    obtain ⟨hs₂, e₂, rfl⟩ := mkThm_rel hs₁ h
+    have d := Deriv.deduct _ _ _ _ (deriv_left hs t₁ t₂ t₁.deriv)
+      (deriv_right hs t₁ t₂ t₂.deriv)
+    rw [← thmOk_concl_bool t₁, ← hee] at d
+    have hd₁ : ∀ x, x ∈ diffHyps th₁.hyps [th₂.concl] → tmImage s x :=
+      fun x hx => t₁.hyps x (mem_diffHyps.mp hx).1
+    have hd₂ : ∀ x, x ∈ diffHyps th₂.hyps [th₁.concl] → tmImage s x :=
+      fun x hx => t₂.hyps x (mem_diffHyps.mp hx).1
+    refine ⟨hs₂, e₁.trans e₂, ThmOk.mono e₂
+      (thmOk_binary hs₁ (t₁.mono e₁) (t₂.mono e₁) ?_ hei d ?_)⟩
+    · intro x hx
+      cases (unionHyps_mem hs hd₁ hd₂ x).mp hx with
+      | inl h' => exact Or.inl (mem_diffHyps.mp h').1
+      | inr h' => exact Or.inr (mem_diffHyps.mp h').1
+    · intro e he
+      cases List.mem_append.mp he with
+      | inl he =>
+        obtain ⟨hm, hne⟩ := List.mem_filter.mp he
+        obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hm
+        have hid : x.id ≠ th₂.concl.id := by
+          intro hid
+          have := hs.inv.tmUniq _ _ (t₁.hyps x hx) t₂.concl hid
+          simp [this] at hne
+        exact List.mem_map_of_mem
+          ((unionHyps_mem hs hd₁ hd₂ x).mpr (Or.inl (mem_diffHyps.mpr ⟨hx, hid⟩)))
+      | inr he =>
+        obtain ⟨hm, hne⟩ := List.mem_filter.mp he
+        obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hm
+        have hid : x.id ≠ th₁.concl.id := by
+          intro hid
+          have := hs.inv.tmUniq _ _ (t₂.hyps x hx) t₁.concl hid
+          simp [this] at hne
+        exact List.mem_map_of_mem
+          ((unionHyps_mem hs hd₁ hd₂ x).mpr (Or.inr (mem_diffHyps.mpr ⟨hx, hid⟩)))
+
+theorem ruleApp_rel {s s' : Store} {th₁ th₂ th : Thm} (hs : StoreOk s) (hn : Normal s)
+    (t₁ : ThmOk s th₁) (t₂ : ThmOk s th₂) (h : ruleApp th₁ th₂ s = .ok th s') :
+    StoreOk s' ∧ Ext s s' ∧ ThmOk s' th := by
+  unfold ruleApp at h
+  obtain ⟨⟨l₁, r₁⟩, s₁, hd₁, k₁⟩ := bind_ok h
+  clear h
+  obtain ⟨⟨w₁⟩, _⟩ := thmOk_isBool t₁
+  obtain ⟨hs₁e, hl₁, hr₁, hty₁, hsh₁⟩ := destEq_rel hs t₁.concl hn.2.2 w₁ hd₁
+  subst hs₁e
+  dsimp only at k₁
+  obtain ⟨⟨l₂, r₂⟩, s₂, hd₂, k₂⟩ := bind_ok k₁
+  clear k₁
+  obtain ⟨⟨w₂⟩, _⟩ := thmOk_isBool t₂
+  obtain ⟨hs₂e, hl₂, hr₂, hty₂, hsh₂⟩ := destEq_rel hs t₂.concl hn.2.2 w₂ hd₂
+  subst hs₂e
+  dsimp only at k₂
+  obtain ⟨a, s₃, ha, k₃⟩ := bind_ok k₂
+  clear k₂
+  obtain ⟨hs₃, e₃, hai, cod, hcod, hak⟩ := mkApp_rel hs hl₁ hl₂ ha
+  obtain ⟨b, s₄, hb, k₄⟩ := bind_ok k₃
+  clear k₃
+  obtain ⟨hs₄, e₄, hbi, cod', hcod', hbk⟩ := mkApp_rel hs₃ (e₃.tm _ hr₁) (e₃.tm _ hr₂) hb
+  obtain ⟨c, s₅, hc, h⟩ := bind_ok k₄
+  clear k₄
+  obtain ⟨hs₅, e₅, hci, _, hce, _⟩ := mkEq_rel hs₄ (e₄.tm _ hai) hbi hc
+  obtain ⟨hs₆, e₆, rfl⟩ := mkThm_rel hs₅ h
+  rw [← hty₁, ← hty₂, hcod] at hcod'
+  simp only [TyKind.op.injEq, List.cons.injEq, true_and, and_true] at hcod'
+  subst hcod'
+  have d₁ := t₁.deriv
+  have d₂ := t₂.deriv
+  rw [hsh₁, eraseTy_arrow_kind hcod] at d₁
+  rw [hsh₂] at d₂
+  have d := Deriv.appThm _ _ _ _ _ _ _ _ (deriv_left hs t₁ t₂ d₁) (deriv_right hs t₁ t₂ d₂)
+  have hae : eraseTm a = mkAppT (eraseTm l₁) (eraseTm l₂) (eraseTy cod) := by
+    rw [eraseTm_kind hak]
+    rfl
+  have hbe : eraseTm b = mkAppT (eraseTm r₁) (eraseTm r₂) (eraseTy cod) := by
+    rw [eraseTm_kind hbk]
+    rfl
+  rw [← hae, ← hbe, ← typeOf_app hak, ← hce] at d
+  have e₃₅ := (e₃.trans e₄).trans e₅
+  refine ⟨hs₆, e₃₅.trans e₆, ThmOk.mono e₆
+    (thmOk_binary hs₅ (t₁.mono e₃₅) (t₂.mono e₃₅) ?_ hci d ?_)⟩
+  · intro x hx
+    exact (unionHyps_mem hs t₁.hyps t₂.hyps x).mp hx
+  · intro e he
+    cases List.mem_append.mp he with
+    | inl he =>
+      obtain ⟨x, hx, rfl⟩ := List.mem_map.mp he
+      exact List.mem_map_of_mem ((unionHyps_mem hs t₁.hyps t₂.hyps x).mpr (Or.inl hx))
+    | inr he =>
+      obtain ⟨x, hx, rfl⟩ := List.mem_map.mp he
+      exact List.mem_map_of_mem ((unionHyps_mem hs t₁.hyps t₂.hyps x).mpr (Or.inr hx))
+
 end PanZk.HolMeta
