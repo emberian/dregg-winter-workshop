@@ -333,10 +333,12 @@ theorem sat_append {A D : List (List Term × Term)} {M : Model} (hA : Sat A M) (
     | inr h => exact hD.2 σ φ q h
 
 /-- Every theorem an accepted article exports, when the theorem records only
-constant definitions, holds in the model of those definitions over any
-standard model in which the recorded axioms hold at every type instance.
-The definitions are discharged; the axioms stay a hypothesis, as they must,
-since they are what the article assumes. -/
+constant definitions, holds in `defModel B` whenever the recorded axioms
+hold in `defModel B` at every type instance. The definitions are
+discharged; the axioms stay a hypothesis, as they must, since they are what
+the article assumes. The hypothesis is about `defModel B`, not `B`: an axiom
+that mentions a defined constant is judged with the constant's defined
+value, so it can hold in `B` and fail in `defModel B`. -/
 theorem checkText_defModel {text : String} {r : Report} (h : checkText text = .ok r)
     {th : Thm} (hth : th ∈ r.exports) (hcd : ∀ d, d ∈ th.defs → ∃ n rhs, d = .cdef n rhs)
     (B : Model) (hax : Sat (th.axioms.map axSeq) (defModel B)) :
