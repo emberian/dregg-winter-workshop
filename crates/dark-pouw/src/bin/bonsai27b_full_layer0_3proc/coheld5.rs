@@ -10,7 +10,8 @@
 //!    `X_{p,next}` known to `p` and `next(p)`. The three components are authenticated without communication
 //!    ([`Party::auth_known`]) and `sum_ij X_ij - X` is checked to lie in `{0, Q5, 2 Q5, 3 Q5}` against the
 //!    authenticated `X` (sacrificed degree-4 tuple), before any body share exists.
-//! 3. **Body shares** are sent to both peers as well as to the miner and fingerprint-checked; each custodian forms
+//! 3. **Body shares**, masked by zero-sum pair pads so that no peer can strip one to a single-component Matrix-LWE
+//!    sample, are sent to both peers as well as to the miner and fingerprint-checked; each custodian forms
 //!    the ciphertext from checked shares only and verifies the miner's product by the public settlement (the miner
 //!    returns the lift `Z`).
 //! 4. **Partial decryptions** `d_p = -A U_p + rho_p` (`rho_p` uniform, co-held) are published and
@@ -28,7 +29,7 @@
 //! are compared right after it, before the exact decryption of `modeb.rs` starts.
 
 use super::*;
-use dark_pouw::bonsai_ternary_pouw::{settle_q5_lift, Dec5Plan, IntWeight, H5, Q5};
+use dark_pouw::bonsai_ternary_pouw::{settle_q5_lift, Dec5Plan, IntWeight, H5, Q5, SAMPLE_CAP5};
 use dark_pouw::coheld5::fp::{self as cf, next, prev, BatchCtx, BodyShare, DecCtx, Fingerprint, FpKey, HeldKey, PartialDec};
 use dark_pouw::coheld5::gate::{strict_or_weakened, Checked, Policy, Reject};
 use dark_pouw::coheld5::zq;
@@ -127,6 +128,7 @@ pub struct ModeBActive {
     pub fingerprint_bytes: usize,
     /// Batches issued under this key: every batch gets fresh noise, pads, masks and `A`.
     batches: u64,
+    rows_used: u64,
 }
 
 impl ModeBActive {
@@ -151,7 +153,7 @@ impl ModeBActive {
             fingerprint_bytes += fp.bytes();
             fps[owner] = Some((fp, key));
         }
-        Self { me, k, n, key_id, w_digest, s, hint, fps, fingerprint_bytes, batches: 0 }
+        Self { me, k, n, key_id, w_digest, s, hint, fps, fingerprint_bytes, batches: 0, rows_used: 0 }
     }
 
     fn fp(&self, owner: usize) -> &(Fingerprint, FpKey) {
@@ -160,7 +162,10 @@ impl ModeBActive {
 
     /// The next batch under this key. Every per-batch stream (noise, pads, masks) and `A` is bound to it, so no
     /// two encryptions reuse them.
-    pub fn next_batch(&mut self, t_rows: usize, seed_a: &Digest) -> BatchCtx {
+    pub fn next_batch(&mut self, p: &Party, t_rows: usize, seed_a: &Digest) -> BatchCtx {
+        // Every batch is `t_rows` Matrix-LWE samples under this key: charge them before any work.
+        let used = self.rows_used.checked_add(t_rows as u64).filter(|&u| u <= SAMPLE_CAP5).unwrap_or_else(|| p.reject("mode-b sample budget", Reject::SampleBudget));
+        self.rows_used = used;
         let batch = self.batches;
         self.batches += 1;
         BatchCtx { key_id: self.key_id, seed_a: *seed_a, batch, t: t_rows }
@@ -207,7 +212,8 @@ impl ModeBActive {
         let (me, k) = (self.me, self.k);
         let t = ctx.t;
         let e = [next(me), prev(me)].map(|c| cf::noise_component(&p.pair_seed(c), ctx, me, k));
-        let mut own = cf::body_share(me, ctx, a, &self.s, k, delta, x_mine, [&e[0], &e[1]]);
+        let pi = [cf::body_mask(&p.pair_seed(prev(me)), ctx, me, k), cf::body_mask(&p.pair_seed(next(me)), ctx, next(me), k)];
+        let mut own = cf::body_share(me, ctx, a, &self.s, k, delta, x_mine, [&e[0], &e[1]], [&pi[0], &pi[1]]);
         if p.fire("modeb_body") {
             own.body[0] = (own.body[0] + (1 << 20)) % Q5;
         }
@@ -222,7 +228,8 @@ impl ModeBActive {
                 let (fp, key) = self.fp(m.owner);
                 let x_comp = if next(m.owner) == me { Some(x_held) } else { None };
                 let e_c = cf::noise_component(&p.pair_seed(m.owner), ctx, m.owner, k);
-                cf::body_half(fp, key, a, t, delta, x_comp, &e_c)
+                let mask_c = cf::body_mask_part(&p.pair_seed(m.owner), ctx, m.owner, me, k);
+                cf::body_half(fp, key, a, t, delta, x_comp, &e_c, &mask_c)
             })
             .collect();
         let other = |o: usize| 3 - o - me;
