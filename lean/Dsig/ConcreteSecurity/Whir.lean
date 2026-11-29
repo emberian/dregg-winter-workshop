@@ -45,8 +45,11 @@ for `eta = sqrt rho * j / 1024`, with `rho^(3/2)` replaced by the smaller `rho *
 -/
 
 -- OPEN: not covered by this file or by `WhirShipped`:
---  * Reed-Solomon codes, the WHIR protocol and its compiled argument are not modelled; every
---    bound on `Unmodelled.rbr`, `qrom`, `rom` rests on the named hypotheses.
+--  * The WHIR protocol and its compiled argument are not modelled; every bound on
+--    `Unmodelled.rbr`, `qrom`, `rom` rests on the named hypotheses. Reed-Solomon codes are
+--    modelled in `lean-real` (`DsigReal.ReedSolomon`), which reduces the unique-decoding
+--    hypothesis to `BCIKS20_Thm4_1`; that theorem (Berlekamp-Welch over `F(Z)` and the corrected
+--    Polishchuk-Spielman lemma) is not proved, and neither are the Johnson-regime hypotheses.
 --  * `Regime::ChaiFan` (no call site selects it).
 --  * The sponge terms `qipm_sponge_collision_bits`, `qipm_sponge_preimage_bits` and
 --    `qrom_cpo_bits` of `schedule.rs` (used there in tests only).
@@ -326,8 +329,15 @@ structure Unmodelled where
 
 /-- **Named hypothesis (not proved here).** Unique-decoding regime, `delta = (1 - rho) / 2`:
 list size `1` and mutual correlated agreement error `n / |E|` on `n = 2^d` points. Source:
-Ben-Sasson, Carmon, Ishai, Kopparty, Saraf, "Proximity Gaps for Reed-Solomon Codes" (FOCS 2020),
-Theorem 1.4, as used by WHIR in the unique-decoding regime (reading of `schedule.rs`). -/
+Ben-Sasson, Carmon, Ishai, Kopparty, Saraf, "Proximity Gaps for Reed-Solomon Codes" (FOCS 2020,
+ePrint 2020/654), Theorem 1.4, whose unique-decoding part is their Theorem 4.1, stated for
+`delta ≤ (1 - rho)/2` with `rho` the code's dimension over `n`; in mutual form by the argument
+of WHIR (ePrint 2024/1586) Lemma 4.10. WHIR's Corollary 4.11 states the mutual form only for
+`delta < (1 - rho)/2`; this hypothesis is at the endpoint, which Theorem 4.1 covers.
+
+For `U.list` and `U.mca` the list size and mutual correlated agreement error of Reed-Solomon
+codes over `GF(p^5)`, this follows from Theorem 4.1 alone: `DsigReal.WhirUD.ud_of_BCIKS20_Thm4_1`
+in the Mathlib package `lean-real`. -/
 def BCIKS20_Thm1_4_UniqueDecoding (U : Unmodelled) : Prop :=
   ∀ (d : Nat) (rho : Frac), 0 < rho.num → rho.num < rho.den →
     U.list d rho (udTheta rho) ≤ 1 ∧ U.mca d rho (udTheta rho) ≤ udMca d
