@@ -4,6 +4,7 @@
 use std::time::Instant;
 
 use dsig_agg::leanxmss::{self, AggregateProof, AggregateStatement, PublicKey, Signature};
+use dsig_binfield::BinTarget;
 use dsig_field::keccak::hash_leaf;
 use dsig_field::par;
 use lean_xmss::{LeanXmssPublicKey, LeanXmssSignature};
@@ -92,7 +93,16 @@ fn cmd_signers(n: usize, path: &str) {
     println!("signers={n} sign_s={:.1} file={path} bytes={}", t.elapsed().as_secs_f64(), n * RECORD);
 }
 
+fn target() -> (BinTarget, &'static str) {
+    match std::env::var("DSIG_TARGET").as_deref() {
+        Ok("classical128") => (BinTarget::Classical128, "classical128"),
+        Ok("qrom128") | Err(_) => (BinTarget::Qrom128, "qrom128"),
+        Ok(other) => panic!("DSIG_TARGET={other}: qrom128 or classical128"),
+    }
+}
+
 fn cmd_prove(path: &str, n: usize, reps: usize, out: Option<&str>) {
+    let (target, target_name) = target();
     let (stmt, sigs) = statement(&load(path, n));
     let (mut trace_ms, mut prove_ms) = (Vec::new(), Vec::new());
     let mut proof = None;
@@ -101,15 +111,15 @@ fn cmd_prove(path: &str, n: usize, reps: usize, out: Option<&str>) {
         let (hints, inputs) = leanxmss::trace_aggregate(&stmt, &sigs).expect("every signature verifies");
         trace_ms.push(ms(t));
         let t = Instant::now();
-        proof = Some(leanxmss::prove_aggregate_traced(&stmt, hints, &inputs).expect("prove"));
+        proof = Some(leanxmss::prove_aggregate_traced(&stmt, hints, &inputs, target).expect("prove"));
         prove_ms.push(ms(t));
     }
     let proof = proof.unwrap();
-    leanxmss::verify_aggregate(&stmt, &proof).expect("own proof verifies");
+    leanxmss::verify_aggregate_at(&stmt, &proof, target).expect("own proof verifies");
     let b = proof.bytes();
     let (trace, prove) = (median(trace_ms), median(prove_ms));
     println!(
-        "[dsig prove] threads={} sigs={n} perms={} padded=2^{} trace_ms={trace:.1} prove_ms={prove:.1} total_ms={:.1} sigs_per_s={:.1} proof_KiB={:.1} (hints {:.1} gkr {:.1} pcs {:.1} wiring {:.1}) statement_KiB={:.1} {}",
+        "[dsig prove] target={target_name} threads={} sigs={n} perms={} padded=2^{} trace_ms={trace:.1} prove_ms={prove:.1} total_ms={:.1} sigs_per_s={:.1} proof_KiB={:.1} (hints {:.1} gkr {:.1} pcs {:.1} wiring {:.1}) statement_KiB={:.1} {}",
         par::threads(),
         stmt.permutations(),
         stmt.padded_permutations().trailing_zeros(),
@@ -140,25 +150,26 @@ fn cmd_verify(path: &str, reps: usize) {
     let (claims, proof_bytes) = bytes[8..].split_at(64 * n);
     let claims = claims.chunks_exact(64).map(|c| (PublicKey::from_bytes(c[..32].try_into().unwrap()), c[32..].try_into().unwrap())).collect();
     let stmt = AggregateStatement { anchor: hash_leaf(ANCHOR), claims };
+    let (target, target_name) = target();
     let mut times = Vec::new();
     let mut parse = Vec::new();
     for _ in 0..reps.max(1) {
         let t = Instant::now();
         let proof = AggregateProof::from_bytes(proof_bytes).expect("proof encoding");
         parse.push(ms(t));
-        leanxmss::verify_aggregate(&stmt, &proof).expect("proof verifies");
+        leanxmss::verify_aggregate_at(&stmt, &proof, target).expect("proof verifies");
         times.push(ms(t));
     }
     // A flipped proof byte and a changed claim must both be rejected.
     let mut bad = proof_bytes.to_vec();
     let at = bad.len() / 2;
     bad[at] ^= 1;
-    assert!(AggregateProof::from_bytes(&bad).is_none_or(|p| leanxmss::verify_aggregate(&stmt, &p).is_err()));
+    assert!(AggregateProof::from_bytes(&bad).is_none_or(|p| leanxmss::verify_aggregate_at(&stmt, &p, target).is_err()));
     let mut other = stmt.clone();
     other.claims[n - 1].1[31] ^= 1;
-    assert!(leanxmss::verify_aggregate(&other, &AggregateProof::from_bytes(proof_bytes).unwrap()).is_err());
+    assert!(leanxmss::verify_aggregate_at(&other, &AggregateProof::from_bytes(proof_bytes).unwrap(), target).is_err());
     println!(
-        "[dsig verify] threads={} sigs={n} verify_ms={:.2} (decode {:.2}) proof_file_KiB={:.1} {}",
+        "[dsig verify] target={target_name} threads={} sigs={n} verify_ms={:.2} (decode {:.2}) proof_file_KiB={:.1} {}",
         par::threads(),
         median(times),
         median(parse),

@@ -26,12 +26,12 @@
 //! The verifier's work is linear in the number of claims (it lays out the call graph), and the
 //! proof is not zero knowledge: the hints reveal each signature's leaf index and digests.
 
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTarget, BinTranscript};
 use dsig_field::keccak::{Digest as Root, State, permutations};
 use dsig_keccak_gkr::BatchCommitProof;
 
 use crate::sphincs::hash::{Hasher, KeccakTrace, truncate};
-use crate::symphony_tick::{TickError, prove_wired_calls, verify_wired_calls};
+use crate::symphony_tick::{TickError, prove_wired_calls_at, verify_wired_calls_at};
 use crate::wiring::{self, Call, Seg, WiringProof};
 
 /// `n`: bytes of a hash value.
@@ -537,28 +537,38 @@ pub fn trace_aggregate(stmt: &AggregateStatement, signatures: &[Signature]) -> R
     Ok((hints, states))
 }
 
-/// Prove that every claim of `stmt` is signed by the signature at the same position.
+/// Prove that every claim of `stmt` is signed by the signature at the same position, at the
+/// 128-bit QROM target.
 pub fn prove_aggregate(stmt: &AggregateStatement, signatures: &[Signature]) -> Result<AggregateProof, AggregateError> {
     let (hints, inputs) = trace_aggregate(stmt, signatures)?;
-    prove_aggregate_traced(stmt, hints, &inputs)
+    prove_aggregate_traced(stmt, hints, &inputs, BinTarget::Qrom128)
 }
 
 /// [`prove_aggregate`] from the output of [`trace_aggregate`], without checking it: the proof
-/// verifies only if `inputs` really are the hinted verifications.
-pub fn prove_aggregate_traced(stmt: &AggregateStatement, hints: Vec<Hint>, inputs: &[State]) -> Result<AggregateProof, AggregateError> {
+/// verifies only if `inputs` really are the hinted verifications. `target` is the soundness
+/// target of the opening ([`BinTarget::Classical128`] is the classical random-oracle level the
+/// reference aggregator targets; the default everywhere else is [`BinTarget::Qrom128`]).
+pub fn prove_aggregate_traced(stmt: &AggregateStatement, hints: Vec<Hint>, inputs: &[State], target: BinTarget) -> Result<AggregateProof, AggregateError> {
     if inputs.len() != stmt.padded_permutations() {
         return Err(AggregateError::Shape);
     }
     let calls = stmt.calls(&hints)?;
     let mut t = stmt.transcript(&hints);
-    let (batch, wiring) = prove_wired_calls(&calls, inputs, &mut t)?;
+    let (batch, wiring) = prove_wired_calls_at(&calls, inputs, target, &mut t)?;
     Ok(AggregateProof { hints, batch, wiring })
 }
 
 /// Succinct in the signatures (none are read), linear in the claims: accepts only if the claims
-/// are strictly ascending and every claim has a signature [`verify`] accepts.
+/// are strictly ascending and every claim has a signature [`verify`] accepts. Requires the
+/// 128-bit QROM target.
 pub fn verify_aggregate(stmt: &AggregateStatement, proof: &AggregateProof) -> Result<(), AggregateError> {
+    verify_aggregate_at(stmt, proof, BinTarget::Qrom128)
+}
+
+/// [`verify_aggregate`] requiring the opening to meet `target` instead. A proof made for one
+/// target does not verify under the other.
+pub fn verify_aggregate_at(stmt: &AggregateStatement, proof: &AggregateProof, target: BinTarget) -> Result<(), AggregateError> {
     let calls = stmt.calls(&proof.hints)?;
     let mut t = stmt.transcript(&proof.hints);
-    Ok(verify_wired_calls(&calls, stmt.padded_permutations(), &proof.batch, &proof.wiring, &mut t)?)
+    Ok(verify_wired_calls_at(&calls, stmt.padded_permutations(), target, &proof.batch, &proof.wiring, &mut t)?)
 }

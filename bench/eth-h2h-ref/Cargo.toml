@@ -1,0 +1,21 @@
+[package]
+name = "eth-h2h-ref"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "The reference leanVM aggregator on the signer file of eth-h2h, prover and verifier as separate processes"
+
+[workspace]
+
+[dependencies]
+aggregation = { git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b" }
+allocator = { git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b" }
+experimental_dispatch = { git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b" }
+isa = { git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b" }
+lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b" }
+
+# leanVM's own release profile.
+[profile.release]
+lto = "thin"
+codegen-units = 1

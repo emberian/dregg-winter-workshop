@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use common::{Value, cases, exact};
 use dsig_agg::leanxmss::{
     AggregateError, AggregateProof, AggregateStatement, Hint, LAYER_HEIGHT, Message, PublicKey, SIG_SIZE, Signature, VERIFY_PERMUTATIONS, codeword, layer_index,
-    layer_root, message_digest, prove_aggregate, prove_aggregate_traced, trace_aggregate, verify, verify_aggregate,
+    layer_root, message_digest, prove_aggregate, prove_aggregate_traced, trace_aggregate, verify, verify_aggregate, verify_aggregate_at,
 };
 use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::keccak::{State, hash_leaf};
@@ -118,10 +118,10 @@ fn tooth_a_signature_of_another_message_passes_gkr_alone_and_fails_the_wiring() 
     forged.claims[4].1[0] ^= 1;
     assert_eq!(prove_aggregate(&forged, &sigs), Err(AggregateError::InvalidSignature { entry: 4 }));
     assert!(gkr_alone_accepts(&inputs));
-    let proof = prove_aggregate_traced(&forged, hints.clone(), &inputs).unwrap();
+    let proof = prove_aggregate_traced(&forged, hints.clone(), &inputs, BinTarget::Qrom128).unwrap();
     assert!(rejected(&forged, &proof));
     // The same trace under the true statement is accepted: only the claim changed.
-    verify_aggregate(&stmt, &prove_aggregate_traced(&stmt, hints, &inputs).unwrap()).unwrap();
+    verify_aggregate(&stmt, &prove_aggregate_traced(&stmt, hints, &inputs, BinTarget::Qrom128).unwrap()).unwrap();
 }
 
 #[test]
@@ -143,7 +143,7 @@ fn tooth_miswired_permutations_pass_gkr_alone_and_fail_the_wiring() {
         forge(&mut inputs);
         assert_ne!(inputs, honest, "{name}");
         assert!(gkr_alone_accepts(&inputs), "{name}");
-        let proof = prove_aggregate_traced(&stmt, hints.clone(), &inputs).unwrap();
+        let proof = prove_aggregate_traced(&stmt, hints.clone(), &inputs, BinTarget::Qrom128).unwrap();
         assert!(rejected(&stmt, &proof), "{name}");
     }
 }
@@ -157,7 +157,7 @@ fn tooth_a_digest_that_is_not_a_codeword_has_no_proof() {
     let stmt = AggregateStatement::new(anchor(), vec![(pk, m)]);
     let pp = &pk.public_param;
     let (honest_hints, inputs) = trace_aggregate(&stmt, std::slice::from_ref(&honest)).unwrap();
-    verify_aggregate(&stmt, &prove_aggregate_traced(&stmt, honest_hints.clone(), &inputs).unwrap()).unwrap();
+    verify_aggregate(&stmt, &prove_aggregate_traced(&stmt, honest_hints.clone(), &inputs, BinTarget::Qrom128).unwrap()).unwrap();
     let (_, bottom_root) = layer_root(pp, 0, honest.leaf_index, &m, &honest.layers[0], &mut ()).unwrap();
     let mut seen = [0; 2];
     for (name, (case_pk, case_m, sig), expected) in ethlib("_digit_") {
@@ -174,8 +174,26 @@ fn tooth_a_digest_that_is_not_a_codeword_has_no_proof() {
         assert_eq!(prove_aggregate(&stmt, &[sig]), Err(AggregateError::InvalidSignature { entry: 0 }), "{name}");
         let mut hints = honest_hints.clone();
         hints[0].digests[layer] = digest;
-        assert_eq!(prove_aggregate_traced(&stmt, hints, &inputs), Err(AggregateError::Hint { entry: 0 }), "{name}");
+        assert_eq!(prove_aggregate_traced(&stmt, hints, &inputs, BinTarget::Qrom128), Err(AggregateError::Hint { entry: 0 }), "{name}");
         seen[layer] += 1;
     }
     assert_eq!(seen, [6, 6]);
+}
+
+#[test]
+fn a_proof_at_one_target_is_rejected_at_the_other() {
+    let (stmt, sigs) = valid();
+    let (hints, inputs) = trace_aggregate(&stmt, &sigs).unwrap();
+    let classical = prove_aggregate_traced(&stmt, hints.clone(), &inputs, BinTarget::Classical128).unwrap();
+    let qrom = prove_aggregate_traced(&stmt, hints, &inputs, BinTarget::Qrom128).unwrap();
+    verify_aggregate_at(&stmt, &classical, BinTarget::Classical128).unwrap();
+    assert!(verify_aggregate(&stmt, &classical).is_err());
+    assert!(verify_aggregate_at(&stmt, &qrom, BinTarget::Classical128).is_err());
+    assert!(classical.byte_len() < qrom.byte_len());
+    // The same forgery at the classical target.
+    let mut forged = stmt.clone();
+    forged.claims[0].1[7] ^= 0x10;
+    let (hints, inputs) = trace_aggregate(&stmt, &sigs).unwrap();
+    let proof = prove_aggregate_traced(&forged, hints, &inputs, BinTarget::Classical128).unwrap();
+    assert!(verify_aggregate_at(&forged, &proof, BinTarget::Classical128).is_err());
 }

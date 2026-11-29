@@ -10,6 +10,7 @@ own benchmark aggregates (`cargo leanvm-bench aggregate --xmss N`): 32 keys, sig
     cargo run --release -- verify proof.bin 7
     cargo run --release -- differential signers.bin 2000
 
-`DSIG_THREADS` sets the worker threads. `verify` is its own process so that its peak memory can
+`DSIG_THREADS` sets the worker threads, and `DSIG_TARGET=classical128` the soundness target of
+the opening (default `qrom128`). `verify` is its own process so that its peak memory can
 be measured from outside (`/usr/bin/time -v`); on Linux each command also prints its own peak
 resident set. Results and the comparison are in `notes/ethereum-pq-aggregation.md`.
