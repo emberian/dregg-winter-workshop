@@ -264,8 +264,16 @@ Malicious behaviour:
 - **Re-share (`pcg_reshare`).** A wrong MAC re-share is rejected by the MAC check; with `--weaken mac` it is accepted.
 
 2 tokens, 4 threads: all checks pass (3.26-3.32 M MAC-checked openings, 0.52-0.56 M sacrifice residuals per
-custodian), cos `0.9999995`. Online time rises from 5.8 s to 10.4 s, because the expansion and the re-share run
-inline in every call.
+custodian), cos `0.9999995`.
+
+The first version expanded a fresh 2^14-slot block per masked vector, and online time rose from 5.8 s to 10.4 s.
+Each custodian now reads slices of one sequential stream (`e9978f7`). This works because all three custodians make
+the same calls with the same sizes. Online time is 4.8 s, below the 5.8 s of the dealt-and-shifted path.
+
+The stream position at the start of each correlation is bound into every zero-share label (`5373542`). An
+out-of-step custodian therefore breaks the shares instead of silently using other masks. Tamper class
+`pcg_desync`, where one custodian skips a slot, is rejected; with `--weaken mac,sacrifice` it completes with cos
+0.017.
 
 **What a malicious helper can do during key generation**, after the review round:
 - **Products and OLEs.** It controls B's shares of every commodity product and OLE. Every such item, shadow included,
