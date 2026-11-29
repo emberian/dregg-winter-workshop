@@ -1,0 +1,257 @@
+//! Release benchmark: the components a zero-knowledge BitZ bridge would swap into the plain one,
+//! measured one by one at the bridge's shapes, and the estimate they give.
+//!
+//! The estimate is `plain bridge - removed + added`:
+//! * removed: the two plain grand-product GKRs and the two `BinPcs` openings (data table, mask
+//!   table), with their commitments;
+//! * added: the two zero-knowledge GKRs, one `zk_pcs` commitment and opening of a mask bank
+//!   holding both GKRs' masks and the leaf sumcheck's mask, one batched degree-3 zero-knowledge
+//!   leaf sumcheck, and two `zk_bitpcs` commitments and openings (data table and mask table, each
+//!   with a blinding variable, padded up to the smallest size for which `zk_bitpcs` has
+//!   parameters).
+//!
+//! The masked integer round and the plain leaf rounds stay in the plain total, so the estimate
+//! overcounts by those rounds. Nothing here is a zero-knowledge bridge; it is a cost model.
+//!
+//! `cargo run --release -p dsig-ring-switch --example bench_bitz_zk_components -- 13 16 18`
+
+use std::time::{Duration, Instant};
+
+use dsig_binfield::pcs::{self, BinPcsParams};
+use dsig_binfield::transcript::BinTranscript;
+use dsig_binfield::zk_masks::{self, MaskBank};
+use dsig_binfield::zk_sumcheck::{self, Char2Mask, RoundOracle};
+use dsig_binfield::{BinExt, GF2_64, poly::fold, zk_bitpcs, zk_pcs};
+use dsig_field::rng::XofRng;
+use dsig_field::sumcheck::product_message;
+use dsig_ring_switch::bitz_bridge::{self, BitzParams};
+use dsig_ring_switch::bitz_gkr::{self, ZkGkrMasks};
+
+const T_VARS: usize = 8;
+const K_VARS: usize = 3;
+
+fn ext(rng: &mut XofRng) -> BinExt {
+    BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
+struct Product3(Vec<Vec<BinExt>>);
+
+impl RoundOracle for Product3 {
+    fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
+        let msg = product_message(&self.0, degree);
+        let full_sum: BinExt = (0..self.0[0].len()).map(|x| self.0.iter().map(|t| t[x]).product::<BinExt>()).sum();
+        let mut full = vec![msg[0], full_sum + msg[0]];
+        full.extend_from_slice(&msg[1..]);
+        full
+    }
+    fn bind(&mut self, r: BinExt) {
+        for t in &mut self.0 {
+            *t = fold(t, r);
+        }
+    }
+}
+
+/// `(bytes, prove, verify)`.
+#[derive(Clone, Copy, Default)]
+struct Cost {
+    bytes: usize,
+    prove: Duration,
+    verify: Duration,
+}
+
+impl std::ops::Add for Cost {
+    type Output = Cost;
+    fn add(self, o: Cost) -> Cost {
+        Cost { bytes: self.bytes + o.bytes, prove: self.prove + o.prove, verify: self.verify + o.verify }
+    }
+}
+
+fn plain_gkr(bv: usize, pv: usize, rng: &mut XofRng) -> Cost {
+    let leaves: Vec<BinExt> = (0..1 << (bv + pv)).map(|_| ext(rng)).collect();
+    let t0 = Instant::now();
+    let (out, proof, _) = bitz_gkr::prove(leaves, None, bv, pv, b"g", &mut BinTranscript::new(b"c"));
+    let prove = t0.elapsed();
+    let t0 = Instant::now();
+    bitz_gkr::verify(&out, bv, pv, b"g", &proof, &mut BinTranscript::new(b"c")).unwrap();
+    Cost { bytes: proof.byte_len(), prove, verify: t0.elapsed() }
+}
+
+/// The masked GKR alone (its masks are opened by the shared bank).
+fn zk_gkr(bv: usize, pv: usize, masks: &ZkGkrMasks, rng: &mut XofRng) -> Cost {
+    let leaves: Vec<BinExt> = (0..1 << (bv + pv)).map(|_| ext(rng)).collect();
+    let t0 = Instant::now();
+    let (out, proof, _) = bitz_gkr::prove_zk(leaves, None, bv, pv, masks, b"g", &mut BinTranscript::new(b"c"));
+    let prove = t0.elapsed();
+    let t0 = Instant::now();
+    bitz_gkr::verify_zk(&out, bv, pv, b"g", &proof, &mut BinTranscript::new(b"c")).unwrap();
+    Cost { bytes: proof.byte_len(), prove, verify: t0.elapsed() }
+}
+
+/// `BinPcs` commitment and one opening of a `vars`-variable bit table; returns the cost and the
+/// codeword bytes.
+fn plain_pcs(vars: usize, rng: &mut XofRng) -> (Cost, usize) {
+    let params = BinPcsParams::qrom_128(vars).unwrap();
+    let words: Vec<u64> = (0..1 << (vars - 6)).map(|_| rng.next_u64()).collect();
+    let z: Vec<BinExt> = (0..vars).map(|_| ext(rng)).collect();
+    let v = dsig_binfield::poly::mle_eval_bits(&words, &z);
+    let t0 = Instant::now();
+    let (com, state) = pcs::commit(&params, &words);
+    let proof = pcs::open(&params, &state, &[(z.clone(), v)], &mut BinTranscript::new(b"c")).unwrap();
+    let prove = t0.elapsed();
+    let t0 = Instant::now();
+    pcs::verify(&params, &com, &[(z, v)], &proof, &mut BinTranscript::new(b"c")).unwrap();
+    let cw = 8usize << (params.word_vars + params.log_inv_rate);
+    (Cost { bytes: proof.to_bytes().len() + 32, prove, verify: t0.elapsed() }, cw)
+}
+
+/// The smallest table size at or above `vars` for which `zk_bitpcs` has parameters (its pads
+/// must fit in the packed table).
+fn zk_bit_vars(vars: usize) -> usize {
+    (vars..64).find(|&v| zk_bitpcs::ZkBitParams::qrom_128(v).is_ok()).unwrap()
+}
+
+/// `zk_bitpcs` commitment and one opening of a `vars`-variable bit table.
+fn zk_bit_pcs(vars: usize, rng: &mut XofRng) -> (Cost, usize) {
+    let params = zk_bitpcs::ZkBitParams::qrom_128(vars).unwrap();
+    let words: Vec<u64> = (0..params.words()).map(|_| rng.next_u64()).collect();
+    let z: Vec<BinExt> = loop {
+        let z: Vec<BinExt> = (0..vars).map(|_| ext(rng)).collect();
+        if zk_bitpcs::blinding_spans(&z) {
+            break z;
+        }
+    };
+    let v = dsig_binfield::poly::mle_eval_bits(&words, &z);
+    let mut seed = XofRng::from_seed([7; 32]);
+    let t0 = Instant::now();
+    let state = zk_bitpcs::commit(&params, &words, || ext(&mut seed));
+    let com = state.commitment();
+    let proof = zk_bitpcs::open(state, &z, v, &mut BinTranscript::new(b"c")).unwrap();
+    let prove = t0.elapsed();
+    let t0 = Instant::now();
+    zk_bitpcs::verify(&params, &com, &z, v, &proof, &mut BinTranscript::new(b"c")).unwrap();
+    let cw = dsig_binfield::BIN_EXT_BYTES << (params.pcs.vars + params.pcs.log_inv_rate);
+    (Cost { bytes: proof.byte_len() + 32, prove, verify: t0.elapsed() }, cw)
+}
+
+/// The batched leaf sumcheck: `rounds` variables, degree 3.
+fn leaf_sumcheck(rounds: usize, mask: &Char2Mask, rng: &mut XofRng) -> Cost {
+    let tables: Vec<Vec<BinExt>> = (0..3).map(|_| (0..1 << rounds).map(|_| ext(rng)).collect()).collect();
+    let claim: BinExt = (0..1 << rounds).map(|x| tables.iter().map(|t| t[x]).product::<BinExt>()).sum();
+    let degrees = vec![3; rounds];
+    let t0 = Instant::now();
+    let (proof, _) = zk_sumcheck::prove(claim, &mut Product3(tables), &degrees, mask, b"leaf", &mut BinTranscript::new(b"c"));
+    let prove = t0.elapsed();
+    let t0 = Instant::now();
+    zk_sumcheck::verify(claim, &proof, &degrees, b"leaf", &mut BinTranscript::new(b"c")).unwrap();
+    Cost { bytes: proof.byte_len(), prove, verify: t0.elapsed() }
+}
+
+fn run(log_n: usize) {
+    let mut rng = XofRng::from_seed([log_n as u8; 32]);
+    let params = BitzParams::new(log_n).unwrap();
+    let (l1, l2) = (params.l1_vars, params.l2_vars);
+    let mvars = T_VARS + K_VARS + l2;
+    let (hat, corr) = ((K_VARS + l2, l1 + 1), (K_VARS, mvars));
+    let leaf_rounds = (hat.0 + hat.1).max(corr.0 + corr.1) + 1;
+
+    // The plain bridge, as `bench_bitz_vs_whir_seam` measures it.
+    let words: Vec<u64> = (0..(1usize << log_n) / 64).map(|_| rng.next_u64()).collect();
+    let r_p: Vec<dsig_field::Ext5> = (0..log_n).map(|_| rng.ext5()).collect();
+    let t0 = Instant::now();
+    let (v_p, op) = bitz_bridge::commit_and_open(&params, &words, &r_p, &mut rng).unwrap();
+    let p_prove = t0.elapsed();
+    let t0 = Instant::now();
+    bitz_bridge::verify_opening(&params, &r_p, v_p, &op).unwrap();
+    let plain = Cost { bytes: op.byte_len(), prove: p_prove, verify: t0.elapsed() };
+
+    let removed = plain_gkr(hat.0, hat.1, &mut rng) + plain_gkr(corr.0, corr.1, &mut rng);
+    let (data_pcs, data_cw) = plain_pcs(log_n, &mut rng);
+    let (mask_pcs, mask_cw) = plain_pcs(mvars, &mut rng);
+    let removed = removed + data_pcs + mask_pcs;
+
+    let hat_masks = ZkGkrMasks::random(hat.0, hat.1, || ext(&mut rng));
+    let corr_masks = ZkGkrMasks::random(corr.0, corr.1, || ext(&mut rng));
+    let leaf_mask = Char2Mask::random(&vec![3; leaf_rounds], || ext(&mut rng));
+    let gkrs = zk_gkr(hat.0, hat.1, &hat_masks, &mut rng) + zk_gkr(corr.0, corr.1, &corr_masks, &mut rng);
+    let leaf = leaf_sumcheck(leaf_rounds, &leaf_mask, &mut rng);
+
+    // One mask bank, opened with as many linear queries as the composed protocol needs: every
+    // sumcheck mask's queries and every layer triple, as the GKR's own cost test counts them.
+    let mut bank = MaskBank::new();
+    let hl = hat_masks.push_into(&mut bank);
+    let cl = corr_masks.push_into(&mut bank);
+    let ll = bank.push_mask(&leaf_mask);
+    let bank_vars = (bank.values.len().next_power_of_two().trailing_zeros() as usize).max(12);
+    let bank_params = zk_pcs::ZkPcsParams::qrom_128(bank_vars).unwrap();
+    let mut sparse = Vec::new();
+    for (layout, masks) in [(&hl, &hat_masks), (&cl, &corr_masks)] {
+        for (m, &abc) in masks.lde.iter().enumerate() {
+            let (u, v) = (ext(&mut rng), ext(&mut rng));
+            sparse.push(bitz_gkr::lde_query(layout, m, u, v, bitz_gkr::lde_mask_eval(abc, u, v)));
+        }
+        for (l, mask) in layout.sumcheck.iter().zip(&masks.sumcheck) {
+            sparse.extend(mask_queries(l, mask, &mut rng));
+        }
+    }
+    sparse.extend(mask_queries(&ll, &leaf_mask, &mut rng));
+    let dense = zk_masks::dense_queries(&sparse, bank_vars).unwrap();
+    let mut seed = XofRng::from_seed([9; 32]);
+    let t0 = Instant::now();
+    let (bcom, bstate) = zk_pcs::commit(&bank_params, &bank.message(bank_vars), || ext(&mut seed));
+    let bproof = zk_pcs::open(bstate, &dense, &mut BinTranscript::new(b"c")).unwrap();
+    let b_prove = t0.elapsed();
+    let t0 = Instant::now();
+    zk_pcs::verify(&bank_params, &bcom, &dense, &bproof, &mut BinTranscript::new(b"c")).unwrap();
+    let bank_cost = Cost { bytes: bproof.byte_len() + 32, prove: b_prove, verify: t0.elapsed() };
+    let bank_cw = dsig_binfield::BIN_EXT_BYTES << (bank_params.vars + bank_params.log_inv_rate);
+
+    let (zd_vars, zm_vars) = (zk_bit_vars(log_n + 1), zk_bit_vars(mvars + 1));
+    let (zk_data, zk_data_cw) = zk_bit_pcs(zd_vars, &mut rng);
+    let (zk_mask, zk_mask_cw) = zk_bit_pcs(zm_vars, &mut rng);
+    let added = gkrs + leaf + bank_cost + zk_data + zk_mask;
+
+    let est_bytes = plain.bytes + added.bytes - removed.bytes;
+    let est_prove = plain.prove + added.prove - removed.prove.min(plain.prove);
+    let est_verify = plain.verify + added.verify - removed.verify.min(plain.verify);
+    let kib = |b: usize| b as f64 / 1024.0;
+    println!("N=2^{log_n} shapes: hat GKR {hat:?}, correction GKR {corr:?}, mask table {mvars} vars, leaf sumcheck {leaf_rounds} rounds, mask bank {} slots ({bank_vars} vars), zk_bitpcs tables {zd_vars} and {zm_vars} vars", bank.values.len());
+    println!(
+        "N=2^{log_n}   plain bridge: proof {:.1} KiB, prove {:.1} ms, verify {:.2} ms, codewords {:.1} KiB",
+        kib(plain.bytes), ms(plain.prove), ms(plain.verify), kib(data_cw + mask_cw)
+    );
+    println!(
+        "N=2^{log_n}   removed: GKRs + BinPcs openings {:.1} KiB, prove {:.1} ms, verify {:.2} ms",
+        kib(removed.bytes), ms(removed.prove), ms(removed.verify)
+    );
+    for (name, c) in [("zk GKRs", gkrs), ("zk leaf sumcheck", leaf), ("mask bank opening", bank_cost), ("zk_bitpcs data", zk_data), ("zk_bitpcs masks", zk_mask)] {
+        println!("N=2^{log_n}   added {name}: {:.1} KiB, prove {:.1} ms, verify {:.2} ms", kib(c.bytes), ms(c.prove), ms(c.verify));
+    }
+    println!(
+        "N=2^{log_n}   ESTIMATE zk bridge: proof {:.1} KiB, prove {:.1} ms, verify {:.2} ms, codewords {:.1} KiB",
+        kib(est_bytes), ms(est_prove), ms(est_verify), kib(zk_data_cw + zk_mask_cw + bank_cw)
+    );
+}
+
+/// The per-round queries `g_k(r_k) = e_k` that `zk_sumcheck::verify` asks of one mask, at random
+/// points.
+fn mask_queries(layout: &zk_masks::MaskLayout, mask: &Char2Mask, rng: &mut XofRng) -> Vec<zk_masks::SparseQuery> {
+    let point: Vec<BinExt> = (0..mask.vars()).map(|_| ext(rng)).collect();
+    let evals = mask
+        .polys
+        .iter()
+        .zip(&point)
+        .map(|(c, &r)| c.iter().rev().fold(BinExt::ZERO, |acc, &x| acc * r + x))
+        .collect();
+    zk_masks::sumcheck_queries(layout, &zk_sumcheck::MaskQueries { point, evals })
+}
+
+fn main() {
+    let sizes: Vec<usize> = std::env::args().skip(1).map(|a| a.parse().expect("log_n")).collect();
+    for log_n in if sizes.is_empty() { vec![13] } else { sizes } {
+        run(log_n);
+    }
+}
