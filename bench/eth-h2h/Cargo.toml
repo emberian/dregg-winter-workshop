@@ -12,6 +12,7 @@ description = "leanXMSS aggregation with dsig-agg over the reference implementat
 
 [dependencies]
 dsig-agg = { path = "../../crates/dsig-agg" }
+dsig-binfield = { path = "../../crates/dsig-binfield" }
 dsig-field = { path = "../../crates/dsig-field" }
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b" }
 

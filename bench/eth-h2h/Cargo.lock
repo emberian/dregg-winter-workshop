@@ -73,6 +73,7 @@ name = "eth-h2h"
 version = "0.1.0"
 dependencies = [
  "dsig-agg",
+ "dsig-binfield",
  "dsig-field",
  "lean_xmss",
 ]
