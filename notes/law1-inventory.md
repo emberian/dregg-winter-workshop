@@ -58,23 +58,27 @@ after which the builders become Lean programs.
 
 State of M7-M16. The IR, its relation, the evaluator theorems, the wire form, the pinned loader
 and the KAT exist (M7 foundation); the shared test circuits are fixtures (M16, part); the reverse
-pass is laid out as a hypergraph in Lean, proved to compute the transposed Jacobian, emitted and
-loaded by pin (M8, all but deleting `to_optic`). The remaining
-order, each step unblocking the next:
-1. M8: done up to the deletion of Rust `to_optic`, which waits on its last callers
-   (`training_step`, the Hadamard test, the bench); each switches to `optic_of` when steps 2-4
-   emit its circuit.
-2. M13: Lean `splice` (the relation of the spliced netlist is the part's relation under the
-   wire map) and `trainingStep`, with the theorem that its outputs are `y`, `L`, `Jᵀ (y - t)`
-   split into `g_W, g_x`, and `W - eta g_W`, from step 1. The LoRA blocks of the tests and the
-   bench are built on `TernaryGroupMatrix::sample_bonsai_layer` bases, which are data and must be
-   emitted from the same generator.
-3. M14: `chain_step` is step 2 plus `W' - W_next`.
-4. M12: `construct_hadamard_hypergraph` as a Lean generator, with the theorem that it computes
-   `inv_s H_k (signs * x)` against `Dsig.Category.HypergraphOptic.hadamard`; the bonsai trit
-   zerocheck is prover arithmetic (like M17) and needs its own treatment.
+pass is laid out as a hypergraph in Lean, proved to compute `Jᵀ q` for `J = jvpEdges`, emitted
+and loaded by pin (M8, all but deleting `to_optic`); the training step is a Lean netlist with its
+value theorem, checked equal to the Rust step on the `grad_*` circuits (M13, not emitted). Not
+proved anywhere: that `jvpEdges` at an evaluation is the derivative of the evaluated function.
+The remaining order, each step unblocking the next:
+1. M12: `construct_hadamard_hypergraph` as a Lean generator with the theorem that it computes
+   `inv_s H_k (signs * x)` (against `Dsig.Category.HypergraphOptic.hadamard`); the
+   `TernaryGroupMatrix::sample_bonsai_layer` sampler, `dense_ternary` and
+   `LoraBonsaiBlock::hypergraph` mirrored in Lean draw for draw (they are data, like the
+   SplitMix64 fixtures); emit the LoRA shapes the tests use (`8 x 128`, seed 77, rank 2, block
+   64, with and without the square), the Hadamard-1024 case of the `ternary_bonsai` test, and their
+   optics. The bonsai trit zerocheck is prover arithmetic (like M17) and needs its own treatment.
+2. M13: emit `trainingStep` for every `(f, nP, eta)` the tests, `bench_reverse_ad_grad`,
+   `chained_training` and `agentic_pipeline` use (adding `hres`, `hfield` to the emitter's
+   checks), load them by pin, and replace Rust `training_step`/`splice` by the lookup.
+3. M8: switch the remaining `to_optic` callers (`examples/bench.rs` needs its recurrence and
+   layered shapes emitted, M16) to `optic_of`, then delete `to_optic`.
+4. M14: `chain_step` is step 2 plus `W' - W_next`.
 5. M15: a Lean extraction from the terms of `Dsig/Compiler/SlottedEgraph.lean` to a `Net`.
-6. M9-M11: the `.hex` and Pancake front ends in Lean.
+6. M9-M11: the `.hex` and Pancake front ends (the catena front end is moving to the
+   `dsig-catena` crate).
 When all have moved, `Builder` and the public fields of `OpenHypergraph` go, and
 `open_hypergraph.rs` with `open_hypergraph/loader.rs` becomes an IR home under the `IR_HOME`
 rules.
