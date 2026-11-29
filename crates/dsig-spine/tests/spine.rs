@@ -259,3 +259,103 @@ fn sha256_compression_on_the_spine() {
     let mut scratch = vec![0u64; layout.words()];
     assert!(matches!(map.fill(&layout, &circuit.witness(&wide), &mut scratch), Err(PiopSpineError::Width { .. })));
 }
+
+mod twist {
+    use super::*;
+    use dsig_spine::twist::{TwistCo, params, segments};
+    use dsig_twist::{ColumnId, Init, Op, TwistWitness};
+
+    fn system() -> (Layout, TwistCo) {
+        let p = params(4, 5).unwrap();
+        let names: Vec<(String, usize)> = segments(&p).iter().map(|(s, v)| (format!("ram/{s}"), *v)).collect();
+        let specs: Vec<(&str, usize)> = names.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        let layout = Layout::new(&specs).unwrap();
+        let co = TwistCo::new(&layout, "ram", p, Init::Zero).unwrap();
+        (layout, co)
+    }
+
+    /// 32 cycles on 16 cells: write, read back, overwrite, read back.
+    fn ops() -> Vec<Op> {
+        let mut ops = Vec::new();
+        for k in 0..8u32 {
+            ops.push(Op::Write(k, 0x0101_0101_0101_0101 * (k as u64 + 1)));
+        }
+        for k in 0..8u32 {
+            ops.push(Op::Read(k));
+        }
+        for k in 0..8u32 {
+            ops.push(Op::Write(k, !(k as u64)));
+        }
+        for k in 0..8u32 {
+            ops.push(Op::Read(7 - k));
+        }
+        ops
+    }
+
+    fn run(layout: &Layout, co: &TwistCo, words: Vec<u64>) -> Result<(), String> {
+        let mut rng = XofRng::from_seed([1; 32]);
+        let mut t = BinTranscript::new(b"twist-spine");
+        let mut p = SpineProver::commit(layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let proof = p.run(co, &mut rng, &mut t).map_err(|e| format!("prover: {e:?}"))?;
+        let opening = p.open(&mut t).unwrap();
+        let mut t = BinTranscript::new(b"twist-spine");
+        let mut v = SpineVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        v.run(co, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
+        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+    }
+
+    /// The Twist verifier's own rejection, before the opening is looked at.
+    fn rejected() -> Result<(), String> {
+        Err(format!("{:?}", SpineError::Coprocessor(dsig_twist::TwistError::MainSumcheck)))
+    }
+
+    fn table(layout: &Layout, co: &TwistCo, w: &TwistWitness) -> Vec<u64> {
+        let mut words = vec![0u64; layout.words()];
+        co.fill(layout, w, &mut words).unwrap();
+        words
+    }
+
+    #[test]
+    fn a_consistent_trace_on_the_spine_verifies_and_forgeries_do_not() {
+        let (layout, co) = system();
+        let (w, _) = TwistWitness::execute_ops(&co.params, &co.init, &ops()).unwrap();
+        run(&layout, &co, table(&layout, &co, &w)).unwrap();
+
+        // A wrong read value: cycle 9 reads cell 1 and claims one flipped bit (the cycle still
+        // writes its read value back, so the forged value is also what later cycles would see).
+        let mut bad = w.clone();
+        bad.rv[9] ^= 1 << 17;
+        bad.wv[9] = bad.rv[9];
+        assert_eq!(run(&layout, &co, table(&layout, &co, &bad)), rejected());
+
+        // A stale read: cycle 24 reads cell 7 after its second write and returns the first value.
+        let mut bad = w.clone();
+        assert_eq!((bad.ra[24], bad.rv[24]), (7, !7u64));
+        bad.rv[24] = 0x0101_0101_0101_0101 * 8;
+        assert_eq!(run(&layout, &co, table(&layout, &co, &bad)), rejected());
+
+        // A forged initial memory: cycle 8 would read cell 0 as its first value even if cell 0
+        // had never been written; make the trace skip that write and keep the read.
+        let mut forged = ops();
+        forged[0] = Op::Read(15);
+        let (mut bad, _) = TwistWitness::execute_ops(&co.params, &co.init, &forged).unwrap();
+        assert_eq!((bad.ra[8], bad.rv[8]), (0, 0));
+        bad.rv[8] = 0x0101_0101_0101_0101;
+        bad.wv[8] = bad.rv[8];
+        bad.inc[8] = bad.wv[8];
+        assert_eq!(run(&layout, &co, table(&layout, &co, &bad)), rejected());
+        // The same trace is accepted by a verifier told that cell 0 starts with that value.
+        let mut image = vec![0u64; 16];
+        image[0] = 0x0101_0101_0101_0101;
+        let told = TwistCo { init: Init::Image(image), ..co.clone() };
+        let (w2, _) = TwistWitness::execute_ops(&told.params, &told.init, &forged).unwrap();
+        assert_eq!(w2.rv[8], 0x0101_0101_0101_0101);
+        run(&layout, &told, table(&layout, &told, &w2)).unwrap();
+
+        // One flipped address bit of the table: the read is then of another cell.
+        let mut words = table(&layout, &co, &w);
+        let p = co.position(&layout, ColumnId::Ra(2), 10, 0);
+        words[p / 64] ^= 1 << (p % 64);
+        assert_eq!(run(&layout, &co, words), rejected());
+    }
+}

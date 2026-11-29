@@ -12,6 +12,7 @@ dsig-binfield = { path = "../dsig-binfield" }
 dsig-piop = { path = "../dsig-piop" }
 dsig-keccak-gkr = { path = "../dsig-keccak-gkr" }
 dsig-ring-switch = { path = "../dsig-ring-switch" }
+dsig-twist = { path = "../dsig-twist" }
 
 [dev-dependencies]
 dsig-realcrypto = { path = "../dsig-realcrypto" }

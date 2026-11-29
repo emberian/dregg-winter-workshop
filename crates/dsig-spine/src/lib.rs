@@ -12,6 +12,7 @@
 //! * [`wiring`]: public copy and constant constraints between table positions.
 //! * [`piop`]: a `dsig-piop` descriptor whose committed columns are bit columns of a segment,
 //!   its `Ext5` evaluation claims bridged by [`dsig_ring_switch::bitz_bridge`].
+//! * [`twist`]: the read/write memory argument of `dsig-twist` on columns of the table.
 //! * [`keccak`], [`ext5`]: the Keccak-GKR and a bare `Ext5` evaluation claim as coprocessors;
 //!   together they are `dsig_ring_switch::seam::prove_keccak_bitz`.
 //!
@@ -29,6 +30,7 @@ pub mod keccak;
 pub mod layout;
 pub mod piop;
 pub mod spine;
+pub mod twist;
 pub mod wiring;
 
 pub use layout::{Layout, LayoutError, SegId, Segment};

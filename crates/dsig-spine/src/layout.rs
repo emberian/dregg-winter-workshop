@@ -109,6 +109,17 @@ impl Layout {
         z
     }
 
+    /// [`Layout::lift`] for the aligned sub-cube of segment `id` that has `point.len()` variables
+    /// and index `sub` among the sub-cubes of that size: the segment's remaining variables are
+    /// fixed to the bits of `sub`.
+    pub fn lift_sub(&self, id: SegId, point: &[BinExt], sub: usize) -> Vec<BinExt> {
+        let s = &self.segments[id.0];
+        assert!(point.len() <= s.vars && sub < 1 << (s.vars - point.len()), "sub-cube inside the segment");
+        let mut z = point.to_vec();
+        z.extend((0..s.vars - point.len()).map(|i| BinExt::from_bit((sub >> i) & 1 == 1)));
+        self.lift(id, &z)
+    }
+
     /// The word range of segment `id` in the packed table.
     pub fn word_range(&self, id: SegId) -> core::ops::Range<usize> {
         let s = &self.segments[id.0];
