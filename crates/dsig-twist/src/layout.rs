@@ -88,6 +88,12 @@ impl CommittedTrace {
     pub fn commitment(&self) -> &BinCommitment {
         self.state.commitment()
     }
+
+    /// Open column claims against the committed table, continuing the transcript `t`.
+    pub fn open(&self, claims: &[ColumnClaim], t: &mut BinTranscript) -> Result<BinPcsProof, BinPcsError> {
+        let table_claims: Vec<_> = claims.iter().map(|c| self.layout.table_claim(c)).collect();
+        pcs::open(&self.pcs, &self.state, &table_claims, t)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,7 +122,8 @@ fn pcs_params(layout: &Layout, target: BinTarget) -> Result<BinPcsParams, Commit
     .map_err(CommittedError::Pcs)
 }
 
-fn transcript(commitment: &BinCommitment) -> BinTranscript {
+/// The transcript of the committed instantiation, with the commitment absorbed.
+pub fn transcript(commitment: &BinCommitment) -> BinTranscript {
     let mut t = BinTranscript::new(b"dsig-twist/committed/v1");
     t.absorb_digest(b"twist/commitment", &commitment.root);
     t
@@ -139,8 +146,7 @@ pub fn prove_committed(
 ) -> Result<CommittedProof, CommittedError> {
     let mut t = transcript(committed.commitment());
     let (twist, claims) = prove(params, init, w, &mut t).map_err(CommittedError::Twist)?;
-    let table_claims: Vec<_> = claims.iter().map(|c| committed.layout.table_claim(c)).collect();
-    let opening = pcs::open(&committed.pcs, &committed.state, &table_claims, &mut t).map_err(CommittedError::Pcs)?;
+    let opening = committed.open(&claims, &mut t).map_err(CommittedError::Pcs)?;
     Ok(CommittedProof { twist, opening })
 }
 
