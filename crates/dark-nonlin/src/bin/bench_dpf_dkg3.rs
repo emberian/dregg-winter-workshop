@@ -35,8 +35,8 @@ fn main() {
     let json = arg("--json");
     let g = AesGgm::new();
     let shapes = [
-        ("quad256", Shape { k_bits: 8, frac_bits: 14, payload_len: 3, mac_payload: false }),
-        ("exp4096", Shape { k_bits: 12, frac_bits: 10, payload_len: 3, mac_payload: false }),
+        ("quad256", Shape { k_bits: 8, frac_bits: 14, payload_len: 3, mac_payload: false, u_hi_bits: 0 }),
+        ("exp4096", Shape { k_bits: 12, frac_bits: 10, payload_len: 3, mac_payload: false, u_hi_bits: 0 }),
     ];
     let mut rows = Vec::new();
     for (name, sh) in shapes {

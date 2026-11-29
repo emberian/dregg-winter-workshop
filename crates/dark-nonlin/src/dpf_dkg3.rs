@@ -65,11 +65,13 @@ pub struct Shape {
     /// Append `k (1, r_low, ..., r_low^d)` to the payload, `k` additively shared by the evaluators
     /// (`Seeds::*::mac_key_share`): a MAC-carrying payload of length `2 (d + 1)`.
     pub mac_payload: bool,
+    /// Extra random bits above the mask: [`GateShare::u_fp`] is `u0 + 2^R (1 + U)` with `U` on these bits.
+    pub u_hi_bits: usize,
 }
 
 impl Shape {
     pub fn of(t: &VecSplineTable) -> Self {
-        Self { k_bits: t.k_bits, frac_bits: t.frac_bits, payload_len: t.payload_len(), mac_payload: false }
+        Self { k_bits: t.k_bits, frac_bits: t.frac_bits, payload_len: t.payload_len(), mac_payload: false, u_hi_bits: 0 }
     }
     /// Payload length of the generated keys.
     pub fn key_payload_len(&self) -> usize {
@@ -77,6 +79,10 @@ impl Shape {
     }
     pub fn ring_bits(&self) -> usize {
         self.k_bits + self.frac_bits
+    }
+    /// Mask bits plus the extra high bits of `u`.
+    pub fn total_bits(&self) -> usize {
+        self.ring_bits() + self.u_hi_bits
     }
     fn depth(&self) -> usize {
         self.k_bits - VDPF_LEAF_BITS
@@ -87,10 +93,12 @@ impl Shape {
     /// Bits that need `Fp61` arithmetic shares: all of them (`r_low`, the leaf-slot bits, and the `Fp61` share of
     /// `u0 = r_low - 2^F alpha` in [`GateShare::r_fp`]).
     fn fp_bits(&self) -> usize {
-        self.ring_bits()
+        self.total_bits()
     }
     fn check(&self) {
         assert!(self.k_bits >= VDPF_LEAF_BITS && self.k_bits <= 20 && self.ring_bits() <= 32);
+        // u = u0 + 2^R (1 + U) must stay below p61: 2^R + 2^(R + H) <= 2^60.
+        assert!(self.ring_bits() + self.u_hi_bits <= 60);
         assert!((2..=4).contains(&self.payload_len));
     }
     /// `OLE` dimensions per gate, in protocol order.
@@ -107,6 +115,8 @@ impl Shape {
         if self.mac_payload {
             v.push((1, l)); // k_A (x) beta_B
             v.push((l, 1)); // beta_A (x) k_B
+            v.push((1, 1)); // k_A u_B
+            v.push((1, 1)); // u_A k_B
         }
         v.push((S, le));
         v.push((le, S));
@@ -132,6 +142,11 @@ pub struct GateShare {
     pub r_share: u32,
     /// `Fp61` share of the signed integer `u0 = r_low - 2^F alpha` (`|u0| < 2^R`, `u0 = r mod 2^R`).
     pub r_fp: u64,
+    /// `Fp61` share of `u = u0 + 2^R (1 + U)`, `U` on `u_hi_bits` fresh bits: an integer in `[1, 2^(R+H) + 2^R)`
+    /// whose low `R` bits are the mask.
+    pub u_fp: u64,
+    /// With `mac_payload`: share of `k u` (`k` the payload MAC key); the holder adds its `Delta_d` share times `u`.
+    pub u_mac_base: u64,
 }
 
 // ------------------------------------------------------------------------------------------------------
@@ -253,7 +268,7 @@ struct CorrB {
 fn corr_a_local(pk: &PairKeys, sh: &Shape, gate: u64) -> CorrA {
     let mut c = CorrA::default();
     let mut xb = Xof::new(&pk.bits, gate);
-    for i in 0..sh.ring_bits() {
+    for i in 0..sh.total_bits() {
         c.bit_u.push(xb.bit());
         c.bit_z.push(xb.u128());
         c.bit_su.push(xb.u128());
@@ -282,7 +297,7 @@ fn corr_a_local(pk: &PairKeys, sh: &Shape, gate: u64) -> CorrA {
 fn corr_b_local(pk: &PairKeys, sh: &Shape, gate: u64) -> CorrB {
     let mut c = CorrB::default();
     let mut xb = Xof::new(&pk.bits, gate);
-    for _ in 0..sh.ring_bits() {
+    for _ in 0..sh.total_bits() {
         c.bit_v.push(xb.bit());
     }
     let mut xo = Xof::new(&pk.ole, gate);
@@ -299,7 +314,7 @@ fn corr_b_local(pk: &PairKeys, sh: &Shape, gate: u64) -> CorrB {
 
 /// H completes both sides: B's product shares and OT pad, A's OT pad. Returns the bytes for A and for B.
 fn helper_gate(a: &CorrA, b: &CorrB, sh: &Shape, to_a: &mut Vec<u8>, to_b: &mut Vec<u8>) {
-    for i in 0..sh.ring_bits() {
+    for i in 0..sh.total_bits() {
         let v = b.bit_v[i] as u128;
         let uv = (a.bit_u[i] as u128) * v;
         to_b.extend_from_slice(&uv.wrapping_sub(a.bit_z[i]).to_le_bytes());
@@ -325,7 +340,7 @@ fn helper_gate(a: &CorrA, b: &CorrB, sh: &Shape, to_a: &mut Vec<u8>, to_b: &mut 
 }
 
 fn helper_bytes_b(sh: &Shape) -> usize {
-    32 * sh.ring_bits() + 16 * sh.fp_bits() + 16 * sh.ole_dims().iter().map(|(p, q)| p * q).sum::<usize>() + 16 * sh.depth()
+    32 * sh.total_bits() + 16 * sh.fp_bits() + 16 * sh.ole_dims().iter().map(|(p, q)| p * q).sum::<usize>() + 16 * sh.depth()
 }
 
 pub(crate) fn read_u128(b: &[u8], off: &mut usize) -> u128 {
@@ -473,7 +488,7 @@ impl Ev {
     /// Commodity bit products: `x_i y_i` shares in `Z_{2^128}` (all bits) and `Fp61` (first `fp_bits`).
     #[allow(clippy::type_complexity)]
     fn bit_products(&self, chan: &mut impl Chan3, mine: &[Vec<bool>]) -> (Vec<Vec<u128>>, Vec<Vec<u64>>) {
-        let r = self.sh.ring_bits();
+        let r = self.sh.total_bits();
         let masked: Vec<bool> = (0..self.n).flat_map(|g| (0..r).map(move |i| (g, i))).map(|(g, i)| mine[g][i] ^ self.corr[g].bit_mask[i]).collect();
         let other = unpack_bits(&self.swap(chan, pack_bits(&masked)), self.n * r);
         let mut s64 = Vec::with_capacity(self.n);
@@ -544,7 +559,7 @@ pub struct DkgAbort;
 /// `2 / p61` per `Fp61` batch, and, for a `Z_{2^128}` error that changes the mask mod `2^R`, at most `2^-(128 - R)`.
 fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64) -> Result<(), DkgAbort> {
     let sh = ev.sh;
-    let (r, fpb, dims) = (sh.ring_bits(), sh.fp_bits(), sh.ole_dims());
+    let (r, fpb, dims) = (sh.total_bits(), sh.fp_bits(), sh.ole_dims());
     let key = derive_key(with_peer, "sacrifice");
     let (mut res_ring, mut res_fp) = (0u128, 0u64);
     let mut chs = Vec::with_capacity(ev.n);
@@ -657,7 +672,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
             });
         } else {
             let mut c = corr_b_local(&pk, &sh, gate);
-            for i in 0..r {
+            for i in 0..sh.total_bits() {
                 c.bit_z.push(read_u128(&from_h, &mut off));
                 c.bit_sz.push(read_u128(&from_h, &mut off));
                 if i < sh.fp_bits() {
@@ -699,7 +714,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     let mut sel_masks: Vec<Vec<[u8; 16]>> = Vec::with_capacity(n);
     for gi in 0..n as u64 {
         let mut xo = Xof::new(&own_key, base + gi);
-        bits.push((0..r).map(|_| xo.bit()).collect::<Vec<bool>>());
+        bits.push((0..sh.total_bits()).map(|_| xo.bit()).collect::<Vec<bool>>());
         roots.push(split_t(xo.block()).0);
         sel_masks.push((0..depth).map(|_| xo.block()).collect());
     }
@@ -714,6 +729,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     let rmask: u128 = (1u128 << r) - 1;
     let mut r_share = Vec::with_capacity(n);
     let mut r_fp = Vec::with_capacity(n);
+    let mut u_fp: Vec<u64> = Vec::with_capacity(n);
     let mut lpow: Vec<Vec<u64>> = Vec::with_capacity(n);
     let mut slot_bits: Vec<[u64; 3]> = Vec::with_capacity(n);
     for gi in 0..n {
@@ -734,6 +750,13 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
             u0 = fp61_sub(u0, fp61_mul(arithfp(gi, f + j), 1u64 << (f + j)));
         }
         r_fp.push(u0);
+        let mut uu = u0;
+        let mut hi = is_a as u64;
+        for j in 0..sh.u_hi_bits {
+            hi = fp61_add(hi, fp61_mul(arithfp(gi, r + j), 1u64 << j));
+        }
+        uu = fp61_add(uu, fp61_mul(hi, 1u64 << r));
+        u_fp.push(uu);
         let mut pw = vec![1u64; deg + 1];
         for m in 1..=deg {
             pw[m] = fp61_mul(pw[m - 1], lv);
@@ -792,7 +815,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
 
     // 3. Triple product b0 b1 b2 = p01 * b2.
     // (and, for a MAC-carrying payload, k beta = k_A beta_A + k_B beta_B + OLE(k_A, beta_B) + OLE(beta_A, k_B)).
-    let per3 = if sh.mac_payload { 4 } else { 2 };
+    let per3 = if sh.mac_payload { 6 } else { 2 };
     let mut items = Vec::new();
     for gi in 0..n {
         let (p01, b2) = (mono[gi][3], mono[gi][4]);
@@ -801,9 +824,12 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
         if sh.mac_payload {
             items.push((gi, n_pow + 8, if is_a { vec![kshare] } else { beta[gi].clone() }));
             items.push((gi, n_pow + 9, if is_a { beta[gi].clone() } else { vec![kshare] }));
+            items.push((gi, n_pow + 10, vec![if is_a { kshare } else { u_fp[gi] }]));
+            items.push((gi, n_pow + 11, vec![if is_a { u_fp[gi] } else { kshare }]));
         }
     }
     let res = ev.oles(chan, &items);
+    let mut u_mac: Vec<u64> = Vec::with_capacity(n);
     for gi in 0..n {
         let rr = &res[per3 * gi..per3 * (gi + 1)];
         let (p01, b2) = (mono[gi][3], mono[gi][4]);
@@ -811,6 +837,9 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
         if sh.mac_payload {
             let kb: Vec<u64> = (0..l).map(|m| fp61_add(fp61_mul(kshare, beta[gi][m]), fp61_add(rr[2][m], rr[3][m]))).collect();
             beta[gi].extend(kb);
+            u_mac.push(fp61_add(fp61_mul(kshare, u_fp[gi]), fp61_add(rr[4][0], rr[5][0])));
+        } else {
+            u_mac.push(0);
         }
     }
     // One-hot over the leaf slots: e[s] = prod_i (s_i ? b_i : 1 - b_i), expanded over the monomials.
@@ -842,7 +871,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
         .collect();
 
     // 4. T0 = onehot (x) beta.
-    let o_t0 = n_pow + 8 + if sh.mac_payload { 2 } else { 0 };
+    let o_t0 = n_pow + 8 + if sh.mac_payload { 4 } else { 0 };
     let mut items = Vec::new();
     for gi in 0..n {
         if is_a {
@@ -1017,6 +1046,8 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
                 },
                 r_share: r_share[gi],
                 r_fp: r_fp[gi],
+                u_fp: u_fp[gi],
+                u_mac_base: u_mac[gi],
             }
         })
         .collect())
@@ -1151,10 +1182,10 @@ mod tests {
     }
 
     const SHAPES: [Shape; 4] = [
-        Shape { k_bits: 8, frac_bits: 14, payload_len: 3, mac_payload: false },  // quad256 (every 3-proc table but exp)
-        Shape { k_bits: 12, frac_bits: 10, payload_len: 3, mac_payload: false }, // the 3-proc exp table
-        Shape { k_bits: 6, frac_bits: 12, payload_len: 4, mac_payload: false },  // cubic64
-        Shape { k_bits: 3, frac_bits: 4, payload_len: 2, mac_payload: false },   // depth 0: the leaf alone
+        Shape { k_bits: 8, frac_bits: 14, payload_len: 3, mac_payload: false, u_hi_bits: 0 },  // quad256 (every 3-proc table but exp)
+        Shape { k_bits: 12, frac_bits: 10, payload_len: 3, mac_payload: false, u_hi_bits: 0 }, // the 3-proc exp table
+        Shape { k_bits: 6, frac_bits: 12, payload_len: 4, mac_payload: false, u_hi_bits: 0 },  // cubic64
+        Shape { k_bits: 3, frac_bits: 4, payload_len: 2, mac_payload: false, u_hi_bits: 0 },   // depth 0: the leaf alone
     ];
 
     #[test]
@@ -1261,7 +1292,7 @@ mod tests {
             let (per, _) = helper_layout_b(&sh, 0);
             let n_pow = sh.degree() * (sh.degree() - 1) / 2;
             // 1 x 1 OLEs before the k (x) beta block, each followed by its shadow.
-            let o = per + helper_offset_b_bit_product(&sh, sh.ring_bits()) + 16 * (n_pow + 8) + 8;
+            let o = per + helper_offset_b_bit_product(&sh, sh.total_bits()) + 16 * (n_pow + 8) + 8;
             let v = fp61_add(u64::from_le_bytes(to_b[o..o + 8].try_into().unwrap()), 1);
             to_b[o..o + 8].copy_from_slice(&v.to_le_bytes());
         };
@@ -1279,6 +1310,30 @@ mod tests {
             assert_eq!(full[..kk].iter().filter(|&&v| v != 0).count(), 1);
             let ok = (0..l).all(|m| full[(l + m) * kk + alpha] == fp61_mul(k, full[m * kk + alpha]));
             assert_eq!(ok, gi != 1, "gate {gi}");
+        }
+    }
+
+    /// `u_fp` is an integer in `[1, 2^(R+H) + 2^R)` with low `R` bits equal to the mask, its high part is random,
+    /// and `u_mac_base` reconstructs `k u`.
+    #[test]
+    fn u_pad_and_its_mac_base() {
+        for &base_sh in &SHAPES[..3] {
+            let sh = Shape { mac_payload: true, u_hi_bits: 60 - base_sh.ring_bits(), ..base_sh };
+            let sd = seeds(60);
+            let k = fp61_add(sd.ka, sd.kb);
+            let n = 32;
+            let (oa, ob, _) = run_local(sh, 3, n, sd);
+            let rmask = (1u64 << sh.ring_bits()) - 1;
+            let mut highs = std::collections::BTreeSet::new();
+            for gi in 0..n {
+                let u = fp61_add(oa[gi].u_fp, ob[gi].u_fp);
+                assert!(u >= 1 && u < (1u64 << 60) + (1u64 << sh.ring_bits()), "shape {sh:?} gate {gi}: u = {u}");
+                let r = (oa[gi].r_share as u64 + ob[gi].r_share as u64) & rmask;
+                assert_eq!(u & rmask, r, "shape {sh:?} gate {gi}");
+                assert_eq!(fp61_add(oa[gi].u_mac_base, ob[gi].u_mac_base), fp61_mul(k, u), "shape {sh:?} gate {gi}");
+                highs.insert(u >> sh.ring_bits());
+            }
+            assert!(highs.len() >= n - 1, "high parts repeat");
         }
     }
 
@@ -1399,7 +1454,7 @@ mod tests {
         let n = 3;
         let cheat = |to_b: &mut Vec<u8>| {
             let (per, _) = helper_layout_b(&sh, 0);
-            let o = per + helper_offset_b_bit_product(&sh, sh.ring_bits());
+            let o = per + helper_offset_b_bit_product(&sh, sh.total_bits());
             let v = fp61_add(u64::from_le_bytes(to_b[o..o + 8].try_into().unwrap()), 1);
             to_b[o..o + 8].copy_from_slice(&v.to_le_bytes());
         };
