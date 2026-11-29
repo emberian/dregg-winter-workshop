@@ -16,8 +16,12 @@ tool.
 `guardrailTurn_step` composes this with `turnRel_sound`: under a well-formed policy, an in-range
 score and cost and the state invariant, the integer `step` succeeds, the successor committed by
 the descriptor is the specified one, and the public tier bit is `tierOf` of the new fast
-average. The state invariant is not a consequence of one turn: it holds of genesis states
-(all counters zero) and every turn re-establishes it for the successor.
+average. The state invariant is a hypothesis: the turn gates range-check the successor's
+averages, spend and epoch but not the committed predecessor's, so a lone satisfying assignment
+may commit, say, `epoch = p61 - 1` (then `epoch + 1` wraps to `0` and `TurnRel` still holds).
+The invariant reaches a turn's predecessor only through the state commitment: genesis commits
+zero counters, and this theorem shows each turn's successor satisfies it. Carrying that across
+turns needs the `hash_io` bus and the binding of the commitment, which this file does not prove.
 
 Not covered here: the `perm` table (that each hash row computes `permute`), the `hash_io` and
 `merkle_chain` buses (that the committed, nullifier, slope and successor values are those
@@ -559,8 +563,8 @@ theorem guardrailTurn_step {pub w : TableAssignment} {tool : Nat}
 
 /-! ## Teeth
 
-The numbers are those of the turn fixture of the Rust envelope tests: `alpha_f = 26214`, a fast
-average of `30000` and a score of `40000`, for which `ewmaNext 26214 30000 40000 = 33999`. -/
+The numbers are those of the unit-test fixture in `guardrail_envelope.rs`: `alpha_f = 26214`, a
+fast average of `30000` and a score of `40000`, for which `ewmaNext 26214 30000 40000 = 33999`. -/
 
 theorem bitsZ_bounds : ∀ l : List Int, (∀ x ∈ l, x = 0 ∨ x = 1) →
     0 ≤ bitsZ l ∧ bitsZ l < 2 ^ l.length

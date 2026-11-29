@@ -1,11 +1,13 @@
 //! Cold and warm cost of a guardrail turn, and of loading the pinned turn descriptor.
 //!
-//! `guardrail_cold_turn turn` proves and verifies three turns in a fresh process, the first one
-//! before anything else has run. `guardrail_cold_turn load` times the steps of loading the turn
+//! `guardrail_cold_turn turn` proves and verifies three turns in a fresh process; the first proof
+//! runs before any other proof and before any descriptor is loaded. `guardrail_cold_turn load` times the steps of loading the turn
 //! descriptor, first cold and then as a median over repeated loads.
 //!
-//! Run with `cargo run --release -p dsig-agg --example guardrail_cold_turn -- turn` (or `load`).
+//! Run with `cargo run --release -p dsig-agg --example guardrail_cold_turn -- turn` (or `load`);
+//! `DSIG_THREADS` sets the prover's worker threads.
 
+use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use dsig_agg::guardrail_envelope::{Accumulator, AgentState, CallTerms, Policy, prove_turn, verify_turn};
@@ -21,7 +23,7 @@ fn parse_pin(hex: &str) -> [u8; 32] {
 
 fn time<T>(f: impl FnOnce() -> T) -> (T, Duration) {
     let t = Instant::now();
-    let out = f();
+    let out = black_box(f());
     (out, t.elapsed())
 }
 
@@ -67,12 +69,12 @@ fn load() {
         assert_eq!(r.unwrap_err(), DescriptorError::PinMismatch);
         t
     });
-    let decode_t = median(|| time(|| dcbor::decode(TURN_CBOR).unwrap()).1);
+    let decode_t = median(|| time(|| dcbor::decode(black_box(TURN_CBOR)).unwrap()).1);
     let cbor = dcbor::decode(TURN_CBOR).unwrap();
     let encode_t = median(|| {
         time(|| {
             let mut again = Vec::with_capacity(TURN_CBOR.len());
-            dcbor::encode(&cbor, &mut again);
+            dcbor::encode(black_box(&cbor), &mut again);
             again
         })
         .1
