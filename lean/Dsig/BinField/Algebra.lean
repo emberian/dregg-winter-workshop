@@ -115,6 +115,9 @@ def powBin [CommRingOps R] (a : R) (e : Nat) : R := powGo (e.log2 + 1) a e one
 
 variable [LawfulCommRing R]
 
+theorem mul_left_comm' (a b c : R) : mul a (mul b c) = mul b (mul a c) := by
+  rw [← mul_assoc, mul_comm a b, mul_assoc]
+
 theorem npow_add (a : R) (m n : Nat) : npow a (m + n) = mul (npow a m) (npow a n) := by
   induction m with
   | zero => rw [Nat.zero_add]; exact (one_mul _).symm
@@ -187,10 +190,6 @@ def lprod [CommRingOps R] : List R → R
   | a :: l => mul a (lprod l)
 
 variable [LawfulIntegralDomain R] [DecidableEq R]
-
-omit [DecidableEq R] in
-theorem mul_left_comm' (a b c : R) : mul a (mul b c) = mul b (mul a c) := by
-  rw [← mul_assoc, mul_comm a b, mul_assoc]
 
 theorem lprod_erase : ∀ {l : List R} {x : R}, x ∈ l → lprod l = mul x (lprod (l.erase x))
   | [], _, h => absurd h (List.not_mem_nil)
