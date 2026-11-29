@@ -41,8 +41,8 @@ open Lean Meta Elab Command
 def modelAssumptions : List (Name × String) :=
   [(``Hfhss.ConcreteSecurity.RealLog,
     "RealLog K: an ordered field with log2 (additive and strictly increasing on positives, log2 2 = 1), "
-      ++ "exp2 (positive, log2 (exp2 x) = x), and pi, e within 1e-15. The reals satisfy it; no instance "
-      ++ "is constructed here.")]
+      ++ "exp2 (positive, log2 (exp2 x) = x), and pi, e within 1e-15. Instantiated at the reals in "
+      ++ "lean-real/HfhssReal/RealLog.lean, where every row below is restated without it.")]
 
 /-- Cost-model definitions, with the source of the formula. -/
 def costModels : List (Name × String) :=
@@ -245,7 +245,7 @@ elab "#concrete_security_audit" : command => do
 end Hfhss.ConcreteSecurity.Audit
 
 /--
-info: model assumption RealLog: RealLog K: an ordered field with log2 (additive and strictly increasing on positives, log2 2 = 1), exp2 (positive, log2 (exp2 x) = x), and pi, e within 1e-15. The reals satisfy it; no instance is constructed here.
+info: model assumption RealLog: RealLog K: an ordered field with log2 (additive and strictly increasing on positives, log2 2 = 1), exp2 (positive, log2 (exp2 x) = x), and pi, e within 1e-15. Instantiated at the reals in lean-real/HfhssReal/RealLog.lean, where every row below is restated without it.
 cost model Lattice.logDelta: GSA root-Hermite factor delta(beta) (Chen 2013), block sizes beta >= 50
 cost model Lattice.primalSucceeds: primal uSVP success condition (ADPS16), Kannan embedding rescaled by sigma_e/sigma_s
 cost model Lattice.dualCost: dual distinguisher, eps = 2^c exp(-2 pi^2 tau^2), 2^(0.2075 beta) vectors per sieve
