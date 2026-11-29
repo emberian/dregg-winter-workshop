@@ -21,11 +21,20 @@ is the sum of two ternary components, one co-held with each peer (both expanded 
    value (`fingerprint_tau_forgery`), and of the `|F|^τ` tuples of `j`-th coordinates at most one
    accepts all columns (`fingerprint_tau_forgery_count`). `fingerprint_tau8_forgery_f229` instantiates
    `τ = 8` over `GF(229)`, the smallest prime factor of `Q5`: at most one of `229^8 > 2^62` tuples.
+   The check itself runs over `Z_Q5`; that statement is item 3.
    A key that the publisher knows gives no bound: for `ξ = [k₀, k₁]` with `k₀ ≠ 0` the nonzero
    deviation `[k₁, -k₀]` has fingerprint `0` and passes the check (`tooth_fingerprint_known_key`,
    over `GF(229)` `tooth_fingerprint_known_key_f229`).
-3. **Reduction to a prime factor.** An error that is nonzero modulo `Q5` is nonzero modulo one of the
-   five primes (`crt5_nonzero`); `q5_factorisation`, `tau8_exceeds_2_pow_62`.
+3. **Forgery over `Z_Q5`.** An error that is nonzero modulo `Q5` is nonzero modulo one of the
+   five primes (`crt5_nonzero`); `q5_factorisation`, `tau8_exceeds_2_pow_62`. Acceptance modulo `Q5`
+   implies acceptance modulo that prime `p`, which fixes `ξ_j mod p`, so if `e_j ≢ 0 (mod Q5)` at
+   most `Q5 / p ≤ Q5 / 229` of the keys `ξ_j ∈ [0, Q5)` accept (`fingerprint_forgery_mod_prime`,
+   `fingerprint_forgery_zq5`, which consumes `crt5_nonzero`). Of the `Q5^τ` tuples of `j`-th
+   coordinates of `τ` independent columns at most `(Q5 / 229)^τ` accept
+   (`fingerprint_tau_forgery_zq5`, from the product count `finCount_tuple_le`); at `τ = 8` this is a
+   fraction `229^-8 < 2^-62` (`fingerprint_tau8_forgery_zq5`, `zq5_tau8_fraction`). The deviation
+   `e = [Q5]`, nonzero but `≡ 0 (mod Q5)`, is accepted by every key
+   (`tooth_fingerprint_zq5_multiple`).
 4. **Flooding.** The client rounds with `roundQ Δ q x = (x + q) / Δ`, `Δ = 4 q`, where `/` on `Int`
    is `Int.ediv`; for `Δ > 0` this is the floor quotient (`roundQ_eq_fdiv`). The bias term of the
    implementation cancels and is left out. If `|e| + 6 B < q` and six flood terms have `|φ_i| ≤ B`,
@@ -292,7 +301,9 @@ theorem f229_card : f229.card = 229 := rfl
 theorem tau8_exceeds_2_pow_62 : 2 ^ 62 < 229 ^ 8 := by decide
 
 /-- **Eight key columns over `GF(229)`**: at most one of the `229^8 > 2^62` tuples of `j`-th key
-    coordinates makes all eight columns accept a deviation with `e_j ≠ 0`. -/
+    coordinates makes all eight columns accept a deviation with `e_j ≠ 0`. This is the prime-field
+    model; the statement over `Z_Q5`, where the check runs, is `fingerprint_tau_forgery_zq5`
+    (`fingerprint_tau8_forgery_zq5` at `τ = 8`), which consumes `crt5_nonzero`. -/
 theorem fingerprint_tau8_forgery_f229 (e : List (Fin 229)) (ξ : Fin 8 → List (Fin 229))
     (c : Fin 8 → Fin 229) (j : Nat) (he : e.getD j f229.zero ≠ f229.zero)
     (hj : ∀ k, j < (ξ k).length) :
@@ -352,6 +363,292 @@ theorem crt5_nonzero (e : Int) (h : e % 771400770593 ≠ 0) :
       · exact Or.inr (Or.inr (Or.inl h3))
     · exact Or.inr (Or.inl h2)
   · exact Or.inl h1
+
+/-! ### Fingerprint forgery over `Z_Q5`
+
+The check runs over `Z_Q5`, which is not a field. Acceptance modulo `Q5` implies acceptance modulo
+every prime factor `p`, and modulo a prime `p` with `e_j ≢ 0` the accepted keys share one residue. -/
+
+/-- Inner product of two integer lists (truncated to the shorter one). -/
+def dotInt : List Int → List Int → Int
+  | x :: xs, y :: ys => x * y + dotInt xs ys
+  | _, _ => 0
+
+/-- As a function of the `j`-th key coordinate, the integer fingerprint is affine with slope `e_j`. -/
+theorem dotInt_set : ∀ (e ξ : List Int) (j : Nat), j < e.length → j < ξ.length →
+    ∃ b, ∀ x, dotInt e (ξ.set j x) = e.getD j 0 * x + b
+  | [], _, _, h, _ => by simp at h
+  | _ :: _, [], _, _, h => by simp at h
+  | _ :: ys, _ :: ks, 0, _, _ => ⟨dotInt ys ks, fun _ => rfl⟩
+  | y :: ys, k :: ks, j + 1, h1, h2 => by
+    obtain ⟨b, hb⟩ := dotInt_set ys ks j (by simpa using h1) (by simpa using h2)
+    refine ⟨y * k + b, fun x => ?_⟩
+    show y * k + dotInt ys (ks.set j x) = ys.getD j 0 * x + (y * k + b)
+    rw [hb x, Int.add_left_comm]
+
+/-- Cancellation modulo `p`, where `p` is prime in the form "every `0 < a < p` is coprime to `p`". -/
+theorem int_emod_prime_cancel (p : Nat) (hp1 : 1 < p)
+    (hprime : ∀ a, a < p → 0 < a → Nat.gcd a p = 1) (a d : Int)
+    (ha : a % (p : Int) ≠ 0) (h : (a * d) % (p : Int) = 0) : d % (p : Int) = 0 := by
+  have hd : (p : Int) ∣ a * d := Int.dvd_of_emod_eq_zero h
+  rw [Int.ofNat_dvd_left, Int.natAbs_mul] at hd
+  have hna : a.natAbs % p ≠ 0 := fun h0 =>
+    ha (Int.emod_eq_zero_of_dvd (Int.ofNat_dvd_left.mpr (Nat.dvd_of_mod_eq_zero h0)))
+  have hcop : Nat.gcd p a.natAbs = 1 := by
+    rw [Nat.gcd_rec]
+    exact hprime _ (Nat.mod_lt _ (by omega)) (Nat.pos_of_ne_zero hna)
+  exact Int.emod_eq_zero_of_dvd (Int.ofNat_dvd_left.mpr (Nat.Coprime.dvd_of_dvd_mul_left hcop hd))
+
+/-- If all accepted indices of `[0, M p)` share one residue modulo `p`, at most `M` are accepted. -/
+theorem finCount_same_residue_le (M p : Nat) (P : Fin (M * p) → Bool)
+    (hP : ∀ i k, P i = true → P k = true → i.val % p = k.val % p) : finCount (M * p) P ≤ M := by
+  rcases Nat.eq_zero_or_pos p with hp | hp
+  · subst hp
+    rw [finCount_cast (Nat.mul_zero M) P]
+    exact Nat.zero_le M
+  · have h := finCount_mul_fiber_bound M p 1 hp P (fun q => by
+      apply finCount_le_one_of_unique
+      intro i k hi hk
+      have hik := hP _ _ hi hk
+      dsimp only at hik
+      rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.add_comm, Nat.add_mul_mod_self_right,
+        Nat.mod_eq_of_lt i.isLt, Nat.mod_eq_of_lt k.isLt] at hik
+      exact Fin.ext hik)
+    rwa [Nat.mul_one] at h
+
+/-- **Fingerprint forgery modulo a composite `N = M p`.** If `p` is a prime factor of `N` and
+    `e_j ≢ 0 (mod p)`, then for every fixing of the other key coordinates and every target `c`, at
+    most `M = N / p` of the `N` values `ξ_j ∈ [0, N)` give `e · ξ ≡ c (mod N)`. -/
+theorem fingerprint_forgery_mod_prime (N M p : Nat) (hN : N = M * p) (hp1 : 1 < p)
+    (hprime : ∀ a, a < p → 0 < a → Nat.gcd a p = 1)
+    (e ξ : List Int) (j : Nat) (c : Int) (hj : j < ξ.length) (he : e.getD j 0 % (p : Int) ≠ 0) :
+    finCount N (fun x => decide (dotInt e (ξ.set j (x.val : Int)) % (N : Int) = c % (N : Int)))
+      ≤ M := by
+  have hej : e.getD j 0 ≠ 0 := fun h0 => he (by rw [h0, Int.zero_emod])
+  obtain ⟨b, hb⟩ := dotInt_set e ξ j (lt_length_of_getD_ne e j 0 hej) hj
+  have hpN : (p : Int) ∣ (N : Int) := ⟨M, by rw [hN, Int.natCast_mul, Int.mul_comm]⟩
+  rw [finCount_cast hN]
+  apply finCount_same_residue_le M p
+  intro x y hx hy
+  simp only [decide_eq_true_eq, hb] at hx hy
+  have hxp := congrArg (· % (p : Int)) hx
+  have hyp := congrArg (· % (p : Int)) hy
+  simp only [Int.emod_emod_of_dvd _ hpN] at hxp hyp
+  have hxy : (e.getD j 0 * ((x.val : Int) - (y.val : Int))) % (p : Int) = 0 := by
+    have hsub : e.getD j 0 * (x.val : Int) + b - (e.getD j 0 * (y.val : Int) + b)
+        = e.getD j 0 * ((x.val : Int) - (y.val : Int)) := by
+      rw [Int.mul_sub]; omega
+    rw [← hsub]
+    exact Int.emod_eq_emod_iff_emod_sub_eq_zero.mp (hxp.trans hyp.symm)
+  have hres := Int.emod_eq_emod_iff_emod_sub_eq_zero.mpr
+    (int_emod_prime_cancel p hp1 hprime _ _ he hxy)
+  rw [← Int.natCast_emod, ← Int.natCast_emod] at hres
+  exact Int.ofNat.inj hres
+
+/-- **Fingerprint forgery over `Z_Q5`.** If `e_j ≢ 0 (mod Q5)`, then for every fixing of the other key
+    coordinates and every target `c`, at most `Q5 / 229` of the `Q5` values `ξ_j ∈ [0, Q5)` give
+    `e · ξ ≡ c (mod Q5)`. By `crt5_nonzero`, `e_j ≢ 0` modulo some prime factor `p ≥ 229`, and
+    `fingerprint_forgery_mod_prime` bounds the count by `Q5 / p ≤ Q5 / 229`. -/
+theorem fingerprint_forgery_zq5 (e ξ : List Int) (j : Nat) (c : Int)
+    (he : e.getD j 0 % 771400770593 ≠ 0) (hj : j < ξ.length) :
+    finCount 771400770593 (fun x =>
+      decide (dotInt e (ξ.set j (x.val : Int)) % 771400770593 = c % 771400770593))
+      ≤ 771400770593 / 229 := by
+  rcases crt5_nonzero _ he with h | h | h | h | h
+  · exact Nat.le_trans (fingerprint_forgery_mod_prime 771400770593 3073309843 251 (by decide)
+      (by decide) (by decide +kernel) e ξ j c hj h) (by decide)
+  · exact Nat.le_trans (fingerprint_forgery_mod_prime 771400770593 3200833073 241 (by decide)
+      (by decide) (by decide +kernel) e ξ j c hj h) (by decide)
+  · exact Nat.le_trans (fingerprint_forgery_mod_prime 771400770593 3227618287 239 (by decide)
+      (by decide) (by decide +kernel) e ξ j c hj h) (by decide)
+  · exact Nat.le_trans (fingerprint_forgery_mod_prime 771400770593 3310732921 233 (by decide)
+      (by decide) (by decide +kernel) e ξ j c hj h) (by decide)
+  · exact Nat.le_trans (fingerprint_forgery_mod_prime 771400770593 3368562317 229 (by decide)
+      (by decide) (by decide +kernel) e ξ j c hj h) (by decide)
+
+theorem q5_div_229 : 771400770593 / 229 = 3368562317 := by decide
+
+/-- Digit `k` of `idx` in the base-`N` decoding of `[0, N ^ τ)` into `τ`-tuples, in the order of
+    `decodeVecE`: coordinate `τ - 1` is `idx % N`. -/
+def zdigit (N : Nat) : Nat → Nat → Nat → Nat
+  | 0, _, _ => 0
+  | τ + 1, idx, k => if k = τ then idx % N else zdigit N τ (idx / N) k
+
+/-- The inverse of `zdigit`: the index of the tuple `d` (coordinates `k < τ`). -/
+def zencode (N : Nat) (d : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | τ + 1 => zencode N d τ * N + d τ
+
+theorem zdigit_lt (N : Nat) (hN : 0 < N) : ∀ τ idx k, zdigit N τ idx k < N
+  | 0, _, _ => hN
+  | τ + 1, idx, k => by
+    simp only [zdigit]
+    split
+    · exact Nat.mod_lt _ hN
+    · exact zdigit_lt N hN τ _ k
+
+theorem zencode_lt (N : Nat) (d : Nat → Nat) : ∀ τ, (∀ k, k < τ → d k < N) → zencode N d τ < N ^ τ
+  | 0, _ => Nat.zero_lt_one
+  | τ + 1, hd => by
+    have ih := zencode_lt N d τ (fun k hk => hd k (by omega))
+    have hτ := hd τ (by omega)
+    have hm : (zencode N d τ + 1) * N ≤ N ^ τ * N := Nat.mul_le_mul_right N ih
+    rw [Nat.succ_mul] at hm
+    show zencode N d τ * N + d τ < N ^ (τ + 1)
+    rw [Nat.pow_succ]
+    omega
+
+theorem zdigit_zencode (N : Nat) (d : Nat → Nat) : ∀ τ, (∀ k, k < τ → d k < N) →
+    ∀ k, k < τ → zdigit N τ (zencode N d τ) k = d k
+  | 0, _, _, hk => absurd hk (Nat.not_lt_zero _)
+  | τ + 1, hd, k, hk => by
+    have hN : 0 < N := Nat.lt_of_le_of_lt (Nat.zero_le _) (hd 0 (by omega))
+    have hτ := hd τ (by omega)
+    simp only [zdigit, zencode]
+    split
+    · next h => subst h; rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hτ]
+    · next h =>
+      rw [Nat.add_comm, Nat.add_mul_div_right _ _ hN, Nat.div_eq_of_lt hτ, Nat.zero_add]
+      exact zdigit_zencode N d τ (fun k hk => hd k (by omega)) k (by omega)
+
+theorem zdigit_injective (N : Nat) : ∀ τ (a b : Nat), a < N ^ τ → b < N ^ τ →
+    (∀ k, k < τ → zdigit N τ a k = zdigit N τ b k) → a = b
+  | 0, a, b, ha, hb, _ => by
+    rw [Nat.pow_zero] at ha hb
+    omega
+  | τ + 1, a, b, ha, hb, h => by
+    rw [Nat.pow_succ] at ha hb
+    have hN : 0 < N := Nat.pos_of_ne_zero (fun h0 => by subst h0; simp at ha)
+    have hmod : a % N = b % N := by
+      have := h τ (by omega)
+      simpa [zdigit] using this
+    have hdiv : a / N = b / N := by
+      apply zdigit_injective N τ _ _ ((Nat.div_lt_iff_lt_mul hN).mpr ha)
+        ((Nat.div_lt_iff_lt_mul hN).mpr hb)
+      intro k hk
+      have := h k (by omega)
+      simpa [zdigit, Nat.ne_of_lt hk] using this
+    have h1 := Nat.div_add_mod a N
+    have h2 := Nat.div_add_mod b N
+    rw [hdiv, hmod] at h1
+    omega
+
+theorem finCount_false_const : ∀ N : Nat, finCount N (fun _ => false) = 0
+  | 0 => rfl
+  | n + 1 => by simp [finCount, finCount_false_const n]
+
+/-- **Product count.** Splitting `i ∈ [0, M N)` as `(i / N, i % N)`, the indices accepted by a
+    predicate on each part number the product of the two counts. -/
+theorem finCount_div_mod_mul (N : Nat) (hN : 0 < N) (Q R : Nat → Bool) : ∀ M,
+    finCount (M * N) (fun i => Q (i.val / N) && R (i.val % N))
+      = finCount M (fun q => Q q.val) * finCount N (fun r => R r.val)
+  | 0 => by
+    rw [finCount_cast (Nat.zero_mul N)]
+    simp [finCount]
+  | m + 1 => by
+    rw [finCount_cast (Nat.succ_mul m N), finCount_add_split (m * N) N]
+    dsimp only
+    have h2 : (fun j : Fin N => Q ((m * N + j.val) / N) && R ((m * N + j.val) % N))
+        = (fun j : Fin N => Q m && R j.val) := by
+      funext j
+      rw [Nat.add_comm, Nat.add_mul_div_right _ _ hN, Nat.add_mul_mod_self_right,
+        Nat.div_eq_of_lt j.isLt, Nat.mod_eq_of_lt j.isLt, Nat.zero_add]
+    rw [h2, finCount_div_mod_mul N hN Q R m]
+    simp only [finCount]
+    by_cases hq : Q m = true
+    · simp [hq, Nat.add_mul]
+    · simp [hq, finCount_false_const]
+
+/-- **Independent columns, counted.** If for each of `τ` predicates at most `B` of `[0, N)` are
+    accepted, at most `B ^ τ` of the `N ^ τ` tuples (decoded by `zdigit`) are accepted by all. -/
+theorem finCount_tuple_le (N B : Nat) (hN : 0 < N) : ∀ (τ : Nat) (P : Fin τ → Nat → Bool),
+    (∀ k, finCount N (fun x => P k x.val) ≤ B) →
+    finCount (N ^ τ) (fun idx => allFinBool τ (fun k => P k (zdigit N τ idx.val k.val))) ≤ B ^ τ
+  | 0, _, _ => by
+    rw [Nat.pow_zero]
+    exact finCount_le_one_of_unique _ _ (fun i k _ _ => by
+      have := i.isLt; have := k.isLt; exact Fin.ext (by omega))
+  | τ + 1, P, hP => by
+    have ih := finCount_tuple_le N B hN τ (fun k => P ⟨k.val, by omega⟩) (fun k => hP _)
+    rw [finCount_cast (Nat.pow_succ N τ)]
+    calc _ = finCount (N ^ τ * N) (fun i =>
+            (fun q => allFinBool τ (fun k => P ⟨k.val, by omega⟩ (zdigit N τ q k.val))) (i.val / N)
+              && (fun r => P ⟨τ, by omega⟩ r) (i.val % N)) := by
+          apply congrArg
+          funext i
+          have h1 : ∀ k : Fin τ, zdigit N (τ + 1) i.val k.val = zdigit N τ (i.val / N) k.val :=
+            fun k => by simp [zdigit, Nat.ne_of_lt k.isLt]
+          have h2 : zdigit N (τ + 1) i.val τ = i.val % N := by simp [zdigit]
+          simp only [allFinBool, h1, h2]
+      _ = _ := finCount_div_mod_mul N hN
+            (fun q => allFinBool τ (fun k => P ⟨k.val, by omega⟩ (zdigit N τ q k.val)))
+            (fun r => P ⟨τ, by omega⟩ r) (N ^ τ)
+      _ ≤ B ^ τ * B := Nat.mul_le_mul ih (hP ⟨τ, by omega⟩)
+      _ = B ^ (τ + 1) := (Nat.pow_succ B τ).symm
+
+/-- **`τ` key columns over `Z_Q5`, counted.** Of the `Q5 ^ τ` tuples of `j`-th coordinates of `τ`
+    independent key columns (index `idx ∈ [0, Q5 ^ τ)`, coordinate `k` is `zdigit Q5 τ idx k`, a
+    bijection onto `[0, Q5)^τ` by `zdigit_lt`, `zdigit_injective`, `zdigit_zencode`), at most
+    `(Q5 / 229) ^ τ` make every column accept a deviation with `e_j ≢ 0 (mod Q5)`. Each column is
+    bounded by `fingerprint_forgery_zq5` (which consumes `crt5_nonzero`), and the columns multiply
+    by `finCount_tuple_le`. -/
+theorem fingerprint_tau_forgery_zq5 (τ : Nat) (e : List Int) (ξ : Fin τ → List Int)
+    (c : Fin τ → Int) (j : Nat) (he : e.getD j 0 % 771400770593 ≠ 0)
+    (hj : ∀ k, j < (ξ k).length) :
+    finCount (771400770593 ^ τ) (fun idx => allFinBool τ (fun k =>
+      decide (dotInt e ((ξ k).set j (zdigit 771400770593 τ idx.val k.val : Int)) % 771400770593
+        = c k % 771400770593)))
+      ≤ (771400770593 / 229) ^ τ :=
+  finCount_tuple_le 771400770593 (771400770593 / 229) (by decide) τ
+    (fun k x => decide (dotInt e ((ξ k).set j (x : Int)) % 771400770593 = c k % 771400770593))
+    (fun k => fingerprint_forgery_zq5 e (ξ k) j (c k) he (hj k))
+
+/-- At `τ = 8` the accepted fraction `(Q5 / 229)^8 / Q5^8` is exactly `229^-8`, below `2^-62`. -/
+theorem zq5_tau8_fraction :
+    (771400770593 / 229) ^ 8 * 229 ^ 8 = 771400770593 ^ 8 ∧
+    2 ^ 62 * (771400770593 / 229) ^ 8 < 771400770593 ^ 8 := by
+  decide
+
+/-- **Eight key columns over `Z_Q5`**: at most `(Q5 / 229)^8` of the `Q5^8` tuples, a fraction
+    `229^-8 < 2^-62`, make all eight columns accept. -/
+theorem fingerprint_tau8_forgery_zq5 (e : List Int) (ξ : Fin 8 → List Int) (c : Fin 8 → Int)
+    (j : Nat) (he : e.getD j 0 % 771400770593 ≠ 0) (hj : ∀ k, j < (ξ k).length) :
+    finCount (771400770593 ^ 8) (fun idx => allFinBool 8 (fun k =>
+      decide (dotInt e ((ξ k).set j (zdigit 771400770593 8 idx.val k.val : Int)) % 771400770593
+        = c k % 771400770593)))
+      ≤ (771400770593 / 229) ^ 8 ∧
+    (771400770593 / 229) ^ 8 * 229 ^ 8 = 771400770593 ^ 8 ∧
+    2 ^ 62 * (771400770593 / 229) ^ 8 < 771400770593 ^ 8 :=
+  ⟨fingerprint_tau_forgery_zq5 8 e ξ c j he hj, zq5_tau8_fraction⟩
+
+/-- The hypotheses of `fingerprint_forgery_zq5` and `fingerprint_tau8_forgery_zq5` hold for
+    `e = [1]`, `ξ = [0]`, `j = 0`. -/
+example : finCount 771400770593 (fun x =>
+      decide (dotInt [1] ([0].set 0 (x.val : Int)) % 771400770593 = 5 % 771400770593))
+      ≤ 771400770593 / 229 :=
+  fingerprint_forgery_zq5 [1] [0] 0 5 (by decide) (by decide)
+
+example := fingerprint_tau8_forgery_zq5 [1] (fun _ => [0]) (fun _ => 5) 0 (by decide)
+  (fun _ => by decide)
+
+/-- **Tooth: the deviation must be nonzero modulo `Q5`.** `e = [Q5]` is nonzero as an integer and
+    `≡ 0 (mod Q5)`, and every one of the `Q5` keys accepts it at target `0`, so the bound
+    `Q5 / 229` of `fingerprint_forgery_zq5` fails without `e_j ≢ 0 (mod Q5)`. -/
+theorem tooth_fingerprint_zq5_multiple :
+    [(771400770593 : Int)].getD 0 0 ≠ 0 ∧ [(771400770593 : Int)].getD 0 0 % 771400770593 = 0 ∧
+    finCount 771400770593 (fun x =>
+      decide (dotInt [771400770593] ([0].set 0 (x.val : Int)) % 771400770593 = 0 % 771400770593))
+      = 771400770593 ∧
+    771400770593 / 229 < 771400770593 := by
+  refine ⟨by decide, by decide, ?_, by decide⟩
+  have h : (fun x : Fin 771400770593 =>
+      decide (dotInt [771400770593] ([0].set 0 (x.val : Int)) % 771400770593 = 0 % 771400770593))
+      = fun _ => true := by
+    funext x
+    show decide ((771400770593 * (x.val : Int) + 0) % 771400770593 = 0 % 771400770593) = true
+    rw [Int.add_zero, Int.mul_emod_right, Int.zero_emod]
+    rfl
+  rw [h, finCount_const_true]
 
 /-! ## 4–5. Flooding and rounding -/
 
@@ -844,6 +1141,18 @@ example : finCount (2 * 2 + 1) (fun i =>
 #tooth_as tooth_fingerprint_discriminates
 #tooth_as tooth_fingerprint_known_key_f229
 #tooth_as crt5_nonzero
+#tooth_as int_emod_prime_cancel
+#tooth_as finCount_same_residue_le
+#tooth_as fingerprint_forgery_mod_prime
+#tooth_as fingerprint_forgery_zq5
+#tooth_as zdigit_injective
+#tooth_as zdigit_zencode
+#tooth_as finCount_div_mod_mul
+#tooth_as finCount_tuple_le
+#tooth_as fingerprint_tau_forgery_zq5
+#tooth_as zq5_tau8_fraction
+#tooth_as fingerprint_tau8_forgery_zq5
+#tooth_as tooth_fingerprint_zq5_multiple
 #tooth_as roundQ_eq_fdiv
 #tooth_as flood_round_correct
 #tooth_as tooth_flood_out_of_bound

@@ -524,6 +524,34 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.crt5_nonzero
 
+/-- info: 'Hfhss.ActiveFhe.fingerprint_forgery_mod_prime' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.fingerprint_forgery_mod_prime
+
+/-- info: 'Hfhss.ActiveFhe.fingerprint_forgery_zq5' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.fingerprint_forgery_zq5
+
+/-- info: 'Hfhss.ActiveFhe.finCount_tuple_le' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.finCount_tuple_le
+
+/-- info: 'Hfhss.ActiveFhe.fingerprint_tau_forgery_zq5' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.fingerprint_tau_forgery_zq5
+
+/-- info: 'Hfhss.ActiveFhe.zq5_tau8_fraction' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.zq5_tau8_fraction
+
+/-- info: 'Hfhss.ActiveFhe.fingerprint_tau8_forgery_zq5' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.fingerprint_tau8_forgery_zq5
+
+/-- info: 'Hfhss.ActiveFhe.tooth_fingerprint_zq5_multiple' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.tooth_fingerprint_zq5_multiple
+
 /-- info: 'Hfhss.ActiveFhe.q5_factorisation' does not depend on any axioms -/
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.q5_factorisation
