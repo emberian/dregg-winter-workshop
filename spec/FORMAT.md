@@ -48,9 +48,10 @@ A crepLang state is printed with a fixed field order:
            (code ((NAME (PARAMS...) PROG) ...)) (ffi N) (io_events (EV ...)))
 
 `memaddrs` is sorted ascending; `memory` lists the contents of exactly the addresses in
-`memaddrs`, in the same order (the memory function is `Word 0` elsewhere). panLang states use the
-same layout with the panSem value encoding for `locals`/`globals` and
-`(code ((NAME ((PARAM SHAPE) ...) PROG) ...))`.
+`memaddrs`, in the same order (the memory function is `Word 0` elsewhere). panLang states insert
+`(eshapes FMAP)` immediately after `globals`; this is the upstream `panSem$state.eshapes` map and
+is required by `Raise` and exception handlers. Their locals/globals use the panSem value encoding,
+and code is `(code ((NAME ((PARAM SHAPE) ...) PROG) ...))`.
 
 ## FFI oracle
 

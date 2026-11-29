@@ -9,8 +9,21 @@ all: panZkArticleTheory.uo panZkArticle.art
 .PHONY: all
 
 # The theory is [bare] and depends only on bool, so the kernel-only heap is
-# enough (and is the only one a core-only build has).
+# enough (and is the only one a core-only build has). Vector generation uses
+# the standard-kernel CakeML heap instead.
+ifdef PANCAKE
+HOLHEAP = $(CAKEMLDIR)/misc/cakeml-heap
+INCLUDES = $(CAKEMLDIR)/pancake/semantics $(CAKEMLDIR)/pancake \
+           $(CAKEMLDIR)/misc $(CAKEMLDIR)/basis/pure \
+           $(CAKEMLDIR)/compiler/backend/semantics $(CAKEMLDIR)/compiler/backend \
+           $(CAKEMLDIR)/compiler/encoders/asm $(CAKEMLDIR)/semantics/ffi \
+           $(CAKEMLDIR)/semantics
+else
 HOLHEAP = $(HOLDIR)/bin/hol.state0
+endif
+
+vectors: pancakeVectorTheory.uo
+.PHONY: vectors
 
 panZkArticleScript.sml: panZkArticleExportScript.sml
 	cp $< $@
