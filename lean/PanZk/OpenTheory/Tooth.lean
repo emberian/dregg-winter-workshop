@@ -26,6 +26,24 @@ def openDef : String :=
 def closedDef : String :=
   "\"c\"\n\"x\"\n\"bool\"\ntypeOp\nnil\nopType\nvar\n\"x\"\n\"bool\"\ntypeOp\nnil\nopType\nvar\nvarTerm\nabsTerm\ndefineConst\n"
 
+def badAbs : String :=
+  "\"bool\"\ntypeOp\nnil\nopType\n0\ndef\npop\n\"x\"\n0\nref\nvar\n1\ndef\npop\n1\nref\nvarTerm\n2\ndef\npop\n1\nref\n2\nref\nassume\n2\nref\nrefl\ndeductAntisym\nabsThm\n"
+
+/-- The theorem on top of the stack after the article has run. -/
+def topThm (text : String) (opt : CheckOptions := {}) : Option String :=
+  match tokenize text with
+  | .error _ => none
+  | .ok toks =>
+    match consumeVersion toks with
+    | .error _ => none
+    | .ok (version, toks) =>
+      match EStateM.run (drive version toks) (Store.empty opt) with
+      | .ok _ s =>
+        match s.stack with
+        | .thm th :: _ => some (ppThm th)
+        | _ => none
+      | .error _ _ => none
+
 def okPp (text : String) (opt : CheckOptions := {}) : Option (List String) :=
   match checkText text opt with
   | .ok r => some (r.exports.map ppThm)
@@ -40,6 +58,9 @@ def errHas (text frag : String) (opt : CheckOptions := {}) : Bool :=
 #guard errHas badEqMp "not alpha-equivalent"
 #guard okPp badEqMp { weakEqMp := true } == some ["F |- T"]
 #guard okPp goodEqMp == some ["T |- T"]
+#guard errHas badAbs "free in a hypothesis"
+#guard topThm badAbs { weakAbs := true } ==
+  some "x |- ((= (\\x0. x0)) (\\x0. ((= x0) x0)))"
 #guard errHas openDef "not closed"
 #guard okPp closedDef == some []
 
