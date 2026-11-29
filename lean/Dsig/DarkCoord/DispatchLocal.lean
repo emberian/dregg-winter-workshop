@@ -73,7 +73,7 @@ def PlantH.packedLo (p : PlantH) : R1csLin :=
     [(p.m0.2, 22), (p.m1.1.getD 0 R1csLin.zero, 30), (p.m1.1.getD 1 R1csLin.zero, 31)])
 
 def PlantH.packedHi (p : PlantH) : R1csLin :=
-  shiftSum (((p.m1.1.drop 2).zipIdx).map fun (x, j) => (x, j))
+  shiftSum (p.m1.1.drop 2).zipIdx
 
 /-- The plant opening, its seal, and its validity: `cap, up, down ≤ 4`, `min, initial, width ≤
     cap`, and not `0 < initial < min`. -/
@@ -105,13 +105,17 @@ where
     [(R1csLin.constNat tag, R1csLin.zero), (R1csLin.wire 0, R1csLin.wire 1),
      (R1csLin.wire 2, R1csLin.wire 3), (R1csLin.wire 4, R1csLin.zero)]
 
+/-- Extend the cost table by the levels in `qs`: `costs[q + 1] = costs[q] + (q < width ? m0 : m1)`. -/
+def costsAux (p : PlantH) : List Nat → List R1csLin → TB → List R1csLin × TB
+  | [], cs, b => (cs, b)
+  | q :: qs, cs, b =>
+    let cheap := ltBounded (R1csLin.constNat q) p.width 4 b
+    let nx := selectVal cheap.1 p.m0.2 p.m1.2 cheap.2
+    costsAux p qs (cs ++ [linAdd (cs.getLast?.getD R1csLin.zero) nx.1]) nx.2
+
 /-- The cost table `costs[q] = Σ_{j < q} (j < width ? m0 : m1)` for `q = 0..4`. -/
 def costsR (p : PlantH) (b : TB) : List R1csLin × TB :=
-  let step := fun (acc : List R1csLin × TB) (q : Nat) =>
-    let cheap := ltBounded (R1csLin.constNat q) p.width 4 acc.2
-    let nx := selectVal cheap.1 p.m0.2 p.m1.2 cheap.2
-    (acc.1 ++ [linAdd (acc.1.getLast?.getD R1csLin.zero) nx.1], nx.2)
-  (List.range 4).foldl step ([R1csLin.zero], b)
+  costsAux p (List.range 4) [R1csLin.zero] b
 
 /-- `bits = k` on three bits: the product of `bits_j` or `1 - bits_j` by the bits of `k`. -/
 def bitEq3R (bits : List R1csLin) (k : Nat) (b : TB) : R1csLin × TB :=
@@ -120,12 +124,17 @@ def bitEq3R (bits : List R1csLin) (k : Nat) (b : TB) : R1csLin × TB :=
   let p01 := andBit (lit 0) (lit 1) b
   andBit p01.1 (lit 2) p01.2
 
+/-- Replace `acc` by `table[k]` when `bits = k`, for each `k` in `ks`. -/
+def lookupAux (bits table : List R1csLin) : List Nat → R1csLin → TB → R1csLin × TB
+  | [], acc, b => (acc, b)
+  | k :: ks, acc, b =>
+    let at_ := bitEq3R bits k b
+    let s := selectVal at_.1 (table.getD k R1csLin.zero) acc at_.2
+    lookupAux bits table ks s.1 s.2
+
 /-- `table[bits]` for a 3-bit index into a 5-entry table (`table[0]` for indices above 4). -/
 def lookupR (bits : List R1csLin) (table : List R1csLin) (b : TB) : R1csLin × TB :=
-  (List.range 4).foldl (fun acc k =>
-    let at_ := bitEq3R bits (k + 1) acc.2
-    selectVal at_.1 (table.getD (k + 1) R1csLin.zero) acc.1 at_.2)
-    (table.getD 0 R1csLin.zero, b)
+  lookupAux bits table [1, 2, 3, 4] (table.getD 0 R1csLin.zero) b
 
 /-- The step-legality indicator of `Local::in_step_v`: `1` when level `cur` after `prev` is
     illegal in a period with the given availability bits. -/
@@ -148,18 +157,33 @@ def priceWire (t bus : Nat) : R1csLin := R1csLin.wire (5 + 2 * t + bus)
 def shiftedPrice (t bus next : Nat) : R1csLin :=
   linSub (R1csLin.constNat costShift) (linScale (Fp61.ofNat next) (priceWire t bus))
 
-/-- The Bellman inequalities of period `t`: for every `next` and every `prior` from which
-    `next` is a legal step, `dp[t][prior] ≤ costs[next] + SHIFT - next · price + dp[t+1][next]`
-    (no `dp` term in the last period), as `lt(rhs, dp[t][prior], 25) · legal = 0`. -/
-def bellmanR (p : PlantH) (costs dp : List R1csLin) (t : Nat) (notAv both : R1csLin) (b : TB) : TB :=
-  (List.range 5).foldl (fun b next =>
+/-- The inequalities `lt(rhs, dp[t][prior], 25) · legal(prior → next) = 0` for `prior ∈ priors`. -/
+def bellPriorR (p : PlantH) (dp : List R1csLin) (t next : Nat) (notAv both rhs : R1csLin) :
+    List Nat → TB → TB
+  | [], b => b
+  | prior :: priors, b =>
+    let illegal := inStepR p notAv both (R1csLin.constNat prior) (R1csLin.constNat next) b
+    let over := ltBounded rhs (dp.getD (5 * t + prior) R1csLin.zero) 25 illegal.2
+    bellPriorR p dp t next notAv both rhs priors (eqZero over.1 (notBit illegal.1) over.2)
+
+/-- The right-hand side `costs[next] + SHIFT - next · price + dp[t+1][next]` (no `dp` term in
+    the last period), given the selected shifted price. -/
+def bellRhs (costs dp : List R1csLin) (t next : Nat) (shifted : R1csLin) : R1csLin :=
+  let stepCost := linAdd (costs.getD next R1csLin.zero) shifted
+  if t + 1 < 3 then linAdd stepCost (dp.getD (5 * (t + 1) + next) R1csLin.zero) else stepCost
+
+/-- The Bellman inequalities of period `t` for `next ∈ nexts` and every `prior`: for every `prior`
+    from which `next` is a legal step, `dp[t][prior] ≤ rhs`. -/
+def bellNextR (p : PlantH) (costs dp : List R1csLin) (t : Nat) (notAv both : R1csLin) :
+    List Nat → TB → TB
+  | [], b => b
+  | next :: nexts, b =>
     let shifted := selectVal p.bus (shiftedPrice t 1 next) (shiftedPrice t 0 next) b
-    let stepCost := linAdd (costs.getD next R1csLin.zero) shifted.1
-    let rhs := if t + 1 < 3 then linAdd stepCost (dp.getD (5 * (t + 1) + next) R1csLin.zero) else stepCost
-    (List.range 5).foldl (fun b prior =>
-      let illegal := inStepR p notAv both (R1csLin.constNat prior) (R1csLin.constNat next) b
-      let over := ltBounded rhs (dp.getD (5 * t + prior) R1csLin.zero) 25 illegal.2
-      eqZero over.1 (notBit illegal.1) over.2) shifted.2) b
+    bellNextR p costs dp t notAv both nexts
+      (bellPriorR p dp t next notAv both (bellRhs costs dp t next shifted.1) (List.range 5) shifted.2)
+
+def bellmanR (p : PlantH) (costs dp : List R1csLin) (t : Nat) (notAv both : R1csLin) (b : TB) : TB :=
+  bellNextR p costs dp t notAv both (List.range 5) b
 
 /-- Running state across periods: previous level, packed injections, cost. -/
 structure PeriodAcc where
@@ -182,6 +206,13 @@ def periodR (p : PlantH) (costs dp : List R1csLin) (acc : PeriodAcc) (t : Nat) (
   let b2 := bellmanR p costs dp t notAv both.1 charge.2
   (⟨q.1.2, linAdd acc.inj (linScale (Fp61.ofNat (2 ^ (6 * t))) inj.1), linAdd acc.cost charge.1⟩, b2)
 
+/-- The periods in `ts`, threading the running state. -/
+def periodsR (p : PlantH) (costs dp : List R1csLin) : List Nat → PeriodAcc → TB → PeriodAcc × TB
+  | [], acc, b => (acc, b)
+  | t :: ts, acc, b =>
+    let r := periodR p costs dp acc t b
+    periodsR p costs dp ts r.1 r.2
+
 def localNumPublic : Nat := 23
 
 /-- The local relation. -/
@@ -193,8 +224,7 @@ def localB : TB :=
   let costs := costsR p salts.2
   let dp := unpacksR 23 15 costs.2
   let dpL := dp.1.map (·.2)
-  let periods := (List.range 3).foldl (fun acc t => periodR p costs.1 dpL acc.1 t acc.2)
-    (⟨p.initial, R1csLin.zero, R1csLin.zero⟩, dp.2)
+  let periods := periodsR p costs.1 dpL (List.range 3) ⟨p.initial, R1csLin.zero, R1csLin.zero⟩ dp.2
   let lower := lookupR p.initBits (dpL.take 5) periods.2
   sealWordsR (plantR.portHeaderR' portTag)
     ([(periods.1.inj, R1csLin.zero), (periods.1.cost, R1csLin.zero), (lower.1, R1csLin.zero)] ++
