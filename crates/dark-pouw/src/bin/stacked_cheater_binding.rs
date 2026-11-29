@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Per-nonce mining time and ticket validity of the honest miner, the stacked-`H` cheater (`A = B = 0`) and a
 //! zero-activation miner on the registered weight, on one plane at `r = 128`, the same header for all three.
-//! Usage: `stacked_cheater_binding [out.json]` (build with `-C target-cpu=native`).
+//! Usage: `stacked_cheater_binding [out.json] [threads]` (`0` or absent: all cores; build with `-C target-cpu=native`).
 
 use dark_pouw::cheater::{denoise_plane_honest, mine_plane_honest, solve_plane_stacked_cheater};
 use dark_pouw::par::{num_threads, set_num_threads};
@@ -46,8 +46,9 @@ fn prove_and_check(job: &Job, h: &Header, st: &MineStats, wtree: &WeightTree, ta
 }
 
 fn main() {
-    set_num_threads(0);
     let out = std::env::args().nth(1).unwrap_or_else(|| "stacked_cheater_binding.json".into());
+    let threads: usize = std::env::args().nth(2).map(|v| v.parse().expect("threads must be a number")).unwrap_or(0);
+    set_num_threads(threads);
     let primes = primes18()[..1].to_vec();
     let p = primes[0].p as u64;
     let (tm, dm) = (TranscriptMode::ProductTile, DigestMode::TurboShake256);
