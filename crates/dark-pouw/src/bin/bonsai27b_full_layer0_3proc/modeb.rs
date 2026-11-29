@@ -127,11 +127,13 @@ impl ModeBCustodian {
             }
             p.zero_test(&diff);
         }
-        // Decryption message window: |Y| <= msg_abs_max.
-        let mm = self.plan.msg_abs_max as u64;
-        let kw = 64 - (2 * mm + 1).leading_zeros();
-        let shifted = p.add_const(&xw, mm);
-        p.range_check(&shifted, kw);
+        // Decryption message window: |Y| <= msg_abs_max (a range check, so `--weaken range` turns it off too).
+        if p.checks.range {
+            let mm = self.plan.msg_abs_max as u64;
+            let kw = 64 - (2 * mm + 1).leading_zeros();
+            let shifted = p.add_const(&xw, mm);
+            p.range_check(&shifted, kw);
+        }
         // 5. X W_int = 16 (X_hi W_int) + X_lo W_int at 2^(fb + 4); per-column scale; back to 2^24.
         let comb = |x: &[u64]| -> Vec<u64> { (0..t * n).map(|i| fp61_mul(fp61_add(fp61_mul(x[i], 1 << LIMB_BITS), x[t * n + i]), self.cs_int[i % n])).collect() };
         let scaled = Au { v: comb(&xw.v), m: comb(&xw.m) };
