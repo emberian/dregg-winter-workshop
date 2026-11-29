@@ -1,0 +1,3 @@
+(pan-to-crep (name "compile-skip") (pan-code (("main" (() (Skip))))) (crep-code (("main" (() (Skip))))))
+(pan-to-crep (name "compile-struct-return") (pan-code (("main" (() (Return (Struct ((Const 4) (Const 5)))))))) (crep-code (("main" (() (Seq (Dec 1 (Const 4) (Dec 2 (Const 5) (Seq (StoreGlob 0 (Var 1)) (Seq (StoreGlob 1 (Var 2)) (Skip))))) (Return (Const 0))))))))
+(pan-to-crep (name "compile-dec-call") (pan-code (("main" (() (Dec "x" (Comb ((One) (One))) (Struct ((Const 4) (Const 5))) (Return (Var (Local) "x"))))))) (crep-code (("main" (() (Dec 1 (Const 4) (Dec 2 (Const 5) (Seq (Dec 3 (Var 1) (Dec 4 (Var 2) (Seq (StoreGlob 0 (Var 3)) (Seq (StoreGlob 1 (Var 4)) (Skip))))) (Return (Const 0))))))))))
