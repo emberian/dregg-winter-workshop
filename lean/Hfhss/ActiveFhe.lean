@@ -44,6 +44,35 @@ modulo the prime `pd = 2^61 - 2^54 + 1 = 2287828610704211969`. Custodian `p` hol
 8. **Checking after decryption leaks the noise** (`postcheck_depends_on_noise`): with `Δ = 1024`,
    `q = 256` and an injected deviation `767 = 3 q - 1`, the rounded value is `m` for noise `0` and
    `m + 1` for noise `1`, while the fingerprint residual of item 1 is the same in both executions.
+
+The decryption phase of the Mode B pipeline (`crates/dark-pouw`) is built only from public values and
+values that two custodians both know. There the MAC key is `Δ = Δ_0 + Δ_1 + Δ_2` over `Fp61` and
+custodian `p` knows every `Δ_i` except `Δ_p`.
+
+9. **Authenticating a pair-known value without communication.** If `i` and `j` know `v` and `k` is the
+   third custodian, `i` takes `(v, (Δ_j + Δ_k) v)`, `j` takes `(0, Δ_i v)`, `k` takes zeros; the MAC
+   shares sum to `Δ v` (`known_auth_mac_sum`, `known_auth_honest_accepts`). If `i` uses `v'` with MAC
+   share `(Δ_j + Δ_k) v' + ε'`, the residual is `ε' + Δ_i (v - v')` (`known_auth_forgery_residual`),
+   and for `v' ≠ v` at most one `Δ_i` accepts (`known_auth_forgery_le_one`,
+   `known_auth_forgery_fp61`). If `j` shifts its MAC share by `ε' ≠ 0`, the residual is `ε'` and no key
+   accepts (`known_auth_mac_only_residual`, `known_auth_mac_only_rejected`,
+   `known_auth_mac_only_rejected_fp61`). `tooth_known_auth_discriminates` checks both outcomes over
+   `Fp61`.
+10. **Phase wrap.** `z = ((V - M01) mod Q5) - M12 - M20 + 2 Q5` is `P + w Q5` for the phase
+    `P = (V - M01 - M12 - M20) mod Q5` and some `w ∈ {0, 1, 2}`, with `0 < z < 3 Q5` (`phase_wrap`).
+11. **Decoding the wrap count.** With `y = floor((z + K) / 2^38) + c`, `K = 107374182400` and carry
+    `c ∈ {0, 1}`, `y / 3 = w` for every phase `P < 442381631488` (`wrap_decode_window`). The message
+    window `Q5 / 2 + 2 Δ` lies inside it (`wrap_decode_window_covers_plan`); just outside it the decoded
+    count is wrong (`tooth_wrap_decode_without_gap`).
+12. **Checking the message components.** `D (D - Q5) (D - 2 Q5) (D - 3 Q5) ≡ 0 (mod p61)` with
+    `-2^42 < D < 2^43` forces `D ∈ {0, Q5, 2 Q5, 3 Q5}` (`msg_component_check`, from the primality of
+    `p61` through `p61_dvd_mul`, `p61_int_emod_mul`). For `D = X01 + X12 + X20 - X` with components in
+    `[0, Q5)` and `|X| < 2^41` the components sum to `X` modulo `Q5` (`msg_components_sum`). Without the
+    range, `D = p61` passes (`tooth_msg_check_without_range`).
+13. **Flooding cannot smudge inside `Q5`.** The uniform distribution on `[-B, B]` and its shift by
+    `t ≤ 2 B + 1` differ on exactly `t` of the `2 B + 1` points (`uniform_shift_count`), so distance
+    `2^-40` needs `2^40 τ ≤ B`; together with correct rounding, `4 (6 B + τ) < Δ ≤ Q5`, this forces
+    `τ = 0` (`smudging_infeasible`).
 -/
 
 namespace Hfhss
@@ -480,6 +509,275 @@ theorem postcheck_depends_on_noise (m : Int) :
   unfold roundQ
   omega
 
+/-! ## 9. Authentication of a value two custodians both know -/
+
+section KnownAuth
+
+variable {E : Type} [DecidableEq E] (F : FinFieldSpec E)
+
+theorem fadd_left_comm (a b c : E) : F.add a (F.add b c) = F.add b (F.add a c) := by
+  rw [← F.add_assoc, F.add_comm a b, F.add_assoc]
+
+/-- **Zero-communication authentication of a pair-known value.** Custodians `i` and `j` both know `v`;
+    `i` takes value share `v` and MAC share `(Δ_j + Δ_k) v`, `j` takes value share `0` and MAC share
+    `Δ_i v`, the third custodian `k` takes zeros. The MAC shares sum to `Δ` times the value shares. -/
+theorem known_auth_mac_sum (Di Dj Dk v : E) :
+    F.add (F.add (F.mul (F.add Dj Dk) v) (F.mul Di v)) F.zero
+      = F.mul (F.add (F.add Di Dj) Dk) (F.add (F.add v F.zero) F.zero) := by
+  simp only [F.add_zero]
+  rw [F.add_assoc Di Dj Dk, F.right_distrib Di (F.add Dj Dk) v, F.add_comm]
+
+/-- Residual of the MAC check for value shares `(v_i, v_j, 0)` and MAC shares `(m_i, m_j, 0)` under the
+    key `Δ = Δ_i + Δ_j + Δ_k`. -/
+def knownAuthResidual (Di Dj Dk vi vj mi mj : E) : E :=
+  F.sub (F.add (F.add mi mj) F.zero) (F.mul (F.add (F.add Di Dj) Dk) (F.add (F.add vi vj) F.zero))
+
+/-- The honest shares pass. -/
+theorem known_auth_honest_accepts (Di Dj Dk v : E) :
+    knownAuthResidual F Di Dj Dk v F.zero (F.mul (F.add Dj Dk) v) (F.mul Di v) = F.zero := by
+  unfold knownAuthResidual
+  rw [← known_auth_mac_sum F Di Dj Dk v, F.sub_self]
+
+/-- **Deviation of `i`.** `i` uses value `v'` with MAC share `(Δ_j + Δ_k) v' + ε'` and `j` is honest. The
+    residual is `ε' + Δ_i (v - v')`, and `Δ_i` is the key part `i` does not know. -/
+theorem known_auth_forgery_residual (Di Dj Dk v v' ε' : E) :
+    knownAuthResidual F Di Dj Dk v' F.zero (F.add (F.mul (F.add Dj Dk) v') ε') (F.mul Di v)
+      = F.add ε' (F.mul Di (F.sub v v')) := by
+  unfold knownAuthResidual
+  simp only [F.add_zero]
+  rw [F.add_assoc Di Dj Dk, F.right_distrib Di (F.add Dj Dk) v', F.mul_sub, F.sub_eq_add_neg,
+    F.sub_eq_add_neg, F.neg_add_distrib]
+  have hac : F.add (F.add (F.add (F.mul (F.add Dj Dk) v') ε') (F.mul Di v))
+        (F.add (F.neg (F.mul Di v')) (F.neg (F.mul (F.add Dj Dk) v')))
+      = F.add (F.add (F.mul (F.add Dj Dk) v') (F.neg (F.mul (F.add Dj Dk) v')))
+          (F.add ε' (F.add (F.mul Di v) (F.neg (F.mul Di v')))) := by
+    simp only [F.add_assoc, fadd_left_comm F (F.neg (F.mul (F.add Dj Dk) v'))]
+    rw [F.add_comm (F.neg (F.mul Di v'))]
+  rw [hac, F.add_neg, F.zero_add]
+
+/-- **MAC forgery by `i`.** For `v' ≠ v`, at most one value of `Δ_i` accepts. -/
+theorem known_auth_forgery_le_one (Dj Dk v v' ε' : E) (hv : v' ≠ v) :
+    finCount F.card (fun x =>
+      knownAuthResidual F (F.ofFin x) Dj Dk v' F.zero (F.add (F.mul (F.add Dj Dk) v') ε')
+        (F.mul (F.ofFin x) v) == F.zero) ≤ 1 := by
+  have ha : F.sub v v' ≠ F.zero := fun h => hv (F.eq_of_sub_eq_zero h).symm
+  have hfun : (fun x : Fin F.card =>
+      knownAuthResidual F (F.ofFin x) Dj Dk v' F.zero (F.add (F.mul (F.add Dj Dk) v') ε')
+        (F.mul (F.ofFin x) v) == F.zero)
+      = (fun x => F.add (F.mul (F.sub v v') (F.ofFin x)) ε' == F.zero) := by
+    funext x
+    rw [known_auth_forgery_residual, F.add_comm, F.mul_comm]
+  rw [hfun]
+  exact F.affine_roots_le_one (F.sub v v') ε' ha
+
+/-- **Deviation of `j`.** `j` keeps its value share and uses MAC share `Δ_i v + ε'`: the residual is `ε'`. -/
+theorem known_auth_mac_only_residual (Di Dj Dk v ε' : E) :
+    knownAuthResidual F Di Dj Dk v F.zero (F.mul (F.add Dj Dk) v) (F.add (F.mul Di v) ε') = ε' := by
+  unfold knownAuthResidual
+  simp only [F.add_zero]
+  rw [F.add_assoc Di Dj Dk, F.right_distrib Di (F.add Dj Dk) v, ← F.add_assoc,
+    F.add_comm (F.mul (F.add Dj Dk) v)]
+  exact add_sub_cancel_left F _ _
+
+/-- **MAC-only deviation of `j`**: for `ε' ≠ 0` no key accepts. This is the `ε = 0` case of
+    `macResidual` with the known part `K = Δ_j + Δ_k` and the unknown part `Δ_i`. -/
+theorem known_auth_mac_only_rejected (Di Dj Dk v ε' : E) (hε' : ε' ≠ F.zero) :
+    knownAuthResidual F Di Dj Dk v F.zero (F.mul (F.add Dj Dk) v) (F.add (F.mul Di v) ε') ≠ F.zero ∧
+    FinFieldSpec.macResidual F (F.add Dj Dk) F.zero ε' Di ≠ F.zero := by
+  refine ⟨?_, FinFieldSpec.mac_only_error_rejected F (F.add Dj Dk) ε' Di hε'⟩
+  rw [known_auth_mac_only_residual]
+  exact hε'
+
+end KnownAuth
+
+/-- **Forgery by `i` over `Fp61`**: probability `≤ 1 / p61` over the unknown `Δ_i`. -/
+theorem known_auth_forgery_fp61 (Dj Dk v v' ε' : Fp61) (hv : v' ≠ v) :
+    finCount p61 (fun x =>
+      knownAuthResidual fp61Field (fp61Field.ofFin x) Dj Dk v' fp61Field.zero
+        (fp61Field.add (fp61Field.mul (fp61Field.add Dj Dk) v') ε') (fp61Field.mul (fp61Field.ofFin x) v)
+        == fp61Field.zero) ≤ 1 ∧
+    RatProb.le (finUniformProb p61 p61_pos (fun x =>
+      knownAuthResidual fp61Field (fp61Field.ofFin x) Dj Dk v' fp61Field.zero
+        (fp61Field.add (fp61Field.mul (fp61Field.add Dj Dk) v') ε') (fp61Field.mul (fp61Field.ofFin x) v)
+        == fp61Field.zero)) ⟨1, p61, p61_pos⟩ := by
+  have hc := known_auth_forgery_le_one fp61Field Dj Dk v v' ε' hv
+  have hc' : finCount p61 (fun x =>
+      knownAuthResidual fp61Field (fp61Field.ofFin x) Dj Dk v' fp61Field.zero
+        (fp61Field.add (fp61Field.mul (fp61Field.add Dj Dk) v') ε') (fp61Field.mul (fp61Field.ofFin x) v)
+        == fp61Field.zero) ≤ 1 := hc
+  refine ⟨hc', ?_⟩
+  show _ * p61 ≤ 1 * p61
+  exact Nat.mul_le_mul_right _ hc'
+
+/-- **MAC-only deviation of `j` over `Fp61`.** -/
+theorem known_auth_mac_only_rejected_fp61 (Di Dj Dk v ε' : Fp61) (hε' : ε' ≠ fp61Field.zero) :
+    knownAuthResidual fp61Field Di Dj Dk v fp61Field.zero (fp61Field.mul (fp61Field.add Dj Dk) v)
+      (fp61Field.add (fp61Field.mul Di v) ε') ≠ fp61Field.zero :=
+  (known_auth_mac_only_rejected fp61Field Di Dj Dk v ε' hε').1
+
+/-- **Tooth over `Fp61`**: with `Δ_j = Δ_k = 0`, `v = 0`, `v' = 1`, `ε' = 5`, the key part `Δ_i = 5`
+    is the forgery and `Δ_i = 0` is rejected. -/
+theorem tooth_known_auth_discriminates :
+    knownAuthResidual fp61Field 5 0 0 1 fp61Field.zero (fp61Field.add (fp61Field.mul (fp61Field.add 0 0) 1) 5)
+      (fp61Field.mul 5 0) = fp61Field.zero ∧
+    knownAuthResidual fp61Field 0 0 0 1 fp61Field.zero (fp61Field.add (fp61Field.mul (fp61Field.add 0 0) 1) 5)
+      (fp61Field.mul 0 0) ≠ fp61Field.zero := by
+  decide
+
+example : (1 : Fp61) ≠ 0 ∧ (5 : Fp61) ≠ fp61Field.zero := by decide
+
+/-! ## 10. The phase from pair-known residues -/
+
+/-- `z = ((V - M01) mod Q5) - M12 - M20 + 2 Q5`. -/
+def wrapZ (V M01 M12 M20 : Int) : Int := (V - M01) % 771400770593 - M12 - M20 + 2 * 771400770593
+
+/-- The phase `P = (V - M01 - M12 - M20) mod Q5`. -/
+def phaseOf (V M01 M12 M20 : Int) : Int := (V - M01 - M12 - M20) % 771400770593
+
+/-- **Phase wrap.** For `M12`, `M20` in `[0, Q5)`, `z = P + w Q5` with `w ∈ {0, 1, 2}` and
+    `0 < z < 3 Q5`. The ranges of `V` and `M01` are not needed: `(V - M01) mod Q5` is in `[0, Q5)`. -/
+theorem phase_wrap (V M01 M12 M20 : Int) (h12₀ : 0 ≤ M12) (h12 : M12 < 771400770593)
+    (h20₀ : 0 ≤ M20) (h20 : M20 < 771400770593) :
+    (∃ w : Int, (w = 0 ∨ w = 1 ∨ w = 2) ∧
+      wrapZ V M01 M12 M20 = phaseOf V M01 M12 M20 + w * 771400770593) ∧
+    0 < wrapZ V M01 M12 M20 ∧ wrapZ V M01 M12 M20 < 3 * 771400770593 := by
+  unfold wrapZ phaseOf
+  refine ⟨⟨((V - M01) % 771400770593 - M12 - M20 + 2 * 771400770593
+      - (V - M01 - M12 - M20) % 771400770593) / 771400770593, ?_, ?_⟩, ?_, ?_⟩ <;> omega
+
+example : wrapZ 0 0 0 0 = phaseOf 0 0 0 0 + 2 * 771400770593 :=
+  by decide
+
+/-! ## 11. Decoding the wrap count -/
+
+/-- `y = floor((z + K) / 2^38) + c` with `K = 107374182400` and truncation carry `c`. -/
+def wrapY (z c : Nat) : Nat := (z + 107374182400) / 2 ^ 38 + c
+
+/-- **Wrap decoding.** In the window `P < 442381631488 = 2^39 - K`, for `w ≤ 2` and `c ≤ 1`,
+    `3 w ≤ y ≤ 3 w + 2`, hence `y / 3 = w`. -/
+theorem wrap_decode_window (P w c : Nat) (hP : P < 442381631488) (hw : w ≤ 2) (hc : c ≤ 1) :
+    3 * w ≤ wrapY (P + w * 771400770593) c ∧ wrapY (P + w * 771400770593) c ≤ 3 * w + 2 ∧
+    wrapY (P + w * 771400770593) c / 3 = w := by
+  unfold wrapY
+  omega
+
+/-- The message window `P < Q5 / 2 + 2 Δ` with `Δ = 2^16` lies inside the decoding window. -/
+theorem wrap_decode_window_covers_plan : 385700385296 + 2 * 2 ^ 16 < 442381631488 := by decide
+
+/-- **Tooth: the window is load-bearing.** At `P = 442381631488 < Q5`, `w = 0` and `c = 1` the decoded
+    count is `1`. -/
+theorem tooth_wrap_decode_without_gap :
+    442381631488 ≤ 442381631488 ∧ 442381631488 < 771400770593 ∧
+    wrapY (442381631488 + 0 * 771400770593) 1 / 3 ≠ 0 := by
+  decide
+
+/-! ## 12. Checking the pair-known message components -/
+
+theorem p61_dvd_mul (m n : Nat) (h : p61 ∣ m * n) : p61 ∣ m ∨ p61 ∣ n := by
+  by_cases hm : m % p61 = 0
+  · exact Or.inl (Nat.dvd_of_mod_eq_zero hm)
+  · right
+    have hcop : Nat.gcd p61 m = 1 := by
+      rw [Nat.gcd_rec]
+      exact p61_is_prime (m % p61) (Nat.pos_of_ne_zero hm) (Nat.mod_lt _ p61_pos)
+    exact Nat.Coprime.dvd_of_dvd_mul_left hcop h
+
+/-- A product that vanishes modulo `p61` has a factor that vanishes modulo `p61`. -/
+theorem p61_int_emod_mul (a b : Int) (h : (a * b) % 2287828610704211969 = 0) :
+    a % 2287828610704211969 = 0 ∨ b % 2287828610704211969 = 0 := by
+  have hp : ((p61 : Nat) : Int) = 2287828610704211969 := by rw [p61_eq_dec]; rfl
+  have hd : ((p61 : Nat) : Int) ∣ a * b := by rw [hp]; exact Int.dvd_of_emod_eq_zero h
+  rw [Int.ofNat_dvd_left, Int.natAbs_mul] at hd
+  rcases p61_dvd_mul _ _ hd with ha | hb
+  · left; rw [← hp]; exact Int.emod_eq_zero_of_dvd (Int.ofNat_dvd_left.mpr ha)
+  · right; rw [← hp]; exact Int.emod_eq_zero_of_dvd (Int.ofNat_dvd_left.mpr hb)
+
+/-- **Message component check.** If `D (D - Q5) (D - 2 Q5) (D - 3 Q5) ≡ 0 (mod p61)` and
+    `-2^42 < D < 2^43`, then `D ∈ {0, Q5, 2 Q5, 3 Q5}`. -/
+theorem msg_component_check (D : Int)
+    (h : (D * (D - 771400770593) * (D - 2 * 771400770593) * (D - 3 * 771400770593))
+      % 2287828610704211969 = 0)
+    (hlo : -2 ^ 42 < D) (hhi : D < 2 ^ 43) :
+    D = 0 ∨ D = 771400770593 ∨ D = 2 * 771400770593 ∨ D = 3 * 771400770593 := by
+  rcases p61_int_emod_mul _ _ h with h1 | h1
+  · rcases p61_int_emod_mul _ _ h1 with h2 | h2
+    · rcases p61_int_emod_mul _ _ h2 with h3 | h3
+      · left; omega
+      · right; left; omega
+    · right; right; left; omega
+  · right; right; right; omega
+
+/-- **The components sum to the activation modulo `Q5`.** -/
+theorem msg_components_sum (X01 X12 X20 X : Int)
+    (h01₀ : 0 ≤ X01) (h01 : X01 < 771400770593) (h12₀ : 0 ≤ X12) (h12 : X12 < 771400770593)
+    (h20₀ : 0 ≤ X20) (h20 : X20 < 771400770593) (hXlo : -2 ^ 41 < X) (hXhi : X < 2 ^ 41)
+    (h : ((X01 + X12 + X20 - X) * ((X01 + X12 + X20 - X) - 771400770593)
+      * ((X01 + X12 + X20 - X) - 2 * 771400770593) * ((X01 + X12 + X20 - X) - 3 * 771400770593))
+      % 2287828610704211969 = 0) :
+    (X01 + X12 + X20) % 771400770593 = X % 771400770593 := by
+  have hD := msg_component_check (X01 + X12 + X20 - X) h (by omega) (by omega)
+  omega
+
+example : msg_component_check 0 (by decide) (by decide) (by decide) = Or.inl rfl := rfl
+
+/-- **Tooth: the range is load-bearing.** `D = p61` satisfies the congruence and is outside the set. -/
+theorem tooth_msg_check_without_range :
+    ((2287828610704211969 : Int) * (2287828610704211969 - 771400770593)
+      * (2287828610704211969 - 2 * 771400770593) * (2287828610704211969 - 3 * 771400770593))
+      % 2287828610704211969 = 0 ∧
+    ¬ ((2287828610704211969 : Int) = 0 ∨ (2287828610704211969 : Int) = 771400770593 ∨
+      (2287828610704211969 : Int) = 2 * 771400770593 ∨ (2287828610704211969 : Int) = 3 * 771400770593) := by
+  decide
+
+/-! ## 13. Noise flooding cannot smudge inside `Q5` -/
+
+/-- **Smudging is infeasible.** Correct rounding needs `4 (6 B + τ) < Δ ≤ Q5` (six flood terms of
+    magnitude `B` and noise of magnitude `τ`, as in `flood_round_correct` with `q = Δ / 4`), and
+    statistical distance `≤ 2^-40` between the flooded noise and the flood alone needs
+    `2^40 τ ≤ B` (`uniform_shift_count`). Both hold only for `τ = 0`. -/
+theorem smudging_infeasible (B τ Δ : Nat) (h1 : 4 * (6 * B + τ) < Δ) (h2 : Δ ≤ 771400770593)
+    (h3 : 2 ^ 40 * τ ≤ B) : τ = 0 := by
+  omega
+
+example : smudging_infeasible 0 0 1 (by decide) (by decide) (by decide) = rfl := rfl
+
+theorem finCount_val_lt : ∀ (N t : Nat), t ≤ N → finCount N (fun i => decide (i.val < t)) = t
+  | 0, t, h => by simp [finCount]; omega
+  | n + 1, t, h => by
+    simp only [finCount]
+    by_cases ht : t ≤ n
+    · have ih := finCount_val_lt n t ht
+      have hn : ¬ n < t := by omega
+      simp only [hn, decide_false]
+      simpa using ih
+    · have htn : t = n + 1 := by omega
+      subst htn
+      have hall : (fun i : Fin n => decide ((⟨i.val, Nat.lt_succ_of_lt i.isLt⟩ : Fin (n + 1)).val < n + 1))
+          = (fun _ => true) := by
+        funext i; simp [Nat.lt_succ_of_lt i.isLt]
+      rw [hall, finCount_const_true]
+      simp
+
+/-- **Uniform shift.** Index `[-B, B]` by `x = i - B` for `i < 2 B + 1`. For a shift `t ≤ 2 B + 1`,
+    exactly `t` of the `2 B + 1` points `x` have `x - t ∉ [-B, B]`: the statistical distance between the
+    uniform distribution on `[-B, B]` and its shift by `t` is `t / (2 B + 1)`. -/
+theorem uniform_shift_count (B t : Nat) (ht : t ≤ 2 * B + 1) :
+    finCount (2 * B + 1) (fun i =>
+      !decide (-(B : Int) ≤ ((i.val : Int) - B) - t ∧ ((i.val : Int) - B) - t ≤ B)) = t := by
+  have hfun : (fun i : Fin (2 * B + 1) =>
+      !decide (-(B : Int) ≤ ((i.val : Int) - B) - t ∧ ((i.val : Int) - B) - t ≤ B))
+      = (fun i => decide (i.val < t)) := by
+    funext i
+    have hi := i.isLt
+    rw [← decide_not]
+    exact decide_eq_decide.mpr (by constructor <;> intro <;> omega)
+  rw [hfun]
+  exact finCount_val_lt (2 * B + 1) t ht
+
+/-- The count at `B = 2`, `t = 3`, evaluated. -/
+example : finCount (2 * 2 + 1) (fun i =>
+    !decide (-(2 : Int) ≤ ((i.val : Int) - 2) - 3 ∧ ((i.val : Int) - 2) - 3 ≤ 2)) = 3 := by decide
+
 #tooth_as fingerprint_residual_indep
 #tooth_as fingerprint_residual_same
 #tooth_as fingerprint_honest_accepts
@@ -502,6 +800,27 @@ theorem postcheck_depends_on_noise (m : Int) :
 #tooth_as flood_round_correct
 #tooth_as tooth_flood_out_of_bound
 #tooth_as postcheck_depends_on_noise
+#tooth_as known_auth_mac_sum
+#tooth_as known_auth_honest_accepts
+#tooth_as known_auth_forgery_residual
+#tooth_as known_auth_forgery_le_one
+#tooth_as known_auth_mac_only_residual
+#tooth_as known_auth_mac_only_rejected
+#tooth_as known_auth_forgery_fp61
+#tooth_as known_auth_mac_only_rejected_fp61
+#tooth_as tooth_known_auth_discriminates
+#tooth_as phase_wrap
+#tooth_as wrap_decode_window
+#tooth_as wrap_decode_window_covers_plan
+#tooth_as tooth_wrap_decode_without_gap
+#tooth_as p61_dvd_mul
+#tooth_as p61_int_emod_mul
+#tooth_as msg_component_check
+#tooth_as msg_components_sum
+#tooth_as tooth_msg_check_without_range
+#tooth_as smudging_infeasible
+#tooth_as finCount_val_lt
+#tooth_as uniform_shift_count
 
 end ActiveFhe
 end Hfhss

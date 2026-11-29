@@ -721,3 +721,72 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.CompactMlweDistributions.tooth_next_mod2_noise_variance' does not depend on any axioms -/
 #guard_msgs in
 #print axioms Hfhss.CompactMlweDistributions.tooth_next_mod2_noise_variance
+
+-- ActiveFhe: pair-known authentication, phase wrap decoding, message component check, smudging
+/-- info: 'Hfhss.ActiveFhe.known_auth_mac_sum' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.known_auth_mac_sum
+
+/-- info: 'Hfhss.ActiveFhe.known_auth_honest_accepts' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.known_auth_honest_accepts
+
+/-- info: 'Hfhss.ActiveFhe.known_auth_forgery_residual' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.known_auth_forgery_residual
+
+/-- info: 'Hfhss.ActiveFhe.known_auth_forgery_le_one' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.known_auth_forgery_le_one
+
+/-- info: 'Hfhss.ActiveFhe.known_auth_mac_only_rejected' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.known_auth_mac_only_rejected
+
+/-- info: 'Hfhss.ActiveFhe.known_auth_forgery_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.known_auth_forgery_fp61
+
+/-- info: 'Hfhss.ActiveFhe.known_auth_mac_only_rejected_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.known_auth_mac_only_rejected_fp61
+
+/-- info: 'Hfhss.ActiveFhe.tooth_known_auth_discriminates' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.tooth_known_auth_discriminates
+
+/-- info: 'Hfhss.ActiveFhe.phase_wrap' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.phase_wrap
+
+/-- info: 'Hfhss.ActiveFhe.wrap_decode_window' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.wrap_decode_window
+
+/-- info: 'Hfhss.ActiveFhe.wrap_decode_window_covers_plan' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.wrap_decode_window_covers_plan
+
+/-- info: 'Hfhss.ActiveFhe.tooth_wrap_decode_without_gap' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.tooth_wrap_decode_without_gap
+
+/-- info: 'Hfhss.ActiveFhe.msg_component_check' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.msg_component_check
+
+/-- info: 'Hfhss.ActiveFhe.msg_components_sum' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.msg_components_sum
+
+/-- info: 'Hfhss.ActiveFhe.tooth_msg_check_without_range' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.tooth_msg_check_without_range
+
+/-- info: 'Hfhss.ActiveFhe.smudging_infeasible' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.smudging_infeasible
+
+/-- info: 'Hfhss.ActiveFhe.uniform_shift_count' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.uniform_shift_count
