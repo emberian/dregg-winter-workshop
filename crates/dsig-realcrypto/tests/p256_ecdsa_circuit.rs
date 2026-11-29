@@ -125,7 +125,7 @@ fn mul_n(a: &U256, b: &U256) -> U256 {
 /// with nonce `k` and secret `d`, `e = u1 r d / (k - u1)` and `s = (e + r d) / k`.
 fn signature_with_u1(u1: &U256) -> (U256, U256, U256, U256, U256) {
     let d = u("2b7e151628aed2a6abf7158809cf4f3c762e7160f38b4da56a784d9045190cfe");
-    let k = u("51a5f3c1e2d4b6a798877665544332211ffeeddccbbaa99887766554433221100");
+    let k = u("51a5f3c1e2d4b6a798877665544332211ffeeddccbbaa9988776655443322110");
     let (qx, qy) = ProjectivePoint::GENERATOR.mul_scalar(&d).to_affine().expect("d G finite");
     let (kx, _) = ProjectivePoint::GENERATOR.mul_scalar(&k).to_affine().expect("k G finite");
     let r = mod_n(&Big::from_u256(&kx));
@@ -151,7 +151,9 @@ fn ecdsa_tooth_wrong_digest_rejected() {
     let q = Pt::affine(qx, qy);
     let a = c.assign(&q, &e, &Choices::honest(&q, &e, &r, &s));
     let e2 = U256([e.0[0] ^ 1, e.0[1], e.0[2], e.0[3]]);
-    assert_eq!(prove_then_verify(&qx, &qy, &e2, &a, &mut rng), zerocheck("fin"));
+    // The public columns are bound into the transcript, so every challenge moves and the first
+    // table checked, `ec`, already fails.
+    assert_eq!(prove_then_verify(&qx, &qy, &e2, &a, &mut rng), zerocheck("ec"));
 
     let forged = c.assign(&q, &e2, &Choices::honest(&q, &e2, &r, &s));
     assert!(!forged.closes);
