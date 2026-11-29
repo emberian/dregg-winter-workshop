@@ -549,4 +549,225 @@ theorem circuitDescriptor_sound (c : Circuit) (hwf : GatesWF c.gates)
   rw [← pubPoly_active h]
   exact sat_wire_values c hwf hfit pub wit pin hin hsat r hr
 
+/-! ## The honest witness -/
+
+/-- The honest witness: `o` is the wire's bit, `x` and `y` are the bits of the wires `xi` and
+`yi` name, and `mx`, `my` count the rows that name each wire. -/
+def witnessOf (c : Circuit) (pin : Nat → Bool) : TableAssignment := fun _ col r =>
+  if col = "o" then bit ((c.eval pin).getD r false)
+  else if col = "x" then bit ((c.eval pin).getD (xiAt c r) false)
+  else if col = "y" then bit ((c.eval pin).getD (yiAt c r) false)
+  else if col = "mx" then
+    Fp61.ofNat ((List.range (nRows c)).filter fun i => xiAt c i == r).length
+  else if col = "my" then
+    Fp61.ofNat ((List.range (nRows c)).filter fun i => yiAt c i == r).length
+  else Fp61.ofNat 0
+
+section Witness
+
+variable (c : Circuit) (pin : Nat → Bool) (t : String) (r : Nat)
+
+theorem wit_o : witnessOf c pin t "o" r = bit ((c.eval pin).getD r false) := by
+  simp [witnessOf]
+theorem wit_x : witnessOf c pin t "x" r = bit ((c.eval pin).getD (xiAt c r) false) := by
+  simp [witnessOf]
+theorem wit_y : witnessOf c pin t "y" r = bit ((c.eval pin).getD (yiAt c r) false) := by
+  simp [witnessOf]
+theorem wit_mx : witnessOf c pin t "mx" r =
+    Fp61.ofNat ((List.range (nRows c)).filter fun i => xiAt c i == r).length := by
+  simp [witnessOf]
+theorem wit_my : witnessOf c pin t "my" r =
+    Fp61.ofNat ((List.range (nRows c)).filter fun i => yiAt c i == r).length := by
+  simp [witnessOf]
+
+end Witness
+
+theorem witness_gate_row (c : Circuit) (hwf : GatesWF c.gates) (pin : Nat → Bool) (r : Nat) :
+    gatePoly (Fp61.ofNat (qgOf c.gates[r]?)) (Fp61.ofNat (qcOf c.gates[r]?))
+      (Fp61.ofNat (qxOf c.gates[r]?)) (Fp61.ofNat (qyOf c.gates[r]?))
+      (Fp61.ofNat (qxyOf c.gates[r]?)) (bit ((c.eval pin).getD r false))
+      (bit ((c.eval pin).getD (xiAt c r) false)) (bit ((c.eval pin).getD (yiAt c r) false)) =
+      Fp61.ofNat 0 := by
+  by_cases hr : r < c.gates.length
+  · have hw := hwf r hr
+    have hval := evalGates_getD pin c.gates r hr
+    have hopt : c.gates[r]? = some c.gates[r] := List.getElem?_eq_getElem hr
+    unfold Circuit.eval xiAt yiAt
+    rw [hval, hopt]
+    cases hgr : c.gates[r] with
+    | inp => exact gatePoly_inactive _ _ _ _ _ _ _
+    | const b => exact gatePoly_of_eq (rhs_const b _ _).symm
+    | and x y =>
+      rw [hgr] at hw
+      have hw1 : x < r := hw.1
+      have hw2 : y < r := hw.2
+      simp only [Gate.val, take_getD _ hw1, take_getD _ hw2, xiOf, yiOf]
+      exact gatePoly_of_eq (rhs_and _ _).symm
+    | xor x y =>
+      rw [hgr] at hw
+      have hw1 : x < r := hw.1
+      have hw2 : y < r := hw.2
+      simp only [Gate.val, take_getD _ hw1, take_getD _ hw2, xiOf, yiOf]
+      exact gatePoly_of_eq (rhs_xor _ _).symm
+    | or x y =>
+      rw [hgr] at hw
+      have hw1 : x < r := hw.1
+      have hw2 : y < r := hw.2
+      simp only [Gate.val, take_getD _ hw1, take_getD _ hw2, xiOf, yiOf]
+      exact gatePoly_of_eq (rhs_or _ _).symm
+    | not x =>
+      rw [hgr] at hw
+      have hw1 : x < r := hw
+      simp only [Gate.val, take_getD _ hw1, xiOf, yiOf]
+      exact gatePoly_of_eq (rhs_not _).symm
+  · rw [List.getElem?_eq_none (by omega)]
+    exact gatePoly_inactive _ _ _ _ _ _ _
+
+theorem witness_pub_row (c : Circuit) (pub : TableAssignment) (pin : Nat → Bool)
+    (hpub : PubMatches c pub (c.eval pin)) (r : Nat) :
+    pubPoly (Fp61.ofNat (ipAt c r)) (bit ((c.eval pin).getD r false)) (pub "g" "pub" r) =
+      Fp61.ofNat 0 := by
+  unfold pubPoly ipAt
+  cases hp : c.isPub r with
+  | true => rw [hpub r hp, sub_self, zero_mul, mul_zero]; rfl
+  | false => exact zero_mul _
+
+theorem pullX_complete (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24)
+    (pub : TableAssignment) (pin : Nat → Bool) :
+    logupPullSat (circuitDescriptor c) pub (witnessOf c pin) pullX = true := by
+  have hN := nRows_lt_p61 c hfit
+  let rawRows : List (List Fp61) :=
+    (List.range (nRows c)).map fun j => [Fp61.ofNat j, bit ((c.eval pin).getD j false)]
+  have hlen : rawRows.length = nRows c := by simp [rawRows]
+  have hraw : ∀ (j : Nat) (hj : j < rawRows.length),
+      rawRows[j] = [Fp61.ofNat j, bit ((c.eval pin).getD j false)] := by
+    intro j hj; simp [rawRows]
+  refine logupPullSat_complete_of_rawRows rawRows (find_gTable c) (find_gTable c) ?_ ?_ ?_ ?_ ?_ ?_
+  · refine nodup_map_inj_on _ List.nodup_range (fun a ha b hb h => ?_)
+    simp only [List.cons.injEq, and_true] at h
+    exact fp61_ofNat_inj_lt (by have := List.mem_range.mp ha; omega)
+      (by have := List.mem_range.mp hb; omega) h.1
+  · rw [hlen]; exact Nat.le_refl _
+  · intro j hj
+    rw [hraw j hj]
+    show [evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) j "idx",
+      evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) j "o"] = _
+    rw [col_idx, col_o, wit_o]
+  · intro j hj
+    have hj' : j < rawRows.length := by rw [hlen]; exact hj
+    rw [dite_eq_left_of_eq_true (eq_true hj'), hraw j hj']
+    show evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) j "mx" = _
+    rw [col_mx, wit_mx]
+    congr 2
+    apply List.filter_congr
+    intro i hi
+    have hi' := List.mem_range.mp hi
+    have htup : evalEmitTuple
+        (evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) i)
+        pullX.sourceTuple =
+        [Fp61.ofNat (xiAt c i), bit ((c.eval pin).getD (xiAt c i) false)] := by
+      show [evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) i "xi",
+        evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) i "x"] = _
+      rw [col_xi c pub _ i hi', col_x, wit_x]
+    have hsel : (evalEmitExpr
+        (evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) i)
+        pullX.selector == Fp61.ofNat 1) = true := rfl
+    rw [hsel, htup, Bool.true_and]
+    apply Bool.eq_iff_iff.mpr
+    simp only [beq_iff_eq, List.cons.injEq, and_true]
+    constructor
+    · intro e; rw [e]; exact ⟨rfl, rfl⟩
+    · intro h
+      exact fp61_ofNat_inj_lt (by have := xiAt_lt c hwf i hi'; omega)
+        (by have : j < nRows c := hj; omega) h.1
+  · intro r _; exact Or.inr rfl
+  · intro r hr _
+    show [evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) r "xi",
+      evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) r "x"] ∈ rawRows
+    rw [col_xi c pub _ r hr, col_x, wit_x]
+    exact List.mem_map.mpr ⟨xiAt c r, List.mem_range.mpr (xiAt_lt c hwf r hr), rfl⟩
+
+theorem pullY_complete (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24)
+    (pub : TableAssignment) (pin : Nat → Bool) :
+    logupPullSat (circuitDescriptor c) pub (witnessOf c pin) pullY = true := by
+  have hN := nRows_lt_p61 c hfit
+  let rawRows : List (List Fp61) :=
+    (List.range (nRows c)).map fun j => [Fp61.ofNat j, bit ((c.eval pin).getD j false)]
+  have hlen : rawRows.length = nRows c := by simp [rawRows]
+  have hraw : ∀ (j : Nat) (hj : j < rawRows.length),
+      rawRows[j] = [Fp61.ofNat j, bit ((c.eval pin).getD j false)] := by
+    intro j hj; simp [rawRows]
+  refine logupPullSat_complete_of_rawRows rawRows (find_gTable c) (find_gTable c) ?_ ?_ ?_ ?_ ?_ ?_
+  · refine nodup_map_inj_on _ List.nodup_range (fun a ha b hb h => ?_)
+    simp only [List.cons.injEq, and_true] at h
+    exact fp61_ofNat_inj_lt (by have := List.mem_range.mp ha; omega)
+      (by have := List.mem_range.mp hb; omega) h.1
+  · rw [hlen]; exact Nat.le_refl _
+  · intro j hj
+    rw [hraw j hj]
+    show [evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) j "idx",
+      evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) j "o"] = _
+    rw [col_idx, col_o, wit_o]
+  · intro j hj
+    have hj' : j < rawRows.length := by rw [hlen]; exact hj
+    rw [dite_eq_left_of_eq_true (eq_true hj'), hraw j hj']
+    show evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) j "my" = _
+    rw [col_my, wit_my]
+    congr 2
+    apply List.filter_congr
+    intro i hi
+    have hi' := List.mem_range.mp hi
+    have htup : evalEmitTuple
+        (evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) i)
+        pullY.sourceTuple =
+        [Fp61.ofNat (yiAt c i), bit ((c.eval pin).getD (yiAt c i) false)] := by
+      show [evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) i "yi",
+        evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) i "y"] = _
+      rw [col_yi c pub _ i hi', col_y, wit_y]
+    have hsel : (evalEmitExpr
+        (evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) i)
+        pullY.selector == Fp61.ofNat 1) = true := rfl
+    rw [hsel, htup, Bool.true_and]
+    apply Bool.eq_iff_iff.mpr
+    simp only [beq_iff_eq, List.cons.injEq, and_true]
+    constructor
+    · intro e; rw [e]; exact ⟨rfl, rfl⟩
+    · intro h
+      exact fp61_ofNat_inj_lt (by have := yiAt_lt c hwf i hi'; omega)
+        (by have : j < nRows c := hj; omega) h.1
+  · intro r _; exact Or.inr rfl
+  · intro r hr _
+    show [evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) r "yi",
+      evalEmitColAt (d := circuitDescriptor c) pub (witnessOf c pin) (gTable c) r "y"] ∈ rawRows
+    rw [col_yi c pub _ r hr, col_y, wit_y]
+    exact List.mem_map.mpr ⟨yiAt c r, List.mem_range.mpr (yiAt_lt c hwf r hr), rfl⟩
+
+/-- **Completeness.** When the public column holds the circuit's values on the public rows, the
+honest witness satisfies the descriptor. -/
+theorem circuitDescriptor_complete (c : Circuit) (hwf : GatesWF c.gates)
+    (hfit : c.gates.length ≤ 2 ^ 24) (pub : TableAssignment) (pin : Nat → Bool)
+    (hpub : PubMatches c pub (c.eval pin)) :
+    Sat (circuitDescriptor c) pub (witnessOf c pin) := by
+  have hnoBus : ∀ b ∈ (circuitDescriptor c).linmemBuses,
+      linmemBusSat (circuitDescriptor c) pub (witnessOf c pin) b = true := by
+    intro b hb; cases hb
+  have hnoBound : ∀ bb ∈ (circuitDescriptor c).beforeBounds,
+      beforeBoundSat (circuitDescriptor c) pub (witnessOf c pin) bb = true := by
+    intro bb hb; cases hb
+  refine And.intro (fun g hg => ?_) (And.intro (fun p hp => ?_) (And.intro hnoBus hnoBound))
+  · rcases List.mem_cons.mp hg with rfl | hg
+    · refine (polyGateSat_eval_iff c pub _).mpr (fun r _ => ?_)
+      rw [wit_o, wit_x, wit_y]
+      exact witness_gate_row c hwf pin r
+    · rcases List.mem_cons.mp hg with rfl | hg
+      · refine (polyGateSat_pub_iff c pub _).mpr (fun r _ => ?_)
+        rw [wit_o]
+        exact witness_pub_row c pub pin hpub r
+      · cases hg
+  · rcases List.mem_cons.mp hp with rfl | hp
+    · exact pullX_complete c hwf hfit pub pin
+    · rcases List.mem_cons.mp hp with rfl | hp
+      · exact pullY_complete c hwf hfit pub pin
+      · cases hp
+
 end PanZk.Compile
