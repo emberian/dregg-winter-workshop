@@ -152,7 +152,8 @@
 //! | char-2 sumcheck mask | `dsig_binfield::zk_sumcheck` | `char2_masked_sumcheck_simulator_bijection` |
 //! | GKR layer masks | [`crate::bitz_gkr::prove_zk`] | `BitzZkGkr.layer_mask_bijection` + the sumcheck bijection |
 //! | leaf reductions with blinding cells | open | open |
-//! | zero-knowledge BaseFold, mask oracle | open | \[Dia25, Thm. 4.3\] (paper) |
+//! | zero-knowledge BaseFold for `K`-valued oracles (mask oracle) | `dsig_binfield::zk_pcs` | \[Dia25, Thm. 4.3\] (paper, not mechanised) |
+//! | zero-knowledge BaseFold for the packed bit tables | open | \[Dia25, Thm. 4.3\] (paper) |
 //! | ring-switch lane blinding | open | span bound (paper) |
 //!
 //! # References

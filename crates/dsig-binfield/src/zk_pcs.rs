@@ -1,0 +1,685 @@
+//! Hiding commitment to a `BinExt`-valued multilinear with zero-knowledge linear-query openings:
+//! the zero-knowledge BaseFold of Diamond \[Dia25, Cons. 4.1\], batched as in \[Binius64, §7.2\].
+//!
+//! # Construction
+//!
+//! The message is `M : {0, 1}^l -> K` (`K = BinExt`). Following `crate::pcs`, a multilinear is
+//! encoded by evaluating its monomial coefficients, read as Lin–Chung–Han novel-basis
+//! coefficients, with the additive NTT, and BaseFold folds hypercube values and codewords in
+//! lockstep. The commitment works on `v = l + 1` variables:
+//!
+//! * `P'` has the monomial coefficients of `M` in positions `< 2^l` and `kappa` uniform **pads**
+//!   in positions `2^l, ..., 2^l + kappa - 1` (monomials containing the top variable), so
+//!   `P'(x, 0) = M(x)`. In the novel basis `X_(2^l + j) = W_l X_j`, and the evaluation domain is
+//!   the affine subspace `X^(d0) + span(1, X, ..., X^(d0 - 1))` of `GF(2^64)`, disjoint from the
+//!   zero set `span(1, ..., X^(l-1))` of `W_l`; hence for every set of at most `kappa` distinct
+//!   domain points the pads map bijectively onto the codeword's values there \[Dia25, Lemma 4.4\].
+//!   `kappa = queries * 2^fold_0`, every symbol the query phase can open at the first stage.
+//! * `P''` (the **mask**) has `2^l + kappa` uniform monomial coefficients in the same positions.
+//! * One Merkle tree commits, per fiber of `2^fold_0` positions, the fibers of `Enc(P')` and
+//!   `Enc(P'')` and a uniform salt.
+//!
+//! An opening of linear queries `<M, T_j> = s_j` (`T_j : {0, 1}^l -> K`) draws `beta` and batches
+//! them into `<M, T> = s`; the prover sends `s' = <P''(., 0), T>`; the verifier draws `alpha`; both
+//! run BaseFold on `G = alpha P' + P''` with the weight `T'(x, x_l) = T(x) (1 + x_l)` and the claim
+//! `alpha s + s'`. Stage-0 fibers of `G` are recomputed from the opened fibers of `P'` and `P''`;
+//! later stages commit folded codewords of `G` as in `crate::pcs`.
+//!
+//! Soundness is that of `crate::pcs`'s BaseFold on `v` word variables (the query count is taken
+//! from [`BinPcsParams`] for `v`), plus `J / |K|` for the batching and `1 / |K|` for the
+//! combination with the mask (the proximity gap of the `alpha`-line is the one BaseFold already
+//! uses for its folds) \[Dia25, Thm. 4.2\].
+//!
+//! # Zero knowledge
+//!
+//! For `alpha != 0`, `P'' -> G` is a bijection, so `G` is uniform on the `2^l + kappa`-coefficient
+//! space subject to `<T', G> = alpha s + s'`, and `s'` is uniform; everything after `alpha` except
+//! the opened fibers of `P'`, `P''` is a function of `G` and the coins. The opened fibers of `P'`
+//! are uniform by the pads, and those of `P''` are `G - alpha P'` there. Every leaf carries a
+//! uniform salt. Simulator: \[Dia25, Thm. 4.3\] (paper; not mechanised here). An opening consumes
+//! the prover state: a second opening of the same `P''` would not be zero knowledge.
+//!
+//! \[Dia25\] Diamond. Zero-knowledge polynomial commitment in binary fields. ePrint 2025/1015.
+//! \[Binius64\] Irreducible. Binius64 blueprint, §7.2.
+
+use dsig_field::keccak::Digest;
+
+use crate::ext::BinExt;
+use crate::gf64::GF2_64;
+use crate::merkle::{MerkleTree, hash_leaf_ext, root_from_opening};
+use crate::pcs::{BinPcsError, BinPcsParams, FINAL_VARS};
+use crate::poly::fold;
+use crate::transcript::BinTranscript;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZkPcsParams {
+    /// `l`: variables of the message.
+    pub vars: usize,
+    pub log_inv_rate: usize,
+    /// Folds over the `v = l + 1` committed variables down to `FINAL_VARS`.
+    pub fold_schedule: Vec<usize>,
+    pub queries: usize,
+    /// `kappa`.
+    pub pads: usize,
+}
+
+impl ZkPcsParams {
+    /// The 128-bit QROM query count of [`BinPcsParams::qrom_128`] for `l + 1` word variables.
+    pub fn qrom_128(vars: usize) -> Result<Self, BinPcsError> {
+        let base = BinPcsParams::qrom_128(vars + 1 + 6)?;
+        let pads = base.queries << base.fold_schedule[0];
+        if pads > 1 << vars {
+            return Err(BinPcsError::Size);
+        }
+        Ok(Self { vars, log_inv_rate: base.log_inv_rate, fold_schedule: base.fold_schedule, queries: base.queries, pads })
+    }
+
+    fn v(&self) -> usize {
+        self.vars + 1
+    }
+
+    fn d0(&self) -> usize {
+        self.v() + self.log_inv_rate
+    }
+
+    pub fn descriptor(&self) -> Vec<u8> {
+        let mut out = b"dsig-zkpcs/v1".to_vec();
+        for x in [self.vars, self.log_inv_rate, self.queries, self.pads] {
+            out.extend_from_slice(&(x as u64).to_le_bytes());
+        }
+        self.fold_schedule.iter().for_each(|&f| out.push(f as u8));
+        out
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Affine additive NTT
+// ------------------------------------------------------------------------------------------------
+
+/// Normalized twiddle bases `tw^(s)_i` and normalized shifts `sh^(s)` of the affine domains
+/// `S^(s)`, `S^(0) = X^d + span(1, ..., X^(d-1))`, `S^(s+1) = q(S^(s) / b^(s)_0)`, `q(x) = x^2 + x`.
+struct AffineDomain {
+    tw: Vec<Vec<GF2_64>>,
+    sh: Vec<GF2_64>,
+}
+
+impl AffineDomain {
+    fn new(d: usize, steps: usize) -> Self {
+        assert!(d < 64);
+        let mut basis: Vec<GF2_64> = (0..d).map(|i| GF2_64(1u64 << i)).collect();
+        let mut shift = GF2_64(1u64 << d);
+        let (mut tw, mut sh) = (Vec::with_capacity(steps), Vec::with_capacity(steps));
+        for _ in 0..steps {
+            let g0_inv = basis[0].inverse();
+            let t: Vec<GF2_64> = basis[1..].iter().map(|&b| b * g0_inv).collect();
+            let s = shift * g0_inv;
+            basis = t.iter().map(|&w| w.square() ^ w).collect();
+            shift = s.square() ^ s;
+            tw.push(t);
+            sh.push(s);
+        }
+        Self { tw, sh }
+    }
+
+    /// Normalized point of the even element of pair `j` at step `s`.
+    fn twiddle(&self, s: usize, mut j: usize) -> GF2_64 {
+        let mut acc = self.sh[s];
+        while j != 0 {
+            acc ^= self.tw[s][j.trailing_zeros() as usize];
+            j &= j - 1;
+        }
+        acc
+    }
+}
+
+fn bit_reverse(x: usize, bits: usize) -> usize {
+    if bits == 0 { 0 } else { x.reverse_bits() >> (usize::BITS as usize - bits) }
+}
+
+/// Evaluate `2^m` novel-basis coefficients on `S^(first)` of dimension `d` (the step-`first`
+/// domain of `dom`), as `crate::pcs::additive_fft` does on linear subspaces.
+fn affine_ntt(coeffs: &[BinExt], d: usize, dom: &AffineDomain, first: usize) -> Vec<BinExt> {
+    let m = coeffs.len().trailing_zeros() as usize;
+    assert!(d >= m);
+    let n = 1usize << d;
+    let mut cur: Vec<BinExt> = (0..n).map(|k| coeffs[bit_reverse(k >> (d - m), m)]).collect();
+    let mut next = vec![BinExt::ZERO; n];
+    for s in (0..m).rev() {
+        let half = 1usize << (d - s - 1);
+        for (p, out) in next.chunks_exact_mut(2).enumerate() {
+            let (b, j) = (p / half, p % half);
+            let base = b * 2 * half;
+            let o = cur[base + half + j];
+            let lo = cur[base + j] ^ o.mul_gf64(dom.twiddle(first + s, j));
+            out[0] = lo;
+            out[1] = lo ^ o;
+        }
+        core::mem::swap(&mut cur, &mut next);
+    }
+    cur
+}
+
+fn fold_code(code: &[BinExt], step: usize, r: BinExt, dom: &AffineDomain) -> Vec<BinExt> {
+    (0..code.len() / 2)
+        .map(|j| {
+            let (lo, hi) = (code[2 * j], code[2 * j + 1]);
+            lo ^ ((BinExt::from_gf64(dom.twiddle(step, j)) ^ r) * (lo ^ hi))
+        })
+        .collect()
+}
+
+/// Hypercube values <-> monomial coefficients (the transform is an involution over `GF(2)`).
+fn xor_transform(v: &mut [BinExt]) {
+    let mut half = 1;
+    while half < v.len() {
+        for blk in v.chunks_exact_mut(2 * half) {
+            let (lo, hi) = blk.split_at_mut(half);
+            for (a, b) in lo.iter().zip(hi.iter_mut()) {
+                *b ^= *a;
+            }
+        }
+        half <<= 1;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Commit / open / verify
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkCommitment {
+    pub root: Digest,
+}
+
+/// Prover state of one commitment; [`open`] consumes it.
+pub struct ZkProverState {
+    params: ZkPcsParams,
+    commitment: ZkCommitment,
+    /// Monomial coefficients of `P'` and `P''` (`2^v` each).
+    p1: Vec<BinExt>,
+    p2: Vec<BinExt>,
+    f1: Vec<BinExt>,
+    f2: Vec<BinExt>,
+    salts: Vec<BinExt>,
+    tree: MerkleTree,
+}
+
+fn leaf_digest(f1: &[BinExt], f2: &[BinExt], salt: BinExt) -> Digest {
+    let mut leaf = Vec::with_capacity(2 * f1.len() + 1);
+    leaf.extend_from_slice(f1);
+    leaf.extend_from_slice(f2);
+    leaf.push(salt);
+    hash_leaf_ext(&leaf)
+}
+
+/// Commit `message` (`2^vars` values) with pads, mask and salts from `sample`.
+pub fn commit(params: &ZkPcsParams, message: &[BinExt], mut sample: impl FnMut() -> BinExt) -> (ZkCommitment, ZkProverState) {
+    let (l, v) = (params.vars, params.v());
+    assert_eq!(message.len(), 1 << l, "message length");
+    let mut p1 = vec![BinExt::ZERO; 1 << v];
+    p1[..1 << l].copy_from_slice(message);
+    xor_transform(&mut p1[..1 << l]);
+    for slot in &mut p1[1 << l..(1 << l) + params.pads] {
+        *slot = sample();
+    }
+    let mut p2 = vec![BinExt::ZERO; 1 << v];
+    for slot in &mut p2[..(1 << l) + params.pads] {
+        *slot = sample();
+    }
+    let dom = AffineDomain::new(params.d0(), v);
+    let (f1, f2) = (affine_ntt(&p1, params.d0(), &dom, 0), affine_ntt(&p2, params.d0(), &dom, 0));
+    let w = 1usize << params.fold_schedule[0];
+    let salts: Vec<BinExt> = (0..f1.len() / w).map(|_| sample()).collect();
+    let tree = MerkleTree::new((0..salts.len()).map(|j| leaf_digest(&f1[j * w..(j + 1) * w], &f2[j * w..(j + 1) * w], salts[j])).collect());
+    let commitment = ZkCommitment { root: tree.root() };
+    (commitment.clone(), ZkProverState { params: params.clone(), commitment, p1, p2, f1, f2, salts, tree })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkStage0Opening {
+    pub fibers1: Vec<BinExt>,
+    pub fibers2: Vec<BinExt>,
+    pub salts: Vec<BinExt>,
+    pub siblings: Vec<Digest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkInnerOpening {
+    pub fibers: Vec<BinExt>,
+    pub siblings: Vec<Digest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkPcsProof {
+    /// `s' = <P''(., 0), T>`.
+    pub mask_claim: BinExt,
+    pub fold_sumcheck: Vec<[BinExt; 2]>,
+    pub inner_roots: Vec<Digest>,
+    pub final_coeffs: Vec<BinExt>,
+    pub stage0: ZkStage0Opening,
+    pub inner: Vec<ZkInnerOpening>,
+}
+
+impl ZkPcsProof {
+    pub fn byte_len(&self) -> usize {
+        let e = crate::BIN_EXT_BYTES;
+        e * (1 + 2 * self.fold_sumcheck.len() + self.final_coeffs.len())
+            + 50 * self.inner_roots.len()
+            + e * (self.stage0.fibers1.len() + self.stage0.fibers2.len() + self.stage0.salts.len())
+            + 50 * self.stage0.siblings.len()
+            + self.inner.iter().map(|o| e * o.fibers.len() + 50 * o.siblings.len()).sum::<usize>()
+    }
+}
+
+/// A linear query `<M, weights> = value`.
+pub type LinearQuery = (Vec<BinExt>, BinExt);
+
+fn bind_statement(params: &ZkPcsParams, commitment: &ZkCommitment, queries: &[LinearQuery], t: &mut BinTranscript) -> Result<(), BinPcsError> {
+    if queries.is_empty() || queries.iter().any(|(w, _)| w.len() != 1 << params.vars) {
+        return Err(BinPcsError::Claims);
+    }
+    t.absorb(b"zkpcs/params", &params.descriptor());
+    t.absorb_digest(b"zkpcs/root", &commitment.root);
+    t.absorb(b"zkpcs/num-queries", &(queries.len() as u64).to_le_bytes());
+    queries.iter().for_each(|(_, s)| t.absorb_ext(b"zkpcs/value", &[*s]));
+    Ok(())
+}
+
+/// `T = sum_j beta^j T_j`, `s = sum_j beta^j s_j`.
+fn batch(queries: &[LinearQuery], beta: BinExt) -> (Vec<BinExt>, BinExt) {
+    let mut weight = vec![BinExt::ZERO; queries[0].0.len()];
+    let (mut s, mut pow) = (BinExt::ZERO, BinExt::ONE);
+    for (w, v) in queries {
+        weight.iter_mut().zip(w).for_each(|(a, &b)| *a ^= pow * b);
+        s ^= pow * *v;
+        pow *= beta;
+    }
+    (weight, s)
+}
+
+fn sample_queries(params: &ZkPcsParams, t: &mut BinTranscript) -> Vec<usize> {
+    let bits = params.d0() - params.fold_schedule[0];
+    let mut q: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(bits)).collect();
+    q.sort_unstable();
+    q.dedup();
+    q
+}
+
+/// Open the linear queries `<M, T_j> = s_j`. The caller has bound the queries' weights to its
+/// transcript (they are derived from it); the values are bound here.
+pub fn open(state: ZkProverState, queries: &[LinearQuery], t: &mut BinTranscript) -> Result<ZkPcsProof, BinPcsError> {
+    let params = &state.params;
+    let (l, v) = (params.vars, params.v());
+    bind_statement(params, &state.commitment, queries, t)?;
+    let beta = t.challenge_ext();
+    let (weight, _) = batch(queries, beta);
+    let mut p2_low = state.p2[..1 << l].to_vec();
+    xor_transform(&mut p2_low);
+    let mask_claim = weight.iter().zip(&p2_low).fold(BinExt::ZERO, |a, (&x, &y)| a ^ (x * y));
+    t.absorb_ext(b"zkpcs/mask-claim", &[mask_claim]);
+    let alpha = t.challenge_ext();
+
+    let mut g_hyp: Vec<BinExt> = state.p1.iter().zip(&state.p2).map(|(&a, &b)| (alpha * a) ^ b).collect();
+    xor_transform(&mut g_hyp);
+    let mut w_hyp = weight;
+    w_hyp.resize(1 << v, BinExt::ZERO);
+    let mut code: Vec<BinExt> = state.f1.iter().zip(&state.f2).map(|(&a, &b)| (alpha * a) ^ b).collect();
+    let dom = AffineDomain::new(params.d0(), v);
+
+    let mut fold_sumcheck = Vec::with_capacity(v - FINAL_VARS);
+    let mut inner_roots = Vec::new();
+    let mut inner_codes: Vec<(Vec<BinExt>, MerkleTree, usize)> = Vec::new();
+    let mut step = 0usize;
+    for (stage, &k_fold) in params.fold_schedule.iter().enumerate() {
+        for _ in 0..k_fold {
+            let msg = dsig_field::sumcheck::quadratic_message(&g_hyp, &w_hyp);
+            t.absorb_ext(b"zkpcs/fold-sc", &msg);
+            let r = t.challenge_ext();
+            fold_sumcheck.push(msg);
+            g_hyp = fold(&g_hyp, r);
+            w_hyp = fold(&w_hyp, r);
+            code = fold_code(&code, step, r, &dom);
+            step += 1;
+        }
+        if stage + 1 < params.fold_schedule.len() {
+            let w = 1usize << params.fold_schedule[stage + 1];
+            let tree = MerkleTree::new((0..code.len() / w).map(|j| hash_leaf_ext(&code[j * w..(j + 1) * w])).collect());
+            t.absorb_digest(b"zkpcs/inner-root", &tree.root());
+            inner_roots.push(tree.root());
+            inner_codes.push((code.clone(), tree, params.fold_schedule[stage + 1]));
+        }
+    }
+    let mut final_coeffs = g_hyp;
+    xor_transform(&mut final_coeffs);
+    t.absorb_ext(b"zkpcs/final", &final_coeffs);
+
+    let queries_idx = sample_queries(params, t);
+    let w0 = 1usize << params.fold_schedule[0];
+    let mut stage0 = ZkStage0Opening { fibers1: Vec::new(), fibers2: Vec::new(), salts: Vec::new(), siblings: state.tree.open(&queries_idx) };
+    for &q in &queries_idx {
+        stage0.fibers1.extend_from_slice(&state.f1[q * w0..(q + 1) * w0]);
+        stage0.fibers2.extend_from_slice(&state.f2[q * w0..(q + 1) * w0]);
+        stage0.salts.push(state.salts[q]);
+    }
+    let mut inner = Vec::with_capacity(inner_codes.len());
+    let mut cur_q = queries_idx;
+    for (codew, tree, k) in &inner_codes {
+        let mut next: Vec<usize> = cur_q.iter().map(|&q| q >> k).collect();
+        next.dedup();
+        let w = 1usize << k;
+        let mut fibers = Vec::with_capacity(next.len() * w);
+        next.iter().for_each(|&q| fibers.extend_from_slice(&codew[q * w..(q + 1) * w]));
+        inner.push(ZkInnerOpening { fibers, siblings: tree.open(&next) });
+        cur_q = next;
+    }
+    Ok(ZkPcsProof { mask_claim, fold_sumcheck, inner_roots, final_coeffs, stage0, inner })
+}
+
+/// Fold one opened fiber at stage offset `step0` for query `q` (fiber index).
+fn fold_fiber(mut cur: Vec<BinExt>, q: usize, step0: usize, challenges: &[BinExt], dom: &AffineDomain) -> BinExt {
+    let k = cur.len().trailing_zeros() as usize;
+    for local in 0..k {
+        let base_j = q << (k - 1 - local);
+        let r = challenges[step0 + local];
+        cur = (0..cur.len() / 2)
+            .map(|u| {
+                let (lo, hi) = (cur[2 * u], cur[2 * u + 1]);
+                lo ^ ((BinExt::from_gf64(dom.twiddle(step0 + local, base_j + u)) ^ r) * (lo ^ hi))
+            })
+            .collect();
+    }
+    cur[0]
+}
+
+/// Verify [`open`].
+pub fn verify(params: &ZkPcsParams, commitment: &ZkCommitment, queries: &[LinearQuery], proof: &ZkPcsProof, t: &mut BinTranscript) -> Result<(), BinPcsError> {
+    let v = params.v();
+    let total = v - FINAL_VARS;
+    if proof.fold_sumcheck.len() != total
+        || proof.inner_roots.len() + 1 != params.fold_schedule.len()
+        || proof.inner.len() + 1 != params.fold_schedule.len()
+        || proof.final_coeffs.len() != 1 << FINAL_VARS
+    {
+        return Err(BinPcsError::Shape);
+    }
+    bind_statement(params, commitment, queries, t)?;
+    let beta = t.challenge_ext();
+    let (weight, s) = batch(queries, beta);
+    t.absorb_ext(b"zkpcs/mask-claim", &[proof.mask_claim]);
+    let alpha = t.challenge_ext();
+    let mut claim = (alpha * s) ^ proof.mask_claim;
+    let mut w_hyp = weight;
+    w_hyp.resize(1 << v, BinExt::ZERO);
+    let mut challenges = Vec::with_capacity(total);
+    let mut idx = 0usize;
+    for (stage, &k_fold) in params.fold_schedule.iter().enumerate() {
+        for _ in 0..k_fold {
+            let msg = proof.fold_sumcheck[idx];
+            t.absorb_ext(b"zkpcs/fold-sc", &msg);
+            let r = t.challenge_ext();
+            claim = dsig_field::sumcheck::quadratic_step(claim, msg, r);
+            w_hyp = fold(&w_hyp, r);
+            challenges.push(r);
+            idx += 1;
+        }
+        if stage + 1 < params.fold_schedule.len() {
+            t.absorb_digest(b"zkpcs/inner-root", &proof.inner_roots[stage]);
+        }
+    }
+    let mut final_hyp = proof.final_coeffs.clone();
+    xor_transform(&mut final_hyp);
+    let final_sum = w_hyp.iter().zip(&final_hyp).fold(BinExt::ZERO, |a, (&x, &y)| a ^ (x * y));
+    if final_sum != claim {
+        return Err(BinPcsError::BaseFoldSumcheck);
+    }
+    t.absorb_ext(b"zkpcs/final", &proof.final_coeffs);
+
+    let dom = AffineDomain::new(params.d0(), v);
+    let d_final = FINAL_VARS + params.log_inv_rate;
+    let final_code = affine_ntt(&proof.final_coeffs, d_final, &dom, total);
+
+    let queries_idx = sample_queries(params, t);
+    let w0 = 1usize << params.fold_schedule[0];
+    let op = &proof.stage0;
+    if op.fibers1.len() != queries_idx.len() * w0 || op.fibers2.len() != op.fibers1.len() || op.salts.len() != queries_idx.len() {
+        return Err(BinPcsError::Shape);
+    }
+    let mut leaves = Vec::with_capacity(queries_idx.len());
+    let mut targets = Vec::with_capacity(queries_idx.len());
+    for (i, &q) in queries_idx.iter().enumerate() {
+        let (a, b) = (&op.fibers1[i * w0..(i + 1) * w0], &op.fibers2[i * w0..(i + 1) * w0]);
+        leaves.push((q, leaf_digest(a, b, op.salts[i])));
+        let g: Vec<BinExt> = a.iter().zip(b).map(|(&x, &y)| (alpha * x) ^ y).collect();
+        targets.push((q, fold_fiber(g, q, 0, &challenges, &dom)));
+    }
+    let height = params.d0() - params.fold_schedule[0];
+    if root_from_opening(height, &leaves, &op.siblings) != Some(commitment.root) {
+        return Err(BinPcsError::Merkle { tree: 0 });
+    }
+    let mut step0 = params.fold_schedule[0];
+    let mut d_cur = params.d0() - params.fold_schedule[0];
+    for (stage, inner) in proof.inner.iter().enumerate() {
+        let k = params.fold_schedule[stage + 1];
+        let w = 1usize << k;
+        let mut next: Vec<usize> = targets.iter().map(|&(q, _)| q >> k).collect();
+        next.dedup();
+        if inner.fibers.len() != next.len() * w {
+            return Err(BinPcsError::Shape);
+        }
+        let mut leaves = Vec::with_capacity(next.len());
+        let mut new_targets = Vec::with_capacity(next.len());
+        for (i, &q) in next.iter().enumerate() {
+            let fiber = &inner.fibers[i * w..(i + 1) * w];
+            for &(tq, val) in targets.iter().filter(|&&(tq, _)| tq >> k == q) {
+                if fiber[tq & (w - 1)] != val {
+                    return Err(BinPcsError::FoldConsistency { tree: stage + 1 });
+                }
+            }
+            leaves.push((q, hash_leaf_ext(fiber)));
+            new_targets.push((q, fold_fiber(fiber.to_vec(), q, step0, &challenges, &dom)));
+        }
+        if root_from_opening(d_cur - k, &leaves, &inner.siblings) != Some(proof.inner_roots[stage]) {
+            return Err(BinPcsError::Merkle { tree: stage + 1 });
+        }
+        targets = new_targets;
+        step0 += k;
+        d_cur -= k;
+    }
+    for &(q, val) in &targets {
+        if final_code[q] != val {
+            return Err(BinPcsError::FinalPoly);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::poly::{eq_table, mle_eval};
+    use dsig_field::rng::XofRng;
+
+    fn sampler(seed: u8) -> impl FnMut() -> BinExt {
+        sampler_wide(seed as u64)
+    }
+
+    fn sampler_wide(seed: u64) -> impl FnMut() -> BinExt {
+        let mut bytes = [0x5au8; 32];
+        bytes[..8].copy_from_slice(&seed.to_le_bytes());
+        let mut rng = XofRng::from_seed(bytes);
+        move || BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
+    }
+
+    fn dot(a: &[BinExt], b: &[BinExt]) -> BinExt {
+        a.iter().zip(b).fold(BinExt::ZERO, |s, (&x, &y)| s ^ (x * y))
+    }
+
+    const L: usize = 12;
+
+    fn setup(seed: u8) -> (ZkPcsParams, Vec<BinExt>, Vec<LinearQuery>) {
+        let params = ZkPcsParams::qrom_128(L).unwrap();
+        let mut s = sampler(seed);
+        let msg: Vec<BinExt> = (0..1 << L).map(|_| s()).collect();
+        let point: Vec<BinExt> = (0..L).map(|_| s()).collect();
+        let w1: Vec<BinExt> = (0..1 << L).map(|_| s()).collect();
+        let mut w2 = vec![BinExt::ZERO; 1 << L];
+        w2[7] = BinExt::ONE;
+        w2[100] = s();
+        let qs = vec![(eq_table(&point), mle_eval(&msg, &point)), (w1.clone(), dot(&w1, &msg)), (w2.clone(), dot(&w2, &msg))];
+        (params, msg, qs)
+    }
+
+    fn prove(params: &ZkPcsParams, msg: &[BinExt], qs: &[LinearQuery], seed: u64) -> (ZkCommitment, ZkPcsProof) {
+        let (c, st) = commit(params, msg, sampler_wide(seed));
+        let mut t = BinTranscript::new(b"zkpcs-test");
+        t.absorb_digest(b"root", &c.root);
+        (c, open(st, qs, &mut t).unwrap())
+    }
+
+    fn check(params: &ZkPcsParams, c: &ZkCommitment, qs: &[LinearQuery], p: &ZkPcsProof) -> Result<(), BinPcsError> {
+        let mut t = BinTranscript::new(b"zkpcs-test");
+        t.absorb_digest(b"root", &c.root);
+        verify(params, c, qs, p, &mut t)
+    }
+
+    #[test]
+    fn zk_pcs_roundtrip_and_parameters() {
+        let (params, msg, qs) = setup(1);
+        assert!(params.pads >= params.queries << params.fold_schedule[0]);
+        let (c, p) = prove(&params, &msg, &qs, 2);
+        check(&params, &c, &qs, &p).unwrap();
+        assert!(p.byte_len() > 0);
+    }
+
+    #[test]
+    fn zk_pcs_rejects_false_values_and_tampering() {
+        let (params, msg, qs) = setup(3);
+        let (c, p) = prove(&params, &msg, &qs, 4);
+        for j in 0..qs.len() {
+            let mut bad = qs.clone();
+            bad[j].1 ^= BinExt::ONE;
+            assert!(check(&params, &c, &bad, &p).is_err(), "false value {j}");
+        }
+        // A prover that opens false values with the honest algorithm is rejected too.
+        let mut lie = qs.clone();
+        lie[1].1 ^= BinExt::ONE;
+        let (c2, p2) = prove(&params, &msg, &lie, 4);
+        assert_eq!(check(&params, &c2, &lie, &p2), Err(BinPcsError::BaseFoldSumcheck));
+        let mut b = p.clone();
+        b.mask_claim ^= BinExt::ONE;
+        assert!(check(&params, &c, &qs, &b).is_err(), "mask claim");
+        let mut b = p.clone();
+        b.stage0.fibers1[3] ^= BinExt::ONE;
+        assert_eq!(check(&params, &c, &qs, &b), Err(BinPcsError::Merkle { tree: 0 }));
+        let mut b = p.clone();
+        b.stage0.salts[0] ^= BinExt::ONE;
+        assert_eq!(check(&params, &c, &qs, &b), Err(BinPcsError::Merkle { tree: 0 }));
+        let mut b = p.clone();
+        b.inner[0].fibers[1] ^= BinExt::ONE;
+        assert!(check(&params, &c, &qs, &b).is_err(), "inner fiber");
+        let mut b = p.clone();
+        b.final_coeffs[5] ^= BinExt::ONE;
+        assert!(check(&params, &c, &qs, &b).is_err(), "final coefficients");
+        let mut b = p;
+        b.fold_sumcheck[2][1] ^= BinExt::ONE;
+        assert!(check(&params, &c, &qs, &b).is_err(), "fold sumcheck");
+    }
+
+    /// Two messages with the same values on every query (they differ by a vector orthogonal to all
+    /// three weights).
+    fn twin(msg: &[BinExt], qs: &[LinearQuery]) -> Vec<BinExt> {
+        // Find delta supported on four free positions with <delta, w_j> = 0 for the three
+        // queries: solve the 3x4 system by elimination over K.
+        let pos = [1usize, 2, 7, 100];
+        let mut m: Vec<Vec<BinExt>> = qs.iter().map(|(w, _)| pos.iter().map(|&p| w[p]).collect()).collect();
+        // Gaussian elimination to reduced row echelon form, free variable = last column.
+        for col in 0..3 {
+            let piv = (col..3).find(|&r| m[r][col] != BinExt::ZERO).unwrap();
+            m.swap(col, piv);
+            let inv = m[col][col].inverse();
+            m[col].iter_mut().for_each(|x| *x *= inv);
+            for r in 0..3 {
+                if r != col && m[r][col] != BinExt::ZERO {
+                    let f = m[r][col];
+                    let row = m[col].clone();
+                    m[r].iter_mut().zip(row).for_each(|(x, y)| *x ^= f * y);
+                }
+            }
+        }
+        let mut delta = [BinExt::ZERO; 4];
+        delta[3] = BinExt::ONE;
+        for r in 0..3 {
+            delta[r] = m[r][3];
+        }
+        let mut out = msg.to_vec();
+        pos.iter().zip(delta).for_each(|(&p, d)| out[p] ^= d);
+        for (w, v) in qs {
+            assert_eq!(dot(w, &out), *v);
+        }
+        assert_ne!(out, msg);
+        out
+    }
+
+    /// #tooth: without pads the opened stage-0 fibers of `P'` are those of the deterministic
+    /// encoding of the message, so "the opened fibers equal those of candidate `M1`" separates two
+    /// messages with the same query values; with the pads the same test accepts neither.
+    #[test]
+    fn tooth_unpadded_fibers_identify_the_message() {
+        let (params, m1, qs) = setup(5);
+        let m2 = twin(&m1, &qs);
+        let mut bare = params.clone();
+        bare.pads = 0;
+        let fibers_of = |p: &ZkPcsParams, m: &[BinExt], q: &[usize]| -> Vec<BinExt> {
+            let (_, st) = commit(p, m, sampler(99));
+            let w = 1 << p.fold_schedule[0];
+            q.iter().flat_map(|&i| st.f1[i * w..(i + 1) * w].to_vec()).collect()
+        };
+        for (p, padded) in [(&bare, false), (&params, true)] {
+            for (real, is_m1) in [(&m1, true), (&m2, false)] {
+                let (c, proof) = prove(p, real, &qs, 6);
+                check(p, &c, &qs, &proof).unwrap();
+                // Recover the query positions by replaying the verifier's transcript.
+                let positions: Vec<usize> = {
+                    let w = 1usize << p.fold_schedule[0];
+                    let (c2, st) = commit(p, real, sampler_wide(6));
+                    assert_eq!(c2, c);
+                    (0..st.f1.len() / w).filter(|&i| proof.stage0.fibers1.chunks(w).any(|f| f == &st.f1[i * w..(i + 1) * w])).collect()
+                };
+                let test = fibers_of(p, &m1, &positions) == proof.stage0.fibers1;
+                if padded {
+                    assert!(!test, "padded commitment");
+                } else {
+                    assert_eq!(test, is_m1, "unpadded commitment");
+                }
+            }
+        }
+    }
+
+    /// Bucket statistics of the revealed values agree for twin messages.
+    #[test]
+    fn zk_pcs_twin_messages_agree_in_distribution() {
+        let (params, m1, qs) = setup(7);
+        let m2 = twin(&m1, &qs);
+        let trials = 600;
+        let mut hist = [[[0u32; 16]; 4]; 2];
+        for trial in 0..2 * trials {
+            let w = trial % 2;
+            let (c, p) = prove(&params, if w == 0 { &m1 } else { &m2 }, &qs, 1000 + trial as u64);
+            let _ = c;
+            let nib = |x: BinExt| (x.0[1].0 & 0xF) as usize;
+            hist[w][0][nib(p.stage0.fibers1[0])] += 1;
+            hist[w][1][nib(p.mask_claim)] += 1;
+            hist[w][2][nib(p.final_coeffs[0])] += 1;
+            hist[w][3][nib(p.fold_sumcheck[0][1])] += 1;
+        }
+        let chi = |a: &[u32; 16], b: &[u32; 16]| -> f64 {
+            a.iter().zip(b).map(|(&x, &y)| {
+                let (x, y) = (x as f64, y as f64);
+                if x + y == 0.0 { 0.0 } else { (x - y).powi(2) / (x + y) }
+            }).sum()
+        };
+        for k in 0..4 {
+            assert!(chi(&hist[0][k], &hist[1][k]) < 37.7, "statistic {k}");
+        }
+    }
+}
