@@ -164,6 +164,17 @@ fn ecdsa_tooth_wrong_digest_rejected() {
 }
 
 #[test]
+fn ecdsa_extracted_signature_is_rfc6979() {
+    // The theorem's `(sigR, sigS)` read off the honest witness is the RFC 6979 A.2.5 signature.
+    let c = EcdsaCircuit::get();
+    let (qx, qy, e, r, s) = rfc6979();
+    let q = Pt::affine(qx, qy);
+    let a = c.assign(&q, &e, &Choices::honest(&q, &e, &r, &s));
+    assert!(a.closes && c.violations(&a).is_empty());
+    assert_eq!(c.signature(&a), (r, s));
+}
+
+#[test]
 fn ecdsa_tooth_scalar_plus_n_rejected() {
     // `u1 + n` drives the ladder to the same point (`n G = O`) and satisfies `e w = u1 + qb n`
     // with `qb - 1`. Only the range check `u1 < n` stands in the way.

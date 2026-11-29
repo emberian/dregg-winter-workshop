@@ -648,6 +648,17 @@ impl EcdsaCircuit {
             .find_map(|(t, f)| f.first_violation(&self.desc).map(|(g, row)| (t, g, row)))
     }
 
+    /// The signature `a` carries, read from its cells as the Lean soundness theorem reads it
+    /// (`ECfg.sigR`, `ECfg.sigS`): `r` is the limbs of `xc` on `key` row `0`, and `s` the limbs
+    /// of `s` on `fin` row `0`, each reduced mod `n`.
+    pub fn signature(&self, a: &Assignment) -> (U256, U256) {
+        let read = |f: &Fill, nm: &str| {
+            (0..L).rev().fold(Big::zero(), |acc, i| acc.mul(&Big::pow2(W)).add(&Big::from_u64(f.get(&format!("{nm}_l{i}"), 0).value())))
+        };
+        let n = big(&N);
+        (read(&a.key, "xc").divrem(&n).1.to_u256(), read(&a.fin, "s").divrem(&n).1.to_u256())
+    }
+
     /// Every violated gate of `a`, as `(table, gate)`. Buses are not checked here.
     pub fn violations(&self, a: &Assignment) -> Vec<(&'static str, String)> {
         [("ec", &a.ec), ("fin", &a.fin), ("key", &a.key)]
