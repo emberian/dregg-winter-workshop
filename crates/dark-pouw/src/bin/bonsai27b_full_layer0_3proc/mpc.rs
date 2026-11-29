@@ -595,7 +595,8 @@ impl Party {
         assert_eq!(map.len(), n);
         let (c, d, a, b) = self.begin(None);
         let me = self.id;
-        // Dealer-free: the correlation comes from the PCG; `d` only hands over its input shares below.
+        // With BONSAI3P_PCG_TRIPLES (insecure against a malicious evaluator): the correlation comes from the PCG and `d`
+        // only hands over its input shares below. Default --dealer-free: dealt, then shifted by the pair (rerand.rs).
         let pcg = if self.dealer_free && self.pcg_triples {
             let f = |x: &[u64], y: &[u64]| -> Vec<u64> { (0..x.len()).map(|i| fp61_mul(x[i], y[map[i] as usize])).collect() };
             let specs = [pcgcorr::ProdSpec { nx: n, nz: n, mac: true, f: &f }, pcgcorr::ProdSpec { nx: n, nz: n, mac: false, f: &f }];
@@ -749,7 +750,7 @@ impl Party {
         let n = x.len();
         let (c, d, a, b) = self.begin(None);
         let me = self.id;
-        // Dealer-free: (alpha, alpha^2) and the sacrifice pair (alpha', alpha' alpha) from the PCG (Y = X).
+        // With BONSAI3P_PCG_TRIPLES only (insecure): (alpha, alpha^2) and (alpha', alpha' alpha) from the PCG (Y = X).
         let pcg = if self.dealer_free && self.pcg_triples {
             let f = |x: &[u64], y: &[u64]| -> Vec<u64> { x.iter().zip(y).map(|(&u, &v)| fp61_mul(u, v)).collect() };
             let specs = [pcgcorr::ProdSpec { nx: n, nz: n, mac: true, f: &f }, pcgcorr::ProdSpec { nx: n, nz: n, mac: false, f: &f }];
@@ -916,7 +917,7 @@ impl Party {
             }
             out
         };
-        // Dealer-free: all heads' (A, B, C = A B) and the sacrifice pair (A_2, A_2 B) from the PCG, flattened over heads.
+        // With BONSAI3P_PCG_TRIPLES only (insecure): (A, B, C = A B) and (A_2, A_2 B) from the PCG, flattened over heads.
         let pcg = if self.dealer_free && self.pcg_triples {
             let f = |x: &[u64], y: &[u64]| -> Vec<u64> {
                 let yk = if gram { m * k } else { k * n };
@@ -1128,7 +1129,7 @@ impl Party {
         let vb_delta = fl + fd + delta_int_bits;
         let vb_core = fp + fd + core_int_bits;
         let sh_core = fp + fd - core_frac;
-        // Dealer-free: (A, P, B, C = A.B, C' = P.B) and the sacrifice pairs (A_2, A_2.B), (A_3, A_3.B) from the PCG,
+        // With BONSAI3P_PCG_TRIPLES only (insecure): (A, P, B, C = A.B, C' = P.B), (A_2, A_2.B), (A_3, A_3.B) from the PCG,
         // flattened over heads; Y = B is shared by all four products.
         let pcg = if self.dealer_free && self.pcg_triples {
             let f1 = |x: &[u64], y: &[u64]| -> Vec<u64> { (0..h).flat_map(|hh| cprod(&x[hh * tt..(hh + 1) * tt], &y[hh * thd..(hh + 1) * thd], false)).collect() };
