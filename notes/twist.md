@@ -133,8 +133,8 @@ The one-hot tables are never materialised; the prover works from the address dig
 
 ## 5. Soundness
 
-Mechanised in `lean/Dsig/Piop/Twist.lean` and `lean/Dsig/Piop/TwistSumcheck.lean` (no Mathlib,
-no `sorry`, no added axioms).
+Mechanised in `lean/Dsig/Piop/Twist.lean`, `TwistSumcheck.lean`, `TwistMultilinear.lean` and
+`TwistZeroCheck.lean` (no Mathlib, no `sorry`, no added axioms).
 
 ### 5.1 The relation (proved)
 
@@ -163,23 +163,48 @@ Teeth (namespace `Twist.Teeth`, two-cycle traces over the integers), each a kern
 | forged initial memory           | `tooth_forged_init_rejected`     | prover-chosen init: `..._passes_with_free_init` |
 | cycles exchanged                | `tooth_reordered_rejected`       | order `>` for `<`: `tooth_reordered_passes_with_gt` |
 
-### 5.2 Sum-check (proved, generic)
+### 5.2 Sum-check and multilinear extensions (proved, generic)
 
-`TwistSumcheck.lean`, over any integral domain with decidable equality, with the challenge
-set any duplicate-free list `S`; all bounds are exact counts, cross-multiplied.
+Over any integral domain with decidable equality; the challenge set is any duplicate-free list
+`S`; all bounds are exact counts, cross-multiplied.
+
+`TwistSumcheck.lean`:
 
 * `sumcheck_round_agree_le`: if the message `s` has at most `deg + 1` coefficients and passes
   `s(0) + s(1) = claim`, and the true round polynomial `g` (degree at most `deg`) does not sum
   to `claim`, then at most `deg` elements `r` of `S` have `s(r) = g(r)`.
 * `rbr_count`: a Boolean state function with per-round flip bounds `degAt` has, from a dead
   state, at most `(sum of degAt) * |S|^(n-1)` live challenge tuples.
-* `sumcheck_sound`: for a false claim and **any prover strategy** (messages as a function of
-  the challenges so far), the verifier's round checks plus final oracle check pass on at most
-  `(sum of degAt) * |S|^(N-1)` of the `|S|^N` challenge tuples. `sumcheck_sound_two_phase`
-  gives the numerator `a*d1 + b*d2` for `a` rounds of degree `d1` then `b` of degree `d2`:
-  `3*kappa + (d+2)*tau` for the address-and-cycle sum-check, `max(d+2,3)*tau` for the cycle
-  sum-check, `12` for the lane sum-check. `sumcheck_sound_one_round` shows the hypotheses are
-  satisfiable.
+* `sumcheck_sound`: the same for a sum-check against any prover strategy, given the true
+  partial sums and their univariate restrictions as hypotheses.
+
+`TwistMultilinear.lean` (tables are `Nat -> R`, bound low variable first as in
+`dsig_field::poly::fold`):
+
+* `mle_bits`: the extension agrees with the table on Boolean points.
+* `zero_flip_bound`, `mle_zero_count`: a table on `n` variables that is not identically zero
+  has at most `n * |S|^(n-1)` zeros of its extension in `S^n`.
+* `roundPoly_length`, `roundPoly_eval`, `cubeSum_succ`: for a summand that is a sum of scalar
+  multiples of products of tables, the round polynomial is a `UniPoly` with at most (number of
+  factors of a term that depend on the round's variable) + 1 coefficients, and the partial sums
+  satisfy the hypotheses of `sumcheck_sound`.
+* `sumcheck_sound_terms`: sum-check soundness for that class with **no polynomial
+  hypotheses**. For any prover strategy and any `claim` different from the cube sum, the round
+  checks and the final check against the summand on the factors' extensions (`evalMle`) pass
+  on at most `(sum_i D i) * |S|^(N-1)` tuples, where `D i` bounds the factors depending on
+  variable `i`. The only side condition is `TermsValid`: a factor flagged independent of a
+  variable is (`Factor.full` flags nothing and is always valid).
+
+`TwistZeroCheck.lean`:
+
+* `batched_zero_count`: for tables `v_0, ..., v_k` not all identically zero, the challenges
+  `(r, g_1..g_k)` with `v_0~(r) + sum g_c v_c~(r) = 0` number at most `(n + k) * |S|^(n+k-1)`.
+* `sum_eq_mul_eq_mle`: `sum_x eq(r, x) v(x) = v~(r)`.
+* `twist_read_write_zero_check`: if a trace on `2^tau` cycles is not consistent or its `inc`
+  column is not the true one, then `D_R~(r') + g * D_W~(r') = 0` for at most
+  `(tau + 1) * |S|^tau` challenges `(r', g)`, where `D_R`, `D_W` are the defect tables of (R)
+  and (W). This is the first two schedule rows of 5.3 (without wide digits), proved from the
+  semantics through `twist_identities_iff`.
 
 ### 5.3 The Twist error bound
 
@@ -209,20 +234,41 @@ so the soundness error is at most that over `|F| = 2^320`. `twist_rbr_sound` tur
 function with these flip bounds into the `RatProb` inequality
 `accepting tuples / |S|^n <= numerator / |S|`.
 
-### 5.4 OPEN
+### 5.4 Proved, assumed, open
 
-* **The multilinear-extension layer is not mechanised.** `sumcheck_sound` takes the true
-  partial sums and their degree-bounded univariate restrictions as hypotheses, and
-  `twist_rbr_sound` takes the state function and its flip bounds as hypotheses. Nothing in
-  Lean yet defines the Twist summands of section 4.2 as polynomials, proves their round
-  degrees, proves the zero-check and batching flip bounds of 1, or proves that the multilinear
-  identities at random points imply the pointwise identities of section 4.1. The end-to-end
-  statement "a verifier that accepts with probability above the bound implies a consistent
-  trace" is therefore assembled on paper from 5.1 to 5.3, not kernel-checked.
-* The challenge field `GF(2^320)` has no `LawfulIntegralDomain` instance in Lean; the theorems
-  are stated for an arbitrary integral domain.
-* No Law #1 descriptor: `PiopDescriptor` describes row constraints over `Fp61` tables and has
-  no construct for a characteristic-2 sum-check over a virtual polynomial.
+Proved end to end (no hypotheses beyond the statement): 5.1; the generic results of 5.2; the
+arithmetic of the schedule; and the first verifier step `twist_read_write_zero_check`.
+
+Assumed: `twist_rbr_sound` takes the state function of the whole protocol and its per-challenge
+flip bounds as hypotheses. It is the only place the schedule of 5.3 is used.
+
+OPEN. The statement "the verifier accepts on more than `numerator * |S|^(n-1)` challenge
+tuples only if the trace is consistent" is **not** kernel-checked. Each remaining step has its
+generic tool proved; what is missing is the Twist-specific instantiation:
+
+1. The summands of the two sum-checks of section 4.2 are not written as `Term` lists, so
+   `sumcheck_sound_terms` is not yet instantiated on them. This needs the tables of `eq(r', .)`,
+   the digit columns, `Val`, `LT(., r_cycle)`, `Z_i` and `q_i` on `kappa + tau` variables with
+   their dependence flags, and the split of a cube sum over `(k, j)` into the sums of (R), (W).
+2. The closed forms the verifier evaluates are not identified with extensions of those tables:
+   `eq_points(a, b) = mle (eqTab a) b`, `lt_points`, `lane_weight`, `init.eval`, and the
+   Val-evaluation identity `Val~(r_addr, r_cycle) = Init~(r_addr) + sum_j wa~(r_addr, j) inc(j) LT~(j, r_cycle)`.
+3. The defects of (S) and (O) for wide digits are not defined; `batched_zero_count` covers
+   them once they are, with `unitVector_iff_orth_sum` turning Boolean-point (O) and (S) into a
+   unit vector. The step from the polynomial identity (O) in `(x, y)` to its Boolean-point form
+   is `mle_bits`.
+4. The composition across stages is not built: the state function "some outstanding claim is
+   false" over the whole transcript, with the prover's intermediate values (`word_evals`,
+   `orth_lhs`, `val_eval`, the digit evaluations) adversarial, chained through the three
+   sum-checks and the lane reduction, and the final step that true output claims force the last
+   oracle checks. `rbr_count` is the counting lemma it would plug into.
+5. The challenge field `GF(2^320)` has no `LawfulIntegralDomain` instance in Lean; everything is
+   stated for an arbitrary integral domain.
+6. The model's verifier checks a coefficient-list message against `s(0) + s(1) = claim`; the
+   Rust verifier receives values at nodes `0, 2, .., deg` and reconstructs `s(1)`. The
+   equivalence (interpolation) is not mechanised.
+7. No Law #1 descriptor: `PiopDescriptor` describes row constraints over `Fp61` tables and has
+   no construct for a characteristic-2 sum-check over a virtual polynomial.
 
 ## 6. Measurements
 
