@@ -478,4 +478,191 @@ theorem substTm_rel (sigma : HashMap String HolType) (smap : HashMap TmVarKey Te
         · rw [typeOf_abs hrk, hte]
           rfl
 
+/-!
+## `subst`
+-/
+
+/-- A loop that threads the store: `J` holds of the processed prefix. -/
+theorem forIn_prefix {α β : Type} (J : List α → β → Store → Prop)
+    (f : α → β → M (ForInStep β)) : ∀ (xs pre : List α),
+    (∀ x b s r s' pre', x ∈ xs → J pre' b s → f x b s = .ok r s' →
+      ∃ b', r = .yield b' ∧ J (pre' ++ [x]) b' s') →
+    ∀ (b b' : β) (s s' : Store), J pre b s → forIn xs b f s = .ok b' s' →
+      J (pre ++ xs) b' s' := by
+  intro xs
+  induction xs with
+  | nil =>
+    intro pre _ b b' s s' hb h
+    simp only [List.forIn_nil] at h
+    obtain ⟨hp, hs⟩ := pure_ok h
+    subst hp hs
+    simpa using hb
+  | cons x xs ih =>
+    intro pre hf b b' s s' hb h
+    simp only [List.forIn_cons] at h
+    obtain ⟨r, s₁, hx, k⟩ := bind_ok h
+    obtain ⟨b₁, rfl, hb₁⟩ := hf x b s r s₁ pre List.mem_cons_self hb hx
+    have := ih (pre ++ [x]) (fun y b s r s' pre' hy => hf y b s r s' pre' (List.mem_cons_of_mem _ hy))
+      b₁ b' s₁ s' hb₁ k
+    simpa using this
+
+theorem ite_pure_ok {β : Type} {c : Bool} {A B : β} {s s' : Store} {r : β}
+    (h : (if c = true then (pure A : M β) else pure B) s = .ok r s') :
+    s' = s ∧ (r = A ∨ r = B) := by
+  cases c
+  · obtain ⟨hp, hs⟩ := pure_ok h
+    exact ⟨hs.symm, Or.inr hp.symm⟩
+  · obtain ⟨hp, hs⟩ := pure_ok h
+    exact ⟨hs.symm, Or.inl hp.symm⟩
+
+theorem ruleSubst_rel {s s' : Store} {tyPairs : List (String × HolType)}
+    {tmPairs : List ((OTName × HolType) × Term)} {th₁ th : Thm} (hs : StoreOk s)
+    (hty : ∀ p, p ∈ tyPairs → tyImage s p.2) (htm : ∀ p, p ∈ tmPairs → TmIn s [] p.2)
+    (t₁ : ThmOk s th₁) (h : ruleSubst tyPairs tmPairs th₁ s = .ok th s') :
+    StoreOk s' ∧ Ext s s' ∧ ThmOk s' th := by
+  unfold ruleSubst at h
+  obtain ⟨u, s₀, hmod, k₀⟩ := bind_ok h
+  clear h
+  have hs₀e : s₀ = { s with tyCache := ∅, tmCache := ∅ } := by
+    cases hmod
+    rfl
+  subst hs₀e
+  have hs₀ : StoreOk { s with tyCache := ∅, tmCache := ∅ } :=
+    ⟨⟨hs.inv.tmLt, hs.inv.tmKeyOk, hs.inv.tmUniq, hs.inv.tyLt, hs.inv.tyKeyOk,
+      hs.inv.tyUniq⟩, hs.tmOk, hs.tyOk⟩
+  have e₀ : Ext s { s with tyCache := ∅, tmCache := ∅ } :=
+    ⟨fun _ h => h, fun _ h => h, rfl, rfl, rfl, rfl, rfl⟩
+  generalize hS : ({ s with tyCache := ∅, tmCache := ∅ } : Store) = S at k₀ hs₀ e₀
+  have hSty : S.tyCache = ∅ := by rw [← hS]
+  have hStm : S.tmCache = ∅ := by rw [← hS]
+  clear hS hmod
+  try dsimp only at k₀
+  -- the map of type variables
+  obtain ⟨sigma, s₁, hl₁, k₁⟩ := bind_ok k₀
+  clear k₀
+  obtain ⟨hse, hsig⟩ := forIn_inv (fun sg : HashMap String HolType => SigOk S sg) _ S tyPairs
+    (by
+      intro x b r s' hxm hb hx
+      obtain ⟨name, ty⟩ := x
+      obtain ⟨hp, hs'⟩ := pure_ok hx
+      refine ⟨hs'.symm, _, hp.symm, ?_⟩
+      intro n ty' hg
+      rw [HashMap.get?_insert] at hg
+      split at hg
+      · cases hg
+        exact e₀.ty _ (hty _ hxm)
+      · exact hb n ty' hg) ∅ sigma s₁ (fun n ty hg => by simp at hg) hl₁
+  have hse' := hse.symm
+  subst hse'
+  clear hl₁
+  try dsimp only at k₁
+  -- identity pairs dropped
+  obtain ⟨sigma', s₂, hl₂, k₂⟩ := bind_ok k₁
+  clear k₁
+  obtain ⟨hse, hsig'⟩ := forIn_inv (fun sg : HashMap String HolType => SigOk S sg) _ S
+    sigma.toList (by
+      intro x b r s' hxm hb hx
+      obtain ⟨name, ty⟩ := x
+      have hxt : tyImage S ty := hsig name ty (HashMap.mem_toList_iff_getElem?_eq_some.mp hxm)
+      obtain ⟨hs', hr⟩ := ite_pure_ok hx
+      cases hr with
+      | inl hr =>
+        refine ⟨hs', _, hr, ?_⟩
+        intro n ty' hg
+        rw [HashMap.get?_insert] at hg
+        split at hg
+        · cases hg
+          exact hxt
+        · exact hb n ty' hg
+      | inr hr => exact ⟨hs', _, hr, hb⟩) ∅ sigma' s₂ (fun n ty hg => by simp at hg) hl₂
+  have hse' := hse.symm
+  subst hse'
+  clear hl₂
+  try dsimp only at k₂
+  -- the map of replacements
+  obtain ⟨smap, s₃, hl₃, k₃⟩ := bind_ok k₂
+  clear k₂
+  obtain ⟨hse, hsm⟩ := forIn_inv (fun sm : HashMap TmVarKey Term => SmapOk S sm) _ S tmPairs
+    (by
+      intro x b r s' hxm hb hx
+      obtain ⟨⟨vname, vty⟩, tm⟩ := x
+      dsimp only at hx
+      split at hx
+      · obtain ⟨hp, hs'⟩ := pure_ok hx
+        exact ⟨hs'.symm, _, hp.symm, hb⟩
+      · split at hx
+        · obtain ⟨_, _, hthrow, _⟩ := bind_ok hx
+          exact (throw_ok hthrow).elim
+        · obtain ⟨hp, hs'⟩ := pure_ok hx
+          refine ⟨hs'.symm, _, hp.symm, ?_⟩
+          intro key rep hg
+          rw [HashMap.get?_insert] at hg
+          split at hg
+          · cases hg
+            exact (htm _ hxm).mono e₀
+          · exact hb key rep hg) ∅ smap s₃ (fun key rep hg => by simp at hg) hl₃
+  have hse' := hse.symm
+  subst hse'
+  clear hl₃
+  try dsimp only at k₃
+  -- the hypotheses
+  obtain ⟨hyps, s₄, hl₄, k₄⟩ := bind_ok k₃
+  clear k₃
+  have t₁S := t₁.mono e₀
+  obtain ⟨⟨wc⟩, hbh⟩ := thmOk_isBool t₁S
+  have hJ := forIn_prefix
+    (fun (pre : List Term) (acc : List Term) (s₁ : Store) =>
+      StoreOk s₁ ∧ Ext S s₁ ∧ TyCacheOk sigma' s₁ ∧ TmCacheOk sigma' smap s₁ ∧
+        (∀ r, r ∈ acc → tmImage s₁ r) ∧
+        acc.map eraseTm = pre.map
+          (fun x => fvSubst (thetaOf smap) (tmTySubst (sigE sigma') (eraseTm x))))
+    _ th₁.hyps [] (by
+      intro x b s₁ r s₂ pre' hxm hJ hx
+      obtain ⟨hs₁, e₁, hoy₁, ho₁, hacc, hmap⟩ := hJ
+      obtain ⟨r₀, s₃, hsub, kp⟩ := bind_ok hx
+      obtain ⟨hp, hs'⟩ := pure_ok kp
+      subst hs'
+      obtain ⟨w⟩ := hbh x hxm
+      have hxin : TmIn s₁ [] x := ⟨e₁.tm _ (t₁S.hyps x hxm), ⟨(wt_erase_typeOf w) ▸ w⟩⟩
+      obtain ⟨hs₃, e₃, hoy₃, ho₃, rr⟩ := substTm_rel sigma' smap (sizeOf x) x (Nat.le_refl _)
+        s₁ s₃ r₀ [] hs₁ (hsig'.mono e₁) (hsm.mono e₁) hxin hoy₁ ho₁ hsub
+      refine ⟨_, hp.symm, hs₃, e₁.trans e₃, hoy₃, ho₃, ?_, ?_⟩
+      · intro r' hr'
+        cases List.mem_append.mp hr' with
+        | inl h' => exact e₃.tm _ (hacc r' h')
+        | inr h' =>
+          simp only [List.mem_singleton] at h'
+          exact h' ▸ rr.1
+      · simp only [List.map_append, hmap, List.map_cons, List.map_nil, rr.2.1])
+    [] hyps S s₄
+    ⟨hs₀, Ext.refl S, fun id r hg => (by simp [hSty] at hg),
+      fun id r hg => (by simp [hStm] at hg), fun _ h => (by cases h), rfl⟩ hl₄
+  obtain ⟨hs₄, e₄, hoy₄, ho₄, hacc, hmap⟩ := hJ
+  simp only [List.nil_append] at hmap
+  try dsimp only at k₄
+  -- the conclusion
+  obtain ⟨concl, s₅, hc, k₅⟩ := bind_ok k₄
+  clear k₄
+  have hcin : TmIn s₄ [] th₁.concl := ⟨e₄.tm _ t₁S.concl, ⟨(wt_erase_typeOf wc) ▸ wc⟩⟩
+  obtain ⟨hs₅, e₅, _, _, rc⟩ := substTm_rel sigma' smap (sizeOf th₁.concl) th₁.concl
+    (Nat.le_refl _) s₄ s₅ concl [] hs₄ (hsig'.mono e₄) (hsm.mono e₄) hcin hoy₄ ho₄ hc
+  obtain ⟨hs₆, e₆, rfl⟩ := mkThm_rel hs₅ k₅
+  have e₀₆ := ((e₀.trans e₄).trans e₅).trans e₆
+  have hd := Deriv.instTm _ _ (thetaOf smap) (Deriv.instTy _ _ (sigE sigma') t₁.deriv)
+  rw [← rc.2.1] at hd
+  obtain ⟨_, hdb⟩ := deriv_wt hd
+  have hmap' : hyps.map eraseTm =
+      ((th₁.hyps.map eraseTm).map (tmTySubst (sigE sigma'))).map (fvSubst (thetaOf smap)) := by
+    rw [hmap]
+    simp [List.map_map]
+  refine ⟨hs₆, e₀₆, thmOk_finish hs₆ (fun x hx => (e₅.trans e₆).tm _ (hacc x hx))
+    (e₆.tm _ rc.1)
+    (fun a ha => ⟨e₀₆.tm _ (t₁.axs a ha).1, fun x hx => e₀₆.tm _ ((t₁.axs a ha).2 x hx)⟩)
+    (fun d hd' => DefOk.mono e₀₆ (t₁.defs d hd')) hd ?_ ?_⟩
+  · intro e he
+    rw [hmap']
+    exact he
+  · intro x hx
+    exact hdb _ (hmap' ▸ List.mem_map_of_mem hx)
+
 end PanZk.HolMeta
