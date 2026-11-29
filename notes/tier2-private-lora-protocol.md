@@ -104,9 +104,51 @@ This would close the integrity gap of section 2 with no secret held by the verif
 | download | 89.7 MB | 89.7 MB |
 | exact mismatches | 0 | 0 |
 
-### 5.2 Kernel at product shapes, against 3PC
+### 5.2 C127 against 3PC, same machine
 
-Pending: the C127 sweep over `T` at the `Qwen3.5-0.8B` and `Bonsai 27B` `down_proj` shapes (build box), and the 3PC `X A B` benchmark over all-secret `X`, `A`, `B` (3 processes).
+Both sides were measured on the same shared 12-core laptop, one run each, under heavy unrelated load (load average 27 to 58). Read the times as order-of-magnitude.
+
+- **3PC**: `bonsai27b_full_layer0_3proc --lora-bench`, `validation/results/lora_3pc_bench.json`.
+  - Three custodian processes, 2 threads each, Unix sockets, so the network adds 5 peer rounds times the RTT, not included.
+  - `X`, `A`, `B` all secret, authenticated (MACs, sacrificed Beaver matrix triples), at most one malicious custodian, abort.
+  - Online time includes the dealer's triple generation.
+- **C127**: `c127_ctct_lora_e2e --relin hybrid`, 12 threads, one server, no non-collusion assumption. Server time over both primes; client encrypt plus decrypt is about 0.8 s more. Bytes are upload plus download.
+
+Every run was exact: 0 mismatches on both sides.
+
+| shape | `T` | 3PC online | 3PC bytes, all custodians (online + offline) | C127 server | C127 bytes |
+|---|---:|---:|---:|---:|---:|
+| `Qwen3.5-0.8B` `down_proj` (`K = 3,584`, `r = 32`, `N = 1,024`) | 1 | 0.13 s | 8.5 + 1.2 MB | 3.5 s | 141 MB |
+| | 16 | 0.11 s | 12.4 + 2.0 MB | — | 141 MB |
+| | 128 | 0.40 s | 41.4 + 8.1 MB | — | 141 MB |
+| | 512 | 1.29 s | 140.9 + 29.0 MB | 3.3 s | 141 MB |
+| `Bonsai 27B` `down_proj` (`K = 17,408`, `r = 32`, `N = 5,120`) | 1 | 0.12 s | 41.6 + 6.0 MB | 6.1 s | 339 MB |
+| | 512 | 5.68 s | 682.6 + 140.5 MB | 5.8 s | 339 MB |
+
+What this says:
+- **Decode (`T = 1`): 3PC wins by about 25–50x in time and 3–15x in bytes.** C127's cost does not depend on `T`, so it is paid in full for one row.
+- **Time:** C127 never wins at these shapes. At the `Bonsai` shape and `T = 512` the two are level, but the 3PC product is a serial triple loop per head (`matmul_pair`, no blocking, no threads inside one product), while C127 runs blocked, multithreaded GEMMs. The time crossover is an artifact of the 3PC implementation, not of the protocols.
+- **Bytes:** 3PC traffic grows linearly in `T` (the `T x K` openings of the masked `X` and of the sacrifice mask, sent by both pair holders); C127 is flat.
+  - At the `Qwen` shape the two meet near `T = 512` (170 MB against 141 MB).
+  - At the `Bonsai` shape 3PC sends 823 MB against C127's 339 MB at `T = 512`; linear interpolation of the two measured points puts the crossover near `T = 200`.
+  - Bytes are the one axis where C127 beats 3PC: wide `K`, at least a few hundred rows per call.
+- **Trust:** 3PC needs three custodians with at most one malicious. C127 needs one server and gives no integrity. These are different products; the cost comparison matters only where both trust models are acceptable.
+
+So, for the question "at what model size, rank and batch does C127 beat 3PC":
+- On time, nowhere in the measured range.
+- On bytes, from about `T = 200` rows per call at `K = 17,408` and about `T = 500` at `K = 3,584`. `r` barely matters to C127 (next table) and is linear for 3PC.
+- In the batch-1 decode regime that matters for interactive use, 3PC is far ahead.
+
+**Fusing adapters that share an input** (one C127 call with concatenated `A` and block-diagonal `B`), measured the same way:
+
+| `K = 1,024`, `T = 512` | `r` | `N` | C127 server, per prime | download |
+|---|---:|---:|---:|---:|
+| one adapter (`up_proj`-sized) | 32 | 3,584 | 1.73 / 1.76 s | 44.8 MB |
+| two fused (`gate + up`) | 64 | 7,168 | 1.55 / 2.17 s | 44.8 MB |
+
+Two adapters cost one call. Only the trace and stage 2 grow with `r`.
+
+**Not yet measured:** the reference-machine (32-core EPYC) C127 sweep over `T` at these shapes, which has been requested, and the 3PC benchmark on the same machine.
 
 ## 6. What breaks at scale
 
@@ -123,4 +165,4 @@ The product-level bottleneck is therefore the per-call fixed cost times the numb
 - **Batching rows.** Rows from up to 512 concurrent sequences of one key holder fill the `X^x` positions at no extra cost.
 - **Fusing projections that share an input.** `q, k, v, z` (or GDN `qkv, z, a, b`) share one input, and `gate, up` share another. Concatenating their `A`s (`r_total <= 512`) and placing their `B`s block-diagonally (`N_total <= 18 n = 9,216` per call) evaluates them in one call. That turns 7 calls per layer into 4.
 
-Neither changes the comparison with 3PC if 3PC is cheaper per row. That comparison is section 5.2.
+Neither lever changes the comparison with 3PC at decode, where 3PC is 25 to 50 times cheaper (section 5.2). For the encrypted path, the next bottleneck at the `Bonsai` shape is the stage-1 GEMM: 1.55 s per prime at `K = 17,408`, against 0.5 s for relinearization. It scales with `K` and is the phase a GPU port should take first.
