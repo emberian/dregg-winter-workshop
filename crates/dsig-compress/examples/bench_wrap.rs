@@ -122,10 +122,9 @@ fn main() {
         let commits = lab.initial_blocks.len() + lab.rounds.iter().map(|r| r.next_blocks.as_ref().map_or(0, Vec::len)).sum::<usize>();
         let cross: usize = lab.rounds.iter().map(|r| r.laurent_cross.iter().map(Vec::len).sum::<usize>()).sum();
         println!(
-            "           opening: sumcheck {:.1} + tier evaluations {:.1} + 6 fold commitments {:.1} + 9 eval rings {:.1} + LaBRADOR [{} block commitments {:.1} + {} cross terms {:.1} + final witness {:.1}] KiB; {} LaBRADOR rounds",
+            "           opening: sumcheck {:.1} + tier evaluations {:.1} + 9 eval rings {:.1} + LaBRADOR [{} block commitments {:.1} + {} cross terms {:.1} + final witness {:.1}] KiB; {} LaBRADOR rounds",
             kib((o.sumcheck_msgs.len() * 3 + 1) * 40 + 17),
             kib((o.tier0_e4.len() + o.tier1_e4.iter().map(Vec::len).sum::<usize>()) * 160),
-            kib(6 * 5856),
             kib(9 * 488),
             commits,
             kib(commits * 5856),

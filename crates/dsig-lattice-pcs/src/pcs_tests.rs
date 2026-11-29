@@ -127,9 +127,13 @@ fn adversarial_mutations_all_rejected() {
     bad_t0.tier0_e4[0][1] += Ext5::ONE;
     assert!(run(&bad_t0, v_claim).is_err());
 
-    let mut bad_t2 = proof.clone();
-    bad_t2.t2_folded[1].0[0] = bad_t2.t2_folded[1].0[0].add(&Ring64Ntt::ONE);
-    assert!(run(&bad_t2, v_claim).is_err());
+    let mut bad_t1 = proof.clone();
+    bad_t1.tier1_e4[1][0][2] += Ext5::ONE;
+    assert!(run(&bad_t1, v_claim).is_err());
+
+    let mut bad_ring = proof.clone();
+    bad_ring.eval_rings[2][1] = bad_ring.eval_rings[2][1].add(&Ring64Ntt::ONE);
+    assert!(run(&bad_ring, v_claim).is_err());
 
     let mut bad_final_w = proof.clone();
     bad_final_w.labrador.final_witness[0] ^= 1;
@@ -276,16 +280,14 @@ mod kat {
         tr.absorb(
             b"pf",
             format!(
-                "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+                "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
                 pf.kind,
                 pf.weight,
                 pf.sumcheck_msgs,
                 pf.sumcheck_p4,
                 pf.sumcheck_final,
                 pf.tier0_e4,
-                pf.t2_folded,
                 pf.tier1_e4,
-                pf.t1_folded,
                 pf.eval_rings
             )
             .as_bytes(),
@@ -315,7 +317,7 @@ mod kat {
         let mut rng = SplitMix64::new(10);
         let evals: Vec<Fp> = (0..params.shape.num_scalars()).map(|_| rng.fp()).collect();
         let st = commit_fp(&params, &evals, [2u8; 32]);
-        report("general_fp", &open_and_digest(&params, &st, ColumnKind::GeneralFp, 11), "14b766a5ec56372318e211c4a3f71e0e07a005d256e344981f02ac7572dc18c5");
+        report("general_fp", &open_and_digest(&params, &st, ColumnKind::GeneralFp, 11), "0c687137f9e0dc20082031e9332b3a8d10227fb84348575b13262e3f32b3439a");
     }
 
     #[test]
@@ -324,10 +326,10 @@ mod kat {
         let mut rng = SplitMix64::new(20);
         let packed: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64() & rng.next_u64()).collect();
         let st = commit_bits_packed(&params, &packed, [4u8; 32]);
-        report("bits", &open_and_digest(&params, &st, ColumnKind::Bit, 21), "033cce40c04dae4d009f098fd04893f00a32ee5886ebf10f1b87a584aa5b0e1b");
+        report("bits", &open_and_digest(&params, &st, ColumnKind::Bit, 21), "0887650fc500a5f10ef26bd467c94a47043c371cb6ba693d05779df159329cd2");
         let ones: Vec<usize> = (0..40).map(|i| (i * 977 + 5) % params.shape.num_scalars()).collect();
         let st = commit_sparse_ones(&params, &ones, [5u8; 32]);
-        report("sparse", &open_and_digest(&params, &st, ColumnKind::Bit, 22), "1f7b773836b4f2fb17147de3e7100a6e1b4935bc3fdeb00e16fbe9aaf1e0ecfb");
+        report("sparse", &open_and_digest(&params, &st, ColumnKind::Bit, 22), "1b74588995407cf70cd8738c8c6e39a1172dbea04d556e4910a6fe1537557a2c");
     }
 
     #[test]
@@ -336,7 +338,7 @@ mod kat {
         let tile = PackedTernaryTile::sample_bonsai_tile(1, 3000, 12, 0x5eed);
         let (st, stats) = commit_ternary_packed(&params, &tile, [7u8; 32]);
         eprintln!("kat ternary stats: {stats:?}");
-        report("ternary", &open_and_digest(&params, &st, ColumnKind::Ternary, 23), "0d1c4d0a876e9c9f040f1eaf748b0a5a136d3a0ffcefc3eb059a06037cc72386");
+        report("ternary", &open_and_digest(&params, &st, ColumnKind::Ternary, 23), "0aed0becb76724b6164eb92c6e81988908bc7e3d756e3f07178d2300e7094e1a");
     }
 
     #[test]

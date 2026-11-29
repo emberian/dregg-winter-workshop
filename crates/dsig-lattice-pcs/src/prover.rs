@@ -13,7 +13,7 @@ use crate::challenge::sample_uniform_ring;
 use crate::commit::{AkitaCommitment, AkitaProverState};
 use crate::fold_rel::{AkitaFoldPublic, build_superneo_shared_poly, limb_weights};
 use crate::labrador::{LIN_LANES, LabradorProof, labrador_commit, prove_labrador};
-use crate::params::{AkitaParams, COMMIT_WIRE_BYTES, ColumnKind, DECOMP_BITS, SIS_RANK};
+use crate::params::{AkitaParams, ColumnKind, DECOMP_BITS};
 use crate::ring64::{RING_DIM, RING_WIRE_BYTES, Ring64Coeff, Ring64Ntt, decompose_balanced_into, dot_ring_ntt};
 use crate::sumcheck::{
     Deg3RoundMsg, FOLD_LANES, OpeningTerms, Subring4Chal, ZeroCheck, eval_e4_ring, prove_opening_sumcheck,
@@ -30,9 +30,7 @@ pub struct AkitaProof {
     /// `f(z*)` for the committed value polynomial `f = sum_l 2^{11 l} limb_l`.
     pub sumcheck_final: Ext5,
     pub tier0_e4: Vec<[Ext5; 4]>,
-    pub t2_folded: [AkitaCommitment; FOLD_LANES],
     pub tier1_e4: [Vec<[Ext5; 4]>; FOLD_LANES],
-    pub t1_folded: [AkitaCommitment; FOLD_LANES],
     pub eval_rings: [[Ring64Ntt; 3]; FOLD_LANES],
     pub labrador: LabradorProof,
 }
@@ -44,9 +42,8 @@ impl AkitaProof {
         let weight_bytes = if self.weight.is_some() { 16 } else { 0 };
         let t0_bytes = self.tier0_e4.len() * 4 * EXT_BYTES;
         let t1_bytes: usize = self.tier1_e4.iter().map(|v| v.len() * 4 * EXT_BYTES).sum();
-        let commits_bytes = 2 * FOLD_LANES * COMMIT_WIRE_BYTES;
         let eval_ring_bytes = 3 * FOLD_LANES * RING_WIRE_BYTES;
-        1 + weight_bytes + sc_bytes + t0_bytes + t1_bytes + commits_bytes + eval_ring_bytes + self.labrador.wire_bytes()
+        1 + weight_bytes + sc_bytes + t0_bytes + t1_bytes + eval_ring_bytes + self.labrador.wire_bytes()
     }
 }
 
@@ -216,18 +213,6 @@ fn prove_open_after_header(
     let c0_ntt: Vec<Vec<Ring64Ntt>> =
         c0.iter().map(|v| v.iter().map(|c| c.to_ring_coeff().to_ntt()).collect()).collect();
 
-    let t2_folded: [AkitaCommitment; FOLD_LANES] = core::array::from_fn(|ln| {
-        let mut acc = [Ring64Ntt::ZERO; SIS_RANK];
-        for i0 in 0..d0 {
-            for r in 0..SIS_RANK {
-                acc[r] = acc[r].add(&state.tier2[i0][r].mul(&c0_ntt[ln][i0]));
-            }
-        }
-        AkitaCommitment(acc)
-    });
-    for c in &t2_folded {
-        tr.absorb(b"akita/t2_fold", &c.to_wire_bytes());
-    }
     let tier1_e4: [Vec<[Ext5; 4]>; FOLD_LANES] = core::array::from_fn(|ln| {
         (0..d1)
             .map(|i1| {
@@ -279,19 +264,11 @@ fn prove_open_after_header(
             decompose_balanced_into(r, DECOMP_BITS, &mut witness[start..]);
         }
     }
-    let mut t1_folded = [AkitaCommitment::ZERO; FOLD_LANES];
     let mut w_raw_ntt: Vec<Vec<Ring64Ntt>> = Vec::with_capacity(FOLD_LANES);
     for ln in 0..FOLD_LANES {
         let weights: Vec<Ring64Ntt> = (0..d0 * d1)
             .map(|s| c0_ntt[ln][s >> shape.l1].mul(&c1_ntt[ln][s & (d1 - 1)]))
             .collect();
-        let mut acc_t1 = [Ring64Ntt::ZERO; SIS_RANK];
-        for (s, wt) in weights.iter().enumerate() {
-            for r in 0..SIS_RANK {
-                acc_t1[r] = acc_t1[r].add(&state.tier1[s][r].mul(wt));
-            }
-        }
-        t1_folded[ln] = AkitaCommitment(acc_t1);
         let w_ntt: Vec<Ring64Ntt> = par::map_range(raw_leaf, 64, |j| {
             let mut acc = [0u128; RING_DIM];
             for (s, wt) in weights.iter().enumerate() {
@@ -309,9 +286,6 @@ fn prove_open_after_header(
             Ring64Ntt(acc.map(Fp::from_u128))
         });
         w_raw_ntt.push(w_ntt);
-    }
-    for c in &t1_folded {
-        tr.absorb(b"akita/t1_fold", &c.to_wire_bytes());
     }
     let thetas: [[Fp; 5]; 3] = core::array::from_fn(|_| core::array::from_fn(|_| tr.challenge_fp()));
     let h_polys: [Vec<Ring64Ntt>; 3] =
@@ -343,8 +317,6 @@ fn prove_open_after_header(
         params,
         kind,
         root: &state.root,
-        t2_folded: &t2_folded,
-        t1_folded: &t1_folded,
         c0: &c0,
         c1: &c1,
         e_lo: &e_lo,
@@ -367,9 +339,7 @@ fn prove_open_after_header(
         sumcheck_p4,
         sumcheck_final,
         tier0_e4,
-        t2_folded,
         tier1_e4,
-        t1_folded,
         eval_rings,
         labrador,
     }

@@ -7,10 +7,16 @@
 //! - for each fold lane `ln`: `G^{-1}(w_ln)` with `w_ln = sum_{i0,i1} c0[ln][i0] c1[ln][i1] leaf[i0,i1]`
 //!   (`gw * d2 * leaf_fold_limbs` rings).
 //!
-//! Constraints (each one ring equation, `12 + 3 * (4 * 12 + 3) = 165` in total), batched with the
+//! Constraints (each one ring equation, `12 + 3 * (2 * 12 + 3) = 93` in total), batched with the
 //! powers of one uniform ring challenge per `LaBRADOR` lane:
-//! `root = A0 u2`; `t2_ln = sum_{i0} c0 G u2[i0]`; `t2_ln = A1 z1_ln`; `t1_ln = sum_{i1} c1 G z1_ln[i1]`;
-//! `t1_ln = A2 w_ln`; `eval_rings[ln][s] = <H_s, w_ln>`.
+//! `root = A0 u2`; `sum_{i0} c0 G u2[i0] = A1 z1_ln`; `sum_{i1} c1 G z1_ln[i1] = A2 w_ln`;
+//! `eval_rings[ln][s] = <H_s, w_ln>`.
+//!
+//! The folded tier commitments `t2_ln = sum_{i0} c0 G u2[i0]` and `t1_ln = sum_{i1} c1 G z1_ln[i1]`
+//! are not sent. Each is a function of a vector that is already bound when the challenge after it
+//! is drawn: `u2` by `root` (in the header), so `t2_ln` is fixed once `c0` is drawn and binds
+//! `z1_ln` through `A1` before `c1`; then `t1_ln` is fixed once `c1` is drawn and binds `w_ln`
+//! through `A2` before `thetas`. The two middle constraints state exactly these two bindings.
 
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
@@ -101,8 +107,6 @@ pub struct AkitaFoldPublic<'a> {
     pub params: &'a AkitaParams,
     pub kind: ColumnKind,
     pub root: &'a AkitaCommitment,
-    pub t2_folded: &'a [AkitaCommitment; FOLD_LANES],
-    pub t1_folded: &'a [AkitaCommitment; FOLD_LANES],
     pub c0: &'a [Vec<Subring4Chal>; FOLD_LANES],
     pub c1: &'a [Vec<Subring4Chal>; FOLD_LANES],
     pub e_lo: &'a [Ext5; RING_DIM],
@@ -158,42 +162,32 @@ impl AkitaFoldPublic<'_> {
             let c0n = c_ntt(self.c0, ln);
             let c1n = c_ntt(self.c1, ln);
 
-            // t2_ln = sum_{i0} c0[i0] * G u2[i0].
-            for r in 0..SIS_RANK {
-                let w = next_w();
-                rhs = rhs.add(&self.t2_folded[ln].0[r].mul(&w));
-                for (i0, c) in c0n.iter().enumerate().take(d0) {
-                    add_scaled_limbs(&mut l_vec, (i0 * SIS_RANK + r) * DECOMP_LIMBS, &w.mul(c), &radix6);
-                }
-            }
-
-            // t2_ln = A1 z1_ln and t1_ln = sum_{i1} c1[i1] * G z1_ln[i1], over the raw z1 layout.
+            // sum_{i0} c0[i0] * G u2[i0] - A1 z1_ln = 0, and the `G z1_ln` half of
+            // sum_{i1} c1[i1] * G z1_ln[i1] - A2 w_ln = 0, over the raw z1 layout.
             let mut z1_base = vec![Ring64Ntt::ZERO; raw_u1_len];
             for r in 0..SIS_RANK {
                 let w = next_w();
-                rhs = rhs.add(&self.t2_folded[ln].0[r].mul(&w));
+                for (i0, c) in c0n.iter().enumerate().take(d0) {
+                    add_scaled_limbs(&mut l_vec, (i0 * SIS_RANK + r) * DECOMP_LIMBS, &w.mul(c), &radix6);
+                }
                 for j in 0..raw_u1_len {
-                    z1_base[j] = z1_base[j].add(&params.a1_ntt[r][j].mul(&w));
+                    z1_base[j] = z1_base[j].sub(&params.a1_ntt[r][j].mul(&w));
                 }
             }
-            for r in 0..SIS_RANK {
+            // The weights of the second constraint's rows; `A2 w_ln` enters with the opposite sign.
+            let w_a2: [Ring64Ntt; SIS_RANK] = core::array::from_fn(|r| {
                 let w = next_w();
-                rhs = rhs.add(&self.t1_folded[ln].0[r].mul(&w));
                 for (i1, c) in c1n.iter().enumerate().take(d1) {
                     add_scaled_limbs(&mut z1_base, (i1 * SIS_RANK + r) * DECOMP_LIMBS, &w.mul(c), &radix6);
                 }
-            }
+                Ring64Ntt::ZERO.sub(&w)
+            });
             let base_ln = off_z1 + ln * raw_u1_len * k1;
             for (j, br) in z1_base.iter().enumerate() {
                 add_scaled_limbs(&mut l_vec, base_ln + j * k1, br, &radix1);
             }
 
-            // t1_ln = A2 w_ln and eval_rings[ln][s] = <H_s, w_ln>.
-            let w_a2: [Ring64Ntt; SIS_RANK] = core::array::from_fn(|r| {
-                let w = next_w();
-                rhs = rhs.add(&self.t1_folded[ln].0[r].mul(&w));
-                w
-            });
+            // eval_rings[ln][s] = <H_s, w_ln>.
             let w_eval: [Ring64Ntt; 3] = core::array::from_fn(|s| {
                 let w = next_w();
                 rhs = rhs.add(&self.eval_rings[ln][s].mul(&w));

@@ -219,12 +219,12 @@ fn tooth_tampered_outer_witness_is_rejected() {
         )))
     ));
 
-    // A block commitment, a folded tier commitment and the root.
+    // A block commitment, an evaluation ring and the root.
     let mut bad = proof.clone();
     bad.opening.labrador.initial_blocks[0].0[0].0[0] += dsig_field::Fp::ONE;
     assert!(verify(&params, &bad).is_err());
     let mut bad = proof.clone();
-    bad.opening.t1_folded[1].0[2].0[5] += dsig_field::Fp::ONE;
+    bad.opening.eval_rings[1][2].0[5] += dsig_field::Fp::ONE;
     assert!(verify(&params, &bad).is_err());
     let mut bad = proof.clone();
     bad.root.0[0].0[0] += dsig_field::Fp::ONE;

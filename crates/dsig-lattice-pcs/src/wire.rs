@@ -72,14 +72,8 @@ impl AkitaProof {
         for e4 in &self.tier0_e4 {
             put_exts(&mut out, e4);
         }
-        for c in &self.t2_folded {
-            out.extend_from_slice(&c.to_wire_bytes());
-        }
         for e4 in self.tier1_e4.iter().flatten() {
             put_exts(&mut out, e4);
-        }
-        for c in &self.t1_folded {
-            out.extend_from_slice(&c.to_wire_bytes());
         }
         for ring in self.eval_rings.iter().flatten() {
             out.extend_from_slice(&ring.to_wire_bytes());
@@ -125,14 +119,12 @@ impl AkitaProof {
         let sumcheck_p4 = (0..p4).map(|_| r.ext()).collect::<Option<Vec<_>>>()?;
         let sumcheck_final = r.ext()?;
         let tier0_e4 = (0..shape.d0).map(|_| r.e4()).collect::<Option<Vec<_>>>()?;
-        let t2_folded = r.commitments::<FOLD_LANES>()?;
         let mut tier1_e4: [Vec<[Ext5; 4]>; FOLD_LANES] = core::array::from_fn(|_| Vec::with_capacity(shape.d1));
         for lane in &mut tier1_e4 {
             for _ in 0..shape.d1 {
                 lane.push(r.e4()?);
             }
         }
-        let t1_folded = r.commitments::<FOLD_LANES>()?;
         let mut eval_rings = [[Ring64Ntt::ZERO; 3]; FOLD_LANES];
         for ring in eval_rings.iter_mut().flatten() {
             *ring = r.ring()?;
@@ -167,9 +159,7 @@ impl AkitaProof {
             sumcheck_p4,
             sumcheck_final,
             tier0_e4,
-            t2_folded,
             tier1_e4,
-            t1_folded,
             eval_rings,
             labrador: LabradorProof { initial_blocks, rounds, final_witness },
         })

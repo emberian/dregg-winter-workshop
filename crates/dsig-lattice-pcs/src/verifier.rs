@@ -162,9 +162,6 @@ fn verify_open_with(
         tr.absorb_ext(b"akita/t0_e4", e4);
     }
     let c0 = sample_fold_chals(tr, d0, 0);
-    for c in &proof.t2_folded {
-        tr.absorb(b"akita/t2_fold", &c.to_wire_bytes());
-    }
     for ln in 0..FOLD_LANES {
         let mut expected_ln = [Ext5::ZERO; 4];
         for i0 in 0..d0 {
@@ -192,9 +189,6 @@ fn verify_open_with(
     let leaf_expected_eval: [Ext5; FOLD_LANES] = core::array::from_fn(|ln| {
         (0..d1).map(|i1| c1[ln][i1].apply_e4(proof.tier1_e4[ln][i1])[0]).sum()
     });
-    for c in &proof.t1_folded {
-        tr.absorb(b"akita/t1_fold", &c.to_wire_bytes());
-    }
     let thetas: [[Fp; 5]; 3] = core::array::from_fn(|_| core::array::from_fn(|_| tr.challenge_fp()));
     for ln in 0..FOLD_LANES {
         for s in 0..3 {
@@ -218,8 +212,6 @@ fn verify_open_with(
         params,
         kind,
         root,
-        t2_folded: &proof.t2_folded,
-        t1_folded: &proof.t1_folded,
         c0: &c0,
         c1: &c1,
         e_lo: &e_lo,
