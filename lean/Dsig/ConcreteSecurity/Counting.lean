@@ -13,6 +13,8 @@ A probability over `q` independent uniform draws from `D` values is a count of w
 * `loaded_words_le`: words in which some symbol occurs at least `g + 1` times number at most
   `C(q, g+1) D^(q-g)`.
 * `countP_sat_words`: words whose `j`-th letter satisfies `ps[j]` number `prod_j #ps[j]`.
+* `choose_mul_factorial`: `C(n, k) k! = n (n-1) ... (n-k+1)`, so binomial coefficients of large
+  `n` can be evaluated.
 -/
 
 namespace Dsig.ConcreteSecurity
@@ -414,5 +416,58 @@ theorem countP_sat_words_le (D c : Nat) (ps : List (Nat → Bool))
     simp only [List.map_cons, List.foldr_cons, List.length_cons, Nat.pow_succ]
     rw [Nat.mul_comm]
     exact Nat.mul_le_mul (ih fun r hr => h r (by simp [hr])) (h p (by simp))
+
+/-! ## Descending factorials -/
+
+/-- `n (n-1) ... (n-k+1)`. -/
+def descFactorial : Nat → Nat → Nat
+  | _, 0 => 1
+  | 0, _ + 1 => 0
+  | n + 1, k + 1 => (n + 1) * descFactorial n k
+
+theorem descFactorial_succ_right (n k : Nat) : descFactorial n (k + 1) = descFactorial n k * (n - k) := by
+  induction n generalizing k with
+  | zero => cases k <;> simp [descFactorial]
+  | succ n ih =>
+    cases k with
+    | zero => simp [descFactorial]
+    | succ k =>
+      rw [descFactorial, ih, descFactorial]
+      rw [show n + 1 - (k + 1) = n - k by omega, Nat.mul_assoc]
+
+/-- `C(n, k) k! = n (n-1) ... (n-k+1)`. -/
+theorem choose_mul_factorial (n k : Nat) : choose n k * factorial k = descFactorial n k := by
+  induction n generalizing k with
+  | zero => cases k <;> simp [choose, factorial, descFactorial]
+  | succ n ih =>
+    cases k with
+    | zero => simp [choose, factorial, descFactorial]
+    | succ k =>
+      simp only [choose, factorial, descFactorial]
+      have h1 := ih k
+      have h2 := ih (k + 1)
+      simp only [factorial] at h2
+      rw [descFactorial_succ_right] at h2
+      have e : (choose n k + choose n (k + 1)) * ((k + 1) * factorial k)
+          = (k + 1) * (choose n k * factorial k) + choose n (k + 1) * ((k + 1) * factorial k) := by
+        rw [Nat.add_mul]; congr 1; ac_rfl
+      rw [e, h1, h2]
+      by_cases hk : k ≤ n
+      · rw [Nat.mul_comm (descFactorial n k) (n - k), ← Nat.add_mul]; congr 1; omega
+      · have : descFactorial n k = 0 := by
+          clear ih h1 h2 e
+          induction n generalizing k with
+          | zero => cases k <;> simp_all [descFactorial]
+          | succ n ih2 => cases k with
+            | zero => omega
+            | succ k => simp only [descFactorial]; rw [ih2 k (by omega)]; simp
+        simp [this]
+
+theorem choose_eq_div (n k : Nat) : choose n k = descFactorial n k / factorial k := by
+  have hf : 0 < factorial k := by
+    induction k with
+    | zero => simp [factorial]
+    | succ k ih => simp only [factorial]; exact Nat.mul_pos (Nat.succ_pos _) ih
+  rw [← choose_mul_factorial, Nat.mul_div_cancel _ hf]
 
 end Dsig.ConcreteSecurity

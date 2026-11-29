@@ -17,8 +17,11 @@ What is proved, per parameter set:
   probability that all `2^32` counters fail;
 * counting bounds in the *fresh-query model* (below) for hitting one of `T` hash targets with `q`
   queries and for a collision among `q` outputs;
-* for FORS, the fraction of digests covered after `γ` signatures under one FORS key, and the
-  fraction of signature-index assignments that load some FORS key more than `γ` times.
+* for FORS, the fraction of digests covered after `γ` signatures under one FORS key, the
+  fraction of signature-index assignments that load some FORS key more than `γ` times, and the
+  two combined (`fors_cover_le`): the probability that a uniform forgery position is covered,
+  over uniform FORS keys for the signatures and any leaf selections; for leanSPHINCS at most
+  `2^-129` within `2^24` signatures (`LeanSphincs.fors_forgery_covered_bits`).
 
 ## The fresh-query model
 
@@ -26,7 +29,7 @@ A hash with `b`-bit outputs is modelled as `q` independent uniform draws from `[
 query on a new input, the draw independent of the query. The sample space is `words (2^b) q`; an
 event is a predicate on these words and its probability is its count over `2^(b q)`. The model
 covers classical queries to an ideal hash. It says nothing about structure in Keccak, and nothing
-about quantum queries: the quantum line is the named hypothesis `QuantumSearchBound_HRS16`.
+about quantum queries: the quantum line is the named hypothesis `HRS16_Thm1_AvgSearch`.
 
 A *tweaked* target is one hash value under one address: a query made under another address
 cannot hit it, so each query faces `T = 1` target. The *untweaked* line lets every query hit any
@@ -40,10 +43,13 @@ transcribed: see `TweakableHashReduction`, whose loss is a parameter.
 -- OPEN: not covered by this file:
 --  * Signature schemes, adversaries and Keccak are not modelled. No theorem bounds a forgery
 --    probability except under `TweakableHashReduction`, whose loss is not instantiated.
---  * The FORS statements are worst case per FORS key (`fors_covered_bits`) and a separate load
---    bound (`fors_overload_bits`). They are not combined into one bound over signing and hash
---    queries, and the average-case formula of the SPHINCS+ submission is not mechanised.
---  * The quantum line is `QuantumSearchBound_HRS16`, a hypothesis.
+--  * FORS: `fors_forgery_covered_bits` bounds one uniform forgery position. An adversary that
+--    tries `Q` messages meets `Q` positions; the union bound over them, and the sum over loads
+--    of the SPHINCS+ submission's average-case formula, are not mechanised.
+--  * No signature budget for leanSPHINCS is stated in `crates/dsig-agg/src/sphincs`; `2^24` is
+--    the largest power of two at which `fors_cover_le` gives 128 bits
+--    (`fors_cover_bound_fails_at_2_25`).
+--  * The quantum line is `HRS16_Thm1_AvgSearch`, a hypothesis.
 --  * The randomised message hashes, the PRFs, and multi-key attacks across public parameters.
 --  * QUASI: the coverage condition and the assignment error of `quasi.rs`.
 
@@ -85,20 +91,27 @@ theorem dup_bits (b k q : Nat) (hk : k ≤ b + 1) (hq : q * (q - 1) ≤ 2 ^ k) :
   exact Nat.le_of_mul_le_mul_right h2 (Nat.pow_pos (by decide : 0 < 2))
 
 /-- **Named hypothesis (quantum search; not proved here, no instance constructed).**
-`succ q` stands for the largest probability with which a quantum algorithm making `q` queries
-finds a marked input of a random predicate that marks each input independently with probability
-`T / D`. Hülsing, Rijneveld and Song, "Mitigating Multi-Target Attacks in Hash-based Signatures"
-(PKC 2016, ePrint 2015/1256), bound it by `8 (T / D) (q + 1)^2` (their lemma on average-case
-search). The constant and the statement are written here from memory of that paper and have not
-been checked against it.
-Quantum query algorithms are not modelled in this development, so `succ` is uninterpreted. -/
-def QuantumSearchBound_HRS16 (D T : Nat) (hD : 0 < D) (succ : Nat → Frac) : Prop :=
+Hülsing, Rijneveld and Song, "Mitigating Multi-Target Attacks in Hash-based Signatures"
+(PKC 2016, ePrint 2015/1256), Section 3.1. Their Definition 1 draws a predicate
+`f : {0,1}^m → {0,1}` that marks every input independently with probability `λ`; *Avg-Search_λ*
+asks for a marked input given oracle access to `f`. Their Theorem 1:
+`Succ^q_λ(A) ≤ 8 λ (q + 1)^2` for every quantum algorithm `A` making `q` queries. The proof
+there applies Zhandry's bound on distinguishing `D_λ` from `D_0` (their Lemma 2, cited as
+Theorem 7.2 of their reference [31]) with degree `2 (q + 1)`.
+
+Here `λ = T / D` and `succ q` stands for the largest success probability of a `q`-query quantum
+algorithm on Avg-Search_λ. Quantum query algorithms are not modelled in this development, so
+`succ` is uninterpreted. Applying the bound to a hash attack needs the paper's reductions: one
+target among `D = 2^b` outputs is `λ = 2^-b`; their Proposition 2 spends `2q` Avg-Search queries
+per `q` attack queries for second preimages (`16 (q + 1)^2 / 2^n` for mm-spr), and those
+reductions are not mechanised here. -/
+def HRS16_Thm1_AvgSearch (D T : Nat) (hD : 0 < D) (succ : Nat → Frac) : Prop :=
   ∀ q, succ q ≤ ⟨8 * T * (q + 1) ^ 2, D, hD⟩
 
-/-- Under `QuantumSearchBound_HRS16` with `b`-bit outputs and one target, `q + 1 ≤ 2^k` quantum
-queries succeed with probability at most `2^-(b - 3 - 2k)`. -/
+/-- Under `HRS16_Thm1_AvgSearch` at `λ = 2^-b` (one marked value among `2^b`), `q + 1 ≤ 2^k`
+quantum queries succeed with probability at most `2^-(b - 3 - 2k)`. -/
 theorem quantum_single_target_bits (b k : Nat) (succ : Nat → Frac) (hk : 3 + 2 * k ≤ b)
-    (h : QuantumSearchBound_HRS16 (2 ^ b) 1 (Nat.pow_pos (by decide)) succ) (q : Nat) (hq : q + 1 ≤ 2 ^ k) :
+    (h : HRS16_Thm1_AvgSearch (2 ^ b) 1 (Nat.pow_pos (by decide)) succ) (q : Nat) (hq : q + 1 ≤ 2 ^ k) :
     succ q ≤ Frac.twoNeg (b - 3 - 2 * k) := by
   refine Frac.le_trans (h q) ?_
   rw [Frac.le_def]
@@ -357,6 +370,181 @@ second. -/
 
 end LeanXmss
 
+/-! ## FORS forgery positions
+
+A FORS key has `t` trees of `L` leaves; a signature under it reveals one leaf per tree. A forgery
+needs a *position*, a FORS key and one leaf per tree, all of whose leaves are revealed. Over
+uniform FORS keys for the signatures and a uniform position, `fors_cover_le` bounds the covered
+fraction by splitting on how often the position's key was used. -/
+
+/-- Whether `leaf` of tree `j` is revealed under FORS key `κ` by the signatures `sigs`, each a
+FORS key and a leaf selection (one leaf per tree). -/
+def forsRevealed (κ j : Nat) : List (Nat × List Nat) → Nat → Bool
+  | [], _ => false
+  | (k, s) :: rest, leaf => (k == κ && s[j]? == some leaf) || forsRevealed κ j rest leaf
+
+/-- A tree reveals at most one leaf per signature under its key. -/
+theorem countP_forsRevealed_le (L κ j : Nat) (sigs : List (Nat × List Nat)) :
+    (List.range L).countP (forsRevealed κ j sigs) ≤ (sigs.map Prod.fst).count κ := by
+  induction sigs with
+  | nil => simp [forsRevealed]
+  | cons p rest ih =>
+    obtain ⟨k, s⟩ := p
+    have hor := countP_or_le (List.range L) (fun leaf => k == κ && s[j]? == some leaf) (forsRevealed κ j rest)
+    have hfirst : (List.range L).countP (fun leaf => k == κ && s[j]? == some leaf) ≤ if k == κ then 1 else 0 := by
+      by_cases hk : k = κ
+      · subst hk
+        simp only [beq_self_eq_true, Bool.true_and, ↓reduceIte]
+        cases hs : s[j]? with
+        | none => simp
+        | some v =>
+          by_cases hv : v < L
+          · have := countP_beq_range hv
+            refine Nat.le_trans (Nat.le_of_eq ?_) (Nat.le_of_eq this)
+            congr 1; funext x
+            by_cases h : x = v
+            · subst h; simp
+            · have h1 : (x == v) = false := by simpa using h
+              have h2 : (some v == some x) = false := beq_eq_false_iff_ne.mpr fun e => h (Option.some.inj e).symm
+              rw [h1, h2]
+          · refine Nat.le_trans (Nat.le_of_eq (List.countP_eq_zero.mpr ?_)) (Nat.zero_le _)
+            intro x hx; have := List.mem_range.mp hx; simp; omega
+      · have : (k == κ) = false := by simpa using hk
+        simp [this]
+    have e : forsRevealed κ j ((k, s) :: rest)
+        = fun leaf => (k == κ && s[j]? == some leaf) || forsRevealed κ j rest leaf := rfl
+    rw [e]
+    refine Nat.le_trans hor ?_
+    simp only [List.map_cons, List.count_cons]
+    by_cases hk : k = κ
+    · subst hk; simp at hfirst ⊢; omega
+    · have : (k == κ) = false := by simpa using hk
+      simp only [this] at hfirst ⊢; simp at hfirst ⊢; omega
+
+/-- The signatures as pairs: FORS key `ks[i]` and leaf selection `sel ks i`. The selections may
+depend on all the keys. -/
+def forsSigs (ks : List Nat) (sel : List Nat → Nat → List Nat) : List (Nat × List Nat) :=
+  ks.zip ((List.range ks.length).map (sel ks))
+
+theorem forsSigs_keys (ks : List Nat) (sel : List Nat → Nat → List Nat) :
+    (forsSigs ks sel).map Prod.fst = ks :=
+  List.map_fst_zip (by simp)
+
+/-- A forgery position, FORS key `κ` and one leaf `s[j]` for each of the `t` trees, is
+*covered* when every selected leaf is revealed under `κ`. -/
+def forsCovered (t : Nat) (sigs : List (Nat × List Nat)) (κ : Nat) (s : List Nat) : Bool :=
+  satAll ((List.range t).map fun j => forsRevealed κ j sigs) s
+
+/-- Covered positions over the whole experiment: `q` signatures with FORS keys `ks` among `K`,
+and a forgery position with key `κ` among `K` and leaves among `L` in each of `t` trees. The
+sample space has `K^q * K * L^t` points. -/
+def forsCoverCount (K L t q : Nat) (sel : List Nat → Nat → List Nat) : Nat :=
+  ((words K q).map fun ks => sumRange K fun κ => (words L t).countP (forsCovered t (forsSigs ks sel) κ)).sum
+
+theorem sum_map_le_map {α} {l : List α} {f g : α → Nat} (h : ∀ a ∈ l, f a ≤ g a) :
+    (l.map f).sum ≤ (l.map g).sum := by
+  induction l with
+  | nil => simp
+  | cons a l ih =>
+    simp only [List.map_cons, List.sum_cons]
+    exact Nat.add_le_add (h a (by simp)) (ih fun v hv => h v (by simp [hv]))
+
+theorem sum_map_mul_const {α} (l : List α) (f : α → Nat) (c : Nat) :
+    (l.map fun a => f a * c).sum = (l.map f).sum * c := by
+  induction l with
+  | nil => simp
+  | cons a l ih => simp only [List.map_cons, List.sum_cons, ih, Nat.add_mul]
+
+theorem sumMap_add {α} (l : List α) (f g : α → Nat) :
+    (l.map fun a => f a + g a).sum = (l.map f).sum + (l.map g).sum := by
+  induction l with
+  | nil => simp
+  | cons a l ih => simp only [List.map_cons, List.sum_cons, ih]; omega
+
+theorem sumMap_const {α} (l : List α) (c : Nat) : (l.map fun _ => c).sum = l.length * c := by
+  induction l with
+  | nil => simp
+  | cons a l ih => simp [ih, Nat.succ_mul, Nat.add_comm]
+
+theorem sumMap_ite_zero {α} (l : List α) (p : α → Bool) (c : Nat) :
+    (l.map fun a => if p a then c else 0).sum = l.countP p * c := by
+  induction l with
+  | nil => simp
+  | cons a l ih =>
+    simp only [List.map_cons, List.sum_cons, ih, List.countP_cons]
+    cases p a <;> simp [Nat.add_mul, Nat.add_comm]
+
+theorem sum_map_sumRange_comm {α} (l : List α) (K : Nat) (f : α → Nat → Nat) :
+    (l.map fun a => sumRange K (f a)).sum = sumRange K fun κ => (l.map fun a => f a κ).sum := by
+  induction l with
+  | nil => simp [sumRange, sum_map_const]
+  | cons a l ih => simp only [List.map_cons, List.sum_cons, ih, ← sumRange_add]
+
+/-- Leaf selections covered at a key used `c` times: at most `c^t`. -/
+theorem countP_forsCovered_le (L t : Nat) (sigs : List (Nat × List Nat)) (κ : Nat) :
+    (words L t).countP (forsCovered t sigs κ) ≤ ((sigs.map Prod.fst).count κ) ^ t := by
+  have h : ∀ ps : List (Nat → Bool), ps.length = t → (∀ p ∈ ps, (List.range L).countP p ≤ (sigs.map Prod.fst).count κ) →
+      (words L t).countP (satAll ps) ≤ ((sigs.map Prod.fst).count κ) ^ t := by
+    intro ps hl hp; subst hl; exact countP_sat_words_le L _ ps hp
+  refine h _ (by simp) ?_
+  intro p hp
+  simp only [List.mem_map, List.mem_range] at hp
+  obtain ⟨j, _, rfl⟩ := hp
+  exact countP_forsRevealed_le L κ j sigs
+
+/-- **Covered FORS forgery positions.** Let `q` signatures use FORS keys drawn independently and
+uniformly from `K`, with any leaf selections (even chosen after seeing all the keys), and let a
+forgery position be a uniform key among `K` with a uniform leaf among `L` in each of `t` trees.
+For every threshold `γ`, the position is covered with probability at most
+`C(q, γ+1) / K^(γ+1) + (γ / L)^t`: either its key was used more than `γ` times, or at most `γ`
+leaves of each tree are revealed under it. -/
+theorem fors_cover_le (K L t q γ : Nat) (sel : List Nat → Nat → List Nat) :
+    forsCoverCount K L t q sel * K ^ (γ + 1)
+      ≤ K ^ (q + 1) * (choose q (γ + 1) * L ^ t + γ ^ t * K ^ (γ + 1)) := by
+  have hin : ∀ ks : List Nat, ∀ κ, (words L t).countP (forsCovered t (forsSigs ks sel) κ)
+      ≤ (if decide (γ + 1 ≤ ks.count κ) then L ^ t else 0) + γ ^ t := by
+    intro ks κ
+    have h1 := countP_forsCovered_le L t (forsSigs ks sel) κ
+    rw [forsSigs_keys] at h1
+    by_cases hc : γ + 1 ≤ ks.count κ
+    · simp only [hc, decide_true, ↓reduceIte]
+      exact Nat.le_trans (countP_le_words L t _) (Nat.le_add_right _ _)
+    · simp only [hc, decide_false, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
+      exact Nat.le_trans h1 (Nat.pow_le_pow_left (by omega) t)
+  have hsum : forsCoverCount K L t q sel
+      ≤ sumRange K (fun κ => occCount K q κ (γ + 1)) * L ^ t + K ^ q * (K * γ ^ t) := by
+    unfold forsCoverCount
+    refine Nat.le_trans (sum_map_le_map (g := fun ks => sumRange K fun κ =>
+      (if decide (γ + 1 ≤ ks.count κ) then L ^ t else 0) + γ ^ t) fun ks _ => sumRange_le fun κ _ => hin ks κ) ?_
+    have e1 : ∀ ks : List Nat, (sumRange K fun κ => (if decide (γ + 1 ≤ ks.count κ) then L ^ t else 0) + γ ^ t)
+        = (sumRange K fun κ => if decide (γ + 1 ≤ ks.count κ) then L ^ t else 0) + K * γ ^ t := by
+      intro ks; rw [sumRange_add, sumRange_const]
+    simp only [e1]
+    rw [sumMap_add, sumMap_const, length_words]
+    refine Nat.add_le_add (Nat.le_of_eq ?_) (Nat.le_refl _)
+    rw [sum_map_sumRange_comm]
+    unfold sumRange
+    rw [← sum_map_mul_const]
+    congr 1
+    refine List.map_congr_left fun κ _ => ?_
+    rw [sumMap_ite_zero]
+    rfl
+  have hocc : sumRange K (fun κ => occCount K q κ (γ + 1)) * K ^ (γ + 1) ≤ K * (choose q (γ + 1) * K ^ q) := by
+    have h3 : sumRange K (fun κ => occCount K q κ (γ + 1) * K ^ (γ + 1))
+        = sumRange K (fun κ => occCount K q κ (γ + 1)) * K ^ (γ + 1) := by
+      unfold sumRange; rw [sum_map_mul_const]
+    rw [← h3]
+    exact sumRange_le_mul fun κ hκ => occCount_le K q κ (γ + 1) hκ
+  calc forsCoverCount K L t q sel * K ^ (γ + 1)
+      ≤ (sumRange K (fun κ => occCount K q κ (γ + 1)) * L ^ t + K ^ q * (K * γ ^ t)) * K ^ (γ + 1) :=
+        Nat.mul_le_mul_right _ hsum
+    _ = sumRange K (fun κ => occCount K q κ (γ + 1)) * K ^ (γ + 1) * L ^ t
+          + K ^ q * (K * γ ^ t) * K ^ (γ + 1) := by rw [Nat.add_mul]; congr 1; ac_rfl
+    _ ≤ K * (choose q (γ + 1) * K ^ q) * L ^ t + K ^ q * (K * γ ^ t) * K ^ (γ + 1) :=
+        Nat.add_le_add_right (Nat.mul_le_mul_right _ hocc) _
+    _ = K ^ (q + 1) * (choose q (γ + 1) * L ^ t + γ ^ t * K ^ (γ + 1)) := by
+        rw [show K ^ (q + 1) = K ^ q * K from Nat.pow_succ .., Nat.mul_add]; congr 1 <;> ac_rfl
+
 /-! ## leanSPHINCS (`crates/dsig-agg/src/sphincs/mod.rs`) and the XMSS key (`xmss.rs`) -/
 
 namespace LeanSphincs
@@ -498,6 +686,66 @@ statement about that condition, not a lower bound on the overload probability. -
 #tooth fors_overload_condition_fails_at_2_24 :
     ¬ (2 ^ 24) ^ (forsBudget + 1) * 2 ^ 128 ≤ forsKeys ^ forsBudget * factorial (forsBudget + 1) := by
   decide +kernel
+
+
+/-- **FORS forgery positions within `2^24` signatures.** With at most `2^24` signatures, their
+FORS keys uniform and independent among the `2^26`, and any leaf selections, a uniform forgery
+position (key and one leaf in each of the 24 trees) is covered with probability at most
+`2^-129`. This is `fors_cover_le` at threshold `24`: the key of the position was used more than
+24 times with probability at most `C(q, 25) / 2^650`, and otherwise at most `(24/1024)^24` of
+its leaf selections are covered. -/
+theorem fors_forgery_covered_bits (q : Nat) (hq : q ≤ 2 ^ 24) (sel : List Nat → Nat → List Nat) :
+    forsCoverCount forsKeys (2 ^ forsHeight) forsTrees q sel * 2 ^ 129
+      ≤ forsKeys ^ (q + 1) * (2 ^ forsHeight) ^ forsTrees := by
+  have h1 := fors_cover_le forsKeys (2 ^ forsHeight) forsTrees q 24 sel
+  have hC : choose q 25 * factorial 25 ≤ (2 ^ 24) ^ 25 :=
+    Nat.le_trans (choose_mul_factorial_le q 25) (Nat.pow_le_pow_left hq 25)
+  have hnum : ((2 ^ 24) ^ 25 * (2 ^ forsHeight) ^ forsTrees + 24 ^ forsTrees * forsKeys ^ 25 * factorial 25) * 2 ^ 129
+      ≤ forsKeys ^ 25 * (2 ^ forsHeight) ^ forsTrees * factorial 25 := by decide +kernel
+  have hA : 0 < forsKeys ^ 25 * factorial 25 := by decide +kernel
+  generalize forsCoverCount forsKeys (2 ^ forsHeight) forsTrees q sel = X at *
+  generalize choose q 25 = C at *
+  generalize factorial 25 = F at *
+  generalize forsKeys ^ 25 = A at *
+  generalize (2 ^ forsHeight) ^ forsTrees = B at *
+  generalize forsKeys ^ (q + 1) = M at *
+  change X * A ≤ M * (C * B + 24 ^ forsTrees * A) at h1
+  generalize 24 ^ forsTrees = G at *
+  have h2 : X * 2 ^ 129 * (A * F) ≤ M * B * (A * F) :=
+    calc X * 2 ^ 129 * (A * F) = X * A * (F * 2 ^ 129) := by ac_rfl
+      _ ≤ M * (C * B + G * A) * (F * 2 ^ 129) := Nat.mul_le_mul_right _ h1
+      _ = M * ((C * F * B + G * A * F) * 2 ^ 129) := by simp only [Nat.mul_add, Nat.add_mul]; ac_rfl
+      _ ≤ M * (((2 ^ 24) ^ 25 * B + G * A * F) * 2 ^ 129) :=
+          Nat.mul_le_mul_left _ (Nat.mul_le_mul_right _ (Nat.add_le_add_right (Nat.mul_le_mul_right B hC) _))
+      _ ≤ M * (A * B * F) := Nat.mul_le_mul_left _ hnum
+      _ = M * B * (A * F) := by ac_rfl
+  exact Nat.le_of_mul_le_mul_right h2 hA
+
+/-- At `2^25` signatures the bound of `fors_cover_le` exceeds `2^-128` at every threshold `γ`.
+This is a statement about that bound, not a lower bound on the coverage probability. -/
+#tooth fors_cover_bound_fails_at_2_25 :
+    ∀ γ, ¬ (choose (2 ^ 25) (γ + 1) * (2 ^ forsHeight) ^ forsTrees + γ ^ forsTrees * forsKeys ^ (γ + 1)) * 2 ^ 128
+        ≤ forsKeys ^ (γ + 1) * (2 ^ forsHeight) ^ forsTrees := by
+  intro γ
+  by_cases hγ : γ < 27
+  · have h : ∀ g, g < 27 → ¬ (descFactorial (2 ^ 25) (g + 1) / factorial (g + 1) * (2 ^ forsHeight) ^ forsTrees
+        + g ^ forsTrees * forsKeys ^ (g + 1)) * 2 ^ 128 ≤ forsKeys ^ (g + 1) * (2 ^ forsHeight) ^ forsTrees := by
+      decide +kernel
+    rw [choose_eq_div]; exact h γ hγ
+  · intro hle
+    have hg : 27 ^ forsTrees ≤ γ ^ forsTrees := Nat.pow_le_pow_left (by omega) _
+    have hK : 0 < forsKeys ^ (γ + 1) := Nat.pow_pos (by decide)
+    have h27 : (2 ^ forsHeight) ^ forsTrees < 27 ^ forsTrees * 2 ^ 128 := by decide
+    have : forsKeys ^ (γ + 1) * (2 ^ forsHeight) ^ forsTrees < forsKeys ^ (γ + 1) * (γ ^ forsTrees * 2 ^ 128) :=
+      Nat.mul_lt_mul_of_pos_left (Nat.lt_of_lt_of_le h27 (Nat.mul_le_mul_right _ hg)) hK
+    have h2 : forsKeys ^ (γ + 1) * (γ ^ forsTrees * 2 ^ 128)
+        ≤ (choose (2 ^ 25) (γ + 1) * (2 ^ forsHeight) ^ forsTrees + γ ^ forsTrees * forsKeys ^ (γ + 1)) * 2 ^ 128 := by
+      rw [Nat.add_mul]
+      exact Nat.le_trans (Nat.le_of_eq (by ac_rfl)) (Nat.le_add_left _ _)
+    omega
+
+/-- The stated level is within one bit of this bound: its second term alone exceeds `2^-130`. -/
+#tooth fors_forgery_bound_not_130 : ¬ 24 ^ forsTrees * 2 ^ 130 ≤ (2 ^ forsHeight) ^ forsTrees := by decide
 
 end LeanSphincs
 
