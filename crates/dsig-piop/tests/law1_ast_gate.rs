@@ -69,7 +69,7 @@ const IR_HOME: &[&str] = &["dsig-piop/src/ir.rs", "dsig-piop/src/ir/loader.rs", 
 /// Functions allowed to contain fixed constraint polynomials, as (file, functions, reason); the
 /// waiver covers exactly those functions' lines. Relative to `crates/`.
 const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
-    ("dsig-dark-coord/src/tape_loader.rs", &["build_tape", "load_pinned_circuit", "load_pinned_clearing_tape", "parse_tape", "pinned_circuit"], "pinned loader of the Lean-emitted R1CS tapes and circuits: builds rows only from the pinned bytes"),
+    ("dsig-dark-coord/src/tape_loader.rs", &["build_tape", "inst_lin", "instantiate", "load_pinned_circuit", "load_pinned_clearing_tape", "parse_tape", "pinned_circuit"], "pinned loader of the Lean-emitted R1CS tapes and circuits: builds rows only from the pinned bytes, with parameters fixed as `R1csSubst.instTape` does"),
     ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["hypergraph_of", "load_pinned_bundle", "load_pinned_optics", "load_pinned_steps", "model_circuit", "model_circuits", "model_optics", "op_of", "optic_of", "optic_of_entry", "pinned_circuit", "step_of", "test_circuit", "test_circuits", "test_optic", "test_optics", "training_steps"], "pinned loader of Lean-emitted hypergraphs, optics and training steps: builds values only from the pinned bytes"),
     ("dsig-keccak-gkr/src/layers.rs", &["ChiGate"], "fixed FIPS 202 Keccak-f[1600] round layers of the GKR coprocessor"),
     ("dsig-piop/src/logup.rs", &["layer_sum", "verify"], "fixed fractional-sum layer (p0 q1 + p1 q0, q0 q1) of the generic LogUp GKR argument"),

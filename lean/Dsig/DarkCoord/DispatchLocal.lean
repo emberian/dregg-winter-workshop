@@ -9,11 +9,13 @@ availability, two marginal costs) is sealed to a public plant digest; the plan's
 steps; a backward Bellman table certifies a lower bound on the price-reduced cost; and the port
 words (packed injections, the plan's cost, the lower bound) are sealed to a public port digest.
 
-Public wires (`localPublicIds`, values supplied by the loader in this order):
-* `0..3`: the `u32` limbs of `epoch[0]`, `epoch[1]`; `4`: the provider slot;
-* `5..10`: the prices `p[t][bus]` at `5 + 2 t + bus`, as field elements (`i16`, so possibly
+Parameters (the first `localNumParams` wires; the loader fixes them to the statement's values
+with `R1csSubst.instTape`):
+* `0..5`: the prices `p[t][bus]` at `2 t + bus`, as field elements (`i16`, so possibly
   `p61 - |p|`);
-* `11..16`: the plant digest limbs; `17..22`: the port digest limbs.
+* `6..11`: the plant digest limbs; `12..17`: the port digest limbs;
+* `18..33`: the permuted header state of the plant seal (`PLANT_TAG`, epoch, slot; five body
+  words); `34..49`: that of the port seal (`PORT_TAG`, epoch, slot; seven body words).
 -/
 
 namespace Dsig.DarkCoord.Dispatch
@@ -86,9 +88,8 @@ def plantR (b : TB) : PlantH × TB :=
   let m1 := unpackBits 8 m0.2
   let salts := allocBases 8 m1.2
   let p : PlantH := ⟨bus.1.2, fields.1, avail.1.map (·.2), m0.1, m1.1⟩
-  let sealed := sealWordsR (portHeaderR' plantTag)
-    ([(p.packedLo, p.packedHi)] ++ saltPairs salts.1) ((List.range 6).map fun l => R1csLin.wire (11 + l))
-    salts.2
+  let sealed := sealFromR (paramWires 18 16) (pairsFlat ([(p.packedLo, p.packedHi)] ++ saltPairs salts.1))
+    (paramWires 6 6) salts.2
   let four := R1csLin.constNat 4
   let v1 := notLtR four p.cap sealed
   let v2 := notLtR four p.up v1
@@ -100,11 +101,6 @@ def plantR (b : TB) : PlantH × TB :=
   let small := ltBounded p.initial p.min 4 initOn.2
   let inv := andBit initOn.1 small.1 small.2
   (p, linEq inv.1 R1csLin.zero inv.2)
-where
-  /-- Header limb pairs `(tag, epoch[0], epoch[1], slot)` with the slot a public wire. -/
-  portHeaderR' (tag : Nat) : List (R1csLin × R1csLin) :=
-    [(R1csLin.constNat tag, R1csLin.zero), (R1csLin.wire 0, R1csLin.wire 1),
-     (R1csLin.wire 2, R1csLin.wire 3), (R1csLin.wire 4, R1csLin.zero)]
 
 /-- Extend the cost table by the levels in `qs`: `costs[q + 1] = costs[q] + (q < width ? m0 : m1)`. -/
 def costsAux (p : PlantH) : List Nat → List R1csLin → TB → List R1csLin × TB
@@ -152,7 +148,7 @@ def inStepR (p : PlantH) (notAv both prev cur : R1csLin) (b : TB) : R1csLin × T
   let ramp := andBit both fast.1 fast.2
   orBit level.1 ramp.1 ramp.2
 
-def priceWire (t bus : Nat) : R1csLin := R1csLin.wire (5 + 2 * t + bus)
+def priceWire (t bus : Nat) : R1csLin := R1csLin.wire (2 * t + bus)
 
 /-- `SHIFT - next · price[t][b]` for the public price wire. -/
 def shiftedPrice (t bus next : Nat) : R1csLin :=
@@ -214,11 +210,11 @@ def periodsR (p : PlantH) (costs dp : List R1csLin) : List Nat → PeriodAcc →
     let r := periodR p costs dp acc t b
     periodsR p costs dp ts r.1 r.2
 
-def localNumPublic : Nat := 23
+def localNumParams : Nat := 50
 
 /-- The local relation. -/
 def localB : TB :=
-  let pub := allocBases localNumPublic TB.empty
+  let pub := allocBases localNumParams TB.empty
   let plant := plantR pub.2
   let p := plant.1
   let salts := allocBases 8 plant.2
@@ -227,16 +223,14 @@ def localB : TB :=
   let dpL := dp.1.map (·.2)
   let periods := periodsR p costs.1 dpL (List.range 3) ⟨p.initial, R1csLin.zero, R1csLin.zero⟩ dp.2
   let lower := lookupR p.initBits (dpL.take 5) periods.2
-  sealWordsR (plantR.portHeaderR' portTag)
-    ([(periods.1.inj, R1csLin.zero), (periods.1.cost, R1csLin.zero), (lower.1, R1csLin.zero)] ++
-      saltPairs salts.1)
-    ((List.range 6).map fun l => R1csLin.wire (17 + l)) lower.2
-
-def localPublicIds : List Nat := List.range localNumPublic
+  sealFromR (paramWires 34 16)
+    (pairsFlat ([(periods.1.inj, R1csLin.zero), (periods.1.cost, R1csLin.zero), (lower.1, R1csLin.zero)] ++
+      saltPairs salts.1))
+    (paramWires 12 6) lower.2
 
 def localCircuit : R1csCircuit :=
   { name := "dark-dispatch/local/v1".toByteArray.data.toList
     tape := finish localB 0 1
-    publicIds := localPublicIds }
+    numParams := localNumParams }
 
 end Dsig.DarkCoord.Dispatch

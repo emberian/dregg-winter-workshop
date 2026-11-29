@@ -833,4 +833,108 @@ theorem sealR_rejects_wrong_digest (hdr : List R1csLin) (bodyLen : Nat)
   · rfl
   · exact absurd (sealR_sound hdr bodyLen body digest b (holds_of_finish hEv) l hl) hBad
 
+/-! ## 7. The seal from a given header state
+
+When the statement fixes the header words, the permuted header state is a statement value: the
+circuit takes it as sixteen parameter wires (`R1csSubst.instTape` fixes them to the state the
+verifier computes) instead of permuting the header in rows. -/
+
+/-- The sponge on values from state `s`. -/
+def spongeNat (s : List Nat) (body : List Nat) : List Nat :=
+  (chunks12 body).foldl (fun s c => Guardrail.permuteNat (absorb Guardrail.natOps s c)) s
+
+/-- The permuted header state of a seal over word limb pairs. -/
+def headerStateNat (hdr : List (Nat × Nat)) (bodyLen : Nat) : List Nat :=
+  Guardrail.permuteNat (headerLanes Guardrail.natOps (pairsFlat hdr) (bodyLen % p61) sealDomain)
+
+/-- The permuted header state consists of canonical residues when the header limbs do. -/
+theorem headerStateNat_lt (hdr : List (Nat × Nat)) (bodyLen : Nat)
+    (h : ∀ x ∈ pairsFlat hdr, x < p61) : ∀ x ∈ headerStateNat hdr bodyLen, x < p61 := by
+  let L := (pairsFlat hdr).map Fp61.ofNat
+  have hL : L.map Fp61.val = pairsFlat hdr := by
+    simp only [L, List.map_map]
+    conv => rhs; rw [← List.map_id (pairsFlat hdr)]
+    apply List.map_congr_left
+    intro x hx
+    exact Nat.mod_eq_of_lt (h x hx)
+  have hDom : (Fp61.ofNat sealDomain).val = sealDomain := by decide
+  have hE : headerStateNat hdr bodyLen = (Guardrail.permute fpOps
+      (headerLanes fpOps L (Fp61.ofNat bodyLen) (Fp61.ofNat sealDomain))).map Fp61.val := by
+    rw [permute_fp_val, headerLanes_map val_linHom, hL, hDom]
+    rfl
+  intro x hx
+  rw [hE] at hx
+  obtain ⟨y, _, rfl⟩ := List.mem_map.mp hx
+  exact y.isLt
+
+theorem sealWordsNat_eq_sponge (hdr body : List (Nat × Nat)) :
+    sealWordsNat hdr body = spongeNat (headerStateNat hdr body.length) (pairsFlat body) := rfl
+
+/-- Absorb `body` into the state forms `pre` and equate the first six lanes with `digest`. -/
+def sealFromR (pre body digest : List R1csLin) (b : TB) : TB :=
+  let st := spongeR pre body b
+  (List.range 6).foldl (fun b l => linEq (Guardrail.at_ linOps st.1 l) (Guardrail.at_ linOps digest l) b)
+    st.2
+
+theorem keeps_sealFromR (pre body digest : List R1csLin) (b : TB) :
+    Keeps b (sealFromR pre body digest b) :=
+  (keeps_spongeR _ body _).trans (keeps_linEqs _ _ _ _)
+
+/-- **The seal from a state is sound**: the six digest forms evaluate to the first six lanes of
+    the sponge, from the state values, over the body values. -/
+theorem sealFromR_sound {w : Nat → Fp61} (pre body digest : List R1csLin) (b : TB)
+    (h : Holds w (sealFromR pre body digest b)) :
+    ∀ l < 6, (evalR1csLin (Guardrail.at_ linOps digest l) w).val =
+      Guardrail.at_ Guardrail.natOps
+        (spongeNat (pre.map fun x => (evalR1csLin x w).val) (body.map fun x => (evalR1csLin x w).val)) l := by
+  intro l hl
+  let ev := fun x : R1csLin => evalR1csLin x w
+  let st := spongeR pre body b
+  have hS := foldSteps_sound (w := w)
+    (fun s c b => permuteR (absorb linOps s c) b)
+    (fun s c => Guardrail.permute fpOps (absorb fpOps s (c.map ev)))
+    (fun s c b => (permuteR_eval (w := w) (absorb linOps s c) b).1)
+    (fun s c b hH => by
+      rw [(permuteR_eval (absorb linOps s c) b).2 hH, absorb_map (eval_linHom w)])
+    (chunks12 body) pre b
+  have hE : Holds w st.2 := Holds.of_keeps (keeps_linEqs _ _ _ _) h
+  have hEq := linEqs_sound st.1 digest (List.range 6) st.2 h l (List.mem_range.mpr hl)
+  have hSt : st.1.map ev = (chunks12 (body.map ev)).foldl
+      (fun s c => Guardrail.permute fpOps (absorb fpOps s c)) (pre.map ev) := by
+    exact (hS.2 hE).trans (by rw [chunks12_map, List.foldl_map])
+  have hFold : ∀ (cs : List (List Fp61)) (s : List Fp61),
+      (cs.foldl (fun s c => Guardrail.permute fpOps (absorb fpOps s c)) s).map Fp61.val =
+        (cs.map (List.map Fp61.val)).foldl
+          (fun s c => Guardrail.permuteNat (absorb Guardrail.natOps s c)) (s.map Fp61.val) := by
+    intro cs
+    induction cs with
+    | nil => intro s; rfl
+    | cons c cs ih =>
+      intro s
+      simp only [List.foldl, List.map]
+      rw [ih, permute_fp_val, absorb_map val_linHom]
+  have hVal : st.1.map (fun x => (ev x).val) =
+      spongeNat (pre.map fun x => (ev x).val) (body.map fun x => (ev x).val) := by
+    calc st.1.map (fun x => (ev x).val) = (st.1.map ev).map Fp61.val := by
+          rw [List.map_map]; rfl
+      _ = _ := by
+        rw [hSt, hFold, ← chunks12_map, List.map_map, List.map_map]; rfl
+  have hAt := at_map_of_zero (O := linOps) (O' := Guardrail.natOps) (f := fun x => (ev x).val)
+    (by show (evalR1csLin R1csLin.zero w).val = 0; rw [evalR1csLin_zero]; rfl) st.1 l
+  rw [← hEq, ← hAt, hVal]
+
+/-- The word seal from a header-state parameter: if the state forms evaluate to the permuted
+    header state of `hdr` and the body's length, the digest forms are `sealWordsNat hdr` of the
+    body limbs. -/
+theorem sealFromR_words {w : Nat → Fp61} (pre : List R1csLin) (hdr : List (Nat × Nat))
+    (body : List (R1csLin × R1csLin)) (digest : List R1csLin) (b : TB)
+    (hPre : pre.map (fun x => (evalR1csLin x w).val) = headerStateNat hdr body.length)
+    (h : Holds w (sealFromR pre (pairsFlat body) digest b)) :
+    ∀ l < 6, (evalR1csLin (Guardrail.at_ linOps digest l) w).val =
+      Guardrail.at_ Guardrail.natOps
+        (sealWordsNat hdr (body.map fun p => ((evalR1csLin p.1 w).val, (evalR1csLin p.2 w).val))) l := by
+  intro l hl
+  rw [sealFromR_sound pre (pairsFlat body) digest b h l hl, hPre, sealWordsNat_eq_sponge,
+    List.length_map, pairsFlat_map (fun x => (evalR1csLin x w).val)]
+
 end Dsig.DarkCoord.R1csBuilder

@@ -1,9 +1,14 @@
 import Dsig.DarkCoord.DispatchLocal
+import Dsig.DarkCoord.R1csSubst
 
 /-! # `Dsig.DarkCoord.DispatchLocalSound` — what a satisfying local tape means
 
-`localR_sound`: every assignment satisfying `localCircuit` whose price wires hold `i16` prices
-satisfies `LocalSpec`: a valid plant (`PlantOk`, `Plant::valid`) sealed to the public plant
+`localInst_sound`: for a well-formed statement (`LocalStmt.WF`), every assignment satisfying
+`localCircuit` with its parameters fixed to `LocalStmt.params` (`R1csSubst.instTape`, what the
+loader proves against) satisfies `LocalSpec` for the statement's prices, epoch and slot, with the
+statement's digests. It rests on `localR_sound` for the template: with `i16` price parameters
+and header-state parameters holding the permuted seal headers, a satisfying assignment satisfies
+`LocalSpec`: a valid plant (`PlantOk`, `Plant::valid`) sealed to the public plant
 digest, a plan of legal steps (`StepOk`, `Plant::step`) from its initial level, a table `dp` of
 23-bit values satisfying every Bellman inequality of the price-reduced cost, and the port words
 (the plan's packed injections and cost, and the lower bound `dp[0][init]`) sealed to the public
@@ -360,7 +365,7 @@ def fpOfInt (z : Int) : Fp61 :=
 /-- The public price wires hold `i16` values. -/
 def PricesI16 (w : Nat → Fp61) (price : Nat → Nat → Int) : Prop :=
   ∀ t < 3, ∀ bus < 2, -2 ^ 15 ≤ price t bus ∧ price t bus < 2 ^ 15 ∧
-    w (5 + 2 * t + bus) = fpOfInt (price t bus)
+    w (2 * t + bus) = fpOfInt (price t bus)
 
 /-- `SHIFT - next · p`, non-negative for `next ≤ 4` and an `i16` price. -/
 def shiftNat (next : Nat) (z : Int) : Nat := ((costShift : Int) - next * z).toNat
@@ -373,7 +378,7 @@ theorem shiftNat_le {next : Nat} {z : Int} (hn : next ≤ 4) (h1 : -2 ^ 15 ≤ z
   all_goals omega
 
 theorem evalR1csLin_shiftedPrice {w : Nat → Fp61} {t bus next : Nat} {z : Int} (hn : next ≤ 4)
-    (h1 : -2 ^ 15 ≤ z) (h2 : z < 2 ^ 15) (hw : w (5 + 2 * t + bus) = fpOfInt z) :
+    (h1 : -2 ^ 15 ≤ z) (h2 : z < 2 ^ 15) (hw : w (2 * t + bus) = fpOfInt z) :
     evalR1csLin (shiftedPrice t bus next) w = Fp61.ofNat (shiftNat next z) := by
   simp only [shiftedPrice, priceWire, evalR1csLin_linSub, evalR1csLin_linScale, evalR1csLin_constNat,
     evalR1csLin_wire, hw]
@@ -797,25 +802,24 @@ def PlantVals.lo (v : PlantVals) : Nat :=
 /-- The high limb: the top six bits of `m1`. -/
 def PlantVals.hi (v : PlantVals) : Nat := v.m1 / 4
 
-/-- Header limb pairs `(tag, epoch[0], epoch[1], slot)` from the public wires. -/
-def localHeaderNat (w : Nat → Fp61) (tag : Nat) : List (Nat × Nat) :=
-  [(tag, 0), ((w 0).val, (w 1).val), ((w 2).val, (w 3).val), ((w 4).val, 0)]
+/-- Header limb pairs `(tag, epoch[0], epoch[1], slot)` (epoch as four `u32` limbs). -/
+def localHeaderNat (epoch : List Nat) (slot tag : Nat) : List (Nat × Nat) :=
+  [(tag, 0), (epoch.getD 0 0, epoch.getD 1 0), (epoch.getD 2 0, epoch.getD 3 0), (slot, 0)]
+
+/-- The header-state parameters `start .. start + 16` hold the permuted header state of a seal
+    with header `(tag, epoch, slot)` over `len` body words. -/
+def StateOk (w : Nat → Fp61) (start : Nat) (epoch : List Nat) (slot tag len : Nat) : Prop :=
+  (paramWires start 16).map (fun x => (evalR1csLin x w).val) =
+    headerStateNat (localHeaderNat epoch slot tag) len
 
 /-- The plant is in range, seals to the public plant digest, and is valid (`Plant::valid`). -/
-def PlantOk (w : Nat → Fp61) (v : PlantVals) : Prop :=
+def PlantOk (w : Nat → Fp61) (epoch : List Nat) (slot : Nat) (v : PlantVals) : Prop :=
   v.bus ≤ 1 ∧ v.mn < 8 ∧ v.cap < 8 ∧ v.up < 8 ∧ v.down < 8 ∧ v.init < 8 ∧ v.width < 8 ∧
   v.a0 ≤ 1 ∧ v.a1 ≤ 1 ∧ v.a2 ≤ 1 ∧ v.m0 < 256 ∧ v.m1 < 256 ∧ v.salts.length = 8 ∧
-  (∀ l < 6, (w (11 + l)).val = Guardrail.at_ Guardrail.natOps
-    (sealWordsNat (localHeaderNat w plantTag) ([(v.lo, v.hi)] ++ saltPairsNat v.salts)) l) ∧
+  (∀ l < 6, (w (6 + l)).val = Guardrail.at_ Guardrail.natOps
+    (sealWordsNat (localHeaderNat epoch slot plantTag) ([(v.lo, v.hi)] ++ saltPairsNat v.salts)) l) ∧
   v.cap ≤ 4 ∧ v.up ≤ 4 ∧ v.down ≤ 4 ∧ v.mn ≤ v.cap ∧ v.init ≤ v.cap ∧ v.width ≤ v.cap ∧
   ¬ (0 < v.init ∧ v.init < v.mn)
-
-theorem localHeader_eval (w : Nat → Fp61) (tag : Nat) (ht : tag < p61) :
-    (plantR.portHeaderR' tag).map (fun p => ((evalR1csLin p.1 w).val, (evalR1csLin p.2 w).val)) =
-      localHeaderNat w tag := by
-  have h0 : (Fp61.ofNat 0).val = 0 := rfl
-  simp only [plantR.portHeaderR', localHeaderNat, List.map, evalR1csLin_constNat, evalR1csLin_zero,
-    evalR1csLin_wire, h0, ofNat_val_of_lt ht]
 
 theorem keeps_notLtR (x y : R1csLin) (b : TB) : Keeps b (notLtR x y b) :=
   (keeps_ltBounded _ _ _ b).trans (keeps_linEq _ _ _)
@@ -870,7 +874,7 @@ theorem keeps_plantR (b : TB) : Keeps b (plantR b).2 := by
   unfold plantR
   exact (keeps_unpackBits 1 b).trans ((keeps_unpacksR 3 6 _).trans ((keeps_unpacksR 1 3 _).trans
     ((keeps_unpackBits 8 _).trans ((keeps_unpackBits 8 _).trans
-    ((keeps_portR.keeps_allocBases_ 8 _).trans ((keeps_sealWordsR _ _ _ _).trans
+    ((keeps_portR.keeps_allocBases_ 8 _).trans ((keeps_sealFromR _ _ _ _).trans
     ((keeps_notLtR _ _ _).trans ((keeps_notLtR _ _ _).trans ((keeps_notLtR _ _ _).trans
     ((keeps_notLtR _ _ _).trans ((keeps_notLtR _ _ _).trans ((keeps_notLtR _ _ _).trans
     ((keeps_ltBounded _ _ _ _).trans ((keeps_ltBounded _ _ _ _).trans ((keeps_andBit _ _ _).trans
@@ -890,8 +894,9 @@ theorem bitsNat_cons2 {w : Nat → Fp61} {x0 x1 : R1csLin} {rest : List R1csLin}
 
 /-- **The plant opening**: a satisfying assignment has a plant in range, sealed to the public
     plant digest and valid, and the plant handles evaluate to it. -/
-theorem plantR_sound {w : Nat → Fp61} {b : TB} (h : Holds w (plantR b).2) :
-    ∃ v : PlantVals, PlantOk w v ∧ PlantFacts w (plantR b).1 v := by
+theorem plantR_sound {w : Nat → Fp61} {b : TB} {epoch : List Nat} {slot : Nat}
+    (hSt : StateOk w 18 epoch slot plantTag 5) (h : Holds w (plantR b).2) :
+    ∃ v : PlantVals, PlantOk w epoch slot v ∧ PlantFacts w (plantR b).1 v := by
   let bus := unpackBits 1 b
   let fields := unpacksR 3 6 bus.2
   let avail := unpacksR 1 3 fields.2
@@ -899,9 +904,8 @@ theorem plantR_sound {w : Nat → Fp61} {b : TB} (h : Holds w (plantR b).2) :
   let m1 := unpackBits 8 m0.2
   let salts := allocBases 8 m1.2
   let p : PlantH := ⟨bus.1.2, fields.1, avail.1.map (·.2), m0.1, m1.1⟩
-  let sealed := sealWordsR (plantR.portHeaderR' plantTag)
-    ([(p.packedLo, p.packedHi)] ++ saltPairs salts.1) ((List.range 6).map fun l => R1csLin.wire (11 + l))
-    salts.2
+  let sealed := sealFromR (paramWires 18 16) (pairsFlat ([(p.packedLo, p.packedHi)] ++ saltPairs salts.1))
+    (paramWires 6 6) salts.2
   let four := R1csLin.constNat 4
   let v1 := notLtR four p.cap sealed
   let v2 := notLtR four p.up v1
@@ -923,7 +927,7 @@ theorem plantR_sound {w : Nat → Fp61} {b : TB} (h : Holds w (plantR b).2) :
   have hV2 : Holds w v2 := Holds.of_keeps (keeps_notLtR _ _ _) hV3
   have hV1 : Holds w v1 := Holds.of_keeps (keeps_notLtR _ _ _) hV2
   have hSe : Holds w sealed := Holds.of_keeps (keeps_notLtR _ _ _) hV1
-  have hSa : Holds w salts.2 := Holds.of_keeps (keeps_sealWordsR _ _ _ _) hSe
+  have hSa : Holds w salts.2 := Holds.of_keeps (keeps_sealFromR _ _ _ _) hSe
   have hM1 : Holds w m1.2 := Holds.of_keeps (keeps_portR.keeps_allocBases_ 8 _) hSa
   have hM0 : Holds w m0.2 := Holds.of_keeps (keeps_unpackBits 8 _) hM1
   have hAv : Holds w avail.2 := Holds.of_keeps (keeps_unpackBits 8 _) hM0
@@ -1018,19 +1022,16 @@ theorem plantR_sound {w : Nat → Fp61} {b : TB} (h : Holds w (plantR b).2) :
   have hHiLt : v.hi < p61 := by
     have : v.hi < 256 := Nat.lt_of_le_of_lt (Nat.div_le_self _ _) lM1
     rw [p61_val]; omega
-  have hSeal : ∀ l < 6, (w (11 + l)).val = Guardrail.at_ Guardrail.natOps
-      (sealWordsNat (localHeaderNat w plantTag) ([(v.lo, v.hi)] ++ saltPairsNat v.salts)) l := by
+  have hSeal : ∀ l < 6, (w (6 + l)).val = Guardrail.at_ Guardrail.natOps
+      (sealWordsNat (localHeaderNat epoch slot plantTag) ([(v.lo, v.hi)] ++ saltPairsNat v.salts)) l := by
     intro l hl
-    have hS := sealWordsR_sound (w := w) (plantR.portHeaderR' plantTag)
-      ([(p.packedLo, p.packedHi)] ++ saltPairs salts.1)
-      ((List.range 6).map fun l => R1csLin.wire (11 + l)) salts.2 hSe l hl
-    have hDig : Guardrail.at_ linOps ((List.range 6).map fun l => R1csLin.wire (11 + l)) l =
-        R1csLin.wire (11 + l) := by
-      simp only [Guardrail.at_, List.getD_eq_getElem?_getD, List.getElem?_map,
-        List.getElem?_range hl, Option.map_some, Option.getD_some]
-    rw [hDig, evalR1csLin_wire] at hS
-    rw [hS, localHeader_eval w plantTag (by unfold plantTag; rw [p61_val]; omega), List.map_append,
-      saltPairs_map (fun x => (evalR1csLin x w).val)]
+    have hLen : ([(p.packedLo, p.packedHi)] ++ saltPairs salts.1).length = 5 := by
+      rw [List.length_append, saltPairs_length, allocBases_length]; rfl
+    have hS := sealFromR_words (w := w) (paramWires 18 16) (localHeaderNat epoch slot plantTag)
+      ([(p.packedLo, p.packedHi)] ++ saltPairs salts.1) (paramWires 6 6) salts.2
+      (by rw [hLen]; exact hSt) hSe l hl
+    rw [paramWires_at hl, evalR1csLin_wire] at hS
+    rw [hS, List.map_append, saltPairs_map (fun x => (evalR1csLin x w).val)]
     simp only [List.map_cons, List.map_nil, hLoE, hHiE, ofNat_val_of_lt hLoLt, ofNat_val_of_lt hHiLt]
     rfl
   -- validity
@@ -1122,16 +1123,16 @@ def LocalOpen.portBody (o : LocalOpen) : List (Nat × Nat) :=
     satisfying every Bellman inequality of the price-reduced cost; and the port words (the plan's
     injections and cost, and the lower bound `dp[0][init]`) sealed to the port digest (wires
     `17..22`). -/
-def LocalSpec (w : Nat → Fp61) (price : Nat → Nat → Int) : Prop :=
-  ∃ o : LocalOpen, PlantOk w o.plant ∧
+def LocalSpec (w : Nat → Fp61) (price : Nat → Nat → Int) (epoch : List Nat) (slot : Nat) : Prop :=
+  ∃ o : LocalOpen, PlantOk w epoch slot o.plant ∧
     (∀ t < 3, o.q t < 8 ∧ StepOk o.plant t (prevLevel o.plant o.q t) (o.q t)) ∧
     (∀ j < 15, o.dp j < 2 ^ 23) ∧
     (∀ t < 3, ∀ next ≤ 4, ∀ prior ≤ 4, StepOk o.plant t prior next →
       o.dp (5 * t + prior) ≤
         rhsNat o.plant.width o.plant.m0 o.plant.m1 o.dp t next (busPrice price o.plant.bus t)) ∧
     o.salts.length = 8 ∧
-    ∀ l < 6, (w (17 + l)).val =
-      Guardrail.at_ Guardrail.natOps (sealWordsNat (localHeaderNat w portTag) o.portBody) l
+    ∀ l < 6, (w (12 + l)).val =
+      Guardrail.at_ Guardrail.natOps (sealWordsNat (localHeaderNat epoch slot portTag) o.portBody) l
 
 theorem keeps_periodsR (p : PlantH) (costs dp : List R1csLin) :
     ∀ (ts : List Nat) (acc : PeriodAcc) (b : TB), Keeps b (periodsR p costs dp ts acc b).2
@@ -1151,9 +1152,11 @@ theorem getD_map_snd {α β : Type} (l : List (α × β)) (j : Nat) (d : α × �
 /-- **Soundness of the local tape**: every assignment satisfying `localCircuit` whose price
     wires hold `i16` prices satisfies `LocalSpec`. -/
 theorem localR_sound (w : Nat → Fp61) (price : Nat → Nat → Int) (hPr : PricesI16 w price)
-    (h : evalR1csTape localCircuit.tape w = true) : LocalSpec w price := by
+    {epoch : List Nat} {slot : Nat} (hPlantSt : StateOk w 18 epoch slot plantTag 5)
+    (hPortSt : StateOk w 34 epoch slot portTag 7)
+    (h : evalR1csTape localCircuit.tape w = true) : LocalSpec w price epoch slot := by
   have hH : Holds w localB := holds_of_finish h
-  let pub := allocBases localNumPublic TB.empty
+  let pub := allocBases localNumParams TB.empty
   let plant := plantR pub.2
   let p := plant.1
   let salts := allocBases 8 plant.2
@@ -1165,11 +1168,11 @@ theorem localR_sound (w : Nat → Fp61) (price : Nat → Nat → Int) (hPr : Pri
   let r1 := periodR p costs.1 dpL r0.1 1 r0.2
   let r2 := periodR p costs.1 dpL r1.1 2 r1.2
   let lower := lookupR p.initBits (dpL.take 5) r2.2
-  have hSeal : Holds w (sealWordsR (plantR.portHeaderR' portTag)
-      ([(r2.1.inj, R1csLin.zero), (r2.1.cost, R1csLin.zero), (lower.1, R1csLin.zero)] ++
-        saltPairs salts.1)
-      ((List.range 6).map fun l => R1csLin.wire (17 + l)) lower.2) := hH
-  have hLo : Holds w lower.2 := Holds.of_keeps (keeps_sealWordsR _ _ _ _) hSeal
+  have hSeal : Holds w (sealFromR (paramWires 34 16)
+      (pairsFlat ([(r2.1.inj, R1csLin.zero), (r2.1.cost, R1csLin.zero), (lower.1, R1csLin.zero)] ++
+        saltPairs salts.1))
+      (paramWires 12 6) lower.2) := hH
+  have hLo : Holds w lower.2 := Holds.of_keeps (keeps_sealFromR _ _ _ _) hSeal
   have hR2 : Holds w r2.2 := Holds.of_keeps (keeps_lookupR _ _ _) hLo
   have hR1 : Holds w r1.2 := Holds.of_keeps (keeps_periodR _ _ _ _ _ _) hR2
   have hR0 : Holds w r0.2 := Holds.of_keeps (keeps_periodR _ _ _ _ _ _) hR1
@@ -1177,7 +1180,7 @@ theorem localR_sound (w : Nat → Fp61) (price : Nat → Nat → Int) (hPr : Pri
   have hCo : Holds w costs.2 := Holds.of_keeps (keeps_unpacksR 23 15 _) hDp
   have hSa : Holds w salts.2 := Holds.of_keeps (keeps_costsR _ _) hCo
   have hPl : Holds w plant.2 := Holds.of_keeps (keeps_portR.keeps_allocBases_ 8 _) hSa
-  obtain ⟨v, hOk, hF⟩ := plantR_sound hPl
+  obtain ⟨v, hOk, hF⟩ := plantR_sound hPlantSt hPl
   obtain ⟨hbus, hmn, hcap, hup, hdown, hinit, hwd, ha0, ha1, ha2, hm0, hm1, hsl, hpseal, hcap4,
     hup4, hdown4, hmnc, hinc, hwdc, hsmall⟩ := hOk
   -- costs and the dp table
@@ -1252,23 +1255,20 @@ theorem localR_sound (w : Nat → Fp61) (price : Nat → Nat → Int) (hPr : Pri
   have hLowLt : dpv v.init < p61 := by
     have := (hDv v.init (by omega)).2
     rw [p61_val]; omega
-  have hPortSeal : ∀ l < 6, (w (17 + l)).val =
-      Guardrail.at_ Guardrail.natOps (sealWordsNat (localHeaderNat w portTag) o.portBody) l := by
+  have hPortSeal : ∀ l < 6, (w (12 + l)).val =
+      Guardrail.at_ Guardrail.natOps (sealWordsNat (localHeaderNat epoch slot portTag) o.portBody) l := by
     intro l hl
-    have hS := sealWordsR_sound (w := w) (plantR.portHeaderR' portTag)
+    have hLen : ([(r2.1.inj, R1csLin.zero), (r2.1.cost, R1csLin.zero), (lower.1, R1csLin.zero)] ++
+        saltPairs salts.1).length = 7 := by
+      rw [List.length_append, saltPairs_length, allocBases_length]; rfl
+    have hS := sealFromR_words (w := w) (paramWires 34 16) (localHeaderNat epoch slot portTag)
       ([(r2.1.inj, R1csLin.zero), (r2.1.cost, R1csLin.zero), (lower.1, R1csLin.zero)] ++
-        saltPairs salts.1)
-      ((List.range 6).map fun l => R1csLin.wire (17 + l)) lower.2 hSeal l hl
-    have hDig : Guardrail.at_ linOps ((List.range 6).map fun l => R1csLin.wire (17 + l)) l =
-        R1csLin.wire (17 + l) := by
-      simp only [Guardrail.at_, List.getD_eq_getElem?_getD, List.getElem?_map,
-        List.getElem?_range hl, Option.map_some, Option.getD_some]
-    rw [hDig, evalR1csLin_wire] at hS
+        saltPairs salts.1) (paramWires 12 6) lower.2 (by rw [hLen]; exact hPortSt) hSeal l hl
+    rw [paramWires_at hl, evalR1csLin_wire] at hS
     have hInjE : evalR1csLin r2.1.inj w = Fp61.ofNat (planInj v q) := by rw [hI2]; rfl
     have hCostE : evalR1csLin r2.1.cost w = Fp61.ofNat (planCost v q) := by rw [hC2]; rfl
     have h0 : (evalR1csLin R1csLin.zero w).val = 0 := by rw [hZ]; rfl
-    rw [hS, localHeader_eval w portTag (by unfold portTag; rw [p61_val]; omega), List.map_append,
-      saltPairs_map (fun x => (evalR1csLin x w).val)]
+    rw [hS, List.map_append, saltPairs_map (fun x => (evalR1csLin x w).val)]
     simp only [List.map_cons, List.map_nil, hInjE, hCostE, hLowE, h0, ofNat_val_of_lt hInjLt,
       ofNat_val_of_lt hCostLt, ofNat_val_of_lt hLowLt]
     rfl
@@ -1307,7 +1307,7 @@ def reducedCost (v : PlantVals) (price : Nat → Nat → Int) (r : Nat → Nat) 
     price-reduced cost of every plan of legal steps from the initial level (the declared plan
     among them). -/
 theorem localSpec_lower_le {w : Nat → Fp61} {price : Nat → Nat → Int} {o : LocalOpen}
-    (hOk : PlantOk w o.plant)
+    {epoch : List Nat} {slot : Nat} (hOk : PlantOk w epoch slot o.plant)
     (hBell : ∀ t < 3, ∀ next ≤ 4, ∀ prior ≤ 4, StepOk o.plant t prior next →
       o.dp (5 * t + prior) ≤
         rhsNat o.plant.width o.plant.m0 o.plant.m1 o.dp t next (busPrice price o.plant.bus t))
@@ -1327,5 +1327,135 @@ theorem localSpec_lower_le {w : Nat → Fp61} {price : Nat → Nat → Int} {o :
   rw [show 5 * (1 + 1) + r 1 = 5 * 2 + r 1 from rfl] at e1
   unfold reducedCost
   omega
+
+/-! ## 9. The instantiated circuit -/
+
+/-- A local statement: the epoch as four `u32` limbs, the slot, the prices, and the six limbs of
+    the expected plant and port digests. -/
+structure LocalStmt where
+  epoch : List Nat
+  slot : Nat
+  price : Nat → Nat → Int
+  plant : List Nat
+  port : List Nat
+
+/-- The parameter values the loader fixes (`localCircuit`'s parameter layout). -/
+def LocalStmt.params (s : LocalStmt) : List Fp61 :=
+  (List.range 6).map (fun k => fpOfInt (s.price (k / 2) (k % 2))) ++ s.plant.map Fp61.ofNat ++
+    s.port.map Fp61.ofNat ++
+    (headerStateNat (localHeaderNat s.epoch s.slot plantTag) 5).map Fp61.ofNat ++
+    (headerStateNat (localHeaderNat s.epoch s.slot portTag) 7).map Fp61.ofNat
+
+/-- Statements the loader accepts: `u32` epoch limbs and slot, `i16` prices, six canonical limbs
+    per digest. -/
+def LocalStmt.WF (s : LocalStmt) : Prop :=
+  s.epoch.length = 4 ∧ (∀ x ∈ s.epoch, x < 2 ^ 32) ∧ s.slot < 2 ^ 32 ∧
+  (∀ t < 3, ∀ bus < 2, -2 ^ 15 ≤ s.price t bus ∧ s.price t bus < 2 ^ 15) ∧
+  s.plant.length = 6 ∧ (∀ x ∈ s.plant, x < p61) ∧ s.port.length = 6 ∧ (∀ x ∈ s.port, x < p61)
+
+theorem LocalStmt.params_length (s : LocalStmt) (hs : s.WF) : s.params.length = 50 := by
+  obtain ⟨_, _, _, _, hP, _, hQ, _⟩ := hs
+  simp only [LocalStmt.params, List.length_append, List.length_map, List.length_range, hP, hQ,
+    headerStateNat_length]
+
+/-- The parameter environment at the five blocks of `LocalStmt.params`. -/
+theorem LocalStmt.env (s : LocalStmt) (hs : s.WF) (w : Nat → Fp61) :
+    (∀ k < 6, paramEnv s.params w k = fpOfInt (s.price (k / 2) (k % 2))) ∧
+    (∀ l < 6, paramEnv s.params w (6 + l) = Fp61.ofNat (s.plant.getD l 0)) ∧
+    (∀ l < 6, paramEnv s.params w (12 + l) = Fp61.ofNat (s.port.getD l 0)) ∧
+    (∀ j < 16, paramEnv s.params w (18 + j) =
+      Fp61.ofNat ((headerStateNat (localHeaderNat s.epoch s.slot plantTag) 5).getD j 0)) ∧
+    (∀ j < 16, paramEnv s.params w (34 + j) =
+      Fp61.ofNat ((headerStateNat (localHeaderNat s.epoch s.slot portTag) 7).getD j 0)) := by
+  have hL := s.params_length hs
+  obtain ⟨_, _, _, _, hP, _, hQ, _⟩ := hs
+  have lA : ((List.range 6).map (fun k => fpOfInt (s.price (k / 2) (k % 2)))).length = 6 := by simp
+  have lB : (s.plant.map Fp61.ofNat).length = 6 := by simp [hP]
+  have lC : (s.port.map Fp61.ofNat).length = 6 := by simp [hQ]
+  have lD : ((headerStateNat (localHeaderNat s.epoch s.slot plantTag) 5).map Fp61.ofNat).length = 16 := by
+    simp [headerStateNat_length]
+  have lE : ((headerStateNat (localHeaderNat s.epoch s.slot portTag) 7).map Fp61.ofNat).length = 16 := by
+    simp [headerStateNat_length]
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro k hk
+    rw [paramEnv_lt (by omega), LocalStmt.params, getD_append_left' (by simp; omega),
+      getD_append_left' (by simp; omega), getD_append_left' (by simp; omega),
+      getD_append_left' (by simp; omega), List.getD_eq_getElem?_getD, List.getElem?_map,
+      List.getElem?_range hk, Option.map_some, Option.getD_some]
+  · intro l hl
+    rw [paramEnv_lt (by omega), LocalStmt.params, getD_append_left' (by simp; omega),
+      getD_append_left' (by simp; omega), getD_append_left' (by simp; omega),
+      getD_append_right' (by simp), lA, show 6 + l - 6 = l by omega, getD_map_ofNat (by omega)]
+  · intro l hl
+    rw [paramEnv_lt (by omega), LocalStmt.params, getD_append_left' (by simp [hP]; omega),
+      getD_append_left' (by simp [hP]; omega), getD_append_right' (by simp [hP]),
+      List.length_append, lA, lB, show 12 + l - (6 + 6) = l by omega, getD_map_ofNat (by omega)]
+  · intro j hj
+    rw [paramEnv_lt (by omega), LocalStmt.params, getD_append_left' (by simp [hP, hQ, headerStateNat_length]; omega),
+      getD_append_right' (by simp [hP, hQ, headerStateNat_length]), List.length_append, List.length_append, lA, lB, lC,
+      show 18 + j - (6 + 6 + 6) = j by omega, getD_map_ofNat (by have := headerStateNat_length (localHeaderNat s.epoch s.slot plantTag) 5; have := headerStateNat_length (localHeaderNat s.epoch s.slot portTag) 7; omega)]
+  · intro j hj
+    rw [paramEnv_lt (by omega), LocalStmt.params, getD_append_right' (by simp [hP, hQ, headerStateNat_length]),
+      List.length_append, List.length_append, List.length_append, lA, lB, lC, lD,
+      show 34 + j - (6 + 6 + 6 + 16) = j by omega, getD_map_ofNat (by have := headerStateNat_length (localHeaderNat s.epoch s.slot plantTag) 5; have := headerStateNat_length (localHeaderNat s.epoch s.slot portTag) 7; omega)]
+
+theorem localHeader_lt (s : LocalStmt) (hs : s.WF) (tag : Nat) (ht : tag < p61) :
+    ∀ x ∈ pairsFlat (localHeaderNat s.epoch s.slot tag), x < p61 := by
+  obtain ⟨hE, hEl, hS, _⟩ := hs
+  have h32 : (2 : Nat) ^ 32 < p61 := pow_le_p61 (by decide)
+  have hg : ∀ i, s.epoch.getD i 0 < p61 := by
+    intro i
+    rw [List.getD_eq_getElem?_getD]
+    cases h : s.epoch[i]? with
+    | none => simp only [Option.getD_none]; rw [p61_val]; omega
+    | some x => exact Nat.lt_trans (hEl x (List.mem_of_getElem? h)) h32
+  intro x hx
+  simp only [localHeaderNat, pairsFlat, List.mem_cons, List.not_mem_nil, or_false] at hx
+  have h0 : (0 : Nat) < p61 := by rw [p61_val]; omega
+  rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact ht
+  · exact h0
+  · exact hg 0
+  · exact hg 1
+  · exact hg 2
+  · exact hg 3
+  · exact Nat.lt_trans hS h32
+  · exact h0
+
+/-- **Soundness of the instantiated local circuit.** For a well-formed statement, every
+    assignment satisfying `localCircuit` with its parameters fixed to `s.params` satisfies
+    `LocalSpec` for the statement's prices, epoch and slot, and the digest wires that spec seals
+    to are the statement's digests. -/
+theorem localInst_sound (s : LocalStmt) (hs : s.WF) (w : Nat → Fp61)
+    (h : evalR1csTape (instTape s.params localCircuit.tape) w = true) :
+    LocalSpec (paramEnv s.params w) s.price s.epoch s.slot ∧
+    (∀ l < 6, (paramEnv s.params w (6 + l)).val = s.plant.getD l 0) ∧
+    (∀ l < 6, (paramEnv s.params w (12 + l)).val = s.port.getD l 0) := by
+  rw [evalR1csTape_instTape] at h
+  obtain ⟨eP, ePl, ePo, eS1, eS2⟩ := s.env hs w
+  have hs' := hs
+  obtain ⟨_, _, _, hPr, hPL, hPLt, hQL, hQLt⟩ := hs'
+  have hGd : ∀ (l : List Nat), (∀ x ∈ l, x < p61) → ∀ i, l.getD i 0 < p61 := by
+    intro l hl i
+    rw [List.getD_eq_getElem?_getD]
+    cases hh : l[i]? with
+    | none => simp only [Option.getD_none]; rw [p61_val]; omega
+    | some x => exact hl x (List.mem_of_getElem? hh)
+  have hPrices : PricesI16 (paramEnv s.params w) s.price := by
+    intro t ht bus hb
+    refine ⟨(hPr t ht bus hb).1, (hPr t ht bus hb).2, ?_⟩
+    rw [eP (2 * t + bus) (by omega), show (2 * t + bus) / 2 = t by omega,
+      show (2 * t + bus) % 2 = bus by omega]
+  have hTag1 : plantTag < p61 := by unfold plantTag; rw [p61_val]; omega
+  have hTag2 : portTag < p61 := by unfold portTag; rw [p61_val]; omega
+  have hSt1 : StateOk (paramEnv s.params w) 18 s.epoch s.slot plantTag 5 :=
+    stateOk_of_params (headerStateNat_length _ _)
+      (headerStateNat_lt _ _ (localHeader_lt s hs plantTag hTag1)) eS1
+  have hSt2 : StateOk (paramEnv s.params w) 34 s.epoch s.slot portTag 7 :=
+    stateOk_of_params (headerStateNat_length _ _)
+      (headerStateNat_lt _ _ (localHeader_lt s hs portTag hTag2)) eS2
+  refine ⟨localR_sound _ s.price hPrices hSt1 hSt2 h, ?_, ?_⟩
+  · intro l hl; rw [ePl l hl]; exact ofNat_val_of_lt (hGd _ hPLt l)
+  · intro l hl; rw [ePo l hl]; exact ofNat_val_of_lt (hGd _ hQLt l)
 
 end Dsig.DarkCoord.Dispatch
