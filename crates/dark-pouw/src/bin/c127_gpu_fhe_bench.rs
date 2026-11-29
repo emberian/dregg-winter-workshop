@@ -1,46 +1,114 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Bit-exact gate and phase timings of the C127 `ct x ct` datapath on a Vulkan device against the CPU path.
 //!
-//! Usage: `c127_gpu_fhe_bench [--n 512] [--reps 5] [--tile-rows R] [--skip-gate] [--json PATH]`
-//! Exits non-zero if any device result differs from the CPU result or a mutation goes undetected.
+//! Usage: `c127_gpu_fhe_bench [--n 512] [--k1 8] [--rank 8] [--reps 5] [--tile-rows R] [--skip-gate]
+//! [--tensor-only] [--cpu-only] [--json PATH]`
+//!
+//! The gate compares every device phase with its CPU function word for word and runs the mutation teeth; the
+//! process exits non-zero if any word differs or a mutation goes undetected. `--cpu-only` times the CPU phases
+//! on a host without a Vulkan device. `--tensor-only` skips the key-switch phases (and their part of the gate),
+//! for contraction lengths `--k1` other than the default.
 
 use dark_pouw::c127_ctct_lora::{C127Ring, N_SECURE};
-use dark_pouw::c127_gpu::{gate, GpuFhe};
+use dark_pouw::c127_gpu::{bench, gate, GpuFhe};
+use std::fmt::Write;
 
 fn arg(args: &[String], name: &str, default: usize) -> usize {
     args.iter().position(|a| a == name).map(|i| args[i + 1].parse().unwrap()).unwrap_or(default)
 }
 
+fn opt(v: Option<f64>) -> String {
+    v.map_or("null".into(), |x| format!("{x:.3}"))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let n = arg(&args, "--n", N_SECURE);
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let (n, k1, rank, reps) = (arg(&args, "--n", N_SECURE), arg(&args, "--k1", 8), arg(&args, "--rank", 8), arg(&args, "--reps", 5));
+    let (tensor_only, cpu_only) = (flag("--tensor-only"), flag("--cpu-only"));
     let ring = C127Ring::new(n);
-    let mut g = match GpuFhe::new(&ring) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("no usable Vulkan device: {e}");
-            std::process::exit(2);
+    let mut g = if cpu_only {
+        None
+    } else {
+        match GpuFhe::new(&ring) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                eprintln!("no usable Vulkan device: {e}");
+                std::process::exit(2);
+            }
         }
     };
-    g.tile_rows = arg(&args, "--tile-rows", g.tile_rows);
-    println!("device: {} (Vulkan {:?}), n = {n}", g.device_name(), g.api_version());
+    let threads = dark_pouw::par::num_threads();
+    let device = g.as_ref().map(|g| format!("{} (Vulkan {}.{}.{})", g.device_name(), g.api_version().0, g.api_version().1, g.api_version().2));
+    println!("device: {}, n = {n}, K_1 = {k1}, rank = {rank}, CPU threads = {threads}", device.as_deref().unwrap_or("none"));
+    let fx = gate::fixture(&ring, k1, rank);
     let mut rep = gate::Report::default();
-    gate::transforms(&mut g, &mut rep).expect("transform gate");
-    let fx = gate::fixture(&ring, arg(&args, "--k1", 8));
-    gate::key_switch(&mut g, &fx.fhe, &fx.tc, &mut rep).expect("key-switch gate");
-    gate::tensors(&mut g, &fx, &mut rep).expect("tensor gate");
-    for c in &rep.checks {
-        println!("{:<60} {:>9} words  {}", c.name, c.len, if c.mismatches == 0 { "bit-exact".into() } else { format!("{} MISMATCHES", c.mismatches) });
+    if let Some(g) = g.as_mut() {
+        g.tile_rows = arg(&args, "--tile-rows", g.tile_rows);
+        if !flag("--skip-gate") {
+            if !tensor_only {
+                gate::transforms(g, &mut rep).expect("transform gate");
+                gate::key_switch(g, &fx.fhe, &fx.tc, &mut rep).expect("key-switch gate");
+            }
+            gate::tensors(g, &fx, &mut rep).expect("tensor gate");
+            for c in rep.checks.iter().filter(|c| c.mismatches != 0) {
+                println!("MISMATCH {:<60} {} of {} words", c.name, c.mismatches, c.len);
+            }
+            for t in &rep.teeth {
+                println!("tooth: {:<74} {}", t.name, if t.detected { format!("detected ({} words differ)", t.mismatches) } else { "NOT DETECTED".into() });
+            }
+            let words: usize = rep.checks.iter().map(|c| c.len).sum();
+            println!("gate: {} comparisons ({words} words), {} mismatching; {} teeth", rep.checks.len(), rep.checks.iter().filter(|c| c.mismatches != 0).count(), rep.teeth.len());
+            if !rep.ok() {
+                eprintln!("GATE FAILED");
+                std::process::exit(1);
+            }
+            g.trim();
+        }
     }
-    for t in &rep.teeth {
-        println!("tooth: {:<70} {}", t.name, if t.detected { format!("detected ({} words differ)", t.mismatches) } else { "NOT DETECTED".into() });
+    let rows = bench::run(g.as_mut(), &fx, reps, !tensor_only).expect("bench");
+    println!("{:<86} {:>10} {:>10} {:>8}", "phase (min of runs, ms)", "CPU", "device", "CPU/dev");
+    for r in &rows {
+        let ratio = match (r.cpu_ms, r.gpu_ms) {
+            (Some(c), Some(d)) => format!("{:.1}x", c / d),
+            _ => String::new(),
+        };
+        let f = |v: Option<f64>| v.map_or(String::new(), |x| format!("{x:.2}"));
+        println!("{:<86} {:>10} {:>10} {:>8}", r.phase, f(r.cpu_ms), f(r.gpu_ms), ratio);
+        if let (Some(b), Some(ms)) = (r.bytes, r.gpu_ms) {
+            println!("    {:.1} MB, {:.2} GB/s", b as f64 / 1e6, b as f64 / 1e6 / ms);
+        }
+        if !r.kernels.is_empty() {
+            let parts: Vec<String> = r.kernels.iter().map(|(k, ms, c)| format!("{k} {ms:.2} ({c})")).collect();
+            println!("    kernels: {}", parts.join(", "));
+        }
     }
-    for (k, (ms, calls)) in &g.prof.0 {
-        println!("  {k:<12} {ms:>10.2} ms over {calls} calls");
+    if let Some(i) = args.iter().position(|a| a == "--json") {
+        let mut j = String::new();
+        let _ = writeln!(j, "{{");
+        let _ = writeln!(j, "  \"n\": {n}, \"k1\": {k1}, \"rank\": {rank}, \"reps\": {reps}, \"cpu_threads\": {threads},");
+        let _ = writeln!(j, "  \"device\": {},", device.as_ref().map_or("null".into(), |d| format!("\"{d}\"")));
+        let _ = writeln!(j, "  \"gate\": {{");
+        let _ = writeln!(j, "    \"comparisons\": {}, \"words_compared\": {}, \"mismatching_comparisons\": {},", rep.checks.len(), rep.checks.iter().map(|c| c.len).sum::<usize>(), rep.checks.iter().filter(|c| c.mismatches != 0).count());
+        let teeth: Vec<String> = rep.teeth.iter().map(|t| format!("      {{\"mutation\": \"{}\", \"detected\": {}, \"words_differing\": {}}}", t.name, t.detected, t.mismatches)).collect();
+        let _ = writeln!(j, "    \"teeth\": [\n{}\n    ]", teeth.join(",\n"));
+        let _ = writeln!(j, "  }},");
+        let phases: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                let kernels: Vec<String> = r.kernels.iter().map(|(k, ms, c)| format!("\"{k}\": {{\"ms\": {ms:.3}, \"dispatches\": {c}}}")).collect();
+                format!(
+                    "    {{\"phase\": \"{}\", \"cpu_ms\": {}, \"device_ms\": {}, \"bytes\": {}, \"kernels\": {{{}}}}}",
+                    r.phase,
+                    opt(r.cpu_ms),
+                    opt(r.gpu_ms),
+                    r.bytes.map_or("null".into(), |b| b.to_string()),
+                    kernels.join(", ")
+                )
+            })
+            .collect();
+        let _ = writeln!(j, "  \"phases\": [\n{}\n  ]", phases.join(",\n"));
+        let _ = writeln!(j, "}}");
+        std::fs::write(&args[i + 1], j).expect("write json");
     }
-    if !rep.ok() {
-        eprintln!("GATE FAILED");
-        std::process::exit(1);
-    }
-    println!("gate: {} checks bit-exact, {} teeth detected", rep.checks.len(), rep.teeth.len());
 }
