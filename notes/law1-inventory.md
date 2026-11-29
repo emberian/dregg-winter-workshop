@@ -15,8 +15,9 @@ has a verdict:
   `OPEN_MOVES` of `crates/dsig-piop/tests/law1_ast_gate.rs` (the gate checks each entry still
   violates, so a finished move must also delete its entry).
 * **EXEMPT**: a fixed relation of a generic protocol, or a generic data type that only has the
-  shape of one. Every exemption is an exact file (or, for value types, an exact type) entry in the
-  gate with its reason, and the gate checks that each entry is needed.
+  shape of one. Every exemption is an exact (file, function or item) entry in the gate with its
+  reason (for engine self-tests, the file's `#[cfg(test)]` modules; for value types, an exact
+  type), and the gate checks that each entry is needed and covers nothing outside itself.
 * **OK**: not constraint authoring (witness fill, public-input fill, loaders, native checkers).
   Listed where a reader would reasonably suspect it.
 
@@ -41,7 +42,7 @@ Line numbers are as of the commit that adds this file.
 | M13 | dsig-hypergraph/src/reverse_ad_grad.rs:39-185 | `splice`, `training_step` | SGD step circuit `(y, L, g_W, g_x, W')` | none |
 | M14 | dsig-hypergraph/src/chained_training.rs:88-158 | `chain_step` | link circuit `W_t - η·g_t - W_{t+1} = 0` | none |
 | M15 | dsig-hypergraph/src/slotted_egraph.rs:983-1100 | `extract_hypergraph` | compiles the cheapest extracted e-graph term into an `OpenHypergraph` | certificate checker only (`Dsig/Compiler/SlottedEgraph.lean`) |
-| M16 | dsig-hypergraph/tests/common/mod.rs:18-102, examples/bench.rs, examples/pancake_catena_pipeline.rs | `random_circuit`, `layered_circuit`, `recurrence` | test and bench circuits for the hypergraph provers | none; they move with M7 (or become generated fixtures) |
+| M16 | dsig-hypergraph/tests/common/mod.rs:18-102, tests/{open_hypergraph,optic_adjoint,chained_training}.rs, examples/bench.rs, examples/pancake_catena_pipeline.rs | `random_circuit`, `layered_circuit`, `recurrence`, per-test circuits | test and bench circuits for the hypergraph provers | none; they move with M7 (or become generated fixtures) |
 | M17 | dsig-agg/src/wiring.rs:191-436 | `Call`, `Seg`, `for_each_perm`, `analyze`, `bind_statement`, `prove`/`verify` | GF(2) wiring equations of the WOTS+C/Merkle aggregate (padding, sponge chaining, digest copies, expected digests), derived in Rust from the call list | `Dsig/Emit/WotsMerkleWiring.lean` emits `dsig-piop/descriptors/wots_merkle_wiring.dsig.cbor`, but `wiring.rs:426-427` only absorbs its pin; its gates are never interpreted, and no test shows the two relations agree |
 
 The gate (`crates/dsig-piop/tests/law1_ast_gate.rs`) finds M1-M16 by shape and lists their
@@ -59,11 +60,13 @@ after which the builders become Lean programs.
 
 | file | what | why it is not authoring |
 |---|---|---|
-| dsig-keccak-gkr/src/layers.rs | Keccak-f[1600] round layers | fixed FIPS 202 permutation of the GKR coprocessor (existing entry) |
-| dsig-piop/src/protocol.rs | gate batching | descriptor interpreter: combines the loaded descriptor's gates (existing entry) |
-| dsig-piop/src/zk.rs:755 | the masked LogUp-leaf closure | descriptor interpreter (zero-knowledge path): evaluates the loaded descriptor's bus terms |
-| dsig-piop/src/logup.rs:36, 83 | `(p0 q1 + p1 q0, q0 q1)` | the fixed fractional-sum layer of the generic LogUp GKR argument |
-| dsig-ring-switch/src/prover.rs:216 | `z·b·(w1 + γ·eqt·(1 - b))` | the fixed relation of the ring-switching protocol (bit-booleanity folded into the opening) |
+| dsig-keccak-gkr/src/layers.rs `ChiGate` | Keccak-f[1600] chi gate | fixed FIPS 202 permutation of the GKR coprocessor (existing entry, now item-scoped) |
+| dsig-piop/src/protocol.rs `gate_combination` | gate batching | descriptor interpreter: combines the loaded descriptor's gates (existing entry, now fn-scoped) |
+| dsig-piop/src/zk.rs `prove_zk` | the masked LogUp-leaf closure | descriptor interpreter (zero-knowledge path): evaluates the loaded descriptor's bus terms |
+| dsig-piop/src/logup.rs `layer_sum`, `verify` | `(p0 q1 + p1 q0, q0 q1)` | the fixed fractional-sum layer of the generic LogUp GKR argument |
+| dsig-ring-switch/src/prover.rs `prove_with_aux_columns`, `eval_stage2_point` | `z·b·(w1 + γ·eqt·(1 - b))` and its stage-2 evaluation | the fixed relation of the ring-switching protocol (bit-booleanity folded into the opening) |
+| dsig-twist/src/protocol.rs `prove_lanes`, `prove_with_statement` | lane batching `v0·Σ e_c v_c`, read/write summand | the fixed relations of the generic Twist memory argument |
+| dsig-dark-coord/src/tape_loader.rs `load_pinned_clearing_tape`, `build_tape` | builds `Tape`/`QuadRow`s | the pinned loader of the Lean-emitted clearing tape: rows come only from the pinned bytes |
 | dsig-field/src/sumcheck.rs, dsig-piop/src/sumcheck.rs, dsig-binfield/src/ext.rs (`#[cfg(test)]` modules only) | random test relations | self-tests of the generic sumcheck engines against brute force; no verifier accepts them. Exempt only inside `#[cfg(test)]` modules |
 | dsig-field/src/dcbor.rs `Cbor`, dsig-piop/src/dcbor.rs `Cbor` | recursive value trees | the dCBOR codec's value type: maps and arrays of values, no arithmetic meaning. Exempt as exact (file, type) pairs |
 | dsig-vulkan/src/ffi.rs | `transmute` | Vulkan `dlsym` ABI (existing entry, transmute rule only) |
