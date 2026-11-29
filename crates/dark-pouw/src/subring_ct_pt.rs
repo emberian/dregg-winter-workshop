@@ -417,6 +417,24 @@ pub fn dec_noise_tail_log2(k: usize) -> f64 {
     1.0 - 2.0 * t * t / ((k as f64) * width * width) / std::f64::consts::LN_2
 }
 
+/// Largest `|e|` of one 3-custodian noise coordinate: three ternary draws summed.
+pub const DEC_3C_NOISE_ABS_MAX: u64 = 3;
+/// Largest `|w|` of an `INT8` weight.
+pub const DEC_INT8_ABS_MAX: u64 = 127;
+
+/// Largest `K` whose worst-case 3-custodian rounding noise `3 * 127 * K` stays below `Delta / 4`, the side
+/// condition of `worstcase_correct` in `lean/Hfhss/ThreeCustodianNoise.lean`. At `Delta = 2^20` this is `688`,
+/// below both qwen35 widths (`1024`, `3584`), so the shipped path relies on [`assert_dec_noise_budget`].
+pub const fn dec_worstcase_max_k(delta_bits: u32) -> usize {
+    (((1u64 << delta_bits) / 4 - 1) / (DEC_3C_NOISE_ABS_MAX * DEC_INT8_ABS_MAX)) as usize
+}
+
+/// `true` iff every `K`-term 3-custodian `INT8` decryption at `Delta = 2^delta_bits` rounds exactly for every noise
+/// draw and every dealer pad (message inside the window).
+pub const fn dec_worstcase_ok(k: usize, delta_bits: u32) -> bool {
+    k <= dec_worstcase_max_k(delta_bits)
+}
+
 /// Release-mode guard: refuse a distributed decryption whose union failure bound exceeds `2^DEC_FAIL_LOG2_MAX`.
 pub fn assert_dec_noise_budget(k: usize, entries: usize) {
     let fail = dec_noise_tail_log2(k) + (entries.max(1) as f64).log2();
@@ -652,6 +670,114 @@ impl SeededPt6ActCt {
             }
         });
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod worstcase_noise_tests {
+    //! Pinned to `lean/Hfhss/ThreeCustodianNoise.lean`: same `Q_PT6`, `Delta`, bias, window and `K` bounds, and the
+    //! real [`JointRoundParams::round_entry`] driven with the worst admissible 3-custodian noise.
+    use super::*;
+
+    fn stream(label: &[u8], seed: u64) -> FieldStream {
+        let mut h = Ts::new(ds::NOISE);
+        h.absorb(label).absorb_u64(seed);
+        h.reader()
+    }
+
+    /// Rounds `Delta m + e` through `round_entry` with dealer randomness `seed`; returns the reconstructed output.
+    fn round_once(jr: &JointRoundParams, m: i64, e: i64, seed: u64) -> u64 {
+        let phase = (jr.delta() as i128) * (m as i128) + e as i128;
+        let ph_q = phase.rem_euclid(jr.q as i128) as u64;
+        let mut su = stream(b"wc/u", seed);
+        let (u1, u2) = (su.next_below(jr.q), su.next_below(jr.q));
+        let u0 = ((ph_q as i128 - u1 as i128 - u2 as i128).rem_euclid(jr.q as i128)) as u64;
+        let u_arr = [jr.offset_share0(u0), u1, u2];
+        let (mut stq, mut stp) = (stream(b"wc/q", seed), stream(b"wc/p", seed));
+        let out = jr.round_entry(seed as usize, u_arr, &mut stq, &mut stp);
+        add_p61(add_p61(out[0], out[1]), out[2])
+    }
+
+    fn fp(m: i64) -> u64 {
+        if m < 0 { P61 - (-m) as u64 } else { m as u64 }
+    }
+
+    fn messages(jr: &JointRoundParams) -> [i64; 5] {
+        [jr.msg_min(), -1, 0, 1, jr.msg_max()]
+    }
+
+    /// Worst-case noise of `k` terms, both signs.
+    fn worst(k: usize) -> [i64; 2] {
+        let e = (DEC_3C_NOISE_ABS_MAX * DEC_INT8_ABS_MAX) as i64 * k as i64;
+        [e, -e]
+    }
+
+    const PADS: u64 = 256;
+    /// Pads searched by the tooth: the wrong-pad window is a few hundred values out of `Delta / 2`.
+    const POS_PADS: u64 = 1 << 18;
+
+    #[test]
+    fn constants_match_lean() {
+        assert_eq!(Q_PT6, 175_107_974_924_611);
+        assert_eq!(H_QPT6, 87_553_987_462_305); // hPt6_value
+        let jr = JointRoundParams::pt6();
+        assert_eq!((jr.msg_min(), jr.msg_max()), (-40_000_000, 43_497_988)); // pt6Bias, pt6MsgMax_value
+        assert_eq!(dec_worstcase_max_k(20), 688); // pt6_3c_worstcase_correct, tooth_pt6_3c_side_condition_k689
+        assert_eq!(dec_worstcase_max_k(21), 1376); // pt6_3c_worstcase_delta21
+        assert_eq!(dec_worstcase_max_k(23), 5504); // pt6_3c_worstcase_delta23
+        assert!(!dec_worstcase_ok(1024, 20) && !dec_worstcase_ok(3584, 20)); // tooth_pt6_3c_side_condition_qwen35
+        assert!(dec_worstcase_ok(1024, 21) && dec_worstcase_ok(3584, 23));
+        let j21 = JointRoundParams::new(Q_PT6, 21, 20_874_497);
+        let j23 = JointRoundParams::new(Q_PT6, 23, 5_218_624);
+        assert_eq!((j21.msg_min(), j21.msg_max()), (-20_874_497, 20_874_497)); // d21Bias
+        assert_eq!((j23.msg_min(), j23.msg_max()), (-5_218_624, 5_218_624)); // d23Bias
+    }
+
+    #[test]
+    fn worst_case_noise_rounds_exactly_at_the_bound() {
+        for (jr, k) in [
+            (JointRoundParams::pt6(), dec_worstcase_max_k(20)),
+            (JointRoundParams::new(Q_PT6, 21, 20_874_497), dec_worstcase_max_k(21)),
+            (JointRoundParams::new(Q_PT6, 23, 5_218_624), dec_worstcase_max_k(23)),
+        ] {
+            for e in worst(k) {
+                for m in messages(&jr) {
+                    for seed in 0..PADS {
+                        assert_eq!(round_once(&jr, m, e, seed), fp(m), "delta 2^{} K {k} e {e} m {m} pad {seed}", jr.delta_bits);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tooth: one term past the bound, the same real rounding returns a wrong message for some dealer pad, for
+    /// both signs of the noise, at `Delta = 2^20` (`K = 689`, below either qwen35 width) and at the raised `Delta`.
+    #[test]
+    fn tooth_one_term_past_the_bound_rounds_wrong() {
+        for (jr, k) in [
+            (JointRoundParams::pt6(), dec_worstcase_max_k(20) + 1),
+            (JointRoundParams::new(Q_PT6, 21, 20_874_497), dec_worstcase_max_k(21) + 1),
+            (JointRoundParams::new(Q_PT6, 23, 5_218_624), dec_worstcase_max_k(23) + 1),
+        ] {
+            // `|e|` exceeds `Delta / 4 - 1` by `over`; the low step goes wrong exactly for the pads whose `r_low` falls in
+            // a window of `over` values out of `Delta / 2` (either `b_low`), so the count is about `PADS * over / (Delta/2)`.
+            let over = (DEC_3C_NOISE_ABS_MAX * DEC_INT8_ABS_MAX) as f64 * k as f64 - (jr.delta() / 4 - 1) as f64;
+            let expect = POS_PADS as f64 * over / (jr.delta() / 2) as f64;
+            for e in worst(k) {
+                let wrong = (0..POS_PADS).filter(|&seed| round_once(&jr, 0, e, seed) != 0).count() as f64;
+                assert!(wrong >= 1.0 && wrong > expect / 3.0 && wrong < expect * 3.0, "delta 2^{} K {k} e {e}: {wrong} of {POS_PADS} pads wrong, expected about {expect:.1}", jr.delta_bits);
+            }
+        }
+    }
+
+    /// The Lean counterexample (`tooth_pt6_3c_k689_counterexample`): at `K = 689` and `e = -3 * 127 * 689` the
+    /// integer `floor((Delta m + e + offset) / Delta) - bias` itself is `m - 1`.
+    #[test]
+    fn tooth_k689_counterexample_matches_lean() {
+        let jr = JointRoundParams::pt6();
+        let x = (jr.delta() as i128) * (jr.m_bias as i128) + (jr.delta() / 4) as i128 - (3 * 127 * 689) as i128;
+        assert!(x.rem_euclid(jr.delta() as i128) >= (jr.delta() / 2) as i128);
+        assert_eq!(x.div_euclid(jr.delta() as i128) - jr.m_bias as i128, -1);
     }
 }
 
