@@ -353,4 +353,104 @@ def mutantNoDigestCopyDescriptor : CanonicalDescriptor :=
     descriptorSat (compileWotsMerkleWiringDescriptor 1) chainBreakPub chainBreakWit = false := by
   decide
 
+/-! ## The row relation a boundary-table verifier eliminates to
+
+A verifier that proves only the Keccak boundary bits (`kin.bit`, `kout.bit`) eliminates `block`
+and `prev`: on an active bus row they equal the pushed output bit, elsewhere they are free. The
+theorems below state, for boolean public and committed values, exactly which rows the gates of
+one table admit; the eliminated equation of a row is their projection. They hold for every
+`logRows`, which sizes the tables only. -/
+
+/-- The descriptor's gates and buses do not depend on `logRows`: it sizes the tables only. -/
+theorem compileWotsMerkleWiringDescriptor_eq_resize (logRows : Nat) :
+    compileWotsMerkleWiringDescriptor logRows =
+      { wotsMerkleWiringDescriptor with
+          tables := [wiringKinTable logRows, wiringKoutTable logRows] } := rfl
+
+/-- The gates of table `table` vanish on one row whose columns read `env`. -/
+def rowGatesHold (d : CanonicalDescriptor) (table : String) (env : String → Fp61) : Bool :=
+  (d.polyGates.filter (fun g => g.table == table)).all fun g =>
+    evalEmitExpr env g.expr == Fp61.ofNat 0
+
+private def bitFp (b : Bool) : Fp61 := if b then Fp61.ofNat 1 else Fp61.ofNat 0
+
+/-- One input row with boolean values (key columns read `0`: no gate reads them). -/
+def kinRowEnv (isConst cnst copy sponge bit block prev : Bool) : String → Fp61 := fun n =>
+  if n == "is_const" then bitFp isConst else if n == "const" then bitFp cnst
+  else if n == "copy" then bitFp copy else if n == "sponge" then bitFp sponge
+  else if n == "bit" then bitFp bit else if n == "block" then bitFp block
+  else if n == "prev" then bitFp prev else Fp61.ofNat 0
+
+/-- One output row with boolean values. -/
+def koutRowEnv (digest next isRoot root bit : Bool) : String → Fp61 := fun n =>
+  if n == "digest" then bitFp digest else if n == "next" then bitFp next
+  else if n == "is_root" then bitFp isRoot else if n == "root" then bitFp root
+  else if n == "bit" then bitFp bit else Fp61.ofNat 0
+
+/-- The input-row relation: a constant block byte is the constant, a first block is the state,
+    a continuation block XORs into the previous output. `copy` selects no gate: it only pops
+    `block` from `digest_copy`. -/
+theorem wiringKinRow_iff (isConst cnst copy sponge bit block prev : Bool) :
+    rowGatesHold wotsMerkleWiringDescriptor "kin" (kinRowEnv isConst cnst copy sponge bit block prev) = true ↔
+      ((isConst = true → block = cnst) ∧ (sponge = false → bit = block) ∧
+        (sponge = true → bit = (prev != block))) := by
+  revert isConst cnst copy sponge bit block prev
+  decide
+
+/-- The output-row relation: an expected digest bit is the public bit, every other row is free. -/
+theorem wiringKoutRow_iff (digest next isRoot root bit : Bool) :
+    rowGatesHold wotsMerkleWiringDescriptor "kout" (koutRowEnv digest next isRoot root bit) = true ↔
+      (isRoot = true → bit = root) := by
+  revert digest next isRoot root bit
+  decide
+
+/-! ## Mutants for the verifier's teeth
+
+Each drops one gate or bus of the pinned descriptor. The Rust wiring verifier reads its
+equations from whichever descriptor it loads, so with a mutant it accepts the forgery the
+dropped piece rules out (`dsig-agg` wiring tests); the `#tooth`s show the same forgeries here. -/
+
+private def dropGate (d : CanonicalDescriptor) (n : String) : CanonicalDescriptor :=
+  { d with polyGates := d.polyGates.filter (fun g => g.name != n) }
+
+def wotsMerkleWiringMutants : List (String × CanonicalDescriptor) :=
+  [("wots_merkle_wiring_tooth_no_digest_copy",
+      { wotsMerkleWiringDescriptor with linmemBuses := [spongeCopyBus] }),
+   ("wots_merkle_wiring_tooth_no_root_bit", dropGate wotsMerkleWiringDescriptor "root_bit"),
+   ("wots_merkle_wiring_tooth_no_sponge_xor", dropGate wotsMerkleWiringDescriptor "sponge_xor"),
+   ("wots_merkle_wiring_tooth_no_block_bool", dropGate wotsMerkleWiringDescriptor "kin_block_bool")]
+
+theorem wotsMerkleWiringMutants_valid :
+    wotsMerkleWiringMutants.all (fun (_, d) =>
+      (validateDescriptor d).isOk && decide (Dcbor.WF (encodeDescriptor d))) = true := by
+  decide
+
+/-- A forged root bit: the output bit is `0`, the public root bit `1`. -/
+def forgedRootPub : TableAssignment := fun tbl col r =>
+  if tbl == "kout" && r == 0 && (col == "is_root" || col == "root") then Fp61.ofNat 1
+  else Fp61.ofNat 0
+
+#tooth tooth_wots_merkle_forged_root_rejected :
+    descriptorSat (dropGate (compileWotsMerkleWiringDescriptor 1) "root_bit") forgedRootPub
+        (fun _ _ _ => Fp61.ofNat 0) = true ∧
+    descriptorSat (compileWotsMerkleWiringDescriptor 1) forgedRootPub
+        (fun _ _ _ => Fp61.ofNat 0) = false := by
+  decide
+
+/-- A continuation row whose input bit `1` is not `prev xor block = 0`; `prev` is popped from a
+    matching `next` push of output bit `0`. -/
+def forgedSpongePub : TableAssignment := fun tbl col r =>
+  if tbl == "kin" && r == 0 && col == "sponge" then Fp61.ofNat 1
+  else if tbl == "kout" && r == 0 && col == "next" then Fp61.ofNat 1
+  else Fp61.ofNat 0
+
+def forgedSpongeWit : TableAssignment := fun tbl col r =>
+  if tbl == "kin" && r == 0 && col == "bit" then Fp61.ofNat 1 else Fp61.ofNat 0
+
+#tooth tooth_wots_merkle_forged_continuation_rejected :
+    descriptorSat (dropGate (compileWotsMerkleWiringDescriptor 1) "sponge_xor") forgedSpongePub
+        forgedSpongeWit = true ∧
+    descriptorSat (compileWotsMerkleWiringDescriptor 1) forgedSpongePub forgedSpongeWit = false := by
+  decide
+
 end Dsig.Emit
