@@ -1,0 +1,127 @@
+{
+ "benchmark": "bonsai27b_3proc_mac_overhead",
+ "what": "honest Mode A run of bonsai27b_full_layer0_3proc before and after the MAC layer (authenticated shares on every Fp61 step, MAC-checked openings batched per stage, sacrifice, re-authentication of nonlinear outputs, client output MAC check)",
+ "machine": "one shared laptop (3 custodian processes + client on the same machine, load average ~20-30 from other jobs during the runs); both binaries run back to back, twice",
+ "threads_per_process": 2,
+ "tokens": 48,
+ "before": {
+  "source": "commit 2012d40 (semi-honest primitives)",
+  "runs": [
+   {
+    "wall_ms": 19203.7,
+    "cos_y_vs_f64_reference": 0.9999986,
+    "max_abs_err_y": 0.070606,
+    "peer_bytes_sent_total": 1803632495,
+    "online_bytes": 442991676,
+    "offline_bytes": 1360640792,
+    "online_rounds_max_custodian": 722,
+    "custodian_online_ms": [
+     18735.4,
+     18605.4,
+     18728.2
+    ]
+   },
+   {
+    "wall_ms": 19247.7,
+    "cos_y_vs_f64_reference": 0.999999,
+    "max_abs_err_y": 0.044462,
+    "peer_bytes_sent_total": 1803632495,
+    "online_bytes": 442991676,
+    "offline_bytes": 1360640792,
+    "online_rounds_max_custodian": 722,
+    "custodian_online_ms": [
+     18724.3,
+     18710.6,
+     18720.9
+    ]
+   }
+  ]
+ },
+ "after": {
+  "source": "commit f2691bd (authenticated shares)",
+  "runs": [
+   {
+    "wall_ms": 26917.9,
+    "cos_y_vs_f64_reference": 0.999999,
+    "max_abs_err_y": 0.050062,
+    "peer_bytes_sent_total": 2504763671,
+    "online_bytes": 825545636,
+    "offline_bytes": 1679218008,
+    "online_rounds_max_custodian": 911,
+    "custodian_online_ms": [
+     25445.7,
+     25435.0,
+     25378.3
+    ],
+    "mac_checked_openings_per_custodian": [
+     8692704,
+     10955808,
+     8923392
+    ],
+    "sacrifice_residuals_per_custodian": [
+     119,
+     71,
+     58
+    ],
+    "reauthenticated_elements_per_custodian": [
+     4615488,
+     6685824,
+     6167040
+    ],
+    "client_output_mac_ok": true
+   },
+   {
+    "wall_ms": 26382.9,
+    "cos_y_vs_f64_reference": 0.9999986,
+    "max_abs_err_y": 0.079596,
+    "peer_bytes_sent_total": 2504763671,
+    "online_bytes": 825545636,
+    "offline_bytes": 1679218008,
+    "online_rounds_max_custodian": 911,
+    "custodian_online_ms": [
+     25880.2,
+     25863.0,
+     25849.5
+    ],
+    "mac_checked_openings_per_custodian": [
+     8692704,
+     10955808,
+     8923392
+    ],
+    "sacrifice_residuals_per_custodian": [
+     119,
+     71,
+     58
+    ],
+    "reauthenticated_elements_per_custodian": [
+     4615488,
+     6685824,
+     6167040
+    ],
+    "client_output_mac_ok": true
+   }
+  ]
+ },
+ "summary": {
+  "wall_ms_mean": [
+   19225.7,
+   26650.4
+  ],
+  "wall_ratio": 1.3861861986819726,
+  "wall_ms_per_token": [
+   400.53541666666666,
+   555.2166666666667
+  ],
+  "peer_bytes_per_token": [
+   37575676.979166664,
+   52182576.479166664
+  ],
+  "bytes_ratio": 1.388732836619247,
+  "online_bytes_ratio": 1.8635691836340509,
+  "offline_bytes_ratio": 1.2341376341743546,
+  "online_rounds": [
+   722,
+   911
+  ]
+ }
+}
