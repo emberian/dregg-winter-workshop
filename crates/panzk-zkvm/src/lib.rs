@@ -17,10 +17,12 @@
 //!
 //! **Proof.** One `BinPcs` bit table ([`dsig_spine`]) with four coprocessors:
 //!
-//! * `prog`: the descriptor the verified compiler (`lean/PanZk/Compile`) emits for the
-//!   function with its effects externalized. Every load is a *request* variable holding the
-//!   address and a *response* variable holding the value; the call is eight request variables.
-//!   Its public column `pub` is deferred: its rows are bits of the table.
+//! * `prog`: the boolean circuit the verified compiler (`lean/PanZk/Compile`) produces for the
+//!   function with its effects externalized, as the binary gate table
+//!   (`PanZk.Zkvm.BinaryCircuit`, emitted by `panzk-zkvm-emit gates`), checked over `GF(2)` by
+//!   [`dsig_spine::circuit`]. Every load is a *request* variable holding the address and a
+//!   *response* variable holding the value; the call is eight request variables. The program's
+//!   input and output state are the wires of the circuit's input and output rows.
 //! * `sha`: the pinned SHA-256 compression descriptor of `dsig-realcrypto`, with `H_out`
 //!   deferred.
 //! * `ram`: Twist on 16 cells and 32 cycles. Cycles `0..6` write the message into zeroed memory
@@ -28,22 +30,22 @@
 //! * wiring: a response variable is the read value of its cycle; a request variable's cell bits
 //!   are the cycle's address bits and its other bits are those of `base`; the message schedule
 //!   of the compression is the bytes the call's cycles read, followed by the padding of a
-//!   32-byte message; `H_out` is the bytes its cycles write; and every `pub` bit is a constant.
+//!   32-byte message; `H_out` is the bytes its cycles write; every `pub` bit is a constant; and
+//!   every gate's operands are the wires it names.
 //!
-//! This crate authors no gates: both descriptors come from Lean. It does author the wiring
-//! ([`System::wiring`]), which is the statement's connection of the parts and is tested, not
-//! proved. What the `prog` descriptor means is the Lean
-//! theorem `compile_sound`; what `sha` means is `Dsig.Emit.Sha256CompressSound`; the witness of
-//! `prog` is the column file the Lean emitter wrote for this input.
+//! This crate authors no gates: the gate table and the SHA-256 descriptor come from Lean. It does
+//! author the wiring ([`System::wiring`]), which is the statement's connection of the parts and
+//! is tested, not proved. What the gate table means is `binary_region_sound`; what `sha` means is
+//! `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound`. The program's wires are computed here, by
+//! running the gate table forward on the input state ([`System::wires`]), for any message.
 
 #![deny(warnings)]
 
 use dsig_binfield::{BinTarget, BinTranscript};
-use dsig_field::Fp;
 use dsig_field::rng::XofRng;
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness};
 use dsig_realcrypto::sha256::{H0, pad};
 use dsig_realcrypto::sha256_circuit::{FIN_ROW, Sha256Circuit, TABLE as SHA_TABLE};
+use dsig_spine::circuit::{CircuitCo, CircuitProof, CircuitTable, Wire};
 use dsig_spine::piop::{PiopMap, PiopProver, PiopSpineProof, PiopVerifier};
 use dsig_spine::twist::{self, TwistCo};
 use dsig_spine::wiring::{Wiring, WiringProof};
@@ -57,10 +59,8 @@ use program::*;
 const PROTOCOL: &[u8] = b"panzk-zkvm/sha-msg/v1";
 const TARGET: BinTarget = BinTarget::Qrom128;
 
-/// The compiled table and its columns.
-pub const PROG_TABLE: &str = "g";
-pub const PROG_IO: &str = "pub";
-const PROG_COMMITTED: [&str; 5] = ["o", "x", "y", "mx", "my"];
+/// The columns of a `.wit` file written by `panzk-emit`, in order.
+const WIT_COLUMNS: [&str; 6] = ["pub", "o", "x", "y", "mx", "my"];
 
 /// The public statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +117,7 @@ pub fn parse_columns(text: &str) -> Result<Columns, String> {
         return Err("inconsistent header counts".into());
     }
     let mut columns = Vec::new();
-    for name in core::iter::once(PROG_IO).chain(PROG_COMMITTED) {
+    for name in WIT_COLUMNS {
         let line = lines.next().ok_or_else(|| format!("missing column {name}"))?;
         let mut fields = line.split_whitespace();
         if fields.next() != Some(name) {
@@ -132,22 +132,10 @@ pub fn parse_columns(text: &str) -> Result<Columns, String> {
     Ok(Columns { rows, gates, inputs, outputs, columns })
 }
 
-fn parse_pin(hex: &str) -> Result<[u8; 32], String> {
-    let hex = hex.trim();
-    if hex.len() != 64 || !hex.is_ascii() {
-        return Err("a pin is 64 hex digits".into());
-    }
-    let mut pin = [0u8; 32];
-    for (i, byte) in pin.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())?;
-    }
-    Ok(pin)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SliceError {
     Artifact(String),
-    /// The column file is not a run of the program on this message and statement.
+    /// The message, the statement and the program do not fit together: no honest run exists.
     WitnessMismatch(&'static str),
     Prove(String),
     /// The named coprocessor rejected.
@@ -156,11 +144,9 @@ pub enum SliceError {
     Opening(String),
 }
 
-/// Everything fixed by the program: descriptors, maps, layout.
+/// Everything fixed by the program: the gate table, the SHA-256 map, the layout.
 pub struct System {
-    prog: PiopDescriptor,
-    gates: usize,
-    prog_map: PiopMap,
+    circuit: CircuitTable,
     sha_map: PiopMap,
     layout: Layout,
     ram: TwistCo,
@@ -169,7 +155,8 @@ pub struct System {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SliceProof {
     pub opening: SpineOpening,
-    pub prog: PiopSpineProof,
+    /// Absent only under [`Checks`] with `prog` off.
+    pub prog: Option<CircuitProof>,
     pub sha: PiopSpineProof,
     /// Absent only under [`Checks`] with `ram` off.
     pub ram: Option<TwistProof>,
@@ -181,7 +168,7 @@ impl SliceProof {
     pub fn byte_len(&self) -> (usize, [usize; 5]) {
         let parts = [
             self.opening.byte_len(),
-            self.prog.byte_len(),
+            self.prog.as_ref().map_or(0, CircuitProof::byte_len),
             self.sha.byte_len(),
             self.ram.as_ref().map_or(0, |p| p.to_bytes().len()),
             self.wiring.byte_len(),
@@ -201,11 +188,13 @@ pub struct Timings {
     pub open: std::time::Duration,
 }
 
-/// What a verifier checks beyond the two descriptors. [`System::checks`] is the real set; the
-/// tests weaken it to show what each part is for.
+/// What a verifier checks beyond the SHA-256 descriptor. [`System::checks`] is the real set;
+/// the tests weaken it to show what each part is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checks {
     pub wiring: Wiring,
+    /// Whether the program's gate rows are checked.
+    pub prog: bool,
     /// Whether the memory trace is checked by Twist.
     pub ram: bool,
 }
@@ -219,45 +208,41 @@ fn sha_width(_: &str, column: &str) -> usize {
 }
 
 impl System {
-    /// The system of the embedded artifacts.
+    /// The system of the embedded gate table.
     pub fn embedded() -> Result<Self, SliceError> {
-        Self::new(
-            include_bytes!("../artifacts/sha_msg.dsig.cbor"),
-            include_str!("../artifacts/sha_msg.pin"),
-            &Self::embedded_columns()?,
-        )
+        Self::new(include_str!("../artifacts/sha_msg.gates"))
     }
 
-    /// The emitter's columns for the embedded instance.
+    /// The columns `panzk-emit` wrote for the embedded instance: the honest run that the
+    /// `F_p` descriptor of the same program is proved with. The tests compare them with
+    /// [`System::wires`].
     pub fn embedded_columns() -> Result<Columns, SliceError> {
         parse_columns(include_str!("../artifacts/sha_msg.wit")).map_err(SliceError::Artifact)
     }
 
-    /// `shape` supplies the row counts only.
-    pub fn new(cbor: &[u8], pin: &str, shape: &Columns) -> Result<Self, SliceError> {
+    /// The system of a gate table emitted by `panzk-zkvm-emit gates`.
+    pub fn new(gates: &str) -> Result<Self, SliceError> {
         let err = |e: String| SliceError::Artifact(e);
-        let pin = parse_pin(pin).map_err(err)?;
-        let prog = PiopDescriptor::from_canonical_dcbor(cbor, &pin).map_err(|e| err(format!("{e:?}")))?;
-        let (_, table) = prog.table(PROG_TABLE).ok_or_else(|| err("no table g".into()))?;
-        if table.rows() != shape.rows || shape.inputs != 64 * IO_WORDS || shape.outputs != 64 * IO_WORDS {
-            return Err(err("the column file does not have the program's shape".into()));
+        let circuit = CircuitTable::parse(gates).map_err(|e| err(format!("{e:?}")))?;
+        if circuit.inputs() != 64 * IO_WORDS || circuit.outputs() != 64 * IO_WORDS {
+            return Err(err("the gate table does not have the program's interface".into()));
         }
-        // A multiplicity is at most the number of operand slots, `2 * rows`.
-        let mult = table.log_rows() + 2;
-        let prog_map = PiopMap::new(&prog, "prog", &[(PROG_TABLE, PROG_IO)], |_, c| if c == "mx" || c == "my" { mult } else { 1 })
-            .map_err(|e| err(format!("{e:?}")))?;
         let sha = Sha256Circuit::get();
         let hout: Vec<String> = (0..8).map(|i| format!("hout{i}")).collect();
         let deferred: Vec<(&str, &str)> = hout.iter().map(|c| (SHA_TABLE, c.as_str())).collect();
         let sha_map = PiopMap::new(sha.descriptor(), "sha", &deferred, sha_width).map_err(|e| err(format!("{e:?}")))?;
         let params = twist::params(LOG_CELLS, LOG_CYCLES).map_err(|e| err(format!("{e:?}")))?;
         let ram_names: Vec<(String, usize)> = twist::segments(&params).iter().map(|(s, v)| (format!("ram/{s}"), *v)).collect();
-        let mut specs = prog_map.segments();
+        let mut specs = vec![("prog", circuit.segment_vars())];
         specs.extend(sha_map.segments());
         specs.extend(ram_names.iter().map(|(n, v)| (n.as_str(), *v)));
         let layout = Layout::new(&specs).map_err(|e| err(format!("{e:?}")))?;
         let ram = TwistCo::new(&layout, "ram", params, Init::Zero).map_err(|e| err(format!("{e:?}")))?;
-        Ok(Self { prog, gates: shape.gates, prog_map, sha_map, layout, ram })
+        Ok(Self { circuit, sha_map, layout, ram })
+    }
+
+    fn prog(&self) -> CircuitCo<'_> {
+        CircuitCo::new(&self.layout, "prog", &self.circuit).expect("the layout has the circuit's segment")
     }
 
     pub fn layout(&self) -> &Layout {
@@ -266,18 +251,18 @@ impl System {
 
     /// Number of gates of the compiled program.
     pub fn gates(&self) -> usize {
-        self.gates
+        self.circuit.rows().len()
     }
 
     /// Table position of bit `bit` of word `word` of the program's input state.
     fn input_bit(&self, word: usize, bit: usize) -> usize {
-        self.prog_map.position(&self.layout, PROG_TABLE, PROG_IO, 0, 64 * word + bit).expect("io row")
+        self.prog().position(&self.layout, Wire::O, 64 * word + bit)
     }
 
     /// Table position of bit `bit` of word `word` of the program's output state.
     fn output_bit(&self, word: usize, bit: usize) -> usize {
-        let first = self.gates - 64 * IO_WORDS;
-        self.prog_map.position(&self.layout, PROG_TABLE, PROG_IO, 0, first + 64 * word + bit).expect("io row")
+        let first = self.gates() - 64 * IO_WORDS;
+        self.prog().position(&self.layout, Wire::O, first + 64 * word + bit)
     }
 
     fn ram_bit(&self, column: ColumnId, cycle: usize, bit: usize) -> usize {
@@ -293,6 +278,7 @@ impl System {
     pub fn wiring(&self, stmt: &Statement) -> Wiring {
         let mut w = Wiring::default();
         let digest = le_words(&stmt.digest);
+        self.prog().copies(&self.layout, &mut w);
 
         // The program's input state: `pub` words are constants, response variables are the
         // read values of their cycles.
@@ -391,25 +377,44 @@ impl System {
         TwistWitness::execute(&self.ram.params, &self.ram.init, &cycles).map(|(w, _)| w).map_err(|e| SliceError::Prove(format!("{e:?}")))
     }
 
-    fn prog_witness(&self, columns: &Columns) -> Result<Witness<'_>, SliceError> {
-        let mut w = Witness::new(&self.prog);
-        for (name, values) in core::iter::once(PROG_IO).chain(PROG_COMMITTED).zip(&columns.columns) {
-            w.set(PROG_TABLE, name, values.iter().map(|v| Fp::new(*v)).collect()).map_err(|e| SliceError::Artifact(format!("{e:?}")))?;
-        }
-        Ok(w)
+    /// The program's input state on a run: the statement's words, zeros, the responses as
+    /// the memory trace reads them, and `ok = 1`.
+    pub fn input_words(&self, stmt: &Statement, trace: &TwistWitness) -> [u64; IO_WORDS] {
+        let digest = le_words(&stmt.digest);
+        core::array::from_fn(|word| match input_role(word) {
+            Input::Base => stmt.base,
+            Input::Digest(i) => digest[i],
+            Input::Zero => 0,
+            Input::Ok => 1,
+            Input::Response(cycle) => trace.rv[cycle],
+        })
     }
 
-    /// The committed table for a run: the emitter's columns, the compression of the padded
-    /// payload, and the memory trace.
-    pub fn table(&self, msg: &Message, columns: &Columns) -> Result<Vec<u64>, SliceError> {
-        self.table_with_trace(msg, columns, &self.trace(msg)?)
+    /// The program's wires on an input state: the gate table run forward.
+    pub fn wires(&self, input: &[u64; IO_WORDS]) -> Vec<bool> {
+        let bits: Vec<bool> = (0..64 * IO_WORDS).map(|i| (input[i / 64] >> (i % 64)) & 1 == 1).collect();
+        self.circuit.eval(&bits)
     }
 
-    /// [`System::table`] with the memory trace given, honest or not.
-    pub fn table_with_trace(&self, msg: &Message, columns: &Columns, trace: &TwistWitness) -> Result<Vec<u64>, SliceError> {
+    /// The program's output state in `wires`.
+    pub fn output_words(&self, wires: &[bool]) -> [u64; IO_WORDS] {
+        let first = self.gates() - 64 * IO_WORDS;
+        core::array::from_fn(|w| (0..64).fold(0u64, |acc, b| acc | ((wires[first + 64 * w + b] as u64) << b)))
+    }
+
+    /// The committed table for an honest run of `msg`.
+    pub fn table(&self, stmt: &Statement, msg: &Message) -> Result<Vec<u64>, SliceError> {
+        let trace = self.trace(msg)?;
+        let wires = self.wires(&self.input_words(stmt, &trace));
+        self.table_from(msg, &trace, &wires)
+    }
+
+    /// The committed table from its parts, honest or not: the program's wires, the compression
+    /// of `msg`'s padded payload, and the memory trace.
+    pub fn table_from(&self, msg: &Message, trace: &TwistWitness, wires: &[bool]) -> Result<Vec<u64>, SliceError> {
         let fail = |e: String| SliceError::Prove(e);
         let mut words = vec![0u64; self.layout.words()];
-        self.prog_map.fill(&self.layout, &self.prog_witness(columns)?, &mut words).map_err(|e| fail(format!("{e:?}")))?;
+        self.prog().fill(&self.layout, wires, &mut words);
         let sha = Sha256Circuit::get();
         let block = pad(&msg.payload)[0];
         self.sha_map
@@ -437,19 +442,19 @@ impl System {
 
     /// The checks of the real verifier.
     pub fn checks(&self, stmt: &Statement) -> Checks {
-        Checks { wiring: self.wiring(stmt), ram: true }
+        Checks { wiring: self.wiring(stmt), prog: true, ram: true }
     }
 
-    /// Prove the statement for a run. `columns` must be the emitter's columns for this message
-    /// and statement; if they are not, the wiring does not hold and this returns
-    /// [`SliceError::WitnessMismatch`].
-    pub fn prove(&self, stmt: &Statement, msg: &Message, columns: &Columns, seed: [u8; 32]) -> Result<SliceProof, SliceError> {
-        let words = self.table(msg, columns)?;
+    /// Prove the statement for the run of the program on `msg`. If that run does not end with
+    /// the result `0` (a wrong magic, length or digest) there is nothing to prove, and this
+    /// returns [`SliceError::WitnessMismatch`].
+    pub fn prove(&self, stmt: &Statement, msg: &Message, seed: [u8; 32]) -> Result<SliceProof, SliceError> {
+        let words = self.table(stmt, msg)?;
         let checks = self.checks(stmt);
         if !checks.wiring.holds(&dsig_spine::Bits { layout: &self.layout, words: &words }) {
-            return Err(SliceError::WitnessMismatch("the columns, the message and the statement do not fit together"));
+            return Err(SliceError::WitnessMismatch("the program does not accept this message for this statement"));
         }
-        self.prove_table(stmt, msg, columns, words, &checks, seed)
+        self.prove_table(stmt, msg, words, &checks, seed)
     }
 
     /// Run the provers on an arbitrary table. A table that does not satisfy the relations gives
@@ -458,12 +463,11 @@ impl System {
         &self,
         stmt: &Statement,
         msg: &Message,
-        columns: &Columns,
         words: Vec<u64>,
         checks: &Checks,
         seed: [u8; 32],
     ) -> Result<SliceProof, SliceError> {
-        self.prove_table_timed(stmt, msg, columns, words, checks, seed).map(|(proof, _)| proof)
+        self.prove_table_timed(stmt, msg, words, checks, seed).map(|(proof, _)| proof)
     }
 
     /// [`System::prove_table`], also returning how long each phase took.
@@ -471,7 +475,6 @@ impl System {
         &self,
         stmt: &Statement,
         msg: &Message,
-        columns: &Columns,
         words: Vec<u64>,
         checks: &Checks,
         seed: [u8; 32],
@@ -488,13 +491,15 @@ impl System {
         };
         let mut rng = XofRng::from_seed(seed);
         let mut t = BinTranscript::new(PROTOCOL);
-        let prog_witness = self.prog_witness(columns)?;
         let sha = Sha256Circuit::get();
         let sha_witness = sha.witness(&sha.trace(&H0, &pad(&msg.payload)[0]));
         lap(&mut times.commit);
         let mut p = SpineProver::commit(self.layout.clone(), words, TARGET, &statement_bytes(stmt), &mut t).map_err(|e| fail(format!("{e:?}")))?;
         lap(&mut times.commit);
-        let prog = p.run(&PiopProver { map: &self.prog_map, witness: &prog_witness }, &mut rng, &mut t).map_err(|e| fail(format!("prog: {e:?}")))?;
+        let prog = match checks.prog {
+            true => Some(p.run(&self.prog(), &mut rng, &mut t).map_err(|e| fail(format!("prog: {e:?}")))?),
+            false => None,
+        };
         lap(&mut times.prog);
         let sha = p.run(&PiopProver { map: &self.sha_map, witness: &sha_witness }, &mut rng, &mut t).map_err(|e| fail(format!("sha: {e:?}")))?;
         lap(&mut times.sha);
@@ -524,8 +529,11 @@ impl System {
         let mut t = BinTranscript::new(PROTOCOL);
         let mut v = SpineVerifier::new(self.layout.clone(), &proof.opening.commitment, TARGET, &statement_bytes(stmt), &mut t)
             .map_err(|e| SliceError::Opening(format!("{e:?}")))?;
-        let prog_public = PublicInputs::new(&self.prog);
-        v.run(&PiopVerifier { map: &self.prog_map, public: &prog_public }, &proof.prog, &mut t).map_err(|e| rejected("prog")(format!("{e:?}")))?;
+        match (checks.prog, &proof.prog) {
+            (true, Some(prog)) => v.run(&self.prog(), prog, &mut t).map_err(|e| rejected("prog")(format!("{e:?}")))?,
+            (false, None) => {}
+            _ => return Err(SliceError::Rejected { coprocessor: "prog", reason: "proof presence".into() }),
+        }
         let sha = Sha256Circuit::get();
         let sha_public = sha.public_inputs(&H0, &[0; 8]);
         v.run(&PiopVerifier { map: &self.sha_map, public: &sha_public }, &proof.sha, &mut t).map_err(|e| rejected("sha")(format!("{e:?}")))?;
