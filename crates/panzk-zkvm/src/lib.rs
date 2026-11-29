@@ -1,41 +1,44 @@
-//! The first vertical slice of the semantic zkVM (`docs/SEMANTIC_ZKVM.md`).
+//! The vertical slice of the semantic zkVM (`docs/SEMANTIC_ZKVM.md`).
 //!
-//! **Program.** A Pancake function reads a fixed-format message from `Ram`,
+//! **Program.** `PanZk.Zkvm.sliceK k`, a Pancake function that reads a fixed-format message from
+//! `Ram`,
 //!
 //! ```text
-//! cell 0      magic            u64, "panzkv01"
-//! cell 1      payload length   u64, must be 32
-//! cells 2..6  payload          32 bytes
-//! cells 6..10 digest buffer    32 bytes, written by the call
+//! cell 0              magic            u64, "panzkv01"
+//! cell 1              payload length   u64, must be 8 k
+//! cells 2 .. 2 + k    payload          8 k bytes
+//! cells 2 + k .. 6 + k digest buffer   32 bytes, written by the call
 //! ```
 //!
-//! calls `@sha256(base + 16, 32, base + 48, 32)`, loads the four digest words and returns `0`
-//! iff the magic, the length and the digest match (the digest against four `pub` words).
+//! calls `@sha256` on the payload with the digest buffer as output, loads the four digest words
+//! and returns `0` iff the magic, the length and the digest match (the digest against four
+//! `pub` words). Payload sizes with embedded gate tables: 32, 64 and 128 bytes.
 //!
 //! **Statement.** For public `base` and `digest`: there is a message whose magic and length are
 //! right and whose payload hashes to `digest`. The message is secret.
 //!
-//! **Proof.** One `BinPcs` bit table ([`dsig_spine`]) with four coprocessors:
+//! **Proof.** One `BinPcs` bit table ([`dsig_spine`]) with these coprocessors:
 //!
 //! * `prog`: the boolean circuit the verified compiler (`lean/PanZk/Compile`) produces for the
 //!   function with its effects externalized, as the binary gate table
 //!   (`PanZk.Zkvm.BinaryCircuit`, emitted by `panzk-zkvm-emit gates`), checked over `GF(2)` by
 //!   [`dsig_spine::circuit`]. Every load is a *request* variable holding the address and a
-//!   *response* variable holding the value; the call is eight request variables. The program's
+//!   *response* variable holding the value; the call is `k + 4` request variables. The program's
 //!   input and output state are the wires of the circuit's input and output rows.
-//! * `sha`: the pinned SHA-256 compression descriptor of `dsig-realcrypto`, with `H_out`
-//!   deferred.
-//! * `ram`: Twist on 16 cells and 32 cycles. Cycles `0..6` write the message into zeroed memory
-//!   (the secret input), then one cycle per event of the program, in program order.
+//! * `sha{b}`: one pinned SHA-256 compression descriptor of `dsig-realcrypto` per block of the
+//!   padded payload, with `H_out` (and, after the first block, `H_in`) deferred to the table.
+//! * `ram`: Twist. The first `k + 2` cycles write the message into zeroed memory (the secret
+//!   input), then one cycle per event of the program, in program order.
 //! * wiring: a response variable is the read value of its cycle; a request variable's cell bits
 //!   are the cycle's address bits and its other bits are those of `base`; the message schedule
-//!   of the compression is the bytes the call's cycles read, followed by the padding of a
-//!   32-byte message; `H_out` is the bytes its cycles write; every `pub` bit is a constant; and
-//!   every gate's operands are the wires it names.
+//!   of each compression is the payload bytes the call's cycles read, or the padding; each
+//!   block's `H_in` is the previous block's `H_out`; the last `H_out` is the bytes the call's
+//!   cycles write; every `pub` bit is a constant; and every gate's operands are the wires it
+//!   names.
 //!
 //! This crate authors no gates: the gate table and the SHA-256 descriptor come from Lean. It does
 //! author the wiring ([`System::wiring`]), which is the statement's connection of the parts and
-//! is tested, not proved. What the gate table means is `binary_region_sound`; what `sha` means is
+//! is tested, not proved. What the gate table means is `binary_compile_sound`; what `sha` means is
 //! `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound`. The program's wires are computed here, by
 //! running the gate table forward on the input state ([`System::wires`]), for any message.
 
@@ -43,7 +46,7 @@
 
 use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
-use dsig_realcrypto::sha256::{H0, pad};
+use dsig_realcrypto::sha256::{CompressionTrace, H0, hash_trace, pad};
 use dsig_realcrypto::sha256_circuit::{FIN_ROW, Sha256Circuit, TABLE as SHA_TABLE};
 use dsig_spine::circuit::{CircuitCo, CircuitProof, CircuitTable, Wire};
 use dsig_spine::piop::{PiopMap, PiopProver, PiopSpineProof, PiopVerifier};
@@ -65,33 +68,37 @@ const WIT_COLUMNS: [&str; 6] = ["pub", "o", "x", "y", "mx", "my"];
 /// The public statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Statement {
-    /// Address of cell 0. A multiple of `8 * CELLS`.
+    /// Address of cell 0. A multiple of the memory size in bytes.
     pub base: u64,
     pub digest: [u8; 32],
 }
 
-/// The secret message, as the ten words of memory before the program runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The secret message, as the first `k + 2` words of memory before the program runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
     pub magic: u64,
     pub length: u64,
-    pub payload: [u8; 32],
+    /// `8 k` bytes.
+    pub payload: Vec<u8>,
 }
 
 impl Message {
-    pub fn well_formed(payload: [u8; 32]) -> Self {
-        Self { magic: MAGIC, length: 32, payload }
+    pub fn well_formed(payload: &[u8]) -> Self {
+        Self { magic: MAGIC, length: payload.len() as u64, payload: payload.to_vec() }
     }
 
-    fn words(&self) -> [u64; INPUT_CELLS] {
-        let p = le_words(&self.payload);
-        [self.magic, self.length, p[0], p[1], p[2], p[3]]
+    fn words(&self) -> Vec<u64> {
+        let mut w = vec![self.magic, self.length];
+        w.extend(le_words(&self.payload));
+        w
     }
 }
 
-/// Four little-endian words of 32 bytes: how Pancake memory holds a byte array.
-pub fn le_words(bytes: &[u8; 32]) -> [u64; 4] {
-    core::array::from_fn(|c| u64::from_le_bytes(bytes[8 * c..8 * c + 8].try_into().unwrap()))
+/// Little-endian words of a byte array whose length is a multiple of 8: how Pancake memory
+/// holds it.
+pub fn le_words(bytes: &[u8]) -> Vec<u64> {
+    assert!(bytes.len().is_multiple_of(8), "whole words");
+    bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
 /// The columns of a `.wit` file written by the Lean emitter.
@@ -144,10 +151,12 @@ pub enum SliceError {
     Opening(String),
 }
 
-/// Everything fixed by the program: the gate table, the SHA-256 map, the layout.
+/// Everything fixed by the program: its shape, the gate table, the SHA-256 maps, the layout.
 pub struct System {
+    shape: Shape,
     circuit: CircuitTable,
-    sha_map: PiopMap,
+    /// One per block; every block's `hout` is deferred, and after the first its `hin` too.
+    sha_maps: Vec<PiopMap>,
     layout: Layout,
     ram: TwistCo,
 }
@@ -157,7 +166,8 @@ pub struct SliceProof {
     pub opening: SpineOpening,
     /// Absent only under [`Checks`] with `prog` off.
     pub prog: Option<CircuitProof>,
-    pub sha: PiopSpineProof,
+    /// One per block.
+    pub sha: Vec<PiopSpineProof>,
     /// Absent only under [`Checks`] with `ram` off.
     pub ram: Option<TwistProof>,
     pub wiring: WiringProof,
@@ -169,7 +179,7 @@ impl SliceProof {
         let parts = [
             self.opening.byte_len(),
             self.prog.as_ref().map_or(0, CircuitProof::byte_len),
-            self.sha.byte_len(),
+            self.sha.iter().map(PiopSpineProof::byte_len).sum(),
             self.ram.as_ref().map_or(0, |p| p.to_bytes().len()),
             self.wiring.byte_len(),
         ];
@@ -202,43 +212,61 @@ pub struct Checks {
 fn sha_width(_: &str, column: &str) -> usize {
     match column {
         "d" | "h" | "wm7" | "wm16" | "anew" | "enew" => 32,
-        c if c.starts_with("hout") => 32,
+        c if c.starts_with("hout") || c.starts_with("hin") => 32,
         _ => 1,
     }
 }
 
 impl System {
-    /// The system of the embedded gate table.
-    pub fn embedded() -> Result<Self, SliceError> {
-        Self::new(include_str!("../artifacts/sha_msg.gates"))
+    /// The system for a payload of `k` words, from its embedded gate table (`k` = 4, 8 or 16).
+    pub fn embedded(k: usize) -> Result<Self, SliceError> {
+        let gates = match k {
+            4 => include_str!("../artifacts/sha_msg.gates"),
+            8 => include_str!("../artifacts/sha_msg_k8.gates"),
+            16 => include_str!("../artifacts/sha_msg_k16.gates"),
+            _ => return Err(SliceError::Artifact(format!("no embedded gate table for k = {k}"))),
+        };
+        Self::new(Shape::new(k), gates)
     }
 
-    /// The columns `panzk-emit` wrote for the embedded instance: the honest run that the
+    /// The columns `panzk-emit` wrote for the embedded run with `k = 4`: the honest run that the
     /// `F_p` descriptor of the same program is proved with. The tests compare them with
     /// [`System::wires`].
     pub fn embedded_columns() -> Result<Columns, SliceError> {
         parse_columns(include_str!("../artifacts/sha_msg.wit")).map_err(SliceError::Artifact)
     }
 
-    /// The system of a gate table emitted by `panzk-zkvm-emit gates`.
-    pub fn new(gates: &str) -> Result<Self, SliceError> {
+    /// The system of a gate table emitted by `panzk-zkvm-emit gates` for `shape`.
+    pub fn new(shape: Shape, gates: &str) -> Result<Self, SliceError> {
         let err = |e: String| SliceError::Artifact(e);
         let circuit = CircuitTable::parse(gates).map_err(|e| err(format!("{e:?}")))?;
-        if circuit.inputs() != 64 * IO_WORDS || circuit.outputs() != 64 * IO_WORDS {
+        if circuit.inputs() != 64 * shape.io_words() || circuit.outputs() != 64 * shape.io_words() {
             return Err(err("the gate table does not have the program's interface".into()));
         }
         let sha = Sha256Circuit::get();
-        let hout: Vec<String> = (0..8).map(|i| format!("hout{i}")).collect();
-        let deferred: Vec<(&str, &str)> = hout.iter().map(|c| (SHA_TABLE, c.as_str())).collect();
-        let sha_map = PiopMap::new(sha.descriptor(), "sha", &deferred, sha_width).map_err(|e| err(format!("{e:?}")))?;
-        let params = twist::params(LOG_CELLS, LOG_CYCLES).map_err(|e| err(format!("{e:?}")))?;
+        let mut sha_maps = Vec::with_capacity(shape.blocks());
+        for b in 0..shape.blocks() {
+            let mut cols: Vec<String> = (0..8).map(|i| format!("hout{i}")).collect();
+            if b > 0 {
+                cols.extend((0..8).map(|i| format!("hin{i}")));
+            }
+            let deferred: Vec<(&str, &str)> = cols.iter().map(|c| (SHA_TABLE, c.as_str())).collect();
+            sha_maps.push(PiopMap::new(sha.descriptor(), &format!("sha{b}"), &deferred, sha_width).map_err(|e| err(format!("{e:?}")))?);
+        }
+        let params = twist::params(shape.log_cells(), shape.log_cycles()).map_err(|e| err(format!("{e:?}")))?;
         let ram_names: Vec<(String, usize)> = twist::segments(&params).iter().map(|(s, v)| (format!("ram/{s}"), *v)).collect();
         let mut specs = vec![("prog", circuit.segment_vars())];
-        specs.extend(sha_map.segments());
+        for m in &sha_maps {
+            specs.extend(m.segments());
+        }
         specs.extend(ram_names.iter().map(|(n, v)| (n.as_str(), *v)));
         let layout = Layout::new(&specs).map_err(|e| err(format!("{e:?}")))?;
         let ram = TwistCo::new(&layout, "ram", params, Init::Zero).map_err(|e| err(format!("{e:?}")))?;
-        Ok(Self { circuit, sha_map, layout, ram })
+        Ok(Self { shape, circuit, sha_maps, layout, ram })
+    }
+
+    pub fn shape(&self) -> Shape {
+        self.shape
     }
 
     fn prog(&self) -> CircuitCo<'_> {
@@ -261,7 +289,7 @@ impl System {
 
     /// Table position of bit `bit` of word `word` of the program's output state.
     fn output_bit(&self, word: usize, bit: usize) -> usize {
-        let first = self.gates() - 64 * IO_WORDS;
+        let first = self.gates() - 64 * self.shape.io_words();
         self.prog().position(&self.layout, Wire::O, first + 64 * word + bit)
     }
 
@@ -269,22 +297,24 @@ impl System {
         self.ram.position(&self.layout, column, cycle, bit)
     }
 
-    fn sha_bit(&self, column: &str, bit: usize, row: usize) -> usize {
-        self.sha_map.position(&self.layout, SHA_TABLE, column, bit, row).expect("sha column")
+    fn sha_bit(&self, block: usize, column: &str, bit: usize, row: usize) -> usize {
+        self.sha_maps[block].position(&self.layout, SHA_TABLE, column, bit, row).expect("sha column")
     }
 
     /// Every copy and constant constraint of the statement. This is the whole of the verifier's
     /// knowledge of how the coprocessors are connected and of which bits are public.
     pub fn wiring(&self, stmt: &Statement) -> Wiring {
+        let sh = self.shape;
+        let log_cells = sh.log_cells();
         let mut w = Wiring::default();
         let digest = le_words(&stmt.digest);
         self.prog().copies(&self.layout, &mut w);
 
         // The program's input state: `pub` words are constants, response variables are the
         // read values of their cycles.
-        for word in 0..IO_WORDS {
+        for word in 0..sh.io_words() {
             let p = self.input_bit(word, 0);
-            match input_role(word) {
+            match sh.input_role(word) {
                 Input::Base => w.fix_word(p, stmt.base, 64),
                 Input::Digest(i) => w.fix_word(p, digest[i], 64),
                 Input::Zero => w.fix_word(p, 0, 64),
@@ -295,62 +325,78 @@ impl System {
         // The program's output state: the result is 0 and the run ended normally; a request
         // variable is an address inside the memory, whose cell index is its cycle's address.
         w.fix_word(self.output_bit(VAR_RESULT, 0), 0, 64);
-        w.fix_word(self.output_bit(WORD_OK, 0), 1, 64);
-        for (cycle, event) in SCHEDULE.iter().enumerate() {
-            let (request, write) = match *event {
+        w.fix_word(self.output_bit(sh.word_ok(), 0), 1, 64);
+        for (cycle, event) in sh.schedule().into_iter().enumerate() {
+            let (request, write) = match event {
                 Event::Input(cell) => {
-                    for i in 0..LOG_CELLS {
+                    for i in 0..log_cells {
                         w.fix(self.ram_bit(ColumnId::Wa(i), cycle, 0), (cell >> i) & 1 == 1);
                     }
                     continue;
                 }
-                Event::Idle => (None, false),
+                Event::Idle => {
+                    for i in 0..log_cells {
+                        w.fix(self.ram_bit(ColumnId::Ra(i), cycle, 0), true);
+                    }
+                    (None, false)
+                }
                 Event::Load { request, .. } | Event::CallRead { request, .. } => (Some(request), false),
                 Event::CallWrite { request, .. } => (Some(request), true),
             };
             if let Some(var) = request {
                 let p = self.output_bit(var, 0);
                 w.fix_word(p, 0, 3);
-                w.fix_word(p + 3 + LOG_CELLS, stmt.base >> (3 + LOG_CELLS), 64 - 3 - LOG_CELLS);
-                for i in 0..LOG_CELLS {
+                w.fix_word(p + 3 + log_cells, stmt.base >> (3 + log_cells), 64 - 3 - log_cells);
+                for i in 0..log_cells {
                     w.equal(p + 3 + i, self.ram_bit(ColumnId::Wa(i), cycle, 0));
                 }
             }
             if !write {
                 // A read-only cycle writes back what it read, to the cell it read.
-                for i in 0..LOG_CELLS {
+                for i in 0..log_cells {
                     w.equal(self.ram_bit(ColumnId::Ra(i), cycle, 0), self.ram_bit(ColumnId::Wa(i), cycle, 0));
                 }
                 w.equal_run(self.ram_bit(ColumnId::Rv, cycle, 0), self.ram_bit(ColumnId::Wv, cycle, 0), 64);
             }
         }
 
-        // The call. Message schedule word `t`, bit `j`, is bit `j % 8` of byte `4t + 3 - j / 8`
-        // of the block (FIPS 180-4 words are big-endian); byte `d` of a byte array in memory is
-        // byte `d % 8` of its word `d / 8` (little-endian words).
-        let byte_bit = |first_cycle: usize, column: ColumnId, word: usize, j: usize| {
-            let d = 4 * word + 3 - j / 8;
-            self.ram_bit(column, first_cycle + d / 8, 8 * (d % 8) + j % 8)
-        };
-        let padding = pad(&[0u8; 32])[0];
-        for t in 0..16 {
-            for j in 0..32 {
-                let p = self.sha_bit(&format!("w{j}"), 0, t);
-                if t < 8 {
-                    w.equal(p, byte_bit(CALL_READS, ColumnId::Rv, t, j));
-                } else {
-                    let word = u32::from_be_bytes(padding[4 * t..4 * t + 4].try_into().unwrap());
-                    w.fix(p, (word >> j) & 1 == 1);
+        // The call. Message schedule word `t` of block `b`, bit `j`, is bit `j % 8` of byte
+        // `64 b + 4 t + 3 - j / 8` of the padded message (FIPS 180-4 words are big-endian); byte
+        // `d` of a byte array in memory is byte `d % 8` of its word `d / 8` (little-endian words).
+        let len = sh.payload_bytes();
+        let padded: Vec<u8> = pad(&vec![0u8; len]).concat();
+        let rows = Sha256Circuit::get().rows();
+        for b in 0..sh.blocks() {
+            for t in 0..16 {
+                for j in 0..32 {
+                    let p = self.sha_bit(b, &format!("w{j}"), 0, t);
+                    let d = 64 * b + 4 * t + 3 - j / 8;
+                    if d < len {
+                        w.equal(p, self.ram_bit(ColumnId::Rv, sh.call_reads() + d / 8, 8 * (d % 8) + j % 8));
+                    } else {
+                        w.fix(p, (padded[d] >> (j % 8)) & 1 == 1);
+                    }
                 }
             }
-        }
-        let rows = Sha256Circuit::get().rows();
-        for i in 0..8 {
-            let column = format!("hout{i}");
-            for j in 0..32 {
-                w.equal(self.sha_bit(&column, j, FIN_ROW), byte_bit(CALL_WRITES, ColumnId::Wv, i, j));
-                for row in (0..rows).filter(|&r| r != FIN_ROW) {
-                    w.fix(self.sha_bit(&column, j, row), false);
+            for i in 0..8 {
+                let hout = format!("hout{i}");
+                let hin = format!("hin{i}");
+                for j in 0..32 {
+                    for row in (0..rows).filter(|&r| r != FIN_ROW) {
+                        w.fix(self.sha_bit(b, &hout, j, row), false);
+                        if b > 0 {
+                            w.fix(self.sha_bit(b, &hin, j, row), false);
+                        }
+                    }
+                    if b > 0 {
+                        // Chaining: this block starts from the previous block's output.
+                        w.equal(self.sha_bit(b, &hin, j, FIN_ROW), self.sha_bit(b - 1, &hout, j, FIN_ROW));
+                    }
+                    if b + 1 == sh.blocks() {
+                        // The digest, big-endian words, is what the call's cycles write.
+                        let d = 4 * i + 3 - j / 8;
+                        w.equal(self.sha_bit(b, &hout, j, FIN_ROW), self.ram_bit(ColumnId::Wv, sh.call_writes() + d / 8, 8 * (d % 8) + j % 8));
+                    }
                 }
             }
         }
@@ -359,16 +405,20 @@ impl System {
 
     /// The memory trace of the program on `msg`: the input cycles, then one cycle per event.
     pub fn trace(&self, msg: &Message) -> Result<TwistWitness, SliceError> {
+        let sh = self.shape;
+        if msg.payload.len() != sh.payload_bytes() {
+            return Err(SliceError::Prove(format!("the payload has {} bytes, the program {}", msg.payload.len(), sh.payload_bytes())));
+        }
         let words = msg.words();
         let digest = le_words(&dsig_realcrypto::sha256::sha256(&msg.payload));
-        let mut mem = [0u64; CELLS];
-        let mut cycles = Vec::with_capacity(CYCLES);
-        for event in SCHEDULE {
+        let mut mem = vec![0u64; sh.cells()];
+        let mut cycles = Vec::with_capacity(sh.cycles());
+        for event in sh.schedule() {
             let (cell, value) = match event {
                 Event::Input(cell) => (cell, Some(words[cell])),
                 Event::Load { cell, .. } | Event::CallRead { cell, .. } => (cell, None),
                 Event::CallWrite { cell, word, .. } => (cell, Some(digest[word])),
-                Event::Idle => (CELLS - 1, None),
+                Event::Idle => (sh.cells() - 1, None),
             };
             let wv = value.unwrap_or(mem[cell]);
             mem[cell] = wv;
@@ -379,27 +429,28 @@ impl System {
 
     /// The program's input state on a run: the statement's words, zeros, the responses as
     /// the memory trace reads them, and `ok = 1`.
-    pub fn input_words(&self, stmt: &Statement, trace: &TwistWitness) -> [u64; IO_WORDS] {
+    pub fn input_words(&self, stmt: &Statement, trace: &TwistWitness) -> Vec<u64> {
         let digest = le_words(&stmt.digest);
-        core::array::from_fn(|word| match input_role(word) {
+        (0..self.shape.io_words()).map(|word| match self.shape.input_role(word) {
             Input::Base => stmt.base,
             Input::Digest(i) => digest[i],
             Input::Zero => 0,
             Input::Ok => 1,
             Input::Response(cycle) => trace.rv[cycle],
-        })
+        }).collect()
     }
 
     /// The program's wires on an input state: the gate table run forward.
-    pub fn wires(&self, input: &[u64; IO_WORDS]) -> Vec<bool> {
-        let bits: Vec<bool> = (0..64 * IO_WORDS).map(|i| (input[i / 64] >> (i % 64)) & 1 == 1).collect();
+    pub fn wires(&self, input: &[u64]) -> Vec<bool> {
+        assert_eq!(input.len(), self.shape.io_words(), "one word per port");
+        let bits: Vec<bool> = (0..64 * input.len()).map(|i| (input[i / 64] >> (i % 64)) & 1 == 1).collect();
         self.circuit.eval(&bits)
     }
 
     /// The program's output state in `wires`.
-    pub fn output_words(&self, wires: &[bool]) -> [u64; IO_WORDS] {
-        let first = self.gates() - 64 * IO_WORDS;
-        core::array::from_fn(|w| (0..64).fold(0u64, |acc, b| acc | ((wires[first + 64 * w + b] as u64) << b)))
+    pub fn output_words(&self, wires: &[bool]) -> Vec<u64> {
+        let first = self.gates() - 64 * self.shape.io_words();
+        (0..self.shape.io_words()).map(|w| (0..64).fold(0u64, |acc, b| acc | ((wires[first + 64 * w + b] as u64) << b))).collect()
     }
 
     /// The committed table for an honest run of `msg`.
@@ -412,14 +463,21 @@ impl System {
     /// The committed table from its parts, honest or not: the program's wires, the compression
     /// of `msg`'s padded payload, and the memory trace.
     pub fn table_from(&self, msg: &Message, trace: &TwistWitness, wires: &[bool]) -> Result<Vec<u64>, SliceError> {
+        self.table_with(trace, wires, &hash_trace(&msg.payload))
+    }
+
+    /// [`System::table_from`] with the compressions given, one per block, honest or not.
+    pub fn table_with(&self, trace: &TwistWitness, wires: &[bool], compressions: &[CompressionTrace]) -> Result<Vec<u64>, SliceError> {
         let fail = |e: String| SliceError::Prove(e);
+        if compressions.len() != self.sha_maps.len() {
+            return Err(fail("one compression per block".into()));
+        }
         let mut words = vec![0u64; self.layout.words()];
         self.prog().fill(&self.layout, wires, &mut words);
         let sha = Sha256Circuit::get();
-        let block = pad(&msg.payload)[0];
-        self.sha_map
-            .fill(&self.layout, &sha.witness(&sha.trace(&H0, &block)), &mut words)
-            .map_err(|e| fail(format!("{e:?}")))?;
+        for (map, ct) in self.sha_maps.iter().zip(compressions) {
+            map.fill(&self.layout, &sha.witness(&sha.trace_of(ct)), &mut words).map_err(|e| fail(format!("{e:?}")))?;
+        }
         self.ram.fill(&self.layout, trace, &mut words).map_err(|e| fail(format!("{e:?}")))?;
         Ok(words)
     }
@@ -430,9 +488,27 @@ impl System {
         self.input_bit(word, 0)
     }
 
-    /// Table positions of the 256 message-schedule bits that are wired to the call's reads.
+    /// Table positions of the message-schedule bits that are wired to the call's reads.
     pub fn wiring_schedule_positions(&self) -> Vec<usize> {
-        (0..8).flat_map(|t| (0..32).map(move |j| (t, j))).map(|(t, j)| self.sha_bit(&format!("w{j}"), 0, t)).collect()
+        let len = self.shape.payload_bytes();
+        let mut out = Vec::new();
+        for b in 0..self.shape.blocks() {
+            for t in 0..16 {
+                for j in 0..32 {
+                    if 64 * b + 4 * t + 3 - j / 8 < len {
+                        out.push(self.sha_bit(b, &format!("w{j}"), 0, t));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Table positions of the `H_in` bits of block `b >= 1` that are wired to block `b - 1`'s
+    /// `H_out`.
+    pub fn wiring_chain_positions(&self, b: usize) -> Vec<usize> {
+        assert!(b >= 1 && b < self.shape.blocks(), "a chained block");
+        (0..8).flat_map(|i| (0..32).map(move |j| (i, j))).map(|(i, j)| self.sha_bit(b, &format!("hin{i}"), j, FIN_ROW)).collect()
     }
 
     /// Whether `words` satisfies the wiring of `checks`.
@@ -467,21 +543,33 @@ impl System {
         checks: &Checks,
         seed: [u8; 32],
     ) -> Result<SliceProof, SliceError> {
-        self.prove_table_timed(stmt, msg, words, checks, seed).map(|(proof, _)| proof)
+        self.prove_table_with(stmt, words, &hash_trace(&msg.payload), checks, seed)
+    }
+
+    /// [`System::prove_table`] with the compressions the table holds given, one per block.
+    pub fn prove_table_with(
+        &self,
+        stmt: &Statement,
+        words: Vec<u64>,
+        compressions: &[CompressionTrace],
+        checks: &Checks,
+        seed: [u8; 32],
+    ) -> Result<SliceProof, SliceError> {
+        self.prove_table_timed(stmt, words, compressions, checks, seed).map(|(proof, _)| proof)
     }
 
     /// [`System::prove_table`], also returning how long each phase took.
     pub fn prove_table_timed(
         &self,
         stmt: &Statement,
-        msg: &Message,
         words: Vec<u64>,
+        compressions: &[CompressionTrace],
         checks: &Checks,
         seed: [u8; 32],
     ) -> Result<(SliceProof, Timings), SliceError> {
         let fail = |e: String| SliceError::Prove(e);
-        if !stmt.base.is_multiple_of(8 * CELLS as u64) {
-            return Err(fail("base is not a multiple of 8 * CELLS".into()));
+        if !stmt.base.is_multiple_of(8 * self.shape.cells() as u64) {
+            return Err(fail("base is not a multiple of the memory size".into()));
         }
         let mut times = Timings::default();
         let mut clock = std::time::Instant::now();
@@ -492,7 +580,7 @@ impl System {
         let mut rng = XofRng::from_seed(seed);
         let mut t = BinTranscript::new(PROTOCOL);
         let sha = Sha256Circuit::get();
-        let sha_witness = sha.witness(&sha.trace(&H0, &pad(&msg.payload)[0]));
+        let sha_witness: Vec<_> = compressions.iter().map(|ct| sha.witness(&sha.trace_of(ct))).collect();
         lap(&mut times.commit);
         let mut p = SpineProver::commit(self.layout.clone(), words, TARGET, &statement_bytes(stmt), &mut t).map_err(|e| fail(format!("{e:?}")))?;
         lap(&mut times.commit);
@@ -501,7 +589,10 @@ impl System {
             false => None,
         };
         lap(&mut times.prog);
-        let sha = p.run(&PiopProver { map: &self.sha_map, witness: &sha_witness }, &mut rng, &mut t).map_err(|e| fail(format!("sha: {e:?}")))?;
+        let mut sha = Vec::with_capacity(self.sha_maps.len());
+        for (map, witness) in self.sha_maps.iter().zip(&sha_witness) {
+            sha.push(p.run(&PiopProver { map, witness }, &mut rng, &mut t).map_err(|e| fail(format!("sha: {e:?}")))?);
+        }
         lap(&mut times.sha);
         let ram = match checks.ram {
             true => Some(p.run(&self.ram, &mut rng, &mut t).map_err(|e| fail(format!("ram: {e:?}")))?),
@@ -522,8 +613,8 @@ impl System {
 
     /// [`System::verify`] with the checks given explicitly.
     pub fn verify_with(&self, stmt: &Statement, proof: &SliceProof, checks: &Checks) -> Result<(), SliceError> {
-        if !stmt.base.is_multiple_of(8 * CELLS as u64) {
-            return Err(SliceError::Rejected { coprocessor: "statement", reason: "base is not a multiple of 8 * CELLS".into() });
+        if !stmt.base.is_multiple_of(8 * self.shape.cells() as u64) {
+            return Err(SliceError::Rejected { coprocessor: "statement", reason: "base is not a multiple of the memory size".into() });
         }
         let rejected = |coprocessor: &'static str| move |reason: String| SliceError::Rejected { coprocessor, reason };
         let mut t = BinTranscript::new(PROTOCOL);
@@ -535,8 +626,15 @@ impl System {
             _ => return Err(SliceError::Rejected { coprocessor: "prog", reason: "proof presence".into() }),
         }
         let sha = Sha256Circuit::get();
-        let sha_public = sha.public_inputs(&H0, &[0; 8]);
-        v.run(&PiopVerifier { map: &self.sha_map, public: &sha_public }, &proof.sha, &mut t).map_err(|e| rejected("sha")(format!("{e:?}")))?;
+        if proof.sha.len() != self.sha_maps.len() {
+            return Err(SliceError::Rejected { coprocessor: "sha", reason: "one proof per block".into() });
+        }
+        for (b, (map, sp)) in self.sha_maps.iter().zip(&proof.sha).enumerate() {
+            // Block 0 starts from the FIPS 180-4 initial value; later blocks' `H_in` is deferred
+            // and chained by the wiring, so the value given here is not read.
+            let public = sha.public_inputs(if b == 0 { &H0 } else { &[0; 8] }, &[0; 8]);
+            v.run(&PiopVerifier { map, public: &public }, sp, &mut t).map_err(|e| rejected("sha")(format!("{e:?}")))?;
+        }
         match (checks.ram, &proof.ram) {
             (true, Some(ram)) => v.run(&self.ram, ram, &mut t).map_err(|e| rejected("ram")(format!("{e:?}")))?,
             (false, None) => {}
