@@ -9,6 +9,7 @@ import Hfhss.ThreeCustodianNoise
 import Hfhss.ReceiverRerandomisation
 import Hfhss.ActiveFhe
 import Hfhss.ValidationLiftAndRounding
+import Hfhss.SettlementSoundness
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -638,3 +639,35 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.ValidationLiftAndRounding.tooth_lift_open16_needs_top_bit' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ValidationLiftAndRounding.tooth_lift_open16_needs_top_bit
+
+-- SettlementSoundness: M61 primality (Lucas) and the two-prime integer settlement bound
+
+/-- info: 'Hfhss.DarkPouw.Settlement.m61_is_prime' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.Settlement.m61_is_prime
+
+/-- info: 'Hfhss.DarkPouw.Settlement.lucas_prime' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.Settlement.lucas_prime
+
+/-- info: 'Hfhss.DarkPouw.Settlement.leg_count_mul_le' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.Settlement.leg_count_mul_le
+
+/-- info: 'Hfhss.DarkPouw.Settlement.settle_integer_gemm_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.Settlement.settle_integer_gemm_sound
+
+/-- info: 'Hfhss.DarkPouw.Settlement.settle_integer_gemm_error_lt_2pow_neg182' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.Settlement.settle_integer_gemm_error_lt_2pow_neg182
+
+/-- info: 'Hfhss.DarkPouw.Settlement.tooth_one_prime_leg_accepts_every_probe' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.Settlement.tooth_one_prime_leg_accepts_every_probe
+
+/-- info: 'Hfhss.DarkPouw.Settlement.tooth_range_check_needed' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.Settlement.tooth_range_check_needed
