@@ -71,6 +71,20 @@ theorem mem_elems (a : GF2) : a ∈ elems := by
 
 theorem length_elems : elems.length = 2 ^ 1 := rfl
 
+/-- A bit as an element of `GF2`. -/
+def ofBool (b : Bool) : GF2 := b
+
+/-- An element of `GF2` as a bit. -/
+def toBool (a : GF2) : Bool := a
+
+theorem ofBool_toBool (a : GF2) : ofBool (toBool a) = a := rfl
+theorem ofBool_inj {a b : Bool} : ofBool a = ofBool b ↔ a = b := Iff.rfl
+theorem add_ofBool (a b : Bool) : add (ofBool a) (ofBool b) = ofBool (a ^^ b) := rfl
+theorem mul_ofBool (a b : Bool) : mul (ofBool a) (ofBool b) = ofBool (a && b) := rfl
+theorem neg_ofBool (a : Bool) : neg (ofBool a) = ofBool a := rfl
+theorem zero_eq : (zero : GF2) = ofBool false := rfl
+theorem one_eq : (one : GF2) = ofBool true := rfl
+
 theorem add_def (a b : GF2) : add a b = Bool.xor a b := rfl
 theorem mul_def (a b : GF2) : mul a b = Bool.and a b := rfl
 theorem neg_def (a : GF2) : neg a = a := rfl
