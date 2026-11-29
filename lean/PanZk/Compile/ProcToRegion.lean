@@ -1549,13 +1549,12 @@ def forgetBreak : PureStmt (nPorts breakToothLayout + (4 + breakLoop.bodyK)) :=
     bodyStmt breakToothLayout breakLoop =
       breakLoopWith (copyEnd breakToothLayout (4 + breakLoop.bodyK)
         (.seq (.assign 0 (.op .Add (.var 0) (.const 1))) .brk) 0) ∧
+    encodeP breakToothLayout
+        (exec breakToothLayout breakLoop true ⟨⟨[0], [], 10, true⟩, false, 0, false, false⟩)
+        ⟨0, by decide⟩ = 1 ∧
     (wrapP breakToothLayout breakLoop.bodyK (lowerPanToRegion (breakLoopWith forgetBreak))).eval
-        (encodeP breakToothLayout ⟨⟨[0], [], 10, true⟩, false, 0, false, false⟩) ≠
-      encodeP breakToothLayout
-        (exec breakToothLayout breakLoop true ⟨⟨[0], [], 10, true⟩, false, 0, false, false⟩) :=
-  ⟨rfl, fun h => by
-    have := congrFun h ⟨0, by decide⟩
-    revert this
-    decide +kernel⟩
+        (encodeP breakToothLayout ⟨⟨[0], [], 10, true⟩, false, 0, false, false⟩)
+        ⟨0, by decide⟩ = 3 :=
+  ⟨rfl, by decide +kernel, by decide +kernel⟩
 
 end PanZk.Compile.Proc
