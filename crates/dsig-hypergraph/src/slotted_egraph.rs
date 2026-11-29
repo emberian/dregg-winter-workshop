@@ -1090,24 +1090,6 @@ impl SlottedEGraph {
         }
         b.finish().prune().expect("extracted hypergraph is functional")
     }
-
-    /// Export the saturated extraction from `src_hg` to the minimal-cost extracted hypergraph as a
-    /// closed `Proofcell` 2-cell string-diagram certificate (`Proof<Sort, OpWithPayload>`).
-    pub fn export_proofcell_certificate(
-        &self,
-        src_hg: &OpenHypergraph,
-        num_inputs: u32,
-        outputs: &[AppliedId],
-        model: &CostModel,
-        num_queries: u32,
-    ) -> Result<crate::proofcell_catena::Proof<Sort, crate::cospan_hexpr::OpWithPayload>, &'static str> {
-        let dst_hg = self.extract_hypergraph(num_inputs, outputs, model, num_queries);
-        let src_strict = src_hg.to_strict_cospan().map_err(|_| "invalid source hypergraph")?;
-        let dst_strict = dst_hg.to_strict_cospan().map_err(|_| "invalid extracted hypergraph")?;
-        let rw = crate::proofcell_catena::Rewrite::new(src_strict.clone(), dst_strict)
-            .ok_or("source and extracted hypergraph boundary sorts disagree")?;
-        Ok(crate::proofcell_catena::emit_proofcell_from_rewrites(vec![(rw, None)], src_strict))
-    }
 }
 
 // ============================================================================
@@ -1622,19 +1604,16 @@ mod tests {
         let dyn_root = eg.find(&dyn_mux_lut);
         assert_eq!(eg.classes[dyn_root.class as usize].nodes.len(), 1);
 
-        // Verify `Proofcell` 2-cell export + `eval_proofcell` + `HExpr` roundtrip on a pure rewrite:
+        // Saturation rewrites `a + 0` to the bare input: the extraction has no hyperedges.
         let mut eg2 = SlottedEGraph::new();
         let a = eg2.add_slot(0);
         let z = eg2.add_enode(SlottedEnode::Const(0));
         let expr = eg2.add_enode(SlottedEnode::Add(a, z));
         let model = CostModel::default();
         let src_hg = eg2.extract_hypergraph(1, std::slice::from_ref(&expr), &model, 16);
+        assert!(src_hg.num_edges() > 0);
         eg2.saturate(4);
-        let proof = eg2.export_proofcell_certificate(&src_hg, 1, &[expr], &model, 16).unwrap();
-        let derived = crate::proofcell_catena::eval_proofcell(&proof).unwrap();
-        assert_eq!(derived.len(), 1);
-        let dst_hg = OpenHypergraph::from_strict_cospan(&derived[0].target).unwrap();
+        let dst_hg = eg2.extract_hypergraph(1, std::slice::from_ref(&expr), &model, 16);
         assert_eq!(dst_hg.num_edges(), 0);
-        assert!(dst_hg.to_hexpr_string().is_ok());
     }
 }

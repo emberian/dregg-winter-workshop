@@ -1,13 +1,17 @@
 //! End-to-end agentic step through the Pancake <-> Catena weld.
 //!
-//! Pancake packet parser -> Catena `qwen35.quantized.group-project-delta` + LoRA forward with a
-//! `to_optic` reverse-AD SGD step -> Pancake spend guardrail, as ONE region:
+//! Pancake packet parser -> Catena `stdlib.qwen35.quantized.group-project-delta` (compiled by the
+//! upstream catena-lang compiler, lowered by this crate) + LoRA forward with a `to_optic`
+//! reverse-AD SGD step -> Pancake spend guardrail, as ONE region:
 //! * Arrow 1: one `Optic + Shout` (WHIR-committed) proof of the whole region, verified;
 //! * Arrow 2: the same region emitted as `panLang` source, re-parsed, run, compared bit for bit.
 //!
-//! `cargo run --release -p dsig-hypergraph --example pancake_catena_pipeline [-- out.pnk]`
+//! `cargo run --release -p dsig-catena --example pancake_catena_pipeline [-- out.pnk]`
 
 use std::time::Instant;
+
+use catena_lang::codegen::GpuDialect;
+use dsig_catena::{CatenaProgram, catena_to_region, sources};
 
 use dsig_field::rng::{SplitMix64, XofRng};
 use dsig_field::{Fp, Transcript};
@@ -23,7 +27,21 @@ fn main() {
         .map(|x| Fp::new(*x))
         .collect();
     let t0 = Instant::now();
-    let p = agentic_pipeline(&w0, Fp::new(1024).inverse()).expect("pipeline");
+    let def = "stdlib.qwen35.quantized.group-project-delta";
+    let prog = CatenaProgram::compile(
+        sources::with_core_stdlib(&[
+            sources::MEMORY_HEX,
+            sources::NUMERIC_HEX,
+            sources::QWEN35_QUANTIZED_GROUP_DELTA_HEX,
+        ]),
+        &[def],
+        GpuDialect::Hip,
+    )
+    .expect("catena-lang compiles the kernel");
+    let catena = catena_to_region(&prog, def).expect("lowering");
+    println!("catena-lang compile + lowering: {:?}", t0.elapsed());
+    let t0 = Instant::now();
+    let p = agentic_pipeline(&w0, Fp::new(1024).inverse(), &catena).expect("pipeline");
     println!(
         "region: {} nodes (deep), {} inputs, {} outputs  [{:?}]",
         p.region.deep_node_count(),

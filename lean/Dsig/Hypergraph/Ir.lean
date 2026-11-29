@@ -17,7 +17,7 @@ The relation the hypergraph provers of `crates/dsig-hypergraph` check, as data:
   by layer; a `Lookup` edge reads its public table at an in-range index. The adjoint prover
   checks only the polynomial edges and refuses a graph with a `Lookup`
   (`HgError::Unsupported`); lookups are proved by the Shout argument of
-  `catena_lowering::prove_optic_with_shout`, which cuts them out of the polynomial part.
+  `optic_shout::prove_optic_with_shout`, which cuts them out of the polynomial part.
 * `Hg.evalWires` is the reference evaluator, edge by edge in list order. For an `ordered` graph
   (inputs distinct, every source defined before its edge, every target driven once) it is sound
   (`evalWires_holds`), the only satisfying assignment on the driven wires (`evalWires_unique`),

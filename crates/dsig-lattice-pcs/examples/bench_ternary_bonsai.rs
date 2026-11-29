@@ -1,5 +1,4 @@
-//! Comprehensive Benchmark & Verifier for `Ternary Bonsai 2.5 27B` (`prism_hadamard_qwen35`)
-//! & Real `Catena` `.hex` Lowering:
+//! Comprehensive Benchmark & Verifier for `Ternary Bonsai 2.5 27B` (`prism_hadamard_qwen35`):
 //!
 //! 1. **Norm-1 `Akita` Ring-SIS Ternary Weight Commitments vs Dense `Fp61` `WHIR` & 4-Limb `Akita`**:
 //!    - Real Bonsai weight tile `5120 x 4096` (`20,971,520` trits in `N = 2^25`),
@@ -14,11 +13,9 @@
 //! 3. **Exact `C_{127}^{(7)}` `TM-HSS` & `Dark-PoUW` Tier-1 Prime-Plane & `L2` Noise Table**:
 //!    - Prints and live-CRT-verifies `4`-plane (`g128`) and `5`-plane (`K = 17408`) Bonsai ternary
 //!      encrypted GEMMs vs `7`-plane `INT8`.
-//! 4. **Optional CLI `.hex` Loader (`--hex <path> <def_name> [u64_args...]`)**:
-//!    - Parses any `.hex` file from disk, cross-checks against `eval_catena_u64`, and proves/verifies
-//!      via `Optic + Shout`.
+//!
+//! Catena kernels are proved by the `dsig-catena` crate (`--example prove_hex`).
 
-use std::env;
 use std::time::Instant;
 
 use dsig_field::ext5::Ext5;
@@ -26,9 +23,8 @@ use dsig_field::fp::Fp;
 use dsig_field::rng::{SplitMix64, XofRng};
 use dsig_field::transcript::Transcript;
 use dsig_hypergraph::{
-    BONSAI_HADAMARD_BLOCK, BONSAI_HIDDEN_SIZE, BONSAI_INTERMEDIATE_SIZE, CatenaModule,
-    QWEN35_QUANTIZED_GROUP_DELTA_HEX, QWEN35_TILE_HIP_HEX, TernaryGroupMatrix, eval_catena_u64,
-    lower_catena_def, prove_bonsai_public_optic, verify_bonsai_public_optic,
+    BONSAI_HADAMARD_BLOCK, BONSAI_HIDDEN_SIZE, BONSAI_INTERMEDIATE_SIZE, TernaryGroupMatrix,
+    prove_bonsai_public_optic, verify_bonsai_public_optic,
 };
 use dsig_lattice_pcs::commit::commit_fp;
 use dsig_lattice_pcs::params::{AkitaParams, COMMIT_WIRE_BYTES, ColumnKind};
@@ -41,91 +37,7 @@ use dsig_lattice_pcs::ternary_bonsai::{
 use dsig_lattice_pcs::verifier::verify_open;
 use dsig_whir::{WhirParams, commit as whir_commit, open as whir_open, verify as whir_verify};
 
-fn run_cli_hex_mode(args: &[String]) {
-    let path = &args[2];
-    let def_name = &args[3];
-    let u64_args: Vec<u64> = args[4..].iter().map(|s| s.parse().expect("u64 arg")).collect();
-    let module = CatenaModule::from_file(path).expect("failed to parse .hex file");
-    let ref_out = eval_catena_u64(&module, def_name, &u64_args).expect("u64 eval failed");
-    let kern = lower_catena_def(&module, def_name).expect("lowering failed");
-    let t0 = Instant::now();
-    let (k_out, _, proof) = kern
-        .prove(&u64_args, &mut Transcript::new(b"cli-hex"), &mut XofRng::from_seed([0x21; 32]))
-        .expect("prove failed");
-    let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let t1 = Instant::now();
-    kern.verify(&u64_args, &k_out, &proof, &mut Transcript::new(b"cli-hex"))
-        .expect("verify failed");
-    let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    println!(
-        "[Catena .hex OK] file={path} def={def_name} args={u64_args:?} -> out={ref_out:?} | proof={:.2} KiB | prove={prove_ms:.2} ms | verify={verify_ms:.2} ms",
-        proof.size_bytes() as f64 / 1024.0
-    );
-}
-
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--parse-only") {
-        for p in &args[2..] {
-            let m = CatenaModule::from_file(p).unwrap_or_else(|e| panic!("failed to parse {p}: {e:?}"));
-            println!(
-                "[Parse OK] {p} -> forms={} theories={} defs={} standalone_arrows={}",
-                m.raw_forms.len(),
-                m.theories.len(),
-                m.defs.len(),
-                m.standalone_arrows.len()
-            );
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("--hex") {
-        assert!(args.len() >= 4, "usage: bench_ternary_bonsai --hex <file.hex> <def_name> [u64_args...]");
-        run_cli_hex_mode(&args);
-        return;
-    }
-
-    println!("====================================================================================================");
-    println!("  1. Catena .hex Lowering & Composed Optic + Shout Verification (Apache-2.0 catena-models)");
-    println!("====================================================================================================");
-    let tile_mod = CatenaModule::parse(QWEN35_TILE_HIP_HEX).unwrap();
-    let row_kern = lower_catena_def(&tile_mod, "stdlib.qwen35.tile.row").unwrap();
-    let t_row = Instant::now();
-    let (row_out, _, row_pf) = row_kern
-        .prove(&[29, 5], &mut Transcript::new(b"bench-row"), &mut XofRng::from_seed([1; 32]))
-        .unwrap();
-    let row_prv_ms = t_row.elapsed().as_secs_f64() * 1000.0;
-    let t_row_v = Instant::now();
-    row_kern
-        .verify(&[29, 5], &row_out, &row_pf, &mut Transcript::new(b"bench-row"))
-        .unwrap();
-    let row_vfy_ms = t_row_v.elapsed().as_secs_f64() * 1000.0;
-    println!(
-        "  stdlib.qwen35.tile.row(29, 5) -> {} | edges={} | proof={:.2} KiB | prove={row_prv_ms:.2} ms | verify={row_vfy_ms:.2} ms",
-        row_out[0].value(),
-        row_kern.hg.num_edges(),
-        row_pf.size_bytes() as f64 / 1024.0
-    );
-
-    let gdn_mod = CatenaModule::parse(QWEN35_QUANTIZED_GROUP_DELTA_HEX).unwrap();
-    let gdn_kern = lower_catena_def(&gdn_mod, "stdlib.qwen35.quantized.group-project-delta").unwrap();
-    let gdn_in = [1u64, 2, 2, 69, 300, 200, 128, 192, 64, 64, 40, 50, 3, 2, 180, 140, 200, 160];
-    let t_gdn = Instant::now();
-    let (gdn_out, _, gdn_pf) = gdn_kern
-        .prove(&gdn_in, &mut Transcript::new(b"bench-gdn"), &mut XofRng::from_seed([2; 32]))
-        .unwrap();
-    let gdn_prv_ms = t_gdn.elapsed().as_secs_f64() * 1000.0;
-    let t_gdn_v = Instant::now();
-    gdn_kern
-        .verify(&gdn_in, &gdn_out, &gdn_pf, &mut Transcript::new(b"bench-gdn"))
-        .unwrap();
-    let gdn_vfy_ms = t_gdn_v.elapsed().as_secs_f64() * 1000.0;
-    println!(
-        "  qwen35.quantized.group-project-delta -> {:?} | edges={} | proof={:.2} KiB | prove={gdn_prv_ms:.2} ms | verify={gdn_vfy_ms:.2} ms\n",
-        gdn_out.iter().map(|x| x.value()).collect::<Vec<_>>(),
-        gdn_kern.hg.num_edges(),
-        gdn_pf.size_bytes() as f64 / 1024.0
-    );
-
     println!("====================================================================================================");
     println!("  2. Self-Adjoint Hadamard-1024 + Ternary g128 Optic Prover (Bonsai 2.5 27B: K=5120, N=17408)");
     println!("====================================================================================================");
