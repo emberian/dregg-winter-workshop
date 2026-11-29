@@ -77,6 +77,11 @@ Verifier stages at 2^8 permutations, 8 threads: GKR 3.3, batch < 0.1, bridge par
 weight 3.4, lattice opening 13.6. Parameter setup (expanding the public matrices from the seed)
 is 66 to 120 ms and is not in the verify column; a verifier must have it cached.
 
+Not sending the folded tier commitments has a price in the argument: they used to be absorbed
+before the next challenge, which fixed the folded vectors unconditionally; now the folded vectors
+are fixed only as short preimages under `A1` and `A2`, that is, under Module-SIS at the norms of
+finding 2 below. The fold extraction already needed that assumption, but it now carries more.
+
 What changed the numbers during this work: not shipping the six folded tier commitments
 (-34.3 KiB, 165 -> 93 batched ring equations), and building the verifier's three lanes in
 parallel (lattice opening 28.7 -> 18.7 ms at 2 threads).

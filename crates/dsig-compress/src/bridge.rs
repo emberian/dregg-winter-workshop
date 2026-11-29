@@ -24,8 +24,10 @@
 //! a difference that is nonzero over the integers is nonzero in `Fp61`), has degree below
 //! `320 * 2^l2`, and vanishes at the drawn `eta` with probability below `320 * 2^l2 / |Ext5|`. If
 //! every equation holds, the parities are the bits of `S_v` and check 1 is the claim
-//! `b~(r) = value` itself. `Dsig.Crypto.OuterWrap` (Lean) proves both halves. The counts are sent
-//! in the clear: this bridge hides nothing.
+//! `b~(r) = value` itself. `Dsig.Crypto.OuterWrap` (Lean) proves the second half, and the first
+//! as a root bound over any integral domain into which the counts embed injectively, instantiated
+//! for `Fp61`; the `Ext5` instance this crate draws `eta` from is not constructed there. The counts
+//! are sent in the clear: this bridge hides nothing.
 
 use dsig_binfield::poly::eq_table as bin_eq_table;
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};
@@ -373,9 +375,10 @@ mod tests {
         assert!(BridgeProof::from_bytes(6, MAX_BRIDGE_L2 + 1, &[]).is_none());
     }
 
-    /// Counts with the right parities and the wrong magnitudes pass the `GF(2^320)` check: only
-    /// the linear form over `Fp61` separates them from the honest ones. A verifier that stopped
-    /// after the parity check would accept a false claim built this way.
+    /// Counts with the right parities and the wrong magnitudes pass the `GF(2^320)` check, and
+    /// the linear form they define is false on the table. This test establishes that fact about
+    /// the form; that the opening then rejects it is `tooth_tampered_outer_witness_is_rejected`
+    /// in `tests/wrap.rs`, and the parity check itself is pinned by the test above.
     #[test]
     fn tooth_counts_with_honest_parities_but_wrong_values_break_the_linear_form() {
         let (n, l1) = (12, 8);

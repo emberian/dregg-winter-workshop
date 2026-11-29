@@ -581,9 +581,9 @@ a table of three ones has count `3 ≡ 0`, and the claimed count `0` has the wro
       gf2BitDot [true, true, true] [true, true, true] ≠ decide (0 % 2 = 1) := by decide
 
 /-- The linear form alone does not make the column a bit vector: over `Int`, the column `[2]`
-against the row `[1]` satisfies the form for the count `2`, whose parity `0` is not the parity
-of any bit the column could stand for with value `1`. The opening's boolean zerocheck is what
-excludes it; the theorems above take `bs : List Bool`. -/
+against the row `[1]` satisfies the form for the count `2`, which the bit column `[1]` does not,
+and which no bit column of length one can (its count is at most `1`). The opening's boolean
+zerocheck is what excludes such a column; the theorems above take `bs : List Bool`. -/
 #tooth tooth_non_boolean_column_breaks_the_count :
     rdot (wvec (5 : Int) [[1]]) [2] = rlc (5 : Int) [castNat 2] ∧
       rdot (wvec (5 : Int) [[1]]) [1] ≠ rlc (5 : Int) [castNat 2] := by decide

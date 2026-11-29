@@ -97,7 +97,8 @@ impl AkitaProof {
 
     /// Decode a proof for a column of `kind` under `params`. `None` unless `bytes` is exactly one
     /// well-formed encoding: canonical field elements, and the length the shape implies. The
-    /// final witness is kept as bytes; its width and norm are checked by the verifier.
+    /// final witness is kept as bytes: its width must be one the verifier can accept, and its
+    /// norm and the minimality of the width are checked by the verifier.
     pub fn from_bytes(params: &AkitaParams, kind: ColumnKind, bytes: &[u8]) -> Option<Self> {
         let shape = params.shape;
         if !shape.supports(kind) {
@@ -148,6 +149,9 @@ impl AkitaProof {
         // Width byte, then `bw` rings of `64 * width` bits each.
         let bw = *schedule.last()?;
         let width = *r.0.first()? as usize;
+        if !(2..=crate::labrador::FINAL_SIGNED_BITS as usize).contains(&width) {
+            return None;
+        }
         let final_witness = r.take(1 + bw * RING_DIM * width / 8)?.to_vec();
         if !r.0.is_empty() {
             return None;
