@@ -259,6 +259,9 @@ impl Relation {
         let mut committed: [Vec<usize>; 2] = Default::default();
         for side in [IN, OUT] {
             let t = &d.tables()[sides[side].0];
+            // `log_rows` sizes the pinned tables only: the gates and buses are row-uniform and do
+            // not depend on it (`compileWotsMerkleWiringDescriptor_eq_resize`), so the statement's
+            // instance count sizes the boundary table.
             if t.name() != names[side] || t.log_rows() < ROW_VARS {
                 return refuse(format!("Keccak side {side} must be table {} with log_rows >= {ROW_VARS}", names[side]));
             }
@@ -289,7 +292,7 @@ impl Relation {
             }
         }
         for g in d.poly_gates() {
-            let side = table_side(g.table()).expect("two tables");
+            let Some(side) = table_side(g.table()) else { return refuse(format!("gate {} is on no Keccak side", g.name())) };
             for c in g.expr().columns() {
                 if fills[side][c].is_some_and(Fill::is_key) {
                     return refuse(format!("gate {} reads a key column", g.name()));
@@ -315,7 +318,9 @@ impl Relation {
                 let at = |flags: usize| term.numerator().eval(|k| if k == *c { Fp::new(((flags >> f) & 1) as u64) } else { Fp::ZERO });
                 Ok(core::array::from_fn(at))
             };
-            let (s0, s1) = (table_side(t0.table()).expect("two tables"), table_side(t1.table()).expect("two tables"));
+            let (Some(s0), Some(s1)) = (table_side(t0.table()), table_side(t1.table())) else {
+                return refuse(format!("bus {}: a term on no Keccak side", b.name()));
+            };
             let v0 = flag_of(t0, s0)?;
             let v1 = flag_of(t1, s1)?;
             let activity = |v: &[Fp; 1 << FLAGS], sign: Fp| -> Option<[bool; 1 << FLAGS]> {
@@ -460,6 +465,9 @@ impl Relation {
     /// The equations of `pub_` (permutations in order), each handed to `f`.
     pub fn for_each_perm(&self, pub_: &WiringPub, mut f: impl FnMut(&PermInfo)) -> Result<usize, WiringError> {
         let perms = pub_.kin.len();
+        if pub_.kout.len() != perms {
+            return Err(WiringError::TableShape);
+        }
         let side_bytes = |side: usize| if side == IN { &pub_.kin } else { &pub_.kout };
         // Buses pushing / popping on each side, by flags.
         let mask = |push: bool, side: usize, flags: usize| -> u8 {
