@@ -11,6 +11,7 @@ import Hfhss.ActiveFhe
 import Hfhss.ValidationLiftAndRounding
 import Hfhss.SettlementSoundness
 import Hfhss.ScalarOneHot
+import Hfhss.CompactMlweDistributions
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -690,3 +691,33 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.VectorSpline.tooth_scalar_residual_blend' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.VectorSpline.tooth_scalar_residual_blend
+
+-- CompactMlweDistributions: the sampled key and noise variances the lattice estimator is fed
+
+/-- info: 'Hfhss.CompactMlweDistributions.noise_pmf' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.CompactMlweDistributions.noise_pmf
+
+/-- info: 'Hfhss.CompactMlweDistributions.secret_pmf' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.CompactMlweDistributions.secret_pmf
+
+/-- info: 'Hfhss.CompactMlweDistributions.joint_noise_variance' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.CompactMlweDistributions.joint_noise_variance
+
+/-- info: 'Hfhss.CompactMlweDistributions.joint_secret_variance' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.CompactMlweDistributions.joint_secret_variance
+
+/-- info: 'Hfhss.CompactMlweDistributions.one_corrupt_noise_variance' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.CompactMlweDistributions.one_corrupt_noise_variance
+
+/-- info: 'Hfhss.CompactMlweDistributions.one_corrupt_secret_variance' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.CompactMlweDistributions.one_corrupt_secret_variance
+
+/-- info: 'Hfhss.CompactMlweDistributions.tooth_next_mod2_noise_variance' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.CompactMlweDistributions.tooth_next_mod2_noise_variance
