@@ -1,9 +1,9 @@
 # Post-quantum signature aggregation for Ethereum: dsig-v2 against leanVM
 
 Status: 2026-11-29. Short version: on the statement Ethereum's own stack aggregates, dsig-v2
-loses to leanVM on every axis measured here — proving time, proof size, verifier time, and cost
-on chain — by factors of about 22, 5.6 to 7, 23 and 220. What it has in exchange is a stronger
-soundness target that this statement cannot use. The rest of this note is the evidence, what
+loses to leanVM on every performance axis measured here: proving time by about 35 to 38 times,
+proof size by 5.6 to 7.1, verification time by about 20 to 36, and cost on chain by about 220.
+What it has in exchange is a stronger soundness target that this statement cannot use. The rest of this note is the evidence, what
 is measured and what is modelled, two things that were fixed along the way, and what would have
 to change.
 
@@ -66,46 +66,59 @@ round, and its QROM target for 264. So dsig spends 284 or 390 commitment queries
 
 All of this is one machine per row group, both systems run back to back on the same signer file.
 
-### 32-core build box
+### 32-vCPU build box (AMD EPYC-Milan, 16 cores / 32 threads, 122 GB, Linux, rustc 1.99.1)
 
-**Not yet run.** `bench/run-eth-h2h.sh` builds both sides with `-C target-cpu=native`, signs
-once, and runs both at 32 and 8 threads, each verifier as its own process, then leanVM's own
-`leanvm-bench`. The run was requested from the shared build queue and had not come back when
-this note was written; the numbers below are from a laptop that was busy with other work.
-Treat the laptop's absolute times as loose and its ratios as indicative. Proof sizes and
-operation counts do not depend on the machine.
+`bench/run-eth-h2h.sh WORKDIR 1400 "32 8" 3`: both sides built with `-C target-cpu=native`, one
+signer file, 1400 leanXMSS signatures, median of three proving runs, each verifier its own
+process. dsig-v2 at `6e8d3fa` (before the verifier fix below), leanVM at `17cb5cc6`. The run's
+output is in `notes/data/eth-h2h-1400-build-box.txt`.
 
-### 12-core Apple-silicon laptop, 3 threads, under other load — indicative
+| | dsig-agg, QROM-128 | dsig-agg, classical-128 | leanVM, rate 1/4 |
+| --- | --- | --- | --- |
+| proving time, 32 threads | **43.5 s** | 44.8 s | **1.16 s** (1.20 s in its own `leanvm-bench`) |
+| proving time, 8 threads | 70.8 s | 70.5 s | 2.03 s (2.08 s) |
+| signatures / s, 32 threads | 32 | 31 | 1,211 |
+| prover peak memory | 7.5 GiB | 7.5 GiB | 3.4 GiB (3.3 GiB) |
+| proof size | **1438.0 KiB** | **1131.8 KiB** | **203.6 KiB** |
+| of which opening / GKR / hints / wiring | 1306.8 / 78.8 / 49.2 / 3.2 | 1000.6 / 78.8 / 49.2 / 3.2 | — |
+| statement (claim list) | 87.5 KiB | 87.5 KiB | 87.5 KiB |
+| verification time | 491 to 513 ms, the same on 1, 8 or 32 threads | 497 to 512 ms | 12.5 to 14.0 ms (11.5 ms in `leanvm-bench`) |
+| verifier process peak memory | 174 MiB | 174 MiB | 244 MiB, including compiling the guest (0.86 s, once per process) |
 
-1400 leanXMSS signatures, one run each (the laptop was too busy for repeats to mean much):
+Two caveats on this run. The box is shared and its build wrapper may restrict a job to 16 of the
+32 hardware threads; the log does not record the affinity, so "32 threads" is the thread count
+asked for, the same for both sides. And it ran the commit before the verifier fix: dsig's
+verification time on this box with the fix has not been measured (on the laptop below the fix
+takes it from 390 to 213 ms). leanVM's README reports 0.70 s, 203.6 KiB and 5.4 ms for the same
+workload on an idle 16-core M4 Max; the proof size here matches it exactly.
+
+### 12-core Apple-silicon laptop, 3 threads, under other load — indicative only
+
+Used for the before-and-after of the fixes and for the operation counts, which do not depend on
+the machine. One run each:
 
 | | dsig-agg, QROM-128 | dsig-agg, classical-128 | leanVM, rate 1/4 |
 | --- | --- | --- | --- |
 | proving time | 103.4 s | 109.7 s | 4.67 s |
-| signatures / s | 13.5 | 12.8 | 300 |
-| proof size | **1438.0 KiB** | **1131.8 KiB** | **203.6 KiB** |
-| of which opening / GKR / hints / wiring | 1306.8 / 78.8 / 49.2 / 3.2 | 1000.6 / 78.8 / 49.2 / 3.2 | — |
-| statement (claim list) | 87.5 KiB | 87.5 KiB | 87.5 KiB |
-| verification, one thread | 213 ms (390 ms before the fix below) | 216 ms | 9.1 ms |
-| verifier process peak memory | 202 MiB (283 before) | — | 235 MiB, including compiling the guest (0.8 s, once per process) |
-
-For scale, leanVM's README reports 0.70 s, 203.6 KiB and 5.4 ms for the same 1400 signatures
-on an idle 16-core M4 Max. Our 203.6 KiB matches it exactly; the times here are slower because
-of the thread count and the load.
+| verification, one thread | 390 ms before the fix, 213 ms after | 216 ms after | 9.1 ms |
+| verifier process peak memory | 283 MiB before, 202 MiB after | — | 235 MiB |
 
 Reading the table:
 
-- **Prover: dsig is about 22 times slower.** The GKR's sumchecks run in GF(2^320), where a
-  multiplication is fifteen carryless products against three in GF(2^128), and dsig proves all
-  24 rounds of every permutation directly. leanVM's Keccak prover commits a state every 12
-  rounds and packs with RMFE (it reports 869 K permutations a second on 16 cores; dsig manages
-  about 2.5 K a second on 3 busy threads).
+- **Prover: dsig is 38 times slower at 32 threads and 35 times at 8**, and uses 2.2 times the
+  memory. It also scales worse: four times the threads buy 1.6 times the speed. The GKR's
+  sumchecks run in GF(2^320), where a multiplication is fifteen carryless products against
+  three in GF(2^128), and dsig proves all 24 rounds of every permutation directly. leanVM's
+  Keccak prover commits a state every 12 rounds and packs with RMFE (its README reports 869 K
+  permutations a second on 16 cores; dsig does 6 K a second here).
 - **Proof: dsig is 7.1 times larger at its default target and 5.6 times at the classical one.**
   Nine tenths of it is the commitment opening: 390 (or 284) queries, each opening six Merkle
   trees with 50-byte digests, the later trees carrying 40-byte field elements.
-- **Verifier: dsig is about 23 times slower**, and its work grows with the number of signatures.
-- **Verifier memory is the one near-tie**, and it favours dsig only because leanVM's process
-  compiles its guest program first.
+- **Verifier: dsig is about 36 times slower on the build box before the fix** (43 times on the
+  laptop before it, 23 times after), it does not use more than one thread, and its work grows
+  with the number of signatures.
+- **Verifier memory is the one axis dsig leads**, 174 MiB against 244 MiB, and only because
+  leanVM's process compiles its guest program first.
 
 ## On chain
 
@@ -184,10 +197,10 @@ serves, and a verifier that is linear in the signatures.
 
 Loses, measured:
 
-- proving time, about 22 × (laptop; build-box run pending);
+- proving time, 35 to 38 ×, and prover memory, 2.2 ×;
 - proof size, 7.1 × at its default target, 5.6 × at the classical one;
-- verification time, about 23 × after the fix, and linear in the signature count where
-  leanVM's is not;
+- verification time, about 36 × as measured on the build box, about 23 × with the fix (laptop),
+  and linear in the signature count where leanVM's is not;
 - on-chain cost, about 220 × as specified, and unbounded against the route leanVM proposes;
 - recursion: leanVM aggregates aggregates, dsig-agg cannot, and Ethereum's design needs it
   (subnet aggregates folded per slot).
@@ -199,7 +212,7 @@ Wins, or does not lose:
   account. But the statement is "these leanXMSS signatures verify", and leanXMSS itself is 127
   bits classical and about 64 quantum by conjecture. The proof system's extra margin sits on top
   of a weaker signature, so for this statement it buys nothing end to end;
-- **verifier memory**: 202 MiB against 235 MiB, a tie in practice;
+- **verifier memory**: 174 MiB against 244 MiB;
 - **no VM**: no guest program, bytecode commitment or compiler in the trusted base. leanVM
   answers that with machine-checked proofs, which is the stronger position today.
 
@@ -220,7 +233,8 @@ There is no axis here on which dsig-agg is the better Ethereum aggregator.
    rate and folding arity it admits. At `2^22` bits the default (rate 1/4, arity 8) gives 417
    KiB at QROM-128; the best shape (rate 1/4, arity 64) gives 378 KiB, about 10 % less. That is
    too little to change the picture and the ranking moves with the table size, so the default
-   stays until the sweep is run at the real size (`2^30` bits; queued with the build-box run).
+   stays until the sweep is run at the real size (`2^30` bits; requested on the build box, not
+   yet back).
 
 ## What would change the picture
 
@@ -249,10 +263,9 @@ signature underneath does not have.
 
 ## Still open
 
-- The 32-core same-machine timing table (prover at 32 and 8 threads, verifier time and memory
-  for both, leanVM's own benchmark) is requested and not yet in. Until it is, the times above
-  are indicative.
-- The commitment-shape sweep at `2^30` bits, queued with it.
+- The build-box run predates the verifier fix, and its thread affinity is not recorded. A rerun
+  at the current commit, with the commitment-shape sweep at `2^30` bits, is requested and not
+  yet back.
 - leanVM's verification was costed as specified. No EVM verifier was built for either side; the
   on-chain numbers are measured unit costs times measured counts.
 - The leanPCS route (63,328 gas) is quoted from its draft, not reproduced.

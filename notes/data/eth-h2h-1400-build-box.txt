@@ -1,0 +1,58 @@
+== machine
+Linux 6.12.107+deb13-cloud-amd64 x86_64
+CPU(s):                                  32
+Model name:                              AMD EPYC-Milan Processor
+Thread(s) per core:                      2
+Core(s) per socket:                      16
+Socket(s):                               1
+Flags: (omitted; includes pclmulqdq, aes, avx2)
+Mem:             122          45          56          42          64          77
+dsig-v2 6e8d3fa2916744f13da470130ac81be0ccc2c614  leanVM 17cb5cc6bb9af2321cfff3a50ccbeaf612e0113b  rustc rustc 1.99.1 (58cf8f9c3 2026-10-13)
+== build
+    Finished `release` profile [optimized] target(s) in 6.44s
+    Finished `release` profile [optimized] target(s) in 0.05s
+== signers
+[differential] trials=4000 accepted=514 rejected=3486: reference and dsig verifiers agree
+== 1400 signatures, 32 threads
+[dsig prove] target=qrom128 threads=32 sigs=1400 perms=260400 padded=2^18 trace_ms=28.7 prove_ms=43507.3 total_ms=43536.0 sigs_per_s=32.2 proof_KiB=1438.0 (hints 49.2 gkr 78.8 pcs 1306.8 wiring 3.2) statement_KiB=87.5 peak_rss_MiB=7523
+[dsig verify] target=qrom128 threads=32 sigs=1400 verify_ms=491.00 (decode 0.13) proof_file_KiB=1438.0 peak_rss_MiB=173
+[dsig verify] target=qrom128 threads=1 sigs=1400 verify_ms=513.36 (decode 0.14) proof_file_KiB=1438.0 peak_rss_MiB=174
+[dsig prove] target=classical128 threads=32 sigs=1400 perms=260400 padded=2^18 trace_ms=32.2 prove_ms=44793.2 total_ms=44825.4 sigs_per_s=31.2 proof_KiB=1131.8 (hints 49.2 gkr 78.8 pcs 1000.6 wiring 3.2) statement_KiB=87.5 peak_rss_MiB=7521
+[dsig verify] target=classical128 threads=32 sigs=1400 verify_ms=510.79 (decode 0.11) proof_file_KiB=1131.8 peak_rss_MiB=175
+[dsig verify] target=classical128 threads=1 sigs=1400 verify_ms=503.84 (decode 0.11) proof_file_KiB=1131.8 peak_rss_MiB=174
+[leanVM prove] threads=32 sigs=1400 log_inv_rate=2 prove_ms=1155.8 sigs_per_s=1211.3 proof_KiB=203.6 statement_KiB=87.5 peak_rss_MiB=3361
+[leanVM verify] sigs=1400 first_verify_ms=862.35 (compiles the guest) verify_ms=14.03 proof_KiB=203.6 peak_rss_MiB=244
+== 1400 signatures, 8 threads
+[dsig prove] target=qrom128 threads=8 sigs=1400 perms=260400 padded=2^18 trace_ms=48.4 prove_ms=70706.9 total_ms=70755.2 sigs_per_s=19.8 proof_KiB=1438.0 (hints 49.2 gkr 78.8 pcs 1306.8 wiring 3.2) statement_KiB=87.5 peak_rss_MiB=7518
+[dsig verify] target=qrom128 threads=8 sigs=1400 verify_ms=494.11 (decode 0.12) proof_file_KiB=1438.0 peak_rss_MiB=175
+[dsig verify] target=qrom128 threads=1 sigs=1400 verify_ms=496.80 (decode 0.12) proof_file_KiB=1438.0 peak_rss_MiB=174
+[dsig prove] target=classical128 threads=8 sigs=1400 perms=260400 padded=2^18 trace_ms=47.0 prove_ms=70405.9 total_ms=70452.9 sigs_per_s=19.9 proof_KiB=1131.8 (hints 49.2 gkr 78.8 pcs 1000.6 wiring 3.2) statement_KiB=87.5 peak_rss_MiB=7513
+[dsig verify] target=classical128 threads=8 sigs=1400 verify_ms=512.09 (decode 0.12) proof_file_KiB=1131.8 peak_rss_MiB=174
+[dsig verify] target=classical128 threads=1 sigs=1400 verify_ms=497.09 (decode 0.10) proof_file_KiB=1131.8 peak_rss_MiB=174
+[leanVM prove] threads=8 sigs=1400 log_inv_rate=2 prove_ms=2030.0 sigs_per_s=689.7 proof_KiB=203.6 statement_KiB=87.5 peak_rss_MiB=3099
+[leanVM verify] sigs=1400 first_verify_ms=855.28 (compiles the guest) verify_ms=12.47 proof_KiB=203.6 peak_rss_MiB=244
+== operations of one dsig verification (the gas model's counts)
+    Finished `release` profile [optimized] target(s) in 6.88s
+[dsig verify ops] target=qrom128 sigs=1400 ExtMul=7176067 ExtScalarMul=1088 ExtSquare=24 BaseMul=2400 Clmul=107648965 Permutation12=181330 Permutation24=0 proof_bytes=1472516 (nonzero 1463420) hints=50400 gkr=80682 pcs=1338174 wiring=3240 statement_bytes=89600
+[dsig verify ops] target=classical128 sigs=1400 ExtMul=7172127 ExtScalarMul=1088 ExtSquare=24 BaseMul=2400 Clmul=107589865 Permutation12=176012 Permutation24=0 proof_bytes=1158952 (nonzero 1151049) hints=50400 gkr=80682 pcs=1024610 wiring=3240 statement_bytes=89600
+== leanVM's own benchmark
+experimental prover tier: base
+  passes                      : 1.225 s  1.193 s  1.194 s
+
+aggregation, 1,400 leanXMSS signatures
+  cycles (VM steps)           : 1,141,666 = 2^20.123
+    details                   : KECCAK 2^17.994 (22.9%)  XOR 2^17.981 (22.7%)  DEREF 2^17.88 (21.1%)  SET 2^17.366 (14.8%)  MUL 2^17.236 (13.5%)  JUMP 2^15.81 (5.0%)  MEMORY 2^20.845  BYTECODE 2^18.52  TOTAL_COMMITTED 2^25.397
+  proof size                  : 203.6 KiB
+  proving time                : 1.204 s ± 3.3%      peak memory 3.296 GiB
+  per signature               : 1,162.766 signatures/s
+  verifying                   : 11.509 ms
+experimental prover tier: base
+  passes                      : 2.087 s  2.081 s  2.084 s
+
+aggregation, 1,400 leanXMSS signatures
+  cycles (VM steps)           : 1,141,666 = 2^20.123
+    details                   : KECCAK 2^17.994 (22.9%)  XOR 2^17.981 (22.7%)  DEREF 2^17.88 (21.1%)  SET 2^17.366 (14.8%)  MUL 2^17.236 (13.5%)  JUMP 2^15.81 (5.0%)  MEMORY 2^20.845  BYTECODE 2^18.52  TOTAL_COMMITTED 2^25.397
+  proof size                  : 203.6 KiB
+  proving time                : 2.084 s ± 0.3%      peak memory 3.059 GiB
+  per signature               : 671.851 signatures/s
+  verifying                   : 11.521 ms
