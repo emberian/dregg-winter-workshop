@@ -71,14 +71,21 @@ def noExGate (L : Nat) (prog : Nat → MemRow) : CanonicalDescriptor :=
 #guard checkSatBool (memDescriptor 2 zProg) noPub zWit = false
 #guard checkSatBool (noExGate 2 zProg) noPub zWit = true
 
-/-- A butterfly `x + zeta(1) y` computed with `zeta(2)`. -/
+-- The production program's first-layer butterflies of operand `0` multiply by `zeta 1` (upper half)
+-- and `q - zeta 1` (lower half), and a last-layer pair by `zeta 128`, as Algorithm 41 says.
+#guard (mlProg (nttAddr 0 1 0)).zp == zeta 1 && (mlProg (nttAddr 0 1 128)).zp == q - zeta 1 &&
+  (mlProg (nttAddr 0 8 0)).zp == zeta 128 && (mlProg (nttAddr 0 8 1)).zp == q - zeta 128 &&
+  (mlProg (nttAddr 0 1 0)).ay == nttAddr 0 0 128
+
+/-- A butterfly `x + zeta(1) y` computed with `zeta(2)`; the honest multiplier is the production
+    program's, `(mlProg (nttAddr 0 1 0)).zp`. -/
 def bfProg (z : Nat) (a : Nat) : MemRow := if a = 2 then { op := 1, ax := 0, ay := 1, zp := z } else {}
 
 def bfWit : TableAssignment := mkWit (mCells [
   { v := 1, mx := 1 }, { v := 1, my := 1 }, { v := (1 + zeta 2) % q, x := 1, y := 1 }, {}])
 
 #guard zeta 1 != zeta 2
-#guard checkSatBool (memDescriptor 2 (bfProg (zeta 1))) noPub bfWit = false
+#guard checkSatBool (memDescriptor 2 (bfProg (mlProg (nttAddr 0 1 0)).zp)) noPub bfWit = false
 #guard checkSatBool (memDescriptor 2 (bfProg (zeta 2))) noPub bfWit = true
 
 /-! ## The hint weight -/
