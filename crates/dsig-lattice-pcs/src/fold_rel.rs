@@ -151,13 +151,24 @@ impl AkitaFoldPublic<'_> {
         };
 
         // root = A0 u2.
-        for r in 0..SIS_RANK {
+        let w_root: [Ring64Ntt; SIS_RANK] = core::array::from_fn(|r| {
             let w = next_w();
             rhs = rhs.add(&self.root.0[r].mul(&w));
-            for j in 0..len_u2 {
-                l_vec[j] = l_vec[j].add(&params.a0_ntt[r][j].mul(&w));
+            w
+        });
+        par::for_each_chunk_mut(&mut l_vec[..len_u2], 256, |off, part| {
+            for (q, slot) in part.iter_mut().enumerate() {
+                let mut acc = [0u128; RING_DIM];
+                for r in 0..SIS_RANK {
+                    let (a, w) = (&params.a0_ntt[r][off + q], &w_root[r]);
+                    for s in 0..RING_DIM {
+                        acc[s] += a.0[s].value() as u128 * w.0[s].value() as u128;
+                    }
+                }
+                // Twelve products below `p^2 < 2^122` fit `u128`.
+                *slot = Ring64Ntt(acc.map(Fp::from_u128));
             }
-        }
+        });
         for ln in 0..FOLD_LANES {
             let c0n = c_ntt(self.c0, ln);
             let c1n = c_ntt(self.c1, ln);

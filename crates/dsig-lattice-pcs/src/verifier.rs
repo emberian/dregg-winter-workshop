@@ -4,6 +4,7 @@
 
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
+use dsig_field::par;
 use dsig_field::poly::{eq_eval, eq_table};
 use dsig_field::transcript::Transcript;
 
@@ -221,10 +222,10 @@ fn verify_open_with(
     };
     absorb_labrador_commit(tr, fold_pub.witness_len(), &proof.labrador).map_err(AkitaVerifyError::Labrador)?;
     let alphas: [Ring64Ntt; LIN_LANES] = core::array::from_fn(|k| sample_uniform_ring(tr, &agg_label(k)));
+    // The three lanes are independent and each is linear in the witness length.
     let mut lanes = Vec::with_capacity(LIN_LANES);
     let mut rhs = [Ring64Ntt::ZERO; LIN_LANES];
-    for (k, alpha) in alphas.iter().enumerate() {
-        let (l, r) = fold_pub.aggregated_lane(alpha);
+    for (k, (l, r)) in par::map_range(LIN_LANES, 1, |k| fold_pub.aggregated_lane(&alphas[k])).into_iter().enumerate() {
         lanes.push(l);
         rhs[k] = r;
     }
