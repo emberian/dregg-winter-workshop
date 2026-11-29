@@ -5,7 +5,8 @@
 The Lean side is the source of truth: the numbers are read from the theorem statements in
 `lean/Hfhss/ConcreteSecurity/Shipped/*.lean` (which the Lean build checks), not from the certificate
 generator. For every row and cost model this recomputes the three attack costs with
-`spikes/compact_mlwe_lwe_estimate.py` and requires
+`spikes/compact_mlwe_lwe_estimate.py` (plain-LWE rows) or `validation/concrete_lattice_estimator.py`
+(ring rows: GSA primal, dual, ordered dual hybrid with the orbit credit) and requires
 
   * Lean <= Python (the Lean statement is a lower bound over every choice of the attack's free
     parameters; the estimator minimises over a grid of them), up to the estimator's float noise, and
@@ -29,12 +30,17 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "spikes"))
 import compact_mlwe_lwe_estimate as est  # noqa: E402
+sys.path.insert(0, HERE)
+import concrete_lattice_estimator as val  # noqa: E402
 
 LEAN_DIR = os.path.join(HERE, "..", "lean", "Hfhss", "ConcreteSecurity", "Shipped")
 SIEVE = {"spikeClassical": 0.292, "spikeQuantum": 0.265}
 # Largest accepted Python - Lean, in bits (primal: in block sizes).
 GAP = {"primal_beta": 2, "dual": 0.25, "hybrid_classical": 2.6, "hybrid_quantum": 5.4}
 SLACK = 0.06  # estimator float noise and its 0.1-bit reporting
+# Ring rows (`validation/concrete_lattice_estimator.py`, GSA primal; its m grid has nine points).
+RING_COEFF = {"validationClassical": val.CLASSICAL, "validationQuantum": val.QUANTUM}
+RING_GAP = {"primal_beta": 2, "dual": 0.4, "hybrid_classical": 5.2, "hybrid_quantum": 8.2}
 
 
 def lean_rows():
@@ -56,6 +62,39 @@ def lean_rows():
     return rows
 
 
+def lean_ring_rows():
+    params, weights, rows = {}, {}, []
+    for path in sorted(glob.glob(os.path.join(LEAN_DIR, "*.lean"))):
+        text = open(path).read()
+        for m in re.finditer(r"def (\w+)\.params : LweParams := ⟨(\d+), (\d+), (\d+), (\d+), (\d+), (\d+)⟩", text):
+            params[m.group(1)] = tuple(int(x) for x in m.groups()[1:])
+        for m in re.finditer(r"def (\w+)\.weights : List Nat := \[([0-9, ]+)\]", text):
+            weights[m.group(1)] = [int(x) for x in m.group(2).split(",")]
+        for m in re.finditer(r"theorem (\w+)\.(classical|quantum) :\s+RowBoundAut \1\.params (\w+) (\d+) \1\.weights "
+                             r"(\d+) \((\d+), (\d+)\) \((\d+), (\d+)\)", text):
+            row, tag, model, aut, x, dn, dd, hn, hd = m.groups()
+            rows.append(dict(row=row, tag=tag, model=model, aut=int(aut), primal_beta=int(x),
+                             dual=int(dn) / int(dd), hybrid=int(hn) / int(hd)))
+    for r in rows:
+        n, q, a, b, c, d = params[r["row"]]
+        r.update(n=n, q=q, var_s=a / b, var_e=c / d, weights=weights[r["row"]])
+    return rows
+
+
+def ring_oracle(r):
+    w = r["weights"]
+    c, tot = (len(w) - 1) // 2, sum(w)
+    sec = dict(pmf={i - c: x / tot for i, x in enumerate(w)}, var=r["var_s"])
+    logq, ss, se = math.log(r["q"]), math.sqrt(r["var_s"]), math.sqrt(r["var_e"])
+    coeff = RING_COEFF[r["model"]]
+    quantum = r["tag"] == "quantum"
+    return dict(
+        primal_beta=val.primal_usvp(r["n"], logq, ss, se, use_cn11=False)["beta_gsa"],
+        dual=val.dual_attack(r["n"], logq, ss, se, coeff)["bits"],
+        hybrid=val.ordered_dual_hybrid(r["n"], logq, sec, se, coeff, math.log2(r["aut"]), None,
+                                       quantum_search=quantum)["bits"])
+
+
 _ORACLE = {}
 
 
@@ -71,9 +110,6 @@ def main():
     ap.add_argument("--row", nargs="*", default=None)
     args = ap.parse_args()
     rows = [r for r in lean_rows() if args.row is None or r["row"] in args.row]
-    if not rows:
-        print("no Lean rows found", file=sys.stderr)
-        return 1
     bad, out = [], []
     print(f"{'row':20s} {'model':9s} | {'primal beta':>17s} | {'dual bits':>17s} | {'hybrid bits':>17s}")
     print(f"{'':20s} {'':9s} | {'Lean':>8s} {'Python':>8s} | {'Lean':>8s} {'Python':>8s} | {'Lean':>8s} {'Python':>8s}")
@@ -102,9 +138,29 @@ def main():
                         lean=dict(primal_beta=r["primal_beta"], dual_bits=r["dual"], hybrid_bits=r["hybrid"]),
                         python=dict(primal_beta=py_beta, dual_bits=py_dual, hybrid_bits=py_hyb),
                         stated_at_target_only=not tight))
+    for r in [r for r in lean_ring_rows() if args.row is None or r["row"] in args.row]:
+        o = ring_oracle(r)
+        gap_h = RING_GAP["hybrid_quantum" if r["tag"] == "quantum" else "hybrid_classical"]
+        checks = [
+            ("primal", r["primal_beta"] <= o["primal_beta"], o["primal_beta"] - r["primal_beta"] <= RING_GAP["primal_beta"]),
+            ("dual", r["dual"] <= o["dual"] + SLACK, o["dual"] - r["dual"] <= RING_GAP["dual"]),
+            ("hybrid", r["hybrid"] <= o["hybrid"] + SLACK, o["hybrid"] - r["hybrid"] <= gap_h),
+        ]
+        for name, le, gap in checks:
+            if not le:
+                bad.append(f"{r['row']}.{r['tag']}: Lean {name} bound exceeds the Python estimate")
+            if not gap:
+                bad.append(f"{r['row']}.{r['tag']}: {name} gap between Python and Lean is larger than recorded")
+        print(f"{r['row']:20s} {r['tag']:9s} | {r['primal_beta']:8d} {o['primal_beta']:8d} | {r['dual']:8.1f} {o['dual']:8.1f} | "
+              f"{r['hybrid']:8.1f} {o['hybrid']:8.1f}")
+        rows.append(r)
+        out.append(dict(row=r["row"], model=r["tag"], n=r["n"], log2_q=math.log2(r["q"]), aut=r["aut"],
+                        lean=dict(primal_beta=r["primal_beta"], dual_bits=r["dual"], hybrid_bits=r["hybrid"]),
+                        python=dict(primal_beta=o["primal_beta"], dual_bits=o["dual"], hybrid_bits=o["hybrid"]),
+                        estimator="validation/concrete_lattice_estimator.py (GSA primal)"))
     if args.row is None:
         with open(os.path.join(HERE, "results", "lean_concrete_security_diff.json"), "w") as fh:
-            json.dump(dict(gap_limits=GAP, rows=out, failures=bad), fh, indent=1)
+            json.dump(dict(gap_limits=GAP, ring_gap_limits=RING_GAP, rows=out, failures=bad), fh, indent=1)
             fh.write("\n")
     for b in bad:
         print("FAIL", b)
