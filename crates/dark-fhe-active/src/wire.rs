@@ -1,21 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Byte encodings of every message, so that proof and message sizes are measured on real bytes.
+//! Byte encodings of every message, so that message sizes are measured on real bytes.
 //! Residues modulo `Q5` take five bytes. Decoders reject trailing bytes, out-of-range residues and
 //! non-canonical field elements.
 
 use crate::coheld::{BatchCtx, BodyShare, DecCtx, PartialDec};
 use crate::decrypt::{Release, RhoComponent};
 use crate::party::ClientInput;
-use crate::wf::{BilinearProof, KeygenProof, PublishedKeyShare};
 use crate::zq::Q5;
 use dark_pouw::xof::Digest;
-use dsig_field::ext5::{Ext5, EXT_BYTES};
-use dsig_lattice_pcs::commit::AkitaCommitment;
-use dsig_lattice_pcs::labrador::{LabradorProof, LabradorRoundProof};
-use dsig_lattice_pcs::params::{ColumnKind, COMMIT_WIRE_BYTES};
-use dsig_lattice_pcs::prover::AkitaProof;
-use dsig_lattice_pcs::ring64::{Ring64Ntt, RING_WIRE_BYTES};
-use dsig_lattice_pcs::sumcheck::Deg3RoundMsg;
 
 #[derive(Default)]
 pub struct Enc(pub Vec<u8>);
@@ -68,40 +60,6 @@ impl Enc {
         self.u32(v.len());
         for &x in v {
             self.0.extend_from_slice(&x.to_le_bytes());
-        }
-        self
-    }
-
-    pub fn ext(&mut self, e: &Ext5) -> &mut Self {
-        self.0.extend_from_slice(&e.to_bytes());
-        self
-    }
-
-    pub fn exts(&mut self, v: &[Ext5]) -> &mut Self {
-        self.u32(v.len());
-        for e in v {
-            self.ext(e);
-        }
-        self
-    }
-
-    pub fn commit(&mut self, c: &AkitaCommitment) -> &mut Self {
-        self.0.extend_from_slice(&c.to_wire_bytes());
-        self
-    }
-
-    pub fn commits(&mut self, v: &[AkitaCommitment]) -> &mut Self {
-        self.u32(v.len());
-        for c in v {
-            self.commit(c);
-        }
-        self
-    }
-
-    pub fn rings(&mut self, v: &[Ring64Ntt]) -> &mut Self {
-        self.u32(v.len());
-        for r in v {
-            self.0.extend_from_slice(&r.to_wire_bytes());
         }
         self
     }
@@ -173,175 +131,6 @@ impl<'a> Dec<'a> {
         let n = self.u32()?;
         Some(self.take(n.checked_mul(4)?)?.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect())
     }
-
-    pub fn ext(&mut self) -> Option<Ext5> {
-        Ext5::from_bytes(self.take(EXT_BYTES)?.try_into().ok()?)
-    }
-
-    pub fn exts(&mut self) -> Option<Vec<Ext5>> {
-        let n = self.u32()?;
-        (0..n).map(|_| self.ext()).collect()
-    }
-
-    pub fn commit(&mut self) -> Option<AkitaCommitment> {
-        AkitaCommitment::from_wire_bytes(self.take(COMMIT_WIRE_BYTES)?.try_into().ok()?)
-    }
-
-    pub fn commits(&mut self) -> Option<Vec<AkitaCommitment>> {
-        let n = self.u32()?;
-        (0..n).map(|_| self.commit()).collect()
-    }
-
-    pub fn rings(&mut self) -> Option<Vec<Ring64Ntt>> {
-        let n = self.u32()?;
-        (0..n).map(|_| Ring64Ntt::from_wire_bytes(self.take(RING_WIRE_BYTES)?.try_into().ok()?)).collect()
-    }
-}
-
-fn enc_e4(e: &mut Enc, v: &[[Ext5; 4]]) {
-    e.u32(v.len());
-    for q in v {
-        for x in q {
-            e.ext(x);
-        }
-    }
-}
-
-fn dec_e4(d: &mut Dec) -> Option<Vec<[Ext5; 4]>> {
-    let n = d.u32()?;
-    (0..n).map(|_| Some([d.ext()?, d.ext()?, d.ext()?, d.ext()?])).collect()
-}
-
-fn enc_akita(e: &mut Enc, p: &AkitaProof) {
-    assert_eq!(p.kind, ColumnKind::Ternary, "only ternary columns are opened here");
-    e.u64(p.weight.expect("ternary openings carry a weight") as u64);
-    e.u32(p.sumcheck_msgs.len());
-    for m in &p.sumcheck_msgs {
-        for x in &m.0 {
-            e.ext(x);
-        }
-    }
-    e.exts(&p.sumcheck_p4).ext(&p.sumcheck_final);
-    enc_e4(e, &p.tier0_e4);
-    for c in &p.t2_folded {
-        e.commit(c);
-    }
-    for v in &p.tier1_e4 {
-        enc_e4(e, v);
-    }
-    for c in &p.t1_folded {
-        e.commit(c);
-    }
-    for lane in &p.eval_rings {
-        e.rings(lane);
-    }
-    let lab = &p.labrador;
-    e.commits(&lab.initial_blocks).u32(lab.rounds.len());
-    for r in &lab.rounds {
-        for lane in &r.laurent_cross {
-            e.rings(lane);
-        }
-        match &r.next_blocks {
-            Some(b) => e.u8(1).commits(b),
-            None => e.u8(0),
-        };
-    }
-    e.bytes(&lab.final_witness);
-}
-
-fn arr3<T>(mut f: impl FnMut() -> Option<T>) -> Option<[T; 3]> {
-    Some([f()?, f()?, f()?])
-}
-
-fn dec_akita(d: &mut Dec) -> Option<AkitaProof> {
-    let weight = Some(d.u64()? as u128);
-    let n = d.u32()?;
-    let sumcheck_msgs = (0..n).map(|_| Some(Deg3RoundMsg([d.ext()?, d.ext()?, d.ext()?]))).collect::<Option<Vec<_>>>()?;
-    let sumcheck_p4 = d.exts()?;
-    let sumcheck_final = d.ext()?;
-    let tier0_e4 = dec_e4(d)?;
-    let t2_folded = arr3(|| d.commit())?;
-    let tier1_e4 = arr3(|| dec_e4(d))?;
-    let t1_folded = arr3(|| d.commit())?;
-    let eval_rings = arr3(|| {
-        let v = d.rings()?;
-        <[Ring64Ntt; 3]>::try_from(v).ok()
-    })?;
-    let initial_blocks = d.commits()?;
-    let rounds_n = d.u32()?;
-    let mut rounds = Vec::new();
-    for _ in 0..rounds_n {
-        let laurent_cross = arr3(|| d.rings())?;
-        let next_blocks = match d.u8()? {
-            0 => None,
-            1 => Some(d.commits()?),
-            _ => return None,
-        };
-        rounds.push(LabradorRoundProof { laurent_cross, next_blocks });
-    }
-    let final_witness = d.bytes()?;
-    Some(AkitaProof {
-        kind: ColumnKind::Ternary,
-        weight,
-        sumcheck_msgs,
-        sumcheck_p4,
-        sumcheck_final,
-        tier0_e4,
-        t2_folded,
-        tier1_e4,
-        t1_folded,
-        eval_rings,
-        labrador: LabradorProof { initial_blocks, rounds, final_witness },
-    })
-}
-
-fn enc_bilinear(e: &mut Enc, b: &BilinearProof) {
-    for rounds in [&b.col_rounds, &b.row_rounds] {
-        e.u32(rounds.len());
-        for r in rounds {
-            e.ext(&r[0]).ext(&r[1]);
-        }
-    }
-    e.ext(&b.t_at).ext(&b.w_at);
-}
-
-fn dec_bilinear(d: &mut Dec) -> Option<BilinearProof> {
-    let mut rounds = || {
-        let n = d.u32()?;
-        (0..n).map(|_| Some([d.ext()?, d.ext()?])).collect::<Option<Vec<_>>>()
-    };
-    let (col_rounds, row_rounds) = (rounds()?, rounds()?);
-    Some(BilinearProof { col_rounds, row_rounds, t_at: d.ext()?, w_at: d.ext()? })
-}
-
-pub fn keygen_proof_bytes(p: &KeygenProof) -> Vec<u8> {
-    let mut e = Enc::default();
-    e.ext(&p.v_s);
-    enc_bilinear(&mut e, &p.sc_s);
-    enc_bilinear(&mut e, &p.sc_ez);
-    enc_akita(&mut e, &p.open_s);
-    enc_akita(&mut e, &p.open_ez);
-    e.0
-}
-
-pub fn keygen_proof_from(b: &[u8]) -> Option<KeygenProof> {
-    let mut d = Dec::new(b);
-    let p = KeygenProof { v_s: d.ext()?, sc_s: dec_bilinear(&mut d)?, sc_ez: dec_bilinear(&mut d)?, open_s: dec_akita(&mut d)?, open_ez: dec_akita(&mut d)? };
-    d.finish()?;
-    Some(p)
-}
-
-pub fn key_share_bytes(ks: &PublishedKeyShare) -> Vec<u8> {
-    let mut e = Enc::default();
-    e.u8(ks.owner as u8).commit(&ks.s_root).commit(&ks.ez_root).q5s(&ks.p);
-    e.0
-}
-
-pub fn key_share_from(b: &[u8]) -> Option<PublishedKeyShare> {
-    let mut d = Dec::new(b);
-    let ks = PublishedKeyShare { owner: d.u8()? as usize, s_root: d.commit()?, ez_root: d.commit()?, p: d.q5s()? };
-    d.finish()?;
-    (ks.owner < 3).then_some(ks)
 }
 
 fn enc_batch(e: &mut Enc, c: &BatchCtx) {
@@ -427,26 +216,17 @@ pub fn client_input_from(b: &[u8]) -> Option<ClientInput> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wf::{commit_key, prove_key_share, sample_key_error, verify_key_share, WfParams};
-    use dark_pouw::bonsai_ternary_pouw::Mlwe5Key;
+    use crate::coheld::BatchCtx;
 
     #[test]
-    fn keygen_proof_and_key_share_round_trip_and_reject_damage() {
-        let k = 6;
-        let params = WfParams::setup(k, &[3u8; 32]).unwrap();
-        let s = Mlwe5Key::keygen_share(k, 1, &[9u8; 32]);
-        let e = sample_key_error(&[9u8; 32], 1, k);
-        let st = commit_key(&params, 1, &s, &[1u8; 32]).unwrap();
-        let (ks, pf) = prove_key_share(&params, &st, &s, &e, &[5u8; 32], &[2u8; 32]).unwrap();
-        let bytes = keygen_proof_bytes(&pf);
-        let back = keygen_proof_from(&bytes).unwrap();
-        assert_eq!(back, pf);
-        assert_eq!(verify_key_share(&params, &[5u8; 32], &ks, &back), Ok(()));
-        assert_eq!(key_share_from(&key_share_bytes(&ks)).unwrap(), ks);
-        assert!(keygen_proof_from(&bytes[..bytes.len() - 1]).is_none());
-        let mut longer = bytes.clone();
+    fn body_share_round_trips_and_damaged_frames_are_rejected() {
+        let m = BodyShare { owner: 2, ctx: BatchCtx { key_id: [1; 32], seed_a: [2; 32], batch: 7, t: 2 }, body: vec![0, 5, Q5 - 1, 9] };
+        let b = body_bytes(&m);
+        assert_eq!(body_from(&b), Some(m));
+        assert!(body_from(&b[..b.len() - 1]).is_none());
+        let mut longer = b.clone();
         longer.push(0);
-        assert!(keygen_proof_from(&longer).is_none());
+        assert!(body_from(&longer).is_none());
         // A residue of `Q5` or more is not decoded.
         let mut enc = Enc::default();
         enc.q5s(&[Q5]);

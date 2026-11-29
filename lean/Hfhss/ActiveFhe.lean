@@ -4,10 +4,10 @@ import Hfhss.AuthenticatedShares
 /-!
 # Active security of the 3-custodian matrix-LWE path (`ActiveFhe.lean`)
 
-Models `crates/dark-fhe-active`. Three custodians, at most one malicious, abort on any failed check.
-The ciphertext modulus is `Q5 = 251 * 241 * 239 * 233 * 229 = 771400770593`; the proof system works
-modulo the prime `pd = 2^61 - 2^54 + 1 = 2287828610704211969`. Custodian `p` holds a ternary key share
-`S_p`, and each of its two peers co-holds one additive component of it.
+Models `dark_pouw::coheld5` and the Mode B wiring of `bonsai27b_full_layer0_3proc` (and the
+standalone harness `crates/dark-fhe-active`). Three custodians, at most one malicious, abort on any failed check.
+The ciphertext modulus is `Q5 = 251 * 241 * 239 * 233 * 229 = 771400770593`. Custodian `p`'s key share
+is the sum of two ternary components, one co-held with each peer (both expanded from the pair seeds).
 
 1. **Fingerprint check of a partial decryption.** `p` publishes a row `d = -a u + m`. Its peers hold a
    key `ξ` that `p` does not know and two halves summing to `d · ξ`, and accept iff the published row
@@ -24,24 +24,12 @@ modulo the prime `pd = 2^61 - 2^54 + 1 = 2287828610704211969`. Custodian `p` hol
    A key that the publisher knows gives no bound (`tooth_fingerprint_known_key`).
 3. **Reduction to a prime factor.** An error that is nonzero modulo `Q5` is nonzero modulo one of the
    five primes (`crt5_nonzero`); `q5_factorisation`, `tau8_exceeds_2_pow_62`.
-4. **Ternary zero-check.** `x (x - 1) (x + 1) = 0` forces `x ∈ {-1, 0, 1}` over `Int`
-   (`trit_of_zerocheck`) and over any field (`trit_of_zerocheck_field`); eight ternary digits give
-   `|∑ 3^j t_j| ≤ 3280` (`digits8_bound`).
-5. **Keygen well-formedness extractor.** For at most `2048` terms `a_d s_d` with
-   `|a_d| ≤ 385700385296 = (Q5 - 1) / 2`, ternary `s_d` and `e`, `|z| ≤ 3280` and `0 ≤ P < Q5`, the
-   congruence `∑ a_d s_d + e - Q5 z - P ≡ 0 (mod pd)` holds over the integers, hence
-   `(∑ a_d s_d + e) mod Q5 = P` (`wf_extract_nowrap`). Without the range bound on `z` the conclusion
-   fails (`tooth_wf_without_range`).
-6. **Binding of the co-held components.** The components are fixed before the public matrix is drawn.
-   If they differ from the committed key at position `j`, at most one value of the `j`-th coordinate
-   of a row `a` gives `a · δ = c` (`coheld_binding_le_one`), and at most three give one of three
-   targets (`coheld_binding_three_targets`).
-7. **Flooding.** The client rounds with `roundQ Δ q x = (x + q) / Δ`, `Δ = 4 q`, where `/` on `Int`
+4. **Flooding.** The client rounds with `roundQ Δ q x = (x + q) / Δ`, `Δ = 4 q`, where `/` on `Int`
    is `Int.ediv`; for `Δ > 0` this is the floor quotient (`roundQ_eq_fdiv`). The bias term of the
    implementation cancels and is left out. If `|e| + 6 B < q` and six flood terms have `|φ_i| ≤ B`,
    then `Δ m + e + ∑ φ_i` rounds to `m` (`flood_round_correct`). At `Δ = 1024`, `q = 256`, `B = 43`
    it rounds to `m - 1` (`tooth_flood_out_of_bound`).
-8. **Checking after decryption leaks the noise** (`postcheck_depends_on_noise`): with `Δ = 1024`,
+5. **Checking after decryption leaks the noise** (`postcheck_depends_on_noise`): with `Δ = 1024`,
    `q = 256` and an injected deviation `767 = 3 q - 1`, the rounded value is `m` for noise `0` and
    `m + 1` for noise `1`, while the fingerprint residual of item 1 is the same in both executions.
 
@@ -49,7 +37,7 @@ The decryption phase of the Mode B pipeline (`crates/dark-pouw`) is built only f
 values that two custodians both know. There the MAC key is `Δ = Δ_0 + Δ_1 + Δ_2` over `Fp61` and
 custodian `p` knows every `Δ_i` except `Δ_p`.
 
-9. **Authenticating a pair-known value without communication.** If `i` and `j` know `v` and `k` is the
+6. **Authenticating a pair-known value without communication.** If `i` and `j` know `v` and `k` is the
    third custodian, `i` takes `(v, (Δ_j + Δ_k) v)`, `j` takes `(0, Δ_i v)`, `k` takes zeros; the MAC
    shares sum to `Δ v` (`known_auth_mac_sum`, `known_auth_honest_accepts`). If `i` uses `v'` with MAC
    share `(Δ_j + Δ_k) v' + ε'`, the residual is `ε' + Δ_i (v - v')` (`known_auth_forgery_residual`),
@@ -58,18 +46,18 @@ custodian `p` knows every `Δ_i` except `Δ_p`.
    accepts (`known_auth_mac_only_residual`, `known_auth_mac_only_rejected`,
    `known_auth_mac_only_rejected_fp61`). `tooth_known_auth_discriminates` checks both outcomes over
    `Fp61`.
-10. **Phase wrap.** `z = ((V - M01) mod Q5) - M12 - M20 + 2 Q5` is `P + w Q5` for the phase
+7. **Phase wrap.** `z = ((V - M01) mod Q5) - M12 - M20 + 2 Q5` is `P + w Q5` for the phase
     `P = (V - M01 - M12 - M20) mod Q5` and some `w ∈ {0, 1, 2}`, with `0 < z < 3 Q5` (`phase_wrap`).
-11. **Decoding the wrap count.** With `y = floor((z + K) / 2^38) + c`, `K = 107374182400` and carry
+8. **Decoding the wrap count.** With `y = floor((z + K) / 2^38) + c`, `K = 107374182400` and carry
     `c ∈ {0, 1}`, `y / 3 = w` for every phase `P < 442381631488` (`wrap_decode_window`). The message
     window `Q5 / 2 + 2 Δ` lies inside it (`wrap_decode_window_covers_plan`); just outside it the decoded
     count is wrong (`tooth_wrap_decode_without_gap`).
-12. **Checking the message components.** `D (D - Q5) (D - 2 Q5) (D - 3 Q5) ≡ 0 (mod p61)` with
+9. **Checking the message components.** `D (D - Q5) (D - 2 Q5) (D - 3 Q5) ≡ 0 (mod p61)` with
     `-2^42 < D < 2^43` forces `D ∈ {0, Q5, 2 Q5, 3 Q5}` (`msg_component_check`, from the primality of
     `p61` through `p61_dvd_mul`, `p61_int_emod_mul`). For `D = X01 + X12 + X20 - X` with components in
     `[0, Q5)` and `|X| < 2^41` the components sum to `X` modulo `Q5` (`msg_components_sum`). Without the
     range, `D = p61` passes (`tooth_msg_check_without_range`).
-13. **Flooding cannot smudge inside `Q5`.** The uniform distribution on `[-B, B]` and its shift by
+10. **Flooding cannot smudge inside `Q5`.** The uniform distribution on `[-B, B]` and its shift by
     `t ≤ 2 B + 1` differ on exactly `t` of the `2 B + 1` points (`uniform_shift_count`), so distance
     `2^-40` needs `2^40 τ ≤ B`; together with correct rounding, `4 (6 B + τ) < Δ ≤ Q5`, this forces
     `τ = 0` (`smudging_infeasible`).
@@ -78,7 +66,7 @@ custodian `p` knows every `Δ_i` except `Δ_p`.
 namespace Hfhss
 namespace ActiveFhe
 
-/-! ## 1–2, 6. Fingerprints over any finite field -/
+/-! ## 1–2. Fingerprints over any finite field -/
 
 section Field
 
@@ -267,49 +255,6 @@ theorem tooth_fingerprint_known_key (k c : E) (ks : List E) (hk : k ≠ F.zero) 
   show F.add (F.mul (F.mul c (F.inv k)) k) F.zero = c
   rw [F.add_zero, F.mul_assoc, F.mul_comm (F.inv k) k, F.mul_inv_cancel k hk, F.mul_one]
 
-/-- **Binding of a co-held component.** `δ` is the difference between the co-held components and the
-    committed key, fixed before the row `a` is drawn. If `δ_j ≠ 0`, at most one value of `a_j` gives
-    `a · δ = c`. -/
-theorem coheld_binding_le_one (a δ : List E) (j : Nat) (c : E)
-    (hδ : δ.getD j F.zero ≠ F.zero) (hj : j < a.length) :
-    finCount F.card (fun x => dot F (a.set j (F.ofFin x)) δ == c) ≤ 1 := by
-  have hfun : (fun x : Fin F.card => dot F (a.set j (F.ofFin x)) δ == c)
-      = (fun x => dot F δ (a.set j (F.ofFin x)) == c) := by
-    funext x; rw [dot_comm]
-  rw [hfun]
-  exact fingerprint_forgery_le_one F δ a j c hδ hj
-
-/-- **Binding with three targets** (the error term of the public key is ternary, so the targets are
-    `c - 1`, `c`, `c + 1`): at most three values of `a_j` hit one of them. -/
-theorem coheld_binding_three_targets (a δ : List E) (j : Nat) (c₁ c₂ c₃ : E)
-    (hδ : δ.getD j F.zero ≠ F.zero) (hj : j < a.length) :
-    finCount F.card (fun x =>
-      dot F (a.set j (F.ofFin x)) δ == c₁ || dot F (a.set j (F.ofFin x)) δ == c₂
-        || dot F (a.set j (F.ofFin x)) δ == c₃) ≤ 3 := by
-  have h1 := coheld_binding_le_one F a δ j c₁ hδ hj
-  have h2 := coheld_binding_le_one F a δ j c₂ hδ hj
-  have h3 := coheld_binding_le_one F a δ j c₃ hδ hj
-  have h12 := finCount_or_le F.card (fun x => dot F (a.set j (F.ofFin x)) δ == c₁)
-    (fun x => dot F (a.set j (F.ofFin x)) δ == c₂)
-  have h123 := finCount_or_le F.card
-    (fun x => dot F (a.set j (F.ofFin x)) δ == c₁ || dot F (a.set j (F.ofFin x)) δ == c₂)
-    (fun x => dot F (a.set j (F.ofFin x)) δ == c₃)
-  omega
-
-/-- **Ternary zero-check over a field.** -/
-theorem trit_of_zerocheck_field (x : E)
-    (h : F.mul x (F.mul (F.sub x F.one) (F.add x F.one)) = F.zero) :
-    x = F.neg F.one ∨ x = F.zero ∨ x = F.one := by
-  by_cases h0 : x = F.zero
-  · exact Or.inr (Or.inl h0)
-  by_cases h1 : F.sub x F.one = F.zero
-  · exact Or.inr (Or.inr (F.eq_of_sub_eq_zero h1))
-  by_cases h2 : F.add x F.one = F.zero
-  · left
-    have h3 : F.add (F.add x F.one) (F.neg F.one) = F.add F.zero (F.neg F.one) := by rw [h2]
-    rwa [F.add_assoc, F.add_neg, F.add_zero, F.zero_add] at h3
-  · exact absurd h (F.mul_ne_zero h0 (F.mul_ne_zero h1 h2))
-
 end Field
 
 /-! ## `GF(229)`: the smallest prime factor of `Q5` -/
@@ -345,7 +290,6 @@ theorem q5_factorisation : 771400770593 = 251 * 241 * 239 * 233 * 229 := by deci
 
 theorem h5_eq : 385700385296 = (771400770593 - 1) / 2 := by decide
 
-theorem pd_eq : 2287828610704211969 = 2 ^ 61 - 2 ^ 54 + 1 := by decide
 
 /-- Two coprime moduli (with a Bézout certificate) that divide `e` have a product that divides `e`. -/
 theorem emod_mul_of_bezout (e p q u v : Int) (hb : u * p + v * q = 1)
@@ -380,87 +324,7 @@ theorem crt5_nonzero (e : Int) (h : e % 771400770593 ≠ 0) :
     · exact Or.inr (Or.inl h2)
   · exact Or.inl h1
 
-/-! ## 4. Ternary zero-check and the quotient digits -/
-
-/-- **Ternary zero-check over the integers.** -/
-theorem trit_of_zerocheck (x : Int) (h : x * (x - 1) * (x + 1) = 0) : x = -1 ∨ x = 0 ∨ x = 1 := by
-  rcases Int.mul_eq_zero.mp h with h1 | h1
-  · rcases Int.mul_eq_zero.mp h1 with h2 | h2
-    · exact Or.inr (Or.inl h2)
-    · exact Or.inr (Or.inr (by omega))
-  · exact Or.inl (by omega)
-
-/-- Eight ternary digits bound the quotient: `|∑_{j<8} 3^j t_j| ≤ (3^8 - 1) / 2 = 3280`. -/
-theorem digits8_bound (t0 t1 t2 t3 t4 t5 t6 t7 : Int)
-    (h0 : t0 = -1 ∨ t0 = 0 ∨ t0 = 1) (h1 : t1 = -1 ∨ t1 = 0 ∨ t1 = 1)
-    (h2 : t2 = -1 ∨ t2 = 0 ∨ t2 = 1) (h3 : t3 = -1 ∨ t3 = 0 ∨ t3 = 1)
-    (h4 : t4 = -1 ∨ t4 = 0 ∨ t4 = 1) (h5 : t5 = -1 ∨ t5 = 0 ∨ t5 = 1)
-    (h6 : t6 = -1 ∨ t6 = 0 ∨ t6 = 1) (h7 : t7 = -1 ∨ t7 = 0 ∨ t7 = 1) :
-    (t0 + 3 * t1 + 9 * t2 + 27 * t3 + 81 * t4 + 243 * t5 + 729 * t6 + 2187 * t7).natAbs ≤ 3280 := by
-  have b0 : -1 ≤ t0 ∧ t0 ≤ 1 := by omega
-  have b1 : -1 ≤ t1 ∧ t1 ≤ 1 := by omega
-  have b2 : -1 ≤ t2 ∧ t2 ≤ 1 := by omega
-  have b3 : -1 ≤ t3 ∧ t3 ≤ 1 := by omega
-  have b4 : -1 ≤ t4 ∧ t4 ≤ 1 := by omega
-  have b5 : -1 ≤ t5 ∧ t5 ≤ 1 := by omega
-  have b6 : -1 ≤ t6 ∧ t6 ≤ 1 := by omega
-  have b7 : -1 ≤ t7 ∧ t7 ≤ 1 := by omega
-  clear h0 h1 h2 h3 h4 h5 h6 h7
-  omega
-
-/-! ## 5. Keygen well-formedness: the congruence modulo `pd` holds over the integers -/
-
-/-- Integer inner product of two lists (truncated to the shorter one). -/
-def dotInt : List Int → List Int → Int
-  | a :: as, s :: ss => a * s + dotInt as ss
-  | _, _ => 0
-
-/-- `|∑ a_d s_d| ≤ n H` for `|a_d| ≤ H` and ternary `s_d`. -/
-theorem dotInt_natAbs_le (H : Nat) : ∀ (as ss : List Int),
-    (∀ a ∈ as, a.natAbs ≤ H) → (∀ s ∈ ss, s = -1 ∨ s = 0 ∨ s = 1) →
-    (dotInt as ss).natAbs ≤ as.length * H
-  | [], _, _, _ => by simp [dotInt]
-  | _ :: _, [], _, _ => by simp [dotInt]
-  | a :: as, s :: ss, ha, hs => by
-    have ih := dotInt_natAbs_le H as ss (fun x hx => ha x (List.mem_cons_of_mem _ hx))
-      (fun x hx => hs x (List.mem_cons_of_mem _ hx))
-    have ha0 := ha a List.mem_cons_self
-    have hs0 := hs s List.mem_cons_self
-    have hlen : (a :: as).length * H = as.length * H + H := by
-      rw [List.length_cons, Nat.succ_mul]
-    rw [hlen]
-    show (a * s + dotInt as ss).natAbs ≤ as.length * H + H
-    rcases hs0 with h | h | h <;> subst h <;> omega
-
-/-- **Extractor statement.** With the committed values in range, the congruence modulo `pd` is an
-    equation over the integers, so the published `P` is the reduction of `∑ a_d s_d + e` modulo `Q5`.
-    The magnitude of the left-hand side is at most
-    `2048 * 385700385296 + 1 + 3280 * Q5 + Q5 = 3320880317401842 < pd`. -/
-theorem wf_extract_nowrap (as ss : List Int) (e z P : Int)
-    (hlen : as.length = ss.length) (hn : as.length ≤ 2048)
-    (ha : ∀ a ∈ as, a.natAbs ≤ 385700385296) (hs : ∀ s ∈ ss, s = -1 ∨ s = 0 ∨ s = 1)
-    (he : e = -1 ∨ e = 0 ∨ e = 1) (hz : z.natAbs ≤ 3280)
-    (hP0 : 0 ≤ P) (hP : P < 771400770593)
-    (hcong : (dotInt as ss + e - 771400770593 * z - P) % 2287828610704211969 = 0) :
-    dotInt as ss + e = P + 771400770593 * z ∧ (dotInt as ss + e) % 771400770593 = P := by
-  have _ := hlen
-  have hb := dotInt_natAbs_le 385700385296 as ss ha hs
-  have hb2 : as.length * 385700385296 ≤ 2048 * 385700385296 := Nat.mul_le_mul_right _ hn
-  have heq : dotInt as ss + e = P + 771400770593 * z := by omega
-  refine ⟨heq, ?_⟩
-  rw [heq]
-  omega
-
-/-- **Tooth: the range bound on `z` is load-bearing.** With `a = s = 1`, `e = 0`, `P = 0` and the
-    out-of-range quotient `z = Q5⁻¹ mod pd`, the congruence modulo `pd` holds and
-    `(a s + e) mod Q5 = 1 ≠ P`. -/
-theorem tooth_wf_without_range :
-    (dotInt [1] [1] + 0 - 771400770593 * 873031392836913235 - 0) % 2287828610704211969 = 0 ∧
-    (dotInt [1] [1] + 0) % 771400770593 ≠ 0 ∧
-    ¬ (873031392836913235 : Int).natAbs ≤ 3280 := by
-  decide
-
-/-! ## 7–8. Flooding and rounding -/
+/-! ## 4–5. Flooding and rounding -/
 
 /-- The client's rounding with offset `q = Δ / 4`. `/` on `Int` is `Int.ediv`. -/
 def roundQ (Δ q x : Int) : Int := (x + q) / Δ
@@ -509,7 +373,7 @@ theorem postcheck_depends_on_noise (m : Int) :
   unfold roundQ
   omega
 
-/-! ## 9. Authentication of a value two custodians both know -/
+/-! ## 6. Authentication of a value two custodians both know -/
 
 section KnownAuth
 
@@ -626,7 +490,7 @@ theorem tooth_known_auth_discriminates :
 
 example : (1 : Fp61) ≠ 0 ∧ (5 : Fp61) ≠ fp61Field.zero := by decide
 
-/-! ## 10. The phase from pair-known residues -/
+/-! ## 7. The phase from pair-known residues -/
 
 /-- `z = ((V - M01) mod Q5) - M12 - M20 + 2 Q5`. -/
 def wrapZ (V M01 M12 M20 : Int) : Int := (V - M01) % 771400770593 - M12 - M20 + 2 * 771400770593
@@ -648,7 +512,7 @@ theorem phase_wrap (V M01 M12 M20 : Int) (h12₀ : 0 ≤ M12) (h12 : M12 < 77140
 example : wrapZ 0 0 0 0 = phaseOf 0 0 0 0 + 2 * 771400770593 :=
   by decide
 
-/-! ## 11. Decoding the wrap count -/
+/-! ## 8. Decoding the wrap count -/
 
 /-- `y = floor((z + K) / 2^38) + c` with `K = 107374182400` and truncation carry `c`. -/
 def wrapY (z c : Nat) : Nat := (z + 107374182400) / 2 ^ 38 + c
@@ -671,7 +535,7 @@ theorem tooth_wrap_decode_without_gap :
     wrapY (442381631488 + 0 * 771400770593) 1 / 3 ≠ 0 := by
   decide
 
-/-! ## 12. Checking the pair-known message components -/
+/-! ## 9. Checking the pair-known message components -/
 
 theorem p61_dvd_mul (m n : Nat) (h : p61 ∣ m * n) : p61 ∣ m ∨ p61 ∣ n := by
   by_cases hm : m % p61 = 0
@@ -729,7 +593,7 @@ theorem tooth_msg_check_without_range :
       (2287828610704211969 : Int) = 2 * 771400770593 ∨ (2287828610704211969 : Int) = 3 * 771400770593) := by
   decide
 
-/-! ## 13. Noise flooding cannot smudge inside `Q5` -/
+/-! ## 10. Noise flooding cannot smudge inside `Q5` -/
 
 /-- **Smudging is infeasible.** Correct rounding needs `4 (6 B + τ) < Δ ≤ Q5` (six flood terms of
     magnitude `B` and noise of magnitude `τ`, as in `flood_round_correct` with `q = Δ / 4`), and
@@ -786,16 +650,9 @@ example : finCount (2 * 2 + 1) (fun i =>
 #tooth_as fingerprint_tau_forgery
 #tooth_as fingerprint_tau_forgery_count
 #tooth_as tooth_fingerprint_known_key
-#tooth_as coheld_binding_le_one
-#tooth_as coheld_binding_three_targets
-#tooth_as trit_of_zerocheck_field
 #tooth_as fingerprint_tau8_forgery_f229
 #tooth_as tooth_fingerprint_discriminates
 #tooth_as crt5_nonzero
-#tooth_as trit_of_zerocheck
-#tooth_as digits8_bound
-#tooth_as wf_extract_nowrap
-#tooth_as tooth_wf_without_range
 #tooth_as roundQ_eq_fdiv
 #tooth_as flood_round_correct
 #tooth_as tooth_flood_out_of_bound

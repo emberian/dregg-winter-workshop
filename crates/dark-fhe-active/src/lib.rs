@@ -10,13 +10,9 @@
 //! - [`gate`]: [`gate::Checked`] is the only form in which a published share reaches ciphertext assembly or
 //!   mask release.
 //! - [`decrypt`]: assembly, settlement, release and the client's opening (a test harness: it opens the phase).
-//! - [`wf`]: a well-formedness proof of a published key share on the `dsig-lattice-pcs` lattice PCS, for a
-//!   custodian whose key share nobody else co-holds. The 3-custodian protocol does not use it. It is not
-//!   zero-knowledge (see its module doc).
 
 pub use dark_pouw::coheld5::{fp as coheld, gate, zq};
 
 pub mod decrypt;
 pub mod party;
-pub mod wf;
 pub mod wire;

@@ -1,43 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Sizes and timings of the key-share proof and of the fingerprint checks at given dimensions.
+//! Sizes and timings of the fingerprint checks of `dark_pouw::coheld5` at given dimensions.
 //!
 //! ```text
-//! bench_fhe_active [--k 6144] [--n 5120] [--t 96] [--threads N] [--skip-online] [--out FILE]
+//! bench_fhe_active [--k 6144] [--n 5120] [--t 96] [--threads N] [--out FILE]
 //! ```
 
 use dark_fhe_active::coheld::{self, hint, BatchCtx, DecCtx, Fingerprint, FpKey, HeldKey, TAU};
 use dark_fhe_active::decrypt::ActivePlan;
-use dark_fhe_active::wf::{self, WfParams, KEY_ROWS};
-use dark_fhe_active::wire;
 use dark_fhe_active::zq::{self, D_LWE5};
-use dark_pouw::bonsai_ternary_pouw::{expand_a5, IntWeight, Mlwe5Key, GROUP};
+use dark_pouw::bonsai_ternary_pouw::{expand_a5, IntWeight, GROUP};
 use dark_pouw::proof_freivalds::weight_digest_i8;
-use dsig_lattice_pcs::params::COMMIT_WIRE_BYTES;
-use dsig_lattice_pcs::prover::AkitaProof;
-use dsig_lattice_pcs::ring64::RING_WIRE_BYTES;
 use std::time::Instant;
 
 fn ms<T>(f: impl FnOnce() -> T) -> (T, f64) {
     let t0 = Instant::now();
     let v = f();
     (v, t0.elapsed().as_secs_f64() * 1e3)
-}
-
-fn opening_breakdown(p: &AkitaProof) -> String {
-    let lab = &p.labrador;
-    let lab_commits = lab.initial_blocks.len() + lab.rounds.iter().map(|r| r.next_blocks.as_ref().map_or(0, Vec::len)).sum::<usize>();
-    let lab_cross: usize = lab.rounds.iter().map(|r| r.laurent_cross.iter().map(Vec::len).sum::<usize>()).sum();
-    format!(
-        "{{\"total\":{},\"sumcheck_and_tier_evals\":{},\"fold_commitments\":{},\"eval_rings\":{},\"labrador_rounds\":{},\"labrador_commitments\":{},\"labrador_cross_terms\":{},\"labrador_final_witness\":{}}}",
-        p.wire_bytes(),
-        p.wire_bytes() - 6 * COMMIT_WIRE_BYTES - 9 * RING_WIRE_BYTES - lab.wire_bytes(),
-        6 * COMMIT_WIRE_BYTES,
-        9 * RING_WIRE_BYTES,
-        lab.rounds.len(),
-        lab_commits * COMMIT_WIRE_BYTES,
-        lab_cross * RING_WIRE_BYTES,
-        lab.final_witness.len(),
-    )
 }
 
 fn main() {
@@ -49,28 +27,10 @@ fn main() {
     dark_pouw::par::set_num_threads(threads);
     let seed = |b: u8| [b; 32];
 
-    let (params, setup_ms) = ms(|| WfParams::setup(k, &seed(1)).expect("supported K"));
-    let s = Mlwe5Key::keygen_share(k, 0, &seed(2));
-    let e = wf::sample_key_error(&seed(3), 0, k);
-    let (st, commit_ms) = ms(|| wf::commit_key(&params, 0, &s, &seed(4)).unwrap());
-    let ((ks, pf), prove_ms) = ms(|| wf::prove_key_share(&params, &st, &s, &e, &seed(5), &seed(6)).unwrap());
-    let (res, verify_ms) = ms(|| wf::verify_key_share(&params, &seed(5), &ks, &pf));
-    assert_eq!(res, Ok(()));
-    let proof_bytes = wire::keygen_proof_bytes(&pf);
-    assert_eq!(wire::keygen_proof_from(&proof_bytes).as_ref(), Some(&pf));
-    let key_share_bytes = wire::key_share_bytes(&ks).len();
-    let mut out = format!(
-        "{{\"dims_k_n_t\":[{k},{n},{t}],\"threads\":{threads},\"key_rows\":{KEY_ROWS},\"column_vars\":[{},{}],\n\"keygen\":{{\"pcs_setup_ms\":{setup_ms:.1},\"commit_s_ms\":{commit_ms:.1},\"prove_ms\":{prove_ms:.1},\"verify_ms\":{verify_ms:.1},\"proof_bytes\":{},\"key_share_bytes\":{key_share_bytes},\"witness_dependent_field_elements_outside_pcs\":{},\n\"opening_s\":{},\n\"opening_ez\":{}}}",
-        params.s_params.shape.num_vars,
-        params.ez_params.shape.num_vars,
-        proof_bytes.len(),
-        pf.leaked_field_elements(),
-        opening_breakdown(&pf.open_s),
-        opening_breakdown(&pf.open_ez),
-    );
-    drop((st, pf, params));
-
-    if !argv.iter().any(|a| a == "--skip-online") {
+    // Owner 0's key share from its two pair seeds (8 and 14), as `coheld5` derives it.
+    let s = coheld::key_share(&coheld::key_component(&seed(8), 0, &seed(10), k), &coheld::key_component(&seed(14), 0, &seed(10), k));
+    let mut out = format!("{{\"dims_k_n_t\":[{k},{n},{t}],\"threads\":{threads}");
+    {
         assert!(k % GROUP == 0, "the toy weight needs K to be a multiple of {GROUP}");
         let mut stw = zq::stream(&seed(7), b"bench-weight", &[]);
         let codes: Vec<i8> = (0..n * k).map(|_| stw.next_mod(3) as i8 - 1).collect();
