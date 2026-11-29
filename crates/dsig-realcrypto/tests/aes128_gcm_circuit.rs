@@ -438,6 +438,7 @@ fn tooth_truncated_ghash_rejected() {
     tr.tag = core::array::from_fn(|i| fin.h.t[i] ^ fin.j.t[i]);
     tr.count_multiplicities();
     assert_eq!(tr.gh[GH_STEPS * 7 - 1].mfs, Fp::ZERO);
+    assert_eq!(violations(f.c, &tr), (at(&[]), named(&["aes_fin_s"])));
     assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
 }
 
@@ -445,8 +446,8 @@ fn tooth_truncated_ghash_rejected() {
 fn tooth_flipped_round_key_bit_rejected() {
     // One bit of round key 4 flipped, round keys 5..10 following the key schedule from it, and
     // both encryptions, GHASH, the tag and the multiplicities computed from those keys. The one
-    // violated family is the key schedule on row 4: gate `key18` (word 0, `k = kp ^ g ^ rcon`)
-    // and gate `key50`, which chains word 1 to the flipped `k18`.
+    // violated family is the key schedule on row 4: gate `key18` (word 0, `k = kp ^ g`) and gate
+    // `key50`, which chains word 1 to the flipped `k18`.
     let mut f = Fixture::new(case2(), 18);
     let honest = f.honest();
     let mut keys = *Aes128::new(&f.k.key).round_keys();
@@ -469,12 +470,14 @@ fn tooth_wrong_multiplicity_rejected() {
     let mut f = Fixture::new(case2(), 20);
     let mut tr = f.honest();
     tr.sbox[0x63].mh[0] += Fp::ONE;
+    assert_eq!(violations(f.c, &tr), (at(&[]), named(&["sb_h0"])));
     assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
 
     // `mhk` on row 10 of `aes` (pull `gh_h`): one block start fewer than `m` reads `H`.
     let mut tr = f.honest();
     assert_eq!(tr.aes[LAST_ROUND].mhk, Fp::new(2));
     tr.aes[LAST_ROUND].mhk = Fp::ONE;
+    assert_eq!(violations(f.c, &tr), (at(&[]), named(&["gh_h"])));
     assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
 
     // `mch` on row 127 of `gh` (pull `gh_chain`): the last step of block 0 is read by `gh_next`,
@@ -482,6 +485,7 @@ fn tooth_wrong_multiplicity_rejected() {
     let mut tr = f.honest();
     assert_eq!((tr.gh[127].mch, tr.gh[127].mnb), (Fp::ZERO, Fp::ONE));
     tr.gh[127].mch = Fp::ONE;
+    assert_eq!(violations(f.c, &tr), (at(&[]), named(&["gh_chain"])));
     assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
 }
 
