@@ -1,0 +1,88 @@
+# Law #1 inventory: constraint systems authored in Rust
+
+Law #1: constraint systems are authored only in Lean and emitted as pinned `.dsig.cbor`
+descriptors (`lean/Main.lean`, `lean/Dsig/Emit/**`, `lean/Dsig/DarkCoord/ClearingR1csEmit.lean`,
+`lean/Dsig/ZkStripe/CallTree.lean`), which Rust loads through
+`PiopDescriptor::from_canonical_dcbor` (`crates/dsig-piop/src/ir/loader.rs`) or, for the
+dark-coord R1CS tape, through the pinned `crates/dsig-dark-coord/src/tape_loader.rs`.
+
+This file lists every place under `crates/` where Rust itself authors a relation: an expression
+tree, an R1CS row, an AIR transition, a lookup relation or a descriptor-like structure. Each row
+has a verdict:
+
+* **MOVE**: the relation must be emitted by a Lean generator with a soundness theorem, pinned,
+  and loaded; the Rust builder is then deleted. Until then it is open work, tracked by name in
+  `OPEN_MOVES` of `crates/dsig-piop/tests/law1_ast_gate.rs` (the gate checks each entry still
+  violates, so a finished move must also delete its entry).
+* **EXEMPT**: a fixed relation of a generic protocol, or a generic data type that only has the
+  shape of one. Every exemption is an exact file (or, for value types, an exact type) entry in the
+  gate with its reason, and the gate checks that each entry is needed.
+* **OK**: not constraint authoring (witness fill, public-input fill, loaders, native checkers).
+  Listed where a reader would reasonably suspect it.
+
+Line numbers are as of the commit that adds this file.
+
+## MOVE
+
+| # | file:line | names | what it constrains | Lean today |
+|---|---|---|---|---|
+| M1 | dsig-dark-coord/src/proof.rs:36-206 | `Lin`, `QuadRow`, `MulStep`, `Tape::{alloc_bit, push_row, push_eq_zero, push_lin_eq, mul}` | sparse `a(w)·b(w) = c(w)` rows; `alloc_bit` adds `w(1-w) = 0` | the format exists in Lean (`R1csLin`, `R1csQuadRow`, `R1csTape` in `Dsig/DarkCoord/ClearingR1csEmit.lean`), with row soundness lemmas (`evalR1csQuadRow_bool`, `_linEq`, `_eqZero`) |
+| M2 | dsig-dark-coord/src/proof.rs:208-265 | `Tape::permute_poseidon2`, `Tape::enforce_seal` | width-16 Poseidon2 as rows (`x·x = sq`, `sq·x = out` per S-box, linear layers folded into `Lin`); sponge seal plus 6 limb equalities to an expected digest | the permutation exists in Lean (`permute`/`PermOps`, `GuardrailDescriptor.lean:76-129`) but only as descriptor S-box gates, not as R1CS rows |
+| M3 | dsig-dark-coord/src/gadgets.rs:18-146 | trait `Sink` (`and_bit`, `or_bit`, `select_val`, `unpack_bits`, `is_zero_from_bits`, `lt_bounded`, `salt_u32_pair`), `TapeSink` | bit decomposition, boolean ops, is-zero, bounded `<` (<= 54 bits) as rows | none (`ClearSink`/`MpcSink` at 148-189 are witness-only) |
+| M4 | dsig-dark-coord/src/dark_fba.rs:417-686 | `BatchRelation::synthesize`, `impl Relation` | single-good bounded batch auction: tick and volume, surplus/slot ranking of marginal orders, per-order Poseidon2 seals, fill bounds | `compileClearingR1cs` in `ClearingR1csEmit.lean` is a different, simpler clearing (no seals, no ranking) |
+| M5 | dsig-dark-coord/src/dark_dispatch.rs:164-480 | `Local::synthesize`, `lookup_val`, `bit_eq3` | per-provider 3-period 2-bus unit commitment; backward Bellman table certifies lower bounds; seals | specs and checkers only (`Dsig/DarkCoord/DarkMechanismAndOpt.lean`), no emitter |
+| M6 | dsig-dark-coord/src/dark_dispatch.rs:574-672 | `Balance::synthesize` | aggregate bus balance across providers, packed ports, seals | none |
+| M7 | dsig-hypergraph/src/open_hypergraph.rs:43-308, 920-1005 | `Op`, `QTerm`, `Op::for_each_term`, `OpenHypergraph`, `Builder` | a second circuit IR over `F_p`: every op but `Lookup` is a degree <= 2 polynomial relation, with its own builder and provers | theory only (`Dsig/Category/HypergraphOptic.lean`), no emitter |
+| M8 | dsig-hypergraph/src/optic_adjoint.rs:74-206 | `to_optic` | derives the reverse-mode adjoint circuit of a hypergraph in Rust | none |
+| M9 | dsig-hypergraph/src/catena_lowering.rs:934-1505 | `LowerCtx::{alloc_u32_range_checked, emit_divrem, emit_less, emit_equal, lower_expr}`, `lower_catena_def` | lowers `.hex` Catena terms to circuits with Rust gadgets: `a = q·b + r`, `b - 1 - r >= 0`, 16-bit limb range checks via Shout | none |
+| M10 | dsig-hypergraph/src/cospan_hexpr.rs (whole file) | `Hexpr`, `CatenaModule`, `StrictOpenHypergraph`, `interpret_hexpr` | front end: `.hex` text to hypergraphs (the relation is whatever the text says, compiled in Rust) | none |
+| M11 | dsig-hypergraph/src/pancake_catena_weld.rs:147-170, 1077-2796, 3443-3569 | `PExp`, `Region`, `RegionBuilder`, `pan_to_region`, `catena_to_region`, `Lower::{alloc_ranged, check_range, bits_of}`, `range_table`, `lower_region_to_circuit` | Pancake/RVSDG word semantics as `F_p` circuits: 8-bit limb Shout range checks, bit decomposition, comparisons, div/rem | partial: `Dsig/Compiler/RegionDescriptor/Compile.lean` (`compileRegion`, proved) and `Dsig/Compiler/PanCatenaWeld.lean`; neither is emitted by `Main.lean`, no `.dsig.cbor` |
+| M12 | dsig-hypergraph/src/ternary_bonsai.rs:159-201, 515-924 | `construct_hadamard_hypergraph`, `prove/verify_bonsai_*` | Hadamard-1024 butterfly circuit; `y = Scale(W·R(x))`; trit validity `w(w-1)(w+1) = 0` hand-coded at 768-770 | none |
+| M13 | dsig-hypergraph/src/reverse_ad_grad.rs:39-185 | `splice`, `training_step` | SGD step circuit `(y, L, g_W, g_x, W')` | none |
+| M14 | dsig-hypergraph/src/chained_training.rs:88-158 | `chain_step` | link circuit `W_t - η·g_t - W_{t+1} = 0` | none |
+| M15 | dsig-hypergraph/src/slotted_egraph.rs:983-1100 | `extract_hypergraph` | compiles the cheapest extracted e-graph term into an `OpenHypergraph` | certificate checker only (`Dsig/Compiler/SlottedEgraph.lean`) |
+| M16 | dsig-hypergraph/tests/common/mod.rs:18-102, examples/bench.rs, examples/pancake_catena_pipeline.rs | `random_circuit`, `layered_circuit`, `recurrence` | test and bench circuits for the hypergraph provers | none; they move with M7 (or become generated fixtures) |
+| M17 | dsig-agg/src/wiring.rs:191-436 | `Call`, `Seg`, `for_each_perm`, `analyze`, `bind_statement`, `prove`/`verify` | GF(2) wiring equations of the WOTS+C/Merkle aggregate (padding, sponge chaining, digest copies, expected digests), derived in Rust from the call list | `Dsig/Emit/WotsMerkleWiring.lean` emits `dsig-piop/descriptors/wots_merkle_wiring.dsig.cbor`, but `wiring.rs:426-427` only absorbs its pin; its gates are never interpreted, and no test shows the two relations agree |
+
+M1-M6 share one obstacle: every dark-coord relation seals its ports with Poseidon2 rows (M2) and
+uses the bit gadgets (M3). Those two have to exist as Lean R1CS generators with soundness
+(rows hold implies output wires = `permute` of input wires; bits are boolean and recompose) before
+any one relation can move. M7-M16 share another: the hypergraph provers consume an
+`OpenHypergraph` value built in Rust; the move is a Lean emitter for that IR plus a pinned loader,
+after which the builders become Lean programs.
+
+## EXEMPT
+
+| file | what | why it is not authoring |
+|---|---|---|
+| dsig-keccak-gkr/src/layers.rs | Keccak-f[1600] round layers | fixed FIPS 202 permutation of the GKR coprocessor (existing entry) |
+| dsig-piop/src/protocol.rs | gate batching | descriptor interpreter: combines the loaded descriptor's gates (existing entry) |
+| dsig-piop/src/zk.rs:755 | the masked LogUp-leaf closure | descriptor interpreter (zero-knowledge path): evaluates the loaded descriptor's bus terms |
+| dsig-piop/src/logup.rs:36, 83 | `(p0 q1 + p1 q0, q0 q1)` | the fixed fractional-sum layer of the generic LogUp GKR argument |
+| dsig-ring-switch/src/prover.rs:216 | `z·b·(w1 + γ·eqt·(1 - b))` | the fixed relation of the ring-switching protocol (bit-booleanity folded into the opening) |
+| dsig-field/src/sumcheck.rs, dsig-piop/src/sumcheck.rs, dsig-binfield/src/ext.rs (`#[cfg(test)]` modules only) | random test relations | self-tests of the generic sumcheck engines against brute force; no verifier accepts them. Exempt only inside `#[cfg(test)]` modules |
+| dsig-field/src/dcbor.rs `Cbor`, dsig-piop/src/dcbor.rs `Cbor` | recursive value trees | the dCBOR codec's value type: maps and arrays of values, no arithmetic meaning. Exempt as exact (file, type) pairs |
+| dsig-vulkan/src/ffi.rs | `transmute` | Vulkan `dlsym` ABI (existing entry, transmute rule only) |
+
+## OK (suspected, not authoring)
+
+| file:line | what | note |
+|---|---|---|
+| dsig-dark-coord/src/tape_loader.rs:20-22, 316-341 | pinned loader of the Lean clearing tape (`CLEARING_R1CS_PIN`) | it constructs `QuadRow`s from the pinned bytes; it is the tape IR's loader. When M1-M6 land, `proof.rs` + `tape_loader.rs` become the tape IR home under the same rules as `IR_HOME` |
+| dsig-dark-coord/src/poseidon2.rs:14-137 | native and MPC Poseidon2 | permutation evaluation, not rows. Same width, rate, S-box, rounds and matrices as `GuardrailDescriptor.lean`; constants come from a TurboSHAKE256 XOF stream (line 28) while Lean has 150 literals. The Rust test checks 4 of the 16 KAT limbs and no test compares the constants: see open item P1 |
+| dsig-hypergraph/src/shout_lookup.rs, row_sis.rs, proofcell_catena.rs | Shout read-checking, Ajtai commitment, rewrite-certificate checker | generic protocol / checker; the tables they check come from M7-M16 |
+| dsig-certs/src/{farkas_circuit, tropical_circuit, nfa_absence}.rs | witness fill | descriptors from `CertLpDescriptors.lean`/`CertDescriptors.lean`, loaded in `dsig-certs/src/pinned.rs` |
+| dsig-certs/src/atl_tropical.rs:63-128 | `StrictBelow`, `check_before_bound` | a native mirror of `Dsig.Piop.checkBeforeBound`, not a proved relation. Its doc says it was "renamed for the workspace Law #1 lexical gate"; the shape gate does not look at names, and the type is not constraint-shaped |
+| dsig-certs/src/regex.rs, nfa_absence.rs:220-250 | regex to Glushkov NFA | builds the automaton parameter, which Lean compiles (`dsig-emit nfa`) |
+| dsig-zkstripe/src/descriptors.rs:8-17 | pinned loads of `zkstripe_{json,policy,exfil}.dsig.cbor` | emitted by `Dsig/ZkStripe/CallTree.lean` |
+| dsig-zkstripe/src/datalog.rs:228-264 | `authorization_program` | a Datalog policy evaluated in the clear, never proved; not a constraint system |
+| dsig-realcrypto/src/{sha256,aes128_gcm,p256_ecdsa}_circuit.rs | witness fill | descriptors loaded in `dsig-realcrypto/src/pinned.rs` |
+| dsig-agg/src/guardrail_envelope.rs | witness fill for `guardrail_{turn,genesis}.dsig.cbor` | emitted by `GuardrailDescriptor.lean` |
+| dsig-spine, dsig-twist, dsig-compress, dsig-whir, dsig-lattice-pcs, dsig-binfield/src/pcs.rs | generic protocol / PCS machinery | — |
+
+## Open items that are not moves
+
+* **P1 (Poseidon2 single source).** Rust derives the 150 round constants from an XOF; Lean has
+  them as literals. Nothing checks that the two lists agree, and the Rust KAT checks 4 of 16
+  output limbs. The Lean list should be the single source: emitted as a KAT, and the Rust
+  constants and full permutation checked against it.
