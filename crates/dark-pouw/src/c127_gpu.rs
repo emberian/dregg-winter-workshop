@@ -773,11 +773,11 @@ pub mod gate {
         pub tc: TensorCt,
     }
 
-    pub fn fixture(ring: &C127Ring, k1: usize) -> Fixture<'_> {
+    pub fn fixture(ring: &C127Ring, k1: usize, rank: usize) -> Fixture<'_> {
         let n = ring.n;
         let seeds = SeedSource::FixedForBenchmark(b"c127-gpu-gate");
         let fhe = C127CtCt::keygen(ring, T_PRIMES[0], RelinMode::HybridR2, &seeds);
-        let sh = LoraShape::new(n, n, 18 * k1, 8.min(n), 18 * n);
+        let sh = LoraShape::new(n, n, 18 * k1, rank.min(n), 18 * n);
         let mut st = 1u64;
         let mut gen = |len: usize| -> Vec<i8> {
             (0..len)
@@ -961,5 +961,267 @@ pub mod gate {
         g.free_key(dk_z);
         g.free_key(dk_xz);
         Ok(())
+    }
+}
+
+/// Phase timings of the device against the CPU path on the same inputs (minimum over `reps` runs each).
+pub mod bench {
+    use super::gate::Fixture;
+    use super::*;
+    use crate::c127_ctct_lora::TensorCt;
+    use crate::par::par_chunks_mut;
+
+    pub struct Row {
+        pub phase: String,
+        /// CPU wall time on this host, all worker threads.
+        pub cpu_ms: Option<f64>,
+        /// Device wall time: the driver call from entry to return (all submissions waited on).
+        pub gpu_ms: Option<f64>,
+        /// Bytes crossing the bus, for transfer rows.
+        pub bytes: Option<usize>,
+        /// Per-kernel submit-to-fence time inside the best device run: `(label, ms, dispatches)`.
+        pub kernels: Vec<(&'static str, f64, u64)>,
+    }
+
+    fn best(reps: usize, mut f: impl FnMut()) -> f64 {
+        (0..reps)
+            .map(|_| {
+                let t0 = Instant::now();
+                f();
+                t0.elapsed().as_secs_f64() * 1e3
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Minimum wall time of `f` over `reps` runs, with the kernel breakdown of the fastest run.
+    fn best_gpu(g: &mut GpuFhe, reps: usize, mut f: impl FnMut(&mut GpuFhe) -> Result<(), String>) -> Result<(f64, Vec<(&'static str, f64, u64)>), String> {
+        let mut out = (f64::INFINITY, Vec::new());
+        for _ in 0..reps {
+            g.prof = Profile::default();
+            let t0 = Instant::now();
+            f(g)?;
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            if ms < out.0 {
+                out = (ms, g.prof.0.iter().map(|(k, v)| (*k, v.0, v.1)).collect());
+            }
+        }
+        Ok(out)
+    }
+
+    fn free_qp(g: &mut GpuFhe, u: DevQp) {
+        let [u0, u1] = u;
+        u0.into_iter().chain(u1).for_each(|v| g.free(v));
+    }
+
+    /// Runs every phase on the CPU and, when `g` is given, on the device. `key_switch = false` keeps only the
+    /// tensor phases (for contraction lengths whose key-switch inputs are the same as any other).
+    pub fn run(mut g: Option<&mut GpuFhe>, fx: &Fixture, reps: usize, key_switch: bool) -> Result<Vec<Row>, String> {
+        let fhe = &fx.fhe;
+        let ring = fhe.ring;
+        let n = ring.n;
+        let mut rows: Vec<Row> = Vec::new();
+        let mut push = |phase: &str, cpu: Option<f64>, gpu: Option<(f64, Vec<(&'static str, f64, u64)>)>, bytes: Option<usize>| {
+            let (gpu_ms, kernels) = gpu.map_or((None, Vec::new()), |(m, k)| (Some(m), k));
+            rows.push(Row { phase: phase.into(), cpu_ms: cpu, gpu_ms, bytes, kernels });
+        };
+        macro_rules! gpu {
+            ($f:expr) => {
+                match g.as_deref_mut() {
+                    Some(g) => Some(best_gpu(g, reps, $f)?),
+                    None => None,
+                }
+            };
+        }
+
+        // Stage tensors on device-resident operands.
+        let kdim = fx.ct_x.k;
+        let ct_bytes = 2 * 2 * L * kdim * ring.rlen() * 8;
+        let dev_cts = match g.as_deref_mut() {
+            Some(g) => Some((g.upload_rvec(&fx.ct_x)?, g.upload_rvec(&fx.ct_a)?)),
+            None => None,
+        };
+        let up = gpu!(|g| {
+            let (x, a) = (g.upload_rvec(&fx.ct_x)?, g.upload_rvec(&fx.ct_a)?);
+            g.free_rvec(x);
+            g.free_rvec(a);
+            Ok(())
+        });
+        push(&format!("upload two operand ciphertexts (K_1 = {kdim})"), None, up, Some(ct_bytes));
+        let cpu = best(reps, || drop(fhe.tensor(&fx.ct_x, &fx.ct_a)));
+        let gp = gpu!(|g| {
+            let (x, a) = dev_cts.as_ref().unwrap();
+            let c = g.tensor(x, a)?;
+            c.into_iter().flatten().for_each(|v| g.free(v));
+            Ok(())
+        });
+        push(&format!("tensor (2n x {kdim} x 2n per prime and slot)"), Some(cpu), gp, None);
+        let cpu = best(reps, || drop(fhe.tensor_rank(&fx.ct_x, &fx.ct_a, fx.r)));
+        let gp = gpu!(|g| {
+            let (x, a) = dev_cts.as_ref().unwrap();
+            let (c01, c23) = g.tensor_rank(x, a, fx.r)?;
+            c01.into_iter().chain(c23).flatten().for_each(|v| g.free(v));
+            Ok(())
+        });
+        push(&format!("tensor_rank (2n x {kdim} x (n + {}) per prime and slot)", fx.r), Some(cpu), gp, None);
+        if let (Some(g), Some((x, a))) = (g.as_deref_mut(), dev_cts) {
+            g.free_rvec(x);
+            g.free_rvec(a);
+        }
+        if !key_switch {
+            return Ok(rows);
+        }
+
+        // Transforms of one R2 component (prime 0).
+        let pr = &ring.pr[0];
+        let mut v = fx.tc.c[2][0].clone();
+        let dv = match g.as_deref_mut() {
+            Some(g) => Some(g.upload(&v)?),
+            None => None,
+        };
+        for (name, cols, inverse) in [("NTT rows", false, false), ("NTT columns", true, false), ("INTT columns", true, true), ("INTT rows", false, true)] {
+            let cpu = best(reps, || if cols { pr.ntt_cols(&mut v, inverse) } else { pr.ntt_rows(&mut v, inverse) });
+            let gp = gpu!(|g| g.ntt("ntt", 0, dv.as_ref().unwrap(), cols, inverse));
+            push(&format!("{name}, one R2 component"), Some(cpu), gp, None);
+        }
+        let cpu = best(reps, || pr.slot_apply(false, &mut v, n * n));
+        let gp = gpu!(|g| g.slot("slot", 0, dv.as_ref().unwrap(), n * n, false));
+        push("slot transform, one R2 component", Some(cpu), gp, None);
+        let cpu = best(reps, || ring.fwd_r2(0, &mut v));
+        let gp = gpu!(|g| g.fwd(0, Shape::R2, dv.as_ref().unwrap()));
+        push("fwd_r2 (slot + rows + columns), one R2 component", Some(cpu), gp, None);
+        let cpu = best(reps, || ring.inv_r2(0, &mut v));
+        let gp = gpu!(|g| g.inv(0, Shape::R2, dv.as_ref().unwrap()));
+        push("inv_r2, one R2 component", Some(cpu), gp, None);
+        let (k_z, k_xz) = (fhe.keys.k_z.as_ref().expect("HybridR2 keys"), &fhe.keys.k_xz);
+        let rows_r2 = ring.r2len() / n;
+        let cpu = best(reps, || par_chunks_mut(&mut v, n, |row, dst| k_xz.a_rows(ring, 0, 0, row, dst)));
+        let gp = gpu!(|g| g.expand_a(&k_xz.seed_a, 0, 0, 0, rows_r2, dv.as_ref().unwrap()));
+        push("key a-half expansion from seed, one (digit, prime)", Some(cpu), gp, None);
+        if let (Some(g), Some(dv)) = (g.as_deref_mut(), dv) {
+            g.free(dv);
+        }
+        drop(v);
+
+        // Transfers.
+        let comp_bytes = ring.r2len() * 8;
+        let dkeys = match g.as_deref_mut() {
+            Some(g) => {
+                g.prof = Profile::default();
+                let t0 = Instant::now();
+                let keys = (g.upload_key(k_z)?, g.upload_key(k_xz)?);
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                push("upload b halves of both R2 keys (once per key set)", None, Some((ms, Vec::new())), Some(2 * L * (L + 1) * comp_bytes));
+                Some(keys)
+            }
+            None => None,
+        };
+        let dc: Option<[Vec<DVec>; 4]> = match g.as_deref_mut() {
+            Some(g) => {
+                let mut c: [Vec<DVec>; 4] = Default::default();
+                for (dst, src) in c.iter_mut().zip(&fx.tc.c) {
+                    for v in src {
+                        dst.push(g.upload(v)?);
+                    }
+                }
+                Some(c)
+            }
+            None => None,
+        };
+        let up = gpu!(|g| {
+            for (dst, src) in dc.as_ref().unwrap().iter().zip(&fx.tc.c) {
+                for (d, v) in dst.iter().zip(src) {
+                    g.write(d, v)?;
+                }
+            }
+            Ok(())
+        });
+        push("upload tensor ciphertext (4 components x 2 primes)", None, up, Some(4 * L * comp_bytes));
+        let down = gpu!(|g| {
+            for d in dc.as_ref().unwrap()[..2].iter().flatten() {
+                g.download(d)?;
+            }
+            Ok(())
+        });
+        push("download relinearized ciphertext (2 components x 2 primes)", None, down, Some(2 * L * comp_bytes));
+
+        // Key-switch phases on device-resident data.
+        let mut cpu_digits = Vec::new();
+        let cpu = best(reps, || cpu_digits = fhe.mod_up(&fx.tc.c[2], Shape::R2));
+        let gp = gpu!(|g| {
+            let d = g.mod_up(&dc.as_ref().unwrap()[2], Shape::R2)?;
+            g.free_digits(d);
+            Ok(())
+        });
+        push("mod_up of one R2 component pair (2 digits x 3 primes)", Some(cpu), gp, None);
+        let mut cpu_u = fhe.zero_qp(Shape::R2);
+        fhe.ks_acc_r2key(&cpu_digits, k_z, &mut cpu_u);
+        let cpu = best(reps, || fhe.ks_acc_r2key(&cpu_digits, k_z, &mut cpu_u));
+        drop(cpu_digits);
+        match g.as_deref_mut() {
+            Some(g) => {
+                let (c2, dk) = (&dc.as_ref().unwrap()[2], &dkeys.as_ref().unwrap().0);
+                let digits = g.mod_up(c2, Shape::R2)?;
+                let u = g.alloc_qp(ring.r2len())?;
+                let whole = g.tile_rows;
+                let mut tiles = vec![whole];
+                for t in [2048usize, 256, 32] {
+                    if t < whole.min(rows_r2) {
+                        tiles.push(t);
+                    }
+                }
+                for (idx, t) in tiles.into_iter().enumerate() {
+                    g.tile_rows = t;
+                    let gp = best_gpu(g, reps, |g| g.ks_acc_r2key(c2, &digits, dk, &u, true))?;
+                    push(
+                        &format!("key inner product, one R2 key, a-half streamed from seed (tiles of {} rows)", t.min(rows_r2)),
+                        (idx == 0).then_some(cpu),
+                        Some(gp),
+                        None,
+                    );
+                }
+                g.tile_rows = whole;
+                g.free_digits(digits);
+                free_qp(g, u);
+            }
+            None => push("key inner product, one R2 key, a-half streamed from seed", Some(cpu), None, None),
+        }
+        let cpu = {
+            let clones: Vec<_> = (0..reps).map(|_| cpu_u.clone()).collect();
+            let mut it = clones.into_iter();
+            best(reps, || drop(fhe.mod_down_pair(it.next().unwrap(), Shape::R2)))
+        };
+        drop(cpu_u);
+        let gp = gpu!(|g| {
+            let u = g.alloc_qp(ring.r2len())?;
+            let d = g.mod_down_pair(u, Shape::R2, fhe.t())?;
+            free_qp(g, d);
+            Ok(())
+        });
+        push("mod_down of an accumulator pair (2 components x 3 primes)", Some(cpu), gp, None);
+        let cpu = best(reps, || drop(fhe.relin_accumulate(&fx.tc.c[2], &fx.tc.c[3])));
+        let gp = gpu!(|g| {
+            let (c, k) = (dc.as_ref().unwrap(), dkeys.as_ref().unwrap());
+            let u = g.relin_accumulate(&c[2], &c[3], &k.0, &k.1)?;
+            free_qp(g, u);
+            Ok(())
+        });
+        push("relin_accumulate (2 mod_up + 2 key inner products)", Some(cpu), gp, None);
+        let cpu = {
+            let clones: Vec<_> = (0..reps).map(|_| TensorCt { c: fx.tc.c.clone() }).collect();
+            let mut it = clones.into_iter();
+            best(reps, || drop(fhe.relinearize(it.next().unwrap())))
+        };
+        let gp = gpu!(|g| {
+            let (c, k) = (dc.as_ref().unwrap(), dkeys.as_ref().unwrap());
+            g.relinearize(c, &k.0, &k.1, fhe.t())
+        });
+        push("relinearize, device-resident (relin_accumulate + mod_down pair + add)", Some(cpu), gp, None);
+        if let (Some(g), Some(c), Some((ka, kb))) = (g.as_deref_mut(), dc, dkeys) {
+            c.into_iter().flatten().for_each(|v| g.free(v));
+            g.free_key(ka);
+            g.free_key(kb);
+            g.trim();
+        }
+        Ok(rows)
     }
 }
