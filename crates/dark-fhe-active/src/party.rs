@@ -174,7 +174,8 @@ impl Custodian {
         let ctx = self.batch.ok_or(Reject::Shape)?;
         let delta = self.loaded()?.plan.jr.delta();
         let e = [next(self.me), prev(self.me)].map(|c| coheld::noise_component(&self.seeds[c], &ctx, self.me, self.k));
-        let msg = coheld::body_share(self.me, &ctx, &Self::a_of(&ctx), &self.s, self.k, delta, &self.x_own, [&e[0], &e[1]]);
+        let pi = [coheld::body_mask(&self.seeds[prev(self.me)], &ctx, self.me, self.k), coheld::body_mask(&self.seeds[next(self.me)], &ctx, next(self.me), self.k)];
+        let msg = coheld::body_share(self.me, &ctx, &Self::a_of(&ctx), &self.s, self.k, delta, &self.x_own, [&e[0], &e[1]], [&pi[0], &pi[1]]);
         self.own_body = Some(msg.clone());
         Ok(msg)
     }
@@ -197,7 +198,8 @@ impl Custodian {
         let peer = self.peer(msg.owner)?;
         let (Some(fp), Some(key)) = (&peer.fp, &peer.fp_key) else { return Err(Reject::Shape) };
         let e = coheld::noise_component(&self.seeds[msg.owner], &ctx, msg.owner, self.k);
-        Ok(coheld::body_half(fp, key, &Self::a_of(&ctx), ctx.t, self.loaded()?.plan.jr.delta(), peer.x_comp.as_deref(), &e))
+        let mask_c = coheld::body_mask_part(&self.seeds[msg.owner], &ctx, msg.owner, self.me, self.k);
+        Ok(coheld::body_half(fp, key, &Self::a_of(&ctx), ctx.t, self.loaded()?.plan.jr.delta(), peer.x_comp.as_deref(), &e, &mask_c))
     }
 
     pub fn admit_body(&mut self, msg: BodyShare, my_half: &[u64], peer_half: &[u64]) -> Result<(), Reject> {

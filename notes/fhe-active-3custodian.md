@@ -41,9 +41,11 @@ Every value the `Q5` side feeds into decryption is fixed by public data or by da
 
 Nothing in steps 1 to 5 is a value a single custodian alone knows. Each check's outcome is a function of the deviation only: the fingerprint residual is `e key` (`fingerprint_residual_indep`), a nonzero `e` passes with probability at most `229^-8 < 2^-62` (`fingerprint_tau8_forgery_f229`, `crt5_nonzero`), and the MAC and root checks are algebraic in the error. Freivalds after decryption stays as defence in depth.
 
+**Body masks.** Owner `p` publishes `B_p + pi_p - pi_{next(p)}`, with `pi_p` uniform from the pair `{p, prev(p)}`. The masks cancel in the ciphertext. Without them, `next(p)` knows the message component of `B_p` and could strip `B_p` to `A T_{p,prev} + e_{p,prev}`: a Matrix-LWE sample of a key component it does not hold, with one noise component, weaker than the ciphertext itself. (This was found in review.) With them, every published body share carries a uniform mask from a pair the viewer is not in.
+
 **What each custodian sees.**
 - One re-randomised message component of `prev`, which is uniform to it.
-- Every body share and every partial decryption. Each `d_p` is masked by a component it does not hold.
+- Every body share and every partial decryption. Each is masked by a component it does not hold (`pi` for bodies, `rho` for partial decryptions).
 - The other co-holder's fingerprint halves. These equal the published tag minus its own half, so they add nothing.
 - `V`, which is uniform to it, because it lacks the mask of the pair it is not in.
 - Masked openings inside the verified gates.
@@ -117,7 +119,7 @@ The 3-custodian protocol no longer needs it (section 3). It remains the right to
 ## 7. Open
 
 - **Mode B wiring is not committed yet.** It touches `modeb.rs`, `mpc.rs` and the main `.rs`, which carry the malicious-security lane's uncommitted Freivalds hunks. It waits for that lane.
-- **Selective failure inside the verified gates (MPC side, reported to that lane).**
+- **Selective failure inside the verified gates (MPC side, reported to that lane).** This affects the wrap decode of step 5 too. `trunc_v` returns the first dealer's run and only checks `delta^3 = delta` against the second. A first dealer that adds 1 to both floor parts (MACs consistent) makes the residual `c1 - c2 - 1`, which aborts exactly when `c1 = 0, c2 = 1`. Both carries depend on the input's low bits, so the abort probability depends on the phase. The fix belongs in `trunc_v` (an exact check of both runs).
   - A truncation dealer that tampers only `F_lo` (not `F_hi`) changes the output iff the opened `z' < H`. Knowing its mask `u`, it thereby chooses a threshold on the secret `x`, so the dual check's abort leaks one comparison bit.
   - The `trunc_mod` unwrap dealer has the same shape. It feeds the message components, so a data-dependent error there makes the message check abort data-dependently.
   - `poly_eval` without sacrifice (the decryption carry in `modeb.rs`) lets a tuple dealer make the error vanish on chosen inputs.
