@@ -49,6 +49,9 @@ use dark_nonlin::vec_spline3pc::{
 };
 use dark_pouw::par::par_map;
 
+#[path = "dealerfree.rs"]
+mod dealerfree;
+
 pub const STAT_BITS: u32 = 40;
 
 /// Additive error a deviating custodian injects in the malicious-custodian suite.
@@ -155,6 +158,10 @@ pub struct Party {
     pub reauthed: u64,
     /// Malicious-dealer test: blend the first key of this custodian's first dealt spline call.
     pub tamper_onehot: bool,
+    /// Generate spline masks and `DPF` keys with `dark_nonlin::dpf_dkg3` instead of the dealer ([`dealerfree`]).
+    pub dealer_free: bool,
+    /// Wall-clock spent in dealer-free correlation generation (ms).
+    pub dkg_ms: f64,
     /// Malicious-custodian test: deviate once at the first opportunity of this step class.
     pub tamper: Option<String>,
     tamper_fired: bool,
@@ -186,6 +193,8 @@ impl Party {
             sacrificed: 0,
             reauthed: 0,
             tamper_onehot: false,
+            dealer_free: false,
+            dkg_ms: 0.0,
             tamper: None,
             tamper_fired: false,
         }
@@ -669,76 +678,85 @@ impl Party {
 
         let (c, d, a, b, sh) = self.unwrap_core(x, Some(&xa.m), P61, 1u64 << val, None);
         let me = self.id;
-        if me == d {
-            // Keys, masks and check tuples, chunk-parallel from per-chunk streams.
-            let pa = self.pair[a];
-            let pb = self.pair[b];
-            let own = self.own;
-            let g = &self.ggm;
-            let tamper = std::mem::replace(&mut self.tamper_onehot, false);
-            let per: Vec<(Vec<u8>, Vec<u8>)> = par_map(chunks, |ch| {
-                let mut sa = Stream::new(&pa, "spline/a", (c << 20) | ch as u64);
-                let mut sb = Stream::new(&pb, "spline/b", (c << 20) | ch as u64);
-                let mut so = Stream::new(&own, "spline/own", (c << 20) | ch as u64);
-                let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
-                for i in ch * CH..((ch + 1) * CH).min(n) {
-                    let (r_a, r_b) = (sa.u128() & rmask, sb.u128() & rmask);
-                    let (seed_a, seed_b) = (sa.seed16(), sb.seed16());
-                    let r_full = ((r_a + r_b) & rmask) as u32;
-                    let (mut ka, _kb) = vspline_deal(g, tab(i), r_full, seed_a, seed_b);
-                    if tamper && i == 0 {
-                        // (1 - delta) e_alpha + delta e_{alpha+1}: unit sum unchanged.
-                        let kk = tab(i).buckets();
-                        let alpha = (kk - (r_full >> tab(i).frac_bits) as usize) & (kk - 1);
-                        blend_adjacent_leaf_slots(&mut ka, alpha, 0x1234_5678);
-                    }
-                    let cw = ka.cw_bytes();
-                    to_a.extend_from_slice(&cw);
-                    to_b.extend_from_slice(&cw);
-                    let (xx, yy) = (so.fp(), so.fp());
-                    let ta = CheckTupleShare { x: sa.fp(), xx: sa.fp(), y: sa.fp(), xy: sa.fp() };
-                    let full = check_tuple_shares(xx, yy, [ta.x, ta.xx, ta.y, ta.xy]);
-                    for v in [full[1].x, full[1].xx, full[1].y, full[1].xy] {
-                        to_b.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                (to_a, to_b)
-            });
-            let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
-            for (x_a, x_b) in per {
-                to_a.extend_from_slice(&x_a);
-                to_b.extend_from_slice(&x_b);
-            }
-            self.net.exchange(vec![(a, to_a), (b, to_b)], &[], Traffic::Offline);
-            return (vec![0u64; n], d);
-        }
-        let sh = sh.unwrap();
-        let other = if me == a { b } else { a };
-        let cws = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
         let stride_b = kb_cw + 32;
         let my_stride = if me == a { kb_cw } else { stride_b };
-        assert_eq!(cws.len(), n * my_stride);
-        // Masks and roots from the pair stream with the dealer (same order as the dealer).
-        let pd = self.pair[d];
-        let lbl = if me == a { "spline/a" } else { "spline/b" };
-        let per: Vec<Vec<(u128, [u8; 16], CheckTupleShare)>> = par_map(chunks, |ch| {
-            let mut s = Stream::new(&pd, lbl, (c << 20) | ch as u64);
-            (ch * CH..((ch + 1) * CH).min(n))
-                .map(|i| {
-                    let r = s.u128() & rmask;
-                    let seed = s.seed16();
-                    let t = if me == a {
-                        CheckTupleShare { x: s.fp(), xx: s.fp(), y: s.fp(), xy: s.fp() }
-                    } else {
-                        let o = i * my_stride + kb_cw;
-                        let v: Vec<u64> = (0..4).map(|k| u64::from_le_bytes(cws[o + 8 * k..o + 8 * k + 8].try_into().unwrap())).collect();
-                        CheckTupleShare { x: v[0], xx: v[1], y: v[2], xy: v[3] }
-                    };
-                    (r, seed, t)
-                })
-                .collect()
-        });
-        let corr: Vec<(u128, [u8; 16], CheckTupleShare)> = per.into_iter().flatten().collect();
+        let (cws, corr) = if self.dealer_free {
+            match self.spline_corr_dealer_free(t0, n, c, d, a, b, kb_cw) {
+                None => return (vec![0u64; n], d),
+                Some(x) => x,
+            }
+        } else {
+            if me == d {
+                // Keys, masks and check tuples, chunk-parallel from per-chunk streams.
+                let pa = self.pair[a];
+                let pb = self.pair[b];
+                let own = self.own;
+                let g = &self.ggm;
+                let tamper = std::mem::replace(&mut self.tamper_onehot, false);
+                let per: Vec<(Vec<u8>, Vec<u8>)> = par_map(chunks, |ch| {
+                    let mut sa = Stream::new(&pa, "spline/a", (c << 20) | ch as u64);
+                    let mut sb = Stream::new(&pb, "spline/b", (c << 20) | ch as u64);
+                    let mut so = Stream::new(&own, "spline/own", (c << 20) | ch as u64);
+                    let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
+                    for i in ch * CH..((ch + 1) * CH).min(n) {
+                        let (r_a, r_b) = (sa.u128() & rmask, sb.u128() & rmask);
+                        let (seed_a, seed_b) = (sa.seed16(), sb.seed16());
+                        let r_full = ((r_a + r_b) & rmask) as u32;
+                        let (mut ka, _kb) = vspline_deal(g, tab(i), r_full, seed_a, seed_b);
+                        if tamper && i == 0 {
+                            // (1 - delta) e_alpha + delta e_{alpha+1}: unit sum unchanged.
+                            let kk = tab(i).buckets();
+                            let alpha = (kk - (r_full >> tab(i).frac_bits) as usize) & (kk - 1);
+                            blend_adjacent_leaf_slots(&mut ka, alpha, 0x1234_5678);
+                        }
+                        let cw = ka.cw_bytes();
+                        to_a.extend_from_slice(&cw);
+                        to_b.extend_from_slice(&cw);
+                        let (xx, yy) = (so.fp(), so.fp());
+                        let ta = CheckTupleShare { x: sa.fp(), xx: sa.fp(), y: sa.fp(), xy: sa.fp() };
+                        let full = check_tuple_shares(xx, yy, [ta.x, ta.xx, ta.y, ta.xy]);
+                        for v in [full[1].x, full[1].xx, full[1].y, full[1].xy] {
+                            to_b.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    (to_a, to_b)
+                });
+                let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
+                for (x_a, x_b) in per {
+                    to_a.extend_from_slice(&x_a);
+                    to_b.extend_from_slice(&x_b);
+                }
+                self.net.exchange(vec![(a, to_a), (b, to_b)], &[], Traffic::Offline);
+                return (vec![0u64; n], d);
+            }
+            let cws = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
+
+            // Masks and roots from the pair stream with the dealer (same order as the dealer).
+            let pd = self.pair[d];
+            let lbl = if me == a { "spline/a" } else { "spline/b" };
+            let per: Vec<Vec<(u128, [u8; 16], CheckTupleShare)>> = par_map(chunks, |ch| {
+                let mut s = Stream::new(&pd, lbl, (c << 20) | ch as u64);
+                (ch * CH..((ch + 1) * CH).min(n))
+                    .map(|i| {
+                        let r = s.u128() & rmask;
+                        let seed = s.seed16();
+                        let t = if me == a {
+                            CheckTupleShare { x: s.fp(), xx: s.fp(), y: s.fp(), xy: s.fp() }
+                        } else {
+                            let o = i * my_stride + kb_cw;
+                            let v: Vec<u64> = (0..4).map(|k| u64::from_le_bytes(cws[o + 8 * k..o + 8 * k + 8].try_into().unwrap())).collect();
+                            CheckTupleShare { x: v[0], xx: v[1], y: v[2], xy: v[3] }
+                        };
+                        (r, seed, t)
+                    })
+                    .collect()
+            });
+            let corr: Vec<(u128, [u8; 16], CheckTupleShare)> = per.into_iter().flatten().collect();
+            (cws, corr)
+        };
+        assert_eq!((cws.len(), corr.len()), (n * my_stride, n));
+        let sh = sh.unwrap();
+        let other = if me == a { b } else { a };
         // Masked ring opening.
         let my_ring: Vec<u64> = (0..n)
             .map(|i| {

@@ -15,7 +15,8 @@
 //! - Mode B: as Mode A, but `out_proj` is outsourced to a fourth OS process (miner) as a `Q5` Matrix-LWE
 //!   `Dark-PoUW` job ([`modeb`]).
 //!
-//! Usage: `bonsai27b_full_layer0_3proc [--mode a|b|both] [--threads N] [--t N] [--trace] [--json PATH]`
+//! Usage: `bonsai27b_full_layer0_3proc [--mode a|b|both] [--threads N] [--t N] [--trace] [--dealer-free] [--json PATH]`
+//! (`--dealer-free`: spline masks and `DPF` keys from `dark_nonlin::dpf_dkg3`, see `bonsai27b_full_layer0_3proc/dealerfree.rs`)
 //! `bonsai27b_full_layer0_3proc --suite [--t N] [--json PATH]` runs the malicious-custodian suite: one OS-process
 //! run per deviation class with the real checks, and one with the checks it targets disabled.
 //! Model directory: `$BONSAI27B_DIR`, else `$HOME/hfhss/models/Ternary-Bonsai-2.5-27B`.
@@ -89,6 +90,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let mut p = Party::new(net, pair, urandom32());
     p.tamper_onehot = args.iter().any(|a| a == "--tamper-onehot") && id == 0;
     p.tamper = arg(args, "--tamper");
+    p.dealer_free = args.iter().any(|a| a == "--dealer-free");
     match arg(args, "--weaken").as_deref() {
         None => {}
         Some("mac") => p.checks = Checks { mac: false, sacrifice: true },
@@ -136,7 +138,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"one_hot_checked_gates_as_evaluator\":{},\
-\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\
+\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"dkg_ms\":{:.1},\
 \"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
         p.spline_gates,
         p.one_hot_gates,
@@ -145,6 +147,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         p.reauthed,
         p.tamper.clone().unwrap_or_default(),
         p.tamper_fired(),
+        p.dealer_free,
+        p.dkg_ms,
         p.ggm.backend(),
         peer.iter().map(|(s, r)| format!("{{\"sent\":{s},\"recv\":{r}}}")).collect::<Vec<_>>().join(","),
         p.net.client.sent,
@@ -204,6 +208,8 @@ fn ref_stage(r: &RefOut, name: &str) -> Option<Vec<f32>> {
 #[derive(Clone, Default)]
 struct RunCfg {
     tamper_onehot: bool,
+    /// Spline correlations from `dark_nonlin::dpf_dkg3` instead of the dealer.
+    dealer_free: bool,
     tamper: Option<(String, usize)>,
     weaken: Option<String>,
 }
@@ -244,6 +250,9 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         }
         if cfg.tamper_onehot {
             c.arg("--tamper-onehot");
+        }
+        if cfg.dealer_free {
+            c.arg("--dealer-free");
         }
         if let Some((class, who)) = &cfg.tamper {
             if *who == i {
@@ -468,6 +477,7 @@ fn client_main(args: &[String]) -> Result<(), String> {
     };
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(3);
     let trace = args.iter().any(|a| a == "--trace");
+    let dealer_free = args.iter().any(|a| a == "--dealer-free");
     let json_path = arg(args, "--json").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/bonsai27b_full_layer0_3proc.json"));
     let dir = model_dir();
     dark_pouw::par::set_num_threads(threads.max(4));
@@ -516,7 +526,7 @@ fn client_main(args: &[String]) -> Result<(), String> {
         println!("== mode {mode}: spawning {} processes", if mode == "b" { 4 } else { 3 });
         // `--deviate CLASS:CUSTODIAN[:WEAKEN]` runs one malicious-custodian configuration instead of the honest one.
         let cfg = match arg(args, "--deviate") {
-            None => RunCfg::default(),
+            None => RunCfg { dealer_free, ..Default::default() },
             Some(sp) => {
                 let f: Vec<&str> = sp.split(':').collect();
                 RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), ..Default::default() }
@@ -553,9 +563,10 @@ fn client_main(args: &[String]) -> Result<(), String> {
         *tag_counts.entry(i).or_insert(0usize) += 1;
     }
     let json = format!(
-        "{{\n\"benchmark\":\"bonsai27b_full_layer0_3proc\",\n\"model\":\"Ternary-Bonsai-2.5-27B layer 0 (Gated-DeltaNet + SwiGLU), real weights\",\n\"prompt\":{:?},\n\"tokens\":{t},\n\"distinct_tokens\":{},\n\"processes\":\"client + 3 custodian OS processes (self-exec) over UnixStream; mode b adds a miner process\",\n\"threads_per_process\":{threads},\n\"trace_openings_to_client\":{trace},\n\"reference\":\"f64 forward of the same weights (transformers Qwen3_5GatedDeltaNet semantics, recurrent gated delta rule)\",\n\"reference_ms\":{ref_ms:.1},\n\"malicious_dealer_onehot_test\":{{\"tokens\":{},\"blended_key\":\"(1-delta) e_alpha + delta e_alpha+1, unit sum preserved\",\"rejected_by_custodians\":{tamper_rejected}}},\n\"modes\":[\n{}\n]\n}}\n",
+        "{{\n\"benchmark\":\"bonsai27b_full_layer0_3proc\",\n\"model\":\"Ternary-Bonsai-2.5-27B layer 0 (Gated-DeltaNet + SwiGLU), real weights\",\n\"prompt\":{:?},\n\"tokens\":{t},\n\"distinct_tokens\":{},\n\"processes\":\"client + 3 custodian OS processes (self-exec) over UnixStream; mode b adds a miner process\",\n\"threads_per_process\":{threads},\n\"trace_openings_to_client\":{trace},\n\"reference\":\"f64 forward of the same weights (transformers Qwen3_5GatedDeltaNet semantics, recurrent gated delta rule)\",\n\"reference_ms\":{ref_ms:.1},\n\"spline_correlations\":\"{}\",\n\"malicious_dealer_onehot_test\":{{\"tokens\":{},\"blended_key\":\"(1-delta) e_alpha + delta e_alpha+1, unit sum preserved\",\"rejected_by_custodians\":{tamper_rejected}}},\n\"modes\":[\n{}\n]\n}}\n",
         PROMPT,
         tag_counts.len(),
+        if dealer_free { "dealer-free (dark_nonlin::dpf_dkg3; the call's dealer is the helper and deals only the one-hot check tuples)" } else { "rotating dealer" },
         t.min(4),
         modes_json.join(",\n"),
     );

@@ -47,6 +47,12 @@ const S: usize = VDPF_LEAF_SLOTS;
 pub trait Chan3 {
     fn send(&mut self, to: usize, msg: Vec<u8>);
     fn recv(&mut self, from: usize) -> Vec<u8>;
+    /// Simultaneous exchange with `peer`. Transports whose writes block until the peer reads (sockets) must
+    /// override this so both directions progress at once.
+    fn swap(&mut self, peer: usize, msg: Vec<u8>) -> Vec<u8> {
+        self.send(peer, msg);
+        self.recv(peer)
+    }
 }
 
 /// Table shape the correlation is generated for.
@@ -390,9 +396,7 @@ impl Ev {
 
     /// One simultaneous exchange with the other evaluator.
     fn swap(&self, chan: &mut impl Chan3, msg: Vec<u8>) -> Vec<u8> {
-        let p = self.peer();
-        chan.send(p, msg);
-        chan.recv(p)
+        chan.swap(self.peer(), msg)
     }
 
     /// Commodity bit products: `x_i y_i` shares in `Z_{2^64}` (all bits) and `Fp61` (first `fp_bits`).
