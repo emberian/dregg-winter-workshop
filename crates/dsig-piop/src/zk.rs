@@ -943,26 +943,27 @@ pub fn prove_zk(
     let libra_whir_proof = opened.next().expect("Libra opening");
     let psi_whir_proof = opened.next();
     memstat::phase("zk/whir-open");
-    if memstat::ENABLED {
-        eprint!("{}", memstat::report());
-    }
 
-    let keccak = crate::oracle::Claims::new(desc).keccak;
-    Ok((
-        ZkPiopProof {
-            table_commits,
-            libra_commit,
-            psi_commit,
-            zerochecks,
-            inv_checks,
-            channel_check,
-            unreferenced_evals,
-            table_whir_proofs,
-            libra_whir_proof,
-            psi_whir_proof,
-        },
-        keccak,
-    ))
+    let proof = ZkPiopProof {
+        table_commits,
+        libra_commit,
+        psi_commit,
+        zerochecks,
+        inv_checks,
+        channel_check,
+        unreferenced_evals,
+        table_whir_proofs,
+        libra_whir_proof,
+        psi_whir_proof,
+    };
+    if memstat::ENABLED {
+        // The digest pins the proof bytes under a seeded `rng`, so a memory refactor that keeps
+        // it is a no-op on the transcript and on every value the proof carries.
+        let bytes = proof.to_bytes();
+        let digest: String = dsig_field::keccak::keccak256(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        eprint!("{}memstat proof {} bytes keccak256 {digest}\n", memstat::report(), bytes.len());
+    }
+    Ok((proof, crate::oracle::Claims::new(desc).keccak))
 }
 
 /// Verify an end-to-end HVZK proof (`Libra` + column blinding + HVZK `dsig-whir`) against `public`,
