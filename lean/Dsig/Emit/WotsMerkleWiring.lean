@@ -416,6 +416,8 @@ private def dropGate (d : CanonicalDescriptor) (n : String) : CanonicalDescripto
 def wotsMerkleWiringMutants : List (String × CanonicalDescriptor) :=
   [("wots_merkle_wiring_tooth_no_digest_copy",
       { wotsMerkleWiringDescriptor with linmemBuses := [spongeCopyBus] }),
+   ("wots_merkle_wiring_tooth_no_sponge_copy",
+      { wotsMerkleWiringDescriptor with linmemBuses := [digestCopyBus] }),
    ("wots_merkle_wiring_tooth_no_root_bit", dropGate wotsMerkleWiringDescriptor "root_bit"),
    ("wots_merkle_wiring_tooth_no_sponge_xor", dropGate wotsMerkleWiringDescriptor "sponge_xor"),
    ("wots_merkle_wiring_tooth_no_block_bool", dropGate wotsMerkleWiringDescriptor "kin_block_bool")]
@@ -451,6 +453,17 @@ def forgedSpongeWit : TableAssignment := fun tbl col r =>
     descriptorSat (dropGate (compileWotsMerkleWiringDescriptor 1) "sponge_xor") forgedSpongePub
         forgedSpongeWit = true ∧
     descriptorSat (compileWotsMerkleWiringDescriptor 1) forgedSpongePub forgedSpongeWit = false := by
+  decide
+
+/-- The same continuation row with `prev = 1`: it satisfies the gates, but `sponge_copy` pops
+    `prev = 1` against the pushed output bit `0`. -/
+def unlinkedSpongeWit : TableAssignment := fun tbl col r =>
+  if tbl == "kin" && r == 0 && (col == "bit" || col == "prev") then Fp61.ofNat 1 else Fp61.ofNat 0
+
+#tooth tooth_wots_merkle_unlinked_continuation_rejected :
+    descriptorSat { compileWotsMerkleWiringDescriptor 1 with linmemBuses := [digestCopyBus] }
+        forgedSpongePub unlinkedSpongeWit = true ∧
+    descriptorSat (compileWotsMerkleWiringDescriptor 1) forgedSpongePub unlinkedSpongeWit = false := by
   decide
 
 end Dsig.Emit

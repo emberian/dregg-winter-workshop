@@ -1068,6 +1068,8 @@ mod tests {
 
     const NO_DIGEST_COPY: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_tooth_no_digest_copy.dsig.cbor");
     const NO_DIGEST_COPY_PIN: &str = "ba03f91f552eba0b3392cdb205335b3e5618428df3935253036148399fe7e553";
+    const NO_SPONGE_COPY: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_tooth_no_sponge_copy.dsig.cbor");
+    const NO_SPONGE_COPY_PIN: &str = "f8322d241072eaae3f080f2d204d1013c286244f3dca6e04eba3812fbd139a09";
     const NO_ROOT_BIT: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_tooth_no_root_bit.dsig.cbor");
     const NO_ROOT_BIT_PIN: &str = "734fffaa92a05056199d17adabe27bf3aa243ca6838aaa9ed555b3d6cf8f2015";
     const NO_SPONGE_XOR: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_tooth_no_sponge_xor.dsig.cbor");
@@ -1105,20 +1107,36 @@ mod tests {
         roundtrip_with(&weak, &calls, &words, 128).unwrap();
     }
 
-    #[test]
-    fn tooth_a_dropped_sponge_xor_gate_frees_continuation_blocks() {
-        // The leaf call spans several blocks. Overwrite a continuation block that another
-        // continuation block follows: its own input no longer continues the sponge, and the next
-        // block's input, left honest, no longer continues it either.
+    /// A continuation block that another continuation block follows, overwritten: its own
+    /// input no longer continues the sponge, and the next block's input, left honest, no longer
+    /// continues it either.
+    fn forged_continuation() -> (Vec<Call>, Vec<u64>) {
         let (calls, mut trace) = fixture();
         let columns = public_columns(&calls, 128).unwrap();
         let sponge = |p: usize| columns.kin[p][0].flags >> KIN_SPONGE & 1 == 1;
         let p = (0..columns.kin.len() - 1).find(|&p| sponge(p) && sponge(p + 1)).unwrap();
         trace[p] = [0x5a5a_5a5a_5a5a_5a5a; 25];
         let words = table(&trace, 128);
+        (calls, words)
+    }
+
+    #[test]
+    fn tooth_a_dropped_sponge_xor_gate_frees_continuation_blocks() {
+        let (calls, words) = forged_continuation();
         assert!(check_direct(&calls, &words, 128).is_err());
         assert!(roundtrip(&calls, &words, 128).is_err());
         let weak = mutant(NO_SPONGE_XOR, NO_SPONGE_XOR_PIN).unwrap();
+        check_direct_with(&weak, &calls, &words, 128).unwrap();
+        roundtrip_with(&weak, &calls, &words, 128).unwrap();
+    }
+
+    #[test]
+    fn tooth_a_dropped_sponge_copy_bus_unlinks_continuation_blocks() {
+        // Without `sponge_copy` nothing binds `prev`, so the eliminated continuation rows lose
+        // their link to the previous output and become free.
+        let (calls, words) = forged_continuation();
+        assert!(check_direct(&calls, &words, 128).is_err());
+        let weak = mutant(NO_SPONGE_COPY, NO_SPONGE_COPY_PIN).unwrap();
         check_direct_with(&weak, &calls, &words, 128).unwrap();
         roundtrip_with(&weak, &calls, &words, 128).unwrap();
     }
