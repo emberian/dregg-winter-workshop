@@ -82,8 +82,8 @@ theorem testBit_flip (i m a B : Nat) (hm : m ≠ i) (hB : B < 2 ^ i) :
   rw [Nat.add_comm B, Nat.add_comm B, Nat.testBit_two_pow_mul_add _ hB,
     Nat.testBit_two_pow_mul_add _ hB]
   by_cases h : m < i
-  · rw [if_pos h, if_pos h]
-  · rw [if_neg h, if_neg h]
+  · rw [ite_eq_left h, ite_eq_left h]
+  · rw [ite_eq_right h, ite_eq_right h]
     obtain ⟨k, hk⟩ : ∃ k, m - i = k + 1 := ⟨m - i - 1, by omega⟩
     rw [hk, testBit_succ', testBit_succ']
     congr 1
@@ -98,7 +98,7 @@ theorem div_flip (κ i a B : Nat) (hi : i < κ) (hB : B < 2 ^ i) :
 
 theorem testBit_low (κ lo hi b : Nat) (hlo : lo < 2 ^ κ) (hb : b < κ) :
     (lo + 2 ^ κ * hi).testBit b = lo.testBit b := by
-  rw [Nat.add_comm, Nat.testBit_two_pow_mul_add _ hlo, if_pos hb]
+  rw [Nat.add_comm, Nat.testBit_two_pow_mul_add _ hlo, ite_eq_left hb]
 
 theorem div_low (κ lo hi : Nat) (hlo : lo < 2 ^ κ) : (lo + 2 ^ κ * hi) / 2 ^ κ = hi := by
   rw [Nat.add_mul_div_left _ _ (Nat.pow_pos (by decide : 0 < 2)), Nat.div_eq_of_lt hlo,
@@ -198,14 +198,14 @@ theorem mainTerms_deg (κ : Nat) (rp : List R) (g : R) (ra wa : Nat → Nat) (vt
     intro c a i
     unfold termDeg mainDeg
     by_cases hi : i < κ
-    · rw [if_pos hi]
+    · rw [ite_eq_left hi]
       have he : (eqFactor κ rp).dep i = false := decide_eq_false (by omega)
-      rw [List.filter_cons, if_neg (by rw [he]; decide), List.filter_append, List.length_append]
+      rw [List.filter_cons, ite_eq_right (by rw [he]; decide), List.filter_append, List.length_append]
       have h1 := digit_filter_le κ i hi a (R := R)
       have h2 := List.length_filter_le (fun f : Factor R => f.dep i) [Factor.full vt]
       simp only [List.length_singleton] at h2
       omega
-    · rw [if_neg hi]
+    · rw [ite_eq_right hi]
       refine Nat.le_trans (List.length_filter_le _ _) ?_
       simp only [List.length_cons, List.length_append, List.length_map, List.length_range,
         List.length_nil]
@@ -332,15 +332,15 @@ def valTab (κ : Nat) (init : Nat → R) (tr : Nat → Cycle R) (inc : Nat → R
 theorem valOrd_summand (inc : R) (p q : Prop) [Decidable p] [Decidable q] :
     (if p ∧ q then inc else zero) = mul (bitVal (decide q)) (mul inc (bitVal (decide p))) := by
   by_cases hp : p <;> by_cases hq : q
-  · rw [if_pos ⟨hp, hq⟩, decide_eq_true hq, decide_eq_true hp]
+  · rw [ite_eq_left ⟨hp, hq⟩, decide_eq_true hq, decide_eq_true hp]
     show inc = mul one (mul inc one)
     rw [one_mul, mul_one]
-  · rw [if_neg (fun h => hq h.2), decide_eq_false hq]
+  · rw [ite_eq_right (fun h => hq h.2), decide_eq_false hq]
     exact (LawfulCommRing.zero_mul _).symm
-  · rw [if_neg (fun h => hp h.1), decide_eq_true hq, decide_eq_false hp]
+  · rw [ite_eq_right (fun h => hp h.1), decide_eq_true hq, decide_eq_false hp]
     show zero = mul one (mul inc zero)
     rw [LawfulCommRing.mul_zero, LawfulCommRing.mul_zero]
-  · rw [if_neg (fun h => hp h.1), decide_eq_false hq]
+  · rw [ite_eq_right (fun h => hp h.1), decide_eq_false hq]
     exact (LawfulCommRing.zero_mul _).symm
 
 /-- **`Val` at field points.**  For addresses below `2^κ`, the extension of the `Val` table at
