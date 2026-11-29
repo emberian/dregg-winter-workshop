@@ -66,12 +66,13 @@
 //! Closing this is designed in [`crate::bitz_zk`], whose status table says which parts exist:
 //! the characteristic-2 masked sumcheck (`dsig_binfield::zk_sumcheck`), the masked GKR layers
 //! ([`crate::bitz_gkr::prove_zk`]) and a hiding commitment for `GF(2^320)`-valued masks
-//! (`dsig_binfield::zk_pcs`, `dsig_binfield::zk_masks`) exist with tests and Lean statements; the
-//! leaf reductions with blinding cells, a hiding commitment for the bit tables (zero-knowledge
-//! ring switching) and the composed `prove`/`verify` do not, and this bridge uses none of them.
-//! The bit-table parts are blocked on a span lemma that is not proved (`bitz_zk` §7); the HVZK
-//! route for this claim is [`crate::prove_ring_switch`], which commits every bit as an `Fp61`
-//! element.
+//! (`dsig_binfield::zk_pcs`, `dsig_binfield::zk_masks`), the leaf reduction with blinding cells
+//! ([`zk_leaf`]) and the hiding bit-table opening (`dsig_binfield::zk_bitpcs`) exist with tests
+//! and per-component Lean simulators at fixed coins. The composed `prove`/`verify` does not
+//! exist, no composed zero-knowledge theorem exists, and this bridge uses none of them. The
+//! route designed to be zero knowledge for this claim is [`crate::prove_ring_switch`], which
+//! commits every bit as an `Fp61` element. It is zero knowledge by construction; its composition
+//! is not mechanised either.
 
 use std::sync::OnceLock;
 

@@ -3,8 +3,10 @@
 //! [`crate::bitz_bridge`] masks its published integers `(hat, R)` and nothing else. This module
 //! records the construction that closes every remaining channel, component by component, with
 //! the simulator of each and the theorem (Lean or paper) that justifies it. Components that are
-//! implemented say where; the ones that are not are listed under *Status*. The bridge is not
-//! HVZK until every row of the status table is closed.
+//! implemented say where; the ones that are not are listed under *Status*. Every simulator here
+//! is per component, at fixed verifier coins, and some (the sumchecks) are relative to a shared
+//! final value; no composed zero-knowledge theorem exists. The bridge is not HVZK until every row
+//! of the status table is closed and the composition is proved.
 //!
 //! # Notation
 //!
@@ -204,7 +206,7 @@
 //!   `F(x, b) = (1 + b) D~(x) + b B~(x_lo, zeta)`, which is fixed by the commitment and has the
 //!   same weighted cube sum, and its final claim is one ring-switch claim with lane weight
 //!   `eq(r_lo, .)` and a two-part high weight. That is sound and hides exactly; it is not used
-//!   because `zk_bitpcs`'s check at the random point already makes hiding unconditional.
+//!   because `zk_bitpcs`'s check at the random point already removes the dependence on Lemma S.
 //! * **One-time pads from the mask oracle** \[Binius64, §7.1\]: send `s_u + k_u` with `k_u` in the
 //!   `K`-valued mask oracle. The column check `sum_u eq(z_lo, u) s_u = v` is then a `K`-linear
 //!   query on the keys, but the row-form target `sum_k alpha^k row_k(s)` extracts the bits of
@@ -214,22 +216,25 @@
 //!   `K`-valued blinding cells: hiding is deterministic and there is no ring switching, but the
 //!   oracle costs 40 bytes per bit before the rate, five times the `Fp61` route below.
 //!
-//! **The HVZK route that exists** for an `Ext5` claim on a bit vector is the `Fp61` WHIR ring
-//! switch ([`crate::prove_ring_switch`], Libra-masked, with its own Lean simulator in
-//! `Dsig.Crypto.HalfDimRingSwitch`). Against the (non-zero-knowledge) bridge, measured by
-//! `examples/bench_bitz_vs_whir_seam` (laptop, 2 threads, one run):
+//! **The zero-knowledge route that exists** for an `Ext5` claim on a bit vector is the `Fp61` WHIR
+//! ring switch ([`crate::prove_ring_switch`]). It is HVZK by construction, but the composition is
+//! not mechanised. Lean has fixed-coin simulator bijections for its Libra-masked sumcheck and
+//! coupled bridge (`Dsig.Crypto.HalfDimRingSwitch`), each relative to a shared final value. WHIR's
+//! hiding is not stated in Lean. Below, "HVZK design" means exactly that. Against the
+//! (non-zero-knowledge) bridge, measured by `examples/bench_bitz_vs_whir_seam` (laptop, 2 threads,
+//! one run):
 //!
 //! | log_n | route | committed codewords | prove | verify | proof |
 //! |---|---|---|---|---|---|
-//! | 13 | `Fp61` WHIR ring switch (HVZK) | 2560 KiB | 201 ms | 9.9 ms | 506 KiB |
+//! | 13 | `Fp61` WHIR ring switch (HVZK design) | 2560 KiB | 201 ms | 9.9 ms | 506 KiB |
 //! | 13 | BitZ bridge (not HVZK) | 12 KiB | 52 ms | 3.1 ms | 61 KiB |
-//! | 14 | `Fp61` WHIR ring switch (HVZK) | 3072 KiB | 221 ms | 9.2 ms | 516 KiB |
+//! | 14 | `Fp61` WHIR ring switch (HVZK design) | 3072 KiB | 221 ms | 9.2 ms | 516 KiB |
 //! | 14 | BitZ bridge (not HVZK) | 24 KiB | 63 ms | 3.3 ms | 76 KiB |
-//! | 16 | `Fp61` WHIR ring switch (HVZK) | 4096 KiB | 374 ms | 13.1 ms | 849 KiB |
+//! | 16 | `Fp61` WHIR ring switch (HVZK design) | 4096 KiB | 374 ms | 13.1 ms | 849 KiB |
 //! | 16 | BitZ bridge (not HVZK) | 64 KiB | 140 ms | 4.7 ms | 149 KiB |
-//! | 18 | `Fp61` WHIR ring switch (HVZK) | 12288 KiB | 2372 ms | 16.6 ms | 993 KiB |
+//! | 18 | `Fp61` WHIR ring switch (HVZK design) | 12288 KiB | 2372 ms | 16.6 ms | 993 KiB |
 //! | 18 | BitZ bridge (not HVZK) | 192 KiB | 1233 ms | 15.1 ms | 271 KiB |
-//! | 20 | `Fp61` WHIR ring switch (HVZK) | 40960 KiB | 3245 ms | 18.0 ms | 1132 KiB |
+//! | 20 | `Fp61` WHIR ring switch (HVZK design) | 40960 KiB | 3245 ms | 18.0 ms | 1132 KiB |
 //! | 20 | BitZ bridge (not HVZK) | 640 KiB | 2060 ms | 17.0 ms | 454 KiB |
 //!
 //! **Estimate for a zero-knowledge bridge** (not a measurement of one: none exists). The example
