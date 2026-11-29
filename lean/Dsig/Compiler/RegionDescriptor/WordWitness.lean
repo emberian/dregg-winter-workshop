@@ -401,6 +401,221 @@ theorem wHonest_pub (hpub : PubMatchesW c pub (c.eval pin)) (r : Nat) (hr : r < 
       f_o0, f_o1, f_o2, f_o3]
     constructor <;> omega
 
+theorem tallyCol_getD (n : Nat) (xs : List Nat) (j : Nat) (hj : j < n) :
+    (tallyCol n xs).getD j 0 = xs.count j := by
+  simp [tallyCol, List.getD_eq_getElem?_getD, hj, tally_get n xs j hj]
+
+theorem wRowV_xyz (g : Option WGate) (V : Nat → Nat) (r : Nat) :
+    (wRowV g V r).x = V (wxi r g) ∧ (wRowV g V r).y = V (wyi r g) ∧ (wRowV g V r).z = V (wzi r g) := by
+  rcases g with _ | g
+  · exact ⟨rfl, rfl, rfl⟩
+  · cases g <;> exact ⟨rfl, rfl, rfl⟩
+
+/-- A range pull holds on the honest witness for a column whose cells are below `65536`. -/
+theorem wRange_complete (nm col m : String) (cell : WRowV → Nat)
+    (hsrc : ∀ i, i < wRows c → evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) i col =
+      Fp61.ofNat (cell (wRowV c.gates[i]? (wV c pin) i)))
+    (hm : ∀ j, evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) rTable j m =
+      Fp61.ofNat ((tallyCol 65536 (wColVals c fun r g =>
+        cell (wRowV g (fun i => (evalWA pin c.gates)[i]?.getD 0) r))).getD j 0))
+    (hlt : ∀ v : WRowV, cell v < 65536) :
+    logupPullSat (wDescriptor c) pub (witnessOfW c pin) (rangePull nm col m) = true := by
+  have hp : (65536 : Nat) < p61 := by decide
+  let rawRows : List (List Fp61) := (List.range 65536).map fun j => [Fp61.ofNat j]
+  have hlen : rawRows.length = 65536 := by simp [rawRows]
+  have hraw : ∀ (j : Nat) (hj : j < rawRows.length), rawRows[j] = [Fp61.ofNat j] := by
+    intro j hj; simp [rawRows]
+  refine logupPullSat_complete_of_rawRows (p := rangePull nm col m) rawRows (find_wTable c)
+    (find_rTable c) ?_ ?_ ?_ ?_ ?_ ?_
+  · refine nodup_map_inj_on _ List.nodup_range (fun a ha b hb h => ?_)
+    exact fp61_ofNat_inj_lt (by have := List.mem_range.mp ha; omega)
+      (by have := List.mem_range.mp hb; omega) (List.head_eq_of_cons_eq h)
+  · rw [hlen]; exact Nat.le_refl _
+  · intro j hj
+    rw [hraw j hj]
+    rfl
+  · intro j hj
+    have hj6 : j < 65536 := hj
+    have hj' : j < rawRows.length := by rw [hlen]; exact hj6
+    rw [dite_eq_left_of_eq_true (eq_true hj'), hraw j hj']
+    show evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) rTable j m = _
+    rw [hm j, tallyCol_getD _ _ j hj6, wVals_eq, count_wColVals]
+    refine congrArg (fun l : List Nat => Fp61.ofNat l.length) (List.filter_congr ?_)
+    intro i hi
+    have hi' := List.mem_range.mp hi
+    have htup : evalEmitTuple
+        (evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) i)
+        (rangePull nm col m).sourceTuple = [Fp61.ofNat (cell (wRowV c.gates[i]? (wV c pin) i))] := by
+      show [evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) i col] = _
+      rw [hsrc i hi']
+    have hsel : (evalEmitExpr
+        (evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) i)
+        (rangePull nm col m).selector == Fp61.ofNat 1) = true := rfl
+    rw [hsel, htup, Bool.true_and]
+    apply Bool.eq_iff_iff.mpr
+    simp only [beq_iff_eq, List.cons.injEq, and_true]
+    constructor
+    · intro e; rw [e]
+    · intro h
+      exact fp61_ofNat_inj_lt (by have := hlt (wRowV c.gates[i]? (wV c pin) i); omega) (by omega) h
+  · intro r _; exact Or.inr rfl
+  · intro r hr _
+    show [evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) r col] ∈ rawRows
+    rw [hsrc r hr]
+    exact List.mem_map.mpr ⟨_, List.mem_range.mpr (hlt _), rfl⟩
+
+/-- A wire pull holds on the honest witness. -/
+theorem wWire_complete (hfit : c.gates.length ≤ 2 ^ 24) (nm xi cl ch m : String)
+    (f : Nat → Option WGate → Nat)
+    (hxi : ∀ i, evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) i xi =
+      Fp61.ofNat ((wColVals c f)[i]?.getD 0))
+    (hlt : ∀ r, r < wRows c → f r c.gates[r]? < wRows c)
+    (hlo : ∀ i, i < wRows c → evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) i cl =
+      Fp61.ofNat (wV c pin (f i c.gates[i]?) % 4294967296))
+    (hhi : ∀ i, i < wRows c → evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) i ch =
+      Fp61.ofNat (wV c pin (f i c.gates[i]?) / 4294967296 % 4294967296))
+    (hm : ∀ j, evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) j m =
+      Fp61.ofNat ((tallyCol (wRows c) (wColVals c f)).getD j 0)) :
+    logupPullSat (wDescriptor c) pub (witnessOfW c pin) (wirePull nm xi cl ch m) = true := by
+  have hN := wRows_lt_p61 c hfit
+  let rawRows : List (List Fp61) := (List.range (wRows c)).map fun j =>
+    [Fp61.ofNat j, Fp61.ofNat (wV c pin j % 4294967296), Fp61.ofNat (wV c pin j / 4294967296 % 4294967296)]
+  have hlen : rawRows.length = wRows c := by simp [rawRows]
+  have hraw : ∀ (j : Nat) (hj : j < rawRows.length), rawRows[j] =
+      [Fp61.ofNat j, Fp61.ofNat (wV c pin j % 4294967296),
+        Fp61.ofNat (wV c pin j / 4294967296 % 4294967296)] := by
+    intro j hj; simp [rawRows]
+  have hsrcT : ∀ i, i < wRows c → evalEmitTuple
+      (evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) i)
+      (wirePull nm xi cl ch m).sourceTuple =
+      [Fp61.ofNat (f i c.gates[i]?), Fp61.ofNat (wV c pin (f i c.gates[i]?) % 4294967296),
+        Fp61.ofNat (wV c pin (f i c.gates[i]?) / 4294967296 % 4294967296)] := by
+    intro i hi
+    show [evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) i xi,
+      evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) i cl,
+      evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) i ch] = _
+    rw [hxi i, wColVals_get c i f hi, hlo i hi, hhi i hi]
+  refine logupPullSat_complete_of_rawRows (p := wirePull nm xi cl ch m) rawRows (find_wTable c)
+    (find_wTable c) ?_ ?_ ?_ ?_ ?_ ?_
+  · refine nodup_map_inj_on _ List.nodup_range (fun a ha b hb h => ?_)
+    exact fp61_ofNat_inj_lt (by have := List.mem_range.mp ha; omega)
+      (by have := List.mem_range.mp hb; omega) (List.head_eq_of_cons_eq h)
+  · rw [hlen]; exact Nat.le_refl _
+  · intro j hj
+    have hjN : j < wRows c := by rw [← hlen]; exact hj
+    rw [hraw j hj, evalEmitTuple_row]
+    obtain ⟨f0, f1, f2, f3, rest⟩ := wHonest_row c pin pub j hjN
+    clear rest
+    simp only [wRowV_o] at f0 f1 f2 f3
+    have L := limbs_eq (wV c pin j)
+    simp only [wirePull, lo2, List.map, evalZ, evalZAdd, evalZMul, f0, f1, f2, f3,
+      wIdx_get c pub (witnessOfW c pin) j (by omega), List.cons.injEq, and_true]
+    clear f0 f1 f2 f3
+    refine ⟨(ofNat_eq_ofInt _).symm, ?_, ?_⟩ <;> rw [ofNat_eq_ofInt] <;> congr 1 <;> omega
+  · intro j hj
+    have hjN : j < wRows c := hj
+    have hj' : j < rawRows.length := by rw [hlen]; exact hjN
+    rw [dite_eq_left_of_eq_true (eq_true hj'), hraw j hj']
+    show evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) j m = _
+    rw [hm j, tallyCol_getD _ _ j hjN, count_wColVals]
+    refine congrArg (fun l : List Nat => Fp61.ofNat l.length) (List.filter_congr ?_)
+    intro i hi
+    have hi' := List.mem_range.mp hi
+    have hsel : (evalEmitExpr
+        (evalEmitColAt (d := wDescriptor c) pub (witnessOfW c pin) (wTable c) i)
+        (wirePull nm xi cl ch m).selector == Fp61.ofNat 1) = true := rfl
+    rw [hsel, hsrcT i hi', Bool.true_and]
+    apply Bool.eq_iff_iff.mpr
+    simp only [beq_iff_eq, List.cons.injEq, and_true]
+    constructor
+    · intro e; rw [e]; exact ⟨rfl, rfl, rfl⟩
+    · intro h
+      exact fp61_ofNat_inj_lt (by have := hlt i hi'; omega) (by omega) h.1
+  · intro r _; exact Or.inr rfl
+  · intro r hr _
+    rw [hsrcT r hr]
+    exact List.mem_map.mpr ⟨_, List.mem_range.mpr (hlt r hr), rfl⟩
+
+attribute [irreducible] tallyCol
+
+set_option maxRecDepth 8192 in
+/-- **Completeness.** When the public columns hold the halves of the circuit's values on the
+public rows, the honest witness satisfies the descriptor. -/
+theorem wDescriptor_complete (hwf : WGatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24)
+    (hpub : PubMatchesW c pub (c.eval pin)) :
+    Sat (wDescriptor c) pub (witnessOfW c pin) := by
+  refine And.intro (fun g hg => ?_) (And.intro (fun p hp => ?_)
+    (And.intro (fun b hb => nomatch hb) (fun b hb => nomatch hb)))
+  · have hg' : g ∈ wGatesCore ++ [gPubLo, gPubHi] := wGates_eq ▸ hg
+    rcases List.mem_append.mp hg' with h | h
+    · have ht : g.table = "w" := by
+        simp only [wGatesCore, List.mem_cons, List.not_mem_nil, or_false] at h
+        rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+          rfl | rfl | rfl | rfl | rfl <;> rfl
+      exact polyGateSat_of_evalZ (t := wTable c) (by rw [ht]; exact find_wTable c)
+        (fun r hr => wHonest_core c pin pub hwf r hr g h)
+    · simp only [List.mem_cons, List.not_mem_nil, or_false] at h
+      rcases h with rfl | rfl
+      · exact polyGateSat_of_evalZ (t := wTable c) (find_wTable c)
+          (fun r hr => (wHonest_pub c pin pub hpub r hr).1)
+      · exact polyGateSat_of_evalZ (t := wTable c) (find_wTable c)
+          (fun r hr => (wHonest_pub c pin pub hpub r hr).2)
+  · have hx := fun r hr => wxi_lt c hwf r hr
+    have hp' : p ∈ wPulls := hp
+    simp only [wPulls, List.mem_cons, List.not_mem_nil, or_false] at hp'
+    rcases hp' with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    · exact wWire_complete c pin pub hfit "wire_x" "xi" "xlo" "xhi" "mx" wxi (fun _ => rfl)
+        (fun r hr => (hx r hr).1)
+        (fun i hi => by
+          have h := wCell_get c pin (fun v => v.x % 4294967296) i hi
+          rw [(wRowV_xyz _ _ _).1] at h; exact h)
+        (fun i hi => by
+          have h := wCell_get c pin (fun v => v.x / 4294967296 % 4294967296) i hi
+          rw [(wRowV_xyz _ _ _).1] at h; exact h)
+        (fun _ => rfl)
+    · exact wWire_complete c pin pub hfit "wire_y" "yi" "ylo" "yhi" "my" wyi (fun _ => rfl)
+        (fun r hr => (hx r hr).2.1)
+        (fun i hi => by
+          have h := wCell_get c pin (fun v => v.y % 4294967296) i hi
+          rw [(wRowV_xyz _ _ _).2.1] at h; exact h)
+        (fun i hi => by
+          have h := wCell_get c pin (fun v => v.y / 4294967296 % 4294967296) i hi
+          rw [(wRowV_xyz _ _ _).2.1] at h; exact h)
+        (fun _ => rfl)
+    · exact wWire_complete c pin pub hfit "wire_z" "zi" "zlo" "zhi" "mz" wzi (fun _ => rfl)
+        (fun r hr => (hx r hr).2.2)
+        (fun i hi => by
+          have h := wCell_get c pin (fun v => v.z % 4294967296) i hi
+          rw [(wRowV_xyz _ _ _).2.2] at h; exact h)
+        (fun i hi => by
+          have h := wCell_get c pin (fun v => v.z / 4294967296 % 4294967296) i hi
+          rw [(wRowV_xyz _ _ _).2.2] at h; exact h)
+        (fun _ => rfl)
+    · exact wRange_complete c pin pub "range_o0" "o0" "mo0" (fun v => v.o % 65536)
+        (fun i hi => wCell_get c pin (fun v => v.o % 65536) i hi) (fun _ => rfl)
+        (fun v => Nat.mod_lt _ (by decide))
+    · exact wRange_complete c pin pub "range_o1" "o1" "mo1" (fun v => v.o / 65536 % 65536)
+        (fun i hi => wCell_get c pin (fun v => v.o / 65536 % 65536) i hi) (fun _ => rfl)
+        (fun v => Nat.mod_lt _ (by decide))
+    · exact wRange_complete c pin pub "range_o2" "o2" "mo2" (fun v => v.o / 4294967296 % 65536)
+        (fun i hi => wCell_get c pin (fun v => v.o / 4294967296 % 65536) i hi) (fun _ => rfl)
+        (fun v => Nat.mod_lt _ (by decide))
+    · exact wRange_complete c pin pub "range_o3" "o3" "mo3" (fun v => v.o / 281474976710656 % 65536)
+        (fun i hi => wCell_get c pin (fun v => v.o / 281474976710656 % 65536) i hi) (fun _ => rfl)
+        (fun v => Nat.mod_lt _ (by decide))
+    · exact wRange_complete c pin pub "range_t0" "t0" "mt0" (fun v => v.t % 65536)
+        (fun i hi => wCell_get c pin (fun v => v.t % 65536) i hi) (fun _ => rfl)
+        (fun v => Nat.mod_lt _ (by decide))
+    · exact wRange_complete c pin pub "range_t1" "t1" "mt1" (fun v => v.t / 65536 % 65536)
+        (fun i hi => wCell_get c pin (fun v => v.t / 65536 % 65536) i hi) (fun _ => rfl)
+        (fun v => Nat.mod_lt _ (by decide))
+    · exact wRange_complete c pin pub "range_t2" "t2" "mt2" (fun v => v.t / 4294967296 % 65536)
+        (fun i hi => wCell_get c pin (fun v => v.t / 4294967296 % 65536) i hi) (fun _ => rfl)
+        (fun v => Nat.mod_lt _ (by decide))
+    · exact wRange_complete c pin pub "range_t3" "t3" "mt3" (fun v => v.t / 281474976710656 % 65536)
+        (fun i hi => wCell_get c pin (fun v => v.t / 281474976710656 % 65536) i hi) (fun _ => rfl)
+        (fun v => Nat.mod_lt _ (by decide))
+
 end Honest
 
 end Dsig.Compiler.RegionDescriptor
