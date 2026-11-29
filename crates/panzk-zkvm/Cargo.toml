@@ -1,0 +1,15 @@
+[package]
+name = "panzk-zkvm"
+description = "The first vertical slice of the semantic zkVM: a compiled Pancake function, a Twist RAM and a SHA-256 coprocessor on one committed bit table"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "f0a5fe98ab40b608d3ea7e253b5d11bdccc02fae" }
+dsig-binfield = { git = "https://github.com/emberian/dsig-v2", rev = "f0a5fe98ab40b608d3ea7e253b5d11bdccc02fae" }
+dsig-piop = { git = "https://github.com/emberian/dsig-v2", rev = "f0a5fe98ab40b608d3ea7e253b5d11bdccc02fae" }
+dsig-realcrypto = { git = "https://github.com/emberian/dsig-v2", rev = "f0a5fe98ab40b608d3ea7e253b5d11bdccc02fae" }
+dsig-spine = { git = "https://github.com/emberian/dsig-v2", rev = "f0a5fe98ab40b608d3ea7e253b5d11bdccc02fae" }
+dsig-twist = { git = "https://github.com/emberian/dsig-v2", rev = "f0a5fe98ab40b608d3ea7e253b5d11bdccc02fae" }
