@@ -2,7 +2,7 @@
 //!
 //! # The mask
 //!
-//! Libra's mask `sum_k g_k(x_k)` [XZZPS19, §4.1] contributes `2^(n-k-1) g_k(X)` to round `k`,
+//! Libra's mask `sum_k g_k(x_k)` \[XZZPS19, §4.1\] contributes `2^(n-k-1) g_k(X)` to round `k`,
 //! which is zero in characteristic 2 for every round but the last (the reason
 //! `dsig_field::libra` refuses binary fields). This module masks with
 //!
@@ -43,7 +43,7 @@
 //! has the real distribution exactly; the statistical distance is the probability of `rho = 0`
 //! or a zero challenge among `r_0, ..., r_(n-2)`, at most `n / 2^320`.
 //!
-//! [XZZPS19] Xie, Zhang, Zhang, Papamanthou, Song. Libra. CRYPTO 2019.
+//! \[XZZPS19\] Xie, Zhang, Zhang, Papamanthou, Song. Libra. CRYPTO 2019.
 
 use dsig_field::Field;
 use dsig_field::poly::{horner, interpolate_at};
