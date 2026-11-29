@@ -11,13 +11,33 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 BINARY = ROOT / "target/release/run_scaling_suite"
-RESULT = ROOT / "results/scaling_hbox.json"
+# HFHSS_CASES=headline measures only the rows that README and the notes quote; the full sweep is the default.
+SUBSET = os.getenv("HFHSS_CASES", "full")
+RESULT = ROOT / ("results/scaling_hbox.json" if SUBSET == "full" else f"results/validation_{SUBSET}_hbox.json")
 GROUP = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().strip().split("::")[1][1:]
 HZ = os.sysconf("SC_CLK_TCK")
 SAMPLES = 101
 
 
+def headline_cases():
+    for method in ("tm", "m1"):
+        for h in (1, 16):
+            yield ["matrix", method, 128, h, 16, SAMPLES]
+    for t in (64, 256):
+        for method in ("full", "adjoint"):
+            yield ["epoch", method, t, SAMPLES]
+    for batch in (1, 32):
+        yield ["network", 16, 0, batch, SAMPLES]
+    for mode, cores in (("pubk", 3), ("pubk", 16), ("shk", 3), ("shk", 22)):
+        yield ["gdn", mode, 128, 16, 64, cores, 31]
+
+
 def cases():
+    if SUBSET == "headline":
+        yield from headline_cases()
+        return
+    if SUBSET != "full":
+        raise SystemExit(f"unknown HFHSS_CASES={SUBSET!r} (full or headline)")
     for d in (32, 64, 128, 256, 512):
         for method in ("tm", "m1", "ozaki", "bsgs", "gemm"):
             yield ["matrix", method, d, 16, 16, SAMPLES]
@@ -135,7 +155,7 @@ def main():
     else:
         live = json.loads(subprocess.check_output([BINARY, "validate"]))
         result = dict(cpu=cpu, compiler=compiler, kernel=platform.release(), wal_filesystem=disk,
-                      memory_limit_bytes=8 << 30, executable_and_driver_sha256=digest,
+                      memory_limit_bytes=8 << 30, executable_and_driver_sha256=digest, case_set=SUBSET,
                       requested_cases=len(jobs), validation=live, rows=[])
         save(result)
     for case in jobs:
