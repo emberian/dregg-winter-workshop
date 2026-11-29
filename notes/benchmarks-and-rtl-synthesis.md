@@ -2,6 +2,8 @@
 
 This report documents the empirical silicon synthesis, cycle-accurate Verilator differential cosimulation, and compiled Rust benchmarks (`x86_64` Intel Core `i9-12900`) backing the routing-first hardware and continual encrypted custody claims in [`notes/routing-first-asic-fpga-architecture.md`](./routing-first-asic-fpga-architecture.md) and [`notes/crosspollinated-dark-matrix-hss-vfhe.md`](./crosspollinated-dark-matrix-hss-vfhe.md).
 
+Tags (as in the README): *measured* = a number in a result file under `validation/results/`; *reported* = a local run whose output is not archived; *modeled* = output of a cost model; *external* = a number from outside this repository. Status of the review gates: [`gate-closure-audit.md`](./gate-closure-audit.md).
+
 All source artifacts are standalone and zero-external-dependency:
 - **Synthesizable RTL & Verification (`rtl/`)**:
   - `rtl/p61_wire_reducer.v` — 122-bit multiplier-free constant-time wire-concatenation / suffix-sum reducer modulo $p_{61} = 2^{61} - 2^{54} + 1$.
@@ -58,7 +60,7 @@ All benchmarks run deterministic bit-exactness and tamper-rejection assertions (
 
 ### 2.1 Kernel Bench 1 — 61-Bit Field (`p61`) & Quintic `B61Ext5` (`GF(p61)[X]/(X^5 - X - 5)`)
 
-| Arithmetic Kernel *(measured)* | Uncontended `1T` (`ns/op`) | Shared-Host Run (`ns/op`) | Speedup vs Mont64 Baseline |
+| Arithmetic Kernel *(reported)* | Uncontended `1T` (`ns/op`) | Shared-Host Run (`ns/op`) | Speedup vs Mont64 Baseline |
 | :--- | :---: | :---: | :---: |
 | Standard 64-bit Montgomery Mul (`Mont64`, 3-mul REDC) | `1.106 ns` (`0.904 Gops/s`) | `2.425 ns` (`0.412 Gops/s`) | `1.00x` |
 | Eager `p61` Multiplier-Free Mul (`mul_p61`) | `2.271 ns` (`0.440 Gops/s`) | `3.977 ns` (`0.251 Gops/s`) | `0.49x – 0.61x` *(scalar `cmov` chain)* |
@@ -70,7 +72,7 @@ All benchmarks run deterministic bit-exactness and tamper-rejection assertions (
 
 Evaluated on a single `256x256` matrix (`16,777,216` modular MACs) and across a **36-matrix Gentry–Lee `C_{127}^{(7)}` Gaussian-period subring trace block** (`2,359,296` entries = `37.75 Mbit` at 16-bit plaintext precision; `603,979,776` modular MACs), using the exact Lean-certified 17-modulus coprime-byte list `OZAKI_M17 = [256, 255, 253, 251, 247, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181]`:
 
-| Kernel (`36 x 256x256` `C_{127}^{(7)}` Block, *measured*) | `1`-Mat `1T` | `36`-Mat `1T` | `36`-Mat `22T` | `GMAC/s` (`22T`) | Plaintext `Gbps` | Speedup vs `N=8192` NTT (`22T`) |
+| Kernel (`36 x 256x256` `C_{127}^{(7)}` Block, *reported*) | `1`-Mat `1T` | `36`-Mat `1T` | `36`-Mat `22T` | `GMAC/s` (`22T`) | Plaintext `Gbps` | Speedup vs `N=8192` NTT (`22T`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Ozaki-II 8-Byte Coprime CRT (`q28 = 268,435,399`)** | **`9.670 ms`** | `348.10 ms` | **`54.44 ms`** | **`11.09 GMAC/s`** | **`0.693 Gbps`** | **`73.3x`** |
 | **Lazy-128 Multiplier-Free `u128` GEMM (`p61`)** | **`11.163 ms`** | `401.88 ms` | **`85.17 ms`** | **`7.09 GMAC/s`** | **`0.443 Gbps`** | **`46.9x`** |
@@ -85,19 +87,19 @@ Evaluated on a single `256x256` matrix (`16,777,216` modular MACs) and across a 
 Implements and verifies bit-exact semi-honest 3-custodian execution over **`q = 2^{27} * p_{61}`** (`~88` bits) with **strict separation between client encryption keys and per-custodian shares** (zero cleartext reconstruction inside protocol execution, fresh non-reused correlations across all `16` heads):
 1. **Odd-Conductor `C_{127}^{(7)}` Subring `TM-HSS` (`deg_W = 18`, `n_Y = 256`, `N_sec = 4,608`, `gcd(512, 127) = 1`)**: Benchmarks both the **Slot-CRT `L_0` kernel** and the **Period-Basis `c18` Coset W-Convolution + `tr_c127_pair` Galois-Trace kernel** (`0` NTTs), alongside **apples-to-apples 1D Reversed-Column `M1`** (`N = 32,768` 3-prime NTT), executing **both** encrypted `⊛` contractions (`p_t = S_{t-1}^T k_t` and `y_t = S_t^T q_t`).
 2. **Zero-Oracle Rounding, Riesel-Slice Share Lift & Beaver Dual-Share Update**: Executes `4,096` `Damgård et al. 2026/1058` `Po2 -> F_{p61}` carry roundings, `2,048` zero-oracle 3-party Riesel-61 7-bit top-slice share lifts (`[u_t]_{p61} -> [u_t]_q`), and zero-leakage rank-1 Beaver outer-product updates of `⟨s(Y, η) · S_t^T⟩_q` (`128 x 4,608` per head in `TM-HSS`; `32,768`-ring Beaver in `M1`).
-3. **`T = 64` Epoch Reverse-Time Adjoint (`p_t` + `y_t`) + Bound 17-Round `B61Ext5` Sumcheck**: Verifies both `p_t` and `y_t` (rejecting adaptive mid-epoch `p_t` lies `Falsifier P1`) and binds `final_f, final_g` to multilinear evaluations, reporting both measured custodian/verifier kernels and the modeled outer `WhirPcs61 + D1b LogUp` public-ZK layer:
+3. **`T = 64` Epoch Reverse-Time Adjoint (`p_t` + `y_t`) + Bound 17-Round `B61Ext5` Sumcheck**: Verifies both `p_t` and `y_t` (rejecting adaptive mid-epoch `p_t` lies `Falsifier P1`) and binds `final_f, final_g` to multilinear evaluations, reporting both the custodian/verifier kernels as run and the modeled outer `WhirPcs61 + D1b LogUp` public-ZK layer:
 
-| Pipeline Stage (`Qwen3.5-0.8B`, `16 x 128 x 128`, `q = 2^27 * p61`) | Tag | `i9-12900` `1T` | `i9-12900` `16T` | Speedup vs `66.5 s` (`16T`) |
+| Pipeline Stage (`Qwen3.5-0.8B`, `16 x 128 x 128`, `q = 2^27 * p61`) | Tag | `i9-12900` `1T` | `i9-12900` `16T` | Ratio to the external `66.5 s` (`16T`, cross-machine) |
 | :--- | :---: | :---: | :---: | :---: |
-| `dark_gdn_continual` Single-Server RLWE Baseline | *measured* | `66,504.11 ms/step` | `66,504.11 ms/step` | `1.0x` |
-| Pure Local `TM-HSS` Contraction (`p_t + y_t`, 1 custodian, Slot-CRT `L_0`) | *measured* | — | **`14.871 ms/step`** | — |
-| Pure Local `TM-HSS` Contraction (`p_t + y_t`, 1 custodian, **Period `c18 + tr_c127_pair`**) | *measured* | — | **`10.429 ms/step`** *(W-conv `14.776 ms`)* | — |
-| 3-Party `dkop27` Rounding (`4,096` coords) + Riesel-Slice Lift (`2,048` coords) | *measured* | **`0.034 ms` + `0.006 ms`** | — | — |
-| **Full 3-Custodian `C_{127}^{(7)}` `TM-HSS` Step (`p_t` + Lift + Beaver `128x4608` + `y_t`)** | *measured* | **`939.864 ms/step`** | **`258.359 ms/step`** *(3-proc IPC: **`95.08 ms`**)* | **`257.4x`** *(`700x` IPC)* |
-| Full Apples-to-Apples 3-Custodian `M1` (`N = 32,768` 3-Prime NTT + Lift + Beaver) | *measured* | `7,408.751 ms/step` | `1,203.457 ms/step` *(`4.7x` slower)* | `55.3x` |
-| `T = 64` Epoch `B61Ext5` Sumcheck Prover (`131,072` constraints, total / amortized) | *measured* | `23.788 ms` / **`0.3717 ms`** | `23.788 ms` / **`0.3717 ms`** | — |
-| `T = 64` Reverse-Time Adjoint (`p_t + y_t`) + Bound Sumcheck Verifier (total / amortized) | *measured* | `47.047 ms` / `0.7351 ms` | `6.454 ms` / **`0.1008 ms`** | — |
-| **End-to-End In-Process `TM-HSS` + Adjoint + Sumcheck** | *measured* | **`940.970 ms/step`** | **`258.832 ms/step`** | **`256.9x`** |
-| **End-to-End `TM-HSS` + Full `Symphony` Ajtai + `WhirPcs61` + `D1b` LogUp (`T = 64` / `256`)** | *measured + modeled PCS* | — | **`276.937 ms` / `263.812 ms`** | **`240.1x` / `252.1x`** |
+| `dark_gdn_continual` single-server RLWE prototype (Apple M2 Max, not in this repository, not re-measured) | *external* | `66,504.11 ms/step` | — | `1.0x` |
+| Pure Local `TM-HSS` Contraction (`p_t + y_t`, 1 custodian, Slot-CRT `L_0`) | *reported* | — | **`14.871 ms/step`** | — |
+| Pure Local `TM-HSS` Contraction (`p_t + y_t`, 1 custodian, **Period `c18 + tr_c127_pair`**) | *reported* | — | **`10.429 ms/step`** *(W-conv `14.776 ms`)* | — |
+| 3-Party `dkop27` Rounding (`4,096` coords) + Riesel-Slice Lift (`2,048` coords) | *reported* | **`0.034 ms` + `0.006 ms`** | — | — |
+| **Full 3-Custodian `C_{127}^{(7)}` `TM-HSS` Step (`p_t` + Lift + Beaver `128x4608` + `y_t`)** | *reported* | **`939.864 ms/step`** | **`258.359 ms/step`** *(3-proc IPC: **`95.08 ms`**)* | **`257.4x`** *(`700x` IPC)* |
+| Full Apples-to-Apples 3-Custodian `M1` (`N = 32,768` 3-Prime NTT + Lift + Beaver) | *reported* | `7,408.751 ms/step` | `1,203.457 ms/step` *(`4.7x` slower)* | `55.3x` |
+| `T = 64` Epoch `B61Ext5` Sumcheck Prover (`131,072` constraints, total / amortized) | *reported* | `23.788 ms` / **`0.3717 ms`** | `23.788 ms` / **`0.3717 ms`** | — |
+| `T = 64` Reverse-Time Adjoint (`p_t + y_t`) + Bound Sumcheck Verifier (total / amortized) | *reported* | `47.047 ms` / `0.7351 ms` | `6.454 ms` / **`0.1008 ms`** | — |
+| **End-to-End In-Process `TM-HSS` + Adjoint + Sumcheck** | *reported* | **`940.970 ms/step`** | **`258.832 ms/step`** | **`256.9x`** |
+| **End-to-End `TM-HSS` + Full `Symphony` Ajtai + `WhirPcs61` + `D1b` LogUp (`T = 64` / `256`)** | *reported + modeled PCS* | — | **`276.937 ms` / `263.812 ms`** | **`240.1x` / `252.1x`** |
 
 *(Note: In the dedicated 3-OS-process `validation/` cluster where each worker runs in its own address space and thread pool, 3-custodian `C_{127}^{(7)}` `Dark-GDN` achieves **`95.084 ms/step` p50** (`pubk`, 16T) and **`119.080 ms/step` p50** (`shk` dual-shared `(k_sh, u_sh)`, 22T); see [`notes/scaling-and-custody-validation.md`](./scaling-and-custody-validation.md).)*
