@@ -237,6 +237,87 @@ pub fn mine_plane_honest(
     (c_prime, st, PlaneTimings { noise_ms: t_noise, mine_ms: t_mine - t_noise, denoise_ms: 0.0 })
 }
 
+/// One nonce of honest mining without forming `B' = B + F_L F_R`: with `X = A' = A + E_L E_R` and
+/// `P_{i,l} = X_{i,l} F_{L,l}`, every tile is `X_{i,l} B_{l,j} + P_{i,l} F_{R,j} = A'_{i,l} B'_{l,j}`, so the transcript,
+/// the tickets and `C'` are those of [`mine_plane_honest`] bit for bit. Per nonce it costs `2 M K N + M K r` multiply-adds
+/// against `M K N + K N r + M K r`, which is less whenever `M < r`.
+pub fn mine_plane_honest_reassoc(
+    job: &Job, h: &Header, t: usize, tm: TranscriptMode, dm: DigestMode, target: u64, do_hash: bool,
+) -> (Vec<u32>, MineStats, PlaneTimings) {
+    let clk = std::time::Instant::now();
+    let (d, f) = (job.dims, job.primes[t]);
+    let (r, mt, kt, nt) = (d.r, d.row_tiles(), d.k / d.r, d.n / d.r);
+    let nz = sample_noise(h, t, &d, &f);
+    let x = noised_a(Some(&job.a[t]), &to_i16(&nz.el), &nz.er, &d, &f);
+    let fl_packed: Vec<PackedB> = (0..kt).map(|l| PackedB::pack(&nz.fl[l * r * r..(l + 1) * r * r], r, r)).collect();
+    let mut p_stack = vec![0i16; d.m * d.k];
+    par_chunks_mut(&mut p_stack, r * d.k, |i, pi| {
+        let rows = d.rows_in_tile(i);
+        let mut tmp = vec![0u32; rows * r];
+        for (l, flp) in fl_packed.iter().enumerate() {
+            kernel_block(&x[i * r * d.k + l * r..], d.k, flp, 0, r, 0, rows, r, &mut tmp, r, false);
+            for row in 0..rows {
+                for c in 0..r {
+                    pi[row * d.k + l * r + c] = f.red(tmp[row * r + c]) as i16;
+                }
+            }
+        }
+    });
+    let w_packed = PackedB::pack(&job.b[t], d.k, d.n);
+    let fr_packed = PackedB::pack(&nz.fr, r, d.n);
+    let t_noise = clk.elapsed().as_secs_f64() * 1e3;
+    let pre = h.rate_prefix();
+    let fkeys = h.fold_keys();
+    let nh_key = h.nh_key();
+    let tile_results = par_map(mt * nt, |ij| {
+        let (i, j) = (ij / nt, ij % nt);
+        let rows = d.rows_in_tile(i);
+        let mut ctile = vec![0u32; rows * r];
+        let mut tmp = vec![0u32; rows * r];
+        let mut bytes = vec![0u8; rows * r];
+        let mut st = MineStats { best: u64::MAX, ..Default::default() };
+        for l in 0..kt {
+            let off = i * r * d.k + l * r;
+            kernel_block(&x[off..], d.k, &w_packed, l * r, r, j * r, rows, r, &mut tmp, r, false);
+            kernel_block(&p_stack[off..], d.k, &fr_packed, 0, r, j * r, rows, r, &mut tmp, r, true);
+            if !do_hash {
+                for (c, &v) in ctile.iter_mut().zip(&tmp) {
+                    *c = f.add(*c, f.red(v));
+                }
+                continue;
+            }
+            match tm {
+                TranscriptMode::ProductTile => {
+                    for ((c, &v), b_out) in ctile.iter_mut().zip(&tmp).zip(&mut bytes) {
+                        let rv = f.red(v);
+                        *c = f.add(*c, rv);
+                        *b_out = rv as u8;
+                    }
+                }
+                TranscriptMode::RunningSum => {
+                    for ((c, &v), b_out) in ctile.iter_mut().zip(&tmp).zip(&mut bytes) {
+                        *c = f.add(*c, f.red(v));
+                        *b_out = *c as u8;
+                    }
+                }
+            }
+            digest_tile_subblocks(&pre, &fkeys, &nh_key, t, i, l, j, r, rows / SUB_R, &bytes, dm, target, &mut st);
+        }
+        (ctile, st)
+    });
+    let mut c_out = vec![0u32; d.m * d.n];
+    let mut total_st = MineStats { best: u64::MAX, ..Default::default() };
+    for (ij, (ctile, st)) in tile_results.into_iter().enumerate() {
+        let (i, j) = (ij / nt, ij % nt);
+        for row in 0..d.rows_in_tile(i) {
+            c_out[(i * r + row) * d.n + j * r..(i * r + row) * d.n + (j + 1) * r].copy_from_slice(&ctile[row * r..(row + 1) * r]);
+        }
+        total_st = total_st.merge(st);
+    }
+    let t_mine = clk.elapsed().as_secs_f64() * 1e3;
+    (c_out, total_st, PlaneTimings { noise_ms: t_noise, mine_ms: t_mine - t_noise, denoise_ms: 0.0 })
+}
+
 /// `C = C' - (A F_L) F_R - E_L (E_R B')` for the header `h` that produced `c_prime` (`4 n^2 r` skinny denoising).
 pub fn denoise_plane_honest(job: &Job, h: &Header, t: usize, mut c_prime: Vec<u32>) -> Vec<u32> {
     let (d, f) = (job.dims, job.primes[t]);

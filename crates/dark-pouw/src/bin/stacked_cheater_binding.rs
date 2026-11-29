@@ -3,7 +3,7 @@
 //! zero-activation miner on the registered weight, on one plane at `r = 128`, the same header for all three.
 //! Usage: `stacked_cheater_binding [out.json] [threads]` (`0` or absent: all cores; build with `-C target-cpu=native`).
 
-use dark_pouw::cheater::{denoise_plane_honest, mine_plane_honest, solve_plane_stacked_cheater};
+use dark_pouw::cheater::{denoise_plane_honest, mine_plane_honest, mine_plane_honest_reassoc, solve_plane_stacked_cheater};
 use dark_pouw::par::{num_threads, set_num_threads};
 use dark_pouw::pouw::{DigestMode, Dims, Header, Job, MineStats, TranscriptMode};
 use dark_pouw::proof_freivalds::{prove_winning_tile, verify_winning_tile};
@@ -36,13 +36,25 @@ fn cpu_model() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn prove_and_check(job: &Job, h: &Header, st: &MineStats, wtree: &WeightTree, target: u64) -> (bool, bool) {
-    let (i, l, j, su, sv) = st.best_at;
-    let pf = prove_winning_tile(job, h, 0, i as usize, l as usize, j as usize, su as usize, sv as usize);
-    let dm = DigestMode::TurboShake256;
-    let root_only = verify_winning_tile(h, &job.dims, &job.primes, &pf, dm, target);
-    let registered = verify_winning_tile_registered(h, &job.dims, &job.primes, &pf, dm, target, &wtree.record, &wtree.open(&pf));
-    (root_only, registered)
+/// From nonce 1 on, the first nonce whose transcript has a ticket below `target` (`mine` returns the plane's stats);
+/// its best tile is proved and checked at that same `target` by the root-only and the registered-weight verifier.
+fn first_win_validity(
+    job: &Job, sigma: [u8; 32], wtree: &WeightTree, target: u64, mine: impl Fn(&Header) -> MineStats,
+) -> (bool, bool, u64) {
+    for eta in 1u64.. {
+        let h = Header { sigma, eta, root: job.root() };
+        let st = mine(&h);
+        if st.winners == 0 {
+            continue;
+        }
+        let (i, l, j, su, sv) = st.best_at;
+        let pf = prove_winning_tile(job, &h, 0, i as usize, l as usize, j as usize, su as usize, sv as usize);
+        let dm = DigestMode::TurboShake256;
+        let root_only = verify_winning_tile(&h, &job.dims, &job.primes, &pf, dm, target);
+        let registered = verify_winning_tile_registered(&h, &job.dims, &job.primes, &pf, dm, target, &wtree.record, &wtree.open(&pf));
+        return (root_only, registered, eta);
+    }
+    unreachable!()
 }
 
 fn main() {
@@ -74,24 +86,31 @@ fn main() {
         let (den_ms, _) = min_ms(|| denoise_plane_honest(&job, &h, 0, c_prime.clone()));
         let (stk_ms, stk_st) = min_ms(|| solve_plane_stacked_cheater(&d, &primes[0], &hz, 0, tm, dm, target, true));
         let (za_ms, (_, za_st, _)) = min_ms(|| mine_plane_honest(&ajob, &ha, 0, tm, dm, target, true));
+        // The same tiles without dense B': X W + (X F_L) F_R, for the honest job and the zero-activation job.
+        let (hr_ms, (_, hr_st, _)) = min_ms(|| mine_plane_honest_reassoc(&job, &h, 0, tm, dm, target, true));
+        let (zr_ms, (_, zr_st, _)) = min_ms(|| mine_plane_honest_reassoc(&ajob, &ha, 0, tm, dm, target, true));
         assert_eq!((hon_st.subtiles, stk_st.subtiles, za_st.subtiles), (subtiles, subtiles, subtiles));
-        let hon_v = prove_and_check(&job, &h, &hon_st, &wtree, u64::MAX);
-        let stk_v = prove_and_check(&zjob, &hz, &stk_st, &wtree, u64::MAX);
-        let za_v = prove_and_check(&ajob, &ha, &za_st, &wtree, u64::MAX);
+        assert_eq!((hr_st, zr_st), (hon_st, za_st), "reassociated miners reproduce the transcripts");
+        let best_honest = hon_ms.min(hr_ms);
+        let hon_v = first_win_validity(&job, sigma, &wtree, target, |hh| mine_plane_honest_reassoc(&job, hh, 0, tm, dm, target, true).1);
+        let stk_v = first_win_validity(&zjob, sigma, &wtree, target, |hh| solve_plane_stacked_cheater(&d, &primes[0], hh, 0, tm, dm, target, true));
+        let za_v = first_win_validity(&ajob, sigma, &wtree, target, |hh| mine_plane_honest_reassoc(&ajob, hh, 0, tm, dm, target, true).1);
         println!(
-            "M={m} K={k} N={n}: honest {hon_ms:.2} ms/nonce (+{den_ms:.2} ms denoise once) | stacked A=B=0 {stk_ms:.2} ms ({:.2}x) valid root-only {} registered {} | zero-A on W {za_ms:.2} ms ({:.2}x) registered {}",
-            hon_ms / stk_ms, stk_v.0, stk_v.1, hon_ms / za_ms, za_v.1
+            "M={m} K={k} N={n}: honest {hon_ms:.2} / reassoc {hr_ms:.2} ms/nonce (+{den_ms:.2} ms denoise once) | stacked A=B=0 {stk_ms:.2} ms (best honest / stacked {:.2}x) root-only {} registered {} | zero-A on W {za_ms:.2} / reassoc {zr_ms:.2} ms (best honest / best zero-A {:.2}x) registered {}",
+            best_honest / stk_ms, stk_v.0, stk_v.1, best_honest / za_ms.min(zr_ms), za_v.1
         );
         assert!(hon_v.0 && hon_v.1 && stk_v.0 && !stk_v.1 && za_v.1);
         rows.push(format!(
-            "    {{\"m\": {m}, \"k\": {k}, \"n\": {n}, \"r\": 128, \"subtiles_per_nonce\": {subtiles}, \"honest_mine_ms_per_nonce\": {hon_ms:.3}, \"honest_denoise_ms_once\": {den_ms:.3}, \
-\"stacked_zero_job_ms_per_nonce\": {stk_ms:.3}, \"honest_over_stacked\": {:.4}, \"stacked_proof_root_only_valid\": {}, \"stacked_proof_registered_valid\": {}, \
-\"zero_a_registered_w_ms_per_nonce\": {za_ms:.3}, \"honest_over_zero_a\": {:.4}, \"zero_a_proof_registered_valid\": {}, \"honest_proof_registered_valid\": {}}}",
-            hon_ms / stk_ms, stk_v.0, stk_v.1, hon_ms / za_ms, za_v.1, hon_v.1
+            "    {{\"m\": {m}, \"k\": {k}, \"n\": {n}, \"r\": 128, \"subtiles_per_nonce\": {subtiles}, \"target\": {target}, \
+\"honest_mine_ms_per_nonce\": {hon_ms:.3}, \"honest_reassoc_ms_per_nonce\": {hr_ms:.3}, \"honest_denoise_ms_once\": {den_ms:.3}, \
+\"stacked_zero_job_ms_per_nonce\": {stk_ms:.3}, \"best_honest_over_stacked\": {:.4}, \"stacked_proof_root_only_valid\": {}, \"stacked_proof_registered_valid\": {}, \
+\"zero_a_ms_per_nonce\": {za_ms:.3}, \"zero_a_reassoc_ms_per_nonce\": {zr_ms:.3}, \"best_honest_over_best_zero_a\": {:.4}, \"zero_a_proof_registered_valid\": {}, \
+\"honest_proof_registered_valid\": {}, \"validity_nonces\": [{}, {}, {}]}}",
+            best_honest / stk_ms, stk_v.0, stk_v.1, best_honest / za_ms.min(zr_ms), za_v.1, hon_v.1, hon_v.2, stk_v.2, za_v.2
         ));
     }
     let json = format!(
-        "{{\n  \"what\": \"per-nonce mining time, one plane (p = {p}), TurboSHAKE256 ProductTile tickets, min of {REPS} after one warm-up; validity of each strategy's winning proof under the root-only and the registered-weight verifier\",\n  \"cpu\": {:?},\n  \"threads\": {},\n  \"rows\": [\n{}\n  ]\n}}\n",
+        "{{\n  \"what\": \"per-nonce mining time, one plane (p = {p}), TurboSHAKE256 ProductTile tickets, min of {REPS} after one warm-up; each strategy's first winning proof at the mining target, under the root-only and the registered-weight verifier\",\n  \"cpu\": {:?},\n  \"threads\": {},\n  \"rows\": [\n{}\n  ]\n}}\n",
         cpu_model(), num_threads(), rows.join(",\n")
     );
     std::fs::write(&out, json).expect("write results");
