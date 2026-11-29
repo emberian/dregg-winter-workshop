@@ -1,11 +1,71 @@
 import PanZk.OpenTheory.Check
 import PanZk.OpenTheory.Link
+import PanZk.HolMeta.LinkCheck
 
 open PanZk.OpenTheory
 
+/-- The names of the constants at a term's leaves. -/
+def leafConsts : Term → List OTName
+  | .mk _ (.const n _ _) => [n]
+  | .mk _ (.fvar _ _) => []
+  | .mk _ (.bvar _ _) => []
+  | .mk _ (.app f a _) => leafConsts f ++ leafConsts a
+  | .mk _ (.abs _ x _) => leafConsts x
+
+/-- The constant definitions the exports record, first definition of each
+name only, with ids erased and provenance forgotten, ordered latest first
+so that each right-hand side mentions only names further down. The order
+is found here and checked by `linkValidate`. -/
+def defList (rs : List Report) : List (OTName × Term) := Id.run do
+  let mut seen : Std.HashSet OTName := {}
+  let mut found : Array (OTName × Term) := #[]
+  for r in rs do
+    for th in r.exports do
+      for d in th.defs do
+        match d with
+        | .cdef n rhs =>
+          if !seen.contains n then
+            seen := seen.insert n
+            found := found.push (n, PanZk.HolMeta.forgetC (PanZk.HolMeta.eraseTm rhs))
+        | .tdef .. => pure ()
+  -- emit an entry once every defined name it mentions is emitted
+  let mut done : Std.HashSet OTName := {}
+  let mut acc : List (OTName × Term) := []
+  let mut pending := found.toList
+  let mut progress := true
+  while progress && !pending.isEmpty do
+    progress := false
+    let mut rest := []
+    for (n, F) in pending do
+      if (leafConsts F).all (fun m => !seen.contains m || done.contains m) then
+        done := done.insert n
+        acc := (n, F) :: acc
+        progress := true
+      else
+        rest := rest ++ [(n, F)]
+    pending := rest
+  -- anything left is cyclic; append it so that the check reports it
+  return pending.reverse ++ acc
+
+/-- Why the verified link check refused, for the message. -/
+def vlinkReason (L : List (OTName × Term)) (rs : List (String × Report)) : String := Id.run do
+  if !PanZk.HolMeta.envOkB L then
+    return "the definition list is not well formed (a right-hand side mentions a later or equal name, a name repeats, or = is defined)"
+  for (path, r) in rs do
+    for th in r.exports do
+      for d in th.defs do
+        if !PanZk.HolMeta.defOkB L d then
+          let what := match d with
+            | .cdef n _ => s!"constant {n.comps}"
+            | .tdef n .. => s!"type {n.comps} (type definitions are not covered)"
+          return s!"{path}: an export records {what}, which disagrees with the definition list"
+  return "unknown"
+
 /-- Replay OpenTheory articles and print the theorems they export. With
 `--link`, also link them in the order given (see `PanZk.OpenTheory.Link`)
-and list every axiom no earlier article exports. Exit status: 0 when
+and list every axiom no earlier article exports. The verified check `PanZk.HolMeta.linkValidate` also runs and
+prints its own count of open axioms (`VLINK`); that count is the one
+`linked_validated` is about. Exit status: 0 when
 everything checks (and, with `--link`, no axiom is open), 1 on a checker or
 link failure, 2 on bad usage, 3 when everything links but axioms stay
 open. -/
@@ -51,6 +111,22 @@ def main (args : List String) : IO UInt32 := do
         for ax in a.open_ do
           IO.println s!"  open: {ppThm { hyps := ax.hyps, concl := ax.concl, axioms := [], defs := [] }}"
       IO.println s!"LINK total open axioms: {total}"
+      let rs := reports.toList.map Prod.snd
+      let L := defList rs
+      match PanZk.HolMeta.linkValidate L rs with
+      | some U =>
+        let key (a : Ax) : List Term × Term :=
+          (a.hyps.map (PanZk.HolMeta.forgetC ∘ PanZk.HolMeta.eraseTm),
+            PanZk.HolMeta.forgetC (PanZk.HolMeta.eraseTm a.concl))
+        let same (p q : List Term × Term) : Bool :=
+          PanZk.HolMeta.tmBeq p.2 q.2 && p.1.length == q.1.length &&
+            (p.1.zip q.1).all fun (x, y) => PanZk.HolMeta.tmBeq x y
+        let distinct := U.foldl (fun acc a =>
+          let k := key a
+          if acc.any (same k) then acc else k :: acc) ([] : List (List Term × Term))
+        IO.println s!"VLINK verified: definitions={L.length} open={U.length} distinct={distinct.length}"
+      | none =>
+        IO.println s!"VLINK rejected: {vlinkReason L reports.toList}"
       -- 3: every article checked and linked, but some axioms stay open
       if total > 0 then return 3
   return if failed then 1 else 0
