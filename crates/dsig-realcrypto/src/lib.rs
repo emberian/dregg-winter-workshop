@@ -12,6 +12,7 @@
 #![deny(warnings)]
 
 pub mod aes128_gcm;
+pub mod aes128_gcm_circuit;
 pub mod mldsa65;
 pub mod p256_ecdsa;
 pub mod pinned;
