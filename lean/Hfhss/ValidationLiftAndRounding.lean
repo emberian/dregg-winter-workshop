@@ -207,27 +207,28 @@ theorem lift_open27_bij (κ z : Int) (hz : 0 ≤ z ∧ z < 2 ^ 27) :
   omega
 
 /-- **#tooth**: a pad without its top bit leaks, on two secrets the lift really produces. The split
-    `(2^51, 0, 0)` of `u = 0` has digit sum `T = 0` and `X = 16384`; the split `(2^54 + 2^51, 0, 0)` of
-    `u = 2^54` (inside the window) has `T = 1` and `X = 16900`. With a 15-bit pad `rl < 2^15` the opening `16384`
-    is reachable from the first secret and unreachable from the second, so it tells them apart; with the full
-    pad `rl + 2^15 bl` both reach every opening (`lift_open16_onto`). -/
+    `(2^51 + 1, p61 - 1, 0)` of `u = 0` wraps once (`κ = 1`), has digit sum `T = 127` and `X = 81916`; the split
+    `(2^54 + 2^51, 0, 0)` of `u = 2^54` has `T = 1` and `X = 16900`. Both `u + 2^51` lie in the `lift_exact`
+    window and every share lies in `[0, p61)`. With a 15-bit pad `rl < 2^15` the opening `16384` is reachable from
+    the first secret (`rl = 4`) and unreachable from the second, so it tells them apart; with the full pad
+    `rl + 2^15 bl` both reach every opening (`lift_open16_onto`). -/
 theorem tooth_lift_open16_needs_top_bit :
-    let x0 := liftX ((2 ^ 51 : Int) / 2 ^ 54) (0 / 2 ^ 54) (0 / 2 ^ 54)
+    let x0 := liftX ((2 ^ 51 + 1 : Int) / 2 ^ 54) ((p61 - 1) / 2 ^ 54) (0 / 2 ^ 54)
     let x1 := liftX ((2 ^ 54 + 2 ^ 51 : Int) / 2 ^ 54) (0 / 2 ^ 54) (0 / 2 ^ 54)
-    (0 ≤ (2 ^ 51 : Int) ∧ (2 ^ 51 : Int) < p61) ∧ (0 ≤ (2 ^ 54 + 2 ^ 51 : Int) ∧ (2 ^ 54 + 2 ^ 51 : Int) < p61) ∧
-    (0 : Int) < p61 ∧
-    (2 ^ 51 : Int) + 0 + 0 = 0 + 2 ^ 51 + 0 * p61 ∧
+    (0 ≤ (2 ^ 51 + 1 : Int) ∧ (2 ^ 51 + 1 : Int) < p61) ∧ (0 ≤ p61 - 1 ∧ p61 - 1 < p61) ∧
+    (0 ≤ (2 ^ 54 + 2 ^ 51 : Int) ∧ (2 ^ 54 + 2 ^ 51 : Int) < p61) ∧
+    (2 ^ 51 + 1 : Int) + (p61 - 1) + 0 = 0 + 2 ^ 51 + 1 * p61 ∧
     (2 ^ 54 + 2 ^ 51 : Int) + 0 + 0 = 2 ^ 54 + 2 ^ 51 + 0 * p61 ∧
     (-(29 * 2 ^ 54) - 3 ≤ (0 : Int) + 2 ^ 51 ∧ (0 : Int) + 2 ^ 51 ≤ 32 * 2 ^ 54 - 3) ∧
     (-(29 * 2 ^ 54) - 3 ≤ (2 ^ 54 : Int) + 2 ^ 51 ∧ (2 ^ 54 : Int) + 2 ^ 51 ≤ 32 * 2 ^ 54 - 3) ∧
-    x0 = 16384 ∧ x1 = 16900 ∧
+    x0 = 81916 ∧ x1 = 16900 ∧
     (∃ rl : Int, 0 ≤ rl ∧ rl < 2 ^ 15 ∧ (x0 + rl) % 2 ^ 16 = 16384) ∧
     ¬ ∃ rl : Int, 0 ≤ rl ∧ rl < 2 ^ 15 ∧ (x1 + rl) % 2 ^ 16 = 16384 := by
   intro x0 x1
-  have h0 : x0 = 16384 := by decide
+  have h0 : x0 = 81916 := by decide
   have h1 : x1 = 16900 := by decide
   refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, h0, h1,
-    ⟨0, by decide, by decide, by rw [h0]; decide⟩, ?_⟩
+    ⟨4, by decide, by decide, by rw [h0]; decide⟩, ?_⟩
   rintro ⟨rl, hr0, hr1, h⟩
   rw [h1] at h
   omega
