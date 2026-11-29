@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Three-custodian service for the nonlinear ops of a dark forward pass (`RMS_NORM`, `SILU`, `SWIGLU`, `SOFT_MAX`).
+//!
+//! One OS process per custodian (`--custodian i --dir D`). The three form the `UnixStream` mesh of
+//! `bonsai27b_full_layer0_3proc/net.rs` under `D` and connect to the client at `D/client.sock`; the client is the
+//! llama.cpp `Dark-PoUW` hook (`tools/dark-pouw/dark-nonlin-client.cpp` on the llama.cpp branch) or `--selftest`.
+//! Each request carries this custodian's additive `Fp61` share of the op's input; the custodians authenticate it
+//! ([`mpc::Party::auth3`]), evaluate the op with the verified gates of `vgates.rs` ([`ops`]), flush the MAC checks, and
+//! open the output to the client with its MAC shares. The client accepts the output only if `sum m = Delta sum y`.
+//! Threat model and checks: `notes/bonsai27b-3proc-malicious.md` (at most one actively malicious custodian, abort).
+//!
+//! Request frame (little-endian): `b"DNL1"`, `op: u8`, `rows: u32`, `cols: u32`, then the arrays of the op as
+//! `n: u64` + `n` shares (`u64`), and for `SOFT_MAX` the public mask (`rows cols` bits). Ops: 1 `RMS_NORM` (`x'`,
+//! `c`), 2 `SILU` (`g`), 3 `SWIGLU` (`g`, `u`), 4 `SOFT_MAX` (`s`, mask), 0 quit (reply: stats JSON).
+//!
+//! `--selftest [--weaken C] [--tamper CLASS:CUSTODIAN]` runs the client side here: random inputs in the op windows,
+//! all four ops, outputs against an `f64` reference.
+
+#[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
+mod mpc;
+#[path = "bonsai27b_full_layer0_3proc/net.rs"]
+mod net;
+#[path = "dark_custodiand/ops.rs"]
+mod ops;
+
+use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub, P61};
+use mpc::*;
+use net::*;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::Instant;
+
+pub const OP_QUIT: u8 = 0;
+pub const OP_RMS_NORM: u8 = 1;
+pub const OP_SILU: u8 = 2;
+pub const OP_SWIGLU: u8 = 3;
+pub const OP_SOFT_MAX: u8 = 4;
+
+fn arg(args: &[String], k: &str) -> Option<String> {
+    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
+}
+
+fn urandom32() -> [u8; 32] {
+    use std::io::Read;
+    let mut b = [0u8; 32];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("urandom");
+    b
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+    o: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        assert!(self.o + n <= self.b.len(), "request frame truncated");
+        let s = &self.b[self.o..self.o + n];
+        self.o += n;
+        s
+    }
+    fn u32(&mut self) -> u32 {
+        u32::from_le_bytes(self.take(4).try_into().unwrap())
+    }
+    fn arr(&mut self) -> Vec<u64> {
+        let n = u64::from_le_bytes(self.take(8).try_into().unwrap()) as usize;
+        let v = dec_u64(self.take(8 * n));
+        assert!(v.iter().all(|&x| x < P61), "share outside Fp61");
+        v
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Custodian
+// ------------------------------------------------------------------------------------------------------
+
+fn custodian_main(args: &[String]) -> Result<(), String> {
+    let id: usize = arg(args, "--custodian").unwrap().parse().map_err(|_| "bad --custodian")?;
+    let dir = PathBuf::from(arg(args, "--dir").ok_or("--dir missing")?);
+    let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
+    dark_pouw::par::set_num_threads(threads);
+    let mut net = Mesh::start(id, &dir, false).map_err(|e| format!("mesh: {e}"))?;
+    let mut pair = [[0u8; 32]; 3];
+    for j in 0..3 {
+        if j == id {
+            continue;
+        }
+        if id < j {
+            pair[j] = urandom32();
+            net.send_to(j, pair[j].to_vec(), Traffic::Offline);
+        } else {
+            pair[j].copy_from_slice(&net.recv_from(j, Traffic::Offline));
+        }
+    }
+    let mut p = Party::new(net, pair, urandom32());
+    p.tamper = arg(args, "--tamper");
+    if let Some(ws) = arg(args, "--weaken") {
+        for w in ws.split(',') {
+            match w {
+                "mac" => p.checks.mac = false,
+                "sacrifice" => p.checks.sacrifice = false,
+                "dual" => p.checks.dual = false,
+                "range" => p.checks.range = false,
+                _ => return Err(format!("unknown --weaken {w}")),
+            }
+        }
+    }
+    p.net.client.send(b"READY").map_err(|e| e.to_string())?;
+    let mut ops_done = [0u64; 5];
+    let mut elems = [0u64; 5];
+    let mut op_ms = [0f64; 5];
+    loop {
+        let req = p.net.client.recv().map_err(|e| format!("client: {e}"))?;
+        let mut r = Reader { b: &req, o: 0 };
+        if r.take(4) != b"DNL1" {
+            return Err("bad request magic".into());
+        }
+        let op = r.take(1)[0];
+        let (rows, cols) = (r.u32() as usize, r.u32() as usize);
+        let t0 = Instant::now();
+        let name = ["quit", "rms_norm", "silu", "swiglu", "soft_max"].get(op as usize).copied().ok_or("unknown op")?;
+        if op == OP_QUIT {
+            p.stage("done");
+            let stages: Vec<String> =
+                p.net.stats.iter().map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds)).collect();
+            let per: Vec<String> = (1..5).map(|o| format!("\"{}\":{{\"calls\":{},\"elements\":{},\"ms\":{:.1}}}", ["", "rms_norm", "silu", "swiglu", "soft_max"][o], ops_done[o], elems[o], op_ms[o])).collect();
+            let peer = p.net.peer_bytes();
+            let json = format!(
+                "{{\"id\":{id},\"threads\":{threads},\"ops\":{{{}}},\"spline_gates\":{},\"mac_checked\":{},\"sacrificed\":{},\"range_checked\":{},\"tamper_fired\":{},\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}}}",
+                per.join(","),
+                p.spline_gates,
+                p.mac_checked,
+                p.sacrificed,
+                p.range_checked,
+                p.tamper_fired(),
+                peer.iter().map(|(s, r)| format!("{{\"sent\":{s},\"recv\":{r}}}")).collect::<Vec<_>>().join(","),
+                p.net.client.sent,
+                p.net.client.recv,
+                stages.join(","),
+            );
+            p.net.client.send(format!("STATS{json}").as_bytes()).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        p.stage(&format!("{name}_in"));
+        let y = match op {
+            OP_RMS_NORM => {
+                let (x, c) = (r.arr(), r.arr());
+                if x.len() != rows * cols || c.len() != rows {
+                    return Err("rms_norm: shape".into());
+                }
+                let (xa, ca) = (p.auth3(&x), p.auth3(&c));
+                p.stage(name);
+                ops::rms_norm(&mut p, &xa, &ca, cols)
+            }
+            OP_SILU => {
+                let g = r.arr();
+                if g.len() != rows * cols {
+                    return Err("silu: shape".into());
+                }
+                let ga = p.auth3(&g);
+                p.stage(name);
+                ops::silu_op(&mut p, &ga)
+            }
+            OP_SWIGLU => {
+                let (g, u) = (r.arr(), r.arr());
+                if g.len() != rows * cols || u.len() != rows * cols {
+                    return Err("swiglu: shape".into());
+                }
+                let (ga, ua) = (p.auth3(&g), p.auth3(&u));
+                p.stage(name);
+                ops::swiglu_op(&mut p, &ga, &ua)
+            }
+            OP_SOFT_MAX => {
+                let s = r.arr();
+                let masked = dec_bits(r.take((rows * cols).div_ceil(8)), rows * cols);
+                if s.len() != rows * cols {
+                    return Err("soft_max: shape".into());
+                }
+                let sa = p.auth3(&s);
+                p.stage(name);
+                ops::soft_max(&mut p, &sa, &masked, cols)
+            }
+            _ => return Err(format!("unknown op {op}")),
+        };
+        // every opening and zero test of this op is MAC-checked before the output leaves
+        p.stage("out");
+        let mut yv = y.v.clone();
+        if p.fire("output") {
+            yv[0] = fp61_add(yv[0], TAMPER_DELTA);
+        }
+        p.open_to_client(name, ops::OUT_FRAC, &yv);
+        p.send_output_macs(&y);
+        ops_done[op as usize] += 1;
+        elems[op as usize] += (rows * cols) as u64;
+        op_ms[op as usize] += t0.elapsed().as_secs_f64() * 1e3;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Self-test client (the same protocol as the llama.cpp hook's client)
+// ------------------------------------------------------------------------------------------------------
+
+struct Client {
+    /// Client-side output MAC check (off only in a weakened `mac` run of the suite).
+    check_mac: bool,
+    links: Vec<Link>,
+    children: Vec<Child>,
+    dir: PathBuf,
+    rng: Stream,
+}
+
+fn fp_of(v: f64, frac: u32) -> u64 {
+    fp_from_i128((v * (2f64).powi(frac as i32)).round() as i128)
+}
+
+impl Client {
+    fn start(threads: usize, cfg: &[(usize, Vec<String>)]) -> Result<Self, String> {
+        let dir = std::env::temp_dir().join(format!("dnl-{}-{}", std::process::id(), urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        let listener = UnixListener::bind(dir.join("client.sock")).map_err(|e| e.to_string())?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut children = Vec::new();
+        for i in 0..3 {
+            let mut c = Command::new(&exe);
+            c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(["--threads", &threads.to_string()]);
+            for (who, extra) in cfg {
+                if *who == i || *who == usize::MAX {
+                    c.args(extra);
+                }
+            }
+            children.push(c.spawn().map_err(|e| e.to_string())?);
+        }
+        let mut links: Vec<Option<Link>> = vec![None, None, None];
+        for _ in 0..3 {
+            let (s, _) = listener.accept().map_err(|e| e.to_string())?;
+            let mut l = Link::new(s).map_err(|e| e.to_string())?;
+            let id = l.recv().map_err(|e| e.to_string())?[0] as usize;
+            links[id] = Some(l);
+        }
+        let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
+        for l in links.iter_mut() {
+            if l.recv().map_err(|e| e.to_string())? != b"READY" {
+                return Err("custodian did not send READY".into());
+            }
+        }
+        let check_mac = !cfg.iter().any(|(_, a)| a.windows(2).any(|w| w[0] == "--weaken" && w[1].split(',').any(|c| c == "mac")));
+        Ok(Self { check_mac, links, children, dir, rng: Stream::new(&urandom32(), "selftest/share", 0) })
+    }
+
+    fn share(&mut self, x: &[u64]) -> [Vec<u64>; 3] {
+        let (mut a, mut b, mut c) = (Vec::with_capacity(x.len()), Vec::with_capacity(x.len()), Vec::with_capacity(x.len()));
+        for &v in x {
+            let (s0, s1) = (self.rng.fp(), self.rng.fp());
+            a.push(s0);
+            b.push(s1);
+            c.push(fp61_sub(fp61_sub(v, s0), s1));
+        }
+        [a, b, c]
+    }
+
+    /// Send one op, receive the opened output and check its MAC. `Err` on a custodian abort or a MAC mismatch.
+    fn call(&mut self, op: u8, rows: usize, cols: usize, arrays: &[Vec<u64>], mask: Option<&[bool]>) -> Result<Vec<f64>, String> {
+        let shared: Vec<[Vec<u64>; 3]> = arrays.iter().map(|a| self.share(a)).collect();
+        for i in 0..3 {
+            let mut m = b"DNL1".to_vec();
+            m.push(op);
+            m.extend_from_slice(&(rows as u32).to_le_bytes());
+            m.extend_from_slice(&(cols as u32).to_le_bytes());
+            for s in &shared {
+                m.extend_from_slice(&(s[i].len() as u64).to_le_bytes());
+                m.extend(enc_u64(&s[i]));
+            }
+            if let Some(mk) = mask {
+                m.extend(enc_bits(mk));
+            }
+            self.links[i].send(&m).map_err(|e| e.to_string())?;
+        }
+        let outs: Result<Vec<Vec<u8>>, _> = self.links.iter_mut().map(|l| l.recv()).collect();
+        let outs = outs.map_err(|e| format!("CUSTODIAN_ABORT ({e})"))?;
+        let parse = |m: &[u8]| -> (u32, Vec<u64>) {
+            let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
+            (u32::from_le_bytes(m[4 + tl..8 + tl].try_into().unwrap()), dec_u64(&m[8 + tl..]))
+        };
+        let parts: Vec<_> = outs.iter().map(|m| parse(m)).collect();
+        let n = parts[0].1.len();
+        let y: Vec<u64> = (0..n).map(|i| fp61_add(fp61_add(parts[0].1[i], parts[1].1[i]), parts[2].1[i])).collect();
+        let macs: Result<Vec<Vec<u8>>, _> = self.links.iter_mut().map(|l| l.recv()).collect();
+        let macs = macs.map_err(|e| format!("CUSTODIAN_ABORT ({e})"))?;
+        if self.check_mac && !client_mac_check(&y, &macs) {
+            return Err("CLIENT_MAC_REJECT".into());
+        }
+        let frac = parts[0].0;
+        Ok(y.iter().map(|&v| fp_signed(v) as f64 / (2f64).powi(frac as i32)).collect())
+    }
+
+    fn quit(mut self) -> Result<Vec<String>, String> {
+        let mut stats = Vec::new();
+        for l in self.links.iter_mut() {
+            let mut m = b"DNL1".to_vec();
+            m.push(OP_QUIT);
+            m.extend_from_slice(&[0u8; 8]);
+            l.send(&m).map_err(|e| e.to_string())?;
+        }
+        for l in self.links.iter_mut() {
+            let s = l.recv().map_err(|e| e.to_string())?;
+            stats.push(String::from_utf8_lossy(&s[5..]).to_string());
+        }
+        for c in self.children.iter_mut() {
+            let st = c.wait().map_err(|e| e.to_string())?;
+            if !st.success() {
+                return Err(format!("custodian exited with {st}"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+        Ok(stats)
+    }
+
+    fn abort(mut self) {
+        for c in self.children.iter_mut() {
+            if c.try_wait().ok().flatten().is_none() {
+                let _ = c.kill();
+            }
+            let _ = c.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// `Delta_i` must agree between its two holders, and `sum_p m_p = Delta sum_p y_p`.
+fn client_mac_check(y: &[u64], macs: &[Vec<u8>]) -> bool {
+    if macs.iter().any(|m| m.len() < 20 || &m[..4] != b"MACS") {
+        return false;
+    }
+    let parsed: Vec<(u64, u64, Vec<u64>)> = macs.iter().map(|m| (u64::from_le_bytes(m[4..12].try_into().unwrap()), u64::from_le_bytes(m[12..20].try_into().unwrap()), dec_u64(&m[20..]))).collect();
+    let mut delta = 0u64;
+    for j in 0..3 {
+        let (from1, from2) = (parsed[(j + 1) % 3].1, parsed[(j + 2) % 3].0);
+        if from1 != from2 {
+            return false;
+        }
+        delta = fp61_add(delta, from1);
+    }
+    if parsed.iter().any(|p| p.2.len() != y.len()) {
+        return false;
+    }
+    (0..y.len()).all(|i| fp61_add(fp61_add(parsed[0].2[i], parsed[1].2[i]), parsed[2].2[i]) == fp61_mul(delta, y[i]))
+}
+
+/// Deterministic test inputs.
+struct Lcg(u64);
+impl Lcg {
+    fn f(&mut self) -> f64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+}
+
+/// The four ops on one batch: per op the max abs error against `f64`.
+fn run_ops(c: &mut Client, seed: u64) -> Result<Vec<(&'static str, f64, usize)>, String> {
+    let mut g = Lcg(seed);
+    let mut res = Vec::new();
+    // RMS_NORM: 3 rows of 5120 with an outlier, one row of tiny values
+    {
+        let (rows, d) = (3usize, 5120usize);
+        let eps = 1e-6;
+        let mut x = vec![0f64; rows * d];
+        for (i, v) in x.iter_mut().enumerate() {
+            let r = i / d;
+            *v = (g.f() * 2.0 - 1.0) * [3.0, 0.05, 900.0][r];
+        }
+        x[2 * d + 17] = 4800.0;
+        let mut xs = Vec::new();
+        let mut cs = Vec::new();
+        for r in 0..rows {
+            let row = &x[r * d..(r + 1) * d];
+            let amax = row.iter().fold(0f64, |m, v| m.max(v.abs()));
+            let e = amax.log2().ceil() as i32; // max |x'| in (1/2, 1]
+            let sc = (2f64).powi(-e);
+            xs.extend(row.iter().map(|&v| fp_of(v * sc, ops::X_FRAC)));
+            cs.push(fp_of(d as f64 * eps * sc * sc, 32));
+        }
+        let y = c.call(OP_RMS_NORM, rows, d, &[xs, cs], None)?;
+        let mut err = 0f64;
+        for r in 0..rows {
+            let row = &x[r * d..(r + 1) * d];
+            let inv = 1.0 / (row.iter().map(|v| v * v).sum::<f64>() / d as f64 + eps).sqrt();
+            let (mut re, mut ra, mut big) = (0f64, 0f64, 0f64);
+            for j in 0..d {
+                let e = (y[r * d + j] - row[j] * inv).abs();
+                ra = ra.max(e);
+                big = big.max((row[j] * inv).abs());
+                re = re.max(e / (row[j] * inv).abs().max(1e-3));
+            }
+            if std::env::var("DNL_VERBOSE").is_ok() {
+                eprintln!("rms_norm row {r}: max abs err {ra:.3e}, max |y| {big:.2}, scale ratio y/ref at j=0: {:.6}", y[r * d] / (row[0] * inv));
+            }
+            err = err.max(ra);
+        }
+        res.push(("rms_norm", err, rows * d));
+    }
+    // SILU and SWIGLU over the gate window
+    {
+        let n = 4096usize;
+        let gv: Vec<f64> = (0..n).map(|_| (g.f() * 2.0 - 1.0) * 63.9).collect();
+        let uv: Vec<f64> = (0..n).map(|_| (g.f() * 2.0 - 1.0) * 255.0).collect();
+        let gs: Vec<u64> = gv.iter().map(|&v| fp_of(v, ops::GATE_FRAC)).collect();
+        let us: Vec<u64> = uv.iter().map(|&v| fp_of(v, ops::UP_FRAC)).collect();
+        let y = c.call(OP_SILU, 1, n, &[gs.clone()], None)?;
+        let err = (0..n).fold(0f64, |m, i| m.max((y[i] - ops::silu(gv[i])).abs()));
+        res.push(("silu", err, n));
+        let y = c.call(OP_SWIGLU, 1, n, &[gs, us], None)?;
+        let err = (0..n).fold(0f64, |m, i| m.max((y[i] - ops::silu(gv[i]) * uv[i]).abs()));
+        res.push(("swiglu", err, n));
+    }
+    // SOFT_MAX: 8 rows of 40 with a causal mask
+    {
+        let (rows, len) = (8usize, 40usize);
+        let mut s = vec![0f64; rows * len];
+        let mut mask = vec![false; rows * len];
+        for r in 0..rows {
+            let valid = 33 + r;
+            for j in 0..len {
+                s[r * len + j] = (g.f() * 2.0 - 1.0) * 12.0;
+                mask[r * len + j] = j >= valid;
+            }
+        }
+        let mut sh = Vec::new();
+        for r in 0..rows {
+            let row = &s[r * len..(r + 1) * len];
+            let m = (0..len).filter(|&j| !mask[r * len + j]).fold(f64::MIN, |a, j| a.max(row[j]));
+            sh.extend((0..len).map(|j| fp_of((row[j] - m).max(ops::SCORE_MIN), ops::SCORE_FRAC)));
+        }
+        let y = c.call(OP_SOFT_MAX, rows, len, &[sh], Some(&mask))?;
+        let mut err = 0f64;
+        for r in 0..rows {
+            let row = &s[r * len..(r + 1) * len];
+            let m = (0..len).filter(|&j| !mask[r * len + j]).fold(f64::MIN, |a, j| a.max(row[j]));
+            let z: f64 = (0..len).filter(|&j| !mask[r * len + j]).map(|j| (row[j] - m).exp()).sum();
+            for j in 0..len {
+                let want = if mask[r * len + j] { 0.0 } else { (row[j] - m).exp() / z };
+                err = err.max((y[r * len + j] - want).abs());
+            }
+        }
+        res.push(("soft_max", err, rows * len));
+    }
+    Ok(res)
+}
+
+fn selftest_main(args: &[String]) -> Result<(), String> {
+    let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
+    let json_path = arg(args, "--json").map(PathBuf::from);
+    // tolerances: max abs error per op (outputs of O(1); RMS_NORM outputs reach sqrt(D))
+    // Absolute error budgets. SILU: the table's two-window worst case 3.6e-6, the input's rounding to the tick
+    // (2^-18 times the slope <= 1.1) and the output's (2^-25): 8.0e-6. SWIGLU: that times |up| <= 256 plus up's
+    // rounding (2^-19 times |silu| < 64): 2.2e-3. RMS_NORM: relative 2e-6 (the 2^-25 constant, Newton at 2^-20,
+    // the 2^-16 copy behind the sum of squares) on outputs up to sqrt(5120) = 71.6, plus output rounding: 1.5e-4 is
+    // the bound; outputs of O(1) see about 1e-6. SOFT_MAX: exp table and its rounding (2e-6 relative), 1/sum at
+    // 2^-23 (relative 2.4e-7) on probabilities <= 1: 2.5e-6.
+    let tol = [("rms_norm", 1.5e-4), ("silu", 8e-6), ("swiglu", 2.2e-3), ("soft_max", 2.5e-6)];
+    let t = Instant::now();
+    let mut c = Client::start(threads, &[])?;
+    let res = match run_ops(&mut c, 7) {
+        Ok(r) => r,
+        Err(e) => {
+            c.abort();
+            return Err(format!("honest run failed: {e}"));
+        }
+    };
+    let stats = c.quit()?;
+    let honest_ms = t.elapsed().as_secs_f64() * 1e3;
+    let mut ok = true;
+    let honest_only = args.iter().any(|a| a == "--honest-only");
+    for (name, err, n) in &res {
+        let lim = tol.iter().find(|t| t.0 == *name).unwrap().1;
+        println!("selftest: {name:>9}: {n:>6} elements, max |err| {err:.3e} (tolerance {lim:.0e}) {}", if *err <= lim { "ok" } else { "FAIL" });
+        ok &= *err <= lim;
+    }
+    // Teeth: one deviating custodian per class must make the client reject (abort or MAC reject); with the
+    // targeted check disabled the same deviation must go through.
+    let classes: [(&str, &str); 11] = [
+        ("input_auth", "mac"),
+        ("mul_open", "mac"),
+        ("square_out", "mac"),
+        ("mul_out", "mac"),
+        ("mul_triple", "sacrifice"),
+        ("trunc_open", "mac"),
+        ("trunc_dealer", "dual"),
+        ("spline_open", "mac"),
+        ("spline_dealer", "dual"),
+        ("spline_eval", "mac"),
+        ("output", "mac"),
+    ];
+    let mut teeth = Vec::new();
+    for (class, weaken) in classes.iter().copied().filter(|_| !honest_only) {
+        let run = |extra: Vec<(usize, Vec<String>)>| -> (bool, bool) {
+            let Ok(mut c) = Client::start(threads, &extra) else { return (false, false) };
+            match run_ops(&mut c, 11) {
+                Ok(_) => {
+                    let st = c.quit().unwrap_or_default();
+                    (true, st.iter().any(|s| s.contains("\"tamper_fired\":true")))
+                }
+                Err(_) => {
+                    c.abort();
+                    (false, false)
+                }
+            }
+        };
+        // The deviating role of a step rotates with the call counter; take the first custodian whose weakened run
+        // shows the deviation fired.
+        let (mut who, mut weak_ok, mut weak_fired) = (1usize, false, false);
+        for cand in [1usize, 2, 0] {
+            who = cand;
+            let weak = vec![(cand, vec!["--tamper".to_string(), class.to_string()]), (usize::MAX, vec!["--weaken".to_string(), weaken.to_string()])];
+            (weak_ok, weak_fired) = run(weak);
+            if weak_ok && weak_fired {
+                break;
+            }
+        }
+        let (real_ok, _) = run(vec![(who, vec!["--tamper".to_string(), class.to_string()])]);
+        let tooth = !real_ok && weak_ok && weak_fired;
+        println!("selftest: tamper {class:>14} (custodian {who}): real {} / weakened (-{weaken}) {} {}", if real_ok { "ACCEPTS" } else { "rejects" }, if weak_ok && weak_fired { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
+        ok &= tooth;
+        teeth.push(format!("{{\"class\":\"{class}\",\"custodian\":{who},\"weakened\":\"{weaken}\",\"real_rejects\":{},\"weakened_accepts\":{weak_ok},\"weakened_fired\":{weak_fired},\"tooth\":{tooth}}}", !real_ok));
+    }
+    if let Some(p) = json_path {
+        let rows: Vec<String> = res.iter().map(|(n, e, k)| format!("{{\"op\":\"{n}\",\"elements\":{k},\"max_abs_err\":{e:.4e}}}")).collect();
+        let json = format!("{{\"benchmark\":\"dark_custodiand_selftest\",\"threads_per_process\":{threads},\"honest_wall_ms\":{honest_ms:.1},\"ops\":[{}],\"teeth\":[{}],\"custodians\":[{}],\"pass\":{ok}}}\n", rows.join(","), teeth.join(","), stats.join(","));
+        std::fs::write(&p, json).map_err(|e| e.to_string())?;
+    }
+    if ok { Ok(()) } else { Err("selftest failed".into()) }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let r = if args.iter().any(|a| a == "--custodian") {
+        custodian_main(&args)
+    } else if args.iter().any(|a| a == "--tables") {
+        // worst-case error (both window cases) of candidate tables
+        use dark_nonlin::vec_spline3pc::VecSplineTable;
+        for (k, f, w) in [(10usize, 14usize, 64.0f64), (11, 13, 64.0), (10, 14, 32.0), (11, 13, 32.0)] {
+            let t = VecSplineTable::from_fn(k, f, 2, 46, -w, 2.0 * w, ops::silu);
+            let c = VecSplineTable::from_fn(k.min(10), f, 3, 54, -w, 2.0 * w, ops::silu);
+            println!("silu  [{:>3}, {:>3}) k_bits {k} frac {f}: quad sup err {:.3e}, cubic (k_bits {}) {:.3e}", -w, w, t.sup_error(ops::silu), k.min(10), c.sup_error(ops::silu));
+        }
+        for (k, f) in [(10usize, 14usize), (11, 13)] {
+            let e = |x: f64| x.min(0.0).exp();
+            let t = VecSplineTable::from_fn(k, f, 2, 46, -32.0, 64.0, e);
+            let c = VecSplineTable::from_fn(k.min(10), f, 3, 54, -32.0, 64.0, e);
+            println!("exp   [-32, 32) k_bits {k} frac {f}: quad sup err {:.3e}, cubic {:.3e}", t.sup_error(e), c.sup_error(e));
+        }
+        Ok(())
+    } else if args.iter().any(|a| a == "--selftest") {
+        selftest_main(&args)
+    } else {
+        Err("usage: dark_custodiand --custodian I --dir D [--threads N] | --selftest [--threads N] [--json PATH]".into())
+    };
+    if let Err(e) = r {
+        eprintln!("dark_custodiand: {e}");
+        std::process::exit(1);
+    }
+    let _ = (Path::new("."), fp61_mul(0, 0));
+}
