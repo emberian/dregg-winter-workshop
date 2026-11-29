@@ -273,4 +273,173 @@ theorem leafAll_sizes : (t : Term) → (N : Nat) → sizeOf t ≤ N →
     simp only [Term.mk.sizeOf_spec, TKind.abs.sizeOf_spec] at h
     exact ⟨by omega, leafAll_sizes body N (by omega)⟩
 
+/-!
+## The coherence theorem
+-/
+
+theorem tmTySubst_comp (σ τ : String → HolType) :
+    (t : Term) → tmTySubst τ (tmTySubst σ t) = tmTySubst (tyComp σ τ) t
+  | .mk _ (.const _ _ ty) => by simp only [tmTySubst, tySubst_comp]
+  | .mk _ (.fvar _ ty) => by simp only [tmTySubst, tySubst_comp]
+  | .mk _ (.bvar _ ty) => by simp only [tmTySubst, tySubst_comp]
+  | .mk _ (.app f a ty) => by
+    simp only [tmTySubst, tySubst_comp, tmTySubst_comp σ τ f, tmTySubst_comp σ τ a]
+  | .mk _ (.abs bty body ty) => by
+    simp only [tmTySubst, tySubst_comp, tmTySubst_comp σ τ body]
+
+theorem dOk_leaves : (t : Term) → DOk t →
+    leafAll (fun n p ty => InstE n p ty ∧ DOkCP p) (fun _ _ => True) (fun _ => True) t
+  | .mk _ (.const _ _ _), h => h
+  | .mk _ (.fvar _ _), _ => trivial
+  | .mk _ (.bvar _ _), _ => trivial
+  | .mk _ (.app f a _), h => ⟨dOk_leaves f h.1, dOk_leaves a h.2⟩
+  | .mk _ (.abs _ b _), h => ⟨trivial, dOk_leaves b h⟩
+
+theorem tyAll_self {P : HolType → Prop} : (T : HolType) → TyAll P T → P T
+  | .mk _ (.var _), h => by simpa [TyAll] using h
+  | .mk _ (.op _ _ _), h => by
+    simp only [TyAll] at h
+    exact h.1
+
+/-- What a constant must be for coherence. -/
+def CGood (S N : Nat) (X : String → Prop) (n : OTName) (p : CProv) (ty : HolType) : Prop :=
+  TyGood S X ty ∧ InstE n p ty ∧
+    match p with
+    | .def r => sizeOf r < N ∧ sizeOf r < S ∧ CdefE r ∧ DOk r
+    | .abs _ tp => sizeOf tp < S
+    | .rep _ tp => sizeOf tp < S
+    | .undef => True
+
+/-- Every leaf of the term is good, and its constant definitions are below
+`N`. -/
+def TGood (S N : Nat) (X : String → Prop) (t : Term) : Prop :=
+  leafAll (CGood S N X) (fun _ ty => TyGood S X ty) (TyGood S X) t
+
+/-- A good definition's instance by a good substitution is good. -/
+theorem tgood_inst {S : Nat} {X : String → Prop} {τ : String → HolType} {r : Term}
+    (hT : TyGood S X (tySubst τ r.typeOf)) (hrS : sizeOf r < S)
+    (hcov : ∀ P : String → Prop, tyVarsAll P r.typeOf → TyIn P r) (hdok : DOk r) :
+    TGood S (sizeOf r) X (tmTySubst τ r) := by
+  have hin := hcov _ (tyGood_vars_of_inst (S := S) (X := X) (τ := τ) r.typeOf hT)
+  have hall := leafAll_and r (leafAll_and r hin (leafAll_sizes r (sizeOf r) (Nat.le_refl _)))
+    (dOk_leaves r hdok)
+  have hinst := leafAll_tmTySubst τ r hall
+  have good : ∀ U, tyVarsAll (fun v => TyGood S X (τ v)) U → sizeOf U < sizeOf r →
+      TyGood S X (tySubst τ U) := fun U hv hs =>
+    tyGood_tySubst U (tyPB_of_size S U (by omega)) hv
+  refine leafAll_mono ?_ ?_ ?_ _ hinst
+  · intro n p ty ⟨U, hU, ⟨hv, hs, _⟩, hinstE, hcp⟩
+    subst hU
+    refine ⟨good U hv hs, hinstE.inst τ, ?_⟩
+    cases p with
+    | undef => trivial
+    | abs nm tp =>
+      show sizeOf tp < S
+      have : sizeOf (CProv.abs nm tp) = 1 + sizeOf nm + sizeOf tp := by simp
+      omega
+    | rep nm tp =>
+      show sizeOf tp < S
+      have : sizeOf (CProv.rep nm tp) = 1 + sizeOf nm + sizeOf tp := by simp
+      omega
+    | «def» r' =>
+      have : sizeOf (CProv.def r') = 1 + sizeOf r' := by simp
+      exact ⟨by omega, by omega, hcp.1, hcp.2⟩
+  · intro n ty ⟨U, hU, ⟨hv, hs⟩, _⟩
+    subst hU
+    exact good U hv hs
+  · intro ty ⟨U, hU, ⟨hv, hs⟩, _⟩
+    subst hU
+    exact good U hv hs
+
+theorem wt_tyGood {S : Nat} (hS : 1 < S) {N : Nat} {X : String → Prop} :
+    {Γ : List HolType} → {t : Term} → {ty : HolType} → Wt Γ t ty → TGood S N X t →
+    (∀ x, x ∈ Γ → TyGood S X x) → TyGood S X ty
+  | _, _, _, .bvar _ _ ty _ h, _, hΓ => hΓ ty (List.mem_of_getElem? h)
+  | _, _, _, .fvar _ _ _ _, hl, _ => hl
+  | _, _, _, .const _ _ _ _ _, hl, _ => hl.1
+  | _, _, _, .app _ _ _ _ _ _ _ wf _, hl, hΓ =>
+    ((tyGood_arrow hS _ _ _).mp (wt_tyGood hS wf hl.1 hΓ)).2
+  | _, _, _, .abs _ _ _ _ _ _ wb, hl, hΓ =>
+    (tyGood_arrow hS _ _ _).mpr ⟨hl.1, wt_tyGood hS wb hl.2 (fun x hx => by
+      cases hx with
+      | head => exact hl.1
+      | tail _ hx => exact hΓ x hx)⟩
+
+section Coh
+
+variable (B : DBase) {S : Nat} (hS : 1 < S) {o₁ o₂ : Oracle} (h₁ : AgreeBelow B S o₁)
+  (h₂ : AgreeBelow B S o₂) (V₁ V₂ : NeVar) (σ : String → HolType) {X : String → Prop}
+  (hX : ∀ v, X v → semTy V₁.1 (opOf o₁) (σ v) = V₂.1 v)
+
+/-- Environments that agree, the first at the instantiated context. -/
+def EnvR : (Γ : List HolType) → Env V₁.1 (opOf o₁) (Γ.map (tySubst σ)) →
+    Env V₂.1 (opOf o₂) Γ → Prop
+  | [], _, _ => True
+  | _ :: Γ, ρ₁, ρ₂ => HEq ρ₁.1 ρ₂.1 ∧ EnvR Γ ρ₁.2 ρ₂.2
+
+theorem envGet_rel : (Γ : List HolType) → (ρ₁ : Env V₁.1 (opOf o₁) (Γ.map (tySubst σ))) →
+    (ρ₂ : Env V₂.1 (opOf o₂) Γ) → EnvR V₁ V₂ σ Γ ρ₁ ρ₂ →
+    (i : Nat) → (ty : HolType) → (h : Γ[i]? = some ty) →
+    (h' : (Γ.map (tySubst σ))[i]? = some (tySubst σ ty)) →
+    HEq (envGet (Γ.map (tySubst σ)) ρ₁ i (tySubst σ ty) h') (envGet Γ ρ₂ i ty h)
+  | [], _, _, _, _, _, h, _ => by simp at h
+  | a :: Γ, ρ₁, ρ₂, hρ, 0, ty, h, h' => by
+    have hty : a = ty := by simpa using h
+    subst hty
+    exact hρ.1
+  | _ :: Γ, ρ₁, ρ₂, hρ, i + 1, ty, h, h' =>
+    envGet_rel Γ ρ₁.2 ρ₂.2 hρ.2 i ty (List.getElem?_cons_succ ▸ h)
+      (List.getElem?_cons_succ ▸ h')
+
+theorem dfltVal_heq {T₁ T₂ : HolType}
+    (hcar : semTy V₁.1 (opOf o₁) T₁ = semTy V₂.1 (opOf o₂) T₂) :
+    HEq (dfltVal o₁ V₁ T₁) (dfltVal o₂ V₂ T₂) :=
+  heq_choice hcar _ _
+
+theorem dite_map_heq {X₁ X₂ : Type} {d₁ d₂ : TDData} (hd : d₁ = d₂) (hcar : X₁ = X₂)
+    (F : (d : TDData) → Type) (f : (d : TDData) → F d) (dflt₁ : X₁) (dflt₂ : X₂)
+    (hdf : HEq dflt₁ dflt₂) :
+    HEq (if hc : X₁ = F d₁ then cast hc.symm (f d₁) else dflt₁)
+      (if hc : X₂ = F d₂ then cast hc.symm (f d₂) else dflt₂) := by
+  subst hd hcar
+  have := eq_of_heq hdf
+  subst this
+  rfl
+
+theorem absVal_coh {tname : OTName} {tprov : TyProv} {T₁ T₂ : HolType}
+    (hcar : semTy V₁.1 (opOf o₁) T₁ = semTy V₂.1 (opOf o₂) T₂)
+    (hargs : (absArgs T₁).map (semTyList V₁.1 (opOf o₁)) =
+      (absArgs T₂).map (semTyList V₂.1 (opOf o₂)))
+    (hd : ∀ As, o₁ tname tprov As = o₂ tname tprov As) :
+    HEq (absVal o₁ V₁ tname tprov T₁) (absVal o₂ V₂ tname tprov T₂) := by
+  unfold absVal
+  cases tprov with
+  | undef => exact dfltVal_heq V₁ V₂ hcar
+  | «def» q ws =>
+    cases ha₁ : absArgs T₁ <;> cases ha₂ : absArgs T₂ <;> rw [ha₁, ha₂] at hargs <;>
+      simp only [Option.map_none, Option.map_some, reduceCtorEq, Option.some.injEq] at hargs
+    · exact dfltVal_heq V₁ V₂ hcar
+    · rename_i a₁ a₂
+      exact dite_map_heq (by rw [hargs]; exact hd _) hcar (fun d => d.R → carOf d) absMap _ _
+        (dfltVal_heq V₁ V₂ hcar)
+
+theorem repVal_coh {tname : OTName} {tprov : TyProv} {T₁ T₂ : HolType}
+    (hcar : semTy V₁.1 (opOf o₁) T₁ = semTy V₂.1 (opOf o₂) T₂)
+    (hargs : (repArgs T₁).map (semTyList V₁.1 (opOf o₁)) =
+      (repArgs T₂).map (semTyList V₂.1 (opOf o₂)))
+    (hd : ∀ As, o₁ tname tprov As = o₂ tname tprov As) :
+    HEq (repVal o₁ V₁ tname tprov T₁) (repVal o₂ V₂ tname tprov T₂) := by
+  unfold repVal
+  cases tprov with
+  | undef => exact dfltVal_heq V₁ V₂ hcar
+  | «def» q ws =>
+    cases ha₁ : repArgs T₁ <;> cases ha₂ : repArgs T₂ <;> rw [ha₁, ha₂] at hargs <;>
+      simp only [Option.map_none, Option.map_some, reduceCtorEq, Option.some.injEq] at hargs
+    · exact dfltVal_heq V₁ V₂ hcar
+    · rename_i a₁ a₂
+      exact dite_map_heq (by rw [hargs]; exact hd _) hcar (fun d => carOf d → d.R) repMap _ _
+        (dfltVal_heq V₁ V₂ hcar)
+
+end Coh
+
 end PanZk.HolMeta
