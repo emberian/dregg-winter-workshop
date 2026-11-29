@@ -440,9 +440,13 @@ runs of Jorts committees into a fixed-size **639,673-byte** root (`QSAGIVC1\x00`
   The parent then clears the bitmap and threshold and adds the signer totals with
   checked 64-bit arithmetic. Root verification also checks completion.
 - **Multi-depth QROM extraction scope [lean: `MultiDepthRecursiveQromExtractor.lean`, `RecursiveIvcPublicRowQrom.lean`].**
-  1. *Margin schedule (`2^20` cells, `304 / 148 / 100` queries):* Straight-line extraction
-     in the recorded-query model charges a whole-tree budget below $2^{-128}$ for
-     $d \le 16$ and $Q \le 2^{64}$ (`multidepth_recursive_qrom_lt_2_neg_128`).
+  1. *Margin schedule (`2^20` cells, `304 / 148 / 100` queries):* the whole-tree budget
+     $\text{nodes}(d) \cdot \varepsilon_{\text{sched}}(Q) + \varepsilon_{\text{Merkle}}(Q)$ is below
+     $2^{-128}$ for $d \le 16$ and $Q \le 2^{64}$ (`multidepth_recursive_budget_lt_128`, arithmetic
+     only). Straight-line extraction in the recorded-query model is the finite union bound
+     `multidepth_recursive_qrom_extractor_sound`, which takes each node's bad-event bound as a
+     hypothesis. `measuredIvcExtractionFailure_bound` instantiates it with the measured
+     per-node maximum; no theorem instantiates it with this schedule's error.
   2. *Production `dkt26(23)` whole-tree budget (`267 / 136 / 92 / 70` queries, 95 public sumcheck rounds/node):*
      Prefix-encoded public-round QROM failure mass across all $2^{d+1}-1$ nodes is
      $< 2^{-160}$ for $d \le 20, Q \le 2^{64}$ (`tree_public_sumchecks_qrom`). Combined

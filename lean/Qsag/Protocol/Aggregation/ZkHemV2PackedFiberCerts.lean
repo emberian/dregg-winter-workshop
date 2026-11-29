@@ -1247,7 +1247,17 @@ abbrev SeededScheduleCert (env : WhirEnv QuinticGoldilocks) (n : Nat) :=
   WhirScheduleCert env (zkHemV2ProdSched n) 400
     (packedStagesRoundBounds quinticGoldilocksCard quinticGoldilocksCard_pos (packedProdStages n))
 
-/-- Composed succinct-transcript QROM + 400-bit Merkle soundness `< 2^{-128}` (`logCells ∈ [16, 28]`, `Q ≤ 2^64`). -/
+/-- Composed succinct-transcript QROM + 400-bit Merkle soundness `< 2^{-128}` (`logCells ∈ [16, 28]`, `Q ≤ 2^64`)
+for the Lean WHIR model `whirOracleIop` at the deployed schedule `zkHemV2ProdSched logCells`.
+
+Conditional on three hypotheses this theorem does not discharge:
+* `sc`, a round-by-round `SeededScheduleCert` for the schedule. No inhabitant is constructed for
+  any `logCells` in `[16, 28]` (`ClosedWhirSchedule.lean`, `ClosedProtocolReductions.lean`).
+* `hRoots`, consistency of the opened Merkle roots with the bridge's root schedule.
+* `hMerkle`, the Merkle collision mass bound.
+
+"Deployed" names the schedule and parameters, not the Rust verifier: no theorem relates the Rust
+v2 `verify` to `succinctFsAccept (whirOracleIop …)`. -/
 theorem zkHemV2_deployed_succinct_qrom_soundness_128 {D : Type} [DecidableEq D]
     {cardX cardAnc Q : Nat} (logCells : Nat)
     (hLo : 16 ≤ logCells) (hHi : logCells ≤ 28) (hQ : Q ≤ 2 ^ 64)
