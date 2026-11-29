@@ -10,7 +10,8 @@ and prints them as Lean definitions. A wrong output makes the Lean build fail; i
 false theorem check.
 
 Usage: python3 validation/lattice_bound_certificates.py [--group FILE ...]
-Writes `lean/Hfhss/ConcreteSecurity/Shipped/*.lean` and `validation/results/lean_lattice_bounds.json`.
+Writes `lean/Hfhss/ConcreteSecurity/Shipped/*.lean`. The bounds themselves are read back from those files by
+`validation/lean_concrete_security_diff.py`.
 """
 
 import argparse
@@ -548,14 +549,11 @@ FOOTER = "\nend Hfhss.ConcreteSecurity.Shipped\n"
 
 
 def main():
-    import json
     import os
     ap = argparse.ArgumentParser()
     ap.add_argument("--group", nargs="*", default=None, help="only these files (e.g. Planes6 Teeth)")
     ap.add_argument("--lean-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lean",
                                                        "Hfhss", "ConcreteSecurity", "Shipped"))
-    ap.add_argument("--summary", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "results",
-                                                      "lean_lattice_bounds.json"))
     args = ap.parse_args()
     os.makedirs(args.lean_dir, exist_ok=True)
     summary = []
@@ -580,10 +578,6 @@ def main():
         emit_teeth(out)
         with open(os.path.join(args.lean_dir, "Teeth.lean"), "w") as fh:
             fh.write("\n".join(out) + FOOTER)
-    if args.group is None:
-        with open(args.summary, "w") as fh:
-            json.dump(summary, fh, indent=1)
-            fh.write("\n")
 
 
 if __name__ == "__main__":
