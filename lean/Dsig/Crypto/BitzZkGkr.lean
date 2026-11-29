@@ -20,8 +20,7 @@ fixed children the map `(a, b, c) ↦ (A, B, C)` is a bijection of `F^3` (explic
 masked sumcheck has claim `A_{m-1} + λ (A_{m-1} + B_{m-1})` and final value
 `eq(z, y*) (A B + κ_{m-1} C_{m-1})`, functions of the triples and the coins, so
 `Dsig.Crypto.ZkSumcheckChar2.char2_masked_sumcheck_simulator_bijection` applies to it with the
-`R` masks fixed: the joint translation of `(R, g)` is triangular (first `R`, then each `g` given
-`R`), hence a bijection.
+`R` masks fixed. `Dsig.Crypto.BitzZkGkrCompose.gkr_zk_composition` composes the layers.
 
 `vanish_bool`: the factor `x (1 + x)` is zero on `{0, 1}` in characteristic 2, so `V'_m = V_m`
 on the cube and every layer relation is unchanged.

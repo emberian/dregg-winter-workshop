@@ -75,7 +75,8 @@
 //! `A = V_m~(0, y*) + kappa (a + c y*_w)`, `B = V_m~(1, y*) + kappa (a + b + c y*_w)`,
 //! `C = a + b x*_0 + c x*_w` (`x*` the next layer's point); the matrix of `(a, b, c)` has
 //! determinant `kappa^2 (x*_w + y*_w)`, so `(A, B, C)` is uniform for every witness when
-//! `kappa != 0` and `x*_w != y*_w` (Lean, `Dsig.Crypto.BitzZkGkr`). Every sumcheck is then
+//! `kappa != 0` and `x*_w != y*_w` (Lean, `Dsig.Crypto.BitzZkGkr`; all layers together in
+//! `Dsig.Crypto.BitzZkGkrCompose.gkr_zk_composition`). Every sumcheck is then
 //! simulated by §1 from `(claim, final)`, both functions of the uniform triples and public
 //! values. Distance per layer: `3 / 2^320` plus §1's.
 //!
@@ -222,8 +223,8 @@
 //! | component | implementation | simulator theorem |
 //! |---|---|---|
 //! | masked integer round | [`crate::bitz_bridge::masked_round`] | `bitz_masked_round_abort_distance` |
-//! | char-2 sumcheck mask | `dsig_binfield::zk_sumcheck` | `char2_masked_sumcheck_simulator_bijection` |
-//! | GKR layer masks | [`crate::bitz_gkr::prove_zk`] | per layer `BitzZkGkr.layer_triple_bijective` and the sumcheck bijection; the multi-layer composition and the `3 / 2^320` bad event are prose, and layer `d` needs the leaf reduction to open `R_d` away from `y*_0` |
+//! | char-2 sumcheck mask | `dsig_binfield::zk_sumcheck` | `char2_masked_sumcheck_simulator_bijection`; closed forms against the cube: `maskPoly_cube_sum`, `maskPoly_round` |
+//! | GKR layer masks | [`crate::bitz_gkr::prove_zk`] | `BitzZkGkrCompose.gkr_zk_composition` (all layers, from `BitzZkGkr.layer_mask_bijection` and the sumcheck bijection); the union bound over the per-layer bad events is prose, and the last mask needs the leaf reduction to open `R_d` away from `y*_0` |
 //! | leaf reductions with blinding cells | not built | needs Lemma S (§7), not proved |
 //! | zero-knowledge BaseFold for `K`-valued oracles (mask oracle) | `dsig_binfield::zk_pcs` | \[Dia25, Thm. 4.3\] (paper, not mechanised) |
 //! | zero-knowledge BaseFold for the packed bit tables | not built | \[Dia25, Thm. 4.3\] (paper) |
