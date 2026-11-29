@@ -34,7 +34,7 @@ use dsig_piop::ir::ColumnKind;
 use dsig_piop::{KeccakObligation, PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk};
 
 use crate::mldsa65::{
-    self, BETA, CTILDE_BYTES, GAMMA1, GAMMA2, K, KeccakSite, L, N, OMEGA, PublicKey, Q, TAU, VerifyTrace,
+    self, BETA, GAMMA1, GAMMA2, K, KeccakSite, L, N, OMEGA, PublicKey, Q, TAU, VerifyTrace,
 };
 use crate::pinned::Pinned;
 
@@ -153,10 +153,20 @@ pub enum VerifyError {
     PublicKey,
     /// The supplied `A_hat` is not `ExpandA(rho)`.
     ExpandA,
+    /// A coefficient of `A_hat` is outside `[0, q)` or one of `t1` outside `[0, 2^10)`.
+    Range,
     Proof(ZkVerifyError),
 }
 
 impl Statement {
+    /// Every coefficient in the range the Lean statement's public columns assume.
+    pub fn in_range(&self) -> bool {
+        self.a_hat.len() == K
+            && self.t1.len() == K
+            && self.a_hat.iter().flatten().flatten().all(|&a| (0..Q).contains(&a))
+            && self.t1.iter().flatten().all(|&t| t < 1 << 10)
+    }
+
     /// `(ExpandA(rho), t1, mu)` for the encoded public key `pk`.
     pub fn new(pk: &[u8], mu: &[u8; 64]) -> Result<Statement, VerifyError> {
         let pk = PublicKey::from_bytes(pk).ok_or(VerifyError::PublicKey)?;
@@ -251,17 +261,14 @@ impl Choices {
 #[derive(Clone, Debug)]
 pub struct Assignment {
     pub fills: Vec<Fill>,
-    /// Every derived value fits its decomposition and every derived equation closes (the
-    /// assignment satisfies the descriptor iff this holds and the choices are internally
-    /// consistent; [`MlDsaCircuit::violations`] is the exact check).
+    /// Every derived value fits its decomposition and every derived equation closes. A sanity
+    /// flag of the filler, not the relation: [`MlDsaCircuit::violations`] is the exact check.
     pub closes: bool,
     /// The challenge `c` the assignment encodes.
     pub c: [i32; N],
     /// `w'_approx` and `w1 = UseHint(h, w'_approx)`.
     pub w_approx: Vec<[i64; N]>,
     pub w1: Vec<[u8; N]>,
-    /// The `kin` state of each permutation.
-    pub kin: [State; PERMS],
 }
 
 impl Assignment {
@@ -276,9 +283,12 @@ impl Assignment {
     /// Whether each claimed `kout` state is Keccak-f[1600] of its `kin` state: the relation that
     /// `verify_zk` leaves to [`KeccakPending`].
     pub fn keccak_holds(&self) -> bool {
-        let kout = self.fill("kout");
+        let (kin, kout) = (self.fill("kin"), self.fill("kout"));
         (0..PERMS).all(|p| {
-            let mut s = self.kin[p];
+            let mut s = [0u64; 25];
+            for i in 0..STATE_BITS {
+                s[i / 64] |= kin.u("bit", STATE_ROWS * p + i) << (i % 64);
+            }
             keccak_f(&mut s);
             (0..STATE_ROWS).all(|i| kout.u("bit", STATE_ROWS * p + i) == state_bit(&s, i) as u64)
         })
@@ -316,6 +326,12 @@ impl MlDsaCircuit {
                 free(cpl_addr(j)) && free(cmi_addr(j)) && (0..L).all(|s| free(zs_addr(s, j))) && (0..K).all(|r| free(ntt_addr(12 + r, 0, j)))
             });
             assert!(inputs, "z, c and w'_approx sit at free rows");
+            let kin = Fill::new(&desc, "kin");
+            let msg_rows = (0..kin.rows()).all(|r| {
+                let (p, i) = (r / STATE_ROWS, r % STATE_ROWS);
+                (kin.u("isc", r) == 1 || (p < PERMS - 1 && i < RATE_BITS)) && (kin.u("ismu", r) == 0 || r < 512)
+            });
+            assert!(msg_rows, "only absorbed message bits are unfixed, and mu is the first 512");
             let keccak = desc.keccak_gkr_calls();
             assert_eq!(keccak.len(), 1, "one Keccak call");
             Self { desc }
@@ -386,7 +402,6 @@ impl MlDsaCircuit {
             cur = nxt;
         }
         closes &= cur == N as u64 && steps.len() == TAU;
-        steps.truncate(TAU);
 
         // sp, sb: the steps of Algorithm 29 and the state of `c` before and after each.
         let (mut pl, mut mi) = ([0u64; N], [0u64; N]);
@@ -443,9 +458,8 @@ impl MlDsaCircuit {
         let mut free: Vec<Option<u64>> = vec![None; m.rows()];
         for j in 0..N {
             for s in 0..L {
-                let zs = ch.z[s][j] as i64 + ZOFF;
-                closes &= (0..1 << 23).contains(&zs);
-                free[zs_addr(s, j)] = Some(zs.rem_euclid(1 << 23) as u64);
+                // The representative mod q; the exact row `3144 + 8 zs` decides whether it is small.
+                free[zs_addr(s, j)] = Some((ch.z[s][j] as i64 + ZOFF).rem_euclid(Q) as u64);
             }
             free[cpl_addr(j)] = Some(pl[j]);
             free[cmi_addr(j)] = Some(mi[j]);
@@ -496,7 +510,6 @@ impl MlDsaCircuit {
 
         // kin: the absorbed blocks of `mu || w1Encode(w1)` and of `c_tilde`, XOR the previous output.
         let msg: Vec<u8> = [&st.mu[..], &mldsa65::w1_encode(&w1)].concat();
-        let ctilde: Vec<u8> = (0..CTILDE_BYTES).map(|b| state_byte(&ch.kout[PERMS - 2], b)).collect();
         let padded = |m: &[u8], blocks: usize| -> Vec<u8> {
             let mut v = m.to_vec();
             v.resize(blocks * RATE_BITS / 8, 0);
@@ -505,18 +518,15 @@ impl MlDsaCircuit {
             v
         };
         let blocks = padded(&msg, PERMS - 1);
-        let sib = padded(&ctilde, 1);
-        let mut kin_states = [[0u64; 25]; PERMS];
         for p in 0..PERMS {
             for i in 0..STATE_ROWS {
                 let r = STATE_ROWS * p + i;
-                let in_rate = |src: &[u8], k: usize| i < RATE_BITS && (src[k / 8] >> (k % 8)) & 1 == 1;
+                // Rows without a fixed block bit are message bits (checked in `get`).
                 let blk = if kin.u("isc", r) == 1 {
                     kin.u("cv", r)
-                } else if p < PERMS - 1 {
-                    in_rate(&blocks, RATE_BITS * p + i) as u64
                 } else {
-                    in_rate(&sib, i) as u64
+                    let n = RATE_BITS * p + i;
+                    ((blocks[n / 8] >> (n % 8)) & 1) as u64
                 };
                 if kin.u("ismu", r) == 1 {
                     kin.set("mub", r, blk);
@@ -531,9 +541,6 @@ impl MlDsaCircuit {
                 kin.set("blk", r, blk);
                 kin.set("prev", r, prev);
                 kin.set("bit", r, bit);
-                if bit == 1 && i < STATE_BITS {
-                    kin_states[p][i / 64] |= 1 << (i % 64);
-                }
             }
         }
         for i in 0..sp.rows() {
@@ -546,7 +553,7 @@ impl MlDsaCircuit {
                 kout.bump(&format!("mb{b}"), stt.u(&format!("ba{b}"), t) as usize);
             }
         }
-        Assignment { fills, closes, c, w_approx, w1, kin: kin_states }
+        Assignment { fills, closes, c, w_approx, w1 }
     }
 
     /// Every gate (`table/gate`) that does not vanish on some row, and every bus (`bus/name`)
@@ -625,14 +632,18 @@ impl MlDsaCircuit {
     /// Run `verify_zk` on `proof` for `st`. An accepting result still carries the undischarged
     /// Keccak obligation.
     pub fn verify(&self, st: &Statement, proof: &ZkPiopProof) -> Result<KeccakPending, VerifyError> {
+        if !st.in_range() {
+            return Err(VerifyError::Range);
+        }
         verify_zk(&self.public_inputs(st), proof, &mut Transcript::new(PROTOCOL)).map(KeccakPending).map_err(VerifyError::Proof)
     }
 }
 
 /// Fill every row of `m` by running its preprocessed program: free rows from `free` (or `0`),
 /// fixed rows from `kc`, computed rows `[v] + q [k] = x + (zp + sa pub + sc u) y` from the rows
-/// they read, with the read multiplicities. Returns whether every computed row closes: values
-/// below `2^23`, quotients below `2^24`, `[k] = 0` on exact rows and `x + zp y ≡ 0` on zero rows.
+/// they read, with the read multiplicities. Exact rows whose sum is not a 23-bit number get the
+/// reduced pair `(t mod q, t / q)`. Returns whether every computed row closes: quotients below
+/// `2^24`, `[k] = 0` on exact rows and `x + zp y ≡ 0` on zero rows.
 fn run_program(m: &mut Fill, free: &[Option<u64>]) -> bool {
     let rows = m.rows();
     let mut val: Vec<Option<u64>> = vec![None; rows];
@@ -645,6 +656,7 @@ fn run_program(m: &mut Fill, free: &[Option<u64>]) -> bool {
                 continue;
             }
             if m.u("fx", a) == 1 {
+                ok &= m.u("op", a) == 0;
                 val[a] = Some(m.u("kc", a));
                 continue;
             }
@@ -667,9 +679,12 @@ fn run_program(m: &mut Fill, free: &[Option<u64>]) -> bool {
             let (v, k) = if m.u("zr", a) == 1 {
                 ok &= t % q == 0;
                 (0, t / q)
+            } else if m.u("ex", a) == 1 && t < 1 << 23 {
+                (t, 0)
             } else if m.u("ex", a) == 1 {
-                ok &= t < 1 << 23;
-                (t % (1 << 23), 0)
+                // Not a 23-bit number: the reduced pair, which only `m_ex` (`[k] = 0`) refuses.
+                ok = false;
+                (t % q, t / q)
             } else {
                 (t % q, t / q)
             };

@@ -82,7 +82,7 @@ fn honest_kats_satisfy_the_descriptor() {
 }
 
 #[test]
-fn honest_kat_proves_and_binds_the_statement() {
+fn honest_kat_passes_verify_zk_with_keccak_pending_and_binds_the_statement() {
     let c = MlDsaCircuit::get();
     let (st, ch) = instance(0);
     let t0 = Instant::now();
@@ -92,7 +92,7 @@ fn honest_kat_proves_and_binds_the_statement() {
     let proof = c.prove_assignment(&a, &mut XofRng::from_seed([1; 32]));
     let t_prove = t0.elapsed();
     let t0 = Instant::now();
-    let pending = c.verify(&st, &proof).expect("honest proof verifies");
+    let pending = c.verify(&st, &proof).expect("honest proof passes verify_zk");
     let t_verify = t0.elapsed();
     assert_eq!(pending.0.len(), 1);
     assert_eq!((pending.0[0].name.as_str(), pending.0[0].log_rows), ("mldsa_perm", 14));
@@ -116,6 +116,9 @@ fn honest_kat_proves_and_binds_the_statement() {
     let mut wrong_mu = st.clone();
     wrong_mu.mu[63] ^= 0x80;
     assert!(matches!(c.verify(&wrong_mu, &proof), Err(VerifyError::Proof(_))), "mu is bound");
+    let mut wide = st.clone();
+    wide.a_hat[0][0][0] += 8_380_417;
+    assert_eq!(c.verify(&wide, &proof), Err(VerifyError::Range), "A_hat is reduced mod q");
 }
 
 #[test]
@@ -141,10 +144,20 @@ fn tooth(st: &Statement, ch: &Choices, want: &[&str], seed: u8, err: Result<Kecc
 
 #[test]
 fn tooth_z_at_gamma1_minus_beta_rejected() {
-    // `w'_approx` follows the new `z`; only the exact row `3144 + 8 zs` (now `2^23`) fails.
+    // `w'_approx` follows the new `z`. The exact row `3144 + 8 zs` is `2^23 = q + 8191`; its
+    // reduced pair `v = 8191`, `k = 1` satisfies `m_op`, and only `m_ex` (`k = 0`) refuses it.
     let (st, mut ch) = instance(0);
     ch.z[0][0] = (GAMMA1 - BETA) as i32;
-    tooth(&st, &ch, &["m/m_op"], 2, zerocheck("m"));
+    tooth(&st, &ch, &["m/m_ex"], 2, zerocheck("m"));
+}
+
+#[test]
+fn tooth_z_at_minus_gamma1_plus_beta_rejected() {
+    // `zs = z + gamma1 - beta - 1 = -1` is represented as `q - 1`; the exact row is again refused
+    // only by `m_ex`.
+    let (st, mut ch) = instance(0);
+    ch.z[3][100] = -(GAMMA1 - BETA) as i32;
+    tooth(&st, &ch, &["m/m_ex"], 7, zerocheck("m"));
 }
 
 #[test]
@@ -194,7 +207,7 @@ fn tooth_rejected_sample_in_ball_byte_claimed_accepted() {
 }
 
 #[test]
-fn tampered_ctilde_is_caught_only_by_the_undischarged_keccak_obligation() {
+fn tampered_ctilde_passes_verify_zk_and_breaks_only_the_undischarged_keccak_relation() {
     // The prover claims a different `c_tilde` as the output of the last absorb. No gate or bus
     // relates `kin.bit` to `kout.bit`, so the assignment satisfies the descriptor and `verify_zk`
     // accepts; the Keccak relation is false, and only discharging `KeccakPending` would catch it.
