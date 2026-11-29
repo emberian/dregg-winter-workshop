@@ -105,8 +105,8 @@ single precision), AMDVLK 2025.Q2.1. Host: Intel Core i9-12900, 22 worker thread
 minimum of 5 runs. Device time is the wall time of the driver call with every submission waited on; the CPU
 column is the same function on the same inputs on the same host.
 
-The host is shared. The per-phase table below was taken with it nearly idle. The forward-pass table was taken
-while other jobs kept its load average between 14 and 29 (24 hardware threads): the device column moves little under that load
+The host is shared. In the first-port subsections below, the per-phase table was taken with it nearly idle and the
+forward-pass table was taken while other jobs kept its load average between 14 and 29 (24 hardware threads): the device column moves little under that load
 (a relinearization is 32.0 ms idle and 36.2 ms loaded), the CPU column moves a lot (648 ms idle, 1,040 ms
 loaded), so the CPU / device ratios in the forward-pass table overstate the gap and are not the claim. The
 recorded EPYC figures are.
