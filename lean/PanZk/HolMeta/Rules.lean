@@ -622,4 +622,106 @@ theorem ruleApp_rel {s s' : Store} {th₁ th₂ th : Thm} (hs : StoreOk s) (hn :
       obtain ⟨x, hx, rfl⟩ := List.mem_map.mp he
       exact List.mem_map_of_mem ((unionHyps_mem hs t₁.hyps t₂.hyps x).mpr (Or.inr hx))
 
+/-!
+## Derived rules
+
+`sym`, `trans`, `proveHyp` and the two congruence helpers are compositions of
+the rules above.
+-/
+
+theorem tmIn_app {s : Store} {Γ : List HolType} {t f a : Term} {ty : HolType}
+    (hs : StoreOk s) (ht : TmIn s Γ t) (hk : t.kind = .app f a ty) :
+    TmIn s Γ f ∧ TmIn s Γ a := by
+  have hn := hs.tmOk t ht.1
+  rw [hk] at hn
+  obtain ⟨w⟩ := ht.2
+  rw [eraseTm_kind hk, eraseTKind, typeOf_app hk] at w
+  cases w with
+  | app _ _ _ dom _ iArr _ wf wa =>
+    exact ⟨⟨hn.1, ⟨wt_erase_typeOf wf ▸ wf⟩⟩, ⟨hn.2.1, ⟨wt_erase_typeOf wa ▸ wa⟩⟩⟩
+
+theorem ruleRator_rel {s s' : Store} {th₁ th : Thm} {tm : Term} (hs : StoreOk s)
+    (hn : Normal s) (t₁ : ThmOk s th₁) (ht : TmIn s [] tm)
+    (h : ruleRator th₁ tm s = .ok th s') :
+    StoreOk s' ∧ Ext s s' ∧ ThmOk s' th := by
+  unfold ruleRator at h
+  obtain ⟨th₀, s₁, h₀, k⟩ := bind_ok h
+  obtain ⟨hs₁, e₁, t₀⟩ := ruleRefl_rel hs ht h₀
+  obtain ⟨hs₂, e₂, t₂⟩ := ruleApp_rel hs₁ (hn.mono e₁) (t₁.mono e₁) t₀ k
+  exact ⟨hs₂, e₁.trans e₂, t₂⟩
+
+theorem ruleRand_rel {s s' : Store} {th₁ th : Thm} {tm : Term} (hs : StoreOk s)
+    (hn : Normal s) (ht : TmIn s [] tm) (t₁ : ThmOk s th₁)
+    (h : ruleRand tm th₁ s = .ok th s') :
+    StoreOk s' ∧ Ext s s' ∧ ThmOk s' th := by
+  unfold ruleRand at h
+  obtain ⟨th₀, s₁, h₀, k⟩ := bind_ok h
+  obtain ⟨hs₁, e₁, t₀⟩ := ruleRefl_rel hs ht h₀
+  obtain ⟨hs₂, e₂, t₂⟩ := ruleApp_rel hs₁ (hn.mono e₁) t₀ (t₁.mono e₁) k
+  exact ⟨hs₂, e₁.trans e₂, t₂⟩
+
+theorem ruleProveHyp_rel {s s' : Store} {th₁ th₂ th : Thm} (hs : StoreOk s)
+    (hn : Normal s) (t₁ : ThmOk s th₁) (t₂ : ThmOk s th₂)
+    (h : ruleProveHyp th₁ th₂ s = .ok th s') :
+    StoreOk s' ∧ Ext s s' ∧ ThmOk s' th := by
+  unfold ruleProveHyp at h
+  obtain ⟨th₀, s₁, h₀, k⟩ := bind_ok h
+  obtain ⟨hs₁, e₁, t₀⟩ := ruleDeduct_rel hs t₁ t₂ h₀
+  obtain ⟨hs₂, e₂, t₃⟩ := ruleEqMp_rel hs₁ (hn.mono e₁) t₀ (t₁.mono e₁) k
+  exact ⟨hs₂, e₁.trans e₂, t₃⟩
+
+theorem ruleTrans_rel {s s' : Store} {th₁ th₂ th : Thm} (hs : StoreOk s)
+    (hn : Normal s) (t₁ : ThmOk s th₁) (t₂ : ThmOk s th₂)
+    (h : ruleTrans th₁ th₂ s = .ok th s') :
+    StoreOk s' ∧ Ext s s' ∧ ThmOk s' th := by
+  unfold ruleTrans at h
+  obtain ⟨⟨tm, x⟩, s₁, hd, k₁⟩ := bind_ok h
+  clear h
+  obtain ⟨hse, ty, hk⟩ := destApp_rel hd
+  subst hse
+  dsimp only at k₁
+  obtain ⟨th₀, s₂, h₀, k₂⟩ := bind_ok k₁
+  clear k₁
+  obtain ⟨hs₂, e₂, t₀⟩ := ruleRefl_rel hs (tmIn_app hs (thmOk_concl_in t₁) hk).1 h₀
+  obtain ⟨th₃, s₃, h₃, k₃⟩ := bind_ok k₂
+  clear k₂
+  obtain ⟨hs₃, e₃, t₃⟩ := ruleApp_rel hs₂ (hn.mono e₂) t₀ (t₂.mono e₂) h₃
+  obtain ⟨hs₄, e₄, t₄⟩ :=
+    ruleEqMp_rel hs₃ (hn.mono (e₂.trans e₃)) t₃ (t₁.mono (e₂.trans e₃)) k₃
+  exact ⟨hs₄, (e₂.trans e₃).trans e₄, t₄⟩
+
+theorem ruleSym_rel {s s' : Store} {th₁ th : Thm} (hs : StoreOk s)
+    (hn : Normal s) (t₁ : ThmOk s th₁) (h : ruleSym th₁ s = .ok th s') :
+    StoreOk s' ∧ Ext s s' ∧ ThmOk s' th := by
+  unfold ruleSym at h
+  obtain ⟨⟨eqL, x⟩, s₁, hd₁, k₁⟩ := bind_ok h
+  clear h
+  obtain ⟨hse, ty₁, hk₁⟩ := destApp_rel hd₁
+  subst hse
+  dsimp only at k₁
+  obtain ⟨⟨eq, l⟩, s₂, hd₂, k₂⟩ := bind_ok k₁
+  clear k₁
+  obtain ⟨hse, ty₂, hk₂⟩ := destApp_rel hd₂
+  subst hse
+  dsimp only at k₂
+  have hin := tmIn_app hs (tmIn_app hs (thmOk_concl_in t₁) hk₁).1 hk₂
+  obtain ⟨th₀, s₃, h₀, k₃⟩ := bind_ok k₂
+  clear k₂
+  obtain ⟨hs₃, e₃, t₀⟩ := ruleRefl_rel hs hin.2 h₀
+  obtain ⟨thE, s₄, hE, k₄⟩ := bind_ok k₃
+  clear k₃
+  obtain ⟨hs₄, e₄, tE⟩ := ruleRefl_rel hs₃ (hin.1.mono e₃) hE
+  obtain ⟨thR, s₅, hR, k₅⟩ := bind_ok k₄
+  clear k₄
+  have e₃₄ := e₃.trans e₄
+  obtain ⟨hs₅, e₅, tR⟩ := ruleApp_rel hs₄ (hn.mono e₃₄) tE (t₁.mono e₃₄) hR
+  obtain ⟨th₁', s₆, h₁', k₆⟩ := bind_ok k₅
+  clear k₅
+  have e₃₅ := e₃₄.trans e₅
+  obtain ⟨hs₆, e₆, t₁'⟩ := ruleApp_rel hs₅ (hn.mono e₃₅) tR (t₀.mono (e₄.trans e₅)) h₁'
+  have e₃₆ := e₃₅.trans e₆
+  obtain ⟨hs₇, e₇, t₇⟩ :=
+    ruleEqMp_rel hs₆ (hn.mono e₃₆) t₁' (t₀.mono ((e₄.trans e₅).trans e₆)) k₆
+  exact ⟨hs₇, e₃₆.trans e₇, t₇⟩
+
 end PanZk.HolMeta
