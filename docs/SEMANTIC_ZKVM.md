@@ -77,8 +77,9 @@ There is no separate public-input argument. The public column `pub` of a compile
 statement proved is `∃ sec. program(pub, sec) = pub'`.
 
 **Is `sec` hidden?** Not yet in the slice, and in part elsewhere. Section 2.1 describes the
-zero-knowledge spine, which hides everything for the coprocessors that have a zero-knowledge
-mode (the gate circuit and the wiring). The slice also uses Twist (a zero-knowledge mode is
+zero-knowledge spine for the coprocessors that have a zero-knowledge mode (the gate circuit and
+the wiring): what is proved about it, and what is not, is listed there; in particular no
+simulator for a whole spine proof is mechanised. The slice also uses Twist (a zero-knowledge mode is
 being written by the `dsig-twist` lane) and the SHA-256 descriptor through the BitZ bridge (not
 zero-knowledge: its GKR and leaves are open in the `dsig-realcrypto-zk` design,
 `crates/dsig-ring-switch/src/bitz_zk.rs`). Until both exist, `sec` means "not part of the
@@ -140,15 +141,15 @@ binding of the commitment and the soundness of its ring-switching and BaseFold p
 `crates/dsig-spine/src/zk.rs`, `crates/dsig-binfield/src/zk_bitpcs.rs`,
 `lean/Dsig/Crypto/ZkBaseFold.lean`, `lean/Dsig/Crypto/ZkBitPcs.lean` (dsig-v2). **New.**
 
-* **Hiding bit table.** `zk_bitpcs` commits a packed bit table and opens one claim without
-  revealing anything beyond it. The table's top variable is a blinding variable whose half holds
+* **Hiding bit table.** `zk_bitpcs` commits a packed bit table and opens one claim; in the model
+  of the Lean theorems below its view depends on the table only through the claim. The table's top variable is a blinding variable whose half holds
   uniform bits; each of the 64 ring-switch lanes is masked by its own blinding bits; the ring
   switch's linear query is opened by `zk_pcs`, the zero-knowledge BaseFold of Diamond's
   Construction 4.1 (built by the `dsig-realcrypto-zk` lane).
 * **Masks.** Every sumcheck mask of a proof is drawn before the first challenge, kept in one
   `MaskBank` and committed with `zk_pcs`; every mask value a verifier reads is opened from it.
 * **Claims** are hidden by blinding bits. A coprocessor's claim says which: its own segment's
-  blinding rows (no two claims may read the same region), or the table's blinding half jointly
+  blinding rows (the regions of different claims must be disjoint sub-cubes), or the table's blinding half jointly
   with the final lanes. All claims are batched to one point by a masked sumcheck and opened once.
 * **Run-time conditions.** Hiding needs each blinding coordinate to be nonzero and the `GF(2)`-span
   of the relevant `eq` values to be all of `GF(2^320)`. Both are computed, and a failing point is
@@ -159,7 +160,8 @@ binding of the commitment and the soundness of its ring-switching and BaseFold p
 
 Lean (**proved**, in the interactive ideal-commitment model with fixed verifier coins):
 `basefold_simulator_bijection` (Diamond's simulator as a bijection of pads and mask, with his
-Lemma 4.4 as a hypothesis), `lanes_blinding_bijection` (the XOR flip of blinding bits that matches
+Lemma 4.4 and, in the composition, the ring switch's identity for honest packing as
+hypotheses), `lanes_blinding_bijection` (the XOR flip of blinding bits that matches
 two tables' lanes, in characteristic 2 with the span condition), and `zk_bitpcs_simulator`
 (their composition). Teeth in Lean and Rust: without pads, or without blinding, two tables with
 the same claim are told apart; a plain `BinPcs` opening lets a distinguisher read a data bit off
