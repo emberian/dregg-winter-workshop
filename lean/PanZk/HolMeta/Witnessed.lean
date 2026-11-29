@@ -160,4 +160,208 @@ theorem witnessAx_consistent (hdne : HasDNE axs) (hcon : Consistent axs H)
 
 end One
 
+/-!
+## All the witness axioms
+-/
+
+/-- Every free variable's name has fewer than `L` components. -/
+def ShortNames (L : Nat) (t : Term) : Prop :=
+  leafAll (fun _ _ _ => True) (fun n _ => n.comps.length < L) (fun _ => True) t
+
+theorem fresh_of_short {L : Nat} {t : Term} (h : ShortNames L t) {name : OTName}
+    (hL : L ≤ name.comps.length) (ty : HolType) : fvFree name ty t :=
+  leafAll_mono (fun _ _ _ h => h)
+    (fun n _ hn hc => by
+      rw [hc.1] at hn
+      omega)
+    (fun _ h => h) t h
+
+theorem WKey.bodies_short (k : WKey) : ShortNames k.lvl k.b₁ ∧ ShortNames k.lvl k.b₂ := by
+  have h := fvName_lt k.tm k.lvl (Nat.le_refl _)
+  simp only [WKey.tm, WKey.f, WKey.g, mkAbsT, leafAll, true_and] at h
+  exact h
+
+theorem fvFree_wAx {N : Nat} {k : WKey} {c : OTName} {ty : HolType}
+    (h₁ : fvFree c ty k.b₁) (h₂ : fvFree c ty k.b₂) (hne : ¬ (wName N k = c ∧ k.bty = ty)) :
+    fvFree c ty (wAx N k) := by
+  simp only [fvFree, not_and] at h₁ h₂
+  rw [not_and] at hne
+  simp [fvFree, wAx, neg, wA, wB, semEqTerm, mkAppT, mkAbsT, WKey.f, WKey.g, tmF, tmT, constT,
+    idBool', leafAll, wVar]
+  exact ⟨⟨⟨h₁, hne⟩, h₂, hne⟩, h₁, h₂⟩
+
+section All
+
+variable {axs : List (List Term × Term)} {H₀ : Term → Prop} {N : Nat}
+
+/-- The starting theory with the witness axioms of level below `n`. -/
+def wStage (H₀ : Term → Prop) (N n : Nat) : Term → Prop :=
+  fun x => H₀ x ∨ ∃ k : WKey, k.Valid ∧ k.lvl < n ∧ x = wAx N k
+
+/-- The witness variable of `k` is fresh for the axiom of a different pair
+that is no longer. -/
+theorem wName_fresh_wAx {k k' : WKey} (hle : k'.lvl ≤ k.lvl) (hne : k' ≠ k) :
+    fvFree (wName N k) k.bty (wAx N k') := by
+  have hb := k'.bodies_short
+  have hlen : k'.lvl ≤ (wName N k).comps.length := by
+    rw [wName_length]
+    omega
+  exact fvFree_wAx (fresh_of_short hb.1 hlen _) (fresh_of_short hb.2 hlen _)
+    (fun hc => hne (wName_inj hc.1))
+
+theorem wName_fresh_self (k : WKey) :
+    fvFree (wName N k) k.bty k.b₁ ∧ fvFree (wName N k) k.bty k.b₂ := by
+  have hb := k.bodies_short
+  have hlen : k.lvl ≤ (wName N k).comps.length := by
+    rw [wName_length]
+    omega
+  exact ⟨fresh_of_short hb.1 hlen _, fresh_of_short hb.2 hlen _⟩
+
+variable (hdne : HasDNE axs) (hN : ∀ h, H₀ h → ShortNames N h)
+
+include hdne hN in
+theorem wStage_add (n : Nat) (hcon : Consistent axs (wStage H₀ N n)) :
+    ∀ ks : List WKey, (∀ k, k ∈ ks → k.Valid ∧ k.lvl = n) →
+      Consistent axs (fun x => wStage H₀ N n x ∨ ∃ k, k ∈ ks ∧ x = wAx N k) := by
+  intro ks
+  induction ks with
+  | nil =>
+    intro _ hp
+    exact hcon (hp.mono fun x hx => hx.elim id (fun ⟨_, hk, _⟩ => by cases hk))
+  | cons k ks ih =>
+    intro hks
+    have ih' := ih (fun k' hk' => hks k' (List.mem_cons_of_mem _ hk'))
+    by_cases hmem : k ∈ ks
+    · intro hp
+      refine ih' (hp.mono fun x hx => hx.elim Or.inl ?_)
+      rintro ⟨k', hk', rfl⟩
+      cases hk' with
+      | head => exact Or.inr ⟨k, hmem, rfl⟩
+      | tail _ h => exact Or.inr ⟨k', h, rfl⟩
+    · obtain ⟨hkv, hkl⟩ := hks k List.mem_cons_self
+      have hself := wName_fresh_self (N := N) k
+      have hfresh : ∀ h, (wStage H₀ N n h ∨ ∃ k', k' ∈ ks ∧ h = wAx N k') →
+          fvFree (wName N k) k.bty h := by
+        intro h hh
+        rcases hh with (h0 | ⟨k', _, hlt, rfl⟩) | ⟨k', hk', rfl⟩
+        · exact fresh_of_short (hN h h0) (by rw [wName_length]; omega) _
+        · exact wName_fresh_wAx (by omega) (fun he => by subst he; omega)
+        · exact wName_fresh_wAx
+            (by have := (hks k' (List.mem_cons_of_mem _ hk')).2; omega)
+            (fun he => hmem (he ▸ hk'))
+      have hc := witnessAx_consistent hdne ih' hkv hfresh hself.1 hself.2
+      intro hp
+      refine hc (hp.mono fun x hx => ?_)
+      rcases hx with h | ⟨k', hk', rfl⟩
+      · exact Or.inl (Or.inl h)
+      · cases hk' with
+        | head => exact Or.inr rfl
+        | tail _ h => exact Or.inl (Or.inr ⟨k', h, rfl⟩)
+
+include hdne hN in
+theorem wStage_consistent (hcon : Consistent axs H₀) :
+    ∀ n, Consistent axs (wStage H₀ N n) := by
+  intro n
+  induction n with
+  | zero =>
+    intro hp
+    exact hcon (hp.mono fun x hx => hx.elim id (fun ⟨_, _, hlt, _⟩ => by omega))
+  | succ n ih =>
+    intro ⟨hs, hh, d⟩
+    have hex : ∀ l : List Term, (∀ h, h ∈ l → wStage H₀ N (n + 1) h) →
+        ∃ ks : List WKey, (∀ k, k ∈ ks → k.Valid ∧ k.lvl = n) ∧
+          ∀ h, h ∈ l → wStage H₀ N n h ∨ ∃ k, k ∈ ks ∧ h = wAx N k := by
+      intro l
+      induction l with
+      | nil => exact fun _ => ⟨[], fun _ h => (by cases h), fun _ h => (by cases h)⟩
+      | cons a l ihl =>
+        intro hl
+        obtain ⟨ks, hks, hcov⟩ := ihl (fun h hm => hl h (List.mem_cons_of_mem _ hm))
+        rcases hl a List.mem_cons_self with h0 | ⟨k, hkv, hlt, rfl⟩
+        · refine ⟨ks, hks, ?_⟩
+          intro h hm
+          cases hm with
+          | head => exact Or.inl (Or.inl h0)
+          | tail _ hm => exact hcov h hm
+        · by_cases hl' : k.lvl < n
+          · refine ⟨ks, hks, ?_⟩
+            intro h hm
+            cases hm with
+            | head => exact Or.inl (Or.inr ⟨k, hkv, hl', rfl⟩)
+            | tail _ hm => exact hcov h hm
+          · refine ⟨k :: ks, ?_, ?_⟩
+            · intro k' hk'
+              cases hk' with
+              | head => exact ⟨hkv, by omega⟩
+              | tail _ h => exact hks k' h
+            · intro h hm
+              cases hm with
+              | head => exact Or.inr ⟨k, List.mem_cons_self, rfl⟩
+              | tail _ hm =>
+                exact (hcov h hm).elim Or.inl
+                  (fun ⟨k', hk', he⟩ => Or.inr ⟨k', List.mem_cons_of_mem _ hk', he⟩)
+    obtain ⟨ks, hks, hcov⟩ := hex hs hh
+    exact wStage_add hdne hN n ih ks hks ⟨hs, hcov, d⟩
+
+include hdne hN in
+/-- The starting theory with every witness axiom is consistent. -/
+theorem witnessAll_consistent (hcon : Consistent axs H₀) :
+    Consistent axs (fun x => H₀ x ∨ ∃ k : WKey, k.Valid ∧ x = wAx N k) := by
+  intro ⟨hs, hh, d⟩
+  have hex : ∀ l : List Term, (∀ h, h ∈ l → H₀ h ∨ ∃ k : WKey, k.Valid ∧ h = wAx N k) →
+      ∃ n, ∀ h, h ∈ l → wStage H₀ N n h := by
+    intro l
+    induction l with
+    | nil => exact fun _ => ⟨0, fun _ h => (by cases h)⟩
+    | cons a l ihl =>
+      intro hl
+      obtain ⟨n, hn⟩ := ihl (fun h hm => hl h (List.mem_cons_of_mem _ hm))
+      have hmono : ∀ m, n ≤ m → ∀ h, h ∈ l → wStage H₀ N m h := by
+        intro m hm h hh'
+        rcases hn h hh' with h0 | ⟨k, hkv, hlt, he⟩
+        · exact Or.inl h0
+        · exact Or.inr ⟨k, hkv, by omega, he⟩
+      rcases hl a List.mem_cons_self with h0 | ⟨k, hkv, rfl⟩
+      · refine ⟨n, ?_⟩
+        intro h hm
+        cases hm with
+        | head => exact Or.inl h0
+        | tail _ hm => exact hn h hm
+      · refine ⟨max n (k.lvl + 1), ?_⟩
+        intro h hm
+        cases hm with
+        | head => exact Or.inr ⟨k, hkv, by omega, rfl⟩
+        | tail _ hm => exact hmono _ (by omega) h hm
+  obtain ⟨n, hn⟩ := hex hs hh
+  exact wStage_consistent hdne hN hcon n ⟨hs, hn, d⟩
+
+include hdne hN in
+/-- A consistent theory extends to a maximal consistent set that contains
+every witness axiom. -/
+theorem exists_witnessed (hcon : Consistent axs H₀) :
+    ∃ M, Consistent axs M ∧ (∀ x, H₀ x → M x) ∧
+      (∀ t, Consistent axs (fun y => M y ∨ y = t) → M t) ∧
+      ∀ k : WKey, k.Valid → M (wAx N k) := by
+  obtain ⟨M, hM, hsub, hmax⟩ := lindenbaum axs _ (witnessAll_consistent hdne hN hcon)
+  exact ⟨M, hM, fun x hx => hsub x (Or.inl hx), hmax, fun k hk => hsub _ (Or.inr ⟨k, hk, rfl⟩)⟩
+
+end All
+
+/-- In a maximal consistent set with the witness axioms, two abstractions
+are equal when their bodies are equal at the witness. -/
+theorem witnessed_xi {axs : List (List Term × Term)} {M : Term → Prop} {N : Nat}
+    (hcon : Consistent axs M)
+    (hmax : ∀ t, Consistent axs (fun y => M y ∨ y = t) → M t)
+    (hW : ∀ k : WKey, k.Valid → M (wAx N k)) {k : WKey} (hk : k.Valid)
+    (hA : M (wA N k)) : M (wB k) := by
+  obtain ⟨wa⟩ := wt_wA (N := N) hk
+  obtain ⟨wb⟩ := wt_wB hk
+  cases maxCon_decides hcon hmax wb with
+  | inl h => exact h
+  | inr hnB =>
+    have hnA : M (neg (wA N k)) := maxCon_closed hcon hmax
+      (proves_eqMp (proves_sym (proves_assume (wt_wAx hk) (hW k hk)))
+        (proves_assume ⟨wtNeg wb⟩ hnB))
+    exact (maxCon_not_both hcon wa hA hnA).elim
+
 end PanZk.HolMeta
