@@ -478,7 +478,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
     let mode_b: [(&str, usize, &str, &str); 3] = [
         ("modeb_body", 1, "fingerprint,freivalds,range", "Mode B: custodian adds 2^20 to one entry of its LWE body share"),
         ("modeb_dec", 1, "fingerprint,freivalds", "Mode B: custodian adds 16 Delta to one entry of its partial decryption"),
-        ("carry_tuple", 3, "freivalds,range,dual,mac", "Mode B: dealer of the decryption-carry polynomial (whoever it is; once per run) deals alpha^2 + delta (consistent MAC)"),
+        ("carry_tuple", 3, "freivalds,range,dual", "Mode B: dealer of the decryption-carry polynomial (whoever it is; once per run) deals alpha^2 + delta (consistent MAC)"),
     ];
     let classes: Vec<(&str, &str, usize, &str, &str)> = caught.iter().map(|&(c, w, k, d)| ("a", c, w, k, d)).chain(mode_b.iter().map(|&(c, w, k, d)| ("b", c, w, k, d))).collect();
     let mut not_applicable = Vec::new();
