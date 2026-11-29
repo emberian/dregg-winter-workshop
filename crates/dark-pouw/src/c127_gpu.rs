@@ -39,6 +39,7 @@ const SPV_KS_IP: &[u8] = include_bytes!("../shaders/fhe/ks_ip.spv");
 const SPV_XOF_A: &[u8] = include_bytes!("../shaders/fhe/xof_a.spv");
 const SPV_GATHER: &[u8] = include_bytes!("../shaders/fhe/gather.spv");
 const SPV_GEMM: &[u8] = include_bytes!("../shaders/fhe/gemm.spv");
+const SPV_GEMM_I8: &[u8] = include_bytes!("../shaders/fhe/gemm_i8.spv");
 const SPV_EXTRACT: &[u8] = include_bytes!("../shaders/fhe/extract.spv");
 const SPV_KS_IP_R: &[u8] = include_bytes!("../shaders/fhe/ks_ip_r.spv");
 const SPV_OUT_SWITCH: &[u8] = include_bytes!("../shaders/fhe/out_switch.spv");
@@ -196,6 +197,14 @@ pub struct GpuFhe<'r> {
     p_xof: PipeId,
     p_gather: PipeId,
     p_gemm: PipeId,
+    /// `gemm_i8.comp`, when the device has packed int8 dot products.
+    p_gemm_i8: Option<PipeId>,
+    /// Run the tensor GEMMs through `gemm_i8.comp` (byte-decomposed operands) instead of `gemm.comp`: the default
+    /// when the device has packed int8 dot products (39 ms against 48-58 ms for the native kernel at K_1 = 285 on
+    /// the RX 6750 XT).
+    pub gemm_i8: bool,
+    /// Output tile (rows, columns) of the loaded `gemm_i8` module: `16 BR x 16 BC`.
+    pub gemm_i8_tile: (usize, usize),
     p_extract: PipeId,
     p_ip_r: PipeId,
     p_out: PipeId,
@@ -220,7 +229,12 @@ pub struct GpuFhe<'r> {
 impl<'r> GpuFhe<'r> {
     pub fn new(ring: &'r C127Ring) -> Result<Self, String> {
         assert!(L == 2, "ks_ip.comp is written for two RNS digits");
-        let mut vk = VkCompute::open(false)?;
+        // The packed int8 dot product (Vulkan 1.3) is only needed by gemm_i8.comp; without it that kernel is
+        // unavailable and everything else runs.
+        let (mut vk, int_dot) = match VkCompute::open(true) {
+            Ok(vk) => (vk, true),
+            Err(_) => (VkCompute::open(false)?, false),
+        };
         let p_ntt = vk.add_pipeline(&spv_words(SPV_NTT), 3, 40)?;
         let p_ntt_from = vk.add_pipeline(&spv_words(SPV_NTT_FROM), 3, 40)?;
         let p_ntt_md = vk.add_pipeline(&spv_words(SPV_NTT_MD), 3, 40)?;
@@ -231,6 +245,7 @@ impl<'r> GpuFhe<'r> {
         let p_xof = vk.add_pipeline(&spv_words(SPV_XOF_A), 1, 112)?;
         let p_gather = vk.add_pipeline(&spv_words(SPV_GATHER), 2, 24)?;
         let p_gemm = vk.add_pipeline(&spv_words(SPV_GEMM), 7, 28)?;
+        let p_gemm_i8 = if int_dot { Some(vk.add_pipeline(&spv_words(SPV_GEMM_I8), 7, 28)?) } else { None };
         let p_extract = vk.add_pipeline(&spv_words(SPV_EXTRACT), 2, 16)?;
         let p_ip_r = vk.add_pipeline(&spv_words(SPV_KS_IP_R), 10, 32)?;
         let p_out = vk.add_pipeline(&spv_words(SPV_OUT_SWITCH), 4, 96)?;
@@ -238,7 +253,7 @@ impl<'r> GpuFhe<'r> {
         let t = tables(ring);
         let tab = vk.alloc(8 * t.len() as u64)?;
         vk.upload(&tab, as_bytes(&t))?;
-        Ok(Self { vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, p_extract, p_ip_r, p_out, p_bsgs, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default(), uploaded_bytes: 0 })
+        Ok(Self { vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, p_gemm_i8, gemm_i8: p_gemm_i8.is_some(), gemm_i8_tile: (32, 16), p_extract, p_ip_r, p_out, p_bsgs, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default(), uploaded_bytes: 0 })
     }
 
     /// Records a dispatch's time under `label`: its submit-to-fence time, or (inside a batch) a slot that
@@ -280,6 +295,20 @@ impl<'r> GpuFhe<'r> {
 
     pub fn batching(&self) -> bool {
         self.batch_labels.is_some()
+    }
+
+    /// Replaces the `gemm_i8` module (for sweeps over its register blocking); `tile` is its output tile.
+    pub fn load_gemm_i8(&mut self, spv: &[u8], tile: (usize, usize)) -> Result<(), String> {
+        if self.p_gemm_i8.is_none() {
+            return Err("no shaderIntegerDotProduct".into());
+        }
+        self.p_gemm_i8 = Some(self.vk.add_pipeline(&spv_words(spv), 7, 28)?);
+        self.gemm_i8_tile = tile;
+        Ok(())
+    }
+
+    pub fn has_int_dot(&self) -> bool {
+        self.p_gemm_i8.is_some()
     }
 
     pub fn device_name(&self) -> &str {
@@ -828,10 +857,15 @@ impl GpuFhe<'_> {
         let n = self.ring.n;
 
         let push = Push::default().u32s(&[n as u32, cols as u32, kdim as u32, self.pb(j), mode, r as u32, rp as u32]);
-        let groups = [cols.div_ceil(64) as u32, (2 * n).div_ceil(64) as u32, DEG_W as u32];
+        let (pipe, (tr, tc), label) = if self.gemm_i8 {
+            (self.p_gemm_i8.ok_or("gemm_i8 needs shaderIntegerDotProduct")?, self.gemm_i8_tile, "gemm_i8")
+        } else {
+            (self.p_gemm, (64, 64), "gemm")
+        };
+        let groups = [cols.div_ceil(tc) as u32, (2 * n).div_ceil(tr) as u32, DEG_W as u32];
         let bufs = [&gl.buf, &gr.buf, &out[0].buf, &out[1].buf, &out[2].buf, &out[3].buf, &self.tab];
-        let ms = self.vk.run(self.p_gemm, &bufs, &push.0, groups)?;
-        self.note("gemm", ms);
+        let ms = self.vk.run(pipe, &bufs, &push.0, groups)?;
+        self.note(label, ms);
         Ok(())
     }
 
@@ -1532,11 +1566,22 @@ pub mod gate {
     /// Step 4: the stage tensors (`gather.comp`, `gemm.comp`) against `C127CtCt::tensor` and
     /// `C127CtCt::tensor_rank`. Tooth: one tampered coefficient of an operand ciphertext.
     pub fn tensors(g: &mut GpuFhe, fx: &Fixture, rep: &mut Report) -> Result<(), String> {
+        let saved = g.gemm_i8;
+        let kernels: &[bool] = if g.has_int_dot() { &[false, true] } else { &[false] };
+        for &i8k in kernels {
+            g.gemm_i8 = i8k;
+            tensors_with(g, fx, rep, if i8k { " (int8 dot-product GEMM)" } else { "" })?;
+        }
+        g.gemm_i8 = saved;
+        Ok(())
+    }
+
+    fn tensors_with(g: &mut GpuFhe, fx: &Fixture, rep: &mut Report, tag: &str) -> Result<(), String> {
         let (dx, da) = (g.upload_rvec(&fx.ct_x)?, g.upload_rvec(&fx.ct_a)?);
         let c = g.tensor(&dx, &da)?;
         for comp in 0..4 {
             for j in 0..L {
-                rep.check(format!("tensor c{comp} prime {j}"), &g.download(&c[comp][j])?, &fx.tc.c[comp][j]);
+                rep.check(format!("tensor c{comp} prime {j}{tag}"), &g.download(&c[comp][j])?, &fx.tc.c[comp][j]);
             }
         }
         free_all(g, c.into_iter().flatten());
@@ -1544,8 +1589,8 @@ pub mod gate {
         let (c01, c23) = g.tensor_rank(&dx, &da, fx.r)?;
         for hx in 0..2 {
             for j in 0..L {
-                rep.check(format!("tensor_rank c{hx} (r = {}) prime {j}", fx.r), &g.download(&c01[hx][j])?, &cpu.c01[hx][j]);
-                rep.check(format!("tensor_rank c{} prime {j}", 2 + hx), &g.download(&c23[hx][j])?, &cpu.c23[hx][j]);
+                rep.check(format!("tensor_rank c{hx} (r = {}) prime {j}{tag}", fx.r), &g.download(&c01[hx][j])?, &cpu.c01[hx][j]);
+                rep.check(format!("tensor_rank c{} prime {j}{tag}", 2 + hx), &g.download(&c23[hx][j])?, &cpu.c23[hx][j]);
             }
         }
         free_all(g, c01.into_iter().chain(c23).flatten());
@@ -1561,7 +1606,7 @@ pub mod gate {
                 mism += diff(&g.download(&c[comp][j])?, &fx.tc.c[comp][j]);
             }
         }
-        rep.tooth("tampered operand coefficient (right a, prime 1, one point off by one)", mism);
+        rep.tooth(&format!("tampered operand coefficient (right a, prime 1, one point off by one){tag}"), mism);
         free_all(g, c.into_iter().flatten());
         g.free_rvec(dx);
         g.free_rvec(da);
@@ -2075,6 +2120,16 @@ pub mod bench {
             push(&format!("lora_forward (server side, whole), one submission, {how}; kernels are GPU timestamp intervals"), Some(c_all), Some(gp), None);
         }
         g.fuse = saved;
+        if g.gemm_i8 {
+            g.gemm_i8 = false;
+            let gp = best_gpu(g, reps, |g| {
+                let o = g.batched(|g| g.lora_forward(&dx, &da, &db, fx.r, &keys, t))?;
+                o.into_iter().for_each(|v| g.free(v));
+                Ok(())
+            })?;
+            g.gemm_i8 = true;
+            push("lora_forward (server side, whole), one submission, separate passes, native-word GEMM", Some(c_all), Some(gp), None);
+        }
         let out = out.unwrap();
         let down = best_gpu(g, reps, |g| {
             for o in &out {
@@ -2126,6 +2181,11 @@ pub mod bench {
             Ok(())
         });
         push(&format!("upload two operand ciphertexts (K_1 = {kdim})"), None, up, Some(ct_bytes));
+        // These two rows use the native-word GEMM; the int8 rows follow.
+        let saved_i8 = g.as_deref().is_some_and(|g| g.gemm_i8);
+        if let Some(g) = g.as_deref_mut() {
+            g.gemm_i8 = false;
+        }
         let cpu = best(reps, || drop(fhe.tensor(&fx.ct_x, &fx.ct_a)));
         let gp = gpu!(|g| {
             let (x, a) = dev_cts.as_ref().unwrap();
@@ -2133,7 +2193,7 @@ pub mod bench {
             c.into_iter().flatten().for_each(|v| g.free(v));
             Ok(())
         });
-        push(&format!("tensor (2n x {kdim} x 2n per prime and slot)"), Some(cpu), gp, None);
+        push(&format!("tensor (2n x {kdim} x 2n per prime and slot), native-word GEMM"), Some(cpu), gp, None);
         let cpu = best(reps, || drop(fhe.tensor_rank(&fx.ct_x, &fx.ct_a, fx.r)));
         let gp = gpu!(|g| {
             let (x, a) = dev_cts.as_ref().unwrap();
@@ -2141,7 +2201,45 @@ pub mod bench {
             c01.into_iter().chain(c23).flatten().for_each(|v| g.free(v));
             Ok(())
         });
-        push(&format!("tensor_rank (2n x {kdim} x (n + {}) per prime and slot)", fx.r), Some(cpu), gp, None);
+        push(&format!("tensor_rank (2n x {kdim} x (n + {}) per prime and slot), native-word GEMM", fx.r), Some(cpu), gp, None);
+        if let Some(g) = g.as_deref_mut() {
+            g.gemm_i8 = saved_i8;
+        }
+        if g.as_deref().is_some_and(|g| g.has_int_dot()) {
+            let gd = g.as_deref_mut().unwrap();
+            gd.gemm_i8 = true;
+            let (x, a) = dev_cts.as_ref().unwrap();
+            let gp = best_gpu(gd, reps, |g| {
+                let c = g.tensor(x, a)?;
+                c.into_iter().flatten().for_each(|v| g.free(v));
+                Ok(())
+            })?;
+            push(&format!("tensor (2n x {kdim} x 2n), int8 dot-product GEMM"), None, Some(gp), None);
+            let gp = best_gpu(gd, reps, |g| {
+                let (c01, c23) = g.tensor_rank(x, a, fx.r)?;
+                c01.into_iter().chain(c23).flatten().for_each(|v| g.free(v));
+                Ok(())
+            })?;
+            push(&format!("tensor_rank (2n x {kdim} x (n + {})), int8 dot-product GEMM", fx.r), None, Some(gp), None);
+            // The two GEMM kernels alone, interleaved (clocks drift between runs), GPU timestamp intervals.
+            let mut t = [Vec::new(), Vec::new()];
+            for _ in 0..10 {
+                for (side, i8k) in [(0, false), (1, true)] {
+                    gd.gemm_i8 = i8k;
+                    gd.prof = Profile::default();
+                    let c = gd.batched(|g| g.tensor(x, a))?;
+                    c.into_iter().flatten().for_each(|v| gd.free(v));
+                    t[side].push(gd.prof.ms(if i8k { "gemm_i8" } else { "gemm" }));
+                }
+            }
+            gd.gemm_i8 = saved_i8;
+            for (side, name) in [(0, "native 64-bit words"), (1, "int8 dot products")] {
+                let v = &mut t[side];
+                v.sort_by(f64::total_cmp);
+                let kern = vec![("min", v[0], 1), ("median", v[v.len() / 2], 1), ("max", v[v.len() - 1], 1)];
+                push(&format!("GEMM kernel of tensor (K_1 = {kdim}), {name}, 10 interleaved runs, GPU time (min)"), None, Some((v[0], kern)), None);
+            }
+        }
         if let (Some(g), Some((x, a))) = (g.as_deref_mut(), dev_cts) {
             g.free_rvec(x);
             g.free_rvec(a);

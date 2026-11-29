@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Bit-exact gate and phase timings of the C127 `ct x ct` datapath on a Vulkan device against the CPU path.
 //!
-//! Usage: `c127_gpu_fhe_bench [--n 512] [--k1 8] [--rank 8] [--reps 5] [--tile-rows R] [--col-strip S] [--row-strip S] [--fuse] [--skip-gate]
+//! Usage: `c127_gpu_fhe_bench [--n 512] [--k1 8] [--rank 8] [--reps 5] [--tile-rows R] [--col-strip S] [--row-strip S] [--fuse] [--native-gemm] [--skip-gate]
 //! [--tensor-only] [--cpu-only] [--relin hybrid|galois] [--json PATH]`
 //!
 //! The gate compares every device phase with its CPU function word for word and runs the mutation teeth; the
@@ -52,6 +52,15 @@ fn main() {
         g.tile_rows = arg(&args, "--tile-rows", g.tile_rows);
         g.col_strip = arg(&args, "--col-strip", g.col_strip);
         g.row_strip = arg(&args, "--row-strip", g.row_strip);
+        if let Some(i) = args.iter().position(|a| a == "--gemm-i8-spv") {
+            // `--gemm-i8-spv PATH BR BC`: a gemm_i8.comp build with other register blocking.
+            let spv = std::fs::read(&args[i + 1]).expect("read SPIR-V");
+            let (br, bc): (usize, usize) = (args[i + 2].parse().unwrap(), args[i + 3].parse().unwrap());
+            g.load_gemm_i8(&spv, (16 * br, 16 * bc)).expect("load gemm_i8 variant");
+        }
+        if flag("--native-gemm") {
+            g.gemm_i8 = false;
+        }
         if flag("--fuse") {
             g.fuse = true;
         }
