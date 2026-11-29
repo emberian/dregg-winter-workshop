@@ -228,9 +228,11 @@ evaluations, and a final LaBRADOR witness that is flooded or rejection-sampled; 
 the final norm by roughly `2^40` and the rank with it. That is a redesign of the opening, which
 is on hold, and it would buy a factor of six on the turn, not a 64 KiB proof.
 
-**The floor is the opening.** By the model in the next section, one Akita / LaBRADOR opening over
-the 61-bit modulus does not go below about 110 KiB even with a field ring and outer commitments:
-every ring element is 534 bytes. A proof under 64 KiB therefore needs an outer layer over a
+**The floor is the opening.** The model in the next section puts one Akita / LaBRADOR opening over
+the 61-bit modulus at about 114 KiB even with a field ring and outer commitments. That is a model
+of this protocol's shape, and an upper estimate of it, not a lower bound on every lattice opening;
+what makes 64 KiB out of reach in this shape is that every ring element is 534 bytes and each
+round sends tens of them. A proof under 64 KiB therefore needs an outer layer over a
 smaller modulus that proves the verifier of the Fp61 statement, which is a recursion; and that
 recursion, unlike one over the GKR transcript, removes the opening rather than adding to it. The
 order that follows: decide the ring (next section), then the small-modulus outer layer, then
@@ -265,8 +267,10 @@ below: with every one of its 52 coefficients nonzero in `{+-1, +-2}` there are `
 
 * **Products.** In the power basis `1, X, ..., X^69`, compute modulo `X^71 - 1` (a cyclic
   convolution) and subtract `h_70 * Phi_71`. So `||a b||_inf <= 2 ||a||_1 ||b||_inf`: expansion
-  factor 2, against 1 for `X^64 + 1`. Arithmetic is a length-256 cyclic NTT over Fp61 and a
-  reduction, about twice the cost of today's length-64 negacyclic NTT per product.
+  factor 2, against 1 for `X^64 + 1`. A product has 139 coefficients before reduction, so it needs
+  a length-256 cyclic NTT over Fp61: about five times the butterflies of today's length-64
+  negacyclic transform. Matrix-vector products can stay in the length-256 evaluation domain and
+  reduce once per output.
 * **Data layout.** Coefficients 0 to 63 carry column values, 64 to 69 are zero, so tables keep
   their power-of-two layout (9% of the ring unused).
 * **Evaluation map.** The `Z[X^16]` subring trick goes. The trace form of `Q(zeta_71)` is
@@ -292,16 +296,24 @@ weakness all go. Today the LaBRADOR link is `2^-58.4` per round.
 
 ### Norm margins
 
-At the 2^20-bit table (bit column, `d0 = 32`, `d0 d1 = 128`):
+At the 2^20-bit table (bit column, `d0 = 32`, `d0 d1 = 128`). As finding 2 explains, nothing
+bounds a folded tier vector beyond its digits, so the bound Module-SIS has to bind is the coverage
+of the digits, not the honest norm. With tier digits in base `2^12` (balanced, in `[-2047, 2048]`,
+inside the LaBRADOR input bound), two digits cover the honest bounds `2^21` (leaf) and `2^22`
+(`z1`) and accept up to `2^23`:
 
-| vector | accepted `l_inf` | `l_2` | rank needed | today: rank needed |
-|---|---|---|---|---|
-| folded leaf `w` (under `A2`) | `2^21.0` | `2^28.1` | 8 | 26 |
-| folded `z1` (under `A1`) | `2^22.0` | `2^29.6` | 8 | 17 |
-| LaBRADOR final, arity 4 | `2^33.3` | `2^40.5` | 15 | 10 |
-| LaBRADOR final, arity 2 | `2^19.1` | `2^26.3` | 7 | |
+| vector | honest `l_inf` | accepted `l_inf` | `l_2` | rank needed | today: rank needed |
+|---|---|---|---|---|---|
+| folded leaf `w` (under `A2`), 2 digits | `2^21.0` | `2^23.0` | `2^30.1` | 9 | 26 |
+| folded `z1` (under `A1`), 2 digits | `2^22.0` | `2^23.0` | `2^30.4` | 9 | 17 |
+| LaBRADOR final, arity 4 | | `2^33.3` | `2^40.5` | 15 | 10 |
+| LaBRADOR final, arity 2 | | `2^19.1` | `2^26.3` | 7 | |
 
-Finding 2 goes away: the tiers need rank 8, below today's 12, because the challenges are short
+Today's base-`2^11` digits would need three per vector here and accept `2^32`, rank 15; the digit
+base matters as much as the challenges. The LaBRADOR final norm is checked directly, so its row
+is the bound itself.
+
+Finding 2 goes away: the tiers need rank 9, below today's 12, because the challenges are short
 instead of `Subring4` elements with coefficients up to 2048. The LaBRADOR final witness gets wider
 (the expansion factor and `w = 34` compound over `x^3`); arity 2 would keep it narrow but does
 not shrink a two-digit witness, so arity 4 at rank 15 is the working choice.
@@ -314,16 +326,18 @@ of commitments and 34.3 KiB of cross terms exactly):
 | design | LaBRADOR witness | rounds | sent | final witness | total |
 |---|---|---|---|---|---|
 | today (`X^64 + 1`, rank 12, 3 lanes) | 6444 rings | 4 | 125.8 | 41.0 | 166.8 KiB |
-| `Phi_71`, rank 8 tiers, rank 15 LaBRADOR, 1 lane | 2184 rings | 3 | 103.2 | 41.0 | 144.2 KiB |
-| `Phi_71`, and outer commitments instead of block commitments | | 4 | 43.8 | 67.6 | 111.4 KiB |
+| `Phi_71`, rank 9 tiers, rank 15 LaBRADOR, 1 lane | 2425 rings | 3 | 103.2 | 45.5 | 148.7 KiB |
+| `X^64 + 1`, and outer commitments instead of block commitments | | 5 | 71.5 | 47.9 | 119.4 KiB |
+| `Phi_71`, and outer commitments | | 4 | 43.8 | 70.0 | 113.8 KiB |
 
-The ring change fixes soundness and saves 23 KiB. It does not get the opening under 64 KiB, and
-neither does sending one outer commitment per round in place of four block commitments: the
+The ring change fixes soundness and saves 18 KiB; most of the further drop comes from the outer
+commitment, which helps either ring. Neither gets the opening under 64 KiB: with one outer
+commitment per round in place of four block commitments, the
 digits of the inner commitments that then join each round's witness keep it from shrinking below
-about 180 rings (the fixed point of `bw = (2 bw + 360) / 4`); the optimum stops at 226 rings, at
+about 180 rings (the fixed point of `bw = (2 bw + 360) / 4`); the optimum stops at 234 rings, at
 35 bits per coefficient, 0.3 KiB each. The model prices every final coefficient at the widest
 bound, so its figures are upper estimates; a finer model would lower the last row, though not by
-the 47 KiB that separate it from 64. A ring element over a 61-bit modulus is
+the 50 KiB that separate it from 64. A ring element over a 61-bit modulus is
 534 bytes; the floor of any design here is set by that number. Under 64 KiB for the whole proof
 needs an outer layer over a smaller modulus, which proves the verifier of the Fp61 statement
 rather than opening it (recursion), not a re-parameterization of this one.
