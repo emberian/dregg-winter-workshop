@@ -4,7 +4,8 @@
 //! [`dsig_keccak_gkr::stacked_boundary_words`] layout: `ROW_VARS + log2(instances)` row and
 //! instance variables, then one variable selecting `Input` (0) or `Output` (1). The relation is
 //! `Output = Keccak-p(Input)` for every instance, with bits `1600..2048` of every state zero.
-//! The GKR ends in one claim on each half.
+//! The GKR ends in one claim on each half. Variants with a committed midpoint are refused: the
+//! segment has no place for it.
 
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::rng::XofRng;

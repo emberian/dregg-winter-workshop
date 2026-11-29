@@ -7,7 +7,9 @@
 //!
 //! With `r` drawn after the commitment and `e_i = eq(r, i)`, the verifier checks
 //! `sum_i e_i d_i = 0`, which for `d != 0` holds with probability at most `ceil(log2 M) / |E|`
-//! (the left side is the multilinear extension of `d` at `r`). Moving the constants to the right,
+//! (the left side is the multilinear extension of `d` at `r`). That is the error of the weighting
+//! alone; the sumcheck below adds at most `2 n / |E|` for its `n` degree-2 rounds, and the
+//! returned claim is only as good as the table's opening. Moving the constants to the right,
 //!
 //! ```text
 //! sum_x W(x) m(x) = sum_{constants with c_i = 1} e_i,    W(x) = sum_i e_i ([x = p_i] + [x = q_i])

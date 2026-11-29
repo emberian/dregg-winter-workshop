@@ -21,6 +21,8 @@ pub fn prove(witness: &Witness, oracle: &mut impl Oracle, t: &mut Transcript) ->
 /// [`prove`] with the public columns `deferred` (`(table, column)` indices, strictly increasing)
 /// bound by the caller instead of by the statement: they are not absorbed, their values at each
 /// evaluation point are sent like a committed column's, and they come back as [`EvalClaim`]s.
+/// A deferred column that no gate or bus reads is never evaluated, so it yields no claim and is
+/// not constrained by anything here.
 /// The caller must have bound those columns in `t` before this call (for instance by absorbing
 /// a commitment that contains them) and must discharge their claims against that binding.
 pub fn prove_deferring(
