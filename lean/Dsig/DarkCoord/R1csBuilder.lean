@@ -14,9 +14,16 @@ Proved here:
 * `permuteR_sound`: if every row of the builder holds, the 16 output forms evaluate to
   `Guardrail.permuteNat` of the 16 input values.
 * `sealR_sound`: the seal (header permutation, sponge absorption of the body in chunks of 12,
-  six output limbs equal to the digest forms) forces the digest values to `sealNat` of the header
-  and body values; `sealNat` is the Lean statement of `poseidon2::hash_u64s` before packing.
-* teeth in `tooth_permuteR_rejects_wrong_output`, `tooth_permuteR_rejects_wrong_sbox`.
+  six output limbs equal to the digest forms) forces the digest values to the first six lanes of
+  `sealStateNat` of the header, body length and body values. `sealWordsR` / `sealWordsNat` are the
+  same over `(lo, hi)` word limbs with the body length counted in words, as
+  `poseidon2::hash_u64s` does; `sealWordsR_digest` states it for a six-limb digest.
+  `sealWordsNat` is bound to `hash_u64s` by known answers
+  (`tape_loader::tests::emitted_circuits_are_pinned_and_seal_matches_lean`).
+* teeth in `tooth_permuteR_rejects_wrong_output`, `tooth_permuteR_rejects_wrong_sbox`. The seal's
+  teeth are on the Rust side, where a concrete seal is cheap: the known answers above and a
+  forged public digest that the loaded balance circuit rejects
+  (`dark_dispatch::tests::balance_rejects_a_port_digest_its_opening_does_not_seal_to`).
 
 Soundness only reads the rows; the multiplication steps (`muls`) and depths are the witness
 completion schedule and carry no soundness weight.
@@ -558,7 +565,8 @@ def absorb (s c : List α) : List α :=
     if i < c.length then O.add (Guardrail.at_ O s i) (Guardrail.at_ O c i) else Guardrail.at_ O s i
 
 /-- The header state before its permutation: header limbs in lanes `0..7`, the body length in
-    lane `8`, the domain constant `0x4441524B5032` in lane `15` (`poseidon2::header_state`). -/
+    lane `8`, the domain constant `0x4441524B5032` in lane `15`: the state that
+    `poseidon2::header_state` then permutes. -/
 def headerLanes (hdr : List α) (bodyLen : α) (domain : α) : List α :=
   (List.range 16).map fun i =>
     if i < 8 then Guardrail.at_ O hdr i
@@ -796,11 +804,25 @@ theorem sealWordsR_sound {w : Nat → Fp61} (hdr body : List (R1csLin × R1csLin
   rw [sealR_sound _ _ _ _ b h l hl, sealWordsNat, List.length_map,
     pairsFlat_map (fun x => (evalR1csLin x w).val), pairsFlat_map (fun x => (evalR1csLin x w).val)]
 
-/-- Any assignment whose digest limb `l < 6` differs from the sealed state of its header and body
-    values fails a row of the seal. (The concrete honest instance is checked against the Rust
-    sponge through the emitted known answers and the loaded tapes, where the kernel evaluation of
-    two permutations would be too slow here.) -/
-theorem tooth_sealR_rejects_wrong_digest (hdr : List R1csLin) (bodyLen : Nat)
+/-- The six digest forms, as a list, are the first six lanes of `sealWordsNat`. -/
+theorem sealWordsR_digest {w : Nat → Fp61} (hdr body : List (R1csLin × R1csLin))
+    (digest : List R1csLin) (hd : digest.length = 6) (b : TB)
+    (h : Holds w (sealWordsR hdr body digest b)) :
+    digest.map (fun x => (evalR1csLin x w).val) =
+      (List.range 6).map (Guardrail.at_ Guardrail.natOps
+        (sealWordsNat (hdr.map fun p => ((evalR1csLin p.1 w).val, (evalR1csLin p.2 w).val))
+          (body.map fun p => ((evalR1csLin p.1 w).val, (evalR1csLin p.2 w).val)))) := by
+  apply List.ext_getElem (by rw [List.length_map, List.length_map, List.length_range, hd])
+  intro l h1 _
+  have hl : l < 6 := by rw [List.length_map, hd] at h1; exact h1
+  rw [List.getElem_map, List.getElem_map, List.getElem_range, ← sealWordsR_sound hdr body digest b h l hl]
+  congr 2
+  simp only [Guardrail.at_, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega : l < digest.length),
+    Option.getD_some]
+
+/-- The contrapositive of `sealR_sound` on a finished tape: an assignment whose digest limb
+    `l < 6` differs from the sealed state fails a row. -/
+theorem sealR_rejects_wrong_digest (hdr : List R1csLin) (bodyLen : Nat)
     (body digest : List R1csLin) (b : TB) (k n : Nat) (w : Nat → Fp61) (l : Nat) (hl : l < 6)
     (hBad : (evalR1csLin (Guardrail.at_ linOps digest l) w).val ≠
       Guardrail.at_ Guardrail.natOps

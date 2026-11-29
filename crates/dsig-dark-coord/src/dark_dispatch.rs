@@ -948,6 +948,34 @@ mod tests {
             Err(Error::Share)
         ));
     }
+    /// The balance circuit's seal rows bind each public port digest to the port opening the
+    /// custodians hold: a well-formed digest of a different port fails to prove.
+    #[test]
+    fn balance_rejects_a_port_digest_its_opening_does_not_seal_to() {
+        let mut rng = XofRng::from_seed([23; 32]);
+        let mut m = market();
+        m.demand[1][1] = 1;
+        m.epsilon = 10;
+        let mut locals = vec![];
+        let mut parties: [DispatchCustodian; 3] = array::from_fn(|_| Default::default());
+        for (slot, q) in [[1, 0, 1], [0, 1, 0]].into_iter().enumerate() {
+            let g = Plant { bus: slot as u8, ..plant() };
+            let (p, root) = Provider::enroll(m.epoch, slot, g, &mut rng).unwrap();
+            let (local, packets) = p.certify(&m, root, Some(q), &mut rng).unwrap();
+            for (c, packet) in parties.iter_mut().zip(packets) {
+                c.ingest(packet);
+            }
+            locals.push(local);
+        }
+        certify_balance(&m, &locals, parties.each_ref(), &mut rng).expect("honest balance proves");
+        let mut port: [u64; PORT] = array::from_fn(|k| parties.iter().fold(0, |a, p| a ^ p.ports[0][k]));
+        port[3] ^= 1;
+        locals[0].port = digest(&tagged(PORT_TAG, m.epoch, 0, &port));
+        assert_eq!(
+            certify_balance(&m, &locals, parties.each_ref(), &mut rng).err(),
+            Some(Error::Certificate)
+        );
+    }
     #[test]
     fn ramp_and_bellman_violations_fail_on_resealed_witnesses() {
         let mut rng = XofRng::from_seed([5; 32]);
