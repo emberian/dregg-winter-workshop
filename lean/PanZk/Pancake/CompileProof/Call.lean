@@ -24,9 +24,9 @@ def callRP (ctxt : Context) : Pan.CallType → Option Crep.ReturnPart
   | some (some target, hdl) =>
       match wrapRt (lookup target.name ctxt.vars) with
       | none =>
-          match hdl with
+          match hdlPart ctxt hdl with
           | none => none
-          | some _ => some (none, .Skip, hdlPart ctxt hdl)
+          | some hp => some (none, .Skip, some hp)
       | some (shape, names) => some (retVar shape names, retHdl shape names, hdlPart ctxt hdl)
 
 theorem callWithHandler_eq (ctxt : Context) (rv : Option Nat) (rb : Crep.Prog)
@@ -64,10 +64,15 @@ theorem compile_call (ctxt : Context) (rt : Pan.CallType) (f : Name) (args : Lis
           obtain ⟨shape, names⟩ := q
           simp only [callWithHandler_eq]
       | some h =>
+        obtain ⟨event, var, body⟩ := h
         rw [compile]
         simp only [callRP]
         cases wrapRt (lookup target.name ctxt.vars) with
-        | none => simp only [callWithHandler_eq]
+        | none =>
+          simp only [hdlPart]
+          cases hlk : lookup event ctxt.eids with
+          | none => rfl
+          | some w => simp only [callWithHandler_eq, hdlPart, hlk]
         | some q =>
           obtain ⟨shape, names⟩ := q
           simp only [callWithHandler_eq]
@@ -241,9 +246,9 @@ theorem crepCallRet_exception (ctxt : Context) (rt : Pan.CallType) (t st : CrepS
       simp only [callRP, rtHdl]
       cases wrapRt (lookup target.name ctxt.vars) with
       | none =>
-        cases hdl with
+        cases hdlPart ctxt hdl with
         | none => rfl
-        | some h => exact key _ _ _
+        | some hp => exact key _ _ _
       | some q => exact key _ _ _
 
 /-- The part of the `Call` case after the callee has returned. -/
