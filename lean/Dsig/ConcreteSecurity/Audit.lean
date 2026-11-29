@@ -100,6 +100,162 @@ end Dsig.ConcreteSecurity.Audit
 def Dsig.ConcreteSecurity.Whir.setNames (l : List (String × Schedule)) : List String :=
   l.map fun p => s!"{p.1} n={p.2.numVars} zk={p.2.zk.toNat}"
 
+/--
+info: WHIR, unique decoding: every round-by-round term
+  theorem: Dsig.ConcreteSecurity.Whir.shippedUD_terms_le
+  parameter sets (46): default n=7 zk=0, default n=8 zk=0, default n=8 zk=1, default n=9 zk=0, default n=9 zk=1, default n=10 zk=0, default n=10 zk=1, default n=11 zk=1, default n=12 zk=0, default n=12 zk=1, default n=13 zk=0, default n=13 zk=1, default n=14 zk=0, default n=14 zk=1, default n=15 zk=0, default n=15 zk=1, default n=16 zk=0, default n=16 zk=1, default n=17 zk=0, default n=17 zk=1, default n=18 zk=0, default n=18 zk=1, default n=19 zk=0, default n=19 zk=1, default n=20 zk=0, default n=20 zk=1, default n=21 zk=0, default n=21 zk=1, default n=22 zk=0, default n=22 zk=1, default n=23 zk=0, default n=23 zk=1, default n=24 zk=0, default n=24 zk=1, default n=25 zk=0, default n=25 zk=1, default n=26 zk=0, default n=26 zk=1, default n=27 zk=0, default n=27 zk=1, default n=28 zk=0, default n=28 zk=1, default n=29 zk=0, default n=29 zk=1, default n=30 zk=0, default n=30 zk=1
+  for all: (p : String × Schedule)
+  given: p ∈ shippedUD
+  proved: (∀ (t : Frac), t ∈ terms p.snd → t ≤ budget (kBound p.snd)) ∧ budget (kBound p.snd) ≤ Frac.twoNeg 264
+  named hypotheses: none
+  axioms: Quot.sound, propext
+WHIR, unique decoding: round-by-round soundness error
+  theorem: Dsig.ConcreteSecurity.Whir.shippedUD_rbr
+  for all: (U : Unmodelled) (p : String × Schedule)
+  given: BCIKS20_Thm1_4_UniqueDecoding U
+  given: ACFY24_Thm5_2_RbrTerms U
+  given: p ∈ shippedUD
+  proved: U.rbr p.snd ≤ Frac.twoNeg 264
+  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms
+  axioms: Quot.sound, propext
+WHIR, unique decoding: 2^64 quantum queries
+  theorem: Dsig.ConcreteSecurity.Whir.shippedUD_qrom
+  for all: (U : Unmodelled) (p : String × Schedule)
+  given: BCIKS20_Thm1_4_UniqueDecoding U
+  given: ACFY24_Thm5_2_RbrTerms U
+  given: CDHZ25_QromEnvelope U
+  given: p ∈ shippedUD
+  proved: U.qrom p.snd logQueryBudget ≤ Frac.twoNeg targetBits
+  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.CDHZ25_QromEnvelope
+  axioms: Quot.sound, propext
+WHIR, unique decoding: 2^64 classical queries
+  theorem: Dsig.ConcreteSecurity.Whir.shippedUD_rom
+  for all: (U : Unmodelled) (p : String × Schedule)
+  given: BCIKS20_Thm1_4_UniqueDecoding U
+  given: ACFY24_Thm5_2_RbrTerms U
+  given: RomEnvelope_AsStated U
+  given: p ∈ shippedUD
+  proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 200
+  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
+  axioms: Quot.sound, propext
+WHIR, Johnson: every round-by-round term
+  theorem: Dsig.ConcreteSecurity.Whir.shippedJ_terms_le
+  parameter sets (1): default n=11 zk=0
+  for all: (p : String × Schedule)
+  given: p ∈ shippedJ
+  proved: (∀ (t : Frac), t ∈ terms p.snd → t ≤ budget (kBound p.snd)) ∧ budget (kBound p.snd) ≤ Frac.twoNeg 264
+  named hypotheses: none
+  axioms: Quot.sound, propext
+WHIR, Johnson: round-by-round soundness error
+  theorem: Dsig.ConcreteSecurity.Whir.shippedJ_rbr
+  for all: (U : Unmodelled) (p : String × Schedule)
+  given: BCIKS20_Thm1_5_Johnson U
+  given: ACFY24_Thm5_2_RbrTerms U
+  given: p ∈ shippedJ
+  proved: U.rbr p.snd ≤ Frac.twoNeg 264
+  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_5_Johnson, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms
+  axioms: Quot.sound, propext
+WHIR, Johnson: 2^64 quantum queries
+  theorem: Dsig.ConcreteSecurity.Whir.shippedJ_qrom
+  for all: (U : Unmodelled) (p : String × Schedule)
+  given: BCIKS20_Thm1_5_Johnson U
+  given: ACFY24_Thm5_2_RbrTerms U
+  given: CDHZ25_QromEnvelope U
+  given: p ∈ shippedJ
+  proved: U.qrom p.snd logQueryBudget ≤ Frac.twoNeg targetBits
+  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_5_Johnson, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.CDHZ25_QromEnvelope
+  axioms: Quot.sound, propext
+WHIR, Johnson: 2^64 classical queries
+  theorem: Dsig.ConcreteSecurity.Whir.shippedJ_rom
+  for all: (U : Unmodelled) (p : String × Schedule)
+  given: BCIKS20_Thm1_5_Johnson U
+  given: ACFY24_Thm5_2_RbrTerms U
+  given: RomEnvelope_AsStated U
+  given: p ∈ shippedJ
+  proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 200
+  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_5_Johnson, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
+  axioms: Quot.sound, propext
+WHIR, Johnson linear-n (preprint): every round-by-round term
+  theorem: Dsig.ConcreteSecurity.Whir.shippedJL_terms_le
+  parameter sets (33): regime n=8 zk=1, regime n=9 zk=1, regime n=10 zk=1, regime n=11 zk=1, regime n=12 zk=1, regime n=13 zk=1, regime n=14 zk=1, regime n=15 zk=1, regime n=16 zk=1, regime n=17 zk=1, regime n=18 zk=1, regime n=19 zk=1, regime n=20 zk=1, regime n=21 zk=1, regime n=22 zk=1, regime n=23 zk=1, optimized n=11 zk=1, optimized n=12 zk=1, optimized n=13 zk=1, optimized n=14 zk=1, optimized n=15 zk=1, optimized n=16 zk=1, optimized n=17 zk=1, optimized n=18 zk=1, optimized n=19 zk=1, optimized n=20 zk=1, optimized n=21 zk=1, optimized n=22 zk=1, optimized n=23 zk=1, optimized n=24 zk=1, optimized n=25 zk=1, optimized n=26 zk=1, optimized n=27 zk=1
+  for all: (p : String × Schedule)
+  given: p ∈ shippedJL
+  proved: (∀ (t : Frac), t ∈ terms p.snd → t ≤ budget (kBound p.snd)) ∧ budget (kBound p.snd) ≤ Frac.twoNeg 264
+  named hypotheses: none
+  axioms: Quot.sound, propext
+WHIR, Johnson linear-n (preprint): round-by-round soundness error
+  theorem: Dsig.ConcreteSecurity.Whir.shippedJL_rbr
+  for all: (U : Unmodelled) (p : String × Schedule)
+  given: DKT26_Thm5_12_JohnsonLinear_Preprint U
+  given: ACFY24_Thm5_2_RbrTerms U
+  given: p ∈ shippedJL
+  proved: U.rbr p.snd ≤ Frac.twoNeg 264
+  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms
+  axioms: Quot.sound, propext
+WHIR, Johnson linear-n (preprint): 2^64 quantum queries
+  theorem: Dsig.ConcreteSecurity.Whir.shippedJL_qrom
+  for all: (U : Unmodelled) (p : String × Schedule)
+  given: DKT26_Thm5_12_JohnsonLinear_Preprint U
+  given: ACFY24_Thm5_2_RbrTerms U
+  given: CDHZ25_QromEnvelope U
+  given: p ∈ shippedJL
+  proved: U.qrom p.snd logQueryBudget ≤ Frac.twoNeg targetBits
+  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.CDHZ25_QromEnvelope
+  axioms: Quot.sound, propext
+WHIR, Johnson linear-n (preprint): 2^64 classical queries
+  theorem: Dsig.ConcreteSecurity.Whir.shippedJL_rom
+  for all: (U : Unmodelled) (p : String × Schedule)
+  given: DKT26_Thm5_12_JohnsonLinear_Preprint U
+  given: ACFY24_Thm5_2_RbrTerms U
+  given: RomEnvelope_AsStated U
+  given: p ∈ shippedJL
+  proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 200
+  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
+  axioms: Quot.sound, propext
+WHIR: the query term as a count
+  theorem: Dsig.ConcreteSecurity.Whir.query_term_count
+  for all: (n : Nat) (t : Nat) (agree : Nat → Bool) (theta : Frac)
+  given: List.countP agree (List.range n) * theta.den ≤ theta.num * n
+  proved: List.countP (fun w => w.all agree) (words n t) * theta.den ^ t ≤ theta.num ^ t * n ^ t
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+WHIR tooth: one query fewer
+  theorem: Dsig.ConcreteSecurity.Whir.shipped_one_fewer_query_fails
+  proved: ((shippedUD ++ shippedJ ++ shippedJL).all fun p => queriesTight p.snd) = true
+  named hypotheses: none
+  axioms: none
+WHIR tooth: one out-of-domain sample fewer
+  theorem: Dsig.ConcreteSecurity.Whir.shipped_one_fewer_ood_sample_fails
+  proved: ((shippedUD ++ shippedJ ++ shippedJL).all fun p => oodTight p.snd) = true
+  named hypotheses: none
+  axioms: none
+WHIR tooth: Johnson schedule without its initial out-of-domain sample
+  theorem: Dsig.ConcreteSecurity.Whir.shippedJ_without_ood0_fails
+  proved: (shippedJ.all fun p => !termsOk (fewerOod0 p.snd)) = true
+  named hypotheses: none
+  axioms: none
+WHIR tooth: 129-bit target
+  theorem: Dsig.ConcreteSecurity.Whir.shipped_envelope_fails_at_129_bits
+  proved: ((shippedUD ++ shippedJ ++ shippedJL).all fun p => !decide (qromEnvelope logQueryBudget (challengeRounds p.snd) (budget (kBound p.snd)) ≤ Frac.twoNeg (targetBits + 1))) = true
+  named hypotheses: none
+  axioms: none
+WHIR tooth: Johnson schedules under the unique-decoding analysis
+  theorem: Dsig.ConcreteSecurity.Whir.shippedJ_and_JL_fail_as_uniqueDecoding
+  proved: ((shippedJ ++ shippedJL).all fun p => !check (asRegime Regime.uniqueDecoding p.snd)) = true
+  named hypotheses: none
+  axioms: none
+WHIR tooth: envelope slack one unit lower
+  theorem: Dsig.ConcreteSecurity.Whir.slack_minus_one_is_below
+  proved: ¬2 ^ 23 * (10 ^ 6) ^ 1000 ≤ (slackNum - 1) ^ 1000
+  named hypotheses: none
+  axioms: none
+WHIR: the hypotheses are jointly consistent
+  theorem: Dsig.ConcreteSecurity.Whir.hypotheses_consistent
+  proved: BCIKS20_Thm1_4_UniqueDecoding Unmodelled.zero ∧ BCIKS20_Thm1_5_Johnson Unmodelled.zero ∧ DKT26_Thm5_12_JohnsonLinear_Preprint Unmodelled.zero ∧ ACFY24_Thm5_2_RbrTerms Unmodelled.zero ∧ CDHZ25_QromEnvelope Unmodelled.zero ∧ RomEnvelope_AsStated Unmodelled.zero
+  named hypotheses: none
+  axioms: Quot.sound, propext
+-/
+#guard_msgs in
 open Dsig.ConcreteSecurity Dsig.ConcreteSecurity.Whir in
 #concrete_security_audit
   "WHIR, unique decoding: every round-by-round term" shippedUD_terms_le with_sets (setNames shippedUD)
@@ -123,6 +279,242 @@ open Dsig.ConcreteSecurity Dsig.ConcreteSecurity.Whir in
   "WHIR tooth: envelope slack one unit lower" slack_minus_one_is_below
   "WHIR: the hypotheses are jointly consistent" hypotheses_consistent
 
+/--
+info: target-sum codes: incomparability
+  theorem: Dsig.ConcreteSecurity.targetSum_incomparable
+  for all: (base : Nat) (digits : Nat) (target : Nat) (x : List Nat) (y : List Nat)
+  given: IsCodeword base digits target x
+  given: IsCodeword base digits target y
+  given: Dominated x y
+  proved: x = y
+  named hypotheses: none
+  axioms: Quot.sound, propext
+target-sum codes: a comparable pair gives a chain forgery
+  theorem: Dsig.ConcreteSecurity.advance_verifies
+  for all: (α : Type u_1) (f : Nat → α → α) (top : Nat) (ends : List α) (x : List Nat) (y : List Nat) (sig : List α)
+  given: ChainVerifies f top ends x sig
+  given: Dominated x y
+  given: ∀ (i : Nat) (h : i < y.length), y[i] ≤ top
+  proved: ChainVerifies f top ends y (advance f x y sig)
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+target-sum codes: codeword count
+  theorem: Dsig.ConcreteSecurity.coeff_sumPoly
+  for all: (base : Nat) (digits : Nat) (target : Nat)
+  proved: coeff (sumPoly base digits) target = codewordCount base digits target
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+checksum codes: incomparability
+  theorem: Dsig.ConcreteSecurity.checksum_incomparable
+  for all: (base : Nat) (top : Nat) (m : List Nat) (c : List Nat) (m' : List Nat) (c' : List Nat)
+  given: 0 < base
+  given: IsChecksumCodeword base top m c
+  given: IsChecksumCodeword base top m' c'
+  given: Dominated m m'
+  given: Dominated c c'
+  proved: m = m' ∧ c = c'
+  named hypotheses: none
+  axioms: Quot.sound, propext
+hash search: union bound over transcripts
+  theorem: Dsig.ConcreteSecurity.hit_words_le
+  for all: (D : Nat) (q : Nat) (target : Nat → Bool)
+  proved: hitCount D q target * D ≤ q * List.countP target (List.range D) * D ^ q
+  named hypotheses: none
+  axioms: Quot.sound, propext
+hash search: birthday bound over transcripts
+  theorem: Dsig.ConcreteSecurity.dup_words_le
+  for all: (D : Nat) (q : Nat)
+  proved: 2 * dupCount D q * D ≤ q * (q - 1) * D ^ q
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+hash search: quantum line
+  theorem: Dsig.ConcreteSecurity.quantum_single_target_bits
+  for all: (b : Nat) (k : Nat) (succ : Nat → Frac) (q : Nat)
+  given: 3 + 2 * k ≤ b
+  given: QuantumSearchBound_HRS16 (2 ^ b) 1 ⋯ succ
+  given: q + 1 ≤ 2 ^ k
+  proved: succ q ≤ Frac.twoNeg (b - 3 - 2 * k)
+  named hypotheses: Dsig.ConcreteSecurity.QuantumSearchBound_HRS16
+  axioms: Quot.sound, propext
+hash signatures: reduction loss
+  theorem: Dsig.ConcreteSecurity.forge_bits_of_reduction
+  for all: (b : Nat) (loss : Nat) (l : Nat) (k : Nat) (forge : Nat → Frac) (q : Nat)
+  given: TweakableHashReduction b loss forge
+  given: loss ≤ 2 ^ l
+  given: k + l ≤ b
+  given: q ≤ 2 ^ k
+  proved: forge q ≤ Frac.twoNeg (b - k - l)
+  named hypotheses: Dsig.ConcreteSecurity.TweakableHashReduction
+  axioms: Quot.sound, propext
+leanXMSS: incomparability
+  theorem: Dsig.ConcreteSecurity.LeanXmss.incomparable
+  for all: (x : List Nat) (y : List Nat)
+  given: IsCodeword LeanXmss.chainLen LeanXmss.v LeanXmss.targetSum x
+  given: IsCodeword LeanXmss.chainLen LeanXmss.v LeanXmss.targetSum y
+  given: Dominated x y
+  proved: x = y
+  named hypotheses: none
+  axioms: Quot.sound, propext
+leanXMSS: accepted digests
+  theorem: Dsig.ConcreteSecurity.LeanXmss.accept_count
+  proved: acceptCount LeanXmss.chainLen LeanXmss.v LeanXmss.zeroDigits LeanXmss.targetSum = LeanXmss.accepted
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+leanXMSS: expected encoding attempts
+  theorem: Dsig.ConcreteSecurity.LeanXmss.expected_attempts
+  proved: LeanXmss.accepted * 1051863 ≤ 2 ^ LeanXmss.hashBits ∧ 2 ^ LeanXmss.hashBits < LeanXmss.accepted * 1051864
+  named hypotheses: none
+  axioms: none
+leanXMSS: one tweaked target
+  theorem: Dsig.ConcreteSecurity.LeanXmss.tweaked_target_bits
+  for all: (k : Nat) (q : Nat) (t : Nat)
+  given: t < 2 ^ LeanXmss.hashBits
+  given: k ≤ LeanXmss.hashBits
+  given: q ≤ 2 ^ k
+  proved: (hitCount (2 ^ LeanXmss.hashBits) q fun x => x == t) * 2 ^ (LeanXmss.hashBits - k) ≤ (2 ^ LeanXmss.hashBits) ^ q
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+leanXMSS: all targets of a key, no address separation
+  theorem: Dsig.ConcreteSecurity.LeanXmss.untweaked_target_bits
+  for all: (k : Nat) (q : Nat) (target : Nat → Bool)
+  given: List.countP target (List.range (2 ^ LeanXmss.hashBits)) ≤ LeanXmss.hashValues
+  given: k + 40 ≤ LeanXmss.hashBits
+  given: q ≤ 2 ^ k
+  proved: hitCount (2 ^ LeanXmss.hashBits) q target * 2 ^ (LeanXmss.hashBits - (k + 40)) ≤ (2 ^ LeanXmss.hashBits) ^ q
+  named hypotheses: none
+  axioms: Quot.sound, propext
+leanXMSS: collisions
+  theorem: Dsig.ConcreteSecurity.LeanXmss.collision_bits
+  for all: (k : Nat) (q : Nat)
+  given: k ≤ LeanXmss.hashBits + 1
+  given: q * (q - 1) ≤ 2 ^ k
+  proved: dupCount (2 ^ LeanXmss.hashBits) q * 2 ^ (LeanXmss.hashBits + 1 - k) ≤ (2 ^ LeanXmss.hashBits) ^ q
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+leanXMSS tooth: target sum or the next one
+  theorem: Dsig.ConcreteSecurity.LeanXmss.targetSum_or_next_is_comparable
+  proved: ∃ x y, x.length = LeanXmss.v ∧ y.length = LeanXmss.v ∧ (∀ (d : Nat), d ∈ x → d < LeanXmss.chainLen) ∧ (∀ (d : Nat), d ∈ y → d < LeanXmss.chainLen) ∧ x.sum = LeanXmss.targetSum ∧ y.sum = LeanXmss.targetSum + 1 ∧ Dominated x y ∧ x ≠ y
+  named hypotheses: none
+  axioms: propext
+leanXMSS tooth: target sum 105
+  theorem: Dsig.ConcreteSecurity.LeanXmss.expected_attempts_fails_at_105
+  proved: acceptCount LeanXmss.chainLen LeanXmss.v LeanXmss.zeroDigits (LeanXmss.targetSum - 1) = 418268936678330289015786440197164 ∧ ¬(418268936678330289015786440197164 * 1051863 ≤ 2 ^ LeanXmss.hashBits ∧ 2 ^ LeanXmss.hashBits < 418268936678330289015786440197164 * 1051864)
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+leanXMSS tooth: five zero digits
+  theorem: Dsig.ConcreteSecurity.LeanXmss.expected_attempts_fails_with_five_zero_digits
+  proved: acceptCount LeanXmss.chainLen (LeanXmss.v + 1) (LeanXmss.zeroDigits - 1) LeanXmss.targetSum = 1944614155039269814297165466749404 ∧ ¬(1944614155039269814297165466749404 * 1051863 ≤ 2 ^ LeanXmss.hashBits ∧ 2 ^ LeanXmss.hashBits < 1944614155039269814297165466749404 * 1051864)
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+leanXMSS tooth: target count
+  theorem: Dsig.ConcreteSecurity.LeanXmss.hashValues_not_le_2_39
+  proved: ¬LeanXmss.hashValues ≤ 2 ^ 39
+  named hypotheses: none
+  axioms: none
+leanSPHINCS and XMSS key: incomparability
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.incomparable
+  for all: (x : List Nat) (y : List Nat)
+  given: IsCodeword LeanSphincs.chainLen LeanSphincs.v LeanSphincs.targetSum x
+  given: IsCodeword LeanSphincs.chainLen LeanSphincs.v LeanSphincs.targetSum y
+  given: Dominated x y
+  proved: x = y
+  named hypotheses: none
+  axioms: Quot.sound, propext
+leanSPHINCS and XMSS key: accepted digests
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.accept_count
+  proved: codewordCount LeanSphincs.chainLen LeanSphincs.v LeanSphincs.targetSum = LeanSphincs.accepted
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+leanSPHINCS and XMSS key: expected encoding attempts
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.expected_attempts
+  proved: LeanSphincs.accepted * 14670 ≤ 2 ^ LeanSphincs.hashBits ∧ 2 ^ LeanSphincs.hashBits < LeanSphincs.accepted * 14671
+  named hypotheses: none
+  axioms: none
+leanSPHINCS and XMSS key: all 2^32 counters fail
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.encoding_failure
+  proved: (2 ^ LeanSphincs.hashBits - LeanSphincs.accepted) ^ 2 ^ LeanSphincs.logMaxAttempts * 2 ^ 422384 ≤ (2 ^ LeanSphincs.hashBits) ^ 2 ^ LeanSphincs.logMaxAttempts
+  named hypotheses: none
+  axioms: Quot.sound, propext
+leanSPHINCS and XMSS key: the documented failure bound
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.encoding_failure_as_documented
+  proved: (2 ^ LeanSphincs.hashBits - LeanSphincs.accepted) ^ 2 ^ LeanSphincs.logMaxAttempts * 2 ^ 378193 ≤ (2 ^ LeanSphincs.hashBits) ^ 2 ^ LeanSphincs.logMaxAttempts
+  named hypotheses: none
+  axioms: Quot.sound, propext
+leanSPHINCS: one tweaked target
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.tweaked_target_bits
+  for all: (k : Nat) (q : Nat) (t : Nat)
+  given: t < 2 ^ LeanSphincs.hashBits
+  given: k ≤ LeanSphincs.hashBits
+  given: q ≤ 2 ^ k
+  proved: (hitCount (2 ^ LeanSphincs.hashBits) q fun x => x == t) * 2 ^ (LeanSphincs.hashBits - k) ≤ (2 ^ LeanSphincs.hashBits) ^ q
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+leanSPHINCS: all targets of a key, no address separation
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.untweaked_target_bits
+  for all: (k : Nat) (q : Nat) (target : Nat → Bool)
+  given: List.countP target (List.range (2 ^ LeanSphincs.hashBits)) ≤ LeanSphincs.hashValues
+  given: k + 42 ≤ LeanSphincs.hashBits
+  given: q ≤ 2 ^ k
+  proved: hitCount (2 ^ LeanSphincs.hashBits) q target * 2 ^ (LeanSphincs.hashBits - (k + 42)) ≤ (2 ^ LeanSphincs.hashBits) ^ q
+  named hypotheses: none
+  axioms: Quot.sound, propext
+leanSPHINCS: FORS coverage within the budget
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.fors_covered_bits
+  for all: (revealed : List (Nat → Bool))
+  given: revealed.length = LeanSphincs.forsTrees
+  given: ∀ (p : Nat → Bool), p ∈ revealed → List.countP p (List.range (2 ^ LeanSphincs.forsHeight)) ≤ LeanSphincs.forsBudget
+  proved: List.countP (satAll revealed) (words (2 ^ LeanSphincs.forsHeight) LeanSphincs.forsTrees) * 2 ^ 128 ≤ (2 ^ LeanSphincs.forsHeight) ^ LeanSphincs.forsTrees
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+leanSPHINCS: FORS key overload
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.fors_overload_bits
+  for all: (q : Nat)
+  given: q ≤ 2 ^ 23
+  proved: loadedCount LeanSphincs.forsKeys q (LeanSphincs.forsBudget + 1) * 2 ^ 128 ≤ LeanSphincs.forsKeys ^ q
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+leanSPHINCS tooth: failure exponent
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.encoding_failure_not_below_2_422385
+  proved: (2 ^ LeanSphincs.hashBits) ^ 2 ^ LeanSphincs.logMaxAttempts < (2 ^ LeanSphincs.hashBits - LeanSphincs.accepted) ^ 2 ^ LeanSphincs.logMaxAttempts * 2 ^ 422385
+  named hypotheses: none
+  axioms: Quot.sound, propext
+leanSPHINCS tooth: half the counters
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.encoding_failure_fails_at_half_the_attempts
+  proved: (2 ^ LeanSphincs.hashBits) ^ 2 ^ (LeanSphincs.logMaxAttempts - 1) < (2 ^ LeanSphincs.hashBits - LeanSphincs.accepted) ^ 2 ^ (LeanSphincs.logMaxAttempts - 1) * 2 ^ 378193
+  named hypotheses: none
+  axioms: Quot.sound, propext
+leanSPHINCS tooth: target count
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.hashValues_not_le_2_41
+  proved: ¬LeanSphincs.hashValues ≤ 2 ^ 41
+  named hypotheses: none
+  axioms: none
+leanSPHINCS tooth: 26 signatures under one FORS key
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.fors_covered_bits_fails_at_26
+  proved: (2 ^ LeanSphincs.forsHeight) ^ LeanSphincs.forsTrees < List.countP (satAll (List.replicate LeanSphincs.forsTrees fun x => decide (x < LeanSphincs.forsBudget + 1))) (words (2 ^ LeanSphincs.forsHeight) LeanSphincs.forsTrees) * 2 ^ 128
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+leanSPHINCS tooth: overload condition at 2^24 signatures
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.fors_overload_condition_fails_at_2_24
+  proved: ¬(2 ^ 24) ^ (LeanSphincs.forsBudget + 1) * 2 ^ 128 ≤ LeanSphincs.forsKeys ^ LeanSphincs.forsBudget * factorial (LeanSphincs.forsBudget + 1)
+  named hypotheses: none
+  axioms: none
+QUASI-OTS: incomparability
+  theorem: Dsig.ConcreteSecurity.Quasi.incomparable
+  for all: (m : List Nat) (c : List Nat) (m' : List Nat) (c' : List Nat)
+  given: IsChecksumCodeword Quasi.chainLen (Quasi.chainLen - 1) m c
+  given: IsChecksumCodeword Quasi.chainLen (Quasi.chainLen - 1) m' c'
+  given: Dominated m m'
+  given: Dominated c c'
+  proved: m = m' ∧ c = c'
+  named hypotheses: none
+  axioms: Quot.sound, propext
+QUASI-OTS tooth: without the checksum
+  theorem: Dsig.ConcreteSecurity.Quasi.without_checksum_is_comparable
+  proved: ∃ m m', (∀ (d : Nat), d ∈ m → d ≤ Quasi.chainLen - 1) ∧ (∀ (d : Nat), d ∈ m' → d ≤ Quasi.chainLen - 1) ∧ Dominated m m' ∧ m ≠ m'
+  named hypotheses: none
+  axioms: propext
+-/
+#guard_msgs in
 open Dsig.ConcreteSecurity in
 #concrete_security_audit
   "target-sum codes: incomparability" targetSum_incomparable
