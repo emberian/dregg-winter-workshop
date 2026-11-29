@@ -154,7 +154,7 @@ fn akita_tier1_matches_commit_fp_and_rejects_bad_witness() {
     for num_vars in [12usize, 13] {
         let params = AkitaParams::setup(num_vars, [num_vars as u8; 32]).unwrap();
         let mut evals: Vec<Fp> = (0..1usize << num_vars).map(|_| rng.fp()).collect();
-        for (i, v) in [P - 1, (P - 1) / 2, (P + 1) / 2, 0, 1, 1023, 1024, 1025, P - 1024].into_iter().enumerate() {
+        for (i, v) in [P - 1, (P - 1) / 2, P.div_ceil(2), 0, 1, 1023, 1024, 1025, P - 1024].into_iter().enumerate() {
             evals[i] = Fp::from_canonical(v).unwrap();
         }
         let state = dsig_lattice_pcs::commit::commit_fp(&params, &evals, [9; 32]);
