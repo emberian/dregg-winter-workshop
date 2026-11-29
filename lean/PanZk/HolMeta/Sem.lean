@@ -63,9 +63,7 @@ def envGet {V O} :
       subst h
       exact ρ.1
   | _ :: Γ, ρ, i + 1, ty, h =>
-      envGet Γ ρ.2 i ty (by
-        simp at h
-        exact h)
+      envGet Γ ρ.2 i ty (List.getElem?_cons_succ ▸ h)
 
 /-- Typing derivation. It lives in `Type` so a denotation can eliminate it. -/
 inductive Wt : List HolType → Term → HolType → Type where
@@ -605,6 +603,83 @@ theorem beta_sound (M : Model) {Γ : List HolType} {body arg : Term} {bty cod : 
   simp only [envAppend_nil] at hsub
   exact hsub.symm
 
+/-- Transport the standard arrow and `bool` equations along name and domain
+proofs. -/
+theorem semTy_from_names (V : VarInterp) (O : OpInterp)
+    (na nb nc : OTName) (α β : HolType) (i j k : Nat)
+    (hna : na = arrowName) (hnb : nb = arrowName) (hnc : nc = boolName) (hab : α = β) :
+    semTy V O (.mk i (.op na .undef [α,
+      .mk j (.op nb .undef [β, .mk k (.op nc .undef [])])])) =
+      (semTy V O α → semTy V O α → Prop) := by
+  subst hna hnb hnc hab
+  rfl
+
+theorem carrier_nonempty :
+    (t : HolType) → Nonempty (semTy (fun _ => Unit) (fun _ _ _ => Unit) t)
+  | .mk _ (.var _) => ⟨()⟩
+  | .mk _ (.op name prov args) => by
+    match prov, args with
+    | .undef, [] =>
+      by_cases h : name.comps = ["bool"]
+      · simp [semTy, h]
+        exact ⟨True⟩
+      · simp [semTy, h]
+        exact ⟨()⟩
+    | .undef, [a] =>
+      simp [semTy]
+      exact ⟨()⟩
+    | .undef, [a, b] =>
+      by_cases h : name.comps = ["->"]
+      · have hb := carrier_nonempty b
+        simp [semTy, h]
+        exact hb.elim fun bv => ⟨fun _ => bv⟩
+      · simp [semTy, h]
+        exact ⟨()⟩
+    | .undef, _ :: _ :: _ :: _ =>
+      simp [semTy]
+      exact ⟨()⟩
+    | .def _ _, _ =>
+      simp [semTy]
+      exact ⟨()⟩
+termination_by t => sizeOf t
+
+theorem envGet_zero {V O} {a : HolType} {Γ : List HolType}
+    (v : semTy V O a) (ρ : Env V O Γ) :
+    envGet (a :: Γ) (v, ρ) 0 a rfl = v := rfl
+
+open Classical in
+noncomputable def unitChoice (ty : HolType) :
+    semTy (fun _ => Unit) (fun _ _ _ => Unit) ty :=
+  Classical.choice (carrier_nonempty ty)
+
+open Classical in
+noncomputable def unitConst (n : OTName) (prov : CProv) : (ty : HolType) →
+    semTy (fun _ => Unit) (fun _ _ _ => Unit) ty
+  | .mk i (.var name) => unitChoice (.mk i (.var name))
+  | .mk i (.op na .undef []) => unitChoice (.mk i (.op na .undef []))
+  | .mk i (.op na .undef [a]) => unitChoice (.mk i (.op na .undef [a]))
+  | .mk i (.op na .undef [α, .mk j (.op nb .undef [β, .mk k (.op nc .undef [])])]) =>
+    if h : n = eqName ∧ prov = .undef ∧
+        na = arrowName ∧ nb = arrowName ∧ nc = boolName ∧ α = β then
+      (semTy_from_names (fun _ => Unit) (fun _ _ _ => Unit) na nb nc α β i j k
+        h.2.2.1 h.2.2.2.1 h.2.2.2.2.1 h.2.2.2.2.2).symm ▸ fun x y => x = y
+    else
+      unitChoice (.mk i (.op na .undef [α,
+        .mk j (.op nb .undef [β, .mk k (.op nc .undef [])])]))
+  | .mk i (.op na .undef [a, b]) => unitChoice (.mk i (.op na .undef [a, b]))
+  | .mk i (.op na .undef args) => unitChoice (.mk i (.op na .undef args))
+  | .mk i (.op na (.def p vs) args) => unitChoice (.mk i (.op na (.def p vs) args))
+
+open Classical in
+noncomputable def unitModel : Model where
+  var := fun _ => Unit
+  op := fun _ _ _ => Unit
+  fvar _ ty := unitChoice ty
+  const := unitConst
+  eqStd α iArr iArrB iBool := by
+    simp only [unitConst, arrowAt, boolAt]
+    exact dite_eq_left ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 /-- The identity redex denotes its argument. -/
 theorem beta_id (M : Model) {Γ : List HolType} {arg : Term} {α : HolType}
     (wa : Wt Γ arg α) (hlc : lcAt 0 arg = true) (ρ : Env M.var M.op Γ) :
@@ -620,6 +695,85 @@ theorem beta_id (M : Model) {Γ : List HolType} {arg : Term} {α : HolType}
   rw [envAppend_nil, envAppend_nil] at hs
   rw [hs]
   exact (envGet_proof_irrel (envWith α (denote M ρ wa) ρ) _ rfl).trans rfl
+
+theorem envGet_one {V O} {a b : HolType} {Γ : List HolType}
+    (x : semTy V O a) (y : semTy V O b) (ρ : Env V O Γ)
+    (h : (a :: b :: Γ)[1]? = some b) :
+    envGet (a :: b :: Γ) (x, y, ρ) 1 b h = y :=
+  (rfl : envGet (a :: b :: Γ) (x, y, ρ) 1 b h =
+      envGet (b :: Γ) (y, ρ) 0 b (List.getElem?_cons_succ ▸ h)).trans
+    ((envGet_proof_irrel (Γ := b :: Γ) (y, ρ) _ rfl).trans (envGet_zero y ρ))
+
+/-- The open argument of the capture counterexample. Index 0 is free. -/
+def betaOpenArg : Term := .mk 0 (.bvar 0 (boolAt 0))
+
+/-- Body `λy. x`, with `x` the binder outside this abstraction. -/
+def betaOpenBody : Term :=
+  .mk 0 (.abs (boolAt 0) (.mk 0 (.bvar 1 (boolAt 0))) (arrowAt 0 (boolAt 0) (boolAt 0)))
+
+/-- What `termSubst` produces from `betaOpenBody`: the identity, `x` captured. -/
+def betaOpenCap : Term :=
+  .mk 0 (.abs (boolAt 0) (.mk 0 (.bvar 0 (boolAt 0))) (arrowAt 0 (boolAt 0) (boolAt 0)))
+
+def betaOpenApp : Term :=
+  .mk 0 (.app
+    (.mk 0 (.abs (boolAt 0) betaOpenBody
+      (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0)))))
+    betaOpenArg (arrowAt 0 (boolAt 0) (boolAt 0)))
+
+theorem betaOpen_index :
+    (boolAt 0 :: boolAt 0 :: [boolAt 0])[1]? = some (boolAt 0) := by
+  simp [boolAt]
+
+def betaOpenWtApp : Wt [boolAt 0] betaOpenApp (arrowAt 0 (boolAt 0) (boolAt 0)) :=
+  let α := boolAt 0
+  let cod := arrowAt 0 α α
+  let xTm : Term := .mk 0 (.bvar 1 α)
+  let wX : Wt (α :: α :: [α]) xTm α := .bvar (α :: α :: [α]) 1 α 0 betaOpen_index
+  let wBody : Wt (α :: [α]) betaOpenBody cod := .abs (α :: [α]) xTm α α 0 0 wX
+  let lam : Term := .mk 0 (.abs α betaOpenBody (arrowAt 0 α cod))
+  let wLam : Wt [α] lam (arrowAt 0 α cod) := .abs [α] betaOpenBody α cod 0 0 wBody
+  let wArg : Wt [α] betaOpenArg α := .bvar [α] 0 α 0 rfl
+  .app [α] lam betaOpenArg α cod 0 0 wLam wArg
+
+def betaOpenWtCap : Wt [boolAt 0] betaOpenCap (arrowAt 0 (boolAt 0) (boolAt 0)) :=
+  .abs [boolAt 0] (.mk 0 (.bvar 0 (boolAt 0))) (boolAt 0) (boolAt 0) 0 0
+    (.bvar (boolAt 0 :: [boolAt 0]) 0 (boolAt 0) 0 rfl)
+
+/-- `termSubst` copies the argument under binders and does not shift it.
+That is the reading `beta_sound` uses, and it needs `lcAt 0`. A free index
+is captured: `(λx. λy. x) z` denotes the constant-true function when `z`
+denotes `True`, and substituting the open `z` produces the identity. -/
+theorem beta_needs_lc :
+    lcAt 0 betaOpenArg = false ∧
+    termSubst 0 betaOpenArg betaOpenBody = betaOpenCap ∧
+    denote (Γ := [boolAt 0]) unitModel (True, ()) betaOpenWtApp ≠
+      denote (Γ := [boolAt 0]) unitModel (True, ()) betaOpenWtCap := by
+  refine ⟨?_, ?_, ?_⟩
+  · simp [betaOpenArg, lcAt]
+  · simp [termSubst, betaOpenArg, betaOpenBody, betaOpenCap]
+  · intro hEq
+    have hApp : denote (Γ := [boolAt 0]) unitModel (True, ()) betaOpenWtApp =
+        fun _ : Prop => True := by
+      simp only [betaOpenWtApp, denote, betaOpenArg, betaOpenBody, envWith]
+      erw [envGet_zero]
+      funext v
+      exact envGet_one (V := unitModel.var) (O := unitModel.op)
+        (a := boolAt 0) (b := boolAt 0) (Γ := [boolAt 0]) v True (True, ()) betaOpen_index
+    have hCap : denote (Γ := [boolAt 0]) unitModel (True, ()) betaOpenWtCap =
+        fun y : Prop => y := by
+      simp only [betaOpenWtCap, denote, envWith]
+      funext y
+      have hzero : envGet (boolAt 0 :: [boolAt 0])
+          (y, ((True, ()) : Env unitModel.var unitModel.op [boolAt 0]))
+          0 (boolAt 0) rfl = y :=
+        envGet_zero (a := boolAt 0) (Γ := [boolAt 0]) y (True, ())
+      exact (envGet_proof_irrel (Γ := boolAt 0 :: [boolAt 0])
+        (y, ((True, ()) : Env unitModel.var unitModel.op [boolAt 0]))
+        betaOpenWtCap._proof_1 rfl).trans hzero
+    have hne : True ≠ False := fun h => h ▸ trivial
+    exact hne ((congrFun hApp False).symm.trans
+      ((congrFun hEq False).trans (congrFun hCap False)))
 
 /-!
 ## Type substitution
