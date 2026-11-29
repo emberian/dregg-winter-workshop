@@ -1,8 +1,8 @@
 /-!
 # The secret and noise distributions the Compact-MLWE code samples (`CompactMlweDistributions.lean`)
 
-`crates/dark-pouw/src/compact_mlwe.rs` (and `Mlwe5Key` in `bonsai_ternary_pouw.rs`, the C++ `cmlwe_keygen` /
-`cmlwe_encrypt`) draw, per coordinate and per custodian, from a stream keyed by that custodian's own OS-random
+`crates/dark-pouw/src/compact_mlwe.rs` (and `Mlwe5Key` in `bonsai_ternary_pouw.rs`; the C++ `cmlwe_keygen` /
+`cmlwe_encrypt` of the llama.cpp Dark-PoUW fork use the same two rules) draw, per coordinate and per custodian, from a stream keyed by that custodian's own OS-random
 seed:
 
 * key share (`keygen_share`): `match next_mod(6) { 0 => -1, 1 => +1, _ => 0 }`;
@@ -19,7 +19,9 @@ their uniform inputs (`8` noise inputs, `6` key inputs per custodian, all `8^3` 
   `E[(s_0 + s_1 + s_2)^2] = 1`.
 * `one_corrupt_noise_variance`, `one_corrupt_secret_variance`: the two honest custodians' sums, `1/2` and `2/3`.
 
-The step from OS entropy through `TurboSHAKE256` to uniform residues is not mechanized. Tooth:
+The step from OS entropy through `TurboSHAKE256` to uniform residues is not mechanized, and `noise` / `secret` are
+transcriptions of the Rust rules, not extracted from them: a change to `sample_noise` is caught by the Rust side
+(`compact_mlwe.rs` round-trip and worst-case tests), not by this file. Tooth:
 `tooth_next_mod2_noise_variance` (a sampler that tests `next_mod(2) == 0` instead has variance `1/2`, so the
 counts here do distinguish the deployed sampler).
 -/

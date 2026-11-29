@@ -215,6 +215,21 @@ theorem tooth_scalar_residual_blend :
   · exact absurd (hz 1 (by decide)) (by decide)
   · exact absurd (hz 0 (by decide)) (by decide)
 
+/-- **#tooth (`ν` term)**: the zero vector (a dealer dealing `β = 0`) has `A(χ)^2 - A(χ^2) = 0` at every `χ`, so the
+    sketch alone accepts it at every challenge; its residual is `-ν`, non-zero at `ν = 1`. -/
+theorem tooth_zero_vector_needs_nu :
+    (∀ χ : Fp61, fp61Field.sub (fp61Field.mul (evalPoly fp61Field [fp61Field.zero, fp61Field.zero] χ)
+        (evalPoly fp61Field [fp61Field.zero, fp61Field.zero] χ))
+      (fp61Field.mul fp61Field.one (evalPoly fp61Field [fp61Field.zero, fp61Field.zero] (fp61Field.mul χ χ))) = fp61Field.zero) ∧
+    ¬ IsUnitVec fp61Field [fp61Field.zero, fp61Field.zero] 2 ∧
+    scalarResidual fp61Field [fp61Field.zero, fp61Field.zero] ⟨2, by decide⟩ fp61Field.one ≠ fp61Field.zero := by
+  refine ⟨fun χ => ?_, ?_, by decide⟩
+  · simp only [evalPoly]
+    simp only [fp61Field.add_zero, mul_zero fp61Field, sub_self fp61Field]
+  · rintro ⟨α, hα, h1, _⟩
+    have : α = 0 ∨ α = 1 := by omega
+    rcases this with rfl | rfl <;> exact absurd h1 (by decide)
+
 end VectorSpline
 
 end Hfhss

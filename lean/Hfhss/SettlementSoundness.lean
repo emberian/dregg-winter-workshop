@@ -5,7 +5,7 @@ import Hfhss.DeepSoundness
 # Soundness of the public integer GEMM settlement over its actual challenge distribution
 
 `crates/dark-pouw/src/proof_freivalds.rs::settle_integer_gemm` (and `settle_q5_lift`, which runs the same two legs
-on `B_c W = Y5 + Q5 Z`) accepts a claimed integer product `X` of `A` (`|a| <= a_abs_max`) and `INT8` `W`
+on `B_c W = Y5 + Q5 Z`, `settle_q5_lift_sound`) accepts a claimed integer product `X` of `A` (`|a| <= a_abs_max`) and `INT8` `W`
 (`|w| <= 127`) iff `|X_ij| <= K * a_abs_max * 127` for every entry and
 
 * the `p61` leg holds: `X v = A (W v)` modulo `p61 = 2^61 - 2^54 + 1` for one `B61Ext5` probe `v`, and
@@ -28,7 +28,9 @@ Results:
    `p^n` probes pass the leg.
 3. `settle_integer_gemm_sound`: if `X != A W`, the accepted probe pairs number at most
    `p61^(5n) M61^(3n) / M61^3`, i.e. error `<= 1/M61^3 < 2^-182` (`settle_integer_gemm_error_lt_2pow_neg182`).
-   The range check is what makes the two primes enough: `|X - A W| <= 2 K a_abs_max 127 < p61 M61`.
+   The range check is what makes the two primes enough: `|X - A W| <= 2 K a_abs_max 127 < p61 M61`. Both this and
+   `settle_q5_lift_sound` (the `Q5` lift's own bounds: `|B_c|, |Y5| <= H5`, `|Z| <= z_max`, column `L1 <= l1`,
+   `2 (H5 l1 + H5 + Q5 z_max) < p61 M61`) are corollaries of `two_prime_settlement_sound`.
 
 Teeth: `tooth_one_prime_leg_accepts_every_probe` (an error divisible by `p` passes the `p` leg at every probe,
 so neither leg suffices alone) and `tooth_range_check_needed` (`X = A W + p61 M61` passes both legs at every
@@ -288,21 +290,12 @@ def settleAcceptCount {m l n : Nat} (A : Mat Int m l) (W : Mat Int l n) (X : Mat
 
 theorem m61_cube_le_p61_pow5 : m61 ^ 3 ≤ p61 ^ 5 := by decide
 
-/-- **`settle_integer_gemm_sound`**: for `|a| <= a_abs_max`, `|w| <= 127` and a claimed `X` inside the settlement's
-    range bound `K a_abs_max 127` with `2 K a_abs_max 127 < p61 M61` (both checked by `settle_integer_gemm`),
-    a wrong `X` passes both legs for at most a `1 / M61^3` fraction of the probe tuples. -/
-theorem settle_integer_gemm_sound {m l n : Nat} (amax : Nat) (A : Mat Int m l) (W : Mat Int l n)
-    (X : Mat Int m n) (hA : ∀ i t, (A i t).natAbs ≤ amax) (hW : ∀ t j, (W t j).natAbs ≤ 127)
-    (hX : ∀ i j, (X i j).natAbs ≤ l * (amax * 127)) (hB : 2 * (l * (amax * 127)) < p61 * m61)
-    (hne : ∃ i j, X i j ≠ (A * W) i j) :
+/-- **`two_prime_settlement_sound`**: if some entry of `X` differs from `(A W)` by less than `p61 M61`, a wrong `X`
+    passes both legs for at most a `1 / M61^3` fraction of the probe tuples. Both settlements reduce to this. -/
+theorem two_prime_settlement_sound {m l n : Nat} (A : Mat Int m l) (W : Mat Int l n) (X : Mat Int m n)
+    (hD : ∃ i j, X i j ≠ (A * W) i j ∧ (X i j - (A * W) i j).natAbs < p61 * m61) :
     settleAcceptCount A W X * m61 ^ 3 ≤ p61 ^ (n * 5) * m61 ^ (n * 3) := by
-  obtain ⟨i0, j0, hij⟩ := hne
-  have hAW : ((A * W) i0 j0).natAbs ≤ l * (amax * 127) :=
-    natAbs_ringSum_mul_le amax 127 l (fun t => A i0 t) (fun t => W t j0) (fun t => hA i0 t) (fun t => hW t j0)
-  have hDle : (X i0 j0 - (A * W) i0 j0).natAbs < p61 * m61 := by
-    have := Int.natAbs_sub_le (X i0 j0) ((A * W) i0 j0)
-    have := hX i0 j0
-    omega
+  obtain ⟨i0, j0, hij, hDle⟩ := hD
   have hDne : (X i0 j0 - (A * W) i0 j0).natAbs ≠ 0 := by
     intro h0; exact hij (Int.eq_of_sub_eq_zero (Int.natAbs_eq_zero.mp h0))
   have hnot : ¬ ((p61 : Int) ∣ X i0 j0 - (A * W) i0 j0 ∧ (m61 : Int) ∣ X i0 j0 - (A * W) i0 j0) := by
@@ -334,6 +327,68 @@ theorem settle_integer_gemm_sound {m l n : Nat} (amax : Nat) (A : Mat Int m l) (
     calc cP * cM * m61 ^ 3 = cP * m61 ^ 3 * cM := by rw [Nat.mul_assoc, Nat.mul_comm cM, ← Nat.mul_assoc]
       _ ≤ cP * p61 ^ 5 * cM := Nat.mul_le_mul_right _ (Nat.mul_le_mul_left _ m61_cube_le_p61_pow5)
       _ ≤ p61 ^ (n * 5) * m61 ^ (n * 3) := Nat.mul_le_mul hP hM
+
+
+/-- **`settle_integer_gemm_sound`**: for `|a| <= a_abs_max`, `|w| <= 127` and a claimed `X` inside the settlement's
+    range bound `K a_abs_max 127` with `2 K a_abs_max 127 < p61 M61` (both checked by `settle_integer_gemm`),
+    a wrong `X` passes both legs for at most a `1 / M61^3` fraction of the probe tuples. -/
+theorem settle_integer_gemm_sound {m l n : Nat} (amax : Nat) (A : Mat Int m l) (W : Mat Int l n)
+    (X : Mat Int m n) (hA : ∀ i t, (A i t).natAbs ≤ amax) (hW : ∀ t j, (W t j).natAbs ≤ 127)
+    (hX : ∀ i j, (X i j).natAbs ≤ l * (amax * 127)) (hB : 2 * (l * (amax * 127)) < p61 * m61)
+    (hne : ∃ i j, X i j ≠ (A * W) i j) :
+    settleAcceptCount A W X * m61 ^ 3 ≤ p61 ^ (n * 5) * m61 ^ (n * 3) := by
+  obtain ⟨i0, j0, hij⟩ := hne
+  refine two_prime_settlement_sound A W X ⟨i0, j0, hij, ?_⟩
+  have hAW : ((A * W) i0 j0).natAbs ≤ l * (amax * 127) :=
+    natAbs_ringSum_mul_le amax 127 l (fun t => A i0 t) (fun t => W t j0) (fun t => hA i0 t) (fun t => hW t j0)
+  have := Int.natAbs_sub_le (X i0 j0) ((A * W) i0 j0)
+  have := hX i0 j0
+  omega
+
+/-- Sum of `f` over `Fin k` (same recursion as `ringSum`). -/
+def sumFinNat : (k : Nat) → (Fin k → Nat) → Nat
+  | 0, _ => 0
+  | k + 1, f => f ⟨0, Nat.zero_lt_succ k⟩ + sumFinNat k (fun i => f ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩)
+
+theorem natAbs_ringSum_mul_le_l1 (amax : Nat) : ∀ (k : Nat) (a w : Fin k → Int),
+    (∀ t, (a t).natAbs ≤ amax) → (ringSum k (fun t => a t * w t)).natAbs ≤ amax * sumFinNat k (fun t => (w t).natAbs)
+  | 0, _, _, _ => by show (0 : Int).natAbs ≤ amax * 0; simp
+  | k + 1, a, w, ha => by
+    rw [ringSum_succ]
+    have ih := natAbs_ringSum_mul_le_l1 amax k (fun t => a ⟨t.val + 1, Nat.succ_lt_succ t.isLt⟩)
+      (fun t => w ⟨t.val + 1, Nat.succ_lt_succ t.isLt⟩) (fun _ => ha _)
+    have h0 : (a ⟨0, Nat.zero_lt_succ k⟩ * w ⟨0, Nat.zero_lt_succ k⟩).natAbs ≤ amax * (w ⟨0, Nat.zero_lt_succ k⟩).natAbs := by
+      rw [Int.natAbs_mul]; exact Nat.mul_le_mul_right _ (ha _)
+    have := Int.natAbs_add_le (a ⟨0, Nat.zero_lt_succ k⟩ * w ⟨0, Nat.zero_lt_succ k⟩)
+      (ringSum k (fun t => a ⟨t.val + 1, Nat.succ_lt_succ t.isLt⟩ * w ⟨t.val + 1, Nat.succ_lt_succ t.isLt⟩))
+    show _ ≤ amax * ((w ⟨0, Nat.zero_lt_succ k⟩).natAbs + sumFinNat k (fun t => (w ⟨t.val + 1, Nat.succ_lt_succ t.isLt⟩).natAbs))
+    rw [Nat.mul_add]
+    omega
+
+/-- **`settle_q5_lift_sound`**: `bonsai_ternary_pouw::settle_q5_lift` settles `Y5 = B_c W mod Q5` through the integer
+    identity `B_c W = Y5 + Q5 Z` with the same two legs on `X = Y5 + Q5 Z`. Under its checks `|B_c|, |Y5| <= H5`,
+    `|Z| <= z_max`, every column `L1` norm of `W` at most `l1`, and `2 (H5 l1 + H5 + Q5 z_max) < p61 M61`, a lift with
+    `Y5 + Q5 Z != B_c W` passes both legs for at most a `1 / M61^3` fraction of the probe tuples. -/
+theorem settle_q5_lift_sound {m l n : Nat} (H5 Q5 zmax l1 : Nat) (Bc : Mat Int m l) (W : Mat Int l n)
+    (Y5 Z : Mat Int m n) (hB : ∀ i t, (Bc i t).natAbs ≤ H5) (hY : ∀ i j, (Y5 i j).natAbs ≤ H5)
+    (hZ : ∀ i j, (Z i j).natAbs ≤ zmax) (hW : ∀ j, sumFinNat l (fun t => (W t j).natAbs) ≤ l1)
+    (hT : 2 * (H5 * l1 + H5 + Q5 * zmax) < p61 * m61)
+    (hne : ∃ i j, Y5 i j + (Q5 : Int) * Z i j ≠ (Bc * W) i j) :
+    settleAcceptCount Bc W (fun i j => Y5 i j + (Q5 : Int) * Z i j) * m61 ^ 3 ≤ p61 ^ (n * 5) * m61 ^ (n * 3) := by
+  obtain ⟨i0, j0, hij⟩ := hne
+  refine two_prime_settlement_sound Bc W _ ⟨i0, j0, hij, ?_⟩
+  have hAW : ((Bc * W) i0 j0).natAbs ≤ H5 * l1 :=
+    Nat.le_trans (natAbs_ringSum_mul_le_l1 H5 l (fun t => Bc i0 t) (fun t => W t j0) (fun t => hB i0 t))
+      (Nat.mul_le_mul_left _ (hW j0))
+  have hX : (Y5 i0 j0 + (Q5 : Int) * Z i0 j0).natAbs ≤ H5 + Q5 * zmax := by
+    have h1 := Int.natAbs_add_le (Y5 i0 j0) ((Q5 : Int) * Z i0 j0)
+    have h2 : ((Q5 : Int) * Z i0 j0).natAbs = Q5 * (Z i0 j0).natAbs := by rw [Int.natAbs_mul, Int.natAbs_natCast]
+    have := hY i0 j0
+    have := Nat.mul_le_mul_left Q5 (hZ i0 j0)
+    omega
+  have := Int.natAbs_sub_le (Y5 i0 j0 + (Q5 : Int) * Z i0 j0) ((Bc * W) i0 j0)
+  have hmul : H5 * l1 + (H5 + Q5 * zmax) ≤ 2 * (H5 * l1 + H5 + Q5 * zmax) := by omega
+  omega
 
 theorem two_pow_182_lt_m61_cube : 2 ^ 182 < m61 ^ 3 := by decide
 

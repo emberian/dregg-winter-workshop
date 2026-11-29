@@ -790,3 +790,17 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.ActiveFhe.uniform_shift_count' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.uniform_shift_count
+
+-- Review follow-ups: general two-prime settlement, the Q5 lift instance, the nu-term tooth
+
+/-- info: 'Hfhss.DarkPouw.Settlement.two_prime_settlement_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.Settlement.two_prime_settlement_sound
+
+/-- info: 'Hfhss.DarkPouw.Settlement.settle_q5_lift_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.Settlement.settle_q5_lift_sound
+
+/-- info: 'Hfhss.VectorSpline.tooth_zero_vector_needs_nu' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.VectorSpline.tooth_zero_vector_needs_nu
