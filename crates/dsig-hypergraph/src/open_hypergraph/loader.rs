@@ -5,11 +5,9 @@
 //! bytes to be the canonical re-encoding of what they decode to, reads every field of
 //! [`OpenHypergraph`] exactly as `Dsig.Hypergraph.encodeHg` writes it, and accepts the result only
 //! if it passes [`OpenHypergraph::validate`] and is functional and acyclic
-//! ([`OpenHypergraph::stratify_parallel_layers`]). The Lean emitter writes only hypergraphs that
-//! are `Hg.wf` and `Hg.ordered` (edges listed in a topological order, every wire driven once);
-//! the loader's checks are weaker (any acyclic functional graph, in any edge order), which is the
-//! safe direction: every emitted graph passes them, and the pin already binds the bytes to the
-//! emitter.
+//! ([`OpenHypergraph::stratify_parallel_layers`]) with its edges listed in a topological order
+//! (every source an input or a target of an earlier edge): exactly `Hg.wf` and `Hg.ordered` of the
+//! Lean side, the hypotheses of `evalWires_holds`, `evalWires_unique` and `evalWires_complete`.
 
 use dsig_field::Fp;
 use dsig_field::dcbor::{self, Cbor};
@@ -36,6 +34,8 @@ pub enum LoadError {
     Graph(HgError),
     /// No fixture of that name in the bundle.
     Name,
+    /// Edge `edge` reads a wire that no input or earlier edge drives (`Hg.ordered` fails).
+    Order { edge: usize },
 }
 
 fn parse_pin(hex: &str) -> Result<[u8; 32], LoadError> {
@@ -168,6 +168,20 @@ fn hypergraph_of(c: &Cbor) -> Result<OpenHypergraph, LoadError> {
     }
     g.validate().map_err(LoadError::Graph)?;
     g.stratify_parallel_layers().map_err(LoadError::Graph)?;
+    // `Hg.ordered`: the edge list itself is a topological order. (Single drivers and full
+    // coverage are already checked by `producers` inside the layering.)
+    let mut defined = vec![false; g.wires.len()];
+    for w in &g.inputs {
+        defined[*w as usize] = true;
+    }
+    for e in 0..g.ops.len() {
+        if g.sources(e).iter().any(|w| !defined[*w as usize]) {
+            return Err(LoadError::Order { edge: e });
+        }
+        for w in g.targets(e) {
+            defined[*w as usize] = true;
+        }
+    }
     Ok(g)
 }
 
