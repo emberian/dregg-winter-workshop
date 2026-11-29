@@ -5,7 +5,9 @@ The Rust verifier receives a degree-`deg` round as `[s(n₀), s(n₂), …, s(n_
 (`dsig_field::sumcheck::decode_round_evals`), restores `s(n₁) = claim - s(n₀)`, and takes the
 next claim to be the Lagrange interpolant of the `deg + 1` values at the challenge
 (`dsig_field::poly::interpolate_at`, here `interpAt`; the Rust evaluates the same formula with
-prefix and suffix products and one batched inversion, which is not modelled).  The nodes are
+prefix and suffix products and one batched inversion; that evaluation is
+`Dsig.Piop.Twist.interpRust_eq_interpAt` in `TwistInterp.lean`, and the sum-check bound over it
+is `sumcheck_sound_terms_rust`).  The nodes are
 `domain_node(i)`; for `GF(2^64)` that is the element with bit pattern `i`, so `n₀ = 0` and
 `n₁ = 1`.  The Twist crate's own `next_claim` restores `s(n₁)` as `claim + s(n₀)`, which is
 the same element in characteristic 2.
