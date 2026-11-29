@@ -68,7 +68,7 @@ const IR_HOME: &[&str] = &["dsig-piop/src/ir.rs", "dsig-piop/src/ir/loader.rs", 
 /// Functions allowed to contain fixed constraint polynomials, as (file, functions, reason); the
 /// waiver covers exactly those functions' lines. Relative to `crates/`.
 const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
-    ("dsig-dark-coord/src/tape_loader.rs", &["build_tape", "load_pinned_clearing_tape"], "pinned loader of the Lean-emitted R1CS tape: builds rows only from the pinned bytes"),
+    ("dsig-dark-coord/src/tape_loader.rs", &["build_tape", "load_pinned_circuit", "load_pinned_clearing_tape", "parse_tape", "pinned_circuit"], "pinned loader of the Lean-emitted R1CS tapes and circuits: builds rows only from the pinned bytes"),
     ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["hypergraph_of", "load_pinned_bundle", "op_of", "test_circuit", "test_circuits"], "pinned loader of Lean-emitted hypergraphs: builds values only from the pinned bytes"),
     ("dsig-keccak-gkr/src/layers.rs", &["ChiGate"], "fixed FIPS 202 Keccak-f[1600] round layers of the GKR coprocessor"),
     ("dsig-piop/src/logup.rs", &["layer_sum", "verify"], "fixed fractional-sum layer (p0 q1 + p1 q0, q0 q1) of the generic LogUp GKR argument"),
@@ -101,7 +101,7 @@ const VALUE_TYPES: &[(&str, &str, &str)] = &[
 /// the count is pinned, so a change that adds a site fails the gate and a move that removes
 /// sites lowers the count (to deletion when the move lands). Relative to `crates/`.
 const OPEN_MOVES: &[(&str, usize, &str)] = &[
-    ("dsig-dark-coord/src/dark_dispatch.rs", 2, "M5, M6: dispatch local and balance relations"),
+    ("dsig-dark-coord/src/dark_dispatch.rs", 1, "M5: dispatch local relation"),
     ("dsig-dark-coord/src/dark_fba.rs", 2, "M4: batch-auction clearing relation"),
     ("dsig-dark-coord/src/gadgets.rs", 9, "M3: bit, boolean, is-zero and range gadgets"),
     ("dsig-dark-coord/src/proof.rs", 18, "M1, M2: R1CS row builder, Poseidon2 and seal rows"),

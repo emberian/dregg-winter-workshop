@@ -7,6 +7,7 @@ use crate::dark_fba::Epoch;
 use crate::gadgets::{ClearSink, MpcSink, Sink, TapeSink, Val};
 use crate::poseidon2;
 use crate::proof::{self, Lin, Relation, Tape};
+use crate::tape_loader::{Pinned, PinnedWitness};
 use crate::{Digest, Error, Proof};
 use dsig_field::{Fp, keccak::hash_leaf, rng::XofRng};
 use std::array;
@@ -575,6 +576,7 @@ struct Balance<'a> {
     m: &'a Market,
     locals: &'a [LocalCertificate],
 }
+
 impl Balance<'_> {
     fn gap_cap(&self) -> i64 {
         // Sum demand * price is bounded by 6 * 2^32 * 2^15.
@@ -588,62 +590,13 @@ impl Balance<'_> {
             .sum();
         i64::from(self.m.epsilon) + revenue - self.locals.len() as i64 * (T as i64) * (SHIFT as i64)
     }
+
 }
-impl Balance<'_> {
-    fn synthesize<S: Sink>(&self, s: &mut S, x: &[S::W]) {
-        let mut sum: [Val<S::W>; 8] = array::from_fn(|_| s.zero());
-        for (slot, port) in x.chunks_exact(PORT).enumerate() {
-            let p0_lo = s.push_base_u64(port[0].mask(0xFFFF_FFFF));
-            let p0_hi = s.push_base_u64(port[0].shr(32));
-            let (_, cost_v) = s.unpack_bits(port[1], 0, 16);
-            let p1_lo = s.push_base_u64(port[1].mask(0xFFFF_FFFF));
-            let p1_hi = s.push_base_u64(port[1].shr(32));
-            let (_, lower_v) = s.unpack_bits(port[2], 0, 23);
-            let p2_lo = s.push_base_u64(port[2].mask(0xFFFF_FFFF));
-            let p2_hi = s.push_base_u64(port[2].shr(32));
-            s.lin_eq(&p0_hi, &Lin::zero());
-            s.lin_eq(&p1_lo, &cost_v.lin);
-            s.lin_eq(&p1_hi, &Lin::zero());
-            s.lin_eq(&p2_lo, &lower_v.lin);
-            s.lin_eq(&p2_hi, &Lin::zero());
-
-            let mut inj_lin = Lin::zero();
-            for k in 0..6 {
-                let (_, cell_k) = s.unpack_bits(port[0], 3 * k as u32, 3);
-                inj_lin.add_assign(&cell_k.lin.scale(Fp::new(1u64 << (3 * k))));
-                sum[k] = s.add_exact(&sum[k], &cell_k);
-            }
-            let (_, rem_hi) = s.unpack_bits(port[0], 18, 14);
-            inj_lin.add_assign(&rem_hi.lin.scale(Fp::new(1u64 << 18)));
-            s.lin_eq(&p0_lo, &inj_lin);
-
-            sum[6] = s.add_exact(&sum[6], &cost_v);
-            sum[7] = s.add_exact(&sum[7], &lower_v);
-
-            let mut port_elems = vec![p0_lo, Lin::zero(), p1_lo, Lin::zero(), p2_lo, Lin::zero()];
-            for &sw in &port[3..PORT] {
-                port_elems.extend(s.salt_u32_pair(sw));
-            }
-            s.seal_body(
-                [PORT_TAG, self.m.epoch[0], self.m.epoch[1], slot as u64],
-                PORT,
-                &port_elems,
-                &self.locals[slot].port,
-            );
-        }
-        for (v, d) in sum.iter().zip(self.m.demand.iter().flatten()) {
-            s.lin_eq(&v.lin, &Lin::u64(u64::from(*d)));
-        }
-        let gap_cap = self.gap_cap();
-        let gap_fp = if gap_cap >= 0 { Fp::new(gap_cap as u64) } else { -Fp::new((-gap_cap) as u64) };
-        let excess_w = s.circuit().sub(sum[6].word, sum[7].word);
-        let slack_w = s.circuit().sub(S::W::public(gap_cap as u64), excess_w);
-        let (_, slack_rec) = s.unpack_bits(slack_w, 0, 52);
-        let slack_lin = Lin::constant(gap_fp).sub(&sum[6].lin.sub(&sum[7].lin));
-        s.lin_eq(&slack_lin, &slack_rec.lin);
+impl PinnedWitness for Balance<'_> {
+    const NAME: &'static str = "dark-dispatch/balance/v1";
+    fn shape(&self) -> usize {
+        self.locals.len()
     }
-}
-impl Relation for Balance<'_> {
     fn width(&self) -> usize {
         PORT * self.locals.len()
     }
@@ -656,19 +609,52 @@ impl Relation for Balance<'_> {
         }
         hash_leaf(&v)
     }
-    fn build_tape(&self, t: &mut Tape) {
-        let dummy = vec![0u64; self.width()];
-        self.synthesize(&mut TapeSink::new(t), &dummy);
+    /// The public wire values, in the order of the circuit's `public` list: the `u32` limbs of
+    /// the epoch, the demand per `(period, bus)`, the gap cap as a field element, and the six
+    /// limbs of each expected port digest. `None` if a digest is malformed.
+    fn public_values(&self) -> Option<Vec<Fp>> {
+        let gap = self.gap_cap();
+        let gap_fp = if gap >= 0 { Fp::new(gap as u64) } else { -Fp::new(gap.unsigned_abs()) };
+        let mut v = Vec::with_capacity(11 + 6 * self.locals.len());
+        for e in self.m.epoch {
+            v.extend([Fp::new(e & 0xFFFF_FFFF), Fp::new(e >> 32)]);
+        }
+        v.extend(self.m.demand.iter().flatten().map(|d| Fp::new(u64::from(*d))));
+        v.push(gap_fp);
+        for loc in self.locals {
+            v.extend(poseidon2::unpack_digest(&loc.port)?);
+        }
+        Some(v)
     }
-    fn fill_clear(&self, input: &[u64]) -> Result<Vec<Fp>, Error> {
-        let mut s = ClearSink::new();
-        self.synthesize(&mut s, input);
-        Ok(s.base)
-    }
-    fn fill_mpc(&self, c: &mut impl Physical, input: &[Shares<u64>]) -> Result<Vec<Shares<Fp>>, Error> {
-        let mut s = MpcSink::new(c);
-        self.synthesize(&mut s, input);
-        Ok(s.finish_fp())
+
+    /// Base witness in the circuit's allocation order (`balanceR`): the public values, then per
+    /// port the six 3-bit injection cells, the 14 high injection bits, the 16 cost bits, the 23
+    /// lower-bound bits and the eight salt limbs, then the 52 bits of
+    /// `gap - (sum cost - sum lower)`.
+    fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error> {
+        let publics = self.public_values().ok_or(Error::Certificate)?;
+        let bits = |out: &mut Vec<C::W>, w: C::W, lo: u32, count: u32| {
+            out.extend((0..count).map(|j| w.shr(lo + j).mask(1)));
+        };
+        let mut out: Vec<C::W> = publics.iter().map(|v| C::W::public(v.value())).collect();
+        let (mut cost, mut lower) = (C::W::default(), C::W::default());
+        for port in x.chunks_exact(PORT) {
+            for k in 0..6 {
+                bits(&mut out, port[0], 3 * k, 3);
+            }
+            bits(&mut out, port[0], 18, 14);
+            bits(&mut out, port[1], 0, 16);
+            bits(&mut out, port[2], 0, 23);
+            for &sw in &port[3..PORT] {
+                out.extend([sw.mask(0xFFFF_FFFF), sw.shr(32)]);
+            }
+            cost = c.add(cost, port[1].mask(0xFFFF));
+            lower = c.add(lower, port[2].mask((1 << 23) - 1));
+        }
+        let excess = c.sub(cost, lower);
+        let slack = c.sub(C::W::public(self.gap_cap() as u64), excess);
+        bits(&mut out, slack, 0, 52);
+        Ok(out)
     }
 }
 pub struct DispatchCustodian {
@@ -713,7 +699,7 @@ pub fn certify_balance(
 ) -> Result<AggregateProof, Error> {
     let x = balance_witness(locals, parties.map(Some), &mut Replicated::new(rng))?;
     Ok(AggregateProof(proof::prove(
-        &Balance { m, locals },
+        &Pinned(&Balance { m, locals }),
         &x,
         rng,
     )?))
@@ -728,8 +714,9 @@ pub fn certify_balance_role<L: Channels>(
     let mut views = [None; 3];
     views[role.index] = Some(own);
     views[(role.index + 1) % 3] = Some(adjacent);
-    let rel = Balance { m, locals };
-    role.agree(&proof::to_words(&rel.statement()))?;
+    let balance = Balance { m, locals };
+    let rel = Pinned(&balance);
+    role.agree(&proof::to_words(&balance.statement()))?;
     role.check_replicas(&own.replica_digest(), &adjacent.replica_digest())?;
     let x = balance_witness(locals, views, role)?;
     Ok(AggregateProof(proof::prove_role(&rel, &x, role)?))
@@ -791,7 +778,7 @@ pub fn verify(
     p: &AggregateProof,
 ) -> Result<(), Error> {
     verify_locals(m, expected_plants, locals)?;
-    proof::verify(&Balance { m, locals }, &p.0)
+    proof::verify(&Pinned(&Balance { m, locals }), &p.0)
 }
 
 fn verify_locals(
@@ -869,7 +856,7 @@ pub fn verify_balance_encoded(
     r: &mut impl std::io::Read,
 ) -> Result<(), Error> {
     verify_locals(m, expected, locals)?;
-    proof::read_checked(&Balance { m, locals }, r, false).map(|_| ())
+    proof::read_checked(&Pinned(&Balance { m, locals }), r, false).map(|_| ())
 }
 
 #[cfg(test)]
