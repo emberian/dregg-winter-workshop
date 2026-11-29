@@ -26,7 +26,7 @@
 //! every equation holds, the parities are the bits of `S_v` and check 1 is the claim
 //! `b~(r) = value` itself. `Dsig.Crypto.OuterWrap` (Lean) proves the second half, and the first
 //! as a root bound over any integral domain into which the counts embed injectively, instantiated
-//! for `Fp61`; the `Ext5` instance this crate draws `eta` from is not constructed there. The counts
+//! at `Ext5`, the field this crate draws `eta` from (`bridge_bad_challenges_le_ext5`). The counts
 //! are sent in the clear: this bridge hides nothing.
 
 use dsig_binfield::poly::eq_table as bin_eq_table;

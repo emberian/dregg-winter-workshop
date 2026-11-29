@@ -17,8 +17,8 @@ the domain property of the quotient `K m5` (`Dsig.BinField.Quot`) to `Ext5`.
   the two inverses), checked by kernel evaluation.
 * `toK`: the coefficient map `Ext5 → K m5` is injective and multiplicative (`toK_mul`), so
   `Ext5Field.instLawfulIntegralDomain` follows from `K.domain`.
-* `tooth_reducible_quintic_has_no_benOr_certificate`: for the reducible `X^5 - 1`, `X^p61 - X` is
-  a zero divisor, so the certificate the criterion asks for does not exist.
+* `tooth_reducible_quintic_has_no_benOr_certificate`: for the reducible `X^5 - 1` there is no
+  `v` with `v (X^p61 - X) = 1`, the certificate the criterion asks for at `i = 1`.
 -/
 
 namespace Dsig.BinField
@@ -135,16 +135,26 @@ theorem irreducible_m5 : Irreducible m5.low :=
           M5.W₁_pow_q]
         exact M5.cert₂
 
-/-- The criterion has teeth: over the reducible `X^5 - 1 = (X - 1)(X^4 + X^3 + X^2 + X + 1)`,
-`X^p61 - X` is a zero divisor (`w = 1 + X + ⋯ + X^4` kills it), so no inverse `v` exists and
-`irreducible_of_benOr_card` cannot be applied: `v (X^q - X) = 1` and `w (X^q - X) = 0` give
-`w = 0`. -/
+/-- The reducible `X^5 - 1 = (X - 1)(X^4 + X^3 + X^2 + X + 1)`, and `w = 1 + X + ⋯ + X^4`. -/
 def m5red : Modulus Fp61 := ⟨[Fp61.ofNat (p61 - 1), zero, zero, zero, zero], by decide⟩
 
 def w5red : K m5red := ⟨[one, one, one, one, one], rfl⟩
 
-#tooth tooth_reducible_quintic_has_no_benOr_certificate :
-    w5red ≠ zero ∧ mul w5red (sub (powBin (K.X m5red) p61) (K.X m5red)) = zero := by decide +kernel
+theorem w5red_kills : w5red ≠ zero ∧ mul w5red (sub (powBin (K.X m5red) p61) (K.X m5red)) = zero := by
+  decide +kernel
+
+/-- The criterion's hypothesis has teeth: for the reducible `X^5 - 1` the certificate
+`irreducible_of_benOr_card` asks for at `i = 1` does not exist. `X^p61 - X` is killed by
+`w ≠ 0`, so `v (X^p61 - X) = 1` would give `w = w v (X^p61 - X) = 0`. -/
+theorem tooth_reducible_quintic_has_no_benOr_certificate :
+    ¬ ∃ v : K m5red, mul v (sub (npow (K.X m5red) (p61 ^ 1)) (K.X m5red)) = one := by
+  rintro ⟨v, hv⟩
+  obtain ⟨hw, hz⟩ := w5red_kills
+  rw [Nat.pow_one, ← powBin_eq] at hv
+  apply hw
+  calc w5red = mul w5red (mul v (sub (powBin (K.X m5red) p61) (K.X m5red))) := by rw [hv, mul_one]
+    _ = mul v (mul w5red (sub (powBin (K.X m5red) p61) (K.X m5red))) := mul_left_comm' _ _ _
+    _ = zero := by rw [hz, mul_zero]
 
 end Dsig.BinField
 

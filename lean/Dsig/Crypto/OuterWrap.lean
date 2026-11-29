@@ -49,7 +49,9 @@ stages between the inner protocol and the lattice opening.
 * **The fields.** The bounds are for any `LawfulIntegralDomain` with the injectivity hypothesis
   `hchar`. The implementation draws `γ` from `GF(2^320)` and `η` from `Ext5`; both instances are
   constructed (`Dsig.BinField.BinExt`, `Dsig.Piop.Ext5Field`, which proves `X^5 - X - 5`
-  irreducible over `Fp61`), and `hchar` holds for both at `q = p61` (`castNat_ext5_inj`, §9).
+  irreducible over `Fp61`). `hchar` is needed only for the bridge's field `R` and holds for `Ext5`
+  at `q = p61` (`castNat_ext5_inj`, §9); it is false for `GF(2^320)`, which has characteristic 2
+  and needs only the domain property.
   `wrap_end_to_end_sound_shipped` (§10) is the composition at those two fields.
 
 `#tooth`s: `tooth_parity_only_verifier_accepts_a_false_claim`,
@@ -618,17 +620,18 @@ theorem filter_length_le_of_imp_or {α : Type} (p q r : α → Bool) (h : ∀ x,
 section EndToEnd
 variable {F R : Type} [LawfulIntegralDomain F] [DecidableEq F] [LawfulIntegralDomain R] [DecidableEq R]
 
-/-- **The wrap, end to end, with every assumption in the statement.**
+/-- **The wrap, end to end, with the lattice layer's assumption in the statement.**
 
 A prover's run is fixed by its challenges: the batching challenge `γ ∈ F`, the history `ρ : P`
 between it and the bridge (the sumcheck's challenges), and the bridge's `η ∈ R`. `Accept`
 is the verifier's verdict on the whole wrapped proof for those challenges.
 
-The lattice layer enters as the hypothesis `extractor`: there is a bit table `ext`, fixed by
-the commitment before any challenge, and a set `openBad` of at most `eOpen` challenge triples
-(the opening's own error), such that every accepted triple outside `openBad` passes the
-verifier's `GF(2^320)` check on the claimed parities and has the bridge's linear form true of
-`ext`. That is what knowledge soundness and binding of `Akita` / `LaBRADOR` would provide; it is
+The lattice layer enters as the hypothesis `extractor`: there is one bit table `ext` for every
+challenge triple (in the protocol, the table the commitment binds, fixed before any challenge;
+the commitment itself is not modelled), and a set `openBad` of at most `eOpen` challenge triples
+(the opening's own error), such that every accepted triple outside `openBad` passes the check
+`Check` (in the protocol, the `GF(2^320)` check) on the claimed parities and has the bridge's
+linear form true of `ext`. That is what knowledge soundness and binding of `Akita` / `LaBRADOR` would provide; it is
 not proved here. `truth ext` are the extracted table's values at the inner protocol's claimed
 points, and `inner` and `link` are the inner protocol's contracts, stated for the extracted
 table.
@@ -673,9 +676,17 @@ end EndToEnd
 
 /-- **The shipped instance.** The batching challenge `γ` is drawn from `GF(2^320)`
 (`Dsig.BinField.BinExt320`, the model of `BinExt`) and the bridge's `η` from `Ext5`: both
-integral-domain instances are constructed, so the only hypotheses left are the lattice
-extractor and the inner protocol's contracts. Rows are at most `2^31` long and counts at most
-`2^31` (`bridge.rs` caps `l1` at 31), both below `p61`. -/
+integral-domain instances are constructed and `hchar` is discharged for `Ext5`, so no
+assumption about the fields is left. What is left:
+
+* the lattice extractor (`extractor`, with its error `hOpen`) and the inner protocol's contracts
+  (`link`, which also absorbs the sumcheck's own error, and `inner`);
+* the no-wrap conditions `hrow` and `hc`, rows shorter than `p61` and counts below it, which the
+  implementation meets because `bridge.rs` caps `l1` at 31 (a fact about the Rust, not proved
+  here; `tooth_count_equation_wraps_below_the_table_length` shows what fails without them);
+* shape conditions (`hK`, `hlen`, `hclen`) and distinct challenge sets (`hS₁`, `hS₂`);
+* and the model itself: `Accept`, `rows`, `counts`, `Check` and `truth` are parameters, not the
+  implementation's functions. -/
 theorem wrap_end_to_end_sound_shipped {P : Type} (K : Nat)
     (Accept : (Dsig.BinField.BinExt320 × P) × Ext5 → Bool)
     (ext : List Bool) (openBad : (Dsig.BinField.BinExt320 × P) × Ext5 → Bool) (eOpen : Nat)
