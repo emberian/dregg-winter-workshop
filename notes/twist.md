@@ -4,9 +4,9 @@
 ("Twist and Shout: Faster memory checking arguments", ePrint 2025/105, Figure 9 and Section 8)
 over `GF(2)` bit columns with challenges in `BinExt = GF(2^320)`.
 
-Sections 1 to 4 fix the construction. Section 5 (soundness, mechanised in
-`lean/Dsig/Piop/Twist*.lean`), section 6 (measurements) and section 7 (how a zkVM consumes
-the crate) are filled in as those pieces land; anything not yet done is marked OPEN.
+Sections 1 to 4 fix the construction, section 5 states what is mechanised in
+`lean/Dsig/Piop/Twist*.lean` and what is not, section 6 has the measurements, and section 7
+says how a zkVM consumes the crate. Anything unfinished is marked OPEN where it belongs.
 
 ## 1. Statement
 
@@ -296,8 +296,119 @@ generic tool proved; what is missing is the Twist-specific instantiation:
 
 ## 6. Measurements
 
-OPEN.
+Harness: `crates/dsig-twist/examples/twist_bench.rs` (one JSON object per run), swept by
+`bench/run-twist-sweep.sh`. Traces are uniformly random (addresses and values), which is the
+worst case for the address rounds; the initial memory is a random image. The commitment is
+`BinPcs` at rate 1/4, 128-bit classical target. `prove` is the Twist sum-checks only; `open` is
+the batched opening of the claims Twist leaves; `verify` is both.
+
+### 6.1 Field multiplications
+
+Multiplications in `GF(2^320)` by the Twist prover per cycle (`--features opcount`; one cycle is
+one read and one write), next to the paper's worst-case count for its alternative algorithm,
+`(5 log K + 2 d^2 + 4 d + 4) T` (Section 8.3), which excludes the one-hot checks (`6 d T` more
+there, none needed here for one-bit digits):
+
+| `K`    | `d` | digit bits | this prover, ext x ext | ext x `GF(2^64)` | paper formula |
+|--------|-----|------------|------------------------|------------------|---------------|
+| `2^10` | 1   | 10         | 153                    | 35               | 60            |
+| `2^10` | 2   | 5          | 212                    | 68               | 70            |
+| `2^10` | 10  | 1          | 530                    | 385              | 294           |
+| `2^16` | 4   | 4          | 438                    | 182              | 132           |
+| `2^16` | 16  | 1          | 1125                   | 901              | 660           |
+| `2^20` | 4   | 5          | 490                    | 186              | 152           |
+| `2^20` | 20  | 1          | 1656                   | 1365             | 984           |
+
+So this prover does 1.7x to 3.3x the paper's count. Known reasons: the address rounds keep three
+weight vectors (seven multiplications per cycle per address bit instead of five); the cycle
+rounds evaluate every round polynomial at all `d + 2` nodes with no use of the `eq` factor's
+structure; and the counts above include the sum-is-one and orthogonality terms. None of this
+changes the asymptotics, `O(T (log K + d^2) + K)`.
+
+### 6.2 Time and size, 2 threads (Apple M2 Max)
+
+| `T`    | `K`    | `d` | committed bits/cycle | commit s | prove s | open s | verify ms | Twist proof | opening |
+|--------|--------|-----|----------------------|----------|---------|--------|-----------|-------------|---------|
+| `2^16` | `2^10` | 10  | 212                  | 0.08     | 0.61    | 0.88   | 45        | 18.2 kB     | 564 kB  |
+| `2^16` | `2^10` | 2   | 320                  | 0.09     | 0.22    | 0.96   | 34        | 7.9 kB      | 597 kB  |
+| `2^16` | `2^20` | 4   | 448                  | 0.08     | 0.35    | 1.66   | 74        | 12.4 kB     | 634 kB  |
+| `2^18` | `2^10` | 10  | 212                  | 0.23     | 1.61    | 3.54   | 54        | 20.1 kB     | 718 kB  |
+| `2^18` | `2^10` | 2   | 320                  | 0.48     | 0.72    | 4.20   | 39        | 8.5 kB      | 763 kB  |
+| `2^18` | `2^20` | 4   | 448                  | 0.35     | 1.29    | 7.29   | 90        | 13.3 kB     | 808 kB  |
+| `2^20` | `2^10` | 10  | 212                  | 0.93     | 7.41    | 14.3   | 60        | 22.0 kB     | 912 kB  |
+| `2^20` | `2^10` | 2   | 320                  | 1.41     | 2.29    | 15.1   | 43        | 9.2 kB      | 951 kB  |
+| `2^20` | `2^20` | 4   | 448                  | 1.63     | 4.76    | 26.1   | 90        | 14.3 kB     | 994 kB  |
+
+Reading it:
+
+* The Twist proof itself is 8 to 22 kB and its verifier takes under a millisecond, except for
+  the `O(K)` evaluation of an explicit `2^20`-cell memory image (about 13 ms).
+* Time and size are dominated by the commitment opening, not by Twist: the opening is 65% to
+  85% of prover time and over 97% of the proof. Twist leaves `3 d + 4` claims with one-bit
+  digits and `7 d + 4` with one-hot digits, and `BinPcs` pays one pass over the table and 2.56
+  kB of lane values per claim. A system that opens Twist's claims together with everything
+  else it has (section 7) pays the opening once.
+* At `T = 2^20`, `K = 2^10`, `d = 2` the Twist sum-checks run at about 460 000 cycles per second
+  on two threads; commit, prove and open together at about 56 000.
+
+### 6.3 Against the paper and Jolt
+
+The paper reports prover cost as counts of field multiplications and committed values (Figure
+1 and Section 8.3), compared above. For Jolt, the published figure is for the whole zkVM, not
+for Twist alone: over one million RV64IMAC cycles per second on a 32-core CPU and over 500 000
+on a laptop, with elliptic-curve commitments over a 256-bit field (a16z crypto, "Jolt gets a 6x
+speedup", and the abstract of the current ePrint revision of the paper). That number covers
+Twist on registers and RAM, Shout on instruction lookups and bytecode, the constraint system
+and the commitment, so it bounds the cost of Jolt's Twist from above and is not directly
+comparable to a standalone memory argument on a different commitment.
+
+OPEN: the sweep on the 32-core build box (`T = 2^16..2^22`, `K = 2^10, 2^16, 2^20`, 32 threads
+and 1 thread) is requested and not yet run; the table above is the only timing data so far.
+
+OPEN: the archived copy of the paper is an earlier ePrint revision. The current one adds
+implementation results (its Section 11) and a correction about one-hot checking in
+small-characteristic fields; ePrint refused scripted download, so neither has been read. The
+orthogonality check of section 4.1 was derived here and is justified by
+`unitVector_iff_orth_sum` and the characteristic-2 teeth, not by the paper.
 
 ## 7. Use from a zkVM
 
-OPEN.
+Twist does not commit to anything. The caller owns one bit table and one transcript:
+
+1. Place the columns of section 3 in the table and absorb the table's commitment.
+2. `dsig_twist::prove(&params, &init, &witness, &mut transcript)` returns the proof and a list
+   of `ColumnClaim { column, point, value }`; `dsig_twist::verify` returns the same list or an
+   error.
+3. Map each claim to a table claim (append the column's selector bits to the point) and open
+   all of them, with the system's other claims, in one batch. The trace is consistent only if
+   that opening verifies.
+
+`crates/dsig-twist/src/layout.rs` does this for a table holding nothing but Twist, and
+`crates/dsig-spine/src/twist.rs` (`TwistCo`) does it inside the semantic zkVM's shared table,
+with one-bit digits: the read- and write-address bit columns, `rv` and `wv` are columns the
+machine's own constraints already talk about, and `inc` is the only column added for Twist. The
+machine's wiring is what ties `ra`, `rv`, `wa`, `wv` to instruction semantics; Twist only says
+that those four columns are a consistent memory history from `Init`.
+
+Choosing `d`:
+
+* `d = log K` (one-bit digits) adds 64 committed bits per cycle and no one-hot checks. Its
+  cost is the degree `log K + 2` of the cycle rounds, quadratic in `log K` for the prover.
+  Right for small memories such as register files, and wherever committed bits are the scarce
+  resource.
+* Fewer, wider digits cut the degree to `d + 2` and cost `2 d 2^(log K / d)` committed bits per
+  cycle. The one-hot columns are extra columns: the machine's binary address is not tied to
+  them by this crate (OPEN: an address-linking term, the paper's `raf` evaluation, is not
+  implemented), so wide digits are usable today only where the one-hot columns are themselves
+  what the rest of the system constrains.
+
+Limits of the present crate, all OPEN:
+
+* One read and one write per cycle. Several read ports per cycle (two source registers) need
+  one more batched read term per port; not implemented.
+* The initial memory is public to the verifier, who evaluates its extension in `O(K)`. A
+  committed initial memory, and the final memory as an output claim (for chaining segments),
+  are not implemented.
+* Not zero-knowledge: `BinPcs` is not hiding and the sum-check messages are unmasked.
+* Cells are 64-bit words. Nothing in the argument depends on the width, but narrower cells are
+  not a parameter.
