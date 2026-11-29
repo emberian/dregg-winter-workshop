@@ -8,6 +8,8 @@ publish.workspace = true
 [features]
 # Count field multiplications and permutations (`opcount` module), for cost models.
 opcount = []
+# Count live heap bytes per prover phase (`memstat` module) with a counting global allocator.
+memstat = []
 
 [dependencies]
 
