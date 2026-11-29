@@ -431,12 +431,23 @@ The building blocks are as before:
   `indTab_onehot` and `vtW_eq_val`.
 * `TwistWideZeroCheck.lean`: `wide_defect_of_bad` and `twist_wide_zero_check`.
 
+**Characteristic 2 for one-hot digits (proved equal).** `TwistWideChar2.lean` writes the checks
+of `verify_mode` for any digit widths as the Rust computes them (`V.AcceptsRs`). `wide_claim`,
+`linear`, `orth` and the `claim2 += z_A L_A` updates are left folds over the one-hot columns.
+`wide_coefficients` is `z (g₁ + g₂ q + link)`, where `z` is the fold of `1 + r_addr[b]` over the
+bits outside the digit (`zSelRs`), `q` is `eq_points(rho_i, x) eq_points(sigma_i, x)` and `link`
+is the fold of `λ_t x[t]`. `init.eval`, `lt_points` and `lane_weight` are the binary-field
+forms. `V.ClaimsHoldRs` states the one-bit digit claims as `value + 1 + x` (`digClaimRs`). In
+any characteristic-2 field both are equivalent to `Accepts` and `ClaimsHold` (`acceptsRs_iff`,
+`claimsHoldRs_iff`, through `zSelRs_eq` and `wideCoefRs_eq`). **`twist_wide_sound_binExt_rs`**
+is the GF(2^320) theorem over them with the Rust lane weights (`rustLaneWeights`), under the
+hypotheses of `twist_wide_sound_binExt`. One difference from the Rust remains: the Rust's
+`linear` loops over the digits, `lin_r[i] ra_evals[i] + lin_w[i] wa_evals[i]`, with zero
+coefficients at the one-bit digits; the model sums the same products over the one-hot columns.
+
 **OPEN:**
 
-1. **Characteristic 2 for `wide > 0`.** The Rust-form verifier (`AcceptsRs`, the
-   characteristic-2 forms of `TwistChar2.lean`) exists only for `wide = 0`. The one-hot theorem
-   is stated in the general-characteristic forms.
-2. **No Law #1 descriptor.** `PiopDescriptor` describes row constraints over `Fp61` tables and
+1. **No Law #1 descriptor.** `PiopDescriptor` describes row constraints over `Fp61` tables and
    has no construct for a characteristic-2 sum-check over a virtual polynomial.
 
 ## 6. Measurements
