@@ -15,6 +15,7 @@ pub mod ring64;
 pub mod sumcheck;
 pub mod ternary_bonsai;
 pub mod verifier;
+pub mod wire;
 
 #[cfg(test)]
 mod pcs_tests;
