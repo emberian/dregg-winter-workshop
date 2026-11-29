@@ -521,6 +521,16 @@ fn scalar_blended_key_passes_unit_sum_fails_one_hot() {
         assert!(one_hot(eval_quad_spline_layer_3pc(&q, &shq, &mut SpdzLayerContext::new([0x52; 16]), &blend(g)).map(|_| ())), "quad gate {g}");
         assert!(one_hot(eval_cubic64_spline_layer_3pc(&cu, &shc, &mut SpdzLayerContext::new([0x53; 16]), &blend(g)).map(|_| ())), "cubic gate {g}");
     }
+    // A dealer that deals `beta e_alpha`, `beta != 1`: `beta = 0` (zero vector, caught only by the nu term) and `beta = 2`.
+    for beta in [0u64, 2] {
+        let f = FaultInjection { dpf_beta: Some((13, beta)), ..Default::default() };
+        let one_hot = |r: Result<_, SplineError>| matches!(r, Err(SplineError::OneHotCheckFailed { .. }));
+        assert!(one_hot(eval_spline_layer_3pc(&tab, &sh, &mut SpdzLayerContext::new([0x54; 16]), &f).map(|_| ())), "linear beta {beta}");
+        assert!(one_hot(eval_quad_spline_layer_3pc(&q, &shq, &mut SpdzLayerContext::new([0x55; 16]), &f).map(|_| ())), "quad beta {beta}");
+        assert!(one_hot(eval_cubic64_spline_layer_3pc(&cu, &shc, &mut SpdzLayerContext::new([0x56; 16]), &f).map(|_| ())), "cubic beta {beta}");
+    }
+    let honest_beta = FaultInjection { dpf_beta: Some((13, 1)), ..Default::default() };
+    eval_spline_layer_3pc(&tab, &sh, &mut SpdzLayerContext::new([0x54; 16]), &honest_beta).unwrap();
     eval_spline_layer_3pc(&tab, &sh, &mut SpdzLayerContext::new([0x51; 16]), &FaultInjection::default()).unwrap();
     eval_quad_spline_layer_3pc(&q, &shq, &mut SpdzLayerContext::new([0x52; 16]), &FaultInjection::default()).unwrap();
     eval_cubic64_spline_layer_3pc(&cu, &shc, &mut SpdzLayerContext::new([0x53; 16]), &FaultInjection::default()).unwrap();

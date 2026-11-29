@@ -167,7 +167,7 @@ fn prep_gate(ctx: &SpdzLayerContext, rng: &DrawRange, auth: &DrawRange, gate: us
     let r_low = (r_full & ((1u32 << FRAC_BITS64) - 1)) as u64;
 
     let dpf_bytes = rng.bytes::<32>(b"dark-nonlin/cspline64/dpf-seeds", g64);
-    let (mut k_a, mut k_b) = dpf_gen(BUCKET_BITS64, alpha_idx, 1, P61, dpf_bytes[0..16].try_into().unwrap(), dpf_bytes[16..32].try_into().unwrap());
+    let (mut k_a, mut k_b) = dpf_gen(BUCKET_BITS64, alpha_idx, faults.beta(gate), P61, dpf_bytes[0..16].try_into().unwrap(), dpf_bytes[16..32].try_into().unwrap());
     if let Some((fg, delta)) = faults.corrupt_dpf_leaf_delta {
         if fg == gate {
             k_a.leaf_cw[0] = fp61_add(k_a.leaf_cw[0], fp61_reduce_u64(delta));

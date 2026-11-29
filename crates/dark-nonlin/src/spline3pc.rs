@@ -63,11 +63,24 @@ pub struct FaultInjection {
     pub corrupt_dpf_leaf_delta: Option<(usize, u64)>,
     pub corrupt_eval_a_u_delta: Option<(usize, u32)>,
     pub corrupt_eval_a_hide_clear: bool,
-    /// Malicious dealer: `+delta` / `-delta` on two adjacent leaf slots of payload component 0 (unit sum kept).
+    /// Malicious dealer: `+delta` / `-delta` on two slots of `alpha`'s leaf block of payload component 0 (unit sum kept).
     pub blend_adjacent_leaf_delta: Option<(usize, u64)>,
+    /// Malicious dealer (scalar gates): deal `beta e_alpha` instead of `e_alpha` at gate `g` (`beta = 0`: the zero
+    /// vector, which only the `nu (C_0 - 1)` term of the one-hot check catches).
+    pub dpf_beta: Option<(usize, u64)>,
 }
 
 /// Per gate: output shares, dealer view, wire zero-checks, key bytes and the pair's one-hot residual `rho Z`.
+impl FaultInjection {
+    /// The payload the dealer puts at `alpha` on gate `gate` (`1` unless [`Self::dpf_beta`] targets it).
+    pub fn beta(&self, gate: usize) -> u64 {
+        match self.dpf_beta {
+            Some((g, b)) if g == gate => b,
+            _ => 1,
+        }
+    }
+}
+
 pub(crate) type GateChunkResult = Result<Vec<([u64; 3], DealerTranscriptView, [AuthShare3; 3], usize, u64)>, SplineError>;
 
 /// One wire of a gate: party `p`'s input share `x_p`, dealer mask `r_p`, broadcast `u_w`, blind `s_bl`.
@@ -106,7 +119,7 @@ pub(crate) fn run_gates(
     let ctx_ro: &SpdzLayerContext = ctx;
     let gate_rng = ctx_ro.prg().reserve(n as u64);
     let auth_rng = ctx_ro.prg().reserve(3 * n as u64);
-    let pairs = PairSeeds::draw(ctx_ro);
+    let pairs = PairSeeds::draw();
     let workers = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).min(24);
     let results: Vec<_> = if n >= 16 && workers > 1 {
         let chunk = n.div_ceil(workers);
@@ -148,11 +161,22 @@ impl PairSeeds {
         &self.0[c]
     }
 
-    /// Reserved after the gate and MAC streams, so those streams are the same as without the check.
-    fn draw(ctx: &SpdzLayerContext) -> Self {
-        let b = ctx.prg().reserve(1).bytes::<48>(b"dark-nonlin/spline/eval-pair-seeds", 0);
-        Self(std::array::from_fn(|c| b[16 * c..16 * c + 16].try_into().unwrap()))
+    /// Fresh OS entropy, not the layer's [`crate::prg::DealerPrg`]: every dealt correlation comes from that PRG,
+    /// so a seed drawn from it would let the dealer recompute `chi, nu, rho` and search for a non-unit key whose
+    /// residual vanishes. Here the challenges are independent of everything the dealer knows.
+    pub(crate) fn draw() -> Self {
+        Self(evaluator_pair_seeds())
     }
+}
+
+/// Three 16-byte evaluator-pair seeds from `/dev/urandom` (panics if it cannot be read: there is no fallback).
+pub(crate) fn evaluator_pair_seeds() -> [[u8; 16]; 3] {
+    use std::io::Read;
+    let mut b = [0u8; 48];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .expect("OS entropy source /dev/urandom unavailable for the evaluator-pair seeds");
+    std::array::from_fn(|c| b[16 * c..16 * c + 16].try_into().unwrap())
 }
 
 /// Correction words of a scalar key, the part both evaluators of a pair received from the dealer.
@@ -210,8 +234,9 @@ pub(crate) fn scalar_one_hot_residual(pair_seed: &[u8; 16], gate: u64, k_a: &Dpf
     fp61_add(check_z_share(true, &sk_a, &t_a, e, d, &gc), check_z_share(false, &sk_b, &t_b, e, d, &gc))
 }
 
-/// Malicious-dealer fault: `+delta` / `-delta` on leaf slots `alpha mod 8` and `alpha + 1 mod 8` of both keys, so
-/// the pair reconstructs `e_alpha + delta e_j - delta e_{j'}` inside `alpha`'s leaf block: still summing to one.
+/// Malicious-dealer fault: `+delta` / `-delta` on leaf slots `alpha mod 8` and `(alpha + 1) mod 8` of both keys
+/// (the second wraps to slot 0 of the same block when `alpha = 7 mod 8`), so the pair reconstructs
+/// `e_alpha + delta e_j - delta e_{j'}` inside `alpha`'s leaf block: still summing to one.
 pub fn blend_scalar_adjacent_leaf_slots(k_a: &mut DpfKey, k_b: &mut DpfKey, alpha: usize, delta: u64) {
     let (j0, j1) = (alpha % crate::dpf::DPF_LEAF_SLOTS, (alpha + 1) % crate::dpf::DPF_LEAF_SLOTS);
     k_a.leaf_cw[j0] = fp61_add(k_a.leaf_cw[j0], fp61_reduce_u64(delta));
@@ -245,7 +270,7 @@ pub fn eval_spline_layer_3pc(
             let dpf_bytes = rng.bytes::<32>(b"dark-nonlin/spline/dpf-seeds", g64);
             let seed0: [u8; 16] = dpf_bytes[0..16].try_into().unwrap();
             let seed1: [u8; 16] = dpf_bytes[16..32].try_into().unwrap();
-            let (mut k_a, mut k_b): (DpfKey, DpfKey) = dpf_gen(BUCKET_BITS, alpha_idx, 1, P61, seed0, seed1);
+            let (mut k_a, mut k_b): (DpfKey, DpfKey) = dpf_gen(BUCKET_BITS, alpha_idx, faults.beta(gate), P61, seed0, seed1);
             let kb = 20 + 16 * k_a.s_cw.len() + 64;
             if let Some((fg, delta)) = faults.corrupt_dpf_leaf_delta {
                 if fg == gate { k_a.leaf_cw[0] = fp61_add(k_a.leaf_cw[0], fp61_reduce_u64(delta)); }
@@ -346,7 +371,7 @@ pub fn eval_quad_spline_layer_3pc(
             let dpf_bytes = rng.bytes::<32>(b"dark-nonlin/qspline/dpf-seeds", g64);
             let seed0: [u8; 16] = dpf_bytes[0..16].try_into().unwrap();
             let seed1: [u8; 16] = dpf_bytes[16..32].try_into().unwrap();
-            let (mut k_a, mut k_b): (DpfKey, DpfKey) = dpf_gen(QUAD_BUCKET_BITS, alpha_idx, 1, P61, seed0, seed1);
+            let (mut k_a, mut k_b): (DpfKey, DpfKey) = dpf_gen(QUAD_BUCKET_BITS, alpha_idx, faults.beta(gate), P61, seed0, seed1);
             let kb = 20 + 16 * k_a.s_cw.len() + 64;
             if let Some((fg, delta)) = faults.corrupt_dpf_leaf_delta {
                 if fg == gate { k_a.leaf_cw[0] = fp61_add(k_a.leaf_cw[0], fp61_reduce_u64(delta)); }
@@ -440,4 +465,40 @@ fn eval_quad_term(
     y[a] = fp61_add(fp61_sub(base_a, lin_a), quad_a);
     y[b] = fp61_add(fp61_sub(base_b, lin_b), quad_b);
     y
+}
+
+#[cfg(test)]
+mod one_hot_tests {
+    use super::*;
+    use crate::dpf::dpf_eval_full;
+
+    /// The zero vector (`beta = 0`) has `A(chi)^2 - A(chi^2) = 0` at every `chi`; only `nu (C_0 - 1) = -nu` makes the
+    /// residual non-zero. Tooth: the residual with that term dropped (`nu = 0` in the formula) is zero.
+    #[test]
+    fn zero_vector_caught_only_by_the_nu_term() {
+        let (ka, kb) = dpf_gen(BUCKET_BITS, 77, 0, P61, [8; 16], [9; 16]);
+        let (va, vb) = (dpf_eval_full(&ka), dpf_eval_full(&kb));
+        assert!(va.iter().zip(&vb).all(|(&x, &y)| fp61_add(x, y) == 0), "beta = 0 reconstructs the zero vector");
+        let seeds = evaluator_pair_seeds();
+        let rz = scalar_one_hot_residual(&seeds[0], 3, &ka, &kb, &va, &vb, [11, 12, 13]);
+        assert_ne!(rz, 0, "the nu term must reject the zero vector");
+        // Weakened checker: the same sketch without the nu term.
+        let gc = GateCoeffs { lambda: Vec::new(), mu: 0, nu: 0, rho: 1 };
+        let z = |v: &[u64]| SketchShare { a0: horner(v, 5), b0: horner(v, 25), c0: v.iter().fold(0, |s, &x| fp61_add(s, x)), al: 0, cl: 0 };
+        let (sa, sb) = (z(&va), z(&vb));
+        let [ta, tb] = check_tuple_shares(11, 0, [12, 13, 0, 0]);
+        let (ea, da) = check_open_share(&sa, &ta);
+        let (eb, db) = check_open_share(&sb, &tb);
+        let (e, d) = (fp61_add(ea, eb), fp61_add(da, db));
+        let weak = fp61_add(check_z_share(true, &sa, &ta, e, d, &gc), check_z_share(false, &sb, &tb, e, d, &gc));
+        assert_eq!(weak, 0, "without the nu term the zero vector passes");
+    }
+
+    /// The pair seeds do not come from the layer's dealer PRG (`draw` takes no context): two draws differ.
+    #[test]
+    fn pair_seeds_independent_of_dealer_seed() {
+        let (a, b) = (PairSeeds::draw(), PairSeeds::draw());
+        assert_ne!(a.0, b.0);
+        assert!(a.0.iter().all(|s| s != &[0u8; 16]));
+    }
 }
