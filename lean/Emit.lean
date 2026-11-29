@@ -1,5 +1,7 @@
 import PanZk.Compile.Recognize
 import PanZk.Compile.PortMap
+import PanZk.Compile.PanCorrect
+import PanZk.Compile.ProcCheck
 import PanZk.Pancake.Check
 
 open PanZk.Pancake
@@ -7,6 +9,7 @@ open PanZk.Compile
 open Dsig.Ir
 open Dsig.Emit
 open Dsig.Compiler.RegionDescriptor
+open Dsig.Compiler.PanCatenaWeld (Region)
 
 /-! `panzk-emit [--check] OUTDIR FILE...`
 
@@ -63,6 +66,39 @@ structure Artifact where
   gates : Nat
   logRows : Nat
 
+/-- Descriptor, pin, witness and port map for a word region run on `ins` to `outs`. `portName`
+names port word `i`. -/
+def regionArtifact {n : Nat} (name : String) (region : Region n n) (ins outs : Fin n → Nat)
+    (portName : Nat → String) : Except String Artifact := do
+  let cost := regionCost region
+  if cost > 2 ^ 24 then throw s!"the program needs up to {cost} rows, over 2^24"
+  let desc := compileRegion region
+  match validateDescriptor desc with
+  | .error err => throw s!"descriptor schema error: {err}"
+  | .ok () => pure ()
+  unless Dcbor.WF (encodeDescriptor desc) do throw "descriptor is not canonical CBOR"
+  let (cbor, pin) := descriptorCborBytesAndPin desc
+  if cbor.size > maxDescriptorBytes then
+    throw s!"descriptor has {cbor.size} bytes, over the loader's {maxDescriptorBytes}"
+  let gates := (regionCircuit region).gates.length
+  -- The lists below are the ones `regionStatement` and `regionWitness` are defined from.
+  let pub := publicColumn region ins outs
+  let columns := regionWitnessColumns region ins
+  let witness := String.intercalate "\n"
+    ([s!"rows {pub.length} gates {gates} inputs {64 * n} outputs {64 * n}",
+      renderColumn "pub" pub] ++ columns.map (fun c => renderColumn c.1 c.2)) ++ "\n"
+  -- One line per port word: direction, word index, what it is, table, column, and the rows of
+  -- its 64 bits from bit 0. `statementOf_input` and `statementOf_output` prove the statement holds
+  -- bit `b` of the word at these rows; `outputRowAt gates` is `outputRow region` by definition,
+  -- with the gate count computed once.
+  let portLine (dir : String) (row : Nat → Nat → Nat) (i : Nat) : String :=
+    s!"{dir} {i} {portName i} {portTable} {portColumn} " ++
+      String.intercalate " " ((List.range 64).map (fun b => toString (row i b)))
+  let ports := String.intercalate "\n"
+    ((List.range n).map (portLine "in" inputRow) ++
+      (List.range n).map (portLine "out" (outputRowAt gates n))) ++ "\n"
+  return { name, cbor, pin, witness, ports, gates, logRows := rowsLog gates }
+
 def buildArtifact (name : String) (prog : Crep.Prog) (initial : CrepState)
     (expectedResult : Option CrepResult) (expectedFinal : CrepState) :
     Except String Artifact := do
@@ -82,37 +118,51 @@ def buildArtifact (name : String) (prog : Crep.Prog) (initial : CrepState)
   unless sOut.ok do throw "internal: the unrolled semantics rejects a normal evaluation"
   unless Sexp.render (encodeCrepState (sOut.toCrep initial base)) == Sexp.render (encodeCrepState final) do
     throw "internal: the unrolled semantics and crepLang disagree on the final state"
-  let cost := compileCost L p
-  if cost > 2 ^ 24 then throw s!"the program needs up to {cost} rows, over 2^24"
-  let region := fragRegion L p
-  let desc := compileDescriptor L p
-  match validateDescriptor desc with
-  | .error err => throw s!"descriptor schema error: {err}"
-  | .ok () => pure ()
-  unless Dcbor.WF (encodeDescriptor desc) do throw "descriptor is not canonical CBOR"
-  let (cbor, pin) := descriptorCborBytesAndPin desc
-  if cbor.size > maxDescriptorBytes then
-    throw s!"descriptor has {cbor.size} bytes, over the loader's {maxDescriptorBytes}"
-  let circuit := regionCircuit region
-  let gates := circuit.gates.length
-  let ins := inputWords L sIn
-  -- The lists below are the ones `statementOf` and `regionWitness` are defined from.
-  let pub := publicColumn region ins (encode L (accepted sOut))
-  let columns := regionWitnessColumns region ins
-  let witness := String.intercalate "\n"
-    ([s!"rows {pub.length} gates {gates} inputs {64 * nPorts L} outputs {64 * nPorts L}",
-      renderColumn "pub" pub] ++ columns.map (fun c => renderColumn c.1 c.2)) ++ "\n"
-  -- One line per port word: direction, word index, what it is, table, column, and the rows of
-  -- its 64 bits from bit 0. `statementOf_input` and `statementOf_output` prove the statement holds
-  -- bit `b` of the word at these rows; `outputRowAt gates` is `outputRow region` by definition,
-  -- with the gate count computed once.
-  let portLine (dir : String) (row : Nat → Nat → Nat) (i : Nat) : String :=
-    s!"{dir} {i} {portName L i} {portTable} {portColumn} " ++
-      String.intercalate " " ((List.range 64).map (fun b => toString (row i b)))
-  let ports := String.intercalate "\n"
-    ((List.range (nPorts L)).map (portLine "in" inputRow) ++
-      (List.range (nPorts L)).map (portLine "out" (outputRowAt gates (nPorts L)))) ++ "\n"
-  return { name, cbor, pin, witness, ports, gates, logRows := rowsLog gates }
+  regionArtifact name (fragRegion L p) (inputWords L sIn) (encode L (accepted sOut)) (portName L)
+
+
+/-- Port names of an entry region: the state ports, then the returned word and its flags. -/
+def portNameP (L : Layout) (i : Nat) : String :=
+  if i < nPorts L then portName L i
+  else match i - nPorts L with
+    | 0 => "ret"
+    | 1 => "rv"
+    | 2 => "brk"
+    | _ => "cnt"
+
+/-- A `pan-eval` vector `Call none f []` on a parameterless `f`: the statement `pan_sound` and
+`pan_complete` are about. The input state has every variable slot `0`, the vector's memory and
+clock, and `ok` set; the output state is `execEntry` of it, which the emitter compares with the
+panLang result and final memory. -/
+def buildPanArtifact (name : String) (prog : Pan.Prog) (initial : PanState)
+    (expectedResult : Option PanResult) (expectedFinal : PanState) : Except String Artifact := do
+  let .Call none start [] := prog | throw "not a call of a parameterless entry function"
+  unless initial.locals.isEmpty do throw "the entry call must start with no locals"
+  let bound := initial.clock
+  if bound ≥ 2 ^ 64 then throw "clock is not a word"
+  let some body := Proc.panEntry initial.code start bound
+    | throw "entry function is not parameterless or is outside the compiled fragment"
+  let some (base, m) := MSt.ofCrep (Proc.crepOf initial initial.code)
+    | throw "memory is not word cells at consecutive word addresses"
+  let L : Layout := ⟨body.slots, m.mem.length, base⟩
+  unless body.wfB L [] do throw "body reads an undeclared slot or shifts by 64 or more"
+  let sIn : Proc.St := ⟨{ m with vars := List.replicate body.slots 0 }, false, 0, false, false⟩
+  let (result, final) ← Pan.evaluate prog initial
+  unless renderedPanResult result == renderedPanResult expectedResult do
+    throw "evaluation result differs from the vector"
+  unless Sexp.render (encodePanState final) == Sexp.render (encodePanState expectedFinal) do
+    throw "final state differs from the vector"
+  let sOut := Proc.execEntry L body sIn
+  unless sOut.m.ok do throw s!"the entry call does not return ({renderedPanResult result})"
+  match result with
+  | some (.Return v) =>
+    unless (Pan.flatten v).head? == some (.Word sOut.rv) do
+      throw "internal: the unrolled semantics and panLang disagree on the returned word"
+  | _ => throw s!"panLang ends with {renderedPanResult result}: there is no statement to prove"
+  unless final.memory == memFrom base sOut.m.mem do
+    throw "internal: the unrolled semantics and panLang disagree on the final memory"
+  regionArtifact name (Proc.entryRegion L body) (Proc.encodeP L sIn) (Proc.encodeP L sOut)
+    (portNameP L)
 
 def fileName (name : String) : String :=
   name.map (fun ch => if ch.isAlphanum then ch else '_')
@@ -133,6 +183,24 @@ def emitFile (check : Bool) (path : System.FilePath) (bytes : ByteArray) : IO Bo
     IO.FS.writeBinFile path bytes
     return true
 
+/-- Write one artifact's four files, or report why the vector was skipped. Returns `false` when
+a file is missing or differs in check mode. -/
+def emitOne (check : Bool) (outDir : String) (name : String) (art : Except String Artifact) :
+    IO Bool := do
+  match art with
+  | .error e =>
+    IO.println s!"SKIP {name}: {e}"
+    return true
+  | .ok a =>
+    let stem := (outDir : System.FilePath) / fileName a.name
+    let ok1 ← emitFile check (stem.addExtension "dsig.cbor") a.cbor
+    let ok2 ← emitFile check (stem.addExtension "pin") (a.pin ++ "\n").toUTF8
+    let ok3 ← emitFile check (stem.addExtension "wit") a.witness.toUTF8
+    let ok4 ← emitFile check (stem.addExtension "ports") a.ports.toUTF8
+    if ok1 && ok2 && ok3 && ok4 then
+      IO.println s!"OK {a.name}\tgates={a.gates}\tlog_rows={a.logRows}\tcbor_bytes={a.cbor.size}\tpin={a.pin}"
+    return ok1 && ok2 && ok3 && ok4
+
 def run (check : Bool) (outDir : String) (files : List String) : IO UInt32 := do
   unless check do IO.FS.createDirAll outDir
   let mut failed := false
@@ -146,18 +214,11 @@ def run (check : Bool) (outDir : String) (files : List String) : IO UInt32 := do
       for form in forms do
         match decodeVector form with
         | .ok (.crepEval name prog initial result final) =>
-          match buildArtifact name prog initial result final with
-          | .error e => IO.println s!"SKIP {name}: {e}"
-          | .ok a =>
-            let stem := (outDir : System.FilePath) / fileName a.name
-            let ok1 ← emitFile check (stem.addExtension "dsig.cbor") a.cbor
-            let ok2 ← emitFile check (stem.addExtension "pin") (a.pin ++ "\n").toUTF8
-            let ok3 ← emitFile check (stem.addExtension "wit") a.witness.toUTF8
-            let ok4 ← emitFile check (stem.addExtension "ports") a.ports.toUTF8
-            if ok1 && ok2 && ok3 && ok4 then
-              IO.println s!"OK {a.name}\tgates={a.gates}\tlog_rows={a.logRows}\tcbor_bytes={a.cbor.size}\tpin={a.pin}"
-            else
-              failed := true
+          unless ← emitOne check outDir name (buildArtifact name prog initial result final) do
+            failed := true
+        | .ok (.panEval name prog initial result final) =>
+          unless ← emitOne check outDir name (buildPanArtifact name prog initial result final) do
+            failed := true
         | .ok _ => pure ()
         | .error e =>
           failed := true
