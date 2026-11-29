@@ -2,7 +2,8 @@
 //!
 //! Notation follows `notes/twist.md`. Both sides drive the same transcript:
 //!
-//! 1. challenges `r'`, `rho`, `sigma`; prover values `rv^(r')`, `wv^(r')`, `inc^(r')`, `L_A`;
+//! 1. challenges `r'`, `rho`, `sigma`; prover values `rv^(r')`, `wv^(r')`, `inc^(r')`, `L_A`, and
+//!    the address bits' values `a_b~(r')` for the bits of one-hot digits;
 //! 2. the address-and-cycle sum-check, ending at `(r_addr, r_cycle)`;
 //! 3. the cycle sum-check, ending at `r_2`;
 //! 4. the lane reduction, ending at the lane point.
@@ -115,7 +116,8 @@ impl TwistProof {
         out
     }
 
-    /// The proof as a string of field elements; its shape is fixed by the parameters.
+    /// The proof as a string of field elements; its shape is fixed by the parameters. (The
+    /// test-only `weak_init_eval` of a weakened variant is not part of the encoding.)
     pub fn to_bytes(&self) -> Vec<u8> {
         self.elements().iter().flat_map(|e| e.to_bytes()).collect()
     }
@@ -295,6 +297,29 @@ pub(crate) fn lane_sums(words: &[u64], weights: &[E]) -> Vec<E> {
 /// `sum_u X^u lanes[u]`.
 pub(crate) fn word_of_lanes(lanes: &[E]) -> E {
     lanes.iter().enumerate().fold(E::ZERO, |acc, (u, l)| acc + l.mul_gf64(GF2_64(1 << u)))
+}
+
+/// `sum_{j : bit b of addrs[j] is set} weights[j]` for each `b < bits`, in one pass.
+fn address_bit_sums(addrs: &[u32], weights: &[E], bits: usize) -> Vec<E> {
+    par::fold_range(
+        addrs.len(),
+        1 << 12,
+        || vec![E::ZERO; bits],
+        |mut acc, j| {
+            let mut a = addrs[j];
+            while a != 0 {
+                acc[a.trailing_zeros() as usize] += weights[j];
+                a &= a - 1;
+            }
+            acc
+        },
+        |mut a, b| {
+            for (x, y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+            a
+        },
+    )
 }
 
 /// `sum_{j : key(j) = h} weights[j]` for `h < buckets`.
@@ -508,6 +533,7 @@ pub(crate) fn prove_with_statement(
     t: &mut BinTranscript,
     mode: Mode,
 ) -> Result<(TwistProof, Vec<ColumnClaim>), TwistError> {
+    params.check()?;
     init.check(params)?;
     stated.check(params)?;
     w.check(params)?;
@@ -548,10 +574,8 @@ pub(crate) fn prove_with_statement(
         .iter()
         .flat_map(|&column| {
             let (write, i) = wide_digit(column);
-            let addrs = addrs_of(write);
-            digit_range(params, i)
-                .map(|b| (0..big_t).filter(|&j| (addrs[j] >> b) & 1 == 1).fold(E::ZERO, |acc, j| acc + eqr[j]))
-                .collect::<Vec<_>>()
+            let sums = address_bit_sums(addrs_of(write), &eqr, kappa);
+            digit_range(params, i).map(move |b| sums[b])
         })
         .collect();
 
@@ -709,10 +733,9 @@ pub(crate) fn prove_with_statement(
         }
     }
     drop(write_plain);
-    let wa_tables: Vec<Vec<E>> = (0..d).map(|i| digit_table(&w.wa, i)).collect();
     let mut tables = vec![eqr.clone(), val];
     tables.extend((0..d).map(|i| digit_table(&w.ra, i)));
-    tables.extend(wa_tables.iter().cloned());
+    tables.extend((0..d).map(|i| digit_table(&w.wa, i)));
     let (lin_r, lin_w) = wide_coefficients(params, &r_addr, &rho, &sigma, &batching);
     let linear: Vec<(usize, E)> = (0..d)
         .flat_map(|i| [(2 + i, lin_r[i]), (2 + d + i, lin_w[i])])
@@ -759,7 +782,9 @@ pub(crate) fn prove_with_statement(
     let lt = if mode.swap_lt { lt_table_second_boolean(&r_cycle) } else { lt_table_first_boolean(&r_cycle) };
     let inc_table: Vec<E> = w.inc.iter().map(|&x| E::from_gf64(GF2_64(x))).collect();
     let mut tables = vec![lt, inc_table];
-    tables.extend(wa_tables);
+    // Rebuilt rather than kept from the first sum-check: a lookup per cycle, against `d` tables
+    // of `T` extension elements held through every first-sum-check round.
+    tables.extend((0..d).map(|i| digit_table(&w.wa, i)));
     let orth_base = tables.len();
     if !wide.is_empty() {
         tables.push(eqr.clone());
@@ -837,6 +862,7 @@ pub(crate) fn verify_mode(
     t: &mut BinTranscript,
     mode: Mode,
 ) -> Result<Vec<ColumnClaim>, TwistError> {
+    params.check()?;
     init.check(params)?;
     if !proof.shape_ok(params) || proof.weak_init_eval.is_some() != mode.free_init {
         return Err(TwistError::Shape);

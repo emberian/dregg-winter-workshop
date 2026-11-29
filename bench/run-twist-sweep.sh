@@ -26,8 +26,12 @@ for threads in $threads_list; do
     # (log_k, d): one-bit digits, then one-hot digits of four or five bits.
     for cfg in "10 10" "10 2" "16 16" "16 4" "20 20" "20 4"; do
       echo "threads=$threads log_t=$log_t cfg=$cfg" >&2
-      DSIG_THREADS=$threads /usr/bin/time -f '{"max_rss_kb":%M}' -o "$out.rss" "$bin" "$log_t" $cfg classical > "$out.line"
-      paste -d' ' "$out.line" "$out.rss" | sed 's/} {/,/' >> "$out"
+      if DSIG_THREADS=$threads /usr/bin/time -f '{"max_rss_kb":%M}' -o "$out.rss" "$bin" "$log_t" $cfg classical > "$out.line" \
+        && [ -s "$out.line" ] && [ -s "$out.rss" ]; then
+        paste -d' ' "$out.line" "$out.rss" | sed 's/} {/,/' >> "$out"
+      else
+        echo "run failed: threads=$threads log_t=$log_t cfg=$cfg" >&2
+      fi
     done
   done
 done

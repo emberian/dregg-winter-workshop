@@ -90,6 +90,11 @@ impl TwistParams {
         Ok(Self { log_k, log_t, digits })
     }
 
+    /// The checks of [`TwistParams::with_digits`], for parameters built field by field.
+    pub fn check(&self) -> Result<(), TwistError> {
+        Self::with_digits(self.log_k, self.log_t, self.digits.clone()).map(|_| ())
+    }
+
     pub fn d(&self) -> usize {
         self.digits.len()
     }
