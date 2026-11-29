@@ -40,7 +40,9 @@ fn main() {
     }
     prove.sort();
     verify.sort();
-    let (total, [opening, prog, sha, ram, wiring]) = proof.unwrap().byte_len();
+    let proof = proof.unwrap();
+    println!("bridges: {} for the program, {} for sha256", proof.prog.groups.len(), proof.sha.groups.len());
+    let (total, [opening, prog, sha, ram, wiring]) = proof.byte_len();
     println!("threads: {}", dsig_field::par::threads());
     println!("prove:  median {:?} (min {:?}, max {:?}) over {runs} runs", prove[runs / 2], prove[0], prove[runs - 1]);
     println!("  last run: {phases:?}");
