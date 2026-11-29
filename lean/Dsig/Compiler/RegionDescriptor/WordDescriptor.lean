@@ -5,10 +5,10 @@ import Dsig.Ir.IntReflect
 /-! # `Dsig.Compiler.RegionDescriptor.WordDescriptor` — word circuits as descriptors
 
 `wDescriptor c` has one row of table `w` per word wire. A row commits the wire as four 16-bit
-limbs `o0..o3`, an auxiliary word `t0..t3`, the 32-bit halves of up to three operand wires
-(`xlo xhi`, `ylo yhi`, `zlo zhi`), two carries and a zero flag. All eight limb columns are range
-checked by LogUp pulls into the 65536-row table `r`, whose only fixed column is its row index.
-Three pulls read `(xi, xlo, xhi)` from `(idx, o0 + 2^16 o1, o2 + 2^16 o3)` of the same table, so
+limbs `o0..o3`, two auxiliary words `t0..t3` and `u0..u3`, the limbs of up to three operand wires
+(`x0..x3`, `y0..y3`, `z0..z3`), two carries and a zero flag. The twelve limb columns `o`, `t`, `u`
+are range checked by LogUp pulls into the 65536-row table `r`, whose only fixed column is its row
+index. Three pulls read `(xi, x0, x1, x2, x3)` from `(idx, o0, o1, o2, o3)` of the same table, so
 an operand copy is the wire it names. Every gate is an equation between quantities far below
 `p61`, so it holds over the integers:
 
@@ -133,7 +133,7 @@ def wTable (c : WCircuit) : EmitTable :=
   { name := "w"
     logRows := rowsLog c.gates.length
     columns := [
-      .committed "o0", .committed "o1", .committed "o2", .committed "o3", .committed "t0", .committed "t1", .committed "t2", .committed "t3", .committed "xlo", .committed "xhi", .committed "ylo", .committed "yhi", .committed "zlo", .committed "zhi", .committed "c0", .committed "c1", .committed "e", .committed "mx", .committed "my", .committed "mz",
+      .committed "o0", .committed "o1", .committed "o2", .committed "o3", .committed "t0", .committed "t1", .committed "t2", .committed "t3", .committed "u0", .committed "u1", .committed "u2", .committed "u3", .committed "x0", .committed "x1", .committed "x2", .committed "x3", .committed "y0", .committed "y1", .committed "y2", .committed "y3", .committed "z0", .committed "z1", .committed "z2", .committed "z3", .committed "c0", .committed "c1", .committed "e", .committed "mx", .committed "my", .committed "mz",
       .pubCol "plo", .pubCol "phi",
       .preprocessedIndex "idx",
       .preprocessedValues "xi" (wColVals c wxi),
@@ -153,7 +153,7 @@ def wTable (c : WCircuit) : EmitTable :=
 def rTable : EmitTable :=
   { name := "r"
     logRows := 16
-    columns := [.preprocessedIndex "v", .committed "mo0", .committed "mo1", .committed "mo2", .committed "mo3", .committed "mt0", .committed "mt1", .committed "mt2", .committed "mt3"] }
+    columns := [.preprocessedIndex "v", .committed "mo0", .committed "mo1", .committed "mo2", .committed "mo3", .committed "mt0", .committed "mt1", .committed "mt2", .committed "mt3", .committed "mu0", .committed "mu1", .committed "mu2", .committed "mu3"] }
 
 /-- `a + 2^16 b`. -/
 def lo2 (a b : String) : EmitExpr := .add [.col a, .mul [.const 65536, .col b]]
@@ -165,24 +165,23 @@ def wGate (nm q : String) (body : EmitExpr) : EmitPolyGate :=
 def sumEq (a b s cin cout : EmitExpr) : EmitExpr :=
   .sub (.add [a, b, cin]) (.add [s, .mul [.const 4294967296, cout]])
 
-def gAddLo := wGate "add_lo" "qadd" (sumEq (.col "xlo") (.col "ylo") (lo2 "o0" "o1") (.const 0) (.col "c0"))
-def gAddHi := wGate "add_hi" "qadd" (sumEq (.col "xhi") (.col "yhi") (lo2 "o2" "o3") (.col "c0") (.col "c1"))
-def gSubLo := wGate "sub_lo" "qsub" (sumEq (lo2 "o0" "o1") (.col "ylo") (.col "xlo") (.const 0) (.col "c0"))
-def gSubHi := wGate "sub_hi" "qsub" (sumEq (lo2 "o2" "o3") (.col "yhi") (.col "xhi") (.col "c0") (.col "c1"))
-def gLtuLo := wGate "ltu_lo" "qltu" (sumEq (lo2 "t0" "t1") (.col "ylo") (.col "xlo") (.const 0) (.col "c0"))
-def gLtuHi := wGate "ltu_hi" "qltu" (sumEq (lo2 "t2" "t3") (.col "yhi") (.col "xhi") (.col "c0") (.col "c1"))
+def gAddLo := wGate "add_lo" "qadd" (sumEq (lo2 "x0" "x1") (lo2 "y0" "y1") (lo2 "o0" "o1") (.const 0) (.col "c0"))
+def gAddHi := wGate "add_hi" "qadd" (sumEq (lo2 "x2" "x3") (lo2 "y2" "y3") (lo2 "o2" "o3") (.col "c0") (.col "c1"))
+def gSubLo := wGate "sub_lo" "qsub" (sumEq (lo2 "o0" "o1") (lo2 "y0" "y1") (lo2 "x0" "x1") (.const 0) (.col "c0"))
+def gSubHi := wGate "sub_hi" "qsub" (sumEq (lo2 "o2" "o3") (lo2 "y2" "y3") (lo2 "x2" "x3") (.col "c0") (.col "c1"))
+def gLtuLo := wGate "ltu_lo" "qltu" (sumEq (lo2 "t0" "t1") (lo2 "y0" "y1") (lo2 "x0" "x1") (.const 0) (.col "c0"))
+def gLtuHi := wGate "ltu_hi" "qltu" (sumEq (lo2 "t2" "t3") (lo2 "y2" "y3") (lo2 "x2" "x3") (.col "c0") (.col "c1"))
 def gLtuOLo := wGate "ltu_olo" "qltu" (.sub (lo2 "o0" "o1") (.col "c1"))
 def gLtuOHi := wGate "ltu_ohi" "qltu" (.sub (lo2 "o2" "o3") (.const 0))
-def gMuxZLo := wGate "mux_zlo" "qmux" (.mul [.col "e", .col "zlo"])
-def gMuxZHi := wGate "mux_zhi" "qmux" (.mul [.col "e", .col "zhi"])
+def gMuxZ := wGate "mux_z" "qmux" (.mul [.col "e", .add [.col "z0", .col "z1", .col "z2", .col "z3"]])
 def gMuxTLo := wGate "mux_tlo" "qmux" (.mul [.sub (.const 1) (.col "e"),
-  sumEq (lo2 "t0" "t1") (.const 1) (.col "zlo") (.const 0) (.col "c0")])
+  sumEq (lo2 "t0" "t1") (.const 1) (lo2 "z0" "z1") (.const 0) (.col "c0")])
 def gMuxTHi := wGate "mux_thi" "qmux" (.mul [.sub (.const 1) (.col "e"),
-  .sub (.add [lo2 "t2" "t3", .col "c0"]) (.col "zhi")])
+  .sub (.add [lo2 "t2" "t3", .col "c0"]) (lo2 "z2" "z3")])
 def gMuxOLo := wGate "mux_olo" "qmux" (.sub (lo2 "o0" "o1")
-  (.add [.mul [.col "e", .col "ylo"], .mul [.sub (.const 1) (.col "e"), .col "xlo"]]))
+  (.add [.mul [.col "e", lo2 "y0" "y1"], .mul [.sub (.const 1) (.col "e"), lo2 "x0" "x1"]]))
 def gMuxOHi := wGate "mux_ohi" "qmux" (.sub (lo2 "o2" "o3")
-  (.add [.mul [.col "e", .col "yhi"], .mul [.sub (.const 1) (.col "e"), .col "xhi"]]))
+  (.add [.mul [.col "e", lo2 "y2" "y3"], .mul [.sub (.const 1) (.col "e"), lo2 "x2" "x3"]]))
 def gConstLo := wGate "const_lo" "qconst" (.sub (lo2 "o0" "o1") (.col "klo"))
 def gConstHi := wGate "const_hi" "qconst" (.sub (lo2 "o2" "o3") (.col "khi"))
 def gPubLo := wGate "pub_lo" "ip" (.sub (lo2 "o0" "o1") (.col "plo"))
@@ -193,13 +192,13 @@ def gBoolE := mkBoolGate "bool_e" "w" "e"
 
 def wGates : List EmitPolyGate :=
   [gBoolC0, gBoolC1, gBoolE, gAddLo, gAddHi, gSubLo, gSubHi, gLtuLo, gLtuHi, gLtuOLo, gLtuOHi,
-    gMuxZLo, gMuxZHi, gMuxTLo, gMuxTHi, gMuxOLo, gMuxOHi, gConstLo, gConstHi, gPubLo, gPubHi]
+    gMuxZ, gMuxTLo, gMuxTHi, gMuxOLo, gMuxOHi, gConstLo, gConstHi, gPubLo, gPubHi]
 
-/-- Operand copy `(xi, lo, hi)` is the pair of halves of wire `xi`. -/
-def wirePull (nm xi lo hi m : String) : EmitLogUpPull :=
+/-- Operand copy `(xi, a0, a1, a2, a3)` is the four limbs of wire `xi`. -/
+def wirePull (nm xi a0 a1 a2 a3 m : String) : EmitLogUpPull :=
   { name := nm, source := "w", target := "w", selector := .const 1, multiplicity := m
-    sourceTuple := [.col xi, .col lo, .col hi]
-    targetTuple := [.col "idx", lo2 "o0" "o1", lo2 "o2" "o3"] }
+    sourceTuple := [.col xi, .col a0, .col a1, .col a2, .col a3]
+    targetTuple := [.col "idx", .col "o0", .col "o1", .col "o2", .col "o3"] }
 
 /-- Column `col` of `w` is below `65536` on every row. -/
 def rangePull (nm col m : String) : EmitLogUpPull :=
@@ -207,9 +206,21 @@ def rangePull (nm col m : String) : EmitLogUpPull :=
     sourceTuple := [.col col], targetTuple := [.col "v"] }
 
 def wPulls : List EmitLogUpPull :=
-  [wirePull "wire_x" "xi" "xlo" "xhi" "mx", wirePull "wire_y" "yi" "ylo" "yhi" "my",
-    wirePull "wire_z" "zi" "zlo" "zhi" "mz",
-    rangePull "range_o0" "o0" "mo0", rangePull "range_o1" "o1" "mo1", rangePull "range_o2" "o2" "mo2", rangePull "range_o3" "o3" "mo3", rangePull "range_t0" "t0" "mt0", rangePull "range_t1" "t1" "mt1", rangePull "range_t2" "t2" "mt2", rangePull "range_t3" "t3" "mt3"]
+  [wirePull "wire_x" "xi" "x0" "x1" "x2" "x3" "mx",
+    wirePull "wire_y" "yi" "y0" "y1" "y2" "y3" "my",
+    wirePull "wire_z" "zi" "z0" "z1" "z2" "z3" "mz",
+    rangePull "range_o0" "o0" "mo0",
+    rangePull "range_o1" "o1" "mo1",
+    rangePull "range_o2" "o2" "mo2",
+    rangePull "range_o3" "o3" "mo3",
+    rangePull "range_t0" "t0" "mt0",
+    rangePull "range_t1" "t1" "mt1",
+    rangePull "range_t2" "t2" "mt2",
+    rangePull "range_t3" "t3" "mt3",
+    rangePull "range_u0" "u0" "mu0",
+    rangePull "range_u1" "u1" "mu1",
+    rangePull "range_u2" "u2" "mu2",
+    rangePull "range_u3" "u3" "mu3"]
 
 def wDescriptor (c : WCircuit) : CanonicalDescriptor :=
   { tables := [wTable c, rTable]
@@ -296,26 +307,26 @@ theorem wRange_sound (hfit : c.gates.length ≤ 2 ^ 24) (nm col m : String)
   rw [e]
   exact Int.ofNat_lt.mpr hj'
 
-/-- A wire pull makes an operand copy the halves of the wire it names. -/
-theorem wWire_sound (hfit : c.gates.length ≤ 2 ^ 24) (nm xi lo hi m : String)
+/-- A wire pull makes an operand copy the limbs of the wire it names. -/
+theorem wWire_sound (hfit : c.gates.length ≤ 2 ^ 24) (nm xi a0 a1 a2 a3 m : String)
     (f : Nat → Option WGate → Nat)
     (hxi : ∀ r, evalEmitColAt (d := wDescriptor c) pub wit (wTable c) r xi =
       Fp61.ofNat ((wColVals c f)[r]?.getD 0))
     (hlt : ∀ r, r < wRows c → f r c.gates[r]? < wRows c)
-    (hrange : ∀ s, s < wRows c → ∀ col ∈ ["o0", "o1", "o2", "o3"] ++ ["t0", "t1", "t2", "t3"],
-      Z s col < 65536)
-    (h : logupPullSat (wDescriptor c) pub wit (wirePull nm xi lo hi m) = true) (r : Nat) (hr : r < wRows c) :
-    0 ≤ Z r lo ∧ Z r lo < 4294967296 ∧ 0 ≤ Z r hi ∧ Z r hi < 4294967296 ∧
-      Z r lo + 4294967296 * Z r hi = Z (f r c.gates[r]?) "o0" + 65536 * Z (f r c.gates[r]?) "o1" +
-        4294967296 * (Z (f r c.gates[r]?) "o2" + 65536 * Z (f r c.gates[r]?) "o3") := by
+    (hrange : ∀ s, s < wRows c → ∀ col ∈ ["o0", "o1", "o2", "o3", "t0", "t1", "t2", "t3", "u0", "u1", "u2", "u3"], Z s col < 65536)
+    (h : logupPullSat (wDescriptor c) pub wit (wirePull nm xi a0 a1 a2 a3 m) = true) (r : Nat) (hr : r < wRows c) :
+    (0 ≤ Z r a0 ∧ Z r a0 < 65536) ∧ (0 ≤ Z r a1 ∧ Z r a1 < 65536) ∧ (0 ≤ Z r a2 ∧ Z r a2 < 65536) ∧
+      (0 ≤ Z r a3 ∧ Z r a3 < 65536) ∧
+      Z r a0 + 65536 * Z r a1 + 4294967296 * (Z r a2 + 65536 * Z r a3) =
+        Z (f r c.gates[r]?) "o0" + 65536 * Z (f r c.gates[r]?) "o1" +
+          4294967296 * (Z (f r c.gates[r]?) "o2" + 65536 * Z (f r c.gates[r]?) "o3") := by
   have hN := wRows_lt_p61 c hfit
-  obtain ⟨j, hj, htup, _⟩ := logupPullSat_sound_row (p := wirePull nm xi lo hi m) (find_wTable c)
+  obtain ⟨j, hj, htup, _⟩ := logupPullSat_sound_row (p := wirePull nm xi a0 a1 a2 a3 m) (find_wTable c)
     (find_wTable c) (show 1 <<< (wTable c).logRows < p61 from hN) h r hr rfl
   have hj' : j < wRows c := hj
   rw [evalEmitTuple_row, evalEmitTuple_row] at htup
-  simp only [wirePull, lo2, List.map, evalZ, evalZAdd, evalZMul, List.cons.injEq, and_true,
-    ofInt_eq_iff] at htup
-  obtain ⟨h1, h2, h3⟩ := htup
+  simp only [wirePull, List.map, evalZ, List.cons.injEq, and_true, ofInt_eq_iff] at htup
+  obtain ⟨h1, h2, h3, h4, h5⟩ := htup
   have hf := hlt r hr
   rw [wIdx_get c pub wit j (by omega), wPre_get c pub wit r hr f xi (hxi r) (by omega)] at h1
   have hjf : j = f r c.gates[r]? := by
@@ -330,20 +341,26 @@ theorem wWire_sound (hfit : c.gates.length ≤ 2 ^ 24) (nm xi lo hi m : String)
   have n1 := rowZ_nonneg (d := wDescriptor c) pub wit (wTable c) (f r c.gates[r]?) "o1"
   have n2 := rowZ_nonneg (d := wDescriptor c) pub wit (wTable c) (f r c.gates[r]?) "o2"
   have n3 := rowZ_nonneg (d := wDescriptor c) pub wit (wTable c) (f r c.gates[r]?) "o3"
-  have l0 := rowZ_nonneg (d := wDescriptor c) pub wit (wTable c) r lo
-  have l1 := rowZ_lt (d := wDescriptor c) pub wit (wTable c) r lo
-  have k0 := rowZ_nonneg (d := wDescriptor c) pub wit (wTable c) r hi
-  have k1 := rowZ_lt (d := wDescriptor c) pub wit (wTable c) r hi
+  have p0 := rowZ_nonneg (d := wDescriptor c) pub wit (wTable c) r a0
+  have q0 := rowZ_lt (d := wDescriptor c) pub wit (wTable c) r a0
   have e2 := eq_of_emod_eq h2 (by omega) (by omega)
+  have p1 := rowZ_nonneg (d := wDescriptor c) pub wit (wTable c) r a1
+  have q1 := rowZ_lt (d := wDescriptor c) pub wit (wTable c) r a1
   have e3 := eq_of_emod_eq h3 (by omega) (by omega)
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> omega
+  have p2 := rowZ_nonneg (d := wDescriptor c) pub wit (wTable c) r a2
+  have q2 := rowZ_lt (d := wDescriptor c) pub wit (wTable c) r a2
+  have e4 := eq_of_emod_eq h4 (by omega) (by omega)
+  have p3 := rowZ_nonneg (d := wDescriptor c) pub wit (wTable c) r a3
+  have q3 := rowZ_lt (d := wDescriptor c) pub wit (wTable c) r a3
+  have e5 := eq_of_emod_eq h5 (by omega) (by omega)
+  refine ⟨⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ?_⟩ <;> omega
 
 /-- Every range-checked limb of a satisfying assignment is below `65536`. -/
 theorem wRow_ranges (hfit : c.gates.length ≤ 2 ^ 24) (hsat : Sat (wDescriptor c) pub wit) (s : Nat)
-    (hs : s < wRows c) : ∀ col ∈ ["o0", "o1", "o2", "o3"] ++ ["t0", "t1", "t2", "t3"], Z s col < 65536 := by
+    (hs : s < wRows c) : ∀ col ∈ ["o0", "o1", "o2", "o3", "t0", "t1", "t2", "t3", "u0", "u1", "u2", "u3"], Z s col < 65536 := by
   intro col hcol
-  simp only [List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hcol
-  rcases hcol with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hcol
+  rcases hcol with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact wRange_sound c pub wit hfit "range_o0" "o0" "mo0"
       (hsat.2.1 _ (show rangePull "range_o0" "o0" "mo0" ∈ wPulls by simp [wPulls])) s hs
   · exact wRange_sound c pub wit hfit "range_o1" "o1" "mo1"
@@ -360,6 +377,14 @@ theorem wRow_ranges (hfit : c.gates.length ≤ 2 ^ 24) (hsat : Sat (wDescriptor 
       (hsat.2.1 _ (show rangePull "range_t2" "t2" "mt2" ∈ wPulls by simp [wPulls])) s hs
   · exact wRange_sound c pub wit hfit "range_t3" "t3" "mt3"
       (hsat.2.1 _ (show rangePull "range_t3" "t3" "mt3" ∈ wPulls by simp [wPulls])) s hs
+  · exact wRange_sound c pub wit hfit "range_u0" "u0" "mu0"
+      (hsat.2.1 _ (show rangePull "range_u0" "u0" "mu0" ∈ wPulls by simp [wPulls])) s hs
+  · exact wRange_sound c pub wit hfit "range_u1" "u1" "mu1"
+      (hsat.2.1 _ (show rangePull "range_u1" "u1" "mu1" ∈ wPulls by simp [wPulls])) s hs
+  · exact wRange_sound c pub wit hfit "range_u2" "u2" "mu2"
+      (hsat.2.1 _ (show rangePull "range_u2" "u2" "mu2" ∈ wPulls by simp [wPulls])) s hs
+  · exact wRange_sound c pub wit hfit "range_u3" "u3" "mu3"
+      (hsat.2.1 _ (show rangePull "range_u3" "u3" "mu3" ∈ wPulls by simp [wPulls])) s hs
 
 theorem wBools (hsat : Sat (wDescriptor c) pub wit) (r : Nat) (hr : r < wRows c) :
     (Z r "c0" = 0 ∨ Z r "c0" = 1) ∧ (Z r "c1" = 0 ∨ Z r "c1" = 1) ∧ (Z r "e" = 0 ∨ Z r "e" = 1) :=
@@ -428,15 +453,15 @@ theorem wSat_values (hwf : WGatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24) 
         ((c.eval pin).getD r 0 : Nat) := by
   have hle := length_le_wRows c
   have hR := fun s hs => wRow_ranges c pub wit hfit hsat s hs
-  have hX := wWire_sound c pub wit hfit "wire_x" "xi" "xlo" "xhi" "mx" wxi (fun _ => rfl)
+  have hX := wWire_sound c pub wit hfit "wire_x" "xi" "x0" "x1" "x2" "x3" "mx" wxi (fun _ => rfl)
     (fun r hr => (wxi_lt c hwf r hr).1) hR
-    (hsat.2.1 _ (show wirePull "wire_x" "xi" "xlo" "xhi" "mx" ∈ wPulls by simp [wPulls]))
-  have hY := wWire_sound c pub wit hfit "wire_y" "yi" "ylo" "yhi" "my" wyi (fun _ => rfl)
+    (hsat.2.1 _ (show wirePull "wire_x" "xi" "x0" "x1" "x2" "x3" "mx" ∈ wPulls by simp [wPulls]))
+  have hY := wWire_sound c pub wit hfit "wire_y" "yi" "y0" "y1" "y2" "y3" "my" wyi (fun _ => rfl)
     (fun r hr => (wxi_lt c hwf r hr).2.1) hR
-    (hsat.2.1 _ (show wirePull "wire_y" "yi" "ylo" "yhi" "my" ∈ wPulls by simp [wPulls]))
-  have hZ := wWire_sound c pub wit hfit "wire_z" "zi" "zlo" "zhi" "mz" wzi (fun _ => rfl)
+    (hsat.2.1 _ (show wirePull "wire_y" "yi" "y0" "y1" "y2" "y3" "my" ∈ wPulls by simp [wPulls]))
+  have hZ := wWire_sound c pub wit hfit "wire_z" "zi" "z0" "z1" "z2" "z3" "mz" wzi (fun _ => rfl)
     (fun r hr => (wxi_lt c hwf r hr).2.2) hR
-    (hsat.2.1 _ (show wirePull "wire_z" "zi" "zlo" "zhi" "mz" ∈ wPulls by simp [wPulls]))
+    (hsat.2.1 _ (show wirePull "wire_z" "zi" "z0" "z1" "z2" "z3" "mz" ∈ wPulls by simp [wPulls]))
   intro r
   induction r using Nat.strongRecOn with
   | _ r ih =>
@@ -576,16 +601,13 @@ theorem wSat_values (hwf : WGatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24) 
         have e3 := eq_zero_of_emod_eq_zero g3 (by omega) (by omega)
         have e4 := eq_zero_of_emod_eq_zero g4 (by omega) (by omega)
         split <;> omega
-      · have g1 := wGate_cong c pub wit hsat gMuxZLo (by decide) rfl r hrN
-        simp only [gMuxZLo, wGate, evalZ, evalZMul, qm, he] at g1
-        have g2 := wGate_cong c pub wit hsat gMuxZHi (by decide) rfl r hrN
-        simp only [gMuxZHi, wGate, evalZ, evalZMul, qm, he] at g2
+      · have g1 := wGate_cong c pub wit hsat gMuxZ (by decide) rfl r hrN
+        simp only [gMuxZ, wGate, evalZ, evalZAdd, evalZMul, qm, he] at g1
         have g3 := wGate_cong c pub wit hsat gMuxOLo (by decide) rfl r hrN
         simp only [gMuxOLo, wGate, lo2, evalZ, evalZAdd, evalZMul, qm, he] at g3
         have g4 := wGate_cong c pub wit hsat gMuxOHi (by decide) rfl r hrN
         simp only [gMuxOHi, wGate, lo2, evalZ, evalZAdd, evalZMul, qm, he] at g4
         have e1 := eq_zero_of_emod_eq_zero g1 (by omega) (by omega)
-        have e2 := eq_zero_of_emod_eq_zero g2 (by omega) (by omega)
         have e3 := eq_zero_of_emod_eq_zero g3 (by omega) (by omega)
         have e4 := eq_zero_of_emod_eq_zero g4 (by omega) (by omega)
         split <;> omega
