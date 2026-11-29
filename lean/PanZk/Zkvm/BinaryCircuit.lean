@@ -1,3 +1,4 @@
+import Dsig.Compiler.RegionDescriptor.CompileBit
 import Dsig.Compiler.RegionDescriptor.Compile
 
 /-! # `PanZk.Zkvm.BinaryCircuit` — boolean gate circuits checked over `GF(2)`
@@ -175,11 +176,11 @@ region's circuit with the words `ins` on its input rows, and its output rows hol
 `outs`, then `outs` is the region's value on `ins`. -/
 theorem binary_region_sound {a b : Nat} (r : Region a b) (hr : r.IsWord)
     (ins : Fin a → Nat) (hin : ∀ i, ins i < W64) (outs : Fin b → Nat) (hout : ∀ j, outs j < W64)
-    (o x y : Nat → Bool) (hsat : RowSat (rows (regionGates r)) (regionPin ins) o x y)
-    (hio : ∀ d, d < 64 * b → o ((regionGates r).length - 64 * b + d) = regionPin outs d) :
+    (o x y : Nat → Bool) (hsat : RowSat (rows (regionGatesBit r)) (regionPinBit ins) o x y)
+    (hio : ∀ d, d < 64 * b → o ((regionGatesBit r).length - 64 * b + d) = regionPinBit outs d) :
     outs = r.eval ins := by
-  obtain ⟨_, hwf, _, hlen, _, hOut, hlt⟩ := regionGates_facts r hr ins hin
-  have heval := rowSat_eval (regionGates r) hwf (regionPin ins) o x y hsat
+  obtain ⟨_, hwf, _, hlen, _, hOut, hlt⟩ := regionGatesBit_facts r hr ins hin
+  have heval := rowSat_eval (regionGatesBit r) hwf (regionPinBit ins) o x y hsat
   funext j
   apply (ofNat_inj (hout j) (hlt j)).mp
   apply BitVec.eq_of_getLsbD_eq
@@ -187,21 +188,21 @@ theorem binary_region_sound {a b : Nat} (r : Region a b) (hr : r.IsWord)
   have hd : 64 * j.val + i < 64 * b := by have := j.isLt; omega
   have h1 := hio _ hd
   rw [heval _ (by omega)] at h1
-  have h2 : bv (regionPin ins) (regionGates r) ((regionGates r).length - 64 * b + (64 * j.val + i)) =
-      regionPin (r.eval ins) (64 * j.val + i) := hOut _ hd
+  have h2 : bv (regionPinBit ins) (regionGatesBit r) ((regionGatesBit r).length - 64 * b + (64 * j.val + i)) =
+      regionPinBit (r.eval ins) (64 * j.val + i) := hOut _ hd
   unfold bv at h2
-  rw [h2, regionPin_word outs j i hi, regionPin_word (r.eval ins) j i hi] at h1
+  rw [h2, regionPinBit_word outs j i hi, regionPinBit_word (r.eval ins) j i hi] at h1
   rw [BitVec.getLsbD_ofNat, BitVec.getLsbD_ofNat, h1]
 
 /-- **Completeness for a region.** The honest wires on the input words `ins` satisfy the table,
 and their output rows hold the region's value. -/
 theorem binary_region_complete {a b : Nat} (r : Region a b) (hr : r.IsWord)
     (ins : Fin a → Nat) (hin : ∀ i, ins i < W64) :
-    RowSat (rows (regionGates r)) (regionPin ins) (honest (regionGates r) (regionPin ins)).1
-        (honest (regionGates r) (regionPin ins)).2.1 (honest (regionGates r) (regionPin ins)).2.2 ∧
-      ∀ d, d < 64 * b → (honest (regionGates r) (regionPin ins)).1 ((regionGates r).length - 64 * b + d) =
-        regionPin (r.eval ins) d := by
-  obtain ⟨_, hwf, _, _, _, hOut, _⟩ := regionGates_facts r hr ins hin
+    RowSat (rows (regionGatesBit r)) (regionPinBit ins) (honest (regionGatesBit r) (regionPinBit ins)).1
+        (honest (regionGatesBit r) (regionPinBit ins)).2.1 (honest (regionGatesBit r) (regionPinBit ins)).2.2 ∧
+      ∀ d, d < 64 * b → (honest (regionGatesBit r) (regionPinBit ins)).1 ((regionGatesBit r).length - 64 * b + d) =
+        regionPinBit (r.eval ins) d := by
+  obtain ⟨_, hwf, _, _, _, hOut, _⟩ := regionGatesBit_facts r hr ins hin
   exact ⟨rowSat_complete _ hwf _, fun d hd => hOut d hd⟩
 
 /-! ## Every port a committed wire
@@ -221,9 +222,9 @@ theorem decodeWords_lt (o : Nat → Bool) (first n : Nat) (i : Fin n) : decodeWo
   simpa [decodeWords, W64] using h
 
 theorem regionPin_decodeWords (o : Nat → Bool) (n w : Nat) (hw : w < 64 * n) :
-    regionPin (decodeWords o 0 n) w = o w := by
+    regionPinBit (decodeWords o 0 n) w = o w := by
   have hq : w / 64 < n := by omega
-  simp only [regionPin, hq, ↓reduceDIte, decodeWords, BitVec.testBit_toNat, BitVec.getLsbD_ofBoolListLE]
+  simp only [regionPinBit, hq, ↓reduceDIte, decodeWords, BitVec.testBit_toNat, BitVec.getLsbD_ofBoolListLE]
   rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range (Nat.mod_lt w (by decide))]
   simp only [Option.map_some, Option.getD_some, Nat.zero_add]
   congr 1
@@ -233,27 +234,27 @@ theorem regionPin_decodeWords (o : Nat → Bool) (n w : Nat) (hw : w < 64 * n) :
 with the input rows holding themselves, are the region evaluated on the words their input rows
 decode to: those words are the inputs, and the output rows hold the region's value on them. -/
 theorem binary_region_eval {a b : Nat} (r : Region a b) (hr : r.IsWord) (o x y : Nat → Bool)
-    (hsat : RowSat (rows (regionGates r)) o o x y) :
+    (hsat : RowSat (rows (regionGatesBit r)) o o x y) :
     let ins := decodeWords o 0 a
-    (∀ i, ins i < W64) ∧ (∀ w, w < 64 * a → regionPin ins w = o w) ∧
-      ∀ d, d < 64 * b → o ((regionGates r).length - 64 * b + d) = regionPin (r.eval ins) d := by
+    (∀ i, ins i < W64) ∧ (∀ w, w < 64 * a → regionPinBit ins w = o w) ∧
+      ∀ d, d < 64 * b → o ((regionGatesBit r).length - 64 * b + d) = regionPinBit (r.eval ins) d := by
   intro ins
   have hin : ∀ i, ins i < W64 := decodeWords_lt o 0 a
-  obtain ⟨⟨e, hgs, he⟩, hwf, _, hlen, _, hOut, _⟩ := regionGates_facts r hr ins hin
-  have hsat' : RowSat (rows (regionGates r)) (regionPin ins) o x y := by
+  obtain ⟨⟨e, hgs, he⟩, hwf, _, hlen, _, hOut, _⟩ := regionGatesBit_facts r hr ins hin
+  have hsat' : RowSat (rows (regionGatesBit r)) (regionPinBit ins) o x y := by
     intro row hrow
     obtain ⟨hx, hy, heq⟩ := hsat row hrow
     refine ⟨hx, hy, ?_⟩
-    have hrow' : row < (regionGates r).length := by simpa [rows] using hrow
-    have hget : (rows (regionGates r))[row] = gateRow (regionGates r)[row] := by simp [rows]
+    have hrow' : row < (regionGatesBit r).length := by simpa [rows] using hrow
+    have hget : (rows (regionGatesBit r))[row] = gateRow (regionGatesBit r)[row] := by simp [rows]
     rw [hget] at heq ⊢
-    by_cases hinp : (regionGates r)[row] = .inp
-    · have hl : (gateRow (regionGates r)[row]).live = false := (row_live _).mpr hinp
+    by_cases hinp : (regionGatesBit r)[row] = .inp
+    · have hl : (gateRow (regionGatesBit r)[row]).live = false := (row_live _).mpr hinp
       simp only [hl, Bool.false_eq_true, ↓reduceIte] at heq ⊢
       have hlt := inp_row_lt hgs he (by rw [List.getElem?_eq_getElem hrow', hinp])
       rw [regionPin_decodeWords o a row hlt]
     · simpa [live_of_ne_inp hinp] using heq
-  have heval := rowSat_eval (regionGates r) hwf (regionPin ins) o x y hsat'
+  have heval := rowSat_eval (regionGatesBit r) hwf (regionPinBit ins) o x y hsat'
   refine ⟨hin, regionPin_decodeWords o a, fun d hd => ?_⟩
   rw [heval _ (by omega)]
   exact hOut d hd

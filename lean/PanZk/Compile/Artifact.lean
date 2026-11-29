@@ -19,9 +19,11 @@ about and checks the hypotheses of those theorems that are not theorems themselv
 the canonical encoding of `compileDescriptor` (`panDescriptor`) of the statement read from the
 vector, they decode back to that descriptor, every hypothesis of `compile_sound` and
 `compile_complete` (`pan_sound` and `pan_complete`) holds, and the witness file prints the public
-column `statementOf` (`panStatement`) is defined from together with the committed columns of
+columns `statementOf` (`panStatement`) is defined from together with the committed columns of
 dsig's honest witness, which satisfies the descriptor. `emitted_sound` and `emitted_pan_sound`
-then say what a satisfying witness for the decoded bytes proves about the program.
+then say what a satisfying witness for the decoded bytes proves about the program, and
+`emitted_sound_decode` and `emitted_pan_sound_decode` say it for an arbitrary satisfying public
+assignment, read through the port cells of the `.ports` file.
 
 The checks left in the builders guard the hypotheses: the loop bound and memory shape of the
 recognised state, `wfB` (which decides `WF`), the row bound `2 ^ 24`, `Dcbor.WF` of the encoded
@@ -54,33 +56,49 @@ structure Artifact where
   pin : String
   witness : String
   ports : String
+  /-- The gate rows of table `w`. -/
   gates : Nat
-  logRows : Nat
+  /-- The rows of table `w`, a power of two. -/
+  rows : Nat
 
-/-- The witness file of a region run on `ins` to `outs`: a header line with the row, gate,
-input-bit and output-bit counts, the public column `regionStatement` is defined from, and the
-committed columns `regionWitness` is defined from, one per line. -/
+/-- The witness file of a region run on `ins` to `outs`. The first line is
+`rows R gates G ports N`: table `w` has `R` rows, of which the first `G` hold gates, and there
+are `N` input and `N` output port words. Then one line `public w <column> v…` for each public
+column `regionStatement` is defined from (`publicColumns`), and one line
+`committed <table> <column> v…` for each committed column `regionWitness` is defined from
+(`regionWitnessColumns`), every value in row order. -/
 def witnessText {n : Nat} (region : Region n n) (ins outs : Fin n → Nat) : String :=
-  let pub := publicColumn region ins outs
   String.intercalate "\n"
-    ([s!"rows {pub.length} gates {(regionCircuit region).gates.length} inputs {64 * n} outputs {64 * n}",
-      renderColumn "pub" pub] ++
-      (regionWitnessColumns region ins).map (fun c => renderColumn c.1 c.2)) ++ "\n"
+    ([s!"rows {regionRows region} gates {(regionGatesW region).length} ports {n}"] ++
+      (publicColumns region ins outs).map (fun c => renderColumn s!"public w {c.1}" c.2) ++
+      (regionWitnessColumns region ins).map
+        (fun c => renderColumn s!"committed {c.1} {c.2.1}" c.2.2)) ++ "\n"
 
-/-- One line of the port map: direction, word index, what it is, table, column, and the rows of
-its 64 bits from bit 0. -/
-def portLine (portName : Nat → String) (dir : String) (row : Nat → Nat → Nat) (i : Nat) : String :=
-  s!"{dir} {i} {portName i} {portTable} {portColumn} " ++
-    String.intercalate " " ((List.range 64).map (fun b => toString (row i b)))
+/-- One line of the port map: direction, word index, what it is, then table, column and row of
+each of its cells, the low half first. -/
+def portLine (portName : Nat → String) (dir : String) (i : Nat)
+    (cells : List (String × String × Nat)) : String :=
+  s!"{dir} {i} {portName i} " ++
+    String.intercalate " " (cells.map (fun c => s!"{c.1} {c.2.1} {c.2.2}"))
 
-/-- The port map file. `statementOf_input` and `statementOf_output` prove the statement holds
-bit `b` of each word at these rows; `outputRowAt gates` is `outputRow region` by definition, with
-the gate count computed once. -/
+/-- The port map file: a line for each input word with its `regionInputCells`, then a line for
+each output word with its `regionOutputCells` (`portsText_eq`). `statementOf_input` and
+`statementOf_output` prove the statement holds the halves of each word there. The gate count
+the output rows are computed from is computed once. -/
 def portsText {n : Nat} (region : Region n n) (portName : Nat → String) : String :=
-  let gates := (regionCircuit region).gates.length
+  let len := (regionGatesW region).length
   String.intercalate "\n"
-    ((List.range n).map (portLine portName "in" inputRow) ++
-      (List.range n).map (portLine portName "out" (outputRowAt gates n))) ++ "\n"
+    ((List.finRange n).map (fun i => portLine portName "in" i.val [("w", "plo", i.val), ("w", "phi", i.val)]) ++
+      (List.finRange n).map (fun j =>
+        portLine portName "out" j.val [("w", "plo", len - n + j.val), ("w", "phi", len - n + j.val)])) ++
+    "\n"
+
+theorem portsText_eq {n : Nat} (region : Region n n) (portName : Nat → String) :
+    portsText region portName = String.intercalate "\n"
+      ((List.finRange n).map (fun i => portLine portName "in" i.val (regionInputCells region i)) ++
+        (List.finRange n).map (fun j =>
+          portLine portName "out" j.val (regionOutputCells region j))) ++ "\n" :=
+  rfl
 
 /-- Descriptor, pin, witness and port map for a word region run on `ins` to `outs`. `portName`
 names port word `i`. The callers prove the schema validity of the descriptor (`compile_valid`,
@@ -95,9 +113,9 @@ def regionArtifact {n : Nat} (name : String) (region : Region n n) (ins outs : F
   let (cbor, pin) := descriptorCborBytesAndPin desc
   if cbor.size > maxDescriptorBytes then
     throw s!"descriptor has {cbor.size} bytes, over the loader's {maxDescriptorBytes}"
-  let gates := (regionCircuit region).gates.length
   return { name, cbor, pin, witness := witnessText region ins outs,
-           ports := portsText region portName, gates, logRows := rowsLog gates }
+           ports := portsText region portName, gates := (regionGatesW region).length,
+           rows := regionRows region }
 
 /-- Read a `crep-eval` vector as a fragment statement and state, with every loop bounded by the
 initial clock, and check that its evaluation agrees with the vector and ends normally. -/
@@ -265,10 +283,21 @@ theorem MSt.ofCrep_facts {cs : CrepState} {base : Word} {s : MSt}
     exact ⟨h2, h3, h4, rfl, rfl⟩
   · cases h
 
-/-- The statement of a run is the public column the witness file prints, read row by row. -/
+/-- The statement of a run is the public columns the witness file prints, read row by row. -/
 theorem statementOf_eq (L : Layout) (p : FStmt) (sIn sOut : MSt) :
-    statementOf L p sIn sOut = fun _ _ row => Dsig.Piop.Fp61.ofNat
-      ((publicColumn (fragRegion L p) (inputWords L sIn) (encode L (accepted sOut))).getD row 0) :=
+    statementOf L p sIn sOut = fun _ col row =>
+      match (publicColumns (fragRegion L p) (inputWords L sIn) (encode L (accepted sOut))).lookup col with
+      | some l => Dsig.Piop.Fp61.ofNat (l.getD row 0)
+      | none => Dsig.Piop.Fp61.ofNat 0 :=
+  rfl
+
+/-- The statement of an entry run is the public columns the witness file prints. -/
+theorem panStatement_eq (L : Layout) (body : Proc.Stmt) (sIn sOut : Proc.St) :
+    Proc.panStatement L body sIn sOut = fun _ col row =>
+      match (publicColumns (Proc.entryRegion L body) (Proc.encodeP L sIn)
+          (Proc.encodeP L sOut)).lookup col with
+      | some l => Dsig.Piop.Fp61.ofNat (l.getD row 0)
+      | none => Dsig.Piop.Fp61.ofNat 0 :=
   rfl
 
 theorem buildArtifact_spec {name : String} {prog : Crep.Prog} {initial : CrepState}
@@ -527,6 +556,88 @@ theorem emitted_pan_sound {name : String} {prog : Pan.Prog} {initial : PanState}
   intro sOut wit hout hok hsat s hready' hholds' res s1 hev hres
   exact Proc.pan_sound initial.code start initial.clock body he hclk L hwf hcost sIn sOut hin hrun
     hout hok wit hsat s hready' hholds' res s1 hev hres
+
+/-- **What an emitted crepLang artifact proves, read through the port map.** For every public
+assignment `pub` that some witness makes satisfy the decoded descriptor, the output words at the
+output cells are the unrolled run of the program on the input words at the input cells: when those
+are the words of a state `s`, the outputs are the words of `mexec` from `s`, and if its flag is set
+crepLang evaluates the program from `s` to that state normally. No other assumption on `pub` is
+needed; in particular the port cells need not be known to hold 32-bit halves. -/
+theorem emitted_sound_decode {name : String} {prog : Crep.Prog} {initial : CrepState}
+    {er : Option CrepResult} {ef : CrepState} {a : Artifact}
+    (h : buildArtifact name prog initial er ef = .ok a) {d : CanonicalDescriptor}
+    (hd : decodeDescriptorBytes a.cbor.data.toList = some d) :
+    ∃ (p : FStmt) (base : Word) (sIn : MSt),
+      FStmt.ofCrep initial.clock prog = some p ∧ MSt.ofCrep initial = some (base, sIn) ∧
+      d = compileDescriptor (layoutOf base sIn) p ∧
+      ∀ (pub wit : TableAssignment), Sat d pub wit →
+        decodeOutputs (fragRegion (layoutOf base sIn) p) pub =
+          (fragRegion (layoutOf base sIn) p).eval (decodeInputs (fragRegion (layoutOf base sIn) p) pub) ∧
+        ∀ s : MSt, s.Shaped (layoutOf base sIn) →
+          decodeInputs (fragRegion (layoutOf base sIn) p) pub = encode (layoutOf base sIn) s →
+          decodeOutputs (fragRegion (layoutOf base sIn) p) pub =
+              encode (layoutOf base sIn) (mexec (layoutOf base sIn) p true s) ∧
+            ((mexec (layoutOf base sIn) p true s).ok = true →
+              Crep.evaluate prog (s.toCrep initial base) =
+                .ok (none, (mexec (layoutOf base sIn) p true s).toCrep initial base)) := by
+  obtain ⟨p, base, sIn, _, _, hp, hs, rfl, -, hwf, hb, -, -, -, hcost, -, -, hdec, -⟩ :=
+    buildArtifact_spec h
+  rw [hdec] at hd
+  cases hd
+  refine ⟨p, base, sIn, hp, hs, rfl, fun pub wit hsat => ?_⟩
+  have hdecode := compileRegion_sound_decode (fragRegion (layoutOf base sIn) p)
+    (fragRegion_isWord _ p hwf hb) hcost pub wit hsat
+  refine ⟨hdecode, fun s hsh hin => ⟨?_, fun hok => ?_⟩⟩
+  · rw [hdecode, hin, fragRegion_eval _ p s hsh hwf hb]
+  · have e := mexec_sound (layoutOf base sIn) initial p s hwf hsh hok
+    rwa [FStmt.toCrep_ofCrep _ prog p hp] at e
+
+/-- **What an emitted panLang artifact proves, read through the port map.** For every public
+assignment that some witness makes satisfy the decoded descriptor, the output words at the output
+cells are the entry region's value on the input words at the input cells; when those are the words
+of a running state `s`, the outputs are the words of `execEntry` from `s`, and if its flag is set
+every panLang run of the entry call from a ready state holding `s` that does not fail returns
+with that state's returned word, memory and clock. -/
+theorem emitted_pan_sound_decode {name : String} {prog : Pan.Prog} {initial : PanState}
+    {er : Option PanResult} {ef : PanState} {a : Artifact}
+    (h : buildPanArtifact name prog initial er ef = .ok a) {d : CanonicalDescriptor}
+    (hd : decodeDescriptorBytes a.cbor.data.toList = some d) :
+    ∃ (start : Name) (body : Proc.Stmt) (base : Word) (m : MSt) (L : Layout),
+      prog = .Call none start [] ∧ Proc.panEntry initial.code start initial.clock = some body ∧
+      MSt.ofCrep (Proc.crepOf initial initial.code) = some (base, m) ∧
+      L = panLayout body base m ∧ d = Proc.panDescriptor L body ∧
+      ∀ (pub wit : TableAssignment), Sat d pub wit →
+        decodeOutputs (Proc.entryRegion L body) pub =
+          (Proc.entryRegion L body).eval (decodeInputs (Proc.entryRegion L body) pub) ∧
+        ∀ s : Proc.St, s.m.Shaped L → s.run = true →
+          decodeInputs (Proc.entryRegion L body) pub = Proc.encodeP L s →
+          decodeOutputs (Proc.entryRegion L body) pub = Proc.encodeP L (Proc.execEntry L body s) ∧
+            ((Proc.execEntry L body s).m.ok = true →
+              ∀ (ps : PanState), Proc.PanReady initial.code ps → Proc.Holds L s ps →
+              ∀ (res : Option PanResult) (s1 : PanState), Pan.evaluate prog ps = .ok (res, s1) →
+                res ≠ some .Error →
+                ∃ v, res = some (.Return v) ∧
+                  ((Pan.flatten v).head? = some (.Word (Proc.execEntry L body s).rv) ∨
+                    (Pan.sizeOfShape (Pan.shapeOf v) ≠ 1 ∧ (Proc.execEntry L body s).rv = 0)) ∧
+                  s1.memaddrs = addrsFrom L.base (Proc.execEntry L body s).m.mem.length ∧
+                  s1.memory = memFrom L.base (Proc.execEntry L body s).m.mem ∧
+                  s1.clock = (Proc.execEntry L body s).m.clock.toNat) := by
+  obtain ⟨start, body, base, m, L, -, -, rfl, hclk, he, hs, hL, -, -, -, -, hwf, hb,
+    -, -, -, -, -, -, -, hcost, -, -, hdec, -⟩ := buildPanArtifact_spec h
+  rw [hdec] at hd
+  cases hd
+  refine ⟨start, body, base, m, L, rfl, he, hs, hL, rfl, fun pub wit hsat => ?_⟩
+  have hdecode := compileRegion_sound_decode (Proc.entryRegion L body)
+    (Proc.entryRegion_isWord L body hwf hb) hcost pub wit hsat
+  refine ⟨hdecode, fun s hsh hrun hin => ⟨?_, fun hok ps hready hholds res s1 hev hres => ?_⟩⟩
+  · rw [hdecode, hin, Proc.entryRegion_eval L body s hsh hwf hb]
+  · -- The honest witness satisfies the statement `s ↦ execEntry s`, so `pan_sound` applies.
+    have hc := compileRegion_complete (Proc.entryRegion L body) (Proc.entryRegion_isWord L body hwf hb)
+      hcost (Proc.encodeP L s) (Proc.encodeP_lt L s)
+    rw [Proc.entryRegion_eval L body s hsh hwf hb] at hc
+    exact Proc.pan_sound initial.code start initial.clock body he hclk L hwf hcost s
+      (Proc.execEntry L body s) hsh hrun (Proc.execEntry_shaped L body s hsh) hok _ hc ps hready
+      hholds res s1 hev hres
 
 /-! ## Teeth
 
