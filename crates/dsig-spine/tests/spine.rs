@@ -370,3 +370,122 @@ mod twist {
         assert_eq!(run(&layout, &co, words), rejected());
     }
 }
+
+mod circuit {
+    use super::*;
+    use dsig_spine::circuit::{CircuitCo, CircuitError, CircuitTable, Wire};
+
+    /// A random well-formed table as text: `inputs` input rows, then live rows choosing one of
+    /// the selector patterns that appear in compiled circuits (and, xor, or, not, constants),
+    /// each reading two random earlier wires.
+    fn random_table(inputs: usize, n: usize, seed: u8) -> String {
+        let mut rng = XofRng::from_seed([seed; 32]);
+        let patterns = ["0 0 0 1", "0 1 1 0", "0 1 1 1", "1 1 0 0", "0 0 0 0", "1 0 0 0"];
+        let mut s = format!("gates {n} inputs {inputs} outputs 8\n");
+        for r in 0..n {
+            if r < inputs {
+                s.push_str("0 0 0 0 0 0 0\n");
+            } else {
+                let p = patterns[(rng.next_u64() % patterns.len() as u64) as usize];
+                let (a, b) = (rng.next_u64() as usize % r, rng.next_u64() as usize % r);
+                s.push_str(&format!("1 {p} {a} {b}\n"));
+            }
+        }
+        s
+    }
+
+    fn system(table: &CircuitTable) -> (Layout, SegId) {
+        let layout = Layout::new(&[("gates", table.segment_vars())]).unwrap();
+        let seg = layout.id("gates").unwrap();
+        (layout, seg)
+    }
+
+    fn run(layout: &Layout, co: &CircuitCo<'_>, wiring: &Wiring, words: Vec<u64>) -> Result<(), String> {
+        let mut rng = XofRng::from_seed([2; 32]);
+        let mut t = BinTranscript::new(b"gates-test");
+        let mut p = SpineProver::commit(layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let gp = p.run(co, &mut rng, &mut t).unwrap();
+        let wp = p.run(wiring, &mut rng, &mut t).unwrap();
+        let opening = p.open(&mut t).unwrap();
+        let mut t = BinTranscript::new(b"gates-test");
+        let mut v = SpineVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        v.run(co, &gp, &mut t).map_err(|e| format!("gates: {e:?}"))?;
+        v.run(wiring, &wp, &mut t).map_err(|e| format!("wiring: {e:?}"))?;
+        v.finish(&opening.pcs, &mut t).map_err(|e| format!("opening: {e:?}"))
+    }
+
+    fn flip(words: &mut [u64], p: usize) {
+        words[p / 64] ^= 1 << (p % 64);
+    }
+
+    #[test]
+    fn honest_wires_verify_and_a_broken_row_or_copy_does_not() {
+        let table = CircuitTable::parse(&random_table(64, 3000, 4)).unwrap();
+        let (layout, _) = system(&table);
+        let co = CircuitCo::new(&layout, "gates", &table).unwrap();
+        let mut rng = XofRng::from_seed([5; 32]);
+        let inputs: Vec<bool> = (0..64).map(|_| rng.next_u64() & 1 == 1).collect();
+        let o = table.eval(&inputs);
+        let mut words = vec![0u64; layout.words()];
+        co.fill(&layout, &o, &mut words);
+        let mut copies = Wiring::default();
+        co.copies(&layout, &mut copies);
+        run(&layout, &co, &copies, words.clone()).unwrap();
+
+        // A live row whose output nobody reads, so flipping it disturbs no copy.
+        let read: std::collections::HashSet<u32> = table.rows().iter().flat_map(|g| [g.opx, g.opy]).collect();
+        let lonely = (64..table.rows().len()).rev().find(|&r| !read.contains(&(r as u32))).unwrap();
+
+        // Tooth 1: one wrong output bit. Every copy holds, the row equation does not.
+        let mut bad = words.clone();
+        flip(&mut bad, co.position(&layout, Wire::O, lonely));
+        assert!(copies.holds(&Bits { layout: &layout, words: &bad }));
+        assert_eq!(run(&layout, &co, &copies, bad), Err(format!("gates: {:?}", SpineError::Coprocessor(CircuitError::Final))));
+
+        // Tooth 2: a row that reads a wrong operand but still satisfies its own equation (an xor
+        // row with its x and o both flipped). Only the copy sees it.
+        let xor_row = (64..table.rows().len())
+            .rev()
+            .find(|&r| !read.contains(&(r as u32)) && {
+                let g = table.rows()[r];
+                g.c1x && g.c1y && !g.c2 && !g.c0 && g.opx != g.opy
+            })
+            .unwrap();
+        let mut bad = words.clone();
+        flip(&mut bad, co.position(&layout, Wire::O, xor_row));
+        flip(&mut bad, co.position(&layout, Wire::X, xor_row));
+        assert!(table.rows().iter().enumerate().all(|(r, g)| {
+            let b = Bits { layout: &layout, words: &bad };
+            let (o, x, y) = (b.bit(co.position(&layout, Wire::O, r)), b.bit(co.position(&layout, Wire::X, r)), b.bit(co.position(&layout, Wire::Y, r)));
+            !g.live || o == (g.c0 ^ (g.c1x & x) ^ (g.c1y & y) ^ (g.c2 & x & y))
+        }));
+        assert_eq!(
+            run(&layout, &co, &copies, bad.clone()),
+            Err(format!("wiring: {:?}", SpineError::Coprocessor(dsig_spine::wiring::WiringError::Final)))
+        );
+        // The checker without that one copy accepts.
+        let mut weak = copies.clone();
+        let x_pos = co.position(&layout, Wire::X, xor_row);
+        weak.equal.retain(|&(p, _)| p != x_pos);
+        assert_eq!(weak.equal.len(), copies.equal.len() - 1);
+        run(&layout, &co, &weak, bad).unwrap();
+    }
+
+    #[test]
+    fn malformed_tables_are_refused() {
+        let ok = random_table(4, 20, 6);
+        CircuitTable::parse(&ok).unwrap();
+        // A live row reading itself.
+        let mut lines: Vec<String> = ok.lines().map(str::to_string).collect();
+        lines[10] = "1 0 0 0 1 9 3".into();
+        assert_eq!(CircuitTable::parse(&(lines.join("\n") + "\n")), Err(CircuitError::Shape { row: 9 }));
+        // An input row that is live.
+        let mut lines: Vec<String> = ok.lines().map(str::to_string).collect();
+        lines[2] = "1 0 0 0 0 0 0".into();
+        assert_eq!(CircuitTable::parse(&(lines.join("\n") + "\n")), Err(CircuitError::Shape { row: 1 }));
+        // A bit that is not a bit.
+        let mut lines: Vec<String> = ok.lines().map(str::to_string).collect();
+        lines[12] = "1 2 0 0 0 0 0".into();
+        assert!(matches!(CircuitTable::parse(&(lines.join("\n") + "\n")), Err(CircuitError::Parse { .. })));
+    }
+}

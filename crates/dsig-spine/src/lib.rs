@@ -12,6 +12,7 @@
 //! * [`wiring`]: public copy and constant constraints between table positions.
 //! * [`piop`]: a `dsig-piop` descriptor whose committed columns are bit columns of a segment,
 //!   its `Ext5` evaluation claims bridged by [`dsig_ring_switch::bitz_bridge`].
+//! * [`circuit`]: a boolean gate circuit, as the Lean-emitted table of `GF(2)` rows.
 //! * [`twist`]: the read/write memory argument of `dsig-twist` on columns of the table.
 //! * [`keccak`], [`ext5`]: the Keccak-GKR and a bare `Ext5` evaluation claim as coprocessors;
 //!   together they are `dsig_ring_switch::seam::prove_keccak_bitz`.
@@ -27,6 +28,7 @@
 #![deny(warnings)]
 
 pub mod ext5;
+pub mod circuit;
 pub mod keccak;
 pub mod layout;
 pub mod piop;
