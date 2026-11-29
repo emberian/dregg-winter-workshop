@@ -2676,8 +2676,8 @@ mod tests {
         let t_slot = best(&mut || ring.pr[0].slot_apply(false, &mut v, n * n));
         let t_slot_ref = best(&mut || slot_apply_by_plane(&ring.pr[0], &ring.pr[0].fwd, &mut v, n * n));
         let t_rows = best(&mut || ring.pr[0].ntt_rows(&mut v, false));
-        // One thread, 512 `R` elements: the CRT convolution against 18 MACs per output.
-        let mut blk = v[..512 * ring.rlen()].to_vec();
+        // One thread, `n` `R` elements: the CRT convolution against 18 MACs per output.
+        let mut blk = v.clone();
         let t_conv1 = best(&mut || blk.chunks_exact_mut(ring.rlen()).for_each(|b| ring.pr[0].slot_apply_block(false, b, n)));
         let t_mat1 = best(&mut || {
             blk.chunks_exact_mut(ring.rlen()).for_each(|b| slot_block_by_matrix(&ring.pr[0], &ring.pr[0].fwd, b, n))
@@ -2716,13 +2716,23 @@ mod tests {
         });
         let mut u = fhe.zero_qp(Shape::R2);
         fhe.ks_acc_r2key(&d2, fhe.keys.k_z.as_ref().unwrap(), &mut u);
+        // The same inner product into accumulators that are already resident, and the cost of first-touching
+        // a fresh `Q P` pair (6 `R2` buffers).
+        let t_ip_warm = best(&mut || fhe.ks_acc_r2key(&d2, fhe.keys.k_z.as_ref().unwrap(), &mut u));
+        let t_fault = best(&mut || {
+            let mut z = fhe.zero_qp(Shape::R2);
+            for c in z.iter_mut().flatten() {
+                par_chunks_mut(c, 1 << 14, |_, ch| ch[0] = 1);
+            }
+            drop(z);
+        });
         let t_down = best(&mut || drop(fhe.mod_down_pair(u.clone(), Shape::R2)));
         let t_relin = best(&mut || drop(fhe.relin_accumulate(&tc.c[2], &tc.c[3])));
-        println!("one thread, 512 R elements: slot conv {t_conv1:.1} ms, 18-MAC matrix {t_mat1:.1} ms");
+        println!("one thread, {n} R elements: slot conv {t_conv1:.1} ms, 18-MAC matrix {t_mat1:.1} ms");
         println!(
             "n={n} threads={}: inv_r2 {t_inv:.1} fwd_r2 {t_fwd:.1} (slot {t_slot:.1}, by plane {t_slot_ref:.1}, rows {t_rows:.1} cols {t_cols:.1}) | \
              xof a (1 of 6 digit-prime rows) {t_xof:.1}, bytewise {t_xof_bytes:.1} | mod_up {t_modup:.1} | \
-             inner product (1 key) {t_ip:.1}, per digit {t_ip_ref:.1} | \
+             inner product (1 key) {t_ip:.1}, per digit {t_ip_ref:.1}, resident {t_ip_warm:.1}, first touch {t_fault:.1} | \
              mod_down pair {t_down:.1} | relin_accumulate {t_relin:.1} ms",
             crate::par::num_threads()
         );
