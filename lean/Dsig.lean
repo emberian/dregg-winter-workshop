@@ -43,6 +43,10 @@ import Dsig.Emit.CertDescriptorsSound
 import Dsig.Emit.NfaSpec
 import Dsig.Emit.CertLpDescriptors
 import Dsig.Emit.RealCryptoDescriptors
+import Dsig.Emit.Sha256Words
+import Dsig.Emit.Sha256CompressTable
+import Dsig.Emit.Sha256CompressRows
+import Dsig.Emit.Sha256CompressSound
 import Dsig.Emit.Relations
 import Dsig.Emit.WotsMerkleWiring
 import Dsig.Emit.Kat
