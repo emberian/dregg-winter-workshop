@@ -716,4 +716,56 @@ mod tests {
         let other = ZkGkrMasks::random(bv, pv, ext_rng(41));
         assert!(run(&honest, &other).is_err(), "masks other than the committed ones");
     }
+
+    /// Cost of the zero-knowledge GKR against the plain one at the bridge's two shapes for
+    /// `log_n = 13` (hat products: batch 6, product 11; correction products: batch 3, product 14),
+    /// including the mask commitment and its opening. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn zk_gkr_cost_at_bridge_shapes() {
+        use dsig_binfield::zk_pcs;
+        use std::time::Instant;
+        for (bv, pv) in [(6usize, 11usize), (3, 14)] {
+            let l = leaves(1 << (bv + pv), 50);
+            let t0 = Instant::now();
+            let (out, plain, _) = prove(l.clone(), None, bv, pv, b"t", &mut BinTranscript::new(b"gp"));
+            let p_plain = t0.elapsed();
+            let t0 = Instant::now();
+            verify(&out, bv, pv, b"t", &plain, &mut BinTranscript::new(b"gp")).unwrap();
+            let v_plain = t0.elapsed();
+
+            let t0 = Instant::now();
+            let masks = ZkGkrMasks::random(bv, pv, ext_rng(1));
+            let mut bank = MaskBank::new();
+            let layout = masks.push_into(&mut bank);
+            let vars = (bank.values.len().next_power_of_two().trailing_zeros() as usize).max(12);
+            let pcs = zk_pcs::ZkPcsParams::qrom_128(vars).unwrap();
+            let (com, state) = zk_pcs::commit(&pcs, &bank.message(vars), ext_rng(2));
+            let mut tp = BinTranscript::new(b"gp");
+            tp.absorb_digest(b"masks", &com.root);
+            let (out, zk, leaf) = prove_zk(l, None, bv, pv, &masks, b"t", &mut tp);
+            let mut sparse = {
+                let mut tv = BinTranscript::new(b"gp");
+                tv.absorb_digest(b"masks", &com.root);
+                let (_, q) = verify_zk(&out, bv, pv, b"t", &zk, &mut tv).unwrap();
+                zk_gkr_queries(&layout, &q)
+            };
+            sparse.push(lde_query(&layout, pv - 1, leaf.point[0], leaf.point[1], lde_mask_eval(masks.lde[pv - 1], leaf.point[0], leaf.point[1])));
+            let dense = zk_masks::dense_queries(&sparse, vars);
+            let pproof = zk_pcs::open(state, &dense, &mut tp).unwrap();
+            let p_zk = t0.elapsed();
+            let t0 = Instant::now();
+            let mut tv = BinTranscript::new(b"gp");
+            tv.absorb_digest(b"masks", &com.root);
+            let (_, q) = verify_zk(&out, bv, pv, b"t", &zk, &mut tv).unwrap();
+            let mut sparse = zk_gkr_queries(&layout, &q);
+            sparse.push(lde_query(&layout, pv - 1, leaf.point[0], leaf.point[1], lde_mask_eval(masks.lde[pv - 1], leaf.point[0], leaf.point[1])));
+            zk_pcs::verify(&pcs, &com, &zk_masks::dense_queries(&sparse, vars), &pproof, &mut tv).unwrap();
+            let v_zk = t0.elapsed();
+            println!(
+                "batch {bv} prod {pv}: plain {} B prove {:?} verify {:?} | zk {} B + mask opening {} B ({} slots, l = {vars}) prove {:?} verify {:?}",
+                plain.byte_len(), p_plain, v_plain, zk.byte_len(), pproof.byte_len(), bank.values.len(), p_zk, v_zk
+            );
+        }
+    }
 }

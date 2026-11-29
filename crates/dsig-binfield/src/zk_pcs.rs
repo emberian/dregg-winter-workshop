@@ -546,6 +546,7 @@ mod tests {
     fn zk_pcs_roundtrip_and_parameters() {
         let (params, msg, qs) = setup(1);
         assert!(params.pads >= params.queries << params.fold_schedule[0]);
+        println!("zk_pcs l = {L}: queries {} schedule {:?} pads {}", params.queries, params.fold_schedule, params.pads);
         let (c, p) = prove(&params, &msg, &qs, 2);
         check(&params, &c, &qs, &p).unwrap();
         assert!(p.byte_len() > 0);
