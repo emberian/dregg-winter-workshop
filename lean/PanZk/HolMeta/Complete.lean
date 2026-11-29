@@ -230,4 +230,50 @@ theorem completeness_classes {axs : List (List Term × Term)} (hdne : HasDNE axs
       (fun _ hG _ _ hm =>
         derivClass_ax hG hm (haxb _ hm).1 (haxb _ hm).2 (haxc _ hm)) F hF
 
+/-!
+## The theory with double negation is consistent
+
+Completeness is about theories that eliminate double negation. The axiom
+holds in every standard model, so the theory with just that axiom is
+consistent and has general models.
+-/
+
+theorem holds_neg (M : Model) {t : Term} (w : Wt [] t bTy) :
+    Holds M (neg t) ↔ ¬ Holds M t := by
+  have hF : ¬ holds M wtF () := fun h => tmF_false M ⟨wtF, h⟩
+  rw [holds_of_wt M w]
+  constructor
+  · intro h ht
+    obtain ⟨wl, wr, he⟩ := (holds_semEq M).mp h
+    rw [denote_unique M wl w (), denote_unique M wr wtF ()] at he
+    have he' : holds M w () = holds M wtF () := he
+    exact hF (he' ▸ ht)
+  · intro h
+    refine (holds_semEq M).mpr ⟨w, wtF, ?_⟩
+    show holds M w () = holds M wtF ()
+    exact propext ⟨fun ht => (h ht).elim, fun hf => (hF hf).elim⟩
+
+theorem dne_sound (M : Model) : SeqTrue M dneAxiom.1 dneAxiom.2 := by
+  intro hh
+  have wp : Wt [] dneVar bTy := Wt.fvar [] _ _ 0
+  have h := hh (neg (neg dneVar)) List.mem_cons_self
+  rw [holds_neg M (wtNeg wp), holds_neg M wp] at h
+  exact Classical.byContradiction h
+
+theorem dne_consistent : Consistent [dneAxiom] (fun _ => False) := by
+  intro ⟨hs, hh, d⟩
+  have hnil : hs = [] := by
+    cases hs with
+    | nil => rfl
+    | cons x _ => exact (hh x List.mem_cons_self).elim
+  subst hnil
+  refine tmF_false unitModel (deriv_sound allModels ?_ d unitModel trivial
+    (fun _ hx => by cases hx))
+  intro M _ hs' c' hm
+  simp only [List.mem_singleton] at hm
+  cases hm
+  exact dne_sound M
+
+theorem dne_hasDNE : HasDNE [dneAxiom] := hasDNE_of_axiom List.mem_cons_self
+
 end PanZk.HolMeta
