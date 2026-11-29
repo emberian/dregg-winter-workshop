@@ -114,20 +114,23 @@ fn scaled(v: &[u64], k: u64) -> Vec<u64> {
 
 impl Party {
     /// Pseudorandom zero share of length `len`: `PRF(S_i) - PRF(S_{i-1})`, summing to zero over the custodians.
-    fn zero_share(&self, c: u64, lab: &str, len: usize) -> Vec<u64> {
+    /// `cur` is the PCG stream position at the start of the correlation: a custodian whose stream is out of step
+    /// draws different zero shares, so the shares stop summing correctly and the MAC check fails instead of the
+    /// masks drifting silently (review finding).
+    fn zero_share(&self, c: u64, cur: u64, lab: &str, len: usize) -> Vec<u64> {
         let me = self.id;
-        let a = Stream::new(&self.pair[(me + 1) % 3], &format!("pcg/zero/{lab}"), c).fps(len);
-        let b = Stream::new(&self.pair[(me + 2) % 3], &format!("pcg/zero/{lab}"), c).fps(len);
+        let a = Stream::new(&self.pair[(me + 1) % 3], &format!("pcg/zero/{cur}/{lab}"), c).fps(len);
+        let b = Stream::new(&self.pair[(me + 2) % 3], &format!("pcg/zero/{cur}/{lab}"), c).fps(len);
         vsub(&a, &b)
     }
 
     /// MAC share of a replicated vector: `delta_own x_own + delta_prev x_own + delta_own x_prev` + zero share,
     /// with `delta_{S_me} = Delta_{me+2}`, `delta_{S_{me-1}} = Delta_{me+1}`.
-    fn rep_mac(&self, c: u64, lab: &str, r: &Rep) -> Vec<u64> {
+    fn rep_mac(&self, c: u64, cur: u64, lab: &str, r: &Rep) -> Vec<u64> {
         let me = self.id;
         let (d_own, d_prev) = (self.dk[(me + 2) % 3], self.dk[(me + 1) % 3]);
         let mut m: Vec<u64> = r.own.iter().zip(&r.prev).map(|(&o, &p)| fp61_add(fp61_mul(fp61_add(d_own, d_prev), o), fp61_mul(d_own, p))).collect();
-        let zs = self.zero_share(c, &format!("mac/{lab}"), m.len());
+        let zs = self.zero_share(c, cur, &format!("mac/{lab}"), m.len());
         add_into(&mut m, &zs);
         m
     }
@@ -138,7 +141,13 @@ impl Party {
     pub(super) fn pcg_corr(&mut self, c: u64, d: usize, ny: Option<usize>, prods: &[ProdSpec]) -> Option<PairCorr> {
         let me = self.id;
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        // Malicious-custodian test: one custodian's stream skips a slot (caught by the MAC check via `cur`).
+        let desync = self.fire("pcg_desync");
         let pcg = self.pcg.get_or_insert_with(|| Pcg::new(me, &self.pair));
+        if desync {
+            pcg.take(1);
+        }
+        let cur = pcg.cursor;
         let xs: Vec<Rep> = prods.iter().map(|p| pcg.take(p.nx)).collect();
         let y_own;
         let yr: &Rep = match ny {
@@ -150,7 +159,7 @@ impl Party {
         };
         // Additive shares.
         let mut y = yr.own.clone();
-        let mut my = self.rep_mac(c, "y", yr);
+        let mut my = self.rep_mac(c, cur, "y", yr);
         let mut out: Vec<PairProd> = Vec::with_capacity(prods.len());
         let mut reshare_to = Vec::new();
         let mut zs = Vec::with_capacity(prods.len());
@@ -160,7 +169,7 @@ impl Party {
             add_into(&mut z, &(p.f)(&xr.prev, &yr.own));
             add_into(&mut z, &(p.f)(&xr.own, &yr.prev));
             assert_eq!(z.len(), p.nz);
-            add_into(&mut z, &self.zero_share(c, &format!("z{k}"), p.nz));
+            add_into(&mut z, &self.zero_share(c, cur, &format!("z{k}"), p.nz));
             if p.mac {
                 // Delta_me z_me needs a re-share: rho from the seed of S_me (known to me + 1), z_me - rho to me + 2.
                 let rho = Stream::new(&self.pair[(me + 1) % 3], &format!("pcg/rho{k}"), c).fps(p.nz);
@@ -179,7 +188,7 @@ impl Party {
             let xr = &xs[k];
             let x = xr.own.clone();
             let (mx, mz) = if p.mac {
-                let mx = self.rep_mac(c, &format!("x{k}"), xr);
+                let mx = self.rep_mac(c, cur, &format!("x{k}"), xr);
                 let z = &zs[k];
                 // Local Delta_k z_me for k != me; Delta_{me-1} rho_{me-1} (me is (me-1) + 1); Delta_{me+1} w_{me+1}
                 // (received from me + 1, for which me is (me+1) + 2).
@@ -189,7 +198,7 @@ impl Party {
                 add_into(&mut mz, &scaled(&rho_prev, self.dk[pm]));
                 add_into(&mut mz, &scaled(&got[off..off + p.nz], self.dk[nx_]));
                 off += p.nz;
-                add_into(&mut mz, &self.zero_share(c, &format!("mz{k}"), p.nz));
+                add_into(&mut mz, &self.zero_share(c, cur, &format!("mz{k}"), p.nz));
                 (mx, mz)
             } else {
                 (Vec::new(), Vec::new())
@@ -252,6 +261,9 @@ mod tests {
         assert_ne!(a.own, a.prev);
         let c = p0.take(RING_N + 10);
         assert_ne!(a.own, c.own);
+        // A second round of a different length, crossing a block boundary, stays aligned across the pair.
+        let (d0, d1) = (p0.take(3 * RING_N / 2), { p1.take(RING_N + 10); p1.take(3 * RING_N / 2) });
+        assert_eq!(d0.own, d1.prev);
         assert_ne!(a.own[..10], a.own[RING_N..RING_N + 10]);
         // Block 2^20 maps to batch 0 again but a different label: it must differ from block 0.
         let (b0, _) = p0.expand_block(0);
