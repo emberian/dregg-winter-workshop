@@ -52,7 +52,7 @@ use dsig_whir::{Commitment, WhirError, WhirParams, WhirProof, commit, open, veri
 
 use crate::open_hypergraph::{Builder, HgError, Layers, Op, OpenHypergraph, QTerm, Sort, WireId};
 use crate::scalar::Scalar;
-use crate::sumcheck::{MaskedSumcheck, RoundMask, prove_product_masked, verify_product_masked};
+use dsig_field::libra::{MaskedSumcheck, RoundMask, prove_product_masked, verify_product_masked};
 use dsig_field::sumcheck::{DEFAULT_ROUND_LABEL, prove_product, verify_rounds};
 use dsig_field::ext5::limb_kronecker_point;
 
