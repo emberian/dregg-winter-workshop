@@ -48,6 +48,7 @@ import all Qsag.Math.Tactic.MaskBijection
 import all Qsag.Coding.AffineProximity
 import all Qsag.Coding.AboveJohnsonWhir
 import all Qsag.Coding.Beep
+import all Qsag.Coding.BeepReedSolomon
 import all Qsag.Coding.Cwyz26
 import all Qsag.Coding.GuruswamiSudan
 import all Qsag.Coding.ReedSolomon
@@ -462,6 +463,7 @@ run_cmd do
     `Qsag.Coding.AffineProximity,
     `Qsag.Coding.AboveJohnsonWhir,
     `Qsag.Coding.Beep,
+    `Qsag.Coding.BeepReedSolomon,
     `Qsag.Coding.Cwyz26,
     `Qsag.Coding.GuruswamiSudan,
     `Qsag.Coding.ReedSolomon,
@@ -905,3 +907,5 @@ run_cmd do
 #print axioms Qsag.hemCwyz26JohnsonStageCert_sliced
 #print axioms Qsag.Beep.beep_theorem_3_4
 #print axioms Qsag.Beep.beep_fold_round
+#print axioms Qsag.Beep.checkWhirDeepListWitness_sound
+#print axioms Qsag.Beep.deepList_rate_half_certified

@@ -116,6 +116,56 @@ structure WhirAffineWitness where
   )
 
 
+/-- Finite witness for a WHIR fold stage in the BEEP DEEP-list regime (Bloemen–Garreta,
+    ePrint `2026/2930`, Theorem 3.4 with the `m`-point univariate evader and the Johnson list
+    bound). Binary fold level `j < sFolds` acts on a virtual domain of `fibers * 2^j` points with
+    degree bound `fibers * 2^j / blowup + 2` and agreement `A * 2^j`. -/
+structure WhirDeepListWitness where
+  /-- Fibers of the stage oracle (positions sampled by the query round). -/
+  fibers : Nat
+  /-- Inverse rate of the stage code. -/
+  blowup : Nat
+  /-- Binary folds in the stage, each preceded by its own DEEP round. -/
+  sFolds : Nat
+  /-- Agreement threshold `(1 - δ) * fibers` on the fiber domain. -/
+  A : Nat
+  /-- Evaluation points per DEEP round (`m` of the univariate evader). -/
+  m : Nat
+  /-- Distinct fibers queried. -/
+  queries : Nat
+  /-- Bits of every round error the witness certifies. -/
+  queryTargetBits : Nat
+  deriving Repr, DecidableEq
+
+/-- One fold level of the DEEP-list regime on `n` points, degree bound `d`, agreement `A`,
+    `m` evader points, field size `q` and target `T`:
+    1. `d + 1 ≤ A ≤ n` and the Johnson denominator `n d < A²`, so the list size is
+       `L = ⌊n (A - d) / (A² - n d)⌋` (`JohnsonBound.johnsonBound n A d`);
+    2. DEEP round: `(q L)³ d^m 2^T ≤ (e + 2)(e + 1) q^m` with `e = n - A`, Theorem 3.4 at
+       `t = e + 2` with evader count `d^m` over `q^m` samples;
+    3. fold round: `(e + 1) 2^T ≤ q`, the `e + 1` DEEP-MCA-bad challenges of `beep_fold_round`. -/
+@[expose] def deepListLevelOk (n d A m q T : Nat) : Bool :=
+  decide (d + 1 ≤ A ∧ A ≤ n ∧ n * d < A * A ∧
+    (q * (n * (A - d) / (A * A - n * d))) ^ 3 * d ^ m * 2 ^ T ≤
+      (n - A + 2) * (n - A + 1) * q ^ m ∧
+    (n - A + 1) * 2 ^ T ≤ q)
+
+/-- Every fold level `j < k` of the witness passes `deepListLevelOk`. -/
+@[expose] def deepListLevelsOk (w : WhirDeepListWitness) (q : Nat) : Nat → Bool
+  | 0 => true
+  | j + 1 => deepListLevelsOk w q j &&
+      deepListLevelOk (w.fibers * 2 ^ j) (w.fibers * 2 ^ j / w.blowup + 2) (w.A * 2 ^ j) w.m q
+        w.queryTargetBits
+
+/-- Decidable checker of a DEEP-list stage witness over a field of size `q`: every fold level,
+    at least one fold and one evader point, and the exact distinct-fiber query bound
+    `(A)_Q 2^T < (fibers)_Q`. The linear fold of `Qsag.Beep` loses no agreement. -/
+@[expose] def checkWhirDeepListWitness (w : WhirDeepListWitness) (q : Nat) : Bool :=
+  decide (1 ≤ w.sFolds ∧ 1 ≤ w.m ∧ 1 ≤ w.blowup ∧ w.queries ≤ w.fibers) &&
+    deepListLevelsOk w q w.sFolds &&
+    decide (affineFallingFactorial w.A w.queries * 2 ^ w.queryTargetBits <
+      affineFallingFactorial w.fibers w.queries)
+
 /-- Mirror of the `early_stop_vars` field produced by `pcs.rs::stage_geometry`. -/
 @[expose] def hemEarlyStopVars (nv : Nat) : Nat :=
   if nv ≤ 3 then 1 else if nv ≤ 6 then 2 else if nv ≤ 8 then 3 else if nv ≤ 13 then 4
