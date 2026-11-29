@@ -207,6 +207,38 @@ Everything else is either generated without a dealer (spline masks, pads `u`, ke
 shifted by the evaluators so that no single custodian knows it (Beaver, square, matrix and forward-substitution
 correlations).
 
+## 6a. Build-box measurements
+
+**48 tokens, Mode A, bb2, 8 threads per process** (`bonsai27b_3proc_bb2_dealer.json`,
+`bonsai27b_3proc_bb2_dealer_free.json`, commit `07758a5`):
+
+| | Rotating dealer | `--dealer-free` |
+|---|---:|---:|
+| cos(y, f64 ref), client MAC | 0.999999, ok | 0.999999, ok |
+| online per custodian | 50.5 s | 49.0 s |
+| online bytes sent per custodian | 1.14–1.16 GB | 1.15–1.16 GB |
+| online rounds | 1608 / 1660 / 1658 | same |
+| offline bytes during the online phase | 2.0–3.0 GB | 1.36–1.46 GB |
+| preprocessing | none | 349 s, 10.6–14.5 GB per custodian |
+
+The online cost is unchanged. The preprocessing cost was dominated by `dpf_dkg3` running on one thread while each
+process had eight. `50cbb1d` parallelises the per-gate work and drops the unneeded `Z_{2^128}` products for the high
+bits of `u`. A rerun at that commit is queued.
+
+**Malicious suite with `--dealer-free`** (bb2, 2 tokens, `bonsai27b_3proc_malicious_suite_dealer_free.json`):
+every class is rejected by the real checker and accepted by the weakened one, including the three helper classes
+`dkg_product`, `dkg_ole` and `dkg_pad`. The exception is `spline_dealer`, whose deviation never fires in
+dealer-free mode because no dealer generates spline keys there; its counterparts are the `dkg_*` classes. That is
+why the file reports `all_teeth: false`; marking the class not applicable is a change to the suite code (asked of
+the malicious lane). The Mode B body and decryption-share deviations remain accepted (open gaps of that lane).
+
+**qwen35 at the worst-case Delta** (i9-12900, `qwen35_dark_pouw_e2e*.json`, commit `c804cfa`): the largest
+decrypted messages are `11,797,078` (gate) and `9,407,334` (up) against the `+-20,874,497` window, and `579,694`
+(down) against `+-5,218,624`. Top-1 tokens are unchanged (Paris, the, inf). Logit cosines are within `1e-7` of the
+`Delta = 2^20` run, and SwiGLU cosine is `0.99982` (V1 and V2). So the real messages fit the worst-case windows.
+They do not fit the tighter bound a range proof needs at `Delta = 2^21` (`|m| < 2^22`): certifying gate/up with
+`range_check` would need a lower activation scale or a wider plane set. Down fits even with the range-proof budget.
+
 ## 7. Open
 
 - Truncation floors and range/poly-check power tuples are still dealt (section 6). The power tuples could be shifted
@@ -215,6 +247,6 @@ correlations).
 - `--dealer-free` is not the default, because the item above is not complete.
 - The tamper suite's `RunCfg` does not yet pass `--dealer-free` (the suite code is in the file the malicious lane is
   editing); the two helper classes are tested by hand above.
-- qwen35 re-measurement at the worst-case Delta is pending on the build box. If real messages exceed the smaller
-  windows, the switch has to be paired with a lower activation scale.
+- qwen35 gate/up messages fit the worst-case window but exceed the range-proof budget at `Delta = 2^21`.
+- Preprocessing cost after parallelisation: build-box rerun pending.
 - The qwen35 e2e is single-process with `DealerPrg` correlations.
