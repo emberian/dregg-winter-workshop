@@ -207,8 +207,21 @@ pub fn mine_plane_fused(
     (c_out, total_st)
 }
 
-/// Honest `Solve(sigma, A, B)` on plane `t` with exact `4 n^2 r` skinny denoising `(A F_L) F_R + E_L (E_R B')`.
+/// Honest `Solve(sigma, A, B)` on plane `t` with exact `4 n^2 r` skinny denoising `(A F_L) F_R + E_L (E_R B')`:
+/// [`mine_plane_honest`] followed by [`denoise_plane_honest`].
 pub fn solve_plane_honest(
+    job: &Job, h: &Header, t: usize, tm: TranscriptMode, dm: DigestMode, target: u64, do_hash: bool,
+) -> (Vec<u32>, MineStats, PlaneTimings) {
+    let (c_prime, st, mut tm_ms) = mine_plane_honest(job, h, t, tm, dm, target, do_hash);
+    let clk = std::time::Instant::now();
+    let c = denoise_plane_honest(job, h, t, c_prime);
+    tm_ms.denoise_ms = clk.elapsed().as_secs_f64() * 1e3;
+    (c, st, tm_ms)
+}
+
+/// One nonce of honest mining on plane `t`: header noise, `A' = A + E_L E_R`, `B' = B + F_L F_R`, and the fused mined
+/// product `C' = A' B'`. This is the per-nonce work; the denoising runs once, on the winning nonce.
+pub fn mine_plane_honest(
     job: &Job, h: &Header, t: usize, tm: TranscriptMode, dm: DigestMode, target: u64, do_hash: bool,
 ) -> (Vec<u32>, MineStats, PlaneTimings) {
     let clk = std::time::Instant::now();
@@ -219,11 +232,18 @@ pub fn solve_plane_honest(
     let a1 = noised_a(Some(&job.a[t]), &el16, &nz.er, &d, &f);
     let b1 = noised_b_packed(Some(&job.b[t]), &fl16, &nz.fr, &d, &f);
     let t_noise = clk.elapsed().as_secs_f64() * 1e3;
-
-    let (mut c_prime, st) = mine_plane_fused(h, t, &d, &f, &a1, &b1, tm, dm, target, do_hash);
+    let (c_prime, st) = mine_plane_fused(h, t, &d, &f, &a1, &b1, tm, dm, target, do_hash);
     let t_mine = clk.elapsed().as_secs_f64() * 1e3;
+    (c_prime, st, PlaneTimings { noise_ms: t_noise, mine_ms: t_mine - t_noise, denoise_ms: 0.0 })
+}
 
-    // 4 n^2 r skinny denoising: C = C' - (A * F_L) * F_R - E_L * (E_R * B')
+/// `C = C' - (A F_L) F_R - E_L (E_R B')` for the header `h` that produced `c_prime` (`4 n^2 r` skinny denoising).
+pub fn denoise_plane_honest(job: &Job, h: &Header, t: usize, mut c_prime: Vec<u32>) -> Vec<u32> {
+    let (d, f) = (job.dims, job.primes[t]);
+    let nz = sample_noise(h, t, &d, &f);
+    let el16 = to_i16(&nz.el);
+    let fl16 = to_i16(&nz.fl);
+    let b1 = noised_b_packed(Some(&job.b[t]), &fl16, &nz.fr, &d, &f);
     let afl = matmul_mod(&job.a[t], d.m, &nz.fl, d.k, d.r, &f); // M x K x r
     let erb: Vec<u32> = gemm(&to_i16(&nz.er), d.r, &b1).into_iter().map(|v| f.red(v)).collect(); // r x K x N
     let mut left2r = vec![0i16; d.m * 2 * d.r];
@@ -240,8 +260,7 @@ pub fn solve_plane_honest(
     for (cp, &cv) in c_prime.iter_mut().zip(&corr) {
         *cp = f.sub(*cp, f.red(cv));
     }
-    let t_end = clk.elapsed().as_secs_f64() * 1e3;
-    (c_prime, st, PlaneTimings { noise_ms: t_noise, mine_ms: t_mine - t_noise, denoise_ms: t_end - t_mine })
+    c_prime
 }
 
 /// Naive `A = B = 0` zero-miner (`2 n^2 r` setup forming dense `E = E_L E_R` and `F = F_L F_R`).

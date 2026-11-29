@@ -39,6 +39,7 @@ pub mod ring_fhe;
 pub mod subring_ct_pt;
 pub mod vulkan_ffi;
 pub mod vulkan_miner;
+pub mod weight_binding;
 pub mod xof;
 
 use crate::crt::{centered_residue, Crt};
