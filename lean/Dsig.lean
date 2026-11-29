@@ -68,6 +68,10 @@ import Dsig.Emit.Sha256CompressTable
 import Dsig.Emit.Sha256CompressRows
 import Dsig.Emit.Sha256CompressSound
 import Dsig.Emit.Sha256CompressTeeth
+import Dsig.Emit.Aes128GcmDescriptor
+import Dsig.Emit.Aes128GcmBits
+import Dsig.Emit.Aes128GcmRows
+import Dsig.Emit.Aes128GcmSound
 import Dsig.Emit.Relations
 import Dsig.Emit.WotsMerkleWiring
 import Dsig.Emit.Kat
