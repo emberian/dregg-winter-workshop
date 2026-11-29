@@ -384,8 +384,10 @@ theorem mlDsa65_sound_witness (aHat : Nat → Nat → Nat → Nat) (t1 : Nat →
 
 /-- **Soundness of `mldsa65_verify`.** A satisfying assignment whose public columns hold `A_hat`,
     `t1` and `mu`, and whose `keccak24` call satisfies the Keccak-f[1600] relation, proves knowledge
-    of a signature `(c_tilde, z, h)` that `ML-DSA.Verify_internal` (Algorithm 8, after `ExpandA`,
-    `tr` and `mu`) accepts. -/
+    of a signature `(c_tilde, z, h)` accepted by `verifyDecoded 1`: Algorithm 8 after `ExpandA`,
+    `tr` and `mu`, with SampleInBall reading only the first SHAKE256 block of `H(c_tilde)`. When
+    that block suffices the result is the FIPS one; a signature whose challenge needs a second
+    block is accepted by FIPS 204 and has no witness here. -/
 theorem mlDsa65_sound (aHat : Nat → Nat → Nat → Nat) (t1 : Nat → Nat → Nat) (mu : List UInt8)
     (hkeccak : KeccakPermutationRelation pub wit)
     (hA : PublicAHat pub aHat) (hT : PublicT1 pub t1) (hmu : PublicMu pub mu) :
