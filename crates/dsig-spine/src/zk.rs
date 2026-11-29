@@ -1,0 +1,502 @@
+//! Zero-knowledge mode of the spine.
+//!
+//! The plain spine ([`crate::spine`]) commits the table with `BinPcs` and lets every coprocessor
+//! reveal its sumcheck messages and its claim values, all functions of the witness. Here:
+//!
+//! * **Commitments.** The table is `data ‖ blinding`: the coprocessors' segments in the low half,
+//!   uniform bits in the high half (the table's top variable), committed with the hiding
+//!   [`dsig_binfield::zk_bitpcs`]. Every sumcheck mask of the whole proof is drawn before the
+//!   first challenge, stored in one [`MaskBank`] and committed with [`dsig_binfield::zk_pcs`].
+//! * **Coprocessors** ([`ZkCoProver`] / [`ZkCoVerifier`]) run masked sumchecks
+//!   ([`dsig_binfield::zk_sumcheck`]) with the masks the spine hands them, return the mask
+//!   values their verifiers read ([`MaskQueries`]), and return claims at points whose
+//!   **blinding** coordinates hide the claim value: a [`ZkClaim`] names the coordinate that selects
+//!   its blinding bits and the coordinates whose `eq` values must span `GF(2^320)` over `GF(2)`.
+//!   Segment-blinded claims are hidden by their segment's own blinding rows; table-blinded claims
+//!   by the table's high half, jointly with the final opening's lanes.
+//! * **One opening.** All claims are batched by a masked sumcheck of `Σ_x m(x) W(x)`,
+//!   `W = Σ_i η^i eq(z_i, ·)`, to one point `ρ` (uniform, its top coordinate included), opened
+//!   with `zk_bitpcs`; all mask queries are opened with one `zk_pcs` opening.
+//!
+//! **Checks.** Every blinding condition is decided at run time and failure rejects, so the
+//! unproved span bound costs completeness and never hiding: per segment-blinded claim, its
+//! blinding coordinate is nonzero and its span coordinates' `eq` values have `GF(2)`-rank 320;
+//! for the table-blinded claims and the lanes jointly, the joint rank condition of
+//! [`table_blinding_holds`].
+//!
+//! **What is not here.** Lean: the composition of the masked sumchecks' simulators
+//! (`Dsig.Crypto.ZkSumcheckChar2`), the blinding flips (`Dsig.Crypto.ZkBitPcs`) and the openings'
+//! (`Dsig.Crypto.ZkBaseFold`) into one simulator for a whole spine proof is not mechanised.
+
+use dsig_binfield::poly::{eq_eval, eq_table, fold};
+use dsig_binfield::zk_bitpcs::{self, LANE_VARS, ZkBitCommitment, ZkBitParams, ZkBitProof, ZkBitState};
+use dsig_binfield::zk_masks::{MaskBank, MaskLayout, dense_queries, sumcheck_queries};
+use dsig_binfield::zk_pcs::{self, ZkCommitment, ZkPcsParams, ZkPcsProof, ZkProverState};
+use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
+use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+use dsig_field::rng::XofRng;
+
+use crate::layout::Layout;
+
+const LABEL_STATEMENT: &[u8] = b"dsig-spine/zk/statement";
+const LABEL_ROOTS: &[u8] = b"dsig-spine/zk/roots";
+const LABEL_RUN: &[u8] = b"dsig-spine/zk/coprocessor";
+const LABEL_BATCH: &[u8] = b"dsig-spine/zk/batch";
+const LABEL_MU: &[u8] = b"dsig-spine/zk/mu";
+
+/// How a claim's value is hidden.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Blinding {
+    /// By blinding bits that only this claim reads: `point[coord]` selects them, and the `eq`
+    /// values of `point[span]` must span `GF(2^320)`.
+    Segment { coord: usize, span: core::ops::Range<usize> },
+    /// By the table's high half, jointly with the final opening's lanes.
+    Table,
+}
+
+/// `m~(point) = value` on the whole table (`point.len() = data vars + 1`), with how it is hidden.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkClaim {
+    pub point: Vec<BinExt>,
+    pub value: BinExt,
+    pub blind: Blinding,
+}
+
+/// The prover's view of the table: the data layout and the whole table's words (data half,
+/// then blinding half).
+pub struct ZkBits<'a> {
+    pub layout: &'a Layout,
+    pub words: &'a [u64],
+}
+
+impl ZkBits<'_> {
+    pub fn bit(&self, position: usize) -> bool {
+        (self.words[position / 64] >> (position % 64)) & 1 == 1
+    }
+
+    /// Variables of the whole table.
+    pub fn table_vars(&self) -> usize {
+        self.layout.bit_vars() + 1
+    }
+}
+
+/// The proving half of a zero-knowledge coprocessor.
+pub trait ZkCoProver {
+    type Proof;
+    type Error;
+    /// Degrees of every round of every masked sumcheck the coprocessor runs, in order.
+    fn mask_degrees(&self, layout: &Layout) -> Vec<Vec<usize>>;
+    /// Prove with one mask per sumcheck (shapes from [`ZkCoProver::mask_degrees`]); return the
+    /// proof, the claims, and one [`MaskQueries`] per sumcheck.
+    fn prove_zk(
+        &self,
+        table: &ZkBits<'_>,
+        masks: &[Char2Mask],
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<(Self::Proof, Vec<ZkClaim>, Vec<MaskQueries>), Self::Error>;
+}
+
+/// The verifying half.
+pub trait ZkCoVerifier {
+    type Proof;
+    type Error;
+    fn mask_degrees(&self, layout: &Layout) -> Vec<Vec<usize>>;
+    fn verify_zk(&self, layout: &Layout, proof: &Self::Proof, t: &mut BinTranscript)
+    -> Result<(Vec<ZkClaim>, Vec<MaskQueries>), Self::Error>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZkSpineError<E> {
+    TableSize,
+    ClaimShape,
+    /// A claim's blinding condition fails at its point.
+    Blinding,
+    /// The coprocessor used a different number of masks or queries than it declared.
+    Masks,
+    Batch,
+    Bit(zk_bitpcs::ZkBitError),
+    Pcs(dsig_binfield::BinPcsError),
+    Coprocessor(E),
+}
+
+/// `GF(2)`-rank of a list of vectors of `width` field elements each, as `320 width`-bit vectors.
+pub fn gf2_rank_wide(vectors: &[Vec<BinExt>], width: usize) -> usize {
+    let words = 5 * width;
+    let bits = 320 * width;
+    let mut basis: Vec<(Vec<u64>, usize)> = Vec::new();
+    for v in vectors {
+        let mut x: Vec<u64> = v.iter().flat_map(|e| e.0.iter().map(|g| g.0)).collect();
+        debug_assert_eq!(x.len(), words);
+        for (b, p) in &basis {
+            if (x[p / 64] >> (p % 64)) & 1 == 1 {
+                x.iter_mut().zip(b).for_each(|(a, c)| *a ^= c);
+            }
+        }
+        if let Some(p) = (0..bits).find(|&p| (x[p / 64] >> (p % 64)) & 1 == 1) {
+            for (b, _) in basis.iter_mut() {
+                if (b[p / 64] >> (p % 64)) & 1 == 1 {
+                    b.iter_mut().zip(&x).for_each(|(a, c)| *a ^= c);
+                }
+            }
+            basis.push((x, p));
+            if basis.len() == bits {
+                break;
+            }
+        }
+    }
+    basis.len()
+}
+
+/// A segment-blinded claim's condition.
+pub fn segment_blinding_holds(point: &[BinExt], coord: usize, span: &core::ops::Range<usize>) -> bool {
+    coord < point.len()
+        && span.end <= point.len()
+        && !span.contains(&coord)
+        && point[coord] != BinExt::ZERO
+        && gf2_rank_wide(&eq_table(&point[span.clone()]).into_iter().map(|e| vec![e]).collect::<Vec<_>>(), 1) == 320
+}
+
+/// The joint condition for the table-blinded claims at `points` and the lanes of the final
+/// opening at `rho`. The high half's bits for lane `u` sit at `(u, y, 1)`; the lanes are each
+/// hidden by their own bits (`zk_bitpcs::blinding_spans(rho)`), and the table-blinded claims are
+/// absorbed by lane 0's bits jointly with lane 0: the vectors
+/// `(eq(rho', y), eq(z'_1, y), …, eq(z'_t, y))` over lane 0's `y` must have full rank `320 (t+1)`,
+/// and every claim must give lane 0 and the high half nonzero weight.
+pub fn table_blinding_holds(points: &[&[BinExt]], rho: &[BinExt]) -> bool {
+    let n = rho.len();
+    if !zk_bitpcs::blinding_spans(rho) {
+        return false;
+    }
+    if points.is_empty() {
+        return true;
+    }
+    for z in points {
+        if z.len() != n || z[n - 1] == BinExt::ZERO || eq_table(&z[..LANE_VARS])[0] == BinExt::ZERO {
+            return false;
+        }
+    }
+    let rows_rho = eq_table(&rho[LANE_VARS..n - 1]);
+    let rows: Vec<Vec<BinExt>> = points.iter().map(|z| eq_table(&z[LANE_VARS..n - 1])).collect();
+    let vectors: Vec<Vec<BinExt>> =
+        (0..rows_rho.len()).map(|y| core::iter::once(rows_rho[y]).chain(rows.iter().map(|r| r[y])).collect()).collect();
+    gf2_rank_wide(&vectors, points.len() + 1) == 320 * (points.len() + 1)
+}
+
+fn check_claims<E>(claims: &[ZkClaim], table_vars: usize) -> Result<(), ZkSpineError<E>> {
+    for c in claims {
+        if c.point.len() != table_vars {
+            return Err(ZkSpineError::ClaimShape);
+        }
+        if let Blinding::Segment { coord, span } = &c.blind {
+            if !segment_blinding_holds(&c.point, *coord, span) {
+                return Err(ZkSpineError::Blinding);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The masked batching sumcheck's witness: `m · W` over the table.
+struct BatchOracle {
+    m: Vec<BinExt>,
+    w: Vec<BinExt>,
+}
+
+impl RoundOracle for BatchOracle {
+    fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
+        assert_eq!(degree, 2);
+        let (mut e0, mut e1, mut e2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
+        let x2 = <BinExt as dsig_field::Field>::domain_node(2);
+        for j in 0..self.m.len() / 2 {
+            let (m0, m1, w0, w1) = (self.m[2 * j], self.m[2 * j + 1], self.w[2 * j], self.w[2 * j + 1]);
+            e0 += m0 * w0;
+            e1 += m1 * w1;
+            e2 += (m0 + x2 * (m1 + m0)) * (w0 + x2 * (w1 + w0));
+        }
+        vec![e0, e1, e2]
+    }
+
+    fn bind(&mut self, r: BinExt) {
+        self.m = fold(&self.m, r);
+        self.w = fold(&self.w, r);
+    }
+}
+
+fn batch_weights(claims: &[ZkClaim], eta: BinExt) -> (Vec<BinExt>, BinExt) {
+    let mut w = vec![BinExt::ZERO; 1 << claims[0].point.len()];
+    let (mut h, mut pow) = (BinExt::ZERO, BinExt::ONE);
+    for c in claims {
+        for (x, e) in eq_table(&c.point).into_iter().enumerate() {
+            w[x] += pow * e;
+        }
+        h += pow * c.value;
+        pow *= eta;
+    }
+    (w, h)
+}
+
+/// The proof's opening part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkOpening {
+    pub table: ZkBitCommitment,
+    pub masks: ZkCommitment,
+    pub batch: ZkSumcheckProof,
+    pub mu: BinExt,
+    pub bit: ZkBitProof,
+    pub mask_opening: ZkPcsProof,
+}
+
+impl ZkOpening {
+    pub fn byte_len(&self) -> usize {
+        100 + self.batch.byte_len() + 40 + self.bit.byte_len() + self.mask_opening.byte_len()
+    }
+}
+
+/// Mask-bank size for a list of coprocessor mask shapes plus the batching sumcheck.
+fn bank_vars(shapes: &[Vec<Vec<usize>>], table_vars: usize) -> usize {
+    let mut slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
+    slots += 3 * table_vars;
+    // zk_pcs needs room for its pads.
+    let mut v = slots.next_power_of_two().trailing_zeros() as usize;
+    while ZkPcsParams::qrom_128(v).is_err() {
+        v += 1;
+    }
+    v
+}
+
+fn ext(rng: &mut XofRng) -> BinExt {
+    BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
+}
+
+pub struct ZkSpineProver {
+    layout: Layout,
+    words: Vec<u64>,
+    bit: ZkBitState,
+    bank: MaskBank,
+    bank_state: ZkProverState,
+    bank_commitment: ZkCommitment,
+    bank_vars: usize,
+    masks: Vec<Vec<(Char2Mask, MaskLayout)>>,
+    batch_mask: (Char2Mask, MaskLayout),
+    next: usize,
+    claims: Vec<ZkClaim>,
+    queries: Vec<(MaskLayout, MaskQueries)>,
+}
+
+impl ZkSpineProver {
+    /// Commit the data half `data` (`layout.words()` words), a uniform blinding half, and every
+    /// mask of the coprocessors with mask shapes `shapes` (in the order they will run), then bind
+    /// the statement and both roots.
+    pub fn commit(
+        layout: Layout,
+        data: &[u64],
+        shapes: &[Vec<Vec<usize>>],
+        statement: &[u8],
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSpineError<core::convert::Infallible>> {
+        if data.len() != layout.words() {
+            return Err(ZkSpineError::TableSize);
+        }
+        let n = layout.bit_vars() + 1;
+        let params = ZkBitParams::qrom_128(n).map_err(ZkSpineError::Pcs)?;
+        let mut words = data.to_vec();
+        words.extend((0..data.len()).map(|_| rng.next_u64()));
+        let bit = zk_bitpcs::commit(&params, &words, || ext(rng));
+        let mut bank = MaskBank::new();
+        let masks: Vec<Vec<(Char2Mask, MaskLayout)>> = shapes
+            .iter()
+            .map(|cop| {
+                cop.iter()
+                    .map(|degrees| {
+                        let m = Char2Mask::random(degrees, || ext(rng));
+                        let l = bank.push_mask(&m);
+                        (m, l)
+                    })
+                    .collect()
+            })
+            .collect();
+        let bm = Char2Mask::random(&vec![2; n], || ext(rng));
+        let bl = bank.push_mask(&bm);
+        let bank_vars = bank_vars(shapes, n);
+        let (bank_c, bank_state) = zk_pcs::commit(&ZkPcsParams::qrom_128(bank_vars).map_err(ZkSpineError::Pcs)?, &bank.message(bank_vars), || ext(rng));
+        t.absorb(LABEL_STATEMENT, statement);
+        t.absorb(LABEL_STATEMENT, &layout.descriptor());
+        t.absorb_digest(LABEL_ROOTS, &bit.commitment().0.root);
+        t.absorb_digest(LABEL_ROOTS, &bank_c.root);
+        Ok(Self {
+            layout,
+            words,
+            bit,
+            bank,
+            bank_state,
+            bank_commitment: bank_c.clone(),
+            bank_vars,
+            masks,
+            batch_mask: (bm, bl),
+            next: 0,
+            claims: Vec::new(),
+            queries: Vec::new(),
+        })
+    }
+
+    /// Run the next coprocessor.
+    pub fn run<C: ZkCoProver>(&mut self, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, ZkSpineError<C::Error>> {
+        let masks = self.masks.get(self.next).ok_or(ZkSpineError::Masks)?;
+        if c.mask_degrees(&self.layout).len() != masks.len() {
+            return Err(ZkSpineError::Masks);
+        }
+        t.absorb(LABEL_RUN, &(self.next as u64).to_le_bytes());
+        let plain: Vec<Char2Mask> = masks.iter().map(|(m, _)| m.clone()).collect();
+        let bits = ZkBits { layout: &self.layout, words: &self.words };
+        let (proof, claims, queries) = c.prove_zk(&bits, &plain, rng, t).map_err(ZkSpineError::Coprocessor)?;
+        if queries.len() != masks.len() {
+            return Err(ZkSpineError::Masks);
+        }
+        check_claims(&claims, self.layout.bit_vars() + 1)?;
+        self.queries.extend(masks.iter().map(|(_, l)| l.clone()).zip(queries));
+        self.claims.extend(claims);
+        self.next += 1;
+        Ok(proof)
+    }
+
+    /// Batch every claim to one point, open it, and open every mask value.
+    pub fn open(self, t: &mut BinTranscript) -> Result<ZkOpening, ZkSpineError<core::convert::Infallible>> {
+        if self.next != self.masks.len() || self.claims.is_empty() {
+            return Err(ZkSpineError::Masks);
+        }
+        let n = self.layout.bit_vars() + 1;
+        let eta = t.challenge_ext();
+        let (w, h) = batch_weights(&self.claims, eta);
+        let m: Vec<BinExt> = (0..1usize << n).map(|x| BinExt::from_bit((self.words[x / 64] >> (x % 64)) & 1 == 1)).collect();
+        let mut oracle = BatchOracle { m, w };
+        let (batch, rho) = zk_sumcheck::prove(h, &mut oracle, &vec![2; n], &self.batch_mask.0, LABEL_BATCH, t);
+        let mu = oracle.m[0];
+        t.absorb_ext(LABEL_MU, &[mu]);
+        let table_points: Vec<&[BinExt]> =
+            self.claims.iter().filter(|c| c.blind == Blinding::Table).map(|c| c.point.as_slice()).collect();
+        if !table_blinding_holds(&table_points, &rho) {
+            return Err(ZkSpineError::Blinding);
+        }
+        let table = self.bit.commitment();
+        let bit = zk_bitpcs::open(self.bit, &rho, mu, t).map_err(ZkSpineError::Bit)?;
+        let mut sparse = Vec::new();
+        for (layout, q) in &self.queries {
+            sparse.extend(sumcheck_queries(layout, q));
+        }
+        let batch_q = MaskQueries { point: rho.clone(), evals: batch.mask_evals.clone() };
+        sparse.extend(sumcheck_queries(&self.batch_mask.1, &batch_q));
+        let dense = dense_queries(&sparse, self.bank_vars).ok_or(ZkSpineError::Masks)?;
+        debug_assert!(sparse.iter().all(|q| self.bank.evaluate(q) == q.value));
+        let masks = self.bank_commitment.clone();
+        let mask_opening = zk_pcs::open(self.bank_state, &dense, t).map_err(ZkSpineError::Pcs)?;
+        Ok(ZkOpening { table, masks, batch, mu, bit, mask_opening })
+    }
+}
+
+pub struct ZkSpineVerifier {
+    layout: Layout,
+    shapes: Vec<Vec<Vec<usize>>>,
+    bank_vars: usize,
+    bank_layouts: Vec<Vec<MaskLayout>>,
+    batch_layout: MaskLayout,
+    next: usize,
+    claims: Vec<ZkClaim>,
+    queries: Vec<(MaskLayout, MaskQueries)>,
+}
+
+impl ZkSpineVerifier {
+    pub fn new(
+        layout: Layout,
+        shapes: &[Vec<Vec<usize>>],
+        opening: &ZkOpening,
+        statement: &[u8],
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSpineError<core::convert::Infallible>> {
+        let n = layout.bit_vars() + 1;
+        let mut slot = 0usize;
+        let bank_layouts: Vec<Vec<MaskLayout>> = shapes
+            .iter()
+            .map(|cop| {
+                cop.iter()
+                    .map(|degrees| {
+                        let (l, nx) = MaskLayout::at(slot, degrees);
+                        slot = nx;
+                        l
+                    })
+                    .collect()
+            })
+            .collect();
+        let (batch_layout, _) = MaskLayout::at(slot, &vec![2; n]);
+        t.absorb(LABEL_STATEMENT, statement);
+        t.absorb(LABEL_STATEMENT, &layout.descriptor());
+        t.absorb_digest(LABEL_ROOTS, &opening.table.0.root);
+        t.absorb_digest(LABEL_ROOTS, &opening.masks.root);
+        Ok(Self {
+            bank_vars: bank_vars(shapes, n),
+            layout,
+            shapes: shapes.to_vec(),
+            bank_layouts,
+            batch_layout,
+            next: 0,
+            claims: Vec::new(),
+            queries: Vec::new(),
+        })
+    }
+
+    pub fn run<C: ZkCoVerifier>(&mut self, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), ZkSpineError<C::Error>> {
+        let layouts = self.bank_layouts.get(self.next).ok_or(ZkSpineError::Masks)?.clone();
+        if c.mask_degrees(&self.layout) != self.shapes[self.next] {
+            return Err(ZkSpineError::Masks);
+        }
+        t.absorb(LABEL_RUN, &(self.next as u64).to_le_bytes());
+        let (claims, queries) = c.verify_zk(&self.layout, proof, t).map_err(ZkSpineError::Coprocessor)?;
+        if queries.len() != layouts.len() {
+            return Err(ZkSpineError::Masks);
+        }
+        check_claims(&claims, self.layout.bit_vars() + 1)?;
+        self.queries.extend(layouts.into_iter().zip(queries));
+        self.claims.extend(claims);
+        self.next += 1;
+        Ok(())
+    }
+
+    /// Check the batching, the table opening and the mask opening. Nothing a coprocessor
+    /// accepted is established before this returns `Ok`.
+    pub fn finish(self, opening: &ZkOpening, t: &mut BinTranscript) -> Result<(), ZkSpineError<core::convert::Infallible>> {
+        if self.next != self.shapes.len() || self.claims.is_empty() {
+            return Err(ZkSpineError::Masks);
+        }
+        let n = self.layout.bit_vars() + 1;
+        let eta = t.challenge_ext();
+        let (_, h) = batch_weights(&self.claims, eta);
+        let (rho, f_final, batch_q) =
+            zk_sumcheck::verify(h, &opening.batch, &vec![2; n], LABEL_BATCH, t).ok_or(ZkSpineError::Batch)?;
+        let mut w_rho = BinExt::ZERO;
+        let mut pow = BinExt::ONE;
+        for c in &self.claims {
+            w_rho += pow * eq_eval(&c.point, &rho);
+            pow *= eta;
+        }
+        if f_final != opening.mu * w_rho {
+            return Err(ZkSpineError::Batch);
+        }
+        t.absorb_ext(LABEL_MU, &[opening.mu]);
+        let table_points: Vec<&[BinExt]> =
+            self.claims.iter().filter(|c| c.blind == Blinding::Table).map(|c| c.point.as_slice()).collect();
+        if !table_blinding_holds(&table_points, &rho) {
+            return Err(ZkSpineError::Blinding);
+        }
+        let params = ZkBitParams::qrom_128(n).map_err(ZkSpineError::Pcs)?;
+        zk_bitpcs::verify(&params, &opening.table, &rho, opening.mu, &opening.bit, t).map_err(ZkSpineError::Bit)?;
+        let mut sparse = Vec::new();
+        for (layout, q) in &self.queries {
+            sparse.extend(sumcheck_queries(layout, q));
+        }
+        sparse.extend(sumcheck_queries(&self.batch_layout, &batch_q));
+        let dense = dense_queries(&sparse, self.bank_vars).ok_or(ZkSpineError::Masks)?;
+        zk_pcs::verify(&ZkPcsParams::qrom_128(self.bank_vars).map_err(ZkSpineError::Pcs)?, &opening.masks, &dense, &opening.mask_opening, t)
+            .map_err(ZkSpineError::Pcs)
+    }
+}

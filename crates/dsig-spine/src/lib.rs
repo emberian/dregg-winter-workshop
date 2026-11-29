@@ -35,6 +35,7 @@ pub mod piop;
 pub mod spine;
 pub mod twist;
 pub mod wiring;
+pub mod zk;
 
 pub use layout::{Layout, LayoutError, SegId, Segment};
 pub use spine::{Claim, CoProver, CoVerifier, SpineError, SpineOpening, SpineProver, SpineVerifier, Bits};
