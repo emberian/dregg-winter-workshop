@@ -100,6 +100,9 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             _ => return Err(format!("unknown --weaken {w}")),
         }
     }
+    if let Some(spec) = arg(args, "--lora") {
+        return lora_custodian(p, threads, &spec, t_off);
+    }
     let m = Layer0::load(&model_dir())?;
     let plan = layer::Plan::new(&m);
     // Preprocessing (input-independent, before the client's input exists): the public token count fixes the
@@ -674,6 +677,354 @@ fn client_main(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+// ------------------------------------------------------------------------------------------------------
+// Private LoRA delta `Y = X A B` in authenticated 3PC (`--lora-bench`)
+// ------------------------------------------------------------------------------------------------------
+
+/// Dealer of both matrix products, as for the pair-held matrix work in `layer::run_block`.
+const LORA_DEALER: usize = 0;
+
+fn parse_lora(spec: &str) -> Result<[usize; 4], String> {
+    let v: Vec<usize> = spec.split(',').map(|s| s.trim().parse::<usize>()).collect::<Result<_, _>>().map_err(|_| format!("bad --lora {spec:?}"))?;
+    let d: [usize; 4] = v.try_into().map_err(|_| format!("--lora wants T,K,R,N, got {spec:?}"))?;
+    if d.contains(&0) {
+        return Err(format!("--lora dimensions must be positive, got {spec:?}"));
+    }
+    Ok(d)
+}
+
+/// Custodian side of one private-LoRA call: receive 3-way additive shares of `X (T x K)`, `A (K x r)`,
+/// `B (r x N)`, authenticate them in one `auth3`, hand the dealer's shares to the pair, `XA = matmul_pair(X, A)`,
+/// `Y = matmul_pair(XA, B)` (dealer [`LORA_DEALER`] for both, so `XA` is already pair-held), one batched MAC
+/// check, then open `Y` and its MAC shares to the client. Nothing of the model checkpoint is loaded.
+fn lora_custodian(mut p: Party, threads: usize, spec: &str, t_off: Instant) -> Result<(), String> {
+    let [t, k, r, n] = parse_lora(spec)?;
+    let id = p.id;
+    let setup_ms = t_off.elapsed().as_secs_f64() * 1e3;
+    p.net.client.send(b"READY").map_err(|e| e.to_string())?;
+    let msg = p.net.client.recv().map_err(|e| e.to_string())?;
+    if msg.len() < 32 {
+        return Err("lora: short client input".into());
+    }
+    let hdr = dec_u64(&msg[..32]);
+    if hdr != [t as u64, k as u64, r as u64, n as u64] {
+        return Err(format!("lora: client input dims {hdr:?} do not match --lora {spec}"));
+    }
+    let (tk, kr, rn) = (t * k, k * r, r * n);
+    let body = dec_u64(&msg[32..]);
+    drop(msg);
+    if body.len() != tk + kr + rn {
+        return Err(format!("lora: client sent {} elements, expected {}", body.len(), tk + kr + rn));
+    }
+    let t_on = Instant::now();
+    p.net.set_stage("lora_auth3");
+    let all = p.auth3(&body);
+    drop(body);
+    p.net.set_stage("lora_to_pair");
+    let all = p.to_pair(&all, LORA_DEALER);
+    let (x, a, b) = (all.range(0..tk), all.range(tk..tk + kr), all.range(tk + kr..tk + kr + rn));
+    drop(all);
+    p.net.set_stage("lora_xa");
+    let xa = p.matmul_pair(LORA_DEALER, &[x], &[a], t, k, r, false).pop().unwrap();
+    p.net.set_stage("lora_xab");
+    let y = p.matmul_pair(LORA_DEALER, &[xa], &[b], t, r, n, false).pop().unwrap();
+    p.net.set_stage("lora_mac_check");
+    p.flush();
+    p.net.set_stage("lora_output");
+    let mut yv = y.v.clone();
+    if p.fire("output") {
+        yv[0] = fp61_add(yv[0], TAMPER_DELTA);
+    }
+    p.open_to_client("y", 0, &yv);
+    p.send_output_macs(&y);
+    let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
+    p.net.set_stage("done");
+    let lora_stages: Vec<(&String, &StageStat)> = p.net.stats.iter().filter(|(k, _)| k.starts_with("lora_")).collect();
+    let on: u64 = lora_stages.iter().map(|(_, s)| s.online_sent).sum();
+    let off: u64 = lora_stages.iter().map(|(_, s)| s.offline_sent).sum();
+    let rounds: u64 = lora_stages.iter().map(|(_, s)| s.rounds).sum();
+    let stages: Vec<String> = p
+        .net
+        .stats
+        .iter()
+        .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds))
+        .collect();
+    let peer = p.net.peer_bytes();
+    let json = format!(
+        "{{\"id\":{id},\"threads\":{threads},\"setup_ms\":{setup_ms:.1},\"online_ms\":{online_ms:.1},\"online_sent_total\":{on},\"offline_sent_total\":{off},\"rounds_total\":{rounds},\
+\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"checks\":{{\"mac\":{},\"sacrifice\":{}}},\"tamper\":{:?},\"tamper_fired\":{},\
+\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}}}",
+        p.mac_checked,
+        p.sacrificed,
+        p.reauthed,
+        p.checks.mac,
+        p.checks.sacrifice,
+        p.tamper.clone().unwrap_or_default(),
+        p.tamper_fired(),
+        peer.iter().map(|(s, r)| format!("{{\"sent\":{s},\"recv\":{r}}}")).collect::<Vec<_>>().join(","),
+        p.net.client.sent,
+        p.net.client.recv,
+        stages.join(","),
+    );
+    p.net.client.send(format!("STATS{json}").as_bytes()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+struct LoraRun {
+    /// From the first input byte sent to the client's MAC verdict on `Y`.
+    online_ms: f64,
+    /// Spawn to child exit.
+    wall_ms: f64,
+    mismatches: usize,
+    client_mac_ok: bool,
+    custodians: Vec<String>,
+}
+
+/// Numeric field `key` of a flat custodian stats object (first occurrence).
+fn json_num(s: &str, key: &str) -> f64 {
+    let pat = format!("\"{key}\":");
+    let i = s.find(&pat).unwrap_or_else(|| panic!("stats lack {key}")) + pat.len();
+    let e = s[i..].find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e')).map(|e| i + e).unwrap_or(s.len());
+    s[i..e].parse().unwrap_or_else(|_| panic!("stats {key} not numeric"))
+}
+
+/// INT8 matrix (`|v| <= 127`) from the client's private stream.
+fn int8_matrix(s: &mut Stream, len: usize) -> Vec<i64> {
+    (0..len).map(|_| s.below(255) as i64 - 127).collect()
+}
+
+/// Exact `X A B` over the integers (`|XAB| <= K r 127^3`, far inside `i64`).
+fn lora_reference(x: &[i64], a: &[i64], b: &[i64], [t, k, r, n]: [usize; 4]) -> Vec<i64> {
+    let mut xa = vec![0i64; t * r];
+    for i in 0..t {
+        let o = &mut xa[i * r..(i + 1) * r];
+        for p in 0..k {
+            let xv = x[i * k + p];
+            for (acc, &av) in o.iter_mut().zip(&a[p * r..(p + 1) * r]) {
+                *acc += xv * av;
+            }
+        }
+    }
+    let mut y = vec![0i64; t * n];
+    for i in 0..t {
+        let o = &mut y[i * n..(i + 1) * n];
+        for p in 0..r {
+            let v = xa[i * r + p];
+            for (acc, &bv) in o.iter_mut().zip(&b[p * n..(p + 1) * n]) {
+                *acc += v * bv;
+            }
+        }
+    }
+    y
+}
+
+/// One client + 3 custodian-process run of the private-LoRA call. `Err("CUSTODIAN_ABORT ...")` when a custodian
+/// aborts, `Err("CLIENT_MAC_REJECT")` when the client's output check fails and MAC checks are not weakened.
+fn lora_run(dims: [usize; 4], threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<LoraRun, String> {
+    let [t, k, r, n] = dims;
+    assert!((k * r) as f64 * 127f64.powi(3) < (P61 / 2) as f64, "|XAB| bound exceeds the signed Fp61 range");
+    // Client inputs and their exact product (not timed).
+    let mut rng = Stream::new(&urandom32(), "client/lora/values", 0);
+    let (xv, av, bv) = (int8_matrix(&mut rng, t * k), int8_matrix(&mut rng, k * r), int8_matrix(&mut rng, r * n));
+    let yref = lora_reference(&xv, &av, &bv, dims);
+    let mut s0 = Stream::new(&urandom32(), "client/lora/share0", 0);
+    let mut s1 = Stream::new(&urandom32(), "client/lora/share1", 0);
+    let total = t * k + k * r + r * n;
+    let mut sh: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::with_capacity(total));
+    for &v in xv.iter().chain(&av).chain(&bv) {
+        let (a, b) = (s0.fp(), s1.fp());
+        sh[0].push(a);
+        sh[1].push(b);
+        sh[2].push(fp61_sub(fp61_sub(fp_from_i128(v as i128), a), b));
+    }
+    drop((xv, av, bv));
+    let spec = format!("{t},{k},{r},{n}");
+    let dir = std::env::temp_dir().join(format!("b3p-lora-{}-{}", std::process::id(), urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let listener = UnixListener::bind(dir.join("client.sock")).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let t_wall = Instant::now();
+    let mut children: Vec<Child> = Vec::new();
+    for i in 0..3 {
+        let mut c = Command::new(&exe);
+        c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(["--lora", &spec, "--threads", &threads.to_string()]);
+        if let Some((class, who)) = tamper {
+            if who == i {
+                c.args(["--tamper", class]);
+            }
+        }
+        if let Some(w) = weaken {
+            c.args(["--weaken", w]);
+        }
+        children.push(c.spawn().map_err(|e| e.to_string())?);
+    }
+    let cleanup = |dir: &Path| {
+        for f in ["client.sock", "peer0.sock", "peer1.sock", "peer2.sock"] {
+            let _ = std::fs::remove_file(dir.join(f));
+        }
+        let _ = std::fs::remove_dir(dir);
+    };
+    // A custodian aborted: stop the processes this client started (by their own handles) and report it.
+    let abort = |children: &mut Vec<Child>, what: String| -> String {
+        let mut codes = Vec::new();
+        for c in children.iter_mut() {
+            if c.try_wait().ok().flatten().is_none() {
+                let _ = c.kill();
+            }
+            codes.push(c.wait().map(|s| s.code()).unwrap_or(None));
+        }
+        cleanup(&dir);
+        format!("CUSTODIAN_ABORT ({what}) exit codes {codes:?}")
+    };
+    let mut links: Vec<Option<Link>> = vec![None, None, None];
+    for _ in 0..3 {
+        let (s, _) = listener.accept().map_err(|e| e.to_string())?;
+        let mut l = Link::new(s).map_err(|e| e.to_string())?;
+        let id = l.recv().map_err(|e| e.to_string())?[0] as usize;
+        links[id] = Some(l);
+    }
+    let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
+    for l in links.iter_mut() {
+        match l.recv() {
+            Ok(m) if m == b"READY" => {}
+            Ok(_) => return Err(abort(&mut children, "custodian sent something other than READY".into())),
+            Err(e) => return Err(abort(&mut children, format!("before READY: {e}"))),
+        }
+    }
+    let t_online = Instant::now();
+    for (i, l) in links.iter_mut().enumerate() {
+        let mut msg = enc_u64(&[t as u64, k as u64, r as u64, n as u64]);
+        msg.extend_from_slice(&enc_u64(&sh[i]));
+        if let Err(e) = l.send(&msg) {
+            return Err(abort(&mut children, format!("input send: {e}")));
+        }
+    }
+    drop(sh);
+    let recv_all = |links: &mut Vec<Link>| -> Result<Vec<Vec<u8>>, String> { links.iter_mut().map(|l| l.recv().map_err(|e| e.to_string())).collect() };
+    let ys = match recv_all(&mut links) {
+        Ok(m) => m,
+        Err(e) => return Err(abort(&mut children, format!("output: {e}"))),
+    };
+    let mut y_field = vec![0u64; t * n];
+    for m in &ys {
+        let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
+        if &m[4..4 + tl] != b"y" {
+            return Err(abort(&mut children, "unexpected opening tag".into()));
+        }
+        let sv = dec_u64(&m[8 + tl..]);
+        if sv.len() != t * n {
+            return Err(abort(&mut children, format!("output share has {} elements, expected {}", sv.len(), t * n)));
+        }
+        for (acc, v) in y_field.iter_mut().zip(sv) {
+            *acc = fp61_add(*acc, v);
+        }
+    }
+    let macs = match recv_all(&mut links) {
+        Ok(m) if m.iter().all(|x| x.starts_with(b"MACS")) => m,
+        Ok(_) => return Err(abort(&mut children, "expected MACS".into())),
+        Err(e) => return Err(abort(&mut children, format!("MACS: {e}"))),
+    };
+    let client_mac_ok = client_mac_check(&y_field, &macs);
+    let online_ms = t_online.elapsed().as_secs_f64() * 1e3;
+    let stats = match recv_all(&mut links) {
+        Ok(m) if m.iter().all(|x| x.starts_with(b"STATS")) => m.iter().map(|x| String::from_utf8_lossy(&x[5..]).to_string()).collect::<Vec<_>>(),
+        Ok(_) => return Err(abort(&mut children, "expected STATS".into())),
+        Err(e) => return Err(abort(&mut children, format!("STATS: {e}"))),
+    };
+    for c in children.iter_mut() {
+        let st = c.wait().map_err(|e| e.to_string())?;
+        if !st.success() {
+            cleanup(&dir);
+            return Err(format!("custodian exited with {st}"));
+        }
+    }
+    let wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
+    cleanup(&dir);
+    let mismatches = y_field.iter().zip(&yref).filter(|(&f, &e)| fp_signed(f) != e as i128).count();
+    let checked = !weaken.unwrap_or("").split(',').any(|w| w == "mac");
+    if checked && !client_mac_ok {
+        return Err("CLIENT_MAC_REJECT".into());
+    }
+    Ok(LoraRun { online_ms, wall_ms, mismatches, client_mac_ok, custodians: stats })
+}
+
+/// `--lora-bench`: the private LoRA delta `Y = X A B` (all three secret) in the malicious-secure 3PC, per shape,
+/// with exact-integer correctness, the client's MAC check, per-custodian bytes and rounds, and the two teeth.
+fn lora_bench_main(args: &[String]) -> Result<(), String> {
+    let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
+    let json_path = arg(args, "--json").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/lora_3pc_bench.json"));
+    let configs: Vec<[usize; 4]> = match arg(args, "--lora-configs") {
+        Some(s) => s.split(';').map(parse_lora).collect::<Result<_, _>>()?,
+        None => vec![[1, 3584, 32, 1024], [16, 3584, 32, 1024], [128, 3584, 32, 1024], [512, 3584, 32, 1024], [1, 17408, 32, 5120], [512, 17408, 32, 5120]],
+    };
+    let tooth_dims = match arg(args, "--lora-tooth") {
+        Some(s) => parse_lora(&s)?,
+        None => [16, 3584, 32, 1024],
+    };
+    let per_cust = |run: &LoraRun, key: &str| -> Vec<f64> { run.custodians.iter().map(|c| json_num(c, key)).collect() };
+    let mut rows = Vec::new();
+    println!("{:>4} {:>6} {:>3} {:>5} {:>10} {:>38} {:>38} {:>12} {:>5}", "T", "K", "r", "N", "online ms", "online sent per custodian (B)", "offline sent per custodian (B)", "rounds", "mism");
+    for dims in &configs {
+        let [t, k, r, n] = *dims;
+        let run = lora_run(*dims, threads, None, None)?;
+        assert_eq!(run.mismatches, 0, "honest LoRA run {dims:?}: reconstructed Y differs from the exact i128 product");
+        assert!(run.client_mac_ok, "honest LoRA run {dims:?}: client MAC check failed");
+        let (on, off, rd) = (per_cust(&run, "online_sent_total"), per_cust(&run, "offline_sent_total"), per_cust(&run, "rounds_total"));
+        let f = |v: &[f64]| v.iter().map(|x| format!("{x:.0}")).collect::<Vec<_>>().join("/");
+        println!("{t:>4} {k:>6} {r:>3} {n:>5} {:>10.1} {:>38} {:>38} {:>12} {:>5}", run.online_ms, f(&on), f(&off), f(&rd), run.mismatches);
+        // Computed, not measured: payload bytes per call that fixed weights would no longer move if `A` and `B`
+        // were authenticated, pair-held and Beaver-masked once (mask reused, `F_A = A - mask_A` and
+        // `F_B = B - mask_B` opened once). Frame headers are excluded.
+        let w = 8 * (k * r + r * n) as u64;
+        let save_on = [w + 2 * w, w + w, w + w]; // auth3 (each) + to_pair (dealer 0) / F openings (pair 1, 2)
+        let save_off = [w, 0, 0]; // dealer's MAC corrections for the weight masks
+        rows.push(format!(
+            "{{\"T\":{t},\"K\":{k},\"r\":{r},\"N\":{n},\"online_ms\":{:.1},\"wall_ms\":{:.1},\"mismatches\":{},\"client_mac_ok\":{},\
+\"online_sent_per_custodian\":[{}],\"offline_sent_per_custodian\":[{}],\"rounds_per_custodian\":[{}],\
+\"computed_weight_reuse_savings_not_measured\":{{\"online_payload_bytes_per_custodian\":[{}],\"offline_payload_bytes_per_custodian\":[{}]}},\"custodians\":[{}]}}",
+            run.online_ms,
+            run.wall_ms,
+            run.mismatches,
+            run.client_mac_ok,
+            f(&on).replace('/', ","),
+            f(&off).replace('/', ","),
+            f(&rd).replace('/', ","),
+            save_on.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","),
+            save_off.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","),
+            run.custodians.join(","),
+        ));
+    }
+    // Teeth: custodian 1 is the leading pair holder of dealer 0, so it opens a wrong share of `E = X - mask` in
+    // the first product. Real checks must abort; with `--weaken mac` (custodian and client MAC checks off) the
+    // run must complete with a wrong Y.
+    let fired = |r: &LoraRun| r.custodians.iter().any(|c| c.contains("\"tamper_fired\":true"));
+    let strong = lora_run(tooth_dims, threads, Some(("matmul_open", 1)), None);
+    let weak = lora_run(tooth_dims, threads, Some(("matmul_open", 1)), Some("mac"));
+    let strong_aborts = matches!(&strong, Err(e) if e.starts_with("CUSTODIAN_ABORT"));
+    let (weak_ok, weak_fired, weak_mism, weak_client_mac) = match &weak {
+        Ok(w) => (true, fired(w), w.mismatches, Some(w.client_mac_ok)),
+        Err(_) => (false, false, 0, None),
+    };
+    let tooth = strong_aborts && weak_ok && weak_fired && weak_mism > 0;
+    println!("tooth matmul_open (custodian 1) at {tooth_dims:?}: real checker {}, weakened (-mac) {} with {weak_mism} wrong Y entries (fired {weak_fired}; client MAC check, not enforced, says {weak_client_mac:?}) -> {}", match &strong { Err(e) => format!("REJECTS ({e})"), Ok(_) => "ACCEPTS".into() }, if weak_ok { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
+    let [tt, tk, tr, tn] = tooth_dims;
+    let json = format!(
+        "{{\n\"benchmark\":\"lora_3pc_bench\",\n\"computation\":\"Y = X A B over Fp61, X (T x K), A (K x r), B (r x N) all secret, random INT8 entries (|v| <= 127), exact integer check\",\n\
+\"protocol\":\"3 custodian OS processes over UnixStream, at most one actively malicious, abort; one auth3 of all inputs, to_pair to custodians 1,2 (dealer 0), matmul_pair(X,A) then matmul_pair(XA,B) with dealer 0 (dealt MACs, triple sacrifice), one batched MAC check, open Y and MAC shares to the client\",\n\
+\"threads_per_custodian\":{threads},\n\
+\"notes\":[\"online_ms runs from the first input byte sent to the client MAC verdict and includes the dealer generating and sending its matrix-Beaver correlations inline (matmul_pair does not preprocess them); offline_sent counts those correlation bytes\",\"bytes are bytes written by each custodian to its peers, including 8-byte frame headers; client link bytes are in custodians[].client_bytes\",\"rounds are Mesh::round() counts per custodian (one per online exchange it takes part in); on one machine over Unix sockets there is no network latency, so add rounds x RTT for a network\",\"matmul_pair masks and opens F = A - mask_A and F = B - mask_B on every call and auth3/to_pair move A and B every call; computed_weight_reuse_savings_not_measured is the payload those would no longer cost with weights authenticated and masked once (computed from the shapes, not measured)\",\"matmul_pair evaluates each single-head product on one thread (par_map over heads only), so --threads does not speed these shapes up\"],\n\
+\"runs\":[\n{}\n],\n\
+\"tooth_matmul_open\":{{\"T\":{tt},\"K\":{tk},\"r\":{tr},\"N\":{tn},\"deviating_custodian\":1,\"deviation\":\"wrong share of E = X - mask in the first matrix Beaver opening\",\"real_checker_outcome\":{:?},\"real_checker_aborts\":{strong_aborts},\"weakened_check_disabled\":\"mac\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_wrong_y_entries\":{weak_mism},\"weakened_client_mac_check_unenforced\":{},\"weakened_outcome\":{:?},\"tooth\":{tooth}}}\n}}\n",
+        rows.join(",\n"),
+        strong.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into()),
+        weak_client_mac.map(|b| b.to_string()).unwrap_or("null".into()),
+        weak.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into()),
+    );
+    std::fs::write(&json_path, json).map_err(|e| e.to_string())?;
+    println!("wrote {}", json_path.display());
+    if tooth { Ok(()) } else { Err("lora bench: matmul_open lacks its tooth".into()) }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let res = if args.iter().any(|a| a == "--custodian") {
@@ -682,6 +1033,8 @@ fn main() {
         let dir = PathBuf::from(arg(&args, "--dir").unwrap());
         let threads = arg(&args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(3);
         modeb::miner_main(&dir, &model_dir(), threads)
+    } else if args.iter().any(|a| a == "--lora-bench") {
+        lora_bench_main(&args)
     } else {
         client_main(&args)
     };
