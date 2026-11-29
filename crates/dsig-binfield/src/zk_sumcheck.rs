@@ -46,7 +46,7 @@
 //! [XZZPS19] Xie, Zhang, Zhang, Papamanthou, Song. Libra. CRYPTO 2019.
 
 use dsig_field::Field;
-use dsig_field::poly::interpolate_at;
+use dsig_field::poly::{horner, interpolate_at};
 use dsig_field::sumcheck::{decode_round_evals, encode_round_evals};
 
 use crate::ext::BinExt;
@@ -57,10 +57,6 @@ use crate::transcript::BinTranscript;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Char2Mask {
     pub polys: Vec<Vec<BinExt>>,
-}
-
-fn horner(poly: &[BinExt], x: BinExt) -> BinExt {
-    poly.iter().rev().fold(BinExt::ZERO, |acc, &c| acc * x + c)
 }
 
 impl Char2Mask {
@@ -481,7 +477,7 @@ mod tests {
         let mut polys = Vec::with_capacity(n);
         for k in 0..n {
             let diff: Vec<BinExt> = w[k].iter().zip(&w2[k]).map(|(&a, &b)| (a + b) * rho_inv).collect();
-            let mut coeffs = node_evals_to_coeffs(&diff);
+            let mut coeffs = dsig_field::poly::interpolate_coeffs(&diff);
             let pinv = prefix.inverse();
             coeffs.iter_mut().for_each(|c| *c *= pinv);
             if k + 1 < n {
@@ -491,32 +487,6 @@ mod tests {
             prefix *= point[k];
         }
         Char2Mask { polys }
-    }
-
-    /// Coefficients from evaluations at nodes `0..=d` (Lagrange, small `d`).
-    fn node_evals_to_coeffs(evals: &[BinExt]) -> Vec<BinExt> {
-        let n = evals.len();
-        let xs: Vec<BinExt> = (0..n).map(|i| BinExt::domain_node(i as u64)).collect();
-        let mut out = vec![BinExt::ZERO; n];
-        for i in 0..n {
-            // basis_i(X) = prod_{j != i} (X - x_j) / (x_i - x_j)
-            let mut poly = vec![BinExt::ONE];
-            let mut den = BinExt::ONE;
-            for j in (0..n).filter(|&j| j != i) {
-                let mut next = vec![BinExt::ZERO; poly.len() + 1];
-                for (d, &c) in poly.iter().enumerate() {
-                    next[d + 1] += c;
-                    next[d] += c * xs[j];
-                }
-                poly = next;
-                den *= xs[i] + xs[j];
-            }
-            let s = evals[i] * den.inverse();
-            for (o, c) in out.iter_mut().zip(poly) {
-                *o += s * c;
-            }
-        }
-        out
     }
 
     /// #tooth: Libra's additive mask `sum_k g_k(x_k)` in characteristic 2 leaves the first round's

@@ -149,8 +149,8 @@
 //! | component | implementation | simulator theorem |
 //! |---|---|---|
 //! | masked integer round | [`crate::bitz_bridge::masked_round`] | `bitz_masked_round_abort_distance` |
-//! | char-2 sumcheck mask | open | open |
-//! | GKR layer masks | open | open |
+//! | char-2 sumcheck mask | `dsig_binfield::zk_sumcheck` | `char2_masked_sumcheck_simulator_bijection` |
+//! | GKR layer masks | [`crate::bitz_gkr::prove_zk`] | open |
 //! | leaf reductions with blinding cells | open | open |
 //! | zero-knowledge BaseFold, mask oracle | open | [Dia25, Thm. 4.3] (paper) |
 //! | ring-switch lane blinding | open | span bound (paper) |
