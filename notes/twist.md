@@ -599,3 +599,91 @@ Limits of the present crate, all OPEN:
 * Not zero-knowledge: `BinPcs` is not hiding and the sum-check messages are unmasked.
 * Cells are 64-bit words. Nothing in the argument depends on the width, but narrower cells are
   not a parameter.
+
+## 8. Zero knowledge (design; not implemented)
+
+The protocol above is not zero-knowledge: it sends evaluations of witness columns at random
+points (`word_evals`, `orth_lhs`, `link_evals`, the final evaluations of each sum-check) and
+unmasked round messages. This section fixes the zero-knowledge variant `prove_zk` /
+`verify_zk` for one-bit digits (`d = log K`), the configuration the semantic zkVM uses; one-hot
+digits follow the same pattern with more terms and are not designed yet.
+
+### 8.1 Ingredients
+
+* **Blinded columns.** Every committed column `C` gets a top variable `b`: `C'(x, 0) = C(x)`,
+  and `C'(x, 1)` is uniform bits that no relation reads. The hiding bit-table commitment
+  (`dsig_binfield::zk_bitpcs`) opens a claim `C'~(z, z_b)` with `z_b != 0` by revealing values
+  of the form `(1 + z_b) D + z_b beta`, with `beta` a `GF(2)`-linear functional of the blinding
+  bits; they are uniform when the functionals span (`blinding_spans`).
+* **Masked sum-checks.** Every sum-check runs through `dsig_binfield::zk_sumcheck`: its
+  transcript depends on the witness only through the claimed sum `H` and the final value
+  `f(r)` (`ZkSumcheckChar2.char2_masked_sumcheck_simulator_bijection`). The mask queries are
+  returned to the caller, which opens them with its mask commitment, absorbed before Twist's
+  first challenge.
+* **Zero-checks with the factor `1 + b`.** A pointwise identity `D(k, j) = 0` is proved as
+  `sum_{k, j, b} (1 + b) eq(r', j) D'(k, j, b) = 0`. Over the Boolean cube the factor keeps only
+  `b = 0`, so the identity checked is the original one, the claimed sum is the public constant
+  0, and the final point carries a uniform `b*`.
+
+### 8.2 Protocol (one-bit digits)
+
+Columns: the address bit columns `ra_b'`, `wa_b'`, the word columns `rv'`, `wv'`, `inc'`, all
+with the variable `b`. No new column.
+
+1. The verifier draws `r'` and `g`. Nothing is sent before the first sum-check.
+2. **First sum-check** (masked) over `(k, j, b)`, `kappa + tau + 1` rounds, claimed sum 0:
+
+       sum (1 + b) eq(r', j) [ (prod_i ra_i'(k_i, j, b) + g prod_i wa_i'(k_i, j, b)) Val'(k, j, b)
+                                + Z_0(k) (rv'^(j, b) + g (wv'^(j, b) + inc'^(j, b))) ]
+
+   `Z_0(k) = prod_b (1 + k_b)` keeps the `k`-independent terms from being summed `2^kappa`
+   times (which is 0 here). At `b = 0` this is `(R) + g (W)` summed against `eq(r', .)`; the
+   `rv` term moves from the claimed sum into the summand, which is why no word value is sent.
+   Degrees: 2 per address round, `d + 2` per cycle round, `d + 2` in the `b` round. It ends at
+   `(r_addr, r_cycle, b*)` with the prover's `ra_i'~`, `wa_i'~` (digit form, as in 4.2), the
+   words `rv'^`, `wv'^`, `inc'^` at `(r_cycle, b*)`, and `v = Val'~(r_addr, r_cycle, b*)`.
+3. **The virtual `Val'`.** Its `b = 0` half is the memory, `Init(k) + sum_{j' < j} wa(k, j')
+   inc(j')`. Its `b = 1` half, which the first sum-check never reads (factor `1 + b`), is defined
+   as `Init(k) + sum_{j' < j} inc'(j', 1)`: the increment column's own blinding word. Then
+
+       v = Init~(r_addr) + (1 + b*) S_0 + b* N,   N = sum_j' inc'^(j', 1) LT~(j', r_cycle),
+
+   and `N` is a `GF(2)`-linear functional of `inc`'s blinding bits, so `v` is uniform whenever
+   that functional spans jointly with `inc`'s other revealed functionals. (A product
+   `wa'(., 1) inc'(., 1)` there instead would make `v` quadratic in blinding bits, outside the
+   bijection argument.)
+4. **Second sum-check** (masked) over `(j', beta)`, `tau + 1` rounds, claimed sum
+   `v + Init~(r_addr)`:
+
+       sum eq(b*, beta) LT~(j', r_cycle) inc'^(j', beta) [ (1 + beta) prod_i wa_i'~(x_i, j', beta) + beta ]
+
+   which is `(1 + b*) S_0 + b* N` by the definition in 3. Degrees `d + 2` per cycle round,
+   `d + 3` in the `beta` round. It ends at `(r_2, beta*)` with `wa_i'~` and `inc'^` there.
+5. **Lane reduction** (masked) of the word claims `rv'^, wv'^, inc'^` at `(r_cycle, b*)` and
+   `inc'^` at `(r_2, beta*)`, as in 4.2, ending at a lane point `l`.
+6. Output: the digit claims at `(r_cycle, b*)` and `(r_2, beta*)`, the lane claims at
+   `(l, r_cycle, b*)` and `(l, r_2, beta*)`, and the three sets of mask queries.
+
+Soundness is that of section 4 plus the `b` rounds: one more round of degree `d + 2` and one of
+degree `d + 3`, and the masked sum-checks' own terms (the mask commitment's binding and the
+`rho` challenge, `zk_sumcheck` module documentation).
+
+### 8.3 Why it is zero-knowledge, and the span condition
+
+The view is: three masked sum-check transcripts, the prover's final values, and what the
+caller's openings reveal. The masked transcripts are simulated from `(H, f(r))` of each; `H_1 = 0`
+is public, `f_1`, `H_2 = v + Init~`, `f_2`, `H_3`, `f_3` are functions of the final values and
+public coins. The final values are, for every column, `GF(2)`-linear functionals of that column's
+blinding bits scaled by `b*` or `beta*` (both nonzero except with probability `2 / 2^320`), and
+`v`, whose blinding part is `b* N` with `N` a functional of `inc`'s blinding bits. Blinding bits
+of different columns are independent. So the view is simulatable whenever, for each column, the
+`GF(2)`-linear map from its blinding bits to all its revealed functionals is onto. For `inc` with
+the hiding opening's 64 lanes per claim, the functionals of lane `u`'s blinding bits are
+`eq(r_cycle, .)`, `eq(r_2, .)` and `LT~(., r_cycle)`: rank 960 out of the segment's `T` blinding
+bits per lane, so `T >= 960` is necessary and the prover checks the rank at run time, refusing
+(costing completeness, never hiding) when it fails. In particular a 32-cycle trace cannot be
+proved in zero knowledge this way; the address bit columns, whose low six variables are cycle
+bits, need `T / 64 >= 640` per lane for two claim points.
+
+OPEN: implementation, tests (an accepting simulated transcript; soundness teeth in the masked
+mode), the one-hot variant, and a Lean statement of the simulator.
