@@ -122,7 +122,7 @@ theorem ruleAxiom_rel {s s' : Store} {hs' : List Term} {concl : Term} {th : Thm}
 theorem ruleDefineConst_rel {s s' : Store} {name : OTName} {rhs : Term}
     {res : CProv × Thm × DefTag} (hs : StoreOk s) (ht : TmIn s [] rhs)
     (h : ruleDefineConst name rhs s = .ok res s') :
-    StoreOk s' ∧ Ext s s' ∧ res.1 = .def rhs ∧ ThmOk s' res.2.1 := by
+    StoreOk s' ∧ Ext s s' ∧ res.1 = .def rhs ∧ CdefWF rhs ∧ ThmOk s' res.2.1 := by
   unfold ruleDefineConst at h
   by_cases hc₁ : (!(collectFree rhs).isEmpty) = true
   · rw [if_pos hc₁] at h
@@ -135,10 +135,12 @@ theorem ruleDefineConst_rel {s s' : Store} {name : OTName} {rhs : Term}
       obtain ⟨_, _, hthrow, _⟩ := bind_ok h
       exact (throw_ok hthrow).elim
     · rw [if_neg hc₂] at h
+      have hwf : CdefWF rhs := cdefWF_of_checks hs ht (by simpa using hc₁) (by simpa using hc₂)
       obtain ⟨cTm, s₁, hint, k₁⟩ := bind_ok h
       clear h
       obtain ⟨hs₁, e₁, hci, hck⟩ := internTm_rel hs
-        (kind := .const name (.def rhs) rhs.typeOf) ⟨ht.1, typeOf_image hs ht.1, instE_def _ _⟩ hint
+        (kind := .const name (.def rhs) rhs.typeOf) ⟨⟨ht.1, hwf⟩, typeOf_image hs ht.1, instE_def _ _⟩
+        hint
       obtain ⟨eq, s₂, heq, k₂⟩ := bind_ok k₁
       clear k₁
       obtain ⟨hs₂, e₂, hei, _, hee, _⟩ := mkEq_rel hs₁ hci (e₁.tm _ ht.1) heq
@@ -153,13 +155,13 @@ theorem ruleDefineConst_rel {s s' : Store} {name : OTName} {rhs : Term}
         rw [eraseTm_kind hck]
         rfl
       rw [hce, typeOf_const hck] at hee
-      refine ⟨hs₃, e₁₃, rfl, thmOk_finish hs₃ (D := []) (fun _ hm => by cases hm)
+      refine ⟨hs₃, e₁₃, rfl, hwf, thmOk_finish hs₃ (D := []) (fun _ hm => by cases hm)
         (e₃.tm _ hei) (fun _ ha => by cases ha) ?_ ?_ (fun _ he => by cases he)
         (fun _ hm => by cases hm)⟩
       · intro d hd
         simp only [List.mem_singleton] at hd
         subst hd
-        exact ⟨e₁₃.tm _ ht.1, cdefWF_of_checks hs ht (by simpa using hc₁) (by simpa using hc₂)⟩
+        exact ⟨e₁₃.tm _ ht.1, hwf⟩
       · obtain ⟨w⟩ := ht.2
         refine Deriv.ax _ _ ?_ ?_ (fun _ hm => by cases hm)
         · rw [hee]

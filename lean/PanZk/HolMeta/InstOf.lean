@@ -67,6 +67,19 @@ theorem tySubstList_σ0 : (ts : List HolType) → tySubstList σ0 (eraseTyList t
 end
 
 
+/-- Every type variable in the type of a constant, a free variable or a
+binder of the term satisfies `P`. The annotation on a bound index is not
+covered; in a closed well-typed term it is a binder's type. -/
+def TyIn (P : String → Prop) (t : Term) : Prop :=
+  leafAll (fun _ _ ty => tyVarsAll P ty) (fun _ ty => tyVarsAll P ty) (tyVarsAll P) t
+
+/-- What `defineConst` checks about its right-hand side, on the erased term:
+it is closed and well typed, and the type variables of its constants, free
+variables and binders are among its type's. -/
+def CdefWF (rhs : Term) : Prop :=
+  closedTm (eraseTm rhs) ∧ Nonempty (Wt [] (eraseTm rhs) (eraseTy rhs.typeOf)) ∧
+    ∀ P : String → Prop, tyVarsAll P (eraseTy rhs.typeOf) → TyIn P (eraseTm rhs)
+
 /-- The generic type of a constant, on erased provenances. -/
 def genTyE (name : OTName) : CProv → Option HolType
   | .def r => some r.typeOf

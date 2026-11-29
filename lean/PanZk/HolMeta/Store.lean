@@ -65,7 +65,7 @@ def TyProvOk (s : Store) : TyProv → Prop
 
 def CProvOk (s : Store) : CProv → Prop
   | .undef => True
-  | .def rhs => tmImage s rhs
+  | .def rhs => tmImage s rhs ∧ CdefWF rhs
   | .abs _ p => TyProvOk s p
   | .rep _ p => TyProvOk s p
 
@@ -86,7 +86,7 @@ theorem TyProvOk.mono {s s' : Store} (h : Ext s s') : {p : TyProv} → TyProvOk 
 
 theorem CProvOk.mono {s s' : Store} (h : Ext s s') : {p : CProv} → CProvOk s p → CProvOk s' p
   | .undef, _ => trivial
-  | .def rhs, hp => h.tm rhs hp
+  | .def rhs, hp => ⟨h.tm rhs hp.1, hp.2⟩
   | .abs _ _, hp => TyProvOk.mono h hp
   | .rep _ _, hp => TyProvOk.mono h hp
 
@@ -131,7 +131,7 @@ theorem cProvKey_inj {s : Store} (hs : StoreOk s) :
   | .undef, .undef, _, _, _ => rfl
   | .def p, .def q, hp, hq, h => by
     simp only [cProvKey, CProvKey.def.injEq] at h
-    rw [hs.inv.tmUniq p q hp hq h]
+    rw [hs.inv.tmUniq p q hp.1 hq.1 h]
   | .abs n p, .abs m q, hp, hq, h => by
     simp only [cProvKey, CProvKey.abs.injEq] at h
     rw [h.1, tyProvKey_inj hs hp hq h.2]
@@ -403,7 +403,7 @@ theorem erase_inj_aux {s : Store} (hs : StoreOk s) : ∀ N : Nat,
           reduceCtorEq] at he
       · rfl
       · simp only [CProv.def.sizeOf_spec] at hsz
-        rw [ihTm _ _ (by omega) hp hq he]
+        rw [ihTm _ _ (by omega) hp.1 hq.1 he]
       · simp only [CProv.abs.sizeOf_spec] at hsz
         rw [he.1, ihTP _ _ (by omega) hp hq he.2]
       · simp only [CProv.rep.sizeOf_spec] at hsz
