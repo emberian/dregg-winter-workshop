@@ -442,4 +442,142 @@ theorem repVal_coh {tname : OTName} {tprov : TyProv} {T₁ T₂ : HolType}
 
 end Coh
 
+section CohMain
+
+variable (B : DBase) {S : Nat} (hS : 1 < S) {o₁ o₂ : Oracle} (h₁ : AgreeBelow B S o₁)
+  (h₂ : AgreeBelow B S o₂) (V₁ V₂ : NeVar) (σ : String → HolType) {X : String → Prop}
+  (hX : ∀ v, X v → semTy V₁.1 (opOf o₁) (σ v) = V₂.1 v)
+
+/-- Coherence for every constant definition below `N`. -/
+def HDefs (N : Nat) : Prop :=
+  ∀ (r : Term) (n : OTName) (τ : String → HolType), sizeOf r < N → sizeOf r < S → CdefE r →
+    DOk r → TyGood S X (tySubst τ r.typeOf) →
+    HEq ((defModel (arModel B o₁ V₁)).const n (.def r) (tySubst σ (tySubst τ r.typeOf)))
+      ((defModel (arModel B o₂ V₂)).const n (.def r) (tySubst τ r.typeOf))
+
+theorem genArgs_good {τ : String → HolType} {G : HolType} {ws : List String}
+    (hG : tyVarsAll (fun v => TyGood S X (τ v)) G →
+      tyVarsAllList (fun v => TyGood S X (τ v)) (tvars ws))
+    (hT : TyGood S X (tySubst τ G)) : ∀ v, v ∈ ws → TyGood S X (τ v) :=
+  tyVarsAllList_tvars _ ws (hG (tyGood_vars_of_inst G hT))
+
+include h₁ h₂ hX in
+theorem tvars_carrier {τ : String → HolType} {ws : List String}
+    (hgood : ∀ v, v ∈ ws → TyGood S X (τ v)) :
+    semTyList V₁.1 (opOf o₁) (tySubstList (tyComp τ σ) (tvars ws)) =
+      semTyList V₂.1 (opOf o₂) (tySubstList τ (tvars ws)) := by
+  rw [semTyList_inst_tvars, semTyList_inst_tvars]
+  refine List.map_congr_left fun v hv => ?_
+  show semTy V₁.1 (opOf o₁) (tySubst σ (τ v)) = _
+  exact carrier_coh B h₁ h₂ V₁ V₂ σ hX _ (hgood v hv)
+
+include hS h₁ h₂ hX in
+/-- The coherence theorem, given coherence of the definitions below `N`. -/
+theorem coh_terms (N : Nat) (hdefs : HDefs B (S := S) (o₁ := o₁) (o₂ := o₂) V₁ V₂ σ (X := X) N) :
+    {Γ : List HolType} → {t : Term} → {ty : HolType} → (w : Wt Γ t ty) → TGood S N X t →
+    (∀ x, x ∈ Γ → TyGood S X x) →
+    (ρ₁ : Env V₁.1 (opOf o₁) (Γ.map (tySubst σ))) → (ρ₂ : Env V₂.1 (opOf o₂) Γ) →
+    EnvR V₁ V₂ σ Γ ρ₁ ρ₂ →
+    HEq (denote (defModel (arModel B o₁ V₁)) ρ₁ (instWtR σ w))
+      (denote (defModel (arModel B o₂ V₂)) ρ₂ w)
+  | Γ, _, _, .bvar _ i ty _ h, _, _, ρ₁, ρ₂, hρ => by
+    simp only [instWtR, denote]
+    exact envGet_rel V₁ V₂ σ Γ ρ₁ ρ₂ hρ i ty h _
+  | _, _, _, .fvar _ n ty _, hl, _, _, _, _ =>
+    dfltVal_heq V₁ V₂ (carrier_coh B h₁ h₂ V₁ V₂ σ hX ty hl)
+  | _, _, _, .const _ n p ty _, hl, _, _, _, _ => by
+    have hcar := carrier_coh B h₁ h₂ V₁ V₂ σ hX ty hl.1
+    simp only [instWtR, denote]
+    cases p with
+    | undef =>
+      exact B.coh V₁ V₂ _ _ _ _ σ n ty hl.2.1
+        (tyAll_mono (fun U hU => carrier_coh B h₁ h₂ V₁ V₂ σ hX U hU) ty (tyGood_all ty hl.1))
+    | «def» r =>
+      obtain ⟨τ, hτ⟩ := hl.2.1
+      subst hτ
+      obtain ⟨hrN, hrS, hcd, hdok⟩ := hl.2.2
+      exact hdefs r n τ hrN hrS hcd hdok hl.1
+    | abs tname tprov =>
+      show HEq (absVal o₁ V₁ tname tprov (tySubst σ ty)) (absVal o₂ V₂ tname tprov ty)
+      have hd : ∀ As, o₁ tname tprov As = o₂ tname tprov As := fun As => by
+        have hs : sizeOf tprov < S := hl.2.2
+        rw [h₁ _ _ _ hs, h₂ _ _ _ hs]
+      cases tprov with
+      | undef => exact dfltVal_heq V₁ V₂ hcar
+      | «def» q ws =>
+        obtain ⟨τ, hτ⟩ := hl.2.1
+        subst hτ
+        refine absVal_coh V₁ V₂ hcar ?_ hd
+        rw [tySubst_comp]
+        have hgood := genArgs_good (S := S) (X := X) (G := arrowAt 0 (firstArg q.typeOf)
+          (.mk 0 (.op tname (.def q ws) (tvars ws)))) (ws := ws) (fun h => h.2.1) hl.1
+        simp only [absArgs, tySubst, tySubstList, arrowAt, HolType.kind, Option.map_some]
+        exact congrArg some (tvars_carrier B h₁ h₂ V₁ V₂ σ hX hgood)
+    | rep tname tprov =>
+      show HEq (repVal o₁ V₁ tname tprov (tySubst σ ty)) (repVal o₂ V₂ tname tprov ty)
+      have hd : ∀ As, o₁ tname tprov As = o₂ tname tprov As := fun As => by
+        have hs : sizeOf tprov < S := hl.2.2
+        rw [h₁ _ _ _ hs, h₂ _ _ _ hs]
+      cases tprov with
+      | undef => exact dfltVal_heq V₁ V₂ hcar
+      | «def» q ws =>
+        obtain ⟨τ, hτ⟩ := hl.2.1
+        subst hτ
+        refine repVal_coh V₁ V₂ hcar ?_ hd
+        rw [tySubst_comp]
+        have hgood := genArgs_good (S := S) (X := X) (G := arrowAt 0
+          (.mk 0 (.op tname (.def q ws) (tvars ws))) (firstArg q.typeOf)) (ws := ws)
+          (fun h => h.1) hl.1
+        simp only [repArgs, tySubst, tySubstList, arrowAt, HolType.kind, Option.map_some]
+        exact congrArg some (tvars_carrier B h₁ h₂ V₁ V₂ σ hX hgood)
+  | Γ, _, _, .app _ _ _ dom cod iArr _ wf wa, hl, hΓ, ρ₁, ρ₂, hρ => by
+    have hfg := (tyGood_arrow hS _ _ _).mp (wt_tyGood hS wf hl.1 hΓ)
+    simp only [instWtR, denote]
+    exact heq_app (carrier_coh B h₁ h₂ V₁ V₂ σ hX dom hfg.1)
+      (carrier_coh B h₁ h₂ V₁ V₂ σ hX cod hfg.2)
+      (coh_terms N hdefs wf hl.1 hΓ ρ₁ ρ₂ hρ) (coh_terms N hdefs wa hl.2 hΓ ρ₁ ρ₂ hρ)
+  | Γ, _, _, .abs _ _ bty cod iArr _ wb, hl, hΓ, ρ₁, ρ₂, hρ => by
+    have hΓ' : ∀ x, x ∈ bty :: Γ → TyGood S X x := fun x hx => by
+      cases hx with
+      | head => exact hl.1
+      | tail _ hx => exact hΓ x hx
+    have hcod := wt_tyGood hS wb hl.2 hΓ'
+    simp only [instWtR, denote]
+    exact heq_fun (carrier_coh B h₁ h₂ V₁ V₂ σ hX bty hl.1)
+      (carrier_coh B h₁ h₂ V₁ V₂ σ hX cod hcod) fun v v' hv =>
+        coh_terms N hdefs wb hl.2 hΓ' (envWith _ v ρ₁) (envWith _ v' ρ₂) ⟨hv, hρ⟩
+
+include hS h₁ h₂ hX in
+/-- Coherence of every constant definition, by induction on its size. -/
+theorem coh_defs : ∀ N, HDefs B (S := S) (o₁ := o₁) (o₂ := o₂) V₁ V₂ σ (X := X) N := by
+  intro N
+  induction N with
+  | zero => intro r _ _ h; omega
+  | succ N ih =>
+    intro r n τ hN hrS hcd hdok hT
+    obtain ⟨_, ⟨wr⟩, hcov⟩ := hcd
+    have ds₁ := dval_spec (arModel B o₁ V₁) wr hcov (tyComp τ σ)
+    have hT₁ : HEq (dval (arModel B o₁ V₁) r (tySubst σ (tySubst τ r.typeOf)))
+        (dval (arModel B o₁ V₁) r (tySubst (tyComp τ σ) r.typeOf)) := by
+      rw [tySubst_comp]
+    have ds₂ := dval_spec (arModel B o₂ V₂) wr hcov τ
+    have hmono : HDefs B (S := S) (o₁ := o₁) (o₂ := o₂) V₁ V₂ σ (X := X) (sizeOf r) :=
+      fun r' n' τ' h' => ih r' n' τ' (by omega)
+    have hterm := coh_terms B hS h₁ h₂ V₁ V₂ σ hX (sizeOf r) hmono (instWtR τ wr)
+      (tgood_inst hT hrS hcov hdok) (fun _ h => by cases h) () () trivial
+    have mid := denote_heq_of_eq (defModel (arModel B o₁ V₁)) (tmTySubst_comp τ σ r)
+      (tySubst_comp τ σ _) (instWtR σ (instWtR τ wr)) (instWtR (tyComp τ σ) wr) ()
+    exact hT₁.trans (ds₁.trans (mid.symm.trans (hterm.trans ds₂.symm)))
+
+include hS h₁ h₂ hX in
+/-- A good term's instance by `σ`, at `V₁`, has the value the term has at
+`V₂`, when each variable's carrier at `V₂` is its image's at `V₁`. -/
+theorem coherence {N : Nat} {t : Term} {ty : HolType} (w : Wt [] t ty) (ht : TGood S N X t) :
+    HEq (denote (defModel (arModel B o₁ V₁)) (Γ := []) () (instWtR σ w))
+      (denote (defModel (arModel B o₂ V₂)) (Γ := []) () w) :=
+  coh_terms B hS h₁ h₂ V₁ V₂ σ hX N (coh_defs B hS h₁ h₂ V₁ V₂ σ hX N) w ht
+    (fun _ h => by cases h) () () trivial
+
+end CohMain
+
 end PanZk.HolMeta
