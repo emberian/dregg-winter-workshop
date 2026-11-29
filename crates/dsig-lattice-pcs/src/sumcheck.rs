@@ -4,7 +4,8 @@
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
 use dsig_field::par;
-use dsig_field::poly::{fold_into, horner, interpolate_coeffs};
+use dsig_field::poly::fold_into;
+use dsig_field::sumcheck::{multivariate_message, reduce_round};
 use dsig_field::transcript::Transcript;
 
 use crate::ring64::{RING_DIM, Ring64Coeff, fp_from_signed};
@@ -208,7 +209,7 @@ pub fn prove_opening_sumcheck(
         combine,
     );
     let r = send(tr, evals);
-    let mut w: Vec<Ext5> = par::map_range(w_base.len() / 2, 4096, |j| {
+    let w: Vec<Ext5> = par::map_range(w_base.len() / 2, 4096, |j| {
         r.mul_base(w_base[2 * j + 1] - w_base[2 * j]) + Ext5::from_base(w_base[2 * j])
     });
     let mut scratch = Vec::new();
@@ -217,31 +218,21 @@ pub fn prove_opening_sumcheck(
         fold_swap(&mut eq_tau, &mut scratch, r);
     }
 
+    // Rounds 1..: the engine's kernel on `(w, eq_eval[, eq_tau])`.
+    let degree = if has_p4 { 4 } else { 3 };
+    let mut tables = if has_zero { vec![w, eq_eval, eq_tau] } else { vec![w, eq_eval] };
+    let summand = |v: &[Ext5]| terms.summand(v[0], v[1], if has_zero { v[2] } else { Ext5::ZERO });
     for _ in 1..num_vars {
-        let evals = par::fold_range(
-            w.len() / 2,
-            2048,
-            || [Ext5::ZERO; 5],
-            |mut acc, j| {
-                for &t in pts {
-                    let tf = Ext5::from_u64(t as u64);
-                    let wt = w[2 * j] + tf * (w[2 * j + 1] - w[2 * j]);
-                    let et = eq_eval[2 * j] + tf * (eq_eval[2 * j + 1] - eq_eval[2 * j]);
-                    let tt = if has_zero { eq_tau[2 * j] + tf * (eq_tau[2 * j + 1] - eq_tau[2 * j]) } else { Ext5::ZERO };
-                    acc[t] += terms.summand(wt, et, tt);
-                }
-                acc
-            },
-            combine,
-        );
+        let m = multivariate_message(&tables, degree, &summand);
+        let mut evals = [Ext5::ZERO; 5];
+        evals[0] = m[0];
+        evals[2..=degree].copy_from_slice(&m[1..]);
         let r = send(tr, evals);
-        fold_swap(&mut w, &mut scratch, r);
-        fold_swap(&mut eq_eval, &mut scratch, r);
-        if has_zero {
-            fold_swap(&mut eq_tau, &mut scratch, r);
+        for tab in &mut tables {
+            fold_swap(tab, &mut scratch, r);
         }
     }
-    (msgs, eval4, point, w[0])
+    (msgs, eval4, point, tables[0][0])
 }
 
 /// Replay the opening sumcheck; returns `(final claim, point)`. `eval4` must be empty unless the
@@ -257,16 +248,14 @@ pub fn verify_opening_sumcheck(
     let has_p4 = !eval4.is_empty();
     for (rnd, msg) in msgs.iter().enumerate() {
         tr.absorb_ext(b"akita/sc_round", &msg.0);
-        let p1 = claim - msg.0[0];
-        let coeffs = if has_p4 {
+        let mut sent = msg.0.to_vec();
+        if has_p4 {
             let e4 = eval4[rnd];
             tr.absorb_ext(b"akita/sc_p4", &[e4]);
-            interpolate_coeffs(&[msg.0[0], p1, msg.0[1], msg.0[2], e4])
-        } else {
-            interpolate_coeffs(&[msg.0[0], p1, msg.0[1], msg.0[2]])
-        };
+            sent.push(e4);
+        }
         let r = tr.challenge_ext();
-        claim = horner(&coeffs, r);
+        claim = reduce_round(claim, &sent, sent.len(), r).expect("a round message has three or four values");
         point.push(r);
     }
     (claim, point)
