@@ -381,7 +381,7 @@ fn rerun_ghash_from(tr: &mut Aes128GcmTrace, from: usize, z: u128) {
     let (mut z, mut v, mut w) = (z, tr.gh[from].v, tr.gh[from].w);
     for r in from..tr.x.len() / 16 * GH_STEPS {
         let (i, j) = (r / GH_STEPS, r % GH_STEPS);
-        if j == 0 {
+        if j == 0 && r > from {
             (z, v, w) = (0, h, z);
         }
         let xi = u128::from_be_bytes(tr.x[16 * i..16 * i + 16].try_into().expect("16 bytes"));
@@ -411,8 +411,10 @@ fn tooth_wrong_ghash_product_byte_rejected() {
     // the multiplicities are computed from it. The one violated relation is gate `gh_z5` on
     // row 200.
     let mut tr = honest.clone();
-    rerun_ghash_from(&mut tr, 201, honest.gh[201].zp);
-    assert_eq!(tr, honest);
+    for from in [201, 128] {
+        rerun_ghash_from(&mut tr, from, honest.gh[from].zp);
+        assert_eq!(tr, honest);
+    }
     let z = tr.gh[201].zp ^ (1 << 80);
     tr.gh[200].z = z.to_be_bytes().map(|b| Fp::new(b as u64));
     rerun_ghash_from(&mut tr, 201, z);
