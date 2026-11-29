@@ -23,6 +23,7 @@ import PanZk.HolMeta.HolLogic
 import PanZk.HolMeta.Diaconescu
 import PanZk.HolMeta.SelectModel
 import PanZk.HolMeta.Relabel
+import PanZk.HolMeta.LinkSem
 import PanZk.HolMeta.Teeth
 import PanZk.HolMeta.Erase
 import PanZk.HolMeta.InstOf
