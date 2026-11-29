@@ -237,7 +237,7 @@ covered by this tooth.) -/
 
 /-- The Johnson schedule without its initial out-of-domain sample fails the term check. -/
 #tooth shippedJ_without_ood0_fails :
-    shippedJ.all (fun p => !termsOk { p.2 with ood0 := p.2.ood0 - 1 }) = true := by decide +kernel
+    shippedJ.all (fun p => !termsOk (fewerOod0 p.2)) = true := by decide +kernel
 
 /-- The budget is not enough for 129 bits: the envelope at the budget exceeds `2^-129`. -/
 #tooth shipped_envelope_fails_at_129_bits :
@@ -248,7 +248,7 @@ covered by this tooth.) -/
 /-- The Johnson and Johnson-linear schedules do not pass under the unique-decoding analysis:
 their bounds rest on the Johnson-regime claims, not on `BCIKS20_Thm1_4_UniqueDecoding`. -/
 #tooth shippedJ_and_JL_fail_as_uniqueDecoding :
-    (shippedJ ++ shippedJL).all (fun p => !check { p.2 with regime := .uniqueDecoding }) = true := by
+    (shippedJ ++ shippedJL).all (fun p => !check (asRegime .uniqueDecoding p.2)) = true := by
   decide +kernel
 
 /-- `slackNum` is the least numerator over `10^6` that is at least `2^0.023`. -/

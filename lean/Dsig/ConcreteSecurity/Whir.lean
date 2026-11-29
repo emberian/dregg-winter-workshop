@@ -1,4 +1,5 @@
 import Dsig.ConcreteSecurity.Frac
+import Dsig.ConcreteSecurity.Counting
 
 /-!
 # WHIR schedules: round-by-round error terms as exact fractions
@@ -30,6 +31,12 @@ codes, the WHIR protocol and quantum adversaries are not modelled in this develo
 Each formula is transcribed from the module documentation of `schedule.rs`, which cites the
 papers; none is checked against the papers here. `Unmodelled.zero` shows only that the hypotheses
 are jointly consistent.
+
+Related, not linked: `Dsig.Piop.Core` defines round-by-round errors of its own public-coin
+protocols as counts (`schwartzZippel_roots_le_deg` and the `RatProb` errors built on it), and
+`Dsig.Crypto.StraightLineExtractor` proves an agreement-count bound for polynomials. `Unmodelled`
+is not connected to either. The one term proved from a count here is the query term
+(`query_term_count`).
 
 Square roots: the Johnson regimes use `sqrt rho`. Here `sLo` and `sHi` are fractions with
 `sLo^2 ≤ rho ≤ sHi^2`, and the analysis distance is `1 - sHi (1 + j / 1024)`, at most the
@@ -217,6 +224,17 @@ def rads (s : Schedule) : List Rad := s.rounds.map (radOf s.regime)
 
 /-- The calculator's round-by-round terms. -/
 def terms (s : Schedule) : List Frac := termsWith s (rads s)
+
+/-- **The query term as a count.** Of the `n^t` ways to draw `t` query positions from a domain
+of `n` points, exactly `a^t` land in an agreement set of `a` points every time; when
+`a / n ≤ theta` that is at most a `theta^t` fraction. This is the `(1 - delta)^t` of
+`shiftTerm` and `finalTerm` for a word at relative distance at least `delta = 1 - theta` from
+the code; the rest of those terms is covered by `ACFY24_Thm5_2_RbrTerms`, not by this count. -/
+theorem query_term_count (n t : Nat) (agree : Nat → Bool) (theta : Frac)
+    (h : (List.range n).countP agree * theta.den ≤ theta.num * n) :
+    (words n t).countP (fun w => w.all agree) * theta.den ^ t ≤ theta.num ^ t * n ^ t := by
+  rw [countP_all_words, ← Nat.mul_pow, ← Nat.mul_pow]
+  exact Nat.pow_le_pow_left h t
 
 /-! ## The envelopes -/
 
@@ -513,6 +531,12 @@ def fewerQueries (s : Schedule) (i : Nat) : Schedule :=
 /-- One out-of-domain sample fewer after round `i`. -/
 def fewerOod (s : Schedule) (i : Nat) : Schedule :=
   { s with rounds := mapNth (fun r => { r with oodNext := r.oodNext - 1 }) i s.rounds }
+
+/-- One initial out-of-domain sample fewer. -/
+def fewerOod0 (s : Schedule) : Schedule := { s with ood0 := s.ood0 - 1 }
+
+/-- The same protocol data analysed in another regime. -/
+def asRegime (regime : Regime) (s : Schedule) : Schedule := { s with regime := regime }
 
 /-- Every round with one query fewer fails the term check. -/
 def queriesTight (s : Schedule) : Bool :=
