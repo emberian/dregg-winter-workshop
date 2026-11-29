@@ -226,4 +226,113 @@ theorem bit_of_bool {z : Int} (h0 : 0 ≤ z) (h1 : z < 2287828610704211969)
         rw [this]; rfl
       · exact absurd (Nat.le_of_dvd hpos hd) (by omega)
 
+/-! ## LinMem buses -/
+
+/-- The tuples a term contributes: one per row whose multiplicity is `1`. -/
+theorem linmemTermCollect_mem {d : CanonicalDescriptor} {pub : PublicAssign d} {w : WitnessAssign d}
+    {term : EmitLinMemTerm} {tups : List (List Fp61)}
+    (h : linmemTermCollect d pub w term = some tups) :
+    ∃ t, d.tables.find? (fun t => t.name == term.table) = some t ∧
+      ∀ tup, tup ∈ tups ↔ ∃ r, r < 1 <<< t.logRows ∧
+        evalEmitExpr (evalEmitColAt pub w t r) term.multiplicity = Fp61.ofNat 1 ∧
+        tup = evalEmitTuple (evalEmitColAt pub w t r) term.tuple := by
+  unfold linmemTermCollect at h
+  cases ht : d.tables.find? (fun t => t.name == term.table) with
+  | none => rw [ht] at h; cases h
+  | some t =>
+    rw [ht] at h
+    refine ⟨t, rfl, fun tup => ?_⟩
+    simp only at h
+    split at h
+    · injection h with h
+      subst h
+      simp only [List.mem_map, List.mem_filter, List.mem_range, beq_iff_eq]
+      constructor
+      · rintro ⟨r, ⟨hr, hm⟩, rfl⟩; exact ⟨r, hr, hm, rfl⟩
+      · rintro ⟨r, hr, hm, rfl⟩; exact ⟨r, ⟨hr, hm⟩, rfl⟩
+    · cases h
+
+theorem collectLinMemOp_mem {d : CanonicalDescriptor} {pub : PublicAssign d} {w : WitnessAssign d}
+    (op : String) : ∀ (terms : List EmitLinMemTerm) (all : List (List Fp61)),
+      collectLinMemOp d pub w op terms = some all →
+      (∀ term ∈ terms, ∃ tups, linmemTermCollect d pub w term = some tups) ∧
+      ∀ tup, tup ∈ all ↔ ∃ term ∈ terms, term.op = op ∧
+        ∃ tups, linmemTermCollect d pub w term = some tups ∧ tup ∈ tups
+  | [], all, h => by
+    simp only [collectLinMemOp, Option.some.injEq] at h
+    subst h
+    exact ⟨fun _ hm => absurd hm List.not_mem_nil, fun tup => by simp⟩
+  | term :: rest, all, h => by
+    unfold collectLinMemOp at h
+    cases h1 : linmemTermCollect d pub w term with
+    | none => rw [h1] at h; cases h
+    | some tups =>
+      cases h2 : collectLinMemOp d pub w op rest with
+      | none => rw [h1, h2] at h; cases h
+      | some restTups =>
+        rw [h1, h2] at h
+        obtain ⟨ihSome, ihMem⟩ := collectLinMemOp_mem op rest restTups h2
+        refine ⟨fun tm hm => ?_, fun tup => ?_⟩
+        · rcases List.mem_cons.mp hm with rfl | hm
+          · exact ⟨tups, h1⟩
+          · exact ihSome tm hm
+        · by_cases hop : term.op = op
+          · have hb : (term.op == op) = true := beq_iff_eq.mpr hop
+            simp only [hb, ite_true, Option.some.injEq] at h
+            subst h
+            rw [List.mem_append, ihMem tup]
+            constructor
+            · rintro (ht | ⟨tm, hm, ho, tu, hc, hi⟩)
+              · exact ⟨term, List.mem_cons_self, hop, tups, h1, ht⟩
+              · exact ⟨tm, List.mem_cons_of_mem _ hm, ho, tu, hc, hi⟩
+            · rintro ⟨tm, hm, ho, tu, hc, hi⟩
+              rcases List.mem_cons.mp hm with rfl | hm
+              · rw [h1] at hc; injection hc with hc; subst hc; exact Or.inl hi
+              · exact Or.inr ⟨tm, hm, ho, tu, hc, hi⟩
+          · have hb : (term.op == op) = false := beq_eq_false_iff_ne.mpr hop
+            simp only [hb, Bool.false_eq_true, ite_false, Option.some.injEq] at h
+            subst h
+            rw [ihMem tup]
+            constructor
+            · rintro ⟨tm, hm, ho, tu, hc, hi⟩
+              exact ⟨tm, List.mem_cons_of_mem _ hm, ho, tu, hc, hi⟩
+            · rintro ⟨tm, hm, ho, tu, hc, hi⟩
+              rcases List.mem_cons.mp hm with rfl | hm
+              · exact absurd ho hop
+              · exact ⟨tm, hm, ho, tu, hc, hi⟩
+
+/-- **Every popped tuple was pushed.** On a satisfied bus, a row of a pop term with multiplicity
+`1` has the tuple of some row of some push term with multiplicity `1`. -/
+theorem linmemBus_pop_pushed {d : CanonicalDescriptor} {pub : PublicAssign d} {w : WitnessAssign d}
+    {b : EmitLinMemBus} (hs : linmemBusSat d pub w b = true)
+    {popT : EmitLinMemTerm} (hmem : popT ∈ b.terms) (hop : popT.op = "pop") {t : EmitTable}
+    (ht : d.tables.find? (fun t => t.name == popT.table) = some t) (r : Nat)
+    (hr : r < 1 <<< t.logRows)
+    (hm : evalEmitExpr (evalEmitColAt pub w t r) popT.multiplicity = Fp61.ofNat 1) :
+    ∃ pushT ∈ b.terms, pushT.op = "push" ∧
+      ∃ t', d.tables.find? (fun t => t.name == pushT.table) = some t' ∧
+        ∃ r', r' < 1 <<< t'.logRows ∧
+          evalEmitExpr (evalEmitColAt pub w t' r') pushT.multiplicity = Fp61.ofNat 1 ∧
+          evalEmitTuple (evalEmitColAt pub w t r) popT.tuple =
+            evalEmitTuple (evalEmitColAt pub w t' r') pushT.tuple := by
+  obtain ⟨pushes, pops, hpush, hpopc, hcnt, _⟩ := linmemBusSat_sound_counts hs
+  obtain ⟨hsome, hpops⟩ := collectLinMemOp_mem "pop" b.terms pops hpopc
+  obtain ⟨_, hpushes⟩ := collectLinMemOp_mem "push" b.terms pushes hpush
+  obtain ⟨tups, htups⟩ := hsome popT hmem
+  obtain ⟨t0, ht0, hmemT⟩ := linmemTermCollect_mem htups
+  rw [ht] at ht0
+  injection ht0 with ht0
+  subst ht0
+  let tup := evalEmitTuple (evalEmitColAt pub w t r) popT.tuple
+  have hin : tup ∈ pops :=
+    (hpops tup).mpr ⟨popT, hmem, hop, tups, htups, (hmemT tup).mpr ⟨r, hr, hm, rfl⟩⟩
+  have hin' : tup ∈ pushes := by
+    have h1 : 0 < pops.count tup := List.count_pos_iff.mpr hin
+    rw [← hcnt tup] at h1
+    exact List.count_pos_iff.mp h1
+  obtain ⟨pushT, hpm, hpo, ptups, hpc, hpi⟩ := (hpushes tup).mp hin'
+  obtain ⟨t', ht', hmemP⟩ := linmemTermCollect_mem hpc
+  obtain ⟨r', hr', hm', he⟩ := (hmemP tup).mp hpi
+  exact ⟨pushT, hpm, hpo, t', ht', r', hr', hm', he⟩
+
 end Dsig.Ir.IntReflect
