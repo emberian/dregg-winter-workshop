@@ -97,9 +97,6 @@ impl TwistCo {
                 };
                 layout.position(seg, bit + 64 * cycle)
             }
-            // Columns of wide address digits, which `TwistCo::new` refuses.
-            #[allow(unreachable_patterns)]
-            other => panic!("no {other:?} column with one-bit address digits"),
         }
     }
 
@@ -149,8 +146,6 @@ impl TwistCo {
             ColumnId::Rv => layout.lift(self.rv, &claim.point),
             ColumnId::Wv => layout.lift(self.wv, &claim.point),
             ColumnId::Inc => layout.lift(self.inc, &claim.point),
-            #[allow(unreachable_patterns)]
-            _ => return Err(TwistError::Shape),
         };
         Ok((point, claim.value))
     }
