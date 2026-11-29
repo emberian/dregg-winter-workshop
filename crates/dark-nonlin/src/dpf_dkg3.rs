@@ -43,16 +43,24 @@ pub const ROLE_B: usize = 1;
 pub const ROLE_H: usize = 2;
 const S: usize = VDPF_LEAF_SLOTS;
 
-static DKG_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+thread_local! {
+    static DKG_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+}
 
-/// Worker threads for the per-gate local work of the helper and the evaluators (default `1`).
+/// Worker threads for the per-gate local work of the helper or evaluator running on **this** thread (default
+/// `1`). Per calling thread, so concurrent runs (tests, the three roles of [`run_local`]) do not share it.
 pub fn set_threads(n: usize) {
-    DKG_THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    DKG_THREADS.with(|c| c.set(n.max(1)));
+}
+
+/// The value [`set_threads`] gave this thread.
+pub fn threads() -> usize {
+    DKG_THREADS.with(|c| c.get())
 }
 
 /// `(0..n).map(f)` on [`set_threads`] scoped threads, results in order.
 fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let th = DKG_THREADS.load(std::sync::atomic::Ordering::Relaxed).min(n.max(1));
+    let th = threads().min(n.max(1));
     if th <= 1 {
         return (0..n).map(f).collect();
     }
@@ -1165,16 +1173,20 @@ pub struct LocalSeeds {
 #[allow(clippy::type_complexity)]
 pub fn run_local_with(sh: Shape, base: u64, n: usize, sd: LocalSeeds, check: bool, tamper: Option<&mut (dyn FnMut(&mut Vec<u8>, &mut Vec<u8>) + Send)>) -> (Result<Vec<GateShare>, DkgAbort>, Result<Vec<GateShare>, DkgAbort>, [Traffic; 3]) {
     let [mut ca, mut cb, mut chh] = mem_mesh();
+    let th = threads();
     std::thread::scope(|s| {
         let ta = s.spawn(move || {
+            set_threads(th);
             let out = run_evaluator(&mut ca, &AesGgm::new(), sh, base, n, Seeds::A { own: sd.a, with_h: sd.ah, with_peer: sd.ab, mac_key_share: sd.ka }, check);
             (out, ca.traffic)
         });
         let tb = s.spawn(move || {
+            set_threads(th);
             let out = run_evaluator(&mut cb, &AesGgm::new(), sh, base, n, Seeds::B { own: sd.b, with_h: sd.bh, with_peer: sd.ab, mac_key_share: sd.kb }, check);
             (out, cb.traffic)
         });
-        let th = s.spawn(move || {
+        let thh = s.spawn(move || {
+            set_threads(th);
             match tamper {
                 Some(f) => run_helper_with(&mut chh, sh, base, n, &sd.ah, &sd.bh, Some(f)),
                 None => run_helper(&mut chh, sh, base, n, &sd.ah, &sd.bh),
@@ -1183,7 +1195,7 @@ pub fn run_local_with(sh: Shape, base: u64, n: usize, sd: LocalSeeds, check: boo
         });
         let (oa, tra) = ta.join().unwrap();
         let (ob, trb) = tb.join().unwrap();
-        let trh = th.join().unwrap();
+        let trh = thh.join().unwrap();
         (oa, ob, [tra, trb, trh])
     })
 }
@@ -1374,6 +1386,58 @@ mod tests {
                 highs.insert(u >> sh.ring_bits());
             }
             assert!(highs.len() >= n - 1, "high parts repeat");
+        }
+    }
+
+    fn same_shares(x: &[GateShare], y: &[GateShare]) -> bool {
+        x.len() == y.len() && x.iter().zip(y).all(|(p, q)| (&p.key, p.r_share, p.r_fp, p.u_fp, p.u_mac_base) == (&q.key, q.r_share, q.r_fp, q.u_fp, q.u_mac_base))
+    }
+
+    /// Serial and parallel generation agree byte for byte (keys, mask shares, `u`, MAC base, every role's
+    /// traffic), for the verified-spline shape the 3-process preprocessing uses, with the sacrifice on; and the result
+    /// is a correct correlation (the dealer's keys for the same mask and payload). Tooth: another own seed for A gives
+    /// different material, so the equality is not vacuous.
+    #[test]
+    fn parallel_and_serial_preprocessing_agree() {
+        use crate::aes_ggm::vdpf_gen;
+        let g = AesGgm::new();
+        for &base_sh in &SHAPES[..2] {
+            let sh = Shape { mac_payload: true, u_hi_bits: 60 - base_sh.ring_bits(), ..base_sh };
+            let sd = seeds(70);
+            let n = 300;
+            set_threads(1);
+            let (sa, sb, st) = run_local(sh, 11, n, sd);
+            set_threads(5);
+            let (pa, pb, pt) = run_local(sh, 11, n, sd);
+            assert_eq!(threads(), 5);
+            assert!(same_shares(&sa, &pa) && same_shares(&sb, &pb), "shape {sh:?}: parallel differs from serial");
+            for r in 0..3 {
+                assert_eq!((st[r].sent_bytes, st[r].sent_msgs), (pt[r].sent_bytes, pt[r].sent_msgs), "role {r} traffic");
+            }
+            let k = fp61_add(sd.ka, sd.kb);
+            let rmask = (1u64 << sh.ring_bits()) - 1;
+            let kk = 1usize << sh.k_bits;
+            for gi in 0..n {
+                let r = (pa[gi].r_share as u64 + pb[gi].r_share as u64) & rmask;
+                let alpha = (kk - (r >> sh.frac_bits) as usize) & (kk - 1);
+                let r_low = r & ((1 << sh.frac_bits) - 1);
+                let mut beta = vec![1u64; sh.payload_len];
+                for m in 1..beta.len() {
+                    beta[m] = fp61_mul(beta[m - 1], r_low);
+                }
+                let kb: Vec<u64> = beta.iter().map(|&b| fp61_mul(k, b)).collect();
+                beta.extend(kb);
+                let (k0, k1) = vdpf_gen(&g, sh.k_bits, alpha, &beta, pa[gi].key.root_seed, pb[gi].key.root_seed);
+                assert_eq!((&pa[gi].key, &pb[gi].key), (&k0, &k1));
+                assert_eq!(fp61_add(pa[gi].u_mac_base, pb[gi].u_mac_base), fp61_mul(k, fp61_add(pa[gi].u_fp, pb[gi].u_fp)));
+            }
+            // Tooth: another own seed for A gives other material, so the equality above is not vacuous.
+            let (oa, _, _) = run_local(sh, 11, n, LocalSeeds { a: seeds(71).a, ..sd });
+            assert!(!same_shares(&oa, &pa), "tooth: a different own seed must change the material");
+            // The A-B seed only fixes the sacrifice challenges: the material does not depend on it.
+            let (ca, _, _) = run_local(sh, 11, n, LocalSeeds { ab: seeds(71).ab, ..sd });
+            assert!(same_shares(&ca, &pa));
+            set_threads(1);
         }
     }
 
