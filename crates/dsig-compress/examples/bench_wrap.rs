@@ -117,6 +117,53 @@ fn main() {
             kib(sizes.opening),
             kib(sizes.total()),
         );
+        // The verifier's stages, timed one by one on the same transcript (single run).
+        {
+            use dsig_binfield::BinExt;
+            use dsig_lattice_pcs::params::ColumnKind;
+            use dsig_lattice_pcs::verifier::verify_open_linear;
+            let mut t = BinTranscript::new(b"bench");
+            t.absorb(b"dsig-compress/params", &params.descriptor());
+            let root_bytes = decoded.root.to_wire_bytes();
+            let t0 = Instant::now();
+            let claims = dsig_keccak_gkr::verify(Variant::Keccak24, instances, &root_bytes, &decoded.gkr, &mut t).unwrap();
+            let gkr_ms = ms(t0);
+            let (mut out_pt, mut in_pt) = (claims[0].point.clone(), claims[1].point.clone());
+            out_pt.push(BinExt::ONE);
+            in_pt.push(BinExt::ZERO);
+            let z = t.challenge_exts(params.bit_vars);
+            t.absorb_ext(b"extra", &[extra_v]);
+            let claims: Vec<BinClaim> = vec![(out_pt, claims[0].value), (in_pt, claims[1].value), (z, extra_v)];
+            let t0 = Instant::now();
+            let (point, value) = dsig_compress::verify_batch(&claims, &decoded.batch, &mut t).unwrap();
+            let batch_ms = ms(t0);
+            let t0 = Instant::now();
+            let form = dsig_compress::verify_bridge(&point, value, params.bridge_l1, &decoded.bridge, &mut t).unwrap();
+            let bridge_ms = ms(t0);
+            let mut weight_ms = 0.0;
+            let t0 = Instant::now();
+            verify_open_linear(
+                &params.akita,
+                &decoded.root,
+                |z| {
+                    let t1 = Instant::now();
+                    let w = form.weight_at(z);
+                    weight_ms = ms(t1);
+                    w
+                },
+                form.value,
+                ColumnKind::Bit,
+                None,
+                &decoded.opening,
+                t.inner_mut(),
+            )
+            .unwrap();
+            let open_ms = ms(t0) - weight_ms;
+            println!(
+                "           verifier stages: gkr {gkr_ms:.1} + batch {batch_ms:.1} + bridge parity {bridge_ms:.1} + bridge weight {weight_ms:.1} + lattice opening {open_ms:.1} ms; LaBRADOR witness {} rings",
+                params.akita.shape.labrador_witness_len(ColumnKind::Bit),
+            );
+        }
         let o = &decoded.opening;
         let lab = &o.labrador;
         let commits = lab.initial_blocks.len() + lab.rounds.iter().map(|r| r.next_blocks.as_ref().map_or(0, Vec::len)).sum::<usize>();
