@@ -10,7 +10,6 @@ import Hfhss.VectorSplineAndOneHot
 import Hfhss.C127OutputSwitch
 import Hfhss.ThreeCustodianNoise
 import Hfhss.AuthenticatedShares
-import Hfhss.ReceiverRerandomisation
 import Hfhss.ActiveFhe
 import Hfhss.VerifiedGates
 import Hfhss.ValidationLiftAndRounding
