@@ -514,7 +514,8 @@ fn dark_forward(
     rep.enc_party_ms.push(enc_d_ms);
     rep.wan("custodians_to_miner_ct_down", ct_d.wan_upload_bytes());
     let t13 = Instant::now();
-    let out_d = mine_and_settle5(&ct_d, &c.w_d, &c.planes_d, epoch + 1);
+    // The down projection's block extends the gate/up block: its sigma is derived from that block's hash.
+    let out_d = mine_and_settle5_on(&ct_d, &c.w_d, &c.planes_d, Some(&out_gu.block), out_gu.block.template.coinbase);
     rep.stage("miner_down_total", ms_since(t13));
     rep.wan("miner_to_custodians_y5_down", out_d.stats.download_y5_bytes);
     rep.wan("public_settlement_claim_down", out_d.stats.settle_claim_z_bytes + out_d.stats.proof_cbor_bytes);
