@@ -45,8 +45,11 @@ for `eta = sqrt rho * j / 1024`, with `rho^(3/2)` replaced by the smaller `rho *
 -/
 
 -- OPEN: not covered by this file or by `WhirShipped`:
---  * The WHIR protocol and its compiled argument are not modelled; every bound on
---    `Unmodelled.rbr`, `qrom`, `rom` rests on the named hypotheses. Reed-Solomon codes are
+--  * The link from `Unmodelled.rbr`, `qrom`, `rom` to the protocol: no model of the WHIR
+--    verifier or of its compiled argument defines them, and `ACFY24_Thm5_2_RbrTerms`,
+--    `CDHZ25_QromEnvelope` and `RomEnvelope_AsStated` are the only constraints on them. A bound
+--    such as `rbr ≤ 2^-264` is the exact arithmetic of the formula those hypotheses assume, not
+--    a property of the verifier in `crates/dsig-whir/src/verifier.rs`. Reed-Solomon codes are
 --    modelled in `lean-real` (`DsigReal.ReedSolomon`), where every list-size bound the three
 --    regimes use is proved (unique decoding, the Johnson bound) and the agreement errors are named
 --    hypotheses about defined codes: `BCIKS20_Thm4_1` (unique decoding; its proof needs
@@ -321,7 +324,10 @@ WHIR interactive oracle proof or its compiled argument; these fields stand for:
 * `rbr s`: the round-by-round soundness error of the WHIR IOP run with schedule `s`;
 * `qrom s logT`: the soundness error of the compiled non-interactive argument against an
   adversary making `2^logT` quantum random-oracle queries;
-* `rom s logT`: the same against `2^logT` classical queries. -/
+* `rom s logT`: the same against `2^logT` classical queries.
+
+`rbr`, `qrom` and `rom` are not tied to any model of the protocol: the named hypotheses below are
+the only constraints on them. -/
 structure Unmodelled where
   list : Nat → Frac → Frac → Nat
   mca : Nat → Frac → Frac → Frac
