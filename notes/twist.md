@@ -600,13 +600,15 @@ Limits of the present crate, all OPEN:
 * Cells are 64-bit words. Nothing in the argument depends on the width, but narrower cells are
   not a parameter.
 
-## 8. Zero knowledge (design; not implemented)
+## 8. Zero knowledge (one-bit digits: implemented and tested; one-hot digits OPEN)
 
 The protocol above is not zero-knowledge: it sends evaluations of witness columns at random
 points (`word_evals`, `orth_lhs`, `link_evals`, the final evaluations of each sum-check) and
 unmasked round messages. This section fixes the zero-knowledge variant `prove_zk` /
-`verify_zk` for one-bit digits (`d = log K`), the configuration the semantic zkVM uses; one-hot
-digits follow the same pattern with more terms and are not designed yet.
+`verify_zk` for one-bit digits (`d = log K`), the configuration the semantic zkVM uses,
+implemented in `crates/dsig-twist/src/zk.rs` (other parameters are refused with
+`TwistError::Params`); one-hot digits follow the same pattern with more terms and are not
+designed yet.
 
 ### 8.1 Ingredients
 
@@ -685,5 +687,63 @@ bits per lane, so `T >= 960` is necessary and the prover checks the rank at run 
 proved in zero knowledge this way; the address bit columns, whose low six variables are cycle
 bits, need `T / 64 >= 640` per lane for two claim points.
 
-OPEN: implementation, tests (an accepting simulated transcript; soundness teeth in the masked
-mode), the one-hot variant, and a Lean statement of the simulator.
+**The check as implemented.** After the second sum-check the prover forms, for each cycle `j`,
+the vector `(eq(r_cycle, j), eq(r_2, j), LT~(j, r_cycle))` of `GF(2)^960` (three `GF(2^320)`
+values as bit strings) and refuses with `TwistError::BlindingSpan` unless these `T` vectors have
+rank 960 and `b*`, `beta*` are nonzero. Rank 960 is exactly "the map from one lane's `T` blinding
+bits to the three functionals is onto"; the functionals are the same for every lane, so one rank
+serves all 64, and lanes have disjoint blinding bits. This is per lane, which is stronger than
+needed for `LT~`: `v` reveals only `sum_u X^u` of the lanes' `LT~` values. The list of 8.3 is
+complete for `inc`: the words `inc'^` that the prover sends at `(r_cycle, b*)` and `(r_2, beta*)`
+and the lane-reduction values are functions of the lanes the two openings reveal, and every
+sum-check value is a function of the final values and public coins. At `T = 512` the prover
+refuses; at `T = 1024` random points reach 960 (and `r_2 = r_cycle` stops at 640).
+
+The address bit columns and `rv`, `wv` reveal nothing in Twist beyond the lanes their openings
+reveal (the digit and word values sent are functions of those lanes), so their span condition is
+the caller's. `zk_bitpcs::blinding_spans` checks one claim point; `wa` has two claims, at
+`(r_cycle, b*)` and `(r_2, beta*)`, and needs the joint rank 640 per lane over its `T / 64`
+blinding bits per lane (`T >= 40960`), which no code checks yet (OPEN, on the caller's side).
+
+### 8.4 Implementation and tests
+
+`prove_zk(params, init, witness, masks, t)` takes a `ZkWitness` (the trace and its blinding
+halves in the layout of `TwistWitness`) and three `Char2Mask` of degrees `mask_degrees(params)`:
+the first sum-check has `log K` address rounds of degree 2 and `log T + 1` rounds of degree
+`d + 2`, the second `log T` rounds of degree `d + 2` and one of degree `d + 3`, the lane reduction
+six of degree 2. It returns the proof, the claims on the blinded columns (last coordinate `b`)
+and the three `MaskQueries`; `verify_zk` returns the same two lists. The caller absorbs the column
+and mask commitments before the call, opens the claims with a hiding opening and the mask queries
+against the mask commitment. The address rounds of the first sum-check are the plain prover's
+(`O(T log K)` per round, no `K x T` table) plus the `Z_0` term in closed form; the cycle, `b`, and
+second sum-check rounds are dense over `(j, b)`, `5 + 2d` tables of `2T` extension elements.
+
+Tested (`crates/dsig-twist/src/zk_tests.rs`, `T = 1024` and `2048`):
+
+* honest round trips on zero and random images; every claim holds on the blinded columns and
+  fails with the blinding half replaced by the data; the mask queries are `g_k(r_k)`;
+* the round degrees are exact (every honest round polynomial has a nonzero leading coefficient
+  at the degree of `mask_degrees`);
+* the first sum-check's round polynomials equal those of the summand of 8.2 transcribed over
+  explicit tables on `(k, j, b)`, with `Val'` built cell by cell from its definition;
+* teeth: the stale read, the misplaced write, the forged image and the reversed trace are each
+  rejected, and each is accepted with exactly the one check that catches it dropped (`ZkMode`);
+  a prover that moves its mask values after the rounds is accepted by `verify_zk` with true
+  claims and caught only by the mask queries; a prover that forges the final values is accepted
+  by `verify_zk` with matching mask queries and caught only by the claims; changing any element
+  of an honest proof is rejected;
+* the span refusal at `T = 512`, and the rank function on independent and on coinciding points;
+* each of the three masked transcripts of an honest run is the output of `zk_sumcheck::simulate`
+  on the public `(H, f(r))` for the run's coins, under the mask the bijection
+  (`char2_masked_sumcheck_simulator_bijection`) assigns to the prover's.
+
+OPEN:
+
+* the one-hot variant (orthogonality and link terms, the address bit columns' blinding);
+* a Lean statement of the composed simulator (the three masked sum-checks, the final values and
+  the openings), and a test of a whole simulated proof: the simulation is checked per sum-check
+  for fixed coins, not for the Fiat–Shamir proof;
+* the joint span check for `wa`'s two claims on the caller's side (above);
+* a prover without the dense tables of the cycle rounds, which hold `(5 + 2d) 2T` extension
+  elements at once;
+* no caller uses `prove_zk` yet (`crates/dsig-spine` runs the plain protocol).
