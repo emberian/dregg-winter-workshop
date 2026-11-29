@@ -668,6 +668,18 @@ fn main() -> Result<(), String> {
     let w_d = IntWeight::from_ternary("down", &model.down.codes, &model.down.scales, D, I, lq);
     let int_weight_ms = ms_since(to);
     let primes = primes5();
+    if args.iter().any(|a| a == "--registry-only") {
+        // Registry records of the real weights: min r x r block rank over the five planes and admissibility.
+        for w in [&w_gu, &w_d] {
+            let tr = Instant::now();
+            let rec = dark_pouw::weight_binding::WeightTree::commit(w.k, w.n, TILE_R5, &primes, &w.residue_planes(&primes)).record;
+            println!(
+                "registry {}: K = {} N = {} r = {} min_block_rank = {} admissible = {} ({:.0} ms)",
+                w.name, w.k, w.n, TILE_R5, rec.min_block_rank, rec.admissible(), ms_since(tr)
+            );
+        }
+        return Ok(());
+    }
     let tp = Instant::now();
     let planes_gu = w_gu.residue_planes(&primes);
     let planes_d = w_d.residue_planes(&primes);
