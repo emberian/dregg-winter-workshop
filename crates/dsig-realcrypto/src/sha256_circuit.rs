@@ -2,14 +2,18 @@
 //! `compress(H_in, M) = H_out`, for public `H_in`, `H_out`.
 //!
 //! The constraint system is `Dsig.Emit.RealCrypto.compileSha256CompressDescriptor 7`, loaded under
-//! its pin ([`crate::pinned`]): one 128-row table `round`, rows `0..64` the rounds (with the message
+//! its pin ([`crate::pinned`]): one 128-row table `round`, rows `0..=63` the rounds (with the message
 //! schedule in the same rows), row `64` the feed-forward `H_out = H_in + V_64`, rows `65..128`
 //! padding that no committed value can activate. The block, the schedule and every working
 //! variable stay private; only `H_in` and `H_out` (public columns `hin_i`, `hout_i`, set on row
 //! `64`) are part of the statement.
 //!
 //! `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound` (Lean) proves that any assignment satisfying
-//! the descriptor with these public columns comes with a block that compresses `H_in` to `H_out`.
+//! the descriptor (`Sat`, the exact constraint relation) with these public columns comes with a
+//! block that compresses `H_in` to `H_out`. [`verify`] runs `dsig_piop::verify_zk`, a PIOP for
+//! `Sat` with its own soundness error (zerocheck and LogUp/LinMem fingerprints over `Ext5`, WHIR
+//! openings); an accepting proof implies the FIPS relation only through that PIOP's soundness,
+//! which is not mechanised in Lean.
 
 use std::sync::OnceLock;
 
