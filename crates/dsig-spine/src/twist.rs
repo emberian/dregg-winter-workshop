@@ -82,9 +82,10 @@ impl TwistCo {
     pub fn position(&self, layout: &Layout, column: ColumnId, cycle: usize, bit: usize) -> usize {
         assert!(cycle < self.cycles(), "cycle in range");
         match column {
-            ColumnId::Ra(i) | ColumnId::Wa(i) => {
+            // With one-bit digits, digit column `i` is address bit `i`, the same bit as `RaBit(i)`.
+            ColumnId::Ra(i) | ColumnId::Wa(i) | ColumnId::RaBit(i) | ColumnId::WaBit(i) => {
                 assert!(i < self.params.log_k && bit == 0, "address bit in range");
-                let col = if matches!(column, ColumnId::Wa(_)) { self.params.log_k + i } else { i };
+                let col = if matches!(column, ColumnId::Wa(_) | ColumnId::WaBit(_)) { self.params.log_k + i } else { i };
                 layout.position(self.addr, cycle + (col << self.params.log_t))
             }
             ColumnId::Rv | ColumnId::Wv | ColumnId::Inc => {
@@ -143,8 +144,8 @@ impl TwistCo {
             return Err(TwistError::Shape);
         }
         let point = match claim.column {
-            ColumnId::Ra(i) => layout.lift_sub(self.addr, &claim.point, i),
-            ColumnId::Wa(i) => layout.lift_sub(self.addr, &claim.point, self.params.log_k + i),
+            ColumnId::Ra(i) | ColumnId::RaBit(i) => layout.lift_sub(self.addr, &claim.point, i),
+            ColumnId::Wa(i) | ColumnId::WaBit(i) => layout.lift_sub(self.addr, &claim.point, self.params.log_k + i),
             ColumnId::Rv => layout.lift(self.rv, &claim.point),
             ColumnId::Wv => layout.lift(self.wv, &claim.point),
             ColumnId::Inc => layout.lift(self.inc, &claim.point),

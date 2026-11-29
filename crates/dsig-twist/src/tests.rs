@@ -49,7 +49,7 @@ fn honest_traces_verify_and_their_claims_hold() {
         for init in [Init::Zero, random_init(&params, 7 + n as u64)] {
             let (w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 100 + n as u64)).unwrap();
             let claims = run(&params, &init, &w, Mode::SOUND).unwrap();
-            assert_eq!(claims.len(), 3 * params.d() + 2 * params.wide_columns().len() + 4);
+            assert_eq!(claims.len(), 3 * params.d() + 2 * params.wide_columns().len() + 2 * params.wide_bits().len() + 4);
             for claim in &claims {
                 assert_eq!(claim.point.len(), params.column_vars(claim.column));
                 assert!(claim_holds(&params, &w, claim), "{:?} on {params:?}", claim.column);
@@ -82,13 +82,14 @@ fn operations_lower_to_cycles() {
     assert!(accepted(&params, &Init::Zero, &w, Mode::SOUND));
 }
 
-const MODES: [Mode; 6] = [
+const MODES: [Mode; 7] = [
     Mode::SOUND,
     Mode { drop_read: true, ..Mode::SOUND },
     Mode { drop_write: true, ..Mode::SOUND },
     Mode { free_init: true, ..Mode::SOUND },
     Mode { swap_lt: true, ..Mode::SOUND },
     Mode { drop_orth: true, ..Mode::SOUND },
+    Mode { drop_link: true, ..Mode::SOUND },
 ];
 
 /// The fast prover and the table-based transcription of the specification produce the same
@@ -240,8 +241,10 @@ fn tooth_reordered_trace() {
     }
 }
 
-/// A read-address digit column with three ones in one cycle: the "read" returns the XOR of
-/// three cells. Its column sums to one in characteristic 2, so only orthogonality stops it.
+/// A read-address digit column with three ones in one cycle, at `own ^ 1`, `own ^ 2`, `own ^ 3`:
+/// the "read" returns the XOR of three cells, none of them the addressed one. The column sums to
+/// one in characteristic 2 and the XOR of its indices is the address, so it passes the sum-is-one
+/// and link identities; only orthogonality stops it.
 #[test]
 fn tooth_address_column_of_weight_three() {
     for params in [TwistParams::new(4, 4, 2).unwrap(), TwistParams::new(4, 4, 1).unwrap(), TwistParams::with_digits(4, 4, vec![1, 3]).unwrap()] {
@@ -250,16 +253,18 @@ fn tooth_address_column_of_weight_three() {
         let mut dense = Dense::from_witness(&params, &w);
         let i = (0..params.d()).find(|&i| params.is_wide(i)).unwrap();
         let (c, off, j) = (params.digits[i], params.digit_offset(i), 6usize);
+        assert!(c >= 2);
         let own = params.digit_of(i, w.ra[j]);
-        let extra = [(own + 1) % (1 << c), (own + 2) % (1 << c)];
         let mut mem: Vec<u64> = (0..16).map(|k| init.cell(k)).collect();
         for n in 0..j {
             mem[w.wa[n] as usize] = w.wv[n];
         }
-        for digit in extra {
+        let cell = |digit: usize| (w.ra[j] as usize & !(((1 << c) - 1) << off)) | (digit << off);
+        dense.ra[i][own + (j << c)] = false;
+        dense.rv[j] ^= mem[cell(own)];
+        for digit in [own ^ 1, own ^ 2, own ^ 3] {
             dense.ra[i][digit + (j << c)] = true;
-            let cell = (w.ra[j] as usize & !(((1 << c) - 1) << off)) | (digit << off);
-            dense.rv[j] ^= mem[cell];
+            dense.rv[j] ^= mem[cell(digit)];
         }
         let run = |mode: Mode| {
             let (proof, _) = reference_prove(&params, &init, &dense, &mut BinTranscript::new(b"test"), mode);
@@ -272,6 +277,35 @@ fn tooth_address_column_of_weight_three() {
         assert!(run(Mode { drop_orth: true, ..Mode::SOUND }));
         for other in weak_only(Mode { drop_orth: true, ..Mode::SOUND }) {
             assert!(!run(other), "{other:?} does not excuse a column of weight three");
+        }
+    }
+}
+
+/// One-hot columns that encode one address while the binary address bit columns name another:
+/// the memory trace is consistent under the one-hot addressing, so only the link identity can
+/// catch it.
+#[test]
+fn tooth_one_hot_disagrees_with_the_binary_address() {
+    for params in [TwistParams::new(4, 4, 2).unwrap(), TwistParams::with_digits(4, 4, vec![1, 3]).unwrap()] {
+        let init = random_init(&params, 14);
+        let (w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 15)).unwrap();
+        for write in [false, true] {
+            let mut dense = Dense::from_witness(&params, &w);
+            let b = params.wide_bits()[1];
+            let bits = if write { &mut dense.wa_bits } else { &mut dense.ra_bits };
+            bits[b][9] = !bits[b][9];
+            let run = |mode: Mode| {
+                let (proof, _) = reference_prove(&params, &init, &dense, &mut BinTranscript::new(b"test"), mode);
+                match verify_mode(&params, &init, &proof, &mut BinTranscript::new(b"test"), mode) {
+                    Ok(claims) => claims.iter().all(|c| dense.claim_holds(&params, c)),
+                    Err(_) => false,
+                }
+            };
+            assert!(!run(Mode::SOUND));
+            assert!(run(Mode { drop_link: true, ..Mode::SOUND }));
+            for other in weak_only(Mode { drop_link: true, ..Mode::SOUND }) {
+                assert!(!run(other), "{other:?} does not excuse a one-hot column that disagrees with the address");
+            }
         }
     }
 }
@@ -373,4 +407,4 @@ fn proof_bytes_are_pinned() {
     assert_eq!(digest, PINNED_PROOF_DIGEST, "digest {digest:#018x}");
 }
 
-const PINNED_PROOF_DIGEST: u64 = 0x84c1_0783_881e_62c3;
+const PINNED_PROOF_DIGEST: u64 = 0xc4f7_5234_2044_d8c9;
