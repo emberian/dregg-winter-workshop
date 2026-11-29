@@ -18,6 +18,7 @@ members = [
     "crates/dsig-twist",
     "crates/dsig-spine",
     "crates/dsig-compress",
+    "crates/dsig-catena",
 ]
 
 [workspace.package]
