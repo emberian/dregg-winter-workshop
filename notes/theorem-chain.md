@@ -20,10 +20,10 @@ constant, about the same object, in the same encoding.
 | claim | verdict | the first missing or broken link |
 |---|---|---|
 | 1. panzk: a Pancake program proved in ZK really ran under HOL4 semantics | **does not compose** | No HOL4 `panSem` article is imported. There is no port equation between `checkText_sound`'s HOL models and the hand-written `Pan.evaluate`. No theorem says "verifier accepts ⇒ `Sat`" on either back end. |
-| 2. dsig-v2: a satisfied descriptor means the relation holds | **Lean half holds; verifier half missing** | Six pins were recomputed in Lean and equal the Rust pins. There is no theorem that `dsig_piop::verify_zk` accepting implies `Sat`. Separately, NFA absence is vacuous for its application, P-256's conclusion is implied by the key alone, and ML-DSA-65 has an undischarged Keccak hypothesis and no verifier. |
-| 3. zero-knowledge | **no composed ZK theorem for any shipped protocol** | Only sumcheck, GKR-layer and one-message components exist, all at fixed coins (honest verifier) and without a probability space. PCS hiding is not stated (WHIR) or is conditional on an undischarged hypothesis (BaseFold stage 0). |
+| 2. dsig-v2: a satisfied descriptor means the relation holds | **Lean half holds; verifier half missing** | Six pins were recomputed in Lean and equal the Rust pins. There is no theorem that `dsig_piop::verify_zk` accepting implies `Sat`. Separately, NFA absence is vacuous for its application, P-256's conclusion is implied by the key alone, and ML-DSA-65's Keccak hypothesis is not discharged by any theorem (its Rust verifier returns the obligations as `KeccakPending`). |
+| 3. zero-knowledge | **no composed ZK theorem for any shipped protocol** | Only sumcheck, GKR-layer and one-message components exist, all at fixed verifier coins (honest verifier). The sumcheck and GKR results are bijections with no distributional statement; the BitZ masked round has a counting statistical-distance bound over its finite mask space. PCS hiding is not stated (WHIR) or is conditional on an undischarged hypothesis (BaseFold stage 0). |
 | 4. hfhss: malicious security and correctness of the 3-custodian pipeline | **islands** | The per-check bounds (MAC 1/p61, sacrifice, fingerprint, settlement, mask binding) are proved and instantiated at the Rust constants, but nothing composes them over a run or models the adversary's view. The fingerprint bound is over GF(229), while the check runs over Z_Q5. |
-| 5. qsag: SECURITY.md soundness | **islands, honestly labelled** | The only composed QROM theorem assumes its round-by-round certificate, which has no inhabitant at the deployed sizes. It is stated over a Lean WHIR model, not the Rust verifier. Tags 18-19 have no Lean budget. |
+| 5. qsag: SECURITY.md soundness | **islands, honestly labelled** | The only composed QROM theorem assumes its round-by-round certificate, and no inhabitant of it is constructed at the deployed sizes (whether one exists is open). It is stated over a Lean WHIR model, not the Rust verifier. Tags 18-19 have no Lean budget. |
 
 ### Gaps that cut across claims
 
@@ -42,7 +42,7 @@ constant, about the same object, in the same encoding.
    `aes128GcmDescriptor_sound` (`∃ key`) and `p256Ecdsa_sound` (`∃ r s`) are true of almost
    every statement (P-256's always holds for an on-curve key). Their content is knowledge,
    which only an explicit witness-function form expresses. `mlDsa65_sound_witness` and
-   `Sha256CompressExplicit.lean` (`sha256Compress_sound_block`) show that form.
+   `sha256Compress_sound_block` (`lean/Dsig/Emit/Sha256CompressSound.lean`) show that form.
 5. **The binary path (spine + BinPcs) has no opening soundness.** `Dsig/Spine/Batch.lean:19` says so,
    and the gate-row semantics `RowSat` lives only in panzk Lean and in a hand-written Rust mirror
    (`crates/dsig-spine/src/circuit.rs`).
@@ -625,7 +625,7 @@ theorem compileNfaAbsenceDescriptor_sound {σ n : Nat} (A : Nfa (Fin σ) n) (log
  ¬ A.Lang (nfaWord σ logRows w) := by
 ```
 `def nfaWord (σ logRows : Nat) (w : TableAssignment) : List (Fin σ) := (List.range (1 <<< logRows)).filterMap (nfaLetterAt σ w)` (:822).
-- **Conclusion vs application (P0 for the application, not for the Lean).** The word is read off the **witness** and drops the padding letters. `NfaAbsenceCircuit::verify` (crates/dsig-certs/src/nfa_absence.rs:371) passes `PublicInputs::new(&self.desc)` with **no public columns**. The statement a verifier learns is therefore "∃ word of length ≤ 2^logRows with word ∉ L(A)". For `kthFromEndNfa 20` and `akiaNfa`, the empty word (all rows padding) already satisfies it. The proof carries no information about any particular document. No user in the crate binds the word to a commitment (the only users are tests/nfa_absence.rs and tests/regex.rs).
+- **Conclusion vs application (P0 for any use as a certificate about a particular word; the Lean is correct).** The module doc promises only knowledge of *some* private word outside `L(A)`, and that relation is decidable from public data (it holds iff `L(A)` does not contain every word of length ≤ 2^logRows), so the proof tells the verifier nothing it could not compute. The word is read off the **witness** and drops the padding letters. `NfaAbsenceCircuit::verify` (crates/dsig-certs/src/nfa_absence.rs:371) passes `PublicInputs::new(&self.desc)` with **no public columns**. The statement a verifier learns is therefore "∃ word of length ≤ 2^logRows with word ∉ L(A)". For `kthFromEndNfa 20` and `akiaNfa`, the empty word (all rows padding) already satisfies it. The proof carries no information about any particular document. No user in the crate binds the word to a commitment (the only users are tests/nfa_absence.rs and tests/regex.rs).
 - **Composition.** The theorem composes to the pinned descriptor (via `nfaAkia_sound`/`nfaKthFromEnd_sound`). I did not recompute the pin.
 - **Tooth.** `tooth_nfa_missing_close_forges_absence` (:1028).
 
@@ -1697,7 +1697,7 @@ All are in `crates/qsag-agg/src/zk_hem/v2/protocol.rs`:
  - BEEP per-level (BeepReedSolomon.lean:432)
  - rate-half arithmetic (AboveJohnsonWhir.lean:226)
  - packed arithmetic (ZkHemV2PackedFiberCerts.lean:966)
- - the conditional QROM theorem (ZkHemV2PackedFiberCerts.lean:1251), whose `sc : SeededScheduleCert env logCells` has no inhabitant for logCells 16..28 and whose `whirOracleIop`/`WhirEnv` is a Lean re-model with no refinement to the Rust v2 verifier
+ - the conditional QROM theorem (ZkHemV2PackedFiberCerts.lean:1251), whose `sc : SeededScheduleCert env logCells` has no constructed inhabitant for logCells 16..28 and whose `whirOracleIop`/`WhirEnv` is a Lean re-model with no refinement to the Rust v2 verifier
 
  Theorem V2.1 is a paper proof. If the brief's rule (a theorem about a re-model is P0) is applied strictly, link 14 is a P0 mirror. I grade it P1 because the repo states the condition explicitly (ClosedWhirSchedule.lean:44-49, ClosedProtocolReductions.lean:423-437). Needed: construct `WhirScheduleCert (quinticEnv ...) (zkHemV2ProdSched n) 400` for n in 16..28 and a refinement from the Rust `verify` to `execFsAccept (whirOracleIop ...)`.
 - **P1-2: Rate-half tags 18-19 are accepted by both decoders (params.rs:98-101) but have no Lean schedule or QROM budget.**
