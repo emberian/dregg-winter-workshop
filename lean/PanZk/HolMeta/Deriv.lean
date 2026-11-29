@@ -4,7 +4,9 @@ import PanZk.HolMeta.Subst
 The proof system the checker implements, on terms, and its soundness.
 
 `Deriv axs hyps concl` is derivability of a sequent from the sequents `axs`
-by the ten OpenTheory rules. `deriv_sound` says a derivable sequent holds in
+by the ten OpenTheory rules, with `subst` split into type instantiation
+and substitution for free variables, and a weakening rule that enlarges
+the hypothesis list. `deriv_sound` says a derivable sequent holds in
 every model of a class that is closed under type reindexing and under
 revaluing the free variables, when every member satisfies `axs`.
 -/
