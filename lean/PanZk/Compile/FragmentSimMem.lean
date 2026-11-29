@@ -554,4 +554,83 @@ theorem simM_backward (nv : Nat) (st : PStmt) (s : State) (cs cs' : CrepState)
   · cases hr
   · cases hr
 
+/-! ## Teeth
+
+Each example is a concrete run on which the simulation conclusion fails once the `Error`
+alternative or the memory relation is dropped, or the operands of `Store` are exchanged. -/
+
+def memState (locals : List (Nat × WordLab)) (memaddrs : List Word)
+    (memory : List (Word × WordLab)) : CrepState :=
+  { locals := locals, globals := [], memaddrs := memaddrs, memory := memory, sh_memaddrs := [],
+    clock := 0, be := false, base_addr := 0, top_addr := 0, code := [], ffi := 0,
+    io_events := [] }
+
+theorem rel_memState (M : List Word) (mem : List (Word × WordLab)) :
+    Rel 1 zeroState (memState [(0, .Word 0)] M mem) := by
+  intro x hx
+  have : x = 0 := by omega
+  subst this
+  exact ⟨by decide, rfl⟩
+
+def loadStmt : PStmt := .assign 0 (.load (.const 8))
+
+theorem memS_loadStmt : MemS 1 loadStmt := ⟨by decide, (by decide : 8 < W64)⟩
+
+/-- The `Error` alternative of `simM_forward` is needed: with no declared address the states are
+related, `PanCatenaWeld` loads cell 8, and crepLang reports `Error`. The run is not `SafeRun`. -/
+#tooth tooth_load_undeclared :
+    MemS 1 loadStmt ∧ RelM 1 zeroState (memState [(0, .Word 0)] [] []) ∧
+    (∃ s', evalPan 1 loadStmt zeroState = some s') ∧
+    Crep.evaluate (embedStmt loadStmt) (memState [(0, .Word 0)] [] []) =
+      .ok (some .Error, memState [(0, .Word 0)] [] []) ∧
+    ¬ SafeRun [] 1 loadStmt zeroState := by
+  refine ⟨memS_loadStmt, ⟨rel_memState _ _, fun w hw => by cases hw⟩, ⟨_, rfl⟩, ?_, ?_⟩
+  · simp [loadStmt, embedStmt, embedExp, evaluate_assign, Crep.eval, memLoadWord, memState]
+  · simp [loadStmt, SafeRun, SafeE]
+
+/-- Without the memory half of `RelM`: the variables are related and cell 8 is declared, but it
+holds 5 in crepLang and 0 in `PanCatenaWeld`. Both sides load it normally and the results are not
+related. -/
+#tooth tooth_memory_unrelated :
+    MemS 1 loadStmt ∧ Rel 1 zeroState (memState [(0, .Word 0)] [8] [(8, .Word 5)]) ∧
+    ¬ MemRel zeroState (memState [(0, .Word 0)] [8] [(8, .Word 5)]) ∧
+    evalPan 1 loadStmt zeroState = some (zeroState.setVar 0 0) ∧
+    Crep.evaluate (embedStmt loadStmt) (memState [(0, .Word 0)] [8] [(8, .Word 5)]) =
+      .ok (none, memState [(0, .Word 5)] [8] [(8, .Word 5)]) ∧
+    ¬ Rel 1 (zeroState.setVar 0 0) (memState [(0, .Word 5)] [8] [(8, .Word 5)]) := by
+  refine ⟨memS_loadStmt, rel_memState _ _, fun h => ?_, rfl, ?_, fun h => ?_⟩
+  · have := (h 8 (by simp [memState])).2
+    simp [memState, lookup, zeroState] at this
+  · simp [loadStmt, embedStmt, embedExp, evaluate_assign, Crep.eval, memLoadWord, memState,
+      lookup, Pancake.insert]
+  · have := (h 0 (by decide)).2
+    simp [memState, lookup, State.setVar] at this
+
+def storeStmt : PStmt := .store (.const 8) (.const 5)
+
+/-- Translating `store a v` with the operands exchanged is not a simulation: from related states
+with cells 5 and 8 declared, `PanCatenaWeld` writes 5 to cell 8, the exchanged `Store` writes 8 to
+cell 5, and the memories are no longer related. The translation `embedStmt` writes cell 8. -/
+#tooth tooth_store_swapped :
+    MemS 1 storeStmt ∧
+    RelM 1 zeroState (memState [(0, .Word 0)] [5, 8] [(5, .Word 0), (8, .Word 0)]) ∧
+    evalPan 1 storeStmt zeroState = some (zeroState.store 8 5) ∧
+    Crep.evaluate (.Store (.Const 5) (.Const 8))
+        (memState [(0, .Word 0)] [5, 8] [(5, .Word 0), (8, .Word 0)]) =
+      .ok (none, memState [(0, .Word 0)] [5, 8] [(5, .Word 8), (8, .Word 0)]) ∧
+    ¬ RelM 1 (zeroState.store 8 5)
+        (memState [(0, .Word 0)] [5, 8] [(5, .Word 8), (8, .Word 0)]) ∧
+    Crep.evaluate (embedStmt storeStmt)
+        (memState [(0, .Word 0)] [5, 8] [(5, .Word 0), (8, .Word 0)]) =
+      .ok (none, memState [(0, .Word 0)] [5, 8] [(5, .Word 0), (8, .Word 5)]) := by
+  refine ⟨⟨(by decide : 8 < W64), (by decide : 5 < W64)⟩, ⟨rel_memState _ _, fun w hw => ?_⟩,
+    rfl, ?_, fun h => ?_, ?_⟩
+  · simp only [memState, List.mem_cons, List.not_mem_nil, or_false] at hw
+    rcases hw with rfl | rfl <;> exact ⟨by decide, by simp [memState, lookup, zeroState]⟩
+  · simp [evaluate_store, Crep.eval, memStoreWord, memState, Pancake.insert]
+  · have := (h.2 5 (by simp [memState])).2
+    simp [memState, lookup, State.store, zeroState] at this
+  · simp [storeStmt, embedStmt, embedExp, evaluate_store, Crep.eval, memStoreWord, memState,
+      Pancake.insert]
+
 end PanZk.Compile.Sim
