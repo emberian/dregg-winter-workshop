@@ -25,5 +25,5 @@ root = "PancakeTooth"
 [[require]]
 name = "dsig"
 git = "https://github.com/emberian/dsig-v2"
-rev = "2f0454f4f661199449f545f2d9228864ba08052b"
+rev = "bda0f8a8bc70497456962ce6fe9772514403f0cb"
 subDir = "lean"
