@@ -1,0 +1,171 @@
+//! Design of an honest-verifier zero-knowledge BitZ bridge over `BinExt = GF(2^320)`.
+//!
+//! [`crate::bitz_bridge`] masks its published integers `(hat, R)` and nothing else. This module
+//! records the construction that closes every remaining channel, component by component, with
+//! the simulator of each and the theorem (Lean or paper) that justifies it. Components that are
+//! implemented say where; the ones that are not are listed under *Status*. The bridge is not
+//! HVZK until every row of the status table is closed.
+//!
+//! # Notation
+//!
+//! `K = BinExt`, `|K| = 2^320`, characteristic 2 (`a + a = 0`, so `-a = a`). A sumcheck on
+//! `sum_{x in {0,1}^n} f(x) = H` with round polynomials `s_k` of degree `d_k` binds variable `k`
+//! to challenge `r_k` in round `k = 0, ..., n - 1`. `P_k = prod_{j < k} r_j` (`P_0 = 1`).
+//!
+//! # 1. Zero-knowledge sumcheck in characteristic two
+//!
+//! Libra's mask `g = sum_k g_k(x_k)` [XZZPS19, §4.1] has hypercube sum `2^(n-1) sum_k (g_k(0) +
+//! g_k(1))` and round-`k` contribution `2^(n-k-1) g_k(X) + const`; in characteristic 2 every
+//! power of two above `2^0` vanishes, so only the last round is masked. This is the failure that
+//! `dsig_field::libra` refuses (commit "Libra refuses characteristic two") and that the Binius64
+//! specification works around by restricting to `eq`-weighted MLE-checks [Binius64, §6.3,
+//! following Gru24]. We use a mask that works for an arbitrary summand:
+//!
+//! ```text
+//! g(x) = sum_k g_k(x_k) * prod_{j != k} x_j,        deg g_k = d_k.
+//! ```
+//!
+//! * Hypercube sum: `G = sum_x g(x) = sum_k (g_k(0) + g_k(1))` (each `prod_{j != k}` is `1` on
+//!   exactly one point of the remaining cube). No power of two appears.
+//! * Round `k` (variables `< k` bound to `r`, variable `k` free, the rest summed):
+//!   `s^g_k(X) = P_k g_k(X) + X c_k`, with
+//!   `c_k = sum_{i < k} g_i(r_i) prod_{j < k, j != i} r_j + P_k sum_{i > k} (g_i(0) + g_i(1))`.
+//!   The fresh `g_k` enters with the coefficient `P_k`, nonzero unless an earlier challenge is 0.
+//! * Final value `g(r) = sum_k g_k(r_k) prod_{j != k} r_j`.
+//!
+//! Protocol: the prover commits the coefficients of `g_0, ..., g_{n-1}` (§5), sends `G`; the
+//! verifier draws `rho`; the parties run the sumcheck of `f + rho g` on `H + rho G`; after the
+//! last round the prover opens `e_k = g_k(r_k)` for every `k` from the commitment and the
+//! verifier reduces to the claim `f(r) = s_{n-1}(r_{n-1}) - rho sum_k e_k prod_{j != k} r_j`.
+//!
+//! Simulator (Lean, `Dsig.Crypto.ZkSumcheckChar2`): for fixed `rho != 0` and `r_0, ..., r_{n-2}`
+//! all nonzero, two witnesses whose honest round polynomials are consistent with the same claim
+//! `H` and the same final value `f(r)` give identical transcripts `(G, s_0, ..., s_{n-1}, e_0,
+//! ..., e_{n-1})` under the explicit mask translation `g -> g + delta`,
+//! `delta_k(X) = D_k(X) / P_k + X D_k(r_k) / P_{k+1}` (`D_k = (W_k - W'_k) / rho`, the last
+//! correction term absent), which is a bijection of the mask space; so the transcript
+//! distribution under a uniform mask depends on the witness only through `(H, f(r))`. The
+//! simulator is the honest prover on any witness with the same `(H, f(r))`. Distance: the
+//! probability that `rho = 0` or some `r_j = 0` (`j <= n - 2`), at most `n / 2^320`.
+//!
+//! # 2. Zero-knowledge grand-product layers
+//!
+//! [`crate::bitz_gkr`] reveals, per layer `m`, the children `V_m~(0, y*)`, `V_m~(1, y*)`, which are
+//! multilinear evaluations of the product tree. Following Libra's randomized low-degree extension
+//! [XZZPS19, §4.1] (the vanishing factor `x (1 + x)` of `{0, 1}` in characteristic 2), layer `m`
+//! (variables `(x_0, y)`, `x_0` the child bit) is replaced by
+//!
+//! ```text
+//! V'_m(x_0, y) = V_m~(x_0, y) + y_t (1 + y_t) * R_m(x_0, y_w),    R_m(x_0, w) = a_m + b_m x_0 + c_m w,
+//! ```
+//!
+//! for fixed distinct `y`-indices `t` (the last) and `w` (the first), with `(a_m, b_m, c_m)` fresh
+//! and committed (§5). `V'_m = V_m` on the cube, so every layer relation is unchanged; `V'_m` is
+//! still linear in `x_0`, so the child pair still determines the merged claim
+//! `V'_m(lambda, y*) = A + lambda (A + B)`. Layer `m + 1`'s sumcheck proves
+//!
+//! ```text
+//! V'_m(z) = sum_y eq(z, y) [ V'_{m+1}(0, y) V'_{m+1}(1, y) + kappa_m R_m(y_0, y_w) ],   kappa_m = z_t (1 + z_t),
+//! ```
+//!
+//! (the `R_m` term is multilinear, so its `eq`-sum is `R_m(z_0, z_w)`), masked as in §1. Its
+//! summand has degree 5 in `y_t` and 3 elsewhere. At its end the prover sends the children
+//! `A_{m+1}, B_{m+1}` and opens `C_m = R_m(y*_0, y*_w)`. Per layer the witness-dependent values
+//! are `(A_m, B_m, C_m)` with
+//! `A = V_m~(0, y*) + kappa (a + c y*_w)`, `B = V_m~(1, y*) + kappa (a + b + c y*_w)`,
+//! `C = a + b x*_0 + c x*_w` (`x*` the next layer's point); the matrix of `(a, b, c)` has
+//! determinant `kappa^2 (x*_w + y*_w)`, so `(A, B, C)` is uniform for every witness when
+//! `kappa != 0` and `x*_w != y*_w` (Lean, `Dsig.Crypto.BitzZkGkr`). Every sumcheck is then
+//! simulated by §1 from `(claim, final)`, both functions of the uniform triples and public
+//! values. Distance per layer: `3 / 2^320` plus §1's.
+//!
+//! # 3. Leaf reductions and blinding cells
+//!
+//! The leaf claims become claims on the data table and the mask table at the final point of a
+//! zero-knowledge sumcheck. Such a value `T~(r)` is a linear functional of the table, revealed in
+//! the clear; it is hidden by **blinding cells**: each table gets one extra top variable `b`, the
+//! `b = 1` half filled with uniform bits that no relation reads (every leaf weight carries the
+//! factor `(1 + b)`, so `<u, bits>`, the column sums and the products are unchanged — the
+//! relation is the same polynomial identity restricted to `b = 0`), and the sumcheck sums over
+//! `b` too, so its final point has a uniform `b*` and
+//! `T'~(r, b*) = (1 + b*) T~(r) + b* B~(r)` is uniform once `B~(r)` is.
+//!
+//! The split of the hat-product leaf claim into `(data_half, blind_half)` is replaced by one
+//! zero-knowledge sumcheck over the whole leaf space `(i, c, k, j, b)` whose final value needs
+//! `T'~(i*, j*, b*)` and `M'~(i*_lo, k*, j*, b*)`; the correction leaves get their own
+//! zero-knowledge sumcheck over `(t, k, j, c, b)` ending in a second mask-table claim.
+//!
+//! # 4. Hiding commitments to bit tables
+//!
+//! `BinPcs` opens a claim `m~(z) = v` by sending the 64 lane values `s_u = m~(u, z_hi)`
+//! (ring switching [DP24, §3]), a sumcheck on the packed table `P`, and BaseFold [ZCF24, DP24 §4]
+//! symbols. The zero-knowledge variant (opt-in; the default mode keeps its bytes):
+//!
+//! * **Packed oracle: zero-knowledge BaseFold** [Dia25, Cons. 4.1] as specialised in
+//!   [Binius64, §7.2]: the packed polynomial gets `kappa >= 2 * queries * 2^fold` uniform high
+//!   coefficients in the novel basis (a free shift by `2^l` positions), the code lives on an
+//!   affine subspace disjoint from `span(beta_0, ..., beta_(l-1))` (so the high part's evaluations
+//!   are a nonsingular scaled Vandermonde of the pads [Dia25, Lemma 4.4]), a uniform `K`-valued
+//!   mask polynomial `omega` of the same length is committed in the same Merkle leaves (its symbol
+//!   salts each leaf), the prover sends `s' = <omega, T>`, the verifier draws `gamma`, and the
+//!   ring-switching sumcheck and BaseFold both run on `(1 + gamma) P + gamma omega`, uniform for
+//!   `gamma != 0`. The linear query is the ring-switching target directly, so there is no
+//!   separate ring sumcheck and no `p_eval` in the clear. Simulator: [Dia25, Thm. 4.3].
+//! * **Ring switching.** Zero-knowledge ring switching is open in the literature [Dia25, §5]; the
+//!   lane vector `s` must be revealed in full to form the tensor-algebra target. We hide it with
+//!   the blinding cells of §3: at a claim point whose top coordinate `b*` is uniform,
+//!   `s_u = (1 + b*) D_u + b* B~(u, z')` and the lanes `B~(u, z')` are independent and uniform as
+//!   soon as `{eq(z', y)}_y` spans `K` over `GF(2)`. That span equals the span of the monomials
+//!   `prod_{j in S} z'_j`, so it grows as `V_k = V_(k-1) + z'_k V_(k-1)`. For a subspace `V` of
+//!   dimension `d` and uniform `r`, `V + rV != K` forces `r = c'/c` for nonzero `c, c'` in the
+//!   annihilator of `V` (probability `<= 2^(320 - 2d)`), and the expected size of `V cap rV` is
+//!   `<= 1 + 2^(2d - 320)` (count the pairs `(v, rv)`), so dimension doubles with overwhelming
+//!   probability while `d <= 96`. We expect a failure probability near `2^-128` for `v >= 10`
+//!   uniform coordinates; the bound is a sketch here, must be written out before the component is
+//!   closed, and is not mechanised. The data table needs at least 10 blinding variables below `b`
+//!   (log_n >= 16 after zero padding, with the padding variables summed by the leaf sumcheck).
+//!
+//! # 5. Mask commitments
+//!
+//! All `K`-valued masks (§1's `g_k` coefficients, §2's `(a_m, b_m, c_m)`) live in one
+//! `K`-valued oracle committed with the zero-knowledge BaseFold of §4 before the first challenge
+//! that depends on them; every mask value the protocol reveals (`e_k`, `C_m`) is a linear query
+//! on that oracle, discharged in the single batched opening. The simulator of [Dia25] reveals only
+//! the query targets, which §1–§2 already simulate.
+//!
+//! # 6. Composition and cost
+//!
+//! Real view = masked round (Lean `bitz_masked_round_abort_distance`, distance
+//! `(5 2^l2 + 5) 2^-80`) + per GKR layer the uniform triples and §1 transcripts + leaf
+//! sumcheck transcripts with uniform final table values + the two hiding openings (simulated from
+//! their targets). Expected total distance: `(5 2^l2 + 5) 2^-80 + O(log_n^2) 2^-320 +` the span
+//! bound of §4. Expected cost against the non-zero-knowledge bridge: GKR rounds grow from
+//! 3 to 4 coefficients (one round per layer to 6), the data and mask tables double (blinding
+//! half) and their codewords double again (pads) plus a `K`-valued mask codeword, about `12x`
+//! the commitment work of the data table; proof size grows by the mask openings.
+//!
+//! # Status
+//!
+//! | component | implementation | simulator theorem |
+//! |---|---|---|
+//! | masked integer round | [`crate::bitz_bridge::masked_round`] | `bitz_masked_round_abort_distance` |
+//! | char-2 sumcheck mask | open | open |
+//! | GKR layer masks | open | open |
+//! | leaf reductions with blinding cells | open | open |
+//! | zero-knowledge BaseFold, mask oracle | open | [Dia25, Thm. 4.3] (paper) |
+//! | ring-switch lane blinding | open | span bound (paper) |
+//!
+//! # References
+//!
+//! * [XZZPS19] Xie, Zhang, Zhang, Papamanthou, Song. Libra: Succinct zero-knowledge proofs with
+//!   optimal prover computation. CRYPTO 2019.
+//! * [CFS17] Chiesa, Forbes, Spooner. A zero knowledge sumcheck and its applications. arXiv
+//!   1704.02086.
+//! * [DP24] Diamond, Posen. Polylogarithmic proofs for multilinears over binary towers. ePrint
+//!   2024/504.
+//! * [Dia25] Diamond. Zero-knowledge polynomial commitment in binary fields. ePrint 2025/1015.
+//! * [ZCF24] Zeilberger, Chen, Fisch. BaseFold. CRYPTO 2024.
+//! * [Binius64] Irreducible. Binius64 blueprint, §6.3 (zero-knowledge sumcheck machinery) and
+//!   §7.2 (batched zero-knowledge BaseFold).
+//! * [Gru24] Gruen. Some improvements for the PIOP for ZeroCheck. ePrint 2024/108.
+//! * [BitZ] ePrint 2026/2141.
