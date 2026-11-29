@@ -356,62 +356,6 @@ impl Party {
         }
     }
 
-    /// Zero test of an authenticated value under any sharing: the call's dealer hands its MAC share to `a`, and the
-    /// pair appends its MAC shares to the stream as an opening of `0`. No value bytes.
-    pub fn zero_test(&mut self, w: &Au) {
-        let (_c, d, a, _b) = self.begin(None);
-        let me = self.id;
-        if me == d {
-            self.net.exchange(vec![(a, enc_u64(&w.m))], &[], Traffic::Online);
-            return;
-        }
-        let mut m = w.m.clone();
-        if me == a {
-            let md = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
-            m = vadd(&m, &md);
-        }
-        let zeros = vec![0u64; m.len()];
-        self.record(d, &zeros, &m);
-    }
-
-    /// Commit to a fresh coin seed: `H(seed)` to both peers. Returns this custodian's seed and the peers' commitments.
-    pub fn coin_commit(&mut self, label: &str) -> ([u8; 32], [[u8; 32]; 3]) {
-        let me = self.id;
-        let mut seed = [0u8; 32];
-        let mut st = self.os(label, self.call);
-        self.call += 1;
-        seed[..16].copy_from_slice(&st.block());
-        seed[16..].copy_from_slice(&st.block());
-        let mut h = [0u8; 32];
-        turboshake128(&[b"bonsai3proc/coin-commit/v1".as_slice(), &seed].concat(), 0x1F, &mut h);
-        let peers: Vec<usize> = (0..3).filter(|&j| j != me).collect();
-        let r = self.net.exchange(peers.iter().map(|&j| (j, h.to_vec())).collect(), &peers, Traffic::Online);
-        let mut com = [[0u8; 32]; 3];
-        for (i, &j) in peers.iter().enumerate() {
-            com[j].copy_from_slice(&r[i]);
-        }
-        com[me] = h;
-        (seed, com)
-    }
-
-    /// Reveal the seeds, check them against the commitments, and expand `n` public `Fp61` coins from all three.
-    pub fn coin_reveal(&mut self, (seed, com): ([u8; 32], [[u8; 32]; 3]), n: usize) -> Vec<u64> {
-        let me = self.id;
-        let peers: Vec<usize> = (0..3).filter(|&j| j != me).collect();
-        let r = self.net.exchange(peers.iter().map(|&j| (j, seed.to_vec())).collect(), &peers, Traffic::Online);
-        let mut seeds = [[0u8; 32]; 3];
-        seeds[me] = seed;
-        for (i, &j) in peers.iter().enumerate() {
-            seeds[j].copy_from_slice(&r[i]);
-            let mut h = [0u8; 32];
-            turboshake128(&[b"bonsai3proc/coin-commit/v1".as_slice(), &seeds[j]].concat(), 0x1F, &mut h);
-            assert_eq!(h, com[j], "custodian {me}: custodian {j} opened a coin seed that does not match its commitment");
-        }
-        let mut k = [0u8; 32];
-        turboshake128(&seeds.concat(), 0x1F, &mut k);
-        Stream::new(&k, "coin/expand", 0).fps(n)
-    }
-
     /// `w in [0, 2^k)` with slack (module doc). Picks `j` so the proven interval stays inside the truncation
     /// domain `|.| < 2^58`.
     pub fn range_check(&mut self, w: &Au, k: u32) {

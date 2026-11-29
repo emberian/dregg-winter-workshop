@@ -43,10 +43,7 @@ use super::net::*;
 use dark_nonlin::aes_ggm::{AesGgm, VdpfKey};
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_reduce128, fp61_sub, P61};
 use dark_nonlin::turboshake::turboshake128;
-use dark_nonlin::vec_spline3pc::{
-    blend_adjacent_leaf_slots, check_open_share, check_tuple_shares, check_z_share, cw_digest, vspline_deal, vspline_eval_share, CheckTupleShare, OneHotBatch,
-    SketchShare, VecSplineScratch, VecSplineTable,
-};
+use dark_nonlin::vec_spline3pc::{blend_adjacent_leaf_slots, VecSplineTable};
 use dark_pouw::par::par_map;
 
 #[path = "dealerfree.rs"]
@@ -144,8 +141,6 @@ pub struct Checks {
     pub dual: bool,
     /// Range check of every verified truncation's output (and hence its input precondition).
     pub range: bool,
-    /// Freivalds check of the Mode B decrypted product against its authenticated input.
-    pub freivalds: bool,
 }
 
 pub struct Party {
@@ -198,7 +193,7 @@ impl Party {
             dk,
             sig: [Vec::new(), Vec::new(), Vec::new()],
             flushes: 0,
-            checks: Checks { mac: true, sacrifice: true, dual: true, range: true, freivalds: true },
+            checks: Checks { mac: true, sacrifice: true, dual: true, range: true },
             ggm: AesGgm::new(),
             one_hot_gates: 0,
             spline_gates: 0,
@@ -386,59 +381,6 @@ impl Party {
         Au { v: x.to_vec(), m }
     }
 
-    /// Authenticate `y` held 2-of-2 by `a`, `b` of dealer `d` (`d` passes zeros), optionally opening `y - mask`
-    /// in the same round. `a` sends `y_a - rho_a` (`rho_a` from the `d`-`a` seed) to `b`, `b` sends `y_b - rho_b` to
-    /// `a`; the dealer reshares `Delta_a rho_a`, `Delta_b rho_b` offline, masked by the opposite seed, so the result
-    /// is pair-held again (`d`: value and MAC `0`).
-    pub fn auth_open_pair(&mut self, y: &[u64], d: usize, open: Option<&Au>, tclass: &str) -> (Au, Vec<u64>) {
-        let n = y.len();
-        let c = self.call;
-        self.call += 1;
-        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
-        let me = self.id;
-        if me == d {
-            let mut sa = self.ps(a, "auth2/x", c);
-            let mut sb = self.ps(b, "auth2/x", c);
-            let (rho_a, nu_a) = (sa.fps(n), sa.fps(n));
-            let (rho_b, nu_b) = (sb.fps(n), sb.fps(n));
-            let to_a: Vec<u64> = (0..n).map(|i| fp61_sub(fp61_mul(self.dk[a], rho_a[i]), nu_b[i])).collect();
-            let to_b: Vec<u64> = (0..n).map(|i| fp61_sub(fp61_mul(self.dk[b], rho_b[i]), nu_a[i])).collect();
-            self.net.exchange(vec![(a, enc_u64(&to_a)), (b, enc_u64(&to_b))], &[], Traffic::Offline);
-            return (Au::zeros(n), Vec::new());
-        }
-        let lead = me == a;
-        let other = if lead { b } else { a };
-        let mut s = self.ps(d, "auth2/x", c);
-        let (rho, nu) = (s.fps(n), s.fps(n));
-        let corr = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
-        let mut msg = vsub(y, &rho);
-        if let Some(mk) = open {
-            msg.extend(vsub(y, &mk.v));
-        }
-        if lead && self.fire(tclass) {
-            let i = if open.is_some() { n } else { 0 };
-            msg[i] = fp61_add(msg[i], TAMPER_DELTA);
-        }
-        let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&msg))], &[other], Traffic::Online).pop().unwrap());
-        let (kself, kcross) = if lead { (fp61_add(self.dk[b], self.dk[d]), self.dk[b]) } else { (fp61_add(self.dk[d], self.dk[a]), self.dk[a]) };
-        let m: Vec<u64> = (0..n).map(|i| fp61_add(fp61_add(fp61_mul(kself, y[i]), fp61_mul(kcross, th[i])), fp61_add(corr[i], nu[i]))).collect();
-        self.reauthed += n as u64;
-        let out = Au { v: y.to_vec(), m };
-        let opened = if let Some(mk) = open {
-            let w: Vec<u64> = (0..n).map(|i| fp61_add(msg[n + i], th[n + i])).collect();
-            let mw = vsub(&out.m, &mk.m);
-            self.record(d, &w, &mw);
-            w
-        } else {
-            Vec::new()
-        };
-        (out, opened)
-    }
-
-    pub fn auth_pair(&mut self, y: &[u64], d: usize) -> Au {
-        self.auth_open_pair(y, d, None, "reauth").0
-    }
-
     // --------------------------------------------------------------------------------------------------
     // Conversion core: shares mod q of V in [0, H_q) -> 2-of-2 shares mod 2^128 of V (held by a, b)
     // --------------------------------------------------------------------------------------------------
@@ -622,204 +564,9 @@ impl Party {
         self.trunc_mod_core(x, None, q, offset, shift, round_half, out_bits, sub_after, dealer, out_mod).0
     }
 
-    /// Signed `|v| < 2^val_bits` -> `round(v / 2^shift)`: MAC-checked input opening, re-authenticated output.
-    pub fn trunc(&mut self, x: &Au, val_bits: u32, shift: u32) -> Au {
-        self.trunc_d(x, val_bits, shift, None)
-    }
-
-    pub fn trunc_d(&mut self, x: &Au, val_bits: u32, shift: u32, dealer: Option<usize>) -> Au {
-        if shift == 0 {
-            return x.clone();
-        }
-        let (y, d) = self.trunc_core(&x.v, &x.m, val_bits, shift, dealer);
-        self.auth_pair(&y, d)
-    }
-
-    fn trunc_core(&mut self, x: &[u64], mx: &[u64], val_bits: u32, shift: u32, dealer: Option<usize>) -> (Vec<u64>, usize) {
-        assert!(val_bits <= 58 && shift <= val_bits && shift > 0);
-        self.trunc_mod_core(x, Some(mx), P61, 1u64 << val_bits, shift, true, val_bits - shift + 1, 1u64 << (val_bits - shift), dealer, P61)
-    }
-
     // --------------------------------------------------------------------------------------------------
     // Vector-payload DPF spline
     // --------------------------------------------------------------------------------------------------
-
-    /// Shares of `x = v / 2^in_frac` -> authenticated shares of `table(x)` at `2^table.out_bits`.
-    pub fn spline(&mut self, spec: &SplineSpec, xa: &Au) -> Au {
-        let (y, d) = self.spline_core(spec, xa);
-        let mut y = y;
-        if self.id == (d + 1) % 3 && self.fire("spline_eval") {
-            y[0] = fp61_add(y[0], TAMPER_DELTA);
-        }
-        self.auth_pair(&y, d)
-    }
-
-    fn spline_core(&mut self, spec: &SplineSpec, xa: &Au) -> (Vec<u64>, usize) {
-        let x = &xa.v[..];
-        let n = x.len();
-        let t0 = &spec.tables[0];
-        for t in spec.tables {
-            assert_eq!((t.k_bits, t.frac_bits, t.degree, t.x_min.to_bits(), t.width.to_bits()), (t0.k_bits, t0.frac_bits, t0.degree, t0.x_min.to_bits(), t0.width.to_bits()));
-        }
-        let rbits = t0.ring_bits() as u32;
-        let rmask = t0.ring_mask() as u128;
-        let tick_frac = (-(t0.tick().log2())).round() as i32;
-        assert_eq!((2f64).powi(-tick_frac), t0.tick(), "table tick must be a power of two");
-        assert!(tick_frac >= 0 && tick_frac as u32 <= spec.in_frac);
-        let shift = spec.in_frac - tick_frac as u32;
-        let xmin_ticks = (t0.x_min / t0.tick()).round() as i64;
-        assert_eq!(xmin_ticks as f64 * t0.tick(), t0.x_min);
-        let val = spec.val_bits;
-        assert!(val <= 58 && shift <= val);
-        // Ring value = round(v / 2^shift) - x_min_ticks; the unwrap adds 2^val first.
-        let ring_off = (((-(1i128 << (val - shift)) - xmin_ticks as i128) % (1i128 << rbits)) + (1i128 << rbits)) as u128 & rmask;
-        let half: u128 = if shift > 0 { 1u128 << (shift - 1) } else { 0 };
-        let l = t0.payload_len();
-        let rb = (rbits as usize).div_ceil(8);
-        let kb_cw = VdpfKey::key_bytes(t0.k_bits, l) - 16;
-        let tab = |i: usize| -> &VecSplineTable { &spec.tables[spec.tab_of.map(|v| v[i] as usize).unwrap_or(0)] };
-        const CH: usize = 512;
-        let chunks = n.div_ceil(CH);
-        self.spline_gates += n as u64;
-
-        assert!(!self.dealer_free, "--dealer-free runs the verified spline (Party::spline_v)");
-        let (c, d, a, b, sh) = self.unwrap_core(x, Some(&xa.m), P61, 1u64 << val, None);
-        let me = self.id;
-        let stride_b = kb_cw + 32;
-        let my_stride = if me == a { kb_cw } else { stride_b };
-        let (cws, corr) = {
-            if me == d {
-                // Keys, masks and check tuples, chunk-parallel from per-chunk streams.
-                let pa = self.pair[a];
-                let pb = self.pair[b];
-                let own = self.own;
-                let g = &self.ggm;
-                let tamper = std::mem::replace(&mut self.tamper_onehot, false);
-                let per: Vec<(Vec<u8>, Vec<u8>)> = par_map(chunks, |ch| {
-                    let mut sa = Stream::new(&pa, "spline/a", (c << 20) | ch as u64);
-                    let mut sb = Stream::new(&pb, "spline/b", (c << 20) | ch as u64);
-                    let mut so = Stream::new(&own, "spline/own", (c << 20) | ch as u64);
-                    let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
-                    for i in ch * CH..((ch + 1) * CH).min(n) {
-                        let (r_a, r_b) = (sa.u128() & rmask, sb.u128() & rmask);
-                        let (seed_a, seed_b) = (sa.seed16(), sb.seed16());
-                        let r_full = ((r_a + r_b) & rmask) as u32;
-                        let (mut ka, _kb) = vspline_deal(g, tab(i), r_full, seed_a, seed_b);
-                        if tamper && i == 0 {
-                            // (1 - delta) e_alpha + delta e_{alpha+1}: unit sum unchanged.
-                            let kk = tab(i).buckets();
-                            let alpha = (kk - (r_full >> tab(i).frac_bits) as usize) & (kk - 1);
-                            blend_adjacent_leaf_slots(&mut ka, alpha, 0x1234_5678);
-                        }
-                        let cw = ka.cw_bytes();
-                        to_a.extend_from_slice(&cw);
-                        to_b.extend_from_slice(&cw);
-                        let (xx, yy) = (so.fp(), so.fp());
-                        let ta = CheckTupleShare { x: sa.fp(), xx: sa.fp(), y: sa.fp(), xy: sa.fp() };
-                        let full = check_tuple_shares(xx, yy, [ta.x, ta.xx, ta.y, ta.xy]);
-                        for v in [full[1].x, full[1].xx, full[1].y, full[1].xy] {
-                            to_b.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                    (to_a, to_b)
-                });
-                let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
-                for (x_a, x_b) in per {
-                    to_a.extend_from_slice(&x_a);
-                    to_b.extend_from_slice(&x_b);
-                }
-                self.net.exchange(vec![(a, to_a), (b, to_b)], &[], Traffic::Offline);
-                return (vec![0u64; n], d);
-            }
-            let cws = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
-
-            // Masks and roots from the pair stream with the dealer (same order as the dealer).
-            let pd = self.pair[d];
-            let lbl = if me == a { "spline/a" } else { "spline/b" };
-            let per: Vec<Vec<(u128, [u8; 16], CheckTupleShare)>> = par_map(chunks, |ch| {
-                let mut s = Stream::new(&pd, lbl, (c << 20) | ch as u64);
-                (ch * CH..((ch + 1) * CH).min(n))
-                    .map(|i| {
-                        let r = s.u128() & rmask;
-                        let seed = s.seed16();
-                        let t = if me == a {
-                            CheckTupleShare { x: s.fp(), xx: s.fp(), y: s.fp(), xy: s.fp() }
-                        } else {
-                            let o = i * my_stride + kb_cw;
-                            let v: Vec<u64> = (0..4).map(|k| u64::from_le_bytes(cws[o + 8 * k..o + 8 * k + 8].try_into().unwrap())).collect();
-                            CheckTupleShare { x: v[0], xx: v[1], y: v[2], xy: v[3] }
-                        };
-                        (r, seed, t)
-                    })
-                    .collect()
-            });
-            let corr: Vec<(u128, [u8; 16], CheckTupleShare)> = per.into_iter().flatten().collect();
-            (cws, corr)
-        };
-        assert_eq!((cws.len(), corr.len()), (n * my_stride, n));
-        let sh = sh.unwrap();
-        let other = if me == a { b } else { a };
-        // Masked ring opening.
-        let my_ring: Vec<u64> = (0..n)
-            .map(|i| {
-                let base = if me == a { sh[i].wrapping_add(half) >> shift } else { sh[i] >> shift };
-                let base = if me == a { base.wrapping_add(ring_off) } else { base };
-                ((base.wrapping_add(corr[i].0)) & rmask) as u64
-            })
-            .collect();
-        let other_ring = dec_w(&self.net.exchange(vec![(other, enc_w(&my_ring, rb))], &[other], Traffic::Online).pop().unwrap(), rb);
-        let hats: Vec<u32> = (0..n).map(|i| ((my_ring[i] as u128 + other_ring[i] as u128) & rmask) as u32).collect();
-        // One-hot batch challenge from the pair seed and every correction word of this call.
-        let digest = cw_digest((0..n).map(|i| &cws[i * my_stride..i * my_stride + kb_cw]));
-        let batch = OneHotBatch::derive(&self.pair[other][..16].try_into().unwrap(), c, &digest, t0.buckets());
-        let party_bit = if me == a { 0u8 } else { 1u8 };
-        let g = &self.ggm;
-        let res: Vec<Vec<(u64, u64, u64, SketchShare)>> = par_map(chunks, |ch| {
-            let mut sc = VecSplineScratch::new();
-            (ch * CH..((ch + 1) * CH).min(n))
-                .map(|i| {
-                    let key = VdpfKey::from_cw_bytes(t0.k_bits, l, party_bit, corr[i].1, &cws[i * my_stride..i * my_stride + kb_cw]).expect("cw");
-                    let mut key = key;
-                    key.root_seed[0] &= 0xfe;
-                    let gc = batch.gate(i as u64, l);
-                    let (y, sk) = vspline_eval_share(g, tab(i), &key, hats[i], Some((&batch, &gc)), &mut sc);
-                    let (e, dd) = check_open_share(&sk, &corr[i].2);
-                    (y, e, dd, sk)
-                })
-                .collect()
-        });
-        let res: Vec<(u64, u64, u64, SketchShare)> = res.into_iter().flatten().collect();
-        // Check round 1: open e, d; round 2: the batched residual.
-        let mut ed = Vec::with_capacity(2 * n);
-        for r in &res {
-            ed.push(r.1);
-            ed.push(r.2);
-        }
-        let their = dec_u64(&self.net.exchange(vec![(other, enc_u64(&ed))], &[other], Traffic::Online).pop().unwrap());
-        let zs: Vec<u64> = par_map(chunks, |ch| {
-            let mut acc = 0u64;
-            for i in ch * CH..((ch + 1) * CH).min(n) {
-                let sk = &res[i].3;
-                let gc = batch.gate(i as u64, l);
-                let e = fp61_add(ed[2 * i], their[2 * i]);
-                let dd = fp61_add(ed[2 * i + 1], their[2 * i + 1]);
-                acc = fp61_add(acc, check_z_share(me == a, sk, &corr[i].2, e, dd, &gc));
-            }
-            acc
-        });
-        let z_me = zs.into_iter().fold(0, fp61_add);
-        let z_other = dec_u64(&self.net.exchange(vec![(other, enc_u64(&[z_me]))], &[other], Traffic::Online).pop().unwrap())[0];
-        assert_eq!(fp61_add(z_me, z_other), 0, "custodian {me}: one-hot check rejected the dealer's keys (call {c})");
-        self.one_hot_gates += n as u64;
-        (res.into_iter().map(|r| r.0).collect(), d)
-    }
-
-    /// Spline, then truncate its `Q_out` output to `2^out_frac` (`|f| < 2^out_int_bits`).
-    pub fn spline_to(&mut self, spec: &SplineSpec, x: &Au, out_frac: u32, out_int_bits: u32) -> Au {
-        let y = self.spline(spec, x);
-        let ob = spec.tables[0].out_bits;
-        self.trunc(&y, ob + out_int_bits, ob - out_frac)
-    }
 
     // --------------------------------------------------------------------------------------------------
     // Beaver products (dealt MACs + sacrifice)
