@@ -56,10 +56,7 @@ void main() {
         barrier();
         uint64_t hi = 0ul, lo = 0ul;
         for (uint kk = 0u; kk < kc; kk++) {
-            uint64_t a = sl[lr * KC + kk], b = sr[lc * KC + kk];
-            uint64_t pl = a * b;
-            lo += pl;
-            hi += mulhi64(a, b) + (lo < pl ? 1ul : 0ul);
+            mac128(hi, lo, sl[lr * KC + kk], sr[lc * KC + kk]);
         }
         res = addmod(res, redc(hi, lo, p, mu), p);
         memoryBarrierShared();

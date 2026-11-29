@@ -2,10 +2,11 @@
 // Negacyclic NTT / INTT over one RNS prime, Harvey lazy butterflies with Shoup twiddles: the same butterfly
 // network, twiddle order and lazy ranges ([0, 4p) until the final reduction) as the CPU `FastNtt`.
 //
-// One workgroup owns one length-n line (n <= 1024) and keeps it in workgroup memory for all log2(n)
-// stages, so the device buffer is read once and written once per line. Lines:
-//   row mode:    line g, element e  ->  base + g n + e                       (contiguous)
-//   column mode: line g = l n + z, element e  ->  base + (l n + e) n + z     (stride n inside plane l)
+// One workgroup owns S = 2^logs adjacent length-n lines (n S <= 4096) and keeps them in workgroup memory for
+// all log2(n) stages, so the device buffer is read once and written once per line. Group g, line c < S:
+//   row mode:    element e  ->  base + (g S + c) n + e                              (contiguous)
+//   column mode: g = l (n / S) + zs, element e  ->  base + (l n + e) n + zs S + c   (stride n inside plane l;
+//                the S columns of a group are adjacent words, so each stride step reads one run of S)
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
@@ -20,30 +21,37 @@ layout(push_constant) uniform Push {
     uint pb;
     uint base;
     uint gx;
-    uint lines;
+    uint groups;
+    uint logs;
 } pc;
 
-shared uint64_t sm[1024];
+shared uint64_t sm[4096];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint line = gl_WorkGroupID.y * pc.gx + gl_WorkGroupID.x;
-    if (line >= pc.lines) {
+    uint g = gl_WorkGroupID.y * pc.gx + gl_WorkGroupID.x;
+    if (g >= pc.groups) {
         return;
     }
-    uint n = pc.n, hn = n >> 1;
+    uint n = pc.n, hn = n >> 1, S = 1u << pc.logs, cm = S - 1u;
     bool inverse = (pc.mode & 1u) != 0u;
-    uint a0, stride;
+    // Element e of line c lives at a0 + e estride + c cstride, and at sm[(e << logs) + c].
+    uint a0, estride, cstride;
     if ((pc.mode & 2u) != 0u) {
-        a0 = pc.base + (line >> pc.logn) * n * n + (line & (n - 1u));
-        stride = n;
+        uint per = n >> pc.logs;
+        uint l = g / per, zs = g - l * per;
+        a0 = pc.base + l * n * n + (zs << pc.logs);
+        estride = n;
+        cstride = 1u;
     } else {
-        a0 = pc.base + line * n;
-        stride = 1u;
+        a0 = pc.base + (g << pc.logs) * n;
+        estride = 1u;
+        cstride = n;
     }
+    uint total = n << pc.logs, bfs = hn << pc.logs;
     uint64_t p = tab[pc.pb + TAB_P], p2 = p << 1;
-    for (uint e = tid; e < n; e += 256u) {
-        sm[e] = d[a0 + e * stride];
+    for (uint q = tid; q < total; q += 256u) {
+        sm[q] = d[a0 + (q >> pc.logs) * estride + (q & cm) * cstride];
     }
     memoryBarrierShared();
     barrier();
@@ -52,9 +60,10 @@ void main() {
         uint lt = pc.logn - 1u;
         for (uint m = 1u; m < n; m <<= 1) {
             uint t = 1u << lt;
-            for (uint b = tid; b < hn; b += 256u) {
+            for (uint q = tid; q < bfs; q += 256u) {
+                uint b = q >> pc.logs, c = q & cm;
                 uint i = b >> lt, j = b & (t - 1u);
-                uint iu = 2u * i * t + j, iv = iu + t;
+                uint iu = ((2u * i * t + j) << pc.logs) + c, iv = iu + (t << pc.logs);
                 uint64_t w = tab[tw + 2u * (m + i)], ws = tab[tw + 2u * (m + i) + 1u];
                 uint64_t u = sm[iu], v = sm[iv];
                 uint64_t uu = u >= p2 ? u - p2 : u;
@@ -66,19 +75,20 @@ void main() {
             barrier();
             lt -= 1u;
         }
-        for (uint e = tid; e < n; e += 256u) {
-            uint64_t x = sm[e];
+        for (uint q = tid; q < total; q += 256u) {
+            uint64_t x = sm[q];
             x = x >= p2 ? x - p2 : x;
-            d[a0 + e * stride] = x >= p ? x - p : x;
+            d[a0 + (q >> pc.logs) * estride + (q & cm) * cstride] = x >= p ? x - p : x;
         }
     } else {
         uint tw = pc.pb + TAB_TW + 2u * n;
         uint lt = 0u;
         for (uint m = hn; m >= 1u; m >>= 1) {
             uint t = 1u << lt;
-            for (uint b = tid; b < hn; b += 256u) {
+            for (uint q = tid; q < bfs; q += 256u) {
+                uint b = q >> pc.logs, c = q & cm;
                 uint i = b >> lt, j = b & (t - 1u);
-                uint iu = 2u * i * t + j, iv = iu + t;
+                uint iu = ((2u * i * t + j) << pc.logs) + c, iv = iu + (t << pc.logs);
                 uint64_t w = tab[tw + 2u * (m + i)], ws = tab[tw + 2u * (m + i) + 1u];
                 uint64_t u = sm[iu], v = sm[iv];
                 uint64_t s = u + v;
@@ -90,10 +100,10 @@ void main() {
             lt += 1u;
         }
         uint64_t ni = tab[pc.pb + TAB_NINV], nis = tab[pc.pb + TAB_NINV + 1u];
-        for (uint e = tid; e < n; e += 256u) {
-            uint64_t x = mul_lazy(sm[e], ni, nis, p);
+        for (uint q = tid; q < total; q += 256u) {
+            uint64_t x = mul_lazy(sm[q], ni, nis, p);
             x = x >= p2 ? x - p2 : x;
-            d[a0 + e * stride] = x >= p ? x - p : x;
+            d[a0 + (q >> pc.logs) * estride + (q & cm) * cstride] = x >= p ? x - p : x;
         }
     }
 }

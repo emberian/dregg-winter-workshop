@@ -28,9 +28,9 @@ layout(push_constant) uniform Push {
 } pc;
 
 uint64_t dot2(uint64_t x0, uint64_t y0, uint64_t x1, uint64_t y1, uint64_t p, uint64_t mu) {
-    uint64_t lo0 = x0 * y0, lo1 = x1 * y1;
-    uint64_t lo = lo0 + lo1;
-    uint64_t hi = mulhi64(x0, y0) + mulhi64(x1, y1) + (lo < lo0 ? 1ul : 0ul);
+    uint64_t hi = 0ul, lo = 0ul;
+    mac128(hi, lo, x0, y0);
+    mac128(hi, lo, x1, y1);
     return redc(hi, lo, p, mu);
 }
 

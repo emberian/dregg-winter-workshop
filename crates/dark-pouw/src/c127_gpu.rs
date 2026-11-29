@@ -9,7 +9,7 @@
 //! | CPU ([`crate::c127_ctct_lora`]) | device |
 //! |---|---|
 //! | `FastNtt::{forward, inverse}`, `ntt_rows`, `ntt_cols` | `ntt.comp`: one workgroup per length-`n` line, all stages in workgroup memory |
-//! | `SlotConv` slot transform | `slot.comp`: 18-term Shoup inner products per point |
+//! | `SlotConv` slot transform | `slot.comp`: the same 82-multiplication CRT convolution per point |
 //! | `mod_up`, `mod_down` | `pointwise.comp` around the two transforms |
 //! | `KsKey::a_rows` (XOF expansion of the key's `a` half) | `xof_a.comp`: the `a` half never crosses the bus and is never stored |
 //! | `ks_acc_r2key` | `ks_ip.comp` on tiles of rows, fed by `xof_a.comp` |
@@ -36,8 +36,8 @@ const SPV_GEMM: &[u8] = include_bytes!("../shaders/fhe/gemm.spv");
 /// Offsets inside one prime's table block (`shaders/fhe/common.glsl`).
 const TAB_NINV: usize = 3;
 const TAB_SLOT_FWD: usize = 8;
-const TAB_SLOT_INV: usize = 44;
-pub const TAB_TW: usize = 80;
+const TAB_SLOT_INV: usize = 90;
+pub const TAB_TW: usize = 176;
 
 const OP_CONVERT: u32 = 0;
 const OP_MD_DELTA: u32 = 1;
@@ -49,10 +49,6 @@ const OP_COPY: u32 = 5;
 fn spv_words(bytes: &[u8]) -> Vec<u32> {
     assert_eq!(bytes.len() % 4, 0);
     bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
-}
-
-fn shoup(w: u64, p: u64) -> u64 {
-    (((w as u128) << 64) / p as u128) as u64
 }
 
 /// Push-constant block builder (std430: `u64` members aligned to 8).
@@ -91,16 +87,16 @@ pub fn tables(ring: &C127Ring) -> Vec<u64> {
     let n = ring.n;
     let mut t = Vec::with_capacity(ring.pr.len() * table_block(n));
     for pr in &ring.pr {
-        let (p, c) = (pr.p, pr.ctx());
+        let c = pr.ctx();
         let mut blk = vec![0u64; table_block(n)];
-        blk[0] = p;
+        blk[0] = pr.p;
         blk[1] = c.mu_neg_inv;
         blk[2] = c.r2;
         (blk[TAB_NINV], blk[TAB_NINV + 1]) = pr.fntt.ninv;
-        for k in 0..DEG_W {
-            for (off, mat) in [(TAB_SLOT_FWD, &pr.fwd), (TAB_SLOT_INV, &pr.inv)] {
-                let h = c.from_mont(mat[0][k]);
-                (blk[off + 2 * k], blk[off + 2 * k + 1]) = (h, shoup(h, p));
+        for (off, conv) in [(TAB_SLOT_FWD, &pr.fwd_conv), (TAB_SLOT_INV, &pr.inv_conv)] {
+            let words = conv.l1.iter().chain(conv.l2.iter().flatten().flatten()).chain(conv.l6.iter().flatten().flatten());
+            for (dst, &w) in blk[off..off + 82].iter_mut().zip(words) {
+                *dst = w;
             }
         }
         for i in 0..n {
@@ -145,6 +141,9 @@ impl Profile {
 /// A hybrid key-switching key on the device: the `b` half per `(digit, prime)`; the `a` half stays a seed.
 pub struct DevKey {
     pub b: Vec<Vec<DVec>>,
+    /// The `a` half expanded once on the device and kept there, or `None` to re-expand it tile by tile in
+    /// every inner product.
+    a: Option<Vec<Vec<DVec>>>,
     seed_a: crate::xof::Digest,
 }
 
@@ -174,6 +173,9 @@ pub struct GpuFhe<'r> {
     /// Rows of `n` points per key inner-product tile (XOF expansion followed by the inner product on the
     /// same rows). `18 n` rows is one whole `R2` component.
     pub tile_rows: usize,
+    /// Adjacent columns (rows) one NTT workgroup transforms together in column (row) mode.
+    pub col_strip: usize,
+    pub row_strip: usize,
     /// Scratch for the expanded `a` tiles of the two digits.
     a_tile: Option<[DVec; 2]>,
     pub prof: Profile,
@@ -183,7 +185,7 @@ impl<'r> GpuFhe<'r> {
     pub fn new(ring: &'r C127Ring) -> Result<Self, String> {
         assert!(L == 2, "ks_ip.comp is written for two RNS digits");
         let mut vk = VkCompute::open(false)?;
-        let p_ntt = vk.add_pipeline(&spv_words(SPV_NTT), 2, 28)?;
+        let p_ntt = vk.add_pipeline(&spv_words(SPV_NTT), 2, 32)?;
         let p_slot = vk.add_pipeline(&spv_words(SPV_SLOT), 2, 24)?;
         let p_pw = vk.add_pipeline(&spv_words(SPV_POINTWISE), 3, 40)?;
         let p_ip = vk.add_pipeline(&spv_words(SPV_KS_IP), 9, 24)?;
@@ -193,7 +195,7 @@ impl<'r> GpuFhe<'r> {
         let t = tables(ring);
         let tab = vk.alloc(8 * t.len() as u64)?;
         vk.upload(&tab, as_bytes(&t))?;
-        Ok(Self { vk, ring, tab, p_ntt, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, a_tile: None, prof: Profile::default() })
+        Ok(Self { vk, ring, tab, p_ntt, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, a_tile: None, prof: Profile::default() })
     }
 
     pub fn device_name(&self) -> &str {
@@ -271,9 +273,17 @@ impl<'r> GpuFhe<'r> {
         let n = self.ring.n;
         assert!(v.len % n == 0 && (!cols || v.len % (n * n) == 0));
         let lines = v.len / n;
-        let (gx, groups) = Self::grid(lines, 1);
+        // Lines per workgroup: a power of two dividing the line count (and `n` in column mode), within the
+        // kernel's 4096 words of workgroup memory.
+        let want = if cols { self.col_strip } else { self.row_strip };
+        let mut logs = 0u32;
+        while (2usize << logs) <= want && (n << (logs + 1)) <= 4096 && (if cols { n } else { lines }) % (2 << logs) == 0 {
+            logs += 1;
+        }
+        let ngroups = lines >> logs;
+        let (gx, groups) = Self::grid(ngroups, 1);
         let mode = inverse as u32 | (cols as u32) << 1;
-        let push = Push::default().u32s(&[n as u32, n.trailing_zeros(), mode, self.pb(j), 0, gx, lines as u32]);
+        let push = Push::default().u32s(&[n as u32, n.trailing_zeros(), mode, self.pb(j), 0, gx, ngroups as u32, logs]);
         let ms = self.vk.run(self.p_ntt, &[&v.buf, &self.tab], &push.0, groups)?;
         self.prof.add(label, ms);
         Ok(())
@@ -411,8 +421,10 @@ impl<'r> GpuFhe<'r> {
         Ok([self.mod_down(u0, shape, tmul)?, self.mod_down(u1, shape, tmul)?])
     }
 
-    /// Uploads the `b` half of an `R2` key; the `a` half is regenerated on the device from `seed_a`.
-    pub fn upload_key(&mut self, key: &KsKey) -> Result<DevKey, String> {
+    /// Uploads the `b` half of an `R2` key. The `a` half never crosses the bus: with `resident_a` it is
+    /// expanded from `seed_a` on the device once and kept (as much device memory again as `b`), otherwise every
+    /// inner product re-expands it into a transient tile.
+    pub fn upload_key(&mut self, key: &KsKey, resident_a: bool) -> Result<DevKey, String> {
         assert_eq!(key.shape, KeyShape::R2);
         let mut b = Vec::with_capacity(L);
         for bi in &key.b {
@@ -422,12 +434,28 @@ impl<'r> GpuFhe<'r> {
             }
             b.push(row);
         }
-        Ok(DevKey { b, seed_a: key.seed_a })
+        let a = if resident_a {
+            let rows = self.ring.r2len() / self.ring.n;
+            let mut a = Vec::with_capacity(L);
+            for i in 0..L {
+                let mut row = Vec::with_capacity(L + 1);
+                for j in 0..=L {
+                    let v = self.alloc(self.ring.r2len())?;
+                    self.expand_a(&key.seed_a, i, j, 0, rows, &v)?;
+                    row.push(v);
+                }
+                a.push(row);
+            }
+            Some(a)
+        } else {
+            None
+        };
+        Ok(DevKey { b, a, seed_a: key.seed_a })
     }
 
     pub fn free_key(&mut self, key: DevKey) {
-        for b in key.b.into_iter().flatten() {
-            self.free(b);
+        for v in key.b.into_iter().chain(key.a.into_iter().flatten()).flatten() {
+            self.free(v);
         }
     }
 
@@ -464,6 +492,22 @@ impl<'r> GpuFhe<'r> {
     pub fn ks_acc_r2key(&mut self, c: &[DVec], digits: &[Vec<Option<DVec>>], key: &DevKey, u: &DevQp, first: bool) -> Result<(), String> {
         let n = self.ring.n;
         let rows = self.ring.r2len() / n;
+        if let Some(a) = &key.a {
+            // Resident `a`: one dispatch per prime over the whole component.
+            let count = rows * n;
+            let (gx, groups) = Self::grid(count, 64);
+            for j in 0..=L {
+                let dig = |i: usize| digits[i][j].as_ref().unwrap_or(&c[i]);
+                let push = Push::default().u32s(&[count as u32, gx, self.pb(j), 0, 0, first as u32]);
+                let bufs = [
+                    &dig(0).buf, &dig(1).buf, &key.b[0][j].buf, &key.b[1][j].buf, &a[0][j].buf, &a[1][j].buf, &u[0][j].buf, &u[1][j].buf,
+                    &self.tab,
+                ];
+                let ms = self.vk.run(self.p_ip, &bufs, &push.0, groups)?;
+                self.prof.add("ks_ip", ms);
+            }
+            return Ok(());
+        }
         let tile = self.tile_rows.min(rows);
         let a_tile = match self.a_tile.take() {
             Some(t) if t[0].len >= tile * n => t,
@@ -721,6 +765,17 @@ pub mod gate {
                 pr.slot_apply(inverse, &mut cpu, n * n);
                 rep.check(format!("slot {} prime {j}", if inverse { "inverse" } else { "forward" }), &g.download(&dv)?, &cpu);
             }
+            // Every strip width the kernel supports at this `n`.
+            let saved = (g.col_strip, g.row_strip);
+            for strip in [1usize, 2, 8] {
+                (g.col_strip, g.row_strip) = (strip, strip);
+                g.ntt("ntt_cols", j, &dv, true, false)?;
+                g.ntt("ntt_rows", j, &dv, false, true)?;
+                pr.ntt_cols(&mut cpu, false);
+                pr.ntt_rows(&mut cpu, true);
+                rep.check(format!("ntt_cols + intt_rows prime {j}, strips of {strip}"), &g.download(&dv)?, &cpu);
+            }
+            (g.col_strip, g.row_strip) = saved;
             g.fwd(j, Shape::R2, &dv)?;
             ring.fwd_r2(j, &mut cpu);
             rep.check(format!("fwd_r2 prime {j}"), &g.download(&dv)?, &cpu);
@@ -873,7 +928,7 @@ pub mod gate {
             }
         }
         // Key inner product with the s_Z key, whole-component tile and a small tile.
-        let dk_z = g.upload_key(k_z)?;
+        let dk_z = g.upload_key(k_z, false)?;
         let mut cpu_u = fhe.zero_qp(Shape::R2);
         fhe.ks_acc_r2key(&cpu_digits, k_z, &mut cpu_u);
         let saved_tile = g.tile_rows;
@@ -890,6 +945,18 @@ pub mod gate {
             free_all(g, u0.into_iter().chain(u1));
         }
         g.tile_rows = saved_tile;
+        // The same inner product with the `a` half resident on the device.
+        let dk_res = g.upload_key(k_z, true)?;
+        let u = g.alloc_qp(ring.r2len())?;
+        g.ks_acc_r2key(&c2, &digits, &dk_res, &u, true)?;
+        for comp in 0..2 {
+            for j in 0..=L {
+                rep.check(format!("ks inner product u{comp} prime {j} (resident a)"), &g.download(&u[comp][j])?, &cpu_u[comp][j]);
+            }
+        }
+        let [u0, u1] = u;
+        free_all(g, u0.into_iter().chain(u1));
+        g.free_key(dk_res);
         // Tooth: one coefficient of the key's b half is wrong on the device.
         let mut bad = k_z.b[1][0].clone();
         let pos = bad.len() / 2 + 1;
@@ -921,7 +988,7 @@ pub mod gate {
         free_all(g, d0.into_iter().chain(d1));
 
         // Whole relinearization.
-        let dk_xz = g.upload_key(k_xz)?;
+        let dk_xz = g.upload_key(k_xz, false)?;
         let c3 = upload_rns(g, &tc.c[3])?;
         let u = g.relin_accumulate(&c2, &c3, &dk_z, &dk_xz)?;
         let cpu_acc = fhe.relin_accumulate(&tc.c[2], &tc.c[3]);
@@ -1104,11 +1171,11 @@ pub mod bench {
 
         // Transfers.
         let comp_bytes = ring.r2len() * 8;
-        let dkeys = match g.as_deref_mut() {
+        let mut dkeys = match g.as_deref_mut() {
             Some(g) => {
                 g.prof = Profile::default();
                 let t0 = Instant::now();
-                let keys = (g.upload_key(k_z)?, g.upload_key(k_xz)?);
+                let keys = (g.upload_key(k_z, false)?, g.upload_key(k_xz, false)?);
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
                 push("upload b halves of both R2 keys (once per key set)", None, Some((ms, Vec::new())), Some(2 * L * (L + 1) * comp_bytes));
                 Some(keys)
@@ -1180,6 +1247,10 @@ pub mod bench {
                     );
                 }
                 g.tile_rows = whole;
+                let dk_res = g.upload_key(k_z, true)?;
+                let gp = best_gpu(g, reps, |g| g.ks_acc_r2key(c2, &digits, &dk_res, &u, true))?;
+                push("key inner product, one R2 key, a-half resident on the device", None, Some(gp), None);
+                g.free_key(dk_res);
                 g.free_digits(digits);
                 free_qp(g, u);
             }
@@ -1215,7 +1286,21 @@ pub mod bench {
             let (c, k) = (dc.as_ref().unwrap(), dkeys.as_ref().unwrap());
             g.relinearize(c, &k.0, &k.1, fhe.t())
         });
-        push("relinearize, device-resident (relin_accumulate + mod_down pair + add)", Some(cpu), gp, None);
+        push("relinearize, operands on device, key a-halves streamed from seed", Some(cpu), gp, None);
+        if let Some(g) = g.as_deref_mut() {
+            let (c, old) = (dc.as_ref().unwrap(), dkeys.take().unwrap());
+            g.free_key(old.0);
+            g.free_key(old.1);
+            g.prof = Profile::default();
+            let t0 = Instant::now();
+            let keys = (g.upload_key(k_z, true)?, g.upload_key(k_xz, true)?);
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let kern: Vec<_> = g.prof.0.iter().map(|(k, v)| (*k, v.0, v.1)).collect();
+            push("upload b halves and expand a halves of both R2 keys on the device (once per key set)", None, Some((ms, kern)), Some(2 * L * (L + 1) * comp_bytes));
+            let gp = best_gpu(g, reps, |g| g.relinearize(c, &keys.0, &keys.1, fhe.t()))?;
+            push("relinearize, operands on device, key a-halves resident", Some(cpu), Some(gp), None);
+            dkeys = Some(keys);
+        }
         if let (Some(g), Some(c), Some((ka, kb))) = (g.as_deref_mut(), dc, dkeys) {
             c.into_iter().flatten().for_each(|v| g.free(v));
             g.free_key(ka);

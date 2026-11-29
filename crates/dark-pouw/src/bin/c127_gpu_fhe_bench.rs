@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Bit-exact gate and phase timings of the C127 `ct x ct` datapath on a Vulkan device against the CPU path.
 //!
-//! Usage: `c127_gpu_fhe_bench [--n 512] [--k1 8] [--rank 8] [--reps 5] [--tile-rows R] [--skip-gate]
+//! Usage: `c127_gpu_fhe_bench [--n 512] [--k1 8] [--rank 8] [--reps 5] [--tile-rows R] [--col-strip S] [--row-strip S] [--skip-gate]
 //! [--tensor-only] [--cpu-only] [--json PATH]`
 //!
 //! The gate compares every device phase with its CPU function word for word and runs the mutation teeth; the
@@ -45,6 +45,8 @@ fn main() {
     let mut rep = gate::Report::default();
     if let Some(g) = g.as_mut() {
         g.tile_rows = arg(&args, "--tile-rows", g.tile_rows);
+        g.col_strip = arg(&args, "--col-strip", g.col_strip);
+        g.row_strip = arg(&args, "--row-strip", g.row_strip);
         if !flag("--skip-gate") {
             if !tensor_only {
                 gate::transforms(g, &mut rep).expect("transform gate");
