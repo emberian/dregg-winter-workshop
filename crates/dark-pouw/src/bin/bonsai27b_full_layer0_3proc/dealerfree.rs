@@ -65,6 +65,7 @@ impl Party {
     /// Offline phase: two runs (helpers `i mod 3`, `i + 1 mod 3`) for every spline call `i` of `schedule`.
     pub fn preprocess_splines(&mut self, schedule: &[(Shape, usize)]) {
         let t_start = Instant::now();
+        dark_nonlin::dpf_dkg3::set_threads(dark_pouw::par::num_threads());
         for (i, &(sh, n)) in schedule.iter().enumerate() {
             for k in 0..2 {
                 let d = (i + k) % 3;
