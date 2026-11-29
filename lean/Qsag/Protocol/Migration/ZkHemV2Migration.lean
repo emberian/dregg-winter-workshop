@@ -219,12 +219,16 @@ structure ZkHemV2MigrationWireProof (D : Type) where
   roundMsgs : List (SuccinctRoundMsg D (WhirPub QuinticGoldilocks))
   openings : List (QuinticGoldilocks × List D)
 
-/-- **Perfect Zero-Knowledge Simulation of the `ZkHemV2` R1CS Wire Blinding Layer**:
-    Composes `ZkHemV2.v2_mask_line_view_perfectly_simulated`,
-    `ZkHemV2.v2_fold_scalars_perfectly_simulated`, and
-    `ZkHemV2.v2_blinding_residue_ring_perfectly_simulated`: for any witness-derived Stage-0 word,
-    fold row, and residue ring image, the wire view is `CoinBijectionSimulated`
-    independent of the secret witness `sk`! -/
+/-- **Three wire-blinding views, each simulated on its own coins.** The conjunction of
+    `ZkHemV2.v2_mask_line_view_perfectly_simulated`, `ZkHemV2.v2_fold_scalars_perfectly_simulated`
+    and `ZkHemV2.v2_blinding_residue_ring_perfectly_simulated`: the mask-line view, the fold scalars
+    and the blinding residues are each `CoinBijectionSimulated` over a separate coin space.
+
+    This is not a joint simulation of the wire view, and the statement does not mention the secret
+    key. A joint reading does not follow: when the residues and the first fold claim come from one
+    shared polynomial, `shared_polynomial_views_obstruct_full_sim` (`ZkHemV2ComposedZkAndCerts.lean`)
+    shows that no simulator exists. The joint Stage-0 and mask-line simulator is
+    `all_fold_projected_four_view_sim` in that file. -/
 theorem zkHemV2Migration_wire_perfectly_simulated {ι κ : Type}
     (β : QuinticGoldilocks) (hβ : β ≠ CommRingOps.zero)
     (ℓ : ZkHem.LinForm ι QuinticGoldilocks)
