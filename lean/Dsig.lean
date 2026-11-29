@@ -77,3 +77,4 @@ import Dsig.ConcreteSecurity.WhirShipped
 import Dsig.Spine.Batch
 import Dsig.ConcreteSecurity.Audit
 import Dsig.Spine.Wiring
+import Dsig.Spine.BinaryCircuit
