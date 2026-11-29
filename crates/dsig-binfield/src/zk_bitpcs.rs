@@ -1,0 +1,250 @@
+//! Hiding commitment to a packed bit table, with a zero-knowledge opening of one evaluation
+//! claim.
+//!
+//! [`crate::pcs`] commits a bit table `m : {0, 1}^n -> F_2` one bit per bit and opens claims
+//! `m~(z) = v` by ring switching [DP24, §3] followed by BaseFold. Its openings are not hiding:
+//! the 64 lanes `s_u = m~(u, z_hi)` are linear functionals of the table in the clear, and the
+//! BaseFold symbols are deterministic codeword values. This module opens one claim with:
+//!
+//! 1. **Blinded lanes.** The table's top variable `b` is a *blinding variable*: its `b = 1` half
+//!    holds uniform bits that no relation reads (the caller's protocol puts the factor `1 + b` on
+//!    every relation it proves, and sums over `b`, so its claim point has a uniform `z_b`). For
+//!    `z = (z_lo, z', z_b)` (`z_lo` the 6 lane variables), each lane is
+//!    `s_u = (1 + z_b) D_u + z_b β_u`, `β_u = Σ_y B(u, y) eq(z', y)` over the blinding bits
+//!    `B(u, ·)` of lane `u`. If `z_b != 0` and the `GF(2)`-span of `{eq(z', y)}_y` is all of
+//!    `GF(2^320)`, then `β_u` is uniform and independent across lanes, so the lanes are uniform
+//!    subject to the one relation `Σ_u eq(z_lo, u) s_u = v`, whatever the data `D`.
+//!    [`blinding_spans`] decides that condition; the prover refuses and the verifier rejects a
+//!    point where it fails, so it costs completeness (probability about `2^-127` for
+//!    `n - 7 >= 10` [bitz_zk §7, Lemma S, not mechanised]) and never hiding.
+//! 2. **Zero-knowledge BaseFold.** The ring-switch relation is the linear query
+//!    `Σ_y P(y) W(y) = σ` on the packed polynomial `P` (`2^(n-6)` words, each 64 bits of the
+//!    table), with `W(y) = φ_α(eq(z_hi, y))` and `σ` a function of the lanes and `α`
+//!    ([`crate::pcs`]'s ring switching for one claim). It is opened by [`crate::zk_pcs`], the
+//!    zero-knowledge BaseFold of [Dia25, Cons. 4.1], on `P` lifted to `BinExt`.
+//!
+//! **Zero knowledge.** The view is the lanes and the `zk_pcs` view. Lean: the lanes are the image
+//! of the blinding bits under an XOR translation that matches any two tables with the same claim
+//! (`Dsig.Crypto.ZkBitPcs.lanes_blinding_bijection`), and the `zk_pcs` view depends on `P` only
+//! through `σ` (`Dsig.Crypto.ZkBaseFold.basefold_simulator_bijection`, given [Dia25, Lemma 4.4]),
+//! and `σ` is a function of the lanes; `Dsig.Crypto.ZkBitPcs.zk_bitpcs_simulator` composes them.
+//!
+//! **Soundness** is ring switching's for one claim [DP24, Thm. 3.5] and `zk_pcs`'s (its module
+//! documentation).
+//!
+//! **Cost.** `P` is committed as `BinExt` values (40 bytes per 64 table bits before the rate),
+//! five times the `GF(2^64)` code of [`crate::pcs`]; a `GF(2^64)`-valued zero-knowledge code is
+//! not built. The smallest table is `2^18` bits, where `zk_pcs`'s pads (one per symbol the query
+//! phase can open) first fit; an opening there is about 440 kB.
+//!
+//! [DP24] Diamond, Posen. Polylogarithmic proofs for multilinears over binary towers. ePrint 2024/504.
+//! [Dia25] Diamond. Zero-knowledge polynomial commitment in binary fields. ePrint 2025/1015.
+
+use crate::ext::BinExt;
+use crate::gf64::GF2_64;
+use crate::pcs::{BinPcsError, PhiLut, powers_alpha};
+use crate::poly::eq_table;
+use crate::transcript::BinTranscript;
+use crate::zk_pcs::{self, ZkCommitment, ZkPcsParams, ZkPcsProof, ZkProverState};
+
+/// Lane variables: 64 bits per packed word.
+pub const LANE_VARS: usize = 6;
+/// Fewest variables below the blinding variable and above the lanes: the blinding bits of one
+/// lane must be able to span `GF(2^320)`, which needs at least `320 < 2^9` of them.
+pub const MIN_SPAN_VARS: usize = 9;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZkBitParams {
+    /// `n`: variables of the table, the blinding variable last.
+    pub bit_vars: usize,
+    pub pcs: ZkPcsParams,
+}
+
+impl ZkBitParams {
+    pub fn qrom_128(bit_vars: usize) -> Result<Self, BinPcsError> {
+        if bit_vars < LANE_VARS + MIN_SPAN_VARS + 1 {
+            return Err(BinPcsError::Size);
+        }
+        Ok(Self { bit_vars, pcs: ZkPcsParams::qrom_128(bit_vars - LANE_VARS)? })
+    }
+
+    pub fn descriptor(&self) -> Vec<u8> {
+        let mut out = b"dsig-zkbitpcs/v1".to_vec();
+        out.extend_from_slice(&(self.bit_vars as u64).to_le_bytes());
+        out.extend_from_slice(&self.pcs.descriptor());
+        out
+    }
+
+    /// Words of the table.
+    pub fn words(&self) -> usize {
+        1 << (self.bit_vars - LANE_VARS)
+    }
+}
+
+/// `GF(2)`-rank of a list of `GF(2^320)` elements, as 320-bit vectors.
+pub fn gf2_rank(vectors: &[BinExt]) -> usize {
+    let mut basis: Vec<[u64; 5]> = Vec::new();
+    let mut pivots: Vec<usize> = Vec::new();
+    for v in vectors {
+        let mut x: [u64; 5] = core::array::from_fn(|i| v.0[i].0);
+        for (b, &p) in basis.iter().zip(&pivots) {
+            if (x[p / 64] >> (p % 64)) & 1 == 1 {
+                for i in 0..5 {
+                    x[i] ^= b[i];
+                }
+            }
+        }
+        if let Some(p) = (0..320).find(|&p| (x[p / 64] >> (p % 64)) & 1 == 1) {
+            // Keep the basis reduced: clear the new pivot from the earlier rows.
+            for b in basis.iter_mut() {
+                if (b[p / 64] >> (p % 64)) & 1 == 1 {
+                    for i in 0..5 {
+                        b[i] ^= x[i];
+                    }
+                }
+            }
+            basis.push(x);
+            pivots.push(p);
+            if basis.len() == 320 {
+                break;
+            }
+        }
+    }
+    basis.len()
+}
+
+/// Whether the claim point `z` hides the lanes: its blinding coordinate is nonzero and the
+/// `GF(2)`-span of `{eq(z', y)}_y` (`z'` the coordinates between the lanes and the blinding
+/// variable) is all of `GF(2^320)`.
+pub fn blinding_spans(z: &[BinExt]) -> bool {
+    let n = z.len();
+    n > LANE_VARS + MIN_SPAN_VARS && z[n - 1] != BinExt::ZERO && gf2_rank(&eq_table(&z[LANE_VARS..n - 1])) == 320
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkBitCommitment(pub ZkCommitment);
+
+pub struct ZkBitState {
+    params: ZkBitParams,
+    words: Vec<u64>,
+    commitment: ZkCommitment,
+    pcs: ZkProverState,
+}
+
+impl ZkBitState {
+    pub fn commitment(&self) -> ZkBitCommitment {
+        ZkBitCommitment(self.commitment.clone())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkBitProof {
+    pub lanes: [BinExt; 64],
+    pub pcs: ZkPcsProof,
+}
+
+impl ZkBitProof {
+    pub fn byte_len(&self) -> usize {
+        64 * crate::BIN_EXT_BYTES + self.pcs.byte_len()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZkBitError {
+    Shape,
+    /// The claim point does not hide the lanes ([`blinding_spans`]).
+    Blinding,
+    /// The lanes do not give the claimed value.
+    Lanes,
+    Pcs(BinPcsError),
+}
+
+/// The 64 lanes `s_u = m~(u, z_hi)` of the packed table at `z_hi`.
+pub fn lanes(words: &[u64], z_hi: &[BinExt]) -> [BinExt; 64] {
+    let eq_hi = eq_table(z_hi);
+    assert_eq!(eq_hi.len(), words.len(), "one eq value per word");
+    let mut s = [BinExt::ZERO; 64];
+    for (w, e) in words.iter().zip(&eq_hi) {
+        let mut bits = *w;
+        while bits != 0 {
+            let u = bits.trailing_zeros() as usize;
+            s[u] ^= *e;
+            bits &= bits - 1;
+        }
+    }
+    s
+}
+
+/// The linear query on `P` that ring switching reduces the lanes to.
+fn ring_query(params: &ZkBitParams, z: &[BinExt], lanes: &[BinExt; 64], t: &mut BinTranscript) -> zk_pcs::LinearQuery {
+    t.absorb_ext(b"zkbitpcs/lanes", lanes);
+    let alpha = t.challenge_ext();
+    let pows = powers_alpha(alpha);
+    let phi = PhiLut::new(&pows);
+    let mut sigma = BinExt::ZERO;
+    for k in 0..320 {
+        let ck = (0..64).fold(0u64, |acc, u| acc | (lanes[u].bit(k) << u));
+        sigma ^= pows[k].mul_gf64(GF2_64(ck));
+    }
+    let weights = eq_table(&z[LANE_VARS..]).into_iter().map(|e| phi.apply(e)).collect();
+    debug_assert_eq!(z.len(), params.bit_vars);
+    (weights, sigma)
+}
+
+fn bind(params: &ZkBitParams, commitment: &ZkCommitment, z: &[BinExt], v: BinExt, t: &mut BinTranscript) {
+    t.absorb(b"zkbitpcs/params", &params.descriptor());
+    t.absorb_digest(b"zkbitpcs/root", &commitment.root);
+    t.absorb_ext(b"zkbitpcs/point", z);
+    t.absorb_ext(b"zkbitpcs/value", &[v]);
+}
+
+/// Commit the table `words` (`params.words()` words; the top half, `b = 1`, is the caller's
+/// blinding half). `sample` must be a cryptographic source of uniform elements.
+pub fn commit(params: &ZkBitParams, words: &[u64], sample: impl FnMut() -> BinExt) -> ZkBitState {
+    assert_eq!(words.len(), params.words(), "packed word count");
+    let message: Vec<BinExt> = words.iter().map(|&w| BinExt::from_gf64(GF2_64(w))).collect();
+    let (commitment, pcs) = zk_pcs::commit(&params.pcs, &message, sample);
+    ZkBitState { params: params.clone(), words: words.to_vec(), commitment, pcs }
+}
+
+/// Open `m~(z) = v`. Consumes the state: a second opening under one root would not be zero
+/// knowledge.
+pub fn open(state: ZkBitState, z: &[BinExt], v: BinExt, t: &mut BinTranscript) -> Result<ZkBitProof, ZkBitError> {
+    let params = state.params.clone();
+    if z.len() != params.bit_vars {
+        return Err(ZkBitError::Shape);
+    }
+    if !blinding_spans(z) {
+        return Err(ZkBitError::Blinding);
+    }
+    let commitment = state.commitment.clone();
+    bind(&params, &commitment, z, v, t);
+    let lanes = lanes(&state.words, &z[LANE_VARS..]);
+    let query = ring_query(&params, z, &lanes, t);
+    let pcs = zk_pcs::open(state.pcs, &[query], t).map_err(ZkBitError::Pcs)?;
+    Ok(ZkBitProof { lanes, pcs })
+}
+
+/// Verify an opening of `m~(z) = v`.
+pub fn verify(
+    params: &ZkBitParams,
+    commitment: &ZkBitCommitment,
+    z: &[BinExt],
+    v: BinExt,
+    proof: &ZkBitProof,
+    t: &mut BinTranscript,
+) -> Result<(), ZkBitError> {
+    if z.len() != params.bit_vars {
+        return Err(ZkBitError::Shape);
+    }
+    if !blinding_spans(z) {
+        return Err(ZkBitError::Blinding);
+    }
+    bind(params, &commitment.0, z, v, t);
+    let eq_lo = eq_table(&z[..LANE_VARS]);
+    if proof.lanes.iter().zip(&eq_lo).fold(BinExt::ZERO, |a, (&s, &e)| a ^ (s * e)) != v {
+        return Err(ZkBitError::Lanes);
+    }
+    let query = ring_query(params, z, &proof.lanes, t);
+    zk_pcs::verify(&params.pcs, &commitment.0, &[query], &proof.pcs, t).map_err(ZkBitError::Pcs)
+}
