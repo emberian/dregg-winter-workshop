@@ -14,7 +14,7 @@
 //!
 //! `eq(r_p, .) = u1 (x) u2` with `u1 = eq(r_p[..l1_vars])`, `u2 = eq(r_p[l1_vars..])`. Writing
 //! `U1[i][k] in [0, p)` for the canonical integer of coordinate `k` of `u1[i]`, the honest
-//! column sums `mu[j][k] = sum_i U1[i][k] bits[i, j]` are integers below `(p - 1) l1` and
+//! column sums `mu[j][k] = sum_i U1[i][k] bits[i, j]` are integers below `(p - 1) 2^l1_vars` and
 //! `v_p = sum_j u2[j] * (sum_k pi(mu[j][k]) X^k)`.
 //!
 //! 1. **Masked integer round.** The prover commits (in a separate small `BinPcs` mask table) the
@@ -23,9 +23,9 @@
 //!    (`M(a)` the `Fp`-matrix of multiplication by `a`, entries as canonical integers). The
 //!    verifier checks `sum_j u2[j] (sum_k pi(hat[j][k]) X^k) - sum_c pi(R[c]) X^c = v_p`.
 //!    Published BitZ reveals `mu` itself, i.e. every column's partial evaluation
-//!    `<u1, bits[., j]>`; here `hat` is within statistical distance `2^-MASK_SLACK_BITS` of
-//!    uniform on `[0, 2^kb)` per entry, and `R` is fixed modulo `p` by `(hat, v_p)` with its
-//!    quotient smudged by `e` to the same distance (see [`simulate_masked_round`]).
+//!    `<u1, bits[., j]>`; here the whole message `(hat, R)` is within statistical distance
+//!    `(5 2^l2_vars + 5) 2^-MASK_SLACK_BITS` of a message built from `(r_p, v_p)` alone (see
+//!    [`simulate_masked_round`]).
 //! 2. **Integer claims in the exponent.** With `g` a generator of `GF(2^320)^*` (order
 //!    `2^320 - 1`, certified by [`GENERATOR`]'s test against the full factorization) and every
 //!    integer involved below `2^256`, `hat[j][k] = mu[j][k] + b[j][k]` holds over the integers iff
@@ -45,9 +45,12 @@
 //!
 //! # Zero knowledge
 //!
-//! The published integers `(hat, R)` are simulatable from `(r_p, v_p)`: Lean's
-//! `Dsig.Crypto.BitzMaskedRound.bitz_masked_round_hvzk` bounds the statistical distance of
-//! [`masked_round`] and [`simulate_masked_round`] by `(5 l2 + 5) 2^-MASK_SLACK_BITS`.
+//! The published integers `(hat, R)` are simulatable from `(r_p, v_p)`. Lean's
+//! `Dsig.Crypto.BitzMaskedRound.bitz_masked_round_abort_distance` bounds the joint statistical
+//! distance of the messages of [`masked_round`] and [`simulate_masked_round`] (including its
+//! `None` outcome) by `(5 2^l2_vars + 5) 2^-MASK_SLACK_BITS`, over the model
+//! `realView` / `simView` of the two functions. That is a statement about this one message,
+//! not zero knowledge of the bridge.
 //!
 //! The composed bridge is **not** HVZK. Everything else in a [`BitzProof`] depends on the
 //! committed bits and has no simulator:
@@ -76,7 +79,8 @@ use dsig_field::{Ext5, Fp, par};
 
 use crate::bitz_gkr::{self, GrandProductProof};
 
-/// Statistical slack of the masks: each published integer is within `2^-80` of its simulation.
+/// Statistical slack of the masks: the whole message `(hat, R)` of the masked round is within
+/// `(5 2^l2_vars + 5) 2^-MASK_SLACK_BITS` of its simulation.
 pub const MASK_SLACK_BITS: usize = 80;
 /// Bits of the mask table's `t` (bit-of-integer) index: masks have at most 256 bits.
 const T_VARS: usize = 8;
@@ -717,11 +721,14 @@ pub fn masked_round(params: &BitzParams, words: &[u64], r_p: &[Ext5], rng: &mut 
 /// A simulated integer round from the statement alone: `hat` uniform on `[0, 2^kb)` and
 /// `R[c] = sum_{j,k} M[c][k] hat[j][k] - lift(v_p[c]) + p e'` with `e'` uniform on `[0, 2^ke)`.
 ///
-/// `Dsig.Crypto.BitzMaskedRound.bitz_masked_round_hvzk` (Lean) proves that every test accepts
-/// this message and the real round's with probabilities at most `(5 l2 + 5) 2^-MASK_SLACK_BITS`
-/// apart. The Lean simulator's `R` is an integer; it is negative only when `e' = 0` and
-/// `sum M hat < lift(v_p[c])`, and this function returns `None` for that outcome (a `U256` cannot
-/// hold it), which the real round never produces.
+/// The simulated `R[c]` is negative only when `e' = 0` and `sum M hat < lift(v_p[c])`; this
+/// function returns `None` for that outcome (a `U256` cannot hold it). The real round never
+/// produces a negative `R`, so the refusal is post-processing of the Lean simulator `simView`:
+/// `Dsig.Crypto.BitzMaskedRound.bitz_masked_round_abort_distance` proves that every test accepts
+/// this function's output and the real round's with probabilities at most
+/// `(5 2^l2_vars + 5) 2^-MASK_SLACK_BITS` apart, the same bound as for `simView` itself.
+/// The `expect`s are unreachable for parameters from [`BitzParams::with_split`], whose
+/// `r_bits <= 256` check bounds every product and sum below `2^256`.
 pub fn simulate_masked_round(params: &BitzParams, r_p: &[Ext5], v_p: Ext5, rng: &mut XofRng) -> Option<(Vec<U256>, [U256; COORDS])> {
     let public = Public::new(params, r_p);
     let l2 = params.l2();

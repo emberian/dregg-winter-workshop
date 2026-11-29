@@ -20,7 +20,7 @@ quotient `(Σ_i M c i * mu i) / p` is at most `2^-s` of its mask range, the diff
 `(n + m) / 2^s` of the coin space (`n` masks `b`, `m` masks `e`). That is the statistical distance
 of the two messages.
 
-`bitz_params_slack` instantiates the hypotheses for the shape the Rust code uses
+`bitz_masked_round_distance` instantiates the hypotheses for the shape the Rust code uses
 (`kb = 61 + l1 + s`, `ke = 64 + l1 + l2 + s`, `mu i < p * 2^l1`, weights below `p < 2^61`,
 `n = 5 * 2^l2`).
 
@@ -520,7 +520,7 @@ theorem quot_bound (p B : Nat) (row : List Nat) (mu : List Int)
 `p ≤ 2^61`, weights at most `p`, `n ≤ 2^(l2 + 3)` column sums with `0 ≤ mu i ≤ p * 2^l1`, masks
 of `kb = 61 + l1 + s` and `ke = 64 + l1 + l2 + s` bits (the values `BitzParams::with_split`
 computes for `s = MASK_SLACK_BITS`). -/
-theorem bitz_masked_round_hvzk (p l1 l2 s : Nat) (hp : p ≤ 2 ^ 61)
+theorem bitz_masked_round_distance (p l1 l2 s : Nat) (hp : p ≤ 2 ^ 61)
     (M : List (List Nat)) (mu : List Int)
     (hM : ∀ row ∈ M, ∀ r ∈ row, r ≤ p)
     (hmu : ∀ x ∈ mu, 0 ≤ x ∧ x ≤ ((p * 2 ^ l1 : Nat) : Int))
@@ -551,6 +551,104 @@ theorem bitz_masked_round_hvzk (p l1 l2 s : Nat) (hp : p ≤ 2 ^ 61)
       rw [e]; exact Nat.mul_le_mul hB hn
     rw [Nat.pow_add 2 (64 + l1 + l2) s]
     exact Nat.mul_le_mul_right _ (Nat.le_trans hq h2)
+
+
+/-! ## The simulator that refuses negative corrections
+
+`simulate_masked_round` in Rust returns no message when a simulated correction is negative (a
+`U256` cannot hold it). The prover's corrections are never negative, so mapping every message to
+`none` exactly when it has a negative entry changes nothing on the prover's side; a test of the
+mapped messages is a test of the unmapped ones, and `bitz_masked_round_abort_distance` has the
+same bound as `bitz_masked_round_distance`. -/
+
+/-- `some x` when every entry of `x` is nonnegative, `none` otherwise. -/
+def refuseNegative (x : List Int) : Option (List Int) :=
+  if x.all (fun z => decide (0 ≤ z)) then some x else none
+
+/-- `wsum` only evaluates its function at tuples of nonnegative integers. -/
+theorem wsum_congr_nat : ∀ (Ks : List Nat) {f g : List Int → Nat},
+    (∀ t : List Int, t.length = Ks.length → (∀ z ∈ t, 0 ≤ z) → f t = g t) → wsum Ks f = wsum Ks g
+  | [], _, _, h => h [] rfl (fun _ hz => absurd hz List.not_mem_nil)
+  | K :: Ks, f, g, h => by
+    rw [wsum_cons, wsum_cons]
+    refine sumTo_congr fun x _ => wsum_congr_nat Ks fun t ht hnn => h _ (by simp [ht]) ?_
+    intro z hz
+    rcases List.mem_cons.mp hz with rfl | hz
+    · exact Int.natCast_nonneg x
+    · exact hnn z hz
+
+theorem dot_nonneg : ∀ (row : List Nat) (x : List Int), (∀ z ∈ x, 0 ≤ z) → 0 ≤ dot row x
+  | [], _, _ => by simp [dot]
+  | _ :: _, [], _ => by simp [dot]
+  | r :: row, z :: x, h => by
+    simp only [dot]
+    have h1 : 0 ≤ (r : Int) * z := Int.mul_nonneg (Int.natCast_nonneg r) (h z List.mem_cons_self)
+    have h2 := dot_nonneg row x fun w hw => h w (List.mem_cons_of_mem _ hw)
+    omega
+
+theorem addShift_nonneg : ∀ (b s : List Int), (∀ z ∈ b, 0 ≤ z) → (∀ z ∈ s, 0 ≤ z) →
+    ∀ z ∈ addShift b s, 0 ≤ z
+  | x :: b, y :: s, hb, hs, z, hz => by
+    simp only [addShift, List.mem_cons] at hz
+    rcases hz with rfl | hz
+    · exact Int.add_nonneg (hb x List.mem_cons_self) (hs y List.mem_cons_self)
+    · exact addShift_nonneg b s (fun w hw => hb w (List.mem_cons_of_mem _ hw))
+        (fun w hw => hs w (List.mem_cons_of_mem _ hw)) z hz
+  | [], _, _, _, z, hz => by simp [addShift] at hz
+  | _ :: _, [], _, _, z, hz => by simp [addShift] at hz
+
+theorem corrections_zero_nonneg (p : Nat) (b : List Int) (hb : ∀ z ∈ b, 0 ≤ z) :
+    ∀ (M : List (List Nat)) (e : List Int), (∀ z ∈ e, 0 ≤ z) →
+      ∀ z ∈ corrections p M (M.map fun _ => 0) b e, 0 ≤ z
+  | row :: M, x :: e, he, z, hz => by
+    simp only [List.map_cons, corrections, List.mem_cons] at hz
+    rcases hz with rfl | hz
+    · have h1 := dot_nonneg row b hb
+      have h2 : 0 ≤ (p : Int) * x := Int.mul_nonneg (Int.natCast_nonneg p) (he x List.mem_cons_self)
+      omega
+    · exact corrections_zero_nonneg p b hb M e (fun w hw => he w (List.mem_cons_of_mem _ hw)) z hz
+  | [], _, _, z, hz => by simp [corrections] at hz
+  | _ :: _, [], _, z, hz => by simp [corrections] at hz
+
+/-- The prover's message has no negative entry. -/
+theorem realView_nonneg (p : Nat) (M : List (List Nat)) (mu b e : List Int)
+    (hmu : ∀ z ∈ mu, 0 ≤ z) (hb : ∀ z ∈ b, 0 ≤ z) (he : ∀ z ∈ e, 0 ≤ z) :
+    refuseNegative (realView p M mu b e) = some (realView p M mu b e) := by
+  have h : ∀ z ∈ realView p M mu b e, 0 ≤ z := by
+    intro z hz
+    rcases List.mem_append.mp hz with hz | hz
+    · exact addShift_nonneg b mu hb hmu z hz
+    · exact corrections_zero_nonneg p b hb M e he z hz
+  have hall : (realView p M mu b e).all (fun z => decide (0 ≤ z)) = true :=
+    List.all_eq_true.mpr fun z hz => decide_eq_true (h z hz)
+  simp only [refuseNegative, hall, ite_true]
+
+/-- **The refusing simulator.** For every test `D` on messages and refusals, the prover's
+message (which is never refused) and the simulator's message mapped through `refuseNegative`
+are accepted with counts within the bound of `bitz_masked_round_distance`. -/
+theorem bitz_masked_round_abort_distance (p l1 l2 s : Nat) (hp : p ≤ 2 ^ 61)
+    (M : List (List Nat)) (mu : List Int)
+    (hM : ∀ row ∈ M, ∀ r ∈ row, r ≤ p)
+    (hmu : ∀ x ∈ mu, 0 ≤ x ∧ x ≤ ((p * 2 ^ l1 : Nat) : Int))
+    (hn : mu.length ≤ 2 ^ (l2 + 3))
+    (D : Option (List Int) → Bool) :
+    let kb := 61 + l1 + s
+    let ke := 64 + l1 + l2 + s
+    let Kb := List.replicate mu.length (2 ^ kb)
+    let Ke := List.replicate M.length (2 ^ ke)
+    let total := (2 ^ kb) ^ mu.length * (2 ^ ke) ^ M.length
+    let real := accepts Kb Ke (realView p M mu) (fun x => D (some x))
+    let sim := accepts Kb Ke (simView p M (statement p M mu)) (fun x => D (refuseNegative x))
+    real * 2 ^ s ≤ sim * 2 ^ s + (mu.length + M.length) * total ∧
+    sim * 2 ^ s ≤ real * 2 ^ s + (mu.length + M.length) * total := by
+  intro kb ke Kb Ke total real sim
+  have hreal : real = accepts Kb Ke (realView p M mu) (fun x => D (refuseNegative x)) := by
+    show (wsum Kb fun b => wsum Ke fun e => (D (some (realView p M mu b e))).toNat) =
+      wsum Kb fun b => wsum Ke fun e => (D (refuseNegative (realView p M mu b e))).toNat
+    refine wsum_congr_nat Kb fun b _ hb => wsum_congr_nat Ke fun e _ he => ?_
+    rw [realView_nonneg p M mu b e (fun z hz => (hmu z hz).1) hb he]
+  rw [hreal]
+  exact bitz_masked_round_distance p l1 l2 s hp M mu hM hmu hn (fun x => D (refuseNegative x))
 
 /-! ## Teeth -/
 
