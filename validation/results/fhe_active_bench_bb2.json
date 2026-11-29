@@ -1,0 +1,135 @@
+{
+ "machine": "bb2, 32-core EPYC; load average 18.1 at start and 15.4 at the end (other jobs on the box), so the timings are upper bounds",
+ "commit": "ba4f78c",
+ "note": "keygen proof and fingerprint checks as in d67ba09; the 'coholder_key_share_half_ms' and 'key_component_bytes' fields belong to the published-key-share design that b7c6688 removed",
+ "runs": [
+  {
+   "dims_k_n_t": [
+    6144,
+    5120,
+    96
+   ],
+   "threads": 32,
+   "key_rows": 112,
+   "column_vars": [
+    24,
+    23
+   ],
+   "keygen": {
+    "pcs_setup_ms": 622.8,
+    "commit_s_ms": 356.6,
+    "prove_ms": 7303.9,
+    "verify_ms": 380.3,
+    "proof_bytes": 518700,
+    "key_share_bytes": 3452357,
+    "witness_dependent_field_elements_outside_pcs": 99,
+    "opening_s": {
+     "total": 260546,
+     "sumcheck_and_tier_evals": 17977,
+     "fold_commitments": 35136,
+     "eval_rings": 4392,
+     "labrador_rounds": 5,
+     "labrador_commitments": 117120,
+     "labrador_cross_terms": 43920,
+     "labrador_final_witness": 42001
+    },
+    "opening_ez": {
+     "total": 253938,
+     "sumcheck_and_tier_evals": 17817,
+     "fold_commitments": 35136,
+     "eval_rings": 4392,
+     "labrador_rounds": 5,
+     "labrador_commitments": 117120,
+     "labrador_cross_terms": 43920,
+     "labrador_final_witness": 35553
+    }
+   },
+   "offline": {
+    "coholder_key_share_half_ms": 75.2,
+    "coholder_fingerprints_ms": 33.7,
+    "fingerprint_bytes": 163840,
+    "owner_hint_ms": 359.9,
+    "owner_hint_bytes": 41943040,
+    "key_component_bytes": 66355200
+   },
+   "online": {
+    "delta_bits": 16,
+    "flood_bound": 1024,
+    "fail_log2": -84.2,
+    "owner_body_share_ms": 166.6,
+    "coholder_body_half_ms": 2.9,
+    "coholder_body_tag_ms": 0.6,
+    "owner_partial_decryption_ms": 53.3,
+    "coholder_partial_half_ms": 1.1,
+    "coholder_partial_tag_ms": 0.5,
+    "body_share_bytes": 2949120,
+    "partial_decryption_bytes": 2457600,
+    "half_bytes": 3840
+   }
+  },
+  {
+   "dims_k_n_t": [
+    6144,
+    5120,
+    96
+   ],
+   "threads": 8,
+   "key_rows": 112,
+   "column_vars": [
+    24,
+    23
+   ],
+   "keygen": {
+    "pcs_setup_ms": 512.4,
+    "commit_s_ms": 567.6,
+    "prove_ms": 9956.9,
+    "verify_ms": 378.2,
+    "proof_bytes": 518700,
+    "key_share_bytes": 3452357,
+    "witness_dependent_field_elements_outside_pcs": 99,
+    "opening_s": {
+     "total": 260546,
+     "sumcheck_and_tier_evals": 17977,
+     "fold_commitments": 35136,
+     "eval_rings": 4392,
+     "labrador_rounds": 5,
+     "labrador_commitments": 117120,
+     "labrador_cross_terms": 43920,
+     "labrador_final_witness": 42001
+    },
+    "opening_ez": {
+     "total": 253938,
+     "sumcheck_and_tier_evals": 17817,
+     "fold_commitments": 35136,
+     "eval_rings": 4392,
+     "labrador_rounds": 5,
+     "labrador_commitments": 117120,
+     "labrador_cross_terms": 43920,
+     "labrador_final_witness": 35553
+    }
+   },
+   "offline": {
+    "coholder_key_share_half_ms": 154.6,
+    "coholder_fingerprints_ms": 69.3,
+    "fingerprint_bytes": 163840,
+    "owner_hint_ms": 672.4,
+    "owner_hint_bytes": 41943040,
+    "key_component_bytes": 66355200
+   },
+   "online": {
+    "delta_bits": 16,
+    "flood_bound": 1024,
+    "fail_log2": -84.2,
+    "owner_body_share_ms": 417.0,
+    "coholder_body_half_ms": 2.7,
+    "coholder_body_tag_ms": 0.7,
+    "owner_partial_decryption_ms": 89.8,
+    "coholder_partial_half_ms": 0.8,
+    "coholder_partial_tag_ms": 0.5,
+    "body_share_bytes": 2949120,
+    "partial_decryption_bytes": 2457600,
+    "half_bytes": 3840
+   }
+  }
+ ]
+}
