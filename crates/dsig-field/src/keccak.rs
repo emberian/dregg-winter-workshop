@@ -237,8 +237,10 @@ pub const DOMAIN_IDEAL_ORACLE: u8 = 0x1F;
 pub const DOMAIN_MPC_STREAM: u8 = 0x20;
 /// The pin of a deterministic CBOR (RFC 8949 §4.2) PIOP descriptor.
 pub const DOMAIN_DESCRIPTOR_DCBOR_PIN: u8 = 0x21;
+/// The digest of a binary gate table that a transcript binds (`dsig-spine::circuit`).
+pub const DOMAIN_GATE_TABLE: u8 = 0x22;
 /// The registry, for the distinctness test.
-pub const DOMAINS: [u8; 8] = [
+pub const DOMAINS: [u8; 9] = [
     DOMAIN_LEAF,
     DOMAIN_NODE,
     DOMAIN_TRANSCRIPT,
@@ -247,6 +249,7 @@ pub const DOMAINS: [u8; 8] = [
     DOMAIN_IDEAL_ORACLE,
     DOMAIN_MPC_STREAM,
     DOMAIN_DESCRIPTOR_DCBOR_PIN,
+    DOMAIN_GATE_TABLE,
 ];
 
 /// A Merkle leaf: `TurboSHAKE256(data, DOMAIN_LEAF, 50)`.

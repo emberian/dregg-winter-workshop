@@ -74,6 +74,7 @@ const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
     ("dsig-piop/src/protocol.rs", &["gate_combination"], "descriptor interpreter: batches descriptor gates, authors none"),
     ("dsig-piop/src/zk.rs", &["prove_zk"], "descriptor interpreter (zero-knowledge path): evaluates the loaded descriptor's bus terms"),
     ("dsig-ring-switch/src/prover.rs", &["eval_stage2_point", "prove_with_aux_columns"], "fixed relation of the ring-switching protocol"),
+    ("dsig-spine/src/circuit.rs", &["row_poly"], "interpreter of the Lean-emitted binary gate table: weights the per-row selector bits of PanZk.Zkvm.BinaryCircuit.GateRow.rhs, authors no gate"),
     ("dsig-twist/src/protocol.rs", &["prove_lanes", "prove_with_statement"], "fixed lane-batching and read/write relations of the generic Twist memory argument"),
 ];
 
