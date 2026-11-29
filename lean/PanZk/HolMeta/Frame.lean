@@ -142,16 +142,17 @@ structure Frame where
   /-- The functions `lam` represents faithfully. -/
   Rep : (i : Nat) → (a b : HolType) → (D a → D b) → Prop
   beta : ∀ i a b f, Rep i a b f → app i a b (lam i a b f) = f
-  truth : (i : Nat) → D (boolAt i) → Prop
+  /-- Truth, at the `bool` the rules build. -/
+  truth : D (boolAt 0) → Prop
   /-- Booleans with the same truth value are equal. -/
-  boolExt : ∀ i (p q : D (boolAt i)), (truth i p ↔ truth i q) → p = q
+  boolExt : ∀ (p q : D (boolAt 0)), (truth p ↔ truth q) → p = q
   const : (n : OTName) → (p : CProv) → (ty : HolType) → D ty
   fvar : (n : OTName) → (ty : HolType) → D ty
   /-- Primitive equality at an equality type is equality of the carrier. -/
-  eqStd : ∀ (α : HolType) (i j k : Nat) (x y : D α),
-    truth k (app j α (boolAt k)
-      (app i α (arrowAt j α (boolAt k))
-        (const eqName .undef (arrowAt i α (arrowAt j α (boolAt k)))) x) y) ↔ x = y
+  eqStd : ∀ (α : HolType) (x y : D α),
+    truth (app 0 α (boolAt 0)
+      (app 0 α (arrowAt 0 α (boolAt 0))
+        (const eqName .undef (arrowAt 0 α (arrowAt 0 α (boolAt 0)))) x) y) ↔ x = y
 
 def den (F : Frame) :
     {Γ : List HolType} → EnvD F.D Γ → {t : Term} → {ty : HolType} → Wt Γ t ty → F.D ty
@@ -163,11 +164,11 @@ def den (F : Frame) :
     F.lam iArr bty cod fun v => den F (gEnvWith bty v ρ) wb
 
 /-- Closed under comprehension: the function every abstraction defines is
-representable. -/
+representable, at the arrow the rules build. -/
 def Frame.Comp (F : Frame) : Prop :=
-  ∀ (Γ : List HolType) (body : Term) (bty cod : HolType) (iArr : Nat)
+  ∀ (Γ : List HolType) (body : Term) (bty cod : HolType)
     (wb : Wt (bty :: Γ) body cod) (ρ : EnvD F.D Γ),
-    F.Rep iArr bty cod fun v => den F (gEnvWith bty v ρ) wb
+    F.Rep 0 bty cod fun v => den F (gEnvWith bty v ρ) wb
 
 theorem den_termCast (F : Frame) {Γ t t' ty}
     (h : t = t') (w : Wt Γ t ty) (ρ : EnvD F.D Γ) :
@@ -184,9 +185,9 @@ theorem den_wtCast (F : Frame) {Γ t ty ty'}
 /-- An equation is true exactly when its sides have one value. -/
 theorem den_semEq (F : Frame) {Γ l r α}
     (wl : Wt Γ l α) (wr : Wt Γ r α) (ρ : EnvD F.D Γ) :
-    F.truth 0 (den F ρ (wtSemEq wl wr)) ↔ den F ρ wl = den F ρ wr := by
+    F.truth (den F ρ (wtSemEq wl wr)) ↔ den F ρ wl = den F ρ wr := by
   simp only [wtSemEq, wtEqConst, den]
-  exact F.eqStd α 0 0 0 _ _
+  exact F.eqStd α _ _
 
 theorem den_unique (F : Frame) : {Γ : List HolType} → {t : Term} → {ty : HolType} →
     (w₁ w₂ : Wt Γ t ty) → (ρ : EnvD F.D Γ) → den F ρ w₁ = den F ρ w₂
@@ -291,14 +292,14 @@ theorem den_subst (F : Frame) {Γo : List HolType} {arg : Term} {targ : HolType}
 
 /-- `betaConv` in a frame closed under comprehension. -/
 theorem den_beta (F : Frame) (hF : F.Comp) {Γ : List HolType} {body arg : Term}
-    {bty cod : HolType} {iArr idAbs idApp : Nat}
+    {bty cod : HolType} {idAbs idApp : Nat}
     (wb : Wt (bty :: Γ) body cod) (wa : Wt Γ arg bty)
     (hlc : lcAt 0 arg = true) (ρ : EnvD F.D Γ) :
-    den F ρ (Wt.app Γ (Term.mk idAbs (.abs bty body (arrowAt iArr bty cod))) arg
-        bty cod iArr idApp (Wt.abs Γ body bty cod iArr idAbs wb) wa) =
+    den F ρ (Wt.app Γ (Term.mk idAbs (.abs bty body (arrowAt 0 bty cod))) arg
+        bty cod 0 idApp (Wt.abs Γ body bty cod 0 idAbs wb) wa) =
       den F ρ (substWt wa hlc (Γi := []) wb) := by
   simp only [den]
-  rw [F.beta iArr bty cod _ (hF Γ body bty cod iArr wb ρ)]
+  rw [F.beta 0 bty cod _ (hF Γ body bty cod wb ρ)]
   have hsub := den_subst F wa hlc (Γi := []) wb () ρ
   simp only [gEnvAppend_nil] at hsub
   exact hsub.symm
@@ -330,7 +331,7 @@ def Frame.reindex (F : Frame) (σ : String → HolType) : Frame where
   boolExt := F.boolExt
   const := fun n p ty => F.const n p (tySubst σ ty)
   fvar := fun n ty => F.fvar n (tySubst σ ty)
-  eqStd := fun α i j k => F.eqStd (tySubst σ α) i j k
+  eqStd := fun α => F.eqStd (tySubst σ α)
 
 theorem den_weakenR (F : Frame) (Δ : List HolType) :
     {Γ : List HolType} → {t : Term} → {ty : HolType} → (w : Wt Γ t ty) →

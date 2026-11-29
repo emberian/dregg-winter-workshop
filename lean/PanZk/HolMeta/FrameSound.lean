@@ -4,7 +4,8 @@ import PanZk.HolMeta.Frame
 Soundness for general models.
 
 A derivable sequent holds in every frame of a class that is closed under
-reindexing and revaluing and whose members are closed under comprehension.
+type instantiation and revaluing and whose members are closed under
+comprehension.
 This is `deriv_sound` without the assumption that a function type denotes
 every function.
 -/
@@ -15,13 +16,13 @@ open PanZk.OpenTheory
 open Classical
 
 def GHolds (F : Frame) (t : Term) : Prop :=
-  ∃ w : Wt [] t (boolAt 0), F.truth 0 (den F (Γ := []) () w)
+  ∃ w : Wt [] t (boolAt 0), F.truth (den F (Γ := []) () w)
 
 def GSeqTrue (F : Frame) (hs : List Term) (c : Term) : Prop :=
   (∀ h, h ∈ hs → GHolds F h) → GHolds F c
 
 theorem gHolds_of_wt (F : Frame) {t : Term} (w : Wt [] t (boolAt 0)) :
-    GHolds F t ↔ F.truth 0 (den F (Γ := []) () w) := by
+    GHolds F t ↔ F.truth (den F (Γ := []) () w) := by
   constructor
   · intro ⟨w', h⟩
     rw [← den_unique F w' w ()]
@@ -40,11 +41,16 @@ theorem gHolds_semEq (F : Frame) {l r : Term} {α : HolType} :
   · intro ⟨wl, wr, h⟩
     exact ⟨wtSemEq wl wr, (den_semEq F wl wr ()).mpr h⟩
 
-/-- A class of frames closed under reading types through a substitution and
-under revaluing the free variables, all closed under comprehension. -/
+/-- A class of frames, all closed under comprehension, that is closed under
+revaluing the free variables and has, for every member and type
+substitution, a member that makes a boolean term true exactly when the
+first makes its instance true. The reindexed frame is such a member when it
+is in the class. A term model's reindexing is not a term model on the nose,
+which is why the condition asks only for the equivalence. -/
 structure FClass where
   mem : Frame → Prop
-  reindex : ∀ F σ, mem F → mem (F.reindex σ)
+  inst : ∀ F σ, mem F → ∃ G, mem G ∧
+    ∀ t, IsBool t → (GHolds F (tmTySubst σ t) ↔ GHolds G t)
   setFvar : ∀ F φ, mem F → mem (F.setFvar φ)
   comp : ∀ F, mem F → F.Comp
 
@@ -52,22 +58,22 @@ theorem gHolds_fvFree (F : Frame) (name : OTName) (ty : HolType) (x : F.D ty) {t
     (w : Wt [] t (boolAt 0)) (hf : fvFree name ty t) :
     GHolds (F.setFvar (gFvUpdate F.fvar name ty x)) t ↔ GHolds F t := by
   rw [gHolds_of_wt _ w, gHolds_of_wt F w]
-  show F.truth 0 (den (F.setFvar (gFvUpdate F.fvar name ty x)) (Γ := []) () w) ↔ _
+  show F.truth (den (F.setFvar (gFvUpdate F.fvar name ty x)) (Γ := []) () w) ↔ _
   rw [den_fvFree F name ty x w hf ()]
 
 theorem gHolds_instTy (F : Frame) (σ : String → HolType) {t : Term}
     (w : Wt [] t (boolAt 0)) : GHolds F (tmTySubst σ t) ↔ GHolds (F.reindex σ) t := by
   rw [gHolds_of_wt F (instWtR σ w), gHolds_of_wt _ w]
   have h := den_inst F σ w ()
-  show F.truth 0 (den F (Γ := []) () (instWtR σ w)) ↔
-    F.truth 0 (den (F.reindex σ) (Γ := []) () w)
+  show F.truth (den F (Γ := []) () (instWtR σ w)) ↔
+    F.truth (den (F.reindex σ) (Γ := []) () w)
   rw [← h]
   rfl
 
 theorem gHolds_fvSubst (F : Frame) (θ : FvMap) {t : Term} (w : Wt [] t (boolAt 0)) :
     GHolds F (fvSubst θ t) ↔ GHolds (F.setFvar (gFvVal F θ)) t := by
   rw [gHolds_of_wt F (fvSubstWt θ w), gHolds_of_wt _ w]
-  show _ ↔ F.truth 0 (den (F.setFvar (gFvVal F θ)) (Γ := []) () w)
+  show _ ↔ F.truth (den (F.setFvar (gFvVal F θ)) (Γ := []) () w)
   rw [den_fvSubst F θ w ()]
 
 /-- A derivable sequent holds in every member of a closed class of frames
@@ -151,9 +157,10 @@ theorem frame_sound (C : FClass) {axs : List (List Term × Term)}
     exact (gHolds_semEq F).mpr ⟨_, _, den_beta F (C.comp F hF) wb wa (wt_lc wa) ()⟩
   | instTy hs c σ d' ih =>
     intro F hF hh
-    obtain ⟨⟨w⟩, hb⟩ := deriv_wt d'
-    exact (gHolds_instTy F σ w).mpr (ih (F.reindex σ) (C.reindex F σ hF) (fun h hm =>
-      (gHolds_instTy F σ (Classical.choice (hb h hm))).mp (hh _ (List.mem_map_of_mem hm))))
+    obtain ⟨hc, hb⟩ := deriv_wt d'
+    obtain ⟨G, hG, hiff⟩ := C.inst F σ hF
+    exact (hiff c hc).mpr (ih G hG (fun h hm =>
+      (hiff h (hb h hm)).mp (hh _ (List.mem_map_of_mem hm))))
   | instTm hs c θ d' ih =>
     intro F hF hh
     obtain ⟨⟨w⟩, hb⟩ := deriv_wt d'

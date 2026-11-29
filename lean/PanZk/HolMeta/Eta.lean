@@ -22,9 +22,10 @@ def Frame.Full (F : Frame) : Prop := ∀ i a b f, F.Rep i a b f
 /-- The frames in which every function is representable. -/
 def fullClass : FClass where
   mem := Frame.Full
-  reindex := fun _ σ hF i a b f => hF i (tySubst σ a) (tySubst σ b) f
+  inst := fun F σ hF => ⟨F.reindex σ, fun i a b f => hF i (tySubst σ a) (tySubst σ b) f,
+    fun _ ⟨w⟩ => gHolds_instTy F σ w⟩
   setFvar := fun _ _ hF => hF
-  comp := fun _ hF _ _ bty cod iArr _ _ => hF iArr bty cod _
+  comp := fun _ hF _ _ bty cod _ _ => hF 0 bty cod _
 
 def tagD : HolType → Type
   | .mk _ (.var _) => Unit
@@ -91,11 +92,11 @@ noncomputable def tagFrame (φ : (n : OTName) → (ty : HolType) → tagD ty) : 
   lam := fun _ _ _ f => (f, true)
   Rep := fun _ _ _ _ => True
   beta := fun _ _ _ _ _ => rfl
-  truth := fun _ p => p
-  boolExt := fun _ _ _ h => propext h
+  truth := fun p => p
+  boolExt := fun _ _ h => propext h
   const := tagConst
   fvar := φ
-  eqStd := fun α i j k x y => by
+  eqStd := fun α x y => by
     rw [tagConst_eq]
 
 theorem tagFrame_full (φ : (n : OTName) → (ty : HolType) → tagD ty) : (tagFrame φ).Full :=
