@@ -105,7 +105,7 @@ impl Party {
             self.net.exchange(vec![(b, to_b)], &[], Traffic::Offline);
             return None;
         }
-        let tuples: Vec<CheckTupleShare> = if me == a {
+        let mut tuples: Vec<CheckTupleShare> = if me == a {
             let mut s = Stream::new(&self.pair[d], "spline-df/a", slot);
             (0..n).map(|_| CheckTupleShare { x: s.fp(), xx: s.fp(), y: s.fp(), xy: s.fp() }).collect()
         } else {
@@ -118,6 +118,7 @@ impl Party {
                 })
                 .collect()
         };
+        self.rerandomise_check_tuples(slot, if me == a { b } else { a }, a, &mut tuples);
         let kb_cw = VdpfKey::key_bytes(sh.k_bits, sh.payload_len) - 16;
         let mut cws = Vec::with_capacity(n * (kb_cw + 32));
         let mut corr = Vec::with_capacity(n);

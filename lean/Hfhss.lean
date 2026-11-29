@@ -10,3 +10,4 @@ import Hfhss.VectorSplineAndOneHot
 import Hfhss.C127OutputSwitch
 import Hfhss.ThreeCustodianNoise
 import Hfhss.AuthenticatedShares
+import Hfhss.ReceiverRerandomisation
