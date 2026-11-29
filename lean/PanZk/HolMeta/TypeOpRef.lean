@@ -251,7 +251,8 @@ theorem ruleDefineTypeOp_rel {s s' : Store} {name absN repN : OTName} {tyvars : 
       simpa using this
     have hin : TyIn (fun v => v ∈ tyvars) (eraseTm p) :=
       tyIn_erase p ((collectTyVarsTm_complete hs hpin.1).mono hsub)
-    refine ⟨hw, hin, ?_⟩
+    refine ⟨closedTm_erase (fun _ => Std.HashSet.contains_of_isEmpty hpclosed) p
+      (collectFree_complete hs hpin.1), hw, hin, ?_⟩
     obtain ⟨w⟩ := hw
     have := wt_tyVars (fun v => v ∈ tyvars) w hin (fun _ h => by cases h)
     simp only [arrowAt, tyVarsAll, tyVarsAllList] at this
