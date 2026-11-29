@@ -259,7 +259,7 @@ impl crate::zk::ZkCoProver for WiringZk<'_> {
         masks: &[dsig_binfield::zk_sumcheck::Char2Mask],
         _rng: &mut XofRng,
         t: &mut BinTranscript,
-    ) -> Result<(WiringZkProof, Vec<crate::zk::ZkClaim>, Vec<dsig_binfield::zk_sumcheck::MaskQueries>), WiringError> {
+    ) -> Result<crate::zk::ZkProved<WiringZkProof>, WiringError> {
         let n = Self::vars(table.layout);
         let [mask] = masks else { return Err(WiringError::Shape) };
         t.absorb(LABEL, b"zk");

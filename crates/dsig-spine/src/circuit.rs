@@ -508,7 +508,7 @@ impl crate::zk::ZkCoProver for CircuitZkCo<'_> {
         masks: &[dsig_binfield::zk_sumcheck::Char2Mask],
         _rng: &mut XofRng,
         t: &mut BinTranscript,
-    ) -> Result<(CircuitZkProof, Vec<crate::zk::ZkClaim>, Vec<dsig_binfield::zk_sumcheck::MaskQueries>), CircuitError> {
+    ) -> Result<crate::zk::ZkProved<CircuitZkProof>, CircuitError> {
         let tau = self.bind(table.layout, t)?;
         let [mask] = masks else { return Err(CircuitError::ProofShape) };
         let rows = 1usize << self.row_vars();

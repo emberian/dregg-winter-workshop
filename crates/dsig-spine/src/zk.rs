@@ -80,6 +80,10 @@ impl ZkBits<'_> {
     }
 }
 
+/// What a zero-knowledge coprocessor's prover returns: its proof, its claims, and one
+/// [`MaskQueries`] per masked sumcheck.
+pub type ZkProved<P> = (P, Vec<ZkClaim>, Vec<MaskQueries>);
+
 /// The proving half of a zero-knowledge coprocessor.
 pub trait ZkCoProver {
     type Proof;
@@ -94,7 +98,7 @@ pub trait ZkCoProver {
         masks: &[Char2Mask],
         rng: &mut XofRng,
         t: &mut BinTranscript,
-    ) -> Result<(Self::Proof, Vec<ZkClaim>, Vec<MaskQueries>), Self::Error>;
+    ) -> Result<ZkProved<Self::Proof>, Self::Error>;
 }
 
 /// The verifying half.
@@ -188,10 +192,10 @@ fn check_claims<E>(claims: &[ZkClaim], table_vars: usize) -> Result<(), ZkSpineE
         if c.point.len() != table_vars {
             return Err(ZkSpineError::ClaimShape);
         }
-        if let Blinding::Segment { coord, span } = &c.blind {
-            if !segment_blinding_holds(&c.point, *coord, span) {
-                return Err(ZkSpineError::Blinding);
-            }
+        if let Blinding::Segment { coord, span } = &c.blind
+            && !segment_blinding_holds(&c.point, *coord, span)
+        {
+            return Err(ZkSpineError::Blinding);
         }
     }
     Ok(())
