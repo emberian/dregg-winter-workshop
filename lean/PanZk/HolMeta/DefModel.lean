@@ -28,40 +28,6 @@ open Classical
 ## Type instantiation and agreement
 -/
 
-mutual
-theorem tySubst_agree {σ σ' : String → HolType} :
-    (t : HolType) → tyVarsAll (fun n => σ n = σ' n) t → tySubst σ t = tySubst σ' t
-  | .mk _ (.var _), h => h
-  | .mk _ (.op _ _ args), h => by
-    simp only [tySubst]
-    rw [tySubstList_agree args h]
-
-theorem tySubstList_agree {σ σ' : String → HolType} :
-    (ts : List HolType) → tyVarsAllList (fun n => σ n = σ' n) ts →
-      tySubstList σ ts = tySubstList σ' ts
-  | [], _ => rfl
-  | t :: ts, h => by
-    simp only [tySubstList]
-    rw [tySubst_agree t h.1, tySubstList_agree ts h.2]
-end
-
-mutual
-theorem agree_of_tySubst {σ σ' : String → HolType} :
-    (t : HolType) → tySubst σ t = tySubst σ' t → tyVarsAll (fun n => σ n = σ' n) t
-  | .mk _ (.var _), h => h
-  | .mk _ (.op _ _ args), h => by
-    simp only [tySubst, HolType.mk.injEq, TyKind.op.injEq, true_and] at h
-    exact agree_of_tySubstList args h
-
-theorem agree_of_tySubstList {σ σ' : String → HolType} :
-    (ts : List HolType) → tySubstList σ ts = tySubstList σ' ts →
-      tyVarsAllList (fun n => σ n = σ' n) ts
-  | [], _ => trivial
-  | t :: ts, h => by
-    simp only [tySubstList, List.cons.injEq] at h
-    exact ⟨agree_of_tySubst t h.1, agree_of_tySubstList ts h.2⟩
-end
-
 /-- A well-typed term whose leaf and binder types' variables agree under two
 substitutions has one instance under both. -/
 theorem tmTySubst_agree {σ σ' : String → HolType} :
@@ -89,23 +55,6 @@ theorem tmTySubst_agree {σ σ' : String → HolType} :
     have hty : tySubst σ (arrowAt iArr bty cod) = tySubst σ' (arrowAt iArr bty cod) := by
       rw [tySubst_arrow, tySubst_arrow, tySubst_agree bty hl.1, tySubst_agree cod hb]
     simp only [tmTySubst, tmTySubst_agree wb hl.2 hΓ', tySubst_agree bty hl.1, hty]
-
-/-- The substitution that leaves every variable a variable. -/
-def σ0 : String → HolType := fun n => .mk 0 (.var n)
-
-mutual
-theorem tySubst_σ0 : (t : HolType) → tySubst σ0 (eraseTy t) = eraseTy t
-  | .mk _ (.var _) => rfl
-  | .mk _ (.op _ _ args) => by
-    simp only [eraseTy, eraseTyKind, tySubst]
-    rw [tySubstList_σ0 args]
-
-theorem tySubstList_σ0 : (ts : List HolType) → tySubstList σ0 (eraseTyList ts) = eraseTyList ts
-  | [] => rfl
-  | t :: ts => by
-    simp only [eraseTyList, tySubstList]
-    rw [tySubst_σ0 t, tySubstList_σ0 ts]
-end
 
 theorem tmTySubst_σ0 : (t : Term) → tmTySubst σ0 (eraseTm t) = eraseTm t
   | .mk _ (.const _ _ ty) => by simp only [eraseTm, eraseTKind, tmTySubst, tySubst_σ0]

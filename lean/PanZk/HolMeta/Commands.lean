@@ -1,4 +1,5 @@
 import PanZk.HolMeta.ConstListRef
+import PanZk.HolMeta.MatchRef
 
 /-!
 Every article command keeps the interpreter invariant.
@@ -98,10 +99,12 @@ theorem runCmd_inv {cmd : String} {s s' : Store} (hi : Inv s)
     obtain ⟨st, s₂', hget, k₂⟩ := bind_ok k₂
     obtain ⟨hg₁, hg₂⟩ := get_ok hget
     rw [← hg₁, ← hg₂] at k₂
-    obtain ⟨_, k₂⟩ := ite_throw_ok k₂
+    obtain ⟨hck, k₂⟩ := ite_throw_ok k₂
+    have hok : constTypeOk n prov ty = true := by
+      simpa [hi₂.normal.2.2.2] using hck
     obtain ⟨r, s₃, hr, kp⟩ := bind_ok k₂
     obtain ⟨hs₃, e₃, hri, hrk⟩ := internTm_rel hi₂.ok (kind := .const n prov ty)
-      ⟨hprov, g₂.ty _ hty⟩ hr
+      ⟨hprov, g₂.ty _ hty, instE_of_constTypeOk hi₂.ok hprov (g₂.ty _ hty) hok⟩ hr
     refine (push_inv (o := .tm r) (inv_ext hi₂ hs₃ e₃) ⟨hri, ?_⟩ kp).1
     rw [eraseTm_kind hrk, typeOf_const hrk]
     exact ⟨Wt.const [] _ _ _ 0⟩
