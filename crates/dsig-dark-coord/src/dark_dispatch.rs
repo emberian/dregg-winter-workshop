@@ -4,9 +4,9 @@
 use crate::circuit::{Bits, Circuit, Clear, Replicated, Shares, share_word};
 use crate::committee::{Channels, Physical, Role};
 use crate::dark_fba::Epoch;
-use crate::gadgets::{ClearSink, MpcSink, Sink, TapeSink, Val};
 use crate::poseidon2;
-use crate::proof::{self, Lin, Relation, Tape};
+use crate::proof;
+use crate::witness::Fill;
 use crate::tape_loader::{Pinned, PinnedWitness};
 use crate::{Digest, Error, Proof};
 use dsig_field::{Fp, keccak::hash_leaf, rng::XofRng};
@@ -179,169 +179,89 @@ fn lookup<C: Circuit>(c: &mut C, i: C::W, table: &[C::W; 5]) -> C::W {
     }
     out
 }
-fn bit_eq3<S: Sink>(s: &mut S, bits: &[Val<S::W>], k: usize) -> Val<S::W> {
-    let b0 = if k & 1 == 1 { bits[0].clone() } else { s.not_bit(&bits[0]) };
-    let b1 = if (k >> 1) & 1 == 1 { bits[1].clone() } else { s.not_bit(&bits[1]) };
-    let b2 = if (k >> 2) & 1 == 1 { bits[2].clone() } else { s.not_bit(&bits[2]) };
-    let p01 = s.and_bit(&b0, &b1);
-    s.and_bit(&p01, &b2)
-}
-
-fn lookup_val<S: Sink>(s: &mut S, idx_bits: &[Val<S::W>], table: &[Val<S::W>; 5]) -> Val<S::W> {
-    let mut out = table[0].clone();
-    for (k, v) in table.iter().enumerate().skip(1) {
-        let at = bit_eq3(s, idx_bits, k);
-        out = s.select_val(&at, v, &out);
-    }
-    out
-}
-
 impl Local<'_> {
-    fn synthesize<S: Sink>(&self, s: &mut S, x: &[S::W]) {
-        let zero = s.zero();
-        let a_w = x[0];
+    /// The public wire values, in the order of the circuit's `public` list: the `u32` limbs of
+    /// the epoch, the slot, the prices `p[t][bus]` as field elements, the plant digest limbs and
+    /// the port digest limbs. `None` if a digest is malformed.
+    fn public_values(&self) -> Option<Vec<Fp>> {
+        let mut v = Vec::with_capacity(23);
+        for e in self.m.epoch {
+            v.extend([Fp::new(e & 0xFFFF_FFFF), Fp::new(e >> 32)]);
+        }
+        v.push(Fp::new(self.slot as u64));
+        for &p in self.m.prices.iter().flatten() {
+            v.push(if p >= 0 { Fp::new(p as u64) } else { -Fp::new(u64::from(p.unsigned_abs())) });
+        }
+        v.extend(poseidon2::unpack_digest(&self.plant)?);
+        v.extend(poseidon2::unpack_digest(&self.port)?);
+        Some(v)
+    }
+
+    /// Base witness in the circuit's allocation order (`Dsig.DarkCoord.Dispatch.localB`).
+    fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error> {
+        if x.len() != LOCAL_WIDTH {
+            return Err(Error::Shape);
+        }
+        let publics = self.public_values().ok_or(Error::Certificate)?;
+        let mut f = Fill::new(c);
+        for v in &publics {
+            f.push(C::W::public(v.value()));
+        }
+        let zero = C::W::default();
+        let a = x[0];
         let port = &x[5..5 + PORT];
-        let qs_w = &x[5 + PORT..5 + PORT + T];
+        let qs = &x[5 + PORT..5 + PORT + T];
         let dp_w = &x[5 + PORT + T..];
-
-        let (_, bus) = s.unpack_bits(a_w, 0, 1);
-        let fields_bits =
-            array::from_fn::<_, 6, _>(|i| s.unpack_bits(a_w, 1 + 3 * i as u32, 3));
-        let [min, cap, up, down, initial, width] = array::from_fn(|i| fields_bits[i].1.clone());
-        let init_bits = &fields_bits[4].0;
-        let avail: [Val<S::W>; 3] = array::from_fn(|t| s.unpack_bits(a_w, 19 + t as u32, 1).1);
-        let (_, m0) = s.unpack_bits(a_w, 22, 8);
-        let (m1_bits, m1) = s.unpack_bits(a_w, 30, 8);
-        let a_lo = s.push_base_u64(a_w.mask(0xFFFF_FFFF));
-        let a_hi = s.push_base_u64(a_w.shr(32));
-        let mut exp_alo = bus.lin.clone();
-        for (i, (_, fv)) in fields_bits.iter().enumerate() {
-            exp_alo.add_assign(&fv.lin.scale(Fp::new(1u64 << (1 + 3 * i))));
-        }
-        for (t, av) in avail.iter().enumerate() {
-            exp_alo.add_assign(&av.lin.scale(Fp::new(1u64 << (19 + t))));
-        }
-        exp_alo.add_assign(&m0.lin.scale(Fp::new(1u64 << 22)));
-        exp_alo.add_assign(&m1_bits[0].lin.scale(Fp::new(1u64 << 30)));
-        exp_alo.add_assign(&m1_bits[1].lin.scale(Fp::new(1u64 << 31)));
-        let mut exp_ahi = Lin::zero();
-        for b in 2..8 {
-            exp_ahi.add_assign(&m1_bits[b].lin.scale(Fp::new(1u64 << (b - 2))));
-        }
-        s.lin_eq(&a_lo, &exp_alo);
-        s.lin_eq(&a_hi, &exp_ahi);
-
-        let mut plant_elems = vec![a_lo, a_hi];
+        // `plantR`: the opening, its salts, then its validity.
+        let bus = f.bits(a, 0, 1);
+        let [min, cap, up, down, initial, width]: [C::W; 6] = array::from_fn(|i| f.bits(a, 1 + 3 * i as u32, 3));
+        let avail: [C::W; T] = array::from_fn(|t| f.bits(a, 19 + t as u32, 1));
+        let m0 = f.bits(a, 22, 8);
+        let m1 = f.bits(a, 30, 8);
         for &sw in &x[1..5] {
-            plant_elems.extend(s.salt_u32_pair(sw));
+            f.limbs(sw);
         }
-        s.seal_body([PLANT_TAG, self.m.epoch[0], self.m.epoch[1], self.slot as u64], 5, &plant_elems, &self.plant);
-
-        let p0_lo = s.push_base_u64(port[0].mask(0xFFFF_FFFF));
-        let p0_hi = s.push_base_u64(port[0].shr(32));
-        let p1_lo = s.push_base_u64(port[1].mask(0xFFFF_FFFF));
-        let p1_hi = s.push_base_u64(port[1].shr(32));
-        let p2_lo = s.push_base_u64(port[2].mask(0xFFFF_FFFF));
-        let p2_hi = s.push_base_u64(port[2].shr(32));
-        for ph in [&p0_hi, &p1_hi, &p2_hi] {
-            s.lin_eq(ph, &Lin::zero());
+        let four = C::W::public(4);
+        for v in [cap, up, down] {
+            f.lt(four, v, 4);
         }
-        let mut port_elems = vec![p0_lo.clone(), Lin::zero(), p1_lo.clone(), Lin::zero(), p2_lo.clone(), Lin::zero()];
+        for v in [min, initial, width] {
+            f.lt(cap, v, 4);
+        }
+        f.lt(zero, initial, 4);
+        f.lt(initial, min, 4);
         for &sw in &port[3..PORT] {
-            port_elems.extend(s.salt_u32_pair(sw));
+            f.limbs(sw);
         }
-        s.seal_body([PORT_TAG, self.m.epoch[0], self.m.epoch[1], self.slot as u64], PORT, &port_elems, &self.port);
-
-        let four = s.public(4);
-        for v in [&cap, &up, &down] {
-            let over = s.lt_bounded(&four, v, 4);
-            s.lin_eq(&over.lin, &Lin::zero());
+        // `costsR`.
+        let mut costs = [zero; Q + 1];
+        for q in 0..Q {
+            let cheap = f.lt(C::W::public(q as u64), width, 4);
+            let next = f.select(cheap, m0, m1);
+            costs[q + 1] = f.add(costs[q], next);
         }
-        for v in [&min, &initial, &width] {
-            let over = s.lt_bounded(&cap, v, 4);
-            s.lin_eq(&over.lin, &Lin::zero());
-        }
-        let init_on = s.lt_bounded(&zero, &initial, 4);
-        let small = s.lt_bounded(&initial, &min, 4);
-        let invalid = s.and_bit(&init_on, &small);
-        s.lin_eq(&invalid.lin, &Lin::zero());
-
-        let mut costs: [Val<S::W>; 5] = array::from_fn(|_| s.zero());
-        for q in 1..=Q {
-            let qm1 = s.public((q - 1) as u64);
-            let cheap = s.lt_bounded(&qm1, &width, 4);
-            let next = s.select_val(&cheap, &m0, &m1);
-            costs[q] = s.add_exact(&costs[q - 1], &next);
-        }
-
-        let mut dp_vals = Vec::with_capacity(dp_w.len());
-        for &dw in dp_w {
-            let (_, dv) = s.unpack_bits(dw, 0, 23);
-            let dlo = s.push_base_u64(dw.mask(0xFFFF_FFFF));
-            let dhi = s.push_base_u64(dw.shr(32));
-            s.lin_eq(&dlo, &dv.lin);
-            s.lin_eq(&dhi, &Lin::zero());
-            dp_vals.push(dv);
-        }
-
-        let mut prev = initial.clone();
-        let mut injections = s.zero();
-        let mut cost = s.zero();
+        let dp: Vec<C::W> = dp_w.iter().map(|&d| f.bits(d, 0, 23)).collect();
+        let plant = [min, cap, up, down];
+        let mut prev = initial;
         for t in 0..T {
-            let (q_bits, q) = s.unpack_bits(qs_w[t], 0, 3);
-            let qlo = s.push_base_u64(qs_w[t].mask(0xFFFF_FFFF));
-            let qhi = s.push_base_u64(qs_w[t].shr(32));
-            s.lin_eq(&qlo, &q.lin);
-            s.lin_eq(&qhi, &Lin::zero());
-            let av = avail[t].clone();
-            let not_av = s.not_bit(&av);
-            let both = if t == 0 { av.clone() } else { s.and_bit(&av, &avail[t - 1]) };
-            let in_step_v = |s: &mut S, prev_v: &Val<S::W>, cur_v: &Val<S::W>| -> Val<S::W> {
-                let lo = s.lt_bounded(cur_v, &min, 4);
-                let hi = s.lt_bounded(&cap, cur_v, 4);
-                let range = s.or_bit(&lo, &hi);
-                let forbidden = s.or_bit(&range, &not_av);
-                let on = s.lt_bounded(&zero, cur_v, 4);
-                let level = s.and_bit(&on, &forbidden);
-                let max_next = s.add_exact(prev_v, &up);
-                let max_prev = s.add_exact(cur_v, &down);
-                let fast_up = s.lt_bounded(&max_next, cur_v, 4);
-                let fast_down = s.lt_bounded(&max_prev, prev_v, 4);
-                let fast = s.or_bit(&fast_up, &fast_down);
-                let ramp = s.and_bit(&both, &fast);
-                s.or_bit(&level, &ramp)
-            };
-            let step_bad = in_step_v(s, &prev, &q);
-            s.lin_eq(&step_bad.lin, &Lin::zero());
-            prev = q.clone();
-
-            let q_shl3 = Val { lin: q.lin.scale(Fp::new(8)), word: q.word.shl(3) };
-            let inj = s.select_val(&bus, &q_shl3, &q);
-            let inj_shift = Val { lin: inj.lin.scale(Fp::new(1u64 << (6 * t))), word: inj.word.shl((6 * t) as u32) };
-            injections = s.add_exact(&injections, &inj_shift);
-            let charge = lookup_val(s, &q_bits, &costs);
-            cost = s.add_exact(&cost, &charge);
-
+            let q = f.bits(qs[t], 0, 3);
+            let av = avail[t];
+            let not_av = f.not(av);
+            let both = if t == 0 { av } else { f.and(av, avail[t - 1]) };
+            in_step(&mut f, plant, not_av, both, prev, q);
             for next in 0..=Q {
-                let pt = self.m.prices[t].map(|p| s.public((SHIFT as i64 - next as i64 * i64::from(p)) as u64));
-                let shifted = s.select_val(&bus, &pt[1], &pt[0]);
-                let step_cost = s.add_exact(&costs[next], &shifted);
-                let rhs = if t + 1 < T { s.add_exact(&step_cost, &dp_vals[(t + 1) * 5 + next]) } else { step_cost };
-                let next_pub = s.public(next as u64);
+                let pt = self.m.prices[t].map(|p| C::W::public((SHIFT as i64 - next as i64 * i64::from(p)) as u64));
+                let shifted = f.select(bus, pt[1], pt[0]);
+                let step_cost = f.add(costs[next], shifted);
+                let rhs = if t + 1 < T { f.add(step_cost, dp[(t + 1) * (Q + 1) + next]) } else { step_cost };
                 for prior in 0..=Q {
-                    let prior_pub = s.public(prior as u64);
-                    let illegal = in_step_v(s, &prior_pub, &next_pub);
-                    let legal = s.not_bit(&illegal);
-                    let over = s.lt_bounded(&rhs, &dp_vals[t * 5 + prior], 25);
-                    s.eq_zero(over.lin, legal.lin);
+                    in_step(&mut f, plant, not_av, both, C::W::public(prior as u64), C::W::public(next as u64));
+                    f.lt(rhs, dp[t * (Q + 1) + prior], 25);
                 }
             }
+            prev = q;
         }
-        let init_arr: [Val<S::W>; 5] = array::from_fn(|k| dp_vals[k].clone());
-        let lower = lookup_val(s, init_bits, &init_arr);
-        s.lin_eq(&p0_lo, &injections.lin);
-        s.lin_eq(&p1_lo, &cost.lin);
-        s.lin_eq(&p2_lo, &lower.lin);
+        Ok(f.out)
     }
 
     pub(crate) fn residual(&self, c: &mut Clear, x: &[u64]) -> u64 {
@@ -453,7 +373,30 @@ impl Local<'_> {
     }
 }
 
-impl Relation for Local<'_> {
+/// `inStepR`: the indicator that level `cur` after `prev` is illegal, given the plant's
+/// `[min, cap, up, down]` and the period's availability bits.
+fn in_step<C: Circuit>(f: &mut Fill<'_, C>, plant: [C::W; 4], not_av: C::W, both: C::W, prev: C::W, cur: C::W) -> C::W {
+    let [min, cap, up, down] = plant;
+    let lo = f.lt(cur, min, 4);
+    let hi = f.lt(cap, cur, 4);
+    let range = f.or(lo, hi);
+    let forbidden = f.or(range, not_av);
+    let on = f.lt(C::W::default(), cur, 4);
+    let level = f.and(on, forbidden);
+    let max_next = f.add(prev, up);
+    let max_prev = f.add(cur, down);
+    let fast_up = f.lt(max_next, cur, 4);
+    let fast_down = f.lt(max_prev, prev, 4);
+    let fast = f.or(fast_up, fast_down);
+    let ramp = f.and(both, fast);
+    f.or(level, ramp)
+}
+
+impl PinnedWitness for Local<'_> {
+    const NAME: &'static str = "dark-dispatch/local/v1";
+    fn shape(&self) -> usize {
+        1
+    }
     fn width(&self) -> usize {
         LOCAL_WIDTH
     }
@@ -465,19 +408,11 @@ impl Relation for Local<'_> {
         v.extend(self.port);
         hash_leaf(&v)
     }
-    fn build_tape(&self, t: &mut Tape) {
-        let dummy = vec![0u64; self.width()];
-        self.synthesize(&mut TapeSink::new(t), &dummy);
+    fn public_values(&self) -> Option<Vec<Fp>> {
+        Local::public_values(self)
     }
-    fn fill_clear(&self, input: &[u64]) -> Result<Vec<Fp>, Error> {
-        let mut s = ClearSink::new();
-        self.synthesize(&mut s, input);
-        Ok(s.base)
-    }
-    fn fill_mpc(&self, c: &mut impl Physical, input: &[Shares<u64>]) -> Result<Vec<Shares<Fp>>, Error> {
-        let mut s = MpcSink::new(c);
-        self.synthesize(&mut s, input);
-        Ok(s.finish_fp())
+    fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error> {
+        Local::base(self, c, x)
     }
 }
 
@@ -551,7 +486,7 @@ impl Provider {
         if rel.residual(&mut Clear, &witness) != 0 {
             return Err(Error::Certificate);
         }
-        let proof = proof::prove_local(&rel, &witness, rng)?;
+        let proof = proof::prove_local(&Pinned(&rel), &witness, rng)?;
         let shares = port.map(|x| share_word(x, rng));
         let mut packets = array::from_fn(|i| DispatchPacket {
             port: array::from_fn(|k| shares[k].0[i]),
@@ -791,12 +726,12 @@ fn verify_locals(
     }
     for (i, (root, local)) in expected_plants.iter().zip(locals).enumerate() {
         proof::verify(
-            &Local {
+            &Pinned(&Local {
                 m,
                 slot: i,
                 plant: *root,
                 port: local.port,
-            },
+            }),
             &local.proof,
         )?;
     }
@@ -845,7 +780,7 @@ impl LocalCertificate {
         };
         Ok(Self {
             port,
-            proof: proof::read_checked(&rel, r, true)?.ok_or(Error::Encoding)?,
+            proof: proof::read_checked(&Pinned(&rel), r, true)?.ok_or(Error::Encoding)?,
         })
     }
 }
@@ -976,6 +911,65 @@ mod tests {
             Some(Error::Certificate)
         );
     }
+    /// A prover whose statement and public claims name one market while its witness fills the
+    /// public wires of another.
+    struct BalanceLiar<'a> {
+        stated: Balance<'a>,
+        witnessed: Balance<'a>,
+    }
+
+    impl PinnedWitness for BalanceLiar<'_> {
+        const NAME: &'static str = <Balance<'_> as PinnedWitness>::NAME;
+        fn shape(&self) -> usize {
+            self.stated.shape()
+        }
+        fn statement(&self) -> Digest {
+            self.stated.statement()
+        }
+        fn width(&self) -> usize {
+            self.stated.width()
+        }
+        fn public_values(&self) -> Option<Vec<Fp>> {
+            self.stated.public_values()
+        }
+        fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error> {
+            self.witnessed.base(c, x)
+        }
+    }
+
+    /// The public demand wires are bound by the verifier's claims, not only by the statement: a
+    /// witness that balances against one demand does not verify as a proof for another.
+    #[test]
+    fn balance_public_demand_is_bound_to_the_committed_witness() {
+        let mut rng = XofRng::from_seed([29; 32]);
+        let mut m = market();
+        m.demand[1][1] = 1;
+        m.epsilon = 10;
+        let mut locals = vec![];
+        let mut parties: [DispatchCustodian; 3] = array::from_fn(|_| Default::default());
+        for (slot, q) in [[1, 0, 1], [0, 1, 0]].into_iter().enumerate() {
+            let g = Plant { bus: slot as u8, ..plant() };
+            let (p, root) = Provider::enroll(m.epoch, slot, g, &mut rng).unwrap();
+            let (local, packets) = p.certify(&m, root, Some(q), &mut rng).unwrap();
+            for (c, packet) in parties.iter_mut().zip(packets) {
+                c.ingest(packet);
+            }
+            locals.push(local);
+        }
+        let x: Vec<u64> = (0..locals.len())
+            .flat_map(|s| (0..PORT).map(move |k| (s, k)))
+            .map(|(s, k)| parties.iter().fold(0, |a, p| a ^ p.ports[s][k]))
+            .collect();
+        let mut other = m.clone();
+        other.demand[1][1] = 0;
+        other.demand[1][0] = 1;
+        let honest = proof::prove_local(&Pinned(&Balance { m: &m, locals: &locals }), &x, &mut rng).expect("honest");
+        proof::verify(&Pinned(&Balance { m: &m, locals: &locals }), &honest).expect("honest balance verifies");
+        let liar = BalanceLiar { stated: Balance { m: &other, locals: &locals }, witnessed: Balance { m: &m, locals: &locals } };
+        let forged = proof::prove_local(&Pinned(&liar), &x, &mut rng).expect("the rows hold for the witnessed market");
+        assert!(proof::verify(&Pinned(&Balance { m: &other, locals: &locals }), &forged).is_err());
+    }
+
     #[test]
     fn ramp_and_bellman_violations_fail_on_resealed_witnesses() {
         let mut rng = XofRng::from_seed([5; 32]);
@@ -1029,6 +1023,42 @@ mod tests {
         assert!(g.step(2, 0, 4));
         g.available = [true, true, true];
         assert!(!g.step(2, 0, 4));
+    }
+    /// The loaded local circuit accepts the honest certificate and rejects, with the port
+    /// resealed so that only the economics can fail, a ramp violation and an inflated lower bound.
+    #[test]
+    fn local_circuit_rejects_ramp_and_bellman_violations() {
+        let mut rng = XofRng::from_seed([31; 32]);
+        let m = market();
+        let mut g = plant();
+        g.up = 1;
+        g.initial = 1;
+        let (provider, root) = Provider::enroll(m.epoch, 0, g, &mut rng).unwrap();
+        let (dp, _) = g.solve(&m);
+        let witness = |q: [u8; 3], inflate: u64| {
+            let lower = dp[0][g.initial as usize] + inflate;
+            let packed = q.iter().enumerate().map(|(t, v)| u64::from(*v) << (6 * t)).sum();
+            let port = [packed, q.into_iter().map(|v| g.cost(v)).sum(), lower, 1, 2, 3, 4];
+            let mut x = vec![g.pack()];
+            x.extend(provider.local.salt);
+            x.extend(port);
+            x.extend(q.map(u64::from));
+            for row in &dp[..T] {
+                x.extend(row);
+            }
+            x[5 + PORT + T + g.initial as usize] += inflate;
+            (x, digest(&tagged(PORT_TAG, m.epoch, 0, &port)))
+        };
+        let (x, port) = witness([2, 3, 3], 0);
+        let rel = Local { m: &m, slot: 0, plant: root, port };
+        let proof = proof::prove_local(&Pinned(&rel), &x, &mut rng).expect("honest local certificate");
+        proof::verify(&Pinned(&rel), &proof).expect("honest local proof verifies");
+        assert!(proof::verify(&Pinned(&Local { slot: 1, ..rel }), &proof).is_err());
+        for (q, inflate) in [([2, 4, 4], 0), ([2, 3, 3], 1)] {
+            let (x, port) = witness(q, inflate);
+            let rel = Local { m: &m, slot: 0, plant: root, port };
+            assert_eq!(proof::prove_local(&Pinned(&rel), &x, &mut rng).err(), Some(Error::Certificate), "{q:?} +{inflate}");
+        }
     }
     #[test]
     fn private_dp_matches_independent_trajectory_enumeration() {

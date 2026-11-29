@@ -1,4 +1,4 @@
-import Dsig.DarkCoord.DispatchBalance
+import Dsig.DarkCoord.DispatchLocal
 
 /-! # `Dsig.DarkCoord.CircuitsEmit` — the emitted dark-coord circuits and their known answers
 
@@ -17,9 +17,9 @@ open Dsig.DarkCoord.R1csBuilder
 open Dsig.Emit
 
 /-- Every emitted circuit: file stem and circuit. The shapes are the ones the Rust relations
-    load (`dark_dispatch.rs`: `BALANCE_CIRCUITS`). -/
+    load (`tape_loader::CIRCUITS`). -/
 def darkCircuits : List (String × R1csCircuit) :=
-  [("dispatch_balance_2", Dispatch.balanceCircuit 2)]
+  [("dispatch_balance_2", Dispatch.balanceCircuit 2), ("dispatch_local", Dispatch.localCircuit)]
 
 def circuitArtifact (name : String) (c : R1csCircuit) : Except String (ByteArray × String) := do
   unless Dcbor.WF (encodeR1csCircuit c) do
