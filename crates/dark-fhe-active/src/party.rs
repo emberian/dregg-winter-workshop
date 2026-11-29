@@ -316,6 +316,12 @@ impl Custodian {
         Ok(msg)
     }
 
+    /// Deviation hook of the malicious-custodian suite: from here on this custodian treats `msg` as the body
+    /// share it published, so that its own ciphertext matches what its peers assemble.
+    pub fn deviate_own_body(&mut self, msg: BodyShare) {
+        self.own_body = Some(msg);
+    }
+
     /// The batch a verifier computes its halves for: the current one, or the claimed one under a verifier
     /// that does not check freshness.
     fn half_batch(&self, claimed: &BatchCtx) -> Result<BatchCtx, Reject> {

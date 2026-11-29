@@ -22,4 +22,5 @@ pub mod decrypt;
 pub mod gate;
 pub mod party;
 pub mod wf;
+pub mod wire;
 pub mod zq;
