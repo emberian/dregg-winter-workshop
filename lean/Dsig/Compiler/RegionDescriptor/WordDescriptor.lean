@@ -129,11 +129,26 @@ theorem count_wColVals (c : WCircuit) (f : Nat → Option WGate → Nat) (r : Na
 
 /-! ## The descriptor -/
 
+/-- The committed data columns of `w`: the limbs of the wire and of two auxiliary words, the limbs
+of the three operand copies, two carries and a flag. -/
+def wDataCols : List String :=
+  ["o0", "o1", "o2", "o3", "t0", "t1", "t2", "t3", "u0", "u1", "u2", "u3",
+    "x0", "x1", "x2", "x3", "y0", "y1", "y2", "y3", "z0", "z1", "z2", "z3", "c0", "c1", "e"]
+
+/-- The range-checked columns of `w`: `(pull, column, multiplicity column of r)`. -/
+def wRangeCols : List (String × String × String) :=
+  [("range_o0", "o0", "mo0"), ("range_o1", "o1", "mo1"), ("range_o2", "o2", "mo2"),
+    ("range_o3", "o3", "mo3"), ("range_t0", "t0", "mt0"), ("range_t1", "t1", "mt1"),
+    ("range_t2", "t2", "mt2"), ("range_t3", "t3", "mt3"), ("range_u0", "u0", "mu0"),
+    ("range_u1", "u1", "mu1"), ("range_u2", "u2", "mu2"), ("range_u3", "u3", "mu3")]
+
+/-- The names of the range-checked columns. -/
+def wRanged : List String := wRangeCols.map (·.2.1)
+
 def wTable (c : WCircuit) : EmitTable :=
   { name := "w"
     logRows := rowsLog c.gates.length
-    columns := [
-      .committed "o0", .committed "o1", .committed "o2", .committed "o3", .committed "t0", .committed "t1", .committed "t2", .committed "t3", .committed "u0", .committed "u1", .committed "u2", .committed "u3", .committed "x0", .committed "x1", .committed "x2", .committed "x3", .committed "y0", .committed "y1", .committed "y2", .committed "y3", .committed "z0", .committed "z1", .committed "z2", .committed "z3", .committed "c0", .committed "c1", .committed "e", .committed "mx", .committed "my", .committed "mz",
+    columns := wDataCols.map .committed ++ [.committed "mx", .committed "my", .committed "mz",
       .pubCol "plo", .pubCol "phi",
       .preprocessedIndex "idx",
       .preprocessedValues "xi" (wColVals c wxi),
@@ -153,7 +168,7 @@ def wTable (c : WCircuit) : EmitTable :=
 def rTable : EmitTable :=
   { name := "r"
     logRows := 16
-    columns := [.preprocessedIndex "v", .committed "mo0", .committed "mo1", .committed "mo2", .committed "mo3", .committed "mt0", .committed "mt1", .committed "mt2", .committed "mt3", .committed "mu0", .committed "mu1", .committed "mu2", .committed "mu3"] }
+    columns := .preprocessedIndex "v" :: wRangeCols.map fun p => .committed p.2.2 }
 
 /-- `a + 2^16 b`. -/
 def lo2 (a b : String) : EmitExpr := .add [.col a, .mul [.const 65536, .col b]]
@@ -205,22 +220,14 @@ def rangePull (nm col m : String) : EmitLogUpPull :=
   { name := nm, source := "w", target := "r", selector := .const 1, multiplicity := m
     sourceTuple := [.col col], targetTuple := [.col "v"] }
 
-def wPulls : List EmitLogUpPull :=
+/-- The three operand copies. -/
+def wWirePulls : List EmitLogUpPull :=
   [wirePull "wire_x" "xi" "x0" "x1" "x2" "x3" "mx",
     wirePull "wire_y" "yi" "y0" "y1" "y2" "y3" "my",
-    wirePull "wire_z" "zi" "z0" "z1" "z2" "z3" "mz",
-    rangePull "range_o0" "o0" "mo0",
-    rangePull "range_o1" "o1" "mo1",
-    rangePull "range_o2" "o2" "mo2",
-    rangePull "range_o3" "o3" "mo3",
-    rangePull "range_t0" "t0" "mt0",
-    rangePull "range_t1" "t1" "mt1",
-    rangePull "range_t2" "t2" "mt2",
-    rangePull "range_t3" "t3" "mt3",
-    rangePull "range_u0" "u0" "mu0",
-    rangePull "range_u1" "u1" "mu1",
-    rangePull "range_u2" "u2" "mu2",
-    rangePull "range_u3" "u3" "mu3"]
+    wirePull "wire_z" "zi" "z0" "z1" "z2" "z3" "mz"]
+
+def wPulls : List EmitLogUpPull :=
+  wWirePulls ++ wRangeCols.map fun p => rangePull p.1 p.2.1 p.2.2
 
 def wDescriptor (c : WCircuit) : CanonicalDescriptor :=
   { tables := [wTable c, rTable]
@@ -255,6 +262,35 @@ theorem wq_lt (g : Option WGate) :
   rcases g with _ | g
   · decide
   · cases g <;> simp only [wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, h32] <;> decide
+
+theorem wpre_lt_wklo (g : Option WGate) : wklo g < 4294967296 := by
+  rcases g with _ | g
+  · decide
+  · cases g <;> simp only [wklo] <;> first | decide | exact Nat.mod_lt _ (by decide)
+theorem wpre_lt_wkhi (g : Option WGate) : wkhi g < 4294967296 := by
+  rcases g with _ | g
+  · decide
+  · cases g <;> simp only [wkhi] <;> first | decide | exact Nat.mod_lt _ (by decide)
+theorem wpre_lt_wqadd (g : Option WGate) : wqadd g < 4294967296 := by
+  rcases g with _ | g
+  · decide
+  · cases g <;> simp only [wqadd] <;> first | decide | exact Nat.mod_lt _ (by decide)
+theorem wpre_lt_wqsub (g : Option WGate) : wqsub g < 4294967296 := by
+  rcases g with _ | g
+  · decide
+  · cases g <;> simp only [wqsub] <;> first | decide | exact Nat.mod_lt _ (by decide)
+theorem wpre_lt_wqltu (g : Option WGate) : wqltu g < 4294967296 := by
+  rcases g with _ | g
+  · decide
+  · cases g <;> simp only [wqltu] <;> first | decide | exact Nat.mod_lt _ (by decide)
+theorem wpre_lt_wqmux (g : Option WGate) : wqmux g < 4294967296 := by
+  rcases g with _ | g
+  · decide
+  · cases g <;> simp only [wqmux] <;> first | decide | exact Nat.mod_lt _ (by decide)
+theorem wpre_lt_wqconst (g : Option WGate) : wqconst g < 4294967296 := by
+  rcases g with _ | g
+  · decide
+  · cases g <;> simp only [wqconst] <;> first | decide | exact Nat.mod_lt _ (by decide)
 
 theorem wip_le (len nOut r : Nat) (g : Option WGate) : wip len nOut r g ≤ 1 := by
   unfold wip
@@ -313,7 +349,7 @@ theorem wWire_sound (hfit : c.gates.length ≤ 2 ^ 24) (nm xi a0 a1 a2 a3 m : St
     (hxi : ∀ r, evalEmitColAt (d := wDescriptor c) pub wit (wTable c) r xi =
       Fp61.ofNat ((wColVals c f)[r]?.getD 0))
     (hlt : ∀ r, r < wRows c → f r c.gates[r]? < wRows c)
-    (hrange : ∀ s, s < wRows c → ∀ col ∈ ["o0", "o1", "o2", "o3", "t0", "t1", "t2", "t3", "u0", "u1", "u2", "u3"], Z s col < 65536)
+    (hrange : ∀ s, s < wRows c → ∀ col ∈ wRanged, Z s col < 65536)
     (h : logupPullSat (wDescriptor c) pub wit (wirePull nm xi a0 a1 a2 a3 m) = true) (r : Nat) (hr : r < wRows c) :
     (0 ≤ Z r a0 ∧ Z r a0 < 65536) ∧ (0 ≤ Z r a1 ∧ Z r a1 < 65536) ∧ (0 ≤ Z r a2 ∧ Z r a2 < 65536) ∧
       (0 ≤ Z r a3 ∧ Z r a3 < 65536) ∧
@@ -357,34 +393,11 @@ theorem wWire_sound (hfit : c.gates.length ≤ 2 ^ 24) (nm xi a0 a1 a2 a3 m : St
 
 /-- Every range-checked limb of a satisfying assignment is below `65536`. -/
 theorem wRow_ranges (hfit : c.gates.length ≤ 2 ^ 24) (hsat : Sat (wDescriptor c) pub wit) (s : Nat)
-    (hs : s < wRows c) : ∀ col ∈ ["o0", "o1", "o2", "o3", "t0", "t1", "t2", "t3", "u0", "u1", "u2", "u3"], Z s col < 65536 := by
+    (hs : s < wRows c) : ∀ col ∈ wRanged, Z s col < 65536 := by
   intro col hcol
-  simp only [List.mem_cons, List.not_mem_nil, or_false] at hcol
-  rcases hcol with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-  · exact wRange_sound c pub wit hfit "range_o0" "o0" "mo0"
-      (hsat.2.1 _ (show rangePull "range_o0" "o0" "mo0" ∈ wPulls by simp [wPulls])) s hs
-  · exact wRange_sound c pub wit hfit "range_o1" "o1" "mo1"
-      (hsat.2.1 _ (show rangePull "range_o1" "o1" "mo1" ∈ wPulls by simp [wPulls])) s hs
-  · exact wRange_sound c pub wit hfit "range_o2" "o2" "mo2"
-      (hsat.2.1 _ (show rangePull "range_o2" "o2" "mo2" ∈ wPulls by simp [wPulls])) s hs
-  · exact wRange_sound c pub wit hfit "range_o3" "o3" "mo3"
-      (hsat.2.1 _ (show rangePull "range_o3" "o3" "mo3" ∈ wPulls by simp [wPulls])) s hs
-  · exact wRange_sound c pub wit hfit "range_t0" "t0" "mt0"
-      (hsat.2.1 _ (show rangePull "range_t0" "t0" "mt0" ∈ wPulls by simp [wPulls])) s hs
-  · exact wRange_sound c pub wit hfit "range_t1" "t1" "mt1"
-      (hsat.2.1 _ (show rangePull "range_t1" "t1" "mt1" ∈ wPulls by simp [wPulls])) s hs
-  · exact wRange_sound c pub wit hfit "range_t2" "t2" "mt2"
-      (hsat.2.1 _ (show rangePull "range_t2" "t2" "mt2" ∈ wPulls by simp [wPulls])) s hs
-  · exact wRange_sound c pub wit hfit "range_t3" "t3" "mt3"
-      (hsat.2.1 _ (show rangePull "range_t3" "t3" "mt3" ∈ wPulls by simp [wPulls])) s hs
-  · exact wRange_sound c pub wit hfit "range_u0" "u0" "mu0"
-      (hsat.2.1 _ (show rangePull "range_u0" "u0" "mu0" ∈ wPulls by simp [wPulls])) s hs
-  · exact wRange_sound c pub wit hfit "range_u1" "u1" "mu1"
-      (hsat.2.1 _ (show rangePull "range_u1" "u1" "mu1" ∈ wPulls by simp [wPulls])) s hs
-  · exact wRange_sound c pub wit hfit "range_u2" "u2" "mu2"
-      (hsat.2.1 _ (show rangePull "range_u2" "u2" "mu2" ∈ wPulls by simp [wPulls])) s hs
-  · exact wRange_sound c pub wit hfit "range_u3" "u3" "mu3"
-      (hsat.2.1 _ (show rangePull "range_u3" "u3" "mu3" ∈ wPulls by simp [wPulls])) s hs
+  obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hcol
+  exact wRange_sound c pub wit hfit p.1 p.2.1 p.2.2
+    (hsat.2.1 _ (List.mem_append_right _ (List.mem_map_of_mem hp))) s hs
 
 theorem wBools (hsat : Sat (wDescriptor c) pub wit) (r : Nat) (hr : r < wRows c) :
     (Z r "c0" = 0 ∨ Z r "c0" = 1) ∧ (Z r "c1" = 0 ∨ Z r "c1" = 1) ∧ (Z r "e" = 0 ∨ Z r "e" = 1) :=
@@ -455,13 +468,13 @@ theorem wSat_values (hwf : WGatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24) 
   have hR := fun s hs => wRow_ranges c pub wit hfit hsat s hs
   have hX := wWire_sound c pub wit hfit "wire_x" "xi" "x0" "x1" "x2" "x3" "mx" wxi (fun _ => rfl)
     (fun r hr => (wxi_lt c hwf r hr).1) hR
-    (hsat.2.1 _ (show wirePull "wire_x" "xi" "x0" "x1" "x2" "x3" "mx" ∈ wPulls by simp [wPulls]))
+    (hsat.2.1 _ (show wirePull "wire_x" "xi" "x0" "x1" "x2" "x3" "mx" ∈ wPulls from List.mem_append_left _ (by simp [wWirePulls])))
   have hY := wWire_sound c pub wit hfit "wire_y" "yi" "y0" "y1" "y2" "y3" "my" wyi (fun _ => rfl)
     (fun r hr => (wxi_lt c hwf r hr).2.1) hR
-    (hsat.2.1 _ (show wirePull "wire_y" "yi" "y0" "y1" "y2" "y3" "my" ∈ wPulls by simp [wPulls]))
+    (hsat.2.1 _ (show wirePull "wire_y" "yi" "y0" "y1" "y2" "y3" "my" ∈ wPulls from List.mem_append_left _ (by simp [wWirePulls])))
   have hZ := wWire_sound c pub wit hfit "wire_z" "zi" "z0" "z1" "z2" "z3" "mz" wzi (fun _ => rfl)
     (fun r hr => (wxi_lt c hwf r hr).2.2) hR
-    (hsat.2.1 _ (show wirePull "wire_z" "zi" "z0" "z1" "z2" "z3" "mz" ∈ wPulls by simp [wPulls]))
+    (hsat.2.1 _ (show wirePull "wire_z" "zi" "z0" "z1" "z2" "z3" "mz" ∈ wPulls from List.mem_append_left _ (by simp [wWirePulls])))
   intro r
   induction r using Nat.strongRecOn with
   | _ r ih =>
