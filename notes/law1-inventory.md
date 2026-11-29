@@ -44,6 +44,10 @@ Line numbers are as of the commit that adds this file.
 | M16 | dsig-hypergraph/tests/common/mod.rs:18-102, examples/bench.rs, examples/pancake_catena_pipeline.rs | `random_circuit`, `layered_circuit`, `recurrence` | test and bench circuits for the hypergraph provers | none; they move with M7 (or become generated fixtures) |
 | M17 | dsig-agg/src/wiring.rs:191-436 | `Call`, `Seg`, `for_each_perm`, `analyze`, `bind_statement`, `prove`/`verify` | GF(2) wiring equations of the WOTS+C/Merkle aggregate (padding, sponge chaining, digest copies, expected digests), derived in Rust from the call list | `Dsig/Emit/WotsMerkleWiring.lean` emits `dsig-piop/descriptors/wots_merkle_wiring.dsig.cbor`, but `wiring.rs:426-427` only absorbs its pin; its gates are never interpreted, and no test shows the two relations agree |
 
+The gate (`crates/dsig-piop/tests/law1_ast_gate.rs`) finds M1-M16 by shape and lists their
+files in `OPEN_MOVES`. M17 has no expression, row or closure value to find (the relation is
+specialized GF(2) sumcheck arithmetic), so it is tracked here only.
+
 M1-M6 share one obstacle: every dark-coord relation seals its ports with Poseidon2 rows (M2) and
 uses the bit gadgets (M3). Those two have to exist as Lean R1CS generators with soundness
 (rows hold implies output wires = `permute` of input wires; bits are boolean and recompose) before
