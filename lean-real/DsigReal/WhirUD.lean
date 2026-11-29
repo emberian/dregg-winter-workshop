@@ -134,7 +134,8 @@ theorem rsMca_ud (hBC : BCIKS20_Thm4_1) (d : ℕ) (rho : Frac) (h1 : rho.num < r
 /-! ## The WHIR hypothesis -/
 
 /-- The interpretation of `Unmodelled` whose list size and agreement error are those of
-Reed-Solomon codes over `E`; the protocol quantities stay uninterpreted. -/
+Reed-Solomon codes over `E`. `rbr`, `qrom` and `rom` stay free: the WHIR hypotheses are the
+only constraints on them, and no model of the verifier defines them. -/
 noncomputable def rsModel (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac) : Unmodelled :=
   ⟨rsList, rsMca, rbr, qrom, rom⟩
 
