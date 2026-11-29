@@ -7,9 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "27326242a2bf4adf5737fdf933f3d27e933579d0" }
-dsig-binfield = { git = "https://github.com/emberian/dsig-v2", rev = "27326242a2bf4adf5737fdf933f3d27e933579d0" }
-dsig-piop = { git = "https://github.com/emberian/dsig-v2", rev = "27326242a2bf4adf5737fdf933f3d27e933579d0" }
-dsig-realcrypto = { git = "https://github.com/emberian/dsig-v2", rev = "27326242a2bf4adf5737fdf933f3d27e933579d0" }
-dsig-spine = { git = "https://github.com/emberian/dsig-v2", rev = "27326242a2bf4adf5737fdf933f3d27e933579d0" }
-dsig-twist = { git = "https://github.com/emberian/dsig-v2", rev = "27326242a2bf4adf5737fdf933f3d27e933579d0" }
+dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "407b9c2f13017291cd2340aa063f19f3a0f7e4ea" }
+dsig-binfield = { git = "https://github.com/emberian/dsig-v2", rev = "407b9c2f13017291cd2340aa063f19f3a0f7e4ea" }
+dsig-piop = { git = "https://github.com/emberian/dsig-v2", rev = "407b9c2f13017291cd2340aa063f19f3a0f7e4ea" }
+dsig-realcrypto = { git = "https://github.com/emberian/dsig-v2", rev = "407b9c2f13017291cd2340aa063f19f3a0f7e4ea" }
+dsig-spine = { git = "https://github.com/emberian/dsig-v2", rev = "407b9c2f13017291cd2340aa063f19f3a0f7e4ea" }
+dsig-twist = { git = "https://github.com/emberian/dsig-v2", rev = "407b9c2f13017291cd2340aa063f19f3a0f7e4ea" }
