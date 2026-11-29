@@ -45,10 +45,24 @@
 //!
 //! # Zero knowledge
 //!
-//! Only the integer round is masked. The GKR layer messages, the leaf-reduction sumchecks and
-//! the `BinPcs` openings (data and mask tables) are not zero knowledge (`BinPcs` is a non-ZK
-//! commitment), so the composed bridge is **not** HVZK; making it so needs Libra-style masking of
-//! the GKR and sumchecks and a hiding binary PCS.
+//! The published integers `(hat, R)` are simulatable from `(r_p, v_p)`: Lean's
+//! `Dsig.Crypto.BitzMaskedRound.bitz_masked_round_hvzk` bounds the statistical distance of
+//! [`masked_round`] and [`simulate_masked_round`] by `(5 l2 + 5) 2^-MASK_SLACK_BITS`.
+//!
+//! The composed bridge is **not** HVZK. Everything else in a [`BitzProof`] depends on the
+//! committed bits and has no simulator:
+//!
+//! * `hat_gkr`: every layer's round polynomials and its two evaluations `V_m~(0, y*)`,
+//!   `V_m~(1, y*)` of the product tree over the leaves `(g^U1 - 1) bits + 1`;
+//! * `split[0]`, `data_rounds`, `bits_eval`: `GF(2)`-linear functionals of the data bits;
+//! * the caller's `BinPcs` opening of the data table, and the data commitment itself (unsalted
+//!   Merkle leaves of a deterministic codeword);
+//! * `correction_gkr`, `split[1]`, `mask_rounds`, `mask_eval`, `mask_opening`: functions of the
+//!   mask bits, which are tied to the witness through `hat = mu + b`.
+//!
+//! Closing this needs three things that do not exist here yet: masked sumchecks and masked layer
+//! evaluations for [`crate::bitz_gkr`] over `GF(2^320)`, blinding bits in the data table for
+//! `bits_eval`, and a hiding `BinPcs` (salted leaves, masked queries) for both tables.
 
 use std::sync::OnceLock;
 
@@ -723,22 +737,28 @@ pub fn masked_round(params: &BitzParams, words: &[u64], r_p: &[Ext5], rng: &mut 
 
 /// A simulated integer round from the statement alone: `hat` uniform on `[0, 2^kb)` and
 /// `R[c] = sum_{j,k} M[c][k] hat[j][k] - lift(v_p[c]) + p e'` with `e'` uniform on `[0, 2^ke)`.
-/// Its distribution is within `(5 l2 + 5) 2^-MASK_SLACK_BITS` of the real round's.
-pub fn simulate_masked_round(params: &BitzParams, r_p: &[Ext5], v_p: Ext5, rng: &mut XofRng) -> (Vec<U256>, [U256; COORDS]) {
+///
+/// `Dsig.Crypto.BitzMaskedRound.bitz_masked_round_hvzk` (Lean) proves that every test accepts
+/// this message and the real round's with probabilities at most `(5 l2 + 5) 2^-MASK_SLACK_BITS`
+/// apart. The Lean simulator's `R` is an integer; it is negative only when `e' = 0` and
+/// `sum M hat < lift(v_p[c])`, and this function returns `None` for that outcome (a `U256` cannot
+/// hold it), which the real round never produces.
+pub fn simulate_masked_round(params: &BitzParams, r_p: &[Ext5], v_p: Ext5, rng: &mut XofRng) -> Option<(Vec<U256>, [U256; COORDS])> {
     let public = Public::new(params, r_p);
     let l2 = params.l2();
     let hat: Vec<U256> = (0..COORDS * l2).map(|_| U256::random(rng, params.kb)).collect();
-    let correction = core::array::from_fn(|c| {
-        let mut h = U256::random(rng, params.ke).checked_mul_u64(P).expect("bound");
+    let mut correction = [U256::ZERO; COORDS];
+    for (c, slot) in correction.iter_mut().enumerate() {
+        let mut h = U256::random(rng, params.ke).checked_mul_u64(P).expect("p e' < 2^256");
         for j in 0..l2 {
             for k in 0..COORDS {
-                h = h.checked_add(hat[COORDS * j + k].checked_mul_u64(public.m_int[(c * l2 + j) * COORDS + k]).expect("bound")).expect("bound");
+                let term = hat[COORDS * j + k].checked_mul_u64(public.m_int[(c * l2 + j) * COORDS + k]).expect("M hat < 2^256");
+                h = h.checked_add(term).expect("R < 2^256");
             }
         }
-        // Subtract the canonical lift of v_p[c]; `h >= p 2^(ke-1)` with overwhelming probability.
-        sub_small(h, v_p.0[c].value()).expect("simulated R stays nonnegative")
-    });
-    (hat, correction)
+        *slot = sub_small(h, v_p.0[c].value())?;
+    }
+    Some((hat, correction))
 }
 
 fn sub_small(x: U256, s: u64) -> Option<U256> {
@@ -1223,7 +1243,7 @@ mod tests {
                 }
                 _ => {
                     let v = ext5_eval(&params, &w1, &r_p);
-                    let (h, c) = simulate_masked_round(&params, &r_p, v, &mut rng);
+                    let (h, c) = simulate_masked_round(&params, &r_p, v, &mut rng).expect("nonnegative simulated R");
                     (h, c, v)
                 }
             };
