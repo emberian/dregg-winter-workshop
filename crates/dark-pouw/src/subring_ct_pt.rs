@@ -573,23 +573,6 @@ impl JointRoundParams {
     }
 }
 
-/// One entry of the rotating-dealer joint rounding `Z_{Q_PT6} -> Z -> F_{p61}` ([`JointRoundParams::pt6`]).
-pub(crate) fn joint_round_entry(idx: usize, u_arr: [u64; 3], stq: &mut FieldStream, stp: &mut FieldStream, inv_delta: u64) -> [u64; 3] {
-    let jr = JointRoundParams { q: Q_PT6, h: H_QPT6, delta_bits: 20, m_bias: DEC_M_BIAS, inv_delta_p61: inv_delta };
-    jr.round_entry(idx, u_arr, stq, stp)
-}
-
-/// Add the public rounding offset to custodian 0's share of the phase.
-pub(crate) fn offset_share0(x: u64) -> u64 {
-    ((x as u128 + DEC_OFFSET_QPT6 as u128) % (Q_PT6 as u128)) as u64
-}
-
-pub(crate) fn inv_delta_p61() -> u64 {
-    let inv = powmod_p61(DELTA_PT6, P61 - 2);
-    debug_assert_eq!(mul_p61(DELTA_PT6, inv), 1);
-    inv
-}
-
 /// Per-call dealer mask seed bound to the ciphertext it decrypts.
 pub(crate) fn dec_mask_seed(seeds: &SeedSource, label: &[u8], seed_a: &Digest, batch: u64) -> Digest {
     let base = seeds.draw(label);
