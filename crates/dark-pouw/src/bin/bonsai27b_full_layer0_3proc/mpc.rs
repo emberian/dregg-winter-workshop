@@ -53,6 +53,8 @@ mod vgates;
 pub(crate) use vgates::interp_coeffs;
 #[path = "pcgcorr.rs"]
 mod pcgcorr;
+#[path = "rerand.rs"]
+mod rerand;
 #[path = "coheld5.rs"]
 pub mod coheld5;
 
@@ -181,6 +183,10 @@ pub struct Party {
     pre_spline: std::collections::VecDeque<dealerfree::PreSpline>,
     /// PCG state for dealer-free product correlations (built on first use).
     pcg: Option<pcgcorr::Pcg>,
+    /// `BONSAI3P_PCG_TRIPLES` set: take product correlations from the PCG instead of dealing and re-randomising them. NOT secure
+    /// against a malicious evaluator: its MAC re-share lets it shift its own product share with a consistent MAC, and
+    /// it can adapt its sacrifice share to the coin it already knows (exploit class `pcg_oracle`).
+    pub pcg_triples: bool,
     /// Wall-clock spent in dealer-free correlation generation (ms).
     pub dkg_ms: f64,
     /// Malicious-custodian test: deviate once at the first opportunity of this step class.
@@ -218,6 +224,8 @@ impl Party {
             dealer_free: false,
             pre_spline: std::collections::VecDeque::new(),
             pcg: None,
+            // Explicit opt-in only (inherited by the custodian processes from the client's environment).
+            pcg_triples: std::env::var_os("BONSAI3P_PCG_TRIPLES").is_some(),
             dkg_ms: 0.0,
             tamper: None,
             tamper_fired: false,
@@ -588,14 +596,14 @@ impl Party {
         let (c, d, a, b) = self.begin(None);
         let me = self.id;
         // Dealer-free: the correlation comes from the PCG; `d` only hands over its input shares below.
-        let pcg = if self.dealer_free {
+        let pcg = if self.dealer_free && self.pcg_triples {
             let f = |x: &[u64], y: &[u64]| -> Vec<u64> { (0..x.len()).map(|i| fp61_mul(x[i], y[map[i] as usize])).collect() };
             let specs = [pcgcorr::ProdSpec { nx: n, nz: n, mac: true, f: &f }, pcgcorr::ProdSpec { nx: n, nz: n, mac: false, f: &f }];
-            self.pcg_corr(c, d, Some(m), &specs)
+            self.pcg_corr(c, d, Some(m), &specs, "mul/coin")
         } else {
             None
         };
-        if me == d && self.dealer_free {
+        if me == d && self.dealer_free && self.pcg_triples {
             let mut msg = enc_u64(&x.v);
             msg.extend(enc_u64(&x.m));
             msg.extend(enc_u64(&y.v));
@@ -660,6 +668,17 @@ impl Party {
                 (v[..n].to_vec(), v[n..2 * n].to_vec(), v[2 * n..2 * n + m].to_vec(), v[2 * n + m..3 * n + m].to_vec(), v[3 * n + m..].to_vec())
             };
             let (mal, mbe, mga) = (self.mac_of(d, &ua, &al), self.mac_of(d, &ub, &be), self.mac_of(d, &ug, &ga));
+            let (mut al, mut be, mut ga, mut a2, mut g2, mut mal, mut mbe, mut mga) = (al, be, ga, a2, g2, mal, mbe, mga);
+            if self.dealer_free {
+                // Dealt, then shifted by the pair: no single custodian knows the correlation (rerand.rs).
+                let f = |x: &[u64], y: &[u64]| -> Vec<u64> { (0..x.len()).map(|i| fp61_mul(x[i], y[map[i] as usize])).collect() };
+                let (sx, ty, sx2) = (self.pair_offsets(c, other, "mul/x", n), self.pair_offsets(c, other, "mul/y", m), self.pair_offsets(c, other, "mul/x2", n));
+                let (al0, be0, mal0, mbe0) = (al.clone(), be.clone(), mal.clone(), mbe.clone());
+                self.shift_product(d, &f, &al0, &mal0, &be0, &mbe0, &sx, &ty, &mut ga, &mut mga);
+                self.shift_sacrifice(d, &f, &mut a2, &be0, &sx2, &ty, &mut g2);
+                self.shift_value(d, &mut al, &mut mal, &sx);
+                self.shift_value(d, &mut be, &mut mbe, &ty);
+            }
             (al, be, ga, a2, g2, mal, mbe, mga)
         };
         let (mut xv, mut xm, mut yv, mut ym) = (x.v.clone(), x.m.clone(), y.v.clone(), y.m.clone());
@@ -731,14 +750,14 @@ impl Party {
         let (c, d, a, b) = self.begin(None);
         let me = self.id;
         // Dealer-free: (alpha, alpha^2) and the sacrifice pair (alpha', alpha' alpha) from the PCG (Y = X).
-        let pcg = if self.dealer_free {
+        let pcg = if self.dealer_free && self.pcg_triples {
             let f = |x: &[u64], y: &[u64]| -> Vec<u64> { x.iter().zip(y).map(|(&u, &v)| fp61_mul(u, v)).collect() };
             let specs = [pcgcorr::ProdSpec { nx: n, nz: n, mac: true, f: &f }, pcgcorr::ProdSpec { nx: n, nz: n, mac: false, f: &f }];
-            self.pcg_corr(c, d, None, &specs)
+            self.pcg_corr(c, d, None, &specs, "sq/coin")
         } else {
             None
         };
-        if me == d && self.dealer_free {
+        if me == d && self.dealer_free && self.pcg_triples {
             let mut msg = enc_u64(&x.v);
             msg.extend(enc_u64(&x.m));
             self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
@@ -790,6 +809,15 @@ impl Party {
                 (v[..n].to_vec(), v[n..2 * n].to_vec(), v[2 * n..3 * n].to_vec(), v[3 * n..].to_vec())
             };
             let (mal, mq) = (self.mac_of(d, &ua, &al), self.mac_of(d, &uq, &qs));
+            let (mut al, mut a2, mut qs, mut w, mut mal, mut mq) = (al, a2, qs, w, mal, mq);
+            if self.dealer_free {
+                let f = |x: &[u64], y: &[u64]| -> Vec<u64> { x.iter().zip(y).map(|(&u, &v)| fp61_mul(u, v)).collect() };
+                let (sx, sx2) = (self.pair_offsets(c, other, "sq/x", n), self.pair_offsets(c, other, "sq/x2", n));
+                let (al0, mal0) = (al.clone(), mal.clone());
+                self.shift_product(d, &f, &al0, &mal0, &al0, &mal0, &sx, &sx, &mut qs, &mut mq);
+                self.shift_sacrifice(d, &f, &mut a2, &al0, &sx2, &sx, &mut w);
+                self.shift_value(d, &mut al, &mut mal, &sx);
+            }
             (al, a2, qs, w, mal, mq)
         };
         let (mut xs, mut xm) = (x.v.clone(), x.m.clone());
@@ -889,17 +917,17 @@ impl Party {
             out
         };
         // Dealer-free: all heads' (A, B, C = A B) and the sacrifice pair (A_2, A_2 B) from the PCG, flattened over heads.
-        let pcg = if self.dealer_free {
+        let pcg = if self.dealer_free && self.pcg_triples {
             let f = |x: &[u64], y: &[u64]| -> Vec<u64> {
                 let yk = if gram { m * k } else { k * n };
                 (0..h).flat_map(|hh| matmul(&x[hh * m * k..(hh + 1) * m * k], &y[hh * yk..(hh + 1) * yk], gram)).collect()
             };
             let specs = [pcgcorr::ProdSpec { nx: h * m * k, nz: h * m * n, mac: true, f: &f }, pcgcorr::ProdSpec { nx: h * m * k, nz: h * m * n, mac: false, f: &f }];
-            self.pcg_corr(c, d, if gram { None } else { Some(h * k * n) }, &specs)
+            self.pcg_corr(c, d, if gram { None } else { Some(h * k * n) }, &specs, "mm/coin")
         } else {
             None
         };
-        if me == d && self.dealer_free {
+        if me == d && self.dealer_free && self.pcg_triples {
             assert!(xs.iter().chain(ys.iter()).all(Au::is_zero), "matmul_pair: inputs not pair-held");
             return (0..h).map(|_| Au::zeros(m * n)).collect();
         }
@@ -983,6 +1011,23 @@ impl Party {
                     o + k * n
                 };
                 mcm.push(self.mac_of(d, &macb[o..o + m * n], &cm[hh]));
+            }
+            let (mut am, mut bm, mut a2, mut cm, mut c2, mut mam, mut mbm, mut mcm) = (am, bm, a2, cm, c2, mam, mbm, mcm);
+            if self.dealer_free {
+                let f = |x: &[u64], y: &[u64]| -> Vec<u64> { matmul(x, y, gram) };
+                for hh in 0..h {
+                    let sx = self.pair_offsets(c, other, &format!("mm/x/{hh}"), m * k);
+                    let ty = if gram { sx.clone() } else { self.pair_offsets(c, other, &format!("mm/y/{hh}"), k * n) };
+                    let sx2 = self.pair_offsets(c, other, &format!("mm/x2/{hh}"), m * k);
+                    let (x0, mx0) = (am[hh].clone(), mam[hh].clone());
+                    let (y0, my0) = if gram { (x0.clone(), mx0.clone()) } else { (bm[hh].clone(), mbm[hh].clone()) };
+                    self.shift_product(d, &f, &x0, &mx0, &y0, &my0, &sx, &ty, &mut cm[hh], &mut mcm[hh]);
+                    self.shift_sacrifice(d, &f, &mut a2[hh], &y0, &sx2, &ty, &mut c2[hh]);
+                    self.shift_value(d, &mut am[hh], &mut mam[hh], &sx);
+                    if !gram {
+                        self.shift_value(d, &mut bm[hh], &mut mbm[hh], &ty);
+                    }
+                }
             }
             (am, bm, a2, cm, c2, mam, mbm, mcm)
         };
@@ -1085,7 +1130,7 @@ impl Party {
         let sh_core = fp + fd - core_frac;
         // Dealer-free: (A, P, B, C = A.B, C' = P.B) and the sacrifice pairs (A_2, A_2.B), (A_3, A_3.B) from the PCG,
         // flattened over heads; Y = B is shared by all four products.
-        let pcg = if self.dealer_free {
+        let pcg = if self.dealer_free && self.pcg_triples {
             let f1 = |x: &[u64], y: &[u64]| -> Vec<u64> { (0..h).flat_map(|hh| cprod(&x[hh * tt..(hh + 1) * tt], &y[hh * thd..(hh + 1) * thd], false)).collect() };
             let f2 = |x: &[u64], y: &[u64]| -> Vec<u64> { (0..h).flat_map(|hh| cprod(&x[hh * tt..(hh + 1) * tt], &y[hh * thd..(hh + 1) * thd], true)).collect() };
             let specs = [
@@ -1094,13 +1139,13 @@ impl Party {
                 pcgcorr::ProdSpec { nx: h * tt, nz: h * thd, mac: false, f: &f1 },
                 pcgcorr::ProdSpec { nx: h * tt, nz: h * thd, mac: false, f: &f2 },
             ];
-            self.pcg_corr(c, d, Some(h * thd), &specs)
+            self.pcg_corr(c, d, Some(h * thd), &specs, "fs/coin")
         } else {
             None
         };
         if me == d {
             assert!(l.iter().chain(p).chain(bv).all(Au::is_zero), "gdn_forward_sub: inputs not pair-held");
-            if !self.dealer_free {
+            if !(self.dealer_free && self.pcg_triples) {
                 let mut sa = self.ps(a, "fs/a", c);
                 let mut sb = self.ps(b, "fs/b", c);
                 let (aa, apa, ba) = gen(&mut sa);
@@ -1185,6 +1230,24 @@ impl Party {
                 mbm.push(self.mac_of(d, &macb[o + 2 * tt..o + 2 * tt + thd], &bm[hh]));
                 mcm.push(self.mac_of(d, &macb[o + 2 * tt + thd..o + 2 * tt + 2 * thd], &cm[hh]));
                 mcp.push(self.mac_of(d, &macb[o + 2 * tt + 2 * thd..o + per_mac], &cpm[hh]));
+            }
+            let (mut am, mut ap, mut bm, mut a2, mut a3, mut cm, mut cpm, mut c2, mut c3) = (am, ap, bm, a2, a3, cm, cpm, c2, c3);
+            let (mut mam, mut map_, mut mbm, mut mcm, mut mcp) = (mam, map_, mbm, mcm, mcp);
+            if self.dealer_free {
+                let f1 = |x: &[u64], y: &[u64]| -> Vec<u64> { cprod(x, y, false) };
+                let f2 = |x: &[u64], y: &[u64]| -> Vec<u64> { cprod(x, y, true) };
+                for hh in 0..h {
+                    let off = |w: &str, len: usize| self.pair_offsets(c, other, &format!("fs/{w}/{hh}"), len);
+                    let (sa, sp, tb, s2, s3) = (off("a", tt), off("p", tt), off("b", thd), off("a2", tt), off("a3", tt));
+                    let (a0, ma0, p0, mp0, b0, mb0) = (am[hh].clone(), mam[hh].clone(), ap[hh].clone(), map_[hh].clone(), bm[hh].clone(), mbm[hh].clone());
+                    self.shift_product(d, &f1, &a0, &ma0, &b0, &mb0, &sa, &tb, &mut cm[hh], &mut mcm[hh]);
+                    self.shift_product(d, &f2, &p0, &mp0, &b0, &mb0, &sp, &tb, &mut cpm[hh], &mut mcp[hh]);
+                    self.shift_sacrifice(d, &f1, &mut a2[hh], &b0, &s2, &tb, &mut c2[hh]);
+                    self.shift_sacrifice(d, &f2, &mut a3[hh], &b0, &s3, &tb, &mut c3[hh]);
+                    self.shift_value(d, &mut am[hh], &mut mam[hh], &sa);
+                    self.shift_value(d, &mut ap[hh], &mut map_[hh], &sp);
+                    self.shift_value(d, &mut bm[hh], &mut mbm[hh], &tb);
+                }
             }
             (am, ap, bm, a2, a3, cm, cpm, c2, c3, mam, map_, mbm, mcm, mcp)
         };

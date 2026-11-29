@@ -138,7 +138,8 @@ impl Party {
     /// Dealer-free product correlation for call `c` with helper `d`: every product in `prods` shares one masked `Y`
     /// (`ny` entries, or the first product's `X` when `ny` is `None`). Returns the pair-held shares at `a` and `b`,
     /// `None` at `d`. Communication: one MAC re-share message per custodian per MAC'd product, and `d`'s hand-off to `a`.
-    pub(super) fn pcg_corr(&mut self, c: u64, d: usize, ny: Option<usize>, prods: &[ProdSpec]) -> Option<PairCorr> {
+    /// `coin` is the label of the caller's sacrifice coin stream (used only by the `pcg_oracle` exploit test).
+    pub(super) fn pcg_corr(&mut self, c: u64, d: usize, ny: Option<usize>, prods: &[ProdSpec], coin: &str) -> Option<PairCorr> {
         let me = self.id;
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         // Malicious-custodian test: one custodian's stream skips a slot (caught by the MAC check via `cur`).
@@ -163,6 +164,11 @@ impl Party {
         let mut out: Vec<PairProd> = Vec::with_capacity(prods.len());
         let mut reshare_to = Vec::new();
         let mut zs = Vec::with_capacity(prods.len());
+        // Exploit test (review finding, Grok P0): evaluator `a` shifts its share of the MAC'd product by `delta` before
+        // the re-share (so the computed MAC follows it) and its unauthenticated sacrifice share by `t delta`, with `t`
+        // read from the coin seed it shares with `b`. The sacrifice residual is unchanged.
+        let oracle = me == a && prods.len() >= 2 && prods[0].mac && !prods[1].mac && self.fire("pcg_oracle");
+        let t_coin = if oracle { Stream::new(&self.pair[b], coin, c).fp() } else { 0 };
         for (k, p) in prods.iter().enumerate() {
             let xr = &xs[k];
             let mut z = (p.f)(&xr.own, &yr.own);
@@ -170,6 +176,12 @@ impl Party {
             add_into(&mut z, &(p.f)(&xr.own, &yr.prev));
             assert_eq!(z.len(), p.nz);
             add_into(&mut z, &self.zero_share(c, cur, &format!("z{k}"), p.nz));
+            if oracle && k == 0 {
+                z[0] = fp61_add(z[0], TAMPER_DELTA);
+            }
+            if oracle && k == 1 {
+                z[0] = fp61_add(z[0], fp61_mul(t_coin, TAMPER_DELTA));
+            }
             if p.mac {
                 // Delta_me z_me needs a re-share: rho from the seed of S_me (known to me + 1), z_me - rho to me + 2.
                 let rho = Stream::new(&self.pair[(me + 1) % 3], &format!("pcg/rho{k}"), c).fps(p.nz);
@@ -240,7 +252,6 @@ impl Party {
             }
             assert_eq!(o, v.len(), "PCG hand-off length");
         }
-        let _ = b;
         Some(PairCorr { y, my, prods: out })
     }
 }
