@@ -20,7 +20,7 @@
 //!   stage boundary ([`Party::stage`]) each pair exchanges `TurboSHAKE128` digests of its streams and aborts on
 //!   mismatch (one round per stage). Passing requires the corrupt side to supply `E = eps' - Delta eps` for its
 //!   value error `eps != 0`, i.e. to guess `Delta_p`, which it does not know: probability `<= 1 / p61` per
-//!   corrupted element (`mac_forgery_le_inv_card` in `lean/Hfhss/AuthenticatedShares.lean`).
+//!   corrupted element (`mac_stream_forgery_fp61` in `lean/Hfhss/AuthenticatedShares.lean`).
 //! - Beaver correlations from a corrupt dealer are additionally sacrificed: each product tuple `(alpha, beta,
 //!   gamma)` comes with `(alpha', gamma' = alpha' beta)`, the pair opens `rho = t alpha - alpha'` with `t` and the
 //!   weights `tau` from the `a`-`b` seed the dealer never sees, and `sum tau (t gamma - gamma' - rho beta)` joins
