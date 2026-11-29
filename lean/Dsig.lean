@@ -53,6 +53,8 @@ import Dsig.DarkCoord.R1csBuilder
 import Dsig.DarkCoord.R1csGadgets
 import Dsig.DarkCoord.R1csCircuit
 import Dsig.DarkCoord.DispatchBalance
+import Dsig.DarkCoord.DispatchLocal
+import Dsig.DarkCoord.DispatchLocalSound
 import Dsig.DarkCoord.CircuitsEmit
 import Dsig.Crypto.StraightLineExtractor
 import Dsig.Crypto.AkitaLatticePcs
