@@ -47,6 +47,9 @@ pub enum Prim {
     NotEqual,
     Min,
     Max,
+    /// `bool.and`, `bool.or`: C `&&`, `||` on `bool` operands.
+    And,
+    Or,
 }
 
 impl Prim {
@@ -77,7 +80,17 @@ impl Prim {
             | Self::Greater
             | Self::GreaterEqual
             | Self::Equal
-            | Self::NotEqual => Rt::Bool,
+            | Self::NotEqual
+            | Self::And
+            | Self::Or => Rt::Bool,
+            _ => Rt::U64,
+        }
+    }
+
+    /// Runtime type of both operands.
+    fn operand(self) -> Rt {
+        match self {
+            Self::And | Self::Or => Rt::Bool,
             _ => Rt::U64,
         }
     }
@@ -186,17 +199,17 @@ enum Class {
     Call,
     /// `name.<def>`: a reference to the compiled definition `<def>`.
     FnRef(String),
-    /// `core.if` (`guarded = false`) or `core.if_guarded`, after closure conversion.
-    If {
-        guarded: bool,
-    },
+    /// `core.if` after closure conversion (`core.if_guarded` is refused: nothing exercises it).
+    If,
     Const(u64),
+    /// `bool.t` (`1`) or `bool.f` (`0`).
+    BoolConst(u64),
     /// All results erased.
     Erased,
     /// Forward operand `k` (if any) as result 0; the other results are erased.
     Forward(Option<usize>),
-    /// Forward the first `k` operands as the first `k` results; the rest are erased.
-    Prefix(usize),
+    /// Forward these operands, in order, as the first results; the rest are erased.
+    Prefix(Vec<usize>),
     Prim(Prim, usize, usize),
 }
 
@@ -236,20 +249,25 @@ fn classify<V>(
         return Ok(Class::Erased);
     }
     if op.starts_with("meta.") {
-        // `codegen/default/meta.rs`: forward the operands whose types equal the result types,
-        // as a prefix; every other operand and result must be erased.
-        let prefix = in_tys
+        // `codegen/default/meta.rs`: after flattening the operands (unit-typed ones vanish),
+        // forward the prefix whose types equal the result types; every other operand and
+        // result must be erased.
+        let flat: Vec<usize> = (0..ins.len()).filter(|&i| !is_unit(in_tys[i])).collect();
+        let prefix = flat
             .iter()
             .zip(out_objs)
-            .take_while(|(a, b)| a == b)
+            .take_while(|(i, b)| in_tys[**i] == **b)
             .count();
-        if ins[prefix..].iter().any(|s| s.kind() != Kind::Erased) {
+        if flat[prefix..]
+            .iter()
+            .any(|&i| ins[i].kind() != Kind::Erased)
+        {
             return Err(unsupported(op, "meta projection drops a runtime operand"));
         }
         if out_tys[prefix..].iter().any(|k| *k != Kind::Erased) {
             return Err(unsupported(op, "meta projection adds a runtime result"));
         }
-        return Ok(Class::Prefix(prefix));
+        return Ok(Class::Prefix(flat[..prefix].to_vec()));
     }
     match op {
         "smolcat.value.named_at" => {
@@ -284,6 +302,10 @@ fn classify<V>(
             return Ok(Class::Forward(Some(0)));
         }
         ":.param" => {
+            // `ops/structure.rs`: one operand; every result erased.
+            if ins.len() != 1 {
+                return Err(unsupported(op, "expected one operand"));
+            }
             all_out_erased()?;
             return Ok(Class::Forward(None));
         }
@@ -301,8 +323,7 @@ fn classify<V>(
             return Ok(Class::Erased);
         }
         // `primitives::CONVERTED_PRIMITIVES`: the converted names dispatch as their source.
-        "core.if" | "core.ifc" => return Ok(Class::If { guarded: false }),
-        "core.if_guarded" | "core.if_guardedc" => return Ok(Class::If { guarded: true }),
+        "core.if" | "core.ifc" => return Ok(Class::If),
         _ => {}
     }
     if let Some(def) = op.strip_prefix("name.") {
@@ -319,13 +340,29 @@ fn classify<V>(
         }
         return Ok(Class::FnRef(def.to_owned()));
     }
-    if let Some(name) = op.strip_prefix("stdlib.numeric.") {
-        let Some(p) = Prim::from_numeric(name) else {
-            return Err(unsupported(
-                op,
-                "numeric operation outside the lowered fragment",
-            ));
-        };
+    // `ops/numeric.rs`: `bool.t`/`bool.f` are `1`/`0`; `bool.and`/`bool.or` are `&&`/`||` on
+    // two runtime `bool` operands with a `bool` result.
+    if let Some(c) = match op {
+        "bool.t" => Some(1),
+        "bool.f" => Some(0),
+        _ => None,
+    } {
+        if ins.iter().any(|s| s.kind() != Kind::Erased) || out_tys != [Kind::Rt(Rt::Bool)] {
+            return Err(unsupported(op, "boolean constant must be () -> bool"));
+        }
+        return Ok(Class::BoolConst(c));
+    }
+    let prim = match op {
+        "bool.and" => Some(Prim::And),
+        "bool.or" => Some(Prim::Or),
+        _ => match op.strip_prefix("stdlib.numeric.") {
+            Some(name) => Some(Prim::from_numeric(name).ok_or_else(|| {
+                unsupported(op, "numeric operation outside the lowered fragment")
+            })?),
+            None => None,
+        },
+    };
+    if let Some(p) = prim {
         // `ops/numeric.rs`: the runtime operands (erased proof operands are skipped) are two
         // values of one numeric type; the result is that type, or `bool` for comparisons.
         let rt: Vec<usize> = ins
@@ -337,8 +374,8 @@ fn classify<V>(
         let [x, y] = rt[..] else {
             return Err(unsupported(op, "expected two runtime operands"));
         };
-        if ins[x].rt() != Some(Rt::U64) || ins[y].rt() != Some(Rt::U64) {
-            return Err(unsupported(op, "operands must both be u64"));
+        if ins[x].rt() != Some(p.operand()) || ins[y].rt() != Some(p.operand()) {
+            return Err(unsupported(op, "operand types do not match the operation"));
         }
         if ins.iter().any(|s| s.kind() == Kind::Func) {
             return Err(unsupported(op, "function reference as a numeric operand"));
@@ -389,6 +426,9 @@ impl Backend for RegionBackend {
             Prim::Add => b.word(WOp::Bin(PBin::Add), x, y),
             Prim::Sub => b.word(WOp::Bin(PBin::Sub), x, y),
             Prim::Mul => b.word(WOp::Bin(PBin::Mul), x, y),
+            // Both operands are `0`/`1` words, where bitwise `&`/`|` are `&&`/`||`.
+            Prim::And => b.word(WOp::Bin(PBin::And), x, y),
+            Prim::Or => b.word(WOp::Bin(PBin::Or), x, y),
             Prim::Div => b.word(WOp::Div, x, y),
             Prim::Rem => b.word(WOp::Rem, x, y),
             // `Lower` is unsigned `<`, `NotLower` unsigned `>=`.
@@ -478,6 +518,8 @@ impl Backend for EvalBackend {
             Prim::NotEqual => (x != y) as u64,
             Prim::Min => x.min(y),
             Prim::Max => x.max(y),
+            Prim::And => u64::from(x != 0 && y != 0),
+            Prim::Or => u64::from(x != 0 || y != 0),
         })
     }
 
@@ -591,12 +633,11 @@ fn groups<'a, T>(op: &str, items: &'a [T], sizes: &[usize]) -> Result<Vec<&'a [T
         .collect())
 }
 
-/// Lower a converted `core.if` / `core.if_guarded` (`ops/control.rs::conditional`).
+/// Lower a converted `core.if` (`ops/control.rs::conditional`).
 #[allow(clippy::too_many_arguments)]
 fn conditional<B: Backend>(
     prog: &CatenaProgram,
     op: &str,
-    guarded: bool,
     edge: &Edge,
     ins: &[Slot<B::V>],
     in_objs: &[&Obj],
@@ -609,12 +650,9 @@ fn conditional<B: Backend>(
     }
     let g = groups(op, ins, &edge.source_sizes)?;
     let go = groups(op, in_objs, &edge.source_sizes)?;
-    let want = if guarded { 8 } else { 7 };
+    let want = 7;
     if g.len() != want {
         return Err(unsupported(op, "invalid conditional operands"));
-    }
-    if guarded && g[7].iter().any(|s| s.kind() != Kind::Erased) {
-        return Err(unsupported(op, "the permission operand must be erased"));
     }
     let [Slot::Val(Rt::Bool, pred)] = g[0] else {
         return Err(unsupported(op, "the condition must be one bool"));
@@ -771,10 +809,9 @@ fn walk<B: Backend>(
                 walk(prog, op, callee, ins, be, depth + 1)?
             }
             Class::FnRef(def) => vec![Slot::Func(def)],
-            Class::If { guarded } => {
-                conditional(prog, op, guarded, edge, &ins, &in_objs, &out_tys, be, depth)?
-            }
+            Class::If => conditional(prog, op, edge, &ins, &in_objs, &out_tys, be, depth)?,
             Class::Const(c) => vec![Slot::Val(Rt::U64, be.konst(c)?)],
+            Class::BoolConst(c) => vec![Slot::Val(Rt::Bool, be.konst(c)?)],
             Class::Erased => vec![Slot::Erased; out_tys.len()],
             Class::Forward(k) => {
                 let mut o = vec![Slot::Erased; out_tys.len()];
@@ -784,7 +821,7 @@ fn walk<B: Backend>(
                 o
             }
             Class::Prefix(k) => {
-                let mut o: Vec<Slot<B::V>> = ins[..k].to_vec();
+                let mut o: Vec<Slot<B::V>> = k.iter().map(|&i| ins[i].clone()).collect();
                 o.resize(out_tys.len(), Slot::Erased);
                 o
             }
@@ -834,9 +871,18 @@ fn walk<B: Backend>(
         .collect()
 }
 
+/// The graph of `def`, which upstream code generation must have lowered from an entry point
+/// (so it passed upstream's operation dispatch and type binding, not only this crate's).
 fn kernel<'p>(prog: &'p CatenaProgram, def: &str) -> Result<&'p RuntimeTerm, CatenaError> {
-    prog.runtime_term(def)?
-        .ok_or_else(|| CatenaError::Definition(format!("`{def}` was not compiled")))
+    let term = prog
+        .runtime_term(def)?
+        .ok_or_else(|| CatenaError::Definition(format!("`{def}` was not compiled")))?;
+    if !prog.lowered_by_codegen(def) {
+        return Err(CatenaError::Definition(format!(
+            "upstream code generation did not lower `{def}` from an entry point"
+        )));
+    }
+    Ok(term)
 }
 
 /// Runtime boundary of a kernel: `Some(rt)` per runtime source, in order. Kernel inputs must be
