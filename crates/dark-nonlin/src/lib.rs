@@ -6,6 +6,7 @@ pub mod aes_ggm;
 pub mod convert;
 pub mod dcf;
 pub mod dpf;
+pub mod dpf_dkg3;
 pub mod field61;
 pub mod prg;
 pub mod pro_rata;
