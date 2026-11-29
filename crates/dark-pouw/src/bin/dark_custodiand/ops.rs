@@ -2,9 +2,10 @@
 //! gates of `bonsai27b_full_layer0_3proc/vgates.rs` (every truncation and spline under two dealers, range-checked).
 //!
 //! Client preconditions (checked by the client on its own values before sharing; a violation aborts there):
-//! - `rms_norm`: rows pre-scaled by a power of two `2^-e` (secret to the custodians) so that `max |x'| in (1/2, 1]`;
-//!   the row value `c = D eps 2^(-2e)` is shared with the row, so `x' rsqrt(sum x'^2 / D + eps 2^(-2e)) = x rsqrt(mean
-//!   x^2 + eps)` exactly; `c < D`.
+//! - `rms_norm`: rows pre-scaled by a power of two `2^-e` (secret to the custodians) with `max |x'| <= 1`; the row value
+//!   `c = D eps 2^(-2e)` is shared with the row, so `x' rsqrt(sum x'^2 / D + eps 2^(-2e)) = x rsqrt(mean x^2 + eps)`
+//!   exactly. `e` is the larger of the exponent that puts `max |x'|` in `(1/2, 1]` and the smallest with `c < D` (then
+//!   `c >= D/4`), so `w = sum x'^2 + c` lies in `(1/4, 2 D)`.
 //! - `silu`, `swiglu`: `|gate| < 64`; `swiglu`: `|up| < 256`.
 //! - `soft_max`: rows shifted by their maximum and clamped below at `-32` (`softmax(s - m) = softmax(s)`;
 //!   `exp(-32) < 1.3e-14`), so every entry is in `[-32, 0]`; masked entries are named by a public bitmap.
@@ -102,9 +103,9 @@ pub fn rms_norm(p: &mut Party, x: &Au, c: &Au, d: usize) -> Au {
     let sq = p.square(&xs);
     let ss = sq.lin(|v| row_sums(v, d));
     let w = ss.add(c);
-    // w = sum x'^2 + c in [1/4, 2 d) (the largest entry is > 1/2, c < d); v = w / W in [1/(4W), 1)
+    // w = sum x'^2 + c in (1/4, 2 d) (client precondition); v = w / W in (1/(4W), 1)
     let lw = (2 * d).next_power_of_two().trailing_zeros();
-    let y_int = (lw + 2).div_ceil(2); // v > 1/(4W) (the largest x' exceeds 1/2): rsqrt(v) < 2 sqrt(W) <= 2^y_int
+    let y_int = (lw + 2).div_ceil(2); // v > 1/(4W): rsqrt(v) < 2 sqrt(W) <= 2^y_int
     let rs = Rsqrt::new(32 + lw, y_int, 14);
     let y = rs.eval(p, &w); // rsqrt(w / W), at 2^fy
     let pr = p.mul_rows(x, &y, d); // |x' y| <= sqrt(W), at 2^(24 + fy)
