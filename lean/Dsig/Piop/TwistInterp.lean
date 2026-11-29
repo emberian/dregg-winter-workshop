@@ -13,6 +13,9 @@ accumulates `evals[i] · dens[i]⁻¹ · (pref[i] · suff)` with a running suffi
 2. `interpRust_eq_interpAt`: for distinct nodes the two agree at every `r`, nodes included.
    Only denominators are inverted, so a zero prefix or suffix product does not disturb the
    batched inversion.
+3. `interpRust_eq_zero_of_dup` and `interpRust_dup_tooth`: with two equal nodes `d_pref[n-1]` is
+   zero, `inverse` sends it to zero, every recovered `d_inv` is zero and the result is zero
+   whatever the values; over `Fp61` the nodes `0, 1, 1` with values `1, 2, 3` give `0`.
 -/
 import Dsig.Piop.TwistNodes
 
@@ -205,5 +208,56 @@ theorem interpRust_eq_interpAt (node ys : Nat → F) (n : Nat) (hd : NodesDistin
   rw [denLoop_eq_prodSkip, mul_assoc, mul_comm (LawfulField.inv _)]
 
 end Agree
+
+/-! ## 3. Equal nodes: the batched inversion inverts zero -/
+
+section Dup
+
+variable {F : Type} [LawfulField F]
+
+theorem backLoop_zero_acc (node ys : Nat → F) (n : Nat) (r : F) :
+    ∀ k suff total, backLoop node ys n r k zero suff total = total
+  | 0, _, _ => rfl
+  | k + 1, suff, total => by
+    show backLoop node ys n r k _ _ _ = total
+    rw [LawfulCommRing.zero_mul, backLoop_zero_acc node ys n r k]
+    by_cases hk : k > 0
+    · rw [ite_eq_left hk, LawfulCommRing.zero_mul, LawfulCommRing.mul_zero,
+        LawfulCommRing.zero_mul, add_zero]
+    · rw [ite_eq_right hk, LawfulCommRing.mul_zero, LawfulCommRing.zero_mul, add_zero]
+
+theorem dPrefRust_eq_zero (node : Nat → F) (n i : Nat) (hz : densRust node n i = zero) :
+    ∀ m, i ≤ m → dPrefRust node n m = zero
+  | 0, h => by
+    rw [Nat.le_zero.mp h] at hz
+    exact hz
+  | m + 1, h => by
+    show mul (dPrefRust node n m) (densRust node n (m + 1)) = zero
+    by_cases him : i = m + 1
+    · rw [← him, hz, LawfulCommRing.mul_zero]
+    · rw [dPrefRust_eq_zero node n i hz m (by omega), LawfulCommRing.zero_mul]
+
+/-- **Without distinct nodes the Rust evaluation collapses**: if `node i = node j` for `i ≠ j`
+below `n`, `dens[i]` is zero, so is `d_pref[n-1]`, `inverse` sends it to zero and every
+recovered `d_inv` is zero. -/
+theorem interpRust_eq_zero_of_dup (node ys : Nat → F) (n : Nat) (r : F) (i j : Nat)
+    (hi : i < n) (hj : j < n) (hij : i ≠ j) (he : node i = node j) :
+    interpRust node ys n r = zero := by
+  have hdens : densRust node n i = zero := by
+    unfold densRust
+    rw [denLoop_eq_prodSkip]
+    exact prodSkip_eq_zero (fun e => hij e.symm) (by rw [he]; exact LawfulCommRing.sub_self _) n hj
+  unfold interpRust
+  rw [ite_eq_right (by omega), ite_eq_right (by omega),
+    dPrefRust_eq_zero node n i hdens (n - 1) (by omega), LawfulField.inv_zero,
+    backLoop_zero_acc]
+
+/-- The nodes `0, 1, 1` over `Fp61`: values `1, 2, 3`, all nonzero, evaluate to `0` at `5`. -/
+theorem interpRust_dup_tooth :
+    interpRust (F := Fp61) (fun i => if i = 0 then Fp61.zero else Fp61.one)
+      (fun i => Fp61.ofNat (i + 1)) 3 (Fp61.ofNat 5) = Fp61.zero := by
+  decide
+
+end Dup
 
 end Dsig.Piop.Twist
