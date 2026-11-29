@@ -1,0 +1,511 @@
+import Dsig.Crypto.AkitaLatticePcs
+import Dsig.Spine.Batch
+
+/-!
+# `Dsig.Crypto.OuterWrap` — the parity bridge and the composition of the outer wrap
+
+`crates/dsig-compress` commits a bit table as a lattice commitment over `Fp61` and has to answer
+claims about its multilinear extension over `GF(2^320)`. This file is about the two algebraic
+stages between the inner protocol and the lattice opening.
+
+1. **Counts and parities** (§1–§2). Coordinate `t` of a `GF(2)`-linear combination
+   `⊕_u b_u · α_u` of bit vectors is the parity of the integer
+   `#{u : b_u = 1 ∧ α_u[t] = 1}` (`xorComb_coord`, `parity_of_count`). An equation between that
+   integer and a claimed count that holds modulo `q` holds over the integers when the table is
+   shorter than `q` and the count is below `q` (`count_eq_of_mod_eq`). Together:
+   `bridge_parities`.
+2. **The linear form** (§3–§4). Over any commutative ring, the weight vector
+   `W = Σ_i η^i · row_i` (`wvec`) satisfies `⟨W, b⟩ = Σ_i η^i ⟨row_i, b⟩` (`rdot_wvec`), and for
+   bit rows and a bit table the inner products are the casts of the integer counts
+   (`rdot_bits`). So the one linear form the lattice opening proves is the combination by powers
+   of `η` of all the integer equations (`form_eq_rlc`).
+3. **Bridge soundness** (§5). `bridge_bad_challenges_le`: in an integral domain into which the
+   naturals below `q` embed injectively, if the claimed counts are not the true counts, the
+   linear form holds for at most `K - 1` of any distinct challenges, `K` the number of
+   equations. `bridge_sound`: for every other challenge the claimed parities are the coordinates
+   of the true linear combinations.
+4. **Composition** (§6–§7). `two_stage_bad_le` adds the errors of two stages whose second bad
+   set may depend on the first challenge. `wrap_sound` is the bridge composed with a contract for
+   the inner protocol; `wrap_two_stage_sound` adds the batching of several claims by powers of
+   `γ` (`Dsig.Spine.batch_bad_challenges_le`) in front of it: if the relation fails, at most
+   `(K_b - 1) · |S₂| + |S₁| · (K - 1)` of the challenge pairs `(γ, η) ∈ S₁ × S₂` let both stages
+   pass.
+
+## What is assumed and not proved here
+
+* **The outer extractor.** The theorems take the committed bit table `bs` as given and fixed
+  before the challenge, and take "the linear form holds for `bs`" as the event the lattice
+  opening certifies. That an accepted `Akita` / `LaBRADOR` opening yields such a table (knowledge
+  soundness and binding of the lattice layer) is not proved in Lean. Its error is not part of
+  the bounds below.
+* **The inner contract.** `inner` in `wrap_sound`, and `inner` and `link` in
+  `wrap_two_stage_sound`, are hypotheses: that true claims on the table imply the relation
+  (`Keccak-GKR` and wiring), and that the verifier's `GF(2^320)` check on the true parities
+  implies the batched identity (the degree-2 sumcheck of `batch.rs`, taken without its own error
+  term `2n / 2^320`).
+* **The field.** The bounds are for any `LawfulIntegralDomain` with the injectivity hypothesis
+  `hchar`. `Fp61` has that instance in `Dsig.Piop.Core`; for the `Ext5` the implementation draws
+  `η` from, the integral-domain instance is not in this development.
+
+`#tooth`s: `tooth_parity_only_verifier_accepts_a_false_claim`,
+`tooth_count_equation_wraps_below_the_table_length`, `tooth_non_boolean_column_breaks_the_count`.
+-/
+
+namespace Dsig.Crypto.OuterWrap
+
+open Dsig.Crypto.AkitaLatticePcs
+open Dsig.Piop Dsig.Category Dsig.Spine CommRingOps LawfulCommRing
+
+set_option autoImplicit false
+
+/-! ## 1. Counts and parities -/
+
+/-- The parity of the integer inner product of two bit lists is their `GF(2)` inner product. -/
+theorem parity_of_count (es bs : List Bool) (c : Nat) (h : natBitDot es bs = c) :
+    gf2BitDot es bs = decide (c % 2 = 1) := by
+  have h2 := natBitDot_mod2_eq_gf2 es bs
+  rw [h] at h2
+  cases hg : gf2BitDot es bs with
+  | false =>
+    rw [hg] at h2
+    have h0 : c % 2 = 0 := h2
+    simp [h0]
+  | true =>
+    rw [hg] at h2
+    have h1 : c % 2 = 1 := h2
+    simp [h1]
+
+/-- **No wrap.** A count equation that holds modulo `q` holds over the integers, when the row is
+shorter than `q` and the claimed count is below `q`. -/
+theorem count_eq_of_mod_eq (q : Nat) (es bs : List Bool) (c : Nat)
+    (hlen : es.length < q) (hc : c < q) (h : natBitDot es bs % q = c % q) :
+    natBitDot es bs = c := by
+  have hlt : natBitDot es bs < q := Nat.lt_of_le_of_lt (natBitDot_le_length es bs) hlen
+  rw [Nat.mod_eq_of_lt hlt, Nat.mod_eq_of_lt hc] at h
+  exact h
+
+/-! ## 2. `GF(2)`-linear combinations of bit vectors -/
+
+/-- A vector over `GF(2)` with coordinates indexed by `Nat`; an element of `GF(2^320)` in a fixed
+basis is one whose coordinates from 320 on are `false`. -/
+abbrev BitVecF := Nat → Bool
+
+/-- `⊕_u b_u · α_u`: the combination of the vectors `as` selected by the bits `bs`. -/
+def xorComb : List BitVecF → List Bool → BitVecF
+  | [], _ => fun _ => false
+  | _ :: _, [] => fun _ => false
+  | a :: as, b :: bs => fun t => xor (a t && b) (xorComb as bs t)
+
+/-- Coordinate `t` of the combination is the `GF(2)` inner product of the `t`-th coordinates
+with the selector bits. -/
+theorem xorComb_coord : ∀ (as : List BitVecF) (bs : List Bool) (t : Nat),
+    xorComb as bs t = gf2BitDot (as.map (fun a => a t)) bs
+  | [], _, _ => rfl
+  | _ :: _, [], _ => rfl
+  | a :: as, b :: bs, t => by
+    show xor (a t && b) (xorComb as bs t) = xor (a t && b) (gf2BitDot (as.map (fun a => a t)) bs)
+    rw [xorComb_coord as bs t]
+
+/-- The integer the bridge's prover sends for coordinate `t`. -/
+def countAt (as : List BitVecF) (bs : List Bool) (t : Nat) : Nat :=
+  natBitDot (as.map (fun a => a t)) bs
+
+/-- **Parities of honest-modulo-`q` counts are the coordinates of the combination.** If, for
+every coordinate, the claimed count agrees modulo `q` with the true one, is below `q`, and there
+are fewer than `q` vectors, then the claimed parities are the coordinates of `⊕_u b_u · α_u`. -/
+theorem bridge_parities (q : Nat) (as : List BitVecF) (bs : List Bool) (c : Nat → Nat)
+    (hlen : as.length < q) (hc : ∀ t, c t < q)
+    (heq : ∀ t, countAt as bs t % q = c t % q) (t : Nat) :
+    xorComb as bs t = decide (c t % 2 = 1) := by
+  rw [xorComb_coord]
+  apply parity_of_count
+  apply count_eq_of_mod_eq q _ _ _ _ (hc t) (heq t)
+  rw [List.length_map]
+  exact hlen
+
+/-! ## 3. The linear form over a ring -/
+
+section Ring
+variable {R : Type}
+
+/-- The natural number `n` in the ring: `1 + ⋯ + 1`. -/
+def castNat [CommRingOps R] : Nat → R
+  | 0 => zero
+  | n + 1 => add (castNat n) one
+
+/-- Inner product of two lists; positions past the end of either count as zero. -/
+def rdot [CommRingOps R] : List R → List R → R
+  | [], _ => zero
+  | _ :: _, [] => zero
+  | a :: as, b :: bs => add (mul a b) (rdot as bs)
+
+/-- Entrywise sum; the shorter list is extended by zeros. -/
+def vadd [CommRingOps R] : List R → List R → List R
+  | [], qs => qs
+  | p :: ps, [] => p :: ps
+  | p :: ps, q :: qs => add p q :: vadd ps qs
+
+/-- The weight vector `Σ_i η^i · row_i`, in Horner form. -/
+def wvec [CommRingOps R] (η : R) : List (List R) → List R
+  | [] => []
+  | row :: rows => vadd row ((wvec η rows).map (mul η))
+
+variable [LawfulCommRing R]
+
+theorem castNat_add (a : Nat) : ∀ b : Nat, (castNat (a + b) : R) = add (castNat a) (castNat b)
+  | 0 => by
+    show (castNat a : R) = add (castNat a) zero
+    rw [add_zero]
+  | b + 1 => by
+    show add (castNat (a + b)) one = add (castNat a) (add (castNat b) one)
+    rw [castNat_add a b, add_assoc]
+
+theorem castNat_one : (castNat 1 : R) = one := by
+  show add zero one = one
+  rw [zero_add]
+
+/-- The product of two embedded bits is the embedded count of their conjunction. -/
+theorem bit_mul_bit (e b : Bool) : mul (bit e : R) (bit b) = castNat (b2n (e && b)) := by
+  cases e <;> cases b
+  · show mul (zero : R) zero = zero
+    rw [zero_mul]
+  · show mul (zero : R) one = zero
+    rw [zero_mul]
+  · show mul (one : R) zero = zero
+    rw [mul_zero]
+  · show mul (one : R) one = castNat 1
+    rw [one_mul, castNat_one]
+
+/-- **The ring inner product of embedded bit lists is the cast of the integer count.** -/
+theorem rdot_bits : ∀ (es bs : List Bool),
+    rdot (es.map (bit : Bool → R)) (bs.map bit) = castNat (natBitDot es bs)
+  | [], _ => rfl
+  | _ :: _, [] => rfl
+  | e :: es, b :: bs => by
+    show add (mul (bit e) (bit b)) (rdot (es.map bit) (bs.map bit))
+      = castNat (b2n (e && b) + natBitDot es bs)
+    rw [rdot_bits es bs, bit_mul_bit, castNat_add]
+
+theorem rdot_nil_right : ∀ (as : List R), rdot as [] = zero
+  | [] => rfl
+  | _ :: _ => rfl
+
+theorem rdot_vadd : ∀ (ps qs bs : List R), rdot (vadd ps qs) bs = add (rdot ps bs) (rdot qs bs)
+  | [], qs, bs => by
+    show rdot qs bs = add zero (rdot qs bs)
+    rw [zero_add]
+  | p :: ps, [], bs => by
+    show rdot (p :: ps) bs = add (rdot (p :: ps) bs) zero
+    rw [add_zero]
+  | p :: ps, q :: qs, [] => by
+    show (zero : R) = add zero zero
+    rw [add_zero]
+  | p :: ps, q :: qs, b :: bs => by
+    show add (mul (add p q) b) (rdot (vadd ps qs) bs)
+      = add (add (mul p b) (rdot ps bs)) (add (mul q b) (rdot qs bs))
+    rw [rdot_vadd ps qs bs, right_distrib, add_add_add_comm]
+
+theorem rdot_scale (η : R) : ∀ (ps bs : List R), rdot (ps.map (mul η)) bs = mul η (rdot ps bs)
+  | [], _ => by
+    show (zero : R) = mul η zero
+    rw [mul_zero]
+  | _ :: _, [] => by
+    show (zero : R) = mul η zero
+    rw [mul_zero]
+  | p :: ps, b :: bs => by
+    show add (mul (mul η p) b) (rdot (ps.map (mul η)) bs) = mul η (add (mul p b) (rdot ps bs))
+    rw [rdot_scale η ps bs, left_distrib, mul_assoc]
+
+/-- **Exchange of sums.** The inner product with the weight vector is the combination by powers
+of `η` of the inner products with the rows. -/
+theorem rdot_wvec (η : R) (bs : List R) : ∀ (rows : List (List R)),
+    rdot (wvec η rows) bs = rlc η (rows.map fun row => rdot row bs)
+  | [] => rfl
+  | row :: rows => by
+    show rdot (vadd row ((wvec η rows).map (mul η))) bs
+      = add (rdot row bs) (mul η (rlc η (rows.map fun row => rdot row bs)))
+    rw [rdot_vadd, rdot_scale, rdot_wvec η bs rows]
+
+/-- The true integer counts of a family of bit rows against a bit table. -/
+def trueCounts (rows : List (List Bool)) (bs : List Bool) : List Nat :=
+  rows.map fun es => natBitDot es bs
+
+/-- The linear form the lattice opening proves about the committed bits `bs`: the inner product
+of the embedded table with `W = Σ_i η^i · row_i`. -/
+def form (η : R) (rows : List (List Bool)) (bs : List Bool) : R :=
+  rdot (wvec η (rows.map fun es => es.map bit)) (bs.map bit)
+
+/-- **The form is the combination of the true counts.** -/
+theorem form_eq_rlc (η : R) (rows : List (List Bool)) (bs : List Bool) :
+    form η rows bs = rlc η ((trueCounts rows bs).map castNat) := by
+  unfold form trueCounts
+  rw [rdot_wvec, List.map_map, List.map_map]
+  congr 1
+  apply List.map_congr_left
+  intro es _
+  exact rdot_bits es bs
+
+end Ring
+
+/-! ## 4. Casting lists of small naturals is injective -/
+
+section Inj
+variable {R : Type} [CommRingOps R]
+
+theorem map_castNat_inj (q : Nat)
+    (hchar : ∀ a b : Nat, a < q → b < q → (castNat a : R) = castNat b → a = b) :
+    ∀ (xs ys : List Nat), (∀ x ∈ xs, x < q) → (∀ y ∈ ys, y < q) →
+      xs.map (castNat : Nat → R) = ys.map castNat → xs = ys
+  | [], [], _, _, _ => rfl
+  | [], _ :: _, _, _, h => by simp at h
+  | _ :: _, [], _, _, h => by simp at h
+  | x :: xs, y :: ys, hx, hy, h => by
+    have hcons : (castNat x : R) = castNat y ∧ xs.map (castNat : Nat → R) = ys.map castNat := by
+      simpa using h
+    have hxy : x = y :=
+      hchar x y (hx x List.mem_cons_self) (hy y List.mem_cons_self) hcons.1
+    have hrest : xs = ys :=
+      map_castNat_inj q hchar xs ys (fun a ha => hx a (List.mem_cons_of_mem _ ha))
+        (fun a ha => hy a (List.mem_cons_of_mem _ ha)) hcons.2
+    rw [hxy, hrest]
+
+end Inj
+
+/-! ## 5. Soundness of the bridge -/
+
+section Bridge
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+/-- What the lattice opening certifies for the challenge `η`: the linear form of the committed
+bits equals the combination of the claimed counts. -/
+def FormHolds (η : R) (rows : List (List Bool)) (bs : List Bool) (counts : List Nat) : Prop :=
+  form η rows bs = rlc η (counts.map (castNat : Nat → R))
+
+instance (η : R) (rows : List (List Bool)) (bs : List Bool) (counts : List Nat) :
+    Decidable (FormHolds η rows bs counts) := by
+  unfold FormHolds; infer_instance
+
+/-- **Bridge soundness, counting form.** Let the naturals below `q` embed injectively in `R`,
+every row be shorter than `q` and every claimed count be below `q`. If the claimed counts are
+not the true counts of the committed bits, the linear form holds for at most `K - 1` of any
+distinct challenges, `K` the number of equations. -/
+theorem bridge_bad_challenges_le (q : Nat)
+    (hchar : ∀ a b : Nat, a < q → b < q → (castNat a : R) = castNat b → a = b)
+    (rows : List (List Bool)) (bs : List Bool) (counts : List Nat)
+    (hlen : counts.length = rows.length)
+    (hrow : ∀ es ∈ rows, es.length < q) (hc : ∀ c ∈ counts, c < q)
+    (hne : counts ≠ trueCounts rows bs) (S : List R) (hS : S.Nodup) :
+    (S.filter fun η => decide (FormHolds η rows bs counts)).length ≤ rows.length - 1 := by
+  have htrue : ∀ c ∈ trueCounts rows bs, c < q := by
+    intro c hmem
+    obtain ⟨es, hes, rfl⟩ := List.mem_map.mp hmem
+    exact Nat.lt_of_le_of_lt (natBitDot_le_length es bs) (hrow es hes)
+  have hne' : counts.map (castNat : Nat → R) ≠ (trueCounts rows bs).map castNat := fun h =>
+    hne (map_castNat_inj q hchar counts (trueCounts rows bs) hc htrue h)
+  have hlen' : (counts.map (castNat : Nat → R)).length
+      = ((trueCounts rows bs).map (castNat : Nat → R)).length := by
+    simp [trueCounts, hlen]
+  have h := batch_bad_challenges_le (counts.map (castNat : Nat → R))
+    ((trueCounts rows bs).map castNat) hlen' hne' S hS
+  have hfilter : (S.filter fun η => decide (FormHolds η rows bs counts)) =
+      S.filter fun η => decide (rlc η ((trueCounts rows bs).map castNat)
+        = rlc η (counts.map (castNat : Nat → R))) :=
+    List.filter_congr fun η _ => decide_eq_decide.mpr (by
+      unfold FormHolds
+      rw [form_eq_rlc])
+  rw [hfilter]
+  simpa [hlen] using h
+
+/-- The parities of the true counts are the `GF(2)` inner products of the rows with the table. -/
+theorem parities_of_trueCounts (rows : List (List Bool)) (bs : List Bool) :
+    (trueCounts rows bs).map (fun c => decide (c % 2 = 1)) = rows.map fun es => gf2BitDot es bs := by
+  unfold trueCounts
+  rw [List.map_map]
+  apply List.map_congr_left
+  intro es _
+  exact (parity_of_count es bs _ rfl).symm
+
+/-- **Bridge soundness.** For all but at most `K - 1` of any distinct challenges: if the linear
+form holds, the claimed parities are the `GF(2)` inner products of the rows with the committed
+bits, which are the coordinates of the true `GF(2)`-linear combinations (`xorComb_coord`). -/
+theorem bridge_sound (q : Nat)
+    (hchar : ∀ a b : Nat, a < q → b < q → (castNat a : R) = castNat b → a = b)
+    (rows : List (List Bool)) (bs : List Bool) (counts : List Nat)
+    (hlen : counts.length = rows.length)
+    (hrow : ∀ es ∈ rows, es.length < q) (hc : ∀ c ∈ counts, c < q)
+    (S : List R) (hS : S.Nodup) :
+    (S.filter fun η => decide (FormHolds η rows bs counts)).length ≤ rows.length - 1 ∨
+      counts.map (fun c => decide (c % 2 = 1)) = rows.map fun es => gf2BitDot es bs := by
+  by_cases h : counts = trueCounts rows bs
+  · right
+    rw [h]
+    exact parities_of_trueCounts rows bs
+  · left
+    exact bridge_bad_challenges_le q hchar rows bs counts hlen hrow hc h S hS
+
+end Bridge
+
+/-! ## 6. Two stages: the errors add -/
+
+/-- Every pair of a first-stage and a second-stage challenge. -/
+def pairs {A B : Type} (S₁ : List A) (S₂ : List B) : List (A × B) :=
+  S₁.flatMap fun a => S₂.map fun b => (a, b)
+
+theorem pairs_cons {A B : Type} (a : A) (S₁ : List A) (S₂ : List B) :
+    pairs (a :: S₁) S₂ = (S₂.map fun b => (a, b)) ++ pairs S₁ S₂ := rfl
+
+theorem filter_map_pair_length {A B : Type} (a : A) (p : A × B → Bool) (S₂ : List B) :
+    ((S₂.map fun b => (a, b)).filter p).length = (S₂.filter fun b => p (a, b)).length := by
+  induction S₂ with
+  | nil => rfl
+  | cons b rest ih =>
+    simp only [List.map_cons, List.filter_cons]
+    cases p (a, b) <;> simp [ih]
+
+/-- **Two-stage union bound.** `bad₁` is the first stage's bad event; for a first challenge that
+is not bad, the second stage's bad event `bad₂ a` (which may depend on `a`) holds for at most
+`e₂` second challenges. Then the pairs at which either is bad number at most
+`|bad₁| · |S₂| + |S₁| · e₂`: as fractions of `|S₁| · |S₂|`, the two errors add. -/
+theorem two_stage_bad_le {A B : Type} (S₂ : List B) (bad₁ : A → Bool) (bad₂ : A → B → Bool)
+    (e₂ : Nat) : ∀ (S₁ : List A),
+    (∀ a ∈ S₁, bad₁ a = false → (S₂.filter (bad₂ a)).length ≤ e₂) →
+    ((pairs S₁ S₂).filter fun ab => bad₁ ab.1 || bad₂ ab.1 ab.2).length
+      ≤ (S₁.filter bad₁).length * S₂.length + S₁.length * e₂
+  | [], _ => by simp [pairs]
+  | a :: S₁, h => by
+    have ih := two_stage_bad_le S₂ bad₁ bad₂ e₂ S₁ (fun a' ha' => h a' (List.mem_cons_of_mem _ ha'))
+    rw [pairs_cons, List.filter_append, List.length_append, filter_map_pair_length]
+    cases hb : bad₁ a with
+    | true =>
+      have hall : (S₂.filter fun b => bad₁ a || bad₂ a b) = S₂ := by
+        apply List.filter_eq_self.mpr
+        intro b _
+        simp [hb]
+      have hf : ((a :: S₁).filter bad₁).length = (S₁.filter bad₁).length + 1 := by
+        simp [hb]
+      have hl : (a :: S₁).length = S₁.length + 1 := rfl
+      show (S₂.filter fun b => bad₁ a || bad₂ a b).length + _ ≤ _
+      rw [hall, hf, hl, Nat.add_mul, Nat.add_mul, Nat.one_mul, Nat.one_mul]
+      omega
+    | false =>
+      have hsame : (S₂.filter fun b => bad₁ a || bad₂ a b) = S₂.filter (bad₂ a) := by
+        apply List.filter_congr
+        intro b _
+        simp [hb]
+      have hle := h a List.mem_cons_self hb
+      have hf : ((a :: S₁).filter bad₁).length = (S₁.filter bad₁).length := by
+        simp [hb]
+      have hl : (a :: S₁).length = S₁.length + 1 := rfl
+      show (S₂.filter fun b => bad₁ a || bad₂ a b).length + _ ≤ _
+      rw [hsame, hf, hl, Nat.add_mul, Nat.one_mul]
+      omega
+
+/-! ## 7. The composition -/
+
+section Compose
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+/-- **The bridge composed with the inner protocol.** `bs` is the committed bit table, fixed
+before `η`. `Check` is the verifier's check in `GF(2^320)` on the parities it reads off the
+counts; `inner` is the inner protocol's contract: that check, on the parities the table really
+has, implies the relation. If the relation fails and the verifier's check passed on the claimed
+counts, the linear form the lattice opening certifies holds for at most `K - 1` of any distinct
+challenges. -/
+theorem wrap_sound (q : Nat)
+    (hchar : ∀ a b : Nat, a < q → b < q → (castNat a : R) = castNat b → a = b)
+    (rows : List (List Bool)) (bs : List Bool) (counts : List Nat)
+    (hlen : counts.length = rows.length)
+    (hrow : ∀ es ∈ rows, es.length < q) (hc : ∀ c ∈ counts, c < q)
+    (Check : List Bool → Prop) (Rel : Prop)
+    (hcheck : Check (counts.map fun c => decide (c % 2 = 1)))
+    (inner : Check (rows.map fun es => gf2BitDot es bs) → Rel)
+    (failed : ¬ Rel) (S : List R) (hS : S.Nodup) :
+    (S.filter fun η => decide (FormHolds η rows bs counts)).length ≤ rows.length - 1 := by
+  rcases bridge_sound q hchar rows bs counts hlen hrow hc S hS with h | h
+  · exact h
+  · exact absurd (inner (h ▸ hcheck)) failed
+
+variable {F : Type} [LawfulIntegralDomain F] [DecidableEq F]
+
+/-- **Batching and bridge composed.** Stage 1 batches the inner protocol's claims on the table
+by powers of `γ ∈ F`: `claimed` are the claimed values and `truth` the table's. Stage 2 is the
+bridge, whose counts `counts γ` the prover chooses after `γ`. `Check γ` is the verifier's
+`GF(2^320)` check after stage 1 (in the implementation: the sumcheck's final check together with
+`Σ_v β_v S_v = value`), and `link` is its contract: on the table's true parities it implies the
+batched identity. `inner` is the inner protocol's contract. If the relation fails, then among
+the pairs `(γ, η) ∈ S₁ × S₂` at most `(K_b - 1) · |S₂| + |S₁| · (K - 1)` let the verifier's check
+pass on the claimed counts and the linear form hold. -/
+theorem wrap_two_stage_sound (q : Nat)
+    (hchar : ∀ a b : Nat, a < q → b < q → (castNat a : R) = castNat b → a = b)
+    (rows : List (List Bool)) (bs : List Bool) (counts : F → List Nat)
+    (hlen : ∀ γ, (counts γ).length = rows.length)
+    (hrow : ∀ es ∈ rows, es.length < q) (hc : ∀ γ, ∀ c ∈ counts γ, c < q)
+    (claimed truth : List F) (hclen : claimed.length = truth.length)
+    (Check : F → List Bool → Prop) [∀ γ ps, Decidable (Check γ ps)] (Rel : Prop)
+    (link : ∀ γ, Check γ (rows.map fun es => gf2BitDot es bs) → rlc γ truth = rlc γ claimed)
+    (inner : claimed = truth → Rel)
+    (failed : ¬ Rel) (S₁ : List F) (hS₁ : S₁.Nodup) (S₂ : List R) (hS₂ : S₂.Nodup) :
+    ((pairs S₁ S₂).filter fun ab =>
+        decide (rlc ab.1 truth = rlc ab.1 claimed) ||
+          (decide (Check ab.1 ((counts ab.1).map fun c => decide (c % 2 = 1))) &&
+            decide (FormHolds ab.2 rows bs (counts ab.1)))).length
+      ≤ (claimed.length - 1) * S₂.length + S₁.length * (rows.length - 1) := by
+  have hne : claimed ≠ truth := fun h => failed (inner h)
+  have h1 := batch_bad_challenges_le claimed truth hclen hne S₁ hS₁
+  have h2 := two_stage_bad_le S₂ (fun γ => decide (rlc γ truth = rlc γ claimed))
+    (fun γ η => decide (Check γ ((counts γ).map fun c => decide (c % 2 = 1))) &&
+      decide (FormHolds η rows bs (counts γ)))
+    (rows.length - 1) S₁ (by
+      intro γ _ hγ
+      have hfalse : ¬ rlc γ truth = rlc γ claimed := of_decide_eq_false hγ
+      by_cases hchk : Check γ ((counts γ).map fun c => decide (c % 2 = 1))
+      · have hfilter : (S₂.filter fun η =>
+            decide (Check γ ((counts γ).map fun c => decide (c % 2 = 1))) &&
+              decide (FormHolds η rows bs (counts γ))) =
+            S₂.filter fun η => decide (FormHolds η rows bs (counts γ)) := by
+          apply List.filter_congr
+          intro η _
+          simp [hchk]
+        rw [hfilter]
+        rcases bridge_sound q hchar rows bs (counts γ) (hlen γ) hrow (hc γ) S₂ hS₂ with h | h
+        · exact h
+        · exact absurd (link γ (h ▸ hchk)) hfalse
+      · have hnone : (S₂.filter fun η =>
+            decide (Check γ ((counts γ).map fun c => decide (c % 2 = 1))) &&
+              decide (FormHolds η rows bs (counts γ))) = [] := by
+          apply List.filter_eq_nil_iff.mpr
+          intro η _
+          simp [hchk]
+        rw [hnone]
+        exact Nat.zero_le _)
+  have hmul : (S₁.filter fun γ => decide (rlc γ truth = rlc γ claimed)).length * S₂.length
+      ≤ (claimed.length - 1) * S₂.length := Nat.mul_le_mul_right _ h1
+  exact Nat.le_trans h2 (Nat.add_le_add_right hmul _)
+
+end Compose
+
+/-! ## 8. Teeth -/
+
+/-- A verifier that stopped at the parity check accepts a false claim: for the table `[1, 1]`
+and the row `[1, 1]` the true coordinate is `0`, the claimed count `1` has parity `1`, and no
+count equation is consulted. The count equation rejects it (`2 ≠ 1`). -/
+#tooth tooth_parity_only_verifier_accepts_a_false_claim :
+    gf2BitDot [true, true] [true, true] = false ∧ decide (1 % 2 = 1) = true ∧
+      natBitDot [true, true] [true, true] ≠ 1 := by decide
+
+/-- Without the no-wrap condition the count equation does not determine the parity: modulo `3`,
+a table of three ones has count `3 ≡ 0`, and the claimed count `0` has the wrong parity.
+`count_eq_of_mod_eq` needs the row to be shorter than the modulus. -/
+#tooth tooth_count_equation_wraps_below_the_table_length :
+    natBitDot [true, true, true] [true, true, true] % 3 = 0 % 3 ∧
+      gf2BitDot [true, true, true] [true, true, true] ≠ decide (0 % 2 = 1) := by decide
+
+/-- The linear form alone does not make the column a bit vector: over `Int`, the column `[2]`
+against the row `[1]` satisfies the form for the count `2`, whose parity `0` is not the parity
+of any bit the column could stand for with value `1`. The opening's boolean zerocheck is what
+excludes it; the theorems above take `bs : List Bool`. -/
+#tooth tooth_non_boolean_column_breaks_the_count :
+    rdot (wvec (5 : Int) [[1]]) [2] = rlc (5 : Int) [castNat 2] ∧
+      rdot (wvec (5 : Int) [[1]]) [1] ≠ rlc (5 : Int) [castNat 2] := by decide
+
+end Dsig.Crypto.OuterWrap
