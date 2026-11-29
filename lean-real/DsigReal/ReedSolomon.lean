@@ -1,6 +1,8 @@
 import Mathlib.Algebra.Polynomial.Roots
 import Mathlib.Tactic.LinearCombination
 import Mathlib.FieldTheory.Finite.Basic
+import Mathlib.Algebra.Order.Chebyshev
+import Mathlib.Tactic.Linarith
 import Dsig.Tooth
 
 /-!
@@ -14,6 +16,8 @@ Proved here:
 * `eq_of_card_agree`: two codewords that agree on `k` points are equal;
 * `eq_of_close` (unique decoding): if `2 e + k ≤ n`, two codewords that each agree with a word on
   at least `n - e` points are equal;
+* `johnson` (the Johnson bound): `L` codewords that each agree with a word on at least `t` points
+  satisfy `L t^2 ≤ n t + L n (k - 1)`;
 * `badChallenges_card_le` (mutual correlated agreement on lines, the argument of WHIR Lemma 4.10):
   under `BCIKS20_Thm4_1`, if `2 e + k ≤ n` at most `n` challenges `α` are *bad* for a pair
   `u₀, u₁`, where bad means that some set of at least `n - e` points carries a codeword agreeing
@@ -90,7 +94,85 @@ theorem eq_of_close {dom : Fin n ↪ F} {k e : ℕ} (hek : 2 * e + k ≤ n) {w c
   have := card_le_card hsub
   omega
 
-end
+
+/-- **Johnson bound.** If every codeword of a set `cs` of `L` codewords of `RS[F, dom, k]`
+agrees with a word `w` on at least `t` points, then `L t^2 ≤ n t + L n (k - 1)`; equivalently
+`L ≤ n t / (t^2 - n (k - 1))` when `t^2 > n (k - 1)`. -/
+theorem johnson {dom : Fin n ↪ F} {k t : ℕ} {w : Fin n → F} (cs : Finset (Fin n → F))
+    (hcs : ∀ c ∈ cs, IsCodeword dom k c ∧ t ≤ #(agreeSet w c)) :
+    #cs * t ^ 2 ≤ n * t + #cs * n * (k - 1) := by
+  set L := #cs
+  -- `m x`: codewords agreeing with `w` at `x`
+  set m : Fin n → ℕ := fun x => #(cs.filter fun c => c x = w x)
+  have hS : ∑ x, m x = ∑ c ∈ cs, #(agreeSet w c) := by
+    simp only [m, card_eq_sum_ones, sum_filter, agreeSet]
+    rw [sum_comm]
+    refine sum_congr rfl fun c _ => sum_congr rfl fun x _ => ?_
+    by_cases h : c x = w x
+    · simp [h]
+    · have h2 : ¬ w x = c x := fun e => h e.symm
+      simp [h, h2]
+  have hSge : L * t ≤ ∑ x, m x := by
+    rw [hS]
+    calc L * t = ∑ _c ∈ cs, t := by simp [L]
+      _ ≤ _ := sum_le_sum fun c hc => (hcs c hc).2
+  have hpair : ∀ c ∈ cs, ∀ c' ∈ cs, c ≠ c' → #(agreeSet w c ∩ agreeSet w c') ≤ k - 1 := by
+    intro c hc c' hc' hne
+    have hsub : agreeSet w c ∩ agreeSet w c' ⊆ agreeSet c c' := by
+      intro i hi
+      simp only [agreeSet, mem_inter, mem_filter, mem_univ, true_and] at hi ⊢
+      rw [← hi.1, hi.2]
+    have : #(agreeSet c c') < k := by
+      by_contra h
+      exact hne (eq_of_card_agree (hcs c hc).1 (hcs c' hc').1 (by omega))
+    have := card_le_card hsub
+    omega
+  have hsq : ∑ x, m x ^ 2 ≤ ∑ x, m x + L * L * (k - 1) := by
+    have e : ∑ x, m x ^ 2 = ∑ c ∈ cs, ∑ c' ∈ cs, #(agreeSet w c ∩ agreeSet w c') := by
+      have hm : ∀ x, m x = ∑ c ∈ cs, if c x = w x then 1 else 0 := fun x => card_filter _ _
+      have hi : ∀ c c' : Fin n → F, #(agreeSet w c ∩ agreeSet w c')
+          = ∑ x, (if c x = w x then 1 else 0) * (if c' x = w x then 1 else 0) := by
+        intro c c'
+        rw [agreeSet, agreeSet, ← filter_and, card_filter]
+        refine sum_congr rfl fun x _ => ?_
+        simp only [@eq_comm F (w x)]
+        by_cases h : c x = w x <;> by_cases h' : c' x = w x <;> simp [h, h']
+      simp only [hm, sq, sum_mul_sum, hi]
+      rw [sum_comm]
+      exact sum_congr rfl fun c _ => sum_comm
+    rw [e, hS]
+    have : ∀ c ∈ cs, ∑ c' ∈ cs, #(agreeSet w c ∩ agreeSet w c') ≤ #(agreeSet w c) + L * (k - 1) := by
+      intro c hc
+      rw [← sum_erase_add _ _ hc, inter_self, Nat.add_comm]
+      refine Nat.add_le_add_left ?_ _
+      calc ∑ c' ∈ cs.erase c, #(agreeSet w c ∩ agreeSet w c') ≤ ∑ _c' ∈ cs.erase c, (k - 1) :=
+            sum_le_sum fun c' hc' => hpair c hc c' (mem_of_mem_erase hc') (ne_of_mem_erase hc').symm
+        _ = #(cs.erase c) * (k - 1) := by simp
+        _ ≤ L * (k - 1) := Nat.mul_le_mul_right _ (card_erase_le)
+    calc ∑ c ∈ cs, ∑ c' ∈ cs, #(agreeSet w c ∩ agreeSet w c')
+        ≤ ∑ c ∈ cs, (#(agreeSet w c) + L * (k - 1)) := sum_le_sum this
+      _ = ∑ c ∈ cs, #(agreeSet w c) + L * L * (k - 1) := by rw [sum_add_distrib]; simp [L, Nat.mul_assoc]
+  have hcs2 : (∑ x, m x) ^ 2 ≤ n * ∑ x, m x ^ 2 := by
+    have := sq_sum_le_card_mul_sum_sq (s := (univ : Finset (Fin n))) (f := m)
+    simpa using this
+  set S := ∑ x, m x
+  set k' := k - 1
+  rcases Nat.eq_zero_or_pos L with hL | hL
+  · rw [hL]; simp
+  by_cases hcase : n ≤ S + L * t
+  · -- `(S - L t)(S + L t - n) ≥ 0`
+    have h1 : S ^ 2 ≤ n * S + n * (L * L * k') := by
+      calc S ^ 2 ≤ n * ∑ x, m x ^ 2 := hcs2
+        _ ≤ n * (S + L * L * k') := Nat.mul_le_mul_left _ hsq
+        _ = n * S + n * (L * L * k') := Nat.mul_add _ _ _
+    have h2 : L * (L * t ^ 2) ≤ L * (n * t + L * n * k') := by
+      zify at *
+      nlinarith [hSge, hcase, h1]
+    exact Nat.le_of_mul_le_mul_left h2 hL
+  · have htn : L * t ≤ n := by omega
+    calc L * t ^ 2 = L * t * t := by ring
+      _ ≤ n * t := Nat.mul_le_mul_right _ htn
+      _ ≤ n * t + L * n * k' := Nat.le_add_right _ _
 
 /-- One error past the unique-decoding radius, `2 e + k = n + 1`: over `ZMod 3` on the points
 `0, 1`, the constant codewords `0` and `1` of `RS[ZMod 3, {0, 1}, 1]` each agree with the word
@@ -104,14 +186,30 @@ end
   have := congrFun h 0
   exact absurd this (by decide)
 
+/-- The Johnson bound is attained: over `ZMod 3` on the points `0, 1`, the two constant codewords
+`0, 1` of `RS[ZMod 3, {0, 1}, 1]` each agree with `(0, 1)` on `t = 1` point, and
+`L t^2 = n t + L n (k - 1) = 2`. -/
+#tooth johnson_attained :
+    ∃ (dom : Fin 2 ↪ ZMod 3) (w : Fin 2 → ZMod 3) (cs : Finset (Fin 2 → ZMod 3)),
+      (∀ c ∈ cs, IsCodeword dom 1 c ∧ 1 ≤ #(agreeSet w c)) ∧ #cs * 1 ^ 2 = 2 * 1 + #cs * 2 * (1 - 1) := by
+  refine ⟨⟨fun i => (i : ZMod 3), by decide⟩, ![0, 1], {fun _ => 0, fun _ => 1}, ?_, by decide⟩
+  intro c hc
+  simp only [mem_insert, mem_singleton] at hc
+  rcases hc with rfl | rfl
+  · exact ⟨⟨0, by simp, fun i => by simp⟩, by decide⟩
+  · exact ⟨⟨1, by simp, fun i => by simp⟩, by decide⟩
+
+end
+
 /-! ## Correlated agreement -/
 
 open Classical in
 /-- **Named hypothesis (not proved here).** Ben-Sasson, Carmon, Ishai, Kopparty, Saraf,
 "Proximity Gaps for Reed-Solomon Codes" (ePrint 2020/654), Theorem 4.1, correlated agreement
-over lines in the unique-decoding range. Their code `RS[F_q, D, k]` has polynomials of degree at
-most `k` and rate `ρ = (k + 1) / n`; here `k` is the dimension, so their `δ ≤ (1 - ρ)/2` with
-`e = ⌊δ n⌋` is `2 e + k ≤ n`. Statement: if more than `n` challenges `z` put `u₀ + z u₁` within
+over lines in the unique-decoding range; it opens "Suppose `δ ≤ (1 − ρ)/2`", the endpoint
+included. Their code `RS[F_q, D, k]` has polynomials of degree at most `k` and rate
+`ρ = (k + 1) / n`; here `k` is the dimension, so their `δ ≤ (1 - ρ)/2` with `e = ⌊δ n⌋` is
+`2 e + k ≤ n`. Statement: if more than `n` challenges `z` put `u₀ + z u₁` within
 `e` errors of the code, there are codewords `v₀, v₁` with `(u₀, u₁) = (v₀, v₁)` outside at most
 `e` points. Their proof runs the Berlekamp-Welch decoder over `F_q(Z)` and divides with the
 Polishchuk-Spielman lemma (their Lemma 4.3, in the form corrected in Appendix D). -/

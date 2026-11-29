@@ -47,9 +47,11 @@ for `eta = sqrt rho * j / 1024`, with `rho^(3/2)` replaced by the smaller `rho *
 -- OPEN: not covered by this file or by `WhirShipped`:
 --  * The WHIR protocol and its compiled argument are not modelled; every bound on
 --    `Unmodelled.rbr`, `qrom`, `rom` rests on the named hypotheses. Reed-Solomon codes are
---    modelled in `lean-real` (`DsigReal.ReedSolomon`), which reduces the unique-decoding
---    hypothesis to `BCIKS20_Thm4_1`; that theorem (Berlekamp-Welch over `F(Z)` and the corrected
---    Polishchuk-Spielman lemma) is not proved, and neither are the Johnson-regime hypotheses.
+--    modelled in `lean-real` (`DsigReal.ReedSolomon`), where every list-size bound the three
+--    regimes use is proved (unique decoding, the Johnson bound) and the agreement errors are named
+--    hypotheses about defined codes: `BCIKS20_Thm4_1` (unique decoding; its proof needs
+--    Berlekamp-Welch over `F(Z)` and the corrected Polishchuk-Spielman lemma),
+--    `BCGM25_L9_3_JohnsonMca` and `DKT26_Thm5_12_JohnsonLinearMca_Preprint`. None is proved.
 --  * `Regime::ChaiFan` (no call site selects it).
 --  * The sponge terms `qipm_sponge_collision_bits`, `qipm_sponge_preimage_bits` and
 --    `qrom_cpo_bits` of `schedule.rs` (used there in tests only).
@@ -313,9 +315,9 @@ def check (s : Schedule) : Bool :=
 WHIR interactive oracle proof or its compiled argument; these fields stand for:
 
 * `list d rho theta`: the largest number of codewords of a Reed-Solomon code over `E` of rate
-  `rho` on a smooth domain of `2^d` points within relative distance `1 - theta` of one word;
-* `mca d rho theta`: the least mutual correlated agreement error `err*` of that code at relative
-  distance `1 - theta`;
+  at most `rho` on a domain of `2^d` points within relative distance `1 - theta` of one word;
+* `mca d rho theta`: the least `err*` for which that code has mutual correlated agreement at
+  relative distance `1 - theta`, that is the largest fraction of bad challenges;
 * `rbr s`: the round-by-round soundness error of the WHIR IOP run with schedule `s`;
 * `qrom s logT`: the soundness error of the compiled non-interactive argument against an
   adversary making `2^logT` quantum random-oracle queries;
@@ -348,7 +350,9 @@ correlated agreement error `(m + 1/2)^7 n^2 / (3 rho sLo |E|)`, `m = max (ceil (
 Source: `[BCIKS20]` Theorem 1.5 in its mutual form, the reference `schedule.rs` cites as
 `[BCGM25]` Lemma 9.3, with `eta = sqrt rho * j / 1024` (reading of `schedule.rs`). The
 statement at the slightly smaller distance and with `rho sLo ≤ rho^(3/2)` is implied by the one
-at `1 - sqrt rho - eta` when list size and agreement error are monotone in the distance. -/
+at `1 - sqrt rho - eta` when list size and agreement error are monotone in the distance. For
+Reed-Solomon codes over `GF(p^5)` the list-size half is the Johnson bound,
+`DsigReal.WhirJohnson.rsList_johnson` in `lean-real`. -/
 def BCIKS20_Thm1_5_Johnson (U : Unmodelled) : Prop :=
   ∀ (d : Nat) (rho sLo sHi : Frac) (j : Nat), 0 < rho.num → sLo * sLo ≤ rho → rho ≤ sHi * sHi →
     0 < sLo.num → 1 ≤ j → j < 1024 → johnsonTheta sHi j < 1 →
@@ -358,7 +362,8 @@ def BCIKS20_Thm1_5_Johnson (U : Unmodelled) : Prop :=
 /-- **Named hypothesis (a 2026 preprint; not proved here).** Johnson regime with the linear-`n`
 mutual correlated agreement error `(8/3) n (m + 1/2)^3 / (rho |E|)` and the Johnson list size.
 Source: Dao, Kominers, Thaler, ePrint 2026/2056, Theorem 5.12, as cited by `schedule.rs`
-(`Regime::JohnsonLinear`, for which `is_proven` is `false`). -/
+(`Regime::JohnsonLinear`, for which `is_proven` is `false`). For Reed-Solomon codes over
+`GF(p^5)` the list-size half is the Johnson bound, `DsigReal.WhirJohnson.rsList_johnson`. -/
 def DKT26_Thm5_12_JohnsonLinear_Preprint (U : Unmodelled) : Prop :=
   ∀ (d : Nat) (rho sLo sHi : Frac) (j : Nat), 0 < rho.num → sLo * sLo ≤ rho → rho ≤ sHi * sHi →
     0 < sLo.num → 1 ≤ j → j < 1024 → johnsonTheta sHi j < 1 →
