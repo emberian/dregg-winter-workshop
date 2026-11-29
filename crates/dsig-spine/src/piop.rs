@@ -10,7 +10,8 @@
 //! column is one bit column with weight 1; a width-`w` column is `w` bit columns with weights
 //! `2^b`, so its entries are the `w`-bit integers. Public columns named as *deferred* are mapped
 //! the same way and proved with [`dsig_piop::prove_deferring`]; the others stay public. Bit
-//! columns beyond the mapped ones must be zero.
+//! columns beyond the mapped ones are forced to zero at every point at which the PIOP evaluates
+//! the table (step 2 below); a table the PIOP never evaluates is not constrained at all.
 //!
 //! Every assignment the map can express is an assignment of the descriptor, so soundness of the
 //! descriptor is unaffected; completeness needs the honest witness to fit its widths
@@ -58,7 +59,7 @@ pub enum PiopSpineError {
     /// A witness entry does not fit the width of its column.
     Width { table: String, column: String, row: usize },
     /// The segment's bits are not the witness's bits.
-    TableMismatch { table: String, column: String },
+    TableMismatch { table: String },
     Witness(WitnessError),
     Verify(VerifyError),
     /// The descriptor has Keccak calls.
@@ -225,6 +226,20 @@ impl PiopMap {
         Ok(())
     }
 
+    /// Whether the segments of `table` hold exactly the mapped columns of `witness`, with every
+    /// other bit column zero: what an honest prover should check before proving.
+    pub fn matches(&self, table: &Bits<'_>, witness: &Witness) -> Result<(), PiopSpineError> {
+        let mut expected = vec![0u64; table.words.len()];
+        self.fill(table.layout, witness, &mut expected)?;
+        for t in &self.tables {
+            let range = table.layout.word_range(self.seg(table.layout, t)?);
+            if expected[range.clone()] != table.words[range] {
+                return Err(PiopSpineError::TableMismatch { table: t.name.clone() });
+            }
+        }
+        Ok(())
+    }
+
     fn descriptor(&self, desc: &PiopDescriptor) -> Vec<u8> {
         let mut out = desc.pin().to_vec();
         let mut num = |x: usize| out.extend_from_slice(&(x as u64).to_le_bytes());
@@ -320,6 +335,8 @@ impl PiopSpineProof {
 }
 
 /// Prover: the map and the witness whose mapped columns [`PiopMap::fill`] wrote into the table.
+/// Like `dsig-piop`'s prover it does not check its inputs: on a table that does not hold the
+/// witness ([`PiopMap::matches`]) it returns a proof the verifier rejects.
 pub struct PiopProver<'a, 'd> {
     pub map: &'a PiopMap,
     pub witness: &'a Witness<'d>,
@@ -348,29 +365,21 @@ impl CoProver for PiopProver<'_, '_> {
         for g in groups(&claims.evals) {
             let tm = self.map.table(g.table).ok_or(PiopSpineError::Shape)?;
             let seg = self.map.seg(table.layout, tm)?;
-            let mut u = Vec::with_capacity(tm.bit_columns());
             let mut bit_evals = Vec::new();
-            for c in &tm.columns {
+            for c in tm.columns.iter().filter(|c| implied(c, &g).is_none()) {
                 let values = self.witness.get(&tm.name, &c.name).ok_or(PiopSpineError::Shape)?;
                 for b in 0..c.width {
                     let bits: Vec<Fp> = values.iter().map(|v| Fp::new((v.value() >> b) & 1)).collect();
-                    let us = mle_eval_base(&bits, &g.point);
-                    if implied(c, &g).is_none() {
-                        bit_evals.push(us);
-                    }
-                    u.push(us);
+                    bit_evals.push(mle_eval_base(&bits, &g.point));
                 }
             }
             t.inner_mut().absorb_ext(LABEL_BITS, &bit_evals);
             let r_c = t.inner_mut().challenge_exts(tm.col_vars);
             let mut r_p = g.point.clone();
             r_p.extend_from_slice(&r_c);
-            let (v_p, bitz, claim) = bridge_prove(table, seg, &r_p, rng, t).map_err(PiopSpineError::Bitz)?;
-            if v_p != combine(&u, &r_c) {
-                // The segment does not hold the witness's bits.
-                let c = &tm.columns[0];
-                return Err(PiopSpineError::TableMismatch { table: tm.name.clone(), column: c.name.clone() });
-            }
+            // The bridge proves the segment's own value at `r_p`. If the segment does not hold the
+            // witness's bits that is not `combine(u, r_c)`, and the verifier's bridge check fails.
+            let (_, bitz, claim) = bridge_prove(table, seg, &r_p, rng, t).map_err(PiopSpineError::Bitz)?;
             out.push(claim);
             proofs.push(GroupProof { bit_evals, bitz });
         }

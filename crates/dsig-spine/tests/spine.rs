@@ -224,13 +224,18 @@ fn sha256_compression_on_the_spine() {
     let mut wrong = h_out;
     wrong[3] ^= 1 << 7;
     assert!(verify(&wrong, &sha, &wire, &opening).is_err());
-    // A verifier that skips the wiring accepts under any digest: once `hout` is deferred, the
-    // wiring constants are the only thing tying it to the statement.
+    // Without the wiring nothing ties `hout` to the statement: a proof of the descriptor alone,
+    // opened and verified to the end, is accepted under any digest.
     {
+        let mut t = BinTranscript::new(b"sha-spine");
+        let mut p = SpineProver::commit(layout.clone(), words.clone(), TARGET, b"", &mut t).unwrap();
+        let sha_only = p.run(&PiopProver { map: &map, witness: &witness }, &mut rng, &mut t).unwrap();
+        let opening_only = p.open(&mut t).unwrap();
         let public = circuit.public_inputs(&H0, &wrong);
         let mut t = BinTranscript::new(b"sha-spine");
-        let mut v = SpineVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
-        v.run(&PiopVerifier { map: &map, public: &public }, &sha, &mut t).unwrap();
+        let mut v = SpineVerifier::new(layout.clone(), &opening_only.commitment, TARGET, b"", &mut t).unwrap();
+        v.run(&PiopVerifier { map: &map, public: &public }, &sha_only, &mut t).unwrap();
+        v.finish(&opening_only.pcs, &mut t).unwrap();
     }
 
     // Tooth 2: the prover commits a wrong digest and proves against it. The descriptor's
@@ -244,14 +249,20 @@ fn sha256_compression_on_the_spine() {
     let err = verify(&wrong, &sha2, &wire2, &opening2).unwrap_err();
     assert!(err.contains("Zerocheck"), "{err}");
 
-    // Tooth 3: the table holds one different witness bit from the one the PIOP was run on.
+    // Tooth 3: the table holds one different witness bit from the one the PIOP is run on. The
+    // honest check notices; a prover that skips it gets a proof whose bridge the verifier
+    // rejects, because the bridge speaks about the committed bits and not about the witness.
     let mut split = words.clone();
     let p = map.position(&layout, TABLE, "a3", 0, 10).unwrap();
     split[p / 64] ^= 1 << (p % 64);
-    let mut t = BinTranscript::new(b"sha-spine");
-    let mut pr = SpineProver::commit(layout.clone(), split, TARGET, b"", &mut t).unwrap();
-    let res = pr.run(&PiopProver { map: &map, witness: &witness }, &mut rng, &mut t);
-    assert!(matches!(res, Err(SpineError::Coprocessor(PiopSpineError::TableMismatch { .. }))));
+    assert!(matches!(
+        map.matches(&dsig_spine::Bits { layout: &layout, words: &split }, &witness),
+        Err(PiopSpineError::TableMismatch { .. })
+    ));
+    map.matches(&dsig_spine::Bits { layout: &layout, words: &words }, &witness).unwrap();
+    let (sha3, wire3, opening3) = prove(split, &witness, &digest_wiring(&h_out), &mut rng);
+    let err = verify(&h_out, &sha3, &wire3, &opening3).unwrap_err();
+    assert!(err.contains("Bitz"), "{err}");
 
     // Tooth 4: a width-32 column entry that is not a 32-bit integer cannot be written at all.
     let mut wide = trace;

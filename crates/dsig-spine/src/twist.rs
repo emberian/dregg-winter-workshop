@@ -87,9 +87,15 @@ impl TwistCo {
                 let col = if matches!(column, ColumnId::Wa(_)) { self.params.log_k + i } else { i };
                 layout.position(self.addr, cycle + (col << self.params.log_t))
             }
-            ColumnId::Rv => layout.position(self.rv, bit + 64 * cycle),
-            ColumnId::Wv => layout.position(self.wv, bit + 64 * cycle),
-            ColumnId::Inc => layout.position(self.inc, bit + 64 * cycle),
+            ColumnId::Rv | ColumnId::Wv | ColumnId::Inc => {
+                assert!(bit < 64, "bit of a 64-bit word");
+                let seg = match column {
+                    ColumnId::Rv => self.rv,
+                    ColumnId::Wv => self.wv,
+                    _ => self.inc,
+                };
+                layout.position(seg, bit + 64 * cycle)
+            }
         }
     }
 
