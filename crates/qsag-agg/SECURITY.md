@@ -325,6 +325,38 @@ The table compares single-prover shapes with $\log_2 N$ row variables, $N/2$ ass
 
 Reproduce the size and security table with `cargo test --release -p qsag-agg --lib above_johnson_rate_half -- --nocapture` and the paired timing with `cargo test --release -p qsag-agg --lib rate_half_lde_timing -- --ignored --nocapture`. The constructive [Lean module](../../lean/Qsag/Coding/AboveJohnsonWhir.lean) proves the scalar-line lemma, RS uniqueness, the packed agreement recurrence and the without-replacement count, with kernel-checked witnesses for all 13 sizes.
 
+#### 2.3.2 Stage-0 query budgets under unique decoding, Johnson MCA and BEEP DEEP-list (calculator)
+
+`v2/bounds.rs` (`Regime`, `stage0_regime`) computes the Stage-0 query count at $2^{-267}$ under the exact distinct-fiber bound $(a)_Q\,2^{267}<(n)_Q$ for three regimes. None of them changes the deployed profiles; tags 18–19 keep 644 queries and the analysis above.
+
+- **UniqueDecoding** uses the tags 18–19 agreement $a=3n/4+3$. It needs exactly 644 queries from $2^{25}$ cells on and 616–643 below.
+- **Johnson** uses the CWYZ Theorem 5.1 agreement that `stage_bound_v2` finds under `V2_STAGE_LIST_CAP`, plus one agreement per affine fold. This is the analysis of tags 16–17.
+- **DeepList** follows Bloemen and Garreta, [BEEP, ePrint 2026/2930](https://eprint.iacr.org/2026/2930), Theorem 3.4. Each binary fold is preceded by a DEEP round. In it the verifier samples $m=5$ points and the prover sends both halves' evaluations there, $2m$ extension elements. This replaces MCA by the list size alone. The fold error is $(e+1)/|F|$ and the DEEP error is $(|F|L)^3 d^m/((e+2)(e+1)|F|^m)$, with $e=n-a$ and $L$ the Johnson bound. With $m=5$ both are below $2^{-267}$ for any $L$ up to about $2^{79}$, so the agreement can sit one point above the Johnson radius on the first fold level. The fold is linear and loses no agreement.
+
+Max-byte model of `regime_proof_bytes`, single prover, no lookups (the DeepList bytes include the $2m$ elements per fold):
+
+| $\log_2 N$ | Unique $Q$ | Johnson $Q$ | DeepList $Q$ | Unique bytes | Johnson bytes | DeepList bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 616 | 526 | 515 | 401,404 | 365,404 | 362,604 |
+| 20 | 640 | 536 | 532 | 658,124 | 587,612 | 586,900 |
+| 24 | 643 | 536 | 534 | 1,023,110 | 907,122 | 907,354 |
+| 28 | 644 | 535 | 534 | 1,487,034 | 1,347,078 | 1,348,194 |
+
+At rates 1/4, 1/8 and 1/16 the DeepList and Johnson budgets differ by at most four queries (264–269, 178–180, 134–135).
+
+`measure::rate_half_regime_verify_timing` runs the real rate-half prover and verifier with the Stage-0 count replaced by each budget. It uses a test-only override; the DEEP rounds of DeepList are not part of that proof. Verification runs single-worker, interleaved, median of nine, on a 32-core EPYC:
+
+| case | queries | verify | proof bytes |
+| --- | --- | --- | --- |
+| `s17` ($2^{18}$ cells) | 644 / 533 / 524 | 169.6 / 166.2 / 165.9 ms | 514,166 / 466,158 / 461,606 |
+| `s20` ($2^{21}$ cells) | 644 / 536 / 532 | 1.1966 / 1.1893 / 1.1905 s | 774,470 / 688,148 / 677,412 |
+
+Verification time is dominated by work outside the Stage-0 queries.
+
+**What is proved.** The [Lean module](../../lean/Qsag/Coding/Beep.lean) proves Theorem 3.4 for any linear code and the fold $u_1+\alpha u_2$, against every reply strategy. It also proves the Johnson list bound for codes whose distinct codewords agree on at most $t$ positions. The [Reed–Solomon instance](../../lean/Qsag/Coding/BeepReedSolomon.lean) proves the $m$-point evader error $d^m/|F|^m$ (Lemma 2.5) and the per-level statement (`beep_rs_deepList_level`). `checkWhirDeepListWitness_sound` turns an accepted witness into that statement at every fold level, plus the query bound. `deepList_rate_half_certified` accepts the rate-1/2 table above; `bounds::tests::deep_list_rate_half_matches_lean_certificate` pins the same numbers. The checker rejects three teeth: agreement one lower (at the Johnson radius), four evader points, and one query fewer.
+
+**What is open.** The composition of the fold levels with the sumcheck, the batching of the DEEP claims and the code switch (BEEP Theorems 4.3 and 4.6) is not formalized. The certificate uses the virtual-domain convention of `stage_lists_v2`, one level per binary fold on $n\,2^j$ points. The v2 fold is the CWYZ affine bridge fold, not the linear fold of Theorem 3.4; BEEP Theorem 5.3 (affine folding) is not formalized. The DeepList transcript is not implemented. Its $2m$ evaluations per fold would be revealed values, so the zero-knowledge mask budget of Lemma V2.3 would have to cover them. A Johnson-regime rate-half profile would need no transcript change, but the rate-half claim and mask arguments above rely on unique decoding and have not been redone for lists.
+
 ### 2.4 Jointly Masked LogUp (`LookupV2Proof`) and Split-Share Opening (`QSAGZKS2`)
 
 - **Jointly masked LogUp (`v2/protocol.rs`, `[cited: [Hab22] Lemma 5]`, `[lean: ZkHemV2ComposedZkAndCerts.lean]`).**
