@@ -622,6 +622,8 @@ pub struct VkCompute {
     /// Timestamp query pool (0 when the queue has no timestamp bits) and nanoseconds per tick.
     qpool: U64Handle,
     ts_period_ns: f64,
+    /// `2^timestampValidBits - 1` of the compute queue.
+    ts_mask: u64,
     /// Batch state: `Some` between `begin_batch` and `end_batch`.
     batch: Option<Batch>,
     /// Bytes of workgroup memory a compute shader may use.
@@ -859,6 +861,7 @@ impl VkCompute {
             staging: None,
             qpool: 0,
             ts_period_ns: f32::from_le_bytes(pr.limits[LIMIT_TIMESTAMP_PERIOD..LIMIT_TIMESTAMP_PERIOD + 4].try_into().unwrap()) as f64,
+            ts_mask: u64::MAX,
             batch: None,
             max_shared_memory: u32::from_le_bytes(pr.limits[LIMIT_MAX_COMPUTE_SHARED..LIMIT_MAX_COMPUTE_SHARED + 4].try_into().unwrap()),
             readback: None,
@@ -869,7 +872,9 @@ impl VkCompute {
         };
         // From here `Drop` releases whatever was created.
         me.init_pools(qfi)?;
-        if qfs[qfi as usize].timestamp_valid_bits >= 32 && me.ts_period_ns > 0.0 {
+        let bits = qfs[qfi as usize].timestamp_valid_bits;
+        me.ts_mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        if bits >= 32 && me.ts_period_ns > 0.0 {
             let qci = QueryPoolCreateInfo {
                 s_type: ST_QUERY_POOL_CREATE_INFO,
                 p_next: null(),
@@ -1434,7 +1439,9 @@ impl VkCompute {
             })?;
             let period = self.ts_period_ns;
             let b = self.batch.as_mut().unwrap();
-            b.times.extend(ts.windows(2).map(|w| w[1].wrapping_sub(w[0]) as f64 * period * 1e-6));
+            // Timestamps count modulo 2^timestampValidBits.
+            let mask = self.ts_mask;
+            b.times.extend(ts.windows(2).map(|w| (w[1].wrapping_sub(w[0]) & mask) as f64 * period * 1e-6));
         } else {
             let b = self.batch.as_mut().unwrap();
             b.times.extend(std::iter::repeat_n(f64::NAN, pending as usize));
