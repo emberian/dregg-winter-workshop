@@ -18,7 +18,7 @@
 //! | `trace_w_rvec` (`ks_acc_rkey`, slot rotations) | `ks_ip_r.comp` with `R`-sized keys |
 //! | `relin_switch_out` (`mod_down_to_q0`, `switch_q0_to_out`) | `out_switch.comp` |
 //! | `lora_forward` (`HybridR2`) | [`GpuFhe::lora_forward`]: the whole server side, operands and keys on the device |
-//! | `tensor`, `tensor_rank` (`mod_gemm_abt` per prime and slot) | `gather.comp` + `gemm.comp`: 16 x 16 output tiles, operand chunks in workgroup memory |
+//! | `tensor`, `tensor_rank` (`mod_gemm_abt` per prime and slot) | `gather.comp` + `gemm.comp`: 64 x 64 output tiles, 4 x 4 outputs per invocation, 27-bit limb products, operand chunks in workgroup memory |
 //!
 //! A device vector ([`DVec`]) is one RNS component of one ring element (or of an `RVec`), in the CPU layout.
 //! Each has its own allocation: the driver used for the measurements caps a single allocation at 2 GiB.
@@ -618,9 +618,9 @@ impl GpuFhe<'_> {
     #[allow(clippy::too_many_arguments)]
     fn gemm(&mut self, j: usize, gl: &DVec, gr: &DVec, cols: usize, kdim: usize, mode: u32, r: usize, rp: usize, out: [&DVec; 4]) -> Result<(), String> {
         let n = self.ring.n;
-        assert!(n >= 8, "gemm.comp tiles are 16 x 16");
+
         let push = Push::default().u32s(&[n as u32, cols as u32, kdim as u32, self.pb(j), mode, r as u32, rp as u32]);
-        let groups = [cols.div_ceil(16) as u32, (2 * n / 16) as u32, DEG_W as u32];
+        let groups = [cols.div_ceil(64) as u32, (2 * n).div_ceil(64) as u32, DEG_W as u32];
         let bufs = [&gl.buf, &gr.buf, &out[0].buf, &out[1].buf, &out[2].buf, &out[3].buf, &self.tab];
         let ms = self.vk.run(self.p_gemm, &bufs, &push.0, groups)?;
         self.prof.add("gemm", ms);

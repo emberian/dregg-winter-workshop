@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Tensor GEMM of the C127 ct x ct product, one slot plane per z-layer of the dispatch:
 //   out[i][j] = (sum_k lm[i][k] rm[j][k]) 2^-64 mod p     (Montgomery inputs and output, canonical)
-// for i < rows = 2n (left operand rows [b; a]) and j < cols. One workgroup owns a 16 x 16 output tile and
-// walks the contraction index in chunks of KC: the 16 left rows and 16 right rows of the chunk are staged in
-// workgroup memory and each invocation accumulates KC products in 128 bits before one Montgomery reduction
-// (KC p^2 < p 2^64).
+// for i < rows = 2n (left operand rows [b; a]) and j < cols.
+//
+// One workgroup of 16 x 16 invocations owns a 64 x 64 output tile; each invocation owns a 4 x 4 block of it,
+// so the four left and four right operand words it reads per contraction step feed sixteen products (the
+// kernel is bound by workgroup-memory reads, not by multiplications). The
+// contraction index is walked in chunks of KC: the tile's 64 left rows and 64 right rows of the chunk are
+// staged in workgroup memory, split into two 27-bit limbs a = a0 + 2^27 a1 (canonical residues are below
+// 2^54). Each product is three 32 x 32 -> 64 multiplications (Karatsuba): a0 b0, a1 b1 and
+// (a0 + a1)(b0 + b1), every one below 2^56, summed lazily in three 64-bit accumulators (KC 2^56 < 2^64). One
+// recombination and one Montgomery reduction per chunk and output (KC p^2 < p 2^64).
 //
 // Output routing (hx = [i >= n], x = i mod n):
 //   mode 0 (full tensor):  j = hz n + z  ->  c[hx + 2 hz][l n n + x n + z]
@@ -15,7 +21,10 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-#define KC 96u
+#define BLK 4u
+#define NB 16u // BLK * BLK
+#define TILE 64u // 16 * BLK
+#define KC 32u // 2 * TILE * KC words of workgroup memory = 32 KiB
 
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(set = 0, binding = 0) readonly buffer GL { uint64_t gl[]; };
@@ -35,34 +44,15 @@ layout(push_constant) uniform Push {
     uint rp;
 } pc;
 
-shared uint64_t sl[16u * KC];
-shared uint64_t sr[16u * KC];
+shared uint64_t sl[TILE * KC];
+shared uint64_t sr[TILE * KC];
 
-void main() {
-    uint lr = gl_LocalInvocationID.y, lc = gl_LocalInvocationID.x, lid = lr * 16u + lc;
-    uint n = pc.n, rows = 2u * n, K = pc.kdim, l = gl_WorkGroupID.z;
-    uint i0 = gl_WorkGroupID.y * 16u, j0 = gl_WorkGroupID.x * 16u;
-    uint i = i0 + lr, j = j0 + lc;
-    uint64_t p = tab[pc.pb + TAB_P], mu = tab[pc.pb + TAB_MU];
-    uint64_t res = 0ul;
-    for (uint k0 = 0u; k0 < K; k0 += KC) {
-        uint kc = min(KC, K - k0);
-        for (uint e = lid; e < 16u * kc; e += 256u) {
-            uint rr = e / kc, kk = e - rr * kc;
-            sl[rr * KC + kk] = gl[(l * rows + i0 + rr) * K + k0 + kk];
-            sr[rr * KC + kk] = (j0 + rr) < pc.cols ? gr[(l * pc.cols + j0 + rr) * K + k0 + kk] : 0ul;
-        }
-        memoryBarrierShared();
-        barrier();
-        uint64_t hi = 0ul, lo = 0ul;
-        for (uint kk = 0u; kk < kc; kk++) {
-            mac128(hi, lo, sl[lr * KC + kk], sr[lc * KC + kk]);
-        }
-        res = addmod(res, redc(hi, lo, p, mu), p);
-        memoryBarrierShared();
-        barrier();
-    }
+void store(uint l, uint i, uint j, uint64_t res) {
     if (j >= pc.cols) {
+        return;
+    }
+    uint n = pc.n;
+    if (i >= 2u * n) {
         return;
     }
     uint hx = i >= n ? 1u : 0u, x = i - hx * n;
@@ -88,5 +78,73 @@ void main() {
         c2[dst] = res;
     } else {
         c3[dst] = res;
+    }
+}
+
+// The 128-bit sum s00 + 2^27 (sm - s00 - s11) + 2^54 s11, Montgomery-reduced.
+uint64_t fold(uint64_t s00, uint64_t s11, uint64_t sm, uint64_t p, uint64_t mu) {
+    uint64_t mid = sm - s00 - s11;
+    uint64_t lo = s00, hi = 0ul;
+    uint64_t t = mid << 27;
+    lo += t;
+    hi += (mid >> 37) + (lo < t ? 1ul : 0ul);
+    t = s11 << 54;
+    lo += t;
+    hi += (s11 >> 10) + (lo < t ? 1ul : 0ul);
+    return redc(hi, lo, p, mu);
+}
+
+void main() {
+    uint lr = gl_LocalInvocationID.y, lc = gl_LocalInvocationID.x, lid = lr * 16u + lc;
+    uint rows = 2u * pc.n, K = pc.kdim, l = gl_WorkGroupID.z;
+    uint i0 = gl_WorkGroupID.y * TILE, j0 = gl_WorkGroupID.x * TILE;
+    uint64_t p = tab[pc.pb + TAB_P], mu = tab[pc.pb + TAB_MU];
+    uint64_t res[NB];
+    for (uint q = 0u; q < NB; q++) {
+        res[q] = 0ul;
+    }
+    for (uint k0 = 0u; k0 < K; k0 += KC) {
+        uint kc = min(KC, K - k0);
+        for (uint e = lid; e < TILE * kc; e += 256u) {
+            uint rr = e / kc, kk = e - rr * kc;
+            uint64_t va = (i0 + rr) < rows ? gl[(l * rows + i0 + rr) * K + k0 + kk] : 0ul;
+            uint64_t vb = (j0 + rr) < pc.cols ? gr[(l * pc.cols + j0 + rr) * K + k0 + kk] : 0ul;
+            // Low limb in the low word, high limb in the high word.
+            sl[rr * KC + kk] = (va & 0x7FFFFFFul) | ((va >> 27) << 32);
+            sr[rr * KC + kk] = (vb & 0x7FFFFFFul) | ((vb >> 27) << 32);
+        }
+        memoryBarrierShared();
+        barrier();
+        uint64_t s00[NB], s11[NB], sm[NB];
+        for (uint q = 0u; q < NB; q++) {
+            s00[q] = 0ul;
+            s11[q] = 0ul;
+            sm[q] = 0ul;
+        }
+        uint ra = BLK * lr * KC, rb = BLK * lc * KC;
+        for (uint kk = 0u; kk < kc; kk++) {
+            uint a0[BLK], a1[BLK], b0[BLK], b1[BLK];
+            for (uint u = 0u; u < BLK; u++) {
+                uint64_t av = sl[ra + u * KC + kk], bv = sr[rb + u * KC + kk];
+                a0[u] = uint(av);
+                a1[u] = uint(av >> 32);
+                b0[u] = uint(bv);
+                b1[u] = uint(bv >> 32);
+            }
+            for (uint q = 0u; q < NB; q++) {
+                uint u = q / BLK, v = q % BLK;
+                s00[q] += uint64_t(a0[u]) * uint64_t(b0[v]);
+                s11[q] += uint64_t(a1[u]) * uint64_t(b1[v]);
+                sm[q] += uint64_t(a0[u] + a1[u]) * uint64_t(b0[v] + b1[v]);
+            }
+        }
+        for (uint q = 0u; q < NB; q++) {
+            res[q] = addmod(res[q], fold(s00[q], s11[q], sm[q], p, mu), p);
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    for (uint q = 0u; q < NB; q++) {
+        store(l, i0 + BLK * lr + q / BLK, j0 + BLK * lc + q % BLK, res[q]);
     }
 }
