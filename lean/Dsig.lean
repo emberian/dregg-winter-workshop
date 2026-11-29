@@ -24,6 +24,7 @@ import Dsig.Piop.TwistFirstCycle
 import Dsig.Piop.TwistMleAlgebra
 import Dsig.Piop.TwistOneBit
 import Dsig.Piop.TwistEndToEnd
+import Dsig.Piop.TwistEndToEndBinExt
 import Dsig.Kripke.ModalFixpoint
 import Dsig.Automata.Compositional
 import Dsig.Automata.DcborTreeAut
