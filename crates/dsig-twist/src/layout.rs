@@ -60,6 +60,16 @@ impl Layout {
                 }
             }
         }
+        for b in params.wide_bits() {
+            for (column, addrs) in [(ColumnId::RaBit(b), &w.ra), (ColumnId::WaBit(b), &w.wa)] {
+                let (offset, _) = self.slot(column);
+                for (j, &a) in addrs.iter().enumerate() {
+                    if (a >> b) & 1 == 1 {
+                        set(offset + j);
+                    }
+                }
+            }
+        }
         for (column, words) in [(ColumnId::Rv, &w.rv), (ColumnId::Wv, &w.wv), (ColumnId::Inc, &w.inc)] {
             let (offset, _) = self.slot(column);
             table[offset >> 6..(offset >> 6) + words.len()].copy_from_slice(words);

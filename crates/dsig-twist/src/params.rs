@@ -48,6 +48,12 @@ pub enum ColumnId {
     Wv,
     /// Increments `wv_j + (value of cell wa_j before cycle j)`, same layout as [`ColumnId::Rv`].
     Inc,
+    /// Bit `b` of the read address, `log_t` variables. Present only for bits of one-hot digits:
+    /// the argument ties each one-hot column to these bits, so the binary address is the one
+    /// the rest of a system constrains. (For a one-bit digit, [`ColumnId::Ra`] is the bit.)
+    RaBit(usize),
+    /// Bit `b` of the write address, as [`ColumnId::RaBit`].
+    WaBit(usize),
 }
 
 /// The claim `column~(point) = value` on the multilinear extension of a committed bit column,
@@ -109,11 +115,23 @@ impl TwistParams {
             .collect()
     }
 
+    /// Address bits that lie in a one-hot digit, low first.
+    pub fn wide_bits(&self) -> Vec<usize> {
+        (0..self.d()).filter(|&i| self.is_wide(i)).flat_map(|i| self.digit_offset(i)..self.digit_offset(i) + self.digits[i]).collect()
+    }
+
+    /// The binary address bit columns tied to one-hot columns: read bits, then write bits.
+    pub fn bit_columns(&self) -> Vec<ColumnId> {
+        let bits = self.wide_bits();
+        bits.iter().map(|&b| ColumnId::RaBit(b)).chain(bits.iter().map(|&b| ColumnId::WaBit(b))).collect()
+    }
+
     pub fn columns(&self) -> Vec<ColumnId> {
         (0..self.d())
             .map(ColumnId::Ra)
             .chain((0..self.d()).map(ColumnId::Wa))
             .chain([ColumnId::Rv, ColumnId::Wv, ColumnId::Inc])
+            .chain(self.bit_columns())
             .collect()
     }
 
@@ -128,6 +146,7 @@ impl TwistParams {
                 }
             }
             ColumnId::Rv | ColumnId::Wv | ColumnId::Inc => LANE_VARS + self.log_t,
+            ColumnId::RaBit(_) | ColumnId::WaBit(_) => self.log_t,
         }
     }
 

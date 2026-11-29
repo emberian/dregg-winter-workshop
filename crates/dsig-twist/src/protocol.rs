@@ -32,11 +32,14 @@ pub(crate) struct Mode {
     pub swap_lt: bool,
     /// Leave the orthogonality identity (O) out of both sum-checks.
     pub drop_orth: bool,
+    /// Leave the identity tying one-hot columns to the binary address bits out of the first
+    /// sum-check.
+    pub drop_link: bool,
 }
 
 impl Mode {
     pub(crate) const SOUND: Self =
-        Self { drop_read: false, drop_write: false, free_init: false, swap_lt: false, drop_orth: false };
+        Self { drop_read: false, drop_write: false, free_init: false, swap_lt: false, drop_orth: false, drop_link: false };
 }
 
 /// The number of word claims the lane reduction batches.
@@ -48,6 +51,9 @@ pub struct TwistProof {
     pub word_evals: [BinExt; 3],
     /// `L_A` per one-hot column.
     pub orth_lhs: Vec<BinExt>,
+    /// `a_b~(r')` for each address bit `b` of each one-hot column, in the order of
+    /// [`TwistParams::wide_columns`], low bit first.
+    pub link_evals: Vec<BinExt>,
     /// Round messages of the address-and-cycle sum-check (`log_k` address rounds, `log_t` cycle rounds).
     pub main_rounds: Vec<Vec<BinExt>>,
     /// `ra_i~(r_addr_i, r_cycle)` per digit.
@@ -81,6 +87,7 @@ impl TwistProof {
         let mut main_degs = vec![params.address_round_degree(); params.log_k];
         main_degs.extend(vec![params.cycle_round_degree(); params.log_t]);
         self.orth_lhs.len() == wide
+            && self.link_evals.len() == 2 * params.wide_bits().len()
             && rounds_ok(&self.main_rounds, &main_degs)
             && self.ra_evals.len() == d
             && self.wa_evals.len() == d
@@ -94,6 +101,7 @@ impl TwistProof {
     fn elements(&self) -> Vec<E> {
         let mut out = self.word_evals.to_vec();
         out.extend(&self.orth_lhs);
+        out.extend(&self.link_evals);
         out.extend(self.main_rounds.iter().flatten());
         out.extend(&self.ra_evals);
         out.extend(&self.wa_evals);
@@ -121,6 +129,7 @@ impl TwistProof {
         let mut take = |n: usize| -> Option<Vec<E>> { (0..n).map(|_| it.next()).collect() };
         let word_evals: [E; 3] = take(3)?.try_into().ok()?;
         let orth_lhs = take(wide)?;
+        let link_evals = take(2 * params.wide_bits().len())?;
         let mut main_rounds = Vec::new();
         for m in 0..params.log_k + params.log_t {
             main_rounds.push(take(if m < params.log_k {
@@ -144,6 +153,7 @@ impl TwistProof {
         Some(Self {
             word_evals,
             orth_lhs,
+            link_evals,
             main_rounds,
             ra_evals,
             wa_evals,
@@ -184,6 +194,9 @@ pub(crate) struct Batching {
     pub write: E,
     /// Per one-hot column: the weights of the sum-is-one term and of the orthogonality term.
     pub wide: Vec<[E; 2]>,
+    /// Per one-hot column, one weight per bit of its digit (low first): the link term is
+    /// `A_i(k_i, j) Z_i(k) sum_t link[t] k_(off + t)`.
+    pub link: Vec<Vec<E>>,
 }
 
 pub(crate) fn draw_batching(params: &TwistParams, mode: Mode, t: &mut BinTranscript) -> Batching {
@@ -196,11 +209,34 @@ pub(crate) fn draw_batching(params: &TwistParams, mode: Mode, t: &mut BinTranscr
             [g1, if mode.drop_orth { E::ZERO } else { g2 }]
         })
         .collect();
+    let link = params
+        .wide_columns()
+        .iter()
+        .map(|&column| {
+            let lambdas = t.challenge_exts(params.digits[wide_digit(column).1]);
+            if mode.drop_link { vec![E::ZERO; lambdas.len()] } else { lambdas }
+        })
+        .collect();
     Batching {
         read: if mode.drop_read { E::ZERO } else { E::ONE },
         write: if mode.drop_write { E::ZERO } else { g },
         wide,
+        link,
     }
+}
+
+/// The one-hot terms' share of the first sum-check's claim: `g_1 + g_2 L_A` and the batched
+/// address-bit values per column.
+pub(crate) fn wide_claim(batching: &Batching, orth_lhs: &[E], link_evals: &[E]) -> E {
+    let mut claim = E::ZERO;
+    let mut bits = link_evals.iter();
+    for ((g, &lhs), lambdas) in batching.wide.iter().zip(orth_lhs).zip(&batching.link) {
+        claim += g[0] + g[1] * lhs;
+        for &l in lambdas {
+            claim += l * *bits.next().expect("one value per digit bit");
+        }
+    }
+    claim
 }
 
 pub(crate) fn draw_orth_weights(params: &TwistParams, mode: Mode, t: &mut BinTranscript) -> Vec<E> {
@@ -220,13 +256,14 @@ pub(crate) fn draw_orth_weights(params: &TwistParams, mode: Mode, t: &mut BinTra
 fn wide_coefficients(params: &TwistParams, r_addr: &[E], rho: &[E], sigma: &[E], batching: &Batching) -> (Vec<E>, Vec<E>) {
     let d = params.d();
     let (mut lin_r, mut lin_w) = (vec![E::ZERO; d], vec![E::ZERO; d]);
-    for (&column, g) in params.wide_columns().iter().zip(&batching.wide) {
+    for ((&column, g), lambdas) in params.wide_columns().iter().zip(&batching.wide).zip(&batching.link) {
         let (write, i) = wide_digit(column);
         let range = digit_range(params, i);
         let z = (0..params.log_k).filter(|b| !range.contains(b)).fold(E::ONE, |acc, b| acc * (E::ONE + r_addr[b]));
         let x = &r_addr[range.clone()];
         let q = eq_points(&rho[range.clone()], x) * eq_points(&sigma[range], x);
-        let coef = z * (g[0] + g[1] * q);
+        let link = lambdas.iter().zip(x).fold(E::ZERO, |acc, (&l, &xb)| acc + l * xb);
+        let coef = z * (g[0] + g[1] * q + link);
         if write { lin_w[i] = coef } else { lin_r[i] = coef }
     }
     (lin_r, lin_w)
@@ -313,6 +350,31 @@ impl WideRound {
     }
 }
 
+/// `scale * [(lb + lam X) (b0 (1 + X) + b1 X) + c0 (1 + X) + c1 X]`: the round polynomial of a
+/// link term (`lb` the bound digit bits' share of the linear form, `lam X` the current bit's,
+/// `c` the unbound bits' share summed over the cube).
+#[derive(Clone, Copy)]
+struct LinkRound {
+    scale: E,
+    b0: E,
+    b1: E,
+    lb: E,
+    lam: E,
+    c0: E,
+    c1: E,
+}
+
+impl LinkRound {
+    fn outside(current: E) -> Self {
+        Self { scale: current, b0: E::ONE, b1: E::ZERO, lb: E::ONE, lam: E::ZERO, c0: E::ZERO, c1: E::ZERO }
+    }
+
+    fn eval(&self, x: E) -> E {
+        let x1 = E::ONE + x;
+        self.scale * ((self.lb + self.lam * x) * (self.b0 * x1 + self.b1 * x) + self.c0 * x1 + self.c1 * x)
+    }
+}
+
 /// Prover state of one one-hot column across the address rounds.
 struct WideState<'a> {
     addrs: &'a [u32],
@@ -323,8 +385,10 @@ struct WideState<'a> {
     q_bound: E,
     /// `prod (1 + r_b)` over the address bits before the digit.
     z_before: E,
-    /// The sum-is-one term and the orthogonality term with every variable so far bound.
-    current: [E; 2],
+    /// `sum_t link[t] r_(off + t)` over the digit bits bound so far.
+    l_bound: E,
+    /// The sum-is-one, orthogonality and link terms with every variable so far bound.
+    current: [E; 3],
 }
 
 /// The points both sides end up with, from which the output claims are assembled.
@@ -358,6 +422,15 @@ pub(crate) fn assemble_claims(params: &TwistParams, pts: &Points, proof: &TwistP
         let range = digit_range(params, wide_digit(column).1);
         claims.push(ColumnClaim { column, point: [&pts.rho[range.clone()], &pts.r2[..]].concat(), value: evals[0] });
         claims.push(ColumnClaim { column, point: [&pts.sigma[range], &pts.r2[..]].concat(), value: evals[1] });
+    }
+    let mut link_values = proof.link_evals.iter();
+    for &column in &params.wide_columns() {
+        let (write, i) = wide_digit(column);
+        for b in digit_range(params, i) {
+            let column = if write { ColumnId::WaBit(b) } else { ColumnId::RaBit(b) };
+            let value = *link_values.next().expect("one value per digit bit");
+            claims.push(ColumnClaim { column, point: pts.r_prime.clone(), value });
+        }
     }
     let words = [
         (ColumnId::Rv, &pts.r_prime),
@@ -471,13 +544,23 @@ pub(crate) fn prove_with_statement(
         })
         .collect();
 
+    let link_evals: Vec<E> = wide
+        .iter()
+        .flat_map(|&column| {
+            let (write, i) = wide_digit(column);
+            let addrs = addrs_of(write);
+            digit_range(params, i)
+                .map(|b| (0..big_t).filter(|&j| (addrs[j] >> b) & 1 == 1).fold(E::ZERO, |acc, j| acc + eqr[j]))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
     t.absorb_ext(b"twist/word-evals", &word_evals);
     t.absorb_ext(b"twist/orth-lhs", &orth_lhs);
+    t.absorb_ext(b"twist/link-evals", &link_evals);
     let batching = draw_batching(params, mode, t);
     let mut claim = batching.read * word_evals[0] + batching.write * (word_evals[1] + word_evals[2]);
-    for (g, &lhs) in batching.wide.iter().zip(&orth_lhs) {
-        claim += g[0] + g[1] * lhs;
-    }
+    claim += wide_claim(&batching, &orth_lhs, &link_evals);
 
     // ---- First sum-check, address rounds. ----
     // `read_w[j] = eq(r', j) eq(bound bits, ra_j)`, `write_w` likewise for `wa_j`, and
@@ -486,18 +569,22 @@ pub(crate) fn prove_with_statement(
     let mut write_w = eqr.clone();
     let mut write_plain = vec![E::ONE; big_t];
     let mut init_bound: Vec<E> = (0..1usize << kappa).map(|k| E::from_gf64(GF2_64(init.cell(k)))).collect();
+    let mut link_values = link_evals.iter();
     let mut wide_states: Vec<WideState> = wide
         .iter()
         .zip(&orth_lhs)
-        .map(|(&column, &lhs)| {
+        .zip(&batching.link)
+        .map(|((&column, &lhs), lambdas)| {
             let (write, digit) = wide_digit(column);
+            let link = lambdas.iter().fold(E::ZERO, |acc, &l| acc + l * *link_values.next().expect("one value per digit bit"));
             WideState {
                 addrs: addrs_of(write),
                 digit,
                 weights: Vec::new(),
                 q_bound: E::ONE,
                 z_before: E::ONE,
-                current: [E::ONE, lhs],
+                l_bound: E::ZERO,
+                current: [E::ONE, lhs, link],
             }
         })
         .collect();
@@ -533,12 +620,16 @@ pub(crate) fn prove_with_statement(
         let quad = |s: &[E; 3], x: E| s[0] + (s[0] + s[1] + s[2]) * x + s[2] * x * x;
 
         // One-hot terms.
-        let wide_rounds: Vec<[WideRound; 2]> = wide_states
+        let wide_rounds: Vec<([WideRound; 2], LinkRound)> = wide_states
             .iter_mut()
-            .map(|st| {
+            .zip(&batching.link)
+            .map(|(st, lambdas)| {
                 let range = digit_range(params, st.digit);
                 if !range.contains(&m) {
-                    return [WideRound::outside(st.current[0]), WideRound::outside(st.current[1])];
+                    return (
+                        [WideRound::outside(st.current[0]), WideRound::outside(st.current[1])],
+                        LinkRound::outside(st.current[2]),
+                    );
                 }
                 let local = m - range.start;
                 if local == 0 {
@@ -548,22 +639,30 @@ pub(crate) fn prove_with_statement(
                 let (addrs, i) = (st.addrs, st.digit);
                 let sums = bucket_sums(1 << (range.len() - local), &st.weights, |j| params.digit_of(i, addrs[j]) >> local);
                 let q_suffix = q_table(i, local + 1);
-                let (mut b, mut c) = ([E::ZERO; 2], [E::ZERO; 2]);
+                // The unbound digit bits' share of the link form, for each remaining digit value.
+                let unbound = |h: usize| {
+                    (1..range.len() - local).filter(|&u| (h >> u) & 1 == 1).fold(E::ZERO, |acc, u| acc + lambdas[local + u])
+                };
+                let (mut b, mut c, mut f) = ([E::ZERO; 2], [E::ZERO; 2], [E::ZERO; 2]);
                 for (h, &s) in sums.iter().enumerate() {
                     b[h & 1] += s;
                     c[h & 1] += s * q_suffix[h >> 1];
+                    f[h & 1] += s * unbound(h);
                 }
-                [
-                    WideRound { scale: st.z_before, b0: b[0], b1: b[1], quad: None },
-                    WideRound { scale: st.z_before * st.q_bound, b0: c[0], b1: c[1], quad: Some((rho[m], sigma[m])) },
-                ]
+                (
+                    [
+                        WideRound { scale: st.z_before, b0: b[0], b1: b[1], quad: None },
+                        WideRound { scale: st.z_before * st.q_bound, b0: c[0], b1: c[1], quad: Some((rho[m], sigma[m])) },
+                    ],
+                    LinkRound { scale: st.z_before, b0: b[0], b1: b[1], lb: st.l_bound, lam: lambdas[local], c0: f[0], c1: f[1] },
+                )
             })
             .collect();
 
         let total = |x: E| {
             let mut s = batching.read * quad(&rd, x) + batching.write * quad(&wr, x);
-            for (g, rounds) in batching.wide.iter().zip(&wide_rounds) {
-                s += g[0] * rounds[0].eval(x) + g[1] * rounds[1].eval(x);
+            for (g, (rounds, link)) in batching.wide.iter().zip(&wide_rounds) {
+                s += g[0] * rounds[0].eval(x) + g[1] * rounds[1].eval(x) + link.eval(x);
             }
             s
         };
@@ -578,11 +677,12 @@ pub(crate) fn prove_with_statement(
         scale_by_bit(&mut write_w, r, |j| (w.wa[j] >> m) & 1 == 1);
         scale_by_bit(&mut write_plain, r, |j| (w.wa[j] >> m) & 1 == 1);
         init_bound = dsig_binfield::poly::fold(&init_bound, r);
-        for (st, rounds) in wide_states.iter_mut().zip(&wide_rounds) {
-            st.current = [rounds[0].eval(r), rounds[1].eval(r)];
+        for ((st, (rounds, link)), lambdas) in wide_states.iter_mut().zip(&wide_rounds).zip(&batching.link) {
+            st.current = [rounds[0].eval(r), rounds[1].eval(r), link.eval(r)];
             let range = digit_range(params, st.digit);
             if range.contains(&m) {
                 let (addrs, i, local) = (st.addrs, st.digit, m - range.start);
+                st.l_bound += lambdas[local] * r;
                 scale_by_bit(&mut st.weights, r, |j| (params.digit_of(i, addrs[j]) >> local) & 1 == 1);
                 st.q_bound *= (E::ONE + r + rho[m]) * (E::ONE + r + sigma[m]);
                 if m + 1 == range.end {
@@ -712,6 +812,7 @@ pub(crate) fn prove_with_statement(
     let proof = TwistProof {
         word_evals,
         orth_lhs,
+        link_evals,
         main_rounds,
         ra_evals,
         wa_evals,
@@ -748,11 +849,10 @@ pub(crate) fn verify_mode(
     let sigma = t.challenge_exts(kappa);
     t.absorb_ext(b"twist/word-evals", &proof.word_evals);
     t.absorb_ext(b"twist/orth-lhs", &proof.orth_lhs);
+    t.absorb_ext(b"twist/link-evals", &proof.link_evals);
     let batching = draw_batching(params, mode, t);
     let mut claim = batching.read * proof.word_evals[0] + batching.write * (proof.word_evals[1] + proof.word_evals[2]);
-    for (g, &lhs) in batching.wide.iter().zip(&proof.orth_lhs) {
-        claim += g[0] + g[1] * lhs;
-    }
+    claim += wide_claim(&batching, &proof.orth_lhs, &proof.link_evals);
 
     // First sum-check.
     let mut point = Vec::with_capacity(kappa + tau);
@@ -843,6 +943,10 @@ pub fn claim_holds(params: &TwistParams, witness: &TwistWitness, claim: &ColumnC
             } else {
                 (0..1usize << tau).filter(|&j| params.digit_of(i, addrs[j]) == 1).fold(E::ZERO, |a, j| a + eq_cycle[j])
             }
+        }
+        ColumnId::RaBit(b) | ColumnId::WaBit(b) => {
+            let addrs = if matches!(claim.column, ColumnId::RaBit(_)) { &witness.ra } else { &witness.wa };
+            (0..1usize << tau).filter(|&j| (addrs[j] >> b) & 1 == 1).fold(E::ZERO, |a, j| a + eq_cycle[j])
         }
         ColumnId::Rv | ColumnId::Wv | ColumnId::Inc => {
             let words = match claim.column {

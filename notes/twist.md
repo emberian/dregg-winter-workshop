@@ -358,9 +358,9 @@ generic tool proved; what is missing is the Twist-specific instantiation:
    domain (field, for `TwistNodes.lean`).
 6. Round messages: done (`sumcheck_sound_terms_nodes`), with two modelling gaps. `interpAt` is
    the Lagrange formula; the Rust evaluates it with prefix and suffix products and one batched
-   inversion, and that evaluation strategy is not proved equal. The Twist crate's
-   `next_claim` restores `s(1)` as `claim + s(0)`, equal to `claim - s(0)` only in
-   characteristic 2, which is not proved.
+   inversion, and that evaluation strategy is not proved equal. (The Twist crate takes its
+   round reduction from `dsig_field::sumcheck::decode_round_evals`, which restores `s(1)` as
+   `claim - s(0)`, the form `decodeRound` models.)
 7. No Law #1 descriptor: `PiopDescriptor` describes row constraints over `Fp61` tables and has
    no construct for a characteristic-2 sum-check over a virtual polynomial.
 

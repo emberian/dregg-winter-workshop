@@ -12,7 +12,7 @@ use dsig_field::sumcheck::bind;
 
 use crate::params::{ColumnClaim, ColumnId, Init, TwistParams};
 use crate::protocol::{
-    Mode, Points, TwistProof, assemble_claims, bind_statement, digit_range, draw_batching, draw_orth_weights, lane_sums,
+    Mode, Points, TwistProof, assemble_claims, wide_claim, bind_statement, digit_range, draw_batching, draw_orth_weights, lane_sums,
     prove_lanes, wide_digit, word_of_lanes,
 };
 use crate::sumcheck::{E, dense_round, lt_table_first_boolean, lt_table_second_boolean, round_step};
@@ -25,6 +25,10 @@ use crate::witness::TwistWitness;
 pub(crate) struct Dense {
     pub ra: Vec<Vec<bool>>,
     pub wa: Vec<Vec<bool>>,
+    /// Binary address bits, `ra_bits[b][j]` (all `log_k` bits; only those of one-hot digits are
+    /// columns of the argument).
+    pub ra_bits: Vec<Vec<bool>>,
+    pub wa_bits: Vec<Vec<bool>>,
     pub rv: Vec<u64>,
     pub wv: Vec<u64>,
     pub inc: Vec<u64>,
@@ -44,7 +48,16 @@ impl Dense {
                 })
                 .collect()
         };
-        Self { ra: digits(&w.ra), wa: digits(&w.wa), rv: w.rv.clone(), wv: w.wv.clone(), inc: w.inc.clone() }
+        let bits = |addrs: &[u32]| (0..params.log_k).map(|b| addrs.iter().map(|&a| (a >> b) & 1 == 1).collect()).collect();
+        Self {
+            ra: digits(&w.ra),
+            wa: digits(&w.wa),
+            ra_bits: bits(&w.ra),
+            wa_bits: bits(&w.wa),
+            rv: w.rv.clone(),
+            wv: w.wv.clone(),
+            inc: w.inc.clone(),
+        }
     }
 
     fn digit(&self, column: ColumnId) -> &[bool] {
@@ -67,6 +80,8 @@ impl Dense {
                     mle_eval(&to_field(&address_bit), &claim.point)
                 }
             }
+            ColumnId::RaBit(b) => mle_eval(&to_field(&self.ra_bits[b]), &claim.point),
+            ColumnId::WaBit(b) => mle_eval(&to_field(&self.wa_bits[b]), &claim.point),
             ColumnId::Rv | ColumnId::Wv | ColumnId::Inc => {
                 let words = match claim.column {
                     ColumnId::Rv => &self.rv,
@@ -130,13 +145,20 @@ pub(crate) fn reference_prove(
             (0..big_t).fold(E::ZERO, |acc, j| acc + eqr[j] * a[j] * b[j])
         })
         .collect();
+    let link_evals: Vec<E> = wide
+        .iter()
+        .flat_map(|&column| {
+            let (write, i) = wide_digit(column);
+            let bits = if write { &cols.wa_bits } else { &cols.ra_bits };
+            digit_range(params, i).map(|b| mle_eval(&to_field(&bits[b]), &r_prime)).collect::<Vec<_>>()
+        })
+        .collect();
     t.absorb_ext(b"twist/word-evals", &word_evals);
     t.absorb_ext(b"twist/orth-lhs", &orth_lhs);
+    t.absorb_ext(b"twist/link-evals", &link_evals);
     let batching = draw_batching(params, mode, t);
     let mut claim = batching.read * word_evals[0] + batching.write * (word_evals[1] + word_evals[2]);
-    for (g, &lhs) in batching.wide.iter().zip(&orth_lhs) {
-        claim += g[0] + g[1] * lhs;
-    }
+    claim += wide_claim(&batching, &orth_lhs, &link_evals);
 
     // `Val(k, j) = Init(k) + sum over earlier cycles of wa(k, j') inc(j')`, straight from the definition.
     let write_indicator = |k: usize, j: usize| (0..d).all(|i| digit_bit(ColumnId::Wa(i), k, j));
@@ -166,6 +188,14 @@ pub(crate) fn reference_prove(
         tables.push(over(&|k, _| eq_rho[digit_of(k)]));
         tables.push(over(&|k, _| eq_sigma[digit_of(k)]));
     }
+    // The link form `sum_t link[t] k_(off + t)` per one-hot column.
+    let link_base = tables.len();
+    for (&column, lambdas) in wide.iter().zip(&batching.link) {
+        let range = digit_range(params, wide_digit(column).1);
+        tables.push(over(&|k, _| {
+            range.clone().zip(lambdas).filter(|&(b, _)| (k >> b) & 1 == 1).fold(E::ZERO, |acc, (_, &l)| acc + l)
+        }));
+    }
     let digit_slot = |column: ColumnId| match column {
         ColumnId::Ra(i) => 2 + i,
         ColumnId::Wa(i) => 2 + d + i,
@@ -176,7 +206,7 @@ pub(crate) fn reference_prove(
         let mut s = (batching.read * product(&v[2..2 + d]) + batching.write * product(&v[2 + d..2 + 2 * d])) * v[1];
         for (a, (&column, g)) in wide.iter().zip(&batching.wide).enumerate() {
             let (z, q) = (v[wide_base + 3 * a], v[wide_base + 3 * a + 1] * v[wide_base + 3 * a + 2]);
-            s += v[digit_slot(column)] * z * (g[0] + g[1] * q);
+            s += v[digit_slot(column)] * z * (g[0] + g[1] * q + v[link_base + a]);
         }
         v[0] * s
     };
@@ -255,6 +285,7 @@ pub(crate) fn reference_prove(
     let proof = TwistProof {
         word_evals,
         orth_lhs,
+        link_evals,
         main_rounds,
         ra_evals,
         wa_evals,
