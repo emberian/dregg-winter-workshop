@@ -27,9 +27,10 @@ stages between the inner protocol and the lattice opening.
 4. **Composition** (§6–§7). `two_stage_bad_le` adds the errors of two stages whose second bad
    set may depend on the first challenge. `wrap_sound` is the bridge composed with a contract for
    the inner protocol; `wrap_two_stage_sound` adds the batching of several claims by powers of
-   `γ` (`Dsig.Spine.batch_bad_challenges_le`) in front of it: if the relation fails, at most
-   `(K_b - 1) · |S₂| + |S₁| · (K - 1)` of the challenge pairs `(γ, η) ∈ S₁ × S₂` let both stages
-   pass.
+   `γ` (`Dsig.Spine.batch_bad_challenges_le`) in front of it, with the bridge's rows and counts
+   depending on `γ` and on the history `ρ` between the two challenges: if the relation fails, the
+   fraction of triples `(γ, ρ, η)` that let both stages pass is at most
+   `(K_b - 1) / |S₁| + (K - 1) / |S₂|`.
 
 ## What is assumed and not proved here
 
@@ -427,59 +428,106 @@ theorem wrap_sound (q : Nat)
 
 variable {F : Type} [LawfulIntegralDomain F] [DecidableEq F]
 
+/-- A predicate on the first component holds on `|filter| · |S₂|` of the pairs. -/
+theorem filter_pairs_fst_length {A B : Type} (p : A → Bool) (S₂ : List B) : ∀ (S₁ : List A),
+    ((pairs S₁ S₂).filter fun ab => p ab.1).length = (S₁.filter p).length * S₂.length
+  | [] => by simp [pairs]
+  | a :: S₁ => by
+    rw [pairs_cons, List.filter_append, List.length_append, filter_map_pair_length,
+      filter_pairs_fst_length p S₂ S₁]
+    cases hp : p a with
+    | true =>
+      have hall : (S₂.filter fun _ => p a) = S₂ := List.filter_eq_self.mpr fun _ _ => hp
+      have hf : ((a :: S₁).filter p).length = (S₁.filter p).length + 1 := by simp [hp]
+      rw [hall, hf, Nat.add_mul, Nat.one_mul]
+      omega
+    | false =>
+      have hnone : (S₂.filter fun _ => p a) = [] := List.filter_eq_nil_iff.mpr fun _ _ => by simp [hp]
+      have hf : ((a :: S₁).filter p).length = (S₁.filter p).length := by simp [hp]
+      rw [hnone, hf]
+      simp
+
 /-- **Batching and bridge composed.** Stage 1 batches the inner protocol's claims on the table
-by powers of `γ ∈ F`: `claimed` are the claimed values and `truth` the table's. Stage 2 is the
-bridge, whose counts `counts γ` the prover chooses after `γ`. `Check γ` is the verifier's
-`GF(2^320)` check after stage 1 (in the implementation: the sumcheck's final check together with
-`Σ_v β_v S_v = value`), and `link` is its contract: on the table's true parities it implies the
-batched identity. `inner` is the inner protocol's contract. If the relation fails, then among
-the pairs `(γ, η) ∈ S₁ × S₂` at most `(K_b - 1) · |S₂| + |S₁| · (K - 1)` let the verifier's check
-pass on the claimed counts and the linear form hold. -/
-theorem wrap_two_stage_sound (q : Nat)
+by powers of `γ ∈ F`: `claimed` are the claimed values and `truth` the table's. Everything after
+`γ` and before the bridge's challenge is the history `ρ : P` (in the implementation: the batch
+sumcheck's challenges, which fix the point `r` and with it the bridge's rows). Stage 2 is the
+bridge: its rows `rows γ ρ` and the prover's counts `counts γ ρ` both depend on the history, and
+there are `K` equations in every history. `Check γ ρ` is the verifier's `GF(2^320)` check (the
+sumcheck's final check together with `Σ_v β_v S_v = value`), and `link` is its contract: on the
+table's true parities it implies the batched identity. `inner` is the inner protocol's contract.
+
+If the relation fails, then among the triples `((γ, ρ), η) ∈ (S₁ × Sρ) × S₂` at most
+`(K_b - 1) · |Sρ| · |S₂| + |S₁| · |Sρ| · (K - 1)` let the verifier's check pass on the claimed
+counts and the linear form hold: as a fraction of all triples, `(K_b - 1) / |S₁| + (K - 1) / |S₂|`. -/
+theorem wrap_two_stage_sound {P : Type} (q K : Nat)
     (hchar : ∀ a b : Nat, a < q → b < q → (castNat a : R) = castNat b → a = b)
-    (rows : List (List Bool)) (bs : List Bool) (counts : F → List Nat)
-    (hlen : ∀ γ, (counts γ).length = rows.length)
-    (hrow : ∀ es ∈ rows, es.length < q) (hc : ∀ γ, ∀ c ∈ counts γ, c < q)
+    (bs : List Bool) (rows : F → P → List (List Bool)) (counts : F → P → List Nat)
+    (hK : ∀ γ ρ, (rows γ ρ).length = K)
+    (hlen : ∀ γ ρ, (counts γ ρ).length = K)
+    (hrow : ∀ γ ρ, ∀ es ∈ rows γ ρ, es.length < q) (hc : ∀ γ ρ, ∀ c ∈ counts γ ρ, c < q)
     (claimed truth : List F) (hclen : claimed.length = truth.length)
-    (Check : F → List Bool → Prop) [∀ γ ps, Decidable (Check γ ps)] (Rel : Prop)
-    (link : ∀ γ, Check γ (rows.map fun es => gf2BitDot es bs) → rlc γ truth = rlc γ claimed)
+    (Check : F → P → List Bool → Prop) [∀ γ ρ ps, Decidable (Check γ ρ ps)] (Rel : Prop)
+    (link : ∀ γ ρ, Check γ ρ ((rows γ ρ).map fun es => gf2BitDot es bs) →
+      rlc γ truth = rlc γ claimed)
     (inner : claimed = truth → Rel)
-    (failed : ¬ Rel) (S₁ : List F) (hS₁ : S₁.Nodup) (S₂ : List R) (hS₂ : S₂.Nodup) :
-    ((pairs S₁ S₂).filter fun ab =>
-        decide (rlc ab.1 truth = rlc ab.1 claimed) ||
-          (decide (Check ab.1 ((counts ab.1).map fun c => decide (c % 2 = 1))) &&
-            decide (FormHolds ab.2 rows bs (counts ab.1)))).length
-      ≤ (claimed.length - 1) * S₂.length + S₁.length * (rows.length - 1) := by
+    (failed : ¬ Rel) (S₁ : List F) (hS₁ : S₁.Nodup) (Sρ : List P) (S₂ : List R) (hS₂ : S₂.Nodup) :
+    ((pairs (pairs S₁ Sρ) S₂).filter fun x =>
+        decide (rlc x.1.1 truth = rlc x.1.1 claimed) ||
+          (decide (Check x.1.1 x.1.2 ((counts x.1.1 x.1.2).map fun c => decide (c % 2 = 1))) &&
+            decide (FormHolds x.2 (rows x.1.1 x.1.2) bs (counts x.1.1 x.1.2)))).length
+      ≤ (claimed.length - 1) * Sρ.length * S₂.length + S₁.length * Sρ.length * (K - 1) := by
   have hne : claimed ≠ truth := fun h => failed (inner h)
   have h1 := batch_bad_challenges_le claimed truth hclen hne S₁ hS₁
-  have h2 := two_stage_bad_le S₂ (fun γ => decide (rlc γ truth = rlc γ claimed))
-    (fun γ η => decide (Check γ ((counts γ).map fun c => decide (c % 2 = 1))) &&
-      decide (FormHolds η rows bs (counts γ)))
-    (rows.length - 1) S₁ (by
-      intro γ _ hγ
+  have h2 := two_stage_bad_le S₂ (fun gp : F × P => decide (rlc gp.1 truth = rlc gp.1 claimed))
+    (fun gp η => decide (Check gp.1 gp.2 ((counts gp.1 gp.2).map fun c => decide (c % 2 = 1))) &&
+      decide (FormHolds η (rows gp.1 gp.2) bs (counts gp.1 gp.2)))
+    (K - 1) (pairs S₁ Sρ) (by
+      intro gp _ hγ
+      obtain ⟨γ, ρ⟩ := gp
       have hfalse : ¬ rlc γ truth = rlc γ claimed := of_decide_eq_false hγ
-      by_cases hchk : Check γ ((counts γ).map fun c => decide (c % 2 = 1))
+      by_cases hchk : Check γ ρ ((counts γ ρ).map fun c => decide (c % 2 = 1))
       · have hfilter : (S₂.filter fun η =>
-            decide (Check γ ((counts γ).map fun c => decide (c % 2 = 1))) &&
-              decide (FormHolds η rows bs (counts γ))) =
-            S₂.filter fun η => decide (FormHolds η rows bs (counts γ)) := by
+            decide (Check γ ρ ((counts γ ρ).map fun c => decide (c % 2 = 1))) &&
+              decide (FormHolds η (rows γ ρ) bs (counts γ ρ))) =
+            S₂.filter fun η => decide (FormHolds η (rows γ ρ) bs (counts γ ρ)) := by
           apply List.filter_congr
           intro η _
           simp [hchk]
+        show (S₂.filter fun η =>
+            decide (Check γ ρ ((counts γ ρ).map fun c => decide (c % 2 = 1))) &&
+              decide (FormHolds η (rows γ ρ) bs (counts γ ρ))).length ≤ K - 1
         rw [hfilter]
-        rcases bridge_sound q hchar rows bs (counts γ) (hlen γ) hrow (hc γ) S₂ hS₂ with h | h
-        · exact h
-        · exact absurd (link γ (h ▸ hchk)) hfalse
+        rcases bridge_sound q hchar (rows γ ρ) bs (counts γ ρ) ((hlen γ ρ).trans (hK γ ρ).symm)
+          (hrow γ ρ) (hc γ ρ) S₂ hS₂ with h | h
+        · rw [hK γ ρ] at h
+          exact h
+        · exact absurd (link γ ρ (h ▸ hchk)) hfalse
       · have hnone : (S₂.filter fun η =>
-            decide (Check γ ((counts γ).map fun c => decide (c % 2 = 1))) &&
-              decide (FormHolds η rows bs (counts γ))) = [] := by
+            decide (Check γ ρ ((counts γ ρ).map fun c => decide (c % 2 = 1))) &&
+              decide (FormHolds η (rows γ ρ) bs (counts γ ρ))) = [] := by
           apply List.filter_eq_nil_iff.mpr
           intro η _
           simp [hchk]
+        show (S₂.filter fun η =>
+            decide (Check γ ρ ((counts γ ρ).map fun c => decide (c % 2 = 1))) &&
+              decide (FormHolds η (rows γ ρ) bs (counts γ ρ))).length ≤ K - 1
         rw [hnone]
         exact Nat.zero_le _)
-  have hmul : (S₁.filter fun γ => decide (rlc γ truth = rlc γ claimed)).length * S₂.length
-      ≤ (claimed.length - 1) * S₂.length := Nat.mul_le_mul_right _ h1
+  have hbad1 : ((pairs S₁ Sρ).filter fun gp : F × P =>
+      decide (rlc gp.1 truth = rlc gp.1 claimed)).length
+      = (S₁.filter fun γ => decide (rlc γ truth = rlc γ claimed)).length * Sρ.length :=
+    filter_pairs_fst_length (fun γ => decide (rlc γ truth = rlc γ claimed)) Sρ S₁
+  have hpl : (pairs S₁ Sρ).length = S₁.length * Sρ.length := by
+    have h := filter_pairs_fst_length (fun _ : F => true) Sρ S₁
+    have e1 : (pairs S₁ Sρ).filter (fun _ => true) = pairs S₁ Sρ :=
+      List.filter_eq_self.mpr fun _ _ => rfl
+    have e2 : S₁.filter (fun _ => true) = S₁ := List.filter_eq_self.mpr fun _ _ => rfl
+    rw [e1, e2] at h
+    exact h
+  rw [hbad1, hpl] at h2
+  have hmul : (S₁.filter fun γ => decide (rlc γ truth = rlc γ claimed)).length * Sρ.length * S₂.length
+      ≤ (claimed.length - 1) * Sρ.length * S₂.length :=
+    Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ h1)
   exact Nat.le_trans h2 (Nat.add_le_add_right hmul _)
 
 end Compose
