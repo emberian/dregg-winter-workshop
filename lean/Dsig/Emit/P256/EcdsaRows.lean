@@ -607,6 +607,212 @@ theorem ec_acc {ν : String → Int} (hg : GatesZ ν c.ecGates) (j : Nat) (hj : 
   simp only [eqG, evalZ, evalZAdd, evalZMul, col, Int.mul_one, Int.add_zero] at ga gb
   exact ⟨Int.dvd_iff_emod_eq_zero.mpr ga, Int.dvd_iff_emod_eq_zero.mpr gb⟩
 
+/-! ## `fin` and `key` -/
+
+theorem lval_inj {B : Int} (hB : 0 < B) : ∀ xs ys : List Int, xs.length = ys.length →
+    (∀ x ∈ xs, 0 ≤ x ∧ x < B) → (∀ y ∈ ys, 0 ≤ y ∧ y < B) → lval B xs = lval B ys → xs = ys
+  | [], [], _, _, _, _ => rfl
+  | [], _ :: _, h, _, _, _ => by simp at h
+  | _ :: _, [], h, _, _, _ => by simp at h
+  | x :: xs, y :: ys, hl, hx, hy, h => by
+    simp only [lval] at h
+    have hx0 := hx x List.mem_cons_self
+    have hy0 := hy y List.mem_cons_self
+    have e1 : (x + B * lval B xs) % B = x := by
+      rw [Int.add_mul_emod_self_left]; exact Int.emod_eq_of_lt hx0.1 hx0.2
+    have e2 : (y + B * lval B ys) % B = y := by
+      rw [Int.add_mul_emod_self_left]; exact Int.emod_eq_of_lt hy0.1 hy0.2
+    have hxy : x = y := by rw [← e1, ← e2, h]
+    subst hxy
+    have : B * lval B xs = B * lval B ys := by omega
+    have := Int.eq_of_mul_eq_mul_left (by omega) this
+    rw [lval_inj hB xs ys (by simpa using hl) (fun z hz => hx z (List.mem_cons_of_mem _ hz))
+      (fun z hz => hy z (List.mem_cons_of_mem _ hz)) this]
+
+theorem lval_zeros (B : Int) : ∀ xs : List Int, (∀ x ∈ xs, x = 0) → lval B xs = 0
+  | [], _ => rfl
+  | x :: xs, h => by
+    simp only [lval, h x List.mem_cons_self, lval_zeros B xs (fun z hz => h z (List.mem_cons_of_mem _ hz))]
+    simp
+
+theorem B_cast : (c.cfg.B : Int) = (2 : Int) ^ c.cfg.W := by
+  unfold LimbCfg.B; rw [Int.natCast_pow]; rfl
+
+/-- The integer content of row `0` of `fin`. -/
+structure FinFacts (ν : String → Int) : Prop where
+  n1 : c.val ν "s" * c.val ν "w" = 1 + c.valQ ν "qa" * c.C.n
+  n2 : c.val ν "e" * c.val ν "w" = c.val ν "u1" + c.valQ ν "qb" * c.C.n
+  n3 : c.val ν "xc" * c.val ν "w" = c.val ν "u2" + c.valQ ν "qc" * c.C.n
+  r1 : c.val ν "u1" + c.val ν "zu1" + 1 = c.C.n
+  r2 : c.val ν "u2" + c.val ν "zu2" + 1 = c.C.n
+  fx : c.val ν "xr" = c.val ν "xc" + ν (limbCol "kf" 0) * c.C.p
+  s0 : 0 ≤ c.val ν "s"
+  w0 : 0 ≤ c.val ν "w"
+  u10 : 0 ≤ c.val ν "u1"
+  u20 : 0 ≤ c.val ν "u2"
+  zu10 : 0 ≤ c.val ν "zu1"
+  zu20 : 0 ≤ c.val ν "zu2"
+  qa0 : 0 ≤ c.valQ ν "qa"
+  kf0 : 0 ≤ ν (limbCol "kf" 0)
+  bits1 : ∀ k ∈ bitCols "u1" c.nbits, ν k = 0 ∨ ν k = 1
+  bits2 : ∀ k ∈ bitCols "u2" c.nbits, ν k = 0 ∨ ν k = 1
+  pack1 : c.val ν "u1" = lval 2 ((bitCols "u1" c.nbits).map ν)
+  pack2 : c.val ν "u2" = lval 2 ((bitCols "u2" c.nbits).map ν)
+
+theorem fin_row (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.finGates)
+    (he : (c.num "e").Ok ν) (hxr : (c.num "xr").Ok ν) (hxc : (c.num "xc").Ok ν) : c.FinFacts ν := by
+  unfold finGates at hg
+  have hbool := hg.left.left
+  have hnum := hg.left.right
+  have hslots := hg.right
+  have hbits := bool_sound hν hbool
+  have nb : ∀ {nm : String} {l n : Nat}, (nm, l, n) ∈ c.finNums →
+      (∀ k ∈ bitCols nm n, ν k = 0 ∨ ν k = 1) ∧ (∀ k ∈ limbCols nm l, 0 ≤ ν k ∧ ν k < 2 ^ c.cfg.W) ∧
+      (n ≤ c.cfg.W * l → lval ((2 : Int) ^ c.cfg.W) ((limbCols nm l).map ν) = lval 2 ((bitCols nm n).map ν)) :=
+    fun {nm l n} hmem =>
+      have hb : ∀ k ∈ bitCols nm n, ν k = 0 ∨ ν k = 1 := fun k hk =>
+        hbits k (List.mem_append_left _ (List.mem_flatMap.mpr ⟨(nm, l, n), hmem, hk⟩))
+      ⟨hb, c.num_of_bits hwf hν hmem hb hnum⟩
+  have m : ∀ nm, (nm, c.L, c.nbits) ∈ c.finNums → (c.num nm).Ok ν := fun nm hm =>
+    c.num_ok_of_lt (nb hm).2.1
+  have mq : ∀ nm, (nm, c.Lq, c.qbits) ∈ c.finNums → (c.numQ nm).Ok ν := fun nm hm =>
+    c.num_ok_of_lt (nb hm).2.1
+  have hs := m "s" (by simp [finNums])
+  have hw := m "w" (by simp [finNums])
+  have hu1 := m "u1" (by simp [finNums])
+  have hu2 := m "u2" (by simp [finNums])
+  have hz1 := m "zu1" (by simp [finNums])
+  have hz2 := m "zu2" (by simp [finNums])
+  have hqa := mq "qa" (by simp [finNums])
+  have hqb := mq "qb" (by simp [finNums])
+  have hqc := mq "qc" (by simp [finNums])
+  have hkf : (c.small "kf").Ok ν := by
+    have hmem : ("kf", 1, c.kBits) ∈ c.finNums := by simp [finNums]
+    have h := (nb hmem).2.2 (by have := hwf.hkBits; simp; omega)
+    have hl := lval_bits_lt (bitCols "kf" c.kBits) (nb hmem).1
+    simp only [limbCols, List.range_one, List.map_cons, List.map_nil, lval, Int.mul_zero,
+      Int.add_zero, bitCols, List.length_map, List.length_range, List.map_map] at h hl
+    have h1 : 1 ≤ 2 ^ c.kBits := Nat.one_le_two_pow
+    refine ⟨?_, ?_⟩
+    · show 0 ≤ ν (limbCol "kf" 0)
+      rw [h]; exact hl.1
+    · show ν (limbCol "kf" 0) ≤ ((2 ^ c.kBits - 1 : Nat) : Int)
+      have hp : (2 : Int) ^ c.kBits = ((2 ^ c.kBits : Nat) : Int) := by norm_cast
+      rw [h]; omega
+  have sl : ∀ S ∈ c.finSlots, S.lhs.Ok ν → S.rhs.Ok ν → lval c.cfg.B (S.lhs.ev ν) = lval c.cfg.B (S.rhs.ev ν) :=
+    fun S hS hl hr => slot_sound c.cfg S finT ν (hwf.hfitF S hS) hl hr
+      (fun k hk => hbits k (List.mem_append_right _ (List.mem_flatMap.mpr ⟨S, hS, hk⟩)))
+      (gatesZ_of_mem hslots (c.slotGates_sub hS))
+  have h1 := sl c.n1 (by simp [finSlots]) ⟨hs, hw⟩ ⟨trivial, hqa, trivial⟩
+  have h2 := sl c.n2 (by simp [finSlots]) ⟨he, hw⟩ ⟨hu1, hqb, trivial⟩
+  have h3 := sl c.n3 (by simp [finSlots]) ⟨hxc, hw⟩ ⟨hu2, hqc, trivial⟩
+  have h4 := sl (c.ltSlot "ru1" "u1" "zu1" c.pN) (by simp [finSlots]) ⟨⟨hu1, hz1⟩, trivial⟩ trivial
+  have h5 := sl (c.ltSlot "ru2" "u2" "zu2" c.pN) (by simp [finSlots]) ⟨⟨hu2, hz2⟩, trivial⟩ trivial
+  have h6 := sl c.fx (by simp [finSlots]) hxr ⟨hxc, hkf, trivial⟩
+  simp only [n1, n2, n3, ltSlot, fx, PX.ev, SX.ev, small, lval_ladd, lval_lmul, lval_lscale,
+    lval_num, lval_numQ, pP_val c hwf, pN_val c hwf, lval_one] at h1 h2 h3 h4 h5 h6
+  have pk : ∀ nm, (nm, c.L, c.nbits) ∈ c.finNums → c.val ν nm = lval 2 ((bitCols nm c.nbits).map ν) :=
+    fun nm hm => by
+      unfold val; rw [B_cast]; exact (nb hm).2.2 (by unfold nbits; omega)
+  exact ⟨by grind, by grind, by grind, by grind, by grind, by grind, c.val_nonneg hs, c.val_nonneg hw,
+    c.val_nonneg hu1, c.val_nonneg hu2, c.val_nonneg hz1, c.val_nonneg hz2, c.valQ_nonneg hqa, hkf.1,
+    (nb (show ("u1", c.L, c.nbits) ∈ c.finNums by simp [finNums])).1,
+    (nb (show ("u2", c.L, c.nbits) ∈ c.finNums by simp [finNums])).1,
+    pk "u1" (by simp [finNums]), pk "u2" (by simp [finNums])⟩
+
+/-- The integer content of row `0` of `key`. -/
+structure KeyFacts (ν : String → Int) : Prop where
+  rxc : c.val ν "xc" + c.val ν "zxc" + 1 = c.C.p
+  rqx : c.val ν "qx" + c.val ν "zqx" + 1 = c.C.p
+  rqy : c.val ν "qy" + c.val ν "zqy" + 1 = c.C.p
+  c1 : c.val ν "qx" * c.val ν "qx" = c.val ν "t" + c.valQ ν "qd" * c.C.p
+  c2 : c.val ν "qy" * c.val ν "qy" + c.offQ * c.C.p =
+    c.val ν "t" * c.val ν "qx" + c.C.a * c.val ν "qx" + c.C.b + c.valQ ν "qe" * c.C.p
+  ne0 : c.val ν "xc" ≠ 0
+  nen : c.val ν "xc" ≠ c.C.n
+  xc : (c.num "xc").Ok ν
+  xc0 : 0 ≤ c.val ν "xc"
+  zxc0 : 0 ≤ c.val ν "zxc"
+  zqx0 : 0 ≤ c.val ν "zqx"
+  zqy0 : 0 ≤ c.val ν "zqy"
+  t0 : 0 ≤ c.val ν "t"
+
+theorem key_ne (hwf : c.WF) {ν : String → Int} (hν : InRange ν) {nm wit : String} {m : Nat}
+    (hm : m < c.cfg.B ^ c.L) (hlive : ν "live" = 1) (hxc : (c.num "xc").Ok ν)
+    (hg : evalZ ν (c.neGate nm wit m).expr % (p61 : Int) = 0) : c.val ν "xc" ≠ m := by
+  intro he
+  have hl : (limbCols "xc" c.L).map ν = (digits c.B c.L m).map Int.ofNat := by
+    have hB : (0 : Int) < c.cfg.B := by have := hwf.hB0; omega
+    refine lval_inj hB _ _ (by simp [limbCols, digits_length]) (fun x hx => ?_) (fun y hy => ?_) ?_
+    · obtain ⟨k, hk, rfl⟩ := List.mem_map.mp hx
+      have := hxc k hk
+      have h1 : 1 ≤ c.cfg.B := hwf.hB0
+      exact ⟨this.1, by unfold B at this; omega⟩
+    · obtain ⟨k, hk, rfl⟩ := List.mem_map.mp hy
+      have : k < c.cfg.B := digits_lt _ hwf.hB0 _ _ k hk
+      exact ⟨Int.natCast_nonneg _, Int.ofNat_lt.mpr this⟩
+    · unfold val at he; rw [he, lval_cast]; exact congrArg _ (lvalN_digits c.cfg.B c.L m hm).symm
+  have hz : ∀ i < c.L, ν (limbCol "xc" i) = (((digits c.B c.L m).getD i 0 : Nat) : Int) := by
+    intro i hi
+    have h1 := congrArg (fun l => l[i]?) hl
+    simp only [limbCols, List.getElem?_map, List.getElem?_range hi] at h1
+    have hl' : i < (digits c.B c.L m).length := by rw [digits_length]; exact hi
+    rw [List.getElem?_eq_getElem hl'] at h1
+    simp only [Option.map_some, Option.some.injEq] at h1
+    rw [h1, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hl']; rfl
+  have hS : evalZ ν (elval 1 ((List.range c.L).map fun i =>
+      .mul [.sub (lc "xc" i) (.const ((digits c.B c.L m).getD i 0)), lc wit i])) = 0 := by
+    rw [evalZ_elval]
+    apply lval_zeros
+    intro x hx
+    obtain ⟨e, he', rfl⟩ := List.mem_map.mp hx
+    obtain ⟨i, hi, rfl⟩ := List.mem_map.mp he'
+    simp only [evalZ, evalZMul, lc, hz i (List.mem_range.mp hi), Int.sub_self, Int.zero_mul]
+  simp only [neGate, evalZ, evalZMul, col, hlive, hS] at hg
+  rw [p61_cast] at hg
+  omega
+
+theorem key_row (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.keyGates)
+    (hlive : ν "live" = 1) (hqx : (c.num "qx").Ok ν) (hqy : (c.num "qy").Ok ν) : c.KeyFacts ν := by
+  unfold keyGates at hg
+  have hbool := hg.left.left.left
+  have hnum := hg.left.left.right
+  have hne := hg.left.right
+  have hslots := hg.right
+  have hbits := bool_sound hν hbool
+  have nb : ∀ {nm : String} {l n : Nat}, (nm, l, n) ∈ c.keyNums →
+      (∀ k ∈ limbCols nm l, 0 ≤ ν k ∧ ν k < 2 ^ c.cfg.W) :=
+    fun {nm l n} hmem =>
+      (c.num_of_bits hwf hν hmem (fun k hk =>
+        hbits k (List.mem_append_left _ (List.mem_flatMap.mpr ⟨(nm, l, n), hmem, hk⟩))) hnum).1
+  have m : ∀ nm, (nm, c.L, c.nbits) ∈ c.keyNums → (c.num nm).Ok ν := fun nm hm => c.num_ok_of_lt (nb hm)
+  have mq : ∀ nm, (nm, c.Lq, c.qbits) ∈ c.keyNums → (c.numQ nm).Ok ν := fun nm hm => c.num_ok_of_lt (nb hm)
+  have hxc := m "xc" (by simp [keyNums])
+  have hzxc := m "zxc" (by simp [keyNums])
+  have ht := m "t" (by simp [keyNums])
+  have hzqx := m "zqx" (by simp [keyNums])
+  have hzqy := m "zqy" (by simp [keyNums])
+  have hqd := mq "qd" (by simp [keyNums])
+  have hqe := mq "qe" (by simp [keyNums])
+  have sl : ∀ S ∈ c.keySlots, S.lhs.Ok ν → S.rhs.Ok ν → lval c.cfg.B (S.lhs.ev ν) = lval c.cfg.B (S.rhs.ev ν) :=
+    fun S hS hl hr => slot_sound c.cfg S keyT ν (hwf.hfitK S hS) hl hr
+      (fun k hk => hbits k (List.mem_append_right _ (List.mem_flatMap.mpr ⟨S, hS, hk⟩)))
+      (gatesZ_of_mem hslots (c.slotGates_sub hS))
+  have h1 := sl (c.ltSlot "rxc" "xc" "zxc" c.pP) (by simp [keySlots]) ⟨⟨hxc, hzxc⟩, trivial⟩ trivial
+  have h2 := sl (c.ltSlot "rqx" "qx" "zqx" c.pP) (by simp [keySlots]) ⟨⟨hqx, hzqx⟩, trivial⟩ trivial
+  have h3 := sl (c.ltSlot "rqy" "qy" "zqy" c.pP) (by simp [keySlots]) ⟨⟨hqy, hzqy⟩, trivial⟩ trivial
+  have h4 := sl c.c1 (by simp [keySlots]) ⟨hqx, hqx⟩ ⟨ht, hqd, trivial⟩
+  have h5 := sl c.c2 (by simp [keySlots]) ⟨⟨hqy, hqy⟩, trivial⟩ ⟨⟨⟨⟨ht, hqx⟩, trivial, hqx⟩, trivial⟩, hqe, trivial⟩
+  simp only [c1, c2, ltSlot, PX.ev, lval_ladd, lval_lmul, lval_num, lval_numQ, pP_val c hwf, lval_one,
+    offP_val c hwf, lval_constN c ν (Nat.lt_trans hwf.ha hwf.hpL),
+    lval_constN c ν (Nat.lt_trans hwf.hb hwf.hpL)] at h1 h2 h3 h4 h5
+  have g0 := hne _ (List.mem_cons_self)
+  have gn := hne _ (List.mem_cons_of_mem _ List.mem_cons_self)
+  exact ⟨by grind, by grind, by grind, by grind, by grind,
+    by exact_mod_cast c.key_ne hwf hν (Nat.lt_of_le_of_lt (Nat.zero_le _) hwf.hpL) hlive hxc g0,
+    c.key_ne hwf hν hwf.hnL hlive hxc gn, hxc, c.val_nonneg hxc, c.val_nonneg hzxc, c.val_nonneg hzqx,
+    c.val_nonneg hzqy, c.val_nonneg ht⟩
+
 end ECfg
 
 end Dsig.Emit.P256
