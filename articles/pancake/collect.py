@@ -10,7 +10,9 @@ direct parents.  The ancestor closure of the root theories is written to
 OUTDIR in a parents-first order: <thy>.ot.art.xz for each theory that has an
 article next to its script, plus ORDER (one file name per line, the order to
 link them in) and MANIFEST.tsv (theory, tree-relative path, lines, sha256 of
-the uncompressed article).  Theories without an article (the primitive theory
+the uncompressed article, and the theory's id: the SHA-1 of its .dat, which
+is what its children record).  Every parent edge walked is checked against
+that id, so a closure mixing theories from different builds is refused.  Theories without an article (the primitive theory
 min, and any theory the logging kernel did not log) are listed in MISSING, and
 on stderr; nothing is invented for them.
 
@@ -25,7 +27,7 @@ import re
 import sys
 
 HEADER = re.compile(r'\(theory\s*\(\s*"([^"]+)"((?:\s*\("[^"]+"\s*\.\s*"[0-9a-f]*"\))*)\s*\)')
-PARENT = re.compile(r'\("([^"]+)"\s*\.\s*"[0-9a-f]*"\)')
+PARENT = re.compile(r'\("([^"]+)"\s*\.\s*"([0-9a-f]*)"\)')
 
 
 # HOL4's primitive theory: it has no script, no .dat and no article.
@@ -47,12 +49,15 @@ def index(trees):
                 if not m:
                     sys.exit(f'cannot parse theory header of {path}')
                 name = m.group(1)
+                # (parent, SHA-1 of the parent's .dat file when this one was written)
                 parents = PARENT.findall(m.group(2))
+                with open(path, 'rb') as h:
+                    dat_sha1 = hashlib.sha1(h.read()).hexdigest()
                 # objects live in <dir>/.hol/objs; the article sits in <dir>
                 src = d[:-len('/.hol/objs')] if d.endswith('/.hol/objs') else d
-                if name in thys and thys[name][0] != src:
-                    sys.exit(f'theory {name} built in two places: {thys[name][0]} and {src}')
-                thys[name] = (src, parents, tree)
+                if name in thys:
+                    sys.exit(f'theory {name} has two .dat files: {thys[name][3]} and {path}')
+                thys[name] = (src, parents, tree, path, dat_sha1)
     return thys
 
 
@@ -71,7 +76,14 @@ def closure(thys, roots):
                 return
             sys.exit(f'no built theory {t}')
         state[t] = 'active'
-        for p in thys[t][1]:
+        for p, h in thys[t][1]:
+            # the parent on disk must be the one this theory was built against
+            if p in PRIMITIVE and p not in thys:
+                if h != '':
+                    sys.exit(f'{t}: primitive parent {p} recorded with id {h}')
+            elif p in thys and thys[p][4] != h:
+                sys.exit(f'{t} was built against {p} with .dat SHA-1 {h}, but '
+                         f'{thys[p][3]} has {thys[p][4]}: rebuild {t}')
             visit(p)
         state[t] = 'done'
         order.append(t)
@@ -86,12 +98,17 @@ def main(argv):
         sys.exit(__doc__)
     i = argv.index('--')
     out, roots, trees = argv[1], argv[2:i], argv[i + 1:]
+    if not roots or not trees:
+        sys.exit('no root theories or no trees given\n' + __doc__)
     thys = index(trees)
     order = closure(thys, roots)
     if out == '--plan':
         for t in order:
-            if t not in PRIMITIVE:
-                print(thys[t][0], t)
+            if t in PRIMITIVE:
+                continue
+            if not os.path.exists(os.path.join(thys[t][0], f'{t}Script.sml')):
+                sys.exit(f'{t}: no {t}Script.sml in {thys[t][0]} to build an article from')
+            print(thys[t][0], t)
         return
     os.makedirs(out, exist_ok=True)
     names, manifest, missing = [], [], []
@@ -99,7 +116,7 @@ def main(argv):
         if t in PRIMITIVE:
             missing.append(t)
             continue
-        src, _, tree = thys[t]
+        src, _, tree, _, dat_sha1 = thys[t]
         art = os.path.join(src, f'{t}.ot.art')
         if not os.path.exists(art):
             missing.append(t)
@@ -109,7 +126,7 @@ def main(argv):
             data = h.read()
         rel = os.path.relpath(art, tree)
         manifest.append((t, os.path.basename(os.path.normpath(tree)), rel,
-                         data.count(b'\n'), hashlib.sha256(data).hexdigest()))
+                         data.count(b'\n'), hashlib.sha256(data).hexdigest(), dat_sha1))
         name = f'{t}.ot.art.xz'
         with open(os.path.join(out, name), 'wb') as h:
             h.write(lzma.compress(data, preset=9))
@@ -117,7 +134,7 @@ def main(argv):
     with open(os.path.join(out, 'ORDER'), 'w') as h:
         h.write(''.join(n + '\n' for n in names))
     with open(os.path.join(out, 'MANIFEST.tsv'), 'w') as h:
-        h.write('theory\ttree\tpath\tlines\tsha256\n')
+        h.write('theory\ttree\tpath\tlines\tsha256\ttheory_id\n')
         for row in manifest:
             h.write('\t'.join(str(x) for x in row) + '\n')
     with open(os.path.join(out, 'MISSING'), 'w') as h:
