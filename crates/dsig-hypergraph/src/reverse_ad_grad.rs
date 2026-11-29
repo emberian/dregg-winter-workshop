@@ -36,33 +36,9 @@ use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 
 use crate::open_hypergraph::loader::{LoadError, model_circuit, step_of};
-use crate::open_hypergraph::{Builder, HgError, OpenHypergraph, WireId, Sort};
+use crate::open_hypergraph::{HgError, OpenHypergraph, Sort};
 use crate::optic_adjoint::{AdjointError, AdjointProof, prove_optic_adjoint, verify_optic_adjoint};
 use crate::ternary_bonsai::TernaryGroupMatrix;
-
-/// Copy `g` into `b` with its input leg identified with `ins`; returns the images of its outputs.
-pub fn splice(b: &mut Builder, g: &OpenHypergraph, ins: &[WireId]) -> Result<Vec<WireId>, HgError> {
-    if ins.len() != g.inputs.len() {
-        return Err(HgError::InputLen);
-    }
-    let layers = g.stratify_parallel_layers()?;
-    let mut map: Vec<Option<WireId>> = vec![None; g.num_wires()];
-    for (w, i) in g.inputs.iter().zip(ins) {
-        map[*w as usize] = Some(*i);
-    }
-    for l in 0..layers.depth() {
-        for &e in layers.layer(l) {
-            let e = e as usize;
-            let srcs: Vec<WireId> =
-                g.sources(e).iter().map(|w| map[*w as usize].ok_or(HgError::NotFunctional { wire: *w as usize })).collect::<Result<_, _>>()?;
-            let outs = b.edge(g.ops[e], g.payload(e), &srcs);
-            for (w, o) in g.targets(e).iter().zip(outs) {
-                map[*w as usize] = Some(o);
-            }
-        }
-    }
-    g.outputs.iter().map(|w| map[*w as usize].ok_or(HgError::NotFunctional { wire: *w as usize })).collect()
-}
 
 /// The training-step hypergraph of `f` (see the module docs).
 #[derive(Clone, Debug, PartialEq, Eq)]

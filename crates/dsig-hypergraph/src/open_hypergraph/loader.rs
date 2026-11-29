@@ -49,6 +49,11 @@ pub const TRAINING_STEPS_CBOR: &[u8] = include_bytes!("../../descriptors/trainin
 /// `TurboSHAKE256(TRAINING_STEPS_CBOR, 0x21, 32)`.
 pub const TRAINING_STEPS_PIN: &str = "45f63d422ff2afadeb2c38c8f052560c337967fd46b3c9e3218e359d15611fd4";
 
+/// The links of the chained-training steps (`Dsig.Hypergraph.linkFixtures`).
+pub const CHAIN_LINKS_CBOR: &[u8] = include_bytes!("../../descriptors/chain_links.dsig.cbor");
+/// `TurboSHAKE256(CHAIN_LINKS_CBOR, 0x21, 32)`.
+pub const CHAIN_LINKS_PIN: &str = "3c39a3bd3a9440e3602946db744c78b825dd7c889dc20c1a14d5489569424f37";
+
 const MAX_BYTES: usize = 1 << 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -362,6 +367,44 @@ pub fn step_of(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<&'static 
         .iter()
         .find(|s| s.n_params == n_params && s.eta == eta && pinned_circuit(&s.source).is_some_and(|src| src == f))
         .ok_or(LoadError::Unpinned)
+}
+
+/// Load a pinned link bundle `[[name, step, link], ..]` (`Dsig.Hypergraph.encodeLinkBundle`):
+/// every step must be a pinned training step, and the link's boundary the one `chainLink` gives
+/// it: inputs `W ++ W_next ++ x ++ t`, outputs `[L] ++ (W' - W_next)`, all `Field`.
+pub fn load_pinned_links(bytes: &[u8], pin_hex: &str) -> Result<Vec<(String, String, OpenHypergraph)>, LoadError> {
+    let item = pinned_cbor(bytes, pin_hex)?;
+    array(&item)?
+        .iter()
+        .map(|entry| match array(entry)? {
+            [Cbor::Text(name), Cbor::Text(step), g] => {
+                let name = String::from_utf8(name.clone()).map_err(|_| LoadError::Shape)?;
+                let step = String::from_utf8(step.clone()).map_err(|_| LoadError::Shape)?;
+                let link = hypergraph_of(g)?;
+                let s = training_steps().iter().find(|s| s.name == step).ok_or(LoadError::Name)?;
+                let p = s.n_params;
+                if link.inputs.len() != p + s.hg.inputs.len()
+                    || link.outputs.len() != 1 + p
+                    || link.input_sorts().iter().chain(&link.output_sorts()).any(|s| *s != Sort::Field)
+                {
+                    return Err(LoadError::Step);
+                }
+                Ok((name, step, link))
+            }
+            _ => Err(LoadError::Shape),
+        })
+        .collect()
+}
+
+/// The pinned chain links, loaded once.
+pub fn chain_links() -> &'static [(String, String, OpenHypergraph)] {
+    static BUNDLE: std::sync::OnceLock<Vec<(String, String, OpenHypergraph)>> = std::sync::OnceLock::new();
+    BUNDLE.get_or_init(|| load_pinned_links(CHAIN_LINKS_CBOR, CHAIN_LINKS_PIN).expect("the pinned link bundle loads"))
+}
+
+/// The pinned link of the pinned step `step`.
+pub fn link_of(step: &str) -> Result<&'static OpenHypergraph, LoadError> {
+    chain_links().iter().find(|(_, s, _)| s == step).map(|(_, _, g)| g).ok_or(LoadError::Unpinned)
 }
 
 /// The pinned optic whose source is `hg` (its forward leg without the residual outputs).

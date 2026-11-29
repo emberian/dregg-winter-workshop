@@ -292,3 +292,24 @@ fn layer_dummies_span_the_extension() {
         }
     }
 }
+
+/// The pinned link (`Dsig.Hypergraph.chainLink`, `chainLink_trainingStep`) outputs the step's loss
+/// and `W' - W_next`: zero on the honest next parameters, the difference on any other.
+#[test]
+fn pinned_link_is_the_loss_and_the_update_difference() {
+    let cs = setup();
+    let mut rng = SplitMix64::new(91);
+    let (p, d, o) = (cs.step.n_params, cs.step.n_data, cs.step.n_out);
+    let (w, x, t) = (sample(&mut rng, p), sample(&mut rng, d), sample(&mut rng, o));
+    let out = cs.step.eval(&w, &x, &t).unwrap();
+    let mut want = vec![out.loss];
+    want.extend(vec![Fp::ZERO; p]);
+    assert_eq!(cs.link.eval(&[&w[..], &out.params_next, &x, &t].concat()).unwrap(), want);
+    let mut next = out.params_next.clone();
+    next[3] += Fp::ONE;
+    want[4] = Fp::ZERO - Fp::ONE;
+    assert_eq!(cs.link.eval(&[&w[..], &next, &x, &t].concat()).unwrap(), want);
+    // An unpinned learning rate has no step and no link.
+    let block = LoraBonsaiBlock { rows: 8, cols: 128, seed: 77, rank: 1, block: 64, square: true };
+    assert!(chain_step(&block.hypergraph().unwrap(), block.n_params(), Fp::new(17).inverse()).is_err());
+}

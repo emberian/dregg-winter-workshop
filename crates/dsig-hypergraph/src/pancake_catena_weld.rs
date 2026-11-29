@@ -59,7 +59,31 @@ use crate::open_hypergraph::{Builder, HgError, Op, OpenHypergraph, Sort, WireId}
 use crate::optic_shout::{
     OpticShoutError, OpticShoutProof, prove_optic_with_shout, verify_optic_with_shout,
 };
-use crate::reverse_ad_grad::splice;
+
+/// Copy `g` into `b` with its input leg identified with `ins`; returns the images of its outputs
+/// (the lowering of a `Box` node; part of the M11 front end).
+fn splice(b: &mut Builder, g: &OpenHypergraph, ins: &[WireId]) -> Result<Vec<WireId>, HgError> {
+    if ins.len() != g.inputs.len() {
+        return Err(HgError::InputLen);
+    }
+    let layers = g.stratify_parallel_layers()?;
+    let mut map: Vec<Option<WireId>> = vec![None; g.num_wires()];
+    for (w, i) in g.inputs.iter().zip(ins) {
+        map[*w as usize] = Some(*i);
+    }
+    for l in 0..layers.depth() {
+        for &e in layers.layer(l) {
+            let e = e as usize;
+            let srcs: Vec<WireId> =
+                g.sources(e).iter().map(|w| map[*w as usize].ok_or(HgError::NotFunctional { wire: *w as usize })).collect::<Result<_, _>>()?;
+            let outs = b.edge(g.ops[e], g.payload(e), &srcs);
+            for (w, o) in g.targets(e).iter().zip(outs) {
+                map[*w as usize] = Some(o);
+            }
+        }
+    }
+    g.outputs.iter().map(|w| map[*w as usize].ok_or(HgError::NotFunctional { wire: *w as usize })).collect()
+}
 
 /// The base-field modulus `p = 2^61 - 2^54 + 1`, as the emitted Pancake helpers see it.
 pub const FP_MODULUS: u64 = (1 << 61) - (1 << 54) + 1;
