@@ -31,7 +31,8 @@
 
 use crate::barrett::Barrett;
 use crate::cheater::{denoise_plane_honest, mine_plane_honest};
-use crate::weight_binding::{verify_winning_tile_registered, WeightTree};
+use crate::chain::{block_hash, verify_block, Block, BlockTemplate, GENESIS_PARENT};
+use crate::weight_binding::WeightTree;
 use crate::compact_mlwe::{noise_stream, sample_noise, SampleCapExceeded};
 use crate::field::Prime;
 use crate::limb_gemm::{gemm_at_w, split_limbs_transposed, transpose};
@@ -837,11 +838,23 @@ pub struct Proj5Output {
     /// Winning challenge header (`sigma`, `eta`, `root`) and the ticket target the proof verifies against.
     pub header: Header,
     pub target: u64,
+    /// The block this projection was mined as: its template (parent hash, height, target), nonce, root and proof.
+    pub block: Block,
     pub stats: Proj5Stats,
 }
 
-/// Mine one projection on its five planes and settle it publicly. `w_planes` are `w.residue_planes`.
+/// Mine one projection on its five planes and settle it publicly, as a genesis block whose coinbase names the weight
+/// and `epoch_id`. `w_planes` are `w.residue_planes`. See [`mine_and_settle5_on`] to extend a parent block.
 pub fn mine_and_settle5(ct: &Mlwe5Ct, w: &IntWeight, w_planes: &[Vec<u8>], epoch_id: u64) -> Proj5Output {
+    let mut h = Ts::new(ds::LEAF);
+    h.absorb(b"bonsai-q5-coinbase").absorb(w.name.as_bytes()).absorb_u64(epoch_id);
+    mine_and_settle5_on(ct, w, w_planes, None, h.digest())
+}
+
+/// [`mine_and_settle5`] on the child template of `parent` (or a genesis template): `sigma` is derived from the parent's
+/// hash, the height and the target ([`BlockTemplate::sigma`]), and the block verifies with [`verify_block`] against the
+/// parent and the weight's registry record.
+pub fn mine_and_settle5_on(ct: &Mlwe5Ct, w: &IntWeight, w_planes: &[Vec<u8>], parent: Option<&Block>, coinbase: Digest) -> Proj5Output {
     let primes = primes5();
     let mut st = Proj5Stats { label: w.name.clone(), ..Default::default() };
     let te = Instant::now();
@@ -857,14 +870,15 @@ pub fn mine_and_settle5(ct: &Mlwe5Ct, w: &IntWeight, w_planes: &[Vec<u8>], epoch
 
     let subtiles = (primes.len() * d.transcript_subtiles()) as u64;
     let target = u64::MAX / (subtiles / 4).max(1);
-    let mut h_sig = Ts::new(ds::LEAF);
-    h_sig.absorb(b"bonsai-q5-precommit").absorb(w.name.as_bytes()).absorb_u64(epoch_id).absorb_u64(target);
-    let sigma = h_sig.digest();
-    let (mut hdr, mut outs) = (Header { sigma, eta: 0, root: job.root() }, Vec::new());
+    let tmpl = match parent {
+        Some(b) => BlockTemplate::child_of(b, coinbase, [0u8; 32], target),
+        None => BlockTemplate { prev_hash: GENESIS_PARENT, height: 0, target, coinbase, tx_root: [0u8; 32] },
+    };
+    let (mut hdr, mut outs) = (tmpl.header(0, job.root()), Vec::new());
     let mut best = (u64::MAX, 0usize, (0u16, 0u16, 0u16, 0u8, 0u8));
     for eta in 1u64.. {
         st.nonces_tried += 1;
-        hdr = Header { sigma, eta, root: job.root() };
+        hdr = tmpl.header(eta, job.root());
         let ts = Instant::now();
         let res = par_map(primes.len(), |t| mine_plane_honest(&job, &hdr, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, target, true));
         st.solve_wall_ms += ts.elapsed().as_secs_f64() * 1e3;
@@ -898,10 +912,12 @@ pub fn mine_and_settle5(ct: &Mlwe5Ct, w: &IntWeight, w_planes: &[Vec<u8>], epoch
     // The registry record comes from the weight planes alone, not from the job.
     let registered = WeightTree::commit(d.k, d.n, TILE_R5, &primes, w_planes).record;
     let tv = Instant::now();
-    assert!(
-        verify_winning_tile_registered(&hdr, &d, &job.primes, &proof, DigestMode::TurboShake256, target, &registered, &opening),
-        "winning tile rejected"
-    );
+    let block = Block { template: tmpl, eta: hdr.eta, root: hdr.root, proof: proof.clone(), opening };
+    let (parent_hash, parent_height) = match parent {
+        Some(b) => (block_hash(b), Some(b.template.height)),
+        None => (GENESIS_PARENT, None),
+    };
+    assert!(verify_block(&parent_hash, parent_height, &block, &d, &job.primes, DigestMode::TurboShake256, &registered), "winning block rejected");
     st.verify_tile_ms = tv.elapsed().as_secs_f64() * 1e3;
     st.proof_cbor_bytes = proof.to_deterministic_cbor().len();
 
@@ -922,7 +938,7 @@ pub fn mine_and_settle5(ct: &Mlwe5Ct, w: &IntWeight, w_planes: &[Vec<u8>], epoch
     let settled = settled.expect("public settlement rejected the honest miner");
     st.download_y5_bytes = 5 * active;
     st.settle_claim_z_bytes = 3 * active;
-    Proj5Output { settled, z, proof, header: hdr, target, stats: st }
+    Proj5Output { settled, z, proof, header: hdr, target, block, stats: st }
 }
 
 #[cfg(test)]

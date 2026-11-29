@@ -2,7 +2,9 @@
 //! `bench_dark_pouw`: End-to-end & cache-physics benchmark suite for `Dark-PoUW`.
 //! Usage: `bench_dark_pouw [quick]`
 
+use dark_pouw::chain::{mine_block, verify_block, BlockTemplate, GENESIS_PARENT};
 use dark_pouw::cheater::*;
+use dark_pouw::weight_binding::WeightTree;
 use dark_pouw::crt::Crt;
 use dark_pouw::field::{Prime, NUM_PLANES};
 use dark_pouw::gemm::{kernel_block, PackedB};
@@ -74,8 +76,11 @@ fn sweep_shape(label: &str, m: usize, k: usize, n: usize, rs: &[usize], planes: 
     set_num_threads(threads);
     let active_t = num_threads();
     println!("\n=== {label} ({m}x{k}x{n}, planes={planes}, threads={active_t}) ===");
-    println!("| r | bare_ms | hon_nohash | hon_TS_prod | hon_TS_rsum | hon_ARX | zero_naive | stack_nohash | stack_TS_prod | stack_TS_rsum | c_eff_prod | c_eff_rsum | gemm_ovh% | proof_B | verify_ms |");
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    // `hon_*` is one nonce of honest mining (noise, A', B', fused product); `denoise_once` is the per-job denoising.
+    // `c_eff_*_unbound` is honest / stacked-H with the job's B unchecked: under the weight registry
+    // (`weight_binding`) the stacked miner's proofs are rejected, so it earns no valid tickets.
+    println!("| r | bare_ms | hon_nohash | hon_TS_prod | hon_TS_rsum | hon_ARX | denoise_once | zero_naive | stack_nohash | stack_TS_prod | stack_TS_rsum | c_eff_prod_unbound | c_eff_rsum_unbound | gemm_ovh% | nonces | proof_B | verify_ms |");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
 
     let mut rng = SplitMix64::new((m ^ k ^ n) as u64);
     let primes: Vec<Prime> = primes18().into_iter().take(planes).collect();
@@ -88,26 +93,34 @@ fn sweep_shape(label: &str, m: usize, k: usize, n: usize, rs: &[usize], planes: 
         }
         let d = Dims { m, k, n, r };
         let job = Job::commit(d, primes.clone(), a_pl.clone(), b_pl.clone());
-        let h = Header { sigma: [0x37u8; 32], eta: 1, root: job.root() };
+        // Target fixed before the first nonce (E[winners] = 4 per nonce); timings use nonce 1 of the same template.
+        let tmpl = BlockTemplate {
+            prev_hash: GENESIS_PARENT, height: 0, target: u64::MAX / ((planes * d.transcript_subtiles()) as u64 / 4).max(1),
+            coinbase: [0x37; 32], tx_root: [0u8; 32],
+        };
+        let h = tmpl.header(1, job.root());
 
         let t_bare = min_ms(reps, || { let _ = par_map(planes, |t| bare_plane(&job, t)); });
-        let t_hon_nh = min_ms(reps, || { let _ = par_map(planes, |t| solve_plane_honest(&job, &h, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, false)); });
-        let t_hon_ts_p = min_ms(reps, || { let _ = par_map(planes, |t| solve_plane_honest(&job, &h, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, true)); });
-        let t_hon_ts_r = min_ms(reps, || { let _ = par_map(planes, |t| solve_plane_honest(&job, &h, t, TranscriptMode::RunningSum, DigestMode::TurboShake256, 0, true)); });
-        let t_hon_arx = min_ms(reps, || { let _ = par_map(planes, |t| solve_plane_honest(&job, &h, t, TranscriptMode::ProductTile, DigestMode::ArxFold, 0, true)); });
+        let t_hon_nh = min_ms(reps, || { let _ = par_map(planes, |t| mine_plane_honest(&job, &h, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, false)); });
+        let t_hon_ts_p = min_ms(reps, || { let _ = par_map(planes, |t| mine_plane_honest(&job, &h, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, true)); });
+        let t_hon_ts_r = min_ms(reps, || { let _ = par_map(planes, |t| mine_plane_honest(&job, &h, t, TranscriptMode::RunningSum, DigestMode::TurboShake256, 0, true)); });
+        let t_hon_arx = min_ms(reps, || { let _ = par_map(planes, |t| mine_plane_honest(&job, &h, t, TranscriptMode::ProductTile, DigestMode::ArxFold, 0, true)); });
 
         let t_zero = min_ms(reps, || { let _ = par_map(planes, |t| solve_plane_naive_zero(&d, &job.primes[t], &h, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0)); });
         let t_stk_nh = min_ms(reps, || { let _ = par_map(planes, |t| solve_plane_stacked_cheater(&d, &job.primes[t], &h, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, false)); });
         let t_stk_p = min_ms(reps, || { let _ = par_map(planes, |t| solve_plane_stacked_cheater(&d, &job.primes[t], &h, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, true)); });
         let t_stk_r = min_ms(reps, || { let _ = par_map(planes, |t| solve_plane_stacked_cheater(&d, &job.primes[t], &h, t, TranscriptMode::RunningSum, DigestMode::TurboShake256, 0, true)); });
 
-        let (_, st0, _) = solve_plane_honest(&job, &h, 0, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, true);
-        let (bi, bl, bj, su, sv) = st0.best_at;
-        let pf = prove_winning_tile(&job, &h, 0, bi as usize, bl as usize, bj as usize, su as usize, sv as usize);
+        let c_primes: Vec<Vec<u32>> = par_map(planes, |t| mine_plane_honest(&job, &h, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, false).0);
+        let t_den = min_ms(reps, || { let _ = par_map(planes, |t| denoise_plane_honest(&job, &h, t, c_primes[t].clone())); });
+
+        let wtree = WeightTree::from_job(&job);
+        let (blk, nonces) = mine_block(&tmpl, &job, &wtree, DigestMode::TurboShake256);
+        let pf = blk.proof.clone();
         let cbor = pf.to_deterministic_cbor();
-        let target = st0.best + 1;
-        assert!(verify_winning_tile(&h, &d, &job.primes, &pf, DigestMode::TurboShake256, target));
-        let mut vtimes: Vec<f64> = (0..31).map(|_| ms(|| verify_winning_tile(&h, &d, &job.primes, &pf, DigestMode::TurboShake256, target)).1).collect();
+        assert!(verify_block(&GENESIS_PARENT, None, &blk, &d, &job.primes, DigestMode::TurboShake256, &wtree.record));
+        let hb = tmpl.header(blk.eta, blk.root);
+        let mut vtimes: Vec<f64> = (0..31).map(|_| ms(|| verify_winning_tile(&hb, &d, &job.primes, &pf, DigestMode::TurboShake256, tmpl.target)).1).collect();
         vtimes.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let t_ver = vtimes[vtimes.len() / 2];
 
@@ -115,7 +128,7 @@ fn sweep_shape(label: &str, m: usize, k: usize, n: usize, rs: &[usize], planes: 
         let ceff_r = t_hon_ts_r / t_stk_r;
         let ovh = (t_hon_ts_p / t_bare - 1.0) * 100.0;
         println!(
-            "| {r} | {t_bare:.2} | {t_hon_nh:.2} | {t_hon_ts_p:.2} | {t_hon_ts_r:.2} | {t_hon_arx:.2} | {t_zero:.2} | {t_stk_nh:.2} | {t_stk_p:.2} | {t_stk_r:.2} | {ceff_p:.3} | {ceff_r:.3} | {ovh:.1}% | {} | {t_ver:.3} |",
+            "| {r} | {t_bare:.2} | {t_hon_nh:.2} | {t_hon_ts_p:.2} | {t_hon_ts_r:.2} | {t_hon_arx:.2} | {t_den:.2} | {t_zero:.2} | {t_stk_nh:.2} | {t_stk_p:.2} | {t_stk_r:.2} | {ceff_p:.3} | {ceff_r:.3} | {ovh:.1}% | {nonces} | {} | {t_ver:.3} |",
             cbor.len()
         );
     }

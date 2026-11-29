@@ -23,6 +23,7 @@ pub mod c127_ctct_lora;
 pub mod c127_gpu;
 pub mod c127_cyclic_algebra;
 pub mod cbor;
+pub mod chain;
 pub mod cheater;
 pub mod coheld5;
 pub mod compact_mlwe;
