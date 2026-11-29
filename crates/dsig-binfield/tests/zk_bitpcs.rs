@@ -44,8 +44,8 @@ fn an_honest_opening_verifies_and_a_wrong_value_or_lane_does_not() {
     let v = mle_eval_bits(&words, &z);
     check(&c, &z, v, &proof).unwrap();
     assert_eq!(check(&c, &z, v + BinExt::ONE, &proof), Err(ZkBitError::Lanes));
-    // A lane changed together with the claimed value, so that the lane relation still holds:
-    // the zero-knowledge BaseFold's linear query rejects it.
+    // A lane changed in an old proof together with the claimed value (a fresh proof for such a
+    // false query is the unit test `a_false_ring_query_is_rejected` in the module).
     let mut bad = proof.clone();
     bad.lanes[0] += BinExt::ONE;
     let v_bad = v + eq_table(&z[..LANE_VARS])[0];
@@ -118,9 +118,10 @@ fn flip(words: &mut [u64], p: usize) {
 ///   two, so a distinguisher that knows both candidates reads off the bit, every time;
 /// * the hiding opening: for every blinding half of the first table there is one of the second
 ///   (an XOR translation, solved here) under which every lane, and so the claim and the ring
-///   switch's linear query, is the same. The rest of the view is the zero-knowledge BaseFold's,
-///   which depends on the table only through that query
-///   (`Dsig.Crypto.ZkBaseFold.basefold_simulator_bijection`).
+///   switch's linear query, is the same. This test checks the lanes only. The rest of the view
+///   is the zero-knowledge BaseFold's, which depends on the table only through that query in the
+///   interactive ideal-commitment model of `Dsig.Crypto.ZkBaseFold.basefold_simulator_bijection`;
+///   nothing here checks it.
 #[test]
 fn tooth_plain_openings_reveal_a_bit_and_hiding_ones_do_not() {
     let mut rng = XofRng::from_seed([5; 32]);

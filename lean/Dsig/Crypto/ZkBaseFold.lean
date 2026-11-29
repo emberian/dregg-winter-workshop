@@ -26,9 +26,19 @@ coins and the public data).
   view of any fixed message `t₀` with the same claim under randomness `φ (p, a, b)`; running the
   honest prover on `t₀` is the simulator.
 
-The right inverse `Ainv` is [Dia25, Lemma 4.4]; `Dsig.Crypto.ZkBaseFoldPads` constructs it for
-the novel basis on the affine domain. Not modelled here: the BaseFold folding and query phase
-after `G` (simulated by running them honestly on `G`), and the leaf salts.
+**Model.** This is honest-verifier zero knowledge of the interactive protocol in the ideal
+vector-oracle model in which [Dia25, Thm. 4.3] is stated: commitments are receipts that reveal
+nothing, and the challenges `α` and the queried points are verifier coins, fixed for the
+bijection. Not modelled, and each a separate argument: the hiding of the salted Merkle
+compilation (the roots and authentication paths; a random-oracle argument), zero knowledge after
+Fiat–Shamir (the simulator programs the random oracle), and the BaseFold folding and query phase
+after `G` (simulated by running them honestly on `G`). The message `t` may be in any basis in
+which the encoding and the query are both linear; `zk_pcs.rs` takes hypercube values and folds
+its Möbius transform into the basis values `B`, `H`.
+
+The right inverse `Ainv` is [Dia25, Lemma 4.4] and is a hypothesis here: for the novel basis on
+the affine domain it is a diagonal of nonzero subspace-polynomial values times an evaluation
+matrix of a degree-triangular basis at distinct points; that construction is not mechanised.
 
 Teeth: `tooth_no_pads_reveals_message` (without pads, `κ = 0`, the opened symbol of the committed
 codeword is a function of the message, so two messages with the same claim are told apart) and

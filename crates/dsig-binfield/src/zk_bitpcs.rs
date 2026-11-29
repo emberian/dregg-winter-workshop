@@ -248,3 +248,38 @@ pub fn verify(
     let query = ring_query(params, z, &proof.lanes, t);
     zk_pcs::verify(&params.pcs, &commitment.0, &[query], &proof.pcs, t).map_err(ZkBitError::Pcs)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::poly::mle_eval_bits;
+    use dsig_field::rng::XofRng;
+
+    fn ext(rng: &mut XofRng) -> BinExt {
+        BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
+    }
+
+    /// A prover that sends lanes with one lane changed and the claimed value adjusted, so the lane
+    /// relation holds, and then opens the ring switch's query for those lanes honestly with
+    /// `zk_pcs`: the query's value is not the packed table's, and the verifier rejects.
+    #[test]
+    fn a_false_ring_query_is_rejected() {
+        let n = 18;
+        let params = ZkBitParams::qrom_128(n).unwrap();
+        let mut rng = XofRng::from_seed([9; 32]);
+        let words: Vec<u64> = (0..params.words()).map(|_| rng.next_u64()).collect();
+        let z: Vec<BinExt> = (0..n).map(|_| ext(&mut rng)).collect();
+        let state = commit(&params, &words, || ext(&mut rng));
+        let c = state.commitment();
+        let mut fake = lanes(&words, &z[LANE_VARS..]);
+        fake[3] += BinExt::ONE;
+        let v = mle_eval_bits(&words, &z) + eq_table(&z[..LANE_VARS])[3];
+        let mut t = BinTranscript::new(b"false-query");
+        bind(&params, &state.commitment, &z, v, &mut t);
+        let query = ring_query(&params, &z, &fake, &mut t);
+        let pcs = zk_pcs::open(state.pcs, &[query], &mut t).unwrap();
+        let proof = ZkBitProof { lanes: fake, pcs };
+        let r = verify(&params, &c, &z, v, &proof, &mut BinTranscript::new(b"false-query"));
+        assert!(matches!(r, Err(ZkBitError::Pcs(_))), "{r:?}");
+    }
+}
