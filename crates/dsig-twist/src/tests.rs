@@ -391,10 +391,22 @@ mod committed {
             Err(CommittedError::Twist(_))
         ));
 
-        // A Twist proof for the honest columns spliced onto a commitment to the stale ones: the
-        // opening is what refuses.
-        let spliced = crate::layout::CommittedProof { twist: proof.twist.clone(), opening: stale_proof.opening.clone() };
-        assert!(verify_committed(&params, &init, stale_commitment.commitment(), &spliced, target).is_err());
+        // A different consistent trace, proved on the transcript of this commitment: the Twist
+        // verifier accepts it (the trace is consistent), so only the opening, which must show
+        // the claims hold on the committed table, can refuse it.
+        let (other_w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 99)).unwrap();
+        assert_ne!(other_w, w);
+        let other_committed = commit(&params, &other_w, target).unwrap();
+        let mut t = crate::layout::transcript(committed.commitment());
+        let (twist, claims) = prove(&params, &init, &other_w, &mut t).unwrap();
+        let opening = other_committed.open(&claims, &mut t).unwrap();
+        let forged = crate::layout::CommittedProof { twist, opening };
+        let mut t = crate::layout::transcript(committed.commitment());
+        assert!(verify(&params, &init, &forged.twist, &mut t).is_ok(), "the Twist part alone accepts");
+        assert!(matches!(
+            verify_committed(&params, &init, committed.commitment(), &forged, target),
+            Err(CommittedError::Pcs(_))
+        ));
     }
 }
 

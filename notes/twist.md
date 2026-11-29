@@ -401,10 +401,11 @@ worst case for the address rounds; the initial memory is a random image. The com
 `BinPcs` at rate 1/4, 128-bit classical target. `prove` is the Twist sum-checks only; `open` is
 the batched opening of the claims Twist leaves; `verify` is both.
 
-Sections 6.1 and 6.2 were measured at commit 8e5e64e, before the link term of identity (L)
-existed. Rows with one-bit digits are unchanged by it; rows with one-hot digits now carry
-`2 sum c_i` more claims (one per address bit, read and write) and a few more multiplications
-per cycle in the address rounds.
+Sections 6.1 and 6.2 were measured at commit 8e5e64e and section 6.3 at 43329e7, before the
+link term of identity (L) existed. Rows with one-bit digits are unchanged by it. Rows with
+one-hot digits now carry `2 log K` more committed bits per cycle (the address bit columns:
+340 instead of 320 for `K = 2^10`, `d = 2`; 488 instead of 448 for `K = 2^20`, `d = 4`),
+`2 log K` more claims, and a few more multiplications per cycle in the address rounds.
 
 ### 6.1 Field multiplications
 
@@ -450,8 +451,8 @@ Reading it:
 * Time and size are dominated by the commitment opening, not by Twist: the opening is 65% to
   85% of prover time and over 97% of the proof. Twist leaves `3 d + 4 w + 2 sum_wide c_i + 4`
   claims, `w` being the number of one-hot digits: `3 d + 4` with one-bit digits, `3 d + 4 d +
-  2 log K + 4` when every digit is one-hot (38 for `K = 2^10`, `d = 2`; the table's 18 predates
-  the link claims). `BinPcs` pays one pass over the table and 2.56 kB of lane values per claim. A system that opens Twist's claims together with everything
+  2 log K + 4` when every digit is one-hot (38 for `K = 2^10`, `d = 2`, which the table of
+  section 6.3, measured before the link term, lists as 18). `BinPcs` pays one pass over the table and 2.56 kB of lane values per claim. A system that opens Twist's claims together with everything
   else it has (section 7) pays the opening once.
 * At `T = 2^20`, `K = 2^10`, `d = 2` the Twist sum-checks run at about 460 000 cycles per second
   on two threads; commit, prove and open together at about 56 000.
