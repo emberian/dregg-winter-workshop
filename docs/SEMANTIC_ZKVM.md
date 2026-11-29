@@ -391,40 +391,6 @@ every binary-field multiplication: the slice at one thread on an EPYC did not fi
 minutes. It now finds the instruction at run time (dsig-v2 `407b9c2`); the example prints the
 backend it used. A timing run of the fixed build on that EPYC is queued and not yet back.
 
-**Against published numbers.** The zksecurity `zkvm-benchmarks` report in the S-two book
-(<https://docs.starknet.io/learn/S-two-book/benchmarks>, commit `f27856ec`, 3 July 2025; 48-vCPU
-AMD EPYC-Rome, 184 GB, CPU only, SP1 and RISC Zero in their compressed/succinct modes) gives, for
-SHA-256 of 256 bytes, its smallest size:
-
-| System | Prove | Verify | Proof |
-| --- | --- | --- | --- |
-| Jolt | 1.66 s | 50 ms | 172 kB |
-| RISC Zero | 11.2 s | 10 ms | 223 kB |
-| RISC Zero, SHA precompile | 8.3 s | 22 ms | 223 kB |
-| SP1 | 12.7 s | 108 ms | 1,316 kB |
-| SP1, SHA precompile | 34.0 s | 83 ms | 1,316 kB |
-| this slice (32 bytes and the parse) | 0.79 s | 28 ms | 478 kB |
-
-What this comparison does and does not show:
-
-* It is not like for like. Their input is 256 bytes (five compressions); the slice hashes 32
-  bytes (one) and parses two words. Their machine has 48 threads; the slice ran on 4 on a busy
-  laptop. Their SP1 and RISC Zero figures include recursion into one succinct proof; the slice
-  has no recursion.
-* It is one point. No size sweep was run, so nothing here separates this prover's fixed cost
-  from its cost per compression or per gate. The published systems are flat at small sizes
-  (SP1 takes 12.7 s at 256 bytes and 15.0 s at 2,048), so their rows are mostly fixed cost; the
-  slice's 0.79 s is the cost of this one instance and should not be read as either.
-* The cost per compression is worse. The SHA-256 phase of this run, one compression in its own
-  `2^17`-bit segment with an `F_p` descriptor and two bridges, took 0.72 s. From the same
-  report SP1 goes from 12.7 s at 256 bytes to 52.6 s at 32,768 bytes, about 0.08 s per
-  compression. Several compressions in one table would share the bridges; that is not built and not
-  measured.
-* The proof is two to three times the size of Jolt's or RISC Zero's. 185 kB is one `BinPcs`
-  opening at the 128-bit QROM target; 285 kB is the SHA-256 descriptor's PIOP proof and its two
-  BitZ bridges, each bridge with its own mask commitment and opening.
-* Verification is in the same range.
-
 **Where the design fits hardware, and where it stalls.** Committing (an additive FFT over
 `GF(2^64)` and a TurboSHAKE Merkle tree), the gate rows, Twist, wiring and the opening are
 carry-less multiplications and XORs over packed bit tables driven by 256-entry byte tables;
