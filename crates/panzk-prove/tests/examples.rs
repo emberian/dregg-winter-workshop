@@ -1,7 +1,8 @@
 //! The emitted examples prove and verify, and tampered statements and witnesses do not.
 
 use dsig_piop::DescriptorError;
-use panzk_prove::{COMMITTED, Columns, Rejected, load, parse_columns, parse_pin, prove_and_verify, public_inputs, witness};
+use dsig_piop::ZkVerifyError;
+use panzk_prove::{COMMITTED, Columns, load, parse_columns, parse_pin, prove, public_inputs, verify, witness};
 
 struct Example {
     name: &'static str,
@@ -25,12 +26,12 @@ fn examples() -> Vec<Example> {
     vec![example!("while"), example!("sum_to_n"), example!("mem_swap"), example!("max_shift"), example!("mul")]
 }
 
-fn run(e: &Example, prover: &Columns, verifier_public: &[u64]) -> Result<(), Rejected> {
+fn run(e: &Example, prover: &Columns, verifier_public: &[u64]) -> Result<(), ZkVerifyError> {
     let pin = parse_pin(e.pin).expect("pin file");
     let desc = load(e.cbor, &pin).unwrap_or_else(|err| panic!("{}: {err:?}", e.name));
     let w = witness(&desc, prover).expect("columns fit the descriptor");
     let public = public_inputs(&desc, verifier_public).expect("public column fits");
-    prove_and_verify(&w, &public).map(|_| ())
+    verify(&public, &prove(&w, [7; 32]))
 }
 
 fn columns(e: &Example) -> Columns {
@@ -41,7 +42,7 @@ fn columns(e: &Example) -> Columns {
 fn honest_runs_are_accepted() {
     for e in examples() {
         let c = columns(&e);
-        assert_eq!(run(&e, &c, &c.public), Ok(()), "{}", e.name);
+        assert!(run(&e, &c, &c.public).is_ok(), "{}", e.name);
     }
 }
 
@@ -54,7 +55,7 @@ fn a_tampered_public_output_is_rejected() {
         for row in [first_output, c.gates - 1] {
             let mut claimed = c.public.clone();
             claimed[row] ^= 1;
-            assert!(matches!(run(&e, &c, &claimed), Err(Rejected::Verify(_))), "{} row {row}", e.name);
+            assert!(run(&e, &c, &claimed).is_err(), "{} row {row}", e.name);
         }
     }
 }
