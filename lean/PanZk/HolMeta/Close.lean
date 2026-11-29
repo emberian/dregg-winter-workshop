@@ -425,4 +425,129 @@ theorem collectFree_complete {s : Store} (hs : StoreOk s) {t : Term} (ht : tmIma
   (collectFree_go hs (sizeOf t) t (Nat.le_refl _) ∅ ∅ [] ht (fun _ h => by cases h)
     (fun _ _ h => by simp at h)).2.1
 
+/-- A variable that `collectFree` does not report is not free in the erased
+term. -/
+theorem fvFree_of_fvIn {s : Store} (hs : StoreOk s) {acc : Std.HashSet TmVarKey}
+    {vname : OTName} {vty : HolType} (hvty : tyImage s vty)
+    (hnc : acc.contains ⟨vname, vty.id⟩ = false) : ∀ (n : Nat) (t : Term), sizeOf t ≤ n →
+    tmImage s t → FvIn acc t → fvFree vname (eraseTy vty) (eraseTm t) := by
+  intro n
+  induction n with
+  | zero =>
+    intro t hsz
+    cases t
+    simp at hsz
+  | succ n ih =>
+    intro t hsz ht hf
+    have hn := hs.tmOk t ht
+    obtain ⟨i, kind⟩ := t
+    cases kind with
+    | fvar m ty =>
+      simp only [eraseTm, eraseTKind, fvFree, leafAll]
+      intro ⟨h₁, h₂⟩
+      have hty : ty = vty := eraseTy_inj hs hn hvty h₂
+      subst h₁ hty
+      simp only [FvIn, leafAll] at hf
+      rw [hf] at hnc
+      cases hnc
+    | bvar j ty => simp [eraseTm, eraseTKind, fvFree, leafAll]
+    | const m prov ty => simp [eraseTm, eraseTKind, fvFree, leafAll]
+    | app f a ty =>
+      have hsz' : sizeOf (Term.mk i (.app f a ty)) =
+          1 + sizeOf i + (1 + sizeOf f + sizeOf a + sizeOf ty) := by simp
+      simp only [eraseTm, eraseTKind, fvFree, leafAll]
+      exact ⟨ih f (by omega) hn.1 hf.1, ih a (by omega) hn.2.1 hf.2⟩
+    | abs bty body ty =>
+      have hsz' : sizeOf (Term.mk i (.abs bty body ty)) =
+          1 + sizeOf i + (1 + sizeOf bty + sizeOf body + sizeOf ty) := by simp
+      simp only [eraseTm, eraseTKind, fvFree, leafAll]
+      exact ⟨trivial, ih body (by omega) hn.2.1 hf.2⟩
+
+theorem get_ok {s s' a : Store} (h : (get : M Store) s = .ok a s') : s = a ∧ s = s' := by
+  cases h
+  exact ⟨rfl, rfl⟩
+
+/-- A loop that only checks: it leaves the state alone and every element
+passed. -/
+theorem forIn_check {α : Type} (P : α → Prop) (f : α → PUnit → M (ForInStep PUnit))
+    (s : Store)
+    (hf : ∀ x r s', f x PUnit.unit s = .ok r s' → s' = s ∧ r = .yield PUnit.unit ∧ P x) :
+    ∀ (xs : List α) (u : PUnit) (s' : Store), forIn xs PUnit.unit f s = .ok u s' →
+      s' = s ∧ ∀ x, x ∈ xs → P x := by
+  intro xs
+  induction xs with
+  | nil =>
+    intro u s' h
+    simp only [List.forIn_nil] at h
+    obtain ⟨_, hs⟩ := pure_ok h
+    exact ⟨hs.symm, fun _ hx => by cases hx⟩
+  | cons x xs ih =>
+    intro u s' h
+    simp only [List.forIn_cons] at h
+    obtain ⟨r, s₁, hx, k⟩ := bind_ok h
+    obtain ⟨rfl, rfl, hp⟩ := hf x r s₁ hx
+    dsimp only at k
+    obtain ⟨hs, hrest⟩ := ih u s' k
+    refine ⟨hs, ?_⟩
+    intro y hy
+    cases hy with
+    | head => exact hp
+    | tail _ hy => exact hrest y hy
+
+theorem ruleAbs_rel {s s' : Store} {vname : OTName} {vty : HolType} {th₁ th : Thm}
+    (hs : StoreOk s) (hn : Normal s) (hvty : tyImage s vty) (t₁ : ThmOk s th₁)
+    (h : ruleAbs vname vty th₁ s = .ok th s') :
+    StoreOk s' ∧ Ext s s' ∧ ThmOk s' th := by
+  unfold ruleAbs at h
+  obtain ⟨⟨l, r⟩, s₁, hd, k₁⟩ := bind_ok h
+  clear h
+  obtain ⟨⟨w₁⟩, hbh⟩ := thmOk_isBool t₁
+  obtain ⟨hse, hl, hr, hlr, hsh⟩ := destEq_rel hs t₁.concl hn.2.2 w₁ hd
+  have hse' := hse.symm
+  subst hse'
+  dsimp only at k₁
+  obtain ⟨u, s₂, hloop, k₂⟩ := bind_ok k₁
+  clear k₁
+  obtain ⟨hse, hfree⟩ := forIn_check
+    (fun h => (collectFree h).contains ⟨vname, vty.id⟩ = false) _ s (by
+      intro x r s' hx
+      obtain ⟨st, s₀, hget, k⟩ := bind_ok hx
+      obtain ⟨hg₁, hg₂⟩ := get_ok hget
+      rw [← hg₁, ← hg₂] at k
+      by_cases hc : (!s.options.weakAbs && (collectFree x).contains ⟨vname, vty.id⟩) = true
+      · rw [if_pos hc] at k
+        obtain ⟨_, _, hthrow, _⟩ := bind_ok k
+        cases hthrow
+      · rw [if_neg hc] at k
+        obtain ⟨hp, hs'⟩ := pure_ok k
+        refine ⟨hs'.symm, hp.symm, ?_⟩
+        simpa [hn.2.1] using hc) th₁.hyps u s₂ hloop
+  have hse' := hse.symm
+  subst hse'
+  have hd₁ := t₁.deriv
+  rw [hsh] at hd₁
+  obtain ⟨_, ⟨wl⟩, ⟨wr⟩⟩ := wt_semEq_inv (hsh ▸ w₁)
+  have hlin : TmIn s [] l := ⟨hl, ⟨wl⟩⟩
+  have hrin : TmIn s [] r := ⟨hr, ⟨hlr ▸ wr⟩⟩
+  obtain ⟨al, s₃, hal, k₃⟩ := bind_ok k₂
+  clear k₂
+  obtain ⟨hs₃, e₃, hali, hale, halt⟩ := mkAbsVar_rel hs hvty hlin hal
+  obtain ⟨ar, s₄, har, k₄⟩ := bind_ok k₃
+  clear k₃
+  obtain ⟨hs₄, e₄, hari, hare, _⟩ := mkAbsVar_rel hs₃ (e₃.ty _ hvty) (hrin.mono e₃) har
+  obtain ⟨c, s₅, hc, k₅⟩ := bind_ok k₄
+  clear k₄
+  obtain ⟨hs₅, e₅, hci, _, hce, _⟩ := mkEq_rel hs₄ (e₄.tm _ hali.1) hari.1 hc
+  obtain ⟨hs₆, e₆, rfl⟩ := mkThm_rel hs₅ k₅
+  have e₃₆ := ((e₃.trans e₄).trans e₅).trans e₆
+  have hd := Deriv.absThm _ _ _ _ vname (eraseTy vty) hd₁ (by
+    intro e he
+    obtain ⟨x, hx, rfl⟩ := List.mem_map.mp he
+    exact fvFree_of_fvIn hs hvty (hfree x hx) (sizeOf x) x (Nat.le_refl _) (t₁.hyps x hx)
+      (collectFree_complete hs (t₁.hyps x hx)))
+  rw [← hale, hlr, ← hare, ← hlr, ← halt, ← hce] at hd
+  exact ⟨hs₆, e₃₆, thmOk_finish hs₆ (fun x hx => e₃₆.tm _ (t₁.hyps x hx)) (e₆.tm _ hci)
+    (fun a ha => ⟨e₃₆.tm _ (t₁.axs a ha).1, fun x hx => e₃₆.tm _ ((t₁.axs a ha).2 x hx)⟩)
+    (fun d hd' => DefOk.mono e₃₆ (t₁.defs d hd')) hd (fun _ he => he) hbh⟩
+
 end PanZk.HolMeta
