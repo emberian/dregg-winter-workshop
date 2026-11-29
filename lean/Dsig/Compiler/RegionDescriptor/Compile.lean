@@ -13,7 +13,8 @@ gates of `lowerRegion`, and `64 * b` public output rows last (copies of the outp
   `r.eval ins`.
 
 Both are for `IsWord` regions with `regionCost r ≤ 2 ^ 24`, a bound on the row count that is a
-plain recursive function of the region. The statement and the witness are lookups into the
+plain recursive function of the region; under the same hypotheses `compileRegion_valid` says the
+descriptor passes `validateDescriptor`. The statement and the witness are lookups into the
 computable lists `publicColumn` and `regionWitnessColumns`. -/
 
 namespace Dsig.Compiler.RegionDescriptor
@@ -199,6 +200,12 @@ theorem regionCircuit_wf_fit {a b : Nat} (r : Region a b) (hr : r.IsWord) (hfit 
     GatesWF (regionCircuit r).gates ∧ (regionCircuit r).gates.length ≤ 2 ^ 24 := by
   obtain ⟨_, hwf, hcost, _⟩ := regionGates_facts r hr (fun _ => 0) (fun _ => by decide)
   exact ⟨hwf, Nat.le_trans hcost hfit⟩
+
+/-- The descriptor of a word region within the row bound passes the schema validator. -/
+theorem compileRegion_valid {a b : Nat} (r : Region a b) (hr : r.IsWord) (hfit : regionCost r ≤ 2 ^ 24) :
+    validateDescriptor (compileRegion r) = .ok () := by
+  obtain ⟨h1, h2⟩ := regionCircuit_wf_fit r hr hfit
+  exact circuitDescriptor_valid (regionCircuit r) h1 h2
 
 /-! ## The statement on input and output rows -/
 
