@@ -1060,6 +1060,44 @@ mod tests {
             assert_eq!(proof::prove_local(&Pinned(&rel), &x, &mut rng).err(), Some(Error::Certificate), "{q:?} +{inflate}");
         }
     }
+    /// The loaded local circuit rejects a plant `Plant::valid` rejects, sealed to the plant
+    /// digest and certified with its own optimal plan and table, so that only validity can fail:
+    /// an initial level strictly between `0` and the minimum, and a capacity above `4`.
+    #[test]
+    fn local_circuit_rejects_an_invalid_plant() {
+        let mut rng = XofRng::from_seed([32; 32]);
+        let m = market();
+        let certificate = |g: Plant| {
+            let salt = [5, 6, 7, 8];
+            let root = digest(&tagged(PLANT_TAG, m.epoch, 0, &[g.pack(), salt[0], salt[1], salt[2], salt[3]]));
+            let (dp, q) = g.solve(&m);
+            let lower = dp[0][g.initial as usize];
+            let packed = q.iter().enumerate().map(|(t, v)| u64::from(*v) << (6 * t)).sum();
+            let port = [packed, q.into_iter().map(|v| g.cost(v)).sum(), lower, 1, 2, 3, 4];
+            let mut x = vec![g.pack()];
+            x.extend(salt);
+            x.extend(port);
+            x.extend(q.map(u64::from));
+            for row in &dp[..T] {
+                x.extend(row);
+            }
+            (root, digest(&tagged(PORT_TAG, m.epoch, 0, &port)), x)
+        };
+        let (plant_root, port, x) = certificate(plant());
+        let rel = Local { m: &m, slot: 0, plant: plant_root, port };
+        proof::prove_local(&Pinned(&rel), &x, &mut rng).expect("the same construction on a valid plant proves");
+        let mut low = plant();
+        low.minimum = 2;
+        low.initial = 1;
+        let mut wide = plant();
+        wide.capacity = 5;
+        for (name, g) in [("initial below minimum", low), ("capacity 5", wide)] {
+            assert!(!g.valid());
+            let (plant_root, port, x) = certificate(g);
+            let rel = Local { m: &m, slot: 0, plant: plant_root, port };
+            assert_eq!(proof::prove_local(&Pinned(&rel), &x, &mut rng).err(), Some(Error::Certificate), "{name}");
+        }
+    }
     #[test]
     fn private_dp_matches_independent_trajectory_enumeration() {
         let mut m = market();

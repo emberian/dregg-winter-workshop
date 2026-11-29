@@ -1,24 +1,20 @@
 import Dsig.DarkCoord.DispatchLocal
 
-/-! # `Dsig.DarkCoord.DispatchLocalSound` — what a satisfying local tape means (in progress)
+/-! # `Dsig.DarkCoord.DispatchLocalSound` — what a satisfying local tape means
 
-Soundness of the pieces of `localCircuit` (`Dsig.DarkCoord.DispatchLocal`), each from the gadget
-lemmas of `R1csGadgets`. Proved: the step-legality indicator (`inStepR_sound`, against
-`inStepNat`, which is `Plant::step` negated), three-bit equality and the cost lookup
-(`bitEq3R_sound`, `lookupR_sound`), the cost table (`costsR_sound`), the shifted prices of `i16`
-public prices (`evalR1csLin_shiftedPrice`), the Bellman inequalities of a period
-(`bellPriorR_sound`, `bellNextR_sound`: for every legal `prior → next`,
-`dp[t][prior] ≤ costs[next] + SHIFT - next · price + dp[t+1][next]`), and one period
-(`periodR_sound`: the plan level is a legal step, the running injections and cost advance by its
-injection and cost, and the period's Bellman inequalities hold).
+`localR_sound`: every assignment satisfying `localCircuit` whose price wires hold `i16` prices
+satisfies `LocalSpec`: a valid plant (`PlantOk`, `Plant::valid`) sealed to the public plant
+digest, a plan of legal steps (`StepOk`, `Plant::step`) from its initial level, a table `dp` of
+23-bit values satisfying every Bellman inequality of the price-reduced cost, and the port words
+(the plan's packed injections and cost, and the lower bound `dp[0][init]`) sealed to the public
+port digest. `localSpec_lower_le` says what the table certifies: the lower bound is at most the
+price-reduced cost of every legal plan.
 
-**Open** (the move M5 is not finished until these exist): the plant opening (`plantR_sound`: the
-packed plant limbs `PlantVals.lo` / `hi`, the plant seal and `PlantOk`), the fold over the three
-periods, and the top-level `localR_sound : evalR1csTape localCircuit.tape w = true → PricesI16 w
-price → LocalSpec w price`. The definitions `PlantVals`, `PlantOk`, `PlantFacts` below are the
-statement they are to prove; a first attempt at the packed-limb evaluation over the
-`zipIdx`-built `PlantH.packedLo` made the kernel time out, so the next step is to write
-`packedLo` as an explicit thirteen-term list and evaluate it term by term.
+The pieces, each from the gadget lemmas of `R1csGadgets`: the step-legality indicator
+(`inStepR_sound`), three-bit equality and the cost lookup (`bitEq3R_sound`, `lookupR_sound`), the
+cost table (`costsR_sound`), the shifted prices (`evalR1csLin_shiftedPrice`), the Bellman
+inequalities of a period (`bellPriorR_sound`, `bellNextR_sound`), one period (`periodR_sound`),
+and the plant opening (`plantR_sound`).
 -/
 
 namespace Dsig.DarkCoord.Dispatch
@@ -734,6 +730,43 @@ theorem zipIdx_bits_sum {w : Nat → Fp61} :
     simp only [bitsNat, Nat.pow_succ, Nat.mul_add, Nat.mul_assoc]
     rw [Nat.mul_comm (evalR1csLin x w).val, Nat.mul_comm 2 (bitsNat w xs)]
 
+/-- The low packed limb, on the values of its parts. -/
+theorem packedLo_eval {w : Nat → Fp61} {p : PlantH}
+    {bus mn cap up down init width a0 a1 a2 m0 x0 x1 : Nat}
+    (hb : (evalR1csLin p.bus w).val = bus) (hmn : (evalR1csLin p.min w).val = mn)
+    (hcap : (evalR1csLin p.cap w).val = cap) (hup : (evalR1csLin p.up w).val = up)
+    (hdown : (evalR1csLin p.down w).val = down) (hinit : (evalR1csLin p.initial w).val = init)
+    (hwd : (evalR1csLin p.width w).val = width)
+    (ha0 : (evalR1csLin (p.avail.getD 0 R1csLin.zero) w).val = a0)
+    (ha1 : (evalR1csLin (p.avail.getD 1 R1csLin.zero) w).val = a1)
+    (ha2 : (evalR1csLin (p.avail.getD 2 R1csLin.zero) w).val = a2)
+    (hm0 : (evalR1csLin p.m0.2 w).val = m0)
+    (hx0 : (evalR1csLin (p.m1.1.getD 0 R1csLin.zero) w).val = x0)
+    (hx1 : (evalR1csLin (p.m1.1.getD 1 R1csLin.zero) w).val = x1) :
+    evalR1csLin p.packedLo w = Fp61.ofNat ([bus * 2 ^ 0, mn * 2 ^ 1, cap * 2 ^ 4, up * 2 ^ 7,
+      down * 2 ^ 10, init * 2 ^ 13, width * 2 ^ 16, a0 * 2 ^ 19, a1 * 2 ^ 20, a2 * 2 ^ 21,
+      m0 * 2 ^ 22, x0 * 2 ^ 30, x1 * 2 ^ 31].sum) := by
+  rw [PlantH.packedLo, evalR1csLin_shiftSum]
+  dsimp only [List.map]
+  rw [hb, hmn, hcap, hup, hdown, hinit, hwd, ha0, ha1, ha2, hm0, hx0, hx1]
+
+theorem lo_lt {bus mn cap up down init width a0 a1 a2 m0 x0 x1 : Nat} (h1 : bus ≤ 1) (h2 : mn < 8)
+    (h3 : cap < 8) (h4 : up < 8) (h5 : down < 8) (h6 : init < 8) (h7 : width < 8) (h8 : a0 ≤ 1)
+    (h9 : a1 ≤ 1) (h10 : a2 ≤ 1) (h11 : m0 < 256) (h12 : x0 ≤ 1) (h13 : x1 ≤ 1) :
+    [bus * 2 ^ 0, mn * 2 ^ 1, cap * 2 ^ 4, up * 2 ^ 7, down * 2 ^ 10, init * 2 ^ 13,
+      width * 2 ^ 16, a0 * 2 ^ 19, a1 * 2 ^ 20, a2 * 2 ^ 21, m0 * 2 ^ 22, x0 * 2 ^ 30,
+      x1 * 2 ^ 31].sum < 2 ^ 32 := by
+  rw [List.sum_cons, List.sum_cons, List.sum_cons, List.sum_cons, List.sum_cons, List.sum_cons,
+    List.sum_cons, List.sum_cons, List.sum_cons, List.sum_cons, List.sum_cons, List.sum_cons,
+    List.sum_cons, List.sum_nil]
+  simp only [Nat.reducePow]
+  omega
+
+/-- The high packed limb: the bits of `m1` from bit 2. -/
+theorem packedHi_eval {w : Nat → Fp61} {p : PlantH} :
+    evalR1csLin p.packedHi w = Fp61.ofNat (bitsNat w (p.m1.1.drop 2)) := by
+  rw [PlantH.packedHi, evalR1csLin_shiftSum, zipIdx_bits_sum, Nat.pow_zero, Nat.one_mul]
+
 /-- The private plant: bus, the six 3-bit fields, the three availability bits, the two marginal
     costs and the eight salt limbs. -/
 structure PlantVals where
@@ -754,11 +787,12 @@ structure PlantVals where
 /-- The availability bit of period `t`. -/
 def PlantVals.a (v : PlantVals) (t : Nat) : Nat := if t = 0 then v.a0 else if t = 1 then v.a1 else v.a2
 
-/-- The low `u32` limb of the packed plant word `Plant::pack`. -/
+/-- The low `u32` limb of the packed plant word `Plant::pack`: `bus | fields << (1 + 3 i) |
+    avail << (19 + t) | m0 << 22 | m1 << 30`, of which the low two bits of `m1` fit. -/
 def PlantVals.lo (v : PlantVals) : Nat :=
-  v.bus + v.mn * 2 ^ 1 + v.cap * 2 ^ 4 + v.up * 2 ^ 7 + v.down * 2 ^ 10 + v.init * 2 ^ 13 +
-    v.width * 2 ^ 16 + v.a0 * 2 ^ 19 + v.a1 * 2 ^ 20 + v.a2 * 2 ^ 21 + v.m0 * 2 ^ 22 +
-    v.m1 % 4 * 2 ^ 30
+  [v.bus * 2 ^ 0, v.mn * 2 ^ 1, v.cap * 2 ^ 4, v.up * 2 ^ 7, v.down * 2 ^ 10, v.init * 2 ^ 13,
+    v.width * 2 ^ 16, v.a0 * 2 ^ 19, v.a1 * 2 ^ 20, v.a2 * 2 ^ 21, v.m0 * 2 ^ 22,
+    v.m1 % 2 * 2 ^ 30, v.m1 / 2 % 2 * 2 ^ 31].sum
 
 /-- The high limb: the top six bits of `m1`. -/
 def PlantVals.hi (v : PlantVals) : Nat := v.m1 / 4
@@ -841,5 +875,457 @@ theorem keeps_plantR (b : TB) : Keeps b (plantR b).2 := by
     ((keeps_notLtR _ _ _).trans ((keeps_notLtR _ _ _).trans ((keeps_notLtR _ _ _).trans
     ((keeps_ltBounded _ _ _ _).trans ((keeps_ltBounded _ _ _ _).trans ((keeps_andBit _ _ _).trans
     (keeps_linEq _ _ _))))))))))))))))
+
+theorem unpack_lt_p61 {w : Nat → Fp61} {n : Nat} {r : List R1csLin × R1csLin} (h : UnpackOk w n r)
+    (hn : n ≤ 60) : bitsNat w r.1 < p61 := Nat.lt_trans h.2.2.1 (pow_le_p61 hn)
+
+theorem bitsNat_cons2 {w : Nat → Fp61} {x0 x1 : R1csLin} {rest : List R1csLin} (h0 : IsBit w x0)
+    (h1 : IsBit w x1) :
+    bitsNat w (x0 :: x1 :: rest) % 2 = (evalR1csLin x0 w).val ∧
+    bitsNat w (x0 :: x1 :: rest) / 2 % 2 = (evalR1csLin x1 w).val ∧
+    bitsNat w (x0 :: x1 :: rest) / 4 = bitsNat w rest := by
+  have := isBit_val h0; have := isBit_val h1
+  simp only [bitsNat]
+  omega
+
+/-- **The plant opening**: a satisfying assignment has a plant in range, sealed to the public
+    plant digest and valid, and the plant handles evaluate to it. -/
+theorem plantR_sound {w : Nat → Fp61} {b : TB} (h : Holds w (plantR b).2) :
+    ∃ v : PlantVals, PlantOk w v ∧ PlantFacts w (plantR b).1 v := by
+  let bus := unpackBits 1 b
+  let fields := unpacksR 3 6 bus.2
+  let avail := unpacksR 1 3 fields.2
+  let m0 := unpackBits 8 avail.2
+  let m1 := unpackBits 8 m0.2
+  let salts := allocBases 8 m1.2
+  let p : PlantH := ⟨bus.1.2, fields.1, avail.1.map (·.2), m0.1, m1.1⟩
+  let sealed := sealWordsR (plantR.portHeaderR' plantTag)
+    ([(p.packedLo, p.packedHi)] ++ saltPairs salts.1) ((List.range 6).map fun l => R1csLin.wire (11 + l))
+    salts.2
+  let four := R1csLin.constNat 4
+  let v1 := notLtR four p.cap sealed
+  let v2 := notLtR four p.up v1
+  let v3 := notLtR four p.down v2
+  let v4 := notLtR p.cap p.min v3
+  let v5 := notLtR p.cap p.initial v4
+  let v6 := notLtR p.cap p.width v5
+  let initOn := ltBounded R1csLin.zero p.initial 4 v6
+  let small := ltBounded p.initial p.min 4 initOn.2
+  let inv := andBit initOn.1 small.1 small.2
+  have hEnd : Holds w (linEq inv.1 R1csLin.zero inv.2) := h
+  have hInv : Holds w inv.2 := Holds.of_keeps (keeps_linEq _ _ _) hEnd
+  have hSm : Holds w small.2 := Holds.of_keeps (keeps_andBit _ _ _) hInv
+  have hIo : Holds w initOn.2 := Holds.of_keeps (keeps_ltBounded _ _ _ _) hSm
+  have hV6 : Holds w v6 := Holds.of_keeps (keeps_ltBounded _ _ _ _) hIo
+  have hV5 : Holds w v5 := Holds.of_keeps (keeps_notLtR _ _ _) hV6
+  have hV4 : Holds w v4 := Holds.of_keeps (keeps_notLtR _ _ _) hV5
+  have hV3 : Holds w v3 := Holds.of_keeps (keeps_notLtR _ _ _) hV4
+  have hV2 : Holds w v2 := Holds.of_keeps (keeps_notLtR _ _ _) hV3
+  have hV1 : Holds w v1 := Holds.of_keeps (keeps_notLtR _ _ _) hV2
+  have hSe : Holds w sealed := Holds.of_keeps (keeps_notLtR _ _ _) hV1
+  have hSa : Holds w salts.2 := Holds.of_keeps (keeps_sealWordsR _ _ _ _) hSe
+  have hM1 : Holds w m1.2 := Holds.of_keeps (keeps_portR.keeps_allocBases_ 8 _) hSa
+  have hM0 : Holds w m0.2 := Holds.of_keeps (keeps_unpackBits 8 _) hM1
+  have hAv : Holds w avail.2 := Holds.of_keeps (keeps_unpackBits 8 _) hM0
+  have hFi : Holds w fields.2 := Holds.of_keeps (keeps_unpacksR 1 3 _) hAv
+  have hBu : Holds w bus.2 := Holds.of_keeps (keeps_unpacksR 3 6 _) hFi
+  -- the openings
+  have uB : UnpackOk w 1 bus.1 := unpackBits_sound hBu
+  have uM0 : UnpackOk w 8 m0.1 := unpackBits_sound hM0
+  have uM1 : UnpackOk w 8 m1.1 := unpackBits_sound hM1
+  obtain ⟨hFl, hFu⟩ := unpacksR_sound 3 6 bus.2 hFi
+  obtain ⟨hAl, hAu⟩ := unpacksR_sound 1 3 fields.2 hAv
+  obtain ⟨f0, f1, f2, f3, f4, f5, hF⟩ := list_six hFl
+  obtain ⟨c0, c1, c2, hA⟩ := list_three hAl
+  have uF : ∀ f ∈ [f0, f1, f2, f3, f4, f5], UnpackOk w 3 f := by rw [← hF]; exact hFu
+  have uA : ∀ c ∈ [c0, c1, c2], UnpackOk w 1 c := by rw [← hA]; exact hAu
+  have u0 := uF f0 (by simp); have u1 := uF f1 (by simp); have u2 := uF f2 (by simp)
+  have u3 := uF f3 (by simp); have u4 := uF f4 (by simp); have u5 := uF f5 (by simp)
+  have ua0 := uA c0 (by simp); have ua1 := uA c1 (by simp); have ua2 := uA c2 (by simp)
+  obtain ⟨y0, y1, rest, hM1l, hRest⟩ := list_eight uM1.1
+  have hy0 : IsBit w y0 := uM1.2.1 y0 (by rw [hM1l]; simp)
+  have hy1 : IsBit w y1 := uM1.2.1 y1 (by rw [hM1l]; simp)
+  have hp : (plantR b).1 = p := rfl
+  rw [hp]
+  have pBus : p.bus = bus.1.2 := rfl
+  have pMin : p.min = f0.2 := by show (fields.1.getD 0 _).2 = _; rw [hF]; rfl
+  have pCap : p.cap = f1.2 := by show (fields.1.getD 1 _).2 = _; rw [hF]; rfl
+  have pUp : p.up = f2.2 := by show (fields.1.getD 2 _).2 = _; rw [hF]; rfl
+  have pDown : p.down = f3.2 := by show (fields.1.getD 3 _).2 = _; rw [hF]; rfl
+  have pInit : p.initial = f4.2 := by show (fields.1.getD 4 _).2 = _; rw [hF]; rfl
+  have pWidth : p.width = f5.2 := by show (fields.1.getD 5 _).2 = _; rw [hF]; rfl
+  have pInitB : p.initBits = f4.1 := by show (fields.1.getD 4 _).1 = _; rw [hF]; rfl
+  have pAvail : p.avail = [c0.2, c1.2, c2.2] := by show avail.1.map (·.2) = _; rw [hA]; rfl
+  have pM0 : p.m0 = m0.1 := rfl
+  have pM1 : p.m1 = m1.1 := rfl
+  -- values
+  have e3 : ∀ f : List R1csLin × R1csLin, UnpackOk w 3 f →
+      evalR1csLin f.2 w = Fp61.ofNat (bitsNat w f.1) ∧ bitsNat w f.1 < 8 ∧
+      (evalR1csLin f.2 w).val = bitsNat w f.1 := fun f hf =>
+    ⟨hf.2.2.2, hf.2.2.1, unpack_val_lt hf (by decide)⟩
+  have e1 : ∀ f : List R1csLin × R1csLin, UnpackOk w 1 f →
+      evalR1csLin f.2 w = Fp61.ofNat (bitsNat w f.1) ∧ bitsNat w f.1 < 2 ∧
+      (evalR1csLin f.2 w).val = bitsNat w f.1 ∧ IsBit w f.2 := fun f hf =>
+    ⟨hf.2.2.2, hf.2.2.1, unpack_val_lt hf (by decide), isBit_of_lt2 hf.2.2.2 hf.2.2.1⟩
+  have e8 : ∀ f : List R1csLin × R1csLin, UnpackOk w 8 f →
+      evalR1csLin f.2 w = Fp61.ofNat (bitsNat w f.1) ∧ bitsNat w f.1 < 256 ∧
+      (evalR1csLin f.2 w).val = bitsNat w f.1 := fun f hf =>
+    ⟨hf.2.2.2, hf.2.2.1, unpack_val_lt hf (by decide)⟩
+  obtain ⟨eB, lB, vB, iB⟩ := e1 _ uB
+  obtain ⟨eA0, lA0, vA0, iA0⟩ := e1 _ ua0
+  obtain ⟨eA1, lA1, vA1, iA1⟩ := e1 _ ua1
+  obtain ⟨eA2, lA2, vA2, iA2⟩ := e1 _ ua2
+  obtain ⟨eF0, lF0, vF0⟩ := e3 _ u0
+  obtain ⟨eF1, lF1, vF1⟩ := e3 _ u1
+  obtain ⟨eF2, lF2, vF2⟩ := e3 _ u2
+  obtain ⟨eF3, lF3, vF3⟩ := e3 _ u3
+  obtain ⟨eF4, lF4, vF4⟩ := e3 _ u4
+  obtain ⟨eF5, lF5, vF5⟩ := e3 _ u5
+  obtain ⟨eM0, lM0, vM0⟩ := e8 _ uM0
+  obtain ⟨eM1, lM1, vM1⟩ := e8 _ uM1
+  let v : PlantVals :=
+    { bus := bitsNat w bus.1.1, mn := bitsNat w f0.1, cap := bitsNat w f1.1, up := bitsNat w f2.1,
+      down := bitsNat w f3.1, init := bitsNat w f4.1, width := bitsNat w f5.1,
+      a0 := bitsNat w c0.1, a1 := bitsNat w c1.1, a2 := bitsNat w c2.1,
+      m0 := bitsNat w m0.1.1, m1 := bitsNat w m1.1.1,
+      salts := salts.1.map fun x => (evalR1csLin x w).val }
+  have hm1b := bitsNat_cons2 (w := w) (rest := rest) hy0 hy1
+  rw [← hM1l] at hm1b
+  -- the seal
+  have hLoE : evalR1csLin p.packedLo w = Fp61.ofNat v.lo := by
+    rw [packedLo_eval (rfl : (evalR1csLin p.bus w).val = _) (rfl : (evalR1csLin p.min w).val = _)
+      rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl]
+    have g0 : (p.avail.getD 0 R1csLin.zero) = c0.2 := by rw [pAvail]; rfl
+    have g1 : (p.avail.getD 1 R1csLin.zero) = c1.2 := by rw [pAvail]; rfl
+    have g2 : (p.avail.getD 2 R1csLin.zero) = c2.2 := by rw [pAvail]; rfl
+    have gy0 : (p.m1.1.getD 0 R1csLin.zero) = y0 := by rw [pM1, hM1l]; rfl
+    have gy1 : (p.m1.1.getD 1 R1csLin.zero) = y1 := by rw [pM1, hM1l]; rfl
+    rw [g0, g1, g2, gy0, gy1, pBus, pMin, pCap, pUp, pDown, pInit, pWidth, pM0, vB, vF0, vF1, vF2,
+      vF3, vF4, vF5, vA0, vA1, vA2, vM0, ← hm1b.1, ← hm1b.2.1]
+    rfl
+  have hLoLt : v.lo < p61 := by
+    have := lo_lt (bus := v.bus) (mn := v.mn) (cap := v.cap) (up := v.up) (down := v.down)
+      (init := v.init) (width := v.width) (a0 := v.a0) (a1 := v.a1) (a2 := v.a2) (m0 := v.m0)
+      (x0 := v.m1 % 2) (x1 := v.m1 / 2 % 2) (by simp only [v]; omega) lF0 lF1 lF2 lF3 lF4 lF5
+      (by simp only [v]; omega) (by simp only [v]; omega) (by simp only [v]; omega) lM0
+      (by omega) (by omega)
+    have h32 : (2 : Nat) ^ 32 < p61 := pow_le_p61 (by decide)
+    exact Nat.lt_trans this h32
+  have hHiE : evalR1csLin p.packedHi w = Fp61.ofNat v.hi := by
+    rw [packedHi_eval, pM1, hM1l]
+    show Fp61.ofNat (bitsNat w rest) = Fp61.ofNat (bitsNat w m1.1.1 / 4)
+    rw [hm1b.2.2]
+  have hHiLt : v.hi < p61 := by
+    have : v.hi < 256 := Nat.lt_of_le_of_lt (Nat.div_le_self _ _) lM1
+    rw [p61_val]; omega
+  have hSeal : ∀ l < 6, (w (11 + l)).val = Guardrail.at_ Guardrail.natOps
+      (sealWordsNat (localHeaderNat w plantTag) ([(v.lo, v.hi)] ++ saltPairsNat v.salts)) l := by
+    intro l hl
+    have hS := sealWordsR_sound (w := w) (plantR.portHeaderR' plantTag)
+      ([(p.packedLo, p.packedHi)] ++ saltPairs salts.1)
+      ((List.range 6).map fun l => R1csLin.wire (11 + l)) salts.2 hSe l hl
+    have hDig : Guardrail.at_ linOps ((List.range 6).map fun l => R1csLin.wire (11 + l)) l =
+        R1csLin.wire (11 + l) := by
+      simp only [Guardrail.at_, List.getD_eq_getElem?_getD, List.getElem?_map,
+        List.getElem?_range hl, Option.map_some, Option.getD_some]
+    rw [hDig, evalR1csLin_wire] at hS
+    rw [hS, localHeader_eval w plantTag (by unfold plantTag; rw [p61_val]; omega), List.map_append,
+      saltPairs_map (fun x => (evalR1csLin x w).val)]
+    simp only [List.map_cons, List.map_nil, hLoE, hHiE, ofNat_val_of_lt hLoLt, ofNat_val_of_lt hHiLt]
+    rfl
+  -- validity
+  have hFour : evalR1csLin four w = Fp61.ofNat 4 := evalR1csLin_constNat 4 w
+  have hCapE : evalR1csLin p.cap w = Fp61.ofNat v.cap := by rw [pCap]; exact eF1
+  have hUpE : evalR1csLin p.up w = Fp61.ofNat v.up := by rw [pUp]; exact eF2
+  have hDownE : evalR1csLin p.down w = Fp61.ofNat v.down := by rw [pDown]; exact eF3
+  have hMinE : evalR1csLin p.min w = Fp61.ofNat v.mn := by rw [pMin]; exact eF0
+  have hInitE : evalR1csLin p.initial w = Fp61.ofNat v.init := by rw [pInit]; exact eF4
+  have hWidthE : evalR1csLin p.width w = Fp61.ofNat v.width := by rw [pWidth]; exact eF5
+  have l16 : ∀ x : Nat, x < 8 → x < 16 := fun _ h => by omega
+  have kCap : v.cap ≤ 4 := notLtR_sound hFour hCapE (by decide) (l16 _ lF1) hV1
+  have kUp : v.up ≤ 4 := notLtR_sound hFour hUpE (by decide) (l16 _ lF2) hV2
+  have kDown : v.down ≤ 4 := notLtR_sound hFour hDownE (by decide) (l16 _ lF3) hV3
+  have kMin : v.mn ≤ v.cap := notLtR_sound hCapE hMinE (l16 _ lF1) (l16 _ lF0) hV4
+  have kInit : v.init ≤ v.cap := notLtR_sound hCapE hInitE (l16 _ lF1) (l16 _ lF4) hV5
+  have kWidth : v.width ≤ v.cap := notLtR_sound hCapE hWidthE (l16 _ lF1) (l16 _ lF5) hV6
+  have sIo := ltBounded_sound hIo (by decide) (evalR1csLin_zero w) hInitE (by decide) (l16 _ lF4)
+  have sSm := ltBounded_sound hSm (by decide) hInitE hMinE (l16 _ lF4) (l16 _ lF0)
+  have sInv := andBit_sound hInv sIo.1 sSm.1
+  have hz := linEq_sound (w := w) hEnd
+  rw [evalR1csLin_zero] at hz
+  have kSmall : ¬ (0 < v.init ∧ v.init < v.mn) := fun ⟨ha, hb⟩ => by
+    have h1 := sInv.2.mpr ⟨sIo.2.mpr ha, sSm.2.mpr hb⟩
+    rw [hz] at h1
+    exact absurd h1 (by decide)
+  have hSaltsLen : v.salts.length = 8 := by
+    show (salts.1.map _).length = 8
+    rw [List.length_map]; exact allocBases_length 8 _
+  refine ⟨v, ⟨by simp only [v]; omega, lF0, lF1, lF2, lF3, lF4, lF5, by simp only [v]; omega,
+    by simp only [v]; omega, by simp only [v]; omega, lM0, lM1, hSaltsLen, hSeal, kCap, kUp, kDown,
+    kMin, kInit, kWidth, kSmall⟩, ?_⟩
+  refine ⟨⟨iB, vB⟩, ⟨hMinE, hCapE, hUpE, hDownE, lF0, lF1, lF2, lF3⟩, hInitE, hWidthE, ?_, ?_,
+    eM0, eM1⟩
+  · obtain ⟨x0, x1, x2, hx⟩ := list_three u4.1
+    have hb := u4.2.1
+    rw [hx] at hb
+    refine ⟨x0, x1, x2, by rw [pInitB, hx], hb x0 (by simp), hb x1 (by simp), hb x2 (by simp), ?_⟩
+    show bitsNat w [x0, x1, x2] = bitsNat w f4.1
+    rw [hx]
+  · intro t ht
+    obtain rfl | rfl | rfl : t = 0 ∨ t = 1 ∨ t = 2 := by omega
+    · refine ⟨by rw [pAvail]; exact iA0, ?_⟩
+      show (evalR1csLin (p.avail.getD 0 R1csLin.zero) w).val = _
+      rw [pAvail]; exact vA0
+    · refine ⟨by rw [pAvail]; exact iA1, ?_⟩
+      show (evalR1csLin (p.avail.getD 1 R1csLin.zero) w).val = _
+      rw [pAvail]; exact vA1
+    · refine ⟨by rw [pAvail]; exact iA2, ?_⟩
+      show (evalR1csLin (p.avail.getD 2 R1csLin.zero) w).val = _
+      rw [pAvail]; exact vA2
+
+/-! ## 8. The whole relation -/
+
+/-- The level before period `t`: the initial level, then the plan's. -/
+def prevLevel (v : PlantVals) (q : Nat → Nat) (t : Nat) : Nat := if t = 0 then v.init else q (t - 1)
+
+/-- The ramp limits apply in period `t` when the plant is available in `t` and (for `t > 0`)
+    in `t - 1`. -/
+def bothNat (v : PlantVals) (t : Nat) : Nat := if t = 0 then v.a 0 else v.a t * v.a (t - 1)
+
+/-- Level `cur` after `prev` is a legal step in period `t` (`Plant::step`). -/
+def StepOk (v : PlantVals) (t prev cur : Nat) : Prop :=
+  inStepNat v.mn v.cap v.up v.down (1 - v.a t) (bothNat v t) prev cur = false
+
+/-- The packed injections of a plan: level `q t` in the 3-bit cell `2 t + bus`. -/
+def planInj (v : PlantVals) (q : Nat → Nat) : Nat :=
+  0 + injAdd v.bus (q 0) 0 + injAdd v.bus (q 1) 1 + injAdd v.bus (q 2) 2
+
+/-- The cost of a plan. -/
+def planCost (v : PlantVals) (q : Nat → Nat) : Nat :=
+  0 + costNat v.width v.m0 v.m1 (q 0) + costNat v.width v.m0 v.m1 (q 1) +
+    costNat v.width v.m0 v.m1 (q 2)
+
+/-- The private opening of one provider's local certificate. -/
+structure LocalOpen where
+  plant : PlantVals
+  q : Nat → Nat
+  dp : Nat → Nat
+  salts : List Nat
+
+/-- The sealed port words `(packed injections, cost, lower bound, salt[0..4])`. -/
+def LocalOpen.portBody (o : LocalOpen) : List (Nat × Nat) :=
+  [(planInj o.plant o.q, 0), (planCost o.plant o.q, 0), (o.dp o.plant.init, 0)] ++
+    saltPairsNat o.salts
+
+/-- What a satisfying local tape means: a valid plant sealed to the plant digest (wires
+    `11..16`); a plan of legal steps from the initial level; a table `dp` of 23-bit values
+    satisfying every Bellman inequality of the price-reduced cost; and the port words (the plan's
+    injections and cost, and the lower bound `dp[0][init]`) sealed to the port digest (wires
+    `17..22`). -/
+def LocalSpec (w : Nat → Fp61) (price : Nat → Nat → Int) : Prop :=
+  ∃ o : LocalOpen, PlantOk w o.plant ∧
+    (∀ t < 3, o.q t < 8 ∧ StepOk o.plant t (prevLevel o.plant o.q t) (o.q t)) ∧
+    (∀ j < 15, o.dp j < 2 ^ 23) ∧
+    (∀ t < 3, ∀ next ≤ 4, ∀ prior ≤ 4, StepOk o.plant t prior next →
+      o.dp (5 * t + prior) ≤
+        rhsNat o.plant.width o.plant.m0 o.plant.m1 o.dp t next (busPrice price o.plant.bus t)) ∧
+    o.salts.length = 8 ∧
+    ∀ l < 6, (w (17 + l)).val =
+      Guardrail.at_ Guardrail.natOps (sealWordsNat (localHeaderNat w portTag) o.portBody) l
+
+theorem keeps_periodsR (p : PlantH) (costs dp : List R1csLin) :
+    ∀ (ts : List Nat) (acc : PeriodAcc) (b : TB), Keeps b (periodsR p costs dp ts acc b).2
+  | [], _, b => Keeps.refl b
+  | _ :: ts, _, b => (keeps_periodR _ _ _ _ _ b).trans (keeps_periodsR p costs dp ts _ _)
+
+theorem injAdd_lt {bus q t : Nat} (hq : q < 8) (ht : t < 3) : injAdd bus q t < 2 ^ 18 := by
+  unfold injAdd
+  obtain rfl | rfl | rfl : t = 0 ∨ t = 1 ∨ t = 2 := by omega
+  all_goals (split <;> simp only [Nat.reduceMul, Nat.reducePow] <;> omega)
+
+theorem getD_map_snd {α β : Type} (l : List (α × β)) (j : Nat) (d : α × β) (h : j < l.length) :
+    (l.map (·.2)).getD j d.2 = (l[j]'h).2 := by
+  rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem h]
+  rfl
+
+/-- **Soundness of the local tape**: every assignment satisfying `localCircuit` whose price
+    wires hold `i16` prices satisfies `LocalSpec`. -/
+theorem localR_sound (w : Nat → Fp61) (price : Nat → Nat → Int) (hPr : PricesI16 w price)
+    (h : evalR1csTape localCircuit.tape w = true) : LocalSpec w price := by
+  have hH : Holds w localB := holds_of_finish h
+  let pub := allocBases localNumPublic TB.empty
+  let plant := plantR pub.2
+  let p := plant.1
+  let salts := allocBases 8 plant.2
+  let costs := costsR p salts.2
+  let dp := unpacksR 23 15 costs.2
+  let dpL := dp.1.map (·.2)
+  let acc0 : PeriodAcc := ⟨p.initial, R1csLin.zero, R1csLin.zero⟩
+  let r0 := periodR p costs.1 dpL acc0 0 dp.2
+  let r1 := periodR p costs.1 dpL r0.1 1 r0.2
+  let r2 := periodR p costs.1 dpL r1.1 2 r1.2
+  let lower := lookupR p.initBits (dpL.take 5) r2.2
+  have hSeal : Holds w (sealWordsR (plantR.portHeaderR' portTag)
+      ([(r2.1.inj, R1csLin.zero), (r2.1.cost, R1csLin.zero), (lower.1, R1csLin.zero)] ++
+        saltPairs salts.1)
+      ((List.range 6).map fun l => R1csLin.wire (17 + l)) lower.2) := hH
+  have hLo : Holds w lower.2 := Holds.of_keeps (keeps_sealWordsR _ _ _ _) hSeal
+  have hR2 : Holds w r2.2 := Holds.of_keeps (keeps_lookupR _ _ _) hLo
+  have hR1 : Holds w r1.2 := Holds.of_keeps (keeps_periodR _ _ _ _ _ _) hR2
+  have hR0 : Holds w r0.2 := Holds.of_keeps (keeps_periodR _ _ _ _ _ _) hR1
+  have hDp : Holds w dp.2 := Holds.of_keeps (keeps_periodR _ _ _ _ _ _) hR0
+  have hCo : Holds w costs.2 := Holds.of_keeps (keeps_unpacksR 23 15 _) hDp
+  have hSa : Holds w salts.2 := Holds.of_keeps (keeps_costsR _ _) hCo
+  have hPl : Holds w plant.2 := Holds.of_keeps (keeps_portR.keeps_allocBases_ 8 _) hSa
+  obtain ⟨v, hOk, hF⟩ := plantR_sound hPl
+  obtain ⟨hbus, hmn, hcap, hup, hdown, hinit, hwd, ha0, ha1, ha2, hm0, hm1, hsl, hpseal, hcap4,
+    hup4, hdown4, hmnc, hinc, hwdc, hsmall⟩ := hOk
+  -- costs and the dp table
+  obtain ⟨_, hCosts⟩ := costsR_sound hF.width hwd hF.m0 hF.m1 hCo
+  obtain ⟨hDl, hDu⟩ := unpacksR_sound 23 15 costs.2 hDp
+  let dpv : Nat → Nat := fun j => bitsNat w (dp.1.getD j ([], R1csLin.zero)).1
+  have hDv : DpVals w dpL dpv := by
+    intro j hj
+    have hj' : j < dp.1.length := by rw [hDl]; exact hj
+    have hU := hDu (dp.1[j]'hj') (List.getElem_mem hj')
+    have hg : dp.1.getD j ([], R1csLin.zero) = dp.1[j]'hj' := by
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hj', Option.getD_some]
+    refine ⟨?_, ?_⟩
+    · show evalR1csLin ((dp.1.map (·.2)).getD j (([] : List R1csLin), R1csLin.zero).2) w = _
+      rw [getD_map_snd _ _ _ hj', hU.2.2.2]
+      show _ = Fp61.ofNat (bitsNat w (dp.1.getD j ([], R1csLin.zero)).1)
+      rw [hg]
+    · show bitsNat w (dp.1.getD j ([], R1csLin.zero)).1 < 2 ^ 23
+      rw [hg]; exact hU.2.2.1
+  -- the three periods
+  have hAvB : ∀ t < 3, IsBit w (p.avail.getD t R1csLin.zero) := fun t ht => (hF.avail t ht).1
+  have hAvV : ∀ t < 3, availV w p t = v.a t := fun t ht => (hF.avail t ht).2
+  have hBoth : ∀ t < 3, bothV w p t = bothNat v t := by
+    intro t ht
+    unfold bothV bothNat
+    split
+    · rename_i h0; subst h0; exact hAvV 0 (by decide)
+    · rw [hAvV t ht, hAvV (t - 1) (by omega)]
+  have hBusV : (evalR1csLin p.bus w).val = v.bus := hF.bus.2
+  have hm0' : v.m0 < 256 := hm0
+  have hm1' : v.m1 < 256 := hm1
+  have hZ : evalR1csLin R1csLin.zero w = Fp61.ofNat 0 := evalR1csLin_zero w
+  obtain ⟨Q0, hQ0, hS0, hP0, hI0, hC0, hB0⟩ := periodR_sound (t := 0) (b := dp.2) (acc := acc0)
+    hF.step hcap4 (by decide) hAvB hF.bus.1 hCosts hm0' hm1' hDv hPr hF.initial hinit hZ hZ hR0
+  obtain ⟨Q1, hQ1, hS1, hP1, hI1, hC1, hB1⟩ := periodR_sound (t := 1) (b := r0.2) (acc := r0.1)
+    hF.step hcap4 (by decide) hAvB hF.bus.1 hCosts hm0' hm1' hDv hPr hP0 hQ0 hI0 hC0 hR1
+  obtain ⟨Q2, hQ2, hS2, _, hI2, hC2, hB2⟩ := periodR_sound (t := 2) (b := r1.2) (acc := r1.1)
+    hF.step hcap4 (by decide) hAvB hF.bus.1 hCosts hm0' hm1' hDv hPr hP1 hQ1 hI1 hC1 hR2
+  rw [hBusV] at hI0 hI1 hI2 hB0 hB1 hB2
+  let q : Nat → Nat := fun t => if t = 0 then Q0 else if t = 1 then Q1 else Q2
+  -- the lower bound
+  obtain ⟨x0, x1, x2, hIb, hx0, hx1, hx2, hxv⟩ := hF.initBits
+  have hTab : ∀ j ≤ 4, evalR1csLin ((dpL.take 5).getD j R1csLin.zero) w = Fp61.ofNat (dpv j) := by
+    intro j hj
+    rw [List.getD_eq_getElem?_getD, List.getElem?_take]
+    simp only [show j < 5 from by omega, ite_true]
+    rw [← List.getD_eq_getElem?_getD]
+    exact (hDv j (by omega)).1
+  have hLowE : evalR1csLin lower.1 w = Fp61.ofNat (dpv v.init) := by
+    have hL : Holds w (lookupR [x0, x1, x2] (dpL.take 5) r2.2).2 := by rw [← hIb]; exact hLo
+    have := lookupR_sound hx0 hx1 hx2 hTab (by rw [hxv]; omega) hL
+    rw [hxv] at this
+    show evalR1csLin (lookupR p.initBits (dpL.take 5) r2.2).1 w = _
+    rw [hIb]; exact this
+  -- the port seal
+  let o : LocalOpen := ⟨v, q, dpv, salts.1.map fun x => (evalR1csLin x w).val⟩
+  have hInjLt : planInj v q < p61 := by
+    have := injAdd_lt (bus := v.bus) hQ0 (by decide : 0 < 3)
+    have := injAdd_lt (bus := v.bus) hQ1 (by decide : 1 < 3)
+    have := injAdd_lt (bus := v.bus) hQ2 (by decide : 2 < 3)
+    show 0 + injAdd v.bus Q0 0 + injAdd v.bus Q1 1 + injAdd v.bus Q2 2 < p61
+    rw [p61_val]
+    omega
+  have hCostLt : planCost v q < p61 := by
+    have := costNat_le v.width v.m0 v.m1 hm0' hm1' Q0
+    have := costNat_le v.width v.m0 v.m1 hm0' hm1' Q1
+    have := costNat_le v.width v.m0 v.m1 hm0' hm1' Q2
+    show 0 + costNat v.width v.m0 v.m1 Q0 + costNat v.width v.m0 v.m1 Q1 +
+      costNat v.width v.m0 v.m1 Q2 < p61
+    rw [p61_val]
+    omega
+  have hLowLt : dpv v.init < p61 := by
+    have := (hDv v.init (by omega)).2
+    rw [p61_val]; omega
+  have hPortSeal : ∀ l < 6, (w (17 + l)).val =
+      Guardrail.at_ Guardrail.natOps (sealWordsNat (localHeaderNat w portTag) o.portBody) l := by
+    intro l hl
+    have hS := sealWordsR_sound (w := w) (plantR.portHeaderR' portTag)
+      ([(r2.1.inj, R1csLin.zero), (r2.1.cost, R1csLin.zero), (lower.1, R1csLin.zero)] ++
+        saltPairs salts.1)
+      ((List.range 6).map fun l => R1csLin.wire (17 + l)) lower.2 hSeal l hl
+    have hDig : Guardrail.at_ linOps ((List.range 6).map fun l => R1csLin.wire (17 + l)) l =
+        R1csLin.wire (17 + l) := by
+      simp only [Guardrail.at_, List.getD_eq_getElem?_getD, List.getElem?_map,
+        List.getElem?_range hl, Option.map_some, Option.getD_some]
+    rw [hDig, evalR1csLin_wire] at hS
+    have hInjE : evalR1csLin r2.1.inj w = Fp61.ofNat (planInj v q) := by rw [hI2]; rfl
+    have hCostE : evalR1csLin r2.1.cost w = Fp61.ofNat (planCost v q) := by rw [hC2]; rfl
+    have h0 : (evalR1csLin R1csLin.zero w).val = 0 := by rw [hZ]; rfl
+    rw [hS, localHeader_eval w portTag (by unfold portTag; rw [p61_val]; omega), List.map_append,
+      saltPairs_map (fun x => (evalR1csLin x w).val)]
+    simp only [List.map_cons, List.map_nil, hInjE, hCostE, hLowE, h0, ofNat_val_of_lt hInjLt,
+      ofNat_val_of_lt hCostLt, ofNat_val_of_lt hLowLt]
+    rfl
+  -- assemble
+  have hSteps : ∀ t < 3, StepOk v t (prevLevel v q t) (q t) := by
+    intro t ht
+    unfold StepOk
+    obtain rfl | rfl | rfl : t = 0 ∨ t = 1 ∨ t = 2 := by omega
+    · rw [← hAvV 0 (by decide), ← hBoth 0 (by decide)]; exact hS0
+    · rw [← hAvV 1 (by decide), ← hBoth 1 (by decide)]; exact hS1
+    · rw [← hAvV 2 (by decide), ← hBoth 2 (by decide)]; exact hS2
+  refine ⟨o, ⟨hbus, hmn, hcap, hup, hdown, hinit, hwd, ha0, ha1, ha2, hm0, hm1, hsl, hpseal, hcap4,
+    hup4, hdown4, hmnc, hinc, hwdc, hsmall⟩, ?_, fun j hj => (hDv j hj).2, ?_,
+    by show (salts.1.map _).length = 8; rw [List.length_map]; exact allocBases_length 8 _,
+    hPortSeal⟩
+  · intro t ht
+    refine ⟨?_, hSteps t ht⟩
+    obtain rfl | rfl | rfl : t = 0 ∨ t = 1 ∨ t = 2 := by omega
+    · exact hQ0
+    · exact hQ1
+    · exact hQ2
+  · intro t ht next hn prior hp hlegal
+    unfold StepOk at hlegal
+    obtain rfl | rfl | rfl : t = 0 ∨ t = 1 ∨ t = 2 := by omega
+    · rw [← hAvV 0 (by decide), ← hBoth 0 (by decide)] at hlegal; exact hB0 next hn prior hp hlegal
+    · rw [← hAvV 1 (by decide), ← hBoth 1 (by decide)] at hlegal; exact hB1 next hn prior hp hlegal
+    · rw [← hAvV 2 (by decide), ← hBoth 2 (by decide)] at hlegal; exact hB2 next hn prior hp hlegal
+
+/-- The price-reduced cost of a plan: `Σ_t cost(q t) + SHIFT - q t · price[t][bus]`. -/
+def reducedCost (v : PlantVals) (price : Nat → Nat → Int) (r : Nat → Nat) : Nat :=
+  (costNat v.width v.m0 v.m1 (r 0) + shiftNat (r 0) (busPrice price v.bus 0)) +
+  (costNat v.width v.m0 v.m1 (r 1) + shiftNat (r 1) (busPrice price v.bus 1)) +
+  (costNat v.width v.m0 v.m1 (r 2) + shiftNat (r 2) (busPrice price v.bus 2))
+
+/-- **What the certificate certifies**: the sealed lower bound `dp[0][init]` is at most the
+    price-reduced cost of every plan of legal steps from the initial level (the declared plan
+    among them). -/
+theorem localSpec_lower_le {w : Nat → Fp61} {price : Nat → Nat → Int} {o : LocalOpen}
+    (hOk : PlantOk w o.plant)
+    (hBell : ∀ t < 3, ∀ next ≤ 4, ∀ prior ≤ 4, StepOk o.plant t prior next →
+      o.dp (5 * t + prior) ≤
+        rhsNat o.plant.width o.plant.m0 o.plant.m1 o.dp t next (busPrice price o.plant.bus t))
+    (r : Nat → Nat) (hr : ∀ t < 3, StepOk o.plant t (prevLevel o.plant r t) (r t)) :
+    o.dp o.plant.init ≤ reducedCost o.plant price r := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hcap4, _, _, _, hinc, _, _⟩ := hOk
+  have hle : ∀ t < 3, r t ≤ 4 := by
+    intro t ht
+    rcases inStepNat_false_le (hr t ht) with h | h <;> omega
+  have e0 := hBell 0 (by decide) (r 0) (hle 0 (by decide)) o.plant.init (by omega) (hr 0 (by decide))
+  have e1 := hBell 1 (by decide) (r 1) (hle 1 (by decide)) (r 0) (hle 0 (by decide)) (hr 1 (by decide))
+  have e2 := hBell 2 (by decide) (r 2) (hle 2 (by decide)) (r 1) (hle 1 (by decide)) (hr 2 (by decide))
+  simp only [rhsNat, show (0 : Nat) + 1 < 3 from by decide, show (1 : Nat) + 1 < 3 from by decide,
+    show ¬ ((2 : Nat) + 1 < 3) from by decide, ite_true, ite_false] at e0 e1 e2
+  rw [show 5 * 0 + o.plant.init = o.plant.init from by omega,
+    show 5 * (0 + 1) + r 0 = 5 * 1 + r 0 from rfl] at e0
+  rw [show 5 * (1 + 1) + r 1 = 5 * 2 + r 1 from rfl] at e1
+  unfold reducedCost
+  omega
 
 end Dsig.DarkCoord.Dispatch

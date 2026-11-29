@@ -68,9 +68,10 @@ def PlantH.initBits (p : PlantH) : List R1csLin := (p.fields.getD 4 ([], R1csLin
 /-- The low `u32` limb of the packed plant word `bus | fields << (1 + 3 i) | avail << (19 + t) |
     m0 << 22 | m1 << 30` and its high limb (bits 32..37, the top six bits of `m1`). -/
 def PlantH.packedLo (p : PlantH) : R1csLin :=
-  shiftSum ([(p.bus, 0)] ++ (p.fields.zipIdx.map fun (f, i) => (f.2, 1 + 3 * i)) ++
-    (p.avail.zipIdx.map fun (a, t) => (a, 19 + t)) ++
-    [(p.m0.2, 22), (p.m1.1.getD 0 R1csLin.zero, 30), (p.m1.1.getD 1 R1csLin.zero, 31)])
+  shiftSum [(p.bus, 0), (p.min, 1), (p.cap, 4), (p.up, 7), (p.down, 10), (p.initial, 13),
+    (p.width, 16), (p.avail.getD 0 R1csLin.zero, 19), (p.avail.getD 1 R1csLin.zero, 20),
+    (p.avail.getD 2 R1csLin.zero, 21), (p.m0.2, 22), (p.m1.1.getD 0 R1csLin.zero, 30),
+    (p.m1.1.getD 1 R1csLin.zero, 31)]
 
 def PlantH.packedHi (p : PlantH) : R1csLin :=
   shiftSum (p.m1.1.drop 2).zipIdx
