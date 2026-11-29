@@ -596,7 +596,9 @@ Limits of the present crate, all OPEN:
 * The initial memory is public to the verifier, who evaluates its extension in `O(K)`. A
   committed initial memory, and the final memory as an output claim (for chaining segments),
   are not implemented.
-* Not zero-knowledge: `BinPcs` is not hiding and the sum-check messages are unmasked.
+* `prove` / `verify` are not zero-knowledge (`BinPcs` is not hiding and the sum-check messages
+  are unmasked). `prove_zk` / `verify_zk` (section 8) are, for one-bit digits and traces long
+  enough for the span condition; one-hot digits have no zero-knowledge variant.
 * Cells are 64-bit words. Nothing in the argument depends on the width, but narrower cells are
   not a parameter.
 
