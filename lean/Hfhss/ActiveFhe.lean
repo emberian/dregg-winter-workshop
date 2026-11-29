@@ -755,7 +755,9 @@ theorem shift_tv_lower_ceil (w : Nat → Nat) (L t : Nat) (ht : 1 ≤ t) :
     `4 (6 B + τ) < Δ ≤ Q5` (as in `flood_round_correct` with `q = Δ / 4`). Together these force `τ = 0`.
     By `shift_tv_lower` with `k = L`, distance `2^-40` needs `2^40 ≤ 12 B + 1`, which rounding below
     `Q5` excludes. The bound holds for every flood law, not only the uniform one of
-    `uniform_shift_count`. -/
+    `uniform_shift_count`. `hhide` bounds `shiftMass`, which is `S` times the statistical distance
+    when `w` is supported on `[0, L)`. The theorem does not assume that support, and for other `w`,
+    `shiftMass` can only undercount, so the statement is the stronger one. -/
 theorem smudging_infeasible (w : Nat → Nat) (B τ Δ : Nat) (hS : 0 < natSum (12 * B + 1) w)
     (hhide : 2 ^ 40 * shiftMass w (12 * B + 1) τ ≤ natSum (12 * B + 1) w)
     (h1 : 4 * (6 * B + τ) < Δ) (h2 : Δ ≤ 771400770593) : τ = 0 := by
