@@ -40,7 +40,7 @@ impl Mode {
 }
 
 /// The number of word claims the lane reduction batches.
-const WORD_CLAIMS: usize = 4;
+pub(crate) const WORD_CLAIMS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TwistProof {
@@ -159,18 +159,18 @@ impl TwistProof {
     }
 }
 
-fn bind_statement(params: &TwistParams, init: &Init, t: &mut BinTranscript) {
+pub(crate) fn bind_statement(params: &TwistParams, init: &Init, t: &mut BinTranscript) {
     t.absorb(b"twist/params", &params.descriptor());
     init.absorb(t);
 }
 
-fn digit_range(params: &TwistParams, i: usize) -> std::ops::Range<usize> {
+pub(crate) fn digit_range(params: &TwistParams, i: usize) -> std::ops::Range<usize> {
     let off = params.digit_offset(i);
     off..off + params.digits[i]
 }
 
 /// The digit a one-hot column encodes and whether it is a write column.
-fn wide_digit(column: ColumnId) -> (bool, usize) {
+pub(crate) fn wide_digit(column: ColumnId) -> (bool, usize) {
     match column {
         ColumnId::Ra(i) => (false, i),
         ColumnId::Wa(i) => (true, i),
@@ -179,14 +179,14 @@ fn wide_digit(column: ColumnId) -> (bool, usize) {
 }
 
 /// The scalars that weight the summands of the first sum-check.
-struct Batching {
-    read: E,
-    write: E,
+pub(crate) struct Batching {
+    pub read: E,
+    pub write: E,
     /// Per one-hot column: the weights of the sum-is-one term and of the orthogonality term.
-    wide: Vec<[E; 2]>,
+    pub wide: Vec<[E; 2]>,
 }
 
-fn draw_batching(params: &TwistParams, mode: Mode, t: &mut BinTranscript) -> Batching {
+pub(crate) fn draw_batching(params: &TwistParams, mode: Mode, t: &mut BinTranscript) -> Batching {
     let g = t.challenge_ext();
     let wide = params
         .wide_columns()
@@ -203,7 +203,7 @@ fn draw_batching(params: &TwistParams, mode: Mode, t: &mut BinTranscript) -> Bat
     }
 }
 
-fn draw_orth_weights(params: &TwistParams, mode: Mode, t: &mut BinTranscript) -> Vec<E> {
+pub(crate) fn draw_orth_weights(params: &TwistParams, mode: Mode, t: &mut BinTranscript) -> Vec<E> {
     params
         .wide_columns()
         .iter()
@@ -233,7 +233,7 @@ fn wide_coefficients(params: &TwistParams, r_addr: &[E], rho: &[E], sigma: &[E],
 }
 
 /// `sum_j [bit u of words[j]] weights[j]` for each lane `u`.
-fn lane_sums(words: &[u64], weights: &[E]) -> Vec<E> {
+pub(crate) fn lane_sums(words: &[u64], weights: &[E]) -> Vec<E> {
     par::fold_range(
         words.len(),
         1 << 12,
@@ -256,7 +256,7 @@ fn lane_sums(words: &[u64], weights: &[E]) -> Vec<E> {
 }
 
 /// `sum_u X^u lanes[u]`.
-fn word_of_lanes(lanes: &[E]) -> E {
+pub(crate) fn word_of_lanes(lanes: &[E]) -> E {
     lanes.iter().enumerate().fold(E::ZERO, |acc, (u, l)| acc + l.mul_gf64(GF2_64(1 << u)))
 }
 
@@ -328,17 +328,17 @@ struct WideState<'a> {
 }
 
 /// The points both sides end up with, from which the output claims are assembled.
-struct Points {
-    r_prime: Vec<E>,
-    rho: Vec<E>,
-    sigma: Vec<E>,
-    r_addr: Vec<E>,
-    r_cycle: Vec<E>,
-    r2: Vec<E>,
-    lane: Vec<E>,
+pub(crate) struct Points {
+    pub r_prime: Vec<E>,
+    pub rho: Vec<E>,
+    pub sigma: Vec<E>,
+    pub r_addr: Vec<E>,
+    pub r_cycle: Vec<E>,
+    pub r2: Vec<E>,
+    pub lane: Vec<E>,
 }
 
-fn assemble_claims(params: &TwistParams, pts: &Points, proof: &TwistProof) -> Vec<ColumnClaim> {
+pub(crate) fn assemble_claims(params: &TwistParams, pts: &Points, proof: &TwistProof) -> Vec<ColumnClaim> {
     let mut claims = Vec::new();
     let mut digit_claim = |column: ColumnId, i: usize, y: &[E], value: E| {
         let x = &pts.r_addr[digit_range(params, i)];
@@ -371,6 +371,27 @@ fn assemble_claims(params: &TwistParams, pts: &Points, proof: &TwistProof) -> Ve
     claims
 }
 
+/// Batch the word claims `sum_u X^u lanes[c][u] = values[c]` and reduce them to one multilinear
+/// value per claim at a common lane point. Returns the round messages, the point, the values.
+pub(crate) fn prove_lanes(lanes: Vec<Vec<E>>, values: [E; WORD_CLAIMS], t: &mut BinTranscript) -> (Vec<Vec<E>>, Vec<E>, Vec<E>) {
+    let e = t.challenge_exts(WORD_CLAIMS);
+    let mut claim = e.iter().zip(&values).fold(E::ZERO, |a, (&x, &y)| a + x * y);
+    let mut tables = vec![(0..64).map(|u| E::from_gf64(GF2_64(1 << u))).collect()];
+    tables.extend(lanes);
+    let (mut rounds, mut point) = (Vec::with_capacity(LANE_VARS), Vec::with_capacity(LANE_VARS));
+    for _ in 0..LANE_VARS {
+        let msg = dense_round(&tables, 2, |v| v[0] * (e[0] * v[1] + e[1] * v[2] + e[2] * v[3] + e[3] * v[4]));
+        let (r, next) = round_step(t, b"twist/lane-round", &msg, claim);
+        claim = next;
+        rounds.push(msg);
+        point.push(r);
+        fold_all(&mut tables, r);
+    }
+    let evals: Vec<E> = (1..=WORD_CLAIMS).map(|c| tables[c][0]).collect();
+    t.absorb_ext(b"twist/lane-evals", &evals);
+    (rounds, point, evals)
+}
+
 /// Prove that the witness columns are a consistent trace on `init`. The caller must already
 /// have absorbed its commitment to the columns into `t`. Returns the proof and the claims on
 /// committed columns that remain to be opened.
@@ -401,7 +422,21 @@ pub(crate) fn prove_mode(
     t: &mut BinTranscript,
     mode: Mode,
 ) -> Result<(TwistProof, Vec<ColumnClaim>), TwistError> {
+    prove_with_statement(params, init, init, w, t, mode)
+}
+
+/// The prover computing with the memory image `init` while binding `stated` into the
+/// transcript. The two differ only when a test forges the image.
+pub(crate) fn prove_with_statement(
+    params: &TwistParams,
+    init: &Init,
+    stated: &Init,
+    w: &TwistWitness,
+    t: &mut BinTranscript,
+    mode: Mode,
+) -> Result<(TwistProof, Vec<ColumnClaim>), TwistError> {
     init.check(params)?;
+    stated.check(params)?;
     w.check(params)?;
     let (kappa, tau, d) = (params.log_k, params.log_t, params.d());
     let big_t = 1usize << tau;
@@ -409,7 +444,7 @@ pub(crate) fn prove_mode(
     // Cycles in the order increments accumulate.
     let at = |n: usize| if mode.swap_lt { big_t - 1 - n } else { n };
 
-    bind_statement(params, init, t);
+    bind_statement(params, stated, t);
     let r_prime = t.challenge_exts(tau);
     let rho = t.challenge_exts(kappa);
     let sigma = t.challenge_exts(kappa);
@@ -670,21 +705,8 @@ pub(crate) fn prove_mode(
 
     // ---- Lane reduction of the four word claims. ----
     let lanes_inc2 = lane_sums(&w.inc, &eq_table(&r2));
-    let e = t.challenge_exts(WORD_CLAIMS);
-    let mut claim3 = e[0] * word_evals[0] + e[1] * word_evals[1] + e[2] * word_evals[2] + e[3] * inc_eval2;
-    let mut tables = vec![(0..64).map(|u| E::from_gf64(GF2_64(1 << u))).collect(), lanes_rv, lanes_wv, lanes_inc, lanes_inc2];
-    let mut lane_rounds = Vec::with_capacity(LANE_VARS);
-    let mut lane = Vec::with_capacity(LANE_VARS);
-    for _ in 0..LANE_VARS {
-        let msg = dense_round(&tables, 2, |v| v[0] * (e[0] * v[1] + e[1] * v[2] + e[2] * v[3] + e[3] * v[4]));
-        let (r, next) = round_step(t, b"twist/lane-round", &msg, claim3);
-        claim3 = next;
-        lane_rounds.push(msg);
-        lane.push(r);
-        fold_all(&mut tables, r);
-    }
-    let lane_evals: Vec<E> = (1..=WORD_CLAIMS).map(|c| tables[c][0]).collect();
-    t.absorb_ext(b"twist/lane-evals", &lane_evals);
+    let word_values = [word_evals[0], word_evals[1], word_evals[2], inc_eval2];
+    let (lane_rounds, lane, lane_evals) = prove_lanes(vec![lanes_rv, lanes_wv, lanes_inc, lanes_inc2], word_values, t);
 
     let proof = TwistProof {
         word_evals,

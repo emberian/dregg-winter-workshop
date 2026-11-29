@@ -24,4 +24,6 @@ pub use protocol::{TwistProof, claim_holds, prove, verify};
 pub use witness::{Cycle, Op, TwistWitness};
 
 #[cfg(test)]
+mod reference;
+#[cfg(test)]
 mod tests;
