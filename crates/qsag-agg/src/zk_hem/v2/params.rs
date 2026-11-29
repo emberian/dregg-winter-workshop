@@ -76,7 +76,7 @@ impl Profile {
         if self.rate_half() {
             let mut sched = schedule(log_cells)?;
             sched.stages[0].blowup = 2;
-            sched.stages[0].num_queries = 644;
+            sched.stages[0].num_queries = rate_half_stage0_queries();
             Some(sched)
         } else {
             schedule(log_cells)
@@ -109,6 +109,41 @@ impl Profile {
             Self::TurboShakeJohnson400 | Self::TurboShakeRateHalf400
         )
     }
+}
+
+/// Stage-0 queries of the rate-half profiles (tags 18-19).
+pub const RATE_HALF_STAGE0_QUERIES: usize = 644;
+
+/// Test-only replacement of [`RATE_HALF_STAGE0_QUERIES`] (`0` = none), for timing the real
+/// prover and verifier at the budgets of [`super::bounds::Regime`]. A proof made under a
+/// replacement is not covered by the tag 18-19 analysis.
+#[cfg(test)]
+static RATE_HALF_QUERIES_OVERRIDE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+fn rate_half_stage0_queries() -> usize {
+    #[cfg(test)]
+    {
+        let q = RATE_HALF_QUERIES_OVERRIDE.load(core::sync::atomic::Ordering::Acquire);
+        if q != 0 {
+            return q;
+        }
+    }
+    RATE_HALF_STAGE0_QUERIES
+}
+
+/// Runs `f` with the rate-half Stage-0 query count replaced by `queries`, restoring it after.
+#[cfg(test)]
+pub(crate) fn with_rate_half_stage0_queries<R>(queries: usize, f: impl FnOnce() -> R) -> R {
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RATE_HALF_QUERIES_OVERRIDE.store(self.0, core::sync::atomic::Ordering::Release);
+        }
+    }
+    let prev = RATE_HALF_QUERIES_OVERRIDE.swap(queries, core::sync::atomic::Ordering::AcqRel);
+    let _reset = Reset(prev);
+    f()
 }
 
 /// One WHIR stage: rate `1 / blowup`, `step_vars` folds, `num_queries` distinct fibers.

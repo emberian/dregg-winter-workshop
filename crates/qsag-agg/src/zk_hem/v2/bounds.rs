@@ -841,6 +841,268 @@ pub fn min_stage0_queries(log_cells: usize, target: MilliBits) -> Option<usize> 
     Some(lo)
 }
 
+// ============================================================================
+// Stage-0 proximity regimes, including the BEEP DEEP-list regime
+// ============================================================================
+
+/// Evaluation points per DEEP round in [`Regime::DeepList`].
+pub const DEEP_LIST_EVADER_POINTS: u32 = 5;
+
+/// Bits every round error of a DEEP-list stage meets (`queryTargetBits` of the Lean witness).
+pub const DEEP_LIST_TARGET_BITS: u32 = 267;
+
+/// The Goldilocks prime `p`; the challenge field has `p^5` elements.
+const GOLDILOCKS_P: u64 = 0xFFFF_FFFF_0000_0001;
+
+/// Exact unsigned integer, little-endian 64-bit limbs, for the certificate inequalities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExactNat(Vec<u64>);
+
+impl ExactNat {
+    fn one() -> Self {
+        Self(alloc::vec![1])
+    }
+
+    fn mul_small(mut self, k: u64) -> Self {
+        let mut carry = 0u128;
+        for limb in &mut self.0 {
+            let v = u128::from(*limb) * u128::from(k) + carry;
+            *limb = v as u64;
+            carry = v >> 64;
+        }
+        if carry > 0 {
+            self.0.push(carry as u64);
+        }
+        while self.0.len() > 1 && self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+        self
+    }
+
+    fn mul_u128(self, k: u128) -> Self {
+        let k = u64::try_from(k).expect("certificate factor above 2^64");
+        self.mul_small(k)
+    }
+
+    fn shl(mut self, bits: u32) -> Self {
+        let words = (bits / 64) as usize;
+        let rest = bits % 64;
+        if rest > 0 {
+            let mut carry = 0u64;
+            for limb in &mut self.0 {
+                let v = *limb;
+                *limb = (v << rest) | carry;
+                carry = v >> (64 - rest);
+            }
+            if carry > 0 {
+                self.0.push(carry);
+            }
+        }
+        let mut out = alloc::vec![0u64; words];
+        out.extend(self.0);
+        Self(out)
+    }
+
+    fn cmp_exact(&self, other: &Self) -> core::cmp::Ordering {
+        let trim = |v: &[u64]| v.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
+        let (a, b) = (trim(&self.0), trim(&other.0));
+        a.cmp(&b).then_with(|| {
+            (0..a)
+                .rev()
+                .map(|i| self.0[i].cmp(&other.0[i]))
+                .find(|o| o.is_ne())
+                .unwrap_or(core::cmp::Ordering::Equal)
+        })
+    }
+
+    fn le(&self, other: &Self) -> bool {
+        self.cmp_exact(other).is_le()
+    }
+
+    fn pow_field(self, k: u32) -> Self {
+        (0..5 * k).fold(self, |acc, _| acc.mul_small(GOLDILOCKS_P))
+    }
+}
+
+/// `a (a - 1) ... (a - k + 1)`.
+fn falling(a: u128, k: usize) -> ExactNat {
+    (0..k as u128).fold(ExactNat::one(), |acc, i| acc.mul_u128(a - i))
+}
+
+/// Mirror of the Lean `deepListLevelOk n d A m q T` over `q = p^5`: Johnson denominator,
+/// DEEP round `(q L)^3 d^m 2^T <= (e + 2)(e + 1) q^m` and fold round `(e + 1) 2^T <= q`.
+pub fn deep_list_level_ok(n: u128, d: u128, a: u128, m: u32, target: u32) -> bool {
+    if !(d < a && a <= n) {
+        return false;
+    }
+    let Some(den) = (a * a).checked_sub(n * d).filter(|&v| v > 0) else {
+        return false;
+    };
+    let list = n * (a - d) / den;
+    let e = n - a;
+    let mut lhs = ExactNat::one().pow_field(3);
+    for _ in 0..3 {
+        lhs = lhs.mul_u128(list);
+    }
+    for _ in 0..m {
+        lhs = lhs.mul_u128(d);
+    }
+    let lhs = lhs.shl(target);
+    let rhs = ExactNat::one().mul_u128(e + 2).mul_u128(e + 1).pow_field(m);
+    let fold = ExactNat::one().mul_u128(e + 1).shl(target);
+    lhs.le(&rhs) && fold.le(&ExactNat::one().pow_field(1))
+}
+
+/// Every fold level `j < step_vars` of a DEEP-list stage on `fibers` fibers at agreement `a`.
+pub fn deep_list_levels_ok(blowup: usize, step_vars: usize, fibers: u128, a: u128, m: u32) -> bool {
+    (0..step_vars as u32).all(|j| {
+        let n = fibers << j;
+        deep_list_level_ok(n, n / blowup as u128 + 2, a << j, m, DEEP_LIST_TARGET_BITS)
+    })
+}
+
+/// The exact distinct-fiber bound `(a)_q 2^T < (n)_q` of `checkWhirDeepListWitness`.
+pub fn exact_query_bound(n: u128, a: u128, queries: usize, target: u32) -> bool {
+    queries as u128 <= a.min(n) && {
+        let lhs = falling(a, queries).shl(target);
+        let rhs = falling(n, queries);
+        lhs.cmp_exact(&rhs).is_lt()
+    }
+}
+
+/// Smallest query count meeting [`exact_query_bound`] at agreement `a`, up to `4096`.
+pub fn exact_min_queries(n: u128, a: u128, target: u32) -> Option<usize> {
+    let ok = |q: usize| exact_query_bound(n, a, q, target);
+    let (mut lo, mut hi) = (1usize, 4096usize.min(a as usize));
+    if !ok(hi) {
+        return None;
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if ok(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Some(lo)
+}
+
+/// The Stage-0 proximity regime a query budget is computed under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Regime {
+    /// Unique decoding at the rate-half agreement `3n/4 + 2`, lifted by one
+    /// ([`rate_half_stage_bound`]); only defined at blowup 2.
+    UniqueDecoding,
+    /// `[CWYZ26]` Johnson-radius MCA at the agreement [`stage_bound_v2`] finds under
+    /// [`V2_STAGE_LIST_CAP`], with the affine fold losing one agreement per fold.
+    Johnson,
+    /// BEEP DEEP-list (Bloemen-Garreta, ePrint `2026/2930`; Lean
+    /// `Qsag.Beep.checkWhirDeepListWitness_sound`): the smallest agreement passing
+    /// [`deep_list_levels_ok`] with [`DEEP_LIST_EVADER_POINTS`] evader points per fold and the
+    /// linear fold, which loses no agreement. Needs a DEEP round of `2 m` extension elements
+    /// before every Stage-0 fold, which the v2 transcript does not carry.
+    DeepList,
+}
+
+/// A Stage-0 query budget under a [`Regime`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegimeStage0 {
+    pub regime: Regime,
+    pub blowup: usize,
+    pub step_vars: usize,
+    pub fibers: u128,
+    /// Agreement the query bound is evaluated at (after any fold loss).
+    pub query_agreement: u128,
+    pub queries: usize,
+    /// Extension-field elements the regime adds to the transcript.
+    pub extra_ext_elements: usize,
+}
+
+/// Stage-0 budget for `2^log_cells` cells at `blowup` under `regime`, at
+/// [`DEEP_LIST_TARGET_BITS`] with the exact distinct-fiber bound.
+pub fn stage0_regime(regime: Regime, blowup: usize, log_cells: usize) -> Option<RegimeStage0> {
+    if !(MIN_LOG_CELLS..=crate::pcs::MAX_PCS_NUM_VARS).contains(&log_cells)
+        || !blowup.is_power_of_two()
+        || !(2..=256).contains(&blowup)
+    {
+        return None;
+    }
+    let step_vars = crate::pcs::stage_geometry(log_cells).1[0].1;
+    let rem = log_cells - step_vars;
+    let fibers = (blowup as u128) << rem;
+    let (query_agreement, extra_ext_elements) = match regime {
+        Regime::UniqueDecoding => {
+            if blowup != 2 {
+                return None;
+            }
+            (3 * fibers / 4 + 3, 0)
+        }
+        Regime::Johnson => {
+            let st = stage_bound_v2(blowup, step_vars, 1, rem, None)?;
+            (st.agreement + step_vars as u128, 0)
+        }
+        Regime::DeepList => (
+            deep_list_agreement(blowup, step_vars, fibers, DEEP_LIST_EVADER_POINTS)?,
+            2 * DEEP_LIST_EVADER_POINTS as usize * step_vars,
+        ),
+    };
+    let queries = exact_min_queries(fibers, query_agreement, DEEP_LIST_TARGET_BITS)?;
+    Some(RegimeStage0 {
+        regime,
+        blowup,
+        step_vars,
+        fibers,
+        query_agreement,
+        queries,
+        extra_ext_elements,
+    })
+}
+
+/// Smallest agreement on `fibers` fibers passing every DEEP-list fold level.
+pub fn deep_list_agreement(blowup: usize, step_vars: usize, fibers: u128, m: u32) -> Option<u128> {
+    let ok = |a: u128| deep_list_levels_ok(blowup, step_vars, fibers, a, m);
+    let (mut lo, mut hi) = (1u128, fibers);
+    if !ok(hi) {
+        return None;
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if ok(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Some(lo)
+}
+
+/// Maximum proof bytes of a single-prover v2 proof of `2^log_cells` cells whose Stage 0 runs
+/// at `stage.blowup` with `stage.queries` queries, plus the regime's extra transcript elements.
+/// Uses the rate-half profile for blowup 2 and the Johnson profile otherwise.
+pub fn regime_proof_bytes(stage: &RegimeStage0, log_cells: usize) -> Option<usize> {
+    let profile = if stage.blowup == 2 {
+        Profile::CshakeRateHalf400
+    } else {
+        Profile::CshakeJohnson400
+    };
+    let mut sched = schedule_with_stage0(log_cells, stage.queries)?;
+    sched.stages[0].blowup = stage.blowup;
+    let r = report_with(
+        profile,
+        ShapeSize {
+            log_rows: log_cells,
+            num_vars: 1 << (log_cells - 1),
+            num_public: 0,
+        },
+        log_cells,
+        log_cells - 1,
+        0,
+        &sched,
+    )?;
+    Some(r.proof_bytes + EXT_BYTES * stage.extra_ext_elements)
+}
+
 /// A relation with `2^log_rows` rows and `num_vars` variables.
 pub fn size(log_rows: usize, num_vars: usize) -> ShapeSize {
     ShapeSize {
@@ -942,6 +1204,85 @@ mod tests {
                 tight_bytes(&old),
                 tight_bytes(&r)
             );
+        }
+    }
+
+    /// Agreement and queries of the Lean `rateHalfDeepListAQ` table, `2^16..=2^28` cells.
+    const LEAN_RATE_HALF_DEEP_LIST: [(u128, usize); 13] = [
+        (5795, 515),
+        (5795, 515),
+        (11587, 524),
+        (23172, 529),
+        (46343, 532),
+        (46343, 532),
+        (92684, 533),
+        (185366, 534),
+        (370730, 534),
+        (741457, 534),
+        (1482912, 534),
+        (2965823, 534),
+        (5931644, 534),
+    ];
+
+    #[test]
+    fn deep_list_rate_half_matches_lean_certificate() {
+        for (i, &(a, q)) in LEAN_RATE_HALF_DEEP_LIST.iter().enumerate() {
+            let lc = MIN_LOG_CELLS + i;
+            let st = stage0_regime(Regime::DeepList, 2, lc).unwrap();
+            assert_eq!((st.query_agreement, st.queries), (a, q), "log_cells = {lc}");
+            assert!(q < 644);
+        }
+        // The three teeth of `Qsag.Beep.deepList_tooth_*` at 2^20 cells.
+        let (s, fibers) = (5usize, 65_536u128);
+        let (a, q) = LEAN_RATE_HALF_DEEP_LIST[20 - MIN_LOG_CELLS];
+        assert!(deep_list_levels_ok(2, s, fibers, a, 5));
+        assert!(!deep_list_levels_ok(2, s, fibers, a - 1, 5));
+        assert!((a - 1) * (a - 1) <= fibers * (fibers / 2 + 2));
+        assert!(!deep_list_levels_ok(2, s, fibers, a, 4));
+        assert!(exact_query_bound(fibers, a, q, DEEP_LIST_TARGET_BITS));
+        assert!(!exact_query_bound(fibers, a, q - 1, DEEP_LIST_TARGET_BITS));
+    }
+
+    #[test]
+    fn unique_decoding_regime_reproduces_the_rate_half_profile() {
+        // Tags 18-19 charge 644 queries at agreement 3n/4 + 3. The exact bound needs exactly 644
+        // from 2^25 cells on and fewer below; the DEEP-list budget is below it at every size.
+        for (i, &(_, deep)) in LEAN_RATE_HALF_DEEP_LIST.iter().enumerate() {
+            let lc = MIN_LOG_CELLS + i;
+            let st = stage0_regime(Regime::UniqueDecoding, 2, lc).unwrap();
+            assert_eq!(st.query_agreement, 3 * st.fibers / 4 + 3);
+            if lc >= 25 {
+                assert_eq!(st.queries, 644, "log_cells = {lc}");
+            } else {
+                assert!(st.queries < 644, "log_cells = {lc}: {}", st.queries);
+            }
+            assert!(deep < st.queries, "log_cells = {lc}");
+        }
+    }
+
+    #[test]
+    #[ignore = "prints the regime comparison table"]
+    fn print_stage0_regimes() {
+        for blowup in [2usize, 4, 8, 16] {
+            for lc in MIN_LOG_CELLS..=MAX_LOG_CELLS {
+                let mut line = alloc::format!("{blowup:>3} {lc:>2}");
+                for regime in [Regime::UniqueDecoding, Regime::Johnson, Regime::DeepList] {
+                    match stage0_regime(regime, blowup, lc) {
+                        Some(st) => {
+                            let bytes = regime_proof_bytes(&st, lc).unwrap_or(0);
+                            line += &alloc::format!(
+                                " | {:?} a={} q={} bytes={}",
+                                regime,
+                                st.query_agreement,
+                                st.queries,
+                                bytes
+                            );
+                        }
+                        None => line += &alloc::format!(" | {regime:?} -"),
+                    }
+                }
+                std::println!("{line}");
+            }
         }
     }
 
