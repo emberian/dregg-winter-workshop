@@ -2719,6 +2719,19 @@ impl RegionProof {
     }
 }
 
+/// The prover's full input vector (`public ++ witness`, in the order of the inputs of
+/// [`lower_region_to_circuit`]`(region, spec).hg`) for `region(inputs)`. [`prove_region`] proves
+/// exactly this vector; soundness tests forge entries of it.
+pub fn region_witness(
+    region: &Region,
+    spec: &ProofSpec,
+    inputs: &[Val],
+) -> Result<Vec<Fp>, WeldError> {
+    let (circ, all_in) = lower_impl(region, spec, Some(inputs))?;
+    check_public(&circ, inputs)?;
+    Ok(all_in)
+}
+
 /// Prove `region(inputs)`: one `Optic + Shout` proof of the whole lowered circuit. Returns the
 /// outputs (`Word` for word ports, `Field` for field ports), checked against [`Region::eval`].
 pub fn prove_region(
