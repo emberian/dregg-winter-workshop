@@ -114,11 +114,12 @@ fn sweep_shape(label: &str, m: usize, k: usize, n: usize, rs: &[usize], planes: 
         let c_primes: Vec<Vec<u32>> = par_map(planes, |t| mine_plane_honest(&job, &h, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, false).0);
         let t_den = min_ms(reps, || { let _ = par_map(planes, |t| denoise_plane_honest(&job, &h, t, c_primes[t].clone())); });
 
-        let wtree = WeightTree::from_job(&job);
+        // The bench's "registered" weight is the B it generated; the record is built from those planes, not the job.
+        let wtree = WeightTree::commit(k, n, r, &primes, &b_pl);
         let (blk, nonces) = mine_block(&tmpl, &job, &wtree, DigestMode::TurboShake256);
         let pf = blk.proof.clone();
         let cbor = pf.to_deterministic_cbor();
-        assert!(verify_block(&GENESIS_PARENT, None, &blk, &d, &job.primes, DigestMode::TurboShake256, &wtree.record));
+        assert!(verify_block(&GENESIS_PARENT, None, tmpl.target, &blk, &d, &job.primes, DigestMode::TurboShake256, &wtree.record));
         let hb = tmpl.header(blk.eta, blk.root);
         let mut vtimes: Vec<f64> = (0..31).map(|_| ms(|| verify_winning_tile(&hb, &d, &job.primes, &pf, DigestMode::TurboShake256, tmpl.target)).1).collect();
         vtimes.sort_by(|a, b| a.partial_cmp(b).unwrap());
