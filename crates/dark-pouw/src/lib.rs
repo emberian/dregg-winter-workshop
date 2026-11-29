@@ -31,6 +31,7 @@ pub mod limb_gemm;
 pub mod par;
 pub mod pouw;
 pub mod proof_freivalds;
+pub mod qwen35_clear;
 pub mod ring_fhe;
 pub mod subring_ct_pt;
 pub mod vulkan_ffi;
