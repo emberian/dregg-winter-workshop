@@ -36,7 +36,7 @@ use crate::optic_adjoint::LevelProof;
 use crate::shout_lookup::{
     ShoutError, ShoutParams, ShoutProof, commit_indicators, prove_joint_eval, verify_joint_eval,
 };
-use crate::sumcheck::{prove_product, verify_product};
+use dsig_field::sumcheck::{DEFAULT_ROUND_LABEL, prove_product, verify_rounds};
 
 /// Verbatim `src/catena/qwen35_tile_hip.hex` from `hellas-ai/catena-models` (Apache-2.0).
 pub const QWEN35_TILE_HIP_HEX: &str = r#"# Native HIP 16x16 BF16 tile. All 32 lanes must participate.
@@ -472,7 +472,7 @@ pub fn prove_optic_with_shout_from_wires(
         let b = pad_pow2_ext(bil.iter().map(|x| val(x.2)).collect());
         let h: Ext5 = g.iter().zip(&a).zip(&b).map(|((g, a), b)| *g * *a * *b).sum();
         t.absorb_ext(b"optic-shout/h", &[h]);
-        let (rounds, rho, finals) = prove_product(t, vec![g, a, b]);
+        let (rounds, rho, finals) = prove_product(t, DEFAULT_ROUND_LABEL, vec![g, a, b], None);
         let (av, bv) = (finals[1], finals[2]);
         t.absorb_ext(b"optic-shout/ab", &[av, bv]);
         let (l1, l2) = (t.challenge_ext(), t.challenge_ext());
@@ -501,7 +501,7 @@ pub fn prove_optic_with_shout_from_wires(
     }
 
     let v_ext: Vec<Ext5> = cut_table.iter().map(|&x| Ext5::from_base(x)).collect();
-    let (input_rounds, rho, finals) = prove_product(t, vec![ct, v_ext]);
+    let (input_rounds, rho, finals) = prove_product(t, DEFAULT_ROUND_LABEL, vec![ct, v_ext], None);
     let input_value = finals[1];
     t.absorb_ext(b"optic-shout/input", &[input_value]);
     let whir = open(&w_params, cut_state, &[(rho, input_value)], t).map_err(OpticShoutError::Whir)?;
@@ -618,7 +618,7 @@ pub fn verify_optic_with_shout(
         }
         let b_vars = bil.len().next_power_of_two().trailing_zeros() as usize;
         t.absorb_ext(b"optic-shout/h", &[lp.h]);
-        let (rho, fin) = verify_product(t, lp.h, &lp.rounds, b_vars, 3).ok_or(OpticShoutError::Shape)?;
+        let (rho, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, lp.h, &lp.rounds, b_vars, 3).ok_or(OpticShoutError::Shape)?;
         let eq = eq_table(&rho);
         let g_rho: Ext5 = bil.iter().zip(&eq).map(|((g, _, _), e)| *g * *e).sum();
         if fin != g_rho * lp.a * lp.b {
@@ -652,7 +652,7 @@ pub fn verify_optic_with_shout(
         }
     }
 
-    let (rho, fin) = verify_product(t, sigma, &proof.input_rounds, vars, 2).ok_or(OpticShoutError::Shape)?;
+    let (rho, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, sigma, &proof.input_rounds, vars, 2).ok_or(OpticShoutError::Shape)?;
     if fin != mle_eval(&ct, &rho) * proof.input_value {
         return Err(OpticShoutError::Inputs);
     }

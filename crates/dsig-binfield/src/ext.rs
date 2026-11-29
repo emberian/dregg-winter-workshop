@@ -402,4 +402,32 @@ mod tests {
         assert_eq!(dot(&xs, &ys), xs.iter().zip(&ys).map(|(x, y)| *x * *y).sum());
         assert_eq!(dot_gf64(&xs, &gs), xs.iter().zip(&gs).map(|(x, g)| x.mul_gf64(*g)).sum());
     }
+
+    /// The generic sumcheck engine walks a line by repeated addition only when
+    /// `INTEGER_NODES` holds. In characteristic two it must not: adding `hi - lo` again
+    /// returns to `lo`, so the engine's multiplication path is the one under test here.
+    #[test]
+    fn binary_nodes_are_not_integer_steps_and_the_engine_still_matches() {
+        use dsig_field::Field;
+        use dsig_field::sumcheck::{multivariate_message, product_message};
+        assert!(!<BinExt as Field>::INTEGER_NODES && !<GF2_64 as Field>::INTEGER_NODES);
+        assert_ne!(BinExt::domain_node(3) + BinExt::ONE, BinExt::domain_node(4));
+        let mut rng = SplitMix64::new(91);
+        let tables: Vec<Vec<BinExt>> = (0..3).map(|_| (0..32).map(|_| rand_ext(&mut rng)).collect()).collect();
+        let at = |x: u64, f: &dyn Fn(&[BinExt]) -> BinExt| -> BinExt {
+            let n = BinExt::domain_node(x);
+            (0..16)
+                .map(|j| {
+                    let v: Vec<BinExt> = tables.iter().map(|t| t[2 * j] + n * (t[2 * j + 1] - t[2 * j])).collect();
+                    f(&v)
+                })
+                .sum()
+        };
+        let prod = |v: &[BinExt]| v[0] * v[1] * v[2];
+        let want: Vec<BinExt> = [0, 2, 3, 4, 5].iter().map(|&x| at(x, &prod)).collect();
+        assert_eq!(product_message(&tables, 5), want);
+        let rel = |v: &[BinExt]| v[0] * v[1] + v[2];
+        let want: Vec<BinExt> = [0, 2].iter().map(|&x| at(x, &rel)).collect();
+        assert_eq!(multivariate_message(&tables, 2, &rel), want);
+    }
 }

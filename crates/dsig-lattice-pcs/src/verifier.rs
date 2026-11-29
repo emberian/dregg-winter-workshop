@@ -12,7 +12,9 @@ use crate::commit::AkitaCommitment;
 use crate::fold_rel::AkitaFoldPublic;
 use crate::labrador::{LIN_LANES, LabradorError, absorb_labrador_commit, verify_labrador};
 use crate::params::{AkitaParams, ColumnKind};
-use crate::prover::{AkitaProof, absorb_open_header, agg_label, sample_fold_chals, sample_opening_terms};
+use crate::prover::{
+    AkitaProof, absorb_linear_header, absorb_open_header, agg_label, sample_fold_chals, sample_opening_terms,
+};
 use crate::ring64::{RING_DIM, Ring64Ntt};
 use crate::sumcheck::{FOLD_LANES, verify_opening_sumcheck};
 
@@ -47,6 +49,62 @@ pub fn verify_open(
     proof: &AkitaProof,
     tr: &mut Transcript,
 ) -> Result<(), AkitaVerifyError> {
+    if point.len() != params.shape.num_vars {
+        return Err(AkitaVerifyError::Shape);
+    }
+    verify_open_with(
+        params,
+        root,
+        |tr| absorb_open_header(tr, params, expected_kind, root, point),
+        |z| eq_eval(point, z),
+        v_claim,
+        expected_kind,
+        max_weight,
+        proof,
+        tr,
+    )
+}
+
+/// Verify an opening of the linear form `sum_x W(x) f(x) = v_claim` made by
+/// [`crate::prover::prove_open_linear`]. `weight_at(z)` must return the multilinear extension of
+/// the weight table `W` at `z`, and `tr` must already bind everything `W` is computed from: the
+/// form is not absorbed here.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_open_linear(
+    params: &AkitaParams,
+    root: &AkitaCommitment,
+    weight_at: impl FnOnce(&[Ext5]) -> Ext5,
+    v_claim: Ext5,
+    expected_kind: ColumnKind,
+    max_weight: Option<u128>,
+    proof: &AkitaProof,
+    tr: &mut Transcript,
+) -> Result<(), AkitaVerifyError> {
+    verify_open_with(
+        params,
+        root,
+        |tr| absorb_linear_header(tr, params, expected_kind, root),
+        weight_at,
+        v_claim,
+        expected_kind,
+        max_weight,
+        proof,
+        tr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_open_with(
+    params: &AkitaParams,
+    root: &AkitaCommitment,
+    header: impl FnOnce(&mut Transcript),
+    weight_at: impl FnOnce(&[Ext5]) -> Ext5,
+    v_claim: Ext5,
+    expected_kind: ColumnKind,
+    max_weight: Option<u128>,
+    proof: &AkitaProof,
+    tr: &mut Transcript,
+) -> Result<(), AkitaVerifyError> {
     let shape = params.shape;
     let kind = expected_kind;
     if proof.kind != kind {
@@ -58,7 +116,6 @@ pub fn verify_open(
     let (d0, d1) = (shape.d0, shape.d1);
     let expected_p4 = if kind == ColumnKind::Ternary { shape.num_vars } else { 0 };
     if !shape.supports(kind)
-        || point.len() != shape.num_vars
         || proof.weight.is_some() != kind.has_weight_claim()
         || proof.sumcheck_msgs.len() != shape.num_vars
         || proof.sumcheck_p4.len() != expected_p4
@@ -69,7 +126,7 @@ pub fn verify_open(
     }
 
     // 1. Header, evaluation and weight claims.
-    absorb_open_header(tr, params, kind, root, point);
+    header(tr);
     tr.absorb_ext(b"akita/v_claim", &[v_claim]);
     if let Some(wt) = proof.weight {
         let bound = max_weight.unwrap_or(u128::MAX).min(shape.num_scalars() as u128);
@@ -86,7 +143,7 @@ pub fn verify_open(
     let (final_claim, z_star) =
         verify_opening_sumcheck(tr, initial_claim, &proof.sumcheck_msgs, &proof.sumcheck_p4);
     let eq_tau_z = if tau.is_empty() { Ext5::ZERO } else { eq_eval(&tau, &z_star) };
-    if terms.summand(proof.sumcheck_final, eq_eval(point, &z_star), eq_tau_z) != final_claim {
+    if terms.summand(proof.sumcheck_final, weight_at(&z_star), eq_tau_z) != final_claim {
         return Err(AkitaVerifyError::SumcheckFinalMismatch);
     }
     tr.absorb_ext(b"akita/sc_final", &[proof.sumcheck_final]);
