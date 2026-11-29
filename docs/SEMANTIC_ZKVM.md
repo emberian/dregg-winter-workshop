@@ -245,7 +245,7 @@ is this attack against wider digits).
 values, written values and increments. `TwistCo` reads the witness back out of the committed
 table, so what is proved is what is committed. One cycle reads a cell and then writes a cell.
 
-**In the slice.** The initial memory is all zero and public. The secret message enters as six
+**In the slice.** The initial memory is all zero and public. The secret message enters as `k + 2`
 *input cycles* that write it, with `pub` addresses and `sec` values; a read-only cycle is one
 whose write address and written value are wired to its read address and read value. 16 cells,
 32 cycles, 6,400 committed bits, a 4,040-byte proof, 0.2 ms of proving.
@@ -307,15 +307,18 @@ handlers' check for one step on a memory of their own.
 
 `lean/PanZk/Zkvm/Slice.lean`, `crates/panzk-zkvm/sha-msg.sexp`, `crates/panzk-zkvm`. **New.**
 
-    cell 0      magic            u64, "panzkv01"
-    cell 1      payload length   u64, must be 32
-    cells 2..6  payload          32 bytes
-    cells 6..10 digest buffer    32 bytes, written by the call
+    cell 0              magic            u64, "panzkv01"
+    cell 1              payload length   u64, must be 8 k
+    cells 2 .. 2 + k    payload          8 k bytes
+    cells 2 + k .. 6 + k digest buffer   32 bytes, written by the call
 
     x6 := Load base;  x7 := Load (base + 8)
-    call sha256 [base+16 .. base+40] -> [base+48 .. base+72]
-    x8..x11 := Load (base + 48 ..)
-    x5 := (x6 ^ MAGIC) | (x7 ^ 32) | (x8 ^ D0) | (x9 ^ D1) | (x10 ^ D2) | (x11 ^ D3)
+    call sha256 [base+16 .. base+16+8(k-1)] -> [base+16+8k .. base+40+8k]
+    x8..x11 := Load (base + 16 + 8k ..)
+    x5 := (x6 ^ MAGIC) | (x7 ^ 8k) | (x8 ^ D0) | (x9 ^ D1) | (x10 ^ D2) | (x11 ^ D3)
+
+This is `PanZk.Zkvm.sliceK k`, with gate tables embedded for `k` = 4, 8, 16 (32, 64 and 128
+bytes, one to three SHA-256 blocks).
 
 Public: `base`, the digest `D`, and that the run ends normally with `x5 = 0`. Secret: the
 message. The statement: *there is a message with this magic and length whose payload hashes to
@@ -330,16 +333,18 @@ it computes the program's wires from the rows (`System::wires`) for any message,
 that they are the emitter's wires on every gate for the embedded run. It does author the wiring,
 which is where the hash is bound to the memory and is tested, not proved (link 12).
 
-The table (`2^18` bits, 32 kB): the program's wires (`2^16`), the SHA-256 round table (`2^17`),
-the `Ram` trace. Coprocessors, in order: the program's gate rows over `GF(2)`, the SHA-256
-descriptor, Twist, wiring. The wiring ties a response variable to the read value of its cycle;
+The table (`2^18` bits for 32 bytes): the program's wires (`2^16`), one SHA-256 round table
+(`2^17`) per block, the `Ram` trace. Coprocessors, in order: the program's gate rows over
+`GF(2)`, one SHA-256 descriptor per block, Twist, wiring. Every block's `H_out` is deferred to
+the table, and after the first block its `H_in` too, wired to the previous block's `H_out`. The wiring ties a response variable to the read value of its cycle;
 a request variable to its cycle's address bits and its remaining bits to those of `base`; the
 message schedule to the bytes the call reads, followed by the padding of a 32-byte message;
-`H_out` to the bytes the call writes; every `pub` bit to its constant.
+the last block's `H_out` to the bytes the call writes; every `pub` bit to its constant.
 
-Tests (`crates/panzk-zkvm/tests/slice.rs`): the honest run verifies; a random payload at another
-base verifies; another digest or base is rejected; and four teeth, each a table in which exactly
-one thing is wrong and a checker with exactly that check removed accepts:
+Tests (`crates/panzk-zkvm/tests/slice.rs`): the honest run verifies; random 32-, 64- and
+128-byte payloads at another base verify; another digest or base is rejected; and five teeth,
+each a table in which exactly one thing is wrong and a checker with exactly that check removed
+accepts:
 
 | Forgery | Rejected by | Accepted without |
 | --- | --- | --- |
@@ -347,11 +352,12 @@ one thing is wrong and a checker with exactly that check removed accepts:
 | the program's result wires claim `0` on a run that computes otherwise | the gate rows | the gate rows |
 | the payload hashes to something else and the loads return `D` anyway | Twist | the memory argument |
 | the call hashes a block other than the one in memory | wiring | the 256 copies of the message schedule |
+| the second block of a 64-byte payload starts from the initial value | wiring | the 256 chaining copies |
 
 **Limits of the slice.** The variable numbering of the program is restated in
 `crates/panzk-zkvm/src/program.rs` and checked against the emitted columns by a test, not
-derived from Lean. The payload is exactly 32 bytes: the length is checked by the program and the
-padding of a 32-byte message is a constant of the wiring, so no other length can be proved.
+derived from Lean. A payload is a whole number of words, and each size needs its own emitted
+gate table: the length is checked by the program, and the padding is a constant of the wiring.
 
 ## 7. The end-to-end theorem
 
@@ -390,6 +396,19 @@ descriptor and its two bridges were 2.03 s, with a 1,121,300-byte proof over a `
 every binary-field multiplication: the slice at one thread on an EPYC did not finish in 23
 minutes. It now finds the instruction at run time (dsig-v2 `407b9c2`); the example prints the
 backend it used. A timing run of the fixed build on that EPYC is queued and not yet back.
+
+**Across payload sizes** (timings on the shared machine were too noisy to quote, so only the
+deterministic sizes are given; an idle-box run is queued):
+
+| payload | blocks | gates | committed | proof | of which SHA-256 |
+| --- | --- | --- | --- | --- | --- |
+| 32 bytes | 1 | 9,218 | 2^18 bits | 475,538 bytes | 283,742 |
+| 64 bytes | 2 | 11,010 | 2^19 bits | 849,300 bytes | 588,608 |
+| 128 bytes | 3 | 14,594 | 2^19 bits | 1,181,106 bytes | 897,630 |
+
+Each block adds about 300 kB, nearly all of it the `F_p` descriptor's PIOP proof and its two
+BitZ bridges; the program's gate check stays at 2,360 bytes. The cost per block is the SHA-256
+coprocessor's (section 3.3), which is where the next work is.
 
 **Where the design fits hardware, and where it stalls.** Committing (an additive FFT over
 `GF(2^64)` and a TurboSHAKE Merkle tree), the gate rows, Twist, wiring and the opening are
