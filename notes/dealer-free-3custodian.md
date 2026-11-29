@@ -223,7 +223,11 @@ correlations).
 
 The online cost is unchanged. The preprocessing cost was dominated by `dpf_dkg3` running on one thread while each
 process had eight. `50cbb1d` parallelises the per-gate work and drops the unneeded `Z_{2^128}` products for the high
-bits of `u`. A rerun at that commit is queued.
+bits of `u`. The rerun at that commit (`bonsai27b_3proc_bb2_dealer_free_parallel.json`, bb2, 8 threads, the box under
+load 7-12) gives preprocessing **258 s** (from 349 s) and 9.0-11.9 GB per custodian (from 10.6-14.5 GB), online
+53.1 s, cos 0.9999991, client output MAC ok. The `mpc.rs:338` MAC-check panics at the end of that log come from the
+binary's built-in malicious-dealer test, which runs in dealer mode after the measured run and must abort. `6eaa3dd`
+adds a serial-vs-parallel test (identical material and traffic) and makes the worker count per calling thread.
 
 **Malicious suite with `--dealer-free`** (bb2, 2 tokens, `bonsai27b_3proc_malicious_suite_dealer_free.json`):
 every class is rejected by the real checker and accepted by the weakened one, including the three helper classes
@@ -248,5 +252,6 @@ They do not fit the tighter bound a range proof needs at `Delta = 2^21` (`|m| < 
 - The tamper suite's `RunCfg` does not yet pass `--dealer-free` (the suite code is in the file the malicious lane is
   editing); the two helper classes are tested by hand above.
 - qwen35 gate/up messages fit the worst-case window but exceed the range-proof budget at `Delta = 2^21`.
-- Preprocessing cost after parallelisation: build-box rerun pending.
+- Preprocessing is still 258 s for 48 tokens, roughly 5x the online time; the evaluators' level loop and the
+  helper's per-gate allocations dominate.
 - The qwen35 e2e is single-process with `DealerPrg` correlations.
