@@ -118,6 +118,9 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         }
         let op = r.take(1)[0];
         let (rows, cols) = (r.u32() as usize, r.u32() as usize);
+        if op != OP_QUIT && (rows == 0 || cols == 0) {
+            return Err("empty shape".into());
+        }
         let t0 = Instant::now();
         let name = ["quit", "rms_norm", "silu", "swiglu", "soft_max"].get(op as usize).copied().ok_or("unknown op")?;
         if op == OP_QUIT {
@@ -177,6 +180,10 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
                 if s.len() != rows * cols {
                     return Err("soft_max: shape".into());
                 }
+                // the mask is public: every row needs an unmasked entry (its maximum, exp(0) = 1, keeps sum >= 1)
+                if masked.chunks_exact(cols).any(|row| row.iter().all(|&m| m)) {
+                    return Err("soft_max: a fully masked row".into());
+                }
                 let sa = p.auth3(&s);
                 p.stage(name);
                 ops::soft_max(&mut p, &sa, &masked, cols)
@@ -229,6 +236,7 @@ impl Client {
                     c.args(extra);
                 }
             }
+            c.stderr(std::fs::File::create(dir.join(format!("custodian{i}.err"))).map_err(|e| e.to_string())?);
             children.push(c.spawn().map_err(|e| e.to_string())?);
         }
         let mut links: Vec<Option<Link>> = vec![None, None, None];
@@ -290,8 +298,11 @@ impl Client {
         if self.check_mac && !client_mac_check(&y, &macs) {
             return Err("CLIENT_MAC_REJECT".into());
         }
-        let frac = parts[0].0;
-        Ok(y.iter().map(|&v| fp_signed(v) as f64 / (2f64).powi(frac as i32)).collect())
+        // the output scale is a protocol constant, not something a custodian reports
+        if parts.iter().any(|p| p.0 != ops::OUT_FRAC) {
+            return Err("CLIENT_FRAC_REJECT".into());
+        }
+        Ok(y.iter().map(|&v| fp_signed(v) as f64 / (2f64).powi(ops::OUT_FRAC as i32)).collect())
     }
 
     fn quit(mut self) -> Result<Vec<String>, String> {
@@ -316,14 +327,17 @@ impl Client {
         Ok(stats)
     }
 
-    fn abort(mut self) {
+    /// Stop the custodians after a failed call; returns their stderr.
+    fn abort(mut self) -> String {
         for c in self.children.iter_mut() {
             if c.try_wait().ok().flatten().is_none() {
                 let _ = c.kill();
             }
             let _ = c.wait();
         }
+        let err: String = (0..3).map(|i| std::fs::read_to_string(self.dir.join(format!("custodian{i}.err"))).unwrap_or_default()).collect();
         let _ = std::fs::remove_dir_all(&self.dir);
+        err
     }
 }
 
@@ -356,10 +370,11 @@ impl Lcg {
     }
 }
 
-/// The four ops on one batch: per op the max abs error against `f64`.
-fn run_ops(c: &mut Client, seed: u64) -> Result<Vec<(&'static str, f64, usize)>, String> {
+/// The four ops on one batch: per op the max abs error against `f64`, and every output (concatenated).
+fn run_ops(c: &mut Client, seed: u64) -> Result<(Vec<(&'static str, f64, usize)>, Vec<f64>), String> {
     let mut g = Lcg(seed);
     let mut res = Vec::new();
+    let mut outs: Vec<f64> = Vec::new();
     // RMS_NORM: 3 rows of 5120 with an outlier, one row of tiny values
     {
         let (rows, d) = (3usize, 5120usize);
@@ -370,9 +385,11 @@ fn run_ops(c: &mut Client, seed: u64) -> Result<Vec<(&'static str, f64, usize)>,
             *v = (g.f() * 2.0 - 1.0) * [3.0, 0.05, 900.0][r];
         }
         x[2 * d + 17] = 4800.0;
-        // a fourth row of near-zero values, where the eps term dominates (seen in real q/k norm inputs)
-        let rows = 4usize;
+        // a fourth row of near-zero values, where the eps term dominates (seen in real q/k norm inputs), and a fifth with
+        // a single nonzero entry (output sqrt(d) = 71.6, the largest RMS_NORM output)
+        let rows = 5usize;
         x.extend((0..d).map(|_| (g.f() * 2.0 - 1.0) * 2.5e-4));
+        x.extend((0..d).map(|j| if j == 77 { 1024.0 } else { 0.0 }));
         let mut xs = Vec::new();
         let mut cs = Vec::new();
         for r in 0..rows {
@@ -381,10 +398,11 @@ fn run_ops(c: &mut Client, seed: u64) -> Result<Vec<(&'static str, f64, usize)>,
             // e = max(e_x, e_c) as in the llama.cpp client: max |x'| in (1/2, 1], or the smallest e with c < d
             let ex = amax.log2().ceil() as i32;
             let mut ec = (eps.log2() / 2.0).floor() as i32 + 1;
-            while d as f64 * eps * (2f64).powi(-2 * (ec - 1)) < d as f64 {
+            // e_c: the smallest e with c = d eps 2^-2e < d/2
+            while d as f64 * eps * (2f64).powi(-2 * (ec - 1)) < d as f64 / 2.0 {
                 ec -= 1;
             }
-            while d as f64 * eps * (2f64).powi(-2 * ec) >= d as f64 {
+            while d as f64 * eps * (2f64).powi(-2 * ec) >= d as f64 / 2.0 {
                 ec += 1;
             }
             let e = ex.max(ec);
@@ -410,20 +428,28 @@ fn run_ops(c: &mut Client, seed: u64) -> Result<Vec<(&'static str, f64, usize)>,
             err = err.max(ra);
         }
         res.push(("rms_norm", err, rows * d));
+        outs.extend(&y);
     }
     // SILU and SWIGLU over the gate window
     {
         let n = 4096usize;
-        let gv: Vec<f64> = (0..n).map(|_| (g.f() * 2.0 - 1.0) * 63.9).collect();
+        // the whole client window (|g| < GATE_WINDOW), its edges included
+        let w = ops::GATE_WINDOW - 1e-3;
+        let mut gv: Vec<f64> = (0..n).map(|_| (g.f() * 2.0 - 1.0) * w).collect();
+        gv[0] = w;
+        gv[1] = -w;
+        gv[2] = 0.0;
         let uv: Vec<f64> = (0..n).map(|_| (g.f() * 2.0 - 1.0) * 255.0).collect();
         let gs: Vec<u64> = gv.iter().map(|&v| fp_of(v, ops::GATE_FRAC)).collect();
         let us: Vec<u64> = uv.iter().map(|&v| fp_of(v, ops::UP_FRAC)).collect();
         let y = c.call(OP_SILU, 1, n, &[gs.clone()], None)?;
         let err = (0..n).fold(0f64, |m, i| m.max((y[i] - ops::silu(gv[i])).abs()));
         res.push(("silu", err, n));
+        outs.extend(&y);
         let y = c.call(OP_SWIGLU, 1, n, &[gs, us], None)?;
         let err = (0..n).fold(0f64, |m, i| m.max((y[i] - ops::silu(gv[i]) * uv[i]).abs()));
         res.push(("swiglu", err, n));
+        outs.extend(&y);
     }
     // SOFT_MAX: 8 rows of 40 with a causal mask
     {
@@ -455,28 +481,31 @@ fn run_ops(c: &mut Client, seed: u64) -> Result<Vec<(&'static str, f64, usize)>,
             }
         }
         res.push(("soft_max", err, rows * len));
+        outs.extend(&y);
     }
-    Ok(res)
+    Ok((res, outs))
 }
 
 fn selftest_main(args: &[String]) -> Result<(), String> {
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
     let json_path = arg(args, "--json").map(PathBuf::from);
     // tolerances: max abs error per op (outputs of O(1); RMS_NORM outputs reach sqrt(D))
-    // Absolute error budgets. SILU: the table's two-window worst case 3.6e-6, the input's rounding to the tick
-    // (2^-18 times the slope <= 1.1) and the output's (2^-25): 8.0e-6. SWIGLU: that times |up| <= 256 plus up's
-    // rounding (2^-19 times |silu| < 64): 2.2e-3. RMS_NORM: relative 2e-6 (the 2^-25 constant, Newton at 2^-20,
+    // Absolute error budgets. SILU: the table's two-window worst case 2.0e-4, the input's rounding to the tick
+    // (2^-18 times the slope <= 1.1) and the output's (2^-25): 2.05e-4. SWIGLU: that times |up| <= 256 plus up's
+    // rounding (2^-19 times |silu| < 64): 5.3e-2. RMS_NORM: relative 2e-6 (the 2^-25 constant, Newton at 2^-20,
     // the 2^-16 copy behind the sum of squares) on outputs up to sqrt(5120) = 71.6, plus output rounding: 1.5e-4 is
     // the bound; outputs of O(1) see about 1e-6. SOFT_MAX: exp table and its rounding (2e-6 relative), 1/sum at
     // 2^-23 (relative 2.4e-7) on probabilities <= 1: 2.5e-6.
-    let tol = [("rms_norm", 1.5e-4), ("silu", 8e-6), ("swiglu", 2.2e-3), ("soft_max", 2.5e-6)];
+    let tol = [("rms_norm", 1.5e-4), ("silu", 2.05e-4), ("swiglu", 5.3e-2), ("soft_max", 2.5e-6)];
+    // (RMS_NORM: the sum of squares from a 2^-20 copy of x' and one carry give relative 2^-19 on the sparse row's
+    // sqrt(d) = 71.6 output, 1.4e-4, the bound above; dense rows see about 1e-6.)
     let t = Instant::now();
     let mut c = Client::start(threads, &[])?;
     let res = match run_ops(&mut c, 7) {
-        Ok(r) => r,
+        Ok(r) => r.0,
         Err(e) => {
-            c.abort();
-            return Err(format!("honest run failed: {e}"));
+            let err = c.abort();
+            return Err(format!("honest run failed: {e}\n{err}"));
         }
     };
     let stats = c.quit()?;
@@ -485,55 +514,72 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
     let honest_only = args.iter().any(|a| a == "--honest-only");
     for (name, err, n) in &res {
         let lim = tol.iter().find(|t| t.0 == *name).unwrap().1;
-        println!("selftest: {name:>9}: {n:>6} elements, max |err| {err:.3e} (tolerance {lim:.0e}) {}", if *err <= lim { "ok" } else { "FAIL" });
+        println!("selftest: {name:>9}: {n:>6} elements, max |err| {err:.3e} (tolerance {lim:.2e}) {}", if *err <= lim { "ok" } else { "FAIL" });
         ok &= *err <= lim;
     }
     // Teeth: one deviating custodian per class must make the client reject (abort or MAC reject); with the
     // targeted check disabled the same deviation must go through.
-    let classes: [(&str, &str); 11] = [
-        ("input_auth", "mac"),
-        ("mul_open", "mac"),
-        ("square_out", "mac"),
-        ("mul_out", "mac"),
-        ("mul_triple", "sacrifice"),
-        ("trunc_open", "mac"),
-        ("trunc_dealer", "dual"),
-        ("spline_open", "mac"),
-        ("spline_dealer", "dual"),
-        ("spline_eval", "mac"),
-        ("output", "mac"),
+    // (class, checks disabled in the weakened run, whether the deviation reaches the output). A deviation that only
+    // corrupts a MAC or a value that feeds nothing but a check (input_auth: the masked message only derives MAC shares;
+    // mac_corr; pc_open: the opening of a polynomial check; spline_open: see below) is a detection tooth: the real checker rejects, the weakened
+    // one accepts, and the output is unchanged. Every other class must also make the weakened run accept a wrong
+    // output. The dealer classes inject 2^48-scale errors, which the output range check also catches, so their
+    // weakened runs disable both the dual-dealer comparison and the range checks.
+    let classes: [(&str, &str, bool); 13] = [
+        ("input_auth", "mac", false),
+        ("mac_corr", "mac", false),
+        ("pc_open", "mac", false),
+        ("mul_open", "mac", true),
+        ("square_out", "mac", true),
+        ("mul_out", "mac", true),
+        ("mul_triple", "sacrifice", true),
+        ("trunc_open", "mac", true),
+        ("trunc_dealer", "dual,range", true),
+        // the suite's error 2^48 vanishes in the spline's 2^24 ring, so this deviation cannot move the output
+        ("spline_open", "mac", false),
+        ("spline_dealer", "dual,range", true),
+        ("spline_eval", "mac", true),
+        ("output", "mac", true),
     ];
     let mut teeth = Vec::new();
-    for (class, weaken) in classes.iter().copied().filter(|_| !honest_only) {
-        let run = |extra: Vec<(usize, Vec<String>)>| -> (bool, bool) {
-            let Ok(mut c) = Client::start(threads, &extra) else { return (false, false) };
+    for (class, weaken, effect_needed) in classes.iter().copied().filter(|_| !honest_only) {
+        // (accepted, deviation fired, rejected by a check): a rejection counts only if it came from a check, i.e. a
+        // custodian's MAC stream comparison (every opening, zero test, sacrifice, dual-dealer and range check feeds it)
+        // or the client's MAC / scale check; a crash or a start failure is neither acceptance nor a tooth.
+        // (accepted, fired, rejected by a check, the largest ratio of an op's max abs error against f64 to its honest
+        // budget: > 1 means the accepted output is wrong beyond anything an honest run produces)
+        let run = |extra: Vec<(usize, Vec<String>)>| -> (bool, bool, bool, f64) {
+            let Ok(mut c) = Client::start(threads, &extra) else { return (false, false, false, f64::NAN) };
             match run_ops(&mut c, 11) {
-                Ok(_) => {
+                Ok((res, _)) => {
                     let st = c.quit().unwrap_or_default();
-                    (true, st.iter().any(|s| s.contains("\"tamper_fired\":true")))
+                    let ratio = res.iter().map(|(n, e, _)| e / tol.iter().find(|t| t.0 == *n).unwrap().1).fold(0f64, f64::max);
+                    (true, st.iter().any(|s| s.contains("\"tamper_fired\":true")), false, ratio)
                 }
-                Err(_) => {
-                    c.abort();
-                    (false, false)
+                Err(e) => {
+                    let err = c.abort();
+                    let by_check = e.contains("CLIENT_MAC_REJECT") || e.contains("CLIENT_FRAC_REJECT") || err.contains("MAC check with custodian");
+                    (false, false, by_check, f64::NAN)
                 }
             }
         };
         // The deviating role of a step rotates with the call counter; take the first custodian whose weakened run
         // shows the deviation fired.
-        let (mut who, mut weak_ok, mut weak_fired) = (1usize, false, false);
+        let (mut who, mut weak_ok, mut weak_fired, mut weak_dy) = (1usize, false, false, f64::NAN);
         for cand in [1usize, 2, 0] {
             who = cand;
             let weak = vec![(cand, vec!["--tamper".to_string(), class.to_string()]), (usize::MAX, vec!["--weaken".to_string(), weaken.to_string()])];
-            (weak_ok, weak_fired) = run(weak);
-            if weak_ok && weak_fired {
+            (weak_ok, weak_fired, _, weak_dy) = run(weak);
+            if weak_ok && weak_fired && (!effect_needed || weak_dy > 1.0) {
                 break;
             }
         }
-        let (real_ok, _) = run(vec![(who, vec!["--tamper".to_string(), class.to_string()])]);
-        let tooth = !real_ok && weak_ok && weak_fired;
-        println!("selftest: tamper {class:>14} (custodian {who}): real {} / weakened (-{weaken}) {} {}", if real_ok { "ACCEPTS" } else { "rejects" }, if weak_ok && weak_fired { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
+        let (real_ok, _, real_by_check, _) = run(vec![(who, vec!["--tamper".to_string(), class.to_string()])]);
+        let effect = !effect_needed || weak_dy > 1.0;
+        let tooth = !real_ok && real_by_check && weak_ok && weak_fired && effect;
+        println!("selftest: tamper {class:>14} (custodian {who}): real {} / weakened (-{weaken}) {} (error / budget {weak_dy:.2e}) {}", if real_ok { "ACCEPTS" } else if real_by_check { "rejects" } else { "fails (not a check)" }, if weak_ok && weak_fired { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
         ok &= tooth;
-        teeth.push(format!("{{\"class\":\"{class}\",\"custodian\":{who},\"weakened\":\"{weaken}\",\"real_rejects\":{},\"weakened_accepts\":{weak_ok},\"weakened_fired\":{weak_fired},\"tooth\":{tooth}}}", !real_ok));
+        teeth.push(format!("{{\"class\":\"{class}\",\"custodian\":{who},\"weakened\":\"{weaken}\",\"output_effect_required\":{effect_needed},\"real_rejects_by_check\":{real_by_check},\"real_rejects\":{},\"weakened_accepts\":{weak_ok},\"weakened_fired\":{weak_fired},\"weakened_error_over_budget\":{},\"tooth\":{tooth}}}", !real_ok, if weak_dy.is_finite() { format!("{weak_dy:.3e}") } else { "null".into() }));
     }
     if let Some(p) = json_path {
         let rows: Vec<String> = res.iter().map(|(n, e, k)| format!("{{\"op\":\"{n}\",\"elements\":{k},\"max_abs_err\":{e:.4e}}}")).collect();
@@ -548,18 +594,15 @@ fn main() {
     let r = if args.iter().any(|a| a == "--custodian") {
         custodian_main(&args)
     } else if args.iter().any(|a| a == "--tables") {
-        // worst-case error (both window cases) of candidate tables
+        // worst-case error over the whole domain, both window cases, of candidate tables
         use dark_nonlin::vec_spline3pc::VecSplineTable;
-        for (k, f, w) in [(10usize, 14usize, 64.0f64), (11, 13, 64.0), (10, 14, 32.0), (11, 13, 32.0)] {
-            let t = VecSplineTable::from_fn(k, f, 2, 46, -w, 2.0 * w, ops::silu);
-            let c = VecSplineTable::from_fn(k.min(10), f, 3, 54, -w, 2.0 * w, ops::silu);
-            println!("silu  [{:>3}, {:>3}) k_bits {k} frac {f}: quad sup err {:.3e}, cubic (k_bits {}) {:.3e}", -w, w, t.sup_error(ops::silu), k.min(10), c.sup_error(ops::silu));
+        for (k, f, deg, ob) in [(11usize, 13usize, 2usize, 46u32), (10, 14, 2, 46), (9, 15, 2, 46), (8, 16, 2, 46)] {
+            let t = VecSplineTable::from_fn(k, f, deg, ob, -64.0, 128.0, ops::silu);
+            println!("silu [-64, 64) k_bits {k:>2} frac {f} degree {deg} Q{ob}: sup err {:.3e}", t.sup_error(ops::silu));
         }
-        for (k, f) in [(10usize, 14usize), (11, 13)] {
-            let e = |x: f64| x.min(0.0).exp();
-            let t = VecSplineTable::from_fn(k, f, 2, 46, -32.0, 64.0, e);
-            let c = VecSplineTable::from_fn(k.min(10), f, 3, 54, -32.0, 64.0, e);
-            println!("exp   [-32, 32) k_bits {k} frac {f}: quad sup err {:.3e}, cubic {:.3e}", t.sup_error(e), c.sup_error(e));
+        for (k, f, deg, ob) in [(11usize, 13usize, 2usize, 46u32), (8, 16, 3, 52), (7, 17, 3, 54)] {
+            let t = VecSplineTable::from_fn(k, f, deg, ob, -63.0, 64.0, f64::exp);
+            println!("exp  [-63, 1)  k_bits {k:>2} frac {f} degree {deg} Q{ob}: sup err {:.3e}", t.sup_error(f64::exp));
         }
         Ok(())
     } else if args.iter().any(|a| a == "--selftest") {
