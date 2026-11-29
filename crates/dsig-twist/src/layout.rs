@@ -27,7 +27,7 @@ impl Layout {
     /// column's size.
     pub fn new(params: &TwistParams) -> Self {
         let mut columns: Vec<(ColumnId, usize)> = params.columns().into_iter().map(|c| (c, params.column_vars(c))).collect();
-        columns.sort_by(|a, b| b.1.cmp(&a.1));
+        columns.sort_by_key(|c| std::cmp::Reverse(c.1));
         let mut offset = 0usize;
         let mut slots = Vec::with_capacity(columns.len());
         for (column, vars) in columns {
