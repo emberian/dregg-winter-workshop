@@ -47,4 +47,30 @@ theorem tooth_hybrid_needs_tail :
 
 theorem tooth_primal_rejects_at_bound : primalExcluded planes6.params false 518 = false := by decide +kernel
 
+/-! ## The hypotheses of the row statements are satisfiable -/
+
+section Field
+
+open Lean.Grind Std
+
+attribute [local instance] Semiring.natCast Ring.intCast
+
+variable {K : Type} [Field K] [LE K] [LT K] [IsLinearOrder K] [LawfulOrderLT K] [OrderedRing K]
+
+/-- Guessing nothing: the empty vector is a candidate list of size `1` and mass `1`, so the hybrid
+    clause of a `RowBound` is not vacuous for want of candidate lists (and at `g = 0` it bounds the
+    dual attack on all `n` coordinates). -/
+theorem guessList_empty (w : List Nat) : GuessList (K := K) w 0 1 1 := by
+  refine ⟨[[]], by simp, ?_, rfl, OrderedRing.zero_lt_one, ?_⟩
+  · intro v hv
+    have : v = [] := by simpa using hv
+    subst this
+    exact ⟨rfl, fun i hi => by cases hi⟩
+  · show (1 : K) * ((w.sum : Nat) : K) ^ 0 ≤ ((1 + 0 : Nat) : K)
+    rw [Semiring.pow_zero]
+    have : ((1 + 0 : Nat) : K) = 1 := by grind
+    rw [this]; grind
+
+end Field
+
 end Hfhss.ConcreteSecurity
