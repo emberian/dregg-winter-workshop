@@ -7,10 +7,15 @@ name = "dark-nonlin"
 version = "0.1.0"
 
 [[package]]
+name = "dark-pcg-custody"
+version = "0.1.0"
+
+[[package]]
 name = "dark-pouw"
 version = "0.1.0"
 dependencies = [
  "dark-nonlin",
+ "dark-pcg-custody",
  "hfhss-benches",
 ]
 
