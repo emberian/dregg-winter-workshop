@@ -18,7 +18,9 @@
 //! full-rank structured block (a permutation, a partial identity of rank `r - 8`, `I + u v^T`, a banded matrix) makes that
 //! product cheap for every miner of the weight, honest or not, so such a weight is a cheap job rather than a cheat. No
 //! check on the weight can certify that its product has no fast algorithm; which weights are registered is the
-//! registry's trust decision (published model weights), and this crate does not make it permissionless.
+//! registry's trust decision (published model weights). No such registry governance exists yet: with permissionless
+//! registration a permutation-block weight is admissible and cheap
+//! (`permutation_block_weight_is_admissible_and_its_product_is_a_gather`), so the fix against cheap weights depends on it.
 //!
 //! [`RegisteredWeight`] is the registry record: the weight's dims, the tile size `r`, the plane primes, the minimum block
 //! rank and the Merkle root over the same `B` strip leaves [`Job::commit`] hashes, in the same `(t, bl, bj, sv)` order. A
@@ -205,6 +207,37 @@ mod tests {
             assert!(verify_winning_tile(&h, &d, &primes, &pf, DigestMode::TurboShake256, u64::MAX));
             let ok = verify_winning_tile_registered(&h, &d, &primes, &pf, DigestMode::TurboShake256, u64::MAX, &wtree.record, &wtree.open(&pf));
             assert_eq!(ok, want, "deficit {deficit}");
+        }
+    }
+
+    /// Open hole, pinned: a weight whose every block is a permutation is full rank, so its record is admissible, yet
+    /// `X W_{l,j}` is a column gather of `X` with no multiply-adds. Every miner of such a weight, honest or not, skips the
+    /// `X W` half of each tile. The rank rule does not exclude it; only the registry's choice of weights does.
+    #[test]
+    fn permutation_block_weight_is_admissible_and_its_product_is_a_gather() {
+        let (k, n, r) = (64usize, 64usize, 32usize);
+        let primes = crate::primes18()[..2].to_vec();
+        let perm = |b: usize, c: usize| (c * 5 + 3 * b + 1) % r; // block b's column c holds row perm(b, c)
+        let mut w = vec![0u8; k * n];
+        for bl in 0..k / r {
+            for bj in 0..n / r {
+                for c in 0..r {
+                    w[(bl * r + perm(bl * 2 + bj, c)) * n + bj * r + c] = 1;
+                }
+            }
+        }
+        let planes = vec![w.clone(); primes.len()];
+        let rec = WeightTree::commit(k, n, r, &primes, &planes).record;
+        assert_eq!(rec.min_block_rank, r);
+        assert!(rec.admissible());
+        let f = primes[0];
+        let x: Vec<u32> = (0..r * r).map(|i| ((i * 37 + 11) % f.p as usize) as u32).collect();
+        let (bl, bj) = (1usize, 0usize);
+        for row in 0..r {
+            for c in 0..r {
+                let dense = (0..r).fold(0u32, |acc, kk| f.add(acc, f.mul(x[row * r + kk], w[(bl * r + kk) * n + bj * r + c] as u32)));
+                assert_eq!(dense, x[row * r + perm(bl * 2 + bj, c)], "X W is a gather of X's columns");
+            }
         }
     }
 
