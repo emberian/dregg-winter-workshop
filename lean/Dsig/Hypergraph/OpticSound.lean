@@ -1801,6 +1801,25 @@ theorem toOptic_vjp (net : Net) (v : Assign) (q dx : List Fp61) (hq : q.length =
   unfold fieldMask
   exact lsum_mask (fun w => net.wires.getD w .index = .field) _ net.inputs dx
 
+/-- The edge and boundary facts `toOptic_vjp` assumes, as a decidable check. -/
+def opticHyps (net : Net) : Bool :=
+  decide net.inputs.Nodup && net.inputs.all (· < net.wires.length) &&
+  net.outputs.all (· < net.wires.length) &&
+  net.edges.all fun ed =>
+    decide ed.tgts.Nodup && ed.srcs.all (· < net.wires.length) && ed.tgts.all (· < net.wires.length) &&
+    (ed.op.lookupLen?.isSome || (ed.srcs.length == ed.op.arity.1 && ed.tgts.length == ed.op.arity.2))
+
+theorem opticHyps_spec (net : Net) (h : opticHyps net = true) :
+    net.inputs.Nodup ∧ (∀ w ∈ net.inputs, w < net.wires.length) ∧ (∀ w ∈ net.outputs, w < net.wires.length) ∧
+      ∀ ed ∈ net.edges, EdgeShaped net.wires.length ed := by
+  simp only [opticHyps, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  obtain ⟨⟨⟨hnd, hin⟩, hout⟩, hed⟩ := h
+  refine ⟨hnd, fun w hw => by simpa using hin w hw, fun w hw => by simpa using hout w hw, fun ed hed' => ?_⟩
+  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := hed ed hed'
+  refine ⟨h1, fun w hw => by simpa using h2 w hw, fun w hw => by simpa using h3 w hw, fun hlk => ?_⟩
+  simp only [hlk, Option.isSome_none, Bool.false_or, Bool.and_eq_true, beq_iff_eq] at h4
+  exact h4
+
 /-! ## Teeth -/
 
 /-- `z = x y`: the reverse leg saves `x, y` and sends `q y` to `x`, `q x` to `y`. A layout that
