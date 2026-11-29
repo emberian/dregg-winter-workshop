@@ -524,7 +524,7 @@ pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinPr
     )
 }
 
-fn powers_alpha(alpha: BinExt) -> [BinExt; 320] {
+pub(crate) fn powers_alpha(alpha: BinExt) -> [BinExt; 320] {
     let mut out = [BinExt::ZERO; 320];
     let mut cur = BinExt::ONE;
     for slot in &mut out {
@@ -535,10 +535,10 @@ fn powers_alpha(alpha: BinExt) -> [BinExt; 320] {
 }
 
 /// Apply the `F_2`-linear map `phi_alpha : E -> E` (`gamma_k -> alpha^k`) via 40 byte LUTs.
-struct PhiLut([[BinExt; 256]; 40]);
+pub(crate) struct PhiLut([[BinExt; 256]; 40]);
 
 impl PhiLut {
-    fn new(pows: &[BinExt; 320]) -> Self {
+    pub(crate) fn new(pows: &[BinExt; 320]) -> Self {
         let mut lut = [[BinExt::ZERO; 256]; 40];
         for b in 0..40 {
             for m in 1usize..256 {
@@ -550,7 +550,7 @@ impl PhiLut {
     }
 
     #[inline(always)]
-    fn apply(&self, x: BinExt) -> BinExt {
+    pub(crate) fn apply(&self, x: BinExt) -> BinExt {
         let bytes = x.to_bytes();
         let mut acc = BinExt::ZERO;
         for b in 0..40 {
