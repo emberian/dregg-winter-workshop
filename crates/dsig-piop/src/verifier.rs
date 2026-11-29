@@ -36,11 +36,26 @@ pub enum VerifyError {
 /// Verify `proof` against `public`. On success, returns the commitments and evaluation claims
 /// that must still be discharged against the committed columns.
 pub fn verify(public: &PublicInputs, proof: &Proof, t: &mut Transcript) -> Result<Claims, VerifyError> {
-    public.check().map_err(VerifyError::PublicInputs)?;
+    verify_deferring(public, &[], proof, t)
+}
+
+/// Verifier of [`crate::prove_deferring`]. The columns in `deferred` need not be set in `public`
+/// and are never read from it; their evaluations are returned as claims, which are sound only
+/// against a binding of those columns that `t` absorbed before this call.
+pub fn verify_deferring(
+    public: &PublicInputs,
+    deferred: &[(usize, usize)],
+    proof: &Proof,
+    t: &mut Transcript,
+) -> Result<Claims, VerifyError> {
     let desc = public.descriptor();
+    if !protocol::deferred_ok(desc, deferred) {
+        return Err(VerifyError::PublicInputs(WitnessError::Deferred));
+    }
+    public.check_except(deferred).map_err(VerifyError::PublicInputs)?;
     let cols = public.columns();
     let plan = Schedule::new(desc);
-    protocol::bind_statement(desc, cols, t);
+    protocol::bind_statement(desc, cols, deferred, t);
     let mut r = Reader::new(proof);
     let mut claims = Claims::new(desc);
 
@@ -57,7 +72,7 @@ pub fn verify(public: &PublicInputs, proof: &Proof, t: &mut Transcript) -> Resul
         let gpows = protocol::powers(t.challenge_ext(), zc.gates.len());
         let tau = t.challenge_exts(table.log_rows());
         let (point, reduced) = sumcheck::verify(table.log_rows(), zc.degree, Ext5::ZERO, &mut r, t)?;
-        let vals = read_evals(desc, cols, zc.table, &zc.refs, &point, &mut r, t, &mut claims)?;
+        let vals = read_evals(desc, cols, deferred, zc.table, &zc.refs, &point, &mut r, t, &mut claims)?;
         let slot = protocol::slots(table, &zc.refs);
         let g = protocol::gate_combination(desc, &zc.gates, &gpows, |c| vals[slot[c]]);
         if reduced != poly::eq_eval(&tau, &point) * g {
@@ -70,7 +85,7 @@ pub fn verify(public: &PublicInputs, proof: &Proof, t: &mut Transcript) -> Resul
     for g in &plan.gkrs {
         let table = &desc.tables()[g.table];
         let out = logup::verify(g.terms.len(), table.log_rows(), table.name(), &mut r, t)?;
-        let vals = read_evals(desc, cols, g.table, &g.refs, &out.point, &mut r, t, &mut claims)?;
+        let vals = read_evals(desc, cols, deferred, g.table, &g.refs, &out.point, &mut r, t, &mut claims)?;
         let slot = protocol::slots(table, &g.refs);
         for (i, &(b, k)) in g.terms.iter().enumerate() {
             let term = &desc.buses()[b].terms()[k];
@@ -98,11 +113,12 @@ pub fn verify(public: &PublicInputs, proof: &Proof, t: &mut Transcript) -> Resul
     Ok(claims)
 }
 
-/// Read the committed columns' values among `refs` at `point` (recording their claims) and
-/// evaluate the public and preprocessed ones; returns values in `refs` order.
+/// Read the committed and deferred columns' values among `refs` at `point` (recording their
+/// claims) and evaluate the other public and the preprocessed ones; returns values in `refs` order.
 fn read_evals(
     desc: &PiopDescriptor,
     cols: &[Vec<Vec<Fp>>],
+    deferred: &[(usize, usize)],
     ti: usize,
     refs: &[usize],
     point: &[Ext5],
@@ -111,18 +127,18 @@ fn read_evals(
     claims: &mut Claims,
 ) -> Result<Vec<Ext5>, VerifyError> {
     let table = &desc.tables()[ti];
-    let committed = refs.iter().filter(|&&c| table.columns()[c].kind() == ColumnKind::Committed).count();
-    let mut sent = r.exts(t, LABEL_EVALS, committed)?.into_iter();
+    let count = refs.iter().filter(|&&c| protocol::is_sent(table, deferred, ti, c)).count();
+    let mut sent = r.exts(t, LABEL_EVALS, count)?.into_iter();
     Ok(refs
         .iter()
         .map(|&c| match table.columns()[c].kind() {
-            ColumnKind::Committed => {
+            _ if protocol::is_sent(table, deferred, ti, c) => {
                 let value = sent.next().unwrap();
                 claims.evals.push(EvalClaim { table: ti, column: c, point: point.to_vec(), value });
                 value
             }
-            ColumnKind::Public => poly::mle_eval_base(&cols[ti][c], point),
             ColumnKind::Preprocessed => table.preprocessed_eval(c, point).unwrap(),
+            _ => poly::mle_eval_base(&cols[ti][c], point),
         })
         .collect())
 }

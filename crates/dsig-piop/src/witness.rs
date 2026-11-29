@@ -12,6 +12,8 @@ pub enum WitnessError {
     NotAssignable { table: String, column: String },
     WrongLength { table: String, column: String, expected: usize, got: usize },
     Missing { table: String, column: String },
+    /// A deferred-column list is not a strictly increasing list of public columns.
+    Deferred,
 }
 
 /// `[table][column] -> values`; unassigned columns are empty.
@@ -55,10 +57,10 @@ impl<'d> Columns<'d> {
         Some(&self.cols[ti][ci]).filter(|v| !v.is_empty()).map(Vec::as_slice)
     }
 
-    fn check(&self, kinds: &[ColumnKind]) -> Result<(), WitnessError> {
+    fn check(&self, kinds: &[ColumnKind], except: &[(usize, usize)]) -> Result<(), WitnessError> {
         for (ti, t) in self.desc.tables().iter().enumerate() {
             for (ci, c) in t.columns().iter().enumerate() {
-                if kinds.contains(&c.kind()) && self.cols[ti][ci].len() != t.rows() {
+                if kinds.contains(&c.kind()) && !except.contains(&(ti, ci)) && self.cols[ti][ci].len() != t.rows() {
                     return Err(WitnessError::Missing { table: t.name().into(), column: c.name().into() });
                 }
             }
@@ -102,7 +104,7 @@ impl<'d> Witness<'d> {
     }
 
     pub(crate) fn check(&self) -> Result<(), WitnessError> {
-        self.0.check(&[ColumnKind::Committed, ColumnKind::Public])
+        self.0.check(&[ColumnKind::Committed, ColumnKind::Public], &[])
     }
 
     pub(crate) fn columns(&self) -> &[Vec<Vec<Fp>>] {
@@ -130,8 +132,8 @@ impl<'d> PublicInputs<'d> {
         self.0.get(table, column)
     }
 
-    pub(crate) fn check(&self) -> Result<(), WitnessError> {
-        self.0.check(&[ColumnKind::Public])
+    pub(crate) fn check_except(&self, deferred: &[(usize, usize)]) -> Result<(), WitnessError> {
+        self.0.check(&[ColumnKind::Public], deferred)
     }
 
     pub(crate) fn columns(&self) -> &[Vec<Vec<Fp>>] {
