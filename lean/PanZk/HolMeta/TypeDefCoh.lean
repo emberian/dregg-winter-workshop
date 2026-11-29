@@ -580,4 +580,147 @@ theorem coherence {N : Nat} {t : Term} {ty : HolType} (w : Wt [] t ty) (ht : TGo
 
 end CohMain
 
+/-!
+## The second theorem of a type definition
+-/
+
+/-- A type definition's predicate is good for coherence at its own size. -/
+theorem tgood_pred {p : Term} {vs : List String} (hv : TyIn (fun v => v ∈ vs) p) (hdok : DOk p) :
+    TGood (sizeOf (TyProv.def p vs)) (sizeOf p) (fun v => v ∈ vs) p := by
+  have hS : sizeOf (TyProv.def p vs) = 1 + sizeOf p + sizeOf vs := by simp
+  have hall := leafAll_and p (leafAll_and p hv (leafAll_sizes p (sizeOf p) (Nat.le_refl _)))
+    (dOk_leaves p hdok)
+  refine leafAll_mono ?_ ?_ ?_ _ hall
+  · intro n q ty ⟨⟨hvt, hs, hq⟩, hinst, hcp⟩
+    refine ⟨⟨hvt, tyPB_of_size _ ty (by omega)⟩, hinst, ?_⟩
+    cases q with
+    | undef => trivial
+    | abs nm tp =>
+      show sizeOf tp < _
+      have : sizeOf (CProv.abs nm tp) = 1 + sizeOf nm + sizeOf tp := by simp
+      omega
+    | rep nm tp =>
+      show sizeOf tp < _
+      have : sizeOf (CProv.rep nm tp) = 1 + sizeOf nm + sizeOf tp := by simp
+      omega
+    | «def» r =>
+      have : sizeOf (CProv.def r) = 1 + sizeOf r := by simp
+      exact ⟨by omega, by omega, hcp.1, hcp.2⟩
+  · intro n ty ⟨⟨hvt, hs⟩, _⟩
+    exact ⟨hvt, tyPB_of_size _ ty (by omega)⟩
+  · intro ty ⟨⟨hvt, hs⟩, _⟩
+    exact ⟨hvt, tyPB_of_size _ ty (by omega)⟩
+
+theorem exists_of_heq_pred {R R' : Type} (hR : R = R') {P : R → Prop} {P' : R' → Prop}
+    (hP : HEq P' P) (h : ∃ y, P' y) : ∃ y, P y := by
+  subst hR
+  cases hP
+  exact h
+
+section RepAbs
+
+variable (B : DBase) (V : NeVar) (name absN repN : OTName) (p : Term) (vs : List String)
+  (σ : String → HolType) (wp : Wt [] p (arrowAt 0 (firstArg p.typeOf) (boolAt 0)))
+  (hv : TyIn (fun v => v ∈ vs) p) (hdok : DOk p)
+
+/-- The assignment of the definition's variables to the instance carriers. -/
+noncomputable def instV : NeVar :=
+  ⟨bindV vs (semTyList V.1 (opOf (tdD B)) (tySubstList σ (tvars vs))),
+    bindV_ne vs _ (semTyList_nonempty _ _ V.2 (opOf_ne _) _)⟩
+
+include hv hdok in
+/-- The predicate's instance, in the model, is the predicate at the instance
+carriers. -/
+theorem pred_coh :
+    HEq (denote (tdModel B V) (Γ := []) () (instWtR σ wp))
+      (denote (defModel (arModel B (recO B p vs) (instV B V vs σ))) (Γ := []) () wp) := by
+  have hS : 1 < sizeOf (TyProv.def p vs) := by
+    have : sizeOf (TyProv.def p vs) = 1 + sizeOf p + sizeOf vs := by simp
+    have : 0 < sizeOf p := by cases p; simp; omega
+    omega
+  refine coherence B hS (agree_tdD B _) (agree_recO B p vs) V (instV B V vs σ) σ ?_ wp
+    (tgood_pred hv hdok)
+  intro v hvs
+  show semTy V.1 (opOf (tdD B)) (σ v) =
+    bindV vs (semTyList V.1 (opOf (tdD B)) (tySubstList σ (tvars vs))) v
+  rw [semTyList_inst_tvars]
+  exact (bindV_map (fun v => semTy V.1 (opOf (tdD B)) (σ v)) vs v hvs).symm
+
+theorem instD_pred (hA : ∀ A, A ∈ semTyList V.1 (opOf (tdD B)) (tySubstList σ (tvars vs)) →
+      Nonempty A) :
+    HEq (instD B V name p vs σ).pred
+      (denote (defModel (arModel B (recO B p vs) (instV B V vs σ))) (Γ := []) () wp) := by
+  unfold instD
+  rw [tdD, dif_pos hA]
+  apply heq_of_eq
+  funext y
+  simp only [dif_pos (⟨wp⟩ : Nonempty _)]
+  show appPred _ y = _
+  unfold appPred
+  rw [denote_unique _ (Classical.choice ⟨wp⟩) wp ()]
+  rfl
+
+end RepAbs
+
+section RepAbs2
+
+variable (B : DBase) (V : NeVar) (name absN repN : OTName) (p : Term) (vs : List String)
+  (σ : String → HolType) (wp : Wt [] p (arrowAt 0 (firstArg p.typeOf) (boolAt 0)))
+  (hv : TyIn (fun v => v ∈ vs) p) (hdok : DOk p)
+  (hvars : tyVarsAll (fun v => v ∈ vs) (firstArg p.typeOf))
+
+include hv hdok hvars in
+/-- The second theorem of a type definition,
+`(λr. rep (abs r) = r) = (λr. p r)`, is true at every type instance at which
+the predicate's instance is inhabited. -/
+theorem tdModel_repAbs
+    (hinh : ∃ y, appPred (denote (tdModel B V) (Γ := []) () (instWtR σ wp)) y) :
+    Holds (tdModel B V) (tmTySubst σ (semEqTerm (tdRepAbsL name absN repN p vs (firstArg p.typeOf))
+      (tdRepAbsR p (firstArg p.typeOf)) (arrowAt 0 (firstArg p.typeOf) (boolAt 0)))) := by
+  rw [tmTySubst_semEq]
+  refine (holds_semEq _).mpr ⟨instWtR σ (wtRepAbsL name absN repN p vs _),
+    instWtR σ (wtRepAbsR p _ wp), ?_⟩
+  have hA : ∀ A, A ∈ semTyList V.1 (opOf (tdD B)) (tySubstList σ (tvars vs)) → Nonempty A :=
+    semTyList_nonempty _ _ V.2 (opOf_ne _) _
+  have hP : HEq (denote (tdModel B V) (Γ := []) () (instWtR σ wp)) (instD B V name p vs σ).pred :=
+    (pred_coh B V p vs σ wp hv hdok).trans (instD_pred B V name p vs σ wp hA).symm
+  have hR := rTy_carrier B V name p vs σ hvars
+  have hinh' : ∃ y, (instD B V name p vs σ).pred y := exists_of_heq_pred hR.symm hP hinh
+  funext r
+  have ha : ∀ (h : ([tySubst σ (firstArg p.typeOf)] : List HolType)[0]? =
+      some (tySubst σ (firstArg p.typeOf))),
+      envGet [tySubst σ (firstArg p.typeOf)]
+        (envWith (tySubst σ (firstArg p.typeOf)) (Γ := []) r ()) 0
+        (tySubst σ (firstArg p.typeOf)) h = r :=
+    fun h => (envGet_proof_irrel _ h rfl).trans (envGet_zero (Γ := []) r ())
+  simp only [instWtR, wtRepAbsL, wtRepAbsR, wtSemEq, wtEqConst, denote, ha]
+  have hlc : lcAt ([] : List HolType).length (tmTySubst σ p) = true := wt_lc (instWtR σ wp)
+  have hrhs : denote (tdModel B V) (Γ := [tySubst σ (firstArg p.typeOf)])
+      (envWith (tySubst σ (firstArg p.typeOf)) (Γ := []) r ())
+      (instWtR σ (weakenUnder [] [firstArg p.typeOf] (Γ := []) wp (wt_lc wp))) =
+      denote (tdModel B V) (Γ := []) () (instWtR σ wp) :=
+    (denote_unique (tdModel B V) (Γ := [tySubst σ (firstArg p.typeOf)]) _
+      (weakenUnder [] [tySubst σ (firstArg p.typeOf)] (Γ := []) (instWtR σ wp) hlc) _).trans
+      (denote_weakenUnder (tdModel B V) [] [tySubst σ (firstArg p.typeOf)] [] (instWtR σ wp) hlc
+        () (envWith _ (Γ := []) r ()) ())
+  refine Eq.trans ?_ (congrFun hrhs r).symm
+  have heqc : (tdModel B V).const eqName .undef (arrowAt 0 (tySubst σ (firstArg p.typeOf))
+      (arrowAt 0 (tySubst σ (firstArg p.typeOf)) (tySubst σ (boolAt 0)))) = fun x y => x = y :=
+    (tdModel B V).eqStd _ 0 0 0
+  rw [heqc]
+  show ((repVal (tdD B) V name (.def p vs)
+      (tySubst σ (arrowAt 0 (tdTy name p vs) (firstArg p.typeOf))) :
+        semTy V.1 (opOf (tdD B)) (tySubst σ (tdTy name p vs)) →
+          semTy V.1 (opOf (tdD B)) (tySubst σ (firstArg p.typeOf)))
+      ((absVal (tdD B) V name (.def p vs)
+        (tySubst σ (arrowAt 0 (firstArg p.typeOf) (tdTy name p vs))) :
+          semTy V.1 (opOf (tdD B)) (tySubst σ (firstArg p.typeOf)) →
+            semTy V.1 (opOf (tdD B)) (tySubst σ (tdTy name p vs))) r) = r) =
+    appPred (denote (tdModel B V) (Γ := []) () (instWtR σ wp)) r
+  rw [absVal_inst B V name p vs σ hvars, repVal_inst B V name p vs σ hvars]
+  exact cast_rep_abs hR.symm rfl (absMap (instD B V name p vs σ)) (repMap (instD B V name p vs σ))
+    _ _ hP (repMap_absMap _ hinh') _ _ r
+
+end RepAbs2
+
 end PanZk.HolMeta
