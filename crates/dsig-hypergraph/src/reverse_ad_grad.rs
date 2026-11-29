@@ -23,17 +23,19 @@
 //! expressible (MSE here); softmax cross-entropy is not. The proof is not zero-knowledge (the
 //! sumcheck messages are not masked).
 //!
-//! [`LoraBonsaiBlock`] is the model used in the tests and benchmark: a frozen `Ternary Bonsai`
+//! [`LoraBonsaiBlock`] names the model used in the tests and benchmark: a frozen `Ternary Bonsai`
 //! `g128` ternary base `W_0` after the rotated Hadamard `R` (public, `MatVec`), plus a trainable
 //! rank-`r` adapter: `z = W_0 R x + B (A R x)`, optionally `y = z (*) z`. The trainable
-//! parameters are `(A, B)`.
+//! parameters are `(A, B)`. Its hypergraph is the Lean `Dsig.Hypergraph.loraNet` (`loraNet_eval`),
+//! emitted for the pinned shapes and looked up by name.
 
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 
+use crate::open_hypergraph::loader::{LoadError, model_circuit};
 use crate::open_hypergraph::{Builder, HgError, OpenHypergraph, Sort, WireId};
 use crate::optic_adjoint::{AdjointError, AdjointProof, prove_optic_adjoint, to_optic, verify_optic_adjoint};
-use crate::ternary_bonsai::{BONSAI_GROUP_SIZE, TernaryGroupMatrix, construct_hadamard_hypergraph};
+use crate::ternary_bonsai::TernaryGroupMatrix;
 
 /// Copy `g` into `b` with its input leg identified with `ins`; returns the images of its outputs.
 pub fn splice(b: &mut Builder, g: &OpenHypergraph, ins: &[WireId]) -> Result<Vec<WireId>, HgError> {
@@ -207,43 +209,31 @@ pub fn verify_training_step(step: &TrainingStep, outputs: &StepOutputs, proof: &
     verify_optic_adjoint(&step.hg, &outputs.to_flat(), proof, t)
 }
 
-/// `W[i, j] = trit[i, j] * scale[i, j / 128]` as a dense row-major `F_p` matrix.
-pub fn dense_ternary(m: &TernaryGroupMatrix) -> Vec<Fp> {
-    let wpr = m.cols / 64;
-    let gpr = m.cols / BONSAI_GROUP_SIZE;
-    let mut out = vec![Fp::ZERO; m.rows * m.cols];
-    for i in 0..m.rows {
-        for j in 0..m.cols {
-            let (w, bit) = (i * wpr + j / 64, 1u64 << (j % 64));
-            let s = m.scales_g128[i * gpr + j / BONSAI_GROUP_SIZE];
-            if m.pos_words[w] & bit != 0 {
-                out[i * m.cols + j] = s;
-            } else if m.neg_words[w] & bit != 0 {
-                out[i * m.cols + j] = Fp::ZERO - s;
-            }
-        }
-    }
-    out
-}
-
-/// A rank-`rank` adapter on a frozen `Ternary Bonsai` layer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A rank-`rank` adapter on the frozen layer `TernaryGroupMatrix::sample_bonsai_layer(rows, cols,
+/// seed)`, with Hadamard block `block` (a power of four dividing `cols`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoraBonsaiBlock {
-    pub base: TernaryGroupMatrix,
+    pub rows: usize,
+    pub cols: usize,
+    pub seed: u64,
     pub rank: usize,
-    /// Hadamard block width (a power of four dividing `base.cols`).
     pub block: usize,
     /// `y = z (*) z` after the linear part.
     pub square: bool,
 }
 
 impl LoraBonsaiBlock {
+    /// The frozen base layer (data: the hypergraph carries it densely as its `MatVec` payload).
+    pub fn base(&self) -> TernaryGroupMatrix {
+        TernaryGroupMatrix::sample_bonsai_layer(self.rows, self.cols, self.seed)
+    }
+
     pub fn d_in(&self) -> usize {
-        self.base.cols
+        self.cols
     }
 
     pub fn d_out(&self) -> usize {
-        self.base.rows
+        self.rows
     }
 
     /// Trainable parameters: `A (rank x d_in)` then `B (d_out x rank)`, row-major.
@@ -251,26 +241,14 @@ impl LoraBonsaiBlock {
         self.rank * (self.d_in() + self.d_out())
     }
 
-    /// `f: A ++ B ++ x -> y`.
-    pub fn hypergraph(&self) -> Result<OpenHypergraph, HgError> {
-        let (d_in, d_out, r) = (self.d_in(), self.d_out(), self.rank);
-        let mut b = Builder::new();
-        let a: Vec<WireId> = (0..r * d_in).map(|_| b.input(Sort::Field)).collect();
-        let bm: Vec<WireId> = (0..d_out * r).map(|_| b.input(Sort::Field)).collect();
-        let x: Vec<WireId> = (0..d_in).map(|_| b.input(Sort::Field)).collect();
-        let mut xr = Vec::with_capacity(d_in);
-        for (k, chunk) in x.chunks(self.block).enumerate() {
-            let h = construct_hadamard_hypergraph(&self.base.signs[k * self.block..(k + 1) * self.block], self.block);
-            xr.extend(splice(&mut b, &h, chunk)?);
-        }
-        let base = b.mat_vec(d_out, d_in, &dense_ternary(&self.base), &xr);
-        let h = b.var_mat_vec(r, d_in, false, &a, &xr);
-        let delta = b.var_mat_vec(d_out, r, false, &bm, &h);
-        for (u, v) in base.into_iter().zip(delta) {
-            let z = b.add(u, v);
-            let y = if self.square { b.mul(z, z) } else { z };
-            b.output(y);
-        }
-        Ok(b.finish())
+    /// The name of its circuit in the model bundle.
+    pub fn name(&self) -> String {
+        let (r, c, s, k, b) = (self.rows, self.cols, self.seed, self.rank, self.block);
+        format!("lora_{r}x{c}_s{s}_r{k}_b{b}{}", if self.square { "_sq" } else { "" })
+    }
+
+    /// `f: A ++ B ++ x -> y`, the pinned Lean `loraNet` of this shape.
+    pub fn hypergraph(&self) -> Result<OpenHypergraph, LoadError> {
+        model_circuit(&self.name())
     }
 }

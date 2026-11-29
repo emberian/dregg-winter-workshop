@@ -52,6 +52,9 @@ import Dsig.Hypergraph.OpticSound
 import Dsig.Hypergraph.OpticEmit
 import Dsig.Hypergraph.Splice
 import Dsig.Hypergraph.TrainingStep
+import Dsig.Hypergraph.Bonsai
+import Dsig.Hypergraph.ChainStep
+import Dsig.Hypergraph.ModelEmit
 import Dsig.Datalog.StratifiedCalm
 import Dsig.Datalog.SccStratification
 import Dsig.Policy.SurfaceRoundtrip

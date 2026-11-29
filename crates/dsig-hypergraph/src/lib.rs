@@ -52,8 +52,9 @@ pub use optic_shout::{
     OpticShoutError, OpticShoutProof, prove_optic_with_shout, verify_optic_with_shout,
 };
 pub use open_hypergraph::loader::{
-    LoadError, load_pinned_bundle, load_pinned_optics, optic_of, test_circuit, test_circuits, test_optic,
-    test_optics,
+    LoadError, PinnedStep, load_pinned_bundle, load_pinned_optics, load_pinned_steps, model_circuit,
+    model_circuits, model_optics, optic_of, step_of, test_circuit, test_circuits, test_optic, test_optics,
+    training_steps,
 };
 pub use open_hypergraph::{Builder, HgError, Layers, Op, OpenHypergraph, QTerm, Sort, WireId};
 pub use optic_adjoint::{
@@ -77,7 +78,7 @@ pub use ternary_bonsai::{
     BONSAI_FULL_ATTN_LAYERS, BONSAI_GROUP_SIZE, BONSAI_HADAMARD_BLOCK, BONSAI_HADAMARD_STAGES,
     BONSAI_HIDDEN_SIZE, BONSAI_INTERMEDIATE_SIZE, BONSAI_LINEAR_ATTN_LAYERS, BONSAI_NUM_LAYERS,
     BonsaiPublicOpticProof, BonsaiVerifyError, BonsaiWitnessTritProof, HadamardBonsaiStats,
-    TernaryGroupMatrix, apply_rotated_hadamard, construct_hadamard_hypergraph,
+    TernaryGroupMatrix, apply_rotated_hadamard,
     fwht_blocks_in_place, prove_bonsai_public_optic, prove_bonsai_witness_trits,
     pull_rotated_hadamard_cotangent, verify_bonsai_public_optic, verify_bonsai_witness_trits,
 };

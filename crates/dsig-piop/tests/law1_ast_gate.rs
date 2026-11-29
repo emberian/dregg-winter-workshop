@@ -70,7 +70,7 @@ const IR_HOME: &[&str] = &["dsig-piop/src/ir.rs", "dsig-piop/src/ir/loader.rs", 
 /// waiver covers exactly those functions' lines. Relative to `crates/`.
 const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
     ("dsig-dark-coord/src/tape_loader.rs", &["build_tape", "load_pinned_circuit", "load_pinned_clearing_tape", "parse_tape", "pinned_circuit"], "pinned loader of the Lean-emitted R1CS tapes and circuits: builds rows only from the pinned bytes"),
-    ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["hypergraph_of", "load_pinned_bundle", "load_pinned_optics", "op_of", "optic_of", "optic_of_entry", "test_circuit", "test_circuits", "test_optic", "test_optics"], "pinned loader of Lean-emitted hypergraphs and optics: builds values only from the pinned bytes"),
+    ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["hypergraph_of", "load_pinned_bundle", "load_pinned_optics", "load_pinned_steps", "model_circuit", "model_circuits", "model_optics", "op_of", "optic_of", "optic_of_entry", "pinned_circuit", "step_of", "test_circuit", "test_circuits", "test_optic", "test_optics", "training_steps"], "pinned loader of Lean-emitted hypergraphs, optics and training steps: builds values only from the pinned bytes"),
     ("dsig-keccak-gkr/src/layers.rs", &["ChiGate"], "fixed FIPS 202 Keccak-f[1600] round layers of the GKR coprocessor"),
     ("dsig-piop/src/logup.rs", &["layer_sum", "verify"], "fixed fractional-sum layer (p0 q1 + p1 q0, q0 q1) of the generic LogUp GKR argument"),
     ("dsig-piop/src/protocol.rs", &["gate_combination"], "descriptor interpreter: batches descriptor gates, authors none"),
@@ -113,9 +113,8 @@ const OPEN_MOVES: &[(&str, usize, &str)] = &[
     ("dsig-hypergraph/src/open_hypergraph.rs", 72, "M7: hypergraph circuit IR and builder"),
     ("dsig-hypergraph/src/optic_adjoint.rs", 7, "M8: reverse-mode adjoint circuit"),
     ("dsig-hypergraph/src/pancake_catena_weld.rs", 189, "M11: Pancake/RVSDG region lowering"),
-    ("dsig-hypergraph/src/reverse_ad_grad.rs", 7, "M13: SGD step circuit"),
+    ("dsig-hypergraph/src/reverse_ad_grad.rs", 6, "M13: SGD step circuit"),
     ("dsig-hypergraph/src/slotted_egraph.rs", 5, "M15: e-graph extraction to a circuit"),
-    ("dsig-hypergraph/src/ternary_bonsai.rs", 2, "M12: Hadamard and trit circuits"),
     ("dsig-hypergraph/tests/chained_training.rs", 1, "M16: test circuits"),
     ("dsig-hypergraph/tests/open_hypergraph.rs", 23, "M16: test circuits"),
 ];
