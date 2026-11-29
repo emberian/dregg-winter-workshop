@@ -953,6 +953,41 @@ mod tests {
         }
     }
 
+    /// End to end through the real gate: shares of `x` mod `2^R`, the masked opening `hat = x + r_A + r_B`, then
+    /// [`crate::vec_spline3pc::vspline_eval_share`] on each key; the outputs sum to the table at `x`'s bucket and
+    /// signed offset. Also for a degree-3 table.
+    #[test]
+    fn dkg_correlation_drives_the_spline_gate() {
+        use crate::vec_spline3pc::{vspline_eval_share, VecSplineScratch};
+        let g = AesGgm::new();
+        let silu = |x: f64| x / (1.0 + (-x).exp());
+        for (ti, t) in [VecSplineTable::quad256(-16.0, 32.0, silu), VecSplineTable::cubic64(-8.0, 16.0, silu)].into_iter().enumerate() {
+            let sh = Shape::of(&t);
+            let (sa, sb, ah, bh) = seeds(20 + ti as u8);
+            let n = 64;
+            let (oa, ob, _) = run_local(sh, 77, n, sa, sb, ah, bh);
+            let (rbits, f, k) = (sh.ring_bits(), sh.frac_bits, 1usize << sh.k_bits);
+            let rmask = (1u64 << rbits) - 1;
+            let mut sc = VecSplineScratch::new();
+            for gi in 0..n {
+                let mut xb = [0u8; 16];
+                turboshake256(&[ti as u8, gi as u8, 0x55], 0x1F, &mut xb);
+                let x = u64::from_le_bytes(xb[..8].try_into().unwrap()) & rmask;
+                let x_a = u64::from_le_bytes(xb[8..].try_into().unwrap()) & rmask;
+                let x_b = x.wrapping_sub(x_a) & rmask;
+                // The evaluators open hat from their masked shares; neither sees r.
+                let hat = ((x_a + oa[gi].r_share as u64) + (x_b + ob[gi].r_share as u64)) & rmask;
+                let (ya, _) = vspline_eval_share(&g, &t, &oa[gi].key, hat as u32, None, &mut sc);
+                let (yb, _) = vspline_eval_share(&g, &t, &ob[gi].key, hat as u32, None, &mut sc);
+                let r = (oa[gi].r_share as u64 + ob[gi].r_share as u64) & rmask;
+                let b = ((hat >> f) as usize).wrapping_sub((r >> f) as usize) & (k - 1);
+                let dx = (hat & ((1 << f) - 1)) as i64 - (r & ((1 << f) - 1)) as i64;
+                assert_eq!(((b as i64) * (1 << f) + dx).rem_euclid(1 << rbits) as u64, x);
+                assert_eq!(fp61_add(ya, yb), t.eval_bucket_fp61(b, dx), "table {ti} gate {gi}");
+            }
+        }
+    }
+
     /// The helper only sends; each evaluator receives exactly one message from it.
     #[test]
     fn helper_sends_only() {
