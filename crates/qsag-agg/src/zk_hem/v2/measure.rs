@@ -306,3 +306,79 @@ fn rate_half_lde_timing() {
         }
     });
 }
+
+/// The real rate-half prover and verifier at the Stage-0 query budgets of the deployed profile
+/// (644), the `[CWYZ26]` Johnson regime and the BEEP DEEP-list regime. The DEEP-list proof here
+/// omits its DEEP rounds (`2 m` extension elements per fold, not in the v2 transcript), so the
+/// timing isolates the query count. Verification is single-worker and interleaved across the
+/// three budgets; the line reports the median of nine runs.
+///
+/// ```sh
+/// QSAG_V2_CASE=s17 cargo test --release -p qsag-agg --lib -- \
+///   zk_hem::v2::measure::rate_half_regime_verify_timing --ignored --nocapture --exact
+/// ```
+#[test]
+#[ignore = "measurement: verifier time at the bounds::Regime Stage-0 budgets"]
+fn rate_half_regime_verify_timing() {
+    use super::bounds::{Regime, stage0_regime};
+    use super::params::{RATE_HALF_STAGE0_QUERIES, with_rate_half_stage0_queries};
+    let name = std::env::var("QSAG_V2_CASE").unwrap_or_else(|_| String::from("s17"));
+    let profile = Profile::CshakeRateHalf400;
+    let lc = layout_for_profile(&case(&name).shape, profile)
+        .unwrap()
+        .log_cells;
+    let budgets = [
+        ("deployed", RATE_HALF_STAGE0_QUERIES),
+        (
+            "johnson",
+            stage0_regime(Regime::Johnson, 2, lc).unwrap().queries,
+        ),
+        (
+            "deep_list",
+            stage0_regime(Regime::DeepList, 2, lc).unwrap().queries,
+        ),
+    ];
+    let proofs: Vec<_> = budgets
+        .iter()
+        .map(|&(_, queries)| {
+            with_rate_half_stage0_queries(queries, || {
+                let Case {
+                    shape,
+                    assignment,
+                    statement,
+                } = case(&name);
+                assert_eq!(layout_for_profile(&shape, profile).unwrap().log_cells, lc);
+                let public = assignment[1..=shape.num_public].to_vec();
+                let proof = v2::prove(&shape, assignment, &statement, profile, &SEED).unwrap();
+                (shape, public, statement, proof.to_bytes())
+            })
+        })
+        .collect();
+    let mut times = [[0f64; 9]; 3];
+    crate::with_worker_limit(1, || {
+        for run in 0..10 {
+            for k in 0..3 {
+                let i = (k + run) % 3;
+                let (shape, public, statement, bytes) = &proofs[i];
+                with_rate_half_stage0_queries(budgets[i].1, || {
+                    let t = std::time::Instant::now();
+                    let decoded = ZkHemV2Proof::from_bytes(bytes, shape).unwrap();
+                    assert!(v2::verify(shape, public, statement, profile, &decoded));
+                    if run > 0 {
+                        times[i][run - 1] = t.elapsed().as_secs_f64();
+                    }
+                });
+            }
+        }
+    });
+    for (i, (label, queries)) in budgets.iter().enumerate() {
+        times[i].sort_by(f64::total_cmp);
+        std::println!(
+            "RATE_HALF_REGIME case={name} regime={label} cells=2^{lc} stage0_queries={queries} \
+             verify_median_s={:.5} verify_min_s={:.5} proof_bytes={}",
+            times[i][4],
+            times[i][0],
+            proofs[i].3.len(),
+        );
+    }
+}
