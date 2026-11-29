@@ -12,8 +12,10 @@
 //!   bound, so agreement modulo both primes pins the integer. Per-probe error over a uniform probe:
 //!   `1/p61^5` and `1/M61^3 ~ 2^-183`; with the probe derived by Fiat-Shamir from a hash over context,
 //!   dims, bound and all of `X`, a prover making `Q_H` hash queries succeeds with probability at most
-//!   `Q_H * 2^-183`. Neither extension-field bound is mechanized; the Lean development proves the
-//!   base-field `1/p` single-probe bound.
+//!   `Q_H / M61^3 < Q_H * 2^-182`. `lean/Hfhss/SettlementSoundness.lean` mechanizes the per-tuple bound over these probes:
+//!   the `B61Ext5` leg is five base-field probes (`add` and `scale_base` act coordinatewise), `M61` is prime
+//!   (`m61_is_prime`), and a wrong `X` inside the range bound passes both legs with probability at most
+//!   `1/M61^3 < 2^-182` (`settle_integer_gemm_sound`). The hash-to-uniform step is not mechanized.
 //! - `freivalds_mod_p61_ext5` binds only `C mod p61`. It is sound on its own only where decryption itself
 //!   is modulo `p61` (Tier-2); every path that decrypts modulo a different modulus must settle with
 //!   `settle_integer_gemm`.
