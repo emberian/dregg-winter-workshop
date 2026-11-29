@@ -188,6 +188,17 @@ impl SliceProof {
     }
 }
 
+/// Wall-clock time of each phase of [`System::prove_table`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timings {
+    pub commit: std::time::Duration,
+    pub prog: std::time::Duration,
+    pub sha: std::time::Duration,
+    pub ram: std::time::Duration,
+    pub wiring: std::time::Duration,
+    pub open: std::time::Duration,
+}
+
 /// What a verifier checks beyond the two descriptors. [`System::checks`] is the real set; the
 /// tests weaken it to show what each part is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -450,22 +461,48 @@ impl System {
         checks: &Checks,
         seed: [u8; 32],
     ) -> Result<SliceProof, SliceError> {
+        self.prove_table_timed(stmt, msg, columns, words, checks, seed).map(|(proof, _)| proof)
+    }
+
+    /// [`System::prove_table`], also returning how long each phase took.
+    pub fn prove_table_timed(
+        &self,
+        stmt: &Statement,
+        msg: &Message,
+        columns: &Columns,
+        words: Vec<u64>,
+        checks: &Checks,
+        seed: [u8; 32],
+    ) -> Result<(SliceProof, Timings), SliceError> {
         let fail = |e: String| SliceError::Prove(e);
+        let mut times = Timings::default();
+        let mut clock = std::time::Instant::now();
+        let mut lap = |slot: &mut std::time::Duration| {
+            *slot = clock.elapsed();
+            clock = std::time::Instant::now();
+        };
         let mut rng = XofRng::from_seed(seed);
         let mut t = BinTranscript::new(PROTOCOL);
-        let mut p = SpineProver::commit(self.layout.clone(), words, TARGET, &statement_bytes(stmt), &mut t).map_err(|e| fail(format!("{e:?}")))?;
         let prog_witness = self.prog_witness(columns)?;
-        let prog = p.run(&PiopProver { map: &self.prog_map, witness: &prog_witness }, &mut rng, &mut t).map_err(|e| fail(format!("prog: {e:?}")))?;
         let sha = Sha256Circuit::get();
         let sha_witness = sha.witness(&sha.trace(&H0, &pad(&msg.payload)[0]));
+        lap(&mut times.commit);
+        let mut p = SpineProver::commit(self.layout.clone(), words, TARGET, &statement_bytes(stmt), &mut t).map_err(|e| fail(format!("{e:?}")))?;
+        lap(&mut times.commit);
+        let prog = p.run(&PiopProver { map: &self.prog_map, witness: &prog_witness }, &mut rng, &mut t).map_err(|e| fail(format!("prog: {e:?}")))?;
+        lap(&mut times.prog);
         let sha = p.run(&PiopProver { map: &self.sha_map, witness: &sha_witness }, &mut rng, &mut t).map_err(|e| fail(format!("sha: {e:?}")))?;
+        lap(&mut times.sha);
         let ram = match checks.ram {
             true => Some(p.run(&self.ram, &mut rng, &mut t).map_err(|e| fail(format!("ram: {e:?}")))?),
             false => None,
         };
+        lap(&mut times.ram);
         let wiring = p.run(&checks.wiring, &mut rng, &mut t).map_err(|e| fail(format!("wiring: {e:?}")))?;
+        lap(&mut times.wiring);
         let opening = p.open(&mut t).map_err(|e| fail(format!("{e:?}")))?;
-        Ok(SliceProof { opening, prog, sha, ram, wiring })
+        lap(&mut times.open);
+        Ok((SliceProof { opening, prog, sha, ram, wiring }, times))
     }
 
     /// Verify `proof` for `stmt`.
