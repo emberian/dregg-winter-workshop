@@ -14,7 +14,7 @@ handled, where it is handled at all, by the MAC and sacrifice work in the `hfhss
 
 | Correlation | Used by | Before | After this lane | Remaining trust |
 |---|---|---|---|---|
-| Spline mask `r`, `DPF` point `alpha = -r_top`, payload `(1, r_low, ..)`, `VdpfKey` pair | `Party::spline` (every nonlinearity) | `d` samples and deals; knows `r` | `dark_nonlin::dpf_dkg3` generates the identical correlation with `r` unknown to every single custodian. **Not wired into the binary yet** (section 5) | `d` supplies input-independent commodity randomness and knows none of `r`, `alpha`, `beta` or any correction word. A malicious `d` can corrupt keys; the one-hot check catches a non-one-hot vector but not a consistent shift |
+| Spline mask `r`, `DPF` point `alpha = -r_top`, payload `(1, r_low, ..)`, `VdpfKey` pair | `Party::spline` (every nonlinearity) | `d` samples and deals; knows `r` | `dark_nonlin::dpf_dkg3` generates the identical correlation with `r` unknown to every single custodian; used by the binary under `--dealer-free` (default stays the dealer) | `d` supplies input-independent commodity randomness and knows none of `r`, `alpha`, `beta` or any correction word. A malicious `d` can corrupt keys; the one-hot check catches a non-one-hot vector but not a consistent shift |
 | One-hot check tuples `(x, x^2, y, xy)` | spline one-hot check | `d` deals, knows `x, y` | unchanged | `d` knows them and never sees the openings `A_0 - x`, `C - y`; trusted for correctness |
 | Unwrap pads `u = r_lo + bit (H + 1)` and shares of `r_lo`, `bit` | `trunc_mod`, spline input, Mode B joint rounding | `d` deals, knows `u` | unchanged | `d` knows `u`, never sees `z = V + u`. A dealer-free version needs a secret comparison `z >= u`; not attempted |
 | Beaver triples / matmul correlations | `mul_map`, `square`, `matmul_pair`, `gdn_forward_sub` | `d` deals, knows the triple | unchanged | `d` knows them. Dealer-free sources exist in-repo: the replicated (CNF) silent Ring-LPN PCG in `dark-pcg-custody::silent_pcg`, or PRSS-style replicated products. Not wired |
@@ -82,9 +82,24 @@ helper's time plus about `18 us` of evaluator work per quad256 gate.
 The online cost per token does not change: the keys and masks are bitwise the same, so the gate, the one-hot check and
 their traffic are identical. The setup is input-independent and can run as preprocessing.
 
-Extrapolation, not a measurement: the 48-token Bonsai layer runs about `1.68 M` spline gates
-(`validation/results/bonsai27b_full_layer0_3proc.json`). If all of them were quad256, dealer-free setup would cost
-about `41–48 s` of preprocessing and `4.9 GB`, against `0.93 GB` dealt today. The layer's online time is `13.3 s`.
+### Full layer, three OS processes (`validation/results/bonsai27b_3proc_dealer_free.json`)
+
+`bonsai27b_full_layer0_3proc --mode a --threads 2 [--dealer-free]`, 48 real tokens, the same build, back-to-back
+runs:
+
+| | Rotating dealer | Dealer-free |
+|---|---:|---:|
+| `cos(y, f64 reference)` | `0.9999986` | `0.9999986` |
+| Wall | `24.1 s` | `56.8 s` |
+| Correlation generation (`dkg_ms`, inline in the spline calls) | in `online_ms` | `34.4 s` (`20.4 us` per gate, `1,684,704` gates) |
+| Online time excluding generation | `23.7 s` | `22.1 s` |
+| Online bytes per token (all custodians) | `17.20 MB` | `17.20 MB` (identical) |
+| Online rounds | identical | identical |
+| Offline bytes per token (all custodians) | `35.0 MB` | `118.6 MB` (`3.4x`) |
+
+The online cost per token is unchanged, as section 2 predicts. What changes is the input-independent setup: about
+3.4× the offline bytes, plus `34 s` of generation per 48 tokens. Generation currently runs inline in every spline
+call. Hoisting it into a preprocessing phase would take it off the latency path without changing its total cost.
 
 ## 4. Worst-case decryption noise (`lean/Hfhss/ThreeCustodianNoise.lean`)
 
@@ -122,11 +137,11 @@ predicted rate `over / (Delta / 2)`.
 
 ## 5. Open
 
-- **The dealer-free spline correlation is not wired into `bonsai27b_full_layer0_3proc`.** While this lane ran, the
-  binary's `mpc.rs`, `layer.rs` and `modeb.rs` held about 1.2k uncommitted lines from the malicious-security
-  rewrite. That rewrite authenticates dealt correlations by having the dealer MAC them. A mask nobody knows needs a
-  different MAC origin: the evaluators' shares times the replicated MAC key, through two more `OLE`s. Wiring needs a
-  `Chan3` adapter over `Mesh` plus that MAC path. No full-layer before/after measurement exists until then.
+- `--dealer-free` is opt-in. Generation runs inline per spline call; it is not yet hoisted into a separate
+  preprocessing phase. The malicious-custodian suite runs only in dealer mode. Its spline tamper class acts on dealt
+  keys, and in dealer-free mode a deviating helper corrupts commodity randomness instead, which this lane has not
+  added as a suite class. The spline mask is not MAC'd in either mode: the committed malicious design re-authenticates
+  spline outputs and leaves ring-side internals unchecked.
 - One-hot check tuples, unwrap pads and Beaver correlations are still helper-dealt (section 1).
 - The qwen35 e2e is single-process with `DealerPrg` correlations.
 - The worst-case noise bound does not hold at the shipped `Delta`. Making it hold needs `Delta = 2^21 / 2^23` plus an

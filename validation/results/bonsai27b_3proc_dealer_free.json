@@ -1,0 +1,171 @@
+{
+ "benchmark": "bonsai27b_3proc_dealer_free",
+ "what": "Ternary Bonsai 2.5 27B layer 0, Mode A, three custodian OS processes over UnixStream: rotating-dealer spline correlations vs dealer-free generation (dark_nonlin::dpf_dkg3, --dealer-free), same build, back-to-back runs",
+ "tokens": 48,
+ "threads_per_process": 2,
+ "note": "dealer-free generation runs inline inside each spline call, so it is inside online_ms; dkg_ms isolates it. All generation traffic is counted as offline (input-independent). Online bytes and rounds are identical because the keys are byte-identical. Shared machine: wall times vary between runs.",
+ "dealer": {
+  "wall_ms": 24083.1,
+  "cos_y_vs_f64_reference": 0.9999991,
+  "max_abs_err_y": 0.039488,
+  "custodians": [
+   {
+    "id": 0,
+    "online_ms": 23655.5,
+    "dkg_ms": 0.0,
+    "online_sent_bytes": 274141940,
+    "offline_sent_bytes": 334786648,
+    "online_rounds": 623,
+    "spline_gates": 1684704,
+    "peer_bytes": [
+     {
+      "sent": 0,
+      "recv": 0
+     },
+     {
+      "sent": 240839948,
+      "recv": 274297705
+     },
+     {
+      "sent": 368088640,
+      "recv": 609470349
+     }
+    ]
+   },
+   {
+    "id": 1,
+    "online_ms": 23652.7,
+    "dkg_ms": 0.0,
+    "online_sent_bytes": 262376828,
+    "offline_sent_bytes": 169151200,
+    "online_rounds": 911,
+    "spline_gates": 1684704,
+    "peer_bytes": [
+     {
+      "sent": 274297705,
+      "recv": 240839948
+     },
+     {
+      "sent": 0,
+      "recv": 0
+     },
+     {
+      "sent": 157230332,
+      "recv": 854836697
+     }
+    ]
+   },
+   {
+    "id": 2,
+    "online_ms": 23643.7,
+    "dkg_ms": 0.0,
+    "online_sent_bytes": 289026868,
+    "offline_sent_bytes": 1175280160,
+    "online_rounds": 800,
+    "spline_gates": 1684704,
+    "peer_bytes": [
+     {
+      "sent": 609470349,
+      "recv": 368088640
+     },
+     {
+      "sent": 854836697,
+      "recv": 157230332
+     },
+     {
+      "sent": 0,
+      "recv": 0
+     }
+    ]
+   }
+  ]
+ },
+ "dealer_free": {
+  "wall_ms": 56809.3,
+  "cos_y_vs_f64_reference": 0.999999,
+  "max_abs_err_y": 0.060061,
+  "custodians": [
+   {
+    "id": 0,
+    "online_ms": 56389.6,
+    "dkg_ms": 34301.2,
+    "online_sent_bytes": 274141940,
+    "offline_sent_bytes": 1687470628,
+    "online_rounds": 623,
+    "spline_gates": 1684704,
+    "peer_bytes": [
+     {
+      "sent": 0,
+      "recv": 0
+     },
+     {
+      "sent": 1540401848,
+      "recv": 1588142781
+     },
+     {
+      "sent": 421210720,
+      "recv": 293729285
+     }
+    ]
+   },
+   {
+    "id": 1,
+    "online_ms": 56386.7,
+    "dkg_ms": 34351.3,
+    "online_sent_bytes": 262376828,
+    "offline_sent_bytes": 1536708532,
+    "online_rounds": 911,
+    "spline_gates": 1684704,
+    "peer_bytes": [
+     {
+      "sent": 1588142781,
+      "recv": 1540401848
+     },
+     {
+      "sent": 0,
+      "recv": 0
+     },
+     {
+      "sent": 210942588,
+      "recv": 2464449113
+     }
+    ]
+   },
+   {
+    "id": 2,
+    "online_ms": 56373.4,
+    "dkg_ms": 34337.6,
+    "online_sent_bytes": 289026868,
+    "offline_sent_bytes": 2469151512,
+    "online_rounds": 800,
+    "spline_gates": 1684704,
+    "peer_bytes": [
+     {
+      "sent": 293729285,
+      "recv": 421210720
+     },
+     {
+      "sent": 2464449113,
+      "recv": 210942588
+     },
+     {
+      "sent": 0,
+      "recv": 0
+     }
+    ]
+   }
+  ]
+ },
+ "summary": {
+  "online_bytes_identical": true,
+  "online_rounds_identical": true,
+  "online_bytes_per_token_all_custodians": 17198867.416666668,
+  "offline_bytes_per_token_dealer": 34983708.5,
+  "offline_bytes_per_token_dealer_free": 118611055.66666667,
+  "spline_gates": 1684704,
+  "dkg_ms_max_custodian": 34351.3,
+  "dkg_us_per_gate": 20.390110072748683,
+  "online_ms_excluding_dkg_dealer_free": 22088.4,
+  "online_ms_dealer": 23655.5
+ }
+}
