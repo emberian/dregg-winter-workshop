@@ -80,6 +80,31 @@ pub fn mono_table(point: &[Ext5], len: usize) -> Vec<Ext5> {
     table
 }
 
+/// The nonzero entries `(h, prod_{i in bits(h)} point_i)` of [`mono_table`], `h < len`, in
+/// increasing `h`. A coordinate equal to zero adds none and a coordinate equal to one copies the
+/// weights, so a point whose high coordinates are Boolean (a column or block index) has
+/// `2^(dense coordinates + ones)` entries instead of `len`.
+pub fn mono_entries(point: &[Ext5], len: usize) -> Vec<(usize, Ext5)> {
+    let mut entries = vec![(0usize, Ext5::ONE)];
+    for (i, p) in point.iter().enumerate() {
+        let bit = 1usize << i;
+        if bit >= len {
+            break;
+        }
+        if *p == Ext5::ZERO {
+            continue;
+        }
+        for j in 0..entries.len() {
+            let (h, w) = entries[j];
+            if h | bit < len {
+                entries.push((h | bit, if *p == Ext5::ONE { w } else { w * *p }));
+            }
+        }
+    }
+    entries.retain(|&(_, w)| w != Ext5::ZERO);
+    entries
+}
+
 /// `(y, y^2, y^4, ...)` of length `len`.
 pub fn pow_point(y: Ext5, len: usize) -> Vec<Ext5> {
     core::iter::successors(Some(y), |v| Some(v.square())).take(len).collect()
@@ -308,5 +333,28 @@ mod tests {
         let ext_code = encode(&folded, 5);
         let wy = Fp::two_adic_generator(5).pow(3);
         assert_eq!(ext_code[bit_reverse(3, 5)], horner(&folded, Ext5::from_base(wy)));
+    }
+
+    /// `mono_entries` is exactly the nonzero part of `mono_table`: dense points, Boolean suffixes
+    /// (column and block bits), zero padding, and lengths that are not powers of two.
+    #[test]
+    fn mono_entries_are_the_nonzero_monomials() {
+        let mut rng = SplitMix64::new(3);
+        for (dense, suffix, len) in [
+            (6, vec![], 64),
+            (4, vec![1u8, 0, 1, 1], 256),
+            (3, vec![0, 0, 1], 64),
+            (5, vec![1, 1, 0, 0, 0], 700),
+            (0, vec![1, 0, 1], 8),
+        ] {
+            let mut z: Vec<Ext5> = (0..dense).map(|_| rng.ext5()).collect();
+            z.extend(suffix.iter().map(|&b| Ext5::from_u64(b as u64)));
+            let table = mono_table(&z, len);
+            let want: Vec<(usize, Ext5)> = table.iter().copied().enumerate().filter(|(_, w)| *w != Ext5::ZERO).collect();
+            let got = mono_entries(&z, len);
+            assert_eq!(got, want, "dense {dense}, suffix {suffix:?}, len {len}");
+            let ones = suffix.iter().filter(|&&b| b == 1).count();
+            assert!(got.len() <= 1 << (dense + ones));
+        }
     }
 }

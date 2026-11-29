@@ -7,7 +7,7 @@ use dsig_field::sumcheck::quadratic_message;
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript, par};
 
-use crate::domain::{bit_reverse, encode, fiber_point, mobius, mono_table, pow_point, to_fibers, zeta};
+use crate::domain::{bit_reverse, encode, fiber_point, mobius, mono_entries, mono_table, pow_point, to_fibers, zeta};
 use crate::merkle::{MerkleTree, hash_leaf0, hash_leaf_ext, hash_leaves};
 use crate::params::WhirParams;
 use crate::proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
@@ -81,22 +81,21 @@ pub fn commit(params: &WhirParams, evals: &[Fp], rng: &mut XofRng) -> (Commitmen
     (commitment, state)
 }
 
-/// `out[t] = sum_h mono[h] c[t + 2^k h]`: the `k`-variate residue, monomial coefficients.
-fn residue(coeffs: &[Fp], k: usize, mono: &[Ext5]) -> Vec<Ext5> {
+/// `out[t] = sum_h mono[h] c[t + 2^k h]`: the `k`-variate residue, monomial coefficients, over
+/// the nonzero monomials `(h, mono[h])` of [`mono_entries`].
+fn residue(coeffs: &[Fp], k: usize, mono: &[(usize, Ext5)]) -> Vec<Ext5> {
     let width = 1usize << k;
     let block = 4096usize;
     let parts = par::map_range(mono.len().div_ceil(block), 1, |ci| {
         let mut out = vec![Ext5::ZERO; width];
         let end = ((ci + 1) * block).min(mono.len());
-        let mut h0 = ci * block;
-        while h0 < end {
-            let h1 = (h0 + 64).min(end);
+        let mut e0 = ci * block;
+        while e0 < end {
+            // At most 64 products of two values below 2^61 per limb: the sum fits in a u128.
+            let e1 = (e0 + 64).min(end);
             let mut acc = vec![[0u128; 5]; width];
-            for h in h0..h1 {
-                if mono[h] == Ext5::ZERO {
-                    continue;
-                }
-                let m = mono[h].0.map(|x| x.value() as u128);
+            for &(h, w) in &mono[e0..e1] {
+                let m = w.0.map(|x| x.value() as u128);
                 for (t, a) in acc.iter_mut().enumerate() {
                     if let Some(c) = coeffs.get(t + width * h) {
                         let cv = c.value() as u128;
@@ -109,7 +108,7 @@ fn residue(coeffs: &[Fp], k: usize, mono: &[Ext5]) -> Vec<Ext5> {
             for (o, a) in out.iter_mut().zip(&acc) {
                 *o += Ext5(a.map(Fp::from_u128));
             }
-            h0 = h1;
+            e0 = e1;
         }
         out
     });
@@ -214,7 +213,7 @@ pub fn open(
     let mono_len = r0.dim.div_ceil(1 << k0);
     let mut tables: Vec<(Vec<Ext5>, Vec<Ext5>)> = par::map_range(points.len(), 4, |j| {
         let p = &points[j];
-        let mut res = residue(&state.coeffs, k0, &mono_table(&p[k0..], mono_len));
+        let mut res = residue(&state.coeffs, k0, &mono_entries(&p[k0..], mono_len));
         zeta(&mut res);
         (res, dsig_field::poly::eq_table(&p[..k0]))
     });
