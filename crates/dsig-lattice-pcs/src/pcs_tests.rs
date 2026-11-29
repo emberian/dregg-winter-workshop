@@ -9,9 +9,9 @@ use dsig_field::transcript::Transcript;
 use crate::commit::{commit_bits_packed, commit_fp, commit_raw_limbs, commit_sparse_ones};
 use crate::labrador::LabradorError;
 use crate::params::{AkitaParams, ColumnKind};
-use crate::prover::prove_open;
+use crate::prover::{prove_open, prove_open_linear};
 use crate::ring64::{Ring64Coeff, Ring64Ntt, fp_from_signed};
-use crate::verifier::{AkitaVerifyError, verify_open};
+use crate::verifier::{AkitaVerifyError, verify_open, verify_open_linear};
 
 fn random_point(rng: &mut SplitMix64, n: usize) -> Vec<Ext5> {
     (0..n).map(|_| rng.ext5()).collect()
@@ -158,6 +158,66 @@ fn adversarial_mutations_all_rejected() {
     assert_eq!(
         verify_open(&params, &st_nb.root, &point, v_nb, ColumnKind::Bit, None, &proof_nb, &mut Transcript::new(b"adv-nb")),
         Err(AkitaVerifyError::SumcheckFinalMismatch)
+    );
+}
+
+/// A public weight table that is not an `eq` table: the sum of two `eq` tables scaled by `c`.
+fn two_point_weights(p0: &[Ext5], p1: &[Ext5], c: Ext5) -> Vec<Ext5> {
+    let (e0, e1) = (dsig_field::poly::eq_table(p0), dsig_field::poly::eq_table(p1));
+    e0.iter().zip(&e1).map(|(&a, &b)| a + c * b).collect()
+}
+
+#[test]
+fn linear_form_opening_of_a_bit_column_and_its_teeth() {
+    let nv = 13;
+    let params = AkitaParams::setup_norm1(nv, [5u8; 32]).unwrap();
+    let mut rng = SplitMix64::new(808);
+    let words: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
+    let st = commit_bits_packed(&params, &words, [6u8; 32]);
+    let (p0, p1, c) = (random_point(&mut rng, nv), random_point(&mut rng, nv), rng.ext5());
+    let weights = two_point_weights(&p0, &p1, c);
+    let w_at = |z: &[Ext5]| dsig_field::poly::eq_eval(&p0, z) + c * dsig_field::poly::eq_eval(&p1, z);
+
+    let (v, proof) = prove_open_linear(&params, &st, weights, &mut Transcript::new(b"akita-lin"));
+    // The claimed value is the form of the committed bits, not of anything else.
+    let direct = dsig_field::poly::mle_eval_base(&st.evals, &p0) + c * dsig_field::poly::mle_eval_base(&st.evals, &p1);
+    assert_eq!(v, direct);
+    let check = |v: Ext5, w: &dyn Fn(&[Ext5]) -> Ext5, proof: &crate::prover::AkitaProof| {
+        verify_open_linear(&params, &st.root, w, v, ColumnKind::Bit, None, proof, &mut Transcript::new(b"akita-lin"))
+    };
+    check(v, &w_at, &proof).unwrap();
+
+    // Tooth: a wrong value of the form.
+    assert_eq!(check(v + Ext5::ONE, &w_at, &proof), Err(AkitaVerifyError::SumcheckFinalMismatch));
+    // Tooth: the honest proof against a different form (the second point dropped). A verifier
+    // that ignored `weight_at` would accept this.
+    let other = |z: &[Ext5]| dsig_field::poly::eq_eval(&p0, z);
+    assert_eq!(check(v, &other, &proof), Err(AkitaVerifyError::SumcheckFinalMismatch));
+    // Tooth: a point opening is not a linear-form opening of the same value (the headers differ),
+    // so one cannot be replayed as the other.
+    let (v_pt, pt_proof) = prove_open(&params, &st, &p0, &mut Transcript::new(b"akita-lin"));
+    assert!(check(v_pt, &other, &pt_proof).is_err());
+    // Tooth: a tampered final value of the committed polynomial.
+    let mut bad = proof.clone();
+    bad.sumcheck_final += Ext5::ONE;
+    assert!(check(v, &w_at, &bad).is_err());
+}
+
+#[test]
+fn linear_form_opening_of_a_general_column() {
+    let nv = 12;
+    let params = AkitaParams::setup(nv, [15u8; 32]).unwrap();
+    let mut rng = SplitMix64::new(909);
+    let evals: Vec<Fp> = (0..params.shape.num_scalars()).map(|_| rng.fp()).collect();
+    let st = commit_fp(&params, &evals, [16u8; 32]);
+    let (p0, p1, c) = (random_point(&mut rng, nv), random_point(&mut rng, nv), rng.ext5());
+    let w_at = |z: &[Ext5]| dsig_field::poly::eq_eval(&p0, z) + c * dsig_field::poly::eq_eval(&p1, z);
+    let (v, proof) = prove_open_linear(&params, &st, two_point_weights(&p0, &p1, c), &mut Transcript::new(b"akita-lin"));
+    verify_open_linear(&params, &st.root, w_at, v, ColumnKind::GeneralFp, None, &proof, &mut Transcript::new(b"akita-lin"))
+        .unwrap();
+    assert!(
+        verify_open_linear(&params, &st.root, w_at, v + Ext5::ONE, ColumnKind::GeneralFp, None, &proof, &mut Transcript::new(b"akita-lin"))
+            .is_err()
     );
 }
 

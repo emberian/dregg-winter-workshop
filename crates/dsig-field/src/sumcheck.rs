@@ -57,10 +57,12 @@ pub fn verifier_round<F: Field + FromXof>(
     msg: &[F],
     degree: usize,
 ) -> Option<(F, F)> {
-    let evals = decode_round_evals(claim, msg, degree)?;
+    if msg.len() != degree || degree == 0 {
+        return None;
+    }
     t.absorb_field(label, msg);
     let r = t.challenge();
-    Some((interpolate_at(&evals, r), r))
+    Some((reduce_round(claim, msg, degree, r)?, r))
 }
 
 /// Replay `vars` sumcheck rounds against `claim`; returns `(point, reduced_claim)`.
@@ -84,62 +86,156 @@ pub fn verify_rounds<F: Field + FromXof>(
     Some((point, claim))
 }
 
+/// The round message `[p(node_0), p(node_2), ..., p(node_degree)]` of
+/// `p(X) = sum_{x'} f(T_0(X, x'), ..., T_{k-1}(X, x'))`, for `f` of total degree `<= degree`.
+/// The node-1 evaluation is never computed; the verifier derives it from the claim.
+pub fn multivariate_message<F: Field>(
+    tables: &[Vec<F>],
+    degree: usize,
+    f: &(impl Fn(&[F]) -> F + Sync),
+) -> Vec<F> {
+    assert!(degree >= 1 && !tables.is_empty());
+    let k = tables.len();
+    let nodes: Vec<F> = (0..=degree).map(|x| F::domain_node(x as u64)).collect();
+    par::fold_range(
+        tables[0].len() / 2,
+        512,
+        || (vec![F::ZERO; degree], vec![F::ZERO; k], vec![F::ZERO; k], vec![F::ZERO; k]),
+        |(mut acc, mut lo, mut diff, mut cur), j| {
+            for (i, tab) in tables.iter().enumerate() {
+                lo[i] = tab[2 * j];
+                diff[i] = tab[2 * j + 1] - lo[i];
+                cur[i] = tab[2 * j + 1];
+            }
+            acc[0] += f(&lo);
+            for x in 2..=degree {
+                for i in 0..k {
+                    cur[i] = if F::INTEGER_NODES { cur[i] + diff[i] } else { lo[i] + nodes[x] * diff[i] };
+                }
+                acc[x - 1] += f(&cur);
+            }
+            (acc, lo, diff, cur)
+        },
+        |(mut a, lo, diff, cur), (b, _, _, _)| {
+            for (x, y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+            (a, lo, diff, cur)
+        },
+    )
+    .0
+}
+
+/// The round message `[p(node_0), p(node_2), ..., p(node_degree)]` of
+/// `p(X) = sum_{x'} prod_i factors[i](X, x')`. `degree` may exceed `factors.len()` when the
+/// caller adds a higher-degree term (a Libra mask) to the same message.
+pub fn product_message<F: Field>(factors: &[Vec<F>], degree: usize) -> Vec<F> {
+    assert!(!factors.is_empty() && degree >= factors.len().max(1));
+    assert!(degree < MAX_DEGREE, "product degree exceeds MAX_DEGREE");
+    let nodes: Vec<F> = (0..=degree).map(|x| F::domain_node(x as u64)).collect();
+    par::fold_range(
+        factors[0].len() / 2,
+        1 << 12,
+        || vec![F::ZERO; degree],
+        |mut acc, m| {
+            let mut prods = [F::ONE; MAX_DEGREE];
+            for f in factors {
+                let (lo, hi) = (f[2 * m], f[2 * m + 1]);
+                let diff = hi - lo;
+                prods[0] *= lo;
+                let mut cur = hi;
+                for x in 2..=degree {
+                    cur = if F::INTEGER_NODES { cur + diff } else { lo + nodes[x] * diff };
+                    prods[x - 1] *= cur;
+                }
+            }
+            for (a, p) in acc.iter_mut().zip(prods) {
+                *a += p;
+            }
+            acc
+        },
+        |a, b| a.into_iter().zip(b).map(|(x, y)| x + y).collect(),
+    )
+}
+
+/// Bind the lowest variable of every table to `r`.
+pub fn bind<F: Field>(tables: &mut [Vec<F>], r: F) {
+    for tab in tables {
+        *tab = fold(tab, r);
+    }
+}
+
+/// The verifier's step for one round: given the running `claim`, a round `msg` of `degree`
+/// (shape-checked) and its challenge `r`, the next claim `p(r)`.
+pub fn reduce_round<F: Field>(claim: F, msg: &[F], degree: usize, r: F) -> Option<F> {
+    Some(interpolate_at(&decode_round_evals(claim, msg, degree)?, r))
+}
+
+/// Prove `sum_{x in {0,1}^vars} f(T_0(x), ..., T_{k-1}(x))` with every round message handed
+/// to `send`, which absorbs it into whatever transcript the caller keeps and returns the
+/// round challenge. Returns `(challenge_point, final_table_values)`.
+pub fn prove_multivariate_with<F: Field>(
+    mut tables: Vec<Vec<F>>,
+    degree: usize,
+    f: impl Fn(&[F]) -> F + Sync,
+    mut send: impl FnMut(&[F]) -> F,
+) -> (Vec<F>, Vec<F>) {
+    let vars = table_vars(&tables);
+    let mut point = Vec::with_capacity(vars);
+    for _ in 0..vars {
+        let r = send(&multivariate_message(&tables, degree, &f));
+        bind(&mut tables, r);
+        point.push(r);
+    }
+    (point, tables.into_iter().map(|tab| tab[0]).collect())
+}
+
+/// Prove `sum_{x in {0,1}^vars} prod_i factors[i](x)` with every round message handed to
+/// `send` (see [`prove_multivariate_with`]). Returns `(challenge_point, final_factor_values)`.
+pub fn prove_product_with<F: Field>(mut factors: Vec<Vec<F>>, mut send: impl FnMut(&[F]) -> F) -> (Vec<F>, Vec<F>) {
+    let vars = table_vars(&factors);
+    let degree = factors.len();
+    let mut point = Vec::with_capacity(vars);
+    for _ in 0..vars {
+        let r = send(&product_message(&factors, degree));
+        bind(&mut factors, r);
+        point.push(r);
+    }
+    (point, factors.into_iter().map(|f| f[0]).collect())
+}
+
+fn table_vars<F>(tables: &[Vec<F>]) -> usize {
+    assert!(!tables.is_empty());
+    let len = tables[0].len();
+    assert!(len.is_power_of_two() && tables.iter().all(|tab| tab.len() == len));
+    len.trailing_zeros() as usize
+}
+
+/// A `send` for [`prove_multivariate_with`]/[`prove_product_with`] on a [`Transcript`]: absorb
+/// under `label`, squeeze the challenge, and keep the message in `msgs`.
+pub fn transcript_channel<'a, F: Field + FromXof>(
+    t: &'a mut Transcript,
+    label: &'a [u8],
+    msgs: &'a mut Vec<Vec<F>>,
+) -> impl FnMut(&[F]) -> F + 'a {
+    move |msg| {
+        t.absorb_field(label, msg);
+        msgs.push(msg.to_vec());
+        t.challenge()
+    }
+}
+
 /// Prove `sum_{x in {0,1}^vars} eval_fn(T_0(x), ..., T_{k-1}(x))` of degree `<= degree`.
 /// Returns `(round_msgs, challenge_point, final_table_values)`.
 pub fn prove_multivariate<F: Field + FromXof>(
     t: &mut Transcript,
     label: &[u8],
-    mut tables: Vec<Vec<F>>,
+    tables: Vec<Vec<F>>,
     degree: usize,
     eval_fn: impl Fn(&[F]) -> F + Sync,
 ) -> (Vec<Vec<F>>, Vec<F>, Vec<F>) {
-    assert!(degree >= 1 && !tables.is_empty());
-    let k = tables.len();
-    let len = tables[0].len();
-    assert!(len.is_power_of_two() && tables.iter().all(|tab| tab.len() == len));
-    let vars = len.trailing_zeros() as usize;
-    let nodes: Vec<F> = (0..=degree).map(|x| F::domain_node(x as u64)).collect();
-    let mut msgs = Vec::with_capacity(vars);
-    let mut point = Vec::with_capacity(vars);
-
-    for _ in 0..vars {
-        let half = tables[0].len() / 2;
-        let tabs = &tables;
-        let evals = par::fold_range(
-            half,
-            512,
-            || (vec![F::ZERO; degree + 1], vec![F::ZERO; k], vec![F::ZERO; k], vec![F::ZERO; k]),
-            |(mut acc, mut lo, mut diff, mut cur), j| {
-                for (i, tab) in tabs.iter().enumerate() {
-                    lo[i] = tab[2 * j];
-                    diff[i] = tab[2 * j + 1] - tab[2 * j];
-                }
-                acc[0] += eval_fn(&lo);
-                for x in 2..=degree {
-                    let nx = nodes[x];
-                    for i in 0..k {
-                        cur[i] = lo[i] + nx * diff[i];
-                    }
-                    acc[x] += eval_fn(&cur);
-                }
-                (acc, lo, diff, cur)
-            },
-            |(mut a, lo, diff, cur), (b, _, _, _)| {
-                for (x, y) in a.iter_mut().zip(b) {
-                    *x += y;
-                }
-                (a, lo, diff, cur)
-            },
-        )
-        .0;
-        let (msg, r) = prover_round(t, label, &evals);
-        msgs.push(msg);
-        point.push(r);
-        for tab in &mut tables {
-            *tab = fold(tab, r);
-        }
-    }
-    let finals = tables.into_iter().map(|tab| tab[0]).collect();
+    let mut msgs = Vec::new();
+    let (point, finals) = prove_multivariate_with(tables, degree, eval_fn, transcript_channel(t, label, &mut msgs));
     (msgs, point, finals)
 }
 
@@ -152,53 +248,14 @@ pub fn prove_product<F: Field + FromXof>(
     mut factors: Vec<Vec<F>>,
     eq_point: Option<&[F]>,
 ) -> (Vec<Vec<F>>, Vec<F>, Vec<F>) {
-    assert!(!factors.is_empty());
-    let len = factors[0].len();
-    assert!(len.is_power_of_two() && factors.iter().all(|f| f.len() == len));
     let raw_k = factors.len();
     if let Some(ep) = eq_point {
-        assert_eq!(1usize << ep.len(), len);
+        assert_eq!(1usize << ep.len(), factors[0].len());
         factors.push(eq_table(ep));
     }
-    let degree = factors.len();
-    assert!(degree < MAX_DEGREE, "product degree exceeds MAX_DEGREE");
-    let vars = len.trailing_zeros() as usize;
-    let nodes: Vec<F> = (0..=degree).map(|x| F::domain_node(x as u64)).collect();
-    let mut msgs = Vec::with_capacity(vars);
-    let mut point = Vec::with_capacity(vars);
-
-    for _ in 0..vars {
-        let half = factors[0].len() / 2;
-        let evals = par::fold_range(
-            half,
-            1 << 12,
-            || vec![F::ZERO; degree + 1],
-            |mut acc, m| {
-                let mut prods = [F::ONE; MAX_DEGREE];
-                for f in &factors {
-                    let lo = f[2 * m];
-                    let diff = f[2 * m + 1] - lo;
-                    prods[0] *= lo;
-                    for x in 2..=degree {
-                        prods[x] *= lo + nodes[x] * diff;
-                    }
-                }
-                acc[0] += prods[0];
-                for x in 2..=degree {
-                    acc[x] += prods[x];
-                }
-                acc
-            },
-            |a, b| a.into_iter().zip(b).map(|(x, y)| x + y).collect(),
-        );
-        let (msg, r) = prover_round(t, label, &evals);
-        msgs.push(msg);
-        point.push(r);
-        for f in &mut factors {
-            *f = fold(f, r);
-        }
-    }
-    let finals = factors.into_iter().take(raw_k).map(|f| f[0]).collect();
+    let mut msgs = Vec::new();
+    let (point, mut finals) = prove_product_with(factors, transcript_channel(t, label, &mut msgs));
+    finals.truncate(raw_k);
     (msgs, point, finals)
 }
 
@@ -206,6 +263,7 @@ pub fn prove_product<F: Field + FromXof>(
 mod tests {
     use super::*;
     use crate::ext5::Ext5;
+    use crate::fp::Fp;
     use crate::poly::{eq_eval, mle_eval};
     use crate::rng::SplitMix64;
 
@@ -243,5 +301,65 @@ mod tests {
         let (vpt2, red2) = verify_rounds(&mut Transcript::new(b"mv"), b"mv/r", sum2, &msgs2, 5, 3).unwrap();
         assert_eq!(pt2, vpt2);
         assert_eq!(red2, rel(&fin2));
+    }
+
+    /// `p(node_x)` for the round polynomial of `sum_x' g(T(X, x'))`, summed term by term.
+    fn brute_message<F: Field>(tables: &[Vec<F>], degree: usize, g: impl Fn(&[F]) -> F) -> Vec<F> {
+        let half = tables[0].len() / 2;
+        (0..=degree)
+            .filter(|&x| x != 1)
+            .map(|x| {
+                let n = F::domain_node(x as u64);
+                (0..half)
+                    .map(|j| {
+                        let v: Vec<F> = tables.iter().map(|t| t[2 * j] + n * (t[2 * j + 1] - t[2 * j])).collect();
+                        g(&v)
+                    })
+                    .sum()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn integer_nodes_flag_matches_the_nodes() {
+        for i in 0..256u64 {
+            assert_eq!(Fp::domain_node(i + 1), Fp::domain_node(i) + Fp::ONE);
+            assert_eq!(Ext5::domain_node(i + 1), Ext5::domain_node(i) + Ext5::ONE);
+        }
+        assert!(<Fp as Field>::INTEGER_NODES && <Ext5 as Field>::INTEGER_NODES);
+    }
+
+    #[test]
+    fn round_messages_match_the_round_polynomial() {
+        let mut rng = SplitMix64::new(77);
+        let tables: Vec<Vec<Ext5>> = (0..3).map(|_| (0..64).map(|_| rng.ext5()).collect()).collect();
+        let prod = |v: &[Ext5]| v.iter().copied().product::<Ext5>();
+        // `degree > k`: the extra nodes a Libra-masked caller asks for.
+        for degree in 3..=7 {
+            assert_eq!(product_message(&tables, degree), brute_message(&tables, degree, prod));
+        }
+        let rel = |v: &[Ext5]| v[0] * v[1] * v[2] + v[1].square() + Ext5::from_u64(5);
+        assert_eq!(multivariate_message(&tables, 3, &rel), brute_message(&tables, 3, rel));
+        let base: Vec<Vec<Fp>> = (0..2).map(|_| (0..64).map(|_| rng.fp()).collect()).collect();
+        assert_eq!(product_message(&base, 4), brute_message(&base, 4, |v: &[Fp]| v[0] * v[1]));
+    }
+
+    #[test]
+    fn a_round_from_the_wrong_polynomial_moves_the_reduced_claim() {
+        let mut rng = SplitMix64::new(5);
+        let tables: Vec<Vec<Ext5>> = (0..2).map(|_| (0..16).map(|_| rng.ext5()).collect()).collect();
+        let claim: Ext5 = (0..16).map(|x| tables[0][x] * tables[1][x]).sum();
+        let (mut msgs, point, finals) = prove_product(&mut Transcript::new(b"w"), DEFAULT_ROUND_LABEL, tables, None);
+        let (_, ok) = verify_rounds(&mut Transcript::new(b"w"), DEFAULT_ROUND_LABEL, claim, &msgs, 4, 2).unwrap();
+        assert_eq!(ok, finals[0] * finals[1]);
+        // A message one node short is a shape error, not a silent truncation.
+        assert!(verify_rounds(&mut Transcript::new(b"w"), DEFAULT_ROUND_LABEL, claim, &msgs[..3], 4, 2).is_none());
+        let mut short = msgs.clone();
+        short[0].pop();
+        assert!(verify_rounds(&mut Transcript::new(b"w"), DEFAULT_ROUND_LABEL, claim, &short, 4, 2).is_none());
+        msgs[2][1] += Ext5::ONE;
+        let (vpoint, bad) = verify_rounds(&mut Transcript::new(b"w"), DEFAULT_ROUND_LABEL, claim, &msgs, 4, 2).unwrap();
+        assert_ne!(vpoint, point);
+        assert_ne!(bad, ok);
     }
 }

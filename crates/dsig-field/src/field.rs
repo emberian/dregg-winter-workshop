@@ -48,6 +48,12 @@ pub trait Field:
     /// well-defined in every characteristic.
     fn domain_node(i: u64) -> Self;
 
+    /// `true` exactly when `domain_node(i + 1) == domain_node(i) + ONE` for every `i`, so a
+    /// multilinear line `lo + X (hi - lo)` is walked across the nodes by repeated addition of
+    /// `hi - lo` rather than one multiplication per node. Prime fields of large characteristic
+    /// set it; in characteristic two `domain_node(2) + ONE != domain_node(3)` fails at once.
+    const INTEGER_NODES: bool = false;
+
     /// Append the canonical little-endian byte representation of `self` to `out`.
     fn append_bytes(&self, out: &mut Vec<u8>);
 }
@@ -70,6 +76,8 @@ impl Field for Fp {
     fn domain_node(i: u64) -> Self {
         Fp::new(i)
     }
+
+    const INTEGER_NODES: bool = true;
 
     #[inline(always)]
     fn append_bytes(&self, out: &mut Vec<u8>) {
@@ -102,6 +110,8 @@ impl Field for Ext5 {
     fn domain_node(i: u64) -> Self {
         Ext5::from_u64(i)
     }
+
+    const INTEGER_NODES: bool = true;
 
     #[inline(always)]
     fn append_bytes(&self, out: &mut Vec<u8>) {

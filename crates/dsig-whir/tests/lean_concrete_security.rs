@@ -4,7 +4,9 @@
 //! Lean from the schedules whose round-by-round bounds it proves and pinned there by
 //! `#guard_msgs`. The Lean side is the reference: this test recomputes each line's schedule with
 //! the calculator and requires the same line, so a calculator change that moves a query count, a
-//! domain, a dimension or an out-of-domain count away from what Lean proved fails here.
+//! domain, a dimension or an out-of-domain count away from what Lean proved fails here. The line
+//! also carries the round-by-round level in sixteenths of a bit, rounded down: Lean's from its
+//! exact terms, the calculator's from its `f64` bits.
 
 use dsig_whir::schedule::{DEFAULT_FOLD, DEFAULT_TARGET_BITS};
 use dsig_whir::{Config, Regime, Schedule};
@@ -32,7 +34,7 @@ fn line(plan: &str, s: &Schedule) -> String {
         .map(|r| format!("{}:{}:{}:{}:{}:{}", r.fold_vars, r.log_domain, r.dim, r.queries, r.ood_next, eta_index(r.eta, r.rate)))
         .collect();
     format!(
-        "whir regime={} plan={} n={} zk={} vars={} blind={} mask={} ood0={} final={}/{} k={} rounds={}",
+        "whir regime={} plan={} n={} zk={} vars={} blind={} mask={} ood0={} final={}/{} k={} rbr_sixteenths={} rounds={}",
         regime_name(s.config.regime),
         plan,
         s.config.num_vars,
@@ -44,6 +46,7 @@ fn line(plan: &str, s: &Schedule) -> String {
         s.final_vars,
         s.final_dim,
         s.challenge_rounds,
+        (16.0 * s.rbr_bits).floor() as usize,
         rounds.join(",")
     )
 }

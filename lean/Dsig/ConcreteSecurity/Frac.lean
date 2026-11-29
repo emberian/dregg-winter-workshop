@@ -19,15 +19,9 @@ namespace Frac
 instance : OfNat Frac n := ⟨⟨n, 1, Nat.one_pos⟩⟩
 instance : Coe Nat Frac := ⟨fun n => ⟨n, 1, Nat.one_pos⟩⟩
 
-/-- `n / d` with `d + 1` in the denominator position made explicit by the proof. -/
-def mk' (n d : Nat) (h : 0 < d) : Frac := ⟨n, d, h⟩
-
 instance : Add Frac := ⟨fun a b => ⟨a.num * b.den + b.num * a.den, a.den * b.den, Nat.mul_pos a.pos b.pos⟩⟩
 instance : Mul Frac := ⟨fun a b => ⟨a.num * b.num, a.den * b.den, Nat.mul_pos a.pos b.pos⟩⟩
 instance : HPow Frac Nat Frac := ⟨fun a k => ⟨a.num ^ k, a.den ^ k, Nat.pow_pos a.pos⟩⟩
-
-/-- `a / (d + 1)`: division by a positive natural number. -/
-def divNat (a : Frac) (d : Nat) (h : 0 < d := by decide) : Frac := ⟨a.num, a.den * d, Nat.mul_pos a.pos h⟩
 
 /-- `2^(-k)`. -/
 def twoNeg (k : Nat) : Frac := ⟨1, 2 ^ k, Nat.pow_pos (by decide)⟩

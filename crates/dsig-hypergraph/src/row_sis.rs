@@ -100,7 +100,7 @@ use dsig_field::poly::{eq_eval, eq_table, fold_into};
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript, par};
 
-use crate::sumcheck::verify_product;
+use dsig_field::sumcheck::{DEFAULT_ROUND_LABEL, verify_rounds};
 
 /// SIS output rows of the binary path, and the floor of the general path (`768` `Fp61`
 /// elements per column image).
@@ -708,8 +708,8 @@ fn ext5_basis_mul(k: usize, val: Ext5) -> Ext5 {
 const MAX_SHIFTED_DEGREE: usize = 7;
 
 /// `sum_x eq(x) prod_s (w(x) + shifts[s])` as a product sumcheck whose transcript and outputs are
-/// those of `prove_product(t, vec![eq, w + shifts[0], w + shifts[1], ..])`. Round 0 reads the
-/// base-field `w(i)` (`i < n`) directly, so only `eq` and one folded `Ext5` copy of `w` (from
+/// those of `prove_product(t, DEFAULT_ROUND_LABEL, vec![eq, w + shifts[0], ..], None)`. Round 0
+/// reads the base-field `w(i)` (`i < n`) directly, so only `eq` and one folded `Ext5` copy of `w` (from
 /// `n / 2` on) are ever materialized. Returns `(rounds, point, eq(point), w(point))`.
 pub(crate) fn prove_eq_shifted_product(
     t: &mut Transcript,
@@ -729,7 +729,7 @@ pub(crate) fn prove_eq_shifted_product(
     type Acc = [Ext5; MAX_SHIFTED_DEGREE + 1];
     let combine = |a: Acc, b: Acc| -> Acc { std::array::from_fn(|i| a[i] + b[i]) };
     let mut send = |t: &mut Transcript, evals: Acc| {
-        let (msg, r) = crate::sumcheck::prover_round(t, &evals[..=degree]);
+        let (msg, r) = dsig_field::sumcheck::prover_round(t, DEFAULT_ROUND_LABEL, &evals[..=degree]);
         msgs.push(msg);
         point.push(r);
         r
@@ -882,7 +882,7 @@ pub fn verify_binary_opening(
     let log_rows = comm.rows.trailing_zeros() as usize;
     let vars = log_cols + log_rows;
     let z = t.challenge_exts(vars);
-    let (rho, fin) = verify_product(t, Ext5::ZERO, &proof.bool_rounds, vars, 3).ok_or(RowSisError::Booleanity)?;
+    let (rho, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, Ext5::ZERO, &proof.bool_rounds, vars, 3).ok_or(RowSisError::Booleanity)?;
     let mut bool_eval = Ext5::ZERO;
     for k in 0..5 {
         bool_eval += ext5_basis_mul(k, proof.bool_coord_evals[k]);

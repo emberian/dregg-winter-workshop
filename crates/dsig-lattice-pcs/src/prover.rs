@@ -102,22 +102,68 @@ pub(crate) fn agg_label(k: usize) -> [u8; 4] {
     (k as u32).to_le_bytes()
 }
 
+/// Binds the public parameters, the column kind and the commitment for a linear-form opening.
+/// The form itself is not absorbed: the caller's transcript must already determine it.
+pub(crate) fn absorb_linear_header(tr: &mut Transcript, params: &AkitaParams, kind: ColumnKind, root: &AkitaCommitment) {
+    tr.absorb(b"akita/params", &params.transcript_descriptor());
+    tr.absorb(b"akita/kind", &[kind.tag()]);
+    tr.absorb(b"akita/root", &root.to_wire_bytes());
+    tr.absorb(b"akita/linear-form", &[]);
+}
+
+/// Open the committed column at `point`: proves `f(point) = v` for the returned `v`.
 pub fn prove_open(
     params: &AkitaParams,
     state: &AkitaProverState,
     point: &[Ext5],
     tr: &mut Transcript,
 ) -> (Ext5, AkitaProof) {
+    assert_eq!(point.len(), params.shape.num_vars);
+    assert!(params.shape.supports(state.kind));
+    absorb_open_header(tr, params, state.kind, &state.root, point);
+    let v_claim = mle_eval_base(&state.evals, point);
+    (v_claim, prove_open_after_header(params, state, eq_table(point), v_claim, tr))
+}
+
+/// Open a public linear form of the committed column: proves `sum_x weights[x] f(x) = v` for the
+/// returned `v` (`weights.len() == N`, hypercube order). [`prove_open`] is the case
+/// `weights = eq(point, .)`.
+///
+/// `weights` is not absorbed. The transcript `tr` must already bind everything `weights` is
+/// computed from, and the verifier must evaluate the multilinear extension of the same table at
+/// the sumcheck point ([`crate::verifier::verify_open_linear`]).
+pub fn prove_open_linear(
+    params: &AkitaParams,
+    state: &AkitaProverState,
+    weights: Vec<Ext5>,
+    tr: &mut Transcript,
+) -> (Ext5, AkitaProof) {
+    assert_eq!(weights.len(), params.shape.num_scalars());
+    assert!(params.shape.supports(state.kind));
+    absorb_linear_header(tr, params, state.kind, &state.root);
+    let v_claim = par::fold_range(
+        weights.len(),
+        4096,
+        || Ext5::ZERO,
+        |acc, x| if state.evals[x] == Fp::ZERO { acc } else { acc + weights[x].mul_base(state.evals[x]) },
+        |a, b| a + b,
+    );
+    (v_claim, prove_open_after_header(params, state, weights, v_claim, tr))
+}
+
+fn prove_open_after_header(
+    params: &AkitaParams,
+    state: &AkitaProverState,
+    weights: Vec<Ext5>,
+    v_claim: Ext5,
+    tr: &mut Transcript,
+) -> AkitaProof {
     let shape = params.shape;
     let kind = state.kind;
-    assert_eq!(point.len(), shape.num_vars);
-    assert!(shape.supports(kind));
     let (d0, d1, d2) = (shape.d0, shape.d1, shape.d2);
     debug_assert!(d1 == 1 << shape.l1 && d2 == 1 << shape.l2);
     let gw = kind.limb_count();
 
-    absorb_open_header(tr, params, kind, &state.root, point);
-    let v_claim = mle_eval_base(&state.evals, point);
     tr.absorb_ext(b"akita/v_claim", &[v_claim]);
     let weight = kind.has_weight_claim().then(|| {
         state.evals.iter().filter(|&&v| v != Fp::ZERO).count() as u128
@@ -130,7 +176,7 @@ pub fn prove_open(
     let (terms, tau) = sample_opening_terms(tr, kind, shape.num_vars);
     let eq_tau = if tau.is_empty() { Vec::new() } else { eq_table(&tau) };
     let (sumcheck_msgs, sumcheck_p4, z_star, sumcheck_final) =
-        prove_opening_sumcheck(tr, &state.evals, eq_table(point), eq_tau, &terms);
+        prove_opening_sumcheck(tr, &state.evals, weights, eq_tau, &terms);
     tr.absorb_ext(b"akita/sc_final", &[sumcheck_final]);
 
     // Phase 2: 3-tier `Akita` Subring4 folding at `z*`.
@@ -314,7 +360,7 @@ pub fn prove_open(
     let (l0, r0) = lanes_rhs.pop().unwrap();
     let labrador = prove_labrador(&params.labrador_crs, tr, committed, [l0, l1, l2], [r0, r1, r2]);
 
-    let proof = AkitaProof {
+    AkitaProof {
         kind,
         weight,
         sumcheck_msgs,
@@ -326,6 +372,5 @@ pub fn prove_open(
         t1_folded,
         eval_rings,
         labrador,
-    };
-    (v_claim, proof)
+    }
 }

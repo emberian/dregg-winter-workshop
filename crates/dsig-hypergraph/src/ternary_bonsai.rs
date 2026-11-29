@@ -41,7 +41,7 @@ use dsig_whir::{Commitment, WhirError, WhirParams, WhirProof, commit, open, veri
 use crate::open_hypergraph::{Builder, OpenHypergraph, Sort, WireId};
 use crate::scalar::Scalar;
 use crate::row_sis::prove_eq_shifted_product;
-use crate::sumcheck::{prove_product, verify_product};
+use dsig_field::sumcheck::{DEFAULT_ROUND_LABEL, prove_product, verify_rounds};
 
 /// `Ternary Bonsai 2.5 27B` (`Qwen3.8-27B` hybrid) architectural constants.
 pub const BONSAI_HIDDEN_SIZE: usize = 5_120;
@@ -543,7 +543,7 @@ pub fn prove_bonsai_public_optic(
     let mut ct = vec![Ext5::ZERO; 1 << x_vars];
     ct[..cx.len()].copy_from_slice(&cx);
     let x_ext: Vec<Ext5> = x_pad.iter().map(|&v| Ext5::from_base(v)).collect();
-    let (input_rounds, rho, finals) = prove_product(t, vec![ct, x_ext]);
+    let (input_rounds, rho, finals) = prove_product(t, DEFAULT_ROUND_LABEL, vec![ct, x_ext], None);
     let x_eval = finals[1];
     t.absorb_ext(b"bonsai-pub/x_eval", &[x_eval]);
     let whir = open(&w_params, x_state, &[(rho, x_eval)], t).map_err(BonsaiVerifyError::Whir)?;
@@ -579,7 +579,7 @@ pub fn verify_bonsai_public_optic(
 
     let mut ct = vec![Ext5::ZERO; 1 << x_vars];
     ct[..cx.len()].copy_from_slice(&cx);
-    let (rho, fin) = verify_product(t, sigma, &proof.input_rounds, x_vars, 2)
+    let (rho, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, sigma, &proof.input_rounds, x_vars, 2)
         .ok_or(BonsaiVerifyError::InputSumcheck)?;
     if fin != mle_eval(&ct, &rho) * proof.x_eval {
         return Err(BonsaiVerifyError::InputSumcheck);
@@ -726,7 +726,7 @@ pub fn prove_bonsai_witness_trits(
         u_vec[j] += eq_y[i].mul_base(scales_g128[i * groups + j / 128]).mul_base(wv);
     }
     let z_ext: Vec<Ext5> = z.iter().map(|&v| Ext5::from_base(v)).collect();
-    let (act_rounds, rho_k, act_finals) = prove_product(t, vec![u_vec, z_ext]);
+    let (act_rounds, rho_k, act_finals) = prove_product(t, DEFAULT_ROUND_LABEL, vec![u_vec, z_ext], None);
     let (u_eval, z_eval) = (act_finals[0], act_finals[1]);
     t.absorb_ext(b"bonsai-wit/uz", &[u_eval, z_eval]);
 
@@ -736,7 +736,7 @@ pub fn prove_bonsai_witness_trits(
     let mut ct_x = vec![Ext5::ZERO; 1 << x_vars];
     ct_x[..cols].copy_from_slice(&cx);
     let x_ext: Vec<Ext5> = x_pad.iter().map(|&v| Ext5::from_base(v)).collect();
-    let (x_rounds, rho_x, x_finals) = prove_product(t, vec![ct_x, x_ext]);
+    let (x_rounds, rho_x, x_finals) = prove_product(t, DEFAULT_ROUND_LABEL, vec![ct_x, x_ext], None);
     let x_eval = x_finals[1];
     t.absorb_ext(b"bonsai-wit/x_eval", &[x_eval]);
     let x_whir = open(&x_params, x_state, &[(rho_x, x_eval)], t).map_err(BonsaiVerifyError::Whir)?;
@@ -761,13 +761,13 @@ pub fn prove_bonsai_witness_trits(
     for &(idx, wv) in &other {
         w_fold[idx / 128] += eq_lo[idx % 128].mul_base(wv);
     }
-    let (group_rounds, rho_ng, grp_finals) = prove_product(t, vec![m_sc, w_fold]);
+    let (group_rounds, rho_ng, grp_finals) = prove_product(t, DEFAULT_ROUND_LABEL, vec![m_sc, w_fold], None);
     let w_lin_eval = grp_finals[1];
     t.absorb_ext(b"bonsai-wit/w_lin", &[w_lin_eval]);
 
     // Phase 3: Degree-3 trit validity zerocheck `sum_e eq(tau, e) * W(e) * (W(e) - 1) * (W(e) + 1) == 0`:
     let tau = t.challenge_exts(w_vars);
-    // Same transcript as `prove_product(t, [eq_tau, w, w - 1, w + 1])`, streamed off `w_pad`.
+    // Same transcript as `prove_product(t, DEFAULT_ROUND_LABEL, vec![eq_tau, w, w - 1, w + 1], None)`, streamed off `w_pad`.
     let (trit_rounds, rho_trit, _, w_trit_eval) =
         prove_eq_shifted_product(t, eq_table(&tau), |i| w_pad[i], &[Fp::ZERO, minus_one, Fp::ONE]);
     t.absorb_ext(b"bonsai-wit/w_trit", &[w_trit_eval]);
@@ -853,7 +853,7 @@ pub fn verify_bonsai_witness_trits(
     let eq_y = eq_table(&t.challenge_exts(log_r));
     let y_claim: Ext5 = y.iter().enumerate().map(|(i, &yi)| eq_y[i].mul_base(yi)).sum();
 
-    let (rho_k, act_fin) = verify_product(t, y_claim, &proof.act_rounds, log_c, 2)
+    let (rho_k, act_fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, y_claim, &proof.act_rounds, log_c, 2)
         .ok_or(BonsaiVerifyError::ActivationPhaseSumcheck)?;
     if act_fin != proof.u_eval * proof.z_eval {
         return Err(BonsaiVerifyError::ActivationPhaseSumcheck);
@@ -865,7 +865,7 @@ pub fn verify_bonsai_witness_trits(
     let (cx, _) = pull_rotated_hadamard_cotangent(&eq_rk, signs, block);
     let mut ct_x = vec![Ext5::ZERO; 1 << x_vars];
     ct_x[..cols].copy_from_slice(&cx);
-    let (rho_x, x_fin) = verify_product(t, proof.z_eval, &proof.x_rounds, x_vars, 2)
+    let (rho_x, x_fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, proof.z_eval, &proof.x_rounds, x_vars, 2)
         .ok_or(BonsaiVerifyError::InputSumcheck)?;
     if x_fin != mle_eval(&ct_x, &rho_x) * proof.x_eval {
         return Err(BonsaiVerifyError::InputSumcheck);
@@ -875,7 +875,7 @@ pub fn verify_bonsai_witness_trits(
         .map_err(BonsaiVerifyError::Whir)?;
 
     let log_ng = (rows * groups).trailing_zeros() as usize;
-    let (rho_ng, grp_fin) = verify_product(t, proof.u_eval, &proof.group_rounds, log_ng, 2)
+    let (rho_ng, grp_fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, proof.u_eval, &proof.group_rounds, log_ng, 2)
         .ok_or(BonsaiVerifyError::GroupWeightPhaseSumcheck)?;
     let log_g = groups.trailing_zeros() as usize;
     let eq_hi_g = eq_eval(&rho_k[7..], &rho_ng[..log_g]);
@@ -896,7 +896,7 @@ pub fn verify_bonsai_witness_trits(
     t.absorb_ext(b"bonsai-wit/w_lin", &[proof.w_lin_eval]);
 
     let tau = t.challenge_exts(w_vars);
-    let (rho_trit, trit_fin) = verify_product(t, Ext5::ZERO, &proof.trit_rounds, w_vars, 4)
+    let (rho_trit, trit_fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, Ext5::ZERO, &proof.trit_rounds, w_vars, 4)
         .ok_or(BonsaiVerifyError::TritValidity)?;
     let wt = proof.w_trit_eval;
     if trit_fin != eq_eval(&tau, &rho_trit) * wt * (wt - Ext5::ONE) * (wt + Ext5::ONE) {

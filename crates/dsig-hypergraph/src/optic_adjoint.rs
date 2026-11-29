@@ -52,7 +52,8 @@ use dsig_whir::{Commitment, WhirError, WhirParams, WhirProof, commit, open, veri
 
 use crate::open_hypergraph::{Builder, HgError, Layers, Op, OpenHypergraph, QTerm, Sort, WireId};
 use crate::scalar::Scalar;
-use crate::sumcheck::{MaskedSumcheck, RoundMask, prove_product, prove_product_masked, verify_product, verify_product_masked};
+use crate::sumcheck::{MaskedSumcheck, RoundMask, prove_product_masked, verify_product_masked};
+use dsig_field::sumcheck::{DEFAULT_ROUND_LABEL, prove_product, verify_rounds};
 use dsig_field::ext5::limb_kronecker_point;
 
 const NONE: u32 = u32::MAX;
@@ -405,7 +406,7 @@ pub fn prove_from_trace(hg: &OpenHypergraph, wires: &[Fp], transcript: &mut Tran
         let b = pad_pow2(terms.bil.iter().map(|x| val(x.2)).collect());
         let h: Ext5 = g.iter().zip(&a).zip(&b).map(|((g, a), b)| *g * *a * *b).sum();
         t.absorb_ext(b"adjoint/h", &[h]);
-        let (rounds, rho, finals) = prove_product(t, vec![g, a, b]);
+        let (rounds, rho, finals) = prove_product(t, DEFAULT_ROUND_LABEL, vec![g, a, b], None);
         let (av, bv) = (finals[1], finals[2]);
         t.absorb_ext(b"adjoint/ab", &[av, bv]);
         let (l1, l2) = (t.challenge_ext(), t.challenge_ext());
@@ -417,7 +418,7 @@ pub fn prove_from_trace(hg: &OpenHypergraph, wires: &[Fp], transcript: &mut Tran
         ct[i] = c[*w as usize];
     }
     let v: Vec<Ext5> = table.iter().map(|x| Ext5::from_base(*x)).collect();
-    let (input_rounds, rho, finals) = prove_product(t, vec![ct, v]);
+    let (input_rounds, rho, finals) = prove_product(t, DEFAULT_ROUND_LABEL, vec![ct, v], None);
     let input_value = finals[1];
     t.absorb_ext(b"adjoint/input", &[input_value]);
     let whir = open(&params, state, &[(rho, input_value)], t).map_err(AdjointError::Whir)?;
@@ -456,7 +457,7 @@ pub fn verify_optic_adjoint(hg: &OpenHypergraph, outputs: &[Fp], proof: &Adjoint
         }
         let vars = terms.bil.len().next_power_of_two().trailing_zeros() as usize;
         t.absorb_ext(b"adjoint/h", &[lp.h]);
-        let (rho, fin) = verify_product(t, lp.h, &lp.rounds, vars, 3).ok_or(AdjointError::Shape)?;
+        let (rho, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, lp.h, &lp.rounds, vars, 3).ok_or(AdjointError::Shape)?;
         let eq = eq_table(&rho);
         let g_rho: Ext5 = terms.bil.iter().zip(&eq).map(|((g, _, _), e)| *g * *e).sum();
         if fin != g_rho * lp.a * lp.b {
@@ -475,7 +476,7 @@ pub fn verify_optic_adjoint(hg: &OpenHypergraph, outputs: &[Fp], proof: &Adjoint
     for (i, w) in hg.inputs.iter().enumerate() {
         ct[i] = c[*w as usize];
     }
-    let (rho, fin) = verify_product(t, sigma, &proof.input_rounds, n, 2).ok_or(AdjointError::Shape)?;
+    let (rho, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, sigma, &proof.input_rounds, n, 2).ok_or(AdjointError::Shape)?;
     if fin != mle_eval(&ct, &rho) * proof.input_value {
         return Err(AdjointError::Inputs);
     }
@@ -998,7 +999,7 @@ mod tests {
             let h: Ext5 = g.iter().zip(&a).zip(&b).map(|((g, a), b)| *g * *a * *b).sum::<Ext5>() + delta;
             delta = Ext5::ZERO;
             t.absorb_ext(b"adjoint/h", &[h]);
-            let (rounds, rho, finals) = prove_product(t, vec![g, a, b]);
+            let (rounds, rho, finals) = prove_product(t, DEFAULT_ROUND_LABEL, vec![g, a, b], None);
             let (av, bv) = (finals[1], finals[2]);
             t.absorb_ext(b"adjoint/ab", &[av, bv]);
             let (l1, l2) = (t.challenge_ext(), t.challenge_ext());
@@ -1010,7 +1011,7 @@ mod tests {
             ct[i] = c[*w as usize];
         }
         let v: Vec<Ext5> = table.iter().map(|x| Ext5::from_base(*x)).collect();
-        let (input_rounds, rho, finals) = prove_product(t, vec![ct, v]);
+        let (input_rounds, rho, finals) = prove_product(t, DEFAULT_ROUND_LABEL, vec![ct, v], None);
         let input_value = finals[1];
         t.absorb_ext(b"adjoint/input", &[input_value]);
         let whir = open(&params, state, &[(rho, input_value)], t).unwrap();

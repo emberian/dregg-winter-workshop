@@ -506,6 +506,15 @@ def Regime.name : Regime → String
   | .johnson => "J"
   | .johnsonLinear => "JL"
 
+/-- `floor (-16 log2 t)` for a term `0 < t ≤ 1`: its level in sixteenths of a bit. -/
+def sixteenthBits (t : Frac) : Nat := (t.den ^ 16 / t.num ^ 16).log2
+
+/-- `floor (16 * rbr_bits)` of the calculator: the least level over the nonzero terms. -/
+def rbrSixteenthBits (s : Schedule) : Nat :=
+  match ((terms s).filter fun t => decide (0 < t.num)).map sixteenthBits with
+  | [] => 0
+  | b :: bs => bs.foldl Nat.min b
+
 /-- The descriptor line compared with the Rust calculator's schedule. -/
 def line (plan : String) (s : Schedule) : String :=
   let dim0 := (s.rounds.head?.map (·.dim)).getD 0
@@ -515,7 +524,7 @@ def line (plan : String) (s : Schedule) : String :=
   let finalDim := (s.rounds.getLast?.map fun r => ceilDivPow2 r.dim r.fold).getD 0
   let mask := if s.zk then ((s.rounds.drop 1).head?.map (·.dim)).getD finalDim else 0
   let rs := s.rounds.map fun r => s!"{r.fold}:{r.logDomain}:{r.dim}:{r.queries}:{r.oodNext}:{r.eta}"
-  s!"whir regime={s.regime.name} plan={plan} n={s.numVars} zk={s.zk.toNat} vars={vars} blind={blind} mask={mask} ood0={s.ood0} final={vars - folds}/{finalDim} k={challengeRounds s} rounds={",".intercalate rs}"
+  s!"whir regime={s.regime.name} plan={plan} n={s.numVars} zk={s.zk.toNat} vars={vars} blind={blind} mask={mask} ood0={s.ood0} final={vars - folds}/{finalDim} k={challengeRounds s} rbr_sixteenths={rbrSixteenthBits s} rounds={",".intercalate rs}"
 
 /-! ## Weakened schedules, for the teeth -/
 

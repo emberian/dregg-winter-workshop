@@ -37,7 +37,7 @@ use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript};
 use dsig_whir::{Commitment, WhirError, WhirParams, WhirProof, column_vars, commit, open, stacked_point, verify};
 
-use crate::sumcheck::{prove_product, prover_round, verify_product};
+use dsig_field::sumcheck::{DEFAULT_ROUND_LABEL, prove_product, verify_rounds};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShoutParams {
@@ -118,7 +118,7 @@ impl ShoutParams {
     }
 
     fn check(&self) -> Result<(), ShoutError> {
-        if self.d == 0 || self.log_b == 0 || self.log_k() > 32 || self.column_vars() > 32 || self.d + 1 >= crate::sumcheck::MAX_DEGREE {
+        if self.d == 0 || self.log_b == 0 || self.log_k() > 32 || self.column_vars() > 32 || self.d + 1 >= dsig_field::sumcheck::MAX_DEGREE {
             return Err(ShoutError::Shape);
         }
         Ok(())
@@ -261,11 +261,11 @@ fn prove_impl(
     }
     let t_ext: Vec<Ext5> = table.iter().map(|x| Ext5::from_base(*x)).collect();
     let before = rescale_f.then(|| t.clone());
-    let (address_rounds, rho, finals) = prove_product(t, vec![f_table, t_ext]);
+    let (address_rounds, rho, finals) = prove_product(t, DEFAULT_ROUND_LABEL, vec![f_table, t_ext], None);
     let f = match before {
         Some(mut tv) => {
             let claim = mle_eval_base(values, &r);
-            let (_, fin) = verify_product(&mut tv, claim, &address_rounds, p.log_k(), 2).ok_or(ShoutError::Shape)?;
+            let (_, fin) = verify_rounds(&mut tv, DEFAULT_ROUND_LABEL, claim, &address_rounds, p.log_k(), 2).ok_or(ShoutError::Shape)?;
             fin * finals[1].inverse()
         }
         None => finals[0],
@@ -282,7 +282,7 @@ fn prove_impl(
         }
         factors.push(g);
     }
-    let (cycle_rounds, r_cycle, finals) = prove_product(t, factors);
+    let (cycle_rounds, r_cycle, finals) = prove_product(t, DEFAULT_ROUND_LABEL, factors, None);
     let read_evals = finals[1..].to_vec();
     t.absorb_ext(b"shout/read", &read_evals);
 
@@ -350,7 +350,7 @@ fn booleanity(t: &mut Transcript, columns: &[Column], z: &[Ext5], gamma: Ext5, s
         let zr = z[round];
         let eq1 = |x: Ext5| (Ext5::ONE - zr) * (Ext5::ONE - x) + zr * x;
         let full: Vec<Ext5> = (0..4).map(|x| eq_acc * eq1(Ext5::from_u64(x as u64)) * q[x]).collect();
-        let (msg, r) = prover_round(t, &full);
+        let (msg, r) = dsig_field::sumcheck::prover_round(t, DEFAULT_ROUND_LABEL, &full);
         rounds.push(msg);
         point.push(r);
         eq_acc *= eq1(r);
@@ -398,19 +398,19 @@ pub fn verify_reads(p: &ShoutParams, table: &[Fp], values: &[Fp], proof: &ShoutP
     bind_statement(p, table, values, &proof.commitment, t);
     let r = t.challenge_exts(p.log_n);
     let claim = mle_eval_base(values, &r);
-    let (rho, fin) = verify_product(t, claim, &proof.address_rounds, p.log_k(), 2).ok_or(ShoutError::Shape)?;
+    let (rho, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, claim, &proof.address_rounds, p.log_k(), 2).ok_or(ShoutError::Shape)?;
     if fin != proof.f * mle_eval_base(table, &rho) {
         return Err(ShoutError::Address);
     }
     t.absorb_ext(b"shout/f", &[proof.f]);
-    let (r_cycle, fin) = verify_product(t, proof.f, &proof.cycle_rounds, p.log_n, p.d + 1).ok_or(ShoutError::Shape)?;
+    let (r_cycle, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, proof.f, &proof.cycle_rounds, p.log_n, p.d + 1).ok_or(ShoutError::Shape)?;
     if fin != eq_eval(&r, &r_cycle) * proof.read_evals.iter().copied().product::<Ext5>() {
         return Err(ShoutError::Cycle);
     }
     t.absorb_ext(b"shout/read", &proof.read_evals);
     let z = t.challenge_exts(p.column_vars());
     let gamma = t.challenge_ext();
-    let (rho_b, fin) = verify_product(t, Ext5::ZERO, &proof.bool_rounds, p.column_vars(), 3).ok_or(ShoutError::Shape)?;
+    let (rho_b, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, Ext5::ZERO, &proof.bool_rounds, p.column_vars(), 3).ok_or(ShoutError::Shape)?;
     let mut coef = Ext5::ONE;
     let mut sum = Ext5::ZERO;
     for e in &proof.bool_evals {
@@ -506,7 +506,7 @@ pub fn prove_joint_eval(
         .enumerate()
         .map(|(addr, &tv)| Ext5::from_base(tv) + beta_addr.mul_base(Fp::new(addr as u64)))
         .collect();
-    let (address_rounds, rho, finals) = prove_product(t, vec![f_table, t_ext]);
+    let (address_rounds, rho, finals) = prove_product(t, DEFAULT_ROUND_LABEL, vec![f_table, t_ext], None);
     let f = finals[0];
     t.absorb_ext(b"shout/f", &[f]);
 
@@ -519,7 +519,7 @@ pub fn prove_joint_eval(
         }
         factors.push(g);
     }
-    let (cycle_rounds, r_cycle, finals) = prove_product(t, factors);
+    let (cycle_rounds, r_cycle, finals) = prove_product(t, DEFAULT_ROUND_LABEL, factors, None);
     let read_evals = finals[1..].to_vec();
     t.absorb_ext(b"shout/read", &read_evals);
 
@@ -556,7 +556,7 @@ pub fn verify_joint_eval(
         return Err(ShoutError::Shape);
     }
     let params = p.whir()?;
-    let (rho, fin) = verify_product(t, claim_beta, &proof.address_rounds, p.log_k(), 2).ok_or(ShoutError::Shape)?;
+    let (rho, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, claim_beta, &proof.address_rounds, p.log_k(), 2).ok_or(ShoutError::Shape)?;
     let id_mle: Ext5 = rho
         .iter()
         .enumerate()
@@ -567,14 +567,14 @@ pub fn verify_joint_eval(
         return Err(ShoutError::Address);
     }
     t.absorb_ext(b"shout/f", &[proof.f]);
-    let (r_cycle, fin) = verify_product(t, proof.f, &proof.cycle_rounds, p.log_n, p.d + 1).ok_or(ShoutError::Shape)?;
+    let (r_cycle, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, proof.f, &proof.cycle_rounds, p.log_n, p.d + 1).ok_or(ShoutError::Shape)?;
     if fin != eq_eval(r_query, &r_cycle) * proof.read_evals.iter().copied().product::<Ext5>() {
         return Err(ShoutError::Cycle);
     }
     t.absorb_ext(b"shout/read", &proof.read_evals);
     let z = t.challenge_exts(p.column_vars());
     let gamma = t.challenge_ext();
-    let (rho_b, fin) = verify_product(t, Ext5::ZERO, &proof.bool_rounds, p.column_vars(), 3).ok_or(ShoutError::Shape)?;
+    let (rho_b, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, Ext5::ZERO, &proof.bool_rounds, p.column_vars(), 3).ok_or(ShoutError::Shape)?;
     let mut coef = Ext5::ONE;
     let mut sum = Ext5::ZERO;
     for e in &proof.bool_evals {
