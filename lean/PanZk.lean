@@ -26,6 +26,7 @@ import PanZk.HolMeta.Refine
 import PanZk.HolMeta.Rules
 import PanZk.HolMeta.Inst
 import PanZk.HolMeta.Close
+import PanZk.HolMeta.TyVarsRef
 import PanZk.HolMeta.Defs
 import PanZk.HolMeta.SubstRef
 import PanZk.HolMeta.Driver
