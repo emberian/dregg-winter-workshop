@@ -42,7 +42,7 @@ open CommRingOps
 /-! ## Finite sums and filters -/
 
 /-- Sum of a list of natural numbers. -/
-def natSum : List Nat → Nat
+@[expose] def natSum : List Nat → Nat
   | [] => 0
   | x :: xs => x + natSum xs
 
@@ -51,7 +51,7 @@ theorem natSum_nil : natSum [] = 0 := by rfl
 theorem natSum_cons (x : Nat) (xs : List Nat) : natSum (x :: xs) = x + natSum xs := by rfl
 
 /-- `0/1` indicator of a boolean. -/
-def ind (b : Bool) : Nat := if b then 1 else 0
+@[expose] def ind (b : Bool) : Nat := if b then 1 else 0
 
 theorem ind_true : ind true = 1 := by rfl
 
@@ -258,13 +258,13 @@ theorem natSum_disjoint_le {β α : Type} [DecidableEq β] (p : β → α → Bo
 variable {I F J Z : Type} [LawfulField F]
 
 /-- The combination `a u + b v` of two words. -/
-def comb (a b : F) (u v : I → F) : I → F := fun x => add (mul a (u x)) (mul b (v x))
+@[expose] def comb (a b : F) (u v : I → F) : I → F := fun x => add (mul a (u x)) (mul b (v x))
 
 /-- The word `u₁ + α u₂` (the fold, and a parameterized line of codewords). -/
-def lineW (u₁ u₂ : I → F) (α : F) : I → F := fun x => add (u₁ x) (mul α (u₂ x))
+@[expose] def lineW (u₁ u₂ : I → F) (α : F) : I → F := fun x => add (u₁ x) (mul α (u₂ x))
 
 /-- The zero word. -/
-def zeroW : I → F := fun _ => zero
+@[expose] def zeroW : I → F := fun _ => zero
 
 /-- A linear code: closed under linear combinations of two codewords. -/
 structure LinearCode (C : (I → F) → Prop) : Prop where
@@ -293,7 +293,7 @@ def Pretender (D : List I) (C : (I → F) → Prop) (e : Nat) (u₁ u₂ : I →
     (∀ x ∈ D, S x = true → c x = lineW u₁ u₂ α x) ∧ ¬ CorrAgree D C u₁ u₂ S
 
 /-- Consistency (Definition 3.3): `φ_z(c) = b₁ + α b₂` on every evader coordinate. -/
-def consB [DecidableEq F] (Js : List J) (φ : Z → (I → F) → J → F) (z : Z) (b₁ b₂ : J → F)
+@[expose] def consB [DecidableEq F] (Js : List J) (φ : Z → (I → F) → J → F) (z : Z) (b₁ b₂ : J → F)
     (α : F) (c : I → F) : Bool :=
   Js.all (fun j => decide (φ z c j = add (b₁ j) (mul α (b₂ j))))
 
@@ -303,18 +303,18 @@ def DeepBad [DecidableEq F] (D : List I) (C : (I → F) → Prop) (e : Nat) (u�
   ∃ c : I → F, Pretender D C e u₁ u₂ α c ∧ consB Js φ z b₁ b₂ α c = true
 
 /-- The evader is linear on codewords. -/
-def EvaderLinear (C : (I → F) → Prop) (Js : List J) (φ : Z → (I → F) → J → F) : Prop :=
+@[expose] def EvaderLinear (C : (I → F) → Prop) (Js : List J) (φ : Z → (I → F) → J → F) : Prop :=
   ∀ (z : Z) (a b : F) (u v : I → F), C u → C v → ∀ j ∈ Js,
     φ z (comb a b u v) j = add (mul a (φ z u j)) (mul b (φ z v j))
 
 /-- `φ_z(c) = 0` on every evader coordinate. -/
-def vanishes [DecidableEq F] (Js : List J) (φ : Z → (I → F) → J → F) (z : Z) (c : I → F) :
+@[expose] def vanishes [DecidableEq F] (Js : List J) (φ : Z → (I → F) → J → F) (z : Z) (c : I → F) :
     Bool :=
   Js.all (fun j => decide (φ z c j = zero))
 
 /-- Evader error as a count: every nonzero codeword is killed by at most `E` of the samples
     `Zs` (Definition 2.2 with `ε = E / |Zs|`). -/
-def EvaderError [DecidableEq F] (C : (I → F) → Prop) (Js : List J)
+@[expose] def EvaderError [DecidableEq F] (C : (I → F) → Prop) (Js : List J)
     (φ : Z → (I → F) → J → F) (Zs : List Z) (E : Nat) : Prop :=
   ∀ c : I → F, C c → c ≠ zeroW → (Zs.filter (fun z => vanishes Js φ z c)).length ≤ E
 
