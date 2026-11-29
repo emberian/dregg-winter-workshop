@@ -1252,7 +1252,8 @@ for the Lean WHIR model `whirOracleIop` at the deployed schedule `zkHemV2ProdSch
 
 Conditional on three hypotheses this theorem does not discharge:
 * `sc`, a round-by-round `SeededScheduleCert` for the schedule. No inhabitant is constructed for
-  any `logCells` in `[16, 28]` (`ClosedWhirSchedule.lean`, `ClosedProtocolReductions.lean`).
+  any `logCells` in `[16, 28]` (`Top/ClosedProtocolReductions.lean`, §1c: the only discharged
+  certificate is for the one-stage `zkHemV2QuinticSched`).
 * `hRoots`, consistency of the opened Merkle roots with the bridge's root schedule.
 * `hMerkle`, the Merkle collision mass bound.
 
