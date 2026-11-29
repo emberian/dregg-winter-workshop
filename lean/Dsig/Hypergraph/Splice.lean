@@ -2,9 +2,11 @@ import Dsig.Hypergraph.OpticSound
 
 /-! # `Dsig.Hypergraph.Splice`: copying a netlist into a composite
 
-`splice st g ins` copies the edges of `g` into the composite `st`, in order, with the inputs of
-`g` identified with the wires `ins` and fresh targets for every edge (Rust
-`reverse_ad_grad::splice`). `splice_spec`: if `g` is ordered and evaluates on `x` to `v`, and the
+`splice st g ins` copies the edges of `g` into the composite `st`, in list order, with the inputs
+of `g` identified with the wires `ins` and fresh targets for every edge (Rust
+`reverse_ad_grad::splice`, which copies by layers instead: same values, other wire ids). A wire
+without an image reads as wire `0` (`mget`); `splice_spec` assumes an ordered part, where every
+wire read has one. `splice_spec`: if `g` is ordered and evaluates on `x` to `v`, and the
 composite carries `x` on `ins`, then after the copy the image of every wire of `g` carries its
 `v` value; in particular the images of the outputs carry `g`'s outputs.
 -/

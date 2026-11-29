@@ -19,8 +19,9 @@ Main results:
   `0` on the `Index` inputs;
 * `toOptic_vjp`: with `rev_is_transposed_jacobian`, `⟨q, J dx⟩ = ⟨rev(v, q), dx⟩` for every `dx`.
 
-Both hold for any primal assignment `v`; on an ordered netlist and `v` its evaluation, `J` is the
-Jacobian of the evaluated function (`Adjoint.lean`).
+Both hold for any primal assignment `v`, with `J` the forward tangent map `jvpEdges` at `v`. That
+`jvpEdges` at an evaluation is the derivative of the evaluated function is not proved here; the
+Rust tests check it numerically against the derivative of the polynomial (`tests/optic_adjoint.rs`).
 -/
 namespace Dsig.Hypergraph
 

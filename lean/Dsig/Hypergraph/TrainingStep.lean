@@ -10,7 +10,14 @@ splices the reverse leg on the residuals and `dL/dy`, and updates `W' = W - eta 
 
 `trainingStep_eval`: on any inputs where `net` evaluates to `v`, the step evaluates and its
 outputs are `y = f(W, x)`, `L`, `g = revEdges net.edges v (scatter net.outputs (y - t))` read on
-the inputs, and `W - eta g_W`. With `toOptic_vjp`, `g` is `Jᵀ (y - t)`, the gradient of `L`.
+the inputs, and `W - eta g_W`. `stepGrad_is_transposed_jacobian`: `g = Jᵀ (y - t)` for the
+forward tangent map `J = jvpEdges` at `v`.
+
+Against Rust: the part is copied in edge-list order, not by layers, so wire ids differ from the
+Rust step while the values agree (`tests/reverse_ad_grad.rs` checks every output, `L` included,
+on the `grad_*` circuits). `trainingStep` is total: an `nP` beyond the inputs takes them all, and
+a non-`Field` boundary is labelled `Field`, where Rust returns `HgError::Boundary`; the theorem's
+hypotheses (all inputs `Field`) and the emitter's checks exclude both.
 -/
 namespace Dsig.Hypergraph
 
@@ -308,8 +315,9 @@ theorem range_map_writeAll (a b : Nat) (x : List Fp61) (hx : x.length = a + b) :
 
 /-- **The training step.** On inputs `W ++ x` where `net` evaluates to `v`, and any target `t`,
 `trainingStep net nP eta` evaluates and outputs `y = f(W, x)`, `L = Σ 1/2 (y - t)²`, the gradient
-`g = stepGrad net v t` on every input, and `W' = W - eta g_W`. The hypotheses on the reverse leg
-are the emitter's checks (`opticChecks`). -/
+`g = stepGrad net v t` on every input, and `W' = W - eta g_W`. The hypotheses are decidable;
+`opticChecks` checks those on the reverse leg, and an emitter of steps must check `hres` and
+`hfield` too. -/
 theorem trainingStep_eval (net : Net) (nP : Nat) (eta : Fp61) (wx t : List Fp61) (v : Assign)
     (hhyp : opticHyps net = true) (hord : net.ordered = true)
     (hres : ∀ w ∈ (toOptic net).residuals, w < net.wires.length)
@@ -435,10 +443,12 @@ theorem zipWith_mask_all (P : Nat → Prop) [DecidablePred P] : ∀ (ins : List 
     simp only [List.zipWith_cons_cons, List.length_cons, List.take_succ_cons]
     rw [ite_of_pos (h w (List.mem_cons_self ..)), zipWith_mask_all P ins dx (fun u hu => h u (List.mem_cons_of_mem _ hu))]
 
-/-- **The step's `g` is the gradient.** For every direction `dx` of the inputs,
-`⟨y - t, J dx⟩ = ⟨g, dx⟩`, where `J dx` is the forward tangent of `net` at `v`: `g = Jᵀ (y - t)`,
-the gradient of `L = 1/2 |y - t|²` on an ordered `net` evaluated at `v`. -/
-theorem stepGrad_is_gradient (net : Net) (v : Assign) (t dx : List Fp61) (hhyp : opticHyps net = true)
+/-- **The step's `g` is `Jᵀ (y - t)`.** For every direction `dx` of the inputs,
+`⟨y - t, J dx⟩ = ⟨g, dx⟩`, where `J dx` is the forward tangent `jvpEdges` of `net` at `v`. This
+is the adjoint identity of `rev_is_transposed_jacobian` at `q = y - t`; it holds at any primal
+assignment `v`. That `jvpEdges` at `v = evalWires x` is the derivative of the evaluated function
+(so that `g` is the gradient of `L`) is not proved in this development. -/
+theorem stepGrad_is_transposed_jacobian (net : Net) (v : Assign) (t dx : List Fp61) (hhyp : opticHyps net = true)
     (hfield : ∀ w ∈ net.inputs, net.wires.getD w .index = .field) (hdx : dx.length = net.inputs.length) :
     lsum ((net.outputs.zip (stepDy net v t)).map fun wq =>
         Fp61.mul wq.2 (jvpEdges net.edges v (writeAll (fun _ => Fp61.zero) net.inputs dx) wq.1)) =
