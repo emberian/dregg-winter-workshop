@@ -47,6 +47,32 @@ def defList (rs : List Report) : List (OTName × Term) := Id.run do
   -- anything left is cyclic; append it so that the check reports it
   return pending.reverse ++ acc
 
+def nameLean (n : OTName) : String :=
+  "⟨[" ++ ", ".intercalate (n.comps.map fun c =>
+    "\"" ++ (c.replace "\\" "\\\\").replace "\"" "\\\"" ++ "\"") ++ "]⟩"
+
+mutual
+/-- A type as Lean source over the abbreviations of `PanZk.HolMeta.BaseTerms`;
+`none` for a defined type operator, which the base does not cover. -/
+partial def tyLean : HolType → Option String
+  | .mk _ (.var v) => some s!"(tv \"{v}\")"
+  | .mk _ (.op n .undef args) => do
+    if n.comps = ["bool"] && args.isEmpty then return "bo"
+    if n.comps = ["->"] then
+      match args with
+      | [a, b] => return s!"(ar {← tyLean a} {← tyLean b})"
+      | _ => none
+    none
+  | .mk _ (.op _ (.def _ _) _) => none
+partial def tmLean : Term → Option String
+  | .mk _ (.const n .undef ty) => do return s!"(cn {nameLean n} {← tyLean ty})"
+  | .mk _ (.const _ _ _) => none
+  | .mk _ (.fvar n ty) => do return s!"(fv {nameLean n} {← tyLean ty})"
+  | .mk _ (.bvar i ty) => do return s!"(bv {i} {← tyLean ty})"
+  | .mk _ (.app f a ty) => do return s!"(ap {← tmLean f} {← tmLean a} {← tyLean ty})"
+  | .mk _ (.abs b x ty) => do return s!"(lm {← tyLean b} {← tmLean x} {← tyLean ty})"
+end
+
 /-- Why the verified link check refused, for the message. -/
 def vlinkReason (L : List (OTName × Term)) (rs : List (String × Report)) : String := Id.run do
   if !PanZk.HolMeta.envOkB L then
@@ -71,7 +97,7 @@ link failure, 2 on bad usage, 3 when everything links but axioms stay
 open. -/
 def main (args : List String) : IO UInt32 := do
   let link := args.contains "--link"
-  let files := args.filter (fun a => a != "--link" && a != "--open")
+  let files := args.filter (fun a => a != "--link" && a != "--open" && a != "--lean-axioms")
   if files.isEmpty then
     IO.eprintln "usage: panzk-art [--link] FILE..."
     return 2
@@ -125,6 +151,18 @@ def main (args : List String) : IO UInt32 := do
           let k := key a
           if acc.any (same k) then acc else k :: acc) ([] : List (List Term × Term))
         IO.println s!"VLINK verified: definitions={L.length} open={U.length} distinct={distinct.length}"
+        if args.contains "--lean-axioms" then
+          let mut out : Array String := #[]
+          for (hs, c) in distinct.reverse do
+            if !hs.isEmpty then
+              IO.eprintln "an open axiom has hypotheses; the base covers only theorems"
+              return 1
+            match tmLean c with
+            | some src => out := out.push src
+            | none =>
+              IO.eprintln s!"an open axiom is outside the base fragment: {ppThm { hyps := [], concl := c, axioms := [], defs := [] }}"
+              return 1
+          IO.println ("  [" ++ ",\n   ".intercalate out.toList ++ "]")
         if args.contains "--open" then
           for (hs, c) in distinct.reverse do
             IO.println s!"  vopen: {ppThm { hyps := hs, concl := c, axioms := [], defs := [] }}"

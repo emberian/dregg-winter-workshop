@@ -879,10 +879,27 @@ def patBool : HolType := .mk 0 (.op boolName .undef [])
 
 def patArrow (a b : HolType) : HolType := .mk 0 (.op arrowName .undef [a, b])
 
+/-- The generic types of the undefined constants HOL's base is built on:
+primitive equality, and the constants the root article `bool_defs` takes as
+primitive, `T`, `F`, `~`, `/\`, `\/`, `==>`, `!`, `?` and `@`. HOL4's
+`mk_thy_const` builds them only at instances of these types. Any other
+undefined constant has no generic type. -/
+def primPat (name : OTName) : Option HolType :=
+  if name == eqName then some (patArrow (patVar "a") (patArrow (patVar "a") patBool))
+  else if name == ⟨["HOL4", "bool", "T"]⟩ || name == ⟨["HOL4", "bool", "F"]⟩ then some patBool
+  else if name == ⟨["HOL4", "bool", "~"]⟩ then some (patArrow patBool patBool)
+  else if name == ⟨["HOL4", "bool", "/\\"]⟩ || name == ⟨["HOL4", "bool", "\\/"]⟩ ||
+      name == ⟨["HOL4", "min", "==>"]⟩ then some (patArrow patBool (patArrow patBool patBool))
+  else if name == ⟨["HOL4", "bool", "!"]⟩ || name == ⟨["HOL4", "bool", "?"]⟩ then
+    some (patArrow (patArrow (patVar "a") patBool) patBool)
+  else if name == ⟨["HOL4", "min", "@"]⟩ then
+    some (patArrow (patArrow (patVar "a") patBool) (patVar "a"))
+  else none
+
 /-- The generic type of a constant, when it has one: a defined constant's
 right-hand side's type; `r -> A` and `A -> r` for the maps of a defined type
-`A` with representing type `r`; `a -> a -> bool` for primitive equality.
-Other undefined constants have none. -/
+`A` with representing type `r`; `primPat`'s type for an undefined constant
+in its table. Other undefined constants have none. -/
 def genPat (name : OTName) : CProv → Option HolType
   | .def rhs => some rhs.typeOf
   | .abs tname tprov =>
@@ -893,11 +910,11 @@ def genPat (name : OTName) : CProv → Option HolType
     match tprov with
     | .def p vs => some (patArrow (.mk 0 (.op tname tprov (vs.map patVar))) (firstArg p.typeOf))
     | .undef => none
-  | .undef =>
-    if name == eqName then some (patArrow (patVar "a") (patArrow (patVar "a") patBool)) else none
+  | .undef => primPat name
 
 /-- A constant may occur only at an instance of its generic type. An
-undefined constant other than equality has none and may occur at any type. -/
+undefined constant outside `primPat`'s table has none and may occur at any
+type. -/
 def constTypeOk (name : OTName) (prov : CProv) (ty : HolType) : Bool :=
   match genPat name prov with
   | some pat => (tyMatch pat ty {}).isSome

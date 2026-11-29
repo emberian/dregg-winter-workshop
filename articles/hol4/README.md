@@ -18,6 +18,13 @@ build tree.
   root of the HOL4 repository ("Copyright 1985--2023 by the HOL4 CONTRIBUTORS"). That notice
   applies to these files.
 
+`bool_defs.ot.art` comes from a later tree: the fork
+<https://github.com/emberian/HOL>, branch `otknl-export`, commit
+`511964e367bd8dd3fc85980f46279a71891a4ae9`, which fixes the logging kernel and lets Holmake
+build every article. It is the root of the exported closure: its open axioms are HOL's base
+(the definitions of `T`, `!`, `/\`, `==>`, `?`, `\/` taken as axioms, together with `SELECT_AX`,
+`BOOL_CASES_AX`, extensionality and the facts about `F` and `~`).
+
 | file | path in the HOL4 tree | lines | sha256 |
 |------|-----------------------|-------|--------|
 | `num.ot.art` | `src/num/theories/num.ot.art` | 5272 | `73e72716a6e42fd58a9dec76179f53f9ffebe17ae10846b7ec7970f9f3b6749f` |
@@ -27,3 +34,4 @@ build tree.
 | `sum.ot.art` | `src/coretypes/sum.ot.art` | 148163 | `f621c0fa0b011052ee6bcb489afec5212c094e4484440daa4ab381c205e08fbb` |
 | `option.ot.art` | `src/coretypes/option.ot.art` | 245652 | `dc77128faed4aeaa95115a341b9846ff518ab80b1ca3c9a51a34bdcbab2009f2` |
 | `pair.ot.art` | `src/coretypes/pair.ot.art` | 341084 | `5059b13d7624fa1f252a05ecbef41b36783b74b290ead3de3b00462f614cdf9b` |
+| `bool_defs.ot.art` | `src/boss/bool_defs.ot.art` | 6575 | `c0c4b064c9a2e4e32e3512902e357c2eb1d3f1a1ae64070d709977daf899bbf0` |
