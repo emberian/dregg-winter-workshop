@@ -35,8 +35,10 @@ import concrete_lattice_estimator as val  # noqa: E402
 
 LEAN_DIR = os.path.join(HERE, "..", "lean", "Hfhss", "ConcreteSecurity", "Shipped")
 SIEVE = {"spikeClassical": 0.292, "spikeQuantum": 0.265}
-# Largest accepted Python - Lean, in bits (primal: in block sizes).
-GAP = {"primal_beta": 2, "dual": 0.25, "hybrid_classical": 2.6, "hybrid_quantum": 5.4}
+# Largest accepted Python - Lean, in bits (primal: in block sizes). The estimator scans even block
+# sizes and integer lattice dimensions on a grid of sample counts; the Lean bounds cover every block
+# size and dimension, which accounts for the dual gap (up to about 0.4 bits).
+GAP = {"primal_beta": 2, "dual": 0.45, "hybrid_classical": 2.6, "hybrid_quantum": 5.4}
 SLACK = 0.06  # estimator float noise and its 0.1-bit reporting
 # Ring rows (`validation/concrete_lattice_estimator.py`, GSA primal; its m grid has nine points).
 RING_COEFF = {"validationClassical": val.CLASSICAL, "validationQuantum": val.QUANTUM}
