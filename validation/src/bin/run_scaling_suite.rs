@@ -443,6 +443,8 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
 
             let st = &mut clear_states[head];
             for i in 0..d {
+                // p_t reads S_{t-1} and y_t reads S_t: both rows must stay inside the readout noise budget
+                ensure(readout_budget_ok(&st[i * d..(i + 1) * d]), "S_{t-1} row past the readout noise budget")?;
                 let mut pre = 0i64;
                 for j in 0..d {
                     pre += st[i * d + j] * k_vec[j];
@@ -464,6 +466,7 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
                     st[i * d + j] += u_vec[i] * k_vec[j];
                     post += st[i * d + j] * q_vec[j];
                 }
+                ensure(readout_budget_ok(&st[i * d..(i + 1) * d]), "S_t row past the readout noise budget")?;
                 want_y.push(post.rem_euclid(P as i64) as u64);
             }
 
