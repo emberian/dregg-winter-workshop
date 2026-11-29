@@ -104,6 +104,7 @@ dependencies = [
  "dsig-piop",
  "dsig-realcrypto",
  "dsig-ring-switch",
+ "dsig-twist",
 ]
 
 [[package]]
