@@ -3,9 +3,10 @@ import PanZk.HolMeta.TruthLemma
 /-!
 Completeness.
 
-`completeness`: for a theory that eliminates double negation and whose
-axioms are clean, a clean sequent that holds in every general model of the
-theory is derivable. `completeness_classes` states it against
+`completeness`: for a theory that eliminates double negation, a clean
+sequent that holds in every general model of the theory is derivable. A
+general model here satisfies the theory's clean derivable sequents, so the
+axioms need not be clean for this form. `completeness_classes` states it against
 `frame_sound`: if the sequent holds in every member of every class of
 frames whose members satisfy the axioms, it is derivable.
 
@@ -170,8 +171,8 @@ theorem le_sum_of_mem : (l : List Nat) → (x : Nat) → x ∈ l → x ≤ l.sum
       simp only [List.sum_cons]
       omega
 
-/-- For a theory with double negation elimination and clean axioms, a clean
-sequent that holds in every general model of the theory is derivable. -/
+/-- For a theory with double negation elimination, a clean sequent that
+holds in every general model of the theory is derivable. -/
 theorem completeness {axs : List (List Term × Term)} (hdne : HasDNE axs)
     {hs : List Term} {c : Term} (hc : IsBool c) (hb : ∀ h, h ∈ hs → IsBool h)
     (hcl : CleanSeq hs c) (hvalid : ∀ F, DerivModel axs F → GSeqTrue F hs c) :
@@ -235,7 +236,8 @@ theorem completeness_classes {axs : List (List Term × Term)} (hdne : HasDNE axs
 
 Completeness is about theories that eliminate double negation. The axiom
 holds in every standard model, so the theory with just that axiom is
-consistent and has general models.
+consistent (`dne_consistent`), and it has a general model
+(`exists_derivModel_dne`).
 -/
 
 theorem holds_neg (M : Model) {t : Term} (w : Wt [] t bTy) :
@@ -275,5 +277,12 @@ theorem dne_consistent : Consistent [dneAxiom] (fun _ => False) := by
   exact dne_sound M
 
 theorem dne_hasDNE : HasDNE [dneAxiom] := hasDNE_of_axiom List.mem_cons_self
+
+/-- The theory with the double negation axiom has a general model: the term
+model of a maximal witnessed extension of the empty set. -/
+theorem exists_derivModel_dne : ∃ F, DerivModel [dneAxiom] F := by
+  obtain ⟨M, hcon, _, hmax, hW⟩ := exists_witnessed (N := 0) dne_hasDNE
+    (fun _ h => h.elim) dne_consistent
+  exact ⟨termFrame hcon hmax, term_derivModel (N := 0) hcon hmax hW⟩
 
 end PanZk.HolMeta
