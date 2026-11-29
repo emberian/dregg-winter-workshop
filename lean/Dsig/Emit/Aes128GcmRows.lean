@@ -595,6 +595,461 @@ theorem tag_byte (hsat : Sat (aes128GcmDescriptor m) pub w) {tag : List Nat} (ht
   exact (eq_byteVal (xor_lt256 (aByte_lt _ _ _) (aByte_lt _ _ _)) fun t ht => by
     rw [Nat.testBit_xor, aByte_testBit _ _ _ _ ht, aByte_testBit _ _ _ _ ht]).symm
 
+/-! ### LogUp pulls -/
+
+theorem pull_row (hsat : Sat (aes128GcmDescriptor m) pub w) {p : EmitLogUpPull}
+    (hp : p ∈ (aes128GcmDescriptor m).logupPulls) {src tgt : EmitTable}
+    (hs : (aes128GcmDescriptor m).tables.find? (fun t => t.name == p.source) = some src)
+    (ht : (aes128GcmDescriptor m).tables.find? (fun t => t.name == p.target) = some tgt)
+    (hlt : 1 <<< src.logRows < p61) (r : Nat) (hr : r < 1 <<< src.logRows)
+    (hsel : evalZ (rowZ (d := aes128GcmDescriptor m) pub w src r) p.selector = 1) :
+    ∃ j < 1 <<< tgt.logRows,
+      p.targetTuple.map (fun e => ofInt (evalZ (rowZ (d := aes128GcmDescriptor m) pub w tgt j) e)) =
+        p.sourceTuple.map (fun e => ofInt (evalZ (rowZ (d := aes128GcmDescriptor m) pub w src r) e)) := by
+  have hact : evalEmitExpr (evalEmitColAt (d := aes128GcmDescriptor m) pub w src r) p.selector =
+      Fp61.ofNat 1 := by
+    rw [evalEmitExpr_row, hsel]; exact (ofNat_eq_ofInt 1).symm
+  obtain ⟨j, hj, he, _⟩ := logupPullSat_sound_row hs ht hlt (hsat.2.1 p hp) r hr hact
+  rw [evalEmitTuple_row, evalEmitTuple_row] at he
+  exact ⟨j, hj, he⟩
+
+theorem mem_pull_chain : aesChain ∈ (aes128GcmDescriptor m).logupPulls :=
+  List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _
+    List.mem_cons_self)))
+theorem mem_pull_finE : finE ∈ (aes128GcmDescriptor m).logupPulls :=
+  List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _
+    (List.mem_cons_of_mem _ List.mem_cons_self))))
+theorem mem_pull_finS : finS m ∈ (aes128GcmDescriptor m).logupPulls :=
+  List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _
+    (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self)))))
+theorem mem_pull_key {j : Nat} (hj : j < 4) : keySbPull j ∈ (aes128GcmDescriptor m).logupPulls :=
+  List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _
+    (List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩))))
+theorem mem_pull_st {p : String} (hp : p = "h" ∨ p = "j") {i : Nat} (hi : i < 16) :
+    stSbPull p i ∈ (aes128GcmDescriptor m).logupPulls := by
+  rcases hp with rfl | rfl
+  · exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _
+      (List.mem_map.mpr ⟨i, List.mem_range.mpr hi, rfl⟩)))
+  · exact List.mem_append_left _ (List.mem_append_right _
+      (List.mem_map.mpr ⟨i, List.mem_range.mpr hi, rfl⟩))
+theorem mem_pull_ghChain : ghChain ∈ (aes128GcmDescriptor m).logupPulls :=
+  List.mem_append_right _ List.mem_cons_self
+theorem mem_pull_ghNext : ghNext ∈ (aes128GcmDescriptor m).logupPulls :=
+  List.mem_append_right _ (List.mem_cons_of_mem _ List.mem_cons_self)
+theorem mem_pull_ghH : ghH ∈ (aes128GcmDescriptor m).logupPulls :=
+  List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self))
+
+theorem tuple_bytes1 {F G : EmitExpr → Fp61} {x x' : EmitExpr} {f f' : Nat → EmitExpr}
+    (H : (x :: bytesOf f).map F = (x' :: bytesOf f').map G) :
+    F x = G x' ∧ ∀ i < 16, F (f i) = G (f' i) := by
+  simp only [List.map_cons, List.cons.injEq, bytesOf, List.map_map] at H
+  exact ⟨H.1, fun i hi => (List.map_inj_left.mp H.2) i (List.mem_range.mpr hi)⟩
+
+theorem tuple_bytes3 {F G : EmitExpr → Fp61} {x x' : EmitExpr} {f g h f' g' h' : Nat → EmitExpr}
+    (H : (x :: (bytesOf f ++ bytesOf g ++ bytesOf h)).map F =
+      (x' :: (bytesOf f' ++ bytesOf g' ++ bytesOf h')).map G) :
+    F x = G x' ∧ ∀ i < 16, F (f i) = G (f' i) ∧ F (g i) = G (g' i) ∧ F (h i) = G (h' i) := by
+  simp only [List.map_cons, List.cons.injEq, List.map_append, bytesOf, List.map_map] at H
+  obtain ⟨h0, h1⟩ := H
+  obtain ⟨h12, h3⟩ := List.append_inj h1 (by simp)
+  obtain ⟨hA, hB⟩ := List.append_inj h12 (by simp)
+  exact ⟨h0, fun i hi => ⟨(List.map_inj_left.mp hA) i (List.mem_range.mpr hi),
+    (List.map_inj_left.mp hB) i (List.mem_range.mpr hi),
+    (List.map_inj_left.mp h3) i (List.mem_range.mpr hi)⟩⟩
+
+theorem byte_int_eq {a b : Nat} (ha : a < 256) (hb : b < 256)
+    (h : ofInt (a : Int) = ofInt (b : Int)) : a = b := by
+  have := ofInt_inj h (by omega) (by omega) (by omega) (by omega)
+  omega
+
+theorem za_lt (r : Nat) (c : String) : 0 ≤ za m pub w r c ∧ za m pub w r c < 2287828610704211969 :=
+  ⟨rowZ_nonneg _ _ _ _ _, rowZ_lt _ _ _ _ _⟩
+
+theorem zg_lt (r : Nat) (c : String) : 0 ≤ zg m pub w r c ∧ zg m pub w r c < 2287828610704211969 :=
+  ⟨rowZ_nonneg _ _ _ _ _, rowZ_lt _ _ _ _ _⟩
+
+/-- `aes_chain`: row `r` in `1 .. 10` reads round key `r - 1` and the two states of row `r - 1`. -/
+theorem chain_row (hsat : Sat (aes128GcmDescriptor m) pub w) (r : Nat) (h1 : 1 ≤ r) (h2 : r ≤ 10)
+    (i : Nat) (hi : i < 16) :
+    aByte m pub w (r - 1) "k" i = aByte m pub w r "kp" i ∧
+      (aByte m pub w (r - 1) "ho" i : Int) = za m pub w r (bitCol "hs" i) ∧
+      (aByte m pub w (r - 1) "jo" i : Int) = za m pub w r (bitCol "js" i) := by
+  have hr : r < 16 := by omega
+  obtain ⟨j, hj, he⟩ := pull_row hsat (p := aesChain) mem_pull_chain (find_aes m) (find_aes m)
+    (by decide) r hr (by rw [show aesChain.selector = .col "rnd" from rfl, evalZ_col]; exact za_rnd m pub w r hr h1 h2)
+  have hj' : j < 16 := hj
+  have he' : (aesChain.targetTuple.map fun e => ofInt (evalZ (za m pub w j) e)) =
+      aesChain.sourceTuple.map fun e => ofInt (evalZ (za m pub w r) e) := he
+  obtain ⟨h0, hb⟩ := tuple_bytes3 he'
+  simp only [prevIdx, evalZ, za_idx m pub w j hj', za_idx m pub w r hr] at h0
+  have hjr : j = r - 1 := by
+    have := ofInt_inj h0 (by omega) (by omega) (by omega) (by omega)
+    omega
+  subst hjr
+  obtain ⟨hk, hh, hjj⟩ := hb i hi
+  have hr1 : r - 1 < 16 := by omega
+  simp only [evalZ_aPack hsat (f := "k") (by decide) hi (r - 1) hr1,
+    evalZ_aPack hsat (f := "kp") (by decide) hi r hr, evalZ_aPack hsat (f := "ho") (by decide) hi (r - 1) hr1,
+    evalZ_aPack hsat (f := "jo") (by decide) hi (r - 1) hr1, evalZ_byteE] at hk hh hjj
+  refine ⟨byte_int_eq (aByte_lt _ _ _) (aByte_lt _ _ _) hk, ?_, ?_⟩
+  · have := aByte_lt (m := m) (pub := pub) (w := w) (r - 1) "ho" i
+    have := za_lt (m := m) (pub := pub) (w := w) r (bitCol "hs" i)
+    exact ofInt_inj hh (by omega) (by omega) (by omega) (by omega)
+  · have := aByte_lt (m := m) (pub := pub) (w := w) (r - 1) "jo" i
+    have := za_lt (m := m) (pub := pub) (w := w) r (bitCol "js" i)
+    exact ofInt_inj hjj (by omega) (by omega) (by omega) (by omega)
+
+/-- The state S-box pulls of rows `1 .. 10`. -/
+theorem sb_row (hsat : Sat (aes128GcmDescriptor m) pub w) {p : String} (hp : p = "h" ∨ p = "j")
+    (r : Nat) (h1 : 1 ≤ r) (h2 : r ≤ 10) (i : Nat) (hi : i < 16) :
+    ∃ x : Nat, za m pub w r (bitCol (p ++ "s") i) = (x : Int) ∧ aByte m pub w r (p ++ "t") i = sbox x := by
+  have hr : r < 16 := by omega
+  have hpt : p ++ "t" ∈ aesBitFams := by rcases hp with rfl | rfl <;> decide
+  obtain ⟨j, hj, he⟩ := pull_row hsat (p := stSbPull p i) (mem_pull_st hp hi) (find_aes m) (find_sb m)
+    (by decide) r hr (by rw [show (stSbPull p i).selector = .col "rnd" from rfl, evalZ_col]; exact za_rnd m pub w r hr h1 h2)
+  have hj' : j < 256 := hj
+  have he' : ([EmitExpr.col "x", .col "s"].map fun e => ofInt (evalZ (zs m pub w j) e)) =
+      [EmitExpr.col (bitCol (p ++ "s") i), packLE (p ++ "t") i].map
+        fun e => ofInt (evalZ (za m pub w r) e) := he
+  simp only [List.map_cons, List.map_nil, List.cons.injEq, evalZ_col, zs_x m pub w j hj',
+    zs_s m pub w j hj', evalZ_aPack hsat hpt hi r hr] at he'
+  obtain ⟨hx, hs, -⟩ := he'
+  refine ⟨j, ?_, byte_int_eq (aByte_lt _ _ _) (sbox_lt j) hs.symm⟩
+  have := za_lt (m := m) (pub := pub) (w := w) r (bitCol (p ++ "s") i)
+  exact (ofInt_inj hx (by omega) (by omega) (by omega) (by omega)).symm
+
+/-- The key-schedule S-box pulls of rows `1 .. 10`. -/
+theorem ksb_row (hsat : Sat (aes128GcmDescriptor m) pub w) (r : Nat) (h1 : 1 ≤ r) (h2 : r ≤ 10)
+    (j : Nat) (hj : j < 4) :
+    aByte m pub w r "g" j = sbox (aByte m pub w r "kp" (12 + (j + 1) % 4)) := by
+  have hr : r < 16 := by omega
+  have hidx : 12 + (j + 1) % 4 < 16 := by omega
+  obtain ⟨x, hx, he⟩ := pull_row hsat (p := keySbPull j) (mem_pull_key hj) (find_aes m) (find_sb m)
+    (by decide) r hr (by rw [show (keySbPull j).selector = .col "rnd" from rfl, evalZ_col]; exact za_rnd m pub w r hr h1 h2)
+  have hx' : x < 256 := hx
+  have he' : ([EmitExpr.col "x", .col "s"].map fun e => ofInt (evalZ (zs m pub w x) e)) =
+      [packLE "kp" (12 + (j + 1) % 4), packLE "g" j].map fun e => ofInt (evalZ (za m pub w r) e) := he
+  simp only [List.map_cons, List.map_nil, List.cons.injEq, evalZ_col, zs_x m pub w x hx',
+    zs_s m pub w x hx', evalZ_aPack hsat (f := "kp") (by decide) hidx r hr, evalZ_gPack hsat hj r hr] at he'
+  obtain ⟨h0, hs, -⟩ := he'
+  rw [byte_int_eq (by omega) (aByte_lt _ _ _) h0] at hs
+  exact byte_int_eq (aByte_lt _ _ _) (sbox_lt _) hs.symm
+
+/-- `aes_fin_e`: row `11` reads `E_K(J0)` from row `10`. -/
+theorem finE_row (hsat : Sat (aes128GcmDescriptor m) pub w) (i : Nat) (hi : i < 16) :
+    aByte m pub w 10 "jo" i = aByte m pub w 11 "jt" i := by
+  obtain ⟨j, hj, he⟩ := pull_row hsat (p := finE) mem_pull_finE (find_aes m) (find_aes m)
+    (by decide) 11 (by decide) (by rw [show finE.selector = .col "fin" from rfl, evalZ_col]; exact za_fin m pub w)
+  have hj' : j < 16 := hj
+  have he' : ((EmitExpr.col "idx" :: bytesOf (packLE "jo")).map fun e => ofInt (evalZ (za m pub w j) e)) =
+      (EmitExpr.const 10 :: bytesOf (packLE "jt")).map fun e => ofInt (evalZ (za m pub w 11) e) := he
+  obtain ⟨h0, hb⟩ := tuple_bytes1 he'
+  simp only [evalZ, za_idx m pub w j hj'] at h0
+  have h10 : j = 10 := by
+    have := ofInt_inj h0 (by omega) (by omega) (by omega) (by omega)
+    omega
+  subst h10
+  have := hb i hi
+  simp only [evalZ_aPack hsat (f := "jo") (by decide) hi 10 (by decide),
+    evalZ_aPack hsat (f := "jt") (by decide) hi 11 (by decide)] at this
+  exact byte_int_eq (aByte_lt _ _ _) (aByte_lt _ _ _) this
+
+/-! ### Size of `gh` -/
+
+theorem ghRows_eq (m : Nat) : 1 <<< ghLog m = 2 ^ ghLog m := Nat.one_shiftLeft _
+
+theorem ghRows_ge (m : Nat) (hm : 1 ≤ m) : 128 * m ≤ 1 <<< ghLog m := by
+  rw [ghRows_eq, ghLog]
+  have := Nat.lt_log2_self (n := 128 * m - 1)
+  omega
+
+theorem ghRows_le (m : Nat) (hm : m ≤ 2 ^ 20) : 1 <<< ghLog m ≤ 2 ^ 27 := by
+  rw [ghRows_eq, ghLog]
+  by_cases h0 : 128 * m - 1 = 0
+  · rw [h0]; decide
+  · have hlt : (128 * m - 1).log2 < 27 := (Nat.log2_lt h0).mpr (by
+      have : 2 ^ 20 * 128 = 2 ^ 27 := by decide
+      omega)
+    exact Nat.pow_le_pow_right (by decide) (by omega)
+
+theorem ghRows_p61 (m : Nat) (hm : m ≤ 2 ^ 20) : 1 <<< ghLog m < p61 :=
+  Nat.lt_of_le_of_lt (ghRows_le m hm) (by decide)
+
+/-- `aes_fin_s`: row `11` reads `Y_m` from the last GHASH row. -/
+theorem finS_row (hsat : Sat (aes128GcmDescriptor m) pub w) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20)
+    (i : Nat) (hi : i < 16) :
+    zg m pub w (128 * m - 1) (bitCol "z" i) = (aByte m pub w 11 "ht" i : Int) := by
+  obtain ⟨j, hj, he⟩ := pull_row hsat (p := finS m) mem_pull_finS (find_aes m) (find_gh m)
+    (by decide) 11 (by decide) (by rw [show (finS m).selector = .col "fin" from rfl, evalZ_col]; exact za_fin m pub w)
+  have hj' : j < 1 <<< ghLog m := hj
+  have hj27 := Nat.lt_of_lt_of_le hj' (ghRows_le m hm)
+  have he' : ((EmitExpr.col "idx" :: bytesOf (byteE "z")).map fun e => ofInt (evalZ (zg m pub w j) e)) =
+      (EmitExpr.const (128 * m - 1) :: bytesOf (packLE "ht")).map
+        fun e => ofInt (evalZ (za m pub w 11) e) := he
+  obtain ⟨h0, hb⟩ := tuple_bytes1 he'
+  simp only [evalZ, rowZ_index pub w (ghCol_idx m) (Nat.lt_trans hj27 (by decide))] at h0
+  have hjm : j = 128 * m - 1 := by
+    have h27 : (2 : Nat) ^ 27 < 2 ^ 40 := by decide
+    have := ofInt_inj h0 (by omega) (by omega) (by omega) (by omega)
+    omega
+  subst hjm
+  have hz := hb i hi
+  simp only [evalZ_byteE, evalZ_aPack hsat (f := "ht") (by decide) hi 11 (by decide)] at hz
+  have l1 := aByte_lt (m := m) (pub := pub) (w := w) 11 "ht" i
+  have l2 := zg_lt (m := m) (pub := pub) (w := w) (128 * m - 1) (bitCol "z" i)
+  exact ofInt_inj hz l2.1 l2.2 (by omega) (by omega)
+
+/-! ### The `gh` rows -/
+
+theorem mem_ghGates_bool {c : String} (hc : c ∈ ghBitCols) : mkBoolGate s!"gb_{c}" ghT c ∈ ghGates :=
+  List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _
+    (List.mem_map.mpr ⟨c, hc, rfl⟩))))
+theorem mem_ghGates_z {b : Nat} (hb : b < 16) : zGate b ∈ ghGates :=
+  List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _
+    (List.mem_map.mpr ⟨b, List.mem_range.mpr hb, rfl⟩))))
+theorem mem_ghGates_vn {b : Nat} (hb : b < 16) : vnGate b ∈ ghGates :=
+  List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _
+    (List.mem_map.mpr ⟨b, List.mem_range.mpr hb, rfl⟩)))
+theorem mem_ghGates_zp0 {k : Nat} (hk : k < 128) : zpZeroGate k ∈ ghGates :=
+  List.mem_append_left _ (List.mem_append_right _ (List.mem_map.mpr ⟨k, List.mem_range.mpr hk, rfl⟩))
+theorem mem_ghGates_w0 {k : Nat} (hk : k < 128) : wZeroGate k ∈ ghGates :=
+  List.mem_append_right _ (List.mem_map.mpr ⟨k, List.mem_range.mpr hk, rfl⟩)
+theorem mem_ghBitCols {f : String} (hf : f ∈ ["zp", "v", "w"]) {k : Nat} (hk : k < 128) :
+    bitCol f k ∈ ghBitCols :=
+  List.mem_flatMap.mpr ⟨f, hf, List.mem_map.mpr ⟨k, List.mem_range.mpr hk, rfl⟩⟩
+
+theorem ghGate_row (hsat : Sat (aes128GcmDescriptor m) pub w) {g : EmitPolyGate} (hg : g ∈ ghGates)
+    (ht : g.table = "gh") (r : Nat) (hr : r < 1 <<< ghLog m) :
+    evalZ (zg m pub w r) g.expr % (p61 : Int) = 0 :=
+  polyGate_rowZ (t := ghTable m) (by rw [ht]; exact find_gh m) (hsat.1 g (List.mem_append_right _ hg)) r hr
+
+/-- The bit a bit column of `gh` holds on row `r`. -/
+def gb (m : Nat) (pub w : TableAssignment) (r : Nat) (c : String) : Bool := decide (zg m pub w r c = 1)
+
+theorem evalZ_gBit (hsat : Sat (aes128GcmDescriptor m) pub w) {f : String} (hf : f ∈ ["zp", "v", "w"])
+    {k : Nat} (hk : k < 128) (r : Nat) (hr : r < 1 <<< ghLog m) :
+    evalZ (zg m pub w r) (bitE f k) = bi (gb m pub w r (bitCol f k)) := by
+  rw [evalZ_bitE]
+  exact eq_bi (bit_of_bool (rowZ_nonneg _ _ _ _ _) (rowZ_lt _ _ _ _ _)
+    (ghGate_row hsat (mem_ghGates_bool (mem_ghBitCols hf hk)) rfl r hr))
+
+theorem evalZ_gPackBE (hsat : Sat (aes128GcmDescriptor m) pub w) {f : String}
+    (hf : f ∈ ["zp", "v", "w"]) (b : Nat) (hb : b < 16) (r : Nat) (hr : r < 1 <<< ghLog m) :
+    evalZ (zg m pub w r) (packBE f b) = (byteVal (fun t => gb m pub w r (bitCol f (8 * b + (7 - t)))) : Int) :=
+  evalZ_packBE _ f b _ fun t ht => by
+    have hg := evalZ_gBit hsat hf (k := 8 * b + (7 - t)) (by omega) r hr
+    rwa [evalZ_bitE] at hg
+
+/-- Bit `k` of `Z ⊕ x · V` on row `r`, with multiplier bit `x = w_0 ⊕ xb`. -/
+def znew (m : Nat) (pub w : TableAssignment) (r : Nat) (x : Bool) (k : Nat) : Bool :=
+  gb m pub w r (bitCol "zp" k) ^^ ((gb m pub w r (bitCol "w" 0) ^^ x) && gb m pub w r (bitCol "v" k))
+
+/-- Bit `k` of `V · x` on row `r`. -/
+def vnew (m : Nat) (pub w : TableAssignment) (r k : Nat) : Bool :=
+  ((k != 0) && gb m pub w r (bitCol "v" (k - 1))) ^^
+    (gb m pub w r (bitCol "v" 127) && (k == 0 || k == 1 || k == 2 || k == 7))
+
+theorem z_row (hsat : Sat (aes128GcmDescriptor m) pub w) (r : Nat) (hr : r < 1 <<< ghLog m)
+    {x : Bool} (hx : zg m pub w r "xb" = bi x) (b : Nat) (hb : b < 16) :
+    zg m pub w r (bitCol "z" b) = (byteVal (fun t => znew m pub w r x (8 * b + (7 - t))) : Int) := by
+  have h := ghGate_row hsat (mem_ghGates_z hb) rfl r hr
+  have hxe : evalZ (zg m pub w r) xE = bi (gb m pub w r (bitCol "w" 0) ^^ x) :=
+    evalZ_xor2E _ (evalZ_gBit hsat (f := "w") (by decide) (by decide) r hr) (by rw [evalZ_col]; exact hx)
+  simp only [zGate, evalZ, evalZ_byteE] at h
+  rw [evalZ_byteLE _ _ (fun t => znew m pub w r x (8 * b + (7 - t))) (fun t ht => by
+    rw [zBitE]
+    exact evalZ_xor2E _ (evalZ_gBit hsat (f := "zp") (by decide) (by omega) r hr)
+      (evalZ_and _ hxe (evalZ_gBit hsat (f := "v") (by decide) (by omega) r hr))), p61_cast] at h
+  have := byteVal_lt (fun t => znew m pub w r x (8 * b + (7 - t)))
+  have := zg_lt (m := m) (pub := pub) (w := w) r (bitCol "z" b)
+  omega
+
+theorem evalZ_shiftE (hsat : Sat (aes128GcmDescriptor m) pub w) (r : Nat) (hr : r < 1 <<< ghLog m)
+    (k : Nat) (hk : k < 128) : evalZ (zg m pub w r) (shiftE k) = bi (vnew m pub w r k) := by
+  have hv : ∀ j < 128, evalZ (zg m pub w r) (bitE "v" j) = bi (gb m pub w r (bitCol "v" j)) :=
+    fun j hj => evalZ_gBit hsat (f := "v") (by decide) hj r hr
+  unfold shiftE vnew
+  by_cases h0 : k = 0
+  · subst h0
+    simp only [↓reduceIte]
+    rw [hv 127 (by decide)]
+    simp
+  · by_cases h127 : k = 1 ∨ k = 2 ∨ k = 7
+    · simp only [h0, h127, ↓reduceIte]
+      rw [evalZ_xor2E _ (hv (k - 1) (by omega)) (hv 127 (by decide))]
+      rcases h127 with rfl | rfl | rfl <;> simp
+    · simp only [h0, h127, ↓reduceIte]
+      rw [hv (k - 1) (by omega)]
+      have e0 : (k == 0) = false := beq_eq_false_iff_ne.mpr h0
+      have e1 : (k == 1) = false := beq_eq_false_iff_ne.mpr (by omega)
+      have e2 : (k == 2) = false := beq_eq_false_iff_ne.mpr (by omega)
+      have e7 : (k == 7) = false := beq_eq_false_iff_ne.mpr (by omega)
+      have en : (k != 0) = true := bne_iff_ne.mpr h0
+      simp only [e0, e1, e2, e7, en, Bool.true_and, Bool.and_false, Bool.or_false, Bool.xor_false]
+
+theorem vn_row (hsat : Sat (aes128GcmDescriptor m) pub w) (r : Nat) (hr : r < 1 <<< ghLog m)
+    (b : Nat) (hb : b < 16) :
+    zg m pub w r (bitCol "vn" b) = (byteVal (fun t => vnew m pub w r (8 * b + (7 - t))) : Int) := by
+  have h := ghGate_row hsat (mem_ghGates_vn hb) rfl r hr
+  simp only [vnGate, evalZ, evalZ_byteE] at h
+  rw [evalZ_byteLE _ _ (fun t => vnew m pub w r (8 * b + (7 - t)))
+    (fun t ht => evalZ_shiftE hsat r hr _ (by omega)), p61_cast] at h
+  have := byteVal_lt (fun t => vnew m pub w r (8 * b + (7 - t)))
+  have := zg_lt (m := m) (pub := pub) (w := w) r (bitCol "vn" b)
+  omega
+
+/-- `zp = 0` at the start of a block. -/
+theorem zp0_row (hsat : Sat (aes128GcmDescriptor m) pub w) (hm1 : 1 ≤ m) (r : Nat) (hr : r < 128 * m)
+    (h0 : r % 128 = 0) (k : Nat) (hk : k < 128) : gb m pub w r (bitCol "zp" k) = false := by
+  have hR : r < 1 <<< ghLog m := Nat.lt_of_lt_of_le hr (ghRows_ge m hm1)
+  have h := ghGate_row hsat (mem_ghGates_zp0 hk) rfl r hR
+  have hf : zg m pub w r "first" = 1 := by
+    rw [zg, rowZ_mask pub w (ghCol_first m) hR]; simp [hr, h0]
+  simp only [zpZeroGate, evalZ_sel, evalZ_bitE, hf, Int.one_mul, p61_cast] at h
+  have := zg_lt (m := m) (pub := pub) (w := w) r (bitCol "zp" k)
+  have hz : zg m pub w r (bitCol "zp" k) = 0 := by omega
+  simp [gb, hz]
+
+/-- `w = 0` on row `0` (`Y_0 = 0`). -/
+theorem w0_row (hsat : Sat (aes128GcmDescriptor m) pub w) (hm1 : 1 ≤ m) (k : Nat) (hk : k < 128) :
+    gb m pub w 0 (bitCol "w" k) = false := by
+  have hR : 0 < 1 <<< ghLog m := Nat.lt_of_lt_of_le (by omega) (ghRows_ge m hm1)
+  have h := ghGate_row hsat (mem_ghGates_w0 hk) rfl 0 hR
+  have hf : zg m pub w 0 "f0" = 1 := by
+    rw [zg, rowZ_mask pub w (ghCol_f0 m) hR]; rfl
+  simp only [wZeroGate, evalZ_sel, evalZ_bitE, hf, Int.one_mul, p61_cast] at h
+  have := zg_lt (m := m) (pub := pub) (w := w) 0 (bitCol "w" k)
+  have hz : zg m pub w 0 (bitCol "w" k) = 0 := by omega
+  simp [gb, hz]
+
+/-- The public GHASH input: row `128 i + j` holds GCM bit `j` of block `i`. -/
+def XbEncoded (m : Nat) (pub : TableAssignment) (xs : List Nat) : Prop :=
+  ∀ i < m, ∀ j < 128, pub "gh" "xb" (128 * i + j) = Fp61.ofNat ((blockBits (blockAt xs i)).getD j false).toNat
+
+theorem zg_xb {xs : List Nat} (hxb : XbEncoded m pub xs) (i : Nat) (hi : i < m) (j : Nat) (hj : j < 128) :
+    zg m pub w (128 * i + j) "xb" = bi ((blockBits (blockAt xs i)).getD j false) := by
+  have h : evalEmitColAt (d := aes128GcmDescriptor m) pub w (ghTable m) (128 * i + j) "xb" =
+      Fp61.ofNat ((blockBits (blockAt xs i)).getD j false).toNat := by
+    rw [rowZ_pub pub w (ghCol_xb m)]; exact hxb i hi j hj
+  rw [zg, rowZ_of_eq h (by cases (blockBits (blockAt xs i)).getD j false <;> decide)]
+  rfl
+
+theorem bits_of_bytes {F G : Nat → Bool}
+    (h : ∀ b < 16, byteVal (fun t => F (8 * b + (7 - t))) = byteVal (fun t => G (8 * b + (7 - t)))) :
+    ∀ k < 128, F k = G k := by
+  intro k hk
+  have ht : 7 - k % 8 < 8 := by omega
+  have e := congrArg (fun x => Nat.testBit x (7 - k % 8)) (h (k / 8) (by omega))
+  rw [testBit_byteVal _ _ ht, testBit_byteVal _ _ ht,
+    show 8 * (k / 8) + (7 - (7 - k % 8)) = k by omega] at e
+  exact e
+
+theorem gh_idx (hm : m ≤ 2 ^ 20) (j : Nat) (hj : j < 1 <<< ghLog m) : zg m pub w j "idx" = (j : Int) :=
+  rowZ_index pub w (ghCol_idx m) (Nat.lt_trans (Nat.lt_of_lt_of_le hj (ghRows_le m hm)) (by decide))
+
+theorem gh_prev_row (hm : m ≤ 2 ^ 20) {r j : Nat} (hr1 : 1 ≤ r) (hr : r < 1 <<< ghLog m)
+    (hj : j < 1 <<< ghLog m)
+    (h : ofInt (evalZ (zg m pub w j) (.col "idx")) = ofInt (evalZ (zg m pub w r) prevIdx)) : j = r - 1 := by
+  simp only [prevIdx, evalZ, gh_idx hm j hj, gh_idx hm r hr] at h
+  have l1 := Nat.lt_of_lt_of_le hj (ghRows_le m hm)
+  have l2 := Nat.lt_of_lt_of_le hr (ghRows_le m hm)
+  have h27 : (2 : Nat) ^ 27 < 2287828610704211969 := by decide
+  have := ofInt_inj h (by omega) (by omega) (by omega) (by omega)
+  omega
+
+/-- `gh_chain`: inside a block, row `r` continues row `r - 1`. -/
+theorem ghChain_row (hsat : Sat (aes128GcmDescriptor m) pub w) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20)
+    (r : Nat) (hr : r < 128 * m) (hmid : r % 128 ≠ 0) {x : Bool}
+    (hx : zg m pub w (r - 1) "xb" = bi x) (k : Nat) (hk : k < 128) :
+    gb m pub w r (bitCol "zp" k) = znew m pub w (r - 1) x k ∧
+      gb m pub w r (bitCol "v" k) = vnew m pub w (r - 1) k ∧
+      gb m pub w r (bitCol "w" k) = gb m pub w (r - 1) (bitCol "w" ((k + 1) % 128)) := by
+  have hR : r < 1 <<< ghLog m := Nat.lt_of_lt_of_le hr (ghRows_ge m hm1)
+  have hR1 : r - 1 < 1 <<< ghLog m := by omega
+  obtain ⟨j, hj, he⟩ := pull_row hsat (p := ghChain) mem_pull_ghChain (find_gh m) (find_gh m)
+    (ghRows_p61 m hm) r hR (by
+      rw [show ghChain.selector = .col "mid" from rfl, evalZ_col, rowZ_mask pub w (ghCol_mid m) hR]
+      simp [hr, hmid])
+  have he' : (ghChain.targetTuple.map fun e => ofInt (evalZ (zg m pub w j) e)) =
+      ghChain.sourceTuple.map fun e => ofInt (evalZ (zg m pub w r) e) := he
+  obtain ⟨h0, hb⟩ := tuple_bytes3 he'
+  have hjr := gh_prev_row hm (by omega) hR hj h0
+  subst hjr
+  have hz : ∀ b < 16, byteVal (fun t => znew m pub w (r - 1) x (8 * b + (7 - t))) =
+      byteVal (fun t => gb m pub w r (bitCol "zp" (8 * b + (7 - t)))) := fun b hb' => by
+    have e := (hb b hb').1
+    simp only [evalZ_byteE, z_row hsat (r - 1) hR1 hx b hb',
+      evalZ_gPackBE hsat (f := "zp") (by decide) b hb' r hR] at e
+    exact byte_int_eq (byteVal_lt _) (byteVal_lt _) e
+  have hv : ∀ b < 16, byteVal (fun t => vnew m pub w (r - 1) (8 * b + (7 - t))) =
+      byteVal (fun t => gb m pub w r (bitCol "v" (8 * b + (7 - t)))) := fun b hb' => by
+    have e := (hb b hb').2.1
+    simp only [evalZ_byteE, vn_row hsat (r - 1) hR1 b hb',
+      evalZ_gPackBE hsat (f := "v") (by decide) b hb' r hR] at e
+    exact byte_int_eq (byteVal_lt _) (byteVal_lt _) e
+  have hw : ∀ b < 16, byteVal (fun t => gb m pub w (r - 1) (bitCol "w" ((8 * b + (7 - t) + 1) % 128))) =
+      byteVal (fun t => gb m pub w r (bitCol "w" (8 * b + (7 - t)))) := fun b hb' => by
+    have e := (hb b hb').2.2
+    rw [rotPack, evalZ_byteLE _ _ (fun t => gb m pub w (r - 1) (bitCol "w" ((8 * b + (7 - t) + 1) % 128)))
+        (fun t _ => evalZ_gBit hsat (f := "w") (by decide) (Nat.mod_lt _ (by decide)) (r - 1) hR1),
+      evalZ_gPackBE hsat (f := "w") (by decide) b hb' r hR] at e
+    exact byte_int_eq (byteVal_lt _) (byteVal_lt _) e
+  exact ⟨(bits_of_bytes (F := fun k => znew m pub w (r - 1) x k)
+      (G := fun k => gb m pub w r (bitCol "zp" k)) hz k hk).symm,
+    (bits_of_bytes (F := fun k => vnew m pub w (r - 1) k) (G := fun k => gb m pub w r (bitCol "v" k)) hv k hk).symm,
+    (bits_of_bytes (F := fun k => gb m pub w (r - 1) (bitCol "w" ((k + 1) % 128)))
+      (G := fun k => gb m pub w r (bitCol "w" k)) hw k hk).symm⟩
+
+/-- `gh_next`: block `i ≥ 1` starts with `Y_i` from the last row of block `i - 1`. -/
+theorem ghNext_row (hsat : Sat (aes128GcmDescriptor m) pub w) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20)
+    (r : Nat) (h128 : 128 ≤ r) (hr : r < 128 * m) (h0 : r % 128 = 0) {x : Bool}
+    (hx : zg m pub w (r - 1) "xb" = bi x) (k : Nat) (hk : k < 128) :
+    gb m pub w r (bitCol "w" k) = znew m pub w (r - 1) x k := by
+  have hR : r < 1 <<< ghLog m := Nat.lt_of_lt_of_le hr (ghRows_ge m hm1)
+  have hR1 : r - 1 < 1 <<< ghLog m := by omega
+  obtain ⟨j, hj, he⟩ := pull_row hsat (p := ghNext) mem_pull_ghNext (find_gh m) (find_gh m)
+    (ghRows_p61 m hm) r hR (by
+      rw [show ghNext.selector = .col "nb" from rfl, evalZ_col, rowZ_mask pub w (ghCol_nb m) hR]
+      simp [hr, h0, h128])
+  have he' : ((EmitExpr.col "idx" :: bytesOf (byteE "z")).map fun e => ofInt (evalZ (zg m pub w j) e)) =
+      (prevIdx :: bytesOf (packBE "w")).map fun e => ofInt (evalZ (zg m pub w r) e) := he
+  obtain ⟨h0', hb⟩ := tuple_bytes1 he'
+  have hjr := gh_prev_row hm (by omega) hR hj h0'
+  subst hjr
+  have hz : ∀ b < 16, byteVal (fun t => znew m pub w (r - 1) x (8 * b + (7 - t))) =
+      byteVal (fun t => gb m pub w r (bitCol "w" (8 * b + (7 - t)))) := fun b hb' => by
+    have e := hb b hb'
+    simp only [evalZ_byteE, z_row hsat (r - 1) hR1 hx b hb',
+      evalZ_gPackBE hsat (f := "w") (by decide) b hb' r hR] at e
+    exact byte_int_eq (byteVal_lt _) (byteVal_lt _) e
+  exact (bits_of_bytes (F := fun k => znew m pub w (r - 1) x k)
+    (G := fun k => gb m pub w r (bitCol "w" k)) hz k hk).symm
+
+/-- `gh_h`: every block starts with `V = H`, read from row `10` of `aes`. -/
+theorem ghH_row (hsat : Sat (aes128GcmDescriptor m) pub w) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20)
+    (r : Nat) (hr : r < 128 * m) (h0 : r % 128 = 0) (k : Nat) (hk : k < 128) :
+    gb m pub w r (bitCol "v" k) = (aByte m pub w 10 "ho" (k / 8)).testBit (7 - k % 8) := by
+  have hR : r < 1 <<< ghLog m := Nat.lt_of_lt_of_le hr (ghRows_ge m hm1)
+  obtain ⟨j, hj, he⟩ := pull_row hsat (p := ghH) mem_pull_ghH (find_gh m) (find_aes m)
+    (ghRows_p61 m hm) r hR (by
+      rw [show ghH.selector = .col "first" from rfl, evalZ_col, rowZ_mask pub w (ghCol_first m) hR]
+      simp [hr, h0])
+  have hj' : j < 16 := hj
+  have he' : ((EmitExpr.col "idx" :: bytesOf (packLE "ho")).map fun e => ofInt (evalZ (za m pub w j) e)) =
+      (EmitExpr.const 10 :: bytesOf (packBE "v")).map fun e => ofInt (evalZ (zg m pub w r) e) := he
+  obtain ⟨h0', hb⟩ := tuple_bytes1 he'
+  simp only [evalZ, za_idx m pub w j hj'] at h0'
+  have h10 : j = 10 := by
+    have := ofInt_inj h0' (by omega) (by omega) (by omega) (by omega)
+    omega
+  subst h10
+  have hb8 : k / 8 < 16 := by omega
+  have e := hb (k / 8) hb8
+  simp only [evalZ_aPack hsat (f := "ho") (by decide) hb8 10 (by decide),
+    evalZ_gPackBE hsat (f := "v") (by decide) (k / 8) hb8 r hR] at e
+  rw [byte_int_eq (aByte_lt _ _ _) (byteVal_lt _) e, testBit_byteVal _ _ (by omega),
+    show 8 * (k / 8) + (7 - (7 - k % 8)) = k by omega]
+
 end Facts
 
 end Dsig.Emit.Aes128Gcm
