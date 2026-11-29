@@ -456,18 +456,76 @@ Reading it:
 * At `T = 2^20`, `K = 2^10`, `d = 2` the Twist sum-checks run at about 460 000 cycles per second
   on two threads; commit, prove and open together at about 56 000.
 
-### 6.3 Open measurements
+### 6.3 Time, size and memory on 32 cores (AMD EPYC Milan)
 
-OPEN: the sweep on the 32-core build box (`T = 2^16..2^22`, `K = 2^10, 2^16, 2^20`, 32 threads
-and 1 thread). A first run (at 3667a21) was built without the hardware carryless multiply and
-measured the bit-serial fallback, 15x to 45x too slow everywhere, so it is discarded; the
-harness now refuses that build. The rerun (at 43329e7, before the link term) is queued.
+Measured with `bench/run-twist-sweep.sh` at 43329e7 (before the link term: one-hot rows lack
+their `2 sum c_i` link claims), built with `-C target-cpu=native` (`PCLMULQDQ` inline). A first
+run at 3667a21 was built without it, measured the bit-serial fallback (15x to 45x slower
+everywhere) and is discarded. The single-thread pass stops at `T = 2^20`.
 
-OPEN: the archived copy of the paper is an earlier ePrint revision. The current one adds
-implementation results (its Section 11) and a correction about one-hot checking in
-small-characteristic fields; ePrint refused scripted download, so neither has been read. The
-orthogonality check of section 4.1 was derived here and is justified by
-`unitVector_iff_orth_sum` and the characteristic-2 teeth, not by the paper.
+32 threads:
+
+| `T` | `K` | `d` | claims | commit s | prove s | open s | verify ms | Twist proof | opening | peak RSS |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `2^16` | `2^10` | 10 | 34 | 0.13 | 0.53 | 0.49 | 45 | 18.2 kB | 0.56 MB | 0.4 GB |
+| `2^16` | `2^10` | 2 | 18 | 0.16 | 0.47 | 0.53 | 28 | 7.9 kB | 0.60 MB | 0.5 GB |
+| `2^16` | `2^16` | 16 | 52 | 0.14 | 0.73 | 0.84 | 65 | 27.1 kB | 0.61 MB | 0.6 GB |
+| `2^16` | `2^16` | 4 | 32 | 0.16 | 0.69 | 0.78 | 58 | 11.9 kB | 0.63 MB | 0.8 GB |
+| `2^16` | `2^20` | 20 | 64 | 0.12 | 1.03 | 0.91 | 116 | 33.0 kB | 0.64 MB | 0.7 GB |
+| `2^16` | `2^20` | 4 | 32 | 0.15 | 0.63 | 0.87 | 77 | 12.4 kB | 0.63 MB | 0.8 GB |
+| `2^18` | `2^10` | 10 | 34 | 0.28 | 1.18 | 1.24 | 54 | 20.1 kB | 0.72 MB | 1.7 GB |
+| `2^18` | `2^10` | 2 | 18 | 0.31 | 1.06 | 1.40 | 34 | 8.5 kB | 0.76 MB | 2.1 GB |
+| `2^18` | `2^16` | 16 | 52 | 0.27 | 1.93 | 1.68 | 70 | 30.0 kB | 0.76 MB | 2.4 GB |
+| `2^18` | `2^16` | 4 | 32 | 0.30 | 1.70 | 2.18 | 55 | 12.8 kB | 0.80 MB | 3.2 GB |
+| `2^18` | `2^20` | 20 | 64 | 0.28 | 2.56 | 2.19 | 106 | 36.5 kB | 0.78 MB | 2.9 GB |
+| `2^18` | `2^20` | 4 | 32 | 0.34 | 2.14 | 2.09 | 109 | 13.3 kB | 0.81 MB | 3.2 GB |
+| `2^20` | `2^10` | 10 | 34 | 0.63 | 3.24 | 3.77 | 52 | 22.0 kB | 0.91 MB | 6.7 GB |
+| `2^20` | `2^10` | 2 | 18 | 0.75 | 2.43 | 4.46 | 35 | 9.2 kB | 0.95 MB | 8.0 GB |
+| `2^20` | `2^16` | 16 | 52 | 0.77 | 5.63 | 5.39 | 83 | 32.8 kB | 0.96 MB | 9.6 GB |
+| `2^20` | `2^16` | 4 | 32 | 0.73 | 4.29 | 6.90 | 61 | 13.8 kB | 0.99 MB | 12.6 GB |
+| `2^20` | `2^20` | 20 | 64 | 0.79 | 8.29 | 6.03 | 118 | 40.0 kB | 0.98 MB | 11.8 GB |
+| `2^20` | `2^20` | 4 | 32 | 0.77 | 5.54 | 7.24 | 82 | 14.3 kB | 0.99 MB | 12.6 GB |
+| `2^22` | `2^10` | 10 | 34 | 1.82 | 10.78 | 20.62 | 59 | 24.0 kB | 1.09 MB | 26.6 GB |
+| `2^22` | `2^10` | 2 | 18 | 2.37 | 7.98 | 24.98 | 40 | 9.8 kB | 1.16 MB | 32.0 GB |
+| `2^22` | `2^16` | 16 | 52 | 2.25 | 18.75 | 31.04 | 90 | 35.7 kB | 1.13 MB | 38.4 GB |
+| `2^22` | `2^16` | 4 | 32 | 2.36 | 13.26 | 41.32 | 67 | 14.8 kB | 1.19 MB | 50.4 GB |
+| `2^22` | `2^20` | 20 | 64 | 2.54 | 26.20 | 34.89 | 142 | 43.6 kB | 1.17 MB | 46.3 GB |
+| `2^22` | `2^20` | 4 | 32 | 2.44 | 16.73 | 38.67 | 88 | 15.2 kB | 1.21 MB | 50.4 GB |
+
+1 thread against 32:
+
+| `T` | `K` | `d` | prove s, 1 thread | prove s, 32 | speed-up | open s, 1 | open s, 32 | speed-up |
+|---|---|---|---|---|---|---|---|---|
+| `2^18` | `2^10` | 10 | 3.89 | 1.18 | 3.3x | 4.25 | 1.24 | 3.4x |
+| `2^18` | `2^10` | 2 | 1.39 | 1.06 | 1.3x | 4.70 | 1.40 | 3.4x |
+| `2^18` | `2^16` | 16 | 8.27 | 1.93 | 4.3x | 6.47 | 1.68 | 3.8x |
+| `2^18` | `2^16` | 4 | 2.88 | 1.70 | 1.7x | 8.84 | 2.18 | 4.1x |
+| `2^18` | `2^20` | 20 | 12.26 | 2.56 | 4.8x | 7.75 | 2.19 | 3.5x |
+| `2^18` | `2^20` | 4 | 3.22 | 2.14 | 1.5x | 8.76 | 2.09 | 4.2x |
+| `2^20` | `2^10` | 10 | 15.35 | 3.24 | 4.7x | 18.17 | 3.77 | 4.8x |
+| `2^20` | `2^10` | 2 | 5.59 | 2.43 | 2.3x | 20.98 | 4.46 | 4.7x |
+| `2^20` | `2^16` | 16 | 32.94 | 5.63 | 5.9x | 27.06 | 5.39 | 5.0x |
+| `2^20` | `2^16` | 4 | 11.55 | 4.29 | 2.7x | 37.41 | 6.90 | 5.4x |
+| `2^20` | `2^20` | 20 | 49.60 | 8.29 | 6.0x | 32.25 | 6.03 | 5.4x |
+| `2^20` | `2^20` | 4 | 12.88 | 5.54 | 2.3x | 37.55 | 7.24 | 5.2x |
+
+Reading it:
+
+* The Twist sum-checks prove `2^22` cycles on `2^10` cells (`d = 2`) in 8.0 s, about 525 000
+  cycles per second; commit, prove and open together run at about 119 000. With one-bit digits
+  (`d = log K`) the prover is 1.3x to 1.6x slower because the cycle rounds have degree
+  `log K + 2`.
+* Thirty-two threads buy 1.3x to 6.0x on the Twist prover. The rows with few digits gain least:
+  their cycle rounds are cheap and the address rounds, which run on one thread (section 6.4),
+  take most of the time. The opening gains 3.4x to 5.4x.
+* Peak memory is about 12 kB per cycle (12.6 GB at `T = 2^20`, 50 GB at `2^22`) against 27 to 56
+  bytes of committed bits per cycle. Most of it is the opening, which keeps one `eq` table of
+  `2^(n-6)` extension elements per claim until it combines them (32 claims x 335 MB at
+  `T = 2^20`); the fix belongs to `dsig-binfield` and is reported there. Twist's own tables are
+  `2 d + 2` (first sum-check) and up to `d + 3 + 2 w` (second) extension elements per cycle.
+* Verification takes 28 to 142 ms, almost all of it the opening; the Twist verifier is under
+  1 ms except for evaluating an explicit memory image (3 ms for `2^16` cells, 20 to 30 ms for
+  `2^20`). The proof is 1.0 to 1.2 MB, of which the Twist part is 8 to 44 kB.
 
 ### 6.4 How it maps onto hardware, and where it stalls
 
@@ -490,6 +548,14 @@ orthogonality check of section 4.1 was derived here and is justified by
   at `T = 2^18`, `K = 2^16` it was a tenth of the Twist prover's time). This is where a GPU
   port would stall first.
 * The commitment opening (`BinPcs`) is an additive FFT plus Merkle hashing (Keccak), not GEMM.
+
+### 6.5 Primary source
+
+OPEN: the archived copy of the paper is an earlier ePrint revision. The current one adds
+implementation results (its Section 11) and a correction about one-hot checking in
+small-characteristic fields; ePrint refused scripted download, so neither has been read. The
+orthogonality check of section 4.1 was derived here and is justified by
+`unitVector_iff_orth_sum` and the characteristic-2 teeth, not by the paper.
 
 ## 7. Use from a zkVM
 
