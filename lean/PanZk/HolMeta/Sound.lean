@@ -1,20 +1,17 @@
 import PanZk.OpenTheory.Check
 
 /-!
-Soundness of the OpenTheory rules for a standard reading of the booleans.
+Closure reading of OpenTheory terms.
 
-`bool` denotes `Prop`. Primitive equality denotes Lean equality, so equality of
-propositions is extensional (`propext`). A λ-abstraction denotes the closure of
-its body. Two closures are equal only when they are the same closure, so this
-interpretation does not validate `absThm`. A syntactic redex does reduce; the
-equality with the substituted body is not proved.
-
-`defineConst_equation` and `defineConst_conservative` are the definitional
-extension: at the empty valuation the new constant denotes the right-hand side,
-and a term that does not mention the defined name is unchanged.
+A λ-abstraction denotes the closure of its body. Two closures are equal only
+when they are the same closure, so this interpretation does not validate
+`absThm`. `closure_not_extensional` is a concrete counterexample: two bodies
+agree at every value and their closures still differ. It is not the standard
+model. The standard model, in which an arrow denotes a Lean function, is
+`PanZk.HolMeta.Sem`.
 -/
 
-namespace PanZk.HolMeta
+namespace PanZk.HolMeta.Closure
 
 open PanZk.OpenTheory
 
@@ -401,4 +398,24 @@ Also not proved here:
 * Henkin completeness, relative to general models.
 -/
 
-end PanZk.HolMeta
+/-- Two abstractions can agree at every bound value and still denote different
+closures. `absThm` is false for `eval`. -/
+theorem closure_not_extensional :
+    ∃ (M : Model) (t₁ t₂ : Term),
+      (∀ v : U, eval M [v] t₁ = eval M [v] t₂) ∧
+      eval M [] (Term.mk 0 (.abs semBool t₁ (semArrow semBool semBool))) ≠
+        eval M [] (Term.mk 1 (.abs semBool t₂ (semArrow semBool semBool))) := by
+  let t₁ : Term := .mk 0 (.fvar ⟨["c"]⟩ semBool)
+  let t₂ : Term := .mk 1 (.fvar ⟨["d"]⟩ semBool)
+  let M : Model := {
+    fvar := fun n _ =>
+      if n.comps = ["c"] || n.comps = ["d"] then .prop True else .bad
+    const := fun _ _ _ => .bad
+  }
+  refine ⟨M, t₁, t₂, ?_, ?_⟩
+  · intro v
+    simp [t₁, t₂, eval, M]
+  · intro h
+    simp [t₁, t₂, eval] at h
+
+end PanZk.HolMeta.Closure
