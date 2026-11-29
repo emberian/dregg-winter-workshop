@@ -120,7 +120,7 @@ where it is established.
 | Keccak-GKR and wiring: true claims on the table imply every signature verifies | theirs | `dsig-keccak-gkr`, `dsig-agg::wiring`; assumed here |
 | batching `K_b = 3` claims by powers of `gamma` | `(K_b - 1) / 2^320` | Lean: `Dsig.Spine.batch_bad_challenges_le`, used in `wrap_two_stage_sound` |
 | degree-2 sumcheck to one point | `2n / 2^320` | not proved for this instance; a hypothesis (`link`) of `wrap_two_stage_sound` |
-| bridge: false counts versus the linear form | `(320 * 2^l2 - 1) / abs(Ext5)` | Lean: `bridge_bad_challenges_le`, `bridge_sound` (any integral domain; the Ext5 instance is not in the development) |
+| bridge: false counts versus the linear form | `(320 * 2^l2 - 1) / abs(Ext5)` | Lean: `bridge_bad_challenges_le`, `bridge_sound` for any integral domain, instantiated at Fp61 (`bridge_bad_challenges_le_fp61`); the Ext5 instance the implementation needs is not in the development |
 | bridge: true counts give the true GF(2^320) value | 0 | Lean: `bridge_parities`, `xorComb_coord`, `count_eq_of_mod_eq` |
 | opening sumcheck, boolean zerocheck, tier folds | `O(n) / abs(Ext5)`, `3 * 2^-144` challenge space | not proved in Lean |
 | LaBRADOR commit-and-fold | see finding 1 | not proved in Lean |
@@ -186,6 +186,21 @@ should be assumed to work for GeneralFp columns.
   witness. Swapping the WHIR opening for a lattice opening would publish functions of the private
   state. A hiding outer layer (masking the first fold with rejection sampling or flooding, and
   blinding the tier evaluations) is not built.
+
+  What it would buy is measured (`--example guardrail_split`). A turn proof is 1406.6 KiB:
+
+  | part | KiB |
+  |---|---|
+  | WHIR opening, table 0 | 304.1 |
+  | WHIR opening, table 1 | 465.5 |
+  | WHIR opening, Libra masks | 294.7 |
+  | WHIR opening, inverse columns | 308.7 |
+  | WHIR commitments | 0.3 |
+  | PIOP transcript (sumchecks, evaluations, framing) | 33.2 |
+
+  97.6% of it is four separate openings. One hiding lattice opening of the four oracles stacked,
+  at today's 174 to 204 KiB, would make the turn about 210 to 240 KiB, six times smaller; under
+  64 KiB needs that opening under 30 KiB, which is the same ring redesign as above.
 * **The bridge is not private.** It sends counts in the clear. The private bridges
   (`prove_ring_switch` over HVZK WHIR, and the BitZ bridge) were not connected to the lattice
   commitment, for the same reason: with a non-hiding commitment there is nothing left to keep
