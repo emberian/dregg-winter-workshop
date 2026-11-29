@@ -52,7 +52,9 @@ theorem ThmOk.grow {s s' : Store} {th : Thm} (h : Grow s s') (ht : ThmOk s th) :
     fun a ha => ⟨h.tm _ (ht.axs a ha).1, fun x hx => h.tm x ((ht.axs a ha).2 x hx)⟩,
     fun d hd => by
       have := ht.defs d hd
-      cases d <;> exact h.tm _ this,
+      cases d
+      · exact ⟨h.tm _ this.1, this.2⟩
+      · exact h.tm _ this,
     ht.deriv⟩
 
 theorem ObjOk.grow {s s' : Store} (h : Grow s s') : {o : Obj} → ObjOk s o → ObjOk s' o
