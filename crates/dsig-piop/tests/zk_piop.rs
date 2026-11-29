@@ -186,3 +186,31 @@ fn distinct_witnesses_for_same_public_statement_produce_indistinguishable_unifor
     assert!(chi_square_two_sample(&sc_a, &sc_b) < 60.0, "sumcheck distributions differ");
     assert!(chi_square_two_sample(&ev_a, &ev_b) < 60.0, "column/helper eval distributions differ");
 }
+
+/// The proof bytes under a seeded rng, pinned by their Keccak-256: the box descriptor (one table
+/// size) and `detvpa_json` (32- and 64-row tables on LogUp buses, so its smaller tables' bus terms
+/// are lifted in the channel sumcheck). A prover change that keeps these digests changes nothing a
+/// proof carries; one that changes them must say why and re-pin.
+#[test]
+fn seeded_proof_bytes_are_pinned() {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let digest = |w: &dsig_piop::Witness<'_>, seed: u8| {
+        let (proof, _) = prove_zk(w, &mut XofRng::from_seed([seed; 32]), &mut Transcript::new(PROTOCOL)).unwrap();
+        verify_zk(&w.public_inputs(), &proof, &mut Transcript::new(PROTOCOL)).expect("honest proof verifies");
+        hex(&dsig_field::keccak::keccak256(&proof.to_bytes()))
+    };
+    let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
+    let vpa = load(DETVPA_CBOR, DETVPA_PIN);
+    let got = [
+        digest(&box_witness(&desc, &BOX_EDGES, &[0, 4, 9]), 11),
+        digest(&vpa_doc_witness(&vpa, r#"{"a":"secret"}"#, 6..12), 12),
+    ];
+    println!("seeded proof digests: {got:?}");
+    assert_eq!(
+        got,
+        [
+            "5ff58440cfd22782ce06c765771b1c23706dc82eb76844f8d06c58d454365d30",
+            "06162590f5a36d97fb5a35988f6474ee337c3aa0959ea58144077b206854b556",
+        ]
+    );
+}
