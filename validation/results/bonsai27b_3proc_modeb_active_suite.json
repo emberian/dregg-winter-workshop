@@ -1,0 +1,15 @@
+{
+"benchmark":"bonsai27b_3proc_modeb_active_suite",
+"tokens":2,
+"threads_per_process":2,
+"honest":{"wall_ms":[10969.0,15266.2],"cos_y":[0.9999814,0.9999825],"run_to_run_max_abs_dy":1.6405e-2},
+"caught":[
+{"class":"modeb_key","party":1,"deviation":"custodian uses a key share off by one in one coordinate, in its body share and its hint","real_checker":"rejects","real_outcome":"CUSTODIAN_ABORT exit codes [None, Some(101), Some(101), Some(101)]","weakened_check_disabled":"fingerprint","weakened_accepts":true,"weakened_tamper_fired":true,"weakened_max_abs_dy":1.1162e-2,"weakened_dy_above_honest_noise":false,"tooth":true},
+{"class":"modeb_msg","party":1,"deviation":"custodian sends next a message component off by one and encrypts it","real_checker":"rejects","real_outcome":"CUSTODIAN_ABORT exit codes [Some(0), None, Some(101), Some(101)]","weakened_check_disabled":"msg,freivalds,range","weakened_accepts":true,"weakened_tamper_fired":true,"weakened_max_abs_dy":2.6525e-2,"weakened_dy_above_honest_noise":true,"tooth":true},
+{"class":"modeb_body","party":1,"deviation":"custodian adds 2^20 to one entry of its body share","real_checker":"rejects","real_outcome":"CUSTODIAN_ABORT exit codes [None, Some(101), Some(101), Some(101)]","weakened_check_disabled":"fingerprint,freivalds,range","weakened_accepts":true,"weakened_tamper_fired":true,"weakened_max_abs_dy":1.6792e-2,"weakened_dy_above_honest_noise":true,"tooth":true},
+{"class":"modeb_miner","party":4,"deviation":"miner returns a product off by one in one entry, with the honest lift","real_checker":"rejects","real_outcome":"CUSTODIAN_ABORT exit codes [Some(0), None, Some(101), Some(101)]","weakened_check_disabled":"settle","weakened_accepts":true,"weakened_tamper_fired":true,"weakened_max_abs_dy":1.2314e-2,"weakened_dy_above_honest_noise":false,"tooth":true},
+{"class":"modeb_dec","party":1,"deviation":"custodian adds 16 Delta to one entry of its partial decryption","real_checker":"rejects","real_outcome":"CUSTODIAN_ABORT exit codes [Some(0), None, Some(101), Some(101)]","weakened_check_disabled":"fingerprint,freivalds","weakened_accepts":true,"weakened_tamper_fired":true,"weakened_max_abs_dy":4.1351e-3,"weakened_dy_above_honest_noise":false,"tooth":true}
+],
+"selective_failure_probe":{"deviation":"custodian adds k Delta / 8 to one entry of its partial decryption","weakened_check_disabled":"fingerprint","by_shift":[{"shift_eighths_of_delta":2,"real_checker_rejects":true,"weakened_accepted":8,"weakened_runs":8},{"shift_eighths_of_delta":3,"real_checker_rejects":true,"weakened_accepted":3,"weakened_runs":8},{"shift_eighths_of_delta":4,"real_checker_rejects":true,"weakened_accepted":0,"weakened_runs":8}],"tooth":true},
+"all_teeth":true
+}
