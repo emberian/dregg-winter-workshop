@@ -405,4 +405,207 @@ theorem mexec_sound (L : Layout) (amb : CrepState) (p : FStmt) (s : MSt)
       .ok (none, (mexec L p true s).toCrep amb L.base) :=
   (mexec_soundAt L amb p hwf s hs h).1
 
+/-! ## Completeness -/
+
+/-- The statement proved by induction: from an accepted state whose clock is within every loop
+bound, crepLang ends normally exactly when the unrolled run is accepted, and otherwise with
+`Error` or `TimeOut`. -/
+def ClassAt (L : Layout) (amb : CrepState) (p : FStmt) : Prop :=
+  ∀ (s : MSt) (r : Option CrepResult) (cs' : CrepState), s.Shaped L → s.ok = true →
+    p.Fits s.clock.toNat →
+    Crep.evaluate p.toCrep (s.toCrep amb L.base) = .ok (r, cs') →
+    ((mexec L p true s).ok = true ∧ r = none) ∨ r = some .Error ∨ r = some .TimeOut
+
+theorem mloop_classify (L : Layout) (amb : CrepState) (c : FExp) (b : FStmt) (hc : c.WF L)
+    (hsound : SoundAt L amb b) (ihb : ClassAt L amb b) :
+    ∀ (n : Nat) (s : MSt) (r : Option CrepResult) (cs' : CrepState), s.Shaped L → s.ok = true →
+      s.clock.toNat ≤ n → b.Fits s.clock.toNat →
+      Crep.evaluate (.While c.toCrep b.toCrep) (s.toCrep amb L.base) = .ok (r, cs') →
+      ((mloop L c (mexec L b) n true s).ok = true ∧ r = none) ∨
+        r = some .Error ∨ r = some .TimeOut := by
+  intro n
+  induction n with
+  | zero =>
+    intro s r cs' hs hok hn _ h
+    rw [evaluate_while] at h
+    by_cases hd : (c.eval L s).2 = true
+    · simp only [eval_defined L amb s hs c hc hd] at h
+      by_cases hz : (c.eval L s).1 = 0
+      · simp only [hz, beq_self_eq_true, ↓reduceIte] at h
+        cases h
+        exact .inl ⟨by rw [mloop_zero]; simp [hok, hd, hz], rfl⟩
+      · have hne : ((c.eval L s).1 == 0) = false := by simpa using hz
+        have hcn : ((s.toCrep amb L.base).clock == 0) = true := by
+          simp only [MSt.toCrep, beq_iff_eq]; omega
+        simp only [hne, hcn, Bool.false_eq_true, ↓reduceIte] at h
+        cases h
+        exact .inr (.inr rfl)
+    · simp only [eval_undefined L amb s hs c hc (by simpa using hd)] at h
+      cases h
+      exact .inr (.inl rfl)
+  | succ n ih =>
+    intro s r cs' hs hok hn hfit h
+    rw [evaluate_while] at h
+    by_cases hd : (c.eval L s).2 = true
+    · simp only [eval_defined L amb s hs c hc hd] at h
+      by_cases hz : (c.eval L s).1 = 0
+      · simp only [hz, beq_self_eq_true, ↓reduceIte] at h
+        cases h
+        refine .inl ⟨?_, rfl⟩
+        rw [mloop_succ_exit L c _ (mexec_disabled L b) n s hz]
+        simp [hok, hd]
+      · have hne : ((c.eval L s).1 == 0) = false := by simpa using hz
+        by_cases hck : s.clock = 0
+        · have hcn : ((s.toCrep amb L.base).clock == 0) = true := by
+            simp [MSt.toCrep, hck]
+          simp only [hne, hcn, Bool.false_eq_true, ↓reduceIte] at h
+          cases h
+          exact .inr (.inr rfl)
+        · have hck' : s.clock.toNat ≠ 0 := fun e => hck (BitVec.eq_of_toNat_eq e)
+          have hcn : ((s.toCrep amb L.base).clock == 0) = false := by
+            simpa [MSt.toCrep] using hck'
+          have hdec := decClock_toCrep amb L.base s (s.ok && (c.eval L s).2 && (s.clock != 0)) hck
+          have e1 := toNat_sub_one _ hck
+          have hok1 : (s.ok && (c.eval L s).2 && (s.clock != 0)) = true := by
+            have hb : (s.clock != 0) = true := bne_iff_ne.mpr hck
+            rw [hok, hd, hb]; rfl
+          simp only [hne, hcn, Bool.false_eq_true, ↓reduceIte, hdec] at h
+          rw [mloop_succ_live L c _ n s hz]
+          cases h1 : Crep.evaluate b.toCrep
+              (MSt.toCrep amb L.base { s with ok := s.ok && (c.eval L s).2 && (s.clock != 0), clock := s.clock - 1 }) with
+          | error m => rw [h1] at h; cases h
+          | ok q =>
+            obtain ⟨r1, cs1⟩ := q
+            rw [h1] at h
+            have hfit1 : b.Fits ({ s with ok := s.ok && (c.eval L s).2 && (s.clock != 0), clock := s.clock - 1 } : MSt).clock.toNat :=
+              FStmt.Fits.mono (by simp only [e1]; omega) b hfit
+            rcases ihb { s with ok := s.ok && (c.eval L s).2 && (s.clock != 0), clock := s.clock - 1 } r1 cs1 hs hok1 hfit1 h1 with ⟨okb, rfl⟩ | rfl | rfl
+            · obtain ⟨eb, cb⟩ := hsound { s with ok := s.ok && (c.eval L s).2 && (s.clock != 0), clock := s.clock - 1 } hs okb
+              rw [eb] at h1
+              cases h1
+              simp only at h
+              rw [fixClock_of_le (by simpa [MSt.toCrep] using cb)] at h
+              simp only [e1] at cb
+              rcases ih (mexec L b true { s with ok := s.ok && (c.eval L s).2 && (s.clock != 0), clock := s.clock - 1 }) r cs' (mexec_shaped L b true { s with ok := s.ok && (c.eval L s).2 && (s.clock != 0), clock := s.clock - 1 } hs) okb (by omega)
+                  (FStmt.Fits.mono (by omega) b hfit) h with ⟨okw, rfl⟩ | hr | hr
+              · exact .inl ⟨okw, rfl⟩
+              · exact .inr (.inl hr)
+              · exact .inr (.inr hr)
+            · simp only at h; cases h; exact .inr (.inl rfl)
+            · simp only at h; cases h; exact .inr (.inr rfl)
+    · simp only [eval_undefined L amb s hs c hc (by simpa using hd)] at h
+      cases h
+      exact .inr (.inl rfl)
+
+theorem mexec_classAt (L : Layout) (amb : CrepState) : ∀ p : FStmt, p.WF L → ClassAt L amb p := by
+  intro p
+  induction p with
+  | skip =>
+    intro _ s r cs' _ hok _ h
+    rw [FStmt.toCrep, evaluate_skip] at h
+    cases h
+    exact .inl ⟨hok, rfl⟩
+  | assign i e =>
+    intro hwf s r cs' hs hok _ h
+    have hi : i < s.vars.length := by rw [hs.1]; exact hwf.1
+    simp only [FStmt.toCrep, evaluate_assign] at h
+    by_cases hd : (e.eval L s).2 = true
+    · simp only [eval_defined L amb s hs e hwf.2 hd, lookup_var amb L.base s i hi] at h
+      cases h
+      exact .inl ⟨by simp [mexec, hok, hd], rfl⟩
+    · simp only [eval_undefined L amb s hs e hwf.2 (by simpa using hd)] at h
+      cases h
+      exact .inr (.inl rfl)
+  | store a v =>
+    intro hwf s r cs' hs hok _ h
+    simp only [FStmt.toCrep, evaluate_store] at h
+    by_cases hda : (a.eval L s).2 = true
+    · by_cases hdv : (v.eval L s).2 = true
+      · simp only [eval_defined L amb s hs a hwf.1 hda, eval_defined L amb s hs v hwf.2 hdv] at h
+        by_cases hf : (selLoad s.mem L.base (a.eval L s).1).2 = true
+        · have hmem : (a.eval L s).1 ∈ addrsFrom L.base s.mem.length := by
+            have := contains_addrsFrom s.mem L.base (a.eval L s).1
+            rw [hf] at this
+            simpa using this
+          simp [memStoreWord, MSt.toCrep, hmem] at h
+          exact .inl ⟨by simp [mexec, hok, hda, hdv, hf], h.1.symm⟩
+        · have hmem : (a.eval L s).1 ∉ addrsFrom L.base s.mem.length := by
+            have := contains_addrsFrom s.mem L.base (a.eval L s).1
+            rw [Bool.not_eq_true] at hf
+            rw [hf] at this
+            simpa using this
+          simp [memStoreWord, MSt.toCrep, hmem] at h
+          exact .inr (.inl h.1.symm)
+      · simp only [eval_defined L amb s hs a hwf.1 hda,
+          eval_undefined L amb s hs v hwf.2 (by simpa using hdv)] at h
+        cases h
+        exact .inr (.inl rfl)
+    · simp only [eval_undefined L amb s hs a hwf.1 (by simpa using hda)] at h
+      cases h
+      exact .inr (.inl rfl)
+  | seq a b iha ihb =>
+    intro hwf s r cs' hs hok hfit h
+    simp only [FStmt.toCrep, evaluate_seq] at h
+    cases h1 : Crep.evaluate a.toCrep (s.toCrep amb L.base) with
+    | error m => rw [h1] at h; cases h
+    | ok q =>
+      obtain ⟨r1, cs1⟩ := q
+      rw [h1] at h
+      rcases iha hwf.1 s r1 cs1 hs hok hfit.1 h1 with ⟨oka, rfl⟩ | rfl | rfl
+      · obtain ⟨ea, ca⟩ := mexec_soundAt L amb a hwf.1 s hs oka
+        rw [ea] at h1
+        cases h1
+        simp only at h
+        rw [fixClock_of_le (by simpa [MSt.toCrep] using ca)] at h
+        rcases ihb hwf.2 (mexec L a true s) r cs' (mexec_shaped L a true s hs) oka
+            (FStmt.Fits.mono ca b hfit.2) h with ⟨okb, rfl⟩ | hr | hr
+        · exact .inl ⟨okb, rfl⟩
+        · exact .inr (.inl hr)
+        · exact .inr (.inr hr)
+      · simp only at h; cases h; exact .inr (.inl rfl)
+      · simp only at h; cases h; exact .inr (.inr rfl)
+  | ite c t e iht ihe =>
+    intro hwf s r cs' hs hok hfit h
+    simp only [FStmt.toCrep, evaluate_if] at h
+    by_cases hd : (c.eval L s).2 = true
+    · simp only [eval_defined L amb s hs c hwf.1 hd] at h
+      have hok0 : (s.ok && (c.eval L s).2) = true := by simp [hok, hd]
+      by_cases hz : (c.eval L s).1 = 0
+      · have hnz : ((c.eval L s).1 != 0) = false := by simpa using hz
+        simp only [hnz, Bool.false_eq_true, ↓reduceIte] at h
+        rw [mexec_ite_zero L c t e s hz]
+        exact ihe hwf.2.2 { s with ok := s.ok && (c.eval L s).2 } r cs' hs hok0 hfit.2 h
+      · have hnz : ((c.eval L s).1 != 0) = true := by simpa using hz
+        simp only [hnz, ↓reduceIte] at h
+        rw [mexec_ite_nonzero L c t e s hz]
+        exact iht hwf.2.1 { s with ok := s.ok && (c.eval L s).2 } r cs' hs hok0 hfit.1 h
+    · simp only [eval_undefined L amb s hs c hwf.1 (by simpa using hd)] at h
+      cases h
+      exact .inr (.inl rfl)
+  | «while» n c b ihb =>
+    intro hwf s r cs' hs hok hfit h
+    exact mloop_classify L amb c b hwf.1 (mexec_soundAt L amb b hwf.2) (ihb hwf.2) n s r cs' hs hok
+      hfit.1 hfit.2 h
+
+/-- From an accepted state whose clock is within every loop bound, crepLang ends normally and the
+unrolled run is accepted, or crepLang ends with `Error` or `TimeOut`. -/
+theorem mexec_classify (L : Layout) (amb : CrepState) (p : FStmt) (s : MSt)
+    (hwf : p.WF L) (hs : s.Shaped L) (hok : s.ok = true) (hfit : p.Fits s.clock.toNat)
+    (r : Option CrepResult) (cs' : CrepState)
+    (h : Crep.evaluate p.toCrep (s.toCrep amb L.base) = .ok (r, cs')) :
+    ((mexec L p true s).ok = true ∧ r = none) ∨ r = some .Error ∨ r = some .TimeOut :=
+  mexec_classAt L amb p hwf s r cs' hs hok hfit h
+
+/-- Completeness: a normal crepLang evaluation whose initial clock is within every loop bound
+is accepted by the unrolled semantics. -/
+theorem mexec_complete (L : Layout) (amb : CrepState) (p : FStmt) (s : MSt)
+    (hwf : p.WF L) (hs : s.Shaped L) (hok : s.ok = true) (hfit : p.Fits s.clock.toNat)
+    (cs' : CrepState)
+    (h : Crep.evaluate p.toCrep (s.toCrep amb L.base) = .ok (none, cs')) :
+    (mexec L p true s).ok = true := by
+  rcases mexec_classify L amb p s hwf hs hok hfit none cs' h with ⟨okp, _⟩ | hr | hr
+  · exact okp
+  · cases hr
+  · cases hr
+
 end PanZk.Compile
