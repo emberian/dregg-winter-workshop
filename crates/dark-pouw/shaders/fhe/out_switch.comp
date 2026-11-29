@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// The two pointwise steps of the fused output switch (`mod_down_to_q0`, `switch_q0_to_out`), coefficient domain.
+//   OP_DELTA   c[g] = t [u t^-1]_{P q_1} mod q_0 from the residues a[g] (mod P) and b[g] (mod q_1): CRT
+//              v = a' + P h with a' = [a t^-1]_P and h = [(b t^-1 - a') P^-1]_{q_1}, centered by subtracting
+//              P q_1 when v > P q_1 / 2, then times t.
+//   OP_SWITCH  b[g] = -t q_0^-1 [q_out t^-1 a[g]]_{q_0} mod q_out, as a canonical (non-Montgomery) residue.
+// Constants k[] are Montgomery residues of the modulus they multiply in:
+//   OP_DELTA:  k0 = t^-1 (P), k1 = t^-1 (q_1), k2 = P^-1 (q_1), k3 = P (q_0), k4 = P q_1 (q_0), k5 = t (q_0),
+//              k6, k7 = high and low words of floor(P q_1 / 2)
+//   OP_SWITCH: k0 = q_out t^-1 (q_0), k1 = -t q_0^-1 (q_out)
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+#define OP_DELTA 0u
+#define OP_SWITCH 1u
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer A { uint64_t a[]; };
+layout(set = 0, binding = 1) buffer B { uint64_t b[]; };
+layout(set = 0, binding = 2) writeonly buffer C { uint64_t c[]; };
+layout(set = 0, binding = 3) readonly buffer Tab { uint64_t tab[]; };
+layout(push_constant) uniform Push {
+    uint op;
+    uint count;
+    uint gx;
+    uint pb0; // q_0
+    uint pb1; // q_1
+    uint pbp; // P
+    uint pbo; // q_out
+    uint pad;
+    uint64_t k[8];
+} pc;
+
+void main() {
+    uint g = LINEAR_ID(pc.gx, 64u);
+    if (g >= pc.count) {
+        return;
+    }
+    uint64_t q0 = tab[pc.pb0 + TAB_P], mu0 = tab[pc.pb0 + TAB_MU];
+    if (pc.op == OP_DELTA) {
+        uint64_t q1 = tab[pc.pb1 + TAB_P], mu1 = tab[pc.pb1 + TAB_MU];
+        uint64_t pp = tab[pc.pbp + TAB_P], mup = tab[pc.pbp + TAB_MU];
+        uint64_t r20 = tab[pc.pb0 + TAB_R2], r21 = tab[pc.pb1 + TAB_R2];
+        uint64_t aa = redc(0ul, montmul(a[g], pc.k[0], pp, mup), pp, mup);
+        uint64_t bb = montmul(b[g], pc.k[1], q1, mu1);
+        uint64_t h = redc(0ul, montmul(submod(bb, montmul(aa, r21, q1, mu1), q1), pc.k[2], q1, mu1), q1, mu1);
+        uint64_t v = addmod(montmul(aa, r20, q0, mu0), montmul(montmul(h, r20, q0, mu0), pc.k[3], q0, mu0), q0);
+        uint64_t hi, lo;
+        mul128(pp, h, hi, lo);
+        uint64_t lo2 = lo + aa;
+        hi += lo2 < lo ? 1ul : 0ul;
+        if (hi > pc.k[6] || (hi == pc.k[6] && lo2 > pc.k[7])) {
+            v = submod(v, pc.k[4], q0);
+        }
+        c[g] = montmul(v, pc.k[5], q0, mu0);
+    } else {
+        uint64_t qo = tab[pc.pbo + TAB_P], muo = tab[pc.pbo + TAB_MU];
+        bool neg;
+        uint64_t mag;
+        centered(montmul(a[g], pc.k[0], q0, mu0), q0, mu0, neg, mag);
+        uint64_t r = montmul(from_signed(neg, mag, qo, muo, tab[pc.pbo + TAB_R2]), pc.k[1], qo, muo);
+        b[g] = redc(0ul, r, qo, muo);
+    }
+}

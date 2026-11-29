@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Key inner product with R-sized keys on k R elements, under the slot rotation sigma^rot (`ks_acc_rkey`):
+// point g = blk 18 n + l n + x reads its digits at src = blk 18 n + ((l + rot) mod 18) n + x and the key at
+// r = l n + x.
+//   mode 0:  u0[g] (+)= (d0[src] kb0[r] + d1[src] kb1[r]) 2^-64 mod p,   u1[g] likewise with ka0, ka1
+//   mode 1:  u0[g] += d0[src] mod p                                       (the rotated copy sigma^rot(d_0))
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer D0 { uint64_t d0[]; };
+layout(set = 0, binding = 1) readonly buffer D1 { uint64_t d1[]; };
+layout(set = 0, binding = 2) readonly buffer KB0 { uint64_t kb0[]; };
+layout(set = 0, binding = 3) readonly buffer KB1 { uint64_t kb1[]; };
+layout(set = 0, binding = 4) readonly buffer KA0 { uint64_t ka0[]; };
+layout(set = 0, binding = 5) readonly buffer KA1 { uint64_t ka1[]; };
+layout(set = 0, binding = 6) buffer U0 { uint64_t u0[]; };
+layout(set = 0, binding = 7) buffer U1 { uint64_t u1[]; };
+layout(set = 0, binding = 8) readonly buffer Tab { uint64_t tab[]; };
+layout(push_constant) uniform Push {
+    uint count;
+    uint gx;
+    uint pb;
+    uint n;
+    uint rot;
+    uint first;
+    uint mode;
+} pc;
+
+uint64_t dot2(uint64_t x0, uint64_t y0, uint64_t x1, uint64_t y1, uint64_t p, uint64_t mu) {
+    uint64_t hi = 0ul, lo = 0ul;
+    mac128(hi, lo, x0, y0);
+    mac128(hi, lo, x1, y1);
+    return redc(hi, lo, p, mu);
+}
+
+void main() {
+    uint g = LINEAR_ID(pc.gx, 64u);
+    if (g >= pc.count) {
+        return;
+    }
+    uint rl = 18u * pc.n;
+    uint blk = g / rl, r = g - blk * rl;
+    uint l = r / pc.n, x = r - l * pc.n;
+    uint ls = l + pc.rot;
+    ls = ls >= 18u ? ls - 18u : ls;
+    uint src = blk * rl + ls * pc.n + x;
+    uint64_t p = tab[pc.pb + TAB_P], mu = tab[pc.pb + TAB_MU];
+    if (pc.mode == 1u) {
+        u0[g] = addmod(u0[g], d0[src], p);
+        return;
+    }
+    uint64_t x0 = d0[src], x1 = d1[src];
+    uint64_t s0 = dot2(x0, kb0[r], x1, kb1[r], p, mu), s1 = dot2(x0, ka0[r], x1, ka1[r], p, mu);
+    if (pc.first != 0u) {
+        u0[g] = s0;
+        u1[g] = s1;
+    } else {
+        u0[g] = addmod(u0[g], s0, p);
+        u1[g] = addmod(u1[g], s1, p);
+    }
+}

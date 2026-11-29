@@ -14,12 +14,16 @@
 //! | `KsKey::a_rows` (XOF expansion of the key's `a` half) | `xof_a.comp`: the `a` half never crosses the bus and is never stored |
 //! | `ks_acc_r2key` | `ks_ip.comp` on tiles of rows, fed by `xof_a.comp` |
 //! | `relin_accumulate`, `relinearize` (`HybridR2`) | [`GpuFhe::relin_accumulate`], [`GpuFhe::relinearize`] |
+//! | `relinearize_extract_rank` | `extract.comp` between the inner products and a rank-`r` `ModDown` |
+//! | `trace_w_rvec` (`ks_acc_rkey`, slot rotations) | `ks_ip_r.comp` with `R`-sized keys |
+//! | `relin_switch_out` (`mod_down_to_q0`, `switch_q0_to_out`) | `out_switch.comp` |
+//! | `lora_forward` (`HybridR2`) | [`GpuFhe::lora_forward`]: the whole server side, operands and keys on the device |
 //! | `tensor`, `tensor_rank` (`mod_gemm_abt` per prime and slot) | `gather.comp` + `gemm.comp`: 16 x 16 output tiles, operand chunks in workgroup memory |
 //!
 //! A device vector ([`DVec`]) is one RNS component of one ring element (or of an `RVec`), in the CPU layout.
 //! Each has its own allocation: the driver used for the measurements caps a single allocation at 2 GiB.
 
-use crate::c127_ctct_lora::{C127Ring, KeyShape, KsKey, RVecCt, Shape, DEG_W, L, RNS_PRIMES};
+use crate::c127_ctct_lora::{C127CtCt, C127Ring, KeyShape, KsKey, RVecCt, Shape, DEG_W, L, OUT, Q_OUT, RNS_PRIMES, TRACE_STEPS};
 use crate::vulkan_ffi::{GpuBuffer, PipeId, VkCompute};
 use crate::xof::ds;
 use std::collections::BTreeMap;
@@ -32,6 +36,9 @@ const SPV_KS_IP: &[u8] = include_bytes!("../shaders/fhe/ks_ip.spv");
 const SPV_XOF_A: &[u8] = include_bytes!("../shaders/fhe/xof_a.spv");
 const SPV_GATHER: &[u8] = include_bytes!("../shaders/fhe/gather.spv");
 const SPV_GEMM: &[u8] = include_bytes!("../shaders/fhe/gemm.spv");
+const SPV_EXTRACT: &[u8] = include_bytes!("../shaders/fhe/extract.spv");
+const SPV_KS_IP_R: &[u8] = include_bytes!("../shaders/fhe/ks_ip_r.spv");
+const SPV_OUT_SWITCH: &[u8] = include_bytes!("../shaders/fhe/out_switch.spv");
 
 /// Offsets inside one prime's table block (`shaders/fhe/common.glsl`).
 const TAB_NINV: usize = 3;
@@ -168,6 +175,9 @@ pub struct GpuFhe<'r> {
     p_xof: PipeId,
     p_gather: PipeId,
     p_gemm: PipeId,
+    p_extract: PipeId,
+    p_ip_r: PipeId,
+    p_out: PipeId,
     /// Freed device vectors by length, reused by [`Self::alloc`].
     pool: BTreeMap<usize, Vec<DVec>>,
     /// Rows of `n` points per key inner-product tile (XOF expansion followed by the inner product on the
@@ -192,10 +202,13 @@ impl<'r> GpuFhe<'r> {
         let p_xof = vk.add_pipeline(&spv_words(SPV_XOF_A), 1, 104)?;
         let p_gather = vk.add_pipeline(&spv_words(SPV_GATHER), 2, 24)?;
         let p_gemm = vk.add_pipeline(&spv_words(SPV_GEMM), 7, 28)?;
+        let p_extract = vk.add_pipeline(&spv_words(SPV_EXTRACT), 2, 16)?;
+        let p_ip_r = vk.add_pipeline(&spv_words(SPV_KS_IP_R), 9, 28)?;
+        let p_out = vk.add_pipeline(&spv_words(SPV_OUT_SWITCH), 4, 96)?;
         let t = tables(ring);
         let tab = vk.alloc(8 * t.len() as u64)?;
         vk.upload(&tab, as_bytes(&t))?;
-        Ok(Self { vk, ring, tab, p_ntt, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, a_tile: None, prof: Profile::default() })
+        Ok(Self { vk, ring, tab, p_ntt, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, p_extract, p_ip_r, p_out, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, a_tile: None, prof: Profile::default() })
     }
 
     pub fn device_name(&self) -> &str {
@@ -669,6 +682,238 @@ impl GpuFhe<'_> {
     }
 }
 
+/// An `R`-sized key-switching key on the device, both halves (`a` expanded there from the seed).
+pub struct DevRKey {
+    b: Vec<Vec<DVec>>,
+    a: Vec<Vec<DVec>>,
+}
+
+/// Every evaluation key of the `HybridR2` LoRA forward pass.
+pub struct DevKeys {
+    pub k_z: DevKey,
+    pub k_xz: DevKey,
+    /// `sigma^j` for `j` in `TRACE_STEPS`.
+    pub k_sigma: Vec<DevRKey>,
+}
+
+impl GpuFhe<'_> {
+    /// Uploads the `b` half of an `R`-sized key and expands its `a` half on the device.
+    pub fn upload_rkey(&mut self, key: &KsKey) -> Result<DevRKey, String> {
+        assert_eq!(key.shape, KeyShape::R);
+        let (mut b, mut a) = (Vec::with_capacity(L), Vec::with_capacity(L));
+        for (i, bi) in key.b.iter().enumerate() {
+            let (mut rb, mut ra) = (Vec::with_capacity(L + 1), Vec::with_capacity(L + 1));
+            for (j, bij) in bi.iter().enumerate() {
+                rb.push(self.upload(bij)?);
+                let v = self.alloc(self.ring.rlen())?;
+                self.expand_a(&key.seed_a, i, j, 0, DEG_W, &v)?;
+                ra.push(v);
+            }
+            b.push(rb);
+            a.push(ra);
+        }
+        Ok(DevRKey { b, a })
+    }
+
+    /// All keys of `fhe` (`RelinMode::HybridR2`); `resident_a` as in [`Self::upload_key`].
+    pub fn upload_keys(&mut self, fhe: &C127CtCt, resident_a: bool) -> Result<DevKeys, String> {
+        let k_z = self.upload_key(fhe.keys.k_z.as_ref().ok_or("the device path needs HybridR2 keys")?, resident_a)?;
+        let k_xz = self.upload_key(&fhe.keys.k_xz, resident_a)?;
+        let k_sigma = fhe.keys.k_sigma.iter().map(|k| self.upload_rkey(k)).collect::<Result<_, _>>()?;
+        Ok(DevKeys { k_z, k_xz, k_sigma })
+    }
+
+    pub fn free_keys(&mut self, keys: DevKeys) {
+        self.free_key(keys.k_z);
+        self.free_key(keys.k_xz);
+        for k in keys.k_sigma {
+            k.b.into_iter().chain(k.a).flatten().for_each(|v| self.free(v));
+        }
+    }
+
+    /// `u_c += <sigma^rot(digits), key_c>` on `k` `R` elements (`C127CtCt::ks_acc_rkey` with one key for every
+    /// element); `c1` is the polynomial the digits were taken from.
+    #[allow(clippy::too_many_arguments)]
+    fn ks_acc_rkey(&mut self, c1: &[DVec], digits: &[Vec<Option<DVec>>], rot: usize, key: &DevRKey, u: &DevQp, first: bool) -> Result<(), String> {
+        let n = self.ring.n;
+        let count = c1[0].len;
+        let (gx, groups) = Self::grid(count, 64);
+        for j in 0..=L {
+            let dig = |i: usize| digits[i][j].as_ref().unwrap_or(&c1[i]);
+            let push = Push::default().u32s(&[count as u32, gx, self.pb(j), n as u32, (rot % DEG_W) as u32, first as u32, 0]);
+            let bufs = [
+                &dig(0).buf, &dig(1).buf, &key.b[0][j].buf, &key.b[1][j].buf, &key.a[0][j].buf, &key.a[1][j].buf, &u[0][j].buf, &u[1][j].buf,
+                &self.tab,
+            ];
+            let ms = self.vk.run(self.p_ip_r, &bufs, &push.0, groups)?;
+            self.prof.add("ks_ip_r", ms);
+        }
+        Ok(())
+    }
+
+    /// `dst += sigma^rot(src)` modulo prime `j` on `R` elements (slot planes rotated left by `rot`).
+    fn rot_add(&mut self, j: usize, dst: &DVec, src: &DVec, rot: usize) -> Result<(), String> {
+        let (gx, groups) = Self::grid(dst.len, 64);
+        let push = Push::default().u32s(&[dst.len as u32, gx, self.pb(j), self.ring.n as u32, (rot % DEG_W) as u32, 0, 1]);
+        // Mode 1 reads binding 0 and updates binding 6; the others only need to be valid buffers.
+        let bufs = [&src.buf, &src.buf, &src.buf, &src.buf, &src.buf, &src.buf, &dst.buf, &src.buf, &self.tab];
+        let ms = self.vk.run(self.p_ip_r, &bufs, &push.0, groups)?;
+        self.prof.add("rot_add", ms);
+        Ok(())
+    }
+
+    /// `ct + sum_{s in steps} sigma^s(ct)` on `k` `R`-ciphertexts (`C127CtCt::add_automorphisms`).
+    fn add_automorphisms(&mut self, ct: &DevRVec, steps: &[usize], keys: &DevKeys, t: u64) -> Result<DevRVec, String> {
+        let shape = Shape::RVec(ct.k);
+        let digits = self.mod_up(&ct.a, shape)?;
+        let u = self.alloc_qp(shape.len(self.ring))?;
+        for (idx, &st) in steps.iter().enumerate() {
+            let ki = TRACE_STEPS.iter().position(|&s| s == st).expect("no key for this automorphism");
+            self.ks_acc_rkey(&ct.a, &digits, st, &keys.k_sigma[ki], &u, idx == 0)?;
+        }
+        self.free_digits(digits);
+        let ks = self.mod_down_pair(u, shape, t)?;
+        let (mut b, mut a) = (Vec::with_capacity(L), Vec::with_capacity(L));
+        let [ks0, ks1] = ks;
+        for (j, (k0, k1)) in ks0.into_iter().zip(ks1).enumerate() {
+            let (ob, oa) = (self.copy(&ct.b[j])?, self.copy(&ct.a[j])?);
+            for &st in steps {
+                self.rot_add(j, &ob, &ct.b[j], st)?;
+            }
+            self.add_assign(j, &ob, &k0)?;
+            self.add_assign(j, &oa, &k1)?;
+            self.free(k0);
+            self.free(k1);
+            b.push(ob);
+            a.push(oa);
+        }
+        Ok(DevRVec { k: ct.k, b, a })
+    }
+
+    /// Trace over `W` of `k` `R`-ciphertexts: three hoisted key-switch passes (`C127CtCt::trace_w_rvec`).
+    pub fn trace_w_rvec(&mut self, ct: &DevRVec, keys: &DevKeys, t: u64) -> Result<DevRVec, String> {
+        let s1 = self.add_automorphisms(ct, &[9], keys, t)?;
+        let s2 = self.add_automorphisms(&s1, &[3, 6], keys, t)?;
+        self.free_rvec(s1);
+        let s3 = self.add_automorphisms(&s2, &[1, 2], keys, t)?;
+        self.free_rvec(s2);
+        Ok(s3)
+    }
+
+    /// The first `r` `Z`-coefficients of an `R2` component as `r` `R` elements (`C127Ring::extract_cols`).
+    fn extract_cols(&mut self, j: usize, v: &DVec, r: usize) -> Result<DVec, String> {
+        let (n, rl) = (self.ring.n, self.ring.rlen());
+        let zc = self.copy(v)?;
+        self.ntt("ntt_rows", j, &zc, false, true)?;
+        let out = self.alloc(r * rl)?;
+        let (gx, groups) = Self::grid(r * rl, 64);
+        let push = Push::default().u32s(&[n as u32, rl as u32, (r * rl) as u32, gx]);
+        let ms = self.vk.run(self.p_extract, &[&zc.buf, &out.buf], &push.0, groups)?;
+        self.prof.add("extract", ms);
+        self.free(zc);
+        Ok(out)
+    }
+
+    /// Rank-`r` relinearization of a stage-1 tensor; consumes `c01` and `c23`
+    /// (`C127CtCt::relinearize_extract_rank`).
+    pub fn relinearize_extract_rank(&mut self, c01: [Vec<DVec>; 2], c23: [Vec<DVec>; 2], r: usize, keys: &DevKeys, t: u64) -> Result<DevRVec, String> {
+        let u = self.relin_accumulate(&c23[0], &c23[1], &keys.k_z, &keys.k_xz)?;
+        c23.into_iter().flatten().for_each(|v| self.free(v));
+        let mut ur: DevQp = Default::default();
+        for (dst, uc) in ur.iter_mut().zip(u) {
+            for (j, v) in uc.into_iter().enumerate() {
+                dst.push(self.extract_cols(j, &v, r)?);
+                self.free(v);
+            }
+        }
+        let ks = self.mod_down_pair(ur, Shape::RVec(r), t)?;
+        for (dc, kc) in c01.iter().zip(ks) {
+            for (j, v) in kc.into_iter().enumerate() {
+                self.add_assign(j, &dc[j], &v)?;
+                self.free(v);
+            }
+        }
+        let [b, a] = c01;
+        Ok(DevRVec { k: r, b, a })
+    }
+
+    /// Final relinearization fused with the output switch; consumes the stage-2 tensor and returns the two
+    /// components modulo `q_out` in the coefficient domain, canonical (`C127CtCt::relin_switch_out`, `OutCt::d`).
+    pub fn relin_switch_out(&mut self, c: [Vec<DVec>; 4], keys: &DevKeys, t: u64) -> Result<[DVec; 2], String> {
+        let ring = self.ring;
+        let (q0, q1, p) = (RNS_PRIMES[0], RNS_PRIMES[1], RNS_PRIMES[L]);
+        let (c0, c1, cp) = (ring.pr[0].ctx(), ring.pr[1].ctx(), ring.pr[L].ctx());
+        let u = self.relin_accumulate(&c[2], &c[3], &keys.k_z, &keys.k_xz)?;
+        for (uc, cc) in u.iter().zip(&c[..2]) {
+            for j in 0..L {
+                let pr = &ring.pr[j];
+                self.mul_add_assign(j, &uc[j], &cc[j], pr.ctx().to_mont(p % pr.p))?;
+            }
+        }
+        c.into_iter().flatten().for_each(|v| self.free(v));
+        let pq1 = p as u128 * q1 as u128;
+        let half = pq1 / 2;
+        let k_delta = [
+            cp.to_mont(invmod(t % p, p)),
+            c1.to_mont(invmod(t % q1, q1)),
+            c1.to_mont(invmod(p % q1, q1)),
+            c0.to_mont(p % q0),
+            c0.to_mont((pq1 % q0 as u128) as u64),
+            c0.to_mont(t % q0),
+            (half >> 64) as u64,
+            half as u64,
+        ];
+        let inv = c0.to_mont(invmod((pq1 % q0 as u128) as u64, q0));
+        let co = ring.pr[OUT].ctx();
+        let k_switch = [
+            c0.to_mont(mulmod(Q_OUT % q0, invmod(t % q0, q0), q0)),
+            co.to_mont(mulmod(Q_OUT - t % Q_OUT, invmod(q0 % Q_OUT, Q_OUT), Q_OUT)),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let mut out = Vec::with_capacity(2);
+        for uc in u {
+            let [v0, r1, rp]: [DVec; 3] = uc.try_into().map_err(|_| "accumulator shape")?;
+            self.inv(1, Shape::R2, &r1)?;
+            self.inv(L, Shape::R2, &rp)?;
+            let delta = self.alloc(rp.len)?;
+            let (gx, groups) = Self::grid(rp.len, 64);
+            let head = |op: u32, me: &Self| [op, rp.len as u32, gx, me.pb(0), me.pb(1), me.pb(L), me.pb(OUT), 0];
+            let push = Push::default().u32s(&head(0, self)).u64s(&k_delta);
+            let ms = self.vk.run(self.p_out, &[&rp.buf, &r1.buf, &delta.buf, &self.tab], &push.0, groups)?;
+            self.prof.add("out_switch", ms);
+            self.inv(0, Shape::R2, &v0)?;
+            self.pointwise("md_fin", OP_MD_FIN, &v0, &delta, 0, 0, [inv, 0])?;
+            // The switch writes binding 1; `delta` is reused as its output.
+            let push = Push::default().u32s(&head(1, self)).u64s(&k_switch);
+            let ms = self.vk.run(self.p_out, &[&v0.buf, &delta.buf, &rp.buf, &self.tab], &push.0, groups)?;
+            self.prof.add("out_switch", ms);
+            self.free(v0);
+            self.free(r1);
+            self.free(rp);
+            out.push(delta);
+        }
+        out.try_into().map_err(|_| "two components".to_string())
+    }
+
+    /// The server side of the encrypted rank-`r` LoRA `X A B` (`C127CtCt::lora_forward`, `HybridR2`): stage-1
+    /// tensor, rank-`r` relinearization, trace, stage-2 tensor, fused relinearization and output switch, with
+    /// nothing returning to the host in between.
+    pub fn lora_forward(&mut self, ct_x: &DevRVec, ct_a: &DevRVec, ct_b: &DevRVec, r: usize, keys: &DevKeys, t: u64) -> Result<[DVec; 2], String> {
+        let (c01, c23) = self.tensor_rank(ct_x, ct_a, r)?;
+        let left = self.relinearize_extract_rank(c01, c23, r, keys, t)?;
+        let traced = self.trace_w_rvec(&left, keys, t)?;
+        self.free_rvec(left);
+        let tc = self.tensor(&traced, ct_b)?;
+        self.free_rvec(traced);
+        self.relin_switch_out(tc, keys, t)
+    }
+}
+
 fn mulmod(a: u64, b: u64, m: u64) -> u64 {
     ((a as u128 * b as u128) % m as u128) as u64
 }
@@ -824,6 +1069,8 @@ pub mod gate {
         pub fhe: C127CtCt<'r>,
         pub ct_x: RVecCt,
         pub ct_a: RVecCt,
+        /// The stage-2 right operand (`k = r`).
+        pub ct_b: RVecCt,
         pub r: usize,
         pub tc: TensorCt,
     }
@@ -844,11 +1091,13 @@ pub mod gate {
                 })
                 .collect()
         };
-        let (x, a) = (gen(sh.t_tok * sh.k_in), gen(sh.k_in * sh.r));
+        let (x, a, b) = (gen(sh.t_tok * sh.k_in), gen(sh.k_in * sh.r), gen(sh.r * sh.n_out));
+        fhe.check_noise(&sh);
         let ct_x = fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds);
         let ct_a = fhe.encrypt(&fhe.encode_a(&a, &sh), sh.k1, &seeds);
+        let ct_b = fhe.encrypt(&fhe.encode_b(&b, &sh), sh.r, &seeds);
         let tc = fhe.tensor(&ct_x, &ct_a);
-        Fixture { fhe, ct_x, ct_a, r: sh.r, tc }
+        Fixture { fhe, ct_x, ct_a, ct_b, r: sh.r, tc }
     }
 
     /// Step 4: the stage tensors (`gather.comp`, `gemm.comp`) against `C127CtCt::tensor` and
@@ -887,6 +1136,64 @@ pub mod gate {
         free_all(g, c.into_iter().flatten());
         g.free_rvec(dx);
         g.free_rvec(da);
+        Ok(())
+    }
+
+    fn check_rvec(g: &mut GpuFhe, rep: &mut Report, name: &str, dev: &DevRVec, cpu: &RVecCt) -> Result<(), String> {
+        for j in 0..L {
+            rep.check(format!("{name} b prime {j}"), &g.download(&dev.b[j])?, &cpu.b[j]);
+            rep.check(format!("{name} a prime {j}"), &g.download(&dev.a[j])?, &cpu.a[j]);
+        }
+        Ok(())
+    }
+
+    /// The whole `HybridR2` LoRA forward pass, stage by stage and end to end, against `C127CtCt`:
+    /// `relinearize_extract_rank`, `trace_w_rvec`, `relin_switch_out`, and [`GpuFhe::lora_forward`] against the
+    /// CPU's downloadable output ciphertext. Tooth: one coefficient of one trace key off by one.
+    pub fn lora(g: &mut GpuFhe, fx: &Fixture, rep: &mut Report) -> Result<(), String> {
+        let (fhe, t) = (&fx.fhe, fx.fhe.t());
+        let keys = g.upload_keys(fhe, true)?;
+        let (dx, da, db) = (g.upload_rvec(&fx.ct_x)?, g.upload_rvec(&fx.ct_a)?, g.upload_rvec(&fx.ct_b)?);
+        // Stage by stage, each device stage fed by the previous device stage.
+        let cpu_left = fhe.relinearize_extract_rank(fhe.tensor_rank(&fx.ct_x, &fx.ct_a, fx.r));
+        let (c01, c23) = g.tensor_rank(&dx, &da, fx.r)?;
+        let left = g.relinearize_extract_rank(c01, c23, fx.r, &keys, t)?;
+        check_rvec(g, rep, "relinearize_extract_rank", &left, &cpu_left)?;
+        let cpu_traced = fhe.trace_w_rvec(&cpu_left);
+        let traced = g.trace_w_rvec(&left, &keys, t)?;
+        check_rvec(g, rep, "trace_w_rvec", &traced, &cpu_traced)?;
+        g.free_rvec(left);
+        let cpu_out = fhe.relin_switch_out(fhe.tensor(&cpu_traced, &fx.ct_b));
+        let tc = g.tensor(&traced, &db)?;
+        g.free_rvec(traced);
+        let out = g.relin_switch_out(tc, &keys, t)?;
+        for (comp, o) in out.iter().enumerate() {
+            rep.check(format!("relin_switch_out d{comp} (mod q_out, coefficients)"), &g.download(o)?, &cpu_out.d[comp]);
+        }
+        free_all(g, out);
+        // End to end in one call.
+        let out = g.lora_forward(&dx, &da, &db, fx.r, &keys, t)?;
+        for (comp, o) in out.iter().enumerate() {
+            rep.check(format!("lora_forward output d{comp}"), &g.download(o)?, &cpu_out.d[comp]);
+        }
+        free_all(g, out);
+        // Tooth: one coefficient of the sigma^9 trace key's b half (digit 0, prime 1) is off by one.
+        let kb = &fhe.keys.k_sigma[0].b[0][1];
+        let mut bad = kb.clone();
+        let pos = bad.len() / 2;
+        bad[pos] = if bad[pos] == 0 { 1 } else { bad[pos] - 1 };
+        g.write(&keys.k_sigma[0].b[0][1], &bad)?;
+        let out = g.lora_forward(&dx, &da, &db, fx.r, &keys, t)?;
+        let mut mism = 0;
+        for (comp, o) in out.iter().enumerate() {
+            mism += diff(&g.download(o)?, &cpu_out.d[comp]);
+        }
+        rep.tooth("wrong trace key (sigma^9, digit 0, prime 1, one coefficient off by one), seen at the output", mism);
+        free_all(g, out);
+        g.free_rvec(dx);
+        g.free_rvec(da);
+        g.free_rvec(db);
+        g.free_keys(keys);
         Ok(())
     }
 
@@ -1078,6 +1385,138 @@ pub mod bench {
     fn free_qp(g: &mut GpuFhe, u: DevQp) {
         let [u0, u1] = u;
         u0.into_iter().chain(u1).for_each(|v| g.free(v));
+    }
+
+    /// The `HybridR2` LoRA forward pass stage by stage and whole, CPU against device (operands and keys resident),
+    /// with the transfers a host-resident caller pays.
+    pub fn forward(mut g: Option<&mut GpuFhe>, fx: &Fixture, reps: usize) -> Result<Vec<Row>, String> {
+        let (fhe, t) = (&fx.fhe, fx.fhe.t());
+        let ring = fhe.ring;
+        let mut rows: Vec<Row> = Vec::new();
+        let mut push = |phase: &str, cpu: Option<f64>, gpu: Option<(f64, Vec<(&'static str, f64, u64)>)>, bytes: Option<usize>| {
+            let (gpu_ms, kernels) = gpu.map_or((None, Vec::new()), |(m, k)| (Some(m), k));
+            rows.push(Row { phase: phase.into(), cpu_ms: cpu, gpu_ms, bytes, kernels });
+        };
+        // CPU stages, each on the CPU output of the previous one.
+        let cpu_tc1 = |_: ()| fhe.tensor_rank(&fx.ct_x, &fx.ct_a, fx.r);
+        let c_t1 = best(reps, || drop(cpu_tc1(())));
+        let mut cpu_left = None;
+        let c_relin = {
+            let mut ins: Vec<_> = (0..reps).map(|_| cpu_tc1(())).collect();
+            best(reps, || cpu_left = Some(fhe.relinearize_extract_rank(ins.pop().unwrap())))
+        };
+        let cpu_left = cpu_left.unwrap();
+        let mut cpu_traced = None;
+        let c_trace = best(reps, || cpu_traced = Some(fhe.trace_w_rvec(&cpu_left)));
+        let cpu_traced = cpu_traced.unwrap();
+        let c_t2 = best(reps, || drop(fhe.tensor(&cpu_traced, &fx.ct_b)));
+        let c_out = {
+            let mut ins: Vec<_> = (0..reps).map(|_| fhe.tensor(&cpu_traced, &fx.ct_b)).collect();
+            best(reps, || drop(fhe.relin_switch_out(ins.pop().unwrap())))
+        };
+        let sh = crate::c127_ctct_lora::LoraShape::new(ring.n, ring.n, 18 * fx.ct_x.k, fx.r, 18 * ring.n);
+        let c_all = best(reps, || drop(fhe.lora_forward(&fx.ct_x, &fx.ct_a, &fx.ct_b, &sh)));
+        let Some(g) = g.as_deref_mut() else {
+            push("stage-1 tensor_rank", Some(c_t1), None, None);
+            push("relinearize_extract_rank", Some(c_relin), None, None);
+            push("trace_w_rvec", Some(c_trace), None, None);
+            push("stage-2 tensor", Some(c_t2), None, None);
+            push("relin_switch_out", Some(c_out), None, None);
+            push("lora_forward (server side, whole)", Some(c_all), None, None);
+            return Ok(rows);
+        };
+        g.prof = Profile::default();
+        let t0 = Instant::now();
+        let keys = g.upload_keys(fhe, true)?;
+        let key_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let kern: Vec<_> = g.prof.0.iter().map(|(k, v)| (*k, v.0, v.1)).collect();
+        let key_bytes = (2 * L * (L + 1) * ring.r2len() + 5 * L * (L + 1) * ring.rlen()) * 8;
+        push("upload all evaluation-key b halves, expand a halves on the device (once per key set)", None, Some((key_ms, kern)), Some(key_bytes));
+        let ct_bytes = |ct: &RVecCt| 2 * L * ct.k * ring.rlen() * 8;
+        let up = best_gpu(g, reps, |g| {
+            let cts = [g.upload_rvec(&fx.ct_x)?, g.upload_rvec(&fx.ct_a)?, g.upload_rvec(&fx.ct_b)?];
+            cts.into_iter().for_each(|c| g.free_rvec(c));
+            Ok(())
+        })?;
+        push("upload ct(X), ct(A), ct(B)", None, Some(up), Some(ct_bytes(&fx.ct_x) + ct_bytes(&fx.ct_a) + ct_bytes(&fx.ct_b)));
+        let (dx, da, db) = (g.upload_rvec(&fx.ct_x)?, g.upload_rvec(&fx.ct_a)?, g.upload_rvec(&fx.ct_b)?);
+        // Device stages, each on the device output of the previous one.
+        let gp = best_gpu(g, reps, |g| {
+            let (c01, c23) = g.tensor_rank(&dx, &da, fx.r)?;
+            c01.into_iter().chain(c23).flatten().for_each(|v| g.free(v));
+            Ok(())
+        })?;
+        push("stage-1 tensor_rank", Some(c_t1), Some(gp), None);
+        let mut left = None;
+        let mut best_relin = (f64::INFINITY, Vec::new());
+        for _ in 0..reps {
+            let (c01, c23) = g.tensor_rank(&dx, &da, fx.r)?;
+            if let Some(old) = left.take() {
+                g.free_rvec(old);
+            }
+            g.prof = Profile::default();
+            let t0 = Instant::now();
+            left = Some(g.relinearize_extract_rank(c01, c23, fx.r, &keys, t)?);
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            if ms < best_relin.0 {
+                best_relin = (ms, g.prof.0.iter().map(|(k, v)| (*k, v.0, v.1)).collect());
+            }
+        }
+        let left = left.unwrap();
+        push("relinearize_extract_rank", Some(c_relin), Some(best_relin), None);
+        let mut traced = None;
+        let gp = best_gpu(g, reps, |g| {
+            if let Some(old) = traced.replace(g.trace_w_rvec(&left, &keys, t)?) {
+                g.free_rvec(old);
+            }
+            Ok(())
+        })?;
+        let traced = traced.unwrap();
+        g.free_rvec(left);
+        push("trace_w_rvec", Some(c_trace), Some(gp), None);
+        let gp = best_gpu(g, reps, |g| {
+            let c = g.tensor(&traced, &db)?;
+            c.into_iter().flatten().for_each(|v| g.free(v));
+            Ok(())
+        })?;
+        push("stage-2 tensor", Some(c_t2), Some(gp), None);
+        let mut best_out = (f64::INFINITY, Vec::new());
+        for _ in 0..reps {
+            let c = g.tensor(&traced, &db)?;
+            g.prof = Profile::default();
+            let t0 = Instant::now();
+            let out = g.relin_switch_out(c, &keys, t)?;
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            out.into_iter().for_each(|v| g.free(v));
+            if ms < best_out.0 {
+                best_out = (ms, g.prof.0.iter().map(|(k, v)| (*k, v.0, v.1)).collect());
+            }
+        }
+        g.free_rvec(traced);
+        push("relin_switch_out", Some(c_out), Some(best_out), None);
+        let mut out = None;
+        let gp = best_gpu(g, reps, |g| {
+            if let Some(old) = out.replace(g.lora_forward(&dx, &da, &db, fx.r, &keys, t)?) {
+                old.into_iter().for_each(|v: DVec| g.free(v));
+            }
+            Ok(())
+        })?;
+        push("lora_forward (server side, whole)", Some(c_all), Some(gp), None);
+        let out = out.unwrap();
+        let down = best_gpu(g, reps, |g| {
+            for o in &out {
+                g.download(o)?;
+            }
+            Ok(())
+        })?;
+        push("download the output ciphertext (2 components, one word per coefficient)", None, Some(down), Some(2 * ring.r2len() * 8));
+        out.into_iter().for_each(|v| g.free(v));
+        g.free_rvec(dx);
+        g.free_rvec(da);
+        g.free_rvec(db);
+        g.free_keys(keys);
+        g.trim();
+        Ok(rows)
     }
 
     /// Runs every phase on the CPU and, when `g` is given, on the device. `key_switch = false` keeps only the

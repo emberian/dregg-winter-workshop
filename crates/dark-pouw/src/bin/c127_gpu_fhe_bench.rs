@@ -53,6 +53,7 @@ fn main() {
                 gate::key_switch(g, &fx.fhe, &fx.tc, &mut rep).expect("key-switch gate");
             }
             gate::tensors(g, &fx, &mut rep).expect("tensor gate");
+            gate::lora(g, &fx, &mut rep).expect("LoRA forward gate");
             for c in rep.checks.iter().filter(|c| c.mismatches != 0) {
                 println!("MISMATCH {:<60} {} of {} words", c.name, c.mismatches, c.len);
             }
@@ -68,7 +69,8 @@ fn main() {
             g.trim();
         }
     }
-    let rows = bench::run(g.as_mut(), &fx, reps, !tensor_only).expect("bench");
+    let mut rows = bench::run(g.as_mut(), &fx, reps, !tensor_only).expect("bench");
+    rows.extend(bench::forward(g.as_mut(), &fx, reps).expect("forward bench"));
     println!("{:<86} {:>10} {:>10} {:>8}", "phase (min of runs, ms)", "CPU", "device", "CPU/dev");
     for r in &rows {
         let ratio = match (r.cpu_ms, r.gpu_ms) {
