@@ -3,7 +3,9 @@
 //! initial + `4` terminal external rounds over `circ(2*M4, M4, M4, M4)`) and `R_P = 22` internal
 //! partial rounds, binding 50-byte [`Digest`]s (`6` canonical `Fp` limbs + 16-bit
 //! `TurboSHAKE256` tail tag over bytes `0..48`). Round constants are derived once from a
-//! fixed `TurboSHAKE256` [`XofRng`] domain seed and shared across native, MPC, and R1CS paths.
+//! fixed `TurboSHAKE256` [`XofRng`] domain seed and shared across native, MPC, and R1CS paths;
+//! `tests::round_constants_and_permutation_match_lean` checks them, and the permutation, against
+//! the Lean permutation (`Dsig.Emit.Guardrail.permute`) through the Lean-emitted KAT.
 
 use crate::Digest;
 use dsig_field::Fp;
@@ -418,5 +420,36 @@ mod tests {
         // Shared with the Lean permutation (`permuteKatOutput`).
         let head: Vec<u64> = a[..4].iter().map(|x| x.value()).collect();
         assert_eq!(head, [906882944078304346, 485323831055847716, 2135443702795363075, 887161628451085632]);
+    }
+
+    const LEAN_KAT: &str = include_str!("../tests/kat/clearing_r1cs.kat.txt");
+
+    fn lean_csv(s: &str) -> Vec<u64> {
+        s.split(',').map(|x| x.parse().unwrap()).collect()
+    }
+
+    /// The `poseidon2_rc` and `poseidon2_perm` records were computed by Lean
+    /// (`Dsig.Emit.Guardrail.roundConstants`, `permuteNat`, the permutation the guardrail
+    /// descriptors' S-box gates are written against). The XOF-derived constants must be that
+    /// list, in application order, and the permutation must reproduce every output limb.
+    #[test]
+    fn round_constants_and_permutation_match_lean() {
+        let rc = consts();
+        let rust: Vec<u64> =
+            rc.ext_init.iter().flatten().chain(rc.internal.iter()).chain(rc.ext_term.iter().flatten()).map(|x| x.value()).collect();
+        let records: Vec<&str> = LEAN_KAT.lines().filter(|l| l.starts_with("poseidon2_")).collect();
+        let lean_rc: Vec<&str> = records.iter().filter_map(|l| l.strip_prefix("poseidon2_rc ")).collect();
+        assert_eq!(lean_rc.len(), 1);
+        assert_eq!(rust, lean_csv(lean_rc[0]));
+        let mut perms = 0;
+        for l in records.iter().filter_map(|l| l.strip_prefix("poseidon2_perm ")) {
+            let (input, output) = l.split_once(' ').unwrap();
+            let input = lean_csv(input);
+            let mut s: [Fp; WIDTH] = core::array::from_fn(|i| Fp::from_canonical(input[i]).unwrap());
+            permute_fp(&mut s);
+            assert_eq!(s.map(|x| x.value()).to_vec(), lean_csv(output), "input {input:?}");
+            perms += 1;
+        }
+        assert!(perms >= 4, "{perms} permutation records");
     }
 }

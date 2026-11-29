@@ -73,7 +73,7 @@ after which the builders become Lean programs.
 | file:line | what | note |
 |---|---|---|
 | dsig-dark-coord/src/tape_loader.rs:20-22, 316-341 | pinned loader of the Lean clearing tape (`CLEARING_R1CS_PIN`) | it constructs `QuadRow`s from the pinned bytes; it is the tape IR's loader. When M1-M6 land, `proof.rs` + `tape_loader.rs` become the tape IR home under the same rules as `IR_HOME` |
-| dsig-dark-coord/src/poseidon2.rs:14-137 | native and MPC Poseidon2 | permutation evaluation, not rows. Same width, rate, S-box, rounds and matrices as `GuardrailDescriptor.lean`; constants come from a TurboSHAKE256 XOF stream (line 28) while Lean has 150 literals. The Rust test checks 4 of the 16 KAT limbs and no test compares the constants: see open item P1 |
+| dsig-dark-coord/src/poseidon2.rs:14-137 | native and MPC Poseidon2 | permutation evaluation, not rows. Same width, rate, S-box, rounds and matrices as `GuardrailDescriptor.lean`; constants come from a TurboSHAKE256 XOF stream (line 28) while Lean has 150 literals; item P1 binds the two |
 | dsig-hypergraph/src/shout_lookup.rs, row_sis.rs, proofcell_catena.rs | Shout read-checking, Ajtai commitment, rewrite-certificate checker | generic protocol / checker; the tables they check come from M7-M16 |
 | dsig-certs/src/{farkas_circuit, tropical_circuit, nfa_absence}.rs | witness fill | descriptors from `CertLpDescriptors.lean`/`CertDescriptors.lean`, loaded in `dsig-certs/src/pinned.rs` |
 | dsig-certs/src/atl_tropical.rs:63-128 | `StrictBelow`, `check_before_bound` | a native mirror of `Dsig.Piop.checkBeforeBound`, not a proved relation. Its doc says it was "renamed for the workspace Law #1 lexical gate"; the shape gate does not look at names, and the type is not constraint-shaped |
@@ -86,7 +86,10 @@ after which the builders become Lean programs.
 
 ## Open items that are not moves
 
-* **P1 (Poseidon2 single source).** Rust derives the 150 round constants from an XOF; Lean has
-  them as literals. Nothing checks that the two lists agree, and the Rust KAT checks 4 of 16
-  output limbs. The Lean list should be the single source: emitted as a KAT, and the Rust
-  constants and full permutation checked against it.
+* **P1 (Poseidon2 single source), closed.** `Dsig.Emit.Kat.poseidon2KatLines` writes the Lean
+  `roundConstants` (all 150) and `permuteNat` on four inputs (the shared KAT input, zero,
+  all-`(p - 1)`, a spread of large residues) into `dsig-dark-coord/tests/kat/clearing_r1cs.kat.txt`;
+  `poseidon2::tests::round_constants_and_permutation_match_lean` checks the XOF-derived Rust
+  constants equal that list in application order and that every output limb matches. The Rust
+  constants are still derived by the XOF rather than read from Lean: two derivations bound by a
+  test, not one.
