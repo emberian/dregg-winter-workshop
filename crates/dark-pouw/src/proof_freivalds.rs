@@ -159,7 +159,7 @@ pub fn verify_winning_tile(
     }
     let (t, i, l, j, su, sv) = (pf.t as usize, pf.i as usize, pf.l as usize, pf.j as usize, pf.su as usize, pf.sv as usize);
     let subs = r / SUB_R;
-    if t >= primes.len() || i >= d.m / r || l >= d.k / r || j >= d.n / r || su >= subs || sv >= subs {
+    if d.m == 0 || !d.m.is_multiple_of(SUB_R) || t >= primes.len() || i >= d.row_tiles() || l >= d.k / r || j >= d.n / r || su >= d.strips_in_tile(i) || sv >= subs {
         return false;
     }
     if pf.a_strip.len() != SUB_R * r || pf.b_strip.len() != r * SUB_R {
@@ -175,7 +175,7 @@ pub fn verify_winning_tile(
     if single_ticket(h, t, i, l, j, su, sv, &pf.m_sub, dm) >= target {
         return false;
     }
-    let idx_a = t * d.strips_a_per_plane() + (i * (d.k / r) + l) * subs + su;
+    let idx_a = t * d.strips_a_per_plane() + d.a_strip_index(i, l, su);
     let idx_b = primes.len() * d.strips_a_per_plane() + t * d.strips_b_per_plane() + (l * (d.n / r) + j) * subs + sv;
     if !merkle_verify(&h.root, strip_leaf_hash(b'A', t, i, l, su, &pf.a_strip), idx_a, &pf.a_path)
         || !merkle_verify(&h.root, strip_leaf_hash(b'B', t, l, j, sv, &pf.b_strip), idx_b, &pf.b_path)

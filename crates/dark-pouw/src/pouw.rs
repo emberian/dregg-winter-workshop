@@ -82,10 +82,27 @@ pub struct Dims {
     pub r: usize,
 }
 
+/// Row tiling: `M` is a multiple of `SUB_R`, not necessarily of `r`. The last row tile holds
+/// `M - (row_tiles - 1) r` rows; only its first `rows / SUB_R` sub-tile rows are mined, hashed and committed, and its
+/// `E_L` block is the row-major prefix of the full `r x r` block. For `M % r == 0` every formula is the full-tile one, so
+/// such jobs keep their roots, tickets and proofs byte for byte.
 impl Dims {
     pub fn check(&self) {
         let r = self.r;
-        assert!(r >= SUB_R && r % SUB_R == 0 && self.m % r == 0 && self.k % r == 0 && self.n % r == 0);
+        assert!(r >= SUB_R && r % SUB_R == 0 && self.m > 0 && self.m % SUB_R == 0 && self.k % r == 0 && self.n % r == 0);
+    }
+    pub fn row_tiles(&self) -> usize {
+        self.m.div_ceil(self.r)
+    }
+    pub fn rows_in_tile(&self, i: usize) -> usize {
+        (self.m - i * self.r).min(self.r)
+    }
+    pub fn strips_in_tile(&self, i: usize) -> usize {
+        self.rows_in_tile(i) / SUB_R
+    }
+    /// Index of A strip `(bi, bl, su)` within a plane's strips, in `(bi, bl, su)` order.
+    pub fn a_strip_index(&self, bi: usize, bl: usize, su: usize) -> usize {
+        bi * (self.r / SUB_R) * (self.k / self.r) + bl * self.strips_in_tile(bi) + su
     }
     pub fn strips_a_per_plane(&self) -> usize {
         (self.m / SUB_R) * (self.k / self.r)
@@ -135,8 +152,7 @@ pub struct Job {
 impl Job {
     pub fn leaf_idx_a(&self, t: usize, bi: usize, bl: usize, su: usize) -> usize {
         let d = &self.dims;
-        let subs = d.r / SUB_R;
-        t * d.strips_a_per_plane() + (bi * (d.k / d.r) + bl) * subs + su
+        t * d.strips_a_per_plane() + d.a_strip_index(bi, bl, su)
     }
     pub fn leaf_idx_b(&self, t: usize, bl: usize, bj: usize, sv: usize) -> usize {
         let d = &self.dims;
@@ -152,8 +168,9 @@ impl Job {
         let mut leaves = Vec::with_capacity(primes.len() * (dims.strips_a_per_plane() + dims.strips_b_per_plane()));
         for (t, pa) in a.iter().enumerate() {
             leaves.extend(par_map(dims.strips_a_per_plane(), |idx| {
-                let (tile_idx, su) = (idx / subs, idx % subs);
-                let (bi, bl) = (tile_idx / kt, tile_idx % kt);
+                let (bi, rest) = (idx / (subs * kt), idx % (subs * kt));
+                let s_i = dims.strips_in_tile(bi);
+                let (bl, su) = (rest / s_i, rest % s_i);
                 strip_leaf_hash(b'A', t, bi, bl, su, &extract_a_strip(pa, dims.k, bi, bl, su, dims.r))
             }));
         }
@@ -240,7 +257,12 @@ pub struct Noise {
 
 pub fn sample_noise(h: &Header, t: usize, d: &Dims, f: &Prime) -> Noise {
     let r = d.r;
-    let vstack = |rows: usize, kind: Kind| par_map(rows / r, |i| noise_block(h, t, kind, i, f, r)).concat();
+    // `rows` may end in a short block (E_L of a short last row tile): keep the row-major prefix of its full block.
+    let vstack = |rows: usize, kind: Kind| {
+        let mut v = par_map(rows.div_ceil(r), |i| noise_block(h, t, kind, i, f, r)).concat();
+        v.truncate(rows * r);
+        v
+    };
     let hcat = |cols: usize, kind: Kind| {
         let blks = par_map(cols / r, |i| noise_block(h, t, kind, i, f, r));
         let mut out = vec![0u32; r * cols];
