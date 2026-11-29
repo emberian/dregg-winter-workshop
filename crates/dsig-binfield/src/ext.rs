@@ -429,5 +429,12 @@ mod tests {
         let rel = |v: &[BinExt]| v[0] * v[1] + v[2];
         let want: Vec<BinExt> = [0, 2].iter().map(|&x| at(x, &rel)).collect();
         assert_eq!(multivariate_message(&tables, 2, &rel), want);
+        // The coefficient-form quadratic round in characteristic two (`c1 = claim + c2`).
+        let (a, b) = (&tables[0], &tables[1]);
+        let claim: BinExt = a.iter().zip(b).map(|(x, y)| *x * *y).sum();
+        let msg = dsig_field::sumcheck::quadratic_message(a, b);
+        let r = rand_ext(&mut rng);
+        let h_r: BinExt = (0..16).map(|j| (a[2 * j] + r * (a[2 * j + 1] - a[2 * j])) * (b[2 * j] + r * (b[2 * j + 1] - b[2 * j]))).sum();
+        assert_eq!(dsig_field::sumcheck::quadratic_step(claim, msg, r), h_r);
     }
 }

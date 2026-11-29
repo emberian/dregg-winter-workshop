@@ -12,7 +12,8 @@ use crate::poseidon2::{self, RATE, RF_HALF, RP, WIDTH};
 use crate::{Digest, Error};
 use dsig_field::ext5::dot_base;
 use dsig_field::keccak::{DIGEST_BYTES, hash_node};
-use dsig_field::poly::{eq_eval, eq_table, horner};
+use dsig_field::poly::{eq_eval, eq_table, fold, horner};
+use dsig_field::sumcheck::quadratic_message;
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript, par};
 use dsig_whir::domain::{
@@ -23,8 +24,8 @@ use dsig_whir::merkle::{MerkleTree, hash_leaf0, hash_leaf_ext, hash_leaves, root
 use dsig_whir::proof::{Opening, RoundProof, WhirProof};
 use dsig_whir::schedule::{Regime, RoundSpec, Schedule};
 use dsig_whir::sumcheck::{
-    Term, add_base_pow_terms, add_ext_term, dense_message, final_weighted_sum, fold_coeffs,
-    fold_hyper, inner, powers_from_one, sumcheck_step,
+    Term, add_base_pow_terms, add_ext_term, final_weighted_sum, fold_coeffs, inner, powers_from_one,
+    sumcheck_step,
 };
 use dsig_whir::zk::Blinding;
 use std::array;
@@ -888,7 +889,7 @@ pub(crate) fn verify(rel: &impl Relation, p: &Proof) -> Result<(), Error> {
         .sum();
     let mut kv = k_vec;
     for &rk in &r_w {
-        kv = fold_hyper(&kv, rk);
+        kv = fold(&kv, rk);
     }
     if kv[0] * p.w_eval + rho2 * g2_at_rw != claim2 {
         return Err(Error::Certificate);
@@ -1121,12 +1122,12 @@ fn finish_whir_rounds(
         });
         if i > 0 {
             for _ in 0..spec.fold_vars {
-                let msg = dense_message(&hyp, &w);
+                let msg = quadratic_message(&hyp, &w);
                 let (r, next) = sumcheck_step(t, sigma, msg);
                 rp.sumcheck.push(msg);
                 sigma = next;
-                hyp = fold_hyper(&hyp, r);
-                w = fold_hyper(&w, r);
+                hyp = fold(&hyp, r);
+                w = fold(&w, r);
                 coef = fold_coeffs(&coef, r);
             }
         }
@@ -1523,12 +1524,12 @@ fn prove_core<L: Channels>(
         claim1 = interp_deg3([msg[0], h1, msg[1], msg[2]], rk);
         sc1_rounds.push(msg);
         r_m.push(rk);
-        eq_t = fold_hyper(&eq_t, rk);
+        eq_t = fold(&eq_t, rk);
         for p in 0..3 {
             if !l_p[p].is_empty() {
-                l_p[p] = fold_hyper(&l_p[p], rk);
-                r_p[p] = fold_hyper(&r_p[p], rk);
-                o_p[p] = fold_hyper(&o_p[p], rk);
+                l_p[p] = fold(&l_p[p], rk);
+                r_p[p] = fold(&r_p[p], rk);
+                o_p[p] = fold(&o_p[p], rk);
             }
         }
     }
@@ -1670,8 +1671,8 @@ fn finish_inner_and_whir<L: Channels>(
         claim2 = interp_deg3([msg[0], h1, msg[1], msg[2]], rk);
         sc2_rounds.push(msg);
         r_w.push(rk);
-        kv = fold_hyper(&kv, rk);
-        w_cur = fold_hyper(&w_cur, rk);
+        kv = fold(&kv, rk);
+        w_cur = fold(&w_cur, rk);
     }
     let mut tail2_loc = Vec::with_capacity(1 + 5 * lay.n_w);
     tail2_loc.push(w_cur[0]);
@@ -1735,7 +1736,7 @@ fn finish_inner_and_whir<L: Channels>(
         let mut loc = [Ext5::ZERO; 2];
         for tbls in &p_tables {
             for ((tz, te), c) in tbls.iter().zip(&coefs) {
-                let [a, b] = dense_message(tz, te);
+                let [a, b] = quadratic_message(tz, te);
                 loc[0] += *c * a;
                 loc[1] += *c * b;
             }
@@ -1748,8 +1749,8 @@ fn finish_inner_and_whir<L: Channels>(
         r_round.push(rk);
         for tbls in &mut p_tables {
             for (tz, te) in tbls.iter_mut() {
-                *tz = fold_hyper(tz, rk);
-                *te = fold_hyper(te, rk);
+                *tz = fold(tz, rk);
+                *te = fold(te, rk);
             }
         }
     }

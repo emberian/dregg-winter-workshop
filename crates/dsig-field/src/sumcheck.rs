@@ -158,6 +158,31 @@ pub fn product_message<F: Field>(factors: &[Vec<F>], degree: usize) -> Vec<F> {
     )
 }
 
+/// The round message of the degree-2 product sumcheck `sum_x a(x) b(x)` in coefficient form:
+/// `[c0, c2]` of `h(X) = c0 + c1 X + c2 X^2`, with `c1` left to the verifier
+/// ([`quadratic_step`]). WHIR and the BitZ bridge send their rounds this way.
+pub fn quadratic_message<F: Field>(a: &[F], b: &[F]) -> [F; 2] {
+    assert_eq!(a.len(), b.len());
+    let (c0, c2) = par::fold_range(
+        a.len() / 2,
+        1 << 12,
+        || (F::ZERO, F::ZERO),
+        |(c0, c2), j| {
+            let (a0, a1, b0, b1) = (a[2 * j], a[2 * j + 1], b[2 * j], b[2 * j + 1]);
+            (c0 + a0 * b0, c2 + (a1 - a0) * (b1 - b0))
+        },
+        |x, y| (x.0 + y.0, x.1 + y.1),
+    );
+    [c0, c2]
+}
+
+/// The verifier's step for a [`quadratic_message`]: `c1 = claim - 2 c0 - c2` (so that
+/// `h(0) + h(1) = claim`), and the next claim `h(r)`. In characteristic two `c1 = claim + c2`.
+pub fn quadratic_step<F: Field>(claim: F, [c0, c2]: [F; 2], r: F) -> F {
+    let c1 = claim - c0 - c0 - c2;
+    c0 + r * (c1 + r * c2)
+}
+
 /// Bind the lowest variable of every table to `r`.
 pub fn bind<F: Field>(tables: &mut [Vec<F>], r: F) {
     for tab in tables {
@@ -361,5 +386,22 @@ mod tests {
         let (vpoint, bad) = verify_rounds(&mut Transcript::new(b"w"), DEFAULT_ROUND_LABEL, claim, &msgs, 4, 2).unwrap();
         assert_ne!(vpoint, point);
         assert_ne!(bad, ok);
+    }
+
+    #[test]
+    fn quadratic_rounds_match_the_round_polynomial() {
+        let mut rng = SplitMix64::new(12);
+        let a: Vec<Ext5> = (0..32).map(|_| rng.ext5()).collect();
+        let b: Vec<Ext5> = (0..32).map(|_| rng.ext5()).collect();
+        let claim: Ext5 = a.iter().zip(&b).map(|(x, y)| *x * *y).sum();
+        let msg = quadratic_message(&a, &b);
+        let h = |x: Ext5| -> Ext5 {
+            (0..16).map(|j| (a[2 * j] + x * (a[2 * j + 1] - a[2 * j])) * (b[2 * j] + x * (b[2 * j + 1] - b[2 * j]))).sum()
+        };
+        let r = rng.ext5();
+        assert_eq!(quadratic_step(claim, msg, r), h(r));
+        assert_eq!(msg[0], h(Ext5::ZERO));
+        // A wrong claim moves the reduced claim off the round polynomial.
+        assert_ne!(quadratic_step(claim + Ext5::ONE, msg, r), h(r));
     }
 }

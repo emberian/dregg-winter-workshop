@@ -71,6 +71,7 @@ use dsig_binfield::poly::{eq_table, fold, mle_eval};
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};
 use dsig_field::fp::P;
 use dsig_field::rng::XofRng;
+use dsig_field::sumcheck::{quadratic_message, quadratic_step};
 use dsig_field::{Ext5, Fp, par};
 
 use crate::bitz_gkr::{self, GrandProductProof};
@@ -515,34 +516,12 @@ fn correction_outputs(correction: &[U256; COORDS]) -> Vec<BinExt> {
 }
 
 /// Degree-2 round message `(c0, c2)` of `sum_x w(x) v(x)` (`c1` implied by the claim).
-fn round2(w: &[BinExt], v: &[BinExt]) -> [BinExt; 2] {
-    let (c0, c2) = par::fold_range(
-        w.len() / 2,
-        1 << 12,
-        || (BinExt::ZERO, BinExt::ZERO),
-        |(c0, c2), j| {
-            (
-                c0 ^ (w[2 * j] * v[2 * j]),
-                c2 ^ ((w[2 * j] ^ w[2 * j + 1]) * (v[2 * j] ^ v[2 * j + 1])),
-            )
-        },
-        |p, q| (p.0 ^ q.0, p.1 ^ q.1),
-    );
-    [c0, c2]
-}
-
-#[inline]
-fn next2(claim: BinExt, [c0, c2]: [BinExt; 2], r: BinExt) -> BinExt {
-    let c1 = claim ^ c2;
-    c0 ^ (r * (c1 ^ (r * c2)))
-}
-
 fn prove_sumcheck(mut w: Vec<BinExt>, mut v: Vec<BinExt>, label: &[u8], t: &mut BinTranscript) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
     let n = w.len().trailing_zeros() as usize;
     let mut rounds = Vec::with_capacity(n);
     let mut point = Vec::with_capacity(n);
     for _ in 0..n {
-        let msg = round2(&w, &v);
+        let msg = quadratic_message(&w, &v);
         t.absorb_ext(label, &msg);
         let r = t.challenge_ext();
         rounds.push(msg);
@@ -561,7 +540,7 @@ fn verify_sumcheck(mut claim: BinExt, rounds: &[[BinExt; 2]], vars: usize, label
     for &msg in rounds {
         t.absorb_ext(label, &msg);
         let r = t.challenge_ext();
-        claim = next2(claim, msg, r);
+        claim = quadratic_step(claim, msg, r);
         point.push(r);
     }
     Some((point, claim))
