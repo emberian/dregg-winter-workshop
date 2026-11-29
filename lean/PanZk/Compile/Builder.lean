@@ -15,7 +15,7 @@ abbrev Gs := List Gate
 /-- The value of wire `x`. -/
 def bv (pin : Nat → Bool) (gs : Gs) (x : Nat) : Bool := (evalGates pin gs).getD x false
 
-theorem evalGates_append (pin : Nat → Bool) (gs e : Gs) :
+theorem evalGates_prefix (pin : Nat → Bool) (gs e : Gs) :
     ∃ t, evalGates pin (gs ++ e) = evalGates pin gs ++ t := by
   have h : ∀ (e : Gs) (acc : List Bool),
       ∃ t, e.foldl (fun acc g => acc ++ [g.val pin acc]) acc = acc ++ t := by
@@ -30,7 +30,7 @@ theorem evalGates_append (pin : Nat → Bool) (gs e : Gs) :
 
 theorem bv_append (pin : Nat → Bool) (gs e : Gs) (x : Nat) (hx : x < gs.length) :
     bv pin (gs ++ e) x = bv pin gs x := by
-  obtain ⟨t, ht⟩ := evalGates_append pin gs e
+  obtain ⟨t, ht⟩ := evalGates_prefix pin gs e
   have hl : x < (evalGates pin gs).length := by rw [evalGates_length]; exact hx
   simp [bv, ht, List.getD_eq_getElem?_getD, List.getElem?_append_left hl]
 
