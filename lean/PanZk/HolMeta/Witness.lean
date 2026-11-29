@@ -34,6 +34,44 @@ def wtNeg {t : Term} (w : Wt [] t bTy) : Wt [] (neg t) bTy := wtSemEq w wtF
 def HasDNE (axs : List (List Term × Term)) : Prop :=
   ∀ (H : Term → Prop) (t : Term), IsBool t → Proves axs H (neg (neg t)) → Proves axs H t
 
+/-- The double negation axiom: `¬¬p ⊢ p` for a boolean variable `p`. -/
+def dneVar : Term := .mk 0 (.fvar ⟨["p"]⟩ bTy)
+
+def dneAxiom : List Term × Term := ([neg (neg dneVar)], dneVar)
+
+theorem fvSubst_tmF (θ : FvMap) : fvSubst θ tmF = tmF := by
+  simp [tmF, tmT, constT, idBool', semEqTerm, mkAbsT, fvSubst]
+
+/-- A theory with the double negation axiom eliminates double negation at
+every boolean term. The theory is assumed to contain it. It is not derived
+here from Hilbert choice and extensionality. -/
+theorem hasDNE_of_axiom {axs : List (List Term × Term)} (h : dneAxiom ∈ axs) :
+    HasDNE axs := by
+  intro H t ⟨wt⟩ hnn
+  have wp : Wt [] dneVar bTy := Wt.fvar [] _ _ 0
+  have d₀ : Deriv axs [neg (neg dneVar)] dneVar :=
+    Deriv.ax _ _ h ⟨wp⟩ (fun x hx => by
+      simp only [List.mem_singleton] at hx
+      exact hx ▸ ⟨wtNeg (wtNeg wp)⟩)
+  let θ : FvMap := fun n ty =>
+    if hk : n = ⟨["p"]⟩ ∧ ty = bTy then some ⟨t, hk.2 ▸ wt⟩ else none
+  have hθ : fvSubst θ dneVar = t := by
+    have : θ ⟨["p"]⟩ bTy = some ⟨t, wt⟩ := dif_pos ⟨rfl, rfl⟩
+    simp only [dneVar, fvSubst, this]
+  have d₁ := Deriv.instTm _ _ θ d₀
+  have hneg : fvSubst θ (neg (neg dneVar)) = neg (neg t) := by
+    have e₁ : ∀ u, fvSubst θ (neg u) = neg (fvSubst θ u) := by
+      intro u
+      show fvSubst θ (Term.mk 0 (.app (Term.mk 0 (.app (eqConst bTy) u
+        (arrowAt 0 bTy (boolAt 0)))) tmF (boolAt 0))) = _
+      simp only [fvSubst, eqConst, fvSubst_tmF]
+      rfl
+    rw [e₁, e₁, hθ]
+  simp only [List.map, hneg, hθ] at d₁
+  exact proves_cut hnn ⟨_, fun x hx => (by
+    simp only [List.mem_singleton] at hx
+    exact Or.inr hx), d₁⟩
+
 /-- Every term node has identifier zero. -/
 def IdZero : Term → Prop
   | .mk id (.const _ _ _) => id = 0
