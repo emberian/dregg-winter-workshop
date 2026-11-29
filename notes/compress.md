@@ -49,6 +49,20 @@ Proof bytes, KiB. "Outer" is everything that replaces the `BinPcs` commitment an
 
 The inner transcript is 60.0 / 61.9 / 63.8 KiB of GKR plus the wiring and hints in every column.
 
+On the 32-core build box (single thread; the sizes are deterministic and match the laptop):
+
+| permutations | BinPcs, QROM | BinPcs, classical | wrap total | lattice opening |
+|---|---|---|---|---|
+| 2^12 (22 signatures) | 662.8 | 540.1 | 309.4 | 221.1 |
+| 2^14 (88 signatures) | 875.3 | 693.7 | not reached | |
+
+At 2^12 permutations the wrap is under half the QROM BinPcs proof; the lattice opening has grown
+from 174 to 221 KiB over a 16x larger table. The run did not reach the 2^14 wrap: the connection
+dropped after 3.5 hours. Its times are not usable. The build box binary ran without
+`target-cpu=native`, so `clmul_u64` took the software path (`dsig-binfield` selects PCLMULQDQ only
+under `cfg(target_feature)`, a footgun another lane has reported): the BinPcs verifier took 382 ms
+there against 8.6 ms on the laptop, and single-thread proving took 28 minutes at 2^14.
+
 Where the lattice opening's bytes go at 2^8 permutations (174.1 KiB):
 
 | part | KiB |
@@ -171,18 +185,112 @@ should be assumed to work for GeneralFp columns.
 
 ### What would fix both
 
-* **A ring that is a field.** `Fp61[X] / (X^64 - g)` with `g` of full 2-power order is irreducible,
-  so every nonzero element is invertible and one short challenge has error `deg / |C|` with
-  `|C|` above `2^128`. One lane then suffices for the tier folds, the LaBRADOR fold and the row
-  batching: cross terms drop from 18 to 6 per round, the tier witness by about 2.5x, and finding
-  1 goes away. Products are computed through a length-128 cyclic NTT and reduced by
-  `X^64 = g`; the tier evaluation map needs a wider subring than `Z[X^16]`. This is a redesign of
-  `dsig-lattice-pcs`, not a parameter change.
+* **A ring that is a field.** An earlier version of this note proposed `Fp61[X] / (X^64 - g)`.
+  That ring is a field, but it is the wrong one: `X^64 = g` with `g` a full-size element of
+  `Fp61` means a product of two short elements is not short (every wrapped coefficient is
+  multiplied by `g`), which breaks every norm bound the protocol relies on. The concrete proposal
+  is the prime cyclotomic `Phi_71`, in the next section.
 * **Smaller fold challenges, more lanes.** With coefficients in `[-8, 8]` and eight lanes the
   folded leaf of a bit column stays near `2^17` and fits rank 12; the witness grows about 40%.
   This addresses finding 2 for bit columns only.
 * **Higher rank on `A1` / `A2`.** Rank 25 for bit columns at the present norms. The tier
   commitments are no longer sent, but they are in the witness, which grows in proportion.
+
+## Proposal: the cyclotomic ring `Phi_71`, a field modulo p61
+
+Not implemented. The question this answers is whether one ring change removes findings 1 and 2,
+and what it does to size. Numbers come from `notes/compress/ring_params.py` and `notes/compress/size_model.py` (they use the
+same root-Hermite criterion as `params.rs`, `delta_0 = 2^((log2 beta_2)^2 / (4 kappa n log2 q))`,
+with `delta_0 <= 1.0045` taken as 128 bits).
+
+### Which ring
+
+A cyclotomic ring keeps products of short elements short; the question is how `Phi_m` splits
+modulo `p61 = 127 * 2^54 + 1`. `X^64 + 1` (`m = 128`) splits into 64 linear factors, which is the
+root of finding 1. Measured splitting of nearby cyclotomics:
+
+| `m` | degree | factors mod p61 |
+|---|---|---|
+| 128 (today) | 64 | 64 of degree 1 |
+| 192, 160 | 64 | 32 of degree 2 |
+| 67 | 66 | 11 of degree 6 |
+| 59 | 58 | 2 of degree 29 |
+| 53 | 52 | irreducible |
+| **71** | **70** | **irreducible** |
+| 79, 83 | 78, 82 | irreducible |
+
+`Phi_71` is irreducible modulo p61 (p61 has order 70 modulo 71), so `R_q = Fp61[X] / Phi_71(X)`
+is the field with `p61^70` elements. `Phi_53` is also a field but too small for the challenge sets
+below (`5^52 < 2^128`).
+
+* **Products.** In the power basis `1, X, ..., X^69`, compute modulo `X^71 - 1` (a cyclic
+  convolution) and subtract `h_70 * Phi_71`. So `||a b||_inf <= 2 ||a||_1 ||b||_inf`: expansion
+  factor 2, against 1 for `X^64 + 1`. Arithmetic is a length-256 cyclic NTT over Fp61 and a
+  reduction, about twice the cost of today's length-64 negacyclic NTT per product.
+* **Data layout.** Coefficients 0 to 63 carry column values, 64 to 69 are zero, so tables keep
+  their power-of-two layout (9% of the ring unused).
+* **Evaluation map.** The `Z[X^16]` subring trick goes. The trace form of `Q(zeta_71)` is
+  `Tr(X^i X^-j) = 71 [i = j] - 1`, so `<a, b> = (Tr(a sigma(b)) + (sum a)(sum b)) / 71` with
+  `sigma : X -> X^-1`: inner products with public vectors stay linear functionals of products,
+  which is what the tier checks and the eval rings need. This is the one part of the protocol that
+  has to be re-derived, not re-parameterized.
+
+### Challenges and fold error
+
+In a field, a nonzero polynomial of degree `d` has at most `d` roots, so a check at one challenge
+drawn from a set `C` of distinct ring elements errs with probability at most `d / |C|`, with no
+assumption on how the challenge is distributed across slots. Challenges with exactly `w` nonzero
+coefficients in `{+-1, +-2}` (`|C| = C(70, w) 4^w`, `||c||_1 <= 2 w`):
+
+| use | degree of the check | `w` | `log2 abs(C)` | error per check |
+|---|---|---|---|---|
+| Akita tier folds | 1 | 32 | 130.2 | `2^-130.2` |
+| LaBRADOR fold, arity 4 | 6 | 34 | 134.6 | `2^-132.0` |
+
+One lane everywhere: the three tier fold lanes, the three LaBRADOR linear lanes and the per-slot
+weakness all go. Today the LaBRADOR link is `2^-58.4` per round.
+
+### Norm margins
+
+At the 2^20-bit table (bit column, `d0 = 32`, `d0 d1 = 128`):
+
+| vector | accepted `l_inf` | `l_2` | rank needed | today: rank needed |
+|---|---|---|---|---|
+| folded leaf `w` (under `A2`) | `2^21.0` | `2^28.1` | 8 | 26 |
+| folded `z1` (under `A1`) | `2^22.0` | `2^29.6` | 8 | 17 |
+| LaBRADOR final, arity 4 | `2^33.3` | `2^40.5` | 15 | 10 |
+| LaBRADOR final, arity 2 | `2^19.1` | `2^26.3` | 7 | |
+
+Finding 2 goes away: the tiers need rank 8, below today's 12, because the challenges are short
+instead of `Subring4` elements with coefficients up to 2048. The LaBRADOR final witness gets wider
+(the expansion factor and `w = 34` compound over `x^3`); arity 2 would keep it narrow but does
+not shrink a two-digit witness, so arity 4 at rank 15 is the working choice.
+
+### Size
+
+Modelled for the LaBRADOR part of a 2^20-bit opening (the same model reproduces today's 91.5 KiB
+of commitments and 34.3 KiB of cross terms exactly):
+
+| design | LaBRADOR witness | rounds | sent | final witness | total |
+|---|---|---|---|---|---|
+| today (`X^64 + 1`, rank 12, 3 lanes) | 6444 rings | 4 | 125.8 | 41.0 | 166.8 KiB |
+| `Phi_71`, rank 8 tiers, rank 15 LaBRADOR, 1 lane | 2184 rings | 3 | 103.2 | 41.0 | 144.2 KiB |
+| `Phi_71`, and outer commitments instead of block commitments | | 4 | 43.8 | 67.6 | 111.4 KiB |
+
+The ring change fixes soundness and saves 23 KiB. It does not get the opening under 64 KiB, and
+neither does sending one outer commitment per round in place of four block commitments: the
+digits of the inner commitments that then join each round's witness hold it near 226 rings, and
+a final ring at 35 bits per coefficient is 0.3 KiB. A ring element over a 61-bit modulus is
+534 bytes; the floor of any design here is set by that number. Under 64 KiB for the whole proof
+needs an outer layer over a smaller modulus, which proves the verifier of the Fp61 statement
+rather than opening it (recursion), not a re-parameterization of this one.
+
+### Cost of the change
+
+`ring64.rs` (arithmetic, NTT, wire format), `challenge.rs` (new sets, no monomial cofactors), the
+tier evaluation map in `sumcheck.rs` and `fold_rel.rs`, `params.rs`, and the Lean extraction in
+`Dsig.Crypto.AkitaLatticePcs`, whose monomial-difference cofactor becomes `c - c'` as the slack.
+The two-transcript extraction is simpler in a field: every nonzero difference is invertible.
 
 ## What is not done
 
