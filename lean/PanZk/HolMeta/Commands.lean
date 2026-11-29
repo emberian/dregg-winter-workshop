@@ -94,6 +94,11 @@ theorem runCmd_inv {cmd : String} {s s' : Store} (hi : Inv s)
   · -- constTerm
     obtain ⟨ty, s₁, hi₁, g₁, hty, k₁⟩ := pop_ty hi h
     obtain ⟨⟨n, prov⟩, s₂, hi₂, g₂, hprov, k₂⟩ := pop_const hi₁ k₁
+    try dsimp only at k₂
+    obtain ⟨st, s₂', hget, k₂⟩ := bind_ok k₂
+    obtain ⟨hg₁, hg₂⟩ := get_ok hget
+    rw [← hg₁, ← hg₂] at k₂
+    obtain ⟨_, k₂⟩ := ite_throw_ok k₂
     obtain ⟨r, s₃, hr, kp⟩ := bind_ok k₂
     obtain ⟨hs₃, e₃, hri, hrk⟩ := internTm_rel hi₂.ok (kind := .const n prov ty)
       ⟨hprov, g₂.ty _ hty⟩ hr
