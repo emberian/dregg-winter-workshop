@@ -36,7 +36,7 @@ impl GrandProductProof {
 #[inline]
 fn next_claim(claim: BinExt, [c0, c2, c3]: [BinExt; 3], r: BinExt) -> BinExt {
     let c1 = claim ^ c2 ^ c3;
-    c0 ^ r * (c1 ^ r * (c2 ^ r * c3))
+    c0 ^ (r * (c1 ^ (r * (c2 ^ (r * c3)))))
 }
 
 /// `V_{m-1}` from `V_m`.
@@ -96,7 +96,7 @@ pub fn prove(
                     let ea = de * da;
                     c0 ^= e0 * a0 * b0;
                     c3 ^= ea * db;
-                    c2 ^= ea * b0 ^ (de * a0 ^ e0 * da) * db;
+                    c2 ^= (ea * b0) ^ (((de * a0) ^ (e0 * da)) * db);
                     (c0, c2, c3)
                 },
                 |p, q| (p.0 ^ q.0, p.1 ^ q.1, p.2 ^ q.2),
@@ -114,7 +114,7 @@ pub fn prove(
         let children = [a[0], b[0]];
         t.absorb_ext(b"bitz-gkr/children", &children);
         let lambda = t.challenge_ext();
-        claim = children[0] ^ lambda * (children[0] ^ children[1]);
+        claim = children[0] ^ (lambda * (children[0] ^ children[1]));
         point = std::iter::once(lambda).chain(y_star).collect();
         layers.push(GpLayer { rounds, children });
     }
@@ -155,7 +155,7 @@ pub fn verify(
         }
         t.absorb_ext(b"bitz-gkr/children", &layer.children);
         let lambda = t.challenge_ext();
-        claim = a ^ lambda * (a ^ b);
+        claim = a ^ (lambda * (a ^ b));
         point = std::iter::once(lambda).chain(y_star).collect();
     }
     Some((point, claim))
