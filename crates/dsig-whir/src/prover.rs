@@ -2,7 +2,8 @@
 
 use dsig_field::ext5::dot_base;
 use dsig_field::keccak::Digest;
-use dsig_field::poly::horner;
+use dsig_field::poly::{fold, horner};
+use dsig_field::sumcheck::quadratic_message;
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript, par};
 
@@ -11,7 +12,7 @@ use crate::merkle::{MerkleTree, hash_leaf0, hash_leaf_ext, hash_leaves};
 use crate::params::WhirParams;
 use crate::proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
 use crate::sumcheck::{
-    add_base_pow_terms, add_ext_term, dense_message, fold_coeffs, fold_hyper, inner, powers_from_one, sumcheck_step,
+    add_base_pow_terms, add_ext_term, fold_coeffs, inner, powers_from_one, sumcheck_step,
 };
 use crate::verifier::{bind_statement, claim_point, sample_queries};
 use crate::zk::Blinding;
@@ -221,7 +222,7 @@ pub fn open(
     let mut r_round = Vec::with_capacity(k0);
     for _ in 0..k0 {
         let messages = par::map_range(tables.len(), 16, |j| {
-            let [a, b] = dense_message(&tables[j].0, &tables[j].1);
+            let [a, b] = quadratic_message(&tables[j].0, &tables[j].1);
             [coefs[j] * a, coefs[j] * b]
         });
         let mut msg = [Ext5::ZERO; 2];
@@ -235,8 +236,8 @@ pub fn open(
         r_round.push(r);
         par::for_each_chunk_mut(&mut tables, 16, |_, part| {
             for (tz, te) in part {
-                *tz = fold_hyper(tz, r);
-                *te = fold_hyper(te, r);
+                *tz = fold(tz, r);
+                *te = fold(te, r);
             }
         });
     }
@@ -274,12 +275,12 @@ pub fn open(
         });
         if i > 0 {
             for _ in 0..spec.fold_vars {
-                let msg = dense_message(&hyp, &w);
+                let msg = quadratic_message(&hyp, &w);
                 let (r, next) = sumcheck_step(t, sigma, msg);
                 rp.sumcheck.push(msg);
                 sigma = next;
-                hyp = fold_hyper(&hyp, r);
-                w = fold_hyper(&w, r);
+                hyp = fold(&hyp, r);
+                w = fold(&w, r);
                 coef = fold_coeffs(&coef, r);
             }
         }

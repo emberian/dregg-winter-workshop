@@ -8,6 +8,7 @@
 
 use dsig_field::ext5::dot_base;
 use dsig_field::poly::{eq_eval, eq_table};
+use dsig_field::sumcheck::quadratic_step;
 use dsig_field::{Ext5, Fp, Transcript, par};
 
 use crate::domain::{mle_eval_coeffs, pow_point_base};
@@ -19,13 +20,12 @@ pub struct Term {
     pub point: Vec<Ext5>,
 }
 
-/// `(c0, c2)` of `h(X) = c0 + c1 X + c2 X^2`, absorbed, and the new claim at the challenge.
+/// `(c0, c2)` of `h(X) = c0 + c1 X + c2 X^2` (a [`dsig_field::sumcheck::quadratic_message`]),
+/// absorbed, and the new claim at the challenge.
 pub fn sumcheck_step(t: &mut Transcript, claim: Ext5, msg: [Ext5; 2]) -> (Ext5, Ext5) {
     t.absorb_ext(b"whir/sumcheck", &msg);
     let r = t.challenge_ext();
-    let [c0, c2] = msg;
-    let c1 = claim - c0 - c0 - c2;
-    (r, c0 + r * (c1 + r * c2))
+    (r, quadratic_step(claim, msg, r))
 }
 
 /// `gamma, gamma^2, ...` for `n` new constraints.
@@ -44,36 +44,6 @@ pub fn final_weighted_sum(terms: &[Term], r: &[Ext5], final_poly: &[Ext5], final
             term.coef * eq_eval(h, &r[term.offset..]) * mle_eval_coeffs(final_poly, tail)
         })
         .sum()
-}
-
-/// `(c0, c2)` of the dense sumcheck of `sum_x g(x) w(x)` binding variable 0.
-pub fn dense_message(g: &[Ext5], w: &[Ext5]) -> [Ext5; 2] {
-    let half = g.len() / 2;
-    let (c0, c2) = par::fold_range(
-        half,
-        1 << 12,
-        || (Ext5::ZERO, Ext5::ZERO),
-        |(a, b), j| {
-            let (g0, g1, w0, w1) = (g[2 * j], g[2 * j + 1], w[2 * j], w[2 * j + 1]);
-            (a + g0 * w0, b + (g1 - g0) * (w1 - w0))
-        },
-        |x, y| (x.0 + y.0, x.1 + y.1),
-    );
-    [c0, c2]
-}
-
-/// Fold variable 0 of a hypercube table at `r`, in parallel.
-pub fn fold_hyper(v: &[Ext5], r: Ext5) -> Vec<Ext5> {
-    if r == Ext5::ZERO {
-        return v.iter().step_by(2).copied().collect();
-    }
-    if r == Ext5::ONE {
-        return v.iter().skip(1).step_by(2).copied().collect();
-    }
-    par::map_range(v.len() / 2, 1 << 13, |j| {
-        let (lo, hi) = (v[2 * j], v[2 * j + 1]);
-        if lo == hi { lo } else { lo + r * (hi - lo) }
-    })
 }
 
 /// Fold variable 0 of monomial coefficients at `r`: `c'_j = c_2j + r c_2j+1`.
