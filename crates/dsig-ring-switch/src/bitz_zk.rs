@@ -88,7 +88,9 @@
 //! factor `(1 + b)`, so `<u, bits>`, the column sums and the products are unchanged — the
 //! relation is the same polynomial identity restricted to `b = 0`), and the sumcheck sums over
 //! `b` too, so its final point has a uniform `b*` and
-//! `T'~(r, b*) = (1 + b*) T~(r) + b* B~(r)` is uniform once `B~(r)` is.
+//! `T'~(r, b*) = (1 + b*) T~(r) + b* B~(r)` is uniform once `B~(r)` is. `B` holds bits, so
+//! `B~(r)` is uniform exactly when the `2^v` values `eq(r, y)` span `K` over `GF(2)`: that is
+//! Lemma S of §7, which is not proved, so this section is a design and not a result.
 //!
 //! The split of the hat-product leaf claim into `(data_half, blind_half)` is replaced by one
 //! zero-knowledge sumcheck over the whole leaf space `(i, c, k, j, b)` whose final value needs
@@ -121,10 +123,9 @@
 //!   dimension `d` and uniform `r`, `V + rV != K` forces `r = c'/c` for nonzero `c, c'` in the
 //!   annihilator of `V`, which has dimension `320 - d` (probability `<= 2^(320 - 2d)`, useful once `d > 160`), and the expected size of `V cap rV` is
 //!   `<= 1 + 2^(2d - 320)` (count the pairs `(v, rv)`), so dimension doubles with overwhelming
-//!   probability while `d <= 96`. We expect a failure probability near `2^-128` for `v >= 10`
-//!   uniform coordinates; the bound is a sketch here, must be written out before the component is
-//!   closed, and is not mechanised. The data table needs at least 10 blinding variables below `b`
-//!   (log_n >= 16 after zero padding, with the padding variables summed by the leaf sumcheck).
+//!   probability while `d <= 96`. §7 writes the bound out as Lemma S; it is not mechanised. The
+//!   data table needs at least 10 variables above the 6 lane variables (log_n >= 16 after zero
+//!   padding, with the padding variables summed by the leaf sumcheck).
 //!
 //! # 5. Mask commitments
 //!
@@ -155,6 +156,67 @@
 //! shared machine). The mask opening dominates;
 //! it is one opening shared by every masked component of a proof.
 //!
+//! # 7. What blocks the bit tables
+//!
+//! Both §3 (hiding a bit table's evaluation at the leaf point) and §4 (hiding the 64 ring-switch
+//! lanes) reduce to one statement about uniform points:
+//!
+//! **Lemma S.** Let `r_1, ..., r_v` be independent and uniform in `K = GF(2^320)` and
+//! `V_v = span_GF(2) { eq(r, y) : y in {0,1}^v } = span_GF(2) { prod_{j in S} r_j : S ⊆ [v] }`.
+//! Then `Pr[V_v != K] <= 2^-127` for `v = 10`.
+//!
+//! Proof sketch, with `V = V_(k-1)` of size `2^d` and `V_k = V + r_k V`:
+//! * `|V + rV| = |V|^2 / |V ∩ rV|` (additive subgroups), and `sum_(r != 0) (|V ∩ rV| - 1) =
+//!   (|V| - 1)^2`, because every pair of nonzero `v, v'` names one `r = v' / v`. So the
+//!   dimension doubles except with probability `<= 2^(2d - 320)`, and after 7 steps
+//!   `d = 128` except with probability about `2^-192`. At step 8, Markov on the same sum gives
+//!   `dim V_8 >= 192` except with probability `<= 2^-128`.
+//! * `V + rV != K` iff some nonzero `a` lies in `V^⊥ ∩ r^-1 V^⊥` under the trace form, so
+//!   `r = a' / a` with `a, a'` in `V^⊥` (size `2^(320 - d)`): probability `<= 2^(320 - 2d)`,
+//!   which is `2^-64` for `d >= 192`. Steps 9 and 10 each fail independently with probability
+//!   `<= 2^-64`, and `V_10 = K` as soon as `V_9 = K`.
+//!
+//! Mechanising this needs finite additive subgroups of `GF(2^320)` with their cardinalities, the
+//! product formula, and a nondegenerate trace form. This project has no finite-field or
+//! linear-algebra library (no Mathlib), and building one is outside this lane. **Neither §3 nor
+//! §4 is built, and the bridge cannot be made HVZK here on top of a binary bit-table commitment.**
+//!
+//! Alternatives considered:
+//! * **A fixed public blinding point.** If the blinding half were evaluated at a public point
+//!   `zeta` whose `eq(zeta, .)` is checked once to span `K`, the lanes would be exactly uniform
+//!   with no probability. But the leaf check needs the data half's own value: an evaluation at
+//!   `zeta` is not tied to the random point by any challenge, so the prover chooses the blinding
+//!   half to shift the opened value at will. That is unsound.
+//! * **One-time pads from the mask oracle** \[Binius64, §7.1\]: send `s_u + k_u` with `k_u` in the
+//!   `K`-valued mask oracle. The two ring-switch checks are `K`-linear in the lanes' column form
+//!   (`sum_u eq(z_lo, u) s_u = v`) and in their row form (`sum_k alpha^k row_k(s)`) respectively,
+//!   and the two forms are related by a `GF(2)`-linear transpose. Neither check is then a
+//!   `K`-linear query on the keys: Binius64 discharges the transpose with an outer
+//!   zero-knowledge R1CS proof (IronSpartan), which does not exist here.
+//! * **Bits as `K` elements** in `dsig_binfield::zk_pcs`, with a booleanity zerocheck and
+//!   `K`-valued blinding cells: deterministic hiding (a uniform `K` cell under a nonzero `eq`
+//!   weight), so no Lemma S, and no ring switching. But it costs 40 bytes of oracle per bit
+//!   before the rate, five times the `Fp61` route below, which is already HVZK.
+//!
+//! **The HVZK route that exists** for an `Ext5` claim on a bit vector is the `Fp61` WHIR ring
+//! switch ([`crate::prove_ring_switch`], Libra-masked, with its own Lean simulator in
+//! `Dsig.Crypto.HalfDimRingSwitch`). Against the (non-zero-knowledge) bridge, measured by
+//! `examples/bench_bitz_vs_whir_seam` (laptop, 2 threads, one run):
+//!
+//! | log_n | route | committed codewords | prove | verify | proof |
+//! |---|---|---|---|---|---|
+//! | 13 | `Fp61` WHIR ring switch (HVZK) | 2560 KiB | 201 ms | 9.9 ms | 506 KiB |
+//! | 13 | BitZ bridge (not HVZK) | 12 KiB | 52 ms | 3.1 ms | 61 KiB |
+//! | 14 | `Fp61` WHIR ring switch (HVZK) | 3072 KiB | 221 ms | 9.2 ms | 516 KiB |
+//! | 14 | BitZ bridge (not HVZK) | 24 KiB | 63 ms | 3.3 ms | 76 KiB |
+//! | 16 | `Fp61` WHIR ring switch (HVZK) | 4096 KiB | 374 ms | 13.1 ms | 849 KiB |
+//! | 16 | BitZ bridge (not HVZK) | 64 KiB | 140 ms | 4.7 ms | 149 KiB |
+//!
+//! A zero-knowledge bridge would add at least the `K`-valued mask opening (about 440 KB at the
+//! log_n = 13 GKR shapes, §6) and the hiding bit-table openings. Its proof would then be about
+//! as large as the WHIR route's. What it would keep is the commitment cost, which is two orders
+//! of magnitude smaller.
+//!
 //! # Status
 //!
 //! | component | implementation | simulator theorem |
@@ -162,10 +224,11 @@
 //! | masked integer round | [`crate::bitz_bridge::masked_round`] | `bitz_masked_round_abort_distance` |
 //! | char-2 sumcheck mask | `dsig_binfield::zk_sumcheck` | `char2_masked_sumcheck_simulator_bijection` |
 //! | GKR layer masks | [`crate::bitz_gkr::prove_zk`] | per layer `BitzZkGkr.layer_triple_bijective` and the sumcheck bijection; the multi-layer composition and the `3 / 2^320` bad event are prose, and layer `d` needs the leaf reduction to open `R_d` away from `y*_0` |
-//! | leaf reductions with blinding cells | open | open |
+//! | leaf reductions with blinding cells | not built | needs Lemma S (§7), not proved |
 //! | zero-knowledge BaseFold for `K`-valued oracles (mask oracle) | `dsig_binfield::zk_pcs` | \[Dia25, Thm. 4.3\] (paper, not mechanised) |
-//! | zero-knowledge BaseFold for the packed bit tables | open | \[Dia25, Thm. 4.3\] (paper) |
-//! | ring-switch lane blinding | open | span bound (paper) |
+//! | zero-knowledge BaseFold for the packed bit tables | not built | \[Dia25, Thm. 4.3\] (paper) |
+//! | ring-switch lane blinding | not built | needs Lemma S (§7), not proved |
+//! | composed zero-knowledge bridge | not built (blocked by the two rows above) | none |
 //!
 //! # References
 //!
