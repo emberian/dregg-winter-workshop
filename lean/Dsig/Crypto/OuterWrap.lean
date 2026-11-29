@@ -1,5 +1,7 @@
 import Dsig.Crypto.AkitaLatticePcs
 import Dsig.Spine.Batch
+import Dsig.Piop.Ext5Field
+import Dsig.BinField.BinExt
 
 /-!
 # `Dsig.Crypto.OuterWrap` — the parity bridge and the composition of the outer wrap
@@ -34,21 +36,21 @@ stages between the inner protocol and the lattice opening.
 
 ## What is assumed and not proved here
 
-* **The outer extractor.** The theorems take the committed bit table `bs` as given and fixed
-  before the challenge, and take "the linear form holds for `bs`" as the event the lattice
-  opening certifies. That an accepted `Akita` / `LaBRADOR` opening yields such a table (knowledge
-  soundness and binding of the lattice layer) is not proved in Lean. Its error is not part of
-  the bounds below.
+* **The outer extractor.** That an accepted `Akita` / `LaBRADOR` opening yields a bit table,
+  fixed before the challenges, of which the linear form is true (knowledge soundness and
+  binding of the lattice layer) is not proved in Lean. `wrap_end_to_end_sound` (§10) takes it as
+  the explicit hypothesis `extractor`, with its error `eOpen` added to the bound, and states the
+  conclusion about the extracted table.
 * **The inner contract.** `inner` in `wrap_sound`, and `inner` and `link` in
   `wrap_two_stage_sound`, are hypotheses: that true claims on the table imply the relation
   (`Keccak-GKR` and wiring), and that the verifier's `GF(2^320)` check on the true parities
   implies the batched identity (the degree-2 sumcheck of `batch.rs`, taken without its own error
   term `2n / 2^320`).
-* **The field.** The bounds are for any `LawfulIntegralDomain` with the injectivity hypothesis
-  `hchar`. For `Fp61` both are proved (`castNat_fp61_inj`, `bridge_bad_challenges_le_fp61`, §8),
-  which gives the bound `(K - 1) / p61`. The implementation draws `η` from `Ext5`, whose
-  integral-domain instance is not in this development: the bound `(K - 1) / |Ext5|` it relies on
-  is the same theorem at an instance that is not constructed here.
+* **The fields.** The bounds are for any `LawfulIntegralDomain` with the injectivity hypothesis
+  `hchar`. The implementation draws `γ` from `GF(2^320)` and `η` from `Ext5`; both instances are
+  constructed (`Dsig.BinField.BinExt`, `Dsig.Piop.Ext5Field`, which proves `X^5 - X - 5`
+  irreducible over `Fp61`), and `hchar` holds for both at `q = p61` (`castNat_ext5_inj`, §9).
+  `wrap_end_to_end_sound_shipped` (§10) is the composition at those two fields.
 
 `#tooth`s: `tooth_parity_only_verifier_accepts_a_false_claim`,
 `tooth_count_equation_wraps_below_the_table_length`, `tooth_non_boolean_column_breaks_the_count`.
@@ -564,7 +566,141 @@ theorem bridge_bad_challenges_le_fp61
     (S.filter fun η => decide (FormHolds η rows bs counts)).length ≤ rows.length - 1 :=
   bridge_bad_challenges_le Dsig.Piop.p61 castNat_fp61_inj rows bs counts hlen hrow hc hne S hS
 
-/-! ## 9. Teeth -/
+/-! ## 9. The challenge fields of the implementation -/
+
+/-- In `Ext5`, the cast of `n` is the constant `n mod p61`. -/
+theorem castNat_ext5 : ∀ n : Nat,
+    (castNat n : Ext5) = ⟨Fp61.ofNat n, zero, zero, zero, zero⟩
+  | 0 => rfl
+  | n + 1 => by
+    show CommRingOps.add (castNat n : Ext5) CommRingOps.one = _
+    rw [castNat_ext5 n]
+    apply Ext5.ext
+    · exact (Fp61.ofNat_add n 1).symm
+    · exact LawfulCommRing.add_zero _
+    · exact LawfulCommRing.add_zero _
+    · exact LawfulCommRing.add_zero _
+    · exact LawfulCommRing.add_zero _
+
+/-- The naturals below `p61` embed injectively in `Ext5`: `hchar` at `q = p61` for the field the
+bridge's challenge `η` is drawn from. -/
+theorem castNat_ext5_inj (a b : Nat) (ha : a < Dsig.Piop.p61) (hb : b < Dsig.Piop.p61)
+    (h : (castNat a : Ext5) = castNat b) : a = b := by
+  rw [castNat_ext5, castNat_ext5] at h
+  have hv : a % Dsig.Piop.p61 = b % Dsig.Piop.p61 := congrArg (fun e : Ext5 => e.c0.val) h
+  rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb] at hv
+  exact hv
+
+/-- **Bridge soundness over `Ext5`**, the field of the implementation's `η`
+(`Dsig.Piop.Ext5Field.instLawfulIntegralDomain`): false counts let the linear form hold for at
+most `K - 1` of any distinct challenges in `Ext5`. -/
+theorem bridge_bad_challenges_le_ext5
+    (rows : List (List Bool)) (bs : List Bool) (counts : List Nat)
+    (hlen : counts.length = rows.length)
+    (hrow : ∀ es ∈ rows, es.length < Dsig.Piop.p61) (hc : ∀ c ∈ counts, c < Dsig.Piop.p61)
+    (hne : counts ≠ trueCounts rows bs) (S : List Ext5) (hS : S.Nodup) :
+    (S.filter fun η => decide (FormHolds η rows bs counts)).length ≤ rows.length - 1 :=
+  bridge_bad_challenges_le Dsig.Piop.p61 castNat_ext5_inj rows bs counts hlen hrow hc hne S hS
+
+/-! ## 10. End to end, with the lattice extractor as a hypothesis -/
+
+theorem filter_length_le_of_imp_or {α : Type} (p q r : α → Bool) (h : ∀ x, p x = true → q x = true ∨ r x = true) :
+    ∀ l : List α, (l.filter p).length ≤ (l.filter q).length + (l.filter r).length
+  | [] => Nat.zero_le _
+  | x :: l => by
+    have ih := filter_length_le_of_imp_or p q r h l
+    simp only [List.filter_cons]
+    cases hp : p x <;> cases hq : q x <;> cases hr : r x <;> simp <;>
+      first | omega | (have := h x hp; simp [hq, hr] at this)
+
+section EndToEnd
+variable {F R : Type} [LawfulIntegralDomain F] [DecidableEq F] [LawfulIntegralDomain R] [DecidableEq R]
+
+/-- **The wrap, end to end, with every assumption in the statement.**
+
+A prover's run is fixed by its challenges: the batching challenge `γ ∈ F`, the history `ρ : P`
+between it and the bridge (the sumcheck's challenges), and the bridge's `η ∈ R`. `Accept`
+is the verifier's verdict on the whole wrapped proof for those challenges.
+
+The lattice layer enters as the hypothesis `extractor`: there is a bit table `ext`, fixed by
+the commitment before any challenge, and a set `openBad` of at most `eOpen` challenge triples
+(the opening's own error), such that every accepted triple outside `openBad` passes the
+verifier's `GF(2^320)` check on the claimed parities and has the bridge's linear form true of
+`ext`. That is what knowledge soundness and binding of `Akita` / `LaBRADOR` would provide; it is
+not proved here. `truth ext` are the extracted table's values at the inner protocol's claimed
+points, and `inner` and `link` are the inner protocol's contracts, stated for the extracted
+table.
+
+Conclusion: if the relation fails for the extracted table, at most
+`eOpen + (K_b - 1) |Sρ| |S₂| + |S₁| |Sρ| (K - 1)` challenge triples are accepted. -/
+theorem wrap_end_to_end_sound {P : Type} (q K : Nat)
+    (hchar : ∀ a b : Nat, a < q → b < q → (castNat a : R) = castNat b → a = b)
+    (Accept : (F × P) × R → Bool)
+    (ext : List Bool) (openBad : (F × P) × R → Bool) (eOpen : Nat)
+    (rows : F → P → List (List Bool)) (counts : F → P → List Nat)
+    (Check : F → P → List Bool → Prop) [∀ γ ρ ps, Decidable (Check γ ρ ps)]
+    (extractor : ∀ x, Accept x = true → openBad x = true ∨
+      (Check x.1.1 x.1.2 ((counts x.1.1 x.1.2).map fun c => decide (c % 2 = 1)) ∧
+        FormHolds x.2 (rows x.1.1 x.1.2) ext (counts x.1.1 x.1.2)))
+    (hK : ∀ γ ρ, (rows γ ρ).length = K)
+    (hlen : ∀ γ ρ, (counts γ ρ).length = K)
+    (hrow : ∀ γ ρ, ∀ es ∈ rows γ ρ, es.length < q) (hc : ∀ γ ρ, ∀ c ∈ counts γ ρ, c < q)
+    (claimed : List F) (truth : List Bool → List F) (hclen : claimed.length = (truth ext).length)
+    (Rel : List Bool → Prop)
+    (link : ∀ γ ρ, Check γ ρ ((rows γ ρ).map fun es => gf2BitDot es ext) →
+      rlc γ (truth ext) = rlc γ claimed)
+    (inner : claimed = truth ext → Rel ext)
+    (failed : ¬ Rel ext) (S₁ : List F) (hS₁ : S₁.Nodup) (Sρ : List P) (S₂ : List R) (hS₂ : S₂.Nodup)
+    (hOpen : ((pairs (pairs S₁ Sρ) S₂).filter openBad).length ≤ eOpen) :
+    ((pairs (pairs S₁ Sρ) S₂).filter Accept).length
+      ≤ eOpen + ((claimed.length - 1) * Sρ.length * S₂.length + S₁.length * Sρ.length * (K - 1)) := by
+  have h2 := wrap_two_stage_sound q K hchar ext rows counts hK hlen hrow hc claimed (truth ext) hclen
+    Check (Rel ext) link inner failed S₁ hS₁ Sρ S₂ hS₂
+  have hsplit := filter_length_le_of_imp_or Accept openBad
+    (fun x => decide (rlc x.1.1 (truth ext) = rlc x.1.1 claimed) ||
+      (decide (Check x.1.1 x.1.2 ((counts x.1.1 x.1.2).map fun c => decide (c % 2 = 1))) &&
+        decide (FormHolds x.2 (rows x.1.1 x.1.2) ext (counts x.1.1 x.1.2))))
+    (fun x hx => by
+      rcases extractor x hx with h | ⟨hchk, hform⟩
+      · exact Or.inl h
+      · right; simp [hchk, hform])
+    (pairs (pairs S₁ Sρ) S₂)
+  omega
+
+end EndToEnd
+
+/-- **The shipped instance.** The batching challenge `γ` is drawn from `GF(2^320)`
+(`Dsig.BinField.BinExt320`, the model of `BinExt`) and the bridge's `η` from `Ext5`: both
+integral-domain instances are constructed, so the only hypotheses left are the lattice
+extractor and the inner protocol's contracts. Rows are at most `2^31` long and counts at most
+`2^31` (`bridge.rs` caps `l1` at 31), both below `p61`. -/
+theorem wrap_end_to_end_sound_shipped {P : Type} (K : Nat)
+    (Accept : (Dsig.BinField.BinExt320 × P) × Ext5 → Bool)
+    (ext : List Bool) (openBad : (Dsig.BinField.BinExt320 × P) × Ext5 → Bool) (eOpen : Nat)
+    (rows : Dsig.BinField.BinExt320 → P → List (List Bool))
+    (counts : Dsig.BinField.BinExt320 → P → List Nat)
+    (Check : Dsig.BinField.BinExt320 → P → List Bool → Prop) [∀ γ ρ ps, Decidable (Check γ ρ ps)]
+    (extractor : ∀ x, Accept x = true → openBad x = true ∨
+      (Check x.1.1 x.1.2 ((counts x.1.1 x.1.2).map fun c => decide (c % 2 = 1)) ∧
+        FormHolds x.2 (rows x.1.1 x.1.2) ext (counts x.1.1 x.1.2)))
+    (hK : ∀ γ ρ, (rows γ ρ).length = K)
+    (hlen : ∀ γ ρ, (counts γ ρ).length = K)
+    (hrow : ∀ γ ρ, ∀ es ∈ rows γ ρ, es.length < Dsig.Piop.p61)
+    (hc : ∀ γ ρ, ∀ c ∈ counts γ ρ, c < Dsig.Piop.p61)
+    (claimed : List Dsig.BinField.BinExt320) (truth : List Bool → List Dsig.BinField.BinExt320)
+    (hclen : claimed.length = (truth ext).length)
+    (Rel : List Bool → Prop)
+    (link : ∀ γ ρ, Check γ ρ ((rows γ ρ).map fun es => gf2BitDot es ext) →
+      rlc γ (truth ext) = rlc γ claimed)
+    (inner : claimed = truth ext → Rel ext) (failed : ¬ Rel ext)
+    (S₁ : List Dsig.BinField.BinExt320) (hS₁ : S₁.Nodup) (Sρ : List P) (S₂ : List Ext5)
+    (hS₂ : S₂.Nodup) (hOpen : ((pairs (pairs S₁ Sρ) S₂).filter openBad).length ≤ eOpen) :
+    ((pairs (pairs S₁ Sρ) S₂).filter Accept).length
+      ≤ eOpen + ((claimed.length - 1) * Sρ.length * S₂.length + S₁.length * Sρ.length * (K - 1)) :=
+  wrap_end_to_end_sound Dsig.Piop.p61 K castNat_ext5_inj Accept ext openBad eOpen rows counts Check
+    extractor hK hlen hrow hc claimed truth hclen Rel link inner failed S₁ hS₁ Sρ S₂ hS₂ hOpen
+
+/-! ## 11. Teeth -/
 
 /-- A verifier that stopped at the parity check accepts a false claim: for the table `[1, 1]`
 and the row `[1, 1]` the true coordinate is `0`, the claimed count `1` has parity `1`, and no
@@ -587,5 +723,12 @@ zerocheck is what excludes such a column; the theorems above take `bs : List Boo
 #tooth tooth_non_boolean_column_breaks_the_count :
     rdot (wvec (5 : Int) [[1]]) [2] = rlc (5 : Int) [castNat 2] ∧
       rdot (wvec (5 : Int) [[1]]) [1] ≠ rlc (5 : Int) [castNat 2] := by decide
+
+/-- The extractor hypothesis carries the weight of `wrap_end_to_end_sound`: a verdict that
+accepts every challenge triple, with no extractor, accepts both triples of a `1 × 1 × 2` grid
+while the bound with `eOpen = 0`, one claim and one equation is `0`. -/
+#tooth tooth_without_the_extractor_every_triple_can_be_accepted :
+    ((pairs (pairs [(zero : Fp61)] [()]) [(zero : Fp61), one]).filter fun _ => true).length = 2 ∧
+      0 + ((1 - 1) * 1 * 2 + 1 * 1 * (1 - 1)) = 0 := by decide
 
 end Dsig.Crypto.OuterWrap
