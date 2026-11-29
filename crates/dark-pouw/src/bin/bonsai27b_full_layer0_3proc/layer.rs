@@ -235,9 +235,9 @@ impl Plan {
             silu16: VecSplineTable::quad256(-16.0, 32.0, silu),
             sigmoid: VecSplineTable::quad256(-32.0, 64.0, sigmoid),
             gtabs,
-            // exp on [-1023.5, 0.5): the decay arguments c_t - c_s are negative. A smooth function on the whole window keeps
-            // the verified spline's adjacent-bucket tolerance at the interpolation error (the earlier exp(min(x, 0.5)) had
-            // a kink at 0.5 that set the tolerance for every input).
+            // exp on [-1023.5, 0.5), evaluated at dlt / 8 (see the decay stage). A smooth function on the whole window
+            // keeps the verified spline's adjacent-bucket tolerance at the interpolation error (the earlier
+            // exp(min(x, 0.5)) had a kink at 0.5 that set the tolerance for every input).
             exp: VecSplineTable::from_fn(12, 10, 2, 46, -1023.5, 1024.0, |x: f64| x.exp()),
             //                 W      fw  val  fy int newton fwn
             rs_in: RsqrtSite::new(4.0, 48, 51, 20, 3, 2, 30),
@@ -359,8 +359,21 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
         }
         dlt
     });
+    // Gamma = exp(dlt) = exp(dlt / 8)^8. The table covers exp on [-1023.5, 0.5), i.e. dlt in [-8188, 4), and nothing
+    // bounds dlt by construction (it is a sum of up to t - 1 negative gates), so the window is enforced: honest
+    // dlt in [-4096, 0] passes the range check below, and anything it accepts is >= -8192 (range_check_sound). An
+    // out-of-window decay sum therefore aborts instead of wrapping to a wrong bucket.
+    if p.checks.range {
+        let w = p.add_const(&dlt, (1u64 << 32) - 1); // dlt at 2^20: w in [0, 2^32) iff dlt in [-4096, 2^-20)
+        p.range_check(&w, 32);
+    }
     let texp = [plan.exp.clone()];
-    let gam = sto(p, &SplineSpec { tables: &texp, tab_of: None, in_frac: 20, val_bits: 30 }, &dlt, 24, 1);
+    // in_frac 23 reads the 2^20-scaled dlt as dlt / 8.
+    let mut gam = sto(p, &SplineSpec { tables: &texp, tab_of: None, in_frac: 23, val_bits: 33 }, &dlt, 24, 1);
+    for _ in 0..3 {
+        let sq = p.square(&gam); // 2^48, |.| <= 1
+        gam = tv(p, &sq, 50, 24);
+    }
     let pair_idx = |h: usize, ti: usize, si: usize| h * t * (t - 1) / 2 + ti * (ti - 1) / 2 + si;
 
     // ---- GDN core (dealer 0 for the pair-held matrix work) ----
