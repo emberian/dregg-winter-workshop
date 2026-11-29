@@ -1,5 +1,5 @@
 import Dsig.Compiler.RegionDescriptor.WordWitness
-import Dsig.Compiler.RegionDescriptor.Compile
+import Dsig.Compiler.RegionDescriptor.CompileBit
 
 /-! # `Dsig.Compiler.RegionDescriptor.WordCompile` — regions to a word-level descriptor
 
