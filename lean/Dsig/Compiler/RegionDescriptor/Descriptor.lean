@@ -15,7 +15,8 @@ has `o = pub`.
 `circuitDescriptor_sound`: a satisfying assignment whose public column holds the input bits
 holds the circuit's value on every public row. `circuitDescriptor_complete`: the honest witness
 `witnessOf`, read out of the column lists `witnessColumns`, satisfies the descriptor for the
-public column of the circuit's values. -/
+public column of the circuit's values. `circuitDescriptor_valid`: the descriptor passes
+`validateDescriptor`. All three are for well-formed circuits of at most `2 ^ 24` gates. -/
 
 namespace Dsig.Compiler.RegionDescriptor
 
@@ -838,5 +839,109 @@ theorem circuitDescriptor_complete (c : Circuit) (hwf : GatesWF c.gates)
     · rcases List.mem_cons.mp hp with rfl | hp
       · exact pullY_complete c hwf hfit pub pin
       · cases hp
+
+/-! ## The descriptor passes the schema validator -/
+
+theorem le_rowsLogFrom (n : Nat) : ∀ (f k : Nat), k ≤ rowsLogFrom n f k
+  | 0, k => Nat.le_refl k
+  | f + 1, k => by
+    unfold rowsLogFrom
+    split
+    · exact Nat.le_refl k
+    · exact Nat.le_trans (Nat.le_succ k) (le_rowsLogFrom n f (k + 1))
+
+theorem one_le_rowsLog (n : Nat) : 1 ≤ rowsLog n := le_rowsLogFrom n n 1
+
+theorem colVals_lt (c : Circuit) (f : Nat → Option Gate → Nat) (B : Nat)
+    (h : ∀ r, r < nRows c → f r c.gates[r]? < B) : ∀ x ∈ colVals c f, x < B := by
+  intro x hx
+  rw [colVals_eq_map] at hx
+  obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hx
+  exact h r (List.mem_range.mp hr)
+
+theorem qgOf_lt (g : Option Gate) : qgOf g < p61 := by
+  rcases g with _ | g
+  · decide
+  · cases g <;> simp only [qgOf] <;> decide
+theorem qlOf_lt (g : Option Gate) : qlOf g < p61 := by
+  rcases g with _ | g
+  · decide
+  · cases g <;> simp only [qlOf] <;> decide
+theorem qaOf_lt (g : Option Gate) : qaOf g < p61 := by
+  rcases g with _ | g
+  · decide
+  · cases g <;> simp only [qaOf] <;> decide
+theorem qmOf_lt (g : Option Gate) : qmOf g < p61 := by
+  rcases g with _ | g
+  · decide
+  · cases g <;> simp only [qmOf] <;> decide
+theorem qcOf_lt (g : Option Gate) : qcOf g < p61 := by
+  rcases g with _ | g
+  · decide
+  · cases g <;> simp only [qcOf] <;> first | decide | (rename_i b; cases b <;> decide)
+theorem ipOf_lt (len nOut r : Nat) (g : Option Gate) : ipOf len nOut r g < p61 := by
+  unfold ipOf
+  generalize (g.isSome && (g == some Gate.inp || decide (len - nOut ≤ r))) = b
+  cases b <;> decide
+
+section
+variable (c : Circuit)
+theorem gate_eval_valid : exprValidOn (gTable c) evalGateExpr = true := rfl
+theorem gate_pub_valid : exprValidOn (gTable c) pubGateExpr = true := rfl
+theorem gate_eval_degree : exprDegree evalGateExpr = 4 := rfl
+theorem gate_pub_degree : exprDegree pubGateExpr = 2 := rfl
+theorem findTable_g : findTable (circuitDescriptor c) "g" = some (gTable c) := rfl
+theorem sel_valid : affineValidOn (gTable c) (.const 1) = true := rfl
+theorem sel_unit : isUnitNumerator (circuitDescriptor c) (gTable c) (.const 1) = true := rfl
+theorem mx_col : (findColumn (gTable c) "mx").isSome = true := rfl
+theorem my_col : (findColumn (gTable c) "my").isSome = true := rfl
+theorem tup_xi : tupleValidOn (gTable c) [.col "xi", .col "x"] = true := rfl
+theorem tup_yi : tupleValidOn (gTable c) [.col "yi", .col "y"] = true := rfl
+theorem tup_idx : tupleValidOn (gTable c) [.col "idx", .col "o"] = true := rfl
+theorem cd_tables : (circuitDescriptor c).tables = [gTable c] := rfl
+theorem cd_polyGates : (circuitDescriptor c).polyGates = [
+      { name := "gate_eval", table := "g", expr := evalGateExpr },
+      { name := "gate_pub", table := "g", expr := pubGateExpr }] := rfl
+theorem cd_pulls : (circuitDescriptor c).logupPulls = [pullX, pullY] := rfl
+theorem cd_buses : (circuitDescriptor c).linmemBuses = [] := rfl
+theorem cd_bounds : (circuitDescriptor c).beforeBounds = [] := rfl
+theorem cd_keccak : (circuitDescriptor c).keccakCalls = [] := rfl
+theorem gTable_name : (gTable c).name = "g" := rfl
+theorem gTable_logRows : (gTable c).logRows = rowsLog c.gates.length := rfl
+theorem gTable_columns : (gTable c).columns = [
+      .committed "o", .committed "x", .committed "y", .committed "mx", .committed "my",
+      .pubCol "pub",
+      .preprocessedIndex "idx",
+      .preprocessedValues "qg" (colVals c fun _ g => qgOf g),
+      .preprocessedValues "qc" (colVals c fun _ g => qcOf g),
+      .preprocessedValues "ql" (colVals c fun _ g => qlOf g),
+      .preprocessedValues "qa" (colVals c fun _ g => qaOf g),
+      .preprocessedValues "qm" (colVals c fun _ g => qmOf g),
+      .preprocessedValues "xi" (colVals c xiOf),
+      .preprocessedValues "yi" (colVals c yiOf),
+      .preprocessedValues "ip" (colVals c (ipOf c.gates.length c.nOut))] := rfl
+end
+
+
+/-- The descriptor of a well-formed circuit of at most `2 ^ 24` gates passes `validateDescriptor`. -/
+theorem circuitDescriptor_valid (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24) :
+    validateDescriptor (circuitDescriptor c) = .ok () := by
+  have h1 := one_le_rowsLog c.gates.length
+  have h2 := rowsLog_le c.gates.length 24 hfit (by decide)
+  have hN := nRows_lt_p61 c hfit
+  have hlen : ∀ f, (colVals c f).length = 1 <<< rowsLog c.gates.length := colVals_length c
+  have v1 := eq_true (colVals_lt c (fun _ g => qgOf g) p61 (fun _ _ => qgOf_lt _))
+  have v2 := eq_true (colVals_lt c (fun _ g => qcOf g) p61 (fun _ _ => qcOf_lt _))
+  have v3 := eq_true (colVals_lt c (fun _ g => qlOf g) p61 (fun _ _ => qlOf_lt _))
+  have v4 := eq_true (colVals_lt c (fun _ g => qaOf g) p61 (fun _ _ => qaOf_lt _))
+  have v5 := eq_true (colVals_lt c (fun _ g => qmOf g) p61 (fun _ _ => qmOf_lt _))
+  have v6 := eq_true (colVals_lt c xiOf p61 (fun r hr => Nat.lt_trans (xiAt_lt c hwf r hr) hN))
+  have v7 := eq_true (colVals_lt c yiOf p61 (fun r hr => Nat.lt_trans (yiAt_lt c hwf r hr) hN))
+  have v8 := eq_true (colVals_lt c (ipOf c.gates.length c.nOut) p61 (fun _ _ => ipOf_lt _ _ _ _))
+  simp +decide [validateDescriptor, validateTable, cd_tables, cd_polyGates, cd_pulls, cd_buses, cd_bounds,
+    cd_keccak, gTable_name, gTable_logRows, gTable_columns, EmitColumn.name, h1, h2, hlen, v1, v2, v3, v4, v5,
+    v6, v7, v8, findTable_g, gate_eval_valid, gate_pub_valid, sel_valid, sel_unit, mx_col, my_col,
+    tup_xi, tup_yi, tup_idx, pullX, pullY]
+  rfl
 
 end Dsig.Compiler.RegionDescriptor
