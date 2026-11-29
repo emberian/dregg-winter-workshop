@@ -603,7 +603,7 @@ struct PermRow {
 /// Assign the permutation table: rate inputs, S-box outputs, and (with `merkle`) the path columns.
 fn set_perm_table(w: &mut Witness, rows: &[PermRow], merkle: bool) -> Result<(), WitnessError> {
     let names = sbox_columns();
-    let mut sboxes = vec![Vec::with_capacity(rows.len()); POSEIDON2_SBOXES];
+    let mut sboxes: Vec<Vec<Fp>> = (0..POSEIDON2_SBOXES).map(|_| Vec::with_capacity(rows.len())).collect();
     let mut trace = Vec::with_capacity(POSEIDON2_SBOXES);
     for row in rows {
         let mut s = [Fp::ZERO; 16];
