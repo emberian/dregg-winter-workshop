@@ -113,7 +113,7 @@ impl TwistProof {
     }
 
     pub fn from_bytes(params: &TwistParams, bytes: &[u8]) -> Option<Self> {
-        if bytes.len() % BIN_EXT_BYTES != 0 {
+        if !bytes.len().is_multiple_of(BIN_EXT_BYTES) {
             return None;
         }
         let mut it = bytes.chunks_exact(BIN_EXT_BYTES).map(|c| E::from_bytes(c.try_into().expect("chunk width")));

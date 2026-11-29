@@ -24,6 +24,7 @@ General-purpose von Neumann zkVMs force the prover to commit to sequential instr
    - **`dsig-piop`**: Zero-Rust-constraint (`Law #1` AST-gated) `.dsig.cbor` relational interpreter with `Libra` sumcheck HVZK, `Shape B` `LogUp`, `LinMem`, and `Before` buses.
    - **`dsig-binfield` & `dsig-keccak-gkr`**: Hardware `PCLMULQDQ`/`PMULL` `GF(2^64)` and recursive Wiedemann binary tower `GF(2) -> ... -> GF(2^256)` + `GF(2^320)` extension, 1-bit-per-bit Lin–Chung–Han additive-subspace BaseFold (`BinPcs`), and batched `Keccak-f[1600]` GKR.
    - **`dsig-hypergraph`**: Flat CSR open hypergraphs, functorial `Optic` reverse-mode cotangent sumcheck (`0` committed intermediate wires on linear layers; $2d$ rank-1 state on bilinear updates), and tensorized `Shout` one-hot lookups.
+   - **`dsig-twist`**: the Twist read/write memory argument over bit columns and `GF(2^320)` challenges (one read and one write per cycle, `K` cells, `d` address digits), reduced to claims on one bit commitment; construction, measurements and open items in [`notes/twist.md`](notes/twist.md).
    - **`dsig-agg` & `dsig-dark-coord`**: Byte-exact `leanSPHINCS` verifier/signer, prefix-confined 2-of-3 bitsliced MPC threshold signing (`open_prefix`), succinct batch verification, and `< 500 KiB` WHIR-backed dark batch clearing (`dark_fba`) & convex dual-decomposition dispatch (`dark_dispatch`).
 
 ---
