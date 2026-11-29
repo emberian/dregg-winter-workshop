@@ -350,6 +350,11 @@ pub struct ProjStats {
 }
 
 /// Largest `|m|` among reconstructed decryption outputs (centred `Fp61`).
+/// A 16-byte seed for the 3PC layers, drawn from the run's [`SeedSource`] under `label`.
+fn seed16(seeds: &SeedSource, label: &[u8]) -> [u8; 16] {
+    seeds.draw(label)[..16].try_into().unwrap()
+}
+
 fn msg_abs_max(shares: &[[u64; 3]]) -> u64 {
     shares.iter().map(|s| { let v = fp61_add(fp61_add(s[0], s[1]), s[2]); if v > P61 / 2 { P61 - v } else { v } }).max().unwrap_or(0)
 }
@@ -509,6 +514,7 @@ pub fn run_layer0_swiglu_3custodian(
     ctx: &SubringPt6Ctx,
     keys: &Pt6CustodianKeys,
     crt9: &Exact9PlaneCrt,
+    seeds: &SeedSource,
 ) -> Swiglu3PcReport {
     // 1. 3-Custodian Verifiable `RMSNorm(h)` (`dark-nonlin` DPF `rsqrt` spline + `B61Ext5` SPDZ MACs)
     // Scale-invariance `RMSNorm(h; eps) == RMSNorm(c * h; c^2 * eps)` centers Layer-0 variance in `[0.04, 16.04)`.
@@ -517,7 +523,7 @@ pub fn run_layer0_swiglu_3custodian(
     let gamma: Vec<f64> = post_ln_w.iter().map(|&w| 1.0 + (w as f64)).collect();
     let eps_scaled = pub_rms_prescale * pub_rms_prescale * (QWEN35_RMS_EPS as f64);
     let tr0 = Instant::now();
-    let mut rms_spdz = SpdzLayerContext::new([0x21u8; 16]);
+    let mut rms_spdz = SpdzLayerContext::new(seed16(seeds, b"qwen35/v1/rms-spdz"));
     let mut x_q40_all = Vec::with_capacity(m_tok * QWEN35_D_MODEL);
     let mut rms_kb = 0usize;
     for i in 0..m_tok {
@@ -526,7 +532,7 @@ pub fn run_layer0_swiglu_3custodian(
             .map(|&v| (v as f64) * pub_rms_prescale)
             .collect();
         assert!(rms_row_peak(&row_f64, &gamma, eps_scaled) < (1u64 << (X1_Q40_VAL_BITS - 40)) as f64, "row {i}: RMSNorm output exceeds the rescale bound");
-        let x_q20 = share_f64_vec_q20(&row_f64, &[0x30 + (i as u8); 16]).expect("RMSNorm row within the exact-unwrap range");
+        let x_q20 = share_f64_vec_q20(&row_f64, &seeds.draw(&[b"qwen35/input-share/".as_slice(), &(i as u64).to_le_bytes()].concat())).expect("RMSNorm row within the exact-unwrap range");
         let rms = eval_rmsnorm_3pc(&x_q20, &gamma, eps_scaled, &rsqrt_tab, &mut rms_spdz).expect("rmsnorm 3pc");
         rms_kb += 2 * rms.dpf_key_bytes;
         x_q40_all.extend_from_slice(&rms.y_q40);
@@ -536,7 +542,7 @@ pub fn run_layer0_swiglu_3custodian(
 
     // 2. Rescale `[x]_{Q40} -> [m_x]_{Q7}` + 3-Custodian Threshold RLWE Share Encryption (`s = s_0 + s_1 + s_2`)
     let trs0 = Instant::now();
-    let conv_prg = DealerPrg::new([0x41u8; 16]);
+    let conv_prg = DealerPrg::new(seed16(seeds, b"qwen35/v1/conv-prg"));
     let m_x_sh = rescale_fp61_to_int_shares_3pc(&x_q40_all, X1_Q40_VAL_BITS, 40 - ACT_SCALE_BITS, &conv_prg);
     let mut rescale_3pc_ms = trs0.elapsed().as_secs_f64() * 1e3;
     let enc_x1 = CustodianEncryptedBatch::encrypt_3pc(
@@ -555,13 +561,14 @@ pub fn run_layer0_swiglu_3custodian(
     rescale_3pc_ms += trs1.elapsed().as_secs_f64() * 1e3;
 
     let tsi = Instant::now();
-    let mut silu_spdz = SpdzLayerContext::new([0x82u8; 16]);
+    let mut silu_spdz = SpdzLayerContext::new(seed16(seeds, b"qwen35/v1/silu-spdz"));
     let (silu_q40, _views, silu_one_kb) = eval_spline_layer_3pc(&silu_tab, &gate_u32, &mut silu_spdz, &FaultInjection::default()).expect("silu 3pc");
     silu_spdz.verify_layer_batch(b"qwen35-l0-silu").expect("silu SPDZ MAC valid");
     let silu_3pc_ms = tsi.elapsed().as_secs_f64() * 1e3;
     let silu_dpf_bytes = 2 * gate_u32.len() * silu_one_kb;
 
     // 5. 3-Custodian Beaver Hadamard `SiLU(gate) ⊙ up` (`Q20 * Q28 -> Q48` in `Fp61`, zero `up` wrap!) + Rescale `Q48 -> Q10`
+    let hadamard_seed = seeds.draw(b"qwen35/v1/hadamard-beaver");
     let thad = Instant::now();
     let silu_q20_fp = rescale_fp61_3pc(&silu_q40, SILU_Q40_VAL_BITS, 20, &conv_prg);
     let up_scale_q28: Vec<u64> = (0..QWEN35_D_FF)
@@ -572,7 +579,7 @@ pub fn run_layer0_swiglu_3custodian(
             let sc28 = up_scale_q28[idx % QWEN35_D_FF];
             let s_fp = silu_q20_fp[idx];
             let u_fp = up_sh[idx].map(|v| fp61_mul(v, sc28));
-            mul_fp61_3pc_ts256(s_fp, u_fp, &[0x85u8; 16], b"swiglu/hadamard-beaver", idx as u64)
+            mul_fp61_3pc_ts256(s_fp, u_fp, &hadamard_seed, b"swiglu/hadamard-beaver", idx as u64)
         })
         .collect();
     let hadamard_3pc_ms = thad.elapsed().as_secs_f64() * 1e3;
@@ -720,6 +727,7 @@ pub fn run_layer0_swiglu_v2_compact_quad(
     hints_up: &[CompactWeightHint; 3],
     hints_down: &[CompactWeightHint; 3],
     crt9: &Exact9PlaneCrt,
+    seeds: &SeedSource,
 ) -> Swiglu3PcReport {
     let rsqrt_tab = SplineTable4096::rsqrt_range(0.04, 16.0);
     // Same 22-bit ring layout as the scalar `SplineTable256Quad::silu` (x_min -8, tick 2^-18, Q46 output), with the
@@ -729,13 +737,13 @@ pub fn run_layer0_swiglu_v2_compact_quad(
     let eps_scaled = pub_rms_prescale * pub_rms_prescale * (QWEN35_RMS_EPS as f64);
 
     let tr0 = Instant::now();
-    let mut rms_spdz = SpdzLayerContext::new([0x22u8; 16]);
+    let mut rms_spdz = SpdzLayerContext::new(seed16(seeds, b"qwen35/v2/rms-spdz"));
     let mut x_q40_all = Vec::with_capacity(m_tok * QWEN35_D_MODEL);
     let mut rms_kb = 0usize;
     for i in 0..m_tok {
         let row_f64: Vec<f64> = h_in[i * QWEN35_D_MODEL..(i + 1) * QWEN35_D_MODEL].iter().map(|&v| (v as f64) * pub_rms_prescale).collect();
         assert!(rms_row_peak(&row_f64, &gamma, eps_scaled) < (1u64 << (X1_Q40_VAL_BITS - 40)) as f64, "row {i}: RMSNorm output exceeds the rescale bound");
-        let x_q20 = share_f64_vec_q20(&row_f64, &[0x30 + (i as u8); 16]).expect("RMSNorm row within the exact-unwrap range");
+        let x_q20 = share_f64_vec_q20(&row_f64, &seeds.draw(&[b"qwen35/input-share/".as_slice(), &(i as u64).to_le_bytes()].concat())).expect("RMSNorm row within the exact-unwrap range");
         let rms = eval_rmsnorm_3pc(&x_q20, &gamma, eps_scaled, &rsqrt_tab, &mut rms_spdz).expect("rmsnorm 3pc");
         rms_kb += 2 * rms.dpf_key_bytes;
         x_q40_all.extend_from_slice(&rms.y_q40);
@@ -744,7 +752,7 @@ pub fn run_layer0_swiglu_v2_compact_quad(
     let rmsnorm_3pc_ms = tr0.elapsed().as_secs_f64() * 1e3;
 
     let trs0 = Instant::now();
-    let conv_prg = DealerPrg::new([0x42u8; 16]);
+    let conv_prg = DealerPrg::new(seed16(seeds, b"qwen35/v2/conv-prg"));
     let m_x_sh = rescale_fp61_to_int_shares_3pc(&x_q40_all, X1_Q40_VAL_BITS, 40 - ACT_SCALE_BITS, &conv_prg);
     let mut rescale_3pc_ms = trs0.elapsed().as_secs_f64() * 1e3;
 
@@ -762,19 +770,20 @@ pub fn run_layer0_swiglu_v2_compact_quad(
     rescale_3pc_ms += trs1.elapsed().as_secs_f64() * 1e3;
 
     let tsi = Instant::now();
-    let mut silu_spdz = SpdzLayerContext::new([0x87u8; 16]);
+    let mut silu_spdz = SpdzLayerContext::new(seed16(seeds, b"qwen35/v2/silu-spdz"));
     let ((silu_q46, _views, silu_one_kb), _vstats) = eval_vec_spline_layer_3pc(&qsilu_tab, &gate_u22, &mut silu_spdz, &FaultInjection::default()).expect("quad silu 3pc (one-hot checked)");
     silu_spdz.verify_layer_batch(b"qwen35-v2-quad-silu").expect("quad silu SPDZ valid");
     let silu_3pc_ms = tsi.elapsed().as_secs_f64() * 1e3;
     let silu_dpf_bytes = 2 * gate_u22.len() * silu_one_kb;
 
+    let hadamard_seed = seeds.draw(b"qwen35/v2/hadamard-beaver");
     let thad = Instant::now();
     let silu_q20_fp = rescale_fp61_3pc(&silu_q46, QSILU_Q46_VAL_BITS, 26, &conv_prg);
     let up_scale_q28: Vec<u64> = (0..QWEN35_D_FF).map(|j| ((w_up.col_scales[j] / ACT_SCALE_F64) * ((1u64 << 28) as f64)).round() as u64).collect();
     let act_q48: Vec<[u64; 3]> = (0..m_tok * QWEN35_D_FF)
         .map(|idx| {
             let sc28 = up_scale_q28[idx % QWEN35_D_FF];
-            mul_fp61_3pc_ts256(silu_q20_fp[idx], up_sh[idx].map(|v| fp61_mul(v, sc28)), &[0x89u8; 16], b"swiglu-v2/hadamard", idx as u64)
+            mul_fp61_3pc_ts256(silu_q20_fp[idx], up_sh[idx].map(|v| fp61_mul(v, sc28)), &hadamard_seed, b"swiglu-v2/hadamard", idx as u64)
         })
         .collect();
     let hadamard_3pc_ms = thad.elapsed().as_secs_f64() * 1e3;
@@ -824,6 +833,10 @@ fn locate_snapshot() -> Result<PathBuf, String> {
 
 fn main() -> Result<(), String> {
     set_num_threads(0);
+    // Every key share, 3PC dealer/MAC seed, input sharing and Beaver seed below comes from `seeds`. `--fixed-seeds`
+    // makes a run bit-reproducible and public: anyone with the source then holds every key and mask.
+    let fixed = std::env::args().skip(1).any(|a| a == "--fixed-seeds");
+    let seeds = if fixed { SeedSource::FixedForBenchmark(b"qwen35-dark-pouw-e2e") } else { SeedSource::OsEntropy };
     let snap_dir = locate_snapshot()?;
     println!("=== Audited 3-Custodian + Dark-PoUW Qwen/Qwen3.5-0.8B-Base Layer-0 SwiGLU E2E ===");
     println!("Snapshot: {} | threads={} | r={TILE_R}", snap_dir.display(), num_threads());
@@ -868,13 +881,12 @@ fn main() -> Result<(), String> {
 
     // 1. Baseline: Subring-RLWE (`rows_pad = 2432`) + 4096-Bucket Linear DPF `SiLU`
     let ctx = SubringPt6Ctx::new();
-    // Key seeds are fixed for a reproducible benchmark; every seed_a, seed_e_p and decryption mask is OS-random.
-    let sk_sh = keygen_pt6_3custodian(&ctx, &SeedSource::FixedForBenchmark(b"qwen35-3custodian-key"));
+    let sk_sh = keygen_pt6_3custodian(&ctx, &seeds);
     println!(
         "\n--- [V1 Baseline] Subring-RLWE (rows_pad=2432) + 4096-Bucket Linear DPF (sk_l1=[{},{},{}]) ---",
         sk_sh.shares[0].l1_norm, sk_sh.shares[1].l1_norm, sk_sh.shares[2].l1_norm
     );
-    let rep = run_layer0_swiglu_3custodian(&h_l0, m_tok, pub_rms_prescale, post_ln_w, &qw_gate, &qw_up, &qw_down, &ctx, &sk_sh, &crt9);
+    let rep = run_layer0_swiglu_3custodian(&h_l0, m_tok, pub_rms_prescale, post_ln_w, &qw_gate, &qw_up, &qw_down, &ctx, &sk_sh, &crt9, &seeds);
     let y_cos = cosine_sim(&y_ref, &rep.y_dark);
     let y_max_abs = y_ref.iter().zip(&rep.y_dark).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     println!("  V1 Layer-0 SwiGLU Fidelity: cosine={y_cos:.8}, max_abs_diff={y_max_abs:.5}");
@@ -883,8 +895,8 @@ fn main() -> Result<(), String> {
     // 2. Optimized V2: Offline `U_p = S_p * W` Key-Weight Hints + `CompactMlwe` (`T` rows!) + 256-Bucket Quadratic DPF `SiLU`
     println!("\n--- [V2 Optimized] Compact-MLWE (`U_p = S_p * W`, m_pad=128, T=40 rows, d_LWE={D_LWE}) + 256-Bucket Quadratic DPF ---");
     let th_pre = Instant::now();
-    let sk_cmlwe_1024 = CompactMlweKey::keygen_3custodian(QWEN35_D_MODEL, &SeedSource::FixedForBenchmark(b"qwen35-cmlwe-k1024"));
-    let sk_cmlwe_3584 = CompactMlweKey::keygen_3custodian(QWEN35_D_FF, &SeedSource::FixedForBenchmark(b"qwen35-cmlwe-k3584"));
+    let sk_cmlwe_1024 = CompactMlweKey::keygen_3custodian(QWEN35_D_MODEL, &seeds);
+    let sk_cmlwe_3584 = CompactMlweKey::keygen_3custodian(QWEN35_D_FF, &seeds);
     let hints_gate = CompactWeightHint::precompute_3custodian(&sk_cmlwe_1024, &qw_gate.b_int8, QWEN35_D_MODEL, QWEN35_D_FF);
     let hints_up = CompactWeightHint::precompute_3custodian(&sk_cmlwe_1024, &qw_up.b_int8, QWEN35_D_MODEL, QWEN35_D_FF);
     let hints_down = CompactWeightHint::precompute_3custodian(&sk_cmlwe_3584, &qw_down.b_int8, QWEN35_D_FF, QWEN35_D_MODEL);
@@ -892,7 +904,7 @@ fn main() -> Result<(), String> {
 
     let rep_v2 = run_layer0_swiglu_v2_compact_quad(
         &h_l0, m_tok, pub_rms_prescale, post_ln_w, &qw_gate, &qw_up, &qw_down,
-        &sk_cmlwe_1024, &sk_cmlwe_3584, &hints_gate, &hints_up, &hints_down, &crt9,
+        &sk_cmlwe_1024, &sk_cmlwe_3584, &hints_gate, &hints_up, &hints_down, &crt9, &seeds,
     );
     let y_v2_cos = cosine_sim(&y_ref, &rep_v2.y_dark);
     let y_v2_max_abs = y_ref.iter().zip(&rep_v2.y_dark).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
@@ -942,8 +954,8 @@ fn main() -> Result<(), String> {
     assert_eq!(rep.sample_ct.b_body, flat_wire::ct_from_flat_bytes(&ct_flat).unwrap().b_body);
     let ct_flat_dec_us = t3.elapsed().as_secs_f64() * 1e6;
 
-    write_results_json(load_s, m_tok, y_cos, y_max_abs, &sk_sh, &rep, &prompt_json, (ct_cbor.len(), ct_cbor_enc_us, ct_cbor_dec_us), (ct_flat.len(), ct_flat_enc_us, ct_flat_dec_us))?;
-    write_v2_comparison_json(m_tok, offline_hint_ms, (y_cos, y_max_abs), (y_v2_cos, y_v2_max_abs), &rep, &rep_v2, &prompt_json)?;
+    write_results_json(load_s, m_tok, y_cos, y_max_abs, &sk_sh, &rep, &prompt_json, (ct_cbor.len(), ct_cbor_enc_us, ct_cbor_dec_us), (ct_flat.len(), ct_flat_enc_us, ct_flat_dec_us), &seeds)?;
+    write_v2_comparison_json(m_tok, offline_hint_ms, (y_cos, y_max_abs), (y_v2_cos, y_v2_max_abs), &rep, &rep_v2, &prompt_json, &seeds)?;
     Ok(())
 }
 
@@ -965,11 +977,12 @@ fn cpu_model() -> String {
 }
 
 /// Scope and provenance fields shared by both result JSONs.
-fn provenance_json() -> String {
+fn provenance_json(seeds: &SeedSource) -> String {
     let a_abs_max = Q_PT6 / 2;
     let (b1024, b3584) = (integer_gemm_bound(QWEN35_D_MODEL, a_abs_max).unwrap(), integer_gemm_bound(QWEN35_D_FF, a_abs_max).unwrap());
     format!(
-        "  \"simulation\": \"single-process, 3 semi-honest custodians, trusted dealer\",\n  \"cleartext_layers\": \"embed, L0 mixer, L1..23, final norm, LM head\",\n  \"seeds\": {{\"os_random_per_encryption\": [\"seed_a\", \"seed_e_p (3 custodians)\", \"distributed-decrypt dealer mask seed\"], \"fixed_for_benchmark\": [\"custodian key shares (RLWE and Compact-MLWE)\", \"3PC nonlinear-layer seeds\"], \"per_key_batch_counter\": true}},\n  \"d_lwe\": {D_LWE},\n  \"compact_mlwe_sample_cap_rows\": {SAMPLE_CAP},\n  \"settlement\": \"dual-prime p61+M61 exact-integer Freivalds + range check\",\n  \"settlement_range_bound\": {{\"formula\": \"K * (Q_PT6 - 1)/2 * 127\", \"k1024\": {b1024}, \"k3584\": {b3584}}},\n  \"tile_proof\": \"O(r)-byte strip opening (two 16 x r strips + Merkle paths), O(r^2) verify, no sumcheck\",\n  \"cpu\": {:?},\n",
+        "  \"simulation\": \"single-process, 3 semi-honest custodians, trusted dealer\",\n  \"cleartext_layers\": \"embed, L0 mixer, L1..23, final norm, LM head\",\n  \"seeds\": {{\"source\": {:?}, \"os_random_per_encryption\": [\"seed_a\", \"seed_e_p (3 custodians)\", \"distributed-decrypt dealer mask seed\"], \"from_source\": [\"custodian key shares (RLWE and Compact-MLWE)\", \"3PC dealer, MAC and conversion seeds\", \"input sharing\", \"Hadamard Beaver seeds\"], \"per_key_batch_counter\": true}},\n  \"d_lwe\": {D_LWE},\n  \"compact_mlwe_sample_cap_rows\": {SAMPLE_CAP},\n  \"settlement\": \"dual-prime p61+M61 exact-integer Freivalds + range check\",\n  \"settlement_range_bound\": {{\"formula\": \"K * (Q_PT6 - 1)/2 * 127\", \"k1024\": {b1024}, \"k3584\": {b3584}}},\n  \"tile_proof\": \"O(r)-byte strip opening (two 16 x r strips + Merkle paths), O(r^2) verify, no sumcheck\",\n  \"cpu\": {:?},\n",
+        if seeds.is_fixed_for_benchmark() { "fixed_for_benchmark" } else { "os_entropy" },
         cpu_model()
     )
 }
@@ -985,6 +998,7 @@ fn write_results_json(
     prompt_json: &[String],
     ct_cbor: (usize, f64, f64),
     ct_flat: (usize, f64, f64),
+    seeds: &SeedSource,
 ) -> Result<(), String> {
     let sum_f = |f: fn(&ProjStats) -> f64| -> f64 { rep.projs.iter().map(f).sum() };
     let sum_u = |f: fn(&ProjStats) -> usize| -> usize { rep.projs.iter().map(f).sum() };
@@ -1046,7 +1060,7 @@ fn write_results_json(
         p0.proof_cbor_bytes, p0.cbor_enc_us, p0.cbor_dec_us, p0.proof_flat_bytes, p0.flat_enc_us, p0.flat_dec_us,
         ct_cbor.0, ct_cbor.1, ct_cbor.2, ct_flat.0, ct_flat.1, ct_flat.2,
         prompt_json.join(",\n"), proj_entries.join(",\n"),
-        prov = provenance_json(),
+        prov = provenance_json(seeds),
     );
 
     let out_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/qwen35_dark_pouw_e2e.json");
@@ -1067,6 +1081,7 @@ fn write_v2_comparison_json(
     v1: &Swiglu3PcReport,
     v2: &Swiglu3PcReport,
     prompt_json: &[String],
+    seeds: &SeedSource,
 ) -> Result<(), String> {
     let tot_ms = |r: &Swiglu3PcReport| -> f64 {
         let p_ms: f64 = r.projs.iter().map(|p| {
@@ -1115,7 +1130,7 @@ fn write_v2_comparison_json(
         v2.projs[0].dims.0, v2_acc.0, v2_acc.1, v2.rmsnorm_3pc_ms, v2.silu_3pc_ms, v2.hadamard_3pc_ms, v2.rescale_3pc_ms,
         sum_p(v2, |p| p.enc_3pc_ms), v2.silu_dpf_bytes, fmt_projs(v2),
         prompt_json.join(",\n"),
-        prov = provenance_json(),
+        prov = provenance_json(seeds),
     );
 
     let out_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/qwen35_dark_pouw_e2e_v2.json");
