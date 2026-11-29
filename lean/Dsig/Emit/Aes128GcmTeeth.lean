@@ -20,15 +20,27 @@ open Dsig.Ir Dsig.Piop Dsig.Emit.RealCrypto Dsig.Emit.Aes128Gcm
 
 set_option autoImplicit false
 
-/-- Deviations from the honest computation: the round key of a row, an S-box output byte of a
-row and block, the state leaving a row, the state a row reads, the `Z` produced on a GHASH row,
-the public tag, and single cells `(table, column, row, value)` overwritten at the end. -/
+/-- Deviations from the honest computation: the round key of a row; the key schedule's S-box
+output `(row, j, y)`, with the round key following from it; an S-box output byte of a row and
+block; the state leaving a row (row `0`: the initial state); the state a row reads; a delta
+added to the `d` bytes of a row and block, with the row's output following from it; on a GHASH
+row the `Z` produced, the `Z` read and the `V` produced; at the start of block `i` the `Y_i` and
+the `H` read; on the tag row the `Y_m` and the `E_K(J0)` read; the public tag; and single cells
+`(table, column, row, value)` overwritten at the end. -/
 structure Tamper where
   key : Nat → List Nat → List Nat := fun _ k => k
+  ksbox : Nat → Nat → Nat → Nat := fun _ _ y => y
   sbox : Nat → String → Nat → Nat → Nat := fun _ _ _ y => y
   state : Nat → String → List Nat → List Nat := fun _ _ s => s
   stateIn : Nat → String → List Nat → List Nat := fun _ _ s => s
+  dDelta : Nat → String → List Nat := fun _ _ => zeroBlock
   z : Nat → List Bool → List Bool := fun _ z => z
+  zIn : Nat → List Bool → List Bool := fun _ z => z
+  vOut : Nat → List Bool → List Bool := fun _ v => v
+  yIn : Nat → List Nat → List Nat := fun _ y => y
+  hIn : Nat → List Bool → List Bool := fun _ h => h
+  finY : List Nat → List Nat := id
+  finJ : List Nat → List Nat := id
   tag : List Nat → List Nat := id
   cells : List (String × String × Nat × Nat) := []
 
@@ -58,7 +70,7 @@ final state. -/
 def aesBlock (tp : Tamper) (c : Cols) (p : String) (inp : List Nat) (keys : Nat → List Nat) :
     Cols × List Nat := Id.run do
   let mut c := c
-  let mut s := xorBlock inp (keys 0)
+  let mut s := tp.state 0 p (xorBlock inp (keys 0))
   c := setBits c aesT (p ++ "o") 16 0 128 (leBit s)
   for r in [1:11] do
     let sIn := tp.stateIn r p s
@@ -66,9 +78,12 @@ def aesBlock (tp : Tamper) (c : Cols) (p : String) (inp : List Nat) (keys : Nat 
     c := setBytes c aesT (p ++ "s") 16 r sIn
     c := setBits c aesT (p ++ "t") 16 r 128 (leBit t)
     let a := fun i q tt => leBit t (8 * srIdx (colPos i q) + tt)
-    c := setBits c aesT (p ++ "d") 16 r 128 fun n => (a (n / 8) 0 (n % 8) + a (n / 8) 1 (n % 8)) % 2
+    let dd := tp.dDelta r p
+    c := setBits c aesT (p ++ "d") 16 r 128 fun n =>
+      (a (n / 8) 0 (n % 8) + a (n / 8) 1 (n % 8) + leBit dd n) % 2
     let sr := shiftRows t
-    s := tp.state r p (xorBlock (if r == 10 then sr else mixColumns sr) (keys r))
+    let mixed := xorBlock (mixColumns sr) (mkBlock fun i => xtime (dd.getD i 0))
+    s := tp.state r p (xorBlock (if r == 10 then sr else mixed) (keys r))
     c := setBits c aesT (p ++ "o") 16 r 128 (leBit s)
   return (c, s)
 
@@ -79,16 +94,20 @@ def columns (m : Nat) (key iv xs : List Nat) (tp : Tamper) : Cols × List Nat :=
   let mut c : Cols := {}
   -- key schedule
   let mut keys : Array (List Nat) := #[key]
+  let gOf := fun (r : Nat) (kp : List Nat) =>
+    (List.range 4).map fun j => tp.ksbox r j (sboxF (kp.getD (12 + (j + 1) % 4) 0))
   for r in [1:11] do
-    keys := keys.push (tp.key r (nextKey keys[r - 1]! (rcon (r - 1))))
+    let kp := keys[r - 1]!
+    let honestG := (List.range 4).map fun j => sboxF (kp.getD (12 + (j + 1) % 4) 0)
+    let gd := xorBlock (mkBlock fun i => (gOf r kp).getD (i % 4) 0) (mkBlock fun i => honestG.getD (i % 4) 0)
+    keys := keys.push (tp.key r (xorBlock (nextKey kp (rcon (r - 1))) gd))
   let kf := fun r => keys[r]?.getD []
   for r in [0:11] do
     c := setBits c aesT "k" 16 r 128 (leBit (kf r))
   for r in [1:11] do
     let kp := kf (r - 1)
     c := setBits c aesT "kp" 16 r 128 (leBit kp)
-    let g := (List.range 4).map fun j => sboxF (kp.getD (12 + (j + 1) % 4) 0)
-    c := setBits c aesT "g" 16 r 32 (leBit g)
+    c := setBits c aesT "g" 16 r 32 (leBit (gOf r kp))
   let (c1, h) := aesBlock tp c "h" zeroBlock kf
   let (c2, ej) := aesBlock tp c1 "j" (j0 iv) kf
   c := c2
@@ -96,14 +115,16 @@ def columns (m : Nat) (key iv xs : List Nat) (tp : Tamper) : Cols × List Nat :=
   let y := blockBits h
   let mut yi := zeroBlock
   for i in [0:m] do
-    let x := blockBits (xorBlock yi (blockAt xs i))
-    let yb := blockBits yi
+    let yt := tp.yIn i yi
+    let x := blockBits (xorBlock yt (blockAt xs i))
+    let yb := blockBits yt
     let mut z : List Bool := List.replicate 128 false
-    let mut v := y
+    let mut v := tp.hIn i y
     for j in [0:128] do
       let r := 128 * i + j
+      z := tp.zIn r z
       let zn := tp.z r (gfAdd (x.getD j false) z v)
-      let vn := gfShift v
+      let vn := tp.vOut r (gfShift v)
       let wv := rotl yb j
       c := setBits c ghT "zp" ghRows r 128 fun k => (z.getD k false).toNat
       c := setBits c ghT "v" ghRows r 128 fun k => (v.getD k false).toNat
@@ -115,9 +136,10 @@ def columns (m : Nat) (key iv xs : List Nat) (tp : Tamper) : Cols × List Nat :=
       v := vn
     yi := bitsBlock z
   -- tag row
-  let tag := tp.tag (xorBlock yi ej)
-  c := setBits c aesT "ht" 16 11 128 (leBit yi)
-  c := setBits c aesT "jt" 16 11 128 (leBit ej)
+  let (yf, ejf) := (tp.finY yi, tp.finJ ej)
+  let tag := tp.tag (xorBlock yf ejf)
+  c := setBits c aesT "ht" 16 11 128 (leBit yf)
+  c := setBits c aesT "jt" 16 11 128 (leBit ejf)
   let a := fun (f : String) i q tt => (((c.get? (aesT, bitCol f (8 * srIdx (colPos i q) + tt))).getD #[])[11]?).getD 0
   c := setBits c aesT "hd" 16 11 128 fun n => (a "ht" (n / 8) 0 (n % 8) + a "ht" (n / 8) 1 (n % 8)) % 2
   c := setBits c aesT "jd" 16 11 128 fun n => (a "jt" (n / 8) 0 (n % 8) + a "jt" (n / 8) 1 (n % 8)) % 2

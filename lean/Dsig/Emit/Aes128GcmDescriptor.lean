@@ -64,6 +64,24 @@ Every packed value is below `2^8`, every row index below `2^(ghLog m)` (`2^27` f
 `validateDescriptor` admits `logRows ≤ 24`, so emitted shapes have `m ≤ 2^17`), and every XOR
 polynomial takes the values `0, 1` or `±1`, so each field equation is an equation between small
 integers.
+
+## Not done: a byte-sliced GHASH
+
+`gh` spends `128` rows of `384` committed bits on each block (one step of Algorithm 1 per row),
+which is most of the committed area. A byte-sliced variant (Shoup's 8-bit tables) would replace
+it, and is not implemented:
+* a committed table `mt` of `16 · 256` rows, row `(p, a)` holding the bytes of
+  `(a · x^(8 p)) · H` in `GF(2^128)`. Its rows are checked once per proof, not per block: row
+  `(p, 2^t)` follows from row `(p, 2^(t-1))` (or from `(p - 1, 2^7)`) by one `gfShift`, and row
+  `(p, a)` is the XOR of the rows of the bits of `a`, both as bit gates;
+* one row per GHASH block: the 16 bytes `a_p` of `Y_(i-1) ⊕ X_i`, 16 pulls `(p, a_p, M_p) ∈ mt`,
+  and `Y_i = ⊕_p M_p` as parities `Σ_p m_(p,k) = y_k + 2 q_k` with `q_k ≤ 8` in 4 bits;
+* `H` tied to row `10` of `aes` as now, and the tag row unchanged.
+Per block this is one row of about `2800` committed bits (`a` 128, `M` 2048, `y` 128, `q` 512)
+instead of `128 · 384`, and the work becomes 16 table gathers per block (LogUp over a 4096-row
+table) rather than bit-serial steps.
+Its soundness proof needs the linearity of `· H` over the table rows (the `gfShift` chain and
+the XOR decomposition) in place of the Algorithm 1 induction of `Aes128GcmSound`.
 -/
 namespace Dsig.Emit.Aes128Gcm
 
