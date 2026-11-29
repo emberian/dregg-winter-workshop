@@ -126,6 +126,41 @@ pub fn multivariate_message<F: Field>(
     .0
 }
 
+/// The round evaluations of `p(X) = sum_{x'} f(T_0(X, x'), ..., T_{k-1}(X, x'))` when the
+/// caller evaluates `f` along a whole line at once (a batched gate polynomial shares work across
+/// the nodes): `line(lo, step, out, work)` adds `f(lo + X step)` into `out[X]` for
+/// `X = 0, 2, 3, ..., degree` and leaves `out[1]` alone; `work` is `work_len` scratch per worker.
+/// Returns the `degree + 1` slots with slot 1 zero, for the caller to complete from its claim.
+pub fn line_round_evals<F: Field>(
+    tables: &[Vec<F>],
+    degree: usize,
+    work_len: usize,
+    line: &(impl Fn(&[F], &[F], &mut [F], &mut [F]) + Sync),
+) -> Vec<F> {
+    assert!(degree >= 1 && !tables.is_empty());
+    let k = tables.len();
+    par::fold_range(
+        tables[0].len() / 2,
+        1,
+        || (vec![F::ZERO; degree + 1], vec![F::ZERO; k], vec![F::ZERO; k], vec![F::ZERO; work_len]),
+        |(mut acc, mut lo, mut step, mut work), j| {
+            for (i, tab) in tables.iter().enumerate() {
+                lo[i] = tab[2 * j];
+                step[i] = tab[2 * j + 1] - lo[i];
+            }
+            line(&lo, &step, &mut acc, &mut work);
+            (acc, lo, step, work)
+        },
+        |(mut a, lo, step, work), (b, _, _, _)| {
+            for (x, y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+            (a, lo, step, work)
+        },
+    )
+    .0
+}
+
 /// The round message `[p(node_0), p(node_2), ..., p(node_degree)]` of
 /// `p(X) = sum_{x'} prod_i factors[i](X, x')`. `degree` may exceed `factors.len()` when the
 /// caller adds a higher-degree term (a Libra mask) to the same message.
@@ -403,5 +438,27 @@ mod tests {
         assert_eq!(msg[0], h(Ext5::ZERO));
         // A wrong claim moves the reduced claim off the round polynomial.
         assert_ne!(quadratic_step(claim + Ext5::ONE, msg, r), h(r));
+    }
+
+    #[test]
+    fn line_evaluator_rounds_match_the_pointwise_kernel() {
+        let mut rng = SplitMix64::new(21);
+        let tables: Vec<Vec<Ext5>> = (0..3).map(|_| (0..64).map(|_| rng.ext5()).collect()).collect();
+        let rel = |v: &[Ext5]| v[0] * v[1] * v[2] + v[2];
+        // A line evaluator that walks the nodes by addition, as the piop gate batcher does.
+        let line = |lo: &[Ext5], step: &[Ext5], out: &mut [Ext5], work: &mut [Ext5]| {
+            work.copy_from_slice(lo);
+            for (x, o) in out.iter_mut().enumerate() {
+                if x != 1 {
+                    *o += rel(work);
+                }
+                for (w, s) in work.iter_mut().zip(step) {
+                    *w += *s;
+                }
+            }
+        };
+        let full = line_round_evals(&tables, 3, 3, &line);
+        assert_eq!(full[1], Ext5::ZERO);
+        assert_eq!(encode_round_evals(&full), multivariate_message(&tables, 3, &rel));
     }
 }

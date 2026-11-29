@@ -30,7 +30,7 @@
 
 use dsig_field::libra::{self, LIMB_SLOT_VARS, LibraRounds, LimbMaskBank, limb_mask_opening_point, power_mask_degree};
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::encode_round_evals;
+use dsig_field::sumcheck::{encode_round_evals, line_round_evals};
 use dsig_field::{Ext5, Fp, Transcript, poly};
 use dsig_whir::{
     Commitment as WhirCommitment, WhirError, WhirParams, WhirProof, column_vars, stack_columns,
@@ -433,35 +433,10 @@ fn prove_masked_sumcheck(
     let mut f_claim = Ext5::ZERO;
 
     for i in 0..m {
-        let half = tables[0].len() / 2;
-        let tabs = &tables;
-        let mut f_evals = dsig_field::par::fold_range(
-            half,
-            1,
-            || {
-                (
-                    vec![Ext5::ZERO; d_zk + 1],
-                    vec![Ext5::ZERO; k],
-                    vec![Ext5::ZERO; k],
-                    vec![Ext5::ZERO; (raw_deg + 1) * (k + 1)],
-                )
-            },
-            |(mut acc, mut lo, mut step, mut work), j| {
-                for (ti, tab) in tabs.iter().enumerate() {
-                    lo[ti] = tab[2 * j];
-                    step[ti] = tab[2 * j + 1] - tab[2 * j];
-                }
-                f(&lo, &step, raw_deg, &mut acc, &mut work);
-                (acc, lo, step, work)
-            },
-            |(mut a, c, s, w), (b, _, _, _)| {
-                for (x, y) in a.iter_mut().zip(b) {
-                    *x += y;
-                }
-                (a, c, s, w)
-            },
-        )
-        .0;
+        let mut f_evals = line_round_evals(&tables, raw_deg, (raw_deg + 1) * (k + 1), &|lo, step, out, work| {
+            f(lo, step, raw_deg, out, work)
+        });
+        f_evals.resize(d_zk + 1, Ext5::ZERO);
         f_evals[1] = f_claim - f_evals[0];
         for x in raw_deg + 1..=d_zk {
             f_evals[x] = poly::interpolate_at(&f_evals[..=raw_deg], Ext5::from_u64(x as u64));
