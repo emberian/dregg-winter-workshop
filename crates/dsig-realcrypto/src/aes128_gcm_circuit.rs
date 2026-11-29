@@ -162,7 +162,8 @@ fn col_byte(t: &[u8; 16], i: usize, q: usize) -> u8 {
     t[sr_idx(i / 4 * 4 + (i % 4 + q) % 4)]
 }
 
-fn d_of(t: &[u8; 16]) -> [u8; 16] {
+/// The `d` column family of a row whose S-box outputs are `t`: `a_0 ^ a_1` per output byte.
+pub fn d_of(t: &[u8; 16]) -> [u8; 16] {
     core::array::from_fn(|i| col_byte(t, i, 0) ^ col_byte(t, i, 1))
 }
 
