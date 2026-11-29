@@ -622,3 +622,19 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.ValidationLiftAndRounding.tooth_readout_d256' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms Hfhss.ValidationLiftAndRounding.tooth_readout_d256
+
+/-- info: 'Hfhss.ValidationLiftAndRounding.lift_open16_onto' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ValidationLiftAndRounding.lift_open16_onto
+
+/-- info: 'Hfhss.ValidationLiftAndRounding.lift_open16_inj' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ValidationLiftAndRounding.lift_open16_inj
+
+/-- info: 'Hfhss.ValidationLiftAndRounding.lift_open27_bij' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ValidationLiftAndRounding.lift_open27_bij
+
+/-- info: 'Hfhss.ValidationLiftAndRounding.tooth_lift_open16_needs_top_bit' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ValidationLiftAndRounding.tooth_lift_open16_needs_top_bit

@@ -26,6 +26,11 @@ noise read through the `W0` functional, which returns minus the `η_0` coefficie
 `w0_functional_reads_minus_eta0`), so `readout_worstcase` needs `d · ‖S‖_∞ < 2^25`.
 `readout_d128` and `readout_d256` instantiate it; `tooth_readout_d256` is a row of `256` entries
 `2^17 + 1` that decodes wrongly.
+
+**3. What the lift openings reveal.** `lift_open16_onto`, `lift_open16_inj` and `lift_open27_bij`: each of the two
+openings is a bijection of its pad for every secret, so under uniform independent pads the opened pair is uniform
+and independent of the secret. `tooth_lift_open16_needs_top_bit`: without the pad's top bit some openings are
+unreachable and the opening leaks. The uniformity of the PCG pads is an assumption here.
 -/
 
 namespace Hfhss.ValidationLiftAndRounding
@@ -169,5 +174,43 @@ theorem tooth_readout_d256 :
   refine ⟨?_, ?_⟩
   · intro p hp; rw [List.eq_of_mem_replicate hp]; decide
   · rw [hx]; decide
+
+/-! ## What the lift openings reveal
+
+The lift opens two values: `z_l = (X + rl + 2^15 bl) mod 2^16` and `(κ + r_k) mod 2^27`. Each is a bijection of
+its pad for every secret, so under uniform independent pads (`rl < 2^15`, `bl ∈ {0, 1}`, `r_k < 2^27`) the opened
+pair is uniform and independent of `(X, κ)`. The uniformity and independence of the pads themselves come from the
+PCG and are not proved here. -/
+
+/-- For every secret `x` and every opening `z`, the pad `(rl, bl)` with `(x + rl + 2^15 bl) mod 2^16 = z` exists. -/
+theorem lift_open16_onto (x z : Int) (hz : 0 ≤ z ∧ z < 2 ^ 16) :
+    let p := (z - x) % 2 ^ 16
+    (0 ≤ p % 2 ^ 15 ∧ p % 2 ^ 15 < 2 ^ 15) ∧ (p / 2 ^ 15 = 0 ∨ p / 2 ^ 15 = 1) ∧
+      (x + (p % 2 ^ 15 + 2 ^ 15 * (p / 2 ^ 15))) % 2 ^ 16 = z := by
+  intro p
+  refine ⟨⟨by omega, by omega⟩, by omega, by omega⟩
+
+/-- ... and it is unique, so the opening is a bijection of the pad. -/
+theorem lift_open16_inj (x rl bl rl' bl' : Int) (hr : 0 ≤ rl ∧ rl < 2 ^ 15) (hr' : 0 ≤ rl' ∧ rl' < 2 ^ 15)
+    (hb : bl = 0 ∨ bl = 1) (hb' : bl' = 0 ∨ bl' = 1)
+    (h : (x + (rl + 2 ^ 15 * bl)) % 2 ^ 16 = (x + (rl' + 2 ^ 15 * bl')) % 2 ^ 16) :
+    rl = rl' ∧ bl = bl' := by
+  omega
+
+/-- The wrap-count opening `(κ + r_k) mod 2^27` is a bijection of `r_k < 2^27` for every `κ`. -/
+theorem lift_open27_bij (κ z : Int) (hz : 0 ≤ z ∧ z < 2 ^ 27) :
+    (0 ≤ (z - κ) % 2 ^ 27 ∧ (z - κ) % 2 ^ 27 < 2 ^ 27 ∧ (κ + (z - κ) % 2 ^ 27) % 2 ^ 27 = z) ∧
+      ∀ rk rk' : Int, 0 ≤ rk → rk < 2 ^ 27 → 0 ≤ rk' → rk' < 2 ^ 27 →
+        (κ + rk) % 2 ^ 27 = (κ + rk') % 2 ^ 27 → rk = rk' := by
+  refine ⟨⟨by omega, by omega, by omega⟩, ?_⟩
+  intro rk rk' h0 h1 h2 h3 h
+  omega
+
+/-- **#tooth**: a 15-bit pad without the top bit does not hide `X mod 2^16`: openings `z < x` are unreachable
+    for `x = 2^15`, so the opening reveals that `X mod 2^16 ≥ 2^15` whenever it is at least `2^15`. -/
+theorem tooth_lift_open16_needs_top_bit :
+    ¬ ∃ rl : Int, 0 ≤ rl ∧ rl < 2 ^ 15 ∧ (2 ^ 15 + rl) % 2 ^ 16 = 0 := by
+  intro ⟨rl, h0, h1, h⟩
+  omega
 
 end Hfhss.ValidationLiftAndRounding
