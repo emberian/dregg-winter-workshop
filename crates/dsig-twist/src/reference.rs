@@ -8,13 +8,14 @@
 
 use dsig_binfield::poly::{eq_table, fold, mle_eval};
 use dsig_binfield::{BinTranscript, GF2_64};
+use dsig_field::sumcheck::bind;
 
 use crate::params::{ColumnClaim, ColumnId, Init, TwistParams};
 use crate::protocol::{
     Mode, Points, TwistProof, assemble_claims, bind_statement, digit_range, draw_batching, draw_orth_weights, lane_sums,
     prove_lanes, wide_digit, word_of_lanes,
 };
-use crate::sumcheck::{E, dense_round, fold_all, lt_table_first_boolean, lt_table_second_boolean, round_step};
+use crate::sumcheck::{E, dense_round, lt_table_first_boolean, lt_table_second_boolean, round_step};
 use crate::witness::TwistWitness;
 
 /// Every column as explicit bits. Digit column `i` has `2^digits[i]` bits per cycle (digit value
@@ -184,11 +185,11 @@ pub(crate) fn reference_prove(
     for m in 0..kappa + tau {
         let deg = if m < kappa { params.address_round_degree() } else { params.cycle_round_degree() };
         let msg = dense_round(&tables, deg, summand);
-        let (r, next) = round_step(t, b"twist/main-round", &msg, claim);
+        let (r, next) = round_step(t, b"twist/main-round", &msg, claim).expect("non-empty round message");
         claim = next;
         main_rounds.push(msg);
         point.push(r);
-        fold_all(&mut tables, r);
+        bind(&mut tables, r);
     }
     let r_cycle = point.split_off(kappa);
     let r_addr = point;
@@ -232,11 +233,11 @@ pub(crate) fn reference_prove(
     let mut r2 = Vec::new();
     for _ in 0..tau {
         let msg = dense_round(&tables, params.second_round_degree(), summand2);
-        let (r, next) = round_step(t, b"twist/cycle-round", &msg, claim2);
+        let (r, next) = round_step(t, b"twist/cycle-round", &msg, claim2).expect("non-empty round message");
         claim2 = next;
         cycle_rounds.push(msg);
         r2.push(r);
-        fold_all(&mut tables, r);
+        bind(&mut tables, r);
     }
     let inc_eval2 = tables[1][0];
     let wa_evals2: Vec<E> = (0..d).map(|i| tables[2 + i][0]).collect();

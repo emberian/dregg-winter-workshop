@@ -9,12 +9,12 @@
 
 use dsig_binfield::poly::{eq_table, mle_eval};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
-use dsig_field::par;
+use dsig_field::sumcheck::{bind, encode_round_evals};
+use dsig_field::{Field, par};
 
 use crate::params::{ColumnClaim, ColumnId, Init, LANE_VARS, TwistError, TwistParams};
 use crate::sumcheck::{
-    E, dense_round, eq_points, fold_all, lane_weight, lt_points, lt_table_first_boolean,
-    lt_table_second_boolean, node, round_step, sent_nodes,
+    E, dense_round, eq_points, lane_weight, lt_points, lt_table_first_boolean, lt_table_second_boolean, round_step,
 };
 use crate::witness::TwistWitness;
 
@@ -381,11 +381,11 @@ pub(crate) fn prove_lanes(lanes: Vec<Vec<E>>, values: [E; WORD_CLAIMS], t: &mut 
     let (mut rounds, mut point) = (Vec::with_capacity(LANE_VARS), Vec::with_capacity(LANE_VARS));
     for _ in 0..LANE_VARS {
         let msg = dense_round(&tables, 2, |v| v[0] * (e[0] * v[1] + e[1] * v[2] + e[2] * v[3] + e[3] * v[4]));
-        let (r, next) = round_step(t, b"twist/lane-round", &msg, claim);
+        let (r, next) = round_step(t, b"twist/lane-round", &msg, claim).expect("degree-2 round message");
         claim = next;
         rounds.push(msg);
         point.push(r);
-        fold_all(&mut tables, r);
+        bind(&mut tables, r);
     }
     let evals: Vec<E> = (1..=WORD_CLAIMS).map(|c| tables[c][0]).collect();
     t.absorb_ext(b"twist/lane-evals", &evals);
@@ -567,8 +567,9 @@ pub(crate) fn prove_with_statement(
             }
             s
         };
-        let msg: Vec<E> = sent_nodes(addr_deg).map(|i| total(E::from_gf64(node(i)))).collect();
-        let (r, next) = round_step(t, b"twist/main-round", &msg, claim);
+        let evals: Vec<E> = (0..=addr_deg).map(|x| total(E::domain_node(x as u64))).collect();
+        let msg = encode_round_evals(&evals);
+        let (r, next) = round_step(t, b"twist/main-round", &msg, claim).ok_or(TwistError::Shape)?;
         claim = next;
         main_rounds.push(msg);
         r_addr.push(r);
@@ -631,11 +632,11 @@ pub(crate) fn prove_with_statement(
     let mut r_cycle = Vec::with_capacity(tau);
     for _ in 0..tau {
         let msg = dense_round(&tables, params.cycle_round_degree(), summand);
-        let (r, next) = round_step(t, b"twist/main-round", &msg, claim);
+        let (r, next) = round_step(t, b"twist/main-round", &msg, claim).ok_or(TwistError::Shape)?;
         claim = next;
         main_rounds.push(msg);
         r_cycle.push(r);
-        fold_all(&mut tables, r);
+        bind(&mut tables, r);
     }
     let ra_evals: Vec<E> = (0..d).map(|i| tables[2 + i][0]).collect();
     let wa_evals: Vec<E> = (0..d).map(|i| tables[2 + d + i][0]).collect();
@@ -688,11 +689,11 @@ pub(crate) fn prove_with_statement(
     let mut r2 = Vec::with_capacity(tau);
     for _ in 0..tau {
         let msg = dense_round(&tables, params.second_round_degree(), summand2);
-        let (r, next) = round_step(t, b"twist/cycle-round", &msg, claim2);
+        let (r, next) = round_step(t, b"twist/cycle-round", &msg, claim2).ok_or(TwistError::Shape)?;
         claim2 = next;
         cycle_rounds.push(msg);
         r2.push(r);
-        fold_all(&mut tables, r);
+        bind(&mut tables, r);
     }
     let inc_eval2 = tables[1][0];
     let wa_evals2: Vec<E> = (0..d).map(|i| tables[2 + i][0]).collect();
@@ -756,7 +757,7 @@ pub(crate) fn verify_mode(
     // First sum-check.
     let mut point = Vec::with_capacity(kappa + tau);
     for msg in &proof.main_rounds {
-        let (r, next) = round_step(t, b"twist/main-round", msg, claim);
+        let (r, next) = round_step(t, b"twist/main-round", msg, claim).ok_or(TwistError::Shape)?;
         claim = next;
         point.push(r);
     }
@@ -791,7 +792,7 @@ pub(crate) fn verify_mode(
     }
     let mut r2 = Vec::with_capacity(tau);
     for msg in &proof.cycle_rounds {
-        let (r, next) = round_step(t, b"twist/cycle-round", msg, claim2);
+        let (r, next) = round_step(t, b"twist/cycle-round", msg, claim2).ok_or(TwistError::Shape)?;
         claim2 = next;
         r2.push(r);
     }
@@ -813,7 +814,7 @@ pub(crate) fn verify_mode(
     let mut claim3 = e.iter().zip(&word_values).fold(E::ZERO, |a, (&x, &y)| a + x * y);
     let mut lane = Vec::with_capacity(LANE_VARS);
     for msg in &proof.lane_rounds {
-        let (r, next) = round_step(t, b"twist/lane-round", msg, claim3);
+        let (r, next) = round_step(t, b"twist/lane-round", msg, claim3).ok_or(TwistError::Shape)?;
         claim3 = next;
         lane.push(r);
     }
