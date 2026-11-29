@@ -16,8 +16,9 @@ mod flat_wire;
 
 use dark_nonlin::field61::{fp61_add, fp61_mul};
 use dark_nonlin::rmsnorm::{eval_rmsnorm_3pc, mul_fp61_3pc_ts256, share_f64_vec_q20};
-use dark_nonlin::spline3pc::{eval_quad_spline_layer_3pc, eval_spline_layer_3pc, FaultInjection, SpdzLayerContext};
-use dark_nonlin::tables::{SplineTable256Quad, SplineTable4096, QUAD_RING_BITS};
+use dark_nonlin::spline3pc::{eval_spline_layer_3pc, FaultInjection, SpdzLayerContext};
+use dark_nonlin::vec_spline3pc::{eval_vec_spline_layer_3pc, VecSplineTable};
+use dark_nonlin::tables::{SplineTable4096, QUAD_RING_BITS};
 use dark_nonlin::convert::{fp61_to_z128_3pc, rescale_fp61_3pc, rescale_fp61_to_i128_3pc};
 use dark_nonlin::prg::DealerPrg;
 use dark_pouw::cheater::{solve_plane_honest, solve_plane_stacked_cheater};
@@ -913,7 +914,9 @@ pub fn run_layer0_swiglu_v2_compact_quad(
     crt9: &Exact9PlaneCrt,
 ) -> Swiglu3PcReport {
     let rsqrt_tab = SplineTable4096::rsqrt_range(0.04, 16.0);
-    let qsilu_tab = SplineTable256Quad::silu();
+    // Same 22-bit ring layout as the scalar `SplineTable256Quad::silu` (x_min -8, tick 2^-18, Q46 output), with the
+    // vector payload and the batched one-hot check instead of the unit-sum test.
+    let qsilu_tab = VecSplineTable::quad256(-8.0, 16.0, |x| x / (1.0 + (-x).exp()));
     let gamma: Vec<f64> = post_ln_w.iter().map(|&w| 1.0 + (w as f64)).collect();
     let eps_scaled = pub_rms_prescale * pub_rms_prescale * (QWEN35_RMS_EPS as f64);
 
@@ -952,7 +955,7 @@ pub fn run_layer0_swiglu_v2_compact_quad(
 
     let tsi = Instant::now();
     let mut silu_spdz = SpdzLayerContext::new([0x87u8; 16]);
-    let (silu_q46, _views, silu_one_kb) = eval_quad_spline_layer_3pc(&qsilu_tab, &gate_u22, &mut silu_spdz, &FaultInjection::default()).expect("quad silu 3pc");
+    let ((silu_q46, _views, silu_one_kb), _vstats) = eval_vec_spline_layer_3pc(&qsilu_tab, &gate_u22, &mut silu_spdz, &FaultInjection::default()).expect("quad silu 3pc (one-hot checked)");
     silu_spdz.verify_layer_batch(b"qwen35-v2-quad-silu").expect("quad silu SPDZ valid");
     let silu_3pc_ms = tsi.elapsed().as_secs_f64() * 1e3;
     let silu_dpf_bytes = 2 * gate_u22.len() * silu_one_kb;
