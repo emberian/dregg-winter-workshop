@@ -9,18 +9,22 @@
 //! get it past the gate (`shape_teeth_bite_where_names_do_not` plants builders with innocuous
 //! names that the old name-only rules accepted). A small item parser over the token stream finds:
 //! * `recursive-expression-type`: an enum (or struct) recursive through its own type, directly or
-//!   through other items of the file, with a sum/product-shaped node (two recursive children, or a
-//!   vector of them), a scalar leaf (an integer, a field element, or a generic parameter bounded
-//!   by an arithmetic trait), and either a second such node or a scalar-times-child node;
+//!   through other items of the file, with a sum/product-shaped node (two recursive children, a
+//!   vector of them, or a partner struct of its cycle that has one) and a scalar leaf (an
+//!   integer, a field element, or a generic parameter bounded by an arithmetic trait);
 //! * `index-arena-expression-type`: an enum with a two-index node and a field-element leaf;
-//! * `sparse-row-type`: a struct with three sparse linear forms (`Vec<(index, F)>`,
-//!   `BTreeMap<index, F>`, or a struct or alias holding one), or a tuple `(L, L, L)` / array
-//!   `[L; 3]` of them anywhere in a type: an R1CS row;
-//! * `returns-constraint-value` / `mutates-constraint-value`: a function returning such a type,
-//!   a raw A/B/C row tuple, or any type holding one (propagated to a fixpoint through fields, per
-//!   crate and through `use`), or taking one by `&mut` (including `&mut self` in its `impl`);
+//! * `sparse-row-type`: a struct or enum variant with three sparse linear forms (`Vec<(index,
+//!   F)>`, `Vec<Term>` for a two-field index/field struct, `BTreeMap<index, F>`, or a struct or
+//!   alias holding one, possibly boxed), or a tuple `(L, L, L)` / array `[L; 3]` of them anywhere
+//!   in a type: an R1CS row;
+//! * `returns-` / `mutates-` / `constructs-constraint-value`: a function returning such a type, a
+//!   raw A/B/C row tuple, or any type holding one (propagated to a fixpoint through owned and
+//!   `&mut` fields, per crate and through `use` and qualified paths); a function or closure taking
+//!   one by `&mut` (including `&mut self` in its `impl`); or an expression `X::f(..)`,
+//!   `X::Variant(..)` or `X { .. }` (not a pattern) building one;
 //! * `gate-polynomial-fn` / `gate-polynomial-closure`: a function from a field-element row to a
-//!   field element, or a closure, whose body multiplies two fixed positions `w[i] * w[j]`;
+//!   field element or `bool`, or a closure, whose body multiplies two fixed positions
+//!   (`w[0] * w[1]`, `w[A] * (w[1] - w[2])`, or a local bound to a fixed read);
 //! * `ir-constructed-outside-loader` also through `use ..::ir::X as Y` and `type Y = X`;
 //! * `descriptor-dcbor-built-in-rust`: a dCBOR value built (not matched) in a file that loads
 //!   descriptors.
@@ -33,10 +37,10 @@
 //! * [`IR_HOME`]: the IR and its loader, the only place IR types are defined and constructed.
 //!   It is held to stricter rules instead: private fields, no public constructors, no
 //!   `Default`/`Clone`/`From` builders.
-//! * [`AUTHORING_ALLOWLIST`]: files that evaluate fixed polynomials as part of a generic
-//!   protocol (the descriptor interpreters, the FIPS 202 `Keccak-f[1600]` coprocessor, the LogUp
-//!   GKR layer, ring switching) and the pinned R1CS-tape loader. Exempt only from the authoring
-//!   rules.
+//! * [`AUTHORING_ALLOWLIST`]: named functions and items that evaluate fixed polynomials as part
+//!   of a generic protocol (the descriptor interpreters, the FIPS 202 `Keccak-f[1600]`
+//!   coprocessor, the LogUp GKR layer, ring switching, the Twist memory argument) and the pinned
+//!   R1CS-tape loader. Exempt only from the authoring rules, and only inside those items.
 //! * [`ENGINE_TEST_FIXTURES`]: generic engines whose `#[cfg(test)]` modules check random
 //!   relations against brute force; only lines inside those modules are exempt.
 //! * [`VALUE_TYPES`]: exact `(file, type)` pairs of generic value trees (the dCBOR value).
@@ -45,26 +49,32 @@
 //!   exempt only from the `transmute` rule, not from descriptor-pin or IR-construction checks.
 //!
 //! [`OPEN_MOVES`] is not an exemption: it names the files that still author relations in Rust
-//! (`notes/law1-inventory.md`), which `open_moves_are_still_open` reports and checks are still
-//! open.
+//! (`notes/law1-inventory.md`) with their pinned site counts, which `open_moves_are_still_open`
+//! reports and checks, so adding a site to an open file fails the gate.
 //!
-//! Known blind spot: a relation that exists only as specialized prover arithmetic, with no
-//! expression, row or closure value (the GF(2) wiring sumcheck of `dsig-agg/src/wiring.rs`,
-//! inventory M17), has no shape to find. It is tracked in the inventory only.
+//! Known blind spots (the gate is a tripwire over syntax, not a type checker): a relation that
+//! exists only as specialized prover arithmetic, with no expression, row or closure value (the
+//! GF(2) wiring sumcheck of `dsig-agg/src/wiring.rs`, inventory M17), has no shape to find and is
+//! tracked in the inventory only; a builder reached only through a function in another file and
+//! method calls on its result, without naming the type, is seen at the function's definition, not
+//! at the call; a row type whose index or coefficient is a type the gate cannot identify as an
+//! integer or a field element is not a sparse form.
 
 use std::path::{Path, PathBuf};
 
 /// Where IR types live. Relative to `crates/`.
 const IR_HOME: &[&str] = &["dsig-piop/src/ir.rs", "dsig-piop/src/ir/loader.rs", "dsig-piop/src/ir/loader/tests.rs"];
 
-/// Files allowed to contain fixed constraint polynomials, with the reason. Relative to `crates/`.
-const AUTHORING_ALLOWLIST: &[(&str, &str)] = &[
-    ("dsig-dark-coord/src/tape_loader.rs", "pinned loader of the Lean-emitted R1CS tape: builds rows only from the pinned bytes"),
-    ("dsig-keccak-gkr/src/layers.rs", "fixed FIPS 202 Keccak-f[1600] round layers of the GKR coprocessor"),
-    ("dsig-piop/src/logup.rs", "fixed fractional-sum layer (p0 q1 + p1 q0, q0 q1) of the generic LogUp GKR argument"),
-    ("dsig-piop/src/protocol.rs", "descriptor interpreter: batches descriptor gates, authors none"),
-    ("dsig-piop/src/zk.rs", "descriptor interpreter (zero-knowledge path): evaluates the loaded descriptor's bus terms"),
-    ("dsig-ring-switch/src/prover.rs", "fixed relation of the ring-switching protocol"),
+/// Functions allowed to contain fixed constraint polynomials, as (file, functions, reason); the
+/// waiver covers exactly those functions' lines. Relative to `crates/`.
+const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
+    ("dsig-dark-coord/src/tape_loader.rs", &["build_tape", "load_pinned_clearing_tape"], "pinned loader of the Lean-emitted R1CS tape: builds rows only from the pinned bytes"),
+    ("dsig-keccak-gkr/src/layers.rs", &["ChiGate"], "fixed FIPS 202 Keccak-f[1600] round layers of the GKR coprocessor"),
+    ("dsig-piop/src/logup.rs", &["layer_sum", "verify"], "fixed fractional-sum layer (p0 q1 + p1 q0, q0 q1) of the generic LogUp GKR argument"),
+    ("dsig-piop/src/protocol.rs", &["gate_combination"], "descriptor interpreter: batches descriptor gates, authors none"),
+    ("dsig-piop/src/zk.rs", &["prove_zk"], "descriptor interpreter (zero-knowledge path): evaluates the loaded descriptor's bus terms"),
+    ("dsig-ring-switch/src/prover.rs", &["eval_stage2_point", "prove_with_aux_columns"], "fixed relation of the ring-switching protocol"),
+    ("dsig-twist/src/protocol.rs", &["prove_lanes", "prove_with_statement"], "fixed lane-batching and read/write relations of the generic Twist memory argument"),
 ];
 
 /// Files whose `#[cfg(test)]` modules may hold relations as test data for a generic engine
@@ -83,28 +93,30 @@ const VALUE_TYPES: &[(&str, &str, &str)] = &[
     ("dsig-piop/src/dcbor.rs", "Cbor", "dCBOR codec value: maps and arrays of values"),
 ];
 
-/// Law #1 violations not yet moved to Lean: Rust files that author a relation, by
-/// `notes/law1-inventory.md` row. These are not exemptions: the files are scanned, their
-/// authoring violations are reported by `open_moves_are_still_open`, and every other rule
-/// applies to them in full. An entry is deleted when its move lands; the gate fails on an entry
-/// whose file no longer violates. Relative to `crates/`.
-const OPEN_MOVES: &[(&str, &str)] = &[
-    ("dsig-dark-coord/src/dark_dispatch.rs", "M5, M6: dispatch local and balance relations"),
-    ("dsig-dark-coord/src/dark_fba.rs", "M4: batch-auction clearing relation"),
-    ("dsig-dark-coord/src/gadgets.rs", "M3: bit, boolean, is-zero and range gadgets"),
-    ("dsig-dark-coord/src/proof.rs", "M1, M2: R1CS row builder, Poseidon2 and seal rows"),
-    ("dsig-hypergraph/examples/bench.rs", "M16: bench circuits"),
-    ("dsig-hypergraph/src/catena_lowering.rs", "M9: Catena lowering gadgets"),
-    ("dsig-hypergraph/src/chained_training.rs", "M14: training link circuit"),
-    ("dsig-hypergraph/src/cospan_hexpr.rs", "M10: hexpr front end"),
-    ("dsig-hypergraph/src/open_hypergraph.rs", "M7: hypergraph circuit IR and builder"),
-    ("dsig-hypergraph/src/optic_adjoint.rs", "M8: reverse-mode adjoint circuit"),
-    ("dsig-hypergraph/src/pancake_catena_weld.rs", "M11: Pancake/RVSDG region lowering"),
-    ("dsig-hypergraph/src/reverse_ad_grad.rs", "M13: SGD step circuit"),
-    ("dsig-hypergraph/src/slotted_egraph.rs", "M15: e-graph extraction to a circuit"),
-    ("dsig-hypergraph/src/ternary_bonsai.rs", "M12: Hadamard and trit circuits"),
-    ("dsig-hypergraph/tests/chained_training.rs", "M16: test circuits"),
-    ("dsig-hypergraph/tests/common/mod.rs", "M16: test circuits"),
+/// Law #1 violations not yet moved to Lean: Rust files that author a relation, with the number
+/// of authoring sites the gate finds in each and the `notes/law1-inventory.md` row. These are
+/// not exemptions: the files are scanned, every non-authoring rule applies to them in full, and
+/// the count is pinned, so a change that adds a site fails the gate and a move that removes
+/// sites lowers the count (to deletion when the move lands). Relative to `crates/`.
+const OPEN_MOVES: &[(&str, usize, &str)] = &[
+    ("dsig-dark-coord/src/dark_dispatch.rs", 2, "M5, M6: dispatch local and balance relations"),
+    ("dsig-dark-coord/src/dark_fba.rs", 2, "M4: batch-auction clearing relation"),
+    ("dsig-dark-coord/src/gadgets.rs", 9, "M3: bit, boolean, is-zero and range gadgets"),
+    ("dsig-dark-coord/src/proof.rs", 18, "M1, M2: R1CS row builder, Poseidon2 and seal rows"),
+    ("dsig-hypergraph/examples/bench.rs", 4, "M16: bench circuits"),
+    ("dsig-hypergraph/src/catena_lowering.rs", 52, "M9: Catena lowering gadgets"),
+    ("dsig-hypergraph/src/chained_training.rs", 3, "M14: training link circuit"),
+    ("dsig-hypergraph/src/cospan_hexpr.rs", 12, "M10: hexpr front end"),
+    ("dsig-hypergraph/src/open_hypergraph.rs", 72, "M7: hypergraph circuit IR and builder"),
+    ("dsig-hypergraph/src/optic_adjoint.rs", 7, "M8: reverse-mode adjoint circuit"),
+    ("dsig-hypergraph/src/pancake_catena_weld.rs", 189, "M11: Pancake/RVSDG region lowering"),
+    ("dsig-hypergraph/src/reverse_ad_grad.rs", 7, "M13: SGD step circuit"),
+    ("dsig-hypergraph/src/slotted_egraph.rs", 5, "M15: e-graph extraction to a circuit"),
+    ("dsig-hypergraph/src/ternary_bonsai.rs", 2, "M12: Hadamard and trit circuits"),
+    ("dsig-hypergraph/tests/chained_training.rs", 1, "M16: test circuits"),
+    ("dsig-hypergraph/tests/common/mod.rs", 6, "M16: test circuits"),
+    ("dsig-hypergraph/tests/open_hypergraph.rs", 23, "M16: test circuits"),
+    ("dsig-hypergraph/tests/optic_adjoint.rs", 3, "M16: test circuits"),
 ];
 
 /// Rules about authoring relations. Only these are covered by [`AUTHORING_ALLOWLIST`],
@@ -120,6 +132,7 @@ const AUTHORING_RULES: &[&str] = &[
     "mutates-constraint-value",
     "gate-polynomial-fn",
     "gate-polynomial-closure",
+    "constructs-constraint-value",
 ];
 
 /// Files whose platform ABI requires converting dynamic symbols to function pointers.
@@ -587,7 +600,7 @@ fn items(t: &[Tok]) -> Vec<Item> {
 }
 
 const PRIM_INTS: &[&str] = &["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
-const INDEX_INTS: &[&str] = &["u16", "u32", "u64", "usize"];
+const INDEX_INTS: &[&str] = &["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize"];
 
 /// Field-element types of the workspace: every type in the field crates that implements `Mul`.
 fn field_types(files: &[(String, String)]) -> Vec<String> {
@@ -632,10 +645,19 @@ impl Ctx<'_> {
     }
 }
 
-/// `(I, F)` inside `<..>` or `[..]`, or `BTreeMap<I, F>`/`HashMap<I, F>`: a sparse linear form.
-fn sparse_form(ty: &[String], ctx: &Ctx, generics: &[(String, Vec<String>)], index_newtypes: &[String]) -> bool {
-    let idx = |s: &str| INDEX_INTS.contains(&s) || index_newtypes.iter().any(|n| n == s);
+/// Index-like types of one file (integers and integer newtypes) and its term structs (exactly
+/// two fields, an index and a field element).
+struct Shapes {
+    index_newtypes: Vec<String>,
+    terms: Vec<String>,
+}
+
+/// `(I, F)` or a term struct inside `<..>` or `[..]`, or `BTreeMap<I, F>`/`HashMap<I, F>`: a
+/// sparse linear form.
+fn sparse_form(ty: &[String], ctx: &Ctx, generics: &[(String, Vec<String>)], sh: &Shapes) -> bool {
+    let idx = |s: &str| INDEX_INTS.contains(&s) || sh.index_newtypes.iter().any(|n| n == s);
     (0..ty.len()).any(|k| {
+        let term = k >= 1 && ["<", "["].contains(&ty[k - 1].as_str()) && sh.terms.contains(&ty[k]);
         let tuple = k >= 1
             && ["<", "["].contains(&ty[k - 1].as_str())
             && ty[k] == "("
@@ -648,13 +670,19 @@ fn sparse_form(ty: &[String], ctx: &Ctx, generics: &[(String, Vec<String>)], ind
             && ty.get(k + 3).is_some_and(|c| c == ",")
             && ty.get(k + 2).is_some_and(|c| idx(c))
             && ty.get(k + 4).is_some_and(|c| ctx.is_field(c, generics));
-        tuple || map
+        tuple || map || term
     })
 }
 
-/// The type token range `ty` is exactly one sparse-form type (no outer container).
-fn is_form(ty: &[String], forms: &[String], ctx: &Ctx, generics: &[(String, Vec<String>)], nt: &[String]) -> bool {
-    let core: Vec<&String> = ty.iter().filter(|s| *s != "&" && !s.starts_with('\'') && *s != "mut").collect();
+/// The type token range `ty` is exactly one sparse-form type, possibly behind `Box`, `Rc`, `Arc`
+/// or `Option`.
+fn is_form(ty: &[String], forms: &[String], ctx: &Ctx, generics: &[(String, Vec<String>)], nt: &Shapes) -> bool {
+    let mut core: Vec<&String> = ty.iter().filter(|s| *s != "&" && !s.starts_with('\'') && *s != "mut").collect();
+    while core.len() > 3 && ["Box", "Rc", "Arc", "Option"].contains(&core[0].as_str()) && core[1] == "<" && *core[core.len() - 1] == ">" {
+        core = core[2..core.len() - 1].to_vec();
+    }
+    let ty: Vec<String> = core.iter().map(|s| s.to_string()).collect();
+    let ty = ty.as_slice();
     (core.len() == 1 && forms.iter().any(|f| f == core[0]))
         || (core.first().is_some_and(|c| *c == "Vec" || *c == "BTreeMap" || *c == "HashMap")
             && core.get(1).is_some_and(|c| *c == "<")
@@ -665,7 +693,7 @@ fn is_form(ty: &[String], forms: &[String], ctx: &Ctx, generics: &[(String, Vec<
 
 /// A tuple `(A, B, C)` or array `[A; 3]` in `ty` whose three components are sparse forms: an
 /// R1CS row written as a type.
-fn row_triple(ty: &[String], forms: &[String], ctx: &Ctx, generics: &[(String, Vec<String>)], nt: &[String]) -> bool {
+fn row_triple(ty: &[String], forms: &[String], ctx: &Ctx, generics: &[(String, Vec<String>)], nt: &Shapes) -> bool {
     let toks: Vec<Tok> = ty.iter().map(|s| Tok { s: s.clone(), line: 0 }).collect();
     (0..toks.len()).any(|k| {
         if toks[k].s == "(" {
@@ -718,12 +746,38 @@ fn shaped_items(its: &[Item], ctx: &Ctx) -> Vec<(String, usize, &'static str)> {
         })
         .map(|i| i.name.clone())
         .collect();
+    let one = |ty: &Vec<String>| -> Option<String> {
+        let core: Vec<&String> = ty.iter().filter(|s| *s != "&" && !s.starts_with('\'') && *s != "mut" && *s != "pub").collect();
+        (core.len() == 1).then(|| core[0].clone())
+    };
+    let terms: Vec<String> = its
+        .iter()
+        .filter(|i| matches!(i.kind, Kind::Struct) && i.variants.len() == 1 && i.variants[0].len() == 2)
+        .filter(|i| {
+            let v: Vec<Option<String>> = i.variants[0].iter().map(one).collect();
+            let idx = |x: &Option<String>| x.as_ref().is_some_and(|x| INDEX_INTS.contains(&x.as_str()) || index_newtypes.contains(x));
+            let fld = |x: &Option<String>| x.as_ref().is_some_and(|x| ctx.is_field(x, &i.generics));
+            (idx(&v[0]) && fld(&v[1])) || (fld(&v[0]) && idx(&v[1]))
+        })
+        .map(|i| i.name.clone())
+        .collect();
+    let sh = Shapes { index_newtypes: index_newtypes.clone(), terms };
     // Sparse linear forms: an alias of one, or a struct holding one.
     let forms: Vec<String> = its
         .iter()
         .filter(|i| !matches!(i.kind, Kind::Enum))
-        .filter(|i| i.variants.iter().flatten().any(|ty| sparse_form(ty, ctx, &i.generics, &index_newtypes)))
+        .filter(|i| i.variants.iter().flatten().any(|ty| sparse_form(ty, ctx, &i.generics, &sh)))
         .map(|i| i.name.clone())
+        .collect();
+    // Items with a node holding two recursive children or a vector of them.
+    let direct_wide: Vec<bool> = (0..its.len())
+        .map(|x| {
+            let scc: Vec<&str> = (0..its.len()).filter(|&j| j == x || (reaches[x][j] && reaches[j][x])).map(|j| names[j]).collect();
+            its[x].variants.iter().any(|v| {
+                v.iter().filter(|ty| mentions(ty, &scc)).count() >= 2
+                    || v.iter().any(|ty| mentions(ty, &scc) && ty.iter().any(|s| ["Vec", "[", "VecDeque", "SmallVec"].contains(&s.as_str())))
+            })
+        })
         .collect();
     let mut out = Vec::new();
     for (x, it) in its.iter().enumerate() {
@@ -736,24 +790,23 @@ fn shaped_items(its: &[Item], ctx: &Ctx) -> Vec<(String, usize, &'static str)> {
         };
         let scalars = |v: &Vec<Vec<String>>| v.iter().filter(|ty| ctx.is_scalar(ty, g)).count();
         if recursive {
-            let wide = |v: &Vec<Vec<String>>| rec_count(v) >= 2 || nary(v);
-            let (wide_n, leaf, mixed) = match it.kind {
+            // A node is wide by itself, or by holding a wide partner of its cycle
+            // (`enum E { C(Fp), N(Add) }` with `struct Add { l: Box<E>, r: Box<E> }`).
+            let wide_mate = |ty: &Vec<String>| (0..its.len()).any(|j| j != x && direct_wide[j] && reaches[x][j] && reaches[j][x] && ty.contains(&its[j].name));
+            let wide = |v: &Vec<Vec<String>>| rec_count(v) >= 2 || nary(v) || v.iter().any(wide_mate);
+            let (wide_n, leaf) = match it.kind {
                 // A struct is one node shape; its scalar fields are its leaf data.
                 Kind::Struct => {
                     let v = &it.variants[0];
-                    (usize::from(wide(v)) * 2, scalars(v) > 0, scalars(v) > 0 && rec_count(v) > 0)
+                    (usize::from(wide(v)), scalars(v) > 0)
                 }
-                _ => (
-                    it.variants.iter().filter(|v| wide(v)).count(),
-                    it.variants.iter().any(|v| rec_count(v) == 0 && scalars(v) > 0),
-                    it.variants.iter().any(|v| rec_count(v) > 0 && scalars(v) > 0),
-                ),
+                _ => (it.variants.iter().filter(|v| wide(v)).count(), it.variants.iter().any(|v| rec_count(v) == 0 && scalars(v) > 0)),
             };
-            if wide_n >= 1 && leaf && (wide_n >= 2 || mixed) {
+            if wide_n >= 1 && leaf {
                 out.push((it.name.clone(), it.line, "recursive-expression-type"));
             }
         }
-        if matches!(it.kind, Kind::Enum) && !recursive {
+        if matches!(it.kind, Kind::Enum) {
             let idx = |ty: &Vec<String>| ty.len() == 1 && (INDEX_INTS.contains(&ty[0].as_str()) || index_newtypes.contains(&ty[0]));
             let binary_index = it.variants.iter().any(|v| v.iter().filter(|ty| idx(ty)).count() >= 2);
             let field_leaf = it.variants.iter().any(|v| v.len() == 1 && v[0].len() == 1 && ctx.is_field(&v[0][0], g));
@@ -761,10 +814,8 @@ fn shaped_items(its: &[Item], ctx: &Ctx) -> Vec<(String, usize, &'static str)> {
                 out.push((it.name.clone(), it.line, "index-arena-expression-type"));
             }
         }
-        let row = match it.kind {
-            Kind::Struct => it.variants[0].iter().filter(|ty| is_form(ty, &forms, ctx, g, &index_newtypes)).count() >= 3,
-            _ => false,
-        } || it.variants.iter().flatten().any(|ty| row_triple(ty, &forms, ctx, g, &index_newtypes));
+        let row = it.variants.iter().any(|v| v.iter().filter(|ty| is_form(ty, &forms, ctx, g, &sh)).count() >= 3)
+            || it.variants.iter().flatten().any(|ty| row_triple(ty, &forms, ctx, g, &sh));
         if row {
             out.push((it.name.clone(), it.line, "sparse-row-type"));
         }
@@ -784,12 +835,54 @@ fn fn_params(t: &[Tok], lo: usize, hi: usize) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-/// `p[<lit>] * q[<lit>]` with `p`, `q` among `params`: a product of two fixed row positions.
+/// A product of two fixed row positions: `p[I] * q[J]` with `p`, `q` among `params` and `I`, `J`
+/// literals or `CONST`s, where either factor may also be a local bound to such a read
+/// (`let a = p[0];`) or a parenthesized group containing one (`p[0] * (p[1] - p[2])`).
 fn fixed_position_product(t: &[Tok], lo: usize, hi: usize, params: &[String]) -> bool {
-    let read = |k: usize| {
-        k + 3 < hi && params.contains(&t[k].s) && t[k + 1].s == "[" && is_num(&t[k + 2].s) && t[k + 3].s == "]"
+    let fixed = |s: &str| {
+        is_num(s) || (is_ident(s) && s.chars().any(|c| c.is_ascii_uppercase()) && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
     };
-    (lo..hi).any(|k| read(k) && t.get(k + 4).is_some_and(|x| x.s == "*") && read(k + 5))
+    let direct = |k: usize| k + 3 < hi && params.contains(&t[k].s) && t[k + 1].s == "[" && fixed(&t[k + 2].s) && t[k + 3].s == "]";
+    let mut locals: Vec<&str> = Vec::new();
+    for k in lo..hi {
+        if t[k].s == "let" {
+            let n = if t.get(k + 1).is_some_and(|x| x.s == "mut") { k + 2 } else { k + 1 };
+            if t.get(n + 1).is_some_and(|x| x.s == "=") && direct(n + 2) && t.get(n + 6).is_some_and(|x| x.s == ";") {
+                locals.push(&t[n].s);
+            }
+        }
+    }
+    // The end of a fixed read starting at `k`.
+    let read = |k: usize| {
+        if direct(k) {
+            Some(k + 4)
+        } else {
+            (k < hi && locals.contains(&t[k].s.as_str()) && !t.get(k + 1).is_some_and(|x| x.s == "=")).then_some(k + 1)
+        }
+    };
+    let factor = |k: usize| {
+        read(k).or_else(|| (k < hi && t[k].s == "(").then(|| close(t, k)).filter(|&e| (k + 1..e).any(|j| read(j).is_some())))
+    };
+    (lo..hi).any(|k| {
+        let Some(e) = factor(k) else { return false };
+        t.get(e).is_some_and(|x| x.s == "*") && factor(e + 1).is_some() && (read(k).is_some() || read(e + 1).is_some())
+    })
+}
+
+/// Whether the expression at `t[k]` (ending before `t[end]`) is part of a pattern: a `let`
+/// left-hand side, or followed by `=>`, `|`, `if`, `else`, `@` or a single `=`.
+fn in_pattern(t: &[Tok], k: usize, end: usize) -> bool {
+    let mut j = end;
+    while t.get(j).is_some_and(|x| x.s == ")" || x.s == "]") {
+        j += 1;
+    }
+    let next = t.get(j).map_or("", |x| x.s.as_str());
+    let next2 = t.get(j + 1).map_or("", |x| x.s.as_str());
+    if ["=>", "|", "if", "else", "@"].contains(&next) || (next == "=" && next2 != "=" && next2 != ">") {
+        return true;
+    }
+    let start = (0..k).rev().find(|&b| [";", "{", "}"].contains(&t[b].s.as_str())).map_or(0, |b| b + 1);
+    (start..k).any(|b| t[b].s == "let") && !(start..k).any(|b| t[b].s == "=")
 }
 
 /// Function and closure rules over one file's tokens. `shaped` is every constraint-shaped type
@@ -846,7 +939,7 @@ fn shaped_code(t: &[Tok], ctx: &Ctx, shaped: &[String], flag: &mut dyn FnMut(usi
                         if t.get(m).is_some_and(|x| x.s.starts_with('\'')) {
                             m += 1;
                         }
-                        t.get(m).is_some_and(|x| x.s == "mut") && t.get(m + 1).is_some_and(|x| shaped.contains(&x.s) || (x.s == "self" && {
+                        t.get(m).is_some_and(|x| x.s == "mut") && t.get(path_end(t, m + 1)).is_some_and(|x| shaped.contains(&x.s) || (x.s == "self" && {
                             impls.iter().any(|(a, b, n)| *a < i && i < *b && shaped.contains(n))
                         }))
                     }
@@ -854,7 +947,7 @@ fn shaped_code(t: &[Tok], ctx: &Ctx, shaped: &[String], flag: &mut dyn FnMut(usi
             if mut_shaped {
                 flag(t[i].line, "mutates-constraint-value");
             }
-            let row_ret = row_triple(&ret, &[], ctx, &generics, &[]);
+            let row_ret = row_triple(&ret, &[], ctx, &generics, &Shapes { index_newtypes: Vec::new(), terms: Vec::new() });
             if row_ret {
                 flag(t[i].line, "returns-constraint-value");
             }
@@ -863,7 +956,7 @@ fn shaped_code(t: &[Tok], ctx: &Ctx, shaped: &[String], flag: &mut dyn FnMut(usi
             };
             let names: Vec<String> = params.iter().filter(|(_, ty)| field_row(ty)).map(|(n, _)| n.clone()).collect();
             if !names.is_empty()
-                && ctx.is_scalar(&ret, &generics)
+                && (ctx.is_scalar(&ret, &generics) || ret == ["bool"])
                 && t.get(body).is_some_and(|x| x.s == "{")
                 && fixed_position_product(t, body, close(t, body), &names)
             {
@@ -907,8 +1000,52 @@ fn shaped_code(t: &[Tok], ctx: &Ctx, shaped: &[String], flag: &mut dyn FnMut(usi
             if fixed_position_product(t, b, end, &names) {
                 flag(t[i].line, "gate-polynomial-closure");
             }
+            let params = &t[i + 1..pend];
+            if (0..params.len()).any(|j| params[j].s == "&" && params.get(j + 1).is_some_and(|x| x.s == "mut") && params.get(path_end(params, j + 2)).is_some_and(|x| shaped.contains(&x.s))) {
+                flag(t[i].line, "mutates-constraint-value");
+            }
+        }
+        // Construction of a shaped value: `X::f(..)`, `X::Variant(..)`, `X { .. }` (and `Self`
+        // inside a shaped type's `impl`) in expression position, not in a pattern or `use`.
+        let name = if t[i].s == "Self" {
+            impls.iter().find(|(a, b, n)| *a < i && i < *b && shaped.contains(n)).map(|(_, _, n)| n.as_str())
+        } else {
+            shaped.iter().find(|n| **n == t[i].s).map(|n| n.as_str())
+        };
+        if name.is_some() && !in_use(t, i) {
+            let prev = if i > 0 { t[i - 1].s.as_str() } else { "" };
+            let type_pos = ["impl", "for", "->", ":", "<", "struct", "enum", "type", "as", "dyn", "::", "where", "&", "mut"].contains(&prev);
+            let path = t.get(i + 1).is_some_and(|x| x.s == "::") && t.get(i + 2).is_some_and(|x| is_ident(&x.s)) && prev != "::";
+            let literal = t.get(i + 1).is_some_and(|x| x.s == "{")
+                && ["=", "(", ",", "return", "=>", "[", ";", "{", "}", "|"].contains(&prev);
+            let end = if path {
+                let e = i + 3;
+                if t.get(e).is_some_and(|x| x.s == "(" || x.s == "{") { close(t, e) } else { e }
+            } else if literal {
+                close(t, i + 1)
+            } else {
+                i
+            };
+            if (path || literal) && !type_pos && !in_pattern(t, i, end) {
+                flag(t[i].line, "constructs-constraint-value");
+            }
         }
     }
+}
+
+/// The last segment of the path `a::b::C` starting at `t[k]`.
+fn path_end(t: &[Tok], mut k: usize) -> usize {
+    while t.get(k + 1).is_some_and(|x| x.s == "::") && t.get(k + 2).is_some_and(|x| is_ident(&x.s)) {
+        k += 2;
+    }
+    k
+}
+
+/// Whether `t[k]` is inside a `use` item.
+fn in_use(t: &[Tok], k: usize) -> bool {
+    let start = (0..k).rev().find(|&b| [";", "{", "}"].contains(&t[b].s.as_str()) && !(t[b].s == "{" && b > 0 && t[b - 1].s == "::"));
+    let from = start.map_or(0, |b| b + 1);
+    (from..k).any(|b| t[b].s == "use")
 }
 
 /// Every constraint-shaped type in the tree as `(file, name)`: the shaped items themselves, then
@@ -936,7 +1073,10 @@ fn shaped_types(files: &[(String, String)], ctx: &Ctx, values: &[(&str, &str)]) 
         for (path, used, its) in &parsed {
             let seen = visible(&out, path, used);
             for it in its {
-                let holds = it.variants.iter().flatten().any(|ty| ty.iter().any(|s| seen.contains(s)));
+                // Owned or mutably borrowed fields: a prover holding `&'a Circuit` consumes it, a
+                // sink holding `&'a mut Tape` builds it.
+                let shared = |ty: &Vec<String>| ty.first().is_some_and(|f| f == "&") && !ty.iter().take(3).any(|x| x == "mut");
+                let holds = it.variants.iter().flatten().any(|ty| !shared(ty) && ty.iter().any(|s| seen.contains(s)));
                 if holds && !out.iter().any(|(p, n)| p == path && *n == it.name) {
                     out.push((path.clone(), it.name.clone()));
                 }
@@ -959,6 +1099,18 @@ fn uses(t: &[Tok], own: &str) -> Vec<(String, String)> {
             let krate = if ["crate", "self", "super"].contains(&root.s.as_str()) { own.to_string() } else { root.s.replace('_', "-") };
             out.extend(body.iter().filter(|x| is_ident(&x.s)).map(|x| (krate.clone(), x.s.clone())));
         }
+        // Qualified paths outside `use`: `dsig_dark_coord::proof::QuadRow`.
+        if is_ident(&t[k].s) && t[k].s.starts_with(|c: char| c.is_lowercase()) && t.get(k + 1).is_some_and(|x| x.s == "::") && (k == 0 || t[k - 1].s != "::") {
+            let krate = if ["crate", "self", "super"].contains(&t[k].s.as_str()) { own.to_string() } else { t[k].s.replace('_', "-") };
+            let mut j = k + 2;
+            while t.get(j).is_some_and(|x| is_ident(&x.s)) {
+                out.push((krate.clone(), t[j].s.clone()));
+                if !t.get(j + 1).is_some_and(|x| x.s == "::") {
+                    break;
+                }
+                j += 2;
+            }
+        }
     }
     out
 }
@@ -974,6 +1126,27 @@ fn visible(shaped: &[(String, String)], path: &str, used: &[(String, String)]) -
         })
         .map(|(_, n)| n.clone())
         .collect()
+}
+
+/// `(name, first line, last line)` of every `fn` with a body (nested ones included) and every
+/// `struct`/`enum` item.
+fn fn_ranges(t: &[Tok]) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    for k in 0..t.len() {
+        let item = (t[k].s == "struct" || t[k].s == "enum") && t.get(k + 1).is_some_and(|x| is_ident(&x.s)) && (k == 0 || t[k - 1].s != "::");
+        if let Some(e) = (k + 2..t.len()).find(|&j| t[j].s == ";" || t[j].s == "{").filter(|_| item) {
+            let last = if t[e].s == "{" { t[close(t, e) - 1].line } else { t[e].line };
+            out.push((t[k + 1].s.clone(), t[k].line, last));
+        }
+        if t[k].s == "fn" && t.get(k + 1).is_some_and(|x| is_ident(&x.s)) {
+            let Some(p) = (k + 2..t.len()).find(|&j| t[j].s == "(") else { continue };
+            let pe = close(t, p);
+            if let Some(b) = (pe..t.len()).find(|&j| t[j].s == "{" || t[j].s == ";").filter(|&b| t[b].s == "{") {
+                out.push((t[k + 1].s.clone(), t[k].line, t[close(t, b) - 1].line));
+            }
+        }
+    }
+    out
 }
 
 /// Line ranges of `#[cfg(test)] mod name { .. }` bodies.
@@ -995,7 +1168,7 @@ fn test_modules(t: &[Tok]) -> Vec<(usize, usize)> {
 /// The exemption lists a scan honours (the constants, or variations of them in tests).
 #[derive(Clone)]
 struct Exempt<'a> {
-    authoring: Vec<&'a str>,
+    authoring: Vec<(&'a str, &'a str)>,
     ffi_transmute: Vec<&'a str>,
     fixtures: Vec<&'a str>,
     values: Vec<(&'a str, &'a str)>,
@@ -1004,7 +1177,7 @@ struct Exempt<'a> {
 impl Exempt<'static> {
     fn real() -> Self {
         Exempt {
-            authoring: AUTHORING_ALLOWLIST.iter().map(|(p, _)| *p).collect(),
+            authoring: AUTHORING_ALLOWLIST.iter().flat_map(|(p, fns, _)| fns.iter().map(move |f| (*p, *f))).collect(),
             ffi_transmute: FFI_TRANSMUTE_ALLOWLIST.iter().map(|(p, _)| *p).collect(),
             fixtures: ENGINE_TEST_FIXTURES.iter().map(|(p, _)| *p).collect(),
             values: VALUE_TYPES.iter().map(|(p, n, _)| (*p, *n)).collect(),
@@ -1020,7 +1193,7 @@ pub fn scan(files: &[(String, String)]) -> Vec<Violation> {
 
 /// The violations that fail the gate: all of them, except authoring rules in open-move files.
 pub fn law1_violations(v: Vec<Violation>) -> Vec<Violation> {
-    v.into_iter().filter(|x| !(OPEN_MOVES.iter().any(|(p, _)| *p == x.path) && AUTHORING_RULES.contains(&x.rule))).collect()
+    v.into_iter().filter(|x| !(OPEN_MOVES.iter().any(|(p, _, _)| *p == x.path) && AUTHORING_RULES.contains(&x.rule))).collect()
 }
 
 fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
@@ -1034,17 +1207,30 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
             continue;
         }
         let home = IR_HOME.contains(&path.as_str());
-        let authoring_ok = home || ex.authoring.contains(&path.as_str());
         let transmute_ok = ex.ffi_transmute.contains(&path.as_str());
         let lines = lex(text);
+        let toks = tokens(&lines);
+        // Line ranges where authoring rules are waived: allowlisted functions, and the test
+        // modules of engine fixtures.
+        let mut waived: Vec<(usize, usize)> = Vec::new();
+        for (name, a, b) in fn_ranges(&toks) {
+            if ex.authoring.contains(&(path.as_str(), name.as_str())) {
+                waived.push((a, b));
+            }
+        }
+        if ex.fixtures.contains(&path.as_str()) {
+            waived.extend(test_modules(&toks));
+        }
         let mut flag = |line: usize, rule: &'static str| {
+            if AUTHORING_RULES.contains(&rule) && (home || waived.iter().any(|&(a, b)| a <= line && line <= b)) {
+                return;
+            }
             let v = Violation { path: path.clone(), line: line + 1, rule };
             if !out.contains(&v) {
                 out.push(v);
             }
         };
         let file_code: String = lines.iter().map(|l| l.code.as_str()).collect::<Vec<_>>().join("\n");
-        let toks = tokens(&lines);
         // IR aliases (`use ..::ir::Expr as Shape;`, `type Shape = Expr;`) are IR types here too.
         let mut ir = ir.clone();
         for k in 0..toks.len() {
@@ -1054,19 +1240,13 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
                 ir.push(n.s.clone());
             }
         }
-        if !authoring_ok {
-            let fixtures = if ex.fixtures.contains(&path.as_str()) { test_modules(&toks) } else { Vec::new() };
-            let mut shape_flag = |line: usize, rule: &'static str| {
-                if !fixtures.iter().any(|&(a, b)| a <= line && line <= b) {
-                    flag(line, rule);
-                }
-            };
+        if !home {
             for (name, line, rule) in shaped_items(&items(&toks), &ctx) {
                 if !ex.values.contains(&(path.as_str(), name.as_str())) {
-                    shape_flag(line, rule);
+                    flag(line, rule);
                 }
             }
-            shaped_code(&toks, &ctx, &visible(&shaped, path, &uses(&toks, path.split('/').next().unwrap_or(""))), &mut shape_flag);
+            shaped_code(&toks, &ctx, &visible(&shaped, path, &uses(&toks, path.split('/').next().unwrap_or(""))), &mut flag);
         }
         if !home && file_code.contains("from_canonical_dcbor") {
             // A `Cbor::Map(..)`/`Cbor::Array(..)` value expression (not a pattern) in a file that
@@ -1106,12 +1286,12 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
                 let next = w.get(k + 1).map_or("", |x| x.1);
                 let rest = code[pos + word.len()..].trim_start();
                 if ["struct", "enum", "union", "trait", "type"].contains(&word)
-                    && !authoring_ok
+                    && !home
                     && camel_words(next).iter().any(|cw| AST_WORDS.contains(&cw.as_str()))
                 {
                     flag(n, "ast-type-outside-ir");
                 }
-                if word == "fn" && !authoring_ok {
+                if word == "fn" && !home {
                     let parts: Vec<&str> = next.split('_').collect();
                     if parts.iter().any(|p| BUILD_VERBS.contains(p)) && parts.iter().any(|p| BUILD_NOUNS.contains(p)) {
                         flag(n, "constraint-builder-fn");
@@ -1235,7 +1415,10 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
         }
         if !home
             && file_code.contains("from_canonical_dcbor")
-            && words_of(&file_code).iter().any(|(_, x)| x.eq_ignore_ascii_case("0x21") || *x == "33u8")
+            && words_of(&file_code).iter().any(|(_, x)| {
+                let x = x.to_ascii_lowercase().replace('_', "");
+                x == "0x21" || x == "0x21u8" || x == "33u8"
+            })
         {
             flag(0, "pin-recomputed");
         }
@@ -1287,15 +1470,20 @@ fn the_tree_passes_the_gate() {
 fn open_moves_are_still_open() {
     let files = tree();
     let v = scan(&files);
-    let paths: Vec<&str> = OPEN_MOVES.iter().map(|(p, _)| *p).collect();
+    let paths: Vec<&str> = OPEN_MOVES.iter().map(|(p, _, _)| *p).collect();
     assert_sorted_exact(&paths, &files, "OPEN_MOVES");
     let mut report = Vec::new();
-    for (p, row) in OPEN_MOVES {
+    let mut wrong = Vec::new();
+    for (p, pinned, row) in OPEN_MOVES {
         let n = v.iter().filter(|x| x.path == *p && AUTHORING_RULES.contains(&x.rule)).count();
         assert!(n > 0, "{p} ({row}) is in OPEN_MOVES but authors nothing the gate sees: delete the entry");
         report.push(format!("  {p}: {n} authoring sites ({row})"));
+        if n != *pinned {
+            wrong.push(format!("  {p}: pinned {pinned}, found {n}"));
+        }
     }
     eprintln!("Law #1 open moves (notes/law1-inventory.md):\n{}", report.join("\n"));
+    assert!(wrong.is_empty(), "OPEN_MOVES counts changed (a new site fails; a removed one lowers the pin):\n{}", wrong.join("\n"));
 }
 
 #[test]
@@ -1335,7 +1523,8 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
     let files = tree();
     let real = Exempt::real();
     let base = scan_with(&files, &real);
-    assert_sorted_exact(&real.authoring, &files, "AUTHORING_ALLOWLIST");
+    let allow_paths: Vec<&str> = AUTHORING_ALLOWLIST.iter().map(|(p, _, _)| *p).collect();
+    assert_sorted_exact(&allow_paths, &files, "AUTHORING_ALLOWLIST");
     assert_sorted_exact(&real.ffi_transmute, &files, "FFI_TRANSMUTE_ALLOWLIST");
     assert_sorted_exact(&real.fixtures, &files, "ENGINE_TEST_FIXTURES");
     for p in IR_HOME {
@@ -1343,12 +1532,20 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
     }
     // Remove each entry in turn: the tree must then fail on exactly that file, so no entry is
     // dead weight and none covers more than itself.
+    // An authoring entry waives exactly the named functions: dropping one function must add
+    // violations, all inside that function.
     for k in 0..real.authoring.len() {
         let mut ex = real.clone();
-        let removed = ex.authoring.remove(k);
+        let (path, func) = ex.authoring.remove(k);
         let v = added(&files, &base, &ex);
-        assert!(!v.is_empty(), "{removed} is on the allowlist but needs no exemption");
-        assert!(v.iter().all(|x| x.path == removed && AUTHORING_RULES.contains(&x.rule)), "{removed} exemption hides others: {v:?}");
+        assert!(!v.is_empty(), "{path}::{func} is on the allowlist but needs no exemption");
+        let (_, text) = files.iter().find(|(f, _)| f == path).unwrap();
+        let ranges: Vec<(usize, usize)> =
+            fn_ranges(&tokens(&lex(text))).into_iter().filter(|(n, _, _)| n == func).map(|(_, a, b)| (a, b)).collect();
+        assert!(
+            v.iter().all(|x| x.path == path && AUTHORING_RULES.contains(&x.rule) && ranges.iter().any(|&(a, b)| a < x.line && x.line <= b + 1)),
+            "{path}::{func} exemption reaches outside the function: {v:?}"
+        );
     }
     for k in 0..real.ffi_transmute.len() {
         let mut ex = real.clone();
@@ -1389,14 +1586,25 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
 }
 
 fn one(path: &str, src: &str) -> Vec<&'static str> {
-    let mut files = vec![(path.to_string(), src.to_string())];
-    // The real IR home supplies the IR type names, the field crates the field types.
-    files.extend(tree().into_iter().filter(|(p, _)| {
-        p != path && (IR_HOME.contains(&p.as_str()) || p.starts_with("dsig-field/src/") || p.starts_with("dsig-binfield/src/"))
-    }));
-    let mut rules: Vec<&'static str> = scan(&files).into_iter().filter(|v| v.path == path).map(|v| v.rule).collect();
+    let mut rules: Vec<&'static str> = one_at(path, src).into_iter().map(|x| x.1).collect();
+    rules.sort();
     rules.dedup();
     rules
+}
+
+/// `(line, rule)` of every violation in one planted file, scanned with the real IR home, the
+/// field crates and the shaped types of the real tree.
+fn one_at(path: &str, src: &str) -> Vec<(usize, &'static str)> {
+    let mut files = vec![(path.to_string(), src.to_string())];
+    // The real IR home supplies the IR type names, the field crates the field types, and the
+    // dark-coord and hypergraph sources real shaped types to import.
+    let context = ["dsig-field/src/", "dsig-binfield/src/", "dsig-dark-coord/src/", "dsig-hypergraph/src/"];
+    files.extend(
+        tree()
+            .into_iter()
+            .filter(|(p, _)| p != path && (IR_HOME.contains(&p.as_str()) || context.iter().any(|c| p.starts_with(c)))),
+    );
+    scan(&files).into_iter().filter(|v| v.path == path).map(|v| (v.line, v.rule)).collect()
 }
 
 const APP: &str = "dsig-agg/src/planted.rs";
@@ -1485,8 +1693,9 @@ let lifetime: &'static str = "x";
     assert_eq!(one(APP, clean), Vec::<&str>::new());
     // The same polynomial helper is fine under an allowlisted path, but IR construction and
     // embedded descriptors are not exempted there.
-    let poly = "fn frame_constraint(row: &[Ext5]) -> Ext5 { row[0] }";
-    assert!(one("dsig-keccak-gkr/src/layers.rs", poly).is_empty());
+    // The waiver covers the named item (`ChiGate`), not the rest of the file.
+    assert!(one("dsig-keccak-gkr/src/layers.rs", "pub(crate) struct ChiGate;").is_empty());
+    assert_eq!(one("dsig-keccak-gkr/src/layers.rs", "fn frame_constraint(row: &[Ext5]) -> Ext5 { row[0] }"), ["hand-written-constraint-polynomial"]);
     assert_eq!(one("dsig-keccak-gkr/src/layers.rs", "fn f() { let e = Expr(0); }"), ["ir-constructed-outside-loader"]);
     assert_eq!(one("dsig-piop/src/protocol.rs", "let k = \"poly_gates\";"), ["descriptor-json-in-rust"]);
 }
@@ -1510,44 +1719,65 @@ const NAME_RULES: &[&str] = &[
 /// reject every one.
 #[test]
 fn shape_teeth_bite_where_names_do_not() {
-    let teeth: &[(&str, &str)] = &[
+    // (source, rule, 1-based line the rule must fire on)
+    let teeth: &[(&str, &str, usize)] = &[
         // A recursive arithmetic expression: binary join, scalar-times-subexpression, leaf.
-        ("enum Shape { Leaf(u64), Join(Box<Shape>, Box<Shape>), Scale(u64, Box<Shape>) }", "recursive-expression-type"),
+        ("enum Shape { Leaf(u64), Join(Box<Shape>, Box<Shape>), Scale(u64, Box<Shape>) }", "recursive-expression-type", 1),
+        // One binary node is enough.
+        ("enum E { Const(Fp), Add(Box<E>, Box<E>) }", "recursive-expression-type", 1),
         // The same with n-ary nodes over a generic field parameter.
-        ("enum Tree<F: Mul> { Val(F), All(Vec<Tree<F>>), Any(Vec<Tree<F>>) }", "recursive-expression-type"),
+        ("enum Tree<F: Mul> { Val(F), All(Vec<Tree<F>>), Any(Vec<Tree<F>>) }", "recursive-expression-type", 1),
         // A node struct tagged by a separate enum, recursive through a vector.
-        ("enum Tag { Sum, Prod }\nstruct Node { tag: Tag, kids: Vec<Node>, k: Fp }", "recursive-expression-type"),
-        // An index arena of field-valued nodes.
-        ("enum Step { K(Fp), Plus(usize, usize), Times(usize, usize) }", "index-arena-expression-type"),
+        ("enum Tag { Sum, Prod }\nstruct Node { tag: Tag, kids: Vec<Node>, k: Fp }", "recursive-expression-type", 2),
+        // The binary node split into its own struct.
+        ("struct Pair { l: Box<E>, r: Box<E> }\nenum E { C(Fp), N(Pair) }", "recursive-expression-type", 2),
+        // An index arena of field-valued nodes, also when it has a boxed node.
+        ("enum Step { K(Fp), Plus(usize, usize), Times(usize, usize) }", "index-arena-expression-type", 1),
+        ("enum Step { K(Fp), Plus(usize, usize), Lam(Box<Step>) }", "index-arena-expression-type", 1),
         // An R1CS row builder as a bare type.
         (
             "fn rows(n: usize) -> Vec<(Vec<(usize, Fp)>, Vec<(usize, Fp)>, Vec<(usize, Fp)>)> { Vec::new() }",
             "returns-constraint-value",
+            1,
         ),
-        // The same rows behind named structs.
-        ("struct Form { k: Fp, t: Vec<(u32, Fp)> }\nstruct Triple { x: Form, y: Form, z: Form }", "sparse-row-type"),
-        ("struct Form { k: Fp, t: Vec<(u32, Fp)> }\nstruct Triple { x: Form, y: Form, z: Form }\nstruct Book { r: Vec<Triple> }\nfn put(b: &mut Book, x: Form) {}", "mutates-constraint-value"),
-        ("struct Form { k: Fp, t: Vec<(u32, Fp)> }\nstruct Triple { x: Form, y: Form, z: Form }\nstruct Book { r: Vec<Triple> }\nimpl Book { fn put(&mut self, x: Form) {} }", "mutates-constraint-value"),
-        ("struct Form { k: Fp, t: Vec<(u32, Fp)> }\nstruct Triple([Form; 3]);\nstruct Book { r: Vec<Triple> }\nfn fresh() -> Book { todo() }", "returns-constraint-value"),
-        // A renamed gate-polynomial closure and fn: products of fixed row positions.
-        ("fn f(t: &[Vec<Fp>]) { let check = |w: &[Fp]| w[0] * w[1] - w[2]; }", "gate-polynomial-closure"),
-        ("fn f(t: &[Vec<Fp>]) -> Vec<Fp> { t.iter().map(|w| w[3] * w[4] + w[0]).collect() }", "gate-polynomial-closure"),
-        ("fn step(w: &[Ext5]) -> Ext5 { w[0] * w[1] - w[2] }", "gate-polynomial-fn"),
+        // The same rows behind named structs, a named term struct, boxes, or an enum variant.
+        ("struct Form { k: Fp, t: Vec<(u32, Fp)> }\nstruct Triple { x: Form, y: Form, z: Form }", "sparse-row-type", 2),
+        ("struct Coeff { idx: u32, val: Fp }\nstruct Triple { a: Vec<Coeff>, b: Vec<Coeff>, c: Vec<Coeff> }", "sparse-row-type", 2),
+        ("struct Form { t: Vec<(u32, Fp)> }\nstruct Triple { a: Box<Form>, b: Option<Form>, c: Form }", "sparse-row-type", 2),
+        ("struct Form { t: Vec<(u8, Fp)> }\nenum Rows { Row(Form, Form, Form), Nil }", "sparse-row-type", 2),
+        ("struct Form { k: Fp, t: Vec<(u32, Fp)> }\nstruct Triple { x: Form, y: Form, z: Form }\nstruct Book { r: Vec<Triple> }\nfn put(b: &mut Book, x: Form) {}", "mutates-constraint-value", 4),
+        ("struct Form { k: Fp, t: Vec<(u32, Fp)> }\nstruct Triple { x: Form, y: Form, z: Form }\nstruct Book { r: Vec<Triple> }\nimpl Book { fn put(&mut self, x: Form) {} }", "mutates-constraint-value", 4),
+        ("struct Form { k: Fp, t: Vec<(u32, Fp)> }\nstruct Triple([Form; 3]);\nstruct Book { r: Vec<Triple> }\nfn fresh() -> Book { todo() }", "returns-constraint-value", 4),
+        // A builder used locally, never crossing a signature.
+        ("struct Form { t: Vec<(u32, Fp)> }\nstruct Triple { x: Form, y: Form, z: Form }\nfn go() { let r = Triple { x: f(), y: f(), z: f() }; prove(&r); }", "constructs-constraint-value", 3),
+        ("use dsig_hypergraph::open_hypergraph::OpenHypergraph;\nfn go() { let h = OpenHypergraph::empty(); prove(&h); }", "constructs-constraint-value", 2),
+        ("fn go(c: &mut dsig_dark_coord::proof::Tape) {}", "mutates-constraint-value", 1),
+        ("fn go() { let f = |b: &mut dsig_dark_coord::proof::Tape| {}; }", "mutates-constraint-value", 1),
+        // Renamed gate-polynomial closures and fns: products of fixed row positions.
+        ("fn f(t: &[Vec<Fp>]) { let check = |w: &[Fp]| w[0] * w[1] - w[2]; }", "gate-polynomial-closure", 1),
+        ("fn f(t: &[Vec<Fp>]) -> Vec<Fp> { t.iter().map(|w| w[3] * w[4] + w[0]).collect() }", "gate-polynomial-closure", 1),
+        ("fn f() { let g = |w: &[Fp]| w[0] * (w[1] - w[2]); }", "gate-polynomial-closure", 1),
+        ("fn f() { let g = |w: &[Fp]| w[A] * w[B]; }", "gate-polynomial-closure", 1),
+        ("fn step(w: &[Ext5]) -> Ext5 { w[0] * w[1] - w[2] }", "gate-polynomial-fn", 1),
+        ("fn step(w: &[Fp]) -> Fp { let a = w[0];\n a * w[1] }", "gate-polynomial-fn", 1),
+        ("fn holds(w: &[Fp]) -> bool { w[0] * w[1] == w[2] }", "gate-polynomial-fn", 1),
         // IR construction through a renaming import.
-        ("use dsig_piop::ir::PolyGate as G;\nfn f() { let g = G::new(); }", "ir-constructed-outside-loader"),
+        ("use dsig_piop::ir::PolyGate as G;\nfn f() { let g = G::new(); }", "ir-constructed-outside-loader", 2),
         // A descriptor assembled as a dCBOR value and handed to the loader.
         (
             "use dsig_piop::dcbor::Cbor as V;\nfn f() { let d = V::Map(Vec::new()); let b = enc(&d); PiopDescriptor::from_canonical_dcbor(&b, &PIN); }",
             "descriptor-dcbor-built-in-rust",
+            1,
         ),
     ];
-    for (src, rule) in teeth {
-        let got = one(APP, src);
-        let names: Vec<&&str> = got.iter().filter(|r| NAME_RULES.contains(r)).collect();
+    for (src, rule, line) in teeth {
+        let got = one_at(APP, src);
+        let names: Vec<&str> = got.iter().map(|x| x.1).filter(|r| NAME_RULES.contains(r)).collect();
         assert!(names.is_empty(), "the name rules already reject {src:?}: {names:?}");
-        assert!(got.contains(rule), "{rule} did not fire on {src:?}: {got:?}");
+        assert!(got.contains(&(*line, *rule)), "{rule} did not fire at line {line} of {src:?}: {got:?}");
     }
 }
+
 
 /// Shapes that are not constraint authoring stay clean.
 #[test]
@@ -1584,3 +1814,4 @@ fn engine_fixtures_are_scoped_to_test_modules() {
         scan(&files).into_iter().filter(|v| v.path == "dsig-field/src/sumcheck.rs").map(|v| (v.line, v.rule)).collect();
     assert_eq!(v, [(5, "gate-polynomial-closure")]);
 }
+
