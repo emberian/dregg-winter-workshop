@@ -437,4 +437,21 @@ mod tests {
         let h_r: BinExt = (0..16).map(|j| (a[2 * j] + r * (a[2 * j + 1] - a[2 * j])) * (b[2 * j] + r * (b[2 * j + 1] - b[2 * j]))).sum();
         assert_eq!(dsig_field::sumcheck::quadratic_step(claim, msg, r), h_r);
     }
+
+    /// Libra's powers of two vanish in characteristic two, so a mask over `BinExt` would hide
+    /// nothing; the shared module refuses it instead of producing a zero mask sum.
+    #[test]
+    #[should_panic(expected = "odd characteristic")]
+    fn libra_masking_refuses_characteristic_two() {
+        struct Constant(BinExt);
+        impl dsig_field::libra::LibraMask<BinExt> for Constant {
+            fn rounds(&self) -> usize {
+                3
+            }
+            fn eval(&self, _round: usize, y: BinExt) -> BinExt {
+                self.0 * y + self.0
+            }
+        }
+        dsig_field::libra::mask_sum(&Constant(BinExt::ONE));
+    }
 }
