@@ -31,6 +31,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-compress"
+version = "0.1.0"
+dependencies = [
+ "dsig-agg",
+ "dsig-binfield",
+ "dsig-field",
+ "dsig-keccak-gkr",
+ "dsig-lattice-pcs",
+ "dsig-ring-switch",
+]
+
+[[package]]
 name = "dsig-dark-coord"
 version = "0.1.0"
 dependencies = [
