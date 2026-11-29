@@ -321,7 +321,8 @@ impl Layout {
 
 /// Families of `calls` (and, with `s`, the constant term `sum_x eq(s, x) c_x`).
 fn analyze(calls: &[Call], instances: usize, consts: Option<(&[[BinExt; 256]], &[BinExt])>) -> Result<(Layout, BinExt), WiringError> {
-    let mut by_key: HashMap<(u8, u8), Vec<(u32, bool)>> = HashMap::new();
+    // Members by `(lane, byte mask)`, at `lane * 256 + mask`.
+    let mut by_key: Vec<Vec<(u32, bool)>> = vec![Vec::new(); LANES * 256];
     let mut digest: [DigestFamily; 2] = Default::default();
     let mut constant = BinExt::ZERO;
     let mut overflow = false;
@@ -332,7 +333,7 @@ fn analyze(calls: &[Call], instances: usize, consts: Option<(&[[BinExt; 256]], &
         }
         for (lane, &m) in info.masks.iter().enumerate() {
             if m != 0 {
-                by_key.entry((lane as u8, m)).or_default().push((info.perm, info.chain));
+                by_key[lane * 256 + m as usize].push((info.perm, info.chain));
             }
         }
         for &(dl, sp, sl) in &info.copies {
@@ -363,15 +364,17 @@ fn analyze(calls: &[Call], instances: usize, consts: Option<(&[[BinExt; 256]], &
         return Err(WiringError::TooManyPermutations { needed: total, instances });
     }
     // Merge lane keys with identical members; order families by their smallest key.
-    let mut keys = by_key.into_iter().collect::<Vec<_>>();
-    keys.sort_by_key(|(k, _)| *k);
-    let mut index: HashMap<Vec<(u32, bool)>, usize> = HashMap::new();
+    let keys = by_key.into_iter().enumerate().filter(|(_, members)| !members.is_empty()).map(|(k, members)| (((k / 256) as u8, (k % 256) as u8), members));
+    // Candidates by a cheap fingerprint (length and ends), then by comparing the member lists:
+    // hashing the lists themselves costs more than the rest of the layout.
+    let mut index: HashMap<(usize, (u32, bool), (u32, bool)), Vec<usize>> = HashMap::new();
     let mut lane_families: Vec<LaneFamily> = Vec::new();
     for (key, members) in keys {
-        match index.get(&members) {
+        let candidates = index.entry((members.len(), members[0], members[members.len() - 1])).or_default();
+        match candidates.iter().find(|&&f| lane_families[f].members == members) {
             Some(&f) => lane_families[f].lanes.push(key),
             None => {
-                index.insert(members.clone(), lane_families.len());
+                candidates.push(lane_families.len());
                 lane_families.push(LaneFamily { lanes: vec![key], members });
             }
         }
