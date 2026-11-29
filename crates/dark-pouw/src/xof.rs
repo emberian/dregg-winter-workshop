@@ -242,6 +242,11 @@ impl FieldStream {
 
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
+        if self.pos + 8 <= RATE {
+            let v = u64::from_le_bytes(self.buf[self.pos..self.pos + 8].try_into().expect("8 bytes"));
+            self.pos += 8;
+            return v;
+        }
         let mut b = [0u8; 8];
         for x in &mut b {
             *x = self.next_byte();
@@ -312,4 +317,31 @@ pub fn merkle_verify(root: &Digest, leaf: Digest, mut idx: usize, path: &[Digest
         idx >>= 1;
     }
     idx == 0 && &acc == root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `next_u64` (whole-word fast path) reads the same stream as eight `next_byte` calls, across block
+    /// boundaries and at every byte offset.
+    #[test]
+    fn next_u64_is_eight_next_bytes() {
+        for skip in 0..9 {
+            let mk = || {
+                let mut h = Ts::new(ds::KEYGEN);
+                h.absorb(b"xof-word-test");
+                h.reader()
+            };
+            let (mut a, mut b) = (mk(), mk());
+            for _ in 0..skip {
+                assert_eq!(a.next_byte(), b.next_byte());
+            }
+            for _ in 0..3 * RATE {
+                let w = a.next_u64();
+                let bytes: [u8; 8] = std::array::from_fn(|_| b.next_byte());
+                assert_eq!(w, u64::from_le_bytes(bytes), "skip {skip}");
+            }
+        }
+    }
 }

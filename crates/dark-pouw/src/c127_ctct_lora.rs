@@ -1322,32 +1322,38 @@ impl<'r> C127CtCt<'r> {
         std::array::from_fn(|_| vec![vec![0u64; shape.len(self.ring)]; L + 1])
     }
 
-    /// `u_0 += <digits, b>`, `u_1 += <digits, a>` modulo `Q P` for an `R2` key on `R2` data.
+    /// `u_0 += <digits, b>`, `u_1 += <digits, a>` modulo `Q P` for an `R2` key on `R2` data. One pass per prime:
+    /// both components and all `L` digits share the digit loads and one lazy `u128` reduction (`L p^2 < p 2^64`).
     fn ks_acc_r2key(&self, digits: &[Vec<Vec<u64>>], key: &KsKey, u: &mut QpPair) {
         assert_eq!(key.shape, KeyShape::R2);
+        assert_eq!(digits.len(), L);
         let ring = self.ring;
         let n = ring.n;
         let rows_per = (4096 / n).max(1);
-        for (i, di) in digits.iter().enumerate() {
-            for (j, d) in di.iter().enumerate() {
-                let pr = &ring.pr[j];
-                let kb = &key.b[i][j];
-                let [u0, u1] = u;
-                par_chunks_mut(&mut u0[j], n * rows_per, |cidx, dst| {
-                    let off = cidx * n * rows_per;
-                    for (k, o) in dst.iter_mut().enumerate() {
-                        *o = pr.add(*o, pr.mul(d[off + k], kb[off + k]));
+        let chunk = n * rows_per;
+        for j in 0..=L {
+            let pr = &ring.pr[j];
+            let [u0, u1] = u;
+            let u1p = SyncPtr(u1[j].as_mut_ptr());
+            par_chunks_mut(&mut u0[j], chunk, |cidx, dst0| {
+                let off = cidx * chunk;
+                // SAFETY: chunk `cidx` of `u_1` is touched only by this task; same length as `u_0`.
+                let dst1 = unsafe { std::slice::from_raw_parts_mut(u1p.get().add(off), dst0.len()) };
+                let mut a = [[0u64; 4096]; L];
+                for (i, ai) in a.iter_mut().enumerate() {
+                    key.a_rows(ring, i, j, cidx * rows_per, &mut ai[..dst0.len()]);
+                }
+                for (k, (o0, o1)) in dst0.iter_mut().zip(dst1.iter_mut()).enumerate() {
+                    let (mut s0, mut s1) = (0u128, 0u128);
+                    for i in 0..L {
+                        let dv = digits[i][j][off + k] as u128;
+                        s0 += dv * key.b[i][j][off + k] as u128;
+                        s1 += dv * a[i][k] as u128;
                     }
-                });
-                par_chunks_mut(&mut u1[j], n * rows_per, |cidx, dst| {
-                    let mut a = vec![0u64; dst.len()];
-                    key.a_rows(ring, i, j, cidx * rows_per, &mut a);
-                    let off = cidx * n * rows_per;
-                    for (k, o) in dst.iter_mut().enumerate() {
-                        *o = pr.add(*o, pr.mul(d[off + k], a[k]));
-                    }
-                });
-            }
+                    *o0 = pr.add(*o0, pr.ctx().redc(s0));
+                    *o1 = pr.add(*o1, pr.ctx().redc(s1));
+                }
+            });
         }
     }
 
@@ -2404,6 +2410,51 @@ mod tests {
         *buf = out;
     }
 
+    /// The `R2`-key inner product one `(digit, prime, component)` pass at a time, with one reduction per term
+    /// (the layout before the fused version).
+    fn ks_acc_r2key_by_digit(fhe: &C127CtCt, digits: &[Vec<Vec<u64>>], key: &KsKey, u: &mut QpPair) {
+        let ring = fhe.ring;
+        let n = ring.n;
+        let rows_per = (4096 / n).max(1);
+        for (i, di) in digits.iter().enumerate() {
+            for (j, d) in di.iter().enumerate() {
+                let pr = &ring.pr[j];
+                let kb = &key.b[i][j];
+                let [u0, u1] = u;
+                par_chunks_mut(&mut u0[j], n * rows_per, |cidx, dst| {
+                    let off = cidx * n * rows_per;
+                    for (k, o) in dst.iter_mut().enumerate() {
+                        *o = pr.add(*o, pr.mul(d[off + k], kb[off + k]));
+                    }
+                });
+                par_chunks_mut(&mut u1[j], n * rows_per, |cidx, dst| {
+                    let mut a = vec![0u64; dst.len()];
+                    key.a_rows(ring, i, j, cidx * rows_per, &mut a);
+                    let off = cidx * n * rows_per;
+                    for (k, o) in dst.iter_mut().enumerate() {
+                        *o = pr.add(*o, pr.mul(d[off + k], a[k]));
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn fused_r2_key_inner_product_matches_per_digit() {
+        let ring = C127Ring::new(32);
+        let seeds = SeedSource::FixedForBenchmark(b"c127-ip");
+        let fhe = C127CtCt::keygen(&ring, T_PRIMES[0], RelinMode::HybridR2, &seeds);
+        let (sh, x, a, _, _, _) = lora_case(&ring);
+        let tc = fhe.tensor(&fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds), &fhe.encrypt(&fhe.encode_a(&a, &sh), sh.k1, &seeds));
+        let digits = fhe.mod_up(&tc.c[3], Shape::R2);
+        let (mut got, mut want) = (fhe.zero_qp(Shape::R2), fhe.zero_qp(Shape::R2));
+        for key in [&fhe.keys.k_xz, fhe.keys.k_z.as_ref().unwrap()] {
+            fhe.ks_acc_r2key(&digits, key, &mut got);
+            ks_acc_r2key_by_digit(&fhe, &digits, key, &mut want);
+            assert!(got == want);
+        }
+    }
+
     #[test]
     fn slot_transform_matches_the_matrix_product() {
         let ring = C127Ring::new(64);
@@ -2478,13 +2529,36 @@ mod tests {
             let mut u = fhe.zero_qp(Shape::R2);
             fhe.ks_acc_r2key(&d2, fhe.keys.k_z.as_ref().unwrap(), &mut u);
         });
+        let t_ip_ref = best(&mut || {
+            let mut u = fhe.zero_qp(Shape::R2);
+            ks_acc_r2key_by_digit(&fhe, &d2, fhe.keys.k_z.as_ref().unwrap(), &mut u);
+        });
+        let t_xof_bytes = best(&mut || {
+            par_chunks_mut(&mut a, n * rp, |cidx, dst| {
+                for (r, row) in dst.chunks_exact_mut(n).enumerate() {
+                    let id = (cidx * rp + r) as u64;
+                    let mut st = stream(ds::KEYGEN, &fhe.keys.k_xz.seed_a, b"c127ctct_ksk_a", &[0, 0, id]);
+                    for v in row {
+                        let mask = RNS_PRIMES[0].next_power_of_two() - 1;
+                        *v = loop {
+                            let b: [u8; 8] = std::array::from_fn(|_| st.next_byte());
+                            let x = u64::from_le_bytes(b) & mask;
+                            if x < RNS_PRIMES[0] {
+                                break x;
+                            }
+                        };
+                    }
+                }
+            })
+        });
         let mut u = fhe.zero_qp(Shape::R2);
         fhe.ks_acc_r2key(&d2, fhe.keys.k_z.as_ref().unwrap(), &mut u);
         let t_down = best(&mut || drop(fhe.mod_down_pair(u.clone(), Shape::R2)));
         let t_relin = best(&mut || drop(fhe.relin_accumulate(&tc.c[2], &tc.c[3])));
         println!(
             "n={n} threads={}: inv_r2 {t_inv:.1} fwd_r2 {t_fwd:.1} (slot {t_slot:.1}, by plane {t_slot_ref:.1}, rows {t_rows:.1} cols {t_cols:.1}) | \
-             xof a (1 of 6 digit-prime rows) {t_xof:.1} | mod_up {t_modup:.1} | inner product (1 key) {t_ip:.1} | \
+             xof a (1 of 6 digit-prime rows) {t_xof:.1}, bytewise {t_xof_bytes:.1} | mod_up {t_modup:.1} | \
+             inner product (1 key) {t_ip:.1}, per digit {t_ip_ref:.1} | \
              mod_down pair {t_down:.1} | relin_accumulate {t_relin:.1} ms",
             crate::par::num_threads()
         );
