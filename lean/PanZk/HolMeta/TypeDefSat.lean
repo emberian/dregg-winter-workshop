@@ -88,22 +88,30 @@ theorem sat_tdef (B : DBase) (V : NeVar) {name absN repN : OTName} {vs : List St
     · exact tdModel_repAbs B V name absN repN (eraseTm pred) vs σ wp hv hdok hvars
         (hinh σ (instWtR σ wp))
 
+theorem sat_setFvar {Δ : List (List Term × Term)} {M : Model} (h : Sat Δ M)
+    (φ : (n : OTName) → (ty : HolType) → semTy M.var M.op ty) : Sat Δ (M.setFvar φ) :=
+  ⟨fun φ' => h.1 φ', fun σ φ' => h.2 σ φ'⟩
+
 /-- Every theorem an accepted article exports holds in the model of
-definitions, whenever the recorded axioms hold there at every instance and
-every recorded type definition's predicate is inhabited at every instance. -/
+definitions under every valuation of its free variables, whenever the
+recorded axioms hold there at every instance and every recorded type
+definition's predicate is inhabited at every instance. -/
 theorem checkText_tdModel {text : String} {r : Report} (h : checkText text = .ok r)
     {th : Thm} (hth : th ∈ r.exports) (B : DBase) (V : NeVar)
     (hax : Sat (th.axioms.map axSeq) (tdModel B V))
-    (hinh : ∀ d, d ∈ th.defs → TdefInh (tdModel B V) d) :
-    SeqTrue (tdModel B V) (th.hyps.map eraseTm) (eraseTm th.concl) := by
+    (hinh : ∀ d, d ∈ th.defs → TdefInh (tdModel B V) d)
+    (φ : (n : OTName) → (ty : HolType) → semTy (tdModel B V).var (tdModel B V).op ty) :
+    SeqTrue ((tdModel B V).setFvar φ) (th.hyps.map eraseTm) (eraseTm th.concl) := by
   obtain ⟨s, hs, hok⟩ := checkText_exports_ok h th hth
-  refine checkText_sat h hth (tdModel B V) (sat_append hax (sat_flatMap ?_))
-  intro d hd
-  have hdo := hok.defs d hd
-  cases d with
-  | cdef name rhs => exact sat_cdef B V hdo.2
-  | tdef name absN repN vs pred =>
-    exact sat_tdef B V hdo.2 (dOk_of_image hs _ _ (Nat.le_refl _) hdo.1) (hinh _ hd)
+  have hdefs : Sat (th.defs.flatMap defSeqs) (tdModel B V) := by
+    refine sat_flatMap ?_
+    intro d hd
+    have hdo := hok.defs d hd
+    cases d with
+    | cdef name rhs => exact sat_cdef B V hdo.2
+    | tdef name absN repN vs pred =>
+      exact sat_tdef B V hdo.2 (dOk_of_image hs _ _ (Nat.le_refl _) hdo.1) (hinh _ hd)
+  exact checkText_sat h hth _ (sat_setFvar (sat_append hax hdefs) φ)
 
 end PanZk.HolMeta
 
