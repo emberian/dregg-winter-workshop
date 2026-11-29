@@ -2,7 +2,10 @@
 //! Minimal zero-dependency Vulkan 1.2 compute runner loaded with `dlopen("libvulkan.so.1")`.
 //!
 //! One instance, one device (a discrete GPU with a compute queue and `shaderInt64`, unless `DPW_VK_DEVICE`
-//! selects an index), one compute pipeline with `n` storage-buffer bindings and a push-constant block.
+//! selects an index), and any number of compute pipelines, each with `n` storage-buffer bindings and a
+//! push-constant block. [`VkCompute::new`] builds a device with one pipeline (index 0) driven by
+//! [`VkCompute::bind`] / [`VkCompute::dispatch`]; [`VkCompute::open`] builds a bare device, and
+//! [`VkCompute::add_pipeline`] / [`VkCompute::run`] drive several kernels over shared buffers.
 //! Buffers are device-local; uploads and downloads go through one host-visible staging buffer. Every
 //! submission waits on a fence, so a returned call has no work in flight.
 //!
@@ -512,7 +515,24 @@ struct Staging {
     ptr: *mut u8,
 }
 
-/// Loaded library, device, and one compute pipeline.
+struct Pipe {
+    shader: U64Handle,
+    dsl: U64Handle,
+    playout: U64Handle,
+    pipeline: U64Handle,
+    n_bindings: u32,
+    push_size: u32,
+}
+
+/// Identifies a pipeline of one [`VkCompute`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PipeId(usize);
+
+/// Descriptor sets the pool can hold; [`VkCompute::run`] caches one per distinct `(pipeline, buffers)`.
+const MAX_SETS: u32 = 4096;
+const MAX_DESCRIPTORS: u32 = 32768;
+
+/// Loaded library, device, and its compute pipelines.
 pub struct VkCompute {
     lib: *mut c_void,
     instance: Handle,
@@ -521,18 +541,16 @@ pub struct VkCompute {
     queue: Handle,
     mem_props: MemoryProperties,
     f: DeviceFns,
-    shader: U64Handle,
-    dsl: U64Handle,
-    playout: U64Handle,
-    pipeline: U64Handle,
+    pipes: Vec<Pipe>,
     dpool: U64Handle,
+    /// The set [`Self::bind`] writes for pipeline 0.
     dset: U64Handle,
+    /// Sets of [`Self::run`], by pipeline and bound buffer handles.
+    sets: std::collections::HashMap<(usize, Vec<U64Handle>), U64Handle>,
     cpool: U64Handle,
     cmd: Handle,
     fence: U64Handle,
     staging: Option<Staging>,
-    n_bindings: u32,
-    push_size: u32,
     pub device_name: String,
     pub api_version: (u32, u32, u32),
     pub vendor_id: u32,
@@ -585,6 +603,14 @@ impl VkCompute {
         if spv.first() != Some(&0x0723_0203) {
             return Err("not a SPIR-V module (bad magic)".into());
         }
+        let mut me = Self::open(int_dot)?;
+        let pipe = me.add_pipeline(spv, n_bindings, push_size)?;
+        me.dset = me.alloc_set(pipe)?;
+        Ok(me)
+    }
+
+    /// Load the loader and pick a device, with no pipeline yet ([`Self::add_pipeline`]).
+    pub fn open(int_dot: bool) -> Result<Self, String> {
         let lib = library_candidates()
             .into_iter()
             .map(|n| unsafe { dlopen(n.as_ptr() as *const c_char, RTLD_NOW) })
@@ -614,7 +640,7 @@ impl VkCompute {
         let mut instance: Handle = null_mut();
         check("vkCreateInstance", unsafe { create_instance(&ici, null(), &mut instance) })?;
         let destroy_instance: FnDestroyInstance = unsafe { inst_fn(gipa, instance, b"vkDestroyInstance\0")? };
-        let result = Self::with_instance(lib, gipa, instance, destroy_instance, spv, n_bindings, push_size, int_dot);
+        let result = Self::with_instance(lib, gipa, instance, destroy_instance, int_dot);
         if result.is_err() {
             unsafe {
                 destroy_instance(instance, null());
@@ -624,10 +650,8 @@ impl VkCompute {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn with_instance(
-        lib: *mut c_void, gipa: FnGetInstanceProcAddr, instance: Handle, destroy_instance: FnDestroyInstance, spv: &[u32],
-        n_bindings: u32, push_size: u32, int_dot: bool,
+        lib: *mut c_void, gipa: FnGetInstanceProcAddr, instance: Handle, destroy_instance: FnDestroyInstance, int_dot: bool,
     ) -> Result<Self, String> {
         let enum_pd: FnEnumeratePhysicalDevices = unsafe { inst_fn(gipa, instance, b"vkEnumeratePhysicalDevices\0")? };
         let get_props: FnGetPhysicalDeviceProperties = unsafe { inst_fn(gipa, instance, b"vkGetPhysicalDeviceProperties\0")? };
@@ -745,25 +769,21 @@ impl VkCompute {
             queue,
             mem_props,
             f,
-            shader: 0,
-            dsl: 0,
-            playout: 0,
-            pipeline: 0,
+            pipes: Vec::new(),
             dpool: 0,
             dset: 0,
+            sets: std::collections::HashMap::new(),
             cpool: 0,
             cmd: null_mut(),
             fence: 0,
             staging: None,
-            n_bindings,
-            push_size,
             device_name,
             api_version,
             vendor_id: pr.vendor_id,
             device_id: pr.device_id,
         };
         // From here `Drop` releases whatever was created.
-        me.build_pipeline(spv, qfi)?;
+        me.init_pools(qfi)?;
         Ok(me)
     }
 
@@ -812,8 +832,16 @@ impl VkCompute {
         })
     }
 
-    fn build_pipeline(&mut self, spv: &[u32], qfi: u32) -> Result<(), String> {
+    /// Build a compute pipeline from `spv` (entry `main`) with `n_bindings` storage buffers at set 0 and a
+    /// `push_size`-byte push-constant block.
+    pub fn add_pipeline(&mut self, spv: &[u32], n_bindings: u32, push_size: u32) -> Result<PipeId, String> {
+        if spv.first() != Some(&0x0723_0203) {
+            return Err("not a SPIR-V module (bad magic)".into());
+        }
         let d = self.device;
+        // Pushed first so `Drop` releases whatever was created if a later step fails.
+        self.pipes.push(Pipe { shader: 0, dsl: 0, playout: 0, pipeline: 0, n_bindings, push_size });
+        let id = self.pipes.len() - 1;
         let smci = ShaderModuleCreateInfo {
             s_type: ST_SHADER_MODULE_CREATE_INFO,
             p_next: null(),
@@ -821,8 +849,10 @@ impl VkCompute {
             code_size: spv.len() * 4,
             p_code: spv.as_ptr(),
         };
-        check("vkCreateShaderModule", unsafe { (self.f.create_shader_module)(d, &smci, null(), &mut self.shader) })?;
-        let bindings: Vec<DescriptorSetLayoutBinding> = (0..self.n_bindings)
+        let mut shader = 0;
+        check("vkCreateShaderModule", unsafe { (self.f.create_shader_module)(d, &smci, null(), &mut shader) })?;
+        self.pipes[id].shader = shader;
+        let bindings: Vec<DescriptorSetLayoutBinding> = (0..n_bindings)
             .map(|b| DescriptorSetLayoutBinding {
                 binding: b,
                 descriptor_type: DESC_STORAGE_BUFFER,
@@ -835,23 +865,25 @@ impl VkCompute {
             s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             p_next: null(),
             flags: 0,
-            binding_count: self.n_bindings,
+            binding_count: n_bindings,
             p_bindings: bindings.as_ptr(),
         };
-        check("vkCreateDescriptorSetLayout", unsafe {
-            (self.f.create_descriptor_set_layout)(d, &dslci, null(), &mut self.dsl)
-        })?;
-        let pcr = PushConstantRange { stage_flags: STAGE_COMPUTE, offset: 0, size: self.push_size };
+        let mut dsl = 0;
+        check("vkCreateDescriptorSetLayout", unsafe { (self.f.create_descriptor_set_layout)(d, &dslci, null(), &mut dsl) })?;
+        self.pipes[id].dsl = dsl;
+        let pcr = PushConstantRange { stage_flags: STAGE_COMPUTE, offset: 0, size: push_size };
         let plci = PipelineLayoutCreateInfo {
             s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
             p_next: null(),
             flags: 0,
             set_layout_count: 1,
-            p_set_layouts: &self.dsl,
-            push_constant_range_count: 1,
+            p_set_layouts: &dsl,
+            push_constant_range_count: if push_size == 0 { 0 } else { 1 },
             p_push_constant_ranges: &pcr,
         };
-        check("vkCreatePipelineLayout", unsafe { (self.f.create_pipeline_layout)(d, &plci, null(), &mut self.playout) })?;
+        let mut playout = 0;
+        check("vkCreatePipelineLayout", unsafe { (self.f.create_pipeline_layout)(d, &plci, null(), &mut playout) })?;
+        self.pipes[id].playout = playout;
         let cpci = ComputePipelineCreateInfo {
             s_type: ST_COMPUTE_PIPELINE_CREATE_INFO,
             p_next: null(),
@@ -861,35 +893,32 @@ impl VkCompute {
                 p_next: null(),
                 flags: 0,
                 stage: STAGE_COMPUTE,
-                module: self.shader,
+                module: shader,
                 p_name: b"main\0".as_ptr() as *const c_char,
                 p_specialization_info: null(),
             },
-            layout: self.playout,
+            layout: playout,
             base_pipeline_handle: 0,
             base_pipeline_index: -1,
         };
-        check("vkCreateComputePipelines", unsafe {
-            (self.f.create_compute_pipelines)(d, 0, 1, &cpci, null(), &mut self.pipeline)
-        })?;
-        let ps = DescriptorPoolSize { ty: DESC_STORAGE_BUFFER, descriptor_count: self.n_bindings };
+        let mut pipeline = 0;
+        check("vkCreateComputePipelines", unsafe { (self.f.create_compute_pipelines)(d, 0, 1, &cpci, null(), &mut pipeline) })?;
+        self.pipes[id].pipeline = pipeline;
+        Ok(PipeId(id))
+    }
+
+    fn init_pools(&mut self, qfi: u32) -> Result<(), String> {
+        let d = self.device;
+        let ps = DescriptorPoolSize { ty: DESC_STORAGE_BUFFER, descriptor_count: MAX_DESCRIPTORS };
         let dpci = DescriptorPoolCreateInfo {
             s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
             p_next: null(),
             flags: 0,
-            max_sets: 1,
+            max_sets: MAX_SETS,
             pool_size_count: 1,
             p_pool_sizes: &ps,
         };
         check("vkCreateDescriptorPool", unsafe { (self.f.create_descriptor_pool)(d, &dpci, null(), &mut self.dpool) })?;
-        let dsai = DescriptorSetAllocateInfo {
-            s_type: ST_DESCRIPTOR_SET_ALLOCATE_INFO,
-            p_next: null(),
-            descriptor_pool: self.dpool,
-            descriptor_set_count: 1,
-            p_set_layouts: &self.dsl,
-        };
-        check("vkAllocateDescriptorSets", unsafe { (self.f.allocate_descriptor_sets)(d, &dsai, &mut self.dset) })?;
         let cpi = CommandPoolCreateInfo {
             s_type: ST_COMMAND_POOL_CREATE_INFO,
             p_next: null(),
@@ -908,6 +937,41 @@ impl VkCompute {
         let fci = FenceCreateInfo { s_type: ST_FENCE_CREATE_INFO, p_next: null(), flags: 0 };
         check("vkCreateFence", unsafe { (self.f.create_fence)(d, &fci, null(), &mut self.fence) })?;
         Ok(())
+    }
+
+    fn alloc_set(&self, pipe: PipeId) -> Result<U64Handle, String> {
+        let dsai = DescriptorSetAllocateInfo {
+            s_type: ST_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: null(),
+            descriptor_pool: self.dpool,
+            descriptor_set_count: 1,
+            p_set_layouts: &self.pipes[pipe.0].dsl,
+        };
+        let mut dset = 0;
+        check("vkAllocateDescriptorSets", unsafe { (self.f.allocate_descriptor_sets)(self.device, &dsai, &mut dset) })?;
+        Ok(dset)
+    }
+
+    fn write_set(&self, dset: U64Handle, bufs: &[&GpuBuffer]) {
+        let infos: Vec<DescriptorBufferInfo> =
+            bufs.iter().map(|b| DescriptorBufferInfo { buffer: b.buf, offset: 0, range: u64::MAX }).collect();
+        let writes: Vec<WriteDescriptorSet> = infos
+            .iter()
+            .enumerate()
+            .map(|(b, info)| WriteDescriptorSet {
+                s_type: ST_WRITE_DESCRIPTOR_SET,
+                p_next: null(),
+                dst_set: dset,
+                dst_binding: b as u32,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: DESC_STORAGE_BUFFER,
+                p_image_info: null(),
+                p_buffer_info: info,
+                p_texel_buffer_view: null(),
+            })
+            .collect();
+        unsafe { (self.f.update_descriptor_sets)(self.device, writes.len() as u32, writes.as_ptr(), 0, null()) };
     }
 
     fn memory_type(&self, bits: u32, want: u32) -> Result<u32, String> {
@@ -963,7 +1027,10 @@ impl VkCompute {
         Ok(GpuBuffer { buf, mem, size })
     }
 
-    pub fn free(&self, b: GpuBuffer) {
+    pub fn free(&mut self, b: GpuBuffer) {
+        // Cached sets that name this buffer are dropped from the cache (their pool slots are reclaimed only
+        // when the device is destroyed, hence the `MAX_SETS` budget check in `run`).
+        self.sets.retain(|(_, key), _| !key.contains(&b.buf));
         unsafe {
             (self.f.destroy_buffer)(self.device, b.buf, null());
             (self.f.free_memory)(self.device, b.mem, null());
@@ -1070,49 +1137,63 @@ impl VkCompute {
         Ok(())
     }
 
-    /// Bind `bufs[b]` to binding `b` of the pipeline's descriptor set.
+    /// Bind `bufs[b]` to binding `b` of pipeline 0's descriptor set (devices built by [`Self::new`]).
     pub fn bind(&self, bufs: &[&GpuBuffer]) -> Result<(), String> {
-        if bufs.len() != self.n_bindings as usize {
-            return Err(format!("{} buffers for {} bindings", bufs.len(), self.n_bindings));
+        let n_bindings = self.pipes.first().map_or(0, |p| p.n_bindings);
+        if self.dset == 0 || bufs.len() != n_bindings as usize {
+            return Err(format!("{} buffers for {} bindings", bufs.len(), n_bindings));
         }
-        let infos: Vec<DescriptorBufferInfo> =
-            bufs.iter().map(|b| DescriptorBufferInfo { buffer: b.buf, offset: 0, range: u64::MAX }).collect();
-        let writes: Vec<WriteDescriptorSet> = infos
-            .iter()
-            .enumerate()
-            .map(|(b, info)| WriteDescriptorSet {
-                s_type: ST_WRITE_DESCRIPTOR_SET,
-                p_next: null(),
-                dst_set: self.dset,
-                dst_binding: b as u32,
-                dst_array_element: 0,
-                descriptor_count: 1,
-                descriptor_type: DESC_STORAGE_BUFFER,
-                p_image_info: null(),
-                p_buffer_info: info,
-                p_texel_buffer_view: null(),
-            })
-            .collect();
-        unsafe { (self.f.update_descriptor_sets)(self.device, writes.len() as u32, writes.as_ptr(), 0, null()) };
+        self.write_set(self.dset, bufs);
         Ok(())
     }
 
-    /// Dispatch a `gx x gy` grid with push constants `push`; returns the host wall time of submit + fence wait.
-    pub fn dispatch(&self, push: &[u8], gx: u32, gy: u32) -> Result<f64, String> {
-        if push.len() != self.push_size as usize {
-            return Err(format!("push block of {} bytes, pipeline expects {}", push.len(), self.push_size));
+    fn submit_dispatch(&self, pipe: &Pipe, dset: U64Handle, push: &[u8], groups: [u32; 3]) -> Result<f64, String> {
+        if push.len() != pipe.push_size as usize {
+            return Err(format!("push block of {} bytes, pipeline expects {}", push.len(), pipe.push_size));
         }
         self.begin()?;
         unsafe {
-            (self.f.cmd_bind_pipeline)(self.cmd, BIND_POINT_COMPUTE, self.pipeline);
-            (self.f.cmd_bind_descriptor_sets)(self.cmd, BIND_POINT_COMPUTE, self.playout, 0, 1, &self.dset, 0, null());
-            (self.f.cmd_push_constants)(self.cmd, self.playout, STAGE_COMPUTE, 0, self.push_size, push.as_ptr() as *const c_void);
-            (self.f.cmd_dispatch)(self.cmd, gx, gy, 1);
+            (self.f.cmd_bind_pipeline)(self.cmd, BIND_POINT_COMPUTE, pipe.pipeline);
+            (self.f.cmd_bind_descriptor_sets)(self.cmd, BIND_POINT_COMPUTE, pipe.playout, 0, 1, &dset, 0, null());
+            if pipe.push_size != 0 {
+                (self.f.cmd_push_constants)(self.cmd, pipe.playout, STAGE_COMPUTE, 0, pipe.push_size, push.as_ptr() as *const c_void);
+            }
+            (self.f.cmd_dispatch)(self.cmd, groups[0], groups[1], groups[2]);
         }
         self.barrier(PIPE_COMPUTE, ACC_SHADER_WRITE, PIPE_COMPUTE | PIPE_TRANSFER, ACC_SHADER_READ | ACC_TRANSFER_READ);
         let t0 = std::time::Instant::now();
         self.submit_wait()?;
         Ok(t0.elapsed().as_secs_f64() * 1e3)
+    }
+
+    /// Dispatch a `gx x gy` grid of pipeline 0 with push constants `push`; returns the host wall time of
+    /// submit + fence wait.
+    pub fn dispatch(&self, push: &[u8], gx: u32, gy: u32) -> Result<f64, String> {
+        let pipe = self.pipes.first().ok_or("no pipeline")?;
+        self.submit_dispatch(pipe, self.dset, push, [gx, gy, 1])
+    }
+
+    /// Dispatch `groups` workgroups of `pipe` with `bufs[b]` at binding `b` and push constants `push`; returns
+    /// the host wall time of submit + fence wait in milliseconds.
+    pub fn run(&mut self, pipe: PipeId, bufs: &[&GpuBuffer], push: &[u8], groups: [u32; 3]) -> Result<f64, String> {
+        let n_bindings = self.pipes[pipe.0].n_bindings;
+        if bufs.len() != n_bindings as usize {
+            return Err(format!("{} buffers for {} bindings", bufs.len(), n_bindings));
+        }
+        if groups.contains(&0) {
+            return Ok(0.0);
+        }
+        let key = (pipe.0, bufs.iter().map(|b| b.buf).collect::<Vec<_>>());
+        let dset = match self.sets.get(&key) {
+            Some(&s) => s,
+            None => {
+                let s = self.alloc_set(pipe)?;
+                self.write_set(s, bufs);
+                self.sets.insert(key, s);
+                s
+            }
+        };
+        self.submit_dispatch(&self.pipes[pipe.0], dset, push, groups)
     }
 }
 
@@ -1137,17 +1218,19 @@ impl Drop for VkCompute {
                 if self.dpool != 0 {
                     (self.f.destroy_descriptor_pool)(d, self.dpool, null());
                 }
-                if self.pipeline != 0 {
-                    (self.f.destroy_pipeline)(d, self.pipeline, null());
-                }
-                if self.playout != 0 {
-                    (self.f.destroy_pipeline_layout)(d, self.playout, null());
-                }
-                if self.dsl != 0 {
-                    (self.f.destroy_descriptor_set_layout)(d, self.dsl, null());
-                }
-                if self.shader != 0 {
-                    (self.f.destroy_shader_module)(d, self.shader, null());
+                for p in &self.pipes {
+                    if p.pipeline != 0 {
+                        (self.f.destroy_pipeline)(d, p.pipeline, null());
+                    }
+                    if p.playout != 0 {
+                        (self.f.destroy_pipeline_layout)(d, p.playout, null());
+                    }
+                    if p.dsl != 0 {
+                        (self.f.destroy_descriptor_set_layout)(d, p.dsl, null());
+                    }
+                    if p.shader != 0 {
+                        (self.f.destroy_shader_module)(d, p.shader, null());
+                    }
                 }
                 (self.f.destroy_device)(d, null());
                 (self.destroy_instance)(self.instance, null());
