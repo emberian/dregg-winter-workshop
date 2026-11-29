@@ -102,10 +102,7 @@ def genTyE (name : OTName) : CProv → Option HolType
     | .def p vs =>
       some (arrowAt 0 (.mk 0 (.op tname (.def p vs) (tvars vs))) (firstArg p.typeOf))
     | .undef => none
-  | .undef =>
-    if name == eqName then
-      some (arrowAt 0 (.mk 0 (.var "a")) (arrowAt 0 (.mk 0 (.var "a")) (boolAt 0)))
-    else none
+  | .undef => primPat name
 
 /-- The type is an instance of the constant's generic type, when it has one. -/
 def InstE (name : OTName) (prov : CProv) (ty : HolType) : Prop :=
@@ -140,11 +137,17 @@ theorem eraseTyList_tvars : (vs : List String) → eraseTyList (tvars vs) = tvar
     rw [ih]
     rfl
 
+/-- The table's types are erased already. -/
+theorem primPat_erase (name : OTName) : (primPat name).map eraseTy = primPat name := by
+  unfold primPat
+  repeat' (first | split | rfl)
+  all_goals simp [eraseTy, eraseTyKind, eraseTyProv, eraseTyList, patArrow, patBool, patVar]
+
 theorem genPat_erase (name : OTName) (prov : CProv) :
     (genPat name prov).map eraseTy = genTyE name (eraseCProv prov) := by
   cases prov
   · simp only [genPat, genTyE, eraseCProv]
-    split <;> rfl
+    exact primPat_erase name
   · simp [genPat, genTyE, eraseCProv, typeOf_erase]
   · rename_i tname tprov
     cases tprov

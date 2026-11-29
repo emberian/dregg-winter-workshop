@@ -160,14 +160,22 @@ theorem tyPatListOk_vars (s : Store) : (vs : List String) → TyPatListOk s (vs.
   | [] => trivial
   | _ :: vs => ⟨trivial, tyPatListOk_vars s vs⟩
 
+/-- The table's types have no provenance to intern. -/
+theorem primPat_ok (s : Store) {n : OTName} {pat : HolType} (h : primPat n = some pat) :
+    TyPatOk s pat := by
+  unfold primPat at h
+  repeat' split at h
+  all_goals
+    first
+    | (obtain rfl := Option.some.inj h
+       simp [TyPatOk, TyPatListOk, TyProvOk, patArrow, patBool, patVar])
+    | exact absurd h (by simp)
+
 theorem genPat_ok {s : Store} (hs : StoreOk s) {n : OTName} {prov : CProv} {pat : HolType}
     (hp : CProvOk s prov) (h : genPat n prov = some pat) : TyPatOk s pat := by
   cases prov
   · simp only [genPat] at h
-    split at h
-    · cases h
-      exact ⟨trivial, trivial, ⟨trivial, trivial, ⟨trivial, trivial⟩, trivial⟩, trivial⟩
-    · cases h
+    exact primPat_ok s h
   · rename_i rhs
     simp only [genPat, Option.some.injEq] at h
     subst h
