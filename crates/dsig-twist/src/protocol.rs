@@ -299,6 +299,215 @@ pub(crate) fn word_of_lanes(lanes: &[E]) -> E {
     lanes.iter().enumerate().fold(E::ZERO, |acc, (u, l)| acc + l.mul_gf64(GF2_64(1 << u)))
 }
 
+/// One address round's inputs: round `m`, the cycles in the order increments accumulate, the
+/// addresses and increments, the weights bound so far, and the initial memory folded to
+/// `K / 2^m` cells.
+struct AddressRound<'a> {
+    m: usize,
+    order: &'a [u32],
+    ra: &'a [u32],
+    wa: &'a [u32],
+    inc: &'a [u64],
+    read_w: &'a [E],
+    write_w: &'a [E],
+    write_plain: &'a [E],
+    init_bound: &'a [E],
+}
+
+/// The read and write terms of one address round, each as `(s(0), s(1), leading coefficient)`.
+///
+/// A cycle reads cell `h = ra >> m` of the folded memory and contributes `weight * mem[pair]` for
+/// the two cells `2p, 2p + 1` of its pair `p = h >> 1`, and its write adds an increment to one
+/// cell of a pair. So the pairs are independent: the cycles' events are bucketed by pair with a
+/// stable counting sort (time order kept within a bucket, read before write within a cycle),
+/// and the buckets are processed in parallel, each with its pair's two running cell values.
+///
+/// With fewer than four threads the bucketing costs more than it saves, and the round is one
+/// pass in time order ([`address_round_sums_serial`]); with few pairs the cycles are split by
+/// time instead ([`address_round_sums_by_time`]). All three give the same sums.
+fn address_round_sums(r: &AddressRound, read: bool, write: bool) -> ([E; 3], [E; 3]) {
+    let pairs = r.init_bound.len() / 2;
+    if par::threads() < 4 {
+        return address_round_sums_serial(r, read, write);
+    }
+    if pairs < 16 * par::threads() {
+        return address_round_sums_by_time(r, read, write);
+    }
+    address_round_sums_by_pair(r, read, write)
+}
+
+/// [`address_round_sums`] with the cycles' events bucketed by pair.
+fn address_round_sums_by_pair(r: &AddressRound, read: bool, write: bool) -> ([E; 3], [E; 3]) {
+    let pairs = r.init_bound.len() / 2;
+    let m = r.m;
+    // Event `2 j` reads in cycle `j`; event `2 j + 1` is cycle `j`'s write (visit and increment).
+    let pair_of = |e: u32| {
+        let j = (e >> 1) as usize;
+        let addr = if e & 1 == 0 { r.ra[j] } else { r.wa[j] };
+        (addr as usize >> m) >> 1
+    };
+    let mut start = vec![0usize; pairs + 1];
+    for &j in r.order {
+        if read {
+            start[pair_of(2 * j) + 1] += 1;
+        }
+        start[pair_of(2 * j + 1) + 1] += 1;
+    }
+    for p in 0..pairs {
+        start[p + 1] += start[p];
+    }
+    let mut events = vec![0u32; start[pairs]];
+    let mut next = start.clone();
+    for &j in r.order {
+        for e in [2 * j, 2 * j + 1] {
+            if e & 1 == 0 && !read {
+                continue;
+            }
+            let p = pair_of(e);
+            events[next[p]] = e;
+            next[p] += 1;
+        }
+    }
+    drop(next);
+
+    // Contiguous ranges of pairs with about equal numbers of events.
+    let chunks = (4 * par::threads()).min(pairs).max(1);
+    let per = events.len().div_ceil(chunks).max(1);
+    let mut bounds = vec![0usize];
+    for p in 1..pairs {
+        if start[p] >= per * bounds.len() {
+            bounds.push(p);
+        }
+    }
+    bounds.push(pairs);
+
+    let zero = || ([E::ZERO; 3], [E::ZERO; 3]);
+    par::fold_range(
+        bounds.len() - 1,
+        1,
+        zero,
+        |(mut rd, mut wr), c| {
+            for p in bounds[c]..bounds[c + 1] {
+                let mut v = [r.init_bound[2 * p], r.init_bound[2 * p + 1]];
+                for &e in &events[start[p]..start[p + 1]] {
+                    let j = (e >> 1) as usize;
+                    if e & 1 == 0 {
+                        visit_pair(&mut rd, r.read_w[j], (r.ra[j] as usize >> m) & 1, v[0], v[1]);
+                    } else {
+                        let parity = (r.wa[j] as usize >> m) & 1;
+                        if write {
+                            visit_pair(&mut wr, r.write_w[j], parity, v[0], v[1]);
+                        }
+                        if r.inc[j] != 0 {
+                            v[parity] += r.write_plain[j].mul_gf64(GF2_64(r.inc[j]));
+                        }
+                    }
+                }
+            }
+            (rd, wr)
+        },
+        |(mut a, mut b), (c, d)| {
+            for i in 0..3 {
+                a[i] += c[i];
+                b[i] += d[i];
+            }
+            (a, b)
+        },
+    )
+}
+
+/// `weight * mem[h & !1]` and `weight * mem[h | 1]` into a round's `(s(0), s(1), lead)`.
+#[inline(always)]
+fn visit_pair(acc: &mut [E; 3], weight: E, parity: usize, v0: E, v1: E) {
+    let p0 = if v0 == E::ZERO { E::ZERO } else { weight * v0 };
+    let p1 = if v1 == E::ZERO { E::ZERO } else { weight * v1 };
+    acc[parity] += if parity == 0 { p0 } else { p1 };
+    acc[2] += p0 + p1;
+}
+
+/// [`address_round_sums`] as one pass over the cycles in time order.
+fn address_round_sums_serial(r: &AddressRound, read: bool, write: bool) -> ([E; 3], [E; 3]) {
+    let m = r.m;
+    let mut mem = r.init_bound.to_vec();
+    let (mut rd, mut wr) = ([E::ZERO; 3], [E::ZERO; 3]);
+    for &j in r.order {
+        let j = j as usize;
+        if read {
+            let h = r.ra[j] as usize >> m;
+            visit_pair(&mut rd, r.read_w[j], h & 1, mem[h & !1], mem[h | 1]);
+        }
+        let h = r.wa[j] as usize >> m;
+        if write {
+            visit_pair(&mut wr, r.write_w[j], h & 1, mem[h & !1], mem[h | 1]);
+        }
+        if r.inc[j] != 0 {
+            mem[h] += r.write_plain[j].mul_gf64(GF2_64(r.inc[j]));
+        }
+    }
+    (rd, wr)
+}
+
+/// [`address_round_sums`] when the folded memory has too few pairs to share out: the cycles are
+/// cut into blocks, each block's increments are summed into a dense memory delta in parallel,
+/// the deltas are prefix-summed into each block's starting memory, and the blocks are replayed
+/// in parallel from there.
+fn address_round_sums_by_time(r: &AddressRound, read: bool, write: bool) -> ([E; 3], [E; 3]) {
+    let (m, cells, n) = (r.m, r.init_bound.len(), r.order.len());
+    let blocks = (4 * par::threads()).min(n.div_ceil(1 << 10)).max(1);
+    let per = n.div_ceil(blocks);
+    let range = |b: usize| (b * per).min(n)..((b + 1) * per).min(n);
+    let delta = |j: usize| r.write_plain[j].mul_gf64(GF2_64(r.inc[j]));
+    let deltas: Vec<Vec<E>> = par::map_range(blocks, 1, |b| {
+        let mut d = vec![E::ZERO; cells];
+        for &j in &r.order[range(b)] {
+            let j = j as usize;
+            if r.inc[j] != 0 {
+                d[r.wa[j] as usize >> m] += delta(j);
+            }
+        }
+        d
+    });
+    let mut starts = Vec::with_capacity(blocks);
+    let mut mem = r.init_bound.to_vec();
+    for d in &deltas {
+        starts.push(mem.clone());
+        for (x, &y) in mem.iter_mut().zip(d) {
+            *x += y;
+        }
+    }
+    drop(deltas);
+    par::fold_range(
+        blocks,
+        1,
+        || ([E::ZERO; 3], [E::ZERO; 3]),
+        |(mut rd, mut wr), b| {
+            let mut mem = starts[b].clone();
+            for &j in &r.order[range(b)] {
+                let j = j as usize;
+                if read {
+                    let h = r.ra[j] as usize >> m;
+                    visit_pair(&mut rd, r.read_w[j], h & 1, mem[h & !1], mem[h | 1]);
+                }
+                let h = r.wa[j] as usize >> m;
+                if write {
+                    visit_pair(&mut wr, r.write_w[j], h & 1, mem[h & !1], mem[h | 1]);
+                }
+                if r.inc[j] != 0 {
+                    mem[h] += delta(j);
+                }
+            }
+            (rd, wr)
+        },
+        |(mut a, mut b), (c, d)| {
+            for i in 0..3 {
+                a[i] += c[i];
+                b[i] += d[i];
+            }
+            (a, b)
+        },
+    )
+}
+
 /// `sum_{j : bit b of addrs[j] is set} weights[j]` for each `b < bits`, in one pass.
 fn address_bit_sums(addrs: &[u32], weights: &[E], bits: usize) -> Vec<E> {
     par::fold_range(
@@ -617,30 +826,23 @@ pub(crate) fn prove_with_statement(
     let addr_deg = params.address_round_degree();
 
     for m in 0..kappa {
-        // Read and write terms: one pass over the cycles with the memory folded to `K / 2^m`
-        // cells. Each side accumulates `(s(0), s(1), leading coefficient)`.
-        let mut mem = init_bound.clone();
-        let (mut rd, mut wr) = ([E::ZERO; 3], [E::ZERO; 3]);
-        let visit = |acc: &mut [E; 3], weight: E, h: usize, mem: &[E]| {
-            let (v0, v1) = (mem[h & !1], mem[h | 1]);
-            let p0 = if v0 == E::ZERO { E::ZERO } else { weight * v0 };
-            let p1 = if v1 == E::ZERO { E::ZERO } else { weight * v1 };
-            if h & 1 == 0 { acc[0] += p0 } else { acc[1] += p1 }
-            acc[2] += p0 + p1;
-        };
-        for n in 0..big_t {
-            let j = at(n);
-            if !mode.drop_read {
-                visit(&mut rd, read_w[j], w.ra[j] as usize >> m, &mem);
-            }
-            let h = w.wa[j] as usize >> m;
-            if !mode.drop_write {
-                visit(&mut wr, write_w[j], h, &mem);
-            }
-            if w.inc[j] != 0 {
-                mem[h] += write_plain[j].mul_gf64(GF2_64(w.inc[j]));
-            }
-        }
+        // Read and write terms over the memory folded to `K / 2^m` cells.
+        let order: Vec<u32> = (0..big_t).map(|n| at(n) as u32).collect();
+        let (rd, wr) = address_round_sums(
+            &AddressRound {
+                m,
+                order: &order,
+                ra: &w.ra,
+                wa: &w.wa,
+                inc: &w.inc,
+                read_w: &read_w,
+                write_w: &write_w,
+                write_plain: &write_plain,
+                init_bound: &init_bound,
+            },
+            !mode.drop_read,
+            !mode.drop_write,
+        );
         let quad = |s: &[E; 3], x: E| s[0] + (s[0] + s[1] + s[2]) * x + s[2] * x * x;
 
         // One-hot terms.
@@ -984,4 +1186,52 @@ pub fn claim_holds(params: &TwistParams, witness: &TwistWitness, claim: &ColumnC
         }
     };
     value == claim.value
+}
+
+#[cfg(test)]
+mod address_round_tests {
+    use dsig_field::rng::SplitMix64;
+
+    use super::*;
+
+    fn rand_e(rng: &mut SplitMix64) -> E {
+        BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))
+    }
+
+    /// The serial, time-block and pair-bucket address rounds give the same sums, for every round
+    /// of a memory, in both accumulation orders, with and without each term.
+    #[test]
+    fn three_address_round_paths_agree() {
+        let mut rng = SplitMix64::new(77);
+        let (kappa, t) = (6usize, 1usize << 11);
+        let ra: Vec<u32> = (0..t).map(|_| (rng.next_u64() % (1 << kappa)) as u32).collect();
+        let wa: Vec<u32> = (0..t).map(|_| (rng.next_u64() % (1 << kappa)) as u32).collect();
+        let inc: Vec<u64> = (0..t).map(|j| if j % 5 == 0 { 0 } else { rng.next_u64() }).collect();
+        let read_w: Vec<E> = (0..t).map(|_| rand_e(&mut rng)).collect();
+        let write_w: Vec<E> = (0..t).map(|_| rand_e(&mut rng)).collect();
+        let write_plain: Vec<E> = (0..t).map(|_| rand_e(&mut rng)).collect();
+        for reversed in [false, true] {
+            let order: Vec<u32> = (0..t as u32).map(|n| if reversed { t as u32 - 1 - n } else { n }).collect();
+            for m in 0..kappa {
+                let init_bound: Vec<E> = (0..1usize << (kappa - m)).map(|_| rand_e(&mut rng)).collect();
+                let r = AddressRound {
+                    m,
+                    order: &order,
+                    ra: &ra,
+                    wa: &wa,
+                    inc: &inc,
+                    read_w: &read_w,
+                    write_w: &write_w,
+                    write_plain: &write_plain,
+                    init_bound: &init_bound,
+                };
+                for (read, write) in [(true, true), (false, true), (true, false)] {
+                    let serial = address_round_sums_serial(&r, read, write);
+                    assert_eq!(address_round_sums_by_time(&r, read, write), serial, "time blocks, m = {m}");
+                    assert_eq!(address_round_sums_by_pair(&r, read, write), serial, "pair buckets, m = {m}");
+                    assert_ne!(serial, ([E::ZERO; 3], [E::ZERO; 3]));
+                }
+            }
+        }
+    }
 }
