@@ -113,6 +113,31 @@ theorem checkText_tdModel {text : String} {r : Report} (h : checkText text = .ok
       exact sat_tdef B V hdo.2 (dOk_of_image hs _ _ (Nat.le_refl _) hdo.1) (hinh _ hd)
   exact checkText_sat h hth _ (sat_setFvar (sat_append hax hdefs) φ)
 
+/-- A theorem that records no type definition holds in the model of
+definitions under every valuation whenever its recorded axioms hold there
+at every instance. This covers every export of the vendored articles,
+which define only constants. -/
+theorem checkText_tdModel_cdefs {text : String} {r : Report} (h : checkText text = .ok r)
+    {th : Thm} (hth : th ∈ r.exports) (hcd : ∀ d, d ∈ th.defs → ∃ n rhs, d = .cdef n rhs)
+    (B : DBase) (V : NeVar) (hax : Sat (th.axioms.map axSeq) (tdModel B V))
+    (φ : (n : OTName) → (ty : HolType) → semTy (tdModel B V).var (tdModel B V).op ty) :
+    SeqTrue ((tdModel B V).setFvar φ) (th.hyps.map eraseTm) (eraseTm th.concl) :=
+  checkText_tdModel h hth B V hax (fun d hd => by
+    obtain ⟨n, rhs, rfl⟩ := hcd d hd
+    trivial) φ
+
+/-- An exported theorem that records neither axioms nor type definitions
+holds in the model of definitions over any base, under every valuation. -/
+theorem checkText_tdModel_closed {text : String} {r : Report} (h : checkText text = .ok r)
+    {th : Thm} (hth : th ∈ r.exports) (hax : th.axioms = [])
+    (hcd : ∀ d, d ∈ th.defs → ∃ n rhs, d = .cdef n rhs) (B : DBase) (V : NeVar)
+    (φ : (n : OTName) → (ty : HolType) → semTy (tdModel B V).var (tdModel B V).op ty) :
+    SeqTrue ((tdModel B V).setFvar φ) (th.hyps.map eraseTm) (eraseTm th.concl) :=
+  checkText_tdModel_cdefs h hth hcd B V (by
+    rw [hax]
+    exact ⟨fun _ _ hq => absurd hq List.not_mem_nil,
+      fun _ _ _ hq => absurd hq List.not_mem_nil⟩) φ
+
 end PanZk.HolMeta
 
 namespace PanZk.HolMeta
