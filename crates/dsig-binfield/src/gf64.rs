@@ -51,6 +51,7 @@ impl GF2_64 {
 
     #[inline(always)]
     pub fn square(self) -> Self {
+        dsig_field::opcount::count(dsig_field::opcount::Op::BaseMul, 1);
         Self(reduce128(clmul_u64(self.0, self.0)))
     }
 
@@ -151,6 +152,7 @@ impl Mul for GF2_64 {
     type Output = Self;
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
+        dsig_field::opcount::count(dsig_field::opcount::Op::BaseMul, 1);
         Self(reduce128(clmul_u64(self.0, rhs.0)))
     }
 }

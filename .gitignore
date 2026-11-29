@@ -1,6 +1,7 @@
 # Rust / Cargo
 /target/
 **/target/
+**/target-*/
 crates/*/Cargo.lock
 
 # Lean 4 / Lake

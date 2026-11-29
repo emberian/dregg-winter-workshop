@@ -9,6 +9,7 @@ own benchmark aggregates (`cargo leanvm-bench aggregate --xmss N`): 32 keys, sig
     cargo run --release -- prove signers.bin 1400 3 proof.bin
     cargo run --release -- verify proof.bin 7
     cargo run --release -- differential signers.bin 2000
+    cargo run --release --features opcount -- ops proof.bin   # the verifier's operation counts
 
 `DSIG_THREADS` sets the worker threads, and `DSIG_TARGET=classical128` the soundness target of
 the opening (default `qrom128`). `verify` is its own process so that its peak memory can

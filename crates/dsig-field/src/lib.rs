@@ -12,6 +12,7 @@ pub mod field;
 pub mod fp;
 pub mod keccak;
 pub mod merkle;
+pub mod opcount;
 pub mod par;
 pub mod poly;
 pub mod rng;

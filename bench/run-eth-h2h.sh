@@ -46,6 +46,12 @@ export RUSTFLAGS="-C target-cpu=native"
         "$theirs" verify "$work/leanvm-proof-$n.bin" 7
     done
 
+    echo "== operations of one dsig verification (the gas model's counts)"
+    (cd "$here/eth-h2h" && cargo build --release --features opcount --target-dir target-opcount 2>&1 | tail -1)
+    for target in qrom128 classical128; do
+        DSIG_TARGET=$target DSIG_THREADS=1 "$here/eth-h2h/target-opcount/release/eth-h2h" ops "$work/dsig-proof-$n-$target.bin"
+    done
+
     if [ -z "${SKIP_OFFICIAL:-}" ]; then
         echo "== leanVM's own benchmark"
         if [ ! -d "$work/leanVM/.git" ]; then
