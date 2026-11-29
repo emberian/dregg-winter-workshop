@@ -1,5 +1,6 @@
 import Dsig.Emit.Relations
 import Dsig.DarkCoord.ClearingR1csEmit
+import Dsig.Emit.GuardrailDescriptor
 
 /-! # `Dsig.Emit.Kat` — Cross-Language Known-Answer Vectors
 
@@ -22,6 +23,9 @@ lists separated by `,`. Lines starting with `#` are comments.
   `checkSatBool` on that assignment.
 * `r1cs case 0|1 num_ticks clear_tick clear_vol orders`, followed by `base values`,
   `wires values` and `end` — `buildClearingBaseWitness`, `completeR1csWitness`, `evalR1csTape`.
+* `poseidon2_rc values` — `Guardrail.roundConstants`, the width-16 `Poseidon2` round constants
+  in application order.
+* `poseidon2_perm input output` — `Guardrail.permuteNat` on a 16-limb input.
 -/
 namespace Dsig.Emit.Kat
 
@@ -233,12 +237,26 @@ def r1csRecord (tape : R1csTape) (c : ClearingCase) : List String :=
   [s!"r1cs {c.name} {if ok then 1 else 0} {tape.numTicks} {c.clearTick} {c.clearVol} {ordersTxt}",
    s!"base {fpCsv base}", s!"wires {fpCsv wires.toList}", "end"]
 
+/-- Permutation inputs: the shared known answer, zero, all-`(p - 1)`, and a spread of large
+    residues. -/
+def poseidon2Inputs : List (List Nat) :=
+  [ Guardrail.permuteKatInput,
+    List.replicate 16 0,
+    List.replicate 16 (Dsig.Piop.p61 - 1),
+    (List.range 16).map fun i => (i + 1) * 142857142857142857 % Dsig.Piop.p61 ]
+
+private def natCsv (xs : List Nat) : String := joinWith "," (xs.map toString)
+
+def poseidon2KatLines : List String :=
+  s!"poseidon2_rc {natCsv Guardrail.roundConstants}" ::
+  poseidon2Inputs.map fun s => s!"poseidon2_perm {natCsv s} {natCsv (Guardrail.permuteNat s)}"
+
 def clearingKatLines : List String :=
   let tape := emittedClearingR1csTape
   let (bytes, pin) := r1csTapeCborBytesAndPin tape
   ["# Lean-computed known-answer vectors (written by `lake exe dsig-emit`; do not edit).",
    s!"pin clearing_r1cs {bytes.size} {pin}"] ++
-  clearingCases.flatMap (r1csRecord tape)
+  clearingCases.flatMap (r1csRecord tape) ++ poseidon2KatLines
 
 def renderLines (ls : List String) : String :=
   String.join (ls.map fun l => l ++ "\n")

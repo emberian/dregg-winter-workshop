@@ -540,7 +540,8 @@ mod tests {
     /// row check must reproduce it wire for wire.
     #[test]
     fn lean_clearing_kat_matches_rust_base_synthesis_completion_and_row_check() {
-        let mut lines = CLEARING_KAT.lines().filter(|l| !l.starts_with('#'));
+        // `poseidon2_*` records belong to `poseidon2::tests`.
+        let mut lines = CLEARING_KAT.lines().filter(|l| !l.starts_with('#') && !l.starts_with("poseidon2_"));
         let pin_line: Vec<&str> = lines.next().unwrap().split(' ').collect();
         assert_eq!(pin_line[..2], ["pin", "clearing_r1cs"]);
         assert_eq!(pin_line[2].parse::<usize>().unwrap(), CLEARING_R1CS_CBOR.len());
