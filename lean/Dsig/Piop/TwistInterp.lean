@@ -10,6 +10,9 @@ accumulates `evals[i] · dens[i]⁻¹ · (pref[i] · suff)` with a running suffi
 
 1. `interpRust`: the Rust function, loop for loop; the vectors `pref`, `dens`, `d_pref` are their
    index functions and the backward loop is `backLoop`, recursion on the number of indices left.
+2. `interpRust_eq_interpAt`: for distinct nodes the two agree at every `r`, nodes included.
+   Only denominators are inverted, so a zero prefix or suffix product does not disturb the
+   batched inversion.
 -/
 import Dsig.Piop.TwistNodes
 
@@ -60,5 +63,147 @@ def interpRust (node ys : Nat → F) (n : Nat) (r : F) : F :=
   else backLoop node ys n r n (LawfulField.inv (dPrefRust node n (n - 1))) one zero
 
 end Rust
+
+/-! ## 2. Agreement with the Lagrange formula -/
+
+section Agree
+
+variable {F : Type} [LawfulField F]
+
+theorem inv_one : LawfulField.inv (one : F) = one := by
+  have h := LawfulField.mul_inv_cancel (one : F) (fun h => LawfulIntegralDomain.zero_ne_one h.symm)
+  rw [one_mul] at h
+  exact h
+
+theorem inv_mul {a b : F} (ha : a ≠ zero) (hb : b ≠ zero) :
+    LawfulField.inv (mul a b) = mul (LawfulField.inv a) (LawfulField.inv b) := by
+  have hab := LawfulIntegralDomain.mul_ne_zero ha hb
+  apply LawfulIntegralDomain.mul_left_cancel hab
+  rw [LawfulField.mul_inv_cancel _ hab, mul_assoc, ← mul_assoc b, mul_comm b,
+    mul_assoc (LawfulField.inv a), LawfulField.mul_inv_cancel _ hb, mul_one,
+    LawfulField.mul_inv_cancel _ ha]
+
+private theorem sumTo_mul_left_aux (c : F) (f : Nat → F) : ∀ n,
+    mul c (sumTo f n) = sumTo (fun i => mul c (f i)) n
+  | 0 => LawfulCommRing.mul_zero c
+  | n + 1 => by
+    show mul c (add (sumTo f n) (f n)) = add (sumTo _ n) (mul c (f n))
+    rw [left_distrib, sumTo_mul_left_aux c f n]
+
+theorem denLoop_eq_prodSkip (node : Nat → F) (i : Nat) :
+    ∀ m, denLoop node i m = prodSkip (fun j => sub (node i) (node j)) i m
+  | 0 => rfl
+  | m + 1 => by
+    show (if i ≠ m then mul (denLoop node i m) _ else denLoop node i m)
+      = mul (prodSkip _ i m) (if m = i then one else _)
+    rw [denLoop_eq_prodSkip node i m]
+    by_cases h : m = i
+    · rw [ite_eq_right (fun hne => hne h.symm), ite_eq_left h, mul_one]
+    · rw [ite_eq_left (fun he => h he.symm), ite_eq_right h]
+
+theorem densRust_ne_zero (node : Nat → F) (n : Nat) (hd : NodesDistinct node n) (i : Nat)
+    (hi : i < n) : densRust node n i ≠ zero := by
+  unfold densRust
+  rw [denLoop_eq_prodSkip]
+  exact prodSkip_ne_zero n (fun j hj hji hz =>
+    hji (hd j i hj hi (LawfulCommRing.eq_of_sub_eq_zero hz).symm))
+
+theorem dPrefRust_ne_zero (node : Nat → F) (n : Nat) (hd : NodesDistinct node n) :
+    ∀ i, i < n → dPrefRust node n i ≠ zero
+  | 0, h => densRust_ne_zero node n hd 0 h
+  | i + 1, h => LawfulIntegralDomain.mul_ne_zero
+      (dPrefRust_ne_zero node n hd i (Nat.lt_of_succ_lt h)) (densRust_ne_zero node n hd (i + 1) h)
+
+/-- The prefix product is the numerator product with the skipped index at or past the end. -/
+theorem prefRust_eq_prodSkip (node : Nat → F) (r : F) (i : Nat) :
+    ∀ m, m ≤ i → prefRust node r m = prodSkip (fun j => sub r (node j)) i m
+  | 0, _ => rfl
+  | m + 1, h => by
+    show mul (prefRust node r m) (sub r (node m)) = mul (prodSkip _ i m) (if m = i then one else _)
+    rw [prefRust_eq_prodSkip node r i m (Nat.le_of_succ_le h), ite_eq_right (by omega)]
+
+/-- What `backLoop` adds per unit of `suff`: the partial interpolant over the first `k` nodes,
+with the denominators taken over all `n`. -/
+def backSum (node ys : Nat → F) (n : Nat) (r : F) (k : Nat) : F :=
+  sumTo (fun i => mul (mul (ys i) (LawfulField.inv (densRust node n i)))
+    (prodSkip (fun j => sub r (node j)) i k)) k
+
+theorem backSum_succ (node ys : Nat → F) (n : Nat) (r : F) (k : Nat) :
+    backSum node ys n r (k + 1)
+      = add (mul (mul (ys k) (LawfulField.inv (densRust node n k))) (prefRust node r k))
+          (mul (sub r (node k)) (backSum node ys n r k)) := by
+  unfold backSum
+  show add (sumTo _ k) _ = _
+  rw [add_comm]
+  congr 1
+  · show mul _ (mul (prodSkip _ k k) (if k = k then one else _)) = _
+    rw [ite_eq_left rfl, mul_one, prefRust_eq_prodSkip node r k k (Nat.le_refl k)]
+  · rw [sumTo_mul_left_aux]
+    apply sumTo_congr
+    intro i hi
+    show mul _ (mul (prodSkip _ i k) (if k = i then one else _)) = _
+    rw [ite_eq_right (by omega), mul_comm (prodSkip _ i k), ← mul_assoc,
+      mul_comm _ (sub r (node k)), mul_assoc]
+
+/-- **The backward loop is affine in `(suff, total)`**: with the running inverse equal to
+`d_pref[k-1]⁻¹` on entry, `backLoop` returns `total + suff · backSum k`. -/
+theorem backLoop_eq (node ys : Nat → F) (n : Nat) (r : F) (hd : NodesDistinct node n) :
+    ∀ k invAcc suff total, k ≤ n →
+      (∀ m, k = m + 1 → invAcc = LawfulField.inv (dPrefRust node n m)) →
+      backLoop node ys n r k invAcc suff total = add total (mul suff (backSum node ys n r k))
+  | 0, _, suff, total, _, _ => by
+    show total = add total (mul suff zero)
+    rw [LawfulCommRing.mul_zero, add_zero]
+  | m + 1, invAcc, suff, total, hk, hacc => by
+    have hacc := hacc m rfl
+    have hm : m < n := hk
+    have hdInv : (if m > 0 then mul invAcc (dPrefRust node n (m - 1)) else invAcc)
+        = LawfulField.inv (densRust node n m) := by
+      cases m with
+      | zero => rw [ite_eq_right (Nat.lt_irrefl 0), hacc]; rfl
+      | succ m' =>
+        rw [ite_eq_left (Nat.succ_pos m'), hacc, Nat.add_sub_cancel]
+        show mul (LawfulField.inv (mul (dPrefRust node n m') (densRust node n (m' + 1)))) _ = _
+        rw [inv_mul (dPrefRust_ne_zero node n hd m' (by omega)) (densRust_ne_zero node n hd _ hm),
+          mul_comm, ← mul_assoc,
+          LawfulField.mul_inv_cancel _ (dPrefRust_ne_zero node n hd m' (by omega)), one_mul]
+    have hacc' : ∀ m', m = m' + 1 →
+        mul invAcc (densRust node n m) = LawfulField.inv (dPrefRust node n m') := by
+      intro m' he
+      subst he
+      rw [hacc]
+      show mul (LawfulField.inv (mul (dPrefRust node n m') (densRust node n (m' + 1)))) _ = _
+      rw [inv_mul (dPrefRust_ne_zero node n hd m' (by omega)) (densRust_ne_zero node n hd _ hm),
+        mul_assoc, mul_comm (LawfulField.inv (densRust node n (m' + 1))) (densRust node n (m' + 1)),
+        LawfulField.mul_inv_cancel _ (densRust_ne_zero node n hd _ hm), mul_one]
+    show backLoop node ys n r m _ _ _ = _
+    rw [backLoop_eq node ys n r hd m _ _ _ (Nat.le_of_lt hm) hacc', hdInv, backSum_succ,
+      add_assoc]
+    congr 1
+    rw [left_distrib, mul_comm (prefRust node r m) suff, ← mul_assoc, mul_comm _ suff,
+      mul_assoc suff (sub r (node m)), mul_assoc suff]
+
+/-- **The Rust evaluation is the Lagrange formula** for distinct nodes, at every `r`. -/
+theorem interpRust_eq_interpAt (node ys : Nat → F) (n : Nat) (hd : NodesDistinct node n)
+    (r : F) : interpRust node ys n r = interpAt node ys n r := by
+  unfold interpRust
+  by_cases h0 : n = 0
+  · subst h0
+    rfl
+  rw [ite_eq_right h0]
+  by_cases h1 : n = 1
+  · subst h1
+    rw [ite_eq_left rfl]
+    show ys 0 = add zero (mul (ys 0) (mul (mul one one) (LawfulField.inv (mul one one))))
+    rw [mul_one, inv_one, mul_one, mul_one, zero_add]
+  rw [ite_eq_right h1, backLoop_eq node ys n r hd n _ one zero (Nat.le_refl n)
+    (fun m hm => by rw [hm, Nat.add_sub_cancel]), zero_add, one_mul]
+  unfold backSum interpAt
+  apply sumTo_congr
+  intro i _
+  unfold densRust
+  rw [denLoop_eq_prodSkip, mul_assoc, mul_comm (LawfulField.inv _)]
+
+end Agree
 
 end Dsig.Piop.Twist
