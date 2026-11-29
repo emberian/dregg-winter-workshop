@@ -105,6 +105,41 @@ fn extra_claims_are_discharged_by_the_same_opening() {
     assert!(matches!(check(&forged, lie), Err(WrapError::Batch(_))));
 }
 
+/// The control for the test above. An extra protocol states a false value of the table at a
+/// transcript point and checks nothing itself. If its claim is not handed to the wrap, prover and
+/// verifier agree on everything and the lie is accepted; handed to the wrap, the same lie is
+/// rejected. So it is the opening of the returned claim that carries the extra protocol's
+/// soundness, and a wrap that discarded returned claims would be unsound.
+#[test]
+fn tooth_an_extra_claim_that_is_not_opened_would_let_a_lie_through() {
+    let params = WrapParams::new(INSTANCES).unwrap();
+    let ins = inputs(8);
+    let run = |hand_over: bool| {
+        let mut t = BinTranscript::new(b"wrap-test");
+        prove_wrapped(&params, Variant::Keccak24, &ins, &mut t, |t, words, _| {
+            let z = t.challenge_exts(params.bit_vars);
+            let lie = mle_eval_bits(words, &z) ^ BinExt::ONE;
+            t.absorb_ext(b"extra", &[lie]);
+            Ok::<_, WrapError>((if hand_over { vec![(z, lie)] } else { Vec::new() }, lie))
+        })
+        .unwrap()
+    };
+    let check = |proof: &WrappedProof, lie: BinExt, hand_over: bool| {
+        verify_wrapped(&params, Variant::Keccak24, proof, &mut BinTranscript::new(b"wrap-test"), |t| {
+            let z = t.challenge_exts(params.bit_vars);
+            t.absorb_ext(b"extra", &[lie]);
+            Ok::<_, WrapError>(if hand_over { vec![(z, lie)] } else { Vec::new() })
+        })
+    };
+    let (_, unopened, lie) = run(false);
+    assert_eq!(check(&unopened, lie, false), Ok(()));
+    let (_, opened, lie) = run(true);
+    assert!(matches!(check(&opened, lie, true), Err(WrapError::Batch(_))));
+    // Neither proof passes under the other convention.
+    assert!(check(&unopened, lie, true).is_err());
+    assert!(check(&opened, lie, false).is_err());
+}
+
 /// Forged inner proof: any change to the GKR transcript, the batch rounds or the committed table.
 #[test]
 fn tooth_forged_inner_proofs_are_rejected() {

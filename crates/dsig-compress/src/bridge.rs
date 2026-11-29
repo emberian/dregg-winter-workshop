@@ -35,6 +35,10 @@ use dsig_ring_switch::tables::{alpha_combined_table, build_nibble_lut, eval_lut,
 /// Bits of a `GF(2^320)` element.
 pub const BIN_BITS: usize = 320;
 
+/// Largest `l2` any bridge accepts: `320 * 2^16` counts. Every length below is computed from a
+/// split that has passed [`check_split`], so no shift or table size depends on unchecked input.
+pub const MAX_BRIDGE_L2: usize = 16;
+
 /// Counts `c[v][t]`, stored at index `BIN_BITS * v + t`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BridgeProof {
@@ -43,7 +47,8 @@ pub struct BridgeProof {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BridgeError {
-    /// A split outside `6 <= l1 <= min(n, 31)`, a point of the wrong length, or the wrong number of counts.
+    /// A split outside `6 <= l1 <= min(n, 31)` and `n - l1 <= MAX_BRIDGE_L2`, a point of the wrong
+    /// length, or the wrong number of counts.
     Shape,
     /// A count above `2^l1`, which no bit table produces.
     CountRange,
@@ -51,8 +56,9 @@ pub enum BridgeError {
     Parity,
 }
 
-fn check_split(n: usize, l1: usize) -> Result<usize, BridgeError> {
-    if (6..=31).contains(&l1) && l1 <= n { Ok(n - l1) } else { Err(BridgeError::Shape) }
+/// The split `(l1, l2 = n - l1)` of an `n`-variable table, if the bridge supports it.
+pub fn check_split(n: usize, l1: usize) -> Result<usize, BridgeError> {
+    if (6..=31).contains(&l1) && l1 <= n && n - l1 <= MAX_BRIDGE_L2 { Ok(n - l1) } else { Err(BridgeError::Shape) }
 }
 
 impl BridgeProof {
@@ -86,7 +92,7 @@ impl BridgeProof {
     /// a count above `2^l1` decodes and is rejected by [`verify_bridge`].
     pub fn from_bytes(l1: usize, l2: usize, bytes: &[u8]) -> Option<Self> {
         let bits = l1 + 1;
-        if !(6..=31).contains(&l1) || l2 > 16 || bytes.len() != Self::byte_len_for(l1, l2) {
+        if !(6..=31).contains(&l1) || l2 > MAX_BRIDGE_L2 || bytes.len() != Self::byte_len_for(l1, l2) {
             return None;
         }
         let mask = (1u64 << bits) - 1;
@@ -348,6 +354,23 @@ mod tests {
         short.counts.pop();
         assert_eq!(verify(value, &short), Err(BridgeError::Shape));
         assert_eq!(verify_bridge(&r, value, 5, &proof, &mut BinTranscript::new(b"bridge-test")), Err(BridgeError::Shape));
+    }
+
+    /// A point with more high variables than the bridge supports is refused before any table is
+    /// built from it: `320 << 61` wraps to zero, so an empty proof would otherwise pass the length
+    /// check and send the verifier into a `2^61`-entry table.
+    #[test]
+    fn tooth_an_oversized_split_is_refused_before_any_allocation() {
+        let r = BinTranscript::new(b"bridge-test/r").challenge_exts(67);
+        let empty = BridgeProof { counts: Vec::new() };
+        assert_eq!((BIN_BITS as u64) << 61, 0);
+        assert_eq!(
+            verify_bridge(&r, BinExt::ZERO, 6, &empty, &mut BinTranscript::new(b"bridge-test")),
+            Err(BridgeError::Shape)
+        );
+        assert_eq!(check_split(6 + MAX_BRIDGE_L2, 6), Ok(MAX_BRIDGE_L2));
+        assert_eq!(check_split(7 + MAX_BRIDGE_L2, 6), Err(BridgeError::Shape));
+        assert!(BridgeProof::from_bytes(6, MAX_BRIDGE_L2 + 1, &[]).is_none());
     }
 
     /// Counts with the right parities and the wrong magnitudes pass the `GF(2^320)` check: only

@@ -49,13 +49,14 @@ impl WrapParams {
     }
 
     /// Parameters with the bridge sending counts for `2^l2` slices. `None` unless `instances`
-    /// is a power of two whose table has between 12 and 26 variables and `bit_vars - l2 >= 6`.
+    /// is a power of two whose table has between 12 and 26 variables and the bridge supports the
+    /// split ([`crate::bridge::check_split`]).
     pub fn with_bridge_l2(instances: usize, l2: usize) -> Option<Self> {
         if !instances.is_power_of_two() {
             return None;
         }
         let bit_vars = ROW_VARS + instances.trailing_zeros() as usize + 1;
-        if l2 + 6 > bit_vars || bit_vars - l2 > 31 {
+        if l2 > bit_vars || crate::bridge::check_split(bit_vars, bit_vars - l2).is_err() {
             return None;
         }
         let akita = AkitaParams::setup_norm1(bit_vars, CRS_SEED)?;
