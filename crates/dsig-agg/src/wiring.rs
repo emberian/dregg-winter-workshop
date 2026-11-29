@@ -8,8 +8,10 @@
 //! equal a public value. [`prove`] and [`verify`] then show that the committed table satisfies
 //! every resulting linear equation over `GF(2)`. The relation is the Lean-proved
 //! `wots_merkle_wiring` descriptor loaded by [`wots_merkle_descriptor`]; both sides absorb its pin
-//! before the call-graph statement. This module is its layout-specialized backend, avoiding a
-//! second generic-PIOP commitment to the derived `block` and `prev` columns:
+//! before the call-graph statement. The call list only fills the descriptor's public columns
+//! (`public_columns`); the equations are read off the descriptor's gates and buses by
+//! `relation`, which eliminates its `block` and `prev` columns instead of committing to them.
+//! For the pinned descriptor they come out as:
 //!
 //! * block 0 of a call: the input state is the padded message block with a zero capacity;
 //! * block `b >= 1`: the input state is the previous block's output state XOR the padded block
@@ -53,6 +55,9 @@ use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::keccak::{RATE, permutations};
 use dsig_field::par;
 use dsig_piop::PiopDescriptor;
+
+mod relation;
+use relation::{KIN_COPY, KIN_IS_CONST, KIN_SPONGE, KOUT_DIGEST, KOUT_IS_ROOT, KOUT_NEXT, PubByte, Relation, WiringPub};
 
 /// Bytes of a truncated digest (`n`).
 pub const DIGEST_BYTES: usize = 16;
@@ -162,6 +167,12 @@ pub enum WiringError {
     ProofShape,
     /// A sumcheck or final consistency check failed.
     Rejected(&'static str),
+    /// A call's digest is copied more than once (the descriptor's copy-source flag is a bit).
+    DigestReused { call: usize },
+    /// The statement's pushes and pops of a descriptor bus do not match one to one.
+    Matching(&'static str),
+    /// The descriptor has a shape the wiring sumcheck cannot prove exactly.
+    Descriptor(String),
 }
 
 /// The wiring sumcheck transcript.
@@ -184,7 +195,7 @@ impl WiringProof {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Layout: calls -> permutations -> anchors
+// Statement: calls -> the descriptor's public columns
 // ------------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,21 +206,7 @@ enum Src {
     Free,
 }
 
-/// What one permutation's input state must be.
-struct PermInfo {
-    perm: u32,
-    /// Continues a sponge (its input is the previous permutation's output XOR the block).
-    chain: bool,
-    /// Anchored-byte mask of each lane (bit `k` = byte `k` of the lane).
-    masks: [u8; LANES],
-    /// Constant of each state byte (zero where not anchored or copied).
-    consts: [u8; STATE_BYTES],
-    /// `(dest lane, src perm, src lane)` digest copies.
-    copies: Vec<(u8, u32, u8)>,
-    /// Expected truncated digest of this permutation's output.
-    expect: Option<[u8; DIGEST_BYTES]>,
-}
-
+/// The padded message of a call, byte by byte (`pad10*1` folded into the constants).
 fn message_bytes(call_idx: usize, call: &Call, last_perm: &[u32]) -> Result<Vec<Src>, WiringError> {
     let n = call.len();
     let padded = (n / RATE + 1) * RATE;
@@ -235,61 +232,99 @@ fn message_bytes(call_idx: usize, call: &Call, last_perm: &[u32]) -> Result<Vec<
     Ok(msg)
 }
 
-/// Visit every permutation of `calls` in order (block by block).
-fn for_each_perm(calls: &[Call], mut f: impl FnMut(&PermInfo)) -> Result<usize, WiringError> {
+/// Fill the public columns of `wots_merkle_wiring` for `calls`: input byte `c` of a block is a
+/// constant (the message, padding and zero capacity), a copy of digest byte `byte` of an earlier
+/// call, or free, and continuation blocks are marked `sponge`; output bytes `0..16` of a call's
+/// last permutation are a copy source if a later call copies the digest and expected if the
+/// call has `expect`, and every non-final block's output is marked `next`. The equations these
+/// columns select are the descriptor's ([`relation`]).
+fn public_columns(calls: &[Call], instances: usize) -> Result<WiringPub, WiringError> {
+    let mut copies = vec![0u32; calls.len()];
+    for (ci, call) in calls.iter().enumerate() {
+        for s in &call.data {
+            if let Seg::Digest(c) = s {
+                if *c >= ci {
+                    return Err(WiringError::ForwardDigest { call: ci });
+                }
+                copies[*c] += 1;
+            }
+        }
+    }
+    // The descriptor's `digest` push multiplicity is a bit: a digest is copied at most once.
+    if let Some(call) = copies.iter().position(|&n| n > 1) {
+        return Err(WiringError::DigestReused { call });
+    }
+    let total = total_permutations(calls);
+    if total > instances {
+        return Err(WiringError::TooManyPermutations { needed: total, instances });
+    }
+    let mut kin = vec![[PubByte::default(); STATE_BYTES]; total];
+    let mut kout = vec![[PubByte::default(); STATE_BYTES]; total];
     let mut last_perm: Vec<u32> = Vec::with_capacity(calls.len());
-    let mut next = 0u32;
+    let mut next = 0usize;
     for (ci, call) in calls.iter().enumerate() {
         let msg = message_bytes(ci, call, &last_perm)?;
         let blocks = msg.len() / RATE;
         for b in 0..blocks {
+            let p = next + b;
             let block = &msg[RATE * b..RATE * (b + 1)];
-            let mut info = PermInfo {
-                perm: next + b as u32,
-                chain: b > 0,
-                masks: [0; LANES],
-                consts: [0; STATE_BYTES],
-                copies: Vec::new(),
-                expect: if b + 1 == blocks { call.expect } else { None },
-            };
-            for lane in 0..LANES {
-                let mut mask = 0u8;
-                let mut copy: Option<(u32, u8)> = None;
-                let mut copied = 0u8;
-                for k in 0..8 {
-                    let c = 8 * lane + k;
-                    let src = if c < RATE { block[c] } else { Src::Const(0) };
-                    match src {
-                        Src::Const(v) => {
-                            mask |= 1 << k;
-                            info.consts[c] = v;
-                        }
-                        Src::Copy { perm, byte } => {
-                            mask |= 1 << k;
-                            copied |= 1 << k;
-                            let src_lane = byte / 8;
-                            if byte % 8 != k as u8 || copy.is_some_and(|x| x != (perm, src_lane)) {
-                                return Err(WiringError::Unaligned { call: ci });
-                            }
-                            copy = Some((perm, src_lane));
-                        }
-                        Src::Free => {}
-                    }
+            for (c, pb) in kin[p].iter_mut().enumerate() {
+                if b > 0 {
+                    pb.flags |= 1 << KIN_SPONGE;
                 }
-                if let Some((perm, src_lane)) = copy {
-                    if copied != 0xFF {
-                        return Err(WiringError::Unaligned { call: ci });
+                match if c < RATE { block[c] } else { Src::Const(0) } {
+                    Src::Const(v) => {
+                        pb.flags |= 1 << KIN_IS_CONST;
+                        pb.bits = v;
                     }
-                    info.copies.push((lane as u8, perm, src_lane));
+                    Src::Copy { perm, byte } => {
+                        // The layout copies whole lanes of a digest into whole lanes.
+                        let (lane, k) = (c / 8, c % 8);
+                        let first = block.get(8 * lane).copied();
+                        let aligned = byte as usize % 8 == k
+                            && (0..8).all(|j| {
+                                let s = block.get(8 * lane + j).copied();
+                                matches!((first, s), (Some(Src::Copy { perm: p0, byte: b0 }), Some(Src::Copy { perm: p1, byte: b1 }))
+                                    if p0 == p1 && (b0 as usize).is_multiple_of(8) && b1 as usize == b0 as usize + j)
+                            });
+                        if !aligned {
+                            return Err(WiringError::Unaligned { call: ci });
+                        }
+                        pb.flags |= 1 << KIN_COPY;
+                        pb.link = perm;
+                        pb.link_byte = byte;
+                    }
+                    Src::Free => {}
                 }
-                info.masks[lane] = mask;
             }
-            f(&info);
+            let out = &mut kout[p];
+            if b + 1 < blocks {
+                for pb in out.iter_mut() {
+                    pb.flags |= 1 << KOUT_NEXT;
+                    pb.link = (p + 1) as u32;
+                }
+            } else {
+                for (c, pb) in out[..DIGEST_BYTES].iter_mut().enumerate() {
+                    if copies[ci] == 1 {
+                        pb.flags |= 1 << KOUT_DIGEST;
+                    }
+                    if let Some(e) = &call.expect {
+                        pb.flags |= 1 << KOUT_IS_ROOT;
+                        pb.bits = e[c];
+                    }
+                }
+            }
         }
-        next += blocks as u32;
-        last_perm.push(next - 1);
+        next += blocks;
+        last_perm.push(next as u32 - 1);
     }
-    Ok(next as usize)
+    Ok(WiringPub { kin, kout })
+}
+
+/// The wiring relation of the pinned descriptor.
+fn wots_merkle_relation() -> &'static Relation {
+    static RELATION: OnceLock<Relation> = OnceLock::new();
+    RELATION.get_or_init(|| Relation::from_descriptor(wots_merkle_descriptor()).expect("the pinned descriptor is a wiring relation"))
 }
 
 /// A lane family: the `(lane, byte mask)` pairs sharing one `X`, and `X`'s members
@@ -308,6 +343,9 @@ struct DigestFamily {
     expects: Vec<u32>,
 }
 
+/// Lane families by `(member count, first member, last member)`.
+type FamilyIndex = HashMap<(usize, (u32, bool), (u32, bool)), Vec<usize>>;
+
 struct Layout {
     lane_families: Vec<LaneFamily>,
     digest: [DigestFamily; 2],
@@ -320,13 +358,14 @@ impl Layout {
 }
 
 /// Families of `calls` (and, with `s`, the constant term `sum_x eq(s, x) c_x`).
-fn analyze(calls: &[Call], instances: usize, consts: Option<(&[[BinExt; 256]], &[BinExt])>) -> Result<(Layout, BinExt), WiringError> {
+fn analyze(rel: &Relation, calls: &[Call], instances: usize, consts: Option<(&[[BinExt; 256]], &[BinExt])>) -> Result<(Layout, BinExt), WiringError> {
+    let columns = public_columns(calls, instances)?;
     // Members by `(lane, byte mask)`, at `lane * 256 + mask`.
     let mut by_key: Vec<Vec<(u32, bool)>> = vec![Vec::new(); LANES * 256];
     let mut digest: [DigestFamily; 2] = Default::default();
     let mut constant = BinExt::ZERO;
     let mut overflow = false;
-    let total = for_each_perm(calls, |info| {
+    let total = rel.for_each_perm(&columns, |info| {
         if info.perm as usize >= instances {
             overflow = true;
             return;
@@ -367,7 +406,7 @@ fn analyze(calls: &[Call], instances: usize, consts: Option<(&[[BinExt; 256]], &
     let keys = by_key.into_iter().enumerate().filter(|(_, members)| !members.is_empty()).map(|(k, members)| (((k / 256) as u8, (k % 256) as u8), members));
     // Candidates by a cheap fingerprint (length and ends), then by comparing the member lists:
     // hashing the lists themselves costs more than the rest of the layout.
-    let mut index: HashMap<(usize, (u32, bool), (u32, bool)), Vec<usize>> = HashMap::new();
+    let mut index: FamilyIndex = HashMap::new();
     let mut lane_families: Vec<LaneFamily> = Vec::new();
     for (key, members) in keys {
         let candidates = index.entry((members.len(), members[0], members[members.len() - 1])).or_default();
@@ -422,9 +461,8 @@ impl Tables {
     }
 }
 
-fn bind_statement(t: &mut BinTranscript, calls: &[Call], instances: usize) -> Vec<BinExt> {
-    let descriptor = wots_merkle_descriptor();
-    t.absorb(b"wiring/lean-descriptor", descriptor.pin());
+fn bind_statement(t: &mut BinTranscript, rel: &Relation, calls: &[Call], instances: usize) -> Vec<BinExt> {
+    t.absorb(b"wiring/lean-descriptor", rel.pin());
     let mut bytes = Vec::with_capacity(16 + 64 * calls.len());
     bytes.extend_from_slice(&(instances as u64).to_le_bytes());
     bytes.extend_from_slice(&(calls.len() as u64).to_le_bytes());
@@ -635,12 +673,22 @@ pub fn prove(
     instances: usize,
     t: &mut BinTranscript,
 ) -> Result<(WiringProof, (Vec<BinExt>, BinExt)), WiringError> {
+    prove_with(wots_merkle_relation(), calls, words, instances, t)
+}
+
+fn prove_with(
+    rel: &Relation,
+    calls: &[Call],
+    words: &[u64],
+    instances: usize,
+    t: &mut BinTranscript,
+) -> Result<(WiringProof, (Vec<BinExt>, BinExt)), WiringError> {
     if !instances.is_power_of_two() || words.len() != 2 * instances * WORDS_PER_STATE {
         return Err(WiringError::TableShape);
     }
-    let s = bind_statement(t, calls, instances);
+    let s = bind_statement(t, rel, calls, instances);
     let tab = Tables::new(&s);
-    let (layout, constant) = analyze(calls, instances, Some((&tab.byte_lut, &tab.eq_hi)))?;
+    let (layout, constant) = analyze(rel, calls, instances, Some((&tab.byte_lut, &tab.eq_hi)))?;
     let g_count = layout.families();
     let rows_hi = 2 * instances;
     let n_hi = rows_hi.trailing_zeros() as usize;
@@ -736,12 +784,22 @@ pub fn verify(
     proof: &WiringProof,
     t: &mut BinTranscript,
 ) -> Result<(Vec<BinExt>, BinExt), WiringError> {
+    verify_with(wots_merkle_relation(), calls, instances, proof, t)
+}
+
+fn verify_with(
+    rel: &Relation,
+    calls: &[Call],
+    instances: usize,
+    proof: &WiringProof,
+    t: &mut BinTranscript,
+) -> Result<(Vec<BinExt>, BinExt), WiringError> {
     if !instances.is_power_of_two() {
         return Err(WiringError::TableShape);
     }
-    let s = bind_statement(t, calls, instances);
+    let s = bind_statement(t, rel, calls, instances);
     let tab = Tables::new(&s);
-    let (layout, constant) = analyze(calls, instances, Some((&tab.byte_lut, &tab.eq_hi)))?;
+    let (layout, constant) = analyze(rel, calls, instances, Some((&tab.byte_lut, &tab.eq_hi)))?;
     let n_hi = (2 * instances).trailing_zeros() as usize;
     if proof.hi_rounds.len() != n_hi || proof.family_evals.len() != layout.families() || proof.lo_rounds.len() != ROW_VARS {
         return Err(WiringError::ProofShape);
@@ -789,12 +847,17 @@ pub fn verify(
 /// Direct check of the wiring equations on an explicit table (reference for tests and the
 /// prover's own sanity check): `Ok` iff every anchored bit satisfies its equation.
 pub fn check_direct(calls: &[Call], words: &[u64], instances: usize) -> Result<(), WiringError> {
+    check_direct_with(wots_merkle_relation(), calls, words, instances)
+}
+
+fn check_direct_with(rel: &Relation, calls: &[Call], words: &[u64], instances: usize) -> Result<(), WiringError> {
     if words.len() != 2 * instances * WORDS_PER_STATE {
         return Err(WiringError::TableShape);
     }
+    let columns = public_columns(calls, instances)?;
     let byte = |hi: usize, c: usize| state_byte(words, hi, c) as u8;
     let mut bad = false;
-    let total = for_each_perm(calls, |info| {
+    let total = rel.for_each_perm(&columns, |info| {
         let p = info.perm as usize;
         if p >= instances {
             bad = true;
@@ -972,10 +1035,14 @@ mod tests {
     }
 
     fn roundtrip(calls: &[Call], words: &[u64], instances: usize) -> Result<(), WiringError> {
+        roundtrip_with(wots_merkle_relation(), calls, words, instances)
+    }
+
+    fn roundtrip_with(rel: &Relation, calls: &[Call], words: &[u64], instances: usize) -> Result<(), WiringError> {
         let mut tp = BinTranscript::new(b"wiring-test");
-        let (proof, claim) = prove(calls, words, instances, &mut tp)?;
+        let (proof, claim) = prove_with(rel, calls, words, instances, &mut tp)?;
         let mut tv = BinTranscript::new(b"wiring-test");
-        let vclaim = verify(calls, instances, &proof, &mut tv)?;
+        let vclaim = verify_with(rel, calls, instances, &proof, &mut tv)?;
         assert_eq!(claim, vclaim);
         let bits = 2 * instances * 2048;
         assert_eq!(words.len() * 64, bits);
@@ -991,6 +1058,205 @@ mod tests {
         let words = table(&trace, 128);
         check_direct(&calls, &words, 128).unwrap();
         roundtrip(&calls, &words, 128).unwrap();
+    }
+
+    /// A Lean-emitted mutant of the pinned descriptor (`wotsMerkleWiringMutants`), loaded by pin.
+    fn mutant(bytes: &[u8], pin_hex: &str) -> Result<Relation, WiringError> {
+        let pin = core::array::from_fn(|i| u8::from_str_radix(&pin_hex[2 * i..2 * i + 2], 16).unwrap());
+        Relation::from_descriptor(&PiopDescriptor::from_canonical_dcbor(bytes, &pin).expect("mutant loads by pin"))
+    }
+
+    const NO_DIGEST_COPY: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_tooth_no_digest_copy.dsig.cbor");
+    const NO_DIGEST_COPY_PIN: &str = "ba03f91f552eba0b3392cdb205335b3e5618428df3935253036148399fe7e553";
+    const NO_ROOT_BIT: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_tooth_no_root_bit.dsig.cbor");
+    const NO_ROOT_BIT_PIN: &str = "734fffaa92a05056199d17adabe27bf3aa243ca6838aaa9ed555b3d6cf8f2015";
+    const NO_SPONGE_XOR: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_tooth_no_sponge_xor.dsig.cbor");
+    const NO_SPONGE_XOR_PIN: &str = "42f595045e3ca6062ef73a9366d8ce2a3d75e71928d2c67d6e8a46abd05d4495";
+    const NO_BLOCK_BOOL: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_tooth_no_block_bool.dsig.cbor");
+    const NO_BLOCK_BOOL_PIN: &str = "4eb457ae9a6eee9a2e9bc0625aac986e4a1f64750aee068aabdb801b8be185ad";
+
+    #[test]
+    fn tooth_a_forged_digest_copy_needs_the_digest_copy_bus() {
+        let (calls, mut trace) = fixture();
+        let columns = public_columns(&calls, 128).unwrap();
+        // The first chain step that copies a digest (permutations 0 and 1 are the message and
+        // encoding hashes): change one bit of its copied lane and recompute its permutation.
+        let p = (2..columns.kin.len()).find(|&p| columns.kin[p].iter().any(|b| b.flags >> KIN_COPY & 1 == 1)).unwrap();
+        let c = columns.kin[p].iter().position(|b| b.flags >> KIN_COPY & 1 == 1).unwrap();
+        trace[p][c / 8] ^= 1 << (8 * (c % 8));
+        let words = table(&trace, 128);
+        assert!(check_direct(&calls, &words, 128).is_err());
+        assert!(roundtrip(&calls, &words, 128).is_err());
+        let weak = mutant(NO_DIGEST_COPY, NO_DIGEST_COPY_PIN).unwrap();
+        check_direct_with(&weak, &calls, &words, 128).unwrap();
+        roundtrip_with(&weak, &calls, &words, 128).unwrap();
+    }
+
+    #[test]
+    fn tooth_a_forged_root_needs_the_root_bit_gate() {
+        let (mut calls, trace) = fixture();
+        let words = table(&trace, 128);
+        let last = calls.last_mut().unwrap();
+        last.expect.as_mut().unwrap()[0] ^= 1;
+        assert!(check_direct(&calls, &words, 128).is_err());
+        assert!(roundtrip(&calls, &words, 128).is_err());
+        let weak = mutant(NO_ROOT_BIT, NO_ROOT_BIT_PIN).unwrap();
+        check_direct_with(&weak, &calls, &words, 128).unwrap();
+        roundtrip_with(&weak, &calls, &words, 128).unwrap();
+    }
+
+    #[test]
+    fn tooth_a_dropped_sponge_xor_gate_frees_continuation_blocks() {
+        // The leaf call spans several blocks. Overwrite a continuation block that another
+        // continuation block follows: its own input no longer continues the sponge, and the next
+        // block's input, left honest, no longer continues it either.
+        let (calls, mut trace) = fixture();
+        let columns = public_columns(&calls, 128).unwrap();
+        let sponge = |p: usize| columns.kin[p][0].flags >> KIN_SPONGE & 1 == 1;
+        let p = (0..columns.kin.len() - 1).find(|&p| sponge(p) && sponge(p + 1)).unwrap();
+        trace[p] = [0x5a5a_5a5a_5a5a_5a5a; 25];
+        let words = table(&trace, 128);
+        assert!(check_direct(&calls, &words, 128).is_err());
+        assert!(roundtrip(&calls, &words, 128).is_err());
+        let weak = mutant(NO_SPONGE_XOR, NO_SPONGE_XOR_PIN).unwrap();
+        check_direct_with(&weak, &calls, &words, 128).unwrap();
+        roundtrip_with(&weak, &calls, &words, 128).unwrap();
+    }
+
+    #[test]
+    fn descriptor_shapes_the_layout_cannot_prove_are_refused() {
+        // Without a booleanity gate the row enumeration over {0, 1} would not be the relation.
+        assert!(matches!(mutant(NO_BLOCK_BOOL, NO_BLOCK_BOOL_PIN), Err(WiringError::Descriptor(_))));
+        // The pinned relation loads.
+        Relation::from_descriptor(wots_merkle_descriptor()).unwrap();
+    }
+
+    /// The descriptor's own gates and buses, evaluated over `Fp` on every row of the assignment
+    /// the encoding, the honest table and the honest auxiliaries define.
+    #[test]
+    fn honest_assignment_satisfies_every_descriptor_gate_and_bus() {
+        use dsig_field::Fp;
+        use dsig_piop::ir::ColumnKind;
+        let (calls, trace) = fixture();
+        let instances = 128;
+        let words = table(&trace, instances);
+        let columns = public_columns(&calls, instances).unwrap();
+        let d = wots_merkle_descriptor();
+        let rows = instances * 2048;
+        let tbit = |hi: usize, r: usize| (words[hi * WORDS_PER_STATE + r / 64] >> (r % 64)) & 1;
+        let side_of = |name: &str| usize::from(name == "kout");
+        // Public value of `col` at row `r` of side `side`.
+        let public = |side: usize, col: &str, r: usize| -> u64 {
+            let (p, c, k) = (r / 2048, (r % 2048) / 8, r % 8);
+            let b = if c < STATE_BYTES && p < columns.kin.len() {
+                if side == 0 { columns.kin[p][c] } else { columns.kout[p][c] }
+            } else {
+                PubByte::default()
+            };
+            let flag = |f: u8| (b.flags >> f & 1) as u64;
+            match (side, col) {
+                (0, "is_const") => flag(KIN_IS_CONST),
+                (0, "const") | (1, "root") => (b.bits >> k & 1) as u64,
+                (0, "copy") => flag(KIN_COPY),
+                (0, "copy_src") | (1, "next_id") => b.link as u64,
+                (0, "copy_slot") => 8 * b.link_byte as u64 + k as u64,
+                (0, "sponge") => flag(KIN_SPONGE),
+                (_, "id") => p as u64,
+                (_, "slot") => (r % 2048) as u64,
+                (1, "digest") => flag(KOUT_DIGEST),
+                (1, "next") => flag(KOUT_NEXT),
+                (1, "is_root") => flag(KOUT_IS_ROOT),
+                _ => panic!("unknown public column {col}"),
+            }
+        };
+        // Honest auxiliaries: `prev` is the previous output on continuation rows, `block` the
+        // constant, the copied digest bit, or what makes the row's input bit come out.
+        let prev = |r: usize| if public(0, "sponge", r) == 1 { tbit(instances + r / 2048 - 1, r % 2048) } else { 0 };
+        let block = |r: usize| {
+            if public(0, "is_const", r) == 1 {
+                public(0, "const", r)
+            } else if public(0, "copy", r) == 1 {
+                tbit(instances + public(0, "copy_src", r) as usize, public(0, "copy_slot", r) as usize)
+            } else {
+                tbit(r / 2048, r % 2048) ^ prev(r)
+            }
+        };
+        let value = |side: usize, col: usize, r: usize| -> Fp {
+            let (_, t) = d.table(["kin", "kout"][side]).unwrap();
+            let column = &t.columns()[col];
+            Fp::new(match (column.kind(), side, column.name()) {
+                (ColumnKind::Committed, 0, "bit") => tbit(r / 2048, r % 2048),
+                (ColumnKind::Committed, 1, "bit") => tbit(instances + r / 2048, r % 2048),
+                (ColumnKind::Committed, 0, "block") => block(r),
+                (ColumnKind::Committed, 0, "prev") => prev(r),
+                (ColumnKind::Public, _, name) => public(side, name, r),
+                other => panic!("column {other:?}"),
+            })
+        };
+        for t in d.tables() {
+            assert_eq!(t.rows(), rows);
+        }
+        for g in d.poly_gates() {
+            let side = side_of(d.tables()[g.table()].name());
+            for r in 0..rows {
+                assert_eq!(g.expr().eval(|c| value(side, c, r)), Fp::ZERO, "gate {} row {r}", g.name());
+            }
+        }
+        for b in d.buses() {
+            let mut counts: HashMap<Vec<Fp>, i64> = HashMap::new();
+            for term in b.terms() {
+                let side = side_of(d.tables()[term.table()].name());
+                for r in 0..rows {
+                    let m = term.numerator().eval(|c| value(side, c, r));
+                    if m == Fp::ZERO {
+                        continue;
+                    }
+                    let tuple: Vec<Fp> = term.tuple().iter().map(|e| e.eval(|c| value(side, c, r))).collect();
+                    *counts.entry(tuple).or_default() += if m == Fp::ONE { 1 } else { assert_eq!(m, Fp::ZERO - Fp::ONE); -1 };
+                }
+            }
+            assert!(counts.values().all(|&n| n == 0), "bus {}", b.name());
+            assert!(!counts.is_empty(), "bus {} is exercised", b.name());
+        }
+    }
+
+    /// Wall time of the wiring prover and verifier on `sigs` XMSS verifications (release:
+    /// `cargo test --release -p dsig-agg --lib wiring::tests::timing -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn timing() {
+        let (one, trace1) = fixture();
+        for sigs in [1usize, 32] {
+            let mut calls = Vec::new();
+            let mut trace = Vec::new();
+            for _ in 0..sigs {
+                let base = calls.len();
+                calls.extend(one.iter().map(|c| Call {
+                    data: c.data.iter().map(|s| match s {
+                        Seg::Digest(d) => Seg::Digest(d + base),
+                        s => s.clone(),
+                    }).collect(),
+                    expect: c.expect,
+                }));
+                trace.extend_from_slice(&trace1);
+            }
+            let instances = total_permutations(&calls).next_power_of_two();
+            let words = table(&trace, instances);
+            let reps = 5;
+            let mut tp_best = f64::MAX;
+            let mut tv_best = f64::MAX;
+            for _ in 0..reps {
+                let mut tp = BinTranscript::new(b"wiring-timing");
+                let t0 = std::time::Instant::now();
+                let (proof, _) = prove(&calls, &words, instances, &mut tp).unwrap();
+                tp_best = tp_best.min(t0.elapsed().as_secs_f64());
+                let mut tv = BinTranscript::new(b"wiring-timing");
+                let t1 = std::time::Instant::now();
+                verify(&calls, instances, &proof, &mut tv).unwrap();
+                tv_best = tv_best.min(t1.elapsed().as_secs_f64());
+            }
+            println!("wiring sigs={sigs} instances={instances}: prove {:.2} ms, verify {:.3} ms (best of {reps})", 1e3 * tp_best, 1e3 * tv_best);
+        }
     }
 
     #[test]
