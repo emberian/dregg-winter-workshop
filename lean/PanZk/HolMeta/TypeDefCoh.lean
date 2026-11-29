@@ -724,3 +724,46 @@ theorem tdModel_repAbs
 end RepAbs2
 
 end PanZk.HolMeta
+
+namespace PanZk.HolMeta
+
+open PanZk.OpenTheory
+
+mutual
+theorem eraseTy_idem : (t : HolType) → eraseTy (eraseTy t) = eraseTy t
+  | .mk _ k => by simp only [eraseTy, eraseTyKind_idem k]
+
+theorem eraseTyKind_idem : (k : TyKind) → eraseTyKind (eraseTyKind k) = eraseTyKind k
+  | .var _ => rfl
+  | .op n p args => by simp only [eraseTyKind, eraseTyProv_idem p, eraseTyList_idem args]
+
+theorem eraseTyProv_idem : (p : TyProv) → eraseTyProv (eraseTyProv p) = eraseTyProv p
+  | .undef => rfl
+  | .def pred vars => by simp only [eraseTyProv, eraseTm_idem pred]
+
+theorem eraseTyList_idem : (ts : List HolType) → eraseTyList (eraseTyList ts) = eraseTyList ts
+  | [] => rfl
+  | t :: ts => by simp only [eraseTyList, eraseTy_idem t, eraseTyList_idem ts]
+
+theorem eraseCProv_idem : (p : CProv) → eraseCProv (eraseCProv p) = eraseCProv p
+  | .undef => rfl
+  | .def r => by simp only [eraseCProv, eraseTm_idem r]
+  | .abs n p => by simp only [eraseCProv, eraseTyProv_idem p]
+  | .rep n p => by simp only [eraseCProv, eraseTyProv_idem p]
+
+theorem eraseTm_idem : (t : Term) → eraseTm (eraseTm t) = eraseTm t
+  | .mk _ k => by simp only [eraseTm, eraseTKind_idem k]
+
+theorem eraseTKind_idem : (k : TKind) → eraseTKind (eraseTKind k) = eraseTKind k
+  | .const n p ty => by simp only [eraseTKind, eraseCProv_idem p, eraseTy_idem ty]
+  | .fvar n ty => by simp only [eraseTKind, eraseTy_idem ty]
+  | .bvar i ty => by simp only [eraseTKind, eraseTy_idem ty]
+  | .app f a ty => by simp only [eraseTKind, eraseTm_idem f, eraseTm_idem a, eraseTy_idem ty]
+  | .abs bty b ty => by simp only [eraseTKind, eraseTy_idem bty, eraseTm_idem b, eraseTy_idem ty]
+end
+
+/-- An erased term is fixed by the substitution that keeps every variable. -/
+theorem tmTySubst_σ0_of_erased {t : Term} (h : eraseTm t = t) : tmTySubst σ0 t = t := by
+  rw [← h, tmTySubst_σ0]
+
+end PanZk.HolMeta

@@ -40,6 +40,7 @@ import PanZk.HolMeta.DefModel
 import PanZk.HolMeta.InstSat
 import PanZk.HolMeta.TypeDefModel
 import PanZk.HolMeta.TypeDefCoh
+import PanZk.HolMeta.TypeDefSat
 import PanZk.Pancake.Vector
 import PanZk.Pancake.Pan
 import PanZk.Pancake.Compile
