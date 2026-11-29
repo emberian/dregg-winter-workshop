@@ -115,12 +115,10 @@ fn tooth_broken_chain() {
     let mut trace = system.trace(&msg).unwrap();
     let claimed = le_words(&forged_digest);
     let (cw, dl) = (sh.call_writes(), sh.digest_loads());
-    for i in 0..4 {
-        trace.wv[cw + i] = claimed[i];
-        trace.inc[cw + i] = claimed[i];
-        trace.rv[dl + i] = claimed[i];
-        trace.wv[dl + i] = claimed[i];
-    }
+    trace.wv[cw..cw + 4].copy_from_slice(&claimed);
+    trace.inc[cw..cw + 4].copy_from_slice(&claimed);
+    trace.rv[dl..dl + 4].copy_from_slice(&claimed);
+    trace.wv[dl..dl + 4].copy_from_slice(&claimed);
     let wires = system.wires(&system.input_words(&stmt, &trace));
     let words = system.table_with(&trace, &wires, &cts).unwrap();
     let checks = system.checks(&stmt);
