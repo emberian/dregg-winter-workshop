@@ -129,8 +129,8 @@ def semEqTerm (l r : Term) (α : HolType) : Term :=
   let eqTy := arrowAt 0 α (arrowAt 0 α (boolAt 0))
   let a1 := arrowAt 0 α (boolAt 0)
   let eqC := Term.mk 0 (.const eqName .undef eqTy)
-  let app1 := Term.mk 1 (.app eqC l a1)
-  Term.mk 2 (.app app1 r (boolAt 0))
+  let app1 := Term.mk 0 (.app eqC l a1)
+  Term.mk 0 (.app app1 r (boolAt 0))
 
 def wtEqConst (Γ : List HolType) (α : HolType) :
     Wt Γ (Term.mk 0 (.const eqName .undef (arrowAt 0 α (arrowAt 0 α (boolAt 0)))))
@@ -142,9 +142,9 @@ def wtSemEq {Γ l r α} (wl : Wt Γ l α) (wr : Wt Γ r α) :
   let eqTy := arrowAt 0 α (arrowAt 0 α (boolAt 0))
   let a1 := arrowAt 0 α (boolAt 0)
   let eqC := Term.mk 0 (.const eqName .undef eqTy)
-  let app1 := Term.mk 1 (.app eqC l a1)
-  Wt.app Γ app1 r α (boolAt 0) 0 2
-    (Wt.app Γ eqC l α a1 0 1 (wtEqConst Γ α) wl) wr
+  let app1 := Term.mk 0 (.app eqC l a1)
+  Wt.app Γ app1 r α (boolAt 0) 0 0
+    (Wt.app Γ eqC l α a1 0 0 (wtEqConst Γ α) wl) wr
 
 theorem denote_semEq (M : Model) {Γ l r α}
     (wl : Wt Γ l α) (wr : Wt Γ r α) (ρ : Env M.var M.op Γ) :
