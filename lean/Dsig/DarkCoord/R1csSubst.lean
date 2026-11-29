@@ -175,4 +175,50 @@ theorem getD_flatMap_uniform {α β : Type} (f : β → List α) (k : Nat) (d : 
           (by simp at hi; omega) j hj]
       rfl
 
+/-! ## Composing templates
+
+The batch auction's tape is a template per order placed `N` times, between a head and a tail
+template; the instances are tied together by equalities between their interface wires.
+`composeTape` places each part through its own map and adds one row `w a · 1 = w b` per link. -/
+
+/-- The link row `w a · 1 = w b`. -/
+def linkRow (l : Nat × Nat) : R1csQuadRow :=
+  ⟨⟨Fp61.ofNat 0, [(l.1, Fp61.ofNat 1)]⟩, ⟨Fp61.ofNat 1, []⟩, ⟨Fp61.ofNat 0, [(l.2, Fp61.ofNat 1)]⟩⟩
+
+theorem evalR1csQuadRow_linkRow (l : Nat × Nat) (w : Nat → Fp61) :
+    evalR1csQuadRow (linkRow l) w = true ↔ w l.1 = w l.2 := by
+  have hz : Fp61.ofNat 0 = (CommRingOps.zero : Fp61) := rfl
+  have ho : Fp61.ofNat 1 = (CommRingOps.one : Fp61) := rfl
+  simp only [evalR1csQuadRow, linkRow, evalR1csLin, evalR1csTerms, beq_iff_eq, hz, ho,
+    LawfulCommRing.add_zero, LawfulCommRing.zero_add, LawfulCommRing.one_mul, LawfulCommRing.mul_one]
+
+/-- The parts, each through its map, then the links. -/
+def composeTape (parts : List (R1csTape × WireMap)) (links : List (Nat × Nat)) (baseIds : List Nat)
+    (numWires : Nat) (wireDepth : List Nat) : R1csTape :=
+  { numTicks := 0, numOrders := parts.length, baseIds := baseIds, numWires := numWires,
+    wireDepth := wireDepth,
+    muls := parts.flatMap fun p => (substTape p.2 p.1 [] 0 []).muls,
+    rows := (parts.flatMap fun p => p.1.rows.map (substRow p.2)) ++ links.map linkRow }
+
+/-- **Composition**: the composed tape holds at `w` exactly when every part holds at the
+    assignment its map pulls back from `w`, and every link's two wires are equal. -/
+theorem evalR1csTape_composeTape (parts : List (R1csTape × WireMap)) (links : List (Nat × Nat))
+    (baseIds : List Nat) (numWires : Nat) (wireDepth : List Nat) (w : Nat → Fp61) :
+    evalR1csTape (composeTape parts links baseIds numWires wireDepth) w = true ↔
+      (∀ p ∈ parts, evalR1csTape p.1 (pull p.2 w) = true) ∧ ∀ l ∈ links, w l.1 = w l.2 := by
+  simp only [evalR1csTape, composeTape, List.all_append, Bool.and_eq_true, List.all_eq_true,
+    List.mem_flatMap, List.mem_map]
+  constructor
+  · rintro ⟨hP, hL⟩
+    refine ⟨fun p hp r hr => ?_, fun l hl => (evalR1csQuadRow_linkRow l w).mp (hL _ ⟨l, hl, rfl⟩)⟩
+    rw [← evalR1csQuadRow_substRow]
+    exact hP _ ⟨p, hp, r, hr, rfl⟩
+  · rintro ⟨hP, hL⟩
+    refine ⟨?_, ?_⟩
+    · rintro _ ⟨p, hp, r, hr, rfl⟩
+      rw [evalR1csQuadRow_substRow]
+      exact hP p hp r hr
+    · rintro _ ⟨l, hl, rfl⟩
+      exact (evalR1csQuadRow_linkRow l w).mpr (hL l hl)
+
 end Dsig.DarkCoord
