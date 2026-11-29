@@ -78,7 +78,9 @@ theorem dup_bits (b k q : Nat) (hk : k ≤ b + 1) (hq : q * (q - 1) ≤ 2 ^ k) :
 `succ q` stands for the largest probability with which a quantum algorithm making `q` queries
 finds a marked input of a random predicate that marks each input independently with probability
 `T / D`. Hülsing, Rijneveld and Song, "Mitigating Multi-Target Attacks in Hash-based Signatures"
-(PKC 2016, ePrint 2015/1256), Lemma 1 (after Zhandry), bound it by `8 (T / D) (q + 1)^2`.
+(PKC 2016, ePrint 2015/1256), bound it by `8 (T / D) (q + 1)^2` (their lemma on average-case
+search). The constant and the statement are written here from memory of that paper and have not
+been checked against it.
 Quantum query algorithms are not modelled in this development, so `succ` is uninterpreted. -/
 def QuantumSearchBound_HRS16 (D T : Nat) (hD : 0 < D) (succ : Nat → Frac) : Prop :=
   ∀ q, succ q ≤ ⟨8 * T * (q + 1) ^ 2, D, hD⟩

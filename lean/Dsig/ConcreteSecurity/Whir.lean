@@ -323,8 +323,8 @@ def BCIKS20_Thm1_4_UniqueDecoding (U : Unmodelled) : Prop :=
 /-- **Named hypothesis (not proved here).** Johnson regime at relative distance
 `1 - sHi (1 + j / 1024)` with `sLo ≤ sqrt rho ≤ sHi`: list size `ceil (512 / (j rho))` and mutual
 correlated agreement error `(m + 1/2)^7 n^2 / (3 rho sLo |E|)`, `m = max (ceil (512 / j), 3)`.
-Source: `[BCIKS20]` Theorem 1.5 in its mutual form, Ben-Sasson, Chiesa, Goldberg, Mansour 2025
-(`[BCGM25]`) Lemma 9.3, with `eta = sqrt rho * j / 1024` (reading of `schedule.rs`). The
+Source: `[BCIKS20]` Theorem 1.5 in its mutual form, the reference `schedule.rs` cites as
+`[BCGM25]` Lemma 9.3, with `eta = sqrt rho * j / 1024` (reading of `schedule.rs`). The
 statement at the slightly smaller distance and with `rho sLo ≤ rho^(3/2)` is implied by the one
 at `1 - sqrt rho - eta` when list size and agreement error are monotone in the distance. -/
 def BCIKS20_Thm1_5_Johnson (U : Unmodelled) : Prop :=
@@ -365,8 +365,8 @@ def ACFY24_Thm5_2_RbrTerms (U : Unmodelled) : Prop :=
 /-- **Named hypothesis (not proved here).** QROM soundness of the compiled argument:
 `eps_QROM(t) ≤ 2^0.023 (320 (t + k + 1)(t + k) eps_RBR + 6380 t^3 / 2^400)` for 400-bit digests,
 `k < 2^9` challenge rounds, at most `2^15` verifier queries plus challenge rounds, Merkle depth
-at most 28 and `t ≥ 2^24`. Source: Chiesa, Dall'Agnol, Hu, Zur 2025 (`[CDHZ25]`) Theorems 6.10,
-8.3 and 11.3 with the constants `schedule.rs` takes from its donor instantiation. `qromEnvelope`
+at most 28 and `t ≥ 2^24`. Source: the reference `schedule.rs` cites as `[CDHZ25]`, Theorems
+6.10, 8.3 and 11.3, with the constants that file takes from its donor instantiation. `qromEnvelope`
 rounds `2^0.023` up to `slack` (`slack_pow`), so this is implied by the statement with
 `2^0.023`. -/
 def CDHZ25_QromEnvelope (U : Unmodelled) : Prop :=
