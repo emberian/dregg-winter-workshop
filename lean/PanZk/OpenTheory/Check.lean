@@ -1168,19 +1168,6 @@ def checkText (text : String) (opt : CheckOptions := {}) : Except String Report 
   | .ok r _ => return r
   | .error e _ => throw e
 
-/-- The commands the soundness proof in `PanZk.HolMeta.EndToEnd` covers. -/
-def coveredCmd (c : String) : Bool :=
-  c != "defineTypeOp" && c != "defineConstList"
-
-/-- The article uses only covered commands. -/
-def articleCovered (text : String) : Bool :=
-  match tokenize text with
-  | .ok toks => toks.all fun x =>
-    match x.2 with
-    | .cmd c => coveredCmd c
-    | _ => true
-  | .error _ => true
-
 def binderAt : List String → Nat → String
   | [], i => s!"#{i}"
   | b :: _, 0 => b

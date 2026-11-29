@@ -1,26 +1,19 @@
-import PanZk.HolMeta.Driver
+import PanZk.HolMeta.Commands
 
 /-!
 What a checked article proves.
 
-`checkText_derivable`: when `checkText` accepts an article that uses only
-covered commands, the erased sequent of every exported theorem is derivable,
+`checkText_derivable`: when `checkText` accepts an article, the erased
+sequent of every exported theorem is derivable,
 by the ten rules, from the sequents of the axioms and definitions the theorem
 records. `checkText_sound` composes that with `deriv_sound`: the sequent
 holds in every model of a closed class whose members satisfy those axioms
 and definitions.
-
-The commands `defineTypeOp` and `defineConstList` are not covered.
 -/
 
 namespace PanZk.HolMeta
 
 open PanZk.OpenTheory
-
-/-- A token the proof covers. -/
-def tokOk : Token → Prop
-  | .cmd c => c ≠ "defineTypeOp" ∧ c ≠ "defineConstList"
-  | _ => True
 
 theorem inv_setCommands {s : Store} (hi : Inv s) (n : Nat) : Inv { s with commands := n } := by
   have g : Grow s { s with commands := n } := ⟨fun _ h => h, fun _ h => h⟩
@@ -56,7 +49,7 @@ theorem tryCatch_ok {α : Type} {x : M α} {handle : String → M α} {s s' : St
     exact (hh _ _ _ _ h).elim
 
 theorem execToken_inv {line : Nat} {tok : Token} {s s' : Store} (hi : Inv s)
-    (htok : tokOk tok) (h : execToken line tok s = .ok () s') : Inv s' := by
+    (h : execToken line tok s = .ok () s') : Inv s' := by
   unfold execToken at h
   have hres := tryCatch_ok h (fun _ _ _ _ hc => throw_ok hc)
   cases tok with
@@ -72,12 +65,12 @@ theorem execToken_inv {line : Nat} {tok : Token} {s s' : Store} (hi : Inv s)
     exact inv_setCommands hi₁ _
   | cmd c =>
     obtain ⟨u, s₁, hr, hm⟩ := bind_ok hres
-    have hi₁ := runCmd_inv hi htok hr
+    have hi₁ := runCmd_inv hi hr
     cases hm
     exact inv_setCommands hi₁ _
 
 theorem drive_inv {v : Nat} {toks : List (Nat × Token)} {r : Report} {s s' : Store}
-    (hi : Inv s) (htoks : ∀ x, x ∈ toks → tokOk x.2) (h : drive v toks s = .ok r s') :
+    (hi : Inv s) (h : drive v toks s = .ok r s') :
     Inv s' ∧ r.exports = s'.exports.reverse := by
   unfold drive at h
   obtain ⟨u, s₀, hmod, k₀⟩ := bind_ok h
@@ -89,7 +82,7 @@ theorem drive_inv {v : Nat} {toks : List (Nat × Token)} {r : Report} {s s' : St
     obtain ⟨line, tok⟩ := x
     obtain ⟨u'', s₄, he, kp⟩ := bind_ok hx
     obtain ⟨hp, hs⟩ := pure_ok kp
-    exact ⟨_, hp.symm, hs ▸ execToken_inv hJ (htoks _ hxm) he⟩) _ u' _ s₁ hi₀ hloop
+    exact ⟨_, hp.symm, hs ▸ execToken_inv hJ he⟩) _ u' _ s₁ hi₀ hloop
   obtain ⟨st, s₂, hget, kp⟩ := bind_ok k₁
   obtain ⟨hg₁, hg₂⟩ := get_ok hget
   obtain ⟨hp, hs⟩ := pure_ok kp
@@ -97,37 +90,10 @@ theorem drive_inv {v : Nat} {toks : List (Nat × Token)} {r : Report} {s s' : St
   rw [← hs, ← hg₂]
   exact ⟨hi₁, by rw [← hg₁]⟩
 
-theorem consumeVersion_sub {toks toks' : List (Nat × Token)} {v : Nat}
-    (h : consumeVersion toks = .ok (v, toks')) : ∀ x, x ∈ toks' → x ∈ toks := by
-  unfold consumeVersion at h
-  split at h
-  · split at h
-    · cases h
-      intro x hx
-      exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hx)
-    · cases h
-  · cases h
-    exact fun _ hx => hx
-
-theorem covered_tokOk {text : String} {toks : List (Nat × Token)}
-    (hcov : articleCovered text = true) (ht : tokenize text = .ok toks) :
-    ∀ x, x ∈ toks → tokOk x.2 := by
-  unfold articleCovered at hcov
-  rw [ht] at hcov
-  intro x hx
-  have hx' := List.all_eq_true.mp hcov x hx
-  obtain ⟨line, tok⟩ := x
-  cases tok with
-  | num _ => trivial
-  | name _ => trivial
-  | cmd c =>
-    simp only [coveredCmd, Bool.and_eq_true, bne_iff_ne, ne_eq] at hx'
-    exact hx'
-
 /-- Every theorem an accepted article exports is derivable from the axioms
 and definitions it records. -/
 theorem checkText_derivable {text : String} {r : Report}
-    (hcov : articleCovered text = true) (h : checkText text = .ok r) :
+    (h : checkText text = .ok r) :
     ∀ th, th ∈ r.exports →
       Deriv (thAxs th.axioms th.defs) (th.hyps.map eraseTm) (eraseTm th.concl) := by
   unfold checkText at h
@@ -147,8 +113,7 @@ theorem checkText_derivable {text : String} {r : Report}
       | ok r' s' =>
         simp only [hd] at h
         cases h
-        obtain ⟨hi, hexp⟩ := drive_inv empty_inv
-          (fun x hx => covered_tokOk hcov ht x (consumeVersion_sub hv x hx)) hd
+        obtain ⟨hi, hexp⟩ := drive_inv empty_inv hd
         intro th hth
         rw [hexp] at hth
         exact (hi.exports th (List.mem_reverse.mp hth)).deriv
@@ -157,19 +122,19 @@ theorem checkText_derivable {text : String} {r : Report}
 closed class whose members satisfy the axioms and definitions the theorem
 records. -/
 theorem checkText_sound {text : String} {r : Report}
-    (hcov : articleCovered text = true) (h : checkText text = .ok r)
+    (h : checkText text = .ok r)
     {th : Thm} (hth : th ∈ r.exports) (C : MClass)
     (hax : ∀ M, C.mem M → ∀ hs c, (hs, c) ∈ thAxs th.axioms th.defs → SeqTrue M hs c) :
     ∀ M, C.mem M → SeqTrue M (th.hyps.map eraseTm) (eraseTm th.concl) :=
-  deriv_sound C hax (checkText_derivable hcov h th hth)
+  deriv_sound C hax (checkText_derivable h th hth)
 
 /-- An exported theorem with no axioms and no definitions holds in every
 standard model. -/
 theorem checkText_sound_pure {text : String} {r : Report}
-    (hcov : articleCovered text = true) (h : checkText text = .ok r)
+    (h : checkText text = .ok r)
     {th : Thm} (hth : th ∈ r.exports) (hax : th.axioms = []) (hdef : th.defs = [])
     (M : Model) : SeqTrue M (th.hyps.map eraseTm) (eraseTm th.concl) := by
-  have hd := checkText_derivable hcov h th hth
+  have hd := checkText_derivable h th hth
   rw [hax, hdef] at hd
   exact deriv_sound_pure hd M
 
