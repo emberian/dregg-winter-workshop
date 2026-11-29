@@ -172,6 +172,18 @@ pub fn sample_subring_secret(d: usize, rng: &mut Entropy) -> (Vec<Q>, Vec<Q>) {
 /// Encrypts `query` (`len == d`) under `s_conj_slots` (`len == nsec`) in `O_M[Y]/(Y^{ny}+1)`
 /// and projects via `L_0` weights to `(b_l0[0..d], a_weighted[0..nsec])`.
 pub fn connector(s_conj_slots: &[Q], d: usize, query: &[i64], rng: &mut Entropy) -> (Vec<Q>, Vec<Q>) {
+    let (b, a, _) = connector_traced(s_conj_slots, d, query, rng);
+    (b, a)
+}
+
+/// `connector` that also returns the client's effective readout noise `ε_j = L_0(e_j)` for `j < d`: the `W0`
+/// projection of the period-basis noise at `Y^j`, which is minus its `η_0` coefficient (`w0_functional_reads_minus_eta0`).
+pub fn connector_traced(
+    s_conj_slots: &[Q],
+    d: usize,
+    query: &[i64],
+    rng: &mut Entropy,
+) -> (Vec<Q>, Vec<Q>, Vec<i64>) {
     let ny = ny_for(d);
     let nsec = C127_DEG * ny;
     assert_eq!(s_conj_slots.len(), nsec);
@@ -179,12 +191,15 @@ pub fn connector(s_conj_slots: &[Q], d: usize, query: &[i64], rng: &mut Entropy)
 
     let mut a_slots = vec![Q::default(); nsec];
     let mut e_slots = vec![Q::default(); nsec];
+    let mut eps = Vec::with_capacity(d);
     for y in 0..ny {
         let a_per: [Q; C127_DEG] = std::array::from_fn(|_| Q::rand(rng));
-        let e_per: [Q; C127_DEG] = std::array::from_fn(|_| {
-            let noise = (rng.word() & 1) as i64 - (rng.word() & 1) as i64;
-            Q::small(noise)
-        });
+        let e_int: [i64; C127_DEG] =
+            std::array::from_fn(|_| (rng.word() & 1) as i64 - (rng.word() & 1) as i64);
+        if y < d {
+            eps.push(-e_int[0]);
+        }
+        let e_per: [Q; C127_DEG] = std::array::from_fn(|w| Q::small(e_int[w]));
         let asl = period_to_slots_q(&a_per);
         let esl = period_to_slots_q(&e_per);
         for l in 0..C127_DEG {
@@ -208,7 +223,7 @@ pub fn connector(s_conj_slots: &[Q], d: usize, query: &[i64], rng: &mut Entropy)
             a_weighted.push(w0.times(a_slots[base + y]));
         }
     }
-    (b_l0, a_weighted)
+    (b_l0, a_weighted, eps)
 }
 
 /// Local single-custodian matrix contraction over `d` rows of stride `d + nsec`.
@@ -1652,33 +1667,55 @@ mod gate_tests {
         assert_eq!(one, Q::small(1));
     }
 
-    /// End to end over the real connector and contraction: the readout of a state row is
-    /// `Δ <S_i, k> + noise` with `|noise| <= ‖S_i‖_1`, at the largest admissible entries for `d = 256`.
+    /// End to end over the real connector and contraction: the readout of a state row is exactly
+    /// `Δ <S_i, k> + Σ_j S_ij ε_j` for the noise the connector sampled, with `|ε_j| <= 1`. Rows are unit vectors
+    /// and mixed unequal rows at the largest admissible entries for `d = 256`, all against one ciphertext.
     #[test]
-    fn connector_readout_noise_is_bounded_by_the_row_l1_norm() {
+    fn connector_readout_noise_is_the_row_times_the_client_noise() {
         let mut rng = Entropy::open().unwrap();
         let d = 256;
         let (ny, nsec) = (ny_for(d), nsec_for(d));
         let (s_slots, s_conj) = sample_subring_secret(d, &mut rng);
         let big = (1i64 << 17) - 1;
-        for trial in 0..3 {
-            let row: Vec<i64> = (0..d).map(|j| if (j + trial) % 3 == 0 { -big } else { big }).collect();
-            assert!(readout_budget_ok(&row));
-            let k: Vec<i64> = (0..d).map(|j| ((j * 7 + trial) % 5) as i64 - 2).collect();
+        let mut rows: Vec<Vec<i64>> = [0usize, 1, 77, 255]
+            .iter()
+            .map(|&u| (0..d).map(|j| i64::from(j == u)).collect())
+            .collect();
+        rows.push((0..d).map(|j| if j % 3 == 0 { -big } else { big - (j as i64 % 1000) }).collect());
+        rows.push((0..d).map(|j| ((j * 7919) % 200_001) as i64 - 100_000).collect());
+        rows.push((0..d).map(|j| (j as i64 - 128) * 1000).collect());
+        while rows.len() < d {
+            rows.push(vec![0; d]);
+        }
+        let k: Vec<i64> = (0..d).map(|j| ((j * 7) % 5) as i64 - 2).collect();
+        let (b_l0, a_w, eps) = connector_traced(&s_conj, d, &k, &mut rng);
+        assert_eq!(eps.len(), d);
+        assert!(eps.iter().all(|e| e.abs() <= 1));
+        assert!(eps.iter().any(|&e| e != 0), "all-zero noise would make the identity vacuous");
+        let mut matrix = Vec::with_capacity(d * (d + nsec));
+        for row in &rows {
+            assert!(readout_budget_ok(row));
             let v: Vec<Q> = row.iter().map(|&x| Q::small(x)).collect();
-            let mut mrow = v.clone();
+            matrix.extend(v.iter().copied());
             for l in 0..C127_DEG {
-                mrow.extend(negacyclic_sparse(&s_slots[l * ny..(l + 1) * ny], &v));
+                matrix.extend(negacyclic_sparse(&s_slots[l * ny..(l + 1) * ny], &v));
             }
-            let (b_l0, a_w) = connector(&s_conj, d, &k, &mut rng);
-            let matrix: Vec<Q> = (0..d).flat_map(|_| mrow.iter().copied()).collect();
-            let got = contract(&matrix, d, nsec, &b_l0, &a_w)[d - 1];
+        }
+        let got = contract(&matrix, d, nsec, &b_l0, &a_w);
+        for (i, row) in rows.iter().enumerate().take(7) {
             let ip: i64 = row.iter().zip(&k).map(|(a, b)| a * b).sum();
-            let noise = got.minus(Q::small(DELTA as i64 * ip));
-            let n = centred(noise.1);
-            assert_eq!((n.rem_euclid(DELTA as i128)) as u64, noise.0, "noise CRT coordinates disagree");
-            let l1: i128 = row.iter().map(|x| x.unsigned_abs() as i128).sum();
-            assert!(n.abs() <= l1, "noise {n} exceeds row l1 {l1}");
+            let noise: i64 = row.iter().zip(&eps).map(|(a, e)| a * e).sum();
+            assert_eq!(got[i], Q::small(DELTA as i64 * ip + noise), "row {i}");
+            if i < 4 {
+                let u = [0usize, 1, 77, 255][i];
+                assert_eq!(noise, eps[u], "unit row {i} must read exactly eps_{u}");
+            }
+        }
+        // the identity pins the noise coordinate by coordinate: a permuted or sign-flipped eps disagrees
+        let flipped: i64 = rows[5].iter().zip(&eps).map(|(a, e)| -a * e).sum();
+        let ip5: i64 = rows[5].iter().zip(&k).map(|(a, b)| a * b).sum();
+        if flipped != rows[5].iter().zip(&eps).map(|(a, e)| a * e).sum::<i64>() {
+            assert_ne!(got[5], Q::small(DELTA as i64 * ip5 + flipped));
         }
     }
 
@@ -1730,7 +1767,7 @@ mod gate_tests {
         for a in 0..C127_DEG {
             for b in a..C127_DEG {
                 let Some(nc) = structure_constants(omega_p, a, b) else { return false };
-                if nc.iter().any(|x| x.abs() > 14) {
+                if nc.iter().any(|x| x.abs() > 7) {
                     return false;
                 }
                 for l in 0..C127_DEG {
@@ -1765,4 +1802,75 @@ mod gate_tests {
         bad_d[11] = (bad_d[11] + 1) & LOW;
         assert!(!integral_ring_check(&C127_OMEGA_P61, &bad_d));
     }
+
+    /// G1 identification: the `F_p61` table is the index-7 Gaussian-period basis of `Q(ζ_127)`. With `ω` a primitive
+    /// 127th root of unity in `F_p61`, `H = <2>` (order 7) and `g` generating `(Z/127)^* / H` (order 18), slot `l` of
+    /// period `w` is `Σ_{h ∈ H} ω^{g^{l+w} h}`, which is `C127_OMEGA_P61[(l + w) mod 18]`. Returns the `(ω exponent,
+    /// g)` that reproduce the table, if any.
+    fn period_basis_witness(omega_p: &[u64; C127_DEG]) -> Option<(u64, u64)> {
+        assert_eq!((P - 1) % 127, 0);
+        let root = (2u64..).map(|x| pow(x, (P - 1) / 127)).find(|&r| r != 1).unwrap();
+        let powers: Vec<u64> = (0..127).scan(1u64, |acc, _| { let v = *acc; *acc = mul(*acc, root); Some(v) }).collect();
+        let h: Vec<u64> = (0..7).map(|i| (1u64 << i) % 127).collect();
+        for j in 1..127u64 {
+            for g in 2..127u64 {
+                let ok = (0..C127_DEG as u64).all(|k| {
+                    let gk = (0..k).fold(1u64, |a, _| a * g % 127);
+                    let v = h.iter().fold(0u64, |a, &hh| add(a, powers[(j * gk * hh % 127) as usize]));
+                    v == omega_p[k as usize]
+                });
+                if ok {
+                    return Some((j, g));
+                }
+            }
+        }
+        None
+    }
+
+    /// Rank of the circulant slot matrix over `GF(2)`; full rank 18 means the 18 period images are a basis of
+    /// `(Z/2^27)^18` (odd determinant).
+    fn rank_mod2(omega_d: &[u64; C127_DEG]) -> usize {
+        let mut rows: Vec<u32> = (0..C127_DEG)
+            .map(|l| (0..C127_DEG).fold(0u32, |a, c| a | (((omega_d[(l + c) % C127_DEG] & 1) as u32) << c)))
+            .collect();
+        let mut rank = 0;
+        for c in 0..C127_DEG {
+            if let Some(p) = (rank..C127_DEG).find(|&r| rows[r] >> c & 1 == 1) {
+                rows.swap(rank, p);
+                for r in 0..C127_DEG {
+                    if r != rank && rows[r] >> c & 1 == 1 {
+                        rows[r] ^= rows[rank];
+                    }
+                }
+                rank += 1;
+            }
+        }
+        rank
+    }
+
+    /// G1 closes on three facts: the `F_p61` table is the conductor-127 index-7 period basis built from first
+    /// principles, the `Z/2^27` table is a rank-18 basis satisfying the same integer multiplication table
+    /// (`c127_slot_tables_are_one_integral_ring_in_both_coordinates`), and `gcd(2 n_Y, 127) = 1` for every
+    /// dimension the code accepts. Teeth: a perturbed `F_p61` entry has no witness, and a degenerate `Z/2^27`
+    /// table loses rank.
+    #[test]
+    fn c127_tables_are_the_conductor_127_period_ring() {
+        let (j, g) = period_basis_witness(&C127_OMEGA_P61).expect("F_p61 table is not the C_127^(7) period basis");
+        assert!(j % 127 != 0 && g % 127 != 0);
+        assert_eq!(rank_mod2(&C127_OMEGA_D27), C127_DEG);
+        for d in 1..=512usize {
+            let ny = ny_for(d) as u64;
+            assert!(ny.is_power_of_two() && ny >= d as u64);
+            let (mut a, mut b) = (2 * ny, 127u64);
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            assert_eq!(a, 1, "gcd(2 n_Y, 127) at d = {d}");
+        }
+        let mut bad = C127_OMEGA_P61;
+        bad[3] = add(bad[3], 1);
+        assert!(period_basis_witness(&bad).is_none());
+        assert!(rank_mod2(&[C127_OMEGA_D27[0]; C127_DEG]) < C127_DEG);
+    }
+
 }
