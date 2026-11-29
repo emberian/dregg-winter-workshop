@@ -43,6 +43,7 @@ import Dsig.Crypto.AkitaLatticePcs
 import Dsig.Crypto.HalfDimRingSwitch
 import Dsig.Crypto.BitzMaskedRound
 import Dsig.Crypto.ZkSumcheckChar2
+import Dsig.Crypto.BitzZkGkr
 import Dsig.Crypto.OuterWrap
 import Dsig.Attacks.PaperAttacksAndDefenses
 import Dsig.Ir.LogUpBridge
