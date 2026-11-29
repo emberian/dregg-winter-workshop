@@ -124,7 +124,7 @@ theorem ruleDefineTypeOp_rel {s s' : Store} {name absN repN : OTName} {tyvars : 
   have hse' := hse.symm
   subst hse'
   try dsimp only at k₃
-  obtain ⟨_, k₄⟩ := ite_throw_ok k₃
+  obtain ⟨hpv, k₄⟩ := ite_throw_ok k₃
   obtain ⟨⟨rTy, cod⟩, s₃, hda, k₅⟩ := bind_ok k₄
   obtain ⟨hse, hpty⟩ := destArrow_rel hda
   subst hse
@@ -236,24 +236,44 @@ theorem ruleDefineTypeOp_rel {s s' : Store} {name absN repN : OTName} {tyvars : 
   have hrTyB : tyImage s₁₀ rTy := e₀₁₀.ty _ hrTy
   have habsB : TmIn s₁₀ [] absTm := habsIn.mono e₁₀
   have t₁B := t₁.mono e₀₁₀
+  have twf : TdefWF p tyvars := by
+    have hcodE : eraseTy cod = boolAt 0 := by rw [hcod, eraseTy_bool_kind hbk]
+    have hw : Nonempty (Wt [] (eraseTm p) (arrowAt 0 (firstArg (eraseTm p).typeOf) (boolAt 0))) := by
+      obtain ⟨w⟩ := hpin.2
+      rw [eraseTy_arrow_kind hpty, hcodE, ← hfa] at w
+      exact ⟨w⟩
+    have hsub : ∀ n, (collectTyVarsTm p).contains n = true → n ∈ tyvars := by
+      intro n hn
+      have hall : ((collectTyVarsTm p).all fun v => tyvars.contains v) = true := by
+        simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at hpv
+        exact hpv.2
+      have := Std.HashSet.all_eq_true_iff_forall_mem.mp hall n (Std.HashSet.mem_iff_contains.mpr hn)
+      simpa using this
+    have hin : TyIn (fun v => v ∈ tyvars) (eraseTm p) :=
+      tyIn_erase p ((collectTyVarsTm_complete hs hpin.1).mono hsub)
+    refine ⟨hw, hin, ?_⟩
+    obtain ⟨w⟩ := hw
+    have := wt_tyVars (fun v => v ∈ tyvars) w hin (fun _ h => by cases h)
+    simp only [arrowAt, tyVarsAll, tyVarsAllList] at this
+    exact this.1
   have hdefsB : ∀ d, d ∈ mergeDefs th.defs [DefTag.tdef name absN repN tyvars p] →
       DefOk s₁₀ d := by
     intro d hd
     cases (mergeDefs_mem hs₁₀ t₁B.defs (fun x hx => by
       simp only [List.mem_singleton] at hx
       subst hx
-      exact hpB.1) d).mp hd with
+      exact ⟨hpB.1, twf⟩) d).mp hd with
     | inl h' => exact t₁B.defs d h'
     | inr h' =>
       simp only [List.mem_singleton] at h'
       subst h'
-      exact hpB.1
+      exact ⟨hpB.1, twf⟩
   have htagmem : DefTag.tdef name absN repN tyvars p ∈
       mergeDefs th.defs [DefTag.tdef name absN repN tyvars p] :=
     (mergeDefs_mem hs₁₀ t₁B.defs (fun x hx => by
       simp only [List.mem_singleton] at hx
       subst hx
-      exact hpB.1) _).mpr (Or.inr List.mem_cons_self)
+      exact ⟨hpB.1, twf⟩) _).mpr (Or.inr List.mem_cons_self)
   -- abs (rep a) = a
   obtain ⟨aVar, s₁₁, haVar, k₁₅⟩ := bind_ok k₁₄
   obtain ⟨hs₁₁, e₁₁, haVarIn, haVark⟩ := mkFvar_rel hs₁₀ haTyB haVar

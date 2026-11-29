@@ -80,6 +80,14 @@ def CdefWF (rhs : Term) : Prop :=
   closedTm (eraseTm rhs) ∧ Nonempty (Wt [] (eraseTm rhs) (eraseTy rhs.typeOf)) ∧
     ∀ P : String → Prop, tyVarsAll P (eraseTy rhs.typeOf) → TyIn P (eraseTm rhs)
 
+/-- What `defineTypeOp` checks about its predicate, on the erased term: it is
+a well-typed predicate on its representing type, and its type variables,
+and so its representing type's, are among the listed ones. -/
+def TdefWF (pred : Term) (vs : List String) : Prop :=
+  Nonempty (Wt [] (eraseTm pred) (arrowAt 0 (firstArg (eraseTm pred).typeOf) (boolAt 0))) ∧
+    TyIn (fun v => v ∈ vs) (eraseTm pred) ∧
+    tyVarsAll (fun v => v ∈ vs) (firstArg (eraseTm pred).typeOf)
+
 /-- The generic type of a constant, on erased provenances. -/
 def genTyE (name : OTName) : CProv → Option HolType
   | .def r => some r.typeOf
