@@ -196,6 +196,47 @@ should be assumed to work for GeneralFp columns.
 * **Higher rank on `A1` / `A2`.** Rank 25 for bit columns at the present norms. The tier
   commitments are no longer sent, but they are in the witness, which grows in proportion.
 
+## The 64 KiB target: where the floor is
+
+The checkpointed GKR (`WrapParams::checkpointed`, 12 layers over twice the instances) halves the
+inner transcript at the cost of a committed table twice as large:
+
+| permutations | 24-layer wrap | 12-layer wrap | GKR | lattice opening |
+|---|---|---|---|---|
+| 2^8 | 252.1 | 232.2 KiB | 60.0 -> 31.1 | 174.1 -> 182.5 |
+| 2^9 | 263.0 | 253.8 | 61.9 -> 32.0 | 182.5 -> 202.5 |
+| 2^10 | 286.9 | 265.8 | 63.8 -> 32.9 | 203.7 -> 212.8 |
+
+After that the opening is 80% of the proof, and the two remaining levers named in the brief do
+not move it.
+
+**Recursion over the GKR transcript does not pay at these sizes.** Measured with
+`--example gkr_verifier_ops` (operation counters, one thread), the 12-layer verifier at 2^8
+permutations performs 132,338 `GF(2^320)` multiplications (1,985,130 carryless 64-bit products)
+and 1,125 `Keccak-p[1600, 12]` permutations of transcript hashing, to check a 31.8 KB transcript;
+the 24-layer verifier performs twice that. A recursive proof has to commit at least the
+multiplication operands: about `4 * 10^5` elements of 320 bits, `1.3 * 10^8` bits, which is 128
+times the 2^20-bit table the wrap opens today and outside the largest `AkitaShape` (2^26 bits).
+Arithmetizing over Fp61 instead costs thousands of constraints per `GF(2^64)` product. The
+recursion would replace 31 KiB of transcript by an opening of a much larger table. It becomes
+worth building only when the outer opening is small and grows slowly with the table, which is
+the next point.
+
+**A hiding layer for the guardrail turn does not reach 64 KiB either.** The turn proof is 97.6%
+WHIR openings (1,373 of 1,407 KiB, measured). One opening of its four oracles stacked would be
+about 210 to 240 KiB at today's opening size. Hiding needs a masked opening sumcheck, masked tier
+evaluations, and a final LaBRADOR witness that is flooded or rejection-sampled; flooding raises
+the final norm by roughly `2^40` and the rank with it. That is a redesign of the opening, which
+is on hold, and it would buy a factor of six on the turn, not a 64 KiB proof.
+
+**The floor is the opening.** By the model in the next section, one Akita / LaBRADOR opening over
+the 61-bit modulus does not go below about 110 KiB even with a field ring and outer commitments:
+every ring element is 534 bytes. A proof under 64 KiB therefore needs an outer layer over a
+smaller modulus that proves the verifier of the Fp61 statement, which is a recursion; and that
+recursion, unlike one over the GKR transcript, removes the opening rather than adding to it. The
+order that follows: decide the ring (next section), then the small-modulus outer layer, then
+recursion of the inner verifier into it. None of these is started.
+
 ## Proposal: the cyclotomic ring `Phi_71`, a field modulo p61
 
 Not implemented. The question this answers is whether one ring change removes findings 1 and 2,
