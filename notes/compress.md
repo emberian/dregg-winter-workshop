@@ -77,7 +77,12 @@ Where the lattice opening's bytes go at 2^8 permutations (174.1 KiB):
 One rank-12 commitment over `R_p61` is 5.72 KiB and one ring element 0.48 KiB; a LaBRADOR round
 that halves the witness costs 32.2 KiB.
 
-Times, milliseconds:
+Times, milliseconds, on the laptop (12 cores, 8 performance). The load during these runs was
+not recorded. The machine is shared with other lanes' builds and provers: its load average was
+177 to 221 when this paragraph was written, so the figures are from a contended machine and are
+upper bounds, not a measurement of the code alone. A rerun on the otherwise idle build box with
+`-C target-cpu=native` is requested; its results replace these when they come back.
+
 
 | permutations | threads | prove (wrap) | prove (BinPcs) | verify (wrap) | verify (BinPcs) |
 |---|---|---|---|---|---|
