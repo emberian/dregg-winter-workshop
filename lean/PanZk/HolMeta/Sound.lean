@@ -345,8 +345,9 @@ Also not proved here:
   `deductAntisym_sound` assumes the two conclusions do.
 * The bridge from `checkText` to `Deriv`. The derivation above joins
   hypotheses with `++` and compares the `eqMp` side by term equality. The
-  checker uses `unionHyps` and interned ids. `InternInv` is stated and not
-  proved, so those are not yet the same.
+  checker uses `unionHyps` and interned ids. `InternInv` holds of the empty
+  store and is preserved by `internTm` and `internTy`. The other kernel
+  steps are not shown to preserve it, so those are not yet the same.
 * Henkin completeness, relative to general models.
 -/
 
