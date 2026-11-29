@@ -46,13 +46,13 @@ Fixed in the code this run executes:
 - **Integer masks.** Every remaining integer mask has at least `40` bits of statistical slack. The decryption `r_lo` mask is now `96` bits (`49` bits of slack; previously `2^-5.7`).
 - **Winning-tile proof.** The redundant `B61Ext5` sub-tile sumcheck and the `q_sub` quotients are deleted. The proof is the `16 x 16` residue sub-tile, the two committed `16 x r` strips and their Merkle paths (CBOR v2, `5,354–5,418 B` at `r = 128`). The verifier recomputes the noised strips and the exact integer sub-tile in `O(r^2)`, so the proof is `O(r)` bytes and not succinct.
 
-Open issues:
+Open issues (this single-process path; the 3-process Bonsai path's status is in `notes/bonsai27b-3proc-malicious.md`):
 
 - One process, a trusted dealer for keys and correlated randomness, no party views (above).
 - `|SiLU(gate) * up| < 512` is an unchecked precondition of the Hadamard rescale.
 - The message window of the distributed decryption is a constant, not a runtime range proof.
-- The `DPF` check verifies only that the two evaluated vectors sum to `1`; it does not verify a unit vector at the right position.
-- MACs cover only the spline zero-checks; `RMSNorm` squares, the Hadamard step, rescales, encryption and decryption are unauthenticated.
+- The `DPF` check of the `4096`-bucket linear splines (the `v1` `SiLU` and the `RMSNorm` `rsqrt` of both paths) verifies only that the two evaluated vectors sum to `1`; it does not verify a unit vector at the right position. The `v2` quadratic `SiLU` now uses the vector-payload spline with the batched one-hot check (`eval_vec_spline_layer_3pc`, same 22-bit ring layout and `Q46` output, `crates/dark-nonlin/tests/vec_quad_silu_layout.rs`). The `v2` result file has not been regenerated since that change (the run needs the `Qwen3.5-0.8B-Base` checkpoint). Even the one-hot check does not bind the point and payload to the dealer's mask.
+- MACs cover only the spline zero-checks; `RMSNorm` squares, the Hadamard step, rescales, encryption and decryption are unauthenticated here. The 3-process Bonsai path authenticates every `Fp61` step of its block (squares, products, linear maps, openings, client input and output), but not the internals of its nonlinear gates or Mode B encryption and decryption.
 - The worst-case noise bound (`tier1_6plane_rns_zero_worstcase_failure_k4096`) covers single-key encryption with `|e| <= 1` and `INT8` plaintexts. For the 3-custodian path (`|e| <= 3`), `lean/Hfhss/ThreeCustodianNoise.lean` proves the joint rounding exact for every dealer pad when `3 * 127 * K < Delta / 4`, i.e. `K <= 688` at `Delta = 2^20`, and refutes it at `K = 689` with a concrete noise vector. The gate/up (`K = 1024`) and down (`K = 3584`) projections are therefore not worst-case correct; they rely on the `2^-64` Hoeffding guard. `Delta = 2^21` / `2^23` would cover them, with message windows `+-20,874,497` / `+-5,218,624` that no range proof enforces (`notes/dealer-free-3custodian.md`).
 - The `GGM` tree of the `DPF` uses `TurboSHAKE128`; the mask and challenge streams use `TurboSHAKE256`.
 
