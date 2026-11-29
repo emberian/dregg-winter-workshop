@@ -1,0 +1,737 @@
+{
+ "gap_limits": {
+  "primal_beta": 2,
+  "dual": 0.45,
+  "hybrid_classical": 2.6,
+  "hybrid_quantum": 5.4
+ },
+ "ring_gap_limits": {
+  "primal_beta": 2,
+  "dual": 0.4,
+  "hybrid_classical": 5.2,
+  "hybrid_quantum": 8.2
+ },
+ "rows": [
+  {
+   "row": "pt6n2560Joint",
+   "model": "classical",
+   "n": 2560,
+   "log2_q": 47.315238118203624,
+   "honest_shares": 3,
+   "lean": {
+    "primal_beta": 527,
+    "dual_bits": 153.3,
+    "hybrid_bits": 151.2
+   },
+   "python": {
+    "primal_beta": 527,
+    "dual_bits": 153.59199999999998,
+    "hybrid_bits": 152.28803429739023
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "pt6n2560Joint",
+   "model": "quantum",
+   "n": 2560,
+   "log2_q": 47.315238118203624,
+   "honest_shares": 3,
+   "lean": {
+    "primal_beta": 527,
+    "dual_bits": 139.1,
+    "hybrid_bits": 135.7
+   },
+   "python": {
+    "primal_beta": 527,
+    "dual_bits": 139.39000000000001,
+    "hybrid_bits": 137.59058316912805
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "q5n2048Joint",
+   "model": "classical",
+   "n": 2048,
+   "log2_q": 39.48868963091271,
+   "honest_shares": 3,
+   "lean": {
+    "primal_beta": 495,
+    "dual_bits": 143.9,
+    "hybrid_bits": 141.6
+   },
+   "python": {
+    "primal_beta": 495,
+    "dual_bits": 144.248,
+    "hybrid_bits": 142.83654432932542
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "q5n2048Joint",
+   "model": "quantum",
+   "n": 2048,
+   "log2_q": 39.48868963091271,
+   "honest_shares": 3,
+   "lean": {
+    "primal_beta": 495,
+    "dual_bits": 130.6,
+    "hybrid_bits": 126.9
+   },
+   "python": {
+    "primal_beta": 495,
+    "dual_bits": 130.91,
+    "hybrid_bits": 128.95934028273683
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "planes1",
+   "model": "classical",
+   "n": 2048,
+   "log2_q": 7.971543553950772,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 439,
+    "dual_bits": 128.0,
+    "hybrid_bits": 128.0
+   },
+   "python": {
+    "primal_beta": 2394,
+    "dual_bits": 692.6239999999999,
+    "hybrid_bits": 655.3146557316504
+   },
+   "stated_at_target_only": true
+  },
+  {
+   "row": "planes1",
+   "model": "quantum",
+   "n": 2048,
+   "log2_q": 7.971543553950772,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 484,
+    "dual_bits": 128.0,
+    "hybrid_bits": 128.0
+   },
+   "python": {
+    "primal_beta": 2394,
+    "dual_bits": 628.58,
+    "hybrid_bits": 561.0191345178
+   },
+   "stated_at_target_only": true
+  },
+  {
+   "row": "planes2",
+   "model": "classical",
+   "n": 2048,
+   "log2_q": 15.884432890180733,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 439,
+    "dual_bits": 128.0,
+    "hybrid_bits": 128.0
+   },
+   "python": {
+    "primal_beta": 1362,
+    "dual_bits": 395.368,
+    "hybrid_bits": 382.7955389590054
+   },
+   "stated_at_target_only": true
+  },
+  {
+   "row": "planes2",
+   "model": "quantum",
+   "n": 2048,
+   "log2_q": 15.884432890180733,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 484,
+    "dual_bits": 128.0,
+    "hybrid_bits": 128.0
+   },
+   "python": {
+    "primal_beta": 1362,
+    "dual_bits": 358.81,
+    "hybrid_bits": 335.8016944547755
+   },
+   "stated_at_target_only": true
+  },
+  {
+   "row": "planes3",
+   "model": "classical",
+   "n": 2048,
+   "log2_q": 23.78529969816148,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 439,
+    "dual_bits": 128.0,
+    "hybrid_bits": 128.0
+   },
+   "python": {
+    "primal_beta": 894,
+    "dual_bits": 259.88,
+    "hybrid_bits": 254.41355119568775
+   },
+   "stated_at_target_only": true
+  },
+  {
+   "row": "planes3",
+   "model": "quantum",
+   "n": 2048,
+   "log2_q": 23.78529969816148,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 484,
+    "dual_bits": 128.0,
+    "hybrid_bits": 128.0
+   },
+   "python": {
+    "primal_beta": 894,
+    "dual_bits": 235.85000000000002,
+    "hybrid_bits": 226.4031170232843
+   },
+   "stated_at_target_only": true
+  },
+  {
+   "row": "planes4",
+   "model": "classical",
+   "n": 2048,
+   "log2_q": 31.649485842815764,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 439,
+    "dual_bits": 128.0,
+    "hybrid_bits": 128.0
+   },
+   "python": {
+    "primal_beta": 640,
+    "dual_bits": 186.296,
+    "hybrid_bits": 183.622475189538
+   },
+   "stated_at_target_only": true
+  },
+  {
+   "row": "planes4",
+   "model": "quantum",
+   "n": 2048,
+   "log2_q": 31.649485842815764,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 484,
+    "dual_bits": 128.0,
+    "hybrid_bits": 128.0
+   },
+   "python": {
+    "primal_beta": 640,
+    "dual_bits": 169.07000000000002,
+    "hybrid_bits": 164.7024807430899
+   },
+   "stated_at_target_only": true
+  },
+  {
+   "row": "planes5",
+   "model": "classical",
+   "n": 2048,
+   "log2_q": 39.48868963091271,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 485,
+    "dual_bits": 141.0,
+    "hybrid_bits": 138.4
+   },
+   "python": {
+    "primal_beta": 485,
+    "dual_bits": 141.328,
+    "hybrid_bits": 139.72954322445108
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "planes5",
+   "model": "quantum",
+   "n": 2048,
+   "log2_q": 39.48868963091271,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 485,
+    "dual_bits": 127.9,
+    "hybrid_bits": 123.3
+   },
+   "python": {
+    "primal_beta": 485,
+    "dual_bits": 128.26000000000002,
+    "hybrid_bits": 125.93358474642655
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "planes6",
+   "model": "classical",
+   "n": 2560,
+   "log2_q": 47.315238118203624,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 518,
+    "dual_bits": 150.6,
+    "hybrid_bits": 148.3
+   },
+   "python": {
+    "primal_beta": 518,
+    "dual_bits": 150.672,
+    "hybrid_bits": 149.5482901108424
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "planes6",
+   "model": "quantum",
+   "n": 2560,
+   "log2_q": 47.315238118203624,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 518,
+    "dual_bits": 136.7,
+    "hybrid_bits": 132.2
+   },
+   "python": {
+    "primal_beta": 518,
+    "dual_bits": 136.74,
+    "hybrid_bits": 134.83560167193298
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "planes7",
+   "model": "classical",
+   "n": 3072,
+   "log2_q": 55.11613801812393,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 543,
+    "dual_bits": 157.9,
+    "hybrid_bits": 155.9
+   },
+   "python": {
+    "primal_beta": 543,
+    "dual_bits": 158.26399999999998,
+    "hybrid_bits": 157.017681180229
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "planes7",
+   "model": "quantum",
+   "n": 3072,
+   "log2_q": 55.11613801812393,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 543,
+    "dual_bits": 143.3,
+    "hybrid_bits": 139.1
+   },
+   "python": {
+    "primal_beta": 543,
+    "dual_bits": 143.63,
+    "hybrid_bits": 141.60010553320527
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "planes8",
+   "model": "classical",
+   "n": 3584,
+   "log2_q": 62.83723720683111,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 563,
+    "dual_bits": 163.8,
+    "hybrid_bits": 161.7
+   },
+   "python": {
+    "primal_beta": 563,
+    "dual_bits": 164.10399999999998,
+    "hybrid_bits": 162.94769636326143
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "planes8",
+   "model": "quantum",
+   "n": 3584,
+   "log2_q": 62.83723720683111,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 563,
+    "dual_bits": 148.6,
+    "hybrid_bits": 144.6
+   },
+   "python": {
+    "primal_beta": 563,
+    "dual_bits": 148.93,
+    "hybrid_bits": 146.9894912916975
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "planes9",
+   "model": "classical",
+   "n": 4096,
+   "log2_q": 70.47386182737476,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 580,
+    "dual_bits": 168.7,
+    "hybrid_bits": 167.0
+   },
+   "python": {
+    "primal_beta": 580,
+    "dual_bits": 168.77599999999998,
+    "hybrid_bits": 167.8638104815399
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "planes9",
+   "model": "quantum",
+   "n": 4096,
+   "log2_q": 70.47386182737476,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 580,
+    "dual_bits": 153.1,
+    "hybrid_bits": 149.4
+   },
+   "python": {
+    "primal_beta": 580,
+    "dual_bits": 153.17000000000002,
+    "hybrid_bits": 151.6417250525016
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "pt6n2560TwoCorrupt",
+   "model": "classical",
+   "n": 2560,
+   "log2_q": 47.315238118203624,
+   "honest_shares": 1,
+   "lean": {
+    "primal_beta": 504,
+    "dual_bits": 146.5,
+    "hybrid_bits": 142.7
+   },
+   "python": {
+    "primal_beta": 504,
+    "dual_bits": 146.584,
+    "hybrid_bits": 144.90528946278533
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "pt6n2560TwoCorrupt",
+   "model": "quantum",
+   "n": 2560,
+   "log2_q": 47.315238118203624,
+   "honest_shares": 1,
+   "lean": {
+    "primal_beta": 504,
+    "dual_bits": 133.0,
+    "hybrid_bits": 124.5
+   },
+   "python": {
+    "primal_beta": 504,
+    "dual_bits": 133.03,
+    "hybrid_bits": 129.32176060629234
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "q5n2048TwoCorrupt",
+   "model": "classical",
+   "n": 2048,
+   "log2_q": 39.48868963091271,
+   "honest_shares": 1,
+   "lean": {
+    "primal_beta": 469,
+    "dual_bits": 136.3,
+    "hybrid_bits": 132.2
+   },
+   "python": {
+    "primal_beta": 469,
+    "dual_bits": 136.65599999999998,
+    "hybrid_bits": 134.594176827956
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "q5n2048TwoCorrupt",
+   "model": "quantum",
+   "n": 2048,
+   "log2_q": 39.48868963091271,
+   "honest_shares": 1,
+   "lean": {
+    "primal_beta": 469,
+    "dual_bits": 123.7,
+    "hybrid_bits": 114.8
+   },
+   "python": {
+    "primal_beta": 469,
+    "dual_bits": 124.02000000000001,
+    "hybrid_bits": 119.94156416698704
+   },
+   "stated_at_target_only": false
+  },
+  {
+   "row": "tmhssN2304",
+   "model": "classical",
+   "n": 2304,
+   "log2_q": 87.98868468677216,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 182,
+    "dual_bits": 53.1,
+    "hybrid_bits": 52.5
+   },
+   "python": {
+    "primal_beta": 182,
+    "dual_bits": 53.144,
+    "hybrid_bits": 53.15400546915513
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tmhssN2304",
+   "model": "quantum",
+   "n": 2304,
+   "log2_q": 87.98868468677216,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 182,
+    "dual_bits": 46.7,
+    "hybrid_bits": 46.0
+   },
+   "python": {
+    "primal_beta": 182,
+    "dual_bits": 46.774,
+    "hybrid_bits": 46.366492370535305
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tmhssN4608",
+   "model": "classical",
+   "n": 4608,
+   "log2_q": 87.98868468677216,
+   "aut": 4608,
+   "lean": {
+    "primal_beta": 506,
+    "dual_bits": 147.7,
+    "hybrid_bits": 146.0
+   },
+   "python": {
+    "primal_beta": 506,
+    "dual_bits": 147.75199999999998,
+    "hybrid_bits": 146.5943609119508
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tmhssN4608",
+   "model": "quantum",
+   "n": 4608,
+   "log2_q": 87.98868468677216,
+   "aut": 4608,
+   "lean": {
+    "primal_beta": 506,
+    "dual_bits": 130.0,
+    "hybrid_bits": 127.4
+   },
+   "python": {
+    "primal_beta": 506,
+    "dual_bits": 130.042,
+    "hybrid_bits": 128.24973702917808
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tier2RingFhe",
+   "model": "classical",
+   "n": 4608,
+   "log2_q": 60.98868468677217,
+   "aut": 4608,
+   "lean": {
+    "primal_beta": 853,
+    "dual_bits": 248.7,
+    "hybrid_bits": 244.9
+   },
+   "python": {
+    "primal_beta": 854,
+    "dual_bits": 248.784,
+    "hybrid_bits": 245.8742778079515
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tier2RingFhe",
+   "model": "quantum",
+   "n": 4608,
+   "log2_q": 60.98868468677217,
+   "aut": 4608,
+   "lean": {
+    "primal_beta": 853,
+    "dual_bits": 218.9,
+    "hybrid_bits": 212.2
+   },
+   "python": {
+    "primal_beta": 854,
+    "dual_bits": 218.964,
+    "hybrid_bits": 213.84430361520086
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "bonsai4Plane",
+   "model": "classical",
+   "n": 2304,
+   "log2_q": 31.79092424735536,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 749,
+    "dual_bits": 218.1,
+    "hybrid_bits": 212.2
+   },
+   "python": {
+    "primal_beta": 749,
+    "dual_bits": 218.416,
+    "hybrid_bits": 213.56323152645382
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "bonsai4Plane",
+   "model": "quantum",
+   "n": 2304,
+   "log2_q": 31.79092424735536,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 749,
+    "dual_bits": 191.9,
+    "hybrid_bits": 182.2
+   },
+   "python": {
+    "primal_beta": 749,
+    "dual_bits": 192.23600000000002,
+    "hybrid_bits": 184.58323471586462
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tier1Joint",
+   "model": "classical",
+   "n": 2304,
+   "log2_q": 47.315238118203624,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 453,
+    "dual_bits": 131.9,
+    "hybrid_bits": 129.2
+   },
+   "python": {
+    "primal_beta": 453,
+    "dual_bits": 131.98399999999998,
+    "hybrid_bits": 130.81059205203286
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tier1Joint",
+   "model": "quantum",
+   "n": 2304,
+   "log2_q": 47.315238118203624,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 453,
+    "dual_bits": 116.1,
+    "hybrid_bits": 111.7
+   },
+   "python": {
+    "primal_beta": 453,
+    "dual_bits": 116.164,
+    "hybrid_bits": 114.28103251156902
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tier1OneCorrupt",
+   "model": "classical",
+   "n": 2304,
+   "log2_q": 47.315238118203624,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 445,
+    "dual_bits": 129.9,
+    "hybrid_bits": 126.1
+   },
+   "python": {
+    "primal_beta": 446,
+    "dual_bits": 130.232,
+    "hybrid_bits": 128.13715564167387
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tier1OneCorrupt",
+   "model": "quantum",
+   "n": 2304,
+   "log2_q": 47.315238118203624,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 445,
+    "dual_bits": 114.3,
+    "hybrid_bits": 107.6
+   },
+   "python": {
+    "primal_beta": 446,
+    "dual_bits": 114.622,
+    "hybrid_bits": 111.73156095613695
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tier1TwoCorrupt",
+   "model": "classical",
+   "n": 2304,
+   "log2_q": 47.315238118203624,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 433,
+    "dual_bits": 126.1,
+    "hybrid_bits": 118.8
+   },
+   "python": {
+    "primal_beta": 433,
+    "dual_bits": 126.14399999999999,
+    "hybrid_bits": 123.68504418177628
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tier1TwoCorrupt",
+   "model": "quantum",
+   "n": 2304,
+   "log2_q": 47.315238118203624,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 433,
+    "dual_bits": 111.0,
+    "hybrid_bits": 98.4
+   },
+   "python": {
+    "primal_beta": 433,
+    "dual_bits": 111.024,
+    "hybrid_bits": 106.06193294449555
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  }
+ ],
+ "failures": []
+}
