@@ -14,8 +14,9 @@ Per layer the protocol reveals, besides masked sumcheck transcripts,
 
 `layerTriple` is that map. `layer_mask_bijection`: if `κ` and `x*_w - y*_w` are invertible, the
 translation `(a, b, c) ↦ (a + da, b + db, c + dc)` (explicit in `layerShift`) sends the triple of
-true children `(V0, V1)` to the triple of any other `(V0', V1')`, and has an explicit inverse, so
-under uniform `(a, b, c)` the triple is distributed independently of the witness. The layer's
+true children `(V0, V1)` to the triple of any other `(V0', V1')`. `layer_triple_bijective`: for
+fixed children the map `(a, b, c) ↦ (A, B, C)` is a bijection of `F^3` (explicit preimage
+`layerPreimage`, and injective), so under uniform `(a, b, c)` the triple is uniform. The layer's
 masked sumcheck has claim `A_{m-1} + λ (A_{m-1} + B_{m-1})` and final value
 `eq(z, y*) (A B + κ_{m-1} C_{m-1})`, functions of the triples and the coins, so
 `Dsig.Crypto.ZkSumcheckChar2.char2_masked_sumcheck_simulator_bijection` applies to it with the
@@ -54,21 +55,49 @@ def layerShift (kinv sinv yw x0 V0 V1 V0' V1' : F) : F × F × F :=
 
 theorem layer_mask_bijection (κ kinv yw x0 xw sinv V0 V1 V0' V1' : F)
     (hk : κ * kinv = 1) (hs : (xw - yw) * sinv = 1) :
-    (∀ a b c : F,
+    ∀ a b c : F,
       layerTriple κ yw x0 xw V0 V1 a b c =
         layerTriple κ yw x0 xw V0' V1'
           (a + (layerShift kinv sinv yw x0 V0 V1 V0' V1').1)
           (b + (layerShift kinv sinv yw x0 V0 V1 V0' V1').2.1)
-          (c + (layerShift kinv sinv yw x0 V0 V1 V0' V1').2.2)) ∧
-    (∀ a b c : F,
-      (a + (layerShift kinv sinv yw x0 V0 V1 V0' V1').1 - (layerShift kinv sinv yw x0 V0 V1 V0' V1').1,
-       b + (layerShift kinv sinv yw x0 V0 V1 V0' V1').2.1 - (layerShift kinv sinv yw x0 V0 V1 V0' V1').2.1,
-       c + (layerShift kinv sinv yw x0 V0 V1 V0' V1').2.2 - (layerShift kinv sinv yw x0 V0 V1 V0' V1').2.2) =
-        (a, b, c)) := by
-  refine ⟨fun a b c => ?_, fun a b c => ?_⟩
-  · simp only [layerTriple, layerShift, Prod.mk.injEq]
+          (c + (layerShift kinv sinv yw x0 V0 V1 V0' V1').2.2) := by
+  intro a b c
+  simp only [layerTriple, layerShift, Prod.mk.injEq]
+  refine ⟨?_, ?_, ?_⟩ <;> grind
+
+/-- The mask that produces a given triple. -/
+def layerPreimage (kinv sinv yw x0 V0 V1 A B C : F) : F × F × F :=
+  let u := kinv * (A - V0)
+  let v := kinv * (B - V1)
+  let c := (C - u - (v - u) * x0) * sinv
+  (u - c * yw, v - u, c)
+
+/-- For fixed true children the triple map is a bijection of `F^3`: every triple has the
+explicit preimage `layerPreimage`, and two masks with the same triple are equal. Under a uniform
+mask the revealed triple is therefore uniform, whatever the witness. -/
+theorem layer_triple_bijective (κ kinv yw x0 xw sinv V0 V1 : F)
+    (hk : κ * kinv = 1) (hs : (xw - yw) * sinv = 1) :
+    (∀ A B C : F,
+      layerTriple κ yw x0 xw V0 V1 (layerPreimage kinv sinv yw x0 V0 V1 A B C).1
+        (layerPreimage kinv sinv yw x0 V0 V1 A B C).2.1 (layerPreimage kinv sinv yw x0 V0 V1 A B C).2.2 =
+        (A, B, C)) ∧
+    (∀ a b c a' b' c' : F,
+      layerTriple κ yw x0 xw V0 V1 a b c = layerTriple κ yw x0 xw V0 V1 a' b' c' →
+        a = a' ∧ b = b' ∧ c = c') := by
+  refine ⟨fun A B C => ?_, fun a b c a' b' c' h => ?_⟩
+  · simp only [layerTriple, layerPreimage, Prod.mk.injEq]
     refine ⟨?_, ?_, ?_⟩ <;> grind
-  · simp only [Prod.mk.injEq]; refine ⟨?_, ?_, ?_⟩ <;> grind
+  · simp only [layerTriple, Prod.mk.injEq] at h
+    obtain ⟨h1, h2, h3⟩ := h
+    have e1 : a + c * yw = a' + c' * yw := by
+      have := congrArg (· * kinv) h1; grind
+    have e2 : b = b' := by
+      have := congrArg (· * kinv) h2; grind
+    have e3 : c = c' := by
+      have hx : (c - c') * (xw - yw) = 0 := by grind
+      have := congrArg (· * sinv) hx; grind
+    refine ⟨?_, e2, e3⟩
+    rw [e3] at e1; grind
 
 theorem vanish_bool (h2 : (2 : F) = 0) (x : F) (hx : x = 0 ∨ x = 1) : x * (1 + x) = 0 := by
   rcases hx with rfl | rfl <;> grind
