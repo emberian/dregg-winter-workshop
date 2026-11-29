@@ -12,11 +12,11 @@ def fixClock (old new : PanState) : PanState := {new with clock := min old.clock
 
 instance : Nonempty Shape := ⟨.One⟩
 
-partial def shapeOf : Value → Shape
+def shapeOf : Value → Shape
   | .Val (.Word _) => .One
   | .Struct values => .Comb (values.map shapeOf)
 
-partial def sizeOfShape : Shape → Nat
+def sizeOfShape : Shape → Nat
   | .One => 1
   | .Comb shapes => shapes.foldl (fun total shape => total + sizeOfShape shape) 0
 
@@ -24,7 +24,7 @@ def asWord : Value → Option Word
   | .Val (.Word w) => some w
   | .Struct _ => none
 
-partial def flatten : Value → List WordLab
+def flatten : Value → List WordLab
   | .Val value => [value]
   | .Struct values => values.foldr (fun value rest => flatten value ++ rest) []
 
@@ -59,7 +59,7 @@ def lookupCode (code : List (Name × Function)) (name : Name) (args : List Value
   else
     none
 
-partial def memLoad (shape : Shape) (addr : Word) (memaddrs : List Word)
+def memLoad (shape : Shape) (addr : Word) (memaddrs : List Word)
     (memory : List (Word × WordLab)) : Option Value :=
   match shape with
   | .One => do
@@ -85,14 +85,14 @@ def memStores (addr : Word) (values : List WordLab) (memaddrs : List Word)
     memStores (addr + 8) rest memaddrs updated
 
 mutual
-partial def evalList (s : PanState) : List Exp → Option (List Value)
+def evalList (s : PanState) : List Exp → Option (List Value)
   | [] => some []
   | e :: es => do
     let value ← eval s e
     let values ← evalList s es
     some (value :: values)
 
-partial def eval (s : PanState) (e : Exp) : Option Value :=
+def eval (s : PanState) (e : Exp) : Option Value :=
   match e with
   | .Const w => some (valWord w)
   | .Var kind name => lookupKVar kind name s
@@ -146,7 +146,7 @@ partial def eval (s : PanState) (e : Exp) : Option Value :=
   | .BytesInWord => some (valWord 8)
 end
 
-partial def evaluate (prog : Prog) (s : PanState) : EvalResult := do
+def evaluate (prog : Prog) (s : PanState) : EvalResult := do
   match prog with
   | .Skip | .Annot _ _ => .ok (none, s)
   | .Dec v _ e body =>
@@ -296,5 +296,10 @@ partial def evaluate (prog : Prog) (s : PanState) : EvalResult := do
       | _, _, _, _ => .ok (some .Error, s)
   | .ShMemLoad _ _ _ _ | .ShMemStore _ _ _ =>
       .error "shared-memory execution has no deterministic FORMAT oracle"
+termination_by (s.clock, sizeOf prog)
+decreasing_by
+  all_goals simp_wf
+  all_goals simp only [Prod.lex_def, fixClock, decClock, setKVar, Nat.min_def]
+  all_goals (try split) <;> simp_all <;> omega
 
 end PanZk.Pancake.Pan
