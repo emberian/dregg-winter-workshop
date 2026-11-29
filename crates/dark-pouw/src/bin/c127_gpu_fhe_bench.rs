@@ -26,8 +26,9 @@ fn main() {
     println!("device: {} (Vulkan {:?}), n = {n}", g.device_name(), g.api_version());
     let mut rep = gate::Report::default();
     gate::transforms(&mut g, &mut rep).expect("transform gate");
-    let (fhe, tc) = gate::fixture(&ring);
-    gate::key_switch(&mut g, &fhe, &tc, &mut rep).expect("key-switch gate");
+    let fx = gate::fixture(&ring, arg(&args, "--k1", 8));
+    gate::key_switch(&mut g, &fx.fhe, &fx.tc, &mut rep).expect("key-switch gate");
+    gate::tensors(&mut g, &fx, &mut rep).expect("tensor gate");
     for c in &rep.checks {
         println!("{:<60} {:>9} words  {}", c.name, c.len, if c.mismatches == 0 { "bit-exact".into() } else { format!("{} MISMATCHES", c.mismatches) });
     }
