@@ -114,7 +114,10 @@ theorem tooth_lowstep_top_bit_set :
 
 /-! ## 3. Composition: the joint rounding returns `m` for every dealer pad -/
 
-/-- `⌊X / Δ⌋ - bias` computed by the protocol: `(x_pos - x_low) / Δ - bias` with both steps' outputs. -/
+/-- `⌊X / Δ⌋ - bias` computed by the protocol: `(x_pos - x_low) / Δ - bias` with both steps' outputs.
+    The Rust computes the same quantity as `(x_pos - e_pos) * Δ⁻¹ - bias` in `Fp61`. The two agree whenever
+    `x_pos - x_low` is a multiple of `Δ` (always: `lowOut` is congruent to `x_low` mod `Δ`) and the result is far below
+    `p61`, which holds throughout the window this file proves; outside it `jointOut` is an integer model only. -/
 def jointOut (h quarter bias r_lo bit r b X : Int) : Int :=
   (unwrapOut h r_lo bit X - lowOut (2 * quarter) r b (unwrapOut h r_lo bit X % (4 * quarter))) / (4 * quarter)
     - bias
@@ -221,8 +224,8 @@ theorem tooth_pt6_3c_side_condition_qwen35 :
 
 /-- **#tooth**: a concrete length-689 noise vector (`e_k = -3`, `w_k = 127`, admissible for three custodians)
     leaves the exactness window: the low part of `X` has its top bit set, and with the all-zero dealer pad
-    the rounding of message `0` returns `-1`. Padding the vector with zero terms gives
-    the same failure at `K = 1024` and `K = 3584`. -/
+    the rounding of message `0` returns `-1`. `tooth_pt6_3c_qwen35_counterexamples` pads it with zero terms to the
+    qwen35 widths `K = 1024` and `K = 3584`. -/
 theorem tooth_pt6_3c_k689_counterexample :
     let l := List.replicate 689 ((-3 : Int), (127 : Int))
     let X := offsetPhase (2 ^ 18) pt6Bias 0 (noiseSum l)
@@ -237,6 +240,31 @@ theorem tooth_pt6_3c_k689_counterexample :
   · intro p hp; rw [List.eq_of_mem_replicate hp]; decide
   · rw [hx]; decide
   · rw [hx]; decide
+
+theorem noiseSum_append (l l' : List (Int × Int)) : noiseSum (l ++ l') = noiseSum l + noiseSum l' := by
+  induction l with
+  | nil => simp [noiseSum]
+  | cons p t ih => simp only [List.cons_append, noiseSum, ih]; grind
+
+/-- **#tooth** at the widths the qwen35 path runs: for `K = 1024` and `K = 3584` there is an admissible noise vector
+    of exactly that length (the length-689 vector of `tooth_pt6_3c_k689_counterexample` padded with zero terms) for
+    which the all-zero dealer pad rounds message `0` to `-1` at `Delta = 2^20`. -/
+theorem tooth_pt6_3c_qwen35_counterexamples :
+    ∀ K ∈ [1024, 3584],
+      let l := List.replicate 689 ((-3 : Int), (127 : Int)) ++ List.replicate (K - 689) ((0 : Int), (0 : Int))
+      l.length = K ∧ (∀ p ∈ l, p.1.natAbs ≤ 3 ∧ p.2.natAbs ≤ 127) ∧
+      jointOut hPt6 (2 ^ 18) pt6Bias 0 0 0 0 (offsetPhase (2 ^ 18) pt6Bias 0 (noiseSum l)) = -1 := by
+  intro K hK l
+  have hK' : K = 1024 ∨ K = 3584 := by simpa using hK
+  have hsum : noiseSum l = 689 * (-3 * 127) := by
+    show noiseSum (List.replicate 689 _ ++ List.replicate (K - 689) _) = _
+    rw [noiseSum_append, noiseSum_replicate, noiseSum_replicate]; simp
+  refine ⟨?_, ?_, ?_⟩
+  · show (List.replicate 689 _ ++ List.replicate (K - 689) _).length = K
+    rw [List.length_append, List.length_replicate, List.length_replicate]; omega
+  · intro p hp
+    rcases List.mem_append.mp hp with h | h <;> rw [List.eq_of_mem_replicate h] <;> decide
+  · rw [hsum]; decide
 
 /-- Worst-case parameters for the qwen35 gate/up width (`K = 1024 ≤ 1376`): `Δ = 2^21`, centred window. -/
 def d21Bias : Int := 20874497
