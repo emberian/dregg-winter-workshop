@@ -31,7 +31,7 @@
 use dsig_field::libra::{self, LIMB_SLOT_VARS, LibraRounds, LimbMaskBank, limb_mask_opening_point, power_mask_degree};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{encode_round_evals, line_round_evals};
-use dsig_field::{Ext5, Fp, Transcript, poly};
+use dsig_field::{Ext5, Fp, Transcript, memstat, poly};
 use dsig_whir::{
     Commitment as WhirCommitment, WhirError, WhirParams, WhirProof, column_vars, stack_columns,
     stacked_point,
@@ -526,6 +526,7 @@ pub fn prove_zk(
     let raw_cols = witness.columns();
     let plan = Schedule::new(desc);
     protocol::bind_statement(desc, raw_cols, &[], t);
+    memstat::phase("zk/before-prove");
 
     // 1. Build `(n_t + 2)`-variable blinded columns for every table.
     let mut ext_cols: Vec<Vec<Vec<Fp>>> = Vec::with_capacity(desc.tables().len());
@@ -544,6 +545,7 @@ pub fn prove_zk(
         }
         ext_cols.push(tc);
     }
+    memstat::phase("zk/blind-columns");
 
     // Commit each table's blinded committed columns via `dsig_whir::commit(..., zk = true)`.
     let mut table_commits = Vec::with_capacity(plan.committed.len());
@@ -569,6 +571,7 @@ pub fn prove_zk(
         table_commits.push(comm);
         table_states.push((ti, comm_slices.len(), blind_val, params, state));
     }
+    memstat::phase("zk/commit-tables");
 
     // Count total sumcheck rounds across all phases to size `LibraPool`.
     let zc_rounds: usize = plan.zerochecks.iter().map(|zc| desc.tables()[zc.table].log_rows() + 2).sum();
@@ -585,6 +588,7 @@ pub fn prove_zk(
     let (libra_commit, libra_state) =
         dsig_whir::commit(&libra_params, &pad_table_evals(libra_stacked, libra_wvars), rng);
     t.absorb(b"dsig-piop/zk/libra-commit", &libra_commit.to_bytes());
+    memstat::phase("zk/commit-libra");
 
     // 2. Draw channel challenges `(alpha, beta)` and commit Round-2 blinded `psi` inverses if buses exist.
     let alpha = t.challenge_ext();
@@ -635,6 +639,7 @@ pub fn prove_zk(
     } else {
         None
     };
+    memstat::phase("zk/commit-psi");
 
     let mut per_table_claims: Vec<Vec<(Vec<Ext5>, Ext5)>> = vec![Vec::new(); plan.committed.len()];
     let mut libra_whir_claims: Vec<(Vec<Ext5>, Ext5)> = Vec::new();
@@ -693,6 +698,7 @@ pub fn prove_zk(
         t.absorb_ext(b"dsig-piop/zk/zc-evals", &committed_evals);
         zerochecks.push(TableRoundProof { sumcheck: sc, committed_evals });
     }
+    memstat::phase("zk/zerochecks");
 
     // 4. Round-2 denominator-inverse checks & global cross-table fractional sumcheck.
     let mut inv_checks = Vec::with_capacity(plan.gkrs.len());
@@ -779,6 +785,7 @@ pub fn prove_zk(
         inv_checks.push(InverseRoundProof { sumcheck: sc, committed_evals, psi_evals: psi_limb_evals });
         term_offset += g.terms.len();
     }
+    memstat::phase("zk/inverse-checks");
 
     // Global cross-table fractional sumcheck over `{0,1}^(n_max + 2)`:
     // Place `z_0, z_1` in the TOP two variables `(n_max, n_max + 1)` and `x_0..x_{n_max-1}` in the
@@ -896,6 +903,7 @@ pub fn prove_zk(
     } else {
         None
     };
+    memstat::phase("zk/channel-check");
 
     // 5. Open all WHIR commitments (`table_states`, `libra_state`, and optional `psi_state`).
     let mut unreferenced_evals = Vec::new();
@@ -934,6 +942,10 @@ pub fn prove_zk(
     let table_whir_proofs = opened.by_ref().take(table_count).collect();
     let libra_whir_proof = opened.next().expect("Libra opening");
     let psi_whir_proof = opened.next();
+    memstat::phase("zk/whir-open");
+    if memstat::ENABLED {
+        eprint!("{}", memstat::report());
+    }
 
     let keccak = crate::oracle::Claims::new(desc).keccak;
     Ok((

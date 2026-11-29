@@ -12,6 +12,7 @@ pub mod field;
 pub mod fp;
 pub mod keccak;
 pub mod libra;
+pub mod memstat;
 pub mod merkle;
 pub mod opcount;
 pub mod par;
