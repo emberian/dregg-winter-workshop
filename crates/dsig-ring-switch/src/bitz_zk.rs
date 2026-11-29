@@ -95,24 +95,23 @@
 //! point where it fails. So the span bound (Lemma S, §7) costs completeness, never hiding.
 //!
 //! `zk_bitpcs` opens one claim per commitment, and a second exposure of one blinding half would
-//! not be hidden by it (§7). The design therefore reduces both GKR leaf claims in **one** batched
-//! zero-knowledge sumcheck that ends in one data-table claim and one mask-table claim:
+//! not be hidden by it (§7). So both GKR leaf claims are reduced in **one** zero-knowledge
+//! sumcheck that ends in one data-table claim and one mask-table claim (`bitz_bridge::zk_leaf`):
 //!
-//! * hat leaves `(i, c, k, j)` (`i` split as `(i_lo8, i_hi)`) and correction leaves
-//!   `(t, c', k, j)` are aligned position by position as `(i_lo8 = t | (i_hi, c) ~ c' | k | j | b)`.
-//!   The shorter middle block is padded with dummy variables of weight `1 + z` (the same lemma),
-//!   and the two summands are combined with a challenge `alpha`;
-//! * the hat summand is `eq(p_a, x) (1 + b) (1 + W_a(x) T_a(x, b) + kappa_a R_a(x_0, x_1))`
-//!   with `T_a = (1 + c) D'(i, j, b) + c M'(i_lo8, k, j, b)`. Here `W_a` is `g^U1 - 1` on `c = 0`
-//!   and `g^(2^i) - 1` (zero for `i >= kb`) on `c = 1`. The correction summand has the same shape,
-//!   with `W_c` from the correction bases and `M'(t, k, j, b)`. Both have degree 3 per variable;
-//! * the final point `(u, w, k*, j*, b*)` needs `D'~((u, w_i), j*, b*)` and `M'~(u, k*, j*, b*)`.
-//!   Each table is opened once by `zk_bitpcs`, the verifier recomputes `W_a~`, `W_c~` from public
-//!   data, and the two masks `R_a`, `R_c` are opened from the mask bank at `(x*_0, x*_1)`. That
-//!   point's coordinate 1 must differ from the GKR leaf point's coordinate 1
-//!   (`BitzZkGkr.tooth_equal_coordinates_leak`), which fails with probability `1 / 2^320`.
-//!
-//! None of this is built: the module has the design and the two Lean lemmas, not the sumcheck.
+//! * as in the plain bridge, a leaf is `1 + bit (w + 1)`, the hat claim splits on its `c`
+//!   coordinate into a data half `S_D = sum_i h(i) D_rho(i)` (`j` folded by the prover against
+//!   `eq(rho_j, .)`) and a mask half, and the correction claim is a mask-table sum. With `alpha`
+//!   drawn after both GKRs the sumcheck proves `(lambda_a + 1) + alpha (lambda_c + 1)`;
+//! * its variables are the mask table's `(t, k, j)` (padded to 15), then `b`. The data half's `i`
+//!   sits on the low variables (`i_lo8 = t`). Every variable a term does not read carries weight
+//!   `1 + x`: this covers `b`, the padding, and the data half's unread high variables;
+//! * the GKR masks enter as `kappa eq(rho_01, x_01) R(x_0, x_1) prod_(j >= 2) (1 + x_j)`, so
+//!   `R_a` and `R_c` are opened at the final point `(r_0, r_1)`. Prover and verifier refuse
+//!   `r_1 = rho_1` for either GKR (`BitzZkGkr.tooth_equal_coordinates_leak`);
+//! * the summand is four products of two multilinear tables, degree 2 in every variable, over
+//!   `2^(mvars + 1)` points (16 to 18 rounds at log_n 13 to 18);
+//! * it ends in `D'~(r_lo, rho_j, r_pad, r_b)`, `M'~(r, r_b)`, `R_a(r_0, r_1)` and
+//!   `R_c(r_0, r_1)`, which the proof carries and the verifier checks against the final value.
 //!
 //! # 4. Hiding commitments to bit tables
 //!
@@ -236,10 +235,10 @@
 //! **Estimate for a zero-knowledge bridge** (not a measurement of one: none exists). The example
 //! `examples/bench_bitz_zk_components` measures each component at the bridge's shapes and prints
 //! `plain bridge - removed + added`. It removes the two plain GKRs and the two `BinPcs` openings.
-//! It adds the two masked GKRs (§2), a degree-3 zero-knowledge leaf sumcheck over the aligned leaf
-//! space plus the blinding variable (§3), and the hiding openings. Proof sizes are deterministic.
-//! Times are from a laptop with 2 threads and other load, one run each, and vary by up to 2x
-//! between runs.
+//! It adds the two masked GKRs (§2), the leaf sumcheck of `bitz_bridge::zk_leaf` (§3, modelled by
+//! its shape), and the hiding openings. Proof sizes are deterministic. Times are from a laptop
+//! with 2 threads and other load, one run each. The subtracted component times vary by up to 2x
+//! between runs, so the time estimates are good to about that factor.
 //!
 //! The hiding openings come in two layouts:
 //! * **separate** (as the pieces exist today): a `zk_pcs` opening of the mask bank and one
@@ -251,31 +250,34 @@
 //!
 //! | log_n | layout | committed codewords | prove | verify | proof |
 //! |---|---|---|---|---|---|
-//! | 13 | separate | 1920 KiB | 0.8 s | 58 ms | 1346 KiB |
-//! | 13 | merged | 640 KiB | 0.8 s | 151 ms | 489 KiB |
-//! | 16 | separate | 1920 KiB | 1.8 s | 54 ms | 1361 KiB |
-//! | 16 | merged | 1280 KiB | 1.7 s | 243 ms | 561 KiB |
-//! | 18 | separate | 2560 KiB | 6.4 s | 81 ms | 1451 KiB |
-//! | 18 | merged | 2560 KiB | 15 s (loaded run) | 1080 ms | 654 KiB |
+//! | 13 | separate | 1920 KiB | 0.6 s | 108 ms | 1342 KiB |
+//! | 13 | merged | 640 KiB | 0.3 s | 143 ms | 485 KiB |
+//! | 16 | separate | 1920 KiB | 1.0 s | 125 ms | 1359 KiB |
+//! | 16 | merged | 1280 KiB | 1.0 s | 188 ms | 558 KiB |
+//! | 18 | separate | 2560 KiB | 1.8 s | 167 ms | 1436 KiB |
+//! | 18 | merged | 2560 KiB | 2.0 s | 200 ms | 653 KiB |
+//!
+//! The leaf sumcheck itself (`zk_leaf::tests::leaf_cost`) proves in 62, 129 and 236 ms at 13, 16
+//! and 18, with a 2.1 to 2.4 KB proof. It has 16 to 18 rounds of degree 2 over the mask table's
+//! variables, not over the `2^(log_n + 4)` leaves.
 //!
 //! Against the WHIR route:
 //! * **Proof size.** The separate layout is larger than WHIR at every measured size: three
-//!   hiding openings of about 430 KiB each. The merged layout ties at log_n = 13 (489 vs 506 KiB)
-//!   and is smaller from 16 on (561 vs 849 KiB; 654 vs 993 KiB at 18).
+//!   hiding openings of about 430 KiB each. The merged layout ties at log_n = 13 (485 vs 506 KiB)
+//!   and is smaller from 16 on (558 vs 849 KiB; 653 vs 993 KiB at 18).
 //! * **Committed codewords.** The merged layout's are 4x smaller than WHIR's at 13 and 16, and 5x
 //!   smaller at 18.
-//! * **Prover time** is lost as measured. The leaf sumcheck is measured as a dense product of three
-//!   tables over `2^(log_n + 5)` points (4 to 9 s at 18). A sumcheck that uses the summand's
-//!   structure (an `eq` factor, a mostly-constant weight, a bit-valued table) would be cheaper,
-//!   but how much is not measured. The masked GKRs cost about twice the plain ones. Without the
-//!   leaf term the estimate is near WHIR's 2.4 s at 18.
-//! * **Verifier time** is lost as measured, because `zk_pcs::verify` takes dense weight tables
-//!   (work = queries x `2^vars`). The mask bank's queries are sparse and the ring queries are eq
-//!   tensors, so a verifier that keeps their structure would avoid that work; this is not built.
+//! * **Prover time** is lost at 13 and 16 (0.3 vs 0.2 s, 1.0 vs 0.37 s) and roughly a tie at 18
+//!   (2.0 vs 2.4 s), within the noise of these runs. The masked GKRs cost about twice the plain
+//!   ones and dominate.
+//! * **Verifier time** is lost: 140 to 200 ms against WHIR's 10 to 17 ms. Nearly all of it is
+//!   `zk_pcs::verify` evaluating dense weight tables (work = queries x `2^vars`). The mask bank's
+//!   queries are sparse and the ring queries are eq tensors, so a verifier that keeps their
+//!   structure would avoid most of that work; it is not built.
 //!
-//! So a zero-knowledge bridge can only beat the WHIR route with the merged opening, a structured
-//! leaf prover and a structured-query verifier. With them it would win on proof size from
-//! log_n = 16 and on committed size everywhere. Prover time would then be roughly a tie.
+//! So a zero-knowledge bridge beats the WHIR route only with the merged opening. With it, it wins
+//! on proof size from log_n = 16 and on committed size everywhere. The verifier would also need
+//! structured queries before verifier time is competitive.
 //!
 //! # Status
 //!
@@ -284,7 +286,7 @@
 //! | masked integer round | [`crate::bitz_bridge::masked_round`] | `bitz_masked_round_abort_distance` |
 //! | char-2 sumcheck mask | `dsig_binfield::zk_sumcheck` | `char2_masked_sumcheck_simulator_bijection`; closed forms against the cube: `maskPoly_cube_sum`, `maskPoly_round` |
 //! | GKR layer masks | [`crate::bitz_gkr::prove_zk`] | `BitzZkGkrCompose.gkr_zk_composition` (all layers, from `BitzZkGkr.layer_mask_bijection` and the sumcheck bijection); the union bound over the per-layer bad events is prose, and the last mask needs the leaf reduction to open `R_d` at a point whose coordinate 1 differs from the leaf point's |
-//! | leaf reductions with blinding cells | not built (design in §3) | `BitzZkLeaf.weighted_coordinate_keeps_zero_slice` (relations unchanged); simulator not stated |
+//! | leaf reduction with blinding cells | `bitz_bridge::zk_leaf` (not yet called by a composed prover) | `BitzZkLeaf.weighted_coordinate_keeps_zero_slice` (relations unchanged); simulator `BitzZkLeaf.leaf_zk_simulator` |
 //! | zero-knowledge BaseFold for `K`-valued oracles (mask oracle) | `dsig_binfield::zk_pcs` | `Dsig.Crypto.ZkBaseFold.basefold_simulator_bijection`, given \[Dia25, Lemma 4.4\] |
 //! | hiding bit-table opening (lane blinding, packed oracle lifted to `K`) | `dsig_binfield::zk_bitpcs` | `Dsig.Crypto.ZkBitPcs.zk_bitpcs_simulator` |
 //! | composed zero-knowledge bridge | not built | none |

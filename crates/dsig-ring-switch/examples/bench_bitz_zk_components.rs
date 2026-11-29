@@ -5,16 +5,13 @@
 //! * removed: the two plain grand-product GKRs and the two `BinPcs` openings (data table, mask
 //!   table), with their commitments;
 //! * added: the two zero-knowledge GKRs, one `zk_pcs` commitment and opening of a mask bank
-//!   holding both GKRs' masks and the leaf sumcheck's mask, one batched degree-3 zero-knowledge
-//!   leaf sumcheck, and two `zk_bitpcs` commitments and openings (data table and mask table, each
+//!   holding both GKRs' masks and the leaf sumcheck's mask, the zero-knowledge leaf sumcheck of
+//!   `bitz_bridge::zk_leaf` (modelled by its shape: four two-table products, degree 2), and two `zk_bitpcs` commitments and openings (data table and mask table, each
 //!   with a blinding variable, padded up to the smallest size for which `zk_bitpcs` has
 //!   parameters).
 //!
 //! A second estimate replaces the three hiding openings by one: the two lifted tables and the mask
 //! bank in a single `zk_pcs` oracle, every query batched into one opening.
-//!
-//! The leaf sumcheck is measured as a dense product of three tables over the whole aligned leaf
-//! space; a sumcheck that exploits the summand's structure would be cheaper to prove.
 //!
 //! The masked integer round and the plain leaf rounds stay in the plain total, so the estimate
 //! overcounts by those rounds. Nothing here is a zero-knowledge bridge; it is a cost model.
@@ -44,19 +41,28 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
-struct Product3(Vec<Vec<BinExt>>);
+/// A sum of products of two multilinear tables (the leaf summand's shape).
+struct PairSum(Vec<Vec<Vec<BinExt>>>);
 
-impl RoundOracle for Product3 {
+impl RoundOracle for PairSum {
     fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
-        let msg = product_message(&self.0, degree);
-        let full_sum: BinExt = (0..self.0[0].len()).map(|x| self.0.iter().map(|t| t[x]).product::<BinExt>()).sum();
-        let mut full = vec![msg[0], full_sum + msg[0]];
-        full.extend_from_slice(&msg[1..]);
+        let mut full = vec![BinExt::ZERO; degree + 1];
+        for pair in &self.0 {
+            let msg = product_message(pair, degree);
+            let sum: BinExt = (0..pair[0].len()).map(|x| pair[0][x] * pair[1][x]).sum();
+            full[0] += msg[0];
+            full[1] += sum + msg[0];
+            for (f, &m) in full[2..].iter_mut().zip(&msg[1..]) {
+                *f += m;
+            }
+        }
         full
     }
     fn bind(&mut self, r: BinExt) {
-        for t in &mut self.0 {
-            *t = fold(t, r);
+        for pair in &mut self.0 {
+            for t in pair.iter_mut() {
+                *t = fold(t, r);
+            }
         }
     }
 }
@@ -143,17 +149,19 @@ fn zk_bit_pcs(vars: usize, rng: &mut XofRng) -> (Cost, usize) {
     (Cost { bytes: proof.byte_len() + 32, prove, verify: t0.elapsed() }, cw)
 }
 
-/// The batched leaf sumcheck: `rounds` variables, degree 3.
+/// The leaf sumcheck of `bitz_bridge::zk_leaf`: four products of two tables over `rounds`
+/// variables, degree 2.
 fn leaf_sumcheck(rounds: usize, mask: &Char2Mask, rng: &mut XofRng) -> Cost {
-    let tables: Vec<Vec<BinExt>> = (0..3).map(|_| (0..1 << rounds).map(|_| ext(rng)).collect()).collect();
-    let claim: BinExt = (0..1 << rounds).map(|x| tables.iter().map(|t| t[x]).product::<BinExt>()).sum();
-    let degrees = vec![3; rounds];
+    let pairs: Vec<Vec<Vec<BinExt>>> =
+        (0..4).map(|_| (0..2).map(|_| (0..1 << rounds).map(|_| ext(rng)).collect()).collect()).collect();
+    let claim: BinExt = pairs.iter().map(|p| (0..1 << rounds).map(|x| p[0][x] * p[1][x]).sum::<BinExt>()).sum();
+    let degrees = vec![2; rounds];
     let t0 = Instant::now();
-    let (proof, _) = zk_sumcheck::prove(claim, &mut Product3(tables), &degrees, mask, b"leaf", &mut BinTranscript::new(b"c"));
+    let (proof, _) = zk_sumcheck::prove(claim, &mut PairSum(pairs), &degrees, mask, b"leaf", &mut BinTranscript::new(b"c"));
     let prove = t0.elapsed();
     let t0 = Instant::now();
     zk_sumcheck::verify(claim, &proof, &degrees, b"leaf", &mut BinTranscript::new(b"c")).unwrap();
-    Cost { bytes: proof.byte_len(), prove, verify: t0.elapsed() }
+    Cost { bytes: proof.byte_len() + 4 * dsig_binfield::BIN_EXT_BYTES, prove, verify: t0.elapsed() }
 }
 
 fn run(log_n: usize) {
@@ -162,7 +170,7 @@ fn run(log_n: usize) {
     let (l1, l2) = (params.l1_vars, params.l2_vars);
     let mvars = T_VARS + K_VARS + l2;
     let (hat, corr) = ((K_VARS + l2, l1 + 1), (K_VARS, mvars));
-    let leaf_rounds = (hat.0 + hat.1).max(corr.0 + corr.1) + 1;
+    let leaf_rounds = mvars.max(bitz_bridge::zk_leaf::MIN_TABLE_VARS - 1) + 1;
 
     // The plain bridge, as `bench_bitz_vs_whir_seam` measures it.
     let words: Vec<u64> = (0..(1usize << log_n) / 64).map(|_| rng.next_u64()).collect();
@@ -181,7 +189,7 @@ fn run(log_n: usize) {
 
     let hat_masks = ZkGkrMasks::random(hat.0, hat.1, || ext(&mut rng));
     let corr_masks = ZkGkrMasks::random(corr.0, corr.1, || ext(&mut rng));
-    let leaf_mask = Char2Mask::random(&vec![3; leaf_rounds], || ext(&mut rng));
+    let leaf_mask = Char2Mask::random(&vec![2; leaf_rounds], || ext(&mut rng));
     let gkrs = zk_gkr(hat.0, hat.1, &hat_masks, &mut rng) + zk_gkr(corr.0, corr.1, &corr_masks, &mut rng);
     let leaf = leaf_sumcheck(leaf_rounds, &leaf_mask, &mut rng);
 
