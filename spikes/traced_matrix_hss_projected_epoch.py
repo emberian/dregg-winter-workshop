@@ -1318,18 +1318,29 @@ def verify_pillar_2_projected_epoch() -> Dict[str, object]:
     assert ytilde6_d128_worst < (P61 // 2), "Analytic C=6 bound exceeded P61/2!"
 
     # Falsifier P7 (Joint HSS Noise ||S^{num} (*) e||_inf < Delta/4 Alignment across SubChunk-C):
-    # At C = 6, ||S_6^{num}||_inf ~ 2^{51.21}, so ||S_6^{num} (*) e||_inf = 128 * s6_entry_worst ~ 2^{58.21}
-    # EXCEEDS compact Delta = 2^28 (2^{26} budget)! Reconcile jointly:
-    #   (a) Compact 89b q = 2^28 * p61 (N_sec = 4,608 C_127^(7) or 4,096 Phi_51): SubChunk-2 (C = 2)
-    #       has s2_entry_worst = 603,168 < 2^{19.21}, ||S_2^{num} (*) e||_inf = 77,205,504 < 2^27 = Delta/2!
-    #   (b) Native 2-word (u64, u64) 125b q = 2^64 * p61 (N_sec = 5,376 C_127^(3) or 9,216 C_127^(7)):
-    #       SubChunk-6 (C = 6) satisfies ||S_6^{num} (*) e||_inf < 2^{59.8} < 2^62 = Delta/4!
+    # The readout rounding (validation/src/custody.rs `masked`/`extract`, Lean
+    # `ValidationLiftAndRounding.readout_exact`) adds Delta/4 and is exact only for noise in
+    # [-Delta/4, Delta/4), so every regime is checked against Delta/4, not Delta/2.
+    # At C = 6, ||S_6^{num}||_inf ~ 2^{51.21}, so ||S_6^{num} (*) e||_inf = 128 * s6_entry_worst ~ 2^{58.21}.
+    #   (a) Compact q = Delta * p61: C = 2 has ||S_2^{num} (*) e||_inf = 77,205,504 ~ 2^{26.20}, which is past
+    #       Delta/4 = 2^26 at Delta = 2^28. C = 1 (734,208 ~ 2^{19.49}) fits Delta = 2^27 (the Delta validation/
+    #       runs); C = 2 needs Delta = 2^29 (q = 2^29 * p61, 90 bits).
+    #   (b) 2-word q = 2^64 * p61: C = 6 satisfies ||S_6^{num} (*) e||_inf < 2^{59.8} < 2^62 = Delta/4.
+    def s_entry_worst(c):
+        return (63 ** c) * 32 + c * (64 ** (c - 1)) * 8 * 15 * 31
+
+    assert s_entry_worst(6) == s6_entry_worst
     noise_c6_ternary = 128 * s6_entry_worst
     assert noise_c6_ternary > (1 << 26), "Falsifier P7: C=6 noise unexpectedly fit compact Delta=2^28!"
     assert noise_c6_ternary < (1 << 62), "SubChunk-6 noise exceeded Delta=2^64 / 4!"
-    s2_entry_worst = (63 ** 2) * 32 + 2 * 64 * 8 * 15 * 31
+    s2_entry_worst = s_entry_worst(2)
     noise_c2_ternary = 128 * s2_entry_worst
-    assert noise_c2_ternary < (1 << 27), "SubChunk-2 noise exceeded Delta=2^28 / 2!"
+    assert noise_c2_ternary == 77_205_504
+    assert noise_c2_ternary >= (1 << 28) // 4, "Falsifier P7: C=2 unexpectedly fit Delta=2^28 / 4"
+    assert noise_c2_ternary < (1 << 29) // 4, "SubChunk-2 noise exceeded Delta=2^29 / 4!"
+    noise_c1_ternary = 128 * s_entry_worst(1)
+    assert noise_c1_ternary == 734_208
+    assert noise_c1_ternary < (1 << 27) // 4, "SubChunk-1 noise exceeded Delta=2^27 / 4!"
 
     # Live SubChunk-6 Simulation (d_sc = 16, C = 6):
     C_chunk = 6
