@@ -459,10 +459,9 @@ pub fn eval_vec_spline_layer_3pc(
     if n == 0 {
         return Ok(((Vec::new(), Vec::new(), kb), stats));
     }
-    // Evaluator-pair seeds: pair `(c+1, c+2)` holds `pair[c]`; dealer `c` never reads it in the protocol.
-    let pair_rng = ctx.prg().reserve(1);
-    let pb = pair_rng.bytes::<48>(b"dark-nonlin/vspline/eval-pair-seeds", 0);
-    let pair_seeds: [[u8; 16]; 3] = std::array::from_fn(|c| pb[16 * c..16 * c + 16].try_into().unwrap());
+    // Evaluator-pair seeds: pair `(c+1, c+2)` holds `pair[c]`. OS entropy, never the dealer's PRG (see
+    // [`crate::spline3pc`]): a seed the dealer can recompute lets it fix `chi` and then choose the other key.
+    let pair_seeds = crate::spline3pc::evaluator_pair_seeds();
     let rng = ctx.prg().reserve(n as u64);
     let auth = ctx.prg().reserve(3 * n as u64);
     let ctx_ro: &SpdzLayerContext = ctx;
@@ -524,10 +523,10 @@ pub fn eval_vec_spline_layer_3pc(
             }
             Ok(out)
         })?;
-        // Each pair hashes the correction words it received, then derives its batch challenge.
+        // Each pair hashes the correction words both of its members received, then derives its batch challenge.
         let batches: Vec<OneHotBatch> = (0..3)
             .map(|c| {
-                let cws: Vec<Vec<u8>> = (blo..bhi).filter(|g| g % 3 == c).map(|g| dealt[g - blo].k_a.cw_bytes()).collect();
+                let cws: Vec<Vec<u8>> = (blo..bhi).filter(|g| g % 3 == c).flat_map(|g| [dealt[g - blo].k_a.cw_bytes(), dealt[g - blo].k_b.cw_bytes()]).collect();
                 OneHotBatch::derive(&pair_seeds[c], bi as u64, &cw_digest(cws.iter().map(|v| v.as_slice())), k)
             })
             .collect();
@@ -705,5 +704,23 @@ mod tests {
         let (eb, db) = check_open_share(&sb, &tb);
         let (e, d) = (fp61_add(ea, eb), fp61_add(da, db));
         assert_ne!(fp61_add(check_z_share(true, &sa, &ta, e, d, &ch), check_z_share(false, &sb, &tb, e, d, &ch)), 0);
+    }
+
+    /// A dealer who knows the pair seed fixes `chi` from `k_a` and then edits `k_b` only. The batch digest therefore
+    /// covers both keys: changing `k_b`'s leaf words leaves a `k_a`-only digest (the previous design) unchanged
+    /// and changes the one the pairs now hash.
+    #[test]
+    fn batch_digest_binds_both_keys() {
+        let g = AesGgm::new();
+        let table = VecSplineTable::quad256(-8.0, 16.0, silu);
+        let (ka, kb) = vspline_deal(&g, &table, 0x1_2345 & table.ring_mask(), [3; 16], [9; 16]);
+        let mut kb2 = kb.clone();
+        kb2.leaf_cw[0] = fp61_add(kb2.leaf_cw[0], 1);
+        let old = |b: &VdpfKey| { let _ = b; cw_digest([ka.cw_bytes()].iter().map(|v| v.as_slice())) };
+        let new = |b: &VdpfKey| cw_digest([ka.cw_bytes(), b.cw_bytes()].iter().map(|v| v.as_slice()));
+        assert_eq!(old(&kb), old(&kb2), "a k_a-only digest does not see the edit");
+        assert_ne!(new(&kb), new(&kb2), "the two-key digest does");
+        let seed = [7u8; 16];
+        assert_ne!(OneHotBatch::derive(&seed, 0, &new(&kb), 256).chi, OneHotBatch::derive(&seed, 0, &new(&kb2), 256).chi);
     }
 }
