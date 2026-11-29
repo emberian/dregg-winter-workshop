@@ -364,7 +364,7 @@ pub fn prove_zk(
         let rt = if m == 0 { vec![BinExt::ZERO; 1 << vars] } else { lde_table(kappa_prev, masks.lde[m - 1], vars) };
         let mut oracle = LayerOracle { e: eq_table(&point), a0, a1, rt, lde: masks.lde[m], vars, k: 0, r0: BinExt::ZERO };
         let degrees = zk_layer_degrees(batch_vars, m + 1);
-        let (sumcheck, y_star) = zk_sumcheck::prove(&mut oracle, &degrees, &masks.sumcheck[m], b"bitz-gkr-zk/round", t);
+        let (sumcheck, y_star) = zk_sumcheck::prove(claim, &mut oracle, &degrees, &masks.sumcheck[m], b"bitz-gkr-zk/round", t);
         let kappa = vanish(y_star[vars - 1]);
         let [a, b, c] = masks.lde[m];
         let child0 = oracle.a0[0] ^ (kappa * (a ^ (c * y_star[0])));
