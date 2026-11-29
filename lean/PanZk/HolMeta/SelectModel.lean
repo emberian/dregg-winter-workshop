@@ -11,8 +11,13 @@ The theory with `SELECT_AX` is consistent and has general models.
 one-element type. `SELECT_AX` holds there under every valuation and at
 every type instance (`selModel_sat`), so by soundness the theory proves no
 falsity (`select_consistent`), and its maximal witnessed extension's term
-model is a general model of it (`exists_derivModel_select`). The theory
-`completeness_select` is about is therefore not trivially complete.
+model is a general model of it (`exists_derivModel_select`).
+
+`completeness_select` holds for every theory containing `SELECT_AX`.
+`exists_derivModel_of_sat` gives consistency and a general model for any
+such theory that some standard model satisfies; for other theories,
+consistency is not shown, and completeness about an inconsistent theory is
+true for the trivial reason.
 -/
 
 namespace PanZk.HolMeta
@@ -190,20 +195,38 @@ theorem selModel_sat : Sat [selectAx] selModel := by
     rw [e]
     exact Classical.epsilon_spec ⟨x, hx⟩
 
-/-- The theory with `SELECT_AX` is consistent. -/
-theorem select_consistent : Consistent [selectAx] (fun _ => False) := by
+/-- A theory that some standard model satisfies is consistent. -/
+theorem consistent_of_sat {axs : List (List Term × Term)} {M : Model} (h : Sat axs M) :
+    Consistent axs (fun _ => False) := by
   intro ⟨hs, hh, d⟩
   have hnil : hs = [] := by
     cases hs with
     | nil => rfl
     | cons x _ => exact (hh x List.mem_cons_self).elim
   subst hnil
-  exact tmF_false selModel (deriv_sound_sat d selModel selModel_sat (fun _ hx => by cases hx))
+  exact tmF_false M (deriv_sound_sat d M h (fun _ hx => by cases hx))
+
+/-- A consistent theory containing `SELECT_AX` has a general model: the term
+model of a maximal witnessed extension. -/
+theorem exists_derivModel_of_consistent {axs : List (List Term × Term)} (hax : selectAx ∈ axs)
+    (hcon : Consistent axs (fun _ => False)) : ∃ F, DerivModel axs F := by
+  obtain ⟨M, hcon', _, hmax, hW⟩ := exists_witnessed (N := 0)
+    (hasDNE_of_select hax) (fun _ h => h.elim) hcon
+  exact ⟨termFrame hcon' hmax, term_derivModel (N := 0) hcon' hmax hW⟩
+
+/-- A theory containing `SELECT_AX` that some standard model satisfies is
+consistent and has a general model, so `completeness_select` is not about
+an empty class of models for it. -/
+theorem exists_derivModel_of_sat {axs : List (List Term × Term)} (hax : selectAx ∈ axs)
+    {M : Model} (h : Sat axs M) : Consistent axs (fun _ => False) ∧ ∃ F, DerivModel axs F :=
+  ⟨consistent_of_sat h, exists_derivModel_of_consistent hax (consistent_of_sat h)⟩
+
+/-- The theory with `SELECT_AX` is consistent. -/
+theorem select_consistent : Consistent [selectAx] (fun _ => False) :=
+  consistent_of_sat selModel_sat
 
 /-- The theory with `SELECT_AX` has a general model. -/
-theorem exists_derivModel_select : ∃ F, DerivModel [selectAx] F := by
-  obtain ⟨M, hcon, _, hmax, hW⟩ := exists_witnessed (N := 0)
-    (hasDNE_of_select List.mem_cons_self) (fun _ h => h.elim) select_consistent
-  exact ⟨termFrame hcon hmax, term_derivModel (N := 0) hcon hmax hW⟩
+theorem exists_derivModel_select : ∃ F, DerivModel [selectAx] F :=
+  exists_derivModel_of_consistent List.mem_cons_self select_consistent
 
 end PanZk.HolMeta

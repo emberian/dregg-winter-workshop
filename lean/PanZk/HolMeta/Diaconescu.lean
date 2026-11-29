@@ -244,7 +244,10 @@ theorem selectAx_clean : CleanSeq selectAx.1 selectAx.2 := by
     CleanTm, Term.typeOf, arrowAt, bin2, predTy, HolType.id]
 
 /-- Completeness for theories with `SELECT_AX`: a clean sequent that holds
-in every general model of the theory is derivable. -/
+in every general model of the theory is derivable. For an inconsistent
+theory this holds trivially; `SelectModel.exists_derivModel_of_sat` shows
+a theory that some standard model satisfies is consistent and has general
+models. -/
 theorem completeness_select {axs : List (List Term × Term)} (hax : selectAx ∈ axs)
     {hs : List Term} {c : Term} (hc : IsBool c) (hb : ∀ h, h ∈ hs → IsBool h)
     (hcl : CleanSeq hs c) (hvalid : ∀ F, DerivModel axs F → GSeqTrue F hs c) :
