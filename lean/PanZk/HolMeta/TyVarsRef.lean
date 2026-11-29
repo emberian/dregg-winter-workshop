@@ -4,8 +4,10 @@ import PanZk.HolMeta.Close
 The type variables `defineConst` checks.
 
 `collectTyVarsTy` collects exactly the variables of a type, and the memoized
-`collectTyVarsTm` collects at least the variables of every leaf and binder
-type of an interned term. With these, the check that the right-hand side's
+`collectTyVarsTm` collects at least the variables of the type of every
+constant and free variable and of every binder of an interned term. What is
+proved says nothing about the annotation on a bound index; for a closed
+well-typed term that annotation is a binder's type. With these, the check that the right-hand side's
 variables are among the type's says the definition is invariant: two type
 substitutions that agree on the type agree on the term.
 -/
@@ -223,8 +225,8 @@ theorem collectTyVarsTm_go {s : Store} (hs : StoreOk s) : ∀ (N : Nat) (t : Ter
           | tail _ h => exact Or.inl h
         | inr h => exact Or.inr h
 
-/-- `collectTyVarsTm` returns every type variable of an interned term's
-leaves and binders. -/
+/-- `collectTyVarsTm` returns every type variable of the types of an interned
+term's constants, free variables and binders. -/
 theorem collectTyVarsTm_complete {s : Store} (hs : StoreOk s) {t : Term} (ht : tmImage s t) :
     TyIn (fun n => (collectTyVarsTm t).contains n = true) t :=
   (collectTyVarsTm_go hs (sizeOf t) t (Nat.le_refl _) ∅ ∅ [] ht (fun _ h => by cases h)
