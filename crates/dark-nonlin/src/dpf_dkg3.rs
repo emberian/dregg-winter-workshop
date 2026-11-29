@@ -125,35 +125,37 @@ fn derive_key(seed: &[u8; 32], label: &str) -> Aes128 {
     Aes128::new(&k)
 }
 
+/// AES-CTR keystream, `XOF_BLOCKS` blocks per refill.
+const XOF_BLOCKS: usize = 8;
+
 struct Xof<'a> {
     aes: &'a Aes128,
     nonce: u64,
     ctr: u64,
-    buf: [u8; 16],
+    buf: [[u8; 16]; XOF_BLOCKS],
     pos: usize,
 }
 
 impl<'a> Xof<'a> {
     fn new(aes: &'a Aes128, nonce: u64) -> Self {
-        Self { aes, nonce, ctr: 0, buf: [0; 16], pos: 16 }
+        Self { aes, nonce, ctr: 0, buf: [[0; 16]; XOF_BLOCKS], pos: 16 * XOF_BLOCKS }
     }
     fn refill(&mut self) {
-        let mut b = [0u8; 16];
-        b[..8].copy_from_slice(&self.nonce.to_le_bytes());
-        b[8..].copy_from_slice(&self.ctr.to_le_bytes());
-        self.ctr += 1;
-        let mut blk = [b];
-        self.aes.encrypt_blocks(&mut blk);
-        self.buf = blk[0];
+        for b in self.buf.iter_mut() {
+            b[..8].copy_from_slice(&self.nonce.to_le_bytes());
+            b[8..].copy_from_slice(&self.ctr.to_le_bytes());
+            self.ctr += 1;
+        }
+        self.aes.encrypt_blocks(&mut self.buf);
         self.pos = 0;
     }
     fn bytes<const N: usize>(&mut self) -> [u8; N] {
         let mut out = [0u8; N];
         for o in out.iter_mut() {
-            if self.pos == 16 {
+            if self.pos == 16 * XOF_BLOCKS {
                 self.refill();
             }
-            *o = self.buf[self.pos];
+            *o = self.buf[self.pos / 16][self.pos % 16];
             self.pos += 1;
         }
         out

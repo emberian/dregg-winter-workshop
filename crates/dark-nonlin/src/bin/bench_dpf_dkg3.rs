@@ -5,7 +5,18 @@
 //! Usage: `bench_dpf_dkg3 [--gates N] [--json PATH]`.
 
 use dark_nonlin::aes_ggm::{vdpf_eval_full_into, AesGgm, VdpfScratch};
-use dark_nonlin::dpf_dkg3::{dealer_cw_bytes_per_gate, run_local, Shape, ROLE_A, ROLE_B, ROLE_H};
+use dark_nonlin::dpf_dkg3::{dealer_cw_bytes_per_gate, run_helper, run_local, Chan3, Shape, ROLE_A, ROLE_B, ROLE_H};
+
+/// Discards the helper's output, to time its local work alone.
+struct Sink;
+impl Chan3 for Sink {
+    fn send(&mut self, _to: usize, msg: Vec<u8>) {
+        black_box(msg);
+    }
+    fn recv(&mut self, _from: usize) -> Vec<u8> {
+        unreachable!("the helper never receives")
+    }
+}
 use dark_nonlin::turboshake::turboshake256;
 use dark_nonlin::vec_spline3pc::{vspline_deal, VecSplineTable};
 use std::hint::black_box;
@@ -52,6 +63,9 @@ fn main() {
             black_box(&out);
         }
         let eval_full_us = t.elapsed().as_secs_f64() * 1e6 / reps as f64;
+        let t = Instant::now();
+        run_helper(&mut Sink, sh, 0, n, &seed(b"bench/AH"), &seed(b"bench/BH"));
+        let helper_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
         // Dealer-free: three roles on three threads.
         let t = Instant::now();
         let (oa, _ob, tr) = run_local(sh, 0, n, seed(b"bench/A"), seed(b"bench/B"), seed(b"bench/AH"), seed(b"bench/BH"));
@@ -63,11 +77,11 @@ fn main() {
         let rounds = tr[ROLE_A].sent_msgs[ROLE_B];
         let dealer_b = dealer_cw_bytes_per_gate(&sh);
         println!(
-            "{name}: n {n} | dealer: {dealer_us:.2} us/gate keygen, {dealer_b} B/gate (offline, d -> a, b) | dealer-free: {:.2} us/gate wall (3 threads), helper {helper_b:.0} B/gate (offline, input-independent), evaluators {evals_b:.0} B/gate, {rounds} evaluator rounds per batch | online EvalFull {eval_full_us:.2} us/gate/evaluator",
+            "{name}: n {n} | dealer: {dealer_us:.2} us/gate keygen, {dealer_b} B/gate (offline, d -> a, b) | dealer-free: {:.2} us/gate wall (3 threads), helper {helper_b:.0} B/gate (offline, input-independent), evaluators {evals_b:.0} B/gate, {rounds} evaluator rounds per batch, helper CPU {helper_us:.2} us/gate | online EvalFull {eval_full_us:.2} us/gate/evaluator",
             dkg_ms * 1e3 / n as f64
         );
         rows.push(format!(
-            "    {{\"table\": \"{name}\", \"k_bits\": {}, \"frac_bits\": {}, \"payload_len\": {}, \"gates\": {n}, \"dealer_keygen_us_per_gate\": {dealer_us:.3}, \"dealer_offline_bytes_per_gate\": {dealer_b}, \"dealer_free_wall_us_per_gate\": {:.3}, \"dealer_free_helper_bytes_per_gate\": {helper_b:.1}, \"dealer_free_evaluator_bytes_per_gate\": {evals_b:.1}, \"dealer_free_evaluator_rounds_per_batch\": {rounds}, \"online_eval_full_us_per_gate_per_evaluator\": {eval_full_us:.3}}}",
+            "    {{\"table\": \"{name}\", \"k_bits\": {}, \"frac_bits\": {}, \"payload_len\": {}, \"gates\": {n}, \"dealer_keygen_us_per_gate\": {dealer_us:.3}, \"dealer_offline_bytes_per_gate\": {dealer_b}, \"dealer_free_wall_us_per_gate\": {:.3}, \"dealer_free_helper_bytes_per_gate\": {helper_b:.1}, \"dealer_free_evaluator_bytes_per_gate\": {evals_b:.1}, \"dealer_free_evaluator_rounds_per_batch\": {rounds}, \"dealer_free_helper_cpu_us_per_gate\": {helper_us:.3}, \"online_eval_full_us_per_gate_per_evaluator\": {eval_full_us:.3}}}",
             sh.k_bits,
             sh.frac_bits,
             sh.payload_len,
