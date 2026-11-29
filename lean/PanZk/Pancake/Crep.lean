@@ -23,14 +23,14 @@ def lookupCode (code : List (Name × Function)) (name : Name) (args : List WordL
     none
 
 mutual
-partial def evalList (s : CrepState) : List Exp → Option (List WordLab)
+def evalList (s : CrepState) : List Exp → Option (List WordLab)
   | [] => some []
   | e :: es => do
     let value ← eval s e
     let values ← evalList s es
     some (value :: values)
 
-partial def eval (s : CrepState) (e : Exp) : Option WordLab :=
+def eval (s : CrepState) (e : Exp) : Option WordLab :=
   match e with
   | .Const w => some (.Word w)
   | .Var v => lookup v s.locals
@@ -76,7 +76,7 @@ partial def eval (s : CrepState) (e : Exp) : Option WordLab :=
   | .TopAddr => some (.Word s.top_addr)
 end
 
-partial def evaluate (prog : Prog) (s : CrepState) : EvalResult := do
+def evaluate (prog : Prog) (s : CrepState) : EvalResult := do
   match prog with
   | .Skip => .ok (none, s)
   | .Dec v e body =>
@@ -194,5 +194,10 @@ partial def evaluate (prog : Prog) (s : CrepState) : EvalResult := do
           | _, _ => .ok (some .Error, s)
       | _, _, _, _ => .ok (some .Error, s)
   | .ShMem _ _ _ => .error "shared-memory execution has no deterministic FORMAT oracle"
+termination_by (s.clock, sizeOf prog)
+decreasing_by
+  all_goals simp_wf
+  all_goals simp only [Prod.lex_def, fixClock, decClock, Nat.min_def]
+  all_goals (try split) <;> simp_all <;> omega
 
 end PanZk.Pancake.Crep
