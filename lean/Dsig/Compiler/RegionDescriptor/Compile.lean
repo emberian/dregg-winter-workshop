@@ -194,6 +194,12 @@ theorem regionGates_facts {a b : Nat} (r : Region a b) (hr : r.IsWord) (ins : Fi
     BitVec.getLsbD_ofNat]
   simp [regionPin, hj, Nat.mod_lt d (show 0 < 64 by decide)]
 
+/-- The circuit of a word region within the row bound is well formed and fits the table. -/
+theorem regionCircuit_wf_fit {a b : Nat} (r : Region a b) (hr : r.IsWord) (hfit : regionCost r ≤ 2 ^ 24) :
+    GatesWF (regionCircuit r).gates ∧ (regionCircuit r).gates.length ≤ 2 ^ 24 := by
+  obtain ⟨_, hwf, hcost, _⟩ := regionGates_facts r hr (fun _ => 0) (fun _ => by decide)
+  exact ⟨hwf, Nat.le_trans hcost hfit⟩
+
 /-! ## The statement on input and output rows -/
 
 theorem publicColumn_get {a b : Nat} (r : Region a b) (ins : Fin a → Nat) (outs : Fin b → Nat)
@@ -280,5 +286,105 @@ theorem compileRegion_complete {a b : Nat} (r : Region a b) (hr : r.IsWord) (hfi
     rw [show (regionGates r).length - 64 * b + (row - ((regionGates r).length - 64 * b)) = row by omega]
       at this
     exact congrArg bit this.symm
+
+/-! ## Teeth -/
+
+/-- A circuit's descriptor without the gate tying public rows to the public column. -/
+def noPubGate (c : Circuit) : CanonicalDescriptor :=
+  { circuitDescriptor c with
+    polyGates := [{ name := "gate_eval", table := "g", expr := evalGateExpr }] }
+
+/-- Without the public-row gate the honest witness satisfies every statement. -/
+theorem noPubGate_accepts (c : Circuit) (hwf : GatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24)
+    (pub : TableAssignment) (pin : Nat → Bool) : Sat (noPubGate c) pub (witnessOf c pin) := by
+  refine And.intro (fun g hg => ?_) (And.intro (fun p hp => ?_)
+    (And.intro (fun b hb => nomatch hb) (fun b hb => nomatch hb)))
+  · obtain rfl : g = { name := "gate_eval", table := "g", expr := evalGateExpr } :=
+      List.mem_singleton.mp hg
+    show polyGateSat (circuitDescriptor c) pub (witnessOf c pin)
+      { name := "gate_eval", table := "g", expr := evalGateExpr } = true
+    refine (polyGateSat_eval_iff c pub _).mpr (fun r hr => ?_)
+    rw [wit_o c pin _ r hr, wit_x c pin _ r hr, wit_y c pin _ r hr]
+    exact witness_gate_row c hwf pin r
+  · rcases List.mem_cons.mp hp with rfl | hp
+    · exact pullX_complete c hwf hfit pub pin
+    · rcases List.mem_cons.mp hp with rfl | hp
+      · exact pullY_complete c hwf hfit pub pin
+      · cases hp
+
+/-- A region's descriptor without the public-row gate is satisfied by the honest witness
+whatever the statement. -/
+theorem noPubGate_region_accepts {a b : Nat} (r : Region a b) (hr : r.IsWord)
+    (hfit : regionCost r ≤ 2 ^ 24) (pub : TableAssignment) (ins : Fin a → Nat) :
+    Sat (noPubGate (regionCircuit r)) pub (regionWitness r ins) := by
+  obtain ⟨h1, h2⟩ := regionCircuit_wf_fit r hr hfit
+  exact noPubGate_accepts (regionCircuit r) h1 h2 pub (regionPin ins)
+
+/-- Two inputs, their conjunction, and one public output row copying it. -/
+def andCircuit : Circuit := { gates := [.inp, .inp, .and 0 1, .and 2 2], nOut := 1 }
+
+/-- Public column with both inputs `1` and the given claimed output. -/
+def andPub (out : Bool) : TableAssignment := fun _ _ r =>
+  if r = 0 ∨ r = 1 then bit true else if r = 3 then bit out else Fp61.ofNat 0
+
+/-- Evaluated in the kernel on a four-row table: with inputs `1, 1` the honest witness is accepted
+for the output `1` and rejected for the claimed output `0`, and dropping the public-row gate
+accepts the false claim. -/
+#tooth tooth_and_wrong_output_rejected :
+    checkSatBool (circuitDescriptor andCircuit) (andPub true)
+        (witnessOf andCircuit fun _ => true) = true ∧
+    checkSatBool (circuitDescriptor andCircuit) (andPub false)
+        (witnessOf andCircuit fun _ => true) = false ∧
+    checkSatBool (noPubGate andCircuit) (andPub false) (witnessOf andCircuit fun _ => true) = true := by
+  decide +kernel
+
+/-- `2 + 3` as a region. -/
+def addRegion : Region 2 1 := .prim .add
+def addIns : Fin 2 → Nat := fun i => if i.val = 0 then 2 else 3
+
+theorem addIns_lt (i : Fin 2) : addIns i < W64 := by
+  unfold addIns; split <;> decide
+
+/-- No witness satisfies the compiled descriptor of `2 + 3` for the claimed output `6`. -/
+#tooth tooth_wrong_sum_rejected :
+    ∀ wit : TableAssignment,
+      ¬ Sat (compileRegion addRegion) (regionStatement addRegion addIns fun _ => 6) wit := by
+  intro wit hsat
+  have h := congrFun (compileRegion_sound addRegion trivial (by decide) addIns addIns_lt (fun _ => 6)
+    (fun _ => (by decide : (6 : Nat) < W64)) wit hsat) ⟨0, by decide⟩
+  have h5 : addRegion.eval addIns ⟨0, by decide⟩ = 5 := rfl
+  exact absurd (show (6 : Nat) = 5 from h.trans h5) (by decide)
+
+/-- The same false statement is satisfied once the public-row gate is removed. -/
+#tooth tooth_wrong_sum_accepted_without_pub_gate :
+    Sat (noPubGate (regionCircuit addRegion)) (regionStatement addRegion addIns fun _ => 6)
+      (regionWitness addRegion addIns) :=
+  noPubGate_region_accepts addRegion trivial (by decide) _ addIns
+
+theorem regionCircuit_const_W64 : regionCircuit (.const W64) = regionCircuit (.const 0) := by
+  have h : BitVec.ofNat 64 W64 = BitVec.ofNat 64 0 := by decide
+  simp only [regionCircuit, regionGates, lowerRegion, h]
+
+/-- `IsWord` is needed: the constant `2 ^ 64` is not a word region, its descriptor is the
+descriptor of the constant `0`, and the statement with the word `0` as output is satisfied
+although the region evaluates to `2 ^ 64`. -/
+#tooth tooth_nonword_const_breaks_soundness :
+    ¬ (Region.const W64).IsWord ∧
+    ∃ outs : Fin 1 → Nat, (∀ j, outs j < W64) ∧
+      Sat (compileRegion (.const W64)) (regionStatement (.const W64) (fun i => i.elim0) outs)
+        (regionWitness (.const 0) fun i => i.elim0) ∧
+      outs ≠ (Region.const W64).eval fun i => i.elim0 := by
+  refine ⟨fun h => Nat.lt_irrefl _ h, fun _ => 0, fun _ => (by decide : (0 : Nat) < W64), ?_, fun h => ?_⟩
+  · have hc := compileRegion_complete (.const 0) (show (0 : Nat) < W64 by decide) (by decide)
+      (fun i => i.elim0) (fun i => i.elim0)
+    have e1 : compileRegion (.const W64) = compileRegion (.const 0) :=
+      congrArg circuitDescriptor regionCircuit_const_W64
+    have e2 : regionStatement (.const W64) (fun i : Fin 0 => i.elim0) (fun _ => 0) =
+        regionStatement (.const 0) (fun i : Fin 0 => i.elim0) (fun _ => 0) := by
+      unfold regionStatement publicColumn
+      rw [regionCircuit_const_W64]
+    rw [e1, e2]
+    exact hc
+  · exact absurd (show (0 : Nat) = W64 from congrFun h ⟨0, by decide⟩) (by decide)
 
 end Dsig.Compiler.RegionDescriptor
