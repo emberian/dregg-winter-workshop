@@ -5,6 +5,7 @@ import Hfhss.CryptanalysisFalsifiers
 import Hfhss.DarkPouw
 import Hfhss.DeepSoundness
 import Hfhss.C127OutputSwitch
+import Hfhss.ThreeCustodianNoise
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -422,3 +423,56 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.C127OutputSwitch.tooth_c127_unswitched_noise_exceeds_q_out' does not depend on any axioms -/
 #guard_msgs in
 #print axioms Hfhss.C127OutputSwitch.tooth_c127_unswitched_noise_exceeds_q_out
+
+-- ThreeCustodianNoise: worst-case correctness of the 3-custodian joint rounding, and its teeth
+/-- info: 'Hfhss.ThreeCustodianNoise.unwrap_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.unwrap_exact
+
+/-- info: 'Hfhss.ThreeCustodianNoise.lowstep_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.lowstep_exact
+
+/-- info: 'Hfhss.ThreeCustodianNoise.tooth_lowstep_top_bit_set' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.tooth_lowstep_top_bit_set
+
+/-- info: 'Hfhss.ThreeCustodianNoise.joint_round_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.joint_round_exact
+
+/-- info: 'Hfhss.ThreeCustodianNoise.noiseSum_natAbs_le' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.noiseSum_natAbs_le
+
+/-- info: 'Hfhss.ThreeCustodianNoise.worstcase_correct' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.worstcase_correct
+
+/-- info: 'Hfhss.ThreeCustodianNoise.pt6_3c_worstcase_correct' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.pt6_3c_worstcase_correct
+
+/-- info: 'Hfhss.ThreeCustodianNoise.tooth_pt6_3c_side_condition_k689' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.tooth_pt6_3c_side_condition_k689
+
+/-- info: 'Hfhss.ThreeCustodianNoise.tooth_pt6_3c_side_condition_qwen35' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.tooth_pt6_3c_side_condition_qwen35
+
+/-- info: 'Hfhss.ThreeCustodianNoise.tooth_pt6_3c_k689_counterexample' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.tooth_pt6_3c_k689_counterexample
+
+/-- info: 'Hfhss.ThreeCustodianNoise.pt6_3c_worstcase_delta21' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.pt6_3c_worstcase_delta21
+
+/-- info: 'Hfhss.ThreeCustodianNoise.pt6_3c_worstcase_delta23' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.pt6_3c_worstcase_delta23
+
+/-- info: 'Hfhss.ThreeCustodianNoise.tooth_raised_delta_tight' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.tooth_raised_delta_tight
