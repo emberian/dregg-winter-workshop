@@ -15,8 +15,8 @@
 //! integer counts of the table in the clear.
 
 use dsig_binfield::{BinExt, BinTranscript};
-use dsig_field::keccak::{State, keccak_f};
-use dsig_keccak_gkr::{GkrError, GkrProof, ROW_VARS, Variant, stacked_boundary_words};
+use dsig_field::keccak::{RC, State, keccak_f, round};
+use dsig_keccak_gkr::{Boundary, GkrError, GkrProof, ROW_VARS, Variant, boundary_words, stacked_boundary_words};
 use dsig_lattice_pcs::commit::{AkitaCommitment, commit_bits_packed};
 use dsig_lattice_pcs::params::{AkitaParams, COMMIT_WIRE_BYTES, ColumnKind};
 use dsig_lattice_pcs::prover::{AkitaProof, prove_open_linear};
@@ -33,9 +33,19 @@ pub const CRS_SEED: [u8; 32] = *b"dsig-compress/akita-crs/v1\0\0\0\0\0\0";
 pub const DEFAULT_BRIDGE_L2: usize = 4;
 
 /// Public parameters of a wrap over `instances` permutations.
+///
+/// The committed table depends on the GKR variant. For [`Variant::Keccak24`] it is the stacked
+/// `Input || Output` table ([`stacked_boundary_words`]). For [`Variant::Keccak24Checkpointed`],
+/// whose GKR has 12 layers over twice the instances and also needs the states after round 12,
+/// it is `Input || Output || Midpoint || 0`: one more variable, with the `Input || Output` table
+/// as its first half (top variable `0`) and the midpoint states next.
 pub struct WrapParams {
+    pub variant: Variant,
     pub instances: usize,
-    /// Variables of the committed bit table: `ROW_VARS + log2(instances) + 1`.
+    /// Variables of the stacked `Input || Output` table: `ROW_VARS + log2(instances) + 1`. Claims
+    /// of the caller's extra protocol are on this table.
+    pub io_vars: usize,
+    /// Variables of the committed bit table: `io_vars`, plus one for the checkpointed variant.
     pub bit_vars: usize,
     /// Low index bits the bridge sums over; the bridge verifier's work is `2^bridge_l1`.
     pub bridge_l1: usize,
@@ -43,24 +53,40 @@ pub struct WrapParams {
 }
 
 impl WrapParams {
-    /// Parameters with the default bridge split.
+    /// Parameters with the default bridge split, for the 24-layer GKR.
     pub fn new(instances: usize) -> Option<Self> {
         Self::with_bridge_l2(instances, DEFAULT_BRIDGE_L2)
     }
 
-    /// Parameters with the bridge sending counts for `2^l2` slices. `None` unless `instances`
-    /// is a power of two whose table has between 12 and 26 variables and the bridge supports the
-    /// split ([`crate::bridge::check_split`]).
+    /// Parameters with the default bridge split, for the 12-layer checkpointed GKR.
+    pub fn checkpointed(instances: usize) -> Option<Self> {
+        Self::for_variant(Variant::Keccak24Checkpointed, instances, DEFAULT_BRIDGE_L2)
+    }
+
+    /// Parameters for the 24-layer GKR with the bridge sending counts for `2^l2` slices.
     pub fn with_bridge_l2(instances: usize, l2: usize) -> Option<Self> {
-        if !instances.is_power_of_two() {
+        Self::for_variant(Variant::Keccak24, instances, l2)
+    }
+
+    /// Parameters for `variant` with the bridge sending counts for `2^l2` slices. `None` unless
+    /// the variant is `Keccak24` or `Keccak24Checkpointed`, `instances` is a power of two whose
+    /// table has between 12 and 26 variables, and the bridge supports the split
+    /// ([`crate::bridge::check_split`]).
+    pub fn for_variant(variant: Variant, instances: usize, l2: usize) -> Option<Self> {
+        if !instances.is_power_of_two() || instances < 2 {
             return None;
         }
-        let bit_vars = ROW_VARS + instances.trailing_zeros() as usize + 1;
+        let io_vars = ROW_VARS + instances.trailing_zeros() as usize + 1;
+        let bit_vars = match variant {
+            Variant::Keccak24 => io_vars,
+            Variant::Keccak24Checkpointed => io_vars + 1,
+            Variant::TurboShake12 => return None,
+        };
         if l2 > bit_vars || crate::bridge::check_split(bit_vars, bit_vars - l2).is_err() {
             return None;
         }
         let akita = AkitaParams::setup_norm1(bit_vars, CRS_SEED)?;
-        Some(Self { instances, bit_vars, bridge_l1: bit_vars - l2, akita })
+        Some(Self { variant, instances, io_vars, bit_vars, bridge_l1: bit_vars - l2, akita })
     }
 
     pub fn bridge_l2(&self) -> usize {
@@ -70,7 +96,7 @@ impl WrapParams {
     /// Transcript encoding of the parameters. The GKR binds its own variant and instance count,
     /// and the opening binds the `Akita` descriptor again.
     pub fn descriptor(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = vec![self.variant.gkr_rounds() as u8];
         for v in [self.instances, self.bit_vars, self.bridge_l1] {
             out.extend_from_slice(&(v as u64).to_le_bytes());
         }
@@ -171,26 +197,88 @@ impl WrappedProof {
     }
 }
 
-/// Bytes of the `Keccak-GKR` proof of `variant` over `instances` permutations.
+/// Bytes of the `Keccak-GKR` proof of `variant` over `instances` permutations: the top values,
+/// then per layer `2n` main-sumcheck elements, 3 finals, `2 * ROW_VARS` wiring elements and the
+/// values below (two at the last layer of the checkpointed variant).
 pub fn gkr_proof_len(variant: Variant, instances: usize) -> usize {
-    let n = ROW_VARS + instances.trailing_zeros() as usize;
-    2 + dsig_binfield::BIN_EXT_BYTES * (1 + variant.gkr_rounds() * (2 * n + 3 + 2 * ROW_VARS + 1))
+    let mixed = variant == Variant::Keccak24Checkpointed;
+    let n = ROW_VARS + instances.trailing_zeros() as usize + mixed as usize;
+    let top = 1 + mixed as usize;
+    let elements = top + variant.gkr_rounds() * (2 * n + 3 + 2 * ROW_VARS + 1) + mixed as usize;
+    2 + dsig_binfield::BIN_EXT_BYTES * elements
 }
 
-/// The two boundary claims of the GKR as claims on the stacked table (top variable `1` = `Output`).
+/// The point on the committed table of a claim on one boundary table.
+fn lift(params: &WrapParams, table: Boundary, mut point: Vec<BinExt>) -> Vec<BinExt> {
+    let (io_bit, mid_bit) = match table {
+        Boundary::Input => (BinExt::ZERO, BinExt::ZERO),
+        Boundary::Output => (BinExt::ONE, BinExt::ZERO),
+        Boundary::Midpoint => (BinExt::ZERO, BinExt::ONE),
+    };
+    point.push(io_bit);
+    if params.bit_vars > params.io_vars {
+        point.push(mid_bit);
+    }
+    point
+}
+
+/// The boundary claims of the GKR as claims on the committed table.
 fn boundary_claims(
-    variant: Variant,
-    instances: usize,
+    params: &WrapParams,
     root_bytes: &[u8],
     gkr: &GkrProof,
     t: &mut BinTranscript,
-) -> Result<Vec<BinClaim>, GkrError> {
-    let claims = dsig_keccak_gkr::verify(variant, instances, root_bytes, gkr, t)?;
-    let [out, inp] = <[_; 2]>::try_from(claims).map_err(|_| GkrError::ProofShape)?;
-    let (mut out_pt, mut in_pt) = (out.point, inp.point);
-    out_pt.push(BinExt::ONE);
-    in_pt.push(BinExt::ZERO);
-    Ok(vec![(out_pt, out.value), (in_pt, inp.value)])
+) -> Result<Vec<BinClaim>, WrapError> {
+    let claims = dsig_keccak_gkr::verify(params.variant, params.instances, root_bytes, gkr, t)?;
+    let expected: &[Boundary] = match params.variant {
+        Variant::Keccak24 => &[Boundary::Output, Boundary::Input],
+        _ => &[Boundary::Output, Boundary::Midpoint, Boundary::Midpoint, Boundary::Input],
+    };
+    if claims.len() != expected.len() || claims.iter().zip(expected).any(|(c, b)| c.table != *b) {
+        return Err(WrapError::Shape);
+    }
+    Ok(claims.into_iter().map(|c| (lift(params, c.table, c.point), c.value)).collect())
+}
+
+/// Claims of the caller's extra protocol, on the `Input || Output` table, as claims on the
+/// committed table.
+fn lift_extra(params: &WrapParams, more: Vec<BinClaim>) -> Result<Vec<BinClaim>, WrapError> {
+    more.into_iter()
+        .map(|(mut z, v)| {
+            if z.len() != params.io_vars {
+                return Err(WrapError::Shape);
+            }
+            if params.bit_vars > params.io_vars {
+                z.push(BinExt::ZERO);
+            }
+            Ok((z, v))
+        })
+        .collect()
+}
+
+/// The committed table for `params` (see [`WrapParams`]), its `Input || Output` half, and the
+/// outputs.
+fn committed_table(params: &WrapParams, inputs: &[State]) -> (Vec<u64>, usize, Vec<State>) {
+    let outputs: Vec<State> = dsig_field::par::map_range(inputs.len(), 64, |i| {
+        let mut s = inputs[i];
+        keccak_f(&mut s);
+        s
+    });
+    let mut table = stacked_boundary_words(inputs, &outputs);
+    let io_words = table.len();
+    if params.bit_vars > params.io_vars {
+        // The state after the first 12 rounds (`RC[0..12]`); `keccak_p` is the last rounds.
+        let midpoints: Vec<State> = dsig_field::par::map_range(inputs.len(), 64, |i| {
+            let mut s = inputs[i];
+            for &rc in &RC[..12] {
+                round(&mut s, rc);
+            }
+            s
+        });
+        table.extend(boundary_words(&midpoints));
+        table.resize(2 * io_words, 0);
+    }
+    (table, io_words, outputs)
 }
 
 /// Prove `Keccak-f[1600]` on `inputs` with the stacked `Input || Output` table committed in
@@ -198,8 +286,9 @@ fn boundary_claims(
 /// linear-form opening.
 ///
 /// `extra(transcript, stacked, outputs)` runs after the GKR, as in
-/// [`dsig_keccak_gkr::prove_committed_with`], and returns further claims `(z, table~(z))` on the
-/// committed table with its own proof data. The transcript must already bind the statement.
+/// [`dsig_keccak_gkr::prove_committed_with`], with the stacked `Input || Output` table, and
+/// returns further claims `(z, table~(z))` on that table (`io_vars` variables) with its own proof
+/// data. The transcript must already bind the statement. `variant` must be `params.variant`.
 pub fn prove_wrapped<X, E: From<WrapError>>(
     params: &WrapParams,
     variant: Variant,
@@ -207,15 +296,10 @@ pub fn prove_wrapped<X, E: From<WrapError>>(
     t: &mut BinTranscript,
     extra: impl FnOnce(&mut BinTranscript, &[u64], &[State]) -> Result<(Vec<BinClaim>, X), E>,
 ) -> Result<(Vec<State>, WrappedProof, X), E> {
-    if variant != Variant::Keccak24 || inputs.len() != params.instances {
+    if variant != params.variant || inputs.len() != params.instances {
         return Err(WrapError::Shape.into());
     }
-    let outputs: Vec<State> = dsig_field::par::map_range(inputs.len(), 64, |i| {
-        let mut s = inputs[i];
-        keccak_f(&mut s);
-        s
-    });
-    let stacked = stacked_boundary_words(inputs, &outputs);
+    let (stacked, io_words, outputs) = committed_table(params, inputs);
     // The commitment is not hiding, so the root's blinding rows are expanded from a fixed seed.
     let state = commit_bits_packed(&params.akita, &stacked, [0u8; 32]);
     let root_bytes = state.root.to_wire_bytes();
@@ -226,13 +310,10 @@ pub fn prove_wrapped<X, E: From<WrapError>>(
     let mut replay = t.clone();
     let (boundary, gkr) = dsig_keccak_gkr::prove(variant, &root_bytes, inputs, t);
     debug_assert_eq!(boundary.outputs, outputs);
-    let mut claims =
-        boundary_claims(variant, params.instances, &root_bytes, &gkr, &mut replay).map_err(|e| WrapError::from(e).into())?;
-    let (more, x) = extra(t, &stacked, &outputs)?;
-    if more.iter().any(|(z, _)| z.len() != params.bit_vars) {
-        return Err(WrapError::Shape.into());
-    }
-    claims.extend(more);
+    debug_assert!(boundary.midpoints.is_empty() || boundary_words(&boundary.midpoints) == stacked[io_words..io_words + io_words / 2]);
+    let mut claims = boundary_claims(params, &root_bytes, &gkr, &mut replay).map_err(E::from)?;
+    let (more, x) = extra(t, &stacked[..io_words], &outputs)?;
+    claims.extend(lift_extra(params, more).map_err(E::from)?);
 
     let (batch, point) = prove_batch(&stacked, &claims, t).map_err(|e| WrapError::from(e).into())?;
     let (bridge, form) = prove_bridge(&stacked, &point, params.bridge_l1, t).map_err(|e| WrapError::from(e).into())?;
@@ -250,18 +331,13 @@ pub fn verify_wrapped<E: From<WrapError>>(
     t: &mut BinTranscript,
     extra: impl FnOnce(&mut BinTranscript) -> Result<Vec<BinClaim>, E>,
 ) -> Result<(), E> {
-    if variant != Variant::Keccak24 {
+    if variant != params.variant {
         return Err(WrapError::Shape.into());
     }
     let root_bytes = proof.root.to_wire_bytes();
     t.absorb(b"dsig-compress/params", &params.descriptor());
-    let mut claims =
-        boundary_claims(variant, params.instances, &root_bytes, &proof.gkr, t).map_err(|e| WrapError::from(e).into())?;
-    let more = extra(t)?;
-    if more.iter().any(|(z, _)| z.len() != params.bit_vars) {
-        return Err(WrapError::Shape.into());
-    }
-    claims.extend(more);
+    let mut claims = boundary_claims(params, &root_bytes, &proof.gkr, t).map_err(E::from)?;
+    claims.extend(lift_extra(params, extra(t)?).map_err(E::from)?);
 
     let (point, value) = verify_batch(&claims, &proof.batch, t).map_err(|e| WrapError::from(e).into())?;
     let form =

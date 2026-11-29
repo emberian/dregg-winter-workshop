@@ -297,3 +297,115 @@ fn tooth_norm_bound_violation_is_rejected() {
         Err(WrapError::Opening(AkitaVerifyError::Labrador(LabradorError::NormBound)))
     );
 }
+
+fn prove_v(params: &WrapParams, inputs: &[State]) -> WrappedProof {
+    let mut t = BinTranscript::new(b"wrap-test");
+    prove_wrapped(params, params.variant, inputs, &mut t, |_, _, _| Ok::<_, WrapError>((Vec::new(), ()))).unwrap().1
+}
+
+fn verify_v(params: &WrapParams, proof: &WrappedProof) -> Result<(), WrapError> {
+    verify_wrapped(params, params.variant, proof, &mut BinTranscript::new(b"wrap-test"), no_extra)
+}
+
+/// The 12-layer checkpointed GKR: the transcript is half as long, the table has one more variable,
+/// and a proof for one variant is not a proof for the other.
+#[test]
+fn checkpointed_wrap_verifies_with_half_the_gkr() {
+    let full = WrapParams::new(INSTANCES).unwrap();
+    let half = WrapParams::checkpointed(INSTANCES).unwrap();
+    assert_eq!((half.io_vars, half.bit_vars), (full.bit_vars, full.bit_vars + 1));
+    let ins = inputs(9);
+    let proof = prove_v(&half, &ins);
+    verify_v(&half, &proof).unwrap();
+    let sizes = proof.bytes(&half);
+    assert_eq!(sizes.gkr, gkr_proof_len(Variant::Keccak24Checkpointed, INSTANCES));
+    // Half the layers, each one sumcheck variable longer: 52% at eight permutations.
+    assert!(100 * sizes.gkr < 53 * gkr_proof_len(Variant::Keccak24, INSTANCES), "{} bytes", sizes.gkr);
+    let bytes = proof.to_bytes(&half);
+    assert_eq!(bytes.len(), sizes.total());
+    let back = WrappedProof::from_bytes(&half, sizes.gkr, &bytes).unwrap();
+    assert_eq!(back, proof);
+    verify_v(&half, &back).unwrap();
+
+    // Across variants: the shapes differ, and so do the transcripts.
+    assert!(verify_v(&full, &proof).is_err());
+    assert!(verify_v(&half, &prove_v(&full, &ins)).is_err());
+    assert_eq!(
+        verify_wrapped(&half, Variant::Keccak24, &proof, &mut BinTranscript::new(b"wrap-test"), no_extra),
+        Err(WrapError::Shape)
+    );
+    assert!(WrapParams::for_variant(Variant::TurboShake12, INSTANCES, 4).is_none());
+}
+
+/// The midpoint is committed and constrained: a table whose midpoint slot is not the state after
+/// twelve rounds (one bit flipped) fails where the GKR's midpoint claims meet the table, although
+/// the `Input || Output` half, which is all the wiring sees, is honest. A wrap that left the
+/// midpoint claims out of the batch would accept this table.
+#[test]
+fn tooth_a_wrong_midpoint_is_rejected() {
+    use dsig_compress::{prove_batch, prove_bridge};
+    use dsig_lattice_pcs::commit::commit_bits_packed;
+    use dsig_lattice_pcs::prover::prove_open_linear;
+
+    let params = WrapParams::checkpointed(INSTANCES).unwrap();
+    let ins = inputs(10);
+    let honest = prove_v(&params, &ins);
+    // Rebuild the committed table and flip one midpoint bit (the third quarter of the table).
+    let outs: Vec<State> = ins
+        .iter()
+        .map(|s| {
+            let mut s = *s;
+            keccak_f(&mut s);
+            s
+        })
+        .collect();
+    let mut table = stacked_boundary_words(&ins, &outs);
+    let io = table.len();
+    let mids: Vec<State> = ins
+        .iter()
+        .map(|s| {
+            let mut s = *s;
+            for &rc in &dsig_field::keccak::RC[..12] {
+                dsig_field::keccak::round(&mut s, rc);
+            }
+            s
+        })
+        .collect();
+    table.extend(dsig_keccak_gkr::boundary_words(&mids));
+    table.resize(2 * io, 0);
+    let honest_state = commit_bits_packed(&params.akita, &table, [0u8; 32]);
+    assert_eq!(honest_state.root, honest.root, "the test rebuilds the honest table");
+    table[io + 3] ^= 1 << 5;
+
+    let state = commit_bits_packed(&params.akita, &table, [0u8; 32]);
+    let root_bytes = state.root.to_wire_bytes();
+    let mut t = BinTranscript::new(b"wrap-test");
+    t.absorb(b"dsig-compress/params", &params.descriptor());
+    let mut replay = t.clone();
+    let (_, gkr) = dsig_keccak_gkr::prove(params.variant, &root_bytes, &ins, &mut t);
+    let claims = dsig_keccak_gkr::verify(params.variant, INSTANCES, &root_bytes, &gkr, &mut replay).unwrap();
+    let lifted: Vec<BinClaim> = claims
+        .iter()
+        .map(|c| {
+            let mut z = c.point.clone();
+            let (a, b) = match c.table {
+                dsig_keccak_gkr::Boundary::Input => (BinExt::ZERO, BinExt::ZERO),
+                dsig_keccak_gkr::Boundary::Output => (BinExt::ONE, BinExt::ZERO),
+                dsig_keccak_gkr::Boundary::Midpoint => (BinExt::ZERO, BinExt::ONE),
+            };
+            z.push(a);
+            z.push(b);
+            (z, c.value)
+        })
+        .collect();
+    // Input and output claims are true of the tampered table; a midpoint claim is not.
+    let wrong: Vec<bool> = lifted.iter().map(|(z, v)| mle_eval_bits(&table, z) != *v).collect();
+    assert!(wrong.iter().any(|&w| w));
+    assert!(!wrong[0] && !wrong[3]);
+
+    let (batch, point) = prove_batch(&table, &lifted, &mut t).unwrap();
+    let (bridge, form) = prove_bridge(&table, &point, params.bridge_l1, &mut t).unwrap();
+    let (_, opening) = prove_open_linear(&params.akita, &state, form.weights(), t.inner_mut());
+    let forged = WrappedProof { root: state.root, gkr, batch, bridge, opening };
+    assert!(matches!(verify_v(&params, &forged), Err(WrapError::Batch(_))));
+}
