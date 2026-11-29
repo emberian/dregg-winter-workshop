@@ -1,18 +1,15 @@
-//! Dealer-free spline correlations for [`Party::spline`] (`--dealer-free`), generated in a preprocessing phase.
+//! Dealer-free correlations for the verified spline [`Party::spline_v`] (`--dealer-free`), generated in a
+//! preprocessing phase.
 //!
-//! [`Party::preprocess_splines`] runs before the client's input arrives. For every entry of
-//! `layer::spline_schedule` (table shape, gate count) it fixes the helper `d = index mod 3` and generates the
-//! correlations of that call. Online, every spline call takes the next entry ([`Party::next_preprocessed_spline`]),
-//! uses its helper as the call's dealer, and aborts if the call's shape or size differs from the schedule.
-//!
-//! The call's dealer `d` becomes the helper of `dark_nonlin::dpf_dkg3`: evaluators `a` and `b` generate the mask
-//! `r` (as additive shares mod `2^R`), the `DPF` point and payload and the `VdpfKey` pair jointly, from their pair
-//! seed with `d` and their own seeds. `d` sends input-independent commodity randomness and never learns `r`. The keys
-//! are byte-identical to what `vspline_deal` would give for the same `r` and roots, so the masked opening,
-//! evaluation and one-hot check that follow in `spline_core` run unchanged.
-//!
-//! `d` still deals the one-hot check tuples `(x, x^2, y, xy)` exactly as before: it knows `x, y` and never sees
-//! the openings `A_0 - x`, `C - y`.
+//! The verified spline evaluates every gate twice, under helpers `h` and `h + 1`, and checks that the two outputs
+//! agree. [`Party::preprocess_splines`] runs before the client's input arrives: for spline call `i` of
+//! `layer::spline_schedule` it generates two slots with helpers `i mod 3` and `i + 1 mod 3`. In each slot the two
+//! evaluators run `dark_nonlin::dpf_dkg3` with a MAC-carrying payload `(beta, k beta)`, `k = Delta_a + Delta_b`
+//! (shares `Delta_b` at `a`, `Delta_a` at `b`), and get the field pad `u` (low `R` bits = the `DPF` mask, high bits
+//! random) with the base `k u` of its MAC. The helper only sends commodity randomness, every product and OLE it
+//! completes is sacrificed, and none of `u`, the mask, the point or the payload is known to any single custodian.
+//! Online, [`Party::spline_v`] takes the next call's two slots ([`Party::next_preprocessed_spline`]) and aborts if the
+//! call's shape or size differs from the schedule.
 
 use super::*;
 use dark_nonlin::dpf_dkg3::{helper_layout_b, helper_offset_b_bit_product, run_evaluator, run_helper, run_helper_with, Chan3, Seeds, Shape};
@@ -40,40 +37,54 @@ impl Chan3 for MeshChan<'_> {
 /// Gates per `dpf_dkg3` run: bounds the evaluators' full-tree state (`2^(k-3)` seeds per gate).
 const DKG_CHUNK: usize = 4096;
 
-/// One preprocessed spline call.
+/// One preprocessed `spline_lin` run.
 pub struct PreSpline {
     pub shape: Shape,
     pub n: usize,
-    /// Helper (the call's dealer).
+    /// Helper (the run's dealer).
     pub d: usize,
-    /// For an evaluator: the correction words in the dealer path's per-gate layout (`b` with its 32-byte check
-    /// tuple appended) and `(mask share, root seed, check tuple)` per gate. `None` for the helper.
-    #[allow(clippy::type_complexity)]
-    pub data: Option<(Vec<u8>, Vec<(u128, [u8; 16], CheckTupleShare)>)>,
+    /// For an evaluator; `None` for the helper.
+    pub data: Option<PreData>,
+}
+
+/// An evaluator's correlations for one run: correction words (`n * kb_cw` bytes), root seeds, shares of `u` and of
+/// the MAC base `k u`.
+pub struct PreData {
+    pub cws: Vec<u8>,
+    pub roots: Vec<[u8; 16]>,
+    pub u: Vec<u64>,
+    pub u_mac_base: Vec<u64>,
+}
+
+/// The slot shape of a spline table: MAC-carrying payload, `u` up to `2^60`.
+pub fn verified_shape(base: Shape) -> Shape {
+    Shape { mac_payload: true, u_hi_bits: 60 - base.ring_bits(), ..base }
 }
 
 impl Party {
-    /// Offline phase: generate every spline correlation of `schedule` (all traffic offline, input-independent).
+    /// Offline phase: two runs (helpers `i mod 3`, `i + 1 mod 3`) for every spline call `i` of `schedule`.
     pub fn preprocess_splines(&mut self, schedule: &[(Shape, usize)]) {
         let t_start = Instant::now();
-        for (slot, &(sh, n)) in schedule.iter().enumerate() {
-            let d = slot % 3;
-            let (a, b) = ((d + 1) % 3, (d + 2) % 3);
-            let data = self.gen_slot(slot as u64, sh, n, d, a, b);
-            self.pre_spline.push_back(PreSpline { shape: sh, n, d, data });
+        for (i, &(sh, n)) in schedule.iter().enumerate() {
+            for k in 0..2 {
+                let d = (i + k) % 3;
+                let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+                let vs = verified_shape(sh);
+                let data = self.gen_slot((2 * i + k) as u64, vs, n, d, a, b);
+                self.pre_spline.push_back(PreSpline { shape: vs, n, d, data });
+            }
         }
         self.dkg_ms += t_start.elapsed().as_secs_f64() * 1e3;
     }
 
-    /// Online: the next preprocessed call, which must be for `shape` and `n` gates.
-    pub(super) fn next_preprocessed_spline(&mut self, shape: Shape, n: usize) -> PreSpline {
-        let pre = self.pre_spline.pop_front().unwrap_or_else(|| panic!("custodian {}: spline call beyond the preprocessed schedule", self.id));
-        assert_eq!((pre.shape, pre.n), (shape, n), "custodian {}: spline call does not match the preprocessed schedule", self.id);
+    /// Online: the next run's correlations, which must be for `base` (as a verified shape) and `n` gates.
+    pub(super) fn next_preprocessed_spline(&mut self, base: Shape, n: usize) -> PreSpline {
+        let pre = self.pre_spline.pop_front().unwrap_or_else(|| panic!("custodian {}: spline run beyond the preprocessed schedule", self.id));
+        assert_eq!((pre.shape, pre.n), (verified_shape(base), n), "custodian {}: spline run does not match the preprocessed schedule", self.id);
         pre
     }
 
-    #[allow(clippy::type_complexity)]
-    fn gen_slot(&mut self, slot: u64, sh: Shape, n: usize, d: usize, a: usize, b: usize) -> Option<(Vec<u8>, Vec<(u128, [u8; 16], CheckTupleShare)>)> {
+    fn gen_slot(&mut self, slot: u64, sh: Shape, n: usize, d: usize, a: usize, b: usize) -> Option<PreData> {
         let me = self.id;
         let ids = [a, b, d];
         let mut shares = Vec::with_capacity(if me == d { 0 } else { n });
@@ -82,78 +93,42 @@ impl Party {
             let base = (slot << 32) | lo as u64;
             let (pair, own) = (self.pair, self.own);
             if me == d {
-                // Malicious-helper tests: one wrong product share (caught by the DKG sacrifice) or one wrong OT pad
-                // (caught by the one-hot check), on the first gate of the first chunk this custodian helps.
-                let cheat = if lo == 0 { [("dkg_product", 0usize), ("dkg_pad", 1)].into_iter().find(|(cl, _)| self.tamper.as_deref() == Some(*cl)) } else { None };
+                // Malicious-helper tests, on the first chunk this custodian helps: one wrong mask-bit product share
+                // or one wrong payload-OLE share (both caught by the DKG sacrifice), or one wrong OT pad (non-one-hot
+                // keys, caught by the dual-execution check).
+                let cheat = if lo == 0 { [("dkg_product", 0usize), ("dkg_ole", 1), ("dkg_pad", 2)].into_iter().find(|(cl, _)| self.tamper.as_deref() == Some(*cl)) } else { None };
                 match cheat.filter(|(cl, _)| self.fire(cl)) {
                     Some((_, kind)) => {
-                        let mut f = |_: &mut Vec<u8>, to_b: &mut Vec<u8>| {
-                            if kind == 0 {
-                                let o = helper_offset_b_bit_product(&sh, sh.frac_bits);
-                                to_b[o] ^= 1;
-                            } else {
-                                to_b[helper_layout_b(&sh, 0).1] ^= 0x40;
-                            }
+                        let mut f = |_: &mut Vec<u8>, to_b: &mut Vec<u8>| match kind {
+                            0 => to_b[helper_offset_b_bit_product(&sh, sh.frac_bits)] ^= 1,
+                            1 => to_b[helper_offset_b_bit_product(&sh, sh.total_bits())] ^= 1,
+                            _ => to_b[helper_layout_b(&sh, 0).1] ^= 0x40,
                         };
-                        let mut ch = MeshChan { net: &mut self.net, ids };
-                        run_helper_with(&mut ch, sh, base, m, &pair[a], &pair[b], Some(&mut f));
+                        run_helper_with(&mut MeshChan { net: &mut self.net, ids }, sh, base, m, &pair[a], &pair[b], Some(&mut f));
                     }
                     None => run_helper(&mut MeshChan { net: &mut self.net, ids }, sh, base, m, &pair[a], &pair[b]),
                 }
             } else {
                 let other = if me == a { b } else { a };
-                let seeds = if me == a { Seeds::A { own, with_h: pair[d], with_peer: pair[other], mac_key_share: 0 } } else { Seeds::B { own, with_h: pair[d], with_peer: pair[other], mac_key_share: 0 } };
-                let mut ch = MeshChan { net: &mut self.net, ids };
-                match run_evaluator(&mut ch, &self.ggm, sh, base, m, seeds, self.checks.sacrifice) {
+                // k = Delta_a + Delta_b: a holds Delta_b, b holds Delta_a.
+                let kshare = if me == a { self.dk[b] } else { self.dk[a] };
+                let seeds = if me == a { Seeds::A { own, with_h: pair[d], with_peer: pair[other], mac_key_share: kshare } } else { Seeds::B { own, with_h: pair[d], with_peer: pair[other], mac_key_share: kshare } };
+                match run_evaluator(&mut MeshChan { net: &mut self.net, ids }, &self.ggm, sh, base, m, seeds, self.checks.sacrifice) {
                     Ok(v) => shares.extend(v),
-                    Err(_) => panic!("custodian {me}: the DKG sacrifice rejected helper {d}'s correlations (schedule slot {slot})"),
+                    Err(_) => panic!("custodian {me}: the DKG sacrifice rejected helper {d}'s correlations (slot {slot})"),
                 }
             }
         }
-        // One-hot check tuples: `a`'s from the pair stream, `b`'s completed and sent by `d`.
         if me == d {
-            let mut so = Stream::new(&self.own, "spline-df/own", slot);
-            let mut sa = Stream::new(&self.pair[a], "spline-df/a", slot);
-            let mut to_b = Vec::with_capacity(32 * n);
-            for _ in 0..n {
-                let (xx, yy) = (so.fp(), so.fp());
-                let ta = [sa.fp(), sa.fp(), sa.fp(), sa.fp()];
-                let full = check_tuple_shares(xx, yy, ta);
-                for v in [full[1].x, full[1].xx, full[1].y, full[1].xy] {
-                    to_b.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            self.net.exchange(vec![(b, to_b)], &[], Traffic::Offline);
             return None;
         }
-        let mut tuples: Vec<CheckTupleShare> = if me == a {
-            let mut s = Stream::new(&self.pair[d], "spline-df/a", slot);
-            (0..n).map(|_| CheckTupleShare { x: s.fp(), xx: s.fp(), y: s.fp(), xy: s.fp() }).collect()
-        } else {
-            let m = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
-            assert_eq!(m.len(), 32 * n);
-            (0..n)
-                .map(|i| {
-                    let v = dec_u64(&m[32 * i..32 * i + 32]);
-                    CheckTupleShare { x: v[0], xx: v[1], y: v[2], xy: v[3] }
-                })
-                .collect()
-        };
-        self.rerandomise_check_tuples(slot, if me == a { b } else { a }, a, &mut tuples);
-        let kb_cw = VdpfKey::key_bytes(sh.k_bits, sh.payload_len) - 16;
-        let mut cws = Vec::with_capacity(n * (kb_cw + 32));
-        let mut corr = Vec::with_capacity(n);
-        for (s, tu) in shares.iter().zip(tuples) {
+        let kb_cw = VdpfKey::key_bytes(sh.k_bits, sh.key_payload_len()) - 16;
+        let mut cws = Vec::with_capacity(n * kb_cw);
+        for s in &shares {
             let cw = s.key.cw_bytes();
             assert_eq!(cw.len(), kb_cw);
             cws.extend_from_slice(&cw);
-            if me == b {
-                for v in [tu.x, tu.xx, tu.y, tu.xy] {
-                    cws.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            corr.push((s.r_share as u128, s.key.root_seed, tu));
         }
-        Some((cws, corr))
+        Some(PreData { cws, roots: shares.iter().map(|s| s.key.root_seed).collect(), u: shares.iter().map(|s| s.u_fp).collect(), u_mac_base: shares.iter().map(|s| s.u_mac_base).collect() })
     }
 }
