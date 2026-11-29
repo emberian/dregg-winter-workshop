@@ -30,6 +30,7 @@ import Dsig.Crypto.HalfDimRingSwitch
 import Dsig.Crypto.BitzMaskedRound
 import Dsig.Attacks.PaperAttacksAndDefenses
 import Dsig.Ir.LogUpBridge
+import Dsig.Ir.IntReflect
 import Dsig.Ir.UnifiedSatAndDcbor
 import Dsig.Emit.Dcbor
 import Dsig.Emit.Pass
