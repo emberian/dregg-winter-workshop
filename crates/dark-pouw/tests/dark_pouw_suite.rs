@@ -836,3 +836,27 @@ fn stacked_cheater_proof_rejected_by_registered_weight() {
     assert!(verify_winning_tile_registered(&hc, &d, &primes, &intact, dm, u64::MAX, &registered, &wtree.open(&intact)));
     assert_eq!(wtree.open(&pf), opening, "for an honest job the job's B leaves are the registered tree");
 }
+
+/// The reassociated honest miner (`X W + (X F_L) F_R`, no dense `B'`) produces the honest transcript bit for bit:
+/// same `C'`, same best ticket, coordinates and winner count, in both transcript modes and at a short last row tile.
+#[test]
+fn reassociated_honest_miner_equals_honest_bit_for_bit() {
+    let crt = Crt::new();
+    for d in [Dims { m: 64, k: 96, n: 128, r: 32 }, Dims { m: 48, k: 96, n: 128, r: 32 }, Dims { m: 16, k: 128, n: 128, r: 64 }] {
+        let mut rng = SplitMix64::new(0xa55 ^ d.m as u64);
+        let a: Vec<u64> = (0..d.m * d.k).map(|_| rng.next_p61()).collect();
+        let b: Vec<u64> = (0..d.k * d.n).map(|_| rng.next_p61()).collect();
+        let job = Job::commit(d, primes18(), slice_planes(&a, &crt), slice_planes(&b, &crt));
+        let h = Header { sigma: [0x21; 32], eta: 3, root: job.root() };
+        for tm in [TranscriptMode::ProductTile, TranscriptMode::RunningSum] {
+            for t in [0usize, 7] {
+                let (c1, s1, _) = mine_plane_honest(&job, &h, t, tm, DigestMode::TurboShake256, u64::MAX / 8, true);
+                let (c2, s2, _) = mine_plane_honest_reassoc(&job, &h, t, tm, DigestMode::TurboShake256, u64::MAX / 8, true);
+                assert_eq!(s1, s2, "{d:?} {tm:?} plane {t}");
+                assert_eq!(c1, c2, "{d:?} {tm:?} plane {t}");
+                let (c3, _, _) = mine_plane_honest_reassoc(&job, &h, t, tm, DigestMode::TurboShake256, 0, false);
+                assert_eq!(denoise_plane_honest(&job, &h, t, c3), bare_plane(&job, t));
+            }
+        }
+    }
+}
