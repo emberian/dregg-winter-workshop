@@ -131,7 +131,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     p.net.set_stage("input_auth");
     let x0a = p.auth3(&x0);
     let y = {
-        let mut hook = |pp: &mut Party, gr: &[u64], tt: usize| mb.as_mut().unwrap().run(pp, gr, tt);
+        let mut hook = |pp: &mut Party, gr: &mpc::Au, tt: usize| mb.as_mut().unwrap().run(pp, gr, tt);
         let h: layer::OutProjHook = if mode_b { Some(&mut hook) } else { None };
         layer::run_block(&mut p, &plan, &x0a, t, trace, h)
     };
@@ -250,7 +250,11 @@ fn client_mac_check(y: &[u64], macs: &[Vec<u8>]) -> bool {
     (0..y.len()).all(|i| fp61_add(fp61_add(parsed[0].2[i], parsed[1].2[i]), parsed[2].2[i]) == dark_nonlin::field61::fp61_mul(delta, y[i]))
 }
 
+/// Set by `--suite --dealer-free`: every suite run uses the dealer-free spline correlations.
+static SUITE_DEALER_FREE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &RefOut, fb: u32, cfg: &RunCfg) -> Result<ModeResult, String> {
+    let cfg = &RunCfg { dealer_free: cfg.dealer_free || SUITE_DEALER_FREE.load(std::sync::atomic::Ordering::Relaxed), ..cfg.clone() };
     let dir = std::env::temp_dir().join(format!("b3p-{}-{}", std::process::id(), urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
     std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
     let listener = UnixListener::bind(dir.join("client.sock")).map_err(|e| e.to_string())?;
@@ -490,10 +494,50 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
             diff > noise,
         ));
     }
+    // Dealer-free mode: the helper of the distributed spline-key generation cheats.
+    if SUITE_DEALER_FREE.load(std::sync::atomic::Ordering::Relaxed) {
+        let helper: [(&str, &str, &str); 3] = [
+            ("dkg_product", "sacrifice,dual", "helper sends one wrong mask-bit product share"),
+            ("dkg_ole", "sacrifice,dual", "helper sends one wrong payload-OLE share"),
+            ("dkg_pad", "dual", "helper sends one wrong OT pad (keys no longer one-hot)"),
+        ];
+        for (class, weaken, what) in helper {
+            let mut who = 0;
+            let mut weak = Err(String::new());
+            for cand in 0..3 {
+                who = cand;
+                weak = run_mode("a", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), cand)), weaken: Some(weaken.into()), ..Default::default() });
+                if matches!(&weak, Ok(w) if fired(w)) {
+                    break;
+                }
+            }
+            let strong = run_mode("a", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), ..Default::default() });
+            let single: Vec<(String, bool)> = weaken.split(',').map(|w| (w.to_string(), run_mode("a", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), weaken: Some(w.into()), ..Default::default() }).is_err())).collect();
+            let rejected = strong.is_err();
+            let (weak_ok, weak_fired, diff) = match &weak {
+                Ok(w) => (true, fired(w), max_abs_diff(&w.y, &h1.y)),
+                Err(_) => (false, false, f64::NAN),
+            };
+            let tooth = rejected && weak_ok && weak_fired;
+            all_ok &= tooth;
+            println!("suite: helper {class:>11} (custodian {who}): real checker {}, weakened (-{weaken}) {}, single-check rejections {single:?}, max|dy| {diff:.3e} -> {}", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
+            rows.push(format!(
+                "{{\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker\":\"{}\",\"weakened_check_disabled\":\"{weaken}\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"rejected_with_single_check_disabled\":{{{}}},\"weakened_max_abs_dy\":{},\"tooth\":{tooth}}}",
+                if rejected { "rejects" } else { "accepts" },
+                single.iter().map(|(w, rj)| format!("\"{w}\":{rj}")).collect::<Vec<_>>().join(","),
+                if diff.is_finite() { format!("{diff:.4e}") } else { "null".into() },
+            ));
+        }
+    }
     let mut gap_rows = Vec::new();
-    let gaps: [(&str, usize, &str); 0] = [];
+    // Mode B: conversion to Z_Q5, body shares and decryption shares are not authenticated (open); a deviation that
+    // keeps the decrypted product inside its message window is accepted.
+    let gaps: [(&str, usize, &str); 2] = [
+        ("modeb_body", 1, "Mode B: custodian adds 2^20 to one entry of its LWE body share"),
+        ("modeb_dec", 1, "Mode B: custodian adds 16 Delta to one entry of its decryption share"),
+    ];
     for (class, who, what) in gaps {
-        let strong = run_mode("a", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), ..Default::default() });
+        let strong = run_mode("b", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), ..Default::default() });
         let (acc, f, diff) = match &strong {
             Ok(w) => (true, fired(w), max_abs_diff(&w.y, &h1.y)),
             Err(_) => (false, false, f64::NAN),
@@ -505,7 +549,8 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         ));
     }
     let json = format!(
-        "{{\n\"benchmark\":\"bonsai27b_3proc_malicious_suite\",\n\"tokens\":{t},\n\"threads_per_process\":{threads},\n\"tamper_delta\":{},\n\"honest\":{{\"wall_ms\":[{:.1},{:.1}],\"cos_y\":[{:.7},{:.7}],\"run_to_run_max_abs_dy\":{noise:.4e}}},\n\"caught\":[\n{}\n],\n\"range_input\":{input_row},\n\"open_gaps\":[\n{}\n],\n\"all_teeth\":{all_ok}\n}}\n",
+        "{{\n\"benchmark\":\"bonsai27b_3proc_malicious_suite\",\n\"dealer_free\":{},\n\"tokens\":{t},\n\"threads_per_process\":{threads},\n\"tamper_delta\":{},\n\"honest\":{{\"wall_ms\":[{:.1},{:.1}],\"cos_y\":[{:.7},{:.7}],\"run_to_run_max_abs_dy\":{noise:.4e}}},\n\"caught\":[\n{}\n],\n\"range_input\":{input_row},\n\"open_gaps\":[\n{}\n],\n\"all_teeth\":{all_ok}\n}}\n",
+        SUITE_DEALER_FREE.load(std::sync::atomic::Ordering::Relaxed),
         mpc::TAMPER_DELTA,
         h1.wall_ms,
         h2.wall_ms,
@@ -543,6 +588,9 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let ref_ms = tr.elapsed().as_secs_f64() * 1e3;
     println!("client: {t} tokens, model load {:.0} ms, f64 reference {ref_ms:.0} ms", tl.elapsed().as_secs_f64() * 1e3 - ref_ms);
     if args.iter().any(|a| a == "--suite") {
+        if args.iter().any(|a| a == "--dealer-free") {
+            SUITE_DEALER_FREE.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         drop(m);
         return suite_main(args, threads, &x0, &r, t);
     }
