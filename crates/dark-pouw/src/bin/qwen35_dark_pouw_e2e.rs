@@ -831,12 +831,22 @@ fn locate_snapshot() -> Result<PathBuf, String> {
         .ok_or_else(|| "Qwen/Qwen3.5-0.8B-Base snapshot not found in HF cache".into())
 }
 
+/// `--fixed-seeds` given: the only way this binary uses public seeds.
+fn fixed_seeds_requested(args: impl Iterator<Item = String>) -> bool {
+    args.into_iter().any(|a| a == "--fixed-seeds")
+}
+
 fn main() -> Result<(), String> {
     set_num_threads(0);
-    // Every key share, 3PC dealer/MAC seed, input sharing and Beaver seed below comes from `seeds`. `--fixed-seeds`
-    // makes a run bit-reproducible and public: anyone with the source then holds every key and mask.
-    let fixed = std::env::args().skip(1).any(|a| a == "--fixed-seeds");
+    // Every key share, 3PC dealer/MAC seed, input sharing and Beaver seed below comes from `seeds` (keys from
+    // `key_seeds`). `--fixed-seeds` fixes exactly those, and makes them public: anyone with the source then holds every
+    // key and mask. Per-encryption seed_a / seed_e_p and the decryption masks stay OS-random in both modes, so
+    // ciphertexts differ between runs either way.
+    let fixed = fixed_seeds_requested(std::env::args().skip(1));
     let seeds = if fixed { SeedSource::FixedForBenchmark(b"qwen35-dark-pouw-e2e") } else { SeedSource::OsEntropy };
+    // One fixed base per key: `keygen_3custodian` draws under one label, so a shared base would give the K = 1024
+    // and K = 3584 keys equal secrets on their first 1024 columns.
+    let key_seeds = |tag: &'static [u8]| if fixed { SeedSource::FixedForBenchmark(tag) } else { SeedSource::OsEntropy };
     let snap_dir = locate_snapshot()?;
     println!("=== Audited 3-Custodian + Dark-PoUW Qwen/Qwen3.5-0.8B-Base Layer-0 SwiGLU E2E ===");
     println!("Snapshot: {} | threads={} | r={TILE_R}", snap_dir.display(), num_threads());
@@ -881,7 +891,7 @@ fn main() -> Result<(), String> {
 
     // 1. Baseline: Subring-RLWE (`rows_pad = 2432`) + 4096-Bucket Linear DPF `SiLU`
     let ctx = SubringPt6Ctx::new();
-    let sk_sh = keygen_pt6_3custodian(&ctx, &seeds);
+    let sk_sh = keygen_pt6_3custodian(&ctx, &key_seeds(b"qwen35-e2e/pt6-key"));
     println!(
         "\n--- [V1 Baseline] Subring-RLWE (rows_pad=2432) + 4096-Bucket Linear DPF (sk_l1=[{},{},{}]) ---",
         sk_sh.shares[0].l1_norm, sk_sh.shares[1].l1_norm, sk_sh.shares[2].l1_norm
@@ -895,8 +905,8 @@ fn main() -> Result<(), String> {
     // 2. Optimized V2: Offline `U_p = S_p * W` Key-Weight Hints + `CompactMlwe` (`T` rows!) + 256-Bucket Quadratic DPF `SiLU`
     println!("\n--- [V2 Optimized] Compact-MLWE (`U_p = S_p * W`, m_pad=128, T=40 rows, d_LWE={D_LWE}) + 256-Bucket Quadratic DPF ---");
     let th_pre = Instant::now();
-    let sk_cmlwe_1024 = CompactMlweKey::keygen_3custodian(QWEN35_D_MODEL, &seeds);
-    let sk_cmlwe_3584 = CompactMlweKey::keygen_3custodian(QWEN35_D_FF, &seeds);
+    let sk_cmlwe_1024 = CompactMlweKey::keygen_3custodian(QWEN35_D_MODEL, &key_seeds(b"qwen35-e2e/cmlwe-k1024"));
+    let sk_cmlwe_3584 = CompactMlweKey::keygen_3custodian(QWEN35_D_FF, &key_seeds(b"qwen35-e2e/cmlwe-k3584"));
     let hints_gate = CompactWeightHint::precompute_3custodian(&sk_cmlwe_1024, &qw_gate.b_int8, QWEN35_D_MODEL, QWEN35_D_FF);
     let hints_up = CompactWeightHint::precompute_3custodian(&sk_cmlwe_1024, &qw_up.b_int8, QWEN35_D_MODEL, QWEN35_D_FF);
     let hints_down = CompactWeightHint::precompute_3custodian(&sk_cmlwe_3584, &qw_down.b_int8, QWEN35_D_FF, QWEN35_D_MODEL);
@@ -981,7 +991,7 @@ fn provenance_json(seeds: &SeedSource) -> String {
     let a_abs_max = Q_PT6 / 2;
     let (b1024, b3584) = (integer_gemm_bound(QWEN35_D_MODEL, a_abs_max).unwrap(), integer_gemm_bound(QWEN35_D_FF, a_abs_max).unwrap());
     format!(
-        "  \"simulation\": \"single-process, 3 semi-honest custodians, trusted dealer\",\n  \"cleartext_layers\": \"embed, L0 mixer, L1..23, final norm, LM head\",\n  \"seeds\": {{\"source\": {:?}, \"os_random_per_encryption\": [\"seed_a\", \"seed_e_p (3 custodians)\", \"distributed-decrypt dealer mask seed\"], \"from_source\": [\"custodian key shares (RLWE and Compact-MLWE)\", \"3PC dealer, MAC and conversion seeds\", \"input sharing\", \"Hadamard Beaver seeds\"], \"per_key_batch_counter\": true}},\n  \"d_lwe\": {D_LWE},\n  \"compact_mlwe_sample_cap_rows\": {SAMPLE_CAP},\n  \"settlement\": \"dual-prime p61+M61 exact-integer Freivalds + range check\",\n  \"settlement_range_bound\": {{\"formula\": \"K * (Q_PT6 - 1)/2 * 127\", \"k1024\": {b1024}, \"k3584\": {b3584}}},\n  \"tile_proof\": \"O(r)-byte strip opening (two 16 x r strips + Merkle paths), O(r^2) verify, no sumcheck\",\n  \"cpu\": {:?},\n",
+        "  \"simulation\": \"single-process, 3 semi-honest custodians, trusted dealer\",\n  \"cleartext_layers\": \"embed, L0 mixer, L1..23, final norm, LM head\",\n  \"seeds\": {{\"source\": {:?}, \"os_random_per_encryption\": [\"seed_a\", \"seed_e_p (3 custodians)\", \"distributed-decrypt dealer mask seed\"], \"from_source\": [\"custodian key shares (RLWE and Compact-MLWE, one base per key)\", \"3PC dealer, MAC and conversion seeds\", \"input sharing\", \"Hadamard Beaver seeds\"], \"per_key_batch_counter\": true}},\n  \"d_lwe\": {D_LWE},\n  \"compact_mlwe_sample_cap_rows\": {SAMPLE_CAP},\n  \"settlement\": \"dual-prime p61+M61 exact-integer Freivalds + range check\",\n  \"settlement_range_bound\": {{\"formula\": \"K * (Q_PT6 - 1)/2 * 127\", \"k1024\": {b1024}, \"k3584\": {b3584}}},\n  \"tile_proof\": \"O(r)-byte strip opening (two 16 x r strips + Merkle paths), O(r^2) verify, no sumcheck\",\n  \"cpu\": {:?},\n",
         if seeds.is_fixed_for_benchmark() { "fixed_for_benchmark" } else { "os_entropy" },
         cpu_model()
     )
@@ -1137,4 +1147,18 @@ fn write_v2_comparison_json(
     std::fs::write(&out_path, json).map_err(|e| format!("write {}: {e}", out_path.display()))?;
     println!("Wrote V2 comparison JSON results to {}", out_path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod seed_mode_tests {
+    use super::fixed_seeds_requested;
+
+    /// The default run (no flag, or other flags) draws every secret from OS entropy.
+    #[test]
+    fn os_entropy_unless_fixed_seeds_flag() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter();
+        assert!(!fixed_seeds_requested(a(&[])));
+        assert!(!fixed_seeds_requested(a(&["--tokens", "40", "--fixed-seed"])));
+        assert!(fixed_seeds_requested(a(&["--fixed-seeds"])));
+    }
 }
