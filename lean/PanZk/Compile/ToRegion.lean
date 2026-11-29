@@ -16,9 +16,13 @@ zero scratch and a wire that drops it.
 * `tooth_signed_less_as_unsigned`: the region of a signed comparison translated as the
   unsigned one differs from `mexec` on a concrete state.
 
-The translation uses real control flow: a conditional is an `ite`, a loop with bound `n` is a
-`rep n` whose body runs under a `live` flag that the first failed test clears. Operations that
-`BOp` lacks are derived from the ones it has. -/
+The translation uses real control flow and word arithmetic, and no bit operation that the
+source does not have: a conditional is an `ite`, a loop with bound `n` is a `rep n` whose copies
+run under a `live` flag that the first failed test clears, and a load or a store is an `ite` per
+cell. Flags are `0`/`1` words combined with `ltu` and `eq`. An expression is evaluated by
+statements that put each loaded cell in a temporary, so an address is computed once, and a load
+that misses clears `ok` on the spot, so nothing is emitted for an expression without a load.
+Operations that `BOp` lacks are derived from the ones it has. -/
 
 namespace PanZk.Compile
 
@@ -84,6 +88,7 @@ theorem evalBOp_toNat (op : BOp) (x y : Word) :
 theorem toNat_eq_zero (w : Word) : w.toNat = 0 ↔ w = 0 :=
   ⟨fun h => BitVec.eq_of_toNat_eq h, fun h => by rw [h]; rfl⟩
 
+
 /-! ## Expressions -/
 
 /-- A word constant. -/
@@ -92,16 +97,15 @@ def cw {k : Nat} (w : Word) : PureExp k := .const w.toNat
 /-- A flag constant. -/
 def cb {k : Nat} (b : Bool) : PureExp k := cw (boolWord b)
 
-def andE {k : Nat} (a b : PureExp k) : PureExp k := .bin .and a b
-
 /-- The complement of a flag. -/
-def notE {k : Nat} (a : PureExp k) : PureExp k := .bin .xor a (cw 1)
+def notE {k : Nat} (a : PureExp k) : PureExp k := .bin .eq a (cw 0)
 
-/-- `x` when the flag `h` is set and zero otherwise: `0 - h` is all ones or zero. -/
-def maskE {k : Nat} (h x : PureExp k) : PureExp k := .bin .and (.bin .sub (cw 0) h) x
+/-- `f && x == 0` for a flag `f` and a word `x`: `x` is below `f` exactly when `f` is `1` and
+`x` is `0`. -/
+def flagZ {k : Nat} (f x : PureExp k) : PureExp k := .bin .ltu x f
 
-/-- `x` when the flag `h` is set and `y` otherwise. -/
-def muxE {k : Nat} (h x y : PureExp k) : PureExp k := .bin .xor y (maskE h (.bin .xor x y))
+/-- `f && x != 0` for a flag `f` and a word `x`. -/
+def flagNZ {k : Nat} (f x : PureExp k) : PureExp k := .bin .ltu (flagZ f x) f
 
 def binE : Binop → BOp
   | .Add => .add
@@ -123,18 +127,53 @@ def cmpE {k : Nat} : Cmp → PureExp k → PureExp k → PureExp k
   | .Test, a, b => .bin .eq (.bin .and a b) (cw 0)
   | .NotTest, a, b => .bin .ne (.bin .and a b) (cw 0)
 
-/-- The shifts. With `s = 0 - (a >>> 63)`, all ones for a negative word and zero otherwise, the
-arithmetic shift is `((a ^ s) >>> n) ^ s`. A rotation by `0` is the word itself, which keeps
-every shift amount below `64`. -/
-def shiftE {k : Nat} : Shift → PureExp k → Nat → PureExp k
-  | .Lsl, a, n => .bin (.shl n) a (cw 0)
-  | .Lsr, a, n => .bin (.lsr n) a (cw 0)
-  | .Asr, a, n =>
-    .bin .xor
-      (.bin (.lsr n) (.bin .xor a (.bin .sub (cw 0) (.bin (.lsr 63) a (cw 0)))) (cw 0))
-      (.bin .sub (cw 0) (.bin (.lsr 63) a (cw 0)))
-  | .Ror, a, n =>
-    if n = 0 then a else .bin .or (.bin (.lsr n) a (cw 0)) (.bin (.shl (64 - n)) a (cw 0))
+/-- The shifts of `a`. `evalBOp` ignores the second operand of a shift, and `z` stands there.
+The arithmetic shift is `((a + 2^63) >>> n) - (2^63 >>> n)`. A rotation by `0` is the word
+itself, which keeps every shift amount below `64`. -/
+def shiftE {k : Nat} : Shift → PureExp k → PureExp k → Nat → PureExp k
+  | .Lsl, a, z, n => .bin (.shl n) a z
+  | .Lsr, a, z, n => .bin (.lsr n) a z
+  | .Asr, a, z, n =>
+    .bin .sub (.bin (.lsr n) (.bin .add a (cw 0x8000000000000000)) z)
+      (cw ((0x8000000000000000 : Word) >>> n))
+  | .Ror, a, z, n => if n = 0 then a else .bin .or (.bin (.lsr n) a z) (.bin (.shl (64 - n)) a z)
+
+theorem ofInt_sub_nat (a q : Nat) :
+    BitVec.ofInt 64 ((a : Int) - (q : Int)) = BitVec.ofNat 64 a - BitVec.ofNat 64 q := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_ofInt, BitVec.toNat_sub, BitVec.toNat_ofNat]
+  omega
+
+/-- The arithmetic shift by `n < 64` from the logical one: bias the word by `2^63`, shift, and
+remove the shifted bias. -/
+theorem sshiftRight_eq_bias (x : Word) (n : Nat) (hn : n < 64) :
+    x.sshiftRight n = (x + 0x8000000000000000) >>> n - (0x8000000000000000 : Word) >>> n := by
+  have hpos : 0 < 2 ^ n := Nat.pow_pos (by decide)
+  have hpow : (2 : Nat) ^ 63 = 2 ^ (63 - n) * 2 ^ n := by
+    rw [← Nat.pow_add]; congr 1; omega
+  have hc : (0x8000000000000000 : Word).toNat = 2 ^ 63 := rfl
+  have hA : (x + 0x8000000000000000) >>> n =
+      BitVec.ofNat 64 ((x + 0x8000000000000000).toNat / 2 ^ n) := by
+    apply BitVec.eq_of_toNat_eq
+    have h2 : (x + 0x8000000000000000).toNat / 2 ^ n < 2 ^ 64 :=
+      Nat.lt_of_le_of_lt (Nat.div_le_self _ _) (x + 0x8000000000000000).isLt
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt h2]
+  have hQ : (0x8000000000000000 : Word) >>> n = BitVec.ofNat 64 (2 ^ (63 - n)) := by
+    apply BitVec.eq_of_toNat_eq
+    have h2 : 2 ^ (63 - n) < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) (by omega)
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt h2, hc, hpow, Nat.mul_div_cancel _ hpos]
+  have hbias : x.toInt = ((x + 0x8000000000000000).toNat : Int) +
+      (-(2 ^ (63 - n) : Nat) : Int) * ((2 ^ n : Nat) : Int) := by
+    have hx := x.isLt
+    rw [Int.neg_mul, ← Int.natCast_mul, ← hpow, BitVec.toInt_eq_toNat_cond, BitVec.toNat_add, hc]
+    simp only [Nat.reducePow]
+    split <;> omega
+  have hne : ((2 ^ n : Nat) : Int) ≠ 0 := by omega
+  rw [BitVec.sshiftRight_eq, Int.shiftRight_eq_div_pow, hbias, Int.add_mul_ediv_right _ _ hne,
+    hA, hQ, ← Int.sub_eq_add_neg, ← Int.natCast_ediv]
+  exact ofInt_sub_nat _ _
 
 section ExpEval
 
@@ -149,35 +188,40 @@ theorem bin_eval {op : BOp} {a b : PureExp k} {x y : Word}
     (PureExp.bin op a b).toP.eval σ = (bvOp op x y).toNat := by
   simp only [PureExp.toP, PExp.eval, ha, hb, evalBOp_toNat]
 
-theorem andE_eval {a b : PureExp k} {x y : Bool}
-    (ha : a.toP.eval σ = (boolWord x).toNat) (hb : b.toP.eval σ = (boolWord y).toNat) :
-    (andE a b).toP.eval σ = (boolWord (x && y)).toNat := by
-  rw [andE, bin_eval σ ha hb]
-  cases x <;> cases y <;> rfl
+theorem shl_eval (n : Nat) {a z : PureExp k} {x : Word} (ha : a.toP.eval σ = x.toNat) :
+    (PureExp.bin (.shl n) a z).toP.eval σ = (x <<< n).toNat := by
+  simp only [PureExp.toP, PExp.eval, ha]
+  exact evalBOp_toNat (.shl n) x 0
+
+theorem lsr_eval (n : Nat) {a z : PureExp k} {x : Word} (ha : a.toP.eval σ = x.toNat) :
+    (PureExp.bin (.lsr n) a z).toP.eval σ = (x >>> n).toNat := by
+  simp only [PureExp.toP, PExp.eval, ha]
+  exact evalBOp_toNat (.lsr n) x 0
 
 theorem notE_eval {a : PureExp k} {x : Bool} (ha : a.toP.eval σ = (boolWord x).toNat) :
     (notE a).toP.eval σ = (boolWord (!x)).toNat := by
-  rw [notE, bin_eval σ ha (cw_eval σ 1)]
+  rw [notE, bin_eval σ ha (cw_eval σ 0)]
   cases x <;> rfl
 
-theorem maskE_eval {h a : PureExp k} {c : Bool} {x : Word}
-    (hh : h.toP.eval σ = (boolWord c).toNat) (ha : a.toP.eval σ = x.toNat) :
-    (maskE h a).toP.eval σ = (if c then x else 0).toNat := by
-  rw [maskE, bin_eval σ (bin_eval σ (cw_eval σ 0) hh) ha]
-  cases c
+theorem flagZ_eval {f a : PureExp k} {e : Bool} {x : Word}
+    (hf : f.toP.eval σ = (boolWord e).toNat) (ha : a.toP.eval σ = x.toNat) :
+    (flagZ f a).toP.eval σ = (boolWord (e && x == 0)).toNat := by
+  rw [flagZ, bin_eval σ ha hf]
+  cases e
   · simp [bvOp, boolWord]
-  · show ((0 - 1) &&& x).toNat = x.toNat
-    rw [show (0 : Word) - 1 = BitVec.allOnes 64 by decide, BitVec.allOnes_and]
+  · show (boolWord (decide (x.toNat < 1))).toNat = (boolWord (x == 0)).toNat
+    by_cases h : x = 0
+    · subst h; rfl
+    · have h0 : x.toNat ≠ 0 := fun h0 => h ((toNat_eq_zero x).1 h0)
+      rw [decide_eq_false (by omega), show (x == 0) = false by simpa using h]
 
-theorem muxE_eval {h a b : PureExp k} {c : Bool} {x y : Word}
-    (hh : h.toP.eval σ = (boolWord c).toNat) (ha : a.toP.eval σ = x.toNat)
-    (hb : b.toP.eval σ = y.toNat) :
-    (muxE h a b).toP.eval σ = (if c then x else y).toNat := by
-  rw [muxE, bin_eval σ hb (maskE_eval σ hh (bin_eval σ ha hb))]
-  cases c
-  · simp [bvOp]
-  · simp only [bvOp, ↓reduceIte]
-    rw [BitVec.xor_comm x y, ← BitVec.xor_assoc, BitVec.xor_self, BitVec.zero_xor]
+theorem flagNZ_eval {f a : PureExp k} {e : Bool} {x : Word}
+    (hf : f.toP.eval σ = (boolWord e).toNat) (ha : a.toP.eval σ = x.toNat) :
+    (flagNZ f a).toP.eval σ = (boolWord (e && x != 0)).toNat := by
+  rw [flagNZ, bin_eval σ (flagZ_eval σ hf ha) hf]
+  show (bvOp .ltu (boolWord (e && x == 0)) (boolWord e)).toNat =
+    (boolWord (e && !(x == 0))).toNat
+  cases e <;> cases (x == 0) <;> rfl
 
 theorem binE_eval (o : Binop) {a b : PureExp k} {x y : Word}
     (ha : a.toP.eval σ = x.toNat) (hb : b.toP.eval σ = y.toNat) :
@@ -214,37 +258,15 @@ theorem cmpE_eval (c : Cmp) {a b : PureExp k} {x y : Word}
   | Test => exact bin_eval σ (bin_eval σ ha hb) (cw_eval σ 0)
   | NotTest => exact bin_eval σ (bin_eval σ ha hb) (cw_eval σ 0)
 
-theorem signMask (x : Word) : 0 - x >>> 63 = if x.msb then BitVec.allOnes 64 else 0 := by
-  have hx := x.isLt
-  have h : x >>> 63 = if x.msb then 1 else 0 := by
-    apply BitVec.eq_of_toNat_eq
-    rw [BitVec.msb_eq_decide, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
-    by_cases hm : 2 ^ (64 - 1) ≤ x.toNat
-    · simp only [hm, decide_true, ↓reduceIte]
-      show x.toNat / 2 ^ 63 = 1
-      omega
-    · simp only [hm, decide_false, Bool.false_eq_true, ↓reduceIte]
-      show x.toNat / 2 ^ 63 = 0
-      omega
-  rw [h]
-  cases x.msb <;> decide
-
-theorem shiftE_eval (sh : Shift) (n : Nat) (hn : n < 64) {a : PureExp k} {x : Word}
+theorem shiftE_eval (sh : Shift) (n : Nat) (hn : n < 64) {a z : PureExp k} {x : Word}
     (ha : a.toP.eval σ = x.toNat) :
-    (shiftE sh a n).toP.eval σ = (shiftW sh x n).toNat := by
+    (shiftE sh a z n).toP.eval σ = (shiftW sh x n).toNat := by
   cases sh with
-  | Lsl => exact bin_eval σ ha (cw_eval σ 0)
-  | Lsr => exact bin_eval σ ha (cw_eval σ 0)
+  | Lsl => exact shl_eval σ n ha
+  | Lsr => exact lsr_eval σ n ha
   | Asr =>
-    have hs := bin_eval σ (op := .sub) (cw_eval σ 0) (bin_eval σ (op := .lsr 63) ha (cw_eval σ 0))
-    rw [shiftE, bin_eval σ (bin_eval σ (bin_eval σ ha hs) (cw_eval σ 0)) hs]
-    show ((x ^^^ (0 - x >>> 63)) >>> n ^^^ (0 - x >>> 63)).toNat = (x.sshiftRight n).toNat
-    rw [signMask]
-    cases hm : x.msb
-    · rw [BitVec.sshiftRight_eq_of_msb_false hm]
-      simp
-    · rw [BitVec.sshiftRight_eq_of_msb_true hm]
-      simp only [↓reduceIte, BitVec.xor_allOnes]
+    rw [shiftE, bin_eval σ (lsr_eval σ n (bin_eval σ ha (cw_eval σ _))) (cw_eval σ _)]
+    simp only [bvOp, shiftW, sshiftRight_eq_bias x n hn]
   | Ror =>
     by_cases h0 : n = 0
     · subst h0
@@ -252,7 +274,7 @@ theorem shiftE_eval (sh : Shift) (n : Nat) (hn : n < 64) {a : PureExp k} {x : Wo
       rw [ha, BitVec.rotateRight_def]
       simp
     · simp only [shiftE, h0, ↓reduceIte]
-      rw [bin_eval σ (bin_eval σ ha (cw_eval σ 0)) (bin_eval σ ha (cw_eval σ 0))]
+      rw [bin_eval σ (lsr_eval σ n ha) (shl_eval σ (64 - n) ha)]
       simp only [bvOp, shiftW, BitVec.rotateRight_def, Nat.mod_eq_of_lt hn]
 
 end ExpEval
@@ -261,11 +283,14 @@ end ExpEval
 
 def nPorts (L : Layout) : Nat := L.nvars + L.ncells + 2
 
+/-- `omega` after unfolding `nPorts`. -/
+macro "lomega" : tactic => `(tactic| (try simp only [nPorts] at *) <;> omega)
+
 /-- The environment variable `i` among the `nPorts L + m` of an environment with `m` scratch
 variables. Variable `i < nvars` is index `i`, cell `j` is `nvars + j`, the clock is
-`nvars + ncells` and `ok` is `nvars + ncells + 1`. The scratch variables are the address, the
-value and the enable flag of a store at `nPorts L`, `nPorts L + 1` and `nPorts L + 2`, then the
-`live` flag of the loop at nesting depth `lv` at `nPorts L + 3 + lv`. -/
+`nvars + ncells` and `ok` is `nvars + ncells + 1`. The scratch variables, from `nPorts L`, are
+the `live` flag of the loop at nesting depth `lv` at `+lv`, for `lv < nl`, and then the
+temporaries of the statement being run. -/
 def ix (L : Layout) (m i : Nat) : Fin (nPorts L + m) :=
   ⟨i % (nPorts L + m), Nat.mod_lt _ (by unfold nPorts; omega)⟩
 
@@ -278,114 +303,270 @@ theorem pv_eval {L : Layout} {m i : Nat} (σ : State) (h : i < nPorts L + m) :
     (pv L m i).toP.eval σ = σ.vars i := by
   simp only [pv, PureExp.toP, PExp.eval, ix_val h]
 
-/-- The value read at the address `A` from `n` cells starting at cell `j` with address `b`: the
-first cell whose address is `A`, as `selLoad`. -/
-def loadV (L : Layout) (m : Nat) (A : PureExp (nPorts L + m)) :
-    Nat → Nat → Word → PureExp (nPorts L + m)
-  | 0, _, _ => cw 0
-  | n + 1, j, b =>
-    muxE (.bin .eq A (cw b)) (pv L m (L.nvars + j)) (loadV L m A n (j + 1) (b + 8))
+/-! ## Expressions with loads -/
 
-/-- Whether one of `n` cells from address `b` has the address `A`. -/
-def loadD {k : Nat} (A : PureExp k) : Nat → Word → PureExp k
-  | 0, _ => cb false
-  | n + 1, b => .bin .or (.bin .eq A (cw b)) (loadD A n (b + 8))
+/-- The loads of an expression: each one gets a temporary. -/
+def FExp.loads : FExp → Nat
+  | .const _ | .var _ => 0
+  | .load a => a.loads + 1
+  | .op _ a b | .mul a b | .cmp _ a b => a.loads + b.loads
+  | .shift _ a _ => a.loads
 
-def trV (L : Layout) (m : Nat) : FExp → PureExp (nPorts L + m)
-  | .const w => cw w
-  | .var i => pv L m i
-  | .load a => loadV L m (trV L m a) L.ncells 0 L.base
-  | .op o a b => .bin (binE o) (trV L m a) (trV L m b)
-  | .mul a b => .bin .mul (trV L m a) (trV L m b)
-  | .cmp c a b => cmpE c (trV L m a) (trV L m b)
-  | .shift sh a n => shiftE sh (trV L m a) n
-
-/-- The flag that the expression is defined. -/
-def trD (L : Layout) (m : Nat) : FExp → PureExp (nPorts L + m)
-  | .const _ => cb true
-  | .var _ => cb true
-  | .load a => andE (trD L m a) (loadD (trV L m a) L.ncells L.base)
-  | .op _ a b => andE (trD L m a) (trD L m b)
-  | .mul a b => andE (trD L m a) (trD L m b)
-  | .cmp _ a b => andE (trD L m a) (trD L m b)
-  | .shift _ a _ => trD L m a
+/-- An expression without loads is defined. -/
+theorem eval_defined_of_noLoad (L : Layout) (s : MSt) :
+    ∀ e : FExp, e.loads = 0 → (e.eval L s).2 = true
+  | .const _, _ => rfl
+  | .var _, _ => rfl
+  | .load _, h => by simp [FExp.loads] at h
+  | .op _ a b, h => by
+    simp only [FExp.loads] at h
+    simp [FExp.eval, eval_defined_of_noLoad L s a (by omega),
+      eval_defined_of_noLoad L s b (by omega)]
+  | .mul a b, h => by
+    simp only [FExp.loads] at h
+    simp [FExp.eval, eval_defined_of_noLoad L s a (by omega),
+      eval_defined_of_noLoad L s b (by omega)]
+  | .cmp _ a b, h => by
+    simp only [FExp.loads] at h
+    simp [FExp.eval, eval_defined_of_noLoad L s a (by omega),
+      eval_defined_of_noLoad L s b (by omega)]
+  | .shift _ a _, h => by
+    simp only [FExp.loads] at h
+    simp [FExp.eval, eval_defined_of_noLoad L s a h]
 
 /-- The variables and cells of `σ` are those of `s`. -/
 structure EncVM (L : Layout) (σ : State) (s : MSt) : Prop where
   vars : ∀ i, i < L.nvars → σ.vars i = (s.vars.getD i 0).toNat
   mem : ∀ j, j < L.ncells → σ.vars (L.nvars + j) = (s.mem.getD j 0).toNat
 
-theorem load_eval (L : Layout) (m : Nat) (σ : State) (A : PureExp (nPorts L + m)) (a : Word)
-    (hA : A.toP.eval σ = a.toNat) : ∀ (ms : List Word) (j : Nat) (b : Word),
-    j + ms.length ≤ L.ncells →
-    (∀ i, i < ms.length → σ.vars (L.nvars + (j + i)) = (ms.getD i 0).toNat) →
-    (loadV L m A ms.length j b).toP.eval σ = (selLoad ms b a).1.toNat ∧
-      (loadD A ms.length b).toP.eval σ = (boolWord (selLoad ms b a).2).toNat
-  | [], _, _, _, _ => ⟨rfl, rfl⟩
-  | c :: ms, j, b, hj, hc => by
-    simp only [List.length_cons] at hj
-    obtain ⟨ihV, ihD⟩ := load_eval L m σ A a hA ms (j + 1) (b + 8) (by omega) (fun i hi => by
-      have := hc (i + 1) (by simpa using hi)
-      rw [show j + 1 + i = j + (i + 1) by omega, this]
-      rfl)
-    have hhit : (PureExp.bin .eq A (cw b)).toP.eval σ = (boolWord (a == b)).toNat :=
-      bin_eval σ hA (cw_eval σ b)
-    have hcell : (pv L m (L.nvars + j)).toP.eval σ = c.toNat := by
-      rw [pv_eval σ (by unfold nPorts; omega)]
-      exact hc 0 (by simp)
-    refine ⟨?_, ?_⟩
-    · simp only [List.length_cons, loadV, selLoad]
-      rw [muxE_eval σ hhit hcell ihV]
-      split <;> rfl
-    · simp only [List.length_cons, loadD, selLoad]
-      rw [bin_eval σ hhit ihD]
-      by_cases h : (a == b) = true
-      · simp only [h, ↓reduceIte]
-        cases (selLoad ms (b + 8) a).2 <;> rfl
-      · simp only [h, Bool.false_eq_true, ↓reduceIte]
-        cases (selLoad ms (b + 8) a).2 <;> simp [bvOp, boolWord]
+theorem EncVM.frame {L : Layout} {σ σ' : State} {s : MSt} (h : EncVM L σ s)
+    (hf : ∀ x, x < L.nvars + L.ncells → σ'.vars x = σ.vars x) : EncVM L σ' s :=
+  ⟨fun i hi => by rw [hf i (by omega)]; exact h.vars i hi,
+    fun j hj => by rw [hf _ (by omega)]; exact h.mem j hj⟩
 
-/-- The translated expression evaluates to the value of the expression, and its flag to whether
-it is defined. -/
-theorem trE_eval (L : Layout) (m : Nat) (σ : State) (s : MSt) (hs : s.Shaped L)
-    (henc : EncVM L σ s) : ∀ e : FExp, e.WF L →
-    (trV L m e).toP.eval σ = (e.eval L s).1.toNat ∧
-      (trD L m e).toP.eval σ = (boolWord (e.eval L s).2).toNat
-  | .const w, _ => ⟨rfl, rfl⟩
-  | .var i, h => by
-    refine ⟨?_, rfl⟩
-    rw [trV, pv_eval σ (by have : i < L.nvars := h; unfold nPorts; omega)]
-    exact henc.vars i h
-  | .load a, h => by
-    obtain ⟨hV, hD⟩ := trE_eval L m σ s hs henc a h
-    have hl := load_eval L m σ (trV L m a) (a.eval L s).1 hV s.mem 0 L.base
-      (by rw [hs.2]; omega) (fun i hi => by rw [Nat.zero_add]; exact henc.mem i (hs.2 ▸ hi))
-    rw [hs.2] at hl
-    exact ⟨hl.1, andE_eval σ hD hl.2⟩
-  | .op o a b, h => by
-    obtain ⟨haV, haD⟩ := trE_eval L m σ s hs henc a h.1
-    obtain ⟨hbV, hbD⟩ := trE_eval L m σ s hs henc b h.2
-    exact ⟨binE_eval σ o haV hbV, andE_eval σ haD hbD⟩
-  | .mul a b, h => by
-    obtain ⟨haV, haD⟩ := trE_eval L m σ s hs henc a h.1
-    obtain ⟨hbV, hbD⟩ := trE_eval L m σ s hs henc b h.2
-    exact ⟨bin_eval σ haV hbV, andE_eval σ haD hbD⟩
-  | .cmp c a b, h => by
-    obtain ⟨haV, haD⟩ := trE_eval L m σ s hs henc a h.1
-    obtain ⟨hbV, hbD⟩ := trE_eval L m σ s hs henc b h.2
-    exact ⟨cmpE_eval σ c haV hbV, andE_eval σ haD hbD⟩
-  | .shift sh a n, h => by
-    obtain ⟨haV, haD⟩ := trE_eval L m σ s hs henc a h.2
-    exact ⟨shiftE_eval σ sh n h.1 haV, haD⟩
+/-- A list of statements before a statement. -/
+def pre {k : Nat} (l : List (PureStmt k)) (st : PureStmt k) : PureStmt k := l.foldr .seq st
+
+/-- The list `l` runs from `σ` to `σ₁`: whatever follows it runs from `σ₁`. -/
+def Pre {k : Nat} (l : List (PureStmt k)) (d : Nat) (σ σ₁ : State) : Prop :=
+  ∀ rest σ', Runs (rest.toP d) σ₁ σ' → Runs ((pre l rest).toP d) σ σ'
+
+theorem Pre.nil {k : Nat} {d : Nat} (σ : State) : Pre ([] : List (PureStmt k)) d σ σ :=
+  fun _ _ h => h
+
+theorem Pre.cons {k : Nat} {d : Nat} {st : PureStmt k} {l : List (PureStmt k)} {σ σ₁ σ₂ : State}
+    (h : Runs (st.toP d) σ σ₁) (h₂ : Pre l d σ₁ σ₂) : Pre (st :: l) d σ σ₂ :=
+  fun rest σ' r => runs_seq h (h₂ rest σ' r)
+
+theorem Pre.one {k : Nat} {d : Nat} {st : PureStmt k} {σ σ₁ : State} (h : Runs (st.toP d) σ σ₁) :
+    Pre [st] d σ σ₁ :=
+  Pre.cons h (Pre.nil σ₁)
+
+theorem Pre.append {k : Nat} {d : Nat} {l₁ l₂ : List (PureStmt k)} {σ σ₁ σ₂ : State}
+    (h₁ : Pre l₁ d σ σ₁) (h₂ : Pre l₂ d σ₁ σ₂) : Pre (l₁ ++ l₂) d σ σ₂ := by
+  intro rest σ' r
+  rw [pre, List.foldr_append]
+  exact h₁ _ _ (h₂ _ _ r)
+
+section Stmt
+
+variable (L : Layout) (m nl : Nat)
+
+def sset (i : Nat) (e : PureExp (nPorts L + m)) : PureStmt (nPorts L + m) := .assign (ix L m i) e
+
+/-- The value of an expression, reading each load from its temporary. The temporaries of the
+expression start at `nPorts L + nl + o`. -/
+def trV : FExp → Nat → PureExp (nPorts L + m)
+  | .const w, _ => cw w
+  | .var i, _ => pv L m i
+  | .load a, o => pv L m (nPorts L + nl + o + a.loads)
+  | .op f a b, o => .bin (binE f) (trV a o) (trV b (o + a.loads))
+  | .mul a b, o => .bin .mul (trV a o) (trV b (o + a.loads))
+  | .cmp c a b, o => cmpE c (trV a o) (trV b (o + a.loads))
+  | .shift sh a n, o => shiftE sh (trV a o) (pv L m 0) n
+
+/-- Replace the address in the temporary `t` by the cell at that address among `n` cells, from
+cell `j` with address `b`: the first cell whose address it is, as `selLoad`. When there is none
+the load is undefined, which clears `ok`. -/
+def loadCells (t : Nat) : Nat → Nat → Word → PureStmt (nPorts L + m)
+  | 0, _, _ =>
+    .seq (sset L m (L.nvars + L.ncells + 1) (cb false))
+      (sset L m t (pv L m (L.nvars + L.ncells + 1)))
+  | n + 1, j, b =>
+    .ite (.bin .eq (pv L m t) (cw b)) (sset L m t (pv L m (L.nvars + j)))
+      (loadCells t n (j + 1) (b + 8))
+
+/-- The statements that fill the temporaries of an expression. -/
+def prep : FExp → Nat → List (PureStmt (nPorts L + m))
+  | .const _, _ | .var _, _ => []
+  | .load a, o =>
+    prep a o ++
+      [sset L m (nPorts L + nl + o + a.loads) (trV L m nl a o),
+        loadCells L m (nPorts L + nl + o + a.loads) L.ncells 0 L.base]
+  | .op _ a b, o | .mul a b, o | .cmp _ a b, o => prep a o ++ prep b (o + a.loads)
+  | .shift _ a _, o => prep a o
+
+variable {L m nl}
+
+theorem step_sset (i : Nat) (e : PureExp (nPorts L + m)) (σ : State) (d : Nat)
+    (h : i < nPorts L + m) {w : Nat} (he : e.toP.eval σ = w) :
+    ∃ σ', Runs ((sset L m i e).toP d) σ σ' ∧ σ'.vars i = w ∧
+      ∀ x, x ≠ i → σ'.vars x = σ.vars x := by
+  refine ⟨σ.setVar i w, ?_, setVar_eq _ _ _, fun x hx => setVar_ne _ _ _ _ hx⟩
+  have := runs_assign i e.toP σ
+  rw [he] at this
+  simpa only [sset, PureStmt.toP, ix_val h] using this
+
+theorem ne_zero_of_true {x : Nat} (h : x = (boolWord true).toNat) : x ≠ 0 := by
+  rw [h]; decide
+
+theorem loadCells_runs (d t : Nat) (ht : nPorts L ≤ t) (ht' : t < nPorts L + m) (a : Word) :
+    ∀ (ms : List Word) (j : Nat) (b : Word) (okb : Bool) (σ : State),
+    j + ms.length ≤ L.ncells →
+    σ.vars t = a.toNat → σ.vars (L.nvars + L.ncells + 1) = (boolWord okb).toNat →
+    (∀ i, i < ms.length → σ.vars (L.nvars + (j + i)) = (ms.getD i 0).toNat) →
+    ∃ σ', Runs ((loadCells L m t ms.length j b).toP d) σ σ' ∧
+      σ'.vars t = (selLoad ms b a).1.toNat ∧
+      σ'.vars (L.nvars + L.ncells + 1) = (boolWord (okb && (selLoad ms b a).2)).toNat ∧
+      ∀ x, x ≠ t → x ≠ L.nvars + L.ncells + 1 → σ'.vars x = σ.vars x
+  | [], j, b, okb, σ, _, _, _, _ => by
+    obtain ⟨σ1, r1, v1, f1⟩ := step_sset (L := L) (m := m) (L.nvars + L.ncells + 1) (cb false)
+      σ d (by lomega) (cb_eval σ false)
+    obtain ⟨σ2, r2, v2, f2⟩ := step_sset t (pv L m (L.nvars + L.ncells + 1)) σ1 d ht'
+      ((pv_eval σ1 (by lomega)).trans v1)
+    refine ⟨σ2, runs_seq r1 r2, v2, ?_, fun x h1 h2 => (f2 x h1).trans (f1 x h2)⟩
+    rw [f2 _ (by lomega), v1]
+    simp [selLoad]
+  | c :: ms, j, b, okb, σ, hj, hT, hok, hc => by
+    simp only [List.length_cons] at hj
+    have hcond : (PureExp.bin .eq (pv L m t) (cw b)).toP.eval σ = (boolWord (a == b)).toNat :=
+      bin_eval σ ((pv_eval σ ht').trans hT) (cw_eval σ b)
+    by_cases hab : a = b
+    · obtain ⟨σ1, r1, v1, f1⟩ := step_sset t (pv L m (L.nvars + j)) σ d ht'
+        ((pv_eval σ (by lomega)).trans (hc 0 (by simp)))
+      refine ⟨σ1, runs_ite_true (by rw [hcond, hab]; simp [boolWord]) r1, ?_, ?_,
+        fun x h1 _ => f1 x h1⟩
+      · rw [v1]; simp [selLoad, hab]
+      · rw [f1 _ (by lomega), hok]; simp [selLoad, hab]
+    · have hne : (a == b) = false := by simpa using hab
+      obtain ⟨σ', r, hT', hok', hfr⟩ := loadCells_runs d t ht ht' a ms (j + 1) (b + 8) okb σ
+        (by omega) hT hok (fun i hi => by
+          have := hc (i + 1) (by simpa using hi)
+          rw [show j + 1 + i = j + (i + 1) by omega, this]
+          rfl)
+      refine ⟨σ', runs_ite_false (by rw [hcond, hne]; rfl) r, ?_, ?_, hfr⟩
+      · rw [hT']; simp [selLoad, hne]
+      · rw [hok']; simp [selLoad, hne]
+
+/-- `prep e o` fills the temporaries of `e`: afterwards `trV e o` evaluates to the value of `e`
+in every state that agrees on the variables and on those temporaries, `ok` has been multiplied
+by whether `e` is defined, and nothing else has changed. -/
+theorem prep_runs (s : MSt) (hs : s.Shaped L) (d : Nat) :
+    ∀ (e : FExp) (o : Nat) (σ : State) (okb : Bool), e.WF L → nl + (o + e.loads) ≤ m →
+    EncVM L σ s → σ.vars (L.nvars + L.ncells + 1) = (boolWord okb).toNat →
+    ∃ σ₁, Pre (prep L m nl e o) d σ σ₁ ∧
+      σ₁.vars (L.nvars + L.ncells + 1) = (boolWord (okb && (e.eval L s).2)).toNat ∧
+      (∀ x, x ≠ L.nvars + L.ncells + 1 →
+        (x < nPorts L + nl + o ∨ nPorts L + nl + o + e.loads ≤ x) → σ₁.vars x = σ.vars x) ∧
+      ∀ σ', (∀ i, i < L.nvars → σ'.vars i = σ₁.vars i) →
+        (∀ x, nPorts L + nl + o ≤ x → x < nPorts L + nl + o + e.loads →
+          σ'.vars x = σ₁.vars x) →
+        (trV L m nl e o).toP.eval σ' = (e.eval L s).1.toNat
+  | .const w, _, σ, okb, _, _, _, hok =>
+    ⟨σ, Pre.nil σ, by simpa [FExp.eval] using hok, fun _ _ _ => rfl, fun _ _ _ => rfl⟩
+  | .var i, _, σ, okb, hwf, _, henc, hok =>
+    ⟨σ, Pre.nil σ, by simpa [FExp.eval] using hok, fun _ _ _ => rfl, fun σ' hv _ => by
+      have hi : i < L.nvars := hwf
+      rw [trV, pv_eval σ' (by lomega), hv i hi]
+      exact henc.vars i hi⟩
+  | .op f a b, o, σ, okb, hwf, hsz, henc, hok => by
+    simp only [FExp.loads] at hsz
+    obtain ⟨σa, pa, da, fa, va⟩ := prep_runs s hs d a o σ okb hwf.1 (by omega) henc hok
+    obtain ⟨σb, pb, db, fb, vb⟩ := prep_runs s hs d b (o + a.loads) σa _ hwf.2 (by omega)
+      (henc.frame fun x hx => fa x (by omega) (Or.inl (by lomega))) da
+    refine ⟨σb, pa.append pb, ?_, fun x h1 hx => ?_, fun σ' hv ht => ?_⟩
+    · rw [db, Bool.and_assoc]; rfl
+    · simp only [FExp.loads] at hx
+      rw [fb x h1 (by omega), fa x h1 (by omega)]
+    · simp only [FExp.loads] at ht
+      exact binE_eval σ' f
+        (va σ' (fun i hi => (hv i hi).trans (fb i (by omega) (Or.inl (by lomega))))
+          (fun x h1 h2 => (ht x h1 (by omega)).trans (fb x (by lomega) (by omega))))
+        (vb σ' hv (fun x h1 h2 => ht x (by omega) (by omega)))
+  | .mul a b, o, σ, okb, hwf, hsz, henc, hok => by
+    simp only [FExp.loads] at hsz
+    obtain ⟨σa, pa, da, fa, va⟩ := prep_runs s hs d a o σ okb hwf.1 (by omega) henc hok
+    obtain ⟨σb, pb, db, fb, vb⟩ := prep_runs s hs d b (o + a.loads) σa _ hwf.2 (by omega)
+      (henc.frame fun x hx => fa x (by omega) (Or.inl (by lomega))) da
+    refine ⟨σb, pa.append pb, ?_, fun x h1 hx => ?_, fun σ' hv ht => ?_⟩
+    · rw [db, Bool.and_assoc]; rfl
+    · simp only [FExp.loads] at hx
+      rw [fb x h1 (by omega), fa x h1 (by omega)]
+    · simp only [FExp.loads] at ht
+      exact bin_eval σ'
+        (va σ' (fun i hi => (hv i hi).trans (fb i (by omega) (Or.inl (by lomega))))
+          (fun x h1 h2 => (ht x h1 (by omega)).trans (fb x (by lomega) (by omega))))
+        (vb σ' hv (fun x h1 h2 => ht x (by omega) (by omega)))
+  | .cmp c a b, o, σ, okb, hwf, hsz, henc, hok => by
+    simp only [FExp.loads] at hsz
+    obtain ⟨σa, pa, da, fa, va⟩ := prep_runs s hs d a o σ okb hwf.1 (by omega) henc hok
+    obtain ⟨σb, pb, db, fb, vb⟩ := prep_runs s hs d b (o + a.loads) σa _ hwf.2 (by omega)
+      (henc.frame fun x hx => fa x (by omega) (Or.inl (by lomega))) da
+    refine ⟨σb, pa.append pb, ?_, fun x h1 hx => ?_, fun σ' hv ht => ?_⟩
+    · rw [db, Bool.and_assoc]; rfl
+    · simp only [FExp.loads] at hx
+      rw [fb x h1 (by omega), fa x h1 (by omega)]
+    · simp only [FExp.loads] at ht
+      exact cmpE_eval σ' c
+        (va σ' (fun i hi => (hv i hi).trans (fb i (by omega) (Or.inl (by lomega))))
+          (fun x h1 h2 => (ht x h1 (by omega)).trans (fb x (by lomega) (by omega))))
+        (vb σ' hv (fun x h1 h2 => ht x (by omega) (by omega)))
+  | .shift sh a n, o, σ, okb, hwf, hsz, henc, hok => by
+    simp only [FExp.loads] at hsz
+    obtain ⟨σa, pa, da, fa, va⟩ := prep_runs s hs d a o σ okb hwf.2 hsz henc hok
+    exact ⟨σa, pa, da, fa, fun σ' hv ht => shiftE_eval σ' sh n hwf.1 (va σ' hv ht)⟩
+  | .load a, o, σ, okb, hwf, hsz, henc, hok => by
+    simp only [FExp.loads] at hsz
+    obtain ⟨σa, pa, da, fa, va⟩ := prep_runs s hs d a o σ okb hwf (by omega) henc hok
+    obtain ⟨σ1, r1, v1, f1⟩ := step_sset (nPorts L + nl + o + a.loads) (trV L m nl a o) σa d
+      (by omega) (va σa (fun _ _ => rfl) (fun _ _ _ => rfl))
+    have port : ∀ x, x < L.nvars + L.ncells → σ1.vars x = σ.vars x := fun x hx => by
+      rw [f1 x (by lomega), fa x (by omega) (Or.inl (by lomega))]
+    obtain ⟨σ2, r2, v2, d2, f2⟩ := loadCells_runs (L := L) (m := m) d
+      (nPorts L + nl + o + a.loads) (by omega) (by omega) (a.eval L s).1 s.mem 0 L.base
+      (okb && (a.eval L s).2) σ1 (by rw [hs.2]; omega) v1
+      (by rw [f1 _ (by lomega)]; exact da)
+      (fun i hi => by
+        rw [Nat.zero_add, port _ (by have := hs.2; omega)]
+        exact henc.mem i (hs.2 ▸ hi))
+    rw [hs.2] at r2
+    refine ⟨σ2, pa.append (Pre.cons r1 (Pre.one r2)), ?_, fun x h1 hx => ?_, fun σ' hv ht => ?_⟩
+    · rw [d2]
+      simp only [FExp.eval, Bool.and_assoc]
+    · simp only [FExp.loads] at hx
+      rw [f2 x (by omega) h1, f1 x (by omega), fa x h1 (by omega)]
+    · simp only [FExp.loads] at ht
+      rw [trV, pv_eval σ' (by omega), ht _ (by omega) (by omega), v2]
+      simp [FExp.eval]
 
 /-! ## Statements -/
 
-/-- Loop nesting depth: the number of `live` flags the translation needs. -/
+/-- Loop nesting depth: the number of `live` flags. -/
 def FStmt.depth : FStmt → Nat
   | .skip | .assign _ _ | .store _ _ => 0
   | .seq a b => max a.depth b.depth
   | .ite _ t e => max t.depth e.depth
   | .while _ _ b => b.depth + 1
+
+/-- The most temporaries a statement needs: one for each load of an expression, and two more for
+the address and the value of a store. -/
+def FStmt.temps : FStmt → Nat
+  | .skip => 0
+  | .assign _ e => e.loads
+  | .store a v => a.loads + v.loads + 2
+  | .seq a b => max a.temps b.temps
+  | .ite c t e => max c.loads (max t.temps e.temps)
+  | .while _ c b => max c.loads b.temps
 
 /-- Every loop bound is a word. A `rep` counts in a word, so a larger bound cannot be run. -/
 def FStmt.BoundsWord : FStmt → Prop
@@ -394,74 +575,72 @@ def FStmt.BoundsWord : FStmt → Prop
   | .ite _ t e => t.BoundsWord ∧ e.BoundsWord
   | .while n _ b => n < W64 ∧ b.BoundsWord
 
-/-- `omega` after unfolding `nPorts`. -/
-macro "lomega" : tactic => `(tactic| (try simp only [nPorts] at *) <;> omega)
-
-section Stmt
-
-variable (L : Layout) (m : Nat)
-
-def sset (i : Nat) (e : PureExp (nPorts L + m)) : PureStmt (nPorts L + m) := .assign (ix L m i) e
+variable (L m nl)
 
 /-- A statement that changes nothing. -/
 def nop : PureStmt (nPorts L + m) :=
   sset L m (L.nvars + L.ncells + 1) (pv L m (L.nvars + L.ncells + 1))
 
-/-- `ok := ok && e`. -/
-def okAnd (e : PureExp (nPorts L + m)) : PureStmt (nPorts L + m) :=
-  sset L m (L.nvars + L.ncells + 1) (andE (pv L m (L.nvars + L.ncells + 1)) e)
-
-/-- Write the value scratch to the first of `n` cells, from cell `j` with address `b`, whose
-address is the address scratch, as `selStore`. The enable scratch is cleared at the first
-match. -/
-def storeCells : Nat → Nat → Word → PureStmt (nPorts L + m)
-  | 0, _, _ => nop L m
+/-- Write the value temporary `tv` to the first of `n` cells, from cell `j` with address `b`,
+whose address is the address temporary `ta`, as `selStore`. When there is none the store fails,
+which clears `ok`. -/
+def storeCells (ta tv : Nat) : Nat → Nat → Word → PureStmt (nPorts L + m)
+  | 0, _, _ => sset L m (L.nvars + L.ncells + 1) (cb false)
   | n + 1, j, b =>
-    .seq
-      (sset L m (L.nvars + j)
-        (muxE (andE (pv L m (nPorts L + 2)) (.bin .eq (pv L m (nPorts L)) (cw b)))
-          (pv L m (nPorts L + 1)) (pv L m (L.nvars + j))))
-      (.seq
-        (sset L m (nPorts L + 2)
-          (andE (pv L m (nPorts L + 2)) (notE (.bin .eq (pv L m (nPorts L)) (cw b)))))
-        (storeCells n (j + 1) (b + 8)))
+    .ite (.bin .eq (pv L m ta) (cw b)) (sset L m (L.nvars + j) (pv L m tv))
+      (storeCells ta tv n (j + 1) (b + 8))
 
-/-- One copy of a loop whose `live` flag is `nPorts L + 3 + lv`. A live copy tests the
-condition; when it is nonzero the copy needs a nonzero clock, decrements it and runs the body,
-and otherwise it clears the flag. -/
+/-- The test of one copy of a loop whose `live` flag is `nPorts L + lv`: the flag stays set
+when the copy is live and the condition is nonzero. A condition with a load is evaluated only
+in a live copy, because a miss clears `ok`. -/
+def testC (c : FExp) (lv : Nat) : PureStmt (nPorts L + m) :=
+  if c.loads = 0 then
+    sset L m (nPorts L + lv) (flagNZ (pv L m (nPorts L + lv)) (trV L m nl c 0))
+  else
+    .ite (pv L m (nPorts L + lv))
+      (pre (prep L m nl c 0)
+        (sset L m (nPorts L + lv) (flagNZ (pv L m (nPorts L + lv)) (trV L m nl c 0))))
+      (nop L m)
+
+/-- One copy of a loop: the test, and in a copy that is still live a clock that must be
+nonzero, its decrement, and the body. -/
 def loopBody (c : FExp) (body : PureStmt (nPorts L + m)) (lv : Nat) : PureStmt (nPorts L + m) :=
-  .ite (pv L m (nPorts L + 3 + lv))
-    (.seq (okAnd L m (trD L m c))
-      (.ite (trV L m c)
-        (.seq (okAnd L m (.bin .ne (pv L m (L.nvars + L.ncells)) (cw 0)))
-          (.seq
-            (sset L m (L.nvars + L.ncells) (.bin .sub (pv L m (L.nvars + L.ncells)) (cw 1)))
-            body))
-        (sset L m (nPorts L + 3 + lv) (cb false))))
-    (nop L m)
+  .seq (testC L m nl c lv)
+    (.ite (pv L m (nPorts L + lv))
+      (.seq
+        (sset L m (L.nvars + L.ncells + 1)
+          (flagNZ (pv L m (L.nvars + L.ncells + 1)) (pv L m (L.nvars + L.ncells))))
+        (.seq
+          (sset L m (L.nvars + L.ncells)
+            (.bin .sub (pv L m (L.nvars + L.ncells)) (pv L m (nPorts L + lv))))
+          body))
+      (nop L m))
 
 /-- After the last copy a loop that is still live needs its condition to be zero. -/
 def loopExit (c : FExp) (lv : Nat) : PureStmt (nPorts L + m) :=
-  .ite (pv L m (nPorts L + 3 + lv))
-    (okAnd L m (andE (trD L m c) (.bin .eq (trV L m c) (cw 0))))
+  .ite (pv L m (nPorts L + lv))
+    (pre (prep L m nl c 0)
+      (sset L m (L.nvars + L.ncells + 1)
+        (flagZ (pv L m (L.nvars + L.ncells + 1)) (trV L m nl c 0))))
     (nop L m)
 
 /-- The translation of a statement inside `lv` loops. -/
 def trS : FStmt → Nat → PureStmt (nPorts L + m)
   | .skip, _ => nop L m
-  | .assign i e, _ => .seq (okAnd L m (trD L m e)) (sset L m i (trV L m e))
+  | .assign i e, _ => pre (prep L m nl e 0) (sset L m i (trV L m nl e 0))
   | .store a v, _ =>
-    .seq (sset L m (nPorts L) (trV L m a))
-      (.seq (sset L m (nPorts L + 1) (trV L m v))
-        (.seq (okAnd L m (andE (trD L m a) (trD L m v)))
-          (.seq (sset L m (nPorts L + 2) (cb true))
-            (.seq (storeCells L m L.ncells 0 L.base)
-              (okAnd L m (notE (pv L m (nPorts L + 2))))))))
+    pre
+      (prep L m nl a 0 ++
+        (sset L m (nPorts L + nl + a.loads) (trV L m nl a 0) ::
+          (prep L m nl v (a.loads + 1) ++
+            [sset L m (nPorts L + nl + (a.loads + 1) + v.loads) (trV L m nl v (a.loads + 1))])))
+      (storeCells L m (nPorts L + nl + a.loads) (nPorts L + nl + (a.loads + 1) + v.loads)
+        L.ncells 0 L.base)
   | .seq a b, lv => .seq (trS a lv) (trS b lv)
-  | .ite c t e, lv => .seq (okAnd L m (trD L m c)) (.ite (trV L m c) (trS t lv) (trS e lv))
+  | .ite c t e, lv => pre (prep L m nl c 0) (.ite (trV L m nl c 0) (trS t lv) (trS e lv))
   | .while n c b, lv =>
-    .seq (sset L m (nPorts L + 3 + lv) (cb true))
-      (.seq (.rep n (loopBody L m c (trS b (lv + 1)) lv)) (loopExit L m c lv))
+    .seq (sset L m (nPorts L + lv) (cb true))
+      (.seq (.rep n (loopBody L m nl c (trS b (lv + 1)) lv)) (loopExit L m nl c lv))
 
 /-! ### Runs of the building blocks -/
 
@@ -472,14 +651,9 @@ structure Enc (σ : State) (s : MSt) : Prop where
   clock : σ.vars (L.nvars + L.ncells) = s.clock.toNat
   ok : σ.vars (L.nvars + L.ncells + 1) = (boolWord s.ok).toNat
 
-variable {L}
+variable {L m nl}
 
 theorem Enc.vm {σ : State} {s : MSt} (h : Enc L σ s) : EncVM L σ s := ⟨h.vars, h.mem⟩
-
-theorem EncVM.frame {σ σ' : State} {s : MSt} (h : EncVM L σ s)
-    (hf : ∀ x, x < L.nvars + L.ncells → σ'.vars x = σ.vars x) : EncVM L σ' s :=
-  ⟨fun i hi => by rw [hf i (by omega)]; exact h.vars i hi,
-    fun j hj => by rw [hf _ (by omega)]; exact h.mem j hj⟩
 
 theorem Enc.updScratch {σ σ' : State} {s : MSt} (h : Enc L σ s)
     (hf : ∀ x, x < nPorts L → σ'.vars x = σ.vars x) : Enc L σ' s :=
@@ -489,31 +663,32 @@ theorem Enc.updScratch {σ σ' : State} {s : MSt} (h : Enc L σ s)
 
 theorem Enc.updOk {σ σ' : State} {s : MSt} (h : Enc L σ s) (b : Bool)
     (hv : σ'.vars (L.nvars + L.ncells + 1) = (boolWord b).toNat)
-    (hf : ∀ x, x ≠ L.nvars + L.ncells + 1 → σ'.vars x = σ.vars x) :
+    (hf : ∀ x, x < nPorts L → x ≠ L.nvars + L.ncells + 1 → σ'.vars x = σ.vars x) :
     Enc L σ' { s with ok := b } :=
-  ⟨fun i hi => by rw [hf i (by omega)]; exact h.vars i hi,
-    fun j hj => by rw [hf _ (by omega)]; exact h.mem j hj,
-    by rw [hf _ (by omega)]; exact h.clock, hv⟩
+  ⟨fun i hi => by rw [hf i (by lomega) (by omega)]; exact h.vars i hi,
+    fun j hj => by rw [hf _ (by lomega) (by omega)]; exact h.mem j hj,
+    by rw [hf _ (by lomega) (by omega)]; exact h.clock, hv⟩
 
 theorem Enc.updClock {σ σ' : State} {s : MSt} (h : Enc L σ s) (c : Word)
     (hv : σ'.vars (L.nvars + L.ncells) = c.toNat)
-    (hf : ∀ x, x ≠ L.nvars + L.ncells → σ'.vars x = σ.vars x) :
+    (hf : ∀ x, x < nPorts L → x ≠ L.nvars + L.ncells → σ'.vars x = σ.vars x) :
     Enc L σ' { s with clock := c } :=
-  ⟨fun i hi => by rw [hf i (by omega)]; exact h.vars i hi,
-    fun j hj => by rw [hf _ (by omega)]; exact h.mem j hj,
-    hv, by rw [hf _ (by omega)]; exact h.ok⟩
+  ⟨fun i hi => by rw [hf i (by lomega) (by omega)]; exact h.vars i hi,
+    fun j hj => by rw [hf _ (by lomega) (by omega)]; exact h.mem j hj,
+    hv, by rw [hf _ (by lomega) (by omega)]; exact h.ok⟩
 
 theorem Enc.updVar {σ σ' : State} {s : MSt} (h : Enc L σ s) (hs : s.Shaped L) {i : Nat}
     (hi : i < L.nvars) (w : Word) (hv : σ'.vars i = w.toNat)
-    (hf : ∀ x, x ≠ i → σ'.vars x = σ.vars x) :
+    (hf : ∀ x, x < nPorts L → x ≠ i → σ'.vars x = σ.vars x) :
     Enc L σ' { s with vars := s.vars.set i w } := by
-  refine ⟨fun i' hi' => ?_, fun j hj => by rw [hf _ (by omega)]; exact h.mem j hj,
-    by rw [hf _ (by omega)]; exact h.clock, by rw [hf _ (by omega)]; exact h.ok⟩
+  refine ⟨fun i' hi' => ?_, fun j hj => by rw [hf _ (by lomega) (by omega)]; exact h.mem j hj,
+    by rw [hf _ (by lomega) (by omega)]; exact h.clock,
+    by rw [hf _ (by lomega) (by omega)]; exact h.ok⟩
   have hl : i < s.vars.length := by rw [hs.1]; exact hi
   by_cases e : i' = i
   · subst e
     simp [hv, List.getD_eq_getElem?_getD, hl]
-  · rw [hf i' e, h.vars i' hi']
+  · rw [hf i' (by lomega) e, h.vars i' hi']
     simp [List.getD_eq_getElem?_getD, Ne.symm e]
 
 theorem Enc.congr {σ : State} {s : MSt} (h : Enc L σ s) (s' : MSt) (hv : s'.vars = s.vars)
@@ -526,10 +701,8 @@ theorem Enc.congr {σ : State} {s : MSt} (h : Enc L σ s) (s' : MSt) (hv : s'.va
 /-- The loop-private variables a statement inside `lv` loops, run at counter depth `d`, leaves
 alone: the `live` flags and the counters of the enclosing loops. -/
 def Keeps (L : Layout) (m lv d : Nat) (σ σ' : State) : Prop :=
-  ∀ x, (nPorts L + 3 ≤ x ∧ x < nPorts L + 3 + lv) ∨ (nPorts L + m ≤ x ∧ x < nPorts L + m + d) →
+  ∀ x, (nPorts L ≤ x ∧ x < nPorts L + lv) ∨ (nPorts L + m ≤ x ∧ x < nPorts L + m + d) →
     σ'.vars x = σ.vars x
-
-variable {m}
 
 theorem Keeps.refl {lv d : Nat} (σ : State) : Keeps L m lv d σ σ := fun _ _ => rfl
 
@@ -539,8 +712,7 @@ theorem Keeps.trans {lv d : Nat} {σ σ₁ σ₂ : State} (h₁ : Keeps L m lv d
 
 theorem Keeps.step {lv d : Nat} {σ σ₁ σ₂ : State} (h : Keeps L m lv d σ σ₁) {y : Nat}
     (hf : ∀ x, x ≠ y → σ₂.vars x = σ₁.vars x)
-    (hy : ¬((nPorts L + 3 ≤ y ∧ y < nPorts L + 3 + lv) ∨
-      (nPorts L + m ≤ y ∧ y < nPorts L + m + d))) :
+    (hy : ¬((nPorts L ≤ y ∧ y < nPorts L + lv) ∨ (nPorts L + m ≤ y ∧ y < nPorts L + m + d))) :
     Keeps L m lv d σ σ₂ :=
   fun x hx => (hf x (by omega)).trans (h x hx)
 
@@ -548,96 +720,123 @@ theorem Keeps.weaken {lv d : Nat} {σ σ' : State} (h : Keeps L m (lv + 1) (d + 
     Keeps L m lv d σ σ' :=
   fun x hx => h x (by omega)
 
-variable (L m)
-
 theorem setVar_self (σ : State) (x : Nat) : σ.setVar x (σ.vars x) = σ := by
   cases σ
   simp only [State.setVar, State.mk.injEq, and_true]
   funext y
   split <;> simp [*]
 
-theorem step_sset (i : Nat) (e : PureExp (nPorts L + m)) (σ : State) (d : Nat)
-    (h : i < nPorts L + m) {w : Nat} (he : e.toP.eval σ = w) :
-    ∃ σ', Runs ((sset L m i e).toP d) σ σ' ∧ σ'.vars i = w ∧
-      ∀ x, x ≠ i → σ'.vars x = σ.vars x := by
-  refine ⟨σ.setVar i w, ?_, setVar_eq _ _ _, fun x hx => setVar_ne _ _ _ _ hx⟩
-  have := runs_assign i e.toP σ
-  rw [he] at this
-  simpa only [sset, PureStmt.toP, ix_val h] using this
-
+variable (L m) in
 theorem runs_nop (σ : State) (d : Nat) : Runs ((nop L m).toP d) σ σ := by
   have := runs_assign (L.nvars + L.ncells + 1) (pv L m (L.nvars + L.ncells + 1)).toP σ
   rw [pv_eval σ (by lomega), setVar_self] at this
-  simpa only [nop, sset, PureStmt.toP, ix_val (show L.nvars + L.ncells + 1 < nPorts L + m by lomega)]
-    using this
+  simpa only [nop, sset, PureStmt.toP,
+    ix_val (show L.nvars + L.ncells + 1 < nPorts L + m by lomega)] using this
 
-variable {L m}
+/-- `prep e 0` from a state holding `s`: the state then holds `s` with `ok` multiplied by
+whether `e` is defined, and `trV e 0` evaluates to the value of `e`. -/
+theorem prepE_runs (d : Nat) {σ : State} {s : MSt} (e : FExp) (o : Nat) (hwf : e.WF L)
+    (hsz : nl + (o + e.loads) ≤ m) (hs : s.Shaped L) (henc : Enc L σ s) :
+    ∃ σ₁, Pre (prep L m nl e o) d σ σ₁ ∧ Enc L σ₁ { s with ok := s.ok && (e.eval L s).2 } ∧
+      (∀ x, x ≠ L.nvars + L.ncells + 1 →
+        (x < nPorts L + nl + o ∨ nPorts L + nl + o + e.loads ≤ x) → σ₁.vars x = σ.vars x) ∧
+      ∀ σ', (∀ i, i < L.nvars → σ'.vars i = σ₁.vars i) →
+        (∀ x, nPorts L + nl + o ≤ x → x < nPorts L + nl + o + e.loads →
+          σ'.vars x = σ₁.vars x) →
+        (trV L m nl e o).toP.eval σ' = (e.eval L s).1.toNat := by
+  obtain ⟨σ1, p1, d1, f1, v1⟩ := prep_runs (m := m) (nl := nl) s hs d e o σ s.ok hwf hsz henc.vm
+    henc.ok
+  exact ⟨σ1, p1, henc.updOk _ d1 fun x hx h1 => f1 x h1 (Or.inl (by omega)), f1, v1⟩
 
-theorem step_okAnd {σ : State} {s : MSt} (h : Enc L σ s) {e : PureExp (nPorts L + m)} {b : Bool}
-    (he : e.toP.eval σ = (boolWord b).toNat) (d : Nat) :
-    ∃ σ', Runs ((okAnd L m e).toP d) σ σ' ∧ Enc L σ' { s with ok := s.ok && b } ∧
-      ∀ x, x ≠ L.nvars + L.ncells + 1 → σ'.vars x = σ.vars x := by
-  obtain ⟨σ', r, hv, hf⟩ := step_sset L m (L.nvars + L.ncells + 1)
-    (andE (pv L m (L.nvars + L.ncells + 1)) e) σ d (by lomega)
-    (andE_eval σ ((pv_eval σ (by lomega)).trans h.ok) he)
-  exact ⟨σ', r, h.updOk _ hv hf, hf⟩
-
-theorem ne_zero_of_true {x : Nat} (h : x = (boolWord true).toNat) : x ≠ 0 := by
-  rw [h]; decide
-
-theorem storeCells_runs (d : Nat) (hm : 3 ≤ m) (a v : Word) :
-    ∀ (ms : List Word) (j : Nat) (b : Word) (en : Bool) (σ : State),
+theorem storeCells_runs (d ta tv : Nat) (hta : nPorts L ≤ ta) (hta' : ta < nPorts L + m)
+    (htv : nPorts L ≤ tv) (htv' : tv < nPorts L + m) (a v : Word) :
+    ∀ (ms : List Word) (j : Nat) (b : Word) (okb : Bool) (σ : State),
     j + ms.length ≤ L.ncells →
-    σ.vars (nPorts L) = a.toNat → σ.vars (nPorts L + 1) = v.toNat →
-    σ.vars (nPorts L + 2) = (boolWord en).toNat →
+    σ.vars ta = a.toNat → σ.vars tv = v.toNat →
+    σ.vars (L.nvars + L.ncells + 1) = (boolWord okb).toNat →
     (∀ i, i < ms.length → σ.vars (L.nvars + (j + i)) = (ms.getD i 0).toNat) →
-    ∃ σ', Runs ((storeCells L m ms.length j b).toP d) σ σ' ∧
+    ∃ σ', Runs ((storeCells L m ta tv ms.length j b).toP d) σ σ' ∧
       (∀ i, i < ms.length →
-        σ'.vars (L.nvars + (j + i)) = ((selStore en ms b a v).getD i 0).toNat) ∧
-      σ'.vars (nPorts L + 2) = (boolWord (en && !(selLoad ms b a).2)).toNat ∧
-      ∀ x, x ≠ nPorts L + 2 → (x < L.nvars + j ∨ L.nvars + j + ms.length ≤ x) →
+        σ'.vars (L.nvars + (j + i)) = ((selStore true ms b a v).getD i 0).toNat) ∧
+      σ'.vars (L.nvars + L.ncells + 1) = (boolWord (okb && (selLoad ms b a).2)).toNat ∧
+      ∀ x, x ≠ L.nvars + L.ncells + 1 → (x < L.nvars + j ∨ L.nvars + j + ms.length ≤ x) →
         σ'.vars x = σ.vars x
-  | [], j, b, en, σ, _, _, _, hE, _ =>
-    ⟨σ, runs_nop L m σ d, fun i hi => absurd hi (by simp), by simpa [selLoad] using hE,
-      fun _ _ _ => rfl⟩
-  | c :: ms, j, b, en, σ, hj, hA, hV, hE, hc => by
+  | [], j, b, okb, σ, _, _, _, _, _ => by
+    obtain ⟨σ1, r1, v1, f1⟩ := step_sset (L := L) (m := m) (L.nvars + L.ncells + 1) (cb false)
+      σ d (by lomega) (cb_eval σ false)
+    exact ⟨σ1, r1, fun i hi => absurd hi (by simp), by rw [v1]; simp [selLoad],
+      fun x h1 _ => f1 x h1⟩
+  | c :: ms, j, b, okb, σ, hj, hA, hV, hok, hc => by
     simp only [List.length_cons] at hj
-    have hhit : (andE (pv L m (nPorts L + 2)) (.bin .eq (pv L m (nPorts L)) (cw b))).toP.eval σ =
-        (boolWord (en && a == b)).toNat :=
-      andE_eval σ ((pv_eval σ (by omega)).trans hE)
-        (bin_eval σ ((pv_eval σ (by omega)).trans hA) (cw_eval σ b))
-    obtain ⟨σ1, r1, v1, f1⟩ := step_sset L m (L.nvars + j) _ σ d (by lomega)
-      (muxE_eval σ hhit ((pv_eval σ (by omega)).trans hV)
-        ((pv_eval σ (by lomega)).trans (hc 0 (by simp))))
-    have hE1 :
-        (andE (pv L m (nPorts L + 2)) (notE (.bin .eq (pv L m (nPorts L)) (cw b)))).toP.eval σ1 =
-          (boolWord (en && !(a == b))).toNat :=
-      andE_eval σ1 ((pv_eval σ1 (by omega)).trans ((f1 _ (by lomega)).trans hE))
-        (notE_eval σ1 (x := a == b) (bin_eval σ1
-          ((pv_eval σ1 (by omega)).trans ((f1 _ (by lomega)).trans hA)) (cw_eval σ1 b)))
-    obtain ⟨σ2, r2, v2, f2⟩ := step_sset L m (nPorts L + 2) _ σ1 d (by omega) hE1
-    obtain ⟨σ', r3, hcells, hE', hfr⟩ := storeCells_runs d hm a v ms (j + 1) (b + 8)
-      (en && !(a == b)) σ2 (by omega)
-      (by rw [f2 _ (by omega), f1 _ (by lomega)]; exact hA)
-      (by rw [f2 _ (by omega), f1 _ (by lomega)]; exact hV) v2
-      (fun i hi => by
-        have := hc (i + 1) (by simpa using hi)
-        rw [f2 _ (by lomega), f1 _ (by omega), show j + 1 + i = j + (i + 1) by omega, this]
-        rfl)
-    refine ⟨σ', runs_seq r1 (runs_seq r2 r3), fun i hi => ?_, ?_, fun x hx hr => ?_⟩
-    · cases i with
-      | zero =>
-        rw [Nat.add_zero, hfr _ (by lomega) (Or.inl (by omega)), f2 _ (by lomega), v1]
-        simp [selStore]
-      | succ i =>
-        have := hcells i (by simpa using hi)
-        rw [show j + (i + 1) = j + 1 + i by omega, this]
-        simp [selStore]
-    · rw [hE']
-      simp only [selLoad]
-      cases en <;> cases (a == b) <;> simp
-    · simp only [List.length_cons] at hr
-      rw [hfr x hx (by omega), f2 x hx, f1 x (by omega)]
+    have hcond : (PureExp.bin .eq (pv L m ta) (cw b)).toP.eval σ = (boolWord (a == b)).toNat :=
+      bin_eval σ ((pv_eval σ hta').trans hA) (cw_eval σ b)
+    by_cases hab : a = b
+    · obtain ⟨σ1, r1, v1, f1⟩ := step_sset (L.nvars + j) (pv L m tv) σ d (by lomega)
+        ((pv_eval σ htv').trans hV)
+      refine ⟨σ1, runs_ite_true (by rw [hcond, hab]; simp [boolWord]) r1, fun i hi => ?_, ?_,
+        fun x _ hr => f1 x (by simp only [List.length_cons] at hr; omega)⟩
+      · cases i with
+        | zero => rw [Nat.add_zero, v1]; simp [selStore, hab]
+        | succ i =>
+          rw [f1 _ (by omega), hc (i + 1) hi]
+          simp [selStore, hab, selStore_false]
+      · rw [f1 _ (by lomega), hok]; simp [selLoad, hab]
+    · have hne : (a == b) = false := by simpa using hab
+      obtain ⟨σ', r, hcells, hok', hfr⟩ := storeCells_runs d ta tv hta hta' htv htv' a v ms
+        (j + 1) (b + 8) okb σ (by omega) hA hV hok (fun i hi => by
+          have := hc (i + 1) (by simpa using hi)
+          rw [show j + 1 + i = j + (i + 1) by omega, this]
+          rfl)
+      refine ⟨σ', runs_ite_false (by rw [hcond, hne]; rfl) r, fun i hi => ?_, ?_,
+        fun x h1 hr => hfr x h1 (by simp only [List.length_cons] at hr; omega)⟩
+      · cases i with
+        | zero =>
+          rw [Nat.add_zero, hfr _ (by lomega) (Or.inl (by omega)), ← Nat.add_zero j, hc 0 hi]
+          simp [selStore, hne]
+        | succ i =>
+          have := hcells i (by simpa using hi)
+          rw [show j + (i + 1) = j + 1 + i by omega, this]
+          simp [selStore, hne]
+      · rw [hok']; simp [selLoad, hne]
+
+/-- The test of a loop copy: `ok` records that the condition is defined when the copy is live,
+and the flag stays set when the copy is live and the condition is nonzero. -/
+theorem testC_runs (d lv : Nat) {σ : State} {s : MSt} {e : Bool} (c : FExp) (hwf : c.WF L)
+    (hsz : nl + c.loads ≤ m) (hlv : lv < nl) (hs : s.Shaped L) (henc : Enc L σ s)
+    (hl : σ.vars (nPorts L + lv) = (boolWord e).toNat) :
+    ∃ σ₁, Runs ((testC L m nl c lv).toP d) σ σ₁ ∧
+      Enc L σ₁ { s with ok := s.ok && (!e || (c.eval L s).2) } ∧
+      σ₁.vars (nPorts L + lv) = (boolWord (e && (c.eval L s).1 != 0)).toNat ∧
+      ∀ x, (nPorts L ≤ x ∧ x < nPorts L + nl ∨ nPorts L + m ≤ x) → x ≠ nPorts L + lv →
+        σ₁.vars x = σ.vars x := by
+  by_cases h0 : c.loads = 0
+  · obtain ⟨σp, -, -, fp, vp⟩ := prepE_runs (m := m) (nl := nl) d c 0 hwf (by omega) hs henc
+    have hV : (trV L m nl c 0).toP.eval σ = ((c.eval L s).1).toNat :=
+      vp σ (fun i hi => (fp i (by omega) (Or.inl (by lomega))).symm)
+        (fun x h1 h2 => by omega)
+    obtain ⟨σ1, r1, v1, f1⟩ := step_sset (nPorts L + lv)
+      (flagNZ (pv L m (nPorts L + lv)) (trV L m nl c 0)) σ d (by omega)
+      (flagNZ_eval σ ((pv_eval σ (by omega)).trans hl) hV)
+    refine ⟨σ1, by simpa only [testC, h0, ↓reduceIte] using r1, ?_, v1, fun x _ hx => f1 x hx⟩
+    refine (henc.updScratch fun x hx => f1 x (by omega)).congr _ rfl rfl rfl ?_
+    simp [eval_defined_of_noLoad L s c h0]
+  · simp only [testC, h0, ↓reduceIte]
+    cases e with
+    | false =>
+      refine ⟨σ, runs_ite_false ((pv_eval σ (by omega)).trans hl) (runs_nop L m σ d), ?_,
+        by simpa using hl, fun _ _ _ => rfl⟩
+      exact henc.congr _ rfl rfl rfl (by simp)
+    | true =>
+      obtain ⟨σp, pp, ep, fp, vp⟩ := prepE_runs (m := m) (nl := nl) d c 0 hwf (by omega) hs henc
+      obtain ⟨σ1, r1, v1, f1⟩ := step_sset (nPorts L + lv)
+        (flagNZ (pv L m (nPorts L + lv)) (trV L m nl c 0)) σp d (by omega)
+        (flagNZ_eval σp
+          ((pv_eval σp (by omega)).trans ((fp _ (by lomega) (Or.inl (by omega))).trans hl))
+          (vp σp (fun _ _ => rfl) (fun _ _ _ => rfl)))
+      refine ⟨σ1, runs_ite_true (ne_zero_of_true ((pv_eval σ (by omega)).trans hl))
+        (pp _ _ r1), ?_, v1, fun x hx h1 => ?_⟩
+      · exact (ep.updScratch fun x hx => f1 x (by omega)).congr _ rfl rfl rfl (by simp)
+      · rw [f1 x h1, fp x (by lomega) (by omega)]
 
 theorem mexec_assign (s : MSt) (i : Nat) (e : FExp) :
     mexec L (.assign i e) true s =
@@ -652,168 +851,186 @@ theorem mexec_store (s : MSt) (a v : FExp) :
           (selLoad s.mem L.base (a.eval L s).1).2) } := by
   simp [mexec]
 
+/-- One copy of an unrolled loop. -/
+theorem mloop_step (c : FExp) (body : Bool → MSt → MSt) (n : Nat) (e : Bool) (s : MSt) :
+    mloop L c body (n + 1) e s =
+      mloop L c body n (e && (c.eval L s).1 != 0)
+        (body (e && (c.eval L s).1 != 0)
+          { s with
+            ok := s.ok && (!e || (c.eval L s).2) &&
+              (!(e && (c.eval L s).1 != 0) || s.clock != 0)
+            clock := if (e && (c.eval L s).1 != 0) = true then s.clock - 1 else s.clock }) :=
+  rfl
+
 end Stmt
+
 
 /-! ## The run of a translated statement -/
 
 /-- From a state holding `s`, the translation of `p` runs to a state holding `mexec L p true s`
 and leaves the flags and counters of the enclosing loops alone. -/
-theorem trS_runs (L : Layout) (m : Nat) : ∀ (p : FStmt) (lv d : Nat) (σ : State) (s : MSt),
-    p.WF L → p.BoundsWord → lv + p.depth + 3 ≤ m → s.Shaped L → Enc L σ s →
-    ∃ σ', Runs ((trS L m p lv).toP d) σ σ' ∧ Enc L σ' (mexec L p true s) ∧ Keeps L m lv d σ σ'
-  | .skip, _, d, σ, _, _, _, _, _, henc => ⟨σ, runs_nop L m σ d, henc, Keeps.refl σ⟩
-  | .assign i e, lv, d, σ, s, hwf, _, hm, hs, henc => by
-    obtain ⟨-, hD⟩ := trE_eval L m σ s hs henc.vm e hwf.2
-    obtain ⟨σ1, r1, e1, f1⟩ := step_okAnd henc hD d
-    obtain ⟨hV1, -⟩ := trE_eval L m σ1 s hs (henc.vm.frame fun x hx => f1 x (by omega)) e hwf.2
-    obtain ⟨σ2, r2, v2, f2⟩ := step_sset L m i (trV L m e) σ1 d
-      (by have : i < L.nvars := hwf.1; lomega) hV1
-    refine ⟨σ2, runs_seq r1 r2, ?_, ((Keeps.refl σ).step f1 (by lomega)).step f2
-      (by have : i < L.nvars := hwf.1; lomega)⟩
-    rw [mexec_assign]
-    exact e1.updVar hs hwf.1 _ v2 f2
-  | .store a v, lv, d, σ, s, hwf, _, hm, hs, henc => by
-    obtain ⟨haV, -⟩ := trE_eval L m σ s hs henc.vm a hwf.1
-    obtain ⟨σ1, r1, v1, f1⟩ := step_sset L m (nPorts L) (trV L m a) σ d (by omega) haV
-    have enc1 : Enc L σ1 s := henc.updScratch fun x hx => f1 x (by omega)
-    obtain ⟨hvV, -⟩ := trE_eval L m σ1 s hs enc1.vm v hwf.2
-    obtain ⟨σ2, r2, v2, f2⟩ := step_sset L m (nPorts L + 1) (trV L m v) σ1 d (by omega) hvV
-    have enc2 : Enc L σ2 s := enc1.updScratch fun x hx => f2 x (by omega)
-    obtain ⟨-, haD⟩ := trE_eval L m σ2 s hs enc2.vm a hwf.1
-    obtain ⟨-, hvD⟩ := trE_eval L m σ2 s hs enc2.vm v hwf.2
-    obtain ⟨σ3, r3, enc3, f3⟩ := step_okAnd enc2 (andE_eval σ2 haD hvD) d
-    obtain ⟨σ4, r4, v4, f4⟩ := step_sset L m (nPorts L + 2) (cb true) σ3 d (by omega)
-      (cb_eval σ3 true)
-    have enc4 := enc3.updScratch fun x hx => f4 x (by omega)
-    obtain ⟨σ5, r5, hcells, hE5, f5⟩ := storeCells_runs (L := L) (m := m) d (by omega)
-      (a.eval L s).1 (v.eval L s).1 s.mem 0 L.base true σ4 (by rw [hs.2]; omega)
-      (by rw [f4 _ (by omega), f3 _ (by lomega), f2 _ (by omega), v1])
-      (by rw [f4 _ (by omega), f3 _ (by lomega), v2]) v4
-      (fun i hi => by rw [Nat.zero_add]; exact enc4.mem i (hs.2 ▸ hi))
+theorem trS_runs (L : Layout) (m nl : Nat) :
+    ∀ (p : FStmt) (lv d : Nat) (σ : State) (s : MSt),
+    p.WF L → p.BoundsWord → lv + p.depth ≤ nl → nl + p.temps ≤ m → s.Shaped L → Enc L σ s →
+    ∃ σ', Runs ((trS L m nl p lv).toP d) σ σ' ∧ Enc L σ' (mexec L p true s) ∧ Keeps L m lv d σ σ'
+  | .skip, _, d, σ, _, _, _, _, _, _, henc => ⟨σ, runs_nop L m σ d, henc, Keeps.refl σ⟩
+  | .assign i e, lv, d, σ, s, hwf, _, hlv, hsz, hs, henc => by
+    simp only [FStmt.depth, FStmt.temps] at hlv hsz
+    have hi : i < L.nvars := hwf.1
+    obtain ⟨σ1, p1, e1, f1, hV⟩ := prepE_runs (m := m) (nl := nl) d e 0 hwf.2 (by omega) hs henc
+    obtain ⟨σ2, r2, v2, f2⟩ := step_sset i (trV L m nl e 0) σ1 d (by lomega)
+      (hV σ1 (fun _ _ => rfl) (fun _ _ _ => rfl))
+    refine ⟨σ2, p1 _ _ r2, ?_, fun x hx => ?_⟩
+    · rw [mexec_assign]
+      exact e1.updVar hs hi _ v2 fun x _ hx => f2 x hx
+    · rw [f2 x (by lomega), f1 x (by lomega) (by omega)]
+  | .store a v, lv, d, σ, s, hwf, _, hlv, hsz, hs, henc => by
+    simp only [FStmt.depth, FStmt.temps] at hlv hsz
+    obtain ⟨σ1, p1, e1, f1, hVa⟩ := prepE_runs (m := m) (nl := nl) d a 0 hwf.1 (by omega) hs henc
+    obtain ⟨σ2, r2, v2, f2⟩ := step_sset (nPorts L + nl + a.loads) (trV L m nl a 0) σ1 d
+      (by omega) (hVa σ1 (fun _ _ => rfl) (fun _ _ _ => rfl))
+    have e2 := e1.updScratch fun x hx => f2 x (by omega)
+    obtain ⟨σ3, p3, d3, f3, hVv⟩ := prep_runs (m := m) (nl := nl) s hs d v (a.loads + 1) σ2
+      (s.ok && (a.eval L s).2) hwf.2 (by omega) ⟨e2.vars, e2.mem⟩ e2.ok
+    obtain ⟨σ4, r4, v4, f4⟩ := step_sset (nPorts L + nl + (a.loads + 1) + v.loads)
+      (trV L m nl v (a.loads + 1)) σ3 d (by omega) (hVv σ3 (fun _ _ => rfl) (fun _ _ _ => rfl))
+    have port4 : ∀ x, x < nPorts L → x ≠ L.nvars + L.ncells + 1 → σ4.vars x = σ2.vars x :=
+      fun x hx h1 => by rw [f4 x (by omega), f3 x h1 (Or.inl (by omega))]
+    obtain ⟨σ5, r5, hcells, hok5, f5⟩ := storeCells_runs (L := L) (m := m) d
+      (nPorts L + nl + a.loads) (nPorts L + nl + (a.loads + 1) + v.loads) (by omega) (by omega)
+      (by omega) (by omega) (a.eval L s).1 (v.eval L s).1 s.mem 0 L.base
+      (s.ok && (a.eval L s).2 && (v.eval L s).2) σ4 (by rw [hs.2]; omega)
+      (by rw [f4 _ (by omega), f3 _ (by lomega) (Or.inl (by omega))]; exact v2) v4
+      (by rw [f4 _ (by lomega)]; exact d3)
+      (fun i hi => by
+        rw [Nat.zero_add, port4 _ (by have := hs.2; lomega) (by have := hs.2; omega)]
+        exact e2.mem i (hs.2 ▸ hi))
     rw [hs.2] at r5 f5
-    have enc5 : Enc L σ5
-        { s with
+    refine ⟨σ5, (p1.append (Pre.cons r2 (p3.append (Pre.one r4)))) _ _ r5, ?_, fun x hx => ?_⟩
+    · rw [mexec_store]
+      refine Enc.congr (s := { s with
           mem := selStore true s.mem L.base (a.eval L s).1 (v.eval L s).1
-          ok := s.ok && ((a.eval L s).2 && (v.eval L s).2) } :=
-      ⟨fun i hi => by rw [f5 i (by lomega) (Or.inl (by omega))]; exact enc4.vars i hi,
-        fun j hj => by
-          have := hcells j (hs.2 ▸ hj)
-          rw [Nat.zero_add] at this
-          exact this,
-        by rw [f5 _ (by lomega) (Or.inr (by omega))]; exact enc4.clock,
-        by rw [f5 _ (by lomega) (Or.inr (by omega))]; exact enc4.ok⟩
-    obtain ⟨σ6, r6, enc6, f6⟩ := step_okAnd enc5
-      (notE_eval σ5 ((pv_eval σ5 (m := m) (i := nPorts L + 2) (by omega)).trans hE5)) d
-    refine ⟨σ6, runs_seq r1 (runs_seq r2 (runs_seq r3 (runs_seq r4 (runs_seq r5 r6)))), ?_,
-      (((((Keeps.refl σ).step f1 (by omega)).step f2 (by omega)).step f3 (by lomega)).step f4
-        (by omega)).trans fun x hx =>
-        (f6 x (by lomega)).trans (f5 x (by omega) (Or.inr (by lomega)))⟩
-    rw [mexec_store]
-    refine enc6.congr _ rfl rfl rfl ?_
-    cases s.ok <;> cases (a.eval L s).2 <;> cases (v.eval L s).2 <;>
-      cases (selLoad s.mem L.base (a.eval L s).1).2 <;> rfl
-  | .seq a b, lv, d, σ, s, hwf, hbw, hm, hs, henc => by
-    simp only [FStmt.depth] at hm
-    obtain ⟨σ1, r1, e1, k1⟩ := trS_runs L m a lv d σ s hwf.1 hbw.1 (by omega) hs henc
-    obtain ⟨σ2, r2, e2, k2⟩ := trS_runs L m b lv d σ1 _ hwf.2 hbw.2 (by omega)
-      (mexec_shaped L a true s hs) e1
+          ok := s.ok && (a.eval L s).2 && (v.eval L s).2 &&
+            (selLoad s.mem L.base (a.eval L s).1).2 }) ?_ _ rfl rfl rfl ?_
+      · exact
+          ⟨fun i hi => by
+              rw [f5 i (by omega) (Or.inl (by omega)), port4 i (by lomega) (by omega)]
+              exact e2.vars i hi,
+            fun j hj => by
+              have := hcells j (hs.2 ▸ hj)
+              rw [Nat.zero_add] at this
+              exact this,
+            by
+              rw [f5 _ (by omega) (Or.inr (by omega)), port4 _ (by lomega) (by omega)]
+              exact e2.clock,
+            hok5⟩
+      · simp only [Bool.and_assoc]
+    · rw [f5 x (by lomega) (Or.inr (by lomega)), f4 x (by omega),
+        f3 x (by lomega) (by omega), f2 x (by omega), f1 x (by lomega) (by omega)]
+  | .seq a b, lv, d, σ, s, hwf, hbw, hlv, hsz, hs, henc => by
+    simp only [FStmt.depth, FStmt.temps] at hlv hsz
+    obtain ⟨σ1, r1, e1, k1⟩ := trS_runs L m nl a lv d σ s hwf.1 hbw.1 (by omega) (by omega) hs
+      henc
+    obtain ⟨σ2, r2, e2, k2⟩ := trS_runs L m nl b lv d σ1 (mexec L a true s) hwf.2 hbw.2
+      (by omega) (by omega) (mexec_shaped L a true s hs) e1
     exact ⟨σ2, runs_seq r1 r2, e2, k1.trans k2⟩
-  | .ite c t e, lv, d, σ, s, hwf, hbw, hm, hs, henc => by
-    simp only [FStmt.depth] at hm
-    obtain ⟨-, hD⟩ := trE_eval L m σ s hs henc.vm c hwf.1
-    obtain ⟨σ1, r1, e1, f1⟩ := step_okAnd henc hD d
-    obtain ⟨hV1, -⟩ := trE_eval L m σ1 s hs (henc.vm.frame fun x hx => f1 x (by omega)) c hwf.1
-    have k1 : Keeps L m lv d σ σ1 := (Keeps.refl σ).step f1 (by lomega)
+  | .ite c t e, lv, d, σ, s, hwf, hbw, hlv, hsz, hs, henc => by
+    simp only [FStmt.depth, FStmt.temps] at hlv hsz
+    obtain ⟨σ1, p1, e1, f1, hV⟩ := prepE_runs (m := m) (nl := nl) d c 0 hwf.1 (by omega) hs henc
+    have hV1 := hV σ1 (fun _ _ => rfl) (fun _ _ _ => rfl)
+    have k1 : Keeps L m lv d σ σ1 := fun x hx => f1 x (by lomega) (by omega)
     by_cases hz : (c.eval L s).1 = 0
-    · obtain ⟨σ2, r2, e2, k2⟩ := trS_runs L m e lv d σ1
-        { s with ok := s.ok && (c.eval L s).2 } hwf.2.2 hbw.2 (by omega) hs e1
-      refine ⟨σ2, runs_seq r1 (runs_ite_false (by rw [hV1, hz]; rfl) r2), ?_, k1.trans k2⟩
+    · obtain ⟨σ2, r2, e2, k2⟩ := trS_runs L m nl e lv d σ1
+        { s with ok := s.ok && (c.eval L s).2 } hwf.2.2 hbw.2 (by omega) (by omega) hs e1
+      refine ⟨σ2, p1 _ _ (runs_ite_false (by rw [hV1, hz]; rfl) r2), ?_, k1.trans k2⟩
       rw [mexec_ite_zero L c t e s hz]
       exact e2
-    · obtain ⟨σ2, r2, e2, k2⟩ := trS_runs L m t lv d σ1
-        { s with ok := s.ok && (c.eval L s).2 } hwf.2.1 hbw.1 (by omega) hs e1
-      refine ⟨σ2, runs_seq r1 (runs_ite_true
+    · obtain ⟨σ2, r2, e2, k2⟩ := trS_runs L m nl t lv d σ1
+        { s with ok := s.ok && (c.eval L s).2 } hwf.2.1 hbw.1 (by omega) (by omega) hs e1
+      refine ⟨σ2, p1 _ _ (runs_ite_true
         (by rw [hV1]; exact fun h => hz ((toNat_eq_zero _).1 h)) r2), ?_, k1.trans k2⟩
       rw [mexec_ite_nonzero L c t e s hz]
       exact e2
-  | .while n c b, lv, d, σ, s, hwf, hbw, hm, hs, henc => by
-    simp only [FStmt.depth] at hm
-    have hlf : nPorts L + 3 + lv < nPorts L + m := by omega
-    obtain ⟨σ0, r0, v0, f0⟩ := step_sset L m (nPorts L + 3 + lv) (cb true) σ d hlf
+  | .while n c b, lv, d, σ, s, hwf, hbw, hlv, hsz, hs, henc => by
+    simp only [FStmt.depth, FStmt.temps] at hlv hsz
+    have hlf : nPorts L + lv < nPorts L + m := by omega
+    obtain ⟨σ0, r0, v0, f0⟩ := step_sset (L := L) (m := m) (nPorts L + lv) (cb true) σ d hlf
       (cb_eval σ true)
     have enc0 : Enc L σ0 s := henc.updScratch fun x hx => f0 x (by omega)
     have k0 : Keeps L m lv d σ σ0 := (Keeps.refl σ).step f0 (by omega)
-    obtain ⟨σ1, rl, ⟨en, s1, hl1, enc1, hs1, k1, hml⟩, -⟩ :=
-      forN_inv (nPorts L + m + d) n ((loopBody L m c (trS L m b (lv + 1)) lv).toP (d + 1)) hbw.1
-        (fun j t => ∃ (en : Bool) (sj : MSt),
-          t.vars (nPorts L + 3 + lv) = (boolWord en).toNat ∧ Enc L t sj ∧ sj.Shaped L ∧
+    obtain ⟨σ1, rl, ⟨e, s1, hl1, enc1, hs1, k1, hml⟩, -⟩ :=
+      forN_inv (nPorts L + m + d) n ((loopBody L m nl c (trS L m nl b (lv + 1)) lv).toP (d + 1))
+        hbw.1
+        (fun j t => ∃ (e : Bool) (sj : MSt),
+          t.vars (nPorts L + lv) = (boolWord e).toNat ∧ Enc L t sj ∧ sj.Shaped L ∧
             Keeps L m lv d σ t ∧
-            mloop L c (mexec L b) n true s = mloop L c (mexec L b) (n - j) en sj)
+            mloop L c (mexec L b) n true s = mloop L c (mexec L b) (n - j) e sj)
         (by
-          rintro j t hj hcnt ⟨en, sj, hl, enc, hsj, kp, hml⟩
+          rintro j t hj hcnt ⟨e, sj, hl, enc, hsj, kp, hml⟩
           have hn : n - j = n - (j + 1) + 1 := by omega
           have hset : ∀ (t' : State) (x : Nat), x ≠ nPorts L + m + d →
               (t'.setVar (nPorts L + m + d) (j + 1)).vars x = t'.vars x :=
             fun t' x hx => setVar_ne _ _ _ _ hx
-          cases en with
+          obtain ⟨t1, r1, e1, v1, f1⟩ := testC_runs (m := m) (nl := nl) (d + 1) lv c hwf.1
+            (by omega) (by omega) hsj enc hl
+          have kp1 : Keeps L m lv d σ t1 := fun x hx => (f1 x (by omega) (by omega)).trans (kp x hx)
+          have hc1 : t1.vars (nPorts L + m + d) = j := (f1 _ (by omega) (by omega)).trans hcnt
+          cases hlive : (e && (c.eval L sj).1 != 0) with
           | false =>
-            refine ⟨t, runs_ite_false ((pv_eval t hlf).trans hl) (runs_nop L m t (d + 1)), hcnt,
-              false, sj, (hset t _ (by omega)).trans hl,
-              enc.updScratch fun x hx => hset t x (by omega), hsj, kp.step (hset t) (by omega), ?_⟩
-            rw [hml, mloop_disabled L c _ (mexec_disabled L b),
+            rw [hlive] at v1
+            refine ⟨t1, runs_seq r1 (runs_ite_false ((pv_eval t1 hlf).trans v1)
+                (runs_nop L m t1 (d + 1))), hc1, false,
+              { sj with ok := sj.ok && (!e || (c.eval L sj).2) },
+              (hset t1 _ (by omega)).trans v1,
+              e1.updScratch fun x hx => hset t1 x (by omega), hsj,
+              kp1.step (hset t1) (by omega), ?_⟩
+            rw [hml, hn, mloop_step, hlive, mexec_disabled,
+              mloop_disabled L c _ (mexec_disabled L b),
               mloop_disabled L c _ (mexec_disabled L b)]
+            simp
           | true =>
-            have hlive := ne_zero_of_true ((pv_eval t hlf).trans hl)
-            obtain ⟨-, hD⟩ := trE_eval L m t sj hsj enc.vm c hwf.1
-            obtain ⟨t1, r1, e1, f1⟩ := step_okAnd enc hD (d + 1)
-            obtain ⟨hV1, -⟩ := trE_eval L m t1 sj hsj
-              (enc.vm.frame fun x hx => f1 x (by omega)) c hwf.1
-            by_cases hz : (c.eval L sj).1 = 0
-            · obtain ⟨t2, r2, v2, f2⟩ := step_sset L m (nPorts L + 3 + lv) (cb false) t1 (d + 1)
-                hlf (cb_eval t1 false)
-              refine ⟨t2, runs_ite_true hlive
-                  (runs_seq r1 (runs_ite_false (by rw [hV1, hz]; rfl) r2)),
-                by rw [f2 _ (by omega), f1 _ (by lomega)]; exact hcnt,
-                false, { sj with ok := sj.ok && (c.eval L sj).2 },
-                (hset t2 _ (by omega)).trans v2,
-                (e1.updScratch fun x hx => f2 x (by omega)).updScratch
-                  fun x hx => hset t2 x (by omega),
-                hsj, ((kp.step f1 (by lomega)).step f2 (by omega)).step (hset t2) (by omega), ?_⟩
-              rw [hml, hn, mloop_succ_exit L c _ (mexec_disabled L b) _ sj hz,
-                mloop_disabled L c _ (mexec_disabled L b)]
-            · have hck : (PureExp.bin .ne (pv L m (L.nvars + L.ncells)) (cw 0)).toP.eval t1 =
-                  (boolWord (sj.clock != 0)).toNat :=
-                bin_eval t1 ((pv_eval t1 (by lomega)).trans e1.clock) (cw_eval t1 0)
-              obtain ⟨t2, r2, e2, f2⟩ := step_okAnd e1 hck (d + 1)
-              have hsub : (PureExp.bin .sub (pv L m (L.nvars + L.ncells)) (cw 1)).toP.eval t2 =
-                  (sj.clock - 1).toNat :=
-                bin_eval t2 ((pv_eval t2 (by lomega)).trans e2.clock) (cw_eval t2 1)
-              obtain ⟨t3, r3, v3, f3⟩ := step_sset L m (L.nvars + L.ncells) _ t2 (d + 1)
-                (by lomega) hsub
-              have e3 := e2.updClock (sj.clock - 1) v3 f3
-              obtain ⟨t4, r4, e4, k4⟩ := trS_runs L m b (lv + 1) (d + 1) t3
-                { sj with
-                  ok := sj.ok && (c.eval L sj).2 && (sj.clock != 0), clock := sj.clock - 1 }
-                hwf.2 hbw.2 (by omega) hsj e3
-              refine ⟨t4, runs_ite_true hlive (runs_seq r1 (runs_ite_true
-                  (by rw [hV1]; exact fun h => hz ((toNat_eq_zero _).1 h))
-                  (runs_seq r2 (runs_seq r3 r4)))),
-                by rw [k4 _ (Or.inr (by omega)), f3 _ (by lomega), f2 _ (by lomega),
-                  f1 _ (by lomega)]; exact hcnt,
-                true, _,
-                by rw [hset t4 _ (by omega), k4 _ (Or.inl (by omega)), f3 _ (by lomega),
-                  f2 _ (by lomega), f1 _ (by lomega)]; exact hl,
-                e4.updScratch fun x hx => hset t4 x (by omega),
-                mexec_shaped L b true _ hsj,
-                ((((kp.step f1 (by lomega)).step f2 (by lomega)).step f3 (by lomega)).trans
-                  k4.weaken).step (hset t4) (by omega), ?_⟩
-              rw [hml, hn, mloop_succ_live L c _ _ sj hz])
+            rw [hlive] at v1
+            have hlv1 := (pv_eval t1 hlf).trans v1
+            obtain ⟨t2, r2, v2, f2⟩ := step_sset (L.nvars + L.ncells + 1)
+              (flagNZ (pv L m (L.nvars + L.ncells + 1)) (pv L m (L.nvars + L.ncells))) t1 (d + 1)
+              (by lomega)
+              (flagNZ_eval t1 ((pv_eval t1 (by lomega)).trans e1.ok)
+                ((pv_eval t1 (by lomega)).trans e1.clock))
+            have e2 := e1.updOk _ v2 fun x _ hx => f2 x hx
+            have hsub : (PureExp.bin .sub (pv L m (L.nvars + L.ncells))
+                (pv L m (nPorts L + lv))).toP.eval t2 = (sj.clock - 1).toNat :=
+              bin_eval t2 ((pv_eval t2 (by lomega)).trans e2.clock)
+                ((pv_eval t2 hlf).trans ((f2 _ (by lomega)).trans v1))
+            obtain ⟨t3, r3, v3, f3⟩ := step_sset (L.nvars + L.ncells) _ t2 (d + 1) (by lomega)
+              hsub
+            have e3 := e2.updClock _ v3 fun x _ hx => f3 x hx
+            obtain ⟨t4, r4, e4, k4⟩ := trS_runs L m nl b (lv + 1) (d + 1) t3
+              { sj with
+                ok := sj.ok && (!e || (c.eval L sj).2) && (sj.clock != 0)
+                clock := sj.clock - 1 }
+              hwf.2 hbw.2 (by omega) (by omega) hsj e3
+            have keep : ∀ x, (nPorts L ≤ x ∧ x < nPorts L + (lv + 1)) ∨
+                nPorts L + m ≤ x ∧ x < nPorts L + m + (d + 1) → t4.vars x = t1.vars x :=
+              fun x hx => by rw [k4 x hx, f3 x (by lomega), f2 x (by lomega)]
+            refine ⟨t4,
+              runs_seq r1 (runs_ite_true (ne_zero_of_true hlv1)
+                (runs_seq r2 (runs_seq r3 r4))),
+              (keep _ (Or.inr (by omega))).trans hc1, true, _,
+              by rw [hset t4 _ (by omega), keep _ (Or.inl (by omega))]; exact v1,
+              e4.updScratch fun x hx => hset t4 x (by omega),
+              mexec_shaped L b true _ hsj,
+              fun x hx => by
+                rw [hset t4 x (by omega), keep x (by omega)]
+                exact kp1 x hx,
+              ?_⟩
+            rw [hml, hn, mloop_step, hlive]
+            rfl)
         σ0
         ⟨true, s, (setVar_ne _ _ _ _ (by omega)).trans v0,
           enc0.updScratch fun x hx => setVar_ne _ _ _ _ (by omega), hs,
           k0.step (fun x hx => setVar_ne _ _ _ _ hx) (by omega), rfl⟩
     rw [Nat.sub_self] at hml
-    cases en with
+    cases e with
     | false =>
       refine ⟨σ1, runs_seq r0 (runs_seq rl (runs_ite_false ((pv_eval σ1 hlf).trans hl1)
         (runs_nop L m σ1 d))), ?_, k1⟩
@@ -821,16 +1038,21 @@ theorem trS_runs (L : Layout) (m : Nat) : ∀ (p : FStmt) (lv d : Nat) (σ : Sta
       rw [hml, mloop_disabled L c _ (mexec_disabled L b)]
       exact enc1
     | true =>
-      obtain ⟨hV, hD⟩ := trE_eval L m σ1 s1 hs1 enc1.vm c hwf.1
-      have hex : (andE (trD L m c) (.bin .eq (trV L m c) (cw 0))).toP.eval σ1 =
-          (boolWord ((c.eval L s1).2 && (c.eval L s1).1 == 0)).toNat :=
-        andE_eval σ1 hD (bin_eval σ1 hV (cw_eval σ1 0))
-      obtain ⟨σ2, r2, e2, f2⟩ := step_okAnd enc1 hex d
-      refine ⟨σ2, runs_seq r0 (runs_seq rl (runs_ite_true
-        (ne_zero_of_true ((pv_eval σ1 hlf).trans hl1)) r2)), ?_, k1.step f2 (by lomega)⟩
-      show Enc L σ2 (mloop L c (mexec L b) n true s)
-      rw [hml, mloop_zero]
-      exact e2
+      obtain ⟨σ2, p2, e2, f2, hV⟩ := prepE_runs (m := m) (nl := nl) d c 0 hwf.1 (by omega) hs1
+        enc1
+      obtain ⟨σ3, r3, v3, f3⟩ := step_sset (L.nvars + L.ncells + 1)
+        (flagZ (pv L m (L.nvars + L.ncells + 1)) (trV L m nl c 0)) σ2 d (by lomega)
+        (flagZ_eval σ2 ((pv_eval σ2 (by lomega)).trans e2.ok)
+          (hV σ2 (fun _ _ => rfl) (fun _ _ _ => rfl)))
+      refine ⟨σ3, runs_seq r0 (runs_seq rl (runs_ite_true
+        (ne_zero_of_true ((pv_eval σ1 hlf).trans hl1)) (p2 _ _ r3))), ?_, fun x hx => ?_⟩
+      · show Enc L σ3 (mloop L c (mexec L b) n true s)
+        rw [hml, mloop_zero]
+        refine (e2.updOk _ v3 fun x _ hx => f3 x hx).congr _ rfl rfl rfl ?_
+        simp only [Bool.and_assoc]
+      · rw [f3 x (by lomega), f2 x (by lomega) (by omega)]
+        exact k1 x hx
+
 
 /-! ## The region -/
 
@@ -948,13 +1170,15 @@ theorem wrap_eval (L : Layout) (m : Nat) (st : PureStmt (nPorts L + m)) (hr : st
   rw [← hw i]
   exact this.symm
 
-/-- The translation of `p`, with one `live` flag for each loop nesting depth. -/
-def fragStmt (L : Layout) (p : FStmt) : PureStmt (nPorts L + (p.depth + 3)) :=
-  trS L (p.depth + 3) p 0
+/-- The translation of `p`, with a `live` flag for each loop nesting depth and the temporaries
+of its largest statement. -/
+def fragStmt (L : Layout) (p : FStmt) : PureStmt (nPorts L + (p.depth + p.temps)) :=
+  trS L (p.depth + p.temps) p.depth p 0
 
 /-- The region of `p` on the state ports. -/
 def fragRegion (L : Layout) (p : FStmt) : Region (nPorts L) (nPorts L) :=
-  wrap L (p.depth + 3) (lowerPanToRegion (fragStmt L p))
+  wrap L (p.depth + p.temps) (lowerPanToRegion (fragStmt L p))
+
 
 /-! ## Shape of the translation
 
@@ -967,132 +1191,192 @@ open Sim
 
 variable {k : Nat}
 
+/-- Every statement of a list satisfies `P`. -/
+def AllS (P : PureStmt k → Prop) (l : List (PureStmt k)) : Prop := ∀ x ∈ l, P x
+
+theorem AllS.nil {P : PureStmt k → Prop} : AllS P [] := fun _ h => absurd h (by simp)
+
+theorem AllS.cons {P : PureStmt k → Prop} {x : PureStmt k} {l : List (PureStmt k)} (hx : P x)
+    (hl : AllS P l) : AllS P (x :: l) := by
+  intro y hy
+  rcases List.mem_cons.mp hy with rfl | h
+  · exact hx
+  · exact hl y h
+
+theorem AllS.append {P : PureStmt k → Prop} {l₁ l₂ : List (PureStmt k)} (h₁ : AllS P l₁)
+    (h₂ : AllS P l₂) : AllS P (l₁ ++ l₂) := by
+  intro y hy
+  rcases List.mem_append.mp hy with h | h
+  · exact h₁ y h
+  · exact h₂ y h
+
+theorem stmtOk_pre : ∀ {l : List (PureStmt k)} {st : PureStmt k}, AllS stmtOk l → stmtOk st →
+    stmtOk (pre l st)
+  | [], _, _, h => h
+  | x :: l, _, hl, h =>
+    ⟨hl x (by simp), stmtOk_pre (fun y hy => hl y (by simp [hy])) h⟩
+
+theorem repsOk_pre : ∀ {l : List (PureStmt k)} {st : PureStmt k},
+    AllS PureStmt.repsOk l → st.repsOk → (pre l st).repsOk
+  | [], _, _, h => h
+  | x :: l, _, hl, h =>
+    ⟨hl x (by simp), repsOk_pre (fun y hy => hl y (by simp [hy])) h⟩
+
 theorem expOk_cw (w : Word) : expOk (cw (k := k) w) := w.isLt
 
 theorem expOk_cb (b : Bool) : expOk (cb (k := k) b) := expOk_cw _
 
-theorem expOk_andE {a b : PureExp k} (ha : expOk a) (hb : expOk b) : expOk (andE a b) :=
-  ⟨trivial, ha, hb⟩
+theorem expOk_notE {a : PureExp k} (ha : expOk a) : expOk (notE a) := ⟨trivial, ha, expOk_cw 0⟩
 
-theorem expOk_notE {a : PureExp k} (ha : expOk a) : expOk (notE a) := ⟨trivial, ha, expOk_cw 1⟩
+theorem expOk_flagZ {f a : PureExp k} (hf : expOk f) (ha : expOk a) : expOk (flagZ f a) :=
+  ⟨trivial, ha, hf⟩
 
-theorem expOk_maskE {h a : PureExp k} (hh : expOk h) (ha : expOk a) : expOk (maskE h a) :=
-  ⟨trivial, ⟨trivial, expOk_cw 0, hh⟩, ha⟩
-
-theorem expOk_muxE {h a b : PureExp k} (hh : expOk h) (ha : expOk a) (hb : expOk b) :
-    expOk (muxE h a b) :=
-  ⟨trivial, hb, expOk_maskE hh ⟨trivial, ha, hb⟩⟩
+theorem expOk_flagNZ {f a : PureExp k} (hf : expOk f) (ha : expOk a) : expOk (flagNZ f a) :=
+  ⟨trivial, expOk_flagZ hf ha, hf⟩
 
 theorem expOk_cmpE (c : Cmp) {a b : PureExp k} (ha : expOk a) (hb : expOk b) :
     expOk (cmpE c a b) := by
   cases c <;> simp [cmpE, notE, expOk, opOk, expOk_cw, ha, hb]
 
-theorem expOk_shiftE (sh : Shift) {a : PureExp k} (n : Nat) (hn : n < 64) (ha : expOk a) :
-    expOk (shiftE sh a n) := by
+theorem expOk_shiftE (sh : Shift) {a z : PureExp k} (n : Nat) (hn : n < 64) (ha : expOk a)
+    (hz : expOk z) : expOk (shiftE sh a z n) := by
   cases sh with
-  | Lsl => exact ⟨hn, ha, expOk_cw 0⟩
-  | Lsr => exact ⟨hn, ha, expOk_cw 0⟩
-  | Asr =>
-    have hs : expOk (PureExp.bin .sub (cw 0) (PureExp.bin (.lsr 63) a (cw 0))) :=
-      ⟨trivial, expOk_cw 0, (by decide : 63 < 64), ha, expOk_cw 0⟩
-    exact ⟨trivial, ⟨hn, ⟨trivial, ha, hs⟩, expOk_cw 0⟩, hs⟩
+  | Lsl => exact ⟨hn, ha, hz⟩
+  | Lsr => exact ⟨hn, ha, hz⟩
+  | Asr => exact ⟨trivial, ⟨hn, ⟨trivial, ha, expOk_cw _⟩, hz⟩, expOk_cw _⟩
   | Ror =>
     by_cases h0 : n = 0
     · simpa [shiftE, h0] using ha
     · simp only [shiftE, h0, ↓reduceIte]
-      exact ⟨trivial, ⟨hn, ha, expOk_cw 0⟩, (by show 64 - n < 64; omega), ha, expOk_cw 0⟩
+      exact ⟨trivial, ⟨hn, ha, hz⟩, (by show 64 - n < 64; omega), ha, hz⟩
 
-theorem expOk_loadD {A : PureExp k} (hA : expOk A) : ∀ (n : Nat) (b : Word), expOk (loadD A n b)
-  | 0, _ => expOk_cb false
-  | n + 1, b => ⟨trivial, ⟨trivial, hA, expOk_cw b⟩, expOk_loadD hA n (b + 8)⟩
+variable (L : Layout) (m nl : Nat)
 
-variable (L : Layout) (m : Nat)
+theorem expOk_trV : ∀ (e : FExp) (o : Nat), e.WF L → expOk (trV L m nl e o)
+  | .const w, _, _ => expOk_cw w
+  | .var _, _, _ => trivial
+  | .load _, _, _ => trivial
+  | .op f a b, o, h =>
+    ⟨by cases f <;> trivial, expOk_trV a o h.1, expOk_trV b _ h.2⟩
+  | .mul a b, o, h => ⟨trivial, expOk_trV a o h.1, expOk_trV b _ h.2⟩
+  | .cmp c a b, o, h => expOk_cmpE c (expOk_trV a o h.1) (expOk_trV b _ h.2)
+  | .shift sh a n, o, h => expOk_shiftE sh n h.1 (expOk_trV a o h.2) trivial
 
-theorem expOk_loadV {A : PureExp (nPorts L + m)} (hA : expOk A) :
-    ∀ (n j : Nat) (b : Word), expOk (loadV L m A n j b)
-  | 0, _, _ => expOk_cw 0
+theorem stmtOk_loadCells (t : Nat) : ∀ (n j : Nat) (b : Word), stmtOk (loadCells L m t n j b)
+  | 0, _, _ => ⟨expOk_cb false, trivial⟩
   | n + 1, j, b =>
-    expOk_muxE ⟨trivial, hA, expOk_cw b⟩ trivial (expOk_loadV hA n (j + 1) (b + 8))
+    ⟨⟨trivial, trivial, expOk_cw b⟩, trivial, stmtOk_loadCells t n (j + 1) (b + 8)⟩
 
-theorem expOk_trV : ∀ e : FExp, e.WF L → expOk (trV L m e)
-  | .const w, _ => expOk_cw w
-  | .var _, _ => trivial
-  | .load a, h => expOk_loadV L m (expOk_trV a h) _ _ _
-  | .op o a b, h => ⟨by cases o <;> trivial, expOk_trV a h.1, expOk_trV b h.2⟩
-  | .mul a b, h => ⟨trivial, expOk_trV a h.1, expOk_trV b h.2⟩
-  | .cmp c a b, h => expOk_cmpE c (expOk_trV a h.1) (expOk_trV b h.2)
-  | .shift sh a n, h => expOk_shiftE sh n h.1 (expOk_trV a h.2)
+theorem allOk_prep : ∀ (e : FExp) (o : Nat), e.WF L → AllS stmtOk (prep L m nl e o)
+  | .const _, _, _ => AllS.nil
+  | .var _, _, _ => AllS.nil
+  | .load a, o, h =>
+    (allOk_prep a o h).append
+      (AllS.cons (expOk_trV L m nl a o h) (AllS.cons (stmtOk_loadCells L m _ _ _ _) AllS.nil))
+  | .op _ a b, o, h => (allOk_prep a o h.1).append (allOk_prep b _ h.2)
+  | .mul a b, o, h => (allOk_prep a o h.1).append (allOk_prep b _ h.2)
+  | .cmp _ a b, o, h => (allOk_prep a o h.1).append (allOk_prep b _ h.2)
+  | .shift _ a _, o, h => allOk_prep a o h.2
 
-theorem expOk_trD : ∀ e : FExp, e.WF L → expOk (trD L m e)
-  | .const _, _ => expOk_cb true
-  | .var _, _ => expOk_cb true
-  | .load a, h => expOk_andE (expOk_trD a h) (expOk_loadD (expOk_trV L m a h) _ _)
-  | .op _ a b, h => expOk_andE (expOk_trD a h.1) (expOk_trD b h.2)
-  | .mul a b, h => expOk_andE (expOk_trD a h.1) (expOk_trD b h.2)
-  | .cmp _ a b, h => expOk_andE (expOk_trD a h.1) (expOk_trD b h.2)
-  | .shift _ a _, h => expOk_trD a h.2
-
-theorem stmtOk_okAnd {e : PureExp (nPorts L + m)} (he : expOk e) : stmtOk (okAnd L m e) :=
-  expOk_andE trivial he
-
-theorem stmtOk_storeCells : ∀ (n j : Nat) (b : Word), stmtOk (storeCells L m n j b)
-  | 0, _, _ => trivial
+theorem stmtOk_storeCells (ta tv : Nat) : ∀ (n j : Nat) (b : Word),
+    stmtOk (storeCells L m ta tv n j b)
+  | 0, _, _ => expOk_cb false
   | n + 1, j, b =>
-    ⟨expOk_muxE (expOk_andE trivial ⟨trivial, trivial, expOk_cw b⟩) trivial trivial,
-      expOk_andE trivial (expOk_notE ⟨trivial, trivial, expOk_cw b⟩),
-      stmtOk_storeCells n (j + 1) (b + 8)⟩
+    ⟨⟨trivial, trivial, expOk_cw b⟩, trivial, stmtOk_storeCells ta tv n (j + 1) (b + 8)⟩
+
+theorem stmtOk_testC (c : FExp) (lv : Nat) (h : c.WF L) : stmtOk (testC L m nl c lv) := by
+  have hf : expOk (flagNZ (pv L m (nPorts L + lv)) (trV L m nl c 0)) :=
+    expOk_flagNZ trivial (expOk_trV L m nl c 0 h)
+  unfold testC
+  split
+  · exact hf
+  · exact ⟨trivial, stmtOk_pre (allOk_prep L m nl c 0 h) hf, trivial⟩
 
 /-- The translation of a well-formed statement whose loop bounds are words has word constants,
 word loop counts and shift amounts below `64`. -/
-theorem stmtOk_trS : ∀ (p : FStmt) (lv : Nat), p.WF L → p.BoundsWord → stmtOk (trS L m p lv)
+theorem stmtOk_trS : ∀ (p : FStmt) (lv : Nat), p.WF L → p.BoundsWord → stmtOk (trS L m nl p lv)
   | .skip, _, _, _ => trivial
-  | .assign _ e, _, h, _ => ⟨stmtOk_okAnd L m (expOk_trD L m e h.2), expOk_trV L m e h.2⟩
+  | .assign i e, _, h, _ =>
+    stmtOk_pre (allOk_prep L m nl e 0 h.2)
+      (show stmtOk (sset L m i (trV L m nl e 0)) from expOk_trV L m nl e 0 h.2)
   | .store a v, _, h, _ =>
-    ⟨expOk_trV L m a h.1, expOk_trV L m v h.2,
-      stmtOk_okAnd L m (expOk_andE (expOk_trD L m a h.1) (expOk_trD L m v h.2)), expOk_cb true,
-      stmtOk_storeCells L m _ _ _, stmtOk_okAnd L m (expOk_notE trivial)⟩
+    stmtOk_pre
+      ((allOk_prep L m nl a 0 h.1).append
+        (AllS.cons (expOk_trV L m nl a 0 h.1)
+          ((allOk_prep L m nl v _ h.2).append
+            (AllS.cons (expOk_trV L m nl v _ h.2) AllS.nil))))
+      (stmtOk_storeCells L m _ _ _ _ _)
   | .seq a b, lv, h, hb => ⟨stmtOk_trS a lv h.1 hb.1, stmtOk_trS b lv h.2 hb.2⟩
   | .ite c t e, lv, h, hb =>
-    ⟨stmtOk_okAnd L m (expOk_trD L m c h.1), expOk_trV L m c h.1, stmtOk_trS t lv h.2.1 hb.1,
-      stmtOk_trS e lv h.2.2 hb.2⟩
+    stmtOk_pre (allOk_prep L m nl c 0 h.1)
+      (show stmtOk (.ite (trV L m nl c 0) (trS L m nl t lv) (trS L m nl e lv)) from
+        ⟨expOk_trV L m nl c 0 h.1, stmtOk_trS t lv h.2.1 hb.1, stmtOk_trS e lv h.2.2 hb.2⟩)
   | .while _ c b, lv, h, hb =>
     ⟨expOk_cb true,
-      ⟨hb.1, trivial,
-        ⟨stmtOk_okAnd L m (expOk_trD L m c h.1), expOk_trV L m c h.1,
-          ⟨stmtOk_okAnd L m ⟨trivial, trivial, expOk_cw 0⟩, ⟨trivial, trivial, expOk_cw 1⟩,
-            stmtOk_trS b (lv + 1) h.2 hb.2⟩,
-          expOk_cb false⟩,
+      ⟨hb.1, stmtOk_testC L m nl c lv h.1, trivial,
+        ⟨expOk_flagNZ trivial trivial, ⟨trivial, trivial, trivial⟩,
+          stmtOk_trS b (lv + 1) h.2 hb.2⟩,
         trivial⟩,
       trivial,
-      stmtOk_okAnd L m
-        (expOk_andE (expOk_trD L m c h.1) ⟨trivial, expOk_trV L m c h.1, expOk_cw 0⟩),
+      stmtOk_pre (allOk_prep L m nl c 0 h.1)
+        (show stmtOk (sset L m (L.nvars + L.ncells + 1)
+          (flagZ (pv L m (L.nvars + L.ncells + 1)) (trV L m nl c 0))) from
+          expOk_flagZ trivial (expOk_trV L m nl c 0 h.1)),
       trivial⟩
 
-theorem repsOk_storeCells : ∀ (n j : Nat) (b : Word), (storeCells L m n j b).repsOk
+theorem repsOk_loadCells (t : Nat) : ∀ (n j : Nat) (b : Word), (loadCells L m t n j b).repsOk
+  | 0, _, _ => ⟨trivial, trivial⟩
+  | n + 1, j, b => ⟨trivial, repsOk_loadCells t n (j + 1) (b + 8)⟩
+
+theorem allReps_prep : ∀ (e : FExp) (o : Nat), AllS PureStmt.repsOk (prep L m nl e o)
+  | .const _, _ => AllS.nil
+  | .var _, _ => AllS.nil
+  | .load a, o =>
+    (allReps_prep a o).append
+      (AllS.cons trivial (AllS.cons (repsOk_loadCells L m _ _ _ _) AllS.nil))
+  | .op _ a b, o => (allReps_prep a o).append (allReps_prep b _)
+  | .mul a b, o => (allReps_prep a o).append (allReps_prep b _)
+  | .cmp _ a b, o => (allReps_prep a o).append (allReps_prep b _)
+  | .shift _ a _, o => allReps_prep a o
+
+theorem repsOk_storeCells (ta tv : Nat) : ∀ (n j : Nat) (b : Word),
+    (storeCells L m ta tv n j b).repsOk
   | 0, _, _ => trivial
-  | n + 1, j, b => ⟨trivial, trivial, repsOk_storeCells n (j + 1) (b + 8)⟩
+  | n + 1, j, b => ⟨trivial, repsOk_storeCells ta tv n (j + 1) (b + 8)⟩
+
+theorem repsOk_testC (c : FExp) (lv : Nat) : (testC L m nl c lv).repsOk := by
+  unfold testC
+  split
+  · trivial
+  · exact ⟨repsOk_pre (allReps_prep L m nl c 0) trivial, trivial⟩
 
 /-- Every loop count of the translation is a word when every loop bound is. -/
-theorem repsOk_trS : ∀ (p : FStmt) (lv : Nat), p.BoundsWord → (trS L m p lv).repsOk
+theorem repsOk_trS : ∀ (p : FStmt) (lv : Nat), p.BoundsWord → (trS L m nl p lv).repsOk
   | .skip, _, _ => trivial
-  | .assign _ _, _, _ => ⟨trivial, trivial⟩
-  | .store _ _, _, _ =>
-    ⟨trivial, trivial, trivial, trivial, repsOk_storeCells L m _ _ _, trivial⟩
+  | .assign _ e, _, _ => repsOk_pre (allReps_prep L m nl e 0) trivial
+  | .store a v, _, _ =>
+    repsOk_pre
+      ((allReps_prep L m nl a 0).append
+        (AllS.cons trivial ((allReps_prep L m nl v _).append (AllS.cons trivial AllS.nil))))
+      (repsOk_storeCells L m _ _ _ _ _)
   | .seq a b, lv, hb => ⟨repsOk_trS a lv hb.1, repsOk_trS b lv hb.2⟩
-  | .ite _ t e, lv, hb => ⟨trivial, repsOk_trS t lv hb.1, repsOk_trS e lv hb.2⟩
-  | .while _ _ b, lv, hb =>
+  | .ite c t e, lv, hb =>
+    repsOk_pre (allReps_prep L m nl c 0)
+      (show (PureStmt.ite (trV L m nl c 0) (trS L m nl t lv) (trS L m nl e lv)).repsOk from
+        ⟨repsOk_trS t lv hb.1, repsOk_trS e lv hb.2⟩)
+  | .while _ c b, lv, hb =>
     ⟨trivial,
-      ⟨hb.1, ⟨trivial, ⟨trivial, trivial, repsOk_trS b (lv + 1) hb.2⟩, trivial⟩, trivial⟩,
-      trivial, trivial⟩
+      ⟨hb.1, repsOk_testC L m nl c lv, ⟨trivial, trivial, repsOk_trS b (lv + 1) hb.2⟩, trivial⟩,
+      repsOk_pre (allReps_prep L m nl c 0) trivial, trivial⟩
 
 end Shape
 
 theorem fragStmt_stmtOk (L : Layout) (p : FStmt) (hwf : p.WF L) (hb : p.BoundsWord) :
     Sim.stmtOk (fragStmt L p) :=
-  stmtOk_trS L _ p 0 hwf hb
+  stmtOk_trS L _ _ p 0 hwf hb
 
 theorem fragStmt_repsOk (L : Layout) (p : FStmt) (hb : p.BoundsWord) : (fragStmt L p).repsOk :=
-  repsOk_trS L _ p 0 hb
+  repsOk_trS L _ _ p 0 hb
 
 /-- **The region computes the unrolled semantics.** The loop bounds must be words: a `rep`
 counts in a word, so `lowerPanToRegion_sound` asks for `repsOk`. -/
@@ -1100,8 +1384,8 @@ theorem fragRegion_eval (L : Layout) (p : FStmt) (s : MSt) (hs : s.Shaped L) (hw
     (hb : p.BoundsWord) :
     (fragRegion L p).eval (encode L s) = encode L (mexec L p true s) :=
   wrap_eval L _ (fragStmt L p) (fragStmt_repsOk L p hb) _ _ fun σ hσ => by
-    obtain ⟨σ', r, e, -⟩ := trS_runs L (p.depth + 3) p 0 0 σ s hwf hb (by omega) hs
-      ((enc_iff L σ s).2 hσ)
+    obtain ⟨σ', r, e, -⟩ := trS_runs L (p.depth + p.temps) p.depth p 0 0 σ s hwf hb
+      (by omega) (by omega) hs ((enc_iff L σ s).2 hσ)
     exact ⟨σ', r, (enc_iff L σ' _).1 e⟩
 
 /-! ## Tooth -/
@@ -1112,15 +1396,14 @@ def regionToothLayout : Layout := ⟨1, 0, 0⟩
 def signedLess : FStmt := .assign 0 (.cmp .Less (.var 0) (.const 0))
 
 /-- The translation of `signedLess` with the comparison `c` in place of the signed one. -/
-def signedLessWith (c : Cmp) : PureStmt (nPorts regionToothLayout + 3) :=
-  .seq (okAnd regionToothLayout 3 (andE (cb true) (cb true)))
-    (sset regionToothLayout 3 0 (cmpE c (pv regionToothLayout 3 0) (cw 0)))
+def signedLessWith (c : Cmp) : PureStmt (nPorts regionToothLayout + 0) :=
+  sset regionToothLayout 0 0 (cmpE c (pv regionToothLayout 0 0) (cw 0))
 
 /-- Translating the signed `Less` as the unsigned `Lower` is not `mexec`: from `x0 = -1` the
 statement leaves `x0 = 1`, and the region of the unsigned comparison leaves `0`. -/
 #tooth tooth_signed_less_as_unsigned :
     fragStmt regionToothLayout signedLess = signedLessWith .Less ∧
-    (wrap regionToothLayout 3 (lowerPanToRegion (signedLessWith .Lower))).eval
+    (wrap regionToothLayout 0 (lowerPanToRegion (signedLessWith .Lower))).eval
         (encode regionToothLayout ⟨[-1], [], 0, true⟩) ≠
       encode regionToothLayout (mexec regionToothLayout signedLess true ⟨[-1], [], 0, true⟩) :=
   ⟨rfl, fun h => by
