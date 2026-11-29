@@ -8,6 +8,7 @@ import Dsig.Emit.CertDescriptors
 import Dsig.Emit.NfaSpec
 import Dsig.Emit.CertLpDescriptors
 import Dsig.Emit.RealCryptoDescriptors
+import Dsig.Emit.Aes128GcmDescriptor
 
 open Dsig.Ir
 open Dsig.Emit
@@ -29,7 +30,8 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 * `dsig-certs/descriptors/<name>.dsig.cbor` for each of `Dsig.Emit.Certs.certEmittedDescriptors`
   and `Dsig.Emit.Certs.lpEmittedDescriptors`;
 * `dsig-realcrypto/descriptors/<name>.dsig.cbor` for each of
-  `Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors`.
+  `Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors` and
+  `Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors`.
 
 `dsig-emit nfa SPEC OUT` instead compiles one user NFA spec (see `Dsig.Emit.NfaSpec`).
 
@@ -101,7 +103,8 @@ private def allArtifacts (root : System.FilePath) :
     files := files ++ [(certs / "descriptors" / s!"{name}.dsig.cbor", bytes)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
   let realcrypto := root / "crates" / "dsig-realcrypto"
-  for (name, desc) in Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors do
+  for (name, desc) in Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors ++
+      Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors do
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(realcrypto / "descriptors" / s!"{name}.dsig.cbor", bytes)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
