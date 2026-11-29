@@ -13,8 +13,9 @@
 //! bit per bit in `BinPcs`, the `Ext5` claim becomes `5 * 2^l2` masked integer column sums proven
 //! in the exponent of a generator of `GF(2^320)^*` by a batched grand-product GKR
 //! ([`bitz_gkr`]), and the residual `GF(2^320)` claim joins the table's single `BinPcs` opening
-//! ([`prove_keccak_bitz`] shares it with a Keccak-GKR). Only its integer round is masked; it is
-//! not HVZK as a whole.
+//! ([`prove_keccak_bitz`] shares it with a Keccak-GKR). Its integer round is masked and has a Lean
+//! simulator bound; its GKR, leaf sumchecks and `BinPcs` openings are not, so it is not HVZK as a
+//! whole (see the module's zero-knowledge section for the list).
 
 #![deny(warnings)]
 
