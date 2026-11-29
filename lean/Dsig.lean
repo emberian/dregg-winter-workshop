@@ -81,6 +81,9 @@ import Dsig.Emit.Aes128GcmRows
 import Dsig.Emit.Aes128GcmSound
 import Dsig.Emit.P256EcdsaDescriptor
 import Dsig.Emit.P256EcdsaSound
+import Dsig.Emit.MlDsa65Descriptor
+import Dsig.Emit.MlDsa65Sound
+import Dsig.Emit.MlDsa.Kat
 import Dsig.Emit.Relations
 import Dsig.Emit.WotsMerkleWiring
 import Dsig.Emit.Kat
