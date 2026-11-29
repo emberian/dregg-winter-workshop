@@ -23,6 +23,39 @@ Every `Fp61` wire carries a MAC share under a replicated key `Delta = Delta_0 + 
 
 Checks are batched. Every opening and every zero test appends a MAC residual to a per-pair stream. At each of the 17 stage boundaries the two custodians of each pair compare `TurboSHAKE128` digests of their streams.
 
+## 1a. Who knows what, per protocol step
+
+Custodians `0, 1, 2`; in each call the dealer is `d` and the evaluators are `a = d + 1`, `b = d + 2`. `seed(i, j)` is known to `i` and `j` only, `own(p)` to `p` only. The MAC key is `Delta = Delta_0 + Delta_1 + Delta_2`, where `Delta_i` is drawn from `seed(i + 1, i + 2)`, so custodian `p` knows every part except `Delta_p` and nobody knows `Delta`. In every call, `d` knows `Delta_a, Delta_b`, `a` knows `Delta_d, Delta_b`, and `b` knows `Delta_d, Delta_a`.
+
+- **Setup.** The lower id of each pair samples `seed(i, j)` and sends it to the other. Both know it; the third custodian does not.
+- **Client input** (`auth3`). The client knows `x0` and gives each custodian one additive share. Custodian `p` sends `x_p - rho_p` (`rho_p` from `seed(p, p + 2)`) to `p + 1`, which therefore sees a value masked by a seed it does not hold.
+- **Linear maps.** Local; nobody learns anything.
+- **Beaver products** (`mul_map`, `square`, `matmul_pair`, `gdn_forward_sub`).
+  - `d` samples and knows the whole tuple `(alpha, beta, gamma)` and its MAC corrections. `a` knows its shares from `seed(d, a)`; `b` knows its shares from `seed(d, b)` plus `d`'s corrections.
+  - `d` hands its own input shares (value and MAC) to `a`; `a` learns `d`'s share, never the value.
+  - `a` and `b` open `e = x - alpha`, `f = y - beta`, which each sees but which `alpha`, `beta` hide from them. `d` sees no opening.
+  - The sacrifice coins `t`, `tau` come from `seed(a, b)`, so the dealer whose tuple they check does not know them.
+- **Field-linear truncation** (`trunc_lin`).
+  - `d` samples `u` from `own(d)` and knows `u`, `F_lo`, `F_hi`.
+  - `a` and `b` get additive shares and MAC shares of all three, and `d` sends its share of `x` to both.
+  - `a` and `b` open `z = x + u`, which hides `x` because neither knows `u`. `d` does not see `z`.
+- **Second dealer run.** The same with dealer `d + 1`: custodian `d` is now an evaluator and sees `z' = x + u'`, where `u'` is unknown to it.
+- **Carry check** (`poly_check`, roots `{-1, 0, 1}`). Dealer `d + 2`, which dealt neither truncation run, knows its power tuple `(alpha, ..., alpha^3)`. Its pair opens `e = delta - alpha`, hidden by `alpha`.
+- **Range check.** A truncation under two dealers, then a power tuple from the third, sacrificed against a second tuple with a coin from its evaluator pair's seed.
+- **Verified spline.**
+  - The dealer of each run knows `u`, `r = u mod 2^R` and both `DPF` keys, including the MAC half `(Delta_a + Delta_b) beta` of the payload; it learns `Delta_a + Delta_b` from its own two key parts.
+  - The evaluators see `z = t + u`, hence the public `hat`, and their own `DPF` output shares.
+  - Under `--dealer-free` the keys come from the distributed generation instead (`notes/dealer-free-3custodian.md`).
+- **MAC check flush.**
+  - Each side of a pair knows only its own residual stream; the pair exchanges `TurboSHAKE128` digests of those streams.
+  - Forging needs the missing key part: for `a` that is `Delta_a`, held by `d` and `b`; for `b` it is `Delta_b`.
+- **Output.** The client receives the output shares, the MAC shares, and each `Delta_i` from both of its holders. So the client learns `Delta` after the run; no custodian ever does.
+- **Mode B.** Keys, body shares, settlement and partial decryptions follow the checked Q5 path of `notes/fhe-active-3custodian.md`.
+  - The Freivalds probes come from a commit-then-reveal coin toss of all three custodians; each knows only its own seed until the reveal, which happens after the decryption is fixed.
+  - The miner sees only ciphertexts and its own product.
+
+The known gap in this table is the selective failure in the verified truncation (section 5). The dealer of the first run knows its own `F_lo`, `F_hi`, so it can bias them. Whether the carry check then aborts depends on the low bits of `x`, which nobody else is supposed to learn.
+
 ## 2. Verified nonlinear gates (`vgates.rs`)
 
 **Field-linear truncation.** For `|x| < 2^vb`, the evaluators open `z = x + u` with `u` uniform in `Fp61`. The dealer's share goes to both evaluators and its MAC share to one of them. The opening is MAC-checked. The output is
