@@ -17,7 +17,7 @@ constant, about the same object, in the same encoding.
 
 ## Action list (P0/P1, plus the P2s that were routed)
 
-Status as of 2026-11-29 18:15 EST: **fixed** (commit), **in progress** (uncommitted work seen
+Status as of 2026-11-29 18:40 EST: **fixed** (commit), **in progress** (uncommitted work seen
 in the owner's tree), or **open** (no commit since the finding was sent). The repository is
 given only where it is not dsig-v2. The owner is the workstream that holds the file.
 
@@ -38,7 +38,7 @@ given only where it is not dsig-v2. The owner is the workstream that holds the f
 | 13 | P1 | (no live owner) | `Emit/GuardrailTurnSound.lean:550` | Prove the perm / `hash_io` / `merkle_chain` part (`decodeState w` is the leaf under `root`), then induct `Inv` from genesis | open |
 | 14 | P1 | zero-knowledge | `Crypto/ZkBaseFold.lean:184` | The docstring named a nonexistent `ZkBaseFoldPads`; it must say Lemma 4.4 (`RightInverse S Ainv`) is a hypothesis | **fixed** `a7e4b67` (the lemma is still unproved) |
 | 15 | P1 | zero-knowledge | all ZK components | One composed statement for one shipped protocol: sumcheck ZK + PCS hiding + coin distribution as a distributional equality | open |
-| 16 | P1 | hfhss fhe-active | hfhss `lean/Hfhss/ActiveFhe.lean:296`, `crates/dark-pouw/src/coheld5/fp.rs:30` | The Z_Q5 fingerprint bound: of the `Q5^8` key tuples at most `(Q5/229)^8` accept a deviation with `e_j ≢ 0 (mod Q5)` | **in progress**: `fingerprint_tau8_forgery_zq5` and a tooth are in the owner's uncommitted tree |
+| 16 | P1 | hfhss fhe-active | hfhss `lean/Hfhss/ActiveFhe.lean:296`, `crates/dark-pouw/src/coheld5/fp.rs:30` | The Z_Q5 fingerprint bound: of the `Q5^8` key tuples at most `(Q5/229)^8` accept a deviation with `e_j ≢ 0 (mod Q5)` | **fixed** hfhss `b83167d`: `fingerprint_tau8_forgery_zq5` (count ≤ `(Q5/229)^8` of `Q5^8`), composed through `crt5_nonzero` and `fingerprint_forgery_mod_prime`. The inhabitant is `e = [1]`; the tooth is `tooth_fingerprint_zq5_multiple` (`e = [Q5]` is accepted by every key) |
 | 17 | P1 | hfhss | hfhss `AuthenticatedShares.lean:225`, `ActiveFhe.lean` | An execution model in which the corrupt custodian's view is independent of `Δ_p`, `η`, `ξ`, and a union over a run of the per-check bounds | open |
 | 18 | P1 | hfhss | hfhss `AuthenticatedShares.lean:196,206`; `VerifiedGates.lean:91`; `DarkPouw.lean:875` | State "≤ 2/p61 per sacrificed tuple", the two-dealer argument behind `range_check_sound`, and the p61, k = 2 instance of in-MPC Freivalds | open |
 | 19 | P1 | hfhss | hfhss `subring_ct_pt.rs:416` | The default `pt6()` path at K > 688 relies on a float Hoeffding bound that is not in Lean; prove it, or restrict to `worstcase_3c` | open |
