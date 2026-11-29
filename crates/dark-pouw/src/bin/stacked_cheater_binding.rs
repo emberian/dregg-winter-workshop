@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Per-nonce mining time and ticket validity of the honest miner, the stacked-`H` cheater (`A = B = 0`) and a
-//! zero-activation miner on the registered weight, on one plane at `r = 128`, the same header for all three.
+//! zero-activation miner on the registered weight, on one plane at `r = 128`: same sigma, nonce and target for all, each on
+//! its own job root. `honest_denoise_ms_once` includes recomputing that nonce's noise and `B'`.
 //! Usage: `stacked_cheater_binding [out.json] [threads]` (`0` or absent: all cores; build with `-C target-cpu=native`).
 
 use dark_pouw::cheater::{denoise_plane_honest, mine_plane_honest, mine_plane_honest_reassoc, solve_plane_stacked_cheater};

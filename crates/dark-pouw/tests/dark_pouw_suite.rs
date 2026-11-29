@@ -775,7 +775,8 @@ fn tooth_tier1_tier2_settled_token_refuses_foreign_ciphertext_weight_and_padding
 /// The stacked-`H` cheater mines its own `A = B = 0` job. Its winning proof is valid under its own root, so a verifier
 /// that checks only the root (`verify_winning_tile`) accepts it. The registered-weight verifier rejects it: the
 /// proof's `B` strip is not a strip of the registered `W`, and no opening the cheater can build changes that. The
-/// honest miner's proof passes both, and a job that zeroes one strip of `W` wins only on the strips it kept.
+/// honest miner's proof passes both. For a job that zeroes one strip of `W`, a proof opened on that strip fails the
+/// registry and a proof on an intact strip passes (fixed coordinates at `target = u64::MAX`; this part does not mine).
 #[test]
 fn stacked_cheater_proof_rejected_by_registered_weight() {
     use dark_pouw::weight_binding::{verify_winning_tile_registered, WeightOpening, WeightTree};

@@ -2,10 +2,11 @@
 //! Block templates: `sigma` derived from the previous block, the height and a target fixed before mining.
 //!
 //! A [`Header`]'s `sigma` is the one input of the noise and ticket transcripts a miner cannot choose. Here it is
-//! [`BlockTemplate::sigma`] = `TurboSHAKE256(prev_hash || height || target || coinbase || tx_root)`: no work can start
-//! before the previous block exists, the difficulty is committed before the first nonce, and a proof mined for one
-//! parent is worthless on another. [`verify_block`] recomputes `sigma` from the template, checks the parent link and
-//! the height, and verifies the winning tile against the template's own target and the registered weight.
+//! [`BlockTemplate::sigma`] = `TurboSHAKE256(prev_hash || height || target || coinbase || tx_root)`: no ticket search can
+//! start before the previous block exists (a job can be committed earlier, but its noise and tickets depend on `sigma`),
+//! the difficulty is committed before the first nonce, and a proof mined for one parent is worthless on another.
+//! [`verify_block`] recomputes `sigma` from the template, checks the parent link and the height, requires the chain's
+//! target, and verifies the winning tile at it against the registered weight.
 
 use crate::field::Prime;
 use crate::pouw::{DigestMode, Dims, Header};

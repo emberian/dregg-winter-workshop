@@ -122,7 +122,9 @@ impl WeightTree {
         Self { record, tree }
     }
 
-    /// The same tree from a committed job's `B` leaves (no rehashing of the leaves; the block ranks are computed).
+    /// The same tree from a committed job's `B` leaves (no rehashing of the leaves; the block ranks are computed). For a
+    /// miner opening its own honest job. It is not a registry: a record built from a job registers whatever that job's `B`
+    /// is, so a verifier must take the record from the registry, never from the prover.
     pub fn from_job(job: &Job) -> Self {
         let d = &job.dims;
         let start = job.a.len() * d.strips_a_per_plane();
