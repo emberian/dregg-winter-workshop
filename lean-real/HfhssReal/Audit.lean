@@ -131,7 +131,16 @@ theorem lowered_planes6_classical :
   refine ⟨h1, h2, fun g d β N mass hd hβ hG => le_trans ?_ (h3 g d β N mass hd hβ hG)⟩
   norm_num
 
+/-- The same attained primal point at an opaque `RealLog ℝ`: it mentions `realLog` but is not about it. -/
+theorem planted_planes6_primalAttained :
+    Lattice.primalSucceeds (Classical.choice ⟨realLog⟩) planes6.params spikeClassical 2352 518 :=
+  planes6.primalAttained _
+
 end HfhssReal
+
+/-- error: real audit: HfhssReal.planted_planes6_primalAttained is not Hfhss.ConcreteSecurity.Shipped.planes6.primalAttained at realLog -/
+#guard_msgs in
+#real_audit_pair HfhssReal.planted_planes6_primalAttained Hfhss.ConcreteSecurity.Shipped.planes6.primalAttained
 
 /-- info: HfhssReal.planes6.classical.real restates Hfhss.ConcreteSecurity.Shipped.planes6.classical at realLog -/
 #guard_msgs in
