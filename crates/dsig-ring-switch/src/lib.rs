@@ -21,6 +21,7 @@
 
 pub mod bitz_bridge;
 pub mod bitz_gkr;
+pub mod bitz_zk;
 mod libra;
 pub mod params;
 pub mod prover;
