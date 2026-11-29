@@ -228,4 +228,146 @@ theorem deriv_wt {axs : List (List Term × Term)} {hs : List Term} {c : Term}
     exact ⟨fvSubstWt θ w₀⟩
   | weaken hs hs' c _ _ hb ih => exact ⟨ih.1, hb⟩
 
+/-!
+## Soundness
+-/
+
+/-- A class of models closed under reading types through a substitution and
+under revaluing the free variables. `subst` and `absThm` move between its
+members. -/
+structure MClass where
+  mem : Model → Prop
+  reindex : ∀ M σ, mem M → mem (M.reindex σ)
+  setFvar : ∀ M φ, mem M → mem (M.setFvar φ)
+
+theorem holds_fvFree (M : Model) (name : OTName) (ty : HolType)
+    (x : semTy M.var M.op ty) {t : Term} (w : Wt [] t (boolAt 0))
+    (hf : fvFree name ty t) :
+    Holds (M.setFvar (fvUpdate M.fvar name ty x)) t ↔ Holds M t := by
+  rw [holds_of_wt _ w, holds_of_wt M w]
+  unfold holds
+  rw [denote_fvFree M name ty x w hf ()]
+  exact Iff.rfl
+
+theorem holds_instTy (M : Model) (σ : String → HolType) {t : Term}
+    (w : Wt [] t (boolAt 0)) :
+    Holds M (tmTySubst σ t) ↔ Holds (M.reindex σ) t := by
+  rw [holds_of_wt M (wtCast (tySubst_bool σ 0) (instWt σ w)), holds_of_wt _ w,
+    holds_inst M σ w]
+
+theorem holds_fvSubst (M : Model) (θ : FvMap) {t : Term} (w : Wt [] t (boolAt 0)) :
+    Holds M (fvSubst θ t) ↔ Holds (M.setFvar (fvVal M θ)) t := by
+  rw [holds_of_wt M (fvSubstWt θ w), holds_of_wt _ w]
+  unfold holds
+  rw [denote_fvSubst M θ w ()]
+  exact Iff.rfl
+
+/-- A derivable sequent holds in every member of a closed class whose members
+all satisfy the axioms. -/
+theorem deriv_sound (C : MClass) {axs : List (List Term × Term)}
+    (hax : ∀ M, C.mem M → ∀ hs c, (hs, c) ∈ axs → SeqTrue M hs c)
+    {hs : List Term} {c : Term} (d : Deriv axs hs c) :
+    ∀ M, C.mem M → SeqTrue M hs c := by
+  induction d with
+  | ax hs c hm _ _ =>
+    intro M hM
+    exact hax M hM hs c hm
+  | refl t α w =>
+    intro M _ _
+    obtain ⟨w⟩ := w
+    exact (holds_semEq M).mpr ⟨w, w, rfl⟩
+  | assume t _ =>
+    intro M _ hh
+    exact hh t List.mem_cons_self
+  | eqMp h₁ h₂ l r _ _ ih₁ ih₂ =>
+    intro M hM hh
+    obtain ⟨wl, wr, he⟩ := (holds_semEq M).mp
+      (ih₁ M hM (fun h hm => hh h (List.mem_append_left _ hm)))
+    have hl := (holds_of_wt M wl).mp
+      (ih₂ M hM (fun h hm => hh h (List.mem_append_right _ hm)))
+    refine ⟨wr, ?_⟩
+    unfold holds at hl ⊢
+    rw [← he]
+    exact hl
+  | absThm hs l r α name ty d' hfree ih =>
+    intro M hM hh
+    obtain ⟨⟨w⟩, hb⟩ := deriv_wt d'
+    obtain ⟨_, ⟨wl⟩, ⟨wr⟩⟩ := wt_semEq_inv w
+    refine (holds_semEq M).mpr
+      ⟨Wt.abs [] _ ty α 0 0 (closeWt name ty wl), Wt.abs [] _ ty α 0 0 (closeWt name ty wr), ?_⟩
+    simp only [denote]
+    funext x
+    have hcl := denote_close M name ty x wl ()
+    have hcr := denote_close M name ty x wr ()
+    simp only [envAppend_nil] at hcl hcr
+    refine hcl.trans (Eq.trans ?_ hcr.symm)
+    have hM' := C.setFvar M (fvUpdate M.fvar name ty x) hM
+    obtain ⟨wl', wr', he⟩ := (holds_semEq _).mp (ih _ hM' (fun h hm =>
+      (holds_fvFree M name ty x (Classical.choice (hb h hm)) (hfree h hm)).mpr (hh h hm)))
+    rw [denote_unique _ wl wl' (), denote_unique _ wr wr' ()]
+    exact he
+  | appThm h₁ h₂ f g x y a b _ _ ih₁ ih₂ =>
+    intro M hM hh
+    obtain ⟨wf, wg, hfg⟩ := (holds_semEq M).mp
+      (ih₁ M hM (fun h hm => hh h (List.mem_append_left _ hm)))
+    obtain ⟨wx, wy, hxy⟩ := (holds_semEq M).mp
+      (ih₂ M hM (fun h hm => hh h (List.mem_append_right _ hm)))
+    refine (holds_semEq M).mpr
+      ⟨Wt.app [] f x a b 0 0 wf wx, Wt.app [] g y a b 0 0 wg wy, ?_⟩
+    simp only [denote]
+    rw [hfg, hxy]
+  | deduct h₁ h₂ t u d₁ d₂ ih₁ ih₂ =>
+    intro M hM hh
+    obtain ⟨⟨wt⟩, _⟩ := deriv_wt d₁
+    obtain ⟨⟨wu⟩, _⟩ := deriv_wt d₂
+    refine (holds_semEq M).mpr ⟨wt, wu, ?_⟩
+    show holds M wt () = holds M wu ()
+    apply propext
+    constructor
+    · intro ht
+      refine (holds_of_wt M wu).mp (ih₂ M hM ?_)
+      intro h hm
+      by_cases he : h = t
+      · subst he
+        exact ⟨wt, ht⟩
+      · exact hh h (List.mem_append_right _
+          (List.mem_filter.mpr ⟨hm, by simpa using he⟩))
+    · intro hu
+      refine (holds_of_wt M wt).mp (ih₁ M hM ?_)
+      intro h hm
+      by_cases he : h = u
+      · subst he
+        exact ⟨wu, hu⟩
+      · exact hh h (List.mem_append_left _
+          (List.mem_filter.mpr ⟨hm, by simpa using he⟩))
+  | beta bty body cod arg wb wa =>
+    intro M _ _
+    obtain ⟨wb⟩ := wb
+    obtain ⟨wa⟩ := wa
+    exact (holds_semEq M).mpr ⟨_, _, beta_sound M wb wa (wt_lc wa) ()⟩
+  | instTy hs c σ d' ih =>
+    intro M hM hh
+    obtain ⟨⟨w⟩, hb⟩ := deriv_wt d'
+    exact (holds_instTy M σ w).mpr (ih (M.reindex σ) (C.reindex M σ hM) (fun h hm =>
+      (holds_instTy M σ (Classical.choice (hb h hm))).mp (hh _ (List.mem_map_of_mem hm))))
+  | instTm hs c θ d' ih =>
+    intro M hM hh
+    obtain ⟨⟨w⟩, hb⟩ := deriv_wt d'
+    exact (holds_fvSubst M θ w).mpr (ih _ (C.setFvar M _ hM) (fun h hm =>
+      (holds_fvSubst M θ (Classical.choice (hb h hm))).mp (hh _ (List.mem_map_of_mem hm))))
+  | weaken hs hs' c _ hsub _ ih =>
+    intro M hM hh
+    exact ih M hM (fun h hm => hh h (hsub h hm))
+
+/-- Every model is in the class of all models. With no axioms, a derivable
+sequent holds in every standard model. -/
+def allModels : MClass where
+  mem := fun _ => True
+  reindex := fun _ _ _ => trivial
+  setFvar := fun _ _ _ => trivial
+
+theorem deriv_sound_pure {hs : List Term} {c : Term} (d : Deriv [] hs c) (M : Model) :
+    SeqTrue M hs c :=
+  deriv_sound allModels (fun _ _ _ _ hm => by cases hm) d M trivial
+
 end PanZk.HolMeta
