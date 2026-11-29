@@ -24,6 +24,7 @@ multiplications by kind, permutations, hash calls and bytes) and prints them bef
     RUSTFLAGS="-C target-cpu=native" cargo build --release --target-dir target-opcount \
         --config 'patch."https://github.com/leanEthereum/leanVM".verifier.path="/tmp/leanVM-src/crates/verifier"'
     target-opcount/release/eth-h2h-ref verify ref-proof.bin 1
+    git checkout Cargo.lock    # the patched build rewrites the lockfile's `verifier` entry
 
 The line labelled `verify_execution` of the second pair is one verification; the `before` line
 ahead of it is what `AggregateProof::verify` does first (the claim list and bytecode hashing).
