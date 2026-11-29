@@ -443,6 +443,81 @@ mod tests {
 
     /// The Lean bijection in Rust: two witnesses with the same claim and final value, the
     /// translated mask `g + delta` maps one transcript onto the other.
+    /// An adaptive cheater claims `H + delta`, shifts round `k` by `delta_k X` (which moves its
+    /// sum by `delta_k`, and `delta_(k+1) = delta_k r_k`), and after the last challenge moves
+    /// the last mask value so that the reduced claim is the true `f(r)`. [`verify`] accepts and
+    /// returns the true `f(r)`. Only the opening of the committed mask rejects.
+    #[test]
+    fn tooth_adaptive_cheater_is_caught_only_by_the_mask_opening() {
+        use crate::{zk_masks, zk_pcs};
+        let mut rng = XofRng::from_seed([9; 32]);
+        let n = 6;
+        let f = tables(n, &mut rng);
+        let claim = hypercube(&f);
+        let false_claim = claim + BinExt::ONE;
+        let degrees = vec![3; n];
+        let mask = Char2Mask::random(&degrees, || rand_ext(&mut rng));
+        let mut bank = zk_masks::MaskBank::new();
+        let layout = bank.push_mask(&mask);
+        let pcs = zk_pcs::ZkPcsParams::qrom_128(12).unwrap();
+        let (com, state) = zk_pcs::commit(&pcs, &bank.message(12), || rand_ext(&mut rng));
+
+        // The cheater follows the transcript of `prove`.
+        let mut tp = BinTranscript::new(b"zk");
+        tp.absorb_digest(b"masks", &com.root);
+        tp.absorb_ext(b"zk-sumcheck/claim", &[false_claim]);
+        tp.absorb_ext(b"zk-sumcheck/mask-sum", &[mask.hypercube_sum()]);
+        let rho = tp.challenge_ext();
+        let mut w = Product3(f.clone());
+        let mut mp = MaskedProver::new(&mask, rho);
+        let mut delta = false_claim + claim;
+        let (mut rounds, mut point) = (Vec::new(), Vec::new());
+        for &d in &degrees {
+            let full: Vec<BinExt> = w
+                .round_evals(d)
+                .iter()
+                .zip(mp.round_evals())
+                .enumerate()
+                .map(|(x, (&a, b))| a + b + delta * BinExt::domain_node(x as u64))
+                .collect();
+            let msg = encode_round_evals(&full);
+            tp.absorb_ext(b"r", &msg);
+            let r = tp.challenge_ext();
+            w.bind(r);
+            mp.bind(r);
+            delta *= r;
+            rounds.push(msg);
+            point.push(r);
+        }
+        let mut evals = mp.into_evals();
+        let pre: BinExt = point[..n - 1].iter().copied().product();
+        evals[n - 1] += delta * (rho * pre).inverse();
+        tp.absorb_ext(b"zk-sumcheck/mask-evals", &evals);
+        let proof = ZkSumcheckProof { mask_sum: mask.hypercube_sum(), rounds, mask_evals: evals };
+
+        let mut tv = BinTranscript::new(b"zk");
+        tv.absorb_digest(b"masks", &com.root);
+        let (vpoint, f_final, q) = verify(false_claim, &proof, &degrees, b"r", &mut tv).expect("the sumcheck alone accepts");
+        assert_eq!(vpoint, point);
+        let expect: BinExt = f.iter().map(|t| crate::poly::mle_eval(t, &point)).product();
+        assert_eq!(f_final, expect, "the false claim is reduced to the true f(r)");
+        let dense = zk_masks::dense_queries(&zk_masks::sumcheck_queries(&layout, &q), 12).unwrap();
+        let pproof = zk_pcs::open(state, &dense, &mut tp).unwrap();
+        assert!(zk_pcs::verify(&pcs, &com, &dense, &pproof, &mut tv).is_err(), "the mask opening rejects");
+
+        // Control: the same flow with the honest prover on the true claim is accepted.
+        let (com, state) = zk_pcs::commit(&pcs, &bank.message(12), || rand_ext(&mut rng));
+        let mut tp = BinTranscript::new(b"zk");
+        tp.absorb_digest(b"masks", &com.root);
+        let (proof, _) = prove(claim, &mut Product3(f.clone()), &degrees, &mask, b"r", &mut tp);
+        let mut tv = BinTranscript::new(b"zk");
+        tv.absorb_digest(b"masks", &com.root);
+        let (_, _, q) = verify(claim, &proof, &degrees, b"r", &mut tv).unwrap();
+        let dense = zk_masks::dense_queries(&zk_masks::sumcheck_queries(&layout, &q), 12).unwrap();
+        let pproof = zk_pcs::open(state, &dense, &mut tp).unwrap();
+        assert_eq!(zk_pcs::verify(&pcs, &com, &dense, &pproof, &mut tv), Ok(()));
+    }
+
     #[test]
     fn mask_translation_maps_transcripts() {
         let mut rng = XofRng::from_seed([3; 32]);
