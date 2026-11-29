@@ -10,11 +10,14 @@ The mask is `g(x) = Σ_k g_k(x_k) · Π_{j ≠ k} x_j`. Over any commutative rin
 its hypercube sum is `G = Σ_k (g_k(0) + g_k(1))` and its round-`k` polynomial is
 `P_k g_k(X) + X c_k` with `P_k = Π_{j<k} r_j`, `c_k = A_k + P_k S_k`,
 `A_k = Σ_{i<k} g_i(r_i) Π_{j<k, j≠i} r_j` (recursively `A_{k+1} = A_k r_k + P_k g_k(r_k)`) and
-`S_k = Σ_{i>k} (g_i(0) + g_i(1))`. These closed forms are what `MaskedProver` computes; the
-Rust test `mask_closed_forms_match_brute_force` checks them against the hypercube sums of `g`.
-This file takes them as the definition of the mask's messages (`roundCoeff`, `maskSum`,
-`maskEvals`), in coefficient form; the Rust prover sends the same polynomials as evaluations at
-`deg k + 1` distinct nodes, which determine them.
+`S_k = Σ_{i>k} (g_i(0) + g_i(1))`. These closed forms are what `MaskedProver` computes, and
+they are the mask's messages here (`roundCoeff`, `maskSum`, `maskEvals`), in coefficient form;
+the Rust prover sends the same polynomials as evaluations at `deg k + 1` distinct nodes, which
+determine them. Section `Cube` proves them against the polynomial `maskPoly` itself, over any
+commutative ring: `maskPoly_cube_sum` (the sum over `{0,1}^n` is `maskSum`), `maskPoly_round`
+(with `x_j = r_j` for `j < k`, `x_k = X` and the later coordinates summed, the sum is
+`P_k g_k(X) + X (A_k + P_k S_k)`), `acc_closed` (the recursion `acc` is the sum `A_k`), and
+`roundCoeff_eval_is_cube_sum` (the message of round `k` is `W_k(X) + ρ ·` that cube sum).
 
 Rounds are indexed `k = 0, …, n - 1` in the order they are run; round `k` has degree `deg k`
 (at least 1). A witness enters only through its honest round polynomials `W k` (coefficients),
@@ -512,5 +515,303 @@ theorem zero_challenge_count (q : Nat) : ∀ n : Nat,
             _ = n * (q * (q + 1) ^ n) := by rw [← Nat.mul_assoc, Nat.mul_comm q n, Nat.mul_assoc]
             _ ≤ n * ((q + 1) ^ n * (q + 1)) := by
                 apply Nat.mul_le_mul_left; rw [Nat.mul_comm ((q + 1) ^ n)]; exact hQ
+
+section Cube
+
+variable {F : Type} [CommRing F]
+
+/-- `Π_{j < n} f j`. -/
+def pprod : Nat → (Nat → F) → F
+  | 0, _ => 1
+  | n + 1, f => pprod n f * f n
+
+theorem pprod_congr (n : Nat) (f g : Nat → F) (h : ∀ j, j < n → f j = g j) :
+    pprod n f = pprod n g := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+      simp only [pprod]
+      rw [ih (fun j hj => h j (Nat.lt_succ_of_lt hj)), h n (Nat.lt_succ_self n)]
+
+theorem pprod_one : ∀ n : Nat, pprod n (fun _ => (1 : F)) = 1
+  | 0 => rfl
+  | n + 1 => by simp only [pprod, pprod_one n]; grind
+
+/-- Factors `j ≥ m` equal to `1` do not change the product. -/
+theorem pprod_tail_one (m : Nat) (f : Nat → F) (h : ∀ j, m ≤ j → f j = 1) :
+    ∀ d : Nat, pprod (m + d) f = pprod m f
+  | 0 => rfl
+  | d + 1 => by
+      rw [show m + (d + 1) = (m + d) + 1 from rfl]
+      simp only [pprod, pprod_tail_one m f h d, h (m + d) (Nat.le_add_right m d)]; grind
+
+/-- Pull factor `i` out of the product. -/
+theorem pprod_factor (i : Nat) (a : F) (c : Nat → F) : ∀ n, i < n →
+    pprod n (fun j => if j = i then a else c j) = a * pprod n (fun j => if j = i then 1 else c j)
+  | 0, h => absurd h (Nat.not_lt_zero _)
+  | n + 1, h => by
+      simp only [pprod]
+      by_cases hin : n = i
+      · subst hin
+        have e : ∀ v : F, pprod n (fun j => if j = n then v else c j) = pprod n c :=
+          fun v => pprod_congr n _ _ (fun j hj => by simp [Nat.ne_of_lt hj])
+        rw [e a, e 1]; simp only [ite_true]; grind
+      · rw [pprod_factor i a c n (by omega)]; simp only [hin, ite_false]; grind
+
+/-- The product is linear in factor `i`. -/
+theorem pprod_linear (i : Nat) (a b : F) (c : Nat → F) (n : Nat) (h : i < n) :
+    pprod n (fun j => if j = i then a else c j) + pprod n (fun j => if j = i then b else c j) =
+      pprod n (fun j => if j = i then a + b else c j) := by
+  rw [pprod_factor i a c n h, pprod_factor i b c n h, pprod_factor i (a + b) c n h]; grind
+
+theorem pre_eq_pprod (r : Nat → F) : ∀ k, pre r k = pprod k r
+  | 0 => rfl
+  | k + 1 => by simp only [pre, pprod, pre_eq_pprod r k]
+
+/-- `x` with coordinate `i` set to `v`. -/
+def upd (x : Nat → F) (i : Nat) (v : F) : Nat → F := fun j => if j = i then v else x j
+
+/-- `Σ` of `f` over `x_lo, …, x_{lo+m-1} ∈ {0, 1}`, the other coordinates taken from `x`. -/
+def cube (f : (Nat → F) → F) : Nat → Nat → (Nat → F) → F
+  | _, 0, x => f x
+  | lo, m + 1, x => cube f (lo + 1) m (upd x lo 0) + cube f (lo + 1) m (upd x lo 1)
+
+theorem cube_add (f g : (Nat → F) → F) : ∀ (m lo : Nat) (x : Nat → F),
+    cube (fun y => f y + g y) lo m x = cube f lo m x + cube g lo m x
+  | 0, _, _ => rfl
+  | m + 1, lo, x => by simp only [cube, cube_add f g m]; grind
+
+theorem cube_zero : ∀ (m lo : Nat) (x : Nat → F), cube (fun _ => (0 : F)) lo m x = 0
+  | 0, _, _ => rfl
+  | m + 1, lo, x => by simp only [cube, cube_zero m]; grind
+
+theorem cube_psum (t : Nat → (Nat → F) → F) (m lo : Nat) (x : Nat → F) : ∀ n : Nat,
+    cube (fun y => psum n (fun i => t i y)) lo m x = psum n (fun i => cube (t i) lo m x)
+  | 0 => by simp only [psum]; exact cube_zero m lo x
+  | n + 1 => by
+      simp only [psum]
+      rw [cube_add (fun y => psum n (fun i => t i y)) (t n), cube_psum t m lo x n]
+
+/-- The cube sum of a product of univariate factors is the product of the factor sums over the
+summed coordinates and the factor values elsewhere. -/
+theorem cube_pprod (n : Nat) (h : Nat → F → F) : ∀ (m lo : Nat) (x : Nat → F), lo + m ≤ n →
+    cube (fun y => pprod n (fun j => h j (y j))) lo m x =
+      pprod n (fun j => if lo ≤ j ∧ j < lo + m then h j 0 + h j 1 else h j (x j))
+  | 0, lo, x, _ => by
+      simp only [cube]
+      apply pprod_congr; intro j _
+      have : ¬ (lo ≤ j ∧ j < lo + 0) := by omega
+      simp only [this, ite_false]
+  | m + 1, lo, x, hm => by
+      simp only [cube]
+      rw [cube_pprod n h m (lo + 1) _ (by omega), cube_pprod n h m (lo + 1) _ (by omega)]
+      let C : Nat → F := fun j => if lo + 1 ≤ j ∧ j < lo + 1 + m then h j 0 + h j 1 else h j (x j)
+      have e : ∀ v : F, pprod n (fun j => if lo + 1 ≤ j ∧ j < lo + 1 + m then h j 0 + h j 1
+          else h j (upd x lo v j)) = pprod n (fun j => if j = lo then h lo v else C j) := by
+        intro v; apply pprod_congr; intro j _
+        by_cases hj : j = lo
+        · subst hj; have : ¬ (j + 1 ≤ j ∧ j < j + 1 + m) := by omega
+          simp only [this, ite_false, upd, ite_true]
+        · simp only [hj, ite_false, upd, C]
+      rw [e 0, e 1, pprod_linear lo (h lo 0) (h lo 1) C n (by omega)]
+      apply pprod_congr; intro j _
+      by_cases hj : j = lo
+      · subst hj; have : j ≤ j ∧ j < j + (m + 1) := by omega
+        simp only [this, ite_true, and_self]
+      · have : (lo ≤ j ∧ j < lo + (m + 1)) ↔ (lo + 1 ≤ j ∧ j < lo + 1 + m) := by omega
+        simp only [hj, ite_false, C, this]
+
+/-- The mask `g(x) = Σ_{i<n} g_i(x_i) · Π_{j<n, j≠i} x_j`, with `g_i` of coefficients `G i`. -/
+def maskPoly (n : Nat) (deg : Nat → Nat) (G : Nat → Nat → F) (x : Nat → F) : F :=
+  psum n (fun i => ev (deg i) (G i) (x i) * pprod n (fun j => if j = i then 1 else x j))
+
+/-- Factor `j` of term `i` of `maskPoly`. -/
+def fac (deg : Nat → Nat) (G : Nat → Nat → F) (i j : Nat) (v : F) : F :=
+  if j = i then ev (deg i) (G i) v else v
+
+theorem maskPoly_eq_factors (n : Nat) (deg : Nat → Nat) (G : Nat → Nat → F) :
+    maskPoly n deg G = fun x => psum n (fun i => pprod n (fun j => fac deg G i j (x j))) := by
+  funext x; unfold maskPoly; apply psum_congr; intro i hi
+  rw [show pprod n (fun j => fac deg G i j (x j)) =
+      pprod n (fun j => if j = i then ev (deg i) (G i) (x i) else x j) from
+    pprod_congr n _ _ (fun j _ => by by_cases hj : j = i <;> simp [fac, hj])]
+  exact (pprod_factor i _ x n hi).symm
+
+/-- **Hypercube sum.** `Σ_{x ∈ {0,1}^n} g(x) = Σ_k (g_k(0) + g_k(1))`, over any commutative
+ring: no power of two appears. -/
+theorem maskPoly_cube_sum (n : Nat) (deg : Nat → Nat) (G : Nat → Nat → F) (x : Nat → F) :
+    cube (maskPoly n deg G) 0 n x = maskSum n deg G := by
+  rw [maskPoly_eq_factors, cube_psum]; unfold maskSum; apply psum_congr; intro i hi
+  rw [cube_pprod n (fac deg G i) n 0 x (by omega)]
+  rw [pprod_congr n _ (fun j => if j = i then sum01 deg G i else 1) (fun j hj => by
+    have h0 : 0 ≤ j ∧ j < 0 + n := ⟨Nat.zero_le j, by omega⟩
+    by_cases hji : j = i
+    · subst hji; simp only [h0, and_self, ite_true, fac, sum01]
+    · simp only [h0, and_self, ite_true, fac, hji, ite_false]; grind)]
+  rw [pprod_factor i _ _ n hi, pprod_congr n _ (fun _ => 1) (fun j _ => by by_cases hj : j = i <;> simp [hj]),
+    pprod_one]; grind
+
+/-- The round-`k` point: `x_j = r_j` for `j < k`, `x_k = X`. -/
+def roundPoint (r : Nat → F) (k : Nat) (X : F) : Nat → F :=
+  fun j => if j < k then r j else if j = k then X else 0
+
+/-- `Π_{j<k, j≠i} r_j`. -/
+def preEx (r : Nat → F) (k i : Nat) : F := pprod k (fun j => if j = i then 1 else r j)
+
+/-- `acc` is `A_k = Σ_{i<k} g_i(r_i) Π_{j<k, j≠i} r_j`. -/
+theorem acc_closed (deg : Nat → Nat) (r : Nat → F) (G : Nat → Nat → F) : ∀ k,
+    acc deg r G k = psum k (fun i => ev (deg i) (G i) (r i) * preEx r k i)
+  | 0 => by simp only [acc, psum]
+  | k + 1 => by
+      simp only [acc, psum, acc_closed deg r G k]
+      have h1 : psum k (fun i => ev (deg i) (G i) (r i) * preEx r (k + 1) i) =
+          psum k (fun i => ev (deg i) (G i) (r i) * preEx r k i) * r k := by
+        rw [show (psum k fun i => ev (deg i) (G i) (r i) * preEx r k i) * r k =
+            r k * psum k (fun i => ev (deg i) (G i) (r i) * preEx r k i) from by grind, ← psum_mul_left]
+        apply psum_congr; intro i hi; unfold preEx; simp only [pprod]
+        have : ¬ k = i := by omega
+        simp only [this, ite_false]; grind
+      have h2 : preEx r (k + 1) k = pre r k := by
+        unfold preEx; simp only [pprod, ite_true]; rw [pre_eq_pprod]
+        rw [pprod_congr k _ r (fun j hj => by simp [Nat.ne_of_lt hj])]; grind
+      rw [h1, h2]; grind
+
+/-- `Σ_{i<n} [i < k] t i = Σ_{i<k} t i` for `k ≤ n`. -/
+theorem psum_below (t : Nat → F) (k : Nat) : ∀ d : Nat,
+    psum (k + d) (fun i => if i < k then t i else 0) = psum k t
+  | 0 => by
+      simp only [Nat.add_zero]; apply psum_congr; intro i hi; simp only [hi, ite_true]
+  | d + 1 => by
+      rw [show k + (d + 1) = (k + d) + 1 from rfl]; simp only [psum, psum_below t k d]
+      have : ¬ k + d < k := by omega
+      simp only [this, ite_false]; grind
+
+/-- **Round `k`.** With `x_j = r_j` for `j < k`, `x_k = X` and `x_{k+1}, …, x_{n-1}` summed over
+`{0, 1}`, the mask sums to `P_k g_k(X) + X (A_k + P_k S_k)`: the closed form `roundCoeff` uses. -/
+theorem maskPoly_round (n : Nat) (deg : Nat → Nat) (G : Nat → Nat → F) (r : Nat → F) (k : Nat)
+    (hk : k < n) (X : F) :
+    cube (maskPoly n deg G) (k + 1) (n - (k + 1)) (roundPoint r k X) =
+      pre r k * ev (deg k) (G k) X + X * (acc deg r G k + pre r k * suf n deg G k) := by
+  rw [maskPoly_eq_factors, cube_psum]
+  have hn : k + 1 + (n - (k + 1)) = n := by omega
+  -- The value of term `i`.
+  let T : Nat → F := fun i =>
+    if i < k then ev (deg i) (G i) (r i) * preEx r k i * X
+    else if i = k then pre r k * ev (deg k) (G k) X
+    else sum01 deg G i * (pre r k * X)
+  have hterm : ∀ i, i < n →
+      cube (fun y => pprod n (fun j => fac deg G i j (y j))) (k + 1) (n - (k + 1)) (roundPoint r k X) = T i := by
+    intro i hi
+    rw [cube_pprod n (fac deg G i) (n - (k + 1)) (k + 1) _ (by omega), hn]
+    -- the factors, coordinate by coordinate
+    let φ : Nat → F := fun j =>
+      if k + 1 ≤ j ∧ j < n then fac deg G i j 0 + fac deg G i j 1 else fac deg G i j (roundPoint r k X j)
+    have hsum : ∀ j, k + 1 ≤ j → j < n → φ j = if j = i then sum01 deg G i else 1 := by
+      intro j h1 h2
+      have h : k + 1 ≤ j ∧ j < n := ⟨h1, h2⟩
+      by_cases hji : j = i
+      · subst hji; simp only [φ, h, and_self, ite_true, fac, sum01]
+      · simp only [φ, h, and_self, ite_true, fac, hji, ite_false]; grind
+    have hlow : ∀ j, j ≤ k → φ j = fac deg G i j (roundPoint r k X j) := by
+      intro j hj
+      have h : ¬ (k + 1 ≤ j ∧ j < n) := by omega
+      simp only [φ, h, ite_false]
+    have hpt_lt : ∀ j, j < k → roundPoint r k X j = r j := by
+      intro j hj; simp only [roundPoint, hj, ite_true]
+    have hpt_k : roundPoint r k X k = X := by
+      simp only [roundPoint, Nat.lt_irrefl, ite_false, ite_true]
+    -- products over `j ≤ k`
+    have hhead : ∀ c : Nat → F, (∀ j, k + 1 ≤ j → j < n → c j = 1) →
+        pprod n c = pprod k c * c k := by
+      intro c hc
+      have e : pprod n (fun j => if j < k + 1 then c j else 1) = pprod (k + 1) c := by
+        rw [show n = (k + 1) + (n - (k + 1)) from hn.symm]
+        rw [pprod_tail_one (k + 1) _ (fun j hj => by simp only [show ¬ j < k + 1 by omega, ite_false])]
+        apply pprod_congr; intro j hj; simp only [hj, ite_true]
+      rw [← show pprod (k + 1) c = pprod k c * c k from rfl, ← e]
+      apply pprod_congr; intro j hj
+      by_cases h : j < k + 1
+      · simp only [h, ite_true]
+      · simp only [h, ite_false]; exact hc j (by omega) hj
+    show pprod n φ = T i
+    by_cases hik : i < k
+    · -- term `i < k`: `g_i(r_i) Π_{j<k, j≠i} r_j · X`
+      rw [hhead φ (fun j h1 h2 => by rw [hsum j h1 h2]; simp only [show ¬ j = i by omega, ite_false])]
+      rw [pprod_congr k φ (fun j => if j = i then ev (deg i) (G i) (r i) else r j) (fun j hj => by
+        rw [hlow j (by omega), hpt_lt j hj]; by_cases hji : j = i
+        · subst hji; simp only [fac, ite_true]
+        · simp only [fac, hji, ite_false])]
+      rw [pprod_factor i _ r k hik, hlow k (Nat.le_refl k), hpt_k]
+      simp only [T, hik, ite_true, fac, show ¬ k = i by omega, ite_false, preEx]
+    · by_cases hik' : i = k
+      · -- term `i = k`: `P_k g_k(X)`
+        subst hik'
+        rw [hhead φ (fun j h1 h2 => by rw [hsum j h1 h2]; simp only [show ¬ j = i by omega, ite_false])]
+        rw [pprod_congr i φ r (fun j hj => by
+          rw [hlow j (by omega), hpt_lt j hj]; simp only [fac, Nat.ne_of_lt hj, ite_false])]
+        rw [hlow i (Nat.le_refl i), hpt_k, ← pre_eq_pprod]
+        simp only [T, Nat.lt_irrefl, ite_false, ite_true, fac]
+      · -- term `i > k`: `(g_i(0) + g_i(1)) P_k X`
+        have hki : k < i := by omega
+        let ψ : Nat → F := fun j => if j < k then r j else if j = k then X else 1
+        rw [pprod_congr n φ (fun j => if j = i then sum01 deg G i else ψ j) (fun j hj => by
+          by_cases h1 : k + 1 ≤ j
+          · rw [hsum j h1 hj]; by_cases hji : j = i
+            · simp only [hji, ite_true]
+            · simp only [hji, ite_false, ψ, show ¬ j < k by omega, show ¬ j = k by omega]
+          · rw [hlow j (by omega)]
+            have hji : ¬ j = i := by omega
+            by_cases hjk : j < k
+            · simp only [hji, ite_false, ψ, hjk, ite_true, fac, hpt_lt j hjk]
+            · have : j = k := by omega
+              subst this; simp only [hji, ite_false, ψ, Nat.lt_irrefl, ite_true, fac, hpt_k])]
+        rw [pprod_factor i _ ψ n hi]
+        rw [hhead _ (fun j h1 h2 => by
+          by_cases hji : j = i
+          · simp only [hji, ite_true]
+          · simp only [hji, ite_false, ψ, show ¬ j < k by omega, show ¬ j = k by omega])]
+        rw [pprod_congr k _ r (fun j hj => by simp only [show ¬ j = i by omega, ite_false, ψ, hj, ite_true])]
+        simp only [T, show ¬ i < k by omega, hik', ite_false, show ¬ k = i by omega, ψ, Nat.lt_irrefl, ite_true]
+        rw [← pre_eq_pprod]
+  rw [psum_congr n _ T hterm]
+  -- `Σ_i T i` against the closed form
+  have hA : psum n (fun i => if i < k then ev (deg i) (G i) (r i) * preEx r k i * X else 0) =
+      X * acc deg r G k := by
+    rw [acc_closed, ← psum_mul_left]
+    rw [show n = k + (n - k) by omega, psum_below (fun i => ev (deg i) (G i) (r i) * preEx r k i * X) k]
+    apply psum_congr; intro i _; grind
+  have hB : psum n (fun i => if i = k then pre r k * ev (deg k) (G k) X else 0) =
+      pre r k * ev (deg k) (G k) X := by
+    rw [psum_congr n _ (fun i => if i = k then pre r k * ev (deg k) (G k) X else 0) (fun _ _ => rfl)]
+    have := psum_single n k (fun _ => pre r k * ev (deg k) (G k) X)
+    simp only [hk, ite_true] at this; exact this
+  have hC : psum n (fun i => if k < i then sum01 deg G i * (pre r k * X) else 0) =
+      X * (pre r k * suf n deg G k) := by
+    unfold suf
+    rw [show X * (pre r k * psum n (fun i => if k < i then sum01 deg G i else 0)) =
+        (X * pre r k) * psum n (fun i => if k < i then sum01 deg G i else 0) from by grind, ← psum_mul_left]
+    apply psum_congr; intro i _; by_cases h : k < i <;> simp only [h, ite_true, ite_false] <;> grind
+  rw [psum_congr n T (fun i => ((if i < k then ev (deg i) (G i) (r i) * preEx r k i * X else 0) +
+      (if i = k then pre r k * ev (deg k) (G k) X else 0)) +
+      (if k < i then sum01 deg G i * (pre r k * X) else 0)) (fun i _ => by
+    by_cases h1 : i < k
+    · simp only [T, h1, ite_true, show ¬ i = k by omega, show ¬ k < i by omega, ite_false]; grind
+    · by_cases h2 : i = k
+      · subst h2; simp only [T, h1, ite_false, ite_true]; grind
+      · simp only [T, h1, h2, ite_false, show k < i by omega, ite_true]; grind)]
+  rw [psum_add, psum_add, hA, hB, hC]; grind
+
+/-- The round message of `roundCoeff` is, as a polynomial in `X`, the witness round polynomial
+plus `ρ` times the mask's cube sum at the round point. -/
+theorem roundCoeff_eval_is_cube_sum (n : Nat) (deg : Nat → Nat) (r : Nat → F) (rho : F)
+    (W G : Nat → Nat → F) (k : Nat) (hk : k < n) (hdeg : 1 ≤ deg k) (X : F) :
+    ev (deg k) (roundCoeff n deg r rho W G k) X =
+      ev (deg k) (W k) X + rho * cube (maskPoly n deg G) (k + 1) (n - (k + 1)) (roundPoint r k X) := by
+  rw [maskPoly_round n deg G r k hk X]
+  have e : roundCoeff n deg r rho W G k = fun c => W k c + rho * ((fun c => pre r k * G k c) c +
+      (fun c => if c = 1 then acc deg r G k + pre r k * suf n deg G k else 0) c) := rfl
+  rw [e, ev_add, ev_smul, ev_add, ev_smul, ev_X (deg k) hdeg]; grind
+
+end Cube
 
 end Dsig.Crypto.ZkSumcheckChar2
