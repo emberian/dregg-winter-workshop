@@ -28,13 +28,15 @@ fn digest_tile_subblocks(
     l: usize,
     j: usize,
     r: usize,
+    n_su: usize,
     tile_bytes: &[u8],
     dm: DigestMode,
     target: u64,
     st: &mut MineStats,
 ) {
+    // `n_su` sub-tile rows (`r / SUB_R` except in a short last row tile) by `r / SUB_R` sub-tile columns.
     let subs = r / SUB_R;
-    let total_subs = subs * subs;
+    let total_subs = n_su * subs;
     let mut sub_bufs = [[0u8; 256]; 4];
     let mut full_msgs = [[0u8; RATE + TICKET_TAIL_LEN]; 4];
     for m in &mut full_msgs {
@@ -117,8 +119,9 @@ pub(crate) fn noised_a(a: Option<&[u8]>, el16: &[i16], er: &[u32], d: &Dims, f: 
     let erp = PackedB::pack(er, d.r, d.k);
     let mut out = vec![0i16; d.m * d.k];
     par_chunks_mut(&mut out, d.r * d.k, |bi, ob| {
-        let mut tmp = vec![0u32; d.r * d.k];
-        kernel_block(&el16[bi * d.r * d.r..], d.r, &erp, 0, d.r, 0, d.r, d.k, &mut tmp, d.k, false);
+        let rows = d.rows_in_tile(bi);
+        let mut tmp = vec![0u32; rows * d.k];
+        kernel_block(&el16[bi * d.r * d.r..], d.r, &erp, 0, d.r, 0, rows, d.k, &mut tmp, d.k, false);
         for (idx, (dst, &v)) in ob.iter_mut().zip(&tmp).enumerate() {
             let base = a.map_or(0, |x| x[bi * d.r * d.k + idx] as u32);
             *dst = f.add(base, f.red(v)) as i16;
@@ -151,22 +154,23 @@ pub fn mine_plane_fused(
     h: &Header, t: usize, d: &Dims, f: &Prime, a1: &[i16], b1: &PackedB,
     tm: TranscriptMode, dm: DigestMode, target: u64, do_hash: bool,
 ) -> (Vec<u32>, MineStats) {
-    let (r, mt, kt, nt) = (d.r, d.m / d.r, d.k / d.r, d.n / d.r);
+    let (r, mt, kt, nt) = (d.r, d.row_tiles(), d.k / d.r, d.n / d.r);
     let pre = h.rate_prefix();
     let fkeys = h.fold_keys();
     let nh_key = h.nh_key();
     let tile_results = par_map(mt * nt, |ij| {
         let (i, j) = (ij / nt, ij % nt);
-        let mut ctile = vec![0u32; r * r];
-        let mut tmp = vec![0u32; r * r];
-        let mut bytes = vec![0u8; r * r];
+        let rows = d.rows_in_tile(i);
+        let mut ctile = vec![0u32; rows * r];
+        let mut tmp = vec![0u32; rows * r];
+        let mut bytes = vec![0u8; rows * r];
         let mut st = MineStats { best: u64::MAX, ..Default::default() };
         for l in 0..kt {
             if !do_hash {
-                kernel_block(&a1[i * r * d.k + l * r..], d.k, b1, l * r, r, j * r, r, r, &mut ctile, r, l != 0);
+                kernel_block(&a1[i * r * d.k + l * r..], d.k, b1, l * r, r, j * r, rows, r, &mut ctile, r, l != 0);
                 continue;
             }
-            kernel_block(&a1[i * r * d.k + l * r..], d.k, b1, l * r, r, j * r, r, r, &mut tmp, r, false);
+            kernel_block(&a1[i * r * d.k + l * r..], d.k, b1, l * r, r, j * r, rows, r, &mut tmp, r, false);
             match tm {
                 TranscriptMode::ProductTile => {
                     for ((c, &v), b_out) in ctile.iter_mut().zip(&tmp).zip(&mut bytes) {
@@ -181,7 +185,7 @@ pub fn mine_plane_fused(
                     }
                 }
             }
-            digest_tile_subblocks(&pre, &fkeys, &nh_key, t, i, l, j, r, &bytes, dm, target, &mut st);
+            digest_tile_subblocks(&pre, &fkeys, &nh_key, t, i, l, j, r, rows / SUB_R, &bytes, dm, target, &mut st);
         }
         if tm == TranscriptMode::ProductTile || !do_hash {
             for c in &mut ctile {
@@ -194,7 +198,7 @@ pub fn mine_plane_fused(
     let mut total_st = MineStats { best: u64::MAX, ..Default::default() };
     for (ij, (ctile, st)) in tile_results.into_iter().enumerate() {
         let (i, j) = (ij / nt, ij % nt);
-        for row in 0..r {
+        for row in 0..d.rows_in_tile(i) {
             c_out[(i * r + row) * d.n + j * r..(i * r + row) * d.n + (j + 1) * r]
                 .copy_from_slice(&ctile[row * r..(row + 1) * r]);
         }
@@ -257,7 +261,7 @@ pub fn solve_plane_naive_zero(
 pub fn solve_plane_stacked_cheater(
     d: &Dims, f: &Prime, h: &Header, t: usize, tm: TranscriptMode, dm: DigestMode, target: u64, do_hash: bool,
 ) -> MineStats {
-    let (r, mt, kt, nt) = (d.r, d.m / d.r, d.k / d.r, d.n / d.r);
+    let (r, mt, kt, nt) = (d.r, d.row_tiles(), d.k / d.r, d.n / d.r);
     let nz = sample_noise(h, t, d, f);
     // 1. G_l = E_{R,l} * F_{L,l} mod p (`kt` tiny `r x r` blocks, total `K * r^2` MACs)
     let mut g_blocks = par_map(kt, |l| {
@@ -279,11 +283,12 @@ pub fn solve_plane_stacked_cheater(
     let el16 = to_i16(&nz.el);
     let mut h_stack = vec![0i16; mt * kt * r * r];
     par_chunks_mut(&mut h_stack, kt * r * r, |i, hi_slice| {
-        let el_i = &el16[i * r * r..(i + 1) * r * r];
-        let mut tmp = vec![0u32; r * r];
+        let rows = d.rows_in_tile(i);
+        let el_i = &el16[i * r * r..i * r * r + rows * r];
+        let mut tmp = vec![0u32; rows * r];
         for l in 0..kt {
-            kernel_block(el_i, r, &g_packed[l], 0, r, 0, r, r, &mut tmp, r, false);
-            for (dst, &v) in hi_slice[l * r * r..(l + 1) * r * r].iter_mut().zip(&tmp) {
+            kernel_block(el_i, r, &g_packed[l], 0, r, 0, rows, r, &mut tmp, r, false);
+            for (dst, &v) in hi_slice[l * r * r..l * r * r + rows * r].iter_mut().zip(&tmp) {
                 *dst = f.red(v) as i16;
             }
         }
@@ -296,24 +301,25 @@ pub fn solve_plane_stacked_cheater(
     // 4. Stream stacked `H_{i,l}` against L1/L2-pinned `fr_packed` with zero `M x N` output matrix!
     let stats_vec = par_map(mt * kt, |il| {
         let (i, l) = (il / kt, il % kt);
-        let h_il = &h_stack[il * r * r..(il + 1) * r * r];
-        let mut row_panel = vec![0u32; r * d.n];
-        kernel_block(h_il, r, &fr_packed, 0, r, 0, r, d.n, &mut row_panel, d.n, false);
+        let rows = d.rows_in_tile(i);
+        let h_il = &h_stack[il * r * r..il * r * r + rows * r];
+        let mut row_panel = vec![0u32; rows * d.n];
+        kernel_block(h_il, r, &fr_packed, 0, r, 0, rows, d.n, &mut row_panel, d.n, false);
         let mut st = MineStats { best: u64::MAX, ..Default::default() };
         if !do_hash {
-            st.subtiles = (nt * (r / SUB_R) * (r / SUB_R)) as u64;
+            st.subtiles = (nt * (rows / SUB_R) * (r / SUB_R)) as u64;
             st.best = row_panel[0] as u64;
             return st;
         }
-        let mut tile_bytes = vec![0u8; r * r];
+        let mut tile_bytes = vec![0u8; rows * r];
         for j in 0..nt {
-            for row in 0..r {
+            for row in 0..rows {
                 let src = &row_panel[row * d.n + j * r..row * d.n + (j + 1) * r];
                 for (b_out, &v) in tile_bytes[row * r..(row + 1) * r].iter_mut().zip(src) {
                     *b_out = f.red(v) as u8;
                 }
             }
-            digest_tile_subblocks(&pre, &fkeys, &nh_key, t, i, l, j, r, &tile_bytes, dm, target, &mut st);
+            digest_tile_subblocks(&pre, &fkeys, &nh_key, t, i, l, j, r, rows / SUB_R, &tile_bytes, dm, target, &mut st);
         }
         st
     });

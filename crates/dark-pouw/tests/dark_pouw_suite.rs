@@ -94,6 +94,46 @@ fn honest_equals_bare_and_stacked_cheater_matches_naive_zero_bit_for_bit() {
     }
 }
 
+/// A job of `M = 48` rows at `r = 32` has a short last row tile (16 rows). Its transcript is the full-tile one restricted
+/// to the job's rows: `E_L` is the row-major prefix of the padded job's, the honest product is exact, the stacked
+/// cheater still matches the naive zero miner, and its proofs verify under its own dims only.
+#[test]
+fn short_last_row_tile_transcript_product_cheater_and_proof() {
+    let d = Dims { m: 48, k: 96, n: 128, r: 32 };
+    let d_pad = Dims { m: 64, ..d };
+    assert_eq!((d.row_tiles(), d.rows_in_tile(1), d.strips_in_tile(1)), (2, 16, 1));
+    let crt = Crt::new();
+    let mut rng = SplitMix64::new(91);
+    let a: Vec<u64> = (0..d.m * d.k).map(|_| rng.next_p61()).collect();
+    let b: Vec<u64> = (0..d.k * d.n).map(|_| rng.next_p61()).collect();
+    let job = Job::commit(d, primes18(), slice_planes(&a, &crt), slice_planes(&b, &crt));
+    let h = Header { sigma: [3u8; 32], eta: 5, root: job.root() };
+    let f = job.primes[0];
+    // E_L of the 48-row job is the first 48 rows of the 64-row job's under the same header.
+    let (nz, nz_pad) = (dark_pouw::pouw::sample_noise(&h, 0, &d, &f), dark_pouw::pouw::sample_noise(&h, 0, &d_pad, &f));
+    assert_eq!(nz.el.len(), d.m * d.r);
+    assert_eq!(nz.el[..], nz_pad.el[..d.m * d.r]);
+    assert_eq!((nz.er, nz.fl, nz.fr), (nz_pad.er, nz_pad.fl, nz_pad.fr));
+    for tm in [TranscriptMode::ProductTile, TranscriptMode::RunningSum] {
+        let (c, st, _) = solve_plane_honest(&job, &h, 0, tm, DigestMode::TurboShake256, u64::MAX / 4, true);
+        assert_eq!(c, bare_plane(&job, 0));
+        assert_eq!(st.subtiles as usize, d.transcript_subtiles());
+        assert_eq!(st.subtiles, 3 * 3 * 8);
+        let naive = solve_plane_naive_zero(&d, &f, &h, 0, tm, DigestMode::TurboShake256, u64::MAX / 4);
+        let stack = solve_plane_stacked_cheater(&d, &f, &h, 0, tm, DigestMode::TurboShake256, u64::MAX / 4, true);
+        assert_eq!(naive, stack);
+    }
+    // A proof for a sub-tile of the short row tile verifies under the job's dims and not under the padded dims.
+    let target = u64::MAX;
+    let pf = prove_winning_tile(&job, &h, 1, 1, 2, 3, 0, 1);
+    assert!(verify_winning_tile(&h, &d, &job.primes, &pf, DigestMode::TurboShake256, target));
+    assert!(!verify_winning_tile(&h, &d_pad, &job.primes, &pf, DigestMode::TurboShake256, target));
+    // #tooth: a sub-tile row past the job's rows (su = 1 in the 16-row tile) is out of range.
+    let mut past = pf.clone();
+    past.su = 1;
+    assert!(!verify_winning_tile(&h, &d, &job.primes, &past, DigestMode::TurboShake256, target));
+}
+
 #[test]
 fn winning_tile_strip_opening_deterministic_cbor_and_teeth() {
     let d = Dims { m: 128, k: 128, n: 128, r: 64 };

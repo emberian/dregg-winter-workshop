@@ -280,6 +280,7 @@ pub fn mine_plane_ptq1_cpu(
     ops: &PlaneOperands, w: &Ptq1Weight, d: &Dims, tm: TranscriptMode, dm: DigestMode, target: u64, do_hash: bool,
 ) -> (Vec<u32>, MineStats) {
     assert_eq!((w.k, w.n, d.r), (d.k, d.n, TILE));
+    assert_eq!(d.m % TILE, 0, "the PTQ1_0 dataflow model covers full {TILE}-row tiles only");
     let (r, p, mt, kt, nt) = (TILE, ops.p, d.m / TILE, d.k / TILE, d.n / TILE);
     let tiles = par_map(mt * nt, |ij| {
         let (i, j) = (ij / nt, ij % nt);
@@ -448,6 +449,9 @@ impl VulkanMiner {
         d.check();
         if d.r != TILE {
             return Err(format!("kernel tile is {TILE}, dims ask for r = {}", d.r));
+        }
+        if d.m % TILE != 0 {
+            return Err(format!("this host drives full {TILE}-row tiles only; M = {} has a short last row tile", d.m));
         }
         if self.weight != Some((d.k, d.n)) {
             return Err(format!("loaded weight {:?} does not match K x N = {} x {}", self.weight, d.k, d.n));
