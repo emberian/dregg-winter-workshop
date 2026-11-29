@@ -97,6 +97,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             "sacrifice" => p.checks.sacrifice = false,
             "dual" => p.checks.dual = false,
             "range" => p.checks.range = false,
+            "freivalds" => p.checks.freivalds = false,
             _ => return Err(format!("unknown --weaken {w}")),
         }
     }
@@ -280,7 +281,8 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
             c.arg("--dealer-free");
         }
         if let Some((class, who)) = &cfg.tamper {
-            if *who == i {
+            // `who == 3`: every custodian carries the class; for a once-per-run step only that call's dealer acts on it.
+            if *who == i || *who == 3 {
                 c.args(["--tamper", class]);
             }
         }
@@ -437,7 +439,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         ("trunc_dealer", 1, "dual", "truncation dealer deals wrong floor parts with consistent MACs"),
         ("pc_open", 1, "mac", "wrong share of e = x - alpha in a polynomial (carry or range) check"),
         ("spline_open", 1, "mac", "wrong share of z = t + u in a spline opening"),
-        ("spline_dealer", 1, "dual", "spline dealer puts the DPF point a quarter of the buckets off its mask"),
+        ("spline_dealer", 1, "dual", "spline dealer scales the payload's constant term by 2^20 (consistent MAC half)"),
         ("spline_eval", 1, "mac", "evaluator adds an error to its spline output share"),
         ("output", 1, "mac", "wrong output share sent to the client"),
     ];
@@ -464,19 +466,26 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
     let fired = |m: &ModeResult| m.custodians.iter().any(|c| c.contains("\"tamper_fired\":true"));
     let mut rows = Vec::new();
     let mut all_ok = true;
-    for (class, pref, weaken, what) in caught {
+    let mode_b: [(&str, usize, &str, &str); 3] = [
+        ("modeb_body", 1, "freivalds", "Mode B: custodian adds 2^20 to one entry of its LWE body share"),
+        ("modeb_dec", 1, "freivalds", "Mode B: custodian adds 16 Delta to one entry of its decryption share"),
+        ("carry_tuple", 3, "freivalds,range,dual,mac", "Mode B: dealer of the decryption-carry polynomial (whoever it is; once per run) deals alpha^2 + delta (consistent MAC)"),
+    ];
+    let classes: Vec<(&str, &str, usize, &str, &str)> = caught.iter().map(|&(c, w, k, d)| ("a", c, w, k, d)).chain(mode_b.iter().map(|&(c, w, k, d)| ("b", c, w, k, d))).collect();
+    for (mode, class, pref, weaken, what) in classes {
         // The dealer role of a call is `call mod 3`, so a given step class may never put a given custodian in the
         // deviating role; take the first custodian (preferred one first) whose weakened run shows the deviation fired.
         let mut who = pref;
         let mut weak = Err(String::new());
-        for cand in [pref, (pref + 1) % 3, (pref + 2) % 3] {
+        let cands: Vec<usize> = if pref == 3 { vec![3] } else { vec![pref, (pref + 1) % 3, (pref + 2) % 3] };
+        for cand in cands {
             who = cand;
-            weak = run_mode("a", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), cand)), weaken: Some(weaken.into()), ..Default::default() });
+            weak = run_mode(mode, threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), cand)), weaken: Some(weaken.into()), ..Default::default() });
             if matches!(&weak, Ok(w) if fired(w)) {
                 break;
             }
         }
-        let strong = run_mode("a", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), ..Default::default() });
+        let strong = run_mode(mode, threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), ..Default::default() });
         let rejected = strong.is_err();
         let (weak_ok, weak_fired, diff) = match &weak {
             Ok(w) => (true, fired(w), max_abs_diff(&w.y, &h1.y)),
@@ -490,7 +499,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         };
         println!("suite: {class:>12} (custodian {who}): real checker {}, weakened (-{weaken}) {}, max|dy| {diff:.3e} -> {}", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
         rows.push(format!(
-            "{{\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker\":\"{}\",\"real_outcome\":{:?},\"weakened_check_disabled\":\"{weaken}\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_max_abs_dy\":{},\"weakened_dy_above_honest_noise\":{},\"tooth\":{tooth}}}",
+            "{{\"mode\":\"{mode}\",\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker\":\"{}\",\"real_outcome\":{:?},\"weakened_check_disabled\":\"{weaken}\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_max_abs_dy\":{},\"weakened_dy_above_honest_noise\":{},\"tooth\":{tooth}}}",
             if rejected { "rejects" } else { "accepts" },
             why,
             if diff.is_finite() { format!("{diff:.4e}") } else { "null".into() },
@@ -533,12 +542,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         }
     }
     let mut gap_rows = Vec::new();
-    // Mode B: conversion to Z_Q5, body shares and decryption shares are not authenticated (open); a deviation that
-    // keeps the decrypted product inside its message window is accepted.
-    let gaps: [(&str, usize, &str); 2] = [
-        ("modeb_body", 1, "Mode B: custodian adds 2^20 to one entry of its LWE body share"),
-        ("modeb_dec", 1, "Mode B: custodian adds 16 Delta to one entry of its decryption share"),
-    ];
+    let gaps: [(&str, usize, &str); 0] = [];
     for (class, who, what) in gaps {
         let strong = run_mode("b", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), ..Default::default() });
         let (acc, f, diff) = match &strong {

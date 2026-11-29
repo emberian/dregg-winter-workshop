@@ -50,6 +50,7 @@ use dark_pouw::par::par_map;
 mod dealerfree;
 #[path = "vgates.rs"]
 mod vgates;
+pub(crate) use vgates::interp_coeffs;
 #[path = "rerand.rs"]
 mod rerand;
 
@@ -74,11 +75,11 @@ fn madd(a: u64, b: u64) -> u64 {
     fp61_add(a, b)
 }
 
-fn vadd(a: &[u64], b: &[u64]) -> Vec<u64> {
+pub(super) fn vadd(a: &[u64], b: &[u64]) -> Vec<u64> {
     a.iter().zip(b).map(|(&x, &y)| fp61_add(x, y)).collect()
 }
 
-fn vsub(a: &[u64], b: &[u64]) -> Vec<u64> {
+pub(super) fn vsub(a: &[u64], b: &[u64]) -> Vec<u64> {
     a.iter().zip(b).map(|(&x, &y)| fp61_sub(x, y)).collect()
 }
 
@@ -141,6 +142,8 @@ pub struct Checks {
     pub dual: bool,
     /// Range check of every verified truncation's output (and hence its input precondition).
     pub range: bool,
+    /// Freivalds check of the Mode B decrypted product against its authenticated input.
+    pub freivalds: bool,
 }
 
 pub struct Party {
@@ -193,7 +196,7 @@ impl Party {
             dk,
             sig: [Vec::new(), Vec::new(), Vec::new()],
             flushes: 0,
-            checks: Checks { mac: true, sacrifice: true, dual: true, range: true },
+            checks: Checks { mac: true, sacrifice: true, dual: true, range: true, freivalds: true },
             ggm: AesGgm::new(),
             one_hot_gates: 0,
             spline_gates: 0,

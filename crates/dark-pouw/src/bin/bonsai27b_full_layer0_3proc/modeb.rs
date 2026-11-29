@@ -88,11 +88,15 @@ impl ModeBCustodian {
     /// shares at `2^24`.
     ///
     /// The limbs `X` are verified truncations (authenticated, range-checked). Conversion to `Z_Q5`, encryption, mining
-    /// and joint decryption run on unauthenticated values; the decrypted `Y` is re-authenticated and range-checked
-    /// against the decryption message window `|Y| <= msg_abs_max`. Not covered: a deviation inside the conversion,
-    /// a body share or a decryption share that keeps `Y` inside the window. The joint rounding returns `X W_int - c`
-    /// with a carry `c in {0, 1}` that is `1` for most entries (measured 15,305 of 20,480 at 2 tokens), so an exact
-    /// check `Y = X W_int` (Freivalds over the authenticated `X`) first needs an exact rounding, i.e. a comparison.
+    /// and the decryption shares run on values. Decryption is then exact and authenticated: the decrypted phase
+    /// `u = Delta (m + bias) + e'` (`e' in (0, Delta/2)` by the plan's noise bound) becomes authenticated `Fp61`
+    /// shares, a verified floor gives `m + bias + c` (carry `c in {0, 1}`), the remainder plus `Delta/4` floored by
+    /// `Delta/4` lands in `{1, 2, 3}` (`c = 0`) or `{-3, -2, -1}` (`c = 1`), and a degree-5 interpolation polynomial
+    /// (power tuple) returns `c`. Finally `Y = m` is checked against `X` by a Freivalds zero test `Y r = X (W_int r)`
+    /// per row (`W_int` is public to the custodians), with `r` from a commit-then-reveal coin toss made before
+    /// decryption, and range-checked against the message window. Any deviation in conversion, encryption, mining,
+    /// decryption or the carry recovery gives `Y != X W_int` over the integers (both below `p61 / 2`) and passes with
+    /// probability `<= 1 / p61` per row.
     pub fn run(&mut self, p: &mut Party, gr: &Au, t: usize) -> Au {
         let (k, n) = (self.w.k, self.w.n);
         assert_eq!(gr.len(), t * k);
@@ -109,6 +113,7 @@ impl ModeBCustodian {
         stack.extend(&lo);
         let off = 1u64 << (fx + 5);
         let xq = p.trunc_mod(&stack.v, P61, off, 0, false, fx + 6, off, None, Q5);
+        let coin = p.coin_commit("mode-b/freivalds");
         let t_rows = 2 * t;
         // 2. body share
         let seed_a = public_seed_a();
@@ -174,9 +179,31 @@ impl ModeBCustodian {
         if p.fire("modeb_dec") {
             u[0] = (u[0] + (1 << (jr.delta_bits + 4))) % Q5;
         }
-        let out_bits = 40 - jr.delta_bits + 1;
-        let xw = p.trunc_mod(&u, Q5, 0, jr.delta_bits, false, out_bits, jr.m_bias, None, P61);
-        let xw = p.auth3(&xw);
+        // Exact decryption on authenticated shares.
+        let db = jr.delta_bits;
+        let delta = 1u64 << db;
+        let ui = p.trunc_mod(&u, Q5, 0, 0, false, 40, 0, None, P61); // Fp61 shares of u in [0, H5)
+        let ua = p.auth3(&ui);
+        let y1 = p.trunc_v(&ua, 40, db, false, None); // m + bias + c
+        let rem = Au { v: (0..ua.len()).map(|i| fp61_sub(ua.v[i], fp61_mul(delta, y1.v[i]))).collect(), m: (0..ua.len()).map(|i| fp61_sub(ua.m[i], fp61_mul(delta, y1.m[i]))).collect() };
+        let rem = p.add_const(&rem, delta / 4);
+        let g = p.trunc_v(&rem, db + 1, db - 2, false, None); // {1,2,3} if c = 0, {-3,-2,-1} if c = 1
+        let carry_poly = interp_coeffs(&[(1, 0), (2, 0), (3, 0), (-1, 1), (-2, 1), (-3, 1)]);
+        let cbit = p.poly_eval(&g, &carry_poly, "carry_tuple");
+        let xw = Au { v: vsub(&y1.v, &cbit.v), m: vsub(&y1.m, &cbit.m) };
+        let xw = p.add_const(&xw, fp_from_i128(-(jr.m_bias as i128)));
+        // Freivalds: Y r = X (W_int r), one MAC-only zero test per row.
+        let rv = p.coin_reveal(coin, n);
+        if p.checks.freivalds {
+            let wr: Vec<u64> = (0..k).map(|kk| (0..n).fold(0u64, |acc, j| fp61_add(acc, fp61_mul(fp_from_i128(self.w.w[kk * n + j] as i128), rv[j])))).collect();
+            let dot = |v: &[u64], r: &[u64]| v.iter().zip(r).fold(0u64, |acc, (&a, &b)| fp61_add(acc, fp61_mul(a, b)));
+            let mut diff = Au::zeros(t_rows);
+            for row in 0..t_rows {
+                diff.v[row] = fp61_sub(dot(&xw.v[row * n..(row + 1) * n], &rv), dot(&stack.v[row * k..(row + 1) * k], &wr));
+                diff.m[row] = fp61_sub(dot(&xw.m[row * n..(row + 1) * n], &rv), dot(&stack.m[row * k..(row + 1) * k], &wr));
+            }
+            p.zero_test(&diff);
+        }
         // Decryption message window: |Y| <= msg_abs_max.
         let mm = self.plan.msg_abs_max as u64;
         let kw = 64 - (2 * mm + 1).leading_zeros();
