@@ -2,8 +2,10 @@
 
 `crates/dark-pouw/src/c127_gpu.rs` runs the homomorphic datapath of the C127 `ct x ct` scheme
 (`src/c127_ctct_lora.rs`, [`c127-ctct-private-lora.md`](c127-ctct-private-lora.md)) as Vulkan compute kernels:
-the RNS NTT, the `W`-slot transform, `ModUp`, the key inner product, `ModDown`, the whole `HybridR2`
-relinearization and both stage tensors. The earlier RX 6750 XT result in this repository
+the RNS NTT, the `W`-slot transform, `ModUp`, the key inner product, `ModDown`, the `HybridR2` relinearization,
+both stage tensors, the trace over `W` and the output switch, composed into the whole server side of the
+encrypted rank-`r` LoRA `X A B`. At `n = 512`, `K = 5120`, `r = 32` that pass takes 115 ms with operands and keys
+on the device, and its output ciphertext is bit-identical to the CPU's. The earlier RX 6750 XT result in this repository
 ([`vulkan-dark-pouw-rx6750xt.md`](vulkan-dark-pouw-rx6750xt.md)) is the Dark-PoUW miner, which is an int8 GEMM and
 no FHE primitive.
 
@@ -25,11 +27,16 @@ multiplier, so a 128-bit product is four `umulExtended` (32 x 32 -> 64) partial 
 | `pointwise.comp` | `ModUp` digit extension, `ModDown` delta and division, add, copy. | inside `mod_up`, `mod_down` |
 | `xof_a.comp` | Keccak-p[1600, 12] sponge with 64-bit rejection sampling: row `r` of a key's `a` half from the public seed. | `KsKey::a_rows` |
 | `ks_ip.comp` | Both components of the two-digit key inner product, one 128-bit accumulator and one Montgomery reduction per component. | `ks_acc_r2key` |
-| `gather.comp`, `gemm.comp` | The per-(prime, slot) modular GEMM of the stage tensors. A workgroup owns a 16 x 16 output tile and stages 96 contraction steps of its 16 left and 16 right operand rows in workgroup memory. | `tensor`, `tensor_rank` (`mod_gemm_abt`) |
+| `gather.comp`, `gemm.comp` | The per-(prime, slot) modular GEMM of the stage tensors. A workgroup owns a 64 x 64 output tile, each invocation a 4 x 4 block of it; 32 contraction steps of the tile's operand rows are staged in workgroup memory as 27-bit limb pairs, and each product is three 32 x 32 -> 64 multiplications summed lazily in 64 bits. | `tensor`, `tensor_rank` (`mod_gemm_abt`) |
+| `extract.comp` | The first `r` `Z`-coefficient columns of an accumulator. | `extract_cols` |
+| `ks_ip_r.comp` | The key inner product with `R`-sized keys under a slot rotation, and the rotated copy of `c_0`. | `ks_acc_rkey`, `sigma_slots` |
+| `out_switch.comp` | CRT of the `P` and `q_1` residues for the one-pass `ModDown` by `P q_1`; the switch `q_0 -> q_out` to canonical residues. | `mod_down_to_q0`, `switch_q0_to_out` |
 
 Composed on the host in `c127_gpu.rs`: `fwd` / `inv` on `R2` and `RVec` layouts, `mod_up`, `mod_down`,
-`ks_acc_r2key`, `relin_accumulate`, `relinearize`, `tensor`, `tensor_rank`. Outputs of the tensor kernels are in the
-layout relinearization reads, so `tensor -> relinearize` chains without leaving the device.
+`ks_acc_r2key`, `relin_accumulate`, `relinearize`, `tensor`, `tensor_rank`, `relinearize_extract_rank`,
+`trace_w_rvec`, `relin_switch_out` and `lora_forward`. Every stage writes the layout the next one reads, so the
+forward pass runs without returning to the host. The relinearization mode is `HybridR2`; `GaloisBsgs` is not
+ported.
 
 ### The three memory levers of Terrazzo (eprint 2026/1870)
 
@@ -42,27 +49,32 @@ layout relinearization reads, so `tensor -> relinearize` chains without leaving 
   one per `Z`-coefficient. `tensor_rank` uses that: the right operand's `b` enters with `Z` in coefficient form and
   only `r` of its `n` columns are computed.
 
-What the measurements say about them is in "Where it stalls" below. Two of the three do not pay on this card.
+What the measurements say about them is in "How the construction maps onto the hardware" below. Streaming the
+keys and tiling the inner product do not pay on this card; expanding keys on the device, keeping NTT lines in
+workgroup memory and the decoded `Z` axis do.
 
 ## Bit-exact gate
 
 `c127_gpu_fhe_bench` runs `c127_gpu::gate` before it times anything and exits non-zero on any differing word.
-At `n = 512` (`N = 9,216`, 4,718,592 words per `R2` RNS component) the gate makes 98 comparisons over 410,980,864
-words on a real stage-1 tensor ciphertext with real `HybridR2` keys:
+At `n = 512` (`N = 9,216`, 4,718,592 words per `R2` RNS component), `K = 5120` (`K_1 = 285`), `r = 32`, the gate
+makes 110 comparisons over 433,099,264 words on real ciphertexts with real `HybridR2` keys:
 
 - row and column NTT and INTT, the slot transform both ways, `fwd_r2` / `inv_r2`, the `RVec` layout, for all three
   primes and for 1, 2 and 8 lines per workgroup;
 - seed expansion of every `(digit, prime)` of a key, and a tile starting mid-key;
 - `mod_up`; the key inner product with whole-component tiles, 7-row tiles and resident `a`; `mod_down`;
   `relin_accumulate`; `relinearize`;
-- `tensor` and `tensor_rank`.
+- `tensor` and `tensor_rank`;
+- `relinearize_extract_rank`, `trace_w_rvec` and `relin_switch_out`, each fed by the previous device stage;
+- the output of `lora_forward` against the CPU's downloadable output ciphertext (both components modulo `q_out`).
 
-All 98 are equal on both drivers that expose the card (AMDVLK 2025.Q2.1 and Mesa 24.2.8 RADV), which compile
-the SPIR-V with different shader compilers. Run at `K_1 = 285`, rank 32 (the stage-1 shape of the `K = 5120` LoRA)
-and at `K_1 = 32`, the tensor comparisons are equal as well.
+All 110 are equal on both drivers that expose the card (AMDVLK 2025.Q2.1 and Mesa 24.2.8 RADV), which compile
+the SPIR-V with different shader compilers, and at the profile shape `K_1 = 8`, `r = 8` as well. The CPU path's own
+correctness (decryption to the exact integer product) is the existing test `ct_x_ct_lora_is_exact_in_both_relin_modes`;
+the gate shows the device computes the same ciphertext.
 
 Teeth: each mutation below must make the gate report a mismatch, and does. A gate that compared nothing, or
-compared the device with itself, would pass all four.
+compared the device with itself, would pass all five.
 
 | Mutation | Words differing |
 |---|---:|
@@ -70,6 +82,7 @@ compared the device with itself, would pass all four.
 | One coefficient of the `s_Z` key's `b` half off by one on the device | 1 |
 | One coefficient of `c_3` off by one before relinearization | 18,874,368 |
 | One coefficient of an operand ciphertext off by one before the tensor | 1,024 |
+| One coefficient of the `sigma^9` trace key off by one; compared at the output of the forward pass | 9,437,184 |
 
 ## Measurements
 
@@ -77,6 +90,42 @@ Device: AMD Radeon RX 6750 XT (RDNA2, 12 GB GDDR6, 432 GB/s, 2,560 shader lanes 
 single precision), AMDVLK 2025.Q2.1. Host: Intel Core i9-12900, 22 worker threads. `n = 512`. Every figure is the
 minimum of 5 runs. Device time is the wall time of the driver call with every submission waited on; the CPU
 column is the same function on the same inputs on the same host.
+
+The host is shared. The per-phase table below was taken with it nearly idle. The forward-pass table was taken
+while other jobs kept its load average between 14 and 29 (24 hardware threads): the device column moves little under that load
+(a relinearization is 32.0 ms idle and 36.2 ms loaded), the CPU column moves a lot (648 ms idle, 1,040 ms
+loaded), so the CPU / device ratios in the forward-pass table overstate the gap and are not the claim. The
+recorded EPYC figures are.
+
+### The whole forward pass
+
+`lora_forward` at `K = 5120` (`K_1 = 285`), `r = 32`, operands and all evaluation keys on the device, `a` halves
+resident.
+
+| Stage | CPU ms, loaded host | Device ms | EPYC-Milan 32 vCPU ms, recorded |
+|---|---:|---:|---:|
+| Stage-1 tensor (`tensor_rank`, `K_1 = 285`, `r = 32`) | 651 | 30.5 | 661 - 694 |
+| `relinearize_extract_rank` | 939 | 33.3 | 1,856 - 1,860 |
+| `trace_w_rvec` (32 `R`-ciphertexts) | 149 | 11.8 | 361 - 384 |
+| Stage-2 tensor (`tensor`, `K_1 = 32`) | 313 | 6.6 | 215 - 223 |
+| `relin_switch_out` | 1,057 | 34.2 | 1,907 - 1,931 |
+| **Whole server pass** | 3,339 | **115.2** | 5,035 - 5,055 |
+
+The EPYC column is the two `HybridR2` runs of the end-to-end benchmark in
+`validation/results/c127_ctct_lora.json` (same functions, same `K`, `r` and `n`; that run has 512 tokens and
+5,120 output columns where this one fills the ring, which changes the messages and not the work). Against it the
+device pass is 44 times faster. Across five invocations on the loaded host the CPU pass took 2.7 to 3.4 s; an idle
+measurement of the whole pass on this host was not obtained.
+
+Kernel time inside the pass (112.9 ms in 365 dispatches): GEMM 34.6 ms, row NTT 21.0, column NTT 14.2, key inner
+products 11.9, slot transform 10.3, `ModUp` / `ModDown` pointwise 5.8, copies 4.2, gather 3.4, adds 2.2,
+extraction 2.0, output switch 1.8, the trace's inner products and rotations 1.4.
+
+A caller whose ciphertexts live on the host also pays 36 ms to upload `ct(X)`, `ct(A)`, `ct(B)` (178 MB) and 44 ms
+to download the output (75 MB as one word per coefficient; the wire format is 38 bits), 196 ms in all. Loading the
+evaluation keys is 171 ms once per key set (455 MB of `b` halves uploaded, the `a` halves expanded on the device).
+
+RADV runs the pass in 296 ms: its stage-1 tensor takes 165 ms where AMDVLK takes 30.5.
 
 ### Per phase, operands on the device
 
@@ -95,10 +144,6 @@ column is the same function on the same inputs on the same host.
 | `relin_accumulate`, `a` streamed | 517.1 | 48.5 | 10.7 |
 | `relinearize`, `a` streamed | 648.4 | 58.8 | 11.0 |
 | `relinearize`, `a` resident | 648.4 | 32.0 | 20.3 |
-| `tensor`, `K_1 = 8` | 173.2 | 4.18 | 41 |
-| `tensor`, `K_1 = 32` (stage-2 shape for rank 32) | 203.1 | 14.4 | 14.1 |
-| `tensor_rank`, `K_1 = 285`, `r = 32` (stage-1 shape for `K = 5120`) | 374.4 | 69.6 | 5.4 |
-| `tensor`, `K_1 = 285` | 802.1 | 131.7 | 6.1 |
 
 The transform rows are means of 16 back-to-back runs: a lone 1 ms dispatch is timed while the card is still
 raising its clocks and reads 0.9 to 2.0 ms. The CPU relinearization varied between 590 and 700 ms across
@@ -111,6 +156,9 @@ single item.
 
 RADV runs the same SPIR-V 25% slower on relinearization (40.0 ms resident, 60.3 ms streamed).
 
+The full tensor at `K_1 = 285` (`1.08e10` multiply-accumulates) takes 60.4 ms on the device, 51.8 ms of it in the
+GEMM kernel.
+
 ### Host to device and back
 
 | Transfer | Bytes | ms | GB/s |
@@ -121,25 +169,18 @@ RADV runs the same SPIR-V 25% slower on relinearization (40.0 ms resident, 60.3 
 | ... plus expanding both `a` halves on the device (resident mode) | 0 | 33.3 | |
 | Upload two operand ciphertexts, `K_1 = 285` | 168 MB | 18.7 | 9.0 |
 
-A relinearization whose input and output both live on the host costs 36.6 + 32.0 + 57.7 = 126 ms, 5.1 times the
-CPU, and three quarters of that is the bus. The download path is the slow one: the staging buffer is host-cached
+These are idle-host figures. Under the load described above the same transfers ran at 4.6 to 5.4 GB/s up and
+1.7 GB/s down.
+
+A relinearization whose input and output both live on the host costs 36.6 + 32.0 + 57.7 = 126 ms against
+the CPU's 648 ms, and three quarters of that is the bus. The download path is the slow one: the staging buffer is host-cached
 memory and is cleared after every read. Chained on the device (`tensor -> relinearize -> ...`) only the final
 result crosses back.
 
-### Against the 32-core EPYC numbers already recorded
+### The per-phase EPYC baseline
 
-`validation/results/c127_ctct_lora.json` holds the end-to-end LoRA run (`K = 5120`, `r = 32`, `n = 512`) on an AMD
-EPYC-Milan with 32 dedicated vCPU. Two of its stages are exactly functions measured here:
-
-| Stage | EPYC ms (recorded range) | RX 6750 XT ms | Ratio |
-|---|---:|---:|---:|
-| Stage-1 tensor (`tensor_rank`, `K_1 = 285`, `r = 32`) | 660 - 804 | 69.6 | 9.5 - 11.6 |
-| Stage-2 tensor (`tensor`, `K_1 = 32`) | 201 - 228 | 14.4 | 14 - 16 |
-
-The recorded `HybridR2` `relin_extract` stage (1,856 - 1,860 ms) contains `relin_accumulate`, which is 48.5 ms
-(streamed) here, or about 22 ms with resident `a` (32.0 ms less the `ModDown` pair and the adds; derived), but it also contains a column extraction and a rank-`r` `ModDown` that
-are not ported, so no ratio is claimed for that stage. A per-phase CPU run of this benchmark on that machine
-(`c127_gpu_fhe_bench --cpu-only`) is the missing row; see "Open".
+The forward-pass table uses the EPYC stage times already in the repository. A per-phase run of this benchmark's
+CPU side on that machine (`c127_gpu_fhe_bench --cpu-only`) has been requested and is not in hand; see "Open".
 
 ## Against published GPU FHE
 
@@ -218,30 +259,31 @@ published figures include host transfer either.
   2.74 ms per key. But the tiles are separate submissions, and total time does not move (15.1 ms to 14.8 ms);
   at 256-row tiles it is 5.4 times worse (81.7 ms) and at 32-row tiles 29 times worse. Tiling would have to
   happen inside one submission to be worth having.
-- **Tensor GEMM: the int8 question.** `gemm.comp` sustains 8.8e10 54-bit multiply-accumulates per second
-  (`1.08e10` MACs in 122 ms at `K_1 = 285`). The miner on this same card sustains 3.0e12 int8 MACs per second
-  through the packed 4 x 8-bit dot product. A 54-bit product decomposed into 7 x 7 bytes is 49 int8 MACs, so a
-  byte-decomposed GEMM has a ceiling of about 6e10 54-bit MACs per second before limb recombination: no better
-  than the native-word kernel on RDNA2. The byte-decomposed form is what an int8 systolic array
+- **Tensor GEMM: bound by workgroup-memory reads, not by multiplies.** With one output per invocation the
+  kernel ran `1.08e10` multiply-accumulates in 122 ms. Cutting each 128-bit product from four 32-bit partial
+  products to three 27-bit limb products changed nothing (126 ms). Giving each invocation a 2 x 2 block of
+  outputs, so two operand reads feed four products, halved it (63 ms); a 4 x 4 block gives 52 ms, `2.1e11` 54-bit
+  MACs per second.
+- **The int8 question.** The miner on this same card sustains 3.0e12 int8 MACs per second through the packed
+  4 x 8-bit dot product. A 54-bit product decomposed into 7 x 7 bytes is 49 int8 MACs, so a byte-decomposed GEMM
+  has a ceiling of about 6e10 54-bit MACs per second before limb recombination: a third of the native-word
+  kernel on RDNA2. The byte-decomposed form is what an int8 systolic array
   ([`tpu-mxu-matrix-fhe-datapath.md`](tpu-mxu-matrix-fhe-datapath.md)) can run at all, and with 31-bit primes it
-  is 16 MACs per product and the comparison reverses. That kernel is not built; this paragraph is an estimate
-  from two measured rates, not a measurement.
+  is 16 MACs per product. That kernel is not built; this paragraph is an estimate from two measured rates, not a
+  measurement.
 - **The bus.** 8 GB/s up, 2.6 GB/s down. A datapath that returns to the host between operations is a bus
   benchmark.
 
 ## Open
 
-- **Not ported:** the rest of the LoRA forward pass. `relinearize_extract_rank` (column extraction and
-  `ModDown` on `r` `R` elements), the `W` trace (`ks_acc_rkey` with `R`-sized keys and slot rotations),
-  `relin_switch_out` (`ModDown` by `P q_1` and the `q_0 -> q_out` switch), and the `GaloisBsgs` relinearization
-  mode. Until they are, there is no end-to-end encrypted LoRA forward pass on the device and no end-to-end number.
-- **Not measured:** the per-phase CPU baseline on the 32-core EPYC with this binary (`--cpu-only`). The table
-  above compares against the i9-12900 the card sits in, and against two recorded EPYC stage times.
-- **Not built:** dispatches batched into one submission; `ModUp` / `ModDown` fused into the transforms;
-  on-device expansion of operand ciphertexts' `a` halves from their seed (they are uploaded); the
-  byte-decomposed int8 GEMM.
-- Operand `a` halves, the output download and the 2.6 GB/s readback are in every host-resident figure above and
-  are not optimized.
+- **Not ported:** the `GaloisBsgs` relinearization mode (orbit untwist with baby-step and giant-step keys). The
+  device forward pass is `HybridR2` only.
+- **Not measured:** the per-phase CPU baseline on the 32-core EPYC with this binary, and an idle-host CPU time
+  for the whole forward pass on the GPU host.
+- **Not built:** dispatches batched into one submission (the pass is 365 submissions); `ModUp` / `ModDown`
+  fused into the transforms; on-device expansion of operand ciphertexts' `a` halves from their seed (they are
+  uploaded); bit-packing the output on the device before download; the byte-decomposed int8 GEMM.
+- Encryption, key generation and decryption stay on the CPU.
 
 ## Reproduce
 
@@ -249,10 +291,9 @@ published figures include host transfer either.
 cd crates/dark-pouw
 tools/regenerate_spirv.sh --check
 cargo build --release --bin c127_gpu_fhe_bench
+./target/release/c127_gpu_fhe_bench --n 512 --k1 285 --rank 32 --json lora.json
 ./target/release/c127_gpu_fhe_bench --n 512 --json k8.json
-./target/release/c127_gpu_fhe_bench --n 512 --tensor-only --k1 285 --rank 32 --json k285.json
-./target/release/c127_gpu_fhe_bench --n 512 --tensor-only --k1 32 --rank 32 --json k32.json
 ```
 
 `DPW_VK_DEVICE=<index>` selects a device; `VK_DRIVER_FILES=<icd json>` selects the driver. `--n 16` runs the whole
-gate in under a second.
+gate in about a second.
