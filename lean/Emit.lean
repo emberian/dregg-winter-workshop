@@ -6,7 +6,7 @@ open PanZk.Compile
 open Dsig.Ir
 open Dsig.Emit
 
-/-! `panzk-emit OUTDIR FILE...`
+/-! `panzk-emit [--check] OUTDIR FILE...`
 
 For every `crep-eval` vector in the files whose program and initial state are in the compiled
 fragment and whose crepLang evaluation ends normally, writes
@@ -16,6 +16,9 @@ fragment and whose crepLang evaluation ends normally, writes
 * `OUTDIR/<name>.wit`: a header line with the row, gate, input-bit and output-bit counts, then
   the public column of `statementOf` and the committed columns of the honest witness, one
   column per line.
+
+With `--check` nothing is written: every file must already exist with exactly the bytes that
+would be written, otherwise the exit code is `1`.
 
 Every loop is unrolled to the initial clock, which is what `recognized_complete` needs. Vectors
 outside the fragment, and vectors whose evaluation does not end normally, are reported and
@@ -125,34 +128,60 @@ def buildArtifact (name : String) (prog : Crep.Prog) (initial : CrepState)
 def fileName (name : String) : String :=
   name.map (fun ch => if ch.isAlphanum then ch else '_')
 
+/-- Write `bytes` to `path`, or in check mode compare them with the file. Returns `false` on a
+mismatch. -/
+def emitFile (check : Bool) (path : System.FilePath) (bytes : ByteArray) : IO Bool := do
+  if check then
+    if !(← path.pathExists) then
+      IO.eprintln s!"MISSING {path}"
+      return false
+    let onDisk ← IO.FS.readBinFile path
+    if onDisk.data != bytes.data then
+      IO.eprintln s!"DIFFERS {path}"
+      return false
+    return true
+  else
+    IO.FS.writeBinFile path bytes
+    return true
+
+def run (check : Bool) (outDir : String) (files : List String) : IO UInt32 := do
+  unless check do IO.FS.createDirAll outDir
+  let mut failed := false
+  for path in files do
+    let text ← IO.FS.readFile path
+    match Sexp.parse text with
+    | .error e =>
+      failed := true
+      IO.eprintln s!"FAIL {path}: {e}"
+    | .ok forms =>
+      for form in forms do
+        match decodeVector form with
+        | .ok (.crepEval name prog initial result final) =>
+          match buildArtifact name prog initial result final with
+          | .error e => IO.println s!"SKIP {name}: {e}"
+          | .ok a =>
+            let stem := (outDir : System.FilePath) / fileName a.name
+            let ok1 ← emitFile check (stem.addExtension "dsig.cbor") a.cbor
+            let ok2 ← emitFile check (stem.addExtension "pin") (a.pin ++ "\n").toUTF8
+            let ok3 ← emitFile check (stem.addExtension "wit") a.witness.toUTF8
+            if ok1 && ok2 && ok3 then
+              IO.println s!"OK {a.name}\tgates={a.gates}\tlog_rows={a.logRows}\tcbor_bytes={a.cbor.size}\tpin={a.pin}"
+            else
+              failed := true
+        | .ok _ => pure ()
+        | .error e =>
+          failed := true
+          IO.eprintln s!"FAIL {path}: {e}"
+  return if failed then 1 else 0
+
 def main (args : List String) : IO UInt32 := do
   match args with
-  | [] | [_] =>
-    IO.eprintln "usage: panzk-emit OUTDIR FILE..."
+  | "--check" :: outDir :: file :: files => run true outDir (file :: files)
+  | outDir :: file :: files =>
+    if outDir == "--check" then
+      IO.eprintln "usage: panzk-emit [--check] OUTDIR FILE..."
+      return 2
+    else run false outDir (file :: files)
+  | _ =>
+    IO.eprintln "usage: panzk-emit [--check] OUTDIR FILE..."
     return 2
-  | outDir :: files =>
-    IO.FS.createDirAll outDir
-    let mut failed := false
-    for path in files do
-      let text ← IO.FS.readFile path
-      match Sexp.parse text with
-      | .error e =>
-        failed := true
-        IO.eprintln s!"FAIL {path}: {e}"
-      | .ok forms =>
-        for form in forms do
-          match decodeVector form with
-          | .ok (.crepEval name prog initial result final) =>
-            match buildArtifact name prog initial result final with
-            | .error e => IO.println s!"SKIP {name}: {e}"
-            | .ok a =>
-              let stem := (outDir : System.FilePath) / fileName a.name
-              IO.FS.writeBinFile (stem.addExtension "dsig.cbor") a.cbor
-              IO.FS.writeFile (stem.addExtension "pin") (a.pin ++ "\n")
-              IO.FS.writeFile (stem.addExtension "wit") a.witness
-              IO.println s!"OK {a.name}\tgates={a.gates}\tlog_rows={a.logRows}\tcbor_bytes={a.cbor.size}\tpin={a.pin}"
-          | .ok _ => pure ()
-          | .error e =>
-            failed := true
-            IO.eprintln s!"FAIL {path}: {e}"
-    return if failed then 1 else 0
