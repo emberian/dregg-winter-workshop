@@ -21,3 +21,9 @@ root = "PancakeCheck"
 [[lean_exe]]
 name = "panzk-pancake-tooth"
 root = "PancakeTooth"
+
+[[require]]
+name = "dsig"
+git = "https://github.com/emberian/dsig-v2"
+rev = "ecdb82b7a8698985f1a7a299b6d9e3a23a4833d1"
+subDir = "lean"
