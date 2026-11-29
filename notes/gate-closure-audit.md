@@ -7,7 +7,7 @@ weakened version would accept. Everything else is **OPEN**.
 
 | Gate | Status | Evidence |
 | :--- | :---: | :--- |
-| G1: odd-conductor `W`-ring, no public subring splitting | CLOSED | below |
+| G1: odd-conductor `W`-ring, no public subring splitting | CLOSED (tables identified as the conductor-127 period ring) | below |
 | G3: 3-party `Z_p61 → Z_q` share lift without plaintext reconstruction | CLOSED (correctness; openings are pad bijections); full simulation proof open | below |
 | G4: `(Δ, q, C)` noise and scale reconciliation | CLOSED for `validation/`; the earlier compact `C = 2` claim was wrong and is corrected | below |
 | G5: apples-to-apples Bench 3, local kernel separated from the 3-process path | OPEN: archived run requested | below |
@@ -19,19 +19,25 @@ weakened version would accept. Everything else is **OPEN**.
 
 `63205b1` moved `validation/`, `benches/`, `spikes/traced_matrix_hss_projected_epoch.py` and
 `notes/crosspollinated-dark-matrix-hss-vfhe.md` from a power-of-two `W^κ + 1` to the index-7 Gaussian-period subring
-`C_127^(7)` (`deg_W = 18`, conductor `127`, `n_Y = max(d, 256)`, `gcd(2 n_Y, 127) = 1`, `N_sec = 18 n_Y ≥ 4,608`).
+`C_127^(7)` (`deg_W = 18`, conductor `127`, `n_Y` = the next power of two `≥ max(d, 256)`, `gcd(2 n_Y, 127) = 1`, `N_sec = 18 n_Y ≥ 4,608`).
 In `validation/src/custody.rs` the ring enters only through the two slot tables `C127_OMEGA_D27` and
 `C127_OMEGA_P61` (the period basis evaluated at the 18 split primes over `Z_{2^27}` and `F_p61`; both split
 completely because `2` has order `7` mod `127` and `127 | p61 - 1`).
 
-- Test `custody::gate_tests::c127_slot_tables_are_one_integral_ring_in_both_coordinates` (`9665752`): for every
-  pair of basis elements the slot products have the same small integer structure constants (`|n| ≤ 14`) in both
-  coordinates, and the periods sum to `-1`. Tooth: changing one entry of either table fails the check.
+- Test `custody::gate_tests::c127_tables_are_the_conductor_127_period_ring` (`76d0481`): rebuilds the period
+  basis `η_w(σ_l) = Σ_{h ∈ <2>} ω^{g^{l+w} h}` from a primitive 127th root of unity `ω ∈ F_p61` and a generator
+  `g` of `(Z/127)^* / <2>`, and finds the committed `F_p61` table among those bases. It also checks that the
+  `Z/2^27` table has rank 18 (odd determinant) and that `gcd(2 n_Y, 127) = 1` for every `d` in `1..=512`. Teeth: a
+  perturbed `F_p61` entry has no witness, and a degenerate `Z/2^27` table loses rank.
+- Test `custody::gate_tests::c127_slot_tables_are_one_integral_ring_in_both_coordinates` (`9665752`, bound
+  tightened in `76d0481`): for every pair of basis elements the slot products have the same integer structure
+  constants (`|n| ≤ 7`, the sharp bound for this ring) in both coordinates, and the periods sum to `-1`. Tooth:
+  changing one entry of either table fails the check.
 - Spike Falsifier T3 (`spikes/traced_matrix_hss_projected_epoch.py`, section 6) exhibits the public projection
   `W ↦ Y^{(n/κ)(2r+1)}` that splits `Z_q[W, Y]/(W^4 + 1, Y^8 + 1)`.
 
-The test establishes that the tables are one rank-18 integral ring in both CRT coordinates. That the ring is the
-conductor-127 period ring rests on how the tables were generated, not on a check in this repository.
+Together: the `F_p61` table is the conductor-127 index-7 period ring, and the `Z/2^27` table is a rank-18 image of
+the same ring (it satisfies the same integer multiplication table with an invertible basis matrix).
 
 ## G3: share lift
 
@@ -40,9 +46,10 @@ with lift pads from the dealerless Ring-LPN PCG since `21e9933`. Custodians open
 uniform 16-bit pad and `κ + r_k mod 2^27` masked by a uniform `r_k`; no custodian or controller sees `u`.
 
 - `lean/Hfhss/ValidationLiftAndRounding.lean` (`a4cf4ba`): `lift_carry_exact`, `lift_exact`. For every share split
-  and every pad the lift is exact iff `-29 · 2^54 - 3 ≤ u + 2^51 ≤ 32 · 2^54 - 3`. Teeth `tooth_lift_high_edge`,
-  `tooth_lift_low_edge`: one step outside either end, a concrete split and pad give the wrong `Z_{2^27}`
-  coordinate, so the window is sharp.
+  and every pad the lift is exact everywhere inside the window `-29 · 2^54 - 3 ≤ u + 2^51 ≤ 32 · 2^54 - 3`.
+  Teeth `tooth_lift_high_edge`, `tooth_lift_low_edge`: one step past either end, a concrete split and pad give the
+  wrong `Z_{2^27}` coordinate, so this contiguous window cannot be widened. (This is not an "iff" over all `u`:
+  outside the window some values still lift correctly, for example `u` congruent to an in-window value mod `q`.)
 - Rust `lift_is_exact_across_its_whole_window` and `lift_breaks_one_past_each_edge_of_its_window` (`9665752`) run
   the real functions on the window edges, every reachable wrap count, extreme splits and extreme pads.
 - The `Dark-GDN` residuals the code lifts are tiny (`|u| ≤ 2` in the benchmark).
@@ -60,16 +67,18 @@ The readout rounding (`masked` / `extract`) adds `Δ/4` and is exact only for no
 
 - `readout_exact`, `readout_worstcase`, `readout_d128` (`|S| < 2^18`), `readout_d256` (`|S| < 2^17`) at
   `Δ = 2^27`; tooth `tooth_readout_d256` (`a4cf4ba`).
-- Rust `w0_functional_reads_minus_eta0` and `connector_readout_noise_is_bounded_by_the_row_l1_norm` (`9665752`):
-  through the real `connector` and `contract`, the readout noise of a row is `Σ_j S_ij ε_j` with `|ε_j| ≤ 1`
-  (checked at `d = 256`, entries `2^17 - 1`), so the budget is `‖S_i‖_1 < 2^25`.
+- Rust `w0_functional_reads_minus_eta0` (`9665752`) and `connector_readout_noise_is_the_row_times_the_client_noise`
+  (`76d0481`): `connector_traced` returns the noise it sampled as seen through `L_0` (`ε_j`, `|ε_j| ≤ 1`), and
+  through the real `contract` every row reads exactly `Δ <S_i, k> + Σ_j S_ij ε_j`. This is checked on unit rows
+  (each reads exactly its `ε_u`) and on unequal mixed rows at `d = 256` with entries up to `2^17 - 1`. So the
+  budget is `‖S_i‖_1 < 2^25`, which is the hypothesis of `readout_worstcase`.
 - `readout_budget_ok` guards every `S_{t-1}` and `S_t` row in the `gdn` benchmark controller; tooth
   `readout_budget_rejects_the_first_row_past_quarter`.
 - **Correction (`3c4fb18`):** Falsifier P7 had checked the compact regime against `Δ/2` and concluded that
   `SubChunk-2` fits `q = 2^28 p61`. Against `Δ/4` it does not (`77,205,504 ≈ 2^26.20 > 2^26`). `C = 1` fits
   `Δ = 2^27`, and `C = 2` needs `Δ = 2^29`. The spike asserts this; the dark-matrix note and `paper/` are updated.
 
-**Open:** the connector-noise identity is tested, not mechanized. Sub-chunked recurrences (`C > 1`) are modeled in
+**Open:** the connector-noise identity is tested on sampled noise, not mechanized. Sub-chunked recurrences (`C > 1`) are modeled in
 the spike only; `validation/` runs `C = 1` with `α_t = 1`.
 
 ## G5: Bench 3
@@ -78,8 +87,11 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
 3-custodian step and (by reference) the 3-OS-process `validation/` cluster. Two problems remain:
 
 1. None of the "measured" `i9-12900` figures in that note or in `notes/scaling-and-custody-validation.md` has an
-   archived result file. `validation/measure.py` gained `HFHSS_CASES=headline` (`41f9907`) and a run on the
-   `i9-12900` has been requested; until it lands those figures are `[Reported]`.
+   archived result file, and they stay `[Reported]` and attributed to that machine. The `i9-12900` (hbox) can no
+   longer be kept idle, so the headline rows are being measured on `bb2` (32-core EPYC) instead:
+   `validation/measure.py` with `HFHSS_CASES=headline HFHSS_BOX=bb2` (`41f9907`, `f2974b8`, `e677a54`). It refuses
+   binaries not compiled with `-C target-cpu=native` (checked through `run_scaling_suite buildinfo`), refuses to
+   merge rows from different machines, and discards contested samples. The result file names the box.
 2. The `66.5 s/step` reference is an earlier single-server prototype (`dark_gdn_continual.rs`, Apple M2 Max). It is
    not in this repository and was never re-measured, so every "speedup vs `66.5 s`" divides an `i9-12900` number by
    an external number from another machine.
