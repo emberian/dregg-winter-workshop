@@ -356,14 +356,14 @@ fn analyze(calls: &[Call], instances: usize, consts: Option<(&[[BinExt; 256]], &
                     out_acc ^= byte_lut[c][v as usize];
                 }
             }
-            constant ^= eq_hi[info.perm as usize] * acc ^ eq_hi[instances + info.perm as usize] * out_acc;
+            constant ^= (eq_hi[info.perm as usize] * acc) ^ (eq_hi[instances + info.perm as usize] * out_acc);
         }
     })?;
     if overflow || total > instances {
         return Err(WiringError::TooManyPermutations { needed: total, instances });
     }
     // Merge lane keys with identical members; order families by their smallest key.
-    let mut keys: Vec<((u8, u8), Vec<(u32, bool)>)> = by_key.into_iter().collect();
+    let mut keys = by_key.into_iter().collect::<Vec<_>>();
     keys.sort_by_key(|(k, _)| *k);
     let mut index: HashMap<Vec<(u32, bool)>, usize> = HashMap::new();
     let mut lane_families: Vec<LaneFamily> = Vec::new();
@@ -469,7 +469,7 @@ fn eval_x(layout: &Layout, tab: &Tables, eq_r: &[BinExt], instances: usize) -> V
                 if chain {
                     r ^= eq_r[instances + p - 1];
                 }
-                acc ^ tab.eq_hi[p] * r
+                acc ^ (tab.eq_hi[p] * r)
             })
         })
         .collect();
@@ -518,7 +518,7 @@ fn dense_y(layout: &Layout, tab: &Tables) -> Vec<Vec<BinExt>> {
 fn eval_y(layout: &Layout, tab: &Tables, r_lo: &[BinExt]) -> Vec<BinExt> {
     let eq_r = eq_table(r_lo);
     let byte_sums: Vec<BinExt> =
-        (0..STATE_BYTES).map(|c| (0..8).fold(BinExt::ZERO, |a, q| a ^ tab.eq_lo[8 * c + q] * eq_r[8 * c + q])).collect();
+        (0..STATE_BYTES).map(|c| (0..8).fold(BinExt::ZERO, |a, q| a ^ (tab.eq_lo[8 * c + q] * eq_r[8 * c + q]))).collect();
     let mut out: Vec<BinExt> = layout
         .lane_families
         .iter()
@@ -529,7 +529,7 @@ fn eval_y(layout: &Layout, tab: &Tables, r_lo: &[BinExt]) -> Vec<BinExt> {
         })
         .collect();
     for l in 0..2 {
-        out.push((0..64).fold(BinExt::ZERO, |a, i| a ^ tab.eq_lo6[i] * eq_r[64 * l + i]));
+        out.push((0..64).fold(BinExt::ZERO, |a, i| a ^ (tab.eq_lo6[i] * eq_r[64 * l + i])));
     }
     out
 }
@@ -616,7 +616,7 @@ fn table_at_hi(words: &[u64], eq_r: &[BinExt]) -> Vec<BinExt> {
 #[inline]
 fn round_next(claim: BinExt, [c0, c2]: [BinExt; 2], r: BinExt) -> BinExt {
     let c1 = claim ^ c2;
-    c0 ^ r * (c1 ^ r * c2)
+    c0 ^ (r * (c1 ^ (r * c2)))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -718,7 +718,7 @@ fn fold_rows(v: &[BinExt], width: usize, r: BinExt) -> Vec<BinExt> {
             let idx = off + k;
             let (h, g) = (idx / width, idx % width);
             let (a, b) = (v[2 * h * width + g], v[(2 * h + 1) * width + g]);
-            *o = a ^ r * (a ^ b);
+            *o = a ^ (r * (a ^ b));
         }
     });
     out
@@ -753,7 +753,7 @@ pub fn verify(
     }
     let eq_r = eq_table(&r_hi);
     let xs = eval_x(&layout, &tab, &eq_r, instances);
-    let combined = xs.iter().zip(&proof.family_evals).fold(BinExt::ZERO, |a, (&x, &u)| a ^ x * u);
+    let combined = xs.iter().zip(&proof.family_evals).fold(BinExt::ZERO, |a, (&x, &u)| a ^ (x * u));
     if combined != claim {
         return Err(WiringError::Rejected("hi sumcheck final"));
     }
@@ -775,7 +775,7 @@ pub fn verify(
         r_lo.push(r);
     }
     let ys = eval_y(&layout, &tab, &r_lo);
-    let weight = ys.iter().zip(&gammas).fold(BinExt::ZERO, |a, (&y, &g)| a ^ y * g);
+    let weight = ys.iter().zip(&gammas).fold(BinExt::ZERO, |a, (&y, &g)| a ^ (y * g));
     if weight * proof.table_eval != claim2 {
         return Err(WiringError::Rejected("lo sumcheck final"));
     }
@@ -816,10 +816,10 @@ pub fn check_direct(calls: &[Call], words: &[u64], instances: usize) -> Result<(
                 }
             }
         }
-        if let Some(e) = &info.expect {
-            if (0..DIGEST_BYTES).any(|c| byte(instances + p, c) != e[c]) {
-                bad = true;
-            }
+        if let Some(e) = &info.expect
+            && (0..DIGEST_BYTES).any(|c| byte(instances + p, c) != e[c])
+        {
+            bad = true;
         }
     })?;
     if total > instances {
