@@ -58,8 +58,15 @@ pub enum Backend {
 #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
 #[inline(always)]
 fn clmul_hw_inline(a: u64, b: u64) -> u128 {
-    // SAFETY: `target_feature = "pclmulqdq"` (which implies SSE2) is enabled for this build.
-    unsafe { clmul_x86(a, b) }
+    use core::arch::x86_64::{_mm_clmulepi64_si128, _mm_set_epi64x, _mm_storeu_si128};
+    // SAFETY: `target_feature = "pclmulqdq"` (which implies SSE2) is enabled for this build, and
+    // `out` is 16 writable bytes (`_mm_storeu_si128` has no alignment requirement).
+    unsafe {
+        let prod = _mm_clmulepi64_si128::<0x00>(_mm_set_epi64x(0, a as i64), _mm_set_epi64x(0, b as i64));
+        let mut out = 0u128;
+        _mm_storeu_si128((&raw mut out).cast(), prod);
+        out
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
@@ -71,9 +78,8 @@ fn clmul_hw_inline(a: u64, b: u64) -> u128 {
 
 /// # Safety
 /// The CPU must support `PCLMULQDQ`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "pclmulqdq")))]
 #[target_feature(enable = "pclmulqdq")]
-#[cfg_attr(target_feature = "pclmulqdq", inline(always))]
 unsafe fn clmul_x86(a: u64, b: u64) -> u128 {
     use core::arch::x86_64::{_mm_clmulepi64_si128, _mm_set_epi64x, _mm_storeu_si128};
     let prod = _mm_clmulepi64_si128::<0x00>(_mm_set_epi64x(0, a as i64), _mm_set_epi64x(0, b as i64));
