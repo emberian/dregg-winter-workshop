@@ -217,9 +217,12 @@ pub fn open(state: ZkBitState, z: &[BinExt], v: BinExt, t: &mut BinTranscript) -
     if !blinding_spans(z) {
         return Err(ZkBitError::Blinding);
     }
+    let lanes = lanes(&state.words, &z[LANE_VARS..]);
+    if lanes.iter().zip(&eq_table(&z[..LANE_VARS])).fold(BinExt::ZERO, |a, (&s, &e)| a ^ (s * e)) != v {
+        return Err(ZkBitError::Lanes);
+    }
     let commitment = state.commitment.clone();
     bind(&params, &commitment, z, v, t);
-    let lanes = lanes(&state.words, &z[LANE_VARS..]);
     let query = ring_query(&params, z, &lanes, t);
     let pcs = zk_pcs::open(state.pcs, &[query], t).map_err(ZkBitError::Pcs)?;
     Ok(ZkBitProof { lanes, pcs })
