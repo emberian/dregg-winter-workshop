@@ -53,6 +53,8 @@ mod vgates;
 pub(crate) use vgates::interp_coeffs;
 #[path = "rerand.rs"]
 mod rerand;
+#[path = "coheld5.rs"]
+pub mod coheld5;
 
 pub const STAT_BITS: u32 = 40;
 
@@ -144,6 +146,12 @@ pub struct Checks {
     pub range: bool,
     /// Freivalds check of the Mode B decrypted product against its authenticated input.
     pub freivalds: bool,
+    /// Mode B: fingerprint checks of body shares and partial decryptions ([`coheld5`]).
+    pub fingerprint: bool,
+    /// Mode B: public settlement of the miner's product by every custodian before decryption.
+    pub settle: bool,
+    /// Mode B: the `Z_Q5` message components sum to the authenticated activation limbs.
+    pub msg: bool,
 }
 
 pub struct Party {
@@ -196,7 +204,7 @@ impl Party {
             dk,
             sig: [Vec::new(), Vec::new(), Vec::new()],
             flushes: 0,
-            checks: Checks { mac: true, sacrifice: true, dual: true, range: true, freivalds: true },
+            checks: Checks { mac: true, sacrifice: true, dual: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true },
             ggm: AesGgm::new(),
             one_hot_gates: 0,
             spline_gates: 0,
@@ -238,11 +246,6 @@ impl Party {
     fn ps(&self, j: usize, label: &str, call: u64) -> Stream {
         assert_ne!(j, self.id);
         Stream::new(&self.pair[j], label, call)
-    }
-
-    /// A stream from this custodian's private seed (keys, noise seeds) outside the call sequence.
-    pub fn own_stream(&self, label: &str) -> Stream {
-        Stream::new(&self.own, label, u64::MAX)
     }
 
     fn os(&self, label: &str, call: u64) -> Stream {
