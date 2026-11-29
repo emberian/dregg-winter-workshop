@@ -482,6 +482,17 @@ impl JointRoundParams {
         Self::new(Q_PT6, 20, DEC_M_BIAS)
     }
 
+    /// Worst-case parameters for a `K`-term 3-custodian `INT8` decryption over `Q_PT6`: the smallest
+    /// `Delta = 2^db >= 2^20` with `3 * 127 * K < Delta / 4` ([`dec_worstcase_max_k`]) and the centred window
+    /// `bias = ((h - Delta/2) / Delta) / 2` (`pt6_3c_worstcase_delta21` / `_delta23` in
+    /// `lean/Hfhss/ThreeCustodianNoise.lean` for `K <= 1376` / `K <= 5504`).
+    pub fn worstcase_3c(k: usize) -> Self {
+        let db = (20..=30).find(|&db| dec_worstcase_ok(k, db)).expect("no Delta <= 2^30 covers this K in the worst case");
+        let delta = 1u64 << db;
+        let window = (H_QPT6 - delta / 2) / delta;
+        Self::new(Q_PT6, db, window / 2)
+    }
+
     pub const fn delta(&self) -> u64 {
         1u64 << self.delta_bits
     }
@@ -598,7 +609,22 @@ impl SeededPt6ActCt {
         k: usize,
         seeds: &SeedSource,
     ) -> Self {
+        Self::encrypt_3custodian_shares_with(ctx, keys, m_shares, b_tok, k, seeds, &JointRoundParams::pt6())
+    }
+
+    /// [`Self::encrypt_3custodian_shares`] with message scale `jr.delta()`; decrypt with the same `jr`.
+    pub fn encrypt_3custodian_shares_with(
+        ctx: &SubringPt6Ctx,
+        keys: &Pt6CustodianKeys,
+        m_shares: &[[i64; 3]],
+        b_tok: usize,
+        k: usize,
+        seeds: &SeedSource,
+        jr: &JointRoundParams,
+    ) -> Self {
         assert!(b_tok <= RING_N_PT && m_shares.len() == b_tok * k);
+        assert_eq!(jr.q, Q_PT6);
+        let delta = jr.delta() as i128;
         let (seed_a, seed_e, batch) = (seeds.draw(b"pt6-3pc/seed_a"), seeds.draw3(b"pt6-3pc/seed_e"), keys.batches.next());
         let cols = par_map(k, |col| {
             let a_col = expand_a_col(&seed_a, batch, col);
@@ -610,8 +636,8 @@ impl SeededPt6ActCt {
                 let mut ste = he.reader();
                 for (row, dst) in b_col.iter_mut().enumerate() {
                     let e_p = if ste.next_mod(4) == 0 { (ste.next_mod(2) as i128) * 2 - 1 } else { 0 };
-                    let msg_p = (m_shares[row * k + col][p] as i128) * (DELTA_PT6 as i128);
-                    // `|msg_p| < 2^84`, inside the `2^96` Barrett range.
+                    let msg_p = (m_shares[row * k + col][p] as i128) * delta;
+                    // `|msg_p| < 2^(64 + 30)`, inside the `2^96` Barrett range.
                     let part = BQPT6.reduce_i128(msg_p + e_p - (sa_p[row] as i128));
                     let sum = *dst + part;
                     *dst = if sum >= Q_PT6 { sum - Q_PT6 } else { sum };
@@ -640,9 +666,28 @@ impl SeededPt6ActCt {
         w_int8: &[i8],
         seeds: &SeedSource,
     ) -> Result<Vec<[u64; 3]>, SettlementMismatch> {
+        self.distributed_decrypt_6planes_3pc_with(ctx, keys, settled, w_int8, seeds, &JointRoundParams::pt6())
+    }
+
+    /// [`Self::distributed_decrypt_6planes_3pc`] for a ciphertext encrypted with scale `jr.delta()`. When
+    /// `dec_worstcase_ok(K, jr.delta_bits)` the rounding is exact for every noise draw and dealer pad (messages in
+    /// `[jr.msg_min(), jr.msg_max()]`); otherwise the statistical guard must hold.
+    #[allow(clippy::too_many_arguments)]
+    pub fn distributed_decrypt_6planes_3pc_with(
+        &self,
+        ctx: &SubringPt6Ctx,
+        keys: &Pt6CustodianKeys,
+        settled: &Settled<Vec<i128>>,
+        w_int8: &[i8],
+        seeds: &SeedSource,
+        jr: &JointRoundParams,
+    ) -> Result<Vec<[u64; 3]>, SettlementMismatch> {
         let (n, c_q) = self.settled_phase(settled, w_int8)?;
-        assert_dec_noise_budget(self.k, self.b_tok * n);
-        let inv_delta = inv_delta_p61();
+        assert_eq!(jr.q, Q_PT6);
+        if !dec_worstcase_ok(self.k, jr.delta_bits) {
+            assert_eq!(jr.delta_bits, 20, "statistical guard is calibrated for Delta = 2^20");
+            assert_dec_noise_budget(self.k, self.b_tok * n);
+        }
         let mask_seed = dec_mask_seed(seeds, b"pt6-3pc/dec-mask", &self.seed_a, self.batch);
 
         let sa_by_col = par_map(n, |j| {
@@ -667,8 +712,8 @@ impl SeededPt6ActCt {
                 let idx = blk * 64 + off;
                 let (i, j) = (idx / n, idx % n);
                 let ph = c_q[idx] + sa_by_col[j][0][i];
-                let u_arr = [offset_share0(if ph >= Q_PT6 { ph - Q_PT6 } else { ph }), sa_by_col[j][1][i], sa_by_col[j][2][i]];
-                *dst = joint_round_entry(idx, u_arr, &mut stq, &mut stp, inv_delta);
+                let u_arr = [jr.offset_share0(if ph >= Q_PT6 { ph - Q_PT6 } else { ph }), sa_by_col[j][1][i], sa_by_col[j][2][i]];
+                *dst = jr.round_entry(idx, u_arr, &mut stq, &mut stp);
             }
         });
         Ok(out)
@@ -770,6 +815,61 @@ mod worstcase_noise_tests {
                 assert!(wrong >= 1.0 && wrong > expect / 3.0 && wrong < expect * 3.0, "delta 2^{} K {k} e {e}: {wrong} of {POS_PADS} pads wrong, expected about {expect:.1}", jr.delta_bits);
             }
         }
+    }
+
+    /// `worstcase_3c` picks the proved parameter sets for the qwen35 widths.
+    #[test]
+    fn worstcase_params_for_qwen35_widths() {
+        let (g, d) = (JointRoundParams::worstcase_3c(1024), JointRoundParams::worstcase_3c(3584));
+        assert_eq!((g.delta_bits, g.msg_min(), g.msg_max()), (21, -20_874_497, 20_874_497)); // pt6_3c_worstcase_delta21
+        assert_eq!((d.delta_bits, d.msg_min(), d.msg_max()), (23, -5_218_624, 5_218_624)); // pt6_3c_worstcase_delta23
+        assert_eq!(JointRoundParams::worstcase_3c(688).delta_bits, 20);
+        assert_eq!(JointRoundParams::worstcase_3c(689).delta_bits, 21);
+    }
+
+    /// End to end at `K = 1024` under `worstcase_3c`: real 3-custodian encryption at `Delta = 2^21`, the exact
+    /// integer product settled, and the distributed decryption with the matching parameters returns every message,
+    /// including both window edges. Decrypting the same ciphertext with the `Delta = 2^20` parameters (tooth) does
+    /// not.
+    #[test]
+    fn worstcase_delta_round_trip_at_k1024() {
+        use crate::proof_freivalds::settle_integer_gemm;
+        let ctx = SubringPt6Ctx::new();
+        let seeds = SeedSource::FixedForBenchmark(b"pt6-wc-round-trip");
+        let keys = keygen_pt6_3custodian(&ctx, &seeds);
+        let (b_tok, k, n) = (4usize, 1024usize, 3usize);
+        let jr = JointRoundParams::worstcase_3c(k);
+        // Column 0 reads x[.., 0] (window edges), column 1 sums a +-1 pattern, column 2 is a spread of INT8 weights.
+        let edges = [jr.msg_min(), jr.msg_max(), -1, 0];
+        let mut st = stream(b"wc/rt", 0);
+        let x: Vec<i64> = (0..b_tok * k).map(|idx| if idx % k == 0 { edges[idx / k] } else { (st.next_below(2001) as i64) - 1000 }).collect();
+        let w: Vec<i8> = (0..k * n).map(|idx| match idx % n {
+            0 => (idx / n == 0) as i8,
+            1 => if idx / n == 0 { 0 } else if (idx / n) % 2 == 0 { 1 } else { -1 },
+            _ => if idx / n == 0 { 0 } else { ((idx * 37) % 255) as i8 / 8 },
+        }).collect();
+        let want: Vec<i64> = (0..b_tok * n).map(|o| (0..k).map(|c| x[(o / n) * k + c] * w[c * n + o % n] as i64).sum()).collect();
+        for &m in &want {
+            assert!(m >= jr.msg_min() && m <= jr.msg_max(), "test message {m} outside the window");
+        }
+        let shares: Vec<[i64; 3]> = x.iter().map(|&v| {
+            let (a, b) = ((st.next_u64() >> 22) as i64 - (1 << 41), (st.next_u64() >> 22) as i64 - (1 << 41));
+            [a, b, v - a - b]
+        }).collect();
+        let ct = SeededPt6ActCt::encrypt_3custodian_shares_with(&ctx, &keys, &shares, b_tok, k, &seeds, &jr);
+        let rows = b_tok + RING_N_PT;
+        let a = ct.stacked_centered(rows);
+        let prod: Vec<i128> = (0..rows * n).map(|o| (0..k).map(|c| a[(o / n) * k + c] as i128 * w[c * n + o % n] as i128).sum()).collect();
+        let settled = settle_integer_gemm(&a, &w, &prod, rows, k, n, Q_PT6 / 2, &[7u8; 32]).expect("honest product settles");
+        let out = ct.distributed_decrypt_6planes_3pc_with(&ctx, &keys, &settled, &w, &seeds, &jr).expect("own token");
+        let got: Vec<u64> = out.iter().map(|s| add_p61(add_p61(s[0], s[1]), s[2])).collect();
+        let fp = |m: i64| if m < 0 { P61 - (-m) as u64 } else { m as u64 };
+        assert_eq!(got, want.iter().map(|&m| fp(m)).collect::<Vec<_>>());
+        // Wrong parameters: the window edges do not survive a Delta = 2^20 rounding of a 2^21-scaled ciphertext.
+        let j20 = JointRoundParams::pt6();
+        let wrong = ct.distributed_decrypt_6planes_3pc_with(&ctx, &keys, &settled, &w, &seeds, &j20).expect("own token");
+        let got20: Vec<u64> = wrong.iter().map(|s| add_p61(add_p61(s[0], s[1]), s[2])).collect();
+        assert_ne!(got20, got);
     }
 
     /// The Lean counterexample (`tooth_pt6_3c_k689_counterexample`): at `K = 689` and `e = -3 * 127 * 689` the
