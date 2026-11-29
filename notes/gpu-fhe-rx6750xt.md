@@ -63,7 +63,8 @@ workgroup memory and the decoded `Z` axis do.
 `c127_gpu_fhe_bench` runs `c127_gpu::gate` before it times anything and exits non-zero on any differing word.
 At `n = 512` (`N = 9,216`, 4,718,592 words per `R2` RNS component), `K = 5120` (`K_1 = 285`), `r = 32`, the gate
 makes 136 comparisons over 557,294,080 words on real ciphertexts with real `HybridR2` keys (101 comparisons over
-377,653,248 words with `GaloisBsgs` keys):
+377,653,248 words with `GaloisBsgs` keys), plus checks that each fused and int8 comparison actually ran the kernel
+it names (the separate-pass and native kernels would give the same words):
 
 - row and column NTT and INTT, the slot transform both ways, `fwd_r2` / `inv_r2`, the `RVec` layout, for all three
   primes and for 1, 2 and 8 lines per workgroup;
@@ -74,7 +75,7 @@ makes 136 comparisons over 557,294,080 words on real ciphertexts with real `Hybr
 - with `GaloisBsgs` keys: the orbit untwist, `relin_accumulate` and `relinearize`;
 - `tensor` and `tensor_rank` with both GEMM kernels (native words and int8 dot products);
 - one batched computation of about 12,000 dispatches (the 7-row-tile inner product), which makes the batch
-  resubmit itself three times when its timestamp pool fills;
+  resubmit itself twice when its timestamp pool fills (4,095 dispatches per submission, 11,853 in all);
 - `relinearize_extract_rank`, `trace_w_rvec` and `relin_switch_out`, each fed by the previous device stage;
 - the output of `lora_forward`, one submission per kernel and as one batch, against the CPU's downloadable output
   ciphertext (both components modulo `q_out`).
@@ -219,11 +220,14 @@ RADV runs the pass in 296 ms: its stage-1 tensor takes 165 ms where AMDVLK takes
 | Key `a` half from the seed, one `(digit, prime)` | 3.87 | 1.98 | 1.9 |
 | `mod_up` of one component pair (2 digits x 3 primes) | 146.3 | 7.94 | 18.4 |
 | Key inner product, one `R2` key, `a` streamed | 40.8 | 15.1 | 2.7 |
-| Key inner product, one `R2` key, `a` resident | 40.8 | 2.67 | 15.3 |
+| Key inner product, one `R2` key, `a` resident | 40.8 * | 2.67 | 15.3 * |
 | `mod_down` of an accumulator pair | 126.2 | 8.83 | 14.3 |
 | `relin_accumulate`, `a` streamed | 517.1 | 48.5 | 10.7 |
 | `relinearize`, `a` streamed | 648.4 | 58.8 | 11.0 |
-| `relinearize`, `a` resident | 648.4 | 32.0 | 20.3 |
+| `relinearize`, `a` resident | 648.4 * | 32.0 | 20.3 * |
+
+\* The CPU path has no resident-`a` form: it always re-expands the key's `a` rows inside the inner product. These
+rows put the device's resident variant beside the CPU's only variant; the like-for-like rows are the streamed ones.
 
 The transform rows are means of 16 back-to-back runs: a lone 1 ms dispatch is timed while the card is still
 raising its clocks and reads 0.9 to 2.0 ms. The CPU relinearization varied between 590 and 700 ms across

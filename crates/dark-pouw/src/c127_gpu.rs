@@ -1581,6 +1581,16 @@ pub mod gate {
     }
 
     fn tensors_with(g: &mut GpuFhe, fx: &Fixture, rep: &mut Report, tag: &str) -> Result<(), String> {
+        // Every comparison below must have gone through the selected GEMM kernel.
+        let label = if g.gemm_i8 { "gemm_i8" } else { "gemm" };
+        let before = g.prof.0.get(label).map_or(0, |e| e.1);
+        let r = tensors_inner(g, fx, rep, tag);
+        let ran = g.prof.0.get(label).map_or(0, |e| e.1) > before;
+        rep.checks.push(Check { name: format!("tensor checks ran {label}{tag}"), len: 1, mismatches: (!ran) as usize });
+        r
+    }
+
+    fn tensors_inner(g: &mut GpuFhe, fx: &Fixture, rep: &mut Report, tag: &str) -> Result<(), String> {
         let (dx, da) = (g.upload_rvec(&fx.ct_x)?, g.upload_rvec(&fx.ct_a)?);
         let c = g.tensor(&dx, &da)?;
         for comp in 0..4 {
@@ -1893,9 +1903,13 @@ pub mod gate {
             let u = qp_cut(rv.len(ring));
             let du = upload_rns(g, &u)?;
             g.fuse = true;
+            let before = g.prof.0.get("slot_conv").map_or(0, |e| e.1);
             let down = g.mod_down(du, rv, fhe.t());
             g.fuse = saved;
             let down = down?;
+            // The tooth only means something if the fused kernels ran (the separate passes read the same leaf).
+            let ran = g.prof.0.get("slot_conv").map_or(0, |e| e.1) > before;
+            rep.checks.push(Check { name: "fused ModDown tooth ran slot_conv.comp".into(), len: 1, mismatches: (!ran) as usize });
             let cpu = fhe.mod_down(u, rv, fhe.t());
             let mut mism = 0;
             for j in 0..L {
@@ -2235,20 +2249,25 @@ pub mod bench {
             push(&format!("tensor_rank (2n x {kdim} x (n + {})), int8 dot-product GEMM", fx.r), None, Some(gp), None);
             // The two GEMM kernels alone, interleaved (clocks drift between runs), GPU timestamp intervals.
             let mut t = [Vec::new(), Vec::new()];
+            let mut dispatches = [0u64; 2];
             for _ in 0..10 {
                 for (side, i8k) in [(0, false), (1, true)] {
                     gd.gemm_i8 = i8k;
                     gd.prof = Profile::default();
                     let c = gd.batched(|g| g.tensor(x, a))?;
                     c.into_iter().flatten().for_each(|v| gd.free(v));
-                    t[side].push(gd.prof.ms(if i8k { "gemm_i8" } else { "gemm" }));
+                    let label = if i8k { "gemm_i8" } else { "gemm" };
+                    t[side].push(gd.prof.ms(label));
+                    dispatches[side] = gd.prof.0.get(label).map_or(0, |e| e.1);
                 }
             }
             gd.gemm_i8 = saved_i8;
             for (side, name) in [(0, "native 64-bit words"), (1, "int8 dot products")] {
                 let v = &mut t[side];
                 v.sort_by(f64::total_cmp);
-                let kern = vec![("min", v[0], 1), ("median", v[v.len() / 2], 1), ("max", v[v.len() - 1], 1)];
+                // Each value is the sum over the GEMM dispatches of one tensor (one per prime).
+                let d = dispatches[side];
+                let kern = vec![("min", v[0], d), ("median", v[v.len() / 2], d), ("max", v[v.len() - 1], d)];
                 push(&format!("GEMM kernel of tensor (K_1 = {kdim}), {name}, 10 interleaved runs, GPU time (min)"), None, Some((v[0], kern)), None);
             }
         }
