@@ -11,8 +11,12 @@ use dsig_field::keccak::turboshake256;
 /// TurboSHAKE256 domain byte of a deterministic CBOR descriptor pin: `pin = TurboSHAKE256(bytes, 0x21, 32)`.
 pub const DCBOR_PIN_DOMAIN: u8 = dsig_field::keccak::DOMAIN_DESCRIPTOR_DCBOR_PIN;
 
-/// Maximum serialized `.dsig.cbor` descriptor byte length (`1 MiB`).
-pub const MAX_BYTES: usize = 1 << 20;
+/// Maximum serialized `.dsig.cbor` descriptor byte length (`16 MiB`, the bound of the
+/// open-hypergraph loader). It is checked before the pin, so it bounds the work spent on bytes that
+/// are not yet authenticated; nothing is decoded before the pin matches. Pinned descriptors above
+/// `1 MiB` exist (the P-256 ECDSA and ML-DSA-65 verification circuits, two dark-coord dispatch
+/// circuits).
+pub const MAX_BYTES: usize = 1 << 24;
 
 const MAX_LOG_ROWS: usize = 24;
 const MAX_TABLES: usize = 256;
