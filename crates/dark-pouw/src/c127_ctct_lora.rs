@@ -768,6 +768,14 @@ pub struct TensorCt {
     pub c: [Vec<Vec<u64>>; 4],
 }
 
+/// A stage-1 tensor for a rank-`r` intermediate: `c_0, c_1` as their first `r` `Z`-coefficients
+/// ([`Shape::RVec`] layout `[prime][zz * 18 n + l n + x]`, `X` and slots evaluated), `c_2, c_3` over all of `R2`.
+pub struct TensorCtRank {
+    pub r: usize,
+    pub c01: [Vec<Vec<u64>>; 2],
+    pub c23: [Vec<Vec<u64>>; 2],
+}
+
 /// `d_0 + d_1 s_X` over `R2`.
 #[derive(Clone)]
 pub struct Ct2 {
@@ -1207,6 +1215,61 @@ impl<'r> C127CtCt<'r> {
         TensorCt { c }
     }
 
+    /// [`Self::tensor`] for a rank-`r` intermediate ([`TensorCtRank`]). `X` and `Z` are separate variables, so
+    /// `f_k(X) g_k(Z)` is an outer product in `Z` and `b_v` may enter as `Z`-coefficients: the `c_0, c_1` columns
+    /// of the per-`(prime, slot)` GEMM shrink from `n` evaluations to `r` coefficients (`2n x K x (n + r)` in place
+    /// of `2n x K x 2n`). Bit-identical to extracting the first `r` `Z`-coefficients of `c_0, c_1` from
+    /// [`Self::tensor`].
+    pub fn tensor_rank(&self, left: &RVecCt, right: &RVecCt, r: usize) -> TensorCtRank {
+        let ring = self.ring;
+        let (n, rl, kdim) = (ring.n, ring.rlen(), left.k);
+        assert!(right.k == kdim && r <= n);
+        // The GEMM kernel takes columns in fours; rows `r..rp` stay zero.
+        let rp = r.next_multiple_of(4);
+        let (nn, n2, cols) = (n * n, 2 * n, rp + n);
+        // `b_v` with `Z` in the coefficient domain (slots stay evaluated): one inverse NTT per row.
+        let bz: Vec<Vec<u64>> = (0..L)
+            .map(|j| {
+                let mut v = right.b[j].clone();
+                ring.pr[j].ntt_rows(&mut v, true);
+                v
+            })
+            .collect();
+        let planes = par_map(L * DEG_W, |jl| {
+            let (j, l) = (jl / DEG_W, jl % DEG_W);
+            let pr = &ring.pr[j];
+            let mut lm = vec![0u64; n2 * kdim];
+            let mut rm = vec![0u64; cols * kdim];
+            for kk in 0..kdim {
+                let off = kk * rl + l * n;
+                for x in 0..n {
+                    lm[x * kdim + kk] = left.b[j][off + x];
+                    lm[(n + x) * kdim + kk] = left.a[j][off + x];
+                    rm[(rp + x) * kdim + kk] = right.a[j][off + x];
+                }
+                for zz in 0..r {
+                    rm[zz * kdim + kk] = bz[j][off + zz];
+                }
+            }
+            let mut out = vec![0u64; n2 * cols];
+            mod_gemm_abt(pr, &lm, &rm, n2, cols, kdim, &mut out);
+            (j, l, out)
+        });
+        let mut c01: [Vec<Vec<u64>>; 2] = std::array::from_fn(|_| vec![vec![0u64; r * rl]; L]);
+        let mut c23: [Vec<Vec<u64>>; 2] = std::array::from_fn(|_| vec![vec![0u64; ring.r2len()]; L]);
+        for (j, l, out) in planes {
+            for xp in 0..n2 {
+                let (hx, x) = (xp / n, xp % n);
+                let row = &out[xp * cols..(xp + 1) * cols];
+                for (zz, &v) in row[..r].iter().enumerate() {
+                    c01[hx][j][zz * rl + l * n + x] = v;
+                }
+                c23[hx][j][l * nn + x * n..l * nn + x * n + n].copy_from_slice(&row[rp..]);
+            }
+        }
+        TensorCtRank { r, c01, c23 }
+    }
+
     /// `(u - delta) / P` modulo `Q`, `delta = T [u T^{-1}]_P`, so the result is unchanged modulo `T`.
     fn mod_down(&self, mut u: Vec<Vec<u64>>, shape: Shape, tmul: u64) -> Vec<Vec<u64>> {
         let ring = self.ring;
@@ -1469,6 +1532,21 @@ impl<'r> C127CtCt<'r> {
         let ks = self.mod_down_pair(u, Shape::RVec(r));
         let [c0, c1, _, _] = tc.c;
         let mut d: QpPair = [c0, c1].map(|cc| cc.iter().enumerate().map(|(j, v)| ring.extract_cols(j, v, r)).collect());
+        add_parts(ring, &mut d, &ks);
+        let [b, a] = d;
+        RVecCt { k: r, b, a, seed_a: None }
+    }
+
+    /// [`Self::relinearize_extract`] on a [`TensorCtRank`]; bit-identical to it on the full tensor.
+    pub fn relinearize_extract_rank(&self, tc: TensorCtRank) -> RVecCt {
+        let ring = self.ring;
+        let r = tc.r;
+        let [c2, c3] = tc.c23;
+        let u = self.relin_accumulate(&c2, &c3);
+        drop((c2, c3));
+        let u: QpPair = u.map(|uc| uc.iter().enumerate().map(|(j, v)| ring.extract_cols(j, v, r)).collect());
+        let ks = self.mod_down_pair(u, Shape::RVec(r));
+        let mut d = tc.c01;
         add_parts(ring, &mut d, &ks);
         let [b, a] = d;
         RVecCt { k: r, b, a, seed_a: None }
@@ -1786,7 +1864,7 @@ impl<'r> C127CtCt<'r> {
     /// relinearization / modulus switch. The result decrypts ([`Self::decrypt_out`]) to `X A B mod t`.
     pub fn lora_forward(&self, ct_x: &RVecCt, ct_a: &RVecCt, ct_b: &RVecCt, sh: &LoraShape) -> OutCt {
         self.check_noise(sh);
-        let left = self.relinearize_extract(self.tensor(ct_x, ct_a), sh.r);
+        let left = self.relinearize_extract_rank(self.tensor_rank(ct_x, ct_a, sh.r));
         let left = self.trace_w_rvec(&left);
         self.relin_switch_out(self.tensor(&left, ct_b))
     }
@@ -2155,6 +2233,17 @@ mod tests {
                 let left = fhe.relinearize_extract(fhe.tensor(&ct_x, &ct_a), sh.r);
                 let left_ref = fhe.extract_left(&rl, sh.r);
                 assert!(left.b == left_ref.b && left.a == left_ref.a, "relinearize_extract != extract_left(relinearize)");
+                // The rank-`r` tensor (b_v as `Z`-coefficients) gives the same ciphertexts, bit for bit.
+                let tr = fhe.tensor_rank(&ct_x, &ct_a, sh.r);
+                let tc_full = fhe.tensor(&ct_x, &ct_a);
+                for (h, c) in tr.c01.iter().enumerate() {
+                    let want: Vec<Vec<u64>> = (0..L).map(|j| ring.extract_cols(j, &tc_full.c[h][j], sh.r)).collect();
+                    assert_eq!(c, &want, "c_{h} columns");
+                }
+                assert!(tr.c23[0] == tc_full.c[2] && tr.c23[1] == tc_full.c[3]);
+                drop(tc_full);
+                let left_rank = fhe.relinearize_extract_rank(tr);
+                assert!(left_rank.b == left.b && left_rank.a == left.a, "relinearize_extract_rank != relinearize_extract");
                 let (pl, noise_rl) = fhe.decrypt_rvec(&left);
                 assert!(noise_rl <= bound.relin, "relin 2^{noise_rl:.1} above 2^{:.1}", bound.relin);
                 if ti == 0 {

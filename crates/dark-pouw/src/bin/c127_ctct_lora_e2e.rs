@@ -87,12 +87,16 @@ fn main() {
             let t_enc_x = ms(t0);
             let bound = fhe.check_noise(&sh);
 
-            let t0 = Instant::now();
+            // Stage-1 noise from the full 4-component tensor (untimed); the timed path computes only the `r`
+            // `Z`-coefficient columns of `c_0, c_1` (`tensor_rank`, bit-identical on those columns).
             let tc = fhe.tensor(&ct_x, &ct_a);
-            let t_stage1 = ms(t0);
             let (_, noise_stage1) = fhe.decrypt_r2(&[&tc.c[0], &tc.c[1], &tc.c[2], &tc.c[3]]);
+            drop(tc);
             let t0 = Instant::now();
-            let left = fhe.relinearize_extract(tc, sh.r);
+            let tc = fhe.tensor_rank(&ct_x, &ct_a, sh.r);
+            let t_stage1 = ms(t0);
+            let t0 = Instant::now();
+            let left = fhe.relinearize_extract_rank(tc);
             let t_relin = ms(t0);
             let (_, noise_relin) = fhe.decrypt_rvec(&left);
             let t0 = Instant::now();
@@ -165,7 +169,7 @@ fn main() {
         (ring.q_data() as f64).log2()
     );
     let body = format!(
-        "{{\n  \"what\": \"encrypted rank-r LoRA X*A*B via C127^(7) ct x ct: tensor, rank-r relinearization + extraction, W-trace on r R-ciphertexts, tensor, fused relinearization + ModSwitch to q_0, then BGV switch to the 39-bit q_out (bit-packed download); exact via CRT over two plaintext primes\",\n  \
+        "{{\n  \"what\": \"encrypted rank-r LoRA X*A*B via C127^(7) ct x ct: rank-r tensor (b_v as Z-coefficients for c_0, c_1), rank-r relinearization + extraction, W-trace on r R-ciphertexts, tensor, fused relinearization + ModSwitch to q_0, then BGV switch to the 39-bit q_out (bit-packed download); exact via CRT over two plaintext primes\",\n  \
          \"ring\": {{{ring_desc}}},\n  \"shape\": {{\"t_tok\": {t_tok}, \"k\": {k}, \"r\": {r}, \"n_out\": {n_out}, \"k1\": {}}},\n  \
          \"threads\": {},\n  \"outputs\": {},\n  \"useful_macs\": {useful_macs},\n  \
          \"cleartext_base_projection_ms\": {t_base:.1},\n  \"cleartext_lora_ms\": {t_lora_clear:.2},\n  \"modes\": [\n{}\n  ]\n}}\n",
