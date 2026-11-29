@@ -20,7 +20,8 @@ Generic over `dsig_field::Field` (`Fp`, `Ext5`, `GF2_64`, `BinExt`). Round messa
 | drivers over a `Transcript` | `prove_multivariate`, `prove_product` |
 
 `Field::INTEGER_NODES` (true for `Fp`, `Ext5`) lets the kernels walk `lo + X (hi - lo)` across
-the nodes by addition; binary fields take the multiplication path. Both paths are tested
+the nodes by addition; binary fields take the multiplication path, through `Field::mul_node`
+(for `BinExt` a `GF(2^64)` scalar product). Both paths are tested
 against brute-force round polynomials (`dsig-field`, `dsig-binfield`).
 
 Users: dsig-hypergraph (optic, Shout, Catena, ternary Bonsai, row-SIS), dsig-piop (zerocheck,
@@ -38,11 +39,13 @@ Specializations that stay, and why:
   of cross-share products (`l_i (r_i + r_j) + l_j r_i`), computed share-locally. The round step
   and the Libra term are the shared ones.
 - `dsig-keccak-gkr` main and wiring sumchecks: bitsliced trace, byte lookup tables over the
-  `eq` weights and the eq-factored `c1` recovery. The GPU CPU-reference in
-  `dsig-vulkan/src/cpu.rs` re-implements the first main round because the prover's is
-  crate-private; **open**: expose that round from `dsig-keccak-gkr` and delete the reference copy.
-- `dsig-twist/src/sumcheck.rs`: **open**, a copy (its `next_claim` is `reduce_round`, its dense
-  round is `multivariate_message` over `BinExt`); the Twist lane has been asked to converge.
+  `eq` weights and the eq-factored `c1` recovery. Its first lane round is the exported
+  `dsig_keccak_gkr::FirstLaneRound`, which the GPU kernel's CPU reference in
+  `dsig-vulkan/src/cpu.rs` calls instead of carrying a copy.
+- `dsig-twist/src/sumcheck.rs`: round steps, binding and round encoding come from the engine.
+  Its `dense_round` stepped binary nodes with the `GF(2^64)` scalar product; the engine now does
+  the same through `Field::mul_node`, so `dense_round` is `multivariate_message` and the Twist
+  lane has been asked to replace it (**open** until that lands).
 
 ## Libra masking: `dsig_field::libra`
 
@@ -59,8 +62,8 @@ The scalar permutation and its constants, and `keccak::bitsliced` (64 instances 
 `[u64; 1600]` block: maps, `linear`, `chi_inputs`, `round`, `pack`, `unpack`), used by
 dsig-keccak-gkr, the dsig-vulkan CPU reference and the dsig-agg threshold signer.
 
-- `keccak_p_x4` / `hash_node_x4` (lane-interleaved four-way): measured slower than four scalar
-  calls on aarch64 (`examples/keccak_x4_bench.rs`); **open** until measured on x86-64.
+- The lane-interleaved four-way permutation (`keccak_p_x4`, `hash_node_x4`) was deleted: it
+  was slower than four scalar calls on aarch64 and on x86-64 (b02696a).
 - The GLSL permutation in `dsig-vulkan/shaders/include/keccak.glsl`: a GPU kernel cannot call
   Rust; it is checked against the CPU by `dsig-vulkan/tests/differential.rs` where a device is
   present.
