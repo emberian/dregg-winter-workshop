@@ -45,3 +45,7 @@ import PanZk.Compile.FragmentSimMem
 import PanZk.Zkvm.Slice
 import PanZk.Zkvm.BinaryCircuit
 import PanZk.Zkvm.BinaryCompile
+import PanZk.Compile.PortMap
+import PanZk.Compile.PanCorrect
+import PanZk.Compile.PanTooth
+import PanZk.Pancake.CompileProof
