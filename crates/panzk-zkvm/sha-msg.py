@@ -1,6 +1,6 @@
 """Wrap the externalized slice in a crep-eval vector for one run.
 
-    lean/.lake/build/bin/panzk-zkvm-emit | python3 programs/sha-msg.py > programs/sha-msg.sexp
+    lean/.lake/build/bin/panzk-zkvm-emit | python3 crates/panzk-zkvm/sha-msg.py > crates/panzk-zkvm/sha-msg.sexp
 
 The program text comes from Lean (`PanZk.Zkvm.sliceExt`). This script supplies the states of
 one run: the base address, the public digest and the responses in the initial state, and the

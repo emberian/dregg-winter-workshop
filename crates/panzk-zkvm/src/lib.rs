@@ -475,6 +475,9 @@ impl System {
         seed: [u8; 32],
     ) -> Result<(SliceProof, Timings), SliceError> {
         let fail = |e: String| SliceError::Prove(e);
+        if !stmt.base.is_multiple_of(8 * CELLS as u64) {
+            return Err(fail("base is not a multiple of 8 * CELLS".into()));
+        }
         let mut times = Timings::default();
         let mut clock = std::time::Instant::now();
         let mut lap = |slot: &mut std::time::Duration| {
@@ -512,6 +515,9 @@ impl System {
 
     /// [`System::verify`] with the checks given explicitly.
     pub fn verify_with(&self, stmt: &Statement, proof: &SliceProof, checks: &Checks) -> Result<(), SliceError> {
+        if !stmt.base.is_multiple_of(8 * CELLS as u64) {
+            return Err(SliceError::Rejected { coprocessor: "statement", reason: "base is not a multiple of 8 * CELLS".into() });
+        }
         let rejected = |coprocessor: &'static str| move |reason: String| SliceError::Rejected { coprocessor, reason };
         let mut t = BinTranscript::new(PROTOCOL);
         let mut v = SpineVerifier::new(self.layout.clone(), &proof.opening.commitment, TARGET, &statement_bytes(stmt), &mut t)
