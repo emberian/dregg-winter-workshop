@@ -303,4 +303,185 @@ theorem den_beta (F : Frame) (hF : F.Comp) {Γ : List HolType} {body arg : Term}
   simp only [gEnvAppend_nil] at hsub
   exact hsub.symm
 
+/-!
+## Revaluing, reindexing, and the remaining substitution lemmas
+-/
+
+def Frame.setFvar (F : Frame) (φ : (n : OTName) → (ty : HolType) → F.D ty) : Frame where
+  D := F.D
+  app := F.app
+  lam := F.lam
+  Rep := F.Rep
+  beta := F.beta
+  truth := F.truth
+  boolExt := F.boolExt
+  const := F.const
+  fvar := φ
+  eqStd := F.eqStd
+
+/-- The frame that reads a type through `σ`. -/
+def Frame.reindex (F : Frame) (σ : String → HolType) : Frame where
+  D := fun ty => F.D (tySubst σ ty)
+  app := fun i a b => F.app i (tySubst σ a) (tySubst σ b)
+  lam := fun i a b => F.lam i (tySubst σ a) (tySubst σ b)
+  Rep := fun i a b => F.Rep i (tySubst σ a) (tySubst σ b)
+  beta := fun i a b => F.beta i (tySubst σ a) (tySubst σ b)
+  truth := F.truth
+  boolExt := F.boolExt
+  const := fun n p ty => F.const n p (tySubst σ ty)
+  fvar := fun n ty => F.fvar n (tySubst σ ty)
+  eqStd := fun α i j k => F.eqStd (tySubst σ α) i j k
+
+theorem den_weakenR (F : Frame) (Δ : List HolType) :
+    {Γ : List HolType} → {t : Term} → {ty : HolType} → (w : Wt Γ t ty) →
+    (ρ : EnvD F.D Γ) → (δ : EnvD F.D Δ) →
+    den F (gEnvAppend ρ δ) (weakenR Δ w) = den F ρ w
+  | Γ, _, _, .bvar _ i ty _ h, ρ, δ => by
+    simp only [weakenR, den]
+    exact (gEnvGet_append_left Γ Δ ρ δ i ty (List.getElem?_eq_some_iff.mp h).1 _).trans
+      (gEnvGet_proof_irrel ρ _ _)
+  | _, _, _, .fvar _ _ _ _, _, _ => rfl
+  | _, _, _, .const _ _ _ _ _, _, _ => rfl
+  | _, _, _, .app _ _ _ _ _ _ _ wf wa, ρ, δ => by
+    simp only [weakenR, den]
+    rw [den_weakenR F Δ wf ρ δ, den_weakenR F Δ wa ρ δ]
+  | _, _, _, .abs _ _ bty _ _ _ wb, ρ, δ => by
+    simp only [weakenR, den]
+    exact congrArg _ (funext fun v => den_weakenR F Δ wb (gEnvWith bty v ρ) δ)
+
+/-- The value of each variable after the substitution `θ`. -/
+def gFvVal (F : Frame) (θ : FvMap) (n : OTName) (ty : HolType) : F.D ty :=
+  match θ n ty with
+  | some p => den F (Γ := []) () p.2
+  | none => F.fvar n ty
+
+theorem den_fvSubst (F : Frame) (θ : FvMap) :
+    {Γ : List HolType} → {t : Term} → {ty : HolType} → (w : Wt Γ t ty) →
+    (ρ : EnvD F.D Γ) →
+    den F ρ (fvSubstWt θ w) = den (F.setFvar (gFvVal F θ)) ρ w
+  | Γ, _, _, .fvar _ n ty _, ρ => by
+    simp only [fvSubstWt]
+    split
+    · rename_i p h
+      rw [den_termCast]
+      have hw := den_weakenR F Γ p.2 () ρ
+      simp only [gEnvAppend_nil] at hw
+      simp only [den, Frame.setFvar, gFvVal, h]
+      exact hw
+    · rename_i h
+      rw [den_termCast]
+      simp only [den, Frame.setFvar, gFvVal, h]
+  | _, _, _, .bvar _ _ _ _ _, _ => rfl
+  | _, _, _, .const _ _ _ _ _, _ => rfl
+  | _, _, _, .app _ _ _ _ _ _ _ wf wa, ρ => by
+    simp only [fvSubstWt, den]
+    rw [den_fvSubst F θ wf ρ, den_fvSubst F θ wa ρ]
+    rfl
+  | _, _, _, .abs _ _ bty _ _ _ wb, ρ => by
+    simp only [fvSubstWt, den]
+    exact congrArg _ (funext fun v => den_fvSubst F θ wb (gEnvWith bty v ρ))
+
+open Classical in
+/-- The valuation with `name : ty` set to `x`. -/
+noncomputable def gFvUpdate {D : HolType → Type}
+    (φ : (n : OTName) → (ty : HolType) → D ty)
+    (name : OTName) (ty : HolType) (x : D ty) : (n : OTName) → (ty' : HolType) → D ty' :=
+  fun n ty' => if h : n = name ∧ ty' = ty then cast (congrArg D h.2.symm) x else φ n ty'
+
+open Classical in
+theorem den_close (F : Frame) (name : OTName) (ty : HolType) (x : F.D ty) :
+    {Γ : List HolType} → {t : Term} → {τ : HolType} → (w : Wt Γ t τ) →
+    (ρ : EnvD F.D Γ) →
+    den F (gEnvAppend ρ (gEnvWith ty (Γ := []) x ())) (closeWt name ty w) =
+      den (F.setFvar (gFvUpdate F.fvar name ty x)) ρ w
+  | Γ, _, _, .fvar _ n tty _, ρ => by
+    simp only [closeWt]
+    split
+    · rename_i h
+      rw [den_termCast, den_wtCast]
+      simp only [den, Frame.setFvar, gFvUpdate, dite_eq_left h]
+      rw [gEnvGet_at_length Γ [] ty ρ x ()]
+    · rename_i h
+      rw [den_termCast]
+      simp only [den, Frame.setFvar, gFvUpdate, dite_eq_right h]
+  | Γ, _, _, .bvar _ i τ _ h, ρ => by
+    simp only [closeWt, den]
+    exact (gEnvGet_append_left Γ [ty] ρ (gEnvWith ty (Γ := []) x ()) i τ
+      (List.getElem?_eq_some_iff.mp h).1 _).trans (gEnvGet_proof_irrel ρ _ _)
+  | _, _, _, .const _ _ _ _ _, _ => rfl
+  | _, _, _, .app _ _ _ _ _ _ _ wf wa, ρ => by
+    simp only [closeWt, den]
+    rw [den_close F name ty x wf ρ, den_close F name ty x wa ρ]
+    rfl
+  | _, _, _, .abs _ _ bty _ _ _ wb, ρ => by
+    simp only [closeWt, den]
+    exact congrArg _ (funext fun v => den_close F name ty x wb (gEnvWith bty v ρ))
+
+open Classical in
+theorem den_fvFree (F : Frame) (name : OTName) (ty : HolType) (x : F.D ty) :
+    {Γ : List HolType} → {t : Term} → {τ : HolType} → (w : Wt Γ t τ) →
+    fvFree name ty t → (ρ : EnvD F.D Γ) →
+    den (F.setFvar (gFvUpdate F.fvar name ty x)) ρ w = den F ρ w
+  | _, _, _, .bvar _ _ _ _ _, _, _ => rfl
+  | _, _, _, .fvar _ _ _ _, hf, _ => by
+    simp only [fvFree, leafAll] at hf
+    simp only [den, Frame.setFvar, gFvUpdate, dite_eq_right hf]
+  | _, _, _, .const _ _ _ _ _, _, _ => rfl
+  | _, _, _, .app _ _ _ _ _ _ _ wf wa, hf, ρ => by
+    simp only [den]
+    rw [den_fvFree F name ty x wf hf.1 ρ, den_fvFree F name ty x wa hf.2 ρ]
+    rfl
+  | _, _, _, .abs _ _ bty _ _ _ wb, hf, ρ => by
+    simp only [den]
+    exact congrArg _ (funext fun v => den_fvFree F name ty x wb hf.2 (gEnvWith bty v ρ))
+
+/-- Type instantiation of a derivation, with no casts: substitution computes
+on arrows. -/
+def instWtR (σ : String → HolType) :
+    {Γ : List HolType} → {t : Term} → {ty : HolType} → Wt Γ t ty →
+      Wt (Γ.map (tySubst σ)) (tmTySubst σ t) (tySubst σ ty)
+  | _, _, _, .bvar _ i _ id h =>
+    .bvar _ i _ id (by rw [List.getElem?_map, h]; rfl)
+  | _, _, _, .fvar _ n _ id => .fvar _ n _ id
+  | _, _, _, .const _ n p _ id => .const _ n p _ id
+  | _, _, _, .app _ _ _ dom cod iArr id wf wa =>
+    .app _ _ _ (tySubst σ dom) (tySubst σ cod) iArr id (instWtR σ wf) (instWtR σ wa)
+  | _, _, _, .abs _ _ bty cod iArr id wb =>
+    .abs _ _ (tySubst σ bty) (tySubst σ cod) iArr id (instWtR σ wb)
+
+def gEnvInst {D : HolType → Type} (σ : String → HolType) :
+    (Γ : List HolType) → EnvD (fun ty => D (tySubst σ ty)) Γ → EnvD D (Γ.map (tySubst σ))
+  | [], _ => ()
+  | _ :: Γ, ρ => (ρ.1, gEnvInst σ Γ ρ.2)
+
+theorem gEnvGet_inst {D : HolType → Type} (σ : String → HolType) :
+    (Γ : List HolType) → (ρ : EnvD (fun ty => D (tySubst σ ty)) Γ) →
+    (i : Nat) → (ty : HolType) → (h : Γ[i]? = some ty) →
+    (h' : (Γ.map (tySubst σ))[i]? = some (tySubst σ ty)) →
+    gEnvGet (Γ.map (tySubst σ)) (gEnvInst σ Γ ρ) i (tySubst σ ty) h' =
+      gEnvGet (D := fun ty => D (tySubst σ ty)) Γ ρ i ty h
+  | [], _, _, _, h, _ => by simp at h
+  | a :: Γ, ρ, 0, ty, h, h' => by
+    have hty : a = ty := by simpa using h
+    subst hty
+    rfl
+  | _ :: Γ, ρ, i + 1, ty, h, h' =>
+    gEnvGet_inst σ Γ ρ.2 i ty (List.getElem?_cons_succ ▸ h) (List.getElem?_cons_succ ▸ h')
+
+/-- `⟦t[σ]⟧` in `F` is `⟦t⟧` in `F` reindexed by `σ`. -/
+theorem den_inst (F : Frame) (σ : String → HolType) :
+    {Γ : List HolType} → {t : Term} → {ty : HolType} → (w : Wt Γ t ty) →
+    (ρ : EnvD (F.reindex σ).D Γ) →
+    den F (gEnvInst σ Γ ρ) (instWtR σ w) = den (F.reindex σ) ρ w
+  | Γ, _, _, .bvar _ i ty _ h, ρ => gEnvGet_inst σ Γ ρ i ty h _
+  | _, _, _, .fvar _ _ _ _, _ => rfl
+  | _, _, _, .const _ _ _ _ _, _ => rfl
+  | _, _, _, .app _ _ _ _ _ _ _ wf wa, ρ => by
+    simp only [instWtR, den]
+    exact congr (congrArg (F.app _ _ _) (den_inst F σ wf ρ)) (den_inst F σ wa ρ)
+  | Γ, _, _, .abs _ _ bty _ _ _ wb, ρ => by
+    simp only [instWtR, den]
+    exact congrArg _ (funext fun v =>
+      den_inst F σ wb (gEnvWith (D := (F.reindex σ).D) bty v ρ))
+
 end PanZk.HolMeta
