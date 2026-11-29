@@ -5,8 +5,8 @@
 //! bench_fhe_active [--k 6144] [--n 5120] [--t 96] [--threads N] [--skip-online] [--out FILE]
 //! ```
 
-use dark_fhe_active::coheld::{self, BatchCtx, DecCtx, Fingerprint, FpKey, HeldKey, TAU};
-use dark_fhe_active::decrypt::{hint, ActivePlan};
+use dark_fhe_active::coheld::{self, hint, BatchCtx, DecCtx, Fingerprint, FpKey, HeldKey, TAU};
+use dark_fhe_active::decrypt::ActivePlan;
 use dark_fhe_active::wf::{self, WfParams, KEY_ROWS};
 use dark_fhe_active::wire;
 use dark_fhe_active::zq::{self, D_LWE5};
@@ -79,9 +79,7 @@ fn main() {
         let plan = ActivePlan::for_weight(&w, t * n, 1 << 10).expect("plan");
         let w_digest = weight_digest_i8(&w.w, w.k, w.n);
         let pair = seed(8);
-        let held = HeldKey { owner: 0, holder: 1, k, s: coheld::derived_key_component(&pair, 0, k), e: coheld::derived_error_component(&pair, 0, k) };
-        let (half, key_half_ms) = ms(|| held.key_share_half(&wf::expand_key_a(&seed(5))));
-        drop(half);
+        let (held, key_comp_ms) = ms(|| HeldKey::derive(&pair, 0, 1, &seed(10), k));
         let key = FpKey::derive(&seed(9), 0, &seed(10), &w_digest, k, n);
         let (fp, fp_ms) = ms(|| Fingerprint::build(&held, &key, &w));
         let (hint_u, hint_ms) = ms(|| hint(&s, &w));
@@ -89,11 +87,10 @@ fn main() {
         let dctx = DecCtx { batch: ctx, ct_digest: seed(12), w_digest };
         let a = expand_a5(&ctx.seed_a, 0, t);
         let x: Vec<u64> = zq::uniform_rows(&seed(13), b"x", &[], t, k);
-        let zero_x = vec![0u64; t * k];
         let e0 = coheld::noise_component(&pair, &ctx, 0, k);
         let e1 = coheld::noise_component(&seed(14), &ctx, 0, k);
-        let (body, body_ms) = ms(|| coheld::body_share(0, &ctx, &a, &s, k, plan.jr.delta(), [&x, &zero_x], [&e0, &e1]));
-        let (bh, body_half_ms) = ms(|| coheld::body_half(&fp, &key, &a, t, plan.jr.delta(), &x, &e0));
+        let (body, body_ms) = ms(|| coheld::body_share(0, &ctx, &a, &s, k, plan.jr.delta(), &x, [&e0, &e1]));
+        let (bh, body_half_ms) = ms(|| coheld::body_half(&fp, &key, &a, t, plan.jr.delta(), Some(&x), &e0));
         let (tag, body_tag_ms) = ms(|| zq::matmul(&body.body, t, k, &key.eta, TAU));
         assert_eq!((tag.len(), bh.len()), (t * TAU, t * TAU));
         let m0 = coheld::mask_component(&pair, &dctx, 0, n);
@@ -103,10 +100,10 @@ fn main() {
         let (dtag, dec_tag_ms) = ms(|| zq::matmul(&pd.d, t, n, &key.xi, TAU));
         assert_eq!((dtag.len(), dh.len()), (t * TAU, t * TAU));
         out += &format!(
-            ",\n\"offline\":{{\"coholder_key_share_half_ms\":{key_half_ms:.1},\"coholder_fingerprints_ms\":{fp_ms:.1},\"fingerprint_bytes\":{},\"owner_hint_ms\":{hint_ms:.1},\"owner_hint_bytes\":{},\"key_component_bytes\":{}}},\n\"online\":{{\"delta_bits\":{},\"flood_bound\":{},\"fail_log2\":{:.1},\"owner_body_share_ms\":{body_ms:.1},\"coholder_body_half_ms\":{body_half_ms:.1},\"coholder_body_tag_ms\":{body_tag_ms:.1},\"owner_partial_decryption_ms\":{partial_ms:.1},\"coholder_partial_half_ms\":{dec_half_ms:.1},\"coholder_partial_tag_ms\":{dec_tag_ms:.1},\"body_share_bytes\":{},\"partial_decryption_bytes\":{},\"half_bytes\":{}}}",
+            ",\n\"offline\":{{\"coholder_key_component_ms\":{key_comp_ms:.1},\"coholder_fingerprints_ms\":{fp_ms:.1},\"fingerprint_bytes\":{},\"owner_hint_ms\":{hint_ms:.1},\"owner_hint_bytes\":{},\"key_component_bytes_if_stored_as_trits\":{}}},\n\"online\":{{\"delta_bits\":{},\"flood_bound\":{},\"fail_log2\":{:.1},\"owner_body_share_ms\":{body_ms:.1},\"coholder_body_half_ms\":{body_half_ms:.1},\"coholder_body_tag_ms\":{body_tag_ms:.1},\"owner_partial_decryption_ms\":{partial_ms:.1},\"coholder_partial_half_ms\":{dec_half_ms:.1},\"coholder_partial_tag_ms\":{dec_tag_ms:.1},\"body_share_bytes\":{},\"partial_decryption_bytes\":{},\"half_bytes\":{}}}",
             fp.bytes(),
             4 * hint_u.len(),
-            5 * (D_LWE5 + KEY_ROWS) * k,
+            D_LWE5 * k,
             plan.jr.delta_bits,
             plan.flood_bound,
             plan.fail_log2,

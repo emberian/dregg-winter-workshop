@@ -2,9 +2,9 @@
 //! Arithmetic modulo `Q5` on row-major matrices, and the labelled streams every party derives its
 //! randomness from.
 
-pub use dark_pouw::bonsai_ternary_pouw::{D_LWE5, H5, Q5};
-use dark_pouw::par::par_chunks_mut;
-use dark_pouw::xof::{ds, Digest, FieldStream, Ts};
+pub use crate::bonsai_ternary_pouw::{D_LWE5, H5, Q5};
+use crate::par::par_chunks_mut;
+use crate::xof::{ds, Digest, FieldStream, Ts};
 
 #[inline(always)]
 pub fn add(a: u64, b: u64) -> u64 {
