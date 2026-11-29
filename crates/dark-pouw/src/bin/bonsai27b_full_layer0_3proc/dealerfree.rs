@@ -102,7 +102,7 @@ impl Party {
                 }
             } else {
                 let other = if me == a { b } else { a };
-                let seeds = if me == a { Seeds::A { own, with_h: pair[d], with_peer: pair[other] } } else { Seeds::B { own, with_h: pair[d], with_peer: pair[other] } };
+                let seeds = if me == a { Seeds::A { own, with_h: pair[d], with_peer: pair[other], mac_key_share: 0 } } else { Seeds::B { own, with_h: pair[d], with_peer: pair[other], mac_key_share: 0 } };
                 let mut ch = MeshChan { net: &mut self.net, ids };
                 match run_evaluator(&mut ch, &self.ggm, sh, base, m, seeds, self.checks.sacrifice) {
                     Ok(v) => shares.extend(v),

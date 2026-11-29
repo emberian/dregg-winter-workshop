@@ -35,8 +35,8 @@ fn main() {
     let json = arg("--json");
     let g = AesGgm::new();
     let shapes = [
-        ("quad256", Shape { k_bits: 8, frac_bits: 14, payload_len: 3 }),
-        ("exp4096", Shape { k_bits: 12, frac_bits: 10, payload_len: 3 }),
+        ("quad256", Shape { k_bits: 8, frac_bits: 14, payload_len: 3, mac_payload: false }),
+        ("exp4096", Shape { k_bits: 12, frac_bits: 10, payload_len: 3, mac_payload: false }),
     ];
     let mut rows = Vec::new();
     for (name, sh) in shapes {
@@ -68,7 +68,7 @@ fn main() {
         let helper_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
         // Dealer-free: three roles on three threads.
         let t = Instant::now();
-        let (oa, _ob, tr) = run_local(sh, 0, n, LocalSeeds { a: seed(b"bench/A"), b: seed(b"bench/B"), ah: seed(b"bench/AH"), bh: seed(b"bench/BH"), ab: seed(b"bench/AB") });
+        let (oa, _ob, tr) = run_local(sh, 0, n, LocalSeeds { a: seed(b"bench/A"), b: seed(b"bench/B"), ah: seed(b"bench/AH"), bh: seed(b"bench/BH"), ab: seed(b"bench/AB"), ka: 0, kb: 0 });
         let dkg_ms = t.elapsed().as_secs_f64() * 1e3;
         assert_eq!(oa.len(), n);
         let per = |b: u64| b as f64 / n as f64;

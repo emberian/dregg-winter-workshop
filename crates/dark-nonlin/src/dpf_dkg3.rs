@@ -60,12 +60,20 @@ pub trait Chan3 {
 pub struct Shape {
     pub k_bits: usize,
     pub frac_bits: usize,
+    /// Payload `(1, r_low, ..., r_low^d)` length `d + 1`.
     pub payload_len: usize,
+    /// Append `k (1, r_low, ..., r_low^d)` to the payload, `k` additively shared by the evaluators
+    /// (`Seeds::*::mac_key_share`): a MAC-carrying payload of length `2 (d + 1)`.
+    pub mac_payload: bool,
 }
 
 impl Shape {
     pub fn of(t: &VecSplineTable) -> Self {
-        Self { k_bits: t.k_bits, frac_bits: t.frac_bits, payload_len: t.payload_len() }
+        Self { k_bits: t.k_bits, frac_bits: t.frac_bits, payload_len: t.payload_len(), mac_payload: false }
+    }
+    /// Payload length of the generated keys.
+    pub fn key_payload_len(&self) -> usize {
+        if self.mac_payload { 2 * self.payload_len } else { self.payload_len }
     }
     pub fn ring_bits(&self) -> usize {
         self.k_bits + self.frac_bits
@@ -76,9 +84,10 @@ impl Shape {
     fn degree(&self) -> usize {
         self.payload_len - 1
     }
-    /// Bits that need `Fp61` arithmetic shares: `r_low` and the leaf-slot bits of `alpha`.
+    /// Bits that need `Fp61` arithmetic shares: all of them (`r_low`, the leaf-slot bits, and the `Fp61` share of
+    /// `u0 = r_low - 2^F alpha` in [`GateShare::r_fp`]).
     fn fp_bits(&self) -> usize {
-        self.frac_bits + VDPF_LEAF_BITS
+        self.ring_bits()
     }
     fn check(&self) {
         assert!(self.k_bits >= VDPF_LEAF_BITS && self.k_bits <= 20 && self.ring_bits() <= 32);
@@ -86,7 +95,7 @@ impl Shape {
     }
     /// `OLE` dimensions per gate, in protocol order.
     fn ole_dims(&self) -> Vec<(usize, usize)> {
-        let (l, d) = (self.payload_len, self.degree());
+        let (l, d, le) = (self.payload_len, self.degree(), self.key_payload_len());
         let mut v = Vec::new();
         for m in 2..=d {
             for _ in 1..m {
@@ -95,10 +104,14 @@ impl Shape {
         }
         v.extend(std::iter::repeat((1, 1)).take(6)); // b0 b1, b0 b2, b1 b2
         v.extend(std::iter::repeat((1, 1)).take(2)); // (b0 b1) b2
-        v.push((S, l));
-        v.push((l, S));
-        v.push((1, S * l));
-        v.push((S * l, 1));
+        if self.mac_payload {
+            v.push((1, l)); // k_A (x) beta_B
+            v.push((l, 1)); // beta_A (x) k_B
+        }
+        v.push((S, le));
+        v.push((le, S));
+        v.push((1, S * le));
+        v.push((S * le, 1));
         v
     }
 }
@@ -107,8 +120,8 @@ impl Shape {
 /// hold; it fixes the sacrifice challenges); `H` holds its two pair seeds.
 #[derive(Clone, Copy)]
 pub enum Seeds {
-    A { own: [u8; 32], with_h: [u8; 32], with_peer: [u8; 32] },
-    B { own: [u8; 32], with_h: [u8; 32], with_peer: [u8; 32] },
+    A { own: [u8; 32], with_h: [u8; 32], with_peer: [u8; 32], mac_key_share: u64 },
+    B { own: [u8; 32], with_h: [u8; 32], with_peer: [u8; 32], mac_key_share: u64 },
     H { with_a: [u8; 32], with_b: [u8; 32] },
 }
 
@@ -117,6 +130,8 @@ pub enum Seeds {
 pub struct GateShare {
     pub key: VdpfKey,
     pub r_share: u32,
+    /// `Fp61` share of the signed integer `u0 = r_low - 2^F alpha` (`|u0| < 2^R`, `u0 = r mod 2^R`).
+    pub r_fp: u64,
 }
 
 // ------------------------------------------------------------------------------------------------------
@@ -606,14 +621,15 @@ fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64) ->
 /// against.
 pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n: usize, seeds: Seeds, check: bool) -> Result<Vec<GateShare>, DkgAbort> {
     sh.check();
-    let (is_a, own, with_h, with_peer) = match seeds {
-        Seeds::A { own, with_h, with_peer } => (true, own, with_h, with_peer),
-        Seeds::B { own, with_h, with_peer } => (false, own, with_h, with_peer),
+    let (is_a, own, with_h, with_peer, kshare) = match seeds {
+        Seeds::A { own, with_h, with_peer, mac_key_share } => (true, own, with_h, with_peer, mac_key_share),
+        Seeds::B { own, with_h, with_peer, mac_key_share } => (false, own, with_h, with_peer, mac_key_share),
         Seeds::H { .. } => panic!("run_helper serves the helper role"),
     };
     let pk = PairKeys::new(&with_h);
     let own_key = derive_key(&own, "own");
     let (r, f, l, depth, deg) = (sh.ring_bits(), sh.frac_bits, sh.payload_len, sh.depth(), sh.degree());
+    let le = sh.key_payload_len();
 
     // Commodity material: local half from the pair seed, the rest from H.
     let from_h = chan.recv(ROLE_H);
@@ -697,6 +713,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     let arithfp = |gi: usize, i: usize| fp61_sub(bits[gi][i] as u64, fp61_add(bfp[gi][i], bfp[gi][i]));
     let rmask: u128 = (1u128 << r) - 1;
     let mut r_share = Vec::with_capacity(n);
+    let mut r_fp = Vec::with_capacity(n);
     let mut lpow: Vec<Vec<u64>> = Vec::with_capacity(n);
     let mut slot_bits: Vec<[u64; 3]> = Vec::with_capacity(n);
     for gi in 0..n {
@@ -712,6 +729,11 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
         for i in 0..f {
             lv = fp61_add(lv, fp61_mul(arithfp(gi, i), 1u64 << i));
         }
+        let mut u0 = lv;
+        for j in 0..sh.k_bits {
+            u0 = fp61_sub(u0, fp61_mul(arithfp(gi, f + j), 1u64 << (f + j)));
+        }
+        r_fp.push(u0);
         let mut pw = vec![1u64; deg + 1];
         for m in 1..=deg {
             pw[m] = fp61_mul(pw[m - 1], lv);
@@ -769,16 +791,27 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     }
 
     // 3. Triple product b0 b1 b2 = p01 * b2.
+    // (and, for a MAC-carrying payload, k beta = k_A beta_A + k_B beta_B + OLE(k_A, beta_B) + OLE(beta_A, k_B)).
+    let per3 = if sh.mac_payload { 4 } else { 2 };
     let mut items = Vec::new();
     for gi in 0..n {
         let (p01, b2) = (mono[gi][3], mono[gi][4]);
         items.push((gi, n_pow + 6, vec![if is_a { p01 } else { b2 }]));
         items.push((gi, n_pow + 7, vec![if is_a { b2 } else { p01 }]));
+        if sh.mac_payload {
+            items.push((gi, n_pow + 8, if is_a { vec![kshare] } else { beta[gi].clone() }));
+            items.push((gi, n_pow + 9, if is_a { beta[gi].clone() } else { vec![kshare] }));
+        }
     }
     let res = ev.oles(chan, &items);
     for gi in 0..n {
+        let rr = &res[per3 * gi..per3 * (gi + 1)];
         let (p01, b2) = (mono[gi][3], mono[gi][4]);
-        mono[gi][7] = fp61_add(fp61_mul(p01, b2), fp61_add(res[2 * gi][0], res[2 * gi + 1][0]));
+        mono[gi][7] = fp61_add(fp61_mul(p01, b2), fp61_add(rr[0][0], rr[1][0]));
+        if sh.mac_payload {
+            let kb: Vec<u64> = (0..l).map(|m| fp61_add(fp61_mul(kshare, beta[gi][m]), fp61_add(rr[2][m], rr[3][m]))).collect();
+            beta[gi].extend(kb);
+        }
     }
     // One-hot over the leaf slots: e[s] = prod_i (s_i ? b_i : 1 - b_i), expanded over the monomials.
     let onehot: Vec<[u64; S]> = (0..n)
@@ -809,7 +842,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
         .collect();
 
     // 4. T0 = onehot (x) beta.
-    let o_t0 = n_pow + 8;
+    let o_t0 = n_pow + 8 + if sh.mac_payload { 2 } else { 0 };
     let mut items = Vec::new();
     for gi in 0..n {
         if is_a {
@@ -824,12 +857,12 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     let t0: Vec<Vec<u64>> = (0..n)
         .map(|gi| {
             let (r1, r2) = (&res[2 * gi], &res[2 * gi + 1]);
-            (0..S * l)
+            (0..S * le)
                 .map(|idx| {
-                    let (s, m) = (idx / l, idx % l);
+                    let (s, m) = (idx / le, idx % le);
                     // r1: (S x L) outer product e_A (x) beta_B; r2: (L x S) beta_A (x) e_B.
                     let local = fp61_mul(onehot[gi][s], beta[gi][m]);
-                    fp61_add(local, fp61_add(r1[s * l + m], r2[m * S + s]))
+                    fp61_add(local, fp61_add(r1[s * le + m], r2[m * S + s]))
                 })
                 .collect()
         })
@@ -917,7 +950,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     }
 
     // 6. Leaf: aggregates of leaf words and control bits, then cw = sigma * (T0 -+ C).
-    let nw = S * l;
+    let nw = S * le;
     let mut w_share: Vec<Vec<u64>> = Vec::with_capacity(n);
     let mut sigma: Vec<u64> = Vec::with_capacity(n);
     let mut blk = Vec::new();
@@ -945,7 +978,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
         w_share.push((0..nw).map(|i| if is_a { fp61_sub(t0[gi][i], c[i]) } else { fp61_add(t0[gi][i], c[i]) }).collect());
         sigma.push(if is_a { tau } else { fp61_sub(0, tau) });
     }
-    let o_sw = n_pow + 10;
+    let o_sw = o_t0 + 2;
     let mut items = Vec::new();
     for gi in 0..n {
         if is_a {
@@ -975,7 +1008,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
             GateShare {
                 key: VdpfKey {
                     domain_bits: sh.k_bits,
-                    payload_len: l,
+                    payload_len: le,
                     party: if is_a { 0 } else { 1 },
                     root_seed: roots[gi],
                     s_cw: s_cw[gi].clone(),
@@ -983,6 +1016,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
                     leaf_cw,
                 },
                 r_share: r_share[gi],
+                r_fp: r_fp[gi],
             }
         })
         .collect())
@@ -1052,6 +1086,9 @@ pub struct LocalSeeds {
     pub ah: [u8; 32],
     pub bh: [u8; 32],
     pub ab: [u8; 32],
+    /// Evaluators' shares of the payload MAC key (used only with `Shape::mac_payload`).
+    pub ka: u64,
+    pub kb: u64,
 }
 
 /// Run all three roles on threads. Returns `(A's result, B's result, traffic per role)`. `check` enables the
@@ -1061,11 +1098,11 @@ pub fn run_local_with(sh: Shape, base: u64, n: usize, sd: LocalSeeds, check: boo
     let [mut ca, mut cb, mut chh] = mem_mesh();
     std::thread::scope(|s| {
         let ta = s.spawn(move || {
-            let out = run_evaluator(&mut ca, &AesGgm::new(), sh, base, n, Seeds::A { own: sd.a, with_h: sd.ah, with_peer: sd.ab }, check);
+            let out = run_evaluator(&mut ca, &AesGgm::new(), sh, base, n, Seeds::A { own: sd.a, with_h: sd.ah, with_peer: sd.ab, mac_key_share: sd.ka }, check);
             (out, ca.traffic)
         });
         let tb = s.spawn(move || {
-            let out = run_evaluator(&mut cb, &AesGgm::new(), sh, base, n, Seeds::B { own: sd.b, with_h: sd.bh, with_peer: sd.ab }, check);
+            let out = run_evaluator(&mut cb, &AesGgm::new(), sh, base, n, Seeds::B { own: sd.b, with_h: sd.bh, with_peer: sd.ab, mac_key_share: sd.kb }, check);
             (out, cb.traffic)
         });
         let th = s.spawn(move || {
@@ -1110,14 +1147,14 @@ mod tests {
             turboshake256(&[tag, i], 0x1F, &mut s);
             s
         };
-        LocalSeeds { a: mk(1), b: mk(2), ah: mk(3), bh: mk(4), ab: mk(5) }
+        LocalSeeds { a: mk(1), b: mk(2), ah: mk(3), bh: mk(4), ab: mk(5), ka: 0x1234_5678_9abc, kb: 0x0fed_cba9_8765 }
     }
 
     const SHAPES: [Shape; 4] = [
-        Shape { k_bits: 8, frac_bits: 14, payload_len: 3 },  // quad256 (every 3-proc table but exp)
-        Shape { k_bits: 12, frac_bits: 10, payload_len: 3 }, // the 3-proc exp table
-        Shape { k_bits: 6, frac_bits: 12, payload_len: 4 },  // cubic64
-        Shape { k_bits: 3, frac_bits: 4, payload_len: 2 },   // depth 0: the leaf alone
+        Shape { k_bits: 8, frac_bits: 14, payload_len: 3, mac_payload: false },  // quad256 (every 3-proc table but exp)
+        Shape { k_bits: 12, frac_bits: 10, payload_len: 3, mac_payload: false }, // the 3-proc exp table
+        Shape { k_bits: 6, frac_bits: 12, payload_len: 4, mac_payload: false },  // cubic64
+        Shape { k_bits: 3, frac_bits: 4, payload_len: 2, mac_payload: false },   // depth 0: the leaf alone
     ];
 
     #[test]
@@ -1170,6 +1207,78 @@ mod tests {
                 assert_eq!(((b as i64) * (1 << f) + dx).rem_euclid(1 << rbits) as u64, x);
                 assert_eq!(fp61_add(ya, yb), t.eval_bucket_fp61(b, dx), "table {ti} gate {gi}");
             }
+        }
+    }
+
+    /// `r_fp` reconstructs the signed integer `u0 = r_low - 2^F alpha`, which is the mask mod `2^R` and below
+    /// `2^R` in absolute value, so `u0 + 2^R u_hi` has low `R` bits equal to the mask.
+    #[test]
+    fn r_fp_is_the_mask_as_a_signed_integer() {
+        for (si, &sh) in SHAPES.iter().enumerate() {
+            let (oa, ob, _) = run_local(sh, 5, 32, seeds(40 + si as u8));
+            let rmask = (1i128 << sh.ring_bits()) - 1;
+            for gi in 0..32 {
+                let u = fp61_add(oa[gi].r_fp, ob[gi].r_fp);
+                let u0: i128 = if u > P61 / 2 { u as i128 - P61 as i128 } else { u as i128 };
+                assert!(u0.abs() < 1i128 << sh.ring_bits(), "shape {sh:?} gate {gi}");
+                let r = (oa[gi].r_share as i128 + ob[gi].r_share as i128) & rmask;
+                assert_eq!(u0 & rmask, r, "shape {sh:?} gate {gi}");
+            }
+        }
+    }
+
+    /// MAC-carrying payload: the keys equal the dealer's keys for payload `(beta, k beta)` with `k = k_A + k_B`.
+    /// Tooth: a helper that corrupts B's share of one `k beta` cross term is rejected by the sacrifice; with the
+    /// sacrifice off the keys still pass the one-hot test but the second payload half is no longer `k beta`.
+    #[test]
+    fn mac_payload_keys_and_tooth() {
+        use crate::aes_ggm::vdpf_gen;
+        let g = AesGgm::new();
+        for &base_sh in &SHAPES[..3] {
+            let sh = Shape { mac_payload: true, ..base_sh };
+            let sd = seeds(50);
+            let k = fp61_add(sd.ka, sd.kb);
+            let (oa, ob, _) = run_local(sh, 9, 16, sd);
+            let rmask = (1u64 << sh.ring_bits()) - 1;
+            let kk = 1usize << sh.k_bits;
+            for gi in 0..16 {
+                let r = (oa[gi].r_share as u64 + ob[gi].r_share as u64) & rmask;
+                let alpha = (kk - (r >> sh.frac_bits) as usize) & (kk - 1);
+                let r_low = r & ((1 << sh.frac_bits) - 1);
+                let mut beta = vec![1u64; sh.payload_len];
+                for m in 1..beta.len() {
+                    beta[m] = fp61_mul(beta[m - 1], r_low);
+                }
+                let kb: Vec<u64> = beta.iter().map(|&b| fp61_mul(k, b)).collect();
+                beta.extend(kb);
+                let (k0, k1) = vdpf_gen(&g, sh.k_bits, alpha, &beta, oa[gi].key.root_seed, ob[gi].key.root_seed);
+                assert_eq!((&oa[gi].key, &ob[gi].key), (&k0, &k1), "shape {sh:?} gate {gi}");
+            }
+        }
+        let sh = Shape { mac_payload: true, ..SHAPES[0] };
+        let n = 3;
+        let cheat = |to_b: &mut Vec<u8>| {
+            let (per, _) = helper_layout_b(&sh, 0);
+            let n_pow = sh.degree() * (sh.degree() - 1) / 2;
+            // 1 x 1 OLEs before the k (x) beta block, each followed by its shadow.
+            let o = per + helper_offset_b_bit_product(&sh, sh.ring_bits()) + 16 * (n_pow + 8) + 8;
+            let v = fp61_add(u64::from_le_bytes(to_b[o..o + 8].try_into().unwrap()), 1);
+            to_b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let (ra, rb, _) = run_local_with(sh, 0, n, seeds(51), true, Some(&mut |_: &mut Vec<u8>, b: &mut Vec<u8>| cheat(b)));
+        assert_eq!((ra.err(), rb.err()), (Some(DkgAbort), Some(DkgAbort)));
+        let sd = seeds(51);
+        let k = fp61_add(sd.ka, sd.kb);
+        let (wa, wb, _) = run_local_with(sh, 0, n, sd, false, Some(&mut |_: &mut Vec<u8>, b: &mut Vec<u8>| cheat(b)));
+        let (wa, wb) = (wa.unwrap(), wb.unwrap());
+        let kk = 1usize << sh.k_bits;
+        let l = sh.payload_len;
+        for gi in 0..n {
+            let full = sum_full(&g, &wa[gi], &wb[gi]);
+            let alpha = (0..kk).find(|&x| full[x] != 0).unwrap();
+            assert_eq!(full[..kk].iter().filter(|&&v| v != 0).count(), 1);
+            let ok = (0..l).all(|m| full[(l + m) * kk + alpha] == fp61_mul(k, full[m * kk + alpha]));
+            assert_eq!(ok, gi != 1, "gate {gi}");
         }
     }
 
