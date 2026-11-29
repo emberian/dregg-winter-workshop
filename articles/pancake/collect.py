@@ -2,6 +2,7 @@
 """Collect the OpenTheory articles of some HOL4 theories and all their ancestors.
 
 usage: collect.py OUTDIR ROOT_THEORY... -- TREE...
+       collect.py --plan ROOT_THEORY... -- TREE...
 
 Each TREE is a built HOL4 or CakeML source tree (logging kernel).  Every
 <thy>Theory.dat found under the trees gives the theory's directory and its
@@ -12,6 +13,10 @@ link them in) and MANIFEST.tsv (theory, tree-relative path, lines, sha256 of
 the uncompressed article).  Theories without an article (the primitive theory
 min, and any theory the logging kernel did not log) are listed in MISSING, and
 on stderr; nothing is invented for them.
+
+With --plan nothing is written: each theory of the closure that has a script
+is printed as "<directory> <theory>", parents first, for building its article
+(Holmake <theory>.ot.art in that directory).
 """
 import hashlib
 import lzma
@@ -81,9 +86,14 @@ def main(argv):
         sys.exit(__doc__)
     i = argv.index('--')
     out, roots, trees = argv[1], argv[2:i], argv[i + 1:]
-    os.makedirs(out, exist_ok=True)
     thys = index(trees)
     order = closure(thys, roots)
+    if out == '--plan':
+        for t in order:
+            if t not in PRIMITIVE:
+                print(thys[t][0], t)
+        return
+    os.makedirs(out, exist_ok=True)
     names, manifest, missing = [], [], []
     for t in order:
         if t in PRIMITIVE:
