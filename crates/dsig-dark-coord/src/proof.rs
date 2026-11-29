@@ -13,7 +13,8 @@ use crate::{Digest, Error};
 use dsig_field::ext5::dot_base;
 use dsig_field::keccak::{DIGEST_BYTES, hash_node};
 use dsig_field::poly::{eq_eval, eq_table, fold, horner};
-use dsig_field::sumcheck::quadratic_message;
+use dsig_field::libra::{self, LibraMask, LibraRounds};
+use dsig_field::sumcheck::{quadratic_message, reduce_round};
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript, par};
 use dsig_whir::domain::{
@@ -408,20 +409,6 @@ fn libra2_avg_point(n_w: usize, l: usize, corner: Fp) -> Vec<Ext5> {
     }
     pt.resize(n_w, Ext5::ONE);
     pt
-}
-
-/// Interpolate `h(X)` of degree `<= 3` from `[h(0), h(1), h(2), h(3)]` at `r`.
-fn interp_deg3(y: [Ext5; 4], r: Ext5) -> Ext5 {
-    let inv2 = Fp::TWO.inverse();
-    let inv6 = Fp::new(6).inverse();
-    let d0 = y[0];
-    let d1 = y[1] - y[0];
-    let d2 = y[2] - y[1] - d1;
-    let d3 = y[3] - y[2] - (y[2] - y[1]) - d2;
-    let t1 = r;
-    let t2 = r * (r - Ext5::ONE) * inv2;
-    let t3 = r * (r - Ext5::ONE) * (r - Ext5::from_base(Fp::TWO)) * inv6;
-    d0 + d1 * t1 + d2 * t2 + d3 * t3
 }
 
 /// Build inner Spartan sumcheck weight vector `K in Ext5^{2^n_w}` and scalar target.
@@ -850,10 +837,9 @@ pub(crate) fn verify(rel: &impl Relation, p: &Proof) -> Result<(), Error> {
     let mut claim1 = rho1 * p.s_g1;
     let mut r_m = Vec::with_capacity(lay.n_row);
     for &[h0, h2, h3] in &p.sc1_rounds {
-        let h1 = claim1 - h0;
         fs.absorb_ext(b"sc1", &[h0, h2, h3]);
         let rk = fs.challenge_ext();
-        claim1 = interp_deg3([h0, h1, h2, h3], rk);
+        claim1 = reduce_round(claim1, &[h0, h2, h3], 3, rk).expect("a round has three values");
         r_m.push(rk);
     }
     fs.absorb_ext(b"v_lro", &p.v_lro);
@@ -872,10 +858,9 @@ pub(crate) fn verify(rel: &impl Relation, p: &Proof) -> Result<(), Error> {
     let mut claim2 = target2 + rho2 * s_g2;
     let mut r_w = Vec::with_capacity(lay.n_w);
     for &[h0, h2, h3] in &p.sc2_rounds {
-        let h1 = claim2 - h0;
         fs.absorb_ext(b"sc2", &[h0, h2, h3]);
         let rk = fs.challenge_ext();
-        claim2 = interp_deg3([h0, h1, h2, h3], rk);
+        claim2 = reduce_round(claim2, &[h0, h2, h3], 3, rk).expect("a round has three values");
         r_w.push(rk);
     }
     fs.absorb_ext(b"w_eval", &[p.w_eval]);
@@ -1237,40 +1222,43 @@ fn fill_random_blinds_mpc(lay: &Layout, mut w: Vec<Shares<Fp>>, c: &mut impl Phy
     w
 }
 
-fn libra1_sum_share(lay: &Layout, w_share: &[Fp]) -> Ext5 {
-    let scale = Fp::new(1u64 << (lay.n_row - 1));
-    let mut acc = Ext5::ZERO;
-    for k in 0..lay.n_row {
-        for l in 0..5 {
-            let b = lay.libra1_start + (5 * k + l) * 4;
-            acc += ext_basis(l) * (scale * (w_share[b] + w_share[b + 3]));
-        }
-    }
-    acc
+/// A Libra mask whose round `t` is the `ell = 2` power mask with `E` cells
+/// `sum_l X^l cells_of(t, l)`, read from (a share of) the witness tape.
+struct QuadCellMask<C> {
+    rounds: usize,
+    cells_of: C,
 }
 
-fn libra_round_eval_share(m: usize, k: usize, r_prev: &[Ext5], cells_of: impl Fn(usize, usize) -> [Fp; 4]) -> [Ext5; 3] {
-    let mut prefix = Ext5::ZERO;
-    for (t, &rt) in r_prev.iter().enumerate() {
-        for l in 0..5 {
-            prefix += ext_basis(l) * eval_quad_cell(cells_of(t, l), rt);
-        }
+impl<C: Fn(usize, usize) -> [Fp; 4]> LibraMask<Ext5> for QuadCellMask<C> {
+    fn rounds(&self) -> usize {
+        self.rounds
     }
-    let mut tail = Ext5::ZERO;
-    for t in (k + 1)..m {
-        for l in 0..5 {
-            let c = cells_of(t, l);
-            tail += ext_basis(l) * (c[0] + c[3]);
-        }
+
+    fn eval(&self, t: usize, y: Ext5) -> Ext5 {
+        (0..5).map(|l| ext_basis(l) * eval_quad_cell((self.cells_of)(t, l), y)).sum()
     }
-    let s_main = Fp::new(1u64 << (m - 1 - k));
-    let s_tail = if k + 1 < m { Fp::new(1u64 << (m - 2 - k)) } else { Fp::ZERO };
-    let base = prefix * s_main + tail * s_tail;
-    [Fp::ZERO, Fp::TWO, Fp::new(3)].map(|xv| {
-        let x = Ext5::from_base(xv);
-        let gk: Ext5 = (0..5).map(|l| ext_basis(l) * eval_quad_cell(cells_of(k, l), x)).sum();
-        base + gk * s_main
+}
+
+/// `S_G` of the stage-1 mask, on one share of the tape.
+fn libra1_sum_share(lay: &Layout, w_share: &[Fp]) -> Ext5 {
+    libra::mask_sum(&QuadCellMask {
+        rounds: lay.n_row,
+        cells_of: |k: usize, l: usize| {
+            let b = lay.libra1_start + (5 * k + l) * 4;
+            array::from_fn(|c| w_share[b + c])
+        },
     })
+}
+
+/// The mask's round-`k` term at `X = 0, 2, 3` after the challenges `r_prev`, on one share.
+fn libra_round_eval_share(m: usize, k: usize, r_prev: &[Ext5], cells_of: impl Fn(usize, usize) -> [Fp; 4]) -> [Ext5; 3] {
+    assert_eq!(r_prev.len(), k);
+    let mask = QuadCellMask { rounds: m, cells_of };
+    let mut rounds = LibraRounds::new(&mask);
+    for &r in r_prev {
+        rounds.bind(&mask, r);
+    }
+    [0u64, 2, 3].map(|x| rounds.round_value(&mask, Ext5::from_u64(x)))
 }
 
 fn extrap_quad(a0: Ext5, a1: Ext5) -> [Ext5; 3] {
@@ -1518,10 +1506,9 @@ fn prove_core<L: Channels>(
         };
         let msg_v = sum_exts(&mut mode, (0..3).map(|c| f_loc[c] + rho1 * g_loc[c]).collect())?;
         let msg = [msg_v[0], msg_v[1], msg_v[2]];
-        let h1 = claim1 - msg[0];
         fs.absorb_ext(b"sc1", &msg);
         let rk = fs.challenge_ext();
-        claim1 = interp_deg3([msg[0], h1, msg[1], msg[2]], rk);
+        claim1 = reduce_round(claim1, &msg, 3, rk).expect("a round has three values");
         sc1_rounds.push(msg);
         r_m.push(rk);
         eq_t = fold(&eq_t, rk);
@@ -1665,10 +1652,9 @@ fn finish_inner_and_whir<L: Channels>(
         });
         let msg_v = sum_exts(&mut mode, (0..3).map(|c| f_loc[c] + rho2 * g_loc[c]).collect())?;
         let msg = [msg_v[0], msg_v[1], msg_v[2]];
-        let h1 = claim2 - msg[0];
         fs.absorb_ext(b"sc2", &msg);
         let rk = fs.challenge_ext();
-        claim2 = interp_deg3([msg[0], h1, msg[1], msg[2]], rk);
+        claim2 = reduce_round(claim2, &msg, 3, rk).expect("a round has three values");
         sc2_rounds.push(msg);
         r_w.push(rk);
         kv = fold(&kv, rk);
