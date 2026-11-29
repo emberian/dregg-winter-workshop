@@ -53,7 +53,7 @@ Open issues:
 - The message window of the distributed decryption is a constant, not a runtime range proof.
 - The `DPF` check verifies only that the two evaluated vectors sum to `1`; it does not verify a unit vector at the right position.
 - MACs cover only the spline zero-checks; `RMSNorm` squares, the Hadamard step, rescales, encryption and decryption are unauthenticated.
-- The worst-case noise bound (`tier1_6plane_rns_zero_worstcase_failure_k4096`) covers single-key encryption with `|e| <= 1` and `INT8` plaintexts. In the 3-custodian path the summed noise is in `[-3, 3]` and plaintexts are `Q10`; correctness here is observed, not worst-case.
+- The worst-case noise bound (`tier1_6plane_rns_zero_worstcase_failure_k4096`) covers single-key encryption with `|e| <= 1` and `INT8` plaintexts. For the 3-custodian path (`|e| <= 3`), `lean/Hfhss/ThreeCustodianNoise.lean` proves the joint rounding exact for every dealer pad when `3 * 127 * K < Delta / 4`, i.e. `K <= 688` at `Delta = 2^20`, and refutes it at `K = 689` with a concrete noise vector. The gate/up (`K = 1024`) and down (`K = 3584`) projections are therefore not worst-case correct; they rely on the `2^-64` Hoeffding guard. `Delta = 2^21` / `2^23` would cover them, with message windows `+-20,874,497` / `+-5,218,624` that no range proof enforces (`notes/dealer-free-3custodian.md`).
 - The `GGM` tree of the `DPF` uses `TurboSHAKE128`; the mask and challenge streams use `TurboSHAKE256`.
 
 ## 3. Results: subring-RLWE path (`qwen35_dark_pouw_e2e.json`)
