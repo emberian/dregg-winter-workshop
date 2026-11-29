@@ -57,6 +57,7 @@ import Dsig.Crypto.BitzMaskedRound
 import Dsig.Crypto.ZkSumcheckChar2
 import Dsig.Crypto.BitzZkGkr
 import Dsig.Crypto.BitzZkGkrCompose
+import Dsig.Crypto.BitzZkLeaf
 import Dsig.Crypto.OuterWrap
 import Dsig.Attacks.PaperAttacksAndDefenses
 import Dsig.Ir.LogUpBridge
