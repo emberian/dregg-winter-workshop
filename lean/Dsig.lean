@@ -27,6 +27,7 @@ import Dsig.DarkCoord.ClearingR1csEmit
 import Dsig.Crypto.StraightLineExtractor
 import Dsig.Crypto.AkitaLatticePcs
 import Dsig.Crypto.HalfDimRingSwitch
+import Dsig.Crypto.BitzMaskedRound
 import Dsig.Attacks.PaperAttacksAndDefenses
 import Dsig.Ir.LogUpBridge
 import Dsig.Ir.UnifiedSatAndDcbor
