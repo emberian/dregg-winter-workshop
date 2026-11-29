@@ -1,4 +1,5 @@
 import PanZk.HolMeta.Commands
+import PanZk.HolMeta.SatClass
 
 /-!
 What a checked article proves.
@@ -6,9 +7,9 @@ What a checked article proves.
 `checkText_derivable`: when `checkText` accepts an article, the erased
 sequent of every exported theorem is derivable,
 by the ten rules, from the sequents of the axioms and definitions the theorem
-records. `checkText_sound` composes that with `deriv_sound`: the sequent
-holds in every model of a closed class whose members satisfy those axioms
-and definitions.
+records. `checkText_sat` composes that with soundness: the sequent holds in
+every standard model that satisfies those axioms and definitions at every
+type instance. `checkText_sound` is the same for an arbitrary closed class.
 -/
 
 namespace PanZk.HolMeta
@@ -127,6 +128,15 @@ theorem checkText_sound {text : String} {r : Report}
     (hax : ∀ M, C.mem M → ∀ hs c, (hs, c) ∈ thAxs th.axioms th.defs → SeqTrue M hs c) :
     ∀ M, C.mem M → SeqTrue M (th.hyps.map eraseTm) (eraseTm th.concl) :=
   deriv_sound C hax (checkText_derivable h th hth)
+
+/-- Every theorem an accepted article exports holds in every standard model
+that satisfies the theorem's recorded axioms and definitions at every type
+instance. Nothing is assumed about a class of models. -/
+theorem checkText_sat {text : String} {r : Report} (h : checkText text = .ok r)
+    {th : Thm} (hth : th ∈ r.exports) (M : Model)
+    (hM : Sat (thAxs th.axioms th.defs) M) :
+    SeqTrue M (th.hyps.map eraseTm) (eraseTm th.concl) :=
+  deriv_sound_sat (checkText_derivable h th hth) M hM
 
 /-- An exported theorem with no axioms and no definitions holds in every
 standard model. -/
