@@ -53,9 +53,10 @@
 //! reports and checks, so adding a site to an open file fails the gate.
 //!
 //! Known blind spots (the gate is a tripwire over syntax, not a type checker): a relation that
-//! exists only as specialized prover arithmetic, with no expression, row or closure value (the
-//! GF(2) wiring sumcheck of `dsig-agg/src/wiring.rs`, inventory M17), has no shape to find and is
-//! tracked in the inventory only; a builder reached only through a function in another file and
+//! exists only as specialized prover arithmetic, with no expression, row or closure value, has no
+//! shape to find and can be tracked in the inventory only (the GF(2) wiring sumcheck of
+//! `dsig-agg/src/wiring.rs`, inventory M17, was one until it read its equations from the pinned
+//! `wots_merkle_wiring` descriptor); a builder reached only through a function in another file and
 //! method calls on its result, without naming the type, is seen at the function's definition, not
 //! at the call; a row type whose index or coefficient is a type the gate cannot identify as an
 //! integer or a field element is not a sparse form.
