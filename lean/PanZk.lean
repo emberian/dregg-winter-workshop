@@ -14,3 +14,6 @@ import PanZk.HolMeta.Rules
 import PanZk.Pancake.Vector
 import PanZk.Pancake.Pan
 import PanZk.Pancake.Compile
+import PanZk.Compile.FragmentSim
+import PanZk.Compile.Recognize
+import PanZk.Compile.Tooth
