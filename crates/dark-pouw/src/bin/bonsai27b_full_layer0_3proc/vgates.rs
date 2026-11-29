@@ -80,6 +80,52 @@ pub(super) fn adjacent_discrepancy(t: &VecSplineTable) -> u64 {
     (worst * (1.0 + 1e-9)) as u64 + (1 << 12)
 }
 
+fn coin_hash(seed: &[u8; 32]) -> [u8; 32] {
+    let mut h = [0u8; 32];
+    turboshake128(&[b"bonsai3proc/coin-commit/v1".as_slice(), seed].concat(), 0x1F, &mut h);
+    h
+}
+
+/// Coefficients over `Fp61` of the polynomial of degree `< points.len()` through `(x_i, y_i)` (distinct `x_i`).
+pub(crate) fn interp_coeffs(points: &[(i64, i64)]) -> Vec<u64> {
+    let n = points.len();
+    let inv = |a: u64| -> u64 {
+        let mut r = 1u64;
+        let (mut b, mut e) = (a, P61 - 2);
+        while e > 0 {
+            if e & 1 == 1 {
+                r = fp61_mul(r, b);
+            }
+            b = fp61_mul(b, b);
+            e >>= 1;
+        }
+        r
+    };
+    let mut out = vec![0u64; n];
+    for (i, &(xi, yi)) in points.iter().enumerate() {
+        // basis_i(x) = prod_{j != i} (x - x_j) / (x_i - x_j)
+        let mut basis: Vec<u64> = vec![1];
+        let mut den = 1u64;
+        for (j, &(xj, _)) in points.iter().enumerate() {
+            if j == i {
+                continue;
+            }
+            let mut nb = vec![0u64; basis.len() + 1];
+            for (k, &v) in basis.iter().enumerate() {
+                nb[k + 1] = fp61_add(nb[k + 1], v);
+                nb[k] = fp61_sub(nb[k], fp61_mul(v, fp_from_i128(xj as i128)));
+            }
+            basis = nb;
+            den = fp61_mul(den, fp_from_i128((xi - xj) as i128));
+        }
+        let sc = fp61_mul(fp_from_i128(yi as i128), inv(den));
+        for (k, &v) in basis.iter().enumerate() {
+            out[k] = fp61_add(out[k], fp61_mul(sc, v));
+        }
+    }
+    out
+}
+
 fn binom(n: usize, k: usize) -> u64 {
     (0..k).fold(1u64, |acc, i| acc * (n - i) as u64 / (i as u64 + 1))
 }
@@ -225,10 +271,27 @@ impl Party {
         y1
     }
 
-    /// `prod_r (x - r) = 0` for every entry of `x` (any sharing). Power tuple of degree `K = roots.len()`, sacrificed.
+    /// `prod_r (x - r) = 0` for every entry of `x` (any sharing), as a MAC-only zero test of [`Party::poly_core`].
     pub(super) fn poly_check(&mut self, x: &Au, roots: &[i64], dealer: usize, sacrifice: bool, tclass: &str) {
+        let y = self.poly_core(x, &root_poly(roots), dealer, sacrifice, tclass);
+        if self.id != dealer {
+            let zeros = vec![0u64; y.len()];
+            self.record(dealer, &zeros, &y.m);
+        }
+    }
+
+    /// Authenticated `P(x)` with a rotating dealer and no sacrifice: for values whose correctness a later check covers
+    /// (the Mode B carry, checked end to end by the Freivalds test).
+    pub fn poly_eval(&mut self, x: &Au, coef: &[u64], tclass: &str) -> Au {
+        let d = (self.call % 3) as usize;
+        self.poly_core(x, coef, d, false, tclass)
+    }
+
+    /// Authenticated `P(x) = sum_j coef_j x^j` (pair-held by `dealer`'s evaluators) from an authenticated power tuple
+    /// of degree `K = coef.len() - 1`; with `sacrifice` the tuple is checked against a second one.
+    pub(super) fn poly_core(&mut self, x: &Au, coef: &[u64], dealer: usize, sacrifice: bool, tclass: &str) -> Au {
         let n = x.len();
-        let kk = roots.len();
+        let kk = coef.len() - 1;
         assert!(kk >= 2);
         let (c, d, a, b) = self.begin(Some(dealer));
         let me = self.id;
@@ -273,7 +336,7 @@ impl Party {
             }
             self.net.exchange(vec![(b, enc_u64(&off))], &[], Traffic::Offline);
             self.open_masked_dealer(d, x);
-            return;
+            return Au::zeros(n);
         }
         let lead = me == a;
         let other = if lead { b } else { a };
@@ -319,11 +382,12 @@ impl Party {
         let k = self.kp(d);
         // Value and MAC shares of alpha^i for i = 0..K (alpha^0 = 1: public).
         let pm = |i: usize, idx: usize, mpw: &Vec<Vec<u64>>| -> u64 { if i == 0 { k } else { mpw[i - 1][idx] } };
-        let coef = root_poly(roots);
+        let pv = |i: usize, idx: usize| -> u64 { if i == 0 { if lead { 1 } else { 0 } } else { pw[i - 1][idx] } };
+        let mut zv = Vec::with_capacity(n);
         let mut zm = Vec::with_capacity(n);
         let mut sac = Vec::with_capacity(n * (kk - 1));
         for idx in 0..n {
-            let mut acc = 0u64;
+            let (mut acc, mut accv) = (0u64, 0u64);
             let ep: Vec<u64> = (0..=kk).map(|j| fpow(e[idx], j)).collect();
             for (j, &cj) in coef.iter().enumerate() {
                 if cj == 0 {
@@ -332,9 +396,11 @@ impl Party {
                 for i in 0..=j {
                     let w = fp61_mul(cj, fp61_mul(binom(j, i), ep[j - i]));
                     acc = fp61_add(acc, fp61_mul(w, pm(i, idx, &mpw)));
+                    accv = fp61_add(accv, fp61_mul(w, pv(i, idx)));
                 }
             }
             zm.push(acc);
+            zv.push(accv);
             if sacrifice && self.checks.sacrifice {
                 let rp: Vec<u64> = (0..=kk).map(|j| fpow(rho[idx], j)).collect();
                 for j in 2..=kk {
@@ -347,13 +413,65 @@ impl Party {
                 }
             }
         }
-        let zeros = vec![0u64; n];
-        self.record(d, &zeros, &zm);
         if !sac.is_empty() {
             let z2 = vec![0u64; sac.len()];
             self.record(d, &z2, &sac);
             self.sacrificed += sac.len() as u64;
         }
+        Au { v: zv, m: zm }
+    }
+
+    /// Zero test of an authenticated value under any sharing: the call's dealer hands its MAC share to `a`, and the
+    /// pair appends its MAC shares to the stream as an opening of `0`. No value bytes.
+    pub fn zero_test(&mut self, w: &Au) {
+        let (_c, d, a, _b) = self.begin(None);
+        let me = self.id;
+        if me == d {
+            self.net.exchange(vec![(a, enc_u64(&w.m))], &[], Traffic::Online);
+            return;
+        }
+        let mut m = w.m.clone();
+        if me == a {
+            let md = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+            m = vadd(&m, &md);
+        }
+        let zeros = vec![0u64; m.len()];
+        self.record(d, &zeros, &m);
+    }
+
+    /// Commit to a fresh coin seed (`H(seed)` to both peers). Returns this custodian's seed and all commitments.
+    pub fn coin_commit(&mut self, label: &str) -> ([u8; 32], [[u8; 32]; 3]) {
+        let me = self.id;
+        let mut st = self.os(label, self.call);
+        self.call += 1;
+        let mut seed = [0u8; 32];
+        seed[..16].copy_from_slice(&st.block());
+        seed[16..].copy_from_slice(&st.block());
+        let h = coin_hash(&seed);
+        let peers: Vec<usize> = (0..3).filter(|&j| j != me).collect();
+        let r = self.net.exchange(peers.iter().map(|&j| (j, h.to_vec())).collect(), &peers, Traffic::Online);
+        let mut com = [[0u8; 32]; 3];
+        for (i, &j) in peers.iter().enumerate() {
+            com[j].copy_from_slice(&r[i]);
+        }
+        com[me] = h;
+        (seed, com)
+    }
+
+    /// Reveal the seeds, check them against the commitments, expand `n` public `Fp61` coins from all three.
+    pub fn coin_reveal(&mut self, (seed, com): ([u8; 32], [[u8; 32]; 3]), n: usize) -> Vec<u64> {
+        let me = self.id;
+        let peers: Vec<usize> = (0..3).filter(|&j| j != me).collect();
+        let r = self.net.exchange(peers.iter().map(|&j| (j, seed.to_vec())).collect(), &peers, Traffic::Online);
+        let mut seeds = [[0u8; 32]; 3];
+        seeds[me] = seed;
+        for (i, &j) in peers.iter().enumerate() {
+            seeds[j].copy_from_slice(&r[i]);
+            assert_eq!(coin_hash(&seeds[j]), com[j], "custodian {me}: custodian {j} opened a coin seed that does not match its commitment");
+        }
+        let mut k = [0u8; 32];
+        turboshake128(&seeds.concat(), 0x1F, &mut k);
+        Stream::new(&k, "coin/expand", 0).fps(n)
     }
 
     /// `w in [0, 2^k)` with slack (module doc). Picks `j` so the proven interval stays inside the truncation
@@ -451,13 +569,14 @@ impl Party {
                     let (seed_a, seed_b) = (sa.seed16(), sb.seed16());
                     let r = u & rmask;
                     let (r_top, r_low) = ((r >> fbits) as usize, r & ((1u64 << fbits) - 1));
-                    let mut alpha = (kb - r_top) & (kb - 1);
-                    if bad && i == 0 {
-                        alpha = (alpha + kb / 4) & (kb - 1);
-                    }
+                    let alpha = (kb - r_top) & (kb - 1);
                     let mut beta = vec![1u64; 2 * l];
                     for m in 1..l {
                         beta[m] = fp61_mul(beta[m - 1], r_low);
+                    }
+                    if bad && i == 0 {
+                        // Wrong payload with a consistent MAC half: only the second dealer's run can see it.
+                        beta[0] = fp61_add(beta[0], 1 << 20);
                     }
                     for m in 0..l {
                         beta[l + m] = fp61_mul(kd, beta[m]);
