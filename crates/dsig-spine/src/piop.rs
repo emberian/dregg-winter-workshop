@@ -406,6 +406,10 @@ impl CoVerifier for PiopVerifier<'_, '_> {
             let mut u = Vec::with_capacity(tm.bit_columns());
             for c in &tm.columns {
                 if let Some(v) = implied(c, g) {
+                    // Every claim on the column at this point must be that one value.
+                    if g.values.iter().any(|(col, other)| *col == c.column && *other != v) {
+                        return Err(PiopSpineError::Decomposition { table: tm.name.clone(), column: c.name.clone() });
+                    }
                     u.push(v);
                     continue;
                 }

@@ -73,3 +73,4 @@ import Dsig.ConcreteSecurity.Whir
 import Dsig.ConcreteSecurity.WhirShipped
 import Dsig.Spine.Batch
 import Dsig.ConcreteSecurity.Audit
+import Dsig.Spine.Wiring
