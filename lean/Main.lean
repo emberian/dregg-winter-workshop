@@ -30,6 +30,8 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 * `dsig-zkstripe/tests/kat/zkstripe_kat.txt`;
 * `dsig-agg/descriptors/<name>.dsig.cbor` for each of
   `Dsig.Emit.Guardrail.guardrailEmittedDescriptors`;
+* `dsig-agg/tests/descriptors/<name>.dsig.cbor` for each of `wotsMerkleWiringMutants` (the
+  wiring verifier's teeth);
 * `dsig-certs/descriptors/<name>.dsig.cbor` for each of `Dsig.Emit.Certs.certEmittedDescriptors`
   and `Dsig.Emit.Certs.lpEmittedDescriptors`;
 * `dsig-realcrypto/descriptors/<name>.dsig.cbor` for each of
@@ -114,6 +116,10 @@ private def allArtifacts (root : System.FilePath) :
   for (name, desc) in Dsig.Emit.Guardrail.guardrailEmittedDescriptors do
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(agg / "descriptors" / s!"{name}.dsig.cbor", bytes)]
+    report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
+  for (name, desc) in wotsMerkleWiringMutants do
+    let (bytes, pin) ← descriptorArtifact name desc
+    files := files ++ [(agg / "tests" / "descriptors" / s!"{name}.dsig.cbor", bytes)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
   let certs := root / "crates" / "dsig-certs"
   for (name, desc) in Dsig.Emit.Certs.certEmittedDescriptors ++ Dsig.Emit.Certs.lpEmittedDescriptors do
