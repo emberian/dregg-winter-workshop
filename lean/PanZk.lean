@@ -37,6 +37,8 @@ import PanZk.HolMeta.ConstListRef
 import PanZk.HolMeta.Commands
 import PanZk.HolMeta.EndToEnd
 import PanZk.HolMeta.DefModel
+import PanZk.HolMeta.InstSat
+import PanZk.HolMeta.TypeDefModel
 import PanZk.Pancake.Vector
 import PanZk.Pancake.Pan
 import PanZk.Pancake.Compile
