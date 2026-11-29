@@ -286,7 +286,9 @@ impl ZkGrandProductProof {
 
 /// The leaf claim of the zero-knowledge GKR: `V'_d(point) = value`, i.e.
 /// `V_d~(point) + kappa R_d(point_0, point_1) = value`. The caller's leaf reduction proves it with
-/// the summand `eq(point, x) [leaf(x) + kappa R_d(x_0, x_1)]` and opens `R_d` at its final point.
+/// the summand `eq(point, x) [leaf(x) + kappa R_d(x_0, x_1)]` and opens `R_d` at its final point,
+/// whose coordinate `x*_1` must differ from `point_1` (`BitzZkGkr.tooth_equal_coordinates_leak`:
+/// opening `R_d` at `(point_0, point_1)` reveals `V_d~(point)`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkLeafClaim {
     pub point: Vec<BinExt>,
@@ -642,10 +644,10 @@ mod tests {
         }
     }
 
-    /// The zero-knowledge transcripts of two witnesses with the same products agree on bucket
-    /// statistics of every kind of revealed value (children, previous-layer mask values, round
-    /// coefficients, mask openings), while their plain transcripts' last children differ in law
-    /// (the plain test above separates them deterministically).
+    /// Sanity check, not a tooth: low-bit bucket statistics of four kinds of revealed values
+    /// (children, previous-layer mask values, round evaluations, mask openings) agree for two
+    /// witnesses with the same products. The plain GKR would pass this too; the separating test
+    /// is `tooth_plain_children_identify_the_witness`.
     #[test]
     fn zk_transcripts_of_twin_witnesses_agree_in_distribution() {
         let (bv, pv) = (2, 3);
@@ -698,16 +700,18 @@ mod tests {
             let mut tp = BinTranscript::new(b"gp");
             tp.absorb_digest(b"masks", &com.root);
             let (out, proof, leaf) = prove_zk(l.clone(), None, bv, pv, used, b"t", &mut tp);
-            // The caller's leaf reduction would open R_d at its own point; a fixed point stands in.
-            let (u, v) = (BinExt::ONE + BinExt::ONE.square(), leaf.point[0]);
+            // The caller's leaf reduction opens R_d at its own final point, fresh coins after the
+            // GKR (opening it at (point_0, point_1) would reveal V_d~(point)); two challenges stand in.
+            let (u, v) = (tp.challenge_ext(), tp.challenge_ext());
             let rd = lde_mask_eval(used.lde[pv - 1], u, v);
             let mut tv = BinTranscript::new(b"gp");
             tv.absorb_digest(b"masks", &com.root);
             let (vleaf, q) = verify_zk(&out, bv, pv, b"t", &proof, &mut tv).expect("the GKR itself accepts");
             assert_eq!(vleaf, leaf);
+            assert_eq!((tv.challenge_ext(), tv.challenge_ext()), (u, v));
             let mut sparse = zk_gkr_queries(&vlayout, &q);
             sparse.push(lde_query(&vlayout, pv - 1, u, v, rd));
-            let dense = zk_masks::dense_queries(&sparse, 12);
+            let dense = zk_masks::dense_queries(&sparse, 12).unwrap();
             let pproof = zk_pcs::open(state, &dense, &mut tp).unwrap();
             zk_pcs::verify(&pcs, &com, &dense, &pproof, &mut tv)
         };
@@ -744,23 +748,27 @@ mod tests {
             let mut tp = BinTranscript::new(b"gp");
             tp.absorb_digest(b"masks", &com.root);
             let (out, zk, leaf) = prove_zk(l, None, bv, pv, &masks, b"t", &mut tp);
+            let _ = leaf;
             let mut sparse = {
                 let mut tv = BinTranscript::new(b"gp");
                 tv.absorb_digest(b"masks", &com.root);
                 let (_, q) = verify_zk(&out, bv, pv, b"t", &zk, &mut tv).unwrap();
                 zk_gkr_queries(&layout, &q)
             };
-            sparse.push(lde_query(&layout, pv - 1, leaf.point[0], leaf.point[1], lde_mask_eval(masks.lde[pv - 1], leaf.point[0], leaf.point[1])));
-            let dense = zk_masks::dense_queries(&sparse, vars);
+            // R_d at fresh coins (the leaf reduction's point), never at (point_0, point_1).
+            let (u, v) = (tp.challenge_ext(), tp.challenge_ext());
+            sparse.push(lde_query(&layout, pv - 1, u, v, lde_mask_eval(masks.lde[pv - 1], u, v)));
+            let dense = zk_masks::dense_queries(&sparse, vars).unwrap();
             let pproof = zk_pcs::open(state, &dense, &mut tp).unwrap();
             let p_zk = t0.elapsed();
             let t0 = Instant::now();
             let mut tv = BinTranscript::new(b"gp");
             tv.absorb_digest(b"masks", &com.root);
             let (_, q) = verify_zk(&out, bv, pv, b"t", &zk, &mut tv).unwrap();
+            let (u, v) = (tv.challenge_ext(), tv.challenge_ext());
             let mut sparse = zk_gkr_queries(&layout, &q);
-            sparse.push(lde_query(&layout, pv - 1, leaf.point[0], leaf.point[1], lde_mask_eval(masks.lde[pv - 1], leaf.point[0], leaf.point[1])));
-            zk_pcs::verify(&pcs, &com, &zk_masks::dense_queries(&sparse, vars), &pproof, &mut tv).unwrap();
+            sparse.push(lde_query(&layout, pv - 1, u, v, lde_mask_eval(masks.lde[pv - 1], u, v)));
+            zk_pcs::verify(&pcs, &com, &zk_masks::dense_queries(&sparse, vars).unwrap(), &pproof, &mut tv).unwrap();
             let v_zk = t0.elapsed();
             println!(
                 "batch {bv} prod {pv}: plain {} B prove {:?} verify {:?} | zk {} B + mask opening {} B ({} slots, l = {vars}) prove {:?} verify {:?}",

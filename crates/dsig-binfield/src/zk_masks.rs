@@ -98,16 +98,16 @@ pub fn sumcheck_queries(layout: &MaskLayout, q: &MaskQueries) -> Vec<SparseQuery
         .collect()
 }
 
-/// Dense weight tables over `2^vars` slots.
-pub fn dense_queries(queries: &[SparseQuery], vars: usize) -> Vec<LinearQuery> {
+/// Dense weight tables over `2^vars` slots; `None` if a query names a slot outside them.
+pub fn dense_queries(queries: &[SparseQuery], vars: usize) -> Option<Vec<LinearQuery>> {
     queries
         .iter()
         .map(|q| {
             let mut w = vec![BinExt::ZERO; 1 << vars];
             for &(slot, c) in &q.terms {
-                w[slot] += c;
+                *w.get_mut(slot)? += c;
             }
-            (w, q.value)
+            Some((w, q.value))
         })
         .collect()
 }
