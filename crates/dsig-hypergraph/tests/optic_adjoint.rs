@@ -1,20 +1,23 @@
-//! The optic functor is exact reverse-mode differentiation, and the reverse-adjoint sumcheck is
-//! complete and sound.
+//! The pinned optics (`Dsig.Hypergraph.toOptic`, emitted by Lean) are exact reverse-mode
+//! differentiation, checked here against the independent forward-mode oracle [`jvp`] and the
+//! definition of the derivative; and the reverse-adjoint sumcheck is complete and sound.
 
 use dsig_field::poly::interpolate_coeffs;
 use dsig_field::rng::{SplitMix64, XofRng};
 use dsig_field::{Ext5, Fp, Transcript};
-use dsig_hypergraph::test_circuit;
+use dsig_hypergraph::{optic_of, test_circuit, test_optic};
 use dsig_hypergraph::optic_adjoint::{input_vars, jvp, prove_from_trace};
-use dsig_hypergraph::{AdjointError, Builder, HgError, OpenHypergraph, Scalar, Sort, prove_optic_adjoint, to_optic, verify_optic_adjoint};
+use dsig_hypergraph::{AdjointError, HgError, OpenHypergraph, Scalar, prove_optic_adjoint, verify_optic_adjoint};
 
 
 fn dot<F: Scalar>(a: &[F], b: &[F]) -> F {
     a.iter().zip(b).fold(F::ZERO, |acc, (x, y)| acc + *x * *y)
 }
 
-fn check_adjoint<F: Scalar>(g: &OpenHypergraph, mut sample: impl FnMut() -> F) {
-    let optic = to_optic(g).unwrap();
+fn check_adjoint<F: Scalar>(name: &str, mut sample: impl FnMut() -> F) {
+    let g = &test_circuit(name).unwrap();
+    let optic = test_optic(name).unwrap();
+    assert_eq!(optic_of(g).unwrap(), optic);
     optic.fwd.validate().unwrap();
     optic.rev.validate().unwrap();
     let x: Vec<F> = (0..g.inputs.len()).map(|_| sample()).collect();
@@ -31,15 +34,15 @@ fn check_adjoint<F: Scalar>(g: &OpenHypergraph, mut sample: impl FnMut() -> F) {
 fn reverse_mode_is_the_adjoint_of_forward_mode() {
     let mut rng = SplitMix64::new(21);
     for i in 0..25 {
-        let g = test_circuit(&format!("optic_adjoint_{i}")).unwrap();
+        let name = format!("optic_adjoint_{i}");
         let mut r1 = rng.clone();
-        check_adjoint::<Fp>(&g, || r1.fp());
+        check_adjoint::<Fp>(&name, || r1.fp());
         let mut r2 = rng.clone();
-        check_adjoint::<Ext5>(&g, || r2.ext5());
+        check_adjoint::<Ext5>(&name, || r2.ext5());
         rng.next_u64();
     }
-    check_adjoint::<Ext5>(&test_circuit("recurrence_t6_d3_a7_readout").unwrap(), || rng.ext5());
-    check_adjoint::<Fp>(&test_circuit("optic_adjoint_layered_0").unwrap(), || rng.fp());
+    check_adjoint::<Ext5>("recurrence_t6_d3_a7_readout", || rng.ext5());
+    check_adjoint::<Fp>("optic_adjoint_layered_0", || rng.fp());
 }
 
 /// The forward-mode oracle is itself checked against the definition of the derivative:
@@ -50,7 +53,8 @@ fn reverse_mode_matches_the_derivative_of_the_polynomial() {
     let mut rng = SplitMix64::new(22);
     let mut checked = 0;
     for i in 0..60 {
-        let g = test_circuit(&format!("optic_deriv_{i}")).unwrap();
+        let name = format!("optic_deriv_{i}");
+        let g = test_circuit(&name).unwrap();
         let deg = g.degree_bound().unwrap().unwrap();
         if deg > 24 {
             continue;
@@ -66,7 +70,7 @@ fn reverse_mode_matches_the_derivative_of_the_polynomial() {
             })
             .collect();
         let derivative = interpolate_coeffs(&evals).get(1).copied().unwrap_or(Ext5::ZERO);
-        let (_, grad) = to_optic(&g).unwrap().vjp(&x, &q).unwrap();
+        let (_, grad) = test_optic(&name).unwrap().vjp(&x, &q).unwrap();
         assert_eq!(dot(&grad, &dx), derivative);
         checked += 1;
     }
@@ -76,20 +80,12 @@ fn reverse_mode_matches_the_derivative_of_the_polynomial() {
 #[test]
 fn residuals_are_minimal() {
     // Linear maps save nothing.
-    let mut b = Builder::new();
-    let x: Vec<_> = (0..4).map(|_| b.input(Sort::Field)).collect();
-    let m: Vec<Fp> = (1..=8).map(Fp::new).collect();
-    let y = b.mat_vec(2, 4, &m, &x);
-    let z = b.add(y[0], y[1]);
-    let w = b.scale(Fp::new(3), z);
-    b.output(w);
-    let lin = b.finish();
-    let optic = to_optic(&lin).unwrap();
+    let optic = test_optic("optic_linear").unwrap();
     assert!(optic.residual_wires.is_empty());
     // The recurrence saves exactly u_t and k_t: 2 d T values, never a d x d state.
     let (t, d) = (8, 5);
     let g = test_circuit("recurrence_t8_d5_a3").unwrap();
-    let optic = to_optic(&g).unwrap();
+    let optic = test_optic("recurrence_t8_d5_a3").unwrap();
     assert_eq!(optic.residual_wires.len(), 2 * d * t);
     let mut inputs = g.inputs.clone();
     let mut res = optic.residual_wires.clone();
@@ -101,14 +97,7 @@ fn residuals_are_minimal() {
 #[test]
 fn index_wires_carry_no_cotangent() {
     let table: Vec<Fp> = (0..8).map(|i| Fp::new(3 * i + 1)).collect();
-    let mut b = Builder::new();
-    let i = b.input(Sort::Index);
-    let x = b.input(Sort::Field);
-    let t = b.table_read(&table, i);
-    let y = b.mul(t, x);
-    b.output(y);
-    let g = b.finish();
-    let optic = to_optic(&g).unwrap();
+    let optic = test_optic("optic_index").unwrap();
     let (_, grad) = optic.vjp(&[Fp::new(5), Fp::new(9)], &[Fp::ONE]).unwrap();
     assert_eq!(grad, vec![Fp::ZERO, table[5]]);
 }
@@ -252,11 +241,7 @@ fn adjoint_proof_rejects_tampering() {
 
 #[test]
 fn adjoint_proof_refuses_lookups() {
-    let mut b = Builder::new();
-    let i = b.input(Sort::Index);
-    let t = b.table_read(&[Fp::ONE, Fp::TWO], i);
-    b.output(t);
-    let g = b.finish();
-    let err = prove_optic_adjoint(&g, &[Fp::ONE], &mut transcript(), &mut XofRng::from_seed([0; 32])).unwrap_err();
+    let g = test_circuit("lookup_table5").unwrap();
+    let err = prove_optic_adjoint(&g, &[Fp::new(2), Fp::new(9)], &mut transcript(), &mut XofRng::from_seed([0; 32])).unwrap_err();
     assert_eq!(err, AdjointError::Graph(HgError::Unsupported { edge: 0 }));
 }

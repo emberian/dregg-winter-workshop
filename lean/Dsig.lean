@@ -41,6 +41,7 @@ import Dsig.Hypergraph.Fixtures
 import Dsig.Hypergraph.Adjoint
 import Dsig.Hypergraph.Optic
 import Dsig.Hypergraph.OpticSound
+import Dsig.Hypergraph.OpticEmit
 import Dsig.Datalog.StratifiedCalm
 import Dsig.Datalog.SccStratification
 import Dsig.Policy.SurfaceRoundtrip
@@ -82,6 +83,7 @@ import Dsig.Emit.Sha256CompressTable
 import Dsig.Emit.Sha256CompressRows
 import Dsig.Emit.Sha256CompressSound
 import Dsig.Emit.Sha256CompressTeeth
+import Dsig.Emit.Sha256CompressExtract
 import Dsig.Emit.Aes128GcmDescriptor
 import Dsig.Emit.Aes128GcmBits
 import Dsig.Emit.Aes128GcmRows

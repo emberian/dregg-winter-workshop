@@ -1,0 +1,133 @@
+//! The Lean-emitted optics against the Rust evaluator.
+//!
+//! `tests/kat/optic_kat.txt` holds, for every optic of the pinned bundle, an input `x`, an output
+//! cotangent `q` and the reverse leg's outputs as the Lean evaluator computes them; the Rust
+//! [`OpticHypergraph::vjp`] (forward leg, then reverse leg on the residuals and `q`) must agree on
+//! every one. The teeth check that the pin, the leg-shape checks and the KAT each reject what
+//! they exist to reject.
+
+use dsig_field::keccak::turboshake256;
+use dsig_field::{Ext5, Fp};
+use dsig_hypergraph::open_hypergraph::loader::{OPTICS_CBOR, OPTICS_PIN, load_pinned_optics};
+use dsig_hypergraph::{LoadError, OpticHypergraph, optic_of, test_circuit, test_optic};
+
+const KAT: &str = include_str!("kat/optic_kat.txt");
+
+fn csv(s: &str) -> Vec<Fp> {
+    s.split(',').filter(|x| !x.is_empty()).map(|x| Fp::from_canonical(x.parse().unwrap()).unwrap()).collect()
+}
+
+/// `(name, x, q, grad)` of every `vjp` line.
+fn kat_vjps() -> Vec<(String, Vec<Fp>, Vec<Fp>, Vec<Fp>)> {
+    KAT.lines()
+        .filter_map(|l| l.strip_prefix("vjp "))
+        .map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            assert_eq!(f.len(), 4, "vjp line {l}");
+            assert_ne!(f[3], "none", "Lean evaluator failed on {}", f[0]);
+            (f[0].to_string(), csv(f[1]), csv(f[2]), csv(f[3]))
+        })
+        .collect()
+}
+
+fn pin_hex(bytes: &[u8]) -> String {
+    let mut out = [0u8; 32];
+    turboshake256(bytes, 0x21, &mut out);
+    out.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn agree(bundle: &[(String, OpticHypergraph)]) -> bool {
+    kat_vjps().iter().all(|(name, x, q, grad)| {
+        let o = &bundle.iter().find(|(n, _)| n == name).expect("optic in bundle").1;
+        o.vjp(x, q).map(|(_, g)| g).as_ref() == Ok(grad)
+    })
+}
+
+#[test]
+fn pin_line_matches_the_embedded_bundle() {
+    let line = KAT.lines().find(|l| l.starts_with("pin ")).unwrap();
+    assert_eq!(line, format!("pin optics {} {}", OPTICS_CBOR.len(), OPTICS_PIN));
+    assert_eq!(pin_hex(OPTICS_CBOR), OPTICS_PIN);
+}
+
+#[test]
+fn rust_vjp_agrees_with_the_lean_reverse_leg() {
+    let bundle = load_pinned_optics(OPTICS_CBOR, OPTICS_PIN).unwrap();
+    let vjps = kat_vjps();
+    assert_eq!(vjps.len(), bundle.len());
+    for (name, x, q, grad) in &vjps {
+        let o = test_optic(name).unwrap();
+        let (y, g) = o.vjp(x, q).unwrap();
+        assert_eq!(&g, grad, "{name}");
+        // The forward leg is the source circuit, and `optic_of` finds this optic from it.
+        let src = test_circuit(name).unwrap();
+        assert_eq!(y, src.eval(x).unwrap(), "{name}");
+        assert_eq!(optic_of(&src).unwrap(), o, "{name}");
+        // Over the extension on base-field values, the same.
+        let up = |v: &[Fp]| v.iter().map(|a| Ext5::from_base(*a)).collect::<Vec<_>>();
+        assert_eq!(o.vjp(&up(x), &up(q)).unwrap().1, up(grad), "{name} over E");
+    }
+}
+
+#[test]
+fn a_wrong_pin_or_a_flipped_byte_is_rejected() {
+    let mut pin = OPTICS_PIN.to_string();
+    pin.replace_range(0..1, if pin.starts_with('0') { "1" } else { "0" });
+    assert_eq!(load_pinned_optics(OPTICS_CBOR, &pin).err(), Some(LoadError::Pin));
+    let mut bytes = OPTICS_CBOR.to_vec();
+    bytes[40] ^= 1;
+    assert_eq!(load_pinned_optics(&bytes, OPTICS_PIN).err(), Some(LoadError::Pin));
+    assert_eq!(test_optic("no_such_optic").err(), Some(LoadError::Name));
+}
+
+/// A hypergraph that is not the source of any pinned optic has none: Rust does not derive one.
+#[test]
+fn an_unpinned_hypergraph_has_no_optic() {
+    let g = test_circuit("open_spec_0").unwrap();
+    assert_eq!(optic_of(&g).err(), Some(LoadError::Unpinned));
+    // A pinned source with one output dropped is a different hypergraph.
+    let mut h = test_circuit("optic_adjoint_0").unwrap();
+    assert!(optic_of(&h).is_ok());
+    h.outputs.pop();
+    assert_eq!(optic_of(&h).err(), Some(LoadError::Unpinned));
+}
+
+/// Position of the `n`-th occurrence of `pat` in `hay`.
+fn find(hay: &[u8], pat: &[u8], n: usize) -> usize {
+    (0..=hay.len() - pat.len()).filter(|i| &hay[*i..*i + pat.len()] == pat).nth(n).unwrap()
+}
+
+/// `optic_linear` is linear: no residuals, so its entry ends with the empty array `0x80`; and its
+/// reverse leg (`Mᵀ` of a `2 × 4` matrix, then fan-in) has a `MatVec` payload `[1, 5, 2, 6, ..]`.
+fn linear_entry() -> usize {
+    find(OPTICS_CBOR, b"optic_linear", 0)
+}
+
+#[test]
+fn legs_that_do_not_fit_together_are_rejected_even_with_a_matching_pin() {
+    // Claim a residual wire the forward leg does not output: the last byte of the entry is its
+    // residual list, `[]`; make it `[0]`. The pinned bundle's array header counts entries, not
+    // bytes, so the entry stays parseable.
+    let at = linear_entry();
+    let next = (at..OPTICS_CBOR.len()).find(|i| OPTICS_CBOR[*i..].starts_with(b"optic_index")).unwrap_or(OPTICS_CBOR.len());
+    let res = (at..next).rev().find(|i| OPTICS_CBOR[*i] == 0x80).unwrap();
+    let mut bytes = OPTICS_CBOR.to_vec();
+    bytes.splice(res..res + 1, [0x81, 0x00]);
+    assert_eq!(load_pinned_optics(&bytes, &pin_hex(&bytes)).err(), Some(LoadError::Optic));
+}
+
+/// A re-pinned bundle with one entry of `optic_linear`'s transposed matrix changed loads, and the
+/// KAT catches it.
+#[test]
+fn the_kat_catches_a_changed_reverse_coefficient() {
+    let bundle = load_pinned_optics(OPTICS_CBOR, OPTICS_PIN).unwrap();
+    assert!(agree(&bundle));
+    let at = linear_entry();
+    // The forward leg's payload is `[1, 2, .., 8]` (`0x88 01 02 03 ..`), the reverse leg's the
+    // transpose `[1, 5, 2, 6, 3, 7, 4, 8]` (`0x88 01 05 02 06 ..`).
+    let p = at + find(&OPTICS_CBOR[at..], &[0x88, 0x01, 0x05, 0x02, 0x06], 0);
+    let mut bytes = OPTICS_CBOR.to_vec();
+    bytes[p + 2] = 0x04;
+    let tampered = load_pinned_optics(&bytes, &pin_hex(&bytes)).unwrap();
+    assert!(!agree(&tampered));
+}

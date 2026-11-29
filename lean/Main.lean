@@ -13,6 +13,7 @@ import Dsig.Emit.Aes128GcmDescriptor
 import Dsig.Emit.MlDsa65Descriptor
 import Dsig.Emit.P256EcdsaDescriptor
 import Dsig.Hypergraph.Fixtures
+import Dsig.Hypergraph.OpticEmit
 
 open Dsig.Ir
 open Dsig.Emit
@@ -42,7 +43,9 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
   `Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors`, `Dsig.Emit.P256.p256EmittedDescriptors` and
   `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`;
 * `dsig-hypergraph/descriptors/test_circuits.dsig.cbor` (`Dsig.Hypergraph.hgBundle`) and
-  `dsig-hypergraph/tests/kat/hypergraph_kat.txt`.
+  `dsig-hypergraph/tests/kat/hypergraph_kat.txt`;
+* `dsig-hypergraph/descriptors/optics.dsig.cbor` (`Dsig.Hypergraph.opticFixtures`) and
+  `dsig-hypergraph/tests/kat/optic_kat.txt`.
 
 `dsig-emit nfa SPEC OUT` instead compiles one user NFA spec (see `Dsig.Emit.NfaSpec`).
 
@@ -90,6 +93,19 @@ private def hypergraphArtifact : Except String (ByteArray × String) := do
       some (Dsig.Hypergraph.hgBundle.map fun (n, g) => (n.toByteArray.data.toList, g)) do
     throw "wire decode roundtrip failed in test_circuits"
   if bytes.length > maxCanonBytes then throw "test_circuits exceeds size limit"
+  pure (ByteArray.mk bytes.toArray, byteListToHexLower (turboShake256List bytes pinDomain 32))
+
+private def opticArtifact : Except String (ByteArray × String) := do
+  for (name, ok) in Dsig.Hypergraph.opticChecks do
+    unless ok do throw s!"optic of {name} fails its emission checks"
+  let cb := Dsig.Hypergraph.encodeOpticBundle Dsig.Hypergraph.opticFixtures
+  unless Dcbor.WF cb do throw "non-canonical CBOR in optics"
+  let bytes := Dcbor.enc cb
+  unless (Dcbor.decode bytes).bind Dsig.Hypergraph.decodeOpticBundle ==
+      some (Dsig.Hypergraph.opticFixtures.map fun (n, _, o) =>
+        (n.toByteArray.data.toList, o.fwd.toHg, o.rev.toHg, o.residuals)) do
+    throw "wire decode roundtrip failed in optics"
+  if bytes.length > maxCanonBytes then throw "optics exceeds size limit"
   pure (ByteArray.mk bytes.toArray, byteListToHexLower (turboShake256List bytes pinDomain 32))
 
 /-- Every output file with its contents, plus the `name / size / pin` report lines. -/
@@ -144,6 +160,10 @@ private def allArtifacts (root : System.FilePath) :
   files := files ++ [(hg / "descriptors" / "test_circuits.dsig.cbor", hgBytes),
     (hg / "tests" / "kat" / "hypergraph_kat.txt", (Kat.renderLines Dsig.Hypergraph.hgKatLines).toUTF8)]
   report := report ++ [s!"test_circuits\tcbor_bytes={hgBytes.size}\tcbor_pin={hgPin}"]
+  let (opBytes, opPin) ← opticArtifact
+  files := files ++ [(hg / "descriptors" / "optics.dsig.cbor", opBytes),
+    (hg / "tests" / "kat" / "optic_kat.txt", (Kat.renderLines Dsig.Hypergraph.opticKatLines).toUTF8)]
+  report := report ++ [s!"optics\tcbor_bytes={opBytes.size}\tcbor_pin={opPin}"]
   pure (files, report)
 
 /-- `dsig-emit nfa SPEC OUT`: compile a user NFA spec (`Dsig.Emit.Certs.parseNfaSpec`) with
