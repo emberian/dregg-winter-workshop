@@ -335,6 +335,37 @@ fn batch_inverse(values: &mut [Ext5]) {
     }
 }
 
+/// The blinded columns `C_hat` of every table: committed columns are stored extended (`ext`),
+/// the others are `C_hat(x, 0, 0) = raw(x)` and zero on the three blinding copies.
+struct ColumnHats<'a> {
+    ext: &'a [Vec<Vec<Fp>>],
+    raw: &'a [Vec<Vec<Fp>>],
+}
+
+impl ColumnHats<'_> {
+    /// `C_hat[i]` for `i < 4 rows`.
+    fn get(&self, ti: usize, ci: usize, i: usize) -> Fp {
+        let ext = &self.ext[ti][ci];
+        if !ext.is_empty() {
+            ext[i]
+        } else {
+            self.raw[ti][ci].get(i).copied().unwrap_or(Fp::ZERO)
+        }
+    }
+
+    /// `C_hat` lifted to `E`, `4 rows` entries.
+    fn lift(&self, ti: usize, ci: usize) -> Vec<Ext5> {
+        let ext = &self.ext[ti][ci];
+        if !ext.is_empty() {
+            return ext.iter().map(|&v| Ext5::from_base(v)).collect();
+        }
+        let raw = &self.raw[ti][ci];
+        let mut out = vec![Ext5::ZERO; 4 * raw.len()];
+        out.iter_mut().zip(raw).for_each(|(o, &v)| *o = Ext5::from_base(v));
+        out
+    }
+}
+
 fn pad_point(mut pt: Vec<Ext5>, target_vars: usize) -> Vec<Ext5> {
     pt.resize(target_vars, Ext5::ZERO);
     pt
@@ -528,23 +559,27 @@ pub fn prove_zk(
     protocol::bind_statement(desc, raw_cols, &[], t);
     memstat::phase("zk/before-prove");
 
-    // 1. Build `(n_t + 2)`-variable blinded columns for every table.
+    // 1. Build the `(n_t + 2)`-variable blinded committed columns. A public or preprocessed
+    // column is zero off `z_0 = z_1 = 0` and is read from `raw_cols` through [`ColumnHats`].
     let mut ext_cols: Vec<Vec<Vec<Fp>>> = Vec::with_capacity(desc.tables().len());
     for (ti, table) in desc.tables().iter().enumerate() {
         let rows = table.rows();
         let mut tc = Vec::with_capacity(table.columns().len());
         for (ci, col) in table.columns().iter().enumerate() {
+            if col.kind() != ColumnKind::Committed {
+                tc.push(Vec::new());
+                continue;
+            }
             let mut v = vec![Fp::ZERO; 4 * rows];
             v[..rows].copy_from_slice(&raw_cols[ti][ci]);
-            if col.kind() == ColumnKind::Committed {
-                for slot in &mut v[rows..] {
-                    *slot = rng.fp();
-                }
+            for slot in &mut v[rows..] {
+                *slot = rng.fp();
             }
             tc.push(v);
         }
         ext_cols.push(tc);
     }
+    let hats = ColumnHats { ext: &ext_cols, raw: raw_cols };
     memstat::phase("zk/blind-columns");
 
     // Commit each table's blinded committed columns via `dsig_whir::commit(..., zk = true)`.
@@ -605,7 +640,7 @@ pub fn prove_zk(
     let psi_bundle = if total_terms > 0 {
         for g in &plan.gkrs {
             let rows = desc.tables()[g.table].rows();
-            let tc = &ext_cols[g.table];
+            let tc = &raw_cols[g.table];
             let mut g_psis = Vec::with_capacity(g.terms.len());
             for &(b, k) in &g.terms {
                 let term = &desc.buses()[b].terms()[k];
@@ -668,11 +703,7 @@ pub fn prove_zk(
         mask_z01[..rows].fill(Ext5::ONE);
 
         let mut tables = vec![poly::eq_table(&tau), mask_z01];
-        tables.extend(
-            zc.refs
-                .iter()
-                .map(|&c| ext_cols[zc.table][c].iter().map(|&v| Ext5::from_base(v)).collect()),
-        );
+        tables.extend(zc.refs.iter().map(|&c| hats.lift(zc.table, c)));
         let raw_deg = zc.degree + 1; // +1 for `mask_z01` (degree 2 in `(z_0, z_1)`, individual degree 1 each!)
         let (point, finals, sc) = prove_masked_sumcheck(
             tables,
@@ -714,11 +745,7 @@ pub fn prove_zk(
         let mut mask_z01 = vec![Ext5::ZERO; 4 * rows];
         mask_z01[..rows].fill(Ext5::ONE);
         let mut tables = vec![poly::eq_table(&tau), mask_z01];
-        tables.extend(
-            g.refs
-                .iter()
-                .map(|&c| ext_cols[g.table][c].iter().map(|&v| Ext5::from_base(v)).collect()),
-        );
+        tables.extend(g.refs.iter().map(|&c| hats.lift(g.table, c)));
         let psi_start_in_tabs = tables.len();
         for psi in &psi_tables[gi] {
             tables.push(psi.clone());
@@ -809,7 +836,6 @@ pub fn prove_zk(
             let rows_t = table.rows();
             let rep = 1usize << (n_max - n_t);
             let inv_rep = Ext5::from_base(Fp::TWO.pow((n_max - n_t) as u64).inverse());
-            let tc = &ext_cols[g.table];
 
             for (ti_local, &(b, k)) in g.terms.iter().enumerate() {
                 let term = &desc.buses()[b].terms()[k];
@@ -823,7 +849,7 @@ pub fn prove_zk(
                         let src = z * rows_t;
                         for x_lo in 0..rows_t {
                             num_lifted[dst + x_lo] =
-                                Ext5::from_base(term.numerator().eval(|c| tc[c][src + x_lo]));
+                                Ext5::from_base(term.numerator().eval(|c| hats.get(g.table, c, src + x_lo)));
                             psi_lifted[dst + x_lo] = psi_src[src + x_lo];
                         }
                     }
