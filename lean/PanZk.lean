@@ -20,6 +20,7 @@ import PanZk.HolMeta.TermModel
 import PanZk.HolMeta.TruthLemma
 import PanZk.HolMeta.Complete
 import PanZk.HolMeta.HolLogic
+import PanZk.HolMeta.Diaconescu
 import PanZk.HolMeta.Teeth
 import PanZk.HolMeta.Erase
 import PanZk.HolMeta.InstOf
