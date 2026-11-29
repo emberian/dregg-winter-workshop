@@ -15,6 +15,7 @@ members = [
     "crates/dsig-zkstripe",
     "crates/dsig-certs",
     "crates/dsig-realcrypto",
+    "crates/dsig-twist",
     "crates/dsig-spine",
 ]
 
