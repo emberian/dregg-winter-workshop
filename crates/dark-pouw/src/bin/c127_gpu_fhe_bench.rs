@@ -2,14 +2,14 @@
 //! Bit-exact gate and phase timings of the C127 `ct x ct` datapath on a Vulkan device against the CPU path.
 //!
 //! Usage: `c127_gpu_fhe_bench [--n 512] [--k1 8] [--rank 8] [--reps 5] [--tile-rows R] [--col-strip S] [--row-strip S] [--fuse] [--skip-gate]
-//! [--tensor-only] [--cpu-only] [--json PATH]`
+//! [--tensor-only] [--cpu-only] [--relin hybrid|galois] [--json PATH]`
 //!
 //! The gate compares every device phase with its CPU function word for word and runs the mutation teeth; the
 //! process exits non-zero if any word differs or a mutation goes undetected. `--cpu-only` times the CPU phases
 //! on a host without a Vulkan device. `--tensor-only` skips the key-switch phases (and their part of the gate),
 //! for contraction lengths `--k1` other than the default.
 
-use dark_pouw::c127_ctct_lora::{C127Ring, N_SECURE};
+use dark_pouw::c127_ctct_lora::{C127Ring, RelinMode, N_SECURE};
 use dark_pouw::c127_gpu::{bench, gate, GpuFhe};
 use std::fmt::Write;
 
@@ -41,7 +41,12 @@ fn main() {
     let threads = dark_pouw::par::num_threads();
     let device = g.as_ref().map(|g| format!("{} (Vulkan {}.{}.{})", g.device_name(), g.api_version().0, g.api_version().1, g.api_version().2));
     println!("device: {}, n = {n}, K_1 = {k1}, rank = {rank}, CPU threads = {threads}", device.as_deref().unwrap_or("none"));
-    let fx = gate::fixture(&ring, k1, rank);
+    let mode = match args.iter().position(|a| a == "--relin").map_or("hybrid", |i| args[i + 1].as_str()) {
+        "hybrid" => RelinMode::HybridR2,
+        "galois" => RelinMode::GaloisBsgs,
+        other => panic!("unknown --relin mode {other}"),
+    };
+    let fx = gate::fixture(&ring, k1, rank, mode);
     let mut rep = gate::Report::default();
     if let Some(g) = g.as_mut() {
         g.tile_rows = arg(&args, "--tile-rows", g.tile_rows);
@@ -53,7 +58,10 @@ fn main() {
         if !flag("--skip-gate") {
             if !tensor_only {
                 gate::transforms(g, &mut rep).expect("transform gate");
-                gate::key_switch(g, &fx.fhe, &fx.tc, &mut rep).expect("key-switch gate");
+                match mode {
+                    RelinMode::HybridR2 => gate::key_switch(g, &fx.fhe, &fx.tc, &mut rep).expect("key-switch gate"),
+                    RelinMode::GaloisBsgs => gate::galois(g, &fx.fhe, &fx.tc, &mut rep).expect("GaloisBsgs gate"),
+                }
             }
             gate::tensors(g, &fx, &mut rep).expect("tensor gate");
             gate::lora(g, &fx, &mut rep).expect("LoRA forward gate");
@@ -72,7 +80,7 @@ fn main() {
             g.trim();
         }
     }
-    let mut rows = bench::run(g.as_mut(), &fx, reps, !tensor_only).expect("bench");
+    let mut rows = bench::run(g.as_mut(), &fx, reps, !tensor_only && mode == RelinMode::HybridR2).expect("bench");
     rows.extend(bench::forward(g.as_mut(), &fx, reps).expect("forward bench"));
     println!("{:<86} {:>10} {:>10} {:>8}", "phase (min of runs, ms)", "CPU", "device", "CPU/dev");
     for r in &rows {

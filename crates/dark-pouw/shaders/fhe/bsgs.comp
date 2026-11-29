@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Index moves of the Galois-orbit untwist (`C127CtCt::untwist_s_z`, RelinMode::GaloisBsgs) over the n orbits of
+// R2 modulo one prime. The tables are per prime (the NTT index of an automorphism depends on the prime's root):
+//   OP_GATHER   b[o rl + l n + x] = a[l n n + idx[o n + x]]       idx = x' n + z_g(x'), x' = sigma_G^-1 index of x
+//   OP_PERMUTE  b[blk rl + l n + x] = a[blk rl + l n + idx[blk n + x]]          (X -> X^h) per R element
+//   OP_SPLIT    for elements with idx[blk] = 0xFFFFFFFF: b = a k, a = 0; otherwise b = 0   (k = P mod p, Mont.)
+//   OP_SCATTER  a[(l n + x) n + z] (+)= b[idx[x n + z] rl + l n + x]           orbit of the point (x, z)
+//   OP_ZERO     a[g] = 0
+// rl = 18 n. With `first` the scatter writes instead of adding.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+#define OP_GATHER 0u
+#define OP_PERMUTE 1u
+#define OP_SPLIT 2u
+#define OP_SCATTER 3u
+#define OP_ZERO 4u
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer A { uint64_t a[]; };
+layout(set = 0, binding = 1) buffer B { uint64_t b[]; };
+layout(set = 0, binding = 2) readonly buffer Idx { uint idx[]; };
+layout(set = 0, binding = 3) readonly buffer Tab { uint64_t tab[]; };
+layout(push_constant) uniform Push {
+    uint op;
+    uint count;
+    uint gx;
+    uint n;
+    uint pb;
+    uint first;
+    uint64_t k;
+} pc;
+
+void main() {
+    uint g = LINEAR_ID(pc.gx, 64u);
+    if (g >= pc.count) {
+        return;
+    }
+    uint n = pc.n, rl = 18u * n;
+    if (pc.op == OP_GATHER) {
+        uint o = g / rl, r = g - o * rl, l = r / n, x = r - l * n;
+        b[g] = a[l * n * n + idx[o * n + x]];
+    } else if (pc.op == OP_PERMUTE) {
+        uint blk = g / rl, r = g - blk * rl, l = r / n, x = r - l * n;
+        b[g] = a[blk * rl + l * n + idx[blk * n + x]];
+    } else if (pc.op == OP_SPLIT) {
+        uint blk = g / rl;
+        if (idx[blk] == 0xFFFFFFFFu) {
+            uint64_t p = tab[pc.pb + TAB_P], mu = tab[pc.pb + TAB_MU];
+            b[g] = montmul(a[g], pc.k, p, mu);
+            a[g] = 0ul;
+        } else {
+            b[g] = 0ul;
+        }
+    } else if (pc.op == OP_ZERO) {
+        a[g] = 0ul;
+    } else {
+        uint row = g / n, z = g - row * n, x = row % n;
+        uint64_t v = b[idx[x * n + z] * rl + row];
+        if (pc.first != 0u) {
+            a[g] = v;
+        } else {
+            a[g] = addmod(a[g], v, tab[pc.pb + TAB_P]);
+        }
+    }
+}

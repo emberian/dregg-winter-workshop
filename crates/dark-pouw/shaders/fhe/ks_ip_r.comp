@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Key inner product with R-sized keys on k R elements, under the slot rotation sigma^rot (`ks_acc_rkey`):
 // point g = blk 18 n + l n + x reads its digits at src = blk 18 n + ((l + rot) mod 18) n + x and the key at
-// r = l n + x.
+// r = l n + x. In indexed mode element blk uses key kidx[blk] of key buffers holding several keys back to back
+// (key k at k 18 n), and an element whose index is 0xFFFFFFFF is skipped.
 //   mode 0:  u0[g] (+)= (d0[src] kb0[r] + d1[src] kb1[r]) 2^-64 mod p,   u1[g] likewise with ka0, ka1
 //   mode 1:  u0[g] += d0[src] mod p                                       (the rotated copy sigma^rot(d_0))
 #version 450
@@ -18,6 +19,7 @@ layout(set = 0, binding = 5) readonly buffer KA1 { uint64_t ka1[]; };
 layout(set = 0, binding = 6) buffer U0 { uint64_t u0[]; };
 layout(set = 0, binding = 7) buffer U1 { uint64_t u1[]; };
 layout(set = 0, binding = 8) readonly buffer Tab { uint64_t tab[]; };
+layout(set = 0, binding = 9) readonly buffer KIdx { uint kidx[]; };
 layout(push_constant) uniform Push {
     uint count;
     uint gx;
@@ -26,6 +28,7 @@ layout(push_constant) uniform Push {
     uint rot;
     uint first;
     uint mode;
+    uint indexed;
 } pc;
 
 uint64_t dot2(uint64_t x0, uint64_t y0, uint64_t x1, uint64_t y1, uint64_t p, uint64_t mu) {
@@ -51,8 +54,16 @@ void main() {
         u0[g] = addmod(u0[g], d0[src], p);
         return;
     }
+    uint kr = r;
+    if (pc.indexed != 0u) {
+        uint k = kidx[blk];
+        if (k == 0xFFFFFFFFu) {
+            return;
+        }
+        kr = k * rl + r;
+    }
     uint64_t x0 = d0[src], x1 = d1[src];
-    uint64_t s0 = dot2(x0, kb0[r], x1, kb1[r], p, mu), s1 = dot2(x0, ka0[r], x1, ka1[r], p, mu);
+    uint64_t s0 = dot2(x0, kb0[kr], x1, kb1[kr], p, mu), s1 = dot2(x0, ka0[kr], x1, ka1[kr], p, mu);
     if (pc.first != 0u) {
         u0[g] = s0;
         u1[g] = s1;
