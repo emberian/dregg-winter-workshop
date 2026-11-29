@@ -9,7 +9,8 @@ size / cost threshold the checkers accept and a block-and-band certificate for t
 and prints them as Lean definitions. A wrong output makes the Lean build fail; it cannot make a
 false theorem check.
 
-Usage: python3 validation/lattice_bound_certificates.py [--row NAME ...] [--out FILE]
+Usage: python3 validation/lattice_bound_certificates.py [--group FILE ...]
+Writes `lean/Hfhss/ConcreteSecurity/Shipped/*.lean` and `validation/results/lean_lattice_bounds.json`.
 """
 
 import argparse
@@ -319,21 +320,43 @@ LLAMA_PRIMES = (251, 241, 239, 233, 229, 227, 223, 211, 199)
 LLAMA_D = {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048, 6: 2560, 7: 3072, 8: 3584, 9: 4096}
 CMLWE_SHARE = [1, 4, 1]   # P(+-1) = 1/6
 CMLWE_NOISE = [1, 6, 1]   # P(+-1) = 1/8
-CLASSICAL = Model(584)
-QUANTUM = Model(530, grover=True)
+MODELS = (("classical", "spikeClassical", Model(584)), ("quantum", "spikeQuantum", Model(530, grover=True)))
 VIEW = {"joint": 3, "oneCorrupt": 2, "twoCorrupt": 1}
+TARGET_BITS = 128
 
 
-def rows():
-    out = []
-    for planes in range(1, 10):
-        q = math.prod(LLAMA_PRIMES[:planes])
-        fixed = Fr(128) if planes <= 4 else None
-        out.append((f"planes{planes}", q, LLAMA_D[planes], "oneCorrupt", fixed))
-    q6, q5 = math.prod(LLAMA_PRIMES[:6]), math.prod(LLAMA_PRIMES[:5])
-    for view in ("joint", "twoCorrupt"):
-        out.append((f"pt6n2560{view[0].upper()}{view[1:]}", q6, 2560, view, None))
-        out.append((f"q5n2048{view[0].upper()}{view[1:]}", q5, 2048, view, None))
+def witness_ok(P, kannan, m, b):
+    d2, d, w = 2 * b * (b - 1), P.n + m + 1, ivW(b)
+    a = P.lq.smul(d2 * 2 * m) + (P.lE - P.ls).smul(d2 * P.n) + w.smul(4 * d * b)
+    if kannan:
+        a = a + P.lE.smul(d2)
+    bb = w.smul(2 * d * d) + (P.lE + ivlog(b)).smul(d2 * d)
+    return bb.hi <= a.lo
+
+
+def witness_m(P, kannan, b):
+    """Some m for which the witness test passes at block size b, or None."""
+    for m in range(P.n // 4, 3 * P.n, 16):
+        if witness_ok(P, kannan, m, b):
+            return m
+    return None
+
+
+def groups():
+    """(file name, [(row name, q, n, view, fixed threshold or None, source note)])."""
+    def q(planes):
+        return math.prod(LLAMA_PRIMES[:planes])
+    out = [("Planes1to4", [(f"planes{p}", q(p), LLAMA_D[p], "oneCorrupt", Fr(TARGET_BITS),
+                            f"`min_secure_d_lwe({p})`") for p in range(1, 5)])]
+    notes = {5: "`min_secure_d_lwe(5)`; also `bonsai_ternary_pouw::Q5`, `D_LWE5 = 2048`",
+             6: "`min_secure_d_lwe(6)`; also `compact_mlwe::Q_PT6`, `D_LWE = 2560` (the pinned row)"}
+    for p in range(5, 10):
+        out.append((f"Planes{p}", [(f"planes{p}", q(p), LLAMA_D[p], "oneCorrupt", None,
+                                    notes.get(p, f"`min_secure_d_lwe({p})`"))]))
+    out.append(("Joint", [("pt6n2560Joint", q(6), 2560, "joint", None, "`compact_mlwe`, no custodian corrupt"),
+                          ("q5n2048Joint", q(5), 2048, "joint", None, "`bonsai_ternary_pouw`, no custodian corrupt")]))
+    out.append(("TwoCorrupt", [("pt6n2560TwoCorrupt", q(6), 2560, "twoCorrupt", None, "`compact_mlwe`, two custodians corrupt"),
+                               ("q5n2048TwoCorrupt", q(5), 2048, "twoCorrupt", None, "`bonsai_ternary_pouw`, two custodians corrupt")]))
     return out
 
 
@@ -341,21 +364,29 @@ def lean_list(xs):
     return "[" + ", ".join(str(x) for x in xs) + "]"
 
 
-def emit_row(name, q, n, view, fixed, out):
+def lean_params(P):
+    return f"⟨{P.n}, {P.q}, {P.ss.numerator}, {P.ss.denominator}, {P.se.numerator}, {P.se.denominator}⟩"
+
+
+def row_params(q, n, view):
     k = VIEW[view]
     w = share_sum(CMLWE_SHARE, k)
-    ss, se = variance(w), variance(share_sum(CMLWE_NOISE, k))
-    P = Params(n, q, ss, se)
+    return Params(n, q, variance(w), variance(share_sum(CMLWE_NOISE, k))), w, k
+
+
+def emit_row(name, q, n, view, fixed, note, out, summary):
+    P, w, k = row_params(q, n, view)
     width = lambda g: 2 if g < 128 else 8
-    out.append(f"\n/-! ### `{name}`: q = {q}, n = {n}, {view} view -/\n")
-    out.append(f"def {name}.params : LweParams := ⟨{n}, {q}, {ss.numerator}, {ss.denominator}, {se.numerator}, {se.denominator}⟩")
+    out.append(f"\n/-! ## `{name}`: {note}\n\n`q = {q}`, `n = {n}`, {view} view ({k} honest shares). -/\n")
+    out.append(f"def {name}.params : LweParams := {lean_params(P)}")
     out.append(f"def {name}.weights : List Nat := {lean_list(w)}")
-    for tag, C in (("classical", CLASSICAL), ("quantum", QUANTUM)):
+    out.append(f"\ntheorem {name}.view : Views.ViewOK {name}.params {name}.weights {k} := by decide")
+    for tag, cname, C in MODELS:
         s = Fr(C.sieve, DEN)
         if fixed is None:
             pb = primal_min_beta(P, C.kannan)
             td, _ = best(lambda t: dual_bound_ok(P, C, t), (s * pb).__floor__() + Fr(2))
-            th, cert = best(lambda t: hybrid_cert(P, C, t, w, width, do_prune=False), td)
+            th, _ = best(lambda t: hybrid_cert(P, C, t, w, width, do_prune=False), td)
             cert = hybrid_cert(P, C, th, w, width)
         else:
             pb = beta_T(C, fixed)
@@ -364,37 +395,107 @@ def emit_row(name, q, n, view, fixed, out):
             assert dual_bound_ok(P, C, td), name
             cert = hybrid_cert(P, C, th, w, lambda g: 16)
             assert cert is not None, name
-        pre = f"{name}.{tag}"
-        out.append(f"def {pre}.primalBeta : Nat := {pb}")
-        out.append(f"def {pre}.dualT : Nat × Nat := ({td.numerator}, {td.denominator})")
-        out.append(f"def {pre}.dualBetaT : Nat := {beta_T(C, td)}")
-        out.append(f"def {pre}.hybridT : Nat × Nat := ({th.numerator}, {th.denominator})")
-        out.append(f"def {pre}.hybridBetaT : Nat := {beta_T(C, th)}")
         nr0, b0, blocks = cert
-        out.append(f"def {pre}.prefilter : Nat × Nat := ({nr0}, {b0})")
-        out.append(f"def {pre}.blocks : List Block :=\n  [" + ",\n   ".join(
+        pre = f"{name}.{tag}"
+        out.append(f"\ndef {pre}.blocks : List Block :=\n  [" + ",\n   ".join(
             f"mkBlock {name}.weights {ga} {nr} {blo} {lean_list(nus)}" for ga, nr, blo, nus in blocks) + "]")
+        out.append(f"\n/-- `{name}`, {tag}: primal `β ≥ {pb}` ({float(s * pb):.1f} bits), dual `≥ {float(td):.1f}`, "
+                   f"hybrid `≥ {float(th):.1f}` bits. -/")
+        out.append(f"theorem {pre} :\n    RowBound {name}.params {cname} {name}.weights {pb} "
+                   f"({td.numerator}, {td.denominator}) ({th.numerator}, {th.denominator}) :=\n"
+                   f"  rowBound_of_checks (βd := {beta_T(C, td)}) (βh := {beta_T(C, th)}) (nr0 := {nr0}) (β0 := {b0})\n"
+                   f"    (blocks := {pre}.blocks) (by decide) (by decide +kernel) (by decide) (by decide)\n"
+                   f"    (by decide +kernel) (by decide +kernel)")
+        if fixed is None:
+            # tightness of the dual threshold under the checker, and of the primal block size under the model
+            tn = td + Fr(1, 10)
+            out.append(f"\n/-- The dual check does not pass at `{float(tn):.1f}` bits. -/")
+            out.append(f"theorem {pre}.dual_check_fails_above :\n    allFrom (dualOK {name}.params {cname} {P.n} "
+                       f"{tn.numerator} {tn.denominator}) 50 ({beta_T(C, tn)} - 50) = false := by decide +kernel")
+            if tag == "classical":
+                m = witness_m(P, C.kannan, pb)
+                if m is not None:
+                    out.append(f"\n/-- The primal block size `{pb}` is attained with `m = {m}` samples. -/")
+                    out.append(f"theorem {name}.primalAttained : PrimalAttainedAt {name}.params {cname} {m} {pb} :=\n"
+                               f"  primalAttainedAt_of_witness (by decide) {m} {pb} (by decide) (by decide +kernel)")
+        summary.append(dict(row=name, model=tag, q=q, n=n, view=view, primal_beta=pb,
+                            primal_bits=float(s * pb), dual_bits=float(td), hybrid_bits=float(th)))
         print(f"{name:22s} {tag:9s} primal beta >= {pb} ({float(s * pb):.1f} b)  dual >= {float(td):.1f}  "
               f"hybrid >= {float(th):.1f}  blocks {len(blocks)}  bands {sum(len(b[3]) for b in blocks)}  "
               f"prefilter nr0 = {nr0}, beta0 = {b0}",
               file=sys.stderr, flush=True)
 
 
+def emit_teeth(out):
+    """For each plane count with a tight row: the largest dimension d - 512 k at which the model itself
+    has a primal attack below the target, as an explicit (m, beta)."""
+    C = MODELS[0][2]
+    out.append("\n/-! ## Teeth: a smaller dimension admits an explicit primal attack below "
+               f"{TARGET_BITS} bits -/\n")
+    for p in range(5, 10):
+        q = math.prod(LLAMA_PRIMES[:p])
+        n = LLAMA_D[p]
+        while True:
+            n -= 512
+            P, _, _ = row_params(q, n, "oneCorrupt")
+            pb = primal_min_beta(P, C.kannan)
+            m = witness_m(P, C.kannan, pb)
+            if m is not None and C.sieve * pb < DEN * TARGET_BITS:
+                break
+        notch = (LLAMA_D[p] - n) // 512
+        out.append(f"/-- `planes = {p}` at `d = {n}` ({notch} step{'s' if notch > 1 else ''} of 512 below the shipped "
+                   f"`{LLAMA_D[p]}`): BKZ-{pb} with `m = {m}` samples succeeds, {float(Fr(C.sieve, DEN) * pb):.1f} bits. -/")
+        out.append(f"theorem planes{p}.tooth_d{n} : PrimalAttackBelow {lean_params(P)} spikeClassical {TARGET_BITS} :=\n"
+                   f"  primalAttackBelow_of_witness (by decide) {m} {pb} (by decide) (by decide +kernel) (by decide)\n")
+        print(f"tooth planes{p}: d = {n}, beta = {pb}, m = {m}", file=sys.stderr, flush=True)
+
+
+HEADER = """import Hfhss.ConcreteSecurity.Rows
+
+/-!
+# {title}
+
+Generated by `validation/lattice_bound_certificates.py`. The script searches for thresholds and
+certificates and is not trusted: every theorem below is closed by kernel evaluation of the Lean
+checkers (`decide +kernel`), whose soundness is proved in `Primal.lean`, `Dual.lean`, `Hybrid.lean`.
+-/
+
+namespace Hfhss.ConcreteSecurity.Shipped
+
+open Hfhss.ConcreteSecurity
+"""
+FOOTER = "\nend Hfhss.ConcreteSecurity.Shipped\n"
+
+
 def main():
+    import json
+    import os
     ap = argparse.ArgumentParser()
-    ap.add_argument("--row", nargs="*", default=None)
-    ap.add_argument("--out", default=None)
+    ap.add_argument("--group", nargs="*", default=None, help="only these files (e.g. Planes6 Teeth)")
+    ap.add_argument("--lean-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lean",
+                                                       "Hfhss", "ConcreteSecurity", "Shipped"))
+    ap.add_argument("--summary", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "results",
+                                                      "lean_lattice_bounds.json"))
     args = ap.parse_args()
-    out = []
-    for name, q, n, view, fixed in rows():
-        if args.row is None or name in args.row:
-            emit_row(name, q, n, view, fixed, out)
-    text = "\n".join(out) + "\n"
-    if args.out:
-        with open(args.out, "w") as fh:
-            fh.write(text)
-    else:
-        sys.stdout.write(text)
+    os.makedirs(args.lean_dir, exist_ok=True)
+    summary = []
+    for fname, rws in groups():
+        if args.group is not None and fname not in args.group:
+            continue
+        out = [HEADER.format(title=f"Shipped lattice rows: `{fname}` (`ConcreteSecurity/Shipped/{fname}.lean`)")]
+        for name, q, n, view, fixed, note in rws:
+            emit_row(name, q, n, view, fixed, note, out, summary)
+        with open(os.path.join(args.lean_dir, fname + ".lean"), "w") as fh:
+            fh.write("\n".join(out) + "\n" + FOOTER)
+    if args.group is None or "Teeth" in args.group:
+        out = [HEADER.format(title="Teeth for the plane table (`ConcreteSecurity/Shipped/Teeth.lean`)")]
+        emit_teeth(out)
+        with open(os.path.join(args.lean_dir, "Teeth.lean"), "w") as fh:
+            fh.write("\n".join(out) + FOOTER)
+    if args.group is None:
+        with open(args.summary, "w") as fh:
+            json.dump(summary, fh, indent=1)
+            fh.write("\n")
 
 
 if __name__ == "__main__":
