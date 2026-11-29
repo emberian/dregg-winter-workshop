@@ -4,11 +4,12 @@ import Dsig.Emit.RealCryptoDescriptors
 
 ## Statement
 
-`aes128GcmDescriptor m` is satisfied by a witness for the public columns of `(iv, X, tag)` only if
-some 16-byte key `K` has `gcmTagOfInput K iv X = tag`, where `X` is the GHASH input of `m` blocks
-(`ghashInput aad ct`: padded AAD, padded ciphertext, the two bit lengths). The key is private. The
-shape parameter is the number `m` of GHASH blocks, so any byte lengths of AAD and ciphertext with
-the same block count share a descriptor.
+A witness satisfying `aes128GcmDescriptor m` for the public columns of `(iv, X, tag)` commits to
+a 16-byte key `K` (the round key on row `0` of `aes`, `keyOf` in `Dsig.Emit.Aes128GcmSound`) with
+`gcmTagOfInput K iv X = tag`, where `X` is the GHASH input of `m` blocks (`ghashInput aad ct`:
+padded AAD, padded ciphertext, the two bit lengths). The key is private. The shape parameter is
+the number `m` of GHASH blocks, so any byte lengths of AAD and ciphertext with the same block
+count share a descriptor.
 
 ## Specification
 

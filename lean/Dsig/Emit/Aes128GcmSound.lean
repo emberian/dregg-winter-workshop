@@ -2,13 +2,14 @@ import Dsig.Emit.Aes128GcmRows
 
 /-! # Soundness of the AES-128-GCM descriptor
 
-`aes128GcmDescriptor_sound`: an assignment satisfying `aes128GcmDescriptor m` whose public
-columns hold `iv`, the GHASH input of `(aad, ct)` and `tag` certifies a 16-byte key `K` with
-`aes128GcmTag K iv aad ct = tag`, the tag of the specification in
-`Dsig.Emit.Aes128GcmDescriptor`. `aes128GcmDescriptor_sound_open` states the same as successful
-authenticated decryption.
-
-The key is the round key on row `0` of `aes`. Induction over the rows `1 .. 10` of `aes` gives
+`aes128GcmDescriptor_sound_key`: for an assignment satisfying `aes128GcmDescriptor m` whose
+public columns hold `iv`, the GHASH input of `(aad, ct)` and `tag`, the key `keyOf m pub w` read
+from the witness (the round key on row `0` of `aes`) has
+`aes128GcmTag (keyOf m pub w) iv aad ct = tag`, the tag of the specification in
+`Dsig.Emit.Aes128GcmDescriptor`. `aes128GcmDescriptor_sound_open_key` states the same as
+successful authenticated decryption. The existential forms `aes128GcmDescriptor_sound` and
+`aes128GcmDescriptor_sound_open` follow; on their own they say little, since for most
+`(iv, aad, ct, tag)` some key has that tag. Induction over the rows `1 .. 10` of `aes` gives
 round key `r` and the two cipher states after round `r` (`rounds`); induction over the blocks and
 the 128 steps of each block of `gh` gives the pair `(Z_j, V_j)` of Algorithm 1 and the GHASH
 value `Y_i` (`gh_all`). The tag row combines the last GHASH value and `E_K(J0)`.
@@ -326,46 +327,82 @@ end
 
 /-! ## Soundness -/
 
-/-- **Soundness for a GHASH input.** A satisfying assignment of `aes128GcmDescriptor m` whose
-public columns hold `iv`, the `m`-block GHASH input `xs` and `tag` certifies a 16-byte key under
-which `xs` has the tag `tag`. -/
-theorem gcmTagOfInput_sound (m : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20) (pub w : TableAssignment)
+/-- The key a witness commits to: the bytes of the round key `k` on row `0` of `aes`. -/
+def keyOf (m : Nat) (pub w : TableAssignment) : List Nat := aBlk m pub w 0 "k"
+
+theorem keyOf_length (m : Nat) (pub w : TableAssignment) : (keyOf m pub w).length = 16 :=
+  mkBlock_length _
+
+theorem keyOf_lt (m : Nat) (pub w : TableAssignment) : ∀ b ∈ keyOf m pub w, b < 256 :=
+  aBlk_lt 0 "k"
+
+/-- **Soundness for a GHASH input.** For a satisfying assignment of `aes128GcmDescriptor m` whose
+public columns hold `iv`, the `m`-block GHASH input `xs` and `tag`, the committed key
+`keyOf m pub w` gives `xs` the tag `tag`. -/
+theorem gcmTagOfInput_sound_key (m : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20) (pub w : TableAssignment)
     (iv xs tag : List Nat) (hxs : xs.length = 16 * m) (hivb : ∀ b ∈ iv, b < 256)
     (htag : tag.length = 16) (htagb : ∀ b ∈ tag, b < 256)
     (hiv : IvEncoded pub iv) (hxb : XbEncoded m pub xs) (htg : TagEncoded pub tag)
     (hsat : Sat (aes128GcmDescriptor m) pub w) :
-    ∃ key : List Nat, key.length = 16 ∧ (∀ b ∈ key, b < 256) ∧ gcmTagOfInput key iv xs = tag := by
+    gcmTagOfInput (keyOf m pub w) iv xs = tag := by
   obtain ⟨_, hh10, hj10⟩ := rounds hsat hiv hivb 10 (Nat.le_refl _)
-  refine ⟨aBlk m pub w 0 "k", mkBlock_length _, aBlk_lt 0 "k", ?_⟩
-  unfold gcmTagOfInput
+  unfold keyOf gcmTagOfInput
   simp only [aesEncrypt]
   rw [hxs, show 16 * m / 16 = m by omega, ← hh10, ← hj10]
   refine (eq_mkBlock htag fun i hi => ?_).symm
   rw [tag_byte hsat htg htagb i hi, ht_bytes hsat hm1 hm hxb i hi, ← finE_row hsat i hi,
     ← aBlk_getD 10 "jo" i hi]
 
-/-- **Soundness of `aes128GcmDescriptor`.** A satisfying assignment whose public columns hold
-`iv`, the GHASH input of `(aad, ct)` (of `m` blocks) and `tag` certifies a 16-byte key `K` with
-`aes128GcmTag K iv aad ct = tag`. -/
+theorem gcmTagOfInput_sound (m : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20) (pub w : TableAssignment)
+    (iv xs tag : List Nat) (hxs : xs.length = 16 * m) (hivb : ∀ b ∈ iv, b < 256)
+    (htag : tag.length = 16) (htagb : ∀ b ∈ tag, b < 256)
+    (hiv : IvEncoded pub iv) (hxb : XbEncoded m pub xs) (htg : TagEncoded pub tag)
+    (hsat : Sat (aes128GcmDescriptor m) pub w) :
+    ∃ key : List Nat, key.length = 16 ∧ (∀ b ∈ key, b < 256) ∧ gcmTagOfInput key iv xs = tag :=
+  ⟨keyOf m pub w, keyOf_length m pub w, keyOf_lt m pub w,
+    gcmTagOfInput_sound_key m hm1 hm pub w iv xs tag hxs hivb htag htagb hiv hxb htg hsat⟩
+
+/-- **Soundness of `aes128GcmDescriptor`.** For a satisfying assignment whose public columns hold
+`iv`, the GHASH input of `(aad, ct)` (of `m` blocks) and `tag`, the committed key
+`keyOf m pub w` gives `(iv, aad, ct)` the AES-128-GCM tag `tag`. -/
+theorem aes128GcmDescriptor_sound_key (m : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20)
+    (pub w : TableAssignment) (iv aad ct tag : List Nat) (hlen : (ghashInput aad ct).length = 16 * m)
+    (hivb : ∀ b ∈ iv, b < 256) (htag : tag.length = 16) (htagb : ∀ b ∈ tag, b < 256)
+    (hiv : IvEncoded pub iv) (hxb : XbEncoded m pub (ghashInput aad ct)) (htg : TagEncoded pub tag)
+    (hsat : Sat (aes128GcmDescriptor m) pub w) :
+    aes128GcmTag (keyOf m pub w) iv aad ct = tag :=
+  gcmTagOfInput_sound_key m hm1 hm pub w iv (ghashInput aad ct) tag hlen hivb htag htagb hiv hxb
+    htg hsat
+
+/-- **Soundness as decryption.** Under the same hypotheses the committed key `keyOf m pub w`
+opens `(iv, aad, ct, tag)` under SP 800-38D §7.2, to the plaintext `gctr (keyOf m pub w) iv ct`. -/
+theorem aes128GcmDescriptor_sound_open_key (m : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20)
+    (pub w : TableAssignment) (iv aad ct tag : List Nat) (hlen : (ghashInput aad ct).length = 16 * m)
+    (hivb : ∀ b ∈ iv, b < 256) (htag : tag.length = 16) (htagb : ∀ b ∈ tag, b < 256)
+    (hiv : IvEncoded pub iv) (hxb : XbEncoded m pub (ghashInput aad ct)) (htg : TagEncoded pub tag)
+    (hsat : Sat (aes128GcmDescriptor m) pub w) :
+    aes128GcmOpen (keyOf m pub w) iv aad ct tag = some (gctr (keyOf m pub w) iv ct) := by
+  simp [aes128GcmOpen,
+    aes128GcmDescriptor_sound_key m hm1 hm pub w iv aad ct tag hlen hivb htag htagb hiv hxb htg hsat]
+
 theorem aes128GcmDescriptor_sound (m : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20) (pub w : TableAssignment)
     (iv aad ct tag : List Nat) (hlen : (ghashInput aad ct).length = 16 * m)
     (hivb : ∀ b ∈ iv, b < 256) (htag : tag.length = 16) (htagb : ∀ b ∈ tag, b < 256)
     (hiv : IvEncoded pub iv) (hxb : XbEncoded m pub (ghashInput aad ct)) (htg : TagEncoded pub tag)
     (hsat : Sat (aes128GcmDescriptor m) pub w) :
     ∃ key : List Nat, key.length = 16 ∧ (∀ b ∈ key, b < 256) ∧ aes128GcmTag key iv aad ct = tag :=
-  gcmTagOfInput_sound m hm1 hm pub w iv (ghashInput aad ct) tag hlen hivb htag htagb hiv hxb htg hsat
+  ⟨keyOf m pub w, keyOf_length m pub w, keyOf_lt m pub w,
+    aes128GcmDescriptor_sound_key m hm1 hm pub w iv aad ct tag hlen hivb htag htagb hiv hxb htg hsat⟩
 
-/-- **Soundness as decryption.** Under the hypotheses of `aes128GcmDescriptor_sound`, some 16-byte
-key opens `(iv, aad, ct, tag)` under SP 800-38D §7.2, to the plaintext `gctr key iv ct`. -/
 theorem aes128GcmDescriptor_sound_open (m : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20)
     (pub w : TableAssignment) (iv aad ct tag : List Nat) (hlen : (ghashInput aad ct).length = 16 * m)
     (hivb : ∀ b ∈ iv, b < 256) (htag : tag.length = 16) (htagb : ∀ b ∈ tag, b < 256)
     (hiv : IvEncoded pub iv) (hxb : XbEncoded m pub (ghashInput aad ct)) (htg : TagEncoded pub tag)
     (hsat : Sat (aes128GcmDescriptor m) pub w) :
     ∃ key : List Nat, key.length = 16 ∧ (∀ b ∈ key, b < 256) ∧
-      aes128GcmOpen key iv aad ct tag = some (gctr key iv ct) := by
-  obtain ⟨key, hl, hb, h⟩ :=
-    aes128GcmDescriptor_sound m hm1 hm pub w iv aad ct tag hlen hivb htag htagb hiv hxb htg hsat
-  exact ⟨key, hl, hb, by simp [aes128GcmOpen, h]⟩
+      aes128GcmOpen key iv aad ct tag = some (gctr key iv ct) :=
+  ⟨keyOf m pub w, keyOf_length m pub w, keyOf_lt m pub w,
+    aes128GcmDescriptor_sound_open_key m hm1 hm pub w iv aad ct tag hlen hivb htag htagb hiv hxb
+      htg hsat⟩
 
 end Dsig.Emit.Aes128Gcm
