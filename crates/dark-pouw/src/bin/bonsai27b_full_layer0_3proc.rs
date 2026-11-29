@@ -90,6 +90,11 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let mut p = Party::new(net, pair, urandom32());
     p.tamper_onehot = args.iter().any(|a| a == "--tamper-onehot") && id == 0;
     p.tamper = arg(args, "--tamper");
+    // A rushing custodian that deviates in a Beaver opening and echoes its peers' MAC-check digests back.
+    if p.tamper.as_deref() == Some("echo_mul_open") {
+        p.tamper = Some("mul_open".into());
+        p.echo_digests = true;
+    }
     p.dealer_free = args.iter().any(|a| a == "--dealer-free");
     for w in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
         match w {
@@ -97,6 +102,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             "sacrifice" => p.checks.sacrifice = false,
             "dual" => p.checks.dual = false,
             "range" => p.checks.range = false,
+            "digest" => p.checks.digest_labels = false,
             "freivalds" => p.checks.freivalds = false,
             "fingerprint" => p.checks.fingerprint = false,
             "settle" => p.checks.settle = false,
@@ -119,24 +125,39 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     }
     let preprocess_ms = t_pre.elapsed().as_secs_f64() * 1e3;
     p.net.client.send(b"READY").map_err(|e| e.to_string())?;
-    // Client input: t, then this custodian's share of x0.
+    // Client input header: t. The input itself arrives later as the public x0 - rho (masked input, below).
     let hdr = p.net.client.recv().map_err(|e| e.to_string())?;
     let t = u64::from_le_bytes(hdr[..8].try_into().unwrap()) as usize;
     assert_eq!(t, t_pub, "client input does not match the preprocessed token count");
-    let x0 = dec_u64(&hdr[8..]);
-    assert_eq!(x0.len(), t * D);
+    let rho_p = p.input_mask_share(t * D);
     let mut mb = if mode_b { Some(modeb::ModeBCustodian::new(&mut p, &m.out, fb, t)) } else { None };
     drop(m);
     let offline_ms = t_off.elapsed().as_secs_f64() * 1e3;
     // Self-check of the limb GEMM against the exact i128 sum on a few entries of this share.
-    let xr = layer::rotate(&x0.iter().map(|&v| v).collect::<Vec<_>>()[..t.min(2) * D].to_vec(), t.min(2), &plan.gate.signs);
+    let xr = layer::rotate(&rho_p[..t.min(2) * D].to_vec(), t.min(2), &plan.gate.signs);
     let probe = plan.gate.gemm(&xr, t.min(2));
     for &(r, j) in &[(0usize, 0usize), (0, 1234), (t.min(2) - 1, 17407)] {
         assert_eq!(probe[r * plan.gate.n + j], plan.gate.entry_ref(&xr, r, j), "limb GEMM self-check");
     }
     let t_on = Instant::now();
+    // Masked client input: the custodians authenticate a random [rho] (each contributes rho_p), send their value and
+    // MAC shares of rho to the client, and receive the public x0 - rho; [x0] = [rho] + (x0 - rho). A custodian that
+    // reports a wrong rho_p shifts the input, and the client rejects at the end, when it learns Delta and checks the
+    // rho MACs next to the output MACs. No custodian ever holds a share of x0 that it could replace before
+    // authentication.
     p.net.set_stage("input_auth");
-    let x0a = p.auth3(&x0);
+    let ra = p.auth3(&rho_p);
+    let mut rv = ra.v.clone();
+    if p.fire("input_rho") {
+        rv[0] = fp61_add(rv[0], TAMPER_DELTA);
+    }
+    let mut rmsg = b"RHOS".to_vec();
+    rmsg.extend(enc_u64(&rv));
+    rmsg.extend(enc_u64(&ra.m));
+    p.net.client.send(&rmsg).map_err(|e| e.to_string())?;
+    let pub_in = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
+    assert_eq!(pub_in.len(), t * D, "client sent a masked input of the wrong length");
+    let x0a = p.add_public_vec(&ra, &pub_in);
     let y = {
         let mut hook = |pp: &mut Party, gr: &mpc::Au, tt: usize| mb.as_mut().unwrap().run(pp, gr, tt);
         let h: layer::OutProjHook = if mode_b { Some(&mut hook) } else { None };
@@ -158,7 +179,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         .collect();
     let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"fingerprint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.fingerprint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
     let json = format!(
-        "{{\"id\":{id},\"threads\":{threads},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"one_hot_checked_gates_as_evaluator\":{},\
+        "{{\"id\":{id},\"threads\":{threads},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"spline_gates_dual_checked\":{},\
 \"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
 \"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
         p.spline_gates,
@@ -240,17 +261,30 @@ struct RunCfg {
 }
 
 /// Client-side output check: `Delta_i` must agree between its two holders, and `sum_p m_p = Delta sum_p y_p`.
-fn client_mac_check(y: &[u64], macs: &[Vec<u8>]) -> bool {
-    let parsed: Vec<(u64, u64, Vec<u64>)> = macs.iter().map(|m| (u64::from_le_bytes(m[4..12].try_into().unwrap()), u64::from_le_bytes(m[12..20].try_into().unwrap()), dec_u64(&m[20..]))).collect();
+/// `Delta` from the three `MACS` messages if every `Delta_i` agrees between its two holders.
+fn client_delta(macs: &[Vec<u8>]) -> Option<u64> {
+    let parts: Vec<(u64, u64)> = macs.iter().map(|m| (u64::from_le_bytes(m[4..12].try_into().unwrap()), u64::from_le_bytes(m[12..20].try_into().unwrap()))).collect();
     let mut delta = 0u64;
     for j in 0..3 {
         // Holder j + 1 reports (Delta_{j+2}, Delta_j); holder j + 2 reports (Delta_j, Delta_{j+1}).
-        let (from1, from2) = (parsed[(j + 1) % 3].1, parsed[(j + 2) % 3].0);
+        let (from1, from2) = (parts[(j + 1) % 3].1, parts[(j + 2) % 3].0);
         if from1 != from2 {
-            return false;
+            return None;
         }
         delta = fp61_add(delta, from1);
     }
+    Some(delta)
+}
+
+/// Client-side check of the input mask: `sum_p m_p = Delta rho` for the `rho` the client used.
+fn client_rho_check(macs: &[Vec<u8>], rho: &[u64], rho_macs: &[Vec<u64>]) -> bool {
+    let Some(delta) = client_delta(macs) else { return false };
+    rho_macs.iter().all(|m| m.len() == rho.len()) && (0..rho.len()).all(|i| fp61_add(fp61_add(rho_macs[0][i], rho_macs[1][i]), rho_macs[2][i]) == dark_nonlin::field61::fp61_mul(delta, rho[i]))
+}
+
+fn client_mac_check(y: &[u64], macs: &[Vec<u8>]) -> bool {
+    let parsed: Vec<(u64, u64, Vec<u64>)> = macs.iter().map(|m| (u64::from_le_bytes(m[4..12].try_into().unwrap()), u64::from_le_bytes(m[12..20].try_into().unwrap()), dec_u64(&m[20..]))).collect();
+    let Some(delta) = client_delta(macs) else { return false };
     if parsed.iter().any(|p| p.2.len() != y.len()) {
         return false;
     }
@@ -328,10 +362,27 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         sh[1].push(b);
         sh[2].push(fp61_sub(fp61_sub(xv, a), b));
     }
-    for (i, l) in links.iter_mut().enumerate() {
-        let mut msg = (t as u64).to_le_bytes().to_vec();
-        msg.extend_from_slice(&enc_u64(&sh[i]));
-        l.send(&msg).map_err(|e| e.to_string())?;
+    // Masked input: header, then each custodian's rho shares, then the public x0 - rho to all three.
+    for l in links.iter_mut() {
+        l.send(&(t as u64).to_le_bytes()).map_err(|e| e.to_string())?;
+    }
+    let xv_all: Vec<u64> = (0..t * D).map(|i| fp61_add(fp61_add(sh[0][i], sh[1][i]), sh[2][i])).collect();
+    let mut rho = vec![0u64; t * D];
+    let mut rho_macs: Vec<Vec<u64>> = Vec::with_capacity(3);
+    for l in links.iter_mut() {
+        let m = l.recv().map_err(|e| format!("CUSTODIAN_ABORT before the input mask: {e}"))?;
+        if !m.starts_with(b"RHOS") || m.len() != 4 + 16 * t * D {
+            return Err("CUSTODIAN_ABORT: malformed input-mask message".into());
+        }
+        let v = dec_u64(&m[4..4 + 8 * t * D]);
+        for i in 0..t * D {
+            rho[i] = fp61_add(rho[i], v[i]);
+        }
+        rho_macs.push(dec_u64(&m[4 + 8 * t * D..]));
+    }
+    let pub_in = enc_u64(&(0..t * D).map(|i| fp61_sub(xv_all[i], rho[i])).collect::<Vec<_>>());
+    for l in links.iter_mut() {
+        l.send(&pub_in).map_err(|e| e.to_string())?;
     }
     // Receive traced openings, the output, and stats.
     let online_wall_ms: f64;
@@ -356,7 +407,7 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
             return Err(format!("CUSTODIAN_ABORT exit codes {codes:?}"));
         };
         if msgs[0].starts_with(b"MACS") {
-            let ok = client_mac_check(&y_field, &msgs);
+            let ok = client_mac_check(&y_field, &msgs) && client_rho_check(&msgs, &rho, &rho_macs);
             client_mac_ok = Some(ok);
             continue;
         }
@@ -433,11 +484,13 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
     let noise = max_abs_diff(&h1.y, &h2.y);
     println!("suite: honest run-to-run max|dy| = {noise:.3e}");
     // (class, deviating custodian, check disabled in the weakened run, what the deviation is)
-    let caught: [(&str, usize, &str, &str); 17] = [
-        ("input_auth", 1, "mac", "wrong masked share in the authentication of the client input"),
+    let caught: [(&str, usize, &str, &str); 19] = [
+        ("input_auth", 1, "mac", "wrong masked share in the authentication of the input mask rho"),
+        ("input_rho", 1, "mac", "custodian reports a wrong share of the input mask rho to the client (shifts the input)"),
         ("linear", 1, "mac", "error added to the custodian's own share of qkv after the local projection"),
         ("square_out", 1, "mac", "error added to the custodian's output share of a Beaver square"),
         ("mul_open", 1, "mac", "wrong share of e = x - alpha in a Beaver product opening"),
+        ("echo_mul_open", 1, "digest", "rushing custodian: wrong share of e in a Beaver opening, then echoes its peers' MAC-check digests"),
         ("mul_out", 1, "mac", "error added to the custodian's output share of a Beaver product"),
         ("mul_triple", 1, "sacrifice", "dealer deals gamma = alpha beta + delta with a MAC consistent with the bad gamma"),
         ("mac_corr", 1, "mac", "dealer deals a wrong MAC correction for alpha"),
