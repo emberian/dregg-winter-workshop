@@ -10,6 +10,16 @@ it to another. The definitions take the curve as a parameter (`Curve`); `p256` i
 
 Inverses are by the extended Euclidean algorithm (`invMod`), and `invMod_spec` shows the result is
 an inverse whenever one exists, with no primality assumption on the modulus.
+
+Since the specification is one evaluation order, a theorem stated against `ecdsaVerify` says
+nothing by itself about verifiers that compute `u1·G + u2·Q` another way (windowed or
+fixed-base tables, projective or complete formulas, a separate `u1·G` and `u2·Q`). Relating them
+would take the group laws on the curve and, for an arbitrary valid key, that it has order `n`
+(cofactor 1); neither is proved here. The evidence that the orders agree is testing: the
+`#guard`s below, and the Wycheproof `ecdsa_secp256r1_sha256` vectors in the Rust tests, where the
+circuit's assignment builder (this order on the affine law) and the reference verifier
+(projective arithmetic) agree on all 174 valid vectors and on the 23 invalid ones whose signature
+parses with `r, s ∈ [1, n - 1]`, including the point-duplication and Shamir edge cases.
 -/
 
 namespace Dsig.Emit.P256
