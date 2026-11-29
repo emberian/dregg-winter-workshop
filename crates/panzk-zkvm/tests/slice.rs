@@ -85,6 +85,11 @@ fn a_different_statement_is_rejected() {
     let mut other = stmt;
     other.base += 128;
     assert!(system.verify(&other, &proof).is_err());
+    // A base that is not cell-aligned is not a statement at all: its low bits would be confused
+    // with the cell index of a request.
+    let mut other = stmt;
+    other.base += 8;
+    assert_eq!(rejected_by(system.verify(&other, &proof)), "statement");
 }
 
 /// The prover has no run for a message that is not well formed, and none for a digest that is

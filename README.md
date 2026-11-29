@@ -44,3 +44,19 @@ contains no constraint authoring and no Pancake semantics. A compiled circuit ha
 per boolean gate, and `dsig-piop` accepts descriptors of at most 1 MiB. The largest example, one
 64-bit multiplication, has 24,839 gates and a 481 kB descriptor, so programs much beyond 30,000
 gates do not load.
+
+## The semantic zkVM slice
+
+`docs/SEMANTIC_ZKVM.md` describes a zkVM whose instruction set is the source semantics, with
+memory and coprocessor calls answered outside the compiled circuit on one committed bit table.
+`lean/PanZk/Zkvm/` proves that this externalization agrees with real loads, stores and calls
+(`run_sound`), and `crates/panzk-zkvm` proves one program end to end: a message parser with a
+SHA-256 call.
+
+    cd lean && lake build panzk-zkvm-emit panzk-emit
+    .lake/build/bin/panzk-zkvm-emit | python3 ../crates/panzk-zkvm/sha-msg.py > ../crates/panzk-zkvm/sha-msg.sexp
+    .lake/build/bin/panzk-emit ../crates/panzk-zkvm/artifacts ../crates/panzk-zkvm/sha-msg.sexp
+    cd .. && cargo test -p panzk-zkvm
+    cargo run --release -p panzk-zkvm --example slice
+
+The document lists what is proved, what is only tested, and what is open.

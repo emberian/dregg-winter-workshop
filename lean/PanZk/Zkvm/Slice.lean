@@ -13,7 +13,7 @@ public digest, `5` the result, `6, 7` the loaded magic and length, `8..11` the l
     x5 := (x6 ^ MAGIC) | (x7 ^ 32) | (x8 ^ x1) | (x9 ^ x2) | (x10 ^ x3) | (x11 ^ x4)
 
 `sliceExt` is what the compiler compiles, and `panzk-zkvm-emit` prints it as the crepLang
-program of `programs/sha-msg.sexp`. -/
+program of `crates/panzk-zkvm/sha-msg.sexp`. -/
 
 namespace PanZk.Zkvm
 
