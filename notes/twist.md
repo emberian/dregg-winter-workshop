@@ -133,7 +133,84 @@ The one-hot tables are never materialised; the prover works from the address dig
 
 ## 5. Soundness
 
-OPEN: filled in with the Lean development.
+Mechanised in `lean/Dsig/Piop/Twist.lean` and `lean/Dsig/Piop/TwistSumcheck.lean` (no Mathlib,
+no `sorry`, no added axioms).
+
+### 5.1 The relation (proved)
+
+`Twist.lean` works over any commutative ring of values, with Val defined by recursion on the
+cycle index from an *arbitrary* column `inc`.
+
+* `twist_identities_iff`: (R) and (W) hold on the first `T` cycles **iff** `inc` is the true
+  increment sequence (`inc j = wv j - mem_j[wa j]`) and every read returns the last write
+  (`rv j = mem_j[ra j]`). Both directions are by the induction `Val(., j) = mem_j`; there is
+  no circularity because (W) at cycles `< j` already determines `Val(., j)`.
+* `val_eq_valOrd_lt`: the recursive Val equals `init k + sum_{j' < T, j' < j} [wa j' = k] inc j'`,
+  the form the cycle sum-check uses, for every `j <= T`.
+* `unitVector_iff_orth_sum`: over a ring with `1 != 0`, a 0/1 vector is a unit vector iff its
+  distinct entries multiply to zero (the Boolean-point form of (O)) and it sums to one (S).
+* `tooth_char2_sum_one_weight3`, `tooth_char2_sum_one_not_unit`,
+  `tooth_char2_orth_rejects_weight3`: over `GF(2)` the vector `(1,1,1,0)` passes (S), is not a
+  unit vector, and fails (O). This is why wide digits carry the orthogonality check.
+
+Teeth (namespace `Twist.Teeth`, two-cycle traces over the integers), each a kernel-checked pair
+"rejected by the identities / accepted by one weakening":
+
+| forgery                         | rejected                         | accepted by                                  |
+|---------------------------------|----------------------------------|----------------------------------------------|
+| stale read                      | `tooth_stale_read_rejected`      | no (R): `..._passes_without_read_check`      |
+| increment against another cell  | `tooth_wrong_cell_rejected`      | no (W): `..._passes_without_write_check`     |
+| forged initial memory           | `tooth_forged_init_rejected`     | prover-chosen init: `..._passes_with_free_init` |
+| cycles exchanged                | `tooth_reordered_rejected`       | order `>` for `<`: `tooth_reordered_passes_with_gt` |
+
+### 5.2 Sum-check (proved, generic)
+
+`TwistSumcheck.lean`, over any integral domain with decidable equality, with the challenge
+set any duplicate-free list `S`; all bounds are exact counts, cross-multiplied.
+
+* `sumcheck_round_agree_le`: if the message `s` has at most `deg + 1` coefficients and passes
+  `s(0) + s(1) = claim`, and the true round polynomial `g` (degree at most `deg`) does not sum
+  to `claim`, then at most `deg` elements `r` of `S` have `s(r) = g(r)`.
+* `rbr_count`: a Boolean state function with per-round flip bounds `degAt` has, from a dead
+  state, at most `(sum of degAt) * |S|^(n-1)` live challenge tuples.
+* `sumcheck_sound`: for a false claim and **any prover strategy** (messages as a function of
+  the challenges so far), the verifier's round checks plus final oracle check pass on at most
+  `(sum of degAt) * |S|^(N-1)` of the `|S|^N` challenge tuples. `sumcheck_sound_two_phase`
+  gives the numerator `a*d1 + b*d2` for `a` rounds of degree `d1` then `b` of degree `d2`:
+  `3*kappa + (d+2)*tau` for the address-and-cycle sum-check, `max(d+2,3)*tau` for the cycle
+  sum-check, `12` for the lane sum-check. `sumcheck_sound_one_round` shows the hypotheses are
+  satisfiable.
+
+### 5.3 The Twist error bound
+
+`twistSchedule kappa tau d wide` lists the flip bound of every verifier challenge in
+transcript order (`wide` = number of one-hot digit columns over `ra` and `wa` together) and
+`twist_error_numerator` proves that it sums to
+
+    5*kappa + (d + 3)*tau + max(d + 2, 3)*tau + 3*wide + 16,
+
+i.e. the soundness error is at most that over `|F| = 2^320`: `tau + 2*kappa` for the zero-check
+points `r', rho, sigma`; `1 + 2*wide`, `wide` and `3` for the three batchings;
+`3*kappa + (d+2)*tau`, `max(d+2,3)*tau` and `12` for the three sum-checks.
+`twist_rbr_sound` turns a state function with these flip bounds into the `RatProb` inequality
+`accepting tuples / |S|^n <= numerator / |S|`.
+
+### 5.4 OPEN
+
+* **The multilinear-extension layer is not mechanised.** `sumcheck_sound` takes the true
+  partial sums and their degree-bounded univariate restrictions as hypotheses, and
+  `twist_rbr_sound` takes the state function and its flip bounds as hypotheses. Nothing in
+  Lean yet defines the Twist summands of section 4.2 as polynomials, proves their round
+  degrees, proves the zero-check and batching flip bounds of 1, or proves that the multilinear
+  identities at random points imply the pointwise identities of section 4.1. The end-to-end
+  statement "a verifier that accepts with probability above the bound implies a consistent
+  trace" is therefore assembled on paper from 5.1 to 5.3, not kernel-checked.
+* The challenge field `GF(2^320)` has no `LawfulIntegralDomain` instance in Lean; the theorems
+  are stated for an arbitrary integral domain.
+* The schedule counts each batching as independent scalars or powers of one scalar (same
+  total). It must be re-checked against the batching the Rust verifier actually uses.
+* No Law #1 descriptor: `PiopDescriptor` describes row constraints over `Fp61` tables and has
+  no construct for a characteristic-2 sum-check over a virtual polynomial.
 
 ## 6. Measurements
 
