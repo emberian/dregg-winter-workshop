@@ -6,10 +6,10 @@
 //! batched opening of the claims they leave), `verify` (Twist verifier, then the opening).
 //! Thread count follows `DSIG_THREADS`.
 //!
-//! `GF(2^64)` multiplication uses `PCLMULQDQ`/`PMULL` only when the build enables the target
-//! feature (`RUSTFLAGS="-C target-cpu=native"`); otherwise it is a 64-step bit-serial loop and
-//! every timing is 15x to 45x too slow. The harness refuses to measure that build unless given
-//! `--allow-portable-clmul`, and reports which backend it measured.
+//! The harness reports which carryless-multiply backend it measured (`inline`: the build enables
+//! `PCLMULQDQ`/`PMULL`; `detected`: found at run time, one call per product; `portable`: no
+//! hardware support) and refuses to time `portable` unless given `--allow-portable-clmul`. The
+//! sweep builds with `-C target-cpu=native`, so it measures `inline`.
 
 use std::time::Instant;
 
@@ -29,15 +29,13 @@ fn main() {
         Some(other) => panic!("unknown target {other}"),
     };
     let params = TwistParams::new(log_k, log_t, d).expect("parameters");
-    let clmul = if cfg!(all(target_arch = "x86_64", target_feature = "pclmulqdq")) {
-        "pclmulqdq"
-    } else if cfg!(all(target_arch = "aarch64", target_feature = "aes")) {
-        "pmull"
-    } else {
-        "portable"
+    let clmul = match dsig_binfield::clmul::backend() {
+        dsig_binfield::clmul::Backend::Inline => "inline",
+        dsig_binfield::clmul::Backend::Detected => "detected",
+        dsig_binfield::clmul::Backend::Portable => "portable",
     };
     if clmul == "portable" && !args.iter().any(|a| a == "--allow-portable-clmul") {
-        eprintln!("refusing to time the bit-serial carryless multiply; build with RUSTFLAGS=\"-C target-cpu=native\"");
+        eprintln!("refusing to time the portable carryless multiply (no PCLMULQDQ/PMULL on this host)");
         std::process::exit(2);
     }
 
