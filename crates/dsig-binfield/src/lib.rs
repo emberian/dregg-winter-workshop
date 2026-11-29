@@ -22,6 +22,7 @@ pub mod pcs;
 pub mod poly;
 pub mod tower;
 pub mod transcript;
+pub mod zk_masks;
 pub mod zk_pcs;
 pub mod zk_sumcheck;
 
