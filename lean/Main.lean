@@ -44,8 +44,8 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
   `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`;
 * `dsig-hypergraph/descriptors/test_circuits.dsig.cbor` (`Dsig.Hypergraph.hgBundle`) and
   `dsig-hypergraph/tests/kat/hypergraph_kat.txt`;
-* `dsig-hypergraph/descriptors/optics.dsig.cbor` (`Dsig.Hypergraph.opticFixtures`) and
-  `dsig-hypergraph/tests/kat/optic_kat.txt`.
+* `dsig-hypergraph/descriptors/optics.dsig.cbor` (`Dsig.Hypergraph.opticFixtures`),
+  `dsig-hypergraph/tests/kat/optic_kat.txt` and `dsig-hypergraph/tests/kat/step_kat.txt`.
 
 `dsig-emit nfa SPEC OUT` instead compiles one user NFA spec (see `Dsig.Emit.NfaSpec`).
 
@@ -162,7 +162,8 @@ private def allArtifacts (root : System.FilePath) :
   report := report ++ [s!"test_circuits\tcbor_bytes={hgBytes.size}\tcbor_pin={hgPin}"]
   let (opBytes, opPin) ← opticArtifact
   files := files ++ [(hg / "descriptors" / "optics.dsig.cbor", opBytes),
-    (hg / "tests" / "kat" / "optic_kat.txt", (Kat.renderLines Dsig.Hypergraph.opticKatLines).toUTF8)]
+    (hg / "tests" / "kat" / "optic_kat.txt", (Kat.renderLines Dsig.Hypergraph.opticKatLines).toUTF8),
+    (hg / "tests" / "kat" / "step_kat.txt", (Kat.renderLines Dsig.Hypergraph.stepKatLines).toUTF8)]
   report := report ++ [s!"optics\tcbor_bytes={opBytes.size}\tcbor_pin={opPin}"]
   pure (files, report)
 

@@ -118,3 +118,25 @@ fn proved_step_rejects_tampered_gradients_and_updates() {
     let other = step.eval(&w, &x, &t2).unwrap();
     assert!(check(&other).is_err());
 }
+
+/// `tests/kat/step_kat.txt`: the Lean training step (`Dsig.Hypergraph.trainingStep`, built on the
+/// Lean optic and proved to output the exact gradient by `trainingStep_eval`) evaluated on the
+/// `grad_*` circuits. The Rust step, built with Rust `to_optic`, agrees on every output.
+#[test]
+fn rust_step_agrees_with_the_lean_training_step() {
+    const KAT: &str = include_str!("kat/step_kat.txt");
+    let csv = |s: &str| -> Vec<Fp> { s.split(',').filter(|x| !x.is_empty()).map(|x| Fp::from_canonical(x.parse().unwrap()).unwrap()).collect() };
+    let mut n = 0;
+    for line in KAT.lines().filter_map(|l| l.strip_prefix("step ")) {
+        let f: Vec<&str> = line.split(' ').collect();
+        assert_eq!(f.len(), 5, "step line {line}");
+        assert_ne!(f[4], "none", "Lean evaluator failed on {}", f[0]);
+        let p: usize = f[1].parse().unwrap();
+        let eta = Fp::from_canonical(f[2].parse().unwrap()).unwrap();
+        assert_eq!(eta, Fp::new(3).inverse());
+        let step = training_step(&test_circuit(f[0]).unwrap(), p, eta).unwrap();
+        assert_eq!(step.hg.eval(&csv(f[3])).unwrap(), csv(f[4]), "{}", f[0]);
+        n += 1;
+    }
+    assert_eq!(n, 8);
+}

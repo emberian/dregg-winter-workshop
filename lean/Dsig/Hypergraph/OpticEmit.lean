@@ -1,5 +1,6 @@
 import Dsig.Hypergraph.Fixtures
 import Dsig.Hypergraph.OpticSound
+import Dsig.Hypergraph.TrainingStep
 
 /-! # `Dsig.Hypergraph.OpticEmit`: the emitted optics
 
@@ -71,5 +72,22 @@ def opticKatLines : List String :=
         match o.rev.toHg.eval (y.drop net.outputs.length ++ q) with
         | some g => s!"vjp {n} {natCsv (x.map (·.val))} {natCsv (q.map (·.val))} {natCsv (g.map (·.val))}"
         | none => s!"vjp {n} {natCsv (x.map (·.val))} {natCsv (q.map (·.val))} none")
+
+/-- `step <name> <nP> <eta> <w ++ x ++ t> <outputs>` for the training step of every `grad_*` test
+circuit (`nP = 4`, `eta = 1/3`, as `tests/reverse_ad_grad.rs`): the outputs are `Hg.eval` of the
+CSR image of `trainingStep`, for the Rust `training_step` to agree with. -/
+def stepKatLines : List String :=
+  let eta := Fp61.inv (Fp61.ofNat 3)
+  let draw (seed : UInt64) (n : Nat) : List Fp61 :=
+    ((List.range n).foldl (fun (acc : List Fp61 × UInt64) _ =>
+      let (z, s) := splitmix acc.2
+      (acc.1 ++ [Fp61.ofNat (z.toNat % 1000)], s)) ([], seed)).1
+  ["# Lean-computed evaluations of `Dsig.Hypergraph.trainingStep` (written by `lake exe dsig-emit`; do not edit)."] ++
+  ((testNets.filter fun (n, _) => n.startsWith "grad_").zipIdx.map fun ((n, net), k) =>
+    let x := draw (UInt64.ofNat (7000 + k)) (net.inputs.length + net.outputs.length)
+    let out : String := match (trainingStep net 4 eta).toHg.eval x with
+      | some (y : List Fp61) => natCsv (y.map Fp61.val)
+      | none => "none"
+    s!"step {n} 4 {eta.val} {natCsv (x.map Fp61.val)} {out}")
 
 end Dsig.Hypergraph
