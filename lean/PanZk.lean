@@ -1,7 +1,6 @@
 import PanZk.OpenTheory.Check
 import PanZk.OpenTheory.Tooth
 import PanZk.HolMeta.Intern
-import PanZk.HolMeta.Sound
 import PanZk.HolMeta.Sem
 import PanZk.HolMeta.TypeDef
 import PanZk.HolMeta.Subst
