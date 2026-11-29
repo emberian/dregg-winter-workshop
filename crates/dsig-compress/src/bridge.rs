@@ -9,9 +9,10 @@
 //! `c[v][t] = #{u : b(u, v) = 1 and bit t of alpha_u is 1} <= 2^l1`.
 //! The prover sends all `320 * 2^l2` counts. The verifier
 //! 1. reads `S_v` off the parities and checks `sum_v beta_v S_v = value` in `GF(2^320)`;
-//! 2. draws `eta` and `sigma` in `Ext5` and is left with the single linear form
-//!    `sum_x b(x) W(x) = sum_{v,t} eta^t eq(sigma, v) c[v][t]`, where
-//!    `W(u, v) = eq(sigma, v) sum_t eta^t bit_t(alpha_u)`.
+//! 2. draws `eta` in `Ext5` and is left with the single linear form
+//!    `sum_x b(x) W(x) = sum_{v,t} eta^(320 v + t) c[v][t]`, where
+//!    `W(u, v) = eta^(320 v) sum_t eta^t bit_t(alpha_u)`: equation `(v, t)` is weighted by the
+//!    power `eta^(320 v + t)`.
 //!
 //! The form is over `Fp61`, where the commitment lives: [`BridgeClaim::weight_at`] evaluates
 //! `W~` in `O(2^l1)`, and the caller discharges `(W, value)` with a linear-form opening that also
@@ -19,11 +20,12 @@
 //!
 //! Soundness. Let `b` be a bit vector. If the linear form holds but some integer equation
 //! `sum_u b(u, v) bit_t(alpha_u) = c[v][t]` fails, then the polynomial
-//! `sum_{v,t} eta^t eq(sigma, v) (lhs - c)[v][t]` is nonzero (both sides are below `2^l1 + 1 < p61`,
-//! so a difference that is nonzero over the integers is nonzero in `Fp61`), has degree `319` in `eta`
-//! and is multilinear in `sigma`, and vanishes at the drawn point with probability at most
-//! `(319 + l2) / |Ext5|`. If every equation holds, the parities are the bits of `S_v` and check 1
-//! is the claim `b~(r) = value` itself. The counts are sent in the clear: this bridge hides nothing.
+//! `sum_{v,t} eta^(320 v + t) (lhs - c)[v][t]` is nonzero (both sides are at most `2^l1 < p61`, so
+//! a difference that is nonzero over the integers is nonzero in `Fp61`), has degree below
+//! `320 * 2^l2`, and vanishes at the drawn `eta` with probability below `320 * 2^l2 / |Ext5|`. If
+//! every equation holds, the parities are the bits of `S_v` and check 1 is the claim
+//! `b~(r) = value` itself. `Dsig.Crypto.OuterWrap` (Lean) proves both halves. The counts are sent
+//! in the clear: this bridge hides nothing.
 
 use dsig_binfield::poly::eq_table as bin_eq_table;
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};
@@ -111,16 +113,29 @@ pub struct BridgeClaim {
     pub r_u: Vec<BinExt>,
     /// `eta^0 .. eta^319`.
     pub eta: Vec<Ext5>,
-    pub sigma: Vec<Ext5>,
-    /// `sum_{v,t} eta^t eq(sigma, v) c[v][t]`.
+    /// `rho^(2^i)` for `i < l2`, with `rho = eta^320`: slice `v` is weighted by `rho^v`.
+    pub rho_squares: Vec<Ext5>,
+    /// `sum_{v,t} eta^(320 v + t) c[v][t]`.
     pub value: Ext5,
 }
 
 impl BridgeClaim {
-    /// `W~(z)` for `W(u, v) = eq(sigma, v) sum_t eta^t bit_t(alpha_u)`: `2^l1` field operations.
+    /// `rho^v` for every slice `v`.
+    fn slice_weights(&self) -> Vec<Ext5> {
+        let mut out = vec![Ext5::ONE];
+        for &sq in &self.rho_squares {
+            for k in 0..out.len() {
+                out.push(out[k] * sq);
+            }
+        }
+        out
+    }
+
+    /// `W~(z)` for `W(u, v) = rho^v sum_t eta^t bit_t(alpha_u)`: `2^l1` field operations. The
+    /// extension of `v -> rho^v` is the product of `1 - z_i + z_i rho^(2^i)`.
     pub fn weight_at(&self, z: &[Ext5]) -> Ext5 {
         let l1 = self.r_u.len();
-        assert_eq!(z.len(), l1 + self.sigma.len());
+        assert_eq!(z.len(), l1 + self.rho_squares.len());
         let eq_u = poly::eq_table(&z[..l1]);
         let alphas = bin_eq_table(&self.r_u);
         let lut = build_nibble_lut(&self.eta);
@@ -131,16 +146,16 @@ impl BridgeClaim {
             |acc, u| acc + eq_u[u] * eval_lut(&lut, alphas[u]),
             |a, b| a + b,
         );
-        a_at * poly::eq_eval(&self.sigma, &z[l1..])
+        z[l1..].iter().zip(&self.rho_squares).fold(a_at, |acc, (&zi, &sq)| acc * (Ext5::ONE - zi + zi * sq))
     }
 
     /// The weight table `W` on the hypercube (index `u + 2^l1 v`), for the prover's opening.
     pub fn weights(&self) -> Vec<Ext5> {
         let l1 = self.r_u.len();
         let a = alpha_combined_table(&self.r_u, &self.eta);
-        let eq_v = poly::eq_table(&self.sigma);
+        let rho_v = self.slice_weights();
         let mask = (1usize << l1) - 1;
-        par::map_range(a.len() * eq_v.len(), 1 << 12, |x| a[x & mask] * eq_v[x >> l1])
+        par::map_range(a.len() * rho_v.len(), 1 << 12, |x| a[x & mask] * rho_v[x >> l1])
     }
 }
 
@@ -181,7 +196,7 @@ fn slice_counts(words: &[u64], alphas: &[BinExt], l1: usize) -> [u32; BIN_BITS] 
     counts
 }
 
-/// Absorb the counts, draw `(eta, sigma)` and form the linear-form claim.
+/// Absorb the counts, draw `eta` and form the linear-form claim.
 fn derive_claim(r: &[BinExt], l1: usize, proof: &BridgeProof, t: &mut BinTranscript) -> BridgeClaim {
     let l2 = r.len() - l1;
     let mut head = [0u8; 16];
@@ -190,18 +205,19 @@ fn derive_claim(r: &[BinExt], l1: usize, proof: &BridgeProof, t: &mut BinTranscr
     t.absorb(b"dsig-compress/bridge", &head);
     t.absorb(b"dsig-compress/bridge-counts", &proof.to_bytes(l1));
     let eta = powers_ext(t.inner_mut().challenge_ext(), BIN_BITS);
-    let sigma = t.inner_mut().challenge_exts(l2);
-    let eq_v = poly::eq_table(&sigma);
-    let value = proof
+    let rho = eta[BIN_BITS - 1] * eta[1];
+    let rho_squares: Vec<Ext5> = core::iter::successors(Some(rho), |s| Some(*s * *s)).take(l2).collect();
+    let mut claim = BridgeClaim { r_u: r[..l1].to_vec(), eta, rho_squares, value: Ext5::ZERO };
+    claim.value = proof
         .counts
         .chunks_exact(BIN_BITS)
-        .zip(&eq_v)
-        .map(|(row, &e)| {
-            let inner: Ext5 = row.iter().zip(&eta).map(|(&c, &p)| p.mul_base(Fp::new(c as u64))).sum();
-            e * inner
+        .zip(claim.slice_weights())
+        .map(|(row, w)| {
+            let inner: Ext5 = row.iter().zip(&claim.eta).map(|(&c, &p)| p.mul_base(Fp::new(c as u64))).sum();
+            w * inner
         })
         .sum();
-    BridgeClaim { r_u: r[..l1].to_vec(), eta, sigma, value }
+    claim
 }
 
 /// Prove the bridge for the claim `b~(r) = value` on the packed table `words`, with the low
