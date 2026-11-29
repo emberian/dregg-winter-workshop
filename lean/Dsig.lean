@@ -65,3 +65,4 @@ import Dsig.ConcreteSecurity.TargetSum
 import Dsig.ConcreteSecurity.HashSig
 import Dsig.ConcreteSecurity.Whir
 import Dsig.ConcreteSecurity.WhirShipped
+import Dsig.Spine.Batch
