@@ -107,6 +107,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-twist"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-field",
+]
+
+[[package]]
 name = "dsig-vulkan"
 version = "0.1.0"
 dependencies = [
