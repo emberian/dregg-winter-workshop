@@ -5,7 +5,7 @@ use std::time::Instant;
 use dsig_field::Fp;
 use dsig_field::rng::XofRng;
 use dsig_piop::ZkVerifyError;
-use dsig_realcrypto::aes128_gcm::{Aes128, gf256_mul, sbox_table};
+use dsig_realcrypto::aes128_gcm::{Aes128, Aes128Gcm, gf256_mul, sbox_table};
 use dsig_realcrypto::aes128_gcm_circuit::*;
 use dsig_realcrypto::hex;
 
@@ -117,6 +117,16 @@ fn honest_kat_file_vector_verifies() {
     assert_eq!(ks.len(), 7);
     assert_eq!(ghash_blocks(&ks[2].aad, &ks[2].ct), 7);
     prove_and_verify("KAT file vector 3", &ks[2], 3);
+}
+
+#[test]
+fn honest_two_aad_blocks_one_ciphertext_block_verifies() {
+    // The `m = 4` shape has no vector in the file; the tag comes from the reference cipher.
+    let (key, iv) = ([0x5a; 16], [0xc3; 12]);
+    let (aad, pt) = ([0x17u8; 20], [0x2eu8; 9]);
+    let (ct, tag) = Aes128Gcm::new(&key).seal(&iv, &aad, &pt);
+    assert_eq!(ghash_blocks(&aad, &ct), 4);
+    prove_and_verify("reference cipher, 20 + 9 bytes", &Kat { key, iv, aad: aad.to_vec(), ct, tag }, 5);
 }
 
 #[test]
