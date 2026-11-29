@@ -15,6 +15,42 @@ from the source, plus a status:
 A link composes only if its conclusion is literally the next link's hypothesis: the same Lean
 constant, about the same object, in the same encoding.
 
+## Action list (P0/P1, plus the P2s that were routed)
+
+Status as of 2026-11-29 18:15 EST: **fixed** (commit), **in progress** (uncommitted work seen
+in the owner's tree), or **open** (no commit since the finding was sent). The repository is
+given only where it is not dsig-v2. The owner is the workstream that holds the file.
+
+| # | sev | owner | where | corrected statement or change needed | status |
+|---|---|---|---|---|---|
+| 1 | P0 | panzk kernel | panzk `articles/`, `lean/PanZk/OpenTheory` | Vendor the HOL4 `panSem` article pinned by hash, and prove `∃ r, checkText panSemArticle = .ok r ∧ hol4EvaluateEqns ⊆ r.exports` | open |
+| 2 | P0 | panzk kernel | panzk `HolMeta/EndToEnd.lean:133` ↔ `Pancake/CompileProof.lean:108` | `pan_evaluate_port`: `Pan.evaluate p s = .ok (res,s1) ↔ M.const holEvaluate … (E.prog p, E.state s) = E.res (res,s1)` under `noShMem p` and a deterministic FFI (full form in claim 1 findings) | open |
+| 3 | P0 | dsig-piop | `crates/dsig-piop/src/zk.rs:958` | `piop_sound`: `Pr[verifyPiop d pub (P.run ch) ch] > ε d → ∃ wit, Sat d pub wit`, where Lean `verifyPiop` is what the Rust `verify_zk` refines | open |
+| 4 | P0 | binary zkVM | `lean/Dsig/Spine/Batch.lean:19` | `binPcs_opening_sound`: `BinPcs.verify vk cls η π = true → OpeningHolds (committedTable vk) cls η` up to ε; `circuit_contract`: the circuit coprocessor's claims ⇒ `RowSat (rows gs) …` | open |
+| 5 | P0 | certificates | `crates/dsig-certs/src/nfa_absence.rs:371`, `Emit/CertDescriptorsSound.lean:959` | Bind the word to a public commitment and conclude `Commit (nfaWord σ logRows w) = pubCommit pub → ¬ A.Lang (nfaWord …)`. Until then the module doc must say the word is unbound (the relation is decidable from public data) | open |
+| 6 | P0 | dsig-piop | `crates/dsig-piop/src/zk.rs:1` | The doc says "Composed Honest-Verifier Zero-Knowledge" and no composed theorem exists. Say per component what is proved, as `2b11e0b` did for the ring switch | open |
+| 7 | P0-risk | hfhss D_LWE | hfhss `crates/dark-pouw/src/compact_mlwe.rs:28` | Do not move `D_LWE` to 2048 at Q_PT6: `planes6.tooth_d2048` (`ConcreteSecurity/Shipped/Teeth.lean:23`) gives a 111.5-bit attack | not changed (still 2560) |
+| 8 | P1 | realcrypto | `Emit/P256EcdsaSound.lean:306` | `ecdsaP256Verify (qx,qy) e (sigR pub w) (sigS pub w) = true` | **fixed** `8c02703` (the Lean RFC 6979 tooth is open: there is no Lean witness builder) |
+| 9 | P1 | realcrypto | `Emit/MlDsa65Sound.lean:319` | Discharge `KeccakPermutationRelation` by a Keccak-GKR proof over `kin.bit`/`kout.bit`; tie `hA`/`hT`/`hmu` to code | obligation named and hypotheses tied to code, `64ca831`; honest KAT passes `verify_zk` (`tests/mldsa65_circuit.rs:85`); **discharge open** |
+| 10 | P1 | panzk compiler | panzk `Compile/PanCorrect.lean:88`, `Compile/Artifact.lean:503` | Add a decidable `PanSafe` checked by the emitter and conclude `∃ v s1, Pan.evaluate prog s = .ok (some (.Return v), s1) ∧ …` instead of assuming `hev`, `hres` | open |
+| 11 | P1 | binary zkVM | panzk `Zkvm/BinaryCircuit.lean:34-87` vs `crates/dsig-spine/src/circuit.rs` | Move `GateRow`/`RowSat` into dsig-v2 Lean as the spec the Rust spine verifier refines | open |
+| 12 | P1 | dsig-piop | `crates/dsig-piop/src/ir/loader.rs:84` vs `Ir/UnifiedSatAndDcbor.lean:508` | A refinement from the Rust loader and constraint interpreter to `Sat`, or at least `sat` KAT lines for every pinned descriptor on honest and mutated witnesses | open |
+| 13 | P1 | (no live owner) | `Emit/GuardrailTurnSound.lean:550` | Prove the perm / `hash_io` / `merkle_chain` part (`decodeState w` is the leaf under `root`), then induct `Inv` from genesis | open |
+| 14 | P1 | zero-knowledge | `Crypto/ZkBaseFold.lean:184` | The docstring named a nonexistent `ZkBaseFoldPads`; it must say Lemma 4.4 (`RightInverse S Ainv`) is a hypothesis | **fixed** `a7e4b67` (the lemma is still unproved) |
+| 15 | P1 | zero-knowledge | all ZK components | One composed statement for one shipped protocol: sumcheck ZK + PCS hiding + coin distribution as a distributional equality | open |
+| 16 | P1 | hfhss fhe-active | hfhss `lean/Hfhss/ActiveFhe.lean:296`, `crates/dark-pouw/src/coheld5/fp.rs:30` | The Z_Q5 fingerprint bound: of the `Q5^8` key tuples at most `(Q5/229)^8` accept a deviation with `e_j ≢ 0 (mod Q5)` | **in progress**: `fingerprint_tau8_forgery_zq5` and a tooth are in the owner's uncommitted tree |
+| 17 | P1 | hfhss | hfhss `AuthenticatedShares.lean:225`, `ActiveFhe.lean` | An execution model in which the corrupt custodian's view is independent of `Δ_p`, `η`, `ξ`, and a union over a run of the per-check bounds | open |
+| 18 | P1 | hfhss | hfhss `AuthenticatedShares.lean:196,206`; `VerifiedGates.lean:91`; `DarkPouw.lean:875` | State "≤ 2/p61 per sacrificed tuple", the two-dealer argument behind `range_check_sound`, and the p61, k = 2 instance of in-MPC Freivalds | open |
+| 19 | P1 | hfhss | hfhss `subring_ct_pt.rs:416` | The default `pt6()` path at K > 688 relies on a float Hoeffding bound that is not in Lean; prove it, or restrict to `worstcase_3c` | open |
+| 20 | P1 | qsag | qsag `ZkHemV2PackedFiberCerts.lean:1261` | Construct `SeededScheduleCert env n` for n ∈ 16..28, plus a refinement from the Rust v2 `verify` to `succinctFsAccept (whirOracleIop …)` | open; docstring corrected `007630c4`, `7dd63147` |
+| 21 | P1 | qsag | qsag `crates/qsag-agg/src/zk_hem/v2/params.rs:98-101` | A Lean whole-schedule budget for tags 18-19, or the decoders reject them | open |
+| 22 | P2 | dsig-piop | 9 `verify_zk(...).map(\|_\| ())` callers | `verify_zk_closed` returning `Err(UndischargedKeccak)` when obligations remain, with a tooth on a descriptor that carries calls | open |
+| 23 | P2 | realcrypto | `Emit/Aes128GcmSound.lean:350` | `aes128GcmTag (keyOf m pub w) iv aad ct = tag` | **fixed** `969f2ed` |
+| 24 | P2 | this audit | `Emit/Sha256CompressSound.lean:288` | `sha256Compress hin (block pub wit) = hout` | **fixed** `1e4037c`, `aa8a963` |
+| 25 | P2 | hfhss | hfhss `bonsai27b_full_layer0_3proc/mpc.rs:23` | Cite `mac_stream_forgery_fp61`, not the nonexistent `mac_forgery_le_inv_card` | **fixed** `f7c3915` |
+| 26 | P2 | panzk compiler | panzk `Compile/Artifact.lean:480` | One `example` with `buildArtifact … = .ok a` on a small vector, so `emitted_sound` is visibly non-vacuous | open |
+| 27 | P2 | panzk kernel | panzk `HolMeta/Complete.lean:220` | `hasDNE_of_choice_eta (hsel : selectAx ∈ axs) (heta : etaAx ∈ axs) : HasDNE axs`, stated with the HOL4 constant spellings in the articles | open |
+
 ## Summary
 
 | claim | verdict | the first missing or broken link |
