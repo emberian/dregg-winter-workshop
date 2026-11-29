@@ -116,17 +116,23 @@ theorem closeFv_tmT (k : Nat) (c : OTName) (α : HolType) : closeFv k c α tmT =
 theorem idZero_tmT : IdZero tmT := by
   simp [tmT, semEqTerm, idBool', mkAbsT, IdZero]
 
-/-- ∀-introduction: what holds of a fresh variable holds of every value. -/
-theorem proves_forall_intro {α : HolType} {body : Term} (wb : Wt [α] body bTy) (hz : IdZero body)
-    (c : OTName) (hfresh : ∀ h, H h → fvFree c α h) (hfb : fvFree c α body)
+/-- ∀-introduction, given that closing the fresh variable gives the body back. -/
+theorem proves_forall_intro_cl {α : HolType} {body : Term} (wb : Wt [α] body bTy)
+    (c : OTName) (hfresh : ∀ h, H h → fvFree c α h)
+    (hcl : closeFv 0 c α (termSubst 0 (.mk 0 (.fvar c α)) body) = body)
     (h : Proves axs H (termSubst 0 (.mk 0 (.fvar c α)) body)) :
     Proves axs H (forallE α body) := by
   obtain ⟨hs, hh, d⟩ := proves_toEqT h
   have dabs := Deriv.absThm hs _ _ bTy c α d (fun x hx => hfresh x (hh x hx))
-  have e₁ : closeFv 0 c α (termSubst 0 (.mk 0 (.fvar c α)) body) = body :=
-    close_open c α wb [] rfl hfb hz
-  rw [e₁, closeFv_tmT] at dabs
+  rw [hcl, closeFv_tmT] at dabs
   exact proves_eqMp (proves_sym (proves_forall_iff wb)) ⟨hs, hh, dabs⟩
+
+/-- ∀-introduction: what holds of a fresh variable holds of every value. -/
+theorem proves_forall_intro {α : HolType} {body : Term} (wb : Wt [α] body bTy) (hz : IdZero body)
+    (c : OTName) (hfresh : ∀ h, H h → fvFree c α h) (hfb : fvFree c α body)
+    (h : Proves axs H (termSubst 0 (.mk 0 (.fvar c α)) body)) :
+    Proves axs H (forallE α body) :=
+  proves_forall_intro_cl wb c hfresh (close_open c α wb [] rfl hfb hz) h
 
 end Intro
 
@@ -343,48 +349,274 @@ theorem open_close {n : OTName} {ty : HolType} {a : Term} (ha : lcAt 0 a = true)
     simp only [closeFv, termSubst, fvRepl, open_close ha body (k + 1) h]
 
 /-!
+## Named binders
+
+`∀n. B` and `λn. B` bind the free variable `n` of a closed term `B` by
+closing it. Their rules need no condition on identifiers except at the
+bound variable's own occurrences.
+-/
+
+theorem closeFv_id {name : OTName} {ty : HolType} :
+    (t : Term) → (k : Nat) → fvFree name ty t → closeFv k name ty t = t
+  | .mk _ (.fvar n tty), k, hf => by
+    simp only [fvFree, leafAll] at hf
+    simp only [closeFv, if_neg hf]
+  | .mk _ (.bvar _ _), _, _ => rfl
+  | .mk _ (.const _ _ _), _, _ => rfl
+  | .mk _ (.app f a _), k, hf => by
+    simp only [fvFree, leafAll] at hf
+    simp only [closeFv, closeFv_id f k hf.1, closeFv_id a k hf.2]
+  | .mk _ (.abs _ body _), k, hf => by
+    simp only [fvFree, leafAll] at hf
+    simp only [closeFv, closeFv_id body (k + 1) hf.2]
+
+/-- Replacing one variable and closing another commute, when the
+replacement does not mention the closed one. -/
+theorem fvRepl_closeFv {x y : OTName} {tx ty : HolType} {a : Term}
+    (hxy : ¬ (x = y ∧ tx = ty)) (ha : fvFree y ty a) :
+    (t : Term) → (k : Nat) →
+      fvRepl x tx a (closeFv k y ty t) = closeFv k y ty (fvRepl x tx a t)
+  | .mk id (.fvar n tn), k => by
+    by_cases h₁ : n = y ∧ tn = ty
+    · have h₂ : ¬ (n = x ∧ tn = tx) := fun h =>
+        hxy ⟨h.1.symm.trans h₁.1, h.2.symm.trans h₁.2⟩
+      simp only [closeFv, if_pos h₁, fvRepl, if_neg h₂]
+    · by_cases h₂ : n = x ∧ tn = tx
+      · simp only [closeFv, if_neg h₁, fvRepl, if_pos h₂, closeFv_id a k ha]
+      · simp only [closeFv, if_neg h₁, fvRepl, if_neg h₂]
+  | .mk _ (.const _ _ _), _ => rfl
+  | .mk _ (.bvar _ _), _ => rfl
+  | .mk _ (.app f b _), k => by
+    simp only [closeFv, fvRepl, fvRepl_closeFv hxy ha f k, fvRepl_closeFv hxy ha b k]
+  | .mk _ (.abs _ body _), k => by
+    simp only [closeFv, fvRepl, fvRepl_closeFv hxy ha body (k + 1)]
+
+theorem fvFree_closeFv_self {y : OTName} {ty : HolType} :
+    (t : Term) → (k : Nat) → fvFree y ty (closeFv k y ty t)
+  | .mk _ (.fvar n tn), k => by
+    by_cases h : n = y ∧ tn = ty
+    · simp only [closeFv, if_pos h, fvFree, leafAll]
+    · simp only [closeFv, if_neg h, fvFree, leafAll]
+      exact h
+  | .mk _ (.const _ _ _), _ => trivial
+  | .mk _ (.bvar _ _), _ => trivial
+  | .mk _ (.app f b _), k =>
+    show fvFree y ty (closeFv k y ty f) ∧ fvFree y ty (closeFv k y ty b) from
+      ⟨fvFree_closeFv_self f k, fvFree_closeFv_self b k⟩
+  | .mk _ (.abs _ body _), k =>
+    show True ∧ fvFree y ty (closeFv (k + 1) y ty body) from
+      ⟨trivial, fvFree_closeFv_self body (k + 1)⟩
+
+theorem fvFree_closeFv {z y : OTName} {tz ty : HolType} :
+    (t : Term) → (k : Nat) → fvFree z tz t → fvFree z tz (closeFv k y ty t)
+  | .mk _ (.fvar n tn), k, h => by
+    by_cases h' : n = y ∧ tn = ty
+    · simp only [closeFv, if_pos h', fvFree, leafAll]
+    · simp only [closeFv, if_neg h']
+      exact h
+  | .mk _ (.const _ _ _), _, h => h
+  | .mk _ (.bvar _ _), _, h => h
+  | .mk _ (.app f b _), k, h =>
+    show fvFree z tz (closeFv k y ty f) ∧ fvFree z tz (closeFv k y ty b) from
+      ⟨fvFree_closeFv f k h.1, fvFree_closeFv b k h.2⟩
+  | .mk _ (.abs _ body _), k, h =>
+    show True ∧ fvFree z tz (closeFv (k + 1) y ty body) from
+      ⟨trivial, fvFree_closeFv body (k + 1) h.2⟩
+
+/-- Renaming the variable before closing it closes the same term, when
+the new name is fresh and the old one's occurrences carry identifier
+zero, which `fvRepl n ty (n : ty) B = B` says. -/
+theorem close_rename {n c : OTName} {ty : HolType} :
+    (B : Term) → (k : Nat) → fvFree c ty B → fvRepl n ty (.mk 0 (.fvar n ty)) B = B →
+      closeFv k c ty (fvRepl n ty (.mk 0 (.fvar c ty)) B) = closeFv k n ty B
+  | .mk id (.fvar n' ty'), k, hc, hz => by
+    by_cases h : n' = n ∧ ty' = ty
+    · simp only [fvRepl, if_pos h] at hz
+      obtain ⟨rfl, rfl, rfl⟩ : 0 = id ∧ n = n' ∧ ty = ty' := by
+        simp only [Term.mk.injEq, TKind.fvar.injEq] at hz
+        exact hz
+      simp [fvRepl, closeFv]
+    · simp only [fvFree, leafAll] at hc
+      simp only [fvRepl, if_neg h, closeFv, if_neg hc]
+  | .mk _ (.const _ _ _), _, _, _ => rfl
+  | .mk _ (.bvar _ _), _, _, _ => rfl
+  | .mk _ (.app f a _), k, hc, hz => by
+    simp only [fvFree, leafAll] at hc
+    simp only [fvRepl, Term.mk.injEq, TKind.app.injEq] at hz
+    simp only [fvRepl, closeFv, close_rename f k hc.1 hz.2.1, close_rename a k hc.2 hz.2.2.1]
+  | .mk _ (.abs _ body _), k, hc, hz => by
+    simp only [fvFree, leafAll] at hc
+    simp only [fvRepl, Term.mk.injEq, TKind.abs.injEq] at hz
+    simp only [fvRepl, closeFv, close_rename body (k + 1) hc.2 hz.2.2.1]
+
+/-- `∀n. B`. -/
+noncomputable def forallN (n : OTName) (α : HolType) (B : Term) : Term :=
+  forallE α (closeFv 0 n α B)
+
+noncomputable def wtForallN {B : Term} (n : OTName) (α : HolType) (wB : Wt [] B bTy) :
+    Wt [] (forallN n α B) bTy :=
+  wtForallE (closeWt n α (Γ := []) wB)
+
+/-- `λn. B`. -/
+noncomputable def lamN (n : OTName) (α : HolType) (B : Term) (β : HolType) : Term :=
+  mkAbsT α (closeFv 0 n α B) β
+
+noncomputable def wtLamN {B : Term} {β : HolType} (n : OTName) (α : HolType) (wB : Wt [] B β) :
+    Wt [] (lamN n α B β) (arrowAt 0 α β) :=
+  Wt.abs [] _ α β 0 0 (closeWt n α (Γ := []) wB)
+
+theorem fvFree_allT (z : OTName) (tz α : HolType) : fvFree z tz (allT α) := by
+  simp [fvFree, leafAll, allT, semEqTerm, constTα, tmT, idBool', mkAbsT]
+
+theorem fvRepl_allT (x : OTName) (tx : HolType) (a : Term) (α : HolType) :
+    fvRepl x tx a (allT α) = allT α :=
+  fvRepl_free _ (fvFree_allT x tx α)
+
+theorem fvFree_forallN_self (n : OTName) (α : HolType) (B : Term) : fvFree n α (forallN n α B) :=
+  show fvFree n α (allT α) ∧ True ∧ fvFree n α (closeFv 0 n α B) from
+    ⟨fvFree_allT _ _ _, trivial, fvFree_closeFv_self B 0⟩
+
+theorem fvFree_forallN {z : OTName} {tz : HolType} (n : OTName) (α : HolType) {B : Term}
+    (h : fvFree z tz B) : fvFree z tz (forallN n α B) :=
+  show fvFree z tz (allT α) ∧ True ∧ fvFree z tz (closeFv 0 n α B) from
+    ⟨fvFree_allT _ _ _, trivial, fvFree_closeFv B 0 h⟩
+
+theorem fvFree_lamN_self (n : OTName) (α β : HolType) (B : Term) : fvFree n α (lamN n α B β) :=
+  show True ∧ fvFree n α (closeFv 0 n α B) from ⟨trivial, fvFree_closeFv_self B 0⟩
+
+theorem fvFree_lamN {z : OTName} {tz : HolType} (n : OTName) (α β : HolType) {B : Term}
+    (h : fvFree z tz B) : fvFree z tz (lamN n α B β) :=
+  show True ∧ fvFree z tz (closeFv 0 n α B) from ⟨trivial, fvFree_closeFv B 0 h⟩
+
+theorem fvRepl_forallN {x n : OTName} {tx α : HolType} {a : Term} (hxn : ¬ (x = n ∧ tx = α))
+    (ha : fvFree n α a) (B : Term) :
+    fvRepl x tx a (forallN n α B) = forallN n α (fvRepl x tx a B) := by
+  simp only [forallN, forallE, mkAppT, mkAbsT, fvRepl, fvRepl_allT, fvRepl_closeFv hxn ha]
+
+section Named
+
+variable {axs : List (List Term × Term)} {H : Term → Prop}
+
+theorem proves_forallN_elim {n : OTName} {α : HolType} {B a : Term} (wB : Wt [] B bTy)
+    (wa : Wt [] a α) (h : Proves axs H (forallN n α B)) : Proves axs H (fvRepl n α a B) := by
+  have h₁ : Proves axs H (termSubst 0 a (closeFv 0 n α B)) :=
+    proves_forall_elim (closeWt n α (Γ := []) wB) wa h
+  rwa [open_close (wt_lc wa) B 0 (wt_lc wB)] at h₁
+
+theorem proves_forallN_intro {n : OTName} {α : HolType} {B : Term} (wB : Wt [] B bTy)
+    (hz : fvRepl n α (.mk 0 (.fvar n α)) B = B) (c : OTName)
+    (hfresh : ∀ h, H h → fvFree c α h) (hcB : fvFree c α B)
+    (h : Proves axs H (fvRepl n α (.mk 0 (.fvar c α)) B)) : Proves axs H (forallN n α B) := by
+  have e₁ : termSubst 0 (.mk 0 (.fvar c α)) (closeFv 0 n α B) =
+      fvRepl n α (.mk 0 (.fvar c α)) B := open_close rfl B 0 (wt_lc wB)
+  refine proves_forall_intro_cl (closeWt n α (Γ := []) wB) c hfresh ?_ ?_
+  · show closeFv 0 c α (termSubst 0 (.mk 0 (.fvar c α)) (closeFv 0 n α B)) = closeFv 0 n α B
+    rw [e₁]
+    exact close_rename B 0 hcB hz
+  · show Proves axs H (termSubst 0 (.mk 0 (.fvar c α)) (closeFv 0 n α B))
+    rw [e₁]
+    exact h
+
+theorem proves_lamN_beta {n : OTName} {α β : HolType} {B a : Term} (wB : Wt [] B β)
+    (wa : Wt [] a α) :
+    Proves axs H (semEqTerm (mkAppT (lamN n α B β) a β) (fvRepl n α a B) β) := by
+  have h : Proves axs H
+      (semEqTerm (mkAppT (lamN n α B β) a β) (termSubst 0 a (closeFv 0 n α B)) β) :=
+    proves_beta (closeWt n α (Γ := []) wB) wa
+  rwa [open_close (wt_lc wa) B 0 (wt_lc wB)] at h
+
+theorem proves_lamN_congr {n : OTName} {α β : HolType} {B₁ B₂ : Term}
+    (hfresh : ∀ h, H h → fvFree n α h) (h : Proves axs H (semEqTerm B₁ B₂ β)) :
+    Proves axs H (semEqTerm (lamN n α B₁ β) (lamN n α B₂ β) (arrowAt 0 α β)) := by
+  obtain ⟨hs, hh, d⟩ := h
+  exact ⟨hs, hh, Deriv.absThm hs _ _ β n α d (fun x hx => hfresh x (hh x hx))⟩
+
+end Named
+
+/-!
 ## Disjunction
 -/
 
 def bVar (n : OTName) : Term := .mk 0 (.fvar n bTy)
 
-/-- `(p ⇒ r) ⇒ ((q ⇒ r) ⇒ r)` for a variable `r`. -/
+/-- `(p ⇒ r) ⇒ ((q ⇒ r) ⇒ r)`. -/
 def orBody (p q r : Term) : Term := impT (impT p r) (impT (impT q r) r)
 
-/-- The variable `p ∨ q` quantifies over, fresh for both. -/
-def orVar (p q : Term) : OTName := freshFor [p, q]
-
-/-- `∀r. (p ⇒ r) ⇒ ((q ⇒ r) ⇒ r)`, quantifying over the variable `n`. -/
-noncomputable def orTn (p q : Term) (n : OTName) : Term :=
-  forallE bTy (closeFv 0 n bTy (orBody p q (bVar n)))
-
-/-- `p ∨ q` is `∀r. (p ⇒ r) ⇒ ((q ⇒ r) ⇒ r)`. -/
-noncomputable def orT (p q : Term) : Term := orTn p q (orVar p q)
+/-- `p ∨ q` is `∀r. (p ⇒ r) ⇒ ((q ⇒ r) ⇒ r)`, for a variable `r` named `n`
+that is free in neither disjunct. -/
+noncomputable def orTn (p q : Term) (n : OTName) : Term := forallN n bTy (orBody p q (bVar n))
 
 def wtOrBody {p q r : Term} (wp : Wt [] p bTy) (wq : Wt [] q bTy) (wr : Wt [] r bTy) :
     Wt [] (orBody p q r) bTy :=
   wtImpT (wtImpT wp wr) (wtImpT (wtImpT wq wr) wr)
 
-noncomputable def wtOrInnerN {p q : Term} (n : OTName) (wp : Wt [] p bTy) (wq : Wt [] q bTy) :
-    Wt [bTy] (closeFv 0 n bTy (orBody p q (bVar n))) bTy :=
-  closeWt n bTy (Γ := []) (wtOrBody wp wq (Wt.fvar [] _ _ 0))
-
 noncomputable def wtOrTn {p q : Term} (n : OTName) (wp : Wt [] p bTy) (wq : Wt [] q bTy) :
     Wt [] (orTn p q n) bTy :=
-  wtForallE (wtOrInnerN n wp wq)
+  wtForallN n bTy (wtOrBody wp wq (Wt.fvar [] n bTy 0))
 
-theorem fvRepl_orBody {n : OTName} {a p q : Term} (hp : fvFree n bTy p) (hq : fvFree n bTy q) :
-    fvRepl n bTy a (orBody p q (bVar n)) = orBody p q a := by
-  have hT : fvRepl n bTy a tmT = tmT := fvRepl_free tmT (by simp [fvFree, tmT, semEqTerm, idBool',
-    mkAbsT, leafAll])
-  simp [orBody, impT, andT, apply2, semEqTerm, mkAbsT, mkAppT, bVar, fvRepl, fvRepl_free p hp,
-    fvRepl_free q hq, hT]
+theorem fvRepl_tmT (x : OTName) (tx : HolType) (a : Term) : fvRepl x tx a tmT = tmT :=
+  fvRepl_free tmT (by simp [fvFree, tmT, semEqTerm, idBool', mkAbsT, leafAll])
 
-theorem orTn_open {p q a : Term} {n : OTName} (wp : Wt [] p bTy) (wq : Wt [] q bTy)
-    (hp : fvFree n bTy p) (hq : fvFree n bTy q) (ha : lcAt 0 a = true) :
-    termSubst 0 a (closeFv 0 n bTy (orBody p q (bVar n))) = orBody p q a := by
-  rw [open_close ha (orBody p q (bVar n)) 0 (wt_lc (wtOrBody wp wq (Wt.fvar [] n bTy 0)))]
-  exact fvRepl_orBody hp hq
+theorem fvRepl_tmF (x : OTName) (tx : HolType) (a : Term) : fvRepl x tx a tmF = tmF :=
+  fvRepl_free tmF (by simp [fvFree, tmF, tmT, constT, semEqTerm, idBool', mkAbsT, leafAll])
+
+theorem fvRepl_semEq (x : OTName) (tx : HolType) (a l r : Term) (α : HolType) :
+    fvRepl x tx a (semEqTerm l r α) = semEqTerm (fvRepl x tx a l) (fvRepl x tx a r) α := by
+  simp [semEqTerm, fvRepl]
+
+theorem fvRepl_impT (x : OTName) (tx : HolType) (a p q : Term) :
+    fvRepl x tx a (impT p q) = impT (fvRepl x tx a p) (fvRepl x tx a q) := by
+  simp [impT, andT, apply2, mkAbsT, mkAppT, fvRepl_semEq, fvRepl, fvRepl_tmT]
+
+theorem fvRepl_orBody (x : OTName) (tx : HolType) (a p q r : Term) :
+    fvRepl x tx a (orBody p q r) =
+      orBody (fvRepl x tx a p) (fvRepl x tx a q) (fvRepl x tx a r) := by
+  simp [orBody, fvRepl_impT]
+
+theorem fvRepl_var_self (n : OTName) (a : Term) : fvRepl n bTy a (.mk 0 (.fvar n bTy)) = a := by
+  simp [fvRepl]
+
+theorem fvRepl_bVar_self (n : OTName) (a : Term) : fvRepl n bTy a (bVar n) = a :=
+  fvRepl_var_self n a
+
+theorem fvFree_tmT (z : OTName) (tz : HolType) : fvFree z tz tmT := by
+  simp [fvFree, tmT, semEqTerm, idBool', mkAbsT, leafAll]
+
+theorem fvFree_tmF (z : OTName) (tz : HolType) : fvFree z tz tmF := by
+  simp [fvFree, tmF, tmT, constT, semEqTerm, idBool', mkAbsT, leafAll]
+
+theorem fvFree_semEq {z : OTName} {tz : HolType} {l r : Term} (α : HolType)
+    (hl : fvFree z tz l) (hr : fvFree z tz r) : fvFree z tz (semEqTerm l r α) :=
+  show (True ∧ fvFree z tz l) ∧ fvFree z tz r from ⟨⟨trivial, hl⟩, hr⟩
+
+theorem fvFree_andT {z : OTName} {tz : HolType} {p q : Term}
+    (hp : fvFree z tz p) (hq : fvFree z tz q) : fvFree z tz (andT p q) :=
+  fvFree_semEq _
+    (show True ∧ ((True ∧ fvFree z tz p) ∧ fvFree z tz q) from ⟨trivial, ⟨trivial, hp⟩, hq⟩)
+    (show True ∧ ((True ∧ fvFree z tz tmT) ∧ fvFree z tz tmT) from
+      ⟨trivial, ⟨trivial, fvFree_tmT _ _⟩, fvFree_tmT _ _⟩)
+
+theorem fvFree_impT {z : OTName} {tz : HolType} {p q : Term}
+    (hp : fvFree z tz p) (hq : fvFree z tz q) : fvFree z tz (impT p q) :=
+  fvFree_semEq _ (fvFree_andT hp hq) hp
+
+theorem fvFree_orBody {z : OTName} {tz : HolType} {p q r : Term}
+    (hp : fvFree z tz p) (hq : fvFree z tz q) (hr : fvFree z tz r) :
+    fvFree z tz (orBody p q r) :=
+  fvFree_impT (fvFree_impT hp hr) (fvFree_impT (fvFree_impT hq hr) hr)
+
+theorem fvFree_orTn {z : OTName} {tz : HolType} {p q : Term} (n : OTName)
+    (hp : fvFree z tz p) (hq : fvFree z tz q) : fvFree z tz (orTn p q n) := by
+  by_cases h : z = n ∧ tz = bTy
+  · obtain ⟨rfl, rfl⟩ := h
+    exact fvFree_forallN_self _ _ _
+  · exact fvFree_forallN _ _ (fvFree_orBody hp hq (show ¬ (n = z ∧ bTy = tz) from
+      fun h' => h ⟨h'.1.symm, h'.2.symm⟩))
+
+theorem orBody_fix {n : OTName} {p q : Term} (hp : fvFree n bTy p) (hq : fvFree n bTy q) :
+    fvRepl n bTy (.mk 0 (.fvar n bTy)) (orBody p q (bVar n)) = orBody p q (bVar n) := by
+  rw [fvRepl_orBody, fvRepl_free p hp, fvRepl_free q hq, fvRepl_bVar_self]
+  rfl
 
 section Or
 
@@ -395,37 +627,21 @@ theorem proves_or_elim {p q c : Term} {n : OTName} (wp : Wt [] p bTy) (wq : Wt [
     (wc : Wt [] c bTy) (hpn : fvFree n bTy p) (hqn : fvFree n bTy q)
     (h : Proves axs H (orTn p q n)) (hp : Proves axs (fun x => H x ∨ x = p) c)
     (hq : Proves axs (fun x => H x ∨ x = q) c) : Proves axs H c := by
-  have h₁ := proves_forall_elim (wtOrInnerN n wp wq) wc h
-  rw [orTn_open wp wq hpn hqn (wt_lc wc)] at h₁
+  have h₁ := proves_forallN_elim (wtOrBody wp wq (Wt.fvar [] n bTy 0)) wc h
+  rw [fvRepl_orBody, fvRepl_free p hpn, fvRepl_free q hqn, fvRepl_var_self] at h₁
   have h₂ := proves_imp_elim (wtImpT wp wc) (wtImpT (wtImpT wq wc) wc) h₁
     (proves_imp_intro wp wc hp)
   exact proves_imp_elim (wtImpT wq wc) wc h₂ (proves_imp_intro wq wc hq)
 
-theorem idZero_closeFv {n : OTName} {ty : HolType} : (t : Term) → (k : Nat) → IdZero t →
-    IdZero (closeFv k n ty t)
-  | .mk _ (.fvar n' ty'), k, h => by
-    simp only [closeFv]
-    split
-    · exact h
-    · exact h
-  | .mk _ (.const _ _ _), _, h => h
-  | .mk _ (.bvar _ _), _, h => h
-  | .mk _ (.app f a _), k, h => ⟨h.1, idZero_closeFv f k h.2.1, idZero_closeFv a k h.2.2⟩
-  | .mk _ (.abs _ b _), k, h => ⟨h.1, idZero_closeFv b (k + 1) h.2⟩
-
-theorem idZero_orBody {p q r : Term} (hp : IdZero p) (hq : IdZero q) (hr : IdZero r) :
-    IdZero (orBody p q r) := by
-  simp [orBody, impT, andT, apply2, semEqTerm, mkAbsT, mkAppT, IdZero, hp, hq, hr, idZero_tmT]
-
-/-- ∨-introduction from either side, for identifier-free disjuncts. -/
+/-- ∨-introduction from either side. -/
 theorem proves_or_intro {p q d : Term} {n : OTName} (wp : Wt [] p bTy) (wq : Wt [] q bTy)
-    (hpn : fvFree n bTy p) (hqn : fvFree n bTy q)
-    (hzp : IdZero p) (hzq : IdZero q) (hd : d = p ∨ d = q) (h : Proves axs H d) :
-    Proves axs H (orTn p q n) := by
+    (hpn : fvFree n bTy p) (hqn : fvFree n bTy q) (hd : d = p ∨ d = q)
+    (h : Proves axs H d) : Proves axs H (orTn p q n) := by
   obtain ⟨hs, hhs, dd⟩ := h
-  let body := closeFv 0 n bTy (orBody p q (bVar n))
-  let c := freshFor (body :: hs)
-  have hbody : IdZero body := idZero_closeFv _ 0 (idZero_orBody hzp hzq rfl)
+  let c := freshFor (bVar n :: p :: q :: hs)
+  have hcp : fvFree c bTy p := freshFor_fresh (by simp) _
+  have hcq : fvFree c bTy q := freshFor_fresh (by simp) _
+  have hcn : fvFree c bTy (bVar n) := freshFor_fresh (by simp) _
   have hc : Wt [] (bVar c) bTy := Wt.fvar [] _ _ 0
   have hinner : Proves axs (fun x => x ∈ hs) (orBody p q (bVar c)) := by
     refine proves_imp_intro (wtImpT wp hc) (wtImpT (wtImpT wq hc) hc) ?_
@@ -436,10 +652,11 @@ theorem proves_or_intro {p q d : Term} {n : OTName} (wp : Wt [] p bTy) (wq : Wt 
     · exact proves_imp_elim wq hc (proves_assume ⟨wtImpT wq hc⟩ (Or.inr rfl))
         ⟨hs, fun x hx => Or.inl (Or.inl hx), dd⟩
   have hall : Proves axs (fun x => x ∈ hs) (orTn p q n) := by
-    refine proves_forall_intro (wtOrInnerN n wp wq) hbody c
-      (fun x hx => freshFor_fresh (List.mem_cons_of_mem _ hx) _)
-      (freshFor_fresh List.mem_cons_self _) ?_
-    rw [orTn_open wp wq hpn hqn rfl]
+    refine proves_forallN_intro (wtOrBody wp wq (Wt.fvar [] n bTy 0)) (orBody_fix hpn hqn) c
+      (fun x hx => freshFor_fresh
+        (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hx))) _)
+      (fvFree_orBody hcp hcq hcn) ?_
+    rw [fvRepl_orBody, fvRepl_free p hpn, fvRepl_free q hqn, fvRepl_bVar_self]
     exact hinner
   exact hall.mono fun x hx => hhs x hx
 
