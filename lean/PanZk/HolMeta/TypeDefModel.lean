@@ -133,26 +133,26 @@ noncomputable def dfltVal (o : Oracle) (V : NeVar) (T : HolType) : semTy V.1 (op
 /-- The abstraction map at `T`, when `T`'s carrier is the map's type. -/
 noncomputable def absVal (o : Oracle) (V : NeVar) (tname : OTName) (tprov : TyProv)
     (T : HolType) : semTy V.1 (opOf o) T :=
-  match absArgs T with
-  | some args =>
+  match tprov, absArgs T with
+  | .def _ _, some args =>
     if hc : semTy V.1 (opOf o) T =
         ((o tname tprov (semTyList V.1 (opOf o) args)).R →
           carOf (o tname tprov (semTyList V.1 (opOf o) args))) then
       cast hc.symm (absMap (o tname tprov (semTyList V.1 (opOf o) args)))
     else dfltVal o V T
-  | none => dfltVal o V T
+  | _, _ => dfltVal o V T
 
 /-- The representation map at `T`, when `T`'s carrier is the map's type. -/
 noncomputable def repVal (o : Oracle) (V : NeVar) (tname : OTName) (tprov : TyProv)
     (T : HolType) : semTy V.1 (opOf o) T :=
-  match repArgs T with
-  | some args =>
+  match tprov, repArgs T with
+  | .def _ _, some args =>
     if hc : semTy V.1 (opOf o) T =
         (carOf (o tname tprov (semTyList V.1 (opOf o) args)) →
           (o tname tprov (semTyList V.1 (opOf o) args)).R) then
       cast hc.symm (repMap (o tname tprov (semTyList V.1 (opOf o) args)))
     else dfltVal o V T
-  | none => dfltVal o V T
+  | _, _ => dfltVal o V T
 
 /-- The model over an oracle, before constant definitions. -/
 noncomputable def arModel (B : DBase) (o : Oracle) (V : NeVar) : Model where
