@@ -114,11 +114,12 @@ pub fn run_evaluator(chan: &mut impl Chan3, base: u64, n: usize, nbits: usize, s
         }
     }
     let mask = |g: usize, i: usize| if is_a { sa[g].u[i] } else { sbv[g][i] };
-    // Challenges from the A-B seed: per bit, one t in each ring.
+    // Challenges from the A-B seed: per bit, a challenge t and a weight w in each ring; every bit's whole residual
+    // (shadow included) is weighted, so errors in different bits cannot cancel.
     let ckey = derive_key(&with_peer, "rbits/sacrifice");
-    let chal: Vec<Vec<(u128, u64)>> = (0..n).map(|g| {
+    let chal: Vec<Vec<(u128, u128, u64, u64)>> = (0..n).map(|g| {
         let mut x = Xof::new(&ckey, base + g as u64);
-        (0..nbits).map(|_| (x.u128(), x.fp())).collect()
+        (0..nbits).map(|_| (x.u128(), x.u128(), x.fp(), x.fp())).collect()
     }).collect();
     // Round 1: masked bits (both), and A's sacrifice openings rho = t u - u'.
     let masked: Vec<bool> = (0..n * nbits).map(|k| mine[k / nbits][k % nbits] ^ mask(k / nbits, k % nbits)).collect();
@@ -126,7 +127,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, base: u64, n: usize, nbits: usize, s
     if is_a && check {
         for g in 0..n {
             for i in 0..nbits {
-                let (t, tf) = chal[g][i];
+                let (t, _, tf, _) = chal[g][i];
                 msg.extend_from_slice(&t.wrapping_mul(sa[g].u[i] as u128).wrapping_sub(sa[g].su[i]).to_le_bytes());
                 msg.extend_from_slice(&fp61_sub(fp61_mul(tf, sa[g].u[i] as u64), sa[g].suf[i]).to_le_bytes());
             }
@@ -143,17 +144,17 @@ pub fn run_evaluator(chan: &mut impl Chan3, base: u64, n: usize, nbits: usize, s
         for i in 0..nbits {
             let k = g * nbits + i;
             let (z, sz, zf, szf) = if is_a { (sa[g].z[i], sa[g].sz[i], sa[g].zf[i], sa[g].szf[i]) } else { (comp[k][0], comp[k][1], compf[k][0], compf[k][1]) };
-            let (t, tf) = chal[g][i];
+            let (t, w, tf, wf) = chal[g][i];
             if check {
                 if is_a {
-                    res_r = res_r.wrapping_add(t.wrapping_mul(z).wrapping_sub(sz));
-                    res_f = fp61_add(res_f, fp61_sub(fp61_mul(tf, zf), szf));
+                    res_r = res_r.wrapping_add(w.wrapping_mul(t.wrapping_mul(z).wrapping_sub(sz)));
+                    res_f = fp61_add(res_f, fp61_mul(wf, fp61_sub(fp61_mul(tf, zf), szf)));
                 } else {
                     let rh = read_u128(&theirs, &mut off);
                     let rhf = read_u64(&theirs, &mut off);
                     let v = sbv[g][i];
-                    res_r = res_r.wrapping_add(t.wrapping_mul(z).wrapping_sub(sz).wrapping_sub(rh.wrapping_mul(v as u128)));
-                    res_f = fp61_add(res_f, fp61_sub(fp61_sub(fp61_mul(tf, zf), szf), fp61_mul(rhf, v as u64)));
+                    res_r = res_r.wrapping_add(w.wrapping_mul(t.wrapping_mul(z).wrapping_sub(sz).wrapping_sub(rh.wrapping_mul(v as u128))));
+                    res_f = fp61_add(res_f, fp61_mul(wf, fp61_sub(fp61_sub(fp61_mul(tf, zf), szf), fp61_mul(rhf, v as u64))));
                 }
             }
             // Bit product x y from x' = x ^ u, y' = y ^ v (A knows u, B knows v): x = x' + (1 - 2x') u.
@@ -283,6 +284,30 @@ mod tests {
                 let br = ra[g].ring[i].wrapping_add(rb[g].ring[i]);
                 assert_eq!(br == (truth[g] >> i) & 1, !(g == 3 && i == 7), "value {g} bit {i}");
             }
+        }
+    }
+
+    /// Review finding: shadow errors of opposite sign in two bits must not cancel (each residual is weighted).
+    #[test]
+    fn tooth_shadow_errors_cannot_cancel() {
+        for ring in [false, true] {
+            let mut cheat = move |m: &mut Vec<u8>| {
+                // Per bit: z (16), shadow z' (16), zf (8), shadow zf' (8).
+                let (o0, o1) = (48 * 2, 48 * 3);
+                if ring {
+                    for (o, d) in [(o0 + 16, 9u128), (o1 + 16, 9u128.wrapping_neg())] {
+                        let v = u128::from_le_bytes(m[o..o + 16].try_into().unwrap()).wrapping_add(d);
+                        m[o..o + 16].copy_from_slice(&v.to_le_bytes());
+                    }
+                } else {
+                    for (o, d) in [(o0 + 40, 9u64), (o1 + 40, P61 - 9)] {
+                        let v = fp61_add(u64::from_le_bytes(m[o..o + 8].try_into().unwrap()), d);
+                        m[o..o + 8].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            };
+            let (ra, rb, _) = run(2, 61, true, Some(&mut cheat));
+            assert_eq!((ra.err(), rb.err()), (Some(DkgAbort), Some(DkgAbort)), "ring = {ring}");
         }
     }
 

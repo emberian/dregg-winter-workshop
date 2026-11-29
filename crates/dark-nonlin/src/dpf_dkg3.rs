@@ -598,9 +598,12 @@ pub struct DkgAbort;
 
 /// Sacrifice every commodity correlation the helper completed against its shadow (Beaver-style, as in SPDZ):
 /// for a correlation `(u, v, z = u v + delta)` and its shadow `(u', v, z' = u' v + delta')` the pair draws `t` from
-/// its own seed, `A` opens `rho = t u - u'`, and `t z - z' - rho v = t delta - delta'` must vanish. Each item has
-/// its own `t`; OLE entries are also combined with weights `w`. A nonzero error passes with probability at most
-/// `2 / p61` per `Fp61` batch, and, for a `Z_{2^128}` error that changes the mask mod `2^R`, at most `2^-(128 - R)`.
+/// its own seed, `A` opens `rho = t u - u'`, and `t z - z' - rho v = t delta - delta'` must vanish. Each item (each
+/// bit product, each OLE entry) has its own `t` and its whole residual its own weight `w`, so errors in different
+/// items, shadows included, cannot cancel. In `Fp61` any nonzero error in a main or shadow share passes with
+/// probability at most `2 / p61` per batch. In `Z_{2^128}` an error `delta` in a main share with `v_2(delta) < R` (one
+/// that changes the mask mod `2^R`) passes with probability at most `2^-(128 - R)`; an error confined to a shadow
+/// share or to bits `>= R` does not affect any output and is caught with probability `1 - 2^-(128 - v_2)`.
 fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64) -> Result<(), DkgAbort> {
     let sh = ev.sh;
     let (r, fpb, dims) = (sh.ring_bits(), sh.fp_bits(), sh.ole_dims());
@@ -609,8 +612,10 @@ fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64) ->
     let mut chs = Vec::with_capacity(ev.n);
     for gi in 0..ev.n {
         let mut x = Xof::new(&key, base + gi as u64);
-        let t_ring: Vec<u128> = (0..r).map(|_| x.u128()).collect();
-        let t_fp: Vec<u64> = (0..fpb).map(|_| x.fp()).collect();
+        // Per bit product: (t, w) in each ring. The whole residual t z - z' - rho v of every item, shadow included,
+        // carries its own weight w, so errors in different items (shadows too) cannot cancel.
+        let t_ring: Vec<(u128, u128)> = (0..r).map(|_| (x.u128(), x.u128())).collect();
+        let t_fp: Vec<(u64, u64)> = (0..fpb).map(|_| (x.fp(), x.fp())).collect();
         let t_ole: Vec<u64> = dims.iter().map(|_| x.fp()).collect();
         let w_ole: Vec<Vec<u64>> = dims.iter().map(|&(p, q)| (0..p * q).map(|_| x.fp()).collect()).collect();
         chs.push((t_ring, t_fp, t_ole, w_ole));
@@ -620,12 +625,14 @@ fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64) ->
         for (gi, c) in ev.corr.iter().enumerate() {
             let (t_ring, t_fp, t_ole, w_ole) = &chs[gi];
             for i in 0..r {
-                msg.extend_from_slice(&t_ring[i].wrapping_mul(c.bit_mask[i] as u128).wrapping_sub(c.bit_smask[i]).to_le_bytes());
-                res_ring = res_ring.wrapping_add(t_ring[i].wrapping_mul(c.bit_z[i]).wrapping_sub(c.bit_sz[i]));
+                let (t, w) = t_ring[i];
+                msg.extend_from_slice(&t.wrapping_mul(c.bit_mask[i] as u128).wrapping_sub(c.bit_smask[i]).to_le_bytes());
+                res_ring = res_ring.wrapping_add(w.wrapping_mul(t.wrapping_mul(c.bit_z[i]).wrapping_sub(c.bit_sz[i])));
             }
             for i in 0..fpb {
-                msg.extend_from_slice(&fp61_sub(fp61_mul(t_fp[i], c.bit_mask[i] as u64), c.bit_smaskfp[i]).to_le_bytes());
-                res_fp = fp61_add(res_fp, fp61_sub(fp61_mul(t_fp[i], c.bit_zfp[i]), c.bit_szfp[i]));
+                let (t, w) = t_fp[i];
+                msg.extend_from_slice(&fp61_sub(fp61_mul(t, c.bit_mask[i] as u64), c.bit_smaskfp[i]).to_le_bytes());
+                res_fp = fp61_add(res_fp, fp61_mul(w, fp61_sub(fp61_mul(t, c.bit_zfp[i]), c.bit_szfp[i])));
             }
             for (o, &(p, q)) in dims.iter().enumerate() {
                 for ii in 0..p {
@@ -643,14 +650,16 @@ fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64) ->
         for (gi, c) in ev.corr.iter().enumerate() {
             let (t_ring, t_fp, t_ole, w_ole) = &chs[gi];
             for i in 0..r {
+                let (t, w) = t_ring[i];
                 let rh = read_u128(&rho, &mut off);
                 let v = c.bit_mask[i] as u128;
-                res_ring = res_ring.wrapping_add(t_ring[i].wrapping_mul(c.bit_z[i]).wrapping_sub(c.bit_sz[i]).wrapping_sub(rh.wrapping_mul(v)));
+                res_ring = res_ring.wrapping_add(w.wrapping_mul(t.wrapping_mul(c.bit_z[i]).wrapping_sub(c.bit_sz[i]).wrapping_sub(rh.wrapping_mul(v))));
             }
             for i in 0..fpb {
+                let (t, w) = t_fp[i];
                 let rh = read_u64(&rho, &mut off);
                 let v = c.bit_mask[i] as u64;
-                res_fp = fp61_add(res_fp, fp61_sub(fp61_sub(fp61_mul(t_fp[i], c.bit_zfp[i]), c.bit_szfp[i]), fp61_mul(rh, v)));
+                res_fp = fp61_add(res_fp, fp61_mul(w, fp61_sub(fp61_sub(fp61_mul(t, c.bit_zfp[i]), c.bit_szfp[i]), fp61_mul(rh, v))));
             }
             for (o, &(p, q)) in dims.iter().enumerate() {
                 let rh = get_fps(&rho, &mut off, p);
@@ -1439,6 +1448,60 @@ mod tests {
             assert!(same_shares(&ca, &pa));
             set_threads(1);
         }
+    }
+
+    /// Review finding: with one challenge per item but an unweighted sum, a helper could put `+e` into one shadow
+    /// share and `-e` into another so that the residuals cancel for every challenge. Each item's residual is now
+    /// weighted, so this is rejected, in both rings.
+    #[test]
+    fn tooth_shadow_errors_cannot_cancel() {
+        let sh = SHAPES[0];
+        let (per, _) = helper_layout_b(&sh, 0);
+        for ring in [false, true] {
+            let mut cheat = |_: &mut Vec<u8>, to_b: &mut Vec<u8>| {
+                // Shadow share of bit i: ring shadow at +16, Fp61 shadow at +32 + 8 within the bit's block.
+                let (o0, o1) = (per + helper_offset_b_bit_product(&sh, 0), per + helper_offset_b_bit_product(&sh, 1));
+                if ring {
+                    let add = |b: &mut Vec<u8>, o: usize, d: u128| {
+                        let v = u128::from_le_bytes(b[o..o + 16].try_into().unwrap()).wrapping_add(d);
+                        b[o..o + 16].copy_from_slice(&v.to_le_bytes());
+                    };
+                    add(to_b, o0 + 16, 5);
+                    add(to_b, o1 + 16, 5u128.wrapping_neg());
+                } else {
+                    let add = |b: &mut Vec<u8>, o: usize, d: u64| {
+                        let v = fp61_add(u64::from_le_bytes(b[o..o + 8].try_into().unwrap()), d);
+                        b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+                    };
+                    add(to_b, o0 + 40, 5);
+                    add(to_b, o1 + 40, P61 - 5);
+                }
+            };
+            let (ra, rb, _) = run_local_with(sh, 0, 2, seeds(80), true, Some(&mut cheat));
+            assert_eq!((ra.err(), rb.err()), (Some(DkgAbort), Some(DkgAbort)), "ring = {ring}");
+        }
+    }
+
+    /// Boundary of the OT-pad claim (review finding): the helper can XOR one block into both evaluators' pads for the
+    /// same gate and level; the two changes cancel in the correction word and the keys are identical to the honest run.
+    /// A pad deviation either changes the correction word (then the keys are not one-hot, caught by the one-hot or
+    /// dual-execution check) or changes no output at all.
+    #[test]
+    fn coordinated_pad_errors_are_output_neutral() {
+        let sh = SHAPES[0];
+        let n = 3;
+        let (ha, hb, _) = run_local(sh, 0, n, seeds(81));
+        let mut cheat = |to_a: &mut Vec<u8>, to_b: &mut Vec<u8>| {
+            let (per_b, ob) = helper_layout_b(&sh, 1);
+            let oa = 16 * sh.depth() + 16; // gate 1, level 1 in A's message (16 bytes per level)
+            for k in 0..16 {
+                to_a[oa + k] ^= 0x5a;
+                to_b[per_b + ob + k] ^= 0x5a;
+            }
+        };
+        let (ca, cb, _) = run_local_with(sh, 0, n, seeds(81), true, Some(&mut cheat));
+        let (ca, cb) = (ca.unwrap(), cb.unwrap());
+        assert!(same_shares(&ca, &ha) && same_shares(&cb, &hb));
     }
 
     /// The helper only sends; each evaluator receives exactly one message from it.
