@@ -25,12 +25,15 @@ and the returned word with the three completion flags.
   every panLang run of `start` from a state holding `sIn`'s memory and clock that does not fail
   returns a value whose first word is `sOut.rv` (or a value that is not one word, and then
   `sOut.rv = 0`), and ends with `sOut`'s memory and clock.
-* `pan_complete`: if the panLang run returns, and its clock is within the loop bound, the
-  statement for the final state is satisfied by dsig's honest witness.
+* `pan_complete`: if the panLang run returns, and its clock is within the loop bound, there is
+  a final state `sOut` with `ok` set whose statement dsig's honest witness satisfies, and that
+  `sOut` holds the run's returned word, final memory and clock as in `pan_sound`.
 
 The hypothesis `res ≠ some .Error` of `pan_sound` is the one of `compile_prog_correct` and of
 upstream `pan_to_crep`: the translation is only correct for programs whose panLang run does not
-fail. -/
+fail. The Lean port of panLang's evaluator returns an error for shared-memory operations
+(`ShMemLoad`, `ShMemStore`), which it does not model, so a run that uses them never satisfies
+the hypothesis `Pan.evaluate … = .ok …` and is outside both theorems. -/
 
 namespace PanZk.Compile.Proc
 
@@ -137,7 +140,11 @@ theorem pan_complete (code : List (Name × Pan.Function)) (start : Name) (bound 
     (hev : Pan.evaluate (.Call none start []) s = .ok (some (.Return v), s1)) :
     ∃ sOut : St, sOut.m.Shaped L ∧ sOut.m.ok = true ∧
       Sat (panDescriptor L body) (panStatement L body sIn sOut)
-        (regionWitness (entryRegion L body) (encodeP L sIn)) := by
+        (regionWitness (entryRegion L body) (encodeP L sIn)) ∧
+      ((Pan.flatten v).head? = some (.Word sOut.rv) ∨
+        (Pan.sizeOfShape (Pan.shapeOf v) ≠ 1 ∧ sOut.rv = 0)) ∧
+      s1.memaddrs = addrsFrom L.base sOut.m.mem.length ∧ s1.memory = memFrom L.base sOut.m.mem ∧
+      s1.clock = sOut.m.clock.toNat := by
   have hb := panEntry_boundsWord hentry hbound
   obtain ⟨res1, t1, hcrep, _, hres1⟩ := compile_prog_correct code start s (crepOf s code)
     _ s1 (crepOf_state_rel s code) hready.hcode rfl hready.hlocals hready.localised hready.events
@@ -146,11 +153,14 @@ theorem pan_complete (code : List (Name × Pan.Function)) (start : Name) (bound 
   rcases execEntry_classify L start body sIn (crepOf s code) t1 res1 hwf hin hrun hokIn
       (crepOf_rel code hholds) (by simpa [crepOf] using panEntry_code hentry)
       (panEntry_fits hentry hclock) hcrep with ⟨hok, _⟩ | he | ht
-  · refine ⟨execEntry L body sIn, execEntry_shaped L body sIn hin, hok, ?_⟩
-    have hc := compileRegion_complete (entryRegion L body) (entryRegion_isWord L body hwf hb) hcost
+  · have hc := compileRegion_complete (entryRegion L body) (entryRegion_isWord L body hwf hb) hcost
       (encodeP L sIn) (encodeP_lt L sIn)
     rw [entryRegion_eval L body sIn hin hwf hb] at hc
-    exact hc
+    obtain ⟨v', hv', hw, hm⟩ := pan_sound code start bound body hentry hbound L hwf hcost sIn
+      (execEntry L body sIn) hin hrun (execEntry_shaped L body sIn hin) hok _ hc s hready hholds
+      _ s1 hev (by simp)
+    cases hv'
+    exact ⟨execEntry L body sIn, execEntry_shaped L body sIn hin, hok, hc, hw, hm⟩
   · exact absurd he hne
   · exact absurd ht hnt
 

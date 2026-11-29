@@ -53,3 +53,5 @@ import PanZk.Compile.PortMap
 import PanZk.Compile.PanCorrect
 import PanZk.Compile.PanTooth
 import PanZk.Pancake.CompileProof
+import PanZk.Compile.FragCheck
+import PanZk.Compile.ProcCheck

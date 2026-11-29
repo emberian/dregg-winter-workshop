@@ -23,7 +23,16 @@ macro_rules! example {
 }
 
 fn examples() -> Vec<Example> {
-    vec![example!("while"), example!("sum_to_n"), example!("mem_swap"), example!("max_shift"), example!("mul")]
+    vec![
+        example!("while"),
+        example!("sum_to_n"),
+        example!("mem_swap"),
+        example!("max_shift"),
+        example!("mul"),
+        example!("pan_sum"),
+        example!("pan_break"),
+        example!("pan_swap"),
+    ]
 }
 
 fn run(e: &Example, prover: &Columns, verifier_public: &[u64]) -> Result<(), ZkVerifyError> {

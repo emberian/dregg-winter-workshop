@@ -2,48 +2,69 @@
 
 Licensed under `MIT OR Apache-2.0`.
 
-## Verified compiler from crepLang to dsig descriptors
+## Verified compiler from panLang and crepLang to dsig descriptors
 
-`lean/PanZk/Compile/` is a compiler written and proved in Lean. Its source is a fragment of the
-crepLang port in `lean/PanZk/Pancake/` (word arithmetic, comparisons, constant shifts,
-multiplication, loads and stores in a fixed block of word cells, assignment, sequencing,
-conditionals, and `while` loops unrolled to a bound). Its target is a
+`lean/PanZk/Compile/` is a compiler written and proved in Lean. Its sources are panLang and
+crepLang as ported in `lean/PanZk/Pancake/`; its target is a
 [dsig-v2](https://github.com/emberian/dsig-v2) `CanonicalDescriptor`, which the Rust `dsig-piop`
-interpreter loads under a pin.
+interpreter loads under a pin. The compiler lowers to dsig's `Region` IR through dsig's own
+`PureStmt` and `lowerPanToRegion`, and dsig's `compileRegion` (proved in dsig-v2) lowers the
+region to a descriptor.
 
 | File | Content |
 | --- | --- |
-| `FragmentSim.lean` | dsig's own Pancake fragment (`PanCatenaWeld`) agrees with crepLang evaluation on memory-free statements (`sim_forward`, `sim_backward`, `pureStmt_agrees`) |
-| `Frag.lean`, `FragSem.lean` | the source fragment, its unrolled semantics `mexec`, and `mexec_sound` / `mexec_complete` against `Crep.evaluate` |
-| `Circuit.lean`, `Builder.lean`, `WordOps.lean`, `Lower.lean` | boolean gate circuits and the lowering of expressions and statements, proved against `mexec` (`lowerS_spec`) |
-| `Descriptor.lean` | gate circuits as a one-table descriptor, sound and complete against dsig's `Sat` |
-| `Correct.lean` | `compile`, `compile_sound`, `compile_complete` |
-| `Recognize.lean` | the same two theorems for a crepLang program and state read from S-expressions |
-| `Tooth.lean` | counterexamples to weakened statements |
+| `Frag.lean`, `FragSem.lean` | a crepLang fragment (word arithmetic, comparisons, constant shifts, multiplication, loads and stores in a fixed block of word cells, assignment, sequencing, conditionals, `while` unrolled to a bound), its unrolled semantics `mexec`, and `mexec_sound` / `mexec_complete` against `Crep.evaluate` |
+| `ToRegion.lean` | the fragment as a dsig `PureStmt` and `Region`; `fragRegion_eval` says the region computes `mexec` |
+| `Correct.lean` | `compile_sound`, `compile_complete`, `compile_valid` for the fragment |
+| `Proc.lean`, `ProcSem.lean` | procedure bodies: the fragment with scoped `Dec`, `Return`, `Break`, `Continue`, `Tick`, and the entry call of a parameterless function, with `execEntry_sound` / `execEntry_classify` against `Crep.evaluate` |
+| `ProcToRegion.lean` | bodies and the entry call as dsig regions (`entryRegion_eval`) |
+| `PanEntry.lean`, `PanCorrect.lean` | the panLang theorems `pan_sound`, `pan_complete`, `pan_valid` (below) |
+| `Recognize.lean`, `ProcRecognize.lean`, `FragCheck.lean`, `ProcCheck.lean` | reading programs and states from S-expressions, and decision procedures for the theorems' hypotheses |
+| `PortMap.lean` | where each bit of each port word lives in the public column, with proofs |
+| `FragmentSim.lean`, `FragmentSimMem.lean` | dsig's own Pancake fragment (`PanCatenaWeld`) against crepLang, with and without memory |
+| `Tooth.lean`, `PanTooth.lean` | counterexamples to weakened statements |
 
-`compile_sound`: if the descriptor of a program is satisfiable with the bits of an initial state
-on its public input rows and the bits of a final state followed by `ok = 1` on its public output
-rows, then crepLang evaluates the program from the first state to the second and ends normally.
-`compile_complete`: a normal evaluation whose initial clock is within every loop bound has a
-satisfying witness. Both depend on `propext`, `Classical.choice` and `Quot.sound` only.
+The panLang translation itself is `lean/PanZk/Pancake/Compile.lean`, proved correct in
+`lean/PanZk/Pancake/CompileProof.lean` (`pc_compile_correct`, `compile_prog_correct`), a port of
+CakeML's `pan_to_crep` correctness at one clock.
 
-`mexec_sound` and `mexec_complete` are the only theorems that mention `Crep.evaluate`. Replacing
-the source semantics by definitions imported from HOL4 needs either an equation between the two
-evaluators or those two theorems again; nothing below them changes.
+`pan_sound`: if the descriptor of a panLang program's parameterless entry function is
+satisfiable for the statement that the call takes the state `sIn` to a state `sOut` with `ok`
+set, then every panLang run of the call from a state holding `sIn`'s memory and clock that does
+not fail returns a value whose first word is `sOut`'s returned word (or a value that is not one
+word, and then that word is `0`), and ends with `sOut`'s memory and clock. `pan_complete`: a run
+that returns, with its clock within the loop bound, has a final state of that form whose
+statement dsig's honest witness satisfies. `compile_sound` and `compile_complete` say the same
+for the crepLang fragment, with the whole final state. All of these, and `pan_valid` /
+`compile_valid` (the descriptor passes `validateDescriptor`), depend on `propext`,
+`Classical.choice` and `Quot.sound` only.
 
-What is not proved here: the translation from panLang to crepLang (`Pancake/Compile.lean`, checked
-against HOL4 vectors only), that `validateDescriptor` accepts every compiled descriptor (the
-emitter checks each one it writes), and the soundness of the proof system that shows `Sat`.
+Assumptions and limits, each stated in the theorems:
+
+* The run must not fail (`res ≠ some .Error`), as in upstream `pan_to_crep`. The ports'
+  evaluator returns an error for shared memory, which it does not model, so programs using it
+  are outside every theorem. Globals are excluded (`localisedProg`).
+* Loops are unrolled to a bound: completeness needs the initial clock within it.
+* The panLang and crepLang evaluators are Lean ports checked against HOL4-evaluated vectors
+  (`vectors/`), not yet proved equal to HOL4's `panSem` and `crepSem`. `mexec_sound`,
+  `mexec_complete`, `execEntry_sound`, `execEntry_classify` and `compile_prog_correct` are the
+  theorems that mention the evaluators; replacing them by imported HOL4 definitions needs an
+  equation between the evaluators or those theorems again.
+* Not proved here: the soundness of the proof system that shows `Sat`.
 
     cd lean && lake build panzk-emit
     .lake/build/bin/panzk-emit ../crates/panzk-prove/artifacts ../vectors/crep.sexp ../programs/*.sexp
     cd .. && cargo test -p panzk-prove --test examples
 
-`crates/panzk-prove` loads the emitted descriptors under their pins, proves and verifies. It
-contains no constraint authoring and no Pancake semantics. A compiled circuit has one table row
-per boolean gate, and `dsig-piop` accepts descriptors of at most 1 MiB. The largest example, one
-64-bit multiplication, has 24,839 gates and a 481 kB descriptor, so programs much beyond 30,000
-gates do not load.
+`panzk-emit` writes, per example, the descriptor, its pin, the public column and committed
+columns of the honest witness (the lists the theorems' statement and witness are defined from),
+and the port map. It checks the theorems' hypotheses with decision procedures proved equivalent
+to them, and checks that the descriptor bytes decode back to the descriptor; `--check` compares
+the files on disk with what it would write. `crates/panzk-prove` loads each descriptor under its
+pin and runs dsig-piop's WHIR-committed prover and verifier; it contains no constraint authoring
+and no Pancake semantics. dsig's `compileRegion` is still the bit-level backend at the pinned
+revision (one table row per boolean gate; a 64-bit multiplication is about 24,800 rows), so the
+panLang examples are 37,000 to 51,000 rows and about 785 kB of the loader's 1 MiB.
 
 ## The semantic zkVM slice
 
