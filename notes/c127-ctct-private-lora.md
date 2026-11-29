@@ -64,60 +64,55 @@ The script asserts at least 128 bits at `n = 512`. `n = 256` (`N = 4,608`) gives
 Setup:
 - Shape `T = 512`, `K = 5120`, `r = 32`, `N_out = 5120`; random INT8 `X`, `A`, `B`.
 - AMD EPYC-Milan, 32 dedicated vCPU, `rustc 1.99.1`. One run per build, OS-entropy seeds.
-- "Before" is commit `3e15475`, rebuilt and run on the same machine. The earlier numbers in this note were from a different machine.
-- The `q_0` `ModDown` CRT loop was moved to Montgomery form after this run. Outputs are unchanged and its share of the output step is small.
-- Result: **all 2,621,440 outputs exact** in both modes. `validation/results/c127_ctct_lora.json` has both runs.
+- "Before" is commit `b24e791`. "After" is `f45b94a`: 38-bit output prime, in-place slot transform, rank-`r` stage-1 tensor, fused `R2`-key inner product. Both ran on the same machine in the same session.
+- Not yet re-timed on this machine: `6b8d594` (slot transform as a CRT convolution) and `b33b8cb` (persistent thread pool).
+- Result: **all 2,621,440 outputs exact** in both modes, before and after. `validation/results/c127_ctct_lora.json` holds the `f45b94a` run, with the `b24e791` run as its baseline.
 
-| per plaintext prime, ms | before | `HybridR2` | `GaloisBsgs` |
-|---|---|---|---|
-| keygen | 804 / 756 | 860 / 793 | 1,263 / 1,344 |
-| encrypt adapter `A`, `B` (once per adapter) | 662 / 704 | 59 / 49 | 56 / 110 |
-| encrypt `X` | 594 / 667 | 47 / 47 | 46 / 65 |
-| stage 1: four traces, `18 x 2` GEMMs of `1024 x 285 x 1024` | 636 / 670 | 694 / 661 | 674 / 804 |
-| relinearize (before: all of `R2`; now: rank `r`) | 1,864 / 1,891 | 1,856 / 1,860 | 3,730 / 3,673 |
-| trace over `W` (before: `R2`; now: `r` `R`-ciphertexts) | 4,865 / 4,933 | 384 / 361 | 371 / 585 |
-| extract `r = 32` left operands | 71 / 77 | (fused) | (fused) |
-| stage 2: four traces, rank 32 | 215 / 223 | 215 / 223 | 201 / 228 |
-| output relinearize + switch to `q_0` | (none) | 1,907 / 1,931 | 3,669 / 3,131 |
-| **server total** | **7,651 / 7,794** | **5,055 / 5,035** | **8,645 / 8,422** |
-| client decrypt | 520 / 503 | 373 / 402 | 379 / 424 |
+| per plaintext prime, ms (`t_0` / `t_1`) | `HybridR2` before | `HybridR2` after | `GaloisBsgs` before | `GaloisBsgs` after |
+|---|---|---|---|---|
+| keygen | 736 / 734 | 668 / 666 | 1,485 / 1,461 | 1,409 / 1,406 |
+| stage 1 tensor | 620 / 631 | 422 / 387 | 601 / 613 | 405 / 398 |
+| relinearize + extract, rank `r` | 1,945 / 1,980 | 1,202 / 1,204 | 4,111 / 4,096 | 3,939 / 3,986 |
+| trace over `W` | 485 / 511 | 481 / 443 | 480 / 489 | 492 / 492 |
+| stage 2 tensor | 223 / 215 | 224 / 202 | 201 / 205 | 210 / 198 |
+| output relinearize + switch | 1,945 / 1,972 | 1,255 / 1,268 | 4,122 / 3,398 | 4,049 / 4,015 |
+| **server total** | **5,219 / 5,309** | **3,584 / 3,504** | **9,514 / 8,801** | **9,095 / 9,088** |
+| client decrypt | 354 / 352 | 479 / 483 | 359 / 416 | 485 / 477 |
 
 Notes on the table:
-- The trace falls by `12.7x`. It now touches `r = 32` of the `512` `Z`-columns, and the same `R` keys do the work.
-- Encryption is about `12x` faster for an unrelated reason. `fwd_r` on one `R` element no longer starts its own thread pool inside the per-ciphertext parallel loop.
-- The rank-`r` relinearization is no faster than the full one. Its inner products still need every `Z`-coefficient of `c_2`, `c_3`, because the key switch is a negacyclic convolution in `Z`. Only the `ModDown` shrinks.
-- `HybridR2` without the output step would be about `3.15 s` per prime. The step costs `1.9 s` and saves `198 MB` of download per prime.
-- `GaloisBsgs` doubles the key-switch time: two `R`-sized switches per orbit, plus a gather and scatter over strided `R2` points. In exchange the `s_Z` key shrinks `11x`.
+- Client decrypt grew by about 125 ms. The download is now in the coefficient domain modulo `q_out`, so the client runs one forward `R2` NTT modulo `q_out` before multiplying by `s`.
+- The trace touches only `32` `R` elements per prime, yet it takes about `480 ms` here and about `70 ms` on a 12-thread laptop. It makes about 180 parallel calls, and each call used to spawn 32 threads. `b33b8cb` targets this.
+- In the same build-box profile (`profile_relin_phases`), one `R2`-key inner product into fresh accumulators took `587 ms`, against `42 ms` on the laptop. glibc maps each 37.7 MB buffer fresh, so first-touch page faults are the leading suspect. This is not yet measured separately.
 
-Noise, as `log2` of the largest decrypted integer:
+Noise, as `log2` of the largest decrypted integer (`t_0`):
 
-| | stage 1 | relin | trace | stage 2 | output (mod `q_0`) |
+| | stage 1 | relin | trace | stage 2 | output |
 |---|---|---|---|---|---|
-| measured (`HybridR2` / `GaloisBsgs`, `t_0`) | 52.6 / 52.5 | 52.4 / 52.4 | 56.3 / 56.3 | 80.1 / 79.9 | 30.7 / 30.6 |
-| worst-case bound (both modes) | 59.2 | 59.2 | 63.4 | 97.9 | 43.9 |
+| measured | 52.5 | 52.5 | 56.3 | 79.9 | 30.8 (mod `q_out`) |
+| worst-case bound (both modes) | 59.2 | 59.2 | 63.4 | 97.9 | 43.9 mod `q_0`, then 36.9 mod `q_out` |
 
-`Q / 2 = 2^107` and `q_0 / 2 = 2^53`. At the output the worst case leaves 9 bits and the measured value 22.
+`Q / 2 = 2^107`, `q_0 / 2 = 2^53`, `q_out / 2 = 2^37`.
 
-| per plaintext prime, bytes | before | `HybridR2` | `GaloisBsgs` |
-|---|---|---|---|
-| `ct(X)` upload (seeded `a`, `T = 512` tokens) | 36,771,872 | 36,771,872 | 36,771,872 |
-| encrypted adapter `ct(A) + ct(B)` (seeded) | 40,900,672 | 40,900,672 | 40,900,672 |
-| key-switching keys (seeded `a`) | 398,297,312 | 398,297,312 | **218,310,304** |
-| of which `s_Z` | 198,180,896 | 198,180,896 | 18,193,888 (47 `R` keys) |
-| of which `s_X s_Z` | 198,180,896 | 198,180,896 | 198,180,896 |
-| output download | 264,241,152 (4 components mod `Q`) | **66,060,288** (2 mod `q_0`) | 66,060,288 |
+| per plaintext prime, bytes | `HybridR2` | `GaloisBsgs` |
+|---|---|---|
+| `ct(X)` upload (seeded `a`, `T = 512` tokens) | 36,771,872 | 36,771,872 |
+| encrypted adapter `ct(A) + ct(B)` (seeded) | 40,900,672 | 40,900,672 |
+| key-switching keys (seeded `a`) | 398,297,312 | 218,310,304 |
+| of which `s_Z` | 198,180,896 | 18,193,888 (47 `R` keys) |
+| of which `s_X s_Z` | 198,180,896 | 198,180,896 |
+| output download | **44,826,624** (2 x 38 bits mod `q_out`); was 66,060,288 mod `q_0` and 264,241,152 as 4 components mod `Q` | same |
 
 ## What this says about the private-LoRA "sweet spot"
 
-On this machine the cleartext frozen projection `X W_pub` (`512 x 5120 x 5120`, INT8) takes `205 ms`, and the cleartext LoRA takes `20 ms`.
+On this machine the cleartext frozen projection `X W_pub` (`512 x 5120 x 5120`, INT8) takes `185 ms`, and the cleartext LoRA takes `18 ms`.
 
-The encrypted LoRA now costs `10.1 s` of server time over both plaintext primes (`HybridR2`), down from `15.4 s`. That is still `49x` the cleartext base projection.
+The encrypted LoRA now costs `7.1 s` of server time over both plaintext primes (`HybridR2`, `f45b94a`), down from `10.5 s` at `b24e791` on the same machine. The cleartext base projection there takes `185 ms`, so this is still about `38x` it.
 
 What remains is set by the ring:
 - The stage-1 relinearization `ModUp` touches all `4.7 M` points of `R2` per prime, whatever `r` is.
 - The output relinearization is a full `R2` key switch, which is the price of the `4x` smaller download.
 
-Traffic per prime is `37 MB` up and `66 MB` down (was `264 MB`). The adapter costs `41 MB` once.
+Traffic per prime is `37 MB` up and `44.8 MB` down (was `264 MB`). The adapter costs `41 MB` once.
 
 The construction is a correct, exact, 128-bit-plus `ct x ct` pipeline. As benchmarked, it is still not cheaper than running the base projection in the clear.
 
