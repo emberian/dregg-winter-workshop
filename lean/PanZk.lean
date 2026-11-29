@@ -44,3 +44,4 @@ import PanZk.Compile.Tooth
 import PanZk.Compile.FragmentSimMem
 import PanZk.Zkvm.Slice
 import PanZk.Zkvm.BinaryCircuit
+import PanZk.Zkvm.BinaryCompile
