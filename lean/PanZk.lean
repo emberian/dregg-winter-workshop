@@ -8,6 +8,7 @@ import PanZk.HolMeta.Deriv
 import PanZk.HolMeta.SatClass
 import PanZk.HolMeta.Frame
 import PanZk.HolMeta.FrameSound
+import PanZk.HolMeta.Eta
 import PanZk.HolMeta.Teeth
 import PanZk.HolMeta.Erase
 import PanZk.HolMeta.Store
