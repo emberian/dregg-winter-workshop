@@ -134,7 +134,7 @@ The one-hot tables are never materialised; the prover works from the address dig
 ## 5. Soundness
 
 Mechanised in `lean/Dsig/Piop/Twist.lean`, `TwistSumcheck.lean`, `TwistMultilinear.lean`,
-`TwistZeroCheck.lean`, `TwistDigits.lean` and `TwistCycle.lean` (no Mathlib, no `sorry`, no added axioms).
+`TwistZeroCheck.lean`, `TwistDigits.lean`, `TwistCycle.lean` and `TwistClosedForms.lean` (no Mathlib, no `sorry`, no added axioms).
 
 ### 5.1 The relation (proved)
 
@@ -228,6 +228,22 @@ Over any integral domain with decidable equality; the challenge set is any dupli
   `product(wa_evals2) * inc_eval2 * lt` when those are the extensions of the tables. No
   hypotheses beyond the tables.
 
+`TwistClosedForms.lean` (the two polynomials the verifier evaluates itself, modelled as
+`sumcheck.rs` computes them, with `eq(a, b) = a b + (1 - a)(1 - b)` in any characteristic):
+
+* `mle_eqTab`: `eq_points(a, b)` is the multilinear extension at `b` of the table `eqTab a`,
+  the table of `sum_eq_mul_eq_mle`; `eqPoints_bits` is its Boolean-point form.
+* `ltPoints_bits`: on Boolean arguments (little-endian bits of `j'` and `j`) `lt_points` is the
+  indicator of `j' < j`.
+* `mle_ltTab`: for an arbitrary second argument `y`, `lt_points(r, y)` is the multilinear
+  extension in `r` of the table `j' -> lt_points(bits j', y)`.
+* `twist_cycle_sumcheck_sound_lt`: the cycle sum-check of `TwistCycle.lean` with that table at
+  the verifier's `r_cycle`; its final check is literally
+  `product(wa_evals2) * inc_eval2 * lt_points(r_2, r_cycle)`.
+* `cycle_sum_eq_val_sub_init`: at a Boolean `r_cycle = bits j` and the indicator table of a
+  Boolean address `k`, the sum that sum-check proves is `val k j - init k`, through
+  `val_eq_valOrd_lt`.
+
 ### 5.3 The Twist error bound
 
 `twistSchedule kappa tau d wide` lists, in the order `verify_mode` draws them, a flip bound for
@@ -260,8 +276,9 @@ function with these flip bounds into the `RatProb` inequality
 
 Proved end to end (no hypotheses beyond the statement): 5.1; the generic results of 5.2; the
 arithmetic of the schedule; the zero-check steps `twist_read_write_zero_check` and
-`twist_digit_zero_check`; and the cycle sum-check without wide digits,
-`twist_cycle_sumcheck_sound`.
+`twist_digit_zero_check`; the cycle sum-check without wide digits with the verifier's own
+final check, `twist_cycle_sumcheck_sound_lt`; and the identification of `eq_points` and
+`lt_points` with table extensions.
 
 Assumed: `twist_rbr_sound` takes the state function of the whole protocol and its per-challenge
 flip bounds as hypotheses. It is the only place the schedule of 5.3 is used.
@@ -274,10 +291,13 @@ generic tool proved; what is missing is the Twist-specific instantiation:
    of `eq(r', .)`, the digit columns, `Val`, `Z_i`, `q_i` on `kappa + tau` variables with their
    dependence flags, and the split of a cube sum over `(k, j)` into the sums of (R), (W)) and
    the orthogonality terms of the second are not written as `Term` lists.
-2. The closed forms the verifier evaluates are not identified with extensions of tables:
-   `eq_points(a, b) = mle (eqTab a) b`, `lt_points` as the extension of the `lt` table used in
-   `twist_cycle_sumcheck_sound`, `lane_weight`, `init.eval`, and the Val-evaluation identity
-   `Val~(r_addr, r_cycle) = Init~(r_addr) + sum_j wa~(r_addr, j) inc(j) LT~(j, r_cycle)`.
+2. Closed forms. `eq_points` and `lt_points` are done (5.2), in the general-characteristic form
+   of `eq`; that the Rust's `1 + a + b` equals it when `1 + 1 = 0` is not proved. Still open:
+   `lane_weight`, `init.eval`, and the Val-evaluation identity at non-Boolean points,
+   `Val~(r_addr, r_cycle) = Init~(r_addr) + sum_j wa~(r_addr, j) inc(j) LT~(j, r_cycle)`
+   (`cycle_sum_eq_val_sub_init` is its Boolean-point case for one indicator table; the
+   extension to field points needs multilinearity of `lt_points` in its second argument and
+   of the product of digit extensions in the address).
 3. `twist_digit_zero_check` is about the Boolean-point (O)-defect table. That the verifier's
    `orth_lhs` claim and the `q_i` term of the first sum-check together assert `O~ = 0` at
    `(rho, sigma, r')` (both sides of (O) are multilinear in `x` and in `y`) is not mechanised.
