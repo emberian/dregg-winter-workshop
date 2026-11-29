@@ -308,13 +308,13 @@ impl FastNtt {
 /// reconstructions are additions, and the six fixed products cost `1 + 1 + 4 + 4 + 36 + 36 = 82` multiplications
 /// in place of `324`. The reconstruction's divisions by `2` and `3` are folded into the leaf matrices (Montgomery).
 #[derive(Clone)]
-struct SlotConv {
+pub(crate) struct SlotConv {
     /// `Phi_1`, `Phi_2` (`x -/+ 1`), scaled by `1 / 18`.
-    l1: [u64; 2],
+    pub(crate) l1: [u64; 2],
     /// `Phi_3`, `Phi_6` (`x^2 +/- x + 1`), scaled by `1 / 18`.
-    l2: [[[u64; 2]; 2]; 2],
+    pub(crate) l2: [[[u64; 2]; 2]; 2],
     /// `Phi_9`, `Phi_18` (`x^6 +/- x^3 + 1`), scaled by `1 / 6`.
-    l6: [[[u64; 6]; 6]; 2],
+    pub(crate) l6: [[[u64; 6]; 6]; 2],
 }
 
 impl SlotConv {
@@ -436,10 +436,12 @@ pub struct PrimeRing {
     pub ntt: NegacyclicNtt,
     pub fntt: FastNtt,
     /// The slot matrices themselves (Montgomery); the transforms use [`SlotConv`], tests compare against these.
-    pub(crate) fwd: [[u64; DEG_W]; DEG_W],
-    pub(crate) inv: [[u64; DEG_W]; DEG_W],
-    fwd_conv: SlotConv,
-    inv_conv: SlotConv,
+    #[cfg_attr(not(test), allow(dead_code))]
+    fwd: [[u64; DEG_W]; DEG_W],
+    #[cfg_attr(not(test), allow(dead_code))]
+    inv: [[u64; DEG_W]; DEG_W],
+    pub(crate) fwd_conv: SlotConv,
+    pub(crate) inv_conv: SlotConv,
 }
 
 impl PrimeRing {
