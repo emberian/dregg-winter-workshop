@@ -89,6 +89,29 @@ impl WrapParams {
         Some(Self { variant, instances, io_vars, bit_vars, bridge_l1: bit_vars - l2, akita })
     }
 
+    /// Whether the committed table carries the midpoint states (the checkpointed GKR).
+    pub fn checkpointed_layout(&self) -> bool {
+        self.variant == Variant::Keccak24Checkpointed
+    }
+
+    /// The fields are public; this checks that they are the ones [`Self::for_variant`] builds,
+    /// so no caller-assembled parameters reach the prover or verifier.
+    pub fn check(&self) -> Result<(), WrapError> {
+        let io_vars = ROW_VARS + self.instances.trailing_zeros() as usize + 1;
+        let bit_vars = io_vars + self.checkpointed_layout() as usize;
+        let ok = matches!(self.variant, Variant::Keccak24 | Variant::Keccak24Checkpointed)
+            && self.instances.is_power_of_two()
+            && self.instances >= 2
+            && self.io_vars == io_vars
+            && self.bit_vars == bit_vars
+            && self.bridge_l1 <= bit_vars
+            && crate::bridge::check_split(bit_vars, self.bridge_l1).is_ok()
+            && self.akita.shape.num_vars == bit_vars
+            && self.akita.shape.leaf_limbs == 1
+            && self.akita.crs_seed == CRS_SEED;
+        if ok { Ok(()) } else { Err(WrapError::Shape) }
+    }
+
     pub fn bridge_l2(&self) -> usize {
         self.bit_vars - self.bridge_l1
     }
@@ -133,7 +156,8 @@ impl WrappedBytes {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WrapError {
-    /// Wrong instance count, a variant other than `Keccak24`, or a claim on the wrong number of variables.
+    /// Parameters that `WrapParams::for_variant` would not produce, a variant other than the
+    /// parameters', a wrong instance count, or a claim on the wrong number of variables.
     Shape,
     Gkr(GkrError),
     Batch(BatchError),
@@ -216,7 +240,7 @@ fn lift(params: &WrapParams, table: Boundary, mut point: Vec<BinExt>) -> Vec<Bin
         Boundary::Midpoint => (BinExt::ZERO, BinExt::ONE),
     };
     point.push(io_bit);
-    if params.bit_vars > params.io_vars {
+    if params.checkpointed_layout() {
         point.push(mid_bit);
     }
     point
@@ -232,9 +256,14 @@ fn boundary_claims(
     let claims = dsig_keccak_gkr::verify(params.variant, params.instances, root_bytes, gkr, t)?;
     let expected: &[Boundary] = match params.variant {
         Variant::Keccak24 => &[Boundary::Output, Boundary::Input],
-        _ => &[Boundary::Output, Boundary::Midpoint, Boundary::Midpoint, Boundary::Input],
+        Variant::Keccak24Checkpointed => &[Boundary::Output, Boundary::Midpoint, Boundary::Midpoint, Boundary::Input],
+        Variant::TurboShake12 => return Err(WrapError::Shape),
     };
-    if claims.len() != expected.len() || claims.iter().zip(expected).any(|(c, b)| c.table != *b) {
+    // Every boundary point has `io_vars - 1` coordinates (rows and instances); `lift` adds the
+    // table-selecting bits.
+    if claims.len() != expected.len()
+        || claims.iter().zip(expected).any(|(c, b)| c.table != *b || c.point.len() + 1 != params.io_vars)
+    {
         return Err(WrapError::Shape);
     }
     Ok(claims.into_iter().map(|c| (lift(params, c.table, c.point), c.value)).collect())
@@ -248,7 +277,7 @@ fn lift_extra(params: &WrapParams, more: Vec<BinClaim>) -> Result<Vec<BinClaim>,
             if z.len() != params.io_vars {
                 return Err(WrapError::Shape);
             }
-            if params.bit_vars > params.io_vars {
+            if params.checkpointed_layout() {
                 z.push(BinExt::ZERO);
             }
             Ok((z, v))
@@ -266,7 +295,7 @@ fn committed_table(params: &WrapParams, inputs: &[State]) -> (Vec<u64>, usize, V
     });
     let mut table = stacked_boundary_words(inputs, &outputs);
     let io_words = table.len();
-    if params.bit_vars > params.io_vars {
+    if params.checkpointed_layout() {
         // The state after the first 12 rounds (`RC[0..12]`); `keccak_p` is the last rounds.
         let midpoints: Vec<State> = dsig_field::par::map_range(inputs.len(), 64, |i| {
             let mut s = inputs[i];
@@ -296,6 +325,7 @@ pub fn prove_wrapped<X, E: From<WrapError>>(
     t: &mut BinTranscript,
     extra: impl FnOnce(&mut BinTranscript, &[u64], &[State]) -> Result<(Vec<BinClaim>, X), E>,
 ) -> Result<(Vec<State>, WrappedProof, X), E> {
+    params.check().map_err(E::from)?;
     if variant != params.variant || inputs.len() != params.instances {
         return Err(WrapError::Shape.into());
     }
@@ -331,6 +361,7 @@ pub fn verify_wrapped<E: From<WrapError>>(
     t: &mut BinTranscript,
     extra: impl FnOnce(&mut BinTranscript) -> Result<Vec<BinClaim>, E>,
 ) -> Result<(), E> {
+    params.check().map_err(E::from)?;
     if variant != params.variant {
         return Err(WrapError::Shape.into());
     }

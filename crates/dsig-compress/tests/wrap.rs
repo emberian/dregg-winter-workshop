@@ -335,6 +335,21 @@ fn checkpointed_wrap_verifies_with_half_the_gkr() {
         Err(WrapError::Shape)
     );
     assert!(WrapParams::for_variant(Variant::TurboShake12, INSTANCES, 4).is_none());
+
+    // Parameters assembled by hand with the wrong layout for their variant are refused by both
+    // sides rather than lifting the midpoint claims onto the input quarter.
+    let mut forged = WrapParams::checkpointed(INSTANCES).unwrap();
+    forged.bit_vars = forged.io_vars;
+    assert_eq!(forged.check(), Err(WrapError::Shape));
+    assert_eq!(verify_v(&forged, &proof), Err(WrapError::Shape));
+    let mut t = BinTranscript::new(b"wrap-test");
+    assert!(matches!(
+        prove_wrapped(&forged, forged.variant, &ins, &mut t, |_, _, _| Ok::<_, WrapError>((Vec::new(), ()))),
+        Err(WrapError::Shape)
+    ));
+    let mut forged = WrapParams::new(INSTANCES).unwrap();
+    forged.variant = Variant::Keccak24Checkpointed;
+    assert_eq!(forged.check(), Err(WrapError::Shape));
 }
 
 /// The midpoint is committed and constrained: a table whose midpoint slot is not the state after
