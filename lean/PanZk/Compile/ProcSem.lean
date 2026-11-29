@@ -109,12 +109,12 @@ theorem evaluate_call_tail (f : Name) (args : List Crep.Exp) (s : CrepState) :
 
 /-! ## Slots and association lists -/
 
-theorem getD_set_self (l : List Word) (i : Nat) (x : Word) (h : i < l.length) :
-    (l.set i x).getD i 0 = x := by
+theorem getD_set_self {d : Word} (l : List Word) (i : Nat) (x : Word) (h : i < l.length) :
+    (l.set i x).getD i d = x := by
   simp [List.getD_eq_getElem?_getD, h]
 
-theorem getD_set_ne (l : List Word) (i j : Nat) (x : Word) (h : j ≠ i) :
-    (l.set i x).getD j 0 = l.getD j 0 := by
+theorem getD_set_ne {d : Word} (l : List Word) (i j : Nat) (x : Word) (h : j ≠ i) :
+    (l.set i x).getD j d = l.getD j d := by
   simp [List.getD_eq_getElem?_getD, Ne.symm h]
 
 theorem set_getD_self (l : List Word) (i : Nat) : l.set i (l.getD i 0) = l := by
@@ -692,5 +692,325 @@ theorem Stmt.Fits.mono {k k' : Nat} (hk : k' ≤ k) : ∀ p : Stmt, p.Fits k →
   | .ite _ t e, ⟨ht, he⟩ => ⟨Stmt.Fits.mono hk t ht, Stmt.Fits.mono hk e he⟩
   | .while _ _ b, ⟨hn, hb⟩ => ⟨Nat.le_trans hk hn, Stmt.Fits.mono hk b hb⟩
   | .dec _ _ b, h => Stmt.Fits.mono hk b h
+
+/-! ## Soundness -/
+
+/-- The statement proved by induction: an accepted run from a live state is the crepLang
+evaluation, with the result the flags stand for. -/
+def SoundAt (L : Layout) (scope : List Nat) (ns : Prop) (p : Stmt) : Prop :=
+  ∀ (s : St) (cs : CrepState), s.m.Shaped L → s.run = true → Rel L scope s cs →
+    (exec L p true s).m.ok = true →
+    ∃ cs', Crep.evaluate p.toCrep cs = .ok ((exec L p true s).result, cs') ∧
+      Post L scope ns (exec L p true s) cs cs'
+
+theorem loop_sound (L : Layout) (scope : List Nat) (ns : Prop) (c : FExp) (b : Stmt)
+    (hc : expWF L scope c) (ihb : SoundAt L scope ns b) :
+    ∀ (n : Nat) (s : St) (cs : CrepState), s.m.Shaped L → s.run = true → Rel L scope s cs →
+      (loop L c (exec L b) n true s).m.ok = true →
+      ∃ cs', Crep.evaluate (.While c.toCrep b.toCrep) cs =
+          .ok ((loop L c (exec L b) n true s).result, cs') ∧
+        Post L scope ns (loop L c (exec L b) n true s) cs cs'
+  | 0, s, cs, _, hrun, hrel, h => by
+    obtain ⟨hret, hbrk, hcnt⟩ := flags_of_run hrun
+    rw [loop_zero L c _ s hrun] at h ⊢
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    have ev := eval_defined hrel c hc h.2.1
+    refine ⟨cs, ?_, Post.of_run hret (SameAmbient.refl cs) hrel rfl⟩
+    rw [evaluate_while]
+    simp [ev, h.2.2, St.result, hret, hbrk, hcnt]
+  | n + 1, s, cs, hs, hrun, hrel, h => by
+    obtain ⟨hret, hbrk, hcnt⟩ := flags_of_run hrun
+    by_cases hz : (c.eval L s.m).1 = 0
+    · rw [loop_succ_exit L c _ (exec_disabled L b) n s hrun hz] at h ⊢
+      simp only [guardSt, Bool.and_eq_true] at h
+      have ev := eval_defined hrel c hc h.2
+      refine ⟨cs, ?_, Post.of_run hret (SameAmbient.refl cs) hrel rfl⟩
+      rw [evaluate_while]
+      simp [ev, hz, guardSt, St.result, hret, hbrk, hcnt]
+    · rw [loop_succ_live L c _ n s hrun hz] at h ⊢
+      have h3 := loop_ok_mono L c (exec L b) (exec_ok_mono L b) n _ _ h
+      have h2 : (exec L b true (loopIn L c s)).m.ok = true := h3
+      have h1 := exec_ok_mono L b _ _ h2
+      simp only [loopIn, Bool.and_eq_true, bne_iff_ne, ne_eq] at h1
+      have ev := eval_defined hrel c hc h1.1.2
+      have hck : s.m.clock ≠ 0 := h1.2
+      have hck' : s.m.clock.toNat ≠ 0 := fun e => hck (BitVec.eq_of_toNat_eq e)
+      have hrel1 : Rel L scope (loopIn L c s) (Crep.decClock cs) :=
+        ⟨hrel.1, hrel.2.1, hrel.2.2.1, by
+          show cs.clock - 1 = (s.m.clock - 1).toNat
+          rw [toNat_sub_one _ hck, hrel.2.2.2]⟩
+      obtain ⟨cs2, eb, pb⟩ := ihb (loopIn L c s) (Crep.decClock cs) hs hrun hrel1 h2
+      have cb : cs2.clock ≤ (Crep.decClock cs).clock := by
+        rw [pb.clock, hrel1.2.2.2]
+        exact exec_clock_le L b true _ h2
+      have hne : ((c.eval L s.m).1 == 0) = false := by simpa using hz
+      have hcn : (cs.clock == 0) = false := by simpa [hrel.2.2.2] using hck'
+      have pb' : Post L scope ns (loopOut (exec L b true (loopIn L c s))) cs cs2 :=
+        (pb.congr rfl rfl).rebase (SameAmbient.refl cs) rfl
+      rw [evaluate_while]
+      simp only [ev, hne, hcn, Bool.false_eq_true, ↓reduceIte, eb]
+      rw [fixClock_of_le cb]
+      cases hr2 : (exec L b true (loopIn L c s)).ret with
+      | true =>
+        have hin : loop L c (exec L b) n (!(exec L b true (loopIn L c s)).brk)
+            (loopOut (exec L b true (loopIn L c s))) = loopOut (exec L b true (loopIn L c s)) :=
+          loop_inert L c _ (exec_disabled L b) n _ _ (by simp [St.run, loopOut, hr2])
+        rw [hin]
+        refine ⟨cs2, ?_, pb'⟩
+        simp [St.result, loopOut, hr2]
+      | false =>
+        cases hb2 : (exec L b true (loopIn L c s)).brk with
+        | true =>
+          have hin : loop L c (exec L b) n (!true)
+              (loopOut (exec L b true (loopIn L c s))) = loopOut (exec L b true (loopIn L c s)) :=
+            loop_inert L c _ (exec_disabled L b) n _ _ (by simp)
+          rw [hin]
+          refine ⟨cs2, ?_, pb'⟩
+          simp [St.result, loopOut, hr2, hb2]
+        | false =>
+          have hrun3 : (loopOut (exec L b true (loopIn L c s))).run = true := by
+            simp [St.run, loopOut, hr2]
+          have hrel3 : Rel L scope (loopOut (exec L b true (loopIn L c s))) cs2 :=
+            (pb'.rel hr2).1
+          rw [hb2] at h
+          simp only [Bool.not_false] at h ⊢
+          obtain ⟨cs3, ew, pw⟩ := loop_sound L scope ns c b hc ihb n
+            (loopOut (exec L b true (loopIn L c s))) cs2
+            (exec_shaped L b true (loopIn L c s) hs) hrun3 hrel3 h
+          refine ⟨cs3, ?_, pw.rebase pb'.1 (pb'.rel hr2).2⟩
+          rw [← ew]
+          cases hc2 : (exec L b true (loopIn L c s)).cnt <;> simp [St.result, hr2, hb2, hc2]
+
+theorem exec_soundAt (L : Layout) :
+    ∀ (p : Stmt) (scope : List Nat), p.WF L scope → SoundAt L scope (p.NoShadow scope) p := by
+  intro p
+  induction p with
+  | skip =>
+    intro scope _ s cs _ hrun hrel _
+    obtain ⟨hret, _, _⟩ := flags_of_run hrun
+    have e : exec L .skip true s = s := rfl
+    rw [e]
+    exact ⟨cs, by rw [Stmt.toCrep, evaluate_skip, result_of_run hrun],
+      Post.of_run hret (SameAmbient.refl cs) hrel rfl⟩
+  | assign i e =>
+    intro scope hwf s cs hs hrun hrel h
+    obtain ⟨hret, hbrk, hcnt⟩ := flags_of_run hrun
+    rw [exec_assign_run L i e s hrun] at h ⊢
+    simp only [Bool.and_eq_true] at h
+    have ev := eval_defined hrel e hwf.2.2 h.2
+    have hi : i < s.m.vars.length := by rw [hs.1]; exact hwf.1
+    have hl := hrel.1 i
+    simp only [hwf.2.1, ↓reduceIte] at hl
+    have hmem : i ∈ cs.locals.map Prod.fst := by
+      apply Classical.byContradiction
+      intro hn
+      rw [(lookup_eq_none_iff i cs.locals).mpr hn] at hl
+      cases hl
+    refine ⟨{ cs with locals := Pancake.insert i (.Word (e.eval L s.m).1) cs.locals }, ?_, ?_⟩
+    · simp [Stmt.toCrep, evaluate_assign, ev, hl, St.result, hret, hbrk, hcnt]
+    · refine Post.of_run hret (SameAmbient.refl cs) ⟨fun j => ?_, hrel.2.1, hrel.2.2.1, hrel.2.2.2⟩
+        (keys_insert_of_mem i _ cs.locals hmem)
+      by_cases hji : j = i
+      · subst hji
+        simp [-List.getD_eq_getElem?_getD, lookup_insert_self, hwf.2.1, getD_set_self _ _ _ hi]
+      · simp only [lookup_insert_ne hji, hrel.1 j, getD_set_ne _ _ _ _ hji]
+  | store a v =>
+    intro scope hwf s cs hs hrun hrel h
+    obtain ⟨hret, hbrk, hcnt⟩ := flags_of_run hrun
+    rw [exec_store_run L a v s hrun] at h ⊢
+    simp only [Bool.and_eq_true] at h
+    have eva := eval_defined hrel a hwf.1 h.2.1.1
+    have evv := eval_defined hrel v hwf.2 h.2.1.2
+    have hmem : (a.eval L s.m).1 ∈ addrsFrom L.base s.m.mem.length := by
+      have := contains_addrsFrom s.m.mem L.base (a.eval L s.m).1
+      rw [h.2.2] at this
+      simpa using this
+    refine ⟨{ cs with memory :=
+        Pancake.insert (a.eval L s.m).1 (.Word (v.eval L s.m).1) cs.memory }, ?_, ?_⟩
+    · simp only [Stmt.toCrep, evaluate_store, eva, evv]
+      simp [memStoreWord, hrel.2.1, hmem, St.result, hret, hbrk, hcnt]
+    · exact Post.of_run hret (SameAmbient.refl cs)
+        ⟨hrel.1, by simp [hrel.2.1, selStore_length],
+          by simp [hrel.2.2.1, insert_memFrom _ _ _ _ h.2.2], hrel.2.2.2⟩ rfl
+  | seq a b iha ihb =>
+    intro scope hwf s cs hs hrun hrel h
+    have e : exec L (.seq a b) true s = exec L b true (exec L a true s) := rfl
+    rw [e] at h ⊢
+    have h1 := exec_ok_mono L b true _ h
+    obtain ⟨cs1, ea, pa⟩ := iha scope hwf.1 s cs hs hrun hrel h1
+    have ca : cs1.clock ≤ cs.clock := by
+      rw [pa.clock, hrel.2.2.2]
+      exact exec_clock_le L a true s h1
+    by_cases hr1 : (exec L a true s).run = true
+    · obtain ⟨hret1, _, _⟩ := flags_of_run hr1
+      obtain ⟨hrel1, hk1⟩ := pa.rel hret1
+      obtain ⟨cs2, eb, pb⟩ := ihb scope hwf.2 _ cs1 (exec_shaped L a true s hs) hr1 hrel1 h
+      refine ⟨cs2, ?_, (pb.rebase pa.1 hk1).mono_ns (fun x => x.2)⟩
+      simp only [Stmt.toCrep, evaluate_seq, ea, result_of_run hr1]
+      rw [fixClock_of_le ca]
+      exact eb
+    · have hin : exec L b true (exec L a true s) = exec L a true s :=
+        exec_inert L b true _ (by simpa using hr1)
+      rw [hin]
+      refine ⟨cs1, ?_, pa.mono_ns (fun x => x.1)⟩
+      obtain ⟨x, hx⟩ := result_some_of_not_run hr1
+      simp only [Stmt.toCrep, evaluate_seq, ea, hx]
+      rw [fixClock_of_le ca]
+  | ite c t e iht ihe =>
+    intro scope hwf s cs hs hrun hrel h
+    by_cases hz : (c.eval L s.m).1 = 0
+    · have hnz : ((c.eval L s.m).1 != 0) = false := by simpa using hz
+      rw [exec_ite_zero L c t e s hrun hz] at h ⊢
+      have h0 := exec_ok_mono L e true _ h
+      simp only [guardSt, Bool.and_eq_true] at h0
+      have ev := eval_defined hrel c hwf.1 h0.2
+      obtain ⟨cs', ee, pe⟩ := ihe scope hwf.2.2 (guardSt L c s) cs hs hrun hrel h
+      refine ⟨cs', ?_, pe.mono_ns (fun x => x.2)⟩
+      simp only [Stmt.toCrep, evaluate_if, ev, hnz, Bool.false_eq_true, ↓reduceIte]
+      exact ee
+    · have hnz : ((c.eval L s.m).1 != 0) = true := by simpa using hz
+      rw [exec_ite_nonzero L c t e s hrun hz] at h ⊢
+      have h0 := exec_ok_mono L t true _ h
+      simp only [guardSt, Bool.and_eq_true] at h0
+      have ev := eval_defined hrel c hwf.1 h0.2
+      obtain ⟨cs', et, pt⟩ := iht scope hwf.2.1 (guardSt L c s) cs hs hrun hrel h
+      refine ⟨cs', ?_, pt.mono_ns (fun x => x.1)⟩
+      simp only [Stmt.toCrep, evaluate_if, ev, hnz, ↓reduceIte]
+      exact et
+  | «while» n c b ihb =>
+    intro scope hwf s cs hs hrun hrel h
+    exact loop_sound L scope _ c b hwf.1 (ihb scope hwf.2) n s cs hs hrun hrel h
+  | dec v e b ihb =>
+    intro scope hwf s cs hs hrun hrel h
+    rw [exec_dec_run L v e b s hrun] at h ⊢
+    have h2 : (exec L b true (decIn L v e s)).m.ok = true := h
+    have h1 := exec_ok_mono L b _ _ h2
+    simp only [decIn, Bool.and_eq_true] at h1
+    have ev := eval_defined hrel e hwf.2.1 h1.2
+    have hv : v < s.m.vars.length := by rw [hs.1]; exact hwf.1
+    have hs1 : (decIn L v e s).m.Shaped L := ⟨by simp [decIn, hs.1], hs.2⟩
+    have hrel1 : Rel L (v :: scope) (decIn L v e s)
+        { cs with locals := Pancake.insert v (.Word (e.eval L s.m).1) cs.locals } := by
+      refine ⟨fun i => ?_, hrel.2.1, hrel.2.2.1, hrel.2.2.2⟩
+      by_cases hiv : i = v
+      · subst hiv
+        simp [-List.getD_eq_getElem?_getD, decIn, lookup_insert_self, getD_set_self _ _ _ hv]
+      · simp [-List.getD_eq_getElem?_getD, decIn, lookup_insert_ne hiv, hrel.1 i, hiv, getD_set_ne _ _ _ _ hiv]
+    obtain ⟨cs2, eb, pb⟩ := ihb (v :: scope) hwf.2.2 (decIn L v e s) _ hs1 hrun hrel1 h2
+    have hv2 : v < (exec L b true (decIn L v e s)).m.vars.length := by
+      rw [(exec_shaped L b true _ hs1).1]; exact hwf.1
+    have hamb : SameAmbient cs
+        { cs2 with locals := Crep.restoreLocal cs.locals v cs2.locals } := pb.1
+    refine ⟨{ cs2 with locals := Crep.restoreLocal cs.locals v cs2.locals }, ?_, ?_⟩
+    · simp only [Stmt.toCrep, evaluate_dec, ev, eb]
+      rfl
+    · by_cases hvs : v ∈ scope
+      · -- the slot was in scope: its outer binding is put back
+        have hl : lookup v cs.locals = some (.Word (s.m.vars.getD v 0)) := by
+          simpa [hvs] using hrel.1 v
+        have hres : Crep.restoreLocal cs.locals v cs2.locals =
+            Pancake.insert v (.Word (s.m.vars.getD v 0)) cs2.locals := by
+          simp [Crep.restoreLocal, hl]
+        rw [hres] at hamb ⊢
+        have hmem : v ∈ cs.locals.map Prod.fst := by
+          apply Classical.byContradiction
+          intro hn
+          rw [(lookup_eq_none_iff v cs.locals).mpr hn] at hl
+          cases hl
+        cases hr2 : (exec L b true (decIn L v e s)).ret with
+        | false =>
+          obtain ⟨hrel2, hk2⟩ := pb.rel hr2
+          have hk2' : cs2.locals.map Prod.fst = cs.locals.map Prod.fst := by
+            rw [hk2]; exact keys_insert_of_mem v _ cs.locals hmem
+          refine Post.of_run hr2 hamb ⟨fun i => ?_, hrel2.2.1, hrel2.2.2.1, hrel2.2.2.2⟩ ?_
+          · by_cases hiv : i = v
+            · subst hiv
+              simp [-List.getD_eq_getElem?_getD, decOut, lookup_insert_self, hvs, getD_set_self _ _ _ hv2]
+            · have := hrel2.1 i
+              simp only [List.mem_cons, hiv, false_or] at this
+              simp [-List.getD_eq_getElem?_getD, decOut, lookup_insert_ne hiv, this, getD_set_ne _ _ _ _ hiv]
+          · show (Pancake.insert v _ cs2.locals).map Prod.fst = _
+            rw [keys_insert_of_mem v _ cs2.locals (by rw [hk2']; exact hmem), hk2']
+        | true =>
+          obtain ⟨⟨hnd, hout, hmem2⟩, _⟩ := pb.retrel hr2
+          refine Post.of_ret hr2 hamb ⟨keys_insert_nodup v _ _ hnd, fun i hi => ?_, hmem2⟩
+            (fun x => absurd hvs x.1)
+          have hiv : i ≠ v := fun e => hi (e ▸ hvs)
+          show lookup i (Pancake.insert v _ cs2.locals) = none
+          rw [lookup_insert_ne hiv]
+          exact hout i (by simp [hiv, hi])
+      · -- the slot was new: it is erased
+        have hl : lookup v cs.locals = none := by simpa [hvs] using hrel.1 v
+        have hres : Crep.restoreLocal cs.locals v cs2.locals = Pancake.erase v cs2.locals := by
+          simp [Crep.restoreLocal, hl]
+        rw [hres] at hamb ⊢
+        have hnm : v ∉ cs.locals.map Prod.fst := (lookup_eq_none_iff v cs.locals).mp hl
+        cases hr2 : (exec L b true (decIn L v e s)).ret with
+        | false =>
+          obtain ⟨hrel2, hk2⟩ := pb.rel hr2
+          have hk2' : (Pancake.erase v cs2.locals).map Prod.fst = cs.locals.map Prod.fst := by
+            rw [keys_erase, hk2]
+            show ((Pancake.insert v _ cs.locals).map Prod.fst).erase v = _
+            rw [keys_insert_of_not_mem v _ cs.locals hnm, List.erase_append_right _ hnm]
+            simp
+          refine Post.of_run hr2 hamb ⟨fun i => ?_, hrel2.2.1, hrel2.2.2.1, hrel2.2.2.2⟩ hk2'
+          by_cases hiv : i = v
+          · subst hiv
+            show lookup i (Pancake.erase i cs2.locals) = _
+            rw [(lookup_eq_none_iff i _).mpr (by rw [hk2']; exact hnm)]
+            simp [hvs]
+          · have := hrel2.1 i
+            simp only [List.mem_cons, hiv, false_or] at this
+            show lookup i (Pancake.erase v cs2.locals) = _
+            rw [lookup_erase_ne hiv, this]
+            simp [-List.getD_eq_getElem?_getD, decOut, getD_set_ne _ _ _ _ hiv]
+        | true =>
+          obtain ⟨⟨hnd, hout, hmem2⟩, hnil⟩ := pb.retrel hr2
+          have hnd' : ((Pancake.erase v cs2.locals).map Prod.fst).Nodup := by
+            rw [keys_erase]; exact hnd.erase v
+          refine Post.of_ret hr2 hamb ⟨hnd', fun i hi => ?_, hmem2⟩ (fun x => ?_)
+          · show lookup i (Pancake.erase v cs2.locals) = none
+            by_cases hiv : i = v
+            · subst hiv
+              rw [lookup_eq_none_iff, keys_erase]
+              exact hnd.not_mem_erase
+            · rw [lookup_erase_ne hiv]
+              exact hout i (by simp [hiv, hi])
+          · show Pancake.erase v cs2.locals = []
+            rw [hnil x.2]
+            rfl
+  | ret e =>
+    intro scope hwf s cs _ hrun hrel h
+    rw [exec_ret_run L e s hrun] at h ⊢
+    simp only [Bool.and_eq_true] at h
+    have ev := eval_defined hrel e hwf h.2
+    refine ⟨Crep.emptyLocals cs, ?_, Post.of_ret rfl (SameAmbient.refl cs)
+      ⟨by simp [Crep.emptyLocals], fun _ _ => rfl, hrel.2.1, hrel.2.2.1, hrel.2.2.2⟩
+      (fun _ => rfl)⟩
+    simp [Stmt.toCrep, evaluate_return, ev, St.result]
+  | brk =>
+    intro scope _ s cs _ hrun hrel _
+    obtain ⟨hret, hbrk, hcnt⟩ := flags_of_run hrun
+    rw [exec_brk_run L s hrun]
+    refine ⟨cs, ?_, Post.of_run hret (SameAmbient.refl cs) hrel rfl⟩
+    simp [Stmt.toCrep, evaluate_break, St.result, hret]
+  | cont =>
+    intro scope _ s cs _ hrun hrel _
+    obtain ⟨hret, hbrk, hcnt⟩ := flags_of_run hrun
+    rw [exec_cont_run L s hrun]
+    refine ⟨cs, ?_, Post.of_run hret (SameAmbient.refl cs) hrel rfl⟩
+    simp [Stmt.toCrep, evaluate_continue, St.result, hret, hbrk]
+  | tick =>
+    intro scope _ s cs _ hrun hrel h
+    obtain ⟨hret, hbrk, hcnt⟩ := flags_of_run hrun
+    rw [exec_tick_run L s hrun] at h ⊢
+    simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at h
+    have hck' : s.m.clock.toNat ≠ 0 := fun e => h.2 (BitVec.eq_of_toNat_eq e)
+    have hcn : (cs.clock == 0) = false := by simpa [hrel.2.2.2] using hck'
+    refine ⟨Crep.decClock cs, ?_, Post.of_run hret (SameAmbient.refl cs)
+      ⟨hrel.1, hrel.2.1, hrel.2.2.1, by
+        show cs.clock - 1 = (s.m.clock - 1).toNat
+        rw [toNat_sub_one _ h.2, hrel.2.2.2]⟩ rfl⟩
+    simp [Stmt.toCrep, evaluate_tick, hcn, St.result, hret, hbrk, hcnt]
 
 end PanZk.Compile.Proc
