@@ -1,4 +1,4 @@
-import PanZk.HolMeta.Deriv
+import PanZk.HolMeta.SatClass
 
 /-!
 Teeth for the side conditions of `eqMp` and `absThm`.
@@ -158,5 +158,59 @@ theorem absThm_needs_free :
     erw [denote_semEq] at hF
     have hl : denote xModel (envWith (boolAt 0) (Γ := []) False ()) wtB0 = False := rfl
     exact (hl ▸ hF).mpr rfl
+
+/-!
+## Satisfying an axiom at every type instance
+
+`c = d` at a type variable holds in a model where both are the one element
+of that variable's carrier. Its instance at `bool` is derivable, and it is
+false when `c` is true and `d` is false there. So a model of the axiom has
+to satisfy its instances, which is the second clause of `Sat`.
+-/
+
+def tvA : HolType := .mk 0 (.var "a")
+
+def cAt (ty : HolType) : Term := .mk 0 (.const ⟨["c"]⟩ .undef ty)
+
+def dAt (ty : HolType) : Term := .mk 0 (.const ⟨["d"]⟩ .undef ty)
+
+def cdAxiom : List Term × Term := ([], semEqTerm (cAt tvA) (dAt tvA) tvA)
+
+def toBoolSubst : String → HolType := fun _ => boolAt 0
+
+theorem name_c_ne_eq : (⟨["c"]⟩ : OTName) ≠ eqName := by decide
+
+theorem name_d_ne_eq : (⟨["d"]⟩ : OTName) ≠ eqName := by decide
+
+/-- `c` true and `d` false at `bool`. -/
+noncomputable def cdModel : Model :=
+  (unitModel.setConst ⟨["c"]⟩ name_c_ne_eq .undef (boolAt 0) (toBool True)).setConst
+    ⟨["d"]⟩ name_d_ne_eq .undef (boolAt 0) (toBool False)
+
+theorem sat_needs_instances :
+    Deriv [cdAxiom] [] (semEqTerm (cAt (boolAt 0)) (dAt (boolAt 0)) (boolAt 0)) ∧
+    (∀ φ, SeqTrue (cdModel.setFvar φ) cdAxiom.1 cdAxiom.2) ∧
+    ¬ SeqTrue cdModel [] (semEqTerm (cAt (boolAt 0)) (dAt (boolAt 0)) (boolAt 0)) := by
+  have wc : Wt [] (cAt tvA) tvA := Wt.const [] _ _ _ 0
+  have wd : Wt [] (dAt tvA) tvA := Wt.const [] _ _ _ 0
+  refine ⟨?_, ?_, ?_⟩
+  · have hax : Deriv [cdAxiom] [] (semEqTerm (cAt tvA) (dAt tvA) tvA) :=
+      Deriv.ax _ _ List.mem_cons_self ⟨wtSemEq wc wd⟩ (fun _ h => by cases h)
+    have := Deriv.instTy _ _ toBoolSubst hax
+    simpa [tmTySubst, semEqTerm, cAt, dAt, tvA, tySubst, tySubstList, toBoolSubst, arrowAt,
+      boolAt] using this
+  · intro φ _
+    refine (holds_semEq _).mpr ⟨wc, wd, ?_⟩
+    exact Subsingleton.elim (α := Unit) _ _
+  · intro h
+    obtain ⟨wl, wr, he⟩ := (holds_semEq cdModel).mp (h (fun _ hx => by cases hx))
+    rw [denote_unique cdModel wl (Wt.const [] ⟨["c"]⟩ .undef (boolAt 0) 0) (),
+      denote_unique cdModel wr (Wt.const [] ⟨["d"]⟩ .undef (boolAt 0) 0) ()] at he
+    have he' : asProp (cdModel.const ⟨["c"]⟩ .undef (boolAt 0)) =
+        asProp (cdModel.const ⟨["d"]⟩ .undef (boolAt 0)) := he
+    unfold cdModel at he'
+    rw [setConst_same, setConst_other _ ⟨["d"]⟩ _ _ _ _ ⟨["c"]⟩ _ _
+      (fun h => absurd h.1 (by decide)), setConst_same] at he'
+    exact (he'.mp trivial : False)
 
 end PanZk.HolMeta
