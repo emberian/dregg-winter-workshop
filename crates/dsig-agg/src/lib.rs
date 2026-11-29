@@ -10,6 +10,8 @@
 //!   prover/verifier over traced post-quantum signature batches (e.g. 500 signatures = 257,500
 //!   permutations).
 //! * [`xmss`]: stateful WOTS+C + height-8 Merkle XMSS on the `leanSPHINCS` hash and parameters.
+//! * [`leanxmss`]: leanXMSS verification (two height-16 layers of WOTS+C, byte-compatible with the
+//!   reference) and its aggregation into one wired `Keccak-GKR` + `BinPcs` proof.
 //! * [`symphony_tick`]: one committed `Keccak-GKR` + `BinPcs` opening folding several signature
 //!   envelopes, and the ring-switch discharge of `dsig-piop` Keccak obligations.
 //! * [`quasi`]: QUASI quorum attestation (`[96, 32]` Reed-Solomon over `GF(2^8)`, `d`-symbol one-time
@@ -25,6 +27,7 @@
 pub mod batch;
 pub mod envelope;
 pub mod guardrail_envelope;
+pub mod leanxmss;
 pub mod quasi;
 pub mod sphincs;
 pub mod symphony_tick;
