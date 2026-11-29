@@ -1,15 +1,17 @@
 import Dsig.DarkCoord.ClearingR1csEmit
 
-/-! # `Dsig.DarkCoord.R1csCircuit` — a named R1CS tape with public wires, and its `.dsig.cbor`
+/-! # `Dsig.DarkCoord.R1csCircuit` — a named R1CS template with parameters, and its `.dsig.cbor`
 
 The clearing tape (`ClearingR1csEmit`) has two public wires at fixed positions. The other
-dark-coord relations have statement data (the epoch, expected digests, public totals) that must
-be wires so that one emitted tape serves every statement of a shape: `R1csCircuit` carries the
-tape, a name, and the list of public wire ids in the order the loader supplies their values.
+dark-coord relations have statement data (the epoch, expected digests, public totals, permuted
+seal header states) that one emitted tape must serve for every statement of a shape:
+`R1csCircuit` carries the tape, a name, and the number `numParams` of leading wires that are
+parameters. The loader fixes them to the statement's values with `R1csSubst.instTape`, so the
+statement enters the proved tape as constants (`evalR1csTape_instTape`).
 
 Canonical encoding (RFC 8949 §4.2.1 key order): `"name"` (text), `"tape"` (the
-`encodeR1csTape` map), `"public"` (array of ids), `"version"` (`2`). Proved: decode inverts
-encode, encode inverts decode (`r1csCircuitCborWire_canonical_pin`: decoded bytes re-encode to
+`encodeR1csTape` map), `"params"` (unsigned), `"version"` (`3`). Proved: decode inverts encode,
+encode inverts decode (`r1csCircuitCborWire_canonical_pin`: decoded bytes re-encode to
 themselves, so the pin of the bytes is the pin of the circuit).
 -/
 
@@ -23,7 +25,7 @@ set_option autoImplicit false
 structure R1csCircuit where
   name : List UInt8
   tape : R1csTape
-  publicIds : List Nat
+  numParams : Nat
   deriving DecidableEq, Repr
 
 private def cText (s : String) : Dcbor.Cbor := .text s.toByteArray.data.toList
@@ -39,16 +41,16 @@ private theorem cTextEq_iff {c : Dcbor.Cbor} {s : String} :
 def encodeR1csCircuit (c : R1csCircuit) : Dcbor.Cbor :=
   .map [(cText "name", .text c.name),
         (cText "tape", encodeR1csTape c.tape),
-        (cText "public", .array (Dsig.Ir.encodeNatList c.publicIds)),
-        (cText "version", .uint 2)]
+        (cText "params", .uint c.numParams),
+        (cText "version", .uint 3)]
 
 def decodeR1csCircuit : Dcbor.Cbor → Option R1csCircuit
-  | .map [(k1, .text nm), (k2, tc), (k3, .array ps), (k4, .uint 2)] =>
+  | .map [(k1, .text nm), (k2, tc), (k3, .uint np), (k4, .uint 3)] =>
     if cTextEq k1 (cText "name") && cTextEq k2 (cText "tape") &&
-       cTextEq k3 (cText "public") && cTextEq k4 (cText "version") then
-      match decodeR1csTape tc, Dsig.Ir.decodeNatList ps with
-      | some t, some p => some ⟨nm, t, p⟩
-      | _, _ => none
+       cTextEq k3 (cText "params") && cTextEq k4 (cText "version") then
+      match decodeR1csTape tc with
+      | some t => some ⟨nm, t, np⟩
+      | none => none
     else none
   | _ => none
 
@@ -57,23 +59,20 @@ theorem decodeR1csCircuit_encodeR1csCircuit (c : R1csCircuit) :
   rcases c with ⟨nm, t, ps⟩
   have h1 : cTextEq (cText "name") (cText "name") = true := by decide
   have h2 : cTextEq (cText "tape") (cText "tape") = true := by decide
-  have h3 : cTextEq (cText "public") (cText "public") = true := by decide
+  have h3 : cTextEq (cText "params") (cText "params") = true := by decide
   have h4 : cTextEq (cText "version") (cText "version") = true := by decide
-  simp [encodeR1csCircuit, decodeR1csCircuit, h1, h2, h3, h4, decodeR1csTape_encodeR1csTape,
-    Dsig.Ir.decodeNatList_encodeNatList]
+  simp [encodeR1csCircuit, decodeR1csCircuit, h1, h2, h3, h4, decodeR1csTape_encodeR1csTape]
 
 theorem encodeR1csCircuit_decodeR1csCircuit {cb : Dcbor.Cbor} {c : R1csCircuit}
     (h : decodeR1csCircuit cb = some c) : encodeR1csCircuit c = cb := by
   unfold decodeR1csCircuit at h
   split at h
-  · rename_i k1 nm k2 tc k3 ps k4
+  · rename_i k1 nm k2 tc k3 np k4
     split at h <;> rename_i hk
     · simp only [Bool.and_eq_true, cTextEq_iff] at hk
       rcases hk with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
-      cases ht : decodeR1csTape tc <;> cases hp : Dsig.Ir.decodeNatList ps <;>
-        rw [ht, hp] at h <;> cases h
-      simp [encodeR1csCircuit, encodeR1csTape_decodeR1csTape ht,
-        Dsig.Ir.encodeNatList_decodeNatList hp]
+      cases ht : decodeR1csTape tc <;> rw [ht] at h <;> cases h
+      simp [encodeR1csCircuit, encodeR1csTape_decodeR1csTape ht]
     · cases h
   · cases h
 

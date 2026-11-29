@@ -180,21 +180,16 @@ fn lookup<C: Circuit>(c: &mut C, i: C::W, table: &[C::W; 5]) -> C::W {
     out
 }
 impl Local<'_> {
-    /// The public wire values, in the order of the circuit's `public` list: the `u32` limbs of
-    /// the epoch, the slot, the prices `p[t][bus]` as field elements, the plant digest limbs and
-    /// the port digest limbs. `None` if a digest is malformed.
-    fn public_values(&self) -> Option<Vec<Fp>> {
-        let mut v = Vec::with_capacity(23);
-        for e in self.m.epoch {
-            v.extend([Fp::new(e & 0xFFFF_FFFF), Fp::new(e >> 32)]);
-        }
-        v.push(Fp::new(self.slot as u64));
-        for &p in self.m.prices.iter().flatten() {
-            v.push(if p >= 0 { Fp::new(p as u64) } else { -Fp::new(u64::from(p.unsigned_abs())) });
-        }
-        v.extend(poseidon2::unpack_digest(&self.plant)?);
-        v.extend(poseidon2::unpack_digest(&self.port)?);
-        Some(v)
+    /// The parameter values (`Dsig.DarkCoord.Dispatch.LocalStmt.params`). `None` if a digest is
+    /// malformed.
+    fn param_values(&self) -> Option<Vec<Fp>> {
+        Some(local_params(
+            self.m.epoch,
+            self.slot as u64,
+            &self.m.prices,
+            poseidon2::unpack_digest(&self.plant)?,
+            poseidon2::unpack_digest(&self.port)?,
+        ))
     }
 
     /// Base witness in the circuit's allocation order (`Dsig.DarkCoord.Dispatch.localB`).
@@ -202,11 +197,7 @@ impl Local<'_> {
         if x.len() != LOCAL_WIDTH {
             return Err(Error::Shape);
         }
-        let publics = self.public_values().ok_or(Error::Certificate)?;
         let mut f = Fill::new(c);
-        for v in &publics {
-            f.push(C::W::public(v.value()));
-        }
         let zero = C::W::default();
         let a = x[0];
         let port = &x[5..5 + PORT];
@@ -408,8 +399,8 @@ impl PinnedWitness for Local<'_> {
         v.extend(self.port);
         hash_leaf(&v)
     }
-    fn public_values(&self) -> Option<Vec<Fp>> {
-        Local::public_values(self)
+    fn param_values(&self) -> Option<Vec<Fp>> {
+        Local::param_values(self)
     }
     fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error> {
         Local::base(self, c, x)
@@ -512,6 +503,35 @@ struct Balance<'a> {
     locals: &'a [LocalCertificate],
 }
 
+fn signed_fp(v: i64) -> Fp {
+    if v >= 0 { Fp::new(v as u64) } else { -Fp::new(v.unsigned_abs()) }
+}
+
+/// `LocalStmt.params`: the prices `p[t][bus]` as field elements, the plant and port digest limbs,
+/// and the permuted header states of the plant seal (five body words) and the port seal (seven).
+fn local_params(epoch: Epoch, slot: u64, prices: &[[i16; B]; T], plant: [Fp; 6], port: [Fp; 6]) -> Vec<Fp> {
+    let mut v: Vec<Fp> = prices.iter().flatten().map(|&p| signed_fp(i64::from(p))).collect();
+    v.extend(plant);
+    v.extend(port);
+    v.extend(poseidon2::header_state([PLANT_TAG, epoch[0], epoch[1], slot], 5));
+    v.extend(poseidon2::header_state([PORT_TAG, epoch[0], epoch[1], slot], PORT));
+    v
+}
+
+/// `BalanceStmt.params`: the demand per `(period, bus)`, the gap cap, each port digest's limbs,
+/// and the permuted header state of each provider's port seal.
+fn balance_params(epoch: Epoch, demand: &[[u32; B]; T], gap: i64, digests: &[[Fp; 6]]) -> Vec<Fp> {
+    let mut v: Vec<Fp> = demand.iter().flatten().map(|&d| Fp::new(u64::from(d))).collect();
+    v.push(signed_fp(gap));
+    for d in digests {
+        v.extend(d);
+    }
+    for i in 0..digests.len() {
+        v.extend(poseidon2::header_state([PORT_TAG, epoch[0], epoch[1], i as u64], PORT));
+    }
+    v
+}
+
 impl Balance<'_> {
     fn gap_cap(&self) -> i64 {
         // Sum demand * price is bounded by 6 * 2^32 * 2^15.
@@ -544,34 +564,22 @@ impl PinnedWitness for Balance<'_> {
         }
         hash_leaf(&v)
     }
-    /// The public wire values, in the order of the circuit's `public` list: the `u32` limbs of
-    /// the epoch, the demand per `(period, bus)`, the gap cap as a field element, and the six
-    /// limbs of each expected port digest. `None` if a digest is malformed.
-    fn public_values(&self) -> Option<Vec<Fp>> {
-        let gap = self.gap_cap();
-        let gap_fp = if gap >= 0 { Fp::new(gap as u64) } else { -Fp::new(gap.unsigned_abs()) };
-        let mut v = Vec::with_capacity(11 + 6 * self.locals.len());
-        for e in self.m.epoch {
-            v.extend([Fp::new(e & 0xFFFF_FFFF), Fp::new(e >> 32)]);
-        }
-        v.extend(self.m.demand.iter().flatten().map(|d| Fp::new(u64::from(*d))));
-        v.push(gap_fp);
-        for loc in self.locals {
-            v.extend(poseidon2::unpack_digest(&loc.port)?);
-        }
-        Some(v)
+    /// The parameter values (`Dsig.DarkCoord.Dispatch.BalanceStmt.params`). `None` if a digest is
+    /// malformed.
+    fn param_values(&self) -> Option<Vec<Fp>> {
+        let digests = self.locals.iter().map(|loc| poseidon2::unpack_digest(&loc.port)).collect::<Option<Vec<_>>>()?;
+        Some(balance_params(self.m.epoch, &self.m.demand, self.gap_cap(), &digests))
     }
 
-    /// Base witness in the circuit's allocation order (`balanceR`): the public values, then per
+    /// Base witness in the circuit's allocation order (`balanceR`) after the parameters: per
     /// port the six 3-bit injection cells, the 14 high injection bits, the 16 cost bits, the 23
     /// lower-bound bits and the eight salt limbs, then the 52 bits of
     /// `gap - (sum cost - sum lower)`.
     fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error> {
-        let publics = self.public_values().ok_or(Error::Certificate)?;
         let bits = |out: &mut Vec<C::W>, w: C::W, lo: u32, count: u32| {
             out.extend((0..count).map(|j| w.shr(lo + j).mask(1)));
         };
-        let mut out: Vec<C::W> = publics.iter().map(|v| C::W::public(v.value())).collect();
+        let mut out: Vec<C::W> = Vec::new();
         let (mut cost, mut lower) = (C::W::default(), C::W::default());
         for port in x.chunks_exact(PORT) {
             for k in 0..6 {
@@ -929,18 +937,19 @@ mod tests {
         fn width(&self) -> usize {
             self.stated.width()
         }
-        fn public_values(&self) -> Option<Vec<Fp>> {
-            self.stated.public_values()
+        fn param_values(&self) -> Option<Vec<Fp>> {
+            self.stated.param_values()
         }
         fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error> {
             self.witnessed.base(c, x)
         }
     }
 
-    /// The public demand wires are bound by the verifier's claims, not only by the statement: a
-    /// witness that balances against one demand does not verify as a proof for another.
+    /// The demand is a parameter fixed in the proved tape: a witness that balances against one
+    /// demand satisfies no row set of another (proving fails), and the honest proof for one
+    /// demand does not verify for another.
     #[test]
-    fn balance_public_demand_is_bound_to_the_committed_witness() {
+    fn balance_demand_is_fixed_in_the_proved_tape() {
         let mut rng = XofRng::from_seed([29; 32]);
         let mut m = market();
         m.demand[1][1] = 1;
@@ -965,9 +974,9 @@ mod tests {
         other.demand[1][0] = 1;
         let honest = proof::prove_local(&Pinned(&Balance { m: &m, locals: &locals }), &x, &mut rng).expect("honest");
         proof::verify(&Pinned(&Balance { m: &m, locals: &locals }), &honest).expect("honest balance verifies");
+        assert!(proof::verify(&Pinned(&Balance { m: &other, locals: &locals }), &honest).is_err());
         let liar = BalanceLiar { stated: Balance { m: &other, locals: &locals }, witnessed: Balance { m: &m, locals: &locals } };
-        let forged = proof::prove_local(&Pinned(&liar), &x, &mut rng).expect("the rows hold for the witnessed market");
-        assert!(proof::verify(&Pinned(&Balance { m: &other, locals: &locals }), &forged).is_err());
+        assert_eq!(proof::prove_local(&Pinned(&liar), &x, &mut rng).err(), Some(Error::Certificate));
     }
 
     #[test]
@@ -1097,6 +1106,98 @@ mod tests {
             let rel = Local { m: &m, slot: 0, plant: plant_root, port };
             assert_eq!(proof::prove_local(&Pinned(&rel), &x, &mut rng).err(), Some(Error::Certificate), "{name}");
         }
+    }
+    fn kat_nums(s: &str) -> Vec<i128> {
+        if s.is_empty() { Vec::new() } else { s.split(',').map(|x| x.parse().unwrap()).collect() }
+    }
+    fn kat_fp(s: &str) -> Vec<Fp> {
+        kat_nums(s).into_iter().map(|x| Fp::from_canonical(x as u64).unwrap()).collect()
+    }
+    fn enc_lin(l: &crate::proof::Lin) -> dsig_piop::dcbor::Cbor {
+        use dsig_piop::dcbor::Cbor as C;
+        let terms = l.terms.iter().map(|&(i, c)| C::Array(vec![C::Uint(u64::from(i)), C::Uint(c.value())])).collect();
+        C::Map(vec![(C::Text(b"c0".to_vec()), C::Uint(l.c0.value())), (C::Text(b"terms".to_vec()), C::Array(terms))])
+    }
+    /// `Dsig.DarkCoord.encodeR1csTape`, for comparing a Rust-built tape with a Lean pin.
+    fn tape_pin(t: &crate::proof::Tape, num_ticks: usize, num_orders: usize) -> [u8; 32] {
+        use dsig_piop::dcbor::Cbor as C;
+        let txt = |s: &str| C::Text(s.as_bytes().to_vec());
+        let nats = |xs: Vec<u64>| C::Array(xs.into_iter().map(C::Uint).collect());
+        let muls = t.muls.iter().map(|m| C::Map(vec![(txt("a"), enc_lin(&m.a)), (txt("b"), enc_lin(&m.b)),
+            (txt("dst"), C::Uint(u64::from(m.dst))), (txt("depth"), C::Uint(u64::from(m.depth)))])).collect();
+        let rows = t.rows.iter().map(|r| C::Map(vec![(txt("a"), enc_lin(&r.a)), (txt("b"), enc_lin(&r.b)),
+            (txt("c"), enc_lin(&r.c))])).collect();
+        let root = C::Map(vec![
+            (txt("muls"), C::Array(muls)),
+            (txt("rows"), C::Array(rows)),
+            (txt("version"), C::Uint(1)),
+            (txt("base_ids"), nats(t.base_ids.iter().map(|&i| u64::from(i)).collect())),
+            (txt("num_ticks"), C::Uint(num_ticks as u64)),
+            (txt("num_wires"), C::Uint(t.num_wires as u64)),
+            (txt("num_orders"), C::Uint(num_orders as u64)),
+            (txt("wire_depth"), nats(t.wire_depth.iter().map(|&d| u64::from(d)).collect())),
+        ]);
+        let mut bytes = Vec::new();
+        dsig_piop::dcbor::encode(&root, &mut bytes);
+        let mut pin = [0u8; 32];
+        dsig_field::keccak::turboshake256(&bytes, 0x21, &mut pin);
+        pin
+    }
+    /// The Rust parameter values and the loader's instantiation are the Lean ones
+    /// (`LocalStmt.params`, `BalanceStmt.params`, `R1csSubst.instTape`) on the emitted samples, and
+    /// `poseidon2::header_state` is `headerStateNat`.
+    #[test]
+    fn parameters_and_instantiation_match_lean() {
+        let kat = include_str!("../tests/kat/dark_circuits.kat.txt");
+        let mut seen = 0;
+        for l in kat.lines().filter_map(|l| l.strip_prefix("hstate ")) {
+            let f: Vec<&str> = l.split(' ').collect();
+            let h = kat_nums(f[0]).into_iter().map(|x| x as u64).collect::<Vec<_>>();
+            let state = poseidon2::header_state([h[0], h[1], h[2], h[3]], f[1].parse().unwrap());
+            assert_eq!(state.to_vec(), kat_fp(f[2]), "{l}");
+            seen += 1;
+        }
+        assert_eq!(seen, 3);
+        let inst = |stem: &str| -> [u8; 32] {
+            let hex = kat.lines().find_map(|l| l.strip_prefix(&format!("inst {stem} "))).unwrap();
+            crate::tape_loader::parse_pin_hex(hex).unwrap()
+        };
+        let local = kat.lines().find_map(|l| l.strip_prefix("params dispatch_local ")).unwrap();
+        let f: Vec<&str> = local.split(' ').collect();
+        let e = kat_nums(f[0]);
+        let p = kat_nums(f[2]);
+        let prices: [[i16; B]; T] = array::from_fn(|t| array::from_fn(|b| p[2 * t + b] as i16));
+        let plant: [Fp; 6] = kat_fp(f[3]).try_into().unwrap();
+        let port: [Fp; 6] = kat_fp(f[4]).try_into().unwrap();
+        let vals = local_params([e[0] as u64, e[1] as u64], f[1].parse().unwrap(), &prices, plant, port);
+        assert_eq!(vals, kat_fp(f[5]));
+        let c = crate::tape_loader::pinned_circuit("dark-dispatch/local/v1", 1).unwrap();
+        let mut t = crate::proof::Tape::new();
+        c.instantiate(&vals, &mut t);
+        assert_eq!(tape_pin(&t, c.shape[0], c.shape[1]), inst("dispatch_local"));
+        let balance = kat.lines().find_map(|l| l.strip_prefix("params dispatch_balance_2 ")).unwrap();
+        let f: Vec<&str> = balance.split(' ').collect();
+        let e = kat_nums(f[0]);
+        let d = kat_nums(f[1]);
+        let demand: [[u32; B]; T] = array::from_fn(|t| array::from_fn(|b| d[2 * t + b] as u32));
+        let digests: Vec<[Fp; 6]> = kat_fp(f[3]).chunks(6).map(|c| c.try_into().unwrap()).collect();
+        let vals = balance_params([e[0] as u64, e[1] as u64], &demand, f[2].parse().unwrap(), &digests);
+        assert_eq!(vals, kat_fp(f[4]));
+        let c = crate::tape_loader::pinned_circuit("dark-dispatch/balance/v1", 2).unwrap();
+        let mut t = crate::proof::Tape::new();
+        c.instantiate(&vals, &mut t);
+        assert_eq!(tape_pin(&t, c.shape[0], c.shape[1]), inst("dispatch_balance_2"));
+        // The encoder reproduces the pinned template itself (it is the Lean encoder).
+        let mut t = crate::proof::Tape::new();
+        c.instantiate(&[], &mut t);
+        let (_, _, _, bytes, _) = crate::tape_loader::CIRCUITS[0];
+        let root = dsig_piop::dcbor::decode(bytes).unwrap();
+        let dsig_piop::dcbor::Cbor::Map(kv) = root else { panic!() };
+        let mut tape_bytes = Vec::new();
+        dsig_piop::dcbor::encode(&kv[1].1, &mut tape_bytes);
+        let mut want = [0u8; 32];
+        dsig_field::keccak::turboshake256(&tape_bytes, 0x21, &mut want);
+        assert_eq!(tape_pin(&t, c.shape[0], c.shape[1]), want);
     }
     #[test]
     fn private_dp_matches_independent_trajectory_enumeration() {

@@ -218,16 +218,17 @@ pub fn load_pinned_clearing_tape(
     Ok(LoadedClearingTape { pin: *expected_pin, num_ticks, num_orders, tape })
 }
 
-/// A pin-authenticated Lean-emitted `R1csCircuit` (`Dsig.DarkCoord.R1csCircuit`): a named tape and
-/// the ids of its public wires, in the order the relation supplies their values.
+/// A pin-authenticated Lean-emitted `R1csCircuit` (`Dsig.DarkCoord.R1csCircuit`): a named template
+/// whose first `num_params` wires are parameters, fixed to the statement's values by
+/// [`LoadedCircuit::instantiate`].
 pub(crate) struct LoadedCircuit {
     pub(crate) tape: Tape,
-    pub(crate) public_ids: Vec<u32>,
+    pub(crate) num_params: usize,
     pub(crate) shape: [usize; 2],
 }
 
 /// Verify the pin, decode canonically, and check that the circuit has the expected name and that
-/// its public wires are distinct base wires.
+/// its parameters are its first base wires and no multiplication step writes one.
 pub(crate) fn load_pinned_circuit(
     bytes: &[u8],
     expected_pin: &[u8; 32],
@@ -235,9 +236,9 @@ pub(crate) fn load_pinned_circuit(
 ) -> Result<LoadedCircuit, Error> {
     check_pin(bytes, expected_pin)?;
     let root = decode_canonical_cbor(bytes).ok_or(Error::Encoding)?;
-    let [name_v, tape_v, public_v, ver_v] =
-        expect_map_keys(&root, ["name", "tape", "public", "version"]).ok_or(Error::Encoding)?;
-    if parse_u64(ver_v) != Some(2) {
+    let [name_v, tape_v, params_v, ver_v] =
+        expect_map_keys(&root, ["name", "tape", "params", "version"]).ok_or(Error::Encoding)?;
+    if parse_u64(ver_v) != Some(3) {
         return Err(Error::Shape);
     }
     let CborItem::Text(name) = name_v else { return Err(Error::Encoding) };
@@ -245,26 +246,52 @@ pub(crate) fn load_pinned_circuit(
         return Err(Error::Shape);
     }
     let (tape, num_ticks, num_orders) = parse_tape(tape_v)?;
-    let CborItem::Array(raw_public) = public_v else { return Err(Error::Encoding) };
-    let mut public_ids = Vec::with_capacity(raw_public.len());
-    for p in raw_public {
-        let id = u32::try_from(parse_u64(p).ok_or(Error::Encoding)?).map_err(|_| Error::Shape)?;
-        if !tape.base_ids.contains(&id) || public_ids.contains(&id) {
-            return Err(Error::Shape);
-        }
-        public_ids.push(id);
+    let num_params = usize::try_from(parse_u64(params_v).ok_or(Error::Encoding)?).map_err(|_| Error::Shape)?;
+    if tape.base_ids.len() < num_params
+        || tape.base_ids[..num_params].iter().enumerate().any(|(i, &id)| id as usize != i)
+        || tape.muls.iter().any(|m| (m.dst as usize) < num_params)
+    {
+        return Err(Error::Shape);
     }
-    Ok(LoadedCircuit { tape, public_ids, shape: [num_ticks, num_orders] })
+    Ok(LoadedCircuit { tape, num_params, shape: [num_ticks, num_orders] })
+}
+
+/// `R1csSubst.substLin (paramMap vals)`: parameter terms fold into the constant, the other wires
+/// move down by the number of parameters, in order.
+fn inst_lin(l: &Lin, vals: &[Fp]) -> Lin {
+    let k = vals.len() as u32;
+    let mut c0 = l.c0;
+    let mut terms = Vec::with_capacity(l.terms.len());
+    for &(i, c) in &l.terms {
+        if i < k {
+            c0 += c * vals[i as usize];
+        } else {
+            terms.push((i - k, c));
+        }
+    }
+    Lin { c0, terms }
 }
 
 impl LoadedCircuit {
-    /// Copy the loaded tape into `t`.
-    fn build_tape(&self, t: &mut Tape) {
-        t.base_ids = self.tape.base_ids.clone();
-        t.num_wires = self.tape.num_wires;
-        t.wire_depth = self.tape.wire_depth.clone();
-        t.muls = self.tape.muls.clone();
-        t.rows = self.tape.rows.clone();
+    /// `R1csSubst.instTape vals`: the template with its parameters fixed to `vals` (the caller
+    /// checks `vals.len() == num_params`).
+    pub(crate) fn instantiate(&self, vals: &[Fp], t: &mut Tape) {
+        let k = vals.len();
+        t.base_ids = self.tape.base_ids.iter().filter(|&&i| i as usize >= k).map(|&i| i - k as u32).collect();
+        t.num_wires = self.tape.num_wires - k;
+        t.wire_depth = self.tape.wire_depth[k..].to_vec();
+        t.muls = self
+            .tape
+            .muls
+            .iter()
+            .map(|m| MulStep { dst: m.dst - k as u32, a: inst_lin(&m.a, vals), b: inst_lin(&m.b, vals), depth: m.depth })
+            .collect();
+        t.rows = self
+            .tape
+            .rows
+            .iter()
+            .map(|r| QuadRow { a: inst_lin(&r.a, vals), b: inst_lin(&r.b, vals), c: inst_lin(&r.c, vals) })
+            .collect();
         t.invalid = self.tape.invalid;
     }
 }
@@ -276,18 +303,18 @@ pub(crate) const CIRCUITS: &[(&str, &str, usize, &[u8], &str)] = &[(
     "dark-dispatch/balance/v1",
     2,
     include_bytes!("../descriptors/dispatch_balance_2.dsig.cbor"),
-    "fbb2eb4ea38091e68b5d1d389999cb3b04c0faf592984d6f8a8c16df818cac81",
+    "cf59c02aa59b747a2c4169cf9a8540c7429c2bb0b867806a7f9d4992e4441dc7",
 ), (
     "dispatch_local",
     "dark-dispatch/local/v1",
     1,
     include_bytes!("../descriptors/dispatch_local.dsig.cbor"),
-    "bd067df8be50c536c3da7501d46a2a75b11e6482551dd00c41a36e7caa53d2b1",
+    "12e167ac901629ca47427532cbc8d3587206351495215debec0d7c3c915b8694",
 )];
 
 /// The pinned circuit `name` at `shape` (its second shape field); `None` if that shape is not
 /// emitted or its bytes do not load.
-fn pinned_circuit(name: &str, shape: usize) -> Option<&'static LoadedCircuit> {
+pub(crate) fn pinned_circuit(name: &str, shape: usize) -> Option<&'static LoadedCircuit> {
     static LOADED: OnceLock<Vec<Option<LoadedCircuit>>> = OnceLock::new();
     let loaded = LOADED.get_or_init(|| {
         CIRCUITS
@@ -303,8 +330,8 @@ fn pinned_circuit(name: &str, shape: usize) -> Option<&'static LoadedCircuit> {
 }
 
 /// A relation whose constraints are a pinned Lean circuit. It supplies the statement, the values
-/// of the circuit's public wires, and the base witness in the circuit's allocation order; the
-/// rows come only from the pinned bytes.
+/// of the circuit's parameters, and the base witness in the circuit's allocation order (after the
+/// parameters); the rows come only from the pinned bytes.
 pub(crate) trait PinnedWitness {
     /// The circuit's name in the emitted bytes.
     const NAME: &'static str;
@@ -312,9 +339,9 @@ pub(crate) trait PinnedWitness {
     fn shape(&self) -> usize;
     fn statement(&self) -> Digest;
     fn width(&self) -> usize;
-    /// Public wire values in the circuit's `public` order; `None` if the statement is malformed.
-    fn public_values(&self) -> Option<Vec<Fp>>;
-    /// Base wire values as words (a public value `v` as `W::public(v)`).
+    /// Parameter values in the circuit's parameter order; `None` if the statement is malformed.
+    fn param_values(&self) -> Option<Vec<Fp>>;
+    /// The values of the base wires after the parameters, as words.
     fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error>;
 }
 
@@ -336,9 +363,10 @@ impl<W: PinnedWitness> Relation for Pinned<'_, W> {
     fn width(&self) -> usize {
         self.0.width()
     }
+    /// The pinned template with its parameters fixed to the statement's values.
     fn build_tape(&self, t: &mut Tape) {
-        match (pinned_circuit(W::NAME, self.0.shape()), self.0.public_values()) {
-            (Some(c), Some(v)) if v.len() == c.public_ids.len() => c.build_tape(t),
+        match (pinned_circuit(W::NAME, self.0.shape()), self.0.param_values()) {
+            (Some(c), Some(v)) if v.len() == c.num_params => c.instantiate(&v, t),
             // No emitted circuit for this shape, or a malformed statement: nothing verifies.
             _ => t.invalid = true,
         }
@@ -355,14 +383,6 @@ impl<W: PinnedWitness> Relation for Pinned<'_, W> {
         }
         let words = self.0.base(c, input)?;
         Ok(poseidon2::to_fp_vec(c, &words))
-    }
-    /// Empty exactly when `build_tape` marks the tape invalid (same condition), so a proof
-    /// against fewer claims never verifies.
-    fn public_wire_claims(&self) -> Vec<(u32, Fp)> {
-        match (pinned_circuit(W::NAME, self.0.shape()), self.0.public_values()) {
-            (Some(c), Some(v)) if v.len() == c.public_ids.len() => c.public_ids.iter().copied().zip(v).collect(),
-            _ => Vec::new(),
-        }
     }
 }
 
