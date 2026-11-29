@@ -84,8 +84,16 @@ impl ModeBCustodian {
         Self { w, s_p, hint, plan, fb, seed_e, cs_int, offline_ms: t0.elapsed().as_secs_f64() * 1e3, hint_bytes }
     }
 
-    /// `gr`: shares of the rotated `gated` activation at `2^25` (`t x K`). Returns `attn` shares at `2^24`.
-    pub fn run(&mut self, p: &mut Party, gr: &[u64], t: usize) -> Vec<u64> {
+    /// `gr`: authenticated shares of the rotated `gated` activation at `2^25` (`t x K`). Returns authenticated `attn`
+    /// shares at `2^24`.
+    ///
+    /// The limbs `X` are verified truncations (authenticated, range-checked). Conversion to `Z_Q5`, encryption, mining
+    /// and joint decryption run on unauthenticated values; the decrypted `Y` is re-authenticated and range-checked
+    /// against the decryption message window `|Y| <= msg_abs_max`. Not covered: a deviation inside the conversion,
+    /// a body share or a decryption share that keeps `Y` inside the window. The joint rounding returns `X W_int - c`
+    /// with a carry `c in {0, 1}` that is `1` for most entries (measured 15,305 of 20,480 at 2 tokens), so an exact
+    /// check `Y = X W_int` (Freivalds over the authenticated `X`) first needs an exact rounding, i.e. a comparison.
+    pub fn run(&mut self, p: &mut Party, gr: &Au, t: usize) -> Au {
         let (k, n) = (self.w.k, self.w.n);
         assert_eq!(gr.len(), t * k);
         let jr = self.plan.jr;
@@ -94,13 +102,13 @@ impl ModeBCustodian {
         //    for every input), so both rows meet the Cauchy-Schwarz message bound of the decryption plan.
         assert!(self.plan.x_l2_max >= 24.0 * (k as f64).sqrt(), "low limb exceeds the message bound");
         let fx = self.fb + LIMB_BITS;
-        let xf = p.trunc_plain(gr, 25 + 4, 25 - fx); // |gated_rot| < 16
-        let hi = p.trunc_plain(&xf, fx + 4 + 1, LIMB_BITS);
-        let lo: Vec<u64> = xf.iter().zip(&hi).map(|(&x, &h)| fp61_sub(x, fp61_mul(h, 1 << LIMB_BITS))).collect();
+        let xf = p.trunc_v(gr, 25 + 4, 25 - fx, true, None); // |gated_rot| < 16
+        let hi = p.trunc_v(&xf, fx + 4 + 1, LIMB_BITS, true, None);
+        let lo = Au { v: (0..xf.len()).map(|i| fp61_sub(xf.v[i], fp61_mul(hi.v[i], 1 << LIMB_BITS))).collect(), m: (0..xf.len()).map(|i| fp61_sub(xf.m[i], fp61_mul(hi.m[i], 1 << LIMB_BITS))).collect() };
         let mut stack = hi;
-        stack.extend_from_slice(&lo);
+        stack.extend(&lo);
         let off = 1u64 << (fx + 5);
-        let xq = p.trunc_mod(&stack, P61, off, 0, false, fx + 6, off, None, Q5);
+        let xq = p.trunc_mod(&stack.v, P61, off, 0, false, fx + 6, off, None, Q5);
         let t_rows = 2 * t;
         // 2. body share
         let seed_a = public_seed_a();
@@ -126,7 +134,10 @@ impl ModeBCustodian {
                 })
                 .collect()
         });
-        let body: Vec<u64> = rows.concat();
+        let mut body: Vec<u64> = rows.concat();
+        if p.fire("modeb_body") {
+            body[0] = (body[0] + (1 << 20)) % Q5;
+        }
         let miner = p.net.miner.as_mut().expect("miner link");
         let tm = Instant::now();
         miner.send(&enc_w(&body, 5)).expect("miner send");
@@ -159,12 +170,22 @@ impl ModeBCustodian {
                 .collect::<Vec<u64>>()
         })
         .concat();
+        let mut u = u;
+        if p.fire("modeb_dec") {
+            u[0] = (u[0] + (1 << (jr.delta_bits + 4))) % Q5;
+        }
         let out_bits = 40 - jr.delta_bits + 1;
         let xw = p.trunc_mod(&u, Q5, 0, jr.delta_bits, false, out_bits, jr.m_bias, None, P61);
+        let xw = p.auth3(&xw);
+        // Decryption message window: |Y| <= msg_abs_max.
+        let mm = self.plan.msg_abs_max as u64;
+        let kw = 64 - (2 * mm + 1).leading_zeros();
+        let shifted = p.add_const(&xw, mm);
+        p.range_check(&shifted, kw);
         // 5. X W_int = 16 (X_hi W_int) + X_lo W_int at 2^(fb + 4); per-column scale; back to 2^24.
-        let xw16: Vec<u64> = (0..t * n).map(|i| fp61_add(fp61_mul(xw[i], 1 << LIMB_BITS), xw[t * n + i])).collect();
-        let scaled: Vec<u64> = xw16.iter().enumerate().map(|(i, &v)| fp61_mul(v, self.cs_int[i % n])).collect();
-        p.trunc_plain(&scaled, FCS_TOTAL + 6, FCS_TOTAL - 24)
+        let comb = |x: &[u64]| -> Vec<u64> { (0..t * n).map(|i| fp61_mul(fp61_add(fp61_mul(x[i], 1 << LIMB_BITS), x[t * n + i]), self.cs_int[i % n])).collect() };
+        let scaled = Au { v: comb(&xw.v), m: comb(&xw.m) };
+        p.trunc_v(&scaled, FCS_TOTAL + 6, FCS_TOTAL - 24, true, None)
     }
 }
 
