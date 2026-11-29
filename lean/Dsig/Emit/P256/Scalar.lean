@@ -1,3 +1,5 @@
+import Dsig.Emit.P256.ModMul
+
 /-! # Scalars fed bit by bit from the top
 
 The ladder of `ecdsaDescriptor` handles scalar bit `K - 1 - s` at step `s`, and accumulates the
@@ -25,7 +27,7 @@ theorem topVal_dvd (K : Nat) (β : Nat → Nat) : ∀ t, t ≤ K → 2 ^ (K - t)
     refine Nat.dvd_add (Nat.dvd_trans (Nat.pow_dvd_pow 2 (by omega)) (topVal_dvd K β t (by omega))) ?_
     exact Nat.dvd_trans (Nat.pow_dvd_pow 2 (by omega)) (Nat.dvd_mul_left _ _)
 
-theorem topVal_tail (K : Nat) (β : Nat → Nat) (hβ : ∀ s, β s ≤ 1) (t : Nat) :
+theorem topVal_tail (K : Nat) (β : Nat → Nat) (hβ : ∀ s < K, β s ≤ 1) (t : Nat) :
     ∀ d, t + d ≤ K → topVal K β (t + d) + 2 ^ (K - t - d) ≤ topVal K β t + 2 ^ (K - t)
   | 0, _ => by simp
   | d + 1, h => by
@@ -33,7 +35,7 @@ theorem topVal_tail (K : Nat) (β : Nat → Nat) (hβ : ∀ s, β s ≤ 1) (t : 
     have e : t + (d + 1) = (t + d) + 1 := by omega
     rw [e]
     simp only [topVal]
-    have hb := hβ (t + d)
+    have hb := hβ (t + d) (by omega)
     have hp : 2 ^ (K - t - d) = 2 * 2 ^ (K - t - (d + 1)) := by
       rw [← Nat.pow_succ']; congr 1; omega
     have hp2 : K - 1 - (t + d) = K - t - (d + 1) := by omega
@@ -50,7 +52,7 @@ theorem topVal_mono (K : Nat) (β : Nat → Nat) : ∀ t d, topVal K β t ≤ to
     show topVal K β t ≤ topVal K β (t + d) + _
     omega
 
-theorem topVal_lt (K : Nat) (β : Nat → Nat) (hβ : ∀ s, β s ≤ 1) : topVal K β K < 2 ^ K := by
+theorem topVal_lt (K : Nat) (β : Nat → Nat) (hβ : ∀ s < K, β s ≤ 1) : topVal K β K < 2 ^ K := by
   have := topVal_tail K β hβ 0 K (by omega)
   simp only [Nat.zero_add, topVal, Nat.sub_self, Nat.pow_zero, Nat.sub_zero] at this
   omega
@@ -66,7 +68,7 @@ theorem testBit_split {x M β R b : Nat} (hβ : β ≤ 1) (hR : R < 2 ^ b) (hx :
   have : (2 * M + β) % 2 = β := by omega
   rw [this]
 
-theorem testBit_topVal (K : Nat) (β : Nat → Nat) (hβ : ∀ s, β s ≤ 1) (s : Nat) (hs : s < K) :
+theorem testBit_topVal (K : Nat) (β : Nat → Nat) (hβ : ∀ s < K, β s ≤ 1) (s : Nat) (hs : s < K) :
     (topVal K β K).testBit (K - 1 - s) = decide (β s = 1) := by
   obtain ⟨M, hM⟩ := topVal_dvd K β s (by omega)
   have ht := topVal_tail K β hβ (s + 1) (K - (s + 1)) (by omega)
@@ -77,7 +79,7 @@ theorem testBit_topVal (K : Nat) (β : Nat → Nat) (hβ : ∀ s, β s ≤ 1) (s
   rw [e2, Nat.pow_zero] at ht
   have e3 : K - s = (K - 1 - s) + 1 := by omega
   rw [e3] at hM
-  refine testBit_split (M := M) (R := topVal K β K - topVal K β (s + 1)) (hβ s) ?_ ?_
+  refine testBit_split (M := M) (R := topVal K β K - topVal K β (s + 1)) (hβ s hs) ?_ ?_
   · have e4 : K - (s + 1) = K - 1 - s := by omega
     rw [e4] at ht
     omega
@@ -162,8 +164,17 @@ theorem digit_step {U b β x : Nat} (hU : 0 < U) (hβ : β ≤ 1) (hx : 2 ^ (b +
       have := Nat.mod_add_div x (2 ^ (U * j)); omega
     rw [e, Nat.add_mul_div_left _ _ hD, Nat.div_eq_of_lt hsmall, Nat.zero_add]
 
-/-- The low `L` digits in base `B` are the limbs `x / B^j % B`. -/
-theorem digit_zero_of_lt {U j x : Nat} (h : x < 2 ^ (U * j)) : digit U j x = 0 := by
-  unfold digit; rw [Nat.div_eq_of_lt h, Nat.zero_mod]
+/-- The low `L` base-`2^U` digits of `x` are its limbs `digit U j x`. -/
+theorem digits_eq_digit (U : Nat) : ∀ (L x : Nat), digits (2 ^ U) L x = (List.range L).map fun j => digit U j x
+  | 0, _ => rfl
+  | L + 1, x => by
+    rw [digits, digits_eq_digit U L (x / 2 ^ U), List.range_succ_eq_map, List.map_cons, List.map_map]
+    congr 1
+    · simp [digit]
+    · apply List.map_congr_left
+      intro j _
+      simp only [Function.comp_def, digit, Nat.div_div_eq_div_mul, ← Nat.pow_add]
+      congr 3
+      rw [Nat.mul_succ, Nat.add_comm]
 
 end Dsig.Emit.P256
