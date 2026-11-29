@@ -7,6 +7,9 @@
 //! padding that no committed value can activate. The block, the schedule and every working
 //! variable stay private; only `H_in` and `H_out` (public columns `hin_i`, `hout_i`, set on row
 //! `64`) are part of the statement.
+//!
+//! `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound` (Lean) proves that any assignment satisfying
+//! the descriptor with these public columns comes with a block that compresses `H_in` to `H_out`.
 
 use std::sync::OnceLock;
 

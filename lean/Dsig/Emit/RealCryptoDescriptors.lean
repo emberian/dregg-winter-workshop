@@ -42,6 +42,12 @@ Buses:
 
 All integer quantities are below `2^36 < p61`, so every gate equation over `Fp61` is an equation
 over `ℕ`.
+
+Soundness is `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound` (`Dsig.Emit.Sha256CompressSound`):
+a satisfying assignment with `hin`, `hout` on row `64` yields a block `m` with
+`sha256Compress hin m = hout`. `Dsig.Emit.Sha256CompressTeeth` has the witness generator and the
+teeth. Completeness (the honest witness satisfies the descriptor for every block) is checked by
+evaluation on one block there and is not proved.
 -/
 namespace Dsig.Emit.RealCrypto
 
