@@ -170,12 +170,51 @@ OT pads it completes; it receives nothing, so it learns nothing whatever it does
   2024/426 discusses removing it). Moving the one-hot check into the preprocessing phase would confine the leak to
   masks that are then discarded; not done.
 
-## 6. Open
+## 6. Verified spline, field pads, worst-case Delta in qwen35 (round 2, continued)
 
-- Unwrap pads are still dealt (`Z_p61` generator ready, not wired, pending the malicious lane's verified truncation
-  in `vgates.rs`; `Q5` needs a comparison).
-- `--dealer-free` is not the default: it stays opt-in until the pads are dealer-free.
+**Dealer-free correlations for the verified spline.** The malicious lane's verified spline (`vgates.rs`,
+`spline_v`) evaluates every gate twice, under helpers `h` and `h + 1`, and range-checks the difference of the two
+outputs. It needs a field pad `u` whose low `R` bits are the `DPF` mask, `u`'s MAC, and keys whose payload carries
+its own MAC, `(beta, (Delta_a + Delta_b) beta)`. `dpf_dkg3` now generates all of these (`Shape.mac_payload`,
+`Shape.u_hi_bits`, `GateShare.u_fp` / `u_mac_base`; every extra product is sacrificed). The preprocessing phase
+generates two runs per scheduled spline call. `spline_lin` takes its keys, `u` and MAC base from the run's slot, and
+the helper only forwards its input share. 4 tokens, 2 threads: cos `0.9999989`, client output MAC ok,
+preprocessing `15.9 s`, online `4.65 s`.
+
+Helper tamper classes: `dkg_product` and `dkg_ole` (rejected by the DKG sacrifice in preprocessing) and `dkg_pad`
+(non-one-hot keys; under dual execution the two runs disagree and the range check rejects).
+
+**Field pads without a dealer** (`dark_nonlin::rbits3`): random values whose bits are XOR-shared between the
+evaluators, with sacrificed arithmetic shares of every bit. `p61_pad` gives a `Z_p61 -> Z` unwrap pad without a
+comparison (`h + 1 = 2^60`). It is not used by the verified truncation, whose floors stay dealt (see below).
+
+**qwen35 at the worst-case Delta** (`c804cfa`). Both 3-custodian paths now encrypt and decrypt with
+`JointRoundParams::worstcase_3c(K)`: `Delta = 2^21` (window `+-20,874,497`) for gate/up and `Delta = 2^23`
+(window `+-5,218,624`) for down. Round-trip tests at both widths include the window edges, and the tooth decrypts the
+same ciphertext with `2^20` parameters. Each projection records `msg_abs_max` against `msg_window`.
+- The single-process e2e does not run the message-range proof, which exists only in the 3-process
+  `Party::range_check`. With it, a window `|m| <= W` must budget for the proved interval
+  `[-W - 2^k, 2^(k+1) - W]`, `2^k > 2W`; at `Delta = 2^21` that admits honest messages up to `|m| < 2^22`.
+- The re-measurement runs on the i9-12900 box that produced the published qwen35 numbers (`BUILD_REQ` posted).
+
+**Exactly what is still dealt in `--dealer-free` mode**, i.e. what the call's dealer knows:
+- the floors (`F_lo`, `F_hi`) of the verified truncation (`trunc_lin`), and the power tuples of `range_check` and
+  `poly_check`. A wrong one is caught by dual execution or the sacrifice, but the dealer knows the values. It never
+  sees the openings they mask.
+- Mode B's encryption and decryption material (in progress in the malicious lane).
+
+Everything else is either generated without a dealer (spline masks, pads `u`, keys, payloads) or dealt and then
+shifted by the evaluators so that no single custodian knows it (Beaver, square, matrix and forward-substitution
+correlations).
+
+## 7. Open
+
+- Truncation floors and range/poly-check power tuples are still dealt (section 6). The power tuples could be shifted
+  by the pair like the Beaver tuples; the floors need `rbits3` bits plus MACs. `vgates.rs` was being edited by the
+  malicious lane, so neither was done.
+- `--dealer-free` is not the default, because the item above is not complete.
 - The tamper suite's `RunCfg` does not yet pass `--dealer-free` (the suite code is in the file the malicious lane is
   editing); the two helper classes are tested by hand above.
-- qwen35 stays at `Delta = 2^20` (statistical): the message-range proof has not landed.
+- qwen35 re-measurement at the worst-case Delta is pending on the build box. If real messages exceed the smaller
+  windows, the switch has to be paired with a lower activation scale.
 - The qwen35 e2e is single-process with `DealerPrg` correlations.
