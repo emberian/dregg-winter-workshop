@@ -68,6 +68,11 @@ theorem fragRegion_isWord (L : Layout) (p : FStmt) (hwf : p.WF L) (hb : p.Bounds
   ⟨⟨trivial, zeros_isWord _⟩,
     lowerPanToRegion_isWord _ (stmtOk_constsOk _ (fragStmt_stmtOk L p hwf hb)), trivial⟩
 
+/-- Every compiled descriptor passes dsig's schema validation, the check the Rust loader repeats. -/
+theorem compile_valid (L : Layout) (p : FStmt) (hwf : p.WF L) (hb : p.BoundsWord)
+    (hfit : compileCost L p ≤ 2 ^ 24) : validateDescriptor (compileDescriptor L p) = .ok () :=
+  compileRegion_valid (fragRegion L p) (fragRegion_isWord L p hwf hb) hfit
+
 /-- **Soundness.** A satisfying witness for the statement `sIn ↦ sOut` exists only if crepLang
 evaluates the program from `sIn` to `sOut` and ends normally. -/
 theorem compile_sound (L : Layout) (amb : CrepState) (p : FStmt) (sIn sOut : MSt)
