@@ -98,4 +98,21 @@ impl DrawRange {
     pub fn fp61<const N: usize>(&self, label: &'static [u8], k: u64) -> [u64; N] {
         ts256_fp61_vec::<N>(&self.seed, label, self.counter(label, k))
     }
+
+    /// `N` uniform `Fp61` elements of sub-draw `j < 2^16` at index `k`: the label absorbed is `label || j` (length-
+    /// prefixed, so it never equals a plain label of the same text). Logged as `(label, (base + k) * 2^16 + j)`.
+    #[inline]
+    pub fn fp61_at<const N: usize>(&self, label: &'static [u8], k: u64, j: u32) -> [u64; N] {
+        assert!(j < 1 << 16, "sub-draw index {j} too large");
+        assert!(k < self.len, "draw index {k} outside reserved range of {}", self.len);
+        let c = self.base + k;
+        if let Some(l) = &self.log {
+            l.lock().unwrap().push((label, (c << 16) | j as u64));
+        }
+        let mut lab = [0u8; 96];
+        assert!(label.len() + 4 <= lab.len());
+        lab[..label.len()].copy_from_slice(label);
+        lab[label.len()..label.len() + 4].copy_from_slice(&j.to_le_bytes());
+        ts256_fp61_vec::<N>(&self.seed, &lab[..label.len() + 4], c)
+    }
 }

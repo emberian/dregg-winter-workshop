@@ -41,20 +41,21 @@
 //! `r_low`; the mask-binding check below does.
 //!
 //! ## Mask-binding check
-//! As in [`crate::spline3pc`] (section "What the mask-binding check binds"): the preprocessing deals, from the same
-//! `r_full` the wire zero-checks bind, shares of `W_m = r_low^m omega^{-r_top}` for `m <= d`
-//! ([`vspline_binding_targets`]), and each evaluator adds `bind = sum_m sigma_m sum_i omega^i v^{(m)}_i` to its
-//! sketch, with per-gate `sigma_m` from the batch seed. The pair checks `sum_g sum_m sigma_{g,m} (A^{(m)}_g -
-//! W_{g,m}) = 0` ([`mask_binding_share`]), opened once per layer after the one-hot check. Once the one-hot check
-//! holds, `v^{(m)} = beta_m e_alpha` with `beta_0 = 1`, so `A^{(m)} = beta_m omega^alpha`: the `m = 0` term is zero
-//! iff `alpha = -r_top (mod K)` and, given that, the `m`-th iff `beta_m = r_low^m`
-//! (`vector_mask_binding_sound` in `lean/Hfhss/MaskBinding.lean`). Error `1 / p61` per layer for the
-//! `sigma` batching. `W_m` is trusted preprocessing, not MAC-authenticated.
+//! [`crate::mask_bind`]: `[W] = omega^{-r_top}` and `[r_low]` are computed inside the MPC from the bits of the key
+//! dealer's authenticated mask, `[W_m] = [r_low]^m [W]`, each evaluator inputs
+//! `A^{(m)}_p = sum_i omega^i v^{(m)}_{p,i}`, and `[A^{(m)}_a] + [A^{(m)}_b] - [W_m]` is a zero check for every
+//! `m <= d`. Once the one-hot check holds, `v^{(m)} = beta_m e_alpha` with `beta_0 = 1`, so `A^{(m)} = beta_m
+//! omega^alpha`: the `m = 0` check holds iff `alpha = -r_top (mod K)` and, given that, the `m`-th iff
+//! `beta_m = r_low^m` (`vector_mask_binding_sound`, `bits_tie_low_eq` in `lean/Hfhss/MaskBinding.lean`). The
+//! vector gate has no dealer-dealt Beaver triples, so its output is bound to the authenticated mask up to the
+//! assumptions in [`crate::mask_bind`] (honest MAC preprocessor; the key dealer may still substitute its own input
+//! share).
 
 use crate::aes_ggm::{vdpf_eval_full_into, vdpf_gen, AesGgm, VdpfKey, VdpfScratch};
 use crate::field61::{fp61_add, fp61_dot_lazy, fp61_dot_rot, fp61_from_i64, fp61_mul, fp61_reduce128, fp61_reduce_u64, fp61_sub, P61};
 use crate::field61::AuthShare3;
-use crate::spline3pc::{mask_binding_target, omega_powers, wire_zero_check, DealerTranscriptView, FaultInjection, SpdzLayerContext, SplineError, Wire};
+use crate::mask_bind::{bind_finish, bind_prepare, BindFlags, BindPrep, BindSpec};
+use crate::spline3pc::{check_bind_flags, gate_wires, omega_powers, DealerTranscriptView, FaultInjection, SpdzLayerContext, SplineError, Wire, WireAuth};
 use crate::turboshake::turboshake256;
 
 /// Public `K`-bucket degree-`d` table over `Fp61`: `c[j][b]` multiplies `dx^j` (`dx` in ticks), output `Q_out`.
@@ -220,19 +221,6 @@ pub fn vspline_deal_at(g: &AesGgm, table: &VecSplineTable, alpha: usize, r_low: 
     vdpf_gen(g, table.k_bits, alpha, &beta, seed_a, seed_b)
 }
 
-/// `W_m = r_low^m omega_K^{-r_top}` for `m <= d`: what `sum_i omega_K^i v^{(m)}_i` equals for the honest payload
-/// at the honest index. The trusted preprocessor computes it from the mask `r_full`.
-pub fn vspline_binding_targets(table: &VecSplineTable, r_full: u32) -> Vec<u64> {
-    let r_full = r_full & table.ring_mask();
-    let r_top = (r_full >> table.frac_bits) as usize;
-    let r_low = (r_full & ((1u32 << table.frac_bits) - 1)) as u64;
-    let mut w = vec![mask_binding_target(table.k_bits, r_top); table.payload_len()];
-    for m in 1..w.len() {
-        w[m] = fp61_mul(w[m - 1], r_low);
-    }
-    w
-}
-
 /// Batch challenge of one evaluator pair: `chi` and its power tables, fixed by hashing the pair seed with the
 /// digest of every correction word the dealer sent for the batch.
 #[derive(Clone, Debug)]
@@ -241,18 +229,15 @@ pub struct OneHotBatch {
     seed: [u8; 32],
     pw: Vec<u64>,
     pw2: Vec<u64>,
-    pw_omega: Vec<u64>,
 }
 
-/// Per-gate coefficients `(lambda_1.., mu, nu, rho)` of the one-hot check and `sigma_0..sigma_d` of the
-/// mask-binding check, drawn from the batch seed.
+/// Per-gate coefficients `(lambda_1.., mu, nu, rho)` drawn from the batch seed.
 #[derive(Clone, Debug)]
 pub struct GateCoeffs {
     pub lambda: Vec<u64>,
     pub mu: u64,
     pub nu: u64,
     pub rho: u64,
-    pub sigma: Vec<u64>,
 }
 
 /// `TurboSHAKE256` digest of a batch's correction words, in gate order.
@@ -287,24 +272,22 @@ impl OneHotBatch {
             p1 = fp61_mul(p1, chi);
             p2 = fp61_mul(p2, chi2);
         }
-        assert!(buckets.is_power_of_two());
-        let pw_omega = omega_powers(buckets.trailing_zeros() as usize);
-        Self { chi, seed, pw, pw2, pw_omega }
+        Self { chi, seed, pw, pw2 }
     }
 
     pub fn gate(&self, gate: u64, payload_len: usize) -> GateCoeffs {
         let mut inp = Vec::with_capacity(48);
         inp.extend_from_slice(&self.seed);
         inp.extend_from_slice(&gate.to_le_bytes());
-        let n = 3 + 2 * payload_len;
-        let mut raw = vec![0u8; 16 * n];
-        turboshake256(&inp, 0x1F, &mut raw);
-        let f: Vec<u64> = raw.chunks_exact(16).map(|c| fp61_reduce128(u128::from_le_bytes(c.try_into().unwrap()))).collect();
-        GateCoeffs { mu: f[0], nu: f[1], rho: f[2], lambda: f[3..3 + payload_len].to_vec(), sigma: f[3 + payload_len..].to_vec() }
+        let n = 3 + payload_len;
+        let mut raw = [0u8; 16 * 8];
+        turboshake256(&inp, 0x1F, &mut raw[..16 * n]);
+        let f: Vec<u64> = raw[..16 * n].chunks_exact(16).map(|c| fp61_reduce128(u128::from_le_bytes(c.try_into().unwrap()))).collect();
+        GateCoeffs { mu: f[0], nu: f[1], rho: f[2], lambda: f[3..3 + payload_len].to_vec() }
     }
 }
 
-/// One evaluator's shares of the sketch values (`bind = sum_m sigma_m sum_i omega^i v^{(m)}_i`).
+/// One evaluator's shares of the sketch values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SketchShare {
     pub a0: u64,
@@ -312,7 +295,6 @@ pub struct SketchShare {
     pub al: u64,
     pub cl: u64,
     pub c0: u64,
-    pub bind: u64,
 }
 
 /// Dealer tuple `(x, x^2, y, x y)`, one evaluator's additive share.
@@ -386,11 +368,6 @@ pub fn vspline_eval_share(
             sk.al = fp61_add(sk.al, fp61_mul(gc.lambda[m], am));
             sk.cl = fp61_add(sk.cl, fp61_mul(gc.lambda[m], cm));
         }
-        assert_eq!(gc.sigma.len(), l);
-        for m in 0..l {
-            let v = &sc.full[m * k..(m + 1) * k];
-            sk.bind = fp61_add(sk.bind, fp61_mul(gc.sigma[m], fp61_dot_lazy(v, &bt.pw_omega)));
-        }
     }
     (y, sk)
 }
@@ -417,14 +394,6 @@ pub fn check_z_share(lead: bool, sk: &SketchShare, t: &CheckTupleShare, e: u64, 
         fp61_mul(ch.nu, c0m1),
     );
     fp61_mul(ch.rho, z)
-}
-
-/// Evaluator's share of the mask-binding residual `sum_m sigma_m (A^{(m)} - W_m)`, given its share `w_share` of
-/// [`vspline_binding_targets`]. The pair adds its two shares; summed over a layer the result is opened once.
-#[inline]
-pub fn mask_binding_share(sk: &SketchShare, w_share: &[u64], gc: &GateCoeffs) -> u64 {
-    let w = gc.sigma.iter().zip(w_share).fold(0u64, |s, (&sg, &wm)| fp61_add(s, fp61_mul(sg, wm)));
-    fp61_sub(sk.bind, w)
 }
 
 /// Shift a key's leaf correction so the pair reconstructs `e_alpha + delta e_j - delta e_{j+1}` on component 0
@@ -459,10 +428,9 @@ struct Dealt {
     k_b: VdpfKey,
     hat: u32,
     view: DealerTranscriptView,
-    z: [AuthShare3; 3],
+    wa: [WireAuth; 3],
     tuple: [CheckTupleShare; 2],
-    /// Evaluator `a`'s and `b`'s shares of `W_m` (first `payload_len` entries used).
-    bind_w: [[u64; 4]; 2],
+    bind: BindPrep,
 }
 
 fn par_chunks<T: Send>(lo: usize, hi: usize, f: impl Fn(usize, usize) -> Result<Vec<T>, SplineError> + Sync) -> Result<Vec<T>, SplineError> {
@@ -515,8 +483,11 @@ pub fn eval_vec_spline_layer_3pc(
     let rng = ctx.prg().reserve(n as u64);
     let auth = ctx.prg().reserve(3 * n as u64);
     let ctx_ro: &SpdzLayerContext = ctx;
+    let spec = BindSpec { k_bits: table.k_bits, frac_bits: table.frac_bits, payload_len: l };
+    let omega_pw = omega_powers(table.k_bits);
     let (mut ys, mut views, mut zs) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(3 * n));
-    let (mut z_total, mut b_total) = (0u64, 0u64);
+    let mut flags: Vec<BindFlags> = Vec::with_capacity(n);
+    let mut z_total = 0u64;
     for (bi, blo) in (0..n).step_by(ONE_HOT_BATCH).enumerate() {
         let bhi = (blo + ONE_HOT_BATCH).min(n);
         // Dealer phase for the whole batch.
@@ -528,17 +499,19 @@ pub fn eval_vec_spline_layer_3pc(
                 let (c, a, b) = (gate % 3, (gate + 1) % 3, (gate + 2) % 3);
                 let dm = rng.words::<2>(b"dark-nonlin/vspline/dealer-mask", g64);
                 let (r_a, r_b, r_c) = (dm[0] as u32 & mask, (dm[0] >> 32) as u32 & mask, dm[1] as u32 & mask);
+                let mut xs = *xs;
+                let (x_c, r_c) = faults.own_share(gate, xs[c], r_c, table.frac_bits, table.ring_bits());
+                xs[c] = x_c;
                 let r_full = r_a.wrapping_add(r_b).wrapping_add(r_c) & mask;
                 let seeds = rng.bytes::<32>(b"dark-nonlin/vspline/vdpf-seeds", g64);
                 let r_top = (r_full >> table.frac_bits) as usize;
                 let r_low = (r_full & ((1u32 << table.frac_bits) - 1)) as u64;
                 let alpha = faults.key_alpha(gate, (k - r_top) & (k - 1), k);
                 let (s_a, s_b) = (seeds[0..16].try_into().unwrap(), seeds[16..32].try_into().unwrap());
-                let (mut k_a, mut k_b) = vspline_deal_at(&g, table, alpha, faults.payload_r_low(gate, r_low), s_a, s_b);
-                // Trusted preprocessing from the same `r_full`: shares of `W_m = r_low^m omega^{-r_top}`.
-                let w = vspline_binding_targets(table, r_full);
-                let w_a = rng.fp61::<4>(b"dark-nonlin/vspline/mask-bind-shares", g64);
-                let w_b: [u64; 4] = std::array::from_fn(|m| if m < l { fp61_sub(w[m], w_a[m]) } else { 0 });
+                let r_sum = r_a as u64 + r_b as u64 + r_c as u64;
+                let (_, nonbit_r_low) = crate::mask_bind::dealer_bits(&spec, gate, r_sum, r_low, faults);
+                let payload_r_low = faults.payload_r_low(gate, nonbit_r_low);
+                let (mut k_a, mut k_b) = vspline_deal_at(&g, table, alpha, payload_r_low, s_a, s_b);
                 if let Some((fg, delta)) = faults.corrupt_dpf_leaf_delta {
                     if fg == gate {
                         k_a.leaf_cw[0] = fp61_add(k_a.leaf_cw[0], fp61_reduce_u64(delta));
@@ -566,17 +539,13 @@ pub fn eval_vec_spline_layer_3pc(
                     Wire { party: a, x_p: xs[a], r_p: r_a, u_w: u_a_wire, s_bl: blinds[0] },
                     Wire { party: b, x_p: xs[b], r_p: r_b, u_w: u_b, s_bl: blinds[1] },
                 ];
-                let z = std::array::from_fn(|wi| {
-                    let w = wires[wi];
-                    let mut z = wire_zero_check(ctx_ro, &auth, 3 * g64 + wi as u64, w, ring_bits);
-                    if w.party == a && faults.corrupt_eval_a_hide_clear && w.u_w != u_a_honest {
-                        z.val[a] = fp61_add(z.val[a], fp61_sub(w.u_w as u64, u_a_honest as u64));
-                    }
-                    z
-                });
+                let wa = gate_wires(ctx_ro, &auth, g64, &wires, ring_bits, a, u_a_honest, faults);
+                let r_auth = [wa[0].r, wa[1].r, wa[2].r];
+                let carries = [wa[0].carry, wa[1].carry, wa[2].carry];
+                let bind = bind_prepare(ctx_ro, &auth, g64, &spec, gate, faults, r_auth, carries, r_sum, r_low, alpha, payload_r_low);
                 let tw = rng.fp61::<6>(b"dark-nonlin/vspline/check-tuple", g64);
                 let tuple = check_tuple_shares(tw[0], tw[1], [tw[2], tw[3], tw[4], tw[5]]);
-                out.push(Dealt { k_a, k_b, hat, view, z, tuple, bind_w: [w_a, w_b] });
+                out.push(Dealt { k_a, k_b, hat, view, wa, tuple, bind });
             }
             Ok(out)
         })?;
@@ -588,43 +557,47 @@ pub fn eval_vec_spline_layer_3pc(
             })
             .collect();
         // Evaluator phase.
-        let evals: Vec<([u64; 3], u64, u64)> = par_chunks(blo, bhi, |lo, hi| {
+        let evals: Vec<([u64; 3], u64, Vec<AuthShare3>, BindFlags)> = par_chunks(blo, bhi, |lo, hi| {
             let mut sc = VecSplineScratch::new();
             let mut out = Vec::with_capacity(hi - lo);
             for gate in lo..hi {
                 let d = &dealt[gate - blo];
                 let (c, a, b) = (gate % 3, (gate + 1) % 3, (gate + 2) % 3);
                 let gc = batches[c].gate(gate as u64, l);
+                // Each evaluator's binding inputs `A^{(m)}_p = sum_i omega^i v^{(m)}_{p,i}` from its own `EvalFull`.
+                let binding_inputs = |full: &[u64]| -> Vec<u64> { (0..l).map(|m| fp61_dot_lazy(&full[m * k..(m + 1) * k], &omega_pw)).collect() };
                 let (y_a, sk_a) = vspline_eval_share(&g, table, &d.k_a, d.hat, Some((&batches[c], &gc)), &mut sc);
+                let a_a = binding_inputs(&sc.full);
                 let (y_b, sk_b) = vspline_eval_share(&g, table, &d.k_b, d.hat, Some((&batches[c], &gc)), &mut sc);
+                let a_b = binding_inputs(&sc.full);
+                let a_sh: Vec<(u64, u64)> = a_a.into_iter().zip(a_b).collect();
+                let (mut bz, fl) = bind_finish(ctx_ro, &auth, &d.bind, &a_sh, faults);
+                bz.splice(0..0, d.wa.iter().map(|w| w.z));
                 let [t_a, t_b] = &d.tuple;
                 let (e_a, d_a) = check_open_share(&sk_a, t_a);
                 let (e_b, d_b) = check_open_share(&sk_b, t_b);
                 let (e, dd) = (fp61_add(e_a, e_b), fp61_add(d_a, d_b));
                 let zg = fp61_add(check_z_share(true, &sk_a, t_a, e, dd, &gc), check_z_share(false, &sk_b, t_b, e, dd, &gc));
-                let bg = fp61_add(mask_binding_share(&sk_a, &d.bind_w[0][..l], &gc), mask_binding_share(&sk_b, &d.bind_w[1][..l], &gc));
                 let mut y = [0u64; 3];
                 y[a] = y_a;
                 y[b] = y_b;
-                out.push((y, zg, bg));
+                out.push((y, zg, bz, fl));
             }
             Ok(out)
         })?;
-        for (d, (y, zg, bg)) in dealt.into_iter().zip(evals) {
+        for (d, (y, zg, bz, fl)) in dealt.into_iter().zip(evals) {
             ys.push(y);
             views.push(d.view);
-            zs.extend_from_slice(&d.z);
+            zs.extend_from_slice(&bz);
             z_total = fp61_add(z_total, zg);
-            b_total = fp61_add(b_total, bg);
+            flags.push(fl);
         }
     }
     ctx.record_zero_checks(&zs);
     if z_total != 0 {
         return Err(SplineError::OneHotCheckFailed { gates: n, residual: z_total });
     }
-    if !faults.skip_mask_binding && b_total != 0 {
-        return Err(SplineError::MaskBindingFailed { gates: n, residual: b_total });
-    }
+    check_bind_flags(&flags)?;
     Ok(((ys, views, kb), stats))
 }
 

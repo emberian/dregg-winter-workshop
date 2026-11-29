@@ -1,0 +1,270 @@
+//! Binding a gate's `DPF` key to the key dealer's authenticated mask: `W = omega^{-r_top}` (and, for vector
+//! payloads, `W_m = r_low^m W`) computed inside the MPC from the mask the wire zero-checks bind.
+//!
+//! ## Parties and what each knows
+//! - `P`, the MAC preprocessor ([`SpdzLayerContext`]): holds the MAC key `alpha`; deals uniform authenticated
+//!   `[rho]` (revealing `rho` to one input owner only), authenticated blinds, square tuples `([a], [a^2])` and
+//!   Beaver triples `([a], [b], [ab])` it samples itself. Never sees an input, a mask part or a key.
+//! - `c`, the gate's key dealer (a custodian, possibly corrupt): chooses the mask parts `r_a, r_b, r_c`, sends
+//!   `r_a` to `a` and `r_b` to `b`, and generates the `DPF` keys. Knows its MAC key share `alpha_c` only.
+//! - `a`, `b`, the evaluators: hold `x_a, x_b`, receive `r_a, r_b` and one key each. MAC key shares `alpha_a`,
+//!   `alpha_b`.
+//!
+//! ## Steps (each "input" is: owner broadcasts `v - rho` against a `P`-dealt `[rho]`; each "open" of `[y]`
+//! records `[y] - y` as a zero check; every zero check goes into the layer's batched MAC check)
+//! 1. Mask input: `c` inputs `[r_c], [r_a], [r_b]`. The wire zero-check of party `p`
+//!    (`[x_p] + [r_p] + [s_p] - 2^R [carry_p] - (u_p + s_p)`, [`crate::spline3pc`]) uses exactly this `[r_p]`,
+//!    with `[x_p]`, `[carry_p]` input by `p` and the blind `[s_p]` dealt by `P`.
+//! 2. Bits: `c` inputs `b_0..b_{R-1}` and wrap bits `w_0, w_1`, claimed to satisfy
+//!    `sum_i 2^i b_i + 2^R (w_0 + 2 w_1) = r_a + r_b + r_c`. For each of these and each `carry_p`:
+//!    square check with a `P`-dealt `([a], [a^2])`: open `e = b - a`, then `[b^2] = [a^2] + 2 e [a] + e^2` and
+//!    `[b^2] - [b]` is a zero check.
+//! 3. Linear tie: `sum_i 2^i [b_i] + 2^R ([w_0] + 2 [w_1]) - ([r_a] + [r_b] + [r_c])` is a zero check.
+//! 4. `[W] = prod_{t < k} (1 + [b_{F+t}] (omega^{-2^t} - 1))`: `k - 1` Beaver products with `P`'s triples.
+//!    Vector payloads: `[r_low] = sum_{i < F} 2^i [b_i]`, `[W_m] = [r_low] [W_{m-1}]` (`d` more products).
+//! 5. Binding: evaluator `p` inputs `A^{(m)}_p = sum_i omega^i v^{(m)}_{p,i}` from its own `EvalFull` output;
+//!    `[A^{(m)}_a] + [A^{(m)}_b] - [W_m]` is a zero check (it opens to `0` when everyone is honest).
+//!
+//! No party supplies `W`. With the bits in `{0, 1}`, `w < 4` and the tie, `sum_i 2^i b_i = S mod 2^R` for the
+//! field value `S` of `[r_a] + [r_b] + [r_c]`, so `W = omega^{-r_top}` with `r_top = (S mod 2^R) >> F`
+//! (`bits_tie_top_eq` and `mask_bound_key` in `lean/Hfhss/MaskBinding.lean`).
+//!
+//! ## Assumptions and what is left
+//! - `P` is honest. The evaluators run the check as written; one corruption means that when an evaluator is
+//!   corrupt the dealer is honest, and a corrupt evaluator's inputs `A_p` can only make a zero check non-zero
+//!   (abort) unless it adds exactly `0`.
+//! - `[r_a], [r_b]` are bound by the honest owners' wire zero-checks to the `r_a, r_b` they used. `[r_c]` is
+//!   bound by `c`'s own wire check to `u_c - x_c + 2^R carry_c` with `carry_c` bit-checked; `x_c` is a fresh
+//!   owner input here, not tied to an earlier layer, and no input is range-checked. So `c` can still move the
+//!   effective mask by changing its own input share `x_c` along with `r_c`: the gate then evaluates `f` at
+//!   `x_a + x_b + x_c'`, an input substitution of its own share
+//!   (`own_share_substitution_is_all_that_remains` in `tests/mask_binding.rs`). Binding `x_c` to the previous
+//!   layer's authenticated output is outside this module.
+//! - Scalar gates: the `r_low` shares and the 2PC Beaver triples of the output polynomial are still dealt by `c`
+//!   and not checked, so a corrupt `c` can still add an error to a scalar gate's output. The vector gate has no
+//!   such triples and its payload is bound by step 5.
+
+use crate::field61::{fp61_add, fp61_mul, fp61_neg, fp61_pow, fp61_root_of_unity, fp61_sub, AuthShare3};
+use crate::prg::DrawRange;
+use crate::spdz::SpdzLayerContext;
+use crate::spline3pc::FaultInjection;
+
+/// Shape of one gate type: `K = 2^k_bits` buckets, `F` fraction bits, ring `R = k_bits + F`, payload length `d + 1`.
+#[derive(Clone, Copy, Debug)]
+pub struct BindSpec {
+    pub k_bits: usize,
+    pub frac_bits: usize,
+    pub payload_len: usize,
+}
+
+impl BindSpec {
+    pub fn ring_bits(&self) -> usize {
+        self.k_bits + self.frac_bits
+    }
+}
+
+/// Which checks of one gate failed (zero checks that opened to a non-zero value).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BindFlags {
+    pub square_failed: bool,
+    pub tie_failed: bool,
+    pub binding_failed: bool,
+}
+
+/// One gate's authenticated computation on `P`'s auth stream, sub-draws counted by `j`.
+pub(crate) struct GateMpc<'a> {
+    ctx: &'a SpdzLayerContext,
+    auth: &'a DrawRange,
+    k: u64,
+    j: u32,
+    pub(crate) zs: Vec<AuthShare3>,
+}
+
+impl<'a> GateMpc<'a> {
+    pub(crate) fn new(ctx: &'a SpdzLayerContext, auth: &'a DrawRange, k: u64) -> Self {
+        Self { ctx, auth, k, j: 0, zs: Vec::new() }
+    }
+
+    fn next(&mut self) -> u32 {
+        self.j += 1;
+        self.j - 1
+    }
+
+    /// The owner of `v` broadcasts `v - rho` against `P`'s `[rho]`.
+    pub(crate) fn input(&mut self, v: u64) -> AuthShare3 {
+        let j = self.next();
+        let (rho_sh, rho) = self.ctx.dealer_auth_random_at(self.auth, b"dark-nonlin/bind/input", self.k, j);
+        rho_sh.add_public(fp61_sub(v, rho), self.ctx.alpha_shares())
+    }
+
+    fn public(&self, x: AuthShare3, c: u64) -> AuthShare3 {
+        x.add_public(c, self.ctx.alpha_shares())
+    }
+
+    /// Open `[y]` and record `[y] - y`.
+    fn open(&mut self, y: AuthShare3) -> u64 {
+        let v = fp61_add(fp61_add(y.val[0], y.val[1]), y.val[2]);
+        self.zs.push(self.public(y, fp61_neg(v)));
+        v
+    }
+
+    /// Record `[z]` as a zero check; `true` iff it opens to `0`.
+    pub(crate) fn zero_check(&mut self, z: AuthShare3) -> bool {
+        let v = fp61_add(fp61_add(z.val[0], z.val[1]), z.val[2]);
+        self.zs.push(z);
+        v == 0
+    }
+
+    /// `[x y]` with a `P`-dealt Beaver triple.
+    pub(crate) fn mul(&mut self, x: AuthShare3, y: AuthShare3) -> AuthShare3 {
+        let j = self.next();
+        let (a, av) = self.ctx.dealer_auth_random_at(self.auth, b"dark-nonlin/bind/triple-a", self.k, j);
+        let (b, bv) = self.ctx.dealer_auth_random_at(self.auth, b"dark-nonlin/bind/triple-b", self.k, j);
+        let c = self.ctx.dealer_auth_at(self.auth, b"dark-nonlin/bind/triple-c", self.k, j, fp61_mul(av, bv));
+        let d = self.open(x.sub(a));
+        let e = self.open(y.sub(b));
+        let z = c.add(b.scale(d)).add(a.scale(e));
+        self.public(z, fp61_mul(d, e))
+    }
+
+    /// `b^2 = b` with a `P`-dealt square tuple; `true` iff the zero check opens to `0`.
+    pub(crate) fn square_check(&mut self, b: AuthShare3) -> bool {
+        let j = self.next();
+        let (a, av) = self.ctx.dealer_auth_random_at(self.auth, b"dark-nonlin/bind/square-a", self.k, j);
+        let a2 = self.ctx.dealer_auth_at(self.auth, b"dark-nonlin/bind/square-a2", self.k, j, fp61_mul(av, av));
+        let e = self.open(b.sub(a));
+        let b2 = self.public(a2.add(a.scale(fp61_add(e, e))), fp61_mul(e, e));
+        self.zero_check(b2.sub(b))
+    }
+}
+
+/// The key dealer's mask-side state of one gate after steps 1-4, waiting for the evaluators' `A` inputs.
+pub(crate) struct BindPrep {
+    k: u64,
+    j: u32,
+    zs: Vec<AuthShare3>,
+    w: Vec<AuthShare3>,
+    flags: BindFlags,
+}
+
+/// `omega_K^{-2^t} = (omega_K^{K-1})^{2^t}` for `t < k_bits`.
+pub fn omega_inv_pow2(k_bits: usize) -> Vec<u64> {
+    let nu = fp61_pow(fp61_root_of_unity(k_bits), (1u64 << k_bits) - 1);
+    let mut out = Vec::with_capacity(k_bits);
+    let mut x = nu;
+    for _ in 0..k_bits {
+        out.push(x);
+        x = fp61_mul(x, x);
+    }
+    out
+}
+
+/// The field values `c` inputs as bits `b_0..b_{R-1}, w_0, w_1` of `S = r_a + r_b + r_c`, and the `r_low` it
+/// builds a vector payload from. Honest unless a [`FaultInjection`] bit fault targets `gate`.
+pub(crate) fn dealer_bits(spec: &BindSpec, gate: usize, s: u64, r_low: u64, faults: &FaultInjection) -> (Vec<u64>, u64) {
+    let (r, f) = (spec.ring_bits(), spec.frac_bits);
+    let mut sv = s;
+    if faults.bits_follow_key {
+        if let Some((g, j)) = faults.shift_alpha {
+            if g == gate {
+                // Bits of `r_full - j 2^F (mod 2^R)`, the mask a key at `alpha + j` belongs to; wrap kept.
+                let mask = (1u64 << r) - 1;
+                let low = ((s & mask) + (1u64 << r) - (((j as u64) << f) & mask)) & mask;
+                sv = (s & !mask) | low;
+            }
+        }
+    }
+    let mut bits: Vec<u64> = (0..r + 2).map(|i| (sv >> i) & 1).collect();
+    let mut payload_r_low = r_low;
+    if let Some((g, i)) = faults.flip_bit {
+        if g == gate {
+            bits[i] ^= 1;
+        }
+    }
+    if let Some((g, j)) = faults.nonbit_shift {
+        if g == gate {
+            // Make `prod_t (1 + b_{F+t} (nu_t - 1))` equal `omega^{alpha + j}` by moving only `b_F` off {0, 1},
+            // and restore the tie through `b_0` (coefficient 1).
+            let nu0 = omega_inv_pow2(spec.k_bits)[0];
+            let factor0 = if bits[f] == 1 { nu0 } else { 1 };
+            let target = fp61_mul(factor0, fp61_pow(fp61_root_of_unity(spec.k_bits), j as u64));
+            let inv = fp61_pow(fp61_sub(nu0, 1), crate::field61::P61 - 2);
+            let new_bf = fp61_mul(fp61_sub(target, 1), inv);
+            let delta = fp61_mul(fp61_sub(new_bf, bits[f]), 1u64 << f);
+            bits[f] = new_bf;
+            bits[0] = fp61_sub(bits[0], delta);
+            payload_r_low = fp61_sub(r_low, delta);
+        }
+    }
+    (bits, payload_r_low)
+}
+
+/// Steps 1-4 for one gate. `r_auth` and `carries` are the wires' authenticated mask parts and carries (in
+/// `[c, a, b]` order), `r_sum` the integer `r_a + r_b + r_c` the dealer used, `key_alpha` and `payload_r_low` the
+/// index and `r_low` of the keys it generated (used only by the legacy dealer-dealt `W`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bind_prepare(
+    ctx: &SpdzLayerContext, auth: &DrawRange, k: u64, spec: &BindSpec, gate: usize, faults: &FaultInjection,
+    r_auth: [AuthShare3; 3], carries: [AuthShare3; 3], r_sum: u64, r_low: u64, key_alpha: usize, payload_r_low: u64,
+) -> BindPrep {
+    let mut m = GateMpc::new(ctx, auth, k);
+    let l = spec.payload_len;
+    let mut flags = BindFlags::default();
+    if faults.legacy_dealer_w {
+        // 302a43b: `W_m` supplied by the key dealer, here as its own input matching the key it generated.
+        let w0 = fp61_pow(fp61_root_of_unity(spec.k_bits), key_alpha as u64);
+        let mut w = Vec::with_capacity(l);
+        let mut v = w0;
+        for _ in 0..l {
+            w.push(m.input(v));
+            v = fp61_mul(v, payload_r_low);
+        }
+        return BindPrep { k, j: m.j, zs: m.zs, w, flags };
+    }
+    let f = spec.frac_bits;
+    let (bits_v, _) = dealer_bits(spec, gate, r_sum, r_low, faults);
+    let bits: Vec<AuthShare3> = bits_v.iter().map(|&b| m.input(b)).collect();
+    if !faults.skip_square_check {
+        for &b in bits.iter().chain(carries.iter()) {
+            flags.square_failed |= !m.square_check(b);
+        }
+    }
+    if !faults.skip_mask_tie {
+        let mut acc = r_auth[0].add(r_auth[1]).add(r_auth[2]).scale(crate::field61::P61 - 1);
+        // `bits[R]`, `bits[R + 1]` are `w_0, w_1`: weight `2^i` throughout.
+        for (i, &b) in bits.iter().enumerate() {
+            acc = acc.add(b.scale(1u64 << i));
+        }
+        flags.tie_failed = !m.zero_check(acc);
+    }
+    let nus = omega_inv_pow2(spec.k_bits);
+    let factor = |m: &GateMpc, t: usize| bits[f + t].scale(fp61_sub(nus[t], 1)).add_public(1, m.ctx.alpha_shares());
+    let mut w0 = factor(&m, 0);
+    for t in 1..spec.k_bits {
+        let ft = factor(&m, t);
+        w0 = m.mul(w0, ft);
+    }
+    let mut w = vec![w0];
+    if l > 1 {
+        let rl = bits[1..f].iter().enumerate().fold(bits[0], |acc, (i, b)| acc.add(b.scale(1u64 << (i + 1))));
+        for _ in 1..l {
+            let prev = *w.last().unwrap();
+            w.push(m.mul(prev, rl));
+        }
+    }
+    BindPrep { k, j: m.j, zs: m.zs, w, flags }
+}
+
+/// Step 5: the evaluators input `A^{(m)}_a`, `A^{(m)}_b` (`a_shares[m]`); returns the gate's zero checks and flags.
+pub(crate) fn bind_finish(ctx: &SpdzLayerContext, auth: &DrawRange, prep: &BindPrep, a_shares: &[(u64, u64)], faults: &FaultInjection) -> (Vec<AuthShare3>, BindFlags) {
+    let mut m = GateMpc { ctx, auth, k: prep.k, j: prep.j, zs: prep.zs.clone() };
+    let mut flags = prep.flags;
+    assert_eq!(a_shares.len(), prep.w.len());
+    for (&(aa, ab), &w) in a_shares.iter().zip(&prep.w) {
+        let (ia, ib) = (m.input(aa), m.input(ab));
+        if !faults.skip_mask_binding {
+            flags.binding_failed |= !m.zero_check(ia.add(ib).sub(w));
+        }
+    }
+    (m.zs, flags)
+}

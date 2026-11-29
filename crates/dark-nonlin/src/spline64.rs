@@ -18,10 +18,12 @@
 
 use crate::dpf::{dpf_eval_full_batch4, dpf_eval_full_into, dpf_gen, DpfKey};
 use crate::field61::{fp61_add, fp61_dot_rot, fp61_from_i64, fp61_mul, fp61_reduce_u64, fp61_sub, P61};
+use crate::mask_bind::{BindFlags, BindPrep, BindSpec};
 use crate::prg::DrawRange;
 use crate::spline3pc::{
-    beaver_mul_2pc, blend_scalar_adjacent_leaf_slots, mask_binding_shares, omega_powers, run_gates, scalar_gate_residuals, wire_zero_check,
-    DealerTranscriptView, FaultInjection, PairSeeds, SpdzLayerContext, SplineError, SplineLayerResult, Wire,
+    beaver_mul_2pc, blend_scalar_adjacent_leaf_slots, gate_wires, omega_powers, run_gates, scalar_bind_finish, scalar_bind_prepare,
+    scalar_gate_challenges, scalar_one_hot_residual, DealerTranscriptView, FaultInjection, PairSeeds, SpdzLayerContext, SplineError,
+    SplineLayerResult, Wire, WireAuth,
 };
 
 pub const K64: usize = 64;
@@ -153,16 +155,21 @@ struct Prep {
     hat_x: u32,
     r_low: u64,
     view: DealerTranscriptView,
-    z: [crate::field61::AuthShare3; 3],
+    wa: [WireAuth; 3],
     tw: [u64; 3],
-    w_sh: [u64; 2],
+    bind: BindPrep,
 }
+
+const SPEC64: BindSpec = BindSpec { k_bits: BUCKET_BITS64, frac_bits: FRAC_BITS64, payload_len: 1 };
 
 fn prep_gate(ctx: &SpdzLayerContext, rng: &DrawRange, auth: &DrawRange, gate: usize, xs: &[u32; 3], faults: &FaultInjection) -> Prep {
     let g64 = gate as u64;
     let (c, a, b) = (gate % 3, (gate + 1) % 3, (gate + 2) % 3);
     let dm = rng.words::<2>(b"dark-nonlin/cspline64/dealer-mask", g64);
     let (r_a, r_b, r_c) = (dm[0] as u32 & RING_MASK64, (dm[0] >> 32) as u32 & RING_MASK64, dm[1] as u32 & RING_MASK64);
+    let mut xs = *xs;
+    let (x_c, r_c) = faults.own_share(gate, xs[c], r_c, FRAC_BITS64, RING_BITS64);
+    xs[c] = x_c;
     let r_full = r_a.wrapping_add(r_b).wrapping_add(r_c) & RING_MASK64;
     let r_top = (r_full >> FRAC_BITS64) as usize;
     let alpha_idx = faults.key_alpha(gate, (K64 - r_top) & (K64 - 1), K64);
@@ -181,7 +188,6 @@ fn prep_gate(ctx: &SpdzLayerContext, rng: &DrawRange, auth: &DrawRange, gate: us
         }
     }
     let tw = rng.fp61::<3>(b"dark-nonlin/cspline64/one-hot-tuple", g64);
-    let w_sh = mask_binding_shares(rng, b"dark-nonlin/cspline64/mask-bind-share", g64, BUCKET_BITS64, r_top);
 
     let u_c = (xs[c] + r_c) & RING_MASK64;
     let u_a_honest = (xs[a] + r_a) & RING_MASK64;
@@ -202,26 +208,29 @@ fn prep_gate(ctx: &SpdzLayerContext, rng: &DrawRange, auth: &DrawRange, gate: us
         Wire { party: a, x_p: xs[a], r_p: r_a, u_w: u_a_wire, s_bl: blinds[0] },
         Wire { party: b, x_p: xs[b], r_p: r_b, u_w: u_b, s_bl: blinds[1] },
     ];
-    let z = std::array::from_fn(|wi| {
-        let w = wires[wi];
-        let mut z = wire_zero_check(ctx, auth, 3 * g64 + wi as u64, w, RING_BITS64 as u32);
-        if w.party == a && faults.corrupt_eval_a_hide_clear && w.u_w != u_a_honest {
-            z.val[a] = fp61_add(z.val[a], fp61_sub(w.u_w as u64, u_a_honest as u64));
-        }
-        z
-    });
-    Prep { gate, roles: (c, a, b), k_a, k_b, hat_x, r_low, view, z, tw, w_sh }
+    let wa = gate_wires(ctx, auth, g64, &wires, RING_BITS64 as u32, a, u_a_honest, faults);
+    let bind = scalar_bind_prepare(ctx, auth, g64, &SPEC64, gate, faults, &wa, [r_c, r_a, r_b], alpha_idx);
+    Prep { gate, roles: (c, a, b), k_a, k_b, hat_x, r_low, view, wa, tw, bind }
 }
 
-type GateOut = ([u64; 3], DealerTranscriptView, [crate::field61::AuthShare3; 3], usize, u64, u64);
+type GateOut = ([u64; 3], DealerTranscriptView, Vec<crate::field61::AuthShare3>, usize, u64, BindFlags);
 
-#[allow(clippy::too_many_arguments)]
-fn finish_gate(
-    table: &SplineTable64Cubic, rng: &DrawRange, pairs: &PairSeeds, omega_pw: &[u64], p: Prep, vec_a: &[u64; K64], vec_b: &[u64; K64],
-) -> Result<GateOut, SplineError> {
+/// Per-chunk context of [`finish_gate`].
+struct Fin<'a> {
+    ctx: &'a SpdzLayerContext,
+    auth: &'a DrawRange,
+    rng: &'a DrawRange,
+    pairs: &'a PairSeeds,
+    omega_pw: &'a [u64],
+    faults: &'a FaultInjection,
+}
+
+fn finish_gate(table: &SplineTable64Cubic, f: &Fin, p: Prep, vec_a: &[u64; K64], vec_b: &[u64; K64]) -> Result<GateOut, SplineError> {
+    let (rng, pairs) = (f.rng, f.pairs);
     let g64 = p.gate as u64;
     let (c, a, b) = p.roles;
-    let (rz, rb) = scalar_gate_residuals(pairs.seed(c), g64, &p.k_a, &p.k_b, vec_a, vec_b, p.tw, omega_pw, p.w_sh);
+    let rz = scalar_one_hot_residual(&scalar_gate_challenges(pairs.seed(c), g64, &p.k_a, &p.k_b), vec_a, vec_b, p.tw);
+    let (zs, fl) = scalar_bind_finish(f.ctx, f.auth, &p.bind, &p.wa, vec_a, vec_b, f.omega_pw, f.faults);
     let hat_top = (p.hat_x >> FRAC_BITS64) as usize;
     let hl = (p.hat_x & ((1u32 << FRAC_BITS64) - 1)) as u64;
     let hat_top = hat_top & (K64 - 1);
@@ -249,7 +258,7 @@ fn finish_gate(
     y[c] = 0;
     y[a] = fp61_add(fp61_add(ca[0], p1a), fp61_add(p2a, p3a));
     y[b] = fp61_add(fp61_add(cb[0], p1b), fp61_add(p2b, p3b));
-    Ok((y, p.view, p.z, DPF_KEY_BYTES64, rz, rb))
+    Ok((y, p.view, zs, DPF_KEY_BYTES64, rz, fl))
 }
 
 /// 3-custodian 64-bucket cubic spline layer on `Z_{2^18}` input shares; `Fp61` output shares at `Q54`.
@@ -260,8 +269,9 @@ pub fn eval_cubic64_spline_layer_3pc(
     ctx: &mut SpdzLayerContext,
     faults: &FaultInjection,
 ) -> SplineLayerResult {
-    run_gates(x_shares.len(), ctx, !faults.skip_mask_binding, |ctx, rng, auth, pairs, lo, hi| {
+    run_gates(x_shares.len(), ctx, |ctx, rng, auth, pairs, lo, hi| {
         let omega_pw = omega_powers(BUCKET_BITS64);
+        let fin = Fin { ctx, auth, rng, pairs, omega_pw: &omega_pw, faults };
         let mut out = Vec::with_capacity(hi - lo);
         let mut g = lo;
         while g < hi {
@@ -270,15 +280,15 @@ pub fn eval_cubic64_spline_layer_3pc(
                 let p1 = prep_gate(ctx, rng, auth, g + 1, &x_shares[g + 1], faults);
                 let (mut va0, mut vb0, mut va1, mut vb1) = ([0u64; K64], [0u64; K64], [0u64; K64], [0u64; K64]);
                 dpf_eval_full_batch4([&p0.k_a, &p0.k_b, &p1.k_a, &p1.k_b], [&mut va0, &mut vb0, &mut va1, &mut vb1]);
-                out.push(finish_gate(table, rng, pairs, &omega_pw, p0, &va0, &vb0)?);
-                out.push(finish_gate(table, rng, pairs, &omega_pw, p1, &va1, &vb1)?);
+                out.push(finish_gate(table, &fin, p0, &va0, &vb0)?);
+                out.push(finish_gate(table, &fin, p1, &va1, &vb1)?);
                 g += 2;
             } else {
                 let p0 = prep_gate(ctx, rng, auth, g, &x_shares[g], faults);
                 let (mut va, mut vb) = ([0u64; K64], [0u64; K64]);
                 dpf_eval_full_into(&p0.k_a, &mut va);
                 dpf_eval_full_into(&p0.k_b, &mut vb);
-                out.push(finish_gate(table, rng, pairs, &omega_pw, p0, &va, &vb)?);
+                out.push(finish_gate(table, &fin, p0, &va, &vb)?);
                 g += 1;
             }
         }
