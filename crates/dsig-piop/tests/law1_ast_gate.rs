@@ -548,7 +548,7 @@ fn items(t: &[Tok]) -> Vec<Item> {
         let mut skip_where = |k: &mut usize| {
             if t.get(*k).is_some_and(|x| x.s == "where") {
                 let s = *k + 1;
-                while *k < t.len() && !["{", ";"].contains(&t[*k].s.as_str()) {
+                while *k < t.len() && !["{", ";", "="].contains(&t[*k].s.as_str()) {
                     *k += 1;
                 }
                 where_from = Some((s, *k));
@@ -745,6 +745,11 @@ fn shaped_items(its: &[Item], ctx: &Ctx) -> Vec<(String, usize, &'static str)> {
             ty.len() == 1 && INDEX_INTS.contains(&ty[0].as_str())
         })
         .map(|i| i.name.clone())
+        .chain(its.iter().filter(|i| matches!(i.kind, Kind::Alias)).filter(|i| {
+            // `type Ix = u32;`
+            let ty = &i.variants[0][0];
+            ty.len() == 1 && INDEX_INTS.contains(&ty[0].as_str())
+        }).map(|i| i.name.clone()))
         .collect();
     let one = |ty: &Vec<String>| -> Option<String> {
         let core: Vec<&String> = ty.iter().filter(|s| *s != "&" && !s.starts_with('\'') && *s != "mut" && *s != "pub").collect();
@@ -760,6 +765,13 @@ fn shaped_items(its: &[Item], ctx: &Ctx) -> Vec<(String, usize, &'static str)> {
             (idx(&v[0]) && fld(&v[1])) || (fld(&v[0]) && idx(&v[1]))
         })
         .map(|i| i.name.clone())
+        .chain(its.iter().filter(|i| matches!(i.kind, Kind::Alias)).filter_map(|i| {
+            // `type Term = (u32, Fp);`
+            let ty = &i.variants[0][0];
+            let pair = ty.len() == 5 && ty[0] == "(" && ty[2] == "," && ty[4] == ")";
+            let idx = |x: &String| INDEX_INTS.contains(&x.as_str()) || index_newtypes.contains(x);
+            (pair && idx(&ty[1]) && ctx.is_field(&ty[3], &i.generics)).then(|| i.name.clone())
+        }))
         .collect();
     let sh = Shapes { index_newtypes: index_newtypes.clone(), terms };
     // Sparse linear forms: an alias of one, or a struct holding one.
@@ -814,7 +826,12 @@ fn shaped_items(its: &[Item], ctx: &Ctx) -> Vec<(String, usize, &'static str)> {
                 out.push((it.name.clone(), it.line, "index-arena-expression-type"));
             }
         }
-        let row = it.variants.iter().any(|v| v.iter().filter(|ty| is_form(ty, &forms, ctx, g, &sh)).count() >= 3)
+        let index_pos = |ty: &Vec<String>| one(ty).is_some_and(|x| INDEX_INTS.contains(&x.as_str()) || index_newtypes.contains(&x));
+        let row = it.variants.iter().any(|v| {
+            let n = v.iter().filter(|ty| is_form(ty, &forms, ctx, g, &sh)).count();
+            // `a(w) · b(w) = c(w)`, or `a(w) · b(w) = w[out]`.
+            n >= 3 || (n == 2 && v.len() == 3 && v.iter().any(index_pos))
+        })
             || it.variants.iter().flatten().any(|ty| row_triple(ty, &forms, ctx, g, &sh));
         if row {
             out.push((it.name.clone(), it.line, "sparse-row-type"));
@@ -842,6 +859,13 @@ fn fixed_position_product(t: &[Tok], lo: usize, hi: usize, params: &[String]) ->
     let fixed = |s: &str| {
         is_num(s) || (is_ident(s) && s.chars().any(|c| c.is_ascii_uppercase()) && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
     };
+    // Aliases of a row parameter (`let r = w;`) are row parameters too.
+    let mut params: Vec<String> = params.to_vec();
+    for k in lo..hi.saturating_sub(4) {
+        if t[k].s == "let" && t[k + 2].s == "=" && params.contains(&t[k + 3].s) && t[k + 4].s == ";" {
+            params.push(t[k + 1].s.clone());
+        }
+    }
     let direct = |k: usize| k + 3 < hi && params.contains(&t[k].s) && t[k + 1].s == "[" && fixed(&t[k + 2].s) && t[k + 3].s == "]";
     let mut locals: Vec<&str> = Vec::new();
     for k in lo..hi {
@@ -865,7 +889,7 @@ fn fixed_position_product(t: &[Tok], lo: usize, hi: usize, params: &[String]) ->
     };
     (lo..hi).any(|k| {
         let Some(e) = factor(k) else { return false };
-        t.get(e).is_some_and(|x| x.s == "*") && factor(e + 1).is_some() && (read(k).is_some() || read(e + 1).is_some())
+        t.get(e).is_some_and(|x| x.s == "*") && factor(e + 1).is_some()
     })
 }
 
@@ -907,7 +931,29 @@ fn shaped_code(t: &[Tok], ctx: &Ctx, shaped: &[String], flag: &mut dyn FnMut(usi
             }
         }
     }
+    let raw = Shapes { index_newtypes: Vec::new(), terms: Vec::new() };
     for i in 0..t.len() {
+        // A raw A/B/C row type in a `let`, `const` or `static` ascription.
+        if ["let", "const", "static"].contains(&t[i].s.as_str()) {
+            let colon = (i + 1..t.len().min(i + 4)).find(|&j| t[j].s == ":");
+            if let Some(c) = colon {
+                let mut depth = 0i32;
+                let mut e = c + 1;
+                while e < t.len() {
+                    match t[e].s.as_str() {
+                        "<" | "(" | "[" => depth += 1,
+                        ">" | ")" | "]" => depth -= 1,
+                        "=" | ";" if depth <= 0 => break,
+                        _ => {}
+                    }
+                    e += 1;
+                }
+                let ty: Vec<String> = t[c + 1..e].iter().map(|x| x.s.clone()).collect();
+                if row_triple(&ty, &[], ctx, &[], &raw) {
+                    flag(t[i].line, "sparse-row-type");
+                }
+            }
+        }
         if t[i].s == "fn" && t.get(i + 1).is_some_and(|x| is_ident(&x.s)) {
             let mut k = i + 2;
             let mut generics = Vec::new();
@@ -922,12 +968,19 @@ fn shaped_code(t: &[Tok], ctx: &Ctx, shaped: &[String], flag: &mut dyn FnMut(usi
             let pe = close(t, k);
             let params = fn_params(t, k, pe);
             let body = (pe..t.len()).find(|&j| t[j].s == "{" || t[j].s == ";").unwrap_or(t.len());
+            let wh = (pe..body).find(|&j| t[j].s == "where");
             let ret: Vec<String> = if t.get(pe).is_some_and(|x| x.s == "->") {
-                let end = (pe + 1..body).find(|&j| t[j].s == "where").unwrap_or(body);
-                t[pe + 1..end].iter().map(|x| x.s.clone()).collect()
+                t[pe + 1..wh.unwrap_or(body)].iter().map(|x| x.s.clone()).collect()
             } else {
                 Vec::new()
             };
+            if let Some(w) = wh {
+                for (a, b) in split_top(t, w + 1, body) {
+                    if let Some(g) = generics.iter_mut().find(|g| g.0 == t[a].s) {
+                        g.1.extend(t[a + 1..b].iter().map(|x| x.s.clone()));
+                    }
+                }
+            }
             if ret.iter().any(|s| shaped.contains(s)) {
                 flag(t[i].line, "returns-constraint-value");
             }
@@ -966,7 +1019,7 @@ fn shaped_code(t: &[Tok], ctx: &Ctx, shaped: &[String], flag: &mut dyn FnMut(usi
         // Closure heads: `|..|` after a token that can precede an expression.
         if t[i].s == "|"
             && i > 0
-            && ["(", ",", "=", "{", ";", "move", "return", "=>", ":"].contains(&t[i - 1].s.as_str())
+            && ["(", "[", ",", "=", "{", ";", "move", "return", "=>", ":"].contains(&t[i - 1].s.as_str())
             && !t.get(i + 1).is_some_and(|x| x.s == "|")
         {
             let Some(pend) = (i + 1..t.len().min(i + 64)).find(|&j| t[j].s == "|") else { continue };
@@ -1210,19 +1263,21 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
         let transmute_ok = ex.ffi_transmute.contains(&path.as_str());
         let lines = lex(text);
         let toks = tokens(&lines);
-        // Line ranges where authoring rules are waived: allowlisted functions, and the test
-        // modules of engine fixtures.
+        // Line ranges where authoring rules are waived: allowlisted functions; and, for the
+        // gate-polynomial rules only, the test modules of engine fixtures.
         let mut waived: Vec<(usize, usize)> = Vec::new();
         for (name, a, b) in fn_ranges(&toks) {
             if ex.authoring.contains(&(path.as_str(), name.as_str())) {
                 waived.push((a, b));
             }
         }
-        if ex.fixtures.contains(&path.as_str()) {
-            waived.extend(test_modules(&toks));
-        }
+        let fixture = if ex.fixtures.contains(&path.as_str()) { test_modules(&toks) } else { Vec::new() };
         let mut flag = |line: usize, rule: &'static str| {
-            if AUTHORING_RULES.contains(&rule) && (home || waived.iter().any(|&(a, b)| a <= line && line <= b)) {
+            let inside = |r: &[(usize, usize)]| r.iter().any(|&(a, b)| a <= line && line <= b);
+            if AUTHORING_RULES.contains(&rule) && (home || inside(&waived)) {
+                return;
+            }
+            if rule.starts_with("gate-polynomial") && inside(&fixture) {
                 return;
             }
             let v = Violation { path: path.clone(), line: line + 1, rule };
@@ -1233,11 +1288,20 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
         let file_code: String = lines.iter().map(|l| l.code.as_str()).collect::<Vec<_>>().join("\n");
         // IR aliases (`use ..::ir::Expr as Shape;`, `type Shape = Expr;`) are IR types here too.
         let mut ir = ir.clone();
-        for k in 0..toks.len() {
-            let renamed = toks[k].s == "as" && k > 0 && ir.contains(&toks[k - 1].s);
-            let aliased = toks[k].s == "type" && toks.get(k + 2).is_some_and(|x| x.s == "=") && toks.get(k + 3).is_some_and(|x| ir.contains(&x.s));
-            if let Some(n) = toks.get(k + 1).filter(|_| renamed || aliased).filter(|x| is_ident(&x.s)) {
-                ir.push(n.s.clone());
+        loop {
+            let before = ir.len();
+            for k in 0..toks.len() {
+                let renamed = toks[k].s == "as" && k > 0 && ir.contains(&toks[k - 1].s);
+                // `type Y = X;` or `type Y = a::b::X;`
+                let aliased = toks[k].s == "type"
+                    && toks.get(k + 2).is_some_and(|x| x.s == "=")
+                    && toks.get(path_end(&toks, k + 3)).is_some_and(|x| ir.contains(&x.s));
+                if let Some(n) = toks.get(k + 1).filter(|_| renamed || aliased).filter(|x| is_ident(&x.s) && !ir.contains(&x.s)) {
+                    ir.push(n.s.clone());
+                }
+            }
+            if ir.len() == before {
+                break;
             }
         }
         if !home {
@@ -1246,7 +1310,18 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
                     flag(line, rule);
                 }
             }
-            shaped_code(&toks, &ctx, &visible(&shaped, path, &uses(&toks, path.split('/').next().unwrap_or(""))), &mut flag);
+            let mut seen = visible(&shaped, path, &uses(&toks, path.split('/').next().unwrap_or("")));
+            // `use ..::OpenHypergraph as G;` and `type G = OpenHypergraph;` name a shaped type too.
+            for k in 1..toks.len().saturating_sub(1) {
+                let renamed = toks[k].s == "as" && seen.contains(&toks[k - 1].s);
+                let aliased = toks[k].s == "type"
+                    && toks.get(k + 2).is_some_and(|x| x.s == "=")
+                    && toks.get(path_end(&toks, k + 3)).is_some_and(|x| seen.contains(&x.s));
+                if let Some(n) = toks.get(k + 1).filter(|x| (renamed || aliased) && is_ident(&x.s) && !seen.contains(&x.s)) {
+                    seen.push(n.s.clone());
+                }
+            }
+            shaped_code(&toks, &ctx, &seen, &mut flag);
         }
         if !home && file_code.contains("from_canonical_dcbor") {
             // A `Cbor::Map(..)`/`Cbor::Array(..)` value expression (not a pattern) in a file that
@@ -1573,8 +1648,10 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
         let mut ex = real.clone();
         let (removed, ty) = ex.values.remove(k);
         let v = added(&files, &base, &ex);
+        let (_, text) = files.iter().find(|(f, _)| f == removed).unwrap();
+        let at: Vec<usize> = fn_ranges(&tokens(&lex(text))).into_iter().filter(|(n, _, _)| n == ty).map(|(_, a, _)| a + 1).collect();
         assert!(
-            v.iter().any(|x| x.path == removed && x.rule == "recursive-expression-type"),
+            v.iter().any(|x| x.path == removed && x.rule == "recursive-expression-type" && at.contains(&x.line)),
             "{removed}::{ty} is a value type but is not constraint-shaped: {v:?}"
         );
     }
@@ -1748,6 +1825,15 @@ fn shape_teeth_bite_where_names_do_not() {
         ("struct Form { k: Fp, t: Vec<(u32, Fp)> }\nstruct Triple { x: Form, y: Form, z: Form }\nstruct Book { r: Vec<Triple> }\nfn put(b: &mut Book, x: Form) {}", "mutates-constraint-value", 4),
         ("struct Form { k: Fp, t: Vec<(u32, Fp)> }\nstruct Triple { x: Form, y: Form, z: Form }\nstruct Book { r: Vec<Triple> }\nimpl Book { fn put(&mut self, x: Form) {} }", "mutates-constraint-value", 4),
         ("struct Form { k: Fp, t: Vec<(u32, Fp)> }\nstruct Triple([Form; 3]);\nstruct Book { r: Vec<Triple> }\nfn fresh() -> Book { todo() }", "returns-constraint-value", 4),
+        ("struct Bin { l: Box<E>, r: Box<E> }\nenum E { Lit(Fp), Add(Bin), Mul(Bin) }", "recursive-expression-type", 2),
+        ("enum Op { Add, Mul }\nenum E { Lit(Fp), App(Op, Box<E>, Box<E>) }", "recursive-expression-type", 2),
+        ("type Term = (u32, Fp);\nstruct Lin { terms: Vec<Term> }\nstruct Row { a: Lin, b: Lin, c: Lin }", "sparse-row-type", 3),
+        ("struct Lin { terms: Vec<(u32, Fp)> }\nstruct Mul { a: Lin, b: Lin, out: u32 }", "sparse-row-type", 2),
+        ("fn rows() {\n    let mut rows: Vec<(Vec<(usize, Fp)>, Vec<(usize, Fp)>, Vec<(usize, Fp)>)> = Vec::new();\n}", "sparse-row-type", 2),
+        ("enum Node { K(Fp), Plus(usize, usize), Block(Vec<Node>) }", "recursive-expression-type", 1),
+        ("type Ix = u32;\nenum Node { K(Fp), Plus(Ix, Ix), Times(Ix, Ix) }", "index-arena-expression-type", 2),
+        ("type Row<F> where F: Field = (Vec<(usize, F)>, Vec<(usize, F)>, Vec<(usize, F)>);", "sparse-row-type", 1),
+        ("use dsig_hypergraph::open_hypergraph::OpenHypergraph as G;\nfn fresh() -> G { todo() }", "returns-constraint-value", 2),
         // A builder used locally, never crossing a signature.
         ("struct Form { t: Vec<(u32, Fp)> }\nstruct Triple { x: Form, y: Form, z: Form }\nfn go() { let r = Triple { x: f(), y: f(), z: f() }; prove(&r); }", "constructs-constraint-value", 3),
         ("use dsig_hypergraph::open_hypergraph::OpenHypergraph;\nfn go() { let h = OpenHypergraph::empty(); prove(&h); }", "constructs-constraint-value", 2),
@@ -1761,8 +1847,13 @@ fn shape_teeth_bite_where_names_do_not() {
         ("fn step(w: &[Ext5]) -> Ext5 { w[0] * w[1] - w[2] }", "gate-polynomial-fn", 1),
         ("fn step(w: &[Fp]) -> Fp { let a = w[0];\n a * w[1] }", "gate-polynomial-fn", 1),
         ("fn holds(w: &[Fp]) -> bool { w[0] * w[1] == w[2] }", "gate-polynomial-fn", 1),
+        ("fn fold(w: &[Fp]) -> Fp { (w[0] + w[1]) * (w[2] + w[3]) - w[4] }", "gate-polynomial-fn", 1),
+        ("fn fold(w: &[Fp]) -> Fp { let r = w; r[0] * r[1] - r[2] }", "gate-polynomial-fn", 1),
+        ("fn fold<F>(w: &[F]) -> F where F: Field { w[0] * w[1] }", "gate-polynomial-fn", 1),
+        ("fn f() { let all = [|w: &[Fp]| w[0] * w[1] - w[2]]; }", "gate-polynomial-closure", 1),
         // IR construction through a renaming import.
         ("use dsig_piop::ir::PolyGate as G;\nfn f() { let g = G::new(); }", "ir-constructed-outside-loader", 2),
+        ("type G = dsig_piop::ir::PolyGate;\nfn f() { let g = G::new(); }", "ir-constructed-outside-loader", 2),
         // A descriptor assembled as a dCBOR value and handed to the loader.
         (
             "use dsig_piop::dcbor::Cbor as V;\nfn f() { let d = V::Map(Vec::new()); let b = enc(&d); PiopDescriptor::from_canonical_dcbor(&b, &PIN); }",
