@@ -12,6 +12,8 @@
 //!   - Compact Matrix-LWE activations with offline key-weight hints and an enforced per-key sample cap (`compact_mlwe`).
 //!   - Five-plane `Q5` Matrix-LWE (`d_LWE = 2048`) for ternary-basis (`Ternary Bonsai` g128) weights: local signed
 //!     `H_1024` on shares, stacked projections, quotient-lift dual-prime settlement (`bonsai_ternary_pouw`).
+//!   - Actively secure share encryption and partial decryption for `Q5`: pair-derived key shares, co-held
+//!     components and fingerprint checks taken before decryption (`coheld5`).
 //!   - A Vulkan compute port of the fused K-loop miner over PTQ1_0 ternary weights, bit-exact with the CPU
 //!     miner, loaded through `dlopen` with no build-time dependency (`vulkan_miner`, `vulkan_ffi`).
 
@@ -22,6 +24,7 @@ pub mod c127_gpu;
 pub mod c127_cyclic_algebra;
 pub mod cbor;
 pub mod cheater;
+pub mod coheld5;
 pub mod compact_mlwe;
 pub mod crt;
 pub mod field;

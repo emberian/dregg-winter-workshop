@@ -5,7 +5,7 @@
 
 use crate::coheld::{BatchCtx, BodyShare, DecCtx, PartialDec};
 use crate::decrypt::{Release, RhoComponent};
-use crate::party::{ClientInput, ExplicitComponent};
+use crate::party::ClientInput;
 use crate::wf::{BilinearProof, KeygenProof, PublishedKeyShare};
 use crate::zq::Q5;
 use dark_pouw::xof::Digest;
@@ -344,19 +344,6 @@ pub fn key_share_from(b: &[u8]) -> Option<PublishedKeyShare> {
     (ks.owner < 3).then_some(ks)
 }
 
-pub fn component_bytes(c: &ExplicitComponent) -> Vec<u8> {
-    let mut e = Enc::default();
-    e.u8(c.owner as u8).q5s(&c.s).q5s(&c.e);
-    e.0
-}
-
-pub fn component_from(b: &[u8]) -> Option<ExplicitComponent> {
-    let mut d = Dec::new(b);
-    let c = ExplicitComponent { owner: d.u8()? as usize, s: d.q5s()?, e: d.q5s()? };
-    d.finish()?;
-    (c.owner < 3).then_some(c)
-}
-
 fn enc_batch(e: &mut Enc, c: &BatchCtx) {
     e.digest(&c.key_id).digest(&c.seed_a).u64(c.batch).u32(c.t);
 }
@@ -426,13 +413,13 @@ pub fn release_from(b: &[u8]) -> Option<Release> {
 
 pub fn client_input_bytes(c: &ClientInput) -> Vec<u8> {
     let mut e = Enc::default();
-    e.q5s(&c.own[0]).q5s(&c.own[1]).q5s(&c.held[0]).q5s(&c.held[1]);
+    e.q5s(&c.own).q5s(&c.held);
     e.0
 }
 
 pub fn client_input_from(b: &[u8]) -> Option<ClientInput> {
     let mut d = Dec::new(b);
-    let c = ClientInput { own: [d.q5s()?, d.q5s()?], held: [d.q5s()?, d.q5s()?] };
+    let c = ClientInput { own: d.q5s()?, held: d.q5s()? };
     d.finish()?;
     Some(c)
 }

@@ -13,28 +13,32 @@
 //!
 //! No step that depends on the plaintext happens before step 5, and steps 1 to 4 decide on data that is
 //! independent of it.
+//!
+//! **What the client learns.** The release opens the phase `Delta X W + E W + sum phi` to the client, not just
+//! `X W`. The flooding terms `phi` (six components, each uniform in `[-B, B]`) blur `E W` but cannot hide it
+//! statistically: smudging to `2^-kappa` needs `B >= 2^kappa |E W|`, while exact rounding needs
+//! `6 B + |E W| < Delta / 4 < Q5 / 4`, which for `kappa = 40` leaves no `|E W| >= 1`
+//! (`Hfhss.ActiveFhe.smudging_infeasible`). So this path gives the client noisy linear equations in the key
+//! (`A S W`, error `E W + sum phi`), and it is a test harness for the checks, not a private decryption. The
+//! 3-custodian pipeline (`bonsai27b_full_layer0_3proc`, Mode B) opens nothing noise-bearing: the custodians
+//! round the phase inside the MPC.
 
-use crate::coheld::{next, prev, BatchCtx, BodyShare, DecCtx, PartialDec};
-use crate::gate::{Checked, Policy, Reject};
-use crate::zq::{self, D_LWE5, H5, Q5};
+use crate::coheld::{self, next, prev, BatchCtx, BodyShare, DecCtx, PartialDec};
+use crate::gate::{strict_or_weakened, Checked, Policy, Reject};
+use crate::zq::{self, H5, Q5};
 use dark_pouw::bonsai_ternary_pouw::{IntWeight, Mlwe5Ct, DEC5_FAIL_LOG2_MAX, SAMPLE_CAP5};
-use dark_pouw::par::par_map;
+use dark_pouw::par::par_chunks_mut;
 use dark_pouw::proof_freivalds::{signed_operand_digest, Settled, SettledRelation};
 use dark_pouw::subring_ct_pt::JointRoundParams;
 use dark_pouw::xof::Digest;
 
-/// Rows of Matrix-LWE samples published under one key: the key shares' rows and every batch.
-#[derive(Debug)]
+/// Rows of Matrix-LWE samples published under one key.
+#[derive(Debug, Default)]
 pub struct SampleBudget {
     used: u64,
 }
 
 impl SampleBudget {
-    /// A fresh key has already spent [`crate::wf::KEY_ROWS`] rows on its published key shares.
-    pub fn after_keygen() -> Self {
-        Self { used: crate::wf::KEY_ROWS as u64 }
-    }
-
     pub fn charge(&mut self, rows: usize) -> Result<(), Reject> {
         let n = self.used.checked_add(rows as u64).filter(|&n| n <= SAMPLE_CAP5).ok_or(Reject::SampleBudget)?;
         self.used = n;
@@ -44,14 +48,6 @@ impl SampleBudget {
     pub fn used(&self) -> u64 {
         self.used
     }
-}
-
-/// Bernstein bound (`log2`) on `Pr[|sum_k w_k e_k| >= tau]` for the six-component noise of a ciphertext:
-/// independent zero-mean `e_k` with `Var(e) = 3/4`, `|e| <= 6`.
-pub fn noise_tail_log2(l2sq: u64, wmax: u32, tau: f64) -> f64 {
-    let v = 0.75 * l2sq as f64;
-    let b = 6.0 * wmax as f64;
-    1.0 - tau * tau / (2.0 * (v + b * tau / 3.0)) / std::f64::consts::LN_2
 }
 
 /// Rounding parameters with room for the flooding terms: decryption is exact while
@@ -75,7 +71,7 @@ impl ActivePlan {
                 continue;
             }
             let tau = (quarter - 1 - 6 * flood_bound) as f64;
-            let fail = noise_tail_log2(w.col_l2sq_max, w.wmax, tau) + (entries.max(1) as f64).log2();
+            let fail = coheld::noise_tail_log2(w.col_l2sq_max, w.wmax, tau) + (entries.max(1) as f64).log2();
             if fail <= DEC5_FAIL_LOG2_MAX {
                 let delta = 1u64 << db;
                 let window = (H5 - delta / 2) / delta;
@@ -90,33 +86,6 @@ impl ActivePlan {
         }
         None
     }
-}
-
-/// Offline hint `U_p = S_p W` (`D_LWE5 x N`).
-pub fn hint(s: &[i8], w: &IntWeight) -> Vec<i32> {
-    let (k, n) = (w.k, w.n);
-    assert_eq!(s.len(), D_LWE5 * k);
-    assert!((k as u64) * 127 < 1 << 31);
-    par_map(D_LWE5, |d| {
-        let mut row = vec![0i32; n];
-        for kk in 0..k {
-            let sv = s[d * k + kk] as i32;
-            if sv != 0 {
-                for (r, &x) in row.iter_mut().zip(&w.w[kk * n..(kk + 1) * n]) {
-                    *r += sv * x as i32;
-                }
-            }
-        }
-        row
-    })
-    .concat()
-}
-
-fn strict_or_weakened<T>(policy: &Policy, items: &[&Checked<T>]) -> Result<(), Reject> {
-    if policy.is_strict() && items.iter().any(|c| !c.is_strict()) {
-        return Err(Reject::WeakenedCheck);
-    }
-    Ok(())
 }
 
 /// The ciphertext of a batch from a custodian's own body share and the two it checked.
@@ -160,6 +129,23 @@ pub struct Release {
     pub rho: Vec<RhoComponent>,
 }
 
+/// The miner's product for a ciphertext, settled unless the verifier runs without the settlement check.
+pub struct Product {
+    y5: Vec<i64>,
+    settled: Option<Settled<Vec<i64>>>,
+}
+
+impl Product {
+    pub fn settled(s: Settled<Vec<i64>>) -> Self {
+        Self { y5: s.value().clone(), settled: Some(s) }
+    }
+
+    /// The miner's word, for a verifier with `Policy::settle` off.
+    pub fn unsettled(y5: Vec<i64>) -> Self {
+        Self { y5, settled: None }
+    }
+}
+
 /// Releases a custodian's mask components. Requires the settled product of this very ciphertext and
 /// weight, and both peers' partial decryptions as checked values for this very decryption.
 #[allow(clippy::too_many_arguments)]
@@ -169,16 +155,25 @@ pub fn release(
     ctx: &DecCtx,
     plan: &ActivePlan,
     n: usize,
-    settled: &Settled<Vec<i64>>,
+    product: &Product,
     own: &PartialDec,
     others: [&Checked<PartialDec>; 2],
     rho: Vec<RhoComponent>,
 ) -> Result<Release, Reject> {
     strict_or_weakened(policy, &others)?;
     let t = ctx.batch.t;
-    let st = settled.statement();
-    if st.relation != SettledRelation::Q5Lift || st.m != t || st.n != n || st.a_abs_max != H5 || st.a_digest != ctx.ct_digest || st.w_digest != ctx.w_digest {
-        return Err(Reject::Settlement);
+    match &product.settled {
+        Some(s) => {
+            let st = s.statement();
+            if st.relation != SettledRelation::Q5Lift || st.m != t || st.n != n || st.a_abs_max != H5 || st.a_digest != ctx.ct_digest || st.w_digest != ctx.w_digest {
+                return Err(Reject::Settlement);
+            }
+        }
+        None if policy.settle => return Err(Reject::Settlement),
+        None => {}
+    }
+    if product.y5.len() != t * n {
+        return Err(Reject::Shape);
     }
     let (a, b) = (others[0].value(), others[1].value());
     let mut owners = [own.owner, a.owner, b.owner];
@@ -194,8 +189,8 @@ pub fn release(
         return Err(Reject::Shape);
     }
     let offset = plan.jr.offset() % Q5;
-    let v_pub = settled
-        .value()
+    let v_pub = product
+        .y5
         .iter()
         .enumerate()
         .map(|(i, &y)| zq::add(zq::add(zq::from_i64(y), offset), zq::add(own.d[i], zq::add(a.d[i], b.d[i]))))
@@ -231,19 +226,28 @@ pub fn client_open(plan: &ActivePlan, n: usize, releases: &[Release; 3]) -> Resu
     Ok(phase.iter().map(|&v| (v >> jr.delta_bits) as i64 - jr.m_bias as i64).collect())
 }
 
-/// Client side of the input: six uniform components of `x` (`[owner][0]` for `next(owner)`, `[owner][1]`
-/// for `prev(owner)`) summing to `x mod Q5`.
-pub fn client_split(x: &[i64], seed: &Digest) -> [[Vec<u64>; 2]; 3] {
-    let mut out: [[Vec<u64>; 2]; 3] =
-        std::array::from_fn(|p| std::array::from_fn(|c| zq::uniform_rows(seed, b"fhe-active/client-split", &[p as u64, c as u64], 1, x.len())));
-    let last = x
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let others = (0..5).fold(0u64, |s, j| zq::add(s, out[j / 2][j % 2][i]));
-            zq::sub(zq::from_i64(v), others)
-        })
-        .collect();
-    out[2][1] = last;
+/// Client side of the input: three uniform components of `x` summing to `x mod Q5`. Component `p` is custodian
+/// `p`'s message share and is also handed to `next(p)`, its co-holder.
+pub fn client_split(x: &[i64], seed: &Digest) -> [Vec<u64>; 3] {
+    let mut out: [Vec<u64>; 3] = std::array::from_fn(|p| zq::uniform_rows(seed, b"fhe-active/client-split", &[p as u64], 1, x.len()));
+    out[2] = x.iter().enumerate().map(|(i, &v)| zq::sub(zq::sub(zq::from_i64(v), out[0][i]), out[1][i])).collect();
     out
+}
+
+/// Flooding component `phi` of `owner`'s partial decryption, uniform in `[-bound, bound]`, from a pair seed.
+pub fn flood_component(pair_seed: &Digest, ctx: &DecCtx, owner: usize, n: usize, bound: u64) -> Vec<i64> {
+    let mut phi = vec![0i64; ctx.batch.t * n];
+    let scope = ctx.digest();
+    par_chunks_mut(&mut phi, n.max(1), |r, row| {
+        let mut st = zq::stream(pair_seed, b"fhe-active/phi", &[u64::from_le_bytes(scope[..8].try_into().unwrap()), owner as u64, r as u64]);
+        for v in row {
+            *v = st.next_below(2 * bound + 1) as i64 - bound as i64;
+        }
+    });
+    phi
+}
+
+/// `rho + phi mod Q5`: one co-held component of the client-path mask.
+pub fn masked_flood(rho: &[u64], phi: &[i64]) -> Vec<u64> {
+    rho.iter().zip(phi).map(|(&r, &f)| zq::add(r, zq::from_i64(f))).collect()
 }
