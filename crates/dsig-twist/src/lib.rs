@@ -18,12 +18,16 @@ mod params;
 mod protocol;
 mod sumcheck;
 mod witness;
+pub mod zk;
 
 pub use params::{ColumnClaim, ColumnId, Init, LANE_VARS, MAX_DIGIT_BITS, TwistError, TwistParams};
 pub use protocol::{TwistProof, claim_holds, prove, verify};
 pub use witness::{Cycle, Op, TwistWitness};
+pub use zk::{ZkTwistProof, ZkWitness, mask_degrees, prove_zk, verify_zk, zk_claim_holds};
 
 #[cfg(test)]
 mod reference;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod zk_tests;
