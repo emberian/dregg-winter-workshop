@@ -95,6 +95,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-spine"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-field",
+ "dsig-keccak-gkr",
+ "dsig-piop",
+ "dsig-realcrypto",
+ "dsig-ring-switch",
+]
+
+[[package]]
 name = "dsig-vulkan"
 version = "0.1.0"
 dependencies = [
