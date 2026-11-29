@@ -48,6 +48,7 @@ import Dsig.Emit.Sha256Words
 import Dsig.Emit.Sha256CompressTable
 import Dsig.Emit.Sha256CompressRows
 import Dsig.Emit.Sha256CompressSound
+import Dsig.Emit.Sha256CompressTeeth
 import Dsig.Emit.Relations
 import Dsig.Emit.WotsMerkleWiring
 import Dsig.Emit.Kat
