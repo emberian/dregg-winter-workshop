@@ -61,7 +61,7 @@ pub mod coheld5;
 pub const STAT_BITS: u32 = 40;
 
 /// Additive error a deviating custodian injects in the malicious-custodian suite.
-pub const TAMPER_DELTA: u64 = 1 << 48;
+pub const TAMPER_DELTA: u64 = 1 << 8;
 
 #[inline]
 pub fn fp_from_i128(v: i128) -> u64 {
@@ -154,6 +154,8 @@ pub struct Checks {
     pub settle: bool,
     /// Mode B: the `Z_Q5` message components sum to the authenticated activation limbs.
     pub msg: bool,
+    /// Sender/receiver-labelled MAC-check digests (off: the old unlabelled digest, which a rushing peer can echo).
+    pub digest_labels: bool,
 }
 
 pub struct Party {
@@ -191,6 +193,8 @@ pub struct Party {
     pub dkg_ms: f64,
     /// Malicious-custodian test: deviate once at the first opportunity of this step class.
     pub tamper: Option<String>,
+    /// Malicious-custodian suite: wait for the peers' MAC-check digests and send them back (a rushing custodian).
+    pub echo_digests: bool,
     tamper_fired: bool,
 }
 
@@ -212,7 +216,7 @@ impl Party {
             dk,
             sig: [Vec::new(), Vec::new(), Vec::new()],
             flushes: 0,
-            checks: Checks { mac: true, sacrifice: true, dual: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true },
+            checks: Checks { mac: true, sacrifice: true, dual: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true, digest_labels: true },
             ggm: AesGgm::new(),
             one_hot_gates: 0,
             spline_gates: 0,
@@ -229,6 +233,7 @@ impl Party {
             dkg_ms: 0.0,
             tamper: None,
             tamper_fired: false,
+            echo_digests: false,
         }
     }
 
@@ -259,6 +264,12 @@ impl Party {
         Stream::new(&self.pair[j], label, call)
     }
 
+    /// This custodian's contribution `rho_p` to the client-input mask: private randomness from its own seed, drawn
+    /// once per run outside the call sequence.
+    pub fn input_mask_share(&self, n: usize) -> Vec<u64> {
+        Stream::new(&self.own, "client-input/rho", u64::MAX).fps(n)
+    }
+
     fn os(&self, label: &str, call: u64) -> Stream {
         Stream::new(&self.own, label, call)
     }
@@ -281,6 +292,12 @@ impl Party {
     /// This custodian's term of the global additive key split `Delta = sum_p Delta_{p+1}`.
     pub fn kappa(&self) -> u64 {
         self.dk[(self.id + 1) % 3]
+    }
+
+    /// `x + c` elementwise for a public vector `c`.
+    pub fn add_public_vec(&self, x: &Au, c: &[u64]) -> Au {
+        let k = self.kappa();
+        Au { v: x.v.iter().zip(c).map(|(&v, &ci)| if self.id == 0 { fp61_add(v, ci) } else { v }).collect(), m: x.m.iter().zip(c).map(|(&m, &ci)| fp61_add(m, fp61_mul(k, ci))).collect() }
     }
 
     /// `x + c` for a public `c`.
@@ -308,6 +325,16 @@ impl Party {
         }
     }
 
+    /// Record a value that must be zero (a polynomial check, a Freivalds row, a sacrifice relation) by its MAC shares.
+    /// Unlike [`Party::record`] it is not switched off by `--weaken mac`: each such check has its own flag, tested by
+    /// its caller, so weakening the MAC check of openings leaves the semantic checks in force.
+    pub(super) fn record_test(&mut self, d: usize, mw: &[u64]) {
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let other = if self.id == a { b } else { a };
+        let neg = self.id == b;
+        self.sig[other].extend(mw.iter().map(|&m| if neg { fp61_sub(0, m) } else { m }));
+    }
+
     /// Record this side's share of a sacrifice residual that must sum to zero over `a`, `b`.
     fn record_zero(&mut self, d: usize, z: u64) {
         self.sacrificed += 1;
@@ -324,31 +351,55 @@ impl Party {
         let me = self.id;
         let f = self.flushes;
         self.flushes += 1;
+        // v2 names sender and receiver, so the two sides of a pair send different digests of the same honest stream:
+        // a rushing peer that waits for this custodian's digest and echoes it back sends the wrong one, and producing
+        // the expected one needs this custodian's stream, which depends on the key part the peer lacks. v1 (both
+        // sides hash the same bytes) is kept only as the weakened checker the suite compares against.
+        let labelled = self.checks.digest_labels;
+        let digest = |from_id: usize, to_id: usize, stream: &[u64]| -> [u8; 32] {
+            let mut inp = Vec::with_capacity(48 + 8 * stream.len());
+            if labelled {
+                inp.extend_from_slice(b"bonsai3proc/mac-check/v2");
+                inp.extend_from_slice(&[from_id as u8, to_id as u8]);
+            } else {
+                inp.extend_from_slice(b"bonsai3proc/mac-check/v1");
+                inp.extend_from_slice(&[from_id.min(to_id) as u8, from_id.max(to_id) as u8]);
+            }
+            inp.extend_from_slice(&f.to_le_bytes());
+            inp.extend_from_slice(&(stream.len() as u64).to_le_bytes());
+            inp.extend_from_slice(&enc_u64(stream));
+            let mut h = [0u8; 32];
+            turboshake128(&inp, 0x1F, &mut h);
+            h
+        };
         let mut sends = Vec::new();
         let mut from = Vec::new();
-        let mut mine = Vec::new();
+        let mut expect = Vec::new();
         for j in 0..3 {
             if j == me || self.sig[j].is_empty() {
                 continue;
             }
-            let mut inp = Vec::with_capacity(48 + 8 * self.sig[j].len());
-            inp.extend_from_slice(b"bonsai3proc/mac-check/v1");
-            inp.extend_from_slice(&[me.min(j) as u8, me.max(j) as u8]);
-            inp.extend_from_slice(&f.to_le_bytes());
-            inp.extend_from_slice(&(self.sig[j].len() as u64).to_le_bytes());
-            inp.extend_from_slice(&enc_u64(&self.sig[j]));
-            let mut h = [0u8; 32];
-            turboshake128(&inp, 0x1F, &mut h);
-            sends.push((j, h.to_vec()));
+            sends.push((j, digest(me, j, &self.sig[j]).to_vec()));
             from.push(j);
-            mine.push(h);
+            expect.push(digest(j, me, &self.sig[j]));
             self.sig[j].clear();
         }
         if sends.is_empty() {
             return;
         }
-        let theirs = self.net.exchange(sends, &from, Traffic::Online);
-        for ((j, h), t) in from.iter().zip(&mine).zip(&theirs) {
+        let theirs = if self.echo_digests {
+            // Rushing custodian (malicious-custodian suite): receive the peers' digests first and send them back.
+            let got = self.net.exchange(Vec::new(), &from, Traffic::Online);
+            self.net.exchange(from.iter().zip(&got).map(|(&j, g)| (j, g.clone())).collect(), &[], Traffic::Online);
+            got
+        } else {
+            self.net.exchange(sends, &from, Traffic::Online)
+        };
+        if self.echo_digests {
+            // The rushing custodian does not abort itself.
+            return;
+        }
+        for ((j, h), t) in from.iter().zip(&expect).zip(&theirs) {
             assert_eq!(&h[..], &t[..], "custodian {me}: MAC check with custodian {j} failed (stage {}, flush {f})", self.net.stage);
         }
     }

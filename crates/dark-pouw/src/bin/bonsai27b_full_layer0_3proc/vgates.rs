@@ -17,9 +17,11 @@
 //! ## Dual dealers ([`Party::trunc_v`], [`Party::spline_v`])
 //! Each gate runs twice, with dealers `d` and `d + 1`. A corrupt custodian deals at most one of the two runs and is
 //! an evaluator in the other, where an honest dealer makes its output correct. Truncation outputs may differ by the
-//! carry `c`, so `delta = y_1 - y_2` is checked to satisfy `delta^3 = delta` ([`Party::poly_check`]); spline outputs
-//! are a deterministic function of the authenticated input, so `y_1 - y_2` is zero-tested.
-//! A corrupt dealer therefore moves a truncation by at most one unit beyond the honest carry, and a spline not at all.
+//! carry `c`, so `delta = y_1 - y_2` is checked to satisfy `delta^3 = delta` ([`Party::poly_check`]). Each spline run
+//! evaluates bucket `b` or `b + 1` of the input (depending on its own mask), so `|y_1 - y_2|` is range-checked against
+//! the table's adjacent-bucket discrepancy `dmax` ([`adjacent_discrepancy`]). A corrupt dealer therefore moves a
+//! truncation by at most one unit beyond the honest carry and a spline output by about `3 dmax`; the truncation's
+//! carry check also leaks, through whether it aborts, a predicate of the discarded low bits (selective failure, open).
 //!
 //! ## Polynomial checks ([`Party::poly_check`])
 //! `P(x) = prod_r (x - r) = 0` for public roots: the dealer deals an authenticated power tuple
@@ -183,7 +185,9 @@ impl Party {
 
     /// Field-linear truncation with dealer `d`: pair-held authenticated `floor((x + half)/2^s) + c`, `c in {0,1}`,
     /// for `|x| < 2^vb`. One online round.
-    pub(super) fn trunc_lin(&mut self, x: &Au, vb: u32, s: u32, half: bool, d: usize) -> Au {
+    /// `primary`: this run's output is the one the caller keeps (only it can carry the suite's `trunc_dealer` deviation,
+    /// so a weakened run without the dual check shows a corrupted live value, not a corrupted discarded replica).
+    pub(super) fn trunc_lin(&mut self, x: &Au, vb: u32, s: u32, half: bool, d: usize, primary: bool) -> Au {
         let n = x.len();
         assert!(vb <= 58 && (1..=vb).contains(&s), "trunc_lin: vb {vb}, s {s}");
         let (c, d, a, b) = self.begin(Some(d));
@@ -202,7 +206,7 @@ impl Party {
                 fl.push(fp_from_i128(lo >> s));
                 fh.push(fp_from_i128((uu as i128) >> s));
             }
-            if self.fire("trunc_dealer") {
+            if primary && self.fire("trunc_dealer") {
                 // Wrong floors with consistent MACs: only the second dealer's run can see it.
                 fl[0] = fp61_add(fl[0], TAMPER_DELTA);
                 fh[0] = fp61_add(fh[0], TAMPER_DELTA);
@@ -254,8 +258,8 @@ impl Party {
     /// Pair-held by `d`'s evaluators. `dealer` fixes `d` (default: rotating).
     pub fn trunc_v(&mut self, x: &Au, vb: u32, s: u32, half: bool, dealer: Option<usize>) -> Au {
         let d1 = dealer.unwrap_or((self.call % 3) as usize);
-        let y1 = self.trunc_lin(x, vb, s, half, d1);
-        let y2 = self.trunc_lin(x, vb, s, half, (d1 + 1) % 3);
+        let y1 = self.trunc_lin(x, vb, s, half, d1, true);
+        let y2 = self.trunc_lin(x, vb, s, half, (d1 + 1) % 3, false);
         if self.checks.dual {
             // Dealer `d + 2` is neither truncation dealer: if it is corrupt, both runs are honest and `delta` is in
             // `{-1, 0, 1}` whatever the data, so a bad tuple can only cause an abort; no sacrifice is needed.
@@ -275,8 +279,7 @@ impl Party {
     pub(super) fn poly_check(&mut self, x: &Au, roots: &[i64], dealer: usize, sacrifice: bool, tclass: &str) {
         let y = self.poly_core(x, &root_poly(roots), dealer, sacrifice, tclass);
         if self.id != dealer {
-            let zeros = vec![0u64; y.len()];
-            self.record(dealer, &zeros, &y.m);
+            self.record_test(dealer, &y.m);
         }
     }
 
@@ -414,8 +417,7 @@ impl Party {
             }
         }
         if !sac.is_empty() {
-            let z2 = vec![0u64; sac.len()];
-            self.record(d, &z2, &sac);
+            self.record_test(d, &sac);
             self.sacrificed += sac.len() as u64;
         }
         Au { v: zv, m: zm }
@@ -435,8 +437,7 @@ impl Party {
             let md = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
             m = vadd(&m, &md);
         }
-        let zeros = vec![0u64; m.len()];
-        self.record(d, &zeros, &m);
+        self.record_test(d, &m);
     }
 
     /// Commit to a fresh coin seed (`H(seed)` to both peers). Returns this custodian's seed and all commitments.
@@ -492,8 +493,8 @@ impl Party {
 
     /// Verified truncation without the nested range check (used by [`Party::range_check`] itself).
     fn trunc_v_inner(&mut self, x: &Au, vb: u32, s: u32, d1: usize) -> Au {
-        let y1 = self.trunc_lin(x, vb, s, false, d1);
-        let y2 = self.trunc_lin(x, vb, s, false, (d1 + 1) % 3);
+        let y1 = self.trunc_lin(x, vb, s, false, d1, true);
+        let y2 = self.trunc_lin(x, vb, s, false, (d1 + 1) % 3, false);
         if self.checks.dual {
             // Dealer `d + 2` is neither truncation dealer: if it is corrupt, both runs are honest and `delta` is in
             // `{-1, 0, 1}` whatever the data, so a bad tuple can only cause an abort; no sacrifice is needed.
@@ -692,8 +693,8 @@ impl Party {
         Au { v: yv, m: ym }
     }
 
-    /// Verified spline: input truncated to ticks by [`Party::trunc_v`], evaluated under dealers `d` and `d + 1`,
-    /// outputs zero-tested. Pair-held by `d`'s evaluators.
+    /// Verified spline: input truncated to ticks by [`Party::trunc_v`], evaluated under dealers `d` and `d + 1`, the
+    /// outputs' difference range-checked against the adjacent-bucket discrepancy. Pair-held by `d`'s evaluators.
     pub fn spline_v(&mut self, spec: &SplineSpec, x: &Au) -> Au {
         let t0 = &spec.tables[0];
         for t in spec.tables {
@@ -732,8 +733,8 @@ impl Party {
             let delta = Au { v: vsub(&y1.v, &y2.v), m: vsub(&y1.m, &y2.m) };
             let dd = self.add_const(&delta, dmax);
             self.range_check(&dd, k);
+            self.one_hot_gates += x.len() as u64;
         }
-        self.one_hot_gates += x.len() as u64;
         y1
     }
 
