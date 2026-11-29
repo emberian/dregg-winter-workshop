@@ -214,15 +214,20 @@ theorem lift_open27_bij (κ z : Int) (hz : 0 ≤ z ∧ z < 2 ^ 27) :
 theorem tooth_lift_open16_needs_top_bit :
     let x0 := liftX ((2 ^ 51 : Int) / 2 ^ 54) (0 / 2 ^ 54) (0 / 2 ^ 54)
     let x1 := liftX ((2 ^ 54 + 2 ^ 51 : Int) / 2 ^ 54) (0 / 2 ^ 54) (0 / 2 ^ 54)
+    (0 ≤ (2 ^ 51 : Int) ∧ (2 ^ 51 : Int) < p61) ∧ (0 ≤ (2 ^ 54 + 2 ^ 51 : Int) ∧ (2 ^ 54 + 2 ^ 51 : Int) < p61) ∧
+    (0 : Int) < p61 ∧
     (2 ^ 51 : Int) + 0 + 0 = 0 + 2 ^ 51 + 0 * p61 ∧
     (2 ^ 54 + 2 ^ 51 : Int) + 0 + 0 = 2 ^ 54 + 2 ^ 51 + 0 * p61 ∧
+    (-(29 * 2 ^ 54) - 3 ≤ (0 : Int) + 2 ^ 51 ∧ (0 : Int) + 2 ^ 51 ≤ 32 * 2 ^ 54 - 3) ∧
+    (-(29 * 2 ^ 54) - 3 ≤ (2 ^ 54 : Int) + 2 ^ 51 ∧ (2 ^ 54 : Int) + 2 ^ 51 ≤ 32 * 2 ^ 54 - 3) ∧
     x0 = 16384 ∧ x1 = 16900 ∧
     (∃ rl : Int, 0 ≤ rl ∧ rl < 2 ^ 15 ∧ (x0 + rl) % 2 ^ 16 = 16384) ∧
     ¬ ∃ rl : Int, 0 ≤ rl ∧ rl < 2 ^ 15 ∧ (x1 + rl) % 2 ^ 16 = 16384 := by
   intro x0 x1
   have h0 : x0 = 16384 := by decide
   have h1 : x1 = 16900 := by decide
-  refine ⟨by decide, by decide, h0, h1, ⟨0, by decide, by decide, by rw [h0]; decide⟩, ?_⟩
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, h0, h1,
+    ⟨0, by decide, by decide, by rw [h0]; decide⟩, ?_⟩
   rintro ⟨rl, hr0, hr1, h⟩
   rw [h1] at h
   omega
