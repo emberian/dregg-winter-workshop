@@ -90,12 +90,6 @@ theorem amgm_sqrt {s d L B r : K} (hs : 0 < s) (hd : 0 < d) (hL : 0 < L) (hB : 0
     (show (0 : K) ≤ s * s from Preorder.le_of_lt (OrderedRing.mul_pos hs hs))
   grind
 
-theorem le_of_mul_le_mul_left' {s a b : K} (hs : 0 < s) (h : s * a ≤ s * b) : a ≤ b := by
-  rcases LinearOrder.trichotomy a b with h' | h' | h'
-  · exact Preorder.le_of_lt h'
-  · rw [h']; exact Std.le_refl _
-  · have := OrderedRing.mul_lt_mul_of_pos_left h' hs; grind
-
 theorem mul_le_mul'' {a b c d : K} (ha : 0 ≤ a) (hab : a ≤ b) (hc : 0 ≤ c) (hcd : c ≤ d) :
     a * c ≤ b * d := by
   have h1 := OrderedRing.mul_le_mul_of_nonneg_left hcd ha

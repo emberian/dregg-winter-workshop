@@ -200,4 +200,117 @@ theorem primal_needs_beta (R : RealLog K) {P : LweParams} (C : CostModel) (hP : 
 
 end Field
 
+/-! ## An explicit attack point
+
+The other direction, used for teeth: `primalWitness P kannan m β` certifies that BKZ-`β` with `m`
+samples **does** satisfy the ADPS16 condition. After multiplying by `2 · 2β(β-1) · d`, the condition
+reads `B ≤ A` with
+
+  `A = 2β(β-1) (2 m log2 q + n (log2 σ_e² - log2 σ_s²) + [kannan] log2 σ_e²) + 4 d β W`,
+  `B = 2 d² W + 2β(β-1) d (log2 σ_e² + log2 β)`,   `W = 2β(β-1) log2 δ(β)`,
+
+and the test is `B.hi ≤ A.lo` on enclosures. -/
+
+def witnessA (P : LweParams) (kannan : Bool) (m β : Nat) : Iv :=
+  let D2 := 2 * β * (β - 1)
+  let d := P.n + m + 1
+  let a := (((ivLogQ P).smul (D2 * (2 * m))).add (((ivLogVarE P).sub (ivLogVarS P)).smul (D2 * P.n))).add
+    ((ivW β).smul (4 * d * β))
+  if kannan then a.add ((ivLogVarE P).smul D2) else a
+
+def witnessB (P : LweParams) (m β : Nat) : Iv :=
+  let D2 := 2 * β * (β - 1)
+  let d := P.n + m + 1
+  ((ivW β).smul (2 * d * d)).add (((ivLogVarE P).add (Iv.log2 β)).smul (D2 * d))
+
+/-- BKZ-`β` with `m` samples satisfies the ADPS16 condition. -/
+def primalWitness (P : LweParams) (kannan : Bool) (m β : Nat) : Bool :=
+  decide ((witnessB P m β).hi ≤ (witnessA P kannan m β).lo)
+
+section Field
+
+variable {K : Type} [Field K] [LE K] [LT K] [IsLinearOrder K] [LawfulOrderLT K] [OrderedRing K]
+
+theorem Iv.Encl.le_of_hi_le_lo {a b : Iv} {x y : K} (hb : b.Encl x) (ha : a.Encl y) (h : b.hi ≤ a.lo) :
+    x ≤ y := by
+  have hc := intCast_le' (K := K) h
+  apply le_of_mul_le_mul_left' (scale_pos (K := K))
+  have := hb.2; have := ha.1; grind
+
+theorem le_of_mul_le_mul_right'' {s a b : K} (hs : 0 < s) (h : a * s ≤ b * s) : a ≤ b := by
+  apply le_of_mul_le_mul_left' hs; grind
+
+/-- **Soundness of the witness test.** -/
+theorem primalWitness_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {m β : Nat}
+    (hβ : 2 ≤ β) (h : primalWitness P C.kannan m β = true) : Lattice.primalSucceeds R P C m β := by
+  simp only [primalWitness, decide_eq_true_eq] at h
+  have eW := ivW_encl R hβ
+  have eQ := ivLogQ_encl R hP
+  have eE := ivLogVarE_encl R hP
+  have eS := ivLogVarS_encl R hP
+  have eβ := Iv.Encl.log2 R (K := K) (a := β) (by omega)
+  have eB : (witnessB P m β).Encl
+      (((2 * (P.n + m + 1) * (P.n + m + 1) : Nat) : K) * (2 * (β : K) * ((β : K) - 1) * Lattice.logDelta R β)
+        + ((2 * β * (β - 1) * (P.n + m + 1) : Nat) : K) * (Lattice.logVarE R P + R.log2 (β : K))) :=
+    (eW.smul _).add ((eE.add eβ).smul _)
+  have eA0 := (((eQ.smul (2 * β * (β - 1) * (2 * m))).add ((eE.sub eS).smul (2 * β * (β - 1) * P.n))).add
+    (eW.smul (4 * (P.n + m + 1) * β)))
+  have eA : (witnessA P C.kannan m β).Encl
+      (((2 * β * (β - 1) * (2 * m) : Nat) : K) * R.log2 (P.q : K)
+        + ((2 * β * (β - 1) * P.n : Nat) : K) * (Lattice.logVarE R P - Lattice.logVarS R P)
+        + ((4 * (P.n + m + 1) * β : Nat) : K) * (2 * (β : K) * ((β : K) - 1) * Lattice.logDelta R β)
+        + (if C.kannan then ((2 * β * (β - 1) : Nat) : K) * Lattice.logVarE R P else 0)) := by
+    unfold witnessA
+    cases C.kannan
+    · simp only [Bool.false_eq_true, ite_false]
+      rw [show ∀ x : K, x + 0 = x from fun x => by grind]
+      exact eA0
+    · simpa using eA0.add (eE.smul (2 * β * (β - 1)))
+  have hle := eB.le_of_hi_le_lo eA h
+  have hb : (0 : K) < (β : K) := natCast_pos' (by omega)
+  have hb1 : (0 : K) < (β : K) - 1 := by
+    have := natCast_pos' (K := K) (a := β - 1) (by omega)
+    rwa [natCast_sub' (by omega), show ((1 : Nat) : K) = 1 by grind] at this
+  have hd : (0 : K) < (P.n : K) + (m : K) + 1 := by
+    have h1 : (0 : K) ≤ (P.n : K) := OrderedRing.natCast_nonneg
+    have h2 : (0 : K) ≤ (m : K) := OrderedRing.natCast_nonneg
+    grind
+  have hd0 : (P.n : K) + (m : K) + 1 ≠ 0 := by grind
+  simp only [Semiring.natCast_mul, Semiring.natCast_add, natCast_sub' (show 1 ≤ β by omega)] at hle
+  rw [show ((2 : Nat) : K) = 2 by grind, show ((1 : Nat) : K) = 1 by grind, show ((4 : Nat) : K) = 4 by grind]
+    at hle
+  unfold Lattice.primalSucceeds Lattice.primalLogVol
+  generalize hκ : (if C.kannan = true then 2 * (β : K) * ((β : K) - 1) * Lattice.logVarE R P else 0) = κ at hle
+  have hκ' : (if C.kannan = true then Lattice.logVarE R P / 2 else 0)
+      = κ / (2 * (2 * (β : K) * ((β : K) - 1))) := by
+    rw [← hκ]
+    have hb0 : (β : K) ≠ 0 := by grind
+    have hb10 : (β : K) - 1 ≠ 0 := by grind
+    cases C.kannan <;> simp <;> grind
+  rw [hκ']
+  have hs : (0 : K) < 2 * (2 * (β : K) * ((β : K) - 1)) * ((P.n : K) + (m : K) + 1) :=
+    OrderedRing.mul_pos (OrderedRing.mul_pos two_pos' (OrderedRing.mul_pos (OrderedRing.mul_pos two_pos' hb) hb1)) hd
+  apply le_of_mul_le_mul_right'' hs
+  have hb0 : (β : K) ≠ 0 := by grind
+  have hb10 : (β : K) - 1 ≠ 0 := by grind
+  generalize Lattice.logDelta R β = L at *
+  generalize Lattice.logVarE R P = lE at *
+  generalize Lattice.logVarS R P = lS at *
+  generalize R.log2 (P.q : K) = lq at *
+  generalize R.log2 (β : K) = lb at *
+  generalize (β : K) = b at *
+  generalize (m : K) = mm at *
+  generalize (P.n : K) = n at *
+  have e1 : (lE + lb) / 2 * (2 * (2 * b * (b - 1)) * (n + mm + 1))
+      = 2 * b * (b - 1) * (n + mm + 1) * (lE + lb) := by grind
+  have e2 : ((2 * b - (n + mm + 1)) * L + (mm * lq + n * ((lE - lS) / 2) + κ / (2 * (2 * b * (b - 1)))) / (n + mm + 1))
+        * (2 * (2 * b * (b - 1)) * (n + mm + 1))
+      = 2 * b * (b - 1) * (2 * mm) * lq + 2 * b * (b - 1) * n * (lE - lS) + 4 * (n + mm + 1) * b * (2 * b * (b - 1) * L)
+        + κ - 2 * (n + mm + 1) * (n + mm + 1) * (2 * b * (b - 1) * L) := by
+    grind
+  rw [e1, e2]
+  grind
+
+end Field
+
 end Hfhss.ConcreteSecurity
