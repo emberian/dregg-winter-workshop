@@ -149,7 +149,8 @@ The one-hot tables are never materialised; the prover works from the address dig
 ## 5. Soundness
 
 Mechanised in `lean/Dsig/Piop/Twist.lean`, `TwistSumcheck.lean`, `TwistMultilinear.lean`,
-`TwistZeroCheck.lean`, `TwistDigits.lean`, `TwistCycle.lean` and `TwistClosedForms.lean` (no Mathlib, no `sorry`, no added axioms).
+`TwistZeroCheck.lean`, `TwistDigits.lean`, `TwistCycle.lean`, `TwistClosedForms.lean`,
+`TwistNodes.lean` and `TwistFirstCycle.lean` (no Mathlib, no `sorry`, no added axioms).
 
 ### 5.1 The relation (proved)
 
@@ -259,6 +260,30 @@ Over any integral domain with decidable equality; the challenge set is any dupli
   Boolean address `k`, the sum that sum-check proves is `val k j - init k`, through
   `val_eq_valOrd_lt`.
 
+`TwistNodes.lean` (round messages as the Rust sends them, over any field, with nodes distinct,
+`n_0 = 0` and `n_1 = 1`; for `GF(2^64)` the node `i` is the element with bit pattern `i`):
+
+* `lagrangePoly_length`, `lagrangePoly_eval_node`, `lagrangePoly_eval`, `eval_eq_interpAt`: the
+  interpolant through `n >= 1` distinct nodes has at most `n` coefficients, takes the values at
+  the nodes, is unique, and `interpAt` (the formula of `interpolate_at`) is its evaluation.
+* `nodeRound_sound`: a non-empty message `[s(n_0), s(n_2), .., s(n_deg)]`, decoded as
+  `decode_round_evals` does (`s(n_1) = claim - s(n_0)`), interpolates to a polynomial that the
+  coefficient-form check accepts, with the node verifier's next claim.
+* `nodeRound_complete`: every polynomial the coefficient-form check accepts is sent by the
+  message of its values at the nodes, with the same next claim.
+* `scRunNodes_eq_scRun`, `sumcheck_sound_terms_nodes`: the node-value verifier against any
+  node-value strategy is the coefficient-form verifier against a derived strategy, so
+  `sumcheck_sound_terms` holds for it with the same bound.
+
+`TwistFirstCycle.lean` (the cycle rounds of the first sum-check, after the address rounds):
+
+* `twist_first_cycle_sumcheck_sound`: for tables `Val`, `ra_i`, `wa_i` on `tau` variables and
+  scalars `read`, `write`, `linR_i`, `linW_i` fixed before these rounds, the summand
+  `eq(r', j) ((read prod ra_i + write prod wa_i) Val + sum_i (linR_i ra_i + linW_i wa_i))` has
+  sum-check soundness at degree `d + 2` per round. `firstCycleTerms_evalMle` shows its final
+  value is the verifier's `eq_points(r', r_cycle) * (rw * val_eval + linear)`. `wideCoef` is
+  the verifier's one-hot coefficient `Z (g_1 + g_2 q + sum_t lambda_t x_t)`, link form included.
+
 ### 5.3 The Twist error bound
 
 `twistSchedule kappa tau d wide` lists, in the order `verify_mode` draws them, a flip bound for
@@ -294,8 +319,10 @@ function with these flip bounds into the `RatProb` inequality
 Proved end to end (no hypotheses beyond the statement): 5.1; the generic results of 5.2; the
 arithmetic of the schedule; the zero-check steps `twist_read_write_zero_check` and
 `twist_digit_zero_check`; the cycle sum-check without wide digits with the verifier's own
-final check, `twist_cycle_sumcheck_sound_lt`; and the identification of `eq_points` and
-`lt_points` with table extensions.
+final check, `twist_cycle_sumcheck_sound_lt`; the cycle rounds of the first sum-check with the
+verifier's final check, `twist_first_cycle_sumcheck_sound`; the identification of `eq_points`
+and `lt_points` with table extensions; and the equivalence of node-value and coefficient-form
+round messages, `sumcheck_sound_terms_nodes`.
 
 Assumed: `twist_rbr_sound` takes the state function of the whole protocol and its per-challenge
 flip bounds as hypotheses. It is the only place the schedule of 5.3 is used.
@@ -304,10 +331,13 @@ OPEN. The statement "the verifier accepts on more than `numerator * |S|^(n-1)` c
 tuples only if the trace is consistent" is **not** kernel-checked. Each remaining step has its
 generic tool proved; what is missing is the Twist-specific instantiation:
 
-1. Only the cycle sum-check without wide digits is instantiated. The first sum-check (tables
-   of `eq(r', .)`, the digit columns, `Val`, `Z_i`, `q_i` on `kappa + tau` variables with their
-   dependence flags, and the split of a cube sum over `(k, j)` into the sums of (R), (W)) and
-   the orthogonality terms of the second are not written as `Term` lists.
+1. Instantiated: the second sum-check without wide digits, and the cycle rounds of the first.
+   Not instantiated: the address rounds of the first sum-check (tables of `eq(r', .)`, the
+   digit columns, `Val`, `Z_i`, `q_i` and the link term on `kappa + tau` variables with their
+   dependence flags, and the split of its cube sum over `(k, j)` into the sums of (R), (W),
+   (S), (O) and the link), the orthogonality terms of the second sum-check, and the lane
+   reduction. The cycle-round theorem takes its claim as given; that it equals the address
+   rounds' output is part of item 4.
 2. Closed forms. `eq_points` and `lt_points` are done (5.2), in the general-characteristic form
    of `eq`; that the Rust's `1 + a + b` equals it when `1 + 1 = 0` is not proved. Still open:
    `lane_weight`, `init.eval`, and the Val-evaluation identity at non-Boolean points,
@@ -323,11 +353,14 @@ generic tool proved; what is missing is the Twist-specific instantiation:
    `orth_lhs`, `val_eval`, the digit evaluations) adversarial, chained through the three
    sum-checks and the lane reduction, and the final step that true output claims force the last
    oracle checks. `rbr_count` is the counting lemma it would plug into.
-5. The challenge field `GF(2^320)` has no `LawfulIntegralDomain` instance in Lean; everything is
-   stated for an arbitrary integral domain.
-6. The model's verifier checks a coefficient-list message against `s(0) + s(1) = claim`; the
-   Rust verifier receives values at nodes `0, 2, .., deg` and reconstructs `s(1)`. The
-   equivalence (interpolation) is not mechanised.
+5. The challenge field `GF(2^320)` has no field instance here; the lane `dsig-twist-gf` is
+   building it under `lean/Dsig/BinField/`. Everything is stated for an arbitrary integral
+   domain (field, for `TwistNodes.lean`).
+6. Round messages: done (`sumcheck_sound_terms_nodes`), with two modelling gaps. `interpAt` is
+   the Lagrange formula; the Rust evaluates it with prefix and suffix products and one batched
+   inversion, and that evaluation strategy is not proved equal. The Twist crate's
+   `next_claim` restores `s(1)` as `claim + s(0)`, equal to `claim - s(0)` only in
+   characteristic 2, which is not proved.
 7. No Law #1 descriptor: `PiopDescriptor` describes row constraints over `Fp61` tables and has
    no construct for a characteristic-2 sum-check over a virtual polynomial.
 
