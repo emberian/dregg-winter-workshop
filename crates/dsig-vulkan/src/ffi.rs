@@ -767,10 +767,7 @@ impl Engine {
         }
         check("vkCreateInstance", rc)?;
         let inst_fn = |n: *const c_char| unsafe { gipa(instance, n) };
-        let destroy_instance: PfnDestroyInstance = match unsafe { load_fn(inst_fn, c"vkDestroyInstance") } {
-            Ok(f) => f,
-            Err(e) => return Err(e),
-        };
+        let destroy_instance: PfnDestroyInstance = unsafe { load_fn(inst_fn, c"vkDestroyInstance") }?;
         let res = unsafe { Self::open_with_instance(lib, instance, destroy_instance, gipa, loader, spirv) };
         if res.is_err() {
             unsafe { destroy_instance(instance, null()) };
