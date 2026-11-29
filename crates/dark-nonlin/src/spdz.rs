@@ -92,6 +92,30 @@ impl SpdzLayerContext {
         (AuthShare3 { val: [r0, r1, r2], mac: [m0, m1, m2] }, rho)
     }
 
+    /// [`Self::dealer_auth`] on sub-draw `j` of index `k` (see [`DrawRange::fp61_at`]).
+    #[inline]
+    pub(crate) fn dealer_auth_at(&self, rng: &DrawRange, label: &'static [u8], k: u64, j: u32, dealer_value: u64) -> AuthShare3 {
+        let v = crate::field61::fp61_reduce_u64(dealer_value);
+        let st = rng.fp61_at::<12>(label, k, j);
+        let r2 = crate::field61::fp61_sub(v, crate::field61::fp61_add(st[0], st[1]));
+        let m0 = B61Ext5([st[2], st[3], st[4], st[5], st[6]]);
+        let m1 = B61Ext5([st[7], st[8], st[9], st[10], st[11]]);
+        let m2 = self.mac_key.scale_base(v).sub(m0).sub(m1);
+        AuthShare3 { val: [st[0], st[1], r2], mac: [m0, m1, m2] }
+    }
+
+    /// [`Self::dealer_auth_random`] on sub-draw `j` of index `k`.
+    #[inline]
+    pub(crate) fn dealer_auth_random_at(&self, rng: &DrawRange, label: &'static [u8], k: u64, j: u32) -> (AuthShare3, u64) {
+        let st = rng.fp61_at::<13>(label, k, j);
+        let rho = st[12];
+        let r2 = crate::field61::fp61_sub(rho, crate::field61::fp61_add(st[0], st[1]));
+        let m0 = B61Ext5([st[2], st[3], st[4], st[5], st[6]]);
+        let m1 = B61Ext5([st[7], st[8], st[9], st[10], st[11]]);
+        let m2 = self.mac_key.scale_base(rho).sub(m0).sub(m1);
+        (AuthShare3 { val: [st[0], st[1], r2], mac: [m0, m1, m2] }, rho)
+    }
+
     pub(crate) fn record_zero_checks(&mut self, zs: &[AuthShare3]) {
         self.zero_checks.extend_from_slice(zs);
     }
