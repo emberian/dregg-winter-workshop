@@ -757,6 +757,45 @@ theorem tooth_permuteR_rejects_wrong_output (w : Nat → Fp61)
       Guardrail.permuteKatInput by decide]
     exact Guardrail.permuteNat_kat
 
+/-- `u64` words as `(lo, hi)` limb pairs, flattened in the order `poseidon2::hash_u64s` absorbs
+    them. -/
+def pairsFlat {α : Type} : List (α × α) → List α
+  | [] => []
+  | (a, b) :: rest => a :: b :: pairsFlat rest
+
+theorem pairsFlat_map {α β : Type} (f : α → β) :
+    ∀ l : List (α × α), pairsFlat (l.map fun p => (f p.1, f p.2)) = (pairsFlat l).map f
+  | [] => rfl
+  | (a, b) :: rest => by simp only [List.map, pairsFlat, pairsFlat_map f rest]
+
+/-- `poseidon2::hash_u64s` before packing, on words given as limb pairs: the header is four
+    words `(tag, epoch[0], epoch[1], slot)`, the committed body length is the number of body
+    words. On `u32` limbs of `u64` words this is the Rust sponge; on arbitrary residues it is the
+    same field sponge. -/
+def sealWordsNat (hdr body : List (Nat × Nat)) : List Nat :=
+  sealStateNat (pairsFlat hdr) body.length (pairsFlat body)
+
+/-- The seal over word limb pairs. Unlike `Tape::enforce_seal`, which takes the permuted header
+    state as constants, the header permutation is rows here: the header limbs may then be public
+    wires (the epoch), so one tape serves every statement of a shape. -/
+def sealWordsR (hdr body : List (R1csLin × R1csLin)) (digest : List R1csLin) (b : TB) : TB :=
+  sealR (pairsFlat hdr) body.length (pairsFlat body) digest b
+
+theorem keeps_sealWordsR (hdr body : List (R1csLin × R1csLin)) (digest : List R1csLin) (b : TB) :
+    Keeps b (sealWordsR hdr body digest b) := keeps_sealR _ _ _ _ b
+
+/-- **The word seal is sound**: if every row holds, each digest limb `l < 6` evaluates to lane `l`
+    of `sealWordsNat` of the header and body limb values. -/
+theorem sealWordsR_sound {w : Nat → Fp61} (hdr body : List (R1csLin × R1csLin))
+    (digest : List R1csLin) (b : TB) (h : Holds w (sealWordsR hdr body digest b)) :
+    ∀ l < 6, (evalR1csLin (Guardrail.at_ linOps digest l) w).val =
+      Guardrail.at_ Guardrail.natOps
+        (sealWordsNat (hdr.map fun p => ((evalR1csLin p.1 w).val, (evalR1csLin p.2 w).val))
+          (body.map fun p => ((evalR1csLin p.1 w).val, (evalR1csLin p.2 w).val))) l := by
+  intro l hl
+  rw [sealR_sound _ _ _ _ b h l hl, sealWordsNat, List.length_map,
+    pairsFlat_map (fun x => (evalR1csLin x w).val), pairsFlat_map (fun x => (evalR1csLin x w).val)]
+
 /-- Any assignment whose digest limb `l < 6` differs from the sealed state of its header and body
     values fails a row of the seal. (The concrete honest instance is checked against the Rust
     sponge through the emitted known answers and the loaded tapes, where the kernel evaluation of

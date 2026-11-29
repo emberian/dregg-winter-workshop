@@ -15,6 +15,7 @@ use dsig_field::Fp;
 use dsig_field::keccak::{hash_leaf, turboshake256};
 use dsig_field::rng::XofRng;
 use dsig_piop::dcbor::{self, Cbor as CborItem};
+use std::sync::OnceLock;
 
 /// Canonical Lean-emitted `64`-tick, `8`-order batch-clearing R1CS tape (`lake exe dsig-emit`).
 pub const CLEARING_R1CS_CBOR: &[u8] = include_bytes!("../descriptors/clearing_r1cs.dsig.cbor");
@@ -119,12 +120,7 @@ pub fn parse_pin_hex(hex: &str) -> Result<[u8; 32], Error> {
     Ok(out)
 }
 
-/// Verify `TurboSHAKE256(bytes, 0x21, 32) == expected_pin`, check RFC 8949 §4.2 canonical dCBOR
-/// re-encoding, and materialize the proved [`LoadedClearingTape`].
-pub fn load_pinned_clearing_tape(
-    bytes: &[u8],
-    expected_pin: &[u8; 32],
-) -> Result<LoadedClearingTape, Error> {
+fn check_pin(bytes: &[u8], expected_pin: &[u8; 32]) -> Result<(), Error> {
     if bytes.len() > MAX_TAPE_BYTES {
         return Err(Error::Encoding);
     }
@@ -133,9 +129,15 @@ pub fn load_pinned_clearing_tape(
     if actual_pin.iter().zip(expected_pin).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
         return Err(Error::Certificate);
     }
-    let root = decode_canonical_cbor(bytes).ok_or(Error::Encoding)?;
+    Ok(())
+}
+
+/// Parse the `encodeR1csTape` map (`Dsig.DarkCoord.ClearingR1csEmit`) into a [`Tape`], with its
+/// two shape fields `(num_ticks, num_orders)`. Every wire index is below `num_wires`, every base
+/// wire has depth `0`, every multiplication target has its recorded depth `>= 1`.
+fn parse_tape(item: &CborItem) -> Result<(Tape, usize, usize), Error> {
     let [muls_v, rows_v, ver_v, base_v, ticks_v, wires_v, orders_v, depth_v] = expect_map_keys(
-        &root,
+        item,
         [
             "muls",
             "rows",
@@ -154,12 +156,12 @@ pub fn load_pinned_clearing_tape(
     let num_ticks = usize::try_from(parse_u64(ticks_v).ok_or(Error::Encoding)?).map_err(|_| Error::Shape)?;
     let num_orders = usize::try_from(parse_u64(orders_v).ok_or(Error::Encoding)?).map_err(|_| Error::Shape)?;
     let num_wires = usize::try_from(parse_u64(wires_v).ok_or(Error::Encoding)?).map_err(|_| Error::Shape)?;
-    if num_ticks == 0 || num_ticks > 65536 || num_orders == 0 || num_wires == 0 || num_wires > (1 << 24) {
+    if num_wires == 0 || num_wires > (1 << 24) {
         return Err(Error::Shape);
     }
     let CborItem::Array(raw_base) = base_v else { return Err(Error::Encoding) };
     let CborItem::Array(raw_depth) = depth_v else { return Err(Error::Encoding) };
-    if raw_depth.len() != num_wires || raw_base.len() != 34 + 100 * num_orders {
+    if raw_depth.len() != num_wires {
         return Err(Error::Shape);
     }
     let mut wire_depth = Vec::with_capacity(num_wires);
@@ -197,19 +199,149 @@ pub fn load_pinned_clearing_tape(
         let c = parse_lin(c_v, num_wires).ok_or(Error::Encoding)?;
         rows.push(QuadRow { a, b, c });
     }
-    Ok(LoadedClearingTape {
-        pin: *expected_pin,
-        num_ticks,
-        num_orders,
-        tape: Tape {
-            base_ids,
-            num_wires,
-            wire_depth,
-            muls,
-            rows,
-            invalid: false,
-        },
-    })
+    let tape = Tape { base_ids, num_wires, wire_depth, muls, rows, invalid: false };
+    Ok((tape, num_ticks, num_orders))
+}
+
+/// Verify `TurboSHAKE256(bytes, 0x21, 32) == expected_pin`, check RFC 8949 §4.2 canonical dCBOR
+/// re-encoding, and materialize the proved [`LoadedClearingTape`].
+pub fn load_pinned_clearing_tape(
+    bytes: &[u8],
+    expected_pin: &[u8; 32],
+) -> Result<LoadedClearingTape, Error> {
+    check_pin(bytes, expected_pin)?;
+    let root = decode_canonical_cbor(bytes).ok_or(Error::Encoding)?;
+    let (tape, num_ticks, num_orders) = parse_tape(&root)?;
+    if num_ticks == 0 || num_ticks > 65536 || num_orders == 0 || tape.base_ids.len() != 34 + 100 * num_orders {
+        return Err(Error::Shape);
+    }
+    Ok(LoadedClearingTape { pin: *expected_pin, num_ticks, num_orders, tape })
+}
+
+/// A pin-authenticated Lean-emitted `R1csCircuit` (`Dsig.DarkCoord.R1csCircuit`): a named tape and
+/// the ids of its public wires, in the order the relation supplies their values.
+pub(crate) struct LoadedCircuit {
+    pub(crate) tape: Tape,
+    pub(crate) public_ids: Vec<u32>,
+    pub(crate) shape: [usize; 2],
+}
+
+/// Verify the pin, decode canonically, and check that the circuit has the expected name and that
+/// its public wires are distinct base wires.
+pub(crate) fn load_pinned_circuit(
+    bytes: &[u8],
+    expected_pin: &[u8; 32],
+    expected_name: &str,
+) -> Result<LoadedCircuit, Error> {
+    check_pin(bytes, expected_pin)?;
+    let root = decode_canonical_cbor(bytes).ok_or(Error::Encoding)?;
+    let [name_v, tape_v, public_v, ver_v] =
+        expect_map_keys(&root, ["name", "tape", "public", "version"]).ok_or(Error::Encoding)?;
+    if parse_u64(ver_v) != Some(2) {
+        return Err(Error::Shape);
+    }
+    let CborItem::Text(name) = name_v else { return Err(Error::Encoding) };
+    if name.as_slice() != expected_name.as_bytes() {
+        return Err(Error::Shape);
+    }
+    let (tape, num_ticks, num_orders) = parse_tape(tape_v)?;
+    let CborItem::Array(raw_public) = public_v else { return Err(Error::Encoding) };
+    let mut public_ids = Vec::with_capacity(raw_public.len());
+    for p in raw_public {
+        let id = u32::try_from(parse_u64(p).ok_or(Error::Encoding)?).map_err(|_| Error::Shape)?;
+        if !tape.base_ids.contains(&id) || public_ids.contains(&id) {
+            return Err(Error::Shape);
+        }
+        public_ids.push(id);
+    }
+    Ok(LoadedCircuit { tape, public_ids, shape: [num_ticks, num_orders] })
+}
+
+impl LoadedCircuit {
+    /// Copy the loaded tape into `t`.
+    fn build_tape(&self, t: &mut Tape) {
+        t.base_ids = self.tape.base_ids.clone();
+        t.num_wires = self.tape.num_wires;
+        t.wire_depth = self.tape.wire_depth.clone();
+        t.muls = self.tape.muls.clone();
+        t.rows = self.tape.rows.clone();
+        t.invalid = self.tape.invalid;
+    }
+}
+
+/// Every Lean-emitted `R1csCircuit` (`Dsig.DarkCoord.CircuitsEmit.darkCircuits`,
+/// `lake exe dsig-emit`): file stem, name, shape, bytes and `TurboSHAKE256(bytes, 0x21, 32)` pin.
+pub(crate) const CIRCUITS: &[(&str, &str, usize, &[u8], &str)] = &[(
+    "dispatch_balance_2",
+    "dark-dispatch/balance/v1",
+    2,
+    include_bytes!("../descriptors/dispatch_balance_2.dsig.cbor"),
+    "fbb2eb4ea38091e68b5d1d389999cb3b04c0faf592984d6f8a8c16df818cac81",
+)];
+
+/// The pinned circuit `name` at `shape` (its second shape field); `None` if that shape is not
+/// emitted or its bytes do not load.
+fn pinned_circuit(name: &str, shape: usize) -> Option<&'static LoadedCircuit> {
+    static LOADED: OnceLock<Vec<Option<LoadedCircuit>>> = OnceLock::new();
+    let loaded = LOADED.get_or_init(|| {
+        CIRCUITS
+            .iter()
+            .map(|(_, name, shape, bytes, pin)| {
+                let c = load_pinned_circuit(bytes, &parse_pin_hex(pin).ok()?, name).ok()?;
+                (c.shape[1] == *shape).then_some(c)
+            })
+            .collect()
+    });
+    let i = CIRCUITS.iter().position(|(_, n, k, _, _)| *n == name && *k == shape)?;
+    loaded[i].as_ref()
+}
+
+/// A relation whose constraints are a pinned Lean circuit. It supplies the statement, the values
+/// of the circuit's public wires, and the base witness in the circuit's allocation order; the
+/// rows come only from the pinned bytes.
+pub(crate) trait PinnedWitness {
+    /// The circuit's name in the emitted bytes.
+    const NAME: &'static str;
+    /// The circuit's shape (second shape field), e.g. the number of providers.
+    fn shape(&self) -> usize;
+    fn statement(&self) -> Digest;
+    fn width(&self) -> usize;
+    /// Public wire values in the circuit's `public` order; `None` if the statement is malformed.
+    fn public_values(&self) -> Option<Vec<Fp>>;
+    /// Base wire values as words (a public value `v` as `W::public(v)`).
+    fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error>;
+}
+
+/// [`Relation`] of a [`PinnedWitness`].
+pub(crate) struct Pinned<'a, W>(pub &'a W);
+
+impl<W: PinnedWitness> Relation for Pinned<'_, W> {
+    fn statement(&self) -> Digest {
+        self.0.statement()
+    }
+    fn width(&self) -> usize {
+        self.0.width()
+    }
+    fn build_tape(&self, t: &mut Tape) {
+        match (pinned_circuit(W::NAME, self.0.shape()), self.0.public_values()) {
+            (Some(c), Some(v)) if v.len() == c.public_ids.len() => c.build_tape(t),
+            // No emitted circuit for this shape, or a malformed statement: nothing verifies.
+            _ => t.invalid = true,
+        }
+    }
+    fn fill_clear(&self, input: &[u64]) -> Result<Vec<Fp>, Error> {
+        Ok(self.0.base(&mut Clear, input)?.into_iter().map(Fp::new).collect())
+    }
+    fn fill_mpc(&self, c: &mut impl Physical, input: &[Shares<u64>]) -> Result<Vec<Shares<Fp>>, Error> {
+        let words = self.0.base(c, input)?;
+        Ok(poseidon2::to_fp_vec(c, &words))
+    }
+    fn public_wire_claims(&self) -> Vec<(u32, Fp)> {
+        match (pinned_circuit(W::NAME, self.0.shape()), self.0.public_values()) {
+            (Some(c), Some(v)) if v.len() == c.public_ids.len() => c.public_ids.iter().copied().zip(v).collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Plaintext order record for batch clearing (`0 <= fill <= qty < 65536`, `tick < num_ticks`).
@@ -527,6 +659,41 @@ mod tests {
             prove_clearing_mpc(&loaded, epoch, 12, 15, &bad_shared_2, &mut rng).err(),
             Some(Error::Certificate)
         );
+    }
+
+    #[test]
+    fn emitted_circuits_are_pinned_and_seal_matches_lean() {
+        let kat = include_str!("../tests/kat/dark_circuits.kat.txt");
+        // Every emitted circuit loads; a flipped pin, a flipped byte or another name does not.
+        for &(stem, name, shape, bytes, pin) in CIRCUITS {
+            let c = pinned_circuit(name, shape).expect("emitted circuit loads");
+            assert_eq!(c.shape[1], shape);
+            let good = parse_pin_hex(pin).unwrap();
+            let mut bad = good;
+            bad[3] ^= 1;
+            assert_eq!(load_pinned_circuit(bytes, &bad, name).err(), Some(Error::Certificate));
+            let mut flipped = bytes.to_vec();
+            flipped[bytes.len() / 2] ^= 1;
+            assert!(load_pinned_circuit(&flipped, &good, name).is_err());
+            assert_eq!(load_pinned_circuit(bytes, &good, "dark-dispatch/other").err(), Some(Error::Shape));
+            let want = format!("pin {stem} {} {pin}", bytes.len());
+            assert!(kat.lines().any(|l| l == want), "{want}");
+        }
+        assert!(pinned_circuit("dark-dispatch/balance/v1", 3).is_none());
+        // The Lean sponge (`sealWordsNat`) is `poseidon2::hash_u64s` on the emitted samples.
+        let csv = |s: &str| -> Vec<u64> {
+            if s.is_empty() { Vec::new() } else { s.split(',').map(|x| x.parse().unwrap()).collect() }
+        };
+        let mut seals = 0;
+        for l in kat.lines().filter_map(|l| l.strip_prefix("seal ")) {
+            let f: Vec<&str> = l.split(' ').collect();
+            let mut words = csv(f[0]);
+            words.extend(csv(f[1]));
+            let limbs = poseidon2::unpack_digest(&poseidon2::hash_u64s(&words)).unwrap();
+            assert_eq!(limbs.map(|x| x.value()).to_vec(), csv(f[2]), "{l}");
+            seals += 1;
+        }
+        assert!(seals >= 4);
     }
 
     const CLEARING_KAT: &str = include_str!("../tests/kat/clearing_r1cs.kat.txt");

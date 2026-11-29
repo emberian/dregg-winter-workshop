@@ -2,6 +2,7 @@ import Dsig.Emit.Relations
 import Dsig.Emit.WotsMerkleWiring
 import Dsig.Emit.Kat
 import Dsig.DarkCoord.ClearingR1csEmit
+import Dsig.DarkCoord.CircuitsEmit
 import Dsig.Emit.GuardrailDescriptor
 import Dsig.ZkStripe.CallTree
 import Dsig.Emit.CertDescriptors
@@ -26,6 +27,8 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 * `dsig-piop/tests/kat/lean_kat.txt`;
 * `dsig-dark-coord/descriptors/clearing_r1cs.dsig.cbor`;
 * `dsig-dark-coord/tests/kat/clearing_r1cs.kat.txt`;
+* `dsig-dark-coord/descriptors/<name>.dsig.cbor` for each of
+  `Dsig.DarkCoord.CircuitsEmit.darkCircuits`, and `dsig-dark-coord/tests/kat/dark_circuits.kat.txt`;
 * `dsig-zkstripe/descriptors/<name>.dsig.cbor` for each of `Dsig.ZkStripe.zkstripeDescriptors`;
 * `dsig-zkstripe/tests/kat/zkstripe_kat.txt`;
 * `dsig-agg/descriptors/<name>.dsig.cbor` for each of
@@ -105,6 +108,9 @@ private def allArtifacts (root : System.FilePath) :
   files := files ++ [(dark / "descriptors" / "clearing_r1cs.dsig.cbor", r1csBytes),
     (dark / "tests" / "kat" / "clearing_r1cs.kat.txt", (Kat.renderLines Kat.clearingKatLines).toUTF8)]
   report := report ++ [s!"clearing_r1cs\tcbor_bytes={r1csBytes.size}\tcbor_pin={r1csPin}"]
+  let (darkFiles, darkReport) ← Dsig.DarkCoord.CircuitsEmit.darkCircuitArtifacts
+  files := files ++ darkFiles.map fun (p, b) => (dark / p, b)
+  report := report ++ darkReport
   let zk := root / "crates" / "dsig-zkstripe"
   for (name, desc) in Dsig.ZkStripe.zkstripeDescriptors do
     let (bytes, pin) ← descriptorArtifact name desc
