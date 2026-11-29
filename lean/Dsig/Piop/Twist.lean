@@ -14,6 +14,8 @@ The read/write memory relation proved by `crates/dsig-twist` (construction in
 3. `unitVector_iff_orth_sum`: a 0/1 vector is a unit vector iff its distinct entries multiply to
    zero (O) and its entries sum to one (S); `tooth_char2_sum_one_not_unit` shows that (S) alone
    does not suffice when `1 + 1 = 0`.
+4. Teeth: a stale read, a write to the wrong cell, a forged initial memory and a time-reversed
+   trace each violate the identities and each satisfy one named weakening of them.
 -/
 import Dsig.Piop.Core
 import Dsig.Tooth
@@ -285,5 +287,97 @@ def weight3 : Nat → Bool := fun k => decide (k < 3)
 #tooth tooth_char2_orth_rejects_weight3 :
     ¬ (∀ k l, k < 4 → l < 4 → k ≠ l → mul (weight3 k) (weight3 l) = (zero : Bool)) :=
   fun h => absurd (h 0 1 (by decide) (by decide) (by decide)) (by decide)
+
+/-! ## 5. Teeth: four forged traces, each rejected by the identities and accepted by one
+weakening of them -/
+
+namespace Teeth
+
+/-- Zero memory. -/
+def init0 : Nat → Int := fun _ => 0
+
+/-- Honest two-cycle trace on cell 0: read 0 and write 5, then read 5 and write 7. -/
+def honest : Nat → Cycle Int
+  | 0 => ⟨0, 0, 0, 5⟩
+  | _ => ⟨0, 5, 0, 7⟩
+
+def honestInc : Nat → Int
+  | 0 => 5
+  | _ => 2
+
+theorem honest_accepted : ReadId init0 honest honestInc 2 ∧ WriteId init0 honest honestInc 2 := by
+  decide
+
+/-- Stale read: the second read returns the initial 0 instead of the 5 just written. -/
+def stale : Nat → Cycle Int
+  | 0 => ⟨0, 0, 0, 5⟩
+  | _ => ⟨0, 0, 0, 7⟩
+
+#tooth tooth_stale_read_rejected : ¬ ReadId init0 stale honestInc 2 := by decide
+
+/-- A checker without (R) accepts the stale read. -/
+#tooth tooth_stale_read_passes_without_read_check : WriteId init0 stale honestInc 2 := by decide
+
+/-- Memory with 2 in cell 1 and 0 elsewhere. -/
+def init1 : Nat → Int := fun k => if k = 1 then 2 else 0
+
+/-- Write to the wrong cell: cycle 0 claims to write 5 to cell 0 but its increment `5 - 2` is
+taken against cell 1, so cell 0 silently becomes 3, which the next read then returns. -/
+def wrongCell : Nat → Cycle Int
+  | 0 => ⟨0, 0, 0, 5⟩
+  | _ => ⟨0, 3, 0, 3⟩
+
+def wrongCellInc : Nat → Int
+  | 0 => 3
+  | _ => 0
+
+#tooth tooth_wrong_cell_rejected : ¬ WriteId init1 wrongCell wrongCellInc 2 := by decide
+
+/-- A checker without (W) accepts the write to the wrong cell. -/
+#tooth tooth_wrong_cell_passes_without_write_check : ReadId init1 wrongCell wrongCellInc 2 := by
+  decide
+
+/-- Forged initial memory: the trace reads 9 from cell 0 of a zero memory. -/
+def forged : Nat → Cycle Int
+  | 0 => ⟨0, 9, 0, 9⟩
+  | _ => ⟨0, 9, 0, 9⟩
+
+def zeroInc : Nat → Int := fun _ => 0
+
+#tooth tooth_forged_init_rejected :
+    ¬ (ReadId init0 forged zeroInc 2 ∧ WriteId init0 forged zeroInc 2) := by decide
+
+/-- A checker that lets the prover choose the initial memory accepts it. -/
+#tooth tooth_forged_init_passes_with_free_init :
+    ∃ init' : Nat → Int, ReadId init' forged zeroInc 2 ∧ WriteId init' forged zeroInc 2 :=
+  ⟨fun _ => 9, by decide⟩
+
+/-- Reordered trace: the honest trace with its two cycles exchanged. -/
+def reversed : Nat → Cycle Int
+  | 0 => ⟨0, 5, 0, 7⟩
+  | _ => ⟨0, 0, 0, 5⟩
+
+def reversedInc : Nat → Int
+  | 0 => 2
+  | _ => 5
+
+#tooth tooth_reordered_rejected :
+    ¬ (ReadId init0 reversed reversedInc 2 ∧ WriteId init0 reversed reversedInc 2) := by decide
+
+/-- A checker whose order relation is `>` instead of `<` accepts the reordered trace. -/
+#tooth tooth_reordered_passes_with_gt :
+    (∀ j, j < 2 → (reversed j).rv
+        = valOrd (fun a b => decide (b < a)) init0 reversed reversedInc 2 (reversed j).ra j) ∧
+    (∀ j, j < 2 → (reversed j).wv = add (reversedInc j)
+        (valOrd (fun a b => decide (b < a)) init0 reversed reversedInc 2 (reversed j).wa j)) := by
+  decide
+
+/-- With the real order `<` the same `valOrd` checker rejects it (`val_eq_valOrd_lt`). -/
+#tooth tooth_reordered_rejected_valOrd :
+    ¬ (∀ j, j < 2 → (reversed j).rv
+        = valOrd (fun a b => decide (a < b)) init0 reversed reversedInc 2 (reversed j).ra j) := by
+  decide
+
+end Teeth
 
 end Dsig.Piop.Twist
