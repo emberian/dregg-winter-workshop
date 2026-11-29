@@ -31,6 +31,67 @@ fn even_bits(mut x: u64) -> u32 {
     (x | (x >> 16)) as u32
 }
 
+/// The `k = 0` round of the main sumcheck on one 64-instance block: the round's lane pairs are
+/// the even/odd bits of every trace word, split by SWAR, and the `eq` weights over the remaining
+/// lane variables are read from byte lookup tables. Shared by the prover and by the GPU kernel's
+/// CPU reference.
+pub struct FirstLaneRound {
+    eq_x: Vec<BinExt>,
+    sub_lut: [[BinExt; 256]; 4],
+    valid_mask: u32,
+}
+
+impl FirstLaneRound {
+    /// `rx` binds the 11 row variables; `rb_lanes` the lane variables after the first (at most
+    /// five: `2^|rb_lanes|` pairs per word).
+    pub fn new(rx: &[BinExt], rb_lanes: &[BinExt]) -> Self {
+        assert!(rx.len() == ROW_VARS && rb_lanes.len() <= 5);
+        let pairs = 1usize << rb_lanes.len();
+        let eq_sub = eq_table(rb_lanes);
+        let mut sub_lut = [[BinExt::ZERO; 256]; 4];
+        for b in 0..4 {
+            for mask in 1usize..256 {
+                let bit = mask.trailing_zeros() as usize;
+                let idx = 8 * b + bit;
+                sub_lut[b][mask] = sub_lut[b][mask & (mask - 1)] ^ if idx < pairs { eq_sub[idx] } else { BinExt::ZERO };
+            }
+        }
+        let valid_mask = if pairs == 32 { u32::MAX } else { (1u32 << pairs) - 1 };
+        Self { eq_x: eq_table(rx), sub_lut, valid_mask }
+    }
+
+    #[inline(always)]
+    fn eval_u32(&self, w: u32) -> BinExt {
+        let b = (w & self.valid_mask).to_le_bytes();
+        self.sub_lut[0][b[0] as usize] ^ self.sub_lut[1][b[1] as usize] ^ self.sub_lut[2][b[2] as usize] ^ self.sub_lut[3][b[3] as usize]
+    }
+
+    /// `(c0, c1, c2)` of the block with chi operands `(w0, w1, w2)`, before the block's `eq`
+    /// weight; `c1` (the direct sum at 1) only when `need_c1`, else zero.
+    pub fn block_sums(&self, w0: &Block, w1: &Block, w2: &Block, need_c1: bool) -> (BinExt, BinExt, BinExt) {
+        let (mut b0, mut b1, mut b2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
+        for j in 0..STATE_BITS {
+            let ex = self.eq_x[j];
+            let (w0e, w0o) = (even_bits(w0[j]), even_bits(w0[j] >> 1));
+            let (w1e, w1o) = (even_bits(w1[j]), even_bits(w1[j] >> 1));
+            let (w2e, w2o) = (even_bits(w2[j]), even_bits(w2[j] >> 1));
+            let m0 = (w0e ^ w2e) ^ (w1e & w2e);
+            let m2 = (w1e ^ w1o) & (w2e ^ w2o);
+            if m0 != 0 {
+                b0 ^= ex * self.eval_u32(m0);
+            }
+            if m2 != 0 {
+                b2 ^= ex * self.eval_u32(m2);
+            }
+            if need_c1 {
+                let m1 = (w0o ^ w2o) ^ (w1o & w2o);
+                b1 ^= ex * self.eval_u32(m0 ^ m1 ^ m2);
+            }
+        }
+        (b0, b1, b2)
+    }
+}
+
 #[inline(always)]
 fn send_main_round(
     c0: BinExt,
@@ -127,49 +188,14 @@ pub(crate) fn prove_main(
 
         let (c0, c1_opt, c2) = if k == 0 {
             // 32 pairs (or `2^(lane_vars - 1)` when `m < 6`) extracted via SWAR `even_bits`.
-            let pairs = 1usize << (lane_vars - 1);
-            let mut sub_lut = [[BinExt::ZERO; 256]; 4];
-            for b in 0..4 {
-                for mask in 1usize..256 {
-                    let bit = mask.trailing_zeros() as usize;
-                    let idx = 8 * b + bit;
-                    sub_lut[b][mask] =
-                        sub_lut[b][mask & (mask - 1)] ^ if idx < pairs { eq_sub[idx] } else { BinExt::ZERO };
-                }
-            }
-            let valid_mask = if pairs == 32 { u32::MAX } else { (1u32 << pairs) - 1 };
-            let eval_u32 = |w: u32| -> BinExt {
-                let b = (w & valid_mask).to_le_bytes();
-                sub_lut[0][b[0] as usize]
-                    ^ sub_lut[1][b[1] as usize]
-                    ^ sub_lut[2][b[2] as usize]
-                    ^ sub_lut[3][b[3] as usize]
-            };
+            let first = FirstLaneRound::new(rx_target, &rb_target[1..lane_vars]);
             par::fold_range(
                 num_blocks,
                 4,
                 || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
                 |(a0, a1, a2), g| {
                     let (w0, w1, w2) = &block_chi[g];
-                    let (mut b0, mut b1, mut b2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
-                    for j in 0..STATE_BITS {
-                        let ex = eq_x[j];
-                        let (w0e, w0o) = (even_bits(w0[j]), even_bits(w0[j] >> 1));
-                        let (w1e, w1o) = (even_bits(w1[j]), even_bits(w1[j] >> 1));
-                        let (w2e, w2o) = (even_bits(w2[j]), even_bits(w2[j] >> 1));
-                        let m0 = (w0e ^ w2e) ^ (w1e & w2e);
-                        let m2 = (w1e ^ w1o) & (w2e ^ w2o);
-                        if m0 != 0 {
-                            b0 ^= ex * eval_u32(m0);
-                        }
-                        if m2 != 0 {
-                            b2 ^= ex * eval_u32(m2);
-                        }
-                        if need_c1 {
-                            let m1 = (w0o ^ w2o) ^ (w1o & w2o);
-                            b1 ^= ex * eval_u32(m0 ^ m1 ^ m2);
-                        }
-                    }
+                    let (b0, b1, b2) = first.block_sums(w0, w1, w2, need_c1);
                     let wg = eq_blk_full[g];
                     (a0 ^ (b0 * wg), a1 ^ (b1 * wg), a2 ^ (b2 * wg))
                 },

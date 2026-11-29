@@ -30,6 +30,7 @@ pub use dsig_binfield::{BinCommitment, BinExt, BinPcsError, BinPcsParams, BinPcs
 pub use dsig_field::keccak::State;
 pub use layout::{ROW_VARS, ROWS, STATE_BITS, Variant, WORDS_PER_STATE, boundary_words, stacked_boundary_words};
 pub use proof::GkrProof;
+pub use sumcheck::FirstLaneRound;
 pub use prover::{BatchCommitProof, BoundaryStates, prove, prove_committed, prove_committed_with};
 pub use verifier::{
     Boundary, BoundaryClaim, GkrError, verify, verify_committed, verify_committed_with, verify_committed_with_target,

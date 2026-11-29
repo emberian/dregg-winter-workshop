@@ -1,9 +1,8 @@
 //! Explicit CPU reference implementations of every GPU kernel, built only on the public APIs of
 //! the dsig-v2 crates. The bitsliced trace runs the shared `dsig_field::keccak::bitsliced`
-//! rounds the prover uses. Where the prover's own routine is crate-private (the `k = 0`
-//! main-sumcheck round of dsig-keccak-gkr), this module carries the same algorithm (same bit
-//! layout, same byte lookup tables, same `par` chunking), so CPU timings measure the production
-//! code path; the tests tie it to the prover through its public proof bytes.
+//! rounds and the `k = 0` main-sumcheck round runs `dsig_keccak_gkr::FirstLaneRound`, the
+//! prover's own kernels, so CPU timings measure the production code path; the tests tie it to
+//! the prover through its public proof bytes.
 
 use dsig_binfield::BinExt;
 use dsig_binfield::poly::eq_table;
@@ -12,7 +11,7 @@ use dsig_field::keccak::bitsliced::{self, Block};
 use dsig_field::keccak::{Digest, RC, State, hash_leaf, round};
 use dsig_field::merkle::MerkleTree;
 use dsig_field::par;
-use dsig_keccak_gkr::Variant;
+use dsig_keccak_gkr::{FirstLaneRound, Variant};
 use dsig_lattice_pcs::params::{AkitaParams, GENERAL_LIMBS, LIMB_BITS, SIS_RANK};
 use dsig_lattice_pcs::ring64::{RING_DIM, Ring64Coeff, Ring64Ntt, decompose_balanced, dot_ring_ntt};
 
@@ -81,16 +80,6 @@ pub struct RoundSums {
     pub c2: BinExt,
 }
 
-#[inline(always)]
-fn even_bits(mut x: u64) -> u32 {
-    x &= 0x5555_5555_5555_5555;
-    x = (x | (x >> 1)) & 0x3333_3333_3333_3333;
-    x = (x | (x >> 2)) & 0x0f0f_0f0f_0f0f_0f0f;
-    x = (x | (x >> 4)) & 0x00ff_00ff_00ff_00ff;
-    x = (x | (x >> 8)) & 0x0000_ffff_0000_ffff;
-    (x | (x >> 16)) as u32
-}
-
 pub(crate) fn check_round_shape(words: usize, count: usize, layers: usize, layer: usize, rx: &[BinExt], rb: &[BinExt]) -> Result<usize, Error> {
     check_count(count)?;
     let blocks = count / 64;
@@ -107,20 +96,8 @@ pub(crate) fn check_round_shape(words: usize, count: usize, layers: usize, layer
 /// `layer_idx - 1`) at target point `(rx, rb)`, with `need_c1` always on.
 pub fn gkr_chi_round(trace: &[u64], count: usize, layers: usize, layer: usize, rx: &[BinExt], rb: &[BinExt]) -> Result<RoundSums, Error> {
     let blocks = check_round_shape(trace.len(), count, layers, layer, rx, rb)?;
-    let eq_x = eq_table(rx);
-    let eq_sub = eq_table(&rb[1..6]);
+    let first = FirstLaneRound::new(rx, &rb[1..6]);
     let eq_blk = eq_table(&rb[6..]);
-    let mut sub_lut = [[BinExt::ZERO; 256]; 4];
-    for b in 0..4 {
-        for mask in 1usize..256 {
-            let bit = mask.trailing_zeros() as usize;
-            sub_lut[b][mask] = sub_lut[b][mask & (mask - 1)] ^ eq_sub[8 * b + bit];
-        }
-    }
-    let eval_u32 = |w: u32| -> BinExt {
-        let b = w.to_le_bytes();
-        sub_lut[0][b[0] as usize] ^ sub_lut[1][b[1] as usize] ^ sub_lut[2][b[2] as usize] ^ sub_lut[3][b[3] as usize]
-    };
     let (c0, c1, c2) = par::fold_range(
         blocks,
         4,
@@ -129,26 +106,7 @@ pub fn gkr_chi_round(trace: &[u64], count: usize, layers: usize, layer: usize, r
             let base = (g * layers + layer) * STATE_BITS;
             let blk: &Block = trace[base..base + STATE_BITS].try_into().unwrap();
             let (w0, w1, w2) = bitsliced::chi_inputs(blk);
-            let (mut b0, mut b1, mut b2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
-            for j in 0..STATE_BITS {
-                let ex = eq_x[j];
-                let (w0e, w0o) = (even_bits(w0[j]), even_bits(w0[j] >> 1));
-                let (w1e, w1o) = (even_bits(w1[j]), even_bits(w1[j] >> 1));
-                let (w2e, w2o) = (even_bits(w2[j]), even_bits(w2[j] >> 1));
-                let m0 = (w0e ^ w2e) ^ (w1e & w2e);
-                let m2 = (w1e ^ w1o) & (w2e ^ w2o);
-                let m1 = (w0o ^ w2o) ^ (w1o & w2o);
-                if m0 != 0 {
-                    b0 ^= ex * eval_u32(m0);
-                }
-                if m2 != 0 {
-                    b2 ^= ex * eval_u32(m2);
-                }
-                let m1p = m0 ^ m1 ^ m2;
-                if m1p != 0 {
-                    b1 ^= ex * eval_u32(m1p);
-                }
-            }
+            let (b0, b1, b2) = first.block_sums(&w0, &w1, &w2, true);
             let wg = eq_blk[g];
             (a0 ^ (b0 * wg), a1 ^ (b1 * wg), a2 ^ (b2 * wg))
         },
