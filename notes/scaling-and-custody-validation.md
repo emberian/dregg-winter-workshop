@@ -1,6 +1,8 @@
 # Multi-Process Custody Isolation, Zero-Cleartext-`u` Validation, and Scaling Sweeps (`validation/`)
 
-This report documents the live Linux multi-process validation and scaling suite in [`validation/`](../validation/), measured on `Intel Core i9-12900` (Linux `x86_64` AVX2, `rustc 1.99`, `16 GiB` cgroup, zero `clippy` warnings).
+This report documents the live Linux multi-process validation and scaling suite in [`validation/`](../validation/), run on `Intel Core i9-12900` (Linux `x86_64` AVX2, `rustc 1.99`, `16 GiB` cgroup, zero `clippy` warnings).
+
+Tags (as in the README): *measured* = a number in a result file under `validation/results/`; *reported* = a run whose output is not archived. Every figure below is *reported* until the headline rows are re-run with `HFHSS_CASES=headline python3 validation/measure.py` and archived as `validation/results/validation_headline_hbox.json`. The `66.5 s` reference is an earlier single-server prototype measured on an Apple M2 Max outside this repository, so the ratios to it are cross-machine.
 
 ## 1. Security & Custody Architecture (`validation/src/custody.rs` & `cluster.rs`)
 
@@ -10,7 +12,7 @@ Three separate `custodian_worker` OS processes communicate exclusively over fram
 2. **Zero Cleartext `u` or `v` Exposure to Any Worker**: At each step, the client/dealer sends encrypted RLWE connector ciphertexts `ct_k`, `ct_q` and **per-worker additive secret shares `v_sh[c]`** (plus either public `k_t` in `pubk` mode or **per-worker secret shares `k_sh[c]`** in `shk` mode). Each worker `c` locally contracts `ct_k` to obtain `[p_t]_{p61, c}`, computes its own private residual share **`u_sh[c] = v_sh[c] - p_sh[c] (mod p61)`**, lifts `[u_t]_{p61} -> [u_t]_q` via the 2-round zero-oracle Riesel-61 7-bit top-slice protocol (`STEP_L1 -> STEP_L2 -> STEP_UPD`), updates its dual shares via rank-1 Beaver triples (`STEP_Y`), and proves the reverse-time adjoint sumcheck (`ADJOINT`) using zero-sum polynomial masks without ever revealing `u_sh[c]`.
 3. **Crash/Replay WAL Latch, Malicious Range Rejection, `Falsifier P1` Tamper Check & Cryptographic Erasure (`run_scaling_suite validate`)**:
 
-| Live Multi-Process Invariant (`validate`, *measured*) | Result |
+| Live Multi-Process Invariant (`validate`, *reported*) | Result |
 | :--- | :--- |
 | Committed epochs (`mode = 0` `pubk`, `mode = 1` `shk` w/ mid-commit `SIGKILL` recovery, post-recovery `mode = 0`) | **`5`** (`[5, 5]` across all 3 workers) |
 | Crash-boundary anti-rollback & changed-input replay (`burned_attempts`) | **`[2, 3]` rejected (`STALE`)** after `SIGKILL` (`signal = 9`) |
@@ -25,7 +27,7 @@ Three separate `custodian_worker` OS processes communicate exclusively over fram
 
 Measured end-to-end across **3 isolated `custodian_worker` OS processes** over `UnixStream` sockets (`N_sec = 4,608` `C_{127}^{(7)}`, `q = 2^{27} * p_{61}`), executing **all 6 online socket rounds per step** (`ct_k -> p_t -> u_sh -> 2-round Riesel lift -> Beaver dual-share update -> ct_q -> y_t`, verified bit-exact against clear recurrence on every step) plus amortized `T = 64` Reverse-Time Adjoint + Sumcheck proving and verification:
 
-| Mode (`16` Heads $\times 128 \times 128$, *measured*) | Worker Threads | `p50` (`ms/step`) | `p95` (`ms/step`) | Throughput (`steps/s`) | Speedup vs `66.5 s` FHE | Online Socket Traffic / Step | Amortized Proof / Step | Cluster Peak RSS |
+| Mode (`16` Heads $\times 128 \times 128$, *reported*) | Worker Threads | `p50` (`ms/step`) | `p95` (`ms/step`) | Throughput (`steps/s`) | Ratio to the external `66.5 s` (cross-machine) | Online Socket Traffic / Step | Amortized Proof / Step | Cluster Peak RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`pubk` (public/committed `k_t`, secret-shared `v_t, u_t`)** | `3` | `245.615 ms` | `417.369 ms` | `3.82` | `270.8x` | `15.14 MB` | `180 B` | `3.03 GiB` |
 | **`pubk` (public/committed `k_t`, secret-shared `v_t, u_t`)** | **`16`** | **`95.084 ms`** | **`100.873 ms`** | **`10.47`** | **`699.4x`** | `15.14 MB` | `180 B` | `3.03 GiB` |
@@ -51,7 +53,7 @@ Measured on `Intel Core i9-12900` (`1` thread, `21` samples per horizon $T \in \
 
 ## 4. Matrix Crossing & Multi-Process Network Scaling (`d = 32..512`, `RTT = 0..30 ms`)
 
-### 4.1 Matrix-Vector / GEMM Crossing Scaling (`16` Heads, `16` Threads, *measured*)
+### 4.1 Matrix-Vector / GEMM Crossing Scaling (`16` Heads, `16` Threads, *reported*)
 
 | Dimension $d$ | `TM-HSS` (`C_{127}^{(7)}`, `p50`) | `M1` (`2d^2` NTT, `p50`) | `RLWE BSGS` (`p50`) | `Ozaki-8` MatVec (`p50`) | `Ozaki-8` $d \times d$ GEMM (`p50`) | `TM-HSS` vs `M1` / `BSGS` |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -61,7 +63,7 @@ Measured on `Intel Core i9-12900` (`1` thread, `21` samples per horizon $T \in \
 | **`256`** | **`36.136 ms`** | `86.001 ms` | `122.089 ms` | **`0.247 ms`** | `25.884 ms` (`0.63 Gbps`) | **`2.38x` / `3.38x`** |
 | **`512`** | **`58.366 ms`** | `391.329 ms` | `261.128 ms` | **`0.661 ms`** | `236.897 ms` (`0.28 Gbps`) | **`6.70x` / `4.47x`** |
 
-### 4.2 3-Process `TM-HSS` Readout Crossing under Injected WAN RTT (`d = 128, H = 16`, `16T`, *measured*)
+### 4.2 3-Process `TM-HSS` Readout Crossing under Injected WAN RTT (`d = 128, H = 16`, `16T`, *reported*)
 
 | Injected 1-Round RTT | Batch `B = 1` `p50` (`steps/s`) | Batch `B = 32` `p50` (`steps/s`) | Sustained Socket Bandwidth (`B = 32`) |
 | :---: | :---: | :---: | :---: |
