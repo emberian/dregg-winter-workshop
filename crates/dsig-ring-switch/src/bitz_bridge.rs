@@ -369,6 +369,9 @@ pub struct BitzProof {
     pub mask_opening: BinPcsProof,
 }
 
+/// A multilinear evaluation claim `(point, value)` on the committed bit table.
+pub type BitzClaim = (Vec<BinExt>, BinExt);
+
 // ------------------------------------------------------------------------------------------------
 // Public quantities shared by prover and verifier
 // ------------------------------------------------------------------------------------------------
@@ -503,7 +506,12 @@ fn round2(w: &[BinExt], v: &[BinExt]) -> [BinExt; 2] {
         w.len() / 2,
         1 << 12,
         || (BinExt::ZERO, BinExt::ZERO),
-        |(c0, c2), j| (c0 ^ w[2 * j] * v[2 * j], c2 ^ (w[2 * j] ^ w[2 * j + 1]) * (v[2 * j] ^ v[2 * j + 1])),
+        |(c0, c2), j| {
+            (
+                c0 ^ (w[2 * j] * v[2 * j]),
+                c2 ^ ((w[2 * j] ^ w[2 * j + 1]) * (v[2 * j] ^ v[2 * j + 1])),
+            )
+        },
         |p, q| (p.0 ^ q.0, p.1 ^ q.1),
     );
     [c0, c2]
@@ -512,7 +520,7 @@ fn round2(w: &[BinExt], v: &[BinExt]) -> [BinExt; 2] {
 #[inline]
 fn next2(claim: BinExt, [c0, c2]: [BinExt; 2], r: BinExt) -> BinExt {
     let c1 = claim ^ c2;
-    c0 ^ r * (c1 ^ r * c2)
+    c0 ^ (r * (c1 ^ (r * c2)))
 }
 
 fn prove_sumcheck(mut w: Vec<BinExt>, mut v: Vec<BinExt>, label: &[u8], t: &mut BinTranscript) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
@@ -563,7 +571,7 @@ fn data_weight(public: &Public, hp: &HatPoint) -> Vec<BinExt> {
     let eq_i = eq_table(hp.i);
     let eq_k = eq_table(hp.k);
     par::map_range(eq_i.len(), 1024, |i| {
-        let s = (0..COORDS).fold(BinExt::ZERO, |a, k| a ^ eq_k[k] * (public.g_u1[COORDS * i + k] ^ BinExt::ONE));
+        let s = (0..COORDS).fold(BinExt::ZERO, |a, k| a ^ (eq_k[k] * (public.g_u1[COORDS * i + k] ^ BinExt::ONE)));
         eq_i[i] * s
     })
 }
@@ -786,7 +794,7 @@ pub fn prove(
     r_p: &[Ext5],
     rng: &mut XofRng,
     t: &mut BinTranscript,
-) -> Result<(Ext5, BitzProof, (Vec<BinExt>, BinExt)), BitzError> {
+) -> Result<(Ext5, BitzProof, BitzClaim), BitzError> {
     if r_p.len() != params.log_n || words.len() != (1 << params.log_n) / 64 {
         return Err(BitzError::Shape);
     }
@@ -871,11 +879,11 @@ fn prove_round(
             }
         }
     }
-    let data_half = h.iter().zip(&b_rho).fold(BinExt::ONE, |a, (&x, &y)| a ^ x * y);
+    let data_half = h.iter().zip(&b_rho).fold(BinExt::ONE, |a, (&x, &y)| a ^ (x * y));
     let (fa, fb, fc) = blind_factors(params, public, &hp);
     let mask_bits: Vec<BinExt> = (0..1 << mvars).map(|m| BinExt::from_bit(word_bit(&mwords, m))).collect();
     let blind_w: Vec<BinExt> = (0..1 << mvars).map(|m| fa[m & 0xFF] * fb[(m >> T_VARS) & 7] * fc[m >> (T_VARS + K_VARS)]).collect();
-    let blind_half = blind_w.iter().zip(&mask_bits).fold(BinExt::ONE, |a, (&x, &y)| a ^ x * y);
+    let blind_half = blind_w.iter().zip(&mask_bits).fold(BinExt::ONE, |a, (&x, &y)| a ^ (x * y));
     let split = [data_half, blind_half];
     t.absorb_ext(b"bitz/split", &split);
 
@@ -887,7 +895,7 @@ fn prove_round(
     let alpha = t.challenge_ext();
     let cp = split_corr_point(params, &rho_b);
     let wb = correction_weight(params, &bases, &sigma_gp, &cp);
-    let weight: Vec<BinExt> = blind_w.iter().zip(&wb).map(|(&x, &y)| alpha * x ^ y).collect();
+    let weight: Vec<BinExt> = blind_w.iter().zip(&wb).map(|(&x, &y)| (alpha * x) ^ y).collect();
     let (mask_rounds, r_m, mask_eval) = prove_sumcheck(weight, mask_bits, b"bitz/mask-round", t);
     t.absorb_ext(b"bitz/mask-eval", &[mask_eval]);
     let mask_opening = pcs::open(&params.mask_pcs, &mask_state, &[(r_m, mask_eval)], t)?;
@@ -949,7 +957,7 @@ pub fn verify(
 
     let hp = split_hat_point(params, &rho_a);
     let [data_half, blind_half] = proof.split;
-    if data_half ^ hp.c * (data_half ^ blind_half) != lambda_a {
+    if data_half ^ (hp.c * (data_half ^ blind_half)) != lambda_a {
         return Err(BitzError::LeafSplit);
     }
     t.absorb_ext(b"bitz/split", &proof.split);
@@ -963,13 +971,13 @@ pub fn verify(
     t.absorb_ext(b"bitz/bits-eval", &[proof.bits_eval]);
 
     let alpha = t.challenge_ext();
-    let claim = alpha * (blind_half ^ BinExt::ONE) ^ lambda_b ^ BinExt::ONE;
+    let claim = (alpha * (blind_half ^ BinExt::ONE)) ^ lambda_b ^ BinExt::ONE;
     let (r_m, final_m) = verify_sumcheck(claim, &proof.mask_rounds, mvars, b"bitz/mask-round", t).ok_or(BitzError::Shape)?;
     let (fa, fb, fc) = blind_factors(params, &public, &hp);
     let blind_at = mle_eval(&fa, &r_m[..T_VARS]) * mle_eval(&fb, &r_m[T_VARS..T_VARS + K_VARS]) * mle_eval(&fc, &r_m[T_VARS + K_VARS..]);
     let cp = split_corr_point(params, &rho_b);
     let corr_at = correction_weight_eval(params, &public, &cp, &r_m);
-    if (alpha * blind_at ^ corr_at) * proof.mask_eval != final_m {
+    if ((alpha * blind_at) ^ corr_at) * proof.mask_eval != final_m {
         return Err(BitzError::MaskSumcheck);
     }
     t.absorb_ext(b"bitz/mask-eval", &[proof.mask_eval]);
