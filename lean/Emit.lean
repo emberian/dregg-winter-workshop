@@ -63,7 +63,7 @@ def emitOne (check : Bool) (outDir : String) (name : String) (art : Except Strin
     let ok3 ← emitFile check (stem.addExtension "wit") a.witness.toUTF8
     let ok4 ← emitFile check (stem.addExtension "ports") a.ports.toUTF8
     if ok1 && ok2 && ok3 && ok4 then
-      IO.println s!"OK {a.name}\tgates={a.gates}\tlog_rows={a.logRows}\tcbor_bytes={a.cbor.size}\tpin={a.pin}"
+      IO.println s!"OK {a.name}\tgates={a.gates}\trows={a.rows}\tcbor_bytes={a.cbor.size}\tpin={a.pin}"
     return ok1 && ok2 && ok3 && ok4
 
 def run (check : Bool) (outDir : String) (files : List String) : IO UInt32 := do

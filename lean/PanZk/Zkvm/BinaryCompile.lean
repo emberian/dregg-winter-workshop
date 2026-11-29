@@ -118,14 +118,14 @@ theorem decodeState_encode (L : Layout) (t : MSt) (ht : t.Shaped L) :
 def outputWords (o : Nat → Bool) (len b : Nat) : Fin b → Nat := decodeWords o (len - 64 * b) b
 
 theorem decodeWords_eq_of_bits {o : Nat → Bool} {first n : Nat} {v : Fin n → Nat} (hv : ∀ j, v j < W64)
-    (h : ∀ d, d < 64 * n → o (first + d) = regionPin v d) : decodeWords o first n = v := by
+    (h : ∀ d, d < 64 * n → o (first + d) = regionPinBit v d) : decodeWords o first n = v := by
   funext j
   apply (ofNat_inj (decodeWords_lt o first n j) (hv j)).mp
   apply BitVec.eq_of_getLsbD_eq
   intro i hi
   have hd : 64 * j.val + i < 64 * n := by have := j.isLt; omega
   have hb := h _ hd
-  rw [regionPin_word v j i hi] at hb
+  rw [regionPinBit_word v j i hi] at hb
   rw [BitVec.getLsbD_ofNat, BitVec.getLsbD_ofNat]
   simp only [hi, decide_true, Bool.true_and]
   rw [← hb]
@@ -141,11 +141,11 @@ evaluates the statement from the state on the input rows to the state on the out
 ends normally. -/
 theorem binary_compile_sound (L : Layout) (amb : CrepState) (p : FStmt) (hwf : p.WF L)
     (hb : p.BoundsWord) (o x y : Nat → Bool)
-    (hsat : RowSat (rows (regionGates (fragRegion L p))) o o x y)
+    (hsat : RowSat (rows (regionGatesBit (fragRegion L p))) o o x y)
     (hokIn : decodeWords o 0 (nPorts L) (okPort L) = 1)
-    (hokOut : outputWords o (regionGates (fragRegion L p)).length (nPorts L) (okPort L) = 1) :
+    (hokOut : outputWords o (regionGatesBit (fragRegion L p)).length (nPorts L) (okPort L) = 1) :
     Crep.evaluate p.toCrep ((decodeState L (decodeWords o 0 (nPorts L))).toCrep amb L.base) =
-      .ok (none, (decodeState L (outputWords o (regionGates (fragRegion L p)).length (nPorts L))).toCrep amb L.base) := by
+      .ok (none, (decodeState L (outputWords o (regionGatesBit (fragRegion L p)).length (nPorts L))).toCrep amb L.base) := by
   let ins := decodeWords o 0 (nPorts L)
   let sIn := decodeState L ins
   have hshaped := decodeState_shaped L ins
@@ -153,7 +153,7 @@ theorem binary_compile_sound (L : Layout) (amb : CrepState) (p : FStmt) (hwf : p
   have henc : encode L sIn = ins := encode_decodeState L ins hlt (Or.inr hokIn)
   have heval := fragRegion_eval L p sIn hshaped hwf hb
   rw [henc] at heval
-  have hwords : outputWords o (regionGates (fragRegion L p)).length (nPorts L) = encode L (mexec L p true sIn) := by
+  have hwords : outputWords o (regionGatesBit (fragRegion L p)).length (nPorts L) = encode L (mexec L p true sIn) := by
     rw [← heval]
     exact decodeWords_eq_of_bits (fun j => by rw [heval]; exact encode_lt L _ j) (fun d hd => hOut d hd)
   have hok : (mexec L p true sIn).ok = true := by
