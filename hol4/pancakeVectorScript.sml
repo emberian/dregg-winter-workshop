@@ -385,14 +385,23 @@ fun compile_vector name_text code =
   in "(pan-to-crep " ^ String.concatWith " " [field "name" (quote name_text),
        field "pan-code" pp_input, field "crep-code" (pp_crep_code_term result)] ^ ")" end;
 
+val param_ty = pairSyntax.mk_prod (mlstringSyntax.mlstring_ty,``:panLang$shape``);
+val no_params = mk_list [] param_ty;
+val x_params = mk_list [pairSyntax.mk_pair (name "x",``One``)] param_ty;
+
 val compile_vectors = [
-  compile_vector "compile-skip" [("main",mk_list [] (pairSyntax.mk_prod
-    (mlstringSyntax.mlstring_ty,``:panLang$shape``)),``Skip``)],
-  compile_vector "compile-struct-return" [("main",mk_list [] (pairSyntax.mk_prod
-    (mlstringSyntax.mlstring_ty,``:panLang$shape``)),``Return (Struct [Const 4w;Const 5w])``)],
-  compile_vector "compile-dec-call" [("main",mk_list [] (pairSyntax.mk_prod
-    (mlstringSyntax.mlstring_ty,``:panLang$shape``)),
-    ``Dec «x» (Comb [One;One]) (Struct [Const 4w;Const 5w]) (Return (Var Local «x»))``)]
+  compile_vector "compile-skip" [("main",no_params,``Skip``)],
+  compile_vector "compile-struct-return" [("main",no_params,``Return (Struct [Const 4w;Const 5w])``)],
+  compile_vector "compile-dec-scope" [("main",no_params,
+    ``Dec «x» (Comb [One;One]) (Struct [Const 4w;Const 5w]) (Return (Var Local «x»))``)],
+  compile_vector "compile-dec-call" [
+    ("f",x_params,``Return (Var Local «x»)``),
+    ("main",no_params,``DecCall «y» One «f» [Const 9w] (Return (Var Local «y»))``)],
+  compile_vector "compile-exception-handler" [
+    ("f",no_params,``Raise «E» (Const 9w)``),
+    ("main",no_params,``panLang$Call (SOME (NONE,SOME («E»,«x»,Return (Const 1w)))) «f» []``)],
+  compile_vector "compile-extcall" [("main",no_params,
+    ``ExtCall «inc» (Const 0w) (Const 2w) (Const 8w) (Const 4w)``)]
 ];
 
 fun write_vectors file vectors =
