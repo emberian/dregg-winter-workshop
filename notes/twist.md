@@ -133,8 +133,8 @@ The one-hot tables are never materialised; the prover works from the address dig
 
 ## 5. Soundness
 
-Mechanised in `lean/Dsig/Piop/Twist.lean`, `TwistSumcheck.lean`, `TwistMultilinear.lean` and
-`TwistZeroCheck.lean` (no Mathlib, no `sorry`, no added axioms).
+Mechanised in `lean/Dsig/Piop/Twist.lean`, `TwistSumcheck.lean`, `TwistMultilinear.lean`,
+`TwistZeroCheck.lean`, `TwistDigits.lean` and `TwistCycle.lean` (no Mathlib, no `sorry`, no added axioms).
 
 ### 5.1 The relation (proved)
 
@@ -206,6 +206,28 @@ Over any integral domain with decidable equality; the challenge set is any dupli
   and (W). This is the first two schedule rows of 5.3 (without wide digits), proved from the
   semantics through `twist_identities_iff`.
 
+`TwistDigits.lean` (a digit column `A k j`, `k < 2^c`, `j < 2^tau`, entries in `{0, 1}`):
+
+* `bit_pair_unitVector`: for a bit `b` the pair `(1 - b, b)` is a unit vector, so one-bit
+  digits need no check.
+* `digit_defect_of_not_unit`: if some cycle's digit vector is not a unit vector, then the
+  (S)-defect table `sum_k A k j - 1` or the (O)-defect table
+  `A x j * A y j - [x = y] A x j` on `(x, y, j)` is non-zero somewhere.
+* `twist_digit_zero_check`: in that case `g_1 S~(r') + g_2 O~(rho, sigma, r') = 0` for at most
+  `(2c + tau + 2) * |S|^(2c + tau + 1)` of the challenges `(rho, sigma, r', g_1, g_2)`. The
+  bound has `+ 2` because both scalars are drawn, as in the verifier. `mle_padLow` identifies
+  the (S)-defect on `2c + tau` variables with `S~(r')`.
+
+`TwistCycle.lean` (the second sum-check with no wide digit):
+
+* `twist_cycle_sumcheck_sound`: for arbitrary tables `lt`, `inc` and digit tables `w_1..w_d`
+  on `tau` variables, any prover strategy and any claim different from
+  `sum_j (prod_i w_i(j)) inc(j) lt(j)`, the round checks at degree `d + 2` and the final check
+  `(prod_i w_i~(r_2)) * inc~(r_2) * lt~(r_2)` pass on at most `tau (d + 2) |S|^(tau-1)` tuples.
+  `cycleTerms_evalMle` shows the final value is exactly the verifier's
+  `product(wa_evals2) * inc_eval2 * lt` when those are the extensions of the tables. No
+  hypotheses beyond the tables.
+
 ### 5.3 The Twist error bound
 
 `twistSchedule kappa tau d wide` lists, in the order `verify_mode` draws them, a flip bound for
@@ -237,7 +259,9 @@ function with these flip bounds into the `RatProb` inequality
 ### 5.4 Proved, assumed, open
 
 Proved end to end (no hypotheses beyond the statement): 5.1; the generic results of 5.2; the
-arithmetic of the schedule; and the first verifier step `twist_read_write_zero_check`.
+arithmetic of the schedule; the zero-check steps `twist_read_write_zero_check` and
+`twist_digit_zero_check`; and the cycle sum-check without wide digits,
+`twist_cycle_sumcheck_sound`.
 
 Assumed: `twist_rbr_sound` takes the state function of the whole protocol and its per-challenge
 flip bounds as hypotheses. It is the only place the schedule of 5.3 is used.
@@ -246,17 +270,17 @@ OPEN. The statement "the verifier accepts on more than `numerator * |S|^(n-1)` c
 tuples only if the trace is consistent" is **not** kernel-checked. Each remaining step has its
 generic tool proved; what is missing is the Twist-specific instantiation:
 
-1. The summands of the two sum-checks of section 4.2 are not written as `Term` lists, so
-   `sumcheck_sound_terms` is not yet instantiated on them. This needs the tables of `eq(r', .)`,
-   the digit columns, `Val`, `LT(., r_cycle)`, `Z_i` and `q_i` on `kappa + tau` variables with
-   their dependence flags, and the split of a cube sum over `(k, j)` into the sums of (R), (W).
-2. The closed forms the verifier evaluates are not identified with extensions of those tables:
-   `eq_points(a, b) = mle (eqTab a) b`, `lt_points`, `lane_weight`, `init.eval`, and the
-   Val-evaluation identity `Val~(r_addr, r_cycle) = Init~(r_addr) + sum_j wa~(r_addr, j) inc(j) LT~(j, r_cycle)`.
-3. The defects of (S) and (O) for wide digits are not defined; `batched_zero_count` covers
-   them once they are, with `unitVector_iff_orth_sum` turning Boolean-point (O) and (S) into a
-   unit vector. The step from the polynomial identity (O) in `(x, y)` to its Boolean-point form
-   is `mle_bits`.
+1. Only the cycle sum-check without wide digits is instantiated. The first sum-check (tables
+   of `eq(r', .)`, the digit columns, `Val`, `Z_i`, `q_i` on `kappa + tau` variables with their
+   dependence flags, and the split of a cube sum over `(k, j)` into the sums of (R), (W)) and
+   the orthogonality terms of the second are not written as `Term` lists.
+2. The closed forms the verifier evaluates are not identified with extensions of tables:
+   `eq_points(a, b) = mle (eqTab a) b`, `lt_points` as the extension of the `lt` table used in
+   `twist_cycle_sumcheck_sound`, `lane_weight`, `init.eval`, and the Val-evaluation identity
+   `Val~(r_addr, r_cycle) = Init~(r_addr) + sum_j wa~(r_addr, j) inc(j) LT~(j, r_cycle)`.
+3. `twist_digit_zero_check` is about the Boolean-point (O)-defect table. That the verifier's
+   `orth_lhs` claim and the `q_i` term of the first sum-check together assert `O~ = 0` at
+   `(rho, sigma, r')` (both sides of (O) are multilinear in `x` and in `y`) is not mechanised.
 4. The composition across stages is not built: the state function "some outstanding claim is
    false" over the whole transcript, with the prover's intermediate values (`word_evals`,
    `orth_lhs`, `val_eval`, the digit evaluations) adversarial, chained through the three
