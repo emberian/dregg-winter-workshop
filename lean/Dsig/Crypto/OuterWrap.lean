@@ -53,7 +53,9 @@ stages between the inner protocol and the lattice opening.
   `wrap_end_to_end_sound_shipped` (§10) is the composition at those two fields.
 
 `#tooth`s: `tooth_parity_only_verifier_accepts_a_false_claim`,
-`tooth_count_equation_wraps_below_the_table_length`, `tooth_non_boolean_column_breaks_the_count`.
+`tooth_count_equation_wraps_below_the_table_length`, `tooth_non_boolean_column_breaks_the_count`,
+and `tooth_without_the_extractor_every_triple_can_be_accepted`, which instantiates
+`wrap_end_to_end_sound` to show its `extractor` hypothesis is load-bearing.
 -/
 
 namespace Dsig.Crypto.OuterWrap
@@ -724,11 +726,27 @@ zerocheck is what excludes such a column; the theorems above take `bs : List Boo
     rdot (wvec (5 : Int) [[1]]) [2] = rlc (5 : Int) [castNat 2] ∧
       rdot (wvec (5 : Int) [[1]]) [1] ≠ rlc (5 : Int) [castNat 2] := by decide
 
-/-- The extractor hypothesis carries the weight of `wrap_end_to_end_sound`: a verdict that
-accepts every challenge triple, with no extractor, accepts both triples of a `1 × 1 × 2` grid
-while the bound with `eOpen = 0`, one claim and one equation is `0`. -/
-#tooth tooth_without_the_extractor_every_triple_can_be_accepted :
-    ((pairs (pairs [(zero : Fp61)] [()]) [(zero : Fp61), one]).filter fun _ => true).length = 2 ∧
-      0 + ((1 - 1) * 1 * 2 + 1 * 1 * (1 - 1)) = 0 := by decide
+/-- The extractor hypothesis carries the weight of `wrap_end_to_end_sound`. Take `γ, η ∈ Fp61`,
+one equation and one claim whose claimed value is wrong, a relation that fails, a check that
+never passes, and a verdict that accepts every triple of a `1 × 1 × 2` grid. Every other
+hypothesis of the theorem holds; if `extractor` held as well, the theorem would bound the two
+accepted triples by `0`. So `extractor` is false here, and it is the only hypothesis that is. -/
+theorem tooth_without_the_extractor_every_triple_can_be_accepted :
+    ¬ (∀ x : (Fp61 × Unit) × Fp61, (fun _ => true) x = true → (fun _ => false) x = true ∨
+      ((fun (_ : Fp61) (_ : Unit) (_ : List Bool) => False) x.1.1 x.1.2
+          (((fun (_ : Fp61) (_ : Unit) => [0]) x.1.1 x.1.2).map fun c => decide (c % 2 = 1)) ∧
+        FormHolds x.2 ((fun (_ : Fp61) (_ : Unit) => [[true]]) x.1.1 x.1.2) [true]
+          ((fun (_ : Fp61) (_ : Unit) => [0]) x.1.1 x.1.2))) := by
+  intro hext
+  have h := wrap_end_to_end_sound (F := Fp61) (R := Fp61) (P := Unit) Dsig.Piop.p61 1
+    castNat_fp61_inj (fun _ => true) [true] (fun _ => false) 0
+    (fun _ _ => [[true]]) (fun _ _ => [0]) (fun _ _ _ => False) hext
+    (fun _ _ => rfl) (fun _ _ => rfl)
+    (fun _ _ es hes => by simp at hes; subst hes; decide)
+    (fun _ _ c hc => by simp at hc; subst hc; decide)
+    [one] (fun _ => [zero]) rfl (fun _ => False)
+    (fun _ _ hc => hc.elim) (fun h => absurd (List.cons.inj h).1 (by decide))
+    id [zero] (by decide) [()] [zero, one] (by decide) (by decide)
+  exact absurd h (by decide)
 
 end Dsig.Crypto.OuterWrap

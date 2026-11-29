@@ -143,7 +143,7 @@ where it is established.
 | Keccak-GKR and wiring: true claims on the table imply every signature verifies | theirs | `dsig-keccak-gkr`, `dsig-agg::wiring`; assumed here |
 | batching `K_b = 3` claims by powers of `gamma` | `(K_b - 1) / 2^320` | Lean: `Dsig.Spine.batch_bad_challenges_le`, used in `wrap_two_stage_sound` |
 | degree-2 sumcheck to one point | `2n / 2^320` | not proved for this instance; a hypothesis (`link`) of `wrap_two_stage_sound` |
-| bridge: false counts versus the linear form | `(320 * 2^l2 - 1) / abs(Ext5)` | Lean: `bridge_bad_challenges_le`, `bridge_sound` for any integral domain, instantiated at Fp61 (`bridge_bad_challenges_le_fp61`); the Ext5 instance the implementation needs is not in the development |
+| bridge: false counts versus the linear form | `(320 * 2^l2 - 1) / abs(Ext5)` | Lean: `bridge_bad_challenges_le`, `bridge_sound` for any integral domain, instantiated at Ext5, the field `eta` is drawn from (`bridge_bad_challenges_le_ext5`; `Dsig.Piop.Ext5Field` proves `X^5 - X - 5` irreducible over Fp61) |
 | bridge: true counts give the true GF(2^320) value | 0 | Lean: `bridge_parities`, `xorComb_coord`, `count_eq_of_mod_eq` |
 | opening sumcheck, boolean zerocheck, tier folds | `O(n) / abs(Ext5)`, `3 * 2^-144` challenge space | not proved in Lean |
 | LaBRADOR commit-and-fold | see finding 1 | not proved in Lean |
@@ -153,8 +153,13 @@ where it is established.
 `two_stage_bad_le`. The bridge's rows and the prover's counts depend on `gamma` and on the history
 between the two challenges (the sumcheck point); if the relation fails, the fraction of triples
 `(gamma, history, eta)` that let both stages pass is at most `(K_b - 1) / |S1| + (K - 1) / |S2|`.
-It takes the committed bit table as given and fixed before the challenges: that an accepted
-lattice opening yields such a table is the outer extractor, and it is not formalized.
+`wrap_end_to_end_sound` puts the lattice layer into the statement: it takes as an explicit
+hypothesis an extractor that yields a bit table fixed before the challenges, of which every
+accepted triple outside an error set of size `eOpen` makes the linear form true, adds `eOpen` to
+the bound, and concludes about the extracted table. `wrap_end_to_end_sound_shipped` is that
+theorem at `gamma` in GF(2^320) and `eta` in Ext5, the implementation's fields, whose domain
+instances are both constructed. The extractor itself (knowledge soundness and binding of the
+lattice layer) is a hypothesis, not a theorem.
 
 ### Finding 1: one fold challenge per LaBRADOR round over a fully split ring
 
@@ -384,8 +389,9 @@ The two-transcript extraction is simpler in a field: every nonzero difference is
   private. The aggregate needs no privacy (its hints are public), which is why it was the target.
 * **No recursion.** The inner GKR and wiring transcripts are shipped, not verified inside the
   outer proof.
-* **The outer extractor is not formalized**, and the sumcheck between batching and bridge is a
-  hypothesis of the composition theorem.
+* **The outer extractor is a hypothesis, not a theorem** (`extractor` in
+  `wrap_end_to_end_sound`), and the sumcheck between batching and bridge is a hypothesis of the
+  composition theorem (`link`).
 * **Tables above 2^26 bits** (88 signatures) are outside `AkitaShape`.
 
 ## Hot loops as byte-decomposed int8 GEMMs

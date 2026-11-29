@@ -72,7 +72,7 @@ end BenOrCard
 
 namespace Fp61Elems
 
-/-- All `p61` elements (never evaluated). -/
+/-- All `p61` elements. Proofs use its shape; nothing evaluates it. -/
 def elems : List Fp61 := (List.range p61).map Fp61.ofNat
 
 theorem length_elems : elems.length = p61 := by simp [elems]
