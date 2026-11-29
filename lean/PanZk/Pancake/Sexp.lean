@@ -6,6 +6,8 @@ inductive Sexp where
   | list (items : List Sexp)
   deriving BEq, Repr
 
+instance : Nonempty Sexp := ⟨.atom ""⟩
+
 namespace Sexp
 
 partial def skipSpace (input : List Char) : List Char :=
