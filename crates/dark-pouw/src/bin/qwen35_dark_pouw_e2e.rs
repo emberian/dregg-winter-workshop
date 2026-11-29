@@ -30,7 +30,7 @@ use dark_pouw::proof_freivalds::{
     integer_gemm_bound, prove_winning_tile, settle_integer_gemm, verify_winning_tile, Settled, WinningTileProof,
 };
 use dark_pouw::subring_ct_pt::{
-    keygen_pt6_3custodian, Pt6CustodianKeys, SeededPt6ActCt, SubringPt6Ctx, PRIMES6_PT, Q_PT6,
+    keygen_pt6_3custodian, JointRoundParams, Pt6CustodianKeys, SeededPt6ActCt, SubringPt6Ctx, PRIMES6_PT, Q_PT6,
 };
 use dark_pouw::qwen35_clear::{proj_f32_rm, rmsnorm_zero_centred, top_k_indices, ClearLayer, EMBED_TENSOR, FINAL_NORM_TENSOR};
 use dark_pouw::xof::{ds, Digest, SeedSource, Ts};
@@ -262,6 +262,8 @@ pub struct CustodianEncryptedBatch {
     pub a_centered: Vec<i64>,
     pub enc_ms: f64,
     pub expand_ms: f64,
+    /// Joint-rounding parameters the batch was encrypted with ([`JointRoundParams::worstcase_3c`] of its `K`).
+    pub jr: JointRoundParams,
 }
 
 impl CustodianEncryptedBatch {
@@ -276,7 +278,8 @@ impl CustodianEncryptedBatch {
         seeds: &SeedSource,
     ) -> Self {
         let t0 = Instant::now();
-        let ct = SeededPt6ActCt::encrypt_3custodian_shares(ctx, keys, m_shares, m_tok, k_pad, seeds);
+        let jr = JointRoundParams::worstcase_3c(k_pad);
+        let ct = SeededPt6ActCt::encrypt_3custodian_shares_with(ctx, keys, m_shares, m_tok, k_pad, seeds, &jr);
         let enc_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let t1 = Instant::now();
@@ -304,7 +307,7 @@ impl CustodianEncryptedBatch {
             }
         }
         let expand_ms = t1.elapsed().as_secs_f64() * 1e3;
-        Self { rows_pad, ct, a_planes9, a_centered, enc_ms, expand_ms }
+        Self { rows_pad, ct, a_planes9, a_centered, enc_ms, expand_ms, jr }
     }
 }
 
@@ -340,6 +343,15 @@ pub struct ProjStats {
     pub cbor_dec_us: f64,
     pub flat_enc_us: f64,
     pub flat_dec_us: f64,
+    /// Decryption scale `log2 Delta`, the largest decrypted `|message|`, and the window bound it must stay below.
+    pub dec_delta_bits: u32,
+    pub msg_abs_max: u64,
+    pub msg_window: i64,
+}
+
+/// Largest `|m|` among reconstructed decryption outputs (centred `Fp61`).
+fn msg_abs_max(shares: &[[u64; 3]]) -> u64 {
+    shares.iter().map(|s| { let v = fp61_add(fp61_add(s[0], s[1]), s[2]); if v > P61 / 2 { P61 - v } else { v } }).max().unwrap_or(0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -429,8 +441,9 @@ pub fn mine_and_dist_decrypt_3pc(
     let (settled, crt9_ms, settle_ms) = settle_9plane_output(crt9, &outs9, &enc.a_centered, w, &d, &job.root(), epoch_id == 1);
 
     let tdec = Instant::now();
-    let shares_fp61 = enc.ct.distributed_decrypt_6planes_3pc(ctx, keys, &settled, &w.b_int8, seeds)
+    let shares_fp61 = enc.ct.distributed_decrypt_6planes_3pc_with(ctx, keys, &settled, &w.b_int8, seeds, &enc.jr)
         .expect("settled token matches the ciphertext");
+    let (dec_delta_bits, msg_max, msg_window) = (enc.jr.delta_bits, msg_abs_max(&shares_fp61), enc.jr.msg_max().min(-enc.jr.msg_min()));
     let dist_decrypt_3pc_ms = tdec.elapsed().as_secs_f64() * 1e3;
 
     let st = ProjStats {
@@ -464,6 +477,9 @@ pub fn mine_and_dist_decrypt_3pc(
         cbor_dec_us,
         flat_enc_us,
         flat_dec_us,
+        dec_delta_bits,
+        msg_abs_max: msg_max,
+        msg_window,
     };
     (shares_fp61, st)
 }
@@ -665,7 +681,9 @@ fn mine_and_dist_decrypt_compact_mlwe_3pc(
 
     // Custodians decrypt ONLY the `ct.t_tok * d.n` active entries of the settled product.
     let tdec = Instant::now();
-    let shares_fp61 = ct.distributed_decrypt_active_rows_3pc(hints, &settled, d.n, seeds).expect("settled token matches the ciphertext");
+    let jr = JointRoundParams::worstcase_3c(ct.k);
+    let shares_fp61 = ct.distributed_decrypt_active_rows_3pc_with(hints, &settled, d.n, seeds, &jr).expect("settled token matches the ciphertext");
+    let (dec_delta_bits, msg_max, msg_window) = (jr.delta_bits, msg_abs_max(&shares_fp61), jr.msg_max().min(-jr.msg_min()));
     let dist_decrypt_3pc_ms = tdec.elapsed().as_secs_f64() * 1e3;
 
     let st = ProjStats {
@@ -682,6 +700,7 @@ fn mine_and_dist_decrypt_compact_mlwe_3pc(
         c_eff_ratio: solve9_wall_ms / (cheater9_wall_ms * (nonces_tried as f64)).max(1e-9),
         prove_tile_ms, verify_tile_ms, crt9_ms, settle_ms, dist_decrypt_3pc_ms,
         cbor_enc_us: 0.0, cbor_dec_us: 0.0, flat_enc_us: 0.0, flat_dec_us: 0.0,
+        dec_delta_bits, msg_abs_max: msg_max, msg_window,
     };
     (shares_fp61, st)
 }
@@ -730,7 +749,7 @@ pub fn run_layer0_swiglu_v2_compact_quad(
     let mut rescale_3pc_ms = trs0.elapsed().as_secs_f64() * 1e3;
 
     let te1 = Instant::now();
-    let ct_x1 = sk_1024.encrypt_3custodian_shares(&m_x_sh, m_tok, &SeedSource::OsEntropy).expect("within sample cap");
+    let ct_x1 = sk_1024.encrypt_3custodian_shares_with(&m_x_sh, m_tok, &SeedSource::OsEntropy, &JointRoundParams::worstcase_3c(sk_1024.k)).expect("within sample cap");
     let enc_x1_ms = te1.elapsed().as_secs_f64() * 1e3;
     let dummy_pt6 = SeededPt6ActCt { b_tok: ct_x1.t_tok, k: ct_x1.k, seed_a: ct_x1.seed_a, batch: ct_x1.batch, b_body: ct_x1.b_body.clone() };
     let ct_unif = check_ct_uniformity(&dummy_pt6);
@@ -765,7 +784,7 @@ pub fn run_layer0_swiglu_v2_compact_quad(
     rescale_3pc_ms += trs2.elapsed().as_secs_f64() * 1e3;
 
     let te2 = Instant::now();
-    let ct_act = sk_3584.encrypt_3custodian_shares(&m_act_sh, m_tok, &SeedSource::OsEntropy).expect("within sample cap");
+    let ct_act = sk_3584.encrypt_3custodian_shares_with(&m_act_sh, m_tok, &SeedSource::OsEntropy, &JointRoundParams::worstcase_3c(sk_3584.k)).expect("within sample cap");
     let enc_act_ms = te2.elapsed().as_secs_f64() * 1e3;
     let (down_sh, st_down) = mine_and_dist_decrypt_compact_mlwe_3pc(hints_down, crt9, &ct_act, enc_act_ms, w_down, true, 103, &SeedSource::OsEntropy);
 
@@ -1007,12 +1026,12 @@ fn write_results_json(
     );
 
     let proj_entries: Vec<String> = rep.projs.iter().map(|p| format!(
-        "    {{\"label\": {:?}, \"dims\": [{}, {}, {}], \"precommitted_target\": {}, \"nonces_tried\": {}, \"honest_winners\": {}, \"cheater_winners\": {}, \"subtiles_per_nonce\": {}, \"upload_bytes\": {}, \"download_6p_bytes\": {}, \"proof_cbor_bytes\": {}, \"proof_flat_bytes\": {}, \"enc_3pc_ms\": {:.4}, \"expand_ms\": {:.4}, \"commit_ms\": {:.4}, \"bare6_ms\": {:.4}, \"noise9_ms\": {:.4}, \"mine9_ms\": {:.4}, \"denoise9_ms\": {:.4}, \"solve9_wall_ms\": {:.4}, \"cheater9_wall_ms\": {:.4}, \"c_eff_ratio\": {:.6}, \"prove_tile_ms\": {:.4}, \"verify_tile_ms\": {:.4}, \"crt9_ms\": {:.4}, \"settle_dual_prime_ms\": {:.4}, \"dist_decrypt_3pc_ms\": {:.4}, \"cbor_enc_us\": {:.3}, \"cbor_dec_us\": {:.3}, \"flat_enc_us\": {:.3}, \"flat_dec_us\": {:.3}}}",
+        "    {{\"label\": {:?}, \"dims\": [{}, {}, {}], \"precommitted_target\": {}, \"nonces_tried\": {}, \"honest_winners\": {}, \"cheater_winners\": {}, \"subtiles_per_nonce\": {}, \"upload_bytes\": {}, \"download_6p_bytes\": {}, \"proof_cbor_bytes\": {}, \"proof_flat_bytes\": {}, \"enc_3pc_ms\": {:.4}, \"expand_ms\": {:.4}, \"commit_ms\": {:.4}, \"bare6_ms\": {:.4}, \"noise9_ms\": {:.4}, \"mine9_ms\": {:.4}, \"denoise9_ms\": {:.4}, \"solve9_wall_ms\": {:.4}, \"cheater9_wall_ms\": {:.4}, \"c_eff_ratio\": {:.6}, \"prove_tile_ms\": {:.4}, \"verify_tile_ms\": {:.4}, \"crt9_ms\": {:.4}, \"settle_dual_prime_ms\": {:.4}, \"dist_decrypt_3pc_ms\": {:.4}, \"cbor_enc_us\": {:.3}, \"cbor_dec_us\": {:.3}, \"flat_enc_us\": {:.3}, \"flat_dec_us\": {:.3}, \"dec_delta_bits\": {}, \"msg_abs_max\": {}, \"msg_window\": {}}}",
         p.label, p.dims.0, p.dims.1, p.dims.2, p.precommitted_target, p.nonces_tried, p.honest_winners, p.cheater_winners,
         p.subtiles_per_nonce, p.upload_bytes, p.download_6p_bytes, p.proof_cbor_bytes, p.proof_flat_bytes,
         p.enc_3pc_ms, p.expand_ms, p.commit_ms, p.bare6_ms, p.noise9_ms, p.mine9_ms, p.denoise9_ms,
         p.solve9_wall_ms, p.cheater9_wall_ms, p.c_eff_ratio, p.prove_tile_ms, p.verify_tile_ms,
-        p.crt9_ms, p.settle_ms, p.dist_decrypt_3pc_ms, p.cbor_enc_us, p.cbor_dec_us, p.flat_enc_us, p.flat_dec_us
+        p.crt9_ms, p.settle_ms, p.dist_decrypt_3pc_ms, p.cbor_enc_us, p.cbor_dec_us, p.flat_enc_us, p.flat_dec_us, p.dec_delta_bits, p.msg_abs_max, p.msg_window
     )).collect();
 
     let json = format!(
@@ -1079,10 +1098,10 @@ fn write_v2_comparison_json(
 
     let fmt_projs = |r: &Swiglu3PcReport| -> String {
         r.projs.iter().map(|p| format!(
-            "      {{\"label\": {:?}, \"dims\": [{}, {}, {}], \"upload_bytes\": {}, \"download_6p_bytes\": {}, \"proof_flat_bytes\": {}, \"enc_3pc_ms\": {:.3}, \"solve9_wall_ms\": {:.3}, \"cheater9_wall_ms\": {:.3}, \"c_eff_ratio\": {:.5}, \"verify_tile_ms\": {:.4}, \"crt9_ms\": {:.3}, \"settle_dual_prime_ms\": {:.3}, \"dist_decrypt_3pc_ms\": {:.3}}}",
+            "      {{\"label\": {:?}, \"dims\": [{}, {}, {}], \"upload_bytes\": {}, \"download_6p_bytes\": {}, \"proof_flat_bytes\": {}, \"enc_3pc_ms\": {:.3}, \"solve9_wall_ms\": {:.3}, \"cheater9_wall_ms\": {:.3}, \"c_eff_ratio\": {:.5}, \"verify_tile_ms\": {:.4}, \"crt9_ms\": {:.3}, \"settle_dual_prime_ms\": {:.3}, \"dist_decrypt_3pc_ms\": {:.3}, \"dec_delta_bits\": {}, \"msg_abs_max\": {}, \"msg_window\": {}}}",
             p.label, p.dims.0, p.dims.1, p.dims.2, p.upload_bytes, p.download_6p_bytes, p.proof_flat_bytes,
             p.enc_3pc_ms, p.solve9_wall_ms, p.cheater9_wall_ms, p.c_eff_ratio, p.verify_tile_ms,
-            p.crt9_ms, p.settle_ms, p.dist_decrypt_3pc_ms
+            p.crt9_ms, p.settle_ms, p.dist_decrypt_3pc_ms, p.dec_delta_bits, p.msg_abs_max, p.msg_window
         )).collect::<Vec<_>>().join(",\n")
     };
 
