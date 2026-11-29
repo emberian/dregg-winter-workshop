@@ -11,3 +11,5 @@ import Hfhss.C127OutputSwitch
 import Hfhss.ThreeCustodianNoise
 import Hfhss.AuthenticatedShares
 import Hfhss.ReceiverRerandomisation
+import Hfhss.ActiveFhe
+import Hfhss.VerifiedGates
