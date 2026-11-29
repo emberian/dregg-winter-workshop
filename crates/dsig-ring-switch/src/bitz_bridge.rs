@@ -85,6 +85,10 @@ use dsig_field::{Ext5, Fp, par};
 
 use crate::bitz_gkr::{self, GrandProductProof};
 
+/// Until the composed zero-knowledge prover calls it, only the tests use the leaf reduction.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod zk_leaf;
+
 /// Statistical slack of the masks: the whole message `(hat, R)` of the masked round is within
 /// `(5 2^l2_vars + 5) 2^-MASK_SLACK_BITS` of its simulation.
 pub const MASK_SLACK_BITS: usize = 80;
@@ -818,26 +822,12 @@ pub fn prove(
     prove_round(params, &public, words, r_p, v_p, round, t).map(|(p, c)| (v_p, p, c))
 }
 
-fn prove_round(
-    params: &BitzParams,
-    public: &Public,
-    words: &[u64],
-    r_p: &[Ext5],
-    v_p: Ext5,
-    round: MaskedRound,
-    t: &mut BinTranscript,
-) -> Result<(BitzProof, (Vec<BinExt>, BinExt)), BitzError> {
-    let (l1, l2, kb) = (params.l1(), params.l2(), params.kb);
-    bind(params, r_p, v_p, t);
-    let mwords = mask_words(params, &round.masks, &round.eps);
-    let (mask_commitment, mask_state) = pcs::commit(&params.mask_pcs, &mwords);
-    t.absorb_digest(b"bitz/mask-root", &mask_commitment.root);
-    absorb_integers(t, &round.hat, &round.correction);
-
-    // Hat products: leaves (i, c, k, j), i low.
-    let hat_prod_vars = params.l1_vars + 1;
-    let hat_batch_vars = K_VARS + params.l2_vars;
-    let leaves = par::map_range(1 << (hat_prod_vars + hat_batch_vars), 1 << 12, |x| {
+/// Hat-product leaves `(i, c, k, j)`, `i` low: `g^U1[i][k]` where the data bit `(i, j)` is set
+/// (`c = 0`), `g^(2^i)` where the mask bit `(i, k, j)` is set (`c = 1`, `i < kb`), else 1.
+fn hat_leaves(params: &BitzParams, public: &Public, words: &[u64], mwords: &[u64]) -> Vec<BinExt> {
+    let (l1, kb) = (params.l1(), params.kb);
+    let vars = params.l1_vars + 1 + K_VARS + params.l2_vars;
+    par::map_range(1 << vars, 1 << 12, |x| {
         let i = x & (l1 - 1);
         let rest = x >> params.l1_vars;
         let (blind, k, j) = (rest & 1 == 1, (rest >> 1) & 7, rest >> (1 + K_VARS));
@@ -845,25 +835,23 @@ fn prove_round(
             BinExt::ONE
         } else if !blind {
             if word_bit(words, i + l1 * j) { public.g_u1[COORDS * i + k] } else { BinExt::ONE }
-        } else if i < kb && word_bit(&mwords, i + (k << T_VARS) + (j << (T_VARS + K_VARS))) {
+        } else if i < kb && word_bit(mwords, i + (k << T_VARS) + (j << (T_VARS + K_VARS))) {
             public.sigma_g[i]
         } else {
             BinExt::ONE
         }
-    });
-    // The asserted products are recomputed from the published integers, as the verifier does.
-    let claimed = hat_outputs(params, &round.hat);
-    let (_, hat_gkr, (rho_a, _)) = bitz_gkr::prove(leaves, Some(claimed), hat_batch_vars, hat_prod_vars, b"bitz/hat-gkr", t);
+    })
+}
 
-    // Correction products: leaves (t, k, j, c), t low.
-    let bases = public.correction_bases(params);
-    let sigma_gp = sigma_powers(g_pow_u64(P), 1 << T_VARS);
-    let mvars = params.mask_vars();
-    let cleaves = par::map_range(1 << (mvars + K_VARS), 1 << 12, |x| {
+/// Correction-product leaves `(t, k, j, c)`, `t` low: the base of `(c, t, k, j)` where the mask
+/// bit `(t, k, j)` is set, else 1.
+fn correction_leaves(params: &BitzParams, bases: &[BinExt], sigma_gp: &[BinExt], mwords: &[u64]) -> Vec<BinExt> {
+    let (l2, kb, mvars) = (params.l2(), params.kb, params.mask_vars());
+    par::map_range(1 << (mvars + K_VARS), 1 << 12, |x| {
         let m = x & ((1 << mvars) - 1);
         let c = x >> mvars;
         let (tt, k, j) = (m & 0xFF, (m >> T_VARS) & 7, m >> (T_VARS + K_VARS));
-        if c >= COORDS || !word_bit(&mwords, m) {
+        if c >= COORDS || !word_bit(mwords, m) {
             return BinExt::ONE;
         }
         if k < COORDS {
@@ -873,7 +861,38 @@ fn prove_round(
         } else {
             BinExt::ONE
         }
-    });
+    })
+}
+
+fn prove_round(
+    params: &BitzParams,
+    public: &Public,
+    words: &[u64],
+    r_p: &[Ext5],
+    v_p: Ext5,
+    round: MaskedRound,
+    t: &mut BinTranscript,
+) -> Result<(BitzProof, (Vec<BinExt>, BinExt)), BitzError> {
+    let l1 = params.l1();
+    bind(params, r_p, v_p, t);
+    let mwords = mask_words(params, &round.masks, &round.eps);
+    let (mask_commitment, mask_state) = pcs::commit(&params.mask_pcs, &mwords);
+    t.absorb_digest(b"bitz/mask-root", &mask_commitment.root);
+    absorb_integers(t, &round.hat, &round.correction);
+
+    // Hat products: leaves (i, c, k, j), i low.
+    let hat_prod_vars = params.l1_vars + 1;
+    let hat_batch_vars = K_VARS + params.l2_vars;
+    let leaves = hat_leaves(params, public, words, &mwords);
+    // The asserted products are recomputed from the published integers, as the verifier does.
+    let claimed = hat_outputs(params, &round.hat);
+    let (_, hat_gkr, (rho_a, _)) = bitz_gkr::prove(leaves, Some(claimed), hat_batch_vars, hat_prod_vars, b"bitz/hat-gkr", t);
+
+    // Correction products: leaves (t, k, j, c), t low.
+    let bases = public.correction_bases(params);
+    let sigma_gp = sigma_powers(g_pow_u64(P), 1 << T_VARS);
+    let mvars = params.mask_vars();
+    let cleaves = correction_leaves(params, &bases, &sigma_gp, &mwords);
     let claimed = correction_outputs(&round.correction);
     let (_, correction_gkr, (rho_b, _)) = bitz_gkr::prove(cleaves, Some(claimed), K_VARS, mvars, b"bitz/correction-gkr", t);
 

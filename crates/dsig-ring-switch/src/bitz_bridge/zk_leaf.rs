@@ -1,0 +1,524 @@
+//! The leaf reduction of a zero-knowledge BitZ bridge (`crate::bitz_zk`, §3): one masked
+//! sumcheck that takes the leaf claims of both zero-knowledge GKRs to one claim on the blinded
+//! data table, one on the blinded mask table, and one value of each GKR's last layer mask.
+//!
+//! # The claim
+//!
+//! A leaf is `1 + bit (w + 1)`, so `V~(rho) + 1 = sum_x eq(rho, x) (w(x) + 1) bit(x)`. The GKR
+//! leaf claims are `lambda_a = V_a~(rho_a) + kappa_a R_a(rho_a0, rho_a1)` and
+//! `lambda_c = V_c~(rho_c) + kappa_c R_c(rho_c0, rho_c1)` (`bitz_gkr::ZkLeafClaim`). As in the
+//! plain bridge, `V_a~(rho_a) + 1 = (1 + rho_c) S_D + rho_c S_M` with `S_D = sum_i h(i) D_rho(i)`
+//! (`j` folded against `eq(rho_j, .)` by the prover) and `S_M = sum_m bw(m) M(m)`, and
+//! `V_c~(rho_c) + 1 = sum_m wb(m) M(m)`. With `alpha` drawn after both GKRs, the sumcheck proves
+//!
+//! `(lambda_a + 1) + alpha (lambda_c + 1) = sum_{x, b} F(x, b)`, where
+//!
+//! `F = (1 + b) [ (1 + rho_c) h(x_lo) P_l1(x) D'_rho(x, b) + (rho_c bw + alpha wb)(x_m) P_mvars(x) M'(x, b)
+//!   + (kappa_a eq(rho_a01, x01) R_a(x0, x1) + alpha kappa_c eq(rho_c01, x01) R_c(x0, x1)) P_2(x) ]`
+//!
+//! over `n = mvars + mask_pad` variables `x` and the blinding variable `b` (last). Here
+//! `P_s(x) = prod_{s <= j < n} (1 + x_j)`. `D'` and `M'` are the committed tables: the real
+//! table, a padding region, and a uniform blinding half at `b = 1`. Every variable a term does not
+//! read carries the weight `1 + x`, and in characteristic 2 summing such a variable keeps its zero
+//! slice (`Dsig.Crypto.BitzZkLeaf.weighted_coordinate_keeps_zero_slice`). So neither the padding
+//! nor the blinding half changes the claim, and the `R` terms sum to `kappa R(rho_0, rho_1)`. Every
+//! summand is a product of two multilinear tables: degree 2 in every variable.
+//!
+//! # What it reveals
+//!
+//! The masked sumcheck's transcript (simulated from the claim and the final value by
+//! `Dsig.Crypto.ZkSumcheckChar2.char2_masked_sumcheck_simulator_bijection`), and the four values
+//! the verifier needs for the final value: `D'~(z_D)`, `M'~(z_M)`, `R_a(r_0, r_1)` and
+//! `R_c(r_0, r_1)`. The two table values are blinded through the uniform top coordinate `r_b`
+//! (the lanes `zk_bitpcs` reveals, `Dsig.Crypto.ZkBitPcs.lanes_blinding_bijection`). The `R`
+//! values are the third coordinate of each last layer's triple, uniform with the revealed children
+//! when `r_1 != rho_1` (`Dsig.Crypto.BitzZkGkr.layer_triple_bijective`). Prover and verifier
+//! refuse `r_1 = rho_a1` or `r_1 = rho_c1` (probability `2 / 2^320`). The composition is
+//! `Dsig.Crypto.BitzZkLeaf.leaf_zk_simulator`.
+//!
+//! The caller must discharge three things: the two table claims (hiding openings, one per table),
+//! the two `R` values and the mask queries (the mask bank). Without them the leaf is not sound.
+
+use dsig_binfield::poly::{eq_eval, eq_table, fold, mle_eval};
+use dsig_binfield::zk_bitpcs::{LANE_VARS, MIN_SPAN_VARS};
+use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
+use dsig_binfield::{BinExt, BinTranscript};
+use dsig_field::par;
+use dsig_field::rng::XofRng;
+use dsig_field::sumcheck::product_message;
+
+use super::{
+    BitzParams, K_VARS, Public, T_VARS, blind_factors, correction_weight, correction_weight_eval, data_weight,
+    g_pow_u64, sigma_powers, split_corr_point, split_hat_point, word_bit,
+};
+use crate::bitz_gkr::{ZkLeafClaim, lde_mask_eval};
+use dsig_field::fp::P;
+
+/// Smallest committed table: 6 lane variables, the span condition's 9, and the blinding variable.
+pub const MIN_TABLE_VARS: usize = LANE_VARS + MIN_SPAN_VARS + 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZkLeafError {
+    Shape,
+    /// The final point's coordinate 1 equals a GKR leaf point's coordinate 1.
+    Coincident,
+    Sumcheck,
+    /// The final value does not match the four opened values.
+    Final,
+}
+
+/// Variable layout of the leaf sumcheck and the two blinded tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeafShape {
+    pub log_n: usize,
+    pub l1: usize,
+    pub l2: usize,
+    pub mvars: usize,
+    /// Padding variables of the data table, between `j` and `b`.
+    pub data_pad: usize,
+    /// Padding variables of the mask table, between `m` and `b`.
+    pub mask_pad: usize,
+    /// Variables `x` of the sumcheck (`b` comes after them).
+    pub n: usize,
+}
+
+impl LeafShape {
+    pub fn new(params: &BitzParams) -> Self {
+        let (log_n, l1, l2, mvars) = (params.log_n, params.l1_vars, params.l2_vars, params.mask_vars());
+        let data_pad = MIN_TABLE_VARS.saturating_sub(log_n + 1);
+        let mask_pad = MIN_TABLE_VARS.saturating_sub(mvars + 1);
+        let n = mvars + mask_pad;
+        assert!(l1 + data_pad <= n, "the data variables fit in the mask variables");
+        Self { log_n, l1, l2, mvars, data_pad, mask_pad, n }
+    }
+
+    /// Variables of the blinded data table `(i, j, pad, b)`.
+    pub fn data_vars(&self) -> usize {
+        self.log_n + self.data_pad + 1
+    }
+
+    /// Variables of the blinded mask table `(m, pad, b)`.
+    pub fn mask_vars(&self) -> usize {
+        self.n + 1
+    }
+
+    pub fn degrees(&self) -> Vec<usize> {
+        vec![2; self.n + 1]
+    }
+}
+
+/// A committed table: `words` (`2^real_vars` bits) in the zero slice, zeros in the padding
+/// region, and uniform bits in the blinding half.
+pub fn blinded_table(words: &[u64], real_vars: usize, pad: usize, rng: &mut XofRng) -> Vec<u64> {
+    assert_eq!(words.len() * 64, 1 << real_vars);
+    let half = 1usize << (real_vars + pad - 6);
+    let mut out = words.to_vec();
+    out.resize(half, 0);
+    out.extend((0..half).map(|_| rng.next_u64()));
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkLeafProof {
+    pub sumcheck: ZkSumcheckProof,
+    /// `[D'~(z_D), M'~(z_M), R_a(r_0, r_1), R_c(r_0, r_1)]`.
+    pub values: [BinExt; 4],
+}
+
+impl ZkLeafProof {
+    pub fn byte_len(&self) -> usize {
+        self.sumcheck.byte_len() + 4 * dsig_binfield::BIN_EXT_BYTES
+    }
+}
+
+/// What the caller must discharge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeafClaims {
+    /// `D'~(z_D) = v_D` on the blinded data table.
+    pub data: (Vec<BinExt>, BinExt),
+    /// `M'~(z_M) = v_M` on the blinded mask table.
+    pub mask: (Vec<BinExt>, BinExt),
+    /// `(r_0, r_1)`, where both last layer masks are opened.
+    pub r01: (BinExt, BinExt),
+    pub r_a: BinExt,
+    pub r_c: BinExt,
+    /// The sumcheck mask's queries.
+    pub mask_queries: MaskQueries,
+}
+
+fn absorb_shape(shape: &LeafShape, t: &mut BinTranscript) {
+    let d = [shape.log_n, shape.l1, shape.mvars, shape.data_pad, shape.mask_pad].map(|x| x as u8);
+    t.absorb(b"bitz-zk-leaf/shape", &d);
+}
+
+fn claim_of(alpha: BinExt, hat: &ZkLeafClaim, corr: &ZkLeafClaim) -> BinExt {
+    (hat.value ^ BinExt::ONE) ^ (alpha * (corr.value ^ BinExt::ONE))
+}
+
+/// `prod_{s <= j < n} (1 + r_j)`.
+fn tail(r: &[BinExt], s: usize) -> BinExt {
+    r[s..].iter().fold(BinExt::ONE, |a, &x| a * (BinExt::ONE ^ x))
+}
+
+/// A sum of products of two multilinear tables.
+struct PairSum(Vec<Vec<Vec<BinExt>>>);
+
+impl RoundOracle for PairSum {
+    fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
+        let mut full = vec![BinExt::ZERO; degree + 1];
+        for pair in &self.0 {
+            let msg = product_message(pair, degree);
+            let sum = par::map_range(pair[0].len(), 1 << 12, |x| pair[0][x] * pair[1][x]).into_iter().fold(BinExt::ZERO, |a, x| a ^ x);
+            full[0] ^= msg[0];
+            full[1] ^= sum ^ msg[0];
+            for (f, &m) in full[2..].iter_mut().zip(&msg[1..]) {
+                *f ^= m;
+            }
+        }
+        full
+    }
+
+    fn bind(&mut self, r: BinExt) {
+        for pair in &mut self.0 {
+            for t in pair.iter_mut() {
+                *t = fold(t, r);
+            }
+        }
+    }
+}
+
+/// Prover inputs that are not public.
+pub struct LeafWitness<'a> {
+    /// Blinded data table, `shape.data_vars()` variables.
+    pub data: &'a [u64],
+    /// Blinded mask table, `shape.mask_vars()` variables.
+    pub mask: &'a [u64],
+    /// Last layer masks `[a, b, c]` of the hat and correction GKRs.
+    pub r_a: [BinExt; 3],
+    pub r_c: [BinExt; 3],
+    pub sumcheck_mask: &'a Char2Mask,
+}
+
+/// The four weight-table pairs of `F` as dense tables over `(x, b)`, `b` the top bit.
+fn tables(
+    params: &BitzParams,
+    public: &Public,
+    shape: &LeafShape,
+    hat: &ZkLeafClaim,
+    corr: &ZkLeafClaim,
+    alpha: BinExt,
+    w: &LeafWitness,
+) -> Vec<Vec<Vec<BinExt>>> {
+    let (n, l1, mvars, log_n, pd) = (shape.n, shape.l1, shape.mvars, shape.log_n, shape.data_pad);
+    let size = 1usize << (n + 1);
+    let hp = split_hat_point(params, &hat.point);
+    let cp = split_corr_point(params, &corr.point);
+    let rho_c = hp.c;
+
+    let h = data_weight(public, &hp);
+    let wd = par::map_range(size, 1 << 12, |x| if x >> l1 == 0 { (BinExt::ONE ^ rho_c) * h[x] } else { BinExt::ZERO });
+    let eq_j = eq_table(hp.j);
+    let td = par::map_range(size, 1 << 10, |xb| {
+        let (x, b) = (xb & ((1 << n) - 1), xb >> n);
+        let (i, s) = (x & ((1 << l1) - 1), ((x >> l1) & ((1 << pd) - 1)) + (b << pd));
+        eq_j.iter().enumerate().fold(BinExt::ZERO, |a, (j, &e)| {
+            if word_bit(w.data, i + (j << l1) + (s << log_n)) { a ^ e } else { a }
+        })
+    });
+
+    let (fa, fb, fc) = blind_factors(params, public, &hp);
+    let bases = public.correction_bases(params);
+    let sigma_gp = sigma_powers(g_pow_u64(P), 1 << T_VARS);
+    let wb = correction_weight(params, &bases, &sigma_gp, &cp);
+    let wm = par::map_range(size, 1 << 12, |x| {
+        if x >> mvars != 0 {
+            return BinExt::ZERO;
+        }
+        let bw = fa[x & 0xFF] * fb[(x >> T_VARS) & 7] * fc[x >> (T_VARS + K_VARS)];
+        (rho_c * bw) ^ (alpha * wb[x])
+    });
+    let tm = par::map_range(size, 1 << 12, |x| BinExt::from_bit(word_bit(w.mask, x)));
+
+    let r_term = |point: &[BinExt], scale: BinExt, abc: [BinExt; 3]| {
+        let e = eq_table(&point[..2]);
+        let wr = (0..size).map(|x| if x >> 2 == 0 { scale * e[x] } else { BinExt::ZERO }).collect();
+        let rt = (0..size)
+            .map(|x| lde_mask_eval(abc, BinExt::from_bit(x & 1 == 1), BinExt::from_bit(x & 2 == 2)))
+            .collect();
+        vec![wr, rt]
+    };
+    let ra = r_term(hp.i, hat.kappa, w.r_a);
+    let rc = r_term(cp.t, alpha * corr.kappa, w.r_c);
+    vec![vec![wd, td], vec![wm, tm], ra, rc]
+}
+
+/// Split the sumcheck point into the table claim points.
+fn points(params: &BitzParams, shape: &LeafShape, hat: &ZkLeafClaim, r: &[BinExt]) -> (Vec<BinExt>, Vec<BinExt>) {
+    let hp = split_hat_point(params, &hat.point);
+    let (x, rb) = (&r[..shape.n], r[shape.n]);
+    let z_d: Vec<BinExt> = x[..shape.l1]
+        .iter()
+        .chain(hp.j)
+        .chain(&x[shape.l1..shape.l1 + shape.data_pad])
+        .copied()
+        .chain(std::iter::once(rb))
+        .collect();
+    (z_d, r.to_vec())
+}
+
+fn coincident(params: &BitzParams, hat: &ZkLeafClaim, corr: &ZkLeafClaim, r: &[BinExt]) -> bool {
+    let (hp, cp) = (split_hat_point(params, &hat.point), split_corr_point(params, &corr.point));
+    r[1] == hp.i[1] || r[1] == cp.t[1]
+}
+
+/// Prove the leaf claims of the two zero-knowledge GKRs. The transcript must already hold both
+/// GKR transcripts (and, before them, the commitments to the tables and the mask bank).
+pub(super) fn prove_leaf(
+    params: &BitzParams,
+    public: &Public,
+    hat: &ZkLeafClaim,
+    corr: &ZkLeafClaim,
+    w: &LeafWitness,
+    t: &mut BinTranscript,
+) -> Result<(ZkLeafProof, LeafClaims), ZkLeafError> {
+    let shape = LeafShape::new(params);
+    if w.data.len() * 64 != 1 << shape.data_vars() || w.mask.len() * 64 != 1 << shape.mask_vars() {
+        return Err(ZkLeafError::Shape);
+    }
+    absorb_shape(&shape, t);
+    let alpha = t.challenge_ext();
+    let claim = claim_of(alpha, hat, corr);
+    let mut oracle = PairSum(tables(params, public, &shape, hat, corr, alpha, w));
+    let (sumcheck, r) = zk_sumcheck::prove(claim, &mut oracle, &shape.degrees(), w.sumcheck_mask, b"bitz-zk-leaf/round", t);
+    if coincident(params, hat, corr, &r) {
+        return Err(ZkLeafError::Coincident);
+    }
+    let (z_d, z_m) = points(params, &shape, hat, &r);
+    let v_d = dsig_binfield::poly::mle_eval_bits(w.data, &z_d);
+    let v_m = dsig_binfield::poly::mle_eval_bits(w.mask, &z_m);
+    let (r0, r1) = (r[0], r[1]);
+    let values = [v_d, v_m, lde_mask_eval(w.r_a, r0, r1), lde_mask_eval(w.r_c, r0, r1)];
+    t.absorb_ext(b"bitz-zk-leaf/values", &values);
+    let mask_queries = MaskQueries { point: r.clone(), evals: sumcheck.mask_evals.clone() };
+    let claims = LeafClaims { data: (z_d, v_d), mask: (z_m, v_m), r01: (r0, r1), r_a: values[2], r_c: values[3], mask_queries };
+    Ok((ZkLeafProof { sumcheck, values }, claims))
+}
+
+/// Verify [`prove_leaf`]. Returns what the caller must discharge.
+pub(super) fn verify_leaf(
+    params: &BitzParams,
+    public: &Public,
+    hat: &ZkLeafClaim,
+    corr: &ZkLeafClaim,
+    proof: &ZkLeafProof,
+    t: &mut BinTranscript,
+) -> Result<LeafClaims, ZkLeafError> {
+    let shape = LeafShape::new(params);
+    let hat_len = params.l1_vars + 1 + K_VARS + params.l2_vars;
+    let corr_len = shape.mvars + K_VARS;
+    if hat.point.len() != hat_len || corr.point.len() != corr_len {
+        return Err(ZkLeafError::Shape);
+    }
+    absorb_shape(&shape, t);
+    let alpha = t.challenge_ext();
+    let claim = claim_of(alpha, hat, corr);
+    let (r, f_final, mask_queries) =
+        zk_sumcheck::verify(claim, &proof.sumcheck, &shape.degrees(), b"bitz-zk-leaf/round", t).ok_or(ZkLeafError::Sumcheck)?;
+    if coincident(params, hat, corr, &r) {
+        return Err(ZkLeafError::Coincident);
+    }
+    let [v_d, v_m, ra, rc] = proof.values;
+    let hp = split_hat_point(params, &hat.point);
+    let cp = split_corr_point(params, &corr.point);
+    let (x, rb) = (&r[..shape.n], r[shape.n]);
+    let rho_c = hp.c;
+
+    let data = (BinExt::ONE ^ rho_c) * mle_eval(&data_weight(public, &hp), &x[..shape.l1]) * tail(x, shape.l1) * v_d;
+    let (fa, fb, fc) = blind_factors(params, public, &hp);
+    let m = &x[..shape.mvars];
+    let bw = mle_eval(&fa, &m[..T_VARS]) * mle_eval(&fb, &m[T_VARS..T_VARS + K_VARS]) * mle_eval(&fc, &m[T_VARS + K_VARS..]);
+    let wb = correction_weight_eval(params, public, &cp, m);
+    let mask = ((rho_c * bw) ^ (alpha * wb)) * tail(x, shape.mvars) * v_m;
+    let lde = ((hat.kappa * eq_eval(&hp.i[..2], &x[..2]) * ra) ^ (alpha * corr.kappa * eq_eval(&cp.t[..2], &x[..2]) * rc)) * tail(x, 2);
+    if (BinExt::ONE ^ rb) * (data ^ mask ^ lde) != f_final {
+        return Err(ZkLeafError::Final);
+    }
+    t.absorb_ext(b"bitz-zk-leaf/values", &proof.values);
+    let (z_d, z_m) = points(params, &shape, hat, &r);
+    Ok(LeafClaims { data: (z_d, v_d), mask: (z_m, v_m), r01: (r[0], r[1]), r_a: ra, r_c: rc, mask_queries })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{COORDS, U256, correction_leaves, hat_leaves, mask_words, masked_round_with};
+    use super::*;
+    use crate::bitz_gkr::{self, ZkGkrMasks};
+    use dsig_field::Ext5;
+
+    fn ext(rng: &mut XofRng) -> BinExt {
+        BinExt([(); 5].map(|_| dsig_binfield::GF2_64(rng.next_u64())))
+    }
+
+    struct Setup {
+        params: BitzParams,
+        public: Public,
+        data: Vec<u64>,
+        mask: Vec<u64>,
+        hat_masks: ZkGkrMasks,
+        corr_masks: ZkGkrMasks,
+        leaf_mask: Char2Mask,
+        hat_claim: ZkLeafClaim,
+        corr_claim: ZkLeafClaim,
+        /// Transcript after both GKRs.
+        t: BinTranscript,
+    }
+
+    /// The masked round, both zero-knowledge GKRs on the real leaves, and the blinded tables.
+    fn setup(log_n: usize, seed: u8, flip_data_bit: Option<usize>) -> Setup {
+        let params = BitzParams::new(log_n).unwrap();
+        let shape = LeafShape::new(&params);
+        let mut rng = XofRng::from_seed([seed; 32]);
+        let words: Vec<u64> = (0..(1usize << log_n) / 64).map(|_| rng.next_u64()).collect();
+        let r_p: Vec<Ext5> = (0..log_n).map(|_| rng.ext5()).collect();
+        let public = Public::new(&params, &r_p);
+        let masks = (0..COORDS * params.l2()).map(|_| U256::random(&mut rng, params.kb)).collect();
+        let eps = core::array::from_fn(|_| U256::random(&mut rng, params.ke));
+        let round = masked_round_with(&params, &public, &words, masks, eps);
+        let mwords = mask_words(&params, &round.masks, &round.eps);
+
+        let hat_vars = (K_VARS + params.l2_vars, params.l1_vars + 1);
+        let corr_vars = (K_VARS, params.mask_vars());
+        let hat_masks = ZkGkrMasks::random(hat_vars.0, hat_vars.1, || ext(&mut rng));
+        let corr_masks = ZkGkrMasks::random(corr_vars.0, corr_vars.1, || ext(&mut rng));
+        let leaf_mask = Char2Mask::random(&shape.degrees(), || ext(&mut rng));
+
+        let mut t = BinTranscript::new(b"leaf-test");
+        let (_, _, hat_claim) =
+            bitz_gkr::prove_zk(hat_leaves(&params, &public, &words, &mwords), None, hat_vars.0, hat_vars.1, &hat_masks, b"h", &mut t);
+        let bases = public.correction_bases(&params);
+        let sigma_gp = sigma_powers(g_pow_u64(P), 1 << T_VARS);
+        let cleaves = correction_leaves(&params, &bases, &sigma_gp, &mwords);
+        let (_, _, corr_claim) = bitz_gkr::prove_zk(cleaves, None, corr_vars.0, corr_vars.1, &corr_masks, b"c", &mut t);
+
+        let mut data_words = words.clone();
+        if let Some(i) = flip_data_bit {
+            data_words[i / 64] ^= 1 << (i % 64);
+        }
+        let data = blinded_table(&data_words, log_n, shape.data_pad, &mut rng);
+        let mask = blinded_table(&mwords, params.mask_vars(), shape.mask_pad, &mut rng);
+        Setup { params, public, data, mask, hat_masks, corr_masks, leaf_mask, hat_claim, corr_claim, t }
+    }
+
+    fn witness(s: &Setup) -> LeafWitness<'_> {
+        LeafWitness {
+            data: &s.data,
+            mask: &s.mask,
+            r_a: *s.hat_masks.lde.last().unwrap(),
+            r_c: *s.corr_masks.lde.last().unwrap(),
+            sumcheck_mask: &s.leaf_mask,
+        }
+    }
+
+    fn run(s: &Setup, tamper: impl FnOnce(&mut ZkLeafProof)) -> Result<(LeafClaims, LeafClaims), ZkLeafError> {
+        let mut tp = s.t.clone();
+        let (mut proof, claims) = prove_leaf(&s.params, &s.public, &s.hat_claim, &s.corr_claim, &witness(s), &mut tp)?;
+        tamper(&mut proof);
+        let mut tv = s.t.clone();
+        let vclaims = verify_leaf(&s.params, &s.public, &s.hat_claim, &s.corr_claim, &proof, &mut tv)?;
+        Ok((claims, vclaims))
+    }
+
+    #[test]
+    fn leaf_roundtrip_and_claims() {
+        for log_n in [13, 14] {
+            let s = setup(log_n, 3, None);
+            let shape = LeafShape::new(&s.params);
+            let (p, v) = run(&s, |_| ()).unwrap();
+            assert_eq!(p, v);
+            assert_eq!(v.data.0.len(), shape.data_vars());
+            assert_eq!(v.mask.0.len(), shape.mask_vars());
+            assert!(shape.data_vars() >= MIN_TABLE_VARS && shape.mask_vars() >= MIN_TABLE_VARS);
+            assert_eq!(dsig_binfield::poly::mle_eval_bits(&s.data, &v.data.0), v.data.1);
+            assert_eq!(dsig_binfield::poly::mle_eval_bits(&s.mask, &v.mask.0), v.mask.1);
+            let (r0, r1) = v.r01;
+            assert_eq!(lde_mask_eval(*s.hat_masks.lde.last().unwrap(), r0, r1), v.r_a);
+            assert_eq!(lde_mask_eval(*s.corr_masks.lde.last().unwrap(), r0, r1), v.r_c);
+        }
+    }
+
+    /// The blinding half and the padding region are read by no relation: any contents pass.
+    #[test]
+    fn blinding_and_padding_contents_are_free() {
+        let mut s = setup(13, 5, None);
+        let shape = LeafShape::new(&s.params);
+        let real = 1usize << (shape.log_n - 6);
+        let half = s.data.len() / 2;
+        for w in &mut s.data[real..half] {
+            *w = !*w;
+        }
+        for w in &mut s.data[half..] {
+            *w = w.rotate_left(7) ^ 0x9e37_79b9_7f4a_7c15;
+        }
+        let mhalf = s.mask.len() / 2;
+        for w in &mut s.mask[mhalf..] {
+            *w = !*w;
+        }
+        run(&s, |_| ()).unwrap();
+    }
+
+    #[test]
+    fn tooth_one_flipped_data_bit_fails_the_leaf() {
+        let s = setup(13, 7, Some(1234));
+        assert_eq!(run(&s, |_| ()).unwrap_err(), ZkLeafError::Final);
+    }
+
+    #[test]
+    fn tooth_tampered_leaf_proofs_are_rejected() {
+        let s = setup(13, 9, None);
+        for k in 0..4 {
+            let e = run(&s, |p| p.values[k] ^= BinExt::ONE).unwrap_err();
+            assert_eq!(e, ZkLeafError::Final, "value {k}");
+        }
+        let e = run(&s, |p| p.sumcheck.rounds[2][0] ^= BinExt::ONE).unwrap_err();
+        assert!(matches!(e, ZkLeafError::Sumcheck | ZkLeafError::Final), "{e:?}");
+        let e = run(&s, |p| p.sumcheck.mask_sum ^= BinExt::ONE).unwrap_err();
+        assert!(matches!(e, ZkLeafError::Sumcheck | ZkLeafError::Final), "{e:?}");
+    }
+
+    #[test]
+    fn coincident_coordinates_are_refused() {
+        let s = setup(13, 11, None);
+        let hp = split_hat_point(&s.params, &s.hat_claim.point);
+        let cp = split_corr_point(&s.params, &s.corr_claim.point);
+        let n = LeafShape::new(&s.params).n + 1;
+        let mut r = vec![BinExt::ONE; n];
+        assert!(!coincident(&s.params, &s.hat_claim, &s.corr_claim, &r));
+        r[1] = hp.i[1];
+        assert!(coincident(&s.params, &s.hat_claim, &s.corr_claim, &r));
+        r[1] = cp.t[1];
+        assert!(coincident(&s.params, &s.hat_claim, &s.corr_claim, &r));
+    }
+
+    /// Prover and verifier time of the structured leaf sumcheck. Run with
+    /// `--ignored --nocapture leaf_cost`.
+    #[test]
+    #[ignore]
+    fn leaf_cost() {
+        for log_n in [13, 16, 18] {
+            let s = setup(log_n, 13, None);
+            let t0 = std::time::Instant::now();
+            let mut tp = s.t.clone();
+            let (proof, _) = prove_leaf(&s.params, &s.public, &s.hat_claim, &s.corr_claim, &witness(&s), &mut tp).unwrap();
+            let p = t0.elapsed();
+            let t0 = std::time::Instant::now();
+            let mut tv = s.t.clone();
+            verify_leaf(&s.params, &s.public, &s.hat_claim, &s.corr_claim, &proof, &mut tv).unwrap();
+            println!(
+                "log_n {log_n}: leaf sumcheck {} rounds, {} B, prove {p:?}, verify {:?}",
+                LeafShape::new(&s.params).n + 1,
+                proof.byte_len(),
+                t0.elapsed()
+            );
+        }
+    }
+}
