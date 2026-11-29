@@ -161,16 +161,32 @@ theorem natCast_D2 {β : Nat} (hβ : 1 ≤ β) :
   rw [Semiring.natCast_mul, Semiring.natCast_mul, natCast_sub' hβ]; grind
 
 /-- **`τ` is bounded below for every lattice dimension.** -/
-theorem tauLo_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {nr β : Nat}
-    (hβ : 2 ≤ β) (hw : 0 < (ivW β).lo) (hb : 0 < (dualB2 P nr).lo) {d : Nat} (hd : 0 < d) :
-    ((tauLo P C nr β : Int) : K) ≤ (scale : K) * (2 * Lattice.dualLogTau R P C nr d β) := by
+theorem tauLo_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {nr' nr β : Nat}
+    (hnr : nr' ≤ nr) (hβ : 2 ≤ β) (hw : 0 < (ivW β).lo) (hb : 0 < (dualB2 P nr').lo) {d : Nat}
+    (hd : 0 < d) :
+    ((tauLo P C nr' β : Int) : K) ≤ (scale : K) * (2 * Lattice.dualLogTau R P C nr d β) := by
   have hs := scale_pos (K := K)
   have hL := logDelta_pos R hβ hw
   have eW := ivW_encl R hβ
-  have eB := dualB2_encl R hP nr
+  have eB' := dualB2_encl R hP nr'
+  have hB2' := eB'.pos hb
+  have hnrK : ((nr' : Nat) : K) ≤ (nr : K) := OrderedRing.natCast_le_natCast_of_le _ _ hnr
+  have hnr0 : (0 : K) ≤ ((nr' : Nat) : K) := OrderedRing.natCast_nonneg
+  have hc : 0 < 2 * R.log2 (P.q : K) + Lattice.logVarS R P - Lattice.logVarE R P := by
+    rcases LinearOrder.trichotomy 0 (2 * R.log2 (P.q : K) + Lattice.logVarS R P - Lattice.logVarE R P)
+      with h' | h' | h'
+    · exact h'
+    · rw [← h', Semiring.mul_zero] at hB2'; grind
+    · have := OrderedRing.mul_nonpos_of_nonneg_of_nonpos hnr0 (Preorder.le_of_lt h'); grind
+  have hmono := OrderedRing.mul_le_mul_of_nonneg_right hnrK (Preorder.le_of_lt hc)
+  have eB1 : ((dualB2 P nr').lo : K)
+      ≤ (scale : K) * ((nr : K) * (2 * R.log2 (P.q : K) + Lattice.logVarS R P - Lattice.logVarE R P)) := by
+    have := OrderedRing.mul_le_mul_of_nonneg_left hmono (Preorder.le_of_lt hs)
+    have := eB'.1; grind
+  have hB2 : 0 < (nr : K) * (2 * R.log2 (P.q : K) + Lattice.logVarS R P - Lattice.logVarE R P) := by grind
+  clear eB' hB2' hmono hc hnrK hnr0
   have eE := ivLogVarE_encl R hP
   have eQ := ivLogQ_encl R hP
-  have hB2 := eB.pos hb
   have hD2pos : 0 < 2 * β * (β - 1) := Nat.mul_pos (by omega) (by omega)
   have hD2K : (0 : K) < ((2 * β * (β - 1) : Nat) : K) := natCast_pos' hD2pos
   have hD2eq := natCast_D2 (K := K) (β := β) (by omega)
@@ -189,24 +205,24 @@ theorem tauLo_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) 
   generalize β * (β - 1) = bbn at *
   generalize hD : ((D2n : Nat) : K) = D at *
   -- the integer square root
-  have hrs := isqrt_sq_le (((dualB2 P nr).lo.toNat * (ivW β).lo.toNat) / (2 * D2n))
-  generalize isqrt (((dualB2 P nr).lo.toNat * (ivW β).lo.toNat) / (2 * D2n)) = rs at *
-  have hrs' : rs * rs * (2 * D2n) ≤ (dualB2 P nr).lo.toNat * (ivW β).lo.toNat :=
+  have hrs := isqrt_sq_le (((dualB2 P nr').lo.toNat * (ivW β).lo.toNat) / (2 * D2n))
+  generalize isqrt (((dualB2 P nr').lo.toNat * (ivW β).lo.toNat) / (2 * D2n)) = rs at *
+  have hrs' : rs * rs * (2 * D2n) ≤ (dualB2 P nr').lo.toNat * (ivW β).lo.toNat :=
     (Nat.le_div_iff_mul_le (by omega)).mp hrs
-  have hrsK : (rs : K) * (rs : K) * (2 * D) ≤ ((dualB2 P nr).lo : K) * ((ivW β).lo : K) := by
+  have hrsK : (rs : K) * (rs : K) * (2 * D) ≤ ((dualB2 P nr').lo : K) * ((ivW β).lo : K) := by
     have := OrderedRing.natCast_le_natCast_of_le (R := K) _ _ hrs'
     rw [Semiring.natCast_mul, Semiring.natCast_mul, Semiring.natCast_mul, Semiring.natCast_mul, hD,
       show ((2 : Nat) : K) = 2 by grind] at this
-    rw [← Ring.intCast_natCast (α := K) (dualB2 P nr).lo.toNat, ← Ring.intCast_natCast (α := K) (ivW β).lo.toNat,
+    rw [← Ring.intCast_natCast (α := K) (dualB2 P nr').lo.toNat, ← Ring.intCast_natCast (α := K) (ivW β).lo.toNat,
       Int.toNat_of_nonneg (by omega), Int.toNat_of_nonneg (by omega)] at this
     exact this
-  have hblo0 : (0 : K) ≤ ((dualB2 P nr).lo : K) := OrderedRing.nonneg_intCast_of_nonneg _ (by omega)
+  have hblo0 : (0 : K) ≤ ((dualB2 P nr').lo : K) := OrderedRing.nonneg_intCast_of_nonneg _ (by omega)
   have hsW : (0 : K) ≤ (scale : K) * (D * L) := by
     have h1 : (0 : K) < ((ivW β).lo : K) := OrderedRing.pos_intCast_of_pos _ hw
     have := eW.1; grind
-  have hprod : ((dualB2 P nr).lo : K) * ((ivW β).lo : K) ≤ ((scale : K) * B2) * ((scale : K) * (D * L)) := by
+  have hprod : ((dualB2 P nr').lo : K) * ((ivW β).lo : K) ≤ ((scale : K) * B2) * ((scale : K) * (D * L)) := by
     have p1 := OrderedRing.mul_le_mul_of_nonneg_left eW.1 hblo0
-    have p2 := OrderedRing.mul_le_mul_of_nonneg_right eB.1 hsW
+    have p2 := OrderedRing.mul_le_mul_of_nonneg_right eB1 hsW
     grind
   have hrsq : (rs : K) * (rs : K) ≤ (scale : K) * (scale : K) * (B2 / 2 * L) := by
     apply le_of_mul_le_mul_left' (show (0 : K) < 2 * D by grind)
@@ -232,7 +248,7 @@ theorem tauLo_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) 
   generalize ((bbn : Nat) : K) = bb at *
   generalize ((ys : Int) : K) = ysK at *
   have e1 : bb * ((ivLogVarE P).lo : K) * 2 = D * ((ivLogVarE P).lo : K) := by rw [← hbb]; grind
-  clear hrsK hprod hrsq hsW hrs hrs' hfloor hBn hBn' hBdef eB eW eE eQ hD2eq hbb ham
+  clear hrsK hprod hrsq hsW hrs hrs' hfloor hBn hBn' hBdef eB1 eW eE eQ hD2eq hbb ham
   generalize ((ivLogVarE P).lo : K) = x1 at *
   generalize ((ivLogQ P).hi : K) = x2 at *
   generalize ((ivW β).hi : K) = x3 at *
@@ -249,9 +265,9 @@ theorem tauLo_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) 
   grind
 
 /-- **The advantage exponent is bounded below for every lattice dimension.** -/
-theorem advLo_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {nr β : Nat}
-    (hβ : 2 ≤ β) {d : Nat} (hd : 0 < d) :
-    ((advLo P C nr β : Int) : K) ≤ (scale : K) * (2 * Lattice.dualAdvBits R P C nr d β) := by
+theorem advLo_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {nr' nr β : Nat}
+    (hnr : nr' ≤ nr) (hβ : 2 ≤ β) {d : Nat} (hd : 0 < d) :
+    ((advLo P C nr' β : Int) : K) ≤ (scale : K) * (2 * Lattice.dualAdvBits R P C nr d β) := by
   have hs := scale_pos (K := K)
   have hadv0 : (0 : K) ≤ Lattice.dualAdvBits R P C nr d β := le_rmax_right _ _
   have hzero : ((0 : Int) : K) ≤ (scale : K) * (2 * Lattice.dualAdvBits R P C nr d β) := by
@@ -262,9 +278,9 @@ theorem advLo_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) 
   · rename_i hg
     obtain ⟨hw, hb, he⟩ := hg
     simp only
-    have htau := tauLo_sound R C hP hβ hw hb hd
+    have htau := tauLo_sound R C hP hnr hβ hw hb hd
     have hexp := expLo_le R htau
-    generalize tauLo P C nr β = ys at *
+    generalize tauLo P C nr' β = ys at *
     generalize hu : R.exp2 (2 * Lattice.dualLogTau R P C nr d β) = u at *
     have hupos : 0 < u := by rw [← hu]; exact R.exp2_pos _
     have hadv : 2 * R.pi ^ 2 * u * R.log2 R.e - (C.epsConst : K) ≤ Lattice.dualAdvBits R P C nr d β := by
@@ -318,10 +334,10 @@ theorem advLo_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) 
     · rw [hc]; exact hzero
   · exact hzero
 
-/-- **One block size of the dual bound.** If `dualOK P C nr Tnum Tden β` holds, then for every
-    lattice dimension `d ≥ 1` the lattice part `s β + max(0, 2 adv - v β)` is at least `Tnum / Tden`. -/
-theorem dualOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {nr Tnum Tden β : Nat}
-    (hβ : 2 ≤ β) (hT : 0 < Tden) (h : dualOK P C nr Tnum Tden β = true) {d : Nat} (hd : 0 < d) :
+/-- **One block size of the dual bound.** If `dualOK P C nr' Tnum Tden β` holds, then for every
+    `nr ≥ nr'` and every lattice dimension `d ≥ 1` the lattice part `s β + max(0, 2 adv - v β)` is at least `Tnum / Tden`. -/
+theorem dualOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {nr' nr Tnum Tden β : Nat}
+    (hnr : nr' ≤ nr) (hβ : 2 ≤ β) (hT : 0 < Tden) (h : dualOK P C nr' Tnum Tden β = true) {d : Nat} (hd : 0 < d) :
     (Tnum : K) / (Tden : K)
       ≤ Lattice.sieveBits C β + rmax 0 (2 * Lattice.dualAdvBits R P C nr d β - Lattice.vecBits C β) := by
   have hTK : (0 : K) < (Tden : K) := natCast_pos' hT
@@ -334,7 +350,7 @@ theorem dualOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF)
   have hr0 := le_rmax_left (0 : K) (2 * Lattice.dualAdvBits R P C nr d β - (C.vecNum : K) * (β : K) / 2000)
   have hr1 := le_rmax_right (0 : K) (2 * Lattice.dualAdvBits R P C nr d β - (C.vecNum : K) * (β : K) / 2000)
   generalize rmax (0 : K) (2 * Lattice.dualAdvBits R P C nr d β - (C.vecNum : K) * (β : K) / 2000) = mx at *
-  have hadv := advLo_sound R C hP (nr := nr) hβ hd
+  have hadv := advLo_sound R C hP hnr hβ hd
   generalize Lattice.dualAdvBits R P C nr d β = adv at *
   apply div_le_of_le_mul hTK
   rcases h with h | h
@@ -351,7 +367,7 @@ theorem dualOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF)
     have hadvT := OrderedRing.mul_le_mul_of_nonneg_right hadv (Preorder.le_of_lt hTK)
     have hmxT := OrderedRing.mul_le_mul_of_nonneg_right hr1 (Preorder.le_of_lt hTK)
     apply le_of_mul_le_mul_left' (OrderedRing.mul_pos h2000 hs)
-    generalize ((advLo P C nr β : Int) : K) = al at *
+    generalize ((advLo P C nr' β : Int) : K) = al at *
     generalize (scale : K) = S at *
     generalize (C.sieveNum : K) = sn at *
     generalize (C.vecNum : K) = vn at *
@@ -377,12 +393,12 @@ theorem dual_cost_ge (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF)
     (Tnum : K) / (Tden : K) ≤ Lattice.dualCost R P C d β := by
   unfold Lattice.dualCost
   rcases Nat.lt_or_ge β βT with hlt | hge
-  · exact dualOK_sound R C hP (by omega) hT (allFrom_spec h β hβ (by omega)) hd
+  · exact dualOK_sound R C hP (Nat.le_refl _) (by omega) hT (allFrom_spec h β hβ (by omega)) hd
   · have hok : dualOK P C P.n Tnum Tden β = true := by
       simp only [dualOK, Bool.or_eq_true, decide_eq_true_eq]
       left
       exact Nat.le_trans hend (Nat.mul_le_mul_right _ (Nat.mul_le_mul_left _ hge))
-    exact dualOK_sound R C hP (by omega) hT hok hd
+    exact dualOK_sound R C hP (Nat.le_refl _) (by omega) hT hok hd
 
 end Field
 
