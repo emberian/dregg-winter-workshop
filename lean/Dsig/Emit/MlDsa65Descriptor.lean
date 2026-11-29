@@ -147,31 +147,64 @@ def hTable : EmitTable :=
 
 def live (e : EmitExpr) : EmitExpr := .mul [c "live", e]
 
+def g_h_canon : EmitPolyGate :=
+  gate "h_canon" "h" (live (.sub (.add [packL wbBits, k 8191]) (packL wcBits)))
+
+def g_h_dec : EmitPolyGate :=
+  gate "h_dec" "h" (live (.sub (.add [packL wbBits, k (gamma2 - 1)])
+    (.add [.mul [k (2 * gamma2), packL hpBits], packL sBits])))
+
+def g_h_srange : EmitPolyGate :=
+  gate "h_srange" "h" (live (.sub (.add [packL sBits, k 512]) (packL sdBits)))
+
+def g_h_hp16 : EmitPolyGate :=
+  gate "h_hp16" "h" (live (.mul [c "hp4", .add [c "hp0", c "hp1", c "hp2", c "hp3"]]))
+
+def g_h_pos : EmitPolyGate :=
+  gate "h_pos" "h" (live (.sub (packL dBitsH)
+    (.add [.mul [c "pos", .sub (packL sBits) (k gamma2)],
+    .mul [one_minus (c "pos"), .sub (k (gamma2 - 1)) (packL sBits)]])))
+
+def g_h_use : EmitPolyGate :=
+  gate "h_use" "h" (live (.sub (.add [packL oBits, .mul [k 16, c "c1"]])
+    (.add [packL hpBits, .mul [c "hb", .sub (.mul [k 2, c "pos"]) (k 1)], .mul [k 16, c "c2"]])))
+
+def g_h_acc : EmitPolyGate :=
+  gate "h_acc" "h" (live (.sub (c "acc") (.add [c "accin", c "hb"])))
+
+def g_h_acc0 : EmitPolyGate :=
+  gate "h_acc0" "h" (.mul [c "first", c "accin"])
+
+def g_h_weight : EmitPolyGate :=
+  gate "h_weight" "h" (.mul [c "last", .sub (.add [c "acc", packL eBits]) (k omega)])
+
 def hGates : List EmitPolyGate :=
   boolGatesOf "h" hBitCols ++ [
     -- `w ≤ q - 1`: `w + 8191` is a 23-bit number
-    gate "h_canon" "h" (live (.sub (.add [packL wbBits, k 8191]) (packL wcBits))),
+    g_h_canon,
     -- `w + gamma2 - 1 = hp · 2 gamma2 + s`
-    gate "h_dec" "h" (live (.sub (.add [packL wbBits, k (gamma2 - 1)])
-      (.add [.mul [k (2 * gamma2), packL hpBits], packL sBits]))),
+    g_h_dec,
     -- `s ≤ 2 gamma2 - 1`: `s + 512` is a 19-bit number
-    gate "h_srange" "h" (live (.sub (.add [packL sBits, k 512]) (packL sdBits))),
+    g_h_srange,
     -- `hp ≤ 16`
-    gate "h_hp16" "h" (live (.mul [c "hp4", .add [c "hp0", c "hp1", c "hp2", c "hp3"]])),
+    g_h_hp16,
     -- `pos = [s ≥ gamma2]`, that is `[r0 > 0]`
-    gate "h_pos" "h" (live (.sub (packL dBitsH)
-      (.add [.mul [c "pos", .sub (packL sBits) (k gamma2)],
-        .mul [one_minus (c "pos"), .sub (k (gamma2 - 1)) (packL sBits)]]))),
+    g_h_pos,
     -- `w1 ≡ hp + hb (2 pos - 1) (mod 16)`
-    gate "h_use" "h" (live (.sub (.add [packL oBits, .mul [k 16, c "c1"]])
-      (.add [packL hpBits, .mul [c "hb", .sub (.mul [k 2, c "pos"]) (k 1)], .mul [k 16, c "c2"]]))),
-    gate "h_acc" "h" (live (.sub (c "acc") (.add [c "accin", c "hb"]))),
-    gate "h_acc0" "h" (.mul [c "first", c "accin"]),
-    gate "h_weight" "h" (.mul [c "last", .sub (.add [c "acc", packL eBits]) (k omega)])]
+    g_h_use,
+    g_h_acc,
+    g_h_acc0,
+    g_h_weight]
+
+def p_h_w : EmitLogUpPull :=
+  pullIdx "h_w" "h" "m" "live" "m1" (c "wa") [packL wbBits] [valE]
+
+def p_h_chain : EmitLogUpPull :=
+  pullIdx "h_chain" "h" "h" "nf" "macc" (.sub (c "i") (k 1)) [c "accin"] [c "acc"]
 
 def hPulls : List EmitLogUpPull :=
-  [pullIdx "h_w" "h" "m" "live" "m1" (c "wa") [packL wbBits] [valE],
-   pullIdx "h_chain" "h" "h" "nf" "macc" (.sub (c "i") (k 1)) [c "accin"] [c "acc"]] ++
+  [p_h_w,
+   p_h_chain] ++
   (List.range 4).map fun b =>
     pullIdx s!"h_k{b}" "h" "kin" "live" s!"mw{b}" (c s!"ka{b}") [c s!"o{b}"] [c "blk"]
 
@@ -213,16 +246,31 @@ def koutTable : EmitTable :=
   { name := "kout", logRows := kLog
     columns := (["bit", "mp", "ms"] ++ names "mb" 8).map .committed ++ [.preprocessedIndex "i"] }
 
+def g_k_xor : EmitPolyGate :=
+  gate "k_xor" "kin" (.mul [c "sx", .sub (.add [c "bit", .mul [k 2, c "prev", c "blk"]])
+    (.add [c "prev", c "blk"])])
+
+def g_k_plain : EmitPolyGate :=
+  gate "k_plain" "kin" (.mul [one_minus (c "sx"), .sub (c "bit") (c "blk")])
+
+def g_k_const : EmitPolyGate :=
+  gate "k_const" "kin" (.mul [c "isc", .sub (c "blk") (c "cv")])
+
+def g_k_mu : EmitPolyGate :=
+  gate "k_mu" "kin" (.mul [c "ismu", .sub (c "blk") (c "mub")])
+
 def kGates : List EmitPolyGate :=
   boolGatesOf "kin" ["bit", "blk", "prev"] ++ [
-    gate "k_xor" "kin" (.mul [c "sx", .sub (.add [c "bit", .mul [k 2, c "prev", c "blk"]])
-      (.add [c "prev", c "blk"])]),
-    gate "k_plain" "kin" (.mul [one_minus (c "sx"), .sub (c "bit") (c "blk")]),
-    gate "k_const" "kin" (.mul [c "isc", .sub (c "blk") (c "cv")]),
-    gate "k_mu" "kin" (.mul [c "ismu", .sub (c "blk") (c "mub")])]
+    g_k_xor,
+    g_k_plain,
+    g_k_const,
+    g_k_mu]
+
+def p_k_prev : EmitLogUpPull :=
+  pullIdx "k_prev" "kin" "kout" "sx" "mp" (c "pa") [c "prev"] [c "bit"]
 
 def kPulls : List EmitLogUpPull :=
-  [pullIdx "k_prev" "kin" "kout" "sx" "mp" (c "pa") [c "prev"] [c "bit"]]
+  [p_k_prev]
 
 def keccakCall : EmitKeccakCall :=
   { name := "mldsa_perm", variant := "keccak24", input := ("kin", "bit"), midpoint := none,
@@ -247,23 +295,50 @@ def stTable : EmitTable :=
        pre 128 "last" fun t => b2n (t == 127)] ++
       (List.range 8).map fun b => pre 128 s!"ba{b}" fun t => sibOutRow (64 + 8 * t + b) }
 
+def g_st_first : EmitPolyGate :=
+  gate "st_first" "st" (.mul [c "first", .sub (c "cur") (k (256 - tau))])
+
+def g_st_le : EmitPolyGate :=
+  gate "st_le" "st" (.sub (packL stDl)
+    (.add [.mul [c "le", .sub (c "cur") (packL stBytes)],
+    .mul [one_minus (c "le"), .sub (packL stBytes) (.add [c "cur", k 1])]]))
+
+def g_st_dn : EmitPolyGate :=
+  gate "st_dn" "st" (.mul [c "dn", .sub (c "cur") (k 256)])
+
+def g_st_live : EmitPolyGate :=
+  gate "st_live" "st" (.mul [one_minus (c "dn"), .sub (k 255) (.add [c "cur", packL stDd])])
+
+def g_st_acc : EmitPolyGate :=
+  gate "st_acc" "st" (.sub (c "acc") (.mul [c "le", one_minus (c "dn")]))
+
+def g_st_nxt : EmitPolyGate :=
+  gate "st_nxt" "st" (.sub (c "nxt") (.add [c "cur", c "acc"]))
+
+def g_st_tag : EmitPolyGate :=
+  gate "st_tag" "st" (.sub (c "itag") (.mul [c "acc", c "cur"]))
+
+def g_st_done : EmitPolyGate :=
+  gate "st_done" "st" (.mul [c "last", .sub (c "nxt") (k 256)])
+
 def stGates : List EmitPolyGate :=
   boolGatesOf "st" (stBytes ++ stDl ++ stDd ++ ["le", "dn", "acc"]) ++ [
-    gate "st_first" "st" (.mul [c "first", .sub (c "cur") (k (256 - tau))]),
+    g_st_first,
     -- `le = [byte ≤ cur]`
-    gate "st_le" "st" (.sub (packL stDl)
-      (.add [.mul [c "le", .sub (c "cur") (packL stBytes)],
-        .mul [one_minus (c "le"), .sub (packL stBytes) (.add [c "cur", k 1])]])),
+    g_st_le,
     -- `dn = [cur = 256]`, otherwise `cur ≤ 255`
-    gate "st_dn" "st" (.mul [c "dn", .sub (c "cur") (k 256)]),
-    gate "st_live" "st" (.mul [one_minus (c "dn"), .sub (k 255) (.add [c "cur", packL stDd])]),
-    gate "st_acc" "st" (.sub (c "acc") (.mul [c "le", one_minus (c "dn")])),
-    gate "st_nxt" "st" (.sub (c "nxt") (.add [c "cur", c "acc"])),
-    gate "st_tag" "st" (.sub (c "itag") (.mul [c "acc", c "cur"])),
-    gate "st_done" "st" (.mul [c "last", .sub (c "nxt") (k 256)])]
+    g_st_dn,
+    g_st_live,
+    g_st_acc,
+    g_st_nxt,
+    g_st_tag,
+    g_st_done]
+
+def p_st_chain : EmitLogUpPull :=
+  pullIdx "st_chain" "st" "st" "nf" "mch" (.sub (c "i") (k 1)) [c "cur"] [c "nxt"]
 
 def stPulls : List EmitLogUpPull :=
-  [pullIdx "st_chain" "st" "st" "nf" "mch" (.sub (c "i") (k 1)) [c "cur"] [c "nxt"]] ++
+  [p_st_chain] ++
   (List.range 8).map fun b =>
     { name := s!"st_b{b}", source := "st", target := "kout", selector := .const 1,
       multiplicity := s!"mb{b}", sourceTuple := [c s!"ba{b}", c s!"b{b}"],
@@ -280,12 +355,18 @@ def spTable : EmitTable :=
 
 def spGates : List EmitPolyGate := boolGatesOf "sp" ["s"]
 
+def p_sp_sign : EmitLogUpPull :=
+  pullIdx "sp_sign" "sp" "kout" "live" "ms" (c "sa") [c "s"] [c "bit"]
+
+def p_sp_read : EmitLogUpPull :=
+  pullIdx "sp_read" "sp" "sb" "live" "mrv" (.add [c "base", c "j"]) [c "rvp", c "rvm"]
+    [c "plp", c "mip"]
+
 def spPulls : List EmitLogUpPull :=
   [{ name := "sp_byte", source := "sp", target := "st", selector := c "live", multiplicity := "mst",
      sourceTuple := [c "tag", c "j"], targetTuple := [c "itag", packL stBytes] },
-   pullIdx "sp_sign" "sp" "kout" "live" "ms" (c "sa") [c "s"] [c "bit"],
-   pullIdx "sp_read" "sp" "sb" "live" "mrv" (.add [c "base", c "j"]) [c "rvp", c "rvm"]
-     [c "plp", c "mip"]]
+   p_sp_sign,
+   p_sp_read]
 
 def sbLive : Nat := 256 * tau
 
@@ -311,22 +392,52 @@ def sbNext (new rv old : EmitExpr) : EmitExpr :=
   .add [.mul [c "e", new],
     .mul [one_minus (c "e"), .add [.mul [c "dsel", rv], .mul [one_minus (c "dsel"), old]]]]
 
+def g_sb_eq : EmitPolyGate :=
+  gate "sb_eq" "sb" (live (.mul [c "e", .sub (c "xc") (c "j")]))
+
+def g_sb_ne : EmitPolyGate :=
+  gate "sb_ne" "sb" (live (.mul [one_minus (c "e"),
+    .sub (.mul [.sub (c "xc") (c "j"), c "inv"]) (k 1)]))
+
+def g_sb_pl : EmitPolyGate :=
+  gate "sb_pl" "sb" (live (.sub (c "pl") (sbNext (one_minus (c "s")) (c "rvp") (c "plp"))))
+
+def g_sb_mi : EmitPolyGate :=
+  gate "sb_mi" "sb" (live (.sub (c "mi") (sbNext (c "s") (c "rvm") (c "mip"))))
+
+def g_sb_init_pl : EmitPolyGate :=
+  gate "sb_init_pl" "sb" (.mul [c "fb", c "plp"])
+
+def g_sb_init_mi : EmitPolyGate :=
+  gate "sb_init_mi" "sb" (.mul [c "fb", c "mip"])
+
 def sbGates : List EmitPolyGate :=
   boolGatesOf "sb" ["pl", "mi", "plp", "mip", "e", "s"] ++ [
-    gate "sb_eq" "sb" (live (.mul [c "e", .sub (c "xc") (c "j")])),
-    gate "sb_ne" "sb" (live (.mul [one_minus (c "e"),
-      .sub (.mul [.sub (c "xc") (c "j"), c "inv"]) (k 1)])),
-    gate "sb_pl" "sb" (live (.sub (c "pl") (sbNext (one_minus (c "s")) (c "rvp") (c "plp")))),
-    gate "sb_mi" "sb" (live (.sub (c "mi") (sbNext (c "s") (c "rvm") (c "mip")))),
-    gate "sb_init_pl" "sb" (.mul [c "fb", c "plp"]),
-    gate "sb_init_mi" "sb" (.mul [c "fb", c "mip"])]
+    g_sb_eq,
+    g_sb_ne,
+    g_sb_pl,
+    g_sb_mi,
+    g_sb_init_pl,
+    g_sb_init_mi]
+
+def p_sb_step : EmitLogUpPull :=
+  pullIdx "sb_step" "sb" "sp" "live" "msp" (c "blk") [c "j", c "s", c "rvp", c "rvm"]
+    [c "j", c "s", c "rvp", c "rvm"]
+
+def p_sb_prev : EmitLogUpPull :=
+  pullIdx "sb_prev" "sb" "sb" "nfb" "mnx" (c "pa") [c "plp", c "mip"] [c "pl", c "mi"]
+
+def p_sb_out_pl : EmitLogUpPull :=
+  pullIdx "sb_out_pl" "sb" "m" "lastb" "m2" (c "mpa") [c "pl"] [valE]
+
+def p_sb_out_mi : EmitLogUpPull :=
+  pullIdx "sb_out_mi" "sb" "m" "lastb" "m3" (c "mma") [c "mi"] [valE]
 
 def sbPulls : List EmitLogUpPull :=
-  [pullIdx "sb_step" "sb" "sp" "live" "msp" (c "blk") [c "j", c "s", c "rvp", c "rvm"]
-     [c "j", c "s", c "rvp", c "rvm"],
-   pullIdx "sb_prev" "sb" "sb" "nfb" "mnx" (c "pa") [c "plp", c "mip"] [c "pl", c "mi"],
-   pullIdx "sb_out_pl" "sb" "m" "lastb" "m2" (c "mpa") [c "pl"] [valE],
-   pullIdx "sb_out_mi" "sb" "m" "lastb" "m3" (c "mma") [c "mi"] [valE]]
+  [p_sb_step,
+   p_sb_prev,
+   p_sb_out_pl,
+   p_sb_out_mi]
 
 /-! ## The descriptor -/
 
