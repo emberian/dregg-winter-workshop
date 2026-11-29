@@ -7,7 +7,7 @@
 //! the verifier cannot recompute from an already-opened partner.
 
 use crate::field::Field;
-use crate::keccak::{Digest, hash_leaf, hash_node, hash_node_x4};
+use crate::keccak::{Digest, hash_leaf, hash_node};
 use crate::par;
 
 /// Hash a slice of field elements into a 50-byte leaf digest (`TurboSHAKE256(bytes, DOMAIN_LEAF)`).
@@ -50,16 +50,8 @@ impl MerkleTree {
             let children = &lower[..width];
             let parents = &mut upper[half..width];
             par::for_each_chunk_mut(parents, 512, |off, chunk| {
-                let mut quads = chunk.chunks_exact_mut(4);
-                let mut base = off;
-                for quad in &mut quads {
-                    let c = &children[2 * base..2 * base + 8];
-                    let out = hash_node_x4([(&c[0], &c[1]), (&c[2], &c[3]), (&c[4], &c[5]), (&c[6], &c[7])]);
-                    quad.copy_from_slice(&out);
-                    base += 4;
-                }
-                for (k, p) in quads.into_remainder().iter_mut().enumerate() {
-                    let j = base + k;
+                for (k, p) in chunk.iter_mut().enumerate() {
+                    let j = off + k;
                     *p = hash_node(&children[2 * j], &children[2 * j + 1]);
                 }
             });
