@@ -365,4 +365,158 @@ theorem thmOk_finish {s : Store} (hs : StoreOk s) {hyps : List Term} {concl : Te
       obtain ⟨x, hx, rfl⟩ := List.mem_map.mp he
       exact hb x ((normalizeHyps_mem hs hh x).mp hx)
 
+theorem bind_ok {α β : Type} {x : M α} {f : α → M β} {s s' : Store} {b : β}
+    (h : (x >>= f) s = .ok b s') : ∃ a s₁, x s = .ok a s₁ ∧ f a s₁ = .ok b s' := by
+  simp only [bind, EStateM.bind] at h
+  split at h
+  · rename_i a s₁ hx
+    exact ⟨a, s₁, hx, h⟩
+  · cases h
+
+theorem thmOk_isBool {s : Store} {th : Thm} (ht : ThmOk s th) :
+    IsBool (eraseTm th.concl) ∧ ∀ h, h ∈ th.hyps → IsBool (eraseTm h) := by
+  obtain ⟨hc, hh⟩ := deriv_wt ht.deriv
+  exact ⟨hc, fun h hm => hh _ (List.mem_map_of_mem hm)⟩
+
+theorem thmOk_concl_bool {s : Store} {th : Thm} (ht : ThmOk s th) :
+    eraseTy th.concl.typeOf = boolAt 0 := by
+  obtain ⟨⟨w⟩, _⟩ := thmOk_isBool ht
+  exact (wt_erase_typeOf w).symm
+
+theorem thmOk_concl_in {s : Store} {th : Thm} (ht : ThmOk s th) : TmIn s [] th.concl := by
+  obtain ⟨⟨w⟩, _⟩ := thmOk_isBool ht
+  exact ⟨ht.concl, ⟨thmOk_concl_bool ht ▸ w⟩⟩
+
+section Binary
+
+variable {s : Store} {th₁ th₂ : Thm}
+
+theorem deriv_left (hs : StoreOk s) (t₁ : ThmOk s th₁) (t₂ : ThmOk s th₂)
+    {hyps : List Term} {c : Term} (d : Deriv (thAxs th₁.axioms th₁.defs) hyps c) :
+    Deriv (thAxs (mergeAxs th₁.axioms th₂.axioms) (mergeDefs th₁.defs th₂.defs)) hyps c :=
+  Deriv.mono (thAxs_sub
+    (fun x hx => (mergeAxs_mem hs t₁.axs t₂.axs x).mpr (Or.inl hx))
+    (fun x hx => (mergeDefs_mem hs t₁.defs t₂.defs x).mpr (Or.inl hx))) d
+
+theorem deriv_right (hs : StoreOk s) (t₁ : ThmOk s th₁) (t₂ : ThmOk s th₂)
+    {hyps : List Term} {c : Term} (d : Deriv (thAxs th₂.axioms th₂.defs) hyps c) :
+    Deriv (thAxs (mergeAxs th₁.axioms th₂.axioms) (mergeDefs th₁.defs th₂.defs)) hyps c :=
+  Deriv.mono (thAxs_sub
+    (fun x hx => (mergeAxs_mem hs t₁.axs t₂.axs x).mpr (Or.inr hx))
+    (fun x hx => (mergeDefs_mem hs t₁.defs t₂.defs x).mpr (Or.inr hx))) d
+
+/-- The theorem a two-premise rule builds, from a derivation over the merged
+axioms whose hypotheses are among the erased `hyps`. -/
+theorem thmOk_binary (hs : StoreOk s) (t₁ : ThmOk s th₁) (t₂ : ThmOk s th₂)
+    {hyps D : List Term} {concl : Term}
+    (hh : ∀ h, h ∈ hyps → h ∈ th₁.hyps ∨ h ∈ th₂.hyps) (hc : tmImage s concl)
+    (d : Deriv (thAxs (mergeAxs th₁.axioms th₂.axioms) (mergeDefs th₁.defs th₂.defs)) D
+      (eraseTm concl))
+    (hsub : ∀ e, e ∈ D → e ∈ hyps.map eraseTm) :
+    ThmOk s
+      { hyps := normalizeHyps hyps
+        concl := concl
+        axioms := mergeAxs th₁.axioms th₂.axioms
+        defs := mergeDefs th₁.defs th₂.defs } := by
+  refine thmOk_finish hs ?_ hc ?_ ?_ d hsub ?_
+  · intro h hm
+    cases hh h hm with
+    | inl h' => exact t₁.hyps h h'
+    | inr h' => exact t₂.hyps h h'
+  · intro a ha
+    cases (mergeAxs_mem hs t₁.axs t₂.axs a).mp ha with
+    | inl h' => exact t₁.axs a h'
+    | inr h' => exact t₂.axs a h'
+  · intro a ha
+    cases (mergeDefs_mem hs t₁.defs t₂.defs a).mp ha with
+    | inl h' => exact t₁.defs a h'
+    | inr h' => exact t₂.defs a h'
+  · intro h hm
+    cases hh h hm with
+    | inl h' => exact (thmOk_isBool t₁).2 h h'
+    | inr h' => exact (thmOk_isBool t₂).2 h h'
+
+end Binary
+
+/-!
+## The rules
+-/
+
+theorem ruleRefl_rel {s s' : Store} {t : Term} {th : Thm} (hs : StoreOk s)
+    (ht : TmIn s [] t) (h : ruleRefl t s = .ok th s') :
+    StoreOk s' ∧ Ext s s' ∧ ThmOk s' th := by
+  unfold ruleRefl at h
+  split at h
+  · cases h
+  · rename_i eq s₁ heq
+    obtain ⟨hs₁, e₁, hei, _, hee, _⟩ := mkEq_rel hs ht.1 ht.1 heq
+    obtain ⟨hs₂, e₂, rfl⟩ := mkThm_rel hs₁ h
+    refine ⟨hs₂, e₁.trans e₂, thmOk_finish hs₂ (D := []) (fun _ hm => by cases hm)
+      (e₂.tm _ hei) (fun _ ha => by cases ha) (fun _ hd => by cases hd) ?_
+      (fun _ he => by cases he) (fun _ hm => by cases hm)⟩
+    rw [hee]
+    obtain ⟨w⟩ := ht.2
+    exact Deriv.refl _ _ ⟨w⟩
+
+theorem ruleAssume_rel {s s' : Store} {t : Term} {th : Thm} (hs : StoreOk s)
+    (ht : TmIn s [] t) (h : ruleAssume t s = .ok th s') :
+    StoreOk s' ∧ Ext s s' ∧ ThmOk s' th := by
+  unfold ruleAssume at h
+  split at h
+  · cases h
+  · rename_i b s₁ hb
+    obtain ⟨hs₁, e₁, hbi, hbk⟩ := internTy_rel hs (kind := .op boolName .undef [])
+      ⟨trivial, fun _ ha => by cases ha⟩ hb
+    split at h
+    · cases h
+    · rename_i hid
+      have hty : t.typeOf = b :=
+        hs₁.inv.tyUniq _ _ (e₁.ty _ (typeOf_image hs ht.1)) hbi (by simpa using hid)
+      obtain ⟨hs₂, e₂, rfl⟩ := mkThm_rel hs₁ h
+      have hbool : IsBool (eraseTm t) := by
+        obtain ⟨w⟩ := ht.2
+        rw [hty, eraseTy_bool_kind hbk] at w
+        exact ⟨w⟩
+      have himg : tmImage s' t := e₂.tm _ (e₁.tm _ ht.1)
+      refine ⟨hs₂, e₁.trans e₂, thmOk_finish hs₂ (D := [eraseTm t]) (hyps := [t])
+        ?_ himg (fun _ ha => by cases ha) (fun _ hd => by cases hd)
+        (Deriv.assume _ hbool) (fun e he => by simpa using he) ?_⟩
+      · intro x hx
+        simp only [List.mem_singleton] at hx
+        exact hx ▸ himg
+      · intro x hx
+        simp only [List.mem_singleton] at hx
+        exact hx ▸ hbool
+
+theorem ruleEqMp_rel {s s' : Store} {th₁ th₂ th : Thm} (hs : StoreOk s) (hn : Normal s)
+    (t₁ : ThmOk s th₁) (t₂ : ThmOk s th₂) (h : ruleEqMp th₁ th₂ s = .ok th s') :
+    StoreOk s' ∧ Ext s s' ∧ ThmOk s' th := by
+  unfold ruleEqMp at h
+  split at h
+  · cases h
+  · rename_i lhs rhs s₁ hd
+    obtain ⟨⟨w₁⟩, _⟩ := thmOk_isBool t₁
+    obtain ⟨rfl, hli, hri, _, hshape⟩ := destEq_rel hs t₁.concl hn.2.2 w₁ hd
+    split at h
+    · cases h
+    · rename_i hchk
+      simp only [hn.1, Bool.not_false, Bool.true_and, bne_iff_ne, ne_eq,
+        Decidable.not_not] at hchk
+      have hlhs : lhs = th₂.concl := hs.inv.tmUniq _ _ hli t₂.concl hchk
+      obtain ⟨hs₂, e₂, rfl⟩ := mkThm_rel hs h
+      have d₁ := t₁.deriv
+      rw [hshape, hlhs, thmOk_concl_bool t₂] at d₁
+      have d := Deriv.eqMp _ _ _ _ (deriv_left hs t₁ t₂ d₁) (deriv_right hs t₁ t₂ t₂.deriv)
+      refine ⟨hs₂, e₂, ThmOk.mono e₂ (thmOk_binary hs t₁ t₂ ?_ hri d ?_)⟩
+      · intro x hx
+        exact (unionHyps_mem hs t₁.hyps t₂.hyps x).mp hx
+      · intro e he
+        cases List.mem_append.mp he with
+        | inl he =>
+          obtain ⟨x, hx, rfl⟩ := List.mem_map.mp he
+          exact List.mem_map_of_mem ((unionHyps_mem hs t₁.hyps t₂.hyps x).mpr (Or.inl hx))
+        | inr he =>
+          obtain ⟨x, hx, rfl⟩ := List.mem_map.mp he
+          exact List.mem_map_of_mem ((unionHyps_mem hs t₁.hyps t₂.hyps x).mpr (Or.inr hx))
+
 end PanZk.HolMeta
