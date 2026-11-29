@@ -15,6 +15,7 @@ pub mod aes128_gcm;
 pub mod aes128_gcm_circuit;
 pub mod mldsa65;
 pub mod p256_ecdsa;
+pub mod p256_ecdsa_circuit;
 pub mod pinned;
 pub mod sha256;
 pub mod sha256_circuit;
