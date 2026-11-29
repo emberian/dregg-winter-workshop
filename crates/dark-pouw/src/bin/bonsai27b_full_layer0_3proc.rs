@@ -481,7 +481,14 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         ("carry_tuple", 3, "freivalds,range,dual,mac", "Mode B: dealer of the decryption-carry polynomial (whoever it is; once per run) deals alpha^2 + delta (consistent MAC)"),
     ];
     let classes: Vec<(&str, &str, usize, &str, &str)> = caught.iter().map(|&(c, w, k, d)| ("a", c, w, k, d)).chain(mode_b.iter().map(|&(c, w, k, d)| ("b", c, w, k, d))).collect();
+    let mut not_applicable = Vec::new();
     for (mode, class, pref, weaken, what) in classes {
+        // Under --dealer-free no custodian deals spline keys (the helper classes dkg_* are its counterparts).
+        if class == "spline_dealer" && SUITE_DEALER_FREE.load(std::sync::atomic::Ordering::Relaxed) {
+            println!("suite: {class:>12}: not applicable under --dealer-free (no spline dealer; see the dkg_* helper classes)");
+            not_applicable.push(format!("{{\"class\":\"{class}\",\"reason\":\"no custodian deals spline keys under --dealer-free; the dkg_product, dkg_ole and dkg_pad helper classes cover that role\"}}"));
+            continue;
+        }
         // The dealer role of a call is `call mod 3`, so a given step class may never put a given custodian in the
         // deviating role; take the first custodian (preferred one first) whose weakened run shows the deviation fired.
         let mut who = pref;
@@ -565,7 +572,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         ));
     }
     let json = format!(
-        "{{\n\"benchmark\":\"bonsai27b_3proc_malicious_suite\",\n\"dealer_free\":{},\n\"tokens\":{t},\n\"threads_per_process\":{threads},\n\"tamper_delta\":{},\n\"honest\":{{\"wall_ms\":[{:.1},{:.1}],\"cos_y\":[{:.7},{:.7}],\"run_to_run_max_abs_dy\":{noise:.4e}}},\n\"caught\":[\n{}\n],\n\"range_input\":{input_row},\n\"open_gaps\":[\n{}\n],\n\"all_teeth\":{all_ok}\n}}\n",
+        "{{\n\"benchmark\":\"bonsai27b_3proc_malicious_suite\",\n\"dealer_free\":{},\n\"tokens\":{t},\n\"threads_per_process\":{threads},\n\"tamper_delta\":{},\n\"honest\":{{\"wall_ms\":[{:.1},{:.1}],\"cos_y\":[{:.7},{:.7}],\"run_to_run_max_abs_dy\":{noise:.4e}}},\n\"caught\":[\n{}\n],\n\"not_applicable\":[{}],\n\"range_input\":{input_row},\n\"open_gaps\":[\n{}\n],\n\"all_teeth\":{all_ok}\n}}\n",
         SUITE_DEALER_FREE.load(std::sync::atomic::Ordering::Relaxed),
         mpc::TAMPER_DELTA,
         h1.wall_ms,
@@ -573,6 +580,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         h1.cos_y,
         h2.cos_y,
         rows.join(",\n"),
+        not_applicable.join(","),
         gap_rows.join(",\n"),
     );
     std::fs::write(&json_path, json).map_err(|e| e.to_string())?;
@@ -646,7 +654,7 @@ fn client_main(args: &[String]) -> Result<(), String> {
             None => RunCfg { dealer_free, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), ..Default::default() },
             Some(sp) => {
                 let f: Vec<&str> = sp.split(':').collect();
-                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), ..Default::default() }
+                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, ..Default::default() }
             }
         };
         let res = run_mode(mode, threads, trace, &x0, t, &r, fb, &cfg)?;
