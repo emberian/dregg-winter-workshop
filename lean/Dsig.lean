@@ -79,6 +79,7 @@ import Dsig.Emit.Aes128GcmDescriptor
 import Dsig.Emit.Aes128GcmBits
 import Dsig.Emit.Aes128GcmRows
 import Dsig.Emit.Aes128GcmSound
+import Dsig.Emit.Aes128GcmTeeth
 import Dsig.Emit.P256EcdsaDescriptor
 import Dsig.Emit.P256EcdsaSound
 import Dsig.Emit.MlDsa65Descriptor
