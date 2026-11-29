@@ -15,8 +15,15 @@
 //! `[rho]` (see [`crate::spdz`]); no code in this module can read the MAC key. Each wire contributes the
 //! zero-check `[x_p] + [r_p + s_p] - 2^ring [carry_p] - (u_p + s_p)`, which opens to zero iff the
 //! broadcast `u_p` equals `x_p + r_p mod 2^ring` for the `x_p` the owner committed to. One batched
-//! Fiat–Shamir `B61Ext5` check per layer covers all gates. The DPF unit-sum check (`sum_i DPF(i) == 1`)
-//! catches a malformed leaf correction word; it does not prove the key is a unit vector at `-r_top`.
+//! Fiat–Shamir `B61Ext5` check per layer covers all gates.
+//!
+//! ## What the one-hot check binds
+//! Every gate's reconstructed `DPF` output `u = DPF_a + DPF_b` must be a unit vector `e_alpha`. The evaluator pair
+//! checks `rho (A_0^2 - B_0 + nu (C_0 - 1)) = 0` on shares ([`scalar_one_hot_residual`]), the payload-`1` case of
+//! the check in [`crate::vec_spline3pc`], with `chi, nu, rho` hashed from the pair's seed (which the dealer never
+//! sees) and both keys' correction words, and one residual opened per layer. A unit-sum test `sum_i u_i == 1`
+//! alone accepts `(1 - delta) e_alpha + delta e_{alpha + 1}`
+//! (`scalar_blended_key_passes_unit_sum_fails_one_hot`). The check does not prove `alpha = -r_top`.
 //!
 //! ## PRGs
 //! The DPF GGM tree expands seeds with `TurboSHAKE128` ([`crate::dpf`]); every dealer stream and the
@@ -26,16 +33,18 @@ use crate::dpf::{dpf_eval_full_into, dpf_gen, DpfKey};
 use crate::field61::{fp61_add, fp61_dot_rot, fp61_mul, fp61_neg, fp61_reduce_u64, fp61_sub, AuthShare3, B61Ext5, P61};
 use crate::prg::DrawRange;
 use crate::tables::{SplineTable4096, BUCKET_BITS, FRAC_BITS, K_BUCKETS};
+use crate::turboshake::turboshake256;
+use crate::vec_spline3pc::{check_open_share, check_tuple_shares, check_z_share, GateCoeffs, SketchShare};
 
 pub use crate::spdz::SpdzLayerContext;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SplineError {
-    MalformedDpfUnitSum { gate: usize, got_sum: u64 },
     DealerBroadcastMismatch { gate: usize },
     SpdzMacCheckFailed { residual: B61Ext5, opened_sum: B61Ext5 },
     ResidualCommitmentMismatch { party: usize },
-    /// The vector-payload one-hot check ([`crate::vec_spline3pc`]) opened a non-zero batched residual.
+    /// The one-hot check (scalar gates here, vector payloads in [`crate::vec_spline3pc`]) opened a non-zero
+    /// batched residual.
     OneHotCheckFailed { gates: usize, residual: u64 },
 }
 
@@ -58,7 +67,8 @@ pub struct FaultInjection {
     pub blend_adjacent_leaf_delta: Option<(usize, u64)>,
 }
 
-pub(crate) type GateChunkResult = Result<Vec<([u64; 3], DealerTranscriptView, [AuthShare3; 3], usize)>, SplineError>;
+/// Per gate: output shares, dealer view, wire zero-checks, key bytes and the pair's one-hot residual `rho Z`.
+pub(crate) type GateChunkResult = Result<Vec<([u64; 3], DealerTranscriptView, [AuthShare3; 3], usize, u64)>, SplineError>;
 
 /// One wire of a gate: party `p`'s input share `x_p`, dealer mask `r_p`, broadcast `u_w`, blind `s_bl`.
 #[derive(Clone, Copy)]
@@ -88,7 +98,7 @@ pub(crate) fn wire_zero_check(ctx: &SpdzLayerContext, auth: &DrawRange, k: u64, 
 pub(crate) fn run_gates(
     n: usize,
     ctx: &mut SpdzLayerContext,
-    eval_chunk: impl Fn(&SpdzLayerContext, &DrawRange, &DrawRange, usize, usize) -> GateChunkResult + Sync,
+    eval_chunk: impl Fn(&SpdzLayerContext, &DrawRange, &DrawRange, &PairSeeds, usize, usize) -> GateChunkResult + Sync,
 ) -> SplineLayerResult {
     if n == 0 {
         return Ok((Vec::new(), Vec::new(), 0));
@@ -96,26 +106,115 @@ pub(crate) fn run_gates(
     let ctx_ro: &SpdzLayerContext = ctx;
     let gate_rng = ctx_ro.prg().reserve(n as u64);
     let auth_rng = ctx_ro.prg().reserve(3 * n as u64);
+    let pairs = PairSeeds::draw(ctx_ro);
     let workers = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).min(24);
     let results: Vec<_> = if n >= 16 && workers > 1 {
         let chunk = n.div_ceil(workers);
         let f = &eval_chunk;
-        let (g, a) = (&gate_rng, &auth_rng);
+        let (g, a, ps) = (&gate_rng, &auth_rng, &pairs);
         std::thread::scope(|s| {
-            let handles: Vec<_> = (0..n).step_by(chunk).map(|lo| s.spawn(move || f(ctx_ro, g, a, lo, (lo + chunk).min(n)))).collect();
+            let handles: Vec<_> = (0..n).step_by(chunk).map(|lo| s.spawn(move || f(ctx_ro, g, a, ps, lo, (lo + chunk).min(n)))).collect();
             let mut all = Vec::with_capacity(n);
             for h in handles { all.extend(h.join().unwrap()?); }
             Ok(all)
         })?
     } else {
-        eval_chunk(ctx_ro, &gate_rng, &auth_rng, 0, n)?
+        eval_chunk(ctx_ro, &gate_rng, &auth_rng, &pairs, 0, n)?
     };
 
     let (mut outputs, mut views, mut kb_out) = (Vec::with_capacity(n), Vec::with_capacity(n), 0);
     let mut zs = Vec::with_capacity(3 * n);
-    for (y, v, z, kb) in results { outputs.push(y); views.push(v); zs.extend_from_slice(&z); kb_out = kb; }
+    let mut residual = 0u64;
+    for (y, v, z, kb, rz) in results {
+        outputs.push(y);
+        views.push(v);
+        zs.extend_from_slice(&z);
+        kb_out = kb;
+        residual = fp61_add(residual, rz);
+    }
     ctx.record_zero_checks(&zs);
+    if residual != 0 {
+        return Err(SplineError::OneHotCheckFailed { gates: n, residual });
+    }
     Ok((outputs, views, kb_out))
+}
+
+/// Evaluator-pair seeds of one layer: pair `(c + 1, c + 2)` holds `seeds[c]`; dealer `c` never reads it.
+pub(crate) struct PairSeeds([[u8; 16]; 3]);
+
+impl PairSeeds {
+    /// The seed of the pair that evaluates the gates dealt by custodian `c`.
+    pub(crate) fn seed(&self, c: usize) -> &[u8; 16] {
+        &self.0[c]
+    }
+
+    /// Reserved after the gate and MAC streams, so those streams are the same as without the check.
+    fn draw(ctx: &SpdzLayerContext) -> Self {
+        let b = ctx.prg().reserve(1).bytes::<48>(b"dark-nonlin/spline/eval-pair-seeds", 0);
+        Self(std::array::from_fn(|c| b[16 * c..16 * c + 16].try_into().unwrap()))
+    }
+}
+
+/// Correction words of a scalar key, the part both evaluators of a pair received from the dealer.
+fn dpf_cw_bytes(k: &DpfKey) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 16 * k.s_cw.len() + 8 * k.leaf_cw.len());
+    out.extend_from_slice(&k.t_cw_packed.to_le_bytes());
+    for cw in &k.s_cw {
+        out.extend_from_slice(cw);
+    }
+    for &w in &k.leaf_cw {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// `sum_i v_i z^i` by Horner.
+#[inline]
+fn horner(v: &[u64], z: u64) -> u64 {
+    v.iter().rev().fold(0u64, |acc, &x| fp61_add(fp61_mul(acc, z), x))
+}
+
+/// The evaluator pair's one-hot residual `rho (A_0^2 - B_0 + nu (C_0 - 1))` for one scalar gate, where
+/// `A_0 = sum_i u_i chi^i`, `B_0 = sum_i u_i chi^{2i}`, `C_0 = sum_i u_i` and `u = vec_a + vec_b`. It is zero iff
+/// (up to the challenge) `u` is a unit vector: two non-zero entries leave `A_0^2 - B_0` a non-zero polynomial
+/// of degree `<= 2K - 2` in `chi`, one entry `c != 1` leaves `(c^2 - c) chi^{2 alpha}` or `nu (c - 1)`
+/// (`one_hot_sketch_soundness` in `lean/Hfhss/VectorSplineAndOneHot.lean`).
+///
+/// `chi, nu, rho` are hashed from the pair seed, the gate index and both keys' correction words, so the dealer
+/// has fixed the keys before they exist. `tw = (x, s_x, s_xx)` is the dealer's sharing of `(x, x^2)` (uniform
+/// `x`), fixed with the keys; `e = A_0 - x` is the one value the pair opens. Shares are computed per evaluator
+/// with [`check_open_share`] and [`check_z_share`] and summed, as the pair would after exchanging them.
+pub(crate) fn scalar_one_hot_residual(pair_seed: &[u8; 16], gate: u64, k_a: &DpfKey, k_b: &DpfKey, vec_a: &[u64], vec_b: &[u64], tw: [u64; 3]) -> u64 {
+    let (cw_a, cw_b) = (dpf_cw_bytes(k_a), dpf_cw_bytes(k_b));
+    let mut inp = Vec::with_capacity(64 + cw_a.len() + cw_b.len());
+    inp.extend_from_slice(b"dark-nonlin/spline/one-hot-gate/v1");
+    inp.extend_from_slice(pair_seed);
+    inp.extend_from_slice(&gate.to_le_bytes());
+    for cw in [&cw_a, &cw_b] {
+        inp.extend_from_slice(&(cw.len() as u32).to_le_bytes());
+        inp.extend_from_slice(cw);
+    }
+    let mut raw = [0u8; 48];
+    turboshake256(&inp, 0x1F, &mut raw);
+    let f: [u64; 3] = std::array::from_fn(|i| crate::field61::fp61_reduce128(u128::from_le_bytes(raw[16 * i..16 * i + 16].try_into().unwrap())));
+    let (chi, gc) = (f[0], GateCoeffs { lambda: Vec::new(), mu: 0, nu: f[1], rho: f[2] });
+    let chi2 = fp61_mul(chi, chi);
+    let sketch = |v: &[u64]| SketchShare { a0: horner(v, chi), b0: horner(v, chi2), c0: v.iter().fold(0, |s, &x| fp61_add(s, x)), al: 0, cl: 0 };
+    let (sk_a, sk_b) = (sketch(vec_a), sketch(vec_b));
+    let [t_a, t_b] = check_tuple_shares(tw[0], 0, [tw[1], tw[2], 0, 0]);
+    let (e_a, d_a) = check_open_share(&sk_a, &t_a);
+    let (e_b, d_b) = check_open_share(&sk_b, &t_b);
+    let (e, d) = (fp61_add(e_a, e_b), fp61_add(d_a, d_b));
+    fp61_add(check_z_share(true, &sk_a, &t_a, e, d, &gc), check_z_share(false, &sk_b, &t_b, e, d, &gc))
+}
+
+/// Malicious-dealer fault: `+delta` / `-delta` on leaf slots `alpha mod 8` and `alpha + 1 mod 8` of both keys, so
+/// the pair reconstructs `e_alpha + delta e_j - delta e_{j'}` inside `alpha`'s leaf block: still summing to one.
+pub fn blend_scalar_adjacent_leaf_slots(k_a: &mut DpfKey, k_b: &mut DpfKey, alpha: usize, delta: u64) {
+    let (j0, j1) = (alpha % crate::dpf::DPF_LEAF_SLOTS, (alpha + 1) % crate::dpf::DPF_LEAF_SLOTS);
+    k_a.leaf_cw[j0] = fp61_add(k_a.leaf_cw[j0], fp61_reduce_u64(delta));
+    k_a.leaf_cw[j1] = fp61_sub(k_a.leaf_cw[j1], fp61_reduce_u64(delta));
+    k_b.leaf_cw = k_a.leaf_cw;
 }
 
 pub fn eval_spline_layer_3pc(
@@ -124,7 +223,7 @@ pub fn eval_spline_layer_3pc(
     ctx: &mut SpdzLayerContext,
     faults: &FaultInjection,
 ) -> SplineLayerResult {
-    run_gates(x_shares.len(), ctx, |ctx, rng, auth, lo, hi| {
+    run_gates(x_shares.len(), ctx, |ctx, rng, auth, pairs, lo, hi| {
         let mut vec_a = vec![0u64; K_BUCKETS];
         let mut vec_b = vec![0u64; K_BUCKETS];
         let mut out = Vec::with_capacity(hi - lo);
@@ -144,11 +243,15 @@ pub fn eval_spline_layer_3pc(
             let dpf_bytes = rng.bytes::<32>(b"dark-nonlin/spline/dpf-seeds", g64);
             let seed0: [u8; 16] = dpf_bytes[0..16].try_into().unwrap();
             let seed1: [u8; 16] = dpf_bytes[16..32].try_into().unwrap();
-            let (mut k_a, k_b): (DpfKey, DpfKey) = dpf_gen(BUCKET_BITS, alpha_idx, 1, P61, seed0, seed1);
+            let (mut k_a, mut k_b): (DpfKey, DpfKey) = dpf_gen(BUCKET_BITS, alpha_idx, 1, P61, seed0, seed1);
             let kb = 20 + 16 * k_a.s_cw.len() + 64;
             if let Some((fg, delta)) = faults.corrupt_dpf_leaf_delta {
                 if fg == gate { k_a.leaf_cw[0] = fp61_add(k_a.leaf_cw[0], fp61_reduce_u64(delta)); }
             }
+            if let Some((fg, delta)) = faults.blend_adjacent_leaf_delta {
+                if fg == gate { blend_scalar_adjacent_leaf_slots(&mut k_a, &mut k_b, alpha_idx, delta); }
+            }
+            let tw = rng.fp61::<3>(b"dark-nonlin/spline/one-hot-tuple", g64);
 
             let (u_c, u_a_honest, u_b_honest) = (xs[c].wrapping_add(r_c), xs[a].wrapping_add(r_a), xs[b].wrapping_add(r_b));
             let u_a_wire = match faults.corrupt_eval_a_u_delta { Some((fg, d)) if fg == gate => u_a_honest.wrapping_add(d), _ => u_a_honest };
@@ -175,8 +278,7 @@ pub fn eval_spline_layer_3pc(
 
             dpf_eval_full_into(&k_a, &mut vec_a);
             dpf_eval_full_into(&k_b, &mut vec_b);
-            let unit_sum = fp61_add(vec_a.iter().fold(0, |s, &v| fp61_add(s, v)), vec_b.iter().fold(0, |s, &v| fp61_add(s, v)));
-            if unit_sum != 1 { return Err(SplineError::MalformedDpfUnitSum { gate, got_sum: unit_sum }); }
+            let rz = scalar_one_hot_residual(pairs.seed(c), g64, &k_a, &k_b, &vec_a, &vec_b, tw);
 
             let (hat_top, hat_low) = ((hat_x >> FRAC_BITS) as usize, (hat_x & ((1u32 << FRAC_BITS) - 1)) as u64);
             let hat_top = hat_top & (K_BUCKETS - 1);
@@ -185,7 +287,7 @@ pub fn eval_spline_layer_3pc(
             // 4. `r_low` share and 2PC Beaver triple
             let rlow_sh0 = rng.fp61::<1>(b"dark-nonlin/spline/rlow-share", g64)[0];
             let bv = rng.fp61::<5>(b"dark-nonlin/spline/beaver-2pc", g64);
-            out.push((eval_linear_term(c, a, b, a0_a, a0_b, a1_a, a1_b, hat_low, r_low, rlow_sh0, &bv), view, z_arr, kb));
+            out.push((eval_linear_term(c, a, b, a0_a, a0_b, a1_a, a1_b, hat_low, r_low, rlow_sh0, &bv), view, z_arr, kb, rz));
         }
         Ok(out)
     })
@@ -222,7 +324,7 @@ pub fn eval_quad_spline_layer_3pc(
     ctx: &mut SpdzLayerContext,
     faults: &FaultInjection,
 ) -> SplineLayerResult {
-    run_gates(x_shares.len(), ctx, |ctx, rng, auth, lo, hi| {
+    run_gates(x_shares.len(), ctx, |ctx, rng, auth, pairs, lo, hi| {
         let mut vec_a = [0u64; K_QUAD_BUCKETS];
         let mut vec_b = [0u64; K_QUAD_BUCKETS];
         let mut out = Vec::with_capacity(hi - lo);
@@ -242,11 +344,15 @@ pub fn eval_quad_spline_layer_3pc(
             let dpf_bytes = rng.bytes::<32>(b"dark-nonlin/qspline/dpf-seeds", g64);
             let seed0: [u8; 16] = dpf_bytes[0..16].try_into().unwrap();
             let seed1: [u8; 16] = dpf_bytes[16..32].try_into().unwrap();
-            let (mut k_a, k_b): (DpfKey, DpfKey) = dpf_gen(QUAD_BUCKET_BITS, alpha_idx, 1, P61, seed0, seed1);
+            let (mut k_a, mut k_b): (DpfKey, DpfKey) = dpf_gen(QUAD_BUCKET_BITS, alpha_idx, 1, P61, seed0, seed1);
             let kb = 20 + 16 * k_a.s_cw.len() + 64;
             if let Some((fg, delta)) = faults.corrupt_dpf_leaf_delta {
                 if fg == gate { k_a.leaf_cw[0] = fp61_add(k_a.leaf_cw[0], fp61_reduce_u64(delta)); }
             }
+            if let Some((fg, delta)) = faults.blend_adjacent_leaf_delta {
+                if fg == gate { blend_scalar_adjacent_leaf_slots(&mut k_a, &mut k_b, alpha_idx, delta); }
+            }
+            let tw = rng.fp61::<3>(b"dark-nonlin/qspline/one-hot-tuple", g64);
 
             let u_c = (xs[c] + r_c) & QUAD_RING_MASK;
             let u_a_honest = (xs[a] + r_a) & QUAD_RING_MASK;
@@ -280,8 +386,7 @@ pub fn eval_quad_spline_layer_3pc(
 
             dpf_eval_full_into(&k_a, &mut vec_a);
             dpf_eval_full_into(&k_b, &mut vec_b);
-            let unit_sum = fp61_add(vec_a.iter().fold(0, |s, &v| fp61_add(s, v)), vec_b.iter().fold(0, |s, &v| fp61_add(s, v)));
-            if unit_sum != 1 { return Err(SplineError::MalformedDpfUnitSum { gate, got_sum: unit_sum }); }
+            let rz = scalar_one_hot_residual(pairs.seed(c), g64, &k_a, &k_b, &vec_a, &vec_b, tw);
 
             let (hat_top, hat_low) = ((hat_x >> QUAD_FRAC_BITS) as usize, (hat_x & frac_mask) as u64);
             let hat_top = hat_top & (K_QUAD_BUCKETS - 1);
@@ -291,7 +396,7 @@ pub fn eval_quad_spline_layer_3pc(
             let r_sh = rng.fp61::<2>(b"dark-nonlin/qspline/rlow-shares", g64);
             let bv = rng.fp61::<10>(b"dark-nonlin/qspline/beaver-quad", g64);
             let y = eval_quad_term(c, a, b, c0_a, c0_b, c1_a, c1_b, c2_a, c2_b, hat_low, r_low, r_low_sq, &r_sh, &bv);
-            out.push((y, view, z_arr, kb));
+            out.push((y, view, z_arr, kb, rz));
         }
         Ok(out)
     })

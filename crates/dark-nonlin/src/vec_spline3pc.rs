@@ -18,7 +18,7 @@
 //! traffic is the masked opening (`u_c` one-way to `a` and `b`, `u_a <-> u_b`).
 //!
 //! ## One-hot check
-//! The unit-sum test `sum_i v^{(0)}_i == 1` of the scalar gates accepts `(1 - delta) e_alpha + delta e_{alpha+1}`
+//! A unit-sum test `sum_i v^{(0)}_i == 1` alone accepts `(1 - delta) e_alpha + delta e_{alpha+1}`
 //! ([`tests::tooth_old_unit_sum_accepts_blended_key_new_check_rejects`]). Here each evaluator pair holds a
 //! pairwise seed the dealer never sees. After all correction words of a batch ([`ONE_HOT_BATCH`] gates) have
 //! arrived, the pair hashes that seed with their digest into a batch challenge `chi` ([`OneHotBatch`]) and
@@ -612,7 +612,7 @@ mod tests {
         assert!(ctx.verify_layer_batch(b"vspline-test").is_err());
     }
 
-    /// The scalar gates' `unit_sum == 1` accepts a dealer key whose reconstruction is
+    /// A unit-sum test `sum_i u_i == 1` accepts a dealer key whose reconstruction is
     /// `(1 - delta) e_alpha + delta e_{alpha + 1}`; the one-hot check rejects it (and a single-slot shift).
     #[test]
     fn tooth_old_unit_sum_accepts_blended_key_new_check_rejects() {
