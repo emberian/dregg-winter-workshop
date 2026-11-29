@@ -18,6 +18,7 @@
 pub mod barrett;
 pub mod bonsai_ternary_pouw;
 pub mod c127_ctct_lora;
+pub mod c127_gpu;
 pub mod c127_cyclic_algebra;
 pub mod cbor;
 pub mod cheater;

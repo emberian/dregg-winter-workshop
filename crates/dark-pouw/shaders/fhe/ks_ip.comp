@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Hybrid key-switch inner product for L = 2 RNS digits, both ciphertext components in one pass:
+//   u0[g] (+)= (d0[g] kb0[g] + d1[g] kb1[g]) 2^-64 mod p      u1[g] += (d0[g] ka0[g] + d1[g] ka1[g]) 2^-64 mod p
+// The two products of a component share one 128-bit accumulator and one Montgomery reduction
+// (2 p^2 < p 2^64). With `first` set the accumulators are written, not read (no zero-filled buffer is
+// needed for the first key). The key's `a` half is the tile written by xof_a.comp, not a stored key.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer D0 { uint64_t d0[]; };
+layout(set = 0, binding = 1) readonly buffer D1 { uint64_t d1[]; };
+layout(set = 0, binding = 2) readonly buffer KB0 { uint64_t kb0[]; };
+layout(set = 0, binding = 3) readonly buffer KB1 { uint64_t kb1[]; };
+layout(set = 0, binding = 4) readonly buffer KA0 { uint64_t ka0[]; };
+layout(set = 0, binding = 5) readonly buffer KA1 { uint64_t ka1[]; };
+layout(set = 0, binding = 6) buffer U0 { uint64_t u0[]; };
+layout(set = 0, binding = 7) buffer U1 { uint64_t u1[]; };
+layout(set = 0, binding = 8) readonly buffer Tab { uint64_t tab[]; };
+layout(push_constant) uniform Push {
+    uint count;
+    uint gx;
+    uint pb;
+    uint off; // first point of this tile in d, kb, u
+    uint aoff; // first point of this tile in ka (the XOF tile buffer)
+    uint first;
+} pc;
+
+uint64_t dot2(uint64_t x0, uint64_t y0, uint64_t x1, uint64_t y1, uint64_t p, uint64_t mu) {
+    uint64_t lo0 = x0 * y0, lo1 = x1 * y1;
+    uint64_t lo = lo0 + lo1;
+    uint64_t hi = mulhi64(x0, y0) + mulhi64(x1, y1) + (lo < lo0 ? 1ul : 0ul);
+    return redc(hi, lo, p, mu);
+}
+
+void main() {
+    uint g = LINEAR_ID(pc.gx, 64u);
+    if (g >= pc.count) {
+        return;
+    }
+    uint64_t p = tab[pc.pb + TAB_P], mu = tab[pc.pb + TAB_MU];
+    uint i = pc.off + g, ia = pc.aoff + g;
+    uint64_t x0 = d0[i], x1 = d1[i];
+    uint64_t s0 = dot2(x0, kb0[i], x1, kb1[i], p, mu), s1 = dot2(x0, ka0[ia], x1, ka1[ia], p, mu);
+    if (pc.first != 0u) {
+        u0[i] = s0;
+        u1[i] = s1;
+    } else {
+        u0[i] = addmod(u0[i], s0, p);
+        u1[i] = addmod(u1[i], s1, p);
+    }
+}

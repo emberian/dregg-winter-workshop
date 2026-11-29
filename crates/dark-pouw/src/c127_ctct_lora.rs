@@ -179,9 +179,9 @@ pub fn gamma_w() -> u64 {
 pub struct FastNtt {
     pub n: usize,
     p: u64,
-    tw: Vec<(u64, u64)>,
-    itw: Vec<(u64, u64)>,
-    ninv: (u64, u64),
+    pub(crate) tw: Vec<(u64, u64)>,
+    pub(crate) itw: Vec<(u64, u64)>,
+    pub(crate) ninv: (u64, u64),
 }
 
 impl FastNtt {
@@ -436,10 +436,8 @@ pub struct PrimeRing {
     pub ntt: NegacyclicNtt,
     pub fntt: FastNtt,
     /// The slot matrices themselves (Montgomery); the transforms use [`SlotConv`], tests compare against these.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fwd: [[u64; DEG_W]; DEG_W],
-    #[cfg_attr(not(test), allow(dead_code))]
-    inv: [[u64; DEG_W]; DEG_W],
+    pub(crate) fwd: [[u64; DEG_W]; DEG_W],
+    pub(crate) inv: [[u64; DEG_W]; DEG_W],
     fwd_conv: SlotConv,
     inv_conv: SlotConv,
 }
@@ -516,7 +514,7 @@ impl PrimeRing {
 
     /// `buf[l][.] <- sum_w mat[l][w] buf[w][.]` over `18` planes of `plane` points, in place, in parallel over
     /// point blocks (each block's 18 planes are read and written once).
-    fn slot_apply(&self, inverse: bool, buf: &mut [u64], plane: usize) {
+    pub(crate) fn slot_apply(&self, inverse: bool, buf: &mut [u64], plane: usize) {
         assert_eq!(buf.len(), DEG_W * plane);
         let base = SyncPtr(buf.as_mut_ptr());
         let per_task = SLOT_BLOCK * 16;
@@ -539,7 +537,7 @@ impl PrimeRing {
     }
 
     /// Negacyclic NTT along each contiguous length-`n` row.
-    fn ntt_rows(&self, buf: &mut [u64], inverse: bool) {
+    pub(crate) fn ntt_rows(&self, buf: &mut [u64], inverse: bool) {
         let n = self.ntt.n;
         par_chunks_mut(buf, n * (4096 / n).max(1), |_, rows| {
             for row in rows.chunks_exact_mut(n) {
@@ -550,7 +548,7 @@ impl PrimeRing {
 
     /// Negacyclic NTT along the row index of each `n x n` plane: whole-row butterflies, split into
     /// independent `COL_BLOCK`-wide column strips so all cores share every plane.
-    fn ntt_cols(&self, buf: &mut [u64], inverse: bool) {
+    pub(crate) fn ntt_cols(&self, buf: &mut [u64], inverse: bool) {
         const COL_BLOCK: usize = 128;
         let n = self.ntt.n;
         let cb = COL_BLOCK.min(n);
@@ -1021,7 +1019,7 @@ impl KsKey {
     }
 
     /// `a` for digit `i`, prime `j`, `n` values per row (`R`: `18` rows; `R2`: `18 n` rows).
-    fn a_rows(&self, ring: &C127Ring, i: usize, j: usize, row0: usize, out: &mut [u64]) {
+    pub(crate) fn a_rows(&self, ring: &C127Ring, i: usize, j: usize, row0: usize, out: &mut [u64]) {
         let n = ring.n;
         for (r, row) in out.chunks_exact_mut(n).enumerate() {
             let id = (row0 + r) as u64;
@@ -1232,7 +1230,7 @@ pub struct NoiseBound {
     pub out: f64,
 }
 
-type QpPair = [Vec<Vec<u64>>; 2];
+pub(crate) type QpPair = [Vec<Vec<u64>>; 2];
 
 pub struct C127CtCt<'r> {
     pub ring: &'r C127Ring,
@@ -1404,7 +1402,7 @@ impl<'r> C127CtCt<'r> {
     }
 
     /// `(u - delta) / P` modulo `Q`, `delta = T [u T^{-1}]_P`, so the result is unchanged modulo `T`.
-    fn mod_down(&self, mut u: Vec<Vec<u64>>, shape: Shape, tmul: u64) -> Vec<Vec<u64>> {
+    pub(crate) fn mod_down(&self, mut u: Vec<Vec<u64>>, shape: Shape, tmul: u64) -> Vec<Vec<u64>> {
         let ring = self.ring;
         let pp = &ring.pr[L];
         let mut r = std::mem::take(&mut u[L]);
@@ -1427,7 +1425,7 @@ impl<'r> C127CtCt<'r> {
     }
 
     /// RNS digits `[c]_{q_i}` (centered) in the evaluation domain modulo every prime of `Q P`: `[i][j]`.
-    fn mod_up(&self, c: &[Vec<u64>], shape: Shape) -> Vec<Vec<Vec<u64>>> {
+    pub(crate) fn mod_up(&self, c: &[Vec<u64>], shape: Shape) -> Vec<Vec<Vec<u64>>> {
         let ring = self.ring;
         (0..L)
             .map(|i| {
@@ -1451,13 +1449,13 @@ impl<'r> C127CtCt<'r> {
             .collect()
     }
 
-    fn zero_qp(&self, shape: Shape) -> QpPair {
+    pub(crate) fn zero_qp(&self, shape: Shape) -> QpPair {
         std::array::from_fn(|_| vec![vec![0u64; shape.len(self.ring)]; L + 1])
     }
 
     /// `u_0 += <digits, b>`, `u_1 += <digits, a>` modulo `Q P` for an `R2` key on `R2` data. One pass per prime:
     /// both components and all `L` digits share the digit loads and one lazy `u128` reduction (`L p^2 < p 2^64`).
-    fn ks_acc_r2key(&self, digits: &[Vec<Vec<u64>>], key: &KsKey, u: &mut QpPair) {
+    pub(crate) fn ks_acc_r2key(&self, digits: &[Vec<Vec<u64>>], key: &KsKey, u: &mut QpPair) {
         assert_eq!(key.shape, KeyShape::R2);
         assert_eq!(digits.len(), L);
         let ring = self.ring;
@@ -1539,7 +1537,7 @@ impl<'r> C127CtCt<'r> {
         }
     }
 
-    fn mod_down_pair(&self, u: QpPair, shape: Shape) -> QpPair {
+    pub(crate) fn mod_down_pair(&self, u: QpPair, shape: Shape) -> QpPair {
         let [u0, u1] = u;
         [self.mod_down(u0, shape, self.t()), self.mod_down(u1, shape, self.t())]
     }
@@ -1639,7 +1637,7 @@ impl<'r> C127CtCt<'r> {
     }
 
     /// `u` modulo `Q P` with `u_0 + u_1 s_X = P (c_2 s_Z + c_3 s_X s_Z) + t N`.
-    fn relin_accumulate(&self, c2: &[Vec<u64>], c3: &[Vec<u64>]) -> QpPair {
+    pub(crate) fn relin_accumulate(&self, c2: &[Vec<u64>], c3: &[Vec<u64>]) -> QpPair {
         let mut u = self.zero_qp(Shape::R2);
         match self.mode {
             RelinMode::HybridR2 => {
@@ -2050,7 +2048,7 @@ pub fn noise_bound(n: usize, t: u64, gamma_w: u64, mode: RelinMode, sh: &LoraSha
 }
 
 /// `out[i][j] = sum_k lm[i][k] rm[j][k] mod p` (Montgomery inputs and output; `lm`, `rm` row-major over `k`).
-fn mod_gemm_abt(pr: &PrimeRing, lm: &[u64], rm: &[u64], rows: usize, cols: usize, kdim: usize, out: &mut [u64]) {
+pub(crate) fn mod_gemm_abt(pr: &PrimeRing, lm: &[u64], rm: &[u64], rows: usize, cols: usize, kdim: usize, out: &mut [u64]) {
     const RB: usize = 2;
     const CB: usize = 4;
     debug_assert!(rows.is_multiple_of(RB) && cols.is_multiple_of(CB));

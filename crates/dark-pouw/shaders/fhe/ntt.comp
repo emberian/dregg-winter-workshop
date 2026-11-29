@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Negacyclic NTT / INTT over one RNS prime, Harvey lazy butterflies with Shoup twiddles: the same butterfly
+// network, twiddle order and lazy ranges ([0, 4p) until the final reduction) as the CPU `FastNtt`.
+//
+// One workgroup owns one length-n line (n <= 1024) and keeps it in workgroup memory for all log2(n)
+// stages, so the device buffer is read once and written once per line. Lines:
+//   row mode:    line g, element e  ->  base + g n + e                       (contiguous)
+//   column mode: line g = l n + z, element e  ->  base + (l n + e) n + z     (stride n inside plane l)
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Data { uint64_t d[]; };
+layout(set = 0, binding = 1) readonly buffer Tab { uint64_t tab[]; };
+layout(push_constant) uniform Push {
+    uint n;
+    uint logn;
+    uint mode; // bit 0: inverse, bit 1: column mode
+    uint pb;
+    uint base;
+    uint gx;
+    uint lines;
+} pc;
+
+shared uint64_t sm[1024];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint line = gl_WorkGroupID.y * pc.gx + gl_WorkGroupID.x;
+    if (line >= pc.lines) {
+        return;
+    }
+    uint n = pc.n, hn = n >> 1;
+    bool inverse = (pc.mode & 1u) != 0u;
+    uint a0, stride;
+    if ((pc.mode & 2u) != 0u) {
+        a0 = pc.base + (line >> pc.logn) * n * n + (line & (n - 1u));
+        stride = n;
+    } else {
+        a0 = pc.base + line * n;
+        stride = 1u;
+    }
+    uint64_t p = tab[pc.pb + TAB_P], p2 = p << 1;
+    for (uint e = tid; e < n; e += 256u) {
+        sm[e] = d[a0 + e * stride];
+    }
+    memoryBarrierShared();
+    barrier();
+    if (!inverse) {
+        uint tw = pc.pb + TAB_TW;
+        uint lt = pc.logn - 1u;
+        for (uint m = 1u; m < n; m <<= 1) {
+            uint t = 1u << lt;
+            for (uint b = tid; b < hn; b += 256u) {
+                uint i = b >> lt, j = b & (t - 1u);
+                uint iu = 2u * i * t + j, iv = iu + t;
+                uint64_t w = tab[tw + 2u * (m + i)], ws = tab[tw + 2u * (m + i) + 1u];
+                uint64_t u = sm[iu], v = sm[iv];
+                uint64_t uu = u >= p2 ? u - p2 : u;
+                uint64_t vv = mul_lazy(v, w, ws, p);
+                sm[iu] = uu + vv;
+                sm[iv] = uu + p2 - vv;
+            }
+            memoryBarrierShared();
+            barrier();
+            lt -= 1u;
+        }
+        for (uint e = tid; e < n; e += 256u) {
+            uint64_t x = sm[e];
+            x = x >= p2 ? x - p2 : x;
+            d[a0 + e * stride] = x >= p ? x - p : x;
+        }
+    } else {
+        uint tw = pc.pb + TAB_TW + 2u * n;
+        uint lt = 0u;
+        for (uint m = hn; m >= 1u; m >>= 1) {
+            uint t = 1u << lt;
+            for (uint b = tid; b < hn; b += 256u) {
+                uint i = b >> lt, j = b & (t - 1u);
+                uint iu = 2u * i * t + j, iv = iu + t;
+                uint64_t w = tab[tw + 2u * (m + i)], ws = tab[tw + 2u * (m + i) + 1u];
+                uint64_t u = sm[iu], v = sm[iv];
+                uint64_t s = u + v;
+                sm[iu] = s >= p2 ? s - p2 : s;
+                sm[iv] = mul_lazy(u + p2 - v, w, ws, p);
+            }
+            memoryBarrierShared();
+            barrier();
+            lt += 1u;
+        }
+        uint64_t ni = tab[pc.pb + TAB_NINV], nis = tab[pc.pb + TAB_NINV + 1u];
+        for (uint e = tid; e < n; e += 256u) {
+            uint64_t x = mul_lazy(sm[e], ni, nis, p);
+            x = x >= p2 ? x - p2 : x;
+            d[a0 + e * stride] = x >= p ? x - p : x;
+        }
+    }
+}

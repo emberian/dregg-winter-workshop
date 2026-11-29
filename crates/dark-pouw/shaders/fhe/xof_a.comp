@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Expands key-switching-key `a` rows from the public seed on the device: row r is the first n values below p
+// of the TurboSHAKE-style stream (Keccak-p[1600, 12], rate 136) whose single absorbed block is `tmpl` with
+// the row id XORed in at byte 62. Bit-identical to the CPU `KsKey::a_rows` (rejection sampling on 17
+// little-endian 64-bit words per squeeze, masked to the bit length of p).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) writeonly buffer Out { uint64_t o[]; };
+layout(push_constant) uniform Push {
+    uint n;
+    uint rows;
+    uint row0; // id of the first row of this tile
+    uint gx;
+    uint64_t p;
+    uint64_t mask;
+    uint64_t tmpl[9]; // lanes 0..8 of the padded block for row id 0; lane 16 carries the final 0x80
+} pc;
+
+const uint64_t RC12[12] = uint64_t[12](
+    0x000000008000808Bul, 0x800000000000008Bul, 0x8000000000008089ul, 0x8000000000008003ul,
+    0x8000000000008002ul, 0x8000000000000080ul, 0x000000000000800Aul, 0x800000008000000Aul,
+    0x8000000080008081ul, 0x8000000000008080ul, 0x0000000080000001ul, 0x8000000080008008ul);
+const uint RHO[24] = uint[24](1u, 3u, 6u, 10u, 15u, 21u, 28u, 36u, 45u, 55u, 2u, 14u, 27u, 41u, 56u, 8u, 25u, 43u, 62u, 18u, 39u, 61u, 20u, 44u);
+const uint PI[24] = uint[24](10u, 7u, 11u, 17u, 18u, 3u, 5u, 16u, 8u, 21u, 24u, 4u, 15u, 23u, 19u, 13u, 12u, 2u, 20u, 14u, 22u, 9u, 6u, 1u);
+
+uint64_t rotl(uint64_t x, uint k) {
+    return (x << k) | (x >> (64u - k));
+}
+
+void keccak_p12(inout uint64_t st[25]) {
+    for (uint r = 0u; r < 12u; r++) {
+        uint64_t c[5];
+        for (uint x = 0u; x < 5u; x++) {
+            c[x] = st[x] ^ st[x + 5u] ^ st[x + 10u] ^ st[x + 15u] ^ st[x + 20u];
+        }
+        for (uint x = 0u; x < 5u; x++) {
+            uint64_t dd = c[(x + 4u) % 5u] ^ rotl(c[(x + 1u) % 5u], 1u);
+            for (uint y = 0u; y < 25u; y += 5u) {
+                st[x + y] ^= dd;
+            }
+        }
+        uint64_t cur = st[1];
+        for (uint t = 0u; t < 24u; t++) {
+            uint dst = PI[t];
+            uint64_t tmp = st[dst];
+            st[dst] = rotl(cur, RHO[t]);
+            cur = tmp;
+        }
+        for (uint y = 0u; y < 25u; y += 5u) {
+            uint64_t r0 = st[y], r1 = st[y + 1u], r2 = st[y + 2u], r3 = st[y + 3u], r4 = st[y + 4u];
+            st[y] = r0 ^ (~r1 & r2);
+            st[y + 1u] = r1 ^ (~r2 & r3);
+            st[y + 2u] = r2 ^ (~r3 & r4);
+            st[y + 3u] = r3 ^ (~r4 & r0);
+            st[y + 4u] = r4 ^ (~r0 & r1);
+        }
+        st[0] ^= RC12[r];
+    }
+}
+
+void main() {
+    uint r = LINEAR_ID(pc.gx, 64u);
+    if (r >= pc.rows) {
+        return;
+    }
+    uint64_t st[25];
+    for (uint k = 0u; k < 25u; k++) {
+        st[k] = k < 9u ? pc.tmpl[k] : 0ul;
+    }
+    uint64_t id = uint64_t(pc.row0 + r);
+    st[7] ^= id << 48;
+    st[8] ^= id >> 16;
+    st[16] ^= 0x8000000000000000ul;
+    uint base = r * pc.n, cnt = 0u;
+    while (cnt < pc.n) {
+        keccak_p12(st);
+        for (uint k = 0u; k < 17u && cnt < pc.n; k++) {
+            uint64_t x = st[k] & pc.mask;
+            if (x < pc.p) {
+                o[base + cnt] = x;
+                cnt++;
+            }
+        }
+    }
+}

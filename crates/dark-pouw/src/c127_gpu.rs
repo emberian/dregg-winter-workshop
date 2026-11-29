@@ -1,0 +1,800 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! The C127 `ct x ct` datapath ([`crate::c127_ctct_lora`]) on a Vulkan compute device.
+//!
+//! Every kernel is a SPIR-V module compiled from `shaders/fhe/*.comp` (checked in next to its source; the
+//! compiler version is pinned in `shaders/fhe/GLSLANG_VERSION`) and loaded through [`crate::vulkan_ffi`]. All
+//! kernels compute canonical residues, so each device result is compared bit for bit against the CPU path
+//! ([`gate`]).
+//!
+//! | CPU ([`crate::c127_ctct_lora`]) | device |
+//! |---|---|
+//! | `FastNtt::{forward, inverse}`, `ntt_rows`, `ntt_cols` | `ntt.comp`: one workgroup per length-`n` line, all stages in workgroup memory |
+//! | `SlotConv` slot transform | `slot.comp`: 18-term Shoup inner products per point |
+//! | `mod_up`, `mod_down` | `pointwise.comp` around the two transforms |
+//! | `KsKey::a_rows` (XOF expansion of the key's `a` half) | `xof_a.comp`: the `a` half never crosses the bus and is never stored |
+//! | `ks_acc_r2key` | `ks_ip.comp` on tiles of rows, fed by `xof_a.comp` |
+//! | `relin_accumulate`, `relinearize` (`HybridR2`) | [`GpuFhe::relin_accumulate`], [`GpuFhe::relinearize`] |
+//!
+//! A device vector ([`DVec`]) is one RNS component of one ring element (or of an `RVec`), in the CPU layout.
+//! Each has its own allocation: the driver used for the measurements caps a single allocation at 2 GiB.
+
+use crate::c127_ctct_lora::{C127Ring, KeyShape, KsKey, Shape, DEG_W, L, RNS_PRIMES};
+use crate::vulkan_ffi::{GpuBuffer, PipeId, VkCompute};
+use crate::xof::ds;
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+const SPV_NTT: &[u8] = include_bytes!("../shaders/fhe/ntt.spv");
+const SPV_SLOT: &[u8] = include_bytes!("../shaders/fhe/slot.spv");
+const SPV_POINTWISE: &[u8] = include_bytes!("../shaders/fhe/pointwise.spv");
+const SPV_KS_IP: &[u8] = include_bytes!("../shaders/fhe/ks_ip.spv");
+const SPV_XOF_A: &[u8] = include_bytes!("../shaders/fhe/xof_a.spv");
+
+/// Offsets inside one prime's table block (`shaders/fhe/common.glsl`).
+const TAB_NINV: usize = 3;
+const TAB_SLOT_FWD: usize = 8;
+const TAB_SLOT_INV: usize = 44;
+pub const TAB_TW: usize = 80;
+
+const OP_CONVERT: u32 = 0;
+const OP_MD_DELTA: u32 = 1;
+const OP_MD_FIN: u32 = 2;
+const OP_ADD: u32 = 3;
+const OP_MULADD: u32 = 4;
+const OP_COPY: u32 = 5;
+
+fn spv_words(bytes: &[u8]) -> Vec<u32> {
+    assert_eq!(bytes.len() % 4, 0);
+    bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+fn shoup(w: u64, p: u64) -> u64 {
+    (((w as u128) << 64) / p as u128) as u64
+}
+
+/// Push-constant block builder (std430: `u64` members aligned to 8).
+#[derive(Default)]
+struct Push(Vec<u8>);
+
+impl Push {
+    fn u32s(mut self, v: &[u32]) -> Self {
+        for x in v {
+            self.0.extend_from_slice(&x.to_le_bytes());
+        }
+        self
+    }
+
+    fn u64s(mut self, v: &[u64]) -> Self {
+        assert_eq!(self.0.len() % 8, 0, "u64 push member must be 8-aligned");
+        for x in v {
+            self.0.extend_from_slice(&x.to_le_bytes());
+        }
+        self
+    }
+}
+
+fn as_bytes(v: &[u64]) -> &[u8] {
+    // SAFETY: `u64` has no padding and any alignment suits `u8`; the device is little-endian like the host.
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+fn as_bytes_mut(v: &mut [u64]) -> &mut [u8] {
+    // SAFETY: as above; every bit pattern is a valid `u64`.
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, std::mem::size_of_val(v)) }
+}
+
+/// The table buffer: one block of `TAB_TW + 4n` words per prime of the ring (see `shaders/fhe/common.glsl`).
+pub fn tables(ring: &C127Ring) -> Vec<u64> {
+    let n = ring.n;
+    let mut t = Vec::with_capacity(ring.pr.len() * table_block(n));
+    for pr in &ring.pr {
+        let (p, c) = (pr.p, pr.ctx());
+        let mut blk = vec![0u64; table_block(n)];
+        blk[0] = p;
+        blk[1] = c.mu_neg_inv;
+        blk[2] = c.r2;
+        (blk[TAB_NINV], blk[TAB_NINV + 1]) = pr.fntt.ninv;
+        for k in 0..DEG_W {
+            for (off, mat) in [(TAB_SLOT_FWD, &pr.fwd), (TAB_SLOT_INV, &pr.inv)] {
+                let h = c.from_mont(mat[0][k]);
+                (blk[off + 2 * k], blk[off + 2 * k + 1]) = (h, shoup(h, p));
+            }
+        }
+        for i in 0..n {
+            (blk[TAB_TW + 2 * i], blk[TAB_TW + 2 * i + 1]) = pr.fntt.tw[i];
+            (blk[TAB_TW + 2 * n + 2 * i], blk[TAB_TW + 2 * n + 2 * i + 1]) = pr.fntt.itw[i];
+        }
+        t.extend_from_slice(&blk);
+    }
+    t
+}
+
+pub fn table_block(n: usize) -> usize {
+    TAB_TW + 4 * n
+}
+
+/// One RNS component on the device (`len` words).
+pub struct DVec {
+    buf: GpuBuffer,
+    pub len: usize,
+}
+
+/// Accumulated wall time (submit to fence) and call count per phase label.
+#[derive(Default, Clone)]
+pub struct Profile(pub BTreeMap<&'static str, (f64, u64)>);
+
+impl Profile {
+    fn add(&mut self, label: &'static str, ms: f64) {
+        let e = self.0.entry(label).or_insert((0.0, 0));
+        e.0 += ms;
+        e.1 += 1;
+    }
+
+    pub fn ms(&self, label: &str) -> f64 {
+        self.0.get(label).map_or(0.0, |e| e.0)
+    }
+
+    pub fn total(&self) -> f64 {
+        self.0.values().map(|e| e.0).sum()
+    }
+}
+
+/// A hybrid key-switching key on the device: the `b` half per `(digit, prime)`; the `a` half stays a seed.
+pub struct DevKey {
+    pub b: Vec<Vec<DVec>>,
+    seed_a: crate::xof::Digest,
+}
+
+/// `[component][prime]` accumulators modulo `Q P`.
+pub type DevQp = [Vec<DVec>; 2];
+
+pub struct GpuFhe<'r> {
+    vk: VkCompute,
+    pub ring: &'r C127Ring,
+    tab: GpuBuffer,
+    p_ntt: PipeId,
+    p_slot: PipeId,
+    p_pw: PipeId,
+    p_ip: PipeId,
+    p_xof: PipeId,
+    /// Rows of `n` points per key inner-product tile (XOF expansion followed by the inner product on the
+    /// same rows). `18 n` rows is one whole `R2` component.
+    pub tile_rows: usize,
+    /// Scratch for the expanded `a` tiles of the two digits.
+    a_tile: Option<[DVec; 2]>,
+    pub prof: Profile,
+}
+
+impl<'r> GpuFhe<'r> {
+    pub fn new(ring: &'r C127Ring) -> Result<Self, String> {
+        assert!(L == 2, "ks_ip.comp is written for two RNS digits");
+        let mut vk = VkCompute::open(false)?;
+        let p_ntt = vk.add_pipeline(&spv_words(SPV_NTT), 2, 28)?;
+        let p_slot = vk.add_pipeline(&spv_words(SPV_SLOT), 2, 24)?;
+        let p_pw = vk.add_pipeline(&spv_words(SPV_POINTWISE), 3, 40)?;
+        let p_ip = vk.add_pipeline(&spv_words(SPV_KS_IP), 9, 24)?;
+        let p_xof = vk.add_pipeline(&spv_words(SPV_XOF_A), 1, 104)?;
+        let t = tables(ring);
+        let tab = vk.alloc(8 * t.len() as u64)?;
+        vk.upload(&tab, as_bytes(&t))?;
+        Ok(Self { vk, ring, tab, p_ntt, p_slot, p_pw, p_ip, p_xof, tile_rows: DEG_W * ring.n, a_tile: None, prof: Profile::default() })
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.vk.device_name
+    }
+
+    pub fn api_version(&self) -> (u32, u32, u32) {
+        self.vk.api_version
+    }
+
+    /// Replaces the device table buffer (the bit-exact gate's corrupted-twiddle tooth uploads a mutated copy).
+    pub fn set_tables(&mut self, t: &[u64]) -> Result<(), String> {
+        assert_eq!(t.len(), self.ring.pr.len() * table_block(self.ring.n));
+        self.vk.upload(&self.tab, as_bytes(t))
+    }
+
+    fn pb(&self, j: usize) -> u32 {
+        (j * table_block(self.ring.n)) as u32
+    }
+
+    pub fn alloc(&mut self, len: usize) -> Result<DVec, String> {
+        Ok(DVec { buf: self.vk.alloc(8 * len as u64)?, len })
+    }
+
+    pub fn free(&mut self, v: DVec) {
+        self.vk.free(v.buf);
+    }
+
+    /// Host to device, timed under `"upload"`.
+    pub fn upload(&mut self, data: &[u64]) -> Result<DVec, String> {
+        let v = self.alloc(data.len())?;
+        self.write(&v, data)?;
+        Ok(v)
+    }
+
+    pub fn write(&mut self, v: &DVec, data: &[u64]) -> Result<(), String> {
+        assert_eq!(data.len(), v.len);
+        let t0 = Instant::now();
+        self.vk.upload(&v.buf, as_bytes(data))?;
+        self.prof.add("upload", t0.elapsed().as_secs_f64() * 1e3);
+        Ok(())
+    }
+
+    /// Device to host, timed under `"download"`.
+    pub fn download(&mut self, v: &DVec) -> Result<Vec<u64>, String> {
+        let mut out = vec![0u64; v.len];
+        let t0 = Instant::now();
+        self.vk.download(&v.buf, as_bytes_mut(&mut out))?;
+        self.prof.add("download", t0.elapsed().as_secs_f64() * 1e3);
+        Ok(out)
+    }
+
+    /// `(gx, [gx, gy, 1])` covering `count` invocations with workgroups of `ls`.
+    fn grid(count: usize, ls: usize) -> (u32, [u32; 3]) {
+        let groups = count.div_ceil(ls).max(1) as u32;
+        let gx = groups.min(32768);
+        (gx, [gx, groups.div_ceil(gx), 1])
+    }
+
+    /// Negacyclic NTT along contiguous length-`n` rows (`cols = false`) or along the row index of each
+    /// `n x n` plane (`cols = true`), in place.
+    pub fn ntt(&mut self, label: &'static str, j: usize, v: &DVec, cols: bool, inverse: bool) -> Result<(), String> {
+        let n = self.ring.n;
+        assert!(v.len % n == 0 && (!cols || v.len % (n * n) == 0));
+        let lines = v.len / n;
+        let (gx, groups) = Self::grid(lines, 1);
+        let mode = inverse as u32 | (cols as u32) << 1;
+        let push = Push::default().u32s(&[n as u32, n.trailing_zeros(), mode, self.pb(j), 0, gx, lines as u32]);
+        let ms = self.vk.run(self.p_ntt, &[&v.buf, &self.tab], &push.0, groups)?;
+        self.prof.add(label, ms);
+        Ok(())
+    }
+
+    /// Slot transform over elements of 18 planes of `plane` points, in place.
+    pub fn slot(&mut self, label: &'static str, j: usize, v: &DVec, plane: usize, inverse: bool) -> Result<(), String> {
+        assert_eq!(v.len % (DEG_W * plane), 0);
+        let count = v.len / DEG_W;
+        let (gx, groups) = Self::grid(count, 64);
+        let hoff = self.pb(j) + if inverse { TAB_SLOT_INV } else { TAB_SLOT_FWD } as u32;
+        let push = Push::default().u32s(&[plane as u32, self.pb(j), hoff, 0, gx, count as u32]);
+        let ms = self.vk.run(self.p_slot, &[&v.buf, &self.tab], &push.0, groups)?;
+        self.prof.add(label, ms);
+        Ok(())
+    }
+
+    /// Coefficients to the evaluation domain, in place (`C127Ring::fwd`).
+    pub fn fwd(&mut self, j: usize, shape: Shape, v: &DVec) -> Result<(), String> {
+        let n = self.ring.n;
+        assert_eq!(v.len, shape.len(self.ring));
+        match shape {
+            Shape::R2 => {
+                self.slot("slot", j, v, n * n, false)?;
+                self.ntt("ntt_rows", j, v, false, false)?;
+                self.ntt("ntt_cols", j, v, true, false)
+            }
+            Shape::RVec(_) => {
+                self.slot("slot", j, v, n, false)?;
+                self.ntt("ntt_rows", j, v, false, false)
+            }
+        }
+    }
+
+    /// Evaluation domain to coefficients, in place (`C127Ring::inv`).
+    pub fn inv(&mut self, j: usize, shape: Shape, v: &DVec) -> Result<(), String> {
+        let n = self.ring.n;
+        assert_eq!(v.len, shape.len(self.ring));
+        match shape {
+            Shape::R2 => {
+                self.ntt("ntt_cols", j, v, true, true)?;
+                self.ntt("ntt_rows", j, v, false, true)?;
+                self.slot("slot", j, v, n * n, true)
+            }
+            Shape::RVec(_) => {
+                self.ntt("ntt_rows", j, v, false, true)?;
+                self.slot("slot", j, v, n, true)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pointwise(&mut self, label: &'static str, op: u32, a: &DVec, b: &DVec, pi: usize, pj: usize, k: [u64; 2]) -> Result<(), String> {
+        assert_eq!(a.len, b.len);
+        let (gx, groups) = Self::grid(a.len, 64);
+        let push = Push::default().u32s(&[op, a.len as u32, gx, self.pb(pi), self.pb(pj), 0]).u64s(&k);
+        let ms = self.vk.run(self.p_pw, &[&a.buf, &b.buf, &self.tab], &push.0, groups)?;
+        self.prof.add(label, ms);
+        Ok(())
+    }
+
+    /// A device copy of `v`.
+    pub fn copy(&mut self, v: &DVec) -> Result<DVec, String> {
+        let out = self.alloc(v.len)?;
+        self.pointwise("copy", OP_COPY, v, &out, 0, 0, [0, 0])?;
+        Ok(out)
+    }
+
+    /// `a += b` modulo prime `j`.
+    pub fn add_assign(&mut self, j: usize, a: &DVec, b: &DVec) -> Result<(), String> {
+        self.pointwise("add", OP_ADD, a, b, j, j, [0, 0])
+    }
+
+    /// `a += k b` modulo prime `j` (`k` in Montgomery form).
+    pub fn mul_add_assign(&mut self, j: usize, a: &DVec, b: &DVec, k: u64) -> Result<(), String> {
+        self.pointwise("add", OP_MULADD, a, b, j, j, [k, 0])
+    }
+
+    /// RNS digits of `c` (`[prime]`, evaluation domain) modulo every prime of `Q P`: `[i][j]`, with `None` at
+    /// `j == i` standing for `c[i]` itself (`C127CtCt::mod_up`).
+    pub fn mod_up(&mut self, c: &[DVec], shape: Shape) -> Result<Vec<Vec<Option<DVec>>>, String> {
+        assert_eq!(c.len(), L);
+        let mut out = Vec::with_capacity(L);
+        for i in 0..L {
+            let coef = self.copy(&c[i])?;
+            self.inv(i, shape, &coef)?;
+            let mut row = Vec::with_capacity(L + 1);
+            for j in 0..=L {
+                if j == i {
+                    row.push(None);
+                    continue;
+                }
+                let d = self.alloc(coef.len)?;
+                self.pointwise("convert", OP_CONVERT, &coef, &d, i, j, [0, 0])?;
+                self.fwd(j, shape, &d)?;
+                row.push(Some(d));
+            }
+            self.free(coef);
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    pub fn free_digits(&mut self, digits: Vec<Vec<Option<DVec>>>) {
+        for d in digits.into_iter().flatten().flatten() {
+            self.free(d);
+        }
+    }
+
+    /// `(u - delta) / P` modulo `Q` with `delta = T [u T^{-1}]_P` (`C127CtCt::mod_down`); consumes `u`
+    /// (`[prime]`, modulo `Q P`).
+    pub fn mod_down(&mut self, mut u: Vec<DVec>, shape: Shape, tmul: u64) -> Result<Vec<DVec>, String> {
+        assert_eq!(u.len(), L + 1);
+        let ring = self.ring;
+        let pp = &ring.pr[L];
+        let r = u.pop().unwrap();
+        self.inv(L, shape, &r)?;
+        let tinv = pp.ctx().to_mont(invmod(tmul % pp.p, pp.p));
+        let delta = self.alloc(r.len)?;
+        for (j, uj) in u.iter().enumerate() {
+            let pr = &ring.pr[j];
+            let tm = pr.ctx().to_mont(tmul % pr.p);
+            let pinv = pr.ctx().to_mont(invmod(RNS_PRIMES[L] % pr.p, pr.p));
+            self.pointwise("convert", OP_MD_DELTA, &r, &delta, L, j, [tinv, tm])?;
+            self.fwd(j, shape, &delta)?;
+            self.pointwise("md_fin", OP_MD_FIN, uj, &delta, j, j, [pinv, 0])?;
+        }
+        self.free(r);
+        self.free(delta);
+        Ok(u)
+    }
+
+    pub fn mod_down_pair(&mut self, u: DevQp, shape: Shape, tmul: u64) -> Result<DevQp, String> {
+        let [u0, u1] = u;
+        Ok([self.mod_down(u0, shape, tmul)?, self.mod_down(u1, shape, tmul)?])
+    }
+
+    /// Uploads the `b` half of an `R2` key; the `a` half is regenerated on the device from `seed_a`.
+    pub fn upload_key(&mut self, key: &KsKey) -> Result<DevKey, String> {
+        assert_eq!(key.shape, KeyShape::R2);
+        let mut b = Vec::with_capacity(L);
+        for bi in &key.b {
+            let mut row = Vec::with_capacity(L + 1);
+            for bij in bi {
+                row.push(self.upload(bij)?);
+            }
+            b.push(row);
+        }
+        Ok(DevKey { b, seed_a: key.seed_a })
+    }
+
+    pub fn free_key(&mut self, key: DevKey) {
+        for b in key.b.into_iter().flatten() {
+            self.free(b);
+        }
+    }
+
+    /// Lanes 0..9 of the single absorbed block of the `a`-row stream of `(digit i, prime j)` for row id 0:
+    /// `seed (32) || "c127ctct_ksk_a" (14) || i (8) || j (8) || id (8)` and the domain byte at offset 70.
+    fn xof_template(seed: &crate::xof::Digest, i: usize, j: usize) -> [u64; 9] {
+        let mut blk = [0u8; 72];
+        blk[..32].copy_from_slice(seed);
+        blk[32..46].copy_from_slice(b"c127ctct_ksk_a");
+        blk[46..54].copy_from_slice(&(i as u64).to_le_bytes());
+        blk[54..62].copy_from_slice(&(j as u64).to_le_bytes());
+        blk[70] = ds::KEYGEN;
+        std::array::from_fn(|k| u64::from_le_bytes(blk[8 * k..8 * k + 8].try_into().unwrap()))
+    }
+
+    /// Rows `row0 .. row0 + rows` of the `a` half of `(digit i, prime j)` into `out[..rows * n]`
+    /// (`KsKey::a_rows`).
+    pub fn expand_a(&mut self, seed: &crate::xof::Digest, i: usize, j: usize, row0: usize, rows: usize, out: &DVec) -> Result<(), String> {
+        let n = self.ring.n;
+        assert!(rows * n <= out.len);
+        let p = self.ring.pr[j].p;
+        let (gx, groups) = Self::grid(rows, 64);
+        let push = Push::default()
+            .u32s(&[n as u32, rows as u32, row0 as u32, gx])
+            .u64s(&[p, p.next_power_of_two().wrapping_sub(1)])
+            .u64s(&Self::xof_template(seed, i, j));
+        let ms = self.vk.run(self.p_xof, &[&out.buf], &push.0, groups)?;
+        self.prof.add("xof_a", ms);
+        Ok(())
+    }
+
+    /// `u_0 += <digits, b>`, `u_1 += <digits, a>` modulo `Q P` for an `R2` key on `R2` data
+    /// (`C127CtCt::ks_acc_r2key`), tile by tile. With `first`, `u` is written without being read.
+    pub fn ks_acc_r2key(&mut self, c: &[DVec], digits: &[Vec<Option<DVec>>], key: &DevKey, u: &DevQp, first: bool) -> Result<(), String> {
+        let n = self.ring.n;
+        let rows = self.ring.r2len() / n;
+        let tile = self.tile_rows.min(rows);
+        let a_tile = match self.a_tile.take() {
+            Some(t) if t[0].len >= tile * n => t,
+            stale => {
+                if let Some(t) = stale {
+                    t.into_iter().for_each(|v| self.free(v));
+                }
+                [self.alloc(tile * n)?, self.alloc(tile * n)?]
+            }
+        };
+        let dig = |i: usize, j: usize| digits[i][j].as_ref().unwrap_or(&c[i]);
+        let mut result = Ok(());
+        'outer: for j in 0..=L {
+            for row0 in (0..rows).step_by(tile) {
+                let nrows = tile.min(rows - row0);
+                for (i, at) in a_tile.iter().enumerate() {
+                    if let Err(e) = self.expand_a(&key.seed_a, i, j, row0, nrows, at) {
+                        result = Err(e);
+                        break 'outer;
+                    }
+                }
+                let count = nrows * n;
+                let (gx, groups) = Self::grid(count, 64);
+                let push = Push::default().u32s(&[count as u32, gx, self.pb(j), (row0 * n) as u32, 0, first as u32]);
+                let bufs = [
+                    &dig(0, j).buf, &dig(1, j).buf, &key.b[0][j].buf, &key.b[1][j].buf, &a_tile[0].buf, &a_tile[1].buf, &u[0][j].buf,
+                    &u[1][j].buf, &self.tab,
+                ];
+                match self.vk.run(self.p_ip, &bufs, &push.0, groups) {
+                    Ok(ms) => self.prof.add("ks_ip", ms),
+                    Err(e) => {
+                        result = Err(e);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        self.a_tile = Some(a_tile);
+        result
+    }
+
+    pub fn alloc_qp(&mut self, len: usize) -> Result<DevQp, String> {
+        let mut mk = || (0..=L).map(|_| self.alloc(len)).collect::<Result<Vec<_>, _>>();
+        Ok([mk()?, mk()?])
+    }
+
+    /// `u` modulo `Q P` with `u_0 + u_1 s_X = P (c_2 s_Z + c_3 s_X s_Z) + t N` (`C127CtCt::relin_accumulate`,
+    /// `RelinMode::HybridR2`).
+    pub fn relin_accumulate(&mut self, c2: &[DVec], c3: &[DVec], k_z: &DevKey, k_xz: &DevKey) -> Result<DevQp, String> {
+        let u = self.alloc_qp(self.ring.r2len())?;
+        for (idx, (c, key)) in [(c2, k_z), (c3, k_xz)].into_iter().enumerate() {
+            let digits = self.mod_up(c, Shape::R2)?;
+            self.ks_acc_r2key(c, &digits, key, &u, idx == 0)?;
+            self.free_digits(digits);
+        }
+        Ok(u)
+    }
+
+    /// `(c_0, c_1) += ModDown(relin_accumulate(c_2, c_3))` in place (`C127CtCt::relinearize`, `HybridR2`).
+    pub fn relinearize(&mut self, c: &[Vec<DVec>; 4], k_z: &DevKey, k_xz: &DevKey, t: u64) -> Result<(), String> {
+        let u = self.relin_accumulate(&c[2], &c[3], k_z, k_xz)?;
+        let ks = self.mod_down_pair(u, Shape::R2, t)?;
+        for (comp, kc) in ks.into_iter().enumerate() {
+            for (j, v) in kc.into_iter().enumerate() {
+                self.add_assign(j, &c[comp][j], &v)?;
+                self.free(v);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mulmod(a: u64, b: u64, m: u64) -> u64 {
+    ((a as u128 * b as u128) % m as u128) as u64
+}
+
+fn invmod(a: u64, m: u64) -> u64 {
+    let (mut acc, mut b, mut e) = (1u64, a % m, m - 2);
+    while e > 0 {
+        if e & 1 == 1 {
+            acc = mulmod(acc, b, m);
+        }
+        b = mulmod(b, b, m);
+        e >>= 1;
+    }
+    acc
+}
+
+
+/// Bit-exact comparison of every device phase against the CPU path, with mutation teeth.
+pub mod gate {
+    use super::*;
+    use crate::c127_ctct_lora::{C127CtCt, LoraShape, RelinMode, TensorCt, T_PRIMES};
+    use crate::xof::SeedSource;
+
+    /// One comparison: `mismatches` of `len` words differ between device and CPU.
+    #[derive(Clone, Debug)]
+    pub struct Check {
+        pub name: String,
+        pub len: usize,
+        pub mismatches: usize,
+    }
+
+    /// One mutation: the gate must report a mismatch (`detected`) for the mutated input.
+    #[derive(Clone, Debug)]
+    pub struct Tooth {
+        pub name: String,
+        pub mismatches: usize,
+        pub detected: bool,
+    }
+
+    #[derive(Default)]
+    pub struct Report {
+        pub checks: Vec<Check>,
+        pub teeth: Vec<Tooth>,
+    }
+
+    impl Report {
+        pub fn ok(&self) -> bool {
+            !self.checks.is_empty() && self.checks.iter().all(|c| c.mismatches == 0) && self.teeth.iter().all(|t| t.detected)
+        }
+
+        fn check(&mut self, name: impl Into<String>, gpu: &[u64], cpu: &[u64]) {
+            let name = name.into();
+            assert_eq!(gpu.len(), cpu.len(), "{name}: length");
+            self.checks.push(Check { name, len: cpu.len(), mismatches: diff(gpu, cpu) });
+        }
+
+        fn tooth(&mut self, name: &str, mismatches: usize) {
+            self.teeth.push(Tooth { name: name.into(), mismatches, detected: mismatches > 0 });
+        }
+    }
+
+    fn diff(a: &[u64], b: &[u64]) -> usize {
+        a.iter().zip(b).filter(|(x, y)| x != y).count()
+    }
+
+    fn rnd(state: &mut u64, len: usize, p: u64) -> Vec<u64> {
+        (0..len)
+            .map(|_| {
+                *state ^= *state << 13;
+                *state ^= *state >> 7;
+                *state ^= *state << 17;
+                *state % p
+            })
+            .collect()
+    }
+
+    /// Step 1: the RNS NTT / INTT and the slot transform on every prime, both layouts, against `FastNtt` and
+    /// `SlotConv`. Tooth: one corrupted forward twiddle in the device table.
+    pub fn transforms(g: &mut GpuFhe, rep: &mut Report) -> Result<(), String> {
+        let ring = g.ring;
+        let n = ring.n;
+        let mut st = 0x9E37_79B9_7F4A_7C15u64;
+        for (j, pr) in ring.pr.iter().enumerate().take(L + 1) {
+            let src = rnd(&mut st, ring.r2len(), pr.p);
+            let dv = g.upload(&src)?;
+            let mut cpu = src.clone();
+            for (name, cols, inverse) in [("ntt_rows", false, false), ("ntt_cols", true, false), ("intt_cols", true, true), ("intt_rows", false, true)] {
+                g.ntt("ntt_rows", j, &dv, cols, inverse)?;
+                if cols { pr.ntt_cols(&mut cpu, inverse) } else { pr.ntt_rows(&mut cpu, inverse) }
+                rep.check(format!("{name} prime {j}"), &g.download(&dv)?, &cpu);
+            }
+            for inverse in [false, true] {
+                g.slot("slot", j, &dv, n * n, inverse)?;
+                pr.slot_apply(inverse, &mut cpu, n * n);
+                rep.check(format!("slot {} prime {j}", if inverse { "inverse" } else { "forward" }), &g.download(&dv)?, &cpu);
+            }
+            g.fwd(j, Shape::R2, &dv)?;
+            ring.fwd_r2(j, &mut cpu);
+            rep.check(format!("fwd_r2 prime {j}"), &g.download(&dv)?, &cpu);
+            g.inv(j, Shape::R2, &dv)?;
+            ring.inv_r2(j, &mut cpu);
+            rep.check(format!("inv_r2 prime {j}"), &g.download(&dv)?, &cpu);
+            g.free(dv);
+            // `RVec` layout: 3 `R` elements.
+            let shape = Shape::RVec(3);
+            let mut cpu = rnd(&mut st, shape.len(ring), pr.p);
+            let dv = g.upload(&cpu)?;
+            g.fwd(j, shape, &dv)?;
+            ring.fwd(j, shape, &mut cpu);
+            rep.check(format!("fwd RVec prime {j}"), &g.download(&dv)?, &cpu);
+            g.inv(j, shape, &dv)?;
+            ring.inv(j, shape, &mut cpu);
+            rep.check(format!("inv RVec prime {j}"), &g.download(&dv)?, &cpu);
+            g.free(dv);
+        }
+        // Tooth: flip one bit of one forward twiddle of prime 0 (stage `m = 2`, used by half of every line).
+        let good = tables(ring);
+        let mut bad = good.clone();
+        bad[TAB_TW + 2 * 2] ^= 1;
+        g.set_tables(&bad)?;
+        let pr = &ring.pr[0];
+        let mut cpu = rnd(&mut st, ring.r2len(), pr.p);
+        let dv = g.upload(&cpu)?;
+        g.ntt("ntt_rows", 0, &dv, false, false)?;
+        pr.ntt_rows(&mut cpu, false);
+        rep.tooth("corrupted twiddle (prime 0, index 2, bit 0)", diff(&g.download(&dv)?, &cpu));
+        g.free(dv);
+        g.set_tables(&good)
+    }
+
+    fn upload_rns(g: &mut GpuFhe, c: &[Vec<u64>]) -> Result<Vec<DVec>, String> {
+        c.iter().map(|v| g.upload(v)).collect()
+    }
+
+    fn free_all(g: &mut GpuFhe, v: impl IntoIterator<Item = DVec>) {
+        v.into_iter().for_each(|d| g.free(d));
+    }
+
+    /// A real stage-1 tensor ciphertext and its `HybridR2` keys at the ring's size (`K_1 = 8`).
+    pub fn fixture(ring: &C127Ring) -> (C127CtCt<'_>, TensorCt) {
+        let n = ring.n;
+        let seeds = SeedSource::FixedForBenchmark(b"c127-gpu-gate");
+        let fhe = C127CtCt::keygen(ring, T_PRIMES[0], RelinMode::HybridR2, &seeds);
+        let sh = LoraShape::new(n, n, 18 * 8, 8.min(n), 18 * n);
+        let mut st = 1u64;
+        let mut gen = |len: usize| -> Vec<i8> {
+            (0..len)
+                .map(|_| {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    ((st % 255) as i16 - 127) as i8
+                })
+                .collect()
+        };
+        let (x, a) = (gen(sh.t_tok * sh.k_in), gen(sh.k_in * sh.r));
+        let ct_x = fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds);
+        let ct_a = fhe.encrypt(&fhe.encode_a(&a, &sh), sh.k1, &seeds);
+        let tc = fhe.tensor(&ct_x, &ct_a);
+        (fhe, tc)
+    }
+
+    /// Steps 2 and 3: seed expansion of the key `a` half, `ModUp`, the key inner product, `ModDown` and the
+    /// whole `HybridR2` relinearization on a real tensor ciphertext, each against its CPU function. Teeth: one
+    /// wrong key coefficient, one tampered ciphertext coefficient.
+    pub fn key_switch(g: &mut GpuFhe, fhe: &C127CtCt, tc: &TensorCt, rep: &mut Report) -> Result<(), String> {
+        let ring = g.ring;
+        let n = ring.n;
+        let (k_z, k_xz) = (fhe.keys.k_z.as_ref().expect("HybridR2 keys"), &fhe.keys.k_xz);
+        // Key `a` rows from the seed.
+        let rows = ring.r2len() / n;
+        let at = g.alloc(ring.r2len())?;
+        for i in 0..L {
+            for j in 0..=L {
+                g.expand_a(&k_xz.seed_a, i, j, 0, rows, &at)?;
+                let mut cpu = vec![0u64; ring.r2len()];
+                crate::par::par_chunks_mut(&mut cpu, n, |row, dst| k_xz.a_rows(ring, i, j, row, dst));
+                rep.check(format!("xof a rows digit {i} prime {j}"), &g.download(&at)?, &cpu);
+            }
+        }
+        // A tile that starts mid-buffer, as the tiled inner product requests it.
+        let (row0, nrows) = (rows / 3, rows.min(5));
+        g.expand_a(&k_z.seed_a, 1, 2, row0, nrows, &at)?;
+        let mut cpu = vec![0u64; nrows * n];
+        k_z.a_rows(ring, 1, 2, row0, &mut cpu);
+        rep.check("xof a rows tile offset", &g.download(&at)?[..nrows * n], &cpu);
+        g.free(at);
+
+        // ModUp of c_2.
+        let c2 = upload_rns(g, &tc.c[2])?;
+        let digits = g.mod_up(&c2, Shape::R2)?;
+        let cpu_digits = fhe.mod_up(&tc.c[2], Shape::R2);
+        for i in 0..L {
+            for j in 0..=L {
+                if let Some(d) = &digits[i][j] {
+                    rep.check(format!("mod_up digit {i} prime {j}"), &g.download(d)?, &cpu_digits[i][j]);
+                }
+            }
+        }
+        // Key inner product with the s_Z key, whole-component tile and a small tile.
+        let dk_z = g.upload_key(k_z)?;
+        let mut cpu_u = fhe.zero_qp(Shape::R2);
+        fhe.ks_acc_r2key(&cpu_digits, k_z, &mut cpu_u);
+        let saved_tile = g.tile_rows;
+        for tile in [saved_tile, 7.min(rows)] {
+            g.tile_rows = tile;
+            let u = g.alloc_qp(ring.r2len())?;
+            g.ks_acc_r2key(&c2, &digits, &dk_z, &u, true)?;
+            for comp in 0..2 {
+                for j in 0..=L {
+                    rep.check(format!("ks inner product u{comp} prime {j} (tile {tile} rows)"), &g.download(&u[comp][j])?, &cpu_u[comp][j]);
+                }
+            }
+            let [u0, u1] = u;
+            free_all(g, u0.into_iter().chain(u1));
+        }
+        g.tile_rows = saved_tile;
+        // Tooth: one coefficient of the key's b half is wrong on the device.
+        let mut bad = k_z.b[1][0].clone();
+        let pos = bad.len() / 2 + 1;
+        bad[pos] = if bad[pos] == 0 { 1 } else { bad[pos] - 1 };
+        g.write(&dk_z.b[1][0], &bad)?;
+        let u = g.alloc_qp(ring.r2len())?;
+        g.ks_acc_r2key(&c2, &digits, &dk_z, &u, true)?;
+        let mut mism = 0;
+        for comp in 0..2 {
+            for j in 0..=L {
+                mism += diff(&g.download(&u[comp][j])?, &cpu_u[comp][j]);
+            }
+        }
+        rep.tooth("wrong key digit (s_Z key, digit 1, prime 0, one coefficient off by one)", mism);
+        g.write(&dk_z.b[1][0], &k_z.b[1][0])?;
+        g.free_digits(digits);
+        // ModDown of the (correct) CPU accumulators.
+        let [u0, u1] = u;
+        free_all(g, u0.into_iter().chain(u1));
+        let u_dev: DevQp = [upload_rns(g, &cpu_u[0])?, upload_rns(g, &cpu_u[1])?];
+        let down = g.mod_down_pair(u_dev, Shape::R2, fhe.t())?;
+        let cpu_down = fhe.mod_down_pair(cpu_u, Shape::R2);
+        for comp in 0..2 {
+            for j in 0..L {
+                rep.check(format!("mod_down component {comp} prime {j}"), &g.download(&down[comp][j])?, &cpu_down[comp][j]);
+            }
+        }
+        let [d0, d1] = down;
+        free_all(g, d0.into_iter().chain(d1));
+
+        // Whole relinearization.
+        let dk_xz = g.upload_key(k_xz)?;
+        let c3 = upload_rns(g, &tc.c[3])?;
+        let u = g.relin_accumulate(&c2, &c3, &dk_z, &dk_xz)?;
+        let cpu_acc = fhe.relin_accumulate(&tc.c[2], &tc.c[3]);
+        for comp in 0..2 {
+            for j in 0..=L {
+                rep.check(format!("relin_accumulate u{comp} prime {j}"), &g.download(&u[comp][j])?, &cpu_acc[comp][j]);
+            }
+        }
+        let [u0, u1] = u;
+        free_all(g, u0.into_iter().chain(u1));
+        let cpu_relin = fhe.relinearize(TensorCt { c: tc.c.clone() });
+        let c: [Vec<DVec>; 4] = [upload_rns(g, &tc.c[0])?, upload_rns(g, &tc.c[1])?, c2, c3];
+        g.relinearize(&c, &dk_z, &dk_xz, fhe.t())?;
+        for comp in 0..2 {
+            for j in 0..L {
+                rep.check(format!("relinearize d{comp} prime {j}"), &g.download(&c[comp][j])?, &cpu_relin.d[comp][j]);
+            }
+        }
+        // Tooth: one tampered coefficient of c_3 (evaluation domain, prime 1).
+        let mut bad = tc.c[3][1].clone();
+        let pos = bad.len() / 3;
+        bad[pos] = if bad[pos] == 0 { 1 } else { bad[pos] - 1 };
+        g.write(&c[3][1], &bad)?;
+        g.write(&c[0][0], &tc.c[0][0])?;
+        g.write(&c[0][1], &tc.c[0][1])?;
+        g.write(&c[1][0], &tc.c[1][0])?;
+        g.write(&c[1][1], &tc.c[1][1])?;
+        g.relinearize(&c, &dk_z, &dk_xz, fhe.t())?;
+        let mut mism = 0;
+        for comp in 0..2 {
+            for j in 0..L {
+                mism += diff(&g.download(&c[comp][j])?, &cpu_relin.d[comp][j]);
+            }
+        }
+        rep.tooth("tampered ciphertext coefficient (c_3, prime 1, one point off by one)", mism);
+        free_all(g, c.into_iter().flatten());
+        g.free_key(dk_z);
+        g.free_key(dk_xz);
+        Ok(())
+    }
+}

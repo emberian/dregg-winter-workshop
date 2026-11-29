@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// W-slot transform of the Gaussian-period ring: at every point, y_l = sum_w h[(l + w) mod 18] x_w mod p over
+// the 18 slot planes, in place. h is the first row of the forward or inverse Hankel slot matrix (plain
+// residues with Shoup quotients), so Montgomery inputs give Montgomery outputs, canonical in [0, p).
+//
+// Element e of the buffer holds 18 planes of `plane` points: point g -> base + e 18 plane + l plane + (g mod plane).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Data { uint64_t d[]; };
+layout(set = 0, binding = 1) readonly buffer Tab { uint64_t tab[]; };
+layout(push_constant) uniform Push {
+    uint plane;
+    uint pb;
+    uint hoff; // pb + TAB_SLOT_FWD or pb + TAB_SLOT_INV
+    uint base;
+    uint gx;
+    uint count; // elements * plane
+} pc;
+
+void main() {
+    uint g = LINEAR_ID(pc.gx, 64u);
+    if (g >= pc.count) {
+        return;
+    }
+    uint e = g / pc.plane, pt = g - e * pc.plane;
+    uint b0 = pc.base + e * 18u * pc.plane + pt;
+    uint64_t p = tab[pc.pb + TAB_P];
+    uint64_t x[18];
+    for (uint w = 0u; w < 18u; w++) {
+        x[w] = d[b0 + w * pc.plane];
+    }
+    uint64_t h[18], hs[18];
+    for (uint k = 0u; k < 18u; k++) {
+        h[k] = tab[pc.hoff + 2u * k];
+        hs[k] = tab[pc.hoff + 2u * k + 1u];
+    }
+    for (uint l = 0u; l < 18u; l++) {
+        // 18 lazy products, each < 2p: the sum is < 36p < 2^61.
+        uint64_t acc = 0ul;
+        for (uint w = 0u; w < 18u; w++) {
+            uint k = l + w;
+            k = k >= 18u ? k - 18u : k;
+            acc += mul_lazy(x[w], h[k], hs[k], p);
+        }
+        for (uint s = 6u; s > 0u; s--) {
+            uint64_t mp = p << (s - 1u);
+            acc = acc >= mp ? acc - mp : acc;
+        }
+        d[b0 + l * pc.plane] = acc;
+    }
+}
