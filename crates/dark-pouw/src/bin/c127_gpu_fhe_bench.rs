@@ -41,6 +41,9 @@ fn main() {
     let threads = dark_pouw::par::num_threads();
     let device = g.as_ref().map(|g| format!("{} (Vulkan {}.{}.{})", g.device_name(), g.api_version().0, g.api_version().1, g.api_version().2));
     println!("device: {}, n = {n}, K_1 = {k1}, rank = {rank}, CPU threads = {threads}", device.as_deref().unwrap_or("none"));
+    if let Some(why) = g.as_ref().and_then(|g| g.int8_unavailable.clone()) {
+        println!("WARNING: no packed int8 dot products ({why}); the int8 GEMM and its gate checks are skipped");
+    }
     let mode = match args.iter().position(|a| a == "--relin").map_or("hybrid", |i| args[i + 1].as_str()) {
         "hybrid" => RelinMode::HybridR2,
         "galois" => RelinMode::GaloisBsgs,
@@ -112,6 +115,8 @@ fn main() {
         let _ = writeln!(j, "{{");
         let _ = writeln!(j, "  \"n\": {n}, \"k1\": {k1}, \"rank\": {rank}, \"reps\": {reps}, \"cpu_threads\": {threads},");
         let _ = writeln!(j, "  \"device\": {},", device.as_ref().map_or("null".into(), |d| format!("\"{d}\"")));
+        let int8 = g.as_ref().map(|g| g.int8_unavailable.clone());
+        let _ = writeln!(j, "  \"int8_unavailable\": {},", match int8 { Some(Some(w)) => format!("{w:?}"), _ => "null".into() });
         let _ = writeln!(j, "  \"gate\": {{");
         let _ = writeln!(j, "    \"comparisons\": {}, \"words_compared\": {}, \"mismatching_comparisons\": {},", rep.checks.len(), rep.checks.iter().map(|c| c.len).sum::<usize>(), rep.checks.iter().filter(|c| c.mismatches != 0).count());
         let teeth: Vec<String> = rep.teeth.iter().map(|t| format!("      {{\"mutation\": \"{}\", \"detected\": {}, \"words_differing\": {}}}", t.name, t.detected, t.mismatches)).collect();

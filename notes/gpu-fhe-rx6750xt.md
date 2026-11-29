@@ -95,7 +95,7 @@ compared the device with itself, would pass all of them.
 | One coefficient of an operand ciphertext off by one before the tensor | 1,024 |
 | The same, with the int8 dot-product GEMM | 1,024 |
 | One coefficient of the `sigma^9` trace key off by one; compared at the output of the batched forward pass | 9,437,184 |
-| One inverse slot leaf of `P` off by one; compared after the fused `ModDown` | 1,728 (at `n = 16`) |
+| One inverse slot leaf of `P` off by one; compared after the fused `ModDown` | 55,296 |
 | One coefficient of one baby-step orbit key off by one (`GaloisBsgs`) | 16 |
 
 ## Measurements
@@ -272,7 +272,7 @@ result crosses back.
 | Key `a` half from the seed, one `(digit, prime)` | 4.47 | 3.88 | 1.98 |
 | `mod_up` of one component pair | 176 | 148 | 7.97 |
 | Key inner product, one `R2` key, `a` streamed | 30.4 | 41.3 | 15.1 (2.65 resident) |
-| `mod_down` of an accumulator pair | 164 | 125 | 8.90 |
+| `mod_down` of an accumulator pair | 164 | 127 | 8.98 |
 | `relin_accumulate` | 954 | 505 | 48.5 |
 | `relinearize`, `a` streamed | 1,141 | 682 | 59.1 (28.3 resident, one submission) |
 | `tensor`, `K_1 = 285` | 633 | 792 | 44.0 (int8) / 57.6 (native) |
@@ -284,6 +284,11 @@ take 2.7 times as long, and they dominate `ModUp` and `ModDown`. It is faster on
 tensor GEMMs. Its 3,085 ms whole pass is below the 5,035 to 5,055 ms recorded in
 `validation/results/c127_ctct_lora.json` on the same machine because the CPU path has been optimized since then.
 Against this per-phase EPYC run the device pass is 36 times faster (`HybridR2`, one submission).
+
+Until `ec953ac` the device `mod_down` row ran on an uninitialised accumulator (pooled device memory) while the CPU
+row ran on a real one; it now gets a device copy of the CPU's accumulator, made before its clock starts. The
+time did not move (8.90 ms before, 8.98 ms after), since the kernels have no data-dependent branches beyond
+conditional subtractions, but the row was not a same-input comparison and is now.
 
 ## How the construction maps onto the hardware, and where it stalls
 

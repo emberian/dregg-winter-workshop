@@ -205,6 +205,9 @@ pub struct GpuFhe<'r> {
     pub gemm_i8: bool,
     /// Output tile (rows, columns) of the loaded `gemm_i8` module: `16 BR x 16 BC`.
     pub gemm_i8_tile: (usize, usize),
+    /// Why the device was opened without packed int8 dot products, if it was (the int8 GEMM and its gate checks
+    /// are then absent; the bench prints this).
+    pub int8_unavailable: Option<String>,
     p_extract: PipeId,
     p_ip_r: PipeId,
     p_out: PipeId,
@@ -231,10 +234,11 @@ impl<'r> GpuFhe<'r> {
         assert!(L == 2, "ks_ip.comp is written for two RNS digits");
         // The packed int8 dot product (Vulkan 1.3) is only needed by gemm_i8.comp; without it that kernel is
         // unavailable and everything else runs.
-        let (mut vk, int_dot) = match VkCompute::open(true) {
-            Ok(vk) => (vk, true),
-            Err(_) => (VkCompute::open(false)?, false),
+        let (mut vk, int8_unavailable) = match VkCompute::open(true) {
+            Ok(vk) => (vk, None),
+            Err(e) => (VkCompute::open(false)?, Some(e)),
         };
+        let int_dot = int8_unavailable.is_none();
         let p_ntt = vk.add_pipeline(&spv_words(SPV_NTT), 3, 40)?;
         let p_ntt_from = vk.add_pipeline(&spv_words(SPV_NTT_FROM), 3, 40)?;
         let p_ntt_md = vk.add_pipeline(&spv_words(SPV_NTT_MD), 3, 40)?;
@@ -253,7 +257,7 @@ impl<'r> GpuFhe<'r> {
         let t = tables(ring);
         let tab = vk.alloc(8 * t.len() as u64)?;
         vk.upload(&tab, as_bytes(&t))?;
-        Ok(Self { vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, p_gemm_i8, gemm_i8: p_gemm_i8.is_some(), gemm_i8_tile: (32, 16), p_extract, p_ip_r, p_out, p_bsgs, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default(), uploaded_bytes: 0 })
+        Ok(Self { vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, p_gemm_i8, gemm_i8: p_gemm_i8.is_some(), gemm_i8_tile: (32, 16), int8_unavailable, p_extract, p_ip_r, p_out, p_bsgs, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default(), uploaded_bytes: 0 })
     }
 
     /// Records a dispatch's time under `label`: its submit-to-fence time, or (inside a batch) a slot that
@@ -1888,7 +1892,10 @@ pub mod gate {
             g.set_tables(&bad)?;
             let u = qp_cut(rv.len(ring));
             let du = upload_rns(g, &u)?;
-            let down = g.mod_down(du, rv, fhe.t())?;
+            g.fuse = true;
+            let down = g.mod_down(du, rv, fhe.t());
+            g.fuse = saved;
+            let down = down?;
             let cpu = fhe.mod_down(u, rv, fhe.t());
             let mut mism = 0;
             for j in 0..L {
@@ -1985,6 +1992,10 @@ pub mod bench {
             }
         }
         Ok(out)
+    }
+
+    fn upload_rns_dev(g: &mut GpuFhe, c: &[Vec<u64>]) -> Result<Vec<DVec>, String> {
+        c.iter().map(|v| g.upload(v)).collect()
     }
 
     fn free_qp(g: &mut GpuFhe, u: DevQp) {
@@ -2128,7 +2139,8 @@ pub mod bench {
                 Ok(())
             })?;
             g.gemm_i8 = true;
-            push("lora_forward (server side, whole), one submission, separate passes, native-word GEMM", Some(c_all), Some(gp), None);
+            let how = if g.fuse { "fused ModUp/ModDown" } else { "separate passes" };
+            push(&format!("lora_forward (server side, whole), one submission, {how}, native-word GEMM"), Some(c_all), Some(gp), None);
         }
         let out = out.unwrap();
         let down = best_gpu(g, reps, |g| {
@@ -2376,13 +2388,34 @@ pub mod bench {
             let mut it = clones.into_iter();
             best(reps, || drop(fhe.mod_down_pair(it.next().unwrap(), Shape::R2)))
         };
+        // The device gets the same accumulator; each run starts from a device-side copy made before its clock
+        // starts.
+        let gp = match g.as_deref_mut() {
+            Some(g) => {
+                let src: DevQp = [upload_rns_dev(g, &cpu_u[0])?, upload_rns_dev(g, &cpu_u[1])?];
+                let mut best_run = (f64::INFINITY, Vec::new());
+                for _ in 0..reps {
+                    let mut u: DevQp = Default::default();
+                    for (dst, sc) in u.iter_mut().zip(&src) {
+                        for v in sc {
+                            dst.push(g.copy(v)?);
+                        }
+                    }
+                    g.prof = Profile::default();
+                    let t0 = Instant::now();
+                    let d = g.mod_down_pair(u, Shape::R2, fhe.t())?;
+                    let ms = t0.elapsed().as_secs_f64() * 1e3;
+                    if ms < best_run.0 {
+                        best_run = (ms, g.prof.0.iter().map(|(k, v)| (*k, v.0, v.1)).collect());
+                    }
+                    free_qp(g, d);
+                }
+                free_qp(g, src);
+                Some(best_run)
+            }
+            None => None,
+        };
         drop(cpu_u);
-        let gp = gpu!(|g| {
-            let u = g.alloc_qp(ring.r2len())?;
-            let d = g.mod_down_pair(u, Shape::R2, fhe.t())?;
-            free_qp(g, d);
-            Ok(())
-        });
         push("mod_down of an accumulator pair (2 components x 3 primes)", Some(cpu), gp, None);
         let cpu = best(reps, || drop(fhe.relin_accumulate(&fx.tc.c[2], &fx.tc.c[3])));
         let gp = gpu!(|g| {
