@@ -50,6 +50,10 @@ given only where it is not dsig-v2. The owner is the workstream that holds the f
 | 25 | P2 | hfhss | hfhss `bonsai27b_full_layer0_3proc/mpc.rs:23` | Cite `mac_stream_forgery_fp61`, not the nonexistent `mac_forgery_le_inv_card` | **fixed** `f7c3915` |
 | 26 | P2 | panzk compiler | panzk `Compile/Artifact.lean:480` | One `example` with `buildArtifact … = .ok a` on a small vector, so `emitted_sound` is visibly non-vacuous | open |
 | 27 | P2 | panzk kernel | panzk `HolMeta/Complete.lean:220` | `hasDNE_of_choice_eta (hsel : selectAx ∈ axs) (heta : etaAx ∈ axs) : HasDNE axs`, stated with the HOL4 constant spellings in the articles | open |
+| 28 | P1 | qsag | qsag `ZkHemV2ComposedZkAndCerts.lean:1345` | A simulator for the full Thm V2.Z view: front rounds 1–5, LogUp sumchecks, Merkle and leaf hiding, Stage ≥ 1, the abort/retry of G1–G3, and the programmable-ROM Fiat–Shamir step | open |
+| 29 | P1 | qsag | qsag `ZkHemV2.lean` vs `protocol.rs:758` | The Lean simulators take coins as monomial coefficients, while Rust samples hypercube cells. Prove the Lemma V2.1 bridge, and refine the Lean messages to `pcs.rs::stage0_reduce_with` | open |
+| 30 | P1 | qsag | qsag `ZkHemV2Migration.lean:222` | The docstring said the wire view is simulated independently of `sk`; it is three separate coin bijections | **fixed** `99187b15` (docstring); SECURITY.md split-share hiding and the FS-ZK loss are labelled `[open]` |
+| 31 | P2 | panzk compiler | panzk `lean/lakefile.toml` (dsig `bda0f8a`) | dsig-v2 now has `compileRegionW_sound` (`RegionDescriptor/WordCompile.lean:632`) with the same conclusion `outs = r.eval ins` under `WordBackendOk`. It replaces link 6A directly once panzk moves its pin | open |
 
 ## Summary
 
@@ -59,7 +63,7 @@ given only where it is not dsig-v2. The owner is the workstream that holds the f
 | 2. dsig-v2: a satisfied descriptor means the relation holds | **Lean half holds; verifier half missing** | Six pins were recomputed in Lean and equal the Rust pins. There is no theorem that `dsig_piop::verify_zk` accepting implies `Sat`. Separately, NFA absence is vacuous for its application, P-256's conclusion is implied by the key alone, and ML-DSA-65's Keccak hypothesis is not discharged by any theorem (its Rust verifier returns the obligations as `KeccakPending`). |
 | 3. zero-knowledge | **no composed ZK theorem for any shipped protocol** | Only sumcheck, GKR-layer and one-message components exist, all at fixed verifier coins (honest verifier). The sumcheck and GKR results are bijections with no distributional statement; the BitZ masked round has a counting statistical-distance bound over its finite mask space. PCS hiding is not stated (WHIR) or is conditional on an undischarged hypothesis (BaseFold stage 0). |
 | 4. hfhss: malicious security and correctness of the 3-custodian pipeline | **islands** | The per-check bounds (MAC 1/p61, sacrifice, fingerprint, settlement, mask binding) are proved and instantiated at the Rust constants, but nothing composes them over a run or models the adversary's view. The fingerprint bound is over GF(229), while the check runs over Z_Q5. |
-| 5. qsag: SECURITY.md soundness | **islands, honestly labelled** | The only composed QROM theorem assumes its round-by-round certificate, and no inhabitant of it is constructed at the deployed sizes (whether one exists is open). It is stated over a Lean WHIR model, not the Rust verifier. Tags 18-19 have no Lean budget. |
+| 5. qsag: SECURITY.md soundness (ZK half: claim 5b) | **islands, honestly labelled** | The only composed QROM theorem assumes its round-by-round certificate, and no inhabitant of it is constructed at the deployed sizes (whether one exists is open). It is stated over a Lean WHIR model, not the Rust verifier. Tags 18-19 have no Lean budget. |
 
 ### Gaps that cut across claims
 
@@ -733,7 +737,7 @@ The BitZ bridge and the panzk zkVM are explicitly not ZK. This is confirmed in c
 | panzk semantic zkVM `panzk-zkvm` (ships, non-ZK) | **none**; panzk/docs/SEMANTIC_ZKVM.md:79-82: "The proof is not zero-knowledge ... **Open.**" | none for this route | hiding BinPcs, masked sumchecks, ZK bridge | — |
 | descriptor proofs `dsig-piop::prove_zk` (ships: panzk-prove lib.rs:116, dsig-realcrypto p256/sha256/aes circuits, dsig-zkstripe, dsig-certs) | **none**, though zk.rs:1 is titled "Composed Honest-Verifier Zero-Knowledge" | Libra sumcheck component: `libra_masked_sumcheck_simulator_bijection` (models ring-switch `LibraMaskBank::prove_sumcheck`, libra.rs:69; same math as `dsig_field::libra`, but the model is not tied to the zk.rs call site) | WHIR hiding (Whir.lean:57 "hiding is not stated"); 2-bit column blinding (no Lean); LogUp/psi channel blinding (no Lean); the composition | — |
 | Fp61 WHIR ring switch `prove_ring_switch` (ships) | **none**; lib.rs:8 and bitz_zk.rs:200 call it "statistical HVZK" / "already HVZK" | Libra bijection (component), `coupled_libra_bridge_affine_bijection` (one affine 2-value map), `tooth_kronecker_hides_what_limb_openings_reveal` | WHIR hiding, 1-bit column blinding, composition | (unclaimed) |
-| qsag zk-Hem v2 (ships) | **partial joint**: `shared_tape_four_view_simulation`, `all_fold_projected_four_view_sim` (Stage-0 views, `CoinBijectionSimulated`); full Thm V2.Z is a "paper proof" (qsag/crates/qsag-agg/SECURITY.md:205-208) | Lemmas V2.2-V2.4 in Lean (ZkHemV2.lean) | full-view simulator composition; FS-ZK is classical ROM prose; quantum FS reprogramming **[open]** | qsag (not audited in depth here) |
+| qsag zk-Hem v2 (ships) | **partial joint**: `shared_tape_four_view_simulation`, `all_fold_projected_four_view_sim` (Stage-0 views, `CoinBijectionSimulated`); full Thm V2.Z is a "paper proof" (qsag/crates/qsag-agg/SECURITY.md:205-208) | Lemmas V2.2-V2.4 in Lean (ZkHemV2.lean) | full-view simulator composition; FS-ZK is classical ROM prose; quantum FS reprogramming **[open]** | qsag (audited in claim 5b) |
 
 ### Links
 
@@ -1753,4 +1757,469 @@ All are in `crates/qsag-agg/src/zk_hem/v2/protocol.rs`:
 - P2-8: The Rust teeth are honest-prover mutations only. There is no adversarial far-oracle test, and no tamper test under tags 18-19.
 - P2-9: Preprint labeling is inconsistent: CWYZ26, DKT26 and BEEP are not marked unrefereed, though deployed tags 16-17 rest on CWYZ26 and DKT26.
 - P2-10: Axioms were not machine-checked in this audit: there is no `lean/.lake` in the checkout, and I did not build. A grep of Beep.lean, BeepReedSolomon.lean, WhirProfiles.lean, AboveJohnsonWhir.lean, ZkHemV2PackedFiberCerts.lean, ZkHemV2ScheduleCert.lean, ZkHemV2.lean, ClosedWhirSchedule.lean and PublicHemQuintic128.lean finds no `axiom`/`sorry`/`admit`/`native_decide`/`implemented_by`/`@[extern]`. Every file carries `#verify_constructive` gates (axioms ⊆ {propext, Quot.sound}) and `decide +kernel`, not `native_decide`. `AuditAxioms.lean:908-911` prints the BEEP axioms. Run `#print axioms` once a build exists.
+
+## Claim 5b (qsag): the zero-knowledge half of `crates/qsag-agg/SECURITY.md`
+
+Repo `qsag`, HEAD `536392b9`. ZK sources read:
+- `lean/Qsag/Protocol/Aggregation/ZkHemV2.lean` (2,870 lines)
+- `lean/Qsag/Protocol/Aggregation/ZkHemV2ComposedZkAndCerts.lean`, ZK part, lines 1-1390
+- `lean/Qsag/Protocol/Migration/ZkHemV2Migration.lean` §2
+- `lean/Qsag/Tests/ZkHemV2Teeth.lean`
+- Rust `crates/qsag-agg/src/zk_hem/v2/{protocol,pcs,params}.rs`
+
+### Verdict
+
+The Lean has one genuinely composed simulator: `all_fold_projected_four_view_sim` (ZkHemV2ComposedZkAndCerts.lean:1345). It simulates the Stage-0 algebraic view plus the mask-line round jointly, on one coin tape. The simulated view is:
+- the opened Stage-0 base symbols;
+- the five OOD values;
+- every five-scalar fold block of all s folds, with witness- and history-dependent offsets;
+- the LogUp (n,v,h) triple and its pole refusal;
+- `g = P_s + β R`, `μ = ⟨R,v_s⟩` and the opened `R̂` symbols.
+
+The simulator is witness-free. The only hypotheses are that the mask-line claim and the opened values of `P_s` are public functions of the disclosed prefix. These are satisfiable, and the honest Rust prover makes them true.
+
+The result is only a coin bijection, i.e. perfect equality of distributions on finite uniform coin spaces. It holds for **fixed verifier coins** chosen independently of the prover: honest-verifier, conditioned on `Good`.
+
+This is more than SECURITY.md credits. §2.2 says only Lemmas V2.2–V2.4 are mechanized and the composition is a paper proof. The doc understates the Lean, and its "point-interpolation form" label is stale: the quotient-ring form `v2_blinding_residue_ring_perfectly_simulated` is also in Lean.
+
+What separates this from Theorem V2.Z's full view:
+- Nothing simulates the **front end**: G1, row sumcheck, `(Az,Bz,Cz)(r_x)`, G2, column sumcheck, and the "surrogate W'" argument.
+- Nothing simulates the LogUp sumcheck polynomials.
+- Lemma V2.1 (top hypercube cells → top monomial coefficients) is missing, and it is the link between how Rust samples coins and the Lean coin type.
+- The `MaskRankDeficient` retry semantics are not modeled.
+- The Stage-0 Merkle layer is not covered: unopened-leaf hiding, salts, `tree_nonce`.
+- **No Fiat–Shamir ZK step exists in Lean for zk-Hem v2**, not even classical.
+
+Other gaps:
+- The Lean messages (`foldScalars`, `fiberTrace`) are a re-model of `pcs.rs` with no refinement. The only real-code evidence is one Rust rank test at 2^8 cells.
+- Split-share hiding (QSAGZKS2) has no Lean and no test.
+- The migration module's "wire view is simulated" theorem is three separately taped statements, which is the kind of composition the repo's own obstruction theorem shows to be unsound.
+
+### Links
+
+| # | theorem | file:line | status | owner |
+|---|---|---|---|---|
+| 1 | `CoinBijectionSimulated` (def) | ZkHemV2.lean:44 | definition | 3424a3a7 / f3abd658 ember |
+| 2 | `v2_mask_line_view_perfectly_simulated` (V2.4) | ZkHemV2.lean:201 | proved | " |
+| 3 | `v2_fold_scalars_perfectly_simulated` (V2.3c) | ZkHemV2.lean:848 | proved | " |
+| 4 | `v2_blinding_residue_ring_perfectly_simulated` (V2.2, quotient form) | ZkHemV2.lean:2718 | proved | " |
+| 5 | `logUp_joint_rank15`, `lookup_disclosure_with_retries` | ZkHemV2ComposedZkAndCerts.lean:175, :273 | proved | 3424a3a7 |
+| 6 | `four_view_product_tapes` | ZkHemV2ComposedZkAndCerts.lean:333 | proved (separate tapes, not the protocol) | 3424a3a7 |
+| 7 | `shared_polynomial_views_obstruct_full_sim` | ZkHemV2ComposedZkAndCerts.lean:447 | proved (obstruction tooth) | 3424a3a7 |
+| 8 | `shared_tape_four_view_simulation` | ZkHemV2ComposedZkAndCerts.lean:494 | proved; hypothesis `foldOffset = publicOffset(prefix)` fails for real witnesses (see 7) | 3424a3a7 |
+| 9 | `all_fold_fiber_coordinates` (V2.3b, all folds) | ZkHemV2ComposedZkAndCerts.lean:809 | proved | 3424a3a7 |
+| 10 | `projectedFibers_masked_polynomial` | ZkHemV2ComposedZkAndCerts.lean:1179 | proved | 3424a3a7 |
+| 11 | `all_fold_projected_prefix_sim` | ZkHemV2ComposedZkAndCerts.lean:1312 | proved | 3424a3a7 |
+| 12 | `all_fold_projected_four_view_sim` | ZkHemV2ComposedZkAndCerts.lean:1345 | proved; **top ZK theorem** | 3424a3a7 |
+| 13 | `zkHemV2Migration_wire_perfectly_simulated` | ZkHemV2Migration.lean:229 | proved, docstring overclaims | — |
+| 14 | Theorem V2.Z full view (front + Stage≥1 + Merkle + aborts) | SECURITY.md:205-224 | **missing** in Lean (paper) | — |
+| 15 | Lemma V2.1 (top cells ↔ top coefficients) | SECURITY.md:156 | **missing** (paper), no test | — |
+| 16 | Leaf hiding / O2H | SECURITY.md:227-233 | missing; Lean has only encoding disjointness, `zkHemV2_treeNonce_disjoint_and_multiproof_128` ZkHemV2ScheduleCert.lean:1006 | — |
+| 17 | Fiat–Shamir ZK (classical programmable ROM) | SECURITY.md:237-239 | missing, and unlabeled in SECURITY.md | — |
+| 18 | Split-share hiding (QSAGZKS2) | SECURITY.md:374-379 | missing, unlabeled; Rust has only a tamper test | — |
+| 19 | Rust ZK tooth `blinders_cover_the_stage0_view_with_five_points_and_not_with_four` | pcs.rs:2557 | tested (real `stage0_reduce`, 2^8 cells, mask = 0) | — |
+
+No work on this area is in flight.
+
+---
+
+### 1. The definition
+
+```lean
+@[expose] def CoinBijectionSimulated {W R C V : Type} (real : W → R → V) (sim : C → V) : Prop :=
+ ∀ w : W, ∃ Φ : SimpleEquiv R C, ∀ r : R, real w r = sim (Φ.toFun r)
+```
+- **Meaning.** For each witness there is a bijection of coin spaces that carries the real view to the simulator's view. On finite R, C with uniform coins, this is exactly "the real view on uniform R equals sim on uniform C", i.e. perfect simulation.
+- **No probabilistic layer.** There is no distribution or probability statement anywhere, and uniformity is implicit in the reading. That is acceptable for perfect ZK, but nothing states it.
+- **Witness-freedom is structural.** `sim : C → V` does not take `w`. Anything public must be baked into `sim` as theorem parameters, and that is where the hypotheses below enter.
+- **Honest-verifier only.** Every instance below takes the verifier coins as fixed parameters (β, φ, ω's, weights, query points qs, fold coins cs, lookup α). So these statements are HVZK, for every fixed choice of good verifier coins. Malicious-verifier ZK is correctly marked [open] at SECURITY.md:239.
+
+### 2. Lemma V2.4: mask line
+
+```lean
+theorem v2_mask_line_view_perfectly_simulated {κ : Type} (β : F) (hβ : β ≠ zero)
+ (ℓ : LinForm ι F) (opened : κ → LinForm ι F) (σ : F) (o : κ → F) :
+ CoinBijectionSimulated
+ (fun (P : {P : ι → F // ℓ.app P = σ ∧ ∀ k, (opened k).app P = o k}) (R : ι → F) =>
+ maskLineReal β ℓ opened P.1 R)
+ (maskLineSim β ℓ opened σ o) := by
+```
+with
+```lean
+def maskLineReal {κ : Type} (β : F) (ℓ : LinForm ι F) (opened : κ → LinForm ι F)
+ (P R : ι → F) : (ι → F) × F × (κ → F) :=
+ (maskLine β P R, ℓ.app R, fun k => (opened k).app R)
+def maskLineSim {κ : Type} (β : F) (ℓ : LinForm ι F) (opened : κ → LinForm ι F) (σ : F)
+ (o : κ → F) (g : ι → F) : (ι → F) × F × (κ → F) :=
+ (g, mul (sub (ℓ.app g) σ) (LawfulField.inv β),
+ fun k => mul (sub ((opened k).app g) (o k)) (LawfulField.inv β))
+```
+- **View.** (g, μ, opened R̂ symbols). This matches SECURITY.md:199-203.
+- **Hypotheses.** Witnesses are restricted to words P with *public* claim σ and opened values o. Satisfiable: the subtype is inhabited by any P, with σ := ℓ P.
+- **Rust match.** The Rust prover samples R uniformly in E with degree ≤ N/2^s+1 and checks β_R ∈ E^× (SECURITY.md:129).
+- **Tooth.** `tooth_zero_mask_challenge_reveals_word` (ZkHemV2.lean:216): β = 0 gives distinct views for distinct P.
+
+### 3. Lemma V2.3(c): fold scalars, one fold
+
+```lean
+theorem v2_fold_scalars_perfectly_simulated (φ : F) (xs ws : List F) (hnd : xs.Nodup)
+ (hx : ∀ x ∈ xs, x ≠ zero) (hw : ∀ w ∈ ws, w ≠ zero) (hφ : φ ≠ zero) (hxl : xs.length = 5)
+ (hwl : ws.length = 5) :
+ CoinBijectionSimulated
+ (fun (d : {d : List F // d.length = 5}) (f : {fs : List F // fs.length = 5}) =>
+ vadd d.1 (foldScalars φ xs ws f.1))
+ (fun (s : {ss : List F // ss.length = 5}) => s.1) :=
+```
+- **Coins are uniform `F_j` here, not blinder coefficients.** On its own this statement does not say the F_j are uniform in the protocol. That is supplied by links 9-11.
+- **Hypotheses match the Rust (G2)/(G3) checks:**
+ - `mask_points_good` (pcs.rs:852) and the zero-weight check (pcs.rs:1300) are the `MaskRootsValid` / `hw` premises.
+ - `fold_challenge_good` (pcs.rs:862, enforced at pcs.rs:1043) is the `φ ≠ 0` and `1+φx ≠ 0` premise.
+ - Distinctness and nonzeroness of `ω^(2^i)` follow from (G2).
+- **Teeth:**
+ - `tooth_zero_fold_challenge_not_surjective` (:858)
+ - `tooth_repeated_mask_point_not_injective` (:880)
+ - `tooth_four_mask_points_not_surjective` (:932)
+
+### 4. Lemma V2.2: quotient-ring form
+
+```lean
+theorem v2_blinding_residue_ring_perfectly_simulated (s shiftDeg : Nat) (qs : List Goldilocks)
+ (ωs : List QuinticGoldilocks) (hqs : qs.Nodup) (hqz : ∀ q ∈ qs, q ≠ zero)
+ (hV : MaskRootsValid s ωs) :
+ CoinBijectionSimulated
+ (fun (d : {us : List Goldilocks // us.length = qs.length} ×
+ {rems : List (List QuinticGoldilocks) //
+ rems.length = ωs.length ∧ ∀ r ∈ rems, r.length = 2 ^ s})
+ (cs : {cs : List Goldilocks // cs.length = qs.length + 5 * (ωs.length * 2 ^ s)}) =>
+ let bw := blindingResidueView s shiftDeg qs ωs cs.1
+ (vadd d.1.1 bw.1, vaddResidues d.2.1 bw.2))
+ (fun (o : {us : List Goldilocks // us.length = qs.length} ×
+ {rems : List (List QuinticGoldilocks) //
+ rems.length = ωs.length ∧ ∀ r ∈ rems, r.length = 2 ^ s}) =>
+ (o.1.1, o.2.1)) := by
+```
+```lean
+def MaskRootsValid (s : Nat) (ωs : List QuinticGoldilocks) : Prop :=
+ s ≤ 32 ∧
+ (∀ ω ∈ ωs, frob (fpow ω (2 ^ s)) ≠ fpow ω (2 ^ s)) ∧
+ ωs.Pairwise (fun ω₁ ω₂ => ∀ k < 5, fpow ω₁ (2 ^ s) ≠ frobIter k (fpow ω₂ (2 ^ s)))
+```
+- **This is the paper's form** (`X^{N-b}·B mod (X^{2^s} - z_j)`), so SECURITY.md:161 ("point-interpolation form [lean: v2_blinding_count]") is stale. My soundness report a scratch file P2-7 has been corrected.
+- **Blinder count matches Rust.** The coin count `|qs| + 25·2^s`, with `|qs| = q0·2^s` and 5 points, matches `blind_cells_for` (params.rs:328-330: `(opened_fibers + LIMBS*MASK_POINTS) << step_vars`) and Lean `blindCells_eq_blinding_count` (ZkHemV2.lean:2856). Rust test `blinders_match_the_opened_view_and_are_fresh_per_seed` (protocol.rs:3333) checks the count for every size.
+ - That test's name claims freshness per seed, but it checks only the count. Freshness is covered by `coins_do_not_repeat_across_profiles` (protocol.rs:3302).
+- **Lemma V2.1 gap.** The coins are the **monomial coefficients** of B. Rust samples **hypercube cells** (`coins.fill_base(&mut table[cells - layout.blind_cells..])`, protocol.rs:758) and transforms them with `hypercube_to_monomial_coeffs`. The bridge is Lemma V2.1, which is [proof] only. No Lean exists (grep for "triangular" or "top cell" finds nothing), and no test covers it: the Rust rank tooth perturbs coefficients directly (pcs.rs:2625).
+- **Teeth:**
+ - `tooth_blinding_base_field_point_not_surjective` (:1561)
+ - `tooth_blinding_conjugate_points_not_surjective` (:1571)
+ - Tests/ZkHemV2Teeth.lean:92 `tooth_residue_ring_base_field_not_surjective`
+ - Tests/ZkHemV2Teeth.lean:130 `tooth_blinding_six_coefficients_not_injective`
+ - Tests/ZkHemV2Teeth.lean:137, :145 four-mask-point shortfall
+
+### 5. LogUp joint disclosure
+
+```lean
+theorem logUp_joint_rank15 (u : Nat → E) (k : E) (hu : lookupPadDet u ≠ zero)
+ (hdiag : mul (mul k k) (mul k (u 0)) ≠ zero) :
+ CoinBijectionSimulated (logUpFullRankJointMaskView u k) id := by
+```
+```lean
+theorem lookup_disclosure_with_retries {W : Type}
+ (r₀ r₁ r₂ : E) (upper : List E) (table : List E) (padding : Bool) (α : E)
+ (query : W → List E) (sat : ∀ w v, v ∈ query w → v ∈ table) (offset : W → LookupTriple) :
+ let u := lookupCornerWeight r₀ r₁ r₂
+ let k := upper.foldl mul one
+ CoinBijectionSimulated
+ (fun (w : W) (r : LookupTriple) =>
+ if denominatorProduct α (query w ++ lookupPoles table padding) = zero then LookupDisclosure.poleRetry
+ else if lookupRankGood u k then .values (logUpFullRankJointMaskView u k (offset w) r) else .rankRetry)
+ (fun (v : LookupTriple) => if α ∈ lookupPoles table padding then LookupDisclosure.poleRetry
+ else if lookupRankGood u k then .values v else .rankRetry) := by
+```
+- **Hypotheses are inhabited.** `lookup_rank_witness` (:297) gives det = 16. `sat` says every lookup lies in the table, which is the satisfying-witness premise.
+- **Retry behaviour matches Rust.** `lookup_masks_full_rank` → `MaskRankDeficient` (protocol.rs:1826-1829); the pole check comes before inversion (SECURITY.md:366-368).
+- **This is the only retry/abort branch modeled anywhere in Lean.**
+- **Not covered.** The view is the LogUp terminal triple only. The LogUp sumcheck polynomials and the helper-cube Stage-0 view are not covered by this theorem.
+
+### 6. Product of separately supplied tapes
+
+```lean
+theorem four_view_product_tapes {ι κ W : Type} (β φ : E) (hβ : β ≠ zero) (hφ : φ ≠ zero)
+ (ℓ : ZkHem.LinForm ι E) (opened : κ → ZkHem.LinForm ι E) (σ : E) (o : κ → E)
+ (word : W → {P : ι → E // ℓ.app P = σ ∧ ∀ i, (opened i).app P = o i})
+ (xs ws : List E) (hnd : xs.Nodup) (hx : ∀ x ∈ xs, x ≠ zero) (hw : ∀ w ∈ ws, w ≠ zero)
+ (hlx : xs.length = 5) (hlw : ws.length = 5) (fd : W → FiveFoldCells)
+ (s shiftDeg : Nat) (qs : List Goldilocks) (ωs : List E)
+ (hqs : qs.Nodup) (hqz : ∀ q ∈ qs, q ≠ zero) (hv : MaskRootsValid s ωs)
+ (rd : W → ResidueCoordinates s qs ωs) (k : E) (u : Nat → E)
+ (hu : lookupPadDet u ≠ zero) (hk : mul (mul k k) (mul k (u 0)) ≠ zero)
+ (ld : W → LookupTriple) (table : List E) (padding : Bool) (α : E) (query : W → List E)
+ (sat : ∀ w v, v ∈ query w → v ∈ table) :
+ CoinBijectionSimulated
+ (fun (w : W) (c : (ι → E) × FiveFoldCells × BlinderCoefficients s qs ωs × LookupTriple) =>
+ if denominatorProduct α (query w ++ lookupPoles table padding) = zero then none else
+ some (maskLineReal β ℓ opened (word w).val c.1,
+ ZkHem.vadd (fd w).val (foldScalars φ xs ws c.2.1.val),
+ maskedResidues s shiftDeg qs ωs (rd w) c.2.2.1,
+ logUpFullRankJointMaskView u k (ld w) c.2.2.2))
+ (fun (t : (ι → E) × FiveFoldCells × ResidueCoordinates s qs ωs × LookupTriple) =>
+ if α ∈ lookupPoles table padding then none else
+ some (maskLineSim β ℓ opened σ o t.1, t.2.1.val,
+ (t.2.2.1.1.val, t.2.2.1.2.val), t.2.2.2)) := by
+```
+- **Not the protocol.** The fold scalars use their own coin `c.2.1`, independent of the blinder tape `c.2.2.1`. In the protocol both are driven by the same blinders. The docstring says "separately supplied tapes", which is honest. Nothing should cite this theorem as protocol ZK.
+
+### 7. Obstruction (a valuable tooth)
+
+```lean
+theorem shared_polynomial_views_obstruct_full_sim {C : Type} (s gap blindCount : Nat) (xs ws : List E)
+ (sim : C → List (List E) × E) :
+ ¬ CoinBijectionSimulated
+ (fun (secret : Goldilocks) (blind : Fin blindCount → Goldilocks) =>
+ let p := QuinticGoldilocks.ofBase secret :: zero ::
+ (List.replicate gap zero ++ List.ofFn (fun i => QuinticGoldilocks.ofBase (blind i)))
+ (maskPointResidues s xs p, tau01AtLinearCoefficientClaim xs ws p)) sim := by
+```
+- **What it shows.** Disclosing the complete quotient residues together with τ₀₁ recovers the constant coefficient, so no simulator exists. This backs SECURITY.md:211 ("Disclosing complete remainders can expose coefficients").
+- **What it implies.** It refutes any composition that publishes full residues next to fold scalars. That includes link 8 when its hypothesis is meant to hold for real witnesses, and the migration conjunction (link 13) read as a joint view.
+
+### 8. Shared tape with full residues (conditional)
+
+```lean
+theorem shared_tape_four_view_simulation {ι κ W : Type}
+ (s shiftDeg : Nat) (qs : List Goldilocks) (xs ws : List E) (φ β : E) (hβ : β ≠ zero)
+ (hqs : qs.Nodup) (hqz : ∀ q ∈ qs, q ≠ zero) (hv : MaskRootsValid s xs)
+ (rd : W → ResidueCoordinates s qs xs) (u : Nat → E) (k : E) (ld : W → LookupTriple)
+ (hu : lookupLimbDet u ≠ zero) (hk : mul (mul k k) (mul k (u 0)) ≠ zero)
+ (ℓ : ZkHem.LinForm ι E) (openings : κ → ZkHem.LinForm ι E)
+ (word : W → BlinderCoefficients s qs xs × LookupTriple → ι → E)
+ (foldOffset : W → BlinderCoefficients s qs xs × LookupTriple → FiveFoldCells)
+ (σ : ResidueLookupView → E) (o : ResidueLookupView → κ → E)
+ (publicOffset : ResidueLookupView → FiveFoldCells)
+ (table : List E) (padding : Bool) (α : E) (query : W → List E)
+ (satisfying : ∀ w v, v ∈ query w → v ∈ table) :
+ let pre := residueLookupPrefix s shiftDeg qs xs rd u k ld
+ (∀ w a, ℓ.app (word w a) = σ (pre w a) ∧
+ (∀ j, (openings j).app (word w a) = o (pre w a) j) ∧ foldOffset w a = publicOffset (pre w a)) →
+ CoinBijectionSimulated
+ (fun (w : W) (c : (BlinderCoefficients s qs xs × LookupTriple) × (ι → E)) =>
+ let v := pre w c.1
+ if denominatorProduct α (query w ++ lookupPoles table padding) = zero then none else
+ some (maskLineReal β ℓ openings (word w c.1) c.2,
+ sharedFoldView φ xs ws (foldOffset w c.1) v, v.1, v.2))
+ (fun (t : (ResidueCoordinates s qs xs × LookupTriple) × (ι → E)) =>
+ let v := simulatedPrefix t.1
+ if α ∈ lookupPoles table padding then none else
+ some (maskLineSim β ℓ openings (σ v) (o v) t.2,
+ sharedFoldView φ xs ws (publicOffset v) v, v.1, v.2)) := by
+```
+- **View.** Full masked residues, the LogUp triple, one fold's scalars, and the mask line.
+- **The `foldOffset = publicOffset (pre w a)` hypothesis carries the hard content.** It requires the fold scalars' witness-dependent non-point part (tensor-kernel terms) to be a w-independent function of the disclosed prefix.
+ - The prefix distribution is independent of w (by link 4). So the hypothesis forces `foldOffset` to have a w-independent distribution, which is the conclusion for that component.
+ - Link 7 exhibits a witness family where the offset (`p.headD`) varies with the secret. For it the hypothesis cannot hold.
+ - So this theorem is satisfiable only for families where the offset leaks nothing anyway (for example W = Unit, where it is vacuous as ZK). Its docstring says as much ("Publishing the complete residues requires the residual fold offset ... to be public").
+- It is superseded by link 12, which does not disclose full residues and needs no offset hypothesis.
+- Also note: one fold only.
+
+### 9-11. All folds on the shared tape
+
+```lean
+theorem all_fold_fiber_coordinates (s : Nat) (x : E) (hx : x ≠ zero) (cs : Nat → FiberFoldCoins)
+ (p : FiberPoly s) : ((fiberCoordinates s x hx cs).toFun p).1 = fiberTrace s x cs p := by
+```
+```lean
+theorem projectedFibers_masked_polynomial (s shiftDeg : Nat) (hs : s ≤ 32) (xs : List E)
+ (hl : xs.length = 5) (hx : ∀ x ∈ xs, x ≠ zero) (low : List E)
+ (qs cs : List Goldilocks) (chals : Nat → FiberFoldCoins) :
+ let masked := pAdd low (shiftMonomial shiftDeg (cs.map QuinticGoldilocks.ofBase))
+ let out := fun (i : Fin 5) => polynomialFoldTrace s (xs.getD i.val zero) chals masked
+ projectedFibers s xs chals (vaddResidues (xs.map fun x => fiberRemainder s x low)
+ (blindingResidueView s shiftDeg qs xs cs).2) =
+ (⟨List.ofFn (fun i => (out i).1), List.length_ofFn⟩, (gatherByRound s).toFun (fun i => (out i).2)) := by
+```
+```lean
+theorem all_fold_projected_prefix_sim {W : Type} (s shiftDeg : Nat) (qs : List Goldilocks)
+ (xs : List E) (hl : xs.length = 5) (cs : Nat → FiberFoldCoins) (rd : W → ResidueCoordinates s qs xs)
+ (hqs : qs.Nodup) (hqz : ∀ q ∈ qs, q ≠ zero) (hv : MaskRootsValid s xs)
+ (u : Nat → E) (k : E) (ld : W → LookupTriple) (hu : lookupLimbDet u ≠ zero)
+ (hk : mul (mul k k) (mul k (u 0)) ≠ zero) (r : (i : Fin s) → GoodFoldRound xs i.val)
+ (offset : W → ProjectedBase → Fin s → FoldHistory → FiveFoldCells) :
+ CoinBijectionSimulated (allFoldRealPrefix s shiftDeg qs xs hl cs rd u k ld r offset)
+ (@allFoldSimPrefix s qs xs hl) := by
+```
+- **The fold model matches the SECURITY.md affine fold.** `fiberFold` is the PCS fold `G + (α+βY)(F+θG)` reduced on the child fiber (:663), which is the affine fold SECURITY.md:184 describes. `projectedFibers_masked_polynomial` ties the projected coordinates to ordinary polynomial folds of the masked source `low + X^shift·B`.
+- **Offsets are general.** The offset may depend on the witness, the base disclosure and the whole fold history (triangular `changeRounds`, :1270). This is the "triangular step in V2.Z".
+- **The prefix is uniform.** The real prefix (openings, OOD values, LogUp triple, all fold blocks) is a bijective image of the coins.
+- **`GoodFoldRound` premises are exactly (G2)/(G3) per round** and are enforced in Rust (pcs.rs:1293, :1300, :1043).
+- **Free weights.** The `weights` field is not tied to the recurrence `w_{j,i+1} = w_{j,i}(1+φ_i x_{j,i})`. It is generic nonzero, which is stronger than needed.
+
+### 12. Top ZK theorem
+
+```lean
+theorem all_fold_projected_four_view_sim {ι κ W : Type} (s shiftDeg : Nat) (qs : List Goldilocks)
+ (xs : List E) (hl : xs.length = 5) (cs : Nat → FiberFoldCoins) (rd : W → ResidueCoordinates s qs xs)
+ (hqs : qs.Nodup) (hqz : ∀ q ∈ qs, q ≠ zero) (hv : MaskRootsValid s xs)
+ (u : Nat → E) (k : E) (ld : W → LookupTriple) (hu : lookupLimbDet u ≠ zero)
+ (hk : mul (mul k k) (mul k (u 0)) ≠ zero) (r : (i : Fin s) → GoodFoldRound xs i.val)
+ (offset : W → ProjectedBase → Fin s → FoldHistory → FiveFoldCells)
+ (β : E) (hβ : β ≠ zero) (ℓ : ZkHem.LinForm ι E) (opened : κ → ZkHem.LinForm ι E)
+ (word : W → BlinderCoefficients s qs xs × LookupTriple → ι → E)
+ (σ : ProjectedPrefix s → E) (o : ProjectedPrefix s → κ → E)
+ (table : List E) (padding : Bool) (α : E) (query : W → List E)
+ (sat : ∀ w v, v ∈ query w → v ∈ table) :
+ let pre := allFoldRealPrefix s shiftDeg qs xs hl cs rd u k ld r offset
+ (∀ w a, ℓ.app (word w a) = σ (pre w a) ∧ ∀ j, (opened j).app (word w a) = o (pre w a) j) →
+ CoinBijectionSimulated
+ (fun w (c : (BlinderCoefficients s qs xs × LookupTriple) × (ι → E)) =>
+ let v := pre w c.1
+ if denominatorProduct α (query w ++ lookupPoles table padding) = zero then none else
+ some (maskLineReal β ℓ opened (word w c.1) c.2, v.2, (v.1.1,v.1.2.1), v.1.2.2))
+ (fun (t : ProjectedSimTape s qs xs hl × (ι → E)) =>
+ let v := allFoldSimPrefix t.1
+ if α ∈ lookupPoles table padding then none else
+ some (maskLineSim β ℓ opened (σ v) (o v) t.2, v.2, (v.1.1,v.1.2.1), v.1.2.2)) := by
+```
+- **Which view.** Stage 0 plus the mask-line round:
+ - opened base symbols (`v.1.1`)
+ - five OOD values `a_j` (`v.1.2.1`)
+ - LogUp triple
+ - all s fold blocks (`v.2`)
+ - `(g, μ, R̂|_opened)`
+
+ Excluded:
+ - rounds 1–5 (front masks and sumchecks)
+ - LogUp sumcheck polynomials
+ - Merkle roots, salts, `tree_nonce` and paths
+ - Stage ≥ 1 of WHIR on g, the OOD answers there, and terminal coefficients
+ - query indices
+ - G1/G2/G3 aborts
+- **Hypotheses.** σ and o must be functions of the projected prefix with no w. They are satisfiable, and the Rust honest prover makes them true:
+ - σ is the verifier's running claim after the s folds. Rust computes it from the absorbed fold messages and the public (θ,α,β) (pcs.rs:1272-1310 `stage0_reduce_with`, after `FOLD_A` / `FOLD_PHI`).
+ - o is `P_s(y)` at the queried fibers. The verifier recomputes it by folding the opened 2^s base symbols of the masked Ẑ with public challenges (SECURITY.md:135-137). Both are therefore public functions of the prefix, given honest consistency, and that consistency holds for every coin sequence.
+- **Inhabitant.** The hypotheses are not vacuous, but the repo has no `#verify_inhabited` or instance for them:
+ - `lookup_rank_witness` provides `hu`/`hk`.
+ - `Tests/ZkHemV2Teeth.lean:77` provides `MaskRootsValid` (`witness_residue_ring_hypotheses`).
+ - `GoodFoldRound` needs nonzero φ, weights and points, and these exist.
+- **Witness-free?** Yes. The simulator uses only `t` together with σ, o, β, ℓ, opened, table, padding and α.
+- **Coin-type gap (V2.1).** The real coin type is (blinder *monomial coefficients*, lookup pads, R). Rust draws hypercube cells, so the real coin type differs from Rust's until V2.1 is proved (link 15).
+- **Mirror gap.** `allFoldRealPrefix` is a Lean computation of what the prover sends. Nothing proves that `pcs.rs::stage0_reduce_with` emits these values, and there is no extraction of the v2 prover. The only real-code evidence is the Rust rank tooth (link 19): at 2^8 cells, s = 2, q0 = 2, with the mask set to zero, the blinder perturbations span the full Stage-0 view (opened symbols, OOD values and both folds' scalars; rank 83 = dims), and rank drops with 4 points.
+- **Axioms.** Grep only; there is no `.lake`. The file uses `#print axioms`, not `#verify_constructive`, and several `noncomputable def`s (`fiveCoordinates` :1098, `projectedFibers` :1129, `maskPointResidues` :421, `baseElements` :110). A grep finds no `Classical` or `choose` in the file, but `noncomputable` here is unchecked against SECURITY.md:17's "0 Classical.choice" promise. The module is listed in `AuditAxioms.lean:110,523`.
+
+### 13. Migration "wire ZK"
+
+```lean
+theorem zkHemV2Migration_wire_perfectly_simulated {ι κ : Type}
+ (β : QuinticGoldilocks) (hβ : β ≠ CommRingOps.zero)
+ (ℓ : ZkHem.LinForm ι QuinticGoldilocks)
+ (opened : κ → ZkHem.LinForm ι QuinticGoldilocks)
+ (σ : QuinticGoldilocks) (o : κ → QuinticGoldilocks)
+ (φ : QuinticGoldilocks) (xs ws : List QuinticGoldilocks)
+ (hNdX : xs.Nodup) (hxNz : ∀ x ∈ xs, x ≠ CommRingOps.zero)
+ (hwNz : ∀ w ∈ ws, w ≠ CommRingOps.zero) (hφ : φ ≠ CommRingOps.zero)
+ (hLenX : xs.length = 5) (hLenW : ws.length = 5)
+ (s shiftDeg : Nat) (qs : List Goldilocks) (ωs : List QuinticGoldilocks)
+ (hqs : qs.Nodup) (hqz : ∀ q ∈ qs, q ≠ CommRingOps.zero)
+ (hωs : ZkHemV2.MaskRootsValid s ωs) :
+ ZkHemV2.CoinBijectionSimulated (...mask line...) (...) ∧
+ ZkHemV2.CoinBijectionSimulated (...fold scalars on their own coins...) (...) ∧
+ ZkHemV2.CoinBijectionSimulated (...residues on blinder coins...) (...) :=
+```
+(The three conjuncts are verbatim copies of links 2, 3 and 4; see ZkHemV2Migration.lean:229-265.)
+- **The docstring overclaims.** It says (:222-228) "for any witness-derived Stage-0 word, fold row, and residue ring image, the wire view is `CoinBijectionSimulated` independent of the secret witness `sk`!" But:
+ - the statement mentions neither `sk` nor the migration relation;
+ - the three conjuncts use independent tapes;
+ - read as a joint wire view (full residues + fold scalars), it is exactly what link 7 refutes.
+
+ The module header (:22-24, "are each `CoinBijectionSimulated`") is accurate.
+
+### 14-18. What is missing between the Lean and Theorem V2.Z
+
+Theorems that would close the gap, stated against existing constants:
+
+1. **V2.1 (coins).** `v2_top_cells_monomial_bijective : ∀ N b, b ∣ ... → SimpleEquiv {cells on [N-b,N)} {coeffs on [N-b,N)}`, with `hypercube_to_monomial_coeffs` restricted to the top block. Then restate link 12 with coins = top hypercube cells.
+2. **Front end.** `v2_front_view_simulated`: rounds 1–5 (G1, the n degree-9 row polynomials, `(Az,Bz,Cz)(r_x)`, G2, the k column polynomials) are a `CoinBijectionSimulated` image of the row/column mask coins. The simulator gets only the public statement, plus the surrogate-W' fact that some `W'` with `⟨c(W',0),K⟩ = V` exists (SECURITY.md:212-219). It must be stated on the *same* tape as link 12, because the statement kernel K and λ couple to the Stage-0 claim. The LogUp sumcheck polynomials need the same treatment.
+3. **Joint view.** `v2_full_iop_view_simulated : CoinBijectionSimulated (realView w) simView` over the complete interactive transcript, with these pieces:
+ - front + Stage 0 + mask line from (2) and link 12;
+ - Stage ≥ 1, as a post-processing of `g` and the verifier coins (a simple `CoinBijectionSimulated.comp` lemma);
+ - abort prefixes as public functions of the verifier coins (`Good` as a `Bool` over the coins, with `none` in both worlds);
+ - the verifier-coin distribution itself, quantified as "for every coin vector, or uniformly", to make HVZK explicit.
+4. **Hash layer.** A leaf-hiding hybrid (`unopened_leaf_hiding_O2H`), stated as a game bound `t·P/2^256 + C(P,2)/2^256` in the repo's QROM framework (`Oracle/Qrom.lean`). Today only `zkHemV2_treeNonce_disjoint_and_multiproof_128` exists: encoding disjointness plus arithmetic.
+5. **Fiat–Shamir ZK.** Nothing exists for zk-Hem v2. A classical programmable-ROM theorem, `v2_fs_zk_classical : advantage ≤ M(t+M)/2^399 + seedHybrid`, would back SECURITY.md:237. The quantum version is correctly [open].
+6. **Seed derivation.** Rust derives the coins as `cSHAKE256("QSAG.ZKHEM2.COINS.SEED/v1", seed ‖ tag ‖ shape ‖ layout ‖ H(stmt) ‖ H(witness))` (protocol.rs:602-631). This is a [model] PRF step. It needs to state that `seed` is fresh uniform; a caller reusing `seed` with the same witness and statement replays identical coins (by design). No Lean exists.
+7. **Split share.** `split_share_view_simulated` (honest custodian's blinders, R^(p) and nonce mask the joint opening) is missing entirely. The Rust test `split_opening_across_three_additive_shares_verifies_and_rejects_tamper` (pcs.rs:2294) is soundness and tamper only.
+8. **Refinement.** A link from `pcs.rs::stage0_reduce_with`'s emitted `(mask_evals, folds)` to `allFoldRealPrefix`, either by extraction or by a Rust test comparing against a Lean-exported fixture for a seeded instance.
+
+### Teeth: ZK vs soundness
+
+ZK teeth (a leak when a hypothesis or mask is removed):
+- **Lean:**
+ - `tooth_zero_mask_challenge_reveals_word` (ZkHemV2.lean:216)
+ - `tooth_zero_fold_challenge_not_surjective` (:858)
+ - `tooth_repeated_mask_point_not_injective` (:880)
+ - `tooth_four_mask_points_not_surjective` (:932)
+ - `tooth_blinding_base_field_point_not_surjective` (:1561)
+ - `tooth_blinding_conjugate_points_not_surjective` (:1571)
+ - Tests/ZkHemV2Teeth.lean:92, :130, :137, :145
+ - the obstruction `shared_polynomial_views_obstruct_full_sim` (Composed:447)
+- **Rust:**
+ - `blinders_cover_the_stage0_view_with_five_points_and_not_with_four` (pcs.rs:2557). This one runs on the real prover code.
+ - `coins_do_not_repeat_across_profiles` (protocol.rs:3302), which asserts that row-mask, column-mask and tree-nonce values differ across profiles, statements, witnesses and seeds.
+- **Missing ZK teeth:**
+ - no Rust test that zeroing R or β_R leaks `P_s`;
+ - no test that dropping the salt or `tree_nonce` links leaves;
+ - no front-end mask tooth;
+ - no tooth at a deployed size (the rank test uses 2^8 cells and mask = 0).
+
+Soundness teeth (byte flips, forged witness, tag swap; protocol.rs:2946-3024, :3259) are covered in a scratch file and say nothing about ZK.
+
+### SECURITY.md sentences vs. Lean
+
+**Claims more than the Lean:**
+- **:205-211 (Thm V2.Z).** "the IOP of §2.1 is perfect honest-verifier zero-knowledge (matching exact abort prefixes outside `Good`)". The full-view composition is not in Lean. The label "[paper proof]" is correct, but the sentence is unqualified.
+- **:212-219 (front and surrogate W').** No Lean and no test.
+- **:226-233 (leaf hiding).** Labeled "[proof, from cited AHU19]". No Lean.
+- **:237-238 ("Classical programmable-ROM simulation incurs programming loss ≤ M(t+M)/2^399").** **Unlabeled.** There is no Lean and no proof in the document. Label it [cited]/[model] or prove it.
+- **:374-379 (split-share: "statistically mask the reconstructed joint opening view").** **Unlabeled.** No Lean, no proof, no test.
+- **:156-159 (Lemma V2.1).** [proof] only. This is the coin-type bridge for every Lean ZK theorem.
+
+**Claims less than the Lean (stale):**
+- **:161.** V2.2 is listed as "point-interpolation form [lean: v2_blinding_count]". The quotient-ring form is proved (`v2_blinding_residue_ring_perfectly_simulated`, ZkHemV2.lean:2718).
+- **:187-191 (V2.3 part 2, "[proof]").** `all_fold_fiber_coordinates` proves the all-fold coordinate statement.
+- **:206-208.** It says "The composition ... into a simulator for the complete interactive view is a paper proof". `all_fold_projected_four_view_sim` composes Stage 0 + LogUp triple + mask line on one tape. Cite it, and state precisely what remains.
+
+### Findings
+
+**P1-1: There is no Lean simulator for the full zk-Hem v2 view (Thm V2.Z), and no Fiat–Shamir ZK step.**
+- The top theorem `all_fold_projected_four_view_sim` (ZkHemV2ComposedZkAndCerts.lean:1345) covers Stage 0 + LogUp triple + mask line under fixed verifier coins.
+- Missing: front rounds 1–5, LogUp sumchecks, Merkle/leaf hiding, Stage ≥ 1, abort and retry semantics, and the classical programmable-ROM step.
+- Proposed closing statements: items 2–5 of §14-18.
+
+**P1-2: The Lean ZK theorems are over a re-model of the prover with a different coin type.**
+- Coins are monomial coefficients. Rust samples hypercube cells (protocol.rs:758).
+- Messages are `allFoldRealPrefix` / `foldScalars`, with no refinement to `pcs.rs::stage0_reduce_with`.
+- Lemma V2.1 is unproved and untested. Under the brief's strict mirror rule this would be P0. I grade it P1 because structure matches on inspection, and the Rust rank tooth (pcs.rs:2557) confirms on real code, at toy size, that the blinders span the Stage-0 view.
+- Proposed: prove `v2_top_cells_monomial_bijective`, restate link 12 over cells, and add a Lean-fixture comparison test for `stage0_reduce`.
+
+**P1-3: `zkHemV2Migration_wire_perfectly_simulated` (ZkHemV2Migration.lean:222-265) has a docstring claiming "the wire view is CoinBijectionSimulated independent of the secret witness sk".**
+- It is a conjunction of three separately taped statements and never mentions `sk`.
+- As a joint view (full residues + fold scalars) it is refuted by `shared_polynomial_views_obstruct_full_sim` (:447).
+- Proposed: restate it as an instance of `all_fold_projected_four_view_sim` at the migration relation, or rewrite the docstring as "each component, on its own coins".
+
+**P1-4: Split-share hiding (QSAGZKS2, SECURITY.md:374-379) is asserted without a label and without any Lean, proof or test.**
+- Proposed: `split_share_view_simulated` (honest custodian's top blinders, R^(p), salts and nonce give `CoinBijectionSimulated` of the joint opening view, for any corrupt shares), or relabel [open].
+
+**P1-5: The classical FS-ZK bound (SECURITY.md:237-238) is unlabeled and has no Lean or in-document proof.**
+
+Lower-severity findings:
+- **P2-1.** `shared_tape_four_view_simulation` (:494) needs `foldOffset w a = publicOffset (pre w a)`. That hypothesis forces the offset to be witness-independent in distribution, and it is false for the witness family of :447. Do not cite it for protocol ZK; it is superseded by :1345.
+- **P2-2.** SECURITY.md:161, :187-191 and :206-208 understate the Lean (see the stale sentences above).
+- **P2-3.** HVZK is implicit. Every theorem fixes the verifier coins as parameters, and no statement says "uniform verifier coins, outside Good the transcript aborts identically". Add a wrapper.
+- **P2-4.** Only coin bijections are stated; there is no probability or distribution statement. That is adequate for perfect ZK on finite types, but a bridge lemma to the repo's `RatBound`/game framework is missing, so these cannot compose with the statistical terms (leaf hiding, PRG).
+- **P2-5.** `ZkHemV2.stage0Queries` (ZkHemV2.lean:2821) is a stale mirror. It reads `[281,281,287,295,300,300,320,342,342]` for 2^16..2^24 and is `none` above 2^24, while Rust `STAGE0_QUERIES` is `267×8, 266×5` for 2^16..2^28 (params.rs:168). `ZkHemV2Profile` (:2764) lacks tags 18-19. No ZK theorem depends on these (the blinder count is generic in q), but they should be deleted or fixed.
+- **P2-6.** The Rust test name `blinders_match_the_opened_view_and_are_fresh_per_seed` (protocol.rs:3333) claims freshness but checks only the count.
+- **P2-7.** The only real-code ZK tooth (pcs.rs:2557) runs at 2^8 cells with mask = 0. There is no tooth at a deployed size, no mask-line tooth, and no salt/nonce tooth.
+- **P2-8.** Axioms are not machine-checked. The composed file uses `noncomputable def` and `#print axioms` rather than `#verify_constructive`, so SECURITY.md:17's "0 Classical.choice" is unverified for links 5-12 until a build runs `AuditAxioms.lean`. A grep finds no `Classical`, `sorry` or `axiom`.
+
+### Correction to my earlier report
+
+a scratch file P2-7 claimed that V2.2 exists in Lean only in point-interpolation form. That was wrong, and I have corrected it in the file.
 
