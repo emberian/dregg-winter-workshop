@@ -126,6 +126,26 @@ fn structurally_bad_graphs_are_rejected_even_with_a_matching_pin() {
     assert_eq!(o([0x00, 0x02, 0x03]).err(), Some(LoadError::Graph(HgError::Arity { edge: 0 })));
 }
 
+/// The lookup fixture with its two edges listed in the opposite order: still functional and
+/// acyclic, but the product now reads the lookup's target before the lookup is listed.
+#[test]
+fn an_edge_list_out_of_topological_order_is_rejected() {
+    let at = find(TEST_CIRCUITS_CBOR, b"lookup_table5", 0);
+    let mut bytes = TEST_CIRCUITS_CBOR.to_vec();
+    for (key, from, to) in [
+        (&b"ops"[..], &[0x82, 0x83, 0x08, 0x05, 0x00, 0x81, 0x03][..], &[0x82, 0x81, 0x03, 0x83, 0x08, 0x05, 0x00][..]),
+        (b"s_wires", &[0x83, 0x00, 0x02, 0x01], &[0x83, 0x02, 0x01, 0x00]),
+        (b"t_wires", &[0x82, 0x02, 0x03], &[0x82, 0x03, 0x02]),
+        (b"s_offsets", &[0x83, 0x00, 0x01, 0x03], &[0x83, 0x00, 0x02, 0x03]),
+    ] {
+        let n = (0..).find(|k| find(&bytes, key, *k) > at).unwrap();
+        let p = find(&bytes, key, n) + key.len();
+        assert_eq!(&bytes[p..p + from.len()], from);
+        bytes[p..p + to.len()].copy_from_slice(to);
+    }
+    assert_eq!(load_pinned_bundle(&bytes, &pin_hex(&bytes)).err(), Some(LoadError::Order { edge: 0 }));
+}
+
 #[test]
 fn malformed_values_are_shape_errors() {
     // An unknown op tag.
