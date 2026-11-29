@@ -15,7 +15,7 @@ namespace Dsig.Piop
 
 set_option autoImplicit false
 
-/-! ## 1. Quintic Challenge Ring `Ext5` ($\mathbb{F}_{p_{61}}[X] / (X^5 - 3)$) -/
+/-! ## 1. Quintic Challenge Ring `Ext5` ($\mathbb{F}_{p_{61}}[X] / (X^5 - X - 5)$) -/
 
 structure Ext5 where
   c0 : Fp61
