@@ -105,8 +105,9 @@ unsafe fn clmul_arm(a: u64, b: u64) -> u128 {
 fn detected() -> bool {
     #[cfg(target_arch = "x86_64")]
     return std::arch::is_x86_feature_detected!("pclmulqdq");
+    // `vmull_p64` is `PMULL`, which Linux reports separately from `AES` (`HWCAP_PMULL`).
     #[cfg(target_arch = "aarch64")]
-    return std::arch::is_aarch64_feature_detected!("aes");
+    return std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("pmull");
 }
 
 /// The implementation [`clmul_u64`] uses.

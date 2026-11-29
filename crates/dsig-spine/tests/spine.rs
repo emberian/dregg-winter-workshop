@@ -483,6 +483,11 @@ mod circuit {
         let mut lines: Vec<String> = ok.lines().map(str::to_string).collect();
         lines[2] = "1 0 0 0 0 0 0".into();
         assert_eq!(CircuitTable::parse(&(lines.join("\n") + "\n")), Err(CircuitError::Shape { row: 1 }));
+        // A header whose counts overflow, and an operand past the table on a row that reads none.
+        assert!(matches!(CircuitTable::parse(&format!("gates 1 inputs {} outputs 1\n0 0 0 0 0 0 0\n", usize::MAX)), Err(CircuitError::Parse { .. })));
+        let mut lines: Vec<String> = ok.lines().map(str::to_string).collect();
+        lines[11] = "1 1 0 0 0 999 0".into();
+        assert_eq!(CircuitTable::parse(&(lines.join("\n") + "\n")), Err(CircuitError::Shape { row: 10 }));
         // A bit that is not a bit.
         let mut lines: Vec<String> = ok.lines().map(str::to_string).collect();
         lines[12] = "1 2 0 0 0 0 0".into();
