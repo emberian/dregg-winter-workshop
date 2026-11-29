@@ -15,7 +15,9 @@
 //! ([`bitz_gkr`]), and the residual `GF(2^320)` claim joins the table's single `BinPcs` opening
 //! ([`prove_keccak_bitz`] shares it with a Keccak-GKR). Its integer round is masked and has a Lean
 //! simulator bound; its GKR, leaf sumchecks and `BinPcs` openings are not, so it is not HVZK as a
-//! whole (see the module's zero-knowledge section for the list).
+//! whole (see the module's zero-knowledge section for the list). [`bitz_zk`] designs the
+//! zero-knowledge version and tracks which components exist ([`bitz_gkr::prove_zk`] is one);
+//! none of them is wired into [`bitz_bridge`] yet.
 
 #![deny(warnings)]
 

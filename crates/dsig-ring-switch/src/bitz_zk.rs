@@ -144,6 +144,13 @@
 //! half) and their codewords double again (pads) plus a `K`-valued mask codeword, about `12x`
 //! the commitment work of the data table; proof size grows by the mask openings.
 //!
+//! Measured (laptop, 2 threads, `bitz_gkr::tests::zk_gkr_cost_at_bridge_shapes`, log_n = 13
+//! shapes): hat products (batch 6, product 11) plain 15.4 KB / 22 ms prove / 0.1 ms verify,
+//! zero-knowledge 22.0 KB plus a 417 KB mask opening (539 mask slots in a `2^12` oracle, 390
+//! queries at rate 1/4) / 65 ms / 81 ms; correction products (batch 3, product 14) plain 17.1 KB /
+//! 68 ms / 0.1 ms, zero-knowledge 24.6 KB + 421 KB / 147 ms / 7.5 ms. The mask opening dominates;
+//! it is one opening shared by every masked component of a proof.
+//!
 //! # Status
 //!
 //! | component | implementation | simulator theorem |

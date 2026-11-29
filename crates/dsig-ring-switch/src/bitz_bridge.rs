@@ -63,9 +63,12 @@
 //! * `correction_gkr`, `split[1]`, `mask_rounds`, `mask_eval`, `mask_opening`: functions of the
 //!   mask bits, which are tied to the witness through `hat = mu + b`.
 //!
-//! Closing this needs three things that do not exist here yet: masked sumchecks and masked layer
-//! evaluations for [`crate::bitz_gkr`] over `GF(2^320)`, blinding bits in the data table for
-//! `bits_eval`, and a hiding `BinPcs` (salted leaves, masked queries) for both tables.
+//! Closing this is designed in [`crate::bitz_zk`], whose status table says which parts exist:
+//! the characteristic-2 masked sumcheck (`dsig_binfield::zk_sumcheck`), the masked GKR layers
+//! ([`crate::bitz_gkr::prove_zk`]) and a hiding commitment for `GF(2^320)`-valued masks
+//! (`dsig_binfield::zk_pcs`, `dsig_binfield::zk_masks`) exist with tests and Lean statements; the
+//! leaf reductions with blinding cells, a hiding commitment for the bit tables (zero-knowledge
+//! ring switching) and the composed `prove`/`verify` do not, and this bridge uses none of them.
 
 use std::sync::OnceLock;
 
