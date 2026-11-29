@@ -292,6 +292,16 @@ theorem irreducible_of_benOr [DecidableEq F] (els : List F) (hnd : els.Nodup)
   rw [hferm, sub_self, LawfulCommRing.mul_zero] at h1
   exact LawfulIntegralDomain.zero_ne_one h1
 
+/-- `F[X]/(m)` is a field when `m` is irreducible and `F` is finite, with
+`a⁻¹ = a^(|F|^deg m - 2)`. -/
+abbrev K.field [DecidableEq F] (m : Modulus F) (hirr : Irreducible m.low) (els : List F)
+    (hnd : els.Nodup) (hall : ∀ x : F, x ∈ els) : LawfulField (K m) :=
+  letI := K.domain m hirr
+  fieldOfFinite (K.elems m els) (K.nodup_elems m hnd) (K.mem_elems m hall)
+    (fun a => if a = zero then zero else powBin a ((K.elems m els).length - 2))
+    (by simp only [↓reduceIte])
+    (fun a ha => by simp only [ha, ↓reduceIte]; exact powBin_eq _ _)
+
 end BenOr
 
 end Dsig.BinField
