@@ -277,6 +277,12 @@ pub(crate) const CIRCUITS: &[(&str, &str, usize, &[u8], &str)] = &[(
     2,
     include_bytes!("../descriptors/dispatch_balance_2.dsig.cbor"),
     "fbb2eb4ea38091e68b5d1d389999cb3b04c0faf592984d6f8a8c16df818cac81",
+), (
+    "dispatch_local",
+    "dark-dispatch/local/v1",
+    1,
+    include_bytes!("../descriptors/dispatch_local.dsig.cbor"),
+    "bd067df8be50c536c3da7501d46a2a75b11e6482551dd00c41a36e7caa53d2b1",
 )];
 
 /// The pinned circuit `name` at `shape` (its second shape field); `None` if that shape is not
@@ -316,8 +322,16 @@ pub(crate) trait PinnedWitness {
 pub(crate) struct Pinned<'a, W>(pub &'a W);
 
 impl<W: PinnedWitness> Relation for Pinned<'_, W> {
+    /// The relation's statement, bound to the pin of the circuit it is proved against.
     fn statement(&self) -> Digest {
-        self.0.statement()
+        let pin = CIRCUITS
+            .iter()
+            .find(|(_, n, k, _, _)| *n == W::NAME && *k == self.0.shape())
+            .map_or("", |(_, _, _, _, pin)| pin);
+        let mut data = b"dark-coord/pinned-circuit/v1".to_vec();
+        data.extend_from_slice(&self.0.statement());
+        data.extend_from_slice(pin.as_bytes());
+        hash_leaf(&data)
     }
     fn width(&self) -> usize {
         self.0.width()
@@ -330,12 +344,20 @@ impl<W: PinnedWitness> Relation for Pinned<'_, W> {
         }
     }
     fn fill_clear(&self, input: &[u64]) -> Result<Vec<Fp>, Error> {
+        if input.len() != self.0.width() {
+            return Err(Error::Shape);
+        }
         Ok(self.0.base(&mut Clear, input)?.into_iter().map(Fp::new).collect())
     }
     fn fill_mpc(&self, c: &mut impl Physical, input: &[Shares<u64>]) -> Result<Vec<Shares<Fp>>, Error> {
+        if input.len() != self.0.width() {
+            return Err(Error::Shape);
+        }
         let words = self.0.base(c, input)?;
         Ok(poseidon2::to_fp_vec(c, &words))
     }
+    /// Empty exactly when `build_tape` marks the tape invalid (same condition), so a proof
+    /// against fewer claims never verifies.
     fn public_wire_claims(&self) -> Vec<(u32, Fp)> {
         match (pinned_circuit(W::NAME, self.0.shape()), self.0.public_values()) {
             (Some(c), Some(v)) if v.len() == c.public_ids.len() => c.public_ids.iter().copied().zip(v).collect(),
