@@ -1,0 +1,1087 @@
+{
+ "what": "C127 ct x ct datapath (RNS NTT/INTT, W-slot transform, hybrid key switch with seed-expanded key a-halves, HybridR2 relinearization, stage tensor GEMMs) as Vulkan compute kernels on an AMD Radeon RX 6750 XT, each phase bit-exact against the CPU path and timed against it",
+ "date": "2026-11-29",
+ "commit": "71bec1f",
+ "binary": "crates/dark-pouw/src/bin/c127_gpu_fhe_bench.rs",
+ "ring": {
+  "n": 512,
+  "N": 9216,
+  "deg_W": 18,
+  "rns_primes_bits": [
+   54,
+   54,
+   54
+  ],
+  "digits": 2,
+  "r2_component_words": 4718592,
+  "r2_component_bytes": 37748736
+ },
+ "gpu": {
+  "name": "AMD Radeon RX 6750 XT",
+  "architecture": "RDNA2 (Navi 22)",
+  "memory_gb": 12,
+  "memory_bandwidth_gb_s": 432,
+  "sp_tflops_boost": 13.3,
+  "shader_lanes": 2560,
+  "infinity_cache_mb": 96
+ },
+ "drivers": {
+  "amdvlk": "AMD open-source driver 2025.Q2.1 (LLPC), Vulkan 1.4.313",
+  "radv": "Mesa 24.2.8 RADV NAVI22, Vulkan 1.3.289"
+ },
+ "glslang": "Glslang Version: 11:16.6.0",
+ "host": {
+  "cpu": "Intel Core i9-12900 (8P + 8E, 24 threads)",
+  "cpu_threads_used": 22,
+  "kernel": "Linux 6.11.0-29"
+ },
+ "timing_rule": "minimum over 5 runs; device_ms is the wall time of the driver call (every submission waited on a fence); kernels is the per-kernel submit-to-fence time inside the fastest run",
+ "runs": {
+  "amdvlk_profile_shape_k1_8": {
+   "n": 512,
+   "k1": 8,
+   "rank": 8,
+   "reps": 5,
+   "cpu_threads": 22,
+   "device": "AMD Radeon RX 6750 XT (Vulkan 1.4.313)",
+   "gate": {
+    "comparisons": 98,
+    "words_compared": 410980864,
+    "mismatching_comparisons": 0,
+    "teeth": [
+     {
+      "mutation": "corrupted twiddle (prime 0, index 2, bit 0)",
+      "detected": true,
+      "words_differing": 2359296
+     },
+     {
+      "mutation": "wrong key digit (s_Z key, digit 1, prime 0, one coefficient off by one)",
+      "detected": true,
+      "words_differing": 1
+     },
+     {
+      "mutation": "tampered ciphertext coefficient (c_3, prime 1, one point off by one)",
+      "detected": true,
+      "words_differing": 18874368
+     },
+     {
+      "mutation": "tampered operand coefficient (right a, prime 1, one point off by one)",
+      "detected": true,
+      "words_differing": 1024
+     }
+    ]
+   },
+   "phases": [
+    {
+     "phase": "upload two operand ciphertexts (K_1 = 8)",
+     "cpu_ms": null,
+     "device_ms": 0.756,
+     "bytes": 4718592,
+     "kernels": {
+      "upload": {
+       "ms": 0.755,
+       "dispatches": 8
+      }
+     }
+    },
+    {
+     "phase": "tensor (2n x 8 x 2n per prime and slot)",
+     "cpu_ms": 173.245,
+     "device_ms": 4.182,
+     "bytes": null,
+     "kernels": {
+      "gather": {
+       "ms": 0.321,
+       "dispatches": 8
+      },
+      "gemm": {
+       "ms": 3.844,
+       "dispatches": 2
+      }
+     }
+    },
+    {
+     "phase": "tensor_rank (2n x 8 x (n + 8) per prime and slot)",
+     "cpu_ms": 80.984,
+     "device_ms": 2.683,
+     "bytes": null,
+     "kernels": {
+      "copy": {
+       "ms": 0.098,
+       "dispatches": 2
+      },
+      "gather": {
+       "ms": 0.278,
+       "dispatches": 8
+      },
+      "gemm": {
+       "ms": 2.207,
+       "dispatches": 2
+      },
+      "ntt_rows": {
+       "ms": 0.084,
+       "dispatches": 2
+      }
+     }
+    },
+    {
+     "phase": "NTT rows, one R2 component (mean of 16 back to back)",
+     "cpu_ms": 3.735,
+     "device_ms": 0.464,
+     "bytes": null,
+     "kernels": {}
+    },
+    {
+     "phase": "NTT columns, one R2 component (mean of 16 back to back)",
+     "cpu_ms": 6.687,
+     "device_ms": 0.432,
+     "bytes": null,
+     "kernels": {}
+    },
+    {
+     "phase": "INTT columns, one R2 component (mean of 16 back to back)",
+     "cpu_ms": 5.828,
+     "device_ms": 0.467,
+     "bytes": null,
+     "kernels": {}
+    },
+    {
+     "phase": "INTT rows, one R2 component (mean of 16 back to back)",
+     "cpu_ms": 2.983,
+     "device_ms": 0.496,
+     "bytes": null,
+     "kernels": {}
+    },
+    {
+     "phase": "slot transform, one R2 component (mean of 16 back to back)",
+     "cpu_ms": 4.843,
+     "device_ms": 0.273,
+     "bytes": null,
+     "kernels": {}
+    },
+    {
+     "phase": "fwd_r2 (slot + rows + columns), one R2 component (mean of 16 back to back)",
+     "cpu_ms": 16.87,
+     "device_ms": 1.124,
+     "bytes": null,
+     "kernels": {}
+    },
+    {
+     "phase": "inv_r2, one R2 component (mean of 16 back to back)",
+     "cpu_ms": 14.32,
+     "device_ms": 1.167,
+     "bytes": null,
+     "kernels": {}
+    },
+    {
+     "phase": "key a-half expansion from seed, one (digit, prime)",
+     "cpu_ms": 3.865,
+     "device_ms": 1.983,
+     "bytes": null,
+     "kernels": {
+      "xof_a": {
+       "ms": 1.981,
+       "dispatches": 1
+      }
+     }
+    },
+    {
+     "phase": "upload b halves of both R2 keys (once per key set)",
+     "cpu_ms": null,
+     "device_ms": 56.661,
+     "bytes": 452984832,
+     "kernels": {}
+    },
+    {
+     "phase": "upload tensor ciphertext (4 components x 2 primes)",
+     "cpu_ms": null,
+     "device_ms": 36.616,
+     "bytes": 301989888,
+     "kernels": {
+      "upload": {
+       "ms": 36.613,
+       "dispatches": 8
+      }
+     }
+    },
+    {
+     "phase": "download relinearized ciphertext (2 components x 2 primes)",
+     "cpu_ms": null,
+     "device_ms": 57.703,
+     "bytes": 150994944,
+     "kernels": {
+      "download": {
+       "ms": 54.859,
+       "dispatches": 4
+      }
+     }
+    },
+    {
+     "phase": "mod_up of one R2 component pair (2 digits x 3 primes)",
+     "cpu_ms": 146.299,
+     "device_ms": 7.941,
+     "bytes": null,
+     "kernels": {
+      "convert": {
+       "ms": 0.634,
+       "dispatches": 4
+      },
+      "copy": {
+       "ms": 0.41,
+       "dispatches": 2
+      },
+      "ntt_cols": {
+       "ms": 2.646,
+       "dispatches": 6
+      },
+      "ntt_rows": {
+       "ms": 2.74,
+       "dispatches": 6
+      },
+      "slot": {
+       "ms": 1.456,
+       "dispatches": 6
+      }
+     }
+    },
+    {
+     "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 9216 rows)",
+     "cpu_ms": 40.78,
+     "device_ms": 15.118,
+     "bytes": null,
+     "kernels": {
+      "ks_ip": {
+       "ms": 3.131,
+       "dispatches": 3
+      },
+      "xof_a": {
+       "ms": 11.971,
+       "dispatches": 6
+      }
+     }
+    },
+    {
+     "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 2048 rows)",
+     "cpu_ms": null,
+     "device_ms": 14.757,
+     "bytes": null,
+     "kernels": {
+      "ks_ip": {
+       "ms": 2.735,
+       "dispatches": 15
+      },
+      "xof_a": {
+       "ms": 11.875,
+       "dispatches": 30
+      }
+     }
+    },
+    {
+     "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 256 rows)",
+     "cpu_ms": null,
+     "device_ms": 81.713,
+     "bytes": null,
+     "kernels": {
+      "ks_ip": {
+       "ms": 9.206,
+       "dispatches": 108
+      },
+      "xof_a": {
+       "ms": 71.481,
+       "dispatches": 216
+      }
+     }
+    },
+    {
+     "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 32 rows)",
+     "cpu_ms": null,
+     "device_ms": 432.049,
+     "bytes": null,
+     "kernels": {
+      "ks_ip": {
+       "ms": 60.052,
+       "dispatches": 864
+      },
+      "xof_a": {
+       "ms": 369.68,
+       "dispatches": 1728
+      }
+     }
+    },
+    {
+     "phase": "key inner product, one R2 key, a-half resident on the device",
+     "cpu_ms": null,
+     "device_ms": 2.67,
+     "bytes": null,
+     "kernels": {
+      "ks_ip": {
+       "ms": 2.66,
+       "dispatches": 3
+      }
+     }
+    },
+    {
+     "phase": "mod_down of an accumulator pair (2 components x 3 primes)",
+     "cpu_ms": 126.185,
+     "device_ms": 8.826,
+     "bytes": null,
+     "kernels": {
+      "convert": {
+       "ms": 1.018,
+       "dispatches": 4
+      },
+      "md_fin": {
+       "ms": 0.864,
+       "dispatches": 4
+      },
+      "ntt_cols": {
+       "ms": 2.776,
+       "dispatches": 6
+      },
+      "ntt_rows": {
+       "ms": 2.709,
+       "dispatches": 6
+      },
+      "slot": {
+       "ms": 1.368,
+       "dispatches": 6
+      }
+     }
+    },
+    {
+     "phase": "relin_accumulate (2 mod_up + 2 key inner products)",
+     "cpu_ms": 517.122,
+     "device_ms": 48.525,
+     "bytes": null,
+     "kernels": {
+      "convert": {
+       "ms": 1.357,
+       "dispatches": 8
+      },
+      "copy": {
+       "ms": 0.911,
+       "dispatches": 4
+      },
+      "ks_ip": {
+       "ms": 6.796,
+       "dispatches": 6
+      },
+      "ntt_cols": {
+       "ms": 5.309,
+       "dispatches": 12
+      },
+      "ntt_rows": {
+       "ms": 5.58,
+       "dispatches": 12
+      },
+      "slot": {
+       "ms": 2.829,
+       "dispatches": 12
+      },
+      "xof_a": {
+       "ms": 25.522,
+       "dispatches": 12
+      }
+     }
+    },
+    {
+     "phase": "relinearize, operands on device, key a-halves streamed from seed",
+     "cpu_ms": 648.381,
+     "device_ms": 58.753,
+     "bytes": null,
+     "kernels": {
+      "add": {
+       "ms": 1.535,
+       "dispatches": 4
+      },
+      "convert": {
+       "ms": 2.306,
+       "dispatches": 12
+      },
+      "copy": {
+       "ms": 0.925,
+       "dispatches": 4
+      },
+      "ks_ip": {
+       "ms": 6.71,
+       "dispatches": 6
+      },
+      "md_fin": {
+       "ms": 0.889,
+       "dispatches": 4
+      },
+      "ntt_cols": {
+       "ms": 7.993,
+       "dispatches": 18
+      },
+      "ntt_rows": {
+       "ms": 8.145,
+       "dispatches": 18
+      },
+      "slot": {
+       "ms": 4.118,
+       "dispatches": 18
+      },
+      "xof_a": {
+       "ms": 25.848,
+       "dispatches": 12
+      }
+     }
+    },
+    {
+     "phase": "upload b halves and expand a halves of both R2 keys on the device (once per key set)",
+     "cpu_ms": null,
+     "device_ms": 87.675,
+     "bytes": 452984832,
+     "kernels": {
+      "upload": {
+       "ms": 54.206,
+       "dispatches": 12
+      },
+      "xof_a": {
+       "ms": 33.341,
+       "dispatches": 12
+      }
+     }
+    },
+    {
+     "phase": "relinearize, operands on device, key a-halves resident",
+     "cpu_ms": 648.381,
+     "device_ms": 31.96,
+     "bytes": null,
+     "kernels": {
+      "add": {
+       "ms": 1.557,
+       "dispatches": 4
+      },
+      "convert": {
+       "ms": 2.281,
+       "dispatches": 12
+      },
+      "copy": {
+       "ms": 0.919,
+       "dispatches": 4
+      },
+      "ks_ip": {
+       "ms": 5.888,
+       "dispatches": 6
+      },
+      "md_fin": {
+       "ms": 0.826,
+       "dispatches": 4
+      },
+      "ntt_cols": {
+       "ms": 7.987,
+       "dispatches": 18
+      },
+      "ntt_rows": {
+       "ms": 8.132,
+       "dispatches": 18
+      },
+      "slot": {
+       "ms": 4.135,
+       "dispatches": 18
+      }
+     }
+    }
+   ]
+  },
+  "amdvlk_lora_stage1_k1_285_rank_32": {
+   "n": 512,
+   "k1": 285,
+   "rank": 32,
+   "reps": 5,
+   "cpu_threads": 22,
+   "device": "AMD Radeon RX 6750 XT (Vulkan 1.4.313)",
+   "gate": {
+    "comparisons": 16,
+    "words_compared": 57802752,
+    "mismatching_comparisons": 0,
+    "teeth": [
+     {
+      "mutation": "tampered operand coefficient (right a, prime 1, one point off by one)",
+      "detected": true,
+      "words_differing": 1024
+     }
+    ]
+   },
+   "phases": [
+    {
+     "phase": "upload two operand ciphertexts (K_1 = 285)",
+     "cpu_ms": null,
+     "device_ms": 18.659,
+     "bytes": 168099840,
+     "kernels": {
+      "upload": {
+       "ms": 18.651,
+       "dispatches": 8
+      }
+     }
+    },
+    {
+     "phase": "tensor (2n x 285 x 2n per prime and slot)",
+     "cpu_ms": 802.12,
+     "device_ms": 131.741,
+     "bytes": null,
+     "kernels": {
+      "gather": {
+       "ms": 9.172,
+       "dispatches": 8
+      },
+      "gemm": {
+       "ms": 122.454,
+       "dispatches": 2
+      }
+     }
+    },
+    {
+     "phase": "tensor_rank (2n x 285 x (n + 32) per prime and slot)",
+     "cpu_ms": 374.377,
+     "device_ms": 69.608,
+     "bytes": null,
+     "kernels": {
+      "copy": {
+       "ms": 0.677,
+       "dispatches": 2
+      },
+      "gather": {
+       "ms": 4.328,
+       "dispatches": 8
+      },
+      "gemm": {
+       "ms": 63.72,
+       "dispatches": 2
+      },
+      "ntt_rows": {
+       "ms": 0.827,
+       "dispatches": 2
+      }
+     }
+    }
+   ]
+  },
+  "amdvlk_lora_stage2_k1_32": {
+   "n": 512,
+   "k1": 32,
+   "rank": 32,
+   "reps": 5,
+   "cpu_threads": 22,
+   "device": "AMD Radeon RX 6750 XT (Vulkan 1.4.313)",
+   "gate": {
+    "comparisons": 16,
+    "words_compared": 57802752,
+    "mismatching_comparisons": 0,
+    "teeth": [
+     {
+      "mutation": "tampered operand coefficient (right a, prime 1, one point off by one)",
+      "detected": true,
+      "words_differing": 1024
+     }
+    ]
+   },
+   "phases": [
+    {
+     "phase": "upload two operand ciphertexts (K_1 = 32)",
+     "cpu_ms": null,
+     "device_ms": 1.697,
+     "bytes": 18874368,
+     "kernels": {
+      "upload": {
+       "ms": 1.696,
+       "dispatches": 8
+      }
+     }
+    },
+    {
+     "phase": "tensor (2n x 32 x 2n per prime and slot)",
+     "cpu_ms": 203.147,
+     "device_ms": 14.405,
+     "bytes": null,
+     "kernels": {
+      "gather": {
+       "ms": 1.252,
+       "dispatches": 8
+      },
+      "gemm": {
+       "ms": 13.142,
+       "dispatches": 2
+      }
+     }
+    },
+    {
+     "phase": "tensor_rank (2n x 32 x (n + 32) per prime and slot)",
+     "cpu_ms": 113.482,
+     "device_ms": 7.769,
+     "bytes": null,
+     "kernels": {
+      "copy": {
+       "ms": 0.128,
+       "dispatches": 2
+      },
+      "gather": {
+       "ms": 0.491,
+       "dispatches": 8
+      },
+      "gemm": {
+       "ms": 6.992,
+       "dispatches": 2
+      },
+      "ntt_rows": {
+       "ms": 0.142,
+       "dispatches": 2
+      }
+     }
+    }
+   ]
+  },
+  "radv_profile_shape_k1_8": {
+   "n": 512,
+   "k1": 8,
+   "rank": 8,
+   "reps": 5,
+   "cpu_threads": 22,
+   "device": "AMD Radeon RX 6750 XT (RADV NAVI22) (Vulkan 1.3.289)",
+   "gate": {
+    "comparisons": 98,
+    "words_compared": 410980864,
+    "mismatching_comparisons": 0,
+    "teeth": [
+     {
+      "mutation": "corrupted twiddle (prime 0, index 2, bit 0)",
+      "detected": true,
+      "words_differing": 2359296
+     },
+     {
+      "mutation": "wrong key digit (s_Z key, digit 1, prime 0, one coefficient off by one)",
+      "detected": true,
+      "words_differing": 1
+     },
+     {
+      "mutation": "tampered ciphertext coefficient (c_3, prime 1, one point off by one)",
+      "detected": true,
+      "words_differing": 18874368
+     },
+     {
+      "mutation": "tampered operand coefficient (right a, prime 1, one point off by one)",
+      "detected": true,
+      "words_differing": 1024
+     }
+    ]
+   },
+   "phases": [
+    {
+     "phase": "upload two operand ciphertexts (K_1 = 8)",
+     "cpu_ms": null,
+     "device_ms": 0.877,
+     "bytes": 4718592,
+     "kernels": {
+      "upload": {
+       "ms": 0.875,
+       "dispatches": 8
+      }
+     }
+    },
+    {
+     "phase": "tensor (2n x 8 x 2n per prime and slot)",
+     "cpu_ms": 169.511,
+     "device_ms": 6.032,
+     "bytes": null,
+     "kernels": {
+      "gather": {
+       "ms": 0.265,
+       "dispatches": 8
+      },
+      "gemm": {
+       "ms": 5.761,
+       "dispatches": 2
+      }
+     }
+    },
+    {
+     "phase": "tensor_rank (2n x 8 x (n + 8) per prime and slot)",
+     "cpu_ms": 80.472,
+     "device_ms": 3.903,
+     "bytes": null,
+     "kernels": {
+      "copy": {
+       "ms": 0.073,
+       "dispatches": 2
+      },
+      "gather": {
+       "ms": 0.263,
+       "dispatches": 8
+      },
+      "gemm": {
+       "ms": 3.469,
+       "dispatches": 2
+      },
+      "ntt_rows": {
+       "ms": 0.085,
+       "dispatches": 2
+      }
+     }
+    },
+    {
+     "phase": "NTT rows, one R2 component (mean of 16 back to back)",
+     "cpu_ms": 3.394,
+     "device_ms": 0.56,
+     "bytes": null,
+     "kernels": {}
+    },
+    {
+     "phase": "NTT columns, one R2 component (mean of 16 back to back)",
+     "cpu_ms": 6.709,
+     "device_ms": 0.517,
+     "bytes": null,
+     "kernels": {}
+    },
+    {
+     "phase": "INTT columns, one R2 component (mean of 16 back to back)",
+     "cpu_ms": 5.743,
+     "device_ms": 0.586,
+     "bytes": null,
+     "kernels": {}
+    },
+    {
+     "phase": "INTT rows, one R2 component (mean of 16 back to back)",
+     "cpu_ms": 2.859,
+     "device_ms": 0.613,
+     "bytes": null,
+     "kernels": {}
+    },
+    {
+     "phase": "slot transform, one R2 component (mean of 16 back to back)",
+     "cpu_ms": 4.839,
+     "device_ms": 0.428,
+     "bytes": null,
+     "kernels": {}
+    },
+    {
+     "phase": "fwd_r2 (slot + rows + columns), one R2 component (mean of 16 back to back)",
+     "cpu_ms": 16.784,
+     "device_ms": 1.495,
+     "bytes": null,
+     "kernels": {}
+    },
+    {
+     "phase": "inv_r2, one R2 component (mean of 16 back to back)",
+     "cpu_ms": 14.136,
+     "device_ms": 1.598,
+     "bytes": null,
+     "kernels": {}
+    },
+    {
+     "phase": "key a-half expansion from seed, one (digit, prime)",
+     "cpu_ms": 3.814,
+     "device_ms": 1.71,
+     "bytes": null,
+     "kernels": {
+      "xof_a": {
+       "ms": 1.705,
+       "dispatches": 1
+      }
+     }
+    },
+    {
+     "phase": "upload b halves of both R2 keys (once per key set)",
+     "cpu_ms": null,
+     "device_ms": 65.531,
+     "bytes": 452984832,
+     "kernels": {}
+    },
+    {
+     "phase": "upload tensor ciphertext (4 components x 2 primes)",
+     "cpu_ms": null,
+     "device_ms": 44.049,
+     "bytes": 301989888,
+     "kernels": {
+      "upload": {
+       "ms": 44.042,
+       "dispatches": 8
+      }
+     }
+    },
+    {
+     "phase": "download relinearized ciphertext (2 components x 2 primes)",
+     "cpu_ms": null,
+     "device_ms": 59.766,
+     "bytes": 150994944,
+     "kernels": {
+      "download": {
+       "ms": 56.559,
+       "dispatches": 4
+      }
+     }
+    },
+    {
+     "phase": "mod_up of one R2 component pair (2 digits x 3 primes)",
+     "cpu_ms": 145.68,
+     "device_ms": 10.389,
+     "bytes": null,
+     "kernels": {
+      "convert": {
+       "ms": 0.957,
+       "dispatches": 4
+      },
+      "copy": {
+       "ms": 0.39,
+       "dispatches": 2
+      },
+      "ntt_cols": {
+       "ms": 3.206,
+       "dispatches": 6
+      },
+      "ntt_rows": {
+       "ms": 3.478,
+       "dispatches": 6
+      },
+      "slot": {
+       "ms": 2.305,
+       "dispatches": 6
+      }
+     }
+    },
+    {
+     "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 9216 rows)",
+     "cpu_ms": 40.977,
+     "device_ms": 12.56,
+     "bytes": null,
+     "kernels": {
+      "ks_ip": {
+       "ms": 3.077,
+       "dispatches": 3
+      },
+      "xof_a": {
+       "ms": 9.455,
+       "dispatches": 6
+      }
+     }
+    },
+    {
+     "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 2048 rows)",
+     "cpu_ms": null,
+     "device_ms": 12.857,
+     "bytes": null,
+     "kernels": {
+      "ks_ip": {
+       "ms": 2.781,
+       "dispatches": 15
+      },
+      "xof_a": {
+       "ms": 9.981,
+       "dispatches": 30
+      }
+     }
+    },
+    {
+     "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 256 rows)",
+     "cpu_ms": null,
+     "device_ms": 65.913,
+     "bytes": null,
+     "kernels": {
+      "ks_ip": {
+       "ms": 7.832,
+       "dispatches": 108
+      },
+      "xof_a": {
+       "ms": 57.774,
+       "dispatches": 216
+      }
+     }
+    },
+    {
+     "phase": "key inner product, one R2 key, a-half streamed from seed (tiles of 32 rows)",
+     "cpu_ms": null,
+     "device_ms": 369.058,
+     "bytes": null,
+     "kernels": {
+      "ks_ip": {
+       "ms": 62.43,
+       "dispatches": 864
+      },
+      "xof_a": {
+       "ms": 304.617,
+       "dispatches": 1728
+      }
+     }
+    },
+    {
+     "phase": "key inner product, one R2 key, a-half resident on the device",
+     "cpu_ms": null,
+     "device_ms": 2.655,
+     "bytes": null,
+     "kernels": {
+      "ks_ip": {
+       "ms": 2.648,
+       "dispatches": 3
+      }
+     }
+    },
+    {
+     "phase": "mod_down of an accumulator pair (2 components x 3 primes)",
+     "cpu_ms": 125.46,
+     "device_ms": 11.969,
+     "bytes": null,
+     "kernels": {
+      "convert": {
+       "ms": 1.681,
+       "dispatches": 4
+      },
+      "md_fin": {
+       "ms": 0.969,
+       "dispatches": 4
+      },
+      "ntt_cols": {
+       "ms": 3.353,
+       "dispatches": 6
+      },
+      "ntt_rows": {
+       "ms": 3.506,
+       "dispatches": 6
+      },
+      "slot": {
+       "ms": 2.382,
+       "dispatches": 6
+      }
+     }
+    },
+    {
+     "phase": "relin_accumulate (2 mod_up + 2 key inner products)",
+     "cpu_ms": 512.056,
+     "device_ms": 47.515,
+     "bytes": null,
+     "kernels": {
+      "convert": {
+       "ms": 2.003,
+       "dispatches": 8
+      },
+      "copy": {
+       "ms": 0.865,
+       "dispatches": 4
+      },
+      "ks_ip": {
+       "ms": 6.492,
+       "dispatches": 6
+      },
+      "ntt_cols": {
+       "ms": 6.503,
+       "dispatches": 12
+      },
+      "ntt_rows": {
+       "ms": 6.954,
+       "dispatches": 12
+      },
+      "slot": {
+       "ms": 4.735,
+       "dispatches": 12
+      },
+      "xof_a": {
+       "ms": 19.796,
+       "dispatches": 12
+      }
+     }
+    },
+    {
+     "phase": "relinearize, operands on device, key a-halves streamed from seed",
+     "cpu_ms": 638.666,
+     "device_ms": 60.253,
+     "bytes": null,
+     "kernels": {
+      "add": {
+       "ms": 1.541,
+       "dispatches": 4
+      },
+      "convert": {
+       "ms": 3.599,
+       "dispatches": 12
+      },
+      "copy": {
+       "ms": 0.908,
+       "dispatches": 4
+      },
+      "ks_ip": {
+       "ms": 6.453,
+       "dispatches": 6
+      },
+      "md_fin": {
+       "ms": 0.932,
+       "dispatches": 4
+      },
+      "ntt_cols": {
+       "ms": 9.808,
+       "dispatches": 18
+      },
+      "ntt_rows": {
+       "ms": 10.372,
+       "dispatches": 18
+      },
+      "slot": {
+       "ms": 7.06,
+       "dispatches": 18
+      },
+      "xof_a": {
+       "ms": 19.263,
+       "dispatches": 12
+      }
+     }
+    },
+    {
+     "phase": "upload b halves and expand a halves of both R2 keys on the device (once per key set)",
+     "cpu_ms": null,
+     "device_ms": 80.53,
+     "bytes": 452984832,
+     "kernels": {
+      "upload": {
+       "ms": 58.352,
+       "dispatches": 12
+      },
+      "xof_a": {
+       "ms": 22.06,
+       "dispatches": 12
+      }
+     }
+    },
+    {
+     "phase": "relinearize, operands on device, key a-halves resident",
+     "cpu_ms": 638.666,
+     "device_ms": 40.039,
+     "bytes": null,
+     "kernels": {
+      "add": {
+       "ms": 1.502,
+       "dispatches": 4
+      },
+      "convert": {
+       "ms": 3.568,
+       "dispatches": 12
+      },
+      "copy": {
+       "ms": 0.885,
+       "dispatches": 4
+      },
+      "ks_ip": {
+       "ms": 5.807,
+       "dispatches": 6
+      },
+      "md_fin": {
+       "ms": 0.935,
+       "dispatches": 4
+      },
+      "ntt_cols": {
+       "ms": 9.674,
+       "dispatches": 18
+      },
+      "ntt_rows": {
+       "ms": 10.347,
+       "dispatches": 18
+      },
+      "slot": {
+       "ms": 7.078,
+       "dispatches": 18
+      }
+     }
+    }
+   ]
+  }
+ }
+}
