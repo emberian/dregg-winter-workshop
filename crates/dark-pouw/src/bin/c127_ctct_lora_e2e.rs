@@ -6,7 +6,7 @@
 //! (`--n` below `512` is for smoke runs only: it is not 128-bit secure).
 
 use dark_pouw::c127_ctct_lora::{
-    crt_t, q_bytes, C127CtCt, C127Ring, LoraShape, RelinMode, DEG_W, L, N_SECURE, RNS_PRIMES, T_PRIMES,
+    crt_t, q_bytes, C127CtCt, C127Ring, LoraShape, OutCt, RelinMode, DEG_W, L, N_SECURE, Q_OUT, RNS_PRIMES, T_PRIMES,
 };
 use dark_pouw::limb_gemm::{gemm_at_w, transpose};
 use dark_pouw::xof::SeedSource;
@@ -107,7 +107,10 @@ fn main() {
             let t0 = Instant::now();
             let out = fhe.relin_switch_out(tc2);
             let t_out = ms(t0);
+            let wire = out.to_wire();
+            drop(out);
             let t0 = Instant::now();
+            let out = OutCt::from_wire(&wire, ring.r2len()).expect("well-formed output ciphertext");
             let (slots, noise_out) = fhe.decrypt_out(&out);
             let res = fhe.decode_out(&slots, &sh);
             let t_dec = ms(t0);
@@ -117,8 +120,8 @@ fn main() {
                  stage1 {t_stage1:.0} ms, relin+extract {t_relin:.0} ms, trace {t_trace:.0} ms, stage2 {t_stage2:.0} ms, \
                  out relin+switch {t_out:.0} ms (server {server_ms:.0} ms) | dec {t_dec:.0} ms | ksk {ksk_total} B | \
                  log2 measured [{noise_stage1:.1}, {noise_relin:.1}, {noise_trace:.1}, {noise_stage2:.1}, {noise_out:.1}] \
-                 bound [{:.1}, {:.1}, {:.1}, {:.1}, {:.1}]",
-                bound.stage1, bound.relin, bound.trace, bound.stage2, bound.out
+                 bound [{:.1}, {:.1}, {:.1}, {:.1}, {:.1} (q_0: {:.1})] | download {} B",
+                bound.stage1, bound.relin, bound.trace, bound.stage2, bound.out, bound.out_q0, wire.len()
             );
             runs.push(format!(
                 "      {{\"t\": {t}, \"keygen_ms\": {t_keygen:.1}, \"encrypt_adapter_ms\": {t_enc_adapter:.1}, \"encrypt_x_ms\": {t_enc_x:.1}, \
@@ -126,13 +129,14 @@ fn main() {
                  \"stage2_tensor_ms\": {t_stage2:.1}, \"out_relin_switch_ms\": {t_out:.1}, \"server_total_ms\": {server_ms:.1}, \
                  \"decrypt_ms\": {t_dec:.1}, \
                  \"log2_measured\": [{noise_stage1:.2}, {noise_relin:.2}, {noise_trace:.2}, {noise_stage2:.2}, {noise_out:.2}], \
-                 \"log2_worst_case_bound\": [{:.2}, {:.2}, {:.2}, {:.2}, {:.2}], \
+                 \"log2_worst_case_bound\": [{:.2}, {:.2}, {:.2}, {:.2}, {:.2}], \"log2_worst_case_bound_before_q_out_switch\": {:.2}, \
                  \"ksk_bytes\": {ksk_total}, \"ksk_s_z_bytes\": {ksk_z}, \"ksk_s_xz_bytes\": {ksk_xz}, \"ksk_trace_bytes\": {ksk_trace}, \
-                 \"x_upload_bytes\": {}, \"adapter_bytes\": {}, \"download_bytes\": {}, \"download_bytes_4comp_q\": {}}}",
-                bound.stage1, bound.relin, bound.trace, bound.stage2, bound.out,
+                 \"x_upload_bytes\": {}, \"adapter_bytes\": {}, \"download_bytes\": {}, \"download_bytes_2comp_q0\": {}, \"download_bytes_4comp_q\": {}}}",
+                bound.stage1, bound.relin, bound.trace, bound.stage2, bound.out, bound.out_q0,
                 ct_x.wire_bytes(&ring),
                 ct_a.wire_bytes(&ring) + ct_b.wire_bytes(&ring),
-                out.wire_bytes(),
+                wire.len(),
+                2 * ring.r2len() * (64 - RNS_PRIMES[0].leading_zeros() as usize).div_ceil(8),
                 4 * ring.r2len() * q_bytes()
             ));
             per_t.push(res);
@@ -149,18 +153,19 @@ fn main() {
     let useful_macs = (t_tok * k * r + t_tok * r * n_out) as f64;
     println!("cleartext W_pub {t_tok}x{k}x{n_out}: {t_base:.0} ms, cleartext LoRA: {t_lora_clear:.1} ms");
     let ring_desc = format!(
-        "\"n\": {}, \"ring_dim\": {}, \"deg_w\": {DEG_W}, \"data_primes\": [{}, {}], \"special_prime\": {}, \"t_primes\": [{}, {}], \"log2_q\": {:.2}",
+        "\"n\": {}, \"ring_dim\": {}, \"deg_w\": {DEG_W}, \"data_primes\": [{}, {}], \"special_prime\": {}, \"output_prime\": {}, \"t_primes\": [{}, {}], \"log2_q\": {:.2}",
         ring.n,
         ring.rlen(),
         RNS_PRIMES[0],
         RNS_PRIMES[1],
         RNS_PRIMES[L],
+        Q_OUT,
         T_PRIMES[0],
         T_PRIMES[1],
         (ring.q_data() as f64).log2()
     );
     let body = format!(
-        "{{\n  \"what\": \"encrypted rank-r LoRA X*A*B via C127^(7) ct x ct: tensor, rank-r relinearization + extraction, W-trace on r R-ciphertexts, tensor, fused relinearization + ModSwitch to q_0; exact via CRT over two plaintext primes\",\n  \
+        "{{\n  \"what\": \"encrypted rank-r LoRA X*A*B via C127^(7) ct x ct: tensor, rank-r relinearization + extraction, W-trace on r R-ciphertexts, tensor, fused relinearization + ModSwitch to q_0, then BGV switch to the 39-bit q_out (bit-packed download); exact via CRT over two plaintext primes\",\n  \
          \"ring\": {{{ring_desc}}},\n  \"shape\": {{\"t_tok\": {t_tok}, \"k\": {k}, \"r\": {r}, \"n_out\": {n_out}, \"k1\": {}}},\n  \
          \"threads\": {},\n  \"outputs\": {},\n  \"useful_macs\": {useful_macs},\n  \
          \"cleartext_base_projection_ms\": {t_base:.1},\n  \"cleartext_lora_ms\": {t_lora_clear:.2},\n  \"modes\": [\n{}\n  ]\n}}\n",

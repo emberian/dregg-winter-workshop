@@ -24,9 +24,18 @@
 - **Trace over `W`.** `sigma: zeta -> zeta^3` rotates the slots, and `Tr = (1 + s^9)(1 + s^3 + s^6)(1 + s + s^2)`.
   - The trace runs on the `r` extracted `R`-ciphertexts, not on one `R2` ciphertext. The keys `sigma^{9,3,6,1,2}` are `R`-sized and act on each element alone. A test shows it is bit-identical to the `R2` trace followed by extraction.
   - Each factor is one hoisted pass: the digits are decomposed once, rotated for each automorphism, and summed before a single `ModDown`.
-- **Output.** `relin_switch_out` relinearizes the stage-2 tensor and divides by `P q_1` in one `ModDown`.
-  - The client downloads `(d_0, d_1)` modulo `q_0` (54 bits), which decrypts to `q_1^{-1} m (mod t)`.
+- **Output.** `relin_switch_out` relinearizes the stage-2 tensor and divides by `P q_1` in one `ModDown`, then switches `q_0 -> q_out`.
+  - `q_out = 274,876,735,489` is the largest prime `= 1 mod 127 * 2048` below `2^38`.
+  - The switch is BGV's: `c' = (q_out c - delta) / q_0` with `delta = t [q_out t^{-1} c]_{q_0}`. Modulo `q_out` this is `c' = -t q_0^{-1} [q_out t^{-1} c]_{q_0}`, one elementwise pass.
+  - It runs on coefficients the `q_0` step already produces. That step now ends with an inverse NTT of `u_0` in place of a forward NTT of `delta`, so the server does no extra NTT.
+  - The client downloads `(d_0, d_1)` modulo `q_out`, bit-packed at 38 bits per coefficient (`OutCt::to_wire`). `from_wire` rejects a wrong length, a coefficient `>= q_out` and nonzero padding. It decrypts to `q_out (q_0 q_1)^{-1} m (mod t)`.
   - Switching the 4-component tensor before relinearizing would not work: the rounding of `c_3` is multiplied by `s_X s_Z` (`n^2 gamma_W^2 t / 2 ~ 2^54`).
+- **Output noise.** The switch multiplies the `q_0` noise (`<= 2^43.9`) by `q_out / q_0 = 2^-16` and adds one rounding `(delta_0 + delta_1 s) / q_0 <= t / 2 (1 + n gamma_W) = 2^36.9`.
+  - The rounding term, not the `2^43.9`, sets the floor: the worst case fits when `q_out > 2^37.903`.
+  - `lean/Hfhss/C127OutputSwitch.lean` checks this. `switch_decrypts` and `delta_divisible` give the algebra over any commutative ring. `c127_out_fits_q_out` evaluates the whole worst-case chain in exact naturals, rounding every division up, for both plaintext primes and both modes.
+  - Its tooth `tooth_c127_out_smaller_prime_fails` shows that `256,951,699,457`, the largest such prime below the threshold, does not fit.
+  - The Rust test `output_switch_exact_bound_matches_lean` evaluates the same chain in `u128`.
+  - Teeth in `ct_x_ct_lora_is_exact_in_both_relin_modes`: plain rounding of `q_out c / q_0`, without the `t`-multiple, decrypts to a wrong plaintext. A changed coefficient of `d_0` or `d_1` does too, and so does a different secret key. The wire decoder rejects the three malformed encodings above.
 - **LoRA layout** (`X: T x K`, `A: K x r`, `B: r x N_out`).
   - `K` is split into 18 slot blocks of `K_1 = ceil(K / 18)`. Stage 1 produces per-slot partials `X_l A_l`.
   - Relinearization plus the trace replicate `X A` into every slot. Its first `r` `Z`-coefficients are reinterpreted as `r` left-operand ciphertexts.
@@ -116,7 +125,7 @@ The construction is a correct, exact, 128-bit-plus `ct x ct` pipeline. As benchm
 
 - **`s_X s_Z` key.** It stays `R2`-sized (`198 MB`) in both modes; see the orbit-untwist item above for why. The `GaloisBsgs` total is therefore `218 MB`, not the `~20 MB` an all-`R`-key scheme would have.
 - **Rectangular CCMM of 3066 (Theorems 9, 12, 13).** The rank-`r` savings here come from column restriction in the tensor ring, not from 3066's baby-step giant-step rectangular product. That product belongs to their cyclic-algebra encoding, which this scheme does not use; see the spike below.
-- **Output size beyond `4x`.** After the switch the output noise is at most `2^43.9`, so a modulus of about `2^46` would still decrypt. That would be about `5x`, but it needs a second, smaller output prime. The `8x` end of the target is not reached.
+- **Output size beyond `5.9x`.** The 38-bit `q_out` gives `5.9x` over four components modulo `Q` (`264 -> 44.8 MB` per prime). The worst-case floor is the rounding of the switch, `t / 2 (1 + n gamma_W)`, so a smaller modulus needs a smaller `t` or a shorter secret, not another switch. BGV keeps the message in the low bits, so `d_0` cannot be truncated either. The `8x` end of the target is not reached.
 - **Threat model.** One key holder owns `X`, `A` and `B`. Nothing here is threshold or custodian-shared.
 - **Batching limit.** `T <= n = 512` tokens per ciphertext; larger batches need more ciphertexts.
 - **Base projection.** `X W_pub` is not computed under this scheme. The repository's `ct x pt` paths (`subring_ct_pt`, `compact_mlwe`) handle the public projection.

@@ -36,8 +36,9 @@
 //! (1 + s + s^2)` costs three hoisted key-switch passes (one `ModUp`, one `ModDown` each) with `R`-sized keys for
 //! `sigma^{9, 3, 6, 1, 2}`.
 //!
-//! **Output.** [`C127CtCt::relin_switch_out`] relinearizes the stage-2 tensor and divides by `P q_1` in one
-//! `ModDown`, so the client downloads two components modulo `q_0` (54 bits) instead of four modulo `Q`.
+//! **Output.** [`C127CtCt::relin_switch_out`] relinearizes the stage-2 tensor, divides by `P q_1` in one
+//! `ModDown`, and switches `q_0 -> q_out` on the coefficients, so the client downloads two components modulo the
+//! 38-bit [`Q_OUT`], bit-packed ([`OutCt::to_wire`]), instead of four modulo `Q`.
 //!
 //! **LoRA layout** (`X in Z^{T x K}`, `A in Z^{K x r}`, `B in Z^{r x N_out}`, `T <= n`, `r <= n`,
 //! `N_out <= 18 n`): `K` splits into `18` slot blocks of `K_1 = ceil(K / 18)`; `ct(X)` holds token `x` in
@@ -63,6 +64,12 @@ pub const DEG_W: usize = 18;
 /// Data primes `q_0, q_1` and special prime `P`: each `= 1 mod 127 * 2048` (54 bits).
 pub const RNS_PRIMES: [u64; 3] = [18_014_398_506_876_929, 18_014_398_492_311_553, 18_014_398_489_710_593];
 pub const L: usize = 2;
+/// Output prime `q_out = 1 mod 127 * 2048`, the largest such prime below `2^38` (38 bits): the downloaded
+/// ciphertext lives modulo `q_out` after the switch `q_0 -> q_out`. The worst-case output bound needs
+/// `q_out > 2^37.903` (see [`noise_bound`]; checked in exact integers in `lean/Hfhss/C127OutputSwitch.lean`).
+pub const Q_OUT: u64 = 274_876_735_489;
+/// Index of `q_out` in [`C127Ring::pr`].
+pub const OUT: usize = L + 1;
 /// Plaintext primes, `= 1 mod 127` (21 bits each, product `> 2^41.9`).
 pub const T_PRIMES: [u64; 2] = [2_096_009, 2_091_437];
 pub const N_SECURE: usize = 512;
@@ -524,7 +531,7 @@ fn ntt_exponents(pr: &PrimeRing, n: usize) -> (Vec<usize>, Vec<usize>) {
 impl C127Ring {
     pub fn new(n: usize) -> Self {
         assert!(n.is_power_of_two() && (4..=1024).contains(&n));
-        let pr: Vec<PrimeRing> = RNS_PRIMES.iter().map(|&p| PrimeRing::new(p, n)).collect();
+        let pr: Vec<PrimeRing> = RNS_PRIMES.iter().chain([&Q_OUT]).map(|&p| PrimeRing::new(p, n)).collect();
         let (exp_of, idx_of) = pr.iter().map(|p| ntt_exponents(p, n)).unzip();
         Self { n, pr, gamma_w: gamma_w(), exp_of, idx_of }
     }
@@ -691,7 +698,7 @@ impl SecretKey {
         let seed = seeds.draw(b"c127ctct/sk");
         let mut st = stream(ds::KEYGEN, &seed, b"c127ctct_sk", &[]);
         let s: Vec<i8> = (0..ring.rlen()).map(|_| st.next_mod(3) as i8 - 1).collect();
-        let s_eval = (0..=L)
+        let s_eval = (0..ring.pr.len())
             .map(|j| {
                 let mut b: Vec<u64> = s.iter().map(|&v| ring.pr[j].from_i64(v as i64)).collect();
                 ring.fwd_r(j, &mut b);
@@ -722,9 +729,9 @@ pub fn q_bytes() -> usize {
     (RNS_PRIMES[..L].iter().map(|p| 64 - p.leading_zeros() as usize).sum::<usize>()).div_ceil(8)
 }
 
-/// Bytes per `Z_{q_0}` coefficient on the wire (the output modulus).
-pub fn q0_bytes() -> usize {
-    (64 - RNS_PRIMES[0].leading_zeros() as usize).div_ceil(8)
+/// Bits per `Z_{q_out}` coefficient on the (bit-packed) output wire.
+pub fn out_bits() -> usize {
+    64 - Q_OUT.leading_zeros() as usize
 }
 
 impl RVecCt {
@@ -757,14 +764,69 @@ pub struct Ct2 {
     pub d: [Vec<Vec<u64>>; 2],
 }
 
-/// `d_0 + d_1 s_X` over `R2` modulo the single prime `q_0`, decrypting to `q_1^{-1} m (mod t)`.
+/// `d_0 + d_1 s_X` over `R2` modulo the output prime `q_out`, in the coefficient domain (canonical residues
+/// `[0, q_out)`, index `(l n + x) n + z`), decrypting to `q_out (q_0 q_1)^{-1} m (mod t)`.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct OutCt {
     pub d: [Vec<u64>; 2],
 }
 
 impl OutCt {
     pub fn wire_bytes(&self) -> usize {
-        2 * self.d[0].len() * q0_bytes()
+        2 * (self.d[0].len() * out_bits()).div_ceil(8)
+    }
+
+    /// Both components, each bit-packed at [`out_bits`] bits per coefficient, little-endian.
+    pub fn to_wire(&self) -> Vec<u8> {
+        let bits = out_bits();
+        let mut out = Vec::with_capacity(self.wire_bytes());
+        for comp in &self.d {
+            let (mut acc, mut fill) = (0u128, 0usize);
+            for &v in comp {
+                debug_assert!(v < Q_OUT);
+                acc |= (v as u128) << fill;
+                fill += bits;
+                while fill >= 8 {
+                    out.push(acc as u8);
+                    (acc, fill) = (acc >> 8, fill - 8);
+                }
+            }
+            if fill > 0 {
+                out.push(acc as u8);
+            }
+        }
+        out
+    }
+
+    /// Inverse of [`Self::to_wire`] for `len` coefficients per component. Rejects a wrong length, a
+    /// non-canonical coefficient (`>= q_out`) and nonzero padding bits.
+    pub fn from_wire(bytes: &[u8], len: usize) -> Result<Self, &'static str> {
+        let bits = out_bits();
+        let per = (len * bits).div_ceil(8);
+        if bytes.len() != 2 * per {
+            return Err("wrong output ciphertext length");
+        }
+        let mask = (1u128 << bits) - 1;
+        let mut d: [Vec<u64>; 2] = [Vec::with_capacity(len), Vec::with_capacity(len)];
+        for (comp, chunk) in d.iter_mut().zip(bytes.chunks_exact(per)) {
+            let (mut acc, mut fill, mut it) = (0u128, 0usize, chunk.iter());
+            for _ in 0..len {
+                while fill < bits {
+                    acc |= (*it.next().expect("length checked") as u128) << fill;
+                    fill += 8;
+                }
+                let v = (acc & mask) as u64;
+                if v >= Q_OUT {
+                    return Err("non-canonical output coefficient");
+                }
+                comp.push(v);
+                (acc, fill) = (acc >> bits, fill - bits);
+            }
+            if acc != 0 || it.next().is_some() {
+                return Err("nonzero padding in output ciphertext");
+            }
+        }
+        Ok(Self { d })
     }
 }
 
@@ -1014,6 +1076,8 @@ pub struct NoiseBound {
     /// The 4-component stage-2 tensor (modulo `Q`).
     pub stage2: f64,
     /// The relinearized output modulo `q_0`.
+    pub out_q0: f64,
+    /// The downloaded output, after the switch `q_0 -> q_out`.
     pub out: f64,
 }
 
@@ -1457,6 +1521,7 @@ impl<'r> C127CtCt<'r> {
     }
 
     /// `(u - delta) / (P q_1)` modulo `q_0`, `delta = t [u t^{-1}]_{P q_1}`: drops `q_1` and `P` in one pass.
+    /// Returns the coefficient domain (Montgomery residues modulo `q_0`).
     fn mod_down_to_q0(&self, mut u: Vec<Vec<u64>>) -> Vec<u64> {
         let ring = self.ring;
         let t = self.t();
@@ -1478,7 +1543,7 @@ impl<'r> C127CtCt<'r> {
         let tm0 = c0.to_mont(t % q0);
         // `a < P < q_0, q_1` and `h < q_1 < 2^64`, so `x r2` is a valid `redc` input for every target prime.
         debug_assert!(p < q0 && p < q1);
-        let mut delta: Vec<u64> = par_map_index(rp.len(), |i| {
+        let delta: Vec<u64> = par_map_index(rp.len(), |i| {
             let a = cp.from_mont(pp.mul(rp[i], tinv_p));
             let b = pr1.mul(r1[i], tinv_q1);
             let h = c1.from_mont(pr1.mul(pr1.sub(b, c1.mul(a, c1.r2)), pinv_q1));
@@ -1489,15 +1554,27 @@ impl<'r> C127CtCt<'r> {
             pr0.mul(v, tm0)
         });
         drop((r1, rp));
-        ring.fwd_r2(0, &mut delta);
         let inv = pr0.ctx().to_mont(invmod(((p as u128 * q1 as u128) % q0 as u128) as u64, q0));
         let mut v = std::mem::take(&mut u[0]);
+        ring.inv_r2(0, &mut v);
         ring.par_zip2(&mut v, &delta, |d, s| *d = pr0.mul(pr0.sub(*d, s), inv));
         v
     }
 
+    /// BGV switch `q_0 -> q_out` of coefficient-domain Montgomery residues: `c' = (q_out c - delta) / q_0`
+    /// with `delta = t [q_out c t^{-1}]_{q_0}`, so `delta = q_out c (mod q_0)`, `delta = 0 (mod t)` and
+    /// `|delta| <= t q_0 / 2`. Modulo `q_out` the term `q_out c` vanishes: `c' = -t q_0^{-1} w`,
+    /// `w = [q_out t^{-1} c]_{q_0}`. Returns canonical residues modulo `q_out`.
+    fn switch_q0_to_out(&self, v: &[u64]) -> Vec<u64> {
+        let (pr0, po) = (&self.ring.pr[0], &self.ring.pr[OUT]);
+        let (q0, t) = (RNS_PRIMES[0], self.t());
+        let k0 = pr0.ctx().to_mont(mulmod(Q_OUT % q0, invmod(t % q0, q0), q0));
+        let ko = po.ctx().to_mont(mulmod(Q_OUT - t % Q_OUT, invmod(q0 % Q_OUT, Q_OUT), Q_OUT));
+        par_map_slice(v, |&c| po.ctx().from_mont(po.mul(po.from_i64(pr0.centered(pr0.mul(c, k0))), ko)))
+    }
+
     /// Final relinearization fused with the output modulus switch: the stage-2 tensor `(c_0, .., c_3)` modulo `Q`
-    /// becomes `(d_0, d_1)` modulo the single prime `q_0`.
+    /// becomes `(d_0, d_1)` modulo `q_0` (one `ModDown` by `P q_1`), then modulo `q_out` (coefficient domain).
     pub fn relin_switch_out(&self, tc: TensorCt) -> OutCt {
         let ring = self.ring;
         let mut u = self.relin_accumulate(&tc.c[2], &tc.c[3]);
@@ -1510,27 +1587,38 @@ impl<'r> C127CtCt<'r> {
             }
         }
         let [u0, u1] = u;
-        OutCt { d: [self.mod_down_to_q0(u0), self.mod_down_to_q0(u1)] }
+        OutCt { d: [u0, u1].map(|uc| self.switch_q0_to_out(&self.mod_down_to_q0(uc))) }
     }
 
-    /// Decrypts an [`OutCt`]: slot values `[l][x][z]` and `log2 max|integer modulo q_0|`.
+    /// Decrypts an [`OutCt`]: slot values `[l][x][z]` and `log2 max|integer modulo q_out|`.
     pub fn decrypt_out(&self, ct: &OutCt) -> (Vec<i64>, f64) {
         let ring = self.ring;
         let (n, nn) = (ring.n, ring.n * ring.n);
-        let pr = &ring.pr[0];
-        let s = &self.keys.sk.s_eval[0];
-        let mut m: Vec<u64> = par_map_index(ring.r2len(), |idx| pr.add(ct.d[0][idx], pr.mul(ct.d[1][idx], s[idx / n])));
-        ring.inv_r2(0, &mut m);
-        let t = self.t() as i64;
-        let q1t = (RNS_PRIMES[1] % self.t()) as i64;
+        let pr = &ring.pr[OUT];
+        let s = &self.keys.sk.s_eval[OUT];
+        assert!(ct.d.iter().all(|c| c.len() == ring.r2len()));
+        let mut m: Vec<u64> = par_map_slice(&ct.d[1], |&v| pr.ctx().to_mont(v));
+        ring.fwd_r2(OUT, &mut m);
+        par_chunks_mut(&mut m, n, |row, dst| {
+            let sv = s[row];
+            for d in dst {
+                *d = pr.mul(*d, sv);
+            }
+        });
+        ring.inv_r2(OUT, &mut m);
+        ring.par_zip2(&mut m, &ct.d[0], |d, c| *d = pr.add(*d, pr.ctx().to_mont(c)));
+        let t = self.t();
+        // The message is `q_out (q_0 q_1)^{-1} m` modulo `t`; undo the factor.
+        let fix = mulmod(mulmod(RNS_PRIMES[0] % t, RNS_PRIMES[1] % t, t), invmod(Q_OUT % t, t), t) as i64;
         let mx = par_map(m.len().div_ceil(1 << 14), |c| {
             m[c << 14..((c + 1) << 14).min(m.len())].iter().map(|&v| pr.centered(v).unsigned_abs()).max().unwrap_or(0)
         })
         .into_iter()
         .max()
         .unwrap_or(0);
-        // `q_1 m` modulo `t`, from the centered representative (`|v| q_1 < 2^63` after one reduction).
-        let coef: Vec<i64> = par_map_slice(&m, |&v| (pr.centered(v) % t) * q1t % t);
+        let ti = t as i64;
+        // `|v mod t|, fix < t < 2^21`, so the product fits.
+        let coef: Vec<i64> = par_map_slice(&m, |&v| (pr.centered(v) % ti) * fix % ti);
         (self.tm.decode(&coef, nn), if mx == 0 { 0.0 } else { (mx as f64).log2() })
     }
 
@@ -1677,9 +1765,10 @@ impl<'r> C127CtCt<'r> {
     /// Asserts the worst-case noise of every stage fits its modulus.
     pub fn check_noise(&self, sh: &LoraShape) -> NoiseBound {
         let b = self.lora_noise_bound_log2(sh);
-        let (lq, lq0) = ((self.ring.q_data() as f64).log2(), (RNS_PRIMES[0] as f64).log2());
+        let (lq, lq0, lqo) = ((self.ring.q_data() as f64).log2(), (RNS_PRIMES[0] as f64).log2(), (Q_OUT as f64).log2());
         assert!(b.stage2 < lq - 1.0, "worst-case stage-2 noise 2^{:.1} exceeds Q / 2", b.stage2);
-        assert!(b.out < lq0 - 1.0, "worst-case output noise 2^{:.1} exceeds q_0 / 2", b.out);
+        assert!(b.out_q0 < lq0 - 1.0, "worst-case output noise 2^{:.1} exceeds q_0 / 2", b.out_q0);
+        assert!(b.out < lqo - 1.0, "worst-case output noise 2^{:.1} exceeds q_out / 2", b.out);
         b
     }
 
@@ -1695,6 +1784,10 @@ impl<'r> C127CtCt<'r> {
 
 /// Worst-case `l_inf` bounds per stage (`|e| <= 1`, centered messages `<= t / 2`, digits `<= q_i / 2`,
 /// `ModDown` rounding `<= t / 2` per coefficient of both components).
+///
+/// The switch `q_0 -> q_out` scales the noise by `q_out / q_0` and adds one more rounding
+/// `(delta_0 + delta_1 s) / q_0`, at most `t / 2 (1 + n gamma_W)`. That rounding (`2^36.9` at `n = 512`), not the
+/// `2^43.9` before the switch, sets the floor: `q_out > 2^37.903` leaves the output below `q_out / 2`.
 pub fn noise_bound(n: usize, t: u64, gamma_w: u64, mode: RelinMode, sh: &LoraShape) -> NoiseBound {
     let (t, n, g) = (t as f64, n as f64, gamma_w as f64);
     let qmax = RNS_PRIMES[..L].iter().copied().max().unwrap() as f64;
@@ -1717,8 +1810,16 @@ pub fn noise_bound(n: usize, t: u64, gamma_w: u64, mode: RelinMode, sh: &LoraSha
     let c2 = 3.0 * c1 + 2.0 * ks_r;
     let c3 = 3.0 * c2 + 2.0 * ks_r;
     let b2 = sh.r as f64 * g * c3 * fresh;
-    let out = (b2 + c2_term + c3_term) / q1 + round;
-    NoiseBound { stage1: b1.log2(), relin: b_relin.log2(), trace: c3.log2(), stage2: b2.log2(), out: out.log2() }
+    let out_q0 = (b2 + c2_term + c3_term) / q1 + round;
+    let out = out_q0 * Q_OUT as f64 / RNS_PRIMES[0] as f64 + round;
+    NoiseBound {
+        stage1: b1.log2(),
+        relin: b_relin.log2(),
+        trace: c3.log2(),
+        stage2: b2.log2(),
+        out_q0: out_q0.log2(),
+        out: out.log2(),
+    }
 }
 
 /// `out[i][j] = sum_k lm[i][k] rm[j][k] mod p` (Montgomery inputs and output; `lm`, `rm` row-major over `k`).
@@ -1810,6 +1911,7 @@ mod tests {
         for p in RNS_PRIMES {
             assert!(is_prime(p) && (p - 1) % (127 * 2048) == 0 && p < 1 << 55);
         }
+        assert!(is_prime(Q_OUT) && (Q_OUT - 1) % (127 * 2048) == 0 && Q_OUT < 1 << 38 && out_bits() == 38);
         for t in T_PRIMES {
             assert!(is_prime(t) && (t - 1) % 127 == 0);
         }
@@ -2071,20 +2173,68 @@ mod tests {
                 let (_, noise2) = fhe.decrypt_r2(&[&tc2.c[0], &tc2.c[1], &tc2.c[2], &tc2.c[3]]);
                 assert!(noise2 <= bound.stage2);
                 let out = fhe.lora_forward(&ct_x, &ct_a, &ct_b, &sh);
-                assert_eq!(out.wire_bytes() * 4, 4 * ring.r2len() * q_bytes(), "two 7-byte components vs four 14-byte");
+                let wire = out.to_wire();
+                assert_eq!(wire.len(), out.wire_bytes());
+                assert_eq!(wire.len(), 2 * (ring.r2len() * 38).div_ceil(8), "two 38-bit components");
+                assert_eq!(OutCt::from_wire(&wire, ring.r2len()).as_ref(), Ok(&out));
                 let (slots, noise) = fhe.decrypt_out(&out);
                 assert!(noise <= bound.out, "measured 2^{noise:.1} above worst-case 2^{:.1}", bound.out);
                 per_t.push(fhe.decode_out(&slots, &sh));
+                let want_t: Vec<i64> = want.iter().map(|v| v.rem_euclid(tt)).collect();
+                assert_eq!(per_t[per_t.len() - 1].iter().map(|v| v.rem_euclid(tt)).collect::<Vec<_>>(), want_t);
+
+                // #tooth: the switch to `q_out` without the `t`-multiple correction (plain rounding of
+                // `q_out c / q_0`) adds rounding that is not a multiple of `t` and breaks the plaintext.
+                let tc2 = fhe.tensor(&fhe.trace_w_rvec(&fhe.relinearize_extract(fhe.tensor(&ct_x, &ct_a), sh.r)), &ct_b);
+                let mut u = fhe.relin_accumulate(&tc2.c[2], &tc2.c[3]);
+                let [c0, c1, _, _] = tc2.c;
+                for (uc, cc) in u.iter_mut().zip([c0, c1]) {
+                    for j in 0..L {
+                        let pr = &ring.pr[j];
+                        let pm = pr.ctx().to_mont(RNS_PRIMES[L] % pr.p);
+                        ring.par_zip2(&mut uc[j], &cc[j], |d, s| *d = pr.add(*d, pr.mul(s, pm)));
+                    }
+                }
+                let [u0, u1] = u;
+                let q0c = [fhe.mod_down_to_q0(u0), fhe.mod_down_to_q0(u1)];
+                assert_eq!(q0c.clone().map(|c| fhe.switch_q0_to_out(&c)), out.d, "relin_switch_out is the two-step switch");
+                let naive = OutCt {
+                    d: q0c.map(|c| {
+                        c.iter()
+                            .map(|&v| {
+                                let x = ring.pr[0].centered(v) as i128 * Q_OUT as i128;
+                                let r = (x + (RNS_PRIMES[0] / 2) as i128).div_euclid(RNS_PRIMES[0] as i128);
+                                r.rem_euclid(Q_OUT as i128) as u64
+                            })
+                            .collect()
+                    }),
+                };
+                let (nv, _) = fhe.decrypt_out(&naive);
+                assert_ne!(fhe.decode_out(&nv, &sh), per_t[per_t.len() - 1], "plain rounding kept the plaintext");
 
                 // #tooth: a different secret key decrypts to garbage.
                 let other = C127CtCt::keygen(&ring, t, mode, &SeedSource::FixedForBenchmark(b"other-key"));
                 let (wrong, _) = other.decrypt_out(&out);
                 assert_ne!(other.decode_out(&wrong, &sh), per_t[per_t.len() - 1]);
-                // #tooth: `d_1` is live: one changed coefficient changes the message.
-                let mut tampered = out;
-                tampered.d[1][7] = ring.pr[0].add(tampered.d[1][7], ring.pr[0].ctx().to_mont(1 << 30));
-                let (tw, _) = fhe.decrypt_out(&tampered);
-                assert_ne!(fhe.decode_out(&tw, &sh), per_t[per_t.len() - 1]);
+                // #tooth: `d_0` and `d_1` are live: one changed coefficient changes the message.
+                for comp in 0..2 {
+                    let mut tampered = out.clone();
+                    tampered.d[comp][7] = (tampered.d[comp][7] + (1 << 30)) % Q_OUT;
+                    let (tw, _) = fhe.decrypt_out(&tampered);
+                    assert_ne!(fhe.decode_out(&tw, &sh), per_t[per_t.len() - 1], "component {comp}");
+                }
+                // #tooth: the wire decoder rejects a non-canonical coefficient, a truncation and padding bits.
+                let mut bad = wire.clone();
+                bad[..5].fill(0xff);
+                assert!(OutCt::from_wire(&bad, ring.r2len()).is_err());
+                assert!(OutCt::from_wire(&wire[1..], ring.r2len()).is_err());
+                // Three coefficients leave 6 padding bits per component.
+                let small = OutCt { d: [vec![1, Q_OUT - 1, 12345], vec![Q_OUT - 2, 0, 7]] };
+                let sw = small.to_wire();
+                assert_eq!(OutCt::from_wire(&sw, 3).as_ref(), Ok(&small));
+                let mut pad = sw.clone();
+                pad[sw.len() / 2 - 1] |= 0x80;
+                assert!(OutCt::from_wire(&pad, 3).is_err());
             }
             assert_eq!(crt_t(&per_t[0], &per_t[1]), want, "{mode:?}: CRT of the two plaintext moduli must equal X A B");
         }
@@ -2147,14 +2297,51 @@ mod tests {
         fhe.check_noise(&LoraShape::new(ring.n, 10, DEG_W << 22, 16, 70));
     }
 
+    /// The worst-case chain of [`noise_bound`] in exact integers, every division rounded up; the same
+    /// computation as `lean/Hfhss/C127OutputSwitch.lean` (`chain`, `fits`).
+    fn exact_fits(qs: u128, t: u128, galois: bool) -> bool {
+        let cd = |a: u128, b: u128| a.div_ceil(b);
+        let (q0, q1, p) = (RNS_PRIMES[0] as u128, RNS_PRIMES[1] as u128, RNS_PRIMES[L] as u128);
+        let (n, g, l, qmax) = (N_SECURE as u128, gamma_w() as u128, L as u128, q0.max(q1));
+        let sh = LoraShape::new(N_SECURE, 512, 5120, 32, 5120);
+        let fresh = cd(3 * t, 2);
+        let b1 = sh.k1 as u128 * g * fresh * fresh;
+        let rnd = cd(t * (1 + n * g), 2);
+        let digit = |e: u128| cd(t * l * qmax * e * g, 2 * p);
+        let c2 = if galois { cd(t * n * (2 * l * qmax * n * g + p * (1 + n * g)), 2 * p) } else { digit(n * n) };
+        let c3 = digit(n * n);
+        let br = b1 + c2 + c3 + rnd;
+        let ks = digit(n) + rnd;
+        let s3 = 3 * (3 * (2 * br + ks) + 2 * ks) + 2 * ks;
+        let b2 = sh.r as u128 * g * s3 * fresh;
+        let oq0 = cd(b2 + c2 + c3, q1) + rnd;
+        2 * b2 < q0 * q1 && 2 * oq0 < q0 && 2 * (cd(oq0 * qs, q0) + rnd) < qs
+    }
+
+    #[test]
+    fn output_switch_exact_bound_matches_lean() {
+        assert_eq!(gamma_w(), 239);
+        let all = |qs: u64| T_PRIMES.iter().all(|&t| [false, true].iter().all(|&gal| exact_fits(qs as u128, t as u128, gal)));
+        assert!(all(Q_OUT));
+        // #tooth: the largest prime `= 1 mod 127 * 2048` below the threshold `2^37.903` does not fit.
+        let below = 256_951_699_457u64;
+        assert!(is_prime(below) && (below - 1) % (127 * 2048) == 0 && !all(below));
+        // The f64 runtime bound agrees in direction at the deployed prime.
+        let b = noise_bound(N_SECURE, T_PRIMES[0], gamma_w(), RelinMode::GaloisBsgs, &LoraShape::new(N_SECURE, 512, 5120, 32, 5120));
+        assert!(b.out < (Q_OUT as f64).log2() - 1.0);
+    }
+
     #[test]
     fn secure_parameters_fit_both_relin_modes() {
         let sh = LoraShape::new(N_SECURE, 512, 5120, 32, 5120);
         let (lq, lq0) = (((RNS_PRIMES[0] as f64) * (RNS_PRIMES[1] as f64)).log2(), (RNS_PRIMES[0] as f64).log2());
+        let lqo = (Q_OUT as f64).log2();
         for mode in [RelinMode::HybridR2, RelinMode::GaloisBsgs] {
             for t in T_PRIMES {
                 let b = noise_bound(N_SECURE, t, gamma_w(), mode, &sh);
-                assert!(b.stage2 < lq - 1.0 && b.out < lq0 - 1.0, "{mode:?} t={t}: {b:?}");
+                assert!(b.stage2 < lq - 1.0 && b.out_q0 < lq0 - 1.0 && b.out < lqo - 1.0, "{mode:?} t={t}: {b:?}");
+                // #tooth: the bound is tight to a bit; an output prime of half the size would not fit.
+                assert!(b.out > lqo - 2.0, "{mode:?} t={t}: {b:?}");
                 assert!(b.stage1 <= b.relin && b.relin < b.trace && b.trace < b.stage2);
             }
         }
