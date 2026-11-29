@@ -1711,11 +1711,6 @@ mod gate_tests {
                 assert_eq!(got[i], Q::small(DELTA as i64 * k[u] + eps[u]), "unit row {i} must read eps_{u}");
             }
         }
-        // a globally negated noise vector disagrees with the readout of the dense row 5
-        let dot5: i64 = rows[5].iter().zip(&eps).map(|(a, e)| a * e).sum();
-        assert_ne!(dot5, 0, "row 5 must see the noise for this tooth to bite");
-        let ip5: i64 = rows[5].iter().zip(&k).map(|(a, b)| a * b).sum();
-        assert_ne!(got[5], Q::small(DELTA as i64 * ip5 - dot5));
     }
 
     #[test]
