@@ -6,6 +6,7 @@
 //! every one. The teeth check that the pin, the leg-shape checks and the KAT each reject what
 //! they exist to reject.
 
+use dsig_field::dcbor::{self, Cbor};
 use dsig_field::keccak::turboshake256;
 use dsig_field::{Ext5, Fp};
 use dsig_hypergraph::open_hypergraph::loader::{OPTICS_CBOR, OPTICS_PIN, load_pinned_optics};
@@ -90,6 +91,11 @@ fn an_unpinned_hypergraph_has_no_optic() {
     assert!(optic_of(&h).is_ok());
     h.outputs.pop();
     assert_eq!(optic_of(&h).err(), Some(LoadError::Unpinned));
+    // Same wires and edges, one coefficient changed: a different function, no optic.
+    let mut m = test_circuit("optic_linear").unwrap();
+    assert!(optic_of(&m).is_ok());
+    m.params[0] = m.params[0] + Fp::ONE;
+    assert_eq!(optic_of(&m).err(), Some(LoadError::Unpinned));
 }
 
 /// Position of the `n`-th occurrence of `pat` in `hay`.
@@ -103,17 +109,73 @@ fn linear_entry() -> usize {
     find(OPTICS_CBOR, b"optic_linear", 0)
 }
 
+/// The optic bundle with entry `name` (`[name, fwd, rev, residuals]`) edited by `f`, re-encoded,
+/// re-pinned and loaded.
+fn edited(name: &str, f: impl FnOnce(&mut Vec<Cbor>)) -> Result<(), LoadError> {
+    let mut item = dcbor::decode(OPTICS_CBOR).unwrap();
+    let Cbor::Array(entries) = &mut item else { panic!("bundle") };
+    let entry = entries
+        .iter_mut()
+        .find_map(|e| match e {
+            Cbor::Array(xs) if xs[0] == Cbor::Text(name.as_bytes().to_vec()) => Some(xs),
+            _ => None,
+        })
+        .unwrap();
+    f(entry);
+    let bytes = dcbor::encode_to_vec(&item);
+    load_pinned_optics(&bytes, &pin_hex(&bytes)).map(|_| ())
+}
+
+/// The array under `key` of a hypergraph map.
+fn field<'a>(g: &'a mut Cbor, key: &str) -> &'a mut Vec<Cbor> {
+    let Cbor::Map(kvs) = g else { panic!("map") };
+    match &mut kvs.iter_mut().find(|(k, _)| *k == Cbor::Text(key.as_bytes().to_vec())).unwrap().1 {
+        Cbor::Array(xs) => xs,
+        _ => panic!("array"),
+    }
+}
+
+/// Each fit check on its own: every edited bundle is canonical, re-pinned and has two legs that
+/// pass the graph checks, and fails exactly one of the conditions `optic_of_entry` requires.
 #[test]
 fn legs_that_do_not_fit_together_are_rejected_even_with_a_matching_pin() {
-    // Claim a residual wire the forward leg does not output: the last byte of the entry is its
-    // residual list, `[]`; make it `[0]`. The pinned bundle's array header counts entries, not
-    // bytes, so the entry stays parseable.
-    let at = linear_entry();
-    let next = (at..OPTICS_CBOR.len()).find(|i| OPTICS_CBOR[*i..].starts_with(b"optic_index")).unwrap_or(OPTICS_CBOR.len());
-    let res = (at..next).rev().find(|i| OPTICS_CBOR[*i] == 0x80).unwrap();
-    let mut bytes = OPTICS_CBOR.to_vec();
-    bytes.splice(res..res + 1, [0x81, 0x00]);
-    assert_eq!(load_pinned_optics(&bytes, &pin_hex(&bytes)).err(), Some(LoadError::Optic));
+    assert_eq!(edited("optic_index", |_| {}), Ok(()));
+    // The residual list is not the forward leg's output suffix: `optic_index` saves the table
+    // entry and `x`; list them in the other order (counts unchanged).
+    assert_eq!(
+        edited("optic_index", |e| {
+            let Cbor::Array(rs) = &mut e[3] else { panic!() };
+            rs.reverse();
+        }),
+        Err(LoadError::Optic)
+    );
+    // One reverse input too many: an extra, unused `Field` input wire.
+    let extra_input = |e: &mut Vec<Cbor>, sort: u64| {
+        let n = field(&mut e[2], "wires").len() as u64;
+        field(&mut e[2], "wires").push(Cbor::Uint(sort));
+        field(&mut e[2], "inputs").push(Cbor::Uint(n));
+    };
+    assert_eq!(edited("optic_index", |e| extra_input(e, 0)), Err(LoadError::Optic));
+    // One reverse output too many.
+    assert_eq!(
+        edited("optic_index", |e| {
+            let first = field(&mut e[2], "outputs")[0].clone();
+            field(&mut e[2], "outputs").push(first);
+        }),
+        Err(LoadError::Optic)
+    );
+    // An `Index` wire in the reverse leg, with the counts made to fit: one more residual (the
+    // forward leg's input `x`, appended to its outputs) and an extra, unused `Index` input. The
+    // same edit with a `Field` wire loads.
+    let index_input = |e: &mut Vec<Cbor>, sort: u64| {
+        let x = field(&mut e[1], "inputs")[1].clone();
+        field(&mut e[1], "outputs").push(x.clone());
+        let Cbor::Array(rs) = &mut e[3] else { panic!() };
+        rs.push(x);
+        extra_input(e, sort);
+    };
+    assert_eq!(edited("optic_index", |e| index_input(e, 0)), Ok(()));
+    assert_eq!(edited("optic_index", |e| index_input(e, 1)), Err(LoadError::Optic));
 }
 
 /// A re-pinned bundle with one entry of `optic_linear`'s transposed matrix changed loads, and the
