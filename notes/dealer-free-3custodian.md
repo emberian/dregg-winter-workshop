@@ -89,7 +89,7 @@ runs:
 
 | | Rotating dealer | Dealer-free |
 |---|---:|---:|
-| `cos(y, f64 reference)` | `0.9999986` | `0.9999986` |
+| `cos(y, f64 reference)` | `0.9999991` | `0.9999990` |
 | Wall | `24.1 s` | `56.8 s` |
 | Correlation generation (`dkg_ms`, inline in the spline calls) | in `online_ms` | `34.4 s` (`20.4 us` per gate, `1,684,704` gates) |
 | Online time excluding generation | `23.7 s` | `22.1 s` |
