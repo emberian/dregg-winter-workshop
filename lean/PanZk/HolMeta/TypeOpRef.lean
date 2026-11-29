@@ -363,4 +363,118 @@ theorem ruleDefineTypeOp_rel {s s' : Store} {name absN repN : OTName} {tyvars : 
     (e₀₁₀.trans e₁₀₂₆).tm _ hpin.1, (e₀₁₀.trans e₁₀₂₆).tm _ hpin.1,
     hok₁.mono e₁₇₂₆, hok₂⟩
 
+/-- What `defineTypeOp` returns, in either article version. -/
+def TypeDefOk (s : Store) (td : TypeDef) : Prop :=
+  TyProvOk s td.prov ∧ CProvOk s td.absProv ∧ CProvOk s td.repProv ∧
+    ThmOk s td.absRep ∧ ThmOk s td.repAbs
+
+theorem tmIn_abs_bty {s : Store} (hs : StoreOk s) {t body : Term} {bty ty : HolType}
+    (ht : tmImage s t) (hk : t.kind = .abs bty body ty) : tyImage s bty := by
+  have hn := hs.tmOk t ht
+  rw [hk] at hn
+  exact hn.1
+
+/-- One half of the version 5 rewriting: apply the theorem to a variable and
+beta-reduce both sides. -/
+theorem legacy_half {s s₃ s₄ s₅ s₆ s₇ s₈ s₉ s₁₀ : Store} {th th0 th1 th2 bl br : Thm}
+    {side body xTm eqL rhsTm eqC lhsTm : Term} {bty ty : HolType} {v : OTName}
+    (hs : StoreOk s) (hn : Normal s) (t : ThmOk s th)
+    (hsidei : tmImage s side) (hsk : side.kind = .abs bty body ty)
+    (hx : mkFvar v bty s = .ok xTm s₃) (h0 : ruleRator th xTm s₃ = .ok th0 s₄)
+    (hd₁ : destApp th0.concl s₄ = .ok (eqL, rhsTm) s₅)
+    (hd₂ : destApp eqL s₅ = .ok (eqC, lhsTm) s₆)
+    (hbl : ruleBeta lhsTm s₆ = .ok bl s₇) (h1 : ruleRand eqC bl s₇ = .ok th1 s₈)
+    (hbr : ruleBeta rhsTm s₈ = .ok br s₉) (h2 : ruleApp th1 br s₉ = .ok th2 s₁₀) :
+    StoreOk s₁₀ ∧ Ext s s₁₀ ∧ ThmOk s₁₀ th2 ∧ ThmOk s₁₀ th0 := by
+  obtain ⟨hs₃, e₃, hxIn, _⟩ := mkFvar_rel hs (tmIn_abs_bty hs hsidei hsk) hx
+  obtain ⟨hs₄, e₄, t0⟩ := ruleRator_rel hs₃ (hn.mono e₃) (t.mono e₃) hxIn h0
+  have hn₄ := hn.mono (e₃.trans e₄)
+  obtain ⟨hse, ty₁, hk₁⟩ := destApp_rel hd₁
+  have hse' := hse.symm
+  subst hse'
+  obtain ⟨hse, ty₂, hk₂⟩ := destApp_rel hd₂
+  have hse' := hse.symm
+  subst hse'
+  obtain ⟨hEqL, hRhs⟩ := tmIn_app hs₄ (thmOk_concl_in t0) hk₁
+  obtain ⟨hEqC, hLhs⟩ := tmIn_app hs₄ hEqL hk₂
+  obtain ⟨hs₇, e₇, tbl⟩ := ruleBeta_rel hs₄ hLhs hbl
+  obtain ⟨hs₈, e₈, t1⟩ := ruleRand_rel hs₇ (hn₄.mono e₇) (hEqC.mono e₇) tbl h1
+  have e₄₈ := e₇.trans e₈
+  obtain ⟨hs₉, e₉, tbr⟩ := ruleBeta_rel hs₈ (hRhs.mono e₄₈) hbr
+  obtain ⟨hs₁₀, e₁₀, t2⟩ := ruleApp_rel hs₉ (hn₄.mono (e₄₈.trans e₉)) (t1.mono e₉) tbr h2
+  have e₄₁₀ := (e₄₈.trans e₉).trans e₁₀
+  exact ⟨hs₁₀, (e₃.trans e₄).trans e₄₁₀, t2, t0.mono e₄₁₀⟩
+
+theorem ruleDefineTypeOpLegacy_rel {s s' : Store} {name absN repN : OTName}
+    {tyvars : List String} {th : Thm} {td : TypeDef} (hs : StoreOk s) (hn : Normal s)
+    (t₁ : ThmOk s th) (h : ruleDefineTypeOpLegacy name absN repN tyvars th s = .ok td s') :
+    StoreOk s' ∧ Ext s s' ∧ TypeDefOk s' td := by
+  unfold ruleDefineTypeOpLegacy at h
+  obtain ⟨td₀, sa, htd, k⟩ := bind_ok h
+  clear h
+  obtain ⟨hsa, ea, hprov, habsP, hrepP, tAR, tRA⟩ := ruleDefineTypeOp_rel hs t₁ htd
+  have hna := hn.mono ea
+  -- absRep
+  obtain ⟨⟨l, side⟩, s₁, hd, k⟩ := bind_ok k
+  obtain ⟨⟨w⟩, _⟩ := thmOk_isBool tAR
+  obtain ⟨hse, _, hsidei, _, _⟩ := destEq_rel hsa tAR.concl hna.2.2 w hd
+  have hse' := hse.symm
+  subst hse'
+  try dsimp only at k
+  obtain ⟨⟨bty, body⟩, s₂, hda, k⟩ := bind_ok k
+  obtain ⟨hse, ty, hsk⟩ := destAbs_rel hda
+  have hse' := hse.symm
+  subst hse'
+  try dsimp only at k
+  obtain ⟨xTm, s₃, hx, k⟩ := bind_ok k
+  obtain ⟨th0, s₄, h0, k⟩ := bind_ok k
+  obtain ⟨⟨eqL, rhsTm⟩, s₅, hd₁, k⟩ := bind_ok k
+  try dsimp only at k
+  obtain ⟨⟨eqC, lhsTm⟩, s₆, hd₂, k⟩ := bind_ok k
+  try dsimp only at k
+  obtain ⟨bl, s₇, hbl, k⟩ := bind_ok k
+  obtain ⟨th1, s₈, h1, k⟩ := bind_ok k
+  obtain ⟨br, s₉, hbr, k⟩ := bind_ok k
+  obtain ⟨th2, s₁₀, h2, k⟩ := bind_ok k
+  obtain ⟨hs₁₀, e₁₀, t2, t0⟩ := legacy_half hsa hna tAR hsidei hsk hx h0 hd₁ hd₂ hbl h1 hbr h2
+  obtain ⟨absRep, s₁₁, hmp, k⟩ := bind_ok k
+  obtain ⟨hs₁₁, e₁₁, tAR'⟩ := ruleEqMp_rel hs₁₀ (hna.mono e₁₀) t2 t0 hmp
+  have eb := e₁₀.trans e₁₁
+  have hnb := hna.mono eb
+  have tRAb := tRA.mono eb
+  -- repAbs
+  obtain ⟨⟨side', r'⟩, s₁₂, hd', k⟩ := bind_ok k
+  obtain ⟨⟨w'⟩, _⟩ := thmOk_isBool tRAb
+  obtain ⟨hse, hsidei', _, _, _⟩ := destEq_rel hs₁₁ tRAb.concl hnb.2.2 w' hd'
+  have hse' := hse.symm
+  subst hse'
+  try dsimp only at k
+  obtain ⟨⟨bty', body'⟩, s₁₃, hda', k⟩ := bind_ok k
+  obtain ⟨hse, ty', hsk'⟩ := destAbs_rel hda'
+  have hse' := hse.symm
+  subst hse'
+  try dsimp only at k
+  obtain ⟨xTm', s₁₄, hx', k⟩ := bind_ok k
+  obtain ⟨th0', s₁₅, h0', k⟩ := bind_ok k
+  obtain ⟨⟨eqL', rhsTm'⟩, s₁₆, hd₁', k⟩ := bind_ok k
+  try dsimp only at k
+  obtain ⟨⟨eqC', lhsTm'⟩, s₁₇, hd₂', k⟩ := bind_ok k
+  try dsimp only at k
+  obtain ⟨bl', s₁₈, hbl', k⟩ := bind_ok k
+  obtain ⟨th1', s₁₉, h1', k⟩ := bind_ok k
+  obtain ⟨br', s₂₀, hbr', k⟩ := bind_ok k
+  obtain ⟨th2', s₂₁, h2', k⟩ := bind_ok k
+  obtain ⟨hs₂₁, e₂₁, t2', t0'⟩ :=
+    legacy_half hs₁₁ hnb tRAb hsidei' hsk' hx' h0' hd₁' hd₂' hbl' h1' hbr' h2'
+  obtain ⟨thm', s₂₂, hmp', k⟩ := bind_ok k
+  obtain ⟨hs₂₂, e₂₂, tmp'⟩ := ruleEqMp_rel hs₂₁ (hnb.mono e₂₁) t2' t0' hmp'
+  obtain ⟨repAbs, s₂₃, hsym, k⟩ := bind_ok k
+  obtain ⟨hs₂₃, e₂₃, tRA'⟩ := ruleSym_rel hs₂₂ (hnb.mono (e₂₁.trans e₂₂)) tmp' hsym
+  obtain ⟨hp, hse⟩ := pure_ok k
+  subst hp hse
+  have ec := (e₂₁.trans e₂₂).trans e₂₃
+  have eall := eb.trans ec
+  exact ⟨hs₂₃, ea.trans eall, TyProvOk.mono eall hprov, CProvOk.mono eall habsP,
+    CProvOk.mono eall hrepP, tAR'.mono ec, tRA'⟩
+
 end PanZk.HolMeta
