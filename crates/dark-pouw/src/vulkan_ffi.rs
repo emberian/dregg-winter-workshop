@@ -472,6 +472,7 @@ type FnResetFences = unsafe extern "C" fn(Handle, u32, *const U64Handle) -> i32;
 type FnWaitForFences = unsafe extern "C" fn(Handle, u32, *const U64Handle, u32, u64) -> i32;
 type FnQueueSubmit = unsafe extern "C" fn(Handle, u32, *const SubmitInfo, U64Handle) -> i32;
 type FnDeviceWaitIdle = unsafe extern "C" fn(Handle) -> i32;
+type FnResetDescriptorPool = unsafe extern "C" fn(Handle, U64Handle, u32) -> i32;
 type FnCreateQueryPool = unsafe extern "C" fn(Handle, *const QueryPoolCreateInfo, *const c_void, *mut U64Handle) -> i32;
 type FnDestroyQueryPool = unsafe extern "C" fn(Handle, U64Handle, *const c_void);
 type FnCmdResetQueryPool = unsafe extern "C" fn(Handle, U64Handle, u32, u32);
@@ -519,6 +520,7 @@ struct DeviceFns {
     wait_for_fences: FnWaitForFences,
     queue_submit: FnQueueSubmit,
     device_wait_idle: FnDeviceWaitIdle,
+    reset_descriptor_pool: FnResetDescriptorPool,
     create_query_pool: FnCreateQueryPool,
     destroy_query_pool: FnDestroyQueryPool,
     cmd_reset_query_pool: FnCmdResetQueryPool,
@@ -589,9 +591,10 @@ struct Pipe {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PipeId(usize);
 
-/// Descriptor sets the pool can hold; [`VkCompute::run`] caches one per distinct `(pipeline, buffers)`.
+/// Descriptor sets of the pool behind [`VkCompute::run`], which caches one per distinct `(pipeline, buffers)`.
+/// When the pool is full, pending work is submitted, the pool is reset and the cache emptied.
 const MAX_SETS: u32 = 4096;
-const MAX_DESCRIPTORS: u32 = 32768;
+const MAX_DESCRIPTORS: u32 = 16 * MAX_SETS;
 
 /// Loaded library, device, and its compute pipelines.
 pub struct VkCompute {
@@ -603,7 +606,11 @@ pub struct VkCompute {
     mem_props: MemoryProperties,
     f: DeviceFns,
     pipes: Vec<Pipe>,
+    /// Pool of the set [`Self::bind`] writes (pipeline 0), never reset.
     dpool: U64Handle,
+    /// Pool of the sets [`Self::run`] caches, and how many it has handed out since its last reset.
+    rpool: U64Handle,
+    rpool_used: u32,
     /// The set [`Self::bind`] writes for pipeline 0.
     dset: U64Handle,
     /// Sets of [`Self::run`], by pipeline and bound buffer handles.
@@ -842,6 +849,8 @@ impl VkCompute {
             f,
             pipes: Vec::new(),
             dpool: 0,
+            rpool: 0,
+            rpool_used: 0,
             dset: 0,
             sets: std::collections::HashMap::new(),
             cpool: 0,
@@ -916,6 +925,7 @@ impl VkCompute {
             wait_for_fences: dfn!(g, d, "vkWaitForFences"),
             queue_submit: dfn!(g, d, "vkQueueSubmit"),
             device_wait_idle: dfn!(g, d, "vkDeviceWaitIdle"),
+            reset_descriptor_pool: dfn!(g, d, "vkResetDescriptorPool"),
             create_query_pool: dfn!(g, d, "vkCreateQueryPool"),
             destroy_query_pool: dfn!(g, d, "vkDestroyQueryPool"),
             cmd_reset_query_pool: dfn!(g, d, "vkCmdResetQueryPool"),
@@ -1010,7 +1020,10 @@ impl VkCompute {
             pool_size_count: 1,
             p_pool_sizes: &ps,
         };
-        check("vkCreateDescriptorPool", unsafe { (self.f.create_descriptor_pool)(d, &dpci, null(), &mut self.dpool) })?;
+        check("vkCreateDescriptorPool", unsafe { (self.f.create_descriptor_pool)(d, &dpci, null(), &mut self.rpool) })?;
+        let ps0 = DescriptorPoolSize { ty: DESC_STORAGE_BUFFER, descriptor_count: 64 };
+        let dpci0 = DescriptorPoolCreateInfo { max_sets: 1, p_pool_sizes: &ps0, ..dpci };
+        check("vkCreateDescriptorPool", unsafe { (self.f.create_descriptor_pool)(d, &dpci0, null(), &mut self.dpool) })?;
         let cpi = CommandPoolCreateInfo {
             s_type: ST_COMMAND_POOL_CREATE_INFO,
             p_next: null(),
@@ -1032,10 +1045,14 @@ impl VkCompute {
     }
 
     fn alloc_set(&self, pipe: PipeId) -> Result<U64Handle, String> {
+        self.alloc_set_in(self.dpool, pipe)
+    }
+
+    fn alloc_set_in(&self, pool: U64Handle, pipe: PipeId) -> Result<U64Handle, String> {
         let dsai = DescriptorSetAllocateInfo {
             s_type: ST_DESCRIPTOR_SET_ALLOCATE_INFO,
             p_next: null(),
-            descriptor_pool: self.dpool,
+            descriptor_pool: pool,
             descriptor_set_count: 1,
             p_set_layouts: &self.pipes[pipe.0].dsl,
         };
@@ -1124,8 +1141,8 @@ impl VkCompute {
             // A buffer that pending work may still use must not be destroyed.
             panic!("submitting recorded work before freeing a buffer: {e}");
         }
-        // Cached sets that name this buffer are dropped from the cache (their pool slots are reclaimed only
-        // when the device is destroyed, hence the `MAX_SETS` budget check in `run`).
+        // Cached sets that name this buffer are dropped from the cache; their pool slots come back when `run`
+        // resets the pool.
         self.sets.retain(|(_, key), _| !key.contains(&b.buf));
         unsafe {
             (self.f.destroy_buffer)(self.device, b.buf, null());
@@ -1307,7 +1324,15 @@ impl VkCompute {
         let dset = match self.sets.get(&key) {
             Some(&s) => s,
             None => {
-                let s = self.alloc_set(pipe)?;
+                if self.rpool_used == MAX_SETS {
+                    // Recorded commands still name sets of this pool.
+                    self.flush()?;
+                    check("vkResetDescriptorPool", unsafe { (self.f.reset_descriptor_pool)(self.device, self.rpool, 0) })?;
+                    self.sets.clear();
+                    self.rpool_used = 0;
+                }
+                let s = self.alloc_set_in(self.rpool, pipe)?;
+                self.rpool_used += 1;
                 self.write_set(s, bufs);
                 self.sets.insert(key, s);
                 s
@@ -1436,6 +1461,9 @@ impl Drop for VkCompute {
                 }
                 if self.cpool != 0 {
                     (self.f.destroy_command_pool)(d, self.cpool, null());
+                }
+                if self.rpool != 0 {
+                    (self.f.destroy_descriptor_pool)(d, self.rpool, null());
                 }
                 if self.dpool != 0 {
                     (self.f.destroy_descriptor_pool)(d, self.dpool, null());
