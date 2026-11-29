@@ -299,8 +299,10 @@ theorem p256EcdsaCfg_pre : p256EcdsaCfg.Pre where
 
 /-- **`p256_ecdsa` is sound.** A satisfying assignment of the descriptor `p256_ecdsa.dsig.cbor`
 is emitted from, whose public columns hold the 13-bit limbs of a key `(qx, qy)` (on every row of
-`ec`, and on `key`) and of a digest `e` (on `fin`), yields a signature `(r, s)` that FIPS 186-5
-ECDSA verification over P-256 accepts for `e` under `(qx, qy)`. -/
+`ec`, and on `key`) and of a digest `e` (on `fin`), yields a signature `(r, s)` that
+`ecdsaP256Verify`, the transcription of FIPS 186-5 §6.4.2 in `P256/Spec`, accepts for `e` under
+`(qx, qy)`. Key validation there is "on the curve, coordinates below `p`"; that such a point has
+order `n` (cofactor 1) is not proved here. -/
 theorem p256Ecdsa_sound (pub w : TableAssignment) (h : Sat p256EcdsaDescriptor pub w) (qx qy e : Nat)
     (hqx : qx < 2 ^ 256) (hqy : qy < 2 ^ 256) (he : e < 2 ^ 256)
     (hpec : ∀ r < 512, PubNum pub "ec" "qx" 8192 20 r qx ∧ PubNum pub "ec" "qy" 8192 20 r qy)
