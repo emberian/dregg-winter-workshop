@@ -21,8 +21,9 @@ weakened version would accept. Everything else is **OPEN**.
 `notes/crosspollinated-dark-matrix-hss-vfhe.md` from a power-of-two `W^κ + 1` to the index-7 Gaussian-period subring
 `C_127^(7)` (`deg_W = 18`, conductor `127`, `n_Y` = the next power of two `≥ max(d, 256)`, `gcd(2 n_Y, 127) = 1`, `N_sec = 18 n_Y ≥ 4,608`).
 In `validation/src/custody.rs` the ring enters only through the two slot tables `C127_OMEGA_D27` and
-`C127_OMEGA_P61` (the period basis evaluated at the 18 split primes over `Z_{2^27}` and `F_p61`; both split
-completely because `2` has order `7` mod `127` and `127 | p61 - 1`).
+`C127_OMEGA_P61` (the period basis evaluated at the 18 embeddings over `Z_{2^27}` and `F_p61`). `2` splits completely in the
+degree-18 field because the field is the fixed field of `<2>` (`2` has order `7` mod `127`), and `p61` splits
+completely because `p61 ≡ 1 (mod 127)`.
 
 - Test `custody::gate_tests::c127_tables_are_the_conductor_127_period_ring` (`76d0481`): rebuilds the period
   basis `η_w(σ_l) = Σ_{h ∈ <2>} ω^{g^{l+w} h}` from a primitive 127th root of unity `ω ∈ F_p61` and a generator
@@ -98,14 +99,19 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
    longer be kept idle, so the headline rows are being measured on `bb2` (32-core EPYC) instead:
    `validation/measure.py` with `HFHSS_CASES=headline HFHSS_BOX=bb2` (`41f9907`, `f2974b8`, `e677a54` and the review fixes after them). Both
    binaries report, through `buildinfo`, how they were compiled: the rustc argv cargo resolved (recorded by
-   `validation/build.rs` from `CARGO_ENCODED_RUSTFLAGS`), the effective `-C target-cpu` (the last one wins, in any of
-   its spellings), the compiled-in target features, the profile's opt-level, whether debug assertions are on, and
-   `rustc -V` of the compiler cargo invoked. `measure.py` refuses the run unless the two binaries agree, the effective
-   target CPU is `native`, the compiled-in features equal this host's `rustc --print cfg -C target-cpu=native` set
-   (over the features `buildinfo` probes), opt-level is 3 without debug assertions, and the compiler is the
-   recorded one. It refuses to merge rows from a different machine, compiler, WAL filesystem, build or case set,
-   and discards contested samples. Result files are self-asserted; they are not signed. `HFHSS_BOX` is a label;
-   the CPU model string and CPU count are recorded beside it.
+   `validation/build.rs` from `CARGO_ENCODED_RUSTFLAGS`), the effective `-C target-cpu` (the last one, in the
+   `-C x`, `-Cx`, `--codegen x` and `--codegen=x` spellings), any argv token that overrides codegen behind the
+   profile (`opt-level`, `debug-assertions`, `overflow-checks`, `target-feature`, or an `@argfile`), the
+   compiled-in target features, the profile's opt-level and debug setting, whether debug assertions are on, and
+   `rustc -V` of the compiler cargo invoked. `measure.py` refuses the run unless the two binaries agree, the
+   effective target CPU is literally `native` (an explicit `znver4` with the same features is refused too), no
+   codegen override is present, the compiled-in features equal the `rustc +1.99.1 --print cfg -C
+   target-cpu=native` set of the measured host (over the probed features), the profile is opt-level 3 without
+   debug info or debug assertions, and the compiler is `rustc +1.99.1`. Arguments passed after `cargo rustc --`
+   never reach the build script, so builds for measurement go through `cargo build` with `RUSTFLAGS`. It refuses
+   to merge rows from a different machine, compiler, WAL filesystem, build or case set, and discards contested
+   samples. Result files are self-asserted; they are not signed. `HFHSS_BOX` is a label;
+   the CPU model string and the affinity-mask size are recorded beside it.
 2. The `66.5 s/step` reference is an earlier single-server prototype (`dark_gdn_continual.rs`, Apple M2 Max). It is
    not in this repository and was never re-measured, so every "speedup vs `66.5 s`" divides an `i9-12900` number by
    an external number from another machine.
