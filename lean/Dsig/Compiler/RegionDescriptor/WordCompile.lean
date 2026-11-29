@@ -4,12 +4,13 @@ import Dsig.Compiler.RegionDescriptor.Compile
 /-! # `Dsig.Compiler.RegionDescriptor.WordCompile` — regions to a word-level descriptor
 
 `compileRegionW r` is the word descriptor of `r : Region a b`: one row per input word, two
-constant rows (`0` and `1`), one row per `add`, `sub`, `ltu`, constant and `gamma` output, two
-rows per `eq`/`ne` (a difference and a zero test), and one public copy row per output word.
+constant rows (`0` and `1`), one row per `add`, `sub`, `ltu`, `mul`, `and`, `or`, `xor`, constant
+and `gamma` output, two rows per `eq`/`ne` (a difference and a zero test) and per shift by
+`0 < k < 64` (the constant `2^k` or `2^(64 − k)` and a product row), no row for a shift by `0`
+or by `64` or more, and one public copy row per output word.
 
-`Region.WordBackendOk` names what this backend lowers: `IsWord` regions whose `prim`s are
-`add`, `sub`, `ltu`, `eq` or `ne`. Outside it (`mul`, `and`, `or`, `xor`, `shl`, `lsr`) nothing
-is claimed, and `compileRegion` (the bit-gate backend) remains the total one.
+`Region.WordBackendOk` is what this backend lowers; every `BOp` is lowered, so it is `IsWord`
+(`Region.wordBackendOk_iff_isWord`).
 
 * `compileRegionW_sound`: a satisfying assignment for the statement of `ins` and `outs` forces
   `outs = r.eval ins`.
@@ -23,10 +24,8 @@ namespace Dsig.Compiler.PanCatenaWeld
 
 set_option autoImplicit false
 
-/-- The operations the word backend lowers. -/
-def BOp.WordOk : BOp → Prop
-  | .add | .sub | .ltu | .eq | .ne => True
-  | _ => False
+/-- The operations the word backend lowers: all of them. -/
+def BOp.WordOk : BOp → Prop := fun _ => True
 
 /-- Word regions whose primitive operations the word backend lowers. -/
 def Region.WordBackendOk : {a b : Nat} → Region a b → Prop
@@ -42,12 +41,10 @@ def Region.WordBackendOk : {a b : Nat} → Region a b → Prop
   | _, _, .lut _ => False
   | _, _, .optic _ _ => False
 
-def BOp.wordOkB : BOp → Bool
-  | .add | .sub | .ltu | .eq | .ne => true
-  | _ => false
+def BOp.wordOkB : BOp → Bool := fun _ => true
 
 theorem BOp.wordOkB_iff (op : BOp) : op.wordOkB = true ↔ op.WordOk := by
-  cases op <;> simp [BOp.wordOkB, BOp.WordOk]
+  simp [BOp.wordOkB, BOp.WordOk]
 
 /-- `WordBackendOk` as a computation, for an emitter choosing the backend. -/
 def Region.wordBackendOkB : {a b : Nat} → Region a b → Bool
@@ -83,6 +80,20 @@ theorem Region.wordBackendOkB_iff : ∀ {a b : Nat} (r : Region a b),
 
 instance {a b : Nat} (r : Region a b) : Decidable r.WordBackendOk :=
   decidable_of_iff _ (Region.wordBackendOkB_iff r)
+
+/-- The word backend lowers every word region. -/
+theorem Region.wordBackendOk_iff_isWord : ∀ {a b : Nat} (r : Region a b), r.WordBackendOk ↔ r.IsWord
+  | _, _, .prim _ => Iff.rfl
+  | _, _, .const _ => Iff.rfl
+  | _, _, .wire _ => Iff.rfl
+  | _, _, .seq f g => and_congr (wordBackendOk_iff_isWord f) (wordBackendOk_iff_isWord g)
+  | _, _, .par f g => and_congr (wordBackendOk_iff_isWord f) (wordBackendOk_iff_isWord g)
+  | _, _, .gamma t e => and_congr (wordBackendOk_iff_isWord t) (wordBackendOk_iff_isWord e)
+  | _, _, .theta _ body => wordBackendOk_iff_isWord body
+  | _, _, .matVec _ _ _ => Iff.rfl
+  | _, _, .hadamard _ => Iff.rfl
+  | _, _, .lut _ => Iff.rfl
+  | _, _, .optic _ _ => Iff.rfl
 
 end Dsig.Compiler.PanCatenaWeld
 
@@ -136,24 +147,64 @@ theorem eq_of_sub (a b : Nat) :
   simp only [evalBOp, W64]
   constructor <;> by_cases h : a % 18446744073709551616 = b % 18446744073709551616 <;> simp [h] <;> omega
 
-/-- The gates of one operation on two word wires. -/
+/-- The gates of one operation on two word wires. A shift by `0 < k < 64` multiplies by the
+constant `2^k` (`shl`, low word) or `2^(64 − k)` (`lsr`, high word of the 128-bit product); a
+shift by `0` is the operand and a shift by `64` or more is `0`. -/
 def wprimG (k : WConsts) : BOp → Nat → Nat → Ws → Nat × Ws
   | .add, x, y, gs => wgate (.add x y) gs
   | .sub, x, y, gs => wgate (.sub x y) gs
   | .ltu, x, y, gs => wgate (.ltu x y) gs
+  | .mul, x, y, gs => wgate (.mul x y) gs
+  | .and, x, y, gs => wgate (.and x y) gs
+  | .or, x, y, gs => wgate (.or x y) gs
+  | .xor, x, y, gs => wgate (.xor x y) gs
   | .eq, x, y, gs => let d := wgate (.sub x y) gs; wgate (.mux d.1 k.zero k.one) d.2
   | .ne, x, y, gs => let d := wgate (.sub x y) gs; wgate (.mux d.1 k.one k.zero) d.2
-  | _, x, _, gs => (x, gs)
+  | .shl n, x, _, gs =>
+    if n = 0 then (x, gs) else if 64 ≤ n then (k.zero, gs)
+    else let c := wgate (.const (2 ^ n)) gs; wgate (.mul x c.1) c.2
+  | .lsr n, x, _, gs =>
+    if n = 0 then (x, gs) else if 64 ≤ n then (k.zero, gs)
+    else let c := wgate (.const (2 ^ (64 - n))) gs; wgate (.mulh x c.1) c.2
 
 def wprimCost : BOp → Nat
-  | .add | .sub | .ltu => 1
-  | .eq | .ne => 2
-  | _ => 0
+  | .add | .sub | .ltu | .mul | .and | .or | .xor => 1
+  | .eq | .ne | .shl _ | .lsr _ => 2
 
-theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) (hop : op.WordOk)
+theorem shl_val (a n : Nat) (ha : a < W64) (h0 : n ≠ 0) (h64 : n < 64) :
+    evalBOp .mul a (2 ^ n % W64) = evalBOp (.shl n) a 0 := by
+  have : 2 ^ n < W64 := Nat.pow_lt_pow_right (a := 2) (by decide) h64
+  simp only [evalBOp, Nat.mod_eq_of_lt this]
+
+theorem lsr_val (a n : Nat) (ha : a < W64) (h0 : n ≠ 0) (h64 : n < 64) :
+    mulHi a (2 ^ (64 - n) % W64) = evalBOp (.lsr n) a 0 := by
+  have h1 : 2 ^ (64 - n) < W64 := Nat.pow_lt_pow_right (a := 2) (by decide) (show 64 - n < 64 by omega)
+  have hW : W64 = 2 ^ n * 2 ^ (64 - n) := by
+    rw [← Nat.pow_add, show n + (64 - n) = 64 by omega]; rfl
+  simp only [mulHi, evalBOp, Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt ha]
+  rw [hW, Nat.mul_div_mul_right _ _ (Nat.two_pow_pos _)]
+
+theorem shl_big (a n : Nat) (h64 : 64 ≤ n) : evalBOp (.shl n) a 0 = 0 := by
+  simp only [evalBOp, W64]
+  rw [show n = 64 + (n - 64) by omega, Nat.pow_add, Nat.mul_comm (2 ^ 64), ← Nat.mul_assoc]
+  exact Nat.mul_mod_left _ _
+
+theorem lsr_big (a n : Nat) (h64 : 64 ≤ n) : evalBOp (.lsr n) a 0 = 0 := by
+  simp only [evalBOp]
+  apply Nat.div_eq_of_lt
+  have : W64 ≤ 2 ^ n := by
+    show 2 ^ 64 ≤ 2 ^ n
+    exact Nat.pow_le_pow_right (by decide) h64
+  exact Nat.lt_of_lt_of_le (Nat.mod_lt _ (by decide)) this
+
+theorem wireR_lt {gs : Ws} {x a : Nat} (hx : WireR pin gs x a) : a < W64 := by
+  rw [← hx.2]; exact evalW_lt pin gs x
+
+theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) (_hop : op.WordOk)
     {x y a b : Nat} (hx : WireR pin gs x a) (hy : WireR pin gs y b) :
     WStep gs (wprimG k op x y gs).2 ∧ WireR pin (wprimG k op x y gs).2 (wprimG k op x y gs).1 (evalBOp op a b) ∧
       (wprimG k op x y gs).2.length ≤ gs.length + wprimCost op := by
+  have ha := wireR_lt hx
   have hsub := wgate2_spec (pin := pin) WGate.sub .sub (fun _ _ _ => rfl) (fun _ _ _ h1 h2 => ⟨h1, h2⟩)
     (fun _ _ => by simp) hx hy
   cases op with
@@ -166,6 +217,22 @@ theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) 
     obtain ⟨s, w⟩ := wgate2_spec (pin := pin) WGate.ltu .ltu (fun _ _ _ => rfl)
       (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) hx hy
     exact ⟨s, w, Nat.le_of_eq (wgate_length _ _)⟩
+  | mul =>
+    obtain ⟨s, w⟩ := wgate2_spec (pin := pin) WGate.mul .mul (fun _ _ _ => rfl)
+      (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) hx hy
+    exact ⟨s, w, Nat.le_of_eq (wgate_length _ _)⟩
+  | and =>
+    obtain ⟨s, w⟩ := wgate2_spec (pin := pin) WGate.and .and (fun _ _ _ => rfl)
+      (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) hx hy
+    exact ⟨s, w, Nat.le_of_eq (wgate_length _ _)⟩
+  | or =>
+    obtain ⟨s, w⟩ := wgate2_spec (pin := pin) WGate.or .or (fun _ _ _ => rfl)
+      (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) hx hy
+    exact ⟨s, w, Nat.le_of_eq (wgate_length _ _)⟩
+  | xor =>
+    obtain ⟨s, w⟩ := wgate2_spec (pin := pin) WGate.xor .xor (fun _ _ _ => rfl)
+      (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) hx hy
+    exact ⟨s, w, Nat.le_of_eq (wgate_length _ _)⟩
   | eq =>
     obtain ⟨s1, w1⟩ := hsub
     obtain ⟨s2, w2⟩ := wmux_spec w1 (hk.1.mono s1) (hk.2.mono s1)
@@ -174,12 +241,50 @@ theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) 
     obtain ⟨s1, w1⟩ := hsub
     obtain ⟨s2, w2⟩ := wmux_spec w1 (hk.2.mono s1) (hk.1.mono s1)
     exact ⟨s1.trans s2, w2.cast (eq_of_sub a b).2, by simp only [wprimG, wgate_length, wprimCost]; omega⟩
-  | mul => exact hop.elim
-  | and => exact hop.elim
-  | or => exact hop.elim
-  | xor => exact hop.elim
-  | shl n => exact hop.elim
-  | lsr n => exact hop.elim
+  | shl n =>
+    have hb : evalBOp (.shl n) a b = evalBOp (.shl n) a 0 := rfl
+    rw [hb]
+    by_cases h0 : n = 0
+    · subst h0
+      simp only [wprimG, ↓reduceIte]
+      refine ⟨WStep.refl gs, hx.cast ?_, by simp [wprimCost]⟩
+      simp only [evalBOp, Nat.pow_zero, Nat.mul_one, Nat.mod_eq_of_lt ha]
+    · by_cases h64 : 64 ≤ n
+      · simp only [wprimG, h0, h64, ↓reduceIte]
+        exact ⟨WStep.refl gs, hk.1.cast (shl_big a n h64).symm, by simp [wprimCost]⟩
+      · simp only [wprimG, h0, h64, ↓reduceIte]
+        have sc := wgate_step (g := .const (2 ^ n)) (gs := gs) trivial (by simp)
+        have wc := (wgate_wireR pin (.const (2 ^ n)) gs)
+        obtain ⟨s2, w2⟩ := wgate2_spec (pin := pin) WGate.mul .mul (fun _ _ _ => rfl)
+          (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) (hx.mono sc) wc
+        refine ⟨sc.trans s2, w2.cast (shl_val a n ha h0 (by omega)), ?_⟩
+        simp only [wgate_length, wprimCost]; omega
+  | lsr n =>
+    have hb : evalBOp (.lsr n) a b = evalBOp (.lsr n) a 0 := rfl
+    rw [hb]
+    by_cases h0 : n = 0
+    · subst h0
+      simp only [wprimG, ↓reduceIte]
+      refine ⟨WStep.refl gs, hx.cast ?_, by simp [wprimCost]⟩
+      simp only [evalBOp, Nat.pow_zero, Nat.div_one, Nat.mod_eq_of_lt ha]
+    · by_cases h64 : 64 ≤ n
+      · simp only [wprimG, h0, h64, ↓reduceIte]
+        exact ⟨WStep.refl gs, hk.1.cast (lsr_big a n h64).symm, by simp [wprimCost]⟩
+      · simp only [wprimG, h0, h64, ↓reduceIte]
+        have sc := wgate_step (g := .const (2 ^ (64 - n))) (gs := gs) trivial (by simp)
+        have wc := (wgate_wireR pin (.const (2 ^ (64 - n))) gs)
+        have hm : ∀ (x y : Nat) (acc : List Nat), (WGate.mulh x y).val pin acc = mulHi (acc.getD x 0) (acc.getD y 0) :=
+          fun _ _ _ => rfl
+        have s2 := wgate_step (g := .mulh x (wgate (.const (2 ^ (64 - n))) gs).1)
+          (gs := (wgate (.const (2 ^ (64 - n))) gs).2) ⟨(hx.mono sc).1, wc.1⟩ (by simp)
+        have w2 := wgate_wireR pin (.mulh x (wgate (.const (2 ^ (64 - n))) gs).1) (wgate (.const (2 ^ (64 - n))) gs).2
+        refine ⟨sc.trans s2, w2.cast ?_, ?_⟩
+        · rw [hm]
+          show mulHi (wv pin (wgate (.const (2 ^ (64 - n))) gs).2 x)
+            (wv pin (wgate (.const (2 ^ (64 - n))) gs).2 (wgate (.const (2 ^ (64 - n))) gs).1) = _
+          rw [(hx.mono sc).2, wc.2]
+          exact lsr_val a n ha h0 (by omega)
+        · simp only [wgate_length, wprimCost]; omega
 
 /-- `if c ≠ 0 then t else e` on each of `m` word wires. -/
 def muxW (c : Nat) : (m : Nat) → WWires m → WWires m → Ws → WWires m × Ws
@@ -610,12 +715,8 @@ theorem compileRegionW_complete {a b : Nat} (r : Region a b) (hr : r.WordBackend
   have h5 : addRegion.eval addIns ⟨0, by decide⟩ = 5 := rfl
   exact absurd (show (6 : Nat) = 5 from h.trans h5) (by decide)
 
-/-- The operations not yet lowered by the word backend are outside `WordBackendOk`. -/
-#tooth tooth_word_backend_excludes :
-    ¬ (Region.prim .mul).WordBackendOk ∧ ¬ (Region.prim .and).WordBackendOk ∧
-    ¬ (Region.prim .or).WordBackendOk ∧ ¬ (Region.prim .xor).WordBackendOk ∧
-    ¬ (Region.prim (.shl 1)).WordBackendOk ∧ ¬ (Region.prim (.lsr 1)).WordBackendOk ∧
-    ¬ (Region.const W64).WordBackendOk :=
-  ⟨id, id, id, id, id, id, fun h => Nat.lt_irrefl _ h⟩
+/-- A constant that is not a word is outside `WordBackendOk`. -/
+#tooth tooth_word_backend_excludes_nonword_const : ¬ (Region.const W64).WordBackendOk :=
+  fun h => Nat.lt_irrefl _ h
 
 end Dsig.Compiler.RegionDescriptor

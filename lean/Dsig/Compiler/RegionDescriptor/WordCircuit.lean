@@ -4,7 +4,8 @@ import Dsig.Compiler.PanCatenaWeld
 
 The target of the word-level region lowering: a list of gates in which gate `r` defines wire `r`,
 a 64-bit word, from wires below `r`. `inp` wires read the public input (reduced modulo `2^64`),
-`add`, `sub` and `ltu` are `evalBOp`, and `mux z x y` is `x` when wire `z` is nonzero and `y`
+`add`, `sub`, `ltu`, `mul`, `and`, `or` and `xor` are `evalBOp`, `mulh` is the high word of the
+128-bit product (`mulHi`), and `mux z x y` is `x` when wire `z` is nonzero and `y`
 otherwise. Every wire value is below `W64` (`evalW_lt`). -/
 
 namespace Dsig.Compiler.RegionDescriptor
@@ -19,8 +20,23 @@ inductive WGate where
   | add (x y : Nat)
   | sub (x y : Nat)
   | ltu (x y : Nat)
+  | mul (x y : Nat)
+  | mulh (x y : Nat)
+  | and (x y : Nat)
+  | or (x y : Nat)
+  | xor (x y : Nat)
   | mux (z x y : Nat)
   deriving DecidableEq, Repr
+
+/-- The high 64 bits of the 128-bit product of two words. -/
+def mulHi (a b : Nat) : Nat := a % W64 * (b % W64) / W64
+
+theorem mulHi_lt (a b : Nat) : mulHi a b < W64 := by
+  unfold mulHi
+  have ha := Nat.mod_lt a (show 0 < W64 by decide)
+  have hb := Nat.mod_lt b (show 0 < W64 by decide)
+  have : a % W64 * (b % W64) < W64 * W64 := Nat.mul_lt_mul'' ha hb
+  exact (Nat.div_lt_iff_lt_mul (by decide)).mpr this
 
 /-- The value of a gate given the values `acc` of the wires before it. An `inp` gate at wire
 `r` reads `pin r`. -/
@@ -30,6 +46,11 @@ def WGate.val (pin : Nat → Nat) (acc : List Nat) : WGate → Nat
   | .add x y => evalBOp .add (acc.getD x 0) (acc.getD y 0)
   | .sub x y => evalBOp .sub (acc.getD x 0) (acc.getD y 0)
   | .ltu x y => evalBOp .ltu (acc.getD x 0) (acc.getD y 0)
+  | .mul x y => evalBOp .mul (acc.getD x 0) (acc.getD y 0)
+  | .mulh x y => mulHi (acc.getD x 0) (acc.getD y 0)
+  | .and x y => evalBOp .and (acc.getD x 0) (acc.getD y 0)
+  | .or x y => evalBOp .or (acc.getD x 0) (acc.getD y 0)
+  | .xor x y => evalBOp .xor (acc.getD x 0) (acc.getD y 0)
   | .mux z x y => if acc.getD z 0 ≠ 0 then acc.getD x 0 else acc.getD y 0
 
 /-- The values of all wires, in order. -/
@@ -39,7 +60,8 @@ def evalW (pin : Nat → Nat) (gs : List WGate) : List Nat :=
 /-- The operands of a gate at wire `r` are wires below `r`. -/
 def WGate.WFAt (r : Nat) : WGate → Prop
   | .inp | .const _ => True
-  | .add x y | .sub x y | .ltu x y => x < r ∧ y < r
+  | .add x y | .sub x y | .ltu x y | .mul x y | .mulh x y | .and x y | .or x y | .xor x y =>
+    x < r ∧ y < r
   | .mux z x y => z < r ∧ x < r ∧ y < r
 
 def WGatesWF (gs : List WGate) : Prop :=
@@ -134,6 +156,11 @@ theorem evalW_lt (pin : Nat → Nat) (gs : List WGate) (r : Nat) : (evalW pin gs
       | add x y => simp only [WGate.val]; exact evalBOp_lt _ _ _
       | sub x y => simp only [WGate.val]; exact evalBOp_lt _ _ _
       | ltu x y => simp only [WGate.val]; exact evalBOp_lt _ _ _
+      | mul x y => simp only [WGate.val]; exact evalBOp_lt _ _ _
+      | mulh x y => simp only [WGate.val]; exact mulHi_lt _ _
+      | and x y => simp only [WGate.val]; exact evalBOp_lt _ _ _
+      | or x y => simp only [WGate.val]; exact evalBOp_lt _ _ _
+      | xor x y => simp only [WGate.val]; exact evalBOp_lt _ _ _
       | mux z x y => simp only [WGate.val]; split <;> exact hop _
     · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [evalW_length]; omega)]
       decide
@@ -147,6 +174,11 @@ def WGate.valA (pin : Nat → Nat) (acc : Array Nat) : WGate → Nat
   | .add x y => evalBOp .add (acc[x]?.getD 0) (acc[y]?.getD 0)
   | .sub x y => evalBOp .sub (acc[x]?.getD 0) (acc[y]?.getD 0)
   | .ltu x y => evalBOp .ltu (acc[x]?.getD 0) (acc[y]?.getD 0)
+  | .mul x y => evalBOp .mul (acc[x]?.getD 0) (acc[y]?.getD 0)
+  | .mulh x y => mulHi (acc[x]?.getD 0) (acc[y]?.getD 0)
+  | .and x y => evalBOp .and (acc[x]?.getD 0) (acc[y]?.getD 0)
+  | .or x y => evalBOp .or (acc[x]?.getD 0) (acc[y]?.getD 0)
+  | .xor x y => evalBOp .xor (acc[x]?.getD 0) (acc[y]?.getD 0)
   | .mux z x y => if acc[z]?.getD 0 ≠ 0 then acc[x]?.getD 0 else acc[y]?.getD 0
 
 /-- `evalW` in one pass with constant-time wire reads. -/
