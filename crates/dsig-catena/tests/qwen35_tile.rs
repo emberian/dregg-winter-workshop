@@ -5,10 +5,11 @@ use dsig_catena::{CatenaError, CatenaProgram, catena_to_region, eval_u64, source
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_hypergraph::open_hypergraph::Sort;
-use dsig_hypergraph::pancake_catena_weld::{
-    ProofSpec, Region, Val, lower_region_to_circuit, prove_region, region_witness, verify_region,
-};
 use dsig_hypergraph::optic_shout::prove_optic_with_shout_from_wires;
+use dsig_hypergraph::pancake_catena_weld::{
+    ProofSpec, Region, Val, WeldError, lower_region_to_circuit, prove_region, region_witness,
+    verify_region,
+};
 use dsig_hypergraph::{prove_optic_with_shout, verify_optic_with_shout};
 
 use catena_lang::codegen::GpuDialect;
@@ -97,9 +98,27 @@ fn bf16_tile_dot_is_refused() {
         GpuDialect::Hip,
     )
     .unwrap();
+    // Upstream code generation does not lower it from an entry point, and its types are
+    // outside the `u64`/`bool` fragment: either is a refusal, not an approximation.
     match catena_to_region(&prog, "stdlib.qwen35.tile.dot") {
-        Err(CatenaError::Unsupported { .. }) => {}
+        Err(CatenaError::Unsupported { .. } | CatenaError::Definition(_)) => {}
         other => panic!("bf16 WMMA tile must be refused, got {other:?}"),
+    }
+}
+
+/// `stdlib.*` definitions are lowered by upstream code generation only at call sites, so each
+/// root gets a `dsig.entry.` wrapper; upstream lowered it, so the root's graph went through
+/// upstream operation dispatch and type binding.
+#[test]
+fn roots_are_lowered_by_upstream_codegen() {
+    let prog = tile();
+    for &k in U64_KERNELS {
+        assert!(prog.lowered_by_codegen(k), "{k}");
+        assert!(
+            prog.definition_names()
+                .contains(&format!("{}{k}", dsig_catena::ENTRY_PREFIX)),
+            "{k}"
+        );
     }
 }
 
@@ -179,7 +198,11 @@ fn division_by_zero_has_no_proof() {
         &mut Transcript::new(b"div0"),
         &mut XofRng::from_seed([1; 32]),
     );
-    assert!(r.is_err(), "a proof of 9 / 0 must not exist");
+    assert!(
+        matches!(&r, Err(WeldError::Witness(m)) if m == "division by zero"),
+        "a proof of 9 / 0 must not exist, and for that reason: {:?}",
+        r.err()
+    );
 }
 
 /// Tooth (tampered kernel): the source with the tile width changed from 16 to 8 still passes
@@ -367,4 +390,76 @@ fn forged_division_witness_is_rejected() {
         )
         .is_err()
     );
+}
+
+/// Every `u64` tile kernel proves on sample inputs, its proved outputs are the upstream
+/// semantics, and a wrong output is rejected.
+#[test]
+fn every_tile_kernel_proves_and_rejects_a_wrong_output() {
+    let prog = tile();
+    for &k in U64_KERNELS {
+        let region = catena_to_region(&prog, k).unwrap();
+        let n = region.inputs.len();
+        let args: Vec<u64> = [37u64, 5, 2].into_iter().take(n).collect();
+        let ins: Vec<Val> = args.iter().map(|&v| Val::W(v)).collect();
+        let spec = ProofSpec {
+            input_bits: vec![32; n],
+        };
+        let (outs, proof) = prove(&region, &spec, &ins);
+        let want = eval_u64(&prog, k, &args).unwrap();
+        assert_eq!(
+            outs.iter().map(|v| v.as_word()).collect::<Vec<_>>(),
+            want,
+            "{k}"
+        );
+        let vc = lower_region_to_circuit(&region, &spec).unwrap();
+        verify_region(
+            &vc,
+            &ins,
+            &outs,
+            &proof,
+            &mut Transcript::new(b"catena tile"),
+        )
+        .unwrap();
+        for j in 0..outs.len() {
+            let mut bad = outs.clone();
+            bad[j] = Val::W(outs[j].as_word() + 1);
+            assert!(
+                verify_region(
+                    &vc,
+                    &ins,
+                    &bad,
+                    &proof,
+                    &mut Transcript::new(b"catena tile")
+                )
+                .is_err(),
+                "{k}: output {j} + 1 must be rejected"
+            );
+        }
+    }
+}
+
+/// The statement holds only for inputs inside the declared widths, and the verifier enforces
+/// them: a 33-bit input to a 32-bit port is refused before any proof is read.
+#[test]
+fn inputs_wider_than_declared_are_refused() {
+    let prog = tile();
+    let region = catena_to_region(&prog, ROW).unwrap();
+    let spec = ProofSpec {
+        input_bits: vec![32, 32],
+    };
+    let ins = [Val::W(37), Val::W(5)];
+    let (outs, proof) = prove(&region, &spec, &ins);
+    let vc = lower_region_to_circuit(&region, &spec).unwrap();
+    let wide = [Val::W((1 << 32) + 37), Val::W(5)];
+    match verify_region(
+        &vc,
+        &wide,
+        &outs,
+        &proof,
+        &mut Transcript::new(b"catena tile"),
+    ) {
+        Err(WeldError::Port(m)) => assert_eq!(m, "public input 0 has the wrong type or width"),
+        other => panic!("a 33-bit input must be refused by the width check, got {other:?}"),
+    }
 }

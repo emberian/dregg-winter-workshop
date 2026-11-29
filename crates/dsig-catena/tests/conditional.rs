@@ -162,3 +162,27 @@ fn swapped_arms_are_rejected() {
         "the genuine circuit must reject the swapped-arm proof"
     );
 }
+
+/// `stdlib.models.memory.u64.max` (a `Gamma` on unsigned `<`): both orders prove, and the
+/// smaller operand is rejected as the result.
+#[test]
+fn u64_max_proves_and_rejects_the_minimum() {
+    let def = "stdlib.models.memory.u64.max";
+    let prog = CatenaProgram::compile(
+        sources::with_core_stdlib(&[sources::MEMORY_HEX, sources::NUMERIC_HEX]),
+        &[def],
+        GpuDialect::Hip,
+    )
+    .unwrap();
+    let region = catena_to_region(&prog, def).unwrap();
+    for (a, b) in [(3u64, 5u64), (5, 3), (4, 4)] {
+        let ins = w(&[a, b]);
+        let (outs, proof) = prove(&region, &ins);
+        assert_eq!(outs, w(&[a.max(b)]));
+        assert_eq!(eval_u64(&prog, def, &[a, b]).unwrap(), vec![a.max(b)]);
+        assert!(verify(&region, &ins, &outs, &proof));
+        if a != b {
+            assert!(!verify(&region, &ins, &w(&[a.min(b)]), &proof));
+        }
+    }
+}
