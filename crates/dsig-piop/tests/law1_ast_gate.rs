@@ -7,7 +7,7 @@
 //! recomputation. Rules see code with comments and string literals lexed out, so prose and test
 //! data do not trip code rules and code does not hide in strings.
 //!
-//! Two explicit file allowlists (no globs; every entry must exist and must actually need its
+//! Three explicit file allowlists (no globs; every entry must exist and must actually need its
 //! exemption, so adding a file is a visible, tested diff):
 //! * [`IR_HOME`]: the IR and its loader, the only place IR types are defined and constructed.
 //!   It is held to stricter rules instead: private fields, no public constructors, no
@@ -15,6 +15,9 @@
 //! * [`AUTHORING_ALLOWLIST`]: files that evaluate fixed polynomials as part of a generic
 //!   protocol: the descriptor interpreter's gate batching, and the fixed FIPS 202
 //!   `Keccak-f[1600]` coprocessor circuit. They are exempt only from the authoring rules.
+//! * [`FFI_TRANSMUTE_ALLOWLIST`]: the raw Vulkan dynamic loader, whose `dlsym` ABI requires
+//!   converting a data pointer to the function-pointer type named by the Vulkan registry. It is
+//!   exempt only from the `transmute` rule, not from descriptor-pin or IR-construction checks.
 
 use std::path::{Path, PathBuf};
 
@@ -26,6 +29,12 @@ const AUTHORING_ALLOWLIST: &[(&str, &str)] = &[
     ("dsig-keccak-gkr/src/layers.rs", "fixed FIPS 202 Keccak-f[1600] round layers of the GKR coprocessor"),
     ("dsig-piop/src/protocol.rs", "descriptor interpreter: batches descriptor gates, authors none"),
 ];
+
+/// Files whose platform ABI requires converting dynamic symbols to function pointers.
+const FFI_TRANSMUTE_ALLOWLIST: &[(&str, &str)] = &[(
+    "dsig-vulkan/src/ffi.rs",
+    "POSIX dlsym returns a data pointer; vkGetInstanceProcAddr must be converted to its registry-declared function-pointer type",
+)];
 
 /// This file: it holds planted violations as test data.
 const SELF: &str = "dsig-piop/tests/law1_ast_gate.rs";
@@ -240,10 +249,14 @@ fn preceding_doc(lines: &[Line], at: usize) -> String {
 
 /// Scan `(path relative to crates/, source)` pairs.
 pub fn scan(files: &[(String, String)]) -> Vec<Violation> {
-    scan_with(files, AUTHORING_ALLOWLIST.iter().map(|(p, _)| *p).collect::<Vec<_>>().as_slice())
+    scan_with(
+        files,
+        AUTHORING_ALLOWLIST.iter().map(|(p, _)| *p).collect::<Vec<_>>().as_slice(),
+        FFI_TRANSMUTE_ALLOWLIST.iter().map(|(p, _)| *p).collect::<Vec<_>>().as_slice(),
+    )
 }
 
-fn scan_with(files: &[(String, String)], allow: &[&str]) -> Vec<Violation> {
+fn scan_with(files: &[(String, String)], allow: &[&str], ffi_transmute_allow: &[&str]) -> Vec<Violation> {
     let ir = ir_types(files);
     let mut out = Vec::new();
     for (path, text) in files {
@@ -252,6 +265,7 @@ fn scan_with(files: &[(String, String)], allow: &[&str]) -> Vec<Violation> {
         }
         let home = IR_HOME.contains(&path.as_str());
         let authoring_ok = home || allow.contains(&path.as_str());
+        let transmute_ok = ffi_transmute_allow.contains(&path.as_str());
         let lines = lex(text);
         let mut flag = |line: usize, rule: &'static str| {
             let v = Violation { path: path.clone(), line: line + 1, rule };
@@ -310,7 +324,7 @@ fn scan_with(files: &[(String, String)], allow: &[&str]) -> Vec<Violation> {
                         flag(n, "ir-builder-impl");
                     }
                 }
-                if word == "transmute" {
+                if word == "transmute" && !transmute_ok {
                     flag(n, "transmute");
                 }
             }
@@ -464,15 +478,39 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
         assert!(p.ends_with(".rs") && !p.contains('*') && !p.contains(".."), "{p} is not an exact file path");
         assert!(files.iter().any(|(f, _)| f == p), "{p} does not exist");
     }
+    let mut ffi_paths: Vec<&str> = FFI_TRANSMUTE_ALLOWLIST.iter().map(|(p, _)| *p).collect();
+    let sorted = {
+        let mut s = ffi_paths.clone();
+        s.sort();
+        s.dedup();
+        s
+    };
+    assert_eq!(ffi_paths, sorted, "FFI allowlist must be sorted and duplicate-free");
+    for p in &ffi_paths {
+        assert!(p.ends_with(".rs") && !p.contains('*') && !p.contains(".."), "{p} is not an exact file path");
+        assert!(files.iter().any(|(f, _)| f == p), "{p} does not exist");
+    }
     // Remove each entry in turn: the tree must then fail on exactly that file, so no entry is
     // dead weight and none covers more than itself.
     for k in 0..paths.len() {
         let removed = paths.remove(k);
-        let v = scan_with(&files, &paths);
+        let v = scan_with(&files, &paths, &ffi_paths);
         assert!(!v.is_empty(), "{removed} is on the allowlist but needs no exemption");
         assert!(v.iter().all(|x| x.path == removed), "{removed} exemption hides others: {v:?}");
         paths.insert(k, removed);
     }
+    for k in 0..ffi_paths.len() {
+        let removed = ffi_paths.remove(k);
+        let v = scan_with(&files, &paths, &ffi_paths);
+        assert!(!v.is_empty(), "{removed} is on the FFI allowlist but needs no exemption");
+        assert!(v.iter().all(|x| x.path == removed && x.rule == "transmute"), "{removed} exemption hides others: {v:?}");
+        ffi_paths.insert(k, removed);
+    }
+    assert_eq!(
+        one("dsig-vulkan/src/ffi.rs", "use dsig_field::keccak::DOMAIN_DESCRIPTOR_DCBOR_PIN;"),
+        ["pin-recomputed"],
+        "the FFI exemption must not weaken descriptor-pin discipline"
+    );
 }
 
 fn one(path: &str, src: &str) -> Vec<&'static str> {
