@@ -44,6 +44,18 @@ calculator's `1 - sqrt rho (1 + j / 1024)`; the list and agreement bounds are th
 for `eta = sqrt rho * j / 1024`, with `rho^(3/2)` replaced by the smaller `rho * sLo`.
 -/
 
+-- OPEN: not covered by this file or by `WhirShipped`:
+--  * Reed-Solomon codes, the WHIR protocol and its compiled argument are not modelled; every
+--    bound on `Unmodelled.rbr`, `qrom`, `rom` rests on the named hypotheses.
+--  * `Regime::ChaiFan` (no call site selects it).
+--  * The sponge terms `qipm_sponge_collision_bits`, `qipm_sponge_preimage_bits` and
+--    `qrom_cpo_bits` of `schedule.rs` (used there in tests only).
+--  * Schedules for `n` outside `7..30`, fold factors other than the default, targets other than
+--    128 bits.
+--  * The shape conditions of `Schedule::from_plan` (final variables in `2..=8`, domain larger
+--    than the fold, two-adicity) and the proof-size bound.
+--  * Zero knowledge: the blinding cells and `ZK_OOD` are mirrored as data; hiding is not stated.
+
 namespace Dsig.ConcreteSecurity.Whir
 
 open Dsig.ConcreteSecurity

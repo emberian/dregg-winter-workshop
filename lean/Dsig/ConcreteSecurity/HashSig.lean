@@ -37,6 +37,16 @@ Reduction losses from the literature (the SPHINCS+ / WOTS+C security proofs) are
 transcribed: see `TweakableHashReduction`, whose loss is a parameter.
 -/
 
+-- OPEN: not covered by this file:
+--  * Signature schemes, adversaries and Keccak are not modelled. No theorem bounds a forgery
+--    probability except under `TweakableHashReduction`, whose loss is not instantiated.
+--  * The FORS statements are worst case per FORS key (`fors_covered_bits`) and a separate load
+--    bound (`fors_overload_bits`). They are not combined into one bound over signing and hash
+--    queries, and the average-case formula of the SPHINCS+ submission is not mechanised.
+--  * The quantum line is `QuantumSearchBound_HRS16`, a hypothesis.
+--  * The randomised message hashes, the PRFs, and multi-key attacks across public parameters.
+--  * QUASI: the coverage condition and the assignment error of `quasi.rs`.
+
 namespace Dsig.ConcreteSecurity
 
 /-! ## Generic counting levels -/
