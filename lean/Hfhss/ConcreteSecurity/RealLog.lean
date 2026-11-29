@@ -1,0 +1,339 @@
+/-!
+# Real-logarithm model and certified `log2` enclosures (`ConcreteSecurity/RealLog.lean`)
+
+The lattice cost models of `ConcreteSecurity/LatticeModel.lean` are functions of real numbers
+(`log2`, `2^x`, `π`, `e`). Lean core has no real numbers, so every statement is made over an arbitrary
+linearly ordered field `K` carrying a `RealLog K` structure:
+
+* `log2 : K → K`, additive on products of positives, monotone on positives, `log2 2 = 1`;
+* `exp2 : K → K`, positive, with `log2 (exp2 x) = x`;
+* constants `pi`, `e` with 15-digit rational enclosures.
+
+`(ℝ, Real.logb 2, (2 : ℝ) ^ ·, Real.pi, Real.exp 1)` satisfies these laws. No instance is constructed in
+this repository: a theorem `∀ K (R : RealLog K), …` is a statement about every such structure, and the
+concrete-security audit lists `RealLog` as a model assumption of every lattice bound.
+
+What is proved here, from those laws alone:
+
+1. `log2_lower` / `log2_upper`: `2^L ≤ a^M → L ≤ M · log2 a` and `a^M ≤ 2^U → M · log2 a ≤ U`.
+2. `log2Lo`, `log2Hi`: a repeated-squaring algorithm on naturals with outward rounding, and
+   `log2Lo_spec`, `log2Hi_spec`: `2^(log2Lo a) ≤ a^(2^40) ≤ 2^(log2Hi a)` for `a ≥ 1`. Hence
+   `log2_nat_encl`: `log2Lo a ≤ 2^40 · log2 a ≤ log2Hi a` in `K`.
+3. `Iv`: integer intervals at scale `2^40` with `Iv.Encl i x := i.lo ≤ 2^40 · x ≤ i.hi`, closed under
+   the linear operations the lattice checkers use.
+-/
+
+namespace Hfhss.ConcreteSecurity
+
+open Lean.Grind Std
+
+attribute [local instance] Semiring.natCast Ring.intCast
+set_option linter.unusedSectionVars false
+
+/-- The laws of `log2`, `2^x`, `π`, `e` that the lattice bounds use. -/
+structure RealLog (K : Type) [Field K] [LE K] [LT K] [IsLinearOrder K] [LawfulOrderLT K] [OrderedRing K] where
+  log2 : K → K
+  exp2 : K → K
+  log2_mul : ∀ x y : K, 0 < x → 0 < y → log2 (x * y) = log2 x + log2 y
+  log2_mono : ∀ x y : K, 0 < x → x ≤ y → log2 x ≤ log2 y
+  log2_two : log2 2 = 1
+  exp2_pos : ∀ x : K, 0 < exp2 x
+  log2_exp2 : ∀ x : K, log2 (exp2 x) = x
+  pi : K
+  e : K
+  pi_gt : ((3141592653589793 : Nat) : K) < ((1000000000000000 : Nat) : K) * pi
+  pi_lt : ((1000000000000000 : Nat) : K) * pi < ((3141592653589794 : Nat) : K)
+  e_gt : ((2718281828459045 : Nat) : K) < ((1000000000000000 : Nat) : K) * e
+  e_lt : ((1000000000000000 : Nat) : K) * e < ((2718281828459046 : Nat) : K)
+
+/-! ## 1. Power certificates for `log2` -/
+
+section Field
+
+variable {K : Type} [Field K] [LE K] [LT K] [IsLinearOrder K] [LawfulOrderLT K] [OrderedRing K]
+
+theorem pow_pos' {x : K} (hx : 0 < x) : ∀ n : Nat, 0 < x ^ n
+  | 0 => by rw [Semiring.pow_zero]; exact OrderedRing.zero_lt_one
+  | n + 1 => by rw [Semiring.pow_succ]; exact OrderedRing.mul_pos (pow_pos' hx n) hx
+
+theorem natCast_pos' {a : Nat} (ha : 0 < a) : (0 : K) < (a : K) :=
+  OrderedRing.pos_natCast_of_pos a ha
+
+theorem two_pos' : (0 : K) < 2 := by grind
+
+namespace RealLog
+
+variable (R : RealLog K)
+
+theorem log2_one : R.log2 1 = 0 := by
+  have h := R.log2_mul 1 1 OrderedRing.zero_lt_one OrderedRing.zero_lt_one
+  rw [Semiring.mul_one] at h
+  grind
+
+theorem log2_pow {x : K} (hx : 0 < x) : ∀ n : Nat, R.log2 (x ^ n) = (n : K) * R.log2 x
+  | 0 => by rw [Semiring.pow_zero, R.log2_one]; grind
+  | n + 1 => by
+    rw [Semiring.pow_succ, R.log2_mul _ _ (pow_pos' hx n) hx, log2_pow hx n, Semiring.natCast_succ]
+    grind
+
+theorem log2_two_pow (L : Nat) : R.log2 ((2 : K) ^ L) = (L : K) := by
+  rw [R.log2_pow two_pos', R.log2_two]; grind
+
+/-- `2^L ≤ a^M` certifies `L ≤ M · log2 a`. -/
+theorem log2_lower {a M L : Nat} (ha : 0 < a) (h : 2 ^ L ≤ a ^ M) :
+    (L : K) ≤ (M : K) * R.log2 (a : K) := by
+  have hc : ((2 ^ L : Nat) : K) ≤ ((a ^ M : Nat) : K) := OrderedRing.natCast_le_natCast_of_le _ _ h
+  rw [Semiring.natCast_pow, Semiring.natCast_pow] at hc
+  have h2 : ((2 : Nat) : K) = 2 := by grind
+  rw [h2] at hc
+  have := R.log2_mono _ _ (pow_pos' two_pos' L) hc
+  rwa [R.log2_two_pow, R.log2_pow (natCast_pos' ha)] at this
+
+/-- `a^M ≤ 2^U` certifies `M · log2 a ≤ U`. -/
+theorem log2_upper {a M U : Nat} (ha : 0 < a) (h : a ^ M ≤ 2 ^ U) :
+    (M : K) * R.log2 (a : K) ≤ (U : K) := by
+  have hc : ((a ^ M : Nat) : K) ≤ ((2 ^ U : Nat) : K) := OrderedRing.natCast_le_natCast_of_le _ _ h
+  rw [Semiring.natCast_pow, Semiring.natCast_pow] at hc
+  have h2 : ((2 : Nat) : K) = 2 := by grind
+  rw [h2] at hc
+  have := R.log2_mono _ _ (pow_pos' (natCast_pos' ha) M) hc
+  rwa [R.log2_two_pow, R.log2_pow (natCast_pos' ha)] at this
+
+end RealLog
+
+end Field
+
+/-! ## 2. Repeated squaring with outward rounding
+
+State `(m, e)`: mantissa `m` at scale `2^p` and binary exponent `e`. The lower track maintains
+`m · 2^e ≤ X · 2^p`, the upper track `X · 2^p ≤ m · 2^e`, where `X` is squared at every step. -/
+
+namespace Log2Cert
+
+theorem sq_lo {m a X b t : Nat} (hb : 0 < b) (h : m * a ≤ X * b) (ht : t * b ≤ m * m) :
+    t * (a * a) ≤ X * X * b := by
+  apply Nat.le_of_mul_le_mul_right _ hb
+  calc t * (a * a) * b = (t * b) * (a * a) := by ac_rfl
+    _ ≤ (m * m) * (a * a) := Nat.mul_le_mul_right _ ht
+    _ = (m * a) * (m * a) := by ac_rfl
+    _ ≤ (X * b) * (X * b) := Nat.mul_le_mul h h
+    _ = X * X * b * b := by ac_rfl
+
+theorem sq_hi {m a X b t : Nat} (hb : 0 < b) (h : X * b ≤ m * a) (ht : m * m ≤ t * b) :
+    X * X * b ≤ t * (a * a) := by
+  apply Nat.le_of_mul_le_mul_right _ hb
+  calc X * X * b * b = (X * b) * (X * b) := by ac_rfl
+    _ ≤ (m * a) * (m * a) := Nat.mul_le_mul h h
+    _ = (m * m) * (a * a) := by ac_rfl
+    _ ≤ (t * b) * (a * a) := Nat.mul_le_mul_right _ ht
+    _ = t * (a * a) * b := by ac_rfl
+
+/-- `⌈x / y⌉`. -/
+def cdiv (x y : Nat) : Nat := (x + (y - 1)) / y
+
+theorem le_cdiv_mul (x : Nat) {y : Nat} (hy : 0 < y) : x ≤ cdiv x y * y := by
+  unfold cdiv
+  have h1 := Nat.div_add_mod (x + (y - 1)) y
+  have h2 := Nat.mod_lt (x + (y - 1)) hy
+  have h3 : (x + (y - 1)) / y * y = y * ((x + (y - 1)) / y) := Nat.mul_comm _ _
+  omega
+
+def stepLo (p : Nat) (s : Nat × Nat) : Nat × Nat :=
+  let t := (s.1 * s.1) / 2 ^ p
+  if 2 ^ (p + 1) ≤ t then (t / 2, 2 * s.2 + 1) else (t, 2 * s.2)
+
+def stepHi (p : Nat) (s : Nat × Nat) : Nat × Nat :=
+  let t := cdiv (s.1 * s.1) (2 ^ p)
+  if 2 ^ (p + 1) < t then (cdiv t 2, 2 * s.2 + 1) else (t, 2 * s.2)
+
+def LoInv (p X : Nat) (s : Nat × Nat) : Prop := s.1 * 2 ^ s.2 ≤ X * 2 ^ p
+def HiInv (p X : Nat) (s : Nat × Nat) : Prop := X * 2 ^ p ≤ s.1 * 2 ^ s.2
+
+theorem two_pow_double (e : Nat) : 2 ^ (2 * e) = 2 ^ e * 2 ^ e := by
+  rw [Nat.two_mul, Nat.pow_add]
+
+theorem stepLo_inv {p X : Nat} {s : Nat × Nat} (h : LoInv p X s) : LoInv p (X * X) (stepLo p s) := by
+  have hb : 0 < 2 ^ p := Nat.pow_pos (by decide)
+  have ht : (s.1 * s.1) / 2 ^ p * 2 ^ p ≤ s.1 * s.1 := Nat.div_mul_le_self _ _
+  have key := sq_lo hb h ht
+  unfold stepLo LoInv
+  simp only
+  split
+  · show (s.1 * s.1) / 2 ^ p / 2 * 2 ^ (2 * s.2 + 1) ≤ X * X * 2 ^ p
+    rw [Nat.pow_succ, two_pow_double]
+    have h2 : (s.1 * s.1) / 2 ^ p / 2 * 2 ≤ (s.1 * s.1) / 2 ^ p := Nat.div_mul_le_self _ _
+    calc (s.1 * s.1) / 2 ^ p / 2 * (2 ^ s.2 * 2 ^ s.2 * 2)
+        = ((s.1 * s.1) / 2 ^ p / 2 * 2) * (2 ^ s.2 * 2 ^ s.2) := by ac_rfl
+      _ ≤ (s.1 * s.1) / 2 ^ p * (2 ^ s.2 * 2 ^ s.2) := Nat.mul_le_mul_right _ h2
+      _ ≤ X * X * 2 ^ p := key
+  · show (s.1 * s.1) / 2 ^ p * 2 ^ (2 * s.2) ≤ X * X * 2 ^ p
+    rw [two_pow_double]; exact key
+
+theorem stepHi_inv {p X : Nat} {s : Nat × Nat} (h : HiInv p X s) : HiInv p (X * X) (stepHi p s) := by
+  have hb : 0 < 2 ^ p := Nat.pow_pos (by decide)
+  have ht : s.1 * s.1 ≤ cdiv (s.1 * s.1) (2 ^ p) * 2 ^ p := le_cdiv_mul _ hb
+  have key := sq_hi hb h ht
+  unfold stepHi HiInv
+  simp only
+  split
+  · show X * X * 2 ^ p ≤ cdiv (cdiv (s.1 * s.1) (2 ^ p)) 2 * 2 ^ (2 * s.2 + 1)
+    rw [Nat.pow_succ, two_pow_double]
+    have h2 : cdiv (s.1 * s.1) (2 ^ p) ≤ cdiv (cdiv (s.1 * s.1) (2 ^ p)) 2 * 2 := le_cdiv_mul _ (by decide)
+    calc X * X * 2 ^ p ≤ cdiv (s.1 * s.1) (2 ^ p) * (2 ^ s.2 * 2 ^ s.2) := key
+      _ ≤ (cdiv (cdiv (s.1 * s.1) (2 ^ p)) 2 * 2) * (2 ^ s.2 * 2 ^ s.2) := Nat.mul_le_mul_right _ h2
+      _ = cdiv (cdiv (s.1 * s.1) (2 ^ p)) 2 * (2 ^ s.2 * 2 ^ s.2 * 2) := by ac_rfl
+  · show X * X * 2 ^ p ≤ cdiv (s.1 * s.1) (2 ^ p) * 2 ^ (2 * s.2)
+    rw [two_pow_double]; exact key
+
+def iter (f : Nat × Nat → Nat × Nat) : Nat → Nat × Nat → Nat × Nat
+  | 0, s => s
+  | k + 1, s => iter f k (f s)
+
+theorem pow_two_pow_succ (X k : Nat) : X ^ 2 ^ (k + 1) = (X * X) ^ 2 ^ k := by
+  rw [Nat.pow_succ, Nat.mul_comm, Nat.pow_mul, Nat.pow_two]
+
+theorem iterLo_inv {p : Nat} : ∀ (k X : Nat) (s : Nat × Nat), LoInv p X s →
+    LoInv p (X ^ 2 ^ k) (iter (stepLo p) k s)
+  | 0, X, s, h => by simpa [iter] using h
+  | k + 1, X, s, h => by
+    rw [pow_two_pow_succ]; exact iterLo_inv k (X * X) _ (stepLo_inv h)
+
+theorem iterHi_inv {p : Nat} : ∀ (k X : Nat) (s : Nat × Nat), HiInv p X s →
+    HiInv p (X ^ 2 ^ k) (iter (stepHi p) k s)
+  | 0, X, s, h => by simpa [iter] using h
+  | k + 1, X, s, h => by
+    rw [pow_two_pow_succ]; exact iterHi_inv k (X * X) _ (stepHi_inv h)
+
+/-- Lower bound for `2^k · log2 a` at mantissa precision `p`. -/
+def lo (k p a : Nat) : Nat :=
+  let s := iter (stepLo p) k ((a * 2 ^ p) / 2 ^ a.log2, a.log2)
+  if 2 ^ p ≤ s.1 then s.2 else 0
+
+/-- Upper bound for `2^k · log2 a` at mantissa precision `p`. -/
+def hi (k p a : Nat) : Nat :=
+  let s := iter (stepHi p) k (cdiv (a * 2 ^ p) (2 ^ a.log2), a.log2)
+  if s.1 ≤ 2 ^ (p + 1) then s.2 + 1 else s.2 + s.1
+
+theorem lo_spec (k p : Nat) {a : Nat} (ha : 0 < a) : 2 ^ lo k p a ≤ a ^ 2 ^ k := by
+  have h0 : LoInv p a ((a * 2 ^ p) / 2 ^ a.log2, a.log2) := Nat.div_mul_le_self _ _
+  have h := iterLo_inv k a _ h0
+  unfold lo
+  simp only
+  split
+  · rename_i hm
+    unfold LoInv at h
+    have hb : 0 < 2 ^ p := Nat.pow_pos (by decide)
+    apply Nat.le_of_mul_le_mul_left _ hb
+    calc 2 ^ p * 2 ^ _ ≤ _ * 2 ^ _ := Nat.mul_le_mul_right _ hm
+      _ ≤ a ^ 2 ^ k * 2 ^ p := h
+      _ = 2 ^ p * a ^ 2 ^ k := Nat.mul_comm _ _
+  · exact Nat.pow_pos ha
+
+theorem hi_spec (k p : Nat) {a : Nat} : a ^ 2 ^ k ≤ 2 ^ hi k p a := by
+  have h0 : HiInv p a (cdiv (a * 2 ^ p) (2 ^ a.log2), a.log2) := le_cdiv_mul _ (Nat.pow_pos (by decide))
+  have h := iterHi_inv k a _ h0
+  unfold hi
+  simp only
+  unfold HiInv at h
+  have hb : 0 < 2 ^ p := Nat.pow_pos (by decide)
+  apply Nat.le_of_mul_le_mul_right _ hb
+  split
+  · rename_i hm
+    calc a ^ 2 ^ k * 2 ^ p ≤ _ * 2 ^ _ := h
+      _ ≤ 2 ^ (p + 1) * 2 ^ _ := Nat.mul_le_mul_right _ hm
+      _ = 2 ^ (_ + 1) * 2 ^ p := by rw [Nat.pow_succ, Nat.pow_succ]; ac_rfl
+  · calc a ^ 2 ^ k * 2 ^ p ≤ _ * 2 ^ _ := h
+      _ ≤ 2 ^ _ * 2 ^ _ := Nat.mul_le_mul_right _ (Nat.le_of_lt Nat.lt_two_pow_self)
+      _ ≤ 2 ^ (_ + _) * 2 ^ p := by
+        rw [Nat.pow_add, Nat.mul_comm (2 ^ _) (2 ^ _)]; exact Nat.le_mul_of_pos_right _ hb
+
+end Log2Cert
+
+/-- Fixed-point scale exponent: enclosures are of `2^40 · x`. -/
+def scaleBits : Nat := 40
+
+/-- Fixed-point scale `2^40`. -/
+def scale : Nat := 2 ^ scaleBits
+
+/-- Mantissa precision of the squaring loop. -/
+def mantBits : Nat := 100
+
+/-- `log2Lo a ≤ 2^40 · log2 a`. -/
+def log2Lo (a : Nat) : Nat := Log2Cert.lo scaleBits mantBits a
+
+/-- `2^40 · log2 a ≤ log2Hi a`. -/
+def log2Hi (a : Nat) : Nat := Log2Cert.hi scaleBits mantBits a
+
+theorem log2Lo_spec {a : Nat} (ha : 0 < a) : 2 ^ log2Lo a ≤ a ^ scale := Log2Cert.lo_spec _ _ ha
+
+theorem log2Hi_spec (a : Nat) : a ^ scale ≤ 2 ^ log2Hi a := Log2Cert.hi_spec _ _
+
+/-! ## 3. Intervals at scale `2^40` -/
+
+/-- An integer interval `[lo, hi]` enclosing `2^40 · x`. -/
+structure Iv where
+  lo : Int
+  hi : Int
+  deriving DecidableEq, Repr
+
+namespace Iv
+
+def add (a b : Iv) : Iv := ⟨a.lo + b.lo, a.hi + b.hi⟩
+def neg (a : Iv) : Iv := ⟨-a.hi, -a.lo⟩
+def sub (a b : Iv) : Iv := ⟨a.lo - b.hi, a.hi - b.lo⟩
+/-- Multiplication by a natural number. -/
+def smul (c : Nat) (a : Iv) : Iv := ⟨c * a.lo, c * a.hi⟩
+/-- The integer constant `c`. -/
+def const (c : Int) : Iv := ⟨c * scale, c * scale⟩
+/-- `log2 a` for a natural `a ≥ 1`. -/
+def log2 (a : Nat) : Iv := ⟨log2Lo a, log2Hi a⟩
+
+end Iv
+
+section Field
+
+variable {K : Type} [Field K] [LE K] [LT K] [IsLinearOrder K] [LawfulOrderLT K] [OrderedRing K]
+
+/-- `i` encloses `2^40 · x`. -/
+def Iv.Encl (i : Iv) (x : K) : Prop := (i.lo : K) ≤ (scale : K) * x ∧ (scale : K) * x ≤ (i.hi : K)
+
+namespace Iv.Encl
+
+theorem add {a b : Iv} {x y : K} (ha : a.Encl x) (hb : b.Encl y) : (a.add b).Encl (x + y) := by
+  unfold Iv.Encl Iv.add at *
+  simp only [Ring.intCast_add]
+  grind
+
+theorem neg {a : Iv} {x : K} (ha : a.Encl x) : a.neg.Encl (-x) := by
+  unfold Iv.Encl Iv.neg at *
+  simp only [Ring.intCast_neg]
+  grind
+
+theorem sub {a b : Iv} {x y : K} (ha : a.Encl x) (hb : b.Encl y) : (a.sub b).Encl (x - y) := by
+  unfold Iv.Encl Iv.sub at *
+  simp only [Ring.intCast_sub]
+  grind
+
+theorem smul (c : Nat) {a : Iv} {x : K} (ha : a.Encl x) : (a.smul c).Encl ((c : K) * x) := by
+  unfold Iv.Encl Iv.smul at *
+  simp only [Ring.intCast_mul, Ring.intCast_natCast]
+  have hc : (0 : K) ≤ (c : K) := OrderedRing.natCast_nonneg
+  have h1 := OrderedRing.mul_le_mul_of_nonneg_left ha.1 hc
+  have h2 := OrderedRing.mul_le_mul_of_nonneg_left ha.2 hc
+  constructor <;> grind
+
+theorem const (c : Int) : (Iv.const c).Encl ((c : K)) := by
+  unfold Iv.Encl Iv.const
+  simp only [Ring.intCast_mul, Ring.intCast_natCast]
+  constructor <;> grind
+
+theorem log2 (R : RealLog K) {a : Nat} (ha : 0 < a) : (Iv.log2 a).Encl (R.log2 (a : K)) := by
+  unfold Iv.Encl Iv.log2
+  simp only [Ring.intCast_natCast]
+  exact ⟨R.log2_lower ha (log2Lo_spec ha), R.log2_upper ha (log2Hi_spec a)⟩
+
+end Iv.Encl
+
+end Field
+
+end Hfhss.ConcreteSecurity
