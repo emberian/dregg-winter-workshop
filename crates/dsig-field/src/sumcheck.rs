@@ -136,17 +136,41 @@ pub fn line_round_evals<F: Field>(
     work_len: usize,
     line: &(impl Fn(&[F], &[F], &mut [F], &mut [F]) + Sync),
 ) -> Vec<F> {
-    assert!(degree >= 1 && !tables.is_empty());
-    let k = tables.len();
-    par::fold_range(
+    assert!(!tables.is_empty());
+    line_round_evals_by(
         tables[0].len() / 2,
-        1,
-        || (vec![F::ZERO; degree + 1], vec![F::ZERO; k], vec![F::ZERO; k], vec![F::ZERO; work_len]),
-        |(mut acc, mut lo, mut step, mut work), j| {
+        tables.len(),
+        degree,
+        work_len,
+        &|j, lo, step| {
             for (i, tab) in tables.iter().enumerate() {
                 lo[i] = tab[2 * j];
                 step[i] = tab[2 * j + 1] - lo[i];
             }
+        },
+        line,
+    )
+}
+
+/// [`line_round_evals`] over `pairs` pairs of `k` tables that the caller reads itself:
+/// `gather(j, lo, step)` writes `T_i[2j]` into `lo[i]` and `T_i[2j+1] - T_i[2j]` into `step[i]`.
+/// The tables may then live in a smaller field, or be shared with other data, and are lifted pair
+/// by pair instead of all at once.
+pub fn line_round_evals_by<F: Field>(
+    pairs: usize,
+    k: usize,
+    degree: usize,
+    work_len: usize,
+    gather: &(impl Fn(usize, &mut [F], &mut [F]) + Sync),
+    line: &(impl Fn(&[F], &[F], &mut [F], &mut [F]) + Sync),
+) -> Vec<F> {
+    assert!(degree >= 1 && k > 0);
+    par::fold_range(
+        pairs,
+        1,
+        || (vec![F::ZERO; degree + 1], vec![F::ZERO; k], vec![F::ZERO; k], vec![F::ZERO; work_len]),
+        |(mut acc, mut lo, mut step, mut work), j| {
+            gather(j, &mut lo, &mut step);
             line(&lo, &step, &mut acc, &mut work);
             (acc, lo, step, work)
         },
