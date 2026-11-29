@@ -178,6 +178,7 @@ pub fn verify(
 // last round `y_{n-1}` is summed over `{0, 1}`, where the vanishing factor is zero, so those
 // rounds see the multilinear `V_m~`; the last round has degree 5.
 
+use dsig_binfield::zk_masks::{self, MaskBank, MaskLayout, SparseQuery};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
 
 /// The prover's fresh masks: per layer `m = 1..=prod_vars`, the sumcheck mask and `(a_m, b_m, c_m)`.
@@ -199,6 +200,54 @@ impl ZkGkrMasks {
         let lde = (0..prod_vars).map(|_| [sample(), sample(), sample()]).collect();
         Self { sumcheck, lde }
     }
+}
+
+/// Where [`ZkGkrMasks`] live in a [`MaskBank`]: per layer the sumcheck mask, then `(a, b, c)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkGkrLayout {
+    pub sumcheck: Vec<MaskLayout>,
+    pub lde: Vec<usize>,
+}
+
+/// The layout both parties derive from the shape, starting at bank slot `start`; returns it and
+/// the next free slot.
+pub fn zk_gkr_layout(start: usize, batch_vars: usize, prod_vars: usize) -> (ZkGkrLayout, usize) {
+    let mut next = start;
+    let (mut sumcheck, mut lde) = (Vec::with_capacity(prod_vars), Vec::with_capacity(prod_vars));
+    for m in 1..=prod_vars {
+        let (layout, after) = MaskLayout::at(next, &zk_layer_degrees(batch_vars, m));
+        sumcheck.push(layout);
+        lde.push(after);
+        next = after + 3;
+    }
+    (ZkGkrLayout { sumcheck, lde }, next)
+}
+
+impl ZkGkrMasks {
+    /// Store the masks in `bank` in the order of [`zk_gkr_layout`].
+    pub fn push_into(&self, bank: &mut MaskBank) -> ZkGkrLayout {
+        let mut sumcheck = Vec::with_capacity(self.lde.len());
+        let mut lde = Vec::with_capacity(self.lde.len());
+        for (mask, r) in self.sumcheck.iter().zip(&self.lde) {
+            sumcheck.push(bank.push_mask(mask));
+            lde.push(bank.push(r));
+        }
+        ZkGkrLayout { sumcheck, lde }
+    }
+}
+
+/// `R_m(u, v) = value` as a query on the bank.
+pub fn lde_query(layout: &ZkGkrLayout, m: usize, u: BinExt, v: BinExt, value: BinExt) -> SparseQuery {
+    let at = layout.lde[m];
+    SparseQuery { terms: vec![(at, BinExt::ONE), (at + 1, u), (at + 2, v)], value }
+}
+
+/// Every mask opening of a [`verify_zk`] run as queries on the bank.
+pub fn zk_gkr_queries(layout: &ZkGkrLayout, q: &ZkGkrQueries) -> Vec<SparseQuery> {
+    let mut out: Vec<SparseQuery> =
+        layout.sumcheck.iter().zip(&q.sumcheck).flat_map(|(l, mq)| zk_masks::sumcheck_queries(l, mq)).collect();
+    out.extend(q.lde.iter().map(|&(m, u, v, val)| lde_query(layout, m, u, v, val)));
+    out
 }
 
 /// `R(x_0, w) = a + b x_0 + c w`.
@@ -627,5 +676,44 @@ mod tests {
         for k in 0..4 {
             assert!(chi(&hist[0][k], &hist[1][k]) < 37.7, "statistic {k} differs");
         }
+    }
+
+    /// The full binding: masks committed in one hiding commitment before the GKR, every mask
+    /// opening (plus the leaf mask `R_d` at a caller point) discharged by one zero-knowledge
+    /// opening. A prover that runs the GKR with masks other than the committed ones passes
+    /// `verify_zk` and is rejected by the opening.
+    #[test]
+    fn zk_gkr_with_committed_masks() {
+        use dsig_binfield::zk_pcs;
+        let (bv, pv) = (3, 4);
+        let l = leaves(1 << (bv + pv), 31);
+        let run = |committed: &ZkGkrMasks, used: &ZkGkrMasks| {
+            let mut bank = MaskBank::new();
+            let layout = committed.push_into(&mut bank);
+            let (vlayout, used_slots) = zk_gkr_layout(0, bv, pv);
+            assert_eq!(layout, vlayout);
+            assert_eq!(used_slots, bank.values.len());
+            let pcs = zk_pcs::ZkPcsParams::qrom_128(12).unwrap();
+            let (com, state) = zk_pcs::commit(&pcs, &bank.message(12), ext_rng(3));
+            let mut tp = BinTranscript::new(b"gp");
+            tp.absorb_digest(b"masks", &com.root);
+            let (out, proof, leaf) = prove_zk(l.clone(), None, bv, pv, used, b"t", &mut tp);
+            // The caller's leaf reduction would open R_d at its own point; a fixed point stands in.
+            let (u, v) = (BinExt::ONE + BinExt::ONE.square(), leaf.point[0]);
+            let rd = lde_mask_eval(used.lde[pv - 1], u, v);
+            let mut tv = BinTranscript::new(b"gp");
+            tv.absorb_digest(b"masks", &com.root);
+            let (vleaf, q) = verify_zk(&out, bv, pv, b"t", &proof, &mut tv).expect("the GKR itself accepts");
+            assert_eq!(vleaf, leaf);
+            let mut sparse = zk_gkr_queries(&vlayout, &q);
+            sparse.push(lde_query(&vlayout, pv - 1, u, v, rd));
+            let dense = zk_masks::dense_queries(&sparse, 12);
+            let pproof = zk_pcs::open(state, &dense, &mut tp).unwrap();
+            zk_pcs::verify(&pcs, &com, &dense, &pproof, &mut tv)
+        };
+        let honest = ZkGkrMasks::random(bv, pv, ext_rng(40));
+        assert_eq!(run(&honest, &honest), Ok(()));
+        let other = ZkGkrMasks::random(bv, pv, ext_rng(41));
+        assert!(run(&honest, &other).is_err(), "masks other than the committed ones");
     }
 }
