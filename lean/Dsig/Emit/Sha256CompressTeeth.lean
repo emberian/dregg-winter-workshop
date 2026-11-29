@@ -10,7 +10,8 @@ An executable witness generator for `sha256CompressDescriptor` and evaluated che
 * the honest witness satisfies the descriptor, and its public `hout` is the FIPS digest;
 * three tampered witnesses, each consistent with everything except one constraint family, are
   rejected by the descriptor and accepted by the descriptor with that family removed, and each
-  carries a public `hout` that is not the compression of its block:
+  carries a public `hout` that is not the compression of its block: the `round_a` and `round_e`
+  gates (a round row that pushes a wrong `a` or `e`),
   the `sched` gate (a schedule word that breaks the recurrence), the `sha_sched` bus (a `wm7`
   that is not the word seven rows back), the `sha_state` bus (working variables that do not
   continue the previous row).
@@ -28,6 +29,8 @@ structure Tamper where
   state : Nat → Vector UInt32 8 → Vector UInt32 8 := fun _ s => s
   w : Nat → UInt32 → UInt32 := fun _ x => x
   wm7 : Nat → UInt32 → UInt32 := fun _ x => x
+  /-- A rewrite of the working variables a round row pushes, before `state` sees them. -/
+  next : Nat → Vector UInt32 8 → Vector UInt32 8 := fun _ s => s
 
 structure Row where
   s : Vector UInt32 8
@@ -36,6 +39,8 @@ structure Row where
   wm7 : UInt32
   wm15 : UInt32
   wm16 : UInt32
+  /-- The working variables this row pushes. -/
+  nxt : Vector UInt32 8
 
 /-- Rows `0 .. 63` and the working variables entering row `64`. Every row satisfies its own
 gates; the tampers only break what links rows. -/
@@ -50,8 +55,9 @@ def buildRows (hin : Vector UInt32 8) (m : Vector UInt32 16) (tp : Tamper) :
     let wm15 := back 15
     let wm16 := back 16
     let w := if h : t < 16 then m[t] else tp.w t (smallSigma1 wm2 + wm7 + smallSigma0 wm15 + wm16)
-    rows := rows.push { s, w, wm2, wm7, wm15, wm16 }
-    s := tp.state (t + 1) (roundStep s (UInt32.ofNat (shaK.getD t 0)) w)
+    let nxt := tp.next t (roundStep s (UInt32.ofNat (shaK.getD t 0)) w)
+    rows := rows.push { s, w, wm2, wm7, wm15, wm16, nxt }
+    s := tp.state (t + 1) nxt
   return (rows, s)
 
 def bitOf (x : UInt32) (j : Nat) : Nat := (x.toNat >>> j) % 2
@@ -79,7 +85,7 @@ def columns (hin : Vector UInt32 8) (m : Vector UInt32 16) (tp : Tamper) :
     for j in [0:32] do
       cols := cols.insert (bitCol name j) (col fun r => bitOf (f r) j)
   let next := fun (r : Nat) => match rows[r]? with
-    | some row => roundStep row.s (UInt32.ofNat (shaK.getD r 0)) row.w
+    | some row => row.nxt
     | none => Vector.replicate 8 0
   cols := cols.insert "d" (col fun r => if live r then (stateAt r)[3].toNat else 0)
   cols := cols.insert "h" (col fun r => if live r then (stateAt r)[7].toNat else 0)
@@ -160,5 +166,24 @@ def badChain := assignment shaH0 abcBlock
 #guard !accepts sha256CompressDescriptor badChain.1
 #guard accepts (withoutBus "sha_state") badChain.1
 #guard badChain.2 != sha256Compress shaH0 abcBlock
+
+/-- Row 30 pushes an `a` that is not `T1 + T2`; everything after continues from it, so the
+buses and every other gate hold. -/
+def badRoundA := assignment shaH0 abcBlock
+  { next := fun t s => if t = 30 then s.set 0 (flipLow s[0]) else s }
+
+#guard !accepts sha256CompressDescriptor badRoundA.1
+#guard accepts (withoutGate "round_a") badRoundA.1
+#guard badRoundA.2 != sha256Compress shaH0 abcBlock
+
+/-- Row 30 pushes `e + 1` and `a + 1`: `e` is not `d + T1`, and `a` moves with it, since
+`round_a` reads `enew + 2^32 ce` as the unreduced `d + T1`. Only `round_e` sees it. (Neither
+word wraps on this block, so the carries stay the honest ones.) -/
+def badRoundE := assignment shaH0 abcBlock
+  { next := fun t s => if t = 30 then (s.set 4 (s[4] + 1)).set 0 (s[0] + 1) else s }
+
+#guard !accepts sha256CompressDescriptor badRoundE.1
+#guard accepts (withoutGate "round_e") badRoundE.1
+#guard badRoundE.2 != sha256Compress shaH0 abcBlock
 
 end Dsig.Emit.RealCrypto.Teeth
