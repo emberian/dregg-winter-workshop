@@ -193,6 +193,9 @@ structure CheckOptions where
   /-- Skip the free-variable side-condition of `absThm`. Used only to show
   that the real side-condition is what rejects a bad article. -/
   weakAbs : Bool := false
+  /-- Accept any application of a constant named `=` as an equation. Used
+  only to show that the type check in `destEq` is what rejects a bad article. -/
+  weakEq : Bool := false
 
 inductive Token where
   | num (n : Int)
@@ -316,6 +319,15 @@ def isEqConst (t : Term) : Bool :=
   | .const name .undef _ => name == eqName
   | _ => false
 
+def isBoolTy (ty : HolType) : Bool :=
+  match ty.kind with
+  | .op name .undef [] => name == boolName
+  | _ => false
+
+/-- A constant named `=` can be given any type by `constTerm`. Only at a type
+`α → α → bool` is it equality, so the two sides must have one type and the
+application must be boolean. Without the check, `appThm` turns two such
+applications into a real equation. -/
 def destEq (t : Term) : M (Term × Term) := fun s =>
   match destApp t s with
   | .error e s => .error e s
@@ -323,7 +335,10 @@ def destEq (t : Term) : M (Term × Term) := fun s =>
     match destApp f s with
     | .error e s => .error e s
     | .ok (eq, l) s =>
-      if isEqConst eq then .ok (l, r) s else .error "not an equality" s
+      if !isEqConst eq then .error "not an equality" s
+      else if !s.options.weakEq && (l.typeOf.id != r.typeOf.id || !isBoolTy t.typeOf) then
+        .error "not an equality: the constant = is not at an equality type" s
+      else .ok (l, r) s
 
 def mkEq (l r : Term) : M Term := fun s =>
   if l.typeOf.id != r.typeOf.id then .error "eq: side types differ" s
