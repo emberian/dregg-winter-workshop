@@ -234,8 +234,10 @@ independent uniform prover coins, the IOP of §2.1 is perfect honest-verifier ze
 - *Seed expansion [model]:* Deriving prover coins via `cSHAKE256("QSAG.ZKHEM2.COINS.SEED/v1", ...)`
   and `SeedStream("QSAG.ZKHEM2.COINS/v1", key)` adds a standard PRG/ROM seed-guessing hybrid
   ($t P / 2^{256}$ classical, $2 t \sqrt{P / 2^{256}}$ quantum).
-- *Fiat–Shamir zero knowledge:* Classical programmable-ROM simulation incurs programming loss
-  $\le M(t + M)/2^{399}$ across $M$ programmed oracle inputs. **[open]** Quantum adaptive
+- *Fiat–Shamir zero knowledge **[open]**:* Classical programmable-ROM simulation is expected to incur
+  programming loss $\le M(t + M)/2^{399}$ across $M$ programmed oracle inputs; neither this document
+  nor the Lean proves it, and the Lean simulators above are honest-verifier coin bijections for the
+  interactive view only. **[open]** Quantum adaptive
   Fiat–Shamir reprogramming and malicious-verifier interactive ZK are not claimed.
 
 ### 2.3 Knowledge Soundness (`[DKT26]` Theorem 5.12 & Schedule Table)
@@ -371,7 +373,8 @@ Verification time is dominated by work outside the Stage-0 queries.
   with an independent `tree_nonce` and mask polynomial $R_H$. `lookup_terms` charges RBR
   errors $((w - 1) L T l_0,\; (L + 2T + 1) l_0,\; \max(d, 5) l_0 l'_0) / |E|$ (replacing
   $L T$ by $T - 1$ when $L = 0$).
-- **Split-share collaborative opening (`QSAGZKS2`, `v2/pcs.rs`).**
+- **Split-share collaborative opening (`QSAGZKS2`, `v2/pcs.rs`) [open: the hiding claim below has no
+  proof here, no Lean statement and no test].**
   `ZkHemV2SplitProof` commits $c \in [1, 255]$ additive Stage-0 share trees
   ($Z = \sum_{p=1}^c Z^{(p)}$, $R = \sum_{p=1}^c R^{(p)}$), each with an independent
   32-byte `tree_nonce` and 32-byte per-leaf salts (`max_split_proof_bytes`). Whenever at
