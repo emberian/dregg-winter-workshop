@@ -98,6 +98,7 @@ import Dsig.Emit.Aes128GcmSound
 import Dsig.Emit.Aes128GcmTeeth
 import Dsig.Emit.Aes128GcmTeethLinks
 import Dsig.Emit.Aes128GcmTeethGates
+import Dsig.Emit.Aes128GcmTeethGhBool
 import Dsig.Emit.P256EcdsaDescriptor
 import Dsig.Emit.P256EcdsaSound
 import Dsig.Emit.P256.EcdsaKeyTeeth
@@ -114,6 +115,7 @@ import Dsig.Compiler.ProofcellCatena
 import Dsig.Compiler.LcnfToRvsdg
 import Dsig.Compiler.MultiBackendPiop
 import Dsig.Compiler.PanCatenaWeld
+import Dsig.Compiler.CatenaRegions
 import Dsig.Compiler.RegionDescriptor.Compile
 import Dsig.Compiler.RegionDescriptor.WordCompile
 import Dsig.Compiler.RegionDescriptor.WordTeeth

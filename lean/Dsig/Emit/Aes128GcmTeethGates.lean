@@ -21,6 +21,22 @@ namespace Dsig.Emit.Aes128Gcm.Teeth
 #guard toothOk { state := fun r p s => if r == 0 && p == "j" then flip0 s 9 else s }
   (withoutGate "j_in72") true
 
+/- `E_K(J0)` starts with the constant bit of `J0` (bit 0 of byte 15, `n = 120`) cleared. Only
+gate `j_in120` fails. -/
+#guard toothOk { state := fun r p s => if r == 0 && p == "j" then flip0 s 15 else s }
+  (withoutGate "j_in120") true
+
+/- `E_K(J0)` starts with a zero bit of the counter word set (bit 4 of byte 12, `n = 100`). Only
+gate `j_in100` fails. -/
+#guard toothOk
+  { state := fun r p s => if r == 0 && p == "j" then s.set 12 (s.getD 12 0 ^^^ 0x10) else s }
+  (withoutGate "j_in100") true
+
+/- GHASH row 140 produces `V` with GCM bit 1 flipped, one of the bits the reduction feeds
+(`v_0 ⊕ v_127`); later steps continue from it. Only gate `gh_vn0` fails. -/
+#guard toothOk { vOut := fun r v => if r == 140 then v.set 1 (!v.getD 1 false) else v }
+  (withoutGate "gh_vn0") true
+
 /- Round 2 of `E_K(0^128)` commits `d` with bit 0 of byte 5 flipped, and its output follows the
 MixColumns formula from that `d`. Only gate `h_d40` fails. -/
 #guard toothOk { dDelta := fun r p => if r == 2 && p == "h" then zeroBlock.set 5 1 else zeroBlock }
