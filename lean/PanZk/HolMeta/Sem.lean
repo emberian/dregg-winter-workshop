@@ -691,4 +691,115 @@ theorem tySubst_needs_op_inst :
   have : Nonempty Empty := hEq.symm ▸ (⟨()⟩ : Nonempty Unit)
   exact this.elim fun e => nomatch e
 
+/-!
+## defineConst
+
+The new constant denotes the value of its right-hand side. `name ≠ eqName`
+keeps primitive equality Lean equality. The right-hand side must not mention
+the new name; `defineConst_mentions_differs` is the case that check rejects.
+-/
+
+def mentions (comps : List String) : Term → Bool
+  | .mk _ (.const n _ _) => n.comps == comps
+  | .mk _ (.app f a _) => mentions comps f || mentions comps a
+  | .mk _ (.abs _ body _) => mentions comps body
+  | .mk _ _ => false
+
+open Classical in
+noncomputable def extendConst (M : Model) (name : OTName) (hne : name ≠ eqName)
+    (rhs : Term) (ty0 : HolType) (v : semTy M.var M.op ty0) : Model :=
+  let c (n : OTName) (prov : CProv) (ty : HolType) : semTy M.var M.op ty :=
+    if h : n = name ∧ prov = CProv.def rhs ∧ ty = ty0 then
+      h.2.2.symm ▸ v
+    else
+      M.const n prov ty
+  { var := M.var
+    op := M.op
+    fvar := M.fvar
+    const := c
+    eqStd := fun α iArr iArrB iBool => by
+      have hnot :
+          ¬ (eqName = name ∧ CProv.undef = CProv.def rhs ∧
+              arrowAt iArr α (arrowAt iArrB α (boolAt iBool)) = ty0) := by
+        intro hc
+        exact hne hc.1.symm
+      have hc :
+          c eqName .undef (arrowAt iArr α (arrowAt iArrB α (boolAt iBool))) =
+            M.const eqName .undef (arrowAt iArr α (arrowAt iArrB α (boolAt iBool))) := by
+        unfold c
+        rw [dite_eq_right hnot]
+      exact hc.trans (M.eqStd α iArr iArrB iBool) }
+
+open Classical in
+theorem extendConst_defines (M : Model) (name : OTName) (hne : name ≠ eqName)
+    (rhs : Term) (ty0 : HolType) (v : semTy M.var M.op ty0) :
+    (extendConst M name hne rhs ty0 v).const name (CProv.def rhs) ty0 = v := by
+  unfold extendConst
+  dsimp
+  exact ite_eq_left ⟨rfl, rfl, rfl⟩
+
+open Classical in
+theorem denote_extend_agree (M : Model) (name : OTName) (hne : name ≠ eqName)
+    (rhs : Term) (ty0 : HolType) (v : semTy M.var M.op ty0) :
+    {Γ : List HolType} → {t : Term} → {ty : HolType} →
+      (w : Wt Γ t ty) → (hm : mentions name.comps t = false) →
+      (ρ : Env M.var M.op Γ) →
+      denote (extendConst M name hne rhs ty0 v) ρ w = denote M ρ w
+  | _, _, _, .bvar _ _ _ _ _, _, _ => rfl
+  | _, _, _, .fvar _ _ _ _, _, _ => by
+    unfold extendConst denote
+    rfl
+  | _, _, _, .const _ n prov ty _, hm, _ => by
+    have hnot : ¬ (n = name ∧ prov = CProv.def rhs ∧ ty = ty0) := by
+      intro hc
+      rw [hc.1] at hm
+      simp [mentions] at hm
+    simp only [denote]
+    unfold extendConst
+    dsimp
+    rw [dite_eq_right hnot]
+  | _, _, _, .app _ _ _ _ _ _ _ wf wa, hm, ρ => by
+    simp [mentions, Bool.or_eq_false_iff] at hm
+    simp [denote]
+    rw [denote_extend_agree M name hne rhs ty0 v wf hm.1 ρ,
+      denote_extend_agree M name hne rhs ty0 v wa hm.2 ρ]
+  | _, _, _, .abs _ _ bty _ _ _ wb, hm, ρ => by
+    simp [mentions] at hm
+    funext x
+    simp [denote]
+    exact denote_extend_agree M name hne rhs ty0 v wb hm (envWith bty x ρ)
+termination_by _ _ _ w _ _ => sizeOf w
+
+open Classical
+
+theorem defineConst_equation (M : Model) (name : OTName) (hne : name ≠ eqName)
+    {rhs : Term} {ty0 : HolType} (wr : Wt [] rhs ty0)
+    (hm : mentions name.comps rhs = false) :
+    denote (Γ := []) (extendConst M name hne rhs ty0 (denote (Γ := []) M () wr)) ()
+      (wtSemEq (Wt.const [] name (CProv.def rhs) ty0 0) wr) := by
+  erw [denote_semEq]
+  have hdef := extendConst_defines M name hne rhs ty0 (denote (Γ := []) M () wr)
+  have hag := denote_extend_agree M name hne rhs ty0 (denote (Γ := []) M () wr) wr hm ()
+  have hred :
+      denote (Γ := []) (extendConst M name hne rhs ty0 (denote (Γ := []) M () wr)) ()
+          (Wt.const [] name (CProv.def rhs) ty0 0) =
+        (extendConst M name hne rhs ty0 (denote (Γ := []) M () wr)).const
+          name (CProv.def rhs) ty0 :=
+    rfl
+  exact (hred.trans hdef).trans hag.symm
+
+/-- A term that is the new constant does mention it, and its denotation
+moves when the old interpretation disagreed. Conservativity needs the
+mentions check. -/
+theorem defineConst_mentions_differs (M : Model) (name : OTName) (hne : name ≠ eqName)
+    (rhs : Term) (ty0 : HolType) (v : semTy M.var M.op ty0)
+    (hold : M.const name (CProv.def rhs) ty0 ≠ v) :
+    mentions name.comps (Term.mk 0 (.const name (CProv.def rhs) ty0)) = true ∧
+      (extendConst M name hne rhs ty0 v).const name (CProv.def rhs) ty0 ≠
+        M.const name (CProv.def rhs) ty0 := by
+  refine ⟨?_, ?_⟩
+  · simp [mentions]
+  · intro hEq
+    exact hold (hEq.symm.trans (extendConst_defines M name hne rhs ty0 v))
+
 end PanZk.HolMeta
