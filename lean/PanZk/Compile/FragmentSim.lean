@@ -553,13 +553,13 @@ holds, and `1 < -2^63` does not. -/
 
 def shl64Stmt : PStmt := .assign 0 (.bin (.shl 64) (.const 1) (.const 0))
 
-/-- Without `opOk`: `PanCatenaWeld` shifts by 64 to zero, and crepLang reports an error. -/
+/-- Without `opOk`: `PanCatenaWeld` shifts `1` by 64 to `0`, and crepLang reports an error. -/
 #tooth tooth_shift_64 :
     ¬ PureS 1 shl64Stmt ∧
-    (∃ s', evalPan 1 shl64Stmt zeroState = some s') ∧
+    (∃ s', evalPan 1 shl64Stmt zeroState = some s' ∧ s'.vars 0 = 0) ∧
     Crep.evaluate (embedStmt shl64Stmt) (toothState [(0, .Word 0)]) =
       .ok (some .Error, toothState [(0, .Word 0)]) := by
-  refine ⟨fun h => Nat.lt_irrefl 64 h.2.1, ⟨_, rfl⟩, ?_⟩
+  refine ⟨fun h => Nat.lt_irrefl 64 h.2.1, ⟨_, rfl, by decide⟩, ?_⟩
   simp [shl64Stmt, embedStmt, embedExp, evaluate_assign, Crep.eval, wordShift]
 
 def constStmt : PStmt := .assign 0 (.const 5)

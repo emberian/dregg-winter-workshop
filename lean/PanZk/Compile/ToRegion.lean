@@ -1403,12 +1403,10 @@ def signedLessWith (c : Cmp) : PureStmt (nPorts regionToothLayout + 0) :=
 statement leaves `x0 = 1`, and the region of the unsigned comparison leaves `0`. -/
 #tooth tooth_signed_less_as_unsigned :
     fragStmt regionToothLayout signedLess = signedLessWith .Less ∧
+    encode regionToothLayout (mexec regionToothLayout signedLess true ⟨[-1], [], 0, true⟩)
+        ⟨0, by decide⟩ = 1 ∧
     (wrap regionToothLayout 0 (lowerPanToRegion (signedLessWith .Lower))).eval
-        (encode regionToothLayout ⟨[-1], [], 0, true⟩) ≠
-      encode regionToothLayout (mexec regionToothLayout signedLess true ⟨[-1], [], 0, true⟩) :=
-  ⟨rfl, fun h => by
-    have := congrFun h ⟨0, by decide⟩
-    revert this
-    decide⟩
+        (encode regionToothLayout ⟨[-1], [], 0, true⟩) ⟨0, by decide⟩ = 0 :=
+  ⟨rfl, by decide, by decide⟩
 
 end PanZk.Compile

@@ -2,6 +2,7 @@ import PanZk.Compile.Recognize
 import PanZk.Compile.PortMap
 import PanZk.Compile.PanCorrect
 import PanZk.Compile.ProcCheck
+import PanZk.Compile.FragCheck
 import PanZk.Pancake.Check
 
 open PanZk.Pancake
@@ -39,21 +40,6 @@ lists dsig's `regionWitness` reads, so the file holds exactly the assignment tha
 /-- The Rust loader's bound on descriptor bytes. -/
 def maxDescriptorBytes : Nat := 1 <<< 20
 
-def expWF (L : Layout) : FExp → Bool
-  | .const _ => true
-  | .var i => decide (i < L.nvars)
-  | .load a => expWF L a
-  | .op _ a b | .mul a b | .cmp _ a b => expWF L a && expWF L b
-  | .shift _ a n => decide (n < 64) && expWF L a
-
-def stmtWF (L : Layout) : FStmt → Bool
-  | .skip => true
-  | .assign i e => decide (i < L.nvars) && expWF L e
-  | .store a v => expWF L a && expWF L v
-  | .seq a b => stmtWF L a && stmtWF L b
-  | .ite c t e => expWF L c && stmtWF L t && stmtWF L e
-  | .while _ c b => expWF L c && stmtWF L b
-
 def renderColumn (name : String) (values : List Nat) : String :=
   values.foldl (fun acc v => acc ++ " " ++ toString v) name
 
@@ -76,7 +62,11 @@ def regionArtifact {n : Nat} (name : String) (region : Region n n) (ins outs : F
   match validateDescriptor desc with
   | .error err => throw s!"descriptor schema error: {err}"
   | .ok () => pure ()
+  -- `decodeDescriptorBytes_encodeDescriptorBytes` proves the bytes decode to `desc` when the
+  -- CBOR is well formed; both are checked here.
   unless Dcbor.WF (encodeDescriptor desc) do throw "descriptor is not canonical CBOR"
+  unless decodeDescriptorBytes (encodeDescriptorBytes desc) == some desc do
+    throw "descriptor bytes do not decode to the descriptor"
   let (cbor, pin) := descriptorCborBytesAndPin desc
   if cbor.size > maxDescriptorBytes then
     throw s!"descriptor has {cbor.size} bytes, over the loader's {maxDescriptorBytes}"
@@ -106,7 +96,7 @@ def buildArtifact (name : String) (prog : Crep.Prog) (initial : CrepState)
   let some p := FStmt.ofCrep bound prog | throw "program is outside the compiled fragment"
   let some (base, sIn) := MSt.ofCrep initial | throw "initial state is outside the compiled fragment"
   let L := layoutOf base sIn
-  unless stmtWF L p do throw "program uses an undeclared variable or a shift of 64 or more"
+  unless p.wfB L do throw "program uses an undeclared variable or a shift of 64 or more"
   let (result, final) ← Crep.evaluate prog initial
   unless renderedCrepResult result == renderedCrepResult expectedResult do
     throw "evaluation result differs from the vector"
@@ -219,7 +209,7 @@ def run (check : Bool) (outDir : String) (files : List String) : IO UInt32 := do
         | .ok (.panEval name prog initial result final) =>
           unless ← emitOne check outDir name (buildPanArtifact name prog initial result final) do
             failed := true
-        | .ok _ => pure ()
+        | .ok (.panToCrep name _ _) => IO.println s!"SKIP {name}: a translation vector, not a run"
         | .error e =>
           failed := true
           IO.eprintln s!"FAIL {path}: {e}"

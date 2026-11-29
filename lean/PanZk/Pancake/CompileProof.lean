@@ -87,7 +87,9 @@ theorem correct_aux : ∀ (c n : Nat) (p : Pan.Prog) (s : PanState),
       | Tick => exact correct_tick s
       | Annot a b => exact correct_annot a b s
 
-/-- Upstream `pc_compile_correct`. -/
+/-- Upstream `pc_compile_correct`. The Lean evaluator returns an error for `ShMemLoad` and
+`ShMemStore`, so for a program using them the hypothesis `hev` never holds and nothing is claimed
+about shared memory. -/
 theorem pc_compile_correct (p : Pan.Prog) (s : PanState) (t : CrepState) (ctxt : Context)
     (res : Option PanResult) (s1 : PanState)
     (hev : Pan.evaluate p s = .ok (res, s1)) (hres : res ≠ some .Error)
