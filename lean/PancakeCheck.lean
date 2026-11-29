@@ -43,7 +43,16 @@ def checkVector : Vector → Decode String
 
 def checkText (text : String) : Decode (List String) := do
   let forms ← Sexp.parse text
-  let vectors ← forms.mapM decodeVector
+  let rec decodeAll (index : Nat) (remaining : List Sexp) : Decode (List Vector) :=
+    match remaining with
+    | [] => .ok []
+    | form :: rest =>
+        match decodeVector form with
+        | .error message => .error s!"form {index}: {message}"
+        | .ok vector => do
+          let vectors ← decodeAll (index + 1) rest
+          .ok (vector :: vectors)
+  let vectors ← decodeAll 1 forms
   vectors.mapM checkVector
 
 def main (args : List String) : IO UInt32 := do

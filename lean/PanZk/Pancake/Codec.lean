@@ -19,21 +19,25 @@ def option (f : α → Sexp) : Option α → Sexp
 
 def pair (x y : Sexp) : Sexp := .list [x, y]
 
-def asList : Sexp → Decode (List Sexp)
+def asList (s : Sexp) : Decode (List Sexp) :=
+  match s with
   | .list xs => .ok xs
-  | _ => .error "expected a list"
+  | _ => .error s!"expected a list, got {Sexp.render s}"
 
-def asAtom : Sexp → Decode String
-  | .atom s => .ok s
-  | _ => .error "expected an atom"
+def asAtom (s : Sexp) : Decode String :=
+  match s with
+  | .atom value => .ok value
+  | _ => .error s!"expected an atom, got {Sexp.render s}"
 
-def asString : Sexp → Decode String
-  | .string s => .ok s
-  | _ => .error "expected a string"
+def asString (s : Sexp) : Decode String :=
+  match s with
+  | .string value => .ok value
+  | _ => .error s!"expected a string, got {Sexp.render s}"
 
-def asCtor : Sexp → Decode (String × List Sexp)
+def asCtor (s : Sexp) : Decode (String × List Sexp) :=
+  match s with
   | .list (.atom name :: args) => .ok (name, args)
-  | _ => .error "expected a constructor form"
+  | _ => .error s!"expected a constructor form, got {Sexp.render s}"
 
 def decodeNat (s : Sexp) : Decode Nat := do
   let text ← asAtom s
@@ -311,12 +315,9 @@ partial def decodeProg (s : Sexp) : Decode Prog := do
         .ok ⟨kind, v⟩
       let decodeHandler (s : Sexp) : Decode (Name × Name × Prog) :=
         decodeTriple asString asString decodeProg s
-      let decodeCall (s : Sexp) : Decode CallType := do
-        let (target, handler) ← decodePair (decodeOption decodeTarget) (decodeOption decodeHandler) s
-        .ok (some (target, handler))
-      let ct ← match callType with
-        | .list [.atom "None"] => .ok none
-        | _ => decodeCall callType
+      let decodeCallBody (s : Sexp) : Decode (Option RetTarget × Option (Name × Name × Prog)) :=
+        decodePair (decodeOption decodeTarget) (decodeOption decodeHandler) s
+      let ct ← decodeOption decodeCallBody callType
       .ok (.Call ct (← asString function) (← (← asList argForms).mapM decodeExp))
   | "DecCall", [v, shape, function, argForms, body] =>
       .ok (.DecCall (← asString v) (← decodeShape shape) (← asString function)
