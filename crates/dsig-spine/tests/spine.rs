@@ -1,0 +1,261 @@
+//! The spine end to end: several coprocessors, one opening, and what each tampering breaks.
+
+use dsig_binfield::{BinExt, BinTarget, BinTranscript};
+use dsig_field::Ext5;
+use dsig_field::rng::XofRng;
+use dsig_keccak_gkr::{State, Variant, stacked_boundary_words};
+use dsig_realcrypto::sha256::{H0, compress};
+use dsig_realcrypto::sha256_circuit::{FIN_ROW, Sha256Circuit, TABLE};
+use dsig_spine::ext5::Ext5Claim;
+use dsig_spine::keccak::KeccakCo;
+use dsig_spine::piop::{PiopMap, PiopProver, PiopSpineError, PiopVerifier};
+use dsig_spine::wiring::{Wiring, WiringError};
+use dsig_spine::{Layout, SegId, SpineError, SpineProver, SpineVerifier, Bits};
+
+const TARGET: BinTarget = BinTarget::Qrom128;
+
+fn keccak_table(layout: &Layout, seg: SegId, inputs: &[State]) -> Vec<u64> {
+    let outputs: Vec<State> = inputs
+        .iter()
+        .map(|s| {
+            let mut o = *s;
+            dsig_field::keccak::keccak_f(&mut o);
+            o
+        })
+        .collect();
+    let mut words = vec![0u64; layout.words()];
+    words[layout.word_range(seg)].copy_from_slice(&stacked_boundary_words(inputs, &outputs));
+    words
+}
+
+/// `seam::prove_keccak_bitz` as two coprocessors of the spine, with a second, unrelated segment
+/// in the same table.
+#[test]
+fn keccak_and_an_ext5_claim_share_one_opening() {
+    let mut rng = XofRng::from_seed([3; 32]);
+    let inputs: Vec<State> = (0..4).map(|_| core::array::from_fn(|_| rng.next_u64())).collect();
+    let layout = Layout::new(&[("other", 9), ("keccak", KeccakCo::vars(4))]).unwrap();
+    let seg = layout.id("keccak").unwrap();
+    let mut words = keccak_table(&layout, seg, &inputs);
+    let other = layout.word_range(layout.id("other").unwrap());
+    words[other].iter_mut().for_each(|w| *w = rng.next_u64());
+    let keccak = KeccakCo { variant: Variant::Keccak24, seg, instances: 4 };
+    let r_p: Vec<Ext5> = (0..KeccakCo::vars(4)).map(|_| rng.ext5()).collect();
+    let claim = Ext5Claim::of(&Bits { layout: &layout, words: &words }, seg, r_p).unwrap();
+
+    let prove = |words: Vec<u64>, rng: &mut XofRng| {
+        let mut t = BinTranscript::new(b"spine-test");
+        let mut p = SpineProver::commit(layout.clone(), words, TARGET, b"stmt", &mut t).unwrap();
+        let gkr = p.run(&keccak, rng, &mut t).unwrap();
+        let bitz = p.run(&claim, rng, &mut t).unwrap();
+        assert_eq!(p.claims(), 3);
+        (gkr, bitz, p.open(&mut t).unwrap())
+    };
+    let (gkr, bitz, opening) = prove(words.clone(), &mut rng);
+
+    let verify = |statement: &[u8], claim: &Ext5Claim, gkr, bitz, opening: &dsig_spine::SpineOpening| -> Result<(), String> {
+        let mut t = BinTranscript::new(b"spine-test");
+        let mut v = SpineVerifier::new(layout.clone(), &opening.commitment, TARGET, statement, &mut t).unwrap();
+        v.run(&keccak, gkr, &mut t).map_err(|e| format!("{e:?}"))?;
+        v.run(claim, bitz, &mut t).map_err(|e| format!("{e:?}"))?;
+        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+    };
+    verify(b"stmt", &claim, &gkr, &bitz, &opening).unwrap();
+    // A different statement, a different Ext5 value, and a tampered opening are each rejected.
+    assert!(verify(b"other", &claim, &gkr, &bitz, &opening).is_err());
+    let wrong = Ext5Claim { v_p: claim.v_p + Ext5::ONE, ..claim.clone() };
+    assert!(verify(b"stmt", &wrong, &gkr, &bitz, &opening).is_err());
+    let mut bad = opening.clone();
+    bad.pcs.final_coeffs[0] ^= BinExt::ONE;
+    assert!(verify(b"stmt", &claim, &gkr, &bitz, &bad).is_err());
+
+    // A table whose Output half is not Keccak of its Input half: the GKR's claims are then false
+    // of the table, and only the opening can notice.
+    let mut forged = words;
+    let out_bit = layout.position(seg, (1 << (KeccakCo::vars(4) - 1)) + 5);
+    forged[out_bit / 64] ^= 1 << (out_bit % 64);
+    let claim2 = Ext5Claim::of(&Bits { layout: &layout, words: &forged }, seg, claim.r_p.clone()).unwrap();
+    let mut t = BinTranscript::new(b"spine-test");
+    let mut p = SpineProver::commit(layout.clone(), forged, TARGET, b"stmt", &mut t).unwrap();
+    let gkr = p.run(&keccak, &mut rng, &mut t).unwrap();
+    let bitz = p.run(&claim2, &mut rng, &mut t).unwrap();
+    let opening = p.open(&mut t).unwrap();
+    let mut t = BinTranscript::new(b"spine-test");
+    let mut v = SpineVerifier::new(layout.clone(), &opening.commitment, TARGET, b"stmt", &mut t).unwrap();
+    v.run(&keccak, &gkr, &mut t).unwrap();
+    v.run(&claim2, &bitz, &mut t).unwrap();
+    assert!(v.finish(&opening.pcs, &mut t).is_err(), "the batched opening is what binds the coprocessors to the table");
+}
+
+#[test]
+fn wiring_accepts_what_holds_and_rejects_one_flipped_bit() {
+    let mut rng = XofRng::from_seed([5; 32]);
+    let layout = Layout::new(&[("a", 10), ("b", 12)]).unwrap();
+    let (a, b) = (layout.id("a").unwrap(), layout.id("b").unwrap());
+    let mut words: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
+    let get = |words: &[u64], p: usize| (words[p / 64] >> (p % 64)) & 1 == 1;
+    let set = |words: &mut [u64], p: usize, v: bool| words[p / 64] = (words[p / 64] & !(1 << (p % 64))) | ((v as u64) << (p % 64));
+    // 300 bits of `a` are copies of bits of `b` (scattered), and 100 other bits of `b` are public.
+    let mut wiring = Wiring::default();
+    for i in 0..300 {
+        let (p, q) = (layout.position(a, 3 * i + 1), layout.position(b, (977 * i + 13) % 4096));
+        let v = get(&words, q);
+        set(&mut words, p, v);
+        wiring.equal(p, q);
+    }
+    for i in 0..100 {
+        let p = layout.position(b, (977 * (i + 1000) + 13) % 4096);
+        wiring.fix(p, get(&words, p));
+    }
+    assert!(wiring.holds(&Bits { layout: &layout, words: &words }));
+
+    let run = |words: Vec<u64>, wiring: &Wiring, rng: &mut XofRng| -> Result<(), String> {
+        let mut t = BinTranscript::new(b"wiring-test");
+        let mut p = SpineProver::commit(layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let proof = p.run(wiring, rng, &mut t).unwrap();
+        let opening = p.open(&mut t).unwrap();
+        let mut t = BinTranscript::new(b"wiring-test");
+        let mut v = SpineVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        v.run(wiring, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
+        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+    };
+    run(words.clone(), &wiring, &mut rng).unwrap();
+
+    // Tooth 1: one copied bit differs.
+    let mut bad = words.clone();
+    let p = wiring.equal[17].0;
+    let flipped = !get(&bad, p);
+    set(&mut bad, p, flipped);
+    assert!(!wiring.holds(&Bits { layout: &layout, words: &bad }));
+    assert_eq!(run(bad.clone(), &wiring, &mut rng), Err(format!("{:?}", SpineError::Coprocessor(WiringError::Final))));
+    // A checker without that one constraint accepts the same table.
+    let mut weak = wiring.clone();
+    weak.equal.remove(17);
+    assert!(weak.holds(&Bits { layout: &layout, words: &bad }));
+    run(bad, &weak, &mut rng).unwrap();
+
+    // Tooth 2: one public bit differs.
+    let mut bad = words.clone();
+    let p = wiring.fixed[42].0;
+    let flipped = !get(&bad, p);
+    set(&mut bad, p, flipped);
+    assert!(run(bad.clone(), &wiring, &mut rng).is_err());
+    let mut weak = wiring.clone();
+    weak.fixed.remove(42);
+    assert!(weak.holds(&Bits { layout: &layout, words: &bad }));
+    run(bad, &weak, &mut rng).unwrap();
+}
+
+fn sha_width(_: &str, column: &str) -> usize {
+    match column {
+        "d" | "h" | "wm7" | "wm16" | "anew" | "enew" => 32,
+        c if c.starts_with("hout") => 32,
+        _ => 1,
+    }
+}
+
+/// One SHA-256 compression whose witness, including `H_out`, is bits of the table; wiring pins
+/// `H_out` to the public digest.
+#[test]
+fn sha256_compression_on_the_spine() {
+    let mut rng = XofRng::from_seed([9; 32]);
+    let circuit = Sha256Circuit::get();
+    let desc = circuit.descriptor();
+    let mut block = [0u8; 64];
+    rng.fill(&mut block);
+    let mut h_out = H0;
+    compress(&mut h_out, &block);
+
+    let deferred: Vec<(String, String)> = (0..8).map(|i| (TABLE.to_string(), format!("hout{i}"))).collect();
+    let deferred: Vec<(&str, &str)> = deferred.iter().map(|(t, c)| (t.as_str(), c.as_str())).collect();
+    let map = PiopMap::new(desc, "sha", &deferred, sha_width).unwrap();
+    let layout = Layout::new(&map.segments()).unwrap();
+    let digest_wiring = |h: &[u32; 8]| {
+        let mut w = Wiring::default();
+        for (i, word) in h.iter().enumerate() {
+            for row in 0..circuit.rows() {
+                let value = if row == FIN_ROW { *word as u64 } else { 0 };
+                for b in 0..32 {
+                    w.fix(map.position(&layout, TABLE, &format!("hout{i}"), b, row).unwrap(), (value >> b) & 1 == 1);
+                }
+            }
+        }
+        w
+    };
+
+    let trace = circuit.trace(&H0, &block);
+    let witness = circuit.witness(&trace);
+    let mut words = vec![0u64; layout.words()];
+    map.fill(&layout, &witness, &mut words).unwrap();
+
+    let prove = |words: Vec<u64>, witness: &dsig_piop::Witness, wiring: &Wiring, rng: &mut XofRng| {
+        let mut t = BinTranscript::new(b"sha-spine");
+        let mut p = SpineProver::commit(layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let sha = p.run(&PiopProver { map: &map, witness }, rng, &mut t).unwrap();
+        let wire = p.run(wiring, rng, &mut t).unwrap();
+        (sha, wire, p.open(&mut t).unwrap())
+    };
+    let verify = |h: &[u32; 8], sha, wire, opening: &dsig_spine::SpineOpening| -> Result<(), String> {
+        let public = circuit.public_inputs(&H0, h);
+        let mut t = BinTranscript::new(b"sha-spine");
+        let mut v = SpineVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        v.run(&PiopVerifier { map: &map, public: &public }, sha, &mut t).map_err(|e| format!("{e:?}"))?;
+        v.run(&digest_wiring(h), wire, &mut t).map_err(|e| format!("{e:?}"))?;
+        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+    };
+
+    let start = std::time::Instant::now();
+    let (sha, wire, opening) = prove(words.clone(), &witness, &digest_wiring(&h_out), &mut rng);
+    let proved = start.elapsed();
+    let start = std::time::Instant::now();
+    verify(&h_out, &sha, &wire, &opening).unwrap();
+    println!(
+        "sha256 on the spine: table 2^{} bits, prove {proved:?}, verify {:?}, proof {} bytes (piop+bridges {}, wiring {}, opening {})",
+        layout.bit_vars(),
+        start.elapsed(),
+        sha.byte_len() + wire.byte_len() + opening.byte_len(),
+        sha.byte_len(),
+        wire.byte_len(),
+        opening.byte_len()
+    );
+
+    // Tooth 1: the verifier's digest differs in one bit. The wiring constants then disagree
+    // with the committed `hout` bits.
+    let mut wrong = h_out;
+    wrong[3] ^= 1 << 7;
+    assert!(verify(&wrong, &sha, &wire, &opening).is_err());
+    // A verifier that skips the wiring accepts under any digest: once `hout` is deferred, the
+    // wiring constants are the only thing tying it to the statement.
+    {
+        let public = circuit.public_inputs(&H0, &wrong);
+        let mut t = BinTranscript::new(b"sha-spine");
+        let mut v = SpineVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        v.run(&PiopVerifier { map: &map, public: &public }, &sha, &mut t).unwrap();
+    }
+
+    // Tooth 2: the prover commits a wrong digest and proves against it. The descriptor's
+    // feed-forward gate fails, so the PIOP rejects.
+    let mut lying = trace.clone();
+    lying.h_out = wrong;
+    let lying_witness = circuit.witness(&lying);
+    let mut lying_words = vec![0u64; layout.words()];
+    map.fill(&layout, &lying_witness, &mut lying_words).unwrap();
+    let (sha2, wire2, opening2) = prove(lying_words, &lying_witness, &digest_wiring(&wrong), &mut rng);
+    let err = verify(&wrong, &sha2, &wire2, &opening2).unwrap_err();
+    assert!(err.contains("Zerocheck"), "{err}");
+
+    // Tooth 3: the table holds one different witness bit from the one the PIOP was run on.
+    let mut split = words.clone();
+    let p = map.position(&layout, TABLE, "a3", 0, 10).unwrap();
+    split[p / 64] ^= 1 << (p % 64);
+    let mut t = BinTranscript::new(b"sha-spine");
+    let mut pr = SpineProver::commit(layout.clone(), split, TARGET, b"", &mut t).unwrap();
+    let res = pr.run(&PiopProver { map: &map, witness: &witness }, &mut rng, &mut t);
+    assert!(matches!(res, Err(SpineError::Coprocessor(PiopSpineError::TableMismatch { .. }))));
+
+    // Tooth 4: a width-32 column entry that is not a 32-bit integer cannot be written at all.
+    let mut wide = trace;
+    wide.rows[5].d = dsig_field::Fp::new(1 << 40);
+    let mut scratch = vec![0u64; layout.words()];
+    assert!(matches!(map.fill(&layout, &circuit.witness(&wide), &mut scratch), Err(PiopSpineError::Width { .. })));
+}

@@ -15,6 +15,7 @@ members = [
     "crates/dsig-zkstripe",
     "crates/dsig-certs",
     "crates/dsig-realcrypto",
+    "crates/dsig-spine",
 ]
 
 [workspace.package]
