@@ -55,3 +55,5 @@ import Dsig.Compiler.RegionDescriptor.Compile
 import Dsig.ZkStripe.CallTree
 import Dsig.ConcreteSecurity.Frac
 import Dsig.ConcreteSecurity.Counting
+import Dsig.ConcreteSecurity.TargetSum
+import Dsig.ConcreteSecurity.HashSig
