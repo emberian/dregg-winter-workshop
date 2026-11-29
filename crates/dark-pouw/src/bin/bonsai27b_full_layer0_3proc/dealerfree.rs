@@ -15,7 +15,7 @@
 //! the openings `A_0 - x`, `C - y`.
 
 use super::*;
-use dark_nonlin::dpf_dkg3::{run_evaluator, run_helper, Chan3, Seeds, Shape};
+use dark_nonlin::dpf_dkg3::{helper_layout_b, helper_offset_b_bit_product, run_evaluator, run_helper, run_helper_with, Chan3, Seeds, Shape};
 use std::time::Instant;
 
 /// Roles `A`, `B`, `H` of `dpf_dkg3` mapped onto the custodian mesh; all traffic is input-independent.
@@ -81,12 +81,33 @@ impl Party {
             let m = DKG_CHUNK.min(n - lo);
             let base = (slot << 32) | lo as u64;
             let (pair, own) = (self.pair, self.own);
-            let mut ch = MeshChan { net: &mut self.net, ids };
             if me == d {
-                run_helper(&mut ch, sh, base, m, &pair[a], &pair[b]);
+                // Malicious-helper tests: one wrong product share (caught by the DKG sacrifice) or one wrong OT pad
+                // (caught by the one-hot check), on the first gate of the first chunk this custodian helps.
+                let cheat = if lo == 0 { [("dkg_product", 0usize), ("dkg_pad", 1)].into_iter().find(|(cl, _)| self.tamper.as_deref() == Some(*cl)) } else { None };
+                match cheat.filter(|(cl, _)| self.fire(cl)) {
+                    Some((_, kind)) => {
+                        let mut f = |_: &mut Vec<u8>, to_b: &mut Vec<u8>| {
+                            if kind == 0 {
+                                let o = helper_offset_b_bit_product(&sh, sh.frac_bits);
+                                to_b[o] ^= 1;
+                            } else {
+                                to_b[helper_layout_b(&sh, 0).1] ^= 0x40;
+                            }
+                        };
+                        let mut ch = MeshChan { net: &mut self.net, ids };
+                        run_helper_with(&mut ch, sh, base, m, &pair[a], &pair[b], Some(&mut f));
+                    }
+                    None => run_helper(&mut MeshChan { net: &mut self.net, ids }, sh, base, m, &pair[a], &pair[b]),
+                }
             } else {
-                let seeds = if me == a { Seeds::A { own, with_h: pair[d] } } else { Seeds::B { own, with_h: pair[d] } };
-                shares.extend(run_evaluator(&mut ch, &self.ggm, sh, base, m, seeds));
+                let other = if me == a { b } else { a };
+                let seeds = if me == a { Seeds::A { own, with_h: pair[d], with_peer: pair[other] } } else { Seeds::B { own, with_h: pair[d], with_peer: pair[other] } };
+                let mut ch = MeshChan { net: &mut self.net, ids };
+                match run_evaluator(&mut ch, &self.ggm, sh, base, m, seeds, self.checks.sacrifice) {
+                    Ok(v) => shares.extend(v),
+                    Err(_) => panic!("custodian {me}: the DKG sacrifice rejected helper {d}'s correlations (schedule slot {slot})"),
+                }
             }
         }
         // One-hot check tuples: `a`'s from the pair stream, `b`'s completed and sent by `d`.

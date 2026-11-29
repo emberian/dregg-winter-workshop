@@ -5,7 +5,7 @@
 //! Usage: `bench_dpf_dkg3 [--gates N] [--json PATH]`.
 
 use dark_nonlin::aes_ggm::{vdpf_eval_full_into, AesGgm, VdpfScratch};
-use dark_nonlin::dpf_dkg3::{dealer_cw_bytes_per_gate, run_helper, run_local, Chan3, Shape, ROLE_A, ROLE_B, ROLE_H};
+use dark_nonlin::dpf_dkg3::{dealer_cw_bytes_per_gate, run_helper, run_local, Chan3, LocalSeeds, Shape, ROLE_A, ROLE_B, ROLE_H};
 
 /// Discards the helper's output, to time its local work alone.
 struct Sink;
@@ -68,7 +68,7 @@ fn main() {
         let helper_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
         // Dealer-free: three roles on three threads.
         let t = Instant::now();
-        let (oa, _ob, tr) = run_local(sh, 0, n, seed(b"bench/A"), seed(b"bench/B"), seed(b"bench/AH"), seed(b"bench/BH"));
+        let (oa, _ob, tr) = run_local(sh, 0, n, LocalSeeds { a: seed(b"bench/A"), b: seed(b"bench/B"), ah: seed(b"bench/AH"), bh: seed(b"bench/BH"), ab: seed(b"bench/AB") });
         let dkg_ms = t.elapsed().as_secs_f64() * 1e3;
         assert_eq!(oa.len(), n);
         let per = |b: u64| b as f64 / n as f64;
@@ -90,7 +90,7 @@ fn main() {
     }
     if let Some(p) = json {
         let body = format!(
-            "{{\n  \"benchmark\": \"bench_dpf_dkg3\",\n  \"what\": \"setup of one vector-payload DPF spline correlation (mask shares, point, payload, VdpfKey pair): rotating dealer vs dealer-free 3-custodian generation; keys are byte-identical, so the online gate is unchanged\",\n  \"transport\": \"three threads, in-process channels; no network latency in the dealer-free wall time\",\n  \"aes_backend\": \"{:?}\",\n  \"rows\": [\n{}\n  ]\n}}\n",
+            "{{\n  \"benchmark\": \"bench_dpf_dkg3\",\n  \"what\": \"setup of one vector-payload DPF spline correlation (mask shares, point, payload, VdpfKey pair): rotating dealer vs dealer-free 3-custodian generation with every commodity correlation sacrificed; keys are byte-identical, so the online gate is unchanged\",\n  \"transport\": \"three threads, in-process channels; no network latency in the dealer-free wall time\",\n  \"aes_backend\": \"{:?}\",\n  \"rows\": [\n{}\n  ]\n}}\n",
             g.backend(),
             rows.join(",\n")
         );
