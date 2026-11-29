@@ -32,8 +32,8 @@ which `Consistent` constrains by the sumcheck relations for a claim and a final 
   field, at most `n q^{n-1}` contain a zero, so the hypotheses fail with probability at most
   `n / q` (`q = 2^320` for `BinExt`).
 
-Teeth: `tooth_zero_challenge_unmasks` (with `r_0 = 0` the degree-`≥ 2` coefficients of round 1
-are the witness's, whatever the mask) and `tooth_libra_mask_vanishes_char2` (Libra's
+Teeth: `tooth_zero_challenge_unmasks` (with `r_0 = 0` every coefficient but the linear one of
+every round `k ≥ 1` is the witness's, whatever the mask) and `tooth_libra_mask_vanishes_char2` (Libra's
 sum-of-univariates round polynomial, `HalfDimRingSwitch.LibraMask.roundPoly`, equals the witness
 round polynomial in every coefficient of degree `≥ 1` once `2 = 0` and a variable remains).
 
@@ -398,16 +398,23 @@ end Shift
 
 /-! ## Teeth -/
 
-/-- #tooth (the nonzero-challenge hypothesis is needed): with `r_0 = 0`, `P_1 = 0`, and round 1's
-coefficients of degree `≥ 2` are the witness's own, for every mask and every `ρ`. -/
+theorem pre_zero_of_first (r : Nat → F) (hr : r 0 = 0) : ∀ k, 1 ≤ k → pre r k = 0
+  | 0, h => absurd h (by decide)
+  | 1, _ => by simp only [pre, hr]; grind
+  | k + 2, _ => by
+      have ih := pre_zero_of_first r hr (k + 1) (by omega)
+      simp only [pre] at ih ⊢; rw [ih]; grind
+
+/-- #tooth (the nonzero-challenge hypothesis is needed): with `r_0 = 0`, `P_k = 0` for every
+`k ≥ 1`, and every coefficient of every later round other than the linear one is the witness's
+own, for every mask and every `ρ`. -/
 #tooth tooth_zero_challenge_unmasks :
     ∀ {F : Type} [CommRing F] (n : Nat) (deg : Nat → Nat) (r : Nat → F) (rho : F)
-      (W G : Nat → Nat → F), r 0 = 0 → ∀ c, 2 ≤ c → roundCoeff n deg r rho W G 1 c = W 1 c := by
-  intro F _ n deg r rho W G hr c hc
+      (W G : Nat → Nat → F), r 0 = 0 → ∀ k c, 1 ≤ k → c ≠ 1 → roundCoeff n deg r rho W G k c = W k c := by
+  intro F _ n deg r rho W G hr k c hk hc
   unfold roundCoeff
-  have hc1 : c ≠ 1 := by omega
-  have hp : pre r 1 = 0 := by simp only [pre, hr]; grind
-  simp only [hc1, ite_false, hp]
+  have hp : pre r k = 0 := pre_zero_of_first r hr k hk
+  simp only [hc, ite_false, hp]
   grind
 
 /-- #tooth (Libra's additive mask fails in characteristic 2): the round polynomial of

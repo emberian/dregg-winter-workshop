@@ -1,4 +1,4 @@
-//! Design of an honest-verifier zero-knowledge BitZ bridge over `BinExt = GF(2^320)`.
+//! Design for an honest-verifier zero-knowledge BitZ bridge over `BinExt = GF(2^320)`.
 //!
 //! [`crate::bitz_bridge`] masks its published integers `(hat, R)` and nothing else. This module
 //! records the construction that closes every remaining channel, component by component, with
@@ -118,7 +118,7 @@
 //!   soon as `{eq(z', y)}_y` spans `K` over `GF(2)`. That span equals the span of the monomials
 //!   `prod_{j in S} z'_j`, so it grows as `V_k = V_(k-1) + z'_k V_(k-1)`. For a subspace `V` of
 //!   dimension `d` and uniform `r`, `V + rV != K` forces `r = c'/c` for nonzero `c, c'` in the
-//!   annihilator of `V` (probability `<= 2^(320 - 2d)`), and the expected size of `V cap rV` is
+//!   annihilator of `V`, which has dimension `320 - d` (probability `<= 2^(320 - 2d)`, useful once `d > 160`), and the expected size of `V cap rV` is
 //!   `<= 1 + 2^(2d - 320)` (count the pairs `(v, rv)`), so dimension doubles with overwhelming
 //!   probability while `d <= 96`. We expect a failure probability near `2^-128` for `v >= 10`
 //!   uniform coordinates; the bound is a sketch here, must be written out before the component is

@@ -27,8 +27,10 @@
 //!    [`MaskQueries`] together with `f(r) = s_(n-1)(r_(n-1)) - rho sum_k e_k prod_{j != k} r_j`.
 //!
 //! The `e_k` are bound only by the caller's opening of the mask commitment: [`verify`] alone is
-//! not sound, since a prover that chooses `e_k` after the rounds can reach any final value. The
-//! returned [`MaskQueries`] are the linear queries the caller must discharge.
+//! not sound, since a prover that chooses `e_k` (or the mask) after the rounds can reach any final
+//! value. The caller must absorb the mask commitment into the transcript before calling [`prove`]
+//! / [`verify`] (so before `rho` is drawn) and discharge the returned [`MaskQueries`] as linear
+//! queries on it. `G` needs no opening: a wrong `G` only makes the checked claim `H + rho G` false.
 //!
 //! # Zero knowledge
 //!
@@ -41,7 +43,9 @@
 //! `f(r)`. Under a uniform mask the transcript therefore depends on the witness only through
 //! `(H, f(r))`, and [`simulate`] (the honest prover on a dummy witness with the same `(H, f(r))`)
 //! has the real distribution exactly; the statistical distance is the probability of `rho = 0`
-//! or a zero challenge among `r_0, ..., r_(n-2)`, at most `n / 2^320`.
+//! or a zero challenge among `r_0, ..., r_(n-2)`, at most `n / 2^320`. That is a statement about
+//! the interactive protocol with uniform verifier coins; the Fiat–Shamir transcript inherits it in
+//! the random-oracle model.
 //!
 //! \[XZZPS19\] Xie, Zhang, Zhang, Papamanthou, Song. Libra. CRYPTO 2019.
 
@@ -192,17 +196,20 @@ pub struct MaskQueries {
     pub evals: Vec<BinExt>,
 }
 
-/// Prove `sum_x f(x) = claim` with the mask `mask` (degrees `degrees`, which must equal the
+/// Prove `sum_x f(x) = claim` (the honest claim, absorbed before `rho`) with the mask `mask` (degrees `degrees`, which must equal the
 /// mask's). Returns the proof and the point `r`.
 pub fn prove(
+    claim: BinExt,
     witness: &mut impl RoundOracle,
     degrees: &[usize],
     mask: &Char2Mask,
     label: &[u8],
     t: &mut BinTranscript,
 ) -> (ZkSumcheckProof, Vec<BinExt>) {
+    assert!(!degrees.is_empty(), "at least one round");
     assert!(mask.polys.iter().map(|p| p.len() - 1).eq(degrees.iter().copied()), "mask degrees");
     let mask_sum = mask.hypercube_sum();
+    t.absorb_ext(b"zk-sumcheck/claim", &[claim]);
     t.absorb_ext(b"zk-sumcheck/mask-sum", &[mask_sum]);
     let rho = t.challenge_ext();
     let mut mp = MaskedProver::new(mask, rho);
@@ -234,9 +241,10 @@ pub fn verify(
     label: &[u8],
     t: &mut BinTranscript,
 ) -> Option<(Vec<BinExt>, BinExt, MaskQueries)> {
-    if proof.rounds.len() != degrees.len() || proof.mask_evals.len() != degrees.len() {
+    if degrees.is_empty() || proof.rounds.len() != degrees.len() || proof.mask_evals.len() != degrees.len() {
         return None;
     }
+    t.absorb_ext(b"zk-sumcheck/claim", &[claim]);
     t.absorb_ext(b"zk-sumcheck/mask-sum", &[proof.mask_sum]);
     let rho = t.challenge_ext();
     let mut running = claim + rho * proof.mask_sum;
@@ -403,7 +411,7 @@ mod tests {
         let mask = Char2Mask::random(&degrees, || rand_ext(&mut rng));
         let mut w = Product3(f.clone());
         let mut tp = BinTranscript::new(b"zk");
-        let (proof, point) = prove(&mut w, &degrees, &mask, b"r", &mut tp);
+        let (proof, point) = prove(claim, &mut w, &degrees, &mask, b"r", &mut tp);
         let mut tv = BinTranscript::new(b"zk");
         let (vpoint, f_final, q) = verify(claim, &proof, &degrees, b"r", &mut tv).unwrap();
         assert_eq!(vpoint, point);
@@ -415,8 +423,9 @@ mod tests {
         }
         // Soundness teeth: a wrong claim, a tampered round, and a tampered mask opening all move
         // the reduced claim away from the true `f(r)` (or the mask queries away from the mask).
-        let (_, bad, _) = verify(claim + BinExt::ONE, &proof, &degrees, b"r", &mut BinTranscript::new(b"zk")).unwrap();
-        assert_ne!(bad, expect);
+        let (bpt, bad, _) = verify(claim + BinExt::ONE, &proof, &degrees, b"r", &mut BinTranscript::new(b"zk")).unwrap();
+        let bexpect: BinExt = f.iter().map(|t| crate::poly::mle_eval(t, &bpt)).product();
+        assert_ne!(bad, bexpect);
         let mut p2 = proof.clone();
         p2.rounds[2][1] += BinExt::ONE;
         let (pt2, bad, _) = verify(claim, &p2, &degrees, b"r", &mut BinTranscript::new(b"zk")).unwrap();
