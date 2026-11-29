@@ -51,6 +51,10 @@ use dark_pouw::par::par_map;
 
 #[path = "dealerfree.rs"]
 mod dealerfree;
+#[path = "vgates.rs"]
+mod vgates;
+#[path = "rerand.rs"]
+mod rerand;
 
 pub const STAT_BITS: u32 = 40;
 
@@ -136,6 +140,10 @@ pub struct SplineSpec<'a> {
 pub struct Checks {
     pub mac: bool,
     pub sacrifice: bool,
+    /// Second-dealer comparison of every verified gate ([`vgates`]).
+    pub dual: bool,
+    /// Range check of every verified truncation's output (and hence its input precondition).
+    pub range: bool,
 }
 
 pub struct Party {
@@ -156,6 +164,7 @@ pub struct Party {
     pub mac_checked: u64,
     pub sacrificed: u64,
     pub reauthed: u64,
+    pub range_checked: u64,
     /// Malicious-dealer test: blend the first key of this custodian's first dealt spline call.
     pub tamper_onehot: bool,
     /// Spline masks and `DPF` keys come from the preprocessing phase ([`dealerfree`]) instead of the dealer.
@@ -187,13 +196,14 @@ impl Party {
             dk,
             sig: [Vec::new(), Vec::new(), Vec::new()],
             flushes: 0,
-            checks: Checks { mac: true, sacrifice: true },
+            checks: Checks { mac: true, sacrifice: true, dual: true, range: true },
             ggm: AesGgm::new(),
             one_hot_gates: 0,
             spline_gates: 0,
             mac_checked: 0,
             sacrificed: 0,
             reauthed: 0,
+            range_checked: 0,
             tamper_onehot: false,
             dealer_free: false,
             pre_spline: std::collections::VecDeque::new(),
@@ -886,6 +896,16 @@ impl Party {
             (v[..n].to_vec(), v[n..2 * n].to_vec(), v[2 * n..2 * n + m].to_vec(), v[2 * n + m..3 * n + m].to_vec(), v[3 * n + m..].to_vec())
         };
         let (mal, mbe, mga) = (self.mac_of(d, &ua, &al), self.mac_of(d, &ub, &be), self.mac_of(d, &ug, &ga));
+        let (mut al, mut be, mut ga, mut a2, mut g2, mut mal, mut mbe, mut mga) = (al, be, ga, a2, g2, mal, mbe, mga);
+        if self.dealer_free {
+            let f = |x: &[u64], y: &[u64]| -> Vec<u64> { (0..x.len()).map(|i| fp61_mul(x[i], y[map[i] as usize])).collect() };
+            let (sx, ty, sx2) = (self.pair_offsets(c, other, "mul/x", n), self.pair_offsets(c, other, "mul/y", m), self.pair_offsets(c, other, "mul/x2", n));
+            let (al0, be0, mal0, mbe0) = (al.clone(), be.clone(), mal.clone(), mbe.clone());
+            self.shift_product(d, &f, &al0, &mal0, &be0, &mbe0, &sx, &ty, &mut ga, &mut mga);
+            self.shift_sacrifice(d, &f, &mut a2, &be0, &sx2, &ty, &mut g2);
+            self.shift_value(d, &mut al, &mut mal, &sx);
+            self.shift_value(d, &mut be, &mut mbe, &ty);
+        }
         let (mut xv, mut xm, mut yv, mut ym) = (x.v.clone(), x.m.clone(), y.v.clone(), y.m.clone());
         if lead {
             let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
@@ -996,6 +1016,15 @@ impl Party {
             (v[..n].to_vec(), v[n..2 * n].to_vec(), v[2 * n..3 * n].to_vec(), v[3 * n..].to_vec())
         };
         let (mal, mq) = (self.mac_of(d, &ua, &al), self.mac_of(d, &uq, &qs));
+        let (mut al, mut a2, mut qs, mut w, mut mal, mut mq) = (al, a2, qs, w, mal, mq);
+        if self.dealer_free {
+            let f = |x: &[u64], y: &[u64]| -> Vec<u64> { x.iter().zip(y).map(|(&u, &v)| fp61_mul(u, v)).collect() };
+            let (sx, sx2) = (self.pair_offsets(c, other, "sq/x", n), self.pair_offsets(c, other, "sq/x2", n));
+            let (al0, mal0) = (al.clone(), mal.clone());
+            self.shift_product(d, &f, &al0, &mal0, &al0, &mal0, &sx, &sx, &mut qs, &mut mq);
+            self.shift_sacrifice(d, &f, &mut a2, &al0, &sx2, &sx, &mut w);
+            self.shift_value(d, &mut al, &mut mal, &sx);
+        }
         let (mut xs, mut xm) = (x.v.clone(), x.m.clone());
         if lead {
             let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
@@ -1167,6 +1196,23 @@ impl Party {
             };
             mcm.push(self.mac_of(d, &macb[o..o + m * n], &cm[hh]));
         }
+        let (mut am, mut bm, mut a2, mut cm, mut c2) = (am, bm, a2, cm, c2);
+        if self.dealer_free {
+            let f = |x: &[u64], y: &[u64]| -> Vec<u64> { matmul(x, y, gram) };
+            for hh in 0..h {
+                let sx = self.pair_offsets(c, other, &format!("mm/x/{hh}"), m * k);
+                let ty = if gram { sx.clone() } else { self.pair_offsets(c, other, &format!("mm/y/{hh}"), k * n) };
+                let sx2 = self.pair_offsets(c, other, &format!("mm/x2/{hh}"), m * k);
+                let (x0, mx0) = (am[hh].clone(), mam[hh].clone());
+                let (y0, my0) = if gram { (x0.clone(), mx0.clone()) } else { (bm[hh].clone(), mbm[hh].clone()) };
+                self.shift_product(d, &f, &x0, &mx0, &y0, &my0, &sx, &ty, &mut cm[hh], &mut mcm[hh]);
+                self.shift_sacrifice(d, &f, &mut a2[hh], &y0, &sx2, &ty, &mut c2[hh]);
+                self.shift_value(d, &mut am[hh], &mut mam[hh], &sx);
+                if !gram {
+                    self.shift_value(d, &mut bm[hh], &mut mbm[hh], &ty);
+                }
+            }
+        }
         let mut coin = Stream::new(&self.pair[other], "mm/coin", c);
         let tch = coin.fp();
         let tau: Vec<Vec<u64>> = (0..h).map(|_| coin.fps(m * n)).collect();
@@ -1302,13 +1348,12 @@ impl Party {
             self.net.exchange(vec![(b, off)], &[], Traffic::Offline);
             let z = vec![0u64; h * hd];
             let zm = Au::zeros(h * hd);
+            let _ = &z;
             for _ in 0..t {
-                self.trunc_core(&z, &z, vb_delta, fl, Some(d));
-                self.auth_open_pair(&z, d, Some(&zm), "gdn_open");
+                let y = self.trunc_v(&zm, vb_delta, fl, true, Some(d));
+                self.open_pair(d, &y, "gdn_open");
             }
-            let z = vec![0u64; h * thd];
-            self.trunc_core(&z, &z, vb_core, sh_core, Some(d));
-            self.auth_pair(&z, d);
+            self.trunc_v(&Au::zeros(h * thd), vb_core, sh_core, true, Some(d));
             return (0..h).map(|_| Au::zeros(thd)).collect();
         }
         let other = if me == a { b } else { a };
@@ -1345,6 +1390,23 @@ impl Party {
             mbm.push(self.mac_of(d, &macb[o + 2 * tt..o + 2 * tt + thd], &bm[hh]));
             mcm.push(self.mac_of(d, &macb[o + 2 * tt + thd..o + 2 * tt + 2 * thd], &cm[hh]));
             mcp.push(self.mac_of(d, &macb[o + 2 * tt + 2 * thd..o + per_mac], &cpm[hh]));
+        }
+        let (mut am, mut ap, mut bm, mut a2, mut a3, mut cm, mut cpm, mut c2, mut c3) = (am, ap, bm, a2, a3, cm, cpm, c2, c3);
+        if self.dealer_free {
+            let f1 = |x: &[u64], y: &[u64]| -> Vec<u64> { cprod(x, y, false) };
+            let f2 = |x: &[u64], y: &[u64]| -> Vec<u64> { cprod(x, y, true) };
+            for hh in 0..h {
+                let off = |w: &str, len: usize| self.pair_offsets(c, other, &format!("fs/{w}/{hh}"), len);
+                let (sa, sp, tb, s2, s3) = (off("a", tt), off("p", tt), off("b", thd), off("a2", tt), off("a3", tt));
+                let (a0, ma0, p0, mp0, b0, mb0) = (am[hh].clone(), mam[hh].clone(), ap[hh].clone(), map_[hh].clone(), bm[hh].clone(), mbm[hh].clone());
+                self.shift_product(d, &f1, &a0, &ma0, &b0, &mb0, &sa, &tb, &mut cm[hh], &mut mcm[hh]);
+                self.shift_product(d, &f2, &p0, &mp0, &b0, &mb0, &sp, &tb, &mut cpm[hh], &mut mcp[hh]);
+                self.shift_sacrifice(d, &f1, &mut a2[hh], &b0, &s2, &tb, &mut c2[hh]);
+                self.shift_sacrifice(d, &f2, &mut a3[hh], &b0, &s3, &tb, &mut c3[hh]);
+                self.shift_value(d, &mut am[hh], &mut mam[hh], &sa);
+                self.shift_value(d, &mut ap[hh], &mut map_[hh], &sp);
+                self.shift_value(d, &mut bm[hh], &mut mbm[hh], &tb);
+            }
         }
         let mut coin = Stream::new(&self.pair[other], "fs/coin", c);
         let tch = coin.fp();
@@ -1398,9 +1460,9 @@ impl Party {
                 })
                 .collect();
             let (pv, pm): (Vec<u64>, Vec<u64>) = pre.into_iter().unzip();
-            let (dt, _) = self.trunc_core(&pv, &pm, vb_delta, fl, Some(d));
+            let dt = self.trunc_v(&Au { v: pv, m: pm }, vb_delta, fl, true, Some(d));
             let mask = Au { v: (0..h * hd).map(|ij| bm[ij / hd][ti * hd + ij % hd]).collect(), m: (0..h * hd).map(|ij| mbm[ij / hd][ti * hd + ij % hd]).collect() };
-            let (_dta, fo) = self.auth_open_pair(&dt, d, Some(&mask), "gdn_open");
+            let fo = self.open_pair(d, &Au { v: vsub(&dt.v, &mask.v), m: vsub(&dt.m, &mask.m) }, "gdn_open");
             for ij in 0..h * hd {
                 f[ij / hd][ti * hd + ij % hd] = fo[ij];
             }
@@ -1425,8 +1487,7 @@ impl Party {
             })
             .collect();
         let (pv, pm): (Vec<u64>, Vec<u64>) = pre.into_iter().unzip();
-        let (out, _) = self.trunc_core(&pv, &pm, vb_core, sh_core, Some(d));
-        let out = self.auth_pair(&out, d);
+        let out = self.trunc_v(&Au { v: pv, m: pm }, vb_core, sh_core, true, Some(d));
         (0..h).map(|hh| out.range(hh * thd..(hh + 1) * thd)).collect()
     }
 
