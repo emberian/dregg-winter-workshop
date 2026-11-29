@@ -292,7 +292,7 @@ theorem checkText_defModel {text : String} {r : Report} (h : checkText text = .o
     {th : Thm} (hth : th ∈ r.exports) (hcd : ∀ d, d ∈ th.defs → ∃ n rhs, d = .cdef n rhs)
     (B : Model) (hax : Sat (th.axioms.map axSeq) (defModel B)) :
     SeqTrue (defModel B) (th.hyps.map eraseTm) (eraseTm th.concl) := by
-  obtain ⟨s, hok⟩ := checkText_exports_ok h th hth
+  obtain ⟨s, _, hok⟩ := checkText_exports_ok h th hth
   refine checkText_sat h hth (defModel B) (sat_append hax (sat_defs B ?_))
   intro d hd
   obtain ⟨n, rhs, rfl⟩ := hcd d hd
