@@ -45,8 +45,10 @@ stages between the inner protocol and the lattice opening.
   implies the batched identity (the degree-2 sumcheck of `batch.rs`, taken without its own error
   term `2n / 2^320`).
 * **The field.** The bounds are for any `LawfulIntegralDomain` with the injectivity hypothesis
-  `hchar`. `Fp61` has that instance in `Dsig.Piop.Core`; for the `Ext5` the implementation draws
-  `η` from, the integral-domain instance is not in this development.
+  `hchar`. For `Fp61` both are proved (`castNat_fp61_inj`, `bridge_bad_challenges_le_fp61`, §8),
+  which gives the bound `(K - 1) / p61`. The implementation draws `η` from `Ext5`, whose
+  integral-domain instance is not in this development: the bound `(K - 1) / |Ext5|` it relies on
+  is the same theorem at an instance that is not constructed here.
 
 `#tooth`s: `tooth_parity_only_verifier_accepts_a_false_claim`,
 `tooth_count_equation_wraps_below_the_table_length`, `tooth_non_boolean_column_breaks_the_count`.
@@ -532,7 +534,37 @@ theorem wrap_two_stage_sound {P : Type} (q K : Nat)
 
 end Compose
 
-/-! ## 8. Teeth -/
+/-! ## 8. The base field instance -/
+
+/-- In `Fp61`, the cast of `n` is `n mod p61`. -/
+theorem castNat_fp61 : ∀ n : Nat, (castNat n : Fp61) = Fp61.ofNat n
+  | 0 => Fp61.ext rfl
+  | n + 1 => by
+    show CommRingOps.add (castNat n : Fp61) Fp61.one = Fp61.ofNat (n + 1)
+    rw [castNat_fp61 n, Fp61.ofNat_add n 1]
+    rfl
+
+/-- **The naturals below `p61` embed injectively in `Fp61`**: the hypothesis `hchar` of the
+bridge theorems, at `q = p61`. -/
+theorem castNat_fp61_inj (a b : Nat) (ha : a < Dsig.Piop.p61) (hb : b < Dsig.Piop.p61)
+    (h : (castNat a : Fp61) = castNat b) : a = b := by
+  rw [castNat_fp61, castNat_fp61] at h
+  have hv : a % Dsig.Piop.p61 = b % Dsig.Piop.p61 := congrArg Fp61.val h
+  rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb] at hv
+  exact hv
+
+/-- **Bridge soundness over `Fp61`**, with no hypothesis on the field left: for a table of fewer
+than `p61` bits and counts below `p61`, false counts let the linear form hold for at most `K - 1`
+of any distinct challenges in `Fp61`. -/
+theorem bridge_bad_challenges_le_fp61
+    (rows : List (List Bool)) (bs : List Bool) (counts : List Nat)
+    (hlen : counts.length = rows.length)
+    (hrow : ∀ es ∈ rows, es.length < Dsig.Piop.p61) (hc : ∀ c ∈ counts, c < Dsig.Piop.p61)
+    (hne : counts ≠ trueCounts rows bs) (S : List Fp61) (hS : S.Nodup) :
+    (S.filter fun η => decide (FormHolds η rows bs counts)).length ≤ rows.length - 1 :=
+  bridge_bad_challenges_le Dsig.Piop.p61 castNat_fp61_inj rows bs counts hlen hrow hc hne S hS
+
+/-! ## 9. Teeth -/
 
 /-- A verifier that stopped at the parity check accepts a false claim: for the table `[1, 1]`
 and the row `[1, 1]` the true coordinate is `0`, the claimed count `1` has parity `1`, and no
