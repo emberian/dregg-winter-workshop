@@ -138,7 +138,7 @@ theorem ruleDefineConst_rel {s s' : Store} {name : OTName} {rhs : Term}
       obtain ⟨cTm, s₁, hint, k₁⟩ := bind_ok h
       clear h
       obtain ⟨hs₁, e₁, hci, hck⟩ := internTm_rel hs
-        (kind := .const name (.def rhs) rhs.typeOf) ⟨ht.1, typeOf_image hs ht.1⟩ hint
+        (kind := .const name (.def rhs) rhs.typeOf) ⟨ht.1, typeOf_image hs ht.1, instE_def _ _⟩ hint
       obtain ⟨eq, s₂, heq, k₂⟩ := bind_ok k₁
       clear k₁
       obtain ⟨hs₂, e₂, hei, _, hee, _⟩ := mkEq_rel hs₁ hci (e₁.tm _ ht.1) heq

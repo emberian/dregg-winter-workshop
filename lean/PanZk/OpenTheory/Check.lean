@@ -867,55 +867,41 @@ def tyMatchList (pats tgts : List HolType) (σ : HashMap String HolType) :
   | _, _ => none
 end
 
-/-- The assignment of the listed variables to the arguments. -/
-def bindArgs : List String → List HolType → HashMap String HolType → Option (HashMap String HolType)
-  | [], [], σ => some σ
-  | v :: vs, t :: ts, σ => bindArgs vs ts (σ.insert v t)
-  | _, _, _ => none
-
 /-- The first argument of a type operator application. -/
 def firstArg (ty : HolType) : HolType :=
   match ty.kind with
   | .op _ _ (a :: _) => a
   | _ => ty
 
-/-- A type of the form `X -> X -> bool`. -/
-def isEqType (ty : HolType) : Bool :=
-  match ty.kind with
-  | .op n₁ .undef [a, b] =>
-    match b.kind with
-    | .op n₂ .undef [a', c] => n₁ == arrowName && n₂ == arrowName && a.id == a'.id && isBoolTy c
-    | _ => false
-  | _ => false
+def patVar (v : String) : HolType := .mk 0 (.var v)
 
-/-- A constant may occur only at an instance of its type: a defined constant
-at an instance of its right-hand side's type, the abstraction and
-representation maps of a defined type at instances of `r -> A` and
-`A -> r`, and primitive equality at `X -> X -> bool`. Other undefined
-constants have no recorded type and may occur at any type. -/
+def patBool : HolType := .mk 0 (.op boolName .undef [])
+
+def patArrow (a b : HolType) : HolType := .mk 0 (.op arrowName .undef [a, b])
+
+/-- The generic type of a constant, when it has one: a defined constant's
+right-hand side's type; `r -> A` and `A -> r` for the maps of a defined type
+`A` with representing type `r`; `a -> a -> bool` for primitive equality.
+Other undefined constants have none. -/
+def genPat (name : OTName) : CProv → Option HolType
+  | .def rhs => some rhs.typeOf
+  | .abs tname tprov =>
+    match tprov with
+    | .def p vs => some (patArrow (firstArg p.typeOf) (.mk 0 (.op tname tprov (vs.map patVar))))
+    | .undef => none
+  | .rep tname tprov =>
+    match tprov with
+    | .def p vs => some (patArrow (.mk 0 (.op tname tprov (vs.map patVar))) (firstArg p.typeOf))
+    | .undef => none
+  | .undef =>
+    if name == eqName then some (patArrow (patVar "a") (patArrow (patVar "a") patBool)) else none
+
+/-- A constant may occur only at an instance of its generic type. An
+undefined constant other than equality has none and may occur at any type. -/
 def constTypeOk (name : OTName) (prov : CProv) (ty : HolType) : Bool :=
-  match prov with
-  | .def rhs => (tyMatch rhs.typeOf ty {}).isSome
-  | .abs tname tprov => typeDefMapOk tname tprov ty true
-  | .rep tname tprov => typeDefMapOk tname tprov ty false
-  | .undef => name != eqName || isEqType ty
-where
-  /-- `ty` is `rTy[vs := args] -> T` (for `abs`) or `T -> rTy[vs := args]`
-  (for `rep`), with `T` the type operator applied to `args`. -/
-  typeDefMapOk (tname : OTName) (tprov : TyProv) (ty : HolType) (isAbs : Bool) : Bool :=
-    match tprov, ty.kind with
-    | .def p vs, .op n .undef [x, y] =>
-      let (rside, aside) := if isAbs then (x, y) else (y, x)
-      n == arrowName &&
-      match aside.kind with
-      | .op tn tp args =>
-        if tn == tname && tyProvKey tp == tyProvKey tprov then
-          match bindArgs vs args {} with
-          | some σ => (tyMatch (firstArg p.typeOf) rside σ).isSome
-          | none => false
-        else false
-      | .var _ => false
-    | _, _ => false
+  match genPat name prov with
+  | some pat => (tyMatch pat ty {}).isSome
+  | none => true
 
 def runCmd (cmd : String) : M Unit := do
   match cmd with

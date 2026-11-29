@@ -12,6 +12,11 @@ namespace PanZk.HolMeta
 open PanZk.OpenTheory
 open Std
 
+/-- Every right-hand side is interned, closed and well typed, at the type its
+key records. -/
+def VmOk (s : Store) (vm : HashMap TmVarKey Term) : Prop :=
+  ∀ key rep, vm.get? key = some rep → TmIn s [] rep ∧ rep.typeOf.id = key.ty
+
 theorem ruleDefineConstList_rel {s s' : Store} {nvs : List (OTName × OTName × HolType)}
     {th : Thm} {res : List (OTName × CProv) × Thm} (hs : StoreOk s) (hn : Normal s)
     (hnv : ∀ x, x ∈ nvs → tyImage s x.2.2) (t₁ : ThmOk s th)
@@ -21,12 +26,12 @@ theorem ruleDefineConstList_rel {s s' : Store} {nvs : List (OTName × OTName × 
   obtain ⟨vm, s₁, hl₁, k₁⟩ := bind_ok h
   clear h
   obtain ⟨_, hbh⟩ := thmOk_isBool t₁
-  obtain ⟨hse, hvm⟩ := forIn_inv (fun vm : HashMap TmVarKey Term => SmapOk s vm) _ s th.hyps
+  obtain ⟨hse, hvm⟩ := forIn_inv (fun vm : HashMap TmVarKey Term => VmOk s vm) _ s th.hyps
     (by
       intro x b r s' hxm hb hx
       obtain ⟨⟨l, r'⟩, s₂, hd, k⟩ := bind_ok hx
       obtain ⟨w⟩ := hbh x hxm
-      obtain ⟨hse, hli, hri, hlr, hsh⟩ := destEq_rel hs (t₁.hyps x hxm) hn.2.2 w hd
+      obtain ⟨hse, hli, hri, hlr, hsh⟩ := destEq_rel hs (t₁.hyps x hxm) hn.2.2.1 w hd
       obtain ⟨_, _, ⟨wr⟩⟩ := wt_semEq_inv (hsh ▸ w)
       have hrin : TmIn s [] r' := ⟨hri, ⟨hlr ▸ wr⟩⟩
       try dsimp only at k
@@ -40,8 +45,13 @@ theorem ruleDefineConstList_rel {s s' : Store} {nvs : List (OTName × OTName × 
         intro key rep hg
         rw [HashMap.get?_insert] at hg
         split at hg
-        · cases hg
-          exact hrin
+        · rename_i hkey
+          cases hg
+          have hkey' : (⟨n, ty.id⟩ : TmVarKey) = key := eq_of_beq hkey
+          subst hkey'
+          refine ⟨hrin, ?_⟩
+          show r'.typeOf.id = ty.id
+          rw [← hlr, typeOf_fvar hlk]
         · exact hb key rep hg
       | const _ _ _ =>
         rw [hlk] at k
@@ -73,7 +83,7 @@ theorem ruleDefineConstList_rel {s s' : Store} {nvs : List (OTName × OTName × 
     (fun (_ : List (OTName × OTName × HolType))
         (b : HashMap TmVarKey Term × List ((OTName × HolType) × Term) × List Thm ×
           List (OTName × CProv)) (s₁ : Store) =>
-      StoreOk s₁ ∧ Ext s s₁ ∧ SmapOk s₁ b.1 ∧ (∀ p, p ∈ b.2.1 → TmIn s₁ [] p.2) ∧
+      StoreOk s₁ ∧ Ext s s₁ ∧ VmOk s₁ b.1 ∧ (∀ p, p ∈ b.2.1 → TmIn s₁ [] p.2) ∧
         (∀ d, d ∈ b.2.2.1 → ThmOk s₁ d) ∧ (∀ c, c ∈ b.2.2.2 → CProvOk s₁ c.2))
     _ nvs [] (by
       intro x b s₁ r s₃ pre' hxm hJ hx
@@ -90,13 +100,15 @@ theorem ruleDefineConstList_rel {s s' : Store} {nvs : List (OTName × OTName × 
         rw [hg] at hx
         try dsimp only at hx
         obtain ⟨⟨prov, dth, tag⟩, s₄, hdc, k⟩ := bind_ok hx
-        have hrhs := hvm₁ _ _ hg
+        have hrhs := (hvm₁ _ _ hg).1
+        have hrty : rhs.typeOf = vty := hs₁.inv.tyUniq _ _ (typeOf_image hs₁ hrhs.1)
+          ((e₁).ty _ (hnv _ hxm)) (hvm₁ _ _ hg).2
         obtain ⟨hs₄, e₄, hprov, hdth⟩ := ruleDefineConst_rel hs₁ hrhs hdc
         dsimp only at k hprov hdth
         subst hprov
         obtain ⟨cTm, s₅, hct, kp⟩ := bind_ok k
         obtain ⟨hs₅, e₅, hcIn, _⟩ := mkConst_rel hs₄ (prov := .def rhs) (e₄.tm _ hrhs.1)
-          ((e₁.trans e₄).ty _ (hnv _ hxm)) hct
+          ((e₁.trans e₄).ty _ (hnv _ hxm)) (hrty ▸ instE_def _ _) hct
         obtain ⟨hp, hse⟩ := pure_ok kp
         subst hse
         have e₁₅ := e₄.trans e₅
@@ -105,7 +117,7 @@ theorem ruleDefineConstList_rel {s s' : Store} {nvs : List (OTName × OTName × 
           rw [HashMap.get?_erase] at hg'
           split at hg'
           · cases hg'
-          · exact (hvm₁ key rep hg').mono e₁₅
+          · exact ⟨(hvm₁ key rep hg').1.mono e₁₅, (hvm₁ key rep hg').2⟩
         · intro q hq
           cases List.mem_append.mp hq with
           | inl h' => exact (hsm₁ q h').mono e₁₅
