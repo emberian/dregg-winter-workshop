@@ -2,7 +2,7 @@
 //! ([`dark_nonlin::dpf_dkg3`]), per table shape of the 3-process Bonsai layer. Bytes are exact message lengths;
 //! the dealer-free run is three threads over in-process channels (no network latency). The online gate is the
 //! same in both cases because the keys are byte-identical.
-//! Usage: `bench_dpf_dkg3 [--gates N] [--json PATH]`.
+//! Usage: `bench_dpf_dkg3 [--gates N] [--threads N] [--json PATH]` (`--threads`: per-role worker threads).
 
 use dark_nonlin::aes_ggm::{vdpf_eval_full_into, AesGgm, VdpfScratch};
 use dark_nonlin::dpf_dkg3::{dealer_cw_bytes_per_gate, run_helper, run_local, Chan3, LocalSeeds, Shape, ROLE_A, ROLE_B, ROLE_H};
@@ -33,6 +33,8 @@ fn main() {
     let arg = |k: &str| args.iter().position(|a| a == k).map(|i| args[i + 1].clone());
     let gates: usize = arg("--gates").map(|s| s.parse().unwrap()).unwrap_or(4096);
     let json = arg("--json");
+    let threads: usize = arg("--threads").map(|s| s.parse().unwrap()).unwrap_or(1);
+    dark_nonlin::dpf_dkg3::set_threads(threads);
     let g = AesGgm::new();
     let shapes = [
         ("quad256", Shape { k_bits: 8, frac_bits: 14, payload_len: 3, mac_payload: false, u_hi_bits: 0 }),

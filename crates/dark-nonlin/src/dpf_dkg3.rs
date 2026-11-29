@@ -43,6 +43,27 @@ pub const ROLE_B: usize = 1;
 pub const ROLE_H: usize = 2;
 const S: usize = VDPF_LEAF_SLOTS;
 
+static DKG_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// Worker threads for the per-gate local work of the helper and the evaluators (default `1`).
+pub fn set_threads(n: usize) {
+    DKG_THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `(0..n).map(f)` on [`set_threads`] scoped threads, results in order.
+fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let th = DKG_THREADS.load(std::sync::atomic::Ordering::Relaxed).min(n.max(1));
+    if th <= 1 {
+        return (0..n).map(f).collect();
+    }
+    let ch = n.div_ceil(th);
+    std::thread::scope(|sc| {
+        let f = &f;
+        let hs: Vec<_> = (0..th).map(|t| sc.spawn(move || (t * ch..((t + 1) * ch).min(n)).map(f).collect::<Vec<T>>())).collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    })
+}
+
 /// Point-to-point channel among the three roles (`ROLE_A`, `ROLE_B`, `ROLE_H`).
 pub trait Chan3 {
     fn send(&mut self, to: usize, msg: Vec<u8>);
@@ -270,9 +291,12 @@ fn corr_a_local(pk: &PairKeys, sh: &Shape, gate: u64) -> CorrA {
     let mut xb = Xof::new(&pk.bits, gate);
     for i in 0..sh.total_bits() {
         c.bit_u.push(xb.bit());
-        c.bit_z.push(xb.u128());
-        c.bit_su.push(xb.u128());
-        c.bit_sz.push(xb.u128());
+        // Z_{2^128} products only for the mask bits; the high bits of `u` need only `Fp61` shares.
+        if i < sh.ring_bits() {
+            c.bit_z.push(xb.u128());
+            c.bit_su.push(xb.u128());
+            c.bit_sz.push(xb.u128());
+        }
         if i < sh.fp_bits() {
             c.bit_zfp.push(xb.fp());
             c.bit_sufp.push(xb.fp());
@@ -317,8 +341,10 @@ fn helper_gate(a: &CorrA, b: &CorrB, sh: &Shape, to_a: &mut Vec<u8>, to_b: &mut 
     for i in 0..sh.total_bits() {
         let v = b.bit_v[i] as u128;
         let uv = (a.bit_u[i] as u128) * v;
-        to_b.extend_from_slice(&uv.wrapping_sub(a.bit_z[i]).to_le_bytes());
-        to_b.extend_from_slice(&a.bit_su[i].wrapping_mul(v).wrapping_sub(a.bit_sz[i]).to_le_bytes());
+        if i < sh.ring_bits() {
+            to_b.extend_from_slice(&uv.wrapping_sub(a.bit_z[i]).to_le_bytes());
+            to_b.extend_from_slice(&a.bit_su[i].wrapping_mul(v).wrapping_sub(a.bit_sz[i]).to_le_bytes());
+        }
         if i < sh.fp_bits() {
             to_b.extend_from_slice(&fp61_sub(uv as u64, a.bit_zfp[i]).to_le_bytes());
             to_b.extend_from_slice(&fp61_sub(fp61_mul(a.bit_sufp[i], v as u64), a.bit_szfp[i]).to_le_bytes());
@@ -340,7 +366,7 @@ fn helper_gate(a: &CorrA, b: &CorrB, sh: &Shape, to_a: &mut Vec<u8>, to_b: &mut 
 }
 
 fn helper_bytes_b(sh: &Shape) -> usize {
-    32 * sh.total_bits() + 16 * sh.fp_bits() + 16 * sh.ole_dims().iter().map(|(p, q)| p * q).sum::<usize>() + 16 * sh.depth()
+    32 * sh.ring_bits() + 16 * sh.fp_bits() + 16 * sh.ole_dims().iter().map(|(p, q)| p * q).sum::<usize>() + 16 * sh.depth()
 }
 
 pub(crate) fn read_u128(b: &[u8], off: &mut usize) -> u128 {
@@ -402,7 +428,7 @@ pub fn helper_layout_b(sh: &Shape, lvl: usize) -> (usize, usize) {
 
 /// Offset, inside one gate's helper message to `B`, of B's `Z_{2^128}` share of the product for mask bit `bit`.
 pub fn helper_offset_b_bit_product(sh: &Shape, bit: usize) -> usize {
-    (0..bit).map(|i| 32 + if i < sh.fp_bits() { 16 } else { 0 }).sum()
+    (0..bit).map(|i| (if i < sh.ring_bits() { 32 } else { 0 }) + if i < sh.fp_bits() { 16 } else { 0 }).sum()
 }
 
 /// [`run_helper`] with an optional hook that may rewrite the two messages before they are sent (a cheating helper,
@@ -411,11 +437,15 @@ pub fn helper_offset_b_bit_product(sh: &Shape, bit: usize) -> usize {
 pub fn run_helper_with(chan: &mut impl Chan3, sh: Shape, base: u64, n: usize, with_a: &[u8; 32], with_b: &[u8; 32], tamper: Option<&mut dyn FnMut(&mut Vec<u8>, &mut Vec<u8>)>) {
     sh.check();
     let (pka, pkb) = (PairKeys::new(with_a), PairKeys::new(with_b));
+    let per = par_map(n, |g| {
+        let (mut ta, mut tb) = (Vec::with_capacity(16 * sh.depth()), Vec::with_capacity(helper_bytes_b(&sh)));
+        helper_gate(&corr_a_local(&pka, &sh, base + g as u64), &corr_b_local(&pkb, &sh, base + g as u64), &sh, &mut ta, &mut tb);
+        (ta, tb)
+    });
     let (mut to_a, mut to_b) = (Vec::with_capacity(16 * sh.depth() * n), Vec::with_capacity(helper_bytes_b(&sh) * n));
-    for g in 0..n as u64 {
-        let a = corr_a_local(&pka, &sh, base + g);
-        let b = corr_b_local(&pkb, &sh, base + g);
-        helper_gate(&a, &b, &sh, &mut to_a, &mut to_b);
+    for (ta, tb) in per {
+        to_a.extend_from_slice(&ta);
+        to_b.extend_from_slice(&tb);
     }
     if let Some(f) = tamper {
         f(&mut to_a, &mut to_b);
@@ -491,9 +521,7 @@ impl Ev {
         let r = self.sh.total_bits();
         let masked: Vec<bool> = (0..self.n).flat_map(|g| (0..r).map(move |i| (g, i))).map(|(g, i)| mine[g][i] ^ self.corr[g].bit_mask[i]).collect();
         let other = unpack_bits(&self.swap(chan, pack_bits(&masked)), self.n * r);
-        let mut s64 = Vec::with_capacity(self.n);
-        let mut sfp = Vec::with_capacity(self.n);
-        for g in 0..self.n {
+        let per: Vec<(Vec<u128>, Vec<u64>)> = par_map(self.n, |g| {
             let c = &self.corr[g];
             let (mut v64, mut vfp) = (Vec::with_capacity(r), Vec::with_capacity(self.sh.fp_bits()));
             for i in 0..r {
@@ -505,16 +533,18 @@ impl Ev {
                 let mask = c.bit_mask[i] as i64;
                 let sign_uv = sx * sy;
                 let lin = if self.is_a { (yp as i64) * sx * mask + (xp & yp) as i64 } else { (xp as i64) * sy * mask };
-                v64.push((lin as i128 as u128).wrapping_add((sign_uv as i128 as u128).wrapping_mul(c.bit_z[i])));
+                if i < self.sh.ring_bits() {
+                    v64.push((lin as i128 as u128).wrapping_add((sign_uv as i128 as u128).wrapping_mul(c.bit_z[i])));
+                }
                 if i < self.sh.fp_bits() {
                     let lf = if lin < 0 { fp61_sub(0, (-lin) as u64) } else { lin as u64 };
                     let z = if sign_uv < 0 { fp61_sub(0, c.bit_zfp[i]) } else { c.bit_zfp[i] };
                     vfp.push(fp61_add(lf, z));
                 }
             }
-            s64.push(v64);
-            sfp.push(vfp);
-        }
+            (v64, vfp)
+        });
+        let (s64, sfp): (Vec<Vec<u128>>, Vec<Vec<u64>>) = per.into_iter().unzip();
         (s64, sfp)
     }
 
@@ -528,23 +558,29 @@ impl Ev {
             put_fps(&mut msg, &x.iter().zip(m).map(|(&a, &b)| fp61_sub(a, b)).collect::<Vec<_>>());
         }
         let other = self.swap(chan, msg);
+        // Offset of each item's peer half: B sends `q` words per item to A, A sends `p` words to B.
+        let mut starts = Vec::with_capacity(items.len());
         let mut off = 0;
-        let mut out = Vec::with_capacity(items.len());
-        for (g, o, x) in items {
+        for (_, o, _) in items {
+            starts.push(off);
+            off += 8 * if self.is_a { dims[*o].1 } else { dims[*o].0 };
+        }
+        assert_eq!(off, other.len(), "OLE message length");
+        par_map(items.len(), |it| {
+            let (g, o, x) = &items[it];
             let (p, q) = dims[*o];
             let c = &self.corr[*g];
+            let mut off = starts[it];
             if self.is_a {
                 // A: x_i e_j + z_A.
                 let e = get_fps(&other, &mut off, q);
-                out.push((0..p * q).map(|ij| fp61_add(fp61_mul(x[ij / q], e[ij % q]), c.ole_z[*o][ij])).collect());
+                (0..p * q).map(|ij| fp61_add(fp61_mul(x[ij / q], e[ij % q]), c.ole_z[*o][ij])).collect()
             } else {
                 // B: d_i v_j + z_B.
                 let d = get_fps(&other, &mut off, p);
-                out.push((0..p * q).map(|ij| fp61_add(fp61_mul(d[ij / q], c.ole_mask[*o][ij % q]), c.ole_z[*o][ij])).collect());
+                (0..p * q).map(|ij| fp61_add(fp61_mul(d[ij / q], c.ole_mask[*o][ij % q]), c.ole_z[*o][ij])).collect()
             }
-        }
-        assert_eq!(off, other.len(), "OLE message length");
-        out
+        })
     }
 }
 
@@ -559,7 +595,7 @@ pub struct DkgAbort;
 /// `2 / p61` per `Fp61` batch, and, for a `Z_{2^128}` error that changes the mask mod `2^R`, at most `2^-(128 - R)`.
 fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64) -> Result<(), DkgAbort> {
     let sh = ev.sh;
-    let (r, fpb, dims) = (sh.total_bits(), sh.fp_bits(), sh.ole_dims());
+    let (r, fpb, dims) = (sh.ring_bits(), sh.fp_bits(), sh.ole_dims());
     let key = derive_key(with_peer, "sacrifice");
     let (mut res_ring, mut res_fp) = (0u128, 0u64);
     let mut chs = Vec::with_capacity(ev.n);
@@ -648,14 +684,15 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
 
     // Commodity material: local half from the pair seed, the rest from H.
     let from_h = chan.recv(ROLE_H);
-    let mut off = 0;
-    let mut corr = Vec::with_capacity(n);
-    for gi in 0..n as u64 {
-        let gate = base + gi;
+    let per_msg = if is_a { 16 * depth } else { helper_bytes_b(&sh) };
+    assert_eq!(n * per_msg, from_h.len(), "helper message length");
+    let corr: Vec<Corr> = par_map(n, |gi| {
+        let gate = base + gi as u64;
+        let mut off = gi * per_msg;
         if is_a {
             let mut c = corr_a_local(&pk, &sh, gate);
             c.ot2_rd = (0..depth).map(|_| read16(&from_h, &mut off)).collect();
-            corr.push(Corr {
+            Corr {
                 bit_mask: c.bit_u,
                 bit_z: c.bit_z,
                 bit_zfp: c.bit_zfp,
@@ -669,12 +706,14 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
                 ole_z: c.ole_z,
                 ot_send_r: c.ot1_r,
                 ot_recv: c.ot2_delta.into_iter().zip(c.ot2_rd).collect(),
-            });
+            }
         } else {
             let mut c = corr_b_local(&pk, &sh, gate);
             for i in 0..sh.total_bits() {
-                c.bit_z.push(read_u128(&from_h, &mut off));
-                c.bit_sz.push(read_u128(&from_h, &mut off));
+                if i < sh.ring_bits() {
+                    c.bit_z.push(read_u128(&from_h, &mut off));
+                    c.bit_sz.push(read_u128(&from_h, &mut off));
+                }
                 if i < sh.fp_bits() {
                     c.bit_zfp.push(read_u64(&from_h, &mut off));
                     c.bit_szfp.push(read_u64(&from_h, &mut off));
@@ -685,7 +724,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
                 c.ole_sz.push(get_fps(&from_h, &mut off, p * q));
             }
             c.ot1_rd = (0..depth).map(|_| read16(&from_h, &mut off)).collect();
-            corr.push(Corr {
+            Corr {
                 bit_mask: c.bit_v,
                 bit_z: c.bit_z,
                 bit_zfp: c.bit_zfp,
@@ -699,10 +738,9 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
                 ole_z: c.ole_z,
                 ot_send_r: c.ot2_r,
                 ot_recv: c.ot1_delta.into_iter().zip(c.ot1_rd).collect(),
-            });
+            }
         }
-    }
-    assert_eq!(off, from_h.len(), "helper message length");
+    });
     let ev = Ev { is_a, sh, n, corr };
     if check {
         sacrifice(chan, &ev, &with_peer, base)?;
@@ -902,12 +940,11 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     let mut ts_v: Vec<Vec<bool>> = (0..n).map(|_| vec![!is_a]).collect();
     let mut s_cw: Vec<Vec<[u8; 16]>> = vec![Vec::with_capacity(depth); n];
     let mut t_packed = vec![0u32; n];
-    let (mut nl, mut nr, mut tmp) = (Vec::new(), Vec::new(), Vec::new());
     for lvl in 0..depth {
         // Children of every node, and this party's XOR aggregates.
-        let mut kids: Vec<(Vec<([u8; 16], bool)>, Vec<([u8; 16], bool)>)> = Vec::with_capacity(n);
-        let mut agg: Vec<([u8; 16], [u8; 16], bool, bool)> = Vec::with_capacity(n);
-        for gi in 0..n {
+        #[allow(clippy::type_complexity)]
+        let per: Vec<((Vec<([u8; 16], bool)>, Vec<([u8; 16], bool)>), ([u8; 16], [u8; 16], bool, bool))> = par_map(n, |gi| {
+            let (mut nl, mut nr, mut tmp) = (Vec::new(), Vec::new(), Vec::new());
             g.expand(&seeds_v[gi], &mut nl, &mut nr, &mut tmp);
             let lk: Vec<([u8; 16], bool)> = nl.iter().map(|&s| split_t(s)).collect();
             let rk: Vec<([u8; 16], bool)> = nr.iter().map(|&s| split_t(s)).collect();
@@ -918,9 +955,9 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
                 tl ^= xl;
                 tr ^= xr;
             }
-            kids.push((lk, rk));
-            agg.push((al, ar, tl, tr));
-        }
+            ((lk, rk), (al, ar, tl, tr))
+        });
+        let (kids, agg): (Vec<_>, Vec<_>) = per.into_iter().unzip();
         // OT sender messages: candidate j is the aggregate on side j ^ 1 ^ my_bit, re-masked.
         let mut msg = Vec::with_capacity(32 * n);
         for gi in 0..n {
@@ -948,13 +985,11 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
             shares.push((tr ^ bit) as u8);
         }
         let other = ev.swap(chan, shares.clone());
-        for gi in 0..n {
+        let next: Vec<([u8; 16], bool, bool, Vec<[u8; 16]>, Vec<bool>)> = par_map(n, |gi| {
             let o = 18 * gi;
             let cws: [u8; 16] = xor16(&shares[o..o + 16].try_into().unwrap(), &other[o..o + 16].try_into().unwrap());
             let cwl = (shares[o + 16] ^ other[o + 16]) & 1 == 1;
             let cwr = (shares[o + 17] ^ other[o + 17]) & 1 == 1;
-            t_packed[gi] |= ((cwl as u32) << (2 * lvl)) | ((cwr as u32) << (2 * lvl + 1));
-            s_cw[gi].push(cws);
             let (lk, rk) = &kids[gi];
             let len = seeds_v[gi].len();
             let mut ns = Vec::with_capacity(2 * len);
@@ -973,6 +1008,11 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
                 ns.push(sr);
                 nt.push(tr);
             }
+            (cws, cwl, cwr, ns, nt)
+        });
+        for (gi, (cws, cwl, cwr, ns, nt)) in next.into_iter().enumerate() {
+            t_packed[gi] |= ((cwl as u32) << (2 * lvl)) | ((cwr as u32) << (2 * lvl + 1));
+            s_cw[gi].push(cws);
             seeds_v[gi] = ns;
             ts_v[gi] = nt;
         }
@@ -980,13 +1020,10 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
 
     // 6. Leaf: aggregates of leaf words and control bits, then cw = sigma * (T0 -+ C).
     let nw = S * le;
-    let mut w_share: Vec<Vec<u64>> = Vec::with_capacity(n);
-    let mut sigma: Vec<u64> = Vec::with_capacity(n);
-    let mut blk = Vec::new();
-    for gi in 0..n {
+    let leaf: Vec<(Vec<u64>, u64)> = par_map(n, |gi| {
+        let (mut blk, mut tmp) = (Vec::new(), Vec::new());
         let mut c = vec![0u64; nw];
         let mut tau = 0u64;
-        blk.clear();
         for seed in &seeds_v[gi] {
             for i in 0..nw {
                 let mut b = *seed;
@@ -1004,9 +1041,10 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
             }
             tau += t as u64;
         }
-        w_share.push((0..nw).map(|i| if is_a { fp61_sub(t0[gi][i], c[i]) } else { fp61_add(t0[gi][i], c[i]) }).collect());
-        sigma.push(if is_a { tau } else { fp61_sub(0, tau) });
-    }
+        let w: Vec<u64> = (0..nw).map(|i| if is_a { fp61_sub(t0[gi][i], c[i]) } else { fp61_add(t0[gi][i], c[i]) }).collect();
+        (w, if is_a { tau } else { fp61_sub(0, tau) })
+    });
+    let (w_share, sigma): (Vec<Vec<u64>>, Vec<u64>) = leaf.into_iter().unzip();
     let o_sw = o_t0 + 2;
     let mut items = Vec::new();
     for gi in 0..n {
@@ -1190,6 +1228,8 @@ mod tests {
 
     #[test]
     fn dkg_keys_equal_dealer_keys() {
+        // The parallel per-gate path must give the same bytes as the dealer (results are thread-count independent).
+        set_threads(3);
         let g = AesGgm::new();
         for (si, &sh) in SHAPES.iter().enumerate() {
             let sd = seeds(si as u8);
