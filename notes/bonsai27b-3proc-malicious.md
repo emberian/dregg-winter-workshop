@@ -81,7 +81,13 @@ The previous version's two gap witnesses no longer exist as attacks:
 - The wrong ring re-share message inside a truncation (`trunc_w`) has no counterpart, because the field-linear truncation sends no such message. Its closest analogues are a wrong opening share (`trunc_open`) and wrong dealt floors (`trunc_dealer`), both rejected.
 - An error on a spline output share (`spline_eval`) is now rejected, because the payload carries the MAC.
 
-`--suite --dealer-free` reruns every class with the dealer-free spline correlations (`notes/dealer-free-3custodian.md`) and adds three helper deviations (`dkg_product`, `dkg_ole`, `dkg_pad`). Results are in `bonsai27b_3proc_malicious_suite_dealer_free.json`.
+`--suite --dealer-free` reruns every class with the dealer-free spline correlations (`notes/dealer-free-3custodian.md`) and adds three helper deviations. Results are in `bonsai27b_3proc_malicious_suite_dealer_free.json` (2 tokens, binary at e97cb8d). 22 classes have their tooth:
+- every custodian class except `spline_dealer`;
+- `dkg_product` and `dkg_ole` (wrong mask-bit product and payload-OLE shares from the helper; caught by the generation's sacrifice, not by the dual check);
+- `dkg_pad` (wrong OT pad; caught by the dual check);
+- the out-of-calibration input.
+
+**`spline_dealer` in dealer-free mode is unresolved.** The suite run's real checker accepted it, while two direct runs (`--dealer-free --deviate spline_dealer:0`, with and without `dual`) rejected it. In dealer-free mode both spline runs should take preprocessed correlations, which would make the dealer branch that carries this deviation unreachable, yet the deviation fires (at call 10). Why it fires, and why one run accepted it, is not yet explained.
 
 ## 4. Honest overhead
 
@@ -103,4 +109,6 @@ Per element, a verified truncation costs two field-linear runs plus a cube-sized
 - **Mode B** is now checked end to end, not step by step. The conversion to `Z_Q5`, the body shares and the decryption shares run on values. The exact authenticated decryption (carry recovered through the `{1, 2, 3}` / `{-3, -2, -1}` separation, `carry_classes`) feeds a Freivalds zero test `Y r = X (W_int r)` per row. Here `r` comes from a commit-then-reveal coin toss and `W_int` is public to the custodians, so any deviation passes with probability `<= 1/p61` per row (suite rows `modeb_body`, `modeb_dec`, `carry_tuple`). What it does not give is *privacy* against a deviating custodian beyond security with abort: whether the run aborts can depend on the data in the unauthenticated conversion steps, so a selective abort may leak about one bit per run.
 - **`carry_tuple` weakened run.** With Freivalds, range and dual checks off, a corrupted carry is still rejected by a MAC stream check in `out_proj`. The tuple error itself is MAC-consistent, and I have not traced which opening catches the garbage downstream. The suite's weakened run therefore disables MACs too; this interaction is unexplained.
 - **Bounded adversarial slack.** A corrupt custodian can move each truncated value by one unit beyond the honest carry, and each spline output by about `3 dmax`. `dmax` per table (output units): `exp` `4.8e-2`, `rsqrt` seeds `5.8e-2` / `1.0e-2` / `2.6e-3` / `1.8e-3`, `silu64` `3.0e-3`, sigmoid and decay gates `<= 1.6e-4`, `silu16` `5.1e-5`. The `exp` and `rsqrt` values come from the kink buckets (`exp(min(x, 0.5))`, `rsqrt(max(w, W/64))`), which honest inputs do not reach, but the tolerance is global. The `rsqrt` seed slack is absorbed by the Newton steps; the `exp` slack (up to about `0.14` on decay factors) is not. A per-site honest-domain tolerance or finer tables would shrink it. The range proofs carry the slack stated in section 2.
+- **`spline_dealer` under `--dealer-free`**: see section 3, unexplained.
+- **Idle-machine overhead at 48 tokens**: requested from the build box, not yet returned.
 - **Trace openings** to the client (`--trace`) are unauthenticated debug output.
