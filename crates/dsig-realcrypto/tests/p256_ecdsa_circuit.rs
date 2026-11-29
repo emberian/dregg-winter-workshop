@@ -91,7 +91,7 @@ fn ecdsa_honest_rfc6979_proves() {
     let t0 = Instant::now();
     let a = c.assign(&q, &e, &Choices::honest(&q, &e, &r, &s));
     let t_assign = t0.elapsed();
-    assert!(a.closes, "honest assignment satisfies the gates");
+    assert!(a.closes && c.violations(&a).is_empty(), "honest assignment satisfies the gates");
     let t0 = Instant::now();
     let proof = c.prove_assignment(&a, &mut rng);
     let t_prove = t0.elapsed();
@@ -426,7 +426,7 @@ fn ecdsa_key_rejects_abscissa_zero_and_n() {
             a.key.set(&format!("{wit}_l{j}"), 0, Fp::ZERO);
         }
         a.key.set(&format!("{wit}_l{i}"), 0, (Fp::new(xc.window(W * i, W)) - Fp::new(m.window(W * i, W))).inverse());
-        c.resolve_carries(&mut a);
+        assert!(c.resolve_carries(&mut a));
         let key_only: Vec<_> = c.violations(&a).into_iter().filter(|(t, _)| *t == "key").collect();
         assert_eq!(key_only, vec![("key", gate.to_string())]);
     }

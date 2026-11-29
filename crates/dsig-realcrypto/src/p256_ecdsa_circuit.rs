@@ -412,7 +412,10 @@ pub struct Assignment {
     pub ec: Fill,
     pub fin: Fill,
     pub key: Fill,
-    /// Every division was exact and every carry in range: the assignment satisfies the gates.
+    /// Every quotient the builder computed was an exact division, every carry fit its bits, row
+    /// `0` produced `gq` and the ladder ended at a finite point. For honest choices the gates then
+    /// hold; mutated choices (`g1`, `blank`) can close and still violate gates, which
+    /// [`EcdsaCircuit::violations`] lists.
     pub closes: bool,
     /// The accumulator after the last row.
     pub result: Pt,
@@ -517,8 +520,9 @@ impl EcdsaCircuit {
         st.out
     }
 
-    /// The assignment for statement `(q, e)` and the prover's `ch`. It satisfies the descriptor
-    /// exactly when `closes`; otherwise the unsatisfiable equations are left unsatisfied.
+    /// The assignment for statement `(q, e)` and the prover's `ch`, with the equations that have no
+    /// solution left unsatisfied (then `closes` is false). Whether every gate holds is
+    /// [`EcdsaCircuit::violations`]; the buses are checked only by the verifier.
     pub fn assign(&self, q: &Pt, e: &U256, ch: &Choices) -> Assignment {
         let mut ok = true;
         let (pb, nbig, nb, qb) = (big(&P), big(&N), W * L, W * LQ);
@@ -652,10 +656,11 @@ impl EcdsaCircuit {
             .collect()
     }
 
-    /// Recompute every carry of `a` after its columns were edited.
-    pub fn resolve_carries(&self, a: &mut Assignment) {
-        let closes = [&mut a.ec, &mut a.fin, &mut a.key].map(|f| f.solve_carries(&self.desc));
-        a.closes = closes.iter().all(|&c| c);
+    /// Recompute every carry of `a` after its columns were edited, and return whether every carry
+    /// fits. `closes` keeps what the builder found.
+    pub fn resolve_carries(&self, a: &mut Assignment) -> bool {
+        let fits = [&mut a.ec, &mut a.fin, &mut a.key].map(|f| f.solve_carries(&self.desc));
+        fits.iter().all(|&c| c)
     }
 
     pub fn witness(&self, a: &Assignment) -> Witness<'_> {
