@@ -770,4 +770,57 @@ theorem circuitDescriptor_complete (c : Circuit) (hwf : GatesWF c.gates)
       · exact pullY_complete c hwf hfit pub pin
       · cases hp
 
+/-! ## A concrete circuit: validity and teeth -/
+
+/-- Two inputs, their conjunction, and one public output row copying it. -/
+def andCircuit : Circuit := { gates := [.inp, .inp, .and 0 1, .and 2 2], nOut := 1 }
+
+theorem andCircuit_wf : GatesWF andCircuit.gates := by
+  intro r h
+  have hr : r = 0 ∨ r = 1 ∨ r = 2 ∨ r = 3 := by
+    simp only [andCircuit, List.length_cons, List.length_nil] at h; omega
+  rcases hr with rfl | rfl | rfl | rfl <;> simp [andCircuit, Gate.WFAt]
+
+/-- The emitted descriptor passes dsig's schema validator and encodes canonically. -/
+theorem andCircuit_valid :
+    (validateDescriptor (circuitDescriptor andCircuit)).isOk = true ∧
+      Dsig.Emit.Dcbor.WF (encodeDescriptor (circuitDescriptor andCircuit)) := by
+  decide
+
+/-- Public column with both inputs `1` and the given claimed output. -/
+def andPub (out : Bool) : TableAssignment := fun _ _ r =>
+  if r = 0 ∨ r = 1 then bit true else if r = 3 then bit out else Fp61.ofNat 0
+
+/-- The descriptor without the gate tying public rows to the public column. -/
+def mutantNoPubGate : CanonicalDescriptor :=
+  { circuitDescriptor andCircuit with
+    polyGates := [{ name := "gate_eval", table := "g", expr := evalGateExpr }] }
+
+/-- With inputs `1, 1` the honest witness is accepted for the output `1` and rejected for the
+claimed output `0`; dropping the public-row gate accepts the false claim. -/
+#tooth tooth_wrong_output_rejected :
+    checkSatBool (circuitDescriptor andCircuit) (andPub true)
+        (witnessOf andCircuit fun _ => true) = true ∧
+    checkSatBool (circuitDescriptor andCircuit) (andPub false)
+        (witnessOf andCircuit fun _ => true) = false ∧
+    checkSatBool mutantNoPubGate (andPub false) (witnessOf andCircuit fun _ => true) = true := by
+  decide
+
+/-- No witness at all satisfies the descriptor for the false claim `1 ∧ 1 = 0`. -/
+#tooth tooth_wrong_output_unsat :
+    ∀ wit : TableAssignment, ¬ Sat (circuitDescriptor andCircuit) (andPub false) wit := by
+  intro wit hsat
+  have h := circuitDescriptor_sound andCircuit andCircuit_wf (by decide) (andPub false) wit
+    (fun _ => true) (fun r hr => by
+      have hr' : r = 0 ∨ r = 1 := by
+        rcases r with _ | _ | _ | _ | r
+        · exact .inl rfl
+        · exact .inr rfl
+        · cases hr
+        · cases hr
+        · cases hr
+      rcases hr' with rfl | rfl <;> rfl) hsat 3 (by decide)
+  revert h
+  decide
+
 end PanZk.Compile
