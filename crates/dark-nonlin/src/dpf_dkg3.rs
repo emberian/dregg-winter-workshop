@@ -138,7 +138,7 @@ pub struct GateShare {
 // AES-CTR streams
 // ------------------------------------------------------------------------------------------------------
 
-fn derive_key(seed: &[u8; 32], label: &str) -> Aes128 {
+pub(crate) fn derive_key(seed: &[u8; 32], label: &str) -> Aes128 {
     let mut inp = b"hfhss/dpf-dkg3/v1/".to_vec();
     inp.extend_from_slice(label.as_bytes());
     inp.extend_from_slice(seed);
@@ -150,7 +150,7 @@ fn derive_key(seed: &[u8; 32], label: &str) -> Aes128 {
 /// AES-CTR keystream, `XOF_BLOCKS` blocks per refill.
 const XOF_BLOCKS: usize = 8;
 
-struct Xof<'a> {
+pub(crate) struct Xof<'a> {
     aes: &'a Aes128,
     nonce: u64,
     ctr: u64,
@@ -159,7 +159,7 @@ struct Xof<'a> {
 }
 
 impl<'a> Xof<'a> {
-    fn new(aes: &'a Aes128, nonce: u64) -> Self {
+    pub(crate) fn new(aes: &'a Aes128, nonce: u64) -> Self {
         Self { aes, nonce, ctr: 0, buf: [[0; 16]; XOF_BLOCKS], pos: 16 * XOF_BLOCKS }
     }
     fn refill(&mut self) {
@@ -182,13 +182,13 @@ impl<'a> Xof<'a> {
         }
         out
     }
-    fn bit(&mut self) -> bool {
+    pub(crate) fn bit(&mut self) -> bool {
         self.bytes::<1>()[0] & 1 == 1
     }
-    fn u128(&mut self) -> u128 {
+    pub(crate) fn u128(&mut self) -> u128 {
         u128::from_le_bytes(self.bytes::<16>())
     }
-    fn fp(&mut self) -> u64 {
+    pub(crate) fn fp(&mut self) -> u64 {
         fp61_reduce128(u128::from_le_bytes(self.bytes::<16>()))
     }
     fn block(&mut self) -> [u8; 16] {
@@ -328,13 +328,13 @@ fn helper_bytes_b(sh: &Shape) -> usize {
     32 * sh.ring_bits() + 16 * sh.fp_bits() + 16 * sh.ole_dims().iter().map(|(p, q)| p * q).sum::<usize>() + 16 * sh.depth()
 }
 
-fn read_u128(b: &[u8], off: &mut usize) -> u128 {
+pub(crate) fn read_u128(b: &[u8], off: &mut usize) -> u128 {
     let v = u128::from_le_bytes(b[*off..*off + 16].try_into().unwrap());
     *off += 16;
     v
 }
 
-fn read_u64(b: &[u8], off: &mut usize) -> u64 {
+pub(crate) fn read_u64(b: &[u8], off: &mut usize) -> u64 {
     let v = u64::from_le_bytes(b[*off..*off + 8].try_into().unwrap());
     *off += 8;
     v
@@ -356,7 +356,7 @@ fn get_fps(b: &[u8], off: &mut usize, n: usize) -> Vec<u64> {
     (0..n).map(|_| read_u64(b, off)).collect()
 }
 
-fn pack_bits(bits: &[bool]) -> Vec<u8> {
+pub(crate) fn pack_bits(bits: &[bool]) -> Vec<u8> {
     let mut out = vec![0u8; bits.len().div_ceil(8)];
     for (i, &b) in bits.iter().enumerate() {
         out[i / 8] |= (b as u8) << (i % 8);
@@ -364,7 +364,7 @@ fn pack_bits(bits: &[bool]) -> Vec<u8> {
     out
 }
 
-fn unpack_bits(b: &[u8], n: usize) -> Vec<bool> {
+pub(crate) fn unpack_bits(b: &[u8], n: usize) -> Vec<bool> {
     assert!(b.len() == n.div_ceil(8), "bit message length");
     (0..n).map(|i| (b[i / 8] >> (i % 8)) & 1 == 1).collect()
 }
