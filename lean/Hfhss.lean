@@ -16,3 +16,4 @@ import Hfhss.VerifiedGates
 import Hfhss.ValidationLiftAndRounding
 import Hfhss.SettlementSoundness
 import Hfhss.ScalarOneHot
+import Hfhss.CompactMlweDistributions
