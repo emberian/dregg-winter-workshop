@@ -1,10 +1,12 @@
 //! `aes128_gcm_circuit`: HVZK proofs of AES-128-GCM tags against the Lean-emitted descriptors.
 
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use dsig_field::Fp;
 use dsig_field::rng::XofRng;
 use dsig_piop::ZkVerifyError;
+use dsig_piop::ir::ColumnKind;
 use dsig_realcrypto::aes128_gcm::{Aes128, Aes128Gcm, gf256_mul, sbox_table};
 use dsig_realcrypto::aes128_gcm_circuit::*;
 use dsig_realcrypto::hex;
@@ -146,6 +148,61 @@ fn zerocheck(table: &str) -> Result<(), Aes128GcmError> {
 
 const CHANNEL_BALANCE: Result<(), Aes128GcmError> = Err(Aes128GcmError::Verify(ZkVerifyError::ChannelBalance));
 
+/// What `tr` violates, read off the pinned descriptor by interpreting its gates and buses on the
+/// assignment: every `(gate, row)` whose polynomial is nonzero, and every bus whose signed tuple
+/// multiset does not cancel. This lets a tooth state exactly which constraint family it breaks,
+/// which the verifier's `Zerocheck { table }` does not.
+fn violations(c: &Aes128GcmCircuit, tr: &Aes128GcmTrace) -> (BTreeSet<(String, usize)>, BTreeSet<String>) {
+    let desc = c.descriptor();
+    let wit = c.witness(tr);
+    let cols: Vec<Vec<Vec<Fp>>> = desc
+        .tables()
+        .iter()
+        .map(|t| {
+            (0..t.columns().len())
+                .map(|i| match t.columns()[i].kind() {
+                    ColumnKind::Preprocessed => t.preprocessed_values(i).expect("preprocessed"),
+                    _ => wit.get(t.name(), t.columns()[i].name()).expect("assigned").to_vec(),
+                })
+                .collect()
+        })
+        .collect();
+    let mut gates = BTreeSet::new();
+    for g in desc.poly_gates() {
+        let col = &cols[g.table()];
+        for r in 0..desc.tables()[g.table()].rows() {
+            if g.expr().eval(|i| col[i][r]) != Fp::ZERO {
+                gates.insert((g.name().to_string(), r));
+            }
+        }
+    }
+    let mut buses = BTreeSet::new();
+    for b in desc.buses() {
+        let mut sum: HashMap<Vec<u64>, Fp> = HashMap::new();
+        for term in b.terms() {
+            let col = &cols[term.table()];
+            for r in 0..desc.tables()[term.table()].rows() {
+                let n = term.numerator().eval(|i| col[i][r]);
+                if n != Fp::ZERO {
+                    *sum.entry(term.tuple().iter().map(|e| e.eval(|i| col[i][r]).value()).collect()).or_insert(Fp::ZERO) += n;
+                }
+            }
+        }
+        if sum.values().any(|n| *n != Fp::ZERO) {
+            buses.insert(b.name().to_string());
+        }
+    }
+    (gates, buses)
+}
+
+fn at(rows: &[(&str, usize)]) -> BTreeSet<(String, usize)> {
+    rows.iter().map(|(g, r)| (g.to_string(), *r)).collect()
+}
+
+fn named(buses: &[&str]) -> BTreeSet<String> {
+    buses.iter().map(|b| b.to_string()).collect()
+}
+
 struct Fixture {
     k: Kat,
     c: &'static Aes128GcmCircuit,
@@ -169,18 +226,31 @@ impl Fixture {
     }
 }
 
-/// FIPS 197 §5.2: the round key after `k`, for round `round >= 1`.
-fn next_round_key(k: &[u8; 16], round: usize) -> [u8; 16] {
+/// FIPS 197 §5.2: the round key after `k`, for round `round >= 1`, with `sub(round, j, x)` in
+/// place of the S-box on byte `j` of the rotated last word.
+fn next_round_key_with(k: &[u8; 16], round: usize, sub: &dyn Fn(usize, usize, u8) -> u8) -> [u8; 16] {
     let rcon = (1..round).fold(1u8, |rc, _| gf256_mul(rc, 2));
     let mut out = [0u8; 16];
     for i in 0..16 {
         out[i] = if i < 4 {
-            k[i] ^ sbox_table()[k[12 + (i + 1) % 4] as usize] ^ if i == 0 { rcon } else { 0 }
+            k[i] ^ sub(round, i, k[12 + (i + 1) % 4]) ^ if i == 0 { rcon } else { 0 }
         } else {
             k[i] ^ out[i - 4]
         };
     }
     out
+}
+
+fn next_round_key(k: &[u8; 16], round: usize) -> [u8; 16] {
+    next_round_key_with(k, round, &|_, _, x| sbox_table()[x as usize])
+}
+
+#[test]
+fn honest_trace_violates_nothing() {
+    for k in [case2(), case4()] {
+        let f = Fixture::new(k, 9);
+        assert_eq!(violations(f.c, &f.honest()), (at(&[]), named(&[])));
+    }
 }
 
 #[test]
@@ -262,52 +332,92 @@ fn tooth_tampered_public_iv_rejected() {
 
 #[test]
 fn tooth_flipped_sbox_output_bit_rejected() {
-    // One bit of `ht` (round 5, byte 3) or `jt` (round 10, byte 12) flipped, everything else
-    // honest: gates `h_d*`, `h_mc*` (resp. `j_d*`, `j_fr*`) of that row fail, as does the pull
-    // `sb_h3` (resp. `sb_j12`).
+    // One bit of one S-box output flipped (`ht` round 5 byte 3, then `jt` round 10 byte 12), with
+    // the rest of the round, every later round, `H`, GHASH, the tag and all multiplicities
+    // computed from the flipped value. Every gate holds; the one violated relation is the pull
+    // `sb_h3` (resp. `sb_j12`), whose pair `(x, y)` is not a row of `sbox`.
     let mut f = Fixture::new(case2(), 14);
-    let mut tr = f.honest();
-    tr.aes[5].h.t[3] ^= 0x04;
-    assert_eq!(f.prove_then_verify(&tr), zerocheck(AES_TABLE));
-
-    let mut tr = f.honest();
-    tr.aes[LAST_ROUND].j.t[12] ^= 0x80;
-    assert_eq!(f.prove_then_verify(&tr), zerocheck(AES_TABLE));
-}
-
-#[test]
-fn tooth_forged_sbox_output_with_consistent_trace_rejected() {
-    // The forger substitutes a wrong byte for one S-box output and computes the rest of the
-    // round, every later round, `H`, GHASH, the tag and all multiplicities from it. Every gate
-    // holds; the only failure is that the pair `(x, y)` is not a row of `sbox` (pull `sb_h3` for
-    // the first trace, `sb_j12` for the second).
-    let mut f = Fixture::new(case2(), 15);
     let honest = f.honest();
     let keys = *Aes128::new(&f.k.key).round_keys();
-    for site in [SboxSite { user: SboxUser::H, round: 5, byte: 3 }, SboxSite { user: SboxUser::J, round: 10, byte: 12 }] {
+    for (site, pull) in [(SboxSite { user: SboxUser::H, round: 5, byte: 3 }, "sb_h3"), (SboxSite { user: SboxUser::J, round: 10, byte: 12 }, "sb_j12")] {
         let sub = |at: SboxSite, b: u8| sbox_table()[b as usize] ^ if at == site { 0x04 } else { 0 };
         let tr = f.c.trace_with(&keys, &f.k.iv, &honest.x, &sub);
         assert_ne!(tr.tag, honest.tag);
+        assert_eq!(violations(f.c, &tr), (at(&[]), named(&[pull])));
         assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
     }
 }
 
 #[test]
+fn tooth_forged_key_schedule_sbox_output_rejected() {
+    // The key schedule's S-box output for byte 1 of round 3 is replaced by a wrong byte, the round
+    // keys 3..10 follow the schedule from it, and both encryptions, GHASH, the tag and the
+    // multiplicities are computed from those keys. Every gate holds (the key-schedule gates read
+    // the committed `g`); the one violated relation is the pull `sb_k1`.
+    let mut f = Fixture::new(case2(), 15);
+    let honest = f.honest();
+    let forged = |round: usize, j: usize, x: u8| sbox_table()[x as usize] ^ if (round, j) == (3, 1) { 0x40 } else { 0 };
+    let mut keys = [[0u8; 16]; 11];
+    keys[0] = f.k.key;
+    for r in 1..=10 {
+        keys[r] = next_round_key_with(&keys[r - 1], r, &forged);
+    }
+    let sub = |at: SboxSite, b: u8| match at.user {
+        SboxUser::KeySchedule => forged(at.round, at.byte, b),
+        _ => sbox_table()[b as usize],
+    };
+    let tr = f.c.trace_with(&keys, &f.k.iv, &honest.x, &sub);
+    assert_ne!(tr.tag, honest.tag);
+    assert_eq!(violations(f.c, &tr), (at(&[]), named(&["sb_k1"])));
+    assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
+}
+
+/// Rerun Algorithm 1 from row `from` of `gh` with `Z` entering that row replaced by `z`, then
+/// the tag row, the tag and every multiplicity, so that the trace is consistent after `from`.
+fn rerun_ghash_from(tr: &mut Aes128GcmTrace, from: usize, z: u128) {
+    let shift = |v: u128| if v & 1 == 1 { (v >> 1) ^ (0xe1 << 120) } else { v >> 1 };
+    let bytes = |b: u128| b.to_be_bytes().map(|x| Fp::new(x as u64));
+    let h = tr.gh[0].v;
+    let (mut z, mut v, mut w) = (z, tr.gh[from].v, tr.gh[from].w);
+    for r in from..tr.x.len() / 16 * GH_STEPS {
+        let (i, j) = (r / GH_STEPS, r % GH_STEPS);
+        if j == 0 {
+            (z, v, w) = (0, h, z);
+        }
+        let xi = u128::from_be_bytes(tr.x[16 * i..16 * i + 16].try_into().expect("16 bytes"));
+        let z_next = if ((w >> 127) ^ (xi >> (127 - j))) & 1 == 1 { z ^ v } else { z };
+        tr.gh[r] = GhRow { zp: z, v, w, z: bytes(z_next), vn: bytes(shift(v)), ..GhRow::default() };
+        (z, v, w) = (z_next, shift(v), w.rotate_left(1));
+    }
+    let fin = &mut tr.aes[TAG_ROW];
+    fin.h.t = z.to_be_bytes();
+    fin.h.d = d_of(&fin.h.t);
+    tr.tag = core::array::from_fn(|i| fin.h.t[i] ^ fin.j.t[i]);
+    tr.count_multiplicities();
+}
+
+#[test]
 fn tooth_wrong_ghash_product_byte_rejected() {
-    // Row 200 of `gh` (block 1, step 72): `z5` is not the packed byte of `Z ^ x V`; gate `gh_z5`.
+    // Row 200 of `gh` (block 1, step 72): `z5` is not the packed byte of `Z ^ x V`. Left alone
+    // otherwise, gate `gh_z5` fails on row 200 and the pull `gh_chain` does not link row 201.
     let mut f = Fixture::new(case2(), 16);
-    let mut tr = f.honest();
+    let honest = f.honest();
+    let mut tr = honest.clone();
     tr.gh[200].z[5] += Fp::ONE;
+    assert_eq!(violations(f.c, &tr), (at(&[("gh_z5", 200)]), named(&["gh_chain"])));
     assert_eq!(f.prove_then_verify(&tr), zerocheck(GH_TABLE));
 
-    // The same with the next row's `zp` following the wrong value, so that `gh_chain` still
-    // links rows 200 and 201: `gh_z5` fails on row 200, and on row 201 whose `z` is the honest one.
-    let mut tr = f.honest();
+    // A wrong product bit on row 200 carried through: GHASH from row 201 on, `Y_m`, the tag and
+    // the multiplicities are computed from it. The one violated relation is gate `gh_z5` on
+    // row 200.
+    let mut tr = honest.clone();
+    rerun_ghash_from(&mut tr, 201, honest.gh[201].zp);
+    assert_eq!(tr, honest);
     let z = tr.gh[201].zp ^ (1 << 80);
     tr.gh[200].z = z.to_be_bytes().map(|b| Fp::new(b as u64));
-    tr.gh[201].zp = z;
-    tr.count_multiplicities();
-    assert_eq!(tr.gh[200].mch, Fp::ONE);
+    rerun_ghash_from(&mut tr, 201, z);
+    assert_ne!(tr.tag, honest.tag);
+    assert_eq!(violations(f.c, &tr), (at(&[("gh_z5", 200)]), named(&[])));
     assert_eq!(f.prove_then_verify(&tr), zerocheck(GH_TABLE));
 }
 
@@ -331,20 +441,11 @@ fn tooth_truncated_ghash_rejected() {
 
 #[test]
 fn tooth_flipped_round_key_bit_rejected() {
-    // One bit of `k` on row 4, everything else honest: gates `key18` and `key50`, `h_mc18` and
-    // `j_mc18` on row 4, and the pull `aes_chain` from row 5.
+    // One bit of round key 4 flipped, round keys 5..10 following the key schedule from it, and
+    // both encryptions, GHASH, the tag and the multiplicities computed from those keys. The one
+    // violated family is the key schedule on row 4: gate `key18` (word 0, `k = kp ^ g ^ rcon`)
+    // and gate `key50`, which chains word 1 to the flipped `k18`.
     let mut f = Fixture::new(case2(), 18);
-    let mut tr = f.honest();
-    tr.aes[4].k[2] ^= 0x04;
-    assert_eq!(f.prove_then_verify(&tr), zerocheck(AES_TABLE));
-}
-
-#[test]
-fn tooth_forged_key_schedule_row_rejected() {
-    // Round key 4 is replaced, round keys 5..10 follow the key schedule from the forged value,
-    // and both encryptions, GHASH, the tag and the multiplicities are computed from the forged
-    // keys. Only gates `key*` of row 4 fail (`key18`, and `key50` which reads `k18`).
-    let mut f = Fixture::new(case2(), 19);
     let honest = f.honest();
     let mut keys = *Aes128::new(&f.k.key).round_keys();
     for r in 1..=10 {
@@ -356,6 +457,7 @@ fn tooth_forged_key_schedule_row_rejected() {
     }
     let tr = f.c.trace_with(&keys, &f.k.iv, &honest.x, &|_, b| sbox_table()[b as usize]);
     assert_ne!(tr.tag, honest.tag);
+    assert_eq!(violations(f.c, &tr), (at(&[("key18", 4), ("key50", 4)]), named(&[])));
     assert_eq!(f.prove_then_verify(&tr), zerocheck(AES_TABLE));
 }
 
