@@ -101,17 +101,17 @@ theorem advLoA_eq (P : LweParams) (C : CostModel) (nr β : Nat) :
   simp only [advLoA, forceNat_eq, forceInt_eq]
   rfl
 
-def bandsOKρ (C : CostModel) (Tnum Tden : Nat) (adv : Int) (β : Nat) : Nat → List (Nat × Int) → Bool
-  | νprev, [] => bandOK C Tnum Tden adv νprev 0 β
-  | νprev, (ν, ρ) :: rest => bandOK C Tnum Tden adv νprev ρ β && bandsOKρ C Tnum Tden adv β ν rest
+def bandsOKρ (C : CostModel) (credit : Int) (Tnum Tden : Nat) (adv : Int) (β : Nat) : Nat → List (Nat × Int) → Bool
+  | νprev, [] => bandOK C credit Tnum Tden adv νprev 0 β
+  | νprev, (ν, ρ) :: rest => bandOK C credit Tnum Tden adv νprev ρ β && bandsOKρ C credit Tnum Tden adv β ν rest
 
-theorem bandsOKρ_eq (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (ga : Nat) (adv : Int) (β : Nat) :
+theorem bandsOKρ_eq (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat) (ga : Nat) (adv : Int) (β : Nat) :
     ∀ (bands : List (Nat × Nat)) (νprev : Nat),
-      bandsOKρ C Tnum Tden adv β νprev (bands.map fun b => (b.1, rhoLo w ga b.1 b.2))
-        = bandsOK C Tnum Tden w ga adv β νprev bands
+      bandsOKρ C credit Tnum Tden adv β νprev (bands.map fun b => (b.1, rhoLo w ga b.1 b.2))
+        = bandsOK C credit Tnum Tden w ga adv β νprev bands
   | [], _ => rfl
   | (ν, Λ) :: rest, νprev => by
-    simp [bandsOKρ, bandsOK, bandsOKρ_eq C Tnum Tden w ga adv β rest ν]
+    simp [bandsOKρ, bandsOK, bandsOKρ_eq C credit Tnum Tden w ga adv β rest ν]
 
 /-- `ivW β` from forced `log2 π`, `log2 e`, with `log2 β` forced. -/
 def ivWA (lpi le : Iv) (β : Nat) : Iv :=
@@ -137,52 +137,52 @@ def dualOKA (C : CostModel) (Tnum Tden β : Nat) (adv : Int) : Bool :=
 theorem dualOKA_eq (P : LweParams) (C : CostModel) (nr Tnum Tden β : Nat) :
     dualOKA C Tnum Tden β (advLo P C nr β) = dualOK P C nr Tnum Tden β := rfl
 
-def blockOKFast (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (nr0 β0 : Nat) (a : Atoms)
+def blockOKFast (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat) (nr0 β0 : Nat) (a : Atoms)
     (wtab : List Iv) (b : Block) : Bool :=
   (decide (b.βlo ≤ 50) || (decide (nr0 ≤ b.nrmin) && decide (b.βlo ≤ β0))) &&
     forcePairs (b.bands.map fun x => (x.1, rhoLo w b.ga x.1 x.2)) fun ρs =>
       allTab (fun β wβ => decide (β < b.βlo) ||
-        forceInt (advLoA C b.nrmin β a wβ) fun adv => bandsOKρ C Tnum Tden adv β 0 ρs) 50 wtab
+        forceInt (advLoA C b.nrmin β a wβ) fun adv => bandsOKρ C credit Tnum Tden adv β 0 ρs) 50 wtab
 
-theorem blockOKFast_eq (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (βT nr0 β0 : Nat)
+theorem blockOKFast_eq (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat) (βT nr0 β0 : Nat)
     (b : Block) :
-    blockOKFast C Tnum Tden w nr0 β0 (atomsOf P) (wTable 50 (βT - 50)) b
-      = blockOK P C Tnum Tden w βT nr0 β0 b := by
+    blockOKFast C credit Tnum Tden w nr0 β0 (atomsOf P) (wTable 50 (βT - 50)) b
+      = blockOK P C credit Tnum Tden w βT nr0 β0 b := by
   simp only [blockOKFast, forcePairs_eq, forceInt_eq, allTab_wTable, advLoA_eq, bandsOKρ_eq]
   rfl
 
-def blocksOKFast (n : Nat) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (nr0 β0 : Nat) (a : Atoms)
+def blocksOKFast (n : Nat) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat) (nr0 β0 : Nat) (a : Atoms)
     (wtab : List Iv) : List Block → Bool
   | [] => false
-  | [b] => decide (b.nrmin = 0) && blockOKFast C Tnum Tden w nr0 β0 a wtab b
+  | [b] => decide (b.nrmin = 0) && blockOKFast C credit Tnum Tden w nr0 β0 a wtab b
   | b :: b' :: rest =>
-    decide (b.nrmin + b'.ga ≤ n + 1) && blockOKFast C Tnum Tden w nr0 β0 a wtab b
-      && blocksOKFast n C Tnum Tden w nr0 β0 a wtab (b' :: rest)
+    decide (b.nrmin + b'.ga ≤ n + 1) && blockOKFast C credit Tnum Tden w nr0 β0 a wtab b
+      && blocksOKFast n C credit Tnum Tden w nr0 β0 a wtab (b' :: rest)
 
-theorem blocksOKFast_eq (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (βT nr0 β0 : Nat) :
+theorem blocksOKFast_eq (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat) (βT nr0 β0 : Nat) :
     ∀ blocks : List Block,
-      blocksOKFast P.n C Tnum Tden w nr0 β0 (atomsOf P) (wTable 50 (βT - 50)) blocks
-        = blocksOK P C Tnum Tden w βT nr0 β0 blocks
+      blocksOKFast P.n C credit Tnum Tden w nr0 β0 (atomsOf P) (wTable 50 (βT - 50)) blocks
+        = blocksOK P C credit Tnum Tden w βT nr0 β0 blocks
   | [] => rfl
   | [b] => by simp [blocksOKFast, blocksOK, blockOKFast_eq]
   | b :: b' :: rest => by
-    simp [blocksOKFast, blocksOK, blockOKFast_eq, blocksOKFast_eq P C Tnum Tden w βT nr0 β0 (b' :: rest)]
+    simp [blocksOKFast, blocksOK, blockOKFast_eq, blocksOKFast_eq P C credit Tnum Tden w βT nr0 β0 (b' :: rest)]
 
 /-- `hybridOK` with shared values forced once. -/
-def hybridOKFast (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (βT nr0 β0 : Nat)
+def hybridOKFast (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat) (βT nr0 β0 : Nat)
     (blocks : List Block) : Bool :=
   decide (0 < Tden) && decide (2000 * Tnum ≤ C.sieveNum * βT * Tden) && decide (0 < w.sum)
     && decide ((Guess.sq w).sum ≤ w.sum * w.sum)
     && (match blocks with | b :: _ => decide (b.ga = 0) | [] => false)
-    && forceAtoms (atomsOf P) fun a => forceIv ivLogPi fun lpi => forceIv ivLogE fun le =>
-      forceIvList (wTableA lpi le 50 (βT - 50)) fun wtab =>
+    && forceInt credit fun credit => forceAtoms (atomsOf P) fun a => forceIv ivLogPi fun lpi =>
+      forceIv ivLogE fun le => forceIvList (wTableA lpi le 50 (βT - 50)) fun wtab =>
         allTab (fun β wβ => decide (β0 ≤ β) ||
           forceInt (advLoA C nr0 β a wβ) fun adv => dualOKA C Tnum Tden β adv) 50 wtab
-        && blocksOKFast P.n C Tnum Tden w nr0 β0 a wtab blocks
+        && blocksOKFast P.n C credit Tnum Tden w nr0 β0 a wtab blocks
 
-theorem hybridOKFast_eq (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (βT nr0 β0 : Nat)
+theorem hybridOKFast_eq (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat) (βT nr0 β0 : Nat)
     (blocks : List Block) :
-    hybridOKFast P C Tnum Tden w βT nr0 β0 blocks = hybridOK P C Tnum Tden w βT nr0 β0 blocks := by
+    hybridOKFast P C credit Tnum Tden w βT nr0 β0 blocks = hybridOK P C credit Tnum Tden w βT nr0 β0 blocks := by
   simp only [hybridOKFast, hybridOK, forceAtoms_eq, forceIv_eq, forceIvList_eq, forceInt_eq, wTableA_eq,
     allTab_wTable, advLoA_eq, dualOKA_eq, blocksOKFast_eq, Bool.and_assoc]
   cases blocks <;> rfl
@@ -198,10 +198,18 @@ variable {K : Type} [Field K] [LE K] [LT K] [IsLinearOrder K] [LawfulOrderLT K] 
 /-- `hybrid_cost_ge` from the forced evaluation. -/
 theorem hybrid_cost_ge_fast (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {w : List Nat}
     {Tnum Tden βT nr0 β0 : Nat} {blocks : List Block}
-    (h : hybridOKFast P C Tnum Tden w βT nr0 β0 blocks = true)
+    (h : hybridOKFast P C 0 Tnum Tden w βT nr0 β0 blocks = true)
     (g d β N : Nat) (mass : K) (hd : 0 < d) (hβ : 50 ≤ β) (hG : GuessList w g N mass) :
     (Tnum : K) / (Tden : K) ≤ Lattice.hybridCost R P C g d β N mass :=
   hybrid_cost_ge R C hP (by rw [← hybridOKFast_eq]; exact h) g d β N mass hd hβ hG
+
+/-- `hybrid_cost_aut_ge` from the forced evaluation. -/
+theorem hybrid_cost_aut_ge_fast (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {w : List Nat}
+    {aut Tnum Tden βT nr0 β0 : Nat} {blocks : List Block} (haut : 0 < aut)
+    (h : hybridOKFast P C (log2Hi aut) Tnum Tden w βT nr0 β0 blocks = true)
+    (g d β N : Nat) (mass : K) (hd : 0 < d) (hβ : 50 ≤ β) (hG : GuessList w g N mass) :
+    (Tnum : K) / (Tden : K) ≤ Lattice.hybridCostAut R P C aut g d β N mass :=
+  hybrid_cost_aut_ge R C hP haut (by rw [← hybridOKFast_eq]; exact h) g d β N mass hd hβ hG
 
 end Field
 

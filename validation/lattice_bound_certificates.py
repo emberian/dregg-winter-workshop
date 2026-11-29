@@ -130,8 +130,12 @@ class Params:
 
 
 class Model:
-    def __init__(self, sieve, vec=415, zeta=1, eps=2, kannan=False, grover=False):
+    def __init__(self, sieve, vec=415, zeta=1, eps=2, kannan=False, grover=False, credit=0):
         self.sieve, self.vec, self.zeta, self.eps, self.kannan, self.grover = sieve, vec, zeta, eps, kannan, grover
+        self.credit = credit  # 2^40 * (upper bound of log2 |Aut|), subtracted from the guessing term
+
+    def with_aut(self, aut):
+        return Model(self.sieve, self.vec, self.zeta, self.eps, self.kannan, self.grover, log2hi(aut))
 
     def lean(self):
         return f"⟨{self.sieve}, {self.vec}, {self.zeta}, {self.eps}, {str(self.kannan).lower()}, {str(self.grover).lower()}⟩"
@@ -210,8 +214,8 @@ def band_ok(C, T, adv, nuprev, rho, b):
     if 2000 * tn * S <= (C.sieve - C.vec) * b * S * td + 2000 * (adv + rp) * td:
         return True
     if C.grover:
-        return 2 * tn * S <= (nuprev * S + 2 * adv + 2 * rp) * td
-    return tn * S <= (nuprev * S + adv + rp) * td
+        return 2 * tn * S <= (nuprev * S - 2 * C.credit + 2 * adv + 2 * rp) * td
+    return tn * S <= (nuprev * S - C.credit + adv + rp) * td
 
 
 def block_ok(P, C, T, w, ga, nrmin, nus, blo=50):
@@ -228,8 +232,8 @@ def block_ok(P, C, T, w, ga, nrmin, nus, blo=50):
     return True
 
 
-def full_bands(w, ga, T, grover):
-    top = int(T * (2 if grover else 1)) + 2
+def full_bands(w, ga, T, grover, credit=0):
+    top = int((T + credit // S + 1) * (2 if grover else 1)) + 2
     return [nu for nu in range(1, top + 1) if rho_lo(w, ga, nu) > 0]
 
 
@@ -256,7 +260,7 @@ def hybrid_cert(P, C, T, w, width, do_prune=True):
     block size below beta0; the non-tail blocks are then only examined on [beta0, beta_T)."""
     wt, m2 = sum(w), sum(x * x for x in w)
     h2 = -math.log2(m2 / wt ** 2)
-    gt = int(2 * (float(T) + 4) / h2) + 1
+    gt = int(2 * (float(T) + 4 + C.credit / S) / h2) + 1
     spans, ga = [], 0
     while ga < gt:
         gb = min(ga + width(ga), gt)
@@ -269,11 +273,11 @@ def hybrid_cert(P, C, T, w, width, do_prune=True):
         b0 += 1
     blocks = []
     for ga, nrmin in spans:
-        nus = full_bands(w, ga, T, C.grover) if ga > 0 else []
+        nus = full_bands(w, ga, T, C.grover, C.credit) if ga > 0 else []
         if not block_ok(P, C, T, w, ga, nrmin, nus, b0):
             return None
         blocks.append((ga, nrmin, b0, nus))
-    nus = full_bands(w, gt, T, C.grover)
+    nus = full_bands(w, gt, T, C.grover, C.credit)
     if not block_ok(P, C, T, w, gt, 0, nus):
         return None
     blocks.append((gt, 0, 50, nus))
@@ -426,6 +430,82 @@ def emit_row(name, q, n, view, fixed, note, out, summary):
               file=sys.stderr, flush=True)
 
 
+P61 = (1 << 61) - (1 << 54) + 1
+RING_MODELS = (("classical", "validationClassical", Model(584, zeta=0, eps=0, kannan=True)),
+               ("quantum", "validationQuantum", Model(514, zeta=0, eps=0, kannan=True, grover=True)))
+
+
+def ring_groups():
+    """Rows of `validation/concrete_lattice_estimator.py` over C_127^(7)[Y]/(Y^ny + 1), rank 18 ny.
+    (file, [(name, q, n, var_s, var_e, secret weights, Lean term for the error weights, |Aut|, note,
+    (share, honest) or None)])."""
+    q6 = math.prod(LLAMA_PRIMES[:6])
+    tm = (1 << 27) * P61
+    ring = [
+        ("tmhssN2304", tm, 2304, Fr(2, 3), Fr(1, 2), [1, 1, 1], "[1, 2, 1]", 2304,
+         "TM-HSS half-size ring, `q = 2^27 p61`; uniform ternary secret, bit-minus-bit error", None),
+        ("tmhssN4608", tm, 4608, Fr(2, 3), Fr(1, 2), [1, 1, 1], "[1, 2, 1]", 4608,
+         "TM-HSS deployed ring, `q = 2^27 p61`; uniform ternary secret, bit-minus-bit error", None),
+        ("tier2RingFhe", P61, 4608, Fr(2, 3), Fr(21, 2), [1, 1, 1], "(Views.shareSum [1, 2, 1] 21)", 4608,
+         "`ring_fhe.rs`, `q = p61`; uniform ternary secret, centred binomial error `cbd21`", None),
+        ("bonsai4Plane", 257 * 251 * 241 * 239, 2304, Fr(2, 3), Fr(3, 4), [1, 1, 1],
+         "(Views.shareSum Views.cmlweNoise 3)", 2304,
+         "4-plane variant of the Tier-1 ring; uniform ternary secret, three quarter-ternary error draws", None),
+    ]
+    tier1 = []
+    for view, k in (("Joint", 3), ("OneCorrupt", 2), ("TwoCorrupt", 1)):
+        w = share_sum([1, 7, 1], k)
+        tier1.append((f"tier1{view}", q6, 2304, variance(w), Fr(k, 4), w, f"(Views.shareSum Views.cmlweNoise {k})",
+                      2304, f"`subring_ct_pt.rs` Tier-1, `Q_PT6`, {k} honest share{'s' if k > 1 else ''} "
+                      "(weights `1 : 7 : 1` each)", ("[1, 7, 1]", k)))
+    return [("Ring", ring), ("Tier1", tier1)]
+
+
+def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, out, summary):
+    P = Params(n, q, ss, se)
+    width = lambda g: 2 if g < 128 else 8
+    out.append(f"\n/-! ## `{name}`: {note}\n\n`q = {q}`, `n = {n}`, `|Aut| = {aut}`. -/\n")
+    out.append(f"def {name}.params : LweParams := {lean_params(P)}")
+    out.append(f"def {name}.weights : List Nat := {lean_list(w)}")
+    out.append(f"\ntheorem {name}.dist : Views.VarOK {name}.params {name}.weights {noise} := by decide")
+    if shares is not None:
+        out.append(f"\ntheorem {name}.shares : {name}.weights = Views.shareSum {shares[0]} {shares[1]} := by decide")
+    for tag, cname, C0 in RING_MODELS:
+        C = C0.with_aut(aut)
+        s = Fr(C.sieve, DEN)
+        pb = primal_min_beta(P, C.kannan)
+        td, _ = best(lambda t: dual_bound_ok(P, C, t), (s * pb).__floor__() + Fr(2))
+        th, _ = best(lambda t: hybrid_cert(P, C, t, w, width, do_prune=False), td)
+        nr0, b0, blocks = hybrid_cert(P, C, th, w, width)
+        pre = f"{name}.{tag}"
+        out.append(f"\ndef {pre}.blocks : List Block :=\n  [" + ",\n   ".join(
+            f"mkBlock {name}.weights {ga} {nr} {blo} {lean_list(nus)}" for ga, nr, blo, nus in blocks) + "]")
+        out.append(f"\n/-- `{name}`, {tag}: primal `β ≥ {pb}` ({float(s * pb):.1f} bits), dual `≥ {float(td):.1f}`, "
+                   f"hybrid `≥ {float(th):.1f}` bits. -/")
+        out.append(f"theorem {pre} :\n    RowBoundAut {name}.params {cname} {aut} {name}.weights {pb} "
+                   f"({td.numerator}, {td.denominator}) ({th.numerator}, {th.denominator}) :=\n"
+                   f"  rowBoundAut_of_checks (βd := {beta_T(C, td)}) (βh := {beta_T(C, th)}) (nr0 := {nr0}) (β0 := {b0})\n"
+                   f"    (blocks := {pre}.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)\n"
+                   f"    (by decide +kernel) (by decide +kernel)")
+        if tag == "classical":
+            m = witness_m(P, C.kannan, pb)
+            if m is not None:
+                out.append(f"\n/-- The primal block size `{pb}` is attained with `m = {m}` samples. -/")
+                out.append(f"theorem {name}.primalAttained : PrimalAttainedAt {name}.params {cname} {m} {pb} :=\n"
+                           f"  primalAttainedAt_of_witness (by decide) {m} {pb} (by decide) (by decide +kernel)")
+                if C.sieve * pb < DEN * TARGET_BITS:
+                    out.append(f"\n/-- Finding: this row has an explicit primal attack below {TARGET_BITS} bits "
+                               f"({float(s * pb):.1f}). -/")
+                    out.append(f"theorem {name}.primalAttackBelow{TARGET_BITS} :\n    PrimalAttackBelow {name}.params {cname} "
+                               f"{TARGET_BITS} :=\n  primalAttackBelow_of_witness (by decide) {m} {pb} (by decide) "
+                               f"(by decide +kernel) (by decide)")
+        summary.append(dict(row=name, model=tag, q=q, n=n, aut=aut, primal_beta=pb,
+                            primal_bits=float(s * pb), dual_bits=float(td), hybrid_bits=float(th)))
+        print(f"{name:22s} {tag:9s} primal beta >= {pb} ({float(s * pb):.1f} b)  dual >= {float(td):.1f}  "
+              f"hybrid >= {float(th):.1f}  blocks {len(blocks)}  bands {sum(len(b[3]) for b in blocks)}  "
+              f"prefilter nr0 = {nr0}, beta0 = {b0}", file=sys.stderr, flush=True)
+
+
 def emit_teeth(out):
     """For each plane count with a tight row: the largest dimension d - 512 k at which the model itself
     has a primal attack below the target, as an explicit (m, beta)."""
@@ -485,6 +565,14 @@ def main():
         out = [HEADER.format(title=f"Shipped lattice rows: `{fname}` (`ConcreteSecurity/Shipped/{fname}.lean`)")]
         for name, q, n, view, fixed, note in rws:
             emit_row(name, q, n, view, fixed, note, out, summary)
+        with open(os.path.join(args.lean_dir, fname + ".lean"), "w") as fh:
+            fh.write("\n".join(out) + "\n" + FOOTER)
+    for fname, rws in ring_groups():
+        if args.group is not None and fname not in args.group:
+            continue
+        out = [HEADER.format(title=f"Shipped ring rows: `{fname}` (`ConcreteSecurity/Shipped/{fname}.lean`)")]
+        for row in rws:
+            emit_ring_row(*row, out, summary)
         with open(os.path.join(args.lean_dir, fname + ".lean"), "w") as fh:
             fh.write("\n".join(out) + "\n" + FOOTER)
     if args.group is None or "Teeth" in args.group:

@@ -169,6 +169,16 @@ noncomputable def hybridCost (g d β N : Nat) (mass : K) : K :=
   let guess := (if C.grover then R.log2 (N : K) / 2 else R.log2 (N : K)) + lnvec
   R.log2 (R.exp2 lattice + R.exp2 guess) - R.log2 mass
 
+/-- The hybrid cost with an automorphism-orbit credit, as `validation/concrete_lattice_estimator.py`
+    accounts it: the candidate search is charged `max(log2 N - log2 |Aut|, 0)` (after halving under
+    Grover), everything else as in `hybridCost`. -/
+noncomputable def hybridCostAut (aut g d β N : Nat) (mass : K) : K :=
+  let lnvec := 2 * dualAdvBits R P C (P.n - g) d β
+    + R.log2 (rmax 1 (R.log2 (N : K) / R.log2 R.e))
+  let lattice := sieveBits C β + rmax 0 (lnvec - vecBits C β)
+  let guess := rmax ((if C.grover then R.log2 (N : K) / 2 else R.log2 (N : K)) - R.log2 (aut : K)) 0 + lnvec
+  R.log2 (R.exp2 lattice + R.exp2 guess) - R.log2 mass
+
 end Lattice
 
 end Field
