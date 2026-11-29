@@ -10,6 +10,10 @@ description = "leanXMSS aggregation with dsig-agg over the reference implementat
 # workspace's lockfile should not carry.
 [workspace]
 
+[features]
+# Makes `eth-h2h ops` count the verifier's operations; slows everything else down.
+opcount = ["dsig-agg/opcount"]
+
 [dependencies]
 dsig-agg = { path = "../../crates/dsig-agg" }
 dsig-binfield = { path = "../../crates/dsig-binfield" }

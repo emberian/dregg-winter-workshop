@@ -21,6 +21,7 @@ pub const fn clmul_portable(a: u64, b: u64) -> u128 {
 /// falling back to [`clmul_portable`] when target features are unavailable.
 #[inline(always)]
 pub fn clmul_u64(a: u64, b: u64) -> u128 {
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 1);
     #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
     {
         // SAFETY: `target_feature = "pclmulqdq"` guarantees `_mm_clmulepi64_si128` and SSE2/SSE4.1

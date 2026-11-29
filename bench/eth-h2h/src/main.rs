@@ -178,6 +178,35 @@ fn cmd_verify(path: &str, reps: usize) {
     );
 }
 
+/// The operations one verification performs (build with `--features opcount`), one thread.
+fn cmd_ops(path: &str) {
+    use dsig_field::opcount::{ENABLED, OPS, snapshot};
+    assert!(ENABLED, "build with --features opcount");
+    let bytes = std::fs::read(path).expect("proof file");
+    let n = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let (claims, proof_bytes) = bytes[8..].split_at(64 * n);
+    let claims = claims.chunks_exact(64).map(|c| (PublicKey::from_bytes(c[..32].try_into().unwrap()), c[32..].try_into().unwrap())).collect();
+    let stmt = AggregateStatement { anchor: hash_leaf(ANCHOR), claims };
+    let (target, target_name) = target();
+    let proof = AggregateProof::from_bytes(proof_bytes).expect("proof encoding");
+    let before = snapshot();
+    leanxmss::verify_aggregate_at(&stmt, &proof, target).expect("proof verifies");
+    let after = snapshot();
+    let counts: Vec<String> = OPS.iter().zip(before.iter().zip(after)).map(|(op, (b, a))| format!("{op:?}={}", a - b)).collect();
+    let b = proof.bytes();
+    let nonzero = proof_bytes.iter().filter(|&&x| x != 0).count();
+    println!(
+        "[dsig verify ops] target={target_name} sigs={n} {} proof_bytes={} (nonzero {nonzero}) hints={} gkr={} pcs={} wiring={} statement_bytes={}",
+        counts.join(" "),
+        proof_bytes.len(),
+        b.hints,
+        b.gkr,
+        b.pcs,
+        b.wiring,
+        64 * n
+    );
+}
+
 /// Random signatures near valid ones: both verifiers must agree on every one.
 fn cmd_differential(path: &str, trials: usize) {
     let signers = load(path, std::fs::metadata(path).expect("signers file").len() as usize / RECORD);
@@ -226,8 +255,9 @@ fn main() {
         (Some("prove"), Some(path)) => cmd_prove(path, num(2, 1400), num(3, 1), arg(4)),
         (Some("verify"), Some(path)) => cmd_verify(path, num(2, 7)),
         (Some("differential"), Some(path)) => cmd_differential(path, num(2, 2000)),
+        (Some("ops"), Some(path)) => cmd_ops(path),
         _ => {
-            eprintln!("usage: eth-h2h signers N FILE | prove FILE N [REPS [PROOF]] | verify PROOF [REPS] | differential FILE [TRIALS]");
+            eprintln!("usage: eth-h2h signers N FILE | prove FILE N [REPS [PROOF]] | verify PROOF [REPS] | differential FILE [TRIALS] | ops PROOF");
             std::process::exit(2);
         }
     }

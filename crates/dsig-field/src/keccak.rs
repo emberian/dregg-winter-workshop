@@ -78,9 +78,15 @@ pub fn round(a: &mut State, rc: u64) {
     a[0] ^= rc;
 }
 
+#[inline(always)]
+fn count_permutations(rounds: usize, n: u64) {
+    crate::opcount::count(if rounds == 12 { crate::opcount::Op::Permutation12 } else { crate::opcount::Op::Permutation24 }, n);
+}
+
 /// `Keccak-p[1600, rounds]`: the LAST `rounds` rounds of `Keccak-f[1600]`.
 #[inline]
 pub fn keccak_p(a: &mut State, rounds: usize) {
+    count_permutations(rounds, 1);
     for &rc in &RC[24 - rounds..] {
         round(a, rc);
     }
@@ -95,6 +101,7 @@ pub fn keccak_f(a: &mut State) {
 /// Four independent `Keccak-p[1600, rounds]` instances, lane-interleaved so the compiler can
 /// keep each lane operation in one vector register.
 pub fn keccak_p_x4(states: &mut [State; 4], rounds: usize) {
+    count_permutations(rounds, 4);
     let mut a = [[0u64; 4]; 25];
     for (i, lane) in a.iter_mut().enumerate() {
         *lane = [states[0][i], states[1][i], states[2][i], states[3][i]];

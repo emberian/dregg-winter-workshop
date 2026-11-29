@@ -96,12 +96,14 @@ impl BinExt {
     /// Multiply by a `GF(2^64)` scalar (5 carryless muls).
     #[inline(always)]
     pub fn mul_gf64(self, s: GF2_64) -> Self {
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, 1);
         let sr = s.0;
         Self(self.0.map(|c| GF2_64(reduce128(clmul_u64(c.0, sr)))))
     }
 
     #[inline(always)]
     pub fn square(self) -> Self {
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtSquare, 1);
         // In characteristic 2, (sum a_i Y^i)^2 = a_0^2 + a_1^2 Y^2 + a_2^2 Y^4 + a_3^2 Y^6 + a_4^2 Y^8.
         let s0 = clmul_u64(self.0[0].0, self.0[0].0);
         let s1 = clmul_u64(self.0[1].0, self.0[1].0);
@@ -242,6 +244,7 @@ impl Mul for BinExt {
     type Output = Self;
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 1);
         Self(mul_unreduced(&self.0, &rhs.0).map(|v| GF2_64(reduce128(v))))
     }
 }

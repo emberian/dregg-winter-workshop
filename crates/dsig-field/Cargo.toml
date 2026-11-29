@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Count field multiplications and permutations (`opcount` module), for cost models.
+opcount = []
+
 [dependencies]
 
 [lints]
