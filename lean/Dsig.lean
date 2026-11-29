@@ -122,3 +122,4 @@ import Dsig.BinField.Kat
 import Dsig.BinField.ReducibleTooth
 import Dsig.BinField.TwistBinExt
 import Dsig.Crypto.ZkBaseFold
+import Dsig.Crypto.ZkBitPcs
