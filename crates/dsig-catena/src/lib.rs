@@ -27,12 +27,17 @@
 //! | `smolcat.value.named_at`, `:.forget`, `:.ty` | forward the value, retype it | forward the value |
 //! | `:.param`, `meta.*` | erased outputs / forward the typed data prefix | same |
 //! | a call to another runtime definition | a device function call | inlined |
+//! | `name.<def>` | `lower.rs`: a statically known function reference | function reference |
+//! | `core.if`, `core.if_guarded` (and their converted `…c` names) | `ops/control.rs`: both callbacks inlined into a C `if` | `Gamma` over both arms (both lowered, constraints gated); the evaluator runs only the taken arm |
+//! | `unsafe.discard` | erases a proof | erased |
+//!
+//! Callbacks are bound as upstream `Callback::new` binds them: the environment's non-unit fields
+//! are the leading captures, the remaining flattened domain parameters take the runtime values
+//! of the context and contracts in order.
 //!
 //! Every other operation, and every runtime type other than `u64` and `bool`, is refused with
 //! [`CatenaError::Unsupported`]: in particular `u32` (it wraps at `2^32`, the region words at
-//! `2^64`), floats, memory capabilities, folds and launches. The coverage test in
-//! `tests/coverage.rs` lists which definitions of the vendored sources lower and why the others
-//! do not.
+//! `2^64`), floats, memory capabilities, `eval` of a function value, folds and launches.
 //!
 //! Proof regime: the region proof exists only while every word stays below the static widths of
 //! [`dsig_hypergraph::pancake_catena_weld::ProofSpec`] (at most 59 bits) and no subtraction
@@ -70,7 +75,10 @@ pub enum CatenaError {
     /// No runtime definition with this name, or more than one.
     Definition(String),
     /// An operation or runtime type outside the lowered fragment (see the crate docs).
-    Unsupported { op: String, reason: String },
+    Unsupported {
+        op: String,
+        reason: String,
+    },
     /// The runtime graph is not a functional acyclic graph (dangling or doubly driven node).
     Graph(String),
     /// The upstream semantics trap (`u64` division or remainder by zero).
@@ -164,10 +172,11 @@ impl CatenaProgram {
     /// The runtime graph of `name`, or `None` if `name` is not a compiled definition (it is then
     /// a primitive operation). Errors if two theories define it.
     pub fn runtime_term(&self, name: &str) -> Result<Option<&RuntimeTerm>, CatenaError> {
-        let mut found = self
-            .terms()
-            .values()
-            .filter_map(|defs| defs.iter().find(|(n, _)| n.as_str() == name).map(|(_, t)| t));
+        let mut found = self.terms().values().filter_map(|defs| {
+            defs.iter()
+                .find(|(n, _)| n.as_str() == name)
+                .map(|(_, t)| t)
+        });
         let first = found.next();
         if found.next().is_some() {
             return Err(CatenaError::Definition(format!(
@@ -211,7 +220,11 @@ fn prune_to_roots(mut raw: RawTheorySet, roots: &[&str]) -> Result<RawTheorySet,
         if !used.insert(name.clone()) {
             continue;
         }
-        let Some(arrow) = program.arrows.iter().find(|(n, _)| n.as_str() == name).map(|(_, a)| a)
+        let Some(arrow) = program
+            .arrows
+            .iter()
+            .find(|(n, _)| n.as_str() == name)
+            .map(|(_, a)| a)
         else {
             continue;
         };

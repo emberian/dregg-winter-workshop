@@ -60,5 +60,10 @@ pub fn with_core_stdlib<'a>(extra: &[&'a str]) -> Vec<&'a str> {
 /// with `GpuDialect::Hip`): core stdlib, `memory.hex`, `numeric.hex`, the shared tile file and
 /// the HIP tile file.
 pub fn qwen35_tile_hip() -> Vec<&'static str> {
-    with_core_stdlib(&[MEMORY_HEX, NUMERIC_HEX, QWEN35_TILE_HEX, QWEN35_TILE_HIP_HEX])
+    with_core_stdlib(&[
+        MEMORY_HEX,
+        NUMERIC_HEX,
+        QWEN35_TILE_HEX,
+        QWEN35_TILE_HIP_HEX,
+    ])
 }

@@ -1,0 +1,168 @@
+//! `core.if` over closure-converted callbacks (the pattern of catena-models' `select-*`), with
+//! arms that compute: `test.dz a b = b > 0 ? a / b : a + 7`.
+
+use catena_lang::codegen::GpuDialect;
+use dsig_catena::{CatenaProgram, catena_to_region, eval_u64, sources};
+use dsig_field::Transcript;
+use dsig_field::rng::XofRng;
+use dsig_hypergraph::pancake_catena_weld::{
+    Node, ProofSpec, Region, RegionProof, Val, lower_region_to_circuit, prove_region, verify_region,
+};
+
+const DEF: &str = "test.dz";
+
+/// The arms take the `(a, b)` pair and the branch proof, as `select-u64.yes`/`.no` do.
+const SRC: &str = r#"
+(def program test.dz.yes : {({({(u64 val) (u64 val)} *) ({((master.predicate prop.IsTrue) |-) 1} *)} *)} -> (u64 val) =
+ ([pair.]
+  ([.pair] *.elim [x0 x1.])
+  ([.x0] *.elim [a b.])
+  ([.x1] *.elim [x4 x5.])
+  ([.x4] unsafe.discard unit.elim)
+  ([.x5] unit.elim)
+  ({[.a] [.b]} stdlib.models.memory.u64.div [q.])
+  [. q]
+ ))
+
+(def program test.dz.no : {({({(u64 val) (u64 val)} *) ({(({(master.predicate prop.IsTrue)} stdlib.prelude.prop.Not) |-) 1} *)} *)} -> (u64 val) =
+ ([pair.]
+  ([.pair] *.elim [x0 x1.])
+  ([.x0] *.elim [a b.])
+  ([.x1] *.elim [x4 x5.])
+  ([.x4] unsafe.discard unit.elim)
+  ([.x5] unit.elim)
+  ({[.a] (const.u64.0x0000000000000007)} stdlib.models.memory.u64.add [s.])
+  [. s]
+ ))
+
+(def program test.dz : {(u64 val) (u64 val)} -> (u64 val) =
+ ([a b.]
+  ({(const.u64.0x0000000000000000) [.b]} stdlib.models.memory.u64.less [condition.])
+  ([.] unit.intro meta.master.predicate [x0.])
+  ([.condition x0] smolcat.value.named_at [x1.])
+  ([.a b] *.intro [x2.])
+  ([.] name.test.dz.yes lift [x3.])
+  ([.] name.test.dz.no lift [x4.])
+  ([.x1] :.forget [x5.])
+  ([.] unit.intro [x6.])
+  ([.x5 x2 x3 x4 x6] core.if [x7.])
+  [. x7]
+ ))
+"#;
+
+fn program() -> CatenaProgram {
+    CatenaProgram::compile(
+        sources::with_core_stdlib(&[sources::MEMORY_HEX, sources::NUMERIC_HEX, SRC]),
+        &[DEF],
+        GpuDialect::Hip,
+    )
+    .unwrap()
+}
+
+fn spec() -> ProofSpec {
+    ProofSpec {
+        input_bits: vec![16, 16],
+    }
+}
+
+fn prove(region: &Region, ins: &[Val]) -> (Vec<Val>, RegionProof) {
+    let (_, outs, proof) = prove_region(
+        region,
+        &spec(),
+        ins,
+        &mut Transcript::new(b"catena if"),
+        &mut XofRng::from_seed([3; 32]),
+    )
+    .unwrap();
+    (outs, proof)
+}
+
+fn verify(region: &Region, ins: &[Val], outs: &[Val], proof: &RegionProof) -> bool {
+    let vc = lower_region_to_circuit(region, &spec()).unwrap();
+    verify_region(&vc, ins, outs, proof, &mut Transcript::new(b"catena if")).is_ok()
+}
+
+fn w(v: &[u64]) -> Vec<Val> {
+    v.iter().map(|&x| Val::W(x)).collect()
+}
+
+/// The conditional lowers to one `Gamma`; region and upstream-semantics evaluator agree on both
+/// arms. Only the taken arm runs: `dz 9 0` is `16`, not a division trap.
+#[test]
+fn conditional_lowers_to_gamma_and_agrees() {
+    let prog = program();
+    let region = catena_to_region(&prog, DEF).unwrap();
+    assert_eq!(
+        region
+            .nodes
+            .iter()
+            .filter(|n| matches!(n, Node::Gamma { .. }))
+            .count(),
+        1
+    );
+    for (a, b, want) in [
+        (9, 2, 4),
+        (9, 0, 16),
+        (0, 0, 7),
+        (100, 7, 14),
+        (5, 1 << 40, 0),
+    ] {
+        assert_eq!(
+            eval_u64(&prog, DEF, &[a, b]).unwrap(),
+            vec![want],
+            "dz {a} {b}"
+        );
+        let got: Vec<u64> = region
+            .eval(&w(&[a, b]))
+            .unwrap()
+            .iter()
+            .map(|v| v.as_word())
+            .collect();
+        assert_eq!(got, vec![want], "region dz {a} {b}");
+    }
+}
+
+/// Both arms prove; the other arm's value is rejected for the same inputs.
+#[test]
+fn both_arms_prove_and_bind_the_predicate() {
+    let region = catena_to_region(&program(), DEF).unwrap();
+    for (ins, want, other) in [([9u64, 2], 4u64, 16u64), ([9, 0], 16, 0)] {
+        let ins = w(&ins);
+        let (outs, proof) = prove(&region, &ins);
+        assert_eq!(outs, w(&[want]));
+        assert!(verify(&region, &ins, &outs, &proof));
+        assert!(
+            !verify(&region, &ins, &w(&[other]), &proof),
+            "the untaken arm's value must be rejected"
+        );
+    }
+}
+
+/// Tooth (lowering): a region with the arms swapped proves under its own circuit, and the
+/// genuine kernel's verifier rejects that proof. A verifier that took the circuit from the
+/// prover, or a lowering that dropped the predicate, would accept it.
+#[test]
+fn swapped_arms_are_rejected() {
+    let genuine = catena_to_region(&program(), DEF).unwrap();
+    let mut swapped = genuine.clone();
+    let Some(Node::Gamma { arms, .. }) = swapped
+        .nodes
+        .iter_mut()
+        .find(|n| matches!(n, Node::Gamma { .. }))
+    else {
+        panic!("no Gamma");
+    };
+    arms.swap(0, 1);
+    swapped.check().unwrap();
+    let ins = w(&[9, 2]);
+    let (outs, proof) = prove(&swapped, &ins);
+    assert_eq!(outs, w(&[16]));
+    assert!(
+        verify(&swapped, &ins, &outs, &proof),
+        "the weakened checker accepts"
+    );
+    assert!(
+        !verify(&genuine, &ins, &outs, &proof),
+        "the genuine circuit must reject the swapped-arm proof"
+    );
+}

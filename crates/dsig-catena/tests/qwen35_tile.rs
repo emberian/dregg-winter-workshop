@@ -27,7 +27,11 @@ fn tile() -> CatenaProgram {
     CatenaProgram::compile(sources::qwen35_tile_hip(), U64_KERNELS, GpuDialect::Hip).unwrap()
 }
 
-fn prove(region: &Region, spec: &ProofSpec, ins: &[Val]) -> (Vec<Val>, dsig_hypergraph::pancake_catena_weld::RegionProof) {
+fn prove(
+    region: &Region,
+    spec: &ProofSpec,
+    ins: &[Val],
+) -> (Vec<Val>, dsig_hypergraph::pancake_catena_weld::RegionProof) {
     let (_, outs, proof) = prove_region(
         region,
         spec,
@@ -63,7 +67,10 @@ fn tile_kernels_lower_and_agree_with_upstream_semantics() {
     }
     for tid in 0..64u64 {
         for j in 0..8u64 {
-            assert_eq!(eval_u64(&prog, ROW, &[tid, j]).unwrap(), vec![tid / 16 + 2 * j]);
+            assert_eq!(
+                eval_u64(&prog, ROW, &[tid, j]).unwrap(),
+                vec![tid / 16 + 2 * j]
+            );
             assert_eq!(
                 eval_u64(&prog, "stdlib.qwen35.tile.col", &[tid, j]).unwrap(),
                 vec![tid % 16]
@@ -107,12 +114,25 @@ fn tile_row_proves_and_verifies() {
     assert_eq!(outs, vec![Val::W(37 / 16 + 10)]);
     assert_eq!(eval_u64(&prog, ROW, &[37, 5]).unwrap(), vec![12]);
     let vc = lower_region_to_circuit(&region, &spec).unwrap();
-    verify_region(&vc, &ins, &outs, &proof, &mut Transcript::new(b"catena tile")).unwrap();
+    verify_region(
+        &vc,
+        &ins,
+        &outs,
+        &proof,
+        &mut Transcript::new(b"catena tile"),
+    )
+    .unwrap();
 
     // Tooth: a wrong output, a wrong public input.
     assert!(
-        verify_region(&vc, &ins, &[Val::W(13)], &proof, &mut Transcript::new(b"catena tile"))
-            .is_err()
+        verify_region(
+            &vc,
+            &ins,
+            &[Val::W(13)],
+            &proof,
+            &mut Transcript::new(b"catena tile")
+        )
+        .is_err()
     );
     assert!(
         verify_region(
@@ -142,7 +162,10 @@ fn division_by_zero_has_no_proof() {
         GpuDialect::Hip,
     )
     .unwrap();
-    assert!(matches!(eval_u64(&prog, "test.div", &[9, 0]), Err(CatenaError::Trap(_))));
+    assert!(matches!(
+        eval_u64(&prog, "test.div", &[9, 0]),
+        Err(CatenaError::Trap(_))
+    ));
     assert_eq!(eval_u64(&prog, "test.div", &[9, 2]).unwrap(), vec![4]);
     let region = catena_to_region(&prog, "test.div").unwrap();
     let spec = ProofSpec {
@@ -190,12 +213,25 @@ fn tampered_kernel_is_rejected() {
     assert_eq!(outs, vec![Val::W(37 / 8 + 10)]);
 
     let bad_vc = lower_region_to_circuit(&bad_region, &spec).unwrap();
-    verify_region(&bad_vc, &ins, &outs, &proof, &mut Transcript::new(b"catena tile"))
-        .expect("the prover's own circuit accepts (the weakened checker)");
+    verify_region(
+        &bad_vc,
+        &ins,
+        &outs,
+        &proof,
+        &mut Transcript::new(b"catena tile"),
+    )
+    .expect("the prover's own circuit accepts (the weakened checker)");
     let vc = lower_region_to_circuit(&catena_to_region(&genuine, ROW).unwrap(), &spec).unwrap();
     assert_ne!(vc, bad_vc);
     assert!(
-        verify_region(&vc, &ins, &outs, &proof, &mut Transcript::new(b"catena tile")).is_err(),
+        verify_region(
+            &vc,
+            &ins,
+            &outs,
+            &proof,
+            &mut Transcript::new(b"catena tile")
+        )
+        .is_err(),
         "the genuine kernel's circuit must reject the tampered kernel's proof"
     );
 }
@@ -223,7 +259,7 @@ fn forged_division_witness_is_rejected() {
         .filter(|&i| sorts[i] == Sort::Index && honest[i].value() + 1 < 256)
         .find_map(|i| {
             let mut f = honest.clone();
-            f[i] = f[i] + Fp::ONE;
+            f[i] += Fp::ONE;
             let out = circ.hg.eval(&f).ok()?;
             (out[0] != honest_out[0]).then_some((f, out))
         })
@@ -244,8 +280,15 @@ fn forged_division_witness_is_rejected() {
     assert_eq!(full, forged_out);
     let public: Vec<Fp> = forged[..circ.n_public].to_vec();
     // Weakened checker: no zero pins.
-    verify_optic_with_shout(&circ.hg, &public, &full, &[], &proof, &mut Transcript::new(b"forge"))
-        .expect("without the constraint pins the forged output verifies");
+    verify_optic_with_shout(
+        &circ.hg,
+        &public,
+        &full,
+        &[],
+        &proof,
+        &mut Transcript::new(b"forge"),
+    )
+    .expect("without the constraint pins the forged output verifies");
     // The real checker.
     let claimed = [Val::W(full[0].value())];
     assert_ne!(claimed[0], Val::W(12));
@@ -276,5 +319,14 @@ fn forged_division_witness_is_rejected() {
         .is_err()
     );
     let proof = dsig_hypergraph::pancake_catena_weld::RegionProof { inner: proof };
-    assert!(verify_region(&circ, &ins, &claimed, &proof, &mut Transcript::new(b"forge")).is_err());
+    assert!(
+        verify_region(
+            &circ,
+            &ins,
+            &claimed,
+            &proof,
+            &mut Transcript::new(b"forge")
+        )
+        .is_err()
+    );
 }

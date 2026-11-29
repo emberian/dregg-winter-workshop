@@ -9,7 +9,9 @@ use dsig_catena::{CatenaProgram, sources};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let root = args.first().expect("usage: dump_graph <definition> [definitions...]");
+    let root = args
+        .first()
+        .expect("usage: dump_graph <definition> [definitions...]");
     let prog = CatenaProgram::compile(
         sources::with_core_stdlib(&[
             sources::MEMORY_HEX,
