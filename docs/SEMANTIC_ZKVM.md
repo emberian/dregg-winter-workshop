@@ -4,8 +4,9 @@ A zkVM usually proves a CPU: a program counter, a fetch/decode table, a register
 memory argument, with the source program reduced to an instruction trace. The machine described
 here has none of the first three. Its instruction set is the *semantics of the source language*:
 a Pancake/crepLang function is lowered to a region (single-entry, single-exit, RVSDG `γ` for a
-conditional and `θ` for a loop), every operation of the region is proved in the algebra where
-it is cheapest, and all of those proofs speak about columns of **one committed bit table**.
+conditional and `θ` for a loop), every operation is meant to be proved in the algebra where it
+is cheapest, and all of those proofs speak about columns of **one committed bit table**. The
+second clause is the design; section 3.3 says where the first slice falls short of it.
 
 This document is written against the code in two repositories:
 
@@ -35,6 +36,10 @@ The control skeleton is the region calculus that already exists twice:
 count. There is no program counter because a region has no position to count: the proof is about
 the region's wires, and the wires are fixed by the program text.
 
+The compiler of this repository goes `FStmt` → `fragRegion` (`lean/PanZk/Compile/ToRegion.lean`)
+→ `compileRegion` (`lean/Dsig/Compiler/RegionDescriptor/`) → a descriptor of boolean gates.
+**Reused**, unchanged.
+
 ### 1.2 Exact machine types
 
 A value of the IR has one of the following types. The third column is how many bits of the
@@ -45,258 +50,378 @@ committed table one value occupies; nothing else is ever committed for it.
 | `u8`, `u32`, `u64`, `u256` | machine integers | 8, 32, 64, 256 |
 | `bytes n` | `n` bytes | `8 n` |
 | `bool` | one bit | 1 |
-| `Ram K w` | `K` cells of `w` bits, read and written over time | see section 4 |
+| `Ram K` | `K` cells of 64 bits, read and written over time | section 4 |
 | `Lut` | a public table | 0 (public) |
 | `tensor` | `F_p` tensors of a `Box` | 61 per entry |
 
-The compiler of this repository (`lean/PanZk/Compile/`) produces `u64` only: `Word` is
-`BitVec 64` and a compiled circuit has one wire per bit. `u8`/`u32`/`u256`/`bytes` are widths of
-the same bit columns and need no new proof machinery; they appear in the slice as the byte view
-of `Ram` cells and as the 32-bit words of SHA-256. `Lut` (`Region.lut`, proved by
-`crates/dsig-hypergraph/src/shout_lookup.rs`) and `tensor` (`Node::Box`, proved by the optic
-prover in `crates/dsig-hypergraph`) are **reused** as they stand and are not yet coprocessors of
-the bit table: they commit in WHIR over `F_p`. Moving them onto the spine is the adapter of
-section 3.3 applied to their columns. **Open.**
+What exists: the compiler produces `u64` only (`Word` is `BitVec 64`, one wire per bit). `u32`
+and `bytes` appear in the slice as views of the same bit columns: the 32-bit words of SHA-256
+and the byte order of a `Ram` cell are index arithmetic in the wiring (section 3.2), not new
+proof machinery. `u8` and `u256` are not exercised. `Lut` (`Region.lut`, proved by
+`crates/dsig-hypergraph/src/shout_lookup.rs`) and `tensor` (`Node::Box`, the optic prover) exist
+but commit in WHIR over `F_p`; putting them on the bit table is the adapter of section 3.3
+applied to their columns. **Open.**
 
 ### 1.3 Qualifiers: `pub` and `sec`
 
-Every interface bit of a region (a bit of an input, of an output, of an initial `Ram` cell) is
-`pub` or `sec`.
+Every interface bit of a program (a bit of an input, of an output) is `pub` or `sec`.
 
-* `pub`: the verifier knows the bit. It is enforced by a constant constraint of the wiring
-  coprocessor (section 3.2) on the bit's position in the table.
+* `pub`: the verifier knows the bit. It is a constant constraint of the wiring (section 3.2)
+  on the bit's position in the table.
 * `sec`: the bit is existentially quantified. It is committed and constrained only by the
   coprocessors that read it.
 
-There is no third kind and no separate "public input column" in the proof: the public column
-`pub` of a compiled descriptor (`lean/Dsig/Compiler/RegionDescriptor/Descriptor.lean`) becomes a
-committed bit column `io`, and the qualifier decides whether a row of `io` is pinned to a
-constant. The statement proved is therefore `∃ sec. program(pub, sec) = pub'`.
+There is no separate public-input argument. The public column `pub` of a compiled descriptor
+(`lean/Dsig/Compiler/RegionDescriptor/Descriptor.lean`) is proved as a committed bit column
+(`dsig_piop::prove_deferring`), and the qualifier decides whether a row of it is pinned. The
+statement proved is `∃ sec. program(pub, sec) = pub'`.
+
+**`sec` is not hidden.** The proof is not zero-knowledge: a `BinPcs` opening is a deterministic
+function of the table, and the BitZ bridge is HVZK only in its integer round
+(`crates/dsig-ring-switch/src/bitz_bridge.rs`, "Zero knowledge"). `sec` means "not part of the
+statement". Hiding it needs a hiding `BinPcs` and masked sumchecks. **Open.**
+
+**What Lean says about it.** `compile_sound` is stated for a fully public column. The statement
+needed here, "a public column that agrees with the statement on the pinned bits only, hence
+`∃` the rest", is not yet a theorem; the compiler lane has it as a requested extension.
+**Open** (owner: `panzk-vcompiler`).
 
 ### 1.4 `@witness` hints
 
-`@witness x := f(...)` asks the prover for a value that the circuit does not compute. In the IR
-it is a `sec` input of the region together with a *proof obligation*: a predicate `ok(x, ...)`
-that the region must check. The obligation is part of the source program, so the compiler
-proves it like any other code; the hint function `f` is prover-side only and has no semantics.
-
-A hint with no obligation is unsound and is rejected at the source level: the event
-externalization of section 5 is exactly a family of hints (a read's response, a call's result)
-whose obligations are discharged by coprocessors instead of by the region.
+`@witness x := f(...)` asks the prover for a value the circuit does not compute. In the IR it
+is a `sec` input together with a *proof obligation*, a predicate the program must check; the
+hint function is prover-side only and has no semantics. There is no surface syntax for it yet.
+What exists is its one systematic use: a response variable of section 5 is a hint whose
+obligation ("this is what the memory holds at that address") is discharged by a coprocessor
+instead of by the program, and `run_sound` is the theorem that this is enough. A hint with no
+obligation would be an unconstrained `sec` input, and `tooth_weak_handler_accepts_a_wrong_load`
+is what goes wrong.
 
 ## 2. The commitment spine
 
+`crates/dsig-spine` in dsig-v2. **New.**
+
 **One table.** A proof commits a single bit table `m : {0,1}^n → F_2` with `BinPcs`
 (`crates/dsig-binfield/src/pcs.rs`, **reused**): one committed bit per bit, a 50-byte Merkle
-root, and one opening that proves any number of claims `m~(z_i) = v_i` over
-`E = GF(2^320)` together. The opening batches its claims by powers of a challenge `η`
-(`pcs::open`, step 3).
+root, and one opening that proves any number of claims `m~(z_i) = v_i` over `E = GF(2^320)`
+together, batched by powers of a challenge.
 
-**Layout.** `crates/dsig-spine/src/layout.rs` (**new**). The table is cut into *segments*, each
-an aligned sub-cube `{0,1}^k` at an offset that is a multiple of `2^k`. A claim `(z, v)` on a
-segment is the claim `(z ‖ sel, v)` on the table, where `sel` is the segment's offset bits as
-constants of `E`. Lean: `Dsig.Spine.Layout.mle_segment` (**new**).
+**Layout.** `src/layout.rs`. The table is cut into *segments*, aligned sub-cubes. A claim
+`(z, v)` on a segment is the claim `(z ‖ sel, v)` on the table, `sel` the segment's offset bits
+as constants (`Layout::lift`; Lean `Dsig.Spine.mle_lift`).
 
-**Protocol.** `crates/dsig-spine/src/spine.rs` (**new**), generalizing
-`crates/dsig-ring-switch/src/seam.rs::prove_keccak_bitz` (which hard-codes two provers, a
-Keccak-GKR and one BitZ bridge, on a table owned by the Keccak crate):
+**Protocol.** `src/spine.rs`, generalizing
+`crates/dsig-ring-switch/src/seam.rs::prove_keccak_bitz`, which fixed two provers on a table
+owned by the Keccak crate:
 
-1. The prover fills every segment and commits the table once. The root, the layout and the
-   public statement are absorbed.
-2. The coprocessors run in a fixed order on the same Fiat–Shamir transcript. Each one writes its
-   own messages and returns claims on its segments.
-3. One `pcs::open` proves all returned claims.
+1. `SpineProver::commit`: the table is committed once; the layout, the statement and the root
+   are absorbed.
+2. `SpineProver::run(coprocessor)`, any number of times, on the same transcript. A coprocessor
+   (`CoProver` / `CoVerifier`) writes its own messages and returns claims on the table.
+3. `SpineProver::open`: one `pcs::open` for all claims.
 
-The verifier replays step 2, collecting the same claims from each coprocessor's verifier, and
-checks the one opening. Nothing but the root is committed, with one exception that is stated
-where it occurs (the BitZ mask table, section 3.3).
+`SpineVerifier` replays step 2 with each coprocessor's verifier and checks the one opening.
 
-**Soundness of the batching.** `lean/Dsig/Spine/Batch.lean` (**new**): if `K` claims are
-combined as `Σ η^i (v_i - t_i)` and at least one is false, at most `K - 1` values of `η` in any
-set of distinct challenges make the combination vanish (`batch_bad_challenges_le`), so the
-batching error is `(K - 1) / |E|`. Composed with the per-coprocessor bounds this gives
-`spine_sound`: if the opening is correct for the batched claim and no challenge was bad, every
-coprocessor's claim is true of the committed table.
+**Soundness of the batching.** `lean/Dsig/Spine/Batch.lean`. `batch_bad_challenges_le`: `K`
+claims combined by powers of `η`, at least one false, combine to the true combination for at
+most `K - 1` of any distinct challenges. `spine_sound`: if every coprocessor's relation follows
+from its own claims being true of the table, and some relation fails, then at most `K - 1`
+challenges make the opening's statement true. Teeth: adding claims without a challenge accepts
+a false pair; the bound is attained; dropping the selector reads another segment. **Proved.**
+Not proved there: that an accepted `BinPcs` proof establishes the combined statement (the
+binding of the commitment and the soundness of its ring-switching and BaseFold phases).
+**Open.**
 
 ## 3. Coprocessors
 
-A coprocessor is a proof system for one relation on some segments. Its interface
-(`crates/dsig-spine/src/spine.rs`, trait `Coprocessor`):
-
-    prove(table, transcript)  → (messages, claims)
-    verify(messages, transcript) → claims          or reject
-
-with the contract: *if every returned claim is true of the committed table, then except with the
-coprocessor's stated error the relation holds on its segments.* The spine never looks inside.
+Contract: *if every claim a coprocessor's verifier returns is true of the committed table,
+then except with the coprocessor's own error its relation holds on its segments.*
 
 ### 3.1 Native characteristic 2
 
-* **Keccak** — `crates/dsig-keccak-gkr` (**reused**), adapted in
-  `crates/dsig-spine/src/keccak.rs` (**new**, an adapter only). Relation: the `Output` segment
-  is `Keccak-p` of the `Input` segment. Two claims.
-* **Twist RAM** — section 4. **New.**
-* **Wiring** — section 3.2. **New.**
+* **Keccak** (`src/keccak.rs`): `crates/dsig-keccak-gkr`, **reused**; the adapter derives the
+  prover's claims by replaying the verifier on a copy of the transcript.
+* **Twist RAM** (`src/twist.rs`): section 4.
+* **Wiring** (`src/wiring.rs`): section 3.2.
 
 ### 3.2 Wiring: copy and constant constraints
 
-`crates/dsig-spine/src/wiring.rs` (**new**). The public statement contains a list of pairs
-`(p_i, q_i)` of table positions ("these two bits are equal") and a list `(p_i, c_i)` ("this bit
-is `c_i`"). With `r` drawn after the commitment, all of them hold iff
+The statement lists pairs `(p_i, q_i)` of table positions ("these bits are equal") and pairs
+`(p_i, c_i)` ("this bit is `c_i`"). With `r` drawn after the commitment, all hold iff
 
-    Σ_x  W_r(x) · m(x)  =  Σ_i eq(r, i) c_i,      W_r(x) = Σ_i eq(r, i) ([x = p_i] + [x = q_i])
+    Σ_x W_r(x) · m(x) = Σ_i eq(r, i) c_i,     W_r(x) = Σ_i eq(r, i) ([x = p_i] + [x = q_i])
 
-except with probability `log(#constraints) / |E|`. One degree-2 sumcheck over the table reduces
-this to one claim `m~(ρ)`; the verifier evaluates `W_r~(ρ)` from the public list in time linear
-in the list.
+except with probability `⌈log #constraints⌉ / |E|`. One degree-2 sumcheck over the table reduces
+this to one claim `m~(ρ)`; the verifier computes `W_r~(ρ)` from the public list.
 
-Wiring is how coprocessors are composed: a `Ram` read value is the same bits as a region input,
-a hash input is the same bits as some `Ram` reads, a `pub` bit is a constant. It replaces the
-copy constraints, the public-input argument and the precompile I/O tables of a CPU-style zkVM
-with one sumcheck and one claim.
+Wiring is how coprocessors compose and how `pub` is enforced. In the slice it carries 2,448
+copies and 35,552 constants in 1,720 bytes and 28 ms of proving. It replaces the copy
+constraints, the public-input argument and the precompile I/O tables of a CPU-style zkVM.
+**New**; tested with teeth. Its soundness is argued in the module header and **not proved in
+Lean** (it needs the multilinear zero-test bound for `r`, which the Twist lane proved as
+`Dsig.Piop.Twist.batched_zero_count`, composed with `sumcheck_false_claim_accept_bound`). **Open.**
 
 ### 3.3 Prime-field coprocessors: any Law #1 descriptor
 
-`crates/dsig-spine/src/piop.rs` (**new**). `crates/dsig-piop` (**reused**) proves a Lean-emitted
-descriptor over `F_p`, `p = 2^61 - 2^54 + 1`, and ends in evaluation claims
-`column~(r) = v` over `Ext5` for the commitment scheme to discharge. The adapter makes the spine
-that commitment scheme:
+`src/piop.rs`. `crates/dsig-piop` (**reused**) proves a Lean-emitted descriptor over `F_p`,
+`p = 2^61 - 2^54 + 1`, ending in evaluation claims `column~(r) = v` over `Ext5`. The adapter
+makes the spine its commitment scheme:
 
-* Each committed column of the descriptor is a list of bit columns of a segment with integer
-  weights: a bit column is itself; a column holding a `w`-bit integer is `w` bit columns with
-  weights `2^b`. An honest integer column has small entries, and a column whose every entry is a
-  `w`-bit integer is a legal assignment of the descriptor, so restricting the prover to it loses
-  no completeness and only removes assignments from a cheating prover.
-* A descriptor's *public* columns can be declared **deferred**: the PIOP treats them as
-  committed (`dsig_piop::prove_deferring`, **new**, a small extension of
-  `crates/dsig-piop/src/{prover,verifier,protocol}.rs`), and their bits live on the spine. This is
-  how the `pub` column of a compiled program becomes the `io` column of section 1.3, and how the
-  `H_out` of a SHA-256 compression becomes bits that wiring can route into `Ram`.
-* All claims of a table at one point `r` are combined along a random column point `r_c` into a
-  single `Ext5` claim `seg~(r, r_c) = Σ_s eq(r_c, s) u_s` on the segment, and
-  `crates/dsig-ring-switch/src/bitz_bridge.rs` (**reused**; BitZ, integers in the exponent of a
-  generator of `GF(2^320)^*`) turns that into one `E`-claim on the same bits. Each bridge also
-  commits a small mask table of its own and opens it; that is the only commitment outside the
-  spine.
+* A committed column is a list of bit columns of a segment with weights: a width-1 column is
+  itself; a width-`w` column is `w` bit columns with weights `2^b`. Every assignment the map can
+  express is an assignment of the descriptor, so its soundness is untouched.
+* A *public* column can be **deferred** (`dsig_piop::prove_deferring`, a small **new** extension
+  of `crates/dsig-piop/src/{prover,verifier,protocol}.rs`): it is not absorbed with the
+  statement and its evaluations come back as claims. This is how `pub` becomes committed bits,
+  and how the `H_out` of a SHA-256 compression becomes bits that wiring routes into `Ram`.
+* The claims of a table at one point `r` are folded along a random column point `r_c` into one
+  `Ext5` claim on the segment, and the BitZ bridge
+  (`crates/dsig-ring-switch/src/bitz_bridge.rs`, **reused**) turns it into one `E`-claim on the
+  same bits. Each bridge commits and opens a small mask table of its own: the only commitment
+  outside the spine.
 
-Instances: the SHA-256 compression of `crates/dsig-realcrypto/src/sha256_circuit.rs` with its
-pinned descriptor (**reused**), and every program compiled by `lean/PanZk/Compile/` (**reused**).
-AES, P-256 and ML-DSA descriptors of `dsig-realcrypto` plug in the same way once they exist as
-descriptors; that is another lane's work.
+Instances in the slice: the SHA-256 compression of
+`crates/dsig-realcrypto/src/sha256_circuit.rs` with its pinned descriptor (**reused**), and the
+compiled program (**reused** compiler, embedded artifact). The fold along `r_c` and the bridge
+are **not proved in Lean**. **Open.**
+
+**This is where the time goes** (section 8): the bridges and the `F_p` sumchecks are 97% of
+the prover. A compiled program is a boolean circuit, and proving it over `F_p` and bridging back
+is not its native algebra. The native form is a zerocheck of the gate equations over `E`
+(`and`: `o = xy`; `xor`: `o = x + y`) with the operand copies as wiring, and no bridge. It
+needs a characteristic-2 reading of `circuitDescriptor_sound`. **Open**, and the first thing to
+build next.
 
 ## 4. Memory: Twist over committed bits
 
-`crates/dsig-spine/src/twist.rs`, `lean/Dsig/Spine/Twist.lean` (**new**).
+The argument is `crates/dsig-twist` with `notes/twist.md` and
+`lean/Dsig/Piop/Twist*.lean`, built by the `dsig-twist` lane. This lane's part is the adapter
+`crates/dsig-spine/src/twist.rs` and the way the slice uses it.
 
-**Choice.** The candidates were offline memory checking with timestamps (Blum et al.; Spice) and
-Twist (Setty–Thaler, ePrint 2025/105: one-hot addresses and increments, no grand product).
-Timestamp checking needs an order on integers (a range check per access) and a grand product
-over a large field; neither is native to characteristic 2. Twist needs three things of its
-committed data: Booleanity, Hamming weight one of each address chunk, and increments. Over a
-one-bit-per-bit commitment Booleanity is free, and at chunk size 2 (Twist's parameter
-`d = log K`) a one-hot chunk `(1 + a, a)` is determined by a single committed bit `a`, so Hamming
-weight one is free as well. That matters here for soundness and not only cost: in characteristic
-2 the usual check `Σ_k ra(k, j) = 1` only says the weight is *odd*, and a three-hot address
-would read the XOR of three cells. Chunk size 2 is the instantiation with no such check.
+**Why Twist** (Setty–Thaler, ePrint 2025/105) and not timestamp checking (Blum et al., Spice).
+Timestamps need an order on integers, so a range check per access, and a grand product; neither
+is native to characteristic 2. Twist needs Booleanity, Hamming weight one of each address
+chunk, and increments. Over a one-bit-per-bit commitment Booleanity is free. At chunk size 2
+(`d = log K`, the only setting the adapter places) a one-hot chunk `(1 + a, a)` is one
+committed bit, so no weight argument exists at all. That is a soundness matter here and not
+only cost: in characteristic 2 the check `Σ_k ra(k, j) = 1` proves odd weight, and a three-hot
+address reads the XOR of three cells (the Twist crate's `tooth_address_column_of_weight_three`
+is this attack against wider digits).
 
-**Committed.** For `T` accesses of a memory of `K = 2^κ` cells of `w` bits: the address bits
-`a_i(j)`, the read value `rv_b(j)` and the write value `wv_b(j)`: `T (κ + 2w)` bits. A public
-(or, for predicated stores, committed) write-enable `we(j)`. The initial memory `init_b(k)` is a
-segment of the table (`sec`) or a public table (`pub`), bit by bit.
+**On the spine.** Four segments: the read and write address bits stacked in one, and the read
+values, written values and increments. `TwistCo` reads the witness back out of the committed
+table, so what is proved is what is committed. One cycle reads a cell and then writes a cell.
 
-**Relation.** `Val(k, 0) = init(k)`; `Val(k, j+1) = Val(k, j) + [a(j) = k] · we(j) · (wv(j) + rv(j))`;
-and `rv(j) = Val(a(j), j)` for every access. In characteristic 2 the increment is an XOR, and the
-relation is linear in the value bits, so the `w` bit planes are checked together at one random
-`r_b`.
+**In the slice.** The initial memory is all zero and public. The secret message enters as six
+*input cycles* that write it, with `pub` addresses and `sec` values; a read-only cycle is one
+whose write address and written value are wired to its read address and read value. 16 cells,
+32 cycles, 6,400 committed bits, a 4,040-byte proof, 0.2 ms of proving.
 
-**Protocol.** With `A(k, j) = Π_i (1 + a_i(j) + k_i)` (the virtual one-hot address):
-
-1. *Read check.* `rv~(r_b, r_j) = Σ_{k,j} eq(r_j, j) · A(k, j) · Val(k, j)`. Sumcheck over
-   `κ + log T` variables, the address variables first (degree 2), then the time variables
-   (degree `κ + 2`). Ends in `a_i~(ρ_j)`, and a claimed `Val~(ρ_k, ρ_j)`.
-2. *Val evaluation.* `Val~(ρ_k, ρ_j) = init~(ρ_k) + Σ_j LT~(j, ρ_j) · A~(ρ_k, j) · we(j) · (wv + rv)(j)`.
-   Sumcheck over `log T` variables (degree `κ + 3`). Ends in `a_i~(σ)`, `rv~(r_b, σ)`,
-   `wv~(r_b, σ)` and `init~(r_b, ρ_k)`.
-
-The claims on the address columns at one point are folded along a random column point, so a
-proof contributes five claims to the opening regardless of `κ` and `w`.
-
-**Soundness.** `Dsig.Spine.Twist.twist_sound` (**new**): if the two cube identities hold, the
-trace is a correct execution of the memory (every read returns the last value written to its
-address, or the initial value), stated against an operational replay `Twist.replay`; the
-sumcheck error is inherited from `Dsig.Category.sumcheck_false_claim_accept_bound` (**reused**).
-Teeth (`crates/dsig-spine/tests/twist_teeth.rs`, `lean/Dsig/Spine/TwistTeeth.lean`): a wrong
-read value, a stale read (the value before the last write), and a forged initial memory are each
-rejected, and each is accepted by a named weakening of the checker.
-
-**Cost, honestly.** The prover materializes `Val` as `K · T` elements of `E` (40 bytes each)
-and folds it over the address variables. That is fine for the slice (`K T ≤ 2^17`) and is the
-part of Twist that needs its sparse-`Val` prover algorithm for large memories. **Open.**
+**Soundness.** `Dsig.Piop.Twist.twist_identities_iff` (the pointwise identities are memory
+consistency) and `twist_read_write_zero_check` (the error of the batched zero-check), by the
+Twist lane; see `notes/twist.md` for what is open there. Teeth on the spine
+(`crates/dsig-spine/tests/spine.rs`): a wrong read value, a stale read, a read of an unwritten
+cell that claims a value (accepted only by a verifier told that initial image), and a flipped
+address bit, each rejected by the Twist verifier.
 
 ## 5. Effects: memory and coprocessor calls as events
 
-Pancake's semantics (`panSem`, and the Lean port in `lean/PanZk/Pancake/`) threads a memory and
-an FFI oracle through evaluation, and HOL4 also gives Pancake an interaction-tree semantics in
-which an `ExtCall` is a visible event answered by the environment. The zkVM takes the second
-view for *both* effects:
+`lean/PanZk/Zkvm/Events.lean`. **New.**
 
-* a `Load`/`Store` is an event answered by the `Ram` coprocessor;
-* `@sha256(ptr, len, out)` is an `ExtCall` event answered by the SHA-256 coprocessor, which
-  itself issues `Ram` reads of its input and `Ram` writes of its output.
+Pancake's semantics threads a memory and an FFI oracle through evaluation; its interaction-tree
+semantics makes an `ExtCall` a visible event answered by the environment. The zkVM takes the
+second view for both effects. A program is a list of `Step`s:
 
-**Externalization.** `lean/PanZk/Zkvm/Events.lean` (**new**). A program is a sequence of *steps*:
-a pure statement of the compiled fragment (`FStmt`, with its `ite` and bounded `while`), a load,
-a store, or a call. `externalize` turns it into one memory-free `FStmt` over more variables: each
-event gets *request* variables that the program assigns (an address, a value to store) and
-*response* variables that it only reads (a loaded value). The pure program is compiled by the
-existing verified compiler; its requests and responses are rows of the `io` column; wiring routes
-them to the `Ram` trace and to the coprocessors.
+* `pure s`: a memory-free statement of the compiled fragment (`ite` and bounded `while`
+  included);
+* `load x q r a`: `q := a; r := Load q; x := r`;
+* `store q qv a v`: `q := a; qv := v; Store q qv`;
+* `call pre qin qout`: run the memory-free `pre`, read the cells addressed by the variables
+  `qin`, apply the coprocessor's function, write the result to the cells addressed by `qout`
+  (the shape of crepLang's `ExtCall`, whose pointers are variables).
 
-`externalize_sound` (**new**): if the externalized program runs from an initial state carrying
-responses `ρ` to a final state carrying requests `q`, and the event trace `(q, ρ)` is accepted by
-the handlers (the `Ram` replay of section 4 and the specification `sha256` for calls), then the
-source program runs on the initial memory to the same variables and the handlers' final memory.
+`Step.ext` is the externalized statement: memory-free in every case, a load becomes
+`q := a; x := r`. `q` is a *request* variable, `r` a *response* variable. `Step.handle` is the
+handlers' check for one step on a memory of their own.
 
-**What is restricted.** Events occur at statically known positions: not inside an `ite` arm or a
-`while` body. Predicated events (an enable bit per event, a committed `we`) are the extension;
-the Lean RVSDG already has the shape of it (`predicatedGammaWriteBus` in
-`lean/Dsig/Compiler/Rvsdg.lean`). **Open.**
+* `run_sound` (**proved**): if the handlers accept every step of the externalized run, the
+  source program (real loads, stores and calls) run on the handlers' initial memory ends in the
+  externalized run's final state with the handlers' final memory.
+* `run_ext`, `seqAll_ext_memFree` (**proved**): the externalized run is `mexec` of one
+  memory-free statement, the one handed to the compiler.
+* `execAll_eq_mexec` (**proved**): a program without calls is `mexec` of one statement of the
+  fragment with memory, which `mexec_sound` relates to `Crep.evaluate`.
+* Teeth: a wrong response is rejected; a handler that checks only the address accepts a run
+  whose loaded value is wrong, and the conclusion of `run_sound` is then false.
+
+**What is restricted, and what is missing.**
+
+* Events sit at fixed positions of the step list, not inside an `ite` arm or a `while` body.
+  Predicated events need an enable bit per event. **Open.**
+* `Step.handle` reads a response from the state *before* its step and a request from the state
+  *after* it. The proof system reads responses from the *initial* state and requests from the
+  *final* state of the whole run (those are the rows the wiring can name). The two agree when
+  no later step assigns a request variable and no step assigns a response variable, which
+  holds for the slice by inspection and is **not a theorem**. **Open.**
+* The source form of a load keeps `q` and `r` as variables. That it computes what
+  `x := Load a` computes on the other variables is a ghost-variable erasure. **Open.**
+* A `call` is not related to `Crep.evaluate`: the Lean port's `ExtCall` answers with a fixed
+  test oracle (`deterministicOracle`), not a parameter. **Open.**
+* Completeness (every accepted source run has responses the handlers accept) is exercised by
+  the honest run in Rust and is **not a theorem**. **Open.**
 
 ## 6. The vertical slice
 
-`programs/sha-msg.zk` and `crates/panzk-zkvm` (**new**). A message in `Ram`:
+`lean/PanZk/Zkvm/Slice.lean`, `programs/sha-msg.sexp`, `crates/panzk-zkvm`. **New.**
 
-    cell 0      magic            (u64)
-    cell 1      payload length   (u64, must be 32)
-    cells 2..5  payload          (bytes 32)
-    cells 6..9  digest buffer    (bytes 32, written by the call)
+    cell 0      magic            u64, "panzkv01"
+    cell 1      payload length   u64, must be 32
+    cells 2..6  payload          32 bytes
+    cells 6..10 digest buffer    32 bytes, written by the call
 
-The function checks the magic and the length, calls `@sha256` on the payload with the digest
-buffer as output, loads the four digest words and compares them with a `pub` digest. The
-message is `sec`. The statement is: *there is a message with this magic and length whose payload
-hashes to the public digest.*
+    x6 := Load base;  x7 := Load (base + 8)
+    call sha256 [base+16 .. base+40] -> [base+48 .. base+72]
+    x8..x11 := Load (base + 48 ..)
+    x5 := (x6 ^ MAGIC) | (x7 ^ 32) | (x8 ^ D0) | (x9 ^ D1) | (x10 ^ D2) | (x11 ^ D3)
 
-Segments of the one table: the compiled circuit (`o, x, y, io` and the bits of `mx, my`), the
-SHA-256 round table, the `Ram` trace and the initial `Ram`. Coprocessors: two PIOP adapters, Twist,
-wiring. Measurements and the comparison with published SP1, RISC Zero and Jolt numbers are in
-section 8.
+Public: `base`, the digest `D`, and that the run ends normally with `x5 = 0`. Secret: the
+message. The statement: *there is a message with this magic and length whose payload hashes to
+`D`.*
+
+How it is built: `PanZk.Zkvm.slice` is the program as steps; `panzk-zkvm-emit` prints
+`externalize slice` as crepLang; `programs/sha-msg.py` wraps it in a vector with the states of
+one run; `panzk-emit`, the verified compiler's emitter, checks the vector against
+`Crep.evaluate` and writes the descriptor (9,218 gates), its pin, and the witness columns.
+The Rust crate has no constraint authoring.
+
+The table (`2^21` bits, 256 kB): the compiled circuit (`2^20`), the SHA-256 round table
+(`2^17`), the `Ram` trace. Coprocessors, in order: the program's descriptor, the SHA-256
+descriptor, Twist, wiring. The wiring ties a response variable to the read value of its cycle;
+a request variable to its cycle's address bits and its remaining bits to those of `base`; the
+message schedule to the bytes the call reads, followed by the padding of a 32-byte message;
+`H_out` to the bytes the call writes; every `pub` bit to its constant.
+
+Tests (`crates/panzk-zkvm/tests/slice.rs`): the honest run verifies; another digest or base is
+rejected; and three teeth, each a table in which exactly one thing is wrong and a checker with
+exactly that check removed accepts:
+
+| Forgery | Rejected by | Accepted without |
+| --- | --- | --- |
+| the memory holds another magic than the program loaded | wiring | the 64 copies of that response |
+| the payload hashes to something else and the loads return `D` anyway | Twist | the memory argument |
+| the call hashes a block other than the one in memory | wiring | the 256 copies of the message schedule |
+
+**Limits of the slice.** One fixed input: the prover's columns for the compiled program come
+from the Lean emitter's run on that input, and a Rust witness generator from the descriptor's
+gate table does not exist. The variable numbering of the program is restated in
+`crates/panzk-zkvm/src/program.rs` and checked against the emitted columns by a test, not
+derived from Lean. One compression, so messages of at most 55 bytes.
 
 ## 7. The end-to-end theorem
 
-For a source program `P` (a sequence of steps), public inputs `x`, and public outputs `y`:
+For a program `P` (a list of steps), public inputs `x` and public outputs `y`:
 
 > If the verifier accepts a proof for `(P, x, y)`, then except with probability at most
 > `ε_pcs + ε_batch + Σ_c ε_c` over the verifier's challenges there are secret inputs `s` and an
-> initial memory `M` agreeing with the `pub` bits of the statement such that the crepLang
-> semantics of `P` from `(x, s, M)`, with `@sha256` answered by FIPS 180-4 SHA-256, terminates
-> normally with outputs `y`.
+> initial memory `M` such that the crepLang semantics of `P` from `(x, s, M)`, with `@sha256`
+> answered by FIPS 180-4 SHA-256, terminates normally with outputs `y`.
 
-and conversely every such execution within the loop bounds has an accepting proof. Section 9
-lists the links of this statement and which of them are theorems today.
+and conversely every such execution within the loop bounds has an accepting proof. This is not
+a theorem today. Section 9 lists its links and the state of each.
 
 ## 8. Measurements
 
-Filled in by `crates/panzk-zkvm/examples/slice.rs`; see the end of this document.
+`cargo run --release -p panzk-zkvm --example slice`, at the commit that adds this section.
+Apple M2 Max, 4 threads (`DSIG_THREADS=4`), median of 5, on a machine shared with other builds:
+the run below had a load average near 11, and runs under a load average above 40 took up to
+4.7 s to prove.
+
+| | |
+| --- | --- |
+| prove | 2.4 s (min 2.3, max 2.8) |
+| verify | 37 ms |
+| proof | 1,121,300 bytes |
+| committed | 2^21 bits (262,144 bytes) |
+
+Prover by phase: commit 9 ms; the program's descriptor with its two bridges 2.03 s; the SHA-256
+descriptor with its two bridges 0.39 s; Twist 0.2 ms; wiring 28 ms; the opening 44 ms. Proof by
+part: opening 387,628; program 443,554; SHA-256 284,358; Twist 4,040; wiring 1,720.
+
+Not counted: the witness of the compiled program, which the Lean emitter writes in 1.8 s.
+
+**Against published numbers.** The zksecurity `zkvm-benchmarks` report in the S-two book
+(<https://docs.starknet.io/learn/S-two-book/benchmarks>, commit `f27856ec`, 3 July 2025; 48-vCPU
+AMD EPYC-Rome, 184 GB, CPU only, SP1 and RISC Zero in their compressed/succinct modes) gives, for
+SHA-256 of 256 bytes, its smallest size:
+
+| System | Prove | Verify | Proof |
+| --- | --- | --- | --- |
+| Jolt | 1.66 s | 50 ms | 172 kB |
+| RISC Zero | 11.2 s | 10 ms | 223 kB |
+| RISC Zero, SHA precompile | 8.3 s | 22 ms | 223 kB |
+| SP1 | 12.7 s | 108 ms | 1,316 kB |
+| SP1, SHA precompile | 34.0 s | 83 ms | 1,316 kB |
+| this slice (32 bytes and the parse) | 2.4 s | 37 ms | 1,121 kB |
+
+What this comparison does and does not show:
+
+* It is not like for like. Their input is 256 bytes (five compressions); the slice hashes 32
+  bytes (one) and parses two words. Their machine has 48 threads; the slice ran on 4 on a busy
+  laptop. Their SP1 and RISC Zero figures include recursion into one succinct proof; the slice
+  has no recursion.
+* At this size those systems are dominated by fixed costs (SP1 is flat from 256 to 2,048
+  bytes), so the row says the slice's *fixed* cost is in the range of the fastest of them and
+  below the RISC-V machines'. It says nothing good about marginal cost.
+* The marginal cost is worse. One more compression is another `2^17`-bit segment and, as
+  measured here, about 0.4 s (an `F_p` descriptor and two bridges of its own). From the same
+  report SP1 goes from 12.7 s at 256 bytes to 52.6 s at 32,768 bytes, about 0.08 s per
+  compression. The slice does not batch compressions into one table; that is not built.
+* The proof is five to six times the size of Jolt's or RISC Zero's. 388 kB is one `BinPcs`
+  opening at the 128-bit QROM target; 728 kB is the two descriptors' PIOP proofs and their four
+  BitZ bridges, each bridge with its own mask commitment and opening.
+* Verification is in the same range.
+
+**Where the design fits hardware, and where it stalls.** Committing (an additive FFT over
+`GF(2^64)` and a TurboSHAKE Merkle tree), Twist, wiring and the opening are carry-less
+multiplications and XORs over packed bit tables driven by 256-entry byte tables; together they
+are 81 ms of 2.5 s. That is SIMD- and GPU-friendly bit-slicing, but it is not the `int8` GEMM
+shape a matrix unit wants. The other 97% is the `F_p` PIOP and the BitZ bridge: 61-bit field
+sumchecks and a grand product in the exponent of `GF(2^320)^*`, scalar-heavy and the worst fit
+of all. So the stall is exactly the non-native part. Two ways out: the native gate check of
+section 3.3 (removes it, stays bit-sliced), or a word-level backend with byte limbs and byte
+lookups under a matmul-native commitment (the compiler lane's 16-bit-limb backend and
+`dsig-lattice-pcs` point that way). Neither is measured here.
 
 ## 9. The chain
 
-See the end of this document.
+Each link, where it lives, and its state. *Proved* means a Lean theorem with no `sorry` and no
+new axiom; *tested* means Rust tests with teeth and no Lean proof.
+
+| # | Link | Where | State |
+| --- | --- | --- | --- |
+| 1 | HOL4 `panSem` is what the Lean port computes | `lean/PanZk/HolMeta`, `lean/PanZk/OpenTheory` (`checkText_sound`) | in progress, `panzk-kernel3`; today the port is checked against HOL4 `EVAL` vectors |
+| 2 | panLang → crepLang | `lean/PanZk/Pancake/CompileProof` (`pc_compile_correct`) | in progress, `panzk-pan2crep` |
+| 3 | crepLang `Crep.evaluate` ↔ unrolled `mexec` | `mexec_sound`, `mexec_complete` | proved (`panzk-vcompiler`) |
+| 4 | a program without calls, as steps, is `mexec` of one statement | `execAll_eq_mexec` | proved (this lane) |
+| 5 | a `call` step is a crepLang `ExtCall` | — | open: the port's FFI oracle is fixed, not a parameter |
+| 6 | externalized run + handlers ⟹ source run | `run_sound`, `slice_sound` | proved (this lane) |
+| 7 | handlers read responses and requests from the initial and final state | — | open (section 5) |
+| 8 | load with ghost variables = plain load | — | open (section 5) |
+| 9 | `mexec` of the externalized statement ⟸ descriptor satisfiable | `compile_sound`, `compileRegion_sound` | proved, for a fully public column |
+| 10 | the same with only the `pub` rows pinned | — | open, requested of `panzk-vcompiler` |
+| 11 | the SHA-256 descriptor computes the compression | `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound` | proved (`dsig-realcrypto-zk`) |
+| 12 | the wiring's byte order and padding are FIPS 180-4 for a 32-byte message | `crates/panzk-zkvm/src/lib.rs` | tested |
+| 13 | Twist identities ⟺ memory consistency, and their zero-check error | `Dsig.Piop.Twist.twist_identities_iff`, `twist_read_write_zero_check` | proved (`dsig-twist`); its sumcheck composition as in `notes/twist.md` |
+| 14 | descriptor satisfiable ⟸ `dsig-piop` accepts and its claims hold | `crates/dsig-piop` | not proved in Lean |
+| 15 | deferred public columns | `prove_deferring` | tested |
+| 16 | `F_p` claims ⟸ one `E`-claim per table point | `crates/dsig-spine/src/piop.rs`, BitZ bridge | tested; open in Lean |
+| 17 | wiring holds ⟸ its claim | `crates/dsig-spine/src/wiring.rs` | tested; open in Lean |
+| 18 | a segment claim is a table claim | `Dsig.Spine.mle_lift` | proved (this lane) |
+| 19 | all claims ⟸ the batched statement | `Dsig.Spine.batch_bad_challenges_le`, `spine_sound` | proved (this lane) |
+| 20 | the batched statement ⟸ `BinPcs` accepts | `crates/dsig-binfield/src/pcs.rs` | not proved in Lean |
+| 21 | Fiat–Shamir | all of the above are stated for interactive challenges | open |
+
+Reading the table from the top: links 1–8 take HOL4's semantics of the source program to the
+externalized statement with handlers; 9–13 take that to satisfiability of three relations on
+bit columns; 14–21 take those to an accepted proof. This lane proved 4, 6, 18 and 19, built and
+tested 12, 15, 16 and 17, and found 5, 7, 8 and 10 to be the gaps of its own design.

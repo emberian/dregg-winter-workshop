@@ -133,11 +133,9 @@ fn tooth_stale_digest_reads() {
     assert_ne!(sha256(&forged.payload), stmt.digest);
     let mut trace = system.trace(&forged).unwrap();
     let claimed = le_words(&stmt.digest);
-    for i in 0..4 {
-        // Cycles 16..20 load the digest buffer: forge what they read, and keep them read-only.
-        trace.rv[16 + i] = claimed[i];
-        trace.wv[16 + i] = claimed[i];
-    }
+    // Cycles 16..20 load the digest buffer: forge what they read, and keep them read-only.
+    trace.rv[16..20].copy_from_slice(&claimed);
+    trace.wv[16..20].copy_from_slice(&claimed);
     let words = system.table_with_trace(&forged, &columns, &trace).unwrap();
     let checks = system.checks(&stmt);
     // Every copy and constant constraint holds: the forgery is in the memory alone.
@@ -161,12 +159,10 @@ fn tooth_call_hashes_another_block() {
     forged.payload[31] ^= 0x80;
     let mut trace = system.trace(&forged).unwrap();
     let digest = le_words(&stmt.digest);
-    for i in 0..4 {
-        trace.wv[CALL_WRITES + i] = digest[i];
-        trace.inc[CALL_WRITES + i] = digest[i];
-        trace.rv[16 + i] = digest[i];
-        trace.wv[16 + i] = digest[i];
-    }
+    trace.wv[CALL_WRITES..CALL_WRITES + 4].copy_from_slice(&digest);
+    trace.inc[CALL_WRITES..CALL_WRITES + 4].copy_from_slice(&digest);
+    trace.rv[16..20].copy_from_slice(&digest);
+    trace.wv[16..20].copy_from_slice(&digest);
     let words = system.table_with_trace(&msg, &columns, &trace).unwrap();
     let checks = system.checks(&stmt);
     let proof = system.prove_table(&stmt, &msg, &columns, words.clone(), &checks, [6; 32]).unwrap();
