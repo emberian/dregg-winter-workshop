@@ -22,6 +22,10 @@ root = "PancakeCheck"
 name = "panzk-pancake-tooth"
 root = "PancakeTooth"
 
+[[lean_exe]]
+name = "panzk-zkvm-emit"
+root = "ZkvmEmit"
+
 [[require]]
 name = "dsig"
 git = "https://github.com/emberian/dsig-v2"
