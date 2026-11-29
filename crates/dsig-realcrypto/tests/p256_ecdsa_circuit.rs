@@ -7,7 +7,7 @@ use dsig_field::Fp;
 use dsig_field::rng::XofRng;
 use dsig_piop::ZkVerifyError;
 use dsig_realcrypto::hex;
-use dsig_realcrypto::p256_ecdsa::{Modulus, N, P, ProjectivePoint, PublicKey, U256, inv_mod, parse_der_signature, verify_prehash};
+use dsig_realcrypto::p256_ecdsa::{GX, GY, Modulus, N, P, ProjectivePoint, PublicKey, U256, inv_mod, parse_der_signature, verify_prehash};
 use dsig_realcrypto::p256_ecdsa_circuit::*;
 use dsig_realcrypto::sha256::sha256;
 
@@ -176,12 +176,12 @@ fn ecdsa_tooth_scalar_plus_n_rejected() {
     assert!(!overflow);
     let forged = c.assign(&q, &e, &Choices { u1: u1n, ..honest });
     assert_eq!(forged.result, good.result);
-    assert_eq!(c.first_violation(&forged).map(|(t, g, _)| (t, g)), Some(("fin", "ru1_g0".to_string())));
+    assert!(only(&c.violations(&forged), "fin", "ru1"), "{:?}", c.violations(&forged));
     assert_eq!(prove_then_verify(&qx, &qy, &e, &forged, &mut rng), zerocheck("fin"));
 }
 
 #[test]
-fn ecdsa_tooth_flipped_carry_and_wrong_inverse_rejected() {
+fn ecdsa_tooth_flipped_carry_rejected() {
     let c = EcdsaCircuit::get();
     let mut rng = XofRng::from_seed([7; 32]);
     let (qx, qy, e, r, s) = rfc6979();
@@ -193,31 +193,91 @@ fn ecdsa_tooth_flipped_carry_and_wrong_inverse_rejected() {
     assert_eq!(c.first_violation(&a).map(|(t, _, row)| (t, row)), Some(("ec", 300)));
     assert_eq!(prove_then_verify(&qx, &qy, &e, &a, &mut rng), zerocheck("ec"));
 
-    // `w + 1` is not the inverse of `s`: `s w = 1 + qa n` has no quotient.
-    let (w1, _) = honest.w.adc(&U256::ONE);
-    let forged = c.assign(&q, &e, &Choices { w: w1, ..honest });
-    assert_eq!(c.first_violation(&forged).map(|(t, g, _)| (t, g)), Some(("fin", "n1_g0".to_string())));
-    assert_eq!(prove_then_verify(&qx, &qy, &e, &forged, &mut rng), zerocheck("fin"));
+    assert_eq!(c.violations(&a), vec![("ec", "s2_g5".to_string()), ("ec", "s2_g6".to_string())]);
+}
+
+/// Scalars the ladder accepts for any `w`, from the secret key `d` and a nonce `k`: with
+/// `R = k G`, `r = x_R mod n` (or `(x_R + p) mod n` with `lift`), `u2 = r w` and
+/// `u1 = k - u2 d`, so that `u1 G + u2 Q = R` for `Q = d G`; the digest is `e = u1 / w`.
+/// Returns the key, `e`, `r` and the choices with `s = 1 / w`.
+fn keyed(w: &U256, lift: bool) -> (Pt, U256, U256, Choices) {
+    let d = u("2b7e151628aed2a6abf7158809cf4f3c762e7160f38b4da56a784d9045190cfe");
+    let k = u("3243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c8");
+    let (qx, qy) = ProjectivePoint::GENERATOR.mul_scalar(&d).to_affine().expect("d G finite");
+    let (kx, _) = ProjectivePoint::GENERATOR.mul_scalar(&k).to_affine().expect("k G finite");
+    let lifted = if lift { Big::from_u256(&kx).add(&Big::from_u256(&P)) } else { Big::from_u256(&kx) };
+    let r = mod_n(&lifted);
+    let u2 = mul_n(&r, w);
+    let u1 = mod_n(&Big::from_u256(&k).add(&Big::from_u256(&N)).checked_sub(&Big::from_u256(&mul_n(&u2, &d))).expect("< 2n"));
+    let e = mul_n(&u1, &inv_mod(*w, Modulus::N));
+    let q = Pt::affine(qx, qy);
+    let gq = point_add(&Pt::affine(GX, GY), &q).out;
+    (q, e, r, Choices { s: inv_mod(*w, Modulus::N), w: *w, u1, u2, gq, lift })
+}
+
+fn only(v: &[(&'static str, String)], table: &str, slot: &str) -> bool {
+    !v.is_empty() && v.iter().all(|(t, g)| *t == table && g.starts_with(&format!("{slot}_g")))
 }
 
 #[test]
-fn ecdsa_tooth_wrong_table_entry_and_broken_chain_rejected() {
+fn ecdsa_tooth_inverse_isolated() {
+    // A consistent ladder and scalar equations for `w = 7`, with `s = 1`: only `s w = 1 + qa n`
+    // fails. With `s = 1 / 7` the same assignment is honest and the signature verifies.
+    let c = EcdsaCircuit::get();
+    let mut rng = XofRng::from_seed([7; 32]);
+    let (q, e, r, ch) = keyed(&U256([7, 0, 0, 0]), false);
+    let good = c.assign(&q, &e, &ch);
+    assert!(good.closes && c.violations(&good).is_empty());
+    assert!(verify_prehash(&PublicKey::from_affine(q.x, q.y).expect("key"), &e.to_be_bytes(), &r.to_be_bytes(), &ch.s.to_be_bytes()));
+    let forged = c.assign(&q, &e, &Choices { s: U256::ONE, ..ch });
+    assert!(only(&c.violations(&forged), "fin", "n1"), "{:?}", c.violations(&forged));
+    assert_eq!(prove_then_verify(&q.x, &q.y, &e, &forged, &mut rng), zerocheck("fin"));
+}
+
+#[test]
+fn ecdsa_tooth_digest_isolated() {
+    // The ladder, the inverse and `xc w = u2` are consistent; the public digest is `e + 1`, which
+    // the signature does not sign. Only `e w = u1 + qb n` fails.
+    let c = EcdsaCircuit::get();
+    let mut rng = XofRng::from_seed([10; 32]);
+    let (q, e, r, ch) = keyed(&U256([0x1234_5678_9abc_def1, 3, 0, 0]), false);
+    let (e2, _) = e.adc(&U256::ONE);
+    assert!(!verify_prehash(&PublicKey::from_affine(q.x, q.y).expect("key"), &e2.to_be_bytes(), &r.to_be_bytes(), &ch.s.to_be_bytes()));
+    let forged = c.assign(&q, &e2, &ch);
+    assert!(only(&c.violations(&forged), "fin", "n2"), "{:?}", c.violations(&forged));
+    assert_eq!(prove_then_verify(&q.x, &q.y, &e2, &forged, &mut rng), zerocheck("fin"));
+}
+
+#[test]
+fn ecdsa_tooth_noncanonical_abscissa_isolated() {
+    // The last row writes `x_R + p` (coordinates are only known modulo `p`), `fin` and `key` carry
+    // `xc = x_R + p`, and the scalars are built for `r = (x_R + p) mod n`: every ladder and scalar
+    // equation holds, FIPS verification rejects `(r, s)`, and only `xc + z + 1 = p` fails.
+    let c = EcdsaCircuit::get();
+    let mut rng = XofRng::from_seed([9; 32]);
+    let (q, e, r, ch) = keyed(&U256([5, 0, 0, 0]), true);
+    assert!(!verify_prehash(&PublicKey::from_affine(q.x, q.y).expect("key"), &e.to_be_bytes(), &r.to_be_bytes(), &ch.s.to_be_bytes()));
+    let forged = c.assign(&q, &e, &ch);
+    assert!(only(&c.violations(&forged), "key", "rxc"), "{:?}", c.violations(&forged));
+    assert_eq!(prove_then_verify(&q.x, &q.y, &e, &forged, &mut rng), zerocheck("key"));
+}
+
+#[test]
+fn ecdsa_tooth_table_entry_and_broken_chain_rejected() {
     let c = EcdsaCircuit::get();
     let mut rng = XofRng::from_seed([8; 32]);
     let (qx, qy, e, r, s) = rfc6979();
     let q = Pt::affine(qx, qy);
-    let honest = Choices::honest(&q, &e, &r, &s);
+    let good = c.assign(&q, &e, &Choices::honest(&q, &e, &r, &s));
 
-    // The table entry for bits (1, 1) is `2 Q` instead of `G + Q`, used consistently by the
-    // ladder: every row is a correct addition, but row 0 does not hold that entry.
-    let forged = c.assign(&q, &e, &Choices { gq: point_add(&q, &q).out, ..honest });
-    assert!(!forged.closes);
-    let mut ladder_only = forged.clone();
-    let good = c.assign(&q, &e, &honest);
-    ladder_only.fin = good.fin.clone();
-    ladder_only.key = good.key.clone();
-    assert!(c.first_violation(&ladder_only).is_none(), "all gates hold; only the pull and the bus see it");
-    assert_eq!(prove_then_verify(&qx, &qy, &e, &ladder_only, &mut rng), Err(ZkVerifyError::ChannelBalance));
+    // An addition row that does not select `G + Q` holds a wrong copy of it: no gate reads it,
+    // only the pull `ec_gq` from row 0 does.
+    let row = (1..good.ec.rows()).step_by(2).find(|&r| good.ec.get("sgq", r) == Fp::ZERO).expect("a row without G + Q");
+    let mut a = good.clone();
+    let v = a.ec.get("gqx_l0", row);
+    a.ec.set("gqx_l0", row, v + Fp::ONE);
+    assert!(c.violations(&a).is_empty());
+    assert_eq!(prove_then_verify(&qx, &qy, &e, &a, &mut rng), Err(ZkVerifyError::ChannelBalance));
 
     // One row pops and pushes a scalar accumulator that its neighbours never pushed or pop.
     let mut a = good.clone();
@@ -225,28 +285,8 @@ fn ecdsa_tooth_wrong_table_entry_and_broken_chain_rejected() {
         let v = a.ec.get(name, 200);
         a.ec.set(name, 200, v + Fp::new(1 << 10));
     }
-    assert!(c.first_violation(&a).is_none());
+    assert!(c.violations(&a).is_empty());
     assert_eq!(prove_then_verify(&qx, &qy, &e, &a, &mut rng), Err(ZkVerifyError::ChannelBalance));
-}
-
-#[test]
-fn ecdsa_tooth_noncanonical_abscissa_rejected() {
-    // The last row may output `x3 + p` (coordinates are only known modulo `p`), but the abscissa
-    // compared with `r` is `xc < p`: `xc + p` has no slack for `xc + z + 1 = p`.
-    let c = EcdsaCircuit::get();
-    let mut rng = XofRng::from_seed([9; 32]);
-    let (qx, qy, e, r, s) = rfc6979();
-    let q = Pt::affine(qx, qy);
-    let mut a = c.assign(&q, &e, &Choices::honest(&q, &e, &r, &s));
-    let xp = Big::from_u256(&a.result.x).add(&Big::from_u256(&P));
-    for row in 0..2 {
-        a.key.set_num("xc", row, &xp, L, W * L);
-        a.fin.set_limbs("xc", row, &xp, L);
-    }
-    c.resolve_carries(&mut a);
-    assert!(!a.closes);
-    assert_eq!(c.first_violation(&a).map(|(t, g, _)| (t, g)), Some(("fin", "n3_g0".to_string())));
-    assert_eq!(prove_then_verify(&qx, &qy, &e, &a, &mut rng), zerocheck("fin"));
 }
 
 struct Wyche {
@@ -321,7 +361,7 @@ fn wycheproof_invalid_have_no_honest_assignment() {
         assert!(a.result.inf || c.first_violation(&a).is_some(), "tc {} ({})", w.tc, w.flags);
         covered += 1;
     }
-    assert_eq!(covered + outside, 310);
+    assert_eq!((covered, outside), (23, 287), "classification of the invalid vectors changed");
     println!("wycheproof: {covered} invalid vectors inside the statement have no closing assignment; {outside} are malformed or out of range");
 }
 

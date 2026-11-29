@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::p256_ecdsa::{B as CURVE_B, GX, GY, Modulus, N, P, U256, divrem_wide, inv_mod};
+use crate::p256_ecdsa::{B as CURVE_B, GX, GY, Modulus, N, P, PublicKey, U256, divrem_wide, inv_mod, verify_prehash};
 use crate::pinned::Pinned;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
@@ -350,6 +350,16 @@ impl Fill {
         })
     }
 
+    /// Every gate of this table that does not vanish on some row.
+    pub fn violations(&self, desc: &PiopDescriptor) -> Vec<String> {
+        desc.poly_gates()
+            .iter()
+            .filter(|g| g.table() == self.table)
+            .filter(|g| (0..self.rows).any(|row| g.expr().eval(|c| self.cols[c][row]) != Fp::ZERO))
+            .map(|g| g.name().to_string())
+            .collect()
+    }
+
     fn fill_witness(&self, desc: &PiopDescriptor, wit: &mut Witness<'_>) {
         let t = &desc.tables()[self.table];
         for (i, c) in t.columns().iter().enumerate() {
@@ -378,13 +388,16 @@ pub struct Choices {
     pub u1: U256,
     pub u2: U256,
     pub gq: Pt,
+    /// Carry the result's abscissa as `x + p` from the last ladder row on (`xr`, `xc`): every
+    /// equation of the ladder and of `fin` still holds, and only `xc < p` in `key` fails.
+    pub lift: bool,
 }
 
 impl Choices {
     pub fn honest(q: &Pt, e: &U256, r: &U256, s: &U256) -> Choices {
         let w = inv_mod(*s, Modulus::N);
         let g = Pt::affine(GX, GY);
-        Choices { s: *s, w, u1: mulm(e, &w, &N), u2: mulm(r, &w, &N), gq: point_add(&g, q).out }
+        Choices { s: *s, w, u1: mulm(e, &w, &N), u2: mulm(r, &w, &N), gq: point_add(&g, q).out, lift: false }
     }
 }
 
@@ -445,7 +458,8 @@ impl EcdsaCircuit {
         self.desc.tables().iter().map(|t| t.rows() * t.columns().iter().filter(|c| c.kind() == ColumnKind::Committed).count()).sum()
     }
 
-    fn ec_row(&self, f: &mut Fill, row: usize, p1: &Pt, p2: &Pt, ok: &mut bool) -> Pt {
+    /// Fill row `row` with `P1 + P2`; with `lift` the output abscissa is written as `x3 + p`.
+    fn ec_row(&self, f: &mut Fill, row: usize, p1: &Pt, p2: &Pt, lift: bool, ok: &mut bool) -> Pt {
         let (pb, nb, qb) = (big(&P), W * L, W * LQ);
         let off_q = Big::pow2(qb - 1);
         let st = point_add(p1, p2);
@@ -460,7 +474,8 @@ impl EcdsaCircuit {
             f.set_u64(name, row, (st.case == case) as u64);
         }
         let (x1, y1, x2, y2) = (big(&p1.x), big(&p1.y), big(&p2.x), big(&p2.y));
-        let (lam, inv, x3, y3) = (big(&st.lam), big(&st.inv), big(&st.out.x), big(&st.out.y));
+        let (lam, inv, y3) = (big(&st.lam), big(&st.inv), big(&st.out.y));
+        let x3 = if lift { big(&st.out.x).add(&pb) } else { big(&st.out.x) };
         f.set_num("lam", row, &lam, L, nb);
         f.set_num("inv", row, &inv, L, nb);
         f.set_num("x3", row, &x3, L, nb);
@@ -509,7 +524,7 @@ impl EcdsaCircuit {
             ec.set_limbs("qx", row, &big(&q.x), L);
             ec.set_limbs("qy", row, &big(&q.y), L);
         }
-        let gq = self.ec_row(&mut ec, 0, &g, q, &mut ok);
+        let gq = self.ec_row(&mut ec, 0, &g, q, false, &mut ok);
         ec.set_u64("gqm", 0, K as u64);
         let mut acc = Pt::O;
         let (mut ua, mut ub) = ([0u64; 5], [0u64; 5]);
@@ -544,14 +559,14 @@ impl EcdsaCircuit {
                 ec.set_u64(&format!("uan{j}"), row, ua[j]);
                 ec.set_u64(&format!("ubn{j}"), row, ub[j]);
             }
-            acc = self.ec_row(&mut ec, row, &acc, &p2, &mut ok);
+            acc = self.ec_row(&mut ec, row, &acc, &p2, ch.lift && row == rows - 1, &mut ok);
         }
         ok &= gq == ch.gq && !acc.inf;
 
-        let xc = acc.x;
         let mut fin = Fill::new(&self.desc, "fin");
         let mut key = Fill::new(&self.desc, "key");
-        let (sb, wb, u1b, u2b, eb, xcb) = (big(&ch.s), big(&ch.w), big(&ch.u1), big(&ch.u2), big(e), big(&xc));
+        let xcb = if ch.lift { big(&acc.x).add(&pb) } else { big(&acc.x) };
+        let (sb, wb, u1b, u2b, eb) = (big(&ch.s), big(&ch.w), big(&ch.u1), big(&ch.u2), big(e));
         let (qxb, qyb) = (big(&q.x), big(&q.y));
         let zero = Big::zero();
         let one = Big::from_u64(1);
@@ -618,6 +633,14 @@ impl EcdsaCircuit {
             .find_map(|(t, f)| f.first_violation(&self.desc).map(|(g, row)| (t, g, row)))
     }
 
+    /// Every violated gate of `a`, as `(table, gate)`. Buses are not checked here.
+    pub fn violations(&self, a: &Assignment) -> Vec<(&'static str, String)> {
+        [("ec", &a.ec), ("fin", &a.fin), ("key", &a.key)]
+            .into_iter()
+            .flat_map(|(t, f)| f.violations(&self.desc).into_iter().map(move |g| (t, g)))
+            .collect()
+    }
+
     /// Recompute every carry of `a` after its columns were edited.
     pub fn resolve_carries(&self, a: &mut Assignment) {
         let closes = [&mut a.ec, &mut a.fin, &mut a.key].map(|f| f.solve_carries(&self.desc));
@@ -665,10 +688,15 @@ impl EcdsaCircuit {
     }
 }
 
-/// HVZK proof of knowledge of a signature `(r, s)` on digest `e` under `(qx, qy)`. `None` when the
-/// honest assignment does not satisfy the constraints, which is the case for every `(r, s)` that
-/// verification rejects.
+/// HVZK proof of knowledge of a signature on digest `e` under `(qx, qy)`, from the signature
+/// `(r, s)`. `None` unless FIPS 186-5 verification accepts `(r, s)`. The circuit itself only
+/// reduces `s` modulo `n` (the statement is that some valid signature exists, and `(r, s mod n)`
+/// is one), so out-of-range inputs are refused here rather than proved for their reduction.
 pub fn prove(qx: &U256, qy: &U256, e: &U256, r: &U256, s: &U256, rng: &mut XofRng) -> Option<ZkPiopProof> {
+    let pk = PublicKey::from_affine(*qx, *qy)?;
+    if !verify_prehash(&pk, &e.to_be_bytes(), &r.to_be_bytes(), &s.to_be_bytes()) {
+        return None;
+    }
     let c = EcdsaCircuit::get();
     let q = Pt::affine(*qx, *qy);
     let a = c.assign(&q, e, &Choices::honest(&q, e, r, s));
