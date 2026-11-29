@@ -369,9 +369,8 @@ and whose inputs are distinct wires `< nw`, at any primal assignment `v`, any ou
 is the forward tangent from `dx` on the inputs and `Jᵀ q` the reverse cotangent from `q`
 scattered on the outputs (the `zip` pairs `q` with the outputs entry by entry; a `q` of another
 length pairs the common prefix). The identity
-needs no order on the edges; that `J` is the Jacobian of the evaluated function is where order
-enters: on an ordered netlist (`Net.ordered`, which the loader enforces) `jvpEdges` runs the
-product rule along the evaluation order. -/
+needs no order on the edges. That `J` is the Jacobian of the evaluated function, i.e. that
+`jvpEdges` at an evaluation of an ordered netlist is its derivative, is not proved here. -/
 theorem rev_is_transposed_jacobian (net : Net) (nw : Nat) (v : Assign) (q dx : List Fp61)
     (hdx : dx.length = net.inputs.length)
     (hin : net.inputs.Nodup) (hinlt : ∀ w ∈ net.inputs, w < nw) (houtlt : ∀ w ∈ net.outputs, w < nw)
