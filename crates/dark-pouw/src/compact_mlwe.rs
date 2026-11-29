@@ -434,4 +434,37 @@ mod tests {
         assert!((D_LWE as u128) * (1u128 << A_LIMB) * (MAX_K as u128) * 128 < 1u128 << 63);
         assert_eq!(MAX_K, 1_677_721);
     }
+
+    /// Key seeds must not be public. With `SeedSource::FixedForBenchmark(label)` anyone who knows `label` rebuilds
+    /// all three key shares, forms the phase `b - A S = Delta m + e` and reads every message, however fresh the
+    /// per-encryption `seed_a` and `seed_e_p` are. Under an `OsEntropy` key the same attacker reads noise.
+    #[test]
+    fn tooth_public_key_seed_decrypts_os_entropy_key_does_not() {
+        let (t_tok, k) = (3usize, 16usize);
+        let label: &[u8] = b"qwen35-cmlwe-k1024";
+        let x: Vec<i64> = (0..t_tok * k).map(|i| ((i * 37) % 201) as i64 - 100).collect();
+        let shares: Vec<[i64; 3]> = x.iter().enumerate().map(|(i, &v)| {
+            let (a, b) = (((i as i64) * 0x2345_6789) % (1 << 40), ((i as i64) * 0x0abc_def1) % (1 << 40));
+            [a, b, v - a - b]
+        }).collect();
+        let delta = JointRoundParams::pt6().delta() as i128;
+        let attack = |ct: &CompactMlweActCt| -> Vec<i64> {
+            let guess = CompactMlweKey::keygen_3custodian(k, &SeedSource::FixedForBenchmark(label));
+            let a = expand_a_matrix(&ct.seed_a, ct.batch, t_tok, D_LWE);
+            (0..t_tok * k).map(|idx| {
+                let (t, c) = (idx / k, idx % k);
+                let as_: i128 = (0..D_LWE).map(|d| a[t * D_LWE + d] as i128 * guess.shares.iter().map(|sh| sh.s_flat[d * k + c] as i128).sum::<i128>()).sum();
+                let ph = (ct.b_body[idx] as i128 - as_).rem_euclid(Q_PT6 as i128);
+                let ph = if ph > (Q_PT6 / 2) as i128 { ph - Q_PT6 as i128 } else { ph };
+                ((ph + delta / 2).div_euclid(delta)) as i64
+            }).collect()
+        };
+        let public = CompactMlweKey::keygen_3custodian(k, &SeedSource::FixedForBenchmark(label));
+        let ct = public.encrypt_3custodian_shares(&shares, t_tok, &SeedSource::OsEntropy).unwrap();
+        assert_eq!(attack(&ct), x, "a public key seed gives the plaintext to anyone");
+        let private = CompactMlweKey::keygen_3custodian(k, &SeedSource::OsEntropy);
+        let ct = private.encrypt_3custodian_shares(&shares, t_tok, &SeedSource::OsEntropy).unwrap();
+        let hits = attack(&ct).iter().zip(&x).filter(|(g, w)| g == w).count();
+        assert!(hits <= 2, "an OS-entropy key leaked {hits} of {} entries to the label attacker", x.len());
+    }
 }
