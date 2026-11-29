@@ -287,6 +287,22 @@ theorem sizeOfShape_comb_cons (sh : Shape) (shs : List Shape) :
   rw [sizeOfShape, sizeOfShape.eq_2 shs, List.foldl_cons, foldl_add_size]
   omega
 
+mutual
+theorem shapeEq_eq : (a b : Shape) → shapeEq a b = true → a = b
+  | .One, .One, _ => rfl
+  | .Comb xs, .Comb ys, h => by rw [shapeEq] at h; rw [shapesEq_eq xs ys h]
+  | .One, .Comb _, h => by simp [shapeEq] at h
+  | .Comb _, .One, h => by simp [shapeEq] at h
+
+theorem shapesEq_eq : (xs ys : List Shape) → shapesEq xs ys = true → xs = ys
+  | [], [], _ => rfl
+  | x :: xs, y :: ys, h => by
+    rw [shapesEq, Bool.and_eq_true] at h
+    rw [shapeEq_eq x y h.1, shapesEq_eq xs ys h.2]
+  | [], _ :: _, h => by simp [shapesEq] at h
+  | _ :: _, [], h => by simp [shapesEq] at h
+end
+
 theorem shapeOf_val (w : WordLab) : shapeOf (.Val w) = .One := by
   cases w; rw [shapeOf]
 

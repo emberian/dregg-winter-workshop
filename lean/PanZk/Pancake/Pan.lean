@@ -20,6 +20,20 @@ def sizeOfShape : Shape → Nat
   | .One => 1
   | .Comb shapes => shapes.foldl (fun total shape => total + sizeOfShape shape) 0
 
+mutual
+/-- Equality of shapes. The derived `BEq Shape` is opaque (shapes are a nested inductive), so
+the evaluator compares shapes with this structural test instead. -/
+def shapeEq : Shape → Shape → Bool
+  | .One, .One => true
+  | .Comb xs, .Comb ys => shapesEq xs ys
+  | _, _ => false
+
+def shapesEq : List Shape → List Shape → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => shapeEq x y && shapesEq xs ys
+  | _, _ => false
+end
+
 def asWord : Value → Option Word
   | .Val (.Word w) => some w
   | .Struct _ => none
@@ -46,7 +60,7 @@ def setKVar (kind : VarKind) (name : Name) (value : Value) (s : PanState) : PanS
 
 def isValidValue (s : PanState) (kind : VarKind) (name : Name) (value : Value) : Bool :=
   match lookupKVar kind name s with
-  | some old => shapeOf value == shapeOf old
+  | some old => shapeEq (shapeOf value) (shapeOf old)
   | none => false
 
 def lookupCode (code : List (Name × Function)) (name : Name) (args : List Value) :
@@ -54,7 +68,7 @@ def lookupCode (code : List (Name × Function)) (name : Name) (args : List Value
   let function ← lookup name code
   if allDistinct (function.params.map Param.name) &&
       function.params.length == args.length &&
-      (function.params.zip args).all (fun item => item.1.shape == shapeOf item.2) then
+      (function.params.zip args).all (fun item => shapeEq item.1.shape (shapeOf item.2)) then
     some (function.body, (function.params.map Param.name).zip args)
   else
     none
@@ -217,7 +231,7 @@ def evaluate (prog : Prog) (s : PanState) : EvalResult := do
   | .Raise event value =>
       match lookup event s.eshapes, eval s value with
       | some shape, some result =>
-          if shapeOf result == shape && sizeOfShape (shapeOf result) ≤ 32 then
+          if shapeEq (shapeOf result) shape && sizeOfShape (shapeOf result) ≤ 32 then
             .ok (some (.Exception event result), emptyLocals s)
           else .ok (some .Error, s)
       | _, _ => .ok (some .Error, s)
@@ -254,7 +268,7 @@ def evaluate (prog : Prog) (s : PanState) : EvalResult := do
                         if event == expected then
                           match lookup event s.eshapes with
                           | some shape =>
-                              if shapeOf exceptionValue == shape && isValidValue s .Local var exceptionValue then
+                              if shapeEq (shapeOf exceptionValue) shape && isValidValue s .Local var exceptionValue then
                                 evaluate handler (setKVar .Local var exceptionValue {st with locals := s.locals})
                               else .ok (some .Error, st)
                           | none => .ok (some .Error, st)
@@ -275,7 +289,7 @@ def evaluate (prog : Prog) (s : PanState) : EvalResult := do
                 match calleeResult with
                 | none | some .Break | some .Continue => .ok (some .Error, st)
                 | some (.Return returnValue) =>
-                    if shapeOf returnValue == shape then
+                    if shapeEq (shapeOf returnValue) shape then
                       let (result, finalState) ← evaluate continuation
                         (setKVar .Local returnVar returnValue {st with locals := s.locals})
                       .ok (result, {finalState with
