@@ -214,7 +214,44 @@ fn keyed(w: &U256, lift: bool) -> (Pt, U256, U256, Choices) {
     let e = mul_n(&u1, &inv_mod(*w, Modulus::N));
     let q = Pt::affine(qx, qy);
     let gq = point_add(&Pt::affine(GX, GY), &q).out;
-    (q, e, r, Choices { s: inv_mod(*w, Modulus::N), w: *w, u1, u2, gq, lift })
+    (q, e, r, Choices { s: inv_mod(*w, Modulus::N), w: *w, u1, u2, gq, lift, g1: Pt::affine(GX, GY), blank: None })
+}
+
+/// Fixed scalars, honest `g1 = G` and `gq = G + Q`; `s` and `w` are placeholders for [`forge`].
+fn template(q: &Pt) -> Choices {
+    let g = Pt::affine(GX, GY);
+    Choices {
+        s: U256::ONE,
+        w: U256::ONE,
+        u1: u("9e3779b97f4a7c15f39cc0605cedc8341082276bf3a27251f86c6a11d0c18e95"),
+        u2: u("6a09e667f3bcc908b2fb1366ea957d3e3adec17512775099da2f590b0667322a"),
+        gq: point_add(&g, q).out,
+        lift: false,
+        g1: g,
+        blank: None,
+    }
+}
+
+/// Fit the signature to wherever the ladder of `ch` ends, with `u1, u2` kept: for its abscissa
+/// `x` (`x + p` with `lift`), `r = x mod n`, `w = u2 / r`, `s = 1 / w` and `e = u1 / w`, so
+/// that `s w = 1`, `e w = u1` and `xc w = u2` all hold. Returns `e`, `r` and the choices.
+fn forge(q: &Pt, ch: Choices) -> (U256, U256, Choices) {
+    let end = EcdsaCircuit::get().assign(q, &U256::ZERO, &ch).result;
+    assert!(!end.inf, "the ladder ends at a finite point");
+    let x = if ch.lift { Big::from_u256(&end.x).add(&Big::from_u256(&P)) } else { Big::from_u256(&end.x) };
+    let r = mod_n(&x);
+    let w = mul_n(&ch.u2, &inv_mod(r, Modulus::N));
+    let s = inv_mod(w, Modulus::N);
+    (mul_n(&ch.u1, &s), r, Choices { s, w, ..ch })
+}
+
+/// Every violation is in `table`, at a gate named with one of `prefixes`.
+fn only_gates(v: &[(&'static str, String)], table: &str, prefixes: &[&str]) -> bool {
+    !v.is_empty() && v.iter().all(|(t, g)| *t == table && prefixes.iter().any(|p| g.starts_with(p)))
+}
+
+fn rejects(q: &Pt, e: &U256, r: &U256, s: &U256) -> bool {
+    PublicKey::from_affine(q.x, q.y).is_none_or(|k| !verify_prehash(&k, &e.to_be_bytes(), &r.to_be_bytes(), &s.to_be_bytes()))
 }
 
 fn only(v: &[(&'static str, String)], table: &str, slot: &str) -> bool {
@@ -289,6 +326,110 @@ fn ecdsa_tooth_table_entry_and_broken_chain_rejected() {
     }
     assert!(c.violations(&a).is_empty());
     assert_eq!(prove_then_verify(&qx, &qy, &e, &a, &mut rng), Err(ZkVerifyError::ChannelBalance));
+}
+
+#[test]
+fn ecdsa_tooth_off_curve_key_isolated() {
+    // `(qx, qy + 1)` is off the curve. No ladder row uses the curve equation, so with the
+    // signature fitted to where the ladder ends only `qy^2 = qx^3 + a qx + b` fails.
+    let c = EcdsaCircuit::get();
+    let mut rng = XofRng::from_seed([11; 32]);
+    let (qx, qy, ..) = rfc6979();
+    let q = Pt::affine(qx, qy.adc(&U256::ONE).0);
+    assert!(PublicKey::from_affine(q.x, q.y).is_none());
+    let (e, _, ch) = forge(&q, template(&q));
+    let a = c.assign(&q, &e, &ch);
+    // `c2` has no integer quotient, so the assignment does not close, and nothing else fails.
+    assert!(!a.closes);
+    assert!(only(&c.violations(&a), "key", "c2"), "{:?}", c.violations(&a));
+    assert_eq!(prove_then_verify(&q.x, &q.y, &e, &a, &mut rng), zerocheck("key"));
+}
+
+#[test]
+fn ecdsa_tooth_row0_not_generator_isolated() {
+    // Row `0` adds `2G + Q` instead of `G + Q`, and the addition rows with digits `(1, 1)` take
+    // that sum from it. Everything else is consistent; only `P1 = G` on row `0` fails.
+    let c = EcdsaCircuit::get();
+    let mut rng = XofRng::from_seed([12; 32]);
+    let (qx, qy, ..) = rfc6979();
+    let q = Pt::affine(qx, qy);
+    let (hx, hy) = ProjectivePoint::GENERATOR.mul_scalar(&U256([2, 0, 0, 0])).to_affine().expect("2 G finite");
+    let h = Pt::affine(hx, hy);
+    let t = template(&q);
+    assert!((0..K).any(|i| t.u1.bit(i) && t.u2.bit(i)), "some row selects the row-0 sum");
+    let (e, r, ch) = forge(&q, Choices { g1: h, gq: point_add(&h, &q).out, ..t });
+    assert!(rejects(&q, &e, &r, &ch.s));
+    let a = c.assign(&q, &e, &ch);
+    assert!(a.closes);
+    assert!(only_gates(&c.violations(&a), "ec", &["g1x_", "g1y_"]), "{:?}", c.violations(&a));
+    assert_eq!(prove_then_verify(&q.x, &q.y, &e, &a, &mut rng), zerocheck("ec"));
+}
+
+#[test]
+fn ecdsa_tooth_blank_selector_isolated() {
+    // On one addition row with digits `(0, 0)` all four selectors are `0`: the second input is the
+    // affine point `(0, 0)` rather than `O`, which the scalar accumulators do not see. Only the
+    // one-hot `so + sg + sq + sgq = 1` fails.
+    let c = EcdsaCircuit::get();
+    let mut rng = XofRng::from_seed([13; 32]);
+    let (qx, qy, ..) = rfc6979();
+    let q = Pt::affine(qx, qy);
+    let t = template(&q);
+    let row = (3..2 * K).step_by(2).find(|&row| {
+        let bit = K - 1 - (row - 1) / 2;
+        !t.u1.bit(bit) && !t.u2.bit(bit)
+    });
+    assert!(row.is_some(), "a row with digits (0, 0)");
+    let (e, r, ch) = forge(&q, Choices { blank: row, ..t });
+    assert!(rejects(&q, &e, &r, &ch.s));
+    let a = c.assign(&q, &e, &ch);
+    assert!(a.closes);
+    assert_eq!(c.violations(&a), vec![("ec", "s_one".to_string())]);
+    assert_eq!(prove_then_verify(&q.x, &q.y, &e, &a, &mut rng), zerocheck("ec"));
+}
+
+#[test]
+fn ecdsa_tooth_abscissa_bus_isolated() {
+    // `fin` carries the lifted abscissa `x_R + p` and scalars fitted to `r = (x_R + p) mod n`,
+    // while `key` range-checks the canonical `x_R`. Every gate holds; only the bus `fin_xc`, which
+    // makes `key` check the value `fin` multiplies, rejects it.
+    let c = EcdsaCircuit::get();
+    let mut rng = XofRng::from_seed([14; 32]);
+    let (qx, qy, ..) = rfc6979();
+    let q = Pt::affine(qx, qy);
+    let (e, r, ch) = forge(&q, Choices { lift: true, ..template(&q) });
+    assert!(rejects(&q, &e, &r, &ch.s));
+    let mut a = c.assign(&q, &e, &ch);
+    a.key = c.assign(&q, &e, &Choices { lift: false, ..ch }).key;
+    assert!(c.violations(&a).is_empty());
+    assert_eq!(prove_then_verify(&q.x, &q.y, &e, &a, &mut rng), Err(ZkVerifyError::ChannelBalance));
+}
+
+#[test]
+fn ecdsa_key_rejects_abscissa_zero_and_n() {
+    // A gate-level check of `key` alone: `xc = 0` and `xc = n` (the two abscissae with
+    // `r = 0`) with the range slack filled and the other non-equality witness valid; only the
+    // matching non-equality gate fails. A full assignment would need `u1 G` to have abscissa
+    // `0` or `n` (from `xc w = u2 + qc n`, `u2 = 0`), a discrete logarithm.
+    let c = EcdsaCircuit::get();
+    let (qx, qy, e, r, s) = rfc6979();
+    let q = Pt::affine(qx, qy);
+    let good = c.assign(&q, &e, &Choices::honest(&q, &e, &r, &s));
+    let (pb, nb) = (Big::from_u256(&P), Big::from_u256(&N));
+    for (xc, gate, other) in [(Big::zero(), "xc_ne_0", ("nn", nb.clone())), (nb.clone(), "xc_ne_n", ("nz", Big::zero()))] {
+        let mut a = good.clone();
+        a.key.set_num("xc", 0, &xc, L, W * L);
+        a.key.set_num("zxc", 0, &pb.checked_sub(&xc.add(&Big::from_u64(1))).expect("< p"), L, W * L);
+        let (wit, m) = other;
+        let i = (0..L).find(|&i| xc.window(W * i, W) != m.window(W * i, W)).expect("xc differs from m");
+        for j in 0..L {
+            a.key.set(&format!("{wit}_l{j}"), 0, Fp::ZERO);
+        }
+        a.key.set(&format!("{wit}_l{i}"), 0, (Fp::new(xc.window(W * i, W)) - Fp::new(m.window(W * i, W))).inverse());
+        c.resolve_carries(&mut a);
+        let key_only: Vec<_> = c.violations(&a).into_iter().filter(|(t, _)| *t == "key").collect();
+        assert_eq!(key_only, vec![("key", gate.to_string())]);
+    }
 }
 
 struct Wyche {
