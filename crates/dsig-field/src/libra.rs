@@ -31,6 +31,12 @@ pub trait LibraMask<F: Field> {
     fn eval(&self, round: usize, y: F) -> F;
 }
 
+/// Libra's hypercube sums scale by powers of two, which vanish in characteristic two: there
+/// `S_G` and every round term would be zero whatever the mask, and the mask would hide nothing.
+fn assert_odd_characteristic<F: Field>() {
+    assert!(F::ONE + F::ONE != F::ZERO, "Libra masking needs a field of odd characteristic");
+}
+
 /// `2^k` in `F`.
 fn pow2<F: Field>(k: usize) -> F {
     let two = F::ONE + F::ONE;
@@ -41,6 +47,7 @@ fn pow2<F: Field>(k: usize) -> F {
 pub fn mask_sum<F: Field>(g: &(impl LibraMask<F> + ?Sized)) -> F {
     let m = g.rounds();
     assert!(m >= 1, "a Libra mask covers at least one round");
+    assert_odd_characteristic::<F>();
     pow2::<F>(m - 1) * (0..m).map(|i| g.eval(i, F::ZERO) + g.eval(i, F::ONE)).sum::<F>()
 }
 
@@ -56,6 +63,7 @@ impl<F: Field> LibraRounds<F> {
     pub fn new(g: &(impl LibraMask<F> + ?Sized)) -> Self {
         let m = g.rounds();
         assert!(m >= 1, "a Libra mask covers at least one round");
+        assert_odd_characteristic::<F>();
         let mut suffix = vec![F::ZERO; m];
         for i in (0..m - 1).rev() {
             suffix[i] = suffix[i + 1] + g.eval(i + 1, F::ZERO) + g.eval(i + 1, F::ONE);
@@ -71,8 +79,9 @@ impl<F: Field> LibraRounds<F> {
         pow2::<F>(m - 1 - i) * (self.prefix + g.eval(i, x)) + tail
     }
 
-    /// Add `rho` times the current round's polynomial of `G` to a round message
-    /// `[p(node_0), p(node_2), ..., p(node_d)]` of degree `d = msg.len()`.
+    /// Add `rho` times the current round's polynomial of `G` to a round message in the encoded
+    /// form `[p(node_0), p(node_2), ..., p(node_d)]` (node 1 omitted), whose degree is therefore
+    /// `d = msg.len()`. A full evaluation vector would be masked at shifted nodes.
     pub fn mask_message(&self, g: &(impl LibraMask<F> + ?Sized), rho: F, msg: &mut [F]) {
         let degree = msg.len() as u64;
         for (e, x) in msg.iter_mut().zip((0..=degree).filter(|&x| x != 1)) {
@@ -329,22 +338,24 @@ mod tests {
     #[test]
     fn mask_sum_and_round_values_match_enumeration() {
         let mut rng = SplitMix64::new(4);
-        let masks: Vec<RoundMask> = (0..5).map(|_| RoundMask([(); 4].map(|_| rng.ext5()))).collect();
-        let g = masks.as_slice();
-        let total: Ext5 = (0..32usize)
-            .map(|x| (0..5).map(|i| g.eval(i, Ext5::from_u64(((x >> i) & 1) as u64))).sum::<Ext5>())
-            .sum();
-        assert_eq!(mask_sum(g), total);
-        let mut libra = LibraRounds::new(g);
-        let mut rs = Vec::new();
-        for _ in 0..5 {
-            for x in 0..5 {
-                let x = Ext5::from_u64(x);
-                assert_eq!(libra.round_value(g, x), brute(g, &rs, x));
+        for m in [1usize, 2, 5, 9] {
+            let masks: Vec<RoundMask> = (0..m).map(|_| RoundMask([(); 4].map(|_| rng.ext5()))).collect();
+            let g = masks.as_slice();
+            let total: Ext5 = (0..1usize << m)
+                .map(|x| (0..m).map(|i| g.eval(i, Ext5::from_u64(((x >> i) & 1) as u64))).sum::<Ext5>())
+                .sum();
+            assert_eq!(mask_sum(g), total);
+            let mut libra = LibraRounds::new(g);
+            let mut rs = Vec::new();
+            for _ in 0..m {
+                for x in 0..5 {
+                    let x = Ext5::from_u64(x);
+                    assert_eq!(libra.round_value(g, x), brute(g, &rs, x));
+                }
+                let r = rng.ext5();
+                assert_eq!(libra.bind(g, r), g.eval(rs.len(), r));
+                rs.push(r);
             }
-            let r = rng.ext5();
-            assert_eq!(libra.bind(g, r), g.eval(rs.len(), r));
-            rs.push(r);
         }
     }
 

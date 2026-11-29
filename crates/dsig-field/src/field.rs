@@ -48,7 +48,9 @@ pub trait Field:
     /// well-defined in every characteristic.
     fn domain_node(i: u64) -> Self;
 
-    /// `true` exactly when `domain_node(i + 1) == domain_node(i) + ONE` for every `i`, so a
+    /// `true` exactly when `domain_node(i + 1) == domain_node(i) + ONE` for every `i` (with
+    /// `domain_node(0) == ZERO`, so `domain_node(k) = k * ONE`; the prover's kernels rely on it,
+    /// the verifier's interpolation does not), so a
     /// multilinear line `lo + X (hi - lo)` is walked across the nodes by repeated addition of
     /// `hi - lo` rather than one multiplication per node. Prime fields of large characteristic
     /// set it; in characteristic two `domain_node(2) + ONE != domain_node(3)` fails at once.
