@@ -331,10 +331,10 @@ hash search: quantum line
   theorem: Dsig.ConcreteSecurity.quantum_single_target_bits
   for all: (b : Nat) (k : Nat) (succ : Nat → Frac) (q : Nat)
   given: 3 + 2 * k ≤ b
-  given: QuantumSearchBound_HRS16 (2 ^ b) 1 ⋯ succ
+  given: HRS16_Thm1_AvgSearch (2 ^ b) 1 ⋯ succ
   given: q + 1 ≤ 2 ^ k
   proved: succ q ≤ Frac.twoNeg (b - 3 - 2 * k)
-  named hypotheses: Dsig.ConcreteSecurity.QuantumSearchBound_HRS16
+  named hypotheses: Dsig.ConcreteSecurity.HRS16_Thm1_AvgSearch
   axioms: Quot.sound, propext
 hash signatures: reduction loss
   theorem: Dsig.ConcreteSecurity.forge_bits_of_reduction
@@ -473,6 +473,19 @@ leanSPHINCS: FORS key overload
   proved: loadedCount LeanSphincs.forsKeys q (LeanSphincs.forsBudget + 1) * 2 ^ 128 ≤ LeanSphincs.forsKeys ^ q
   named hypotheses: none
   axioms: Classical.choice, Quot.sound, propext
+FORS: covered forgery positions
+  theorem: Dsig.ConcreteSecurity.fors_cover_le
+  for all: (K : Nat) (L : Nat) (t : Nat) (q : Nat) (γ : Nat) (sel : List Nat → Nat → List Nat)
+  proved: forsCoverCount K L t q sel * K ^ (γ + 1) ≤ K ^ (q + 1) * (choose q (γ + 1) * L ^ t + γ ^ t * K ^ (γ + 1))
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+leanSPHINCS: FORS forgery position within 2^24 signatures
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.fors_forgery_covered_bits
+  for all: (q : Nat) (sel : List Nat → Nat → List Nat)
+  given: q ≤ 2 ^ 24
+  proved: forsCoverCount LeanSphincs.forsKeys (2 ^ LeanSphincs.forsHeight) LeanSphincs.forsTrees q sel * 2 ^ 129 ≤ LeanSphincs.forsKeys ^ (q + 1) * (2 ^ LeanSphincs.forsHeight) ^ LeanSphincs.forsTrees
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
 leanSPHINCS tooth: failure exponent
   theorem: Dsig.ConcreteSecurity.LeanSphincs.encoding_failure_not_below_2_422385
   proved: (2 ^ LeanSphincs.hashBits) ^ 2 ^ LeanSphincs.logMaxAttempts < (2 ^ LeanSphincs.hashBits - LeanSphincs.accepted) ^ 2 ^ LeanSphincs.logMaxAttempts * 2 ^ 422385
@@ -496,6 +509,17 @@ leanSPHINCS tooth: 26 signatures under one FORS key
 leanSPHINCS tooth: overload condition at 2^24 signatures
   theorem: Dsig.ConcreteSecurity.LeanSphincs.fors_overload_condition_fails_at_2_24
   proved: ¬(2 ^ 24) ^ (LeanSphincs.forsBudget + 1) * 2 ^ 128 ≤ LeanSphincs.forsKeys ^ LeanSphincs.forsBudget * factorial (LeanSphincs.forsBudget + 1)
+  named hypotheses: none
+  axioms: none
+leanSPHINCS tooth: FORS forgery bound at 2^25 signatures
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.fors_cover_bound_fails_at_2_25
+  for all: (γ : Nat)
+  proved: ¬(choose (2 ^ 25) (γ + 1) * (2 ^ LeanSphincs.forsHeight) ^ LeanSphincs.forsTrees + γ ^ LeanSphincs.forsTrees * LeanSphincs.forsKeys ^ (γ + 1)) * 2 ^ 128 ≤ LeanSphincs.forsKeys ^ (γ + 1) * (2 ^ LeanSphincs.forsHeight) ^ LeanSphincs.forsTrees
+  named hypotheses: none
+  axioms: Quot.sound, propext
+leanSPHINCS tooth: FORS forgery level 130
+  theorem: Dsig.ConcreteSecurity.LeanSphincs.fors_forgery_bound_not_130
+  proved: ¬24 ^ LeanSphincs.forsTrees * 2 ^ 130 ≤ (2 ^ LeanSphincs.forsHeight) ^ LeanSphincs.forsTrees
   named hypotheses: none
   axioms: none
 QUASI-OTS: incomparability
@@ -544,10 +568,14 @@ open Dsig.ConcreteSecurity in
   "leanSPHINCS: all targets of a key, no address separation" LeanSphincs.untweaked_target_bits
   "leanSPHINCS: FORS coverage within the budget" LeanSphincs.fors_covered_bits
   "leanSPHINCS: FORS key overload" LeanSphincs.fors_overload_bits
+  "FORS: covered forgery positions" fors_cover_le
+  "leanSPHINCS: FORS forgery position within 2^24 signatures" LeanSphincs.fors_forgery_covered_bits
   "leanSPHINCS tooth: failure exponent" LeanSphincs.encoding_failure_not_below_2_422385
   "leanSPHINCS tooth: half the counters" LeanSphincs.encoding_failure_fails_at_half_the_attempts
   "leanSPHINCS tooth: target count" LeanSphincs.hashValues_not_le_2_41
   "leanSPHINCS tooth: 26 signatures under one FORS key" LeanSphincs.fors_covered_bits_fails_at_26
   "leanSPHINCS tooth: overload condition at 2^24 signatures" LeanSphincs.fors_overload_condition_fails_at_2_24
+  "leanSPHINCS tooth: FORS forgery bound at 2^25 signatures" LeanSphincs.fors_cover_bound_fails_at_2_25
+  "leanSPHINCS tooth: FORS forgery level 130" LeanSphincs.fors_forgery_bound_not_130
   "QUASI-OTS: incomparability" Quasi.incomparable
   "QUASI-OTS tooth: without the checksum" Quasi.without_checksum_is_comparable
