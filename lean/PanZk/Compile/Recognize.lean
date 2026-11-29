@@ -162,18 +162,18 @@ theorem MSt.toCrep_ofCrep {cs : CrepState} {base : Word} {s : MSt}
 def layoutOf (base : Word) (s : MSt) : Layout := ⟨s.vars.length, s.mem.length, base⟩
 
 /-- **Soundness for a recognised program.** If the descriptor compiled from the crepLang
-program `prog` is satisfiable with the bits of the crepLang state `cs` as public input and the
-bits of `sOut` with `ok = 1` as public output, then `prog` evaluates from `cs` to the crepLang
+program `prog` is satisfiable with the words of the crepLang state `cs` as public input and the
+words of `sOut` with `ok = 1` as public output, then `prog` evaluates from `cs` to the crepLang
 state of `sOut` and ends normally. -/
 theorem recognized_sound (prog : Crep.Prog) (cs : CrepState) (bound : Nat) (p : FStmt)
     (base : Word) (sIn sOut : MSt) (hp : FStmt.ofCrep bound prog = some p)
     (hs : MSt.ofCrep cs = some (base, sIn)) (hwf : p.WF (layoutOf base sIn))
-    (hout : sOut.Shaped (layoutOf base sIn))
-    (hfit : (compile (layoutOf base sIn) p).gates.length ≤ 2 ^ 24) (wit : TableAssignment)
+    (hb : p.BoundsWord) (hout : sOut.Shaped (layoutOf base sIn))
+    (hfit : compileCost (layoutOf base sIn) p ≤ 2 ^ 24) (wit : TableAssignment)
     (hsat : Sat (compileDescriptor (layoutOf base sIn) p)
       (statementOf (layoutOf base sIn) p sIn sOut) wit) :
     Crep.evaluate prog cs = .ok (none, sOut.toCrep cs base) := by
-  have h := compile_sound (layoutOf base sIn) cs p sIn sOut hwf ⟨rfl, rfl⟩ hout hfit wit hsat
+  have h := compile_sound (layoutOf base sIn) cs p sIn sOut hwf hb ⟨rfl, rfl⟩ hout hfit wit hsat
   rwa [FStmt.toCrep_ofCrep bound prog p hp, show (layoutOf base sIn).base = base from rfl,
     MSt.toCrep_ofCrep hs] at h
 
@@ -183,16 +183,17 @@ for which the honest witness satisfies the descriptor. -/
 theorem recognized_complete (prog : Crep.Prog) (cs cs' : CrepState) (bound : Nat) (p : FStmt)
     (base : Word) (sIn : MSt) (hp : FStmt.ofCrep bound prog = some p)
     (hs : MSt.ofCrep cs = some (base, sIn)) (hwf : p.WF (layoutOf base sIn))
-    (hclock : p.Fits sIn.clock.toNat)
-    (hfit : (compile (layoutOf base sIn) p).gates.length ≤ 2 ^ 24)
+    (hb : p.BoundsWord) (hclock : p.Fits sIn.clock.toNat)
+    (hfit : compileCost (layoutOf base sIn) p ≤ 2 ^ 24)
     (h : Crep.evaluate prog cs = .ok (none, cs')) :
     ∃ sOut : MSt, sOut.Shaped (layoutOf base sIn) ∧ cs' = sOut.toCrep cs base ∧
       Sat (compileDescriptor (layoutOf base sIn) p) (statementOf (layoutOf base sIn) p sIn sOut)
-        (witnessOf (compile (layoutOf base sIn) p) (fun r => (stateBits sIn).getD r false)) := by
+        (Dsig.Compiler.RegionDescriptor.regionWitness (fragRegion (layoutOf base sIn) p)
+          (inputWords (layoutOf base sIn) sIn)) := by
   have h' : Crep.evaluate p.toCrep (sIn.toCrep cs (layoutOf base sIn).base) = .ok (none, cs') := by
     rw [FStmt.toCrep_ofCrep bound prog p hp, show (layoutOf base sIn).base = base from rfl,
       MSt.toCrep_ofCrep hs]
     exact h
-  exact compile_complete (layoutOf base sIn) cs p sIn hwf ⟨rfl, rfl⟩ hclock hfit cs' h'
+  exact compile_complete (layoutOf base sIn) cs p sIn hwf hb ⟨rfl, rfl⟩ hclock hfit cs' h'
 
 end PanZk.Compile

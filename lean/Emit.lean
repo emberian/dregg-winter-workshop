@@ -5,13 +5,15 @@ open PanZk.Pancake
 open PanZk.Compile
 open Dsig.Ir
 open Dsig.Emit
+open Dsig.Compiler.RegionDescriptor
 
 /-! `panzk-emit [--check] OUTDIR FILE...`
 
 For every `crep-eval` vector in the files whose program and initial state are in the compiled
 fragment and whose crepLang evaluation ends normally, writes
 
-* `OUTDIR/<name>.dsig.cbor`: the canonical dCBOR of `compileDescriptor`;
+* `OUTDIR/<name>.dsig.cbor`: the canonical dCBOR of `compileDescriptor`, which is dsig's
+  `compileRegion` of the program's region;
 * `OUTDIR/<name>.pin`: its pin, in hex;
 * `OUTDIR/<name>.wit`: a header line with the row, gate, input-bit and output-bit counts, then
   the public column of `statementOf` and the committed columns of the honest witness, one
@@ -24,8 +26,9 @@ Every loop is unrolled to the initial clock, which is what `recognized_complete`
 outside the fragment, and vectors whose evaluation does not end normally, are reported and
 skipped: for the latter `recognized_sound` says no witness exists.
 
-The witness columns are computed here with arrays and are not proved equal to `witnessOf`. They
-need no trust: a prover run on them either convinces the verifier or does not. -/
+The public column printed is the list `statementOf` reads, and the committed columns are the
+lists dsig's `regionWitness` reads, so the file holds exactly the assignment that
+`compile_complete` proves satisfying. -/
 
 /-- The Rust loader's bound on descriptor bytes. -/
 def maxDescriptorBytes : Nat := 1 <<< 20
@@ -45,21 +48,7 @@ def stmtWF (L : Layout) : FStmt → Bool
   | .ite c t e => expWF L c && stmtWF L t && stmtWF L e
   | .while _ c b => expWF L c && stmtWF L b
 
-/-- Wire values of a gate list, with arrays. -/
-def evalFast (gs : Array Gate) (pin : Nat → Bool) : Array Bool := Id.run do
-  let mut vals : Array Bool := Array.mkEmpty gs.size
-  for g in gs do
-    let v := match g with
-      | .inp => pin vals.size
-      | .const b => b
-      | .and x y => vals[x]! && vals[y]!
-      | .xor x y => vals[x]! != vals[y]!
-      | .or x y => vals[x]! || vals[y]!
-      | .not x => !vals[x]!
-    vals := vals.push v
-  return vals
-
-def renderColumn (name : String) (values : Array Nat) : String :=
+def renderColumn (name : String) (values : List Nat) : String :=
   values.foldl (fun acc v => acc ++ " " ++ toString v) name
 
 structure Artifact where
@@ -85,12 +74,14 @@ def buildArtifact (name : String) (prog : Crep.Prog) (initial : CrepState)
     throw "final state differs from the vector"
   unless result.isNone do
     throw s!"evaluation ends with {renderedCrepResult result}: there is no statement to prove"
-  let sOut := mexec L p true sIn
+  let sOut := mexec L p true (accepted sIn)
   unless sOut.ok do throw "internal: the unrolled semantics rejects a normal evaluation"
   unless Sexp.render (encodeCrepState (sOut.toCrep initial base)) == Sexp.render (encodeCrepState final) do
     throw "internal: the unrolled semantics and crepLang disagree on the final state"
-  let c := compile L p
-  let desc := circuitDescriptor c
+  let cost := compileCost L p
+  if cost > 2 ^ 24 then throw s!"the program needs up to {cost} rows, over 2^24"
+  let region := fragRegion L p
+  let desc := compileDescriptor L p
   match validateDescriptor desc with
   | .error err => throw s!"descriptor schema error: {err}"
   | .ok () => pure ()
@@ -98,32 +89,16 @@ def buildArtifact (name : String) (prog : Crep.Prog) (initial : CrepState)
   let (cbor, pin) := descriptorCborBytesAndPin desc
   if cbor.size > maxDescriptorBytes then
     throw s!"descriptor has {cbor.size} bytes, over the loader's {maxDescriptorBytes}"
-  let gates := c.gates.toArray
-  let n := 1 <<< rowsLog gates.size
-  let ins := (stateBits sIn).toArray
-  let vals := evalFast gates (fun r => ins.getD r false)
-  let outs := (stateBits sOut ++ [true]).toArray
-  let outStart := gates.size - c.nOut
-  for j in [0:outs.size] do
-    unless vals.getD (outStart + j) false == outs[j]! do
-      throw "internal: the circuit and the unrolled semantics disagree on an output bit"
-  let wire (r : Nat) : Nat := (vals.getD r false).toNat
-  let xi := (Array.range n).map (fun r => xiOf r gates[r]?)
-  let yi := (Array.range n).map (fun r => yiOf r gates[r]?)
-  let count (ids : Array Nat) : Array Nat :=
-    ids.foldl (fun acc j => if j < acc.size then acc.modify j (· + 1) else acc) (Array.replicate n 0)
-  -- `statementOf L p sIn sOut` is by definition `pubOf (compile L p) …`; `c` is already computed.
-  let statement := pubOf c (stateBits sIn) (stateBits sOut ++ [true])
-  let pub := (Array.range n).map (fun r => (statement "g" "pub" r).val)
-  let witness := String.intercalate "\n" [
-    s!"rows {n} gates {gates.size} inputs {ins.size} outputs {outs.size}",
-    renderColumn "pub" pub,
-    renderColumn "o" ((Array.range n).map wire),
-    renderColumn "x" (xi.map wire),
-    renderColumn "y" (yi.map wire),
-    renderColumn "mx" (count xi),
-    renderColumn "my" (count yi)] ++ "\n"
-  return { name, cbor, pin, witness, gates := gates.size, logRows := rowsLog gates.size }
+  let circuit := regionCircuit region
+  let gates := circuit.gates.length
+  let ins := inputWords L sIn
+  -- The lists below are the ones `statementOf` and `regionWitness` are defined from.
+  let pub := publicColumn region ins (encode L (accepted sOut))
+  let columns := regionWitnessColumns region ins
+  let witness := String.intercalate "\n"
+    ([s!"rows {pub.length} gates {gates} inputs {64 * nPorts L} outputs {64 * nPorts L}",
+      renderColumn "pub" pub] ++ columns.map (fun c => renderColumn c.1 c.2)) ++ "\n"
+  return { name, cbor, pin, witness, gates, logRows := rowsLog gates }
 
 def fileName (name : String) : String :=
   name.map (fun ch => if ch.isAlphanum then ch else '_')
