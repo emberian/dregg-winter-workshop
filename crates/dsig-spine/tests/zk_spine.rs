@@ -164,8 +164,10 @@ fn tooth_commitments_swapped_after_the_challenges() {
     assert_eq!(err, "finish: Commitment");
 }
 
-/// Every mask value the coprocessors' verifiers read is opened against the bank committed before
-/// the challenges: another proof's mask opening is rejected.
+/// Another proof's mask opening is rejected. This does not isolate the bank's binding: the donor's
+/// opening was made under other challenges, so it can fail at its sumcheck before the bank's
+/// Merkle paths are checked. Binding of the bank is the commitment check of
+/// `tooth_commitments_swapped_after_the_challenges` plus `zk_pcs`'s own tests.
 #[test]
 fn tooth_mask_opening_of_another_proof() {
     let s = setup();
@@ -174,7 +176,8 @@ fn tooth_mask_opening_of_another_proof() {
 }
 
 /// A second run of the circuit on the same segment would evaluate the same blinding rows again:
-/// the prover refuses it.
+/// the prover refuses it. The verifier runs the same `check_regions`, but this test stops at the
+/// prover and does not exercise the verifier's copy.
 #[test]
 fn tooth_one_segment_blinding_read_twice() {
     let s = setup();

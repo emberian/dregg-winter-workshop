@@ -21,8 +21,9 @@
 //! **Checks.** Every blinding condition is decided at run time and failure rejects, so the
 //! unproved span bound costs completeness and never hiding: per segment-blinded claim, its
 //! blinding coordinate is nonzero and its span coordinates' `eq` values have `GF(2)`-rank 320, and
-//! no two segment-blinded claims read the same region (a second evaluation of the same blinding
-//! bits would reveal a second linear view of the data under them); for the table-blinded claims
+//! segment-blinded claims read pairwise disjoint sub-cubes of blinding bits, whose fixed
+//! coordinates must be bits (a second evaluation of the same blinding bits would reveal a second
+//! linear view of the data under them); for the table-blinded claims
 //! and the lanes jointly, the joint rank condition of [`table_blinding_holds`]. The verifier
 //! accepts only the commitments bound before the first challenge.
 //!
@@ -193,26 +194,46 @@ pub fn table_blinding_holds(points: &[&[BinExt]], rho: &[BinExt]) -> bool {
     gf2_rank_wide(&vectors, points.len() + 1) == 320 * (points.len() + 1)
 }
 
-/// The blinding region a segment-blinded claim reads: its coordinates outside the span and the
-/// blinding coordinate, which fix the sub-cube (the segment, the column, the table half).
-fn region(c: &ZkClaim) -> Option<Vec<BinExt>> {
+/// The blinding region a segment-blinded claim reads, as a sub-cube: every coordinate outside
+/// the span is fixed (the blinding coordinate to `1`, the others to the claim point's value there,
+/// which must be a bit). `None` for a table-blinded claim; `Err` if a fixed coordinate is not a bit.
+fn region(c: &ZkClaim) -> Result<Option<Vec<(usize, bool)>>, ()> {
     match &c.blind {
-        Blinding::Segment { coord, span } => Some(
-            c.point.iter().enumerate().filter(|(i, _)| !span.contains(i) && i != coord).map(|(_, &x)| x).collect(),
-        ),
-        Blinding::Table => None,
+        Blinding::Segment { coord, span } => {
+            let mut fixed = vec![(*coord, true)];
+            for (i, &x) in c.point.iter().enumerate() {
+                if span.contains(&i) || i == *coord {
+                    continue;
+                }
+                match x {
+                    x if x == BinExt::ZERO => fixed.push((i, false)),
+                    x if x == BinExt::ONE => fixed.push((i, true)),
+                    _ => return Err(()),
+                }
+            }
+            Ok(Some(fixed))
+        }
+        Blinding::Table => Ok(None),
     }
 }
 
-/// Every segment-blinded claim, among `earlier` and `claims` together, must read a region no
-/// other claim reads: each region's bits hide one value.
+/// Two sub-cubes share a point iff no coordinate is fixed to different bits in them.
+fn overlap(a: &[(usize, bool)], b: &[(usize, bool)]) -> bool {
+    a.iter().all(|&(i, x)| b.iter().all(|&(j, y)| i != j || x == y))
+}
+
+/// The segment-blinded claims, among `earlier` and `claims` together, must read pairwise disjoint
+/// blinding regions: each region's bits hide one value, and a second evaluation of bits under
+/// another claim would reveal a second linear view of the data beneath them.
 fn check_regions<E>(earlier: &[ZkClaim], claims: &[ZkClaim]) -> Result<(), ZkSpineError<E>> {
-    let mut seen: Vec<Vec<BinExt>> = earlier.iter().filter_map(region).collect();
-    for r in claims.iter().filter_map(region) {
-        if seen.contains(&r) {
-            return Err(ZkSpineError::BlindingReused);
+    let mut seen: Vec<Vec<(usize, bool)>> = Vec::new();
+    for c in earlier.iter().chain(claims) {
+        if let Some(r) = region(c).map_err(|_| ZkSpineError::Blinding)? {
+            if seen.iter().any(|s| overlap(s, &r)) {
+                return Err(ZkSpineError::BlindingReused);
+            }
+            seen.push(r);
         }
-        seen.push(r);
     }
     Ok(())
 }
@@ -543,5 +564,40 @@ impl ZkSpineVerifier {
         let dense = dense_queries(&sparse, self.bank_vars).ok_or(ZkSpineError::Masks)?;
         zk_pcs::verify(&ZkPcsParams::qrom_128(self.bank_vars).map_err(ZkSpineError::Pcs)?, &opening.masks, &dense, &opening.mask_opening, t)
             .map_err(ZkSpineError::Pcs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim(point: Vec<BinExt>, coord: usize, span: core::ops::Range<usize>) -> ZkClaim {
+        ZkClaim { point, value: BinExt::ZERO, blind: Blinding::Segment { coord, span } }
+    }
+
+    fn pt(tail: &[BinExt]) -> Vec<BinExt> {
+        let mut p = vec![BinExt::basis(3); 9];
+        p.extend_from_slice(tail);
+        p
+    }
+
+    /// Disjoint sub-cubes are accepted even when their keys would agree as plain value lists:
+    /// `(x9, x10) = (1, 0)` and `(0, 1)`.
+    #[test]
+    fn disjoint_regions_are_accepted() {
+        let a = claim(pt(&[BinExt::basis(5), BinExt::ZERO]), 9, 0..9);
+        let b = claim(pt(&[BinExt::ZERO, BinExt::basis(5)]), 10, 0..9);
+        assert!(check_regions::<()>(&[a], &[b]).is_ok());
+    }
+
+    /// The same sub-cube read twice is refused, and so is a region whose fixed coordinate is not
+    /// a bit (it would weight two slices at once).
+    #[test]
+    fn shared_or_non_boolean_regions_are_refused() {
+        let a = claim(pt(&[BinExt::basis(5), BinExt::ONE]), 9, 0..9);
+        let b = claim(pt(&[BinExt::basis(7), BinExt::ONE]), 9, 0..9);
+        assert_eq!(check_regions::<()>(&[a.clone()], &[b]), Err(ZkSpineError::BlindingReused));
+        let c = claim(pt(&[BinExt::basis(5), BinExt::basis(2)]), 9, 0..9);
+        assert_eq!(check_regions::<()>(&[], &[c]), Err(ZkSpineError::Blinding));
     }
 }
