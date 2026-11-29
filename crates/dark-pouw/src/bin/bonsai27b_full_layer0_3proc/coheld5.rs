@@ -201,6 +201,8 @@ impl ModeBActive {
             let q = Q5 as i64;
             let dealer = (p.call % 3) as usize;
             p.poly_check(&d, &[0, q, 2 * q, 3 * q], dealer, true, "msg_tuple");
+            // The check only records MAC residuals; compare the streams now, before any body share is formed.
+            p.flush();
         }
         (mine, held)
     }
