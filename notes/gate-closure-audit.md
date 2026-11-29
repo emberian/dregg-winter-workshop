@@ -43,7 +43,7 @@ the same ring (it satisfies the same integer multiplication table with an invert
 
 Protocol: `lift_round1_vec`, `lift_round2_vec`, `lift_finish_vec` in `validation/src/custody.rs` (`63205b1`),
 with lift pads from the dealerless Ring-LPN PCG since `21e9933`. Custodians open only `X mod 2^16` masked by a
-uniform 16-bit pad and `κ + r_k mod 2^27` masked by a uniform `r_k`; no custodian or controller sees `u`.
+16-bit pad and `κ + r_k mod 2^27` masked by `r_k`, both uniform by the PCG assumption; no custodian or controller sees `u`.
 
 - `lean/Hfhss/ValidationLiftAndRounding.lean` (`a4cf4ba`): `lift_carry_exact`, `lift_exact`. For every share split
   and every pad the lift is exact everywhere inside the window `-29 · 2^54 - 3 ≤ u + 2^51 ≤ 32 · 2^54 - 3`.
@@ -71,7 +71,8 @@ The readout rounding (`masked` / `extract`) adds `Δ/4` and is exact only for no
   (`76d0481`): `connector_traced` returns the noise it sampled as seen through `L_0` (`ε_j`, `|ε_j| ≤ 1`), and
   through the real `contract` every row reads exactly `Δ <S_i, k> + Σ_j S_ij ε_j`. This is checked on unit rows
   (each reads exactly its `ε_u`) and on unequal mixed rows at `d = 256` with entries up to `2^17 - 1`. So the
-  budget is `‖S_i‖_1 < 2^25`, which is the hypothesis of `readout_worstcase`.
+  budget is `‖S_i‖_1 < 2^25`: with `|ε_j| ≤ 1` the noise then lies in `[-2^25, 2^25)`, which is the hypothesis of
+  `readout_exact`. (`readout_worstcase` assumes the coarser `d · ‖S‖_∞ < 2^25`.)
 - `readout_budget_ok` guards every `S_{t-1}` and `S_t` row in the `gdn` benchmark controller; tooth
   `readout_budget_rejects_the_first_row_past_quarter`.
 - **Correction (`3c4fb18`):** Falsifier P7 had checked the compact regime against `Δ/2` and concluded that
@@ -89,9 +90,13 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
 1. None of the "measured" `i9-12900` figures in that note or in `notes/scaling-and-custody-validation.md` has an
    archived result file, and they stay `[Reported]` and attributed to that machine. The `i9-12900` (hbox) can no
    longer be kept idle, so the headline rows are being measured on `bb2` (32-core EPYC) instead:
-   `validation/measure.py` with `HFHSS_CASES=headline HFHSS_BOX=bb2` (`41f9907`, `f2974b8`, `e677a54`). It refuses
-   binaries not compiled with `-C target-cpu=native` (checked through `run_scaling_suite buildinfo`), refuses to
-   merge rows from different machines, and discards contested samples. The result file names the box.
+   `validation/measure.py` with `HFHSS_CASES=headline HFHSS_BOX=bb2` (`41f9907`, `f2974b8`, `e677a54` and the review fixes after them). Both
+   binaries report, through `buildinfo`, the rustc flags cargo resolved (recorded by `validation/build.rs` from
+   `CARGO_ENCODED_RUSTFLAGS`), the effective `-C target-cpu` (the last one wins) and their compiled-in target
+   features. `measure.py` refuses the run unless the two binaries agree, the effective target CPU is `native`, and on
+   x86_64 `avx2`, `bmi2`, `adx` (and `avx512f` when the host has it) are compiled in. It refuses to merge rows from a
+   different machine, compiler, WAL filesystem or build, and discards contested samples. `HFHSS_BOX` is a label;
+   the CPU model string and CPU count are recorded beside it.
 2. The `66.5 s/step` reference is an earlier single-server prototype (`dark_gdn_continual.rs`, Apple M2 Max). It is
    not in this repository and was never re-measured, so every "speedup vs `66.5 s`" divides an `i9-12900` number by
    an external number from another machine.
