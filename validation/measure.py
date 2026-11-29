@@ -164,15 +164,18 @@ def main():
     if have != native & probed:
         problems.append(f"compiled-in features differ from this host's native set: "
                         f"missing {sorted(native & probed - have)}, extra {sorted(have - native)}")
-    if build["opt_level"] != "3" or build["debug_assertions"]:
-        problems.append(f"opt-level {build['opt_level']}, debug assertions {build['debug_assertions']}")
+    if build["opt_level"] != "3" or build["profile_debug"] not in ("0", "false") or build["debug_assertions"]:
+        problems.append(f"profile opt-level {build['opt_level']}, debug {build['profile_debug']}, "
+                        f"debug assertions {build['debug_assertions']}")
+    if build["codegen_overrides"]:
+        problems.append(f"rustflags override codegen behind the profile: {build['codegen_overrides']}")
     if build["rustc"] != compiler:
         problems.append(f"built by {build['rustc']!r}, not {compiler!r}")
     if problems:
         raise SystemExit("Timing runs need a release build with -C target-cpu=native for this host: " + "; ".join(problems))
     disk = subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE", "-T", os.getenv("HFHSS_WAL_DIR", "/var/tmp")], text=True).strip()
     if disk != "ext4":
-        raise SystemExit("Expected disk-backed ext4 for the WAL")
+        raise SystemExit(f"Expected disk-backed ext4 for the WAL, got {disk!r}; point HFHSS_WAL_DIR at an ext4 directory")
     digest = hashlib.sha256(BINARY.read_bytes() + BINARY.with_name("custodian_worker").read_bytes() + Path(__file__).read_bytes()).hexdigest()
     jobs = list(cases())
     if RESULT.exists():

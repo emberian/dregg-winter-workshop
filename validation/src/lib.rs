@@ -180,16 +180,38 @@ pub fn durable(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// How this crate was compiled, as JSON: the rustc arguments cargo resolved (an argv), the effective
-/// `-C target-cpu` (the last one wins, across the `-C x`, `-Cx`, `--codegen x` and `--codegen=x` spellings), the
-/// target features enabled at compile time, the profile's opt-level and debug setting, whether debug assertions
-/// are on, and `rustc -V` of the compiler. Every binary of the crate reports through this.
+/// `-C target-cpu` (the last one, across the `-C x`, `-Cx`, `--codegen x` and `--codegen=x` spellings), any argv
+/// token that overrides codegen behind the profile's back (`opt-level`, `debug-assertions`, `target-feature`, or an
+/// `@argfile` this parser cannot see into), the target features enabled at compile time and the list probed, the
+/// profile's opt-level and debug setting, whether debug assertions are on, and `rustc -V` of the compiler.
+/// Arguments passed after `cargo rustc --` never reach the build script and are not seen. Every binary of the
+/// crate reports through this.
 pub fn buildinfo_json() -> String {
     let argv: Vec<&str> = env!("HFHSS_RESOLVED_RUSTFLAGS").split('\x1f').filter(|t| !t.is_empty()).collect();
     let mut target_cpu = "";
+    let mut overrides = Vec::new();
     let mut i = 0;
     while i < argv.len() {
         let t = argv[i];
+        if t.starts_with('@') {
+            overrides.push(t);
+        }
         let opt = if t == "-C" || t == "--codegen" {
             i += 1;
             argv.get(i).copied().unwrap_or("")
@@ -198,35 +220,39 @@ pub fn buildinfo_json() -> String {
         } else {
             t.strip_prefix("-C").unwrap_or("")
         };
-        if let Some(cpu) = opt.strip_prefix("target-cpu=") {
-            target_cpu = cpu;
+        let key = opt.split('=').next().unwrap_or("").replace('_', "-");
+        if key == "target-cpu" {
+            target_cpu = opt.split_once('=').map_or("", |(_, v)| v);
+        } else if ["opt-level", "debug-assertions", "target-feature", "overflow-checks"].contains(&key.as_str()) {
+            overrides.push(opt);
         }
         i += 1;
     }
     let (mut features, mut probed) = (Vec::new(), Vec::new());
     macro_rules! feat {
         ($($f:literal),*) => { $(
-            probed.push(format!("{:?}", $f));
-            if cfg!(target_feature = $f) { features.push(format!("{:?}", $f)); }
+            probed.push(json_str($f));
+            if cfg!(target_feature = $f) { features.push(json_str($f)); }
         )* };
     }
     feat!(
-        "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "avx", "avx2", "bmi1", "bmi2", "adx", "fma", "f16c", "lzcnt",
-        "movbe", "pclmulqdq", "aes", "sha", "avx512f", "avx512dq", "avx512bw", "avx512vl", "avx512cd", "avx512ifma",
-        "avx512vbmi", "avx512vbmi2", "avx512vnni", "avx512bitalg", "avx512vpopcntdq", "avx512bf16", "gfni", "vaes",
-        "vpclmulqdq", "neon", "sha2", "sha3", "crc", "dotprod", "fp16", "sve", "sve2"
+        "sse3", "ssse3", "sse4.1", "sse4.2", "sse4a", "popcnt", "avx", "avx2", "bmi1", "bmi2", "adx", "fma", "f16c",
+        "lzcnt", "movbe", "pclmulqdq", "aes", "sha", "avx512f", "avx512dq", "avx512bw", "avx512vl", "avx512cd",
+        "avx512ifma", "avx512vbmi", "avx512vbmi2", "avx512vnni", "avx512bitalg", "avx512vpopcntdq", "avx512bf16",
+        "gfni", "vaes", "vpclmulqdq", "neon", "sha2", "sha3", "crc", "dotprod", "fp16", "sve", "sve2"
     );
-    let argv_json: Vec<String> = argv.iter().map(|a| format!("{a:?}")).collect();
+    let list = |v: &[&str]| v.iter().map(|a| json_str(a)).collect::<Vec<_>>().join(",");
     format!(
-        "{{\"arch\":\"{}\",\"rustflags\":[{}],\"target_cpu\":{:?},\"target_features\":[{}],\"probed_features\":[{}],\"opt_level\":{:?},\"profile_debug\":{:?},\"debug_assertions\":{},\"rustc\":{:?}}}",
-        std::env::consts::ARCH,
-        argv_json.join(","),
-        target_cpu,
+        "{{\"arch\":{},\"rustflags\":[{}],\"target_cpu\":{},\"codegen_overrides\":[{}],\"target_features\":[{}],\"probed_features\":[{}],\"opt_level\":{},\"profile_debug\":{},\"debug_assertions\":{},\"rustc\":{}}}",
+        json_str(std::env::consts::ARCH),
+        list(&argv),
+        json_str(target_cpu),
+        list(&overrides),
         features.join(","),
         probed.join(","),
-        env!("HFHSS_OPT_LEVEL"),
-        env!("HFHSS_PROFILE_DEBUG"),
+        json_str(env!("HFHSS_OPT_LEVEL")),
+        json_str(env!("HFHSS_PROFILE_DEBUG")),
         cfg!(debug_assertions),
-        env!("HFHSS_RUSTC_VERSION"),
+        json_str(env!("HFHSS_RUSTC_VERSION")),
     )
 }
