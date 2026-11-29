@@ -1145,20 +1145,25 @@ pub mod bench {
             Some(g) => Some(g.upload(&v)?),
             None => None,
         };
+        // A lone 1 ms dispatch is timed while the device is still raising its clocks, so each transform runs
+        // `BURST` times back to back and the row reports the mean.
+        const BURST: usize = 16;
+        let per = |x: f64| x / BURST as f64;
+        let scale = |r: Option<(f64, Vec<(&'static str, f64, u64)>)>| r.map(|(ms, _)| (ms / BURST as f64, Vec::new()));
         for (name, cols, inverse) in [("NTT rows", false, false), ("NTT columns", true, false), ("INTT columns", true, true), ("INTT rows", false, true)] {
-            let cpu = best(reps, || if cols { pr.ntt_cols(&mut v, inverse) } else { pr.ntt_rows(&mut v, inverse) });
-            let gp = gpu!(|g| g.ntt("ntt", 0, dv.as_ref().unwrap(), cols, inverse));
-            push(&format!("{name}, one R2 component"), Some(cpu), gp, None);
+            let cpu = best(reps, || (0..BURST).for_each(|_| if cols { pr.ntt_cols(&mut v, inverse) } else { pr.ntt_rows(&mut v, inverse) }));
+            let gp = gpu!(|g| (0..BURST).try_for_each(|_| g.ntt("ntt", 0, dv.as_ref().unwrap(), cols, inverse)));
+            push(&format!("{name}, one R2 component (mean of {BURST} back to back)"), Some(per(cpu)), scale(gp), None);
         }
-        let cpu = best(reps, || pr.slot_apply(false, &mut v, n * n));
-        let gp = gpu!(|g| g.slot("slot", 0, dv.as_ref().unwrap(), n * n, false));
-        push("slot transform, one R2 component", Some(cpu), gp, None);
-        let cpu = best(reps, || ring.fwd_r2(0, &mut v));
-        let gp = gpu!(|g| g.fwd(0, Shape::R2, dv.as_ref().unwrap()));
-        push("fwd_r2 (slot + rows + columns), one R2 component", Some(cpu), gp, None);
-        let cpu = best(reps, || ring.inv_r2(0, &mut v));
-        let gp = gpu!(|g| g.inv(0, Shape::R2, dv.as_ref().unwrap()));
-        push("inv_r2, one R2 component", Some(cpu), gp, None);
+        let cpu = best(reps, || (0..BURST).for_each(|_| pr.slot_apply(false, &mut v, n * n)));
+        let gp = gpu!(|g| (0..BURST).try_for_each(|_| g.slot("slot", 0, dv.as_ref().unwrap(), n * n, false)));
+        push(&format!("slot transform, one R2 component (mean of {BURST} back to back)"), Some(per(cpu)), scale(gp), None);
+        let cpu = best(reps, || (0..BURST).for_each(|_| ring.fwd_r2(0, &mut v)));
+        let gp = gpu!(|g| (0..BURST).try_for_each(|_| g.fwd(0, Shape::R2, dv.as_ref().unwrap())));
+        push(&format!("fwd_r2 (slot + rows + columns), one R2 component (mean of {BURST} back to back)"), Some(per(cpu)), scale(gp), None);
+        let cpu = best(reps, || (0..BURST).for_each(|_| ring.inv_r2(0, &mut v)));
+        let gp = gpu!(|g| (0..BURST).try_for_each(|_| g.inv(0, Shape::R2, dv.as_ref().unwrap())));
+        push(&format!("inv_r2, one R2 component (mean of {BURST} back to back)"), Some(per(cpu)), scale(gp), None);
         let (k_z, k_xz) = (fhe.keys.k_z.as_ref().expect("HybridR2 keys"), &fhe.keys.k_xz);
         let rows_r2 = ring.r2len() / n;
         let cpu = best(reps, || par_chunks_mut(&mut v, n, |row, dst| k_xz.a_rows(ring, 0, 0, row, dst)));
