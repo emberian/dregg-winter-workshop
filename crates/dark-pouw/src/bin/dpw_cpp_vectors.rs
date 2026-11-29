@@ -48,6 +48,7 @@ fn main() {
     let res = |v: i64, p: u32| v.rem_euclid(p as i64) as u8;
     let a: Vec<Vec<u8>> = primes.iter().map(|f| a_int.iter().map(|&v| res(v, f.p)).collect()).collect();
     let b: Vec<Vec<u8>> = primes.iter().map(|f| b_int.iter().map(|&v| res(v as i64, f.p)).collect()).collect();
+    let w_reg = dark_pouw::weight_binding::WeightTree::commit(k, n, 128, &primes, &b).record;
     let job = Job::commit(d, primes.clone(), a, b);
     let h = Header { sigma: [7u8; 32], eta: 42, root: job.root() };
     let target = u64::MAX / 64;
@@ -101,13 +102,15 @@ fn main() {
     }
 
     let json = format!(
-        "{{\"m\":{m},\"k\":{k},\"n\":{n},\"r\":128,\"root\":\"{}\",\"transcript_subtiles\":{},\"planes\":[{}],\n\"jr\":{{\"q\":{q},\"delta_bits\":22,\"m_bias\":1000000,\"mask_seed\":\"{}\",\"entries\":[{}]}}}}\n",
+        "{{\"m\":{m},\"k\":{k},\"n\":{n},\"r\":128,\"root\":\"{}\",\"w_registered_root\":\"{}\",\"transcript_subtiles\":{},\"planes\":[{}],\n\"jr\":{{\"q\":{q},\"delta_bits\":22,\"m_bias\":1000000,\"mask_seed\":\"{}\",\"entries\":[{}]}}}}\n",
         hex(&h.root),
+        hex(&dark_pouw::weight_binding::WeightTree::from_job(&job).record.root),
         d.transcript_subtiles(),
         planes.join(","),
         hex(&mask_seed),
         rows.join(",")
     );
+    assert_eq!(w_reg.root, dark_pouw::weight_binding::WeightTree::from_job(&job).record.root);
     std::fs::write(format!("{prefix}.json"), json).unwrap();
     println!("wrote {prefix}.json and {prefix}.c{{0,1}}.bin (root {})", hex(&h.root));
 }
