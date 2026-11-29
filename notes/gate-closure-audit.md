@@ -7,7 +7,7 @@ weakened version would accept. Everything else is **OPEN**.
 
 | Gate | Status | Evidence |
 | :--- | :---: | :--- |
-| G1: odd-conductor `W`-ring, no public subring splitting | CLOSED (tables identified as the conductor-127 period ring) | below |
+| G1: odd-conductor `W`-ring, no public subring splitting | CLOSED for the ring identity (the tables are the conductor-127 period ring); non-splitting rests on a standard fact, not mechanized | below |
 | G3: 3-party `Z_p61 → Z_q` share lift without plaintext reconstruction | CLOSED (correctness; openings are pad bijections); full simulation proof open | below |
 | G4: `(Δ, q, C)` noise and scale reconciliation | CLOSED for `validation/`; the earlier compact `C = 2` claim was wrong and is corrected | below |
 | G5: apples-to-apples Bench 3, local kernel separated from the 3-process path | OPEN: archived run requested | below |
@@ -38,6 +38,12 @@ completely because `2` has order `7` mod `127` and `127 | p61 - 1`).
 
 Together: the `F_p61` table is the conductor-127 index-7 period ring, and the `Z/2^27` table is a rank-18 image of
 the same ring (it satisfies the same integer multiplication table with an invertible basis matrix).
+
+That this ring admits no public splitting of the secret ring follows from a standard fact that is not checked here:
+the conductors `2 n_Y` (a power of two) and `127` are coprime, so `Q(ζ_{2 n_Y})` and the degree-18 subfield of
+`Q(ζ_127)` are linearly disjoint, and `Z[ζ_{2 n_Y}] ⊗ O_M` is the ring of integers of their compositum, a single
+field. The power-of-two `W^κ + 1` ring fails exactly this (Falsifier T3). Neither a Lean proof of the disjointness nor
+a search for a splitting map on the new ring is in this repository.
 
 ## G3: share lift
 
@@ -91,11 +97,14 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
    archived result file, and they stay `[Reported]` and attributed to that machine. The `i9-12900` (hbox) can no
    longer be kept idle, so the headline rows are being measured on `bb2` (32-core EPYC) instead:
    `validation/measure.py` with `HFHSS_CASES=headline HFHSS_BOX=bb2` (`41f9907`, `f2974b8`, `e677a54` and the review fixes after them). Both
-   binaries report, through `buildinfo`, the rustc flags cargo resolved (recorded by `validation/build.rs` from
-   `CARGO_ENCODED_RUSTFLAGS`), the effective `-C target-cpu` (the last one wins) and their compiled-in target
-   features. `measure.py` refuses the run unless the two binaries agree, the effective target CPU is `native`, and on
-   x86_64 `avx2`, `bmi2`, `adx` (and `avx512f` when the host has it) are compiled in. It refuses to merge rows from a
-   different machine, compiler, WAL filesystem or build, and discards contested samples. `HFHSS_BOX` is a label;
+   binaries report, through `buildinfo`, how they were compiled: the rustc argv cargo resolved (recorded by
+   `validation/build.rs` from `CARGO_ENCODED_RUSTFLAGS`), the effective `-C target-cpu` (the last one wins, in any of
+   its spellings), the compiled-in target features, the profile's opt-level, whether debug assertions are on, and
+   `rustc -V` of the compiler cargo invoked. `measure.py` refuses the run unless the two binaries agree, the effective
+   target CPU is `native`, the compiled-in features equal this host's `rustc --print cfg -C target-cpu=native` set
+   (over the features `buildinfo` probes), opt-level is 3 without debug assertions, and the compiler is the
+   recorded one. It refuses to merge rows from a different machine, compiler, WAL filesystem, build or case set,
+   and discards contested samples. Result files are self-asserted; they are not signed. `HFHSS_BOX` is a label;
    the CPU model string and CPU count are recorded beside it.
 2. The `66.5 s/step` reference is an earlier single-server prototype (`dark_gdn_continual.rs`, Apple M2 Max). It is
    not in this repository and was never re-measured, so every "speedup vs `66.5 s`" divides an `i9-12900` number by
