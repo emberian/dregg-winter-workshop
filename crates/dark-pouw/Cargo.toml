@@ -11,6 +11,10 @@ hfhss-benches = { path = "../../benches" }
 dark-nonlin = { path = "../dark-nonlin" }
 
 [[bin]]
+name = "stacked_cheater_binding"
+path = "src/bin/stacked_cheater_binding.rs"
+
+[[bin]]
 name = "bench_dark_pouw"
 path = "src/bin/bench_dark_pouw.rs"
 
@@ -37,6 +41,10 @@ path = "src/bin/vulkan_dark_pouw_bench.rs"
 [[bin]]
 name = "dpw_cpp_vectors"
 path = "src/bin/dpw_cpp_vectors.rs"
+
+[[bin]]
+name = "dark_custodiand"
+path = "src/bin/dark_custodiand.rs"
 
 [[bin]]
 name = "c127_gpu_fhe_bench"
