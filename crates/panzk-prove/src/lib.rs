@@ -1,16 +1,18 @@
 //! Proving and verifying the descriptors `panzk-emit` writes.
 //!
 //! This crate loads a descriptor under its pin with `dsig-piop`, fills in the columns of a
-//! `.wit` file, and runs the prover and the verifier. It has no constraint authoring and no
+//! `.wit` file, and runs `dsig-piop`'s zero-knowledge prover and verifier, in which every
+//! committed column is bound by a WHIR polynomial commitment. It has no constraint authoring and no
 //! Pancake semantics: what a descriptor means is the Lean theorems `compile_sound` and
 //! `compile_complete`, and the witness columns come from the Lean emitter.
 
 #![deny(warnings)]
 
+use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_piop::{
-    Claims, DescriptorError, IdealOracle, OracleError, PiopDescriptor, PublicInputs, VerifyError, Witness,
-    WitnessError, prove, verify,
+    DescriptorError, PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof, ZkVerifyError, prove_zk,
+    verify_zk,
 };
 
 /// The table every compiled descriptor has.
@@ -35,12 +37,6 @@ pub struct Columns {
     pub public: Vec<u64>,
     /// One vector per name in [`COMMITTED`].
     pub committed: Vec<Vec<u64>>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Rejected {
-    Verify(VerifyError),
-    Oracle(OracleError),
 }
 
 /// Decode a 64-digit hex pin.
@@ -112,12 +108,18 @@ pub fn public_inputs<'d>(desc: &'d PiopDescriptor, public: &[u64]) -> Result<Pub
     Ok(p)
 }
 
-/// Prove with `w`, verify against `public`, and discharge the evaluation claims against the
-/// columns the prover committed.
-pub fn prove_and_verify(w: &Witness, public: &PublicInputs) -> Result<Claims, Rejected> {
-    let mut oracle = IdealOracle::new();
-    let (proof, _) = prove(w, &mut oracle, &mut Transcript::new(PROTOCOL)).expect("every column is assigned");
-    let claims = verify(public, &proof, &mut Transcript::new(PROTOCOL)).map_err(Rejected::Verify)?;
-    oracle.discharge(&claims).map_err(Rejected::Oracle)?;
-    Ok(claims)
+/// Prove with `w`. The prover's randomness is expanded from `seed`.
+pub fn prove(w: &Witness, seed: [u8; 32]) -> ZkPiopProof {
+    let mut rng = XofRng::from_seed(seed);
+    let (proof, obligations) =
+        prove_zk(w, &mut rng, &mut Transcript::new(PROTOCOL)).expect("every column is assigned");
+    assert!(obligations.is_empty(), "compiled descriptors have no Keccak calls");
+    proof
+}
+
+/// Verify `proof` against the public column alone.
+pub fn verify(public: &PublicInputs, proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
+    let obligations = verify_zk(public, proof, &mut Transcript::new(PROTOCOL))?;
+    assert!(obligations.is_empty(), "compiled descriptors have no Keccak calls");
+    Ok(())
 }
