@@ -73,7 +73,7 @@ Each class runs twice. The first run uses the real checks. The second disables t
 | `input_scale_16` | honest client input scaled by 16 (out of calibration) | `range,dual` | rejects | accepts (cos `0.01`) |
 | `modeb_body` | Mode B: `+2^20` on one entry of an LWE body share | `freivalds` | rejects | accepts |
 | `modeb_dec` | Mode B: `+16 Delta` on one entry of a decryption share | `freivalds` | rejects | accepts |
-| `carry_tuple` | Mode B: carry-polynomial dealer deals `alpha^2 + delta` (consistent MAC) | `freivalds,range,dual,mac` | rejects | accepts |
+| `carry_tuple` | Mode B: carry-polynomial dealer deals `alpha^2 + delta` (consistent MAC) | `freivalds,range,dual` | rejects | accepts |
 
 The out-of-calibration input is rejected by the truncation range checks alone and by the spline window checks alone, and accepted only with both off.
 
@@ -87,28 +87,25 @@ The previous version's two gap witnesses no longer exist as attacks:
 - `dkg_pad` (wrong OT pad; caught by the dual check);
 - the out-of-calibration input.
 
-**`spline_dealer` in dealer-free mode is unresolved.** The suite run's real checker accepted it, while two direct runs (`--dealer-free --deviate spline_dealer:0`, with and without `dual`) rejected it. In dealer-free mode both spline runs should take preprocessed correlations, which would make the dealer branch that carries this deviation unreachable, yet the deviation fires (at call 10). Why it fires, and why one run accepted it, is not yet explained.
+**`spline_dealer` is not applicable under `--dealer-free`.** No custodian deals spline keys in that mode (the helper of the distributed generation does, covered by the `dkg_*` classes), so the deviation cannot fire and the suite records it as N/A. The earlier "fires at call 10" reruns were not in dealer-free mode: `--deviate` dropped the `--dealer-free` flag (fixed in 0a044d0).
 
 ## 4. Honest overhead
 
-Measured at 8 tokens, Mode A, 2 threads per process, all on one shared laptop (load average 34–46 from other jobs). Bytes and rounds are deterministic; wall-clock is indicative only. Source: `validation/results/bonsai27b_3proc_mac_overhead.json`.
+Idle 32-core build box, 48 tokens, Mode A, 3 custodian processes x 8 threads, two runs each (load average about 10). Source: `validation/results/bonsai27b_3proc_mac_overhead.json` (`idle_build_box_48_tokens`).
 
-| | Semi-honest (2012d40) | MAC layer (f2691bd) | Verified gates (e97cb8d) | Verified, no precondition range checks |
-|---|---:|---:|---:|---:|
-| Peer bytes (all custodians) | `290 MB` | `402 MB` | `1,751 MB` | `1,148 MB` |
-| Ratio to semi-honest | `1.00` | `1.39` | `6.04` | `3.96` |
-| Online / offline bytes | `71 / 219 MB` | `132 / 270 MB` | `555 / 1,196 MB` | `297 / 851 MB` |
-| Online rounds (max custodian) | `562` | `685` | `1,339` | `715` |
-| Wall-clock (loaded) | `3.6 s` | `5.3 s` | `9.4 s` | `7.4 s` |
-| `cos(y, f64)` | `0.9999985` | `0.9999992` | `0.999999` | `0.9999993` |
+| | Semi-honest (2012d40) | MAC layer (4a194e3) | Verified gates (1bab473) | Verified, no precondition range checks | Verified, `--dealer-free` |
+|---|---:|---:|---:|---:|---:|
+| Wall-clock (mean of 2) | `16.2 s` | `24.5 s` | `56.2 s` | `42.5 s` | `420.7 s` |
+| Ratio | `1.00` | `1.51` | `3.46` | `2.62` | `25.9` |
+| Peer bytes | `1.80 GB` | `2.50 GB` | `10.87 GB` | `7.13 GB` | `44.7 GB` |
+| Ratio | `1.00` | `1.39` | `6.03` | `3.95` | `24.8` |
+| Online rounds (max custodian) | `722` | `911` | `1,660` | `875` | `1,660` |
 
-Per element, a verified truncation costs two field-linear runs plus a cube-sized tuple. Its precondition range check costs as much again. A verified spline doubles the `DPF` keys and adds a discrepancy range check. The precondition range checks are a third of the bytes and most of the extra rounds; they protect against out-of-calibration data, not against a corrupt custodian, whose influence on ranges is limited to the slack above. An idle 32-core run at 48 tokens has been requested; until it returns, the numbers here are the only ones.
+Per element, a verified truncation costs two field-linear runs plus a cube-sized tuple, and its precondition range check costs as much again; a verified spline doubles the `DPF` keys and adds a discrepancy range check. The precondition range checks are about a third of the bytes and most of the extra rounds. They protect against out-of-calibration data, not against a corrupt custodian. The dealer-free column is dominated by the distributed key generation (`notes/dealer-free-3custodian.md`). A loaded-laptop run at 8 tokens with the same ratios is also in the JSON.
 
 ## 5. Not covered (open)
 
-- **Mode B** is now checked end to end, not step by step. The conversion to `Z_Q5`, the body shares and the decryption shares run on values. The exact authenticated decryption (carry recovered through the `{1, 2, 3}` / `{-3, -2, -1}` separation, `carry_classes`) feeds a Freivalds zero test `Y r = X (W_int r)` per row. Here `r` comes from a commit-then-reveal coin toss and `W_int` is public to the custodians, so any deviation passes with probability `<= 1/p61` per row (suite rows `modeb_body`, `modeb_dec`, `carry_tuple`). What it does not give is *privacy* against a deviating custodian beyond security with abort: whether the run aborts can depend on the data in the unauthenticated conversion steps, so a selective abort may leak about one bit per run.
-- **`carry_tuple` weakened run.** With Freivalds, range and dual checks off, a corrupted carry is still rejected by a MAC stream check in `out_proj`. The tuple error itself is MAC-consistent, and I have not traced which opening catches the garbage downstream. The suite's weakened run therefore disables MACs too; this interaction is unexplained.
-- **Bounded adversarial slack.** A corrupt custodian can move each truncated value by one unit beyond the honest carry, and each spline output by about `3 dmax`. `dmax` per table (output units): `exp` `4.8e-2`, `rsqrt` seeds `5.8e-2` / `1.0e-2` / `2.6e-3` / `1.8e-3`, `silu64` `3.0e-3`, sigmoid and decay gates `<= 1.6e-4`, `silu16` `5.1e-5`. The `exp` and `rsqrt` values come from the kink buckets (`exp(min(x, 0.5))`, `rsqrt(max(w, W/64))`), which honest inputs do not reach, but the tolerance is global. The `rsqrt` seed slack is absorbed by the Newton steps; the `exp` slack (up to about `0.14` on decay factors) is not. A per-site honest-domain tolerance or finer tables would shrink it. The range proofs carry the slack stated in section 2.
-- **`spline_dealer` under `--dealer-free`**: see section 3, unexplained.
-- **Idle-machine overhead at 48 tokens**: requested from the build box, not yet returned.
+- **Mode B** is now checked end to end, not step by step. The conversion to `Z_Q5`, the body shares and the decryption shares run on values. The exact authenticated decryption (carry recovered through the `{1, 2, 3}` / `{-3, -2, -1}` separation, `carry_classes`) feeds a Freivalds zero test `Y r_j = X (W_int r_j)` per row for two independent probes. The `r_j` come from a commit-then-reveal coin toss and `W_int` is public to the custodians, so any deviation passes with probability `<= 1/p61^2` per row (suite rows `modeb_body`, `modeb_dec`, `carry_tuple`). What it does not give is *privacy* against a deviating custodian beyond security with abort: whether the run aborts can depend on the data in the unauthenticated conversion steps, so a selective abort may leak about one bit per run.
+- **Selective failure in the verified truncation (open, found by an independent review).** A corrupt first dealer can add 1 to both dealt floors with consistent MACs. The carry check `delta^3 = delta` then aborts exactly when the two runs' carries are `(0, 1)`, and the carries depend on the discarded low bits of the secret against each dealer's mask. So the abort decision can depend on the data. Because an abort ends the run and checks are batched per stage, a run leaks at most whether it aborted and at which of the 17 stage checks (about 5.2 bits). An exact truncation would remove it: compare the public low part of `z` with the dealer's low mask (a comparison gate, `O(s)` per element per run, roughly 13 GB more at 48 tokens). Sharing one low mask between the two runs does not work, since every custodian evaluates at least one of them. Not implemented.
+- **Bounded adversarial slack.** A corrupt custodian can move each truncated value by one unit beyond the honest carry, and each spline output by about `3 dmax`. `dmax` per table (output units): `exp` `1.5e-3` (smooth `exp(x)` on `[-1023.5, 0.5)` since 0a044d0; the earlier `exp(min(x, 0.5))` had `4.8e-2` from its kink), `rsqrt` seeds `5.8e-2` / `1.0e-2` / `2.6e-3` / `1.8e-3`, `silu64` `3.0e-3`, sigmoid and decay gates `<= 1.6e-4`, `silu16` `5.1e-5`. The large `rsqrt` values come from the kink bucket of `rsqrt(max(w, W/64))`; that slack is absorbed by the Newton steps that follow each seed. The range proofs carry the slack stated in section 2.
 - **Trace openings** to the client (`--trace`) are unauthenticated debug output.
