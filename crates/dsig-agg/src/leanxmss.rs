@@ -13,8 +13,8 @@
 //!
 //! # Aggregation ([`prove_aggregate`] / [`verify_aggregate`])
 //!
-//! The statement is an anchor and a list of claims `(public key, message)`, the same claim list
-//! the reference aggregator proves. The proof shows that every claim has a signature [`verify`]
+//! The statement is an anchor and a strictly ascending list of claims `(public key, message)`,
+//! the same claim list the reference aggregator proves. The proof shows that every claim has a signature [`verify`]
 //! accepts: the prover traces all `186 n` permutations, commits their `Input || Output` table
 //! once, proves each pair with the batched 24-round `Keccak-GKR`, and proves with the
 //! [`crate::wiring`] sumcheck that the committed permutations are wired as the stated
@@ -26,7 +26,7 @@
 //! The verifier's work is linear in the number of claims (it lays out the call graph), and the
 //! proof is not zero knowledge: the hints reveal each signature's leaf index and digests.
 
-use dsig_binfield::BinTranscript;
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
 use dsig_field::keccak::{Digest as Root, State, permutations};
 use dsig_keccak_gkr::BatchCommitProof;
 
@@ -191,15 +191,16 @@ fn th(pp: &Digest, adrs: &[u8; N], parts: &[&[u8]], t: &mut impl KeccakTrace) ->
     truncate(h.finalize(t))
 }
 
-/// The digest key `e` of `layer` signs: `Th(P, A, M | R)`.
-fn message_digest(pp: &Digest, layer: usize, e: u32, message: &[u8], randomizer: &[u8; RANDOMIZER_LEN], t: &mut impl KeccakTrace) -> Digest {
+/// The digest key `e` of `layer` signs: `Th(P, A, M | R)`, `M` the message at the bottom and the
+/// bottom tree's root at the top.
+pub fn message_digest(pp: &Digest, layer: usize, e: u32, message: &[u8], randomizer: &[u8; RANDOMIZER_LEN], t: &mut impl KeccakTrace) -> Digest {
     th(pp, &msg_address(layer, e), &[message, randomizer], t)
 }
 
-/// The digest and the root one layer's signature reaches, or `None` if the digest is not a
-/// codeword. Hash order: the message digest, each chain's steps in chain order, the leaf, then
-/// the path upwards ([`calls::append`] lays the calls out in this order).
-fn layer_root(pp: &Digest, layer: usize, e: u32, message: &[u8], sig: &LayerSignature, t: &mut impl KeccakTrace) -> Option<(Digest, Digest)> {
+/// The digest and the root the signature of `message` by key `e` of `layer` reaches, or `None` if
+/// the digest is not a codeword. Hash order: the message digest, each chain's steps in chain
+/// order, the leaf, then the path upwards ([`calls::append`] lays the calls out in this order).
+pub fn layer_root(pp: &Digest, layer: usize, e: u32, message: &[u8], sig: &LayerSignature, t: &mut impl KeccakTrace) -> Option<(Digest, Digest)> {
     let digest = message_digest(pp, layer, e, message, &sig.randomizer, t);
     let x = codeword(&digest)?;
     let mut ends = sig.chain_values;
@@ -332,14 +333,51 @@ pub use calls::Hint;
 
 const PROTOCOL: &[u8] = b"dsig-agg/leanxmss-aggregate/v1";
 
-/// The public statement: an anchor and the claims, each a public key and the message it signed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AggregateError {
+    Empty,
+    /// Claim `entry` does not come strictly after the claim before it.
+    Unsorted { entry: usize },
+    /// The signatures, hints or traced states do not match the claims in number.
+    Shape,
+    /// [`verify`] rejects the signature of claim `entry`.
+    InvalidSignature { entry: usize },
+    /// The hint of claim `entry` is missing or names a digest that is not a codeword.
+    Hint { entry: usize },
+    /// The committed `Keccak-GKR`, the wiring or the opening failed.
+    Proof(TickError),
+}
+
+impl From<TickError> for AggregateError {
+    fn from(e: TickError) -> Self {
+        AggregateError::Proof(e)
+    }
+}
+
+/// The public statement: an anchor and the claims, each a public key and the message it signed,
+/// strictly ascending in `(public key bytes, message)`. A claim therefore appears once, as in the
+/// reference aggregator's claim list, so the number of claims counts distinct signings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AggregateStatement {
     pub anchor: Root,
     pub claims: Vec<(PublicKey, Message)>,
 }
 
+fn claim_bytes((pk, m): &(PublicKey, Message)) -> [u8; PUB_KEY_SIZE + MESSAGE_LEN] {
+    let mut out = [0; PUB_KEY_SIZE + MESSAGE_LEN];
+    out[..PUB_KEY_SIZE].copy_from_slice(&pk.to_bytes());
+    out[PUB_KEY_SIZE..].copy_from_slice(m);
+    out
+}
+
 impl AggregateStatement {
+    /// A statement over `claims` in the required order (sorted, duplicates removed).
+    pub fn new(anchor: Root, mut claims: Vec<(PublicKey, Message)>) -> Self {
+        claims.sort_unstable_by_key(claim_bytes);
+        claims.dedup();
+        Self { anchor, claims }
+    }
+
     pub fn permutations(&self) -> usize {
         self.claims.len() * VERIFY_PERMUTATIONS
     }
@@ -349,12 +387,22 @@ impl AggregateStatement {
         self.permutations().next_power_of_two().max(4)
     }
 
+    fn check(&self) -> Result<(), AggregateError> {
+        if self.claims.is_empty() {
+            return Err(AggregateError::Empty);
+        }
+        match self.claims.windows(2).position(|w| claim_bytes(&w[0]) >= claim_bytes(&w[1])) {
+            Some(at) => Err(AggregateError::Unsorted { entry: at + 1 }),
+            None => Ok(()),
+        }
+    }
+
     fn transcript(&self, hints: &[Hint]) -> BinTranscript {
         let mut t = BinTranscript::new(PROTOCOL);
         t.absorb_digest(b"anchor", &self.anchor);
         t.absorb(b"claims", &(self.claims.len() as u64).to_le_bytes());
-        for (pk, m) in &self.claims {
-            t.absorb(b"claim", &[pk.to_bytes().as_slice(), m].concat());
+        for c in &self.claims {
+            t.absorb(b"claim", &claim_bytes(c));
         }
         t.absorb(b"hints", &(hints.len() as u64).to_le_bytes());
         for h in hints {
@@ -363,16 +411,14 @@ impl AggregateStatement {
         t
     }
 
-    fn calls(&self, hints: &[Hint]) -> Result<Vec<Call>, TickError> {
-        if self.claims.is_empty() {
-            return Err(TickError::Empty);
-        }
+    fn calls(&self, hints: &[Hint]) -> Result<Vec<Call>, AggregateError> {
+        self.check()?;
         if hints.len() != self.claims.len() {
-            return Err(TickError::Hint { entry: hints.len().min(self.claims.len()) });
+            return Err(AggregateError::Hint { entry: hints.len().min(self.claims.len()) });
         }
         let mut calls = Vec::with_capacity(self.claims.len() * (2 + LAYERS * (CHAIN_HASHES + 1 + LAYER_HEIGHT)));
         for (entry, ((pk, m), h)) in self.claims.iter().zip(hints).enumerate() {
-            calls::append(&mut calls, pk, m, h).ok_or(TickError::Hint { entry })?;
+            calls::append(&mut calls, pk, m, h).ok_or(AggregateError::Hint { entry })?;
         }
         debug_assert_eq!(wiring::total_permutations(&calls), self.permutations());
         Ok(calls)
@@ -414,16 +460,64 @@ impl AggregateProof {
     pub fn byte_len(&self) -> usize {
         self.bytes().total()
     }
+
+    /// The hints, the batch proof and the wiring proof, each behind its `u32` count or length.
+    /// Twelve bytes of framing longer than [`Self::byte_len`], plus the batch proof's own.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let batch = self.batch.to_bytes();
+        let mut out = Vec::with_capacity(16 + self.byte_len());
+        let put = |out: &mut Vec<u8>, x: usize| out.extend_from_slice(&(x as u32).to_le_bytes());
+        put(&mut out, self.hints.len());
+        self.hints.iter().for_each(|h| out.extend_from_slice(&h.to_bytes()));
+        put(&mut out, batch.len());
+        out.extend_from_slice(&batch);
+        put(&mut out, self.wiring.hi_rounds.len());
+        put(&mut out, self.wiring.family_evals.len());
+        put(&mut out, self.wiring.lo_rounds.len());
+        let w = &self.wiring;
+        let elements = w.hi_rounds.iter().flatten().chain(&w.family_evals).chain(w.lo_rounds.iter().flatten()).chain([&w.table_eval]);
+        elements.for_each(|e| out.extend_from_slice(&e.to_bytes()));
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut rest = bytes;
+        fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, tail) = rest.split_at_checked(n)?;
+            *rest = tail;
+            Some(head)
+        }
+        fn count(rest: &mut &[u8]) -> Option<usize> {
+            Some(u32::from_le_bytes(take(rest, 4)?.try_into().unwrap()) as usize)
+        }
+        fn ext(rest: &mut &[u8]) -> Option<BinExt> {
+            Some(BinExt::from_bytes(take(rest, BIN_EXT_BYTES)?.try_into().unwrap()))
+        }
+        fn pairs(rest: &mut &[u8], n: usize) -> Option<Vec<[BinExt; 2]>> {
+            (0..n).map(|_| Some([ext(rest)?, ext(rest)?])).collect()
+        }
+        let n = count(&mut rest)?;
+        let hints = take(&mut rest, n.checked_mul(Hint::BYTES)?)?.as_chunks().0.iter().map(Hint::from_bytes).collect();
+        let batch_len = count(&mut rest)?;
+        let batch = BatchCommitProof::from_bytes(take(&mut rest, batch_len)?)?;
+        let (hi, families, lo) = (count(&mut rest)?, count(&mut rest)?, count(&mut rest)?);
+        if rest.len() != BIN_EXT_BYTES.checked_mul(2usize.checked_mul(hi)?.checked_add(families)?.checked_add(2usize.checked_mul(lo)?)?.checked_add(1)?)? {
+            return None;
+        }
+        let hi_rounds = pairs(&mut rest, hi)?;
+        let family_evals = (0..families).map(|_| ext(&mut rest)).collect::<Option<_>>()?;
+        let lo_rounds = pairs(&mut rest, lo)?;
+        let table_eval = ext(&mut rest)?;
+        Some(Self { hints, batch, wiring: WiringProof { hi_rounds, family_evals, lo_rounds, table_eval } })
+    }
 }
 
 /// Trace every claim's verification into the padded instance list, with the hints. Fails on the
 /// first signature [`verify`] rejects.
-pub fn trace_aggregate(stmt: &AggregateStatement, signatures: &[Signature]) -> Result<(Vec<Hint>, Vec<State>), TickError> {
-    if stmt.claims.is_empty() {
-        return Err(TickError::Empty);
-    }
+pub fn trace_aggregate(stmt: &AggregateStatement, signatures: &[Signature]) -> Result<(Vec<Hint>, Vec<State>), AggregateError> {
+    stmt.check()?;
     if signatures.len() != stmt.claims.len() {
-        return Err(TickError::WitnessShape(0));
+        return Err(AggregateError::Shape);
     }
     let per: Vec<Option<(Hint, Vec<State>)>> = dsig_field::par::map_range(signatures.len(), 8, |i| {
         let (pk, m) = &stmt.claims[i];
@@ -434,7 +528,7 @@ pub fn trace_aggregate(stmt: &AggregateStatement, signatures: &[Signature]) -> R
     let mut hints = Vec::with_capacity(signatures.len());
     let mut states = Vec::with_capacity(stmt.padded_permutations());
     for (entry, r) in per.into_iter().enumerate() {
-        let (h, trace) = r.ok_or(TickError::InvalidSignature { member: 0, entry })?;
+        let (h, trace) = r.ok_or(AggregateError::InvalidSignature { entry })?;
         debug_assert_eq!(trace.len(), VERIFY_PERMUTATIONS);
         hints.push(h);
         states.extend(trace);
@@ -444,16 +538,16 @@ pub fn trace_aggregate(stmt: &AggregateStatement, signatures: &[Signature]) -> R
 }
 
 /// Prove that every claim of `stmt` is signed by the signature at the same position.
-pub fn prove_aggregate(stmt: &AggregateStatement, signatures: &[Signature]) -> Result<AggregateProof, TickError> {
+pub fn prove_aggregate(stmt: &AggregateStatement, signatures: &[Signature]) -> Result<AggregateProof, AggregateError> {
     let (hints, inputs) = trace_aggregate(stmt, signatures)?;
     prove_aggregate_traced(stmt, hints, &inputs)
 }
 
 /// [`prove_aggregate`] from the output of [`trace_aggregate`], without checking it: the proof
 /// verifies only if `inputs` really are the hinted verifications.
-pub fn prove_aggregate_traced(stmt: &AggregateStatement, hints: Vec<Hint>, inputs: &[State]) -> Result<AggregateProof, TickError> {
+pub fn prove_aggregate_traced(stmt: &AggregateStatement, hints: Vec<Hint>, inputs: &[State]) -> Result<AggregateProof, AggregateError> {
     if inputs.len() != stmt.padded_permutations() {
-        return Err(TickError::WitnessShape(0));
+        return Err(AggregateError::Shape);
     }
     let calls = stmt.calls(&hints)?;
     let mut t = stmt.transcript(&hints);
@@ -461,10 +555,10 @@ pub fn prove_aggregate_traced(stmt: &AggregateStatement, hints: Vec<Hint>, input
     Ok(AggregateProof { hints, batch, wiring })
 }
 
-/// Succinct in the signatures (none are read), linear in the claims: accepts only if every claim
-/// has a signature [`verify`] accepts.
-pub fn verify_aggregate(stmt: &AggregateStatement, proof: &AggregateProof) -> Result<(), TickError> {
+/// Succinct in the signatures (none are read), linear in the claims: accepts only if the claims
+/// are strictly ascending and every claim has a signature [`verify`] accepts.
+pub fn verify_aggregate(stmt: &AggregateStatement, proof: &AggregateProof) -> Result<(), AggregateError> {
     let calls = stmt.calls(&proof.hints)?;
     let mut t = stmt.transcript(&proof.hints);
-    verify_wired_calls(&calls, stmt.padded_permutations(), &proof.batch, &proof.wiring, &mut t)
+    Ok(verify_wired_calls(&calls, stmt.padded_permutations(), &proof.batch, &proof.wiring, &mut t)?)
 }
