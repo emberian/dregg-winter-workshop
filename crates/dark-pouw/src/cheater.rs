@@ -239,8 +239,9 @@ pub fn mine_plane_honest(
 
 /// One nonce of honest mining without forming `B' = B + F_L F_R`: with `X = A' = A + E_L E_R` and
 /// `P_{i,l} = X_{i,l} F_{L,l}`, every tile is `X_{i,l} B_{l,j} + P_{i,l} F_{R,j} = A'_{i,l} B'_{l,j}`, so the transcript,
-/// the tickets and `C'` are those of [`mine_plane_honest`] bit for bit. Per nonce it costs `2 M K N + M K r` multiply-adds
-/// against `M K N + K N r + M K r`, which is less whenever `M < r`.
+/// the tickets and `C'` are those of [`mine_plane_honest`] bit for bit. Per nonce it costs `2 M K N + 2 M K r` multiply-adds
+/// (`A'`, `P`, the two tile products) against `M K N + K N r + M K r` (`A'`, `B'`, the product): less whenever `M < r`
+/// (about `4.4x` at `(16, 1024, 3584, 128)`).
 pub fn mine_plane_honest_reassoc(
     job: &Job, h: &Header, t: usize, tm: TranscriptMode, dm: DigestMode, target: u64, do_hash: bool,
 ) -> (Vec<u32>, MineStats, PlaneTimings) {

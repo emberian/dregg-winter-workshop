@@ -10,10 +10,15 @@
 //! whatever left operand the miner picks.
 //!
 //! Binding only the winning strip is not enough on its own: on a tile whose block `W_{l,j}` is zero or of low rank the
-//! same factorization is cheap for every miner of that weight. The record therefore carries the smallest rank of any
-//! `r x r` block `W_{l,j}` modulo any plane prime, and a record whose blocks fall below `r - RANK_SLACK` is not
-//! admissible: [`verify_winning_tile_registered`] rejects every proof against it. Structure a full-rank weight still has
-//! (ternary entries, zeros) is available to every miner of that weight, honest or not.
+//! stacked factorization is valid there. The record therefore carries the smallest rank of any `r x r` block `W_{l,j}`
+//! modulo any plane prime, and a record whose blocks fall below `r - RANK_SLACK` is not admissible:
+//! [`verify_winning_tile_registered`] rejects every proof against it.
+//!
+//! The rank rule only excludes the shape the stacked factorization needs. It does not bound the cost of `X W`: a
+//! full-rank structured block (a permutation, a partial identity of rank `r - 8`, `I + u v^T`, a banded matrix) makes that
+//! product cheap for every miner of the weight, honest or not, so such a weight is a cheap job rather than a cheat. No
+//! check on the weight can certify that its product has no fast algorithm; which weights are registered is the
+//! registry's trust decision (published model weights), and this crate does not make it permissionless.
 //!
 //! [`RegisteredWeight`] is the registry record: the weight's dims, the tile size `r`, the plane primes, the minimum block
 //! rank and the Merkle root over the same `B` strip leaves [`Job::commit`] hashes, in the same `(t, bl, bj, sv)` order. A
@@ -37,8 +42,9 @@ pub struct RegisteredWeight {
     pub root: Digest,
 }
 
-/// Rank deficit a registered weight's blocks may have. A block of rank `s` saves a miner at most `(r - s) / (2r)` of a
-/// tile's `X W + (X F_L) F_R` work, so at `r = 128` this bounds the saving by `8 / 256 ~ 3%`.
+/// Rank deficit a registered weight's blocks may have (real Bonsai 27B layer-0 blocks have rank `>= 127` of 128). It
+/// bounds what a zero-row or low-rank block removes from the stacked factorization; it is not a bound on the cost of a
+/// structured full-rank block (see the module doc).
 pub const RANK_SLACK: usize = 8;
 
 impl RegisteredWeight {
@@ -162,6 +168,45 @@ pub fn verify_winning_tile_registered(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The admissibility gate itself, and its threshold: an honest proof on a job whose weight has a rank `r - 9` block
+    /// verifies under the root-only verifier and opens against that weight's own tree, but the registered verifier
+    /// rejects it; at rank `r - 8` it passes. Deleting the `admissible()` check, or widening the slack, fails this test.
+    #[test]
+    fn admissibility_gate_and_slack_pinned() {
+        use crate::pouw::{DigestMode, Header, Job, TranscriptMode};
+        use crate::proof_freivalds::{prove_winning_tile, verify_winning_tile};
+        let (k, n, r) = (64usize, 64usize, 32usize);
+        let d = crate::pouw::Dims { m: 32, k, n, r };
+        let primes = crate::primes18()[..1].to_vec();
+        let p = primes[0].p as u64;
+        let mut s = 0x1234u64;
+        let mut rnd = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) % p) as u8
+        };
+        let a = vec![(0..d.m * k).map(|_| rnd()).collect::<Vec<u8>>()];
+        let base: Vec<u8> = (0..k * n).map(|_| rnd()).collect();
+        for (deficit, want) in [(RANK_SLACK + 1, false), (RANK_SLACK, true)] {
+            // Block (0, 0): rows r - deficit .. r copy row 0, so its rank is r - deficit (row 0 nonzero, rest random).
+            let mut w = base.clone();
+            for row in r - deficit..r {
+                let src: Vec<u8> = w[..r].to_vec();
+                w[row * n..row * n + r].copy_from_slice(&src);
+            }
+            let wtree = WeightTree::commit(k, n, r, &primes, std::slice::from_ref(&w));
+            assert_eq!(wtree.record.min_block_rank, r - deficit);
+            assert_eq!(wtree.record.admissible(), want);
+            let job = Job::commit(d, primes.clone(), a.clone(), vec![w]);
+            let h = Header { sigma: [3; 32], eta: 1, root: job.root() };
+            let (_, st, _) = crate::cheater::mine_plane_honest(&job, &h, 0, TranscriptMode::ProductTile, DigestMode::TurboShake256, u64::MAX / 4, true);
+            let (i, l, j, su, sv) = st.best_at;
+            let pf = prove_winning_tile(&job, &h, 0, i as usize, l as usize, j as usize, su as usize, sv as usize);
+            assert!(verify_winning_tile(&h, &d, &primes, &pf, DigestMode::TurboShake256, u64::MAX));
+            let ok = verify_winning_tile_registered(&h, &d, &primes, &pf, DigestMode::TurboShake256, u64::MAX, &wtree.record, &wtree.open(&pf));
+            assert_eq!(ok, want, "deficit {deficit}");
+        }
+    }
 
     /// `rank_mod_p` against hand-built ranks: identity, a zero block, a rank-1 outer product, two equal rows.
     #[test]
