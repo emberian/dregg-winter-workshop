@@ -103,11 +103,11 @@ theorem ruleDefineConstList_rel {s s' : Store} {nvs : List (OTName × OTName × 
         have hrhs := (hvm₁ _ _ hg).1
         have hrty : rhs.typeOf = vty := hs₁.inv.tyUniq _ _ (typeOf_image hs₁ hrhs.1)
           ((e₁).ty _ (hnv _ hxm)) (hvm₁ _ _ hg).2
-        obtain ⟨hs₄, e₄, hprov, hdth⟩ := ruleDefineConst_rel hs₁ hrhs hdc
+        obtain ⟨hs₄, e₄, hprov, hwf, hdth⟩ := ruleDefineConst_rel hs₁ hrhs hdc
         dsimp only at k hprov hdth
         subst hprov
         obtain ⟨cTm, s₅, hct, kp⟩ := bind_ok k
-        obtain ⟨hs₅, e₅, hcIn, _⟩ := mkConst_rel hs₄ (prov := .def rhs) (e₄.tm _ hrhs.1)
+        obtain ⟨hs₅, e₅, hcIn, _⟩ := mkConst_rel hs₄ (prov := .def rhs) ⟨e₄.tm _ hrhs.1, hwf⟩
           ((e₁.trans e₄).ty _ (hnv _ hxm)) (hrty ▸ instE_def _ _) hct
         obtain ⟨hp, hse⟩ := pure_ok kp
         subst hse
@@ -138,7 +138,7 @@ theorem ruleDefineConstList_rel {s s' : Store} {nvs : List (OTName × OTName × 
           | inr h' =>
             simp only [List.mem_singleton] at h'
             subst h'
-            exact e₁₅.tm _ hrhs.1)
+            exact ⟨e₁₅.tm _ hrhs.1, hwf⟩)
     (vm, [], [], []) st s s₂
     ⟨hs, Ext.refl s, hvm, fun _ h => (by cases h), fun _ h => (by cases h),
       fun _ h => (by cases h)⟩ hl₂

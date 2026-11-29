@@ -171,7 +171,7 @@ theorem genPat_ok {s : Store} (hs : StoreOk s) {n : OTName} {prov : CProv} {pat 
   · rename_i rhs
     simp only [genPat, Option.some.injEq] at h
     subst h
-    exact tyPatOk_of_image hs _ _ (Nat.le_refl _) (typeOf_image hs hp)
+    exact tyPatOk_of_image hs _ _ (Nat.le_refl _) (typeOf_image hs hp.1)
   · rename_i tname tprov
     cases tprov
     · cases h

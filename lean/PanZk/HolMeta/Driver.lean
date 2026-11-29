@@ -43,7 +43,7 @@ theorem TyProvOk.grow {s s' : Store} (h : Grow s s') : {p : TyProv} → TyProvOk
 
 theorem CProvOk.grow {s s' : Store} (h : Grow s s') : {p : CProv} → CProvOk s p → CProvOk s' p
   | .undef, _ => trivial
-  | .def rhs, hp => h.tm rhs hp
+  | .def rhs, hp => ⟨h.tm rhs hp.1, hp.2⟩
   | .abs _ _, hp => TyProvOk.grow h hp
   | .rep _ _, hp => TyProvOk.grow h hp
 
