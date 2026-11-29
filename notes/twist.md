@@ -183,16 +183,30 @@ set any duplicate-free list `S`; all bounds are exact counts, cross-multiplied.
 
 ### 5.3 The Twist error bound
 
-`twistSchedule kappa tau d wide` lists the flip bound of every verifier challenge in
-transcript order (`wide` = number of one-hot digit columns over `ra` and `wa` together) and
-`twist_error_numerator` proves that it sums to
+`twistSchedule kappa tau d wide` lists, in the order `verify_mode` draws them, a flip bound for
+every challenge (`wide` = number of one-hot digit columns over `ra` and `wa` together). A
+state is *dead* when some outstanding claim is false; the entry bounds how many values of the
+challenge can make every outstanding claim true again.
 
-    5*kappa + (d + 3)*tau + max(d + 2, 3)*tau + 3*wide + 16,
+| challenges                         | count        | bound each | identity it is a Schwartz–Zippel bound for |
+|------------------------------------|--------------|------------|---------------------------------------------|
+| `r'`                               | `tau`        | 1          | defects of (R), (W), (S), (O), each multilinear in the coordinates of `r'` |
+| `rho`, `sigma`                     | `2 kappa`    | 1 (0 if `wide = 0`) | defect of (O), multilinear in each coordinate; nothing depends on them without wide digits |
+| `g`, then `g_1, g_2` per column    | `1 + 2 wide` | 1          | batched defect `D_R + g D_W + sum (g_1 D_S + g_2 D_O)`, linear in each scalar (the read term has coefficient 1) |
+| first sum-check, address rounds    | `kappa`      | 3 (2 if `wide = 0`) | round polynomial of section 4.2 step 2 |
+| first sum-check, cycle rounds      | `tau`        | `d + 2`    | `eq * prod of d digit tables * Val`        |
+| `z` per column                     | `wide`       | 1          | `(v - Val~) + sum z_A (L_A - true L_A)`, linear in each `z_A` |
+| second sum-check                   | `tau`        | `max(d+2, 3)` (`d+2` if `wide = 0`) | section 4.2 step 3 |
+| lane scalars                       | 4            | 1          | `sum_c e_c (claimed word value - true word value)` |
+| lane sum-check                     | 6            | 2          | lane weight times batched lanes            |
 
-i.e. the soundness error is at most that over `|F| = 2^320`: `tau + 2*kappa` for the zero-check
-points `r', rho, sigma`; `1 + 2*wide`, `wide` and `3` for the three batchings;
-`3*kappa + (d+2)*tau`, `max(d+2,3)*tau` and `12` for the three sum-checks.
-`twist_rbr_sound` turns a state function with these flip bounds into the `RatProb` inequality
+`twist_error_numerator` proves that the schedule sums to
+
+    2*kappa + (d + 2)*tau + (d + 3)*tau + 17                      if wide = 0,
+    5*kappa + (d + 3)*tau + max(d + 2, 3)*tau + 3*wide + 17       otherwise,
+
+so the soundness error is at most that over `|F| = 2^320`. `twist_rbr_sound` turns a state
+function with these flip bounds into the `RatProb` inequality
 `accepting tuples / |S|^n <= numerator / |S|`.
 
 ### 5.4 OPEN
@@ -207,8 +221,6 @@ points `r', rho, sigma`; `1 + 2*wide`, `wide` and `3` for the three batchings;
   trace" is therefore assembled on paper from 5.1 to 5.3, not kernel-checked.
 * The challenge field `GF(2^320)` has no `LawfulIntegralDomain` instance in Lean; the theorems
   are stated for an arbitrary integral domain.
-* The schedule counts each batching as independent scalars or powers of one scalar (same
-  total). It must be re-checked against the batching the Rust verifier actually uses.
 * No Law #1 descriptor: `PiopDescriptor` describes row constraints over `Fp61` tables and has
   no construct for a characteristic-2 sum-check over a virtual polynomial.
 

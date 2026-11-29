@@ -403,31 +403,44 @@ end Sumcheck
 
 /-! ## 4. The Twist challenge schedule -/
 
-/-- Flip bound of every verifier challenge of the Twist protocol of `notes/twist.md`, in
-transcript order, for `K = 2^kappa` cells, `T = 2^tau` cycles, `d` address digits and `wide`
-one-hot digit columns (digits of more than one bit, counted over both `ra` and `wa`):
+/-- Flip bound of every verifier challenge of `dsig_twist::protocol::verify_mode`, in transcript
+order, for `K = 2^kappa` cells, `T = 2^tau` cycles, `d` address digits and `wide` one-hot digit
+columns (digits of more than one bit, counted over both `ra` and `wa`).  Each entry bounds the
+number of values of that challenge that can turn a state with a false outstanding claim into
+one without:
 
-* `r'` (`tau` coordinates) and `rho`, `sigma` (`kappa` each): multilinear zero-checks, 1 each;
-* batching of the `2 + 2·wide` terms of the address-and-cycle sum-check: `1 + 2·wide`;
-* address-and-cycle sum-check: `kappa` rounds of degree 3, `tau` rounds of degree `d + 2`;
-* batching of the `1 + wide` terms of the cycle sum-check: `wide`;
-* cycle sum-check: `tau` rounds of degree `max (d + 2) 3`;
-* batching of the 4 word claims: 3; lane sum-check: 6 rounds of degree 2. -/
+* `r'` (`tau` coordinates): the defects of (R), (W), (S), (O) are multilinear in `r'`, 1 each;
+* `rho`, `sigma` (`kappa` coordinates each): the defect of (O) is multilinear in each
+  coordinate, 1 each; with no wide digit nothing depends on them, 0 each;
+* the scalar `g` and two scalars per one-hot column: the batched defect is linear in each, 1;
+* first sum-check: `kappa` address rounds of degree 3 (2 with no wide digit) and `tau` cycle
+  rounds of degree `d + 2`;
+* one scalar `z` per one-hot column: linear, 1;
+* second sum-check: `tau` rounds of degree `max (d + 2) 3` (`d + 2` with no wide digit);
+* four lane scalars: linear, 1 each; lane sum-check: 6 rounds of degree 2. -/
 def twistSchedule (kappa tau d wide : Nat) : List Nat :=
-  List.replicate tau 1 ++ List.replicate (2 * kappa) 1 ++ List.replicate (1 + 2 * wide) 1
-    ++ List.replicate kappa 3 ++ List.replicate tau (d + 2)
-    ++ List.replicate wide 1 ++ List.replicate tau (max (d + 2) 3)
-    ++ List.replicate 3 1 ++ List.replicate 6 2
+  List.replicate tau 1 ++ List.replicate (2 * kappa) (if wide = 0 then 0 else 1)
+    ++ List.replicate (1 + 2 * wide) 1
+    ++ List.replicate kappa (if wide = 0 then 2 else 3) ++ List.replicate tau (d + 2)
+    ++ List.replicate wide 1
+    ++ List.replicate tau (if wide = 0 then d + 2 else max (d + 2) 3)
+    ++ List.replicate 4 1 ++ List.replicate 6 2
 
 /-- The Twist soundness-error numerator. -/
 def twistErrorNumerator (kappa tau d wide : Nat) : Nat :=
-  5 * kappa + (d + 3) * tau + max (d + 2) 3 * tau + 3 * wide + 16
+  if wide = 0 then 2 * kappa + (d + 2) * tau + (d + 3) * tau + 17
+  else 5 * kappa + (d + 3) * tau + max (d + 2) 3 * tau + 3 * wide + 17
 
 theorem twist_error_numerator (kappa tau d wide : Nat) :
     (twistSchedule kappa tau d wide).sum = twistErrorNumerator kappa tau d wide := by
-  simp only [twistSchedule, twistErrorNumerator, List.sum_append, List.sum_replicate_nat,
-    Nat.add_mul, Nat.mul_comm tau]
-  omega
+  by_cases hw : wide = 0
+  · subst hw
+    simp only [twistSchedule, twistErrorNumerator, List.sum_append, List.sum_replicate_nat,
+      Nat.add_mul, Nat.mul_comm tau, ite_true]
+    omega
+  · simp only [twistSchedule, twistErrorNumerator, List.sum_append, List.sum_replicate_nat,
+      Nat.add_mul, Nat.mul_comm tau, ite_eq_right hw]
+    omega
 
 /-- **Twist soundness from a round-by-round state function.**  For any Boolean state function
 on challenge prefixes whose flip counts obey `twistSchedule`, a run that starts dead (a false
