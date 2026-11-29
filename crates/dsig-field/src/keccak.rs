@@ -166,7 +166,7 @@ impl Sponge {
             let mut k = 0;
             while k < take {
                 let at = self.pos + k;
-                if at % 8 == 0 && take - k >= 8 {
+                if at.is_multiple_of(8) && take - k >= 8 {
                     self.state[at / 8] ^= u64::from_le_bytes(data[k..k + 8].try_into().unwrap());
                     k += 8;
                 } else {
