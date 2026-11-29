@@ -10,8 +10,11 @@ zero scratch and a wire that drops it.
 
 * `fragRegion_eval`: on the encoding of a shaped state the region computes the encoding of
   `mexec`, for well-formed statements whose loop bounds are words;
-* `fragStmt_stmtOk`: the translation satisfies `Sim.stmtOk`, the hypothesis of
-  `Sim.pureStmt_agrees`.
+* `fragStmt_stmtOk`, `fragStmt_repsOk`: the translation has word constants, word loop counts
+  and shift amounts below `64`. This is `Sim.stmtOk`, the hypothesis of `Sim.pureStmt_agrees`;
+* `encode_lt`, `encode_inj`: the encoding is made of words and determines a shaped state;
+* `tooth_signed_less_as_unsigned`: the region of a signed comparison translated as the
+  unsigned one differs from `mexec` on a concrete state.
 
 The translation uses real control flow: a conditional is an `ite`, a loop with bound `n` is a
 `rep n` whose body runs under a `live` flag that the first failed test clears. Operations that
@@ -541,7 +544,8 @@ theorem setVar_self (σ : State) (x : Nat) : σ.setVar x (σ.vars x) = σ := by
 
 theorem step_sset (i : Nat) (e : PureExp (nPorts L + m)) (σ : State) (d : Nat)
     (h : i < nPorts L + m) {w : Nat} (he : e.toP.eval σ = w) :
-    ∃ σ', Runs ((sset L m i e).toP d) σ σ' ∧ σ'.vars i = w ∧ ∀ x, x ≠ i → σ'.vars x = σ.vars x := by
+    ∃ σ', Runs ((sset L m i e).toP d) σ σ' ∧ σ'.vars i = w ∧
+      ∀ x, x ≠ i → σ'.vars x = σ.vars x := by
   refine ⟨σ.setVar i w, ?_, setVar_eq _ _ _, fun x hx => setVar_ne _ _ _ _ hx⟩
   have := runs_assign i e.toP σ
   rw [he] at this
@@ -591,8 +595,9 @@ theorem storeCells_runs (d : Nat) (hm : 3 ≤ m) (a v : Word) :
     obtain ⟨σ1, r1, v1, f1⟩ := step_sset L m (L.nvars + j) _ σ d (by lomega)
       (muxE_eval σ hhit ((pv_eval σ (by omega)).trans hV)
         ((pv_eval σ (by lomega)).trans (hc 0 (by simp))))
-    have hE1 : (andE (pv L m (nPorts L + 2)) (notE (.bin .eq (pv L m (nPorts L)) (cw b)))).toP.eval σ1 =
-        (boolWord (en && !(a == b))).toNat :=
+    have hE1 :
+        (andE (pv L m (nPorts L + 2)) (notE (.bin .eq (pv L m (nPorts L)) (cw b)))).toP.eval σ1 =
+          (boolWord (en && !(a == b))).toNat :=
       andE_eval σ1 ((pv_eval σ1 (by omega)).trans ((f1 _ (by lomega)).trans hE))
         (notE_eval σ1 (x := a == b) (bin_eval σ1
           ((pv_eval σ1 (by omega)).trans ((f1 _ (by lomega)).trans hA)) (cw_eval σ1 b)))
@@ -812,5 +817,298 @@ theorem trS_runs (L : Layout) (m : Nat) : ∀ (p : FStmt) (lv d : Nat) (σ : Sta
       show Enc L σ2 (mloop L c (mexec L b) n true s)
       rw [hml, mloop_zero]
       exact e2
+
+/-! ## The region -/
+
+/-- Port `i`: variable `i`, then cell `i - nvars`, then the clock, then `ok` as 1/0, each as a
+natural below 2^64. -/
+def encode (L : Layout) (s : MSt) : Fin (nPorts L) → Nat := fun i =>
+  if i.val < L.nvars then (s.vars.getD i.val 0).toNat
+  else if i.val < L.nvars + L.ncells then (s.mem.getD (i.val - L.nvars) 0).toNat
+  else if i.val = L.nvars + L.ncells then s.clock.toNat
+  else if s.ok then 1 else 0
+
+theorem encode_lt (L : Layout) (s : MSt) (i : Fin (nPorts L)) : encode L s i < W64 := by
+  have h : ∀ w : Word, w.toNat < W64 := fun w => w.isLt
+  unfold encode
+  split
+  · exact h _
+  · split
+    · exact h _
+    · split
+      · exact h _
+      · split <;> decide
+
+theorem encode_inj {L : Layout} {s t : MSt} (hs : s.Shaped L) (ht : t.Shaped L)
+    (h : encode L s = encode L t) :
+    s.vars = t.vars ∧ s.mem = t.mem ∧ s.clock = t.clock ∧ s.ok = t.ok := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · refine List.ext_getElem (hs.1.trans ht.1.symm) fun i h1 h2 => ?_
+    have hi : i < L.nvars := hs.1 ▸ h1
+    have := congrFun h ⟨i, by lomega⟩
+    simp only [encode, hi, ↓reduceIte, BitVec.toNat_inj] at this
+    simpa [List.getD_eq_getElem?_getD, h1, h2] using this
+  · refine List.ext_getElem (hs.2.trans ht.2.symm) fun i h1 h2 => ?_
+    have hi : i < L.ncells := hs.2 ▸ h1
+    have := congrFun h ⟨L.nvars + i, by lomega⟩
+    simp only [encode, Nat.not_lt.mpr (Nat.le_add_right _ _), ↓reduceIte,
+      Nat.add_lt_add_iff_left, hi, Nat.add_sub_cancel_left, BitVec.toNat_inj] at this
+    simpa [List.getD_eq_getElem?_getD, h1, h2] using this
+  · have := congrFun h ⟨L.nvars + L.ncells, by lomega⟩
+    simpa only [encode, Nat.not_lt.mpr (Nat.le_add_right _ _), Nat.lt_irrefl, ↓reduceIte,
+      BitVec.toNat_inj] using this
+  · have := congrFun h ⟨L.nvars + L.ncells + 1, by lomega⟩
+    simp only [encode, show ¬(L.nvars + L.ncells + 1 < L.nvars) by omega,
+      show ¬(L.nvars + L.ncells + 1 < L.nvars + L.ncells) by omega,
+      show ¬(L.nvars + L.ncells + 1 = L.nvars + L.ncells) by omega, ↓reduceIte] at this
+    revert this
+    cases s.ok <;> cases t.ok <;> simp
+
+theorem enc_iff (L : Layout) (σ : State) (s : MSt) :
+    Enc L σ s ↔ ∀ i : Fin (nPorts L), σ.vars i.val = encode L s i := by
+  constructor
+  · intro h i
+    have hi := i.2
+    unfold encode
+    split
+    · exact h.vars _ ‹_›
+    · split
+      · have := h.mem (i.val - L.nvars) (by omega)
+        rwa [show L.nvars + (i.val - L.nvars) = i.val by omega] at this
+      · split
+        · rename_i e
+          rw [e]
+          exact h.clock
+        · rw [show i.val = L.nvars + L.ncells + 1 by lomega, h.ok, boolWord_toNat]
+  · intro h
+    refine ⟨fun i hi => ?_, fun j hj => ?_, ?_, ?_⟩
+    · have := h ⟨i, by lomega⟩
+      simpa only [encode, hi, ↓reduceIte] using this
+    · have := h ⟨L.nvars + j, by lomega⟩
+      simpa only [encode, Nat.not_lt.mpr (Nat.le_add_right _ _), ↓reduceIte,
+        Nat.add_lt_add_iff_left, hj, Nat.add_sub_cancel_left] using this
+    · have := h ⟨L.nvars + L.ncells, by lomega⟩
+      simpa only [encode, Nat.not_lt.mpr (Nat.le_add_right _ _), Nat.lt_irrefl, ↓reduceIte]
+        using this
+    · have := h ⟨L.nvars + L.ncells + 1, by lomega⟩
+      simp only [encode, show ¬(L.nvars + L.ncells + 1 < L.nvars) by omega,
+        show ¬(L.nvars + L.ncells + 1 < L.nvars + L.ncells) by omega,
+        show ¬(L.nvars + L.ncells + 1 = L.nvars + L.ncells) by omega, ↓reduceIte] at this
+      rw [this, boolWord_toNat]
+
+/-- `n` zero outputs. -/
+def zeros : (n : Nat) → Region 0 n
+  | 0 => .wire fun j => j
+  | n + 1 => .par (zeros n) (.const 0)
+
+/-- A region on an environment with `m` scratch variables as a region on the state ports: the
+scratch enters as zero and is dropped at the end. -/
+def wrap (L : Layout) (m : Nat) (r : Region (nPorts L + m) (nPorts L + m)) :
+    Region (nPorts L) (nPorts L) :=
+  .seq (.par (.idR (nPorts L)) (zeros m) : Region (nPorts L + 0) (nPorts L + m))
+    (.seq r (.wire fun j => ⟨j.val, by omega⟩))
+
+/-- A wrapped pure statement computes on the state ports what its runs do. -/
+theorem wrap_eval (L : Layout) (m : Nat) (st : PureStmt (nPorts L + m)) (hr : st.repsOk)
+    (v w : Fin (nPorts L) → Nat)
+    (h : ∀ σ : State, (∀ i : Fin (nPorts L), σ.vars i.val = v i) →
+      ∃ σ', Runs (st.toP 0) σ σ' ∧ ∀ i : Fin (nPorts L), σ'.vars i.val = w i) :
+    (wrap L m (lowerPanToRegion st)).eval v = w := by
+  let init : Fin (nPorts L + m) → Nat :=
+    (Region.par (.idR (nPorts L)) (zeros m) : Region (nPorts L + 0) (nPorts L + m)).eval v
+  let σ : State := ⟨fun x => if hx : x < nPorts L + m then init ⟨x, hx⟩ else 0, fun _ => 0⟩
+  have hres : restrict (nPorts L + m) σ = init := by
+    funext x
+    simp [restrict, σ, x.2]
+  have hin : ∀ i : Fin (nPorts L), σ.vars i.val = v i := by
+    intro i
+    have hi : i.val < nPorts L + m := by omega
+    simp [σ, init, hi, Region.eval, Region.idR, Dsig.Category.appendVec, Dsig.Category.fstVec]
+  obtain ⟨σ', r, hw⟩ := h σ hin
+  obtain ⟨σ'', r', hreg, -⟩ := lowerPanToRegion_sound st 0 σ hr
+  have e := Runs.det r r'
+  subst e
+  funext i
+  have := congrFun hreg ⟨i.val, by omega⟩
+  rw [hres] at this
+  rw [← hw i]
+  exact this.symm
+
+/-- The translation of `p`, with one `live` flag for each loop nesting depth. -/
+def fragStmt (L : Layout) (p : FStmt) : PureStmt (nPorts L + (p.depth + 3)) :=
+  trS L (p.depth + 3) p 0
+
+/-- The region of `p` on the state ports. -/
+def fragRegion (L : Layout) (p : FStmt) : Region (nPorts L) (nPorts L) :=
+  wrap L (p.depth + 3) (lowerPanToRegion (fragStmt L p))
+
+/-! ## Shape of the translation
+
+Constants and loop counts are words and shift amounts are below `64`: `Sim.stmtOk`, which is
+what `Sim.pureStmt_agrees` asks of a pure statement. -/
+
+section Shape
+
+open Sim
+
+variable {k : Nat}
+
+theorem expOk_cw (w : Word) : expOk (cw (k := k) w) := w.isLt
+
+theorem expOk_cb (b : Bool) : expOk (cb (k := k) b) := expOk_cw _
+
+theorem expOk_andE {a b : PureExp k} (ha : expOk a) (hb : expOk b) : expOk (andE a b) :=
+  ⟨trivial, ha, hb⟩
+
+theorem expOk_notE {a : PureExp k} (ha : expOk a) : expOk (notE a) := ⟨trivial, ha, expOk_cw 1⟩
+
+theorem expOk_muxE {h a b : PureExp k} (hh : expOk h) (ha : expOk a) (hb : expOk b) :
+    expOk (muxE h a b) :=
+  ⟨trivial, ⟨trivial, hh, ha⟩, ⟨trivial, expOk_notE hh, hb⟩⟩
+
+theorem expOk_cmpE (c : Cmp) {a b : PureExp k} (ha : expOk a) (hb : expOk b) :
+    expOk (cmpE c a b) := by
+  cases c <;> simp [cmpE, notE, expOk, opOk, expOk_cw, ha, hb]
+
+theorem expOk_shiftE (sh : Shift) {a : PureExp k} (n : Nat) (hn : n < 64) (ha : expOk a) :
+    expOk (shiftE sh a n) := by
+  cases sh with
+  | Lsl => exact ⟨hn, ha, expOk_cw 0⟩
+  | Lsr => exact ⟨hn, ha, expOk_cw 0⟩
+  | Asr =>
+    have hs : expOk (PureExp.bin .sub (cw 0) (PureExp.bin (.lsr 63) a (cw 0))) :=
+      ⟨trivial, expOk_cw 0, (by decide : 63 < 64), ha, expOk_cw 0⟩
+    exact ⟨trivial, ⟨hn, ⟨trivial, ha, hs⟩, expOk_cw 0⟩, hs⟩
+  | Ror =>
+    by_cases h0 : n = 0
+    · simpa [shiftE, h0] using ha
+    · simp only [shiftE, h0, ↓reduceIte]
+      exact ⟨trivial, ⟨hn, ha, expOk_cw 0⟩, (by show 64 - n < 64; omega), ha, expOk_cw 0⟩
+
+theorem expOk_loadD {A : PureExp k} (hA : expOk A) : ∀ (n : Nat) (b : Word), expOk (loadD A n b)
+  | 0, _ => expOk_cb false
+  | n + 1, b => ⟨trivial, ⟨trivial, hA, expOk_cw b⟩, expOk_loadD hA n (b + 8)⟩
+
+variable (L : Layout) (m : Nat)
+
+theorem expOk_loadV {A : PureExp (nPorts L + m)} (hA : expOk A) :
+    ∀ (n j : Nat) (b : Word), expOk (loadV L m A n j b)
+  | 0, _, _ => expOk_cw 0
+  | n + 1, j, b =>
+    expOk_muxE ⟨trivial, hA, expOk_cw b⟩ trivial (expOk_loadV hA n (j + 1) (b + 8))
+
+theorem expOk_trV : ∀ e : FExp, e.WF L → expOk (trV L m e)
+  | .const w, _ => expOk_cw w
+  | .var _, _ => trivial
+  | .load a, h => expOk_loadV L m (expOk_trV a h) _ _ _
+  | .op o a b, h => ⟨by cases o <;> trivial, expOk_trV a h.1, expOk_trV b h.2⟩
+  | .mul a b, h => ⟨trivial, expOk_trV a h.1, expOk_trV b h.2⟩
+  | .cmp c a b, h => expOk_cmpE c (expOk_trV a h.1) (expOk_trV b h.2)
+  | .shift sh a n, h => expOk_shiftE sh n h.1 (expOk_trV a h.2)
+
+theorem expOk_trD : ∀ e : FExp, e.WF L → expOk (trD L m e)
+  | .const _, _ => expOk_cb true
+  | .var _, _ => expOk_cb true
+  | .load a, h => expOk_andE (expOk_trD a h) (expOk_loadD (expOk_trV L m a h) _ _)
+  | .op _ a b, h => expOk_andE (expOk_trD a h.1) (expOk_trD b h.2)
+  | .mul a b, h => expOk_andE (expOk_trD a h.1) (expOk_trD b h.2)
+  | .cmp _ a b, h => expOk_andE (expOk_trD a h.1) (expOk_trD b h.2)
+  | .shift _ a _, h => expOk_trD a h.2
+
+theorem stmtOk_okAnd {e : PureExp (nPorts L + m)} (he : expOk e) : stmtOk (okAnd L m e) :=
+  expOk_andE trivial he
+
+theorem stmtOk_storeCells : ∀ (n j : Nat) (b : Word), stmtOk (storeCells L m n j b)
+  | 0, _, _ => trivial
+  | n + 1, j, b =>
+    ⟨expOk_muxE (expOk_andE trivial ⟨trivial, trivial, expOk_cw b⟩) trivial trivial,
+      expOk_andE trivial (expOk_notE ⟨trivial, trivial, expOk_cw b⟩),
+      stmtOk_storeCells n (j + 1) (b + 8)⟩
+
+/-- The translation of a well-formed statement whose loop bounds are words has word constants,
+word loop counts and shift amounts below `64`. -/
+theorem stmtOk_trS : ∀ (p : FStmt) (lv : Nat), p.WF L → p.BoundsWord → stmtOk (trS L m p lv)
+  | .skip, _, _, _ => trivial
+  | .assign _ e, _, h, _ => ⟨stmtOk_okAnd L m (expOk_trD L m e h.2), expOk_trV L m e h.2⟩
+  | .store a v, _, h, _ =>
+    ⟨expOk_trV L m a h.1, expOk_trV L m v h.2,
+      stmtOk_okAnd L m (expOk_andE (expOk_trD L m a h.1) (expOk_trD L m v h.2)), expOk_cb true,
+      stmtOk_storeCells L m _ _ _, stmtOk_okAnd L m (expOk_notE trivial)⟩
+  | .seq a b, lv, h, hb => ⟨stmtOk_trS a lv h.1 hb.1, stmtOk_trS b lv h.2 hb.2⟩
+  | .ite c t e, lv, h, hb =>
+    ⟨stmtOk_okAnd L m (expOk_trD L m c h.1), expOk_trV L m c h.1, stmtOk_trS t lv h.2.1 hb.1,
+      stmtOk_trS e lv h.2.2 hb.2⟩
+  | .while _ c b, lv, h, hb =>
+    ⟨expOk_cb true,
+      ⟨hb.1, trivial,
+        ⟨stmtOk_okAnd L m (expOk_trD L m c h.1), expOk_trV L m c h.1,
+          ⟨stmtOk_okAnd L m ⟨trivial, trivial, expOk_cw 0⟩, ⟨trivial, trivial, expOk_cw 1⟩,
+            stmtOk_trS b (lv + 1) h.2 hb.2⟩,
+          expOk_cb false⟩,
+        trivial⟩,
+      trivial,
+      stmtOk_okAnd L m
+        (expOk_andE (expOk_trD L m c h.1) ⟨trivial, expOk_trV L m c h.1, expOk_cw 0⟩),
+      trivial⟩
+
+theorem repsOk_storeCells : ∀ (n j : Nat) (b : Word), (storeCells L m n j b).repsOk
+  | 0, _, _ => trivial
+  | n + 1, j, b => ⟨trivial, trivial, repsOk_storeCells n (j + 1) (b + 8)⟩
+
+/-- Every loop count of the translation is a word when every loop bound is. -/
+theorem repsOk_trS : ∀ (p : FStmt) (lv : Nat), p.BoundsWord → (trS L m p lv).repsOk
+  | .skip, _, _ => trivial
+  | .assign _ _, _, _ => ⟨trivial, trivial⟩
+  | .store _ _, _, _ =>
+    ⟨trivial, trivial, trivial, trivial, repsOk_storeCells L m _ _ _, trivial⟩
+  | .seq a b, lv, hb => ⟨repsOk_trS a lv hb.1, repsOk_trS b lv hb.2⟩
+  | .ite _ t e, lv, hb => ⟨trivial, repsOk_trS t lv hb.1, repsOk_trS e lv hb.2⟩
+  | .while _ _ b, lv, hb =>
+    ⟨trivial,
+      ⟨hb.1, ⟨trivial, ⟨trivial, trivial, repsOk_trS b (lv + 1) hb.2⟩, trivial⟩, trivial⟩,
+      trivial, trivial⟩
+
+end Shape
+
+theorem fragStmt_stmtOk (L : Layout) (p : FStmt) (hwf : p.WF L) (hb : p.BoundsWord) :
+    Sim.stmtOk (fragStmt L p) :=
+  stmtOk_trS L _ p 0 hwf hb
+
+theorem fragStmt_repsOk (L : Layout) (p : FStmt) (hb : p.BoundsWord) : (fragStmt L p).repsOk :=
+  repsOk_trS L _ p 0 hb
+
+/-- **The region computes the unrolled semantics.** The loop bounds must be words: a `rep`
+counts in a word, so `lowerPanToRegion_sound` asks for `repsOk`. -/
+theorem fragRegion_eval (L : Layout) (p : FStmt) (s : MSt) (hs : s.Shaped L) (hwf : p.WF L)
+    (hb : p.BoundsWord) :
+    (fragRegion L p).eval (encode L s) = encode L (mexec L p true s) :=
+  wrap_eval L _ (fragStmt L p) (fragStmt_repsOk L p hb) _ _ fun σ hσ => by
+    obtain ⟨σ', r, e, -⟩ := trS_runs L (p.depth + 3) p 0 0 σ s hwf hb (by omega) hs
+      ((enc_iff L σ s).2 hσ)
+    exact ⟨σ', r, (enc_iff L σ' _).1 e⟩
+
+/-! ## Tooth -/
+
+def regionToothLayout : Layout := ⟨1, 0, 0⟩
+
+/-- `x0 := x0 < 0`, a signed comparison. -/
+def signedLess : FStmt := .assign 0 (.cmp .Less (.var 0) (.const 0))
+
+/-- The translation of `signedLess` with the comparison `c` in place of the signed one. -/
+def signedLessWith (c : Cmp) : PureStmt (nPorts regionToothLayout + 3) :=
+  .seq (okAnd regionToothLayout 3 (andE (cb true) (cb true)))
+    (sset regionToothLayout 3 0 (cmpE c (pv regionToothLayout 3 0) (cw 0)))
+
+/-- Translating the signed `Less` as the unsigned `Lower` is not `mexec`: from `x0 = -1` the
+statement leaves `x0 = 1`, and the region of the unsigned comparison leaves `0`. -/
+#tooth tooth_signed_less_as_unsigned :
+    fragStmt regionToothLayout signedLess = signedLessWith .Less ∧
+    (wrap regionToothLayout 3 (lowerPanToRegion (signedLessWith .Lower))).eval
+        (encode regionToothLayout ⟨[-1], [], 0, true⟩) ≠
+      encode regionToothLayout (mexec regionToothLayout signedLess true ⟨[-1], [], 0, true⟩) :=
+  ⟨rfl, fun h => by
+    have := congrFun h ⟨0, by decide⟩
+    revert this
+    decide⟩
 
 end PanZk.Compile
