@@ -150,9 +150,10 @@ def main():
             raise SystemExit("Expected the i9-12900 build scope with CPUs 0-21 and an 8 GiB cap")
     elif not set(range(22)) <= set(cpus) or mem_max == "max":
         raise SystemExit("Expected CPUs 0-21 in the affinity mask and a finite cgroup memory cap")
-    rustflags = os.getenv("RUSTFLAGS", "")
-    if "target-cpu=native" not in rustflags:
-        raise SystemExit("Timing runs need the binaries built with RUSTFLAGS='-C target-cpu=native' (export it here too)")
+    build = json.loads(subprocess.check_output([BINARY, "buildinfo"]))
+    rustflags = build["rustflags"]
+    if "target-cpu=native" not in rustflags or (build["arch"] == "x86_64" and "avx2" not in build["target_features"]):
+        raise SystemExit(f"Timing runs need binaries built with RUSTFLAGS='-C target-cpu=native'; this one reports {build}")
     disk = subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE", "-T", os.getenv("HFHSS_WAL_DIR", "/var/tmp")], text=True).strip()
     if disk != "ext4":
         raise SystemExit("Expected disk-backed ext4 for the WAL")
@@ -162,9 +163,13 @@ def main():
         result = json.loads(RESULT.read_text())
         if result["executable_and_driver_sha256"] != digest:
             raise SystemExit("Existing capture belongs to a different build")
+        here = dict(box=BOX, cpu=cpu, cpus=len(os.sched_getaffinity(0)), kernel=platform.release(),
+                    memory_limit_bytes=int(mem_max), build=build)
+        if any(result.get(k) != v for k, v in here.items()):
+            raise SystemExit("Existing capture was taken on a different machine or cgroup; refusing to merge rows")
     else:
         live = json.loads(subprocess.check_output([BINARY, "validate"]))
-        result = dict(box=BOX, cpu=cpu, cpus=len(os.sched_getaffinity(0)), compiler=compiler, rustflags=rustflags,
+        result = dict(box=BOX, cpu=cpu, cpus=len(os.sched_getaffinity(0)), compiler=compiler, build=build,
                       kernel=platform.release(), wal_filesystem=disk, memory_limit_bytes=int(mem_max), executable_and_driver_sha256=digest, case_set=SUBSET,
                       requested_cases=len(jobs), validation=live, rows=[])
         save(result)

@@ -673,6 +673,23 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
     Ok(())
 }
 
+/// How this binary was compiled, for `measure.py`: the `RUSTFLAGS` cargo passed to rustc and the target features
+/// enabled at compile time (a `-C target-cpu=native` build on x86_64 has `avx2`; a portable build does not).
+fn buildinfo() {
+    let rustflags = option_env!("RUSTFLAGS").unwrap_or("");
+    let mut features = Vec::new();
+    macro_rules! feat {
+        ($($f:literal),*) => { $( if cfg!(target_feature = $f) { features.push(format!("\"{}\"", $f)); } )* };
+    }
+    feat!("sse4.2", "avx", "avx2", "bmi2", "adx", "fma", "avx512f", "avx512ifma", "neon", "aes", "sha3");
+    println!(
+        "{{\"arch\":\"{}\",\"rustflags\":{:?},\"target_features\":[{}]}}",
+        std::env::consts::ARCH,
+        rustflags,
+        features.join(",")
+    );
+}
+
 fn main() -> io::Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let n = |i: usize| -> io::Result<usize> {
@@ -683,12 +700,16 @@ fn main() -> io::Result<()> {
     };
     match args.first().map(String::as_str) {
         Some("validate") if args.len() == 1 => cluster::validate(),
+        Some("buildinfo") if args.len() == 1 => {
+            buildinfo();
+            Ok(())
+        }
         Some("matrix") if args.len() == 6 => matrix(&args[1], n(2)?, n(3)?, n(4)?, n(5)?),
         Some("epoch") if args.len() == 4 => epoch(&args[1], n(2)?, n(3)?),
         Some("network") if args.len() == 5 => network(n(1)?, n(2)?, n(3)?, n(4)?),
         Some("gdn") if args.len() == 7 => gdn(&args[1], n(2)?, n(3)?, n(4)?, n(5)?, n(6)?),
         _ => Err(invalid(
-            "usage: run_scaling_suite validate | matrix METHOD D H THREADS SAMPLES | epoch METHOD T SAMPLES | network THREADS RTT_US BATCH SAMPLES | gdn MODE D H T THREADS SAMPLES",
+            "usage: run_scaling_suite validate | buildinfo | matrix METHOD D H THREADS SAMPLES | epoch METHOD T SAMPLES | network THREADS RTT_US BATCH SAMPLES | gdn MODE D H T THREADS SAMPLES",
         )),
     }
 }
