@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// The middle of ModUp and ModDown, fused: at every point of a buffer modulo p_i whose X (and Z) axes are already
+// in coefficient form,
+//   inverse slot transform mod p_i  ->  v = centered(k0 x) mod p_i  ->  [v]_{p_j} k1_j  ->  forward slot mod p_j
+// for up to two target primes j, written to out0 and out1. One read of the source and one write per target
+// replace the inverse slot pass, a conversion pass per target and a forward slot pass per target.
+//   ModUp digit i:  k0 = 1, k1_j = 1                      (C127CtCt::mod_up)
+//   ModDown:        k0 = T^-1 mod P, k1_j = T mod p_j      (C127CtCt::mod_down's delta)
+// k0, k1_j are Montgomery constants (Montgomery 1 is the identity).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer S { uint64_t src[]; };
+layout(set = 0, binding = 1) writeonly buffer O0 { uint64_t out0[]; };
+layout(set = 0, binding = 2) writeonly buffer O1 { uint64_t out1[]; };
+layout(set = 0, binding = 3) readonly buffer Tab { uint64_t tab[]; };
+#include "slot_point.glsl"
+layout(push_constant) uniform Push {
+    uint plane;
+    uint count; // elements * plane
+    uint gx;
+    uint pbi;
+    uint pbj0;
+    uint pbj1;
+    uint targets; // 1 or 2
+    uint pad;
+    uint64_t k0;
+    uint64_t k1_0;
+    uint64_t k1_1;
+} pc;
+
+void main() {
+    uint g = LINEAR_ID(pc.gx, 64u);
+    if (g >= pc.count) {
+        return;
+    }
+    uint e = g / pc.plane, pt = g - e * pc.plane;
+    uint b0 = e * 18u * pc.plane + pt;
+    uint64_t pi = tab[pc.pbi + TAB_P], mui = tab[pc.pbi + TAB_MU];
+    uint64_t xs[18];
+    for (uint w = 0u; w < 18u; w++) {
+        xs[w] = src[b0 + w * pc.plane];
+    }
+    slot_point(xs, pc.pbi + TAB_SLOT_INV, pi, mui);
+    // Centered integers, magnitude (< 2^54) with the sign in bit 63, in place of the residues.
+    for (uint w = 0u; w < 18u; w++) {
+        bool ng;
+        uint64_t mg;
+        centered(montmul(xs[w], pc.k0, pi, mui), pi, mui, ng, mg);
+        xs[w] = mg | (ng ? 0x8000000000000000ul : 0ul);
+    }
+    for (uint t = 0u; t < pc.targets; t++) {
+        uint pbj = t == 0u ? pc.pbj0 : pc.pbj1;
+        uint64_t k1 = t == 0u ? pc.k1_0 : pc.k1_1;
+        uint64_t pj = tab[pbj + TAB_P], muj = tab[pbj + TAB_MU], r2j = tab[pbj + TAB_R2];
+        uint64_t ys[18];
+        for (uint w = 0u; w < 18u; w++) {
+            uint64_t v = xs[w];
+            ys[w] = montmul(from_signed((v >> 63) != 0ul, v & 0x7FFFFFFFFFFFFFFFul, pj, muj, r2j), k1, pj, muj);
+        }
+        slot_point(ys, pbj + TAB_SLOT_FWD, pj, muj);
+        for (uint l = 0u; l < 18u; l++) {
+            if (t == 0u) {
+                out0[b0 + l * pc.plane] = ys[l];
+            } else {
+                out1[b0 + l * pc.plane] = ys[l];
+            }
+        }
+    }
+}

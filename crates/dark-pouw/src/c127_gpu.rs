@@ -30,7 +30,10 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 const SPV_NTT: &[u8] = include_bytes!("../shaders/fhe/ntt.spv");
+const SPV_NTT_FROM: &[u8] = include_bytes!("../shaders/fhe/ntt_from.spv");
+const SPV_NTT_MD: &[u8] = include_bytes!("../shaders/fhe/ntt_md.spv");
 const SPV_SLOT: &[u8] = include_bytes!("../shaders/fhe/slot.spv");
+const SPV_SLOT_CONV: &[u8] = include_bytes!("../shaders/fhe/slot_conv.spv");
 const SPV_POINTWISE: &[u8] = include_bytes!("../shaders/fhe/pointwise.spv");
 const SPV_KS_IP: &[u8] = include_bytes!("../shaders/fhe/ks_ip.spv");
 const SPV_XOF_A: &[u8] = include_bytes!("../shaders/fhe/xof_a.spv");
@@ -119,6 +122,16 @@ pub fn table_block(n: usize) -> usize {
     TAB_TW + 4 * n
 }
 
+/// Fused input or output of an NTT pass.
+#[derive(Clone, Copy)]
+enum NttIo<'a> {
+    InPlace,
+    /// Read the input from this vector, write the result to the transformed one.
+    From(&'a DVec),
+    /// Do not store the result `x`; set `u = (u - x) k` instead (`k` Montgomery): the last step of `ModDown`.
+    ModDownInto(&'a DVec, u64),
+}
+
 /// One RNS component on the device (`len` words).
 pub struct DVec {
     buf: GpuBuffer,
@@ -169,6 +182,13 @@ pub struct GpuFhe<'r> {
     pub ring: &'r C127Ring,
     tab: GpuBuffer,
     p_ntt: PipeId,
+    p_ntt_from: PipeId,
+    p_ntt_md: PipeId,
+    p_slot_conv: PipeId,
+    /// `ModUp` / `ModDown` through `slot_conv.comp` and the NTT's fused input and output, or as separate passes
+    /// (default). Both are gated. On the RX 6750 XT the fused form is not faster: the passes it removes were
+    /// cheap, and one invocation doing three slot transforms runs slower than three passes doing one each.
+    pub fuse: bool,
     p_slot: PipeId,
     p_pw: PipeId,
     p_ip: PipeId,
@@ -197,7 +217,10 @@ impl<'r> GpuFhe<'r> {
     pub fn new(ring: &'r C127Ring) -> Result<Self, String> {
         assert!(L == 2, "ks_ip.comp is written for two RNS digits");
         let mut vk = VkCompute::open(false)?;
-        let p_ntt = vk.add_pipeline(&spv_words(SPV_NTT), 2, 32)?;
+        let p_ntt = vk.add_pipeline(&spv_words(SPV_NTT), 3, 40)?;
+        let p_ntt_from = vk.add_pipeline(&spv_words(SPV_NTT_FROM), 3, 40)?;
+        let p_ntt_md = vk.add_pipeline(&spv_words(SPV_NTT_MD), 3, 40)?;
+        let p_slot_conv = vk.add_pipeline(&spv_words(SPV_SLOT_CONV), 4, 56)?;
         let p_slot = vk.add_pipeline(&spv_words(SPV_SLOT), 2, 24)?;
         let p_pw = vk.add_pipeline(&spv_words(SPV_POINTWISE), 3, 40)?;
         let p_ip = vk.add_pipeline(&spv_words(SPV_KS_IP), 9, 24)?;
@@ -210,7 +233,7 @@ impl<'r> GpuFhe<'r> {
         let t = tables(ring);
         let tab = vk.alloc(8 * t.len() as u64)?;
         vk.upload(&tab, as_bytes(&t))?;
-        Ok(Self { vk, ring, tab, p_ntt, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, p_extract, p_ip_r, p_out, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default() })
+        Ok(Self { vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, p_extract, p_ip_r, p_out, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default() })
     }
 
     /// Records a dispatch's time under `label`: its submit-to-fence time, or (inside a batch) a slot that
@@ -326,6 +349,12 @@ impl<'r> GpuFhe<'r> {
     /// Negacyclic NTT along contiguous length-`n` rows (`cols = false`) or along the row index of each
     /// `n x n` plane (`cols = true`), in place.
     pub fn ntt(&mut self, label: &'static str, j: usize, v: &DVec, cols: bool, inverse: bool) -> Result<(), String> {
+        self.ntt_ex(label, j, v, cols, inverse, NttIo::InPlace)
+    }
+
+    /// [`Self::ntt`] with the fused input or output of [`NttIo`].
+    #[allow(clippy::too_many_arguments)]
+    fn ntt_ex(&mut self, label: &'static str, j: usize, v: &DVec, cols: bool, inverse: bool, io: NttIo) -> Result<(), String> {
         let n = self.ring.n;
         assert!(v.len % n == 0 && (!cols || v.len % (n * n) == 0));
         let lines = v.len / n;
@@ -338,9 +367,20 @@ impl<'r> GpuFhe<'r> {
         }
         let ngroups = lines >> logs;
         let (gx, groups) = Self::grid(ngroups, 1);
+        let (pipe, aux, k) = match io {
+            NttIo::InPlace => (self.p_ntt, v, 0),
+            NttIo::From(src) => {
+                assert_eq!(src.len, v.len);
+                (self.p_ntt_from, src, 0)
+            }
+            NttIo::ModDownInto(u, k) => {
+                assert_eq!(u.len, v.len);
+                (self.p_ntt_md, u, k)
+            }
+        };
         let mode = inverse as u32 | (cols as u32) << 1;
-        let push = Push::default().u32s(&[n as u32, n.trailing_zeros(), mode, self.pb(j), 0, gx, ngroups as u32, logs]);
-        let ms = self.vk.run(self.p_ntt, &[&v.buf, &self.tab], &push.0, groups)?;
+        let push = Push::default().u32s(&[n as u32, n.trailing_zeros(), mode, self.pb(j), 0, gx, ngroups as u32, logs]).u64s(&[k]);
+        let ms = self.vk.run(pipe, &[&v.buf, &self.tab, &aux.buf], &push.0, groups)?;
         self.note(label, ms);
         Ok(())
     }
@@ -421,6 +461,9 @@ impl<'r> GpuFhe<'r> {
     /// RNS digits of `c` (`[prime]`, evaluation domain) modulo every prime of `Q P`: `[i][j]`, with `None` at
     /// `j == i` standing for `c[i]` itself (`C127CtCt::mod_up`).
     pub fn mod_up(&mut self, c: &[DVec], shape: Shape) -> Result<Vec<Vec<Option<DVec>>>, String> {
+        if self.fuse {
+            return self.mod_up_fused(c, shape);
+        }
         assert_eq!(c.len(), L);
         let mut out = Vec::with_capacity(L);
         for i in 0..L {
@@ -451,7 +494,14 @@ impl<'r> GpuFhe<'r> {
 
     /// `(u - delta) / P` modulo `Q` with `delta = T [u T^{-1}]_P` (`C127CtCt::mod_down`); consumes `u`
     /// (`[prime]`, modulo `Q P`).
-    pub fn mod_down(&mut self, mut u: Vec<DVec>, shape: Shape, tmul: u64) -> Result<Vec<DVec>, String> {
+    pub fn mod_down(&mut self, u: Vec<DVec>, shape: Shape, tmul: u64) -> Result<Vec<DVec>, String> {
+        if self.fuse {
+            return self.mod_down_fused(u, shape, tmul);
+        }
+        self.mod_down_unfused(u, shape, tmul)
+    }
+
+    fn mod_down_unfused(&mut self, mut u: Vec<DVec>, shape: Shape, tmul: u64) -> Result<Vec<DVec>, String> {
         assert_eq!(u.len(), L + 1);
         let ring = self.ring;
         let pp = &ring.pr[L];
@@ -469,6 +519,103 @@ impl<'r> GpuFhe<'r> {
         }
         self.free(r);
         self.free(delta);
+        Ok(u)
+    }
+
+    /// The X/Z NTT passes of an inverse transform (everything but the slot step), the first reading from `src`
+    /// into `dst`.
+    fn inv_xz_from(&mut self, j: usize, shape: Shape, src: Option<&DVec>, dst: &DVec) -> Result<(), String> {
+        let first = src.map_or(NttIo::InPlace, NttIo::From);
+        match shape {
+            Shape::R2 => {
+                self.ntt_ex("ntt_cols", j, dst, true, true, first)?;
+                self.ntt("ntt_rows", j, dst, false, true)
+            }
+            Shape::RVec(_) => self.ntt_ex("ntt_rows", j, dst, false, true, first),
+        }
+    }
+
+    /// The X/Z NTT passes of a forward transform, the last one optionally ending in the `ModDown` epilogue.
+    fn fwd_xz(&mut self, j: usize, shape: Shape, v: &DVec, last: NttIo) -> Result<(), String> {
+        match shape {
+            Shape::R2 => {
+                self.ntt("ntt_rows", j, v, false, false)?;
+                self.ntt_ex("ntt_cols", j, v, true, false, last)
+            }
+            Shape::RVec(_) => self.ntt_ex("ntt_rows", j, v, false, false, last),
+        }
+    }
+
+    /// `slot_conv.comp`: inverse slot transform mod `p_i`, centred conversion to each `targets[t].0` with
+    /// multipliers `k0` (mod `p_i`) and `targets[t].1` (mod the target), forward slot transform.
+    fn slot_conv(&mut self, src: &DVec, i: usize, k0: u64, targets: &[(usize, u64, &DVec)], plane: usize) -> Result<(), String> {
+        assert!((1..=2).contains(&targets.len()));
+        let count = src.len / DEG_W;
+        let (gx, groups) = Self::grid(count, 64);
+        let t1 = targets.get(1).copied().unwrap_or(targets[0]);
+        let push = Push::default()
+            .u32s(&[plane as u32, count as u32, gx, self.pb(i), self.pb(targets[0].0), self.pb(t1.0), targets.len() as u32, 0])
+            .u64s(&[k0, targets[0].1, t1.1]);
+        let ms = self.vk.run(self.p_slot_conv, &[&src.buf, &targets[0].2.buf, &t1.2.buf, &self.tab], &push.0, groups)?;
+        self.note("slot_conv", ms);
+        Ok(())
+    }
+
+    fn plane(&self, shape: Shape) -> usize {
+        match shape {
+            Shape::R2 => self.ring.n * self.ring.n,
+            Shape::RVec(_) => self.ring.n,
+        }
+    }
+
+    /// [`Self::mod_up`] with the copy folded into the first inverse NTT pass and the inverse slot transform,
+    /// digit conversion and forward slot transforms in one kernel.
+    fn mod_up_fused(&mut self, c: &[DVec], shape: Shape) -> Result<Vec<Vec<Option<DVec>>>, String> {
+        assert_eq!(c.len(), L);
+        let plane = self.plane(shape);
+        let mut out = Vec::with_capacity(L);
+        for i in 0..L {
+            let coef = self.alloc(c[i].len)?;
+            self.inv_xz_from(i, shape, Some(&c[i]), &coef)?;
+            let one = |j: usize, me: &Self| me.ring.pr[j].ctx().to_mont(1);
+            let mut row: Vec<Option<DVec>> = Vec::with_capacity(L + 1);
+            let js: Vec<usize> = (0..=L).filter(|&j| j != i).collect();
+            let outs: Vec<DVec> = js.iter().map(|_| self.alloc(coef.len)).collect::<Result<_, _>>()?;
+            let targets: Vec<(usize, u64, &DVec)> = js.iter().zip(&outs).map(|(&j, d)| (j, one(j, self), d)).collect();
+            self.slot_conv(&coef, i, one(i, self), &targets, plane)?;
+            self.free(coef);
+            for (&j, d) in js.iter().zip(&outs) {
+                self.fwd_xz(j, shape, d, NttIo::InPlace)?;
+            }
+            let mut it = outs.into_iter();
+            for j in 0..=L {
+                row.push(if j == i { None } else { it.next() });
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    /// [`Self::mod_down`] with the inverse slot transform, delta conversion and forward slot transforms in one
+    /// kernel and the subtraction and division by `P` in the last forward NTT pass.
+    fn mod_down_fused(&mut self, mut u: Vec<DVec>, shape: Shape, tmul: u64) -> Result<Vec<DVec>, String> {
+        assert_eq!(u.len(), L + 1);
+        let ring = self.ring;
+        let plane = self.plane(shape);
+        let pp = &ring.pr[L];
+        let r = u.pop().unwrap();
+        self.inv_xz_from(L, shape, None, &r)?;
+        let tinv = pp.ctx().to_mont(invmod(tmul % pp.p, pp.p));
+        let deltas: Vec<DVec> = (0..L).map(|_| self.alloc(r.len)).collect::<Result<_, _>>()?;
+        let targets: Vec<(usize, u64, &DVec)> = (0..L).map(|j| (j, ring.pr[j].ctx().to_mont(tmul % ring.pr[j].p), &deltas[j])).collect();
+        self.slot_conv(&r, L, tinv, &targets, plane)?;
+        self.free(r);
+        for (j, (uj, d)) in u.iter().zip(deltas).enumerate() {
+            let pr = &ring.pr[j];
+            let pinv = pr.ctx().to_mont(invmod(RNS_PRIMES[L] % pr.p, pr.p));
+            self.fwd_xz(j, shape, &d, NttIo::ModDownInto(uj, pinv))?;
+            self.free(d);
+        }
         Ok(u)
     }
 
@@ -1347,6 +1494,66 @@ pub mod gate {
         }
         let [d0, d1] = down;
         free_all(g, d0.into_iter().chain(d1));
+        // Both ModUp / ModDown implementations (fused and the separate passes), on R2 and on the RVec layout
+        // (three R elements cut from c_2, c_3).
+        let saved = g.fuse;
+        let rv = Shape::RVec(3);
+        let cut = |c: &[Vec<u64>], len: usize| -> Vec<Vec<u64>> { c.iter().map(|v| v[..len].to_vec()).collect() };
+        let qp_cut = |len: usize| -> Vec<Vec<u64>> {
+            (0..=L).map(|j| if j < L { tc.c[3][j][..len].to_vec() } else { tc.c[2][0][..len].iter().map(|&x| x % ring.pr[L].p).collect() }).collect()
+        };
+        for fuse in [false, true] {
+            g.fuse = fuse;
+            let tag = if fuse { "fused" } else { "separate passes" };
+            for shape in [Shape::R2, rv] {
+                let len = shape.len(ring);
+                let src = cut(&tc.c[2], len);
+                let dsrc = upload_rns(g, &src)?;
+                let dig = g.mod_up(&dsrc, shape)?;
+                let cpu = fhe.mod_up(&src, shape);
+                let mut mism = 0;
+                for i in 0..L {
+                    for j in 0..=L {
+                        if let Some(d) = &dig[i][j] {
+                            mism += diff(&g.download(d)?, &cpu[i][j]);
+                        }
+                    }
+                }
+                rep.checks.push(Check { name: format!("mod_up {shape:?} ({tag})"), len: L * L * len, mismatches: mism });
+                g.free_digits(dig);
+                free_all(g, dsrc);
+                let u = qp_cut(len);
+                let du = upload_rns(g, &u)?;
+                let down = g.mod_down(du, shape, fhe.t())?;
+                let cpu = fhe.mod_down(u, shape, fhe.t());
+                let mut mism = 0;
+                for j in 0..L {
+                    mism += diff(&g.download(&down[j])?, &cpu[j]);
+                }
+                rep.checks.push(Check { name: format!("mod_down {shape:?} ({tag})"), len: L * len, mismatches: mism });
+                free_all(g, down);
+            }
+        }
+        g.fuse = saved;
+        // Tooth: one inverse slot leaf coefficient of the special prime P off by one; the fused ModDown must differ.
+        {
+            let good = tables(ring);
+            let mut bad = good.clone();
+            let at = L * table_block(ring.n) + TAB_SLOT_INV + 20;
+            bad[at] = if bad[at] == 0 { 1 } else { bad[at] - 1 };
+            g.set_tables(&bad)?;
+            let u = qp_cut(rv.len(ring));
+            let du = upload_rns(g, &u)?;
+            let down = g.mod_down(du, rv, fhe.t())?;
+            let cpu = fhe.mod_down(u, rv, fhe.t());
+            let mut mism = 0;
+            for j in 0..L {
+                mism += diff(&g.download(&down[j])?, &cpu[j]);
+            }
+            free_all(g, down);
+            g.set_tables(&good)?;
+            rep.tooth("corrupted inverse slot leaf of P (one Montgomery coefficient off by one), fused ModDown", mism);
+        }
 
         // Whole relinearization.
         let dk_xz = g.upload_key(k_xz, false)?;
@@ -1556,12 +1763,18 @@ pub mod bench {
             Ok(())
         })?;
         push("lora_forward (server side, whole)", Some(c_all), Some(gp), None);
-        let gp = best_gpu(g, reps, |g| {
-            let o = g.batched(|g| g.lora_forward(&dx, &da, &db, fx.r, &keys, t))?;
-            o.into_iter().for_each(|v| g.free(v));
-            Ok(())
-        })?;
-        push("lora_forward (server side, whole), one submission; kernels are GPU timestamp intervals", Some(c_all), Some(gp), None);
+        let saved = g.fuse;
+        for fuse in [false, true] {
+            g.fuse = fuse;
+            let gp = best_gpu(g, reps, |g| {
+                let o = g.batched(|g| g.lora_forward(&dx, &da, &db, fx.r, &keys, t))?;
+                o.into_iter().for_each(|v| g.free(v));
+                Ok(())
+            })?;
+            let how = if fuse { "fused ModUp/ModDown" } else { "ModUp/ModDown as separate passes" };
+            push(&format!("lora_forward (server side, whole), one submission, {how}; kernels are GPU timestamp intervals"), Some(c_all), Some(gp), None);
+        }
+        g.fuse = saved;
         let out = out.unwrap();
         let down = best_gpu(g, reps, |g| {
             for o in &out {
@@ -1803,8 +2016,14 @@ pub mod bench {
             push("upload b halves and expand a halves of both R2 keys on the device (once per key set)", None, Some((ms, kern)), Some(2 * L * (L + 1) * comp_bytes));
             let gp = best_gpu(g, reps, |g| g.relinearize(c, &keys.0, &keys.1, fhe.t()))?;
             push("relinearize, operands on device, key a-halves resident", Some(cpu), Some(gp), None);
+            let saved = g.fuse;
+            g.fuse = false;
             let gp = best_gpu(g, reps, |g| g.batched(|g| g.relinearize(c, &keys.0, &keys.1, fhe.t())))?;
-            push("relinearize, key a-halves resident, one submission", Some(cpu), Some(gp), None);
+            push("relinearize, key a-halves resident, one submission, ModUp/ModDown as separate passes", Some(cpu), Some(gp), None);
+            g.fuse = true;
+            let gp = best_gpu(g, reps, |g| g.batched(|g| g.relinearize(c, &keys.0, &keys.1, fhe.t())))?;
+            push("relinearize, key a-halves resident, one submission, fused ModUp/ModDown", Some(cpu), Some(gp), None);
+            g.fuse = saved;
             dkeys = Some(keys);
         }
         if let (Some(g), Some(c), Some((ka, kb))) = (g.as_deref_mut(), dc, dkeys) {
