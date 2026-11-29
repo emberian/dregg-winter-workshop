@@ -17,7 +17,9 @@
 //! simulator bound; its GKR, leaf sumchecks and `BinPcs` openings are not, so it is not HVZK as a
 //! whole (see the module's zero-knowledge section for the list). [`bitz_zk`] designs the
 //! zero-knowledge version and tracks which components exist ([`bitz_gkr::prove_zk`] is one);
-//! none of them is wired into [`bitz_bridge`] yet.
+//! none of them is wired into [`bitz_bridge`]. Hiding the bit-table openings rests on a span
+//! lemma that is not proved (`bitz_zk` §7), so the HVZK route for an `Ext5` claim on bits is
+//! [`prove_ring_switch`].
 
 #![deny(warnings)]
 

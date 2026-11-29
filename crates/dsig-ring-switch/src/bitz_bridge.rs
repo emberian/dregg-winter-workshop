@@ -69,6 +69,9 @@
 //! (`dsig_binfield::zk_pcs`, `dsig_binfield::zk_masks`) exist with tests and Lean statements; the
 //! leaf reductions with blinding cells, a hiding commitment for the bit tables (zero-knowledge
 //! ring switching) and the composed `prove`/`verify` do not, and this bridge uses none of them.
+//! The bit-table parts are blocked on a span lemma that is not proved (`bitz_zk` §7); the HVZK
+//! route for this claim is [`crate::prove_ring_switch`], which commits every bit as an `Fp61`
+//! element.
 
 use std::sync::OnceLock;
 
