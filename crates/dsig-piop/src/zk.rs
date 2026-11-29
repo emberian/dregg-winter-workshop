@@ -338,26 +338,33 @@ fn batch_inverse(values: &mut [Ext5]) {
 /// The blinded columns `C_hat` of every table: committed columns are stored extended (`ext`),
 /// the others are `C_hat(x, 0, 0) = raw(x)` and zero on the three blinding copies.
 struct ColumnHats<'a> {
-    ext: &'a [Vec<Vec<Fp>>],
+    /// Per table, its WHIR stack (tables with a committed column).
+    stacks: &'a [Option<Vec<Fp>>],
+    /// Per table and column, the column's rank among the table's committed columns.
+    ords: &'a [Vec<Option<usize>>],
     raw: &'a [Vec<Vec<Fp>>],
 }
 
 impl ColumnHats<'_> {
+    /// The `4 rows` cells of committed column `ci` of table `ti`.
+    fn committed(&self, ti: usize, ci: usize) -> Option<&[Fp]> {
+        let o = self.ords[ti][ci]?;
+        let len = 4 * self.raw[ti][ci].len();
+        Some(&self.stacks[ti].as_ref()?[o * len..(o + 1) * len])
+    }
+
     /// `C_hat[i]` for `i < 4 rows`.
     fn get(&self, ti: usize, ci: usize, i: usize) -> Fp {
-        let ext = &self.ext[ti][ci];
-        if !ext.is_empty() {
-            ext[i]
-        } else {
-            self.raw[ti][ci].get(i).copied().unwrap_or(Fp::ZERO)
+        match self.committed(ti, ci) {
+            Some(hat) => hat[i],
+            None => self.raw[ti][ci].get(i).copied().unwrap_or(Fp::ZERO),
         }
     }
 
     /// `C_hat` lifted to `E`, `4 rows` entries.
     fn lift(&self, ti: usize, ci: usize) -> Vec<Ext5> {
-        let ext = &self.ext[ti][ci];
-        if !ext.is_empty() {
-            return ext.iter().map(|&v| Ext5::from_base(v)).collect();
+        if let Some(hat) = self.committed(ti, ci) {
+            return hat.iter().map(|&v| Ext5::from_base(v)).collect();
         }
         let raw = &self.raw[ti][ci];
         let mut out = vec![Ext5::ZERO; 4 * raw.len()];
@@ -559,53 +566,60 @@ pub fn prove_zk(
     protocol::bind_statement(desc, raw_cols, &[], t);
     memstat::phase("zk/before-prove");
 
-    // 1. Build the `(n_t + 2)`-variable blinded committed columns. A public or preprocessed
-    // column is zero off `z_0 = z_1 = 0` and is read from `raw_cols` through [`ColumnHats`].
-    let mut ext_cols: Vec<Vec<Vec<Fp>>> = Vec::with_capacity(desc.tables().len());
+    // 1. Build each table's WHIR stack in place: committed column `ord` (its rank among the
+    // table's committed columns) is `C_hat`, `4 rows` cells at `ord * 4 rows`, with the raw values
+    // on `z_0 = z_1 = 0` and fresh blinding on the other three copies; the rest of the stack is
+    // zero up to `2^wvars`. A public or preprocessed column is zero off `z_0 = z_1 = 0` and is
+    // read from `raw_cols` through [`ColumnHats`]. All blinding is drawn before any commitment,
+    // table by table and column by column.
+    let mut stacks: Vec<Option<Vec<Fp>>> = Vec::with_capacity(desc.tables().len());
+    let mut ords: Vec<Vec<Option<usize>>> = Vec::with_capacity(desc.tables().len());
     for (ti, table) in desc.tables().iter().enumerate() {
         let rows = table.rows();
-        let mut tc = Vec::with_capacity(table.columns().len());
+        let mut ord = vec![None; table.columns().len()];
+        let mut n_comm = 0;
         for (ci, col) in table.columns().iter().enumerate() {
-            if col.kind() != ColumnKind::Committed {
-                tc.push(Vec::new());
-                continue;
+            if col.kind() == ColumnKind::Committed {
+                ord[ci] = Some(n_comm);
+                n_comm += 1;
             }
-            let mut v = vec![Fp::ZERO; 4 * rows];
-            v[..rows].copy_from_slice(&raw_cols[ti][ci]);
-            for slot in &mut v[rows..] {
-                *slot = rng.fp();
-            }
-            tc.push(v);
         }
-        ext_cols.push(tc);
+        if n_comm == 0 {
+            stacks.push(None);
+            ords.push(ord);
+            continue;
+        }
+        let wvars = padded_whir_vars(table.log_rows() + 2 + column_vars(n_comm));
+        let mut stack = vec![Fp::ZERO; 1 << wvars];
+        for (ci, o) in ord.iter().enumerate() {
+            if let Some(o) = *o {
+                let hat = &mut stack[o * 4 * rows..(o + 1) * 4 * rows];
+                hat[..rows].copy_from_slice(&raw_cols[ti][ci]);
+                for slot in &mut hat[rows..] {
+                    *slot = rng.fp();
+                }
+            }
+        }
+        stacks.push(Some(stack));
+        ords.push(ord);
     }
-    let hats = ColumnHats { ext: &ext_cols, raw: raw_cols };
     memstat::phase("zk/blind-columns");
 
-    // Commit each table's blinded committed columns via `dsig_whir::commit(..., zk = true)`.
+    // Commit each table's stack via `dsig_whir::commit(..., zk = true)`.
     let mut table_commits = Vec::with_capacity(plan.committed.len());
     let mut table_states = Vec::with_capacity(plan.committed.len());
     for &ti in &plan.committed {
-        let table = &desc.tables()[ti];
-        let comm_slices: Vec<&[Fp]> = table
-            .columns()
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.kind() == ColumnKind::Committed)
-            .map(|(ci, _)| ext_cols[ti][ci].as_slice())
-            .collect();
-        let stacked = stack_columns(&comm_slices);
-        let raw_vars = stacked.len().trailing_zeros() as usize;
-        let wvars = padded_whir_vars(raw_vars);
+        let stack = stacks[ti].as_ref().expect("a committed table has a stack");
+        let n_comm = ords[ti].iter().flatten().count();
+        let wvars = stack.len().trailing_zeros() as usize;
         let params = WhirParams::new(wvars, true).expect("WHIR ZK schedule");
-        let padded = pad_table_evals(stacked, wvars);
-        let blind_idx = table.rows();
-        let blind_val = Ext5::from_base(padded[blind_idx]);
-        let (comm, state) = dsig_whir::commit(&params, &padded, rng);
+        let blind_val = Ext5::from_base(stack[desc.tables()[ti].rows()]);
+        let (comm, state) = dsig_whir::commit(&params, stack, rng);
         t.absorb(b"dsig-piop/zk/table-commit", &comm.to_bytes());
         table_commits.push(comm);
-        table_states.push((ti, comm_slices.len(), blind_val, params, state));
+        table_states.push((ti, n_comm, blind_val, params, state));
     }
+    let hats = ColumnHats { stacks: &stacks, ords: &ords, raw: raw_cols };
     memstat::phase("zk/commit-tables");
 
     // Count total sumcheck rounds across all phases to size `LibraPool`.
@@ -898,7 +912,7 @@ pub fn prove_zk(
             let mut comm_evals = Vec::new();
             for &c in &g.refs {
                 if table.columns()[c].kind() == ColumnKind::Committed {
-                    let val = poly::mle_eval_base(&ext_cols[g.table][c], &sub_pt);
+                    let val = poly::mle_eval_base(hats.committed(g.table, c).expect("committed"), &sub_pt);
                     comm_evals.push(val);
                     let pos = comm_table_pos(g.table).unwrap();
                     let (_, n_comm, _, ref wparams, _) = table_states[pos];
