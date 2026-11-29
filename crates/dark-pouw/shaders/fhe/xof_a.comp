@@ -14,6 +14,8 @@ layout(push_constant) uniform Push {
     uint rows;
     uint row0; // id of the first row of this tile
     uint gx;
+    uint obase; // first output word
+    uint pad;
     uint64_t p;
     uint64_t mask;
     uint64_t tmpl[9]; // lanes 0..8 of the padded block for row id 0; lane 16 carries the final 0x80
@@ -74,7 +76,7 @@ void main() {
     st[7] ^= id << 48;
     st[8] ^= id >> 16;
     st[16] ^= 0x8000000000000000ul;
-    uint base = r * pc.n, cnt = 0u;
+    uint base = pc.obase + r * pc.n, cnt = 0u;
     while (cnt < pc.n) {
         keccak_p12(st);
         for (uint k = 0u; k < 17u && cnt < pc.n; k++) {

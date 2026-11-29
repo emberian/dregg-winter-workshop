@@ -1135,7 +1135,7 @@ fn pow5(e: usize, m: usize) -> usize {
 
 /// Orbit `o` of `R2` modulo a prime, `o = a (n / 2) + k`: `(g, baby index, giant m, G, G^{-1})` with
 /// `g = (-1)^a 5^k mod 2n`.
-fn orbit_params(n: usize, b5: usize, o: usize) -> (usize, usize, usize, usize, usize) {
+pub(crate) fn orbit_params(n: usize, b5: usize, o: usize) -> (usize, usize, usize, usize, usize) {
     let (half, two_n) = (n / 2, 2 * n);
     let (a, k) = (o / half, o % half);
     let g = if a == 0 { pow5(k, two_n) } else { two_n - pow5(k, two_n) };
@@ -1576,7 +1576,7 @@ impl<'r> C127CtCt<'r> {
     /// step: switch `sigma_G^{-1}(p_g) sigma_b(s)` to `s` (`v_0` stays modulo `Q P`, `v_1` goes down by `ModDown`).
     /// Giant step: `sigma_G(v_0) + P sigma_G(v_1) sigma_G(s)`, switching `sigma_G(v_1)` with `sigma_G`.
     /// All orbit noise is a multiple of `t n`, so reassembling (`n Pi_g` is integral) leaves a multiple of `t`.
-    fn untwist_s_z(&self, c: &[Vec<u64>], u: &mut QpPair) {
+    pub(crate) fn untwist_s_z(&self, c: &[Vec<u64>], u: &mut QpPair) {
         let ring = self.ring;
         let gk = self.keys.galois.as_ref().expect("orbit keys");
         let (n, rl, b5) = (ring.n, ring.rlen(), gk.b5);

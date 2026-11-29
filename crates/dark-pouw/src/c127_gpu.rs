@@ -23,7 +23,7 @@
 //! A device vector ([`DVec`]) is one RNS component of one ring element (or of an `RVec`), in the CPU layout.
 //! Each has its own allocation: the driver used for the measurements caps a single allocation at 2 GiB.
 
-use crate::c127_ctct_lora::{C127CtCt, C127Ring, KeyShape, KsKey, RVecCt, Shape, DEG_W, L, OUT, Q_OUT, RNS_PRIMES, TRACE_STEPS};
+use crate::c127_ctct_lora::{orbit_params, C127CtCt, C127Ring, GaloisKeys, KeyShape, KsKey, RVecCt, RelinMode, Shape, DEG_W, L, OUT, Q_OUT, RNS_PRIMES, TRACE_STEPS};
 use crate::vulkan_ffi::{BatchTimes, GpuBuffer, PipeId, VkCompute};
 use crate::xof::ds;
 use std::collections::BTreeMap;
@@ -42,6 +42,7 @@ const SPV_GEMM: &[u8] = include_bytes!("../shaders/fhe/gemm.spv");
 const SPV_EXTRACT: &[u8] = include_bytes!("../shaders/fhe/extract.spv");
 const SPV_KS_IP_R: &[u8] = include_bytes!("../shaders/fhe/ks_ip_r.spv");
 const SPV_OUT_SWITCH: &[u8] = include_bytes!("../shaders/fhe/out_switch.spv");
+const SPV_BSGS: &[u8] = include_bytes!("../shaders/fhe/bsgs.spv");
 
 /// Offsets inside one prime's table block (`shaders/fhe/common.glsl`).
 const TAB_NINV: usize = 3;
@@ -198,6 +199,7 @@ pub struct GpuFhe<'r> {
     p_extract: PipeId,
     p_ip_r: PipeId,
     p_out: PipeId,
+    p_bsgs: PipeId,
     /// Freed device vectors by length, reused by [`Self::alloc`].
     pool: BTreeMap<usize, Vec<DVec>>,
     /// Rows of `n` points per key inner-product tile (XOF expansion followed by the inner product on the
@@ -211,6 +213,8 @@ pub struct GpuFhe<'r> {
     /// Scratch for the expanded `a` tiles of the two digits.
     a_tile: Option<[DVec; 2]>,
     pub prof: Profile,
+    /// Bytes written host to device since creation.
+    pub uploaded_bytes: u64,
 }
 
 impl<'r> GpuFhe<'r> {
@@ -224,16 +228,17 @@ impl<'r> GpuFhe<'r> {
         let p_slot = vk.add_pipeline(&spv_words(SPV_SLOT), 2, 24)?;
         let p_pw = vk.add_pipeline(&spv_words(SPV_POINTWISE), 3, 40)?;
         let p_ip = vk.add_pipeline(&spv_words(SPV_KS_IP), 9, 24)?;
-        let p_xof = vk.add_pipeline(&spv_words(SPV_XOF_A), 1, 104)?;
+        let p_xof = vk.add_pipeline(&spv_words(SPV_XOF_A), 1, 112)?;
         let p_gather = vk.add_pipeline(&spv_words(SPV_GATHER), 2, 24)?;
         let p_gemm = vk.add_pipeline(&spv_words(SPV_GEMM), 7, 28)?;
         let p_extract = vk.add_pipeline(&spv_words(SPV_EXTRACT), 2, 16)?;
-        let p_ip_r = vk.add_pipeline(&spv_words(SPV_KS_IP_R), 9, 28)?;
+        let p_ip_r = vk.add_pipeline(&spv_words(SPV_KS_IP_R), 10, 32)?;
         let p_out = vk.add_pipeline(&spv_words(SPV_OUT_SWITCH), 4, 96)?;
+        let p_bsgs = vk.add_pipeline(&spv_words(SPV_BSGS), 4, 32)?;
         let t = tables(ring);
         let tab = vk.alloc(8 * t.len() as u64)?;
         vk.upload(&tab, as_bytes(&t))?;
-        Ok(Self { vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, p_extract, p_ip_r, p_out, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default() })
+        Ok(Self { vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, p_extract, p_ip_r, p_out, p_bsgs, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default(), uploaded_bytes: 0 })
     }
 
     /// Records a dispatch's time under `label`: its submit-to-fence time, or (inside a batch) a slot that
@@ -324,6 +329,7 @@ impl<'r> GpuFhe<'r> {
 
     pub fn write(&mut self, v: &DVec, data: &[u64]) -> Result<(), String> {
         assert_eq!(data.len(), v.len);
+        self.uploaded_bytes += 8 * data.len() as u64;
         let t0 = Instant::now();
         self.vk.upload(&v.buf, as_bytes(data))?;
         self.prof.add("upload", t0.elapsed().as_secs_f64() * 1e3);
@@ -677,12 +683,18 @@ impl<'r> GpuFhe<'r> {
     /// Rows `row0 .. row0 + rows` of the `a` half of `(digit i, prime j)` into `out[..rows * n]`
     /// (`KsKey::a_rows`).
     pub fn expand_a(&mut self, seed: &crate::xof::Digest, i: usize, j: usize, row0: usize, rows: usize, out: &DVec) -> Result<(), String> {
+        self.expand_a_at(seed, i, j, row0, rows, out, 0)
+    }
+
+    /// [`Self::expand_a`] writing from word `obase` of `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn expand_a_at(&mut self, seed: &crate::xof::Digest, i: usize, j: usize, row0: usize, rows: usize, out: &DVec, obase: usize) -> Result<(), String> {
         let n = self.ring.n;
-        assert!(rows * n <= out.len);
+        assert!(obase + rows * n <= out.len);
         let p = self.ring.pr[j].p;
         let (gx, groups) = Self::grid(rows, 64);
         let push = Push::default()
-            .u32s(&[n as u32, rows as u32, row0 as u32, gx])
+            .u32s(&[n as u32, rows as u32, row0 as u32, gx, obase as u32, 0])
             .u64s(&[p, p.next_power_of_two().wrapping_sub(1)])
             .u64s(&Self::xof_template(seed, i, j));
         let ms = self.vk.run(self.p_xof, &[&out.buf], &push.0, groups)?;
@@ -759,18 +771,24 @@ impl<'r> GpuFhe<'r> {
 
     /// `u` modulo `Q P` with `u_0 + u_1 s_X = P (c_2 s_Z + c_3 s_X s_Z) + t N` (`C127CtCt::relin_accumulate`,
     /// `RelinMode::HybridR2`).
-    pub fn relin_accumulate(&mut self, c2: &[DVec], c3: &[DVec], k_z: &DevKey, k_xz: &DevKey) -> Result<DevQp, String> {
+    pub fn relin_accumulate<'k>(&mut self, c2: &[DVec], c3: &[DVec], k_z: impl Into<SzKey<'k>>, k_xz: &DevKey) -> Result<DevQp, String> {
         let u = self.alloc_qp(self.ring.r2len())?;
-        for (idx, (c, key)) in [(c2, k_z), (c3, k_xz)].into_iter().enumerate() {
-            let digits = self.mod_up(c, Shape::R2)?;
-            self.ks_acc_r2key(c, &digits, key, &u, idx == 0)?;
-            self.free_digits(digits);
+        match k_z.into() {
+            SzKey::Hybrid(kz) => {
+                let digits = self.mod_up(c2, Shape::R2)?;
+                self.ks_acc_r2key(c2, &digits, kz, &u, true)?;
+                self.free_digits(digits);
+            }
+            SzKey::Galois(gk) => self.untwist_s_z(c2, gk, &u)?,
         }
+        let digits = self.mod_up(c3, Shape::R2)?;
+        self.ks_acc_r2key(c3, &digits, k_xz, &u, false)?;
+        self.free_digits(digits);
         Ok(u)
     }
 
     /// `(c_0, c_1) += ModDown(relin_accumulate(c_2, c_3))` in place (`C127CtCt::relinearize`, `HybridR2`).
-    pub fn relinearize(&mut self, c: &[Vec<DVec>; 4], k_z: &DevKey, k_xz: &DevKey, t: u64) -> Result<(), String> {
+    pub fn relinearize<'k>(&mut self, c: &[Vec<DVec>; 4], k_z: impl Into<SzKey<'k>>, k_xz: &DevKey, t: u64) -> Result<(), String> {
         let u = self.relin_accumulate(&c[2], &c[3], k_z, k_xz)?;
         let ks = self.mod_down_pair(u, Shape::R2, t)?;
         for (comp, kc) in ks.into_iter().enumerate() {
@@ -878,9 +896,60 @@ pub struct DevRKey {
     a: Vec<Vec<DVec>>,
 }
 
-/// Every evaluation key of the `HybridR2` LoRA forward pass.
+/// Several `R`-sized keys back to back (key `k` at word `k 18 n` of each `(digit, prime)` half), for the
+/// per-orbit keys of [`RelinMode::GaloisBsgs`].
+pub struct DevRKeys {
+    keys: DevRKey,
+}
+
+/// The orbit keys and index tables of [`RelinMode::GaloisBsgs`] on the device.
+pub struct DevGalois {
+    baby: DevRKeys,
+    giant: DevRKeys,
+    /// Per orbit: baby key index; giant key index or `u32::MAX` (no giant step).
+    kidx_baby: DVec,
+    kidx_giant: DVec,
+    /// Per prime `j < L`: gather table `x' n + z_g(x')`, by `o n + x`.
+    gather: Vec<DVec>,
+    /// Per prime `j <= L`: `(X -> X^G)` index of `x` for orbit `o`'s giant element, by `o n + x`.
+    perm_giant: Vec<DVec>,
+    /// Per prime `j <= L`: the orbit of the point `(x, z)`, by `x n + z`.
+    orbit_of: Vec<DVec>,
+    /// The plaintext modulus the keys were made for (orbit noise is a multiple of `t n`).
+    t: u64,
+}
+
+/// The key that switches `c_2 s_Z` back to `s_X`.
+pub enum DevSz {
+    Hybrid(DevKey),
+    Galois(DevGalois),
+}
+
+/// A borrowed [`DevSz`] (an `R2` key converts into the `HybridR2` case).
+#[derive(Clone, Copy)]
+pub enum SzKey<'a> {
+    Hybrid(&'a DevKey),
+    Galois(&'a DevGalois),
+}
+
+impl<'a> From<&'a DevKey> for SzKey<'a> {
+    fn from(k: &'a DevKey) -> Self {
+        SzKey::Hybrid(k)
+    }
+}
+
+impl<'a> From<&'a DevSz> for SzKey<'a> {
+    fn from(k: &'a DevSz) -> Self {
+        match k {
+            DevSz::Hybrid(k) => SzKey::Hybrid(k),
+            DevSz::Galois(g) => SzKey::Galois(g),
+        }
+    }
+}
+
+/// Every evaluation key of the LoRA forward pass.
 pub struct DevKeys {
-    pub k_z: DevKey,
+    pub k_z: DevSz,
     pub k_xz: DevKey,
     /// `sigma^j` for `j` in `TRACE_STEPS`.
     pub k_sigma: Vec<DevRKey>,
@@ -905,16 +974,23 @@ impl GpuFhe<'_> {
         Ok(DevRKey { b, a })
     }
 
-    /// All keys of `fhe` (`RelinMode::HybridR2`); `resident_a` as in [`Self::upload_key`].
+    /// All keys of `fhe`, either relinearization mode; `resident_a` as in [`Self::upload_key`] (orbit and
+    /// trace keys are `R`-sized and always resident).
     pub fn upload_keys(&mut self, fhe: &C127CtCt, resident_a: bool) -> Result<DevKeys, String> {
-        let k_z = self.upload_key(fhe.keys.k_z.as_ref().ok_or("the device path needs HybridR2 keys")?, resident_a)?;
+        let k_z = match fhe.mode {
+            RelinMode::HybridR2 => DevSz::Hybrid(self.upload_key(fhe.keys.k_z.as_ref().ok_or("HybridR2 without an s_Z key")?, resident_a)?),
+            RelinMode::GaloisBsgs => DevSz::Galois(self.upload_galois(fhe.keys.galois.as_ref().ok_or("GaloisBsgs without orbit keys")?, fhe.t())?),
+        };
         let k_xz = self.upload_key(&fhe.keys.k_xz, resident_a)?;
         let k_sigma = fhe.keys.k_sigma.iter().map(|k| self.upload_rkey(k)).collect::<Result<_, _>>()?;
         Ok(DevKeys { k_z, k_xz, k_sigma })
     }
 
     pub fn free_keys(&mut self, keys: DevKeys) {
-        self.free_key(keys.k_z);
+        match keys.k_z {
+            DevSz::Hybrid(k) => self.free_key(k),
+            DevSz::Galois(g) => self.free_galois(g),
+        }
         self.free_key(keys.k_xz);
         for k in keys.k_sigma {
             k.b.into_iter().chain(k.a).flatten().for_each(|v| self.free(v));
@@ -925,15 +1001,23 @@ impl GpuFhe<'_> {
     /// element); `c1` is the polynomial the digits were taken from.
     #[allow(clippy::too_many_arguments)]
     fn ks_acc_rkey(&mut self, c1: &[DVec], digits: &[Vec<Option<DVec>>], rot: usize, key: &DevRKey, u: &DevQp, first: bool) -> Result<(), String> {
+        self.ks_acc_rkey_ex(c1, digits, rot, key, None, u, first)
+    }
+
+    /// [`Self::ks_acc_rkey`]; with `kidx`, element `blk` uses key `kidx[blk]` of the concatenated keys in `key`
+    /// (`u32::MAX` skips the element).
+    #[allow(clippy::too_many_arguments)]
+    fn ks_acc_rkey_ex(&mut self, c1: &[DVec], digits: &[Vec<Option<DVec>>], rot: usize, key: &DevRKey, kidx: Option<&DVec>, u: &DevQp, first: bool) -> Result<(), String> {
         let n = self.ring.n;
         let count = c1[0].len;
         let (gx, groups) = Self::grid(count, 64);
         for j in 0..=L {
             let dig = |i: usize| digits[i][j].as_ref().unwrap_or(&c1[i]);
-            let push = Push::default().u32s(&[count as u32, gx, self.pb(j), n as u32, (rot % DEG_W) as u32, first as u32, 0]);
+            let push = Push::default().u32s(&[count as u32, gx, self.pb(j), n as u32, (rot % DEG_W) as u32, first as u32, 0, kidx.is_some() as u32]);
+            let kb = kidx.map_or(&self.tab, |k| &k.buf);
             let bufs = [
                 &dig(0).buf, &dig(1).buf, &key.b[0][j].buf, &key.b[1][j].buf, &key.a[0][j].buf, &key.a[1][j].buf, &u[0][j].buf, &u[1][j].buf,
-                &self.tab,
+                &self.tab, kb,
             ];
             let ms = self.vk.run(self.p_ip_r, &bufs, &push.0, groups)?;
             self.note("ks_ip_r", ms);
@@ -944,9 +1028,9 @@ impl GpuFhe<'_> {
     /// `dst += sigma^rot(src)` modulo prime `j` on `R` elements (slot planes rotated left by `rot`).
     fn rot_add(&mut self, j: usize, dst: &DVec, src: &DVec, rot: usize) -> Result<(), String> {
         let (gx, groups) = Self::grid(dst.len, 64);
-        let push = Push::default().u32s(&[dst.len as u32, gx, self.pb(j), self.ring.n as u32, (rot % DEG_W) as u32, 0, 1]);
+        let push = Push::default().u32s(&[dst.len as u32, gx, self.pb(j), self.ring.n as u32, (rot % DEG_W) as u32, 0, 1, 0]);
         // Mode 1 reads binding 0 and updates binding 6; the others only need to be valid buffers.
-        let bufs = [&src.buf, &src.buf, &src.buf, &src.buf, &src.buf, &src.buf, &dst.buf, &src.buf, &self.tab];
+        let bufs = [&src.buf, &src.buf, &src.buf, &src.buf, &src.buf, &src.buf, &dst.buf, &src.buf, &self.tab, &self.tab];
         let ms = self.vk.run(self.p_ip_r, &bufs, &push.0, groups)?;
         self.note("rot_add", ms);
         Ok(())
@@ -1101,6 +1185,161 @@ impl GpuFhe<'_> {
         let tc = self.tensor(&traced, ct_b)?;
         self.free_rvec(traced);
         self.relin_switch_out(tc, keys, t)
+    }
+}
+
+impl GpuFhe<'_> {
+    /// `u32` words on the device (packed two per 64-bit word).
+    fn upload_u32(&mut self, v: &[u32]) -> Result<DVec, String> {
+        let words: Vec<u64> = v.chunks(2).map(|c| c[0] as u64 | (c.get(1).copied().unwrap_or(0) as u64) << 32).collect();
+        self.upload(&words)
+    }
+
+    /// `R`-sized keys concatenated: `b` halves uploaded, `a` halves expanded on the device.
+    fn upload_rkeys(&mut self, keys: &[KsKey]) -> Result<DevRKeys, String> {
+        let rl = self.ring.rlen();
+        let total = keys.len().max(1) * rl;
+        let (mut b, mut a) = (Vec::with_capacity(L), Vec::with_capacity(L));
+        for i in 0..L {
+            let (mut rb, mut ra) = (Vec::with_capacity(L + 1), Vec::with_capacity(L + 1));
+            for j in 0..=L {
+                let mut host = vec![0u64; total];
+                for (k, key) in keys.iter().enumerate() {
+                    assert_eq!(key.shape, KeyShape::R);
+                    host[k * rl..(k + 1) * rl].copy_from_slice(&key.b[i][j]);
+                }
+                rb.push(self.upload(&host)?);
+                let av = self.alloc(total)?;
+                for (k, key) in keys.iter().enumerate() {
+                    self.expand_a_at(&key.seed_a, i, j, 0, DEG_W, &av, k * rl)?;
+                }
+                ra.push(av);
+            }
+            b.push(rb);
+            a.push(ra);
+        }
+        Ok(DevRKeys { keys: DevRKey { b, a } })
+    }
+
+    /// Orbit keys and the index tables of the untwist for every prime.
+    pub fn upload_galois(&mut self, gk: &GaloisKeys, t: u64) -> Result<DevGalois, String> {
+        let ring = self.ring;
+        let n = ring.n;
+        let orbits: Vec<_> = (0..n).map(|o| orbit_params(n, gk.b5, o)).collect();
+        let baby = self.upload_rkeys(&gk.baby)?;
+        let giant = self.upload_rkeys(&gk.giant)?;
+        let kb: Vec<u32> = orbits.iter().map(|o| o.1 as u32).collect();
+        let kg: Vec<u32> = orbits.iter().map(|o| o.2.checked_sub(1).map_or(u32::MAX, |m| m as u32)).collect();
+        let (kidx_baby, kidx_giant) = (self.upload_u32(&kb)?, self.upload_u32(&kg)?);
+        let (mut gather, mut perm_giant, mut orbit_of) = (Vec::new(), Vec::new(), Vec::new());
+        for j in 0..=L {
+            if j < L {
+                let mut t = vec![0u32; n * n];
+                for (o, &(g, _, _, _, ginv)) in orbits.iter().enumerate() {
+                    for x in 0..n {
+                        let xp = ring.galois_index(j, ginv, x);
+                        t[o * n + x] = (xp * n + ring.galois_index(j, g, xp)) as u32;
+                    }
+                }
+                gather.push(self.upload_u32(&t)?);
+            }
+            let mut pg = vec![0u32; n * n];
+            let mut ob = vec![u32::MAX; n * n];
+            for (o, &(g, _, _, big, _)) in orbits.iter().enumerate() {
+                for x in 0..n {
+                    pg[o * n + x] = ring.galois_index(j, big, x) as u32;
+                    let z = ring.galois_index(j, g, x);
+                    assert_eq!(ob[x * n + z], u32::MAX, "two orbits through one point");
+                    ob[x * n + z] = o as u32;
+                }
+            }
+            assert!(ob.iter().all(|&o| o != u32::MAX), "the orbits cover R2");
+            perm_giant.push(self.upload_u32(&pg)?);
+            orbit_of.push(self.upload_u32(&ob)?);
+        }
+        Ok(DevGalois { baby, giant, kidx_baby, kidx_giant, gather, perm_giant, orbit_of, t })
+    }
+
+    fn free_galois(&mut self, g: DevGalois) {
+        for k in [g.baby, g.giant] {
+            k.keys.b.into_iter().chain(k.keys.a).flatten().for_each(|v| self.free(v));
+        }
+        for v in [g.kidx_baby, g.kidx_giant].into_iter().chain(g.gather).chain(g.perm_giant).chain(g.orbit_of) {
+            self.free(v);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bsgs(&mut self, op: u32, a: &DVec, b: &DVec, idx: &DVec, j: usize, count: usize, first: bool, k: u64) -> Result<(), String> {
+        let (gx, groups) = Self::grid(count, 64);
+        let push = Push::default().u32s(&[op, count as u32, gx, self.ring.n as u32, self.pb(j), first as u32]).u64s(&[k]);
+        let ms = self.vk.run(self.p_bsgs, &[&a.buf, &b.buf, &idx.buf, &self.tab], &push.0, groups)?;
+        self.note("bsgs_index", ms);
+        Ok(())
+    }
+
+    /// The Galois-orbit untwist of `c s_Z` written into `u` (`C127CtCt::untwist_s_z`; `u` is overwritten, not
+    /// added to): gather each orbit's `R` element, baby-step key switch, `ModDown` of the second component by
+    /// `t n`, giant-step automorphism and key switch, scatter back to `R2`.
+    pub fn untwist_s_z(&mut self, c: &[DVec], gk: &DevGalois, u: &DevQp) -> Result<(), String> {
+        let ring = self.ring;
+        let (n, rl) = (ring.n, ring.rlen());
+        let shape = Shape::RVec(n);
+        let len = n * rl;
+        // Gather sigma_G^{-1}(p_g) for every orbit.
+        let gathered: Vec<DVec> = (0..L).map(|_| self.alloc(len)).collect::<Result<_, _>>()?;
+        for j in 0..L {
+            self.bsgs(0, &c[j], &gathered[j], &gk.gather[j], j, len, false, 0)?;
+        }
+        // Baby step.
+        let digits = self.mod_up(&gathered, shape)?;
+        let v = self.alloc_qp(len)?;
+        self.ks_acc_rkey_ex(&gathered, &digits, 0, &gk.baby.keys, Some(&gk.kidx_baby), &v, true)?;
+        self.free_digits(digits);
+        gathered.into_iter().for_each(|d| self.free(d));
+        let [v0, v1] = v;
+        let v1m = self.mod_down(v1, shape, ring.n as u64 * gk.t)?;
+        // Giant step: w_0 = sigma_G(v_0), h = sigma_G(v_1 / P); orbits without a giant step move h P into w_1.
+        let mut w0 = Vec::with_capacity(L + 1);
+        for (j, v) in v0.into_iter().enumerate() {
+            let o = self.alloc(len)?;
+            self.bsgs(1, &v, &o, &gk.perm_giant[j], j, len, false, 0)?;
+            self.free(v);
+            w0.push(o);
+        }
+        let mut h = Vec::with_capacity(L);
+        for (j, v) in v1m.into_iter().enumerate() {
+            let o = self.alloc(len)?;
+            self.bsgs(1, &v, &o, &gk.perm_giant[j], j, len, false, 0)?;
+            self.free(v);
+            h.push(o);
+        }
+        let mut w1 = Vec::with_capacity(L + 1);
+        for j in 0..=L {
+            let o = self.alloc(len)?;
+            if j < L {
+                let pm = ring.pr[j].ctx().to_mont(RNS_PRIMES[L] % ring.pr[j].p);
+                self.bsgs(2, &h[j], &o, &gk.kidx_giant, j, len, false, pm)?;
+            } else {
+                // Modulo P, w_1 starts at zero (P h vanishes there).
+                self.bsgs(4, &o, &o, &gk.kidx_giant, j, len, false, 0)?;
+            }
+            w1.push(o);
+        }
+        let w: DevQp = [w0, w1];
+        let digits = self.mod_up(&h, shape)?;
+        self.ks_acc_rkey_ex(&h, &digits, 0, &gk.giant.keys, Some(&gk.kidx_giant), &w, false)?;
+        self.free_digits(digits);
+        h.into_iter().for_each(|d| self.free(d));
+        // Scatter each orbit's R element back to its points of R2.
+        for (uc, wc) in u.iter().zip(&w) {
+            for j in 0..=L {
+                self.bsgs(3, &uc[j], &wc[j], &gk.orbit_of[j], j, ring.r2len(), true, 0)?;
+            }
+        }
+        let [w0, w1] = w;
+        w0.into_iter().chain(w1).for_each(|d| self.free(d));
+        Ok(())
     }
 }
 
@@ -1265,10 +1504,10 @@ pub mod gate {
         pub tc: TensorCt,
     }
 
-    pub fn fixture(ring: &C127Ring, k1: usize, rank: usize) -> Fixture<'_> {
+    pub fn fixture(ring: &C127Ring, k1: usize, rank: usize, mode: RelinMode) -> Fixture<'_> {
         let n = ring.n;
         let seeds = SeedSource::FixedForBenchmark(b"c127-gpu-gate");
-        let fhe = C127CtCt::keygen(ring, T_PRIMES[0], RelinMode::HybridR2, &seeds);
+        let fhe = C127CtCt::keygen(ring, T_PRIMES[0], mode, &seeds);
         let sh = LoraShape::new(n, n, 18 * k1, rank.min(n), 18 * n);
         let mut st = 1u64;
         let mut gen = |len: usize| -> Vec<i8> {
@@ -1326,6 +1565,66 @@ pub mod gate {
         free_all(g, c.into_iter().flatten());
         g.free_rvec(dx);
         g.free_rvec(da);
+        Ok(())
+    }
+
+    /// `RelinMode::GaloisBsgs`: the orbit untwist, `relin_accumulate` and `relinearize` against the CPU on a real
+    /// tensor ciphertext. Tooth: one coefficient of one baby-step key off by one.
+    pub fn galois(g: &mut GpuFhe, fhe: &C127CtCt, tc: &TensorCt, rep: &mut Report) -> Result<(), String> {
+        let ring = g.ring;
+        assert_eq!(fhe.mode, RelinMode::GaloisBsgs);
+        let keys = g.upload_keys(fhe, true)?;
+        let DevSz::Galois(gk) = &keys.k_z else { unreachable!() };
+        let c2 = upload_rns(g, &tc.c[2])?;
+        let mut cpu_u = fhe.zero_qp(Shape::R2);
+        fhe.untwist_s_z(&tc.c[2], &mut cpu_u);
+        let u = g.alloc_qp(ring.r2len())?;
+        g.untwist_s_z(&c2, gk, &u)?;
+        for comp in 0..2 {
+            for j in 0..=L {
+                rep.check(format!("untwist_s_z u{comp} prime {j}"), &g.download(&u[comp][j])?, &cpu_u[comp][j]);
+            }
+        }
+        let [u0, u1] = u;
+        free_all(g, u0.into_iter().chain(u1));
+        let c3 = upload_rns(g, &tc.c[3])?;
+        let cpu_acc = fhe.relin_accumulate(&tc.c[2], &tc.c[3]);
+        let u = g.batched(|g| g.relin_accumulate(&c2, &c3, &keys.k_z, &keys.k_xz))?;
+        for comp in 0..2 {
+            for j in 0..=L {
+                rep.check(format!("relin_accumulate (GaloisBsgs) u{comp} prime {j}"), &g.download(&u[comp][j])?, &cpu_acc[comp][j]);
+            }
+        }
+        let [u0, u1] = u;
+        free_all(g, u0.into_iter().chain(u1));
+        let cpu_relin = fhe.relinearize(TensorCt { c: tc.c.clone() });
+        let c: [Vec<DVec>; 4] = [upload_rns(g, &tc.c[0])?, upload_rns(g, &tc.c[1])?, c2, c3];
+        g.batched(|g| g.relinearize(&c, &keys.k_z, &keys.k_xz, fhe.t()))?;
+        for comp in 0..2 {
+            for j in 0..L {
+                rep.check(format!("relinearize (GaloisBsgs) d{comp} prime {j}"), &g.download(&c[comp][j])?, &cpu_relin.d[comp][j]);
+            }
+        }
+        // Tooth: baby key 3, digit 1, prime 0, one coefficient of the b half off by one.
+        let rl = ring.rlen();
+        let host = &fhe.keys.galois.as_ref().unwrap().baby;
+        let ki = 3.min(host.len() - 1);
+        let mut bad: Vec<u64> = host.iter().flat_map(|k| k.b[1][0].iter().copied()).collect();
+        let pos = ki * rl + rl / 2;
+        bad[pos] = if bad[pos] == 0 { 1 } else { bad[pos] - 1 };
+        g.write(&gk.baby.keys.b[1][0], &bad)?;
+        let u = g.batched(|g| g.relin_accumulate(&c[2], &c[3], &keys.k_z, &keys.k_xz))?;
+        let mut mism = 0;
+        for comp in 0..2 {
+            for j in 0..=L {
+                mism += diff(&g.download(&u[comp][j])?, &cpu_acc[comp][j]);
+            }
+        }
+        rep.tooth("wrong baby-step orbit key (key 3, digit 1, prime 0, one coefficient off by one)", mism);
+        let [u0, u1] = u;
+        free_all(g, u0.into_iter().chain(u1));
+        free_all(g, c.into_iter().flatten());
+        g.free_keys(keys);
         Ok(())
     }
 
@@ -1688,10 +1987,11 @@ pub mod bench {
         };
         g.prof = Profile::default();
         let t0 = Instant::now();
+        let up0 = g.uploaded_bytes;
         let keys = g.upload_keys(fhe, true)?;
         let key_ms = t0.elapsed().as_secs_f64() * 1e3;
         let kern: Vec<_> = g.prof.0.iter().map(|(k, v)| (*k, v.0, v.1)).collect();
-        let key_bytes = (2 * L * (L + 1) * ring.r2len() + 5 * L * (L + 1) * ring.rlen()) * 8;
+        let key_bytes = (g.uploaded_bytes - up0) as usize;
         push("upload all evaluation-key b halves, expand a halves on the device (once per key set)", None, Some((key_ms, kern)), Some(key_bytes));
         let ct_bytes = |ct: &RVecCt| 2 * L * ct.k * ring.rlen() * 8;
         let up = best_gpu(g, reps, |g| {
