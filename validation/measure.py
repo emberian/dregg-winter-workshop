@@ -13,7 +13,9 @@ ROOT = Path(__file__).resolve().parent
 BINARY = ROOT / "target/release/run_scaling_suite"
 # HFHSS_CASES=headline measures only the rows that README and the notes quote; the full sweep is the default.
 SUBSET = os.getenv("HFHSS_CASES", "full")
-RESULT = ROOT / ("results/scaling_hbox.json" if SUBSET == "full" else f"results/validation_{SUBSET}_hbox.json")
+# HFHSS_BOX names the machine in the result file. The original sweep ran on hbox (i9-12900) and keeps its checks.
+BOX = os.getenv("HFHSS_BOX", "hbox")
+RESULT = ROOT / ("results/scaling_hbox.json" if (SUBSET, BOX) == ("full", "hbox") else f"results/validation_{SUBSET}_{BOX}.json")
 GROUP = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().strip().split("::")[1][1:]
 HZ = os.sysconf("SC_CLK_TCK")
 SAMPLES = 101
@@ -141,8 +143,16 @@ def save(result):
 def main():
     cpu = next(l.split(":")[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines() if l.startswith("model name"))
     compiler = subprocess.check_output(["rustc", "+1.99.1", "-V"], text=True).strip()
-    if "i9-12900" not in cpu or os.sched_getaffinity(0) != set(range(22)) or (GROUP / "memory.max").read_text().strip() != str(8 << 30):
-        raise SystemExit("Expected the i9-12900 build scope with CPUs 0-21 and an 8 GiB cap")
+    cpus = sorted(os.sched_getaffinity(0))
+    mem_max = (GROUP / "memory.max").read_text().strip()
+    if BOX == "hbox":
+        if "i9-12900" not in cpu or cpus != list(range(22)) or mem_max != str(8 << 30):
+            raise SystemExit("Expected the i9-12900 build scope with CPUs 0-21 and an 8 GiB cap")
+    elif not set(range(22)) <= set(cpus) or mem_max == "max":
+        raise SystemExit("Expected CPUs 0-21 in the affinity mask and a finite cgroup memory cap")
+    rustflags = os.getenv("RUSTFLAGS", "")
+    if "target-cpu=native" not in rustflags:
+        raise SystemExit("Timing runs need the binaries built with RUSTFLAGS='-C target-cpu=native' (export it here too)")
     disk = subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE", "-T", os.getenv("HFHSS_WAL_DIR", "/var/tmp")], text=True).strip()
     if disk != "ext4":
         raise SystemExit("Expected disk-backed ext4 for the WAL")
@@ -154,8 +164,8 @@ def main():
             raise SystemExit("Existing capture belongs to a different build")
     else:
         live = json.loads(subprocess.check_output([BINARY, "validate"]))
-        result = dict(cpu=cpu, compiler=compiler, kernel=platform.release(), wal_filesystem=disk,
-                      memory_limit_bytes=8 << 30, executable_and_driver_sha256=digest, case_set=SUBSET,
+        result = dict(box=BOX, cpu=cpu, cpus=len(os.sched_getaffinity(0)), compiler=compiler, rustflags=rustflags,
+                      kernel=platform.release(), wal_filesystem=disk, memory_limit_bytes=int(mem_max), executable_and_driver_sha256=digest, case_set=SUBSET,
                       requested_cases=len(jobs), validation=live, rows=[])
         save(result)
     for case in jobs:
