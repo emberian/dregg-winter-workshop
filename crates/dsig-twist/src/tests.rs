@@ -360,3 +360,17 @@ mod committed {
         assert!(verify_committed(&params, &init, stale_commitment.commitment(), &spliced, target).is_err());
     }
 }
+
+/// Pins the transcript and message format: a change here changes every proof.
+#[test]
+fn proof_bytes_are_pinned() {
+    let params = TwistParams::with_digits(5, 4, vec![2, 1, 2]).unwrap();
+    let init = random_init(&params, 12);
+    let (w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 13)).unwrap();
+    let (proof, _) = prove(&params, &init, &w, &mut BinTranscript::new(b"test")).unwrap();
+    // FNV-1a over the proof bytes.
+    let digest = proof.to_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
+    assert_eq!(digest, PINNED_PROOF_DIGEST, "digest {digest:#018x}");
+}
+
+const PINNED_PROOF_DIGEST: u64 = 0x84c1_0783_881e_62c3;
