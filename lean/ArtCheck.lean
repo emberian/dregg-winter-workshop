@@ -1,14 +1,20 @@
 import PanZk.OpenTheory.Check
+import PanZk.OpenTheory.Link
 
 open PanZk.OpenTheory
 
-/-- Replay OpenTheory articles and print the theorems they export. -/
+/-- Replay OpenTheory articles and print the theorems they export. With
+`--link`, also link them in the order given (see `PanZk.OpenTheory.Link`)
+and list every axiom no earlier article exports. -/
 def main (args : List String) : IO UInt32 := do
-  if args.isEmpty then
-    IO.eprintln "usage: panzk-art FILE..."
+  let link := args.contains "--link"
+  let files := args.filter (· != "--link")
+  if files.isEmpty then
+    IO.eprintln "usage: panzk-art [--link] FILE..."
     return 2
   let mut failed := false
-  for path in args do
+  let mut reports : Array (String × Report) := #[]
+  for path in files do
     let text ← IO.FS.readFile path
     match checkText text with
     | .error e =>
@@ -16,11 +22,30 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln s!"FAIL {path}: {e}"
     | .ok r =>
       IO.println s!"OK {path} version={r.version} cmds={r.commands} exports={r.exports.length} stack={r.stackSize} terms={r.termCount} types={r.typeCount}"
-      let n := min 8 r.exports.length
-      for i in List.range n do
-        match r.exports[i]? with
-        | some th => IO.println s!"  [{i}] {ppThm th}"
-        | none => pure ()
-      if r.exports.length > 8 then
-        IO.println s!"  … {r.exports.length - 8} more"
+      if link then
+        reports := reports.push (path, r)
+      else
+        let n := min 8 r.exports.length
+        for i in List.range n do
+          match r.exports[i]? with
+          | some th => IO.println s!"  [{i}] {ppThm th}"
+          | none => pure ()
+        if r.exports.length > 8 then
+          IO.println s!"  … {r.exports.length - 8} more"
+  if link then
+    if failed then
+      IO.eprintln "LINK not attempted: an article failed to check"
+      return 1
+    match Link.linkReports reports.toList with
+    | .error e =>
+      IO.eprintln s!"LINK FAIL {e}"
+      return 1
+    | .ok ls =>
+      let mut total := 0
+      for a in ls do
+        IO.println s!"LINK {a.name} exports={a.exports} axioms={a.axioms} resolved={a.resolved} open={a.open_.length}"
+        total := total + a.open_.length
+        for ax in a.open_ do
+          IO.println s!"  open: {ppThm { hyps := ax.hyps, concl := ax.concl, axioms := [], defs := [] }}"
+      IO.println s!"LINK total open axioms: {total}"
   return if failed then 1 else 0
