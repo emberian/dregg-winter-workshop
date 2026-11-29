@@ -909,15 +909,16 @@ pub fn mine_and_settle5_on(ct: &Mlwe5Ct, w: &IntWeight, w_planes: &[Vec<u8>], pa
     let proof = prove_winning_tile(&job, &hdr, bt, at.0 as usize, at.1 as usize, at.2 as usize, at.3 as usize, at.4 as usize);
     let opening = WeightTree::from_job(&job).open(&proof);
     st.prove_tile_ms = tp.elapsed().as_secs_f64() * 1e3;
-    // The registry record comes from the weight planes alone, not from the job.
-    let registered = WeightTree::commit(d.k, d.n, TILE_R5, &primes, w_planes).record;
+    // The registry record comes from the weight itself (`w.residue_planes`), not from the caller's planes or the job.
+    let registered = WeightTree::commit(d.k, d.n, TILE_R5, &primes, &w.residue_planes(&primes)).record;
     let tv = Instant::now();
     let block = Block { template: tmpl, eta: hdr.eta, root: hdr.root, proof: proof.clone(), opening };
     let (parent_hash, parent_height) = match parent {
         Some(b) => (block_hash(b), Some(b.template.height)),
         None => (GENESIS_PARENT, None),
     };
-    assert!(verify_block(&parent_hash, parent_height, &block, &d, &job.primes, DigestMode::TurboShake256, &registered), "winning block rejected");
+    // `target` is the difficulty rule for this job's size (E[winners] = 4 per nonce over the five planes).
+    assert!(verify_block(&parent_hash, parent_height, target, &block, &d, &job.primes, DigestMode::TurboShake256, &registered), "winning block rejected");
     st.verify_tile_ms = tv.elapsed().as_secs_f64() * 1e3;
     st.proof_cbor_bytes = proof.to_deterministic_cbor().len();
 

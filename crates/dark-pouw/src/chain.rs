@@ -64,14 +64,18 @@ pub fn block_hash(b: &Block) -> Digest {
     h.digest()
 }
 
-/// `block` extends the block with hash `parent_hash` at height `parent_height`, its `sigma` is the template's, and its
-/// winning tile verifies against the template's target and the registered weight.
+/// `block` extends the block with hash `parent_hash` at height `parent_height`, carries the chain's `required_target`
+/// for that height (the difficulty rule is the caller's: the template only commits to it, it does not set it), its
+/// `sigma` is the template's, and its winning tile verifies at that target against the registered weight.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_block(
-    parent_hash: &Digest, parent_height: Option<u64>, block: &Block, d: &Dims, primes: &[Prime], dm: DigestMode,
-    weight: &RegisteredWeight,
+    parent_hash: &Digest, parent_height: Option<u64>, required_target: u64, block: &Block, d: &Dims, primes: &[Prime],
+    dm: DigestMode, weight: &RegisteredWeight,
 ) -> bool {
     let t = &block.template;
+    if t.target != required_target {
+        return false;
+    }
     let height_ok = match parent_height {
         Some(hp) => hp.checked_add(1) == Some(t.height),
         None => t.height == 0 && *parent_hash == GENESIS_PARENT,
@@ -138,18 +142,18 @@ mod tests {
         let tg = target(&d, primes.len());
         let g_t = BlockTemplate { prev_hash: GENESIS_PARENT, height: 0, target: tg, coinbase: [1; 32], tx_root: [2; 32] };
         let (g, _) = mine_block(&g_t, &job, &wt, dm);
-        assert!(verify_block(&GENESIS_PARENT, None, &g, &d, &primes, dm, &wt.record));
+        assert!(verify_block(&GENESIS_PARENT, None, tg, &g, &d, &primes, dm, &wt.record));
         let c_t = BlockTemplate::child_of(&g, [1; 32], [3; 32], tg);
         let (c, _) = mine_block(&c_t, &job, &wt, dm);
-        assert!(verify_block(&block_hash(&g), Some(0), &c, &d, &primes, dm, &wt.record));
+        assert!(verify_block(&block_hash(&g), Some(0), tg, &c, &d, &primes, dm, &wt.record));
         // Wrong parent hash, wrong height, genesis rules for a non-genesis block.
-        assert!(!verify_block(&[7; 32], Some(0), &c, &d, &primes, dm, &wt.record));
-        assert!(!verify_block(&block_hash(&g), Some(1), &c, &d, &primes, dm, &wt.record));
-        assert!(!verify_block(&block_hash(&g), None, &c, &d, &primes, dm, &wt.record));
+        assert!(!verify_block(&[7; 32], Some(0), tg, &c, &d, &primes, dm, &wt.record));
+        assert!(!verify_block(&block_hash(&g), Some(1), tg, &c, &d, &primes, dm, &wt.record));
+        assert!(!verify_block(&block_hash(&g), None, tg, &c, &d, &primes, dm, &wt.record));
         // Re-parenting the child's proof onto another block: sigma changes, the noised sub-tile no longer matches.
         let other_parent = Block { eta: g.eta + 1, ..g.clone() };
         let moved = Block { template: BlockTemplate { prev_hash: block_hash(&other_parent), ..c.template }, ..c.clone() };
-        assert!(!verify_block(&block_hash(&other_parent), Some(0), &moved, &d, &primes, dm, &wt.record));
+        assert!(!verify_block(&block_hash(&other_parent), Some(0), tg, &moved, &d, &primes, dm, &wt.record));
     }
 
     /// Pre-mining: work done before the parent exists, on a guessed parent hash, does not verify against the real one.
@@ -163,11 +167,13 @@ mod tests {
         let guess = BlockTemplate { prev_hash: [0xee; 32], height: 1, target: tg, coinbase: [1; 32], tx_root: [3; 32] };
         let (pre, _) = mine_block(&guess, &job, &wt, dm);
         let relabelled = Block { template: BlockTemplate { prev_hash: block_hash(&g), ..pre.template }, ..pre };
-        assert!(!verify_block(&block_hash(&g), Some(0), &relabelled, &d, &primes, dm, &wt.record));
+        assert!(!verify_block(&block_hash(&g), Some(0), tg, &relabelled, &d, &primes, dm, &wt.record));
     }
 
-    /// The target is part of `sigma`. Loosening it after mining (the old bench set `target = best + 1`) changes
-    /// `sigma`, so the proof fails; a verifier that takes the target from the miner, as that bench did, accepts it.
+    /// The target is part of `sigma`, and `verify_block` takes the required target from the chain's rule, not from the
+    /// block. A proof re-claimed under a tighter template fails (sigma changes); a block mined at a self-chosen loose
+    /// target fails against the chain's target. A verifier that takes the target from the miner (the old bench set
+    /// `target = best + 1`) accepts it.
     #[test]
     fn target_is_committed_before_mining() {
         let (d, primes, job, wt) = setup();
@@ -182,7 +188,9 @@ mod tests {
         let best = crate::pouw::single_ticket(&h, b.proof.t as usize, b.proof.i as usize, b.proof.l as usize, b.proof.j as usize, b.proof.su as usize, b.proof.sv as usize, &b.proof.m_sub, dm);
         assert!(verify_winning_tile(&h, &d, &primes, &b.proof, dm, best + 1), "an after-the-fact target accepts");
         let claimed = Block { template: g_t, ..b.clone() };
-        assert!(!verify_block(&GENESIS_PARENT, None, &claimed, &d, &primes, dm, &wt.record));
-        assert!(verify_block(&GENESIS_PARENT, None, &b, &d, &primes, dm, &wt.record), "the loose block itself is valid at its own target");
+        assert!(!verify_block(&GENESIS_PARENT, None, tight, &claimed, &d, &primes, dm, &wt.record));
+        // A miner may not choose its own difficulty: the loose block is rejected under the chain's tight target.
+        assert!(!verify_block(&GENESIS_PARENT, None, tight, &b, &d, &primes, dm, &wt.record), "a self-chosen target is rejected");
+        assert!(verify_block(&GENESIS_PARENT, None, u64::MAX, &b, &d, &primes, dm, &wt.record), "valid only where the rule says u64::MAX");
     }
 }
