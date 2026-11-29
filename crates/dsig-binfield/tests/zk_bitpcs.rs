@@ -70,6 +70,14 @@ fn points_that_do_not_hide_are_refused() {
         *c = BinExt::from_gf64(c.0[0]);
     }
     assert!(!blinding_spans(&z));
+    let state = zk_bitpcs::commit(&params, &words, || ext(&mut rng));
+    let v = mle_eval_bits(&words, &z);
+    assert_eq!(zk_bitpcs::open(state, &z, v, &mut BinTranscript::new(b"t")).err(), Some(ZkBitError::Blinding));
+    // And the prover refuses a value its table does not have.
+    let z = point(&mut rng);
+    let state = zk_bitpcs::commit(&params, &words, || ext(&mut rng));
+    let v = mle_eval_bits(&words, &z) + BinExt::ONE;
+    assert_eq!(zk_bitpcs::open(state, &z, v, &mut BinTranscript::new(b"t")).err(), Some(ZkBitError::Lanes));
 }
 
 /// Solve `Σ_y c_y e_y = target` over `GF(2)`; `None` if `target` is outside the span.

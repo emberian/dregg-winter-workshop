@@ -20,9 +20,11 @@
 //!
 //! **Checks.** Every blinding condition is decided at run time and failure rejects, so the
 //! unproved span bound costs completeness and never hiding: per segment-blinded claim, its
-//! blinding coordinate is nonzero and its span coordinates' `eq` values have `GF(2)`-rank 320;
-//! for the table-blinded claims and the lanes jointly, the joint rank condition of
-//! [`table_blinding_holds`].
+//! blinding coordinate is nonzero and its span coordinates' `eq` values have `GF(2)`-rank 320, and
+//! no two segment-blinded claims read the same region (a second evaluation of the same blinding
+//! bits would reveal a second linear view of the data under them); for the table-blinded claims
+//! and the lanes jointly, the joint rank condition of [`table_blinding_holds`]. The verifier
+//! accepts only the commitments bound before the first challenge.
 //!
 //! **What is not here.** Lean: the composition of the masked sumchecks' simulators
 //! (`Dsig.Crypto.ZkSumcheckChar2`), the blinding flips (`Dsig.Crypto.ZkBitPcs`) and the openings'
@@ -114,6 +116,10 @@ pub trait ZkCoVerifier {
 pub enum ZkSpineError<E> {
     TableSize,
     ClaimShape,
+    /// The opening's commitments are not the ones bound before the first challenge.
+    Commitment,
+    /// Two segment-blinded claims read the same blinding region.
+    BlindingReused,
     /// A claim's blinding condition fails at its point.
     Blinding,
     /// The coprocessor used a different number of masks or queries than it declared.
@@ -185,6 +191,30 @@ pub fn table_blinding_holds(points: &[&[BinExt]], rho: &[BinExt]) -> bool {
     let vectors: Vec<Vec<BinExt>> =
         (0..rows_rho.len()).map(|y| core::iter::once(rows_rho[y]).chain(rows.iter().map(|r| r[y])).collect()).collect();
     gf2_rank_wide(&vectors, points.len() + 1) == 320 * (points.len() + 1)
+}
+
+/// The blinding region a segment-blinded claim reads: its coordinates outside the span and the
+/// blinding coordinate, which fix the sub-cube (the segment, the column, the table half).
+fn region(c: &ZkClaim) -> Option<Vec<BinExt>> {
+    match &c.blind {
+        Blinding::Segment { coord, span } => Some(
+            c.point.iter().enumerate().filter(|(i, _)| !span.contains(i) && i != coord).map(|(_, &x)| x).collect(),
+        ),
+        Blinding::Table => None,
+    }
+}
+
+/// Every segment-blinded claim, among `earlier` and `claims` together, must read a region no
+/// other claim reads: each region's bits hide one value.
+fn check_regions<E>(earlier: &[ZkClaim], claims: &[ZkClaim]) -> Result<(), ZkSpineError<E>> {
+    let mut seen: Vec<Vec<BinExt>> = earlier.iter().filter_map(region).collect();
+    for r in claims.iter().filter_map(region) {
+        if seen.contains(&r) {
+            return Err(ZkSpineError::BlindingReused);
+        }
+        seen.push(r);
+    }
+    Ok(())
 }
 
 fn check_claims<E>(claims: &[ZkClaim], table_vars: usize) -> Result<(), ZkSpineError<E>> {
@@ -359,6 +389,7 @@ impl ZkSpineProver {
             return Err(ZkSpineError::Masks);
         }
         check_claims(&claims, self.layout.bit_vars() + 1)?;
+        check_regions(&self.claims, &claims)?;
         self.queries.extend(masks.iter().map(|(_, l)| l.clone()).zip(queries));
         self.claims.extend(claims);
         self.next += 1;
@@ -401,6 +432,9 @@ impl ZkSpineProver {
 
 pub struct ZkSpineVerifier {
     layout: Layout,
+    /// The commitments bound before the first challenge; `finish` accepts only these.
+    table: ZkBitCommitment,
+    masks: ZkCommitment,
     shapes: Vec<Vec<Vec<usize>>>,
     bank_vars: usize,
     bank_layouts: Vec<Vec<MaskLayout>>,
@@ -439,6 +473,8 @@ impl ZkSpineVerifier {
         t.absorb_digest(LABEL_ROOTS, &opening.masks.root);
         Ok(Self {
             bank_vars: bank_vars(shapes, n),
+            table: opening.table.clone(),
+            masks: opening.masks.clone(),
             layout,
             shapes: shapes.to_vec(),
             bank_layouts,
@@ -460,6 +496,7 @@ impl ZkSpineVerifier {
             return Err(ZkSpineError::Masks);
         }
         check_claims(&claims, self.layout.bit_vars() + 1)?;
+        check_regions(&self.claims, &claims)?;
         self.queries.extend(layouts.into_iter().zip(queries));
         self.claims.extend(claims);
         self.next += 1;
@@ -471,6 +508,10 @@ impl ZkSpineVerifier {
     pub fn finish(self, opening: &ZkOpening, t: &mut BinTranscript) -> Result<(), ZkSpineError<core::convert::Infallible>> {
         if self.next != self.shapes.len() || self.claims.is_empty() {
             return Err(ZkSpineError::Masks);
+        }
+        // The masks must have been committed before every challenge the coprocessors drew.
+        if opening.table != self.table || opening.masks != self.masks {
+            return Err(ZkSpineError::Commitment);
         }
         let n = self.layout.bit_vars() + 1;
         let eta = t.challenge_ext();

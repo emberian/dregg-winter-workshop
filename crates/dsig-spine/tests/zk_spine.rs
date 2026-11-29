@@ -48,23 +48,68 @@ fn wiring(s: &Setup, co: &CircuitZkCo<'_>, public: &[bool]) -> Wiring {
     w
 }
 
-fn run(s: &Setup, data: Vec<u64>, public: &[bool], tamper_mu: bool) -> Result<usize, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tamper {
+    None,
+    Mu,
+    /// The opening handed to `finish` carries another proof's mask commitment: masks committed
+    /// after the challenges.
+    Commitments,
+    /// The mask bank's opening comes from another proof of the same statement.
+    MaskOpening,
+    /// The circuit runs twice on the same segment.
+    TwiceOnOneSegment,
+}
+
+fn prove_once(s: &Setup, data: &[u64], public: &[bool], seed: u8) -> dsig_spine::zk::ZkOpening {
     let co = CircuitZkCo::new(&s.layout, "prog", &s.table).unwrap();
     let w = wiring(s, &co, public);
     let wz = WiringZk(&w);
     let shapes = vec![co.mask_degrees(&s.layout), wz.mask_degrees(&s.layout)];
+    let mut rng = XofRng::from_seed([seed; 32]);
+    let mut t = BinTranscript::new(b"zk-spine-test");
+    let mut p = ZkSpineProver::commit(s.layout.clone(), data, &shapes, b"stmt", &mut rng, &mut t).unwrap();
+    p.run(&co, &mut rng, &mut t).unwrap();
+    p.run(&wz, &mut rng, &mut t).unwrap();
+    p.open(&mut t).unwrap()
+}
+
+fn run(s: &Setup, data: Vec<u64>, public: &[bool], tamper_mu: bool) -> Result<usize, String> {
+    run_t(s, data, public, if tamper_mu { Tamper::Mu } else { Tamper::None })
+}
+
+fn run_t(s: &Setup, data: Vec<u64>, public: &[bool], tamper: Tamper) -> Result<usize, String> {
+    let tamper_mu = tamper == Tamper::Mu;
+    let co = CircuitZkCo::new(&s.layout, "prog", &s.table).unwrap();
+    let w = wiring(s, &co, public);
+    let wz = WiringZk(&w);
+    let twice = tamper == Tamper::TwiceOnOneSegment;
+    let mut shapes = vec![co.mask_degrees(&s.layout)];
+    if twice {
+        shapes.push(co.mask_degrees(&s.layout));
+    }
+    shapes.push(wz.mask_degrees(&s.layout));
     let mut rng = XofRng::from_seed([9; 32]);
     let mut t = BinTranscript::new(b"zk-spine-test");
     let mut p = ZkSpineProver::commit(s.layout.clone(), &data, &shapes, b"stmt", &mut rng, &mut t).unwrap();
     let cp = p.run(&co, &mut rng, &mut t).map_err(|e| format!("prove circuit: {e:?}"))?;
+    if twice {
+        p.run(&co, &mut rng, &mut t).map_err(|e| format!("prove circuit again: {e:?}"))?;
+    }
     let wp = p.run(&wz, &mut rng, &mut t).map_err(|e| format!("prove wiring: {e:?}"))?;
     let mut opening = p.open(&mut t).map_err(|e| format!("open: {e:?}"))?;
     if tamper_mu {
         opening.mu += BinExt::ONE;
     }
     let size = cp.byte_len() + wp.byte_len() + opening.byte_len();
+    let setup_opening = opening.clone();
+    match tamper {
+        Tamper::Commitments => opening.masks = prove_once(s, &data, public, 21).masks,
+        Tamper::MaskOpening => opening.mask_opening = prove_once(s, &data, public, 22).mask_opening,
+        _ => {}
+    }
     let mut t = BinTranscript::new(b"zk-spine-test");
-    let mut v = ZkSpineVerifier::new(s.layout.clone(), &shapes, &opening, b"stmt", &mut t).unwrap();
+    let mut v = ZkSpineVerifier::new(s.layout.clone(), &shapes, &setup_opening, b"stmt", &mut t).unwrap();
     v.run(&co, &cp, &mut t).map_err(|e| format!("circuit: {e:?}"))?;
     v.run(&wz, &wp, &mut t).map_err(|e| format!("wiring: {e:?}"))?;
     v.finish(&opening, &mut t).map_err(|e| format!("finish: {e:?}"))?;
@@ -108,4 +153,31 @@ fn honest_proofs_verify_and_tampering_is_rejected() {
     assert!(err.starts_with("finish: Batch"), "{err}");
 
     let _ = ZkSpineError::<()>::Blinding;
+}
+
+/// The verifier keeps the commitments it bound before the challenges: an opening that carries
+/// others is refused before anything is checked against them.
+#[test]
+fn tooth_commitments_swapped_after_the_challenges() {
+    let s = setup();
+    let err = run_t(&s, honest(&s), &s.inputs, Tamper::Commitments).unwrap_err();
+    assert_eq!(err, "finish: Commitment");
+}
+
+/// Every mask value the coprocessors' verifiers read is opened against the bank committed before
+/// the challenges: another proof's mask opening is rejected.
+#[test]
+fn tooth_mask_opening_of_another_proof() {
+    let s = setup();
+    let err = run_t(&s, honest(&s), &s.inputs, Tamper::MaskOpening).unwrap_err();
+    assert!(err.starts_with("finish: Pcs"), "{err}");
+}
+
+/// A second run of the circuit on the same segment would evaluate the same blinding rows again:
+/// the prover refuses it.
+#[test]
+fn tooth_one_segment_blinding_read_twice() {
+    let s = setup();
+    let err = run_t(&s, honest(&s), &s.inputs, Tamper::TwiceOnOneSegment).unwrap_err();
+    assert!(err.starts_with("prove circuit again: BlindingReused"), "{err}");
 }
