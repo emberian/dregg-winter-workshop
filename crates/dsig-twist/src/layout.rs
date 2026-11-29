@@ -44,7 +44,9 @@ impl Layout {
     }
 
     /// The packed bit table (64 bits per word, little-endian) holding every column.
-    pub fn table(&self, params: &TwistParams, w: &TwistWitness) -> Vec<u64> {
+    pub fn table(&self, params: &TwistParams, w: &TwistWitness) -> Result<Vec<u64>, TwistError> {
+        params.check()?;
+        w.check(params)?;
         let mut table = vec![0u64; 1 << (self.bit_vars - 6)];
         let mut set = |bit: usize| table[bit >> 6] |= 1 << (bit & 63);
         for i in 0..params.d() {
@@ -74,7 +76,7 @@ impl Layout {
             let (offset, _) = self.slot(column);
             table[offset >> 6..(offset >> 6) + words.len()].copy_from_slice(words);
         }
-        table
+        Ok(table)
     }
 
     /// The table claim equivalent to a column claim.
@@ -143,7 +145,7 @@ pub fn transcript(commitment: &BinCommitment) -> BinTranscript {
 pub fn commit(params: &TwistParams, w: &TwistWitness, target: BinTarget) -> Result<CommittedTrace, CommittedError> {
     let layout = Layout::new(params);
     let pcs = pcs_params(&layout, target)?;
-    let (_, state) = pcs::commit(&pcs, &layout.table(params, w));
+    let (_, state) = pcs::commit(&pcs, &layout.table(params, w).map_err(CommittedError::Twist)?);
     Ok(CommittedTrace { layout, pcs, state })
 }
 

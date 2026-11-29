@@ -372,6 +372,11 @@ worst case for the address rounds; the initial memory is a random image. The com
 `BinPcs` at rate 1/4, 128-bit classical target. `prove` is the Twist sum-checks only; `open` is
 the batched opening of the claims Twist leaves; `verify` is both.
 
+Sections 6.1 and 6.2 were measured at commit 8e5e64e, before the link term of identity (L)
+existed. Rows with one-bit digits are unchanged by it; rows with one-hot digits now carry
+`2 sum c_i` more claims (one per address bit, read and write) and a few more multiplications
+per cycle in the address rounds.
+
 ### 6.1 Field multiplications
 
 Multiplications in `GF(2^320)` by the Twist prover per cycle (`--features opcount`; one cycle is
@@ -414,32 +419,48 @@ Reading it:
 * The Twist proof itself is 8 to 22 kB and its verifier takes under a millisecond, except for
   the `O(K)` evaluation of an explicit `2^20`-cell memory image (about 13 ms).
 * Time and size are dominated by the commitment opening, not by Twist: the opening is 65% to
-  85% of prover time and over 97% of the proof. Twist leaves `3 d + 4` claims with one-bit
-  digits and `7 d + 4` with one-hot digits, and `BinPcs` pays one pass over the table and 2.56
-  kB of lane values per claim. A system that opens Twist's claims together with everything
+  85% of prover time and over 97% of the proof. Twist leaves `3 d + 4 w + 2 sum_wide c_i + 4`
+  claims, `w` being the number of one-hot digits: `3 d + 4` with one-bit digits, `3 d + 4 d +
+  2 log K + 4` when every digit is one-hot (38 for `K = 2^10`, `d = 2`; the table's 18 predates
+  the link claims). `BinPcs` pays one pass over the table and 2.56 kB of lane values per claim. A system that opens Twist's claims together with everything
   else it has (section 7) pays the opening once.
 * At `T = 2^20`, `K = 2^10`, `d = 2` the Twist sum-checks run at about 460 000 cycles per second
   on two threads; commit, prove and open together at about 56 000.
 
-### 6.3 Against the paper and Jolt
-
-The paper reports prover cost as counts of field multiplications and committed values (Figure
-1 and Section 8.3), compared above. For Jolt, the published figure is for the whole zkVM, not
-for Twist alone: over one million RV64IMAC cycles per second on a 32-core CPU and over 500 000
-on a laptop, with elliptic-curve commitments over a 256-bit field (a16z crypto, "Jolt gets a 6x
-speedup", and the abstract of the current ePrint revision of the paper). That number covers
-Twist on registers and RAM, Shout on instruction lookups and bytecode, the constraint system
-and the commitment, so it bounds the cost of Jolt's Twist from above and is not directly
-comparable to a standalone memory argument on a different commitment.
+### 6.3 Open measurements
 
 OPEN: the sweep on the 32-core build box (`T = 2^16..2^22`, `K = 2^10, 2^16, 2^20`, 32 threads
-and 1 thread) is requested and not yet run; the table above is the only timing data so far.
+and 1 thread). A first run (at 3667a21) was built without the hardware carryless multiply and
+measured the bit-serial fallback, 15x to 45x too slow everywhere, so it is discarded; the
+harness now refuses that build. The rerun (at 43329e7, before the link term) is queued.
 
 OPEN: the archived copy of the paper is an earlier ePrint revision. The current one adds
 implementation results (its Section 11) and a correction about one-hot checking in
 small-characteristic fields; ePrint refused scripted download, so neither has been read. The
 orthogonality check of section 4.1 was derived here and is justified by
 `unitVector_iff_orth_sum` and the characteristic-2 teeth, not by the paper.
+
+### 6.4 How it maps onto hardware, and where it stalls
+
+* Every multiplication is in `GF(2^64)` or its degree-5 extension: carryless 64x64 products
+  (`PCLMULQDQ` on x86, `PMULL` on Arm) plus reduction. Builds without the instruction used to
+  fall back to a bit-serial loop 15x to 45x slower; `dsig-binfield` now detects it at run time,
+  and the harness reports which path it measured.
+* Folding a table at a challenge, `v[2j] + r (v[2j+1] - v[2j])`, and stepping a round to the
+  next node (`diff * node(x)`) multiply every entry by one fixed field element. That is a
+  `GF(2)`-linear map: a 320x320 bit matrix for a `GF(2^320)` challenge, five 64x64 blocks for a
+  `GF(2^64)` node. Over a whole table it is a bit-matrix GEMM, `(N x 320) . (320 x 320)` mod 2,
+  which int8 matrix units (MXU, AMX, `v_dot4`) can run as integer GEMM followed by `& 1`. None
+  of this is implemented; on the CPU it is a loop of `clmul`s.
+* The products of different table entries in the round polynomials (`eq * Val * prod of
+  digits`) are not linear in any fixed operand and stay `clmul`-bound: `O(d^2 T)` per
+  sum-check, the prover's dominant cost with one-bit digits (`d = log K`).
+* The address rounds are a sequential pass over the cycles that scatters increments into a
+  folded memory of `K / 2^m` cells. It is neither GEMM-shaped nor data-parallel over cycles
+  without a sort by address, and in this crate it runs on one thread (`kappa` passes of `O(T)`;
+  at `T = 2^18`, `K = 2^16` it was a tenth of the Twist prover's time). This is where a GPU
+  port would stall first.
+* The commitment opening (`BinPcs`) is an additive FFT plus Merkle hashing (Keccak), not GEMM.
 
 ## 7. Use from a zkVM
 

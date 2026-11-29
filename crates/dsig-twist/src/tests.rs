@@ -192,6 +192,9 @@ fn tooth_forged_initial_memory() {
         let forged = Init::Image(forged_image);
         let mut cycles = random_cycles(&params, 6);
         cycles[0].ra = 7;
+        // Cell 7 is also written: without a write there, dropping the read identity would leave
+        // nothing that depends on the forged cell, and the other weakened variants would accept.
+        cycles[1].wa = 7;
         // A trace that is consistent on the forged image, checked against the real one.
         let (w, _) = TwistWitness::execute(&params, &forged, &cycles).unwrap();
         let against = |mode: Mode| {
@@ -344,7 +347,7 @@ mod committed {
         for params in shapes() {
             let layout = Layout::new(&params);
             let (w, _) = TwistWitness::execute(&params, &Init::Zero, &random_cycles(&params, 21)).unwrap();
-            let table = layout.table(&params, &w);
+            let table = layout.table(&params, &w).unwrap();
             let mut covered = 0usize;
             for &(_, offset, vars) in &layout.slots {
                 assert_eq!(offset % (1 << vars), 0);
