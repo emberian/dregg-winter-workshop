@@ -7,6 +7,7 @@ import PanZk.HolMeta.Subst
 import PanZk.HolMeta.Deriv
 import PanZk.HolMeta.SatClass
 import PanZk.HolMeta.Frame
+import PanZk.HolMeta.Clean
 import PanZk.HolMeta.FrameSound
 import PanZk.HolMeta.Eta
 import PanZk.HolMeta.Maximal
@@ -17,6 +18,7 @@ import PanZk.HolMeta.Witnessed
 import PanZk.HolMeta.FrameClass
 import PanZk.HolMeta.TermModel
 import PanZk.HolMeta.TruthLemma
+import PanZk.HolMeta.Complete
 import PanZk.HolMeta.Teeth
 import PanZk.HolMeta.Erase
 import PanZk.HolMeta.Store

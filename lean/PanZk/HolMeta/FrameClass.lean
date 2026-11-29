@@ -1,11 +1,12 @@
 import PanZk.HolMeta.FrameSound
 import PanZk.HolMeta.Ser
+import PanZk.HolMeta.Clean
 
 /-!
 The general models of a theory form a class.
 
 `derivClass axs` is the frames that, under every valuation of the free
-variables, are closed under comprehension and satisfy every sequent
+variables, are closed under comprehension and satisfy every clean sequent
 derivable from `axs`. It is closed under reindexing. Reindexing by `σ`
 merges variables whose types `σ` identifies, and a valuation of the
 reindexed frame can still tell them apart, so the variables are first
@@ -86,11 +87,17 @@ theorem den_reindex_setFvar (F : Frame) (σ : String → HolType)
     rw [hval]
   exact h₁'.symm.trans h₂.symm
 
+theorem renameMap_clean : ∀ n ty p, renameMap n ty = some p → CleanTm p.1 := by
+  intro n ty p h
+  simp only [renameMap, Option.some.injEq] at h
+  subst h
+  rfl
+
 /-- The frames that, under every valuation, are closed under comprehension
-and satisfy everything derivable from `axs`. -/
+and satisfy every clean sequent derivable from `axs`. -/
 def DerivModel (axs : List (List Term × Term)) (F : Frame) : Prop :=
   (∀ φ, (F.setFvar φ).Comp) ∧
-    ∀ φ hs c, Deriv axs hs c → GSeqTrue (F.setFvar φ) hs c
+    ∀ φ hs c, Deriv axs hs c → CleanSeq hs c → GSeqTrue (F.setFvar φ) hs c
 
 theorem derivModel_reindex {axs : List (List Term × Term)} {F : Frame}
     (hF : DerivModel axs F) (σ : String → HolType) : DerivModel axs (F.reindex σ) := by
@@ -106,7 +113,7 @@ theorem derivModel_reindex {axs : List (List Term × Term)} {F : Frame}
       funext v
       exact den_reindex_setFvar F σ φ wb (gEnvWith (D := (F.reindex σ).D) bty v ρ)
     exact he ▸ h
-  · intro φ hs c d
+  · intro φ hs c d hcl
     have hiff : ∀ t, IsBool t → (GHolds ((F.reindex σ).setFvar φ) t ↔
         GHolds (F.setFvar (pullVal F σ φ)) (tmTySubst σ (fvSubst renameMap t))) := by
       intro t ⟨w⟩
@@ -116,9 +123,19 @@ theorem derivModel_reindex {axs : List (List Term × Term)} {F : Frame}
       rw [this]
       rfl
     obtain ⟨hc, hb⟩ := deriv_wt d
+    have hclean : ∀ t, IsBool t → CleanTm t → CleanTm (tmTySubst σ (fvSubst renameMap t)) :=
+      fun t ⟨w⟩ ht => clean_tySubst σ (fvSubstWt renameMap w)
+        (clean_fvSubst renameMap renameMap_clean w ht)
     have d' := Deriv.instTy _ _ σ (Deriv.instTm _ _ renameMap d)
+    have hcl' : CleanSeq ((hs.map (fvSubst renameMap)).map (tmTySubst σ))
+        (tmTySubst σ (fvSubst renameMap c)) := by
+      refine ⟨hclean c hc hcl.1, ?_⟩
+      intro x hx
+      obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hx
+      obtain ⟨z, hz, rfl⟩ := List.mem_map.mp hy
+      exact hclean z (hb z hz) (hcl.2 z hz)
     intro hh
-    refine (hiff c hc).mpr (hF.2 _ _ _ d' ?_)
+    refine (hiff c hc).mpr (hF.2 _ _ _ d' hcl' ?_)
     intro x hx
     obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hx
     obtain ⟨z, hz, rfl⟩ := List.mem_map.mp hy
@@ -132,10 +149,10 @@ def derivClass (axs : List (List Term × Term)) : FClass where
   setFvar := fun _ _ hF => ⟨fun φ => hF.1 φ, fun φ => hF.2 φ⟩
   comp := fun F hF => hF.1 F.fvar
 
-/-- A member satisfies every axiom. -/
+/-- A member satisfies every clean axiom. -/
 theorem derivClass_ax {axs : List (List Term × Term)} {F : Frame} (hF : DerivModel axs F)
     {hs : List Term} {c : Term} (h : (hs, c) ∈ axs) (hc : IsBool c)
-    (hb : ∀ x, x ∈ hs → IsBool x) : GSeqTrue F hs c :=
-  hF.2 F.fvar hs c (Deriv.ax hs c h hc hb)
+    (hb : ∀ x, x ∈ hs → IsBool x) (hcl : CleanSeq hs c) : GSeqTrue F hs c :=
+  hF.2 F.fvar hs c (Deriv.ax hs c h hc hb) hcl
 
 end PanZk.HolMeta
