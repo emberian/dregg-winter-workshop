@@ -1,0 +1,8 @@
+# rtl/check_guard_tooth.sh
+# tool: Verilator 5.054; host: Apple M2 Max (aarch64), macOS
+# source: rtl/ at 3c4fb18
+real: exit=0 PASS Verilator differential cosim: 110661 p61_wire_reducer 122b vectors + 4860 stationary lazy-MAC ops + 1,000 W->E 68b systolic chain beats (0 mismatches)!
+nosat: exit=1 FAIL p61_systolic_pe chain[2]: got=0x18451a4df55af644 want=0x18851a4df55af5c3
+nocnt: exit=0 PASS Verilator differential cosim: 110661 p61_wire_reducer 122b vectors + 4860 stationary lazy-MAC ops + 1,000 W->E 68b systolic chain beats (0 mismatches)!
+guard tooth: OK
+# exit status: 0

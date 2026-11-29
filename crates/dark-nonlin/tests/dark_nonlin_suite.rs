@@ -85,12 +85,12 @@ fn tamper_detection_and_dealer_privacy_leak_control() {
     let s_left = vec![share_u32_3pc(tab.encode_ring_u32(-7.25), b"sh_a", 0); 6];
     let s_right = vec![share_u32_3pc(tab.encode_ring_u32(9.75), b"sh_b", 0); 6];
 
-    // 1. Corrupt Dealer DPF leaf CW (sum_i DPF(i) != 1) caught immediately by seed-sum check!
+    // 1. Corrupt dealer DPF leaf correction word: caught by the one-hot check.
     let mut ctx1 = SpdzLayerContext::new([0x71; 16]);
     let bad_dpf = FaultInjection { corrupt_dpf_leaf_delta: Some((2, 1)), ..Default::default() };
     assert!(matches!(
         eval_spline_layer_3pc(&tab, &s_left, &mut ctx1, &bad_dpf),
-        Err(SplineError::MalformedDpfUnitSum { gate: 2, .. })
+        Err(SplineError::OneHotCheckFailed { .. })
     ));
 
     // 2. Corrupt Evaluator broadcast u_A + 1 caught by batched B61Ext5 SPDZ MAC (even if clear share shifted)!
@@ -486,4 +486,42 @@ fn conversions_are_exact_on_signed_values() {
         assert!(got == want || got == want.wrapping_sub(1));
     }
     assert_eq!(dark_nonlin::prg::first_repeated_draw(&prg.draw_log().unwrap()), None);
+}
+
+/// A dealer blends two adjacent leaf slots of a scalar key: the reconstruction still sums to one but is not a
+/// unit vector, so a unit-sum check accepts it. Every scalar spline layer (linear 4096, quadratic 256, cubic 64)
+/// rejects it through the one-hot check, and accepts the honest keys of the same run.
+#[test]
+fn scalar_blended_key_passes_unit_sum_fails_one_hot() {
+    use dark_nonlin::spline3pc::{blend_scalar_adjacent_leaf_slots, eval_quad_spline_layer_3pc};
+    use dark_nonlin::spline64::{eval_cubic64_spline_layer_3pc, share_u18_3pc, SplineTable64Cubic, BUCKET_BITS64};
+    use dark_nonlin::tables::{share_u22_3pc, SplineTable256Quad, BUCKET_BITS, QUAD_BUCKET_BITS};
+    for bits in [BUCKET_BITS, QUAD_BUCKET_BITS, BUCKET_BITS64] {
+        for alpha in [0usize, 5, 7, (1 << bits) - 1] {
+            let (mut ka, mut kb) = dpf_gen(bits, alpha, 1, P61, [5; 16], [6; 16]);
+            blend_scalar_adjacent_leaf_slots(&mut ka, &mut kb, alpha, 99);
+            let (a, b) = (dpf_eval_full(&ka), dpf_eval_full(&kb));
+            let u: Vec<u64> = a.iter().zip(&b).map(|(&x, &y)| fp61_add(x, y)).collect();
+            assert_eq!(u.iter().fold(0, |s, &v| fp61_add(s, v)), 1, "bits {bits} alpha {alpha}: blend keeps the unit sum");
+            assert_eq!(u.iter().filter(|&&v| v != 0).count(), 2, "bits {bits} alpha {alpha}: blend is not one-hot");
+        }
+    }
+    let n = 40;
+    let xs: Vec<f64> = (0..n).map(|i| -7.0 + 14.0 * i as f64 / n as f64).collect();
+    let blend = |g: usize| FaultInjection { blend_adjacent_leaf_delta: Some((g, 99)), ..Default::default() };
+    let tab = SplineTable4096::silu();
+    let sh: Vec<[u32; 3]> = xs.iter().enumerate().map(|(i, &x)| share_u32_3pc(tab.encode_ring_u32(x), b"bl", i as u64)).collect();
+    let q = SplineTable256Quad::silu();
+    let shq: Vec<[u32; 3]> = xs.iter().enumerate().map(|(i, &x)| share_u22_3pc(q.encode_ring_u22(x), b"bl", i as u64)).collect();
+    let cu = SplineTable64Cubic::silu();
+    let shc: Vec<[u32; 3]> = xs.iter().enumerate().map(|(i, &x)| share_u18_3pc(cu.encode_ring(x), b"bl", i as u64)).collect();
+    for g in [0usize, 13, n - 1] {
+        let one_hot = |r: Result<_, SplineError>| matches!(r, Err(SplineError::OneHotCheckFailed { gates, .. }) if gates == n);
+        assert!(one_hot(eval_spline_layer_3pc(&tab, &sh, &mut SpdzLayerContext::new([0x51; 16]), &blend(g)).map(|_| ())), "linear gate {g}");
+        assert!(one_hot(eval_quad_spline_layer_3pc(&q, &shq, &mut SpdzLayerContext::new([0x52; 16]), &blend(g)).map(|_| ())), "quad gate {g}");
+        assert!(one_hot(eval_cubic64_spline_layer_3pc(&cu, &shc, &mut SpdzLayerContext::new([0x53; 16]), &blend(g)).map(|_| ())), "cubic gate {g}");
+    }
+    eval_spline_layer_3pc(&tab, &sh, &mut SpdzLayerContext::new([0x51; 16]), &FaultInjection::default()).unwrap();
+    eval_quad_spline_layer_3pc(&q, &shq, &mut SpdzLayerContext::new([0x52; 16]), &FaultInjection::default()).unwrap();
+    eval_cubic64_spline_layer_3pc(&cu, &shc, &mut SpdzLayerContext::new([0x53; 16]), &FaultInjection::default()).unwrap();
 }
