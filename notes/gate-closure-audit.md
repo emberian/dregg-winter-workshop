@@ -8,7 +8,7 @@ weakened version would accept. Everything else is **OPEN**.
 | Gate | Status | Evidence |
 | :--- | :---: | :--- |
 | G1: odd-conductor `W`-ring, no public subring splitting | CLOSED | below |
-| G3: 3-party `Z_p61 → Z_q` share lift without plaintext reconstruction | CLOSED (correctness); privacy argued, not mechanized | below |
+| G3: 3-party `Z_p61 → Z_q` share lift without plaintext reconstruction | CLOSED (correctness; openings are pad bijections); full simulation proof open | below |
 | G4: `(Δ, q, C)` noise and scale reconciliation | CLOSED for `validation/`; the earlier compact `C = 2` claim was wrong and is corrected | below |
 | G5: apples-to-apples Bench 3, local kernel separated from the 3-process path | OPEN: archived run requested | below |
 | `OZAKI_M17` table | CLOSED | below |
@@ -47,7 +47,12 @@ uniform 16-bit pad and `κ + r_k mod 2^27` masked by a uniform `r_k`; no custodi
   the real functions on the window edges, every reachable wrap count, extreme splits and extreme pads.
 - The `Dark-GDN` residuals the code lifts are tiny (`|u| ≤ 2` in the benchmark).
 
-**Open:** the privacy of the two openings (a uniform pad on each) is argued above but not mechanized.
+- `lift_open16_onto`, `lift_open16_inj`, `lift_open27_bij` (`93ace6f`): each opening is a bijection of its pad for
+  every secret, so under uniform independent pads the opened pair is uniform and independent of the secret. Tooth
+  `tooth_lift_open16_needs_top_bit`: a pad without its top bit leaves openings unreachable.
+
+**Open:** a simulation proof of one corrupted custodian's whole view (its shares, its pad shares, both openings)
+is not mechanized, and the PCG pads' uniformity is an assumption.
 
 ## G4: noise and scale
 
