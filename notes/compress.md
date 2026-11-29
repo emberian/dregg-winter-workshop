@@ -102,14 +102,13 @@ parallel (lattice opening 28.7 -> 18.7 ms at 2 threads).
 
 ## Against the targets
 
-**Under 64 KiB shipped: missed, 252 to 287 KiB.** Two independent reasons.
+**Under 64 KiB shipped: missed, 232 to 287 KiB** (232 with the 12-layer GKR at one signature).
+Two independent reasons.
 
-1. The inner `Keccak-GKR` transcript is 60 to 64 KiB by itself (24 layers, each
-   `2 (11 + log2 B) + 26` elements of 40 bytes). The wrap replaces a polynomial commitment; it
-   does not verify the GKR inside another proof. Getting under 64 KiB needs the GKR and wiring
-   verifiers arithmetized and proved by the outer system, which is a recursion this work did not
-   build.
-2. The lattice opening is 174 to 204 KiB. Its floor in the present design is set by the ring: a
+1. The inner `Keccak-GKR` transcript is 31 to 33 KiB with the 12-layer GKR and 60 to 64 KiB with
+   the 24-layer one. The wrap replaces a polynomial commitment; it does not verify the GKR inside
+   another proof, and the next section explains why a recursion over the GKR alone would not pay.
+2. The lattice opening is 174 to 213 KiB. Its floor in the present design is set by the ring: a
    rank-12 commitment over a 61-bit, degree-64 ring is 5.7 KiB, each halving round sends four of
    them, and the fully split ring forces three parallel lanes wherever a challenge must be both
    short and sound (below).
@@ -215,8 +214,8 @@ not move it.
 permutations performs 132,338 `GF(2^320)` multiplications (1,985,130 carryless 64-bit products)
 and 1,125 `Keccak-p[1600, 12]` permutations of transcript hashing, to check a 31.8 KB transcript;
 the 24-layer verifier performs twice that. A recursive proof has to commit at least the
-multiplication operands: about `4 * 10^5` elements of 320 bits, `1.3 * 10^8` bits, which is 128
-times the 2^20-bit table the wrap opens today and outside the largest `AkitaShape` (2^26 bits).
+multiplication operands: `2.6 * 10^5` elements of 320 bits, `8.5 * 10^7` bits, 81 times the
+2^20-bit table the wrap opens today and above the largest `AkitaShape` (2^26 bits).
 Arithmetizing over Fp61 instead costs thousands of constraints per `GF(2^64)` product. The
 recursion would replace 31 KiB of transcript by an opening of a much larger table. It becomes
 worth building only when the outer opening is small and grows slowly with the table, which is
@@ -240,7 +239,7 @@ recursion of the inner verifier into it. None of these is started.
 ## Proposal: the cyclotomic ring `Phi_71`, a field modulo p61
 
 Not implemented. The question this answers is whether one ring change removes findings 1 and 2,
-and what it does to size. Numbers come from `notes/compress/ring_params.py` and `notes/compress/size_model.py` (they use the
+and what it does to size. Numbers come from `notes/compress/splitting.py`, `notes/compress/ring_params.py` and `notes/compress/size_model.py` (they use the
 same root-Hermite criterion as `params.rs`, `delta_0 = 2^((log2 beta_2)^2 / (4 kappa n log2 q))`,
 with `delta_0 <= 1.0045` taken as 128 bits).
 
@@ -262,7 +261,7 @@ root of finding 1. Measured splitting of nearby cyclotomics:
 
 `Phi_71` is irreducible modulo p61 (p61 has order 70 modulo 71), so `R_q = Fp61[X] / Phi_71(X)`
 is the field with `p61^70` elements. `Phi_53` is also a field but too small for the challenge sets
-below (`5^52 < 2^128`).
+below: with every one of its 52 coefficients nonzero in `{+-1, +-2}` there are `4^52 = 2^104`.
 
 * **Products.** In the power basis `1, X, ..., X^69`, compute modulo `X^71 - 1` (a cyclic
   convolution) and subtract `h_70 * Phi_71`. So `||a b||_inf <= 2 ||a||_1 ||b||_inf`: expansion
@@ -320,8 +319,11 @@ of commitments and 34.3 KiB of cross terms exactly):
 
 The ring change fixes soundness and saves 23 KiB. It does not get the opening under 64 KiB, and
 neither does sending one outer commitment per round in place of four block commitments: the
-digits of the inner commitments that then join each round's witness hold it near 226 rings, and
-a final ring at 35 bits per coefficient is 0.3 KiB. A ring element over a 61-bit modulus is
+digits of the inner commitments that then join each round's witness keep it from shrinking below
+about 180 rings (the fixed point of `bw = (2 bw + 360) / 4`); the optimum stops at 226 rings, at
+35 bits per coefficient, 0.3 KiB each. The model prices every final coefficient at the widest
+bound, so its figures are upper estimates; a finer model would lower the last row, though not by
+the 47 KiB that separate it from 64. A ring element over a 61-bit modulus is
 534 bytes; the floor of any design here is set by that number. Under 64 KiB for the whole proof
 needs an outer layer over a smaller modulus, which proves the verifier of the Fp61 statement
 rather than opening it (recursion), not a re-parameterization of this one.
