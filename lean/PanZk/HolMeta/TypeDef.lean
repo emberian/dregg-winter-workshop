@@ -433,4 +433,338 @@ end
 
 end TypeDef
 
+theorem wt_lc : {Γ : List HolType} → {t : Term} → {ty : HolType} → Wt Γ t ty →
+    lcAt Γ.length t = true
+  | _, _, _, .bvar _ _ _ _ h => by
+    simp only [lcAt, decide_eq_true_eq]
+    exact (List.getElem?_eq_some_iff.mp h).1
+  | _, _, _, .fvar _ _ _ _ => rfl
+  | _, _, _, .const _ _ _ _ _ => rfl
+  | _, _, _, .app _ _ _ _ _ _ _ wf wa => by
+    simp only [lcAt, Bool.and_eq_true]
+    exact ⟨wt_lc wf, wt_lc wa⟩
+  | _, _, _, .abs _ _ _ _ _ _ wb => by
+    simp only [lcAt]
+    exact wt_lc wb
+
+section TypeDefConst
+
+variable (I : Interp) (name : OTName) (p : Term) (vs : List String) (rTy : HolType)
+  (wp : Wt [] p (arrowAt 0 rTy (boolAt 0)))
+
+/-- A type the definition may mention: it does not contain the new operator,
+and its type variables are among `vs`. -/
+def tdOld (ty : HolType) : Prop :=
+  tyAvoid name (TyProv.def p vs) ty ∧ tyVarsAll (fun n => n ∈ vs) ty
+
+theorem tdOld_arrow (i : Nat) (a b : HolType) :
+    tdOld name p vs (arrowAt i a b) ↔ (tdOld name p vs a ∧ tdOld name p vs b) := by
+  simp only [tdOld, arrowAt, tyAvoid, tyAvoidList, tyVarsAll, tyVarsAllList, and_true]
+  constructor
+  · intro h
+    exact ⟨⟨h.1.2.1, h.2.1⟩, ⟨h.1.2.2, h.2.2⟩⟩
+  · intro h
+    exact ⟨⟨fun hc => TyProv.noConfusion hc.2, h.1.1, h.2.1⟩, h.1.2, h.2.2⟩
+
+theorem mapNe (V : NeVar) : ∀ A, A ∈ vs.map V.1 → Nonempty A := by
+  intro A hA
+  obtain ⟨v, _, rfl⟩ := List.mem_map.mp hA
+  exact V.2 v
+
+/-- `vs` bound to their carriers at `V`. It agrees with `V` on `vs`. -/
+def tdBind (V : NeVar) : NeVar :=
+  ⟨bindV vs (vs.map V.1), bindV_ne vs (vs.map V.1) (mapNe vs V)⟩
+
+theorem tdOld_carrier (V : NeVar) (ty : HolType) (h : tdOld name p vs ty) :
+    semTy V.1 (tdOp I name p vs rTy wp) ty = semTy (tdBind vs V).1 I.op ty :=
+  (semTy_tdOp_avoid I name p vs rTy wp V.1 ty h.1).trans
+    (semTy_congrV _ _ _ ty
+      (tyVarsAll_mono (fun n hn => (bindV_map V.1 vs n hn).symm) ty h.2))
+
+/-- The new type applied to its type variables. -/
+def tdTy : HolType := .mk 0 (.op name (TyProv.def p vs) (tvars vs))
+
+theorem tdTy_carrier (V : NeVar) :
+    semTy V.1 (tdOp I name p vs rTy wp) (tdTy name p vs) =
+      {y : semTy (tdBind vs V).1 I.op rTy // tdPred I p rTy wp (tdBind vs V) y} := by
+  show tdOp I name p vs rTy wp name (TyProv.def p vs)
+    (semTyList V.1 (tdOp I name p vs rTy wp) (tvars vs)) = _
+  rw [semTyList_tvars]
+  exact tdOp_new I name p vs rTy wp (vs.map V.1) (mapNe vs V)
+
+variable (hw : ∀ W : NeVar, ∃ x, tdPred I p rTy wp W x)
+
+include hw in
+theorem tdOp_ne : ∀ n prov As, (∀ A, A ∈ As → Nonempty A) →
+    Nonempty (tdOp I name p vs rTy wp n prov As) := by
+  intro n prov As h
+  by_cases hc : n = name ∧ prov = TyProv.def p vs
+  · obtain ⟨rfl, rfl⟩ := hc
+    rw [tdOp_new I n p vs rTy wp As h]
+    obtain ⟨x, hx⟩ := hw ⟨bindV vs As, bindV_ne vs As h⟩
+    exact ⟨⟨x, hx⟩⟩
+  · rw [tdOp_old I name p vs rTy wp n prov As hc]
+    exact I.opNe n prov As h
+
+/-- `abs` at `V`, on the old carriers. -/
+noncomputable def tdAbs (V : NeVar) : semTy (tdBind vs V).1 I.op rTy →
+    {y : semTy (tdBind vs V).1 I.op rTy // tdPred I p rTy wp (tdBind vs V) y} :=
+  typeOpAbs (Classical.choose (hw (tdBind vs V))) (Classical.choose_spec (hw (tdBind vs V)))
+
+variable (hr : tdOld name p vs rTy)
+
+include hr in
+theorem tdAbsTy_carrier (V : NeVar) :
+    (semTy (tdBind vs V).1 I.op rTy →
+        {y : semTy (tdBind vs V).1 I.op rTy // tdPred I p rTy wp (tdBind vs V) y}) =
+      semTy V.1 (tdOp I name p vs rTy wp) (arrowAt 0 rTy (tdTy name p vs)) := by
+  show _ = (semTy V.1 (tdOp I name p vs rTy wp) rTy →
+    semTy V.1 (tdOp I name p vs rTy wp) (tdTy name p vs))
+  rw [tdOld_carrier I name p vs rTy wp V rTy hr, tdTy_carrier]
+
+include hr in
+theorem tdRepTy_carrier (V : NeVar) :
+    ({y : semTy (tdBind vs V).1 I.op rTy // tdPred I p rTy wp (tdBind vs V) y} →
+        semTy (tdBind vs V).1 I.op rTy) =
+      semTy V.1 (tdOp I name p vs rTy wp) (arrowAt 0 (tdTy name p vs) rTy) := by
+  show _ = (semTy V.1 (tdOp I name p vs rTy wp) (tdTy name p vs) →
+    semTy V.1 (tdOp I name p vs rTy wp) rTy)
+  rw [tdOld_carrier I name p vs rTy wp V rTy hr, tdTy_carrier]
+
+/-- The constants of the extension. A constant at a type that does not mention
+the new operator keeps its value. `abs` and `rep` at the generic type are the
+subset maps. Primitive equality at a type that mentions the operator is Lean
+equality on the new carrier. -/
+noncomputable def tdConst (V : NeVar) (n : OTName) (pr : CProv) (ty : HolType) :
+    semTy V.1 (tdOp I name p vs rTy wp) ty :=
+  if h : tyAvoid name (TyProv.def p vs) ty then
+    cast (semTy_tdOp_avoid I name p vs rTy wp V.1 ty h).symm (I.const V n pr ty)
+  else if h : pr = CProv.abs name (TyProv.def p vs) ∧
+      ty = arrowAt 0 rTy (tdTy name p vs) then
+    h.2.symm ▸ cast (tdAbsTy_carrier I name p vs rTy wp hr V) (tdAbs I p vs rTy wp hw V)
+  else if h : pr = CProv.rep name (TyProv.def p vs) ∧
+      ty = arrowAt 0 (tdTy name p vs) rTy then
+    h.2.symm ▸ cast (tdRepTy_carrier I name p vs rTy wp hr V) typeOpRep
+  else
+    match eqAt? V.1 (tdOp I name p vs rTy wp) n pr ty with
+    | some e => e
+    | none =>
+      Classical.choice
+        (semTy_nonempty V.1 (tdOp I name p vs rTy wp) V.2
+          (tdOp_ne I name p vs rTy wp hw) ty)
+
+theorem tdTy_not_avoid : ¬ tyAvoid name (TyProv.def p vs) (tdTy name p vs) := by
+  simp [tdTy, tyAvoid]
+
+theorem tdConst_abs (V : NeVar) (n : OTName) :
+    tdConst I name p vs rTy wp hw hr V n (CProv.abs name (TyProv.def p vs))
+        (arrowAt 0 rTy (tdTy name p vs)) =
+      cast (tdAbsTy_carrier I name p vs rTy wp hr V) (tdAbs I p vs rTy wp hw V) := by
+  have hna : ¬ tyAvoid name (TyProv.def p vs) (arrowAt 0 rTy (tdTy name p vs)) := by
+    intro h
+    simp only [arrowAt, tyAvoid, tyAvoidList] at h
+    exact tdTy_not_avoid name p vs h.2.2.1
+  unfold tdConst
+  rw [dite_eq_right hna, dite_eq_left ⟨rfl, rfl⟩]
+
+theorem tdConst_rep (V : NeVar) (n : OTName) :
+    tdConst I name p vs rTy wp hw hr V n (CProv.rep name (TyProv.def p vs))
+        (arrowAt 0 (tdTy name p vs) rTy) =
+      cast (tdRepTy_carrier I name p vs rTy wp hr V) typeOpRep := by
+  have hna : ¬ tyAvoid name (TyProv.def p vs) (arrowAt 0 (tdTy name p vs) rTy) := by
+    intro h
+    simp only [arrowAt, tyAvoid, tyAvoidList] at h
+    exact tdTy_not_avoid name p vs h.2.1
+  have hnabs : ¬ (CProv.rep name (TyProv.def p vs) = CProv.abs name (TyProv.def p vs) ∧
+      arrowAt 0 (tdTy name p vs) rTy = arrowAt 0 rTy (tdTy name p vs)) :=
+    fun h => CProv.noConfusion h.1
+  unfold tdConst
+  rw [dite_eq_right hna, dite_eq_right hnabs, dite_eq_left ⟨rfl, rfl⟩]
+
+/-- The interpretation extended by the defined type. -/
+noncomputable def tdInterp : Interp where
+  op := tdOp I name p vs rTy wp
+  opNe := tdOp_ne I name p vs rTy wp hw
+  const := tdConst I name p vs rTy wp hw hr
+  eqStd := by
+    intro V α iArr iArrB iBool
+    by_cases h : tyAvoid name (TyProv.def p vs)
+        (arrowAt iArr α (arrowAt iArrB α (boolAt iBool)))
+    · unfold tdConst
+      rw [dite_eq_left h, I.eqStd V α iArr iArrB iBool]
+      have hα : tyAvoid name (TyProv.def p vs) α := by
+        simp only [arrowAt, tyAvoid, tyAvoidList] at h
+        exact h.2.1
+      exact cast_eqFn (semTy_tdOp_avoid I name p vs rTy wp V.1 α hα).symm _
+    · have h1 : ¬ (CProv.undef = CProv.abs name (TyProv.def p vs) ∧
+          arrowAt iArr α (arrowAt iArrB α (boolAt iBool)) =
+            arrowAt 0 rTy (tdTy name p vs)) := fun hc => CProv.noConfusion hc.1
+      have h2 : ¬ (CProv.undef = CProv.rep name (TyProv.def p vs) ∧
+          arrowAt iArr α (arrowAt iArrB α (boolAt iBool)) =
+            arrowAt 0 (tdTy name p vs) rTy) := fun hc => CProv.noConfusion hc.1
+      unfold tdConst
+      rw [dite_eq_right h, dite_eq_right h1, dite_eq_right h2, eqAt?_std]
+
+end TypeDefConst
+
+/-!
+## The two theorems
+
+The terms are the ones `defineTypeOp` builds, with every identifier zero:
+`(λa. abs (rep a)) = (λa. a)` and `(λr. rep (abs r) = r) = (λr. p r)`.
+-/
+
+section TypeDefThms
+
+variable (I : Interp) (name absN repN : OTName) (p : Term) (vs : List String) (rTy : HolType)
+  (wp : Wt [] p (arrowAt 0 rTy (boolAt 0)))
+
+def tdAbsC : Term :=
+  .mk 0 (.const absN (.abs name (.def p vs)) (arrowAt 0 rTy (tdTy name p vs)))
+
+def tdRepC : Term :=
+  .mk 0 (.const repN (.rep name (.def p vs)) (arrowAt 0 (tdTy name p vs) rTy))
+
+def tdAbsRepL : Term :=
+  .mk 0 (.abs (tdTy name p vs)
+    (.mk 0 (.app (tdAbsC name absN p vs rTy)
+      (.mk 0 (.app (tdRepC name repN p vs rTy) (.mk 0 (.bvar 0 (tdTy name p vs))) rTy))
+      (tdTy name p vs)))
+    (arrowAt 0 (tdTy name p vs) (tdTy name p vs)))
+
+def tdAbsRepR : Term :=
+  .mk 0 (.abs (tdTy name p vs) (.mk 0 (.bvar 0 (tdTy name p vs)))
+    (arrowAt 0 (tdTy name p vs) (tdTy name p vs)))
+
+def wtAbsRepL : Wt [] (tdAbsRepL name absN repN p vs rTy)
+    (arrowAt 0 (tdTy name p vs) (tdTy name p vs)) :=
+  .abs [] _ (tdTy name p vs) (tdTy name p vs) 0 0
+    (.app [tdTy name p vs] (tdAbsC name absN p vs rTy) _ rTy (tdTy name p vs) 0 0
+      (.const _ absN _ _ 0)
+      (.app [tdTy name p vs] (tdRepC name repN p vs rTy) _ (tdTy name p vs) rTy 0 0
+        (.const _ repN _ _ 0)
+        (.bvar [tdTy name p vs] 0 (tdTy name p vs) 0 rfl)))
+
+def wtAbsRepR : Wt [] (tdAbsRepR name p vs)
+    (arrowAt 0 (tdTy name p vs) (tdTy name p vs)) :=
+  .abs [] _ (tdTy name p vs) (tdTy name p vs) 0 0
+    (.bvar [tdTy name p vs] 0 (tdTy name p vs) 0 rfl)
+
+def tdRepAbsL : Term :=
+  .mk 0 (.abs rTy
+    (semEqTerm
+      (.mk 0 (.app (tdRepC name repN p vs rTy)
+        (.mk 0 (.app (tdAbsC name absN p vs rTy) (.mk 0 (.bvar 0 rTy)) (tdTy name p vs)))
+        rTy))
+      (.mk 0 (.bvar 0 rTy)) rTy)
+    (arrowAt 0 rTy (boolAt 0)))
+
+def tdRepAbsR : Term :=
+  .mk 0 (.abs rTy (.mk 0 (.app p (.mk 0 (.bvar 0 rTy)) (boolAt 0)))
+    (arrowAt 0 rTy (boolAt 0)))
+
+def wtRepAbsL : Wt [] (tdRepAbsL name absN repN p vs rTy) (arrowAt 0 rTy (boolAt 0)) :=
+  .abs [] _ rTy (boolAt 0) 0 0
+    (wtSemEq
+      (.app [rTy] (tdRepC name repN p vs rTy) _ (tdTy name p vs) rTy 0 0
+        (.const _ repN _ _ 0)
+        (.app [rTy] (tdAbsC name absN p vs rTy) _ rTy (tdTy name p vs) 0 0
+          (.const _ absN _ _ 0)
+          (.bvar [rTy] 0 rTy 0 rfl)))
+      (.bvar [rTy] 0 rTy 0 rfl))
+
+def wtRepAbsR : Wt [] (tdRepAbsR p rTy) (arrowAt 0 rTy (boolAt 0)) :=
+  .abs [] _ rTy (boolAt 0) 0 0
+    (.app [rTy] p _ rTy (boolAt 0) 0 0
+      (weakenUnder [] [rTy] (Γ := []) wp (wt_lc wp))
+      (.bvar [rTy] 0 rTy 0 rfl))
+
+variable (hw : ∀ W : NeVar, ∃ x, tdPred I p rTy wp W x) (hr : tdOld name p vs rTy)
+
+/-- `(λa. abs (rep a)) = (λa. a)` in the extension, at every assignment. -/
+theorem typeDef_absRep (V : NeVar)
+    (φ : (n : OTName) → (ty : HolType) →
+      semTy V.1 (tdInterp I name p vs rTy wp hw hr).op ty) :
+    holds ((tdInterp I name p vs rTy wp hw hr).at V φ)
+      (wtSemEq (wtAbsRepL name absN repN p vs rTy) (wtAbsRepR name p vs)) () := by
+  unfold holds
+  erw [denote_semEq]
+  funext a
+  simp only [wtAbsRepL, wtAbsRepR, denote, tdAbsC, tdRepC]
+  show (tdConst I name p vs rTy wp hw hr V absN (.abs name (.def p vs))
+      (arrowAt 0 rTy (tdTy name p vs)) :
+      semTy V.1 (tdOp I name p vs rTy wp) rTy →
+        semTy V.1 (tdOp I name p vs rTy wp) (tdTy name p vs))
+    ((tdConst I name p vs rTy wp hw hr V repN (.rep name (.def p vs))
+      (arrowAt 0 (tdTy name p vs) rTy) :
+      semTy V.1 (tdOp I name p vs rTy wp) (tdTy name p vs) →
+        semTy V.1 (tdOp I name p vs rTy wp) rTy) a) = a
+  rw [tdConst_abs, tdConst_rep]
+  exact cast_abs_rep (tdOld_carrier I name p vs rTy wp V rTy hr).symm
+    (tdTy_carrier I name p vs rTy wp V).symm
+    (tdAbs I p vs rTy wp hw V) typeOpRep (typeOp_absRep _ _) _ _ a
+
+/-- The predicate has the same value in the extension at `V` as in `I` with
+`vs` bound to their carriers at `V`. -/
+theorem tdPred_heq (hloc : I.Local)
+    (hp : leafAll (fun _ _ ty => tdOld name p vs ty) (fun _ _ => False)
+      (tdOld name p vs) p)
+    (V : NeVar)
+    (φ : (n : OTName) → (ty : HolType) →
+      semTy V.1 (tdInterp I name p vs rTy wp hw hr).op ty) :
+    HEq (denote ((tdInterp I name p vs rTy wp hw hr).at V φ) (Γ := []) () wp)
+      (tdPred I p rTy wp (tdBind vs V)) := by
+  have h := denote_heq ((tdInterp I name p vs rTy wp hw hr).at V φ)
+    (I.dflt (tdBind vs V)) (tdOld name p vs)
+    (fun ty hty => tdOld_carrier I name p vs rTy wp V ty hty)
+    (tdOld_arrow name p vs) wp
+    (leafAll_mono
+      (fun n pr ty hty => ⟨hty, by
+        show HEq (tdConst I name p vs rTy wp hw hr V n pr ty)
+          (I.const (tdBind vs V) n pr ty)
+        unfold tdConst
+        rw [dite_eq_left hty.1]
+        exact (cast_heq _ _).trans
+          (hloc V (tdBind vs V) n pr ty
+            (tyVarsAll_mono (fun m hm => (bindV_map V.1 vs m hm).symm) ty hty.2))⟩)
+      (fun _ _ hf => hf.elim) (fun _ hty => hty) p hp)
+    (by intro x hx; cases hx) () () trivial
+  exact h.2
+
+/-- `(λr. rep (abs r) = r) = (λr. p r)` in the extension, at every assignment. -/
+theorem typeDef_repAbs (hloc : I.Local)
+    (hp : leafAll (fun _ _ ty => tdOld name p vs ty) (fun _ _ => False)
+      (tdOld name p vs) p)
+    (V : NeVar)
+    (φ : (n : OTName) → (ty : HolType) →
+      semTy V.1 (tdInterp I name p vs rTy wp hw hr).op ty) :
+    holds ((tdInterp I name p vs rTy wp hw hr).at V φ)
+      (wtSemEq (wtRepAbsL name absN repN p vs rTy) (wtRepAbsR p rTy wp)) () := by
+  unfold holds
+  erw [denote_semEq]
+  funext r
+  simp only [wtRepAbsL, wtRepAbsR, denote]
+  rw [denote_semEq]
+  have hweak := denote_weakenUnder ((tdInterp I name p vs rTy wp hw hr).at V φ)
+    [] [rTy] [] wp (wt_lc wp) () (envWith rTy r ()) ()
+  simp only [envAppend_nil] at hweak
+  simp only [denote]
+  erw [hweak]
+  show ((tdConst I name p vs rTy wp hw hr V repN (.rep name (.def p vs))
+      (arrowAt 0 (tdTy name p vs) rTy) :
+      semTy V.1 (tdOp I name p vs rTy wp) (tdTy name p vs) →
+        semTy V.1 (tdOp I name p vs rTy wp) rTy)
+    ((tdConst I name p vs rTy wp hw hr V absN (.abs name (.def p vs))
+      (arrowAt 0 rTy (tdTy name p vs)) :
+      semTy V.1 (tdOp I name p vs rTy wp) rTy →
+        semTy V.1 (tdOp I name p vs rTy wp) (tdTy name p vs)) r) = r) = _
+  rw [tdConst_abs, tdConst_rep]
+  exact cast_rep_abs (tdOld_carrier I name p vs rTy wp V rTy hr).symm
+    (tdTy_carrier I name p vs rTy wp V).symm
+    (tdAbs I p vs rTy wp hw V) typeOpRep (tdPred I p rTy wp (tdBind vs V)) _
+    (tdPred_heq I name p vs rTy wp hw hr hloc hp V φ)
+    (typeOp_repAbs _ _) _ _ r
+
+end TypeDefThms
+
 end PanZk.HolMeta
