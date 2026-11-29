@@ -102,7 +102,8 @@
 //! symbols. The zero-knowledge variant (opt-in; the default mode keeps its bytes):
 //!
 //! * **Packed oracle: zero-knowledge BaseFold** \[Dia25, Cons. 4.1\] as specialised in
-//!   \[Binius64, §7.2\]: the packed polynomial gets `kappa >= 2 * queries * 2^fold` uniform high
+//!   \[Binius64, §7.2\]: the packed polynomial gets `kappa = queries * 2^fold_0` (every stage-0
+//!   symbol the distinct queries can open) uniform high
 //!   coefficients in the novel basis (a free shift by `2^l` positions), the code lives on an
 //!   affine subspace disjoint from `span(beta_0, ..., beta_(l-1))` (so the high part's evaluations
 //!   are a nonsingular scaled Vandermonde of the pads \[Dia25, Lemma 4.4\]), a uniform `K`-valued
@@ -139,16 +140,19 @@
 //! `(5 2^l2 + 5) 2^-80`) + per GKR layer the uniform triples and §1 transcripts + leaf
 //! sumcheck transcripts with uniform final table values + the two hiding openings (simulated from
 //! their targets). Expected total distance: `(5 2^l2 + 5) 2^-80 + O(log_n^2) 2^-320 +` the span
-//! bound of §4. Expected cost against the non-zero-knowledge bridge: GKR rounds grow from
-//! 3 to 4 coefficients (one round per layer to 6), the data and mask tables double (blinding
-//! half) and their codewords double again (pads) plus a `K`-valued mask codeword, about `12x`
-//! the commitment work of the data table; proof size grows by the mask openings.
+//! bound of §4. Expected cost against the non-zero-knowledge bridge: a GKR round still sends 3
+//! evaluations except the last round of each layer (5), plus the mask sum and openings; the data
+//! and mask tables double (blinding half), their codewords double again (pads), and each gets a
+//! `K`-valued mask codeword (five `GF(2^64)` limbs per symbol against one for packed bits), so the
+//! commitment work of a bit table grows by roughly an order of magnitude (an estimate for parts
+//! that do not exist yet); proof size grows by the mask openings.
 //!
 //! Measured (laptop, 2 threads, `bitz_gkr::tests::zk_gkr_cost_at_bridge_shapes`, log_n = 13
 //! shapes): hat products (batch 6, product 11) plain 15.4 KB / 22 ms prove / 0.1 ms verify,
-//! zero-knowledge 22.0 KB plus a 417 KB mask opening (539 mask slots in a `2^12` oracle, 390
-//! queries at rate 1/4) / 65 ms / 81 ms; correction products (batch 3, product 14) plain 17.1 KB /
-//! 68 ms / 0.1 ms, zero-knowledge 24.6 KB + 421 KB / 147 ms / 7.5 ms. The mask opening dominates;
+//! zero-knowledge 22.0 KB plus a 442 KB mask opening (539 mask slots in a `2^12` oracle, 390
+//! distinct queries at rate 1/4) / 80 ms / 8.3 ms; correction products (batch 3, product 14)
+//! plain 17.1 KB / 22 ms / 0.1 ms, zero-knowledge 24.6 KB + 435 KB / 60 ms / 8.7 ms (one run,
+//! shared machine). The mask opening dominates;
 //! it is one opening shared by every masked component of a proof.
 //!
 //! # Status
@@ -157,7 +161,7 @@
 //! |---|---|---|
 //! | masked integer round | [`crate::bitz_bridge::masked_round`] | `bitz_masked_round_abort_distance` |
 //! | char-2 sumcheck mask | `dsig_binfield::zk_sumcheck` | `char2_masked_sumcheck_simulator_bijection` |
-//! | GKR layer masks | [`crate::bitz_gkr::prove_zk`] | `BitzZkGkr.layer_mask_bijection` + the sumcheck bijection |
+//! | GKR layer masks | [`crate::bitz_gkr::prove_zk`] | per layer `BitzZkGkr.layer_triple_bijective` and the sumcheck bijection; the multi-layer composition and the `3 / 2^320` bad event are prose, and layer `d` needs the leaf reduction to open `R_d` away from `y*_0` |
 //! | leaf reductions with blinding cells | open | open |
 //! | zero-knowledge BaseFold for `K`-valued oracles (mask oracle) | `dsig_binfield::zk_pcs` | \[Dia25, Thm. 4.3\] (paper, not mechanised) |
 //! | zero-knowledge BaseFold for the packed bit tables | open | \[Dia25, Thm. 4.3\] (paper) |

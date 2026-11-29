@@ -26,18 +26,21 @@
 //! later stages commit folded codewords of `G` as in `crate::pcs`.
 //!
 //! Soundness is that of `crate::pcs`'s BaseFold on `v` word variables (the query count is taken
-//! from [`BinPcsParams`] for `v`), plus `J / |K|` for the batching and `1 / |K|` for the
-//! combination with the mask (the proximity gap of the `alpha`-line is the one BaseFold already
-//! uses for its folds) \[Dia25, Thm. 4.2\].
+//! from [`BinPcsParams`] for `v`, and the queries are distinct fibers), plus `J / |K|` for the
+//! batching and about `2^d0 / |K|` for the correlated agreement of the `alpha`-line with the mask
+//! \[Dia25, Thm. 4.2\]. The verifier accepts only the canonical [`ZkPcsParams::qrom_128`]
+//! parameters, and binds every query's weight (its nonzero entries) and value before `beta`.
 //!
 //! # Zero knowledge
 //!
-//! For `alpha != 0`, `P'' -> G` is a bijection, so `G` is uniform on the `2^l + kappa`-coefficient
+//! For every `alpha`, `P'' -> G` is a bijection, so `G` is uniform on the `2^l + kappa`-coefficient
 //! space subject to `<T', G> = alpha s + s'`, and `s'` is uniform; everything after `alpha` except
 //! the opened fibers of `P'`, `P''` is a function of `G` and the coins. The opened fibers of `P'`
 //! are uniform by the pads, and those of `P''` are `G - alpha P'` there. Every leaf carries a
 //! uniform salt. Simulator: \[Dia25, Thm. 4.3\] (paper; not mechanised here). An opening consumes
-//! the prover state: a second opening of the same `P''` would not be zero knowledge.
+//! the prover state: a second opening of the same `P''` would not be zero knowledge (the verifier
+//! cannot detect one; a caller must not accept two openings under one root). Pads, masks and salts
+//! come from the caller's `sample`, which must be a cryptographic RNG.
 //!
 //! \[Dia25\] Diamond. Zero-knowledge polynomial commitment in binary fields. ePrint 2025/1015.
 //! \[Binius64\] Irreducible. Binius64 blueprint, §7.2.
@@ -281,7 +284,16 @@ fn bind_statement(params: &ZkPcsParams, commitment: &ZkCommitment, queries: &[Li
     t.absorb(b"zkpcs/params", &params.descriptor());
     t.absorb_digest(b"zkpcs/root", &commitment.root);
     t.absorb(b"zkpcs/num-queries", &(queries.len() as u64).to_le_bytes());
-    queries.iter().for_each(|(_, s)| t.absorb_ext(b"zkpcs/value", &[*s]));
+    // Each weight is bound by its nonzero entries (index, value), then its value.
+    for (w, s) in queries {
+        let mut bytes = Vec::new();
+        for (i, x) in w.iter().enumerate().filter(|(_, x)| **x != BinExt::ZERO) {
+            bytes.extend_from_slice(&(i as u64).to_le_bytes());
+            bytes.extend_from_slice(&x.to_bytes());
+        }
+        t.absorb(b"zkpcs/weight", &bytes);
+        t.absorb_ext(b"zkpcs/value", &[*s]);
+    }
     Ok(())
 }
 
@@ -297,12 +309,16 @@ fn batch(queries: &[LinearQuery], beta: BinExt) -> (Vec<BinExt>, BinExt) {
     (weight, s)
 }
 
+/// `queries` distinct stage-0 fibers (sampling without replacement), so the query count is the
+/// number of distinct proximity checks the soundness calculation assumes.
 fn sample_queries(params: &ZkPcsParams, t: &mut BinTranscript) -> Vec<usize> {
     let bits = params.d0() - params.fold_schedule[0];
-    let mut q: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(bits)).collect();
-    q.sort_unstable();
-    q.dedup();
-    q
+    assert!(params.queries <= 1 << bits, "more queries than fibers");
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.len() < params.queries {
+        seen.insert(t.challenge_index(bits));
+    }
+    seen.into_iter().collect()
 }
 
 /// Open the linear queries `<M, T_j> = s_j`. The caller has bound the queries' weights to its
@@ -400,6 +416,9 @@ pub fn verify(params: &ZkPcsParams, commitment: &ZkCommitment, queries: &[Linear
         || proof.inner.len() + 1 != params.fold_schedule.len()
         || proof.final_coeffs.len() != 1 << FINAL_VARS
     {
+        return Err(BinPcsError::Shape);
+    }
+    if *params != ZkPcsParams::qrom_128(params.vars)? {
         return Err(BinPcsError::Shape);
     }
     bind_statement(params, commitment, queries, t)?;
@@ -638,7 +657,8 @@ mod tests {
         for (p, padded) in [(&bare, false), (&params, true)] {
             for (real, is_m1) in [(&m1, true), (&m2, false)] {
                 let (c, proof) = prove(p, real, &qs, 6);
-                check(p, &c, &qs, &proof).unwrap();
+                // The verifier accepts only canonical (padded) parameters.
+                assert_eq!(check(p, &c, &qs, &proof).is_ok(), padded);
                 // Recover the query positions by replaying the verifier's transcript.
                 let positions: Vec<usize> = {
                     let w = 1usize << p.fold_schedule[0];
@@ -656,7 +676,9 @@ mod tests {
         }
     }
 
-    /// Bucket statistics of the revealed values agree for twin messages.
+    /// Sanity check, not a tooth: low-bit bucket statistics of revealed values agree for twin
+    /// messages (the plain encoding would pass this too; the separating test is
+    /// `tooth_unpadded_fibers_identify_the_message`).
     #[test]
     fn zk_pcs_twin_messages_agree_in_distribution() {
         let (params, m1, qs) = setup(7);
