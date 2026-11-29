@@ -12,8 +12,11 @@ definitions at every type instance and under every valuation, given only
 that the open axioms do. Induction runs along the article order: each
 earlier export is satisfied, so each resolved axiom is.
 
-`LinkedFrom` is stated declaratively. That the executable linker
-establishes it is not proved here.
+Only constant definitions are covered: `DefsAgree` fails for an export
+that records a type definition, so such articles cannot be linked here.
+Resolution compares relabeled sequents, so an axiom about an imported
+constant is resolved by an export about the defined constant of that name.
+`LinkCheck.linkValidate` establishes `LinkedFrom` by computation.
 -/
 
 namespace PanZk.HolMeta
@@ -75,7 +78,7 @@ def LinkedFrom (E : DefEnv) (Open : List (List Term × Term)) : List Thm → Lis
 under `E`, every export of every article, relabeled, holds in the model of
 definitions at every type instance and under every valuation, whenever
 the open axioms do. An imported constant is read there as the definition
-its ancestor gave it. -/
+its ancestor gave it. No export may record a type definition. -/
 theorem linked_sat {E : DefEnv} (hEr : EnvErased E) (hq : E eqName = none)
     {Open : List (List Term × Term)} (B : DBase) (V : NeVar)
     (hOpen : Sat Open (tdModel B V)) :
