@@ -1677,11 +1677,11 @@ def mkPrimeFieldSpec (q : Nat) (hq1 : 1 < q)
     exact (modInvNat_spec hq1 (hcop a.val (by omega) a.isLt)).2)
 
 /-- Smallest divisor `≥ d` of `n` (fuel-bounded structural search). -/
-private def minDivFrom (n : Nat) : Nat → Nat → Nat
+def minDivFrom (n : Nat) : Nat → Nat → Nat
   | 0, _ => n
   | fuel + 1, d => if n % d == 0 then d else minDivFrom n fuel (d + 1)
 
-private theorem minDivFrom_spec (n : Nat) (hn : 2 ≤ n) : ∀ (fuel d : Nat),
+theorem minDivFrom_spec (n : Nat) (hn : 2 ≤ n) : ∀ (fuel d : Nat),
     2 ≤ d → d ≤ n → n ≤ d + fuel →
     (∀ k, 2 ≤ k → k < d → n % k ≠ 0) →
     let q := minDivFrom n fuel d
@@ -1831,7 +1831,7 @@ private theorem proper_dvd_p61_sub_one {m : Nat} (hdvd : m ∣ p61 - 1) (hlt : m
     rw [Nat.mul_comm 127] at hdvd
     exact Nat.Coprime.dvd_of_dvd_mul_right hcop hdvd
 
-private theorem powModFuel_eq_of_lt_pow2 : ∀ (fuel base exp m : Nat),
+theorem powModFuel_eq_of_lt_pow2 : ∀ (fuel base exp m : Nat),
     exp < 2 ^ fuel → powModFuel fuel base exp m = (base ^ exp) % m
   | 0, base, exp, m, hlt => by
     have he0 : exp = 0 := by simp at hlt; omega
@@ -1876,7 +1876,7 @@ private theorem lucas_p61_certs :
     ((powModFuel 64 3 ((p61 - 1) / 127) p61 - 1) * 63826195047591197) % p61 = 1 :=
   ⟨rfl, rfl, rfl⟩
 
-private theorem pow_finPrime_eq {q : Nat} (hq1 : 1 < q)
+theorem pow_finPrime_eq {q : Nat} (hq1 : 1 < q)
     (hcop : ∀ a : Nat, 0 < a → a < q → Nat.gcd a q = 1) (x : Fin q) :
     ∀ k : Nat, ((mkPrimeFieldSpec q hq1 hcop).pow x k).val = (x.val ^ k) % q
   | 0 => by
@@ -1889,7 +1889,7 @@ private theorem pow_finPrime_eq {q : Nat} (hq1 : 1 < q)
     change (Fq.pow x k).val = (x.val ^ k) % q at ih
     rw [ih, Nat.mul_mod x.val (x.val ^ k % q), Nat.mod_mod, ← Nat.mul_mod, Nat.pow_succ, Nat.mul_comm]
 
-private theorem pow_mod_dvd {x e m q : Nat} (hdvd : q ∣ m) :
+theorem pow_mod_dvd {x e m q : Nat} (hdvd : q ∣ m) :
     (x ^ e) % q = ((x ^ e) % m) % q := by
   rcases hdvd with ⟨u, rfl⟩
   have hdiv := Nat.div_add_mod (x ^ e) (q * u)
