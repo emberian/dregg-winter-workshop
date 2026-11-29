@@ -5,7 +5,7 @@ The lattice cost models of `ConcreteSecurity/LatticeModel.lean` are functions of
 (`log2`, `2^x`, `π`, `e`). Lean core has no real numbers, so every statement is made over an arbitrary
 linearly ordered field `K` carrying a `RealLog K` structure:
 
-* `log2 : K → K`, additive on products of positives, monotone on positives, `log2 2 = 1`;
+* `log2 : K → K`, additive on products of positives, strictly increasing on positives, `log2 2 = 1`;
 * `exp2 : K → K`, positive, with `log2 (exp2 x) = x`;
 * constants `pi`, `e` with 15-digit rational enclosures.
 
@@ -35,7 +35,7 @@ structure RealLog (K : Type) [Field K] [LE K] [LT K] [IsLinearOrder K] [LawfulOr
   log2 : K → K
   exp2 : K → K
   log2_mul : ∀ x y : K, 0 < x → 0 < y → log2 (x * y) = log2 x + log2 y
-  log2_mono : ∀ x y : K, 0 < x → x ≤ y → log2 x ≤ log2 y
+  log2_lt : ∀ x y : K, 0 < x → x < y → log2 x < log2 y
   log2_two : log2 2 = 1
   exp2_pos : ∀ x : K, 0 < exp2 x
   log2_exp2 : ∀ x : K, log2 (exp2 x) = x
@@ -64,6 +64,12 @@ theorem two_pos' : (0 : K) < 2 := by grind
 namespace RealLog
 
 variable (R : RealLog K)
+
+theorem log2_mono (x y : K) (hx : 0 < x) (h : x ≤ y) : R.log2 x ≤ R.log2 y := by
+  rcases LinearOrder.trichotomy x y with h' | h' | h'
+  · exact Preorder.le_of_lt (R.log2_lt x y hx h')
+  · rw [h']; exact Std.le_refl _
+  · grind
 
 theorem log2_one : R.log2 1 = 0 := by
   have h := R.log2_mul 1 1 OrderedRing.zero_lt_one OrderedRing.zero_lt_one
@@ -333,6 +339,165 @@ theorem log2 (R : RealLog K) {a : Nat} (ha : 0 < a) : (Iv.log2 a).Encl (R.log2 (
   exact ⟨R.log2_lower ha (log2Lo_spec ha), R.log2_upper ha (log2Hi_spec a)⟩
 
 end Iv.Encl
+
+end Field
+
+/-! ## 4. A certified lower bound for `2^y`
+
+`expTab` lists pairs `(c, w)` with `c / 2^60 ≤ 2^(w / 2^40)`, `w = 2^39, 2^38, …`. The chain condition
+`c_{i+1}² ≤ c_i · 2^60` (checked by evaluation) proves each entry from the previous one. -/
+
+def expBits : Nat := 60
+
+def expTab : List (Nat × Nat) :=
+  [(1630477228166597776, 549755813888),
+   (1371062456318104877, 274877906944),
+   (1257269815929830108, 137438953472),
+   (1203965700457697122, 68719476736),
+   (1178167198179750970, 34359738368),
+   (1165475996665667821, 17179869184),
+   (1159181754367685996, 8589934592),
+   (1156047391917129429, 4294967296),
+   (1154483390303177193, 2147483648),
+   (1153702183144312516, 1073741824),
+   (1153311777820267001, 536870912),
+   (1153116624702523243, 268435456),
+   (1153019060527275926, 134217728),
+   (1152970281535252808, 67108864),
+   (1152945892813103187, 33554432),
+   (1152933698645489087, 16777216),
+   (1152927601610046618, 8388608),
+   (1152924553104416454, 4194304),
+   (1152923028854624130, 2097152),
+   (1152922266730483657, 1048576),
+   (1152921885668602342, 524288),
+   (1152921695137708915, 262144),
+   (1152921599872274009, 131072),
+   (1152921552239559508, 65536)]
+
+/-- Chain condition: each mantissa squares below its predecessor and each weight halves. -/
+def expChainOK : Nat → Nat → List (Nat × Nat) → Bool
+  | _, _, [] => true
+  | pc, pw, (c, w) :: rest =>
+    (c * c ≤ pc * 2 ^ expBits) && (2 ^ expBits ≤ c) && (2 * w == pw) && expChainOK c w rest
+
+theorem expTab_ok : expChainOK (2 * 2 ^ expBits) scale expTab = true := by decide +kernel
+
+/-- Greedy product: consume table weights from the remainder `r`, multiplying the mantissa `M`. -/
+def expMul : List (Nat × Nat) → Nat → Nat → Nat × Nat
+  | [], r, M => (r, M)
+  | (c, w) :: rest, r, M => if w ≤ r then expMul rest (r - w) (M * c / 2 ^ expBits) else expMul rest r M
+
+/-- Mantissa at scale `2^60` with `mant / 2^60 ≤ 2^(f / 2^40)`. -/
+def expMant (f : Nat) : Nat := (expMul expTab f (2 ^ expBits)).2
+
+section Field
+
+variable {K : Type} [Field K] [LE K] [LT K] [IsLinearOrder K] [LawfulOrderLT K] [OrderedRing K]
+
+namespace RealLog
+
+variable (R : RealLog K)
+
+/-- Every table entry satisfies `2^40 · (log2 c - 60) ≤ w`. -/
+def TabOK (t : List (Nat × Nat)) : Prop :=
+  ∀ cw ∈ t, 2 ^ expBits ≤ cw.1 ∧ (scale : K) * (R.log2 (cw.1 : K) - (expBits : K)) ≤ (cw.2 : K)
+
+theorem log2_natMul {a b : Nat} (ha : 0 < a) (hb : 0 < b) :
+    R.log2 ((a * b : Nat) : K) = R.log2 (a : K) + R.log2 (b : K) := by
+  rw [Semiring.natCast_mul]; exact R.log2_mul _ _ (natCast_pos' ha) (natCast_pos' hb)
+
+theorem log2_two_pow_nat (L : Nat) : R.log2 ((2 ^ L : Nat) : K) = (L : K) := by
+  rw [Semiring.natCast_pow]
+  have h2 : ((2 : Nat) : K) = 2 := by grind
+  rw [h2]; exact R.log2_two_pow L
+
+theorem log2_natCast_mono {a b : Nat} (ha : 0 < a) (h : a ≤ b) : R.log2 (a : K) ≤ R.log2 (b : K) :=
+  R.log2_mono _ _ (natCast_pos' ha) (OrderedRing.natCast_le_natCast_of_le _ _ h)
+
+theorem tabOK_of_chain : ∀ (t : List (Nat × Nat)) (pc pw : Nat), 0 < pc →
+    (scale : K) * (R.log2 (pc : K) - (expBits : K)) ≤ (pw : K) →
+    expChainOK pc pw t = true → R.TabOK t
+  | [], _, _, _, _, _ => by intro cw h; cases h
+  | (c, w) :: rest, pc, pw, hpc, hp, h => by
+    simp only [expChainOK, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    obtain ⟨⟨⟨hsq, hge⟩, hw⟩, hrest⟩ := h
+    have hcpos : 0 < c := Nat.lt_of_lt_of_le (Nat.pow_pos (by decide)) hge
+    have hlog : R.log2 (c : K) + R.log2 (c : K) ≤ R.log2 (pc : K) + (expBits : K) := by
+      have := R.log2_natCast_mono (Nat.mul_pos hcpos hcpos) hsq
+      rwa [R.log2_natMul hcpos hcpos, R.log2_natMul hpc (Nat.pow_pos (by decide)), R.log2_two_pow_nat] at this
+    have hwK : (pw : K) = 2 * (w : K) := by rw [← hw, Semiring.natCast_mul]; grind
+    have hsc : (0 : K) ≤ (scale : K) := OrderedRing.natCast_nonneg
+    have hc : (scale : K) * (R.log2 (c : K) - (expBits : K)) ≤ (w : K) := by
+      have h1 := OrderedRing.mul_le_mul_of_nonneg_left hlog hsc
+      grind
+    intro cw hmem
+    rcases List.mem_cons.mp hmem with rfl | hmem
+    · exact ⟨hge, hc⟩
+    · exact tabOK_of_chain rest c w hcpos hc hrest cw hmem
+
+theorem expTab_tabOK : R.TabOK expTab := by
+  refine R.tabOK_of_chain expTab (2 * 2 ^ expBits) scale (by decide) ?_ expTab_ok
+  rw [R.log2_natMul (by decide) (Nat.pow_pos (by decide)), R.log2_two_pow_nat]
+  have h2 : R.log2 ((2 : Nat) : K) = 1 := by
+    have : ((2 : Nat) : K) = 2 := by grind
+    rw [this]; exact R.log2_two
+  rw [h2]
+  have hsc : (0 : K) ≤ (scale : K) := OrderedRing.natCast_nonneg
+  grind
+
+theorem expMul_inv : ∀ (t : List (Nat × Nat)) (r M : Nat), R.TabOK t → 2 ^ expBits ≤ M →
+    2 ^ expBits ≤ (expMul t r M).2 ∧
+    (scale : K) * R.log2 (((expMul t r M).2 : Nat) : K) + ((expMul t r M).1 : K)
+      ≤ (scale : K) * R.log2 (M : K) + (r : K)
+  | [], r, M, _, hM => ⟨hM, Std.le_refl _⟩
+  | (c, w) :: rest, r, M, ht, hM => by
+    have hrest : R.TabOK rest := fun cw h => ht cw (List.mem_cons_of_mem _ h)
+    obtain ⟨hc, hcw⟩ := ht (c, w) (List.mem_cons_self ..)
+    simp only at hc hcw
+    unfold expMul
+    split
+    · rename_i hwr
+      have hb : 0 < 2 ^ expBits := Nat.pow_pos (by decide)
+      have hM' : 2 ^ expBits ≤ M * c / 2 ^ expBits := by
+        rw [Nat.le_div_iff_mul_le hb]; exact Nat.mul_le_mul hM hc
+      have hMpos : 0 < M := Nat.lt_of_lt_of_le hb hM
+      have hcpos : 0 < c := Nat.lt_of_lt_of_le hb hc
+      obtain ⟨h1, h2⟩ := expMul_inv rest (r - w) (M * c / 2 ^ expBits) hrest hM'
+      refine ⟨h1, ?_⟩
+      have hfl : M * c / 2 ^ expBits * 2 ^ expBits ≤ M * c := Nat.div_mul_le_self _ _
+      have hlog := R.log2_natCast_mono (Nat.mul_pos (Nat.lt_of_lt_of_le hb hM') hb) hfl
+      rw [R.log2_natMul (Nat.lt_of_lt_of_le hb hM') hb, R.log2_natMul hMpos hcpos, R.log2_two_pow_nat] at hlog
+      have hsc : (0 : K) ≤ (scale : K) := OrderedRing.natCast_nonneg
+      have hlog' := OrderedRing.mul_le_mul_of_nonneg_left hlog hsc
+      have hrw : ((r - w : Nat) : K) = (r : K) - (w : K) := by
+        have : ((r - w + w : Nat) : K) = (r : K) := by rw [Nat.sub_add_cancel hwr]
+        rw [Semiring.natCast_add] at this; grind
+      rw [hrw] at h2
+      grind
+    · exact expMul_inv rest r M hrest hM
+
+/-- `expMant f / 2^60 ≤ 2^(f / 2^40)`, in logarithmic form. -/
+theorem expMant_spec (f : Nat) :
+    2 ^ expBits ≤ expMant f ∧
+    (scale : K) * (R.log2 ((expMant f : Nat) : K) - (expBits : K)) ≤ (f : K) := by
+  obtain ⟨h1, h2⟩ := R.expMul_inv expTab f (2 ^ expBits) R.expTab_tabOK (Nat.le_refl _)
+  refine ⟨h1, ?_⟩
+  rw [R.log2_two_pow_nat] at h2
+  have hr : (0 : K) ≤ (((expMul expTab f (2 ^ expBits)).1 : Nat) : K) := OrderedRing.natCast_nonneg
+  unfold expMant
+  grind
+
+/-- `x ≤ exp2 y` follows from `log2 x ≤ y`. -/
+theorem le_exp2_of_log2_le {x y : K} (h : R.log2 x ≤ y) : x ≤ R.exp2 y := by
+  rcases LinearOrder.trichotomy x (R.exp2 y) with h' | h' | h'
+  · exact Preorder.le_of_lt h'
+  · rw [h']; exact Std.le_refl _
+  · have := R.log2_lt _ _ (R.exp2_pos y) h'
+    rw [R.log2_exp2] at this
+    grind
+
+end RealLog
 
 end Field
 
