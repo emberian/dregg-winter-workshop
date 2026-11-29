@@ -167,6 +167,42 @@ instance : LawfulBEq TmKey where
     · cases h
     · obtain ⟨hb, hbody, ht⟩ := eqOfAnd₃ h; simp [hb, hbody, ht]
 
+instance : LawfulBEq InstKey where
+  rfl {a} := by
+    cases a
+    show instBEqInstKey.beq _ _ = true
+    simp [instBEqInstKey.beq]
+  eq_of_beq {a b} h := by
+    cases a
+    cases b
+    have h' : instBEqInstKey.beq _ _ = true := h
+    simp only [instBEqInstKey.beq, Bool.and_eq_true, beq_iff_eq] at h'
+    simp [h'.1, h'.2]
+
+instance : LawfulBEq TmVarKey where
+  rfl {a} := by
+    cases a
+    show instBEqTmVarKey.beq _ _ = true
+    simp [instBEqTmVarKey.beq]
+  eq_of_beq {a b} h := by
+    cases a
+    cases b
+    have h' : instBEqTmVarKey.beq _ _ = true := h
+    simp only [instBEqTmVarKey.beq, Bool.and_eq_true, beq_iff_eq] at h'
+    simp [h'.1, h'.2]
+
+instance : LawfulBEq CloseKey where
+  rfl {a} := by
+    cases a
+    show instBEqCloseKey.beq _ _ = true
+    simp [instBEqCloseKey.beq]
+  eq_of_beq {a b} h := by
+    cases a
+    cases b
+    have h' : instBEqCloseKey.beq _ _ = true := h
+    simp only [instBEqCloseKey.beq, Bool.and_eq_true, beq_iff_eq] at h'
+    simp [h'.1, h'.2.1, h'.2.2.1, h'.2.2.2]
+
 /-!
 Identity of interned terms.
 
