@@ -30,7 +30,7 @@ recorded definition, although the article proves it.
 - `completeness`, `completeness_classes` (Complete): for theories with
   `HasDNE` and clean axioms, against general models (frames).
 - `hasDNE_of_select` (Diaconescu): `SELECT_AX` alone gives `HasDNE`, by
-  Diaconescu's argument in the ten rules; eta is not used.
+  Diaconescu's argument in `Deriv`; eta is not used.
   `completeness_select` and `completeness_classes_select` need no DNE
   hypothesis.
 - `select_consistent`, `exists_derivModel_select` (SelectModel): the

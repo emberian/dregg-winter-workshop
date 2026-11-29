@@ -115,8 +115,9 @@ theorem checkText_tdModel {text : String} {r : Report} (h : checkText text = .ok
 
 /-- A theorem that records no type definition holds in the model of
 definitions under every valuation whenever its recorded axioms hold there
-at every instance. This covers every export of the vendored articles,
-which define only constants. -/
+at every instance. The vendored articles contain no `defineTypeOp`, so
+every export of theirs records only constant definitions; that is a fact
+about those texts, not proved here. -/
 theorem checkText_tdModel_cdefs {text : String} {r : Report} (h : checkText text = .ok r)
     {th : Thm} (hth : th ∈ r.exports) (hcd : ∀ d, d ∈ th.defs → ∃ n rhs, d = .cdef n rhs)
     (B : DBase) (V : NeVar) (hax : Sat (th.axioms.map axSeq) (tdModel B V))
@@ -154,7 +155,8 @@ theorem eqAt?_ne (V : VarInterp) (O : OpInterp) {n : OTName} (hn : n ≠ eqName)
 
 /-- A base: every undefined operator is a one-element type, primitive
 equality is Lean equality, and every other undefined constant is an
-arbitrary element. It exists, so `checkText_tdModel` is not vacuous. -/
+arbitrary element. So `DBase` is inhabited. It does not make any particular
+axiom true: imported constants are arbitrary here. -/
 noncomputable def stdDBase : DBase where
   op := fun _ _ => PUnit
   opNe := fun _ _ => ⟨PUnit.unit⟩
