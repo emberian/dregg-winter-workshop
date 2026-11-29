@@ -69,6 +69,32 @@ theorem pull_idx {p : EmitLogUpPull} {src tgt : EmitTable}
   subst hja
   exact h2
 
+/-- A booleanity gate of the descriptor makes its column a bit on every row. -/
+theorem bit_col {t : EmitTable} {n c : String} (hsat : Sat d pub wit)
+    (hg : mkBoolGate n t.name c ∈ d.polyGates)
+    (hfind : d.tables.find? (fun x => x.name == t.name) = some t) (r : Nat) (hr : r < 1 <<< t.logRows) :
+    rowZ (d := d) pub wit t r c = 0 ∨ rowZ (d := d) pub wit t r c = 1 :=
+  bit_of_bool (rowZ_nonneg _ _ _ _ _) (rowZ_lt _ _ _ _ _)
+    (polyGate_rowZ (g := mkBoolGate n t.name c) hfind (hsat.1 _ hg) r hr)
+
+/-- Two canonical representatives congruent mod `p61` are equal. -/
+theorem rowZ_eq_of_ofInt {t t' : EmitTable} {r r' : Nat} {c c' : String}
+    (h : rowZ (d := d) pub wit t r c % (p61 : Int) = rowZ (d := d) pub wit t' r' c' % (p61 : Int)) :
+    rowZ (d := d) pub wit t r c = rowZ (d := d) pub wit t' r' c' := by
+  have := rowZ_nonneg (d := d) pub wit t r c
+  have := rowZ_lt (d := d) pub wit t r c
+  have := rowZ_nonneg (d := d) pub wit t' r' c'
+  have := rowZ_lt (d := d) pub wit t' r' c'
+  exact eq_of_emod_eq h (by omega) (by omega)
+
+/-- A canonical representative congruent to a small natural number is that number. -/
+theorem rowZ_eq_nat {t : EmitTable} {r : Nat} {c : String} {n : Nat} (hn : n < 2 ^ 59)
+    (h : rowZ (d := d) pub wit t r c % (p61 : Int) = (n : Int) % (p61 : Int)) :
+    rowZ (d := d) pub wit t r c = n := by
+  have := rowZ_nonneg (d := d) pub wit t r c
+  have := rowZ_lt (d := d) pub wit t r c
+  exact eq_of_emod_eq h (by omega) (by omega)
+
 /-- Residues of two integers in `(-2^59, 2^59)` agree only if they are equal. -/
 theorem int_eq_of_ofInt {a b : Int} (h : ofInt a = ofInt b) (ha : -2 ^ 59 < a ∧ a < 2 ^ 59)
     (hb : -2 ^ 59 < b ∧ b < 2 ^ 59) : a = b := by
