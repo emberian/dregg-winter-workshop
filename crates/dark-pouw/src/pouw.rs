@@ -188,7 +188,8 @@ impl Job {
     }
 }
 
-/// Pre-mining-safe challenge header binding `sigma` (prev_block || coinbase || tx_root), `eta`, and `root_AB`.
+/// Challenge header: `sigma` (on a chain, `chain::BlockTemplate::sigma`, a hash of the parent block's hash, the height,
+/// the target, the coinbase and the transaction root), the nonce `eta`, and the job root `root_AB`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub sigma: Digest,

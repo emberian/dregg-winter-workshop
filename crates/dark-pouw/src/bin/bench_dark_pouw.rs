@@ -149,7 +149,8 @@ fn bench_e2e_tiers(quick: bool) {
     let primes6 = ctx1.primes_vec();
     let w1_pl: Vec<Vec<u8>> = primes6.iter().map(|f| w1.iter().map(|&w| f.from_i64(w as i64) as u8).collect()).collect();
     let (job1, t_com1) = ms(|| Job::commit(Dims { m: rpad1, k: k1, n: n1, r: r1 }, primes6, a_pl6, w1_pl));
-    let h1 = Header { sigma: [0x81u8; 32], eta: 1, root: job1.root() };
+    // One job end to end (one nonce, then the denoise its output needs), on a template rather than a fixed sigma.
+    let h1 = BlockTemplate { prev_hash: GENESIS_PARENT, height: 0, target: 0, coinbase: [0x81; 32], tx_root: [0u8; 32] }.header(1, job1.root());
     let (_, t_bare1) = ms(|| par_map(6, |t| bare_plane(&job1, t)));
     let (outs1, t_hon1) = ms(|| par_map(6, |t| solve_plane_honest(&job1, &h1, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, true).0));
     // Settlement needs the exact integer product (a deployment mines three more planes for it, as the Qwen3.5
@@ -177,7 +178,8 @@ fn bench_e2e_tiers(quick: bool) {
     let wq: Vec<u64> = w2.iter().map(|&w| w.rem_euclid(P61 as i64) as u64).collect();
     let ((ap2, bp2), t_sl2) = ms(|| (slice_planes(&xq, &crt), slice_planes(&wq, &crt)));
     let (job2, t_com2) = ms(|| Job::commit(Dims { m: rpad2, k: k2, n: n2, r: r2 }, primes18(), ap2, bp2));
-    let h2 = Header { sigma: [0xa1u8; 32], eta: 2, root: job2.root() };
+    // One job end to end (one nonce, then the denoise its output needs), on a template rather than a fixed sigma.
+    let h2 = BlockTemplate { prev_hash: GENESIS_PARENT, height: 0, target: 0, coinbase: [0xa1; 32], tx_root: [0u8; 32] }.header(2, job2.root());
     let (_, t_bare2) = ms(|| par_map(NUM_PLANES, |t| bare_plane(&job2, t)));
     let (outs2, t_hon2) = ms(|| par_map(NUM_PLANES, |t| solve_plane_honest(&job2, &h2, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, true).0));
     let (cq, t_crt2) = ms(|| crt_mod_p61(&outs2, &crt));
