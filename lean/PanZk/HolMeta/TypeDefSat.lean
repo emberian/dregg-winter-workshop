@@ -106,3 +106,57 @@ theorem checkText_tdModel {text : String} {r : Report} (h : checkText text = .ok
     exact sat_tdef B V hdo.2 (dOk_of_image hs _ _ (Nat.le_refl _) hdo.1) (hinh _ hd)
 
 end PanZk.HolMeta
+
+namespace PanZk.HolMeta
+
+open PanZk.OpenTheory
+open Classical
+
+theorem eqAt?_ne (V : VarInterp) (O : OpInterp) {n : OTName} (hn : n ≠ eqName) (prov : CProv)
+    (ty : HolType) : eqAt? V O n prov ty = none := by
+  unfold eqAt?
+  split
+  · exact dif_neg fun h => hn h.1
+  · rfl
+
+/-- A base: every undefined operator is a one-element type, primitive
+equality is Lean equality, and every other undefined constant is an
+arbitrary element. It exists, so `checkText_tdModel` is not vacuous. -/
+noncomputable def stdDBase : DBase where
+  op := fun _ _ => PUnit
+  opNe := fun _ _ => ⟨PUnit.unit⟩
+  const := fun V O hO n T => stdConst V O hO n .undef T
+  eqStd := by
+    intro V O hO α i j k
+    unfold stdConst
+    rw [eqAt?_std]
+  coh := by
+    intro V V' O O' hO hO' σ n T hinst hall
+    have hcar : semTy V.1 O (tySubst σ T) = semTy V'.1 O' T := tyAll_self T hall
+    by_cases hn : n = eqName
+    · subst hn
+      obtain ⟨τ, hτ⟩ := hinst
+      subst hτ
+      have hall' : TyAll (fun U => semTy V.1 O (tySubst σ U) = semTy V'.1 O' U)
+          (arrowAt 0 (τ "a") (arrowAt 0 (τ "a") (boolAt 0))) := by
+        have e : tySubst τ (arrowAt 0 (HolType.mk 0 (.var "a"))
+            (arrowAt 0 (HolType.mk 0 (.var "a")) (boolAt 0))) =
+            arrowAt 0 (τ "a") (arrowAt 0 (τ "a") (boolAt 0)) := by
+          rw [tySubst_arrow, tySubst_arrow, tySubst_bool]
+          rfl
+        rw [← e]
+        exact hall
+      have hX : semTy V.1 O (tySubst σ (τ "a")) = semTy V'.1 O' (τ "a") := by
+        simp only [TyAll, arrowAt] at hall'
+        exact tyAll_self _ (hall'.2 _ List.mem_cons_self)
+      show HEq (stdConst V O hO eqName .undef
+          (tySubst σ (arrowAt 0 (τ "a") (arrowAt 0 (τ "a") (boolAt 0)))))
+        (stdConst V' O' hO' eqName .undef (arrowAt 0 (τ "a") (arrowAt 0 (τ "a") (boolAt 0))))
+      unfold stdConst
+      rw [tySubst_arrow, tySubst_arrow, tySubst_bool, eqAt?_std, eqAt?_std]
+      exact heq_eqFn hX
+    · unfold stdConst
+      rw [eqAt?_ne _ _ hn, eqAt?_ne _ _ hn]
+      exact heq_choice hcar _ _
+
+end PanZk.HolMeta
