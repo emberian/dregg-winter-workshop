@@ -566,19 +566,42 @@ theorem circuitDescriptor_sound (c : Circuit) (hwf : GatesWF c.gates)
 
 /-! ## The honest witness -/
 
+/-- Occurrence counts of the values below `n` in one pass. -/
+def tally (n : Nat) (xs : List Nat) : Array Nat :=
+  xs.foldl (fun cnt i => cnt.modify i (· + 1)) (Array.replicate n 0)
+
+theorem tally_foldl (xs : List Nat) : ∀ (cnt : Array Nat) (r : Nat), r < cnt.size →
+    (xs.foldl (fun cnt i => cnt.modify i (· + 1)) cnt)[r]?.getD 0 = cnt[r]?.getD 0 + xs.count r := by
+  induction xs with
+  | nil => intro cnt r _; simp
+  | cons x xs ih =>
+    intro cnt r hr
+    rw [List.foldl_cons, ih _ r (by simpa using hr)]
+    by_cases h : x = r
+    · subst h; simp [hr, Array.getElem_modify]; omega
+    · simp [hr, h, Array.getElem_modify]
+
+theorem tally_get (n : Nat) (xs : List Nat) (r : Nat) (hr : r < n) :
+    (tally n xs)[r]?.getD 0 = xs.count r := by
+  unfold tally
+  rw [tally_foldl xs _ r (by simpa using hr)]
+  simp [hr]
+
 /-- The committed columns of the honest witness, one entry per row of the table: `o` is the
 wire's bit, `x` and `y` are the bits of the wires `xi` and `yi` name, and `mx`, `my` count the
 rows that name each wire. -/
 def witnessColumns (c : Circuit) (pin : Nat → Bool) : List (String × List Nat) :=
-  let vals := (c.eval pin).toArray
+  let vals := evalGatesA pin c.gates
   let xs := colVals c xiOf
   let ys := colVals c yiOf
   let rows := List.range (nRows c)
+  let mx := tally (nRows c) xs
+  let my := tally (nRows c) ys
   [("o", rows.map fun r => (vals[r]?.getD false).toNat),
    ("x", xs.map fun i => (vals[i]?.getD false).toNat),
    ("y", ys.map fun i => (vals[i]?.getD false).toNat),
-   ("mx", rows.map fun r => xs.count r),
-   ("my", rows.map fun r => ys.count r)]
+   ("mx", rows.map fun r => mx[r]?.getD 0),
+   ("my", rows.map fun r => my[r]?.getD 0)]
 
 /-- The honest witness: the entries of `witnessColumns`. -/
 def witnessOf (c : Circuit) (pin : Nat → Bool) : TableAssignment := fun _ col r =>
@@ -596,33 +619,35 @@ section Witness
 variable (c : Circuit) (pin : Nat → Bool) (t : String) (r : Nat)
 
 theorem witnessOf_o : witnessOf c pin t "o" r = Fp61.ofNat (((List.range (nRows c)).map fun r =>
-    (((c.eval pin).toArray)[r]?.getD false).toNat).getD r 0) := rfl
+    ((evalGatesA pin c.gates)[r]?.getD false).toNat).getD r 0) := rfl
 theorem witnessOf_x : witnessOf c pin t "x" r = Fp61.ofNat (((colVals c xiOf).map fun i =>
-    (((c.eval pin).toArray)[i]?.getD false).toNat).getD r 0) := rfl
+    ((evalGatesA pin c.gates)[i]?.getD false).toNat).getD r 0) := rfl
 theorem witnessOf_y : witnessOf c pin t "y" r = Fp61.ofNat (((colVals c yiOf).map fun i =>
-    (((c.eval pin).toArray)[i]?.getD false).toNat).getD r 0) := rfl
+    ((evalGatesA pin c.gates)[i]?.getD false).toNat).getD r 0) := rfl
 theorem witnessOf_mx : witnessOf c pin t "mx" r = Fp61.ofNat (((List.range (nRows c)).map fun r =>
-    (colVals c xiOf).count r).getD r 0) := rfl
+    (tally (nRows c) (colVals c xiOf))[r]?.getD 0).getD r 0) := rfl
 theorem witnessOf_my : witnessOf c pin t "my" r = Fp61.ofNat (((List.range (nRows c)).map fun r =>
-    (colVals c yiOf).count r).getD r 0) := rfl
+    (tally (nRows c) (colVals c yiOf))[r]?.getD 0).getD r 0) := rfl
 
 variable (hr : r < nRows c)
 include hr
 
 theorem wit_o : witnessOf c pin t "o" r = bit ((c.eval pin).getD r false) := by
-  simp [witnessOf_o, hr, bit, List.getD_eq_getElem?_getD]
+  simp [witnessOf_o, hr, bit, List.getD_eq_getElem?_getD, evalGatesA_getD, Circuit.eval]
 theorem wit_x : witnessOf c pin t "x" r = bit ((c.eval pin).getD (xiAt c r) false) := by
-  simp [witnessOf_x, colVals_eq_map, hr, bit, List.getD_eq_getElem?_getD, xiAt]
+  simp [witnessOf_x, colVals_eq_map, hr, bit, List.getD_eq_getElem?_getD, xiAt, evalGatesA_getD,
+    Circuit.eval]
 theorem wit_y : witnessOf c pin t "y" r = bit ((c.eval pin).getD (yiAt c r) false) := by
-  simp [witnessOf_y, colVals_eq_map, hr, bit, List.getD_eq_getElem?_getD, yiAt]
+  simp [witnessOf_y, colVals_eq_map, hr, bit, List.getD_eq_getElem?_getD, yiAt, evalGatesA_getD,
+    Circuit.eval]
 theorem wit_mx : witnessOf c pin t "mx" r =
     Fp61.ofNat ((List.range (nRows c)).filter fun i => xiAt c i == r).length := by
   have h := count_colVals c xiOf r
-  simp [witnessOf_mx, hr, List.getD_eq_getElem?_getD, h, xiAt]
+  simp [witnessOf_mx, hr, List.getD_eq_getElem?_getD, tally_get _ _ r hr, h, xiAt]
 theorem wit_my : witnessOf c pin t "my" r =
     Fp61.ofNat ((List.range (nRows c)).filter fun i => yiAt c i == r).length := by
   have h := count_colVals c yiOf r
-  simp [witnessOf_my, hr, List.getD_eq_getElem?_getD, h, yiAt]
+  simp [witnessOf_my, hr, List.getD_eq_getElem?_getD, tally_get _ _ r hr, h, yiAt]
 
 end Witness
 

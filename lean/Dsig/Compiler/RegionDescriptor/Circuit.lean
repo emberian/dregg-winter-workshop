@@ -112,4 +112,40 @@ theorem take_getD (vals : List Bool) {x r : Nat} (h : x < r) :
     (vals.take r).getD x false = vals.getD x false := by
   simp [List.getD_eq_getElem?_getD, List.getElem?_take_of_lt h]
 
+/-! ## Evaluation into an array -/
+
+/-- `Gate.val` reading the earlier wires from an array. -/
+def Gate.valA (pin : Nat → Bool) (acc : Array Bool) : Gate → Bool
+  | .inp => pin acc.size
+  | .const b => b
+  | .and x y => acc[x]?.getD false && acc[y]?.getD false
+  | .xor x y => acc[x]?.getD false ^^ acc[y]?.getD false
+  | .or x y => acc[x]?.getD false || acc[y]?.getD false
+  | .not x => !acc[x]?.getD false
+
+/-- `evalGates` in one pass with constant-time wire reads. -/
+def evalGatesA (pin : Nat → Bool) (gs : List Gate) : Array Bool :=
+  gs.foldl (fun acc g => acc.push (g.valA pin acc)) #[]
+
+theorem Gate.valA_eq (pin : Nat → Bool) (acc : Array Bool) (g : Gate) :
+    g.valA pin acc = g.val pin acc.toList := by
+  cases g <;> simp [Gate.valA, Gate.val, List.getD_eq_getElem?_getD]
+
+theorem evalGatesA_toList (pin : Nat → Bool) (gs : List Gate) :
+    (evalGatesA pin gs).toList = evalGates pin gs := by
+  have h : ∀ (gs : List Gate) (acc : Array Bool),
+      (gs.foldl (fun acc g => acc.push (g.valA pin acc)) acc).toList =
+        gs.foldl (fun acc g => acc ++ [g.val pin acc]) acc.toList := by
+    intro gs
+    induction gs with
+    | nil => intro acc; rfl
+    | cons g gs ih =>
+      intro acc
+      rw [List.foldl_cons, List.foldl_cons, ih, Array.toList_push, Gate.valA_eq]
+  exact h gs #[]
+
+theorem evalGatesA_getD (pin : Nat → Bool) (gs : List Gate) (r : Nat) :
+    (evalGatesA pin gs)[r]?.getD false = (evalGates pin gs).getD r false := by
+  rw [← evalGatesA_toList, List.getD_eq_getElem?_getD, Array.getElem?_toList]
+
 end Dsig.Compiler.RegionDescriptor
