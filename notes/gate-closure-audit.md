@@ -7,10 +7,12 @@ weakened version would accept. Everything else is **OPEN**.
 
 | Gate | Status | Evidence |
 | :--- | :---: | :--- |
-| G1: odd-conductor `W`-ring, no public subring splitting | CLOSED for the ring identity (the tables are the conductor-127 period ring); non-splitting rests on a standard fact, not mechanized | below |
-| G3: 3-party `Z_p61 → Z_q` share lift without plaintext reconstruction | CLOSED (correctness; openings are pad bijections); full simulation proof open | below |
+| G1a: the slot tables are the conductor-127 index-7 period ring in both CRT coordinates | CLOSED | below |
+| G1b: no public splitting of the secret ring (`Z[ζ_{2 n_Y}] ⊗ O_M` is one field) | OPEN: standard fact (coprime conductors), not mechanized or tested | below |
+| G3a: the lift is exact on its window, for every split and pad; each opening is a bijection of its pad | CLOSED | below |
+| G3b: one corrupted custodian's whole lift view is simulatable | OPEN: no simulation proof; PCG pad uniformity assumed | below |
 | G4: `(Δ, q, C)` noise and scale reconciliation | CLOSED for `validation/`; the earlier compact `C = 2` claim was wrong and is corrected | below |
-| G5: apples-to-apples Bench 3, local kernel separated from the 3-process path | OPEN: archived run requested | below |
+| G5: apples-to-apples Bench 3, local kernel separated from the 3-process path | OPEN: bb2 run queued (`bb2/6959939977`), nothing archived yet | below |
 | `OZAKI_M17` table | CLOSED | below |
 | `H_max = 511` | CLOSED | below |
 | Lazy-MAC guard in `rtl/p61_systolic_pe.v` | CLOSED; the 7-bit counter is redundant | below |
