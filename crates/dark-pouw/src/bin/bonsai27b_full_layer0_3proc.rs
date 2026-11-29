@@ -99,9 +99,20 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     }
     let m = Layer0::load(&model_dir())?;
     let plan = layer::Plan::new(&m);
+    // Preprocessing (input-independent, before the client's input exists): the public token count fixes the
+    // spline schedule.
+    let t_pub: usize = arg(args, "--tokens").ok_or("--tokens missing")?.parse().map_err(|_| "bad --tokens")?;
+    let t_pre = Instant::now();
+    if p.dealer_free {
+        p.net.set_stage("preprocess");
+        p.preprocess_splines(&layer::spline_schedule(&plan, t_pub));
+    }
+    let preprocess_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+    p.net.client.send(b"READY").map_err(|e| e.to_string())?;
     // Client input: t, then this custodian's share of x0.
     let hdr = p.net.client.recv().map_err(|e| e.to_string())?;
     let t = u64::from_le_bytes(hdr[..8].try_into().unwrap()) as usize;
+    assert_eq!(t, t_pub, "client input does not match the preprocessed token count");
     let x0 = dec_u64(&hdr[8..]);
     assert_eq!(x0.len(), t * D);
     let mut mb = if mode_b { Some(modeb::ModeBCustodian::new(&p, &m.out, fb, t)) } else { None };
@@ -138,7 +149,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"one_hot_checked_gates_as_evaluator\":{},\
-\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"dkg_ms\":{:.1},\
+\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
 \"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
         p.spline_gates,
         p.one_hot_gates,
@@ -166,6 +177,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
 struct ModeResult {
     mode: String,
     wall_ms: f64,
+    /// From sending the input shares to receiving every custodian's output and stats.
+    online_wall_ms: f64,
     cos_y: f64,
     max_abs_err_y: f64,
     y: Vec<f32>,
@@ -244,7 +257,7 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
     }
     for i in 0..3 {
         let mut c = Command::new(&exe);
-        c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(["--mode", mode, "--threads", &threads.to_string(), "--fb", &fb.to_string()]);
+        c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(["--mode", mode, "--threads", &threads.to_string(), "--fb", &fb.to_string(), "--tokens", &t.to_string()]);
         if trace {
             c.arg("--trace");
         }
@@ -272,6 +285,14 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         links[id] = Some(l);
     }
     let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
+    // Every custodian finishes its preprocessing before the input exists.
+    for l in links.iter_mut() {
+        let r = l.recv().map_err(|e| format!("CUSTODIAN_ABORT before READY: {e}"))?;
+        if r != b"READY" {
+            return Err("custodian sent something other than READY".into());
+        }
+    }
+    let t_online = Instant::now();
     // Share x0 at 2^24.
     let mut s0 = Stream::new(&urandom32(), "client/share0", 0);
     let mut s1 = Stream::new(&urandom32(), "client/share1", 0);
@@ -289,6 +310,7 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         l.send(&msg).map_err(|e| e.to_string())?;
     }
     // Receive traced openings, the output, and stats.
+    let online_wall_ms: f64;
     let mut stage_cos = Vec::new();
     let mut stats = vec![String::new(); 3];
     let (mut cos_y, mut max_err) = (0f64, 0f64);
@@ -318,6 +340,7 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
             for (i, m) in msgs.iter().enumerate() {
                 stats[i] = String::from_utf8_lossy(&m[5..]).to_string();
             }
+            online_wall_ms = t_online.elapsed().as_secs_f64() * 1e3;
             break;
         }
         let parse = |m: &[u8]| -> (String, u32, Vec<u64>) {
@@ -361,7 +384,7 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
     if checked && client_mac_ok != Some(true) {
         return Err(format!("CLIENT_MAC_REJECT ({client_mac_ok:?})"));
     }
-    Ok(ModeResult { mode: mode.into(), wall_ms, cos_y, max_abs_err_y: max_err, y: y_f32, client_mac_ok, stage_cos, custodians: stats, miner })
+    Ok(ModeResult { mode: mode.into(), wall_ms, online_wall_ms, cos_y, max_abs_err_y: max_err, y: y_f32, client_mac_ok, stage_cos, custodians: stats, miner })
 }
 
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f64 {
@@ -545,11 +568,12 @@ fn client_main(args: &[String]) -> Result<(), String> {
         .iter()
         .map(|res| {
             format!(
-                "{{\"mode\":\"{}\",\"client_output_mac_ok\":{},\"description\":\"{}\",\"wall_ms\":{:.1},\"cos_y_vs_f64_reference\":{:.7},\"max_abs_err_y\":{:.4e},\"stage_cosine\":{{{}}},\"custodians\":[{}]{}}}",
+                "{{\"mode\":\"{}\",\"client_output_mac_ok\":{},\"description\":\"{}\",\"wall_ms\":{:.1},\"online_wall_ms\":{:.1},\"cos_y_vs_f64_reference\":{:.7},\"max_abs_err_y\":{:.4e},\"stage_cosine\":{{{}}},\"custodians\":[{}]{}}}",
                 res.mode,
                 res.client_mac_ok.map(|b| b.to_string()).unwrap_or("null".into()),
                 if res.mode == "a" { "every projection local on each share (8 u8 x s8 byte-limb planes, 0 B); products and nonlinearities in dealer-assisted 3PC with one-round vector-payload AES-DPF splines and the one-hot check" } else { "as mode a, with out_proj outsourced to a miner OS process as a Q5 Matrix-LWE Dark-PoUW job (encrypt per custodian, mine + settle, joint decryption over sockets)" },
                 res.wall_ms,
+                res.online_wall_ms,
                 res.cos_y,
                 res.max_abs_err_y,
                 res.stage_cos.iter().map(|(k, c)| format!("\"{k}\":{c:.7}")).collect::<Vec<_>>().join(","),

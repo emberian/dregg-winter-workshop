@@ -1,4 +1,9 @@
-//! Dealer-free spline correlations for [`Party::spline`] (`--dealer-free`).
+//! Dealer-free spline correlations for [`Party::spline`] (`--dealer-free`), generated in a preprocessing phase.
+//!
+//! [`Party::preprocess_splines`] runs before the client's input arrives. For every entry of
+//! `layer::spline_schedule` (table shape, gate count) it fixes the helper `d = index mod 3` and generates the
+//! correlations of that call. Online, every spline call takes the next entry ([`Party::next_preprocessed_spline`]),
+//! uses its helper as the call's dealer, and aborts if the call's shape or size differs from the schedule.
 //!
 //! The call's dealer `d` becomes the helper of `dark_nonlin::dpf_dkg3`: evaluators `a` and `b` generate the mask
 //! `r` (as additive shares mod `2^R`), the `DPF` point and payload and the `VdpfKey` pair jointly, from their pair
@@ -35,19 +40,46 @@ impl Chan3 for MeshChan<'_> {
 /// Gates per `dpf_dkg3` run: bounds the evaluators' full-tree state (`2^(k-3)` seeds per gate).
 const DKG_CHUNK: usize = 4096;
 
+/// One preprocessed spline call.
+pub struct PreSpline {
+    pub shape: Shape,
+    pub n: usize,
+    /// Helper (the call's dealer).
+    pub d: usize,
+    /// For an evaluator: the correction words in the dealer path's per-gate layout (`b` with its 32-byte check
+    /// tuple appended) and `(mask share, root seed, check tuple)` per gate. `None` for the helper.
+    #[allow(clippy::type_complexity)]
+    pub data: Option<(Vec<u8>, Vec<(u128, [u8; 16], CheckTupleShare)>)>,
+}
+
 impl Party {
-    /// For `a` and `b`: the correction words in the dealer's per-gate layout (`b` with its 32-byte check tuple
-    /// appended) and `(mask share, root seed, check tuple)` per gate. `None` for `d`.
-    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    pub(super) fn spline_corr_dealer_free(&mut self, t0: &VecSplineTable, n: usize, c: u64, d: usize, a: usize, b: usize, kb_cw: usize) -> Option<(Vec<u8>, Vec<(u128, [u8; 16], CheckTupleShare)>)> {
+    /// Offline phase: generate every spline correlation of `schedule` (all traffic offline, input-independent).
+    pub fn preprocess_splines(&mut self, schedule: &[(Shape, usize)]) {
         let t_start = Instant::now();
-        let sh = Shape::of(t0);
+        for (slot, &(sh, n)) in schedule.iter().enumerate() {
+            let d = slot % 3;
+            let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+            let data = self.gen_slot(slot as u64, sh, n, d, a, b);
+            self.pre_spline.push_back(PreSpline { shape: sh, n, d, data });
+        }
+        self.dkg_ms += t_start.elapsed().as_secs_f64() * 1e3;
+    }
+
+    /// Online: the next preprocessed call, which must be for `shape` and `n` gates.
+    pub(super) fn next_preprocessed_spline(&mut self, shape: Shape, n: usize) -> PreSpline {
+        let pre = self.pre_spline.pop_front().unwrap_or_else(|| panic!("custodian {}: spline call beyond the preprocessed schedule", self.id));
+        assert_eq!((pre.shape, pre.n), (shape, n), "custodian {}: spline call does not match the preprocessed schedule", self.id);
+        pre
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn gen_slot(&mut self, slot: u64, sh: Shape, n: usize, d: usize, a: usize, b: usize) -> Option<(Vec<u8>, Vec<(u128, [u8; 16], CheckTupleShare)>)> {
         let me = self.id;
         let ids = [a, b, d];
         let mut shares = Vec::with_capacity(if me == d { 0 } else { n });
         for lo in (0..n).step_by(DKG_CHUNK) {
             let m = DKG_CHUNK.min(n - lo);
-            let base = (c << 32) | lo as u64;
+            let base = (slot << 32) | lo as u64;
             let (pair, own) = (self.pair, self.own);
             let mut ch = MeshChan { net: &mut self.net, ids };
             if me == d {
@@ -59,8 +91,8 @@ impl Party {
         }
         // One-hot check tuples: `a`'s from the pair stream, `b`'s completed and sent by `d`.
         if me == d {
-            let mut so = Stream::new(&self.own, "spline-df/own", c);
-            let mut sa = Stream::new(&self.pair[a], "spline-df/a", c);
+            let mut so = Stream::new(&self.own, "spline-df/own", slot);
+            let mut sa = Stream::new(&self.pair[a], "spline-df/a", slot);
             let mut to_b = Vec::with_capacity(32 * n);
             for _ in 0..n {
                 let (xx, yy) = (so.fp(), so.fp());
@@ -71,11 +103,10 @@ impl Party {
                 }
             }
             self.net.exchange(vec![(b, to_b)], &[], Traffic::Offline);
-            self.dkg_ms += t_start.elapsed().as_secs_f64() * 1e3;
             return None;
         }
         let tuples: Vec<CheckTupleShare> = if me == a {
-            let mut s = Stream::new(&self.pair[d], "spline-df/a", c);
+            let mut s = Stream::new(&self.pair[d], "spline-df/a", slot);
             (0..n).map(|_| CheckTupleShare { x: s.fp(), xx: s.fp(), y: s.fp(), xy: s.fp() }).collect()
         } else {
             let m = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
@@ -87,6 +118,7 @@ impl Party {
                 })
                 .collect()
         };
+        let kb_cw = VdpfKey::key_bytes(sh.k_bits, sh.payload_len) - 16;
         let mut cws = Vec::with_capacity(n * (kb_cw + 32));
         let mut corr = Vec::with_capacity(n);
         for (s, tu) in shares.iter().zip(tuples) {
@@ -100,7 +132,6 @@ impl Party {
             }
             corr.push((s.r_share as u128, s.key.root_seed, tu));
         }
-        self.dkg_ms += t_start.elapsed().as_secs_f64() * 1e3;
         Some((cws, corr))
     }
 }

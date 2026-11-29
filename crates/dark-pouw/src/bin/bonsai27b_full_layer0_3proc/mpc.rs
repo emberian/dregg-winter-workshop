@@ -158,8 +158,10 @@ pub struct Party {
     pub reauthed: u64,
     /// Malicious-dealer test: blend the first key of this custodian's first dealt spline call.
     pub tamper_onehot: bool,
-    /// Generate spline masks and `DPF` keys with `dark_nonlin::dpf_dkg3` instead of the dealer ([`dealerfree`]).
+    /// Spline masks and `DPF` keys come from the preprocessing phase ([`dealerfree`]) instead of the dealer.
     pub dealer_free: bool,
+    /// Preprocessed spline calls, consumed in schedule order.
+    pre_spline: std::collections::VecDeque<dealerfree::PreSpline>,
     /// Wall-clock spent in dealer-free correlation generation (ms).
     pub dkg_ms: f64,
     /// Malicious-custodian test: deviate once at the first opportunity of this step class.
@@ -194,6 +196,7 @@ impl Party {
             reauthed: 0,
             tamper_onehot: false,
             dealer_free: false,
+            pre_spline: std::collections::VecDeque::new(),
             dkg_ms: 0.0,
             tamper: None,
             tamper_fired: false,
@@ -676,12 +679,13 @@ impl Party {
         let chunks = n.div_ceil(CH);
         self.spline_gates += n as u64;
 
-        let (c, d, a, b, sh) = self.unwrap_core(x, Some(&xa.m), P61, 1u64 << val, None);
+        let pre = if self.dealer_free { Some(self.next_preprocessed_spline(dark_nonlin::dpf_dkg3::Shape::of(t0), n)) } else { None };
+        let (c, d, a, b, sh) = self.unwrap_core(x, Some(&xa.m), P61, 1u64 << val, pre.as_ref().map(|p| p.d));
         let me = self.id;
         let stride_b = kb_cw + 32;
         let my_stride = if me == a { kb_cw } else { stride_b };
-        let (cws, corr) = if self.dealer_free {
-            match self.spline_corr_dealer_free(t0, n, c, d, a, b, kb_cw) {
+        let (cws, corr) = if let Some(pre) = pre {
+            match pre.data {
                 None => return (vec![0u64; n], d),
                 Some(x) => x,
             }
