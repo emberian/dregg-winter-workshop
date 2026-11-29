@@ -50,6 +50,12 @@ theorem le_of_sq_le_sq {a b : K} (hb : 0 ≤ b) (h : a * a ≤ b * b) : a ≤ b 
     have h3 := OrderedRing.mul_le_mul_of_nonneg_right (Preorder.le_of_lt h') hb
     grind
 
+theorem le_of_mul_le_mul_left' {s a b : K} (hs : 0 < s) (h : s * a ≤ s * b) : a ≤ b := by
+  rcases LinearOrder.trichotomy a b with h' | h' | h'
+  · exact Preorder.le_of_lt h'
+  · rw [h']; exact Std.le_refl _
+  · have := OrderedRing.mul_lt_mul_of_pos_left h' hs; grind
+
 /-- AM-GM: for every positive `d`, `d L + A/d` is positive and its square is at least `4 A L`. -/
 theorem amgm {d L A : K} (hd : 0 < d) (hL : 0 < L) (hA : 0 < A) :
     0 < d * L + A / d ∧ 4 * A * L ≤ (d * L + A / d) * (d * L + A / d) := by
