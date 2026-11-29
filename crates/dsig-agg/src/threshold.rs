@@ -15,7 +15,8 @@
 //! sharing. The three parties run in one process here; each party function reads only its own
 //! two shares and its two randomness streams.
 
-use dsig_field::keccak::{DOMAIN_MPC_STREAM, PI_SRC, RC, RHO, turboshake256};
+use dsig_field::keccak::bitsliced::{self, Block};
+use dsig_field::keccak::{DOMAIN_MPC_STREAM, RC, turboshake256};
 use dsig_field::par;
 
 use crate::sphincs::hash::{Adrs, FORS_PRF, WOTS_HASH, WOTS_PRF, framed};
@@ -68,33 +69,6 @@ fn stream(key: &[u8; 32], batch: u64, round: usize) -> Words {
     bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
-/// The linear part of a round (`theta`, `rho`, `pi`) on one share.
-fn linear(a: &[u64]) -> Words {
-    let mut c = [[0u64; 64]; 5];
-    for x in 0..5 {
-        for z in 0..64 {
-            c[x][z] = (0..5).fold(0, |acc, y| acc ^ a[64 * (x + 5 * y) + z]);
-        }
-    }
-    let mut t = a.to_vec();
-    for x in 0..5 {
-        for z in 0..64 {
-            let d = c[(x + 4) % 5][z] ^ c[(x + 1) % 5][(z + 63) % 64];
-            for y in 0..5 {
-                t[64 * (x + 5 * y) + z] ^= d;
-            }
-        }
-    }
-    let mut b = vec![0u64; WORDS];
-    for i in 0..25 {
-        let (src, r) = (PI_SRC[i], RHO[PI_SRC[i]] as usize);
-        for z in 0..64 {
-            b[64 * i + z] = t[64 * src + (z + 64 - r) % 64];
-        }
-    }
-    b
-}
-
 /// Party `i`'s share of `x & y` before resharing: `x_i y_i ^ x_i y_(i+1) ^ x_(i+1) y_i ^ alpha_i`.
 #[inline(always)]
 fn and_share(xi: u64, xn: u64, yi: u64, yn: u64, alpha: u64) -> u64 {
@@ -119,7 +93,7 @@ impl Shared {
     /// `Keccak-f[1600]` on shares; `keys[i]` is the randomness key of stream `i`.
     fn keccak_f(&mut self, keys: &[[u8; 32]; 3], batch: u64) {
         for (round, &rc) in RC.iter().enumerate() {
-            let b: [Words; 3] = core::array::from_fn(|s| linear(&self.0[s]));
+            let b: [Block; 3] = core::array::from_fn(|s| bitsliced::linear(self.0[s].as_slice().try_into().expect("a shared state is 1600 words")));
             let streams: [Words; 3] = core::array::from_fn(|s| stream(&keys[s], batch, round));
             for i in 0..3 {
                 let n = (i + 1) % 3;
