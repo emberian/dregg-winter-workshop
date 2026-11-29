@@ -4,11 +4,14 @@
 //! Client preconditions (checked by the client on its own values before sharing; a violation aborts there):
 //! - `rms_norm`: rows pre-scaled by a power of two `2^-e` (secret to the custodians) with `max |x'| <= 1`; the row value
 //!   `c = D eps 2^(-2e)` is shared with the row, so `x' rsqrt(sum x'^2 / D + eps 2^(-2e)) = x rsqrt(mean x^2 + eps)`
-//!   exactly. `e` is the larger of the exponent that puts `max |x'|` in `(1/2, 1]` and the smallest with `c < D` (then
-//!   `c >= D/4`), so `w = sum x'^2 + c` lies in `(1/4, 2 D)`.
-//! - `silu`, `swiglu`: `|gate| < 64`; `swiglu`: `|up| < 256`.
+//!   exactly. `e` is the larger of the exponent that puts `max |x'|` in `(1/2, 1]` and the smallest with `c < D/2`
+//!   (then `c >= D/8`), so `w = sum x'^2 + c` lies in `(1/4, 3 D / 2)` and `v = w / W < 3/4` for `W = next_pow2(2 D)`,
+//!   inside the rsqrt seed table's domain `[-1/64, 63/64)`.
+//! - `silu`, `swiglu`: `|gate| < 63.5` (two buckets inside the table); `swiglu`: `|up| < 256`.
 //! - `soft_max`: rows shifted by their maximum and clamped below at `-32` (`softmax(s - m) = softmax(s)`;
-//!   `exp(-32) < 1.3e-14`), so every entry is in `[-32, 0]`; masked entries are named by a public bitmap.
+//!   `exp(-32) < 1.3e-14`), so every entry is in `[-32, 0]`; masked entries are named by a public bitmap; every row has
+//!   an unmasked entry (its maximum, `exp(0) = 1`), so the row sum is in `[1, len]` and `v = sum / W <= 1/2`.
+//! - shapes: `rows, cols >= 1`, `cols <= 8192` (the rsqrt bound keeps 20 fraction bits up to there).
 //!
 //! Fixed point (fraction bits): inputs `x'` at `2^24`, gate at `2^17`, up at `2^18`, scores at `2^18`; every output at
 //! `2^24`.
@@ -22,7 +25,10 @@ pub const X_FRAC: u32 = 24;
 pub const GATE_FRAC: u32 = 17; // the SiLU table tick: the spline needs no input truncation
 pub const UP_FRAC: u32 = 18;
 pub const SCORE_FRAC: u32 = 18; // the exp table tick
-pub const GATE_ABS: f64 = 64.0;
+pub const GATE_ABS: f64 = 64.0; // the SiLU table's half-width
+/// Client window for gates: two buckets (of `1/4`) inside the table, so neither window case reaches the last bucket
+/// (whose `b + 1` wraps to bucket 0). [`silu_table`] asserts the margin.
+pub const GATE_WINDOW: f64 = 63.5;
 pub const UP_ABS: f64 = 256.0;
 pub const SCORE_MIN: f64 = -32.0;
 
@@ -30,16 +36,23 @@ pub fn silu(x: f64) -> f64 {
     x / (1.0 + (-x).exp())
 }
 
-/// `SiLU` on `[-64, 64)`: 2048 quadratic buckets of width `1/16` (24-bit ring, tick `2^-17`), `Q46`. Worst case over
-/// both window cases (a run evaluates bucket `b` or `b + 1`): `3.6e-6` (`VecSplineTable::sup_error`).
+/// `SiLU` on `[-64, 64)`: 512 quadratic buckets of width `1/4` (24-bit ring, tick `2^-17`), `Q46`. Worst case over
+/// both window cases (a run evaluates bucket `b` or `b + 1`), whole domain: `2.0e-4` (`VecSplineTable::sup_error`;
+/// 2048 buckets give `3.6e-6` at 4x the cost). Every SiLU / SwiGLU output in the forward pass feeds a dark matmul that
+/// quantizes its input row to int8 (step `max / 127`), which this error stays far below; a malicious dealer can move an
+/// output by up to the dual-dealer tolerance, at most `6 sup` (`notes/bonsai27b-3proc-malicious.md`).
 pub fn silu_table() -> VecSplineTable {
-    VecSplineTable::from_fn(11, 13, 2, 46, -GATE_ABS, 2.0 * GATE_ABS, silu)
+    let t = VecSplineTable::from_fn(9, 15, 2, 46, -GATE_ABS, 2.0 * GATE_ABS, silu);
+    let bucket = t.width / t.buckets() as f64;
+    assert!(GATE_WINDOW <= GATE_ABS - 2.0 * bucket, "gate window reaches the table's last bucket");
+    t
 }
 
-/// `exp(min(x, 1))` on `[-32, 32)`: 2048 quadratic buckets of width `1/32` (24-bit ring, tick `2^-18`), `Q46`. Inputs
-/// are `<= 0`; the clamp's kink at 1 is more than a bucket away from every input, so both window cases are smooth.
+/// `exp` on `[-63, 1)`: 2048 quadratic buckets of width `1/32` (24-bit ring, tick `2^-18`), `Q46`. Inputs are in
+/// `[-32, 0]`, more than a bucket from either end. `exp` is smooth on the whole domain, so the dual-dealer tolerance
+/// (the largest adjacent-bucket discrepancy over every bucket pair) stays at the table's own error.
 pub fn exp_table() -> VecSplineTable {
-    VecSplineTable::from_fn(11, 13, 2, 46, SCORE_MIN, -2.0 * SCORE_MIN, |x| x.min(1.0).exp())
+    VecSplineTable::from_fn(11, 13, 2, 46, -63.0, 64.0, f64::exp)
 }
 
 fn row_sums(x: &[u64], group: usize) -> Vec<u64> {
@@ -51,12 +64,12 @@ fn tv(p: &mut Party, x: &Au, vb: u32, s: u32) -> Au {
     if s == 0 { x.clone() } else { p.trunc_v(x, vb, s, true, None) }
 }
 
-/// `rsqrt(v)` for `v` at `2^fv` with `0 < v < 1` (callers pass `w / W` for a power of two `W` by reading `w`'s
-/// integer at `log2 W` more fraction bits): spline seed `rsqrt(max(v, 1/64))`, then `newton` steps
-/// `y <- y (3 - v y^2) / 2`, which increase towards `v^-1/2` from below. `y >= 1` keeps `y^2` at full relative
-/// precision. `y` at `2^fy`, `y < 2^y_int`, `fy` the largest (up to 24) that keeps `y^2` inside the truncation domain.
+/// `rsqrt(v)` for `v` at `2^fv` with `0 < v < 1` and `v > vmin` (callers pass `w / W` for a power of two `W` by
+/// reading `w`'s integer at `log2 W` more fraction bits). Newton steps `y <- y (3 - v y^2) / 2` from the public seed
+/// `y_0 = 1 <= v^-1/2`: the iterates increase towards `v^-1/2` from below, with no dealt correlation in the seed (a
+/// spline seed would let a corrupt dealer shift it by the table's adjacent-bucket tolerance). `y` at `2^fy`,
+/// `y < 2^y_int` with one bit of slack over `vmin^-1/2`.
 pub struct Rsqrt {
-    pub table: VecSplineTable,
     pub fv: u32,
     pub fy: u32,
     pub y_int: u32,
@@ -64,25 +77,29 @@ pub struct Rsqrt {
 }
 
 impl Rsqrt {
-    pub fn new(fv: u32, y_int: u32, newton: usize) -> Self {
-        let table = VecSplineTable::quad256(-1.0 / 64.0, 1.0, |v| 1.0 / v.max(1.0 / 64.0).sqrt());
+    /// `log2_inv_vmin`: `-log2 vmin` (`vmin = 2^-log2_inv_vmin`).
+    pub fn new(fv: u32, log2_inv_vmin: u32) -> Self {
+        let y_int = log2_inv_vmin.div_ceil(2) + 1;
         let fy = ((57 - 2 * y_int) / 2).min(24);
-        assert!(fy >= 20, "rsqrt: y bound 2^{y_int} leaves fewer than 20 fraction bits");
-        Self { table, fv, fy, y_int, newton }
+        assert!(fy >= 18, "rsqrt: y bound 2^{y_int} leaves fewer than 18 fraction bits");
+        // from y_0 = 1 to within 1/3 of v^-1/2 <= 2^(log2_inv_vmin / 2): factor >= 4/3 per step while y^2 v <= 1/3...
+        // conservatively log_{1.5}(2^(y_int)) steps of growth, then quadratic convergence (e <- 1.5 e^2) from e <= 1/3
+        let grow = ((y_int as f64) / 1.5f64.log2()).ceil() as usize;
+        Self { fv, fy, y_int, newton: grow + 6 }
     }
 
     pub fn eval(&self, p: &mut Party, v: &Au) -> Au {
-        let tables = [self.table.clone()];
-        let spec = SplineSpec { tables: &tables, tab_of: None, in_frac: self.fv, val_bits: self.fv + 1 };
         let fy = self.fy;
-        let mut y = p.spline_to_v(&spec, v, fy, self.y_int);
+        // v at 2^36: v >= 2^-16 keeps >= 20 significant bits; v y^2 <= 1 keeps v y^2 at 2^(36 + 20) inside 2^58
         const FS: u32 = 20;
-        const FVN: u32 = 30;
+        const FVN: u32 = 36;
         let vn = if self.fv > FVN { tv(p, v, self.fv + 1, self.fv - FVN) } else { v.lin(|x| x.iter().map(|&a| fp61_mul(a, 1u64 << (FVN - self.fv))).collect()) };
+        let one = p.add_const(&Au::zeros(v.len()), 1u64 << fy);
+        let mut y = one;
         for _ in 0..self.newton {
             let sq = p.square(&y); // y^2 < 2^(2 y_int), at 2^(2 fy)
             let sq = tv(p, &sq, 2 * fy + 2 * self.y_int + 1, 2 * fy - FS);
-            // v y^2 <= 1 (+ the seed's error) while the iteration approaches from below.
+            // v y^2 <= 1 (+ rounding) while the iteration approaches from below
             let pr = p.mul(&vn, &sq);
             let pr = tv(p, &pr, FVN + FS + 2, FVN);
             let neg = pr.lin(|x| x.iter().map(|&a| fp61_sub(0, a)).collect());
@@ -98,15 +115,16 @@ impl Rsqrt {
 pub fn rms_norm(p: &mut Party, x: &Au, c: &Au, d: usize) -> Au {
     let rows = x.len() / d;
     assert_eq!(c.len(), rows);
-    // sum of squares from x' at 2^16 (|x'| <= 1): <= d 2^32 < 2^45
-    let xs = tv(p, x, X_FRAC + 1, X_FRAC - 16);
+    // sum of squares from x' at 2^20 (|x'| <= 1): <= d 2^40 < 2^54 for d <= 8192, at 2^40
+    let xs = tv(p, x, X_FRAC + 1, X_FRAC - 20);
     let sq = p.square(&xs);
-    let ss = sq.lin(|v| row_sums(v, d));
+    let ss = sq.lin(|v| row_sums(v, d)); // <= d 2^40 <= 2^53, at 2^40
+    let ss = tv(p, &ss, 54, 8); // at 2^32, c's scale (one truncation per row)
     let w = ss.add(c);
-    // w = sum x'^2 + c in (1/4, 2 d) (client precondition); v = w / W in (1/(4W), 1)
+    // w = sum x'^2 + c in (1/4, 3d/2) (client precondition); v = w / W in (1/(4W), 3/4)
     let lw = (2 * d).next_power_of_two().trailing_zeros();
-    let y_int = (lw + 2).div_ceil(2); // v > 1/(4W): rsqrt(v) < 2 sqrt(W) <= 2^y_int
-    let rs = Rsqrt::new(32 + lw, y_int, 14);
+    let rs = Rsqrt::new(32 + lw, lw + 2); // v > 1/(4W) = 2^-(lw + 2)
+    let y_int = rs.y_int;
     let y = rs.eval(p, &w); // rsqrt(w / W), at 2^fy
     let pr = p.mul_rows(x, &y, d); // |x' y| <= sqrt(W), at 2^(24 + fy)
     let pr = tv(p, &pr, 24 + rs.fy + y_int + 1, rs.fy); // at 2^24
@@ -134,7 +152,7 @@ pub fn soft_max(p: &mut Party, s: &Au, masked: &[bool], len: usize) -> Au {
     assert_eq!(masked.len(), s.len());
     let t = [exp_table()];
     let spec = SplineSpec { tables: &t, tab_of: None, in_frac: SCORE_FRAC, val_bits: SCORE_FRAC + 6 };
-    let mut e = p.spline_to_v(&spec, s, OUT_FRAC, 1); // (0, 1], at 2^24
+    let mut e = p.spline_to_v(&spec, s, OUT_FRAC, 2); // (0, 1] (+ table error), at 2^24
     for (i, &mk) in masked.iter().enumerate() {
         if mk {
             e.v[i] = 0;
@@ -144,8 +162,7 @@ pub fn soft_max(p: &mut Party, s: &Au, masked: &[bool], len: usize) -> Au {
     let sum = e.lin(|v| row_sums(v, len)); // [1, len] (the row maximum contributes exp(0) = 1), at 2^24
     // v = sum / W in [1/W, 1), rsqrt(v) <= sqrt(W); 1 / sum = rsqrt(v)^2 / W
     let lw = (2 * len).next_power_of_two().max(2).trailing_zeros();
-    let y_int = lw.div_ceil(2) + 1;
-    let rs = Rsqrt::new(OUT_FRAC + lw, y_int, 10);
+    let rs = Rsqrt::new(OUT_FRAC + lw, lw); // v >= 1/W
     let y = rs.eval(p, &sum); // at 2^fy
     let inv = p.square(&y); // W / sum, at 2^(2 fy)
     let inv = tv(p, &inv, 2 * rs.fy + lw + 1, 2 * rs.fy - 24 + lw); // 1 / sum, at 2^24
