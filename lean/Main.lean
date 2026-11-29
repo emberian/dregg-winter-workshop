@@ -11,6 +11,7 @@ import Dsig.Emit.RealCryptoDescriptors
 import Dsig.Emit.Aes128GcmDescriptor
 import Dsig.Emit.MlDsa65Descriptor
 import Dsig.Emit.P256EcdsaDescriptor
+import Dsig.Hypergraph.Fixtures
 
 open Dsig.Ir
 open Dsig.Emit
@@ -34,7 +35,9 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 * `dsig-realcrypto/descriptors/<name>.dsig.cbor` for each of
   `Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors`,
   `Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors`, `Dsig.Emit.P256.p256EmittedDescriptors` and
-  `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`.
+  `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`;
+* `dsig-hypergraph/descriptors/test_circuits.dsig.cbor` (`Dsig.Hypergraph.hgBundle`) and
+  `dsig-hypergraph/tests/kat/hypergraph_kat.txt`.
 
 `dsig-emit nfa SPEC OUT` instead compiles one user NFA spec (see `Dsig.Emit.NfaSpec`).
 
@@ -71,6 +74,18 @@ private def clearingArtifact : Except String (ByteArray × String) := do
   if bytes.size > maxCanonBytes then
     throw "clearing_r1cs exceeds size limit"
   pure (bytes, pin)
+
+private def hypergraphArtifact : Except String (ByteArray × String) := do
+  for (name, ok) in Dsig.Hypergraph.fixtureChecks do
+    unless ok do throw s!"hypergraph fixture {name} is not well formed and ordered"
+  let cb := Dsig.Hypergraph.encodeHgBundle Dsig.Hypergraph.hgBundle
+  unless Dcbor.WF cb do throw "non-canonical CBOR in test_circuits"
+  let bytes := Dcbor.enc cb
+  unless (Dcbor.decode bytes).bind Dsig.Hypergraph.decodeHgBundle ==
+      some (Dsig.Hypergraph.hgBundle.map fun (n, g) => (n.toByteArray.data.toList, g)) do
+    throw "wire decode roundtrip failed in test_circuits"
+  if bytes.length > maxCanonBytes then throw "test_circuits exceeds size limit"
+  pure (ByteArray.mk bytes.toArray, byteListToHexLower (turboShake256List bytes pinDomain 32))
 
 /-- Every output file with its contents, plus the `name / size / pin` report lines. -/
 private def allArtifacts (root : System.FilePath) :
@@ -112,6 +127,11 @@ private def allArtifacts (root : System.FilePath) :
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(realcrypto / "descriptors" / s!"{name}.dsig.cbor", bytes)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
+  let hg := root / "crates" / "dsig-hypergraph"
+  let (hgBytes, hgPin) ← hypergraphArtifact
+  files := files ++ [(hg / "descriptors" / "test_circuits.dsig.cbor", hgBytes),
+    (hg / "tests" / "kat" / "hypergraph_kat.txt", (Kat.renderLines Dsig.Hypergraph.hgKatLines).toUTF8)]
+  report := report ++ [s!"test_circuits\tcbor_bytes={hgBytes.size}\tcbor_pin={hgPin}"]
   pure (files, report)
 
 /-- `dsig-emit nfa SPEC OUT`: compile a user NFA spec (`Dsig.Emit.Certs.parseNfaSpec`) with

@@ -30,6 +30,8 @@ use dsig_field::{Ext5, Fp, par};
 
 use crate::scalar::Scalar;
 
+pub mod loader;
+
 pub type WireId = u32;
 pub type EdgeId = u32;
 
