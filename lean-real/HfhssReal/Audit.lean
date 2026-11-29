@@ -35,6 +35,32 @@ def sourceForm (type : Expr) : Option Expr :=
     else none
   | _ => none
 
+/-- `generic` applied to `ℝ`, its instances and `realLog`: the type of `generic (K := ℝ) realLog`. -/
+def specialise (generic : Name) : MetaM Expr := do
+  let some ci := (← getEnv).find? generic | throwError "real audit: unknown theorem {generic}"
+  let ty ← deltaExpand ci.type (fun n => n == ``RowBound || n == ``RowBoundAut
+    || n == ``PrimalAttackBelow || n == ``PrimalAttainedAt)
+  let .forallE _ _ body _ := ty | throwError "real audit: {generic} does not quantify over a field"
+  let mut t := body.instantiate1 (mkConst ``Real)
+  for _ in [0:6] do
+    let .forallE _ d b _ := t | throwError "real audit: {generic} has fewer instance binders than RealLog needs"
+    let inst ← synthInstance d
+    t := b.instantiate1 inst
+  let .forallE _ d b _ := t | throwError "real audit: {generic} does not quantify over RealLog"
+  unless d.isAppOf ``RealLog do throwError "real audit: {generic}: expected a RealLog binder, found {d}"
+  return b.instantiate1 (mkConst ``HfhssReal.realLog)
+
+/-- The real statement `name` is, up to definitional unfolding, `generic` specialised at `realLog`. -/
+def checkPair (name generic : Name) : MetaM Unit := do
+  let some ci := (← getEnv).find? name | throwError "real audit: unknown theorem {name}"
+  let spec ← specialise generic
+  unless ← withTransparency .default (isDefEq ci.type spec) do
+    throwError "real audit: {name} is not {generic} at realLog"
+
+/-- `HfhssReal.<row>.<model>.real` restates `Hfhss.ConcreteSecurity.Shipped.<row>.<model>`. -/
+def genericOf (name : Name) : Name :=
+  (name.getPrefix.replacePrefix `HfhssReal `Hfhss.ConcreteSecurity.Shipped)
+
 def auditOne (name : Name) : CommandElabM (List String) := do
   let env ← getEnv
   let some ci := env.find? name | throwError "real audit: unknown theorem {name}"
@@ -49,6 +75,9 @@ def auditOne (name : Name) : CommandElabM (List String) := do
   unless unfolded.getUsedConstants.contains ``HfhssReal.realLog do
     throwError "real audit: {name} does not mention realLog"
   let some src := sourceForm ci.type | throwError "real audit: unexpected statement form of {name}"
+  let some gi := env.find? (genericOf name) | throwError "real audit: no generic theorem for {name}"
+  unless gi.type == src do throwError "real audit: {name} does not restate {genericOf name}"
+  liftTermElabM (checkPair name (genericOf name))
   let lines ← liftTermElabM (Audit.describe src)
   let short := name.replacePrefix `HfhssReal .anonymous
   let axs := if axioms.isEmpty then "none" else ", ".intercalate (axioms.toList.map toString)
@@ -70,6 +99,13 @@ elab "#real_audit_one " id:ident : command => do
   let n ← liftCoreM (realizeGlobalConstNoOverloadWithInfo id)
   logInfo ("\n".intercalate (← auditOne n))
 
+/-- Check that `name` restates `generic` at `realLog` (used for the audit's own teeth). -/
+elab "#real_audit_pair " a:ident b:ident : command => do
+  let n ← liftCoreM (realizeGlobalConstNoOverloadWithInfo a)
+  let g ← liftCoreM (realizeGlobalConstNoOverloadWithInfo b)
+  liftTermElabM (checkPair n g)
+  logInfo m!"{n} restates {g} at realLog"
+
 elab "#real_audit" : command => do
   let mut lines : List String := ["realLog: log2 = Real.logb 2, exp2 x = 2 ^ x, pi = Real.pi, e = Real.exp 1"]
   for n in ← entries do
@@ -77,6 +113,42 @@ elab "#real_audit" : command => do
   logInfo ("\n".intercalate lines)
 
 end HfhssReal.Audit
+/-! ### Teeth of the audit -/
+
+namespace HfhssReal
+
+open Hfhss.ConcreteSecurity Hfhss.ConcreteSecurity.Shipped
+
+/-- A restatement weakened behind `False →` is not the generic theorem at `realLog`. -/
+theorem weakened_planes6_classical :
+    False → RowBoundReal planes6.params spikeClassical planes6.weights 518 (753, 5) (1483, 10) :=
+  fun _ => planes6.classical.real
+
+/-- A restatement with a smaller threshold restates nothing it claims. -/
+theorem lowered_planes6_classical :
+    RowBoundReal planes6.params spikeClassical planes6.weights 518 (753, 5) (1482, 10) := by
+  obtain ⟨h1, h2, h3⟩ := planes6.classical.real
+  refine ⟨h1, h2, fun g d β N mass hd hβ hG => le_trans ?_ (h3 g d β N mass hd hβ hG)⟩
+  norm_num
+
+end HfhssReal
+
+/-- info: HfhssReal.planes6.classical.real restates Hfhss.ConcreteSecurity.Shipped.planes6.classical at realLog -/
+#guard_msgs in
+#real_audit_pair HfhssReal.planes6.classical.real Hfhss.ConcreteSecurity.Shipped.planes6.classical
+
+/-- error: real audit: HfhssReal.weakened_planes6_classical is not Hfhss.ConcreteSecurity.Shipped.planes6.classical at realLog -/
+#guard_msgs in
+#real_audit_pair HfhssReal.weakened_planes6_classical Hfhss.ConcreteSecurity.Shipped.planes6.classical
+
+/-- error: real audit: HfhssReal.lowered_planes6_classical is not Hfhss.ConcreteSecurity.Shipped.planes6.classical at realLog -/
+#guard_msgs in
+#real_audit_pair HfhssReal.lowered_planes6_classical Hfhss.ConcreteSecurity.Shipped.planes6.classical
+
+/-- error: real audit: HfhssReal.planes6.classical.real is not Hfhss.ConcreteSecurity.Shipped.planes7.classical at realLog -/
+#guard_msgs in
+#real_audit_pair HfhssReal.planes6.classical.real Hfhss.ConcreteSecurity.Shipped.planes7.classical
+
 /-- error: real audit: Hfhss.ConcreteSecurity.Shipped.planes6.classical still quantifies over RealLog -/
 #guard_msgs in
 #real_audit_one Hfhss.ConcreteSecurity.Shipped.planes6.classical

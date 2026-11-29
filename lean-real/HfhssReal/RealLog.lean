@@ -13,9 +13,9 @@ import Hfhss.ConcreteSecurity.Rows
 With it every statement of `Hfhss.ConcreteSecurity` quantified over `RealLog` specialises to the
 real logarithm, `π` and `e` (`HfhssReal/Rows.lean`).
 
-Teeth: the enclosures are tight to one unit of `10^-15` on both sides (`tooth_pi_*`, `tooth_e_*`), and
-the natural logarithm, which a careless instance might use, violates `log2 2 = 1`
-(`tooth_natural_log_is_not_log2`).
+Teeth: `realLog`'s `π` and `e` are tight to one unit of `10^-15` against the enclosures
+(`tooth_realLog_*`), and the laws admit no structure with `π = 22/7`, with the natural logarithm as
+`log2`, or with `Real.exp` as `exp2` (`tooth_no_realLog_*`).
 -/
 
 namespace HfhssReal
@@ -62,32 +62,47 @@ noncomputable def realLog : RealLog ℝ where
 @[simp] theorem realLog_pi : realLog.pi = Real.pi := rfl
 @[simp] theorem realLog_e : realLog.e = Real.exp 1 := rfl
 
-/-! ## Teeth -/
+/-! ## Teeth
 
-/-- `π` is not above `3.141592653589794`: the upper end of the enclosure cannot move down a unit. -/
-theorem tooth_pi_not_above : ¬ ((3141592653589794 : ℝ) < 1000000000000000 * Real.pi) := by
-  have := pi_hi; intro h; linarith
+The first four are about `realLog` itself: its `π` and `e` sit inside the enclosures and not one unit
+of `10^-15` further out, so the instance carries the true constants. The last three show that the
+`RealLog` laws reject wrong objects: no structure has `π = 22/7`, uses the natural logarithm for
+`log2`, or uses `Real.exp` for `exp2`. -/
 
-/-- `π` is above `3.141592653589793`, not merely `3.141592653589792`: the lower end is attained. -/
-theorem tooth_pi_not_below : ¬ ((1000000000000000 : ℝ) * Real.pi < 3141592653589793) := by
-  have := pi_lo; intro h; linarith
+theorem tooth_realLog_pi_not_above : ¬ ((3141592653589794 : ℝ) < 1000000000000000 * realLog.pi) := by
+  have := pi_hi; intro h; simp only [realLog_pi] at h; linarith
 
-theorem tooth_e_not_above : ¬ ((2718281828459046 : ℝ) < 1000000000000000 * Real.exp 1) := by
-  have := e_hi; intro h; linarith
+theorem tooth_realLog_pi_not_below : ¬ ((1000000000000000 : ℝ) * realLog.pi < 3141592653589793) := by
+  have := pi_lo; intro h; simp only [realLog_pi] at h; linarith
 
-theorem tooth_e_not_below : ¬ ((1000000000000000 : ℝ) * Real.exp 1 < 2718281828459045) := by
-  have := e_lo; intro h; linarith
+theorem tooth_realLog_e_not_above : ¬ ((2718281828459046 : ℝ) < 1000000000000000 * realLog.e) := by
+  have := e_hi; intro h; simp only [realLog_e] at h; linarith
 
-/-- The natural logarithm violates `log2 2 = 1`, so it cannot stand in for `log2`. -/
-theorem tooth_natural_log_is_not_log2 : Real.log 2 ≠ 1 := by
-  have := Real.log_two_lt_d9; norm_num at this; intro h; linarith
+theorem tooth_realLog_e_not_below : ¬ ((1000000000000000 : ℝ) * realLog.e < 2718281828459045) := by
+  have := e_lo; intro h; simp only [realLog_e] at h; linarith
 
-/-- `Real.exp` violates `log2 (exp2 x) = x` at `x = 1`, so it cannot stand in for `exp2`. -/
-theorem tooth_exp_is_not_exp2 : Real.logb 2 (Real.exp 1) ≠ 1 := by
-  intro h
-  have h2 : Real.exp 1 = 2 := by
+/-- No `RealLog ℝ` has `π = 22/7`: `22/7` is outside the enclosure `pi_lt`. -/
+theorem tooth_no_realLog_with_pi_22_7 : ¬ ∃ R : RealLog ℝ, R.pi = 22 / 7 := by
+  rintro ⟨R, hR⟩
+  have h := R.pi_lt
+  rw [hR] at h
+  norm_num at h
+
+/-- No `RealLog ℝ` uses the natural logarithm: `Real.log 2 ≠ 1` breaks `log2_two`. -/
+theorem tooth_no_realLog_with_natural_log : ¬ ∃ R : RealLog ℝ, R.log2 = Real.log := by
+  rintro ⟨R, hR⟩
+  have h := R.log2_two
+  rw [hR] at h
+  have := Real.log_two_lt_d9; norm_num at this; linarith
+
+/-- No `RealLog ℝ` pairs `Real.logb 2` with `exp2 = Real.exp`: `log2 (exp2 1) = 1` would force `e = 2`. -/
+theorem tooth_no_realLog_with_exp : ¬ ∃ R : RealLog ℝ, R.log2 = Real.logb 2 ∧ R.exp2 = Real.exp := by
+  rintro ⟨R, h2, he⟩
+  have h := R.log2_exp2 1
+  rw [h2, he] at h
+  have hx : Real.exp 1 = 2 := by
     have := Real.rpow_logb (b := 2) (x := Real.exp 1) two_pos (by norm_num) (Real.exp_pos 1)
     rw [h, Real.rpow_one] at this; exact this.symm
-  have := e_lo; rw [h2] at this; norm_num at this
+  have := e_lo; rw [hx] at this; norm_num at this
 
 end HfhssReal
