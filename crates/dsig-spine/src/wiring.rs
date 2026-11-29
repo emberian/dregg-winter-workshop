@@ -215,3 +215,111 @@ impl CoVerifier for Wiring {
         Ok(vec![(point, proof.value)])
     }
 }
+
+// ------------------------------------------------------------------------------------------------
+// Zero-knowledge mode
+// ------------------------------------------------------------------------------------------------
+
+/// The wiring of a zero-knowledge spine: the same identity, summed with a masked sumcheck over
+/// the whole table (the blinding half too, where `W` is zero), so its point has a uniform top
+/// coordinate and its claim is hidden by the table's blinding half
+/// ([`crate::zk::Blinding::Table`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WiringZk<'a>(pub &'a Wiring);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WiringZkProof {
+    pub sumcheck: dsig_binfield::zk_sumcheck::ZkSumcheckProof,
+    pub value: BinExt,
+}
+
+impl WiringZkProof {
+    pub fn byte_len(&self) -> usize {
+        self.sumcheck.byte_len() + dsig_binfield::BIN_EXT_BYTES
+    }
+}
+
+impl WiringZk<'_> {
+    fn vars(layout: &Layout) -> usize {
+        layout.bit_vars() + 1
+    }
+}
+
+impl crate::zk::ZkCoProver for WiringZk<'_> {
+    type Proof = WiringZkProof;
+    type Error = WiringError;
+
+    fn mask_degrees(&self, layout: &Layout) -> Vec<Vec<usize>> {
+        vec![vec![2; Self::vars(layout)]]
+    }
+
+    fn prove_zk(
+        &self,
+        table: &crate::zk::ZkBits<'_>,
+        masks: &[dsig_binfield::zk_sumcheck::Char2Mask],
+        _rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<(WiringZkProof, Vec<crate::zk::ZkClaim>, Vec<dsig_binfield::zk_sumcheck::MaskQueries>), WiringError> {
+        let n = Self::vars(table.layout);
+        let [mask] = masks else { return Err(WiringError::Shape) };
+        t.absorb(LABEL, b"zk");
+        let e = self.0.weights(table.layout, t)?;
+        let target = self.0.target(&e);
+        let mut w = vec![BinExt::ZERO; 1 << n];
+        for (i, &(p, q)) in self.0.equal.iter().enumerate() {
+            w[p] ^= e[i];
+            w[q] ^= e[i];
+        }
+        for (k, &(p, _)) in self.0.fixed.iter().enumerate() {
+            w[p] ^= e[self.0.equal.len() + k];
+        }
+        let m: Vec<BinExt> = (0..1usize << n).map(|x| BinExt::from_bit(table.bit(x))).collect();
+        let f = |v: &[BinExt]| v[0] * v[1];
+        let mut oracle = crate::circuit::TableOracle::new(vec![w, m], target, &f);
+        let (sumcheck, rho) = dsig_binfield::zk_sumcheck::prove(target, &mut oracle, &vec![2; n], mask, LABEL_ROUND, t);
+        let value = oracle.tables[1][0];
+        t.absorb_ext(LABEL_VALUE, &[value]);
+        let queries = vec![dsig_binfield::zk_sumcheck::MaskQueries { point: rho.clone(), evals: sumcheck.mask_evals.clone() }];
+        let claim = crate::zk::ZkClaim { point: rho, value, blind: crate::zk::Blinding::Table };
+        Ok((WiringZkProof { sumcheck, value }, vec![claim], queries))
+    }
+}
+
+impl crate::zk::ZkCoVerifier for WiringZk<'_> {
+    type Proof = WiringZkProof;
+    type Error = WiringError;
+
+    fn mask_degrees(&self, layout: &Layout) -> Vec<Vec<usize>> {
+        vec![vec![2; Self::vars(layout)]]
+    }
+
+    fn verify_zk(
+        &self,
+        layout: &Layout,
+        proof: &WiringZkProof,
+        t: &mut BinTranscript,
+    ) -> Result<(Vec<crate::zk::ZkClaim>, Vec<dsig_binfield::zk_sumcheck::MaskQueries>), WiringError> {
+        let n = Self::vars(layout);
+        t.absorb(LABEL, b"zk");
+        let e = self.0.weights(layout, t)?;
+        let target = self.0.target(&e);
+        let (rho, f_final, q) =
+            dsig_binfield::zk_sumcheck::verify(target, &proof.sumcheck, &vec![2; n], LABEL_ROUND, t).ok_or(WiringError::Shape)?;
+        t.absorb_ext(LABEL_VALUE, &[proof.value]);
+        let h = n / 2;
+        let (lo, hi) = (eq_table(&rho[..h]), eq_table(&rho[h..]));
+        let at = |p: usize| lo[p & ((1 << h) - 1)] * hi[p >> h];
+        let mut w = BinExt::ZERO;
+        for (i, &(p, q)) in self.0.equal.iter().enumerate() {
+            w ^= e[i] * (at(p) ^ at(q));
+        }
+        for (k, &(p, _)) in self.0.fixed.iter().enumerate() {
+            w ^= e[self.0.equal.len() + k] * at(p);
+        }
+        if f_final != w * proof.value {
+            return Err(WiringError::Final);
+        }
+        let claim = crate::zk::ZkClaim { point: rho, value: proof.value, blind: crate::zk::Blinding::Table };
+        Ok((vec![claim], vec![q]))
+    }
+}

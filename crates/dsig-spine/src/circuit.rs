@@ -345,3 +345,210 @@ impl CoVerifier for CircuitCo<'_> {
         Ok(self.claims(layout, &rho, proof.finals))
     }
 }
+
+// ------------------------------------------------------------------------------------------------
+// Zero-knowledge mode
+// ------------------------------------------------------------------------------------------------
+
+/// The witness of a masked degree-`d` sumcheck of `f` over tables, for
+/// [`dsig_binfield::zk_sumcheck::prove`]: every node evaluation of the round polynomial.
+pub(crate) struct TableOracle<'f> {
+    pub(crate) tables: Vec<Vec<BinExt>>,
+    pub(crate) claim: BinExt,
+    pub(crate) f: &'f (dyn Fn(&[BinExt]) -> BinExt + Sync),
+    last: Vec<BinExt>,
+}
+
+impl<'f> TableOracle<'f> {
+    pub(crate) fn new(tables: Vec<Vec<BinExt>>, claim: BinExt, f: &'f (dyn Fn(&[BinExt]) -> BinExt + Sync)) -> Self {
+        Self { tables, claim, f, last: Vec::new() }
+    }
+}
+
+impl dsig_binfield::zk_sumcheck::RoundOracle for TableOracle<'_> {
+    fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
+        let msg = dsig_field::sumcheck::multivariate_message(&self.tables, degree, &|v: &[BinExt]| (self.f)(v));
+        let mut full = vec![msg[0], self.claim + msg[0]];
+        full.extend_from_slice(&msg[1..]);
+        self.last = full.clone();
+        full
+    }
+
+    fn bind(&mut self, r: BinExt) {
+        self.claim = dsig_field::poly::interpolate_at(&self.last, r);
+        dsig_field::sumcheck::bind(&mut self.tables, r);
+    }
+}
+
+/// The gate table on a segment with one extra row variable whose upper half is blinding rows:
+/// uniform wires, zero selectors. The zero-check runs masked over all `2^(vars + 1)` rows, so its
+/// point has a uniform top row coordinate and each wire claim is hidden by its column's blinding
+/// rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CircuitZkCo<'a> {
+    pub table: &'a CircuitTable,
+    pub seg: SegId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CircuitZkProof {
+    pub sumcheck: dsig_binfield::zk_sumcheck::ZkSumcheckProof,
+    pub finals: [BinExt; 3],
+}
+
+impl CircuitZkProof {
+    pub fn byte_len(&self) -> usize {
+        self.sumcheck.byte_len() + 3 * dsig_binfield::BIN_EXT_BYTES
+    }
+}
+
+impl<'a> CircuitZkCo<'a> {
+    /// Variables of the segment: rows with the blinding variable, then two column variables.
+    pub fn segment_vars(table: &CircuitTable) -> usize {
+        table.vars + 3
+    }
+
+    fn row_vars(&self) -> usize {
+        self.table.vars + 1
+    }
+
+    pub fn new(layout: &Layout, name: &str, table: &'a CircuitTable) -> Result<Self, CircuitError> {
+        match layout.id(name) {
+            Some(seg) if layout.segment(seg).vars == Self::segment_vars(table) => Ok(Self { table, seg }),
+            _ => Err(CircuitError::Segment),
+        }
+    }
+
+    pub fn position(&self, layout: &Layout, w: Wire, row: usize) -> usize {
+        assert!(row < 1 << self.row_vars(), "row inside the segment");
+        layout.position(self.seg, row + ((w as usize) << self.row_vars()))
+    }
+
+    /// Write the wires `o`, their copies, zero padding rows, and uniform blinding rows.
+    pub fn fill(&self, layout: &Layout, o: &[bool], words: &mut [u64], rng: &mut XofRng) {
+        assert_eq!(o.len(), self.table.rows.len(), "one value per wire");
+        let mut set = |p: usize, b: bool| words[p / 64] = (words[p / 64] & !(1 << (p % 64))) | ((b as u64) << (p % 64));
+        let half = 1usize << self.table.vars;
+        for w in [Wire::O, Wire::X, Wire::Y] {
+            for r in 0..1usize << self.row_vars() {
+                let v = if r < self.table.rows.len() {
+                    let g = self.table.rows[r];
+                    match w {
+                        Wire::O => o[r],
+                        Wire::X => o[g.opx as usize],
+                        Wire::Y => o[g.opy as usize],
+                    }
+                } else if r < half {
+                    false
+                } else {
+                    rng.next_u64() & 1 == 1
+                };
+                set(self.position(layout, w, r), v);
+            }
+        }
+    }
+
+    pub fn copies(&self, layout: &Layout, w: &mut Wiring) {
+        for (r, g) in self.table.rows.iter().enumerate() {
+            w.equal(self.position(layout, Wire::X, r), self.position(layout, Wire::O, g.opx as usize));
+            w.equal(self.position(layout, Wire::Y, r), self.position(layout, Wire::O, g.opy as usize));
+        }
+    }
+
+    fn selectors(&self) -> [Vec<bool>; 5] {
+        let mut s = self.table.selectors();
+        for col in s.iter_mut() {
+            col.resize(1 << self.row_vars(), false);
+        }
+        s
+    }
+
+    fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Vec<BinExt>, CircuitError> {
+        if layout.segment(self.seg).vars != Self::segment_vars(self.table) {
+            return Err(CircuitError::Segment);
+        }
+        t.absorb(LABEL, b"zk");
+        t.absorb(LABEL, &self.table.digest);
+        t.absorb(LABEL, &(self.seg.0 as u64).to_le_bytes());
+        Ok(t.challenge_exts(self.row_vars()))
+    }
+
+    fn claims(&self, layout: &Layout, rho: &[BinExt], finals: [BinExt; 3]) -> Vec<crate::zk::ZkClaim> {
+        [Wire::O, Wire::X, Wire::Y]
+            .iter()
+            .zip(finals)
+            .map(|(&w, v)| {
+                let mut point = layout.lift_sub(self.seg, rho, w as usize);
+                point.push(BinExt::ZERO);
+                crate::zk::ZkClaim {
+                    point,
+                    value: v,
+                    blind: crate::zk::Blinding::Segment { coord: self.table.vars, span: 0..self.table.vars },
+                }
+            })
+            .collect()
+    }
+
+    fn degrees(&self) -> Vec<usize> {
+        vec![DEGREE; self.row_vars()]
+    }
+}
+
+impl crate::zk::ZkCoProver for CircuitZkCo<'_> {
+    type Proof = CircuitZkProof;
+    type Error = CircuitError;
+
+    fn mask_degrees(&self, _layout: &Layout) -> Vec<Vec<usize>> {
+        vec![self.degrees()]
+    }
+
+    fn prove_zk(
+        &self,
+        table: &crate::zk::ZkBits<'_>,
+        masks: &[dsig_binfield::zk_sumcheck::Char2Mask],
+        _rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<(CircuitZkProof, Vec<crate::zk::ZkClaim>, Vec<dsig_binfield::zk_sumcheck::MaskQueries>), CircuitError> {
+        let tau = self.bind(table.layout, t)?;
+        let [mask] = masks else { return Err(CircuitError::ProofShape) };
+        let rows = 1usize << self.row_vars();
+        let wire = |w: Wire| -> Vec<BinExt> { (0..rows).map(|r| ext(table.bit(self.position(table.layout, w, r)))).collect() };
+        let mut tables = vec![eq_table(&tau)];
+        tables.extend(self.selectors().iter().map(|s| s.iter().map(|&b| ext(b)).collect::<Vec<_>>()));
+        tables.extend([wire(Wire::O), wire(Wire::X), wire(Wire::Y)]);
+        let f = |v: &[BinExt]| v[0] * row_poly(&v[1..]);
+        let mut oracle = TableOracle::new(tables, BinExt::ZERO, &f);
+        let (sumcheck, rho) = dsig_binfield::zk_sumcheck::prove(BinExt::ZERO, &mut oracle, &self.degrees(), mask, LABEL_ROUND, t);
+        let finals = [oracle.tables[6][0], oracle.tables[7][0], oracle.tables[8][0]];
+        t.absorb_ext(LABEL_FINAL, &finals);
+        let queries = vec![dsig_binfield::zk_sumcheck::MaskQueries { point: rho.clone(), evals: sumcheck.mask_evals.clone() }];
+        Ok((CircuitZkProof { sumcheck, finals }, self.claims(table.layout, &rho, finals), queries))
+    }
+}
+
+impl crate::zk::ZkCoVerifier for CircuitZkCo<'_> {
+    type Proof = CircuitZkProof;
+    type Error = CircuitError;
+
+    fn mask_degrees(&self, _layout: &Layout) -> Vec<Vec<usize>> {
+        vec![self.degrees()]
+    }
+
+    fn verify_zk(
+        &self,
+        layout: &Layout,
+        proof: &CircuitZkProof,
+        t: &mut BinTranscript,
+    ) -> Result<(Vec<crate::zk::ZkClaim>, Vec<dsig_binfield::zk_sumcheck::MaskQueries>), CircuitError> {
+        let tau = self.bind(layout, t)?;
+        let (rho, f_final, q) = dsig_binfield::zk_sumcheck::verify(BinExt::ZERO, &proof.sumcheck, &self.degrees(), LABEL_ROUND, t)
+            .ok_or(CircuitError::ProofShape)?;
+        t.absorb_ext(LABEL_FINAL, &proof.finals);
+        let mut s: Vec<BinExt> = self.selectors().iter().map(|col| mle_eval_bits(&pack(col), &rho)).collect();
+        s.extend(proof.finals);
+        if f_final != eq_eval(&tau, &rho) * row_poly(&s) {
+            return Err(CircuitError::Final);
+        }
+        Ok((self.claims(layout, &rho, proof.finals), vec![q]))
+    }
+}
