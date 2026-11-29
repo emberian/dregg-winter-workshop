@@ -43,7 +43,7 @@ fn main() {
     let proof = proof.unwrap();
     println!("bridges: {} for the program, {} for sha256", proof.prog.groups.len(), proof.sha.groups.len());
     let (total, [opening, prog, sha, ram, wiring]) = proof.byte_len();
-    println!("threads: {}", dsig_field::par::threads());
+    println!("threads: {}, clmul: {:?}", dsig_field::par::threads(), dsig_binfield::clmul::backend());
     println!("prove:  median {:?} (min {:?}, max {:?}) over {runs} runs", prove[runs / 2], prove[0], prove[runs - 1]);
     println!("  last run: {phases:?}");
     println!("verify: median {:?} (min {:?}, max {:?})", verify[runs / 2], verify[0], verify[runs - 1]);
