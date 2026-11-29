@@ -141,6 +141,7 @@ then except with the coprocessor's own error its relation holds on its segments.
 
 * **Keccak** (`src/keccak.rs`): `crates/dsig-keccak-gkr`, **reused**; the adapter derives the
   prover's claims by replaying the verifier on a copy of the transcript.
+* **Boolean gate circuits** (`src/circuit.rs`): section 3.4.
 * **Twist RAM** (`src/twist.rs`): section 4.
 * **Wiring** (`src/wiring.rs`): section 3.2.
 
@@ -154,8 +155,9 @@ The statement lists pairs `(p_i, q_i)` of table positions ("these bits are equal
 except with probability `⌈log #constraints⌉ / |E|`. One degree-2 sumcheck over the table reduces
 this to one claim `m~(ρ)`; the verifier computes `W_r~(ρ)` from the public list.
 
-Wiring is how coprocessors compose and how `pub` is enforced. In the slice it carries 2,448
-copies and 35,552 constants in 1,720 bytes and 28 ms of proving. It replaces the copy
+Wiring is how coprocessors compose and how `pub` is enforced. In the slice it carries 20,884
+copies (18,436 of them the operand copies of the program's gates) and 35,552 constants in 1,480
+bytes and 7 ms of proving. It replaces the copy
 constraints, the public-input argument and the precompile I/O tables of a CPU-style zkVM.
 **New**; tested with teeth. In Lean, `Dsig.Spine.Wiring.wiring_zero_test` (**proved**): if a
 constraint fails, the weighted sum of the defects vanishes at no more than an `n / |S|` fraction
@@ -182,17 +184,46 @@ makes the spine its commitment scheme:
   same bits. Each bridge commits and opens a small mask table of its own: the only commitment
   outside the spine.
 
-Instances in the slice: the SHA-256 compression of
-`crates/dsig-realcrypto/src/sha256_circuit.rs` with its pinned descriptor (**reused**), and the
-compiled program (**reused** compiler, embedded artifact). The fold along `r_c` and the bridge
-are **not proved in Lean**. **Open.**
+The slice's instance is the SHA-256 compression of `crates/dsig-realcrypto/src/sha256_circuit.rs`
+with its pinned descriptor (**reused**). The fold along `r_c` and the bridge are **not proved in
+Lean**. **Open.** It is now nine tenths of the slice's prover (section 8): a compression is a
+circuit of 32-bit additions and bitwise functions, and proving it over `F_p` and bridging back
+costs what the compiled program cost before section 3.4. Moving it to `GF(2)` needs the adders
+as carry chains (or a lookup); **open**, and owned with `dsig-realcrypto-zk`.
 
-**This is where the time goes** (section 8): the bridges and the `F_p` sumchecks are 97% of
-the prover. A compiled program is a boolean circuit, and proving it over `F_p` and bridging back
-is not its native algebra. The native form is a zerocheck of the gate equations over `E`
-(`and`: `o = xy`; `xor`: `o = x + y`) with the operand copies as wiring, and no bridge. It
-needs a characteristic-2 reading of `circuitDescriptor_sound`. **Open**, and the first thing to
-build next.
+### 3.4 Boolean gate circuits over `GF(2)`
+
+`crates/dsig-spine/src/circuit.rs`, `lean/PanZk/Zkvm/BinaryCircuit.lean`,
+`lean/PanZk/Zkvm/BinaryCompile.lean`. **New.**
+
+The compiler lowers a fragment statement to a boolean gate circuit (`regionGates` in
+`lean/Dsig/Compiler/RegionDescriptor/Compile.lean`, **reused**) and that circuit to an `F_p`
+descriptor. A gate is natively a `GF(2)` polynomial, so the slice skips the descriptor:
+
+* `gateRow` writes each gate as selector bits `(live, c0, c1x, c1y, c2)` with
+  `o = c0 + c1x x + c1y y + c2 x y`, and its operand wires. `panzk-zkvm-emit gates` prints the
+  rows; the Rust never computes a selector.
+* `CircuitCo` checks every row with one degree-4 zero-check over `GF(2^320)` and returns one
+  claim on each wire column `o, x, y`. The operand copies `x(r) = o(opx)`, `y(r) = o(opy)` are
+  wiring pairs. Every committed value is a bit, so there is no range check and no bridge.
+* `CircuitTable::eval` runs the rows forward: the circuit's witness generator.
+
+Lean (**proved**): `rowSat_eval` (wires satisfying the rows and copies are the circuit's values),
+`rowSat_complete`, `binary_region_sound` / `binary_region_complete` (the shape of
+`compileRegion_sound` / `_complete`), `binary_region_eval` (with nothing public, the input rows
+decode to some input words and the output rows hold the region's value on them), and
+`binary_compile_sound`: if the wires satisfy the table of a statement's circuit and both `ok`
+ports hold `1`, crepLang evaluates the statement from the state on the input rows to the state on
+the output rows. Every port is a committed wire, so pinning any of them to public bits is the
+masked statement of section 1.3, with no range side condition. Teeth: a false output violates its
+row; without the operand copies it satisfies every row equation; the `x y` selector separates
+`xor` from `or`. In Rust (`crates/dsig-spine/tests/spine.rs`): on random well-formed tables a
+wrong output bit is rejected by the zero-check, and a row that reads a wrong operand but
+satisfies its own equation is rejected by the wiring and accepted without that one copy.
+
+Not proved: the zero-check and its sumcheck (argued in the module header, error
+`5 n / |E|`), the same gap as link 17. The interpreter of the rows, `row_poly`, is a named Law #1
+allowlist entry.
 
 ## 4. Memory: Twist over committed bits
 
@@ -293,30 +324,31 @@ message. The statement: *there is a message with this magic and length whose pay
 How it is built: `PanZk.Zkvm.slice` is the program as steps; `panzk-zkvm-emit` prints
 `externalize slice` as crepLang; `crates/panzk-zkvm/sha-msg.py` wraps it in a vector with the states of
 one run; `panzk-emit`, the verified compiler's emitter, checks the vector against
-`Crep.evaluate` and writes the descriptor (9,218 gates), its pin, and the witness columns.
-The Rust crate authors no gates; it does author the wiring, which is where the hash is bound to
-the memory and is tested, not proved (link 12).
+`Crep.evaluate` and writes the descriptor (9,218 gates) with its witness columns, and
+`panzk-zkvm-emit gates` prints the same circuit as binary rows. The Rust crate authors no gates;
+it computes the program's wires from the rows (`System::wires`) for any message, and a test checks
+that they are the emitter's wires on every gate for the embedded run. It does author the wiring,
+which is where the hash is bound to the memory and is tested, not proved (link 12).
 
-The table (`2^21` bits, 256 kB): the compiled circuit (`2^20`), the SHA-256 round table
-(`2^17`), the `Ram` trace. Coprocessors, in order: the program's descriptor, the SHA-256
+The table (`2^18` bits, 32 kB): the program's wires (`2^16`), the SHA-256 round table (`2^17`),
+the `Ram` trace. Coprocessors, in order: the program's gate rows over `GF(2)`, the SHA-256
 descriptor, Twist, wiring. The wiring ties a response variable to the read value of its cycle;
 a request variable to its cycle's address bits and its remaining bits to those of `base`; the
 message schedule to the bytes the call reads, followed by the padding of a 32-byte message;
 `H_out` to the bytes the call writes; every `pub` bit to its constant.
 
-Tests (`crates/panzk-zkvm/tests/slice.rs`): the honest run verifies; another digest or base is
-rejected; and three teeth, each a table in which exactly one thing is wrong and a checker with
-exactly that check removed accepts:
+Tests (`crates/panzk-zkvm/tests/slice.rs`): the honest run verifies; a random payload at another
+base verifies; another digest or base is rejected; and four teeth, each a table in which exactly
+one thing is wrong and a checker with exactly that check removed accepts:
 
 | Forgery | Rejected by | Accepted without |
 | --- | --- | --- |
 | the memory holds another magic than the program loaded | wiring | the 64 copies of that response |
+| the program's result wires claim `0` on a run that computes otherwise | the gate rows | the gate rows |
 | the payload hashes to something else and the loads return `D` anyway | Twist | the memory argument |
 | the call hashes a block other than the one in memory | wiring | the 256 copies of the message schedule |
 
-**Limits of the slice.** One fixed input: the prover's columns for the compiled program come
-from the Lean emitter's run on that input, and a Rust witness generator from the descriptor's
-gate table does not exist. The variable numbering of the program is restated in
+**Limits of the slice.** The variable numbering of the program is restated in
 `crates/panzk-zkvm/src/program.rs` and checked against the emitted columns by a test, not
 derived from Lean. The payload is exactly 32 bytes: the length is checked by the program and the
 padding of a 32-byte message is a constant of the wiring, so no other length can be proved.
@@ -336,22 +368,28 @@ a theorem today. Section 9 lists its links and the state of each.
 ## 8. Measurements
 
 `cargo run --release -p panzk-zkvm --example slice`, at the commit that adds this section.
-Apple M2 Max, 4 threads (`DSIG_THREADS=4`), median of 5, on a machine shared with other builds:
-the run below had a load average near 11, and runs under a load average above 40 took up to
-4.7 s to prove.
+Apple M2 Max, median of 5, on a machine shared with other builds (load average near 57).
 
-| | |
-| --- | --- |
-| prove | 2.4 s (min 2.3, max 2.8) |
-| verify | 37 ms |
-| proof | 1,121,300 bytes |
-| committed | 2^21 bits (262,144 bytes) |
+| | 1 thread | 4 threads |
+| --- | --- | --- |
+| prove | 1.22 s | 0.79 s |
+| verify | 39 ms | 28 ms |
+| proof | 477,812 bytes | |
+| committed | 2^18 bits (32,768 bytes) | |
 
-Prover by phase: commit 9 ms; the program's descriptor with its two bridges 2.03 s; the SHA-256
-descriptor with its two bridges 0.39 s; Twist 0.2 ms; wiring 28 ms; the opening 44 ms. Proof by
-part: opening 387,628; program 443,554; SHA-256 284,358; Twist 4,040; wiring 1,720.
+Prover by phase at 4 threads: commit 1 ms; the program's gate rows 8 ms; the SHA-256 descriptor
+with its two bridges 0.72 s; Twist 1 ms; wiring 7 ms; the opening 12 ms. Witness generation in
+Rust (the program's wires, the compression trace, the memory trace) is 0.5 ms and is included.
+Proof by part: opening 185,394; program 2,360; SHA-256 284,538; Twist 4,040; wiring 1,480.
 
-Not counted: the witness of the compiled program, which the Lean emitter writes in 1.8 s.
+Before section 3.4 the same slice took 2.4 s at 4 threads, of which the program's `F_p`
+descriptor and its two bridges were 2.03 s, with a 1,121,300-byte proof over a `2^21`-bit table.
+
+**x86 builds.** `clmul_u64` used `PCLMULQDQ` only when the build enabled it, which the default
+`x86_64` target does not, so a plain `cargo build` on x86 ran a 64-step software product for
+every binary-field multiplication: the slice at one thread on an EPYC did not finish in 23
+minutes. It now finds the instruction at run time (dsig-v2 `407b9c2`); the example prints the
+backend it used. A timing run of the fixed build on that EPYC is queued and not yet back.
 
 **Against published numbers.** The zksecurity `zkvm-benchmarks` report in the S-two book
 (<https://docs.starknet.io/learn/S-two-book/benchmarks>, commit `f27856ec`, 3 July 2025; 48-vCPU
@@ -365,7 +403,7 @@ SHA-256 of 256 bytes, its smallest size:
 | RISC Zero, SHA precompile | 8.3 s | 22 ms | 223 kB |
 | SP1 | 12.7 s | 108 ms | 1,316 kB |
 | SP1, SHA precompile | 34.0 s | 83 ms | 1,316 kB |
-| this slice (32 bytes and the parse) | 2.4 s | 37 ms | 1,121 kB |
+| this slice (32 bytes and the parse) | 0.79 s | 28 ms | 478 kB |
 
 What this comparison does and does not show:
 
@@ -376,27 +414,24 @@ What this comparison does and does not show:
 * It is one point. No size sweep was run, so nothing here separates this prover's fixed cost
   from its cost per compression or per gate. The published systems are flat at small sizes
   (SP1 takes 12.7 s at 256 bytes and 15.0 s at 2,048), so their rows are mostly fixed cost; the
-  slice's 2.4 s is the cost of this one instance and should not be read as either.
+  slice's 0.79 s is the cost of this one instance and should not be read as either.
 * The cost per compression is worse. The SHA-256 phase of this run, one compression in its own
-  `2^17`-bit segment with an `F_p` descriptor and two bridges, took 0.39 s. From the same
+  `2^17`-bit segment with an `F_p` descriptor and two bridges, took 0.72 s. From the same
   report SP1 goes from 12.7 s at 256 bytes to 52.6 s at 32,768 bytes, about 0.08 s per
   compression. Several compressions in one table would share the bridges; that is not built and not
   measured.
-* The proof is five to six times the size of Jolt's or RISC Zero's. 388 kB is one `BinPcs`
-  opening at the 128-bit QROM target; 728 kB is the two descriptors' PIOP proofs and their four
+* The proof is two to three times the size of Jolt's or RISC Zero's. 185 kB is one `BinPcs`
+  opening at the 128-bit QROM target; 285 kB is the SHA-256 descriptor's PIOP proof and its two
   BitZ bridges, each bridge with its own mask commitment and opening.
 * Verification is in the same range.
 
 **Where the design fits hardware, and where it stalls.** Committing (an additive FFT over
-`GF(2^64)` and a TurboSHAKE Merkle tree), Twist, wiring and the opening are carry-less
-multiplications and XORs over packed bit tables driven by 256-entry byte tables; together they
-are 81 ms of 2.5 s. That is SIMD- and GPU-friendly bit-slicing, but it is not the `int8` GEMM
-shape a matrix unit wants. The other 97% is the `F_p` PIOP and the BitZ bridge: 61-bit field
-sumchecks and a grand product in the exponent of `GF(2^320)^*`, scalar-heavy and the worst fit
-of all. So the stall is exactly the non-native part. Two ways out: the native gate check of
-section 3.3 (removes it, stays bit-sliced), or a word-level backend with byte limbs and byte
-lookups under a matmul-native commitment (the compiler lane's 16-bit-limb backend and
-`dsig-lattice-pcs` point that way). Neither is measured here.
+`GF(2^64)` and a TurboSHAKE Merkle tree), the gate rows, Twist, wiring and the opening are
+carry-less multiplications and XORs over packed bit tables driven by 256-entry byte tables;
+together they are 30 ms of 0.79 s. That is SIMD- and GPU-friendly bit-slicing, but it is not the
+`int8` GEMM shape a matrix unit wants. The other nine tenths is the SHA-256 `F_p` PIOP and its
+BitZ bridges: 61-bit field sumchecks and a grand product in the exponent of `GF(2^320)^*`,
+scalar-heavy and the worst fit of all. The stall is exactly the remaining non-native part.
 
 ## 9. The chain
 
@@ -413,14 +448,15 @@ new axiom; *tested* means Rust tests with teeth and no Lean proof.
 | 6 | externalized run + handlers ⟹ source run | `run_sound`, `slice_sound` | proved (this lane) |
 | 7 | handlers read responses and requests from the initial and final state | — | open (section 5) |
 | 8 | load with ghost variables = plain load | — | open (section 5) |
-| 9 | `mexec` of the externalized statement ⟸ descriptor satisfiable | `compile_sound`, `compileRegion_sound` | proved, for a fully public column |
-| 10 | the same with only the `pub` rows pinned | — | open, requested of `panzk-vcompiler` |
+| 9 | `mexec` of the externalized statement ⟸ the binary gate table is satisfied | `binary_compile_sound`, `binary_region_sound` | proved (this lane); for the `F_p` descriptor `compile_sound`, fully public column |
+| 10 | the same with only some port bits pinned | `binary_compile_sound` (every port is a committed wire) | proved (this lane) for the binary path; for the `F_p` path planned by `panzk-vcompiler` |
 | 11 | the SHA-256 descriptor computes the compression | `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound` | proved (`dsig-realcrypto-zk`) |
 | 12 | the wiring's byte order and padding are FIPS 180-4 for a 32-byte message | `crates/panzk-zkvm/src/lib.rs` | tested |
 | 13 | Twist identities ⟺ memory consistency, and their zero-check error | `Dsig.Piop.Twist.twist_identities_iff`, `twist_read_write_zero_check` | proved (`dsig-twist`); its sumcheck composition as in `notes/twist.md` |
 | 14 | descriptor satisfiable ⟸ `dsig-piop` accepts and its claims hold | `crates/dsig-piop` | not proved in Lean |
 | 15 | deferred public columns | `prove_deferring` | tested |
-| 16 | `F_p` claims ⟸ one `E`-claim per table point | `crates/dsig-spine/src/piop.rs`, BitZ bridge | tested; open in Lean |
+| 16 | `F_p` claims ⟸ one `E`-claim per table point (SHA-256 only) | `crates/dsig-spine/src/piop.rs`, BitZ bridge | tested; open in Lean |
+| 16b | the gate rows hold ⟸ the zero-check's claims | `crates/dsig-spine/src/circuit.rs` | tested; open in Lean |
 | 17 | wiring holds ⟸ its claim | `crates/dsig-spine/src/wiring.rs`, `Dsig.Spine.Wiring.wiring_zero_test` | the random weighting proved (this lane); its sumcheck tested, open in Lean |
 | 18 | a segment claim is a table claim | `Dsig.Spine.mle_lift` | proved (this lane) |
 | 19 | all claims ⟸ the batched statement | `Dsig.Spine.batch_bad_challenges_le`, `spine_sound` | proved (this lane) |
@@ -429,6 +465,6 @@ new axiom; *tested* means Rust tests with teeth and no Lean proof.
 
 Reading the table from the top: links 1–8 take HOL4's semantics of the source program to the
 externalized statement with handlers; 9–13 take that to satisfiability of three relations on
-bit columns; 14–21 take those to an accepted proof. This lane proved 4, 6, 18, 19 and the first
-half of 17, built and tested 12, 15, 16 and 17, and found 5, 7, 8 and 10 to be the gaps of its
-own design.
+bit columns; 14–21 take those to an accepted proof. This lane proved 4, 6, 9 and 10 (binary
+path), 18, 19 and the first half of 17, built and tested 12, 15, 16, 16b and 17, and found 5, 7
+and 8 to be the gaps of its own design.
