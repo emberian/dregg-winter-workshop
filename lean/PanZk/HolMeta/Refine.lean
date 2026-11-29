@@ -169,4 +169,193 @@ theorem mkAbs_spec (bty : HolType) (body : Term) (s₀ : Store) :
         r.kind = .abs bty body ty⌝⦄ :=
   triple_of_rel fun _ _ _ ⟨h0, hs, hb, hbody⟩ h => h0 ▸ mkAbs_rel hs hb hbody h
 
+/-!
+## Typing of interned terms
+-/
+
+/-- An interned term whose erasure is well typed in `Γ` at the erasure of the
+type its node records. -/
+def TmIn (s : Store) (Γ : List HolType) (t : Term) : Prop :=
+  tmImage s t ∧ Nonempty (Wt Γ (eraseTm t) (eraseTy t.typeOf))
+
+theorem TmIn.mono {s s' : Store} {Γ : List HolType} {t : Term} (h : Ext s s')
+    (ht : TmIn s Γ t) : TmIn s' Γ t :=
+  ⟨h.tm t ht.1, ht.2⟩
+
+theorem eraseTy_id (t : HolType) : (eraseTy t).id = 0 := by
+  cases t
+  rfl
+
+theorem wt_app_of {Γ : List HolType} {f a r : Term} {cod : HolType}
+    (wf : Nonempty (Wt Γ (eraseTm f) (eraseTy f.typeOf)))
+    (wa : Nonempty (Wt Γ (eraseTm a) (eraseTy a.typeOf)))
+    (hf : f.typeOf.kind = .op arrowName .undef [a.typeOf, cod])
+    (hr : r.kind = .app f a cod) :
+    Nonempty (Wt Γ (eraseTm r) (eraseTy r.typeOf)) := by
+  obtain ⟨wf⟩ := wf
+  obtain ⟨wa⟩ := wa
+  rw [eraseTy_arrow_kind hf] at wf
+  rw [eraseTm_kind hr, typeOf_app hr]
+  exact ⟨Wt.app Γ _ _ _ _ 0 0 wf wa⟩
+
+theorem wt_abs_of {Γ : List HolType} {bty ty : HolType} {body r : Term}
+    (wb : Nonempty (Wt (eraseTy bty :: Γ) (eraseTm body) (eraseTy body.typeOf)))
+    (hty : ty.kind = .op arrowName .undef [bty, body.typeOf])
+    (hr : r.kind = .abs bty body ty) :
+    Nonempty (Wt Γ (eraseTm r) (eraseTy r.typeOf)) := by
+  obtain ⟨wb⟩ := wb
+  rw [eraseTm_kind hr, typeOf_abs hr, eraseTKind, eraseTy_arrow_kind hty]
+  exact ⟨Wt.abs Γ _ _ _ 0 0 wb⟩
+
+/-!
+## Equations
+-/
+
+theorem destApp_rel {s s' : Store} {t f a : Term} (h : destApp t s = .ok (f, a) s') :
+    s' = s ∧ ∃ ty, t.kind = .app f a ty := by
+  unfold destApp at h
+  split at h
+  · rename_i f' a' ty hk
+    cases h
+    exact ⟨rfl, ty, hk⟩
+  · cases h
+
+theorem mkEq_rel {s s' : Store} {l r e : Term} (hs : StoreOk s)
+    (hl : tmImage s l) (hr : tmImage s r) (h : mkEq l r s = .ok e s') :
+    StoreOk s' ∧ Ext s s' ∧ tmImage s' e ∧ l.typeOf = r.typeOf ∧
+      eraseTm e = semEqTerm (eraseTm l) (eraseTm r) (eraseTy l.typeOf) ∧
+      eraseTy e.typeOf = boolAt 0 := by
+  unfold mkEq at h
+  split at h
+  · cases h
+  · rename_i hid
+    have hlty := typeOf_image hs hl
+    have hty : l.typeOf = r.typeOf :=
+      hs.inv.tyUniq _ _ hlty (typeOf_image hs hr) (by simpa using hid)
+    split at h
+    · cases h
+    · rename_i b s₁ hb
+      obtain ⟨hs₁, e₁, hbi, hbk⟩ := internTy_rel hs (kind := .op boolName .undef [])
+        ⟨trivial, fun _ ha => by cases ha⟩ hb
+      split at h
+      · cases h
+      · rename_i arr s₂ harr
+        obtain ⟨hs₂, e₂, harri, harrk⟩ := mkArrow_rel hs₁ (e₁.ty _ hlty) hbi harr
+        split at h
+        · cases h
+        · rename_i eqTy s₃ heqTy
+          obtain ⟨hs₃, e₃, heqi, heqk⟩ :=
+            mkArrow_rel hs₂ (e₂.ty _ (e₁.ty _ hlty)) harri heqTy
+          split at h
+          · cases h
+          · rename_i eqc s₄ hc
+            obtain ⟨hs₄, e₄, hci, hck⟩ := internTm_rel hs₃
+              (kind := .const eqName .undef eqTy) ⟨trivial, heqi⟩ hc
+            split at h
+            · cases h
+            · rename_i el s₅ hel
+              have e₁₄ := ((e₁.trans e₂).trans e₃).trans e₄
+              obtain ⟨hs₅, e₅, heli, cod₁, hcod₁, helk⟩ :=
+                mkApp_rel hs₄ hci (e₁₄.tm _ hl) hel
+              obtain ⟨hs₆, e₆, hei, cod₂, hcod₂, hek⟩ :=
+                mkApp_rel hs₅ heli (e₅.tm _ (e₁₄.tm _ hr)) h
+              rw [typeOf_const hck, heqk] at hcod₁
+              simp only [TyKind.op.injEq, List.cons.injEq, true_and, and_true] at hcod₁
+              subst hcod₁
+              rw [typeOf_app helk, harrk] at hcod₂
+              simp only [TyKind.op.injEq, List.cons.injEq, true_and, and_true] at hcod₂
+              obtain ⟨_, hcod₂⟩ := hcod₂
+              subst hcod₂
+              refine ⟨hs₆, (e₁₄.trans e₅).trans e₆, hei, hty, ?_, ?_⟩
+              · rw [eraseTm_kind hek, eraseTKind, eraseTm_kind helk, eraseTKind,
+                  eraseTm_kind hck, eraseTKind, eraseTy_arrow_kind heqk,
+                  eraseTy_arrow_kind harrk, eraseTy_bool_kind hbk]
+                simp [semEqTerm, eraseCProv]
+              · rw [typeOf_app hek, eraseTy_bool_kind hbk]
+
+@[spec]
+theorem mkEq_spec (l r : Term) (s₀ : Store) :
+    ⦃fun s => ⌜s = s₀ ∧ StoreOk s ∧ tmImage s l ∧ tmImage s r⌝⦄ mkEq l r
+    ⦃⇓? e s' => ⌜StoreOk s' ∧ Ext s₀ s' ∧ tmImage s' e ∧ l.typeOf = r.typeOf ∧
+      eraseTm e = semEqTerm (eraseTm l) (eraseTm r) (eraseTy l.typeOf) ∧
+      eraseTy e.typeOf = boolAt 0⌝⦄ :=
+  triple_of_rel fun _ _ _ ⟨h0, hs, hl, hr⟩ h => h0 ▸ mkEq_rel hs hl hr h
+
+theorem isBoolTy_kind {ty : HolType} (h : isBoolTy ty = true) :
+    ty.kind = .op boolName .undef [] := by
+  unfold isBoolTy at h
+  split at h
+  · rename_i name hk
+    rw [hk, eq_of_beq h]
+  · cases h
+
+theorem isEqConst_kind {t : Term} (h : isEqConst t = true) :
+    ∃ ty, t.kind = .const eqName .undef ty := by
+  unfold isEqConst at h
+  split at h
+  · rename_i name ty hk
+    exact ⟨ty, by rw [hk, eq_of_beq h]⟩
+  · cases h
+
+/-- A well-typed application of `=` whose sides have one type, at `bool`, is
+the equation of the two sides. -/
+theorem eq_shape {Γ : List HolType} {t f eq l r : Term} {ty₁ ty₂ ety τ : HolType}
+    (ht : t.kind = .app f r ty₂) (hf : f.kind = .app eq l ty₁)
+    (heq : eq.kind = .const eqName .undef ety)
+    (hlr : l.typeOf = r.typeOf) (hb : ty₂.kind = .op boolName .undef [])
+    (w : Wt Γ (eraseTm t) τ) :
+    eraseTm t = semEqTerm (eraseTm l) (eraseTm r) (eraseTy l.typeOf) := by
+  rw [eraseTm_kind ht, eraseTKind, eraseTm_kind hf, eraseTKind, eraseTm_kind heq,
+    eraseTKind, eraseTy_bool_kind hb] at w ⊢
+  have h₁ := eraseTy_id ty₁
+  have h₃ := eraseTy_id ety
+  generalize eraseTy ty₁ = e₁ at w h₁ ⊢
+  generalize eraseTy ety = e₃ at w h₃ ⊢
+  cases w with
+  | app _ _ _ dom _ i _ wf wr =>
+    cases wf with
+    | app _ _ _ dom' _ j _ wc wl =>
+      cases wc
+      have hd := wt_erase_typeOf wr
+      have hd' := wt_erase_typeOf wl
+      rw [← hlr] at hd
+      subst hd hd'
+      simp only [arrowAt, HolType.id] at h₁ h₃
+      subst h₁ h₃
+      simp [semEqTerm, eraseCProv, arrowAt]
+
+theorem destEq_rel {s s' : Store} {Γ : List HolType} {t l r : Term} {τ : HolType}
+    (hs : StoreOk s) (ht : tmImage s t) (hopt : s.options.weakEq = false)
+    (w : Wt Γ (eraseTm t) τ) (h : destEq t s = .ok (l, r) s') :
+    s' = s ∧ tmImage s l ∧ tmImage s r ∧ l.typeOf = r.typeOf ∧
+      eraseTm t = semEqTerm (eraseTm l) (eraseTm r) (eraseTy l.typeOf) := by
+  unfold destEq at h
+  split at h
+  · cases h
+  · rename_i f r' s₁ h₁
+    obtain ⟨rfl, ty₂, hk₂⟩ := destApp_rel h₁
+    have hn₂ := hs.tmOk t ht
+    rw [hk₂] at hn₂
+    split at h
+    · cases h
+    · rename_i eq l' s₂ h₂
+      obtain ⟨rfl, ty₁, hk₁⟩ := destApp_rel h₂
+      have hn₁ := hs.tmOk f hn₂.1
+      rw [hk₁] at hn₁
+      split at h
+      · cases h
+      · rename_i heq
+        split at h
+        · cases h
+        · rename_i hchk
+          cases h
+          simp only [hopt, Bool.not_false, Bool.true_and, Bool.or_eq_true, bne_iff_ne, ne_eq,
+            Bool.not_eq_true', not_or, Decidable.not_not, Bool.not_eq_false] at hchk
+          obtain ⟨ety, hke⟩ := isEqConst_kind (by simpa using heq)
+          have hty : l.typeOf = r.typeOf :=
+            hs.inv.tyUniq _ _ (typeOf_image hs hn₁.2.1) (typeOf_image hs hn₂.2.1) hchk.1
+          have hb := isBoolTy_kind hchk.2
+          rw [typeOf_app hk₂] at hb
+          exact ⟨rfl, hn₁.2.1, hn₂.2.1, hty, eq_shape hk₂ hk₁ hke hty hb w⟩
+
 end PanZk.HolMeta
