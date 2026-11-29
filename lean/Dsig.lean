@@ -13,6 +13,7 @@ import Dsig.Piop.Ir
 import Dsig.Piop.SparseMvIntPoly
 import Dsig.Piop.BitVecReducer
 import Dsig.Piop.Twist
+import Dsig.Piop.TwistSumcheck
 import Dsig.Kripke.ModalFixpoint
 import Dsig.Automata.Compositional
 import Dsig.Automata.DcborTreeAut
