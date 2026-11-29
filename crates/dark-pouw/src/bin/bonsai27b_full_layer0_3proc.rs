@@ -10,10 +10,14 @@
 //!
 //! - Mode A: every projection is evaluated by each custodian on its own share (8 `u8 x s8` byte-limb planes,
 //!   0 bytes); products and nonlinearities use dealer-assisted 3PC with one-round vector-payload `DPF` splines.
+//!   Every wire carries a MAC share ([`mpc::Au`]); every opening is MAC-checked in a batched per-stage check,
+//!   Beaver correlations are sacrificed, and the client checks the output MAC before accepting `y`.
 //! - Mode B: as Mode A, but `out_proj` is outsourced to a fourth OS process (miner) as a `Q5` Matrix-LWE
 //!   `Dark-PoUW` job ([`modeb`]).
 //!
 //! Usage: `bonsai27b_full_layer0_3proc [--mode a|b|both] [--threads N] [--t N] [--trace] [--json PATH]`
+//! `bonsai27b_full_layer0_3proc --suite [--t N] [--json PATH]` runs the malicious-custodian suite: one OS-process
+//! run per deviation class with the real checks, and one with the checks it targets disabled.
 //! Model directory: `$BONSAI27B_DIR`, else `$HOME/hfhss/models/Ternary-Bonsai-2.5-27B`.
 
 #[path = "bonsai27b_full_layer0_3proc/layer.rs"]
@@ -30,7 +34,7 @@ mod net;
 use dark_nonlin::field61::{fp61_add, fp61_sub, P61};
 use dark_pouw::bonsai_ternary_pouw::{signed_fwht_f32, Dec5Plan, IntWeight, HADAMARD_BLOCK};
 use model::*;
-use mpc::{fp_from_i128, fp_signed, Party};
+use mpc::{fp_from_i128, fp_signed, Checks, Party, TAMPER_DELTA};
 use net::*;
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixListener;
@@ -84,6 +88,13 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     }
     let mut p = Party::new(net, pair, urandom32());
     p.tamper_onehot = args.iter().any(|a| a == "--tamper-onehot") && id == 0;
+    p.tamper = arg(args, "--tamper");
+    match arg(args, "--weaken").as_deref() {
+        None => {}
+        Some("mac") => p.checks = Checks { mac: false, sacrifice: true },
+        Some("sacrifice") => p.checks = Checks { mac: true, sacrifice: false },
+        Some(w) => return Err(format!("unknown --weaken {w}")),
+    }
     let m = Layer0::load(&model_dir())?;
     let plan = layer::Plan::new(&m);
     // Client input: t, then this custodian's share of x0.
@@ -101,14 +112,20 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         assert_eq!(probe[r * plan.gate.n + j], plan.gate.entry_ref(&xr, r, j), "limb GEMM self-check");
     }
     let t_on = Instant::now();
-    p.net.set_stage("start");
+    p.net.set_stage("input_auth");
+    let x0a = p.auth3(&x0);
     let y = {
         let mut hook = |pp: &mut Party, gr: &[u64], tt: usize| mb.as_mut().unwrap().run(pp, gr, tt);
         let h: layer::OutProjHook = if mode_b { Some(&mut hook) } else { None };
-        layer::run_block(&mut p, &plan, &x0, t, trace, h)
+        layer::run_block(&mut p, &plan, &x0a, t, trace, h)
     };
     let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
-    p.open_to_client("y", layer::FX, &y);
+    let mut yv = y.v.clone();
+    if p.fire("output") {
+        yv[0] = fp61_add(yv[0], TAMPER_DELTA);
+    }
+    p.open_to_client("y", layer::FX, &yv);
+    p.send_output_macs(&y);
     let peer = p.net.peer_bytes();
     let stages: Vec<String> = p
         .net
@@ -119,9 +136,15 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"one_hot_checked_gates_as_evaluator\":{},\
+\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\
 \"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
         p.spline_gates,
         p.one_hot_gates,
+        p.mac_checked,
+        p.sacrificed,
+        p.reauthed,
+        p.tamper.clone().unwrap_or_default(),
+        p.tamper_fired(),
         p.ggm.backend(),
         peer.iter().map(|(s, r)| format!("{{\"sent\":{s},\"recv\":{r}}}")).collect::<Vec<_>>().join(","),
         p.net.client.sent,
@@ -141,6 +164,8 @@ struct ModeResult {
     wall_ms: f64,
     cos_y: f64,
     max_abs_err_y: f64,
+    y: Vec<f32>,
+    client_mac_ok: Option<bool>,
     stage_cos: Vec<(String, f64)>,
     custodians: Vec<String>,
     miner: Option<String>,
@@ -173,7 +198,35 @@ fn ref_stage(r: &RefOut, name: &str) -> Option<Vec<f32>> {
     })
 }
 
-fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &RefOut, fb: u32, tamper: bool) -> Result<ModeResult, String> {
+/// One deviation for a run: the class (see [`mpc::Party::fire`] sites), the custodian that deviates, and which
+/// checks every custodian runs (`None`: all; `Some("mac" | "sacrifice")`: that check disabled, client check
+/// disabled with `mac`).
+#[derive(Clone, Default)]
+struct RunCfg {
+    tamper_onehot: bool,
+    tamper: Option<(String, usize)>,
+    weaken: Option<String>,
+}
+
+/// Client-side output check: `Delta_i` must agree between its two holders, and `sum_p m_p = Delta sum_p y_p`.
+fn client_mac_check(y: &[u64], macs: &[Vec<u8>]) -> bool {
+    let parsed: Vec<(u64, u64, Vec<u64>)> = macs.iter().map(|m| (u64::from_le_bytes(m[4..12].try_into().unwrap()), u64::from_le_bytes(m[12..20].try_into().unwrap()), dec_u64(&m[20..]))).collect();
+    let mut delta = 0u64;
+    for j in 0..3 {
+        // Holder j + 1 reports (Delta_{j+2}, Delta_j); holder j + 2 reports (Delta_j, Delta_{j+1}).
+        let (from1, from2) = (parsed[(j + 1) % 3].1, parsed[(j + 2) % 3].0);
+        if from1 != from2 {
+            return false;
+        }
+        delta = fp61_add(delta, from1);
+    }
+    if parsed.iter().any(|p| p.2.len() != y.len()) {
+        return false;
+    }
+    (0..y.len()).all(|i| fp61_add(fp61_add(parsed[0].2[i], parsed[1].2[i]), parsed[2].2[i]) == dark_nonlin::field61::fp61_mul(delta, y[i]))
+}
+
+fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &RefOut, fb: u32, cfg: &RunCfg) -> Result<ModeResult, String> {
     let dir = std::env::temp_dir().join(format!("b3p-{}-{}", std::process::id(), urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
     std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
     let listener = UnixListener::bind(dir.join("client.sock")).map_err(|e| e.to_string())?;
@@ -189,8 +242,16 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         if trace {
             c.arg("--trace");
         }
-        if tamper {
+        if cfg.tamper_onehot {
             c.arg("--tamper-onehot");
+        }
+        if let Some((class, who)) = &cfg.tamper {
+            if *who == i {
+                c.args(["--tamper", class]);
+            }
+        }
+        if let Some(w) = &cfg.weaken {
+            c.args(["--weaken", w]);
         }
         children.push(c.spawn().map_err(|e| e.to_string())?);
     }
@@ -222,6 +283,9 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
     let mut stage_cos = Vec::new();
     let mut stats = vec![String::new(); 3];
     let (mut cos_y, mut max_err) = (0f64, 0f64);
+    let mut y_field: Vec<u64> = Vec::new();
+    let mut y_f32: Vec<f32> = Vec::new();
+    let mut client_mac_ok = None;
     loop {
         let msgs: Result<Vec<Vec<u8>>, _> = links.iter_mut().map(|l| l.recv()).collect();
         let Ok(msgs) = msgs else {
@@ -236,6 +300,11 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
             let _ = std::fs::remove_dir_all(&dir);
             return Err(format!("CUSTODIAN_ABORT exit codes {codes:?}"));
         };
+        if msgs[0].starts_with(b"MACS") {
+            let ok = client_mac_check(&y_field, &msgs);
+            client_mac_ok = Some(ok);
+            continue;
+        }
         if msgs[0].starts_with(b"STATS") {
             for (i, m) in msgs.iter().enumerate() {
                 stats[i] = String::from_utf8_lossy(&m[5..]).to_string();
@@ -250,7 +319,12 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         };
         let parts: Vec<_> = msgs.iter().map(|m| parse(m)).collect();
         let (tag, frac) = (parts[0].0.clone(), parts[0].1);
-        let val: Vec<f32> = (0..parts[0].2.len()).map(|i| decode(fp61_add(fp61_add(parts[0].2[i], parts[1].2[i]), parts[2].2[i]), frac) as f32).collect();
+        let field: Vec<u64> = (0..parts[0].2.len()).map(|i| fp61_add(fp61_add(parts[0].2[i], parts[1].2[i]), parts[2].2[i])).collect();
+        let val: Vec<f32> = field.iter().map(|&v| decode(v, frac) as f32).collect();
+        if tag == "y" {
+            y_field = field;
+            y_f32 = val.clone();
+        }
         if let Some(rv) = ref_stage(r, &tag) {
             let c = cosine(&val, &rv);
             let me = val.iter().zip(&rv).fold(0f64, |m, (&a, &b)| m.max((a as f64 - b as f64).abs()));
@@ -274,7 +348,116 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         let _ = std::fs::remove_file(dir.join(f));
     }
     let _ = std::fs::remove_dir(&dir);
-    Ok(ModeResult { mode: mode.into(), wall_ms, cos_y, max_abs_err_y: max_err, stage_cos, custodians: stats, miner })
+    let checked = cfg.weaken.as_deref() != Some("mac");
+    if checked && client_mac_ok != Some(true) {
+        return Err(format!("CLIENT_MAC_REJECT ({client_mac_ok:?})"));
+    }
+    Ok(ModeResult { mode: mode.into(), wall_ms, cos_y, max_abs_err_y: max_err, y: y_f32, client_mac_ok, stage_cos, custodians: stats, miner })
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).fold(0f64, |m, (&x, &y)| m.max((x as f64 - y as f64).abs()))
+}
+
+/// Malicious-custodian suite: every deviation class as a real 3-process run, once against the real checks and
+/// once with the check that targets it disabled. A class passes ("tooth") when the real run aborts and the
+/// weakened run, in which the same deviation demonstrably fired, completes. The output effect of the deviation
+/// (`max |dy|` against an honest run, next to honest run-to-run noise) is reported, not required: an error at a
+/// `2^48`-scaled intermediate can land below the output's rounding noise, and `mac_corr` corrupts a MAC only. The `gap_*` classes deviate inside a nonlinear
+/// gate, which the MAC layer does not cover; they are expected to be accepted and are reported as open.
+fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize) -> Result<(), String> {
+    let json_path = arg(args, "--json").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/bonsai27b_3proc_malicious_suite.json"));
+    let honest = |label: &str| -> Result<ModeResult, String> {
+        let h = run_mode("a", threads, false, x0, t, r, 10, &RunCfg::default())?;
+        println!("suite: honest {label}: wall {:.0} ms, cos {:.6}", h.wall_ms, h.cos_y);
+        Ok(h)
+    };
+    let (h1, h2) = (honest("1")?, honest("2")?);
+    let noise = max_abs_diff(&h1.y, &h2.y);
+    println!("suite: honest run-to-run max|dy| = {noise:.3e}");
+    // (class, deviating custodian, check disabled in the weakened run, what the deviation is)
+    let caught: [(&str, usize, &str, &str); 13] = [
+        ("input_auth", 1, "mac", "wrong masked share in the authentication of the client input"),
+        ("linear", 1, "mac", "error added to the custodian's own share of qkv after the local projection"),
+        ("square_out", 1, "mac", "error added to the custodian's output share of a Beaver square"),
+        ("mul_open", 1, "mac", "wrong share of e = x - alpha in a Beaver product opening"),
+        ("mul_out", 1, "mac", "error added to the custodian's output share of a Beaver product"),
+        ("mul_triple", 1, "sacrifice", "dealer deals gamma = alpha beta + delta with a MAC consistent with the bad gamma"),
+        ("mac_corr", 1, "mac", "dealer deals a wrong MAC correction for alpha"),
+        ("to_pair", 0, "mac", "dealer hands a wrong share to the pair before the Gram/QK matmuls"),
+        ("matmul_open", 1, "mac", "wrong share of E = X - A in the matrix Beaver opening"),
+        ("gdn_open", 1, "mac", "wrong share of F_t = delta_t - B_t in the forward substitution"),
+        ("unwrap_open", 1, "mac", "dealer hands a wrong input share into the opening z = x + u of a truncation/spline"),
+        ("reauth", 1, "mac", "wrong masked share in the re-authentication of a nonlinear output"),
+        ("output", 1, "mac", "wrong output share sent to the client"),
+    ];
+    let gaps: [(&str, usize, &str); 2] = [
+        ("trunc_w", 1, "wrong ring re-share message inside a truncation (after the MAC-checked opening, before re-authentication)"),
+        ("spline_eval", 1, "evaluator adds an error to its spline output share before re-authentication"),
+    ];
+    let fired = |m: &ModeResult| m.custodians.iter().any(|c| c.contains("\"tamper_fired\":true"));
+    let mut rows = Vec::new();
+    let mut all_ok = true;
+    for (class, pref, weaken, what) in caught {
+        // The dealer role of a call is `call mod 3`, so a given step class may never put a given custodian in the
+        // deviating role; take the first custodian (preferred one first) whose weakened run shows the deviation fired.
+        let mut who = pref;
+        let mut weak = Err(String::new());
+        for cand in [pref, (pref + 1) % 3, (pref + 2) % 3] {
+            who = cand;
+            weak = run_mode("a", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), cand)), weaken: Some(weaken.into()), ..Default::default() });
+            if matches!(&weak, Ok(w) if fired(w)) {
+                break;
+            }
+        }
+        let strong = run_mode("a", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), ..Default::default() });
+        let rejected = strong.is_err();
+        let (weak_ok, weak_fired, diff) = match &weak {
+            Ok(w) => (true, fired(w), max_abs_diff(&w.y, &h1.y)),
+            Err(_) => (false, false, f64::NAN),
+        };
+        let tooth = rejected && weak_ok && weak_fired;
+        all_ok &= tooth;
+        let why = match &strong {
+            Err(e) => e.clone(),
+            Ok(_) => "ACCEPTED".into(),
+        };
+        println!("suite: {class:>12} (custodian {who}): real checker {}, weakened (-{weaken}) {}, max|dy| {diff:.3e} -> {}", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
+        rows.push(format!(
+            "{{\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker\":\"{}\",\"real_outcome\":{:?},\"weakened_check_disabled\":\"{weaken}\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_max_abs_dy\":{},\"weakened_dy_above_honest_noise\":{},\"tooth\":{tooth}}}",
+            if rejected { "rejects" } else { "accepts" },
+            why,
+            if diff.is_finite() { format!("{diff:.4e}") } else { "null".into() },
+            diff > noise,
+        ));
+    }
+    let mut gap_rows = Vec::new();
+    for (class, who, what) in gaps {
+        let strong = run_mode("a", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), ..Default::default() });
+        let (acc, f, diff) = match &strong {
+            Ok(w) => (true, fired(w), max_abs_diff(&w.y, &h1.y)),
+            Err(_) => (false, false, f64::NAN),
+        };
+        println!("suite: gap {class:>12}: real checker {} (fired {f}), max|dy| {diff:.3e} -> open", if acc { "ACCEPTS" } else { "rejects" });
+        gap_rows.push(format!(
+            "{{\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker_accepts\":{acc},\"tamper_fired\":{f},\"max_abs_dy\":{}}}",
+            if diff.is_finite() { format!("{diff:.4e}") } else { "null".into() }
+        ));
+    }
+    let json = format!(
+        "{{\n\"benchmark\":\"bonsai27b_3proc_malicious_suite\",\n\"tokens\":{t},\n\"threads_per_process\":{threads},\n\"tamper_delta\":{},\n\"honest\":{{\"wall_ms\":[{:.1},{:.1}],\"cos_y\":[{:.7},{:.7}],\"run_to_run_max_abs_dy\":{noise:.4e}}},\n\"caught\":[\n{}\n],\n\"open_gaps\":[\n{}\n],\n\"all_teeth\":{all_ok}\n}}\n",
+        mpc::TAMPER_DELTA,
+        h1.wall_ms,
+        h2.wall_ms,
+        h1.cos_y,
+        h2.cos_y,
+        rows.join(",\n"),
+        gap_rows.join(",\n"),
+    );
+    std::fs::write(&json_path, json).map_err(|e| e.to_string())?;
+    println!("wrote {}", json_path.display());
+    if all_ok { Ok(()) } else { Err("malicious-custodian suite: a class lacks its tooth".into()) }
 }
 
 fn client_main(args: &[String]) -> Result<(), String> {
@@ -299,6 +482,10 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let r = reference_forward(&m, &x0, t);
     let ref_ms = tr.elapsed().as_secs_f64() * 1e3;
     println!("client: {t} tokens, model load {:.0} ms, f64 reference {ref_ms:.0} ms", tl.elapsed().as_secs_f64() * 1e3 - ref_ms);
+    if args.iter().any(|a| a == "--suite") {
+        drop(m);
+        return suite_main(args, threads, &x0, &r, t);
+    }
     // Public calibration on a different text: rsqrt site bounds and the Mode B integer scale.
     let cids = tok.encode_with_specials(&chat_render(None, CALIB))?;
     let rc = reference_forward(&m, &embed_rows(&dir, &cids)?, cids.len());
@@ -327,21 +514,30 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let mut results = Vec::new();
     for mode in modes {
         println!("== mode {mode}: spawning {} processes", if mode == "b" { 4 } else { 3 });
-        let res = run_mode(mode, threads, trace, &x0, t, &r, fb, false)?;
+        // `--deviate CLASS:CUSTODIAN[:WEAKEN]` runs one malicious-custodian configuration instead of the honest one.
+        let cfg = match arg(args, "--deviate") {
+            None => RunCfg::default(),
+            Some(sp) => {
+                let f: Vec<&str> = sp.split(':').collect();
+                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), ..Default::default() }
+            }
+        };
+        let res = run_mode(mode, threads, trace, &x0, t, &r, fb, &cfg)?;
         println!("== mode {mode}: wall {:.0} ms, cos(y, ref) = {:.6}, max|err| = {:.3e}", res.wall_ms, res.cos_y, res.max_abs_err_y);
         results.push(res);
     }
     // Malicious dealer: custodian 0 blends one key of its first dealt spline call (unit sum kept). The evaluators
     // must abort on the one-hot check.
-    let tamper = run_mode("a", threads, false, &x0, t.min(4), &r, fb, true); // causal: the first 4 reference rows are the 4-token reference
+    let tamper = run_mode("a", threads, false, &x0, t.min(4), &r, fb, &RunCfg { tamper_onehot: true, ..Default::default() }); // causal: the first 4 reference rows are the 4-token reference
     let tamper_rejected = matches!(&tamper, Err(e) if e.starts_with("CUSTODIAN_ABORT"));
     println!("== malicious-dealer one-hot test: {}", match &tamper { Err(e) => format!("rejected ({e})"), Ok(_) => "ACCEPTED (check failed to fire)".into() });
     let modes_json: Vec<String> = results
         .iter()
         .map(|res| {
             format!(
-                "{{\"mode\":\"{}\",\"description\":\"{}\",\"wall_ms\":{:.1},\"cos_y_vs_f64_reference\":{:.7},\"max_abs_err_y\":{:.4e},\"stage_cosine\":{{{}}},\"custodians\":[{}]{}}}",
+                "{{\"mode\":\"{}\",\"client_output_mac_ok\":{},\"description\":\"{}\",\"wall_ms\":{:.1},\"cos_y_vs_f64_reference\":{:.7},\"max_abs_err_y\":{:.4e},\"stage_cosine\":{{{}}},\"custodians\":[{}]{}}}",
                 res.mode,
+                res.client_mac_ok.map(|b| b.to_string()).unwrap_or("null".into()),
                 if res.mode == "a" { "every projection local on each share (8 u8 x s8 byte-limb planes, 0 B); products and nonlinearities in dealer-assisted 3PC with one-round vector-payload AES-DPF splines and the one-hot check" } else { "as mode a, with out_proj outsourced to a miner OS process as a Q5 Matrix-LWE Dark-PoUW job (encrypt per custodian, mine + settle, joint decryption over sockets)" },
                 res.wall_ms,
                 res.cos_y,
