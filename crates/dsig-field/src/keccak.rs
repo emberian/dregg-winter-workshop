@@ -100,46 +100,6 @@ pub fn keccak_f(a: &mut State) {
     keccak_p(a, 24);
 }
 
-/// Four independent `Keccak-p[1600, rounds]` instances, lane-interleaved so the compiler can
-/// keep each lane operation in one vector register.
-pub fn keccak_p_x4(states: &mut [State; 4], rounds: usize) {
-    count_permutations(rounds, 4);
-    let mut a = [[0u64; 4]; 25];
-    for (i, lane) in a.iter_mut().enumerate() {
-        *lane = [states[0][i], states[1][i], states[2][i], states[3][i]];
-    }
-    let xor = |p: [u64; 4], q: [u64; 4]| [p[0] ^ q[0], p[1] ^ q[1], p[2] ^ q[2], p[3] ^ q[3]];
-    let rot = |p: [u64; 4], r: u32| p.map(|v| v.rotate_left(r));
-    for &rc in &RC[24 - rounds..] {
-        let mut c = [[0u64; 4]; 5];
-        for x in 0..5 {
-            c[x] = xor(xor(xor(a[x], a[x + 5]), xor(a[x + 10], a[x + 15])), a[x + 20]);
-        }
-        for x in 0..5 {
-            let d = xor(c[(x + 4) % 5], rot(c[(x + 1) % 5], 1));
-            for y in 0..5 {
-                a[x + 5 * y] = xor(a[x + 5 * y], d);
-            }
-        }
-        let mut b = [[0u64; 4]; 25];
-        for i in 0..25 {
-            b[i] = rot(a[PI_SRC[i]], RHO[PI_SRC[i]]);
-        }
-        for y in 0..5 {
-            for x in 0..5 {
-                let (p, q, r) = (b[x + 5 * y], b[(x + 1) % 5 + 5 * y], b[(x + 2) % 5 + 5 * y]);
-                a[x + 5 * y] = [0, 1, 2, 3].map(|k| p[k] ^ (!q[k] & r[k]));
-            }
-        }
-        a[0] = a[0].map(|v| v ^ rc);
-    }
-    for (i, lane) in a.iter().enumerate() {
-        for k in 0..4 {
-            states[k][i] = lane[k];
-        }
-    }
-}
-
 /// Rate of Keccak-256 and TurboSHAKE256, in bytes.
 pub const RATE: usize = 136;
 
@@ -312,23 +272,6 @@ pub fn hash_node(left: &Digest, right: &Digest) -> Digest {
     squeeze_digest(&state)
 }
 
-/// Four internal nodes at once.
-pub fn hash_node_x4(pairs: [(&Digest, &Digest); 4]) -> [Digest; 4] {
-    let mut states = [[0u64; 25]; 4];
-    for (state, (l, r)) in states.iter_mut().zip(pairs) {
-        let mut block = [0u8; RATE];
-        block[..DIGEST_BYTES].copy_from_slice(l);
-        block[DIGEST_BYTES..2 * DIGEST_BYTES].copy_from_slice(r);
-        block[2 * DIGEST_BYTES] = DOMAIN_NODE;
-        block[RATE - 1] |= 0x80;
-        for (lane, chunk) in state.iter_mut().zip(block.chunks_exact(8)) {
-            *lane = u64::from_le_bytes(chunk.try_into().unwrap());
-        }
-    }
-    keccak_p_x4(&mut states, 12);
-    states.map(|s| squeeze_digest(&s))
-}
-
 fn squeeze_digest(state: &State) -> Digest {
     let mut out = [0u8; DIGEST_BYTES];
     for (k, o) in out.iter_mut().enumerate() {
@@ -426,25 +369,5 @@ mod tests {
         let mut expect = [0u8; 50];
         turboshake256(&cat, DOMAIN_NODE, &mut expect);
         assert_eq!(hash_node(&l, &r), expect);
-        let four = hash_node_x4([(&l, &r), (&r, &l), (&l, &l), (&r, &r)]);
-        assert_eq!(four[0], expect);
-        assert_eq!(four[1], hash_node(&r, &l));
-        assert_eq!(four[3], hash_node(&r, &r));
-    }
-
-    #[test]
-    fn x4_matches_scalar() {
-        let mut states = [[0u64; 25]; 4];
-        for (k, s) in states.iter_mut().enumerate() {
-            for (i, lane) in s.iter_mut().enumerate() {
-                *lane = (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(i as u32);
-            }
-        }
-        let mut expect = states;
-        for s in expect.iter_mut() {
-            keccak_f(s);
-        }
-        keccak_p_x4(&mut states, 24);
-        assert_eq!(states, expect);
     }
 }
