@@ -8,8 +8,8 @@ open Dsig.Compiler.RegionDescriptor
 
 /-! `panzk-zkvm-emit`
 
-* `panzk-zkvm-emit program`: print the externalized slice as a crepLang program, in the
-  S-expression syntax of `spec/FORMAT.md`. `crates/panzk-zkvm/sha-msg.py` wraps it in a
+* `panzk-zkvm-emit program [K]`: print the externalized slice for a payload of `K` words
+  (default `4`, 32 bytes) as a crepLang program, in the S-expression syntax of `spec/FORMAT.md`. `crates/panzk-zkvm/sha-msg.py` wraps it in a
   `crep-eval` vector with the states of one run, and `panzk-emit` compiles that vector.
 * `panzk-zkvm-emit gates VECTOR`: print the binary gate table of the vector's program, the
   `rows` of `regionGates (fragRegion L p)` for the program `p` and layout `L` that `panzk-emit`
@@ -41,10 +41,16 @@ def main (args : List String) : IO UInt32 := do
   | ["program"] =>
     IO.println (Sexp.render (Crep.encodeProg sliceExt.toCrep))
     return 0
+  | ["program", k] =>
+    match k.toNat? with
+    | some k =>
+      IO.println (Sexp.render (Crep.encodeProg (externalize (sliceK k)).toCrep))
+      return 0
+    | none => IO.eprintln "K must be a natural number"; return 2
   | ["gates", path] =>
     match gatesOf (← IO.FS.readFile path) with
     | .ok s => IO.print s; return 0
     | .error e => IO.eprintln e; return 1
   | _ =>
-    IO.eprintln "usage: panzk-zkvm-emit program | panzk-zkvm-emit gates VECTOR"
+    IO.eprintln "usage: panzk-zkvm-emit program [K] | panzk-zkvm-emit gates VECTOR"
     return 2
