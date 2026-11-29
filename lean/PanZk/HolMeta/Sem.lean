@@ -792,8 +792,9 @@ an element of the subset to itself and everything else to the article's
 witness, so the construction needs that witness: `typeOp_needs_witness` is
 an empty predicate, which supplies none. `rep` is the inclusion.
 
-These are the maps. They are not yet the interpretation of a type operator
-in `Model`, nor the polymorphic case.
+These are the maps on one carrier. `PanZk.HolMeta.TypeDef` installs them as a
+type operator of an interpretation, at every assignment of the type
+variables.
 -/
 
 open Classical in
