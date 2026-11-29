@@ -1,4 +1,4 @@
-import PanZk.Pancake.Pan
+import PanZk.Pancake.Compile
 
 open PanZk.Pancake
 
@@ -33,7 +33,13 @@ def checkVector : Vector → Decode String
         if actualFinalText != expectedFinalText then
           .error s!"{name}: final-state mismatch\nexpected {expectedFinalText}\nactual   {actualFinalText}"
         else .ok name
-  | .panToCrep name _ _ => .error s!"{name}: pan-to-crep checking is not implemented"
+  | .panToCrep name panCode expectedCrepCode =>
+      let actualCrepCode := Compile.compileToCrep panCode
+      let expectedText := Sexp.render (encodeCode encodeCrepFunction expectedCrepCode)
+      let actualText := Sexp.render (encodeCode encodeCrepFunction actualCrepCode)
+      if actualText != expectedText then
+        .error s!"{name}: crep-code mismatch\nexpected {expectedText}\nactual   {actualText}"
+      else .ok name
 
 def checkText (text : String) : Decode (List String) := do
   let forms ← Sexp.parse text
