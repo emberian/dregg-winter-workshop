@@ -39,6 +39,7 @@ import Dsig.Policy.StatefulGuardrail
 import Dsig.DarkCoord.DarkMechanismAndOpt
 import Dsig.DarkCoord.ClearingR1csEmit
 import Dsig.DarkCoord.R1csBuilder
+import Dsig.DarkCoord.R1csGadgets
 import Dsig.Crypto.StraightLineExtractor
 import Dsig.Crypto.AkitaLatticePcs
 import Dsig.Crypto.HalfDimRingSwitch
