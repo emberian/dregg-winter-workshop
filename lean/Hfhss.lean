@@ -7,3 +7,4 @@ import Hfhss.DeepSoundness
 import Hfhss.SilentPcgAndRevocation
 import Hfhss.AuditAxioms
 import Hfhss.VectorSplineAndOneHot
+import Hfhss.C127OutputSwitch

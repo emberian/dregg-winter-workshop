@@ -4,6 +4,7 @@ import Hfhss.CarryRoundingAndFolding
 import Hfhss.CryptanalysisFalsifiers
 import Hfhss.DarkPouw
 import Hfhss.DeepSoundness
+import Hfhss.C127OutputSwitch
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -396,3 +397,28 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.ovf127_prefold_sound_and_no_wrap' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ovf127_prefold_sound_and_no_wrap
+
+-- C127OutputSwitch: q_0 -> q_out switch algebra and the exact worst-case output chain
+/-- info: 'Hfhss.C127OutputSwitch.switch_decrypts' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127OutputSwitch.switch_decrypts
+
+/-- info: 'Hfhss.C127OutputSwitch.delta_divisible' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127OutputSwitch.delta_divisible
+
+/-- info: 'Hfhss.C127OutputSwitch.c127_out_fits_q_out' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.C127OutputSwitch.c127_out_fits_q_out
+
+/-- info: 'Hfhss.C127OutputSwitch.q_out_is_38_bits_and_ntt_friendly' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.C127OutputSwitch.q_out_is_38_bits_and_ntt_friendly
+
+/-- info: 'Hfhss.C127OutputSwitch.tooth_c127_out_smaller_prime_fails' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.C127OutputSwitch.tooth_c127_out_smaller_prime_fails
+
+/-- info: 'Hfhss.C127OutputSwitch.tooth_c127_unswitched_noise_exceeds_q_out' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.C127OutputSwitch.tooth_c127_unswitched_noise_exceeds_q_out
