@@ -177,3 +177,62 @@ fn composite_pipeline_proves_and_agrees_with_pancake() {
     bad_w[last] = Val::F(outs[last].as_fp() + Fp::ONE);
     assert!(verify_region(&vc, &ins, &bad_w, &proof, &mut Transcript::new(b"weld")).is_err());
 }
+
+/// Tooth (a Catena stage of the right shape but the wrong kernel): the group-delta source with
+/// its state-update scale changed from 256 to 512 still compiles, lowers to 18 inputs and 4
+/// outputs, and its pipeline proves under its own circuit; the verifier of the pipeline built
+/// from the genuine kernel rejects that proof. `agentic_pipeline` checks only the shape: the
+/// kernel is bound by the verifier building the pipeline from its own copy.
+#[test]
+fn same_shape_wrong_kernel_is_rejected() {
+    let needle =
+        "({[.ns0_num] (const.u64.0x0000000000000100)} stdlib.models.memory.u64.div [next_s0.])";
+    assert_eq!(
+        sources::QWEN35_QUANTIZED_GROUP_DELTA_HEX
+            .matches(needle)
+            .count(),
+        1
+    );
+    let tampered_src = sources::QWEN35_QUANTIZED_GROUP_DELTA_HEX.replace(
+        needle,
+        "({[.ns0_num] (const.u64.0x0000000000000200)} stdlib.models.memory.u64.div [next_s0.])",
+    );
+    let tampered = CatenaProgram::compile(
+        sources::with_core_stdlib(&[sources::MEMORY_HEX, sources::NUMERIC_HEX, &tampered_src]),
+        &[DEF],
+        GpuDialect::Hip,
+    )
+    .unwrap();
+    let bad_stage = catena_to_region(&tampered, DEF).unwrap();
+    let bad = agentic_pipeline(&w0(), Fp::new(1024).inverse(), &bad_stage).unwrap();
+    let genuine_stage = catena_to_region(&program(), DEF).unwrap();
+    let good = agentic_pipeline(&w0(), Fp::new(1024).inverse(), &genuine_stage).unwrap();
+
+    let mut rng = SplitMix64::new(5);
+    let key = 0xBEEF & 0xFFFF;
+    let mut ins = pipeline_inputs(&honest_packet(key), key, &mut rng);
+    let y = good.region.eval(&ins).unwrap();
+    ins[layout::TARGET] = Val::F(y[7].as_fp() - Fp::new(3));
+    ins[layout::TARGET + 1] = Val::F(y[8].as_fp() + Fp::new(5));
+    assert_ne!(
+        bad.region.eval(&ins).unwrap(),
+        y,
+        "the tampered kernel computes something else here"
+    );
+    let (_, outs, proof) = prove_region(
+        &bad.region,
+        &bad.spec,
+        &ins,
+        &mut Transcript::new(b"weld"),
+        &mut XofRng::from_seed([3; 32]),
+    )
+    .unwrap();
+    let bad_vc = lower_region_to_circuit(&bad.region, &bad.spec).unwrap();
+    verify_region(&bad_vc, &ins, &outs, &proof, &mut Transcript::new(b"weld"))
+        .expect("the tampered pipeline's own circuit accepts (the weakened checker)");
+    let vc = lower_region_to_circuit(&good.region, &good.spec).unwrap();
+    assert!(
+        verify_region(&vc, &ins, &outs, &proof, &mut Transcript::new(b"weld")).is_err(),
+        "the genuine pipeline's circuit must reject the tampered kernel's proof"
+    );
+}

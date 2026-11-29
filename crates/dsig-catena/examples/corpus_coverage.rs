@@ -4,6 +4,8 @@
 //! cargo run --release -p dsig-catena --example corpus_coverage -- <catena-models>/src/catena
 //! ```
 //!
+//! The second argument caps the number of definitions (files are taken whole).
+//!
 //! Reads every `.hex` file of the directory (the CUDA tile file is left out: the HIP dialect is
 //! compiled; files metacat cannot read on their own, the templates catena-models fills in, are
 //! listed and left out) after the upstream core stdlib, then for each definition compiles the program
@@ -88,6 +90,8 @@ fn main() {
     let mut taken: Vec<&str> = core.clone();
     let mut seen = core_arrows.clone();
     let (mut templates, mut variants) = (Vec::new(), Vec::new());
+    // The `program` arrows each taken file adds, to compile a file's definitions together.
+    let mut groups: Vec<std::collections::BTreeSet<String>> = Vec::new();
     for (p, t) in files.iter().zip(&texts) {
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
         let mut with_core = core.clone();
@@ -102,7 +106,8 @@ fn main() {
                 if own.iter().any(|a| seen.contains(a)) {
                     variants.push(name);
                 } else {
-                    seen.extend(own);
+                    seen.extend(own.iter().cloned());
+                    groups.push(own);
                     taken.push(t);
                 }
             }
@@ -124,32 +129,70 @@ fn main() {
     let mut tally: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut lowered_ops: BTreeMap<String, usize> = BTreeMap::new();
     let mut lean_ok = Vec::new();
-    let start = std::time::Instant::now();
-    for (i, def) in defs.iter().take(limit).enumerate() {
-        if i % 50 == 0 {
-            eprintln!("[{i}/{}] {:?}", defs.len(), start.elapsed());
-        }
-        let key = match CatenaProgram::compile_raw(raw.clone(), &[def], GpuDialect::Hip) {
-            Err(CatenaError::Compile(_)) => "compile error (whole pruned program)".to_owned(),
-            Err(e) => format!("load: {e}"),
-            Ok(prog) => match catena_to_region(&prog, def) {
-                Ok(r) => {
-                    let mut c = BTreeMap::new();
-                    census(&r, &mut c);
-                    for (k, v) in &c {
-                        *lowered_ops.entry(k.clone()).or_default() += v;
-                    }
-                    if in_lean_bop(&c) {
-                        lean_ok.push(def.clone());
-                    }
-                    "lowered".to_owned()
+    // Classify one definition of a compiled program.
+    let mut classify = |prog: &CatenaProgram, def: &str| -> String {
+        match catena_to_region(prog, def) {
+            Ok(r) => {
+                let mut c = BTreeMap::new();
+                census(&r, &mut c);
+                for (k, v) in &c {
+                    *lowered_ops.entry(k.clone()).or_default() += v;
                 }
-                Err(CatenaError::Unsupported { reason, .. }) => format!("unsupported: {reason}"),
-                Err(e) => format!("{e}"),
-            },
-        };
-        tally.entry(key).or_default().push(def.clone());
+                if in_lean_bop(&c) {
+                    lean_ok.push(def.to_owned());
+                }
+                "lowered".to_owned()
+            }
+            Err(CatenaError::Unsupported { reason, .. }) => format!("unsupported: {reason}"),
+            Err(e) => format!("{e}"),
+        }
+    };
+    // One compile per file with all its definitions as roots (the per-compile cost dominates);
+    // a file whose compile fails is retried definition by definition.
+    let start = std::time::Instant::now();
+    let defined: std::collections::BTreeSet<&String> = defs.iter().collect();
+    let mut done = 0usize;
+    for (g, group) in groups.iter().enumerate() {
+        if done >= limit {
+            break;
+        }
+        let roots: Vec<&str> = group
+            .iter()
+            .filter(|d| defined.contains(d))
+            .map(String::as_str)
+            .collect();
+        if roots.is_empty() {
+            continue;
+        }
+        eprintln!(
+            "[file {g}/{}, {done} definitions] {:?}",
+            groups.len(),
+            start.elapsed()
+        );
+        done += roots.len();
+        match CatenaProgram::compile_raw(raw.clone(), &roots, GpuDialect::Hip) {
+            Ok(prog) => {
+                for def in &roots {
+                    let key = classify(&prog, def);
+                    tally.entry(key).or_default().push((*def).to_owned());
+                }
+            }
+            Err(_) => {
+                for def in &roots {
+                    let key = match CatenaProgram::compile_raw(raw.clone(), &[def], GpuDialect::Hip)
+                    {
+                        Err(CatenaError::Compile(_)) => {
+                            "compile error (whole pruned program)".to_owned()
+                        }
+                        Err(e) => format!("load: {e}"),
+                        Ok(prog) => classify(&prog, def),
+                    };
+                    tally.entry(key).or_default().push((*def).to_owned());
+                }
+            }
+        }
     }
+    eprintln!("[done, {done} definitions] {:?}", start.elapsed());
     for (k, v) in &tally {
         let sample: Vec<&str> = v.iter().take(3).map(String::as_str).collect();
         println!("{:5}  {k}   e.g. {sample:?}", v.len());
