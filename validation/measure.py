@@ -154,13 +154,22 @@ def main():
     worker_build = json.loads(subprocess.check_output([BINARY.with_name("custodian_worker"), "buildinfo"]))
     if worker_build != build:
         raise SystemExit(f"run_scaling_suite and custodian_worker were built differently: {build} vs {worker_build}")
-    host_flags = next((l.split(":", 1)[1].split() for l in Path("/proc/cpuinfo").read_text().splitlines()
-                       if l.startswith("flags")), [])
-    need = ["avx2", "bmi2", "adx"] + (["avx512f"] if "avx512f" in host_flags else []) if build["arch"] == "x86_64" else []
-    missing = [f for f in need if f not in build["target_features"]]
-    if build["target_cpu"] != "native" or missing:
-        raise SystemExit(f"Timing runs need binaries built with -C target-cpu=native (last one wins); "
-                         f"this build reports {build}, missing {missing}")
+    native_cfg = subprocess.check_output(["rustc", "+1.99.1", "--print", "cfg", "-C", "target-cpu=native"], text=True)
+    native = {l.split('"')[1] for l in native_cfg.splitlines() if l.startswith('target_feature="')}
+    probed = set(build["probed_features"])
+    have = set(build["target_features"])
+    problems = []
+    if build["target_cpu"] != "native":
+        problems.append(f"effective target-cpu is {build['target_cpu']!r}")
+    if have != native & probed:
+        problems.append(f"compiled-in features differ from this host's native set: "
+                        f"missing {sorted(native & probed - have)}, extra {sorted(have - native)}")
+    if build["opt_level"] != "3" or build["debug_assertions"]:
+        problems.append(f"opt-level {build['opt_level']}, debug assertions {build['debug_assertions']}")
+    if build["rustc"] != compiler:
+        problems.append(f"built by {build['rustc']!r}, not {compiler!r}")
+    if problems:
+        raise SystemExit("Timing runs need a release build with -C target-cpu=native for this host: " + "; ".join(problems))
     disk = subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE", "-T", os.getenv("HFHSS_WAL_DIR", "/var/tmp")], text=True).strip()
     if disk != "ext4":
         raise SystemExit("Expected disk-backed ext4 for the WAL")
@@ -171,7 +180,8 @@ def main():
         if result["executable_and_driver_sha256"] != digest:
             raise SystemExit("Existing capture belongs to a different build")
         here = dict(box=BOX, cpu=cpu, cpus=len(os.sched_getaffinity(0)), kernel=platform.release(),
-                    memory_limit_bytes=int(mem_max), build=build, compiler=compiler, wal_filesystem=disk)
+                    memory_limit_bytes=int(mem_max), build=build, compiler=compiler, wal_filesystem=disk,
+                    case_set=SUBSET)
         if any(result.get(k) != v for k, v in here.items()):
             raise SystemExit("Existing capture was taken on a different machine or cgroup; refusing to merge rows")
     else:

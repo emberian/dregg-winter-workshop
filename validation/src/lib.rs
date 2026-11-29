@@ -180,32 +180,53 @@ pub fn durable(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-/// How this crate was compiled, as JSON: the rustc flags cargo resolved, the effective `-C target-cpu` (the last
-/// one wins), and the target features enabled at compile time. Every binary of the crate reports through this.
+/// How this crate was compiled, as JSON: the rustc arguments cargo resolved (an argv), the effective
+/// `-C target-cpu` (the last one wins, across the `-C x`, `-Cx`, `--codegen x` and `--codegen=x` spellings), the
+/// target features enabled at compile time, the profile's opt-level and debug setting, whether debug assertions
+/// are on, and `rustc -V` of the compiler. Every binary of the crate reports through this.
 pub fn buildinfo_json() -> String {
-    let flags = env!("HFHSS_RESOLVED_RUSTFLAGS");
-    let toks: Vec<&str> = flags.split(' ').filter(|t| !t.is_empty()).collect();
+    let argv: Vec<&str> = env!("HFHSS_RESOLVED_RUSTFLAGS").split('\x1f').filter(|t| !t.is_empty()).collect();
     let mut target_cpu = "";
-    for (i, t) in toks.iter().enumerate() {
-        let opt = if *t == "-C" { toks.get(i + 1).copied().unwrap_or("") } else { t.strip_prefix("-C").unwrap_or("") };
+    let mut i = 0;
+    while i < argv.len() {
+        let t = argv[i];
+        let opt = if t == "-C" || t == "--codegen" {
+            i += 1;
+            argv.get(i).copied().unwrap_or("")
+        } else if let Some(rest) = t.strip_prefix("--codegen=") {
+            rest
+        } else {
+            t.strip_prefix("-C").unwrap_or("")
+        };
         if let Some(cpu) = opt.strip_prefix("target-cpu=") {
             target_cpu = cpu;
         }
+        i += 1;
     }
-    let mut features = Vec::new();
+    let (mut features, mut probed) = (Vec::new(), Vec::new());
     macro_rules! feat {
-        ($($f:literal),*) => { $( if cfg!(target_feature = $f) { features.push(format!("\"{}\"", $f)); } )* };
+        ($($f:literal),*) => { $(
+            probed.push(format!("{:?}", $f));
+            if cfg!(target_feature = $f) { features.push(format!("{:?}", $f)); }
+        )* };
     }
     feat!(
-        "sse4.2", "avx", "avx2", "bmi2", "adx", "fma", "avx512f", "avx512dq", "avx512bw", "avx512vl", "avx512cd",
-        "avx512ifma", "vaes", "vpclmulqdq", "neon", "aes", "sha3"
+        "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "avx", "avx2", "bmi1", "bmi2", "adx", "fma", "f16c", "lzcnt",
+        "movbe", "pclmulqdq", "aes", "sha", "avx512f", "avx512dq", "avx512bw", "avx512vl", "avx512cd", "avx512ifma",
+        "avx512vbmi", "avx512vbmi2", "avx512vnni", "avx512bitalg", "avx512vpopcntdq", "avx512bf16", "gfni", "vaes",
+        "vpclmulqdq", "neon", "sha2", "sha3", "crc", "dotprod", "fp16", "sve", "sve2"
     );
+    let argv_json: Vec<String> = argv.iter().map(|a| format!("{a:?}")).collect();
     format!(
-        "{{\"arch\":\"{}\",\"rustflags\":{:?},\"target_cpu\":{:?},\"target_features\":[{}]}}",
+        "{{\"arch\":\"{}\",\"rustflags\":[{}],\"target_cpu\":{:?},\"target_features\":[{}],\"probed_features\":[{}],\"opt_level\":{:?},\"profile_debug\":{:?},\"debug_assertions\":{},\"rustc\":{:?}}}",
         std::env::consts::ARCH,
-        flags,
+        argv_json.join(","),
         target_cpu,
-        features.join(",")
+        features.join(","),
+        probed.join(","),
+        env!("HFHSS_OPT_LEVEL"),
+        env!("HFHSS_PROFILE_DEBUG"),
+        cfg!(debug_assertions),
+        env!("HFHSS_RUSTC_VERSION"),
     )
 }
-
