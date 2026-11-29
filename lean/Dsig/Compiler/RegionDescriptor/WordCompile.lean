@@ -42,6 +42,48 @@ def Region.WordBackendOk : {a b : Nat} → Region a b → Prop
   | _, _, .lut _ => False
   | _, _, .optic _ _ => False
 
+def BOp.wordOkB : BOp → Bool
+  | .add | .sub | .ltu | .eq | .ne => true
+  | _ => false
+
+theorem BOp.wordOkB_iff (op : BOp) : op.wordOkB = true ↔ op.WordOk := by
+  cases op <;> simp [BOp.wordOkB, BOp.WordOk]
+
+/-- `WordBackendOk` as a computation, for an emitter choosing the backend. -/
+def Region.wordBackendOkB : {a b : Nat} → Region a b → Bool
+  | _, _, .prim op => op.wordOkB
+  | _, _, .const c => decide (c < W64)
+  | _, _, .wire _ => true
+  | _, _, .seq f g => f.wordBackendOkB && g.wordBackendOkB
+  | _, _, .par f g => f.wordBackendOkB && g.wordBackendOkB
+  | _, _, .gamma t e => t.wordBackendOkB && e.wordBackendOkB
+  | _, _, .theta _ body => body.wordBackendOkB
+  | _, _, .matVec _ _ _ => false
+  | _, _, .hadamard _ => false
+  | _, _, .lut _ => false
+  | _, _, .optic _ _ => false
+
+theorem Region.wordBackendOkB_iff : ∀ {a b : Nat} (r : Region a b),
+    r.wordBackendOkB = true ↔ r.WordBackendOk
+  | _, _, .prim op => BOp.wordOkB_iff op
+  | _, _, .const _ => by simp [Region.wordBackendOkB, Region.WordBackendOk]
+  | _, _, .wire _ => by simp [Region.wordBackendOkB, Region.WordBackendOk]
+  | _, _, .seq f g => by
+    simp [Region.wordBackendOkB, Region.WordBackendOk, wordBackendOkB_iff f, wordBackendOkB_iff g]
+  | _, _, .par f g => by
+    simp [Region.wordBackendOkB, Region.WordBackendOk, wordBackendOkB_iff f, wordBackendOkB_iff g]
+  | _, _, .gamma t e => by
+    simp [Region.wordBackendOkB, Region.WordBackendOk, wordBackendOkB_iff t, wordBackendOkB_iff e]
+  | _, _, .theta _ body => by
+    simp [Region.wordBackendOkB, Region.WordBackendOk, wordBackendOkB_iff body]
+  | _, _, .matVec _ _ _ => by simp [Region.wordBackendOkB, Region.WordBackendOk]
+  | _, _, .hadamard _ => by simp [Region.wordBackendOkB, Region.WordBackendOk]
+  | _, _, .lut _ => by simp [Region.wordBackendOkB, Region.WordBackendOk]
+  | _, _, .optic _ _ => by simp [Region.wordBackendOkB, Region.WordBackendOk]
+
+instance {a b : Nat} (r : Region a b) : Decidable r.WordBackendOk :=
+  decidable_of_iff _ (Region.wordBackendOkB_iff r)
+
 end Dsig.Compiler.PanCatenaWeld
 
 namespace Dsig.Compiler.RegionDescriptor
