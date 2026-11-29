@@ -6,6 +6,7 @@ import PanZk.HolMeta.Sem
 import PanZk.HolMeta.TypeDef
 import PanZk.HolMeta.Subst
 import PanZk.HolMeta.Deriv
+import PanZk.HolMeta.Teeth
 import PanZk.Pancake.Vector
 import PanZk.Pancake.Pan
 import PanZk.Pancake.Compile

@@ -190,6 +190,9 @@ structure CheckOptions where
   /-- Skip the alpha side-condition of `eqMp`. Used only to show that the real
   side-condition is what rejects a bad article. -/
   weakEqMp : Bool := false
+  /-- Skip the free-variable side-condition of `absThm`. Used only to show
+  that the real side-condition is what rejects a bad article. -/
+  weakAbs : Bool := false
 
 inductive Token where
   | num (n : Int)
@@ -556,7 +559,7 @@ def ruleAxiom (hs : List Term) (concl : Term) : M Thm := do
 def ruleAbs (vname : OTName) (vty : HolType) (th : Thm) : M Thm := do
   let (l, r) ← destEq th.concl
   for h in th.hyps do
-    if (collectFree h).contains ⟨vname, vty.id⟩ then
+    if !(← get).options.weakAbs && (collectFree h).contains ⟨vname, vty.id⟩ then
       throw "abs: variable is free in a hypothesis"
   let concl ← mkEq (← mkAbsVar vname vty l) (← mkAbsVar vname vty r)
   mkThm th.hyps concl th.axioms th.defs
