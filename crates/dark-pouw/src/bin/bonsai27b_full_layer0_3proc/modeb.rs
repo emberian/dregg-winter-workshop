@@ -94,8 +94,8 @@ impl ModeBCustodian {
         //    for every input), so both rows meet the Cauchy-Schwarz message bound of the decryption plan.
         assert!(self.plan.x_l2_max >= 24.0 * (k as f64).sqrt(), "low limb exceeds the message bound");
         let fx = self.fb + LIMB_BITS;
-        let xf = p.trunc(gr, 25 + 4, 25 - fx); // |gated_rot| < 16
-        let hi = p.trunc(&xf, fx + 4 + 1, LIMB_BITS);
+        let xf = p.trunc_plain(gr, 25 + 4, 25 - fx); // |gated_rot| < 16
+        let hi = p.trunc_plain(&xf, fx + 4 + 1, LIMB_BITS);
         let lo: Vec<u64> = xf.iter().zip(&hi).map(|(&x, &h)| fp61_sub(x, fp61_mul(h, 1 << LIMB_BITS))).collect();
         let mut stack = hi;
         stack.extend_from_slice(&lo);
@@ -164,7 +164,7 @@ impl ModeBCustodian {
         // 5. X W_int = 16 (X_hi W_int) + X_lo W_int at 2^(fb + 4); per-column scale; back to 2^24.
         let xw16: Vec<u64> = (0..t * n).map(|i| fp61_add(fp61_mul(xw[i], 1 << LIMB_BITS), xw[t * n + i])).collect();
         let scaled: Vec<u64> = xw16.iter().enumerate().map(|(i, &v)| fp61_mul(v, self.cs_int[i % n])).collect();
-        p.trunc(&scaled, FCS_TOTAL + 6, FCS_TOTAL - 24)
+        p.trunc_plain(&scaled, FCS_TOTAL + 6, FCS_TOTAL - 24)
     }
 }
 
