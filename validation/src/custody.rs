@@ -1708,15 +1708,14 @@ mod gate_tests {
             assert_eq!(got[i], Q::small(DELTA as i64 * ip + noise), "row {i}");
             if i < 4 {
                 let u = [0usize, 1, 77, 255][i];
-                assert_eq!(noise, eps[u], "unit row {i} must read exactly eps_{u}");
+                assert_eq!(got[i], Q::small(DELTA as i64 * k[u] + eps[u]), "unit row {i} must read eps_{u}");
             }
         }
-        // the identity pins the noise coordinate by coordinate: a permuted or sign-flipped eps disagrees
-        let flipped: i64 = rows[5].iter().zip(&eps).map(|(a, e)| -a * e).sum();
+        // a globally negated noise vector disagrees with the readout of the dense row 5
+        let dot5: i64 = rows[5].iter().zip(&eps).map(|(a, e)| a * e).sum();
+        assert_ne!(dot5, 0, "row 5 must see the noise for this tooth to bite");
         let ip5: i64 = rows[5].iter().zip(&k).map(|(a, b)| a * b).sum();
-        if flipped != rows[5].iter().zip(&eps).map(|(a, e)| a * e).sum::<i64>() {
-            assert_ne!(got[5], Q::small(DELTA as i64 * ip5 + flipped));
-        }
+        assert_ne!(got[5], Q::small(DELTA as i64 * ip5 - dot5));
     }
 
     #[test]
@@ -1812,8 +1811,21 @@ mod gate_tests {
         let root = (2u64..).map(|x| pow(x, (P - 1) / 127)).find(|&r| r != 1).unwrap();
         let powers: Vec<u64> = (0..127).scan(1u64, |acc, _| { let v = *acc; *acc = mul(*acc, root); Some(v) }).collect();
         let h: Vec<u64> = (0..7).map(|i| (1u64 << i) % 127).collect();
+        let quotient_generators: Vec<u64> = (2..127u64)
+            .filter(|&g| {
+                // g generates (Z/127)^* / H iff its 18 powers land in 18 distinct cosets of H
+                let cosets: std::collections::BTreeSet<u64> = (0..C127_DEG as u64)
+                    .map(|k| {
+                        let gk = (0..k).fold(1u64, |a, _| a * g % 127);
+                        h.iter().map(|&hh| gk * hh % 127).min().unwrap()
+                    })
+                    .collect();
+                cosets.len() == C127_DEG
+            })
+            .collect();
+        assert_eq!(quotient_generators.len(), 6 * 7, "phi(18) generators times |H| lifts");
         for j in 1..127u64 {
-            for g in 2..127u64 {
+            for &g in &quotient_generators {
                 let ok = (0..C127_DEG as u64).all(|k| {
                     let gk = (0..k).fold(1u64, |a, _| a * g % 127);
                     let v = h.iter().fold(0u64, |a, &hh| add(a, powers[(j * gk * hh % 127) as usize]));
@@ -1855,8 +1867,9 @@ mod gate_tests {
     /// table loses rank.
     #[test]
     fn c127_tables_are_the_conductor_127_period_ring() {
-        let (j, g) = period_basis_witness(&C127_OMEGA_P61).expect("F_p61 table is not the C_127^(7) period basis");
-        assert!(j % 127 != 0 && g % 127 != 0);
+        period_basis_witness(&C127_OMEGA_P61).expect("F_p61 table is not the C_127^(7) period basis");
+        let distinct: std::collections::BTreeSet<u64> = C127_OMEGA_P61.iter().copied().collect();
+        assert_eq!(distinct.len(), C127_DEG);
         assert_eq!(rank_mod2(&C127_OMEGA_D27), C127_DEG);
         for d in 1..=512usize {
             let ny = ny_for(d) as u64;
@@ -1870,6 +1883,8 @@ mod gate_tests {
         let mut bad = C127_OMEGA_P61;
         bad[3] = add(bad[3], 1);
         assert!(period_basis_witness(&bad).is_none());
+        // a single period repeated (what g inside H would produce) is not accepted
+        assert!(period_basis_witness(&[C127_OMEGA_P61[0]; C127_DEG]).is_none());
         assert!(rank_mod2(&[C127_OMEGA_D27[0]; C127_DEG]) < C127_DEG);
     }
 

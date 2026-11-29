@@ -2,6 +2,10 @@ use hfhss_validation::{custody, ensure, send};
 use std::{env, io, os::unix::net::UnixStream, path::Path};
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().collect();
+    if args.len() == 2 && args[1] == "buildinfo" {
+        println!("{}", hfhss_validation::buildinfo_json());
+        return Ok(());
+    }
     ensure(
         args.len() == 4 || args.len() == 5,
         "usage: custodian_worker ID PRIVATE_DIR SOCKET [range-fault]",

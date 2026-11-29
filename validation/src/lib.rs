@@ -179,3 +179,33 @@ pub fn durable(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     fs::rename(tmp, dir.join(name))?;
     File::open(dir)?.sync_all()
 }
+
+/// How this crate was compiled, as JSON: the rustc flags cargo resolved, the effective `-C target-cpu` (the last
+/// one wins), and the target features enabled at compile time. Every binary of the crate reports through this.
+pub fn buildinfo_json() -> String {
+    let flags = env!("HFHSS_RESOLVED_RUSTFLAGS");
+    let toks: Vec<&str> = flags.split(' ').filter(|t| !t.is_empty()).collect();
+    let mut target_cpu = "";
+    for (i, t) in toks.iter().enumerate() {
+        let opt = if *t == "-C" { toks.get(i + 1).copied().unwrap_or("") } else { t.strip_prefix("-C").unwrap_or("") };
+        if let Some(cpu) = opt.strip_prefix("target-cpu=") {
+            target_cpu = cpu;
+        }
+    }
+    let mut features = Vec::new();
+    macro_rules! feat {
+        ($($f:literal),*) => { $( if cfg!(target_feature = $f) { features.push(format!("\"{}\"", $f)); } )* };
+    }
+    feat!(
+        "sse4.2", "avx", "avx2", "bmi2", "adx", "fma", "avx512f", "avx512dq", "avx512bw", "avx512vl", "avx512cd",
+        "avx512ifma", "vaes", "vpclmulqdq", "neon", "aes", "sha3"
+    );
+    format!(
+        "{{\"arch\":\"{}\",\"rustflags\":{:?},\"target_cpu\":{:?},\"target_features\":[{}]}}",
+        std::env::consts::ARCH,
+        flags,
+        target_cpu,
+        features.join(",")
+    )
+}
+

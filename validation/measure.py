@@ -151,9 +151,16 @@ def main():
     elif not set(range(22)) <= set(cpus) or mem_max == "max":
         raise SystemExit("Expected CPUs 0-21 in the affinity mask and a finite cgroup memory cap")
     build = json.loads(subprocess.check_output([BINARY, "buildinfo"]))
-    rustflags = build["rustflags"]
-    if "target-cpu=native" not in rustflags or (build["arch"] == "x86_64" and "avx2" not in build["target_features"]):
-        raise SystemExit(f"Timing runs need binaries built with RUSTFLAGS='-C target-cpu=native'; this one reports {build}")
+    worker_build = json.loads(subprocess.check_output([BINARY.with_name("custodian_worker"), "buildinfo"]))
+    if worker_build != build:
+        raise SystemExit(f"run_scaling_suite and custodian_worker were built differently: {build} vs {worker_build}")
+    host_flags = next((l.split(":", 1)[1].split() for l in Path("/proc/cpuinfo").read_text().splitlines()
+                       if l.startswith("flags")), [])
+    need = ["avx2", "bmi2", "adx"] + (["avx512f"] if "avx512f" in host_flags else []) if build["arch"] == "x86_64" else []
+    missing = [f for f in need if f not in build["target_features"]]
+    if build["target_cpu"] != "native" or missing:
+        raise SystemExit(f"Timing runs need binaries built with -C target-cpu=native (last one wins); "
+                         f"this build reports {build}, missing {missing}")
     disk = subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE", "-T", os.getenv("HFHSS_WAL_DIR", "/var/tmp")], text=True).strip()
     if disk != "ext4":
         raise SystemExit("Expected disk-backed ext4 for the WAL")
@@ -164,7 +171,7 @@ def main():
         if result["executable_and_driver_sha256"] != digest:
             raise SystemExit("Existing capture belongs to a different build")
         here = dict(box=BOX, cpu=cpu, cpus=len(os.sched_getaffinity(0)), kernel=platform.release(),
-                    memory_limit_bytes=int(mem_max), build=build)
+                    memory_limit_bytes=int(mem_max), build=build, compiler=compiler, wal_filesystem=disk)
         if any(result.get(k) != v for k, v in here.items()):
             raise SystemExit("Existing capture was taken on a different machine or cgroup; refusing to merge rows")
     else:
