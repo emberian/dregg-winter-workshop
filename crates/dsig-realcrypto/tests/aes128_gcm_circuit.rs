@@ -2,8 +2,10 @@
 
 use std::time::Instant;
 
+use dsig_field::Fp;
 use dsig_field::rng::XofRng;
-use dsig_realcrypto::aes128_gcm::Aes128;
+use dsig_piop::ZkVerifyError;
+use dsig_realcrypto::aes128_gcm::{Aes128, gf256_mul, sbox_table};
 use dsig_realcrypto::aes128_gcm_circuit::*;
 use dsig_realcrypto::hex;
 
@@ -126,4 +128,263 @@ fn block_counts_without_a_pinned_shape_are_refused() {
     assert_eq!(prove(&k.key, &k.iv, &k.aad, &k.ct, &mut rng).err(), Some(Aes128GcmError::UnsupportedBlocks(3)));
     let two = Aes128GcmCircuit::for_blocks(2).expect("m = 2");
     assert_eq!(two.trace(&k.key, &k.iv, &k.aad, &k.ct).err(), Some(Aes128GcmError::BlockCount { circuit: 2, message: 3 }));
+}
+
+fn zerocheck(table: &str) -> Result<(), Aes128GcmError> {
+    Err(Aes128GcmError::Verify(ZkVerifyError::Zerocheck { table: table.into() }))
+}
+
+const CHANNEL_BALANCE: Result<(), Aes128GcmError> = Err(Aes128GcmError::Verify(ZkVerifyError::ChannelBalance));
+
+struct Fixture {
+    k: Kat,
+    c: &'static Aes128GcmCircuit,
+    rng: XofRng,
+}
+
+impl Fixture {
+    fn new(k: Kat, seed: u8) -> Self {
+        let c = Aes128GcmCircuit::for_message(&k.aad, &k.ct).expect("pinned shape");
+        Self { k, c, rng: XofRng::from_seed([seed; 32]) }
+    }
+
+    fn honest(&self) -> Aes128GcmTrace {
+        self.c.trace(&self.k.key, &self.k.iv, &self.k.aad, &self.k.ct).expect("matching shape")
+    }
+
+    /// Prove `tr` and verify against the fixture's `(iv, aad, ct)` and the tag `tr` claims.
+    fn prove_then_verify(&mut self, tr: &Aes128GcmTrace) -> Result<(), Aes128GcmError> {
+        let proof = self.c.prove_trace(tr, &mut self.rng);
+        self.c.verify(&self.k.iv, &self.k.aad, &self.k.ct, &tr.tag, &proof)
+    }
+}
+
+/// FIPS 197 §5.2: the round key after `k`, for round `round >= 1`.
+fn next_round_key(k: &[u8; 16], round: usize) -> [u8; 16] {
+    let rcon = (1..round).fold(1u8, |rc, _| gf256_mul(rc, 2));
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = if i < 4 {
+            k[i] ^ sbox_table()[k[12 + (i + 1) % 4] as usize] ^ if i == 0 { rcon } else { 0 }
+        } else {
+            k[i] ^ out[i - 4]
+        };
+    }
+    out
+}
+
+#[test]
+fn padding_rows_are_inert() {
+    // `aes` rows 12..16 and `gh` rows 896..1024 (m = 7) carry no selector. The only relations
+    // there are booleanity, `h_d`/`j_d` and `gh_z`/`gh_vn` (with `xb = 0`), and junk that keeps
+    // those is accepted.
+    let mut f = Fixture::new(case4(), 10);
+    let mut tr = f.honest();
+    for r in TAG_ROW + 1..AES_ROWS {
+        let mut row = tr.aes[r - 6];
+        row.k[0] ^= r as u8;
+        row.h.s[3] = Fp::new(1 << 40);
+        (row.mch, row.mfe, row.mhk) = (Fp::ZERO, Fp::ZERO, Fp::ZERO);
+        tr.aes[r] = row;
+    }
+    for r in GH_STEPS * f.c.blocks()..f.c.gh_rows() {
+        let src = tr.gh[r - 300];
+        let z = if src.w >> 127 == 1 { src.zp ^ src.v } else { src.zp };
+        tr.gh[r] = GhRow { z: z.to_be_bytes().map(|b| Fp::new(b as u64)), mch: Fp::ZERO, mnb: Fp::ZERO, mfs: Fp::ZERO, ..src };
+    }
+    assert_ne!(tr, f.honest());
+    assert_eq!(f.prove_then_verify(&tr), Ok(()));
+}
+
+#[test]
+fn tooth_tampered_public_tag_rejected() {
+    // The public columns are absorbed into the transcript before the first challenge, so a
+    // statement other than the proved one changes every challenge and the verifier stops at the
+    // first relation it replays, the `aes` zerocheck, whichever public value differs. The value
+    // changed here is read by gate `tag9` on row 11 of `aes`.
+    let mut f = Fixture::new(case2(), 11);
+    let proof = f.c.prove_trace(&f.honest(), &mut f.rng);
+    let mut tag = f.k.tag;
+    tag[9] ^= 0x10;
+    assert_eq!(f.c.verify(&f.k.iv, &f.k.aad, &f.k.ct, &tag, &proof), zerocheck(AES_TABLE));
+
+    // A prover who commits to the wrong tag from the start has matching challenges and fails
+    // gate `tag9` itself.
+    let mut tr = f.honest();
+    tr.tag = tag;
+    assert_eq!(f.prove_then_verify(&tr), zerocheck(AES_TABLE));
+}
+
+#[test]
+fn tooth_tampered_public_ciphertext_bit_rejected() {
+    // `xb` on row 43 of `gh` (ciphertext byte 5 is byte 5 of GHASH block 0), read by the gates
+    // `gh_z*` through `x = w0 ^ xb`. The error names `aes`, not `gh`, for the reason given in
+    // `tooth_tampered_public_tag_rejected`.
+    let mut f = Fixture::new(case2(), 12);
+    let proof = f.c.prove_trace(&f.honest(), &mut f.rng);
+    let mut ct = f.k.ct.clone();
+    ct[5] ^= 0x10;
+    assert_eq!(f.c.verify(&f.k.iv, &f.k.aad, &ct, &f.k.tag, &proof), zerocheck(AES_TABLE));
+
+    // A prover who states the other ciphertext from the start, with the trace of the original,
+    // fails `gh_z*` on row 43: the error names `gh`.
+    let mut tr = f.honest();
+    tr.x = ghash_input(&f.k.aad, &ct);
+    f.k.ct = ct;
+    assert_eq!(f.prove_then_verify(&tr), zerocheck(GH_TABLE));
+}
+
+#[test]
+fn tooth_tampered_public_iv_rejected() {
+    // `iv17` on row 0 of `aes`, read by gate `j_in17`.
+    let mut f = Fixture::new(case2(), 13);
+    let proof = f.c.prove_trace(&f.honest(), &mut f.rng);
+    let mut iv = f.k.iv;
+    iv[2] ^= 2;
+    assert_eq!(f.c.verify(&iv, &f.k.aad, &f.k.ct, &f.k.tag, &proof), zerocheck(AES_TABLE));
+
+    // Stated from the start with the trace of the original IV: gate `j_in17` itself.
+    let mut tr = f.honest();
+    tr.iv = iv;
+    f.k.iv = iv;
+    assert_eq!(f.prove_then_verify(&tr), zerocheck(AES_TABLE));
+}
+
+#[test]
+fn tooth_flipped_sbox_output_bit_rejected() {
+    // One bit of `ht` (round 5, byte 3) or `jt` (round 10, byte 12) flipped, everything else
+    // honest: gates `h_d*`, `h_mc*` (resp. `j_d*`, `j_fr*`) of that row fail, as does the pull
+    // `sb_h3` (resp. `sb_j12`).
+    let mut f = Fixture::new(case2(), 14);
+    let mut tr = f.honest();
+    tr.aes[5].h.t[3] ^= 0x04;
+    assert_eq!(f.prove_then_verify(&tr), zerocheck(AES_TABLE));
+
+    let mut tr = f.honest();
+    tr.aes[LAST_ROUND].j.t[12] ^= 0x80;
+    assert_eq!(f.prove_then_verify(&tr), zerocheck(AES_TABLE));
+}
+
+#[test]
+fn tooth_forged_sbox_output_with_consistent_trace_rejected() {
+    // The forger substitutes a wrong byte for one S-box output and computes the rest of the
+    // round, every later round, `H`, GHASH, the tag and all multiplicities from it. Every gate
+    // holds; the only failure is that the pair `(x, y)` is not a row of `sbox` (pull `sb_h3` for
+    // the first trace, `sb_j12` for the second).
+    let mut f = Fixture::new(case2(), 15);
+    let honest = f.honest();
+    let keys = *Aes128::new(&f.k.key).round_keys();
+    for site in [SboxSite { user: SboxUser::H, round: 5, byte: 3 }, SboxSite { user: SboxUser::J, round: 10, byte: 12 }] {
+        let sub = |at: SboxSite, b: u8| sbox_table()[b as usize] ^ if at == site { 0x04 } else { 0 };
+        let tr = f.c.trace_with(&keys, &f.k.iv, &honest.x, &sub);
+        assert_ne!(tr.tag, honest.tag);
+        assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
+    }
+}
+
+#[test]
+fn tooth_wrong_ghash_product_byte_rejected() {
+    // Row 200 of `gh` (block 1, step 72): `z5` is not the packed byte of `Z ^ x V`; gate `gh_z5`.
+    let mut f = Fixture::new(case2(), 16);
+    let mut tr = f.honest();
+    tr.gh[200].z[5] += Fp::ONE;
+    assert_eq!(f.prove_then_verify(&tr), zerocheck(GH_TABLE));
+
+    // The same with the next row's `zp` following the wrong value, so that `gh_chain` still
+    // links rows 200 and 201: `gh_z5` fails on row 200, and on row 201 whose `z` is the honest one.
+    let mut tr = f.honest();
+    let z = tr.gh[201].zp ^ (1 << 80);
+    tr.gh[200].z = z.to_be_bytes().map(|b| Fp::new(b as u64));
+    tr.gh[201].zp = z;
+    tr.count_multiplicities();
+    assert_eq!(tr.gh[200].mch, Fp::ONE);
+    assert_eq!(f.prove_then_verify(&tr), zerocheck(GH_TABLE));
+}
+
+#[test]
+fn tooth_truncated_ghash_rejected() {
+    // The forger stops GHASH one block early (dropping the length block) and puts `Y_6` in `ht`
+    // of row 11, with the tag and multiplicities to match. Pull `aes_fin_s` asks for row
+    // `128 m - 1` of `gh`, which holds `Y_7`.
+    let mut f = Fixture::new(case4(), 17);
+    let mut tr = f.honest();
+    let y6: [u8; 16] = tr.gh[GH_STEPS * 6 - 1].z.map(|b| b.value() as u8);
+    let fin = &mut tr.aes[TAG_ROW];
+    assert_ne!(fin.h.t, y6);
+    fin.h.t = y6;
+    fin.h.d = d_of(&y6);
+    tr.tag = core::array::from_fn(|i| fin.h.t[i] ^ fin.j.t[i]);
+    tr.count_multiplicities();
+    assert_eq!(tr.gh[GH_STEPS * 7 - 1].mfs, Fp::ZERO);
+    assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
+}
+
+#[test]
+fn tooth_flipped_round_key_bit_rejected() {
+    // One bit of `k` on row 4, everything else honest: gates `key18` and `key50`, `h_mc18` and
+    // `j_mc18` on row 4, and the pull `aes_chain` from row 5.
+    let mut f = Fixture::new(case2(), 18);
+    let mut tr = f.honest();
+    tr.aes[4].k[2] ^= 0x04;
+    assert_eq!(f.prove_then_verify(&tr), zerocheck(AES_TABLE));
+}
+
+#[test]
+fn tooth_forged_key_schedule_row_rejected() {
+    // Round key 4 is replaced, round keys 5..10 follow the key schedule from the forged value,
+    // and both encryptions, GHASH, the tag and the multiplicities are computed from the forged
+    // keys. Only gates `key*` of row 4 fail (`key18`, and `key50` which reads `k18`).
+    let mut f = Fixture::new(case2(), 19);
+    let honest = f.honest();
+    let mut keys = *Aes128::new(&f.k.key).round_keys();
+    for r in 1..=10 {
+        assert_eq!(keys[r], next_round_key(&keys[r - 1], r));
+    }
+    keys[4][2] ^= 0x04;
+    for r in 5..=10 {
+        keys[r] = next_round_key(&keys[r - 1], r);
+    }
+    let tr = f.c.trace_with(&keys, &f.k.iv, &honest.x, &|_, b| sbox_table()[b as usize]);
+    assert_ne!(tr.tag, honest.tag);
+    assert_eq!(f.prove_then_verify(&tr), zerocheck(AES_TABLE));
+}
+
+#[test]
+fn tooth_wrong_multiplicity_rejected() {
+    // `mh0` on row 0x63 of `sbox` (pull `sb_h0`) claims one read more than the trace makes.
+    let mut f = Fixture::new(case2(), 20);
+    let mut tr = f.honest();
+    tr.sbox[0x63].mh[0] += Fp::ONE;
+    assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
+
+    // `mhk` on row 10 of `aes` (pull `gh_h`): one block start fewer than `m` reads `H`.
+    let mut tr = f.honest();
+    assert_eq!(tr.aes[LAST_ROUND].mhk, Fp::new(2));
+    tr.aes[LAST_ROUND].mhk = Fp::ONE;
+    assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
+
+    // `mch` on row 127 of `gh` (pull `gh_chain`): the last step of block 0 is read by `gh_next`,
+    // not by the chain.
+    let mut tr = f.honest();
+    assert_eq!((tr.gh[127].mch, tr.gh[127].mnb), (Fp::ZERO, Fp::ONE));
+    tr.gh[127].mch = Fp::ONE;
+    assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
+}
+
+#[test]
+fn tooth_padding_row_acting_as_last_round_rejected() {
+    // The forger leaves row 10 of `aes` empty and supplies the honest last round in padding row
+    // 12. Row kinds are preprocessed: on row 10 the gates `key*` still ask for the round constant
+    // `0x36`, and rows 10 and 11 still send `aes_chain` and `aes_fin_e` tuples that an empty row
+    // 10 does not answer.
+    let mut f = Fixture::new(case2(), 21);
+    let mut tr = f.honest();
+    tr.aes[12] = tr.aes[LAST_ROUND];
+    tr.aes[LAST_ROUND] = AesRow::default();
+    assert_eq!(f.prove_then_verify(&tr), zerocheck(AES_TABLE));
+
+    // The same with the multiplicities recounted, so that no count is claimed for a tuple
+    // nobody sends: the gates of row 10 still fail.
+    tr.count_multiplicities();
+    assert_eq!(f.prove_then_verify(&tr), zerocheck(AES_TABLE));
 }
