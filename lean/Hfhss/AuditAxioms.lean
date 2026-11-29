@@ -804,3 +804,18 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.VectorSpline.tooth_zero_vector_needs_nu' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.VectorSpline.tooth_zero_vector_needs_nu
+
+-- review fixes: padded qwen35 counterexamples, sacrifice-pair shift
+/-- info: 'Hfhss.ThreeCustodianNoise.noiseSum_append' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.noiseSum_append
+
+/-- info: 'Hfhss.ThreeCustodianNoise.tooth_pt6_3c_qwen35_counterexamples' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ThreeCustodianNoise.tooth_pt6_3c_qwen35_counterexamples
+
+/-- info: 'Hfhss.ReceiverRerandomisation.rerand_sacrifice' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ReceiverRerandomisation.rerand_sacrifice

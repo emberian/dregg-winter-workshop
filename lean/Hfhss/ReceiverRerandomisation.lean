@@ -17,7 +17,10 @@ entry):
 - `rerand_mac`: with MAC shares `M_X`, `M_Y`, `M_Z` of `Δ X`, `Δ Y`, `Δ Z` and pair key shares `k_a + k_b = Δ`,
   the shifted MAC shares (`+ F M_X T + F S M_Y + k_p F S T`) reconstruct `Δ Z'` when `F` is homogeneous in its
   arguments (`Bihom`; elementwise and matrix products are).
-- `rerand_uniform`: `X ↦ X + S` is a bijection, so `X'` is uniform for uniform `S` independent of `d`'s view.
+- `rerand_sacrifice`: the sacrifice pair `(X_2, Z_2 = F X_2 Y + δ')`, shifted by `S_2` and the **same** `T` as the
+  main triple (as `shift_sacrifice` does), reconstructs `F X_2' Y' + δ'`: its error is preserved too.
+- `rerand_uniform`: `X ↦ X + S` is a bijection. That `X'` is then uniform given `d`'s view (because `S` is uniform
+  and comes from a seed `d` does not hold) is the standard consequence; the probability statement is not formalised.
 - `tooth_rerand_without_cross_constant`: dropping the constant `F S T` breaks the product relation.
 -/
 
@@ -41,6 +44,15 @@ theorem rerand_product (F : R → R → R) (hF : Biadd F) (xa xb ya yb za zb s t
     rw [hF.left (xa + xb) s, hF.right (xa + xb) (ya + yb) t, hF.right s (ya + yb) t]; grind
   rw [e1, hF.left xa xb t, hF.right s ya yb]
   grind
+
+/-- The sacrifice pair is shifted like the main triple, with offset `S_2` for `X_2` and the main triple's `T` for
+    `Y` (`shift_sacrifice` in `rerand.rs` uses the pre-shift `X_2` and `Y`, then adds `S_2` to `X_2`). Its error `δ'`
+    survives unchanged, so the sacrifice residual `t Z' - Z_2' - (t X' - X_2') Y'` keeps its value `t δ - δ'`. -/
+theorem rerand_sacrifice (F : R → R → R) (hF : Biadd F) (x2a x2b ya yb z2a z2b s2 t δ' : R)
+    (hz : z2a + z2b = F (x2a + x2b) (ya + yb) + δ') :
+    (z2a + F x2a t + F s2 ya + F s2 t) + (z2b + F x2b t + F s2 yb)
+      = F (x2a + x2b + s2) (ya + yb + t) + δ' :=
+  rerand_product F hF x2a x2b ya yb z2a z2b s2 t δ' hz
 
 /-- Homogeneity of `F` in each argument (scalars commute through elementwise and matrix products). -/
 structure Bihom (F : R → R → R) : Prop where
