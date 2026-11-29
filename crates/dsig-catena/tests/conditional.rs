@@ -82,6 +82,13 @@ fn verify(region: &Region, ins: &[Val], outs: &[Val], proof: &RegionProof) -> bo
     verify_region(&vc, ins, outs, proof, &mut Transcript::new(b"catena if")).is_ok()
 }
 
+fn is_gamma(n: &Node) -> bool {
+    let Node::Gamma { .. } = n else {
+        return false;
+    };
+    true
+}
+
 fn w(v: &[u64]) -> Vec<Val> {
     v.iter().map(|&x| Val::W(x)).collect()
 }
@@ -92,14 +99,7 @@ fn w(v: &[u64]) -> Vec<Val> {
 fn conditional_lowers_to_gamma_and_agrees() {
     let prog = program();
     let region = catena_to_region(&prog, DEF).unwrap();
-    assert_eq!(
-        region
-            .nodes
-            .iter()
-            .filter(|n| matches!(n, Node::Gamma { .. }))
-            .count(),
-        1
-    );
+    assert_eq!(region.nodes.iter().filter(|n| is_gamma(n)).count(), 1);
     for (a, b, want) in [
         (9, 2, 4),
         (9, 0, 16),
@@ -145,11 +145,7 @@ fn both_arms_prove_and_bind_the_predicate() {
 fn swapped_arms_are_rejected() {
     let genuine = catena_to_region(&program(), DEF).unwrap();
     let mut swapped = genuine.clone();
-    let Some(Node::Gamma { arms, .. }) = swapped
-        .nodes
-        .iter_mut()
-        .find(|n| matches!(n, Node::Gamma { .. }))
-    else {
+    let Some(Node::Gamma { arms, .. }) = swapped.nodes.iter_mut().find(|n| is_gamma(n)) else {
         panic!("no Gamma");
     };
     arms.swap(0, 1);

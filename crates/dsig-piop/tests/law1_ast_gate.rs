@@ -102,6 +102,7 @@ const VALUE_TYPES: &[(&str, &str, &str)] = &[
 /// the count is pinned, so a change that adds a site fails the gate and a move that removes
 /// sites lowers the count (to deletion when the move lands). Relative to `crates/`.
 const OPEN_MOVES: &[(&str, usize, &str)] = &[
+    ("dsig-catena/src/lower.rs", 10, "M9: Catena runtime graphs to regions"),
     ("dsig-dark-coord/src/dark_fba.rs", 2, "M4: batch-auction clearing relation"),
     ("dsig-dark-coord/src/gadgets.rs", 9, "M3: bit, boolean, is-zero and range gadgets"),
     ("dsig-dark-coord/src/proof.rs", 18, "M1, M2: R1CS row builder, Poseidon2 and seal rows"),
