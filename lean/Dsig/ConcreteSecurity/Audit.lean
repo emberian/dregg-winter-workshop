@@ -519,9 +519,10 @@ leanSPHINCS tooth: FORS forgery bound at 2^25 signatures
   axioms: Quot.sound, propext
 leanSPHINCS tooth: FORS forgery level 130
   theorem: Dsig.ConcreteSecurity.LeanSphincs.fors_forgery_bound_not_130
-  proved: ¬24 ^ LeanSphincs.forsTrees * 2 ^ 130 ≤ (2 ^ LeanSphincs.forsHeight) ^ LeanSphincs.forsTrees
+  for all: (γ : Nat)
+  proved: ¬(choose (2 ^ 24) (γ + 1) * (2 ^ LeanSphincs.forsHeight) ^ LeanSphincs.forsTrees + γ ^ LeanSphincs.forsTrees * LeanSphincs.forsKeys ^ (γ + 1)) * 2 ^ 130 ≤ LeanSphincs.forsKeys ^ (γ + 1) * (2 ^ LeanSphincs.forsHeight) ^ LeanSphincs.forsTrees
   named hypotheses: none
-  axioms: none
+  axioms: Quot.sound, propext
 QUASI-OTS: incomparability
   theorem: Dsig.ConcreteSecurity.Quasi.incomparable
   for all: (m : List Nat) (c : List Nat) (m' : List Nat) (c' : List Nat)

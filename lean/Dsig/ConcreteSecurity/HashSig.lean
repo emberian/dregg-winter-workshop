@@ -744,8 +744,28 @@ This is a statement about that bound, not a lower bound on the coverage probabil
       exact Nat.le_trans (Nat.le_of_eq (by ac_rfl)) (Nat.le_add_left _ _)
     omega
 
-/-- The stated level is within one bit of this bound: its second term alone exceeds `2^-130`. -/
-#tooth fors_forgery_bound_not_130 : ¬ 24 ^ forsTrees * 2 ^ 130 ≤ (2 ^ forsHeight) ^ forsTrees := by decide
+/-- The stated level is within one bit of what `fors_cover_le` gives: at `2^24` signatures its
+bound exceeds `2^-130` at every threshold `γ`. -/
+#tooth fors_forgery_bound_not_130 :
+    ∀ γ, ¬ (choose (2 ^ 24) (γ + 1) * (2 ^ forsHeight) ^ forsTrees + γ ^ forsTrees * forsKeys ^ (γ + 1)) * 2 ^ 130
+        ≤ forsKeys ^ (γ + 1) * (2 ^ forsHeight) ^ forsTrees := by
+  intro γ
+  by_cases hγ : γ < 24
+  · have h : ∀ g, g < 24 → ¬ (descFactorial (2 ^ 24) (g + 1) / factorial (g + 1) * (2 ^ forsHeight) ^ forsTrees
+        + g ^ forsTrees * forsKeys ^ (g + 1)) * 2 ^ 130 ≤ forsKeys ^ (g + 1) * (2 ^ forsHeight) ^ forsTrees := by
+      decide +kernel
+    rw [choose_eq_div]; exact h γ hγ
+  · intro hle
+    have hg : 24 ^ forsTrees ≤ γ ^ forsTrees := Nat.pow_le_pow_left (by omega) _
+    have hK : 0 < forsKeys ^ (γ + 1) := Nat.pow_pos (by decide)
+    have h24 : (2 ^ forsHeight) ^ forsTrees < 24 ^ forsTrees * 2 ^ 130 := by decide
+    have : forsKeys ^ (γ + 1) * (2 ^ forsHeight) ^ forsTrees < forsKeys ^ (γ + 1) * (γ ^ forsTrees * 2 ^ 130) :=
+      Nat.mul_lt_mul_of_pos_left (Nat.lt_of_lt_of_le h24 (Nat.mul_le_mul_right _ hg)) hK
+    have h2 : forsKeys ^ (γ + 1) * (γ ^ forsTrees * 2 ^ 130)
+        ≤ (choose (2 ^ 24) (γ + 1) * (2 ^ forsHeight) ^ forsTrees + γ ^ forsTrees * forsKeys ^ (γ + 1)) * 2 ^ 130 := by
+      rw [Nat.add_mul]
+      exact Nat.le_trans (Nat.le_of_eq (by ac_rfl)) (Nat.le_add_left _ _)
+    omega
 
 end LeanSphincs
 
