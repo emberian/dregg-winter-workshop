@@ -14,11 +14,12 @@
 //! | `KsKey::a_rows` (XOF expansion of the key's `a` half) | `xof_a.comp`: the `a` half never crosses the bus and is never stored |
 //! | `ks_acc_r2key` | `ks_ip.comp` on tiles of rows, fed by `xof_a.comp` |
 //! | `relin_accumulate`, `relinearize` (`HybridR2`) | [`GpuFhe::relin_accumulate`], [`GpuFhe::relinearize`] |
+//! | `tensor`, `tensor_rank` (`mod_gemm_abt` per prime and slot) | `gather.comp` + `gemm.comp`: 16 x 16 output tiles, operand chunks in workgroup memory |
 //!
 //! A device vector ([`DVec`]) is one RNS component of one ring element (or of an `RVec`), in the CPU layout.
 //! Each has its own allocation: the driver used for the measurements caps a single allocation at 2 GiB.
 
-use crate::c127_ctct_lora::{C127Ring, KeyShape, KsKey, Shape, DEG_W, L, RNS_PRIMES};
+use crate::c127_ctct_lora::{C127Ring, KeyShape, KsKey, RVecCt, Shape, DEG_W, L, RNS_PRIMES};
 use crate::vulkan_ffi::{GpuBuffer, PipeId, VkCompute};
 use crate::xof::ds;
 use std::collections::BTreeMap;
@@ -29,6 +30,8 @@ const SPV_SLOT: &[u8] = include_bytes!("../shaders/fhe/slot.spv");
 const SPV_POINTWISE: &[u8] = include_bytes!("../shaders/fhe/pointwise.spv");
 const SPV_KS_IP: &[u8] = include_bytes!("../shaders/fhe/ks_ip.spv");
 const SPV_XOF_A: &[u8] = include_bytes!("../shaders/fhe/xof_a.spv");
+const SPV_GATHER: &[u8] = include_bytes!("../shaders/fhe/gather.spv");
+const SPV_GEMM: &[u8] = include_bytes!("../shaders/fhe/gemm.spv");
 
 /// Offsets inside one prime's table block (`shaders/fhe/common.glsl`).
 const TAB_NINV: usize = 3;
@@ -145,6 +148,13 @@ pub struct DevKey {
     seed_a: crate::xof::Digest,
 }
 
+/// `k` `R`-ciphertexts on the device, `[prime]` (`RVecCt`).
+pub struct DevRVec {
+    pub k: usize,
+    pub b: Vec<DVec>,
+    pub a: Vec<DVec>,
+}
+
 /// `[component][prime]` accumulators modulo `Q P`.
 pub type DevQp = [Vec<DVec>; 2];
 
@@ -157,6 +167,10 @@ pub struct GpuFhe<'r> {
     p_pw: PipeId,
     p_ip: PipeId,
     p_xof: PipeId,
+    p_gather: PipeId,
+    p_gemm: PipeId,
+    /// Freed device vectors by length, reused by [`Self::alloc`].
+    pool: BTreeMap<usize, Vec<DVec>>,
     /// Rows of `n` points per key inner-product tile (XOF expansion followed by the inner product on the
     /// same rows). `18 n` rows is one whole `R2` component.
     pub tile_rows: usize,
@@ -174,10 +188,12 @@ impl<'r> GpuFhe<'r> {
         let p_pw = vk.add_pipeline(&spv_words(SPV_POINTWISE), 3, 40)?;
         let p_ip = vk.add_pipeline(&spv_words(SPV_KS_IP), 9, 24)?;
         let p_xof = vk.add_pipeline(&spv_words(SPV_XOF_A), 1, 104)?;
+        let p_gather = vk.add_pipeline(&spv_words(SPV_GATHER), 2, 24)?;
+        let p_gemm = vk.add_pipeline(&spv_words(SPV_GEMM), 7, 28)?;
         let t = tables(ring);
         let tab = vk.alloc(8 * t.len() as u64)?;
         vk.upload(&tab, as_bytes(&t))?;
-        Ok(Self { vk, ring, tab, p_ntt, p_slot, p_pw, p_ip, p_xof, tile_rows: DEG_W * ring.n, a_tile: None, prof: Profile::default() })
+        Ok(Self { vk, ring, tab, p_ntt, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, a_tile: None, prof: Profile::default() })
     }
 
     pub fn device_name(&self) -> &str {
@@ -198,12 +214,24 @@ impl<'r> GpuFhe<'r> {
         (j * table_block(self.ring.n)) as u32
     }
 
+    /// A device vector of `len` words with unspecified contents (a pooled one when available).
     pub fn alloc(&mut self, len: usize) -> Result<DVec, String> {
+        if let Some(v) = self.pool.get_mut(&len).and_then(Vec::pop) {
+            return Ok(v);
+        }
         Ok(DVec { buf: self.vk.alloc(8 * len as u64)?, len })
     }
 
+    /// Returns `v` to the pool.
     pub fn free(&mut self, v: DVec) {
-        self.vk.free(v.buf);
+        self.pool.entry(v.len).or_default().push(v);
+    }
+
+    /// Releases every pooled vector's device memory.
+    pub fn trim(&mut self) {
+        for v in std::mem::take(&mut self.pool).into_values().flatten() {
+            self.vk.free(v.buf);
+        }
     }
 
     /// Host to device, timed under `"upload"`.
@@ -508,6 +536,95 @@ impl<'r> GpuFhe<'r> {
     }
 }
 
+impl GpuFhe<'_> {
+    pub fn upload_rvec(&mut self, ct: &RVecCt) -> Result<DevRVec, String> {
+        let b = ct.b.iter().map(|v| self.upload(v)).collect::<Result<_, _>>()?;
+        let a = ct.a.iter().map(|v| self.upload(v)).collect::<Result<_, _>>()?;
+        Ok(DevRVec { k: ct.k, b, a })
+    }
+
+    pub fn free_rvec(&mut self, ct: DevRVec) {
+        ct.b.into_iter().chain(ct.a).for_each(|v| self.free(v));
+    }
+
+    /// Operand rows `row0 .. row0 + nrows` of every slot from one ciphertext component (`gather.comp`).
+    fn gather(&mut self, src: &DVec, dst: &DVec, kdim: usize, rtot: usize, row0: usize, nrows: usize) -> Result<(), String> {
+        let n = self.ring.n;
+        assert!(src.len == kdim * DEG_W * n && dst.len == DEG_W * rtot * kdim && row0 + nrows <= rtot && nrows <= n);
+        let (gx, groups) = Self::grid(DEG_W * nrows * kdim, 64);
+        let push = Push::default().u32s(&[n as u32, kdim as u32, rtot as u32, row0 as u32, nrows as u32, gx]);
+        let ms = self.vk.run(self.p_gather, &[&src.buf, &dst.buf], &push.0, groups)?;
+        self.prof.add("gather", ms);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm(&mut self, j: usize, gl: &DVec, gr: &DVec, cols: usize, kdim: usize, mode: u32, r: usize, rp: usize, out: [&DVec; 4]) -> Result<(), String> {
+        let n = self.ring.n;
+        assert!(n >= 8, "gemm.comp tiles are 16 x 16");
+        let push = Push::default().u32s(&[n as u32, cols as u32, kdim as u32, self.pb(j), mode, r as u32, rp as u32]);
+        let groups = [cols.div_ceil(16) as u32, (2 * n / 16) as u32, DEG_W as u32];
+        let bufs = [&gl.buf, &gr.buf, &out[0].buf, &out[1].buf, &out[2].buf, &out[3].buf, &self.tab];
+        let ms = self.vk.run(self.p_gemm, &bufs, &push.0, groups)?;
+        self.prof.add("gemm", ms);
+        Ok(())
+    }
+
+    /// `left (x) right` over `R2`: `c[component][prime]` (`C127CtCt::tensor`).
+    pub fn tensor(&mut self, left: &DevRVec, right: &DevRVec) -> Result<[Vec<DVec>; 4], String> {
+        let (n, kdim) = (self.ring.n, left.k);
+        assert_eq!(right.k, kdim);
+        let n2 = 2 * n;
+        let (gl, gr) = (self.alloc(DEG_W * n2 * kdim)?, self.alloc(DEG_W * n2 * kdim)?);
+        let mut c: [Vec<DVec>; 4] = Default::default();
+        for j in 0..L {
+            for (ct, g) in [(left, &gl), (right, &gr)] {
+                self.gather(&ct.b[j], g, kdim, n2, 0, n)?;
+                self.gather(&ct.a[j], g, kdim, n2, n, n)?;
+            }
+            let out: Vec<DVec> = (0..4).map(|_| self.alloc(self.ring.r2len())).collect::<Result<_, _>>()?;
+            self.gemm(j, &gl, &gr, n2, kdim, 0, 0, 0, [&out[0], &out[1], &out[2], &out[3]])?;
+            for (cc, o) in c.iter_mut().zip(out) {
+                cc.push(o);
+            }
+        }
+        self.free(gl);
+        self.free(gr);
+        Ok(c)
+    }
+
+    /// The rank-`r` stage-1 tensor: `(c01, c23)` with `c_0, c_1` as their first `r` `Z`-coefficients
+    /// (`C127CtCt::tensor_rank`).
+    #[allow(clippy::type_complexity)]
+    pub fn tensor_rank(&mut self, left: &DevRVec, right: &DevRVec, r: usize) -> Result<([Vec<DVec>; 2], [Vec<DVec>; 2]), String> {
+        let (n, rl, kdim) = (self.ring.n, self.ring.rlen(), left.k);
+        assert!(right.k == kdim && r <= n);
+        let rp = r.next_multiple_of(4);
+        let (n2, cols) = (2 * n, rp + n);
+        let (gl, gr) = (self.alloc(DEG_W * n2 * kdim)?, self.alloc(DEG_W * cols * kdim)?);
+        let (mut c01, mut c23): ([Vec<DVec>; 2], [Vec<DVec>; 2]) = Default::default();
+        for j in 0..L {
+            // `b_v` with `Z` in the coefficient domain: one inverse NTT per row.
+            let bz = self.copy(&right.b[j])?;
+            self.ntt("ntt_rows", j, &bz, false, true)?;
+            self.gather(&left.b[j], &gl, kdim, n2, 0, n)?;
+            self.gather(&left.a[j], &gl, kdim, n2, n, n)?;
+            self.gather(&bz, &gr, kdim, cols, 0, r)?;
+            self.gather(&right.a[j], &gr, kdim, cols, rp, n)?;
+            self.free(bz);
+            let o01 = [self.alloc(r * rl)?, self.alloc(r * rl)?];
+            let o23 = [self.alloc(self.ring.r2len())?, self.alloc(self.ring.r2len())?];
+            self.gemm(j, &gl, &gr, cols, kdim, 1, r, rp, [&o01[0], &o01[1], &o23[0], &o23[1]])?;
+            for (cc, o) in c01.iter_mut().zip(o01).chain(c23.iter_mut().zip(o23)) {
+                cc.push(o);
+            }
+        }
+        self.free(gl);
+        self.free(gr);
+        Ok((c01, c23))
+    }
+}
+
 fn mulmod(a: u64, b: u64, m: u64) -> u64 {
     ((a as u128 * b as u128) % m as u128) as u64
 }
@@ -528,7 +645,7 @@ fn invmod(a: u64, m: u64) -> u64 {
 /// Bit-exact comparison of every device phase against the CPU path, with mutation teeth.
 pub mod gate {
     use super::*;
-    use crate::c127_ctct_lora::{C127CtCt, LoraShape, RelinMode, TensorCt, T_PRIMES};
+    use crate::c127_ctct_lora::{C127CtCt, LoraShape, RelinMode, RVecCt, TensorCt, T_PRIMES};
     use crate::xof::SeedSource;
 
     /// One comparison: `mismatches` of `len` words differ between device and CPU.
@@ -646,12 +763,21 @@ pub mod gate {
         v.into_iter().for_each(|d| g.free(d));
     }
 
-    /// A real stage-1 tensor ciphertext and its `HybridR2` keys at the ring's size (`K_1 = 8`).
-    pub fn fixture(ring: &C127Ring) -> (C127CtCt<'_>, TensorCt) {
+    /// `HybridR2` keys, two operand ciphertexts with contraction length `k1` (the stage-1 operands of a LoRA
+    /// with `K = 18 k1`, rank `r`) and their tensor, at the ring's size.
+    pub struct Fixture<'r> {
+        pub fhe: C127CtCt<'r>,
+        pub ct_x: RVecCt,
+        pub ct_a: RVecCt,
+        pub r: usize,
+        pub tc: TensorCt,
+    }
+
+    pub fn fixture(ring: &C127Ring, k1: usize) -> Fixture<'_> {
         let n = ring.n;
         let seeds = SeedSource::FixedForBenchmark(b"c127-gpu-gate");
         let fhe = C127CtCt::keygen(ring, T_PRIMES[0], RelinMode::HybridR2, &seeds);
-        let sh = LoraShape::new(n, n, 18 * 8, 8.min(n), 18 * n);
+        let sh = LoraShape::new(n, n, 18 * k1, 8.min(n), 18 * n);
         let mut st = 1u64;
         let mut gen = |len: usize| -> Vec<i8> {
             (0..len)
@@ -667,7 +793,46 @@ pub mod gate {
         let ct_x = fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds);
         let ct_a = fhe.encrypt(&fhe.encode_a(&a, &sh), sh.k1, &seeds);
         let tc = fhe.tensor(&ct_x, &ct_a);
-        (fhe, tc)
+        Fixture { fhe, ct_x, ct_a, r: sh.r, tc }
+    }
+
+    /// Step 4: the stage tensors (`gather.comp`, `gemm.comp`) against `C127CtCt::tensor` and
+    /// `C127CtCt::tensor_rank`. Tooth: one tampered coefficient of an operand ciphertext.
+    pub fn tensors(g: &mut GpuFhe, fx: &Fixture, rep: &mut Report) -> Result<(), String> {
+        let (dx, da) = (g.upload_rvec(&fx.ct_x)?, g.upload_rvec(&fx.ct_a)?);
+        let c = g.tensor(&dx, &da)?;
+        for comp in 0..4 {
+            for j in 0..L {
+                rep.check(format!("tensor c{comp} prime {j}"), &g.download(&c[comp][j])?, &fx.tc.c[comp][j]);
+            }
+        }
+        free_all(g, c.into_iter().flatten());
+        let cpu = fx.fhe.tensor_rank(&fx.ct_x, &fx.ct_a, fx.r);
+        let (c01, c23) = g.tensor_rank(&dx, &da, fx.r)?;
+        for hx in 0..2 {
+            for j in 0..L {
+                rep.check(format!("tensor_rank c{hx} (r = {}) prime {j}", fx.r), &g.download(&c01[hx][j])?, &cpu.c01[hx][j]);
+                rep.check(format!("tensor_rank c{} prime {j}", 2 + hx), &g.download(&c23[hx][j])?, &cpu.c23[hx][j]);
+            }
+        }
+        free_all(g, c01.into_iter().chain(c23).flatten());
+        // Tooth: one coefficient of the right operand's `a` (prime 1) is off by one.
+        let mut bad = fx.ct_a.a[1].clone();
+        let pos = bad.len() / 2 + 3;
+        bad[pos] = if bad[pos] == 0 { 1 } else { bad[pos] - 1 };
+        g.write(&da.a[1], &bad)?;
+        let c = g.tensor(&dx, &da)?;
+        let mut mism = 0;
+        for comp in 0..4 {
+            for j in 0..L {
+                mism += diff(&g.download(&c[comp][j])?, &fx.tc.c[comp][j]);
+            }
+        }
+        rep.tooth("tampered operand coefficient (right a, prime 1, one point off by one)", mism);
+        free_all(g, c.into_iter().flatten());
+        g.free_rvec(dx);
+        g.free_rvec(da);
+        Ok(())
     }
 
     /// Steps 2 and 3: seed expansion of the key `a` half, `ModUp`, the key inner product, `ModDown` and the

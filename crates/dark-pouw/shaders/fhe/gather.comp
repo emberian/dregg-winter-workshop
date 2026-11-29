@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Transposes one ciphertext component of K ring elements into GEMM operand rows:
+//   g[(l R + row0 + x) K + k] = s[k 18 n + l n + x]      for x < nrows, l < 18, k < K
+// so the contraction index k is contiguous for the GEMM kernel (the CPU path's per-plane gather).
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer S { uint64_t s[]; };
+layout(set = 0, binding = 1) writeonly buffer G { uint64_t g[]; };
+layout(push_constant) uniform Push {
+    uint n;
+    uint kdim;
+    uint rtot; // R: operand rows per slot
+    uint row0;
+    uint nrows;
+    uint gx;
+} pc;
+
+void main() {
+    uint id = (gl_WorkGroupID.y * pc.gx + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    uint per = pc.nrows * pc.kdim;
+    if (id >= 18u * per) {
+        return;
+    }
+    uint l = id / per, rem = id - l * per;
+    uint x = rem / pc.kdim, k = rem - x * pc.kdim;
+    g[(l * pc.rtot + pc.row0 + x) * pc.kdim + k] = s[k * 18u * pc.n + l * pc.n + x];
+}

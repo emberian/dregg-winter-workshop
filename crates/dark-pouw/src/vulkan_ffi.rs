@@ -54,6 +54,7 @@ const QUEUE_COMPUTE_BIT: u32 = 2;
 const MEM_DEVICE_LOCAL: u32 = 1;
 const MEM_HOST_VISIBLE: u32 = 2;
 const MEM_HOST_COHERENT: u32 = 4;
+const MEM_HOST_CACHED: u32 = 8;
 const BUF_TRANSFER_SRC: u32 = 1;
 const BUF_TRANSFER_DST: u32 = 2;
 const BUF_STORAGE: u32 = 32;
@@ -551,6 +552,9 @@ pub struct VkCompute {
     cmd: Handle,
     fence: U64Handle,
     staging: Option<Staging>,
+    /// Staging for downloads, in host-cached memory when the device offers it: reading back through
+    /// write-combined memory is an order of magnitude slower.
+    readback: Option<Staging>,
     pub device_name: String,
     pub api_version: (u32, u32, u32),
     pub vendor_id: u32,
@@ -777,6 +781,7 @@ impl VkCompute {
             cmd: null_mut(),
             fence: 0,
             staging: None,
+            readback: None,
             device_name,
             api_version,
             vendor_id: pr.vendor_id,
@@ -1037,20 +1042,24 @@ impl VkCompute {
         }
     }
 
-    fn ensure_staging(&mut self, size: u64) -> Result<(), String> {
-        if self.staging.as_ref().is_some_and(|s| s.size >= size) {
-            return Ok(());
+    fn free_staging(&self, s: Staging) {
+        unsafe {
+            core::ptr::write_bytes(s.ptr, 0, s.size as usize);
+            (self.f.unmap_memory)(self.device, s.mem);
+            (self.f.destroy_buffer)(self.device, s.buf, null());
+            (self.f.free_memory)(self.device, s.mem, null());
         }
-        if let Some(s) = self.staging.take() {
-            unsafe {
-                core::ptr::write_bytes(s.ptr, 0, s.size as usize);
-                (self.f.unmap_memory)(self.device, s.mem);
-                (self.f.destroy_buffer)(self.device, s.buf, null());
-                (self.f.free_memory)(self.device, s.mem, null());
-            }
-        }
+    }
+
+    fn new_staging(&self, size: u64, read: bool) -> Result<Staging, String> {
         let size = size.max(1 << 20).next_power_of_two();
-        let (buf, mem) = self.raw_buffer(size, BUF_TRANSFER_SRC | BUF_TRANSFER_DST, MEM_HOST_VISIBLE | MEM_HOST_COHERENT)?;
+        let usage = BUF_TRANSFER_SRC | BUF_TRANSFER_DST;
+        let plain = MEM_HOST_VISIBLE | MEM_HOST_COHERENT;
+        let (buf, mem) = if read {
+            self.raw_buffer(size, usage, plain | MEM_HOST_CACHED).or_else(|_| self.raw_buffer(size, usage, plain))?
+        } else {
+            self.raw_buffer(size, usage, plain)?
+        };
         let mut ptr: *mut c_void = null_mut();
         let r = unsafe { (self.f.map_memory)(self.device, mem, 0, size, 0, &mut ptr) };
         if r != VK_SUCCESS {
@@ -1060,7 +1069,25 @@ impl VkCompute {
             }
             return Err(format!("vkMapMemory failed: VkResult {r}"));
         }
-        self.staging = Some(Staging { buf, mem, size, ptr: ptr as *mut u8 });
+        Ok(Staging { buf, mem, size, ptr: ptr as *mut u8 })
+    }
+
+    /// Makes the upload (`read = false`) or download (`read = true`) staging buffer at least `size` bytes.
+    fn ensure_staging(&mut self, size: u64, read: bool) -> Result<(), String> {
+        let cur = if read { &self.readback } else { &self.staging };
+        if cur.as_ref().is_some_and(|s| s.size >= size) {
+            return Ok(());
+        }
+        let old = if read { self.readback.take() } else { self.staging.take() };
+        if let Some(s) = old {
+            self.free_staging(s);
+        }
+        let st = self.new_staging(size, read)?;
+        if read {
+            self.readback = Some(st);
+        } else {
+            self.staging = Some(st);
+        }
         Ok(())
     }
 
@@ -1100,7 +1127,7 @@ impl VkCompute {
             return Err(format!("upload of {n} bytes into a {}-byte buffer", dst.size));
         }
         let padded = n.div_ceil(4) * 4;
-        self.ensure_staging(padded.max(4))?;
+        self.ensure_staging(padded.max(4), false)?;
         let st = self.staging.as_ref().unwrap();
         unsafe {
             core::ptr::copy_nonoverlapping(data.as_ptr(), st.ptr, data.len());
@@ -1121,15 +1148,15 @@ impl VkCompute {
             return Err(format!("download of {n} bytes from a {}-byte buffer", src.size));
         }
         let padded = n.div_ceil(4) * 4;
-        self.ensure_staging(padded.max(4))?;
-        let sbuf = self.staging.as_ref().unwrap().buf;
+        self.ensure_staging(padded.max(4), true)?;
+        let sbuf = self.readback.as_ref().unwrap().buf;
         self.begin()?;
         self.barrier(PIPE_COMPUTE, ACC_SHADER_WRITE, PIPE_TRANSFER, ACC_TRANSFER_READ);
         let region = BufferCopy { src_offset: 0, dst_offset: 0, size: padded.max(4) };
         unsafe { (self.f.cmd_copy_buffer)(self.cmd, src.buf, sbuf, 1, &region) };
         self.barrier(PIPE_TRANSFER, ACC_TRANSFER_WRITE, PIPE_HOST, ACC_HOST_READ);
         self.submit_wait()?;
-        let st = self.staging.as_ref().unwrap();
+        let st = self.readback.as_ref().unwrap();
         unsafe {
             core::ptr::copy_nonoverlapping(st.ptr, out.as_mut_ptr(), out.len());
             core::ptr::write_bytes(st.ptr, 0, padded as usize);
@@ -1203,11 +1230,8 @@ impl Drop for VkCompute {
         unsafe {
             let idle = (self.f.device_wait_idle)(d) == VK_SUCCESS;
             if idle {
-                if let Some(s) = self.staging.take() {
-                    core::ptr::write_bytes(s.ptr, 0, s.size as usize);
-                    (self.f.unmap_memory)(d, s.mem);
-                    (self.f.destroy_buffer)(d, s.buf, null());
-                    (self.f.free_memory)(d, s.mem, null());
+                for s in [self.staging.take(), self.readback.take()].into_iter().flatten() {
+                    self.free_staging(s);
                 }
                 if self.fence != 0 {
                     (self.f.destroy_fence)(d, self.fence, null());
