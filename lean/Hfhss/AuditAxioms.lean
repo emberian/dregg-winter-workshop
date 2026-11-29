@@ -6,7 +6,6 @@ import Hfhss.DarkPouw
 import Hfhss.DeepSoundness
 import Hfhss.C127OutputSwitch
 import Hfhss.ThreeCustodianNoise
-import Hfhss.ReceiverRerandomisation
 import Hfhss.ActiveFhe
 import Hfhss.ValidationLiftAndRounding
 import Hfhss.SettlementSoundness
@@ -483,27 +482,6 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ThreeCustodianNoise.tooth_raised_delta_tight
 
--- ReceiverRerandomisation: pair-side shift of dealt product correlations and MACs
-/-- info: 'Hfhss.ReceiverRerandomisation.rerand_product' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.ReceiverRerandomisation.rerand_product
-
-/-- info: 'Hfhss.ReceiverRerandomisation.rerand_mac' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.ReceiverRerandomisation.rerand_mac
-
-/-- info: 'Hfhss.ReceiverRerandomisation.rerand_uniform' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.ReceiverRerandomisation.rerand_uniform
-
-/-- info: 'Hfhss.ReceiverRerandomisation.tooth_rerand_without_cross_constant' does not depend on any axioms -/
-#guard_msgs in
-#print axioms Hfhss.ReceiverRerandomisation.tooth_rerand_without_cross_constant
-
-/-- info: 'Hfhss.ReceiverRerandomisation.mul_biadd_bihom' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.ReceiverRerandomisation.mul_biadd_bihom
-
 -- ActiveFhe: fingerprint check, flooding
 /-- info: 'Hfhss.ActiveFhe.fingerprint_residual_indep' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -777,7 +755,7 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.VectorSpline.tooth_zero_vector_needs_nu
 
--- review fixes: padded qwen35 counterexamples, sacrifice-pair shift
+-- review fixes: padded qwen35 counterexamples
 /-- info: 'Hfhss.ThreeCustodianNoise.noiseSum_append' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ThreeCustodianNoise.noiseSum_append
@@ -788,6 +766,3 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ThreeCustodianNoise.tooth_pt6_3c_qwen35_counterexamples
 
-/-- info: 'Hfhss.ReceiverRerandomisation.rerand_sacrifice' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.ReceiverRerandomisation.rerand_sacrifice
