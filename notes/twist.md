@@ -585,6 +585,35 @@ Reading it:
   1 ms except for evaluating an explicit memory image (3 ms for `2^16` cells, 20 to 30 ms for
   `2^20`). The proof is 1.0 to 1.2 MB, of which the Twist part is 8 to 44 kB.
 
+#### After the parallel address rounds (8aaed37, same box, 32 threads)
+
+Measured against the run above, so one-hot rows now also carry their link claims:
+
+| `T` | `K` | `d` | claims | prove s at 43329e7 | prove s now | speed-up | open s now | peak RSS now |
+|---|---|---|---|---|---|---|---|---|
+| `2^18` | `2^10` | 2 | 38 | 1.06 | 0.82 | 1.29x | 2.18 | 3.7 GB |
+| `2^18` | `2^10` | 10 | 34 | 1.18 | 0.92 | 1.28x | 1.15 | 1.7 GB |
+| `2^18` | `2^16` | 4 | 64 | 1.70 | 1.30 | 1.31x | 3.71 | 5.8 GB |
+| `2^18` | `2^16` | 16 | 52 | 1.93 | 1.62 | 1.19x | 1.51 | 2.4 GB |
+| `2^18` | `2^20` | 4 | 72 | 2.14 | 1.44 | 1.48x | 4.02 | 6.5 GB |
+| `2^18` | `2^20` | 20 | 64 | 2.56 | 2.23 | 1.15x | 1.89 | 2.9 GB |
+| `2^20` | `2^10` | 2 | 38 | 2.43 | 1.35 | 1.81x | 7.49 | 14.6 GB |
+| `2^20` | `2^10` | 10 | 34 | 3.24 | 2.24 | 1.45x | 3.60 | 6.7 GB |
+| `2^20` | `2^16` | 4 | 64 | 4.29 | 2.68 | 1.60x | 11.71 | 23.1 GB |
+| `2^20` | `2^16` | 16 | 52 | 5.63 | 4.14 | 1.36x | 5.11 | 9.6 GB |
+| `2^20` | `2^20` | 4 | 72 | 5.54 | 3.14 | 1.76x | 13.19 | 25.8 GB |
+| `2^20` | `2^20` | 20 | 64 | 8.29 | 5.52 | 1.50x | 6.16 | 11.6 GB |
+| `2^22` | `2^10` | 2 | 38 | 7.98 | 3.41 | 2.34x | 27.69 | 58.2 GB |
+| `2^22` | `2^10` | 10 | 34 | 10.78 | 6.69 | 1.61x | 11.94 | 26.6 GB |
+| `2^22` | `2^16` | 16 | 52 | 18.75 | 12.55 | 1.49x | 18.10 | 38.4 GB |
+
+The Twist prover is 1.15x to 2.3x faster from `T = 2^18` up, most where the address rounds
+dominated (few digits, long traces: `2^22` cycles, `d = 2`, from 8.0 s to 3.4 s, about 1.2
+million cycles per second). The opening is unchanged per claim, but one-hot rows have more claims
+now, and its peak memory grows with them: 58 GB at `T = 2^22`, `K = 2^10`, `d = 2`. The job's
+64 GB memory cap then terminated it during the next row, so the three remaining `2^22` rows
+(`K = 2^16`, `d = 4`; `K = 2^20`, `d = 20` and `d = 4`) have no measurement at this commit.
+
 ### 6.4 How it maps onto hardware, and where it stalls
 
 * Every multiplication is in `GF(2^64)` or its degree-5 extension: carryless 64x64 products
@@ -602,9 +631,10 @@ Reading it:
   sum-check, the prover's dominant cost with one-bit digits (`d = log K`).
 * The address rounds are a sequential pass over the cycles that scatters increments into a
   folded memory of `K / 2^m` cells. It is neither GEMM-shaped nor data-parallel over cycles
-  without a sort by address, and in this crate it runs on one thread (`kappa` passes of `O(T)`;
-  at `T = 2^18`, `K = 2^16` it was a tenth of the Twist prover's time). This is where a GPU
-  port would stall first.
+  without a sort by address. The crate splits it by cell pairs (a counting sort of the cycles'
+  events per pair) or, when the folded memory is small, by time blocks with prefix-summed
+  memory deltas; both are scatter-heavy and not GEMM-shaped. This is where a GPU port would
+  stall first.
 * The commitment opening (`BinPcs`) is an additive FFT plus Merkle hashing (Keccak), not GEMM.
 
 ### 6.5 Primary source
