@@ -28,7 +28,7 @@
 //! For a published `Y + e` the residual is `e key`, whatever the plaintext, the noise or the masks: the decision
 //! is taken on ciphertext-level data before anything is decrypted, so it carries no information about them.
 //! `e != 0 mod Q5` is nonzero modulo one of the five primes and survives all `TAU` key columns with probability at
-//! most `229^-TAU < 2^-62` (`Hfhss.ActiveFhe.fingerprint_tau8_forgery_f229`, `crt5_nonzero`).
+//! most `229^-TAU < 2^-62` (`Hfhss.ActiveFhe.fingerprint_tau8_forgery_zq5`, which composes `crt5_nonzero` with the prime-field bound).
 
 use super::gate::{Checked, Policy, Reject};
 use super::zq::{self, D_LWE5, Q5};
