@@ -33,7 +33,7 @@ mod mpc;
 mod net;
 
 use dark_nonlin::field61::{fp61_add, fp61_sub, P61};
-use dark_pouw::bonsai_ternary_pouw::{signed_fwht_f32, Dec5Plan, IntWeight, HADAMARD_BLOCK};
+use dark_pouw::bonsai_ternary_pouw::{signed_fwht_f32, IntWeight, HADAMARD_BLOCK};
 use model::*;
 use mpc::{fp_from_i128, fp_signed, Party, TAMPER_DELTA};
 use net::*;
@@ -98,6 +98,9 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             "dual" => p.checks.dual = false,
             "range" => p.checks.range = false,
             "freivalds" => p.checks.freivalds = false,
+            "fingerprint" => p.checks.fingerprint = false,
+            "settle" => p.checks.settle = false,
+            "msg" => p.checks.msg = false,
             _ => return Err(format!("unknown --weaken {w}")),
         }
     }
@@ -122,7 +125,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     assert_eq!(t, t_pub, "client input does not match the preprocessed token count");
     let x0 = dec_u64(&hdr[8..]);
     assert_eq!(x0.len(), t * D);
-    let mut mb = if mode_b { Some(modeb::ModeBCustodian::new(&p, &m.out, fb, t)) } else { None };
+    let mut mb = if mode_b { Some(modeb::ModeBCustodian::new(&mut p, &m.out, fb, t)) } else { None };
     drop(m);
     let offline_ms = t_off.elapsed().as_secs_f64() * 1e3;
     // Self-check of the limb GEMM against the exact i128 sum on a few entries of this share.
@@ -153,7 +156,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         .iter()
         .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds))
         .collect();
-    let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
+    let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"fingerprint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.fingerprint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"one_hot_checked_gates_as_evaluator\":{},\
 \"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
@@ -266,7 +269,13 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
     let mut children: Vec<Child> = Vec::new();
     let t_wall = Instant::now();
     if mode == "b" {
-        children.push(Command::new(&exe).args(["--miner", "--dir"]).arg(&dir).args(["--threads", &threads.to_string()]).spawn().map_err(|e| e.to_string())?);
+        let mut mc = Command::new(&exe);
+        mc.args(["--miner", "--dir"]).arg(&dir).args(["--threads", &threads.to_string()]);
+        // `who == 4` is the miner.
+        if let Some((class, 4)) = &cfg.tamper {
+            mc.args(["--tamper", class]);
+        }
+        children.push(mc.spawn().map_err(|e| e.to_string())?);
     }
     for i in 0..3 {
         let mut c = Command::new(&exe);
@@ -467,8 +476,8 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
     let mut rows = Vec::new();
     let mut all_ok = true;
     let mode_b: [(&str, usize, &str, &str); 3] = [
-        ("modeb_body", 1, "freivalds", "Mode B: custodian adds 2^20 to one entry of its LWE body share"),
-        ("modeb_dec", 1, "freivalds", "Mode B: custodian adds 16 Delta to one entry of its decryption share"),
+        ("modeb_body", 1, "fingerprint,freivalds,range", "Mode B: custodian adds 2^20 to one entry of its LWE body share"),
+        ("modeb_dec", 1, "fingerprint,freivalds", "Mode B: custodian adds 16 Delta to one entry of its partial decryption"),
         ("carry_tuple", 3, "freivalds,range,dual,mac", "Mode B: dealer of the decryption-carry polynomial (whoever it is; once per run) deals alpha^2 + delta (consistent MAC)"),
     ];
     let classes: Vec<(&str, &str, usize, &str, &str)> = caught.iter().map(|&(c, w, k, d)| ("a", c, w, k, d)).chain(mode_b.iter().map(|&(c, w, k, d)| ("b", c, w, k, d))).collect();
@@ -594,6 +603,9 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let r = reference_forward(&m, &x0, t);
     let ref_ms = tr.elapsed().as_secs_f64() * 1e3;
     println!("client: {t} tokens, model load {:.0} ms, f64 reference {ref_ms:.0} ms", tl.elapsed().as_secs_f64() * 1e3 - ref_ms);
+    if args.iter().any(|a| a == "--suite-modeb") {
+        return suite_modeb_main(args, threads, &x0, &r, t);
+    }
     if args.iter().any(|a| a == "--suite") {
         if args.iter().any(|a| a == "--dealer-free") {
             SUITE_DEALER_FREE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -616,7 +628,7 @@ fn client_main(args: &[String]) -> Result<(), String> {
         }
     }
     let wout = IntWeight::from_ternary("out_proj", &m.out.codes, &m.out.scales, m.out.rows, m.out.cols, modeb::LQ);
-    let plan_b = Dec5Plan::for_weight(&wout, 2 * t * D);
+    let plan_b = mpc::coheld5::active_plan(&wout, 2 * t * D);
     let mut gr = rc.gated.clone();
     for row in gr.chunks_exact_mut(VAL_DIM) {
         signed_fwht_f32(row, &m.out.signs, HADAMARD_BLOCK);
@@ -1036,7 +1048,7 @@ fn main() {
     } else if args.iter().any(|a| a == "--miner") {
         let dir = PathBuf::from(arg(&args, "--dir").unwrap());
         let threads = arg(&args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(3);
-        modeb::miner_main(&dir, &model_dir(), threads)
+        modeb::miner_main(&dir, &model_dir(), threads, arg(&args, "--tamper").as_deref() == Some("modeb_miner"))
     } else if args.iter().any(|a| a == "--lora-bench") {
         lora_bench_main(&args)
     } else {
@@ -1047,4 +1059,78 @@ fn main() {
         std::process::exit(1);
     }
     let _ = (P61, Path::new("."));
+}
+
+/// Mode B part of the malicious-custodian suite for the checked `Q5` path (`mpc::coheld5`). Every class runs once
+/// against the real checks and once with the named checks disabled. The selective-failure probe shifts one entry
+/// of a partial decryption by `k Delta / 8`: the fingerprint check rejects every shift before decryption, while the
+/// checks after decryption (Freivalds, message window) see only noise plus shift, so how their acceptance moves
+/// with `k` is how it moves with the noise of that entry.
+fn suite_modeb_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize) -> Result<(), String> {
+    let json_path = arg(args, "--json").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/bonsai27b_3proc_modeb_active_suite.json"));
+    let probes: usize = arg(args, "--probes").map(|s| s.parse().unwrap()).unwrap_or(16);
+    let h1 = run_mode("b", threads, false, x0, t, r, 10, &RunCfg::default())?;
+    let h2 = run_mode("b", threads, false, x0, t, r, 10, &RunCfg::default())?;
+    let noise = max_abs_diff(&h1.y, &h2.y);
+    println!("suite-modeb: honest wall {:.0} / {:.0} ms, cos {:.6} / {:.6}, run-to-run max|dy| {noise:.3e}", h1.wall_ms, h2.wall_ms, h1.cos_y, h2.cos_y);
+    let fired = |m: &ModeResult| m.custodians.iter().any(|c| c.contains("\"tamper_fired\":true")) || m.miner.as_deref().is_some_and(|s| s.contains("\"tamper_fired\":true"));
+    // (class, deviating party (4 = miner), checks disabled in the weakened run, deviation)
+    let classes: [(&str, usize, &str, &str); 5] = [
+        ("modeb_key", 1, "fingerprint", "custodian uses a key share off by one in one coordinate, in its body share and its hint"),
+        ("modeb_msg", 1, "msg,freivalds,range", "custodian sends next a message component off by one and encrypts it"),
+        ("modeb_body", 1, "fingerprint,freivalds,range", "custodian adds 2^20 to one entry of its body share"),
+        ("modeb_miner", 4, "settle", "miner returns a product off by one in one entry, with the honest lift"),
+        ("modeb_dec", 1, "fingerprint,freivalds", "custodian adds 16 Delta to one entry of its partial decryption"),
+    ];
+    let mut rows = Vec::new();
+    let mut all_ok = true;
+    for (class, who, weaken, what) in classes {
+        let strong = run_mode("b", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), ..Default::default() });
+        let weak = run_mode("b", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), weaken: Some(weaken.into()), ..Default::default() });
+        let rejected = strong.is_err();
+        let (weak_ok, weak_fired, diff) = match &weak {
+            Ok(w) => (true, fired(w), max_abs_diff(&w.y, &h1.y)),
+            Err(_) => (false, false, f64::NAN),
+        };
+        let tooth = rejected && weak_ok && weak_fired;
+        all_ok &= tooth;
+        let why = strong.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into());
+        println!("suite-modeb: {class:>12} ({who}): real checker {} ({why}), weakened (-{weaken}) {}, max|dy| {diff:.3e} -> {}", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
+        rows.push(format!(
+            "{{\"class\":\"{class}\",\"party\":{who},\"deviation\":\"{what}\",\"real_checker\":\"{}\",\"real_outcome\":{why:?},\"weakened_check_disabled\":\"{weaken}\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_max_abs_dy\":{},\"weakened_dy_above_honest_noise\":{},\"tooth\":{tooth}}}",
+            if rejected { "rejects" } else { "accepts" },
+            if diff.is_finite() { format!("{diff:.4e}") } else { "null".into() },
+            diff > noise,
+        ));
+    }
+    // Selective-failure probe: shifts of 2, 3 and 4 eighths of Delta in one entry of a partial decryption.
+    let shifts = [2u64, 3, 4];
+    let mut probe_rows = Vec::new();
+    let mut rates = Vec::new();
+    let mut strict_all = true;
+    for k in shifts {
+        let class = format!("modeb_dec_eighths:{k}");
+        let strict = run_mode("b", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.clone(), 1)), ..Default::default() }).is_err();
+        let accepted = (0..probes).filter(|_| run_mode("b", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.clone(), 1)), weaken: Some("fingerprint".into()), ..Default::default() }).is_ok()).count();
+        strict_all &= strict;
+        rates.push(accepted);
+        println!("suite-modeb: shift {k} Delta / 8: real checker {}; without the fingerprint check (Freivalds and window on) accepted {accepted}/{probes}", if strict { "REJECTS" } else { "ACCEPTS" });
+        probe_rows.push(format!("{{\"shift_eighths_of_delta\":{k},\"real_checker_rejects\":{strict},\"weakened_accepted\":{accepted},\"weakened_runs\":{probes}}}"));
+    }
+    let spread = rates.iter().max().unwrap() - rates.iter().min().unwrap();
+    let probe_ok = strict_all && 2 * spread >= probes;
+    all_ok &= probe_ok;
+    println!("suite-modeb: selective-failure probe: acceptance after decryption moves by {spread}/{probes} across shifts -> {}", if probe_ok { "noise-dependent, tooth" } else { "FAIL" });
+    let json = format!(
+        "{{\n\"benchmark\":\"bonsai27b_3proc_modeb_active_suite\",\n\"tokens\":{t},\n\"threads_per_process\":{threads},\n\"honest\":{{\"wall_ms\":[{:.1},{:.1}],\"cos_y\":[{:.7},{:.7}],\"run_to_run_max_abs_dy\":{noise:.4e}}},\n\"caught\":[\n{}\n],\n\"selective_failure_probe\":{{\"deviation\":\"custodian adds k Delta / 8 to one entry of its partial decryption\",\"weakened_check_disabled\":\"fingerprint\",\"by_shift\":[{}],\"tooth\":{probe_ok}}},\n\"all_teeth\":{all_ok}\n}}\n",
+        h1.wall_ms,
+        h2.wall_ms,
+        h1.cos_y,
+        h2.cos_y,
+        rows.join(",\n"),
+        probe_rows.join(","),
+    );
+    std::fs::write(&json_path, json).map_err(|e| e.to_string())?;
+    println!("wrote {}", json_path.display());
+    if all_ok { Ok(()) } else { Err("Mode B suite: a class lacks its tooth".into()) }
 }

@@ -12,13 +12,12 @@
 //!    into `Fp61` shares of `X W_int`, then the public per-column scale.
 
 use super::model::TernaryProj;
+use super::mpc::coheld5::{active_plan, encode_settle_claim, ModeBActive};
 use super::mpc::*;
 use super::net::*;
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub, P61};
 use dark_nonlin::turboshake::turboshake256;
 use dark_pouw::bonsai_ternary_pouw::*;
-use dark_pouw::compact_mlwe::{noise_stream, sample_noise};
-use dark_pouw::par::par_map;
 use dark_pouw::xof::Digest;
 use std::time::Instant;
 
@@ -32,14 +31,13 @@ pub fn public_seed_a() -> Digest {
 
 pub struct ModeBCustodian {
     pub w: IntWeight,
-    s_p: Vec<i8>,
-    hint: Vec<i32>,
     pub plan: Dec5Plan,
     pub fb: u32,
-    seed_e: Digest,
+    active: ModeBActive,
     cs_int: Vec<u64>,
     pub offline_ms: f64,
     pub hint_bytes: usize,
+    pub fingerprint_bytes: usize,
 }
 
 const FCS_TOTAL: u32 = 50;
@@ -47,41 +45,17 @@ const FCS_TOTAL: u32 = 50;
 pub const LIMB_BITS: u32 = 4;
 
 impl ModeBCustodian {
-    pub fn new(p: &Party, proj: &TernaryProj, fb: u32, t: usize) -> Self {
+    pub fn new(p: &mut Party, proj: &TernaryProj, fb: u32, t: usize) -> Self {
         let t0 = Instant::now();
         let w = IntWeight::from_ternary("out_proj", &proj.codes, &proj.scales, proj.rows, proj.cols, LQ);
-        let (k, n) = (w.k, w.n);
-        let mut ks = p.own_stream("mode-b/key-share");
-        // Ternary share coordinates: -1 / +1 w.p. 1/6 each.
-        let s_p: Vec<i8> = (0..D_LWE5 * k).map(|_| match ks.below(6) { 0 => -1, 1 => 1, _ => 0 }).collect();
-        let mut seed_e = [0u8; 32];
-        seed_e.copy_from_slice(&[ks.block(), ks.block()].concat());
-        // Hint U_p = S_p W_int (D_LWE5 x N): row d adds or subtracts the K-rows of W_int selected by S_p[d, .].
-        let hint: Vec<i32> = par_map(D_LWE5, |d| {
-            let mut row = vec![0i32; n];
-            for kk in 0..k {
-                let s = s_p[d * k + kk];
-                if s != 0 {
-                    let wr = &w.w[kk * n..(kk + 1) * n];
-                    if s > 0 {
-                        for (r, &x) in row.iter_mut().zip(wr) {
-                            *r += x as i32;
-                        }
-                    } else {
-                        for (r, &x) in row.iter_mut().zip(wr) {
-                            *r -= x as i32;
-                        }
-                    }
-                }
-            }
-            row
-        })
-        .concat();
-        let plan = Dec5Plan::for_weight(&w, 2 * t * n);
+        let n = w.n;
+        // Key share from the pair seeds, hint U_p = S_p W_int and the fingerprints of the two co-held components.
+        let active = ModeBActive::new(p, &w);
+        let plan = active_plan(&w, 2 * t * n);
         let fcs = FCS_TOTAL - fb - LIMB_BITS;
         let cs_int = w.col_scale.iter().map(|&c| fp_from_i128((c as f64 * (2f64).powi(fcs as i32)).round() as i128)).collect();
-        let hint_bytes = 4 * hint.len();
-        Self { w, s_p, hint, plan, fb, seed_e, cs_int, offline_ms: t0.elapsed().as_secs_f64() * 1e3, hint_bytes }
+        let (hint_bytes, fingerprint_bytes) = (4 * active.hint.len(), active.fingerprint_bytes);
+        Self { w, plan, fb, active, cs_int, offline_ms: t0.elapsed().as_secs_f64() * 1e3, hint_bytes, fingerprint_bytes }
     }
 
     /// `gr`: authenticated shares of the rotated `gated` activation at `2^25` (`t x K`). Returns authenticated `attn`
@@ -115,75 +89,19 @@ impl ModeBCustodian {
         let xq = p.trunc_mod(&stack.v, P61, off, 0, false, fx + 6, off, None, Q5);
         let coin = p.coin_commit("mode-b/freivalds");
         let t_rows = 2 * t;
-        // 2. body share
+        // 2. Message components, checked against the authenticated limbs before any body share exists.
         let seed_a = public_seed_a();
-        let a = expand_a5(&seed_a, 0, t_rows);
-        let delta = jr.delta() as i128;
-        let me = p.id;
-        let s_p = &self.s_p;
-        let seed_e = self.seed_e;
-        let rows: Vec<Vec<u64>> = par_map(t_rows, |r| {
-            let mut acc = vec![0i64; k];
-            for d in 0..D_LWE5 {
-                let av = a[r * D_LWE5 + d] as i64;
-                let sr = &s_p[d * k..(d + 1) * k];
-                for (x, &s) in acc.iter_mut().zip(sr) {
-                    *x += av * s as i64;
-                }
-            }
-            let mut st = noise_stream(&seed_e, me, &seed_a, 0, r);
-            (0..k)
-                .map(|c| {
-                    let e = sample_noise(&mut st) as i128;
-                    (acc[c] as i128 + delta * xq[r * k + c] as i128 + e).rem_euclid(Q5 as i128) as u64
-                })
-                .collect()
-        });
-        let mut body: Vec<u64> = rows.concat();
-        if p.fire("modeb_body") {
-            body[0] = (body[0] + (1 << 20)) % Q5;
-        }
-        let miner = p.net.miner.as_mut().expect("miner link");
+        let ctx = self.active.next_batch(p, t_rows, &seed_a);
+        let a = expand_a5(&seed_a, ctx.batch, t_rows);
+        let (x_mine, x_held) = self.active.message_components(p, &ctx, &stack, &xq);
+        // 3. Body shares (fingerprint-checked by both co-holders), ciphertext from checked shares, miner settlement.
         let tm = Instant::now();
-        miner.send(&enc_w(&body, 5)).expect("miner send");
-        let y5 = dec_w(&miner.recv().expect("miner recv"), 5);
-        let wait_ms = tm.elapsed().as_secs_f64() * 1e3;
-        assert_eq!(y5.len(), t_rows * n);
-        p.net.stats.entry("mode_b_miner_wait".into()).or_default().ms += wait_ms;
-        // 4. joint decryption
-        let (a_lo, a_hi): (Vec<i64>, Vec<i64>) = (a.iter().map(|&v| (v & ((1 << 20) - 1)) as i64).collect(), a.iter().map(|&v| (v >> 20) as i64).collect());
-        let hint = &self.hint;
-        let u: Vec<u64> = par_map(t_rows, |r| {
-            let (mut lo, mut hi) = (vec![0i64; n], vec![0i64; n]);
-            for d in 0..D_LWE5 {
-                let (al, ah) = (a_lo[r * D_LWE5 + d], a_hi[r * D_LWE5 + d]);
-                let hr = &hint[d * n..(d + 1) * n];
-                for j in 0..n {
-                    lo[j] += al * hr[j] as i64;
-                    hi[j] += ah * hr[j] as i64;
-                }
-            }
-            (0..n)
-                .map(|j| {
-                    let au = (hi[j] as i128) * (1i128 << 20) + lo[j] as i128;
-                    let mut v = (-au).rem_euclid(Q5 as i128) as u64;
-                    if me == 0 {
-                        v = ((v as u128 + y5[r * n + j] as u128 + jr.offset() as u128) % Q5 as u128) as u64;
-                    }
-                    v
-                })
-                .collect::<Vec<u64>>()
-        })
-        .concat();
-        let mut u = u;
-        if p.fire("modeb_dec") {
-            u[0] = (u[0] + (1 << (jr.delta_bits + 4))) % Q5;
-        }
-        // Exact decryption on authenticated shares.
+        let prod = self.active.encrypt_and_settle(p, &ctx, &a, jr.delta(), &self.w, &x_mine, &x_held);
+        p.net.stats.entry("mode_b_miner_wait".into()).or_default().ms += tm.elapsed().as_secs_f64() * 1e3;
+        // 4. Checked partial decryptions, then the authenticated phase from public and pair-known values only.
         let db = jr.delta_bits;
         let delta = 1u64 << db;
-        let ui = p.trunc_mod(&u, Q5, 0, 0, false, 40, 0, None, P61); // Fp61 shares of u in [0, H5)
-        let ua = p.auth3(&ui);
+        let ua = self.active.decrypt_phase(p, &ctx, &a, &prod, &jr);
         let y1 = p.trunc_v(&ua, 40, db, false, None); // m + bias + c
         let rem = Au { v: (0..ua.len()).map(|i| fp61_sub(ua.v[i], fp61_mul(delta, y1.v[i]))).collect(), m: (0..ua.len()).map(|i| fp61_sub(ua.m[i], fp61_mul(delta, y1.m[i]))).collect() };
         let rem = p.add_const(&rem, delta / 4);
@@ -217,7 +135,7 @@ impl ModeBCustodian {
 }
 
 /// The miner process: receives the three body shares, mines and settles, returns `Y5`.
-pub fn miner_main(dir: &std::path::Path, model_dir: &std::path::Path, threads: usize) -> Result<(), String> {
+pub fn miner_main(dir: &std::path::Path, model_dir: &std::path::Path, threads: usize, tamper_miner: bool) -> Result<(), String> {
     use std::os::unix::net::UnixListener;
     dark_pouw::par::set_num_threads(threads);
     let l = UnixListener::bind(dir.join("miner.sock")).map_err(|e| e.to_string())?;
@@ -242,19 +160,25 @@ pub fn miner_main(dir: &std::path::Path, model_dir: &std::path::Path, threads: u
     let b_body: Vec<u64> = (0..t * k).map(|i| bodies.iter().fold(0u128, |s, b| s + b[i] as u128) as u64 % Q5).collect();
     let ct = Mlwe5Ct { t_tok: t, k, seed_a: public_seed_a(), batch: 0, b_body };
     let out = mine_and_settle5(&ct, &w, &planes, 1);
-    let y5: Vec<u64> = out.settled.value().iter().map(|&v| v.rem_euclid(Q5 as i64) as u64).collect();
+    let mut y5 = out.settled.value().clone();
+    if tamper_miner {
+        // A product off by one in one entry, with the honest lift: the custodians' settlement must reject it.
+        y5[0] += 1;
+        eprintln!("miner: TAMPER modeb_miner");
+    }
+    let claim = encode_settle_claim(&y5, &out.z, &out.header.root);
     let job_ms = tj.elapsed().as_secs_f64() * 1e3;
     for lk in links.iter_mut() {
-        lk.send(&enc_w(&y5, 5)).map_err(|e| e.to_string())?;
+        lk.send(&claim).map_err(|e| e.to_string())?;
     }
     let st = &out.stats;
     let json = format!(
-        "{{\"projection\":\"out_proj\",\"dims_m_k_n\":[{},{},{}],\"t_tok\":{t},\"offline_load_planes_ms\":{offline_ms:.1},\"job_ms\":{job_ms:.1},\
+        "{{\"projection\":\"out_proj\",\"tamper_fired\":{tamper_miner},\"dims_m_k_n\":[{},{},{}],\"t_tok\":{t},\"offline_load_planes_ms\":{offline_ms:.1},\"job_ms\":{job_ms:.1},\
 \"mine_ms\":{:.1},\"solve_wall_ms\":{:.1},\"nonces_tried\":{},\"winners\":{},\"prove_tile_ms\":{:.2},\"verify_tile_ms\":{:.2},\"proof_cbor_bytes\":{},\
-\"crt5_ms\":{:.2},\"lift_ms\":{:.2},\"settle_ms\":{:.2},\"settle_ok\":{},\"upload_bytes_per_custodian\":{},\"download_y5_bytes_per_custodian\":{},\
+\"crt5_ms\":{:.2},\"lift_ms\":{:.2},\"settle_ms\":{:.2},\"settle_ok\":{},\"upload_bytes_per_custodian\":{},\"download_y5_lift_bytes_per_custodian\":{},\
 \"link_bytes\":[{}]}}",
         st.dims.0, st.dims.1, st.dims.2, st.mine_ms, st.solve_wall_ms, st.nonces_tried, st.winners, st.prove_tile_ms, st.verify_tile_ms, st.proof_cbor_bytes,
-        st.crt5_ms, st.lift_ms, st.settle_ms, st.settle_ok, 8 + 5 * t * k, 8 + 5 * t * w.n,
+        st.crt5_ms, st.lift_ms, st.settle_ms, st.settle_ok, 8 + 5 * t * k, 8 + 12 * t * w.n + 32,
         links.iter().map(|l| format!("{{\"sent\":{},\"recv\":{}}}", l.sent, l.recv)).collect::<Vec<_>>().join(","),
     );
     std::fs::write(dir.join("miner_stats.json"), json).map_err(|e| e.to_string())?;
