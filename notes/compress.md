@@ -1,0 +1,230 @@
+# Outer wrap: an Akita/LaBRADOR opening for the wired Keccak aggregate
+
+Status of `crates/dsig-compress` and of the lattice layer it sits on. Every number below is
+measured by `cargo run --release -p dsig-compress --example bench_wrap` on an 8-performance-core
+laptop unless it says otherwise.
+
+## What is built
+
+The leanXMSS aggregate (`dsig-agg::leanxmss`) is a batched `Keccak-GKR`, a wiring sumcheck, and one
+`BinPcs` opening of the committed `Input || Output` bit table. The opening is most of the proof.
+`dsig-compress` keeps the statement, the hints, the GKR and the wiring, and replaces the table's
+commitment and opening:
+
+| step | module | what it does | bytes (2^8 permutations) |
+|---|---|---|---|
+| commit | `dsig-lattice-pcs::commit_bits_packed` | the table as an Akita bit column, additions only | 5.7 KiB root |
+| batch | `dsig-compress::batch` | two GKR boundary claims and the wiring claim over GF(2^320) become one claim, by a degree-2 sumcheck | 1.6 KiB |
+| bridge | `dsig-compress::bridge` | the claim crosses to Fp61: integer counts, a parity check in GF(2^320), one linear form | 10.6 KiB |
+| open | `dsig-lattice-pcs::prove_open_linear` | the linear form opened on the commitment, with the boolean zerocheck | 174.1 KiB |
+
+One Fiat-Shamir sponge runs through all of it. `leanxmss::prove_aggregate_wrapped` /
+`verify_aggregate_wrapped` are the aggregate over this wrap; `WrappedAggregate::to_bytes` is the
+shipped encoding, and the sizes below are lengths of real encodings that decode and verify.
+
+### The parity bridge
+
+A lattice commitment lives over Fp61 and the claim to discharge is `b~(r) = value` over GF(2^320).
+With the index split as `x = u + 2^l1 v`, `b~(r) = sum_v beta_v S_v` where
+`S_v = sum_u b(u, v) alpha_u`, and bit `t` of `S_v` is the parity of the integer
+`c[v][t] = #{u : b(u, v) = 1, bit t of alpha_u = 1}`. The prover sends the `320 * 2^l2` counts. The
+verifier reads `S_v` off the parities, checks `sum_v beta_v S_v = value`, and weights the integer
+equation `(v, t)` by `eta^(320 v + t)`: one linear form `sum_x b(x) W(x) = C` on the committed
+bits, which the opening proves together with booleanity.
+
+There is no auxiliary commitment and no second opening. The existing HVZK ring switch
+(`dsig-ring-switch::prove_ring_switch`) commits the parities and base-8 quotient digits in a second
+WHIR oracle, of about the size of the table's own opening at the default split, to keep them
+private. Here they are public, because the wrap is not zero knowledge anyway (below).
+
+## Measurements
+
+Proof bytes, KiB. "Outer" is everything that replaces the `BinPcs` commitment and opening.
+
+| permutations (signatures) | BinPcs, QROM target | BinPcs, classical target | wrap total | wrap outer | of which lattice opening |
+|---|---|---|---|---|---|
+| 2^8 (1) | 324.5 | 273.3 | 252.1 | 192.1 | 174.1 |
+| 2^9 (2) | 396.1 | 334.7 | 263.0 | 201.1 | 182.5 |
+| 2^10 (5) | 483.5 | 403.6 | 286.9 | 223.1 | 203.7 |
+
+The inner transcript is 60.0 / 61.9 / 63.8 KiB of GKR plus the wiring and hints in every column.
+
+Where the lattice opening's bytes go at 2^8 permutations (174.1 KiB):
+
+| part | KiB |
+|---|---|
+| 16 LaBRADOR block commitments (4 initial, 4 per recursing round) | 91.5 |
+| 72 Laurent cross terms (3 lanes, 6 per round, 4 rounds) | 34.3 |
+| final LaBRADOR witness | 34.7 |
+| tier evaluations | 6.9 |
+| 9 eval rings | 4.3 |
+| opening sumcheck | 2.4 |
+
+One rank-12 commitment over `R_p61` is 5.72 KiB and one ring element 0.48 KiB; a LaBRADOR round
+that halves the witness costs 32.2 KiB.
+
+Times, milliseconds:
+
+| permutations | threads | prove (wrap) | prove (BinPcs) | verify (wrap) | verify (BinPcs) |
+|---|---|---|---|---|---|
+| 2^8 | 1 | 1301 | | 37.6 | |
+| 2^8 | 2 | 714 | 196 | 27.3 | 8.6 |
+| 2^8 | 8 | 466 | 175 | 20.4 | 8.7 |
+| 2^10 | 2 | 2981 | 637 | 54.9 | 9.6 |
+| 2^10 | 8 | 1377 | 333 | 38.9 | 9.8 |
+
+Verifier stages at 2^8 permutations, 8 threads: GKR 3.3, batch < 0.1, bridge parity 0.1, bridge
+weight 3.4, lattice opening 13.6. Parameter setup (expanding the public matrices from the seed)
+is 66 to 120 ms and is not in the verify column; a verifier must have it cached.
+
+What changed the numbers during this work: not shipping the six folded tier commitments
+(-34.3 KiB, 165 -> 93 batched ring equations), and building the verifier's three lanes in
+parallel (lattice opening 28.7 -> 18.7 ms at 2 threads).
+
+## Against the targets
+
+**Under 64 KiB shipped: missed, 252 to 287 KiB.** Two independent reasons.
+
+1. The inner `Keccak-GKR` transcript is 60 to 64 KiB by itself (24 layers, each
+   `2 (11 + log2 B) + 26` elements of 40 bytes). The wrap replaces a polynomial commitment; it
+   does not verify the GKR inside another proof. Getting under 64 KiB needs the GKR and wiring
+   verifiers arithmetized and proved by the outer system, which is a recursion this work did not
+   build.
+2. The lattice opening is 174 to 204 KiB. Its floor in the present design is set by the ring: a
+   rank-12 commitment over a 61-bit, degree-64 ring is 5.7 KiB, each halving round sends four of
+   them, and the fully split ring forces three parallel lanes wherever a challenge must be both
+   short and sound (below).
+
+**Verifier at most 15 ms: missed, 20.4 ms at 8 threads and 27.3 ms at 2 for one signature.** The
+lattice opening is 13.6 ms of it at 8 threads and scales with the LaBRADOR witness (6444 rings at
+2^8 permutations); the bridge's weight evaluation is `2^l1` field operations and grows with the
+table (3.4 ms at 2^8 permutations, 14.3 ms at 2^10). `WrapParams::with_bridge_l2` trades it against
+count bytes, which double per unit of `l2`.
+
+**Against the Held-Right WHIR schedule estimate (about 195 to 309 KiB).** We do not have that
+report in this repository and compare against the two figures as given. The wrap's lattice opening
+(174 to 204 KiB for 2^20 to 2^22 bits) sits at the low end of that range and the whole wrapped
+aggregate (252 to 287 KiB) inside it: no clear win at these sizes. The lattice opening grows
+slowly with the table (the LaBRADOR witness is `O(N^(1/3))` and a round is a fixed 32 KiB), so
+the gap to a hash-based opening widens with size: against `BinPcs` it is 90 KiB at 2^20 bits and
+216 KiB at 2^22. It loses on verifier time at every size measured, and on soundness level today
+(next section), so the comparison is not like for like.
+
+## Soundness of the composition
+
+The shipped proof is accepted only if all of the following hold; each line gives the error and
+where it is established.
+
+| stage | error per attempt | status |
+|---|---|---|
+| Keccak-GKR and wiring: true claims on the table imply every signature verifies | theirs | `dsig-keccak-gkr`, `dsig-agg::wiring`; assumed here |
+| batching `K_b = 3` claims by powers of `gamma` | `(K_b - 1) / 2^320` | Lean: `Dsig.Spine.batch_bad_challenges_le`, used in `wrap_two_stage_sound` |
+| degree-2 sumcheck to one point | `2n / 2^320` | not proved for this instance; a hypothesis (`link`) of `wrap_two_stage_sound` |
+| bridge: false counts versus the linear form | `(320 * 2^l2 - 1) / abs(Ext5)` | Lean: `bridge_bad_challenges_le`, `bridge_sound` (any integral domain; the Ext5 instance is not in the development) |
+| bridge: true counts give the true GF(2^320) value | 0 | Lean: `bridge_parities`, `xorComb_coord`, `count_eq_of_mod_eq` |
+| opening sumcheck, boolean zerocheck, tier folds | `O(n) / abs(Ext5)`, `3 * 2^-144` challenge space | not proved in Lean |
+| LaBRADOR commit-and-fold | see finding 1 | not proved in Lean |
+| binding of the lattice commitments | Module-SIS at the norms of finding 2 | assumption; Lean has the two-transcript algebra only |
+
+`Dsig.Crypto.OuterWrap.wrap_two_stage_sound` composes the two proved stages with the union bound
+`two_stage_bad_le`. The bridge's rows and the prover's counts depend on `gamma` and on the history
+between the two challenges (the sumcheck point); if the relation fails, the fraction of triples
+`(gamma, history, eta)` that let both stages pass is at most `(K_b - 1) / |S1| + (K - 1) / |S2|`.
+It takes the committed bit table as given and fixed before the challenges: that an accepted
+lattice opening yields such a table is the outer extractor, and it is not formalized.
+
+### Finding 1: one fold challenge per LaBRADOR round over a fully split ring
+
+`R_p61 = Fp61[X] / (X^64 + 1)` is `Fp61^64`. Every ring identity is 64 independent identities,
+and a prover can make a sent ring element wrong in one slot only (an element supported on one
+NTT slot still has a nonzero constant coefficient, so this is enough to change an evaluation
+claim). A LaBRADOR round checks each lane identity at one short challenge `x`; in the wrong slot
+that is a degree-6 polynomial in `x`'s slot value, which is close to uniform on `Fp61`. The round
+turns a false statement into a true one with probability `6 / p61 = 2^-58.4`, as the header of
+`labrador.rs` already says, and a 4 to 5 round proof has error about `2^-56`. The check is
+Fiat-Shamir, so this is the work of a grinding attack. The Akita tiers above it run three fold
+lanes for a `2^-144` challenge space, and the three linear lanes give `2^-160` for the row
+batching; the system's soundness is the `2^-56` link.
+
+### Finding 2: the folded tiers' norms are outside what rank 12 supports
+
+`SIS_RANK = 12` is sized in `params.rs` for the final LaBRADOR check (`beta_inf = 2^24.1`,
+`beta_2 <= 2^32.2`, root-Hermite factor 1.0038; rank 12 at 128 bits tolerates about
+`beta_2 = 2^34.8`). The same Ajtai rank binds the folded tier vectors, and those are much longer.
+A folded leaf `w` is in the witness as `kw` balanced base-`2^11` digits and nothing bounds it
+beyond the digit count, so any `w` up to the digits' coverage is accepted:
+
+| column | shape at 2^20 | honest bound | accepted up to | `log2 beta_2` | root-Hermite |
+|---|---|---|---|---|---|
+| Bit | `kw = 4`, 128 rings | `2^33` | `2^43` | about 49.5 | 1.0091 |
+| GeneralFp | `kw = 5`, 192 rings | `2^45` | `2^54` | about 60 | 1.013 |
+
+against a modulus of `2^61`. By the formula the crate uses, a factor of 1.013 is the reach of
+LLL and small-block BKZ, and 1.009 is far below a 128-bit claim. The same applies, less severely,
+to the folded tier-1 vector `z1` under `A1`. Nobody has run the attack; the parameters say it
+should be assumed to work for GeneralFp columns.
+
+### What would fix both
+
+* **A ring that is a field.** `Fp61[X] / (X^64 - g)` with `g` of full 2-power order is irreducible,
+  so every nonzero element is invertible and one short challenge has error `deg / |C|` with
+  `|C|` above `2^128`. One lane then suffices for the tier folds, the LaBRADOR fold and the row
+  batching: cross terms drop from 18 to 6 per round, the tier witness by about 2.5x, and finding
+  1 goes away. Products are computed through a length-128 cyclic NTT and reduced by
+  `X^64 = g`; the tier evaluation map needs a wider subring than `Z[X^16]`. This is a redesign of
+  `dsig-lattice-pcs`, not a parameter change.
+* **Smaller fold challenges, more lanes.** With coefficients in `[-8, 8]` and eight lanes the
+  folded leaf of a bit column stays near `2^17` and fits rank 12; the witness grows about 40%.
+  This addresses finding 2 for bit columns only.
+* **Higher rank on `A1` / `A2`.** Rank 25 for bit columns at the present norms. The tier
+  commitments are no longer sent, but they are in the witness, which grows in proportion.
+
+## What is not done
+
+* **The guardrail turn is not wrapped.** It is an HVZK PIOP over HVZK WHIR. Akita and LaBRADOR as
+  implemented are binding and not hiding: an opening reveals tier evaluations and a folded
+  witness. Swapping the WHIR opening for a lattice opening would publish functions of the private
+  state. A hiding outer layer (masking the first fold with rejection sampling or flooding, and
+  blinding the tier evaluations) is not built.
+* **The bridge is not private.** It sends counts in the clear. The private bridges
+  (`prove_ring_switch` over HVZK WHIR, and the BitZ bridge) were not connected to the lattice
+  commitment, for the same reason: with a non-hiding commitment there is nothing left to keep
+  private. The aggregate needs no privacy (its hints are public), which is why it was the target.
+* **No recursion.** The inner GKR and wiring transcripts are shipped, not verified inside the
+  outer proof.
+* **The outer extractor is not formalized**, and the sumcheck between batching and bridge is a
+  hypothesis of the composition theorem.
+* **Tables above 2^26 bits** (88 signatures) are outside `AkitaShape`.
+
+## Hot loops as byte-decomposed int8 GEMMs
+
+A design note, not an implementation: nothing below is built or measured.
+
+Every commitment in this layer is `A s` with `A` uniform over Fp61 and `s` short, and the natural
+integer form avoids the NTT altogether. Write the rank-12 matrix over the ring as its
+coefficient-domain expansion `A_exp`, a `768 x 64 m` integer matrix in which each ring entry is
+its `64 x 64` negacyclic rotation block. Then committing `S` witness vectors at once is the plain
+product `Y = A_exp S_mat`, with `S_mat` of shape `64 m x S`.
+
+* **Decomposition.** `A_exp` is public: precompute its 8 byte planes `A_j` (61 bits in balanced
+  base-256 digits). A witness digit is 11 to 13 bits: two balanced int8 planes `S_k`. Then
+  `Y = sum_{j,k} 2^(8j + 7k) (A_j S_k)`, sixteen int8 GEMMs.
+* **Accumulators.** A product of two balanced bytes is below `2^14`, so an int32 accumulator
+  (4-way int8 dot products, which is the packed dot product of RDNA2 and the MXU's native
+  operation) is exact for `2^17` terms. A LaBRADOR block is at most a few thousand rings, so
+  columns are processed in tiles of 2048 coefficients-by-64 and tile sums recombined.
+* **Recombination.** `768 x S` outputs, each a sum of sixteen shifted int32 values reduced modulo
+  p61: negligible next to the GEMMs.
+* **Bit columns** need one plane: the leaf commitment is `A_exp B` with `B` a 0/1 matrix, eight
+  int8 GEMMs, and replaces the per-bit additions of 12 x 64 field elements.
+* **The NTT as a GEMM.** A forward NTT of a batch of short rings is `V X` with `V` the fixed
+  `64 x 64` matrix of root powers: the same sixteen plane products. For full-width inputs both
+  operands have eight planes, sixty-four products, and it is better left to the CPU; so are the
+  verifier's lane accumulations, which multiply two full-width values per slot.
+* **Folds.** `z = sum_b x^b u_b` multiplies short digits by powers of a short challenge. `x` has
+  sixteen coefficients `+-1` (additions only); `x^2` and `x^3` have coefficients up to `2^12`, two
+  planes, four GEMMs.
+
+The schoolbook rotation block costs 64 multiply-accumulates per coefficient where the NTT costs
+about 6 butterflies of 61-bit arithmetic; on hardware whose unit is an int8 dot product the first
+is the cheaper one, and it is the shape `dsig-vulkan` would take for these loops.
