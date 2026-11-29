@@ -9,6 +9,11 @@
 //! Buffers are device-local; uploads and downloads go through one host-visible staging buffer. Every
 //! submission waits on a fence, so a returned call has no work in flight.
 //!
+//! [`VkCompute::begin_batch`] switches [`VkCompute::run`] from one submission per dispatch to recording: the
+//! dispatches (each followed by a full compute barrier and a GPU timestamp) go into one command buffer that
+//! [`VkCompute::end_batch`] submits once. A transfer or a buffer release inside a batch first submits what has
+//! been recorded, so host-visible state is always consistent.
+//!
 //! Every `unsafe` block of the crate's GPU path is in this module.
 
 use core::ffi::{c_char, c_void};
@@ -48,6 +53,13 @@ const ST_COMMAND_POOL_CREATE_INFO: u32 = 39;
 const ST_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 const ST_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 const ST_MEMORY_BARRIER: u32 = 46;
+const ST_QUERY_POOL_CREATE_INFO: u32 = 11;
+const QUERY_TYPE_TIMESTAMP: u32 = 2;
+const QUERY_RESULT_64: u32 = 1;
+const QUERY_RESULT_WAIT: u32 = 2;
+const PIPE_BOTTOM: u32 = 8192;
+/// Timestamps per query pool, so dispatches per submission before a batch flushes itself.
+const MAX_QUERIES: u32 = 4096;
 
 const DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
 const QUEUE_COMPUTE_BIT: u32 = 2;
@@ -107,9 +119,25 @@ struct PhysicalDeviceProperties {
     device_type: u32,
     device_name: [u8; 256],
     pipeline_cache_uuid: [u8; 16],
-    _rest: [u8; 532],
+    _pad: [u8; 4],
+    /// `VkPhysicalDeviceLimits` (504 bytes from offset 296), read by offset: `maxComputeSharedMemorySize` at
+    /// 216, `timestampPeriod` at 424.
+    limits: [u8; 504],
+    _sparse: [u8; 24],
 }
 const _: () = assert!(size_of::<PhysicalDeviceProperties>() == 824);
+const LIMIT_MAX_COMPUTE_SHARED: usize = 216;
+const LIMIT_TIMESTAMP_PERIOD: usize = 424;
+
+#[repr(C)]
+struct QueryPoolCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    query_type: u32,
+    query_count: u32,
+    pipeline_statistics: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -444,6 +472,11 @@ type FnResetFences = unsafe extern "C" fn(Handle, u32, *const U64Handle) -> i32;
 type FnWaitForFences = unsafe extern "C" fn(Handle, u32, *const U64Handle, u32, u64) -> i32;
 type FnQueueSubmit = unsafe extern "C" fn(Handle, u32, *const SubmitInfo, U64Handle) -> i32;
 type FnDeviceWaitIdle = unsafe extern "C" fn(Handle) -> i32;
+type FnCreateQueryPool = unsafe extern "C" fn(Handle, *const QueryPoolCreateInfo, *const c_void, *mut U64Handle) -> i32;
+type FnDestroyQueryPool = unsafe extern "C" fn(Handle, U64Handle, *const c_void);
+type FnCmdResetQueryPool = unsafe extern "C" fn(Handle, U64Handle, u32, u32);
+type FnCmdWriteTimestamp = unsafe extern "C" fn(Handle, u32, U64Handle, u32);
+type FnGetQueryPoolResults = unsafe extern "C" fn(Handle, U64Handle, u32, u32, usize, *mut c_void, u64, u32) -> i32;
 
 struct DeviceFns {
     destroy_device: FnDestroyDevice,
@@ -486,6 +519,11 @@ struct DeviceFns {
     wait_for_fences: FnWaitForFences,
     queue_submit: FnQueueSubmit,
     device_wait_idle: FnDeviceWaitIdle,
+    create_query_pool: FnCreateQueryPool,
+    destroy_query_pool: FnDestroyQueryPool,
+    cmd_reset_query_pool: FnCmdResetQueryPool,
+    cmd_write_timestamp: FnCmdWriteTimestamp,
+    get_query_pool_results: FnGetQueryPoolResults,
 }
 
 fn check(op: &str, code: i32) -> Result<(), String> {
@@ -514,6 +552,28 @@ struct Staging {
     mem: U64Handle,
     size: u64,
     ptr: *mut u8,
+}
+
+#[derive(Default)]
+struct Batch {
+    /// A command buffer is open and has `queries` timestamps written (the first marks the start).
+    recording: bool,
+    queries: u32,
+    /// Dispatches recorded in the open command buffer.
+    pending: u32,
+    /// Per-dispatch GPU time of every dispatch submitted so far in this batch, in milliseconds.
+    times: Vec<f64>,
+    /// Host wall time spent in submissions of this batch, and their number.
+    wall_ms: f64,
+    submissions: u32,
+}
+
+/// What [`VkCompute::end_batch`] returns: one GPU time per recorded dispatch, in order, and the host wall time of
+/// the submissions.
+pub struct BatchTimes {
+    pub dispatch_ms: Vec<f64>,
+    pub wall_ms: f64,
+    pub submissions: u32,
 }
 
 struct Pipe {
@@ -552,6 +612,13 @@ pub struct VkCompute {
     cmd: Handle,
     fence: U64Handle,
     staging: Option<Staging>,
+    /// Timestamp query pool (0 when the queue has no timestamp bits) and nanoseconds per tick.
+    qpool: U64Handle,
+    ts_period_ns: f64,
+    /// Batch state: `Some` between `begin_batch` and `end_batch`.
+    batch: Option<Batch>,
+    /// Bytes of workgroup memory a compute shader may use.
+    pub max_shared_memory: u32,
     /// Staging for downloads, in host-cached memory when the device offers it: reading back through
     /// write-combined memory is an order of magnitude slower.
     readback: Option<Staging>,
@@ -781,6 +848,10 @@ impl VkCompute {
             cmd: null_mut(),
             fence: 0,
             staging: None,
+            qpool: 0,
+            ts_period_ns: f32::from_le_bytes(pr.limits[LIMIT_TIMESTAMP_PERIOD..LIMIT_TIMESTAMP_PERIOD + 4].try_into().unwrap()) as f64,
+            batch: None,
+            max_shared_memory: u32::from_le_bytes(pr.limits[LIMIT_MAX_COMPUTE_SHARED..LIMIT_MAX_COMPUTE_SHARED + 4].try_into().unwrap()),
             readback: None,
             device_name,
             api_version,
@@ -789,6 +860,17 @@ impl VkCompute {
         };
         // From here `Drop` releases whatever was created.
         me.init_pools(qfi)?;
+        if qfs[qfi as usize].timestamp_valid_bits >= 32 && me.ts_period_ns > 0.0 {
+            let qci = QueryPoolCreateInfo {
+                s_type: ST_QUERY_POOL_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                query_type: QUERY_TYPE_TIMESTAMP,
+                query_count: MAX_QUERIES,
+                pipeline_statistics: 0,
+            };
+            check("vkCreateQueryPool", unsafe { (me.f.create_query_pool)(me.device, &qci, null(), &mut me.qpool) })?;
+        }
         Ok(me)
     }
 
@@ -834,6 +916,11 @@ impl VkCompute {
             wait_for_fences: dfn!(g, d, "vkWaitForFences"),
             queue_submit: dfn!(g, d, "vkQueueSubmit"),
             device_wait_idle: dfn!(g, d, "vkDeviceWaitIdle"),
+            create_query_pool: dfn!(g, d, "vkCreateQueryPool"),
+            destroy_query_pool: dfn!(g, d, "vkDestroyQueryPool"),
+            cmd_reset_query_pool: dfn!(g, d, "vkCmdResetQueryPool"),
+            cmd_write_timestamp: dfn!(g, d, "vkCmdWriteTimestamp"),
+            get_query_pool_results: dfn!(g, d, "vkGetQueryPoolResults"),
         })
     }
 
@@ -1033,6 +1120,10 @@ impl VkCompute {
     }
 
     pub fn free(&mut self, b: GpuBuffer) {
+        if let Err(e) = self.flush() {
+            // A buffer that pending work may still use must not be destroyed.
+            panic!("submitting recorded work before freeing a buffer: {e}");
+        }
         // Cached sets that name this buffer are dropped from the cache (their pool slots are reclaimed only
         // when the device is destroyed, hence the `MAX_SETS` budget check in `run`).
         self.sets.retain(|(_, key), _| !key.contains(&b.buf));
@@ -1122,6 +1213,7 @@ impl VkCompute {
 
     /// Copy `data` into `dst` (through the staging buffer); returns after the copy completed.
     pub fn upload(&mut self, dst: &GpuBuffer, data: &[u8]) -> Result<(), String> {
+        self.flush()?;
         let n = data.len() as u64;
         if n > dst.size {
             return Err(format!("upload of {n} bytes into a {}-byte buffer", dst.size));
@@ -1143,6 +1235,7 @@ impl VkCompute {
 
     /// Copy the first `out.len()` bytes of `src` back to the host.
     pub fn download(&mut self, src: &GpuBuffer, out: &mut [u8]) -> Result<(), String> {
+        self.flush()?;
         let n = out.len() as u64;
         if n > src.size {
             return Err(format!("download of {n} bytes from a {}-byte buffer", src.size));
@@ -1220,9 +1313,111 @@ impl VkCompute {
                 s
             }
         };
+        if self.batch.is_some() {
+            self.record_dispatch(pipe.0, dset, push, groups)?;
+            return Ok(0.0);
+        }
         self.submit_dispatch(&self.pipes[pipe.0], dset, push, groups)
     }
+
+    /// Starts recording: until [`Self::end_batch`], [`Self::run`] records instead of submitting.
+    pub fn begin_batch(&mut self) -> Result<(), String> {
+        if self.batch.is_some() {
+            return Err("batch already open".into());
+        }
+        self.batch = Some(Batch::default());
+        Ok(())
+    }
+
+    /// Submits everything recorded since [`Self::begin_batch`], waits for it, and leaves batch mode.
+    pub fn end_batch(&mut self) -> Result<BatchTimes, String> {
+        self.flush()?;
+        let b = self.batch.take().ok_or("no batch open")?;
+        Ok(BatchTimes { submissions: b.submissions, dispatch_ms: b.times, wall_ms: b.wall_ms })
+    }
+
+    fn record_dispatch(&mut self, pipe: usize, dset: U64Handle, push: &[u8], groups: [u32; 3]) -> Result<(), String> {
+        let p = &self.pipes[pipe];
+        if push.len() != p.push_size as usize {
+            return Err(format!("push block of {} bytes, pipeline expects {}", push.len(), p.push_size));
+        }
+        let (pipeline, playout, push_size) = (p.pipeline, p.playout, p.push_size);
+        let needs_flush = self.batch.as_ref().is_some_and(|b| b.recording && b.queries >= MAX_QUERIES);
+        if needs_flush {
+            self.flush()?;
+        }
+        let start = !self.batch.as_ref().unwrap().recording;
+        if start {
+            self.begin()?;
+            if self.qpool != 0 {
+                unsafe {
+                    (self.f.cmd_reset_query_pool)(self.cmd, self.qpool, 0, MAX_QUERIES);
+                    (self.f.cmd_write_timestamp)(self.cmd, PIPE_BOTTOM, self.qpool, 0);
+                }
+            }
+            let b = self.batch.as_mut().unwrap();
+            (b.recording, b.queries, b.pending) = (true, 1, 0);
+        }
+        unsafe {
+            (self.f.cmd_bind_pipeline)(self.cmd, BIND_POINT_COMPUTE, pipeline);
+            (self.f.cmd_bind_descriptor_sets)(self.cmd, BIND_POINT_COMPUTE, playout, 0, 1, &dset, 0, null());
+            if push_size != 0 {
+                (self.f.cmd_push_constants)(self.cmd, playout, STAGE_COMPUTE, 0, push_size, push.as_ptr() as *const c_void);
+            }
+            (self.f.cmd_dispatch)(self.cmd, groups[0], groups[1], groups[2]);
+        }
+        self.barrier(PIPE_COMPUTE, ACC_SHADER_WRITE, PIPE_COMPUTE | PIPE_TRANSFER, ACC_SHADER_READ | ACC_SHADER_WRITE | ACC_TRANSFER_READ);
+        let b = self.batch.as_mut().unwrap();
+        if self.qpool != 0 {
+            unsafe { (self.f.cmd_write_timestamp)(self.cmd, PIPE_BOTTOM, self.qpool, b.queries) };
+        }
+        b.queries += 1;
+        b.pending += 1;
+        Ok(())
+    }
+
+    /// Submits and waits for whatever the open batch has recorded (no-op outside a batch or when nothing is
+    /// recorded); the batch stays open.
+    fn flush(&mut self) -> Result<(), String> {
+        let Some(b) = self.batch.as_ref() else { return Ok(()) };
+        if !b.recording {
+            return Ok(());
+        }
+        let (queries, pending) = (b.queries, b.pending);
+        let t0 = std::time::Instant::now();
+        let res = self.submit_wait();
+        let wall = t0.elapsed().as_secs_f64() * 1e3;
+        let b = self.batch.as_mut().unwrap();
+        b.recording = false;
+        b.wall_ms += wall;
+        b.submissions += 1;
+        b.times.reserve(pending as usize);
+        res?;
+        if self.qpool != 0 {
+            let mut ts = vec![0u64; queries as usize];
+            check("vkGetQueryPoolResults", unsafe {
+                (self.f.get_query_pool_results)(
+                    self.device,
+                    self.qpool,
+                    0,
+                    queries,
+                    ts.len() * 8,
+                    ts.as_mut_ptr() as *mut c_void,
+                    8,
+                    QUERY_RESULT_64 | QUERY_RESULT_WAIT,
+                )
+            })?;
+            let period = self.ts_period_ns;
+            let b = self.batch.as_mut().unwrap();
+            b.times.extend(ts.windows(2).map(|w| w[1].wrapping_sub(w[0]) as f64 * period * 1e-6));
+        } else {
+            let b = self.batch.as_mut().unwrap();
+            b.times.extend(std::iter::repeat_n(f64::NAN, pending as usize));
+        }
+        Ok(())
+    }
 }
+
 
 impl Drop for VkCompute {
     fn drop(&mut self) {
@@ -1232,6 +1427,9 @@ impl Drop for VkCompute {
             if idle {
                 for s in [self.staging.take(), self.readback.take()].into_iter().flatten() {
                     self.free_staging(s);
+                }
+                if self.qpool != 0 {
+                    (self.f.destroy_query_pool)(d, self.qpool, null());
                 }
                 if self.fence != 0 {
                     (self.f.destroy_fence)(d, self.fence, null());
