@@ -15,6 +15,7 @@ import PanZk.HolMeta.Witness
 import PanZk.HolMeta.Ser
 import PanZk.HolMeta.Witnessed
 import PanZk.HolMeta.FrameClass
+import PanZk.HolMeta.TermModel
 import PanZk.HolMeta.Teeth
 import PanZk.HolMeta.Erase
 import PanZk.HolMeta.Store
