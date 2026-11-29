@@ -247,8 +247,9 @@ table, so what is proved is what is committed. One cycle reads a cell and then w
 
 **In the slice.** The initial memory is all zero and public. The secret message enters as `k + 2`
 *input cycles* that write it, with `pub` addresses and `sec` values; a read-only cycle is one
-whose write address and written value are wired to its read address and read value. 16 cells,
-32 cycles, 6,400 committed bits, a 4,040-byte proof, 0.2 ms of proving.
+whose write address and written value are wired to its read address and read value. For a
+32-byte payload: 16 cells, 32 cycles, 6,400 committed bits, a 4,040-byte proof, 0.2 ms of
+proving.
 
 **Soundness.** `Dsig.Piop.Twist.twist_identities_iff` (the pointwise identities are memory
 consistency) and `twist_read_write_zero_check` (the error of the batched zero-check), by the
@@ -290,7 +291,14 @@ handlers' check for one step on a memory of their own.
 **What is restricted, and what is missing.**
 
 * Events sit at fixed positions of the step list, not inside an `ite` arm or a `while` body.
-  Predicated events need an enable bit per event. **Open.**
+  **Open.** The construction for `ite` needs no conditional constraint. Every event of either
+  arm keeps its cycle. A store `Store a v` in an arm becomes a read-modify-write: a response
+  variable `old` is read at the request address `q`; before the conditional the program assigns
+  `qv := old`; inside the arm it assigns `q := a; qv := v`. A disabled arm then writes back what
+  it read, and a load in a disabled arm is a harmless in-range read whose response nothing uses.
+  A `while` body with events needs one request and response variable per iteration, so such a
+  loop has to be unrolled at the source before externalization. Neither is built; both need
+  `run_sound` for nested step lists, with link 7 as a hypothesis on variable use.
 * `Step.handle` reads a response from the state *before* its step and a request from the state
   *after* it. The proof system reads responses from the *initial* state and requests from the
   *final* state of the whole run (those are the rows the wiring can name). The two agree when
