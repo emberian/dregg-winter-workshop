@@ -2,6 +2,7 @@ use dsig_binfield::BinTranscript;
 use dsig_field::rng::SplitMix64;
 
 use crate::protocol::{Mode, prove_mode, verify_mode};
+use crate::reference::{Dense, reference_prove};
 use crate::*;
 
 pub(crate) fn random_cycles(params: &TwistParams, seed: u64) -> Vec<Cycle> {
@@ -79,4 +80,283 @@ fn operations_lower_to_cycles() {
     assert_eq!(w.inc, vec![11, 0, 11 ^ 12, 0]);
     assert_eq!(mem[5], 12);
     assert!(accepted(&params, &Init::Zero, &w, Mode::SOUND));
+}
+
+const MODES: [Mode; 6] = [
+    Mode::SOUND,
+    Mode { drop_read: true, ..Mode::SOUND },
+    Mode { drop_write: true, ..Mode::SOUND },
+    Mode { free_init: true, ..Mode::SOUND },
+    Mode { swap_lt: true, ..Mode::SOUND },
+    Mode { drop_orth: true, ..Mode::SOUND },
+];
+
+/// The fast prover and the table-based transcription of the specification produce the same
+/// proof, message for message, in the protocol and in every weakened variant.
+#[test]
+fn fast_prover_matches_the_reference_prover() {
+    for (n, params) in shapes().into_iter().enumerate() {
+        let init = random_init(&params, 40 + n as u64);
+        let (w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 50 + n as u64)).unwrap();
+        let dense = Dense::from_witness(&params, &w);
+        for mode in MODES {
+            let (fast, fast_claims) = prove_mode(&params, &init, &w, &mut BinTranscript::new(b"test"), mode).unwrap();
+            let (slow, slow_claims) = reference_prove(&params, &init, &dense, &mut BinTranscript::new(b"test"), mode);
+            assert_eq!(fast, slow, "{params:?} {mode:?}");
+            assert_eq!(fast_claims, slow_claims);
+            assert!(slow_claims.iter().all(|c| dense.claim_holds(&params, c)));
+        }
+    }
+}
+
+// ---- Teeth. ----
+//
+// Each forgery below is a set of committed columns that is not a consistent trace. "Rejected"
+// means no accepting run: the verifier refuses, or a claim it leaves is false on the columns
+// (so the opening would fail). Each is paired with the one check whose removal lets it through.
+
+fn weak_only(drop: Mode) -> impl Iterator<Item = Mode> {
+    MODES.into_iter().filter(move |&m| m != Mode::SOUND && m != drop)
+}
+
+/// Both provers, on the columns as given, against the verifier in `mode`.
+fn forgery_accepted(params: &TwistParams, init: &Init, w: &TwistWitness, mode: Mode) -> bool {
+    let dense = Dense::from_witness(params, w);
+    let (proof, _) = reference_prove(params, init, &dense, &mut BinTranscript::new(b"test"), mode);
+    let by_reference = match verify_mode(params, init, &proof, &mut BinTranscript::new(b"test"), mode) {
+        Ok(claims) => claims.iter().all(|c| dense.claim_holds(params, c)),
+        Err(_) => false,
+    };
+    assert_eq!(by_reference, accepted(params, init, w, mode), "the two provers agree on acceptance");
+    by_reference
+}
+
+fn tooth_params() -> Vec<TwistParams> {
+    vec![TwistParams::new(4, 4, 4).unwrap(), TwistParams::new(4, 4, 2).unwrap(), TwistParams::new(4, 4, 1).unwrap()]
+}
+
+#[test]
+fn tooth_stale_read() {
+    for params in tooth_params() {
+        let init = random_init(&params, 1);
+        let mut cycles = random_cycles(&params, 2);
+        // Cycle 3 overwrites cell 9; cycle 6 reads it back.
+        cycles[3] = Cycle { ra: 1, wa: 9, wv: 0xfeed };
+        cycles[4].wa = 2;
+        cycles[5].wa = 3;
+        cycles[6].ra = 9;
+        let (mut w, _) = TwistWitness::execute(&params, &init, &cycles).unwrap();
+        assert_eq!(w.rv[6], 0xfeed);
+        // The forged read returns what the cell held before the write.
+        w.rv[6] = w.wv[3] ^ w.inc[3];
+        assert!(!forgery_accepted(&params, &init, &w, Mode::SOUND));
+        assert!(forgery_accepted(&params, &init, &w, Mode { drop_read: true, ..Mode::SOUND }));
+        for other in weak_only(Mode { drop_read: true, ..Mode::SOUND }) {
+            assert!(!forgery_accepted(&params, &init, &w, other), "{other:?} does not excuse a stale read");
+        }
+    }
+}
+
+#[test]
+fn tooth_write_to_the_wrong_cell() {
+    for params in tooth_params() {
+        let init = random_init(&params, 3);
+        let cycles = random_cycles(&params, 4);
+        let (mut w, _) = TwistWitness::execute(&params, &init, &cycles).unwrap();
+        // Cycle 5 claims to write `wv` to cell `wa`, but its increment is taken against a
+        // different cell, so cell `wa` does not hold `wv` afterwards. Every later read and
+        // increment is then recomputed on the memory the increments actually produce.
+        let mut mem: Vec<u64> = (0..16).map(|k| init.cell(k)).collect();
+        for j in 0..16 {
+            w.rv[j] = mem[w.ra[j] as usize];
+            let against = if j == 5 { (w.wa[j] as usize + 1) % 16 } else { w.wa[j] as usize };
+            w.inc[j] = w.wv[j] ^ mem[against];
+            mem[w.wa[j] as usize] ^= w.inc[j];
+        }
+        assert_ne!(mem[w.wa[5] as usize], w.wv[5]);
+        assert!(!forgery_accepted(&params, &init, &w, Mode::SOUND));
+        assert!(forgery_accepted(&params, &init, &w, Mode { drop_write: true, ..Mode::SOUND }));
+        for other in weak_only(Mode { drop_write: true, ..Mode::SOUND }) {
+            assert!(!forgery_accepted(&params, &init, &w, other), "{other:?} does not excuse a misplaced write");
+        }
+    }
+}
+
+#[test]
+fn tooth_forged_initial_memory() {
+    for params in tooth_params() {
+        let init = random_init(&params, 5);
+        let Init::Image(mut forged_image) = init.clone() else { unreachable!() };
+        forged_image[7] ^= 1;
+        let forged = Init::Image(forged_image);
+        let mut cycles = random_cycles(&params, 6);
+        cycles[0].ra = 7;
+        // A trace that is consistent on the forged image, checked against the real one.
+        let (w, _) = TwistWitness::execute(&params, &forged, &cycles).unwrap();
+        let against = |mode: Mode| {
+            let (proof, _) = prove_mode(&params, &forged, &w, &mut BinTranscript::new(b"test"), mode).unwrap();
+            // The statement binds the image, so the prover that wants to be heard must run on
+            // the verifier's transcript: try both the forged and the real statement.
+            let (proof_real, _) = prove_mode(&params, &init, &w, &mut BinTranscript::new(b"test"), mode).unwrap();
+            [proof, proof_real].iter().any(|p| match verify_mode(&params, &init, p, &mut BinTranscript::new(b"test"), mode) {
+                Ok(claims) => claims.iter().all(|c| claim_holds(&params, &w, c)),
+                Err(_) => false,
+            })
+        };
+        assert!(!against(Mode::SOUND));
+        // With the image's evaluation left to the prover, a prover that binds the real image in
+        // the transcript but supplies the forged image's evaluation is accepted.
+        let free = Mode { free_init: true, ..Mode::SOUND };
+        let proof = forge_with_free_init(&params, &init, &forged, &w);
+        let claims = verify_mode(&params, &init, &proof, &mut BinTranscript::new(b"test"), free).unwrap();
+        assert!(claims.iter().all(|c| claim_holds(&params, &w, c)));
+        for other in weak_only(free) {
+            assert!(!against(other), "{other:?} does not excuse a forged image");
+        }
+    }
+}
+
+/// The `free_init` prover for a trace on `forged`, speaking to a verifier that holds `real`.
+fn forge_with_free_init(params: &TwistParams, real: &Init, forged: &Init, w: &TwistWitness) -> TwistProof {
+    crate::protocol::prove_with_statement(params, forged, real, w, &mut BinTranscript::new(b"test"), Mode { free_init: true, ..Mode::SOUND })
+        .unwrap()
+        .0
+}
+
+#[test]
+fn tooth_reordered_trace() {
+    for params in tooth_params() {
+        let init = random_init(&params, 8);
+        let (honest, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 9)).unwrap();
+        // The same operations with the cycle order reversed.
+        let rev = |v: &[u64]| v.iter().rev().copied().collect::<Vec<_>>();
+        let rev_a = |v: &[u32]| v.iter().rev().copied().collect::<Vec<_>>();
+        let w = TwistWitness { ra: rev_a(&honest.ra), rv: rev(&honest.rv), wa: rev_a(&honest.wa), wv: rev(&honest.wv), inc: rev(&honest.inc) };
+        assert!(!forgery_accepted(&params, &init, &w, Mode::SOUND));
+        assert!(forgery_accepted(&params, &init, &w, Mode { swap_lt: true, ..Mode::SOUND }));
+        for other in weak_only(Mode { swap_lt: true, ..Mode::SOUND }) {
+            assert!(!forgery_accepted(&params, &init, &w, other), "{other:?} does not excuse a reordered trace");
+        }
+    }
+}
+
+/// A read-address digit column with three ones in one cycle: the "read" returns the XOR of
+/// three cells. Its column sums to one in characteristic 2, so only orthogonality stops it.
+#[test]
+fn tooth_address_column_of_weight_three() {
+    for params in [TwistParams::new(4, 4, 2).unwrap(), TwistParams::new(4, 4, 1).unwrap(), TwistParams::with_digits(4, 4, vec![1, 3]).unwrap()] {
+        let init = random_init(&params, 10);
+        let (w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 11)).unwrap();
+        let mut dense = Dense::from_witness(&params, &w);
+        let i = (0..params.d()).find(|&i| params.is_wide(i)).unwrap();
+        let (c, off, j) = (params.digits[i], params.digit_offset(i), 6usize);
+        let own = params.digit_of(i, w.ra[j]);
+        let extra = [(own + 1) % (1 << c), (own + 2) % (1 << c)];
+        let mut mem: Vec<u64> = (0..16).map(|k| init.cell(k)).collect();
+        for n in 0..j {
+            mem[w.wa[n] as usize] = w.wv[n];
+        }
+        for digit in extra {
+            dense.ra[i][digit + (j << c)] = true;
+            let cell = (w.ra[j] as usize & !(((1 << c) - 1) << off)) | (digit << off);
+            dense.rv[j] ^= mem[cell];
+        }
+        let run = |mode: Mode| {
+            let (proof, _) = reference_prove(&params, &init, &dense, &mut BinTranscript::new(b"test"), mode);
+            match verify_mode(&params, &init, &proof, &mut BinTranscript::new(b"test"), mode) {
+                Ok(claims) => claims.iter().all(|c| dense.claim_holds(&params, c)),
+                Err(_) => false,
+            }
+        };
+        assert!(!run(Mode::SOUND));
+        assert!(run(Mode { drop_orth: true, ..Mode::SOUND }));
+        for other in weak_only(Mode { drop_orth: true, ..Mode::SOUND }) {
+            assert!(!run(other), "{other:?} does not excuse a column of weight three");
+        }
+    }
+}
+
+/// Every element of an honest proof is bound: changing any one of them is rejected.
+#[test]
+fn tooth_every_proof_element_is_bound() {
+    let params = TwistParams::with_digits(5, 4, vec![2, 1, 2]).unwrap();
+    let init = random_init(&params, 12);
+    let (w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 13)).unwrap();
+    let (proof, _) = prove(&params, &init, &w, &mut BinTranscript::new(b"test")).unwrap();
+    let bytes = proof.to_bytes();
+    for element in 0..bytes.len() / 40 {
+        let mut bad = bytes.clone();
+        bad[40 * element + (element % 40)] ^= 1 << (element % 8);
+        let tampered = TwistProof::from_bytes(&params, &bad).unwrap();
+        let ok = match verify(&params, &init, &tampered, &mut BinTranscript::new(b"test")) {
+            Ok(claims) => claims.iter().all(|c| claim_holds(&params, &w, c)),
+            Err(_) => false,
+        };
+        assert!(!ok, "element {element} of the proof is not bound");
+    }
+}
+
+// ---- The committed instantiation. ----
+
+mod committed {
+    use dsig_binfield::pcs::BinTarget;
+    use dsig_binfield::poly::mle_eval_bits;
+
+    use super::*;
+    use crate::layout::{CommittedError, Layout, commit, prove_committed, verify_committed};
+
+    #[test]
+    fn layout_places_every_column_on_an_aligned_subcube() {
+        for params in shapes() {
+            let layout = Layout::new(&params);
+            let (w, _) = TwistWitness::execute(&params, &Init::Zero, &random_cycles(&params, 21)).unwrap();
+            let table = layout.table(&params, &w);
+            let mut covered = 0usize;
+            for &(_, offset, vars) in &layout.slots {
+                assert_eq!(offset % (1 << vars), 0);
+                assert_eq!(offset, covered, "columns tile the table without gaps or overlap");
+                covered += 1 << vars;
+            }
+            assert!(covered <= 1 << layout.bit_vars);
+            // A column claim and its table claim are the same statement.
+            let (_, claims) = prove(&params, &Init::Zero, &w, &mut BinTranscript::new(b"test")).unwrap();
+            for claim in &claims {
+                let (point, value) = layout.table_claim(claim);
+                assert_eq!(mle_eval_bits(&table, &point), value, "{:?}", claim.column);
+            }
+        }
+    }
+
+    #[test]
+    fn committed_trace_round_trips_and_rejects_a_forged_column() {
+        let params = TwistParams::with_digits(6, 6, vec![1, 3, 2]).unwrap();
+        let init = random_init(&params, 22);
+        let (w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 23)).unwrap();
+        let target = BinTarget::Classical128;
+        let committed = commit(&params, &w, target).unwrap();
+        let proof = prove_committed(&params, &init, &w, &committed).unwrap();
+        verify_committed(&params, &init, committed.commitment(), &proof, target).unwrap();
+
+        // The same proof against a commitment to different columns.
+        let mut other = w.clone();
+        other.rv[9] ^= 1;
+        let other_commitment = commit(&params, &other, target).unwrap();
+        assert!(verify_committed(&params, &init, other_commitment.commitment(), &proof, target).is_err());
+
+        // A stale read, committed as such and proved by the honest prover code: the Twist
+        // verifier itself refuses.
+        let mut stale = w.clone();
+        stale.rv[40] ^= 0x10;
+        let stale_commitment = commit(&params, &stale, target).unwrap();
+        let stale_proof = prove_committed(&params, &init, &stale, &stale_commitment).unwrap();
+        assert!(matches!(
+            verify_committed(&params, &init, stale_commitment.commitment(), &stale_proof, target),
+            Err(CommittedError::Twist(_))
+        ));
+
+        // A Twist proof for the honest columns spliced onto a commitment to the stale ones: the
+        // opening is what refuses.
+        let spliced = crate::layout::CommittedProof { twist: proof.twist.clone(), opening: stale_proof.opening.clone() };
+        assert!(verify_committed(&params, &init, stale_commitment.commitment(), &spliced, target).is_err());
+    }
 }
