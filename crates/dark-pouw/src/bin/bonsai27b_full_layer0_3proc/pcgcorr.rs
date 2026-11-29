@@ -53,11 +53,18 @@ struct Rep {
     prev: Vec<u64>,
 }
 
-/// The PCG state of one custodian: public parameters and its two pair keys.
+/// The PCG state of one custodian: public parameters, its two pair keys, and a cursor into one sequential stream of
+/// expanded components. Every custodian requests the same lengths in the same order (the call sequence is the same
+/// at all three), so both members of a pair read the same component for every masked vector, and no slot is read
+/// twice.
 pub struct Pcg {
     pp: PublicParams,
     own: PairKey,
     prev: PairKey,
+    /// Next unread slot of the stream.
+    cursor: u64,
+    /// Expanded block `(index, own, prev)` the cursor is in.
+    block: Option<(u64, Vec<u64>, Vec<u64>)>,
 }
 
 impl Pcg {
@@ -65,22 +72,33 @@ impl Pcg {
         let mut ps = [0u8; 32];
         dark_nonlin::turboshake::turboshake256(b"bonsai27b-3proc/pcg/public-a/v1", 0x1F, &mut ps);
         // S_id = {id, id+1} is held with id + 1; S_{id-1} = {id-1, id} with id - 1.
-        Self { pp: PublicParams::new(ps), own: PairKey::from_seed(id, &pair[(id + 1) % 3]), prev: PairKey::from_seed((id + 2) % 3, &pair[(id + 2) % 3]) }
+        Self { pp: PublicParams::new(ps), own: PairKey::from_seed(id, &pair[(id + 1) % 3]), prev: PairKey::from_seed((id + 2) % 3, &pair[(id + 2) % 3]), cursor: 0, block: None }
     }
 
-    /// `len` entries of the vector `(call, tag)`: both components, chunked over `RING_N`-slot expansions.
-    fn expand(&self, call: u64, tag: u64, len: usize) -> Rep {
-        // Batch index from the low 20 bits of the call (GGM depth 20); the label carries the call's high bits, the
-        // vector tag and the chunk, so no two (call, tag, chunk) share an expansion (review finding: the batch alone
-        // wrapped after 2^20 calls and would have reused masks).
-        let b = call & ((1u64 << 20) - 1);
-        let (hi, chunks) = (call >> 20, len.div_ceil(RING_N));
-        assert!(tag < 1 << 8 && hi < 1 << 24 && (chunks as u64) < 1 << 32, "PCG label fields overflow");
-        let one = |k: &PairKey| -> Vec<u64> {
-            let seed = k.batch_seed(b).expect("PCG batch already punctured");
-            (0..chunks).flat_map(|ch| self.pp.expand(&seed, (tag << 56) | (hi << 32) | ch as u64)).take(len).collect()
-        };
-        Rep { own: one(&self.own), prev: one(&self.prev) }
+    /// Block `blk` of `RING_N` slots: batch = low 20 bits of `blk` (GGM depth 20), label = the rest.
+    fn expand_block(&self, blk: u64) -> (Vec<u64>, Vec<u64>) {
+        let (b, label) = (blk & ((1u64 << 20) - 1), blk >> 20);
+        let one = |k: &PairKey| self.pp.expand(&k.batch_seed(b).expect("PCG batch already punctured"), label);
+        (one(&self.own), one(&self.prev))
+    }
+
+    /// The next `len` slots of the stream, both components.
+    fn take(&mut self, len: usize) -> Rep {
+        let mut r = Rep { own: Vec::with_capacity(len), prev: Vec::with_capacity(len) };
+        while r.own.len() < len {
+            let blk = self.cursor / RING_N as u64;
+            if self.block.as_ref().map(|b| b.0) != Some(blk) {
+                let (o, p) = self.expand_block(blk);
+                self.block = Some((blk, o, p));
+            }
+            let (_, o, p) = self.block.as_ref().unwrap();
+            let start = (self.cursor % RING_N as u64) as usize;
+            let k = (RING_N - start).min(len - r.own.len());
+            r.own.extend_from_slice(&o[start..start + k]);
+            r.prev.extend_from_slice(&p[start..start + k]);
+            self.cursor += k as u64;
+        }
+        r
     }
 }
 
@@ -121,11 +139,11 @@ impl Party {
         let me = self.id;
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let pcg = self.pcg.get_or_insert_with(|| Pcg::new(me, &self.pair));
-        let xs: Vec<Rep> = prods.iter().enumerate().map(|(k, p)| pcg.expand(c, 1 + k as u64, p.nx)).collect();
+        let xs: Vec<Rep> = prods.iter().map(|p| pcg.take(p.nx)).collect();
         let y_own;
         let yr: &Rep = match ny {
             Some(n) => {
-                y_own = pcg.expand(c, 0, n);
+                y_own = pcg.take(n);
                 &y_own
             }
             None => &xs[0],
@@ -222,18 +240,22 @@ impl Party {
 mod tests {
     use super::*;
 
-    /// Review finding: the PCG batch is the call mod 2^20, so the label must carry the call's high bits. Two calls
-    /// 2^20 apart expand different masks (with the batch-only labelling they were identical); the same call
-    /// reproduces, and the two components of one custodian differ.
+    /// The stream never repeats a slot: consecutive takes, also across block boundaries and past 2^20 blocks'
+    /// worth of batch indices, give different values; two custodians sharing a pair read the same component.
     #[test]
-    fn calls_2pow20_apart_do_not_share_masks() {
-        let pair = [[1u8; 32], [2u8; 32], [3u8; 32]];
-        let pcg = Pcg::new(0, &pair);
-        let n = 100;
-        let (a, b, a2) = (pcg.expand(5, 1, n), pcg.expand(5 + (1 << 20), 1, n), pcg.expand(5, 1, n));
-        assert_eq!((&a.own, &a.prev), (&a2.own, &a2.prev));
-        assert_ne!(a.own, b.own);
-        assert_ne!(a.prev, b.prev);
+    fn stream_slots_are_fresh_and_shared_by_the_pair() {
+        let pairs = [[[0u8; 32], [7u8; 32], [8u8; 32]], [[7u8; 32], [0u8; 32], [9u8; 32]]]; // custodians 0 and 1
+        let (mut p0, mut p1) = (Pcg::new(0, &pairs[0]), Pcg::new(1, &pairs[1]));
+        // Pair S_0 = {0, 1}: custodian 0's own component is custodian 1's prev component.
+        let (a, b) = (p0.take(RING_N + 10), p1.take(RING_N + 10));
+        assert_eq!(a.own, b.prev);
         assert_ne!(a.own, a.prev);
+        let c = p0.take(RING_N + 10);
+        assert_ne!(a.own, c.own);
+        assert_ne!(a.own[..10], a.own[RING_N..RING_N + 10]);
+        // Block 2^20 maps to batch 0 again but a different label: it must differ from block 0.
+        let (b0, _) = p0.expand_block(0);
+        let (bw, _) = p0.expand_block(1 << 20);
+        assert_ne!(b0, bw);
     }
 }
