@@ -9,6 +9,7 @@
 use std::time::Instant;
 
 use dsig_binfield::pcs::{self, BinTarget};
+use dsig_field::opcount;
 use dsig_field::rng::SplitMix64;
 use dsig_twist::layout::{self, CommittedProof};
 use dsig_twist::{Cycle, Init, TwistParams, TwistWitness, prove, verify};
@@ -38,9 +39,14 @@ fn main() {
     let commit_s = secs(t0);
 
     let t0 = Instant::now();
+    let ops0 = opcount::snapshot();
     let mut transcript = layout::transcript(committed.commitment());
     let (twist, claims) = prove(&params, &init, &witness, &mut transcript).expect("prove");
     let prove_s = secs(t0);
+    // Field multiplications of the Twist prover per cycle (zero unless built with `opcount`).
+    let ops1 = opcount::snapshot();
+    let per_cycle = |op: opcount::Op| (ops1[op as usize] - ops0[op as usize]) as f64 / (1u64 << log_t) as f64;
+    let (ext_mul, ext_scalar_mul) = (per_cycle(opcount::Op::ExtMul), per_cycle(opcount::Op::ExtScalarMul));
 
     let t0 = Instant::now();
     let opening = committed.open(&claims, &mut transcript).expect("open");
@@ -60,7 +66,8 @@ fn main() {
          \"bits_per_cycle\":{},\"table_bit_vars\":{},\"claims\":{},\
          \"commit_s\":{commit_s:.4},\"prove_s\":{prove_s:.4},\"open_s\":{open_s:.4},\
          \"verify_s\":{verify_s:.5},\"verify_twist_s\":{verify_twist_s:.5},\
-         \"twist_proof_bytes\":{},\"opening_bytes\":{},\"proof_bytes\":{}}}",
+         \"twist_proof_bytes\":{},\"opening_bytes\":{},\"proof_bytes\":{},\
+         \"opcount\":{},\"prove_ext_mul_per_cycle\":{ext_mul:.1},\"prove_ext_scalar_mul_per_cycle\":{ext_scalar_mul:.1}}}",
         params.digits,
         if target == BinTarget::Qrom128 { "qrom" } else { "classical" },
         dsig_field::par::threads(),
@@ -70,5 +77,6 @@ fn main() {
         proof.twist.to_bytes().len(),
         proof.opening.to_bytes().len(),
         proof.size_bytes(),
+        opcount::ENABLED,
     );
 }
