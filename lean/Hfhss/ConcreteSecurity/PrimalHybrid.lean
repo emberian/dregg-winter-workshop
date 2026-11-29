@@ -1,0 +1,344 @@
+import Hfhss.ConcreteSecurity.Hybrid
+
+/-!
+# Primal hybrid: guessing then primal uSVP (`ConcreteSecurity/PrimalHybrid.lean`)
+
+The attack guesses `g` secret coordinates from a list of `N` candidates of total probability `mass`,
+and for each candidate runs BKZ-`β` on the primal embedding of the remaining instance (dimension
+`n - g`, the same modulus, error and sample budget). It succeeds when the guess is right and the
+reduced instance satisfies the ADPS16 condition. Its cost (`Lattice.primalHybridCost`) is
+`s β + log2 N - log2 mass`: one reduction per candidate, repeated until the list's mass is used up.
+This is the "guess and drop" hybrid of `validation/concrete_lattice_estimator.py` with the guessed
+coordinates drawn from the exact share-sum distribution instead of a fixed-weight secret.
+
+Two facts bound it below:
+
+* `GuessList.mass_le_max`: every vector has weight at most `wmax^g`, so `mass · W^g ≤ N · wmax^g` and
+  `log2 N - log2 mass ≥ g · (log2 W - log2 wmax)`;
+* `primalExcluded_mono`: the primal test is monotone in the dimension, so one check at the smallest
+  dimension of a block of guess counts covers the block.
+
+`PrimalHybridOK` is a decidable check of a certificate of blocks `(g₀, X)`: on the block `g₀ ≤ g < g₁`, BKZ needs
+`β ≥ X` at dimension `n - (g₁ - 1)`, and `s X + g₀ (log2 W - log2 wmax) ≥ T`; the last block needs only
+`g₀ (log2 W - log2 wmax) ≥ T`. `primal_hybrid_cost_ge` is the bound for every `g`, every sample count,
+every `β ≥ 50` and every candidate list.
+-/
+
+namespace Hfhss.ConcreteSecurity
+
+open Lean.Grind Std
+
+attribute [local instance] Semiring.natCast Ring.intCast
+set_option linter.unusedSectionVars false
+
+/- The `log2` certificates are evaluated by the kernel (`decide +kernel`), never by the elaborator; keeping
+them irreducible here stops definitional checks on symbolic parameters from unfolding them. -/
+attribute [local irreducible] log2Lo log2Hi
+
+/-- The instance left after guessing `g` coordinates. -/
+def LweParams.drop (P : LweParams) (g : Nat) : LweParams := { P with n := P.n - g }
+
+section Field
+
+variable {K : Type} [Field K] [LE K] [LT K] [IsLinearOrder K] [LawfulOrderLT K] [OrderedRing K]
+
+/-- Cost in bits of the primal hybrid: one BKZ-`β` reduction per candidate. -/
+noncomputable def Lattice.primalHybridCost (C : CostModel) (R : RealLog K) (β N : Nat) (mass : K) : K :=
+  Lattice.sieveBits C β + R.log2 (N : K) - R.log2 mass
+
+end Field
+
+/-- Largest entry of a weight vector. -/
+def wmax : List Nat → Nat
+  | [] => 0
+  | x :: w => max x (wmax w)
+
+theorem le_wmax : ∀ (w : List Nat) (i : Nat), w.getD i 0 ≤ wmax w
+  | [], _ => by simp [wmax]
+  | x :: w, 0 => by simp [wmax]; omega
+  | x :: w, i + 1 => by
+    have := le_wmax w i
+    simp only [List.getD_cons_succ, wmax]; omega
+
+theorem wt_le_wmax (w : List Nat) : ∀ v : List Nat, Guess.wt w v ≤ wmax w ^ v.length
+  | [] => by simp [Guess.wt]
+  | i :: v => by
+    simp only [Guess.wt, List.length_cons, Nat.pow_succ]
+    rw [Nat.mul_comm (wmax w ^ v.length)]
+    exact Nat.mul_le_mul (le_wmax w i) (wt_le_wmax w v)
+
+theorem lsum_wt_le (w : List Nat) (g : Nat) : ∀ S : List (List Nat), (∀ v ∈ S, v.length = g) →
+    Guess.lsum (Guess.wt w) S ≤ S.length * wmax w ^ g
+  | [], _ => by simp [Guess.lsum]
+  | v :: S, h => by
+    have h1 := wt_le_wmax w v
+    rw [h v (List.mem_cons_self ..)] at h1
+    have h2 := lsum_wt_le w g S (fun u hu => h u (List.mem_cons_of_mem _ hu))
+    simp only [Guess.lsum, List.length_cons, Nat.add_mul, Nat.one_mul]
+    omega
+
+/-! ## Monotonicity of the primal test in the dimension -/
+
+/-! The enclosures read only `q` and the variances. Each equation is proved by comparing those fields:
+unfolding the enclosures themselves would evaluate the `log2` certificates symbolically. -/
+
+theorem ivLogQ_with_n (P : LweParams) (n' : Nat) : ivLogQ { P with n := n' } = ivLogQ P := by
+  show Iv.log2 _ = Iv.log2 _; rfl
+
+theorem ivLogVarE_with_n (P : LweParams) (n' : Nat) : ivLogVarE { P with n := n' } = ivLogVarE P := by
+  show (Iv.log2 _).sub (Iv.log2 _) = (Iv.log2 _).sub (Iv.log2 _); rfl
+
+theorem ivLogVarS_with_n (P : LweParams) (n' : Nat) : ivLogVarS { P with n := n' } = ivLogVarS P := by
+  show (Iv.log2 _).sub (Iv.log2 _) = (Iv.log2 _).sub (Iv.log2 _); rfl
+
+theorem primalY_with_n (P : LweParams) (n' : Nat) (β : Nat) : primalY { P with n := n' } β = primalY P β := by
+  unfold primalY; rw [ivLogQ_with_n, ivLogVarE_with_n]
+
+
+/-- `2 log2 q ≥ log2 σ_e² - log2 σ_s²` on the enclosures: the embedding volume grows with each extra
+    secret coordinate (the Kannan term does not depend on the dimension). -/
+def PrimalSlope (P : LweParams) : Prop := ((ivLogVarE P).sub (ivLogVarS P)).hi ≤ 2 * (ivLogQ P).lo
+
+instance (P : LweParams) : Decidable (PrimalSlope P) := by unfold PrimalSlope; infer_instance
+
+theorem primalSlope_with_n {P : LweParams} (n' : Nat) (h : PrimalSlope P) : PrimalSlope { P with n := n' } := by
+  unfold PrimalSlope at *; rw [ivLogQ_with_n, ivLogVarE_with_n, ivLogVarS_with_n]; exact h
+
+theorem lin_mono (a b : Int) (n' k : Nat) (h : b ≤ 2 * a) :
+    2 * ((n' : Int) + 1) * a - (n' : Int) * b
+      ≤ 2 * (((n' + k : Nat) : Int) + 1) * a - ((n' + k : Nat) : Int) * b := by
+  have hd : (0 : Int) ≤ (k : Int) * (2 * a - b) := Int.mul_nonneg (by omega) (by omega)
+  rw [Int.natCast_add]
+  grind
+
+theorem primalA2_lo_eq (P : LweParams) (kannan : Bool) :
+    (primalA2 P kannan).lo
+      = 2 * ((P.n : Int) + 1) * (ivLogQ P).lo - (P.n : Int) * ((ivLogVarE P).sub (ivLogVarS P)).hi
+        - (if kannan then (ivLogVarE P).hi else 0) := by
+  unfold primalA2
+  cases kannan <;> simp only [Iv.sub, Iv.smul, Bool.false_eq_true, ite_false, ite_true, Int.natCast_mul,
+    Int.natCast_add] <;> grind
+
+theorem primalA2_lo_mono {P : LweParams} (kannan : Bool) (hs : PrimalSlope P) {n' : Nat}
+    (hn : n' ≤ P.n) : (primalA2 { P with n := n' } kannan).lo ≤ (primalA2 P kannan).lo := by
+  unfold PrimalSlope at hs
+  obtain ⟨k, hk⟩ : ∃ k, P.n = n' + k := ⟨P.n - n', by omega⟩
+  rw [primalA2_lo_eq, primalA2_lo_eq, ivLogQ_with_n, ivLogVarE_with_n, ivLogVarS_with_n]
+  dsimp only
+  have hl := lin_mono (ivLogQ P).lo ((ivLogVarE P).sub (ivLogVarS P)).hi n' k hs
+  rw [← hk] at hl
+  show _ - _ ≤ _ - _
+  generalize (ivLogQ P).lo = a at *
+  generalize ((ivLogVarE P).sub (ivLogVarS P)).hi = b at *
+  generalize (if kannan then (ivLogVarE P).hi else 0) = c
+  generalize (P.n : Int) = N at *
+  omega
+
+theorem primalExcluded_mono {P : LweParams} (kannan : Bool) (hs : PrimalSlope P) {n' : Nat}
+    (hn : n' ≤ P.n) {β : Nat} (hβ : 1 ≤ β) (h : primalExcluded { P with n := n' } kannan β = true) :
+    primalExcluded P kannan β = true := by
+  have hA := primalA2_lo_mono kannan hs hn
+  simp only [primalExcluded, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, primalY_with_n] at h ⊢
+  obtain ⟨⟨hw, ha⟩, hc⟩ := h
+  refine ⟨⟨hw, by omega⟩, ?_⟩
+  rcases hc with hc | hc
+  · exact Or.inl hc
+  · right
+    have h1 : 4 * ((β : Int) - 1) * (primalA2 { P with n := n' } kannan).lo * (ivW β).lo
+        ≤ 4 * ((β : Int) - 1) * (primalA2 P kannan).lo * (ivW β).lo := by
+      apply Int.mul_le_mul_of_nonneg_right _ (by omega)
+      apply Int.mul_le_mul_of_nonneg_left hA (by omega)
+    omega
+
+/-! ## The certificate check -/
+
+/-- `2^40 · (log2 W - log2 wmax)`, rounded down. -/
+def guessBitsLo (w : List Nat) : Int := (log2Lo w.sum : Int) - log2Hi (wmax w)
+
+/-- The cost part of a block: `s X + g₀ (log2 W - log2 wmax) ≥ T`, scaled by `2000 · 2^40 · Tden`. -/
+def PhCost (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (g₀ X : Nat) : Prop :=
+  (2000 * Tnum * scale : Int) ≤ (C.sieveNum * X * scale : Int) * Tden + 2000 * g₀ * guessBitsLo w * Tden
+
+instance (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (g₀ X : Nat) : Decidable (PhCost C Tnum Tden w g₀ X) := by
+  unfold PhCost; infer_instance
+
+/-- A block `g₀ ≤ g < g₁` that needs `β ≥ X` at dimension `n - (g₁ - 1)`. -/
+def PhBlock (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (g₀ X g₁ : Nat) : Prop :=
+  g₀ < g₁ ∧ g₁ ≤ P.n + 1 ∧ 50 ≤ X ∧ allFrom (primalExcluded (P.drop (g₁ - 1)) C.kannan) 50 (X - 50) = true ∧
+    PhCost C Tnum Tden w g₀ X
+
+instance (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (g₀ X g₁ : Nat) :
+    Decidable (PhBlock P C Tnum Tden w g₀ X g₁) := by
+  unfold PhBlock; infer_instance
+
+/-- Blocks `(g₀, X)` in increasing order; the last block, `g ≥ g_last`, is covered by guessing alone. -/
+def PhBlocks (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) : List (Nat × Nat) → Prop
+  | [] => False
+  | (g₀, X) :: rest =>
+    match rest with
+    | [] => PhCost C Tnum Tden w g₀ 0
+    | (g₁, _) :: _ => PhBlock P C Tnum Tden w g₀ X g₁ ∧ PhBlocks P C Tnum Tden w rest
+
+instance phBlocksDec (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) :
+    (l : List (Nat × Nat)) → Decidable (PhBlocks P C Tnum Tden w l)
+  | [] => isFalse (fun h => h)
+  | (g₀, X) :: rest =>
+    match rest with
+    | [] => inferInstanceAs (Decidable (PhCost C Tnum Tden w g₀ 0))
+    | (g₁, X') :: rest' =>
+      have := phBlocksDec P C Tnum Tden w ((g₁, X') :: rest')
+      inferInstanceAs (Decidable (PhBlock P C Tnum Tden w g₀ X g₁ ∧ PhBlocks P C Tnum Tden w ((g₁, X') :: rest')))
+
+/-- The primal-hybrid certificate check. -/
+def PrimalHybridOK (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (blocks : List (Nat × Nat)) :
+    Prop :=
+  0 < Tden ∧ 0 < wmax w ∧ 0 ≤ guessBitsLo w ∧ PrimalSlope P ∧ blocks.head?.map Prod.fst = some 0 ∧
+    PhBlocks P C Tnum Tden w blocks
+
+instance (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (blocks : List (Nat × Nat)) :
+    Decidable (PrimalHybridOK P C Tnum Tden w blocks) := by
+  unfold PrimalHybridOK; infer_instance
+
+section Field
+
+variable {K : Type} [Field K] [LE K] [LT K] [IsLinearOrder K] [LawfulOrderLT K] [OrderedRing K]
+
+/-- `log2 N - log2 mass ≥ g (log2 W - log2 wmax)` for every candidate list. -/
+theorem GuessList.guess_bits (R : RealLog K) {w : List Nat} {g N : Nat} {mass : K} (hG : GuessList w g N mass)
+    (hW : 0 < w.sum) (hm : 0 < wmax w) :
+    (g : K) * (R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K)) ≤ R.log2 (N : K) - R.log2 mass := by
+  obtain ⟨S, hnd, hS, hlen, hpos, hμ⟩ := hG
+  have h1 := lsum_wt_le w g S (fun v hv => (hS v hv).1)
+  rw [hlen] at h1
+  have h1K := OrderedRing.natCast_le_natCast_of_le (R := K) _ _ h1
+  rw [Semiring.natCast_mul, Semiring.natCast_pow] at h1K
+  have hNpos : 0 < N := by
+    rcases Nat.eq_zero_or_pos N with h0 | h0
+    · exfalso
+      rw [h0] at h1K
+      have hp : (0 : K) < ((w.sum : Nat) : K) ^ g := pow_pos' (natCast_pos' hW) g
+      have := OrderedRing.mul_pos hpos hp
+      have h00 : ((0 : Nat) : K) = 0 := by grind
+      rw [h00, Semiring.zero_mul] at h1K
+      grind
+    · exact h0
+  have hle : mass * ((w.sum : Nat) : K) ^ g ≤ (N : K) * ((wmax w : Nat) : K) ^ g :=
+    Std.le_trans hμ h1K
+  have hpWg : (0 : K) < ((w.sum : Nat) : K) ^ g := pow_pos' (natCast_pos' hW) g
+  have hpmg : (0 : K) < ((wmax w : Nat) : K) ^ g := pow_pos' (natCast_pos' hm) g
+  have hl := R.log2_mono _ _ (OrderedRing.mul_pos hpos hpWg) hle
+  rw [R.log2_mul _ _ hpos hpWg, R.log2_mul _ _ (natCast_pos' hNpos) hpmg,
+    R.log2_pow (natCast_pos' hW), R.log2_pow (natCast_pos' hm)] at hl
+  grind
+
+theorem phBlocksOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {Tnum Tden : Nat}
+    {w : List Nat} (hT : 0 < Tden) (hW : 0 < w.sum) (hm : 0 < wmax w) (hH : 0 ≤ guessBitsLo w)
+    (hs : PrimalSlope P) {g m β N : Nat} {mass : K} (hβ : 50 ≤ β)
+    (hsucc : Lattice.primalSucceeds R (P.drop g) C m β) (hG : GuessList w g N mass) :
+    ∀ (b : Nat × Nat) (rest : List (Nat × Nat)), PhBlocks P C Tnum Tden w (b :: rest) → b.1 ≤ g →
+      (Tnum : K) / (Tden : K) ≤ Lattice.primalHybridCost C R β N mass := by
+  have hTK : (0 : K) < (Tden : K) := natCast_pos' hT
+  have hs0 := scale_pos (K := K)
+  have hgb := hG.guess_bits R hW hm
+  have eH : (Iv.log2 w.sum).sub (Iv.log2 (wmax w)) |>.Encl
+      (R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K)) :=
+    (Iv.Encl.log2 R hW).sub (Iv.Encl.log2 R hm)
+  have hHK : ((guessBitsLo w : Int) : K) ≤ (scale : K) * (R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K)) :=
+    eH.1
+  have hH0 : (0 : K) ≤ R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K) := by
+    have := intCast_le' (K := K) hH
+    have h00 : ((0 : Int) : K) = 0 := by grind
+    rw [h00] at this
+    apply le_of_mul_le_mul_left' hs0; grind
+  generalize R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K) = H at *
+  -- a lower bound from "s β' + g₀ H ≥ T" for β' ≤ β and g₀ ≤ g
+  have key : ∀ (g₀ X : Nat), g₀ ≤ g → X ≤ β →
+      PhCost C Tnum Tden w g₀ X →
+      (Tnum : K) / (Tden : K) ≤ Lattice.primalHybridCost C R β N mass := by
+    intro g₀ X hg hX hc
+    unfold PhCost at hc
+    unfold Lattice.primalHybridCost Lattice.sieveBits
+    rw [show ∀ a b c : K, a + b - c = a + (b - c) from fun a b c => by grind]
+    have hcK := intCast_le' (K := K) hc
+    simp only [Ring.intCast_mul, Ring.intCast_add, Ring.intCast_natCast] at hcK
+    rw [show ((2000 : Int) : K) = 2000 by grind] at hcK
+    have hXK : (X : K) ≤ (β : K) := OrderedRing.natCast_le_natCast_of_le _ _ hX
+    have hgK : (g₀ : K) ≤ (g : K) := OrderedRing.natCast_le_natCast_of_le _ _ hg
+    have hsn : (0 : K) ≤ (C.sieveNum : K) := OrderedRing.natCast_nonneg
+    have hg0 : (0 : K) ≤ (g₀ : K) := OrderedRing.natCast_nonneg
+    have a1 := OrderedRing.mul_le_mul_of_nonneg_left hXK hsn
+    have a2 := OrderedRing.mul_le_mul_of_nonneg_right hgK hH0
+    have a3 := OrderedRing.mul_le_mul_of_nonneg_left hHK hg0
+    apply div_le_of_le_mul hTK
+    apply le_of_mul_le_mul_left' (show (0 : K) < 2000 * (scale : K) from OrderedRing.mul_pos (by grind) hs0)
+    have b1 := OrderedRing.mul_le_mul_of_nonneg_right a3 (Preorder.le_of_lt hTK)
+    have b2 := OrderedRing.mul_le_mul_of_nonneg_right a1 (Preorder.le_of_lt (OrderedRing.mul_pos hs0 hTK))
+    have b3 := OrderedRing.mul_le_mul_of_nonneg_right a2 (Preorder.le_of_lt (OrderedRing.mul_pos hs0 hTK))
+    have b4 := OrderedRing.mul_le_mul_of_nonneg_right hgb (Preorder.le_of_lt (OrderedRing.mul_pos hs0 hTK))
+    generalize R.log2 (N : K) - R.log2 mass = L at *
+    generalize ((guessBitsLo w : Int) : K) = gh at *
+    generalize (scale : K) = S at *
+    generalize (Tden : K) = td at *
+    generalize (Tnum : K) = tn at *
+    generalize (C.sieveNum : K) = sn at *
+    have e : 2000 * S * ((sn * (β : K) / 2000 + L) * td) = sn * (β : K) * (S * td) + 2000 * (L * (S * td)) := by
+      grind
+    rw [e]
+    have f1 : (g₀ : K) * (S * H) * td = (g₀ : K) * H * (S * td) := by grind
+    have f2 : 2000 * tn * S = 2000 * S * tn := by grind
+    rw [← f2]
+    have f3 : sn * (X : K) * S * td = sn * (X : K) * (S * td) := by grind
+    have f4 : 2000 * (g₀ : K) * gh * td = 2000 * ((g₀ : K) * gh * td) := by grind
+    rw [f3, f4] at hcK
+    rw [f1] at b1
+    generalize (g₀ : K) * H * (S * td) = u at *
+    generalize (g : K) * H * (S * td) = v at *
+    generalize sn * (X : K) * (S * td) = x at *
+    generalize sn * (β : K) * (S * td) = y at *
+    generalize (g₀ : K) * gh * td = z at *
+    generalize L * (S * td) = l at *
+    grind
+  intro b rest
+  induction rest generalizing b with
+  | nil =>
+    intro h hb
+    obtain ⟨gl, X⟩ := b
+    exact key gl 0 hb (Nat.zero_le _) h
+  | cons b' rest ih =>
+    intro h hb
+    obtain ⟨g₀, X⟩ := b
+    obtain ⟨g₁, X'⟩ := b'
+    obtain ⟨⟨hg01, hg1n, hX50, hall, hc⟩, hrest⟩ := h
+    rcases Nat.lt_or_ge g g₁ with hlt | hge
+    · rcases Nat.lt_or_ge β X with hβX | hβX
+      · exfalso
+        have hex := allFrom_spec hall β hβ (by omega)
+        have hn' : (P.drop (g₁ - 1)).n ≤ (P.drop g).n := by simp [LweParams.drop]; omega
+        have hs' : PrimalSlope (P.drop g) := primalSlope_with_n _ hs
+        have heq : P.drop (g₁ - 1) = { P.drop g with n := (P.drop (g₁ - 1)).n } := by
+          cases P; rfl
+        have hex' : primalExcluded { P.drop g with n := (P.drop (g₁ - 1)).n } C.kannan β = true :=
+          cast (congrArg (fun Q => primalExcluded Q C.kannan β = true) heq) hex
+        have hmono := primalExcluded_mono (P := P.drop g) C.kannan hs' hn' (β := β) (by omega) hex'
+        have hWF : (P.drop g).WF := hP
+        exact primalExcluded_sound R C hWF (by omega) hmono m hsucc
+      · exact key g₀ X hb hβX hc
+    · exact ih (g₁, X') hrest hge
+
+/-- **Primal hybrid cost bound.** If `PrimalHybridOK` holds, then for every number `g` of guessed
+    coordinates, every sample count `m`, every block size `β ≥ 50` for which BKZ-`β` solves the reduced
+    instance, and every candidate list, the primal hybrid costs at least `Tnum / Tden` bits. -/
+theorem primal_hybrid_cost_ge (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {Tnum Tden : Nat}
+    {w : List Nat} {blocks : List (Nat × Nat)} (h : PrimalHybridOK P C Tnum Tden w blocks)
+    (g m β N : Nat) (mass : K) (hβ : 50 ≤ β) (hsucc : Lattice.primalSucceeds R (P.drop g) C m β)
+    (hG : GuessList w g N mass) (hW : 0 < w.sum) :
+    (Tnum : K) / (Tden : K) ≤ Lattice.primalHybridCost C R β N mass := by
+  obtain ⟨hT, hm, hH, hs, hhead, hbl⟩ := h
+  match blocks, hhead, hbl with
+  | b :: rest, hhead, hbl =>
+    have h0 : b.1 = 0 := by simpa using hhead
+    exact phBlocksOK_sound R C hP hT hW hm hH hs hβ hsucc hG b rest hbl (by omega)
+
+end Field
+
+end Hfhss.ConcreteSecurity

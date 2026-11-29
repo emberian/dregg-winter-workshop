@@ -288,14 +288,22 @@ def hybrid_cert(P, C, T, w, width, do_prune=True):
 
 
 def best(ok, hi, step=Fr(1, 10), lo=Fr(0)):
-    t = hi
-    while t > lo:
-        r = ok(t)
-        if r:
-            return t, r
-        t -= step
-    return None, None
+    """Largest t on the grid lo + k step, t <= hi, with ok(t) truthy, and ok(t); (None, None) if none.
 
+    Bisection: assumes ok is monotone (accepted at t implies accepted below t). The answer is
+    re-checked, and a failed monotonicity assumption only costs tightness, never soundness: every
+    emitted threshold is the one the Lean checker re-evaluates."""
+    lo_k, hi_k = 0, int((hi - lo) / step)
+    if not ok(lo + lo_k * step):
+        return None, None
+    while lo_k < hi_k:
+        mid = (lo_k + hi_k + 1) // 2
+        if ok(lo + mid * step):
+            lo_k = mid
+        else:
+            hi_k = mid - 1
+    t = lo + lo_k * step
+    return t, ok(t)
 
 def conv(a, b):
     out = [0] * (len(a) + len(b) - 1)
@@ -351,7 +359,7 @@ def groups():
     """(file name, [(row name, q, n, view, fixed threshold or None, source note)])."""
     def q(planes):
         return math.prod(LLAMA_PRIMES[:planes])
-    out = [("Planes1to4", [(f"planes{p}", q(p), LLAMA_D[p], "oneCorrupt", Fr(TARGET_BITS),
+    out = [("Planes1to4", [(f"planes{p}", q(p), LLAMA_D[p], "oneCorrupt", None,
                             f"`min_secure_d_lwe({p})`") for p in range(1, 5)])]
     notes = {5: "`min_secure_d_lwe(5)`; also `bonsai_ternary_pouw::Q5`, `D_LWE5 = 2048`",
              6: "`min_secure_d_lwe(6)`; also `compact_mlwe::Q_PT6`, `D_LWE = 2560` (the pinned row)"}
@@ -391,7 +399,9 @@ def emit_row(name, q, n, view, fixed, note, out, summary):
         if fixed is None:
             pb = primal_min_beta(P, C.kannan)
             td, _ = best(lambda t: dual_bound_ok(P, C, t), (s * pb).__floor__() + Fr(2))
-            th, _ = best(lambda t: hybrid_cert(P, C, t, w, width, do_prune=False), td)
+            th, _ = best(lambda t: hybrid_cert(P, C, t, w, width, do_prune=False), td, lo=max(Fr(0), td - 40))
+            if th is None:
+                th, _ = best(lambda t: hybrid_cert(P, C, t, w, width, do_prune=False), td)
             cert = hybrid_cert(P, C, th, w, width)
         else:
             pb = beta_T(C, fixed)
@@ -476,7 +486,9 @@ def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, out, summary)
         s = Fr(C.sieve, DEN)
         pb = primal_min_beta(P, C.kannan)
         td, _ = best(lambda t: dual_bound_ok(P, C, t), (s * pb).__floor__() + Fr(2))
-        th, _ = best(lambda t: hybrid_cert(P, C, t, w, width, do_prune=False), td)
+        th, _ = best(lambda t: hybrid_cert(P, C, t, w, width, do_prune=False), td, lo=max(Fr(0), td - 40))
+        if th is None:
+            th, _ = best(lambda t: hybrid_cert(P, C, t, w, width, do_prune=False), td)
         nr0, b0, blocks = hybrid_cert(P, C, th, w, width)
         pre = f"{name}.{tag}"
         out.append(f"\ndef {pre}.blocks : List Block :=\n  [" + ",\n   ".join(
