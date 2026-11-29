@@ -73,6 +73,13 @@ def ViewOK (P : LweParams) (w : List Nat) (honest : Nat) : Prop :=
 instance (P : LweParams) (w : List Nat) (honest : Nat) : Decidable (ViewOK P w honest) := by
   unfold ViewOK; infer_instance
 
+/-- The secret weights and the error weights have the variances recorded in `P`. -/
+def VarOK (P : LweParams) (w noise : List Nat) : Prop :=
+  VarianceIs w P.ssNum P.ssDen ∧ VarianceIs noise P.seNum P.seDen
+
+instance (P : LweParams) (w noise : List Nat) : Decidable (VarOK P w noise) := by
+  unfold VarOK; infer_instance
+
 theorem shareSum_one_corrupt : shareSum cmlweShare 2 = [1, 8, 18, 8, 1] := by decide
 theorem shareSum_joint : shareSum cmlweShare 3 = [1, 12, 51, 88, 51, 12, 1] := by decide
 theorem noiseSum_one_corrupt : shareSum cmlweNoise 2 = [1, 12, 38, 12, 1] := by decide
@@ -91,6 +98,13 @@ def spikeClassical : CostModel := ⟨584, 415, 1, 2, false, false⟩
 /-- The same with the quantum sieving exponent `0.265` and Grover over the candidate list. -/
 def spikeQuantum : CostModel := ⟨530, 415, 1, 2, false, true⟩
 
+/-- The accounting of `validation/concrete_lattice_estimator.py`, classical: `0.292 β`, dual vector
+    `δ^d Vol^(1/d)`, advantage `exp(-2π²τ²)`, the Kannan factor `σ_e` in the primal volume. -/
+def validationClassical : CostModel := ⟨584, 415, 0, 0, true, false⟩
+
+/-- The same with the quantum sieving exponent `0.257` and Grover over the candidate list. -/
+def validationQuantum : CostModel := ⟨514, 415, 0, 0, true, true⟩
+
 /-- The three lower bounds proved for one row under one cost model. -/
 def RowBound (P : LweParams) (C : CostModel) (w : List Nat) (X : Nat) (Td Th : Nat × Nat) : Prop :=
   ∀ {K : Type} [Field K] [LE K] [LT K] [IsLinearOrder K] [LawfulOrderLT K] [OrderedRing K] (R : RealLog K),
@@ -105,12 +119,33 @@ theorem rowBound_of_checks {P : LweParams} {C : CostModel} {w : List Nat} {X : N
     (hprimal : allFrom (primalExcluded P C.kannan) 50 (X - 50) = true)
     (hTd : 0 < Td.2) (hdend : 2000 * Td.1 ≤ C.sieveNum * βd * Td.2)
     (hdual : allFrom (dualOK P C P.n Td.1 Td.2) 50 (βd - 50) = true)
-    (hhyb : hybridOKFast P C Th.1 Th.2 w βh nr0 β0 blocks = true) :
+    (hhyb : hybridOKFast P C 0 Th.1 Th.2 w βh nr0 β0 blocks = true) :
     RowBound P C w X Td Th := by
   intro K _ _ _ _ _ _ R
   exact ⟨fun m β hβ hs => primal_needs_beta R C hP hprimal m β hβ hs,
     fun d β hd hβ => dual_cost_ge R C hP hTd hdend hdual d β hd hβ,
     fun g d β N mass hd hβ hG => hybrid_cost_ge_fast R C hP hhyb g d β N mass hd hβ hG⟩
+
+/-- `RowBound` for a ring row: the hybrid is `hybridCostAut` with the orbit credit `|Aut| = aut`. -/
+def RowBoundAut (P : LweParams) (C : CostModel) (aut : Nat) (w : List Nat) (X : Nat) (Td Th : Nat × Nat) :
+    Prop :=
+  ∀ {K : Type} [Field K] [LE K] [LT K] [IsLinearOrder K] [LawfulOrderLT K] [OrderedRing K] (R : RealLog K),
+    (∀ m β : Nat, 50 ≤ β → Lattice.primalSucceeds R P C m β → X ≤ β) ∧
+    (∀ d β : Nat, 0 < d → 50 ≤ β → (Td.1 : K) / (Td.2 : K) ≤ Lattice.dualCost R P C d β) ∧
+    (∀ (g d β N : Nat) (mass : K), 0 < d → 50 ≤ β → GuessList w g N mass →
+      (Th.1 : K) / (Th.2 : K) ≤ Lattice.hybridCostAut R P C aut g d β N mass)
+
+theorem rowBoundAut_of_checks {P : LweParams} {C : CostModel} {aut : Nat} {w : List Nat} {X : Nat}
+    {Td Th : Nat × Nat} {βd βh nr0 β0 : Nat} {blocks : List Block} (hP : P.WF) (haut : 0 < aut)
+    (hprimal : allFrom (primalExcluded P C.kannan) 50 (X - 50) = true)
+    (hTd : 0 < Td.2) (hdend : 2000 * Td.1 ≤ C.sieveNum * βd * Td.2)
+    (hdual : allFrom (dualOK P C P.n Td.1 Td.2) 50 (βd - 50) = true)
+    (hhyb : hybridOKFast P C (log2Hi aut) Th.1 Th.2 w βh nr0 β0 blocks = true) :
+    RowBoundAut P C aut w X Td Th := by
+  intro K _ _ _ _ _ _ R
+  exact ⟨fun m β hβ hs => primal_needs_beta R C hP hprimal m β hβ hs,
+    fun d β hd hβ => dual_cost_ge R C hP hTd hdend hdual d β hd hβ,
+    fun g d β N mass hd hβ hG => hybrid_cost_aut_ge_fast R C hP haut hhyb g d β N mass hd hβ hG⟩
 
 /-- An explicit primal attack point of the model: block size `β ≥ 50`, `m` samples, sieving cost
     `s β` below `bits`. -/
