@@ -30,6 +30,7 @@ import Dsig.Piop.TwistChar2
 import Dsig.Piop.TwistEndToEndChar2
 import Dsig.Piop.TwistWideTerms
 import Dsig.Piop.TwistWideDefects
+import Dsig.Piop.TwistWideZeroCheck
 import Dsig.Kripke.ModalFixpoint
 import Dsig.Automata.Compositional
 import Dsig.Automata.DcborTreeAut
