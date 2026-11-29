@@ -33,6 +33,7 @@ import Dsig.Hypergraph.Net
 import Dsig.Hypergraph.Terms
 import Dsig.Hypergraph.Encode
 import Dsig.Hypergraph.Fixtures
+import Dsig.Hypergraph.Adjoint
 import Dsig.Datalog.StratifiedCalm
 import Dsig.Datalog.SccStratification
 import Dsig.Policy.SurfaceRoundtrip
