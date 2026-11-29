@@ -66,11 +66,11 @@ impl ModeBCustodian {
     /// `u = Delta (m + bias) + e'` (`e' in (0, Delta/2)` by the plan's noise bound) becomes authenticated `Fp61`
     /// shares, a verified floor gives `m + bias + c` (carry `c in {0, 1}`), the remainder plus `Delta/4` floored by
     /// `Delta/4` lands in `{1, 2, 3}` (`c = 0`) or `{-3, -2, -1}` (`c = 1`), and a degree-5 interpolation polynomial
-    /// (power tuple) returns `c`. Finally `Y = m` is checked against `X` by a Freivalds zero test `Y r = X (W_int r)`
+    /// (power tuple) returns `c`. Finally `Y = m` is checked against `X` by a Freivalds zero test `Y r_j = X (W_int r_j)`
     /// per row (`W_int` is public to the custodians), with `r` from a commit-then-reveal coin toss made before
     /// decryption, and range-checked against the message window. Any deviation in conversion, encryption, mining,
     /// decryption or the carry recovery gives `Y != X W_int` over the integers (both below `p61 / 2`) and passes with
-    /// probability `<= 1 / p61` per row.
+    /// probability `<= 1 / p61^2` per row (two independent probes).
     pub fn run(&mut self, p: &mut Party, gr: &Au, t: usize) -> Au {
         let (k, n) = (self.w.k, self.w.n);
         assert_eq!(gr.len(), t * k);
@@ -110,15 +110,20 @@ impl ModeBCustodian {
         let cbit = p.poly_eval(&g, &carry_poly, "carry_tuple");
         let xw = Au { v: vsub(&y1.v, &cbit.v), m: vsub(&y1.m, &cbit.m) };
         let xw = p.add_const(&xw, fp_from_i128(-(jr.m_bias as i128)));
-        // Freivalds: Y r = X (W_int r), one MAC-only zero test per row.
-        let rv = p.coin_reveal(coin, n);
+        // Freivalds: Y r_j = X (W_int r_j) for two independent coin-tossed probes r_1, r_2, one MAC-only zero test per
+        // row and probe: a wrong row passes both with probability <= 1/p61^2.
+        const PROBES: usize = 2;
+        let rv = p.coin_reveal(coin, PROBES * n);
         if p.checks.freivalds {
-            let wr: Vec<u64> = (0..k).map(|kk| (0..n).fold(0u64, |acc, j| fp61_add(acc, fp61_mul(fp_from_i128(self.w.w[kk * n + j] as i128), rv[j])))).collect();
             let dot = |v: &[u64], r: &[u64]| v.iter().zip(r).fold(0u64, |acc, (&a, &b)| fp61_add(acc, fp61_mul(a, b)));
-            let mut diff = Au::zeros(t_rows);
-            for row in 0..t_rows {
-                diff.v[row] = fp61_sub(dot(&xw.v[row * n..(row + 1) * n], &rv), dot(&stack.v[row * k..(row + 1) * k], &wr));
-                diff.m[row] = fp61_sub(dot(&xw.m[row * n..(row + 1) * n], &rv), dot(&stack.m[row * k..(row + 1) * k], &wr));
+            let mut diff = Au::zeros(PROBES * t_rows);
+            for j in 0..PROBES {
+                let r = &rv[j * n..(j + 1) * n];
+                let wr: Vec<u64> = (0..k).map(|kk| (0..n).fold(0u64, |acc, c| fp61_add(acc, fp61_mul(fp_from_i128(self.w.w[kk * n + c] as i128), r[c])))).collect();
+                for row in 0..t_rows {
+                    diff.v[j * t_rows + row] = fp61_sub(dot(&xw.v[row * n..(row + 1) * n], r), dot(&stack.v[row * k..(row + 1) * k], &wr));
+                    diff.m[j * t_rows + row] = fp61_sub(dot(&xw.m[row * n..(row + 1) * n], r), dot(&stack.m[row * k..(row + 1) * k], &wr));
+                }
             }
             p.zero_test(&diff);
         }
