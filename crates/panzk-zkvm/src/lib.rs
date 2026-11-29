@@ -30,7 +30,9 @@
 //!   of the compression is the bytes the call's cycles read, followed by the padding of a
 //!   32-byte message; `H_out` is the bytes its cycles write; and every `pub` bit is a constant.
 //!
-//! This crate has no constraint authoring. What the `prog` descriptor means is the Lean
+//! This crate authors no gates: both descriptors come from Lean. It does author the wiring
+//! ([`System::wiring`]), which is the statement's connection of the parts and is tested, not
+//! proved. What the `prog` descriptor means is the Lean
 //! theorem `compile_sound`; what `sha` means is `Dsig.Emit.Sha256CompressSound`; the witness of
 //! `prog` is the column file the Lean emitter wrote for this input.
 
@@ -380,7 +382,7 @@ impl System {
                 Event::Input(cell) => (cell, Some(words[cell])),
                 Event::Load { cell, .. } | Event::CallRead { cell, .. } => (cell, None),
                 Event::CallWrite { cell, word, .. } => (cell, Some(digest[word])),
-                Event::Idle => (0, None),
+                Event::Idle => (CELLS - 1, None),
             };
             let wv = value.unwrap_or(mem[cell]);
             mem[cell] = wv;

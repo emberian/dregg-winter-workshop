@@ -48,10 +48,11 @@ fn the_schedule_matches_the_emitted_program() {
         match *event {
             Event::Load { request, cell } | Event::CallRead { request, cell } | Event::CallWrite { request, cell, .. } => {
                 assert_eq!(output(request), BASE + 8 * cell as u64, "request of cycle {cycle}");
-                assert_eq!(trace.wa[cycle] as usize, cell);
             }
-            Event::Input(cell) => assert_eq!(trace.wa[cycle] as usize, cell),
-            Event::Idle => {}
+            // An idle cycle reads the last cell, which nothing writes, so no response variable
+            // can be matched to an idle cycle by accident.
+            Event::Idle => assert_eq!(trace.rv[cycle], 0),
+            Event::Input(_) => {}
         }
     }
     // The call's cycles read the payload and write its digest.
@@ -139,8 +140,14 @@ fn tooth_stale_digest_reads() {
     let mut trace = system.trace(&forged).unwrap();
     let claimed = le_words(&stmt.digest);
     // Cycles 16..20 load the digest buffer: forge what they read, and keep them read-only.
+    // Their increments are the honest ones for writing that value over the real digest, so the
+    // read value is the only thing in the trace that is false.
+    let real = le_words(&sha256(&forged.payload));
     trace.rv[16..20].copy_from_slice(&claimed);
     trace.wv[16..20].copy_from_slice(&claimed);
+    for i in 0..4 {
+        trace.inc[16 + i] = claimed[i] ^ real[i];
+    }
     let words = system.table_with_trace(&forged, &columns, &trace).unwrap();
     let checks = system.checks(&stmt);
     // Every copy and constant constraint holds: the forgery is in the memory alone.

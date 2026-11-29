@@ -294,7 +294,8 @@ How it is built: `PanZk.Zkvm.slice` is the program as steps; `panzk-zkvm-emit` p
 `externalize slice` as crepLang; `crates/panzk-zkvm/sha-msg.py` wraps it in a vector with the states of
 one run; `panzk-emit`, the verified compiler's emitter, checks the vector against
 `Crep.evaluate` and writes the descriptor (9,218 gates), its pin, and the witness columns.
-The Rust crate has no constraint authoring.
+The Rust crate authors no gates; it does author the wiring, which is where the hash is bound to
+the memory and is tested, not proved (link 12).
 
 The table (`2^21` bits, 256 kB): the compiled circuit (`2^20`), the SHA-256 round table
 (`2^17`), the `Ram` trace. Coprocessors, in order: the program's descriptor, the SHA-256

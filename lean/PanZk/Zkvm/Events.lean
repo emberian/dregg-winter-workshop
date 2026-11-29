@@ -16,8 +16,8 @@ A program is a list of `Step`s:
 * `store q qv a v`: `q := a; qv := v; Store q qv`;
 * `call pre qin qout`: run the memory-free `pre` (which computes the request variables), read
   the cells addressed by the variables `qin`, apply the coprocessor's function `H`, and write
-  its result to the cells addressed by the variables `qout`. This is the shape of crepLang's
-  `ExtCall`, whose pointers are variables.
+  its result to the cells addressed by the variables `qout`. Like crepLang's `ExtCall` its
+  pointers are variables; it is not otherwise related to `ExtCall` here.
 
 `Step.exec` is the source semantics: the fragment's own `mexec` for the first three (so
 `mexec_sound` relates them to `Crep.evaluate`), and a direct definition for `call`.
