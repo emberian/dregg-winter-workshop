@@ -5,6 +5,11 @@
 //! Phases: `commit` (pack and commit every column), `prove` (the Twist sum-checks), `open` (the
 //! batched opening of the claims they leave), `verify` (Twist verifier, then the opening).
 //! Thread count follows `DSIG_THREADS`.
+//!
+//! `GF(2^64)` multiplication uses `PCLMULQDQ`/`PMULL` only when the build enables the target
+//! feature (`RUSTFLAGS="-C target-cpu=native"`); otherwise it is a 64-step bit-serial loop and
+//! every timing is 15x to 45x too slow. The harness refuses to measure that build unless given
+//! `--allow-portable-clmul`, and reports which backend it measured.
 
 use std::time::Instant;
 
@@ -18,12 +23,23 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let num = |i: usize| -> usize { args.get(i).and_then(|s| s.parse().ok()).expect("usage: <log_t> <log_k> <d> [classical|qrom]") };
     let (log_t, log_k, d) = (num(0), num(1), num(2));
-    let target = match args.get(3).map(String::as_str) {
+    let target = match args.get(3).map(String::as_str).filter(|a| !a.starts_with("--")) {
         None | Some("classical") => BinTarget::Classical128,
         Some("qrom") => BinTarget::Qrom128,
         Some(other) => panic!("unknown target {other}"),
     };
     let params = TwistParams::new(log_k, log_t, d).expect("parameters");
+    let clmul = if cfg!(all(target_arch = "x86_64", target_feature = "pclmulqdq")) {
+        "pclmulqdq"
+    } else if cfg!(all(target_arch = "aarch64", target_feature = "aes")) {
+        "pmull"
+    } else {
+        "portable"
+    };
+    if clmul == "portable" && !args.iter().any(|a| a == "--allow-portable-clmul") {
+        eprintln!("refusing to time the bit-serial carryless multiply; build with RUSTFLAGS=\"-C target-cpu=native\"");
+        std::process::exit(2);
+    }
 
     let mut rng = SplitMix64::new(0x7715_7715);
     let mask = (1u64 << log_k) - 1;
@@ -62,7 +78,7 @@ fn main() {
     let verify_s = secs(t0);
 
     println!(
-        "{{\"log_t\":{log_t},\"log_k\":{log_k},\"d\":{d},\"digits\":{:?},\"target\":\"{}\",\"threads\":{},\
+        "{{\"log_t\":{log_t},\"log_k\":{log_k},\"d\":{d},\"digits\":{:?},\"target\":\"{}\",\"clmul\":\"{clmul}\",\"threads\":{},\
          \"bits_per_cycle\":{},\"table_bit_vars\":{},\"claims\":{},\
          \"commit_s\":{commit_s:.4},\"prove_s\":{prove_s:.4},\"open_s\":{open_s:.4},\
          \"verify_s\":{verify_s:.5},\"verify_twist_s\":{verify_twist_s:.5},\
