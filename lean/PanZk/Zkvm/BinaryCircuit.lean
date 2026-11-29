@@ -19,7 +19,10 @@ that check means; the table is printed by `panzk-zkvm-emit gates`.
 * `rowSat_complete`: the circuit's own values, with the copies they induce, satisfy the rows.
 * `binary_region_sound`, `binary_region_complete`: the same for the circuit of a word region,
   with the region's input words on the input rows and claimed output words on the output rows:
-  the claimed outputs are the region's value, and the region's value is satisfiable. -/
+  the claimed outputs are the region's value, and the region's value is satisfiable.
+* `binary_region_eval`: with no statement at all, the input rows of satisfying wires decode to
+  some input words and the output rows hold the region's value on them; pinning any of those
+  wires to public bits is the masked statement. -/
 
 namespace PanZk.Zkvm.BinaryCircuit
 
@@ -200,6 +203,60 @@ theorem binary_region_complete {a b : Nat} (r : Region a b) (hr : r.IsWord)
         regionPin (r.eval ins) d := by
   obtain ⟨_, hwf, _, _, _, hOut, _⟩ := regionGates_facts r hr ins hin
   exact ⟨rowSat_complete _ hwf _, fun d hd => hOut d hd⟩
+
+/-! ## Every port a committed wire
+
+On the binary path the program's input and output state are wires of the circuit, so there is
+no public column to range-check: the input rows decode to some input words, and the output rows
+then hold the region's value on them. Pinning any subset of those wires to public values gives
+the statement "there are inputs agreeing with the public bits whose output agrees with the
+public bits". -/
+
+/-- The `n` words held by the wires from row `first`, 64 bits per word, low bit first. -/
+def decodeWords (o : Nat → Bool) (first n : Nat) : Fin n → Nat := fun i =>
+  (BitVec.ofBoolListLE ((List.range 64).map fun j => o (first + 64 * i.val + j))).toNat
+
+theorem decodeWords_lt (o : Nat → Bool) (first n : Nat) (i : Fin n) : decodeWords o first n i < W64 := by
+  have h := (BitVec.ofBoolListLE ((List.range 64).map fun j => o (first + 64 * i.val + j))).isLt
+  simpa [decodeWords, W64] using h
+
+theorem regionPin_decodeWords (o : Nat → Bool) (n w : Nat) (hw : w < 64 * n) :
+    regionPin (decodeWords o 0 n) w = o w := by
+  have hq : w / 64 < n := by omega
+  simp only [regionPin, hq, ↓reduceDIte, decodeWords, BitVec.testBit_toNat, BitVec.getLsbD_ofBoolListLE]
+  rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range (Nat.mod_lt w (by decide))]
+  simp only [Option.map_some, Option.getD_some, Nat.zero_add]
+  congr 1
+  omega
+
+/-- **The binary path's statement.** Wires that satisfy the table of a word region's circuit,
+with the input rows holding themselves, are the region evaluated on the words their input rows
+decode to: those words are the inputs, and the output rows hold the region's value on them. -/
+theorem binary_region_eval {a b : Nat} (r : Region a b) (hr : r.IsWord) (o x y : Nat → Bool)
+    (hsat : RowSat (rows (regionGates r)) o o x y) :
+    let ins := decodeWords o 0 a
+    (∀ i, ins i < W64) ∧ (∀ w, w < 64 * a → regionPin ins w = o w) ∧
+      ∀ d, d < 64 * b → o ((regionGates r).length - 64 * b + d) = regionPin (r.eval ins) d := by
+  intro ins
+  have hin : ∀ i, ins i < W64 := decodeWords_lt o 0 a
+  obtain ⟨⟨e, hgs, he⟩, hwf, _, hlen, _, hOut, _⟩ := regionGates_facts r hr ins hin
+  have hsat' : RowSat (rows (regionGates r)) (regionPin ins) o x y := by
+    intro row hrow
+    obtain ⟨hx, hy, heq⟩ := hsat row hrow
+    refine ⟨hx, hy, ?_⟩
+    have hrow' : row < (regionGates r).length := by simpa [rows] using hrow
+    have hget : (rows (regionGates r))[row] = gateRow (regionGates r)[row] := by simp [rows]
+    rw [hget] at heq ⊢
+    by_cases hinp : (regionGates r)[row] = .inp
+    · have hl : (gateRow (regionGates r)[row]).live = false := (row_live _).mpr hinp
+      simp only [hl, Bool.false_eq_true, ↓reduceIte] at heq ⊢
+      have hlt := inp_row_lt hgs he (by rw [List.getElem?_eq_getElem hrow', hinp])
+      rw [regionPin_decodeWords o a row hlt]
+    · simpa [live_of_ne_inp hinp] using heq
+  have heval := rowSat_eval (regionGates r) hwf (regionPin ins) o x y hsat'
+  refine ⟨hin, regionPin_decodeWords o a, fun d hd => ?_⟩
+  rw [heval _ (by omega)]
+  exact hOut d hd
 
 /-! ## Teeth -/
 
