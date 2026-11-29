@@ -21,10 +21,17 @@ abbrev OpInterp := OTName → TyProv → List HolType → Type
 def semTy (V : VarInterp) (O : OpInterp) : HolType → Type
   | .mk _ (.var n) => V n
   | .mk _ (.op name prov args) =>
-    match name.comps, prov, args with
-    | ["bool"], .undef, [] => Prop
-    | ["->"], .undef, [a, b] => semTy V O a → semTy V O b
-    | _, _, _ => O name prov args
+    -- Discriminate on the inductive shape first. A string match does not
+    -- reduce for any name other than `bool` and `->`, so the equation
+    -- compiler would not expose the `O` branch.
+    match prov, args with
+    | .undef, [] =>
+      if name.comps = ["bool"] then Prop else O name .undef []
+    | .undef, [a] => O name .undef [a]
+    | .undef, [a, b] =>
+      if name.comps = ["->"] then semTy V O a → semTy V O b else O name .undef [a, b]
+    | .undef, a :: b :: c :: rest => O name .undef (a :: b :: c :: rest)
+    | .def p vs, args => O name (.def p vs) args
 
 def boolAt (i : Nat) : HolType := .mk i (.op boolName .undef [])
 
@@ -613,5 +620,75 @@ theorem beta_id (M : Model) {Γ : List HolType} {arg : Term} {α : HolType}
   rw [envAppend_nil, envAppend_nil] at hs
   rw [hs]
   exact (envGet_proof_irrel (envWith α (denote M ρ wa) ρ) _ rfl).trans rfl
+
+/-!
+## Type substitution
+
+`substTy` re-interns, and it does not walk into a type operator's defining
+predicate. `tySubst` is that operation on kinds. `semTy` ignores identifiers,
+so the two agree as carriers. The operator interpretation receives the
+substituted argument types: leaving `O` fixed is false, and
+`tySubst_needs_op_inst` is a counterexample.
+-/
+
+def tySubst (σ : String → HolType) : HolType → HolType
+  | .mk _ (.var n) => σ n
+  | .mk i (.op name prov args) =>
+    .mk i (.op name prov (args.map (tySubst σ)))
+
+def varInst (V : VarInterp) (O : OpInterp) (σ : String → HolType) : VarInterp :=
+  fun n => semTy V O (σ n)
+
+def opInst (O : OpInterp) (σ : String → HolType) : OpInterp :=
+  fun name prov args => O name prov (args.map (tySubst σ))
+
+theorem semTy_tySubst (V : VarInterp) (O : OpInterp) (σ : String → HolType) :
+    (t : HolType) → semTy V O (tySubst σ t) = semTy (varInst V O σ) (opInst O σ) t
+  | .mk _ (.var _) => by
+    simp [tySubst, semTy, varInst]
+  | .mk _ (.op name prov args) => by
+    match prov, args with
+    | .undef, [] =>
+      by_cases h : name.comps = ["bool"]
+      · simp [tySubst, semTy, h]
+      · simp [tySubst, semTy, opInst, h]
+    | .undef, [a] =>
+      simp [tySubst, semTy, opInst]
+    | .undef, [a, b] =>
+      by_cases h : name.comps = ["->"]
+      · simp [tySubst, semTy, h, semTy_tySubst V O σ a, semTy_tySubst V O σ b]
+      · simp [tySubst, semTy, opInst, h]
+    | .undef, _ :: _ :: _ :: _ =>
+      simp [tySubst, semTy, opInst]
+    | .def _ _, _ =>
+      simp [tySubst, semTy, opInst]
+termination_by t => sizeOf t
+
+/-- `O` sees syntactic arguments. Instantiating `foo a` to `foo bool` changes
+the carrier when `O` distinguishes those arguments, so the plain `O` cannot
+stay on the right-hand side. -/
+theorem tySubst_needs_op_inst :
+    ∃ (O : OpInterp) (σ : String → HolType) (t : HolType),
+      semTy (fun _ => Unit) O (tySubst σ t) ≠
+        semTy (varInst (fun _ => Unit) O σ) O t := by
+  let foo : OTName := ⟨["foo"]⟩
+  let t : HolType := .mk 0 (.op foo .undef [.mk 1 (.var "a")])
+  let σ : String → HolType := fun n =>
+    if n = "a" then boolAt 0 else .mk 2 (.var n)
+  let O : OpInterp := fun _ _ args =>
+    match args with
+    | [.mk _ (.var "a")] => Unit
+    | _ => Empty
+  refine ⟨O, σ, t, ?_⟩
+  have hσ : σ "a" = boolAt 0 := by
+    simp [σ, boolAt]
+  have hL : semTy (fun _ => Unit) O (tySubst σ t) = Empty := by
+    simp [t, tySubst, hσ, foo, O, boolAt, List.map, semTy]
+  have hR : semTy (varInst (fun _ => Unit) O σ) O t = Unit := by
+    simp [t, foo, O, semTy]
+  rw [hL, hR]
+  intro hEq
+  have : Nonempty Empty := hEq.symm ▸ (⟨()⟩ : Nonempty Unit)
+  exact this.elim fun e => nomatch e
 
 end PanZk.HolMeta
