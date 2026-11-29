@@ -303,12 +303,145 @@ impl FastNtt {
     }
 }
 
+/// A Hankel slot matrix `M[l][w] = h_{(l + w) mod 18}` as the cyclic convolution `y = h * x~`
+/// (`x~_v = x_{-v}`), evaluated by CRT over `x^18 - 1 = Phi_1 Phi_2 Phi_3 Phi_6 Phi_9 Phi_18`: the reductions and
+/// reconstructions are additions, and the six fixed products cost `1 + 1 + 4 + 4 + 36 + 36 = 82` multiplications
+/// in place of `324`. The reconstruction's divisions by `2` and `3` are folded into the leaf matrices (Montgomery).
+#[derive(Clone)]
+struct SlotConv {
+    /// `Phi_1`, `Phi_2` (`x -/+ 1`), scaled by `1 / 18`.
+    l1: [u64; 2],
+    /// `Phi_3`, `Phi_6` (`x^2 +/- x + 1`), scaled by `1 / 18`.
+    l2: [[[u64; 2]; 2]; 2],
+    /// `Phi_9`, `Phi_18` (`x^6 +/- x^3 + 1`), scaled by `1 / 6`.
+    l6: [[[u64; 6]; 6]; 2],
+}
+
+impl SlotConv {
+    /// `mat` in canonical form (not Montgomery); panics unless it is Hankel.
+    fn new(mat: &[[u64; DEG_W]; DEG_W], p: u64, ctx: &Mont64Ctx) -> Self {
+        for l in 0..DEG_W {
+            for w in 0..DEG_W {
+                assert_eq!(mat[l][w], mat[0][(l + w) % DEG_W], "slot matrix is not Hankel");
+            }
+        }
+        let h = mat[0];
+        // `(h * x^c mod f)` coefficient `r`, `f` monic with coefficients `f[0..=d]` in `{-1, 0, 1}`.
+        let leaf = |f: &[i64], scale: u64| -> Vec<Vec<u64>> {
+            let d = f.len() - 1;
+            let reduce = |mut v: Vec<u64>| -> Vec<u64> {
+                for top in (d..v.len()).rev() {
+                    let c = v[top];
+                    v[top] = 0;
+                    for (k, &fk) in f[..d].iter().enumerate() {
+                        let pos = top - d + k;
+                        // `x^d = -sum_{k<d} f_k x^k`.
+                        v[pos] = match fk {
+                            1 => (v[pos] + p - c) % p,
+                            -1 => (v[pos] + c) % p,
+                            _ => v[pos],
+                        };
+                    }
+                }
+                v.truncate(d);
+                v
+            };
+            let hf = reduce(h.to_vec());
+            (0..d)
+                .map(|r| {
+                    (0..d)
+                        .map(|c| {
+                            let mut v = vec![0u64; 2 * d];
+                            v[c..c + d].copy_from_slice(&hf);
+                            ctx.to_mont(mulmod(reduce(v)[r], scale, p))
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let (s18, s6) = (invmod(18 % p, p), invmod(6 % p, p));
+        let m1 = [leaf(&[-1, 1], s18), leaf(&[1, 1], s18)];
+        let m2 = [leaf(&[1, 1, 1], s18), leaf(&[1, -1, 1], s18)];
+        let m6 = [leaf(&[1, 0, 0, 1, 0, 0, 1], s6), leaf(&[1, 0, 0, -1, 0, 0, 1], s6)];
+        Self {
+            l1: std::array::from_fn(|i| m1[i][0][0]),
+            l2: std::array::from_fn(|i| std::array::from_fn(|r| std::array::from_fn(|c| m2[i][r][c]))),
+            l6: std::array::from_fn(|i| std::array::from_fn(|r| std::array::from_fn(|c| m6[i][r][c]))),
+        }
+    }
+
+    /// `y_l = sum_w h_{l + w} x_w` for canonical Montgomery `x`; canonical output.
+    #[inline(always)]
+    fn apply(&self, ctx: &Mont64Ctx, p: u64, x: &[u64; DEG_W]) -> [u64; DEG_W] {
+        // `x~_v = x_{-v}`; reduce modulo `x^9 -/+ 1` (each `< 2p`).
+        let xt = |v: usize| x[(DEG_W - v) % DEG_W];
+        let a: [u64; 9] = std::array::from_fn(|k| xt(k) + xt(k + 9));
+        let b: [u64; 9] = std::array::from_fn(|k| xt(k) + p - xt(k + 9));
+        let p2 = 2 * p;
+        // `y = x^3`: modulo `y -/+ 1` (`< 6p`) and `y^2 +/- y + 1` (`< 4p`).
+        let sa: [u64; 3] = std::array::from_fn(|k| a[k] + a[k + 3] + a[k + 6]);
+        let ta: [u64; 6] = std::array::from_fn(|k| if k < 3 { a[k] + p2 - a[k + 6] } else { a[k] + p2 - a[k + 3] });
+        let sb: [u64; 3] = std::array::from_fn(|k| b[k] + p2 - b[k + 3] + b[k + 6]);
+        let tb: [u64; 6] = std::array::from_fn(|k| if k < 3 { b[k] + p2 - b[k + 6] } else { b[k] + b[k + 3] });
+        // Modulo `x -/+ 1` (`< 18p`) and `x^2 +/- x + 1` (`< 12p`).
+        let p6 = 6 * p;
+        let r1 = [sa[0] + sa[1] + sa[2], sb[0] + p6 - sb[1] + sb[2]];
+        let r2 = [[sa[0] + p6 - sa[2], sa[1] + p6 - sa[2]], [sb[0] + p6 - sb[2], sb[1] + sb[2]]];
+        // Leaf products (`<= 6 * 18p * p < p 2^64` since `p < 2^57`), canonical.
+        let red = |acc: u128| {
+            let v = ctx.redc(acc);
+            if v >= p { v - p } else { v }
+        };
+        let o1: [u64; 2] = std::array::from_fn(|i| red(self.l1[i] as u128 * r1[i] as u128));
+        let o2: [[u64; 2]; 2] = std::array::from_fn(|i| {
+            std::array::from_fn(|r| red(self.l2[i][r][0] as u128 * r2[i][0] as u128 + self.l2[i][r][1] as u128 * r2[i][1] as u128))
+        });
+        let t6 = [ta, tb];
+        let o6: [[u64; 6]; 2] = std::array::from_fn(|i| {
+            std::array::from_fn(|r| red((0..6).map(|c| self.l6[i][r][c] as u128 * t6[i][c] as u128).sum()))
+        });
+        // Reconstruct modulo `x^3 -/+ 1` (`< 6p`).
+        let s2a = o1[0] + p2 - o2[0][0] - o2[0][1];
+        let sa = [3 * o2[0][0] + s2a, 3 * o2[0][1] + s2a, s2a];
+        let s2b = o1[1] + p - o2[1][0] + o2[1][1];
+        let sb = [3 * o2[1][0] + s2b, 3 * o2[1][1] + 3 * p - s2b, s2b];
+        // Modulo `y^3 -/+ 1`, i.e. `x^9 -/+ 1` (`< 11p`).
+        let mut a = [0u64; 9];
+        let mut b = [0u64; 9];
+        for k in 0..3 {
+            let a2 = sa[k] + p2 - o6[0][k] - o6[0][k + 3];
+            a[k] = 3 * o6[0][k] + a2;
+            a[k + 3] = 3 * o6[0][k + 3] + a2;
+            a[k + 6] = a2;
+            let b2 = sb[k] + p - o6[1][k] + o6[1][k + 3];
+            b[k] = 3 * o6[1][k] + b2;
+            b[k + 3] = 3 * o6[1][k + 3] + 8 * p - b2;
+            b[k + 6] = b2;
+        }
+        // Modulo `x^18 - 1` (`< 22p`), then canonical.
+        let canon = |mut v: u64| {
+            for m in [16, 8, 4, 2, 1] {
+                if v >= m * p {
+                    v -= m * p;
+                }
+            }
+            v
+        };
+        std::array::from_fn(|l| if l < 9 { canon(a[l] + b[l]) } else { canon(a[l - 9] + 11 * p - b[l - 9]) })
+    }
+}
+
 pub struct PrimeRing {
     pub p: u64,
     pub ntt: NegacyclicNtt,
     pub fntt: FastNtt,
+    /// The slot matrices themselves (Montgomery); the transforms use [`SlotConv`], tests compare against these.
+    #[cfg_attr(not(test), allow(dead_code))]
     fwd: [[u64; DEG_W]; DEG_W],
+    #[cfg_attr(not(test), allow(dead_code))]
     inv: [[u64; DEG_W]; DEG_W],
+    fwd_conv: SlotConv,
+    inv_conv: SlotConv,
 }
 
 impl PrimeRing {
@@ -317,7 +450,8 @@ impl PrimeRing {
         let (f, i) = slot_matrices(p);
         let c = ntt.ctx;
         let fntt = FastNtt::new(&ntt);
-        Self { p, fwd: f.map(|r| r.map(|v| c.to_mont(v))), inv: i.map(|r| r.map(|v| c.to_mont(v))), ntt, fntt }
+        let (fwd_conv, inv_conv) = (SlotConv::new(&f, p, &c), SlotConv::new(&i, p, &c));
+        Self { p, fwd: f.map(|r| r.map(|v| c.to_mont(v))), inv: i.map(|r| r.map(|v| c.to_mont(v))), ntt, fntt, fwd_conv, inv_conv }
     }
 
     #[inline(always)]
@@ -354,36 +488,35 @@ impl PrimeRing {
         self.ctx().mul(a, b)
     }
 
-    /// `buf[l][p0 + k] <- sum_w mat[l][w] buf[w][p0 + k]` for `k < SLOT_BLOCK` (`18 p^2 < p 2^64`): the 18
-    /// planes of one point block are read once into `tmp` and written back in place.
+    /// `buf[l][p0 + k] <- sum_w M[l][w] buf[w][p0 + k]` for `k < len <= SLOT_BLOCK`, `M` the forward or inverse
+    /// slot matrix ([`SlotConv`]): the 18 planes of one point block are read once into `tmp` and written back
+    /// in place.
     ///
     /// # Safety
-    /// `base` points to `18 * plane` values and no other thread touches points `p0..p0 + SLOT_BLOCK` of any plane.
+    /// `base` points to `18 * plane` values and no other thread touches points `p0..p0 + len` of any plane.
     #[inline(always)]
-    unsafe fn slot_points(&self, mat: &[[u64; DEG_W]; DEG_W], base: *mut u64, plane: usize, p0: usize, len: usize) {
+    unsafe fn slot_points(&self, inverse: bool, base: *mut u64, plane: usize, p0: usize, len: usize) {
+        let conv = if inverse { &self.inv_conv } else { &self.fwd_conv };
         let mut tmp = [[0u64; SLOT_BLOCK]; DEG_W];
         for (w, tw) in tmp.iter_mut().enumerate() {
             // SAFETY: in bounds by the caller's contract; only this call accesses these points.
             tw[..len].copy_from_slice(unsafe { std::slice::from_raw_parts(base.add(w * plane + p0), len) });
         }
-        for (l, row) in mat.iter().enumerate() {
-            let mut acc = [0u128; SLOT_BLOCK];
-            for (&mw, tw) in row.iter().zip(&tmp) {
-                for (a, &x) in acc[..len].iter_mut().zip(&tw[..len]) {
-                    *a += mw as u128 * x as u128;
-                }
+        for k in 0..len {
+            let y = conv.apply(self.ctx(), self.p, &std::array::from_fn(|w| tmp[w][k]));
+            for (tw, &v) in tmp.iter_mut().zip(&y) {
+                tw[k] = v;
             }
+        }
+        for (l, tl) in tmp.iter().enumerate() {
             // SAFETY: as above.
-            let dst = unsafe { std::slice::from_raw_parts_mut(base.add(l * plane + p0), len) };
-            for (d, &a) in dst.iter_mut().zip(&acc[..len]) {
-                *d = self.ctx().redc(a);
-            }
+            unsafe { std::slice::from_raw_parts_mut(base.add(l * plane + p0), len) }.copy_from_slice(&tl[..len]);
         }
     }
 
     /// `buf[l][.] <- sum_w mat[l][w] buf[w][.]` over `18` planes of `plane` points, in place, in parallel over
     /// point blocks (each block's 18 planes are read and written once).
-    fn slot_apply(&self, mat: &[[u64; DEG_W]; DEG_W], buf: &mut [u64], plane: usize) {
+    fn slot_apply(&self, inverse: bool, buf: &mut [u64], plane: usize) {
         assert_eq!(buf.len(), DEG_W * plane);
         let base = SyncPtr(buf.as_mut_ptr());
         let per_task = SLOT_BLOCK * 16;
@@ -391,17 +524,17 @@ impl PrimeRing {
             let end = ((task + 1) * per_task).min(plane);
             for p0 in (task * per_task..end).step_by(SLOT_BLOCK) {
                 // SAFETY: tasks own disjoint point ranges; `buf` outlives the scoped workers.
-                unsafe { self.slot_points(mat, base.get(), plane, p0, SLOT_BLOCK.min(end - p0)) };
+                unsafe { self.slot_points(inverse, base.get(), plane, p0, SLOT_BLOCK.min(end - p0)) };
             }
         });
     }
 
     /// The same map on one `R` element (`plane = n`), on the calling thread.
-    fn slot_apply_block(&self, mat: &[[u64; DEG_W]; DEG_W], blk: &mut [u64], plane: usize) {
+    fn slot_apply_block(&self, inverse: bool, blk: &mut [u64], plane: usize) {
         assert_eq!(blk.len(), DEG_W * plane);
         for p0 in (0..plane).step_by(SLOT_BLOCK) {
             // SAFETY: `blk` holds `18 * plane` values and is exclusively borrowed.
-            unsafe { self.slot_points(mat, blk.as_mut_ptr(), plane, p0, SLOT_BLOCK.min(plane - p0)) };
+            unsafe { self.slot_points(inverse, blk.as_mut_ptr(), plane, p0, SLOT_BLOCK.min(plane - p0)) };
         }
     }
 
@@ -435,7 +568,7 @@ impl PrimeRing {
 
     fn fwd_block(&self, blk: &mut [u64]) {
         let n = self.ntt.n;
-        self.slot_apply_block(&self.fwd, blk, n);
+        self.slot_apply_block(false, blk, n);
         for row in blk.chunks_exact_mut(n) {
             self.fntt.forward(row);
         }
@@ -446,7 +579,7 @@ impl PrimeRing {
         for row in blk.chunks_exact_mut(n) {
             self.fntt.inverse(row);
         }
-        self.slot_apply_block(&self.inv, blk, n);
+        self.slot_apply_block(true, blk, n);
     }
 }
 
@@ -576,7 +709,7 @@ impl C127Ring {
 
     pub fn fwd_r2(&self, j: usize, buf: &mut Vec<u64>) {
         let pr = &self.pr[j];
-        pr.slot_apply(&pr.fwd, buf, self.n * self.n);
+        pr.slot_apply(false, buf, self.n * self.n);
         pr.ntt_rows(buf, false);
         pr.ntt_cols(buf, false);
     }
@@ -585,7 +718,7 @@ impl C127Ring {
         let pr = &self.pr[j];
         pr.ntt_cols(buf, true);
         pr.ntt_rows(buf, true);
-        pr.slot_apply(&pr.inv, buf, self.n * self.n);
+        pr.slot_apply(true, buf, self.n * self.n);
     }
 
     pub fn fwd(&self, j: usize, shape: Shape, buf: &mut Vec<u64>) {
@@ -2455,6 +2588,30 @@ mod tests {
         }
     }
 
+    /// The slot transform on one `R` element as 18 lazy `u128` MACs per output over a point block (the
+    /// kernel before [`SlotConv`]), for timing.
+    fn slot_block_by_matrix(pr: &PrimeRing, mat: &[[u64; DEG_W]; DEG_W], blk: &mut [u64], plane: usize) {
+        for p0 in (0..plane).step_by(SLOT_BLOCK) {
+            let len = SLOT_BLOCK.min(plane - p0);
+            let tmp: [[u64; SLOT_BLOCK]; DEG_W] = std::array::from_fn(|w| {
+                let mut t = [0u64; SLOT_BLOCK];
+                t[..len].copy_from_slice(&blk[w * plane + p0..w * plane + p0 + len]);
+                t
+            });
+            for (l, row) in mat.iter().enumerate() {
+                let mut acc = [0u128; SLOT_BLOCK];
+                for (&mw, tw) in row.iter().zip(&tmp) {
+                    for (a, &x) in acc[..len].iter_mut().zip(&tw[..len]) {
+                        *a += mw as u128 * x as u128;
+                    }
+                }
+                for (d, &a) in blk[l * plane + p0..l * plane + p0 + len].iter_mut().zip(&acc[..len]) {
+                    *d = pr.ctx().redc(a);
+                }
+            }
+        }
+    }
+
     #[test]
     fn slot_transform_matches_the_matrix_product() {
         let ring = C127Ring::new(64);
@@ -2463,13 +2620,13 @@ mod tests {
             let mut st = stream(ds::KEYGEN, &[7u8; 32], b"slot-test", &[j as u64]);
             let mut v = vec![0u64; ring.r2len()];
             ring.uniform(&mut st, j, &mut v);
-            for mat in [&pr.fwd, &pr.inv] {
+            for (inverse, mat) in [(false, &pr.fwd), (true, &pr.inv)] {
                 let (mut got, mut want) = (v.clone(), v.clone());
-                pr.slot_apply(mat, &mut got, n * n);
+                pr.slot_apply(inverse, &mut got, n * n);
                 slot_apply_by_plane(pr, mat, &mut want, n * n);
                 assert_eq!(got, want, "prime {j}");
                 let mut blk = v[..ring.rlen()].to_vec();
-                pr.slot_apply_block(mat, &mut blk, n);
+                pr.slot_apply_block(inverse, &mut blk, n);
                 let mut wb = v[..ring.rlen()].to_vec();
                 slot_apply_by_plane(pr, mat, &mut wb, n);
                 assert_eq!(blk, wb, "prime {j} (R)");
@@ -2516,9 +2673,15 @@ mod tests {
         let mut v = tc.c[2][0].clone();
         let t_inv = best(&mut || ring.inv_r2(0, &mut v));
         let t_fwd = best(&mut || ring.fwd_r2(0, &mut v));
-        let t_slot = best(&mut || ring.pr[0].slot_apply(&ring.pr[0].fwd, &mut v, n * n));
+        let t_slot = best(&mut || ring.pr[0].slot_apply(false, &mut v, n * n));
         let t_slot_ref = best(&mut || slot_apply_by_plane(&ring.pr[0], &ring.pr[0].fwd, &mut v, n * n));
         let t_rows = best(&mut || ring.pr[0].ntt_rows(&mut v, false));
+        // One thread, 512 `R` elements: the CRT convolution against 18 MACs per output.
+        let mut blk = v[..512 * ring.rlen()].to_vec();
+        let t_conv1 = best(&mut || blk.chunks_exact_mut(ring.rlen()).for_each(|b| ring.pr[0].slot_apply_block(false, b, n)));
+        let t_mat1 = best(&mut || {
+            blk.chunks_exact_mut(ring.rlen()).for_each(|b| slot_block_by_matrix(&ring.pr[0], &ring.pr[0].fwd, b, n))
+        });
         let t_cols = best(&mut || ring.pr[0].ntt_cols(&mut v, false));
         let mut a = vec![0u64; ring.r2len()];
         let rp = (4096 / n).max(1);
@@ -2555,6 +2718,7 @@ mod tests {
         fhe.ks_acc_r2key(&d2, fhe.keys.k_z.as_ref().unwrap(), &mut u);
         let t_down = best(&mut || drop(fhe.mod_down_pair(u.clone(), Shape::R2)));
         let t_relin = best(&mut || drop(fhe.relin_accumulate(&tc.c[2], &tc.c[3])));
+        println!("one thread, 512 R elements: slot conv {t_conv1:.1} ms, 18-MAC matrix {t_mat1:.1} ms");
         println!(
             "n={n} threads={}: inv_r2 {t_inv:.1} fwd_r2 {t_fwd:.1} (slot {t_slot:.1}, by plane {t_slot_ref:.1}, rows {t_rows:.1} cols {t_cols:.1}) | \
              xof a (1 of 6 digit-prime rows) {t_xof:.1}, bytewise {t_xof_bytes:.1} | mod_up {t_modup:.1} | \
