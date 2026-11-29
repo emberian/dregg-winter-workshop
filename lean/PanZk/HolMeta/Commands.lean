@@ -131,12 +131,12 @@ theorem runCmd_inv {cmd : String} {s s' : Store} (hi : Inv s)
     obtain ⟨n, s₂, hi₂, g₂, k₂⟩ := pop_name hi₁ k₁
     obtain ⟨⟨prov, th, tag⟩, s₃, hr, k₃⟩ := bind_ok k₂
     have ht₂ := ht.grow g₂
-    obtain ⟨hs₃, e₃, hprov, hth⟩ := ruleDefineConst_rel hi₂.ok ht₂ hr
+    obtain ⟨hs₃, e₃, hprov, hwf, hth⟩ := ruleDefineConst_rel hi₂.ok ht₂ hr
     dsimp only at k₃ hprov hth
     subst hprov
     obtain ⟨u, s₄, hp₁, hp₂⟩ := bind_ok k₃
     obtain ⟨hi₄, g₄⟩ := push_inv (o := .const n (.def t)) (inv_ext hi₂ hs₃ e₃)
-      (e₃.tm _ ht₂.1) hp₁
+      ⟨e₃.tm _ ht₂.1, hwf⟩ hp₁
     exact (push_inv (o := .thm th) hi₄ (hth.grow g₄) hp₂).1
   · -- defineConstList
     obtain ⟨th, s₁, hi₁, g₁, hth, k₁⟩ := pop_thm hi h
