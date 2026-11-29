@@ -1,73 +1,27 @@
-//! Sumcheck for `sum_x f(T_0(x), ..., T_{k-1}(x))` over multilinear tables `T_i`, `f` of
-//! total degree `degree`. Variable 0 is bound first (adjacent pairs fold). A round message is
+//! The proof-stream channel of [`dsig_field::sumcheck`] for `sum_x f(T_0(x), ..., T_{k-1}(x))`,
+//! `f` of total degree `degree`. Variable 0 is bound first (adjacent pairs fold). A round message is
 //! `p(0), p(2), ..., p(degree)`; the verifier derives `p(1) = claim - p(0)`.
 
 use crate::proof::{Reader, Writer};
 use crate::verifier::VerifyError;
-use dsig_field::{Ext5, Transcript, par, poly};
+use dsig_field::sumcheck::{prove_multivariate_with, reduce_round};
+use dsig_field::{Ext5, Transcript};
 
 const LABEL: &[u8] = b"dsig-piop/sumcheck";
 
-struct Scratch {
-    acc: Vec<Ext5>,
-    cur: Vec<Ext5>,
-    step: Vec<Ext5>,
-}
-
-/// Run the prover; returns the challenge point and the tables' values at it.
+/// Run the prover, writing every round to `w`; returns the challenge point and the tables'
+/// values at it.
 pub(crate) fn prove(
-    mut tables: Vec<Vec<Ext5>>,
+    tables: Vec<Vec<Ext5>>,
     degree: usize,
     f: impl Fn(&[Ext5]) -> Ext5 + Sync,
     w: &mut Writer,
     t: &mut Transcript,
 ) -> (Vec<Ext5>, Vec<Ext5>) {
-    assert!(degree >= 1 && !tables.is_empty());
-    let k = tables.len();
-    let rounds = tables[0].len().trailing_zeros() as usize;
-    assert!(tables.iter().all(|tab| tab.len() == 1 << rounds));
-    let mut point = Vec::with_capacity(rounds);
-    for _ in 0..rounds {
-        let half = tables[0].len() / 2;
-        let tabs = &tables;
-        let evals = par::fold_range(
-            half,
-            512,
-            || Scratch { acc: vec![Ext5::ZERO; degree + 1], cur: vec![Ext5::ZERO; k], step: vec![Ext5::ZERO; k] },
-            |mut s, j| {
-                for (i, tab) in tabs.iter().enumerate() {
-                    s.cur[i] = tab[2 * j];
-                    s.step[i] = tab[2 * j + 1] - tab[2 * j];
-                }
-                for x in 0..=degree {
-                    if x != 1 {
-                        s.acc[x] += f(&s.cur);
-                    }
-                    for i in 0..k {
-                        s.cur[i] += s.step[i];
-                    }
-                }
-                s
-            },
-            |mut a, b| {
-                for (x, y) in a.acc.iter_mut().zip(b.acc) {
-                    *x += y;
-                }
-                a
-            },
-        )
-        .acc;
-        let mut msg = Vec::with_capacity(degree);
-        msg.push(evals[0]);
-        msg.extend_from_slice(&evals[2..]);
-        w.exts(t, LABEL, &msg);
-        let r = t.challenge_ext();
-        for tab in tables.iter_mut() {
-            *tab = poly::fold(tab, r);
-        }
-        point.push(r);
-    }
-    (point, tables.iter().map(|tab| tab[0]).collect())
+    prove_multivariate_with(tables, degree, f, |msg| {
+        w.exts(t, LABEL, msg);
+        t.challenge_ext()
+    })
 }
 
 /// Replay `rounds` rounds against `claim`; returns the point and the reduced claim.
@@ -78,15 +32,12 @@ pub(crate) fn verify(
     r: &mut Reader,
     t: &mut Transcript,
 ) -> Result<(Vec<Ext5>, Ext5), VerifyError> {
+    assert!(degree >= 1, "a sumcheck round has degree at least 1");
     let mut point = Vec::with_capacity(rounds);
     for _ in 0..rounds {
         let msg = r.exts(t, LABEL, degree)?;
-        let mut evals = Vec::with_capacity(degree + 1);
-        evals.push(msg[0]);
-        evals.push(claim - msg[0]);
-        evals.extend_from_slice(&msg[1..]);
         let c = t.challenge_ext();
-        claim = poly::interpolate_at(&evals, c);
+        claim = reduce_round(claim, &msg, degree, c).expect("Reader::exts returned `degree` values");
         point.push(c);
     }
     Ok((point, claim))
@@ -95,6 +46,7 @@ pub(crate) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_field::poly;
     use dsig_field::rng::SplitMix64;
 
     fn product(v: &[Ext5]) -> Ext5 {
@@ -127,3 +79,4 @@ mod tests {
         assert_ne!(bad, product(&finals));
     }
 }
+
