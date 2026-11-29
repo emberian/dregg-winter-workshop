@@ -354,20 +354,24 @@ def orBody (p q r : Term) : Term := impT (impT p r) (impT (impT q r) r)
 /-- The variable `p ∨ q` quantifies over, fresh for both. -/
 def orVar (p q : Term) : OTName := freshFor [p, q]
 
+/-- `∀r. (p ⇒ r) ⇒ ((q ⇒ r) ⇒ r)`, quantifying over the variable `n`. -/
+noncomputable def orTn (p q : Term) (n : OTName) : Term :=
+  forallE bTy (closeFv 0 n bTy (orBody p q (bVar n)))
+
 /-- `p ∨ q` is `∀r. (p ⇒ r) ⇒ ((q ⇒ r) ⇒ r)`. -/
-noncomputable def orT (p q : Term) : Term :=
-  forallE bTy (closeFv 0 (orVar p q) bTy (orBody p q (bVar (orVar p q))))
+noncomputable def orT (p q : Term) : Term := orTn p q (orVar p q)
 
 def wtOrBody {p q r : Term} (wp : Wt [] p bTy) (wq : Wt [] q bTy) (wr : Wt [] r bTy) :
     Wt [] (orBody p q r) bTy :=
   wtImpT (wtImpT wp wr) (wtImpT (wtImpT wq wr) wr)
 
-noncomputable def wtOrInner {p q : Term} (wp : Wt [] p bTy) (wq : Wt [] q bTy) :
-    Wt [bTy] (closeFv 0 (orVar p q) bTy (orBody p q (bVar (orVar p q)))) bTy :=
-  closeWt (orVar p q) bTy (Γ := []) (wtOrBody wp wq (Wt.fvar [] _ _ 0))
+noncomputable def wtOrInnerN {p q : Term} (n : OTName) (wp : Wt [] p bTy) (wq : Wt [] q bTy) :
+    Wt [bTy] (closeFv 0 n bTy (orBody p q (bVar n))) bTy :=
+  closeWt n bTy (Γ := []) (wtOrBody wp wq (Wt.fvar [] _ _ 0))
 
-noncomputable def wtOrT {p q : Term} (wp : Wt [] p bTy) (wq : Wt [] q bTy) : Wt [] (orT p q) bTy :=
-  wtForallE (wtOrInner wp wq)
+noncomputable def wtOrTn {p q : Term} (n : OTName) (wp : Wt [] p bTy) (wq : Wt [] q bTy) :
+    Wt [] (orTn p q n) bTy :=
+  wtForallE (wtOrInnerN n wp wq)
 
 theorem fvRepl_orBody {n : OTName} {a p q : Term} (hp : fvFree n bTy p) (hq : fvFree n bTy q) :
     fvRepl n bTy a (orBody p q (bVar n)) = orBody p q a := by
@@ -376,22 +380,23 @@ theorem fvRepl_orBody {n : OTName} {a p q : Term} (hp : fvFree n bTy p) (hq : fv
   simp [orBody, impT, andT, apply2, semEqTerm, mkAbsT, mkAppT, bVar, fvRepl, fvRepl_free p hp,
     fvRepl_free q hq, hT]
 
-theorem orT_open {p q a : Term} (wp : Wt [] p bTy) (wq : Wt [] q bTy) (ha : lcAt 0 a = true) :
-    termSubst 0 a (closeFv 0 (orVar p q) bTy (orBody p q (bVar (orVar p q)))) = orBody p q a := by
-  rw [open_close ha (orBody p q (bVar (orVar p q))) 0
-    (wt_lc (wtOrBody wp wq (Wt.fvar [] (orVar p q) bTy 0)))]
-  exact fvRepl_orBody (freshFor_fresh (by simp) _) (freshFor_fresh (by simp) _)
+theorem orTn_open {p q a : Term} {n : OTName} (wp : Wt [] p bTy) (wq : Wt [] q bTy)
+    (hp : fvFree n bTy p) (hq : fvFree n bTy q) (ha : lcAt 0 a = true) :
+    termSubst 0 a (closeFv 0 n bTy (orBody p q (bVar n))) = orBody p q a := by
+  rw [open_close ha (orBody p q (bVar n)) 0 (wt_lc (wtOrBody wp wq (Wt.fvar [] n bTy 0)))]
+  exact fvRepl_orBody hp hq
 
 section Or
 
 variable {axs : List (List Term × Term)} {H : Term → Prop}
 
 /-- ∨-elimination. -/
-theorem proves_or_elim {p q c : Term} (wp : Wt [] p bTy) (wq : Wt [] q bTy) (wc : Wt [] c bTy)
-    (h : Proves axs H (orT p q)) (hp : Proves axs (fun x => H x ∨ x = p) c)
+theorem proves_or_elim {p q c : Term} {n : OTName} (wp : Wt [] p bTy) (wq : Wt [] q bTy)
+    (wc : Wt [] c bTy) (hpn : fvFree n bTy p) (hqn : fvFree n bTy q)
+    (h : Proves axs H (orTn p q n)) (hp : Proves axs (fun x => H x ∨ x = p) c)
     (hq : Proves axs (fun x => H x ∨ x = q) c) : Proves axs H c := by
-  have h₁ := proves_forall_elim (wtOrInner wp wq) wc h
-  rw [orT_open wp wq (wt_lc wc)] at h₁
+  have h₁ := proves_forall_elim (wtOrInnerN n wp wq) wc h
+  rw [orTn_open wp wq hpn hqn (wt_lc wc)] at h₁
   have h₂ := proves_imp_elim (wtImpT wp wc) (wtImpT (wtImpT wq wc) wc) h₁
     (proves_imp_intro wp wc hp)
   exact proves_imp_elim (wtImpT wq wc) wc h₂ (proves_imp_intro wq wc hq)
@@ -413,11 +418,12 @@ theorem idZero_orBody {p q r : Term} (hp : IdZero p) (hq : IdZero q) (hr : IdZer
   simp [orBody, impT, andT, apply2, semEqTerm, mkAbsT, mkAppT, IdZero, hp, hq, hr, idZero_tmT]
 
 /-- ∨-introduction from either side, for identifier-free disjuncts. -/
-theorem proves_or_intro {p q d : Term} (wp : Wt [] p bTy) (wq : Wt [] q bTy)
+theorem proves_or_intro {p q d : Term} {n : OTName} (wp : Wt [] p bTy) (wq : Wt [] q bTy)
+    (hpn : fvFree n bTy p) (hqn : fvFree n bTy q)
     (hzp : IdZero p) (hzq : IdZero q) (hd : d = p ∨ d = q) (h : Proves axs H d) :
-    Proves axs H (orT p q) := by
+    Proves axs H (orTn p q n) := by
   obtain ⟨hs, hhs, dd⟩ := h
-  let body := closeFv 0 (orVar p q) bTy (orBody p q (bVar (orVar p q)))
+  let body := closeFv 0 n bTy (orBody p q (bVar n))
   let c := freshFor (body :: hs)
   have hbody : IdZero body := idZero_closeFv _ 0 (idZero_orBody hzp hzq rfl)
   have hc : Wt [] (bVar c) bTy := Wt.fvar [] _ _ 0
@@ -429,11 +435,11 @@ theorem proves_or_intro {p q d : Term} (wp : Wt [] p bTy) (wq : Wt [] q bTy)
         ⟨hs, fun x hx => Or.inl (Or.inl hx), dd⟩
     · exact proves_imp_elim wq hc (proves_assume ⟨wtImpT wq hc⟩ (Or.inr rfl))
         ⟨hs, fun x hx => Or.inl (Or.inl hx), dd⟩
-  have hall : Proves axs (fun x => x ∈ hs) (orT p q) := by
-    refine proves_forall_intro (wtOrInner wp wq) hbody c
+  have hall : Proves axs (fun x => x ∈ hs) (orTn p q n) := by
+    refine proves_forall_intro (wtOrInnerN n wp wq) hbody c
       (fun x hx => freshFor_fresh (List.mem_cons_of_mem _ hx) _)
       (freshFor_fresh List.mem_cons_self _) ?_
-    rw [orT_open wp wq rfl]
+    rw [orTn_open wp wq hpn hqn rfl]
     exact hinner
   exact hall.mono fun x hx => hhs x hx
 
