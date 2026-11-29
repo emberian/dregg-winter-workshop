@@ -177,8 +177,10 @@ fn horner(v: &[u64], z: u64) -> u64 {
 /// The evaluator pair's one-hot residual `rho (A_0^2 - B_0 + nu (C_0 - 1))` for one scalar gate, where
 /// `A_0 = sum_i u_i chi^i`, `B_0 = sum_i u_i chi^{2i}`, `C_0 = sum_i u_i` and `u = vec_a + vec_b`. It is zero iff
 /// (up to the challenge) `u` is a unit vector: two non-zero entries leave `A_0^2 - B_0` a non-zero polynomial
-/// of degree `<= 2K - 2` in `chi`, one entry `c != 1` leaves `(c^2 - c) chi^{2 alpha}` or `nu (c - 1)`
-/// (`one_hot_sketch_soundness` in `lean/Hfhss/VectorSplineAndOneHot.lean`).
+/// of degree `<= 2K - 2` in `chi`, one entry `c != 1` leaves `(c^2 - c) chi^{2 alpha}` or `nu (c - 1)`.
+/// A non-unit `u` passes for at most `(2K - 1) p61` of the `p61^2` pairs `(chi, nu)`
+/// (`scalar_one_hot_sound` in `lean/Hfhss/ScalarOneHot.lean`; `K = 4096`: `<= 8191 / p61 < 2^-47`), plus `1/p61`
+/// for the `rho` batching.
 ///
 /// `chi, nu, rho` are hashed from the pair seed, the gate index and both keys' correction words, so the dealer
 /// has fixed the keys before they exist. `tw = (x, s_x, s_xx)` is the dealer's sharing of `(x, x^2)` (uniform

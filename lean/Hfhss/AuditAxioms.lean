@@ -10,6 +10,7 @@ import Hfhss.ReceiverRerandomisation
 import Hfhss.ActiveFhe
 import Hfhss.ValidationLiftAndRounding
 import Hfhss.SettlementSoundness
+import Hfhss.ScalarOneHot
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -671,3 +672,21 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.DarkPouw.Settlement.tooth_range_check_needed' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.DarkPouw.Settlement.tooth_range_check_needed
+
+-- ScalarOneHot: the scalar DPF spline gates' one-hot check over its challenge pair
+
+/-- info: 'Hfhss.FinFieldSpec.scalar_one_hot_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.FinFieldSpec.scalar_one_hot_sound
+
+/-- info: 'Hfhss.FinFieldSpec.scalar_one_hot_complete' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.FinFieldSpec.scalar_one_hot_complete
+
+/-- info: 'Hfhss.VectorSpline.scalar_one_hot_sound_fp61_k4096' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.VectorSpline.scalar_one_hot_sound_fp61_k4096
+
+/-- info: 'Hfhss.VectorSpline.tooth_scalar_residual_blend' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.VectorSpline.tooth_scalar_residual_blend
