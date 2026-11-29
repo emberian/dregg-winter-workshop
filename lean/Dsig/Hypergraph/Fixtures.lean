@@ -7,10 +7,10 @@ import Dsig.Hypergraph.Encode
 * `SplitMix64` and the builder monad `Bld` mirror Rust `dsig_field::rng::SplitMix64` and
   `open_hypergraph::Builder` call for call: wire ids are allocated in the same order, every
   edge's targets are fresh wires, payload offsets are placed by `Net.toHg` as `edge_into` places
-  them. `randomCircuit` and `layeredCircuit` are the generators of
-  `crates/dsig-hypergraph/tests/common/mod.rs` with the same draws in the same order, so the same
-  seed gives the same hypergraph byte for byte (`tests/hypergraph_kat.rs` checks the canonical
-  bytes against the Rust builders while those still exist).
+  them. `randomCircuit` and `layeredCircuit` replace the generators of the former
+  `crates/dsig-hypergraph/tests/common/mod.rs` with the same draws in the same order; the same
+  seed gave the same hypergraph, checked byte for byte against the Rust builders before they
+  were deleted.
 * `recurrenceNet` is `S_t = alpha S_{t-1} + u_t k_t^T` (with readouts `o_t = S_t q_t`) written
   as an explicit netlist in the Rust builder's wire order; `recurrence_step` and
   `recurrence_readout` state what every edge computes, `recurrence_init` that `S_{-1} = 0`.

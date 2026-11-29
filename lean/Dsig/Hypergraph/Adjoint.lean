@@ -12,10 +12,12 @@ transposed Jacobian.
   a lookup target's tangent is `0` (Rust `jvp`: `Index` wires carry no tangent).
 * `revEdges es v a`: cotangents, last edge first; an edge reads the cotangents of its targets,
   clears them, and adds `c g` (linear) or `c v_b g`, `c v_a g` (bilinear) to its sources.
-* `pair_jvp_eq_pair_rev`: `⟨a, jvp t⟩ = ⟨rev a, t⟩` on every wire, for every edge list whose
-  edges read only earlier wires (`orderedFrom`) and stay below `n`.
-* `rev_is_transposed_jacobian`: for a netlist with shaped edges, scatter `q` on the outputs and read the
-  reverse pass on the inputs; that is `Jᵀ q`: `Σ_k q_k (J dx)_k = Σ_i (Jᵀ q)_i dx_i` for every `dx`.
+* `pair_jvp_eq_pair_rev`: `⟨a, jvp t⟩ = ⟨rev a, t⟩` on every wire `< n`, for every edge list
+  whose edges are `EdgeShaped` (distinct targets, wires `< n`, the arity of their op).
+* `rev_is_transposed_jacobian`: for a netlist with shaped edges, scatter `q` on the outputs and
+  read the reverse pass on the inputs; that is `Jᵀ q`: `Σ_k q_k (J dx)_k = Σ_i (Jᵀ q)_i dx_i`
+  for every `dx`. As in Rust, an `Index` input carries no tangent (`jvp`) and contributes no
+  cotangent (`to_optic` sends it the zero wire): `dx` passes through `fieldMask`.
 
 This is the semantics `to_optic` (Rust `optic_adjoint.rs`) has to realise as a hypergraph. Not
 here: the `rev` hypergraph itself and the proof that evaluating it gives `revEdges` (the rest of
@@ -356,11 +358,18 @@ theorem pair_zero_left (n : Nat) (t : Assign) : pair n (fun _ => Fp61.zero) t = 
 theorem pair_zero_right (n : Nat) (a : Assign) : pair n a (fun _ => Fp61.zero) = Fp61.zero :=
   rsum_eq_zero n _ (fun _ _ => by simp)
 
+/-- `dx` with the entries of `Index` inputs (and of input ids past the sort list) set to `0`:
+Rust `jvp` writes a direction only on `Field` inputs. No operation targets an `Index` wire, so
+this is every wire without a tangent. -/
+def fieldMask (net : Net) (dx : List Fp61) : List Fp61 :=
+  List.zipWith (fun w x => if net.wires.getD w .index = .field then x else Fp61.zero) net.inputs dx
+
 /-- **The reverse pass computes `Jᵀ q`.** For a netlist whose edges are shaped (`EdgeShaped`)
 and whose inputs are distinct wires `< nw`, at any primal assignment `v`, any output cotangent
 `q` and any input direction `dx`: `Σ_k q_k (J dx)[out_k] = Σ_i (Jᵀ q)[in_i] dx_i`, where `J dx`
 is the forward tangent from `dx` on the inputs and `Jᵀ q` the reverse cotangent from `q`
-scattered on the outputs (entries of `q` past the outputs are ignored by the `zip`). The identity
+scattered on the outputs (the `zip` pairs `q` with the outputs entry by entry; a `q` of another
+length pairs the common prefix). The identity
 needs no order on the edges; that `J` is the Jacobian of the evaluated function is where order
 enters: on an ordered netlist (`Net.ordered`, which the loader enforces) `jvpEdges` runs the
 product rule along the evaluation order. -/
@@ -369,13 +378,14 @@ theorem rev_is_transposed_jacobian (net : Net) (nw : Nat) (v : Assign) (q dx : L
     (hin : net.inputs.Nodup) (hinlt : ∀ w ∈ net.inputs, w < nw) (houtlt : ∀ w ∈ net.outputs, w < nw)
     (hed : ∀ ed ∈ net.edges, EdgeShaped nw ed) :
     lsum ((net.outputs.zip q).map fun wq =>
-        Fp61.mul wq.2 (jvpEdges net.edges v (writeAll (fun _ => Fp61.zero) net.inputs dx) wq.1)) =
+        Fp61.mul wq.2 (jvpEdges net.edges v (writeAll (fun _ => Fp61.zero) net.inputs (fieldMask net dx)) wq.1)) =
       lsum (List.zipWith (fun w x => Fp61.mul (revEdges net.edges v (scatter net.outputs q) w) x)
-        net.inputs dx) := by
+        net.inputs (fieldMask net dx)) := by
+  have hm : (fieldMask net dx).length = net.inputs.length := by simp [fieldMask, hdx]
   have h1 := pair_jvp_eq_pair_rev nw v net.edges (scatter net.outputs q)
-    (writeAll (fun _ => Fp61.zero) net.inputs dx) hed
+    (writeAll (fun _ => Fp61.zero) net.inputs (fieldMask net dx)) hed
   have hzip : ∀ wq ∈ net.outputs.zip q, wq.1 < nw := fun wq hwq => houtlt _ (List.of_mem_zip hwq).1
-  rw [pair_writeAll nw _ _ net.inputs dx hin hdx hinlt, pair_zero_right, fzero_add] at h1
+  rw [pair_writeAll nw _ _ net.inputs _ hin hm hinlt, pair_zero_right, fzero_add] at h1
   rw [← h1, scatter, pair_scatter_aux nw _ _ _ hzip, pair_zero_left, fzero_add]
 
 /-! ## Teeth -/
@@ -393,5 +403,10 @@ example :
     let ed : Edge := ⟨.mul, [], [0, 1], [2]⟩
     let v : Assign := fun w => if w = 0 then Fp61.ofNat 2 else if w = 1 then Fp61.ofNat 3 else Fp61.ofNat 6
     jvpEdges [ed] v (writeAll (fun _ => Fp61.zero) [0, 1] [Fp61.one, Fp61.zero]) 2 = Fp61.ofNat 3 := by decide
+
+/-- An `Index` input that is also an output has no tangent: the masked direction is `0` (an
+unmasked `J` would be the identity there, where Rust's is `0`). -/
+example : fieldMask ⟨[.index, .field], [], [0, 1], [0, 1]⟩ [Fp61.one, Fp61.one] = [Fp61.zero, Fp61.one] := by
+  decide
 
 end Dsig.Hypergraph
