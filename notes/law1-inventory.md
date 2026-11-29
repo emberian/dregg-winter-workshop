@@ -56,6 +56,28 @@ any one relation can move. M7-M16 share another: the hypergraph provers consume 
 `OpenHypergraph` value built in Rust; the move is a Lean emitter for that IR plus a pinned loader,
 after which the builders become Lean programs.
 
+State of M7-M16. The IR, its relation, the evaluator theorems, the wire form, the pinned loader
+and the KAT exist (M7 foundation); the shared test circuits are fixtures (M16, part); the reverse
+pass is proved to be the transposed Jacobian at the level of semantics (M8 core). The remaining
+order, each step unblocking the next:
+1. M8: a Lean `toOptic` that lays `revEdges` out as a hypergraph, with the proof that evaluating
+   its `rev` gives `revEdges` on the inputs; emit the optic of every circuit `to_optic` is called
+   on; delete the Rust `to_optic`.
+2. M13: Lean `splice` (the relation of the spliced netlist is the part's relation under the
+   wire map) and `trainingStep`, with the theorem that its outputs are `y`, `L`, `Jᵀ (y - t)`
+   split into `g_W, g_x`, and `W - eta g_W`, from step 1. The LoRA blocks of the tests and the
+   bench are built on `TernaryGroupMatrix::sample_bonsai_layer` bases, which are data and must be
+   emitted from the same generator.
+3. M14: `chain_step` is step 2 plus `W' - W_next`.
+4. M12: `construct_hadamard_hypergraph` as a Lean generator, with the theorem that it computes
+   `inv_s H_k (signs * x)` against `Dsig.Category.HypergraphOptic.hadamard`; the bonsai trit
+   zerocheck is prover arithmetic (like M17) and needs its own treatment.
+5. M15: a Lean extraction from the terms of `Dsig/Compiler/SlottedEgraph.lean` to a `Net`.
+6. M9-M11: the `.hex` and Pancake front ends in Lean.
+When all have moved, `Builder` and the public fields of `OpenHypergraph` go, and
+`open_hypergraph.rs` with `open_hypergraph/loader.rs` becomes an IR home under the `IR_HOME`
+rules.
+
 ## EXEMPT
 
 | file | what | why it is not authoring |

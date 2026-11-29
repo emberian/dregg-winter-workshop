@@ -14,7 +14,7 @@ transposed Jacobian.
   clears them, and adds `c g` (linear) or `c v_b g`, `c v_a g` (bilinear) to its sources.
 * `pair_jvp_eq_pair_rev`: `⟨a, jvp t⟩ = ⟨rev a, t⟩` on every wire, for every edge list whose
   edges read only earlier wires (`orderedFrom`) and stay below `n`.
-* `rev_is_transposed_jacobian`: for an ordered netlist, scatter `q` on the outputs and read the
+* `rev_is_transposed_jacobian`: for a netlist with shaped edges, scatter `q` on the outputs and read the
   reverse pass on the inputs; that is `Jᵀ q`: `Σ_k q_k (J dx)_k = Σ_i (Jᵀ q)_i dx_i` for every `dx`.
 
 This is the semantics `to_optic` (Rust `optic_adjoint.rs`) has to realise as a hypergraph. Not
@@ -319,7 +319,7 @@ theorem pair_tanEdge (n : Nat) (ed : Edge) (v a t : Assign) (hnd : ed.tgts.Nodup
 /-! ## Edge lists, and the transposed Jacobian -/
 
 /-- What the adjoint identity needs of each edge: distinct targets, wires below `n`, and the
-arity of its operation. `Hg.wf` implies it for the edges of a well-formed graph. -/
+arity of its operation. `Hg.wf` gives the bounds and arities, `Hg.ordered` the distinct targets. -/
 def EdgeShaped (n : Nat) (ed : Edge) : Prop :=
   ed.tgts.Nodup ∧ (∀ w ∈ ed.srcs, w < n) ∧ (∀ w ∈ ed.tgts, w < n) ∧
   (ed.op.lookupLen? = none → ed.srcs.length = ed.op.arity.1 ∧ ed.tgts.length = ed.op.arity.2)
@@ -360,7 +360,10 @@ theorem pair_zero_right (n : Nat) (a : Assign) : pair n a (fun _ => Fp61.zero) =
 and whose inputs are distinct wires `< nw`, at any primal assignment `v`, any output cotangent
 `q` and any input direction `dx`: `Σ_k q_k (J dx)[out_k] = Σ_i (Jᵀ q)[in_i] dx_i`, where `J dx`
 is the forward tangent from `dx` on the inputs and `Jᵀ q` the reverse cotangent from `q`
-scattered on the outputs. -/
+scattered on the outputs (entries of `q` past the outputs are ignored by the `zip`). The identity
+needs no order on the edges; that `J` is the Jacobian of the evaluated function is where order
+enters: on an ordered netlist (`Net.ordered`, which the loader enforces) `jvpEdges` runs the
+product rule along the evaluation order. -/
 theorem rev_is_transposed_jacobian (net : Net) (nw : Nat) (v : Assign) (q dx : List Fp61)
     (hdx : dx.length = net.inputs.length)
     (hin : net.inputs.Nodup) (hinlt : ∀ w ∈ net.inputs, w < nw) (houtlt : ∀ w ∈ net.outputs, w < nw)
