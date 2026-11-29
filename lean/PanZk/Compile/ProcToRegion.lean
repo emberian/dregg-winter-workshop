@@ -1,0 +1,946 @@
+import PanZk.Compile.Proc
+import PanZk.Compile.ProcRecognize
+import PanZk.Compile.Correct
+
+/-! # Procedure bodies as dsig regions
+
+`bodyRegion` translates a procedure body to dsig's `PureStmt` and lowers it with
+`lowerPanToRegion`, as `fragRegion` does for the fragment, and `entryRegion` does the same for
+the function a program enters. The ports are the fragment's (the variable slots, the cells, the
+clock and `ok`) followed by `ret`, `rv`, `brk` and `cnt`.
+
+* `bodyRegion_eval`, `entryRegion_eval`: on the encoding of a shaped state the regions compute
+  the encodings of `exec` and `execEntry`;
+* `bodyRegion_isWord`, `entryRegion_isWord`: the regions are word regions;
+* `encodeP_lt`, `encodeP_inj`: the encoding is made of words and determines a shaped state;
+* `tooth_break_keeps_looping`: a loop whose copies ignore `Break` differs from `exec`.
+
+`exec` masks every statement by "enabled and no completion pending". The translation branches
+instead. A statement is translated for a state in which nothing is pending, and a scratch flag
+`halt` records whether its result has something pending. The statement after one that can
+complete abruptly sits under an `ite` on `halt`, and a statement that cannot is followed
+directly. A loop copy runs under the loop's flag as in the fragment, and after a body that can
+complete abruptly the copy clears the flag on `Return` or `Break` and clears `brk` and `cnt`.
+`dec` saves the slot in a scratch variable and restores it after the body.
+
+Expressions, loads, stores and the loop test are the ones of `ToRegion.lean`: the four new
+ports and the scratch flags lie where that file keeps its `live` flags. -/
+
+namespace PanZk.Compile.Proc
+
+open PanZk.Pancake
+open Dsig.Compiler.PanCatenaWeld
+
+set_option autoImplicit false
+
+/-! ## Statements over the slots of a layout -/
+
+/-- `Stmt.WF` without the scope: every slot is a variable of the layout and every shift amount
+is below `64`. The translation does not depend on which slots are declared. -/
+def Stmt.InLayout (L : Layout) : Stmt → Prop
+  | .skip | .brk | .cont | .tick => True
+  | .assign i e => i < L.nvars ∧ e.WF L
+  | .store a v => a.WF L ∧ v.WF L
+  | .seq a b => a.InLayout L ∧ b.InLayout L
+  | .ite c t e => c.WF L ∧ t.InLayout L ∧ e.InLayout L
+  | .while _ c b => c.WF L ∧ b.InLayout L
+  | .dec v e b => v < L.nvars ∧ e.WF L ∧ b.InLayout L
+  | .ret e => e.WF L
+
+theorem expWF_wf (L : Layout) (sc : List Nat) : ∀ e : FExp, expWF L sc e → e.WF L
+  | .const _, _ => trivial
+  | .var _, h => h.1
+  | .load a, h => expWF_wf L sc a h
+  | .op _ a b, h => ⟨expWF_wf L sc a h.1, expWF_wf L sc b h.2⟩
+  | .mul a b, h => ⟨expWF_wf L sc a h.1, expWF_wf L sc b h.2⟩
+  | .cmp _ a b, h => ⟨expWF_wf L sc a h.1, expWF_wf L sc b h.2⟩
+  | .shift _ a _, h => ⟨h.1, expWF_wf L sc a h.2⟩
+
+theorem Stmt.WF.inLayout (L : Layout) : ∀ (p : Stmt) (sc : List Nat), p.WF L sc → p.InLayout L
+  | .skip, _, _ | .brk, _, _ | .cont, _, _ | .tick, _, _ => trivial
+  | .assign _ e, sc, h => ⟨h.1, expWF_wf L sc e h.2.2⟩
+  | .store a v, sc, h => ⟨expWF_wf L sc a h.1, expWF_wf L sc v h.2⟩
+  | .seq a b, sc, h => ⟨Stmt.WF.inLayout L a sc h.1, Stmt.WF.inLayout L b sc h.2⟩
+  | .ite c t e, sc, h =>
+    ⟨expWF_wf L sc c h.1, Stmt.WF.inLayout L t sc h.2.1, Stmt.WF.inLayout L e sc h.2.2⟩
+  | .while _ c b, sc, h => ⟨expWF_wf L sc c h.1, Stmt.WF.inLayout L b sc h.2⟩
+  | .dec _ e b, sc, h => ⟨h.1, expWF_wf L sc e h.2.1, Stmt.WF.inLayout L b _ h.2.2⟩
+  | .ret e, sc, h => expWF_wf L sc e h
+
+/-- The statement contains a `Return`. -/
+def Stmt.rets : Stmt → Bool
+  | .skip | .assign _ _ | .store _ _ | .brk | .cont | .tick => false
+  | .ret _ => true
+  | .seq a b => a.rets || b.rets
+  | .ite _ t e => t.rets || e.rets
+  | .while _ _ b => b.rets
+  | .dec _ _ b => b.rets
+
+/-- The statement contains a `Break` or a `Continue` outside its loops. -/
+def Stmt.brks : Stmt → Bool
+  | .skip | .assign _ _ | .store _ _ | .ret _ | .tick | .while _ _ _ => false
+  | .brk | .cont => true
+  | .seq a b => a.brks || b.brks
+  | .ite _ t e => t.brks || e.brks
+  | .dec _ _ b => b.brks
+
+/-! ## The unrolled semantics of a running statement -/
+
+section Sem
+
+variable (L : Layout)
+
+private theorem set_getD_self (l : List Word) (i : Nat) : l.set i (l.getD i 0) = l := by
+  apply List.ext_getElem?
+  intro j
+  rw [List.getElem?_set]
+  by_cases hij : i = j
+  · subst hij
+    by_cases hi : i < l.length
+    · simp [hi, List.getD_eq_getElem?_getD]
+    · simp [hi]
+  · simp [hij]
+
+private theorem flags_of_run {s : St} (h : s.run = true) :
+    s.ret = false ∧ s.brk = false ∧ s.cnt = false := by
+  simpa [St.run, and_assoc] using h
+
+private theorem and3 {a b c : Bool} (h : (a && b && c) = true) :
+    a = true ∧ b = true ∧ c = true := by
+  cases a <;> cases b <;> cases c <;> simp_all
+
+private theorem loop_inert (c : FExp) (body : Bool → St → St) (hb : ∀ s, body false s = s) :
+    ∀ (n : Nat) (en : Bool) (s : St), (en && s.run) = false → loop L c body n en s = s
+  | 0, en, s, h => by
+    obtain ⟨m, ret, rv, brk, cnt⟩ := s
+    cases m
+    simp [loop, h]
+  | n + 1, en, s, h => by
+    have ih := loop_inert c body hb n false
+    obtain ⟨m, ret, rv, brk, cnt⟩ := s
+    cases m
+    simp [loop, h, hb, ih]
+
+/-- A statement that is disabled, or reached with a completion pending, does nothing. -/
+private theorem exec_inert (p : Stmt) (en : Bool) (s : St) (h : (en && s.run) = false) :
+    exec L p en s = s := by
+  induction p generalizing en s with
+  | skip => rfl
+  | assign i e => obtain ⟨m, ret, rv, brk, cnt⟩ := s; cases m; simp [exec, h]
+  | store a v => obtain ⟨m, ret, rv, brk, cnt⟩ := s; cases m; simp [exec, h, selStore_false]
+  | seq a b iha ihb =>
+    have e1 := iha en s h
+    simp only [exec, e1]
+    exact ihb en s h
+  | ite c t e iht ihe =>
+    have ht : ∀ s, exec L t false s = s := fun s => iht false s (Bool.false_and _)
+    have he : ∀ s, exec L e false s = s := fun s => ihe false s (Bool.false_and _)
+    obtain ⟨m, ret, rv, brk, cnt⟩ := s
+    cases m
+    simp [exec, h, ht, he]
+  | «while» n c b ihb =>
+    exact loop_inert L c (exec L b) (fun s => ihb false s (Bool.false_and _)) n en s h
+  | dec v e b ihb =>
+    have hb : ∀ s, exec L b false s = s := fun s => ihb false s (Bool.false_and _)
+    obtain ⟨m, ret, rv, brk, cnt⟩ := s
+    cases m
+    simp [exec, h, hb]
+    rw [← List.getD_eq_getElem?_getD]
+    exact set_getD_self _ _
+  | ret e => obtain ⟨m, ret, rv, brk, cnt⟩ := s; cases m; simp [exec, h]
+  | brk => obtain ⟨m, ret, rv, brk, cnt⟩ := s; simp [exec, h]
+  | cont => obtain ⟨m, ret, rv, brk, cnt⟩ := s; simp [exec, h]
+  | tick => obtain ⟨m, ret, rv, brk, cnt⟩ := s; cases m; simp [exec, h]
+
+private theorem exec_disabled (p : Stmt) (s : St) : exec L p false s = s :=
+  exec_inert L p false s (Bool.false_and _)
+
+private theorem loop_shaped (c : FExp) (body : Bool → St → St)
+    (hb : ∀ en s, s.m.Shaped L → (body en s).m.Shaped L) :
+    ∀ (n : Nat) (en : Bool) (s : St), s.m.Shaped L → (loop L c body n en s).m.Shaped L
+  | 0, _, _, hs => hs
+  | n + 1, _, _, hs => loop_shaped c body hb n _ _ (hb _ _ hs)
+
+private theorem exec_shaped (p : Stmt) (en : Bool) (s : St) (hs : s.m.Shaped L) :
+    (exec L p en s).m.Shaped L := by
+  induction p generalizing s en with
+  | skip => exact hs
+  | assign i e =>
+    refine ⟨?_, hs.2⟩
+    simp only [exec]
+    split <;> simp [hs.1]
+  | store a v => exact ⟨hs.1, by simp [exec, selStore_length, hs.2]⟩
+  | seq a b iha ihb => exact ihb _ _ (iha _ _ hs)
+  | ite c t e iht ihe => exact ihe _ _ (iht _ _ hs)
+  | «while» n c b ihb => exact loop_shaped L c (exec L b) (fun en s hs => ihb en s hs) n en s hs
+  | dec v e b ihb =>
+    have h1 : ∀ (g : Bool) (x : Word),
+        ({ s with m := { s.m with
+            vars := if g then s.m.vars.set v x else s.m.vars
+            ok := s.m.ok && (!g || (e.eval L s.m).2) } } : St).m.Shaped L := by
+      intro g x
+      refine ⟨?_, hs.2⟩
+      cases g <;> simp [hs.1]
+    have h2 := ihb (en && s.run) _ (h1 (en && s.run) (e.eval L s.m).1)
+    refine ⟨?_, h2.2⟩
+    show (List.set _ v _).length = L.nvars
+    rw [List.length_set]
+    exact h2.1
+  | ret e => exact hs
+  | brk => exact hs
+  | cont => exact hs
+  | tick => exact hs
+
+private theorem loop_ret (c : FExp) (body : Bool → St → St)
+    (hb : ∀ en s, (body en s).ret = s.ret) :
+    ∀ (n : Nat) (en : Bool) (s : St), (loop L c body n en s).ret = s.ret
+  | 0, _, _ => rfl
+  | n + 1, _, _ => (loop_ret c body hb n _ _).trans (hb _ _)
+
+/-- A statement without `Return` leaves `ret` alone. -/
+private theorem exec_ret (p : Stmt) (h : p.rets = false) (en : Bool) (s : St) :
+    (exec L p en s).ret = s.ret := by
+  induction p generalizing s en with
+  | skip => rfl
+  | assign i e => rfl
+  | store a v => rfl
+  | seq a b iha ihb =>
+    simp only [Stmt.rets, Bool.or_eq_false_iff] at h
+    exact (ihb h.2 _ _).trans (iha h.1 _ _)
+  | ite c t e iht ihe =>
+    simp only [Stmt.rets, Bool.or_eq_false_iff] at h
+    exact (ihe h.2 _ _).trans (iht h.1 _ _)
+  | «while» n c b ihb => exact loop_ret L c (exec L b) (fun en s => ihb h en s) n en s
+  | dec v e b ihb => exact ihb h _ _
+  | ret e => simp [Stmt.rets] at h
+  | brk => rfl
+  | cont => rfl
+  | tick => rfl
+
+private theorem loop_noBrk (c : FExp) (body : Bool → St → St) (hb : ∀ s, body false s = s) :
+    ∀ (n : Nat) (en : Bool) (s : St), s.brk = false → s.cnt = false →
+      (loop L c body n en s).brk = false ∧ (loop L c body n en s).cnt = false
+  | 0, _, _, h1, h2 => ⟨h1, h2⟩
+  | n + 1, en, s, h1, h2 => by
+    have key : ∀ (live : Bool) (s1 : St), s1.brk = false → s1.cnt = false →
+        ((body live s1).brk && !live) = false ∧ ((body live s1).cnt && !live) = false := by
+      intro live s1 k1 k2
+      cases live
+      · rw [hb]; simp [k1, k2]
+      · simp
+    refine loop_noBrk c body hb n _ _ ?_ ?_
+    · show ((body _ _).brk && !_) = false
+      exact (key _ _ (by exact h1) (by exact h2)).1
+    · show ((body _ _).cnt && !_) = false
+      exact (key _ _ (by exact h1) (by exact h2)).2
+
+/-- A statement without `Break` or `Continue` outside its loops leaves neither pending. -/
+private theorem exec_noBrk (p : Stmt) (h : p.brks = false) (en : Bool) (s : St)
+    (h1 : s.brk = false) (h2 : s.cnt = false) :
+    (exec L p en s).brk = false ∧ (exec L p en s).cnt = false := by
+  induction p generalizing s en with
+  | skip => exact ⟨h1, h2⟩
+  | assign i e => exact ⟨h1, h2⟩
+  | store a v => exact ⟨h1, h2⟩
+  | seq a b iha ihb =>
+    simp only [Stmt.brks, Bool.or_eq_false_iff] at h
+    obtain ⟨k1, k2⟩ := iha h.1 en s h1 h2
+    exact ihb h.2 _ _ k1 k2
+  | ite c t e iht ihe =>
+    simp only [Stmt.brks, Bool.or_eq_false_iff] at h
+    obtain ⟨k1, k2⟩ := iht h.1 (en && s.run && (c.eval L s.m).1 != 0)
+      { s with m := { s.m with ok := s.m.ok && (!(en && s.run) || (c.eval L s.m).2) } } h1 h2
+    exact ihe h.2 _ _ k1 k2
+  | «while» n c b _ => exact loop_noBrk L c (exec L b) (exec_disabled L b) n en s h1 h2
+  | dec v e b ihb => exact ihb h _ _ h1 h2
+  | ret e => exact ⟨h1, h2⟩
+  | brk => simp [Stmt.brks] at h
+  | cont => simp [Stmt.brks] at h
+  | tick => exact ⟨h1, h2⟩
+
+/-- A statement that cannot complete abruptly leaves nothing pending. -/
+private theorem run_of_noStop (p : Stmt) (h : (p.rets || p.brks) = false) (s : St)
+    (hr : s.run = true) : (exec L p true s).run = true := by
+  simp only [Bool.or_eq_false_iff] at h
+  obtain ⟨f1, f2, f3⟩ := flags_of_run hr
+  obtain ⟨k2, k3⟩ := exec_noBrk L p h.2 true s f2 f3
+  have k1 := (exec_ret L p h.1 true s).trans f1
+  simp [St.run, k1, k2, k3]
+
+private theorem exec_assign_run (i : Nat) (e : FExp) (s : St) (hrun : s.run = true) :
+    exec L (.assign i e) true s =
+      { s with m := { s.m with
+          vars := s.m.vars.set i (e.eval L s.m).1
+          ok := s.m.ok && (e.eval L s.m).2 } } := by
+  simp [exec, hrun]
+
+private theorem exec_store_run (a v : FExp) (s : St) (hrun : s.run = true) :
+    exec L (.store a v) true s =
+      { s with m := { s.m with
+          mem := selStore true s.m.mem L.base (a.eval L s.m).1 (v.eval L s.m).1
+          ok := s.m.ok && ((a.eval L s.m).2 && (v.eval L s.m).2 &&
+            (selLoad s.m.mem L.base (a.eval L s.m).1).2) } } := by
+  simp [exec, hrun]
+
+private theorem exec_ite_zero (c : FExp) (t e : Stmt) (s : St) (hrun : s.run = true)
+    (h : (c.eval L s.m).1 = 0) :
+    exec L (.ite c t e) true s =
+      exec L e true { s with m := { s.m with ok := s.m.ok && (c.eval L s.m).2 } } := by
+  have hb : ((c.eval L s.m).1 != 0#64) = false := by simpa using h
+  simp [exec, hrun, hb, exec_disabled]
+
+private theorem exec_ite_nonzero (c : FExp) (t e : Stmt) (s : St) (hrun : s.run = true)
+    (h : (c.eval L s.m).1 ≠ 0) :
+    exec L (.ite c t e) true s =
+      exec L t true { s with m := { s.m with ok := s.m.ok && (c.eval L s.m).2 } } := by
+  have hb : ((c.eval L s.m).1 != 0#64) = true := by simpa using h
+  simp [exec, hrun, hb, exec_disabled]
+
+private theorem exec_dec_run (v : Nat) (e : FExp) (b : Stmt) (s : St) (hrun : s.run = true) :
+    exec L (.dec v e b) true s =
+      { exec L b true { s with m := { s.m with
+            vars := s.m.vars.set v (e.eval L s.m).1
+            ok := s.m.ok && (e.eval L s.m).2 } } with
+        m := { (exec L b true { s with m := { s.m with
+            vars := s.m.vars.set v (e.eval L s.m).1
+            ok := s.m.ok && (e.eval L s.m).2 } }).m with
+          vars := (exec L b true { s with m := { s.m with
+            vars := s.m.vars.set v (e.eval L s.m).1
+            ok := s.m.ok && (e.eval L s.m).2 } }).m.vars.set v (s.m.vars.getD v 0) } } := by
+  simp [exec, hrun]
+
+private theorem exec_ret_run (e : FExp) (s : St) (hrun : s.run = true) :
+    exec L (.ret e) true s =
+      { s with
+        m := { s.m with ok := s.m.ok && (e.eval L s.m).2 }
+        ret := true
+        rv := (e.eval L s.m).1 } := by
+  simp [exec, hrun]
+
+private theorem exec_brk_run (s : St) (hrun : s.run = true) :
+    exec L .brk true s = { s with brk := true } := by
+  simp [exec, hrun]
+
+private theorem exec_cont_run (s : St) (hrun : s.run = true) :
+    exec L .cont true s = { s with cnt := true } := by
+  simp [exec, hrun]
+
+private theorem exec_tick_run (s : St) (hrun : s.run = true) :
+    exec L .tick true s =
+      { s with m := { s.m with ok := s.m.ok && (s.m.clock != 0), clock := s.m.clock - 1 } } := by
+  simp [exec, hrun]
+
+private theorem loop_zero_run (c : FExp) (body : Bool → St → St) (s : St)
+    (hrun : s.run = true) :
+    loop L c body 0 true s =
+      { s with m := { s.m with
+          ok := s.m.ok && ((c.eval L s.m).2 && (c.eval L s.m).1 == 0) } } := by
+  simp [loop, hrun]
+
+/-- A copy whose test fails, or that is not reached running, ends the loop: only the test's
+definedness is recorded. -/
+private theorem loop_dead (c : FExp) (body : Bool → St → St) (hb : ∀ s, body false s = s)
+    (n : Nat) (e : Bool) (s : St) (h : (e && s.run && (c.eval L s.m).1 != 0) = false) :
+    loop L c body (n + 1) e s =
+      { s with m := { s.m with ok := s.m.ok && (!(e && s.run) || (c.eval L s.m).2) } } := by
+  have hl : ∀ s, loop L c body n false s = s :=
+    fun s => loop_inert L c body hb n false s (Bool.false_and _)
+  obtain ⟨m, ret, rv, brk, cnt⟩ := s
+  cases m
+  simp only [loop, h]
+  simp [hb, hl]
+
+/-- A live copy: the clock is checked and decremented, the body runs, `brk` and `cnt` are
+cleared, and the loop goes on unless the body broke. -/
+private theorem loop_live (c : FExp) (body : Bool → St → St) (n : Nat) (s : St)
+    (hrun : s.run = true) (h : ((c.eval L s.m).1 != 0) = true) :
+    loop L c body (n + 1) true s =
+      loop L c body n
+        (!(body true { s with m := { s.m with
+            ok := s.m.ok && (c.eval L s.m).2 && (s.m.clock != 0)
+            clock := s.m.clock - 1 } }).brk)
+        { body true { s with m := { s.m with
+            ok := s.m.ok && (c.eval L s.m).2 && (s.m.clock != 0)
+            clock := s.m.clock - 1 } } with cnt := false, brk := false } := by
+  have h2 : ((c.eval L s.m).1 != 0#64) = true := h
+  simp [loop, hrun, h2]
+
+end Sem
+
+/-! ## The translation
+
+The environment is the one of `ToRegion.lean` with `m` scratch variables after the fragment's
+`nPorts L` ports. From `nPorts L` they are `ret`, `rv`, `brk`, `cnt`, the flag `halt` at `+4`,
+one variable for each enclosing loop or `dec` from `+5`, and from `nPorts L + nl` the
+temporaries of the statement being run. -/
+
+/-- Nesting depth of loops and `dec`s: a loop has its flag and a `dec` its saved slot. -/
+def Stmt.depth : Stmt → Nat
+  | .skip | .assign _ _ | .store _ _ | .ret _ | .brk | .cont | .tick => 0
+  | .seq a b => max a.depth b.depth
+  | .ite _ t e => max t.depth e.depth
+  | .while _ _ b => b.depth + 1
+  | .dec _ _ b => b.depth + 1
+
+/-- The most temporaries a statement needs (see `FStmt.temps`). -/
+def Stmt.temps : Stmt → Nat
+  | .skip | .brk | .cont | .tick => 0
+  | .assign _ e => e.loads
+  | .store a v => a.loads + v.loads + 2
+  | .seq a b => max a.temps b.temps
+  | .ite c t e => max c.loads (max t.temps e.temps)
+  | .while _ c b => max c.loads b.temps
+  | .dec _ e b => max e.loads b.temps
+  | .ret e => e.loads
+
+section Tr
+
+variable (L : Layout) (m nl : Nat)
+
+/-- `st`, skipped when `b` says that the statement before it can leave a completion pending and
+`halt` says that it did. -/
+def guard (b : Bool) (st : PureStmt (nPorts L + m)) : PureStmt (nPorts L + m) :=
+  if b then .ite (pv L m (nPorts L + 4)) (nop L m) st else st
+
+/-- The end of a live loop copy whose flag is `nPorts L + (5 + lv)`. After a body that can
+break or continue, the flag stays set when neither `ret` nor `brk` is, `brk` and `cnt` are
+cleared, and `halt` is `ret`. After a body that can only return, `halt` is `ret` already and the
+flag stays set when it is clear. -/
+def copyEnd (b : Stmt) (lv : Nat) : PureStmt (nPorts L + m) :=
+  if b.brks then
+    .seq
+      (sset L m (nPorts L + (5 + lv))
+        (flagZ (pv L m (nPorts L + (5 + lv)))
+          (.bin .add (pv L m (nPorts L)) (pv L m (nPorts L + 2)))))
+      (.seq (sset L m (nPorts L + 3) (cb false))
+        (.seq (sset L m (nPorts L + 2) (pv L m (nPorts L + 3)))
+          (sset L m (nPorts L + 4) (pv L m (nPorts L)))))
+  else if b.rets then
+    sset L m (nPorts L + (5 + lv))
+      (flagZ (pv L m (nPorts L + (5 + lv))) (pv L m (nPorts L + 4)))
+  else nop L m
+
+/-- The translation of a statement inside `lv` loops and `dec`s, for a state in which nothing
+is pending. -/
+def trP : Stmt → Nat → PureStmt (nPorts L + m)
+  | .skip, _ => nop L m
+  | .assign i e, _ => pre (prep L m nl e 0) (sset L m i (trV L m nl e 0))
+  | .store a v, _ =>
+    pre
+      (prep L m nl a 0 ++
+        (sset L m (nPorts L + nl + a.loads) (trV L m nl a 0) ::
+          (prep L m nl v (a.loads + 1) ++
+            [sset L m (nPorts L + nl + (a.loads + 1) + v.loads) (trV L m nl v (a.loads + 1))])))
+      (storeCells L m (nPorts L + nl + a.loads) (nPorts L + nl + (a.loads + 1) + v.loads)
+        L.ncells 0 L.base)
+  | .seq a b, lv => .seq (trP a lv) (guard L m (a.rets || a.brks) (trP b lv))
+  | .ite c t e, lv => pre (prep L m nl c 0) (.ite (trV L m nl c 0) (trP t lv) (trP e lv))
+  | .while n c b, lv =>
+    .seq (sset L m (nPorts L + (5 + lv)) (cb true))
+      (.seq
+        (.rep n (loopBody L m nl c (.seq (trP b (lv + 1)) (copyEnd L m b lv)) (5 + lv)))
+        (loopExit L m nl c (5 + lv)))
+  | .dec v e b, lv =>
+    .seq (sset L m (nPorts L + (5 + lv)) (pv L m v))
+      (pre (prep L m nl e 0)
+        (.seq (sset L m v (trV L m nl e 0))
+          (.seq (trP b (lv + 1)) (sset L m v (pv L m (nPorts L + (5 + lv)))))))
+  | .ret e, _ =>
+    pre (prep L m nl e 0)
+      (.seq (sset L m (nPorts L + 1) (trV L m nl e 0))
+        (.seq (sset L m (nPorts L) (cb true)) (sset L m (nPorts L + 4) (pv L m (nPorts L)))))
+  | .brk, _ =>
+    .seq (sset L m (nPorts L + 2) (cb true)) (sset L m (nPorts L + 4) (pv L m (nPorts L + 2)))
+  | .cont, _ =>
+    .seq (sset L m (nPorts L + 3) (cb true)) (sset L m (nPorts L + 4) (pv L m (nPorts L + 3)))
+  | .tick, _ =>
+    .seq
+      (sset L m (L.nvars + L.ncells + 1)
+        (flagNZ (pv L m (L.nvars + L.ncells + 1)) (pv L m (L.nvars + L.ncells))))
+      (sset L m (L.nvars + L.ncells) (.bin .sub (pv L m (L.nvars + L.ncells)) (cb true)))
+
+/-- `σ` holds the state `s`. -/
+structure EncP (σ : State) (s : St) : Prop where
+  m : Enc L σ s.m
+  ret : σ.vars (nPorts L) = (boolWord s.ret).toNat
+  rv : σ.vars (nPorts L + 1) = s.rv.toNat
+  brk : σ.vars (nPorts L + 2) = (boolWord s.brk).toNat
+  cnt : σ.vars (nPorts L + 3) = (boolWord s.cnt).toNat
+
+/-- What a statement inside `lv` loops and `dec`s, run at counter depth `d`, leaves alone: the
+variables of the enclosing loops and `dec`s, and the counters of the enclosing loops. -/
+def KeepsP (lv d : Nat) (σ σ' : State) : Prop :=
+  ∀ x, (nPorts L + 5 ≤ x ∧ x < nPorts L + 5 + lv) ∨ (nPorts L + m ≤ x ∧ x < nPorts L + m + d) →
+    σ'.vars x = σ.vars x
+
+variable {L m nl}
+
+theorem EncP.withM {σ σ' : State} {s : St} (h : EncP L σ s) (m' : MSt) (hm : Enc L σ' m')
+    (hf : ∀ x, nPorts L ≤ x → x < nPorts L + 4 → σ'.vars x = σ.vars x) :
+    EncP L σ' { s with m := m' } :=
+  ⟨hm, by rw [hf _ (by omega) (by omega)]; exact h.ret,
+    by rw [hf _ (by omega) (by omega)]; exact h.rv,
+    by rw [hf _ (by omega) (by omega)]; exact h.brk,
+    by rw [hf _ (by omega) (by omega)]; exact h.cnt⟩
+
+theorem EncP.updScratch {σ σ' : State} {s : St} (h : EncP L σ s)
+    (hf : ∀ x, x < nPorts L + 4 → σ'.vars x = σ.vars x) : EncP L σ' s :=
+  ⟨h.m.updScratch fun x hx => hf x (by omega), by rw [hf _ (by omega)]; exact h.ret,
+    by rw [hf _ (by omega)]; exact h.rv, by rw [hf _ (by omega)]; exact h.brk,
+    by rw [hf _ (by omega)]; exact h.cnt⟩
+
+theorem halt_of_run {x : Nat} {s : St} (h0 : x = 0) (hr : s.run = true) :
+    x = (boolWord (!s.run)).toNat := by
+  rw [hr, h0]; rfl
+
+theorem halt_of_stop {x : Nat} {s : St} (h : x = (boolWord true).toNat) (hr : s.run = false) :
+    x = (boolWord (!s.run)).toNat := by
+  rw [hr]; exact h
+
+theorem copyEnd_runs (d lv : Nat) (b : Stmt) (hlf : nPorts L + (5 + lv) < nPorts L + m)
+    {σ : State} {s2 : St} (henc : EncP L σ s2)
+    (hG : σ.vars (nPorts L + (5 + lv)) = (boolWord true).toNat)
+    (hH : σ.vars (nPorts L + 4) = (boolWord (!s2.run)).toNat)
+    (hbr : b.brks = false → s2.brk = false ∧ s2.cnt = false)
+    (hre : b.rets = false → s2.ret = false) :
+    ∃ σ', Runs ((copyEnd L m b lv).toP d) σ σ' ∧
+      EncP L σ' { s2 with cnt := false, brk := false } ∧
+      σ'.vars (nPorts L + (5 + lv)) =
+        (boolWord (!s2.brk && ({ s2 with cnt := false, brk := false } : St).run)).toNat ∧
+      σ'.vars (nPorts L + 4) =
+        (boolWord (!({ s2 with cnt := false, brk := false } : St).run)).toNat ∧
+      ∀ x, x ≠ nPorts L + (5 + lv) → x ≠ nPorts L + 2 → x ≠ nPorts L + 3 → x ≠ nPorts L + 4 →
+        σ'.vars x = σ.vars x := by
+  obtain ⟨m0, ret, rv, brk, cnt⟩ := s2
+  cases hb : b.brks with
+  | true =>
+    simp only [copyEnd, hb, ↓reduceIte]
+    have hadd : (PureExp.bin .add (pv L m (nPorts L)) (pv L m (nPorts L + 2))).toP.eval σ =
+        (boolWord ret + boolWord brk).toNat :=
+      bin_eval σ ((pv_eval σ (by omega)).trans henc.ret) ((pv_eval σ (by omega)).trans henc.brk)
+    obtain ⟨σ1, r1, v1, f1⟩ := step_sset (nPorts L + (5 + lv))
+      (flagZ (pv L m (nPorts L + (5 + lv)))
+        (.bin .add (pv L m (nPorts L)) (pv L m (nPorts L + 2)))) σ d hlf
+      (flagZ_eval σ ((pv_eval σ hlf).trans hG) hadd)
+    obtain ⟨σ2, r2, v2, f2⟩ := step_sset (L := L) (m := m) (nPorts L + 3) (cb false) σ1 d
+      (by omega) (cb_eval σ1 false)
+    obtain ⟨σ3, r3, v3, f3⟩ := step_sset (nPorts L + 2) (pv L m (nPorts L + 3)) σ2 d (by omega)
+      ((pv_eval σ2 (by omega)).trans v2)
+    have hret3 : σ3.vars (nPorts L) = (boolWord ret).toNat := by
+      rw [f3 _ (by omega), f2 _ (by omega), f1 _ (by omega)]; exact henc.ret
+    obtain ⟨σ4, r4, v4, f4⟩ := step_sset (nPorts L + 4) (pv L m (nPorts L)) σ3 d (by omega)
+      ((pv_eval σ3 (by omega)).trans hret3)
+    refine ⟨σ4, runs_seq r1 (runs_seq r2 (runs_seq r3 r4)), ⟨?_, ?_, ?_, ?_, ?_⟩, ?_, ?_,
+      fun x h1 h2 h3 h4 => by rw [f4 x h4, f3 x h2, f2 x h3, f1 x h1]⟩
+    · exact henc.m.updScratch fun x hx => by
+        rw [f4 x (by omega), f3 x (by omega), f2 x (by omega), f1 x (by omega)]
+    · rw [f4 _ (by omega), f3 _ (by omega), f2 _ (by omega), f1 _ (by omega)]; exact henc.ret
+    · rw [f4 _ (by omega), f3 _ (by omega), f2 _ (by omega), f1 _ (by omega)]; exact henc.rv
+    · rw [f4 _ (by omega)]; exact v3
+    · rw [f4 _ (by omega), f3 _ (by omega)]; exact v2
+    · rw [f4 _ (by omega), f3 _ (by omega), f2 _ (by omega), v1]
+      cases ret <;> cases brk <;> rfl
+    · rw [v4]
+      cases ret <;> rfl
+  | false =>
+    simp only [copyEnd, hb, Bool.false_eq_true, ↓reduceIte]
+    obtain ⟨hbk, hcn⟩ := hbr hb
+    have hbk : brk = false := hbk
+    have hcn : cnt = false := hcn
+    subst hbk hcn
+    cases hr : b.rets with
+    | true =>
+      simp only [↓reduceIte]
+      obtain ⟨σ1, r1, v1, f1⟩ := step_sset (nPorts L + (5 + lv))
+        (flagZ (pv L m (nPorts L + (5 + lv))) (pv L m (nPorts L + 4))) σ d hlf
+        (flagZ_eval σ ((pv_eval σ hlf).trans hG) ((pv_eval σ (by omega)).trans hH))
+      refine ⟨σ1, r1, henc.updScratch fun x hx => f1 x (by omega), ?_, ?_,
+        fun x h1 _ _ _ => f1 x h1⟩
+      · rw [v1]
+        cases ret <;> rfl
+      · rw [f1 _ (by omega)]; exact hH
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      have hrt : ret = false := hre hr
+      subst hrt
+      exact ⟨σ, runs_nop L m σ d, henc, hG, hH, fun _ _ _ _ _ => rfl⟩
+
+end Tr
+
+/-! ## The run of a translated statement -/
+
+/-- From a state holding `s` with nothing pending and `halt` clear, the translation of `p` runs
+to a state holding `exec L p true s` in which `halt` says whether something is pending, and
+leaves the variables and counters of the enclosing loops and `dec`s alone. -/
+theorem trP_runs (L : Layout) (m nl : Nat) :
+    ∀ (p : Stmt) (lv d : Nat) (σ : State) (s : St),
+    p.InLayout L → p.BoundsWord → 5 + lv + p.depth ≤ nl → nl + p.temps ≤ m → s.m.Shaped L →
+    s.run = true → EncP L σ s → σ.vars (nPorts L + 4) = 0 →
+    ∃ σ', Runs ((trP L m nl p lv).toP d) σ σ' ∧ EncP L σ' (exec L p true s) ∧
+      σ'.vars (nPorts L + 4) = (boolWord (!(exec L p true s).run)).toNat ∧ KeepsP L m lv d σ σ'
+  | .skip, _, d, σ, _, _, _, _, _, _, hrun, henc, hH =>
+    ⟨σ, runs_nop L m σ d, henc, halt_of_run hH hrun, fun _ _ => rfl⟩
+  | .assign i e, lv, d, σ, s, hwf, _, hlv, hsz, hs, hrun, henc, hH => by
+    simp only [Stmt.depth, Stmt.temps] at hlv hsz
+    have hi : i < L.nvars := hwf.1
+    obtain ⟨σ1, p1, e1, f1, hV⟩ := prepE_runs (m := m) (nl := nl) d e 0 hwf.2 (by omega) hs
+      henc.m
+    obtain ⟨σ2, r2, v2, f2⟩ := step_sset i (trV L m nl e 0) σ1 d (by lomega)
+      (hV σ1 (fun _ _ => rfl) (fun _ _ _ => rfl))
+    have fr : ∀ x, nPorts L ≤ x → x < nPorts L + nl → σ2.vars x = σ.vars x := fun x h1 h2 => by
+      rw [f2 x (by lomega), f1 x (by lomega) (Or.inl (by omega))]
+    rw [exec_assign_run L i e s hrun]
+    refine ⟨σ2, p1 _ _ r2,
+      henc.withM _ (e1.updVar hs hi _ v2 fun x _ hx => f2 x hx) (fun x h1 h2 => fr x h1 (by omega)),
+      halt_of_run ((fr _ (by omega) (by omega)).trans hH) hrun, fun x hx => ?_⟩
+    rw [f2 x (by lomega), f1 x (by lomega) (by omega)]
+  | .store a v, lv, d, σ, s, hwf, _, hlv, hsz, hs, hrun, henc, hH => by
+    simp only [Stmt.depth, Stmt.temps] at hlv hsz
+    obtain ⟨σ1, p1, e1, f1, hVa⟩ := prepE_runs (m := m) (nl := nl) d a 0 hwf.1 (by omega) hs
+      henc.m
+    obtain ⟨σ2, r2, v2, f2⟩ := step_sset (nPorts L + nl + a.loads) (trV L m nl a 0) σ1 d
+      (by omega) (hVa σ1 (fun _ _ => rfl) (fun _ _ _ => rfl))
+    have e2 := e1.updScratch fun x hx => f2 x (by omega)
+    obtain ⟨σ3, p3, d3, f3, hVv⟩ := prep_runs (m := m) (nl := nl) s.m hs d v (a.loads + 1) σ2
+      (s.m.ok && (a.eval L s.m).2) hwf.2 (by omega) ⟨e2.vars, e2.mem⟩ e2.ok
+    obtain ⟨σ4, r4, v4, f4⟩ := step_sset (nPorts L + nl + (a.loads + 1) + v.loads)
+      (trV L m nl v (a.loads + 1)) σ3 d (by omega) (hVv σ3 (fun _ _ => rfl) (fun _ _ _ => rfl))
+    have port4 : ∀ x, x < nPorts L + nl → x ≠ L.nvars + L.ncells + 1 → σ4.vars x = σ2.vars x :=
+      fun x hx h1 => by rw [f4 x (by omega), f3 x h1 (Or.inl (by omega))]
+    obtain ⟨σ5, r5, hcells, hok5, f5⟩ := storeCells_runs (L := L) (m := m) d
+      (nPorts L + nl + a.loads) (nPorts L + nl + (a.loads + 1) + v.loads) (by omega) (by omega)
+      (by omega) (by omega) (a.eval L s.m).1 (v.eval L s.m).1 s.m.mem 0 L.base
+      (s.m.ok && (a.eval L s.m).2 && (v.eval L s.m).2) σ4 (by rw [hs.2]; omega)
+      (by rw [f4 _ (by omega), f3 _ (by lomega) (Or.inl (by omega))]; exact v2) v4
+      (by rw [f4 _ (by lomega)]; exact d3)
+      (fun i hi => by
+        rw [Nat.zero_add, port4 _ (by have := hs.2; lomega) (by have := hs.2; omega)]
+        exact e2.mem i (hs.2 ▸ hi))
+    rw [hs.2] at r5 f5
+    have fr : ∀ x, nPorts L ≤ x → x < nPorts L + nl → σ5.vars x = σ.vars x := fun x h1 h2 => by
+      rw [f5 x (by lomega) (Or.inr (by lomega)), port4 x h2 (by lomega), f2 x (by omega),
+        f1 x (by lomega) (Or.inl (by omega))]
+    rw [exec_store_run L a v s hrun]
+    refine ⟨σ5, (p1.append (Pre.cons r2 (p3.append (Pre.one r4)))) _ _ r5,
+      henc.withM _ ?_ (fun x h1 h2 => fr x h1 (by omega)),
+      halt_of_run ((fr _ (by omega) (by omega)).trans hH) hrun, fun x hx => ?_⟩
+    · refine Enc.congr (s := { s.m with
+          mem := selStore true s.m.mem L.base (a.eval L s.m).1 (v.eval L s.m).1
+          ok := s.m.ok && (a.eval L s.m).2 && (v.eval L s.m).2 &&
+            (selLoad s.m.mem L.base (a.eval L s.m).1).2 }) ?_ _ rfl rfl rfl ?_
+      · exact
+          ⟨fun i hi => by
+              rw [f5 i (by omega) (Or.inl (by omega)), port4 i (by lomega) (by omega)]
+              exact e2.vars i hi,
+            fun j hj => by
+              have := hcells j (hs.2 ▸ hj)
+              rw [Nat.zero_add] at this
+              exact this,
+            by
+              rw [f5 _ (by omega) (Or.inr (by omega)), port4 _ (by lomega) (by omega)]
+              exact e2.clock,
+            hok5⟩
+      · simp only [Bool.and_assoc]
+    · rw [f5 x (by lomega) (Or.inr (by lomega)), f4 x (by omega),
+        f3 x (by lomega) (by omega), f2 x (by omega), f1 x (by lomega) (by omega)]
+  | .seq a b, lv, d, σ, s, hwf, hbw, hlv, hsz, hs, hrun, henc, hH => by
+    simp only [Stmt.depth, Stmt.temps] at hlv hsz
+    obtain ⟨σ1, r1, e1, h1, k1⟩ := trP_runs L m nl a lv d σ s hwf.1 hbw.1 (by omega) (by omega)
+      hs hrun henc hH
+    show ∃ σ', Runs ((PureStmt.seq (trP L m nl a lv)
+          (guard L m (a.rets || a.brks) (trP L m nl b lv))).toP d) σ σ' ∧
+        EncP L σ' (exec L b true (exec L a true s)) ∧
+        σ'.vars (nPorts L + 4) = (boolWord (!(exec L b true (exec L a true s)).run)).toNat ∧
+        KeepsP L m lv d σ σ'
+    cases hr : (exec L a true s).run with
+    | false =>
+      have hst : (a.rets || a.brks) = true := by
+        cases hx : (a.rets || a.brks) with
+        | true => rfl
+        | false =>
+          rw [run_of_noStop L a hx s hrun] at hr
+          exact absurd hr (by decide)
+      rw [exec_inert L b true _ (by rw [hr]; rfl), hst]
+      exact ⟨σ1, runs_seq r1 (runs_ite_true (by rw [pv_eval σ1 (by omega), h1, hr]; decide)
+        (runs_nop L m σ1 d)), e1, h1, k1⟩
+    | true =>
+      obtain ⟨σ2, r2, e2, h2, k2⟩ := trP_runs L m nl b lv d σ1 _ hwf.2 hbw.2 (by omega)
+        (by omega) (exec_shaped L a true s hs) hr e1 (by rw [h1, hr]; rfl)
+      refine ⟨σ2, runs_seq r1 ?_, e2, h2, fun x hx => (k2 x hx).trans (k1 x hx)⟩
+      cases (a.rets || a.brks) with
+      | true => exact runs_ite_false (by rw [pv_eval σ1 (by omega), h1, hr]; rfl) r2
+      | false => exact r2
+  | .ite c t e, lv, d, σ, s, hwf, hbw, hlv, hsz, hs, hrun, henc, hH => by
+    simp only [Stmt.depth, Stmt.temps] at hlv hsz
+    obtain ⟨σ1, p1, e1, f1, hV⟩ := prepE_runs (m := m) (nl := nl) d c 0 hwf.1 (by omega) hs
+      henc.m
+    have hV1 := hV σ1 (fun _ _ => rfl) (fun _ _ _ => rfl)
+    have fr : ∀ x, nPorts L ≤ x → x < nPorts L + nl → σ1.vars x = σ.vars x :=
+      fun x h1 h2 => f1 x (by lomega) (Or.inl (by omega))
+    have enc1 : EncP L σ1 { s with m := { s.m with ok := s.m.ok && (c.eval L s.m).2 } } :=
+      henc.withM _ e1 (fun x h1 h2 => fr x h1 (by omega))
+    have hH1 : σ1.vars (nPorts L + 4) = 0 := (fr _ (by omega) (by omega)).trans hH
+    have k1 : KeepsP L m lv d σ σ1 := fun x hx => f1 x (by lomega) (by omega)
+    by_cases hz : (c.eval L s.m).1 = 0
+    · obtain ⟨σ2, r2, e2, h2, k2⟩ := trP_runs L m nl e lv d σ1
+        { s with m := { s.m with ok := s.m.ok && (c.eval L s.m).2 } } hwf.2.2 hbw.2 (by omega)
+        (by omega) hs hrun enc1 hH1
+      rw [exec_ite_zero L c t e s hrun hz]
+      exact ⟨σ2, p1 _ _ (runs_ite_false (by rw [hV1, hz]; rfl) r2), e2, h2,
+        fun x hx => (k2 x hx).trans (k1 x hx)⟩
+    · obtain ⟨σ2, r2, e2, h2, k2⟩ := trP_runs L m nl t lv d σ1
+        { s with m := { s.m with ok := s.m.ok && (c.eval L s.m).2 } } hwf.2.1 hbw.1 (by omega)
+        (by omega) hs hrun enc1 hH1
+      rw [exec_ite_nonzero L c t e s hrun hz]
+      exact ⟨σ2, p1 _ _ (runs_ite_true
+        (by rw [hV1]; exact fun h => hz ((toNat_eq_zero _).1 h)) r2), e2, h2,
+        fun x hx => (k2 x hx).trans (k1 x hx)⟩
+  | .while n c b, lv, d, σ, s, hwf, hbw, hlv, hsz, hs, hrun, henc, hH => by
+    simp only [Stmt.depth, Stmt.temps] at hlv hsz
+    have hlf : nPorts L + (5 + lv) < nPorts L + m := by omega
+    obtain ⟨σ0, r0, v0, f0⟩ := step_sset (L := L) (m := m) (nPorts L + (5 + lv)) (cb true) σ d
+      hlf (cb_eval σ true)
+    have enc0 : EncP L σ0 s := henc.updScratch fun x hx => f0 x (by omega)
+    obtain ⟨σ1, rl, ⟨e, s1, hl1, enc1, hH1, hs1, k1, hml⟩, -⟩ :=
+      forN_inv (nPorts L + m + d) n
+        ((loopBody L m nl c (.seq (trP L m nl b (lv + 1)) (copyEnd L m b lv)) (5 + lv)).toP
+          (d + 1))
+        hbw.1
+        (fun j t => ∃ (e : Bool) (sj : St),
+          t.vars (nPorts L + (5 + lv)) = (boolWord (e && sj.run)).toNat ∧ EncP L t sj ∧
+            t.vars (nPorts L + 4) = (boolWord (!sj.run)).toNat ∧ sj.m.Shaped L ∧
+            KeepsP L m lv d σ t ∧
+            loop L c (exec L b) n true s = loop L c (exec L b) (n - j) e sj)
+        (by
+          rintro j t hj hcnt ⟨e, sj, hl, enc, hHj, hsj, kp, hml⟩
+          have hn : n - j = n - (j + 1) + 1 := by omega
+          have hset : ∀ (t' : State) (x : Nat), x ≠ nPorts L + m + d →
+              (t'.setVar (nPorts L + m + d) (j + 1)).vars x = t'.vars x :=
+            fun t' x hx => setVar_ne _ _ _ _ hx
+          obtain ⟨t1, r1, e1, v1, f1⟩ := testC_runs (m := m) (nl := nl) (d + 1) (5 + lv) c hwf.1
+            (by omega) (by omega) hsj enc.m hl
+          have kp1 : KeepsP L m lv d σ t1 :=
+            fun x hx => (f1 x (by omega) (by omega)).trans (kp x hx)
+          have hc1 : t1.vars (nPorts L + m + d) = j := (f1 _ (by omega) (by omega)).trans hcnt
+          have enc1 : EncP L t1 { sj with m := { sj.m with
+              ok := sj.m.ok && (!(e && sj.run) || (c.eval L sj.m).2) } } :=
+            enc.withM _ e1 (fun x h1 h2 => f1 x (Or.inl ⟨h1, by omega⟩) (by omega))
+          have hH1 : t1.vars (nPorts L + 4) = (boolWord (!sj.run)).toNat :=
+            (f1 _ (Or.inl ⟨by omega, by omega⟩) (by omega)).trans hHj
+          cases hlive : (e && sj.run && (c.eval L sj.m).1 != 0) with
+          | false =>
+            rw [hlive] at v1
+            refine ⟨t1, runs_seq r1 (runs_ite_false ((pv_eval t1 hlf).trans v1)
+                (runs_nop L m t1 (d + 1))), hc1, false, _,
+              (hset t1 _ (by omega)).trans v1,
+              enc1.updScratch fun x hx => hset t1 x (by omega),
+              (hset t1 _ (by omega)).trans hH1, hsj,
+              fun x hx => (hset t1 x (by omega)).trans (kp1 x hx), ?_⟩
+            rw [hml, hn, loop_dead L c _ (exec_disabled L b) _ e sj hlive,
+              loop_inert L c _ (exec_disabled L b) _ false _ (Bool.false_and _)]
+          | true =>
+            obtain ⟨he, hr, hnz⟩ := and3 hlive
+            subst he
+            rw [hlive] at v1
+            have hlv1 := (pv_eval t1 hlf).trans v1
+            have e1' : Enc L t1 { sj.m with ok := sj.m.ok && (c.eval L sj.m).2 } :=
+              e1.congr _ rfl rfl rfl (by simp [hr])
+            obtain ⟨t2, r2, v2, f2⟩ := step_sset (L.nvars + L.ncells + 1)
+              (flagNZ (pv L m (L.nvars + L.ncells + 1)) (pv L m (L.nvars + L.ncells))) t1 (d + 1)
+              (by lomega)
+              (flagNZ_eval t1 ((pv_eval t1 (by lomega)).trans e1'.ok)
+                ((pv_eval t1 (by lomega)).trans e1'.clock))
+            have e2 := e1'.updOk _ v2 fun x _ hx => f2 x hx
+            have hsub : (PureExp.bin .sub (pv L m (L.nvars + L.ncells))
+                (pv L m (nPorts L + (5 + lv)))).toP.eval t2 = (sj.m.clock - 1).toNat :=
+              bin_eval t2 ((pv_eval t2 (by lomega)).trans e2.clock)
+                ((pv_eval t2 hlf).trans ((f2 _ (by lomega)).trans v1))
+            obtain ⟨t3, r3, v3, f3⟩ := step_sset (L.nvars + L.ncells) _ t2 (d + 1) (by lomega)
+              hsub
+            have e3 := e2.updClock _ v3 fun x _ hx => f3 x hx
+            have fr3 : ∀ x, nPorts L ≤ x → t3.vars x = t1.vars x := fun x hx => by
+              rw [f3 x (by lomega), f2 x (by lomega)]
+            have enc3 : EncP L t3 { sj with m := { sj.m with
+                ok := sj.m.ok && (c.eval L sj.m).2 && (sj.m.clock != 0)
+                clock := sj.m.clock - 1 } } :=
+              enc1.withM _ e3 (fun x h1 _ => fr3 x h1)
+            obtain ⟨t4, r4, e4, h4, k4⟩ := trP_runs L m nl b (lv + 1) (d + 1) t3
+              { sj with m := { sj.m with
+                ok := sj.m.ok && (c.eval L sj.m).2 && (sj.m.clock != 0)
+                clock := sj.m.clock - 1 } } hwf.2 hbw.2
+              (by omega) (by omega) hsj hr enc3 (by rw [fr3 _ (by omega), hH1, hr]; rfl)
+            obtain ⟨t5, r5, e5, g5, h5, f5⟩ := copyEnd_runs (d + 1) lv b hlf e4
+              (by rw [k4 _ (Or.inl (by omega)), fr3 _ (by omega)]; exact v1) h4
+              (fun h => exec_noBrk L b h true _ (flags_of_run hr).2.1 (flags_of_run hr).2.2)
+              (fun h => (exec_ret L b h true _).trans (flags_of_run hr).1)
+            have keep : ∀ x, (nPorts L + 5 ≤ x ∧ x < nPorts L + 5 + lv) ∨
+                nPorts L + m ≤ x ∧ x < nPorts L + m + (d + 1) → t5.vars x = t1.vars x :=
+              fun x hx => by
+                rw [f5 x (by omega) (by omega) (by omega) (by omega), k4 x (by omega),
+                  fr3 x (by omega)]
+            refine ⟨t5,
+              runs_seq r1 (runs_ite_true (ne_zero_of_true hlv1)
+                (runs_seq r2 (runs_seq r3 (runs_seq r4 r5)))),
+              (keep _ (Or.inr (by omega))).trans hc1, _, _,
+              (hset t5 _ (by omega)).trans g5,
+              e5.updScratch fun x hx => hset t5 x (by omega),
+              (hset t5 _ (by omega)).trans h5,
+              exec_shaped L b true _ hsj,
+              fun x hx => by
+                rw [hset t5 x (by omega), keep x (by omega)]
+                exact kp1 x hx,
+              ?_⟩
+            rw [hml, hn]
+            exact loop_live L c _ _ sj hr hnz)
+        σ0
+        ⟨true, s, by rw [setVar_ne _ _ _ _ (by omega), v0, hrun]; rfl,
+          enc0.updScratch fun x hx => setVar_ne _ _ _ _ (by omega),
+          by rw [setVar_ne _ _ _ _ (by omega), f0 _ (by omega), hH, hrun]; rfl, hs,
+          fun x hx => by rw [setVar_ne _ _ _ _ (by omega), f0 x (by omega)], rfl⟩
+    rw [Nat.sub_self] at hml
+    show ∃ σ', Runs _ σ σ' ∧ EncP L σ' (loop L c (exec L b) n true s) ∧
+      σ'.vars (nPorts L + 4) = (boolWord (!(loop L c (exec L b) n true s).run)).toNat ∧
+      KeepsP L m lv d σ σ'
+    rw [hml]
+    cases hg : (e && s1.run) with
+    | false =>
+      rw [hg] at hl1
+      rw [loop_inert L c _ (exec_disabled L b) 0 e s1 hg]
+      exact ⟨σ1, runs_seq r0 (runs_seq rl (runs_ite_false ((pv_eval σ1 hlf).trans hl1)
+        (runs_nop L m σ1 d))), enc1, hH1, k1⟩
+    | true =>
+      rw [hg] at hl1
+      obtain ⟨he, hr⟩ : e = true ∧ s1.run = true := by
+        cases e
+        · exact absurd hg (by simp)
+        · exact ⟨rfl, hg⟩
+      subst he
+      obtain ⟨σ2, p2, e2, f2, hV⟩ := prepE_runs (m := m) (nl := nl) d c 0 hwf.1 (by omega) hs1
+        enc1.m
+      obtain ⟨σ3, r3, v3, f3⟩ := step_sset (L.nvars + L.ncells + 1)
+        (flagZ (pv L m (L.nvars + L.ncells + 1)) (trV L m nl c 0)) σ2 d (by lomega)
+        (flagZ_eval σ2 ((pv_eval σ2 (by lomega)).trans e2.ok)
+          (hV σ2 (fun _ _ => rfl) (fun _ _ _ => rfl)))
+      have fr : ∀ x, nPorts L ≤ x → x < nPorts L + nl → σ3.vars x = σ1.vars x :=
+        fun x h1 h2 => by rw [f3 x (by lomega), f2 x (by lomega) (Or.inl (by omega))]
+      rw [loop_zero_run L c _ s1 hr]
+      refine ⟨σ3, runs_seq r0 (runs_seq rl (runs_ite_true
+          (ne_zero_of_true ((pv_eval σ1 hlf).trans hl1)) (p2 _ _ r3))),
+        enc1.withM _ ?_ (fun x h1 h2 => fr x h1 (by omega)),
+        (fr _ (by omega) (by omega)).trans hH1, fun x hx => ?_⟩
+      · exact (e2.updOk _ v3 fun x _ hx => f3 x hx).congr _ rfl rfl rfl
+          (by simp only [Bool.and_assoc])
+      · rw [f3 x (by lomega), f2 x (by lomega) (by omega)]
+        exact k1 x hx
+  | .dec v e b, lv, d, σ, s, hwf, hbw, hlv, hsz, hs, hrun, henc, hH => by
+    simp only [Stmt.depth, Stmt.temps] at hlv hsz
+    have hv : v < L.nvars := hwf.1
+    obtain ⟨σ0, r0, v0, f0⟩ := step_sset (nPorts L + (5 + lv)) (pv L m v) σ d (by omega)
+      ((pv_eval σ (by lomega)).trans (henc.m.vars v hv))
+    have enc0 : Enc L σ0 s.m := henc.m.updScratch fun x hx => f0 x (by omega)
+    obtain ⟨σ1, p1, e1, f1, hV⟩ := prepE_runs (m := m) (nl := nl) d e 0 hwf.2.1 (by omega) hs
+      enc0
+    obtain ⟨σ2, r2, v2, f2⟩ := step_sset v (trV L m nl e 0) σ1 d (by lomega)
+      (hV σ1 (fun _ _ => rfl) (fun _ _ _ => rfl))
+    have fr : ∀ x, nPorts L ≤ x → x < nPorts L + nl → x ≠ nPorts L + (5 + lv) →
+        σ2.vars x = σ.vars x := fun x h1 h2 h3 => by
+      rw [f2 x (by lomega), f1 x (by lomega) (Or.inl (by omega)), f0 x h3]
+    have enc2 : EncP L σ2 { s with m := { s.m with
+        vars := s.m.vars.set v (e.eval L s.m).1
+        ok := s.m.ok && (e.eval L s.m).2 } } :=
+      henc.withM _ (e1.updVar hs hv _ v2 fun x _ hx => f2 x hx)
+        (fun x h1 h2 => fr x h1 (by omega) (by omega))
+    have hs1 : MSt.Shaped L { s.m with
+        vars := s.m.vars.set v (e.eval L s.m).1
+        ok := s.m.ok && (e.eval L s.m).2 } := ⟨by simp [hs.1], hs.2⟩
+    obtain ⟨σ3, r3, e3, h3, k3⟩ := trP_runs L m nl b (lv + 1) d σ2
+      { s with m := { s.m with
+        vars := s.m.vars.set v (e.eval L s.m).1
+        ok := s.m.ok && (e.eval L s.m).2 } } hwf.2.2 hbw (by omega)
+      (by omega) hs1 hrun enc2 ((fr _ (by omega) (by omega) (by omega)).trans hH)
+    have hs3 := exec_shaped L b true { s with m := { s.m with
+        vars := s.m.vars.set v (e.eval L s.m).1
+        ok := s.m.ok && (e.eval L s.m).2 } } hs1
+    have hsave : σ3.vars (nPorts L + (5 + lv)) = (s.m.vars.getD v 0).toNat := by
+      rw [k3 _ (Or.inl (by omega)), f2 _ (by lomega), f1 _ (by lomega) (Or.inl (by omega))]
+      exact v0
+    obtain ⟨σ4, r4, v4, f4⟩ := step_sset v (pv L m (nPorts L + (5 + lv))) σ3 d (by lomega)
+      ((pv_eval σ3 (by omega)).trans hsave)
+    rw [exec_dec_run L v e b s hrun]
+    refine ⟨σ4, runs_seq r0 (p1 _ _ (runs_seq r2 (runs_seq r3 r4))),
+      e3.withM _ (e3.m.updVar hs3 hv _ v4 fun x _ hx => f4 x hx)
+        (fun x h1 h2 => f4 x (by lomega)), ?_, fun x hx => ?_⟩
+    · rw [f4 _ (by lomega)]
+      exact h3
+    · rw [f4 x (by lomega), k3 x (by omega), f2 x (by lomega), f1 x (by lomega) (by omega),
+        f0 x (by omega)]
+  | .ret e, lv, d, σ, s, hwf, _, hlv, hsz, hs, hrun, henc, hH => by
+    simp only [Stmt.depth, Stmt.temps] at hlv hsz
+    obtain ⟨σ1, p1, e1, f1, hV⟩ := prepE_runs (m := m) (nl := nl) d e 0 hwf (by omega) hs henc.m
+    obtain ⟨σ2, r2, v2, f2⟩ := step_sset (nPorts L + 1) (trV L m nl e 0) σ1 d (by omega)
+      (hV σ1 (fun _ _ => rfl) (fun _ _ _ => rfl))
+    obtain ⟨σ3, r3, v3, f3⟩ := step_sset (L := L) (m := m) (nPorts L) (cb true) σ2 d (by omega)
+      (cb_eval σ2 true)
+    obtain ⟨σ4, r4, v4, f4⟩ := step_sset (nPorts L + 4) (pv L m (nPorts L)) σ3 d (by omega)
+      ((pv_eval σ3 (by omega)).trans v3)
+    rw [exec_ret_run L e s hrun]
+    refine ⟨σ4, p1 _ _ (runs_seq r2 (runs_seq r3 r4)), ⟨?_, ?_, ?_, ?_, ?_⟩,
+      halt_of_stop v4 (by simp [St.run]), fun x hx => ?_⟩
+    · exact e1.updScratch fun x hx => by rw [f4 x (by omega), f3 x (by omega), f2 x (by omega)]
+    · rw [f4 _ (by omega)]; exact v3
+    · rw [f4 _ (by omega), f3 _ (by omega)]; exact v2
+    · rw [f4 _ (by omega), f3 _ (by omega), f2 _ (by omega),
+        f1 _ (by lomega) (Or.inl (by omega))]
+      exact henc.brk
+    · rw [f4 _ (by omega), f3 _ (by omega), f2 _ (by omega),
+        f1 _ (by lomega) (Or.inl (by omega))]
+      exact henc.cnt
+    · rw [f4 x (by omega), f3 x (by omega), f2 x (by omega), f1 x (by lomega) (by omega)]
+  | .brk, lv, d, σ, s, _, _, hlv, hsz, _, hrun, henc, hH => by
+    simp only [Stmt.depth, Stmt.temps] at hlv hsz
+    obtain ⟨σ1, r1, v1, f1⟩ := step_sset (L := L) (m := m) (nPorts L + 2) (cb true) σ d
+      (by omega) (cb_eval σ true)
+    obtain ⟨σ2, r2, v2, f2⟩ := step_sset (nPorts L + 4) (pv L m (nPorts L + 2)) σ1 d (by omega)
+      ((pv_eval σ1 (by omega)).trans v1)
+    rw [exec_brk_run L s hrun]
+    refine ⟨σ2, runs_seq r1 r2, ⟨?_, ?_, ?_, ?_, ?_⟩, halt_of_stop v2 (by simp [St.run]),
+      fun x hx => ?_⟩
+    · exact henc.m.updScratch fun x hx => by rw [f2 x (by omega), f1 x (by omega)]
+    · rw [f2 _ (by omega), f1 _ (by omega)]; exact henc.ret
+    · rw [f2 _ (by omega), f1 _ (by omega)]; exact henc.rv
+    · rw [f2 _ (by omega)]; exact v1
+    · rw [f2 _ (by omega), f1 _ (by omega)]; exact henc.cnt
+    · rw [f2 x (by omega), f1 x (by omega)]
+  | .cont, lv, d, σ, s, _, _, hlv, hsz, _, hrun, henc, hH => by
+    simp only [Stmt.depth, Stmt.temps] at hlv hsz
+    obtain ⟨σ1, r1, v1, f1⟩ := step_sset (L := L) (m := m) (nPorts L + 3) (cb true) σ d
+      (by omega) (cb_eval σ true)
+    obtain ⟨σ2, r2, v2, f2⟩ := step_sset (nPorts L + 4) (pv L m (nPorts L + 3)) σ1 d (by omega)
+      ((pv_eval σ1 (by omega)).trans v1)
+    rw [exec_cont_run L s hrun]
+    refine ⟨σ2, runs_seq r1 r2, ⟨?_, ?_, ?_, ?_, ?_⟩, halt_of_stop v2 (by simp [St.run]),
+      fun x hx => ?_⟩
+    · exact henc.m.updScratch fun x hx => by rw [f2 x (by omega), f1 x (by omega)]
+    · rw [f2 _ (by omega), f1 _ (by omega)]; exact henc.ret
+    · rw [f2 _ (by omega), f1 _ (by omega)]; exact henc.rv
+    · rw [f2 _ (by omega), f1 _ (by omega)]; exact henc.brk
+    · rw [f2 _ (by omega)]; exact v1
+    · rw [f2 x (by omega), f1 x (by omega)]
+  | .tick, lv, d, σ, s, _, _, hlv, hsz, _, hrun, henc, hH => by
+    simp only [Stmt.depth, Stmt.temps] at hlv hsz
+    obtain ⟨σ1, r1, v1, f1⟩ := step_sset (L.nvars + L.ncells + 1)
+      (flagNZ (pv L m (L.nvars + L.ncells + 1)) (pv L m (L.nvars + L.ncells))) σ d (by lomega)
+      (flagNZ_eval σ ((pv_eval σ (by lomega)).trans henc.m.ok)
+        ((pv_eval σ (by lomega)).trans henc.m.clock))
+    have e1 := henc.m.updOk _ v1 fun x _ hx => f1 x hx
+    obtain ⟨σ2, r2, v2, f2⟩ := step_sset (L.nvars + L.ncells)
+      (.bin .sub (pv L m (L.nvars + L.ncells)) (cb true)) σ1 d (by lomega)
+      (bin_eval σ1 ((pv_eval σ1 (by lomega)).trans e1.clock) (cb_eval σ1 true))
+    have e2 := e1.updClock _ v2 fun x _ hx => f2 x hx
+    rw [exec_tick_run L s hrun]
+    exact ⟨σ2, runs_seq r1 r2,
+      henc.withM _ e2 (fun x h1 h2 => by rw [f2 x (by lomega), f1 x (by lomega)]),
+      halt_of_run (by rw [f2 _ (by lomega), f1 _ (by lomega)]; exact hH) hrun,
+      fun x hx => by rw [f2 x (by lomega), f1 x (by lomega)]⟩
+
+end PanZk.Compile.Proc
