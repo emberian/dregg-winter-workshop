@@ -15,11 +15,28 @@ use dsig_field::{Ext5, Fp, Transcript, poly};
 /// (or carry an outer protocol's prefix); the statement (pin and public inputs) is absorbed
 /// first. Returns the proof and the claims a commitment scheme must discharge.
 pub fn prove(witness: &Witness, oracle: &mut impl Oracle, t: &mut Transcript) -> Result<(Proof, Claims), WitnessError> {
+    prove_deferring(witness, &[], oracle, t)
+}
+
+/// [`prove`] with the public columns `deferred` (`(table, column)` indices, strictly increasing)
+/// bound by the caller instead of by the statement: they are not absorbed, their values at each
+/// evaluation point are sent like a committed column's, and they come back as [`EvalClaim`]s.
+/// The caller must have bound those columns in `t` before this call (for instance by absorbing
+/// a commitment that contains them) and must discharge their claims against that binding.
+pub fn prove_deferring(
+    witness: &Witness,
+    deferred: &[(usize, usize)],
+    oracle: &mut impl Oracle,
+    t: &mut Transcript,
+) -> Result<(Proof, Claims), WitnessError> {
     witness.check()?;
     let desc = witness.descriptor();
+    if !protocol::deferred_ok(desc, deferred) {
+        return Err(WitnessError::Deferred);
+    }
     let cols = witness.columns();
     let plan = Schedule::new(desc);
-    protocol::bind_statement(desc, cols, t);
+    protocol::bind_statement(desc, cols, deferred, t);
     let mut w = Writer::default();
     let mut claims = Claims::new(desc);
 
@@ -48,7 +65,7 @@ pub fn prove(witness: &Witness, oracle: &mut impl Oracle, t: &mut Transcript) ->
         tables.extend(zc.refs.iter().map(|&c| cols[zc.table][c].iter().map(|v| Ext5::from_base(*v)).collect()));
         let f = |v: &[Ext5]| v[0] * protocol::gate_combination(desc, &zc.gates, &gpows, |c| v[1 + slot[c]]);
         let (point, finals) = sumcheck::prove(tables, zc.degree, f, &mut w, t);
-        emit_evals(desc, zc.table, &zc.refs, &finals[1..], point, &mut w, t, &mut claims);
+        emit_evals(desc, deferred, zc.table, &zc.refs, &finals[1..], point, &mut w, t, &mut claims);
     }
 
     for g in &plan.gkrs {
@@ -64,14 +81,15 @@ pub fn prove(witness: &Witness, oracle: &mut impl Oracle, t: &mut Transcript) ->
             .collect();
         let point = logup::prove(leaves, &mut w, t);
         let finals: Vec<Ext5> = g.refs.iter().map(|&c| poly::mle_eval_base(&tc[c], &point)).collect();
-        emit_evals(desc, g.table, &g.refs, &finals, point, &mut w, t, &mut claims);
+        emit_evals(desc, deferred, g.table, &g.refs, &finals, point, &mut w, t, &mut claims);
     }
     Ok((w.finish(), claims))
 }
 
-/// Send the committed columns' values among `refs` at `point` and record their claims.
+/// Send the committed and deferred columns' values among `refs` at `point` and record their claims.
 fn emit_evals(
     desc: &PiopDescriptor,
+    deferred: &[(usize, usize)],
     table: usize,
     refs: &[usize],
     values: &[Ext5],
@@ -80,11 +98,11 @@ fn emit_evals(
     t: &mut Transcript,
     claims: &mut Claims,
 ) {
-    let columns = desc.tables()[table].columns();
+    let tab = &desc.tables()[table];
     let sent: Vec<(usize, Ext5)> = refs
         .iter()
         .zip(values)
-        .filter(|(c, _)| columns[**c].kind() == ColumnKind::Committed)
+        .filter(|(c, _)| protocol::is_sent(tab, deferred, table, **c))
         .map(|(c, v)| (*c, *v))
         .collect();
     w.exts(t, LABEL_EVALS, &sent.iter().map(|(_, v)| *v).collect::<Vec<_>>());

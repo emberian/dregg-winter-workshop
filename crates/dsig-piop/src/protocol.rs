@@ -7,6 +7,7 @@ use dsig_field::{Ext5, Fp, Transcript};
 
 pub(crate) const LABEL_STATEMENT: &[u8] = b"dsig-piop/v1/statement";
 pub(crate) const LABEL_PUBLIC: &[u8] = b"dsig-piop/public";
+pub(crate) const LABEL_DEFERRED: &[u8] = b"dsig-piop/deferred";
 pub(crate) const LABEL_COMMIT: &[u8] = b"dsig-piop/commit";
 pub(crate) const LABEL_EVALS: &[u8] = b"dsig-piop/evals";
 
@@ -67,12 +68,35 @@ impl Schedule {
     }
 }
 
-/// Bind the descriptor and the public inputs before anything else.
-pub(crate) fn bind_statement(desc: &PiopDescriptor, cols: &[Vec<Vec<Fp>>], t: &mut Transcript) {
+/// Whether `deferred` is a strictly increasing list of public columns of `desc`.
+pub(crate) fn deferred_ok(desc: &PiopDescriptor, deferred: &[(usize, usize)]) -> bool {
+    deferred.windows(2).all(|w| w[0] < w[1])
+        && deferred.iter().all(|&(ti, ci)| {
+            desc.tables().get(ti).and_then(|t| t.columns().get(ci)).is_some_and(|c| c.kind() == ColumnKind::Public)
+        })
+}
+
+/// Whether the prover sends the value of column `(ti, ci)` at each evaluation point, leaving a
+/// claim for the caller: committed columns and deferred public ones.
+pub(crate) fn is_sent(table: &Table, deferred: &[(usize, usize)], ti: usize, ci: usize) -> bool {
+    match table.columns()[ci].kind() {
+        ColumnKind::Committed => true,
+        ColumnKind::Public => deferred.binary_search(&(ti, ci)).is_ok(),
+        ColumnKind::Preprocessed => false,
+    }
+}
+
+/// Bind the descriptor and the public inputs before anything else. Deferred public columns are
+/// not absorbed (the caller's commitment binds them); the list of them is.
+pub(crate) fn bind_statement(desc: &PiopDescriptor, cols: &[Vec<Vec<Fp>>], deferred: &[(usize, usize)], t: &mut Transcript) {
     t.absorb(LABEL_STATEMENT, desc.pin());
+    if !deferred.is_empty() {
+        let list: Vec<u8> = deferred.iter().flat_map(|&(ti, ci)| [(ti as u64).to_le_bytes(), (ci as u64).to_le_bytes()]).flatten().collect();
+        t.absorb(LABEL_DEFERRED, &list);
+    }
     for (ti, table) in desc.tables().iter().enumerate() {
         for (ci, c) in table.columns().iter().enumerate() {
-            if c.kind() == ColumnKind::Public {
+            if c.kind() == ColumnKind::Public && deferred.binary_search(&(ti, ci)).is_err() {
                 t.absorb_fp(LABEL_PUBLIC, &cols[ti][ci]);
             }
         }

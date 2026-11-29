@@ -602,7 +602,7 @@ pub fn prove_zk(
     let desc = witness.descriptor();
     let raw_cols = witness.columns();
     let plan = Schedule::new(desc);
-    protocol::bind_statement(desc, raw_cols, t);
+    protocol::bind_statement(desc, raw_cols, &[], t);
 
     // 1. Build `(n_t + 2)`-variable blinded columns for every table.
     let mut ext_cols: Vec<Vec<Vec<Fp>>> = Vec::with_capacity(desc.tables().len());
@@ -1037,11 +1037,11 @@ pub fn verify_zk(
     proof: &ZkPiopProof,
     t: &mut Transcript,
 ) -> Result<Vec<KeccakObligation>, ZkVerifyError> {
-    public.check().map_err(ZkVerifyError::PublicInputs)?;
+    public.check_except(&[]).map_err(ZkVerifyError::PublicInputs)?;
     let desc = public.descriptor();
     let pub_cols = public.columns();
     let plan = Schedule::new(desc);
-    protocol::bind_statement(desc, pub_cols, t);
+    protocol::bind_statement(desc, pub_cols, &[], t);
 
     if proof.table_commits.len() != plan.committed.len()
         || proof.table_whir_proofs.len() != plan.committed.len()
