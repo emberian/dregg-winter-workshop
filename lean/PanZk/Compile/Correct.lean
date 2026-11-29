@@ -263,4 +263,101 @@ theorem compile_run (L : Layout) (p : FStmt) (s : MSt) (hs : s.Shaped L) (hwf : 
   · show (evalGates pin (outG _ _)).drop ((outG _ _).length - (outWires (compileBody L p).1).length) = _
     rw [ev, ln, Nat.add_sub_cancel, ← evalGates_length pin (compileBody L p).2, List.drop_left]
 
+/-! ## The public statement -/
+
+/-- The public column: the input bits on the first rows, the output bits on the last `nOut`
+rows of the circuit, zero elsewhere. -/
+def pubOf (c : Circuit) (ins outs : List Bool) : TableAssignment := fun _ _ r =>
+  if r < ins.length then bit (ins.getD r false)
+  else if c.gates.length - c.nOut ≤ r then bit (outs.getD (r - (c.gates.length - c.nOut)) false)
+  else Fp61.ofNat 0
+
+/-- The public assignment claiming that the program takes `sIn` to `sOut` and ends normally. -/
+def statementOf (L : Layout) (p : FStmt) (sIn sOut : MSt) : TableAssignment :=
+  pubOf (compile L p) (stateBits sIn) (stateBits sOut ++ [true])
+
+theorem bit_inj {a b : Bool} (h : bit a = bit b) : a = b := by
+  cases a <;> cases b <;> first | rfl | exact absurd h (by decide)
+
+theorem list_ext_getD {l l' : List Bool} (hl : l.length = l'.length)
+    (h : ∀ j, j < l.length → l.getD j false = l'.getD j false) : l = l' := by
+  apply List.ext_getElem hl
+  intro j h1 h2
+  have := h j h1
+  simpa [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h1, List.getElem?_eq_getElem h2] using this
+
+theorem getD_drop' (l : List Bool) (k j : Nat) : (l.drop k).getD j false = l.getD (k + j) false := by
+  simp [List.getD_eq_getElem?_getD]
+
+/-- **Soundness.** A satisfying witness for the statement `sIn ↦ sOut` exists only if crepLang
+evaluates the program from `sIn` to `sOut` and ends normally. -/
+theorem compile_sound (L : Layout) (amb : CrepState) (p : FStmt) (sIn sOut : MSt)
+    (hwf : p.WF L) (hin : sIn.Shaped L) (hout : sOut.Shaped L)
+    (hfit : (compile L p).gates.length ≤ 2 ^ 24) (wit : TableAssignment)
+    (hsat : Sat (compileDescriptor L p) (statementOf L p sIn sOut) wit) :
+    Crep.evaluate p.toCrep (sIn.toCrep amb L.base) = .ok (none, sOut.toCrep amb L.base) := by
+  obtain ⟨wf, hno, hsz, hinp, _, hdrop⟩ := compile_run L p sIn hin hwf
+    (fun r => (stateBits sIn).getD r false) (fun _ _ => rfl)
+  have hil := stateBits_length hin
+  have hol := stateBits_length hout
+  have hml := stateBits_length (mexec_shaped L p true { sIn with ok := true } hin)
+  have hpm := circuitDescriptor_sound (compile L p) wf hfit (statementOf L p sIn sOut) wit
+    (fun r => (stateBits sIn).getD r false)
+    (fun r hr => by simp [statementOf, pubOf, hil, hinp r hr]) hsat
+  have hlist : stateBits sOut ++ [true] =
+      stateBits (mexec L p true { sIn with ok := true }) ++
+        [(mexec L p true { sIn with ok := true }).ok] := by
+    apply list_ext_getD (by simp [hol, hml])
+    intro j hj
+    have hj' : j < nIn L + 1 := by simpa [hol] using hj
+    have hr := hpm ((compile L p).gates.length - (compile L p).nOut + j) (by
+      simp only [Circuit.isPub, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+      exact ⟨by omega, .inr (by omega)⟩)
+    have hnlt : ¬ ((compile L p).gates.length - (compile L p).nOut + j < nIn L) := by omega
+    simp only [statementOf, pubOf, hil, hnlt, ↓reduceIte, Nat.le_add_right, Nat.add_sub_cancel_left] at hr
+    have := bit_inj hr
+    rw [this, ← hdrop, getD_drop']
+  obtain ⟨hbits, hok⟩ := List.append_inj hlist (by rw [hol, hml])
+  have hok' : (mexec L p true { sIn with ok := true }).ok = true := by
+    simpa using hok.symm
+  obtain ⟨hv, hm, hc⟩ := stateBits_inj hout (mexec_shaped L p true { sIn with ok := true } hin) hbits
+  have := mexec_sound L amb p { sIn with ok := true } hwf hin hok'
+  simpa [MSt.toCrep, hv, hm, hc] using this
+
+/-- **Completeness.** If crepLang evaluates the program from `sIn` normally, and the initial
+clock is within every loop bound, then the statement `sIn ↦ sOut` for the final state `sOut`
+is satisfied by the honest witness. -/
+theorem compile_complete (L : Layout) (amb : CrepState) (p : FStmt) (sIn : MSt)
+    (hwf : p.WF L) (hin : sIn.Shaped L) (hclock : p.Fits sIn.clock.toNat)
+    (hfit : (compile L p).gates.length ≤ 2 ^ 24) (cs' : CrepState)
+    (h : Crep.evaluate p.toCrep (sIn.toCrep amb L.base) = .ok (none, cs')) :
+    ∃ sOut : MSt, sOut.Shaped L ∧ cs' = sOut.toCrep amb L.base ∧
+      Sat (compileDescriptor L p) (statementOf L p sIn sOut)
+        (witnessOf (compile L p) (fun r => (stateBits sIn).getD r false)) := by
+  have hok := mexec_complete L amb p { sIn with ok := true } hwf hin rfl hclock cs' h
+  have hsound := mexec_sound L amb p { sIn with ok := true } hwf hin hok
+  have hm := mexec_shaped L p true { sIn with ok := true } hin
+  refine ⟨mexec L p true { sIn with ok := true }, hm, ?_, ?_⟩
+  · have e : Crep.evaluate p.toCrep (sIn.toCrep amb L.base) =
+        .ok (none, (mexec L p true { sIn with ok := true }).toCrep amb L.base) := hsound
+    rw [h] at e
+    injection e with e
+    exact (Prod.mk.inj e).2
+  obtain ⟨wf, hno, hsz, hinp, hval, hdrop⟩ := compile_run L p sIn hin hwf
+    (fun r => (stateBits sIn).getD r false) (fun _ _ => rfl)
+  have hil := stateBits_length hin
+  refine circuitDescriptor_complete (compile L p) wf hfit _ _ (fun r hr => ?_)
+  simp only [Circuit.isPub, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at hr
+  by_cases hlt : r < nIn L
+  · simp only [statementOf, pubOf, hil, hlt, ↓reduceIte]
+    rw [hval r hlt]
+  · have hge : (compile L p).gates.length - (compile L p).nOut ≤ r := by
+      rcases hr.2 with h1 | h1
+      · exact absurd (hinp r h1) hlt
+      · exact h1
+    simp only [statementOf, pubOf, hil, hlt, hge, ↓reduceIte]
+    have e : r = (compile L p).gates.length - (compile L p).nOut +
+        (r - ((compile L p).gates.length - (compile L p).nOut)) := by omega
+    conv => rhs; rw [e, ← getD_drop', hdrop, hok]
+
 end PanZk.Compile
