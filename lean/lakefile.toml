@@ -13,3 +13,7 @@ root = "ArtCheck"
 [[lean_exe]]
 name = "panzk-emit"
 root = "Emit"
+
+[[lean_exe]]
+name = "panzk-pancake"
+root = "PancakeCheck"
