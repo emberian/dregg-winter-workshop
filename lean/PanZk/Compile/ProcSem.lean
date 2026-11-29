@@ -1466,4 +1466,130 @@ theorem execEntry_classify (L : Layout) (f : Name) (body : Stmt) (s : St) (cs cs
       · simp only at h; cases h; exact .inr (.inl rfl)
       · simp only at h; cases h; exact .inr (.inr rfl)
 
+/-! ## Teeth
+
+Each weakening of the definitions or of the hypotheses is refuted on a concrete program. -/
+
+namespace Tooth
+
+def L1 : Layout := ⟨1, 0, 0⟩
+
+/-- One slot holding `v`, no cells, no completion pending. -/
+def st (v clock : Word) : St := ⟨⟨[v], [], clock, true⟩, false, 0, false, false⟩
+
+def cst (locals : List (Nat × WordLab)) (clock : Nat) (code : List (Name × Crep.Function)) :
+    CrepState :=
+  ⟨locals, [], [], [], [], clock, false, 0, 0, code, 0, []⟩
+
+theorem rel_st (v clock : Word) (code : List (Name × Crep.Function)) :
+    Rel L1 [0] (st v clock) (cst [(0, .Word v)] clock.toNat code) := by
+  refine ⟨fun i => ?_, rfl, rfl, rfl⟩
+  by_cases h : i = 0
+  · subst h; simp [cst, st, Pancake.lookup]
+  · simp [cst, Pancake.lookup, h]
+
+/-- The mutant of `loop` in which a copy whose body broke does not disable the rest. -/
+def loopKeep (L : Layout) (c : FExp) (body : Bool → St → St) : Nat → Bool → St → St
+  | 0, en, s =>
+    let g := en && s.run
+    let r := c.eval L s.m
+    { s with m := { s.m with ok := s.m.ok && (!g || (r.2 && r.1 == 0)) } }
+  | n + 1, en, s =>
+    let g := en && s.run
+    let r := c.eval L s.m
+    let live := g && r.1 != 0
+    let s1 : St :=
+      { s with m := { s.m with
+          ok := s.m.ok && (!g || r.2) && (!live || s.m.clock != 0)
+          clock := if live then s.m.clock - 1 else s.m.clock } }
+    let s2 := body live s1
+    let s3 : St := { s2 with cnt := s2.cnt && !live, brk := s2.brk && !live }
+    loopKeep L c body n live s3
+
+/-- `while (x) { x = x - 1; break }`. -/
+def decBreak : Stmt := .seq (.assign 0 (.op .Sub (.var 0) (.const 1))) .brk
+
+/-- Tooth 1: the mutant loop accepts a run from `x = 2` that ends with `x = 0`, but crepLang
+leaves the loop at the `Break` with `x = 1`. -/
+theorem loopKeep_accepts_wrong_state :
+    (loopKeep L1 (.var 0) (exec L1 decBreak) 2 true (st 2 5)).m.ok = true ∧
+    ∀ cs', Crep.evaluate (Stmt.while 2 (.var 0) decBreak).toCrep (cst [(0, .Word 2)] 5 []) =
+        .ok (none, cs') →
+      ¬ Rel L1 [0] (loopKeep L1 (.var 0) (exec L1 decBreak) 2 true (st 2 5)) cs' := by
+  have hm : (loopKeep L1 (.var 0) (exec L1 decBreak) 2 true (st 2 5)).m.vars = [0] := by decide
+  refine ⟨by decide, fun cs' he hrel => ?_⟩
+  have hwf : (Stmt.while 2 (.var 0) decBreak).WF L1 [0] := by
+    simp [Stmt.WF, expWF, decBreak, L1]
+  have hok : (exec L1 (Stmt.while 2 (.var 0) decBreak) true (st 2 5)).m.ok = true := by decide
+  have hret : (exec L1 (Stmt.while 2 (.var 0) decBreak) true (st 2 5)).ret = false := by decide
+  have hv : (exec L1 (Stmt.while 2 (.var 0) decBreak) true (st 2 5)).m.vars = [1] := by decide
+  obtain ⟨cs1, e1, _, r1⟩ := exec_sound_scoped L1 [0] _ (st 2 5) (cst [(0, .Word 2)] 5 [])
+    hwf ⟨rfl, rfl⟩ rfl (rel_st 2 5 []) hok
+  rw [he] at e1
+  simp only [Except.ok.injEq, Prod.mk.injEq] at e1
+  obtain ⟨_, rfl⟩ := e1
+  simp only [hret, Bool.false_eq_true, ↓reduceIte] at r1
+  have a := r1.1 0
+  have b := hrel.1 0
+  rw [hv] at a
+  rw [hm] at b
+  rw [a] at b
+  simp at b
+
+/-- Tooth 2a: without `hrun`, soundness fails. From a state with `Break` pending the run is
+inert and stands for `Break`, but crepLang performs the assignment and ends normally. -/
+theorem sound_needs_run :
+    let s : St := { st 2 5 with brk := true }
+    (Stmt.assign 0 (.const 7)).WF L1 [0] ∧ s.m.Shaped L1 ∧
+    Rel L1 [0] s (cst [(0, .Word 2)] 5 []) ∧
+    (exec L1 (.assign 0 (.const 7)) true s).m.ok = true ∧
+    ¬ ∃ cs', Crep.evaluate (Stmt.assign 0 (.const 7)).toCrep (cst [(0, .Word 2)] 5 []) =
+      .ok ((exec L1 (.assign 0 (.const 7)) true s).result, cs') := by
+  refine ⟨by simp [Stmt.WF, expWF, L1], ⟨rfl, rfl⟩, rel_st 2 5 [], by decide, ?_⟩
+  rintro ⟨cs', h⟩
+  have hres : (exec L1 (.assign 0 (.const 7)) true { st 2 5 with brk := true }).result =
+      some .Break := rfl
+  rw [hres] at h
+  simp [Stmt.toCrep, FExp.toCrep, evaluate_assign, Crep.eval, cst, Pancake.lookup] at h
+
+/-- Tooth 2b: without the scope part of `Rel`, soundness fails. With slot `0` undeclared in
+crepLang the unrolled run accepts the assignment, and crepLang reports `Error`. -/
+theorem sound_needs_scope :
+    let cs := cst [] 5 []
+    (Stmt.assign 0 (.const 7)).WF L1 [0] ∧ (st 2 5).m.Shaped L1 ∧ (st 2 5).run = true ∧
+    cs.memaddrs = addrsFrom L1.base (st 2 5).m.mem.length ∧
+    cs.memory = memFrom L1.base (st 2 5).m.mem ∧ cs.clock = (st 2 5).m.clock.toNat ∧
+    (exec L1 (.assign 0 (.const 7)) true (st 2 5)).m.ok = true ∧
+    (exec L1 (.assign 0 (.const 7)) true (st 2 5)).result = none ∧
+    Crep.evaluate (Stmt.assign 0 (.const 7)).toCrep cs = .ok (some .Error, cs) := by
+  refine ⟨by simp [Stmt.WF, expWF, L1], ⟨rfl, rfl⟩, rfl, rfl, rfl, rfl, by decide, by decide, ?_⟩
+  simp [Stmt.toCrep, FExp.toCrep, evaluate_assign, Crep.eval, cst, Pancake.lookup]
+
+/-- Tooth 2c: without `NoShadow`, the `RelRet` clause of `exec_sound` fails. A `Dec` of a slot
+in scope around a `Return` leaves the outer binding in the crepLang locals. -/
+theorem exec_sound_needs_noShadow :
+    let p : Stmt := .dec 0 (.const 5) (.ret (.const 7))
+    p.WF L1 [0] ∧ (exec L1 p true (st 2 5)).m.ok = true ∧ (exec L1 p true (st 2 5)).ret = true ∧
+    ∃ cs', Crep.evaluate p.toCrep (cst [(0, .Word 2)] 5 []) =
+        .ok ((exec L1 p true (st 2 5)).result, cs') ∧ cs'.locals = [(0, .Word 2)] := by
+  refine ⟨by simp [Stmt.WF, expWF, L1], by decide, by decide, ?_⟩
+  have hres : (exec L1 (.dec 0 (.const 5) (.ret (.const 7))) true (st 2 5)).result =
+      some (.Return (.Word 7)) := rfl
+  rw [hres]
+  simp [Stmt.toCrep, FExp.toCrep, evaluate_dec, evaluate_return, Crep.eval, Crep.restoreLocal,
+    Crep.emptyLocals, cst, Pancake.lookup, Pancake.insert]
+
+/-- Tooth 3: `execEntry` without the requirement that the body returned accepts a body that
+falls off its end, which crepLang reports as `Error`. -/
+theorem entry_needs_ret :
+    let cs := cst [] 5 [("f", ⟨[], Stmt.skip.toCrep⟩)]
+    (exec L1 .skip true (entryIn (st 2 5))).m.ok = true ∧
+    (execEntry L1 .skip (st 2 5)).m.ok = false ∧
+    ∃ cs', Crep.evaluate (.Call none "f" []) cs = .ok (some .Error, cs') := by
+  refine ⟨by decide, by decide, ?_⟩
+  simp [evaluate_call_tail, Crep.evalList, Crep.lookupCode, cst, Pancake.lookup, allDistinct,
+    Stmt.toCrep, evaluate_skip]
+
+end Tooth
+
 end PanZk.Compile.Proc
