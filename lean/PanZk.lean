@@ -4,6 +4,7 @@ import PanZk.HolMeta.Intern
 import PanZk.HolMeta.Sound
 import PanZk.HolMeta.Sem
 import PanZk.HolMeta.TypeDef
+import PanZk.HolMeta.Subst
 import PanZk.Pancake.Vector
 import PanZk.Pancake.Pan
 import PanZk.Pancake.Compile
