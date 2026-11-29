@@ -13,6 +13,9 @@ clock and `ok`) followed by `ret`, `rv`, `brk` and `cnt`.
   the encodings of `exec` and `execEntry`;
 * `bodyRegion_isWord`, `entryRegion_isWord`: the regions are word regions;
 * `encodeP_lt`, `encodeP_inj`: the encoding is made of words and determines a shaped state;
+* `bodyStmt_wordOps`, `entryStmt_wordOps`, `fragStmt_wordOps`: a source without
+  multiplication, shifts, bitwise operators or bit tests translates to `add`, `sub`, `ltu`,
+  `eq` and `ne` only;
 * `tooth_break_keeps_looping`: a loop whose copies ignore `Break` differs from `exec`.
 
 `exec` masks every statement by "enabled and no completion pending". The translation branches
@@ -1309,5 +1312,250 @@ theorem bodyRegion_isWord (L : Layout) (scope : List Nat) (p : Stmt) (hwf : p.WF
 theorem entryRegion_isWord (L : Layout) (body : Stmt) (hwf : body.WF L []) (hb : body.BoundsWord) :
     (entryRegion L body).IsWord :=
   wrapP_isWord L _ _ (entryStmt_stmtOk L body (Stmt.WF.inLayout L body [] hwf) hb)
+
+/-! ## Word operators
+
+dsig's word backend makes `add`, `sub`, `ltu`, `eq` and `ne` cheap and the bitwise operators,
+shifts and `mul` dear. A source without the dear operators translates to a statement with only
+the cheap ones. -/
+
+/-- The operator is one of `add`, `sub`, `ltu`, `eq`, `ne`. -/
+def wordOp : BOp → Prop
+  | .add | .sub | .ltu | .eq | .ne => True
+  | _ => False
+
+/-- Every operator of the expression is a word operator. -/
+def _root_.Dsig.Compiler.PanCatenaWeld.PureExp.wordOps {k : Nat} : PureExp k → Prop
+  | .const _ | .var _ => True
+  | .bin op a b => wordOp op ∧ a.wordOps ∧ b.wordOps
+
+/-- Every operator of the statement is a word operator. -/
+def _root_.Dsig.Compiler.PanCatenaWeld.PureStmt.wordOps {k : Nat} : PureStmt k → Prop
+  | .assign _ e => e.wordOps
+  | .seq a b => a.wordOps ∧ b.wordOps
+  | .ite c t e => c.wordOps ∧ t.wordOps ∧ e.wordOps
+  | .rep _ b => b.wordOps
+
+/-- The expression uses no multiplication, shift, bitwise operator or bit test. -/
+def _root_.PanZk.Compile.FExp.WordOps : FExp → Prop
+  | .const _ | .var _ => True
+  | .load a => a.WordOps
+  | .op o a b => (o = .Add ∨ o = .Sub) ∧ a.WordOps ∧ b.WordOps
+  | .mul _ _ | .shift _ _ _ => False
+  | .cmp c a b => (c ≠ .Test ∧ c ≠ .NotTest) ∧ a.WordOps ∧ b.WordOps
+
+/-- Every expression of the fragment statement satisfies `FExp.WordOps`. -/
+def _root_.PanZk.Compile.FStmt.WordOps : FStmt → Prop
+  | .skip => True
+  | .assign _ e => e.WordOps
+  | .store a v => a.WordOps ∧ v.WordOps
+  | .seq a b => a.WordOps ∧ b.WordOps
+  | .ite c t e => c.WordOps ∧ t.WordOps ∧ e.WordOps
+  | .while _ c b => c.WordOps ∧ b.WordOps
+
+/-- Every expression of the procedure body satisfies `FExp.WordOps`. -/
+def Stmt.WordOps : Stmt → Prop
+  | .skip | .brk | .cont | .tick => True
+  | .assign _ e | .ret e => e.WordOps
+  | .store a v => a.WordOps ∧ v.WordOps
+  | .seq a b => a.WordOps ∧ b.WordOps
+  | .ite c t e => c.WordOps ∧ t.WordOps ∧ e.WordOps
+  | .while _ c b => c.WordOps ∧ b.WordOps
+  | .dec _ e b => e.WordOps ∧ b.WordOps
+
+section WordOps
+
+variable (L : Layout) (m nl : Nat)
+
+theorem wordOps_pre {k : Nat} : ∀ {l : List (PureStmt k)} {st : PureStmt k},
+    AllS PureStmt.wordOps l → st.wordOps → (pre l st).wordOps
+  | [], _, _, h => h
+  | x :: l, _, hl, h =>
+    ⟨hl x (by simp), wordOps_pre (fun y hy => hl y (by simp [hy])) h⟩
+
+theorem wordOps_cmpE (c : Cmp) (hc : c ≠ .Test ∧ c ≠ .NotTest) {k : Nat} {a b : PureExp k}
+    (ha : a.wordOps) (hb : b.wordOps) : (cmpE c a b).wordOps := by
+  cases c <;> simp_all [cmpE, notE, cw, PureExp.wordOps, wordOp]
+
+theorem wordOps_trV : ∀ (e : FExp) (o : Nat), e.WordOps → (trV L m nl e o).wordOps
+  | .const _, _, _ => trivial
+  | .var _, _, _ => trivial
+  | .load _, _, _ => trivial
+  | .op f a b, o, h =>
+    ⟨by rcases h.1 with rfl | rfl <;> trivial, wordOps_trV a o h.2.1, wordOps_trV b _ h.2.2⟩
+  | .cmp c a b, o, h => wordOps_cmpE c h.1 (wordOps_trV a o h.2.1) (wordOps_trV b _ h.2.2)
+
+theorem wordOps_loadCells (t : Nat) : ∀ (n j : Nat) (b : Word), (loadCells L m t n j b).wordOps
+  | 0, _, _ => ⟨trivial, trivial⟩
+  | n + 1, j, b => ⟨⟨trivial, trivial, trivial⟩, trivial, wordOps_loadCells t n (j + 1) (b + 8)⟩
+
+theorem wordOps_prep : ∀ (e : FExp) (o : Nat), e.WordOps → AllS PureStmt.wordOps (prep L m nl e o)
+  | .const _, _, _ => AllS.nil
+  | .var _, _, _ => AllS.nil
+  | .load a, o, h =>
+    (wordOps_prep a o h).append
+      (AllS.cons (wordOps_trV L m nl a o h) (AllS.cons (wordOps_loadCells L m _ _ _ _) AllS.nil))
+  | .op _ a b, o, h => (wordOps_prep a o h.2.1).append (wordOps_prep b _ h.2.2)
+  | .cmp _ a b, o, h => (wordOps_prep a o h.2.1).append (wordOps_prep b _ h.2.2)
+
+theorem wordOps_storeCells (ta tv : Nat) : ∀ (n j : Nat) (b : Word),
+    (storeCells L m ta tv n j b).wordOps
+  | 0, _, _ => trivial
+  | n + 1, j, b =>
+    ⟨⟨trivial, trivial, trivial⟩, trivial, wordOps_storeCells ta tv n (j + 1) (b + 8)⟩
+
+theorem wordOps_testC (c : FExp) (lv : Nat) (h : c.WordOps) : (testC L m nl c lv).wordOps := by
+  have hf : (flagNZ (pv L m (nPorts L + lv)) (trV L m nl c 0)).wordOps :=
+    ⟨trivial, ⟨trivial, wordOps_trV L m nl c 0 h, trivial⟩, trivial⟩
+  unfold testC
+  split
+  · exact hf
+  · exact ⟨trivial, wordOps_pre (wordOps_prep L m nl c 0 h) hf, trivial⟩
+
+theorem wordOps_loop (n : Nat) (c : FExp) (body : PureStmt (nPorts L + m)) (lv : Nat)
+    (hc : c.WordOps) (hb : body.wordOps) :
+    (PureStmt.seq (sset L m (nPorts L + lv) (cb true))
+      (.seq (.rep n (loopBody L m nl c body lv)) (loopExit L m nl c lv))).wordOps :=
+  ⟨trivial,
+    ⟨wordOps_testC L m nl c lv hc, trivial,
+      ⟨⟨trivial, ⟨trivial, trivial, trivial⟩, trivial⟩, ⟨trivial, trivial, trivial⟩, hb⟩,
+      trivial⟩,
+    trivial,
+    wordOps_pre (wordOps_prep L m nl c 0 hc)
+      (show (sset L m (L.nvars + L.ncells + 1)
+        (flagZ (pv L m (L.nvars + L.ncells + 1)) (trV L m nl c 0))).wordOps from
+        ⟨trivial, wordOps_trV L m nl c 0 hc, trivial⟩),
+    trivial⟩
+
+theorem wordOps_store (a v : FExp) (ha : a.WordOps) (hv : v.WordOps) :
+    (pre
+      (prep L m nl a 0 ++
+        (sset L m (nPorts L + nl + a.loads) (trV L m nl a 0) ::
+          (prep L m nl v (a.loads + 1) ++
+            [sset L m (nPorts L + nl + (a.loads + 1) + v.loads) (trV L m nl v (a.loads + 1))])))
+      (storeCells L m (nPorts L + nl + a.loads) (nPorts L + nl + (a.loads + 1) + v.loads)
+        L.ncells 0 L.base)).wordOps :=
+  wordOps_pre
+    ((wordOps_prep L m nl a 0 ha).append
+      (AllS.cons (wordOps_trV L m nl a 0 ha)
+        ((wordOps_prep L m nl v _ hv).append
+          (AllS.cons (wordOps_trV L m nl v _ hv) AllS.nil))))
+    (wordOps_storeCells L m _ _ _ _ _)
+
+theorem wordOps_trS : ∀ (p : FStmt) (lv : Nat), p.WordOps → (trS L m nl p lv).wordOps
+  | .skip, _, _ => trivial
+  | .assign i e, _, h =>
+    wordOps_pre (wordOps_prep L m nl e 0 h)
+      (show (sset L m i (trV L m nl e 0)).wordOps from wordOps_trV L m nl e 0 h)
+  | .store a v, _, h => wordOps_store L m nl a v h.1 h.2
+  | .seq a b, lv, h => ⟨wordOps_trS a lv h.1, wordOps_trS b lv h.2⟩
+  | .ite c t e, lv, h =>
+    wordOps_pre (wordOps_prep L m nl c 0 h.1)
+      (show (PureStmt.ite (trV L m nl c 0) (trS L m nl t lv) (trS L m nl e lv)).wordOps from
+        ⟨wordOps_trV L m nl c 0 h.1, wordOps_trS t lv h.2.1, wordOps_trS e lv h.2.2⟩)
+  | .while n c b, lv, h => wordOps_loop L m nl n c _ lv h.1 (wordOps_trS b (lv + 1) h.2)
+
+theorem wordOps_guard (b : Bool) {st : PureStmt (nPorts L + m)} (h : st.wordOps) :
+    (guard L m b st).wordOps := by
+  unfold guard
+  split
+  · exact ⟨trivial, trivial, h⟩
+  · exact h
+
+theorem wordOps_copyEnd (b : Stmt) (lv : Nat) : (copyEnd L m b lv).wordOps := by
+  unfold copyEnd
+  split
+  · exact ⟨⟨trivial, ⟨trivial, trivial, trivial⟩, trivial⟩, trivial, trivial, trivial⟩
+  · split
+    · exact ⟨trivial, trivial, trivial⟩
+    · trivial
+
+theorem wordOps_trP : ∀ (p : Stmt) (lv : Nat), p.WordOps → (trP L m nl p lv).wordOps
+  | .skip, _, _ => trivial
+  | .assign i e, _, h =>
+    wordOps_pre (wordOps_prep L m nl e 0 h)
+      (show (sset L m i (trV L m nl e 0)).wordOps from wordOps_trV L m nl e 0 h)
+  | .store a v, _, h => wordOps_store L m nl a v h.1 h.2
+  | .seq a b, lv, h => ⟨wordOps_trP a lv h.1, wordOps_guard L m _ (wordOps_trP b lv h.2)⟩
+  | .ite c t e, lv, h =>
+    wordOps_pre (wordOps_prep L m nl c 0 h.1)
+      (show (PureStmt.ite (trV L m nl c 0) (trP L m nl t lv) (trP L m nl e lv)).wordOps from
+        ⟨wordOps_trV L m nl c 0 h.1, wordOps_trP t lv h.2.1, wordOps_trP e lv h.2.2⟩)
+  | .while n c b, lv, h =>
+    wordOps_loop L m nl n c _ (5 + lv) h.1 ⟨wordOps_trP b (lv + 1) h.2, wordOps_copyEnd L m b lv⟩
+  | .dec v e b, lv, h =>
+    ⟨trivial,
+      wordOps_pre (wordOps_prep L m nl e 0 h.1)
+        (show (PureStmt.seq (sset L m v (trV L m nl e 0))
+            (.seq (trP L m nl b (lv + 1)) (sset L m v (pv L m (nPorts L + (5 + lv)))))).wordOps
+          from ⟨wordOps_trV L m nl e 0 h.1, wordOps_trP b (lv + 1) h.2, trivial⟩)⟩
+  | .ret e, _, h =>
+    wordOps_pre (wordOps_prep L m nl e 0 h)
+      (show (PureStmt.seq (sset L m (nPorts L + 1) (trV L m nl e 0))
+          (.seq (sset L m (nPorts L) (cb true))
+            (sset L m (nPorts L + 4) (pv L m (nPorts L))))).wordOps
+        from ⟨wordOps_trV L m nl e 0 h, trivial, trivial⟩)
+  | .brk, _, _ => ⟨trivial, trivial⟩
+  | .cont, _, _ => ⟨trivial, trivial⟩
+  | .tick, _, _ => ⟨⟨trivial, ⟨trivial, trivial, trivial⟩, trivial⟩, trivial, trivial, trivial⟩
+
+end WordOps
+
+theorem fragStmt_wordOps (L : Layout) (p : FStmt) (h : p.WordOps) : (fragStmt L p).wordOps :=
+  wordOps_trS L _ _ p 0 h
+
+theorem bodyStmt_wordOps (L : Layout) (p : Stmt) (h : p.WordOps) : (bodyStmt L p).wordOps :=
+  ⟨⟨trivial, ⟨trivial, ⟨trivial, trivial, trivial⟩, trivial⟩, trivial⟩,
+    wordOps_trP L _ _ p 0 h, trivial⟩
+
+theorem entryStmt_wordOps (L : Layout) (body : Stmt) (h : body.WordOps) :
+    (entryStmt L body).wordOps :=
+  ⟨⟨trivial, ⟨trivial, trivial, trivial⟩, trivial⟩, ⟨trivial, trivial, trivial⟩,
+    bodyStmt_wordOps L body h, ⟨trivial, ⟨trivial, trivial, trivial⟩, trivial⟩⟩
+
+/-! ## Tooth -/
+
+def breakToothLayout : Layout := ⟨1, 0, 0⟩
+
+/-- `while x0 < 3 (x0 := x0 + 1; break)`, unrolled three times. -/
+def breakLoop : Stmt :=
+  .while 3 (.cmp .Lower (.var 0) (.const 3)) (.seq (.assign 0 (.op .Add (.var 0) (.const 1))) .brk)
+
+/-- The body statement of `breakLoop` with `ce` as the end of each loop copy. -/
+def breakLoopWith (ce : PureStmt (nPorts breakToothLayout + (4 + breakLoop.bodyK))) :
+    PureStmt (nPorts breakToothLayout + (4 + breakLoop.bodyK)) :=
+  let L := breakToothLayout
+  let m := 4 + breakLoop.bodyK
+  let c : FExp := .cmp .Lower (.var 0) (.const 3)
+  .ite (runE L m)
+    (.seq (sset L m (nPorts L + 5) (cb true))
+      (.seq
+        (.rep 3 (loopBody L m (5 + breakLoop.depth) c
+          (.seq (trP L m (5 + breakLoop.depth)
+            (.seq (.assign 0 (.op .Add (.var 0) (.const 1))) .brk) 1) ce) 5))
+        (loopExit L m (5 + breakLoop.depth) c 5)))
+    (nop L m)
+
+/-- The end of a loop copy that clears `brk` and `cnt` but leaves the loop's flag set. -/
+def forgetBreak : PureStmt (nPorts breakToothLayout + (4 + breakLoop.bodyK)) :=
+  let L := breakToothLayout
+  let m := 4 + breakLoop.bodyK
+  .seq (sset L m (nPorts L + 3) (cb false))
+    (.seq (sset L m (nPorts L + 2) (pv L m (nPorts L + 3))) (sset L m (nPorts L + 4) (pv L m (nPorts L))))
+
+/-- A loop copy that forgets to disable the remaining copies after `Break` is not `exec`: from
+`x0 = 0` the loop leaves `x0 = 1`, and the region whose copies ignore the break leaves `3`. -/
+#tooth tooth_break_keeps_looping :
+    bodyStmt breakToothLayout breakLoop =
+      breakLoopWith (copyEnd breakToothLayout (4 + breakLoop.bodyK)
+        (.seq (.assign 0 (.op .Add (.var 0) (.const 1))) .brk) 0) ∧
+    (wrapP breakToothLayout breakLoop.bodyK (lowerPanToRegion (breakLoopWith forgetBreak))).eval
+        (encodeP breakToothLayout ⟨⟨[0], [], 10, true⟩, false, 0, false, false⟩) ≠
+      encodeP breakToothLayout
+        (exec breakToothLayout breakLoop true ⟨⟨[0], [], 10, true⟩, false, 0, false, false⟩) :=
+  ⟨rfl, fun h => by
+    have := congrFun h ⟨0, by decide⟩
+    revert this
+    decide +kernel⟩
 
 end PanZk.Compile.Proc
