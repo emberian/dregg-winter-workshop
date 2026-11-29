@@ -27,30 +27,59 @@ set_option autoImplicit false
 
 /-! ## Expressions -/
 
-/-- `e₀ + B·(e₁ + B·(…))`. -/
-def elval (B : Nat) : List EmitExpr → EmitExpr
-  | [] => .const 0
-  | [e] => e
-  | e :: e' :: es => .add [e, .mul [.const B, elval B (e' :: es)]]
+theorem evalZAdd_append (ν : String → Int) : ∀ xs ys : List EmitExpr,
+    evalZAdd ν (xs ++ ys) = evalZAdd ν xs + evalZAdd ν ys
+  | [], ys => by simp [evalZAdd]
+  | x :: xs, ys => by simp [evalZAdd, evalZAdd_append ν xs ys, Int.add_assoc]
 
-theorem evalZ_elval (ν : String → Int) (B : Nat) :
-    ∀ es : List EmitExpr, evalZ ν (elval B es) = lval B (es.map (evalZ ν))
-  | [] => by simp [elval, evalZ, lval]
-  | [e] => by simp [elval, lval]
-  | e :: e' :: es => by
-    have ih := evalZ_elval ν B (e' :: es)
-    simp only [elval, evalZ, evalZAdd, evalZMul, ih, List.map_cons, lval]
+/-- A flat sum. -/
+def sumE : List EmitExpr → EmitExpr
+  | [] => .const 0
+  | [t] => t
+  | t :: t' :: ts => .add (t :: t' :: ts)
+
+theorem evalZ_sumE (ν : String → Int) : ∀ ts : List EmitExpr, evalZ ν (sumE ts) = evalZAdd ν ts
+  | [] => by simp [sumE, evalZ, evalZAdd]
+  | [t] => by simp [sumE, evalZAdd]
+  | t :: t' :: ts => by simp [sumE, evalZ]
+
+/-- The terms `w·e₀, w·B·e₁, w·B²·e₂, …`. -/
+def elvalTerms (B : Nat) : Nat → List EmitExpr → List EmitExpr
+  | _, [] => []
+  | w, e :: es => (if w = 1 then e else .mul [.const w, e]) :: elvalTerms B (w * B) es
+
+theorem evalZAdd_elvalTerms (ν : String → Int) (B : Nat) : ∀ (es : List EmitExpr) (w : Nat),
+    evalZAdd ν (elvalTerms B w es) = w * lval B (es.map (evalZ ν))
+  | [], w => by simp [elvalTerms, evalZAdd, lval]
+  | e :: es, w => by
+    have ih := evalZAdd_elvalTerms ν B es (w * B)
+    have hh : evalZ ν (if w = 1 then e else .mul [.const w, e]) = w * evalZ ν e := by
+      split
+      · rename_i h; simp [h]
+      · simp [evalZ, evalZMul]
+    simp only [elvalTerms, evalZAdd, ih, hh, List.map_cons, lval, Int.natCast_mul]
     grind
 
+/-- `e₀ + B·e₁ + B²·e₂ + …`, as one flat sum. -/
+def elval (B : Nat) (es : List EmitExpr) : EmitExpr := sumE (elvalTerms B 1 es)
+
+theorem evalZ_elval (ν : String → Int) (B : Nat) (es : List EmitExpr) :
+    evalZ ν (elval B es) = lval B (es.map (evalZ ν)) := by
+  simp [elval, evalZ_sumE, evalZAdd_elvalTerms]
+
+/-- `x + y`, flattened into one sum. -/
 def mkAdd : EmitExpr → EmitExpr → EmitExpr
   | .const 0, y => y
   | x, .const 0 => x
+  | .add xs, .add ys => .add (xs ++ ys)
+  | .add xs, y => .add (xs ++ [y])
+  | x, .add ys => .add (x :: ys)
   | x, y => .add [x, y]
 
 theorem evalZ_mkAdd (ν : String → Int) (x y : EmitExpr) :
     evalZ ν (mkAdd x y) = evalZ ν x + evalZ ν y := by
   unfold mkAdd
-  split <;> simp [evalZ, evalZAdd]
+  split <;> simp [evalZ, evalZAdd, evalZAdd_append]
 
 def eadd : List EmitExpr → List EmitExpr → List EmitExpr
   | [], bs => bs

@@ -1,6 +1,6 @@
 //! The Lean-emitted descriptors this crate proves against, each loaded only under its pin.
 //! Regenerate with `lake exe dsig-emit` (`Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors`,
-//! `Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors`).
+//! `Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors`, `Dsig.Emit.P256.p256EmittedDescriptors`).
 
 use dsig_piop::PiopDescriptor;
 
@@ -14,14 +14,20 @@ pub enum Pinned {
     Aes128GcmM4,
     /// `aes128GcmDescriptor 7`.
     Aes128GcmM7,
+    /// `p256ModmulDescriptor`.
+    P256Modmul,
+    /// `p256EcdsaDescriptor`.
+    P256Ecdsa,
 }
 
 impl Pinned {
-    pub const ALL: [Pinned; 4] = [
+    pub const ALL: [Pinned; 6] = [
         Pinned::Sha256Compress,
         Pinned::Aes128GcmM2,
         Pinned::Aes128GcmM4,
         Pinned::Aes128GcmM7,
+        Pinned::P256Modmul,
+        Pinned::P256Ecdsa,
     ];
 
     pub fn name(self) -> &'static str {
@@ -30,6 +36,8 @@ impl Pinned {
             Pinned::Aes128GcmM2 => "aes128_gcm_m2",
             Pinned::Aes128GcmM4 => "aes128_gcm_m4",
             Pinned::Aes128GcmM7 => "aes128_gcm_m7",
+            Pinned::P256Modmul => "p256_modmul",
+            Pinned::P256Ecdsa => "p256_ecdsa",
         }
     }
 
@@ -51,6 +59,14 @@ impl Pinned {
             Pinned::Aes128GcmM7 => (
                 include_bytes!("../descriptors/aes128_gcm_m7.dsig.cbor"),
                 "aa540684a12192444a5d176775aa9c24c11b6e5e0f1328aead94d3f97ba1276f",
+            ),
+            Pinned::P256Modmul => (
+                include_bytes!("../descriptors/p256_modmul.dsig.cbor"),
+                "8705f59affdd6fdfb73aaf9b7bd5cbb87af14d31e1ff4fb0d1d3fafbc5a96dfb",
+            ),
+            Pinned::P256Ecdsa => (
+                include_bytes!("../descriptors/p256_ecdsa.dsig.cbor"),
+                "d65eabbd6eb6feb12c5964e1c88b37cf29f210344d8c84fe758537d4592ea247",
             ),
         }
     }
