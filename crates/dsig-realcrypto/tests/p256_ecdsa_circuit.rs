@@ -409,8 +409,10 @@ fn ecdsa_tooth_abscissa_bus_isolated() {
 fn ecdsa_key_rejects_abscissa_zero_and_n() {
     // A gate-level check of `key` alone: `xc = 0` and `xc = n` (the two abscissae with
     // `r = 0`) with the range slack filled and the other non-equality witness valid; only the
-    // matching non-equality gate fails. A full assignment would need `u1 G` to have abscissa
-    // `0` or `n` (from `xc w = u2 + qc n`, `u2 = 0`), a discrete logarithm.
+    // matching non-equality gate fails. A whole-circuit assignment failing only one of these gates
+    // has `u2 = 0` (from `xc w = u2 + qc n`), so its ladder ends at `u1 G`. For `xc = 0` that is
+    // the point `(0, sqrt b)`, and finding `u1` is a discrete logarithm. For `xc = n` there is
+    // none: `n^3 - 3n + b` is not a square mod `p`, and a satisfied ladder stays on the curve.
     let c = EcdsaCircuit::get();
     let (qx, qy, e, r, s) = rfc6979();
     let q = Pt::affine(qx, qy);
@@ -474,13 +476,15 @@ fn wycheproof_valid_have_satisfying_assignments() {
     let mut n = 0;
     for w in wycheproof().iter().filter(|w| w.valid) {
         let (q, e, r, s) = wyche_instance(w).unwrap_or_else(|| panic!("tc {} parses", w.tc));
+        let pk = PublicKey::from_affine(q.x, q.y).expect("key");
+        assert!(verify_prehash(&pk, &e.to_be_bytes(), &r.to_be_bytes(), &s.to_be_bytes()), "tc {}", w.tc);
         let a = c.assign(&q, &e, &Choices::honest(&q, &e, &r, &s));
         assert!(a.closes, "tc {} ({})", w.tc, w.flags);
         assert_eq!(c.first_violation(&a), None, "tc {} ({})", w.tc, w.flags);
         n += 1;
     }
     assert_eq!(n, 174);
-    println!("wycheproof: {n} valid vectors have an assignment satisfying every gate");
+    println!("wycheproof: {n} valid vectors verify and have an assignment satisfying every gate");
 }
 
 #[test]
