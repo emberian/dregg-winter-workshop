@@ -16,6 +16,8 @@ accumulates `evals[i] · dens[i]⁻¹ · (pref[i] · suff)` with a running suffi
 3. `interpRust_eq_zero_of_dup` and `interpRust_dup_tooth`: with two equal nodes `d_pref[n-1]` is
    zero, `inverse` sends it to zero, every recovered `d_inv` is zero and the result is zero
    whatever the values; over `Fp61` the nodes `0, 1, 1` with values `1, 2, 3` give `0`.
+4. `sumcheck_sound_terms_rust`: `sumcheck_sound_terms_nodes` for the verifier whose next claim is
+   computed by `interpRust`.
 -/
 import Dsig.Piop.TwistNodes
 
@@ -259,5 +261,63 @@ theorem interpRust_dup_tooth :
   decide
 
 end Dup
+
+/-! ## 4. Sum-check soundness with the Rust evaluation -/
+
+section Runs
+
+variable {F : Type} [LawfulField F] [DecidableEq F]
+
+/-- `reduce_round` with the Rust evaluation. -/
+def nodeNextRust (node : Nat → F) (c : F) (msg : List F) (r : F) : F :=
+  interpRust node (decodeRound c msg) (msg.length + 1) r
+
+/-- The node-value verifier whose next claim is computed by `interpRust`. -/
+def scRunRust (node : Nat → F) (Q : List F → List F) (degAt : Nat → Nat) :
+    List F → F → List F → Option F
+  | _, c, [] => some c
+  | pref, c, r :: rs =>
+    if (Q pref).length = degAt pref.length ∧ 0 < (Q pref).length
+    then scRunRust node Q degAt (pref ++ [r]) (nodeNextRust node c (Q pref) r) rs
+    else none
+
+omit [DecidableEq F] in
+theorem scRunRust_eq_scRunNodes (node : Nat → F) (Q : List F → List F) (degAt : Nat → Nat)
+    (hd : ∀ m, NodesDistinct node (degAt m + 1)) :
+    ∀ (rs pref : List F) (c : F),
+      scRunRust node Q degAt pref c rs = scRunNodes node Q degAt pref c rs
+  | [], _, _ => rfl
+  | r :: rs, pref, c => by
+    simp only [scRunRust, scRunNodes]
+    by_cases hshape : (Q pref).length = degAt pref.length ∧ 0 < (Q pref).length
+    · have hd' : NodesDistinct node ((Q pref).length + 1) := by
+        rw [hshape.1]; exact hd pref.length
+      rw [ite_eq_left hshape, ite_eq_left hshape, nodeNextRust,
+        interpRust_eq_interpAt node _ _ hd' r]
+      exact scRunRust_eq_scRunNodes node Q degAt hd rs (pref ++ [r]) _
+    · rw [ite_eq_right hshape, ite_eq_right hshape]
+
+/-- **Sum-check soundness for node-value messages, Rust evaluation.**
+`sumcheck_sound_terms_nodes` for the verifier that computes each next claim by `interpRust`. -/
+theorem sumcheck_sound_terms_rust (S : List F) (hS : S.Nodup) (node : Nat → F)
+    (h0 : node 0 = zero) (h1 : node 1 = one) (N : Nat) (ts : List (Term F))
+    (hvalid : TermsValid ts) (D : Nat → Nat) (hdist : ∀ m, NodesDistinct node (D m + 1))
+    (hD : ∀ t, t ∈ ts → ∀ i, termDeg t i ≤ D i)
+    (Q : List F → List F) (claim : F) (hfalse : claim ≠ cubeSum ts N) :
+    ((tuples S N).filter
+        (fun rs => decide (scRunRust node Q D [] claim rs = some (evalMle ts rs)))).length
+        * S.length
+      ≤ degSum D 0 N * S.length ^ N := by
+  have hcongr : (tuples S N).filter
+        (fun rs => decide (scRunRust node Q D [] claim rs = some (evalMle ts rs)))
+      = (tuples S N).filter
+        (fun rs => decide (scRunNodes node Q D [] claim rs = some (evalMle ts rs))) := by
+    apply List.filter_congr
+    intro rs _
+    rw [scRunRust_eq_scRunNodes node Q D hdist rs [] claim]
+  rw [hcongr]
+  exact sumcheck_sound_terms_nodes S hS node h0 h1 N ts hvalid D hdist hD Q claim hfalse
+
+end Runs
 
 end Dsig.Piop.Twist
