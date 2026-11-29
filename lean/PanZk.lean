@@ -7,6 +7,8 @@ import PanZk.HolMeta.TypeDef
 import PanZk.HolMeta.Subst
 import PanZk.HolMeta.Deriv
 import PanZk.HolMeta.Teeth
+import PanZk.HolMeta.Erase
+import PanZk.HolMeta.Store
 import PanZk.Pancake.Vector
 import PanZk.Pancake.Pan
 import PanZk.Pancake.Compile
