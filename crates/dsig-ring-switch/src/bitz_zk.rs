@@ -85,18 +85,34 @@
 //! The leaf claims become claims on the data table and the mask table at the final point of a
 //! zero-knowledge sumcheck. Such a value `T~(r)` is a linear functional of the table, revealed in
 //! the clear; it is hidden by **blinding cells**: each table gets one extra top variable `b`, the
-//! `b = 1` half filled with uniform bits that no relation reads (every leaf weight carries the
-//! factor `(1 + b)`, so `<u, bits>`, the column sums and the products are unchanged — the
-//! relation is the same polynomial identity restricted to `b = 0`), and the sumcheck sums over
-//! `b` too, so its final point has a uniform `b*` and
-//! `T'~(r, b*) = (1 + b*) T~(r) + b* B~(r)` is uniform once `B~(r)` is. `B` holds bits, so
-//! `B~(r)` is uniform exactly when the `2^v` values `eq(r, y)` span `K` over `GF(2)`: that is
-//! Lemma S of §7, which is not proved, so this section is a design and not a result.
+//! `b = 1` half filled with uniform bits that no relation reads, and every summand carries the
+//! factor `1 + b`. Summing `b` under that weight keeps exactly the `b = 0` slice, whatever the
+//! blinding half holds (Lean `Dsig.Crypto.BitzZkLeaf.weighted_coordinate_keeps_zero_slice`), so
+//! `<u, bits>`, the column sums and the products are unchanged. The sumcheck's final point then
+//! has a uniform `b*`, and `T'~(r, b*) = (1 + b*) T~(r) + b* B~(r)` is uniform whenever the
+//! `GF(2)`-span of `{eq(r', y)}_y` is the whole field. `dsig_binfield::zk_bitpcs` checks that
+//! span at the actual point (`blinding_spans`): the prover refuses and the verifier rejects a
+//! point where it fails. So the span bound (Lemma S, §7) costs completeness, never hiding.
 //!
-//! The split of the hat-product leaf claim into `(data_half, blind_half)` is replaced by one
-//! zero-knowledge sumcheck over the whole leaf space `(i, c, k, j, b)` whose final value needs
-//! `T'~(i*, j*, b*)` and `M'~(i*_lo, k*, j*, b*)`; the correction leaves get their own
-//! zero-knowledge sumcheck over `(t, k, j, c, b)` ending in a second mask-table claim.
+//! `zk_bitpcs` opens one claim per commitment, and a second exposure of one blinding half would
+//! not be hidden by it (§7). The design therefore reduces both GKR leaf claims in **one** batched
+//! zero-knowledge sumcheck that ends in one data-table claim and one mask-table claim:
+//!
+//! * hat leaves `(i, c, k, j)` (`i` split as `(i_lo8, i_hi)`) and correction leaves
+//!   `(t, c', k, j)` are aligned position by position as `(i_lo8 = t | (i_hi, c) ~ c' | k | j | b)`.
+//!   The shorter middle block is padded with dummy variables of weight `1 + z` (the same lemma),
+//!   and the two summands are combined with a challenge `alpha`;
+//! * the hat summand is `eq(p_a, x) (1 + b) (1 + W_a(x) T_a(x, b) + kappa_a R_a(x_0, x_1))`
+//!   with `T_a = (1 + c) D'(i, j, b) + c M'(i_lo8, k, j, b)`. Here `W_a` is `g^U1 - 1` on `c = 0`
+//!   and `g^(2^i) - 1` (zero for `i >= kb`) on `c = 1`. The correction summand has the same shape,
+//!   with `W_c` from the correction bases and `M'(t, k, j, b)`. Both have degree 3 per variable;
+//! * the final point `(u, w, k*, j*, b*)` needs `D'~((u, w_i), j*, b*)` and `M'~(u, k*, j*, b*)`.
+//!   Each table is opened once by `zk_bitpcs`, the verifier recomputes `W_a~`, `W_c~` from public
+//!   data, and the two masks `R_a`, `R_c` are opened from the mask bank at `(x*_0, x*_1)`. That
+//!   point's coordinate 1 must differ from the GKR leaf point's coordinate 1
+//!   (`BitzZkGkr.tooth_equal_coordinates_leak`), which fails with probability `1 / 2^320`.
+//!
+//! None of this is built: the module has the design and the two Lean lemmas, not the sumcheck.
 //!
 //! # 4. Hiding commitments to bit tables
 //!
@@ -116,17 +132,13 @@
 //!   `gamma != 0`. The linear query is the ring-switching target directly, so there is no
 //!   separate ring sumcheck and no `p_eval` in the clear. Simulator: \[Dia25, Thm. 4.3\].
 //! * **Ring switching.** Zero-knowledge ring switching is open in the literature \[Dia25, §5\]; the
-//!   lane vector `s` must be revealed in full to form the tensor-algebra target. We hide it with
+//!   lane vector `s` must be revealed in full to form the tensor-algebra target. It is hidden by
 //!   the blinding cells of §3: at a claim point whose top coordinate `b*` is uniform,
-//!   `s_u = (1 + b*) D_u + b* B~(u, z')` and the lanes `B~(u, z')` are independent and uniform as
-//!   soon as `{eq(z', y)}_y` spans `K` over `GF(2)`. That span equals the span of the monomials
-//!   `prod_{j in S} z'_j`, so it grows as `V_k = V_(k-1) + z'_k V_(k-1)`. For a subspace `V` of
-//!   dimension `d` and uniform `r`, `V + rV != K` forces `r = c'/c` for nonzero `c, c'` in the
-//!   annihilator of `V`, which has dimension `320 - d` (probability `<= 2^(320 - 2d)`, useful once `d > 160`), and the expected size of `V cap rV` is
-//!   `<= 1 + 2^(2d - 320)` (count the pairs `(v, rv)`), so dimension doubles with overwhelming
-//!   probability while `d <= 96`. §7 writes the bound out as Lemma S; it is not mechanised. The
-//!   data table needs at least 10 variables above the 6 lane variables (log_n >= 16 after zero
-//!   padding, with the padding variables summed by the leaf sumcheck).
+//!   `s_u = (1 + b*) D_u + b* B~(u, z')`, and the lanes `B~(u, z')` are independent and uniform
+//!   when `{eq(z', y)}_y` spans `K` over `GF(2)`. That needs at least 9 variables between the 6
+//!   lane variables and `b`. `dsig_binfield::zk_bitpcs` implements this (with Lean
+//!   `Dsig.Crypto.ZkBitPcs.lanes_blinding_bijection`), with the packed polynomial lifted to `K`
+//!   for `dsig_binfield::zk_pcs` (five times the `GF(2^64)` code), from 16 table variables up.
 //!
 //! # 5. Mask commitments
 //!
@@ -157,47 +169,49 @@
 //! shared machine). The mask opening dominates;
 //! it is one opening shared by every masked component of a proof.
 //!
-//! # 7. What blocks the bit tables
-//!
-//! Both §3 (hiding a bit table's evaluation at the leaf point) and §4 (hiding the 64 ring-switch
-//! lanes) reduce to one statement about uniform points:
+//! # 7. The span condition
 //!
 //! **Lemma S.** Let `r_1, ..., r_v` be independent and uniform in `K = GF(2^320)` and
 //! `V_v = span_GF(2) { eq(r, y) : y in {0,1}^v } = span_GF(2) { prod_{j in S} r_j : S ⊆ [v] }`.
-//! Then `Pr[V_v != K] <= 2^-127` for `v = 10`.
+//! Then `Pr[V_v != K]` is below `2^-127` for `v = 10`.
 //!
 //! Proof sketch, with `V = V_(k-1)` of size `2^d` and `V_k = V + r_k V`:
-//! * `|V + rV| = |V|^2 / |V ∩ rV|` (additive subgroups), and `sum_(r != 0) (|V ∩ rV| - 1) =
-//!   (|V| - 1)^2`, because every pair of nonzero `v, v'` names one `r = v' / v`. So the
-//!   dimension doubles except with probability `<= 2^(2d - 320)`, and after 7 steps
-//!   `d = 128` except with probability about `2^-192`. At step 8, Markov on the same sum gives
-//!   `dim V_8 >= 192` except with probability `<= 2^-128`.
+//! * For `r != 0`, `|V + rV| = |V|^2 / |V ∩ rV|` (additive subgroups), and
+//!   `sum_(r != 0) (|V ∩ rV| - 1) = (|V| - 1)^2`, because every pair of nonzero `v, v'` names one
+//!   `r = v' / v`; `r_k = 0` has probability `2^-320`. So the dimension doubles except with
+//!   probability `<= 2^(2d - 320)`, and after 7 steps `d = 128` except with probability about
+//!   `2^-192`. At step 8, `dim V_8 < 192` needs `dim(V ∩ rV) >= 65`, which by Markov on the
+//!   same sum has probability `<= (2^128)^2 / (2^320 (2^65 - 1))`, about `2^-129`.
 //! * `V + rV != K` iff some nonzero `a` lies in `V^⊥ ∩ r^-1 V^⊥` under the trace form, so
-//!   `r = a' / a` with `a, a'` in `V^⊥` (size `2^(320 - d)`): probability `<= 2^(320 - 2d)`,
-//!   which is `2^-64` for `d >= 192`. Steps 9 and 10 each fail independently with probability
-//!   `<= 2^-64`, and `V_10 = K` as soon as `V_9 = K`.
+//!   `r = a' / a` with `a, a'` in `V^⊥` (size `2^(320 - d)`): probability `<= 2^(320 - 2d)`, which
+//!   is `2^-64` for `d >= 192`. Step 9 fails with probability `<= 2^-64`, and step 10, given any
+//!   history in which step 9 failed (still `d >= 192`), fails with probability `<= 2^-64`, so
+//!   both fail with probability `<= 2^-128`. `V_10 = K` once `V_9 = K`.
+//! * Total: about `2^-129 + 2^-128 + 2^-192 < 2^-127`.
 //!
-//! Mechanising this needs finite additive subgroups of `GF(2^320)` with their cardinalities, the
-//! product formula, and a nondegenerate trace form. This project has no finite-field or
-//! linear-algebra library (no Mathlib), and building one is outside this lane. **Neither §3 nor
-//! §4 is built, and the bridge cannot be made HVZK here on top of a binary bit-table commitment.**
+//! It is not mechanised (it needs finite additive subgroups of `GF(2^320)`, the product formula
+//! and a nondegenerate trace form). It is not needed for hiding either, because `zk_bitpcs`
+//! checks the span at the actual point and refuses otherwise: Lemma S bounds only the
+//! probability of that refusal. Lemma S is about one evaluation map, so it covers one exposure
+//! of a blinding half. The 64 lanes of one claim are covered, since their blinding rows are
+//! disjoint, and so is the claim value, which is a function of the lanes. Two claims on one
+//! blinding half are not covered: two lane vectors `(1 + b_i) D + b_i phi(B)` with the same
+//! `phi(B)` reveal `D`. Hence the single batched leaf sumcheck of §3.
 //!
 //! Alternatives considered:
-//! * **A fixed public blinding point.** If the blinding half were evaluated at a public point
-//!   `zeta` whose `eq(zeta, .)` is checked once to span `K`, the lanes would be exactly uniform
-//!   with no probability. But the leaf check needs the data half's own value: an evaluation at
-//!   `zeta` is not tied to the random point by any challenge, so the prover chooses the blinding
-//!   half to shift the opened value at will. That is unsound.
+//! * **A fixed public blinding point** `zeta` (rank checked once): the leaf sumcheck runs on
+//!   `F(x, b) = (1 + b) D~(x) + b B~(x_lo, zeta)`, which is fixed by the commitment and has the
+//!   same weighted cube sum, and its final claim is one ring-switch claim with lane weight
+//!   `eq(r_lo, .)` and a two-part high weight. That is sound and hides exactly; it is not used
+//!   because `zk_bitpcs`'s check at the random point already makes hiding unconditional.
 //! * **One-time pads from the mask oracle** \[Binius64, §7.1\]: send `s_u + k_u` with `k_u` in the
-//!   `K`-valued mask oracle. The two ring-switch checks are `K`-linear in the lanes' column form
-//!   (`sum_u eq(z_lo, u) s_u = v`) and in their row form (`sum_k alpha^k row_k(s)`) respectively,
-//!   and the two forms are related by a `GF(2)`-linear transpose. Neither check is then a
-//!   `K`-linear query on the keys: Binius64 discharges the transpose with an outer
-//!   zero-knowledge R1CS proof (IronSpartan), which does not exist here.
+//!   `K`-valued mask oracle. The column check `sum_u eq(z_lo, u) s_u = v` is then a `K`-linear
+//!   query on the keys, but the row-form target `sum_k alpha^k row_k(s)` extracts the bits of
+//!   each lane, which is only `GF(2)`-linear and is not a `K`-linear query on `K`-valued key slots.
+//!   Binius64 proves that step with an outer zero-knowledge R1CS proof (IronSpartan).
 //! * **Bits as `K` elements** in `dsig_binfield::zk_pcs`, with a booleanity zerocheck and
-//!   `K`-valued blinding cells: deterministic hiding (a uniform `K` cell under a nonzero `eq`
-//!   weight), so no Lemma S, and no ring switching. But it costs 40 bytes of oracle per bit
-//!   before the rate, five times the `Fp61` route below, which is already HVZK.
+//!   `K`-valued blinding cells: hiding is deterministic and there is no ring switching, but the
+//!   oracle costs 40 bytes per bit before the rate, five times the `Fp61` route below.
 //!
 //! **The HVZK route that exists** for an `Ext5` claim on a bit vector is the `Fp61` WHIR ring
 //! switch ([`crate::prove_ring_switch`], Libra-masked, with its own Lean simulator in
@@ -213,10 +227,14 @@
 //! | 16 | `Fp61` WHIR ring switch (HVZK) | 4096 KiB | 374 ms | 13.1 ms | 849 KiB |
 //! | 16 | BitZ bridge (not HVZK) | 64 KiB | 140 ms | 4.7 ms | 149 KiB |
 //!
-//! A zero-knowledge bridge would add at least the `K`-valued mask opening (about 440 KB at the
-//! log_n = 13 GKR shapes, §6) and the hiding bit-table openings. Its proof would then be about
-//! as large as the WHIR route's. What it would keep is the commitment cost, which is two orders
-//! of magnitude smaller.
+//! A zero-knowledge bridge would add the `K`-valued mask opening (about 440 KB at the log_n = 13
+//! GKR shapes, §6) and two `zk_bitpcs` openings (about 440 kB each at their 16-variable minimum),
+//! so its proof would be larger than the WHIR route's. Its committed codewords would grow too:
+//! the tables double (blinding half), pad up to 16 variables, and are lifted to `K` (five times
+//! the bytes). At log_n = 13 that is two 16-variable tables, each a `K` codeword of `2^10` symbols
+//! before the rate, against the WHIR route's 2560 KiB. Nothing of this is measured; the bridge's
+//! remaining advantage would be in the committed size at large log_n, by less than the non-ZK
+//! ratios above.
 //!
 //! # Status
 //!
@@ -224,12 +242,11 @@
 //! |---|---|---|
 //! | masked integer round | [`crate::bitz_bridge::masked_round`] | `bitz_masked_round_abort_distance` |
 //! | char-2 sumcheck mask | `dsig_binfield::zk_sumcheck` | `char2_masked_sumcheck_simulator_bijection`; closed forms against the cube: `maskPoly_cube_sum`, `maskPoly_round` |
-//! | GKR layer masks | [`crate::bitz_gkr::prove_zk`] | `BitzZkGkrCompose.gkr_zk_composition` (all layers, from `BitzZkGkr.layer_mask_bijection` and the sumcheck bijection); the union bound over the per-layer bad events is prose, and the last mask needs the leaf reduction to open `R_d` away from `y*_0` |
-//! | leaf reductions with blinding cells | not built | needs Lemma S (§7), not proved |
-//! | zero-knowledge BaseFold for `K`-valued oracles (mask oracle) | `dsig_binfield::zk_pcs` | \[Dia25, Thm. 4.3\] (paper, not mechanised) |
-//! | zero-knowledge BaseFold for the packed bit tables | not built | \[Dia25, Thm. 4.3\] (paper) |
-//! | ring-switch lane blinding | not built | needs Lemma S (§7), not proved |
-//! | composed zero-knowledge bridge | not built (blocked by the two rows above) | none |
+//! | GKR layer masks | [`crate::bitz_gkr::prove_zk`] | `BitzZkGkrCompose.gkr_zk_composition` (all layers, from `BitzZkGkr.layer_mask_bijection` and the sumcheck bijection); the union bound over the per-layer bad events is prose, and the last mask needs the leaf reduction to open `R_d` at a point whose coordinate 1 differs from the leaf point's |
+//! | leaf reductions with blinding cells | not built (design in §3) | `BitzZkLeaf.weighted_coordinate_keeps_zero_slice` (relations unchanged); simulator not stated |
+//! | zero-knowledge BaseFold for `K`-valued oracles (mask oracle) | `dsig_binfield::zk_pcs` | `Dsig.Crypto.ZkBaseFold.basefold_simulator_bijection`, given \[Dia25, Lemma 4.4\] |
+//! | hiding bit-table opening (lane blinding, packed oracle lifted to `K`) | `dsig_binfield::zk_bitpcs` | `Dsig.Crypto.ZkBitPcs.zk_bitpcs_simulator` |
+//! | composed zero-knowledge bridge | not built | none |
 //!
 //! # References
 //!
