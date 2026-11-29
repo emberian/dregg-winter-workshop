@@ -2,7 +2,8 @@
 //!
 //! Fixed-point plan (fraction bits): residual `2^24`; normed activations `2^16`; ternary group scales `2^16`;
 //! unnormalized `H_1024` adds `2^5`; conv weights `2^12`; dense `a`/`b` weights `2^16`. Every linear map is
-//! local on each custodian's share (zero bytes); every product or nonlinearity goes through [`Party`].
+//! local on each custodian's value and MAC shares (zero bytes); every product or nonlinearity goes through
+//! [`Party`]. Each stage ends with the batched MAC check of its openings ([`Party::stage`]).
 
 use super::model::*;
 use super::mpc::*;
@@ -128,10 +129,6 @@ fn dense(x: &[u64], t: usize, w: &[i64], rows: usize, cols: usize) -> Vec<u64> {
     y
 }
 
-fn add(a: &[u64], b: &[u64]) -> Vec<u64> {
-    a.iter().zip(b).map(|(&x, &y)| fp61_add(x, y)).collect()
-}
-
 fn scale_cols(x: &[u64], w: &[u64]) -> Vec<u64> {
     let n = w.len();
     x.iter().enumerate().map(|(i, &v)| fp61_mul(v, w[i % n])).collect()
@@ -161,7 +158,7 @@ impl RsqrtSite {
     }
 }
 
-pub fn rsqrt_wide(p: &mut Party, s: &RsqrtSite, w: &[u64]) -> Vec<u64> {
+pub fn rsqrt_wide(p: &mut Party, s: &RsqrtSite, w: &Au) -> Au {
     let tables = [s.table.clone()];
     let spec = SplineSpec { tables: &tables, tab_of: None, in_frac: s.fw, val_bits: s.w_val_bits };
     let mut y = p.spline_to(&spec, w, s.fy, s.y_int_bits);
@@ -175,8 +172,8 @@ pub fn rsqrt_wide(p: &mut Party, s: &RsqrtSite, w: &[u64]) -> Vec<u64> {
         let sq = p.trunc(&sq, 2 * s.fy + 2 * s.y_int_bits + 1, 2 * s.fy - FS);
         let pr = p.mul(&wn, &sq);
         let pr = p.trunc(&pr, s.fwn + FS + 2, s.fwn);
-        let three = 3u64 << FS;
-        let t: Vec<u64> = pr.iter().map(|&v| if p.id == 0 { fp61_sub(three, v) } else { fp61_sub(0, v) }).collect();
+        let neg = pr.lin(|v| v.iter().map(|&x| fp61_sub(0, x)).collect());
+        let t = p.add_const(&neg, 3u64 << FS);
         let yt = p.mul(&y, &t);
         y = p.trunc(&yt, s.fy + FS + s.y_int_bits + 2, FS + 1);
     }
@@ -245,79 +242,79 @@ impl Plan {
 }
 
 /// Hook for the outsourced projection (Mode B); `None` evaluates `out_proj` locally.
+/// Its input and output are unauthenticated values (Mode B encryption and decryption are outside the MAC layer);
+/// the output is re-authenticated with [`Party::auth3`].
 pub type OutProjHook<'a> = Option<&'a mut dyn FnMut(&mut Party, &[u64], usize) -> Vec<u64>>;
 
 /// Run the block on `x0` (shares at `2^24`, `t x D`). `trace` opens named intermediates to the client.
-pub fn run_block(p: &mut Party, plan: &Plan, x0: &[u64], t: usize, trace: bool, mut out_hook: OutProjHook) -> Vec<u64> {
-    let tr = |p: &mut Party, name: &str, frac: u32, v: &[u64]| {
+pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut out_hook: OutProjHook) -> Au {
+    let tr = |p: &mut Party, name: &str, frac: u32, v: &Au| {
         if trace {
-            p.open_to_client(name, frac, v);
+            p.open_to_client(name, frac, &v.v);
         }
     };
     // ---- input RMSNorm ----
-    p.net.set_stage("rmsnorm_in");
+    p.stage("rmsnorm_in");
     let sq = p.square(x0);
-    let ss = row_sums(&sq, D);
-    let eps_in = qint(D as f64 * EPS, 2 * FX);
-    let w: Vec<u64> = ss.iter().map(|&v| if p.id == 0 { fp61_add(v, eps_in) } else { v }).collect();
+    let ss = sq.lin(|v| row_sums(v, D));
+    let w = p.add_const(&ss, qint(D as f64 * EPS, 2 * FX));
     let y = rsqrt_wide(p, &plan.rs_in, &w);
     let pr = p.mul_rows(x0, &y, D); // 2^(24+20)
-    let pr = scale_cols(&pr, &plan.ln_in); // 2^52
+    let pr = pr.lin(|v| scale_cols(v, &plan.ln_in)); // 2^52
     let xn1 = p.trunc(&pr, 58, 44 + FNW - FN);
     tr(p, "xn1", FN, &xn1);
 
     // ---- projections (local) ----
-    p.net.set_stage("linear_gdn_in");
-    let xr = rotate(&xn1, t, &plan.qkv.signs);
-    let qkv = plan.qkv.gemm(&xr, t); // 2^37
-    let xz = if plan.z.signs == plan.qkv.signs { xr } else { rotate(&xn1, t, &plan.z.signs) };
-    let z = plan.z.gemm(&xz, t);
-    let a = dense(&xn1, t, &plan.wa, NV, D); // 2^32
-    let b = dense(&xn1, t, &plan.wb, NV, D);
+    p.stage("linear_gdn_in");
+    let xr = xn1.lin(|v| rotate(v, t, &plan.qkv.signs));
+    let mut qkv = xr.lin(|v| plan.qkv.gemm(v, t)); // 2^37
+    if p.fire("linear") {
+        qkv.v[0] = fp61_add(qkv.v[0], TAMPER_DELTA);
+    }
+    let xz = if plan.z.signs == plan.qkv.signs { xr } else { xn1.lin(|v| rotate(v, t, &plan.z.signs)) };
+    let z = xz.lin(|v| plan.z.gemm(v, t));
+    let a = xn1.lin(|v| dense(v, t, &plan.wa, NV, D)); // 2^32
+    let b = xn1.lin(|v| dense(v, t, &plan.wb, NV, D));
     tr(p, "qkv", FN + FROT + FQ, &qkv);
     // conv1d (causal, depthwise), 2^49
-    let mut conv = vec![0u64; t * QKV];
-    for r in 0..t {
-        for ch in 0..QKV {
-            let mut acc: i128 = 0;
-            for j in 0..CONV_K {
-                if let Some(src) = (r + j).checked_sub(CONV_K - 1) {
-                    acc += plan.conv[ch * CONV_K + j] as i128 * qkv[src * QKV + ch] as i128;
+    let conv = qkv.lin(|qkv| {
+        let mut conv = vec![0u64; t * QKV];
+        for r in 0..t {
+            for ch in 0..QKV {
+                let mut acc: i128 = 0;
+                for j in 0..CONV_K {
+                    if let Some(src) = (r + j).checked_sub(CONV_K - 1) {
+                        acc += plan.conv[ch * CONV_K + j] as i128 * qkv[src * QKV + ch] as i128;
+                    }
                 }
+                conv[r * QKV + ch] = fp_from_i128(acc);
             }
-            conv[r * QKV + ch] = fp_from_i128(acc);
         }
-    }
-    p.net.set_stage("silu_conv");
+        conv
+    });
+    p.stage("silu_conv");
     let t64 = [plan.silu64.clone()];
     let cfrac = FN + FROT + FQ + FCW;
     let conv_act = p.spline_to(&SplineSpec { tables: &t64, tab_of: None, in_frac: cfrac, val_bits: cfrac + 6 }, &conv, 16, 7);
     tr(p, "conv_act", 16, &conv_act);
-    let (mut qk, mut v) = (Vec::with_capacity(t * 2 * KEY_DIM), Vec::with_capacity(t * VAL_DIM));
-    for r in 0..t {
-        qk.extend_from_slice(&conv_act[r * QKV..r * QKV + 2 * KEY_DIM]);
-        v.extend_from_slice(&conv_act[r * QKV + 2 * KEY_DIM..(r + 1) * QKV]);
-    }
+    let qk_idx: Vec<usize> = (0..t).flat_map(|r| r * QKV..r * QKV + 2 * KEY_DIM).collect();
+    let v_idx: Vec<usize> = (0..t).flat_map(|r| r * QKV + 2 * KEY_DIM..(r + 1) * QKV).collect();
+    let (qk, v) = (conv_act.gather(&qk_idx), conv_act.gather(&v_idx));
 
     // ---- q/k L2 norms ----
-    p.net.set_stage("l2norm_qk");
+    p.stage("l2norm_qk");
     let sq = p.square(&qk); // 2^32
-    let ss = row_sums(&sq, HD); // t x 32 heads
-    let eps_qk = qint(EPS, 32);
-    let w: Vec<u64> = ss.iter().map(|&v| if p.id == 0 { fp61_add(v, eps_qk) } else { v }).collect();
+    let ss = sq.lin(|v| row_sums(v, HD)); // t x 32 heads
+    let w = p.add_const(&ss, qint(EPS, 32));
     let y = rsqrt_wide(p, &plan.rs_qk, &w); // 2^20
     let pr = p.mul_rows(&qk, &y, HD); // 2^36
     let qscale = qint(1.0 / (HD as f64).sqrt(), 12);
-    let pr: Vec<u64> = pr
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| if (i % (2 * KEY_DIM)) < KEY_DIM { fp61_mul(v, qscale) } else { fp61_mul(v, 1 << 12) })
-        .collect(); // 2^48
+    let pr = pr.lin(|pr| pr.iter().enumerate().map(|(i, &v)| if (i % (2 * KEY_DIM)) < KEY_DIM { fp61_mul(v, qscale) } else { fp61_mul(v, 1 << 12) }).collect()); // 2^48
     let qkn = p.trunc(&pr, 49, 24);
     tr(p, "qkn", 24, &qkn);
 
     // ---- gates ----
-    p.net.set_stage("gates_beta_g");
+    p.stage("gates_beta_g");
     let tsg = [plan.sigmoid.clone()];
     let beta = p.spline_to(&SplineSpec { tables: &tsg, tab_of: None, in_frac: FN + FDW, val_bits: FN + FDW + 5 }, &b, 24, 1);
     let tab_of: Vec<u16> = (0..t * NV).map(|i| (i % NV) as u16).collect();
@@ -326,60 +323,65 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &[u64], t: usize, trace: bool, 
     tr(p, "g", 20, &g);
 
     // ---- decay matrix Gamma_ts = exp(c_t - c_s), s < t ----
-    p.net.set_stage("decay_exp");
-    let mut cum = vec![0u64; t * NV];
-    for r in 0..t {
-        for h in 0..NV {
-            cum[r * NV + h] = if r == 0 { g[h] } else { fp61_add(cum[(r - 1) * NV + h], g[r * NV + h]) };
-        }
-    }
-    let mut dlt = Vec::with_capacity(NV * t * (t - 1) / 2);
-    for h in 0..NV {
-        for ti in 0..t {
-            for si in 0..ti {
-                dlt.push(fp61_sub(cum[ti * NV + h], cum[si * NV + h]));
+    p.stage("decay_exp");
+    let dlt = g.lin(|g| {
+        let mut cum = vec![0u64; t * NV];
+        for r in 0..t {
+            for h in 0..NV {
+                cum[r * NV + h] = if r == 0 { g[h] } else { fp61_add(cum[(r - 1) * NV + h], g[r * NV + h]) };
             }
         }
-    }
+        let mut dlt = Vec::with_capacity(NV * t * (t - 1) / 2);
+        for h in 0..NV {
+            for ti in 0..t {
+                for si in 0..ti {
+                    dlt.push(fp61_sub(cum[ti * NV + h], cum[si * NV + h]));
+                }
+            }
+        }
+        dlt
+    });
     let texp = [plan.exp.clone()];
     let gam = p.spline_to(&SplineSpec { tables: &texp, tab_of: None, in_frac: 20, val_bits: 30 }, &dlt, 24, 1);
     let pair_idx = |h: usize, ti: usize, si: usize| h * t * (t - 1) / 2 + ti * (ti - 1) / 2 + si;
 
     // ---- GDN core (dealer 0 for the pair-held matrix work) ----
-    p.net.set_stage("gdn_gram");
+    p.stage("gdn_gram");
     const D0: usize = 0;
     let qkp = p.to_pair(&qkn, D0);
-    let heads = |off: usize| -> Vec<Vec<u64>> {
-        (0..NK).map(|h| (0..t).flat_map(|r| qkp[r * 2 * KEY_DIM + off + h * HD..r * 2 * KEY_DIM + off + (h + 1) * HD].to_vec()).collect()).collect()
+    let heads = |off: usize| -> Vec<Au> {
+        (0..NK).map(|h| qkp.gather(&(0..t).flat_map(|r| r * 2 * KEY_DIM + off + h * HD..r * 2 * KEY_DIM + off + (h + 1) * HD).collect::<Vec<_>>())).collect()
     };
     let (qh, kh) = (heads(0), heads(KEY_DIM));
-    let kt: Vec<Vec<u64>> = kh.iter().map(|m| (0..HD * t).map(|i| m[(i % t) * HD + i / t]).collect()).collect();
+    let kt: Vec<Au> = kh.iter().map(|m| m.gather(&(0..HD * t).map(|i| (i % t) * HD + i / t).collect::<Vec<_>>())).collect();
     let kk = p.matmul_pair(D0, &kh, &kh, t, HD, t, true);
     let qkm = p.matmul_pair(D0, &qh, &kt, t, HD, t, false);
-    let flat: Vec<u64> = kk.iter().chain(qkm.iter()).flatten().copied().collect();
+    let mut flat = Au::default();
+    for x in kk.iter().chain(qkm.iter()) {
+        flat.extend(x);
+    }
     let flat = p.trunc_d(&flat, 49, 24, Some(D0)); // 2^24
-    let (kk24, qk24) = flat.split_at(NK * t * t);
-    tr(p, "qk24", 24, qk24);
+    let (kk24, qk24) = (flat.range(0..NK * t * t), flat.range(NK * t * t..flat.len()));
+    tr(p, "qk24", 24, &qk24);
 
-    p.net.set_stage("gdn_mix");
+    p.stage("gdn_mix");
     let npairs = gam.len();
-    let mut gk = Vec::with_capacity(2 * npairs);
-    let mut gq = Vec::with_capacity(npairs);
+    let mut gidx = Vec::with_capacity(npairs);
     for h in 0..NV {
         let kh_ = h / (NV / NK);
         for ti in 0..t {
             for si in 0..ti {
-                gk.push(kk24[kh_ * t * t + ti * t + si]);
-                gq.push(qk24[kh_ * t * t + ti * t + si]);
+                gidx.push(kh_ * t * t + ti * t + si);
             }
         }
     }
+    let mut gk = kk24.gather(&gidx);
+    gk.extend(&qk24.gather(&gidx));
     let mut gg = gam.clone();
-    gg.extend_from_slice(&gam);
-    gk.extend_from_slice(&gq);
+    gg.extend(&gam);
     let prod = p.mul(&gg, &gk); // 2^48
-    let (pk, pq) = prod.split_at(npairs);
-    let pk = p.trunc(pk, 49, 24);
+    let (pk, pq) = (prod.range(0..npairs), prod.range(npairs..2 * npairs));
+    let pk = p.trunc(&pk, 49, 24);
     let bmap: Vec<u32> = {
         let mut m = Vec::with_capacity(npairs);
         for h in 0..NV {
@@ -393,45 +395,48 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &[u64], t: usize, trace: bool, 
     };
     let lb = p.mul_map(&pk, &beta, &bmap); // 2^48
     let lb = p.trunc_d(&lb, 49, 24, Some(D0)); // L at 2^24
-    let pq = p.trunc_d(pq, 49, 20, Some(D0)); // P off-diagonal at 2^28
+    let pq = p.trunc_d(&pq, 49, 20, Some(D0)); // P off-diagonal at 2^28
     let vmap: Vec<u32> = (0..t * VAL_DIM).map(|i| ((i / VAL_DIM) * NV + (i % VAL_DIM) / HD) as u32).collect();
     let bv = p.mul_map(&v, &beta, &vmap); // 2^40
     let bv = p.trunc_d(&bv, 46, 18, Some(D0)); // 2^22
-    let mut lmat = vec![vec![0u64; t * t]; NV];
-    let mut pmat = vec![vec![0u64; t * t]; NV];
-    let mut bvh = vec![vec![0u64; t * HD]; NV];
+    let mut lmat = vec![Au::zeros(t * t); NV];
+    let mut pmat = vec![Au::zeros(t * t); NV];
+    let mut bvh = vec![Au::zeros(t * HD); NV];
     for h in 0..NV {
         let kh_ = h / (NV / NK);
         for ti in 0..t {
             for si in 0..ti {
-                lmat[h][ti * t + si] = lb[pair_idx(h, ti, si)];
-                pmat[h][ti * t + si] = pq[pair_idx(h, ti, si)];
+                let pi = pair_idx(h, ti, si);
+                (lmat[h].v[ti * t + si], lmat[h].m[ti * t + si]) = (lb.v[pi], lb.m[pi]);
+                (pmat[h].v[ti * t + si], pmat[h].m[ti * t + si]) = (pq.v[pi], pq.m[pi]);
             }
-            pmat[h][ti * t + ti] = fp61_mul(qk24[kh_ * t * t + ti * t + ti], 1 << 4);
+            let di = kh_ * t * t + ti * t + ti;
+            (pmat[h].v[ti * t + ti], pmat[h].m[ti * t + ti]) = (fp61_mul(qk24.v[di], 1 << 4), fp61_mul(qk24.m[di], 1 << 4));
             for j in 0..HD {
-                bvh[h][ti * HD + j] = bv[ti * VAL_DIM + h * HD + j];
+                let bi = ti * VAL_DIM + h * HD + j;
+                (bvh[h].v[ti * HD + j], bvh[h].m[ti * HD + j]) = (bv.v[bi], bv.m[bi]);
             }
         }
     }
-    p.net.set_stage("gdn_forward_sub");
+    p.stage("gdn_forward_sub");
     let core_h = p.gdn_forward_sub(D0, &lmat, &pmat, &bvh, t, HD, 24, 28, 22, 22, 6, 3);
-    let mut core = vec![0u64; t * VAL_DIM];
+    let mut core = Au::zeros(t * VAL_DIM);
     for h in 0..NV {
         for ti in 0..t {
-            core[ti * VAL_DIM + h * HD..ti * VAL_DIM + (h + 1) * HD].copy_from_slice(&core_h[h][ti * HD..(ti + 1) * HD]);
+            core.v[ti * VAL_DIM + h * HD..ti * VAL_DIM + (h + 1) * HD].copy_from_slice(&core_h[h].v[ti * HD..(ti + 1) * HD]);
+            core.m[ti * VAL_DIM + h * HD..ti * VAL_DIM + (h + 1) * HD].copy_from_slice(&core_h[h].m[ti * HD..(ti + 1) * HD]);
         }
     }
     tr(p, "core", 22, &core);
 
     // ---- gated RMSNorm ----
-    p.net.set_stage("gated_norm");
+    p.stage("gated_norm");
     let sq = p.square(&core); // 2^44
-    let ss = row_sums(&sq, HD);
-    let eps_g = qint(HD as f64 * EPS, 44);
-    let w: Vec<u64> = ss.iter().map(|&v| if p.id == 0 { fp61_add(v, eps_g) } else { v }).collect();
+    let ss = sq.lin(|v| row_sums(v, HD));
+    let w = p.add_const(&ss, qint(HD as f64 * EPS, 44));
     let y = rsqrt_wide(p, &plan.rs_g, &w); // 2^20
     let o = p.mul_rows(&core, &y, HD); // 2^42
-    let o = scale_cols(&o, &plan.norm_w); // 2^52
+    let o = o.lin(|v| scale_cols(v, &plan.norm_w)); // 2^52
     let o = p.trunc(&o, 56, 32); // 2^20
     let sz = p.spline_to(&SplineSpec { tables: &t64, tab_of: None, in_frac: FN + FROT + FQ, val_bits: FN + FROT + FQ + 6 }, &z, 20, 7);
     let gated = p.mul(&o, &sz); // 2^40
@@ -439,52 +444,52 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &[u64], t: usize, trace: bool, 
     tr(p, "gated", 20, &gated);
 
     // ---- out_proj + residual ----
-    p.net.set_stage("out_proj");
-    let gr = rotate(&gated, t, &plan.out.signs); // 2^25
+    p.stage("out_proj");
+    let gr = gated.lin(|v| rotate(v, t, &plan.out.signs)); // 2^25
     let attn24 = if let Some(hook) = out_hook.as_mut() {
-        hook(p, &gr, t)
+        let y = hook(p, &gr.v, t);
+        p.auth3(&y)
     } else {
-        let attn = plan.out.gemm(&gr, t); // 2^41
+        let attn = gr.lin(|v| plan.out.gemm(v, t)); // 2^41
         p.trunc(&attn, 47, 17)
     };
-    let h1 = add(x0, &attn24);
+    let h1 = x0.add(&attn24);
     tr(p, "attn", 24, &attn24);
     tr(p, "h1", 24, &h1);
 
     // ---- post RMSNorm ----
-    p.net.set_stage("rmsnorm_post");
+    p.stage("rmsnorm_post");
     let h20 = p.trunc(&h1, 30, 4);
     let sq = p.square(&h20); // 2^40
-    let ss = row_sums(&sq, D);
-    let eps_p = qint(D as f64 * EPS, 40);
-    let w: Vec<u64> = ss.iter().map(|&v| if p.id == 0 { fp61_add(v, eps_p) } else { v }).collect();
+    let ss = sq.lin(|v| row_sums(v, D));
+    let w = p.add_const(&ss, qint(D as f64 * EPS, 40));
     let y = rsqrt_wide(p, &plan.rs_post, &w); // 2^24
     let pr = p.mul_rows(&h20, &y, D); // 2^44
-    let pr = scale_cols(&pr, &plan.ln_post); // 2^52
+    let pr = pr.lin(|v| scale_cols(v, &plan.ln_post)); // 2^52
     let xn2 = p.trunc(&pr, 55, 52 - FN);
     tr(p, "xn2", FN, &xn2);
 
     // ---- SwiGLU MLP ----
-    p.net.set_stage("linear_mlp_gate_up");
-    let xr2 = rotate(&xn2, t, &plan.gate.signs);
-    let gt = plan.gate.gemm(&xr2, t); // 2^37
-    let upv = plan.up.gemm(&xr2, t);
+    p.stage("linear_mlp_gate_up");
+    let xr2 = xn2.lin(|v| rotate(v, t, &plan.gate.signs));
+    let gt = xr2.lin(|v| plan.gate.gemm(v, t)); // 2^37
+    let upv = xr2.lin(|v| plan.up.gemm(v, t));
     tr(p, "gate", FN + FROT + FQ, &gt);
-    p.net.set_stage("silu_mlp");
+    p.stage("silu_mlp");
     let t16 = [plan.silu16.clone()];
     let sg = p.spline_to(&SplineSpec { tables: &t16, tab_of: None, in_frac: FN + FROT + FQ, val_bits: FN + FROT + FQ + 4 }, &gt, 20, 5);
     let up24 = p.trunc(&upv, 37 + 5, 13);
     let act = p.mul(&sg, &up24); // 2^44
     let act = p.trunc(&act, 49, 24); // 2^20
     tr(p, "act", 20, &act);
-    p.net.set_stage("linear_mlp_down");
-    let ar = rotate(&act, t, &plan.down.signs); // 2^25
-    let dn = plan.down.gemm(&ar, t); // 2^41
-    p.net.set_stage("residual_out");
+    p.stage("linear_mlp_down");
+    let ar = act.lin(|v| rotate(v, t, &plan.down.signs)); // 2^25
+    let dn = ar.lin(|v| plan.down.gemm(v, t)); // 2^41
+    p.stage("residual_out");
     let dn24 = p.trunc(&dn, 47, 17);
     tr(p, "down", 24, &dn24);
-    let y = add(&h1, &dn24);
-    p.net.set_stage("done");
+    let y = h1.add(&dn24);
+    p.stage("done");
     let _ = P61;
     y
 }
