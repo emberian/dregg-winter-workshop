@@ -27,7 +27,7 @@ def setFive : FStmt := .assign 0 (.const 5)
 
 def stateWith (v : Word) (clock : Word) : MSt := ⟨[v], [], clock, true⟩
 
-theorem setFive_size : (compile toothLayout setFive).gates.length ≤ 2 ^ 24 := by
+theorem setFive_size : compileCost toothLayout setFive ≤ 2 ^ 24 := by
   decide +kernel
 
 /-- No witness satisfies the claim that `x0 := 5` leaves `6` in `x0`. -/
@@ -37,7 +37,7 @@ theorem setFive_size : (compile toothLayout setFive).gates.length ≤ 2 ^ 24 := 
         (statementOf toothLayout setFive (stateWith 0 0) (stateWith 6 0)) wit := by
   intro wit hsat
   have h := compile_sound toothLayout toothAmbient setFive (stateWith 0 0) (stateWith 6 0)
-    ⟨by decide, trivial⟩ ⟨rfl, rfl⟩ ⟨rfl, rfl⟩ setFive_size wit hsat
+    ⟨by decide, trivial⟩ trivial ⟨rfl, rfl⟩ ⟨rfl, rfl⟩ setFive_size wit hsat
   have h' := mexec_sound toothLayout toothAmbient setFive (stateWith 0 0) ⟨by decide, trivial⟩
     ⟨rfl, rfl⟩ rfl
   rw [h] at h'
