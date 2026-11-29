@@ -9,10 +9,13 @@
 //!   outputs: y, L = 1/2 |y - t|^2, g_W, g_x, W' = W - eta g_W
 //! ```
 //!
-//! `fwd_f` and `rev_f` are the two legs of the optic [`to_optic`]`(f)` (reverse-mode AD by the
-//! optic functor, catgrad-style: the derivative is a hypergraph over the same operations, with
-//! residuals `M` passed from the forward leg). The loss head and the update are linear or
-//! bilinear operations spliced between and after them. [`prove_training_step`] proves the
+//! `fwd_f` and `rev_f` are the two legs of the optic of `f` (reverse-mode AD by the optic functor,
+//! catgrad-style: the derivative is a hypergraph over the same operations, with residuals `M`
+//! passed from the forward leg). The loss head and the update are linear or bilinear operations
+//! spliced between and after them. The step is not built here: Lean `Dsig.Hypergraph.trainingStep`
+//! builds it, `trainingStep_eval` proves its outputs, and [`training_step`] looks the emitted step
+//! up by pin ([`crate::step_of`]); a source, parameter count or learning rate with no emitted step
+//! is refused with [`HgError::Unpinned`]. [`prove_training_step`] proves the
 //! composite with the reverse-adjoint sumcheck of [`prove_optic_adjoint`]: forward and backward
 //! passes are layers of ONE proof, and only the inputs `(W, x, t)` are committed; no activation,
 //! residual, cotangent or gradient wire is. [`verify_training_step`] accepts claimed public
@@ -32,9 +35,9 @@
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 
-use crate::open_hypergraph::loader::{LoadError, model_circuit};
-use crate::open_hypergraph::{Builder, HgError, OpenHypergraph, Sort, WireId};
-use crate::optic_adjoint::{AdjointError, AdjointProof, prove_optic_adjoint, to_optic, verify_optic_adjoint};
+use crate::open_hypergraph::loader::{LoadError, model_circuit, step_of};
+use crate::open_hypergraph::{Builder, HgError, OpenHypergraph, WireId, Sort};
+use crate::optic_adjoint::{AdjointError, AdjointProof, prove_optic_adjoint, verify_optic_adjoint};
 use crate::ternary_bonsai::TernaryGroupMatrix;
 
 /// Copy `g` into `b` with its input leg identified with `ins`; returns the images of its outputs.
@@ -59,17 +62,6 @@ pub fn splice(b: &mut Builder, g: &OpenHypergraph, ins: &[WireId]) -> Result<Vec
         }
     }
     g.outputs.iter().map(|w| map[*w as usize].ok_or(HgError::NotFunctional { wire: *w as usize })).collect()
-}
-
-/// Balanced sum (depth `ceil(log2 n)`), or a zero constant for `n = 0`.
-fn sum_tree(b: &mut Builder, mut v: Vec<WireId>) -> WireId {
-    if v.is_empty() {
-        return b.constant(Fp::ZERO);
-    }
-    while v.len() > 1 {
-        v = v.chunks(2).map(|c| if c.len() == 2 { b.add(c[0], c[1]) } else { c[0] }).collect();
-    }
-    v[0]
 }
 
 /// The training-step hypergraph of `f` (see the module docs).
@@ -100,53 +92,15 @@ impl StepOutputs {
     }
 }
 
-/// Build the step for `f: W (n_params) ++ x -> y`, MSE loss and learning rate `eta`.
+/// The pinned step for `f: W (n_params) ++ x -> y`, MSE loss and learning rate `eta`: the Lean
+/// `trainingStep` emitted for this source and these parameters (`trainingStep_eval` proves its
+/// outputs). Any other `(f, n_params, eta)` is [`HgError::Unpinned`].
 pub fn training_step(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<TrainingStep, HgError> {
     if n_params > f.inputs.len() || f.input_sorts().iter().chain(&f.output_sorts()).any(|s| *s != Sort::Field) {
         return Err(HgError::Boundary);
     }
-    let n_data = f.inputs.len() - n_params;
-    let n_out = f.outputs.len();
-    let optic = to_optic(f)?;
-    let neg = |c: Fp| Fp::ZERO - c;
-
-    let mut b = Builder::new();
-    let ins: Vec<WireId> = (0..f.inputs.len()).map(|_| b.input(Sort::Field)).collect();
-    let target: Vec<WireId> = (0..n_out).map(|_| b.input(Sort::Field)).collect();
-    let fwd = splice(&mut b, &optic.fwd, &ins)?;
-    let (y, residuals) = fwd.split_at(n_out);
-    // dL/dy = y - t; L = 1/2 sum (y - t)^2.
-    let dy: Vec<WireId> = y
-        .iter()
-        .zip(&target)
-        .map(|(&yi, &ti)| {
-            let nt = b.scale(neg(Fp::ONE), ti);
-            b.add(yi, nt)
-        })
-        .collect();
-    let half = Fp::new(2).inverse();
-    let sq: Vec<WireId> = dy
-        .iter()
-        .map(|&d| {
-            let s = b.mul(d, d);
-            b.scale(half, s)
-        })
-        .collect();
-    let loss = sum_tree(&mut b, sq);
-    let grads = splice(&mut b, &optic.rev, &[residuals, &dy].concat())?;
-    let (gp, gx) = grads.split_at(n_params);
-    let next: Vec<WireId> = ins[..n_params]
-        .iter()
-        .zip(gp)
-        .map(|(&w, &g)| {
-            let step = b.scale(neg(eta), g);
-            b.add(w, step)
-        })
-        .collect();
-    for w in y.iter().chain([&loss]).chain(gp).chain(gx).chain(&next) {
-        b.output(*w);
-    }
-    Ok(TrainingStep { hg: b.finish(), n_params, n_data, n_out, eta })
+    let s = step_of(f, n_params, eta).map_err(|_| HgError::Unpinned)?;
+    Ok(TrainingStep { hg: s.hg.clone(), n_params, n_data: f.inputs.len() - n_params, n_out: f.outputs.len(), eta })
 }
 
 impl TrainingStep {

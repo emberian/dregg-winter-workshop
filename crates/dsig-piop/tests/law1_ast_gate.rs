@@ -113,7 +113,7 @@ const OPEN_MOVES: &[(&str, usize, &str)] = &[
     ("dsig-hypergraph/src/open_hypergraph.rs", 72, "M7: hypergraph circuit IR and builder"),
     ("dsig-hypergraph/src/optic_adjoint.rs", 7, "M8: reverse-mode adjoint circuit"),
     ("dsig-hypergraph/src/pancake_catena_weld.rs", 189, "M11: Pancake/RVSDG region lowering"),
-    ("dsig-hypergraph/src/reverse_ad_grad.rs", 6, "M13: SGD step circuit"),
+    ("dsig-hypergraph/src/reverse_ad_grad.rs", 4, "M13: splice, used by M14"),
     ("dsig-hypergraph/src/slotted_egraph.rs", 5, "M15: e-graph extraction to a circuit"),
     ("dsig-hypergraph/tests/chained_training.rs", 1, "M16: test circuits"),
     ("dsig-hypergraph/tests/open_hypergraph.rs", 23, "M16: test circuits"),
