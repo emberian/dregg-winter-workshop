@@ -70,6 +70,15 @@ theorem add_le_add {a b c d : Frac} (hab : a ≤ b) (hcd : c ≤ d) : a + c ≤ 
     _ = (b.num * d.den + d.num * b.den) * (a.den * c.den) := by
         rw [Nat.add_mul]; congr 1 <;> ac_rfl
 
+theorem zero_le (a : Frac) : (0 : Frac) ≤ a := by
+  rw [le_def]; show 0 * a.den ≤ a.num * 1; omega
+
+/-- `n / d`, or the trivial probability bound `1` when `d = 0`. -/
+def ofDiv (n d : Nat) : Frac := if h : 0 < d then ⟨n, d, h⟩ else ⟨1, 1, Nat.one_pos⟩
+
+/-- The larger of two fractions. -/
+def max (a b : Frac) : Frac := if a ≤ b then b else a
+
 /-- The statement `a ≤ 2^(-k)` as the `Nat` inequality `a.num * 2^k ≤ a.den`. -/
 theorem le_twoNeg_iff (a : Frac) (k : Nat) : a ≤ twoNeg k ↔ a.num * 2 ^ k ≤ a.den := by
   rw [le_def]; simp [twoNeg]
