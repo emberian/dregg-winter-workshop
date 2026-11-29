@@ -8,6 +8,7 @@ import Hfhss.C127OutputSwitch
 import Hfhss.ThreeCustodianNoise
 import Hfhss.ReceiverRerandomisation
 import Hfhss.ActiveFhe
+import Hfhss.ValidationLiftAndRounding
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -584,3 +585,40 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.ActiveFhe.postcheck_depends_on_noise' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.postcheck_depends_on_noise
+
+-- ValidationLiftAndRounding: the validation/ share lift and readout rounding, exact windows and teeth
+/-- info: 'Hfhss.ValidationLiftAndRounding.lift_carry_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ValidationLiftAndRounding.lift_carry_exact
+
+/-- info: 'Hfhss.ValidationLiftAndRounding.lift_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ValidationLiftAndRounding.lift_exact
+
+/-- info: 'Hfhss.ValidationLiftAndRounding.tooth_lift_high_edge' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ValidationLiftAndRounding.tooth_lift_high_edge
+
+/-- info: 'Hfhss.ValidationLiftAndRounding.tooth_lift_low_edge' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ValidationLiftAndRounding.tooth_lift_low_edge
+
+/-- info: 'Hfhss.ValidationLiftAndRounding.readout_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ValidationLiftAndRounding.readout_exact
+
+/-- info: 'Hfhss.ValidationLiftAndRounding.readout_worstcase' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ValidationLiftAndRounding.readout_worstcase
+
+/-- info: 'Hfhss.ValidationLiftAndRounding.readout_d128' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ValidationLiftAndRounding.readout_d128
+
+/-- info: 'Hfhss.ValidationLiftAndRounding.readout_d256' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ValidationLiftAndRounding.readout_d256
+
+/-- info: 'Hfhss.ValidationLiftAndRounding.tooth_readout_d256' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.ValidationLiftAndRounding.tooth_readout_d256
