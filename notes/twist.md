@@ -353,44 +353,84 @@ outstanding claim is true".
 
 The model differs from the Rust in these respects:
 
-* **Characteristic-2 forms.** The model uses the general-characteristic forms:
-  - `eq(a, b) = ab + (1-a)(1-b)`;
-  - the write claim `wv - inc`;
-  - the cycle claim `val_eval - init_eval`;
-  - the digit output claim `eq(x, a~(y)) = value`;
-  - `lane_weight = Π ((1 - x_i) + x_i w_i)`, with lane weights `w_i` (for the Rust,
-    `w_i = X^(2^i)`).
-
-  The Rust uses their characteristic-2 forms (`1 + a + b`, `wv + inc`, `+ init_eval`,
-  `a~(y) = value + 1 + x`, `1 + x + x X^(2^i)`). That the two coincide when `1 + 1 = 0` is not
-  proved.
+* **Characteristic-2 forms (proved equal).** The model states its closed forms for any
+  characteristic: `eq(a, b) = ab + (1-a)(1-b)`, `x - y`, the `lt` step `(1 - a) b + eq(a, b) lt`,
+  `lane_weight = Π ((1 - x_i) + x_i w_i)`, the MLE fold `lo + r (hi - lo)`, and the digit claim
+  `eq(x, a~(y)) = value`. `TwistChar2.lean` defines each Rust formula the way the Rust writes it,
+  as a left fold over the zipped slices: `eqPointsRs`, `ltPointsRs`, `laneWeightRs`,
+  `productRs`, `mleRs`. It proves that each equals the model's form when `1 + 1 = 0`, as do
+  `x - y = x + y` and `eq(x, c) = v ↔ c = v + 1 + x`. `TwistEndToEndChar2.lean` writes the
+  checks of `verify_mode` (`wide = 0`) and the digit claims of `assemble_claims` in those forms
+  (`AcceptsRs`, `ClaimsHoldRs`). In any characteristic-2 field it proves them equivalent to
+  `Accepts` and `ClaimsHold` (`acceptsRs_iff`, `claimsHoldRs_iff`), and it shows
+  `binExt_char2 : 1 + 1 = 0` in `BinExt320` by kernel evaluation.
+  **`twist_one_bit_sound_binExt_rs`** is the GF(2^320) theorem stated over `AcceptsRs` and
+  `ClaimsHoldRs`, with the Rust lane weights `GF2_64(1 << (1 << i))` (`rustLaneWeights`). It
+  holds under the same hypotheses as `twist_one_bit_sound_binExt`.
 * **Shapes and zero terms.** The prover's evaluation vectors are functions indexed below their
   length, so the shape check is built in. The verifier's `linear`, `orth` and one-hot claim
   terms are omitted; they are zero when `wide = 0`.
 * **Prefix semantics.** Each stage check reads only the challenges and messages before it.
-* **Interpolation.** `interpAt` is the Lagrange formula. The Rust's prefix/suffix-product and
-  batched-inversion evaluation of it is not proved equal.
+* **Interpolation (proved equal).** `interpAt` is the Lagrange formula. The Rust's
+  prefix/suffix-product, batched-inversion evaluation of it is `interpRust`.
+  `interpRust_eq_interpAt` (`TwistInterp.lean`) proves the two equal for distinct nodes, and
+  `sumcheck_sound_terms_rust` is the sum-check bound over the Rust evaluation. The only
+  hypothesis is that the nodes are distinct. For `domain_node(i) = GF2_64(i)` the BinExt320
+  theorems discharge it (`binNode_distinct`, for `kappa + 3 <= 2^64`).
 
 **Assumed:** nothing beyond the statement's hypotheses. `twist_rbr_sound` (5.3) is no longer
 on the path; the one-bit theorem does not use it.
 
+**One-hot (wide) digits: the pieces that are proved.**
+
+* `TwistWideTerms.lean` covers the first sum-check for any digit widths `cs` (`kappa = Σ cs`).
+  A one-bit digit's table comes from its address bit column and a wider digit's from its
+  committed one-hot table. Each one-hot column contributes the sum-is-one, orthogonality and
+  link terms, with `Z_i(k) = Π_{b ∉ digit i} (1 - k_b)` and
+  `q_i = eq(rho_i, k_i) eq(sigma_i, k_i)` (`mainTermsW`).
+  - `mainTermsW_valid` and `mainTermsW_deg`: the flags give degree 3 in every address round and
+    `d + 2` in every cycle round.
+  - `z_collapse`: `Z_i` collapses the address sum onto digit `i`.
+  - `mainTermsW_cubeSum`: the cube sum is the extension at `r'` of the read and write sums.
+    Per column, it adds the extensions at `r'` of the digit sum, the `q`-weighted sum and the
+    bit-weighted sums.
+  - `mainTermsW_evalMle`: the final value is
+    `eq_points(r', r_cycle) · (rw · val_eval + Σ coef · A~)`, where the coefficient is the one
+    `wide_coefficients` computes (`wideCoefW`).
+* `TwistWideDefects.lean`:
+  - `mle_oTab`: the extension of the (O) defect table at `(r', rho, sigma)` is the prover's
+    orthogonality value minus the `q` term. This is the step from `orth_lhs` to `O~ = 0`.
+  - `wide_onehot`, `onebit_onehot`, `indTab_onehot`: a unit vector tied to the address bits by
+    (L) is the indicator of the address digit, and the address indicator
+    `Π_i a_i(k_i, j)` is `[k = a j]`.
+  - `vtW_eq_val`: `Val` built from the committed columns is the semantic `val`.
+* `TwistWideZeroCheck.lean`:
+  - `wide_defect_of_bad`: assume the one-hot columns are 0/1-valued and the widths are
+    positive. If it is not the case that every one-hot vector is a unit vector, (L) holds and
+    the trace is consistent, then one of the defect tables is non-zero on the cube. The
+    tables are (R), (W), and per column (S), (O) and (L) per digit bit.
+  - `twist_wide_zero_check`: with challenges `r', rho, sigma, g, (g1, g2)` per column and the
+    `λ`s, the batched defect then vanishes on at most
+    `(tau + 2 kappa + 1 + 2 wide + links) / |S|` of the tuples. That is the first block of
+    `twistSchedule`.
+
 **OPEN:**
 
-1. **One-hot (wide) digits.**
-   - The address rounds of the first sum-check with `Z_i`, `q_i` and the link term are not
-     instantiated.
-   - The orthogonality terms of the second sum-check are not instantiated.
-   - The step from `orth_lhs` plus the `q_i` term to `O~ = 0` at `(rho, sigma, r')` is not
-     mechanised.
-   - The (S) and (O) defects are not chained into an end-to-end statement.
-
-   `twist_digit_zero_check` and `twist_first_cycle_sumcheck_sound` are proved but not composed.
-   For `wide > 0` there is no end-to-end theorem.
-2. **Characteristic 2.** The identification of the Rust's characteristic-2 forms with the
-   modelled general-characteristic forms (list above) is not proved.
-3. **Interpolation.** The equivalence of the Rust's batched evaluation of the Lagrange
-   interpolant with `interpAt` is not proved.
-4. **No Law #1 descriptor.** `PiopDescriptor` describes row constraints over `Fp61` tables and
+1. **One-hot digits: no end-to-end theorem.** Four steps are missing:
+   - **The verifier model for `wide > 0`.** This is the challenge layout with the flattened
+     batching scalars, the `z` weights, and the claims `RaBit`/`WaBit` at `r'` and the two
+     orthogonality claims per column. It also needs the identity: true word, orthogonality
+     and link values imply that the first claim minus `mainTermsW_cubeSum` is the batched
+     combination of `twist_wide_zero_check`. The block algebra for that identity
+     (`linComb_catL`, `linComb_range`, `mle_oTab`, `mle_padHigh`) is proved; the assembly is
+     not.
+   - **The second sum-check with the orthogonality terms.** This is degree `max(d + 2, 3)`,
+     with its cube sum and final value. It needs the product rule
+     `wa~(x, j) = Π_i wa_i~(x_i, j)` for the column-built indicator; that rule is not proved.
+   - **The `z` stage.** It would use `batched_zero_count` with `n = 0`.
+   - **The composition** with `count_compose`, as in `twist_one_bit_sound`.
+2. **Characteristic 2 for `wide > 0`.** The Rust-form verifier exists only for `wide = 0`.
+3. **No Law #1 descriptor.** `PiopDescriptor` describes row constraints over `Fp61` tables and
    has no construct for a characteristic-2 sum-check over a virtual polynomial.
 
 ## 6. Measurements
