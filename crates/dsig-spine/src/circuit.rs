@@ -104,7 +104,7 @@ impl CircuitTable {
             ["gates", n, "inputs", i, "outputs", o] => (num(n, 0)?, num(i, 0)?, num(o, 0)?),
             _ => return Err(err(0, "header")),
         };
-        if inputs + outputs > n || n == 0 || n > 1 << 30 {
+        if inputs.checked_add(outputs).is_none_or(|io| io > n) || n == 0 || n > 1 << 30 {
             return Err(err(0, "counts"));
         }
         let mut rows = Vec::with_capacity(n);
@@ -129,9 +129,12 @@ impl CircuitTable {
                 opx: op(f[5])?,
                 opy: op(f[6])?,
             };
+            // Every operand names a wire of the table (the copies read it); a row whose equation
+            // reads an operand must name wires below it.
             let reads = row.c1x || row.c1y || row.c2;
+            let ops_in = (row.opx as usize) < n && (row.opy as usize) < n;
             let ops_below = (row.opx as usize) < r && (row.opy as usize) < r;
-            if row.live == (r < inputs) || (row.live && reads && !ops_below) {
+            if row.live == (r < inputs) || !ops_in || (row.live && reads && !ops_below) {
                 return Err(CircuitError::Shape { row: r });
             }
             rows.push(row);
@@ -173,7 +176,9 @@ impl CircuitTable {
         assert_eq!(inputs.len(), self.inputs, "one bit per input row");
         let mut o = Vec::with_capacity(self.rows.len());
         for (r, g) in self.rows.iter().enumerate() {
-            let v = if g.live { g.rhs(o[g.opx as usize], o[g.opy as usize]) } else { inputs[r] };
+            // A row that reads no operand may name one at or above itself; read nothing then.
+            let wire = |i: u32| o.get(i as usize).copied().unwrap_or(false);
+            let v = if g.live { g.rhs(wire(g.opx), wire(g.opy)) } else { inputs[r] };
             o.push(v);
         }
         o
@@ -252,6 +257,12 @@ impl<'a> CircuitCo<'a> {
             set(self.position(layout, Wire::O, r), o[r]);
             set(self.position(layout, Wire::X, r), o[g.opx as usize]);
             set(self.position(layout, Wire::Y, r), o[g.opy as usize]);
+        }
+        // The rows past the table are zero: the prover's zero-check reads them as zero.
+        for w in [Wire::O, Wire::X, Wire::Y] {
+            for r in self.table.rows.len()..1 << self.table.vars {
+                set(layout.position(self.seg, r + ((w as usize) << self.table.vars)), false);
+            }
         }
     }
 
