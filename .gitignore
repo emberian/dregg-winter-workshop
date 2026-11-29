@@ -91,3 +91,6 @@ __pycache__/
 *.swp
 *.swo
 *~
+
+# SPIR-V embedded with include_bytes! is source: keep it tracked
+!crates/dark-pouw/shaders/**/*.spv
