@@ -71,7 +71,7 @@ link failure, 2 on bad usage, 3 when everything links but axioms stay
 open. -/
 def main (args : List String) : IO UInt32 := do
   let link := args.contains "--link"
-  let files := args.filter (· != "--link")
+  let files := args.filter (fun a => a != "--link" && a != "--open")
   if files.isEmpty then
     IO.eprintln "usage: panzk-art [--link] FILE..."
     return 2
@@ -125,6 +125,9 @@ def main (args : List String) : IO UInt32 := do
           let k := key a
           if acc.any (same k) then acc else k :: acc) ([] : List (List Term × Term))
         IO.println s!"VLINK verified: definitions={L.length} open={U.length} distinct={distinct.length}"
+        if args.contains "--open" then
+          for (hs, c) in distinct.reverse do
+            IO.println s!"  vopen: {ppThm { hyps := hs, concl := c, axioms := [], defs := [] }}"
       | none =>
         IO.println s!"VLINK rejected: {vlinkReason L reports.toList}"
       -- 3: every article checked and linked, but some axioms stay open
