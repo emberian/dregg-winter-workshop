@@ -17,7 +17,8 @@ The checker takes a certificate: a list of **blocks** partitioning `g ∈ [0, �
 `g₀` carries a number `nrmin ≤ n - g` of remaining coordinates valid on the whole block and a list
 of **bands** `(ν, Λ)`, increasing in `ν`. On the band `2^ν' ≤ N ≤ 2^ν` the trade-off with that `Λ`
 gives `ρ ≥ rhoLo`, and `bandOK` checks `max(lattice, guess) + ρ ≥ T` from `ν'`, `rhoLo` and `advLo`.
-The last band (`N ≥ 2^ν'`) uses `ρ ≥ 0`. The certificate only has to be accepted: `hybrid_cost_ge`
+The last band (`N ≥ 2^ν'`) uses `ρ ≥ 0`. A block may leave the block sizes below its `βlo` to a
+prefilter, the dual bound on `nr0 ≤ nrmin` coordinates. The certificate only has to be accepted: `hybrid_cost_ge`
 holds for whatever blocks and bands pass, for every `g`, `d ≥ 1`, `β ≥ 50`, `N` and `mass`.
 -/
 
@@ -32,6 +33,8 @@ set_option linter.unusedSectionVars false
 structure Block where
   ga : Nat
   nrmin : Nat
+  /-- Block sizes below `βlo` are left to the prefilter. -/
+  βlo : Nat
   bands : List (Nat × Nat)
   deriving Repr, DecidableEq
 
@@ -55,25 +58,42 @@ def bandsOK (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (ga : Nat) (adv : I
   | νprev, (ν, Λ) :: rest =>
     bandOK C Tnum Tden adv νprev (rhoLo w ga ν Λ) β && bandsOK C Tnum Tden w ga adv β ν rest
 
-def blockOK (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (βT : Nat) (b : Block) : Bool :=
-  allFrom (fun β => bandsOK C Tnum Tden w b.ga (advLo P C b.nrmin β) β 0 b.bands) 50 (βT - 50)
+/-- The `Λ` used for the band `N ≤ 2^ν` at `ga`: `⌊√(M₂^ga / 2^ν)⌋`, which balances the two terms
+    of the trade-off. Any `Λ` is sound. -/
+def bandLam (w : List Nat) (ga ν : Nat) : Nat := isqrt ((Guess.sq w).sum ^ ga / 2 ^ ν)
+
+/-- A block given by its band exponents only. -/
+def mkBlock (w : List Nat) (ga nrmin βlo : Nat) (νs : List Nat) : Block :=
+  ⟨ga, nrmin, βlo, νs.map (fun ν => (ν, bandLam w ga ν))⟩
+
+/-- A block is checked at every block size in `[βlo, βT)`. Below `βlo` it relies on the prefilter,
+    which needs `nr0 ≤ nrmin` and `βlo ≤ β0`. -/
+def blockOK (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (βT nr0 β0 : Nat) (b : Block) :
+    Bool :=
+  (decide (b.βlo ≤ 50) || (decide (nr0 ≤ b.nrmin) && decide (b.βlo ≤ β0))) &&
+    allFrom (fun β => decide (β < b.βlo) || bandsOK C Tnum Tden w b.ga (advLo P C b.nrmin β) β 0 b.bands)
+      50 (βT - 50)
 
 /-- Every block passes, consecutive blocks leave `nrmin ≤ n - g` on the earlier one, and the last
     block claims nothing about the lattice (`nrmin = 0`). -/
-def blocksOK (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (βT : Nat) : List Block → Bool
+def blocksOK (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (βT nr0 β0 : Nat) :
+    List Block → Bool
   | [] => false
-  | [b] => decide (b.nrmin = 0) && blockOK P C Tnum Tden w βT b
+  | [b] => decide (b.nrmin = 0) && blockOK P C Tnum Tden w βT nr0 β0 b
   | b :: b' :: rest =>
-    decide (b.nrmin + b'.ga ≤ P.n + 1) && blockOK P C Tnum Tden w βT b
-      && blocksOK P C Tnum Tden w βT (b' :: rest)
+    decide (b.nrmin + b'.ga ≤ P.n + 1) && blockOK P C Tnum Tden w βT nr0 β0 b
+      && blocksOK P C Tnum Tden w βT nr0 β0 (b' :: rest)
 
-/-- The hybrid certificate check. -/
-def hybridOK (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (βT : Nat)
+/-- The hybrid certificate check. The **prefilter** is the dual bound on `nr0` coordinates at every
+    block size below `β0`: where it holds, the lattice term alone reaches `T` on every block with
+    `nrmin ≥ nr0`, so those blocks are only examined on `[βlo, βT)`. -/
+def hybridOK (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (βT nr0 β0 : Nat)
     (blocks : List Block) : Bool :=
   decide (0 < Tden) && decide (2000 * Tnum ≤ C.sieveNum * βT * Tden) && decide (0 < w.sum)
     && decide ((Guess.sq w).sum ≤ w.sum * w.sum)
     && (match blocks with | b :: _ => decide (b.ga = 0) | [] => false)
-    && blocksOK P C Tnum Tden w βT blocks
+    && allFrom (fun β => decide (β0 ≤ β) || dualOK P C nr0 Tnum Tden β) 50 (βT - 50)
+    && blocksOK P C Tnum Tden w βT nr0 β0 blocks
 
 section Field
 
@@ -302,20 +322,43 @@ theorem bandsOK_sound (R : RealLog K) {C : CostModel} {w : List Nat} {g N : Nat}
 /-- **One block.** -/
 theorem blockOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {w : List Nat}
     {Tnum Tden βT : Nat} (hT : 0 < Tden) (hend : 2000 * Tnum ≤ C.sieveNum * βT * Tden)
-    (hW : 0 < w.sum) (hM : (Guess.sq w).sum ≤ w.sum * w.sum) {b : Block}
-    (h : blockOK P C Tnum Tden w βT b = true) {g d β N : Nat} {mass : K} (hga : b.ga ≤ g)
+    (hW : 0 < w.sum) (hM : (Guess.sq w).sum ≤ w.sum * w.sum) {nr0 β0 : Nat}
+    (hpre : allFrom (fun β => decide (β0 ≤ β) || dualOK P C nr0 Tnum Tden β) 50 (βT - 50) = true)
+    {b : Block}
+    (h : blockOK P C Tnum Tden w βT nr0 β0 b = true) {g d β N : Nat} {mass : K} (hga : b.ga ≤ g)
     (hnr : b.nrmin ≤ P.n - g) (hd : 0 < d) (hβ : 50 ≤ β) (hG : GuessList w g N mass) :
     (Tnum : K) / (Tden : K) ≤ Lattice.hybridCost R P C g d β N mass := by
   apply hybridCost_ge
   have hmx0 := le_rmax_left (0 : K) (2 * Lattice.dualAdvBits R P C (P.n - g) d β - Lattice.vecBits C β)
   have hmx1 := le_rmax_right (0 : K) (2 * Lattice.dualAdvBits R P C (P.n - g) d β - Lattice.vecBits C β)
+  have hρ0' : 0 ≤ -R.log2 mass := by
+    have := R.log2_mono _ _ hG.mass_pos (hG.mass_le_one hW)
+    rw [R.log2_one] at this; grind
+  simp only [blockOK, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
+  obtain ⟨hlo, h⟩ := h
   rcases Nat.lt_or_ge β βT with hlt | hge
   · have hb := allFrom_spec h β hβ (by omega)
-    have hadv := advLo_sound R C hP hnr (β := β) (by omega) hd
-    have := bandsOK_sound R hG hW hM hga hT hadv hmx0 hmx1 b.bands 0 (hG.N_pos hW) hb
-    rcases this with h1 | h1
-    · left; grind
-    · right; grind
+    simp only [Bool.or_eq_true, decide_eq_true_eq] at hb
+    rcases hb with hb | hb
+    · -- below the block's range: the prefilter
+      left
+      have hlo' : nr0 ≤ b.nrmin ∧ b.βlo ≤ β0 := by
+        rcases hlo with hlo | hlo
+        · omega
+        · exact hlo
+      have hp := allFrom_spec hpre β hβ (by omega)
+      simp only [Bool.or_eq_true, decide_eq_true_eq] at hp
+      have hp' : dualOK P C nr0 Tnum Tden β = true := by
+        rcases hp with hp | hp
+        · omega
+        · exact hp
+      have := dualOK_sound R C hP (Nat.le_trans hlo'.1 hnr) (by omega) hT hp' hd
+      grind
+    · have hadv := advLo_sound R C hP hnr (β := β) (by omega) hd
+      have := bandsOK_sound R hG hW hM hga hT hadv hmx0 hmx1 b.bands 0 (hG.N_pos hW) hb
+      rcases this with h1 | h1
+      · left; grind
+      · right; grind
   · left
     have h1 : (Tnum : K) / (Tden : K) ≤ Lattice.sieveBits C β :=
       sieve_ge_T hT (Nat.le_trans hend (Nat.mul_le_mul_right _ (Nat.mul_le_mul_left _ hge)))
@@ -326,33 +369,36 @@ theorem blockOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF
 
 theorem blocksOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {w : List Nat}
     {Tnum Tden βT : Nat} (hT : 0 < Tden) (hend : 2000 * Tnum ≤ C.sieveNum * βT * Tden)
-    (hW : 0 < w.sum) (hM : (Guess.sq w).sum ≤ w.sum * w.sum) {g d β N : Nat} {mass : K}
+    (hW : 0 < w.sum) (hM : (Guess.sq w).sum ≤ w.sum * w.sum) {nr0 β0 : Nat}
+    (hpre : allFrom (fun β => decide (β0 ≤ β) || dualOK P C nr0 Tnum Tden β) 50 (βT - 50) = true)
+    {g d β N : Nat} {mass : K}
     (hd : 0 < d) (hβ : 50 ≤ β) (hG : GuessList w g N mass) :
-    ∀ (b : Block) (rest : List Block), blocksOK P C Tnum Tden w βT (b :: rest) = true → b.ga ≤ g →
+    ∀ (b : Block) (rest : List Block), blocksOK P C Tnum Tden w βT nr0 β0 (b :: rest) = true → b.ga ≤ g →
       (Tnum : K) / (Tden : K) ≤ Lattice.hybridCost R P C g d β N mass
   | b, [], h, hga => by
     simp only [blocksOK, Bool.and_eq_true, decide_eq_true_eq] at h
-    exact blockOK_sound R C hP hT hend hW hM h.2 hga (by omega) hd hβ hG
+    exact blockOK_sound R C hP hT hend hW hM hpre h.2 hga (by omega) hd hβ hG
   | b, b' :: rest, h, hga => by
     simp only [blocksOK, Bool.and_eq_true, decide_eq_true_eq] at h
     rcases Nat.lt_or_ge g b'.ga with hlt | hge
-    · exact blockOK_sound R C hP hT hend hW hM h.1.2 hga (by omega) hd hβ hG
-    · exact blocksOK_sound R C hP hT hend hW hM hd hβ hG b' rest h.2 hge
+    · exact blockOK_sound R C hP hT hend hW hM hpre h.1.2 hga (by omega) hd hβ hG
+    · exact blocksOK_sound R C hP hT hend hW hM hpre hd hβ hG b' rest h.2 hge
 
 /-- **Hybrid cost bound.** If the certificate passes `hybridOK`, then for every number `g` of guessed
     coordinates, every lattice dimension `d ≥ 1`, every block size `β ≥ 50` and every candidate list
     (`N` distinct vectors of total probability at least `mass > 0`), the probability-ordered dual
     hybrid costs at least `Tnum / Tden` bits. -/
 theorem hybrid_cost_ge (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {w : List Nat}
-    {Tnum Tden βT : Nat} {blocks : List Block} (h : hybridOK P C Tnum Tden w βT blocks = true)
+    {Tnum Tden βT nr0 β0 : Nat} {blocks : List Block}
+    (h : hybridOK P C Tnum Tden w βT nr0 β0 blocks = true)
     (g d β N : Nat) (mass : K) (hd : 0 < d) (hβ : 50 ≤ β) (hG : GuessList w g N mass) :
     (Tnum : K) / (Tden : K) ≤ Lattice.hybridCost R P C g d β N mass := by
   simp only [hybridOK, Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨⟨hT, hend⟩, hW⟩, hM⟩, hhead⟩, hbl⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨hT, hend⟩, hW⟩, hM⟩, hhead⟩, hpre⟩, hbl⟩ := h
   match blocks, hhead, hbl with
   | b :: rest, hhead, hbl =>
     have h0 : b.ga = 0 := by simpa using hhead
-    exact blocksOK_sound R C hP hT hend hW hM hd hβ hG b rest hbl (by omega)
+    exact blocksOK_sound R C hP hT hend hW hM hpre hd hβ hG b rest hbl (by omega)
 
 end Field
 
