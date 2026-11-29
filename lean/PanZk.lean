@@ -15,9 +15,10 @@ import PanZk.HolMeta.Close
 import PanZk.HolMeta.Defs
 import PanZk.HolMeta.SubstRef
 import PanZk.HolMeta.Driver
-import PanZk.HolMeta.EndToEnd
 import PanZk.HolMeta.TypeOpRef
 import PanZk.HolMeta.ConstListRef
+import PanZk.HolMeta.Commands
+import PanZk.HolMeta.EndToEnd
 import PanZk.Pancake.Vector
 import PanZk.Pancake.Pan
 import PanZk.Pancake.Compile
