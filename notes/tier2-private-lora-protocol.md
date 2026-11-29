@@ -148,7 +148,15 @@ So, for the question "at what model size, rank and batch does C127 beat 3PC":
 
 Two adapters cost one call. Only the trace and stage 2 grow with `r`.
 
-**Not yet measured:** the reference-machine (32-core EPYC) C127 sweep over `T` at these shapes, which has been requested, and the 3PC benchmark on the same machine.
+**Reference machine (32-core EPYC, `79c528c`, C127 only; `validation/results/c127_shape_sweep_epyc.json`).** Server time per call over both primes, all exact:
+
+| shape | `T = 1` | `T = 16` | `T = 512` |
+|---|---:|---:|---:|
+| `K = 3,584`, `N = 1,024` | 6.09 s | 6.12 s | 7.06 s |
+| `K = 17,408`, `N = 5,120` | 7.89 s | — | 7.64 s |
+| `K = N = 5,120` | — | — | 6.13 s |
+
+The cost is flat in `T`. On this box the stage-1 GEMM at `K = 17,408` (1.0–1.1 s per prime) is level with each relinearization (1.1–1.3 s). The EPYC is slower than the laptop per call because it is memory-bound on the `R2` passes (`notes/c127-ctct-private-lora.md`). The 3PC benchmark has not been run on this machine.
 
 ## 6. What breaks at scale
 
