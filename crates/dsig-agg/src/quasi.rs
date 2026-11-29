@@ -1062,7 +1062,7 @@ mod tests {
         rekeyed.keys[1].ots_pk[0] ^= 1;
         assert_eq!(verify_quasi_tick(&rekeyed, &m, &proof), Err(QuasiTickError::Tick(TickError::Rejected)));
         let mut bad = proof;
-        bad.wiring.table_eval = bad.wiring.table_eval + BinExt::ONE;
+        bad.wiring.table_eval += BinExt::ONE;
         assert!(matches!(verify_quasi_tick(&c, &m, &bad), Err(QuasiTickError::Tick(TickError::Wiring(_)))));
     }
 
