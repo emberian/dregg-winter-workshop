@@ -61,7 +61,7 @@ pub use cospan_hexpr::{
     IndexedCoproduct, LVar, OpWithPayload, StrictOpenHypergraph, format_hexpr, interpret_hexpr,
     interpret_hexpr_with, parse_hexpr, parse_hexprs,
 };
-pub use open_hypergraph::loader::{LoadError, load_pinned_bundle, test_circuit};
+pub use open_hypergraph::loader::{LoadError, load_pinned_bundle, test_circuit, test_circuits};
 pub use open_hypergraph::{Builder, HgError, Layers, Op, OpenHypergraph, QTerm, Sort, WireId};
 pub use optic_adjoint::{
     AdjointError, AdjointProof, OpticHypergraph, prove_optic_adjoint, to_optic,

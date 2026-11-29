@@ -3,13 +3,11 @@
 //! `tests/kat/hypergraph_kat.txt` holds, for every fixture of the pinned bundle, inputs and the
 //! outputs of the Lean evaluator `Dsig.Hypergraph.Hg.eval`; the Rust evaluator must agree on every
 //! one. The teeth check that the pin, the canonical form, the structural checks and the KAT each
-//! reject what they exist to reject.
-
-mod common;
+//! reject what they exist to reject. (The Lean generators of `Dsig.Hypergraph.Fixtures` were
+//! checked equal to the Rust builders they replace, byte for byte, before those were deleted.)
 
 use dsig_field::Fp;
 use dsig_field::keccak::turboshake256;
-use dsig_field::rng::SplitMix64;
 use dsig_hypergraph::open_hypergraph::loader::{TEST_CIRCUITS_CBOR, TEST_CIRCUITS_PIN};
 use dsig_hypergraph::{HgError, LoadError, OpenHypergraph, load_pinned_bundle, test_circuit};
 
@@ -67,20 +65,6 @@ fn rust_evaluator_agrees_with_the_lean_evaluator() {
     }
 }
 
-/// The Lean generators mirror the Rust builders draw for draw: same seed, same hypergraph.
-#[test]
-fn lean_generators_reproduce_the_rust_builders() {
-    let pairs = [
-        ("random_s1_i6_e40_o4", common::random_circuit(&mut SplitMix64::new(1), 6, 40, 4)),
-        ("layered_s2_w8_d6", common::layered_circuit(&mut SplitMix64::new(2), 8, 6)),
-        ("recurrence_t4_d3_a5", common::recurrence(4, 3, Fp::new(5), false)),
-        ("recurrence_t3_d2_a7_readout", common::recurrence(3, 2, Fp::new(7), true)),
-    ];
-    for (name, rust) in pairs {
-        assert_eq!(test_circuit(name).unwrap(), rust, "{name}");
-    }
-}
-
 #[test]
 fn a_wrong_pin_or_a_flipped_byte_is_rejected_before_parsing() {
     let mut pin = TEST_CIRCUITS_PIN.to_string();
@@ -105,25 +89,56 @@ fn find(hay: &[u8], pat: &[u8], n: usize) -> usize {
     if n == usize::MAX { *hits.last().unwrap() } else { hits[n] }
 }
 
-/// The lookup fixture is the last of the bundle; its `s_wires` are `[0, 2, 1]`
-/// (lookup source `i`, mul sources `t`, `x`).
-fn with_lookup_sources(srcs: [u8; 3]) -> Result<(), LoadError> {
+/// The bundle with the bytes `from` right after the last occurrence of `key` replaced by `to`,
+/// re-pinned and loaded. The lookup fixture `lookup_table5` is the last fixture whose keys are
+/// searched from the end.
+fn patched(key: &[u8], from: &[u8], to: &[u8], n: usize) -> Result<(), LoadError> {
     let mut bytes = TEST_CIRCUITS_CBOR.to_vec();
-    let at = find(&bytes, b"s_wires", usize::MAX) + 7;
-    assert_eq!(bytes[at..at + 4], [0x83, 0x00, 0x02, 0x01]);
-    bytes[at + 1..at + 4].copy_from_slice(&srcs);
+    let at = find(&bytes, key, n) + key.len();
+    assert_eq!(&bytes[at..at + from.len()], from, "fixture bytes after {:?}", std::str::from_utf8(key));
+    bytes.splice(at..at + from.len(), to.iter().copied());
     load_pinned_bundle(&bytes, &pin_hex(&bytes)).map(|_| ())
+}
+
+/// `lookup_table5`: wires `[i, x, t, y]`, edges `t = table[i]` and `y = t x`; so `s_wires` is
+/// `[0, 2, 1]`, `t_wires` `[2, 3]`, `s_offsets` `[0, 1, 3]`, the ops `[8, 5, 0]` and `[3]`.
+fn lookup_patched(key: &[u8], from: &[u8], to: &[u8]) -> Result<(), LoadError> {
+    let at = find(TEST_CIRCUITS_CBOR, b"lookup_table5", 0);
+    let n = (0..).find(|k| find(TEST_CIRCUITS_CBOR, key, *k) > at).unwrap();
+    patched(key, from, to, n)
 }
 
 #[test]
 fn structurally_bad_graphs_are_rejected_even_with_a_matching_pin() {
-    assert!(with_lookup_sources([0x00, 0x02, 0x01]).is_ok());
+    let s = |srcs: [u8; 3]| lookup_patched(b"s_wires", &[0x83, 0x00, 0x02, 0x01], &[&[0x83][..], &srcs].concat());
+    assert!(s([0x00, 0x02, 0x01]).is_ok());
     // A wire id out of range.
-    assert_eq!(with_lookup_sources([0x09, 0x02, 0x01]).err(), Some(LoadError::Graph(HgError::Csr)));
+    assert_eq!(s([0x09, 0x02, 0x01]).err(), Some(LoadError::Graph(HgError::Csr)));
     // A field wire as a table index.
-    assert_eq!(with_lookup_sources([0x01, 0x02, 0x01]).err(), Some(LoadError::Graph(HgError::Sort { wire: 1 })));
+    assert_eq!(s([0x01, 0x02, 0x01]).err(), Some(LoadError::Graph(HgError::Sort { wire: 1 })));
     // The product reads its own target: a cycle.
-    assert_eq!(with_lookup_sources([0x00, 0x03, 0x01]).err(), Some(LoadError::Graph(HgError::Cycle)));
+    assert_eq!(s([0x00, 0x03, 0x01]).err(), Some(LoadError::Graph(HgError::Cycle)));
+    // A wire driven twice, and a wire driven by nothing.
+    let t = |tgts: [u8; 2]| lookup_patched(b"t_wires", &[0x82, 0x02, 0x03], &[&[0x82][..], &tgts].concat());
+    assert_eq!(t([0x02, 0x02]).err(), Some(LoadError::Graph(HgError::NotFunctional { wire: 2 })));
+    // Two sources for the lookup, one for the product.
+    let o = |offs: [u8; 3]| lookup_patched(b"s_offsets", &[0x83, 0x00, 0x01, 0x03], &[&[0x83][..], &offs].concat());
+    assert_eq!(o([0x00, 0x02, 0x03]).err(), Some(LoadError::Graph(HgError::Arity { edge: 0 })));
+}
+
+#[test]
+fn malformed_values_are_shape_errors() {
+    // An unknown op tag.
+    assert_eq!(lookup_patched(b"ops", &[0x82, 0x83, 0x08], &[0x82, 0x83, 0x09]).err(), Some(LoadError::Shape));
+    // A wrong version.
+    assert_eq!(lookup_patched(b"version", &[0x01], &[0x02]).err(), Some(LoadError::Shape));
+    // A table entry that is not a canonical field element (`u64::MAX >= p`).
+    assert_eq!(
+        lookup_patched(b"params", &[0x85, 0x0b], &[0x85, 0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).err(),
+        Some(LoadError::Shape)
+    );
+    // A sort that is neither `Field` nor `Index`.
+    assert_eq!(lookup_patched(b"wires", &[0x84, 0x01], &[0x84, 0x02]).err(), Some(LoadError::Shape));
 }
 
 /// A re-pinned bundle with one entry of the layered circuit's mixing matrix changed loads, and

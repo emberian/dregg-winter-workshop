@@ -1,14 +1,13 @@
 //! The training-step hypergraph computes exact reverse-mode gradients (checked against the
 //! independent forward-mode oracle) and its proof rejects any tampered gradient or update.
 
-mod common;
-
-use common::random_circuit;
 use dsig_field::rng::{SplitMix64, XofRng};
 use dsig_field::{Fp, Transcript};
+use dsig_hypergraph::test_circuit;
 use dsig_hypergraph::optic_adjoint::jvp;
 use dsig_hypergraph::reverse_ad_grad::{LoraBonsaiBlock, StepOutputs, TrainingStep, prove_training_step, training_step, verify_training_step};
 use dsig_hypergraph::{AdjointError, OpenHypergraph, TernaryGroupMatrix};
+
 
 /// `dL/dw_j = <y - t, J e_j>` and `W' = W - eta g` from forward-mode derivatives only.
 fn oracle(f: &OpenHypergraph, n_params: usize, eta: Fp, w: &[Fp], x: &[Fp], t: &[Fp]) -> StepOutputs {
@@ -42,7 +41,7 @@ fn step_gradients_match_the_forward_mode_oracle() {
     let mut rng = SplitMix64::new(5);
     let eta = Fp::new(3).inverse();
     for i in 0..8 {
-        let f = random_circuit(&mut rng, 6, 25 + 4 * i, 3);
+        let f = test_circuit(&format!("grad_{i}")).unwrap();
         let step = training_step(&f, 4, eta).unwrap();
         step.hg.validate().unwrap();
         let (w, x, t) = (sample(&mut rng, 4), sample(&mut rng, 2), sample(&mut rng, 3));

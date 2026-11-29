@@ -14,7 +14,10 @@ The relation the hypergraph provers of `crates/dsig-hypergraph` check, as data:
   `Edge` per hyperedge.
 * `Holds g v` is the relation: every non-`Lookup` edge's target `k` carries the sum of the
   monomials of port `k` (`portVal`), the polynomial identity `prove_optic_adjoint` checks layer
-  by layer; a `Lookup` edge reads a public table at an in-range index.
+  by layer; a `Lookup` edge reads its public table at an in-range index. The adjoint prover
+  checks only the polynomial edges and refuses a graph with a `Lookup`
+  (`HgError::Unsupported`); lookups are proved by the Shout argument of
+  `catena_lowering::prove_optic_with_shout`, which cuts them out of the polynomial part.
 * `Hg.evalWires` is the reference evaluator, edge by edge in list order. For an `ordered` graph
   (inputs distinct, every source defined before its edge, every target driven once) it is sound
   (`evalWires_holds`), the only satisfying assignment on the driven wires (`evalWires_unique`),
@@ -157,7 +160,7 @@ def Op.lookupLen? : Op → Option Nat
 /-- A `Lookup` edge: one source, one target, the source an in-range index, the target the
 table entry. -/
 def lookupOk (len : Nat) (ed : Edge) (v : Assign) : Bool :=
-  ed.srcs.length == 1 && ed.tgts.length == 1 &&
+  ed.srcs.length == 1 && ed.tgts.length == 1 && ed.pl.length == len &&
   decide ((v (ed.srcs.getD 0 0)).val < len) &&
   decide (v (ed.tgts.getD 0 0) = ed.pl.getD (v (ed.srcs.getD 0 0)).val Fp61.zero)
 
@@ -261,7 +264,7 @@ a shape mismatch). -/
 def outVals (ed : Edge) (ins : List Fp61) : Option (List Fp61) :=
   match ed.op.lookupLen? with
   | some len =>
-    if ed.srcs.length = 1 ∧ ed.tgts.length = 1 then
+    if ed.srcs.length = 1 ∧ ed.tgts.length = 1 ∧ ed.pl.length = len then
       if (ins.getD 0 Fp61.zero).val < len then some [ed.pl.getD (ins.getD 0 Fp61.zero).val Fp61.zero]
       else none
     else none
@@ -342,7 +345,7 @@ theorem outVals_length {ed : Edge} {ins outs : List Fp61} (h : outVals ed ins = 
     split at h
     · rename_i hsz
       split at h
-      · cases h; simp [hsz.2]
+      · cases h; simp [hsz.2.1]
       · cases h
     · cases h
   | none =>
@@ -387,7 +390,7 @@ theorem edgeOk_iff_outVals {ed : Edge} {v u : Assign} {outs : List Fp61}
             decide (u (ed.tgts.getD 0 0) = ed.pl.getD (v (ed.srcs.getD 0 0)).val Fp61.zero) := by
           unfold lookupOk
           rw [hs0]
-          simp only [hsz.1, hsz.2, beq_self_eq_true, Bool.true_and, hi, decide_true]
+          simp only [hsz.1, hsz.2.1, hsz.2.2, beq_self_eq_true, Bool.true_and, hi, decide_true]
         rw [hL]
         simp only [decide_eq_true_eq]
         constructor
@@ -420,8 +423,8 @@ theorem outVals_of_edgeOk {ed : Edge} {u : Assign} (h : edgeOk ed u = true) :
   cases hc : ed.op.lookupLen? with
   | some len =>
     simp only [hc, lookupOk, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h ⊢
-    obtain ⟨⟨⟨h1, h2⟩, h3⟩, _⟩ := h
-    rw [ite_of_pos ⟨h1, h2⟩, getD_map_zero (by omega), ite_of_pos h3]
+    obtain ⟨⟨⟨⟨h1, h2⟩, h0⟩, h3⟩, _⟩ := h
+    rw [ite_of_pos ⟨h1, h2, h0⟩, getD_map_zero (by omega), ite_of_pos h3]
     exact ⟨_, rfl⟩
   | none =>
     simp only [hc, polyOk, Bool.and_eq_true, beq_iff_eq] at h ⊢

@@ -5,9 +5,11 @@
 //! bytes to be the canonical re-encoding of what they decode to, reads every field of
 //! [`OpenHypergraph`] exactly as `Dsig.Hypergraph.encodeHg` writes it, and accepts the result only
 //! if it passes [`OpenHypergraph::validate`] and is functional and acyclic
-//! ([`OpenHypergraph::stratify_parallel_layers`]). The Lean emitter refuses to write a hypergraph
-//! that is not `Hg.wf` and `Hg.ordered`; the second check here is the Rust half of the same
-//! contract.
+//! ([`OpenHypergraph::stratify_parallel_layers`]). The Lean emitter writes only hypergraphs that
+//! are `Hg.wf` and `Hg.ordered` (edges listed in a topological order, every wire driven once);
+//! the loader's checks are weaker (any acyclic functional graph, in any edge order), which is the
+//! safe direction: every emitted graph passes them, and the pin already binds the bytes to the
+//! emitter.
 
 use dsig_field::Fp;
 use dsig_field::dcbor::{self, Cbor};
@@ -18,7 +20,7 @@ use super::{HgError, Op, OpenHypergraph, Sort};
 /// The test-circuit bundle (`Dsig.Hypergraph.hgBundle`, written by `lake exe dsig-emit`).
 pub const TEST_CIRCUITS_CBOR: &[u8] = include_bytes!("../../descriptors/test_circuits.dsig.cbor");
 /// `TurboSHAKE256(TEST_CIRCUITS_CBOR, 0x21, 32)`.
-pub const TEST_CIRCUITS_PIN: &str = "73a96891ebe1dfc68c5b931a0e3bd7464d7a9c95001a2786d046ecf7f9ee0c9b";
+pub const TEST_CIRCUITS_PIN: &str = "8c255f07d948357fde21fb1904bd10ddfb59ce1a0c8cf61f76f07f3683103ae3";
 
 const MAX_BYTES: usize = 1 << 24;
 
@@ -183,11 +185,13 @@ pub fn load_pinned_bundle(bytes: &[u8], pin_hex: &str) -> Result<Vec<(String, Op
         .collect()
 }
 
+/// The pinned test bundle, loaded once.
+pub fn test_circuits() -> &'static [(String, OpenHypergraph)] {
+    static BUNDLE: std::sync::OnceLock<Vec<(String, OpenHypergraph)>> = std::sync::OnceLock::new();
+    BUNDLE.get_or_init(|| load_pinned_bundle(TEST_CIRCUITS_CBOR, TEST_CIRCUITS_PIN).expect("the pinned test bundle loads"))
+}
+
 /// A named circuit of the pinned test bundle.
 pub fn test_circuit(name: &str) -> Result<OpenHypergraph, LoadError> {
-    load_pinned_bundle(TEST_CIRCUITS_CBOR, TEST_CIRCUITS_PIN)?
-        .into_iter()
-        .find(|(n, _)| n == name)
-        .map(|(_, g)| g)
-        .ok_or(LoadError::Name)
+    test_circuits().iter().find(|(n, _)| n == name).map(|(_, g)| g.clone()).ok_or(LoadError::Name)
 }
