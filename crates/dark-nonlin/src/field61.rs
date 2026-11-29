@@ -100,6 +100,29 @@ pub fn fp61_from_i64(v: i64) -> u64 {
     if v >= 0 { fp61_reduce_u64(v as u64) } else { fp61_neg(fp61_reduce_u64(v.unsigned_abs())) }
 }
 
+/// `b^e mod p61` by square-and-multiply.
+pub fn fp61_pow(mut b: u64, mut e: u64) -> u64 {
+    let mut acc = 1u64;
+    while e > 0 {
+        if e & 1 == 1 {
+            acc = fp61_mul(acc, b);
+        }
+        b = fp61_mul(b, b);
+        e >>= 1;
+    }
+    acc
+}
+
+/// `3^((p61 - 1) / 4096)`, a primitive `4096`-th root of unity (`3` generates `Fp61^*`, and
+/// `p61 - 1 = 127 * 2^54`). `omega4096` in `lean/Hfhss/MaskBinding.lean`.
+pub const OMEGA_4096: u64 = 549_255_990_970_919_638;
+
+/// Primitive `2^k_bits`-th root of unity `OMEGA_4096^(2^(12 - k_bits))`, `k_bits <= 12`.
+pub fn fp61_root_of_unity(k_bits: usize) -> u64 {
+    assert!(k_bits <= 12, "Fp61 roots of unity are tabulated up to order 2^12");
+    fp61_pow(OMEGA_4096, 1u64 << (12 - k_bits))
+}
+
 /// Element of `B61Ext5 = Fp61[X] / (X^5 - X - 5)` (`|B61Ext5| = p61^5 > 2^304`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct B61Ext5(pub [u64; 5]);
@@ -210,6 +233,19 @@ impl AuthShare3 {
 #[cfg(test)]
 mod reduce_tests {
     use super::*;
+
+    /// `OMEGA_4096 = 3^((p61 - 1) / 4096)`, and every `fp61_root_of_unity(k)` has order exactly `2^k`.
+    #[test]
+    fn roots_of_unity_are_primitive() {
+        assert_eq!(OMEGA_4096, fp61_pow(3, (P61 - 1) / 4096));
+        assert_eq!(fp61_pow(3, (P61 - 1) / 2), P61 - 1, "3 is a non-residue");
+        for k in 1..=12usize {
+            let w = fp61_root_of_unity(k);
+            assert_eq!(fp61_pow(w, 1 << k), 1, "k = {k}");
+            assert_eq!(fp61_pow(w, 1 << (k - 1)), P61 - 1, "k = {k}: omega^(K/2) = -1");
+        }
+        assert_eq!(fp61_root_of_unity(0), 1);
+    }
 
     #[test]
     fn shift_reducer_matches_rem_on_edges_and_stream() {
