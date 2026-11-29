@@ -60,8 +60,10 @@ Where the XOR of two bits is needed as a value inside a packed byte it is `x + y
 * row `11` of `aes`: `ht` holds the bits of `Y_m` (pull from the last `gh` row), `jt` the bits of
   `E_K(J0)` (pull from row `10`), and `tag_i = [ht ⊕ jt]_i`.
 
-Every packed value is below `2^8`, every row index below `2^24`, and every XOR polynomial takes
-the values `0, 1` or `±1`, so each field equation is an equation between small integers.
+Every packed value is below `2^8`, every row index below `2^(ghLog m)` (`2^27` for `m ≤ 2^20`;
+`validateDescriptor` admits `logRows ≤ 24`, so emitted shapes have `m ≤ 2^17`), and every XOR
+polynomial takes the values `0, 1` or `±1`, so each field equation is an equation between small
+integers.
 -/
 namespace Dsig.Emit.Aes128Gcm
 
