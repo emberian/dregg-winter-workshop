@@ -30,14 +30,15 @@
 //!   unioned over all decrypted entries, is below `2^-64` for the actual column norms of `W_int`.
 
 use crate::barrett::Barrett;
-use crate::cheater::solve_plane_honest;
+use crate::cheater::{denoise_plane_honest, mine_plane_honest};
+use crate::weight_binding::{verify_winning_tile_registered, WeightTree};
 use crate::compact_mlwe::{noise_stream, sample_noise, SampleCapExceeded};
 use crate::field::Prime;
 use crate::limb_gemm::{gemm_at_w, split_limbs_transposed, transpose};
 use crate::par::{par_chunks_mut, par_map};
 use crate::pouw::{DigestMode, Dims, Header, Job, TranscriptMode};
 use crate::proof_freivalds::{
-    prove_winning_tile, res_i128_m61, res_i128_p61, signed_operand_digest, small_res, verify_winning_tile, weight_digest_i8, Settled,
+    prove_winning_tile, res_i128_m61, res_i128_p61, signed_operand_digest, small_res, weight_digest_i8, Settled,
     SettledRelation, SettledStatement, SettlementMismatch, WinningTileProof, M61,
 };
 use crate::subring_ct_pt::JointRoundParams;
@@ -865,7 +866,7 @@ pub fn mine_and_settle5(ct: &Mlwe5Ct, w: &IntWeight, w_planes: &[Vec<u8>], epoch
         st.nonces_tried += 1;
         hdr = Header { sigma, eta, root: job.root() };
         let ts = Instant::now();
-        let res = par_map(primes.len(), |t| solve_plane_honest(&job, &hdr, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, target, true));
+        let res = par_map(primes.len(), |t| mine_plane_honest(&job, &hdr, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, target, true));
         st.solve_wall_ms += ts.elapsed().as_secs_f64() * 1e3;
         outs.clear();
         st.winners = 0;
@@ -884,12 +885,23 @@ pub fn mine_and_settle5(ct: &Mlwe5Ct, w: &IntWeight, w_planes: &[Vec<u8>], epoch
             break;
         }
     }
+    // The product is denoised once, for the winning nonce.
+    let tdn = Instant::now();
+    let c_primes = std::mem::take(&mut outs);
+    outs = par_map(primes.len(), |t| denoise_plane_honest(&job, &hdr, t, c_primes[t].clone()));
+    st.denoise_ms = tdn.elapsed().as_secs_f64() * 1e3;
     let (_, bt, at) = best;
     let tp = Instant::now();
     let proof = prove_winning_tile(&job, &hdr, bt, at.0 as usize, at.1 as usize, at.2 as usize, at.3 as usize, at.4 as usize);
+    let opening = WeightTree::from_job(&job).open(&proof);
     st.prove_tile_ms = tp.elapsed().as_secs_f64() * 1e3;
+    // The registry record comes from the weight planes alone, not from the job.
+    let registered = WeightTree::commit(d.k, d.n, TILE_R5, &primes, w_planes).record;
     let tv = Instant::now();
-    assert!(verify_winning_tile(&hdr, &d, &job.primes, &proof, DigestMode::TurboShake256, target), "winning tile rejected");
+    assert!(
+        verify_winning_tile_registered(&hdr, &d, &job.primes, &proof, DigestMode::TurboShake256, target, &registered, &opening),
+        "winning tile rejected"
+    );
     st.verify_tile_ms = tv.elapsed().as_secs_f64() * 1e3;
     st.proof_cbor_bytes = proof.to_deterministic_cbor().len();
 

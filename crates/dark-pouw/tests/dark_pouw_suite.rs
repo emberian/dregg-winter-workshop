@@ -771,3 +771,68 @@ fn tooth_tier1_tier2_settled_token_refuses_foreign_ciphertext_weight_and_padding
     let wr_other: Vec<i8> = wr.iter().map(|&v| if v == 127 { 126 } else { v + 1 }).collect();
     assert_eq!(cta.decrypt(&rctx, &rsk, &ra, &wr_other).err(), Some(SettlementMismatch::Weight));
 }
+
+/// The stacked-`H` cheater mines its own `A = B = 0` job. Its winning proof is valid under its own root, so a verifier
+/// that checks only the root (`verify_winning_tile`) accepts it. The registered-weight verifier rejects it: the
+/// proof's `B` strip is not a strip of the registered `W`, and no opening the cheater can build changes that. The
+/// honest miner's proof passes both, and a job that zeroes one strip of `W` wins only on the strips it kept.
+#[test]
+fn stacked_cheater_proof_rejected_by_registered_weight() {
+    use dark_pouw::weight_binding::{verify_winning_tile_registered, WeightOpening, WeightTree};
+    let d = Dims { m: 64, k: 96, n: 128, r: 32 };
+    let crt = Crt::new();
+    let mut rng = SplitMix64::new(0x5eed);
+    let a: Vec<u64> = (0..d.m * d.k).map(|_| rng.next_p61()).collect();
+    let w: Vec<u64> = (0..d.k * d.n).map(|_| rng.next_p61()).collect();
+    let (a_planes, w_planes) = (slice_planes(&a, &crt), slice_planes(&w, &crt));
+    let primes = primes18();
+    let registered = WeightTree::commit(d.k, d.n, d.r, &primes, &w_planes).record;
+    let target = u64::MAX / 4;
+    let dm = DigestMode::TurboShake256;
+
+    // Honest.
+    let job = Job::commit(d, primes.clone(), a_planes.clone(), w_planes.clone());
+    let h = Header { sigma: [0x11; 32], eta: 7, root: job.root() };
+    let (_, st, _) = mine_plane_honest(&job, &h, 0, TranscriptMode::ProductTile, dm, target, true);
+    let (i, l, j, su, sv) = st.best_at;
+    let pf = prove_winning_tile(&job, &h, 0, i as usize, l as usize, j as usize, su as usize, sv as usize);
+    let opening = WeightTree::from_job(&job).open(&pf);
+    assert!(verify_winning_tile(&h, &d, &job.primes, &pf, dm, target));
+    assert!(verify_winning_tile_registered(&h, &d, &job.primes, &pf, dm, target, &registered, &opening));
+
+    // Stacked cheater on its own zero job.
+    let zero = |rows: usize, cols: usize| vec![vec![0u8; rows * cols]; primes.len()];
+    let zjob = Job::commit(d, primes.clone(), zero(d.m, d.k), zero(d.k, d.n));
+    let hz = Header { sigma: [0x11; 32], eta: 7, root: zjob.root() };
+    let stz = solve_plane_stacked_cheater(&d, &primes[0], &hz, 0, TranscriptMode::ProductTile, dm, target, true);
+    assert!(stz.winners > 0);
+    let (i, l, j, su, sv) = stz.best_at;
+    let pfz = prove_winning_tile(&zjob, &hz, 0, i as usize, l as usize, j as usize, su as usize, sv as usize);
+    assert!(verify_winning_tile(&hz, &d, &primes, &pfz, dm, target), "a root-only verifier accepts the cheater");
+    let own = WeightTree::from_job(&zjob).open(&pfz);
+    assert!(!verify_winning_tile_registered(&hz, &d, &primes, &pfz, dm, target, &registered, &own));
+    assert!(!verify_winning_tile_registered(&hz, &d, &primes, &pfz, dm, target, &registered, &opening));
+    // The registry record also pins the plane primes and the dims.
+    let mut other = registered.clone();
+    other.primes[0] += 2;
+    assert!(!verify_winning_tile_registered(&h, &d, &job.primes, &pf, dm, target, &other, &opening));
+    assert!(!verify_winning_tile_registered(&h, &d, &job.primes, &pf, dm, target, &registered, &WeightOpening { path: vec![] }));
+
+    // Zeroing one B strip of W: a win on that strip is rejected, wins on intact strips are accepted.
+    let (zl, zj, zsv) = (1usize, 2usize, 1usize);
+    let mut w_cut = w_planes.clone();
+    for row in 0..d.r {
+        let off = (zl * d.r + row) * d.n + zj * d.r + zsv * SUB_R;
+        w_cut[0][off..off + SUB_R].fill(0);
+    }
+    let cjob = Job::commit(d, primes.clone(), a_planes, w_cut);
+    let hc = Header { sigma: [0x12; 32], eta: 1, root: cjob.root() };
+    // Openings come from the registered weight's tree, the only tree whose root the registry holds.
+    let wtree = WeightTree::commit(d.k, d.n, d.r, &primes, &w_planes);
+    let on_cut = prove_winning_tile(&cjob, &hc, 0, 0, zl, zj, 0, zsv);
+    let intact = prove_winning_tile(&cjob, &hc, 0, 0, 0, 0, 0, 0);
+    assert!(!verify_winning_tile_registered(&hc, &d, &primes, &on_cut, dm, u64::MAX, &registered, &wtree.open(&on_cut)));
+    assert!(!verify_winning_tile_registered(&hc, &d, &primes, &on_cut, dm, u64::MAX, &registered, &WeightTree::from_job(&cjob).open(&on_cut)));
+    assert!(verify_winning_tile_registered(&hc, &d, &primes, &intact, dm, u64::MAX, &registered, &wtree.open(&intact)));
+    assert_eq!(wtree.open(&pf), opening, "for an honest job the job's B leaves are the registered tree");
+}
