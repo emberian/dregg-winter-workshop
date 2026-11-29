@@ -391,13 +391,18 @@ pub struct Choices {
     /// Carry the result's abscissa as `x + p` from the last ladder row on (`xr`, `xc`): every
     /// equation of the ladder and of `fin` still holds, and only `xc < p` in `key` fails.
     pub lift: bool,
+    /// The first input of row `0`, whose output is `gq`. Honest: `G`.
+    pub g1: Pt,
+    /// An addition row whose digits are both `0` and whose four selectors are all `0` instead of
+    /// `so = 1`: its second input is then the affine point `(0, 0)`, not `O`.
+    pub blank: Option<usize>,
 }
 
 impl Choices {
     pub fn honest(q: &Pt, e: &U256, r: &U256, s: &U256) -> Choices {
         let w = inv_mod(*s, Modulus::N);
         let g = Pt::affine(GX, GY);
-        Choices { s: *s, w, u1: mulm(e, &w, &N), u2: mulm(r, &w, &N), gq: point_add(&g, q).out, lift: false }
+        Choices { s: *s, w, u1: mulm(e, &w, &N), u2: mulm(r, &w, &N), gq: point_add(&g, q).out, lift: false, g1: g, blank: None }
     }
 }
 
@@ -524,7 +529,7 @@ impl EcdsaCircuit {
             ec.set_limbs("qx", row, &big(&q.x), L);
             ec.set_limbs("qy", row, &big(&q.y), L);
         }
-        let gq = self.ec_row(&mut ec, 0, &g, q, false, &mut ok);
+        let gq = self.ec_row(&mut ec, 0, &ch.g1, q, false, &mut ok);
         ec.set_u64("gqm", 0, K as u64);
         let mut acc = Pt::O;
         let (mut ua, mut ub) = ([0u64; 5], [0u64; 5]);
@@ -533,6 +538,12 @@ impl EcdsaCircuit {
             let (b1, b2) = (row % 2 == 1 && ch.u1.bit(bit), row % 2 == 1 && ch.u2.bit(bit));
             let p2 = if row % 2 == 0 {
                 acc
+            } else if ch.blank == Some(row) {
+                assert!(!b1 && !b2, "a blank row has digits (0, 0)");
+                for name in ["so", "sg", "sq", "sgq"] {
+                    ec.set_u64(name, row, 0);
+                }
+                Pt::affine(U256::ZERO, U256::ZERO)
             } else {
                 for (name, on) in [("so", !b1 && !b2), ("sg", b1 && !b2), ("sq", !b1 && b2), ("sgq", b1 && b2)] {
                     ec.set_u64(name, row, on as u64);
