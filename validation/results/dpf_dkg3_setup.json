@@ -4,7 +4,7 @@
   "transport": "three threads, in-process channels; no network latency in the dealer-free wall time",
   "aes_backend": "Aarch64Neon",
   "rows": [
-    {"table": "quad256", "k_bits": 8, "frac_bits": 14, "payload_len": 3, "gates": 4096, "dealer_keygen_us_per_gate": 0.933, "dealer_offline_bytes_per_gate": 552, "dealer_free_wall_us_per_gate": 24.239, "dealer_free_helper_bytes_per_gate": 1312.0, "dealer_free_evaluator_bytes_per_gate": 1610.8, "dealer_free_evaluator_rounds_per_batch": 17, "online_eval_full_us_per_gate_per_evaluator": 3.751},
-    {"table": "exp4096", "k_bits": 12, "frac_bits": 10, "payload_len": 3, "gates": 1024, "dealer_keygen_us_per_gate": 1.108, "dealer_offline_bytes_per_gate": 680, "dealer_free_wall_us_per_gate": 152.927, "dealer_free_helper_bytes_per_gate": 1408.0, "dealer_free_evaluator_bytes_per_gate": 2011.8, "dealer_free_evaluator_rounds_per_batch": 25, "online_eval_full_us_per_gate_per_evaluator": 62.565}
+    {"table": "quad256", "k_bits": 8, "frac_bits": 14, "payload_len": 3, "gates": 4096, "dealer_keygen_us_per_gate": 0.938, "dealer_offline_bytes_per_gate": 552, "dealer_free_wall_us_per_gate": 28.731, "dealer_free_helper_bytes_per_gate": 1312.0, "dealer_free_evaluator_bytes_per_gate": 1610.8, "dealer_free_evaluator_rounds_per_batch": 17, "dealer_free_helper_cpu_us_per_gate": 5.847, "online_eval_full_us_per_gate_per_evaluator": 3.793},
+    {"table": "exp4096", "k_bits": 12, "frac_bits": 10, "payload_len": 3, "gates": 1024, "dealer_keygen_us_per_gate": 5.771, "dealer_offline_bytes_per_gate": 680, "dealer_free_wall_us_per_gate": 231.440, "dealer_free_helper_bytes_per_gate": 1408.0, "dealer_free_evaluator_bytes_per_gate": 2011.8, "dealer_free_evaluator_rounds_per_batch": 25, "dealer_free_helper_cpu_us_per_gate": 5.909, "online_eval_full_us_per_gate_per_evaluator": 69.866}
   ]
 }
