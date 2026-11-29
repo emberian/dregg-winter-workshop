@@ -263,14 +263,9 @@ impl LimbMaskBank {
         out
     }
 
-    /// The point, in the bank's own variables (power point, slot bits, limb index), at which
-    /// the stacked limb columns evaluate to `c * g_slot(r)`, and the scale `c`.
+    /// [`limb_mask_opening_point`] for this bank.
     pub fn opening_point(&self, slot: usize, r: Ext5, ell: usize) -> (Vec<Ext5>, Ext5) {
-        let (z, c) = limb_kronecker_point();
-        let mut pt = power_point(r, ell, LIMB_SLOT_VARS);
-        pt.extend((0..self.slot_vars).map(|b| Ext5::from_u64(((slot >> b) & 1) as u64)));
-        pt.extend_from_slice(z);
-        (pt, *c)
+        limb_mask_opening_point(self.slot_vars, slot, r, ell)
     }
 
     /// The `rounds` consecutive slots from `start`, read as width-`ell` masks.
@@ -278,6 +273,18 @@ impl LimbMaskBank {
         assert!(start + rounds <= 1 << self.slot_vars);
         LimbMaskView { bank: self, start, rounds, ell }
     }
+}
+
+/// The point, in the variables of a [`LimbMaskBank`] with `slot_vars` slot bits (power point,
+/// slot bits, limb index), at which its stacked limb columns evaluate to `c * g_slot(r)`, and
+/// the scale `c`. The verifier, which holds no bank, derives its opening claims from this.
+pub fn limb_mask_opening_point(slot_vars: usize, slot: usize, r: Ext5, ell: usize) -> (Vec<Ext5>, Ext5) {
+    assert!(ell <= LIMB_SLOT_VARS && slot < 1 << slot_vars);
+    let (z, c) = limb_kronecker_point();
+    let mut pt = power_point(r, ell, LIMB_SLOT_VARS);
+    pt.extend((0..slot_vars).map(|b| Ext5::from_u64(((slot >> b) & 1) as u64)));
+    pt.extend_from_slice(z);
+    (pt, *c)
 }
 
 /// A run of [`LimbMaskBank`] slots as the [`LibraMask`] of one sumcheck.

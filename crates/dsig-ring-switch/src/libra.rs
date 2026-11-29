@@ -1,14 +1,13 @@
 //! Committed `Libra` univariate-sum sumcheck masking packed into `aux_whir` and verified via
 //! [`dsig_field::sumcheck`] + Kronecker basis projection.
 
-use dsig_field::ext5::limb_kronecker_point;
+use dsig_field::libra::{self, LibraRounds, LimbMaskBank, limb_mask_opening_point};
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::{prover_round, verifier_round};
-use dsig_field::{Ext5, Fp, Transcript, par, poly};
-use dsig_whir::domain::pow_point;
+use dsig_field::sumcheck::{bind, multivariate_message, verifier_round};
+use dsig_field::{Ext5, Fp, Transcript};
 use dsig_whir::{stack_columns, stacked_point};
 
-use crate::params::{CoupledSumcheckProof, LIBRA_SLOT_VARS, RingSwitchError};
+use crate::params::{CoupledSumcheckProof, RingSwitchError};
 
 const ROUND_LABEL: &[u8] = b"dsig-rs/sc-round";
 
@@ -17,40 +16,27 @@ pub fn pad_point(mut pt: Vec<Ext5>, target_vars: usize) -> Vec<Ext5> {
     pt
 }
 
-fn slot_pow_point(x: Ext5, ell: usize) -> [Ext5; LIBRA_SLOT_VARS] {
-    let mut p = [Ext5::ZERO; LIBRA_SLOT_VARS];
-    for (slot, val) in p.iter_mut().zip(pow_point(x, ell)) {
-        *slot = val;
-    }
-    p
-}
-
-/// Stack point of `g_i(r_i) * s^-1` for one round: `(pt4, slot bits, z)` with `(z, s^-1)` from
-/// [`limb_kronecker_point`], so one multilinear claim on `aux_whir` opens `g_i(r_i)` and not the 5 limbs.
-fn libra_combined_claim_in_aux(
+/// The `aux_whir` claim that opens `g_slot(r_i)`: the bank's [`limb_mask_opening_point`]
+/// placed in the Libra column of the stacked aux commitment, and its value `g_slot(r_i) * c`.
+fn libra_claim_in_aux(
     slot: usize,
     slot_vars: usize,
-    pt4: &[Ext5; LIBRA_SLOT_VARS],
+    r_i: Ext5,
+    ell: usize,
+    g_ri: Ext5,
     aux_col_vars: usize,
     libra_col_ord: usize,
     total_aux_cols: usize,
     aux_whir_vars: usize,
 ) -> (Vec<Ext5>, Ext5) {
-    let (z_limbs, s_inv) = limb_kronecker_point();
-    let mut in_libra = Vec::with_capacity(LIBRA_SLOT_VARS + slot_vars + 3);
-    in_libra.extend_from_slice(pt4);
-    for b in 0..slot_vars {
-        in_libra.push(Ext5::from_u64(((slot >> b) & 1) as u64));
-    }
-    in_libra.extend_from_slice(z_limbs);
-    let in_col = pad_point(in_libra, aux_col_vars);
-    let full = pad_point(stacked_point(libra_col_ord, total_aux_cols, &in_col), aux_whir_vars);
-    (full, *s_inv)
+    let (in_bank, c) = limb_mask_opening_point(slot_vars, slot, r_i, ell);
+    let in_col = pad_point(in_bank, aux_col_vars);
+    (pad_point(stacked_point(libra_col_ord, total_aux_cols, &in_col), aux_whir_vars), g_ri * c)
 }
 
+/// The Libra masks of the coupled sumchecks, packed as one column of `aux_whir`.
 pub struct LibraMaskBank {
-    limbs: [Vec<Fp>; 5],
-    slot_vars: usize,
+    bank: LimbMaskBank,
     aux_col_vars: usize,
     libra_col_ord: usize,
     total_aux_cols: usize,
@@ -67,40 +53,17 @@ impl LibraMaskBank {
         aux_whir_vars: usize,
         rng: &mut XofRng,
     ) -> (Self, Vec<Fp>) {
-        let slots = total_rounds.max(1).next_power_of_two();
-        let slot_vars = slots.trailing_zeros() as usize;
-        let sub_len = 1usize << (LIBRA_SLOT_VARS + slot_vars);
-        let limbs: [Vec<Fp>; 5] = core::array::from_fn(|_| (0..sub_len).map(|_| rng.fp()).collect());
-        let slices: Vec<&[Fp]> = limbs.iter().map(|c| c.as_slice()).collect();
+        let bank = LimbMaskBank::sample(total_rounds, rng);
+        let slices: Vec<&[Fp]> = bank.limbs.iter().map(|c| c.as_slice()).collect();
         let mut col = stack_columns(&slices);
         assert!(col.len() <= (1usize << aux_col_vars));
         col.resize(1usize << aux_col_vars, Fp::ZERO);
-        (
-            Self { limbs, slot_vars, aux_col_vars, libra_col_ord, total_aux_cols, aux_whir_vars },
-            col,
-        )
+        (Self { bank, aux_col_vars, libra_col_ord, total_aux_cols, aux_whir_vars }, col)
     }
 
-    pub fn eval_slot(&self, slot: usize, x: Ext5, ell: usize) -> Ext5 {
-        let pt = slot_pow_point(x, ell);
-        let base = slot << LIBRA_SLOT_VARS;
-        let mut out = Ext5::ZERO;
-        for (i, limb) in self.limbs.iter().enumerate() {
-            let v = poly::mle_eval_base(&limb[base..base + (1 << LIBRA_SLOT_VARS)], &pt);
-            let mut basis = [Fp::ZERO; 5];
-            basis[i] = Fp::ONE;
-            out += v * Ext5(basis);
-        }
-        out
-    }
-
+    /// `S_G` of the `rounds` width-`ell` masks from `slot_start`.
     pub fn hypercube_sum(&self, slot_start: usize, rounds: usize, ell: usize) -> Ext5 {
-        let scale = Ext5::from_base(Fp::TWO.pow((rounds - 1) as u64));
-        (0..rounds).fold(Ext5::ZERO, |acc, i| {
-            let g0 = self.eval_slot(slot_start + i, Ext5::ZERO, ell);
-            let g1 = self.eval_slot(slot_start + i, Ext5::ONE, ell);
-            acc + scale * (g0 + g1)
-        })
+        libra::mask_sum(&self.bank.view(slot_start, rounds, ell))
     }
 
     pub fn prove_sumcheck(
@@ -115,83 +78,31 @@ impl LibraMaskBank {
     ) -> (Vec<Ext5>, Vec<Ext5>, CoupledSumcheckProof) {
         let d_zk = (1usize << ell) - 1;
         let m = tables[0].len().trailing_zeros() as usize;
-        let g01: Vec<(Ext5, Ext5)> = (0..m)
-            .map(|i| {
-                (
-                    self.eval_slot(slot_start + i, Ext5::ZERO, ell),
-                    self.eval_slot(slot_start + i, Ext5::ONE, ell),
-                )
-            })
-            .collect();
-        let k = tables.len();
+        let mask = self.bank.view(slot_start, m, ell);
+        let mut libra = LibraRounds::new(&mask);
         let mut point = Vec::with_capacity(m);
         let mut round_msgs = Vec::with_capacity(m);
         let mut libra_limb_evals = Vec::with_capacity(m);
-        let mut prefix_g = Ext5::ZERO;
 
         for i in 0..m {
-            let half = tables[0].len() / 2;
-            let tabs = &tables;
-            let mut full_evals = par::fold_range(
-                half,
-                1024,
-                || (vec![Ext5::ZERO; d_zk + 1], vec![Ext5::ZERO; k], vec![Ext5::ZERO; k]),
-                |(mut acc, mut cur, mut step), j| {
-                    for (ti, tab) in tabs.iter().enumerate() {
-                        cur[ti] = tab[2 * j];
-                        step[ti] = tab[2 * j + 1] - tab[2 * j];
-                    }
-                    for x in 0..=d_zk {
-                        if x != 1 {
-                            acc[x] += eval_fn(&cur);
-                        }
-                        for ti in 0..k {
-                            cur[ti] += step[ti];
-                        }
-                    }
-                    (acc, cur, step)
-                },
-                |(mut a, c, s), (b, _, _)| {
-                    for (x, y) in a.iter_mut().zip(b) {
-                        *x += y;
-                    }
-                    (a, c, s)
-                },
-            )
-            .0;
-
-            let pow_rem = Ext5::from_base(Fp::TWO.pow((m - 1 - i) as u64));
-            let suffix = if i + 1 < m {
-                let ps = Ext5::from_base(Fp::TWO.pow((m - 2 - i) as u64));
-                g01[i + 1..].iter().fold(Ext5::ZERO, |acc, &(a, b)| acc + ps * (a + b))
-            } else {
-                Ext5::ZERO
-            };
-            for (x, slot_ev) in full_evals.iter_mut().enumerate() {
-                if x != 1 {
-                    let gx = self.eval_slot(slot_start + i, Ext5::from_u64(x as u64), ell);
-                    *slot_ev += rho * (pow_rem * (prefix_g + gx) + suffix);
-                }
-            }
-            let (msg, r_i) = prover_round(t, ROUND_LABEL, &full_evals);
-            for tab in &mut tables {
-                *tab = poly::fold(tab, r_i);
-            }
-            let slot = slot_start + i;
-            let gi = self.eval_slot(slot, r_i, ell);
+            let mut msg = multivariate_message(&tables, d_zk, &eval_fn);
+            libra.mask_message(&mask, rho, &mut msg);
+            t.absorb_ext(ROUND_LABEL, &msg);
+            let r_i = t.challenge_ext();
+            bind(&mut tables, r_i);
+            let gi = libra.bind(&mask, r_i);
             libra_limb_evals.push(gi);
-            let pt4 = slot_pow_point(r_i, ell);
-            let (sp, s_inv) = libra_combined_claim_in_aux(
-                slot,
-                self.slot_vars,
-                &pt4,
+            aux_claims.push(libra_claim_in_aux(
+                slot_start + i,
+                self.bank.slot_vars,
+                r_i,
+                ell,
+                gi,
                 self.aux_col_vars,
                 self.libra_col_ord,
                 self.total_aux_cols,
                 self.aux_whir_vars,
-            );
-            aux_claims.push((sp, gi * s_inv));
-            prefix_g += gi;
+            ));
             point.push(r_i);
             round_msgs.push(msg);
         }
@@ -229,21 +140,18 @@ pub fn replay_sumcheck(
         point.push(r_i);
     }
     t.absorb_ext(b"dsig-rs/libra-limbs", &sc.libra_limb_evals);
-    let mut g_total = Ext5::ZERO;
-    for (i, &r_i) in point.iter().enumerate() {
-        let gi = sc.libra_limb_evals[i];
-        let pt4 = slot_pow_point(r_i, ell);
-        let (sp, s_inv) = libra_combined_claim_in_aux(
+    for (i, (&r_i, &gi)) in point.iter().zip(&sc.libra_limb_evals).enumerate() {
+        aux_claims.push(libra_claim_in_aux(
             slot_start + i,
             slot_vars,
-            &pt4,
+            r_i,
+            ell,
+            gi,
             aux_col_vars,
             libra_col_ord,
             total_aux_cols,
             aux_whir_vars,
-        );
-        aux_claims.push((sp, gi * s_inv));
-        g_total += gi;
+        ));
     }
-    Ok((point, claim - rho * g_total))
+    Ok((point, libra::unmask(claim, rho, &sc.libra_limb_evals)))
 }
