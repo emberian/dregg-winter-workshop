@@ -30,7 +30,7 @@
 
 use dsig_field::libra::{self, LIMB_SLOT_VARS, LibraRounds, LimbMaskBank, limb_mask_opening_point, power_mask_degree};
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::{encode_round_evals, line_round_evals};
+use dsig_field::sumcheck::{encode_round_evals, line_round_evals, line_round_evals_by};
 use dsig_field::{Ext5, Fp, Transcript, memstat, poly};
 use dsig_whir::{
     Commitment as WhirCommitment, WhirError, WhirParams, WhirProof, column_vars, stack_columns,
@@ -361,15 +361,10 @@ impl ColumnHats<'_> {
         }
     }
 
-    /// `C_hat` lifted to `E`, `4 rows` entries.
-    fn lift(&self, ti: usize, ci: usize) -> Vec<Ext5> {
-        if let Some(hat) = self.committed(ti, ci) {
-            return hat.iter().map(|&v| Ext5::from_base(v)).collect();
-        }
-        let raw = &self.raw[ti][ci];
-        let mut out = vec![Ext5::ZERO; 4 * raw.len()];
-        out.iter_mut().zip(raw).for_each(|(o, &v)| *o = Ext5::from_base(v));
-        out
+    /// `C_hat` as a sumcheck table, read in place.
+    fn table(&self, ti: usize, ci: usize) -> Table<'_> {
+        let len = 4 * self.raw[ti][ci].len();
+        Table::Base { vals: self.committed(ti, ci).unwrap_or(&self.raw[ti][ci]), len }
     }
 }
 
@@ -442,10 +437,57 @@ fn eval_line(
     }
 }
 
+/// A sumcheck table before its first round. Borrowed tables are read in place and lifted to `E`
+/// pair by pair; the first fold makes every table an owned `E` table of half the length.
+enum Table<'a> {
+    /// `vals` then zeros up to `len`.
+    Base { vals: &'a [Fp], len: usize },
+    Ext(&'a [Ext5]),
+    Owned(Vec<Ext5>),
+}
+
+impl Table<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Table::Base { len, .. } => *len,
+            Table::Ext(v) => v.len(),
+            Table::Owned(v) => v.len(),
+        }
+    }
+
+    /// `(T[2j], T[2j+1] - T[2j])`.
+    #[inline]
+    fn pair(&self, j: usize) -> (Ext5, Ext5) {
+        match self {
+            Table::Base { vals, .. } => {
+                let lo = vals.get(2 * j).copied().unwrap_or(Fp::ZERO);
+                let hi = vals.get(2 * j + 1).copied().unwrap_or(Fp::ZERO);
+                (Ext5::from_base(lo), Ext5::from_base(hi - lo))
+            }
+            Table::Ext(v) => (v[2 * j], v[2 * j + 1] - v[2 * j]),
+            Table::Owned(v) => (v[2 * j], v[2 * j + 1] - v[2 * j]),
+        }
+    }
+
+    fn fold(&self, r: Ext5) -> Vec<Ext5> {
+        match self {
+            Table::Base { vals, len } => {
+                let at = |i: usize| vals.get(i).copied().unwrap_or(Fp::ZERO);
+                dsig_field::par::map_range(len / 2, 1 << 13, |j| {
+                    let (lo, hi) = (at(2 * j), at(2 * j + 1));
+                    if lo == hi { Ext5::from_base(lo) } else { r * (hi - lo) + lo }
+                })
+            }
+            Table::Ext(v) => poly::fold(v, r),
+            Table::Owned(v) => poly::fold(v, r),
+        }
+    }
+}
+
 /// Run a Libra-masked `m`-round sumcheck on `sum_x f(T_0(x), ..., T_{k-1}(x)) = 0`, pushing one
 /// [`libra_claim`] per round onto `libra_claims`.
 fn prove_masked_sumcheck(
-    mut tables: Vec<Vec<Ext5>>,
+    first: Vec<Table<'_>>,
     raw_deg: usize,
     f: impl Fn(&[Ext5], &[Ext5], usize, &mut [Ext5], &mut [Ext5]) + Sync,
     pool: &mut LibraPool,
@@ -454,7 +496,8 @@ fn prove_masked_sumcheck(
     t: &mut Transcript,
 ) -> (Vec<Ext5>, Vec<Ext5>, MaskedSumcheckProof) {
     let (ell, d_zk) = zk_degree_params(raw_deg);
-    let m = tables[0].len().trailing_zeros() as usize;
+    let m = first[0].len().trailing_zeros() as usize;
+    assert!(m >= 1 && first.iter().all(|tab| tab.len() == 1 << m));
     let start_slot = pool.cursor;
     pool.cursor += m;
 
@@ -463,7 +506,8 @@ fn prove_masked_sumcheck(
     t.absorb_ext(b"dsig-piop/zk/mask-sum", &[mask_sum]);
     let rho_mask = t.challenge_ext();
 
-    let k = tables.len();
+    let k = first.len();
+    let mut tables: Vec<Vec<Ext5>> = Vec::new();
     let mut point = Vec::with_capacity(m);
     let mut round_msgs = Vec::with_capacity(m);
     let mut mask_evals = Vec::with_capacity(m);
@@ -471,9 +515,18 @@ fn prove_masked_sumcheck(
     let mut f_claim = Ext5::ZERO;
 
     for i in 0..m {
-        let mut f_evals = line_round_evals(&tables, raw_deg, (raw_deg + 1) * (k + 1), &|lo, step, out, work| {
-            f(lo, step, raw_deg, out, work)
-        });
+        let line = |lo: &[Ext5], step: &[Ext5], out: &mut [Ext5], work: &mut [Ext5]| f(lo, step, raw_deg, out, work);
+        let work_len = (raw_deg + 1) * (k + 1);
+        let mut f_evals = if i == 0 {
+            let gather = |j: usize, lo: &mut [Ext5], step: &mut [Ext5]| {
+                for (c, tab) in first.iter().enumerate() {
+                    (lo[c], step[c]) = tab.pair(j);
+                }
+            };
+            line_round_evals_by(1 << (m - 1), k, raw_deg, work_len, &gather, &line)
+        } else {
+            line_round_evals(&tables, raw_deg, work_len, &line)
+        };
         f_evals.resize(d_zk + 1, Ext5::ZERO);
         f_evals[1] = f_claim - f_evals[0];
         for x in raw_deg + 1..=d_zk {
@@ -485,8 +538,12 @@ fn prove_masked_sumcheck(
         t.absorb_ext(b"dsig-piop/zk/sc-round", &msg);
         let r_i = t.challenge_ext();
         f_claim = poly::interpolate_at(&f_evals[..=raw_deg], r_i);
-        for tab in &mut tables {
-            *tab = poly::fold(tab, r_i);
+        if i == 0 {
+            tables = first.iter().map(|tab| tab.fold(r_i)).collect();
+        } else {
+            for tab in &mut tables {
+                *tab = poly::fold(tab, r_i);
+            }
         }
         let gi_ri = libra.bind(&mask, r_i);
         libra_claims.push(libra_claim(start_slot + i, pool.bank.slot_vars, r_i, ell, gi_ri, whir_vars));
@@ -713,11 +770,9 @@ pub fn prove_zk(
         let tau = t.challenge_exts(m);
         let slot = protocol::slots(table, &zc.refs);
         let rows = table.rows();
-        let mut mask_z01 = vec![Ext5::ZERO; 4 * rows];
-        mask_z01[..rows].fill(Ext5::ONE);
-
-        let mut tables = vec![poly::eq_table(&tau), mask_z01];
-        tables.extend(zc.refs.iter().map(|&c| hats.lift(zc.table, c)));
+        let ones = vec![Fp::ONE; rows];
+        let mut tables = vec![Table::Owned(poly::eq_table(&tau)), Table::Base { vals: &ones, len: 4 * rows }];
+        tables.extend(zc.refs.iter().map(|&c| hats.table(zc.table, c)));
         let raw_deg = zc.degree + 1; // +1 for `mask_z01` (degree 2 in `(z_0, z_1)`, individual degree 1 each!)
         let (point, finals, sc) = prove_masked_sumcheck(
             tables,
@@ -756,13 +811,12 @@ pub fn prove_zk(
         let tau = t.challenge_exts(m);
         let slot = protocol::slots(table, &g.refs);
 
-        let mut mask_z01 = vec![Ext5::ZERO; 4 * rows];
-        mask_z01[..rows].fill(Ext5::ONE);
-        let mut tables = vec![poly::eq_table(&tau), mask_z01];
-        tables.extend(g.refs.iter().map(|&c| hats.lift(g.table, c)));
+        let ones = vec![Fp::ONE; rows];
+        let mut tables = vec![Table::Owned(poly::eq_table(&tau)), Table::Base { vals: &ones, len: 4 * rows }];
+        tables.extend(g.refs.iter().map(|&c| hats.table(g.table, c)));
         let psi_start_in_tabs = tables.len();
         for psi in &psi_tables[gi] {
-            tables.push(psi.clone());
+            tables.push(Table::Ext(psi));
         }
 
         let raw_deg = 4;
@@ -837,12 +891,11 @@ pub fn prove_zk(
     let channel_check = if !plan.gkrs.is_empty() {
         let lpows = protocol::powers(t.challenge_ext(), desc.buses().len());
         let max_rows = 1usize << n_max;
-        let mut mask_z01 = vec![Ext5::ZERO; 4 * max_rows];
-        mask_z01[..max_rows].fill(Ext5::ONE);
+        let ones = vec![Fp::ONE; max_rows];
 
         // Build one lifted numerator table and one lifted `psi` table per term across all `gkrs`,
         // or even faster: sum `(b, k)` into a single degree-2 sum `mask_z01 * sum_j num_j * psi_j`!
-        let mut tables = vec![mask_z01];
+        let mut tables = vec![Table::Base { vals: &ones, len: 4 * max_rows }];
         let mut weights = Vec::with_capacity(total_terms);
         for (gi, g) in plan.gkrs.iter().enumerate() {
             let table = &desc.tables()[g.table];
@@ -868,8 +921,8 @@ pub fn prove_zk(
                         }
                     }
                 }
-                tables.push(num_lifted);
-                tables.push(psi_lifted);
+                tables.push(Table::Owned(num_lifted));
+                tables.push(Table::Owned(psi_lifted));
             }
         }
 
@@ -1341,7 +1394,7 @@ mod tests {
 
             let mut p_claims = Vec::new();
             let (point, finals, sc) = prove_masked_sumcheck(
-                vec![table],
+                vec![Table::Owned(table)],
                 raw_deg,
                 |lo, step, degree, out, work| eval_line(lo, step, degree, |v| v[0], out, work),
                 &mut pool,
