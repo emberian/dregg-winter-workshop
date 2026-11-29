@@ -29,8 +29,8 @@ noise read through the `W0` functional, which returns minus the `η_0` coefficie
 
 **3. What the lift openings reveal.** `lift_open16_onto`, `lift_open16_inj` and `lift_open27_bij`: each of the two
 openings is a bijection of its pad for every secret, so under uniform independent pads the opened pair is uniform
-and independent of the secret. `tooth_lift_open16_needs_top_bit`: without the pad's top bit some openings are
-unreachable and the opening leaks. The uniformity of the PCG pads is an assumption here.
+and independent of the secret. `tooth_lift_open16_needs_top_bit`: without the pad's top bit the opening tells two
+reachable secrets apart. The uniformity of the PCG pads is an assumption here.
 -/
 
 namespace Hfhss.ValidationLiftAndRounding
@@ -206,11 +206,25 @@ theorem lift_open27_bij (κ z : Int) (hz : 0 ≤ z ∧ z < 2 ^ 27) :
   intro rk rk' h0 h1 h2 h3 h
   omega
 
-/-- **#tooth**: a 15-bit pad without the top bit does not hide `X mod 2^16`: openings `z < x` are unreachable
-    for `x = 2^15`, so the opening reveals that `X mod 2^16 ≥ 2^15` whenever it is at least `2^15`. -/
+/-- **#tooth**: a pad without its top bit leaks, on two secrets the lift really produces. The split
+    `(2^51, 0, 0)` of `u = 0` has digit sum `T = 0` and `X = 16384`; the split `(2^54 + 2^51, 0, 0)` of
+    `u = 2^54` (inside the window) has `T = 1` and `X = 16900`. With a 15-bit pad `rl < 2^15` the opening `16384`
+    is reachable from the first secret and unreachable from the second, so it tells them apart; with the full
+    pad `rl + 2^15 bl` both reach every opening (`lift_open16_onto`). -/
 theorem tooth_lift_open16_needs_top_bit :
-    ¬ ∃ rl : Int, 0 ≤ rl ∧ rl < 2 ^ 15 ∧ (2 ^ 15 + rl) % 2 ^ 16 = 0 := by
-  intro ⟨rl, h0, h1, h⟩
+    let x0 := liftX ((2 ^ 51 : Int) / 2 ^ 54) (0 / 2 ^ 54) (0 / 2 ^ 54)
+    let x1 := liftX ((2 ^ 54 + 2 ^ 51 : Int) / 2 ^ 54) (0 / 2 ^ 54) (0 / 2 ^ 54)
+    (2 ^ 51 : Int) + 0 + 0 = 0 + 2 ^ 51 + 0 * p61 ∧
+    (2 ^ 54 + 2 ^ 51 : Int) + 0 + 0 = 2 ^ 54 + 2 ^ 51 + 0 * p61 ∧
+    x0 = 16384 ∧ x1 = 16900 ∧
+    (∃ rl : Int, 0 ≤ rl ∧ rl < 2 ^ 15 ∧ (x0 + rl) % 2 ^ 16 = 16384) ∧
+    ¬ ∃ rl : Int, 0 ≤ rl ∧ rl < 2 ^ 15 ∧ (x1 + rl) % 2 ^ 16 = 16384 := by
+  intro x0 x1
+  have h0 : x0 = 16384 := by decide
+  have h1 : x1 = 16900 := by decide
+  refine ⟨by decide, by decide, h0, h1, ⟨0, by decide, by decide, by rw [h0]; decide⟩, ?_⟩
+  rintro ⟨rl, hr0, hr1, h⟩
+  rw [h1] at h
   omega
 
 end Hfhss.ValidationLiftAndRounding
