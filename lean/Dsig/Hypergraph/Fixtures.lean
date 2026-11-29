@@ -289,18 +289,62 @@ def lookupNet : Net :=
     let y ← Bld.edge .mul [] [t.headD 0, x]
     Bld.output (y.headD 0))).1
 
-/-- Name, netlist, KAT input. -/
+/-- One circuit generator call of a test; a test's calls share one `rng` stream. -/
+inductive Gen where
+  | rand (inputs edges outputs : Nat)
+  | layered (width depth : Nat)
+
+def Gen.run : Gen → Bld Unit
+  | .rand i e o => randomCircuit i e o
+  | .layered w d => layeredCircuit w d
+
+/-- The netlists of `gs`, drawn in order from one `rng` stream seeded with `seed`. -/
+def runGens (seed : UInt64) (gs : List Gen) : List Net :=
+  (gs.foldl (fun (acc : List Net × UInt64) g =>
+    let (n, s) := runBld acc.2 g.run
+    (acc.1 ++ [n], s)) ([], seed)).1
+
+/-- `name_k` for the `k`-th netlist of `runGens seed gs`. -/
+def family (name : String) (seed : UInt64) (gs : List Gen) : List (String × Net) :=
+  (runGens seed gs).zipIdx.map fun (n, k) => (s!"{name}_{k}", n)
+
+/-- The test circuits, one family per test of `crates/dsig-hypergraph/tests`. -/
+def testNets : List (String × Net) :=
+  [("random_s1_i6_e40_o4", (runBld 1 (randomCircuit 6 40 4)).1),
+   ("layered_s2_w8_d6", (runBld 2 (layeredCircuit 8 6)).1),
+   ("recurrence_t4_d3_a5", recurrenceNet 4 3 (Fp61.ofNat 5) false),
+   ("recurrence_t3_d2_a7_readout", recurrenceNet 3 2 (Fp61.ofNat 7) true),
+   ("lookup_table5", lookupNet)] ++
+  family "open_eval" 11 (((List.range 20).map fun i => .rand 6 (40 + i) 5) ++ [.layered 256 4]) ++
+  family "open_layers" 12 [.rand 5 200 3, .layered 64 6] ++
+  family "open_tensor" 13 [.rand 4 30 3, .rand 3 30 2, .rand 2 20 4, .rand 4 10 1, .rand 4 10 2] ++
+  family "open_pushout" 14 [.rand 3 15 2] ++
+  family "open_spec" 15 ((List.range 30).map fun _ => .rand 8 60 4) ++
+  family "open_sz" 17 [.rand 5 40 3] ++
+  family "optic_adjoint" 21 ((List.range 25).map fun i => .rand 6 (30 + 3 * i) 4) ++
+  family "optic_adjoint_layered" 1 [.layered 16 6] ++
+  family "optic_deriv" 22 ((List.range 60).map fun i => .rand 5 (12 + i % 10) 3) ++
+  family "optic_complete" 23 [.layered 64 8, .rand 10 120 6] ++
+  family "optic_lying" 25 [.layered 32 6] ++
+  family "optic_tamper" 26 [.layered 16 5] ++
+  family "optic_tamper_other" 27 [.layered 16 5] ++
+  family "grad" 5 ((List.range 8).map fun i => .rand 6 (25 + 4 * i) 3) ++
+  [("recurrence_t6_d3_a7_readout", recurrenceNet 6 3 (Fp61.ofNat 7) true),
+   ("recurrence_t8_d5_a3", recurrenceNet 8 5 (Fp61.ofNat 3) false),
+   ("recurrence_t16_d4_a5_readout", recurrenceNet 16 4 (Fp61.ofNat 5) true),
+   ("recurrence_t16_d4_a1", recurrenceNet 16 4 Fp61.one false),
+   ("recurrence_t32_d8_a2_readout", recurrenceNet 32 8 (Fp61.ofNat 2) true),
+   ("recurrence_t8_d3_a4_readout", recurrenceNet 8 3 (Fp61.ofNat 4) true)]
+
+/-- Name, netlist, KAT input (`[2, 9]` for the lookup fixture, whose first input is an index). -/
 def hgFixtures : List (String × Net × List Fp61) :=
   let inputsOf (seed : UInt64) (n : Nat) : List Fp61 :=
     ((List.range n).foldl (fun (acc : List Fp61 × UInt64) _ =>
       let (z, s) := splitmix acc.2
       (acc.1 ++ [Fp61.ofNat (z.toNat % p61)], s)) ([], seed)).1
-  let fx (name : String) (n : Net) (seed : UInt64) := (name, n, inputsOf seed n.inputs.length)
-  [ fx "random_s1_i6_e40_o4" (runBld 1 (randomCircuit 6 40 4)).1 101,
-    fx "layered_s2_w8_d6" (runBld 2 (layeredCircuit 8 6)).1 102,
-    fx "recurrence_t4_d3_a5" (recurrenceNet 4 3 (Fp61.ofNat 5) false) 103,
-    fx "recurrence_t3_d2_a7_readout" (recurrenceNet 3 2 (Fp61.ofNat 7) true) 104,
-    ("lookup_table5", lookupNet, [Fp61.ofNat 2, Fp61.ofNat 9]) ]
+  testNets.zipIdx.map fun ((name, n), k) =>
+    if name = "lookup_table5" then (name, n, [Fp61.ofNat 2, Fp61.ofNat 9])
+    else (name, n, inputsOf (UInt64.ofNat (1000 + k)) n.inputs.length)
 
 def encodeHgBundle (fs : List (String × Hg)) : Dcbor.Cbor :=
   .array (fs.map fun (n, g) => .array [.text n.toByteArray.data.toList, encodeHg g])
