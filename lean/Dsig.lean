@@ -44,6 +44,7 @@ import Dsig.Emit.Pass
 import Dsig.Emit.DcborEmit
 import Dsig.Emit.Generators
 import Dsig.Emit.GuardrailDescriptor
+import Dsig.Emit.GuardrailTurnSound
 import Dsig.Emit.CertDescriptors
 import Dsig.Emit.CertDescriptorsSound
 import Dsig.Emit.NfaSpec
