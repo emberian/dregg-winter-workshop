@@ -108,11 +108,21 @@ theorem inv_agree {n : Nat} (hn : 1 < n) {S W : Int} (hS : 0 ≤ S) (hW : 0 ≤ 
     simpa using this
   exact (e1.trans (Cg.of_eq e2)).trans e3
 
-/-- **Soundness of the ECDSA verification descriptor.** -/
+/-- The signature component `r` an assignment carries: the abscissa `xc` of `key` row `0`
+(range-checked below `p` there, and equal by `fin_xc` to the one `fin` multiplies by `w`),
+reduced mod `n`. -/
+def sigR (c : ECfg) (pub w : TableAssignment) : Nat := (c.val (Kr c pub w) "xc").toNat % c.C.n
+
+/-- The signature component `s` an assignment carries: the committed `s` of `fin` row `0`, reduced
+mod `n`. -/
+def sigS (c : ECfg) (pub w : TableAssignment) : Nat := (c.val (F c pub w) "s").toNat % c.C.n
+
+/-- **Soundness of the ECDSA verification descriptor.** The signature read off the witness by
+`sigR`, `sigS` verifies for the public key and digest. -/
 theorem ecdsa_sound (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w) (qx qy e : Nat)
     (hqx : qx < c.cfg.B ^ c.L) (hqy : qy < c.cfg.B ^ c.L) (he : e < c.cfg.B ^ c.L)
     (hp : PubOk c pub qx qy e) :
-    ∃ r s, c.C.ecdsaVerify c.K (qx, qy) e r s = true := by
+    c.C.ecdsaVerify c.K (qx, qy) e (c.sigR pub w) (c.sigS pub w) = true := by
   have hK := hwf.hK
   have hrows := hwf.hrows
   have hn := hwf.hn
@@ -168,7 +178,9 @@ theorem ecdsa_sound (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub
   have hU2 : c.val (F c pub w) "u2" = (topVal c.K (bn2 c pub w) c.K : Int) := by
     rw [ff.pack2]; exact scalar_val hwf hb2 hA2 hpu2
   -- the signature
-  refine ⟨a % c.C.n, (c.val (F c pub w) "s").toNat % c.C.n, ?_⟩
+  have hsr : c.sigR pub w = a % c.C.n := by unfold sigR; rw [hXC]; rfl
+  rw [hsr]
+  show c.C.ecdsaVerify c.K (qx, qy) e (a % c.C.n) ((c.val (F c pub w) "s").toNat % c.C.n) = true
   obtain ⟨hJ, hJW⟩ := inv_agree hn ff.s0 ff.w0 (Cg.of_slot (u := 0) (v := c.valQ (F c pub w) "qa")
     (by rw [ff.n1]; simp))
   obtain ⟨J, hJdef⟩ : ∃ J, J = invMod ((c.val (F c pub w) "s").toNat % c.C.n) c.C.n := ⟨_, rfl⟩
@@ -253,6 +265,15 @@ theorem ecdsa_sound (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
   exact ⟨⟨hr0, Nat.mod_lt _ (by omega), hs0, Nat.mod_lt _ (by omega)⟩, trivial⟩
 
+/-- Some signature verifies. On its own this says little more than that the key is valid
+(every valid key of a prime-order curve has signatures on every digest); `ecdsa_sound` names the
+one the witness carries. -/
+theorem ecdsa_sound_exists (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w)
+    (qx qy e : Nat) (hqx : qx < c.cfg.B ^ c.L) (hqy : qy < c.cfg.B ^ c.L) (he : e < c.cfg.B ^ c.L)
+    (hp : PubOk c pub qx qy e) :
+    ∃ r s, c.C.ecdsaVerify c.K (qx, qy) e r s = true :=
+  ⟨_, _, ecdsa_sound hwf hpre h qx qy e hqx hqy he hp⟩
+
 end ECfg
 
 /-! ## P-256 -/
@@ -299,18 +320,27 @@ theorem p256EcdsaCfg_pre : p256EcdsaCfg.Pre where
 
 /-- **`p256_ecdsa` is sound.** A satisfying assignment of the descriptor `p256_ecdsa.dsig.cbor`
 is emitted from, whose public columns hold the 13-bit limbs of a key `(qx, qy)` (on every row of
-`ec`, and on `key`) and of a digest `e` (on `fin`), yields a signature `(r, s)` that
-`ecdsaP256Verify`, the transcription of FIPS 186-5 §6.4.2 in `P256/Spec`, accepts for `e` under
-`(qx, qy)`. Key validation there is "on the curve, coordinates below `p`"; that such a point has
+`ec`, and on `key`) and of a digest `e` (on `fin`), carries a signature, `(sigR, sigS)`: the
+canonical abscissa `xc` and the committed `s`, each mod `n`. `ecdsaP256Verify`, the transcription
+of FIPS 186-5 §6.4.2 in `P256/Spec`, accepts it for `e` under `(qx, qy)`. Key validation there is "on the curve, coordinates below `p`"; that such a point has
 order `n` (cofactor 1) is not proved here. -/
 theorem p256Ecdsa_sound (pub w : TableAssignment) (h : Sat p256EcdsaDescriptor pub w) (qx qy e : Nat)
     (hqx : qx < 2 ^ 256) (hqy : qy < 2 ^ 256) (he : e < 2 ^ 256)
     (hpec : ∀ r < 512, PubNum pub "ec" "qx" 8192 20 r qx ∧ PubNum pub "ec" "qy" 8192 20 r qy)
     (hpkey : PubNum pub "key" "qx" 8192 20 0 qx ∧ PubNum pub "key" "qy" 8192 20 0 qy)
     (hpfin : PubNum pub "fin" "e" 8192 20 0 e) :
-    ∃ r s, ecdsaP256Verify (qx, qy) e r s = true := by
+    ecdsaP256Verify (qx, qy) e (p256EcdsaCfg.sigR pub w) (p256EcdsaCfg.sigS pub w) = true := by
   have hB : (2 : Nat) ^ 256 ≤ p256EcdsaCfg.cfg.B ^ p256EcdsaCfg.L := by decide +kernel
   exact ECfg.ecdsa_sound p256EcdsaCfg_wf p256EcdsaCfg_pre h qx qy e (by omega) (by omega) (by omega)
     ⟨hpec, hpkey.1, hpkey.2, hpfin⟩
+
+/-- Some signature verifies; see `p256Ecdsa_sound` for which. -/
+theorem p256Ecdsa_sound_exists (pub w : TableAssignment) (h : Sat p256EcdsaDescriptor pub w)
+    (qx qy e : Nat) (hqx : qx < 2 ^ 256) (hqy : qy < 2 ^ 256) (he : e < 2 ^ 256)
+    (hpec : ∀ r < 512, PubNum pub "ec" "qx" 8192 20 r qx ∧ PubNum pub "ec" "qy" 8192 20 r qy)
+    (hpkey : PubNum pub "key" "qx" 8192 20 0 qx ∧ PubNum pub "key" "qy" 8192 20 0 qy)
+    (hpfin : PubNum pub "fin" "e" 8192 20 0 e) :
+    ∃ r s, ecdsaP256Verify (qx, qy) e r s = true :=
+  ⟨_, _, p256Ecdsa_sound pub w h qx qy e hqx hqy he hpec hpkey hpfin⟩
 
 end Dsig.Emit.P256
