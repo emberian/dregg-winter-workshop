@@ -28,9 +28,13 @@
 //!
 //! The `e_k` are bound only by the caller's opening of the mask commitment: [`verify`] alone is
 //! not sound, since a prover that chooses `e_k` (or the mask) after the rounds can reach any final
-//! value. The caller must absorb the mask commitment into the transcript before calling [`prove`]
+//! value (`tooth_adaptive_cheater_is_caught_only_by_the_mask_opening`). The caller must absorb the mask commitment into the transcript before calling [`prove`]
 //! / [`verify`] (so before `rho` is drawn) and discharge the returned [`MaskQueries`] as linear
 //! queries on it. `G` needs no opening: a wrong `G` only makes the checked claim `H + rho G` false.
+//!
+//! The closed forms of `G` and of the mask's round polynomials that [`MaskedProver`] computes are
+//! proved against `g` itself in Lean (`ZkSumcheckChar2.maskPoly_cube_sum`, `maskPoly_round`,
+//! `roundCoeff_eval_is_cube_sum`, over any commutative ring) and checked by brute force here.
 //!
 //! # Zero knowledge
 //!
