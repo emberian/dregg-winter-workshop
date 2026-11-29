@@ -776,6 +776,51 @@ theorem beta_needs_lc :
       ((congrFun hEq False).trans (congrFun hCap False)))
 
 /-!
+## defineTypeOp, the maps
+
+A new type denotes the subset cut out by the defining predicate. `abs` sends
+an element of the subset to itself and everything else to the article's
+witness, so the construction needs that witness: `typeOp_needs_witness` is
+an empty predicate, which supplies none. `rep` is the inclusion.
+
+These are the maps. They are not yet the interpretation of a type operator
+in `Model`, nor the polymorphic case.
+-/
+
+open Classical in
+noncomputable def typeOpAbs {α : Type} {P : α → Prop} (w : α) (hw : P w) (x : α) :
+    {y : α // P y} :=
+  if h : P x then ⟨x, h⟩ else ⟨w, hw⟩
+
+def typeOpRep {α : Type} {P : α → Prop} (a : {y : α // P y}) : α := a.1
+
+theorem typeOp_absRep {α : Type} {P : α → Prop} (w : α) (hw : P w)
+    (a : {y : α // P y}) : typeOpAbs w hw a.1 = a := by
+  simp only [typeOpAbs]
+  rw [dite_eq_left a.2]
+
+open Classical in
+theorem typeOp_repAbs {α : Type} {P : α → Prop} (w : α) (hw : P w) (r : α) :
+    (typeOpRep (typeOpAbs w hw r) = r) = P r := by
+  simp only [typeOpAbs, typeOpRep]
+  by_cases h : P r
+  · rw [dite_eq_left h]
+    exact propext ⟨fun _ => h, fun _ => rfl⟩
+  · rw [dite_eq_right h]
+    exact propext ⟨fun heq => heq ▸ hw, fun hp => absurd hp h⟩
+
+/-- An empty predicate has no witness, so `typeOpAbs` cannot be built for it. -/
+theorem typeOp_needs_witness : ¬ ∃ w : Prop, (fun _ : Prop => False) w := by
+  intro ⟨_, hw⟩
+  exact hw
+
+/-- Off the subset, `abs` returns the witness, not the element. -/
+theorem typeOp_off_subset :
+    typeOpRep (typeOpAbs (P := fun b : Prop => b = True) True rfl False) = True := by
+  simp only [typeOpAbs, typeOpRep]
+  rw [dite_eq_right (fun h : False = True => h.symm ▸ trivial)]
+
+/-!
 ## Type substitution
 
 `substTy` re-interns, and it does not walk into a type operator's defining
