@@ -74,6 +74,8 @@ pub const OUT: usize = L + 1;
 pub const T_PRIMES: [u64; 2] = [2_096_009, 2_091_437];
 pub const N_SECURE: usize = 512;
 const GEMM_KCHUNK: usize = 512;
+/// Points per block of the in-place slot transform.
+const SLOT_BLOCK: usize = 32;
 
 fn mulmod(a: u64, b: u64, m: u64) -> u64 {
     ((a as u128 * b as u128) % m as u128) as u64
@@ -352,47 +354,55 @@ impl PrimeRing {
         self.ctx().mul(a, b)
     }
 
-    /// One `256`-point strip of `dst[s0..] = sum_w mat[l][w] src[w * plane + p0 + s0..]` (`18 p^2 < p 2^64`).
+    /// `buf[l][p0 + k] <- sum_w mat[l][w] buf[w][p0 + k]` for `k < SLOT_BLOCK` (`18 p^2 < p 2^64`): the 18
+    /// planes of one point block are read once into `tmp` and written back in place.
+    ///
+    /// # Safety
+    /// `base` points to `18 * plane` values and no other thread touches points `p0..p0 + SLOT_BLOCK` of any plane.
     #[inline(always)]
-    fn slot_strip(&self, row: &[u64; DEG_W], src: &[u64], plane: usize, p0: usize, dst: &mut [u64]) {
-        let mut acc = [0u128; 256];
-        for s0 in (0..dst.len()).step_by(256) {
-            let len = 256.min(dst.len() - s0);
-            acc[..len].fill(0);
-            for (w, &mw) in row.iter().enumerate() {
-                let r = &src[w * plane + p0 + s0..w * plane + p0 + s0 + len];
-                for (a, &x) in acc[..len].iter_mut().zip(r) {
+    unsafe fn slot_points(&self, mat: &[[u64; DEG_W]; DEG_W], base: *mut u64, plane: usize, p0: usize, len: usize) {
+        let mut tmp = [[0u64; SLOT_BLOCK]; DEG_W];
+        for (w, tw) in tmp.iter_mut().enumerate() {
+            // SAFETY: in bounds by the caller's contract; only this call accesses these points.
+            tw[..len].copy_from_slice(unsafe { std::slice::from_raw_parts(base.add(w * plane + p0), len) });
+        }
+        for (l, row) in mat.iter().enumerate() {
+            let mut acc = [0u128; SLOT_BLOCK];
+            for (&mw, tw) in row.iter().zip(&tmp) {
+                for (a, &x) in acc[..len].iter_mut().zip(&tw[..len]) {
                     *a += mw as u128 * x as u128;
                 }
             }
-            for (d, &a) in dst[s0..s0 + len].iter_mut().zip(&acc[..len]) {
+            // SAFETY: as above.
+            let dst = unsafe { std::slice::from_raw_parts_mut(base.add(l * plane + p0), len) };
+            for (d, &a) in dst.iter_mut().zip(&acc[..len]) {
                 *d = self.ctx().redc(a);
             }
         }
     }
 
-    /// `buf[l][.] <- sum_w mat[l][w] buf[w][.]` over `18` planes of `plane` points, in parallel.
-    fn slot_apply(&self, mat: &[[u64; DEG_W]; DEG_W], buf: &mut Vec<u64>, plane: usize) {
+    /// `buf[l][.] <- sum_w mat[l][w] buf[w][.]` over `18` planes of `plane` points, in place, in parallel over
+    /// point blocks (each block's 18 planes are read and written once).
+    fn slot_apply(&self, mat: &[[u64; DEG_W]; DEG_W], buf: &mut [u64], plane: usize) {
         assert_eq!(buf.len(), DEG_W * plane);
-        let nb = (plane / 4096).max(1);
-        let chunk = plane / nb;
-        let src = &*buf;
-        let mut out = vec![0u64; buf.len()];
-        par_chunks_mut(&mut out, chunk, |idx, dst| {
-            let (l, p0) = (idx / nb, (idx % nb) * chunk);
-            self.slot_strip(&mat[l], src, plane, p0, dst);
+        let base = SyncPtr(buf.as_mut_ptr());
+        let per_task = SLOT_BLOCK * 16;
+        par_map(plane.div_ceil(per_task), |task| {
+            let end = ((task + 1) * per_task).min(plane);
+            for p0 in (task * per_task..end).step_by(SLOT_BLOCK) {
+                // SAFETY: tasks own disjoint point ranges; `buf` outlives the scoped workers.
+                unsafe { self.slot_points(mat, base.get(), plane, p0, SLOT_BLOCK.min(end - p0)) };
+            }
         });
-        *buf = out;
     }
 
     /// The same map on one `R` element (`plane = n`), on the calling thread.
     fn slot_apply_block(&self, mat: &[[u64; DEG_W]; DEG_W], blk: &mut [u64], plane: usize) {
-        debug_assert_eq!(blk.len(), DEG_W * plane);
-        let mut out = vec![0u64; blk.len()];
-        for (l, dst) in out.chunks_exact_mut(plane).enumerate() {
-            self.slot_strip(&mat[l], blk, plane, 0, dst);
+        assert_eq!(blk.len(), DEG_W * plane);
+        for p0 in (0..plane).step_by(SLOT_BLOCK) {
+            // SAFETY: `blk` holds `18 * plane` values and is exclusively borrowed.
+            unsafe { self.slot_points(mat, blk.as_mut_ptr(), plane, p0, SLOT_BLOCK.min(plane - p0)) };
         }
-        blk.copy_from_slice(&out);
     }
 
     /// Negacyclic NTT along each contiguous length-`n` row.
@@ -2287,6 +2297,108 @@ mod tests {
             .map(|m| KsKey::gen(&ring, sk, t, &sk.galois(&ring, pow5(b5 * m, two_n)), KeyShape::R, &seeds, format!("giant{m}").as_bytes()))
             .collect();
         assert!(!matches(&summed(&fhe)), "orbit noise must be a multiple of t n");
+    }
+
+    /// The slot transform as one strip per output plane (the layout before the in-place point-block version).
+    fn slot_apply_by_plane(pr: &PrimeRing, mat: &[[u64; DEG_W]; DEG_W], buf: &mut Vec<u64>, plane: usize) {
+        let src = &*buf;
+        let chunk = plane.min(4096);
+        let nb = plane / chunk;
+        let mut out = vec![0u64; buf.len()];
+        par_chunks_mut(&mut out, chunk, |idx, dst| {
+            let (l, p0) = (idx / nb, (idx % nb) * chunk);
+            for (k, d) in dst.iter_mut().enumerate() {
+                let acc: u128 = (0..DEG_W).map(|w| mat[l][w] as u128 * src[w * plane + p0 + k] as u128).sum();
+                *d = pr.ctx().redc(acc);
+            }
+        });
+        *buf = out;
+    }
+
+    #[test]
+    fn slot_transform_matches_the_matrix_product() {
+        let ring = C127Ring::new(64);
+        let n = ring.n;
+        for (j, pr) in ring.pr.iter().enumerate() {
+            let mut st = stream(ds::KEYGEN, &[7u8; 32], b"slot-test", &[j as u64]);
+            let mut v = vec![0u64; ring.r2len()];
+            ring.uniform(&mut st, j, &mut v);
+            for mat in [&pr.fwd, &pr.inv] {
+                let (mut got, mut want) = (v.clone(), v.clone());
+                pr.slot_apply(mat, &mut got, n * n);
+                slot_apply_by_plane(pr, mat, &mut want, n * n);
+                assert_eq!(got, want, "prime {j}");
+                let mut blk = v[..ring.rlen()].to_vec();
+                pr.slot_apply_block(mat, &mut blk, n);
+                let mut wb = v[..ring.rlen()].to_vec();
+                slot_apply_by_plane(pr, mat, &mut wb, n);
+                assert_eq!(blk, wb, "prime {j} (R)");
+            }
+        }
+    }
+
+    /// Phase timings of one `HybridR2` relinearization at `n = C127_PROF_N` (default `256`). Run with
+    /// `cargo test --release --lib profile_relin_phases -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn profile_relin_phases() {
+        use std::time::Instant;
+        let n: usize = std::env::var("C127_PROF_N").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+        let ring = C127Ring::new(n);
+        let seeds = SeedSource::FixedForBenchmark(b"c127-prof");
+        let fhe = C127CtCt::keygen(&ring, T_PRIMES[0], RelinMode::HybridR2, &seeds);
+        let sh = LoraShape::new(n, n, 18 * 8, 8, 18 * n);
+        let mut st = 1u64;
+        let mut gen = |len: usize| -> Vec<i8> {
+            (0..len)
+                .map(|_| {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    ((st % 255) as i16 - 127) as i8
+                })
+                .collect()
+        };
+        let (x, a) = (gen(sh.t_tok * sh.k_in), gen(sh.k_in * sh.r));
+        let ct_x = fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds);
+        let ct_a = fhe.encrypt(&fhe.encode_a(&a, &sh), sh.k1, &seeds);
+        let tc = fhe.tensor(&ct_x, &ct_a);
+        // Minimum over 5 runs, in ms.
+        let best = |f: &mut dyn FnMut()| -> f64 {
+            (0..5)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    f();
+                    t0.elapsed().as_secs_f64() * 1e3
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let mut v = tc.c[2][0].clone();
+        let t_inv = best(&mut || ring.inv_r2(0, &mut v));
+        let t_fwd = best(&mut || ring.fwd_r2(0, &mut v));
+        let t_slot = best(&mut || ring.pr[0].slot_apply(&ring.pr[0].fwd, &mut v, n * n));
+        let t_slot_ref = best(&mut || slot_apply_by_plane(&ring.pr[0], &ring.pr[0].fwd, &mut v, n * n));
+        let t_rows = best(&mut || ring.pr[0].ntt_rows(&mut v, false));
+        let t_cols = best(&mut || ring.pr[0].ntt_cols(&mut v, false));
+        let mut a = vec![0u64; ring.r2len()];
+        let rp = (4096 / n).max(1);
+        let t_xof = best(&mut || par_chunks_mut(&mut a, n * rp, |cidx, dst| fhe.keys.k_xz.a_rows(&ring, 0, 0, cidx * rp, dst)));
+        let mut d2 = Vec::new();
+        let t_modup = best(&mut || d2 = fhe.mod_up(&tc.c[2], Shape::R2));
+        let t_ip = best(&mut || {
+            let mut u = fhe.zero_qp(Shape::R2);
+            fhe.ks_acc_r2key(&d2, fhe.keys.k_z.as_ref().unwrap(), &mut u);
+        });
+        let mut u = fhe.zero_qp(Shape::R2);
+        fhe.ks_acc_r2key(&d2, fhe.keys.k_z.as_ref().unwrap(), &mut u);
+        let t_down = best(&mut || drop(fhe.mod_down_pair(u.clone(), Shape::R2)));
+        let t_relin = best(&mut || drop(fhe.relin_accumulate(&tc.c[2], &tc.c[3])));
+        println!(
+            "n={n} threads={}: inv_r2 {t_inv:.1} fwd_r2 {t_fwd:.1} (slot {t_slot:.1}, by plane {t_slot_ref:.1}, rows {t_rows:.1} cols {t_cols:.1}) | \
+             xof a (1 of 6 digit-prime rows) {t_xof:.1} | mod_up {t_modup:.1} | inner product (1 key) {t_ip:.1} | \
+             mod_down pair {t_down:.1} | relin_accumulate {t_relin:.1} ms",
+            crate::par::num_threads()
+        );
     }
 
     #[test]
