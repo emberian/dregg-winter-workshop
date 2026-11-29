@@ -144,7 +144,9 @@ fn prove_then_verify(qx: &U256, qy: &U256, e: &U256, a: &Assignment, rng: &mut X
 #[test]
 fn ecdsa_tooth_wrong_digest_rejected() {
     // An honest proof for `e` does not verify for another digest, and the honest assignment for
-    // a digest the signature does not sign has no quotient for `xc w = u2 + qc n`.
+    // a digest the signature does not sign has no quotient for `xc w = u2 + qc n`. This is an
+    // end-to-end check; the tooth for the digest equation `e w = u1` alone is
+    // `ecdsa_tooth_digest_isolated`.
     let c = EcdsaCircuit::get();
     let mut rng = XofRng::from_seed([5; 32]);
     let (qx, qy, e, r, s) = rfc6979();
