@@ -93,7 +93,7 @@ value of `x`. -/
 theorem good_map_correct :
     ∃ t1, Crep.evaluate (compile goodCtxt retX) crepState = .ok (some (.Return (.Word 1)), t1) := by
   obtain ⟨res1, t1, hev, _, _, _, hr⟩ := pc_compile_correct retX panState crepState goodCtxt _ _
-    (by simp [Covered, retX]) pan_retX (by simp) state_rel_tooth (code_rel_tooth _)
+    pan_retX (by simp) state_rel_tooth (code_rel_tooth _)
     excp_rel_tooth locals_rel_good (by simp [retX, localisedProg, localisedExp])
   simp only [res_rel] at hr
   have := hr.2.1 (by rw [Pan.shapeOf_val, Pan.sizeOfShape_one])
