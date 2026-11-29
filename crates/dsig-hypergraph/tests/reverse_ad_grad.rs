@@ -3,10 +3,10 @@
 
 use dsig_field::rng::{SplitMix64, XofRng};
 use dsig_field::{Fp, Transcript};
-use dsig_hypergraph::test_circuit;
+use dsig_hypergraph::{model_circuit, test_circuit, training_steps};
 use dsig_hypergraph::optic_adjoint::jvp;
 use dsig_hypergraph::reverse_ad_grad::{LoraBonsaiBlock, StepOutputs, TrainingStep, prove_training_step, training_step, verify_training_step};
-use dsig_hypergraph::{AdjointError, OpenHypergraph, TernaryGroupMatrix};
+use dsig_hypergraph::{AdjointError, OpenHypergraph};
 
 
 /// `dL/dw_j = <y - t, J e_j>` and `W' = W - eta g` from forward-mode derivatives only.
@@ -29,7 +29,7 @@ fn oracle(f: &OpenHypergraph, n_params: usize, eta: Fp, w: &[Fp], x: &[Fp], t: &
 }
 
 fn lora(square: bool) -> LoraBonsaiBlock {
-    LoraBonsaiBlock { base: TernaryGroupMatrix::sample_bonsai_layer(8, 128, 77), rank: 2, block: 64, square }
+    LoraBonsaiBlock { rows: 8, cols: 128, seed: 77, rank: 2, block: 64, square }
 }
 
 fn sample(rng: &mut SplitMix64, n: usize) -> Vec<Fp> {
@@ -68,7 +68,7 @@ fn lora_block_base_is_the_bonsai_forward() {
     let zero_a = vec![Fp::ZERO; block.rank * block.d_in()];
     let b = sample(&mut rng, block.d_out() * block.rank);
     let y = f.eval(&[zero_a, b, x.clone()].concat()).unwrap();
-    assert_eq!(y, block.base.forward_eval(&x, block.block).0);
+    assert_eq!(y, block.base().forward_eval(&x, block.block).0);
 }
 
 fn proved(step: &TrainingStep, w: &[Fp], x: &[Fp], t: &[Fp]) -> (StepOutputs, dsig_hypergraph::AdjointProof) {
@@ -119,9 +119,9 @@ fn proved_step_rejects_tampered_gradients_and_updates() {
     assert!(check(&other).is_err());
 }
 
-/// `tests/kat/step_kat.txt`: the Lean training step (`Dsig.Hypergraph.trainingStep`, built on the
-/// Lean optic and proved to output the exact gradient by `trainingStep_eval`) evaluated on the
-/// `grad_*` circuits. The Rust step, built with Rust `to_optic`, agrees on every output.
+/// `tests/kat/step_kat.txt`: Lean evaluations of the emitted training steps
+/// (`Dsig.Hypergraph.trainingStep`, whose outputs `trainingStep_eval` proves). The Rust step of
+/// the same source, built with Rust `to_optic`, agrees on every output.
 #[test]
 fn rust_step_agrees_with_the_lean_training_step() {
     const KAT: &str = include_str!("kat/step_kat.txt");
@@ -131,12 +131,14 @@ fn rust_step_agrees_with_the_lean_training_step() {
         let f: Vec<&str> = line.split(' ').collect();
         assert_eq!(f.len(), 5, "step line {line}");
         assert_ne!(f[4], "none", "Lean evaluator failed on {}", f[0]);
+        let s = training_steps().iter().find(|s| s.name == f[0]).unwrap();
         let p: usize = f[1].parse().unwrap();
         let eta = Fp::from_canonical(f[2].parse().unwrap()).unwrap();
-        assert_eq!(eta, Fp::new(3).inverse());
-        let step = training_step(&test_circuit(f[0]).unwrap(), p, eta).unwrap();
+        assert_eq!((s.n_params, s.eta), (p, eta));
+        let src = test_circuit(&s.source).or_else(|_| model_circuit(&s.source)).unwrap();
+        let step = training_step(&src, p, eta).unwrap();
         assert_eq!(step.hg.eval(&csv(f[3])).unwrap(), csv(f[4]), "{}", f[0]);
         n += 1;
     }
-    assert_eq!(n, 8);
+    assert_eq!(n, training_steps().len() - 1, "every step but the bench one has a KAT line");
 }

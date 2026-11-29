@@ -33,6 +33,22 @@ pub const OPTICS_CBOR: &[u8] = include_bytes!("../../descriptors/optics.dsig.cbo
 /// `TurboSHAKE256(OPTICS_CBOR, 0x21, 32)`.
 pub const OPTICS_PIN: &str = "311078e71d8d7a7f613213d0560a070bd3b10e68c27285ccf0fe4ed2f87f7ca7";
 
+/// The model circuits: the rotated Hadamard and LoRA-on-Bonsai blocks of the tests, and the LoRA
+/// forward of `agentic_pipeline` (`Dsig.Hypergraph.modelBundle`).
+pub const MODEL_CIRCUITS_CBOR: &[u8] = include_bytes!("../../descriptors/model_circuits.dsig.cbor");
+/// `TurboSHAKE256(MODEL_CIRCUITS_CBOR, 0x21, 32)`.
+pub const MODEL_CIRCUITS_PIN: &str = "2994dd639f2dfc773bf83f4ab1c847ef4b8f2a02f80e202324d10449dfd64679";
+
+/// The optics of the model circuits (`Dsig.Hypergraph.modelOptics`).
+pub const MODEL_OPTICS_CBOR: &[u8] = include_bytes!("../../descriptors/model_optics.dsig.cbor");
+/// `TurboSHAKE256(MODEL_OPTICS_CBOR, 0x21, 32)`.
+pub const MODEL_OPTICS_PIN: &str = "5971579d06cc60748af63ed988e0aed42a67d5a0c90881cdc7e2617d4c01d108";
+
+/// The training steps (`Dsig.Hypergraph.stepFixtures`).
+pub const TRAINING_STEPS_CBOR: &[u8] = include_bytes!("../../descriptors/training_steps.dsig.cbor");
+/// `TurboSHAKE256(TRAINING_STEPS_CBOR, 0x21, 32)`.
+pub const TRAINING_STEPS_PIN: &str = "45f63d422ff2afadeb2c38c8f052560c337967fd46b3c9e3218e359d15611fd4";
+
 const MAX_BYTES: usize = 1 << 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +69,8 @@ pub enum LoadError {
     Optic,
     /// No pinned optic has this hypergraph as its source.
     Unpinned,
+    /// A training step does not fit its source (boundary lengths, sorts or parameter count).
+    Step,
 }
 
 fn parse_pin(hex: &str) -> Result<[u8; 32], LoadError> {
@@ -267,10 +285,90 @@ pub fn test_optic(name: &str) -> Result<OpticHypergraph, LoadError> {
     test_optics().iter().find(|(n, _)| n == name).map(|(_, o)| o.clone()).ok_or(LoadError::Name)
 }
 
+/// The pinned model bundle, loaded once.
+pub fn model_circuits() -> &'static [(String, OpenHypergraph)] {
+    static BUNDLE: std::sync::OnceLock<Vec<(String, OpenHypergraph)>> = std::sync::OnceLock::new();
+    BUNDLE.get_or_init(|| load_pinned_bundle(MODEL_CIRCUITS_CBOR, MODEL_CIRCUITS_PIN).expect("the pinned model bundle loads"))
+}
+
+/// A named circuit of the pinned model bundle.
+pub fn model_circuit(name: &str) -> Result<OpenHypergraph, LoadError> {
+    model_circuits().iter().find(|(n, _)| n == name).map(|(_, g)| g.clone()).ok_or(LoadError::Name)
+}
+
+/// The pinned model optic bundle, loaded once.
+pub fn model_optics() -> &'static [(String, OpticHypergraph)] {
+    static BUNDLE: std::sync::OnceLock<Vec<(String, OpticHypergraph)>> = std::sync::OnceLock::new();
+    BUNDLE.get_or_init(|| load_pinned_optics(MODEL_OPTICS_CBOR, MODEL_OPTICS_PIN).expect("the pinned model optic bundle loads"))
+}
+
+/// A named circuit of the test or the model bundle.
+fn pinned_circuit(name: &str) -> Option<&'static OpenHypergraph> {
+    test_circuits().iter().chain(model_circuits()).find(|(n, _)| n == name).map(|(_, g)| g)
+}
+
+/// A Lean-emitted training step (`Dsig.Hypergraph.trainingStep`) of the source circuit `source`.
+#[derive(Clone, Debug)]
+pub struct PinnedStep {
+    pub name: String,
+    /// The name of the source circuit in the test or the model bundle.
+    pub source: String,
+    pub n_params: usize,
+    pub eta: Fp,
+    /// Inputs `W ++ x ++ t`, outputs `y ++ [L] ++ g_W ++ g_x ++ W'`.
+    pub hg: OpenHypergraph,
+}
+
+/// Load a pinned step bundle `[[name, source, n_params, eta, step], ..]`
+/// (`Dsig.Hypergraph.encodeStepBundle`). Every source must be a pinned circuit, and the step's
+/// boundary must be the one `trainingStep` gives it: `inputs = |src.inputs| + |src.outputs|`,
+/// `outputs = |y| + 1 + |src.inputs| + n_params`, all `Field`, with `n_params <= |src.inputs|`.
+pub fn load_pinned_steps(bytes: &[u8], pin_hex: &str) -> Result<Vec<PinnedStep>, LoadError> {
+    let item = pinned_cbor(bytes, pin_hex)?;
+    array(&item)?
+        .iter()
+        .map(|entry| match array(entry)? {
+            [Cbor::Text(name), Cbor::Text(source), n_params, eta, g] => {
+                let name = String::from_utf8(name.clone()).map_err(|_| LoadError::Shape)?;
+                let source = String::from_utf8(source.clone()).map_err(|_| LoadError::Shape)?;
+                let n_params = usize::try_from(uint(n_params)?).map_err(|_| LoadError::Shape)?;
+                let eta = fp_of(eta)?;
+                let hg = hypergraph_of(g)?;
+                let src = pinned_circuit(&source).ok_or(LoadError::Name)?;
+                let (n_in, n_out) = (src.inputs.len(), src.outputs.len());
+                if n_params > n_in
+                    || hg.inputs.len() != n_in + n_out
+                    || hg.outputs.len() != n_out + 1 + n_in + n_params
+                    || hg.input_sorts().iter().chain(&hg.output_sorts()).any(|s| *s != Sort::Field)
+                {
+                    return Err(LoadError::Step);
+                }
+                Ok(PinnedStep { name, source, n_params, eta, hg })
+            }
+            _ => Err(LoadError::Shape),
+        })
+        .collect()
+}
+
+/// The pinned training steps, loaded once.
+pub fn training_steps() -> &'static [PinnedStep] {
+    static BUNDLE: std::sync::OnceLock<Vec<PinnedStep>> = std::sync::OnceLock::new();
+    BUNDLE.get_or_init(|| load_pinned_steps(TRAINING_STEPS_CBOR, TRAINING_STEPS_PIN).expect("the pinned step bundle loads"))
+}
+
+/// The pinned step of `f` with `n_params` parameters and learning rate `eta`.
+pub fn step_of(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<&'static PinnedStep, LoadError> {
+    training_steps()
+        .iter()
+        .find(|s| s.n_params == n_params && s.eta == eta && pinned_circuit(&s.source).is_some_and(|src| src == f))
+        .ok_or(LoadError::Unpinned)
+}
+
 /// The pinned optic whose source is `hg` (its forward leg without the residual outputs).
 pub fn optic_of(hg: &OpenHypergraph) -> Result<OpticHypergraph, LoadError> {
     test_optics()
         .iter()
+        .chain(model_optics())
         .map(|(_, o)| o)
         .find(|o| {
             let f = &o.fwd;

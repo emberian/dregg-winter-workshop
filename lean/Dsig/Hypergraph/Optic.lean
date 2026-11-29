@@ -139,6 +139,15 @@ end OSt
 def transposePl (r c : Nat) (pl : List Fp61) : List Fp61 :=
   (List.range c).flatMap fun j => (List.range r).map fun i => pl.getD (i * c + j) Fp61.zero
 
+/-- `transposePl` reading the payload from an array (constant-time entries), for emission. -/
+def transposePlArr (r c : Nat) (pl : List Fp61) : List Fp61 :=
+  let a := pl.toArray
+  (List.range c).flatMap fun j => (List.range r).map fun i => a.getD (i * c + j) Fp61.zero
+
+@[csimp] theorem transposePl_eq_arr : @transposePl = @transposePlArr := by
+  funext r c pl
+  simp [transposePl, transposePlArr, Array.getD_eq_getD_getElem?, List.getD]
+
 /-- The reverse edges of one operation: the cotangent wire of each source port, `none` where it
 is identically zero. `srcs` are the edge's sources, `g` its target cotangent wires. -/
 def revOp (st : OSt) (op : Op) (pl : List Fp61) (srcs g : List Nat) : OSt × List (Option Nat) :=

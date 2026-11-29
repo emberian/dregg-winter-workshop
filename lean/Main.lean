@@ -14,6 +14,7 @@ import Dsig.Emit.MlDsa65Descriptor
 import Dsig.Emit.P256EcdsaDescriptor
 import Dsig.Hypergraph.Fixtures
 import Dsig.Hypergraph.OpticEmit
+import Dsig.Hypergraph.ModelEmit
 
 open Dsig.Ir
 open Dsig.Emit
@@ -44,8 +45,10 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
   `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`;
 * `dsig-hypergraph/descriptors/test_circuits.dsig.cbor` (`Dsig.Hypergraph.hgBundle`) and
   `dsig-hypergraph/tests/kat/hypergraph_kat.txt`;
-* `dsig-hypergraph/descriptors/optics.dsig.cbor` (`Dsig.Hypergraph.opticFixtures`),
-  `dsig-hypergraph/tests/kat/optic_kat.txt` and `dsig-hypergraph/tests/kat/step_kat.txt`.
+* `dsig-hypergraph/descriptors/optics.dsig.cbor` (`Dsig.Hypergraph.opticFixtures`) and
+  `dsig-hypergraph/tests/kat/optic_kat.txt`;
+* `dsig-hypergraph/descriptors/{model_circuits,model_optics,training_steps}.dsig.cbor`
+  (`Dsig.Hypergraph.ModelEmit`), `tests/kat/model_kat.txt` and `tests/kat/step_kat.txt`.
 
 `dsig-emit nfa SPEC OUT` instead compiles one user NFA spec (see `Dsig.Emit.NfaSpec`).
 
@@ -108,6 +111,17 @@ private def opticArtifact : Except String (ByteArray × String) := do
   if bytes.length > maxCanonBytes then throw "optics exceeds size limit"
   pure (ByteArray.mk bytes.toArray, byteListToHexLower (turboShake256List bytes pinDomain 32))
 
+/-- A checked, canonical, roundtripping bundle and its pin. -/
+private def bundleArtifact (what : String) (checks : List (String × Bool)) (cb : Dcbor.Cbor)
+    (roundtrips : List UInt8 → Bool) : Except String (ByteArray × String) := do
+  for (name, ok) in checks do
+    unless ok do throw s!"{what}: {name} fails its emission checks"
+  unless Dcbor.WF cb do throw s!"non-canonical CBOR in {what}"
+  let bytes := Dcbor.enc cb
+  unless roundtrips bytes do throw s!"wire decode roundtrip failed in {what}"
+  if bytes.length > maxCanonBytes then throw s!"{what} exceeds size limit"
+  pure (ByteArray.mk bytes.toArray, byteListToHexLower (turboShake256List bytes pinDomain 32))
+
 /-- Every output file with its contents, plus the `name / size / pin` report lines. -/
 private def allArtifacts (root : System.FilePath) :
     Except String (List (System.FilePath × ByteArray) × List String) := do
@@ -162,9 +176,30 @@ private def allArtifacts (root : System.FilePath) :
   report := report ++ [s!"test_circuits\tcbor_bytes={hgBytes.size}\tcbor_pin={hgPin}"]
   let (opBytes, opPin) ← opticArtifact
   files := files ++ [(hg / "descriptors" / "optics.dsig.cbor", opBytes),
-    (hg / "tests" / "kat" / "optic_kat.txt", (Kat.renderLines Dsig.Hypergraph.opticKatLines).toUTF8),
-    (hg / "tests" / "kat" / "step_kat.txt", (Kat.renderLines Dsig.Hypergraph.stepKatLines).toUTF8)]
+    (hg / "tests" / "kat" / "optic_kat.txt", (Kat.renderLines Dsig.Hypergraph.opticKatLines).toUTF8)]
   report := report ++ [s!"optics\tcbor_bytes={opBytes.size}\tcbor_pin={opPin}"]
+  let (mBytes, mPin) ← bundleArtifact "model_circuits" Dsig.Hypergraph.modelChecks
+    (Dsig.Hypergraph.encodeHgBundle Dsig.Hypergraph.modelBundle) fun b =>
+      (Dcbor.decode b).bind Dsig.Hypergraph.decodeHgBundle ==
+        some (Dsig.Hypergraph.modelBundle.map fun (n, g) => (n.toByteArray.data.toList, g))
+  let (moBytes, moPin) ← bundleArtifact "model_optics" Dsig.Hypergraph.modelOpticChecks
+    (Dsig.Hypergraph.encodeOpticBundle Dsig.Hypergraph.modelOptics) fun b =>
+      (Dcbor.decode b).bind Dsig.Hypergraph.decodeOpticBundle ==
+        some (Dsig.Hypergraph.modelOptics.map fun (n, _, o) =>
+          (n.toByteArray.data.toList, o.fwd.toHg, o.rev.toHg, o.residuals))
+  let (sBytes, sPin) ← bundleArtifact "training_steps" Dsig.Hypergraph.stepChecks
+    (Dsig.Hypergraph.encodeStepBundle Dsig.Hypergraph.stepFixtures) fun b =>
+      (Dcbor.decode b).bind Dsig.Hypergraph.decodeStepBundle ==
+        some (Dsig.Hypergraph.stepFixtures.map fun (n, s, _, nP, eta, st) =>
+          (n.toByteArray.data.toList, s.toByteArray.data.toList, nP, eta.val, st.toHg))
+  files := files ++ [(hg / "descriptors" / "model_circuits.dsig.cbor", mBytes),
+    (hg / "descriptors" / "model_optics.dsig.cbor", moBytes),
+    (hg / "descriptors" / "training_steps.dsig.cbor", sBytes),
+    (hg / "tests" / "kat" / "model_kat.txt", (Kat.renderLines Dsig.Hypergraph.modelKatLines).toUTF8),
+    (hg / "tests" / "kat" / "step_kat.txt", (Kat.renderLines Dsig.Hypergraph.stepKatLines).toUTF8)]
+  report := report ++ [s!"model_circuits\tcbor_bytes={mBytes.size}\tcbor_pin={mPin}",
+    s!"model_optics\tcbor_bytes={moBytes.size}\tcbor_pin={moPin}",
+    s!"training_steps\tcbor_bytes={sBytes.size}\tcbor_pin={sPin}"]
   pure (files, report)
 
 /-- `dsig-emit nfa SPEC OUT`: compile a user NFA spec (`Dsig.Emit.Certs.parseNfaSpec`) with

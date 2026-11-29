@@ -38,7 +38,6 @@ use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript};
 use dsig_whir::{Commitment, WhirError, WhirParams, WhirProof, commit, open, verify};
 
-use crate::open_hypergraph::{Builder, OpenHypergraph, Sort, WireId};
 use crate::scalar::Scalar;
 use crate::row_sis::prove_eq_shifted_product;
 use dsig_field::sumcheck::{DEFAULT_ROUND_LABEL, prove_product, verify_rounds};
@@ -152,46 +151,6 @@ pub fn pull_rotated_hadamard_cotangent<F: Scalar>(cz: &[F], signs: &[i8], block:
         *v = if si >= 0 { scaled } else { F::ZERO - scaled };
     }
     (buf, ops)
-}
-
-/// Materialize an explicit `BONSAI_HADAMARD_STAGES`-layer [`OpenHypergraph`] for one `block`-wide
-/// rotated Hadamard transform (used to cross-verify [`apply_rotated_hadamard`] and [`to_optic`]!).
-pub fn construct_hadamard_hypergraph(signs: &[i8], block: usize) -> OpenHypergraph {
-    assert!(block.is_power_of_two() && signs.len() == block);
-    let neg_one = Fp::ZERO - Fp::ONE;
-    let mut b = Builder::new();
-    let mut cur: Vec<WireId> = signs
-        .iter()
-        .map(|&si| {
-            let w = b.input(Sort::Field);
-            if si >= 0 { w } else { b.scale(neg_one, w) }
-        })
-        .collect();
-
-    let stages = block.trailing_zeros() as usize;
-    for s in 0..stages {
-        let half = 1usize << s;
-        let step = half << 1;
-        let mut next = cur.clone();
-        for base in (0..block).step_by(step) {
-            for j in 0..half {
-                let (u, v) = (cur[base + j], cur[base + j + half]);
-                let sum = b.add(u, v);
-                let nv = b.scale(neg_one, v);
-                let diff = b.add(u, nv);
-                next[base + j] = sum;
-                next[base + j + half] = diff;
-            }
-        }
-        cur = next;
-    }
-
-    let inv_s = inv_sqrt_block_fp(block);
-    for w in cur {
-        let out_w = b.scale(inv_s, w);
-        b.output(out_w);
-    }
-    b.finish()
 }
 
 /// `sum_{k in bits} z[k]` as an unreduced `u128` (`64 * 2^61 < 2^67`).
@@ -929,7 +888,8 @@ fn eq_eval_from_table(tab: &[Ext5], pt: &[Ext5]) -> Ext5 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optic_adjoint::{prove_optic_adjoint, to_optic, verify_optic_adjoint};
+    use crate::optic_adjoint::{prove_optic_adjoint, verify_optic_adjoint};
+    use crate::{model_circuit, optic_of};
     use dsig_field::rng::SplitMix64;
 
     #[test]
@@ -942,8 +902,9 @@ mod tests {
         let q: Vec<Ext5> = (0..BONSAI_HADAMARD_BLOCK).map(|_| rng.ext5()).collect();
 
         // 1. Cross-check fast in-place `apply_rotated_hadamard` & `pull_rotated_hadamard_cotangent`
-        //    against the explicit 10-stage butterfly `OpenHypergraph` AND `to_optic(...).vjp(...)`!
-        let hg = construct_hadamard_hypergraph(&signs, BONSAI_HADAMARD_BLOCK);
+        //    against the Lean-emitted 10-stage butterfly circuit (`hadamardNet`, same signs) and its
+        //    emitted optic.
+        let hg = model_circuit("hadamard_1024_s2026").unwrap();
         let (z_fast, ops) = apply_rotated_hadamard(&x, &signs, BONSAI_HADAMARD_BLOCK);
         assert_eq!(ops, BONSAI_HADAMARD_STAGES * BONSAI_HADAMARD_BLOCK);
         assert_eq!(z_fast, hg.eval(&x).unwrap());
@@ -952,7 +913,7 @@ mod tests {
         let (x_roundtrip, _) = pull_rotated_hadamard_cotangent(&z_fast, &signs, BONSAI_HADAMARD_BLOCK);
         assert_eq!(x_roundtrip, x);
 
-        let optic = to_optic(&hg).unwrap();
+        let optic = optic_of(&hg).unwrap();
         assert!(optic.residual_wires.is_empty(), "linear Hadamard-1024 must save 0 residual wires!");
         let x_ext: Vec<Ext5> = x.iter().map(|&v| Ext5::from_base(v)).collect();
         let (_, dx_optic) = optic.vjp(&x_ext, &q).unwrap();

@@ -4,13 +4,12 @@
 use dsig_field::poly::eq_at_index;
 use dsig_field::rng::{SplitMix64, XofRng};
 use dsig_field::{Ext5, Fp, Transcript};
-use dsig_hypergraph::TernaryGroupMatrix;
 use dsig_hypergraph::chained_training::{ChainError, ChainProof, ChainStep, Example, Reveal, chain_step, prove_chain, prove_claimed_chain, verify_chain};
 use dsig_hypergraph::reverse_ad_grad::LoraBonsaiBlock;
 use dsig_field::libra::{RoundMask, prove_product_masked};
 
 fn setup() -> ChainStep {
-    let block = LoraBonsaiBlock { base: TernaryGroupMatrix::sample_bonsai_layer(8, 128, 77), rank: 1, block: 64, square: true };
+    let block = LoraBonsaiBlock { rows: 8, cols: 128, seed: 77, rank: 1, block: 64, square: true };
     let f = block.hypergraph().unwrap();
     chain_step(&f, block.n_params(), Fp::new(16).inverse()).unwrap()
 }
