@@ -52,9 +52,9 @@ pub use optic_shout::{
     OpticShoutError, OpticShoutProof, prove_optic_with_shout, verify_optic_with_shout,
 };
 pub use open_hypergraph::loader::{
-    LoadError, PinnedStep, load_pinned_bundle, load_pinned_optics, load_pinned_steps, model_circuit,
-    model_circuits, model_optics, optic_of, step_of, test_circuit, test_circuits, test_optic, test_optics,
-    training_steps,
+    LoadError, PinnedStep, chain_links, link_of, load_pinned_bundle, load_pinned_links, load_pinned_optics,
+    load_pinned_steps, model_circuit, model_circuits, model_optics, optic_of, step_of, test_circuit,
+    test_circuits, test_optic, test_optics, training_steps,
 };
 pub use open_hypergraph::{Builder, HgError, Layers, Op, OpenHypergraph, QTerm, Sort, WireId};
 pub use optic_adjoint::{

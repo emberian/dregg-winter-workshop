@@ -7,8 +7,8 @@
 //! only if the caller asks ([`Reveal`]).
 //!
 //! **Link mechanism.** Step `t` proves the hypergraph
-//! `link(W_t, W_{t+1}, x_t, target_t) = (L, W_t - eta g_t - W_{t+1})`, built from
-//! [`training_step`], with public outputs `(L_t, 0, ..., 0)`, by the masked reverse-adjoint
+//! `link(W_t, W_{t+1}, x_t, target_t) = (L, W_t - eta g_t - W_{t+1})`, the Lean `chainLink` of the
+//! pinned [`training_step`] (`chainLink_trainingStep` proves its outputs), looked up by pin, with public outputs `(L_t, 0, ..., 0)`, by the masked reverse-adjoint
 //! sumcheck [`prove_zk_from_trace`]; `W_t` and `W_{t+1}` are hidden inputs read from the
 //! commitments `C_t` and `C_{t+1}`. The update is thus checked inside the circuit, and the zero
 //! outputs are the shared-random-point check: the proof starts from
@@ -53,12 +53,13 @@ use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript};
 use dsig_whir::{Commitment, ProverState, WhirError, WhirParams, WhirProof, commit, open, verify};
 
-use crate::open_hypergraph::{Builder, HgError, OpenHypergraph, Sort, WireId};
+use crate::open_hypergraph::loader::{link_of, step_of};
+use crate::open_hypergraph::{HgError, OpenHypergraph};
 use crate::optic_adjoint::{
     AdjointError, ZkAdjointProof, ZkClaims, ZkLayout, ZkShape, hiding_params, hiding_table, hiding_vars, prove_zk_from_trace,
     verify_optic_adjoint_zk, zk_aux_table, zk_shape,
 };
-use crate::reverse_ad_grad::{TrainingStep, splice, training_step};
+use crate::reverse_ad_grad::{TrainingStep, training_step};
 
 /// The step relation of a chain: [`TrainingStep`] plus the link hypergraph
 /// `W ++ W_next ++ x ++ target -> [L] ++ (W - eta g - W_next)`.
@@ -84,27 +85,13 @@ impl ChainStep {
     }
 }
 
-/// The chain step for `f: W (n_params) ++ x -> y`, MSE loss, learning rate `eta`.
+/// The chain step for `f: W (n_params) ++ x -> y`, MSE loss, learning rate `eta`: the pinned
+/// training step and its pinned link (anything unpinned is [`HgError::Unpinned`]).
 pub fn chain_step(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<ChainStep, AdjointError> {
     let step = training_step(f, n_params, eta)?;
+    let name = &step_of(f, n_params, eta).map_err(|_| HgError::Unpinned)?.name;
+    let link = link_of(name).map_err(|_| HgError::Unpinned)?.clone();
     let (p, d, o) = (step.n_params, step.n_data, step.n_out);
-    let mut b = Builder::new();
-    let w: Vec<WireId> = (0..p).map(|_| b.input(Sort::Field)).collect();
-    let w_next: Vec<WireId> = (0..p).map(|_| b.input(Sort::Field)).collect();
-    let xt: Vec<WireId> = (0..d + o).map(|_| b.input(Sort::Field)).collect();
-    let outs = splice(&mut b, &step.hg, &[&w[..], &xt].concat())?;
-    let loss = outs[o];
-    let updated = &outs[o + 1 + p + d..];
-    if updated.len() != p {
-        return Err(HgError::Boundary.into());
-    }
-    b.output(loss);
-    for (u, n) in updated.iter().zip(&w_next) {
-        let neg = b.scale(Fp::ZERO - Fp::ONE, *n);
-        let diff = b.add(*u, neg);
-        b.output(diff);
-    }
-    let link = b.finish();
     let layout = ZkLayout { segments: vec![(p, true), (p, true), (d + o, false)] };
     let shape = zk_shape(&link, &layout)?;
     Ok(ChainStep { step, link, layout, shape })

@@ -47,7 +47,7 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
   `dsig-hypergraph/tests/kat/hypergraph_kat.txt`;
 * `dsig-hypergraph/descriptors/optics.dsig.cbor` (`Dsig.Hypergraph.opticFixtures`) and
   `dsig-hypergraph/tests/kat/optic_kat.txt`;
-* `dsig-hypergraph/descriptors/{model_circuits,model_optics,training_steps}.dsig.cbor`
+* `dsig-hypergraph/descriptors/{model_circuits,model_optics,training_steps,chain_links}.dsig.cbor`
   (`Dsig.Hypergraph.ModelEmit`), `tests/kat/model_kat.txt` and `tests/kat/step_kat.txt`.
 
 `dsig-emit nfa SPEC OUT` instead compiles one user NFA spec (see `Dsig.Emit.NfaSpec`).
@@ -197,6 +197,13 @@ private def allArtifacts (root : System.FilePath) :
     (hg / "descriptors" / "training_steps.dsig.cbor", sBytes),
     (hg / "tests" / "kat" / "model_kat.txt", (Kat.renderLines Dsig.Hypergraph.modelKatLines).toUTF8),
     (hg / "tests" / "kat" / "step_kat.txt", (Kat.renderLines Dsig.Hypergraph.stepKatLines).toUTF8)]
+  let (lBytes, lPin) ← bundleArtifact "chain_links" Dsig.Hypergraph.linkChecks
+    (Dsig.Hypergraph.encodeLinkBundle Dsig.Hypergraph.linkFixtures) fun b =>
+      (Dcbor.decode b).bind Dsig.Hypergraph.decodeLinkBundle ==
+        some (Dsig.Hypergraph.linkFixtures.map fun (n, s, _, _, lk) =>
+          (n.toByteArray.data.toList, s.toByteArray.data.toList, lk.toHg))
+  files := files ++ [(hg / "descriptors" / "chain_links.dsig.cbor", lBytes)]
+  report := report ++ [s!"chain_links\tcbor_bytes={lBytes.size}\tcbor_pin={lPin}"]
   report := report ++ [s!"model_circuits\tcbor_bytes={mBytes.size}\tcbor_pin={mPin}",
     s!"model_optics\tcbor_bytes={moBytes.size}\tcbor_pin={moPin}",
     s!"training_steps\tcbor_bytes={sBytes.size}\tcbor_pin={sPin}"]
