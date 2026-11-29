@@ -16,6 +16,7 @@ import Dsig.Piop.Twist
 import Dsig.Piop.TwistSumcheck
 import Dsig.Piop.TwistMultilinear
 import Dsig.Piop.TwistZeroCheck
+import Dsig.Piop.TwistDigits
 import Dsig.Kripke.ModalFixpoint
 import Dsig.Automata.Compositional
 import Dsig.Automata.DcborTreeAut
@@ -61,6 +62,7 @@ import Dsig.Compiler.LcnfToRvsdg
 import Dsig.Compiler.MultiBackendPiop
 import Dsig.Compiler.PanCatenaWeld
 import Dsig.Compiler.RegionDescriptor.Compile
+import Dsig.Compiler.RegionDescriptor.WordCompile
 import Dsig.ZkStripe.CallTree
 import Dsig.ConcreteSecurity.Frac
 import Dsig.ConcreteSecurity.Counting
