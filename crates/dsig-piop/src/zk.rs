@@ -530,9 +530,11 @@ impl<'a> Table<'a> {
         if self.hi == 1 {
             self.cells.pair(l)
         } else if self.lo >= 2 {
-            self.cells.pair((l / (self.hi * self.lo)) * self.lo + l % self.lo)
+            // `lo` and `hi` are powers of two: `z = l / (hi lo)`, `x = l % lo`.
+            let (lo_bits, hi_bits) = (self.lo.trailing_zeros(), self.hi.trailing_zeros());
+            self.cells.pair(((l >> (lo_bits + hi_bits)) << lo_bits) | (l & (self.lo - 1)))
         } else {
-            (self.cells.at(l / self.hi), Ext5::ZERO)
+            (self.cells.at(l >> self.hi.trailing_zeros()), Ext5::ZERO)
         }
     }
 
@@ -1100,8 +1102,11 @@ pub fn prove_zk(
         // The digest pins the proof bytes under a seeded `rng`, so a memory refactor that keeps
         // it is a no-op on the transcript and on every value the proof carries.
         let bytes = proof.to_bytes();
+        let bytes_len = bytes.len();
         let digest: String = dsig_field::keccak::keccak256(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-        eprint!("{}memstat proof {} bytes keccak256 {digest}\n", memstat::report(), bytes.len());
+        drop(bytes);
+        memstat::phase("zk/serialize-for-digest");
+        eprint!("{}memstat proof {} bytes keccak256 {digest}\n", memstat::report(), bytes_len);
     }
     Ok((proof, crate::oracle::Claims::new(desc).keccak))
 }
@@ -1420,28 +1425,36 @@ mod tests {
     use dsig_field::ext5::limb_kronecker_point;
 
     /// A lifted table runs the same sumcheck as its explicit replication: the same round
-    /// messages, point and final values, for base and `E` cells and every replication factor.
+    /// messages, point, final values and Libra claims, for base cells, zero-extended base cells (a
+    /// public column: raw rows only), `E` cells, and every replication factor down to one row.
     #[test]
     fn lifted_tables_sumcheck_as_their_replication() {
         let mut rng = XofRng::from_seed([11; 32]);
         let n_max = 4;
         let max_rows = 1usize << n_max;
-        for n_t in [n_max, n_max - 1, n_max - 3] {
+        for n_t in [n_max, n_max - 1, n_max - 3, 0] {
             let (rows, rep) = (1usize << n_t, 1usize << (n_max - n_t));
             let base: Vec<Fp> = (0..4 * rows).map(|_| rng.fp()).collect();
+            let public: Vec<Fp> = (0..rows).map(|_| rng.fp()).collect();
             let ext: Vec<Ext5> = (0..4 * rows).map(|_| rng.ext5()).collect();
             let replicate = |cell: &dyn Fn(usize) -> Ext5| -> Vec<Ext5> {
                 (0..4 * max_rows).map(|l| cell((l / max_rows) * rows + l % rows)).collect()
             };
-            let explicit = [replicate(&|i| Ext5::from_base(base[i])), replicate(&|i| ext[i])];
+            let explicit = [
+                replicate(&|i| Ext5::from_base(base[i])),
+                replicate(&|i| Ext5::from_base(public.get(i).copied().unwrap_or(Fp::ZERO))),
+                replicate(&|i| ext[i]),
+            ];
             let weight = rng.ext5();
             let run = |tables: Vec<Table<'_>>| {
                 let mut pool = LibraPool::new(n_max + 2, &mut XofRng::from_seed([5; 32]));
                 let mut claims = Vec::new();
                 let (point, finals, sc) = prove_masked_sumcheck(
                     tables,
-                    2,
-                    |lo, step, degree, out, work| eval_line(lo, step, degree, |v| weight * v[0] * v[1] + v[1], out, work),
+                    3,
+                    |lo, step, degree, out, work| {
+                        eval_line(lo, step, degree, |v| weight * v[0] * v[1] * v[2] + v[1] + v[0] * v[2], out, work)
+                    },
                     &mut pool,
                     MIN_WHIR_VARS,
                     &mut claims,
@@ -1451,17 +1464,19 @@ mod tests {
             };
             let got = run(vec![
                 Table::lifted(Cells::Base { vals: &base, len: base.len() }, rows, rep),
+                Table::lifted(Cells::Base { vals: &public, len: 4 * rows }, rows, rep),
                 Table::lifted(Cells::Ext(&ext), rows, rep),
             ]);
             let want = run(explicit.iter().map(|v| Table::plain(Cells::Ext(v))).collect());
             assert_eq!(got, want, "n_t = {n_t}");
-            if rep == 1 {
+            if rep == 1 || rows == 1 {
                 continue;
             }
             // Tooth: the same cells lifted with the wrong split between `x` and the replicated
             // variables give other round messages, so the equality above pins the layout.
             let wrong = run(vec![
                 Table::lifted(Cells::Base { vals: &base, len: base.len() }, rows / 2, rep),
+                Table::lifted(Cells::Base { vals: &public, len: 4 * rows }, rows, rep),
                 Table::lifted(Cells::Ext(&ext), rows, rep),
             ]);
             assert_ne!(wrong.2, want.2, "n_t = {n_t}");

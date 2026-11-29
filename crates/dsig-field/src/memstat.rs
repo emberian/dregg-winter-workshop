@@ -5,7 +5,7 @@
 //!
 //! The counts are bytes requested from the allocator, not resident pages: allocator slack and
 //! untouched pages of a large `vec![0; n]` are not distinguished. Peak RSS from the OS is the
-//! cross-check.
+//! cross-check. The counters and the log are process-wide, so measure one prover at a time.
 
 /// One closed phase: the peak live heap reached since the previous [`phase`] call and the live
 /// heap when this one was recorded, in bytes.
@@ -76,9 +76,12 @@ pub fn phase(label: &'static str) {
     #[cfg(feature = "memstat")]
     {
         use std::sync::atomic::Ordering;
+        // Reset the peak first, then raise it to the live heap: an allocation racing with the
+        // reset lands in one phase or the next, and no phase reports a peak below its live heap.
+        let peak = imp::PEAK.swap(0, Ordering::Relaxed);
         let live = imp::LIVE.load(Ordering::Relaxed);
-        let peak = imp::PEAK.swap(live, Ordering::Relaxed);
-        imp::LOG.lock().unwrap().push(Phase { label, peak, live });
+        imp::PEAK.fetch_max(live, Ordering::Relaxed);
+        imp::LOG.lock().unwrap().push(Phase { label, peak: peak.max(live), live });
     }
     #[cfg(not(feature = "memstat"))]
     let _ = label;
