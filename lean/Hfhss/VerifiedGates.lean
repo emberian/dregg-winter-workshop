@@ -136,6 +136,46 @@ theorem range_out_of_domain_lo (V p d off c : Int) (hV : V < p) (hd : 0 < d) (hd
   have hneg := Int.lt_of_mul_lt_mul_left this (Int.le_of_lt hd)
   omega
 
+/-- **Mode B carry recovery** (`ModeBCustodian::run`): with the low part `e' ∈ (0, 2d)` (`d = Delta/4`; the plan's
+    noise bound), the verified floor's carry `c`, and the remainder `rem = e' - 4 d c`, the floor of `(rem + d)/d`
+    (plus its own carry `c₂`) lies in `{1, 2, 3}` when `c = 0` and in `{-3, -2, -1}` when `c = 1`, so the two cases
+    are separated and an interpolation polynomial recovers `c`. -/
+theorem carry_classes (e d c c2 : Int) (hd : 0 < d) (he0 : 0 < e) (he1 : e < 2 * d) (hc : c = 0 ∨ c = 1)
+    (hc2 : c2 = 0 ∨ c2 = 1) :
+    let g := (e - 4 * d * c + d) / d + c2
+    (c = 0 → 1 ≤ g ∧ g ≤ 3) ∧ (c = 1 → -3 ≤ g ∧ g ≤ -1) := by
+  intro g
+  have ⟨lo, hi⟩ := le_div_bound (W := e - 4 * d * c + d) (q := (e - 4 * d * c + d) / d) hd rfl
+  have key : ∀ q : Int, d * q ≤ e - 4 * d * c + d → e - 4 * d * c + d < d * q + d →
+      (c = 0 → 1 ≤ q ∧ q ≤ 2) ∧ (c = 1 → -3 ≤ q ∧ q ≤ -2) := by
+    intro q h1 h2
+    have m1 := Int.mul_le_mul_of_nonneg_left (show (0 : Int) ≤ 0 from Int.le_refl 0) (Int.le_of_lt hd)
+    constructor
+    · intro h0; subst h0
+      have hq1 : 0 < q := by
+        rcases Int.lt_or_le 0 q with h | h
+        · exact h
+        · have := Int.mul_le_mul_of_nonneg_left h (Int.le_of_lt hd); omega
+      have hq2 : q < 3 := by
+        rcases Int.lt_or_le q 3 with h | h
+        · exact h
+        · have := Int.mul_le_mul_of_nonneg_left h (Int.le_of_lt hd); omega
+      omega
+    · intro h0; subst h0
+      have hq1 : -4 < q := by
+        rcases Int.lt_or_le (-4) q with h | h
+        · exact h
+        · have := Int.mul_le_mul_of_nonneg_left h (Int.le_of_lt hd); omega
+      have hq2 : q < -1 := by
+        rcases Int.lt_or_le q (-1) with h | h
+        · exact h
+        · have := Int.mul_le_mul_of_nonneg_left h (Int.le_of_lt hd); omega
+      omega
+  have k := key _ lo hi
+  constructor
+  · intro h0; have := k.1 h0; simp only [g]; omega
+  · intro h1; have := k.2 h1; simp only [g]; omega
+
 end VerifiedGates
 
 /-! ## 3. Polynomial checks over any field -/
@@ -210,6 +250,7 @@ end VerifiedGates
 #tooth_vg VerifiedGates.range_check_sound
 #tooth_vg VerifiedGates.range_out_of_domain_hi
 #tooth_vg VerifiedGates.range_out_of_domain_lo
+#tooth_vg VerifiedGates.carry_classes
 #tooth_vg FinFieldSpec.root_poly_zero
 #tooth_vg VerifiedGates.cube_expansion
 #tooth_vg VerifiedGates.power_sacrifice_eq
@@ -221,5 +262,6 @@ end Hfhss
 #print axioms Hfhss.VerifiedGates.range_check_sound
 #print axioms Hfhss.VerifiedGates.range_out_of_domain_hi
 #print axioms Hfhss.VerifiedGates.range_out_of_domain_lo
+#print axioms Hfhss.VerifiedGates.carry_classes
 #print axioms Hfhss.FinFieldSpec.root_poly_zero
 #print axioms Hfhss.VerifiedGates.tooth_range_tuple_sacrifice
