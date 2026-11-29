@@ -11,6 +11,7 @@ pub mod ext5;
 pub mod field;
 pub mod fp;
 pub mod keccak;
+pub mod libra;
 pub mod merkle;
 pub mod opcount;
 pub mod par;

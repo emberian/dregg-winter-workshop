@@ -7,7 +7,7 @@ use dsig_field::{Ext5, Fp, Transcript};
 use dsig_hypergraph::TernaryGroupMatrix;
 use dsig_hypergraph::chained_training::{ChainError, ChainProof, ChainStep, Example, Reveal, chain_step, prove_chain, prove_claimed_chain, verify_chain};
 use dsig_hypergraph::reverse_ad_grad::LoraBonsaiBlock;
-use dsig_hypergraph::sumcheck::{RoundMask, prove_product_masked};
+use dsig_field::libra::{RoundMask, prove_product_masked};
 
 fn setup() -> ChainStep {
     let block = LoraBonsaiBlock { base: TernaryGroupMatrix::sample_bonsai_layer(8, 128, 77), rank: 1, block: 64, square: true };

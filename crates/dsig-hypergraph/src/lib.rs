@@ -49,7 +49,6 @@ pub mod row_sis;
 pub mod scalar;
 pub mod shout_lookup;
 pub mod slotted_egraph;
-pub mod sumcheck;
 pub mod ternary_bonsai;
 
 pub use catena_lowering::{

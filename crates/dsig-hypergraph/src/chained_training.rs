@@ -27,7 +27,7 @@
 //! **What is hidden.** Public: the examples, the losses, `eta`, `K`, all shapes, and the
 //! hypergraph. Hidden (honest-verifier, statistical): `W_1, ..., W_{K-1}` (and `W_0`, `W_K`
 //! unless revealed), every gradient, activation and residual. The argument per step:
-//! * every sumcheck is Libra-masked ([`crate::sumcheck::prove_product_masked`]): with masks
+//! * every sumcheck is Libra-masked ([`dsig_field::libra::prove_product_masked`]): with masks
 //!   of degree `>= ` the message degree, each round message is uniform given its claim, and
 //!   the revealed `g_i(r_i)` are uniform; the transcript depends on the witness only through the
 //!   claim and the final product value (`tests/chained_training.rs` checks this exactly: two
