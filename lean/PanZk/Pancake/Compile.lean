@@ -66,7 +66,7 @@ def wrapRt : Option (Pan.Shape × List Nat) → Option (Pan.Shape × List Nat)
   | some (.One, []) => none
   | value => value
 
-partial def varExp : CrepExp → List Nat
+def varExp : CrepExp → List Nat
   | .Const _ | .LoadGlob _ | .BaseAddr | .TopAddr => []
   | .Var v => [v]
   | .Load e | .Load32 e | .LoadByte e | .Shift _ e _ => varExp e
@@ -90,7 +90,7 @@ def cexpHeads : List (List CrepExp) → Option (List CrepExp)
     let heads ← cexpHeads rest
     some (e :: heads)
 
-partial def compileExp (ctxt : Context) (e : PanExp) : List CrepExp × Pan.Shape :=
+def compileExp (ctxt : Context) (e : PanExp) : List CrepExp × Pan.Shape :=
   match e with
   | .Const value => ([.Const value], .One)
   | .Var .Global _ => ([.Const 0], .One)
@@ -147,7 +147,7 @@ def expHdl (vars : List (Name × (Pan.Shape × List Nat))) (name : Name) : CrepP
 instance : Nonempty CrepProg := ⟨.Skip⟩
 
 mutual
-partial def callWithHandler (ctxt : Context) (returnVar : Option Nat) (returnBody : CrepProg)
+def callWithHandler (ctxt : Context) (returnVar : Option Nat) (returnBody : CrepProg)
     (handler : Option (Name × Name × PanProg)) (function : Name) (args : List CrepExp) : CrepProg :=
   match handler with
   | none => .Call (some (returnVar, returnBody, none)) function args
@@ -158,7 +158,7 @@ partial def callWithHandler (ctxt : Context) (returnVar : Option Nat) (returnBod
           let compiledHandler := .Seq (expHdl ctxt.vars var) (compile ctxt body)
           .Call (some (returnVar, returnBody, some (eventWord, compiledHandler))) function args
 
-partial def compile (ctxt : Context) (prog : PanProg) : CrepProg :=
+def compile (ctxt : Context) (prog : PanProg) : CrepProg :=
   match prog with
   | .Skip => .Skip
   | .Dec name _ exp body =>
@@ -306,7 +306,7 @@ where
     | .Op32 => .Store32
 end
 
-partial def expIds : PanProg → List Name
+def expIds : PanProg → List Name
   | .Raise event _ => [event]
   | .Dec _ _ _ body | .DecCall _ _ _ _ body => expIds body
   | .Seq left right => expIds left ++ expIds right
