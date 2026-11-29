@@ -148,10 +148,10 @@ fn tvd(p: &mut Party, x: &Au, vb: u32, s: u32, d: Option<usize>) -> Au {
     if s == 0 { x.clone() } else { p.trunc_v(x, vb, s, true, d) }
 }
 
-/// Verified spline + truncation ([`Party::spline_to_v`]). With `--dealer-free` the spline correlations come from
-/// the distributed generation, which the verified spline does not use yet, so that mode keeps [`Party::spline_to`].
+/// Verified spline + truncation ([`Party::spline_to_v`]); with `--dealer-free` its correlations come from the
+/// preprocessing phase.
 fn sto(p: &mut Party, spec: &SplineSpec, x: &Au, out_frac: u32, out_int_bits: u32) -> Au {
-    if p.dealer_free { p.spline_to(spec, x, out_frac, out_int_bits) } else { p.spline_to_v(spec, x, out_frac, out_int_bits) }
+    p.spline_to_v(spec, x, out_frac, out_int_bits)
 }
 
 /// Wide-range `rsqrt` site: spline initial guess `rsqrt(max(w, W/64))` on `[-W/64, W - W/64)`, then Newton
@@ -258,9 +258,8 @@ impl Plan {
 }
 
 /// Hook for the outsourced projection (Mode B); `None` evaluates `out_proj` locally.
-/// Its input and output are unauthenticated values (Mode B encryption and decryption are outside the MAC layer);
-/// the output is re-authenticated with [`Party::auth3`].
-pub type OutProjHook<'a> = Option<&'a mut dyn FnMut(&mut Party, &[u64], usize) -> Vec<u64>>;
+/// Input and output are authenticated; Mode B checks its decrypted product with a Freivalds zero test.
+pub type OutProjHook<'a> = Option<&'a mut dyn FnMut(&mut Party, &Au, usize) -> Au>;
 
 /// Run the block on `x0` (shares at `2^24`, `t x D`). `trace` opens named intermediates to the client.
 pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut out_hook: OutProjHook) -> Au {
@@ -463,8 +462,7 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     p.stage("out_proj");
     let gr = gated.lin(|v| rotate(v, t, &plan.out.signs)); // 2^25
     let attn24 = if let Some(hook) = out_hook.as_mut() {
-        let y = hook(p, &gr.v, t);
-        p.auth3(&y)
+        hook(p, &gr, t)
     } else {
         let attn = gr.lin(|v| plan.out.gemm(v, t)); // 2^41
         tv(p, &attn, 47, 17)

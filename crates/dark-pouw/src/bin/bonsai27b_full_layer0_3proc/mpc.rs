@@ -144,6 +144,8 @@ pub struct Checks {
     pub dual: bool,
     /// Range check of every verified truncation's output (and hence its input precondition).
     pub range: bool,
+    /// Freivalds check of the Mode B decrypted product against its authenticated input.
+    pub freivalds: bool,
 }
 
 pub struct Party {
@@ -196,7 +198,7 @@ impl Party {
             dk,
             sig: [Vec::new(), Vec::new(), Vec::new()],
             flushes: 0,
-            checks: Checks { mac: true, sacrifice: true, dual: true, range: true },
+            checks: Checks { mac: true, sacrifice: true, dual: true, range: true, freivalds: true },
             ggm: AesGgm::new(),
             one_hot_gates: 0,
             spline_gates: 0,
@@ -620,15 +622,6 @@ impl Party {
         self.trunc_mod_core(x, None, q, offset, shift, round_half, out_bits, sub_after, dealer, out_mod).0
     }
 
-    /// Signed `|v| < 2^val_bits` (`Fp61`) -> `round(v / 2^shift)`, unauthenticated (Mode B).
-    pub fn trunc_plain(&mut self, x: &[u64], val_bits: u32, shift: u32) -> Vec<u64> {
-        if shift == 0 {
-            return x.to_vec();
-        }
-        assert!(val_bits <= 58 && shift <= val_bits);
-        self.trunc_mod(x, P61, 1u64 << val_bits, shift, true, val_bits - shift + 1, 1u64 << (val_bits - shift), None, P61)
-    }
-
     /// Signed `|v| < 2^val_bits` -> `round(v / 2^shift)`: MAC-checked input opening, re-authenticated output.
     pub fn trunc(&mut self, x: &Au, val_bits: u32, shift: u32) -> Au {
         self.trunc_d(x, val_bits, shift, None)
@@ -689,17 +682,12 @@ impl Party {
         let chunks = n.div_ceil(CH);
         self.spline_gates += n as u64;
 
-        let pre = if self.dealer_free { Some(self.next_preprocessed_spline(dark_nonlin::dpf_dkg3::Shape::of(t0), n)) } else { None };
-        let (c, d, a, b, sh) = self.unwrap_core(x, Some(&xa.m), P61, 1u64 << val, pre.as_ref().map(|p| p.d));
+        assert!(!self.dealer_free, "--dealer-free runs the verified spline (Party::spline_v)");
+        let (c, d, a, b, sh) = self.unwrap_core(x, Some(&xa.m), P61, 1u64 << val, None);
         let me = self.id;
         let stride_b = kb_cw + 32;
         let my_stride = if me == a { kb_cw } else { stride_b };
-        let (cws, corr) = if let Some(pre) = pre {
-            match pre.data {
-                None => return (vec![0u64; n], d),
-                Some(x) => x,
-            }
-        } else {
+        let (cws, corr) = {
             if me == d {
                 // Keys, masks and check tuples, chunk-parallel from per-chunk streams.
                 let pa = self.pair[a];

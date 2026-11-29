@@ -356,6 +356,62 @@ impl Party {
         }
     }
 
+    /// Zero test of an authenticated value under any sharing: the call's dealer hands its MAC share to `a`, and the
+    /// pair appends its MAC shares to the stream as an opening of `0`. No value bytes.
+    pub fn zero_test(&mut self, w: &Au) {
+        let (_c, d, a, _b) = self.begin(None);
+        let me = self.id;
+        if me == d {
+            self.net.exchange(vec![(a, enc_u64(&w.m))], &[], Traffic::Online);
+            return;
+        }
+        let mut m = w.m.clone();
+        if me == a {
+            let md = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+            m = vadd(&m, &md);
+        }
+        let zeros = vec![0u64; m.len()];
+        self.record(d, &zeros, &m);
+    }
+
+    /// Commit to a fresh coin seed: `H(seed)` to both peers. Returns this custodian's seed and the peers' commitments.
+    pub fn coin_commit(&mut self, label: &str) -> ([u8; 32], [[u8; 32]; 3]) {
+        let me = self.id;
+        let mut seed = [0u8; 32];
+        let mut st = self.os(label, self.call);
+        self.call += 1;
+        seed[..16].copy_from_slice(&st.block());
+        seed[16..].copy_from_slice(&st.block());
+        let mut h = [0u8; 32];
+        turboshake128(&[b"bonsai3proc/coin-commit/v1".as_slice(), &seed].concat(), 0x1F, &mut h);
+        let peers: Vec<usize> = (0..3).filter(|&j| j != me).collect();
+        let r = self.net.exchange(peers.iter().map(|&j| (j, h.to_vec())).collect(), &peers, Traffic::Online);
+        let mut com = [[0u8; 32]; 3];
+        for (i, &j) in peers.iter().enumerate() {
+            com[j].copy_from_slice(&r[i]);
+        }
+        com[me] = h;
+        (seed, com)
+    }
+
+    /// Reveal the seeds, check them against the commitments, and expand `n` public `Fp61` coins from all three.
+    pub fn coin_reveal(&mut self, (seed, com): ([u8; 32], [[u8; 32]; 3]), n: usize) -> Vec<u64> {
+        let me = self.id;
+        let peers: Vec<usize> = (0..3).filter(|&j| j != me).collect();
+        let r = self.net.exchange(peers.iter().map(|&j| (j, seed.to_vec())).collect(), &peers, Traffic::Online);
+        let mut seeds = [[0u8; 32]; 3];
+        seeds[me] = seed;
+        for (i, &j) in peers.iter().enumerate() {
+            seeds[j].copy_from_slice(&r[i]);
+            let mut h = [0u8; 32];
+            turboshake128(&[b"bonsai3proc/coin-commit/v1".as_slice(), &seeds[j]].concat(), 0x1F, &mut h);
+            assert_eq!(h, com[j], "custodian {me}: custodian {j} opened a coin seed that does not match its commitment");
+        }
+        let mut k = [0u8; 32];
+        turboshake128(&seeds.concat(), 0x1F, &mut k);
+        Stream::new(&k, "coin/expand", 0).fps(n)
+    }
+
     /// `w in [0, 2^k)` with slack (module doc). Picks `j` so the proven interval stays inside the truncation
     /// domain `|.| < 2^58`.
     pub fn range_check(&mut self, w: &Au, k: u32) {
@@ -411,7 +467,10 @@ impl Party {
     /// evaluators open `z = tr + u` (MAC-checked), evaluate the dealer's key for `r = u mod 2^R` at
     /// `hat = (z - bnd) mod 2^R` with `z` reduced to `[2 bnd, p)`, and read the MAC from the second half of the
     /// payload, `(Delta_a + Delta_b) (1, r_low, ...)`.
-    fn spline_lin(&mut self, spec: &SplineSpec, tr: &Au, bnd: u64, d: usize) -> Au {
+    ///
+    /// With `pre` (`--dealer-free`), the keys, `u` and the MAC base of `u` come from the preprocessing phase
+    /// ([`super::dealerfree`]); `d` only hands its share of `tr` to the evaluators.
+    fn spline_lin(&mut self, spec: &SplineSpec, tr: &Au, bnd: u64, d: usize, pre: Option<super::dealerfree::PreSpline>) -> Au {
         let n = tr.len();
         let t0 = &spec.tables[0];
         let rmask = t0.ring_mask() as u64;
@@ -424,6 +483,13 @@ impl Party {
         let chunks = n.div_ceil(CH);
         let (c, d, a, b) = self.begin(Some(d));
         let me = self.id;
+        if let Some(p) = &pre {
+            assert_eq!(p.d, d);
+        }
+        if me == d && pre.is_some() {
+            self.open_masked_dealer(d, tr);
+            return Au::zeros(n);
+        }
         if me == d {
             let (pa, pb, own) = (self.pair[a], self.pair[b], self.own);
             let kd = fp61_add(self.dk[a], self.dk[b]);
@@ -481,31 +547,38 @@ impl Party {
             return Au::zeros(n);
         }
         let lead = me == a;
-        let off = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
-        assert_eq!(off.len(), n * kb_cw + if lead { 0 } else { 16 * n });
-        let pd = self.pair[d];
-        let lbl = if lead { "vs/a" } else { "vs/b" };
-        let per: Vec<Vec<(u64, [u8; 16])>> = par_map(chunks, |ch| {
-            let mut s = Stream::new(&pd, lbl, (c << 20) | ch as u64);
-            (ch * CH..((ch + 1) * CH).min(n))
-                .map(|_| {
-                    if lead {
-                        let ua = s.fp();
-                        (ua, s.seed16())
-                    } else {
-                        (0, s.seed16())
-                    }
-                })
-                .collect()
-        });
-        let per: Vec<(u64, [u8; 16])> = per.into_iter().flatten().collect();
-        let (us, roots): (Vec<u64>, Vec<[u8; 16]>) = if lead {
-            per.into_iter().unzip()
+        let (off, us, roots, base) = if let Some(p) = pre {
+            let pd = p.data.expect("evaluator slot without correlations");
+            assert_eq!(pd.cws.len(), n * kb_cw);
+            (pd.cws, pd.u, pd.roots, pd.u_mac_base)
         } else {
-            let ub = dec_u64(&off[n * kb_cw..n * kb_cw + 8 * n]);
-            (ub, per.into_iter().map(|p| p.1).collect())
+            let off = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
+            assert_eq!(off.len(), n * kb_cw + if lead { 0 } else { 16 * n });
+            let pd = self.pair[d];
+            let lbl = if lead { "vs/a" } else { "vs/b" };
+            let per: Vec<Vec<(u64, [u8; 16])>> = par_map(chunks, |ch| {
+                let mut s = Stream::new(&pd, lbl, (c << 20) | ch as u64);
+                (ch * CH..((ch + 1) * CH).min(n))
+                    .map(|_| {
+                        if lead {
+                            let ua = s.fp();
+                            (ua, s.seed16())
+                        } else {
+                            (0, s.seed16())
+                        }
+                    })
+                    .collect()
+            });
+            let per: Vec<(u64, [u8; 16])> = per.into_iter().flatten().collect();
+            let (us, roots): (Vec<u64>, Vec<[u8; 16]>) = if lead {
+                per.into_iter().unzip()
+            } else {
+                let ub = dec_u64(&off[n * kb_cw..n * kb_cw + 8 * n]);
+                (ub, per.into_iter().map(|p| p.1).collect())
+            };
+            let base = if lead { self.ps(d, "vs/mac", c).fps(n) } else { dec_u64(&off[n * kb_cw + 8 * n..]) };
+            (off, us, roots, base)
         };
-        let base = if lead { self.ps(d, "vs/mac", c).fps(n) } else { dec_u64(&off[n * kb_cw + 8 * n..]) };
         let mu_ = self.mac_of(d, &base, &us);
         let (zraw, mz, _) = self.open_masked(d, tr, &us, &mu_, &[], "spline_open");
         self.record(d, &zraw, &mz);
@@ -576,9 +649,18 @@ impl Party {
         // |tr| <= 2^(val - shift) + |x_min_ticks| + 2.
         let bound = (1u64 << (val - shift)) + xmin_ticks.unsigned_abs() + 2;
         let bnd = bound.next_power_of_two();
-        let d1 = (self.call % 3) as usize;
-        let y1 = self.spline_lin(spec, &tr, bnd, d1);
-        let y2 = self.spline_lin(spec, &tr, bnd, (d1 + 1) % 3);
+        let n = x.len();
+        let (d1, p1, p2) = if self.dealer_free {
+            let base = dark_nonlin::dpf_dkg3::Shape::of(t0);
+            let p1 = self.next_preprocessed_spline(base, n);
+            let p2 = self.next_preprocessed_spline(base, n);
+            assert_eq!(p2.d, (p1.d + 1) % 3, "preprocessed helpers out of order");
+            (p1.d, Some(p1), Some(p2))
+        } else {
+            ((self.call % 3) as usize, None, None)
+        };
+        let y1 = self.spline_lin(spec, &tr, bnd, d1, p1);
+        let y2 = self.spline_lin(spec, &tr, bnd, (d1 + 1) % 3, p2);
         if self.checks.dual {
             // The two runs evaluate bucket `b` or `b + 1` (depending on each mask's low bits), so their outputs differ
             // by at most the adjacent-bucket discrepancy `dmax`; check `|y_1 - y_2| <= dmax`.

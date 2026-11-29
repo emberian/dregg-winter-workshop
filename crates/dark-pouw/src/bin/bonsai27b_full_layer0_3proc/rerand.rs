@@ -1,8 +1,7 @@
 //! Receiver re-randomisation of dealt product correlations (`--dealer-free`).
 //!
 //! The dealer `d` of a call knows every value it deals: Beaver masks `X`, `Y`, the product `Z = F(X, Y)` for a
-//! bilinear `F` (elementwise, matrix, Gram, triangular), the sacrifice pair `(X_2, Z_2 = F(X_2, Y))`, and the
-//! one-hot check tuples. The evaluators `a`, `b` shift each correlation by offsets `S`, `T`, `S_2` drawn from
+//! bilinear `F` (elementwise, matrix, Gram, triangular) and the sacrifice pair `(X_2, Z_2 = F(X_2, Y))`. The evaluators `a`, `b` shift each correlation by offsets `S`, `T`, `S_2` drawn from
 //! their own pair seed, which `d` does not hold:
 //!
 //! `X' = X + S`, `Y' = Y + T`, `Z' = Z + F(X, T) + F(S, Y) + F(S, T)`,
@@ -77,23 +76,5 @@ impl Party {
     pub(super) fn shift_value(&self, d: usize, x: &mut [u64], mx: &mut [u64], s: &[u64]) {
         let (lead, k) = self.lead_k(d);
         lshift(lead, k, x, Some(mx), s);
-    }
-
-    /// Shift the one-hot check tuples `(x, x^2, y, xy)` of a spline call (no MACs; `a` is the lead).
-    pub(super) fn rerandomise_check_tuples(&self, slot: u64, other: usize, a: usize, tuples: &mut [CheckTupleShare]) {
-        let lead = self.id == a;
-        let mut st = Stream::new(&self.pair[other], "rerand/onehot", slot);
-        for tu in tuples.iter_mut() {
-            let (s, t) = (st.fp(), st.fp());
-            // (x + s)^2 = x^2 + 2 s x + s^2; (x + s)(y + t) = xy + t x + s y + s t.
-            tu.xx = fp61_add(tu.xx, fp61_mul(fp61_add(s, s), tu.x));
-            tu.xy = fp61_add(tu.xy, fp61_add(fp61_mul(t, tu.x), fp61_mul(s, tu.y)));
-            if lead {
-                tu.xx = fp61_add(tu.xx, fp61_mul(s, s));
-                tu.xy = fp61_add(tu.xy, fp61_mul(s, t));
-                tu.x = fp61_add(tu.x, s);
-                tu.y = fp61_add(tu.y, t);
-            }
-        }
     }
 }
