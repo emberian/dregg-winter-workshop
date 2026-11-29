@@ -507,9 +507,13 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.fingerprint_tau8_forgery_f229
 
-/-- info: 'Hfhss.ActiveFhe.tooth_fingerprint_known_key' depends on axioms: [propext] -/
+/-- info: 'Hfhss.ActiveFhe.tooth_fingerprint_known_key' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.tooth_fingerprint_known_key
+
+/-- info: 'Hfhss.ActiveFhe.tooth_fingerprint_known_key_f229' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.tooth_fingerprint_known_key_f229
 
 /-- info: 'Hfhss.ActiveFhe.tooth_fingerprint_discriminates' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
@@ -713,7 +717,7 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.wrap_decode_window
 
-/-- info: 'Hfhss.ActiveFhe.wrap_decode_window_covers_plan' does not depend on any axioms -/
+/-- info: 'Hfhss.ActiveFhe.wrap_decode_window_covers_plan' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.wrap_decode_window_covers_plan
 
@@ -733,7 +737,15 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.tooth_msg_check_without_range
 
-/-- info: 'Hfhss.ActiveFhe.smudging_infeasible' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Hfhss.ActiveFhe.shift_tv_lower' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.shift_tv_lower
+
+/-- info: 'Hfhss.ActiveFhe.shift_tv_lower_ceil' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.shift_tv_lower_ceil
+
+/-- info: 'Hfhss.ActiveFhe.smudging_infeasible' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.smudging_infeasible
 

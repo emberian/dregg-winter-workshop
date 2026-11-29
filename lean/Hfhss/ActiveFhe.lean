@@ -21,7 +21,9 @@ is the sum of two ternary components, one co-held with each peer (both expanded 
    value (`fingerprint_tau_forgery`), and of the `|F|^τ` tuples of `j`-th coordinates at most one
    accepts all columns (`fingerprint_tau_forgery_count`). `fingerprint_tau8_forgery_f229` instantiates
    `τ = 8` over `GF(229)`, the smallest prime factor of `Q5`: at most one of `229^8 > 2^62` tuples.
-   A key that the publisher knows gives no bound (`tooth_fingerprint_known_key`).
+   A key that the publisher knows gives no bound: for `ξ = [k₀, k₁]` with `k₀ ≠ 0` the nonzero
+   deviation `[k₁, -k₀]` has fingerprint `0` and passes the check (`tooth_fingerprint_known_key`,
+   over `GF(229)` `tooth_fingerprint_known_key_f229`).
 3. **Reduction to a prime factor.** An error that is nonzero modulo `Q5` is nonzero modulo one of the
    five primes (`crt5_nonzero`); `q5_factorisation`, `tau8_exceeds_2_pow_62`.
 4. **Flooding.** The client rounds with `roundQ Δ q x = (x + q) / Δ`, `Δ = 4 q`, where `/` on `Int`
@@ -31,7 +33,8 @@ is the sum of two ternary components, one co-held with each peer (both expanded 
    it rounds to `m - 1` (`tooth_flood_out_of_bound`).
 5. **Checking after decryption leaks the noise** (`postcheck_depends_on_noise`): with `Δ = 1024`,
    `q = 256` and an injected deviation `767 = 3 q - 1`, the rounded value is `m` for noise `0` and
-   `m + 1` for noise `1`, while the fingerprint residual of item 1 is the same in both executions.
+   `m + 1` for noise `1`. The fingerprint residual of item 1 does not depend on the noise
+   (`fingerprint_residual_same`).
 
 The decryption phase of the Mode B pipeline (`crates/dark-pouw`) is built only from public values and
 values that two custodians both know. There the MAC key is `Δ = Δ_0 + Δ_1 + Δ_2` over `Fp61` and
@@ -50,17 +53,22 @@ custodian `p` knows every `Δ_i` except `Δ_p`.
     `P = (V - M01 - M12 - M20) mod Q5` and some `w ∈ {0, 1, 2}`, with `0 < z < 3 Q5` (`phase_wrap`).
 8. **Decoding the wrap count.** With `y = floor((z + K) / 2^38) + c`, `K = 107374182400` and carry
     `c ∈ {0, 1}`, `y / 3 = w` for every phase `P < 442381631488` (`wrap_decode_window`). The message
-    window `Q5 / 2 + 2 Δ` lies inside it (`wrap_decode_window_covers_plan`); just outside it the decoded
-    count is wrong (`tooth_wrap_decode_without_gap`).
+    window `Q5 / 2 + 2 Δ` lies inside it for every `Δ ≤ 2^34` (`wrap_decode_window_covers_plan`). At
+    the first phase outside it, `P = 442381631488 < Q5` with `w = 0`, `c = 1`, the decoded count is `1`
+    (`tooth_wrap_decode_without_gap`).
 9. **Checking the message components.** `D (D - Q5) (D - 2 Q5) (D - 3 Q5) ≡ 0 (mod p61)` with
     `-2^42 < D < 2^43` forces `D ∈ {0, Q5, 2 Q5, 3 Q5}` (`msg_component_check`, from the primality of
     `p61` through `p61_dvd_mul`, `p61_int_emod_mul`). For `D = X01 + X12 + X20 - X` with components in
     `[0, Q5)` and `|X| < 2^41` the components sum to `X` modulo `Q5` (`msg_components_sum`). Without the
     range, `D = p61` passes (`tooth_msg_check_without_range`).
-10. **Flooding cannot smudge inside `Q5`.** The uniform distribution on `[-B, B]` and its shift by
-    `t ≤ 2 B + 1` differ on exactly `t` of the `2 B + 1` points (`uniform_shift_count`), so distance
-    `2^-40` needs `2^40 τ ≤ B`; together with correct rounding, `4 (6 B + τ) < Δ ≤ Q5`, this forces
-    `τ = 0` (`smudging_infeasible`).
+10. **Flooding cannot smudge inside `Q5`.** For any weights `w` with mass `S` on `[0, L)` and a shift
+    `t`, the moved mass `D(t) = Σ_{x < L + t} (w x - w (x - t))` satisfies `S ≤ k D(t)` whenever
+    `L ≤ k t` (`shift_tv_lower`, `shift_tv_lower_ceil` with `k = ⌈L / t⌉`): the statistical distance
+    of a shift is at least `1 / k`. The six-term flood lives on `L = 12 B + 1` points, so hiding
+    `τ ≥ 1` to distance `2^-40` needs `2^40 ≤ 12 B + 1`; with correct rounding,
+    `4 (6 B + τ) < Δ ≤ Q5`, this forces `τ = 0` (`smudging_infeasible`). For the uniform
+    distribution on `[-B, B]` the distance of a shift by `t ≤ 2 B + 1` is exactly `t / (2 B + 1)`
+    (`uniform_shift_count`).
 -/
 
 namespace Hfhss
@@ -248,12 +256,27 @@ theorem fingerprint_tau_forgery_count (τ : Nat) (e : List E) (ξ : Fin τ → L
     (fun k _ _ hx hy =>
       fingerprint_key_unique F e (ξ k) j (c k) he (hj k) (by simpa using hx) (by simpa using hy))
 
-/-- **Tooth: the key must be unknown to the publisher.** Knowing `ξ`, the publisher hits any target
-    `c` of its choice by deviating in one coordinate with `ξ_0 ≠ 0`. -/
-theorem tooth_fingerprint_known_key (k c : E) (ks : List E) (hk : k ≠ F.zero) :
-    dot F [F.mul c (F.inv k)] (k :: ks) = c := by
-  show F.add (F.mul (F.mul c (F.inv k)) k) F.zero = c
-  rw [F.add_zero, F.mul_assoc, F.mul_comm (F.inv k) k, F.mul_inv_cancel k hk, F.mul_one]
+/-- **Tooth: the key must be unknown to the publisher.** A publisher that knows the key
+    `ξ = [k₀, k₁]` with `k₀ ≠ 0` deviates by `e = [k₁, -k₀]`. The deviation is nonzero at position `1`
+    (so it is the kind of deviation `fingerprint_forgery_le_one` bounds for an unknown key), its
+    fingerprint `e · ξ` is `0`, and the deviated row passes the peers' check for every honest
+    execution. -/
+theorem tooth_fingerprint_known_key (k₀ k₁ : E) (hk : k₀ ≠ F.zero) :
+    [k₁, F.neg k₀].getD 1 F.zero ≠ F.zero ∧ dot F [k₁, F.neg k₀] [k₀, k₁] = F.zero ∧
+    ∀ (a : E) (u m : List E) (hq hr : E), u.length = m.length → m.length = 2 →
+      F.add hq hr = dot F (honestRow F a u m) [k₀, k₁] →
+      checkResidual F (vadd F (honestRow F a u m) [k₁, F.neg k₀]) [k₀, k₁] hq hr = F.zero := by
+  have hdot : dot F [k₁, F.neg k₀] [k₀, k₁] = F.zero := by
+    show F.add (F.mul k₁ k₀) (F.add (F.mul (F.neg k₀) k₁) F.zero) = F.zero
+    rw [F.add_zero, F.neg_mul, F.mul_comm k₀ k₁, F.add_neg]
+  refine ⟨?_, hdot, fun a u m hq hr hu hm htag => ?_⟩
+  · show F.neg k₀ ≠ F.zero
+    intro h
+    have h' := F.add_neg k₀
+    rw [h, F.add_zero] at h'
+    exact hk h'
+  · rw [fingerprint_residual_indep F a u m [k₁, F.neg k₀] [k₀, k₁] hq hr hu (by simp [hm]) htag]
+    exact hdot
 
 end Field
 
@@ -282,6 +305,12 @@ theorem fingerprint_tau8_forgery_f229 (e : List (Fin 229)) (ξ : Fin 8 → List 
     `5` accepts and the key `6` does not. -/
 theorem tooth_fingerprint_discriminates :
     dot f229 [1] [5] = 5 ∧ dot f229 [1] [6] ≠ 5 := by
+  decide
+
+/-- **Known-key tooth over `GF(229)`**: for the key `ξ = [2, 3]` the deviation `e = [3, -2] = [3, 227]`
+    is nonzero and has fingerprint `0`. -/
+theorem tooth_fingerprint_known_key_f229 :
+    f229.neg 2 = 227 ∧ (227 : Fin 229) ≠ f229.zero ∧ dot f229 [3, 227] [2, 3] = f229.zero := by
   decide
 
 /-! ## 3. Reduction to a prime factor of `Q5` -/
@@ -366,8 +395,9 @@ theorem tooth_flood_out_of_bound (m : Int) :
 
 /-- **Tooth: a check on the decrypted value depends on the secret noise.** At `Δ = 1024`, `q = 256`
     with injected deviation `767 = 3 q - 1`, noise `0` rounds to `m` and noise `1` rounds to `m + 1`. A
-    verifier that inspects the decrypted value therefore accepts or rejects depending on the noise,
-    whereas the residual of `fingerprint_residual_indep` is the same in both executions. -/
+    verifier that inspects the decrypted value therefore accepts or rejects depending on the noise. The
+    fingerprint check does not: by `fingerprint_residual_same` its residual for a fixed deviation and
+    key is the same whatever the noise and secrets are. -/
 theorem postcheck_depends_on_noise (m : Int) :
     roundQ 1024 256 (1024 * m + 0 + 767) = m ∧ roundQ 1024 256 (1024 * m + 1 + 767) = m + 1 := by
   unfold roundQ
@@ -525,14 +555,18 @@ theorem wrap_decode_window (P w c : Nat) (hP : P < 442381631488) (hw : w ≤ 2) 
   unfold wrapY
   omega
 
-/-- The message window `P < Q5 / 2 + 2 Δ` with `Δ = 2^16` lies inside the decoding window. -/
-theorem wrap_decode_window_covers_plan : 385700385296 + 2 * 2 ^ 16 < 442381631488 := by decide
+/-- The message window `P < Q5 / 2 + 2 Δ` lies inside the decoding window for every `Δ ≤ 2^34`. -/
+theorem wrap_decode_window_covers_plan (Δ : Nat) (hΔ : Δ ≤ 2 ^ 34) :
+    385700385296 + 2 * Δ < 442381631488 := by
+  omega
 
-/-- **Tooth: the window is load-bearing.** At `P = 442381631488 < Q5`, `w = 0` and `c = 1` the decoded
-    count is `1`. -/
+example : 385700385296 + 2 * 2 ^ 16 < 442381631488 := wrap_decode_window_covers_plan _ (by decide)
+
+/-- **Tooth: the window is load-bearing.** The phase `P = 442381631488` is the first one outside the
+    window and is still below `Q5`. With `w = 0` and `c = 1` the decoded count `wrapY P 1 / 3` is `1`,
+    not `w = 0`. -/
 theorem tooth_wrap_decode_without_gap :
-    442381631488 ≤ 442381631488 ∧ 442381631488 < 771400770593 ∧
-    wrapY (442381631488 + 0 * 771400770593) 1 / 3 ≠ 0 := by
+    442381631488 < 771400770593 ∧ wrapY (442381631488 + 0 * 771400770593) 1 / 3 = 1 := by
   decide
 
 /-! ## 9. Checking the pair-known message components -/
@@ -595,15 +629,169 @@ theorem tooth_msg_check_without_range :
 
 /-! ## 10. Noise flooding cannot smudge inside `Q5` -/
 
-/-- **Smudging is infeasible.** Correct rounding needs `4 (6 B + τ) < Δ ≤ Q5` (six flood terms of
-    magnitude `B` and noise of magnitude `τ`, as in `flood_round_correct` with `q = Δ / 4`), and
-    statistical distance `≤ 2^-40` between the flooded noise and the flood alone needs
-    `2^40 τ ≤ B` (`uniform_shift_count`). Both hold only for `τ = 0`. -/
-theorem smudging_infeasible (B τ Δ : Nat) (h1 : 4 * (6 * B + τ) < Δ) (h2 : Δ ≤ 771400770593)
-    (h3 : 2 ^ 40 * τ ≤ B) : τ = 0 := by
+/-- `natSum n f = f 0 + … + f (n - 1)`. -/
+def natSum : Nat → (Nat → Nat) → Nat
+  | 0, _ => 0
+  | n + 1, f => natSum n f + f n
+
+/-- The weights `w` shifted by `t`: `x ↦ w (x - t)`, read as `0` for `x < t`. -/
+def shiftW (w : Nat → Nat) (t x : Nat) : Nat := if x < t then 0 else w (x - t)
+
+/-- `Σ_{x < N} (w x - w (x - t))` with truncated subtraction: the mass that the shift by `t` moves
+    off the points `x < N`. -/
+def shiftMoved (w : Nat → Nat) (t N : Nat) : Nat := natSum N (fun x => w x - shiftW w t x)
+
+/-- The mass moved by the shift by `t` of weights on `[0, L)`: `D(t) = Σ_{x < L + t} (w x - w (x - t))`.
+    For weights supported on `[0, L)` with total `S` it is `S` times the statistical distance between
+    the law `w / S` and its shift by `t`. -/
+def shiftMass (w : Nat → Nat) (L t : Nat) : Nat := shiftMoved w t (L + t)
+
+theorem natSum_le_natSum {f g : Nat → Nat} : ∀ n, (∀ x, x < n → f x ≤ g x) → natSum n f ≤ natSum n g
+  | 0, _ => Nat.le_refl _
+  | n + 1, h => Nat.add_le_add (natSum_le_natSum n (fun x hx => h x (by omega))) (h n (by omega))
+
+theorem natSum_add (f g : Nat → Nat) : ∀ n, natSum n (fun x => f x + g x) = natSum n f + natSum n g
+  | 0 => rfl
+  | n + 1 => by
+    show natSum n (fun x => f x + g x) + (f n + g n) = (natSum n f + f n) + (natSum n g + g n)
+    rw [natSum_add f g n]
+    omega
+
+theorem natSum_const_zero : ∀ n, natSum n (fun _ => 0) = 0
+  | 0 => rfl
+  | n + 1 => by show natSum n (fun _ => 0) + 0 = 0; rw [natSum_const_zero n]
+
+theorem natSum_mono (f : Nat → Nat) {m n : Nat} (h : m ≤ n) : natSum m f ≤ natSum n f := by
+  induction n with
+  | zero => have : m = 0 := by omega
+            subst this; exact Nat.le_refl _
+  | succ n ih =>
+    by_cases hm : m = n + 1
+    · subst hm; exact Nat.le_refl _
+    · exact Nat.le_trans (ih (by omega)) (Nat.le_add_right _ _)
+
+/-- Shifting a sequence right by `t` and summing over `x < N` is summing it over `x < N - t`. -/
+theorem natSum_shiftW (g : Nat → Nat) (t : Nat) : ∀ N, natSum N (shiftW g t) = natSum (N - t) g
+  | 0 => by simp [natSum]
+  | N + 1 => by
+    show natSum N (shiftW g t) + shiftW g t N = natSum (N + 1 - t) g
+    rw [natSum_shiftW g t N]
+    unfold shiftW
+    by_cases hN : N < t
+    · have h1 : N + 1 - t = 0 := by omega
+      have h2 : N - t = 0 := by omega
+      simp [hN, h1, h2]
+    · have h1 : N + 1 - t = (N - t) + 1 := by omega
+      simp [hN, h1, natSum]
+
+/-- Shifting by `j t` moves at most `j` times the mass that shifting by `t` moves (triangle inequality
+    along `0, t, 2 t, …, j t`). -/
+theorem shiftMoved_mul_le (w : Nat → Nat) (t N : Nat) :
+    ∀ j, shiftMoved w (j * t) N ≤ j * shiftMoved w t N
+  | 0 => by
+    have h : shiftMoved w (0 * t) N = natSum N (fun _ => 0) := by
+      unfold shiftMoved
+      congr 1
+      funext x
+      simp [shiftW]
+    rw [h, natSum_const_zero]
+    exact Nat.zero_le _
+  | j + 1 => by
+    have ih := shiftMoved_mul_le w t N j
+    have hpt : ∀ x, x < N → w x - shiftW w ((j + 1) * t) x
+        ≤ (w x - shiftW w t x) + shiftW (fun y => w y - shiftW w (j * t) y) t x := by
+      intro x _
+      unfold shiftW
+      by_cases hx : x < t
+      · have : x < (j + 1) * t := by rw [Nat.succ_mul]; omega
+        simp [hx, this]
+      · have hjt : (x < (j + 1) * t) ↔ (x - t < j * t) := by rw [Nat.succ_mul]; omega
+        have hsub : x - (j + 1) * t = x - t - j * t := by rw [Nat.succ_mul]; omega
+        simp only [hx, ite_false, hjt, hsub]
+        omega
+    calc shiftMoved w ((j + 1) * t) N
+        ≤ natSum N (fun x => (w x - shiftW w t x)
+            + shiftW (fun y => w y - shiftW w (j * t) y) t x) := natSum_le_natSum N hpt
+      _ = shiftMoved w t N + natSum (N - t) (fun y => w y - shiftW w (j * t) y) := by
+          rw [natSum_add, natSum_shiftW]; rfl
+      _ ≤ shiftMoved w t N + shiftMoved w (j * t) N :=
+          Nat.add_le_add_left (natSum_mono _ (Nat.sub_le N t)) _
+      _ ≤ shiftMoved w t N + j * shiftMoved w t N := Nat.add_le_add_left ih _
+      _ = (j + 1) * shiftMoved w t N := by rw [Nat.succ_mul, Nat.add_comm]
+
+/-- **Lower bound on the shift distance.** For weights `w` with `S = Σ_{x < L} w x` and any `k` with
+    `L ≤ k t`, `S ≤ k D(t)`: shifting `k` times by `t` moves all the mass off `[0, L)`, and each shift
+    moves at most `D(t)`. For a law supported on `[0, L)` the statistical distance between it and its
+    shift by `t` is therefore at least `1 / k`. -/
+theorem shift_tv_lower (w : Nat → Nat) (L t k : Nat) (hk : L ≤ k * t) :
+    natSum L w ≤ k * shiftMass w L t := by
+  have hall : natSum L w = natSum L (fun x => w x - shiftW w (k * t) x) := by
+    have : ∀ n, n ≤ L → natSum n w = natSum n (fun x => w x - shiftW w (k * t) x) := by
+      intro n
+      induction n with
+      | zero => intro; rfl
+      | succ n ih =>
+        intro hn
+        show natSum n w + w n = natSum n _ + (w n - shiftW w (k * t) n)
+        have : n < k * t := by omega
+        rw [ih (by omega)]
+        simp [shiftW, this]
+    exact this L (Nat.le_refl _)
+  rw [hall]
+  exact Nat.le_trans (natSum_mono _ (Nat.le_add_right L t)) (shiftMoved_mul_le w t (L + t) k)
+
+/-- `shift_tv_lower` at `k = ⌈L / t⌉ = (L + t - 1) / t`, for `t ≥ 1`. -/
+theorem shift_tv_lower_ceil (w : Nat → Nat) (L t : Nat) (ht : 1 ≤ t) :
+    natSum L w ≤ ((L + t - 1) / t) * shiftMass w L t := by
+  apply shift_tv_lower
+  have h1 := Nat.div_add_mod (L + t - 1) t
+  have h2 := Nat.mod_lt (L + t - 1) (by omega : 0 < t)
+  rw [Nat.mul_comm]
   omega
 
-example : smudging_infeasible 0 0 1 (by decide) (by decide) (by decide) = rfl := rfl
+/-- **Smudging is infeasible.** Let `w` be the weights of the flood law, on `[0, L)` with
+    `L = 12 B + 1` (the sum of six terms of magnitude at most `B`, offset by `6 B`), total `S > 0`.
+    Hiding the shift `τ` to statistical distance `2^-40` means `2^40 D(τ) ≤ S`; correct rounding needs
+    `4 (6 B + τ) < Δ ≤ Q5` (as in `flood_round_correct` with `q = Δ / 4`). Together these force `τ = 0`.
+    By `shift_tv_lower` with `k = L`, distance `2^-40` needs `2^40 ≤ 12 B + 1`, which rounding below
+    `Q5` excludes. The bound holds for every flood law, not only the uniform one of
+    `uniform_shift_count`. -/
+theorem smudging_infeasible (w : Nat → Nat) (B τ Δ : Nat) (hS : 0 < natSum (12 * B + 1) w)
+    (hhide : 2 ^ 40 * shiftMass w (12 * B + 1) τ ≤ natSum (12 * B + 1) w)
+    (h1 : 4 * (6 * B + τ) < Δ) (h2 : Δ ≤ 771400770593) : τ = 0 := by
+  by_cases hτ : τ = 0
+  · exact hτ
+  · exfalso
+    have hlow := shift_tv_lower w (12 * B + 1) τ (12 * B + 1)
+      (Nat.le_mul_of_pos_right _ (by omega))
+    have hD : 0 < shiftMass w (12 * B + 1) τ := by
+      apply Nat.pos_of_ne_zero
+      intro h0
+      rw [h0, Nat.mul_zero] at hlow
+      omega
+    have hk : 2 ^ 40 ≤ 12 * B + 1 :=
+      Nat.le_of_mul_le_mul_right (Nat.le_trans hhide hlow) hD
+    omega
+
+/-- The point mass at `0`. -/
+def pointMass (x : Nat) : Nat := if x = 0 then 1 else 0
+
+/-- The hypotheses of `smudging_infeasible` hold at `τ = 0` (point mass, `B = 0`, `Δ = 1`). -/
+example : smudging_infeasible pointMass 0 0 1 (by decide) (by decide) (by decide) (by decide) = rfl :=
+  rfl
+
+/-- At `τ = 1` and `B = 1` (`L = 13`) the uniform weights on `[0, 13)` move exactly one unit of mass
+    out of `13`, so the hiding hypothesis fails while the rounding hypotheses hold at `Δ = 100`. -/
+example : shiftMass (fun x => if x < 13 then 1 else 0) 13 1 = 1 ∧
+    natSum 13 (fun x => if x < 13 then 1 else 0) = 13 ∧
+    ¬ 2 ^ 40 * shiftMass (fun x => if x < 13 then 1 else 0) 13 1 ≤ 13 ∧
+    4 * (6 * 1 + 1) < 100 ∧ 100 ≤ 771400770593 := by
+  decide
+
+/-- With `τ = 1`, every flood law on `[0, 13)` with positive mass violates the hiding hypothesis at
+    `Δ = 100`. -/
+example (w : Nat → Nat) (hS : 0 < natSum 13 w) : ¬ 2 ^ 40 * shiftMass w 13 1 ≤ natSum 13 w :=
+  fun h => absurd (smudging_infeasible w 1 1 100 hS h (by decide) (by decide)) (by decide)
 
 theorem finCount_val_lt : ∀ (N t : Nat), t ≤ N → finCount N (fun i => decide (i.val < t)) = t
   | 0, t, h => by simp [finCount]; omega
@@ -652,6 +840,7 @@ example : finCount (2 * 2 + 1) (fun i =>
 #tooth_as tooth_fingerprint_known_key
 #tooth_as fingerprint_tau8_forgery_f229
 #tooth_as tooth_fingerprint_discriminates
+#tooth_as tooth_fingerprint_known_key_f229
 #tooth_as crt5_nonzero
 #tooth_as roundQ_eq_fdiv
 #tooth_as flood_round_correct
@@ -675,6 +864,8 @@ example : finCount (2 * 2 + 1) (fun i =>
 #tooth_as msg_component_check
 #tooth_as msg_components_sum
 #tooth_as tooth_msg_check_without_range
+#tooth_as shift_tv_lower
+#tooth_as shift_tv_lower_ceil
 #tooth_as smudging_infeasible
 #tooth_as finCount_val_lt
 #tooth_as uniform_shift_count
