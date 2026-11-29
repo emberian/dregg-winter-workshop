@@ -92,6 +92,7 @@ import Dsig.Compiler.MultiBackendPiop
 import Dsig.Compiler.PanCatenaWeld
 import Dsig.Compiler.RegionDescriptor.Compile
 import Dsig.Compiler.RegionDescriptor.WordCompile
+import Dsig.Compiler.RegionDescriptor.WordTeeth
 import Dsig.ZkStripe.CallTree
 import Dsig.ConcreteSecurity.Frac
 import Dsig.ConcreteSecurity.Counting
