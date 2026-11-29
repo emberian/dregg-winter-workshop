@@ -52,8 +52,18 @@ def thAxs (axs : List Ax) (defs : List DefTag) : List (List Term × Term) :=
 def AxOk (s : Store) (a : Ax) : Prop :=
   tmImage s a.concl ∧ ∀ h, h ∈ a.hyps → tmImage s h
 
+/-- Every type variable at a leaf or binder of the term satisfies `P`. -/
+def TyIn (P : String → Prop) (t : Term) : Prop :=
+  leafAll (fun _ _ ty => tyVarsAll P ty) (fun _ ty => tyVarsAll P ty) (tyVarsAll P) t
+
+/-- What `defineConst` checks about its right-hand side, on the erased term:
+it is closed and well typed, and its type variables are among its type's. -/
+def CdefWF (rhs : Term) : Prop :=
+  closedTm (eraseTm rhs) ∧ Nonempty (Wt [] (eraseTm rhs) (eraseTy rhs.typeOf)) ∧
+    ∀ P : String → Prop, tyVarsAll P (eraseTy rhs.typeOf) → TyIn P (eraseTm rhs)
+
 def DefOk (s : Store) : DefTag → Prop
-  | .cdef _ rhs => tmImage s rhs
+  | .cdef _ rhs => tmImage s rhs ∧ CdefWF rhs
   | .tdef _ _ _ _ pred => tmImage s pred
 
 structure ThmOk (s : Store) (th : Thm) : Prop where
@@ -64,7 +74,7 @@ structure ThmOk (s : Store) (th : Thm) : Prop where
   deriv : Deriv (thAxs th.axioms th.defs) (th.hyps.map eraseTm) (eraseTm th.concl)
 
 theorem DefOk.mono {s s' : Store} (h : Ext s s') : {d : DefTag} → DefOk s d → DefOk s' d
-  | .cdef _ _, hd => h.tm _ hd
+  | .cdef _ _, hd => ⟨h.tm _ hd.1, hd.2⟩
   | .tdef _ _ _ _ _, hd => h.tm _ hd
 
 theorem ThmOk.mono {s s' : Store} {th : Thm} (h : Ext s s') (ht : ThmOk s th) : ThmOk s' th :=
@@ -254,7 +264,7 @@ theorem defEq_eq {s : Store} (hs : StoreOk s) : {a b : DefTag} → DefOk s a →
     defEq a b = true → a = b
   | .cdef n r, .cdef n' r', ha, hb, h => by
     simp only [defEq, Bool.and_eq_true, beq_iff_eq] at h
-    rw [h.1, hs.inv.tmUniq r r' ha hb h.2]
+    rw [h.1, hs.inv.tmUniq r r' ha.1 hb.1 h.2]
   | .tdef n a r vs p, .tdef n' a' r' vs' p', ha, hb, h => by
     simp only [defEq, Bool.and_eq_true, beq_iff_eq] at h
     rw [h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, hs.inv.tmUniq p p' ha hb h.2]
