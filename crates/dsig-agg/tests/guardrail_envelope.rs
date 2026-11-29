@@ -77,7 +77,7 @@ fn sequential_turns_update_the_hidden_state() {
     // (26214 * 9000) >> 16 = 3599; then ((39322 * 3599) + 26214 * 30000) >> 16 = 14159; ...
     assert_eq!(state.ewma_fast_q16, 29295);
     assert_eq!(tier_of(provider.policy(), state.ewma_fast_q16), 1);
-    assert_eq!(provider.deposit(&state.deposit_key()).unwrap().slashed, false);
+    assert!(!provider.deposit(&state.deposit_key()).unwrap().slashed);
 }
 
 #[test]
