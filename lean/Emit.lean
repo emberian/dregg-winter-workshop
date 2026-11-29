@@ -9,28 +9,25 @@ open Dsig.Compiler.PanCatenaWeld (Region)
 
 /-! `panzk-emit [--check] OUTDIR FILE...`
 
-For every `crep-eval` vector in the files whose program and initial state are in the compiled
-fragment and whose crepLang evaluation ends normally, writes
+For every `crep-eval` and `pan-eval` vector in the files that `buildArtifact` or
+`buildPanArtifact` (`PanZk.Compile.Artifact`) accepts, writes the four files of the artifact:
 
-* `OUTDIR/<name>.dsig.cbor`: the canonical dCBOR of `compileDescriptor`, which is dsig's
-  `compileRegion` of the program's region;
+* `OUTDIR/<name>.dsig.cbor`: the canonical dCBOR of `compileDescriptor` (`panDescriptor`),
+  dsig's `compileRegion` of the program's region;
 * `OUTDIR/<name>.pin`: its pin, in hex;
-* `OUTDIR/<name>.wit`: a header line with the row, gate, input-bit and output-bit counts, then
-  the public column of `statementOf` and the committed columns of the honest witness, one
-  column per line;
-* `OUTDIR/<name>.ports`: for every input and output port word, the table, column and rows that
-  hold its 64 bits in the public column (`PanZk.Compile.PortMap`).
+* `OUTDIR/<name>.wit`: `witnessText`, a header line with the row, gate, input-bit and output-bit
+  counts, then the public column of `statementOf` (`panStatement`) and the committed columns of
+  the honest witness, one column per line;
+* `OUTDIR/<name>.ports`: `portsText`, for every input and output port word, the table, column
+  and rows that hold its 64 bits in the public column (`PanZk.Compile.PortMap`).
 
 With `--check` nothing is written: every file must already exist with exactly the bytes that
 would be written, otherwise the exit code is `1`.
 
-Every loop is unrolled to the initial clock, which is what `recognized_complete` needs. Vectors
-outside the fragment, and vectors whose evaluation does not end normally, are reported and
-skipped: for the latter `recognized_sound` says no witness exists.
-
-The public column printed is the list `statementOf` reads, and the committed columns are the
-lists dsig's `regionWitness` reads, so the file holds exactly the assignment that
-`compile_complete` proves satisfying. -/
+`buildArtifact_spec` and `buildPanArtifact_spec` prove that these are the objects the compiler's
+theorems are about, with every hypothesis of those theorems discharged, and that the honest
+witness satisfies the descriptor; `emitted_sound` and `emitted_pan_sound` say what a satisfying
+witness for the decoded bytes proves. Vectors the builders reject are reported and skipped. -/
 
 def fileName (name : String) : String :=
   name.map (fun ch => if ch.isAlphanum then ch else '_')
