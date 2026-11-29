@@ -36,3 +36,4 @@ import PanZk.Compile.FragmentSim
 import PanZk.Compile.Recognize
 import PanZk.Compile.Tooth
 import PanZk.Compile.FragmentSimMem
+import PanZk.Zkvm.Slice
