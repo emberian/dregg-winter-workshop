@@ -25,6 +25,7 @@ import PanZk.HolMeta.SelectModel
 import PanZk.HolMeta.Relabel
 import PanZk.HolMeta.LinkSem
 import PanZk.HolMeta.LinkChain
+import PanZk.HolMeta.LinkCheck
 import PanZk.HolMeta.Teeth
 import PanZk.HolMeta.Erase
 import PanZk.HolMeta.InstOf
