@@ -71,7 +71,7 @@ Honest: `cos(y, f64) = 0.99998`, about `11.5 s` per run on 2 threads per process
 | `k` | accepted |
 |---|---:|
 | 2 | 8/8 |
-| 3 | 3/8 |
+| 3 | 2/8 |
 | 4 | 0/8 |
 
 The decoder sees only noise plus shift, so this ramp is its acceptance as a function of the noise of that entry. The MPC truncations' probabilistic carries spread the boundary over about `Delta / 4`. The acceptance probability falls by about `4 / Delta` per unit of phase, so a deviation placed mid-ramp leaks a soft bias of order `8 sigma / Delta` between noise values `sigma` apart. That is small, but not zero. The fingerprint check removes it.
