@@ -186,4 +186,245 @@ theorem tmKey_inj {s : Store} (hs : StoreOk s) :
   · rw [hs.inv.tyUniq _ _ h₁.1 h₂.1 h.1, hs.inv.tmUniq _ _ h₁.2.1 h₂.2.1 h.2.1,
       hs.inv.tyUniq _ _ h₁.2.2 h₂.2.2 h.2.2]
 
+/-!
+## Interning
+-/
+
+theorem tyImage_insertTy {s : Store} {kind : TyKind} {t : HolType}
+    (h : tyImage (insertTy s kind) t) : t = HolType.mk s.tyCount kind ∨ tyImage s t := by
+  obtain ⟨k, hk⟩ := h
+  simp only [insertTy] at hk
+  rw [Std.HashMap.get?_insert] at hk
+  cases hbeq : tyKey kind == k
+  · simp [hbeq] at hk
+    exact Or.inr ⟨k, hk⟩
+  · simp [hbeq] at hk
+    exact Or.inl hk.symm
+
+theorem tmImage_insertTm {s : Store} {kind : TKind} {t : Term}
+    (h : tmImage (insertTm s kind) t) : t = Term.mk s.tmCount kind ∨ tmImage s t := by
+  obtain ⟨k, hk⟩ := h
+  simp only [insertTm] at hk
+  rw [Std.HashMap.get?_insert] at hk
+  cases hbeq : tmKey kind == k
+  · simp [hbeq] at hk
+    exact Or.inr ⟨k, hk⟩
+  · simp [hbeq] at hk
+    exact Or.inl hk.symm
+
+theorem ext_insertTy {s : Store} {kind : TyKind} (hg : s.tys.get? (tyKey kind) = none) :
+    Ext s (insertTy s kind) := by
+  refine ⟨fun _ h => h, ?_, rfl, rfl, rfl, rfl, rfl⟩
+  intro t ⟨k, hk⟩
+  refine ⟨k, ?_⟩
+  simp only [insertTy]
+  rw [Std.HashMap.get?_insert]
+  cases hbeq : tyKey kind == k
+  · simpa [hbeq] using hk
+  · rw [← eq_of_beq hbeq, hg] at hk
+    cases hk
+
+theorem ext_insertTm {s : Store} {kind : TKind} (hg : s.tms.get? (tmKey kind) = none) :
+    Ext s (insertTm s kind) := by
+  refine ⟨?_, fun _ h => h, rfl, rfl, rfl, rfl, rfl⟩
+  intro t ⟨k, hk⟩
+  refine ⟨k, ?_⟩
+  simp only [insertTm]
+  rw [Std.HashMap.get?_insert]
+  cases hbeq : tmKey kind == k
+  · simpa [hbeq] using hk
+  · rw [← eq_of_beq hbeq, hg] at hk
+    cases hk
+
+/-- Interning a type whose parts are interned returns a type of that kind. -/
+theorem internTy_rel {s s' : Store} {kind : TyKind} {r : HolType}
+    (hs : StoreOk s) (hk : TyNodeOk s kind) (h : internTy kind s = .ok r s') :
+    StoreOk s' ∧ Ext s s' ∧ tyImage s' r ∧ r.kind = kind := by
+  rw [internTy_step] at h
+  split at h
+  · rename_i found hg
+    cases h
+    have him : tyImage s r := ⟨_, hg⟩
+    exact ⟨hs, Ext.refl s, him,
+      tyKey_inj hs (hs.tyOk r him) hk (hs.inv.tyKeyOk _ _ hg)⟩
+  · rename_i hg
+    cases h
+    have hext := ext_insertTy (kind := kind) hg
+    refine ⟨⟨insertTy_inv s hs.inv kind, ?_, ?_⟩, hext, ?_, rfl⟩
+    · intro t ht
+      exact TmNodeOk.mono hext (hs.tmOk t ht)
+    · intro t ht
+      cases tyImage_insertTy ht with
+      | inl h => rw [h]; exact TyNodeOk.mono hext hk
+      | inr h => exact TyNodeOk.mono hext (hs.tyOk t h)
+    · refine ⟨tyKey kind, ?_⟩
+      simp [insertTy]
+
+/-- Interning a term whose parts are interned returns a term of that kind. -/
+theorem internTm_rel {s s' : Store} {kind : TKind} {r : Term}
+    (hs : StoreOk s) (hk : TmNodeOk s kind) (h : internTm kind s = .ok r s') :
+    StoreOk s' ∧ Ext s s' ∧ tmImage s' r ∧ r.kind = kind := by
+  rw [internTm_step] at h
+  split at h
+  · rename_i found hg
+    cases h
+    have him : tmImage s r := ⟨_, hg⟩
+    exact ⟨hs, Ext.refl s, him,
+      tmKey_inj hs (hs.tmOk r him) hk (hs.inv.tmKeyOk _ _ hg)⟩
+  · rename_i hg
+    cases h
+    have hext := ext_insertTm (kind := kind) hg
+    refine ⟨⟨insertTm_inv s hs.inv kind, ?_, ?_⟩, hext, ?_, rfl⟩
+    · intro t ht
+      cases tmImage_insertTm ht with
+      | inl h => rw [h]; exact TmNodeOk.mono hext hk
+      | inr h => exact TmNodeOk.mono hext (hs.tmOk t h)
+    · intro t ht
+      exact TyNodeOk.mono hext (hs.tyOk t ht)
+    · refine ⟨tmKey kind, ?_⟩
+      simp [insertTm]
+
+@[spec]
+theorem internTy_spec (kind : TyKind) (s₀ : Store) :
+    ⦃fun s => ⌜s = s₀ ∧ StoreOk s ∧ TyNodeOk s kind⌝⦄ internTy kind
+    ⦃⇓? r s' => ⌜StoreOk s' ∧ Ext s₀ s' ∧ tyImage s' r ∧ r.kind = kind⌝⦄ :=
+  triple_of_rel fun _ _ _ ⟨h0, hs, hk⟩ h => h0 ▸ internTy_rel hs hk h
+
+@[spec]
+theorem internTm_spec (kind : TKind) (s₀ : Store) :
+    ⦃fun s => ⌜s = s₀ ∧ StoreOk s ∧ TmNodeOk s kind⌝⦄ internTm kind
+    ⦃⇓? r s' => ⌜StoreOk s' ∧ Ext s₀ s' ∧ tmImage s' r ∧ r.kind = kind⌝⦄ :=
+  triple_of_rel fun _ _ _ ⟨h0, hs, hk⟩ h => h0 ▸ internTm_rel hs hk h
+
+/-!
+## Interned terms are canonical
+
+Two interned terms with the same erasure are the same term. Their parts are
+interned and erase alike, so by induction the parts are equal, the two nodes
+have one key, and the store holds one term per key.
+-/
+
+theorem tm_of_kind {s : Store} (hs : StoreOk s) {t₁ t₂ : Term}
+    (h₁ : tmImage s t₁) (h₂ : tmImage s t₂) (hk : t₁.kind = t₂.kind) : t₁ = t₂ := by
+  obtain ⟨k₁, hk₁⟩ := h₁
+  obtain ⟨k₂, hk₂⟩ := h₂
+  have e₁ := hs.inv.tmKeyOk _ _ hk₁
+  have e₂ := hs.inv.tmKeyOk _ _ hk₂
+  rw [hk, e₂] at e₁
+  rw [e₁] at hk₂
+  exact Option.some.inj (hk₁.symm.trans hk₂)
+
+theorem ty_of_kind {s : Store} (hs : StoreOk s) {t₁ t₂ : HolType}
+    (h₁ : tyImage s t₁) (h₂ : tyImage s t₂) (hk : t₁.kind = t₂.kind) : t₁ = t₂ := by
+  obtain ⟨k₁, hk₁⟩ := h₁
+  obtain ⟨k₂, hk₂⟩ := h₂
+  have e₁ := hs.inv.tyKeyOk _ _ hk₁
+  have e₂ := hs.inv.tyKeyOk _ _ hk₂
+  rw [hk, e₂] at e₁
+  rw [e₁] at hk₂
+  exact Option.some.inj (hk₁.symm.trans hk₂)
+
+theorem erase_inj_aux {s : Store} (hs : StoreOk s) : ∀ N : Nat,
+    (∀ t₁ t₂ : Term, sizeOf t₁ ≤ N → tmImage s t₁ → tmImage s t₂ →
+      eraseTm t₁ = eraseTm t₂ → t₁ = t₂) ∧
+    (∀ t₁ t₂ : HolType, sizeOf t₁ ≤ N → tyImage s t₁ → tyImage s t₂ →
+      eraseTy t₁ = eraseTy t₂ → t₁ = t₂) ∧
+    (∀ p q : TyProv, sizeOf p ≤ N → TyProvOk s p → TyProvOk s q →
+      eraseTyProv p = eraseTyProv q → p = q) ∧
+    (∀ p q : CProv, sizeOf p ≤ N → CProvOk s p → CProvOk s q →
+      eraseCProv p = eraseCProv q → p = q) ∧
+    (∀ as bs : List HolType, sizeOf as ≤ N → (∀ a, a ∈ as → tyImage s a) →
+      (∀ b, b ∈ bs → tyImage s b) → eraseTyList as = eraseTyList bs → as = bs) := by
+  intro N
+  induction N with
+  | zero =>
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    · intro t₁ _ h
+      cases t₁
+      simp at h
+    · intro t₁ _ h
+      cases t₁
+      simp at h
+    · intro p _ h
+      cases p <;> simp at h
+    · intro p _ h
+      cases p <;> simp at h
+    · intro as _ h
+      cases as <;> simp at h
+  | succ N ih =>
+    obtain ⟨ihTm, ihTy, ihTP, ihCP, ihL⟩ := ih
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    · intro t₁ t₂ hsz h₁ h₂ he
+      apply tm_of_kind hs h₁ h₂
+      have n₁ := hs.tmOk t₁ h₁
+      have n₂ := hs.tmOk t₂ h₂
+      obtain ⟨i₁, k₁⟩ := t₁
+      obtain ⟨i₂, k₂⟩ := t₂
+      simp only [Term.kind] at n₁ n₂ ⊢
+      simp only [eraseTm, Term.mk.injEq, true_and] at he
+      cases k₁ <;> cases k₂ <;>
+        simp only [eraseTKind, TKind.const.injEq, TKind.fvar.injEq, TKind.bvar.injEq,
+          TKind.app.injEq, TKind.abs.injEq, reduceCtorEq] at he
+      · simp only [Term.mk.sizeOf_spec, TKind.const.sizeOf_spec] at hsz
+        rw [he.1, ihCP _ _ (by omega) n₁.1 n₂.1 he.2.1, ihTy _ _ (by omega) n₁.2 n₂.2 he.2.2]
+      · simp only [Term.mk.sizeOf_spec, TKind.fvar.sizeOf_spec] at hsz
+        rw [he.1, ihTy _ _ (by omega) n₁ n₂ he.2]
+      · simp only [Term.mk.sizeOf_spec, TKind.bvar.sizeOf_spec] at hsz
+        rw [he.1, ihTy _ _ (by omega) n₁ n₂ he.2]
+      · simp only [Term.mk.sizeOf_spec, TKind.app.sizeOf_spec] at hsz
+        rw [ihTm _ _ (by omega) n₁.1 n₂.1 he.1, ihTm _ _ (by omega) n₁.2.1 n₂.2.1 he.2.1,
+          ihTy _ _ (by omega) n₁.2.2 n₂.2.2 he.2.2]
+      · simp only [Term.mk.sizeOf_spec, TKind.abs.sizeOf_spec] at hsz
+        rw [ihTy _ _ (by omega) n₁.1 n₂.1 he.1, ihTm _ _ (by omega) n₁.2.1 n₂.2.1 he.2.1,
+          ihTy _ _ (by omega) n₁.2.2 n₂.2.2 he.2.2]
+    · intro t₁ t₂ hsz h₁ h₂ he
+      apply ty_of_kind hs h₁ h₂
+      have n₁ := hs.tyOk t₁ h₁
+      have n₂ := hs.tyOk t₂ h₂
+      obtain ⟨i₁, k₁⟩ := t₁
+      obtain ⟨i₂, k₂⟩ := t₂
+      simp only [HolType.kind] at n₁ n₂ ⊢
+      simp only [eraseTy, HolType.mk.injEq, true_and] at he
+      cases k₁ <;> cases k₂ <;>
+        simp only [eraseTyKind, TyKind.var.injEq, TyKind.op.injEq, reduceCtorEq] at he
+      · rw [he]
+      · simp only [HolType.mk.sizeOf_spec, TyKind.op.sizeOf_spec] at hsz
+        rw [he.1, ihTP _ _ (by omega) n₁.1 n₂.1 he.2.1, ihL _ _ (by omega) n₁.2 n₂.2 he.2.2]
+    · intro p q hsz hp hq he
+      cases p <;> cases q <;>
+        simp only [eraseTyProv, TyProv.def.injEq, reduceCtorEq] at he
+      · rfl
+      · simp only [TyProv.def.sizeOf_spec] at hsz
+        rw [ihTm _ _ (by omega) hp hq he.1, he.2]
+    · intro p q hsz hp hq he
+      cases p <;> cases q <;>
+        simp only [eraseCProv, CProv.def.injEq, CProv.abs.injEq, CProv.rep.injEq,
+          reduceCtorEq] at he
+      · rfl
+      · simp only [CProv.def.sizeOf_spec] at hsz
+        rw [ihTm _ _ (by omega) hp hq he]
+      · simp only [CProv.abs.sizeOf_spec] at hsz
+        rw [he.1, ihTP _ _ (by omega) hp hq he.2]
+      · simp only [CProv.rep.sizeOf_spec] at hsz
+        rw [he.1, ihTP _ _ (by omega) hp hq he.2]
+    · intro as bs hsz ha hb he
+      cases as <;> cases bs <;>
+        simp only [eraseTyList, List.cons.injEq, reduceCtorEq] at he
+      · rfl
+      · rename_i a as b bs
+        simp only [List.cons.sizeOf_spec] at hsz
+        rw [ihTy a b (by omega) (ha a List.mem_cons_self) (hb b List.mem_cons_self) he.1,
+          ihL as bs (by omega) (fun x hx => ha x (List.mem_cons_of_mem _ hx))
+            (fun x hx => hb x (List.mem_cons_of_mem _ hx)) he.2]
+
+/-- Interned terms that erase alike are equal. -/
+theorem eraseTm_inj {s : Store} (hs : StoreOk s) {t₁ t₂ : Term}
+    (h₁ : tmImage s t₁) (h₂ : tmImage s t₂) (he : eraseTm t₁ = eraseTm t₂) : t₁ = t₂ :=
+  (erase_inj_aux hs (sizeOf t₁)).1 t₁ t₂ (Nat.le_refl _) h₁ h₂ he
+
+/-- Interned types that erase alike are equal. -/
+theorem eraseTy_inj {s : Store} (hs : StoreOk s) {t₁ t₂ : HolType}
+    (h₁ : tyImage s t₁) (h₂ : tyImage s t₂) (he : eraseTy t₁ = eraseTy t₂) : t₁ = t₂ :=
+  (erase_inj_aux hs (sizeOf t₁)).2.1 t₁ t₂ (Nat.le_refl _) h₁ h₂ he
+
 end PanZk.HolMeta
