@@ -32,7 +32,8 @@ pub struct Columns {
     pub gates: usize,
     /// Rows `0 .. inputs` are the public input bits.
     pub inputs: usize,
-    /// Rows `gates - outputs .. gates` are the public output bits; the last is `ok`.
+    /// Rows `gates - outputs .. gates` are the public output bits, 64 per word: the variables, the
+    /// cells, the clock, and last the word of `ok`.
     pub outputs: usize,
     pub public: Vec<u64>,
     /// One vector per name in [`COMMITTED`].
