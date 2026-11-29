@@ -83,6 +83,7 @@ import Dsig.Emit.P256EcdsaDescriptor
 import Dsig.Emit.P256EcdsaSound
 import Dsig.Emit.MlDsa65Descriptor
 import Dsig.Emit.MlDsa65Sound
+import Dsig.Emit.MlDsa65Teeth
 import Dsig.Emit.MlDsa.Kat
 import Dsig.Emit.Relations
 import Dsig.Emit.WotsMerkleWiring
