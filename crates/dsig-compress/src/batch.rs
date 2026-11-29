@@ -240,7 +240,7 @@ mod tests {
     }
 
     /// A verifier that skipped the final check `claim == value * W~(r)` would accept each of
-    /// these; so would one that did not bind the claims before drawing `gamma`.
+    /// these.
     #[test]
     fn tooth_false_claims_and_tampered_rounds_are_rejected() {
         let n = 10;
@@ -278,5 +278,31 @@ mod tests {
         short.rounds.pop();
         assert_eq!(check(&claims, &short), Err(BatchError::Shape));
         assert_eq!(check(&[], &proof), Err(BatchError::Shape));
+    }
+
+    /// Two false values chosen to cancel under the honest statement's `gamma`: `v_0 += gamma d`
+    /// and `v_1 += d` leave `v_0 + gamma v_1` unchanged in characteristic 2. A verifier that drew
+    /// `gamma` without absorbing the claimed values would accept the honest proof for them. Here
+    /// the changed values change `gamma`, the cancellation is lost, and the proof is rejected.
+    #[test]
+    fn tooth_values_that_cancel_under_an_unbound_gamma_are_rejected() {
+        let n = 10;
+        let words = table(n, 78);
+        let claims = claims_on(&words, n, 3);
+        let (proof, _) = prove_batch(&words, &claims, &mut BinTranscript::new(b"batch-test")).unwrap();
+        let coef = bind_claims(&mut BinTranscript::new(b"batch-test"), n, &claims);
+        let gamma = coef[1];
+        let d = claims[2].1 ^ BinExt::ONE;
+        assert_ne!(d, BinExt::ZERO);
+        let mut bad = claims.clone();
+        bad[0].1 ^= gamma * d;
+        bad[1].1 ^= d;
+        // Under the honest coefficients the batched sums agree, so every later check would pass.
+        let sum = |cs: &[BinClaim]| cs.iter().zip(&coef).fold(BinExt::ZERO, |acc, ((_, v), c)| acc ^ (*c * *v));
+        assert_eq!(sum(&bad), sum(&claims));
+        assert!(bad[0].1 != claims[0].1 && bad[1].1 != claims[1].1);
+        // With the values bound, the verifier's coefficients differ and it rejects.
+        assert_ne!(bind_claims(&mut BinTranscript::new(b"batch-test"), n, &bad), coef);
+        assert_eq!(verify_batch(&bad, &proof, &mut BinTranscript::new(b"batch-test")), Err(BatchError::FinalCheck));
     }
 }
