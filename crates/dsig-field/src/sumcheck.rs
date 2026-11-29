@@ -96,7 +96,6 @@ pub fn multivariate_message<F: Field>(
 ) -> Vec<F> {
     assert!(degree >= 1 && !tables.is_empty());
     let k = tables.len();
-    let nodes: Vec<F> = (0..=degree).map(|x| F::domain_node(x as u64)).collect();
     par::fold_range(
         tables[0].len() / 2,
         512,
@@ -110,7 +109,7 @@ pub fn multivariate_message<F: Field>(
             acc[0] += f(&lo);
             for x in 2..=degree {
                 for i in 0..k {
-                    cur[i] = if F::INTEGER_NODES { cur[i] + diff[i] } else { lo[i] + nodes[x] * diff[i] };
+                    cur[i] = if F::INTEGER_NODES { cur[i] + diff[i] } else { lo[i] + diff[i].mul_node(x as u64) };
                 }
                 acc[x - 1] += f(&cur);
             }
@@ -167,7 +166,6 @@ pub fn line_round_evals<F: Field>(
 pub fn product_message<F: Field>(factors: &[Vec<F>], degree: usize) -> Vec<F> {
     assert!(!factors.is_empty() && degree >= factors.len().max(1));
     assert!(degree < MAX_DEGREE, "product degree exceeds MAX_DEGREE");
-    let nodes: Vec<F> = (0..=degree).map(|x| F::domain_node(x as u64)).collect();
     par::fold_range(
         factors[0].len() / 2,
         1 << 12,
@@ -180,7 +178,7 @@ pub fn product_message<F: Field>(factors: &[Vec<F>], degree: usize) -> Vec<F> {
                 prods[0] *= lo;
                 let mut cur = hi;
                 for x in 2..=degree {
-                    cur = if F::INTEGER_NODES { cur + diff } else { lo + nodes[x] * diff };
+                    cur = if F::INTEGER_NODES { cur + diff } else { lo + diff.mul_node(x as u64) };
                     prods[x - 1] *= cur;
                 }
             }

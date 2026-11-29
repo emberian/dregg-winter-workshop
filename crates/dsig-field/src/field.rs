@@ -56,6 +56,13 @@ pub trait Field:
     /// set it; in characteristic two `domain_node(2) + ONE != domain_node(3)` fails at once.
     const INTEGER_NODES: bool = false;
 
+    /// `self * domain_node(i)`. A field whose nodes lie in a subfield overrides it with the
+    /// cheaper subfield product (`BinExt` multiplies by a `GF(2^64)` scalar).
+    #[inline(always)]
+    fn mul_node(self, i: u64) -> Self {
+        self * Self::domain_node(i)
+    }
+
     /// Append the canonical little-endian byte representation of `self` to `out`.
     fn append_bytes(&self, out: &mut Vec<u8>);
 }
