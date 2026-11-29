@@ -26,6 +26,11 @@ import Dsig.Automata.Compositional
 import Dsig.Automata.DcborTreeAut
 import Dsig.Category.OpenPiop
 import Dsig.Category.HypergraphOptic
+import Dsig.Hypergraph.Ir
+import Dsig.Hypergraph.Net
+import Dsig.Hypergraph.Terms
+import Dsig.Hypergraph.Encode
+import Dsig.Hypergraph.Fixtures
 import Dsig.Datalog.StratifiedCalm
 import Dsig.Datalog.SccStratification
 import Dsig.Policy.SurfaceRoundtrip
@@ -37,6 +42,7 @@ import Dsig.Crypto.StraightLineExtractor
 import Dsig.Crypto.AkitaLatticePcs
 import Dsig.Crypto.HalfDimRingSwitch
 import Dsig.Crypto.BitzMaskedRound
+import Dsig.Crypto.ZkSumcheckChar2
 import Dsig.Crypto.OuterWrap
 import Dsig.Attacks.PaperAttacksAndDefenses
 import Dsig.Ir.LogUpBridge
