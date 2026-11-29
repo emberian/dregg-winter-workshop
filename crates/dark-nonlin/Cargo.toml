@@ -14,3 +14,7 @@ path = "src/bin/bench_dark_nonlin.rs"
 [[bin]]
 name = "bench_vec_spline"
 path = "src/bin/bench_vec_spline.rs"
+
+[[bin]]
+name = "bench_dpf_dkg3"
+path = "src/bin/bench_dpf_dkg3.rs"

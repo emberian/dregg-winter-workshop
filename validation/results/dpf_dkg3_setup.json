@@ -1,0 +1,10 @@
+{
+  "benchmark": "bench_dpf_dkg3",
+  "what": "setup of one vector-payload DPF spline correlation (mask shares, point, payload, VdpfKey pair): rotating dealer vs dealer-free 3-custodian generation; keys are byte-identical, so the online gate is unchanged",
+  "transport": "three threads, in-process channels; no network latency in the dealer-free wall time",
+  "aes_backend": "Aarch64Neon",
+  "rows": [
+    {"table": "quad256", "k_bits": 8, "frac_bits": 14, "payload_len": 3, "gates": 4096, "dealer_keygen_us_per_gate": 0.933, "dealer_offline_bytes_per_gate": 552, "dealer_free_wall_us_per_gate": 24.239, "dealer_free_helper_bytes_per_gate": 1312.0, "dealer_free_evaluator_bytes_per_gate": 1610.8, "dealer_free_evaluator_rounds_per_batch": 17, "online_eval_full_us_per_gate_per_evaluator": 3.751},
+    {"table": "exp4096", "k_bits": 12, "frac_bits": 10, "payload_len": 3, "gates": 1024, "dealer_keygen_us_per_gate": 1.108, "dealer_offline_bytes_per_gate": 680, "dealer_free_wall_us_per_gate": 152.927, "dealer_free_helper_bytes_per_gate": 1408.0, "dealer_free_evaluator_bytes_per_gate": 2011.8, "dealer_free_evaluator_rounds_per_batch": 25, "online_eval_full_us_per_gate_per_evaluator": 62.565}
+  ]
+}
