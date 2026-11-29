@@ -70,11 +70,15 @@ impl Pcg {
 
     /// `len` entries of the vector `(call, tag)`: both components, chunked over `RING_N`-slot expansions.
     fn expand(&self, call: u64, tag: u64, len: usize) -> Rep {
-        // Batch index from the call (GGM depth 20), label from the tag and the chunk.
+        // Batch index from the low 20 bits of the call (GGM depth 20); the label carries the call's high bits, the
+        // vector tag and the chunk, so no two (call, tag, chunk) share an expansion (review finding: the batch alone
+        // wrapped after 2^20 calls and would have reused masks).
         let b = call & ((1u64 << 20) - 1);
+        let (hi, chunks) = (call >> 20, len.div_ceil(RING_N));
+        assert!(tag < 1 << 8 && hi < 1 << 24 && (chunks as u64) < 1 << 32, "PCG label fields overflow");
         let one = |k: &PairKey| -> Vec<u64> {
             let seed = k.batch_seed(b).expect("PCG batch already punctured");
-            (0..len.div_ceil(RING_N)).flat_map(|ch| self.pp.expand(&seed, (tag << 32) | ch as u64)).take(len).collect()
+            (0..chunks).flat_map(|ch| self.pp.expand(&seed, (tag << 56) | (hi << 32) | ch as u64)).take(len).collect()
         };
         Rep { own: one(&self.own), prev: one(&self.prev) }
     }
@@ -211,5 +215,25 @@ impl Party {
         }
         let _ = b;
         Some(PairCorr { y, my, prods: out })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review finding: the PCG batch is the call mod 2^20, so the label must carry the call's high bits. Two calls
+    /// 2^20 apart expand different masks (with the batch-only labelling they were identical); the same call
+    /// reproduces, and the two components of one custodian differ.
+    #[test]
+    fn calls_2pow20_apart_do_not_share_masks() {
+        let pair = [[1u8; 32], [2u8; 32], [3u8; 32]];
+        let pcg = Pcg::new(0, &pair);
+        let n = 100;
+        let (a, b, a2) = (pcg.expand(5, 1, n), pcg.expand(5 + (1 << 20), 1, n), pcg.expand(5, 1, n));
+        assert_eq!((&a.own, &a.prev), (&a2.own, &a2.prev));
+        assert_ne!(a.own, b.own);
+        assert_ne!(a.prev, b.prev);
+        assert_ne!(a.own, a.prev);
     }
 }
