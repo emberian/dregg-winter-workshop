@@ -1,7 +1,22 @@
-import Dsig.Emit.Aes128GcmDescriptor
-import Dsig.Ir.IntReflect
+import Dsig.Emit.Aes128GcmRows
 
-/-! # Soundness of the AES-128-GCM descriptor -/
+/-! # Soundness of the AES-128-GCM descriptor
+
+`aes128GcmDescriptor_sound`: an assignment satisfying `aes128GcmDescriptor m` whose public
+columns hold `iv`, the GHASH input of `(aad, ct)` and `tag` certifies a 16-byte key `K` with
+`aes128GcmTag K iv aad ct = tag`, the tag of the specification in
+`Dsig.Emit.Aes128GcmDescriptor`. `aes128GcmDescriptor_sound_open` states the same as successful
+authenticated decryption.
+
+The key is the round key on row `0` of `aes`. Induction over the rows `1 .. 10` of `aes` gives
+round key `r` and the two cipher states after round `r` (`rounds`); induction over the blocks and
+the 128 steps of each block of `gh` gives the pair `(Z_j, V_j)` of Algorithm 1 and the GHASH
+value `Y_i` (`gh_all`). The tag row combines the last GHASH value and `E_K(J0)`.
+
+Public columns: `IvEncoded`, `XbEncoded`, `TagEncoded` (in `Dsig.Emit.Aes128GcmRows`). Row
+indices stay below `2^27` for `m ≤ 2^20`, packed bytes below `2^8`, and every gate polynomial
+takes values in `[-2^9, 2^9]` on bits, so each field equation is an equation over `ℤ`.
+-/
 
 namespace Dsig.Emit.Aes128Gcm
 
@@ -9,195 +24,348 @@ open Dsig.Piop Dsig.Ir Dsig.Ir.IntReflect Dsig.Emit.RealCrypto
 
 set_option autoImplicit false
 
-/-! ## Bits and bytes -/
+/-! ## Byte bounds and small identities -/
 
-/-- A bit as an integer. -/
-def bi (b : Bool) : Int := (b.toNat : Int)
+theorem rcon_lt : ∀ r, rcon r < 256
+  | 0 => by decide
+  | _ + 1 => xtime_lt _
 
-theorem bi_cases (b : Bool) : bi b = 0 ∨ bi b = 1 := by cases b <;> decide
+theorem getD_lt_of_mem {l : List Nat} (h : ∀ b ∈ l, b < 256) (i : Nat) : l.getD i 0 < 256 := by
+  rw [List.getD_eq_getElem?_getD]
+  cases hx : l[i]? with
+  | none => decide
+  | some x => exact h x (List.mem_of_getElem? hx)
 
-theorem bi_inj {a b : Bool} (h : bi a = bi b) : a = b := by
-  cases a <;> cases b <;> first | rfl | (exact absurd h (by decide))
+theorem mkBlock_mem_lt {f : Nat → Nat} (h : ∀ i < 16, f i < 256) : ∀ b ∈ mkBlock f, b < 256 := by
+  intro b hb
+  obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hb
+  exact h i (List.mem_range.mp hi)
 
-theorem eq_bi {z : Int} (h : z = 0 ∨ z = 1) : z = bi (decide (z = 1)) := by
-  rcases h with h | h <;> subst h <;> decide
+theorem colPos_zero (i : Nat) : colPos i 0 = i := by unfold colPos; omega
 
-def xorAll : List Bool → Bool
-  | [] => false
-  | b :: bs => b ^^ xorAll bs
+theorem aesRound_length (last : Bool) (s k : List Nat) : (aesRound last s k).length = 16 :=
+  mkBlock_length _
 
-theorem range8 : List.range 8 = [0, 1, 2, 3, 4, 5, 6, 7] := by decide
+theorem mix_bit_core : ∀ t < 8, ∀ p0 q0 p1 q1 x1 x2 x3 kk : Bool,
+    xorAll ([x1, x2, x3, kk] ++ (if t = 0 then [] else [xorAll [p0, p1]]) ++
+      (if t = 0 ∨ t = 1 ∨ t = 3 ∨ t = 4 then [xorAll [q0, q1]] else [])) =
+    ((((((t != 0 && p0) ^^ (q0 && (t == 0 || t == 1 || t == 3 || t == 4))) ^^
+      (((t != 0 && p1) ^^ (q1 && (t == 0 || t == 1 || t == 3 || t == 4))) ^^ x1)) ^^ x2) ^^ x3) ^^ kk) := by
+  decide +kernel
 
-theorem byteVal_eq (f : Nat → Bool) :
-    byteVal f = (f 0).toNat + 2 * (f 1).toNat + 4 * (f 2).toNat + 8 * (f 3).toNat +
-      16 * (f 4).toNat + 32 * (f 5).toNat + 64 * (f 6).toNat + 128 * (f 7).toNat := by
-  simp only [byteVal, range8, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil]
-  omega
+theorem ctr_bits : ∀ i < 16, 12 ≤ i → ∀ t < 8,
+    ((1 >>> (8 * (15 - i))) % 256).testBit t = (i == 15 && t == 0) := by decide
 
-theorem byteVal_lt (f : Nat → Bool) : byteVal f < 256 := by
-  rw [byteVal_eq]
-  have h := fun t => Bool.toNat_le (f t)
-  have := h 0; have := h 1; have := h 2; have := h 3; have := h 4; have := h 5; have := h 6
-  have := h 7
-  omega
+theorem j0_getD (iv : List Nat) (i : Nat) (hi : i < 16) :
+    (j0 iv).getD i 0 = if i < 12 then iv.getD i 0 else (1 >>> (8 * (15 - i))) % 256 := by
+  unfold j0 ctrBlock
+  exact mkBlock_getD _ i hi
 
-theorem testBit_byteVal (f : Nat → Bool) (t : Nat) (ht : t < 8) : (byteVal f).testBit t = f t := by
-  rw [byteVal_eq]
-  have key : ∀ x0 x1 x2 x3 x4 x5 x6 x7 : Bool,
-      ∀ t < 8, (x0.toNat + 2 * x1.toNat + 4 * x2.toNat + 8 * x3.toNat + 16 * x4.toNat +
-        32 * x5.toNat + 64 * x6.toNat + 128 * x7.toNat).testBit t =
-        [x0, x1, x2, x3, x4, x5, x6, x7].getD t false := by decide +kernel
-  rw [key (f 0) (f 1) (f 2) (f 3) (f 4) (f 5) (f 6) (f 7) t ht]
-  have : t = 0 ∨ t = 1 ∨ t = 2 ∨ t = 3 ∨ t = 4 ∨ t = 5 ∨ t = 6 ∨ t = 7 := by omega
-  rcases this with h | h | h | h | h | h | h | h <;> subst h <;> rfl
-
-theorem byteVal_testBit : ∀ x < 256, byteVal x.testBit = x := by decide +kernel
-
-/-- The weighted sum of eight integers. -/
-def byteZ (z : Nat → Int) : Int :=
-  z 0 + 2 * z 1 + 4 * z 2 + 8 * z 3 + 16 * z 4 + 32 * z 5 + 64 * z 6 + 128 * z 7
-
-theorem byteZ_bi (f : Nat → Bool) : byteZ (fun t => bi (f t)) = (byteVal f : Int) := by
-  simp only [byteZ, bi, byteVal_eq]
-  omega
-
-theorem byteZ_congr {z z' : Nat → Int} (h : ∀ t < 8, z t = z' t) : byteZ z = byteZ z' := by
-  simp only [byteZ, h 0 (by decide), h 1 (by decide), h 2 (by decide), h 3 (by decide),
-    h 4 (by decide), h 5 (by decide), h 6 (by decide), h 7 (by decide)]
-
-/-- Bits that pack to the byte `x` are the bits of `x`. -/
-theorem bits_of_byte {z : Nat → Int} {x : Nat} (hz : ∀ t < 8, z t = 0 ∨ z t = 1) (hx : x < 256)
-    (h : byteZ z = (x : Int)) : ∀ t < 8, z t = bi (x.testBit t) := by
-  have e : byteZ z = byteZ (fun t => bi (decide (z t = 1))) := byteZ_congr fun t ht => eq_bi (hz t ht)
-  rw [e, byteZ_bi] at h
-  have hx' : byteVal (fun t => decide (z t = 1)) = x := Int.ofNat.inj h
-  intro t ht
-  rw [eq_bi (hz t ht), ← hx', testBit_byteVal _ t ht]
-
-theorem byte_of_bits {z : Nat → Int} {f : Nat → Bool} (hz : ∀ t < 8, z t = bi (f t)) :
-    byteZ z = (byteVal f : Int) := by
-  rw [byteZ_congr hz, byteZ_bi]
-
-/-! ## Integer evaluation of the expression helpers -/
-
-section Eval
-
-variable (env : String → Int)
-
-theorem evalZ_bitE (w : String) (n : Nat) : evalZ env (bitE w n) = env (bitCol w n) := by
-  simp only [bitE, evalZ]
-
-theorem evalZ_byteE (w : String) (n : Nat) : evalZ env (byteE w n) = env (bitCol w n) := by
-  simp only [byteE, evalZ]
-
-theorem evalZ_sgnE (e : EmitExpr) : evalZ env (sgnE e) = 1 - 2 * evalZ env e := by
-  simp only [sgnE, evalZ, evalZMul]
-  omega
-
-theorem evalZ_sel (s : String) (e : EmitExpr) : evalZ env (sel s e) = env s * evalZ env e := by
-  simp only [sel, evalZ, evalZMul, Int.mul_one]
-
-theorem evalZ_xor2E {x y : EmitExpr} {a b : Bool} (hx : evalZ env x = bi a) (hy : evalZ env y = bi b) :
-    evalZ env (xor2E x y) = bi (a ^^ b) := by
-  simp only [xor2E, evalZ, evalZAdd, evalZMul, hx, hy]
-  cases a <;> cases b <;> decide
-
-theorem evalZ_and {x y : EmitExpr} {a b : Bool} (hx : evalZ env x = bi a) (hy : evalZ env y = bi b) :
-    evalZ env (.mul [x, y]) = bi (a && b) := by
-  simp only [evalZ, evalZMul, hx, hy]
-  cases a <;> cases b <;> decide
-
-theorem evalZ_byteLE (f : Nat → EmitExpr) :
-    evalZ env (byteLE f) = byteZ fun t => evalZ env (f t) := by
-  simp only [byteLE, range8, List.map_cons, List.map_nil, scaled, evalZ, evalZAdd, evalZMul, byteZ]
-  simp
-  omega
-
-theorem evalZ_prodE (xs : List EmitExpr) : evalZ env (prodE xs) = evalZMul env xs := by
-  unfold prodE
+theorem j0_lt {iv : List Nat} (hivb : ∀ b ∈ iv, b < 256) (i : Nat) : (j0 iv).getD i 0 < 256 := by
+  unfold j0 ctrBlock
+  refine getD_lt_of_mem (mkBlock_mem_lt fun i _ => ?_) i
   split
-  · simp only [evalZMul, Int.mul_one]
-  · simp only [evalZ]
+  · exact getD_lt_of_mem hivb i
+  · exact Nat.mod_lt _ (by decide)
 
-theorem evalZMul_sgn : ∀ l : List (EmitExpr × Bool), (∀ p ∈ l, evalZ env p.1 = bi p.2) →
-    evalZMul env ((l.map (·.1)).map sgnE) = 1 - 2 * bi (xorAll (l.map (·.2)))
-  | [], _ => by decide
-  | p :: l, h => by
-    have ih := evalZMul_sgn l fun q hq => h q (List.mem_cons_of_mem _ hq)
-    have hp := h p List.mem_cons_self
-    simp only [List.map_cons, evalZMul, evalZ_sgnE, ih, hp, xorAll]
-    cases p.2 <;> cases xorAll (l.map (·.2)) <;> decide
+section
 
-/-- A satisfied XOR gate whose inputs are bits forces its output. -/
-theorem xorEq_sound {out : EmitExpr} (l : List (EmitExpr × Bool))
-    (hl : ∀ p ∈ l, evalZ env p.1 = bi p.2)
-    (h0 : 0 ≤ evalZ env out) (h1 : evalZ env out < 2287828610704211969)
-    (h : evalZ env (xorEq out (l.map (·.1))) % (p61 : Int) = 0) :
-    evalZ env out = bi (xorAll (l.map (·.2))) := by
-  rw [p61_cast] at h
-  simp only [xorEq, evalZ, evalZ_prodE, evalZ_sgnE, evalZMul_sgn env l hl] at h
-  rcases bi_cases (xorAll (l.map (·.2))) with e | e <;> rw [e] at h ⊢ <;> omega
+variable {m : Nat} {pub w : TableAssignment}
 
-theorem sel_xorEq_sound {s : String} {out : EmitExpr} (l : List (EmitExpr × Bool))
-    (hs : env s = 1) (hl : ∀ p ∈ l, evalZ env p.1 = bi p.2)
-    (h0 : 0 ≤ evalZ env out) (h1 : evalZ env out < 2287828610704211969)
-    (h : evalZ env (sel s (xorEq out (l.map (·.1)))) % (p61 : Int) = 0) :
-    evalZ env out = bi (xorAll (l.map (·.2))) := by
-  rw [evalZ_sel, hs, Int.one_mul] at h
-  exact xorEq_sound env l hl h0 h1 h
+theorem aBlk_lt (r : Nat) (f : String) : ∀ b ∈ aBlk m pub w r f, b < 256 :=
+  mkBlock_mem_lt fun _ _ => aByte_lt _ _ _
 
-end Eval
+/-! ## The `aes` table -/
 
-/-! ## Reading the tables -/
+/-- Round key `r` is the next key of round key `r - 1`. -/
+theorem key_blk (hsat : Sat (aes128GcmDescriptor m) pub w) (r : Nat) (h1 : 1 ≤ r) (h2 : r ≤ 10) :
+    aBlk m pub w r "k" = nextKey (aBlk m pub w (r - 1) "k") (rcon (r - 1)) := by
+  have hkp : aBlk m pub w (r - 1) "k" = aBlk m pub w r "kp" :=
+    mkBlock_congr fun i hi => (chain_row hsat r h1 h2 i hi).1
+  rw [hkp]
+  refine eq_nextKey (mkBlock_length _) fun i hi => ?_
+  have hlt : nextKeyByte (aBlk m pub w r "kp") (rcon (r - 1)) (aBlk m pub w r "k") i < 256 := by
+    unfold nextKeyByte
+    split
+    · refine xor_lt256 (xor_lt256 (getD_lt_of_mem (aBlk_lt _ _) _) (sbox_lt _)) ?_
+      split
+      · exact rcon_lt _
+      · decide
+    · exact xor_lt256 (getD_lt_of_mem (aBlk_lt _ _) _) (getD_lt_of_mem (aBlk_lt _ _) _)
+  rw [aBlk_getD _ _ _ hi]
+  refine byte_ext (aByte_lt _ _ _) hlt fun t ht => ?_
+  have hn : 8 * i + t < 128 := by omega
+  rw [aByte_testBit _ _ _ _ ht, key_bit hsat r h1 h2 _ hn]
+  unfold nextKeyByte
+  by_cases hi4 : i < 4
+  · have hg := ksb_row hsat r h1 h2 i hi4
+    have h32 : 8 * i + t < 32 := by omega
+    simp only [hi4, h32, ↓reduceIte, aBlk_getD _ _ _ hi, aBlk_getD _ _ (12 + (i + 1) % 4) (by omega),
+      ← hg, Nat.testBit_xor, aByte_testBit _ _ _ _ ht]
+    by_cases hi0 : i = 0
+    · have h8 : 8 * i + t < 8 := by omega
+      have e : (if i = 0 then rcon (r - 1) else 0) = rcon (r - 1) := by simp [hi0]
+      simp only [h8, ↓reduceIte, e, xorAll, Bool.xor_false, Bool.xor_assoc]
+      rw [show 8 * i + t = t by omega]
+    · have h8 : ¬ 8 * i + t < 8 := by omega
+      have e : (if i = 0 then rcon (r - 1) else 0) = 0 := by simp [hi0]
+      simp only [h8, ↓reduceIte, e, Nat.zero_testBit, Bool.xor_false, xorAll]
+  · have h8 : ¬ 8 * i + t < 8 := by omega
+    have h32 : ¬ 8 * i + t < 32 := by omega
+    simp only [hi4, h8, h32, ↓reduceIte, aBlk_getD _ _ _ hi, aBlk_getD _ _ (i - 4) (by omega),
+      Nat.testBit_xor, aByte_testBit _ _ _ _ ht, xorAll, Bool.xor_false,
+      show 8 * i + t - 32 = 8 * (i - 4) + t by omega]
 
-section Tables
+/-- The committed S-box outputs of round `r` are the S-box of the state after round `r - 1`. -/
+theorem state_in (hsat : Sat (aes128GcmDescriptor m) pub w) {p : String} (hp : p = "h" ∨ p = "j")
+    (r : Nat) (h1 : 1 ≤ r) (h2 : r ≤ 10) (i : Nat) (hi : i < 16) :
+    aByte m pub w r (p ++ "t") i = sbox (aByte m pub w (r - 1) (p ++ "o") i) := by
+  obtain ⟨x, hx, hs⟩ := sb_row hsat hp r h1 h2 i hi
+  have hc := chain_row hsat r h1 h2 i hi
+  rw [hs]
+  congr 1
+  rcases hp with rfl | rfl
+  · have e : (aByte m pub w (r - 1) ("h" ++ "o") i : Int) = x := hc.2.1.trans hx
+    omega
+  · have e : (aByte m pub w (r - 1) ("j" ++ "o") i : Int) = x := hc.2.2.trans hx
+    omega
 
-variable (m : Nat) (pub w : TableAssignment)
+/-- The state after round `r` is the round function of the state after round `r - 1`. -/
+theorem round_blk (hsat : Sat (aes128GcmDescriptor m) pub w) {p : String} (hp : p = "h" ∨ p = "j")
+    (r : Nat) (h1 : 1 ≤ r) (h2 : r ≤ 10) :
+    aBlk m pub w r (p ++ "o") =
+      aesRound (r == 10) (aBlk m pub w (r - 1) (p ++ "o")) (aBlk m pub w r "k") := by
+  have hr : r < 16 := by omega
+  have hT : ∀ i < 16, ∀ q, aByte m pub w r (p ++ "t") (srIdx (colPos i q)) =
+      roundIn (aBlk m pub w (r - 1) (p ++ "o")) i q := fun i _ q => by
+    rw [roundIn, aBlk_getD _ _ _ (srIdx_lt _), state_in hsat hp r h1 h2 _ (srIdx_lt _)]
+  show mkBlock (aByte m pub w r (p ++ "o")) = _
+  refine (eq_mkBlock (aesRound_length _ _ _) fun i hi => ?_).symm
+  by_cases h10 : r = 10
+  · subst h10
+    have e0 : sbox ((aBlk m pub w (10 - 1) (p ++ "o")).getD (srIdx i) 0) =
+        aByte m pub w 10 (p ++ "t") (srIdx (colPos i 0)) := by
+      rw [hT i hi 0, roundIn, colPos_zero i]
+    rw [show (10 == 10) = true from rfl, aesRound_getD_last _ _ i hi, aBlk_getD _ _ _ hi, e0]
+    refine byte_ext (xor_lt256 (aByte_lt _ _ _) (aByte_lt _ _ _)) (aByte_lt _ _ _) fun t ht => ?_
+    simp only [Nat.testBit_xor, aByte_testBit _ _ _ _ ht]
+    rw [fr_bit hsat hp i hi t ht]
+    simp only [xorAll, Bool.xor_false, aByte_testBit _ _ _ _ ht]
+  · have h9 : r ≤ 9 := by omega
+    rw [show (r == 10) = false from beq_eq_false_iff_ne.mpr h10, aesRound_getD_mid _ _ i hi,
+      ← hT i hi 0, ← hT i hi 1, ← hT i hi 2, ← hT i hi 3, aBlk_getD _ _ _ hi]
+    refine byte_ext (xor_lt256 (xor_lt256 (xor_lt256 (xor_lt256 (xtime_lt _)
+      (xor_lt256 (xtime_lt _) (aByte_lt _ _ _))) (aByte_lt _ _ _)) (aByte_lt _ _ _)) (aByte_lt _ _ _))
+      (aByte_lt _ _ _) fun t ht => ?_
+    rw [aByte_testBit _ _ _ _ ht, mc_bit hsat hp r h1 h9 i hi t ht]
+    simp only [Nat.testBit_xor, xtime_testBit _ (aByte_lt _ _ _) t ht, aByte_testBit _ _ _ _ ht,
+      d_bit hsat hp r hr i hi (t - 1) (by omega), d_bit hsat hp r hr i hi 7 (by decide)]
+    exact (mix_bit_core t ht _ _ _ _ _ _ _ _).symm
 
-/-- Row `r` of `aes` over the integers. -/
-abbrev za (r : Nat) (c : String) : Int := rowZ (d := aes128GcmDescriptor m) pub w aesTable r c
-/-- Row `r` of `sbox`. -/
-abbrev zs (r : Nat) (c : String) : Int := rowZ (d := aes128GcmDescriptor m) pub w sbTable r c
-/-- Row `r` of `gh`. -/
-abbrev zg (r : Nat) (c : String) : Int := rowZ (d := aes128GcmDescriptor m) pub w (ghTable m) r c
+/-- Row `0`: `ho = 0^128 ⊕ K`. -/
+theorem init_h (hsat : Sat (aes128GcmDescriptor m) pub w) :
+    aBlk m pub w 0 "ho" = xorBlock zeroBlock (aBlk m pub w 0 "k") := by
+  show mkBlock (aByte m pub w 0 "ho") = _
+  refine (eq_mkBlock (mkBlock_length _) fun i hi => ?_).symm
+  rw [mkBlock_getD _ i hi, zeroBlock, mkBlock_getD _ _ hi, aBlk_getD _ _ _ hi, Nat.zero_xor]
+  refine byte_ext (aByte_lt _ _ _) (aByte_lt _ _ _) fun t ht => ?_
+  rw [aByte_testBit _ _ _ _ ht, aByte_testBit _ _ _ _ ht, hInit_bit hsat _ (by omega)]
+  simp only [xorAll, Bool.xor_false]
 
-theorem find_aes : (aes128GcmDescriptor m).tables.find? (fun t => t.name == "aes") = some aesTable := rfl
-theorem find_sb : (aes128GcmDescriptor m).tables.find? (fun t => t.name == "sbox") = some sbTable := rfl
-theorem find_gh : (aes128GcmDescriptor m).tables.find? (fun t => t.name == "gh") = some (ghTable m) := rfl
+/-- Row `0`: `jo = J0 ⊕ K`. -/
+theorem init_j (hsat : Sat (aes128GcmDescriptor m) pub w) {iv : List Nat} (hiv : IvEncoded pub iv)
+    (hivb : ∀ b ∈ iv, b < 256) :
+    aBlk m pub w 0 "jo" = xorBlock (j0 iv) (aBlk m pub w 0 "k") := by
+  show mkBlock (aByte m pub w 0 "jo") = _
+  refine (eq_mkBlock (mkBlock_length _) fun i hi => ?_).symm
+  rw [mkBlock_getD _ i hi, aBlk_getD _ _ _ hi]
+  refine byte_ext (xor_lt256 (j0_lt hivb i) (aByte_lt _ _ _)) (aByte_lt _ _ _) fun t ht => ?_
+  rw [Nat.testBit_xor, aByte_testBit _ _ _ _ ht, aByte_testBit _ _ _ _ ht,
+    jInit_bit hsat hiv _ (by omega), j0_getD iv i hi]
+  by_cases hi12 : i < 12
+  · have h96 : 8 * i + t < 96 := by omega
+    simp only [hi12, h96, ↓reduceIte, div8 i t ht, mod8 i t ht, xorAll, Bool.xor_false]
+  · have h96 : ¬ 8 * i + t < 96 := by omega
+    simp only [hi12, h96, ↓reduceIte, ctr_bits i hi (by omega) t ht]
+    by_cases h120 : 8 * i + t = 120
+    · have e1 : i = 15 := by omega
+      have e2 : t = 0 := by omega
+      subst e1; subst e2
+      simp only [h120, ↓reduceIte, xorAll, Bool.xor_false]
+      rfl
+    · have e : (i == 15 && t == 0) = false := by
+        cases h15 : i == 15 <;> cases h0 : t == 0 <;> simp_all <;> omega
+      simp only [h120, ↓reduceIte, e, xorAll, Bool.xor_false, Bool.false_xor]
 
-theorem rowZ_of_eq {d : CanonicalDescriptor} {pub w : TableAssignment} {t : EmitTable} {r : Nat}
-    {c : String} {n : Nat} (h : evalEmitColAt (d := d) pub w t r c = Fp61.ofNat n) (hn : n < p61) :
-    rowZ (d := d) pub w t r c = (n : Int) := by
-  unfold rowZ
-  rw [h]
-  show ((n % p61 : Nat) : Int) = _
-  rw [Nat.mod_eq_of_lt hn]
+/-- Rows `0 .. 10` of `aes` hold the key schedule and the two encryptions under the key of row `0`. -/
+theorem rounds (hsat : Sat (aes128GcmDescriptor m) pub w) {iv : List Nat} (hiv : IvEncoded pub iv)
+    (hivb : ∀ b ∈ iv, b < 256) :
+    ∀ r, r ≤ 10 → aBlk m pub w r "k" = roundKey (aBlk m pub w 0 "k") r ∧
+      aBlk m pub w r "ho" = aesState (aBlk m pub w 0 "k") zeroBlock r ∧
+      aBlk m pub w r "jo" = aesState (aBlk m pub w 0 "k") (j0 iv) r
+  | 0, _ => ⟨rfl, init_h hsat, init_j hsat hiv hivb⟩
+  | r + 1, h => by
+    obtain ⟨hk, hh, hj⟩ := rounds hsat hiv hivb r (by omega)
+    have hk' : aBlk m pub w (r + 1) "k" = roundKey (aBlk m pub w 0 "k") (r + 1) := by
+      rw [key_blk hsat (r + 1) (by omega) h, Nat.add_sub_cancel, hk]; rfl
+    refine ⟨hk', ?_, ?_⟩
+    · have e := round_blk hsat (p := "h") (Or.inl rfl) (r + 1) (by omega) h
+      rw [Nat.add_sub_cancel] at e
+      rw [show aesState (aBlk m pub w 0 "k") zeroBlock (r + 1) =
+          aesRound (r + 1 == 10) (aesState (aBlk m pub w 0 "k") zeroBlock r)
+            (roundKey (aBlk m pub w 0 "k") (r + 1)) from rfl, ← hh, ← hk']
+      exact e
+    · have e := round_blk hsat (p := "j") (Or.inr rfl) (r + 1) (by omega) h
+      rw [Nat.add_sub_cancel] at e
+      rw [show aesState (aBlk m pub w 0 "k") (j0 iv) (r + 1) =
+          aesRound (r + 1 == 10) (aesState (aBlk m pub w 0 "k") (j0 iv) r)
+            (roundKey (aBlk m pub w 0 "k") (r + 1)) from rfl, ← hj, ← hk']
+      exact e
 
-theorem mask_get (T : Nat) (p : Nat → Bool) (r : Nat) (hr : r < T) :
-    (mask T p)[r]?.getD 0 = if p r then 1 else 0 := by
-  simp [mask, hr]
+/-! ## The `gh` table -/
 
-theorem za_idx (r : Nat) (hr : r < 16) : za m pub w r "idx" = (r : Int) :=
-  rowZ_of_eq (t := aesTable) (c := "idx") rfl (Nat.lt_trans hr (by decide))
+variable (m pub w) in
+/-- `H`, read from row `10` of `aes`. -/
+abbrev hkey : List Nat := aBlk m pub w 10 "ho"
 
-theorem za_rnd (r : Nat) (hr : r < 16) :
-    za m pub w r "rnd" = ((if (decide (1 ≤ r) && decide (r ≤ 10)) then 1 else 0 : Nat) : Int) := by
-  refine rowZ_of_eq (t := aesTable) (c := "rnd") (n := if (decide (1 ≤ r) && decide (r ≤ 10)) then 1 else 0)
-    ?_ (by split <;> decide)
-  rw [← mask_get 16 (fun r => decide (1 ≤ r) && decide (r ≤ 10)) r hr]
-  rfl
+variable (m pub w) in
+/-- The multiplier `X_(i+1) ⊕ Y_i` of block `i`, in GCM bits. -/
+def xin (xs : List Nat) (i : Nat) : List Bool :=
+  blockBits (xorBlock (ghashY (hkey m pub w) xs i) (blockAt xs i))
 
-theorem za_mc (r : Nat) (hr : r < 16) :
-    za m pub w r "mc" = ((if (decide (1 ≤ r) && decide (r ≤ 9)) then 1 else 0 : Nat) : Int) := by
-  refine rowZ_of_eq (t := aesTable) (c := "mc") (n := if (decide (1 ≤ r) && decide (r ≤ 9)) then 1 else 0)
-    ?_ (by split <;> decide)
-  rw [← mask_get 16 (fun r => decide (1 ≤ r) && decide (r ≤ 9)) r hr]
-  rfl
+variable (m pub w) in
+/-- Row `128 i + j` holds step `j` of Algorithm 1 for block `i`, and `Y_i` rotated by `j`. -/
+def GState (xs : List Nat) (i j : Nat) : Prop :=
+  ∀ k < 128,
+    gb m pub w (128 * i + j) (bitCol "zp" k) = (gfState (xin m pub w xs i) (blockBits (hkey m pub w)) j).1.getD k false ∧
+    gb m pub w (128 * i + j) (bitCol "v" k) = (gfState (xin m pub w xs i) (blockBits (hkey m pub w)) j).2.getD k false ∧
+    gb m pub w (128 * i + j) (bitCol "w" k) = (blockBits (ghashY (hkey m pub w) xs i)).getD ((k + j) % 128) false
 
-theorem za_fr : za m pub w 10 "fr" = 1 := rowZ_of_eq (t := aesTable) (c := "fr") (n := 1) rfl (by decide)
-theorem za_r0 : za m pub w 0 "r0" = 1 := rowZ_of_eq (t := aesTable) (c := "r0") (n := 1) rfl (by decide)
-theorem za_fin : za m pub w 11 "fin" = 1 := rowZ_of_eq (t := aesTable) (c := "fin") (n := 1) rfl (by decide)
+theorem znew_spec {xs : List Nat} {i j : Nat} (hj : j < 128) (hG : GState m pub w xs i j)
+    (k : Nat) (hk : k < 128) :
+    znew m pub w (128 * i + j) ((blockBits (blockAt xs i)).getD j false) k =
+      (gfState (xin m pub w xs i) (blockBits (hkey m pub w)) (j + 1)).1.getD k false := by
+  unfold znew
+  rw [(hG k hk).1, (hG k hk).2.1, (hG 0 (by decide)).2.2, gfState_succ, gfAdd_getD _ _ _ k hk,
+    show (0 + j) % 128 = j by omega, xin, blockBits_xorBlock _ _ j hj]
 
-end Tables
+theorem vnew_spec {xs : List Nat} {i j : Nat} (hG : GState m pub w xs i j) (k : Nat) (hk : k < 128) :
+    vnew m pub w (128 * i + j) k =
+      (gfState (xin m pub w xs i) (blockBits (hkey m pub w)) (j + 1)).2.getD k false := by
+  unfold vnew
+  rw [gfState_succ, gfShift_getD _ k hk, (hG (k - 1) (by omega)).2.1, (hG 127 (by decide)).2.1]
+
+theorem block_step (hsat : Sat (aes128GcmDescriptor m) pub w) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20)
+    {xs : List Nat} (hxb : XbEncoded m pub xs) {i : Nat} (hi : i < m) {j : Nat} (hj : j + 1 < 128)
+    (hG : GState m pub w xs i j) : GState m pub w xs i (j + 1) := by
+  intro k hk
+  have hr : 128 * i + (j + 1) < 128 * m := by omega
+  have hmid : (128 * i + (j + 1)) % 128 ≠ 0 := by omega
+  have hprev : 128 * i + (j + 1) - 1 = 128 * i + j := by omega
+  have hx : zg m pub w (128 * i + (j + 1) - 1) "xb" = bi ((blockBits (blockAt xs i)).getD j false) := by
+    rw [hprev]; exact zg_xb hxb i hi j (by omega)
+  obtain ⟨hz, hv, hw⟩ := ghChain_row hsat hm1 hm (128 * i + (j + 1)) hr hmid hx k hk
+  rw [hprev] at hz hv hw
+  refine ⟨hz.trans (znew_spec (by omega) hG k hk), hv.trans (vnew_spec hG k hk), ?_⟩
+  rw [hw, (hG ((k + 1) % 128) (Nat.mod_lt _ (by decide))).2.2]
+  congr 1
+  omega
+
+theorem block_run (hsat : Sat (aes128GcmDescriptor m) pub w) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20)
+    {xs : List Nat} (hxb : XbEncoded m pub xs) {i : Nat} (hi : i < m) (h0 : GState m pub w xs i 0) :
+    ∀ j, j < 128 → GState m pub w xs i j
+  | 0, _ => h0
+  | j + 1, hj => block_step hsat hm1 hm hxb hi hj (block_run hsat hm1 hm hxb hi h0 j (by omega))
+
+theorem block_start (hsat : Sat (aes128GcmDescriptor m) pub w) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20)
+    {xs : List Nat} (hxb : XbEncoded m pub xs) {i : Nat} (hi : i < m)
+    (hprev : i = 0 ∨ ∃ i', i = i' + 1 ∧ GState m pub w xs i' 127) : GState m pub w xs i 0 := by
+  intro k hk
+  have hr : 128 * i + 0 < 128 * m := by omega
+  refine ⟨?_, ?_, ?_⟩
+  · rw [zp0_row hsat hm1 _ hr (by omega) k hk]
+    exact (replicate_getD 128 k).symm
+  · rw [ghH_row hsat hm1 hm _ hr (by omega) k hk]
+    show _ = (blockBits (aBlk m pub w 10 "ho")).getD k false
+    rw [blockBits_getD _ k hk, aBlk_getD _ _ _ (by omega)]
+  · rcases hprev with rfl | ⟨i', rfl, hG⟩
+    · rw [w0_row hsat hm1 k hk, show (k + 0) % 128 = k by omega]
+      exact (blockBits_zeroBlock k hk).symm
+    · have hx : zg m pub w (128 * (i' + 1) + 0 - 1) "xb" =
+          bi ((blockBits (blockAt xs i')).getD 127 false) := by
+        rw [show 128 * (i' + 1) + 0 - 1 = 128 * i' + 127 by omega]
+        exact zg_xb hxb i' (by omega) 127 (by decide)
+      rw [ghNext_row hsat hm1 hm _ (by omega) hr (by omega) hx k hk,
+        show 128 * (i' + 1) + 0 - 1 = 128 * i' + 127 by omega, znew_spec (by decide) hG k hk,
+        show (k + 0) % 128 = k by omega, ghashY_succ, blockBits_bitsBlock _ k hk]
+      rfl
+
+/-- Every row `128 i + j`, `i < m`, holds step `j` of Algorithm 1 for block `i`. -/
+theorem gh_all (hsat : Sat (aes128GcmDescriptor m) pub w) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20)
+    {xs : List Nat} (hxb : XbEncoded m pub xs) : ∀ i, i < m → ∀ j, j < 128 → GState m pub w xs i j
+  | 0, hi => block_run hsat hm1 hm hxb hi (block_start hsat hm1 hm hxb hi (Or.inl rfl))
+  | i + 1, hi => block_run hsat hm1 hm hxb hi (block_start hsat hm1 hm hxb hi
+      (Or.inr ⟨i, rfl, gh_all hsat hm1 hm hxb i (by omega) 127 (by decide)⟩))
+
+/-- Row `11` of `aes` holds `Y_m = GHASH_H(X)` in `ht`. -/
+theorem ht_bytes (hsat : Sat (aes128GcmDescriptor m) pub w) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20)
+    {xs : List Nat} (hxb : XbEncoded m pub xs) (b : Nat) (hb : b < 16) :
+    aByte m pub w 11 "ht" b = (ghashY (hkey m pub w) xs m).getD b 0 := by
+  have hG := gh_all hsat hm1 hm hxb (m - 1) (by omega) 127 (by decide)
+  have hrow : 128 * (m - 1) + 127 = 128 * m - 1 := by omega
+  have hR : 128 * (m - 1) + 127 < 1 <<< ghLog m := Nat.lt_of_lt_of_le (by omega) (ghRows_ge m hm1)
+  have hz := z_row hsat _ hR (zg_xb hxb (m - 1) (by omega) 127 (by decide)) b hb
+  have hf := finS_row hsat hm1 hm b hb
+  rw [← hrow, hz] at hf
+  have hm' : ghashY (hkey m pub w) xs m = ghashY (hkey m pub w) xs ((m - 1) + 1) := by
+    rw [Nat.sub_add_cancel hm1]
+  rw [hm', ghashY_succ, bitsBlock_getD _ _ hb, ← byte_int_eq (byteVal_lt _) (aByte_lt _ _ _) (congrArg ofInt hf)]
+  exact byteVal_congr fun t ht => znew_spec (by decide) hG _ (by omega)
+
+end
+
+/-! ## Soundness -/
+
+/-- **Soundness for a GHASH input.** A satisfying assignment of `aes128GcmDescriptor m` whose
+public columns hold `iv`, the `m`-block GHASH input `xs` and `tag` certifies a 16-byte key under
+which `xs` has the tag `tag`. -/
+theorem gcmTagOfInput_sound (m : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20) (pub w : TableAssignment)
+    (iv xs tag : List Nat) (hxs : xs.length = 16 * m) (hivb : ∀ b ∈ iv, b < 256)
+    (htag : tag.length = 16) (htagb : ∀ b ∈ tag, b < 256)
+    (hiv : IvEncoded pub iv) (hxb : XbEncoded m pub xs) (htg : TagEncoded pub tag)
+    (hsat : Sat (aes128GcmDescriptor m) pub w) :
+    ∃ key : List Nat, key.length = 16 ∧ (∀ b ∈ key, b < 256) ∧ gcmTagOfInput key iv xs = tag := by
+  obtain ⟨_, hh10, hj10⟩ := rounds hsat hiv hivb 10 (Nat.le_refl _)
+  refine ⟨aBlk m pub w 0 "k", mkBlock_length _, aBlk_lt 0 "k", ?_⟩
+  unfold gcmTagOfInput
+  simp only [aesEncrypt]
+  rw [hxs, show 16 * m / 16 = m by omega, ← hh10, ← hj10]
+  refine (eq_mkBlock htag fun i hi => ?_).symm
+  rw [tag_byte hsat htg htagb i hi, ht_bytes hsat hm1 hm hxb i hi, ← finE_row hsat i hi,
+    ← aBlk_getD 10 "jo" i hi]
+
+/-- **Soundness of `aes128GcmDescriptor`.** A satisfying assignment whose public columns hold
+`iv`, the GHASH input of `(aad, ct)` (of `m` blocks) and `tag` certifies a 16-byte key `K` with
+`aes128GcmTag K iv aad ct = tag`. -/
+theorem aes128GcmDescriptor_sound (m : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20) (pub w : TableAssignment)
+    (iv aad ct tag : List Nat) (hlen : (ghashInput aad ct).length = 16 * m)
+    (hivb : ∀ b ∈ iv, b < 256) (htag : tag.length = 16) (htagb : ∀ b ∈ tag, b < 256)
+    (hiv : IvEncoded pub iv) (hxb : XbEncoded m pub (ghashInput aad ct)) (htg : TagEncoded pub tag)
+    (hsat : Sat (aes128GcmDescriptor m) pub w) :
+    ∃ key : List Nat, key.length = 16 ∧ (∀ b ∈ key, b < 256) ∧ aes128GcmTag key iv aad ct = tag :=
+  gcmTagOfInput_sound m hm1 hm pub w iv (ghashInput aad ct) tag hlen hivb htag htagb hiv hxb htg hsat
+
+/-- **Soundness as decryption.** Under the hypotheses of `aes128GcmDescriptor_sound`, some 16-byte
+key opens `(iv, aad, ct, tag)` under SP 800-38D §7.2, to the plaintext `gctr key iv ct`. -/
+theorem aes128GcmDescriptor_sound_open (m : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20)
+    (pub w : TableAssignment) (iv aad ct tag : List Nat) (hlen : (ghashInput aad ct).length = 16 * m)
+    (hivb : ∀ b ∈ iv, b < 256) (htag : tag.length = 16) (htagb : ∀ b ∈ tag, b < 256)
+    (hiv : IvEncoded pub iv) (hxb : XbEncoded m pub (ghashInput aad ct)) (htg : TagEncoded pub tag)
+    (hsat : Sat (aes128GcmDescriptor m) pub w) :
+    ∃ key : List Nat, key.length = 16 ∧ (∀ b ∈ key, b < 256) ∧
+      aes128GcmOpen key iv aad ct tag = some (gctr key iv ct) := by
+  obtain ⟨key, hl, hb, h⟩ :=
+    aes128GcmDescriptor_sound m hm1 hm pub w iv aad ct tag hlen hivb htag htagb hiv hxb htg hsat
+  exact ⟨key, hl, hb, by simp [aes128GcmOpen, h]⟩
 
 end Dsig.Emit.Aes128Gcm
