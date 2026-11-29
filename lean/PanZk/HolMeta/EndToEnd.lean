@@ -91,12 +91,10 @@ theorem drive_inv {v : Nat} {toks : List (Nat × Token)} {r : Report} {s s' : St
   rw [← hs, ← hg₂]
   exact ⟨hi₁, by rw [← hg₁]⟩
 
-/-- Every theorem an accepted article exports is derivable from the axioms
-and definitions it records. -/
-theorem checkText_derivable {text : String} {r : Report}
-    (h : checkText text = .ok r) :
-    ∀ th, th ∈ r.exports →
-      Deriv (thAxs th.axioms th.defs) (th.hyps.map eraseTm) (eraseTm th.concl) := by
+/-- Every theorem an accepted article exports is a well-formed theorem object
+of the final store. -/
+theorem checkText_exports_ok {text : String} {r : Report}
+    (h : checkText text = .ok r) : ∀ th, th ∈ r.exports → ∃ s, ThmOk s th := by
   unfold checkText at h
   cases ht : tokenize text with
   | error e =>
@@ -117,7 +115,17 @@ theorem checkText_derivable {text : String} {r : Report}
         obtain ⟨hi, hexp⟩ := drive_inv empty_inv hd
         intro th hth
         rw [hexp] at hth
-        exact (hi.exports th (List.mem_reverse.mp hth)).deriv
+        exact ⟨s', hi.exports th (List.mem_reverse.mp hth)⟩
+
+/-- Every theorem an accepted article exports is derivable from the axioms
+and definitions it records. -/
+theorem checkText_derivable {text : String} {r : Report}
+    (h : checkText text = .ok r) :
+    ∀ th, th ∈ r.exports →
+      Deriv (thAxs th.axioms th.defs) (th.hyps.map eraseTm) (eraseTm th.concl) := by
+  intro th hth
+  obtain ⟨_, hok⟩ := checkText_exports_ok h th hth
+  exact hok.deriv
 
 /-- Every theorem an accepted article exports holds in every model of a
 closed class whose members satisfy the axioms and definitions the theorem
