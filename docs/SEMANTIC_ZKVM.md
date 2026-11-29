@@ -272,7 +272,7 @@ handlers' check for one step on a memory of their own.
 
 ## 6. The vertical slice
 
-`lean/PanZk/Zkvm/Slice.lean`, `programs/sha-msg.sexp`, `crates/panzk-zkvm`. **New.**
+`lean/PanZk/Zkvm/Slice.lean`, `crates/panzk-zkvm/sha-msg.sexp`, `crates/panzk-zkvm`. **New.**
 
     cell 0      magic            u64, "panzkv01"
     cell 1      payload length   u64, must be 32
@@ -289,7 +289,7 @@ message. The statement: *there is a message with this magic and length whose pay
 `D`.*
 
 How it is built: `PanZk.Zkvm.slice` is the program as steps; `panzk-zkvm-emit` prints
-`externalize slice` as crepLang; `programs/sha-msg.py` wraps it in a vector with the states of
+`externalize slice` as crepLang; `crates/panzk-zkvm/sha-msg.py` wraps it in a vector with the states of
 one run; `panzk-emit`, the verified compiler's emitter, checks the vector against
 `Crep.evaluate` and writes the descriptor (9,218 gates), its pin, and the witness columns.
 The Rust crate has no constraint authoring.
@@ -315,7 +315,8 @@ exactly that check removed accepts:
 from the Lean emitter's run on that input, and a Rust witness generator from the descriptor's
 gate table does not exist. The variable numbering of the program is restated in
 `crates/panzk-zkvm/src/program.rs` and checked against the emitted columns by a test, not
-derived from Lean. One compression, so messages of at most 55 bytes.
+derived from Lean. The payload is exactly 32 bytes: the length is checked by the program and the
+padding of a 32-byte message is a constant of the wiring, so no other length can be proved.
 
 ## 7. The end-to-end theorem
 
@@ -369,13 +370,15 @@ What this comparison does and does not show:
   bytes (one) and parses two words. Their machine has 48 threads; the slice ran on 4 on a busy
   laptop. Their SP1 and RISC Zero figures include recursion into one succinct proof; the slice
   has no recursion.
-* At this size those systems are dominated by fixed costs (SP1 is flat from 256 to 2,048
-  bytes), so the row says the slice's *fixed* cost is in the range of the fastest of them and
-  below the RISC-V machines'. It says nothing good about marginal cost.
-* The marginal cost is worse. One more compression is another `2^17`-bit segment and, as
-  measured here, about 0.4 s (an `F_p` descriptor and two bridges of its own). From the same
+* It is one point. No size sweep was run, so nothing here separates this prover's fixed cost
+  from its cost per compression or per gate. The published systems are flat at small sizes
+  (SP1 takes 12.7 s at 256 bytes and 15.0 s at 2,048), so their rows are mostly fixed cost; the
+  slice's 2.4 s is the cost of this one instance and should not be read as either.
+* The cost per compression is worse. The SHA-256 phase of this run, one compression in its own
+  `2^17`-bit segment with an `F_p` descriptor and two bridges, took 0.39 s. From the same
   report SP1 goes from 12.7 s at 256 bytes to 52.6 s at 32,768 bytes, about 0.08 s per
-  compression. The slice does not batch compressions into one table; that is not built.
+  compression. Several compressions in one table would share the bridges; that is not built and not
+  measured.
 * The proof is five to six times the size of Jolt's or RISC Zero's. 388 kB is one `BinPcs`
   opening at the 128-bit QROM target; 728 kB is the two descriptors' PIOP proofs and their four
   BitZ bridges, each bridge with its own mask commitment and opening.

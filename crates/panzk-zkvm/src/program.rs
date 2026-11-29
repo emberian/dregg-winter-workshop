@@ -1,4 +1,4 @@
-//! The shape of the externalized program `programs/sha-msg.sexp`: which of its variables are
+//! The shape of the externalized program `crates/panzk-zkvm/sha-msg.sexp`: which of its variables are
 //! public inputs, requests and responses, and the memory cycle of each event.
 //!
 //! These tables restate the variable numbering of the program text; `tests/slice.rs` checks
