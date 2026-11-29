@@ -21,6 +21,7 @@ import PanZk.HolMeta.TruthLemma
 import PanZk.HolMeta.Complete
 import PanZk.HolMeta.Teeth
 import PanZk.HolMeta.Erase
+import PanZk.HolMeta.InstOf
 import PanZk.HolMeta.Store
 import PanZk.HolMeta.Refine
 import PanZk.HolMeta.Rules
@@ -29,6 +30,7 @@ import PanZk.HolMeta.Close
 import PanZk.HolMeta.TyVarsRef
 import PanZk.HolMeta.Defs
 import PanZk.HolMeta.SubstRef
+import PanZk.HolMeta.MatchRef
 import PanZk.HolMeta.Driver
 import PanZk.HolMeta.TypeOpRef
 import PanZk.HolMeta.ConstListRef

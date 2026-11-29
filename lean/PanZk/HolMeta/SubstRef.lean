@@ -334,12 +334,12 @@ theorem substTm_rel (sigma : HashMap String HolType) (smap : HashMap TmVarKey Te
         dsimp only at h
         obtain ⟨ty', s₁, hx₁, h₁⟩ := ebind_ok h
         obtain ⟨hs₁, e₁, hoy₁, rty⟩ :=
-          (substTy_rel sigma (sizeOf ty)).1 ty (Nat.le_refl _) s s₁ ty' hs hsig hn.2 hoy hx₁
+          (substTy_rel sigma (sizeOf ty)).1 ty (Nat.le_refl _) s s₁ ty' hs hsig hn.2.1 hoy hx₁
         obtain ⟨r₀, s₂, hx₂, hrec⟩ := ebind_ok h₁
         obtain ⟨hq₁, hq₂⟩ := tm_record_ok hrec
         subst hq₁ hq₂
         obtain ⟨hs₂, e₂, hri, hrk⟩ := internTm_rel hs₁ (kind := .const name prov ty')
-          ⟨CProvOk.mono e₁.ext hn.1, rty.1⟩ hx₂
+          ⟨CProvOk.mono e₁.ext hn.1, rty.1, by rw [rty.2]; exact hn.2.2.inst _⟩ hx₂
         have hc₂ := internTm_cache hx₂
         refine tm_finish hs₂ (e₁.ext.trans e₂) (hoy₁.mono e₂ hc₂)
           ((ho.mono e₁.ext e₁.tm).mono e₂ hc₂.tm) ht.1 ⟨hri, ?_, ?_⟩

@@ -502,7 +502,7 @@ theorem ruleAbs_rel {s s' : Store} {vname : OTName} {vty : HolType} {th₁ th : 
   obtain ⟨⟨l, r⟩, s₁, hd, k₁⟩ := bind_ok h
   clear h
   obtain ⟨⟨w₁⟩, hbh⟩ := thmOk_isBool t₁
-  obtain ⟨hse, hl, hr, hlr, hsh⟩ := destEq_rel hs t₁.concl hn.2.2 w₁ hd
+  obtain ⟨hse, hl, hr, hlr, hsh⟩ := destEq_rel hs t₁.concl hn.2.2.1 w₁ hd
   have hse' := hse.symm
   subst hse'
   dsimp only at k₁

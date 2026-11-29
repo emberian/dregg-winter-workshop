@@ -72,9 +72,10 @@ theorem mkFvar_rel {s s' : Store} {n : OTName} {ty : HolType} {r : Term} (hs : S
 
 theorem mkConst_rel {s s' : Store} {n : OTName} {prov : CProv} {ty : HolType} {r : Term}
     (hs : StoreOk s) (hp : CProvOk s prov) (hty : tyImage s ty)
+    (hinst : InstE n (eraseCProv prov) (eraseTy ty))
     (h : internTm (.const n prov ty) s = .ok r s') :
     StoreOk s' ∧ Ext s s' ∧ TmIn s' [] r ∧ r.kind = .const n prov ty := by
-  obtain ⟨hs', e, hri, hrk⟩ := internTm_rel hs (kind := .const n prov ty) ⟨hp, hty⟩ h
+  obtain ⟨hs', e, hri, hrk⟩ := internTm_rel hs (kind := .const n prov ty) ⟨hp, hty, hinst⟩ h
   refine ⟨hs', e, ⟨hri, ?_⟩, hrk⟩
   rw [eraseTm_kind hrk, typeOf_const hrk]
   exact ⟨Wt.const [] _ _ _ 0⟩
@@ -184,13 +185,6 @@ theorem ruleDefineTypeOp_rel {s s' : Store} {name absN repN : OTName} {tyvars : 
     mkArrow_rel hs₇ (e₇.ty _ haTyi) ((e₀₆.trans e₇).ty _ hrTy) hrepTy
   have e₀₈ := (e₀₆.trans e₇).trans e₈
   try dsimp only at k₁₂
-  obtain ⟨absTm, s₉, habsTm, k₁₃⟩ := bind_ok k₁₂
-  obtain ⟨hs₉, e₉, habsIn, habsk⟩ := mkConst_rel hs₈ (prov := .abs name (.def p tyvars))
-    (e₀₈.tm _ hpin.1) (e₈.ty _ habsTyi) habsTm
-  obtain ⟨repTm, s₁₀, hrepTm, k₁₄⟩ := bind_ok k₁₃
-  obtain ⟨hs₁₀, e₁₀, hrepIn, hrepk⟩ := mkConst_rel hs₉ (prov := .rep name (.def p tyvars))
-    ((e₀₈.trans e₉).tm _ hpin.1) (e₉.ty _ hrepTyi) hrepTm
-  have e₀₁₀ := (e₀₈.trans e₉).trans e₁₀
   -- erased shapes
   have hA : eraseTy aTy = tdTy name (eraseTm p) tyvars := by
     rw [eraseTy_kind haTyk]
@@ -199,6 +193,34 @@ theorem ruleDefineTypeOp_rel {s s' : Store} {name absN repN : OTName} {tyvars : 
     rw [eraseTy_arrow_kind habsTyk, hA]
   have hrepTyE : eraseTy repTy = arrowAt 0 (tdTy name (eraseTm p) tyvars) (eraseTy rTy) := by
     rw [eraseTy_arrow_kind hrepTyk, hA]
+  have hfa : firstArg (eraseTm p).typeOf = eraseTy rTy := by
+    rw [typeOf_erase, firstArg_erase]
+    unfold firstArg
+    rw [hpty]
+  have htd : tySubst σ0 (tdTy name (eraseTm p) tyvars) = tdTy name (eraseTm p) tyvars := by
+    have htv : tySubstList σ0 (tvars tyvars) = tvars tyvars := by
+      have := tySubstList_σ0 (tvars tyvars)
+      rwa [eraseTyList_tvars] at this
+    simp only [tdTy, tySubst, htv]
+  have hinstAbs : InstE absN (eraseCProv (.abs name (.def p tyvars))) (eraseTy absTy) := by
+    refine ⟨σ0, ?_⟩
+    show tySubst σ0 (arrowAt 0 (firstArg (eraseTm p).typeOf)
+      (.mk 0 (.op name (.def (eraseTm p) tyvars) (tvars tyvars)))) = _
+    rw [hfa, habsTyE, tySubst_arrow, tySubst_σ0]
+    exact congrArg _ htd
+  have hinstRep : InstE repN (eraseCProv (.rep name (.def p tyvars))) (eraseTy repTy) := by
+    refine ⟨σ0, ?_⟩
+    show tySubst σ0 (arrowAt 0 (.mk 0 (.op name (.def (eraseTm p) tyvars) (tvars tyvars)))
+      (firstArg (eraseTm p).typeOf)) = _
+    rw [hfa, hrepTyE, tySubst_arrow, tySubst_σ0]
+    exact congrArg (fun x => arrowAt 0 x _) htd
+  obtain ⟨absTm, s₉, habsTm, k₁₃⟩ := bind_ok k₁₂
+  obtain ⟨hs₉, e₉, habsIn, habsk⟩ := mkConst_rel hs₈ (prov := .abs name (.def p tyvars))
+    (e₀₈.tm _ hpin.1) (e₈.ty _ habsTyi) hinstAbs habsTm
+  obtain ⟨repTm, s₁₀, hrepTm, k₁₄⟩ := bind_ok k₁₃
+  obtain ⟨hs₁₀, e₁₀, hrepIn, hrepk⟩ := mkConst_rel hs₉ (prov := .rep name (.def p tyvars))
+    ((e₀₈.trans e₉).tm _ hpin.1) (e₉.ty _ hrepTyi) hinstRep hrepTm
+  have e₀₁₀ := (e₀₈.trans e₉).trans e₁₀
   have habsE : eraseTm absTm = tdAbsC name absN (eraseTm p) tyvars (eraseTy rTy) := by
     rw [eraseTm_kind habsk]
     simp [eraseTKind, eraseCProv, eraseTyProv, habsTyE, tdAbsC]
@@ -417,7 +439,7 @@ theorem ruleDefineTypeOpLegacy_rel {s s' : Store} {name absN repN : OTName}
   -- absRep
   obtain ⟨⟨l, side⟩, s₁, hd, k⟩ := bind_ok k
   obtain ⟨⟨w⟩, _⟩ := thmOk_isBool tAR
-  obtain ⟨hse, _, hsidei, _, _⟩ := destEq_rel hsa tAR.concl hna.2.2 w hd
+  obtain ⟨hse, _, hsidei, _, _⟩ := destEq_rel hsa tAR.concl hna.2.2.1 w hd
   have hse' := hse.symm
   subst hse'
   try dsimp only at k
@@ -445,7 +467,7 @@ theorem ruleDefineTypeOpLegacy_rel {s s' : Store} {name absN repN : OTName}
   -- repAbs
   obtain ⟨⟨side', r'⟩, s₁₂, hd', k⟩ := bind_ok k
   obtain ⟨⟨w'⟩, _⟩ := thmOk_isBool tRAb
-  obtain ⟨hse, hsidei', _, _, _⟩ := destEq_rel hs₁₁ tRAb.concl hnb.2.2 w' hd'
+  obtain ⟨hse, hsidei', _, _, _⟩ := destEq_rel hs₁₁ tRAb.concl hnb.2.2.1 w' hd'
   have hse' := hse.symm
   subst hse'
   try dsimp only at k

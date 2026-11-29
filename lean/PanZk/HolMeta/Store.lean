@@ -1,6 +1,7 @@
 import Std.Tactic.Do
 import PanZk.HolMeta.Intern
 import PanZk.HolMeta.Erase
+import PanZk.HolMeta.InstOf
 
 /-!
 The store invariant the checker keeps.
@@ -73,7 +74,7 @@ def TyNodeOk (s : Store) : TyKind → Prop
   | .op _ prov args => TyProvOk s prov ∧ ∀ a, a ∈ args → tyImage s a
 
 def TmNodeOk (s : Store) : TKind → Prop
-  | .const _ prov ty => CProvOk s prov ∧ tyImage s ty
+  | .const name prov ty => CProvOk s prov ∧ tyImage s ty ∧ InstE name (eraseCProv prov) (eraseTy ty)
   | .fvar _ ty => tyImage s ty
   | .bvar _ ty => tyImage s ty
   | .app f a ty => tmImage s f ∧ tmImage s a ∧ tyImage s ty
@@ -94,7 +95,7 @@ theorem TyNodeOk.mono {s s' : Store} (h : Ext s s') : {k : TyKind} → TyNodeOk 
   | .op _ _ _, hk => ⟨TyProvOk.mono h hk.1, fun a ha => h.ty a (hk.2 a ha)⟩
 
 theorem TmNodeOk.mono {s s' : Store} (h : Ext s s') : {k : TKind} → TmNodeOk s k → TmNodeOk s' k
-  | .const _ _ _, hk => ⟨CProvOk.mono h hk.1, h.ty _ hk.2⟩
+  | .const _ _ _, hk => ⟨CProvOk.mono h hk.1, h.ty _ hk.2.1, hk.2.2⟩
   | .fvar _ _, hk => h.ty _ hk
   | .bvar _ _, hk => h.ty _ hk
   | .app _ _ _, hk => ⟨h.tm _ hk.1, h.tm _ hk.2.1, h.ty _ hk.2.2⟩
@@ -178,7 +179,7 @@ theorem tmKey_inj {s : Store} (hs : StoreOk s) :
   intro k₁ k₂ h₁ h₂ h
   cases k₁ <;> cases k₂ <;> simp only [tmKey, TmKey.const.injEq, TmKey.fvar.injEq,
     TmKey.bvar.injEq, TmKey.app.injEq, TmKey.abs.injEq, reduceCtorEq] at h
-  · rw [h.1, cProvKey_inj hs h₁.1 h₂.1 h.2.1, hs.inv.tyUniq _ _ h₁.2 h₂.2 h.2.2]
+  · rw [h.1, cProvKey_inj hs h₁.1 h₂.1 h.2.1, hs.inv.tyUniq _ _ h₁.2.1 h₂.2.1 h.2.2]
   · rw [h.1, hs.inv.tyUniq _ _ h₁ h₂ h.2]
   · rw [h.1, hs.inv.tyUniq _ _ h₁ h₂ h.2]
   · rw [hs.inv.tmUniq _ _ h₁.1 h₂.1 h.1, hs.inv.tmUniq _ _ h₁.2.1 h₂.2.1 h.2.1,
@@ -366,7 +367,7 @@ theorem erase_inj_aux {s : Store} (hs : StoreOk s) : ∀ N : Nat,
         simp only [eraseTKind, TKind.const.injEq, TKind.fvar.injEq, TKind.bvar.injEq,
           TKind.app.injEq, TKind.abs.injEq, reduceCtorEq] at he
       · simp only [Term.mk.sizeOf_spec, TKind.const.sizeOf_spec] at hsz
-        rw [he.1, ihCP _ _ (by omega) n₁.1 n₂.1 he.2.1, ihTy _ _ (by omega) n₁.2 n₂.2 he.2.2]
+        rw [he.1, ihCP _ _ (by omega) n₁.1 n₂.1 he.2.1, ihTy _ _ (by omega) n₁.2.1 n₂.2.1 he.2.2]
       · simp only [Term.mk.sizeOf_spec, TKind.fvar.sizeOf_spec] at hsz
         rw [he.1, ihTy _ _ (by omega) n₁ n₂ he.2]
       · simp only [Term.mk.sizeOf_spec, TKind.bvar.sizeOf_spec] at hsz

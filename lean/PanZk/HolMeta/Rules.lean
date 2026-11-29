@@ -16,7 +16,8 @@ open Std.Do
 
 /-- None of the options that weaken a side condition is set. -/
 def Normal (s : Store) : Prop :=
-  s.options.weakEqMp = false ∧ s.options.weakAbs = false ∧ s.options.weakEq = false
+  s.options.weakEqMp = false ∧ s.options.weakAbs = false ∧ s.options.weakEq = false ∧
+    s.options.weakConstTerm = false
 
 theorem Normal.mono {s s' : Store} (h : Ext s s') (hn : Normal s) : Normal s' := by
   unfold Normal
@@ -506,7 +507,7 @@ theorem ruleEqMp_rel {s s' : Store} {th₁ th₂ th : Thm} (hs : StoreOk s) (hn 
   · cases h
   · rename_i lhs rhs s₁ hd
     obtain ⟨⟨w₁⟩, _⟩ := thmOk_isBool t₁
-    obtain ⟨rfl, hli, hri, _, hshape⟩ := destEq_rel hs t₁.concl hn.2.2 w₁ hd
+    obtain ⟨rfl, hli, hri, _, hshape⟩ := destEq_rel hs t₁.concl hn.2.2.1 w₁ hd
     split at h
     · cases h
     · rename_i hchk
@@ -584,13 +585,13 @@ theorem ruleApp_rel {s s' : Store} {th₁ th₂ th : Thm} (hs : StoreOk s) (hn :
   obtain ⟨⟨l₁, r₁⟩, s₁, hd₁, k₁⟩ := bind_ok h
   clear h
   obtain ⟨⟨w₁⟩, _⟩ := thmOk_isBool t₁
-  obtain ⟨hs₁e, hl₁, hr₁, hty₁, hsh₁⟩ := destEq_rel hs t₁.concl hn.2.2 w₁ hd₁
+  obtain ⟨hs₁e, hl₁, hr₁, hty₁, hsh₁⟩ := destEq_rel hs t₁.concl hn.2.2.1 w₁ hd₁
   subst hs₁e
   dsimp only at k₁
   obtain ⟨⟨l₂, r₂⟩, s₂, hd₂, k₂⟩ := bind_ok k₁
   clear k₁
   obtain ⟨⟨w₂⟩, _⟩ := thmOk_isBool t₂
-  obtain ⟨hs₂e, hl₂, hr₂, hty₂, hsh₂⟩ := destEq_rel hs t₂.concl hn.2.2 w₂ hd₂
+  obtain ⟨hs₂e, hl₂, hr₂, hty₂, hsh₂⟩ := destEq_rel hs t₂.concl hn.2.2.1 w₂ hd₂
   subst hs₂e
   dsimp only at k₂
   obtain ⟨a, s₃, ha, k₃⟩ := bind_ok k₂

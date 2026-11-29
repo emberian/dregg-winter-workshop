@@ -18,7 +18,7 @@ theorem typeOf_image {s : Store} (hs : StoreOk s) {t : Term} (h : tmImage s t) :
   have hn := hs.tmOk t h
   obtain ⟨i, k⟩ := t
   cases k <;> simp only [Term.kind, TmNodeOk] at hn <;> simp only [Term.typeOf]
-  · exact hn.2
+  · exact hn.2.1
   · exact hn
   · exact hn
   · exact hn.2.2
@@ -220,6 +220,10 @@ theorem destApp_rel {s s' : Store} {t f a : Term} (h : destApp t s = .ok (f, a) 
     exact ⟨rfl, ty, hk⟩
   · cases h
 
+theorem instE_eqShape (X : HolType) :
+    InstE eqName (eraseCProv .undef) (arrowAt 0 X (arrowAt 0 X (boolAt 0))) :=
+  ⟨fun _ => X, rfl⟩
+
 theorem mkEq_rel {s s' : Store} {l r e : Term} (hs : StoreOk s)
     (hl : tmImage s l) (hr : tmImage s r) (h : mkEq l r s = .ok e s') :
     StoreOk s' ∧ Ext s s' ∧ tmImage s' e ∧ l.typeOf = r.typeOf ∧
@@ -250,7 +254,9 @@ theorem mkEq_rel {s s' : Store} {l r e : Term} (hs : StoreOk s)
           · cases h
           · rename_i eqc s₄ hc
             obtain ⟨hs₄, e₄, hci, hck⟩ := internTm_rel hs₃
-              (kind := .const eqName .undef eqTy) ⟨trivial, heqi⟩ hc
+              (kind := .const eqName .undef eqTy) ⟨trivial, heqi, by
+                rw [eraseTy_arrow_kind heqk, eraseTy_arrow_kind harrk, eraseTy_bool_kind hbk]
+                exact instE_eqShape _⟩ hc
             split at h
             · cases h
             · rename_i el s₅ hel

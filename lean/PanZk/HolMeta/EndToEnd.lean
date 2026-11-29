@@ -33,7 +33,7 @@ theorem inv_setVersion {s : Store} (hi : Inv s) (v : Nat) : Inv { s with version
     fun th hth => ThmOk.grow g (hi.exports th hth)⟩
 
 theorem empty_inv : Inv (Store.empty {}) :=
-  ⟨empty_storeOk {}, ⟨rfl, rfl, rfl⟩, fun _ h => (by cases h),
+  ⟨empty_storeOk {}, ⟨rfl, rfl, rfl, rfl⟩, fun _ h => (by cases h),
     fun _ _ h => (by simp [Store.empty] at h), fun _ h => (by cases h)⟩
 
 /-- A `try` whose handler always throws succeeds only when its body does. -/
