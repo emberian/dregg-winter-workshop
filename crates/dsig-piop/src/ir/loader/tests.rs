@@ -89,6 +89,18 @@ fn pins_match_and_fixtures_load() {
 }
 
 #[test]
+fn oversized_bytes_rejected_before_the_pin() {
+    // A pin that matches the oversized bytes does not help: the length is checked first.
+    let big = vec![0u8; MAX_BYTES + 1];
+    let p = digest_domain(&big, DCBOR_PIN_DOMAIN);
+    assert_eq!(PiopDescriptor::from_canonical_dcbor(&big, &p).err(), Some(DescriptorError::TooLarge));
+    // At the bound the length check passes and the next check (canonical dCBOR) decides.
+    let edge = vec![0u8; MAX_BYTES];
+    let p = digest_domain(&edge, DCBOR_PIN_DOMAIN);
+    assert_eq!(PiopDescriptor::from_canonical_dcbor(&edge, &p).err(), Some(DescriptorError::NonCanonical));
+}
+
+#[test]
 fn pin_is_checked_before_parsing() {
     let mut wrong = pin(BOX_PIN);
     wrong[31] ^= 1;
