@@ -12,6 +12,7 @@ import PanZk.HolMeta.Store
 import PanZk.HolMeta.Refine
 import PanZk.HolMeta.Rules
 import PanZk.HolMeta.Inst
+import PanZk.HolMeta.Close
 import PanZk.Pancake.Vector
 import PanZk.Pancake.Pan
 import PanZk.Pancake.Compile
