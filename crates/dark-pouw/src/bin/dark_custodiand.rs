@@ -363,19 +363,31 @@ fn run_ops(c: &mut Client, seed: u64) -> Result<Vec<(&'static str, f64, usize)>,
     // RMS_NORM: 3 rows of 5120 with an outlier, one row of tiny values
     {
         let (rows, d) = (3usize, 5120usize);
-        let eps = 1e-6;
+        let eps: f64 = 1e-6;
         let mut x = vec![0f64; rows * d];
         for (i, v) in x.iter_mut().enumerate() {
             let r = i / d;
             *v = (g.f() * 2.0 - 1.0) * [3.0, 0.05, 900.0][r];
         }
         x[2 * d + 17] = 4800.0;
+        // a fourth row of near-zero values, where the eps term dominates (seen in real q/k norm inputs)
+        let rows = 4usize;
+        x.extend((0..d).map(|_| (g.f() * 2.0 - 1.0) * 2.5e-4));
         let mut xs = Vec::new();
         let mut cs = Vec::new();
         for r in 0..rows {
             let row = &x[r * d..(r + 1) * d];
             let amax = row.iter().fold(0f64, |m, v| m.max(v.abs()));
-            let e = amax.log2().ceil() as i32; // max |x'| in (1/2, 1]
+            // e = max(e_x, e_c) as in the llama.cpp client: max |x'| in (1/2, 1], or the smallest e with c < d
+            let ex = amax.log2().ceil() as i32;
+            let mut ec = (eps.log2() / 2.0).floor() as i32 + 1;
+            while d as f64 * eps * (2f64).powi(-2 * (ec - 1)) < d as f64 {
+                ec -= 1;
+            }
+            while d as f64 * eps * (2f64).powi(-2 * ec) >= d as f64 {
+                ec += 1;
+            }
+            let e = ex.max(ec);
             let sc = (2f64).powi(-e);
             xs.extend(row.iter().map(|&v| fp_of(v * sc, ops::X_FRAC)));
             cs.push(fp_of(d as f64 * eps * sc * sc, 32));
