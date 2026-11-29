@@ -13,10 +13,15 @@
 //! `eval_rings[ln][s] = <H_s, w_ln>`.
 //!
 //! The folded tier commitments `t2_ln = sum_{i0} c0 G u2[i0]` and `t1_ln = sum_{i1} c1 G z1_ln[i1]`
-//! are not sent. Each is a function of a vector that is already bound when the challenge after it
-//! is drawn: `u2` by `root` (in the header), so `t2_ln` is fixed once `c0` is drawn and binds
-//! `z1_ln` through `A1` before `c1`; then `t1_ln` is fixed once `c1` is drawn and binds `w_ln`
-//! through `A2` before `thetas`. The two middle constraints state exactly these two bindings.
+//! are not sent, and `z1_ln` and `w_ln` reach the transcript only inside the `LaBRADOR` witness
+//! commitment, after `c1` and `thetas`. What fixes them earlier is computational: `u2` is bound by
+//! `root` (in the header), so `t2_ln` is determined once `c0` is drawn, and an accepting `z1_ln`
+//! must be a short `A1`-preimage of it; a `z1_ln` that moved with `c1` would give a short
+//! `A1`-kernel vector. Likewise `t1_ln` is determined once `c1` is drawn and `w_ln` must be a
+//! short `A2`-preimage of it before `thetas`. This is Module-SIS for `A1` and `A2` at the norms
+//! the witness digits allow for `z1` and `w`, the same assumption the fold extraction already
+//! needs; it is not the unconditional fixing that absorbing `t2_ln` and `t1_ln` gave. Those norms
+//! are large (see `notes/compress.md`, finding 2).
 
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
