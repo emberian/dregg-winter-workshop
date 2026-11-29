@@ -31,6 +31,10 @@ name = "vulkan_dark_pouw_bench"
 path = "src/bin/vulkan_dark_pouw_bench.rs"
 
 [[bin]]
+name = "c127_gpu_fhe_bench"
+path = "src/bin/c127_gpu_fhe_bench.rs"
+
+[[bin]]
 name = "bonsai27b_full_layer0_3proc"
 path = "src/bin/bonsai27b_full_layer0_3proc.rs"
 
