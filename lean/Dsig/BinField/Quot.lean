@@ -344,6 +344,36 @@ theorem red_eq_zero_iff (x : Pol F) : red m x = zero ↔ ∃ c, x = mul (Pol.mk 
 /-- The class of `X`. -/
 def K.X : K m := red m Pol.X
 
+/-- Scalar multiple in `K m`. -/
+def K.smul (c : F) (a : K m) : K m := ⟨psmul c a.1, by rw [length_psmul, a.2]⟩
+
+/-- Multiplication by `X` in `K m`. -/
+def K.mulX (a : K m) : K m := ⟨mulXmod m.low a.1, length_mulXmod _ _ a.2⟩
+
+theorem addHead_zero : ∀ v : List F, addHead zero v = v
+  | [] => rfl
+  | a :: v => by rw [addHead, zero_add]
+
+theorem K.C_mul (c : F) (a : K m) : mul (red m (Pol.C c)) a = K.smul m c a := by
+  conv => lhs; rw [← red_mk_val m a]
+  rw [← red_mul, ← Pol.mk_psmul]
+  exact K.ext (modg_self m _ (by rw [length_psmul, a.2]))
+
+theorem K.X_mul (a : K m) : mul (K.X m) a = K.mulX m a := by
+  conv => lhs; rw [← red_mk_val m a]
+  rw [K.X, ← red_mul, ← Pol.mk_zero_cons]
+  exact K.ext (by
+    show modg m.low (zero :: a.1) = mulXmod m.low a.1
+    rw [modg, modg_self m a.1 a.2, addHead_zero])
+
+/-- Product in `K m` by Horner's rule over the coefficients of the left factor. -/
+theorem K.mul_horner (b : K m) : ∀ p : List F,
+    mul (red m (Pol.mk p)) b = p.foldr (fun c acc => add (K.mulX m acc) (K.smul m c b)) zero
+  | [] => LawfulCommRing.zero_mul b
+  | c :: p => by
+    rw [Pol.mk_cons, red_add, red_mul, right_distrib, mul_assoc, K.C_mul, ← K.X, K.X_mul,
+      K.mul_horner b p, List.foldr_cons, add_comm]
+
 end Ring
 
 /-! ## The elements of `K m` -/
