@@ -3,7 +3,7 @@
 Code:
 - `crates/dark-pouw/src/coheld5/`: pair-derived keys, co-held components, fingerprint checks, `Checked<T>`.
 - `crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/coheld5.rs`: the Mode B wiring in the 3-process Bonsai layer.
-- `crates/dark-fhe-active/`: a standalone harness with client and miner (`fhe_active_3proc`), and the bench. It also holds the keygen proof (`wf.rs`), which the protocol no longer uses.
+- `crates/dark-fhe-active/`: a standalone harness with client and miner (`fhe_active_3proc`), and the bench.
 
 Lean: `lean/Hfhss/ActiveFhe.lean`.
 
@@ -20,7 +20,7 @@ A custodian could use any key share, publish any body share `B_p = A S_p + Delta
 
 ## 2. Trust model
 
-Key secrecy is now **honest-majority**. In the semi-honest key generation each custodian drew its share from its own seed, so recovering the key took all three. Now any **two colluding custodians together know every key component, and hence the whole key `S`**: they can decrypt every ciphertext under it. Against one corrupt custodian nothing is lost. Its unknown part of the key has the same distribution as in the semi-honest scheme, and so does its unknown part of the noise (below). The Core-SVP estimate in `bonsai_ternary_pouw` therefore still applies. Pair seeds come from the pair's channel: the lower id samples and sends, a key exchange in a deployment. Co-holding is what lets the checks run with no proof and no extra round. A deployment that needs key secrecy against two colluding custodians needs the independent-key design with a well-formedness proof (section 6).
+Key secrecy is now **honest-majority**. In the semi-honest key generation each custodian drew its share from its own seed, so recovering the key took all three. Now any **two colluding custodians together know every key component, and hence the whole key `S`**: they can decrypt every ciphertext under it. Against one corrupt custodian nothing is lost. Its unknown part of the key has the same distribution as in the semi-honest scheme, and so does its unknown part of the noise (below). The Core-SVP estimate in `bonsai_ternary_pouw` therefore still applies. Pair seeds come from the pair's channel: the lower id samples and sends, a key exchange in a deployment. Co-holding is what lets the checks run with no proof and no extra round. Section 6 explains why no deployment here needs key secrecy against two colluding custodians.
 
 ## 3. Protocol (Mode B)
 
@@ -108,17 +108,36 @@ Statistical smudging is impossible inside `Q5`. Hiding a noise bound `tau` to `2
 - **Mode B** opens nothing noise-bearing and uses no flooding (section 3).
 - **The standalone harness** opens the phase `Delta X W + E W + sum phi` to the client, with six flood terms uniform in `[-2^10, 2^10]`. The client therefore learns `E W` blurred by noise of standard deviation about `2^10.5`. With its own `X` it gets noisy linear equations in `A S W`. That is not hidden. The harness exists to test the checks, and decryption to a client should go through the MPC rounding and output MACs, as the Bonsai pipeline does.
 
-## 6. The keygen well-formedness proof (`dark-fhe-active/src/wf.rs`)
+## 6. Decision: no keygen well-formedness proof (deleted)
 
-The 3-custodian protocol no longer needs it (section 3). It remains the right tool for a custodian whose key share nobody else co-holds, i.e. key secrecy against two colluding custodians. Its status:
+A proof that a published key share is a well-formed Matrix-LWE sample is needed only where a custodian's key share is chosen by that custodian alone, i.e. where keys are not pair-derived. That design buys one thing over pair derivation: key secrecy against two colluding custodians. In this system that buys nothing.
 
-- **Size.** `518,700 B` at `K = 6144`, against a `64 KiB` target and about `10 MiB` in ePrint 2026/3042. It is proved in `19.2 s` (2 laptop threads) or `7.3 s` (32 threads, bb2) and verified in `0.29` to `0.38 s`. 58% of the bytes are the PCS's rank-12 commitments (26 per opening, `5,856 B` each). Those figures went to the `dsig-compress` lane, which is reworking commitment size in `dsig-lattice-pcs`; this proof will be rebuilt on its result rather than duplicated here. Not done.
-- **Zero-knowledge: not done.** The PCS is binding only. The proof exposes 99 witness-dependent extension-field elements, and the PCS openings expose folded combinations of the committed key (the LaBRADOR final witness). Masking those needs a hiding commitment and a masked final opening (rejection sampling) inside the PCS. It is not implemented, and the proof is not zero-knowledge.
-- **Soundness of the sumchecks and the PCS opening** is not formalised. `wf_extract_nowrap` states what an accepted opening implies.
+- **The data the key protects is already exposed to two colluders.** The `Q5` key encrypts only the activation entering `out_proj`. That activation is the output of a verified truncation, which is pair-held by the call's two evaluators (`vgates.rs`). The pair holds both of its shares and reconstructs it without the key. The MPC's MAC key is replicated: each `Delta_i` is known to two custodians, so two colluders also hold all of `Delta` and can forge every check. Privacy and integrity of the whole layer are honest-majority already. An independent-key `Q5` custodian would not change that.
+- **The other parties are covered.** The miner, an outsider, and one corrupt custodian (with or without the miner) all face an unknown part of the key and noise. The estimate below covers those views.
+- **No other user.** Nothing else in the repository consumed the proof or the published key share (`grep` over Rust, Lean and the notes).
+
+So the proof path is deleted rather than kept half-built:
+- `dark-fhe-active/src/wf.rs`, the proof and key-share wire encodings, the bench's keygen section and the `dsig-field` / `dsig-lattice-pcs` dependencies;
+- the Lean statements that modeled it: `wf_extract_nowrap` and its tooth, the ternary zero-check, the quotient-digit bound, and the binding of co-held components to a published key.
+
+Its last measurements stay as historical records of the commits they name (`validation/results/fhe_active_bench.json` at `df6f910`, `fhe_active_bench_bb2.json` at `ba4f78c`). They were `518,700 B` at `K = 6144` (`379,144 B` at the `K = 256` test size) and not zero-knowledge. That was against a `64 KiB` target that no longer applies.
+
+If a deployment ever needs keys that are not pair-derived (custodians outside a single honest-majority MPC, or a public key for outside encryptors), it needs that proof back. It would then need zero-knowledge masking inside the PCS (a hiding commitment and a masked final opening) and a smaller PCS opening; the old breakdown put 58% of the bytes in the rank-12 commitments.
+
+### Security estimate for the pair-derived sampler (`spikes/coheld5_lwe_estimate.py`)
+
+The driver reuses the distributions and attacks of `spikes/compact_mlwe_lwe_estimate.py` with the component counts of `coheld5`: key components `+-1` w.p. `1/6`, noise components `+-1` w.p. `1/8`. `q = Q5`, `d_LWE = 2048`, sample cap `2^16`.
+
+| view | components | `sigma_s^2` | `sigma_e^2` | `P(s = 0)` | primal | dual | hybrid | min classical / quantum |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| one corrupt custodian | 2 | 0.667 | 0.500 | 0.500 | 141.6 | 141.3 | 139.7 | **139.7 / 125.9** |
+| outsider (miner, ciphertext only) | 6 | 2.000 | 1.500 | 0.284 | 149.2 | 148.9 | not run | 148.9 / 135.2 (primal, dual); >= 139.7 / 125.9 by reduction |
+
+The one-corrupt view is the semi-honest one exactly (same component laws), so it reproduces the pinned 139.7 / 125.9 bits of `bonsai_ternary_pouw`. The hybrid's probability-order enumeration is infeasible for the outsider's 13-point secret law, so the outsider row bounds it by a reduction instead. Adding `A S_k + E_k` for fresh samples of the four components a corrupt custodian knows maps a one-corrupt instance to an outsider instance with exactly the outsider distribution. So every outsider attack is a one-corrupt attack. The security of the path is the one-corrupt figure. Its quantum value is below 128 bits, as the module doc of `bonsai_ternary_pouw` already states; this is not new with pair derivation. Two colluding custodians know the key (section 2).
 
 ## 7. Open
 
-- **The full malicious-custodian suite** (`--suite`, Mode A classes plus the updated `modeb_body`/`modeb_dec` rows) was not rerun after this change. Only `--suite-modeb` was.
+- **Full malicious-custodian suite** (`--suite`, 2 tokens, rerun after the Mode B wiring): all 20 custodian classes and the out-of-calibration input have their teeth, including `modeb_body` and `modeb_dec` under the fingerprint check.
 - **Selective failure inside the verified gates (MPC side, reported to that lane).** This affects the wrap decode of step 5 too. `trunc_v` returns the first dealer's run and only checks `delta^3 = delta` against the second. A first dealer that adds 1 to both floor parts (MACs consistent) makes the residual `c1 - c2 - 1`, which aborts exactly when `c1 = 0, c2 = 1`. Both carries depend on the input's low bits, so the abort probability depends on the phase. The fix belongs in `trunc_v` (an exact check of both runs).
   - A truncation dealer that tampers only `F_lo` (not `F_hi`) changes the output iff the opened `z' < H`. Knowing its mask `u`, it thereby chooses a threshold on the secret `x`, so the dual check's abort leaks one comparison bit.
   - The `trunc_mod` unwrap dealer has the same shape. It feeds the message components, so a data-dependent error there makes the message check abort data-dependently.

@@ -15,6 +15,9 @@
 //!   rows. Core-SVP (`spikes/compact_mlwe_lwe_estimate.py` with `q = Q5`, `n = 2048`, `m <= 2^16`) against one
 //!   corrupt custodian, minimum over attacks including the probability-ordered hybrid of ePrint 2026/2117:
 //!   139.7 bits classical, 125.9 bits quantum. The quantum figure is below 128 bits.
+//!   The pair-derived keys of `coheld5` (`spikes/coheld5_lwe_estimate.py`) give the same one-corrupt view; their
+//!   outsider view (key variance 2, noise variance 3/2) is 148.9 / 135.2 bits by primal and dual and at least the
+//!   one-corrupt figure by reduction.
 //! - **Planes.** The miner works on the five residue planes of `B` and `W_int`, which are exactly
 //!   `Z_{Q5} ~= prod GF(p_t)`: CRT of the five plane products is `B * W_int mod Q5`, all that decryption needs.
 //!   Stacking several projections that read the same activation (`[W_gate | W_up]`) into one weight makes the
