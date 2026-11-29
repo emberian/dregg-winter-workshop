@@ -1,57 +1,13 @@
 //! Fixed FIPS 202 `Keccak-f[1600]` characteristic-2 layer: `theta + rho + pi` as a single sparse
 //! `F_2`-linear wiring map of fan-in 11, additive `iota`, and degree-2 `chi` (`(w0 ^ w2) ^ (w1 * w2)`).
 
-use std::sync::OnceLock;
-
 use dsig_binfield::BinExt;
-use dsig_field::keccak::{PI_SRC, RHO};
+use dsig_field::keccak::bitsliced::maps;
 
-use crate::layout::{BitsBlock, ROW_VARS, STATE_BITS, round_constant};
+use crate::layout::{ROW_VARS, STATE_BITS, round_constant};
 
 /// Marker for the fixed FIPS 202 degree-2 `chi` gate polynomial `(w0 ^ w2) ^ (w1 * w2)`.
 pub(crate) struct ChiGate;
-
-/// Precomputed bit-level linear maps for `B = pi(rho(theta(A)))` and shifted `chi` inputs
-/// `(W_0, W_1, W_2)` on `0..1600`, evaluated in reverse topological order (`Flock`,
-/// Bünz–Rothblum–Wang `arXiv:2607.27491` §4.5) so `A_0^T * e` uses pure XORs across `pi^T`,
-/// `rho^T`, and `theta^T`.
-pub(crate) struct LinearMaps {
-    /// For each `j in 0..1600`, the row index in `t = theta(A)` that `B[j] = pi(rho(t))[j]` reads.
-    pub rho_pi_src: [u16; STATE_BITS],
-    /// For each `j in 0..1600`, `(x+1)%5`, `(x+2)%5`, `(x+4)%5`, and `(x+3)%5` neighbours in the
-    /// same `(y, z)` plane (`prev1[next1[j]] == j`, `prev2[next2[j]] == j`).
-    pub next1: [u16; STATE_BITS],
-    pub next2: [u16; STATE_BITS],
-    pub prev1: [u16; STATE_BITS],
-    pub prev2: [u16; STATE_BITS],
-}
-
-pub(crate) fn maps() -> &'static LinearMaps {
-    static MAPS: OnceLock<LinearMaps> = OnceLock::new();
-    MAPS.get_or_init(|| {
-        let mut rho_pi_src = [0u16; STATE_BITS];
-        let mut next1 = [0u16; STATE_BITS];
-        let mut next2 = [0u16; STATE_BITS];
-        let mut prev1 = [0u16; STATE_BITS];
-        let mut prev2 = [0u16; STATE_BITS];
-        for y in 0..5 {
-            for x in 0..5 {
-                let lane = x + 5 * y;
-                let src_lane = PI_SRC[lane];
-                let rot = RHO[src_lane] as usize;
-                for z in 0..64 {
-                    let j = 64 * lane + z;
-                    rho_pi_src[j] = (64 * src_lane + (z + 64 - rot) % 64) as u16;
-                    next1[j] = (64 * ((x + 1) % 5 + 5 * y) + z) as u16;
-                    next2[j] = (64 * ((x + 2) % 5 + 5 * y) + z) as u16;
-                    prev1[j] = (64 * ((x + 4) % 5 + 5 * y) + z) as u16;
-                    prev2[j] = (64 * ((x + 3) % 5 + 5 * y) + z) as u16;
-                }
-            }
-        }
-        LinearMaps { rho_pi_src, next1, next2, prev1, prev2 }
-    })
-}
 
 impl ChiGate {
     /// Characteristic-2 `chi`: `w0 ^ ((1 ^ w1) * w2) = (w0 ^ w2) ^ (w1 * w2)`.
@@ -136,72 +92,10 @@ impl ChiGate {
     }
 }
 
-/// Compute `B = pi(rho(theta(below)))` for 64 bitsliced instances in one `[u64; 1600]` block.
-#[inline]
-pub(crate) fn linear_step(below: &BitsBlock) -> BitsBlock {
-    let m = maps();
-    let mut c = [[0u64; 64]; 5];
-    for x in 0..5 {
-        for z in 0..64 {
-            c[x][z] = below[64 * x + z]
-                ^ below[64 * (x + 5) + z]
-                ^ below[64 * (x + 10) + z]
-                ^ below[64 * (x + 15) + z]
-                ^ below[64 * (x + 20) + z];
-        }
-    }
-    let mut t = *below;
-    for x in 0..5 {
-        let c_prev = (x + 4) % 5;
-        let c_next = (x + 1) % 5;
-        for z in 0..64 {
-            let d = c[c_prev][z] ^ c[c_next][(z + 63) % 64];
-            for y in 0..5 {
-                t[64 * (x + 5 * y) + z] ^= d;
-            }
-        }
-    }
-    let mut b = [0u64; STATE_BITS];
-    for j in 0..STATE_BITS {
-        b[j] = t[m.rho_pi_src[j] as usize];
-    }
-    b
-}
-
-/// Compute `(W_0, W_1, W_2)` for 64 bitsliced instances from `below`.
-#[inline]
-pub(crate) fn chi_inputs(below: &BitsBlock) -> (BitsBlock, BitsBlock, BitsBlock) {
-    let m = maps();
-    let b = linear_step(below);
-    let mut w1 = [0u64; STATE_BITS];
-    let mut w2 = [0u64; STATE_BITS];
-    for j in 0..STATE_BITS {
-        w1[j] = b[m.next1[j] as usize];
-        w2[j] = b[m.next2[j] as usize];
-    }
-    (b, w1, w2)
-}
-
-/// Advance a 64-instance bitsliced block by one Keccak round (`mask` = active instance mask in `u64`).
-#[inline]
-pub(crate) fn round_bitsliced(below: &BitsBlock, rc: u64, active_mask: u64) -> BitsBlock {
-    let (w0, w1, w2) = chi_inputs(below);
-    let mut out = [0u64; STATE_BITS];
-    for j in 0..STATE_BITS {
-        out[j] = (w0[j] ^ ((!w1[j]) & w2[j])) & active_mask;
-    }
-    let mut v = rc;
-    while v != 0 {
-        let z = v.trailing_zeros() as usize;
-        out[z] ^= active_mask;
-        v &= v - 1;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_field::keccak::bitsliced::{chi_inputs, round as round_bitsliced};
     use dsig_field::keccak::round;
     use dsig_field::rng::SplitMix64;
 

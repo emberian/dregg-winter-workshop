@@ -17,8 +17,8 @@ use dsig_binfield::poly::{eq_table, fold};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::par;
 
-use crate::layers::chi_inputs;
-use crate::layout::{BitsBlock, ROW_VARS, ROWS, STATE_BITS, Trace};
+use dsig_field::keccak::bitsliced::{Block, chi_inputs};
+use crate::layout::{ROW_VARS, ROWS, STATE_BITS, Trace};
 
 /// Extract even-indexed bits (`0, 2, ..., 62`) of `x` into `u32`.
 #[inline(always)]
@@ -115,7 +115,7 @@ pub(crate) fn prove_main(
     let eq_blk_full = eq_table(&rb_target[lane_vars..]);
 
     // Precompute `(w0, w1, w2)` per 64-instance block in parallel (`38.4 KiB` per block).
-    let block_chi: Vec<(BitsBlock, BitsBlock, BitsBlock)> =
+    let block_chi: Vec<(Block, Block, Block)> =
         par::map_range(num_blocks, 4, |g| chi_inputs(&trace.blocks[g][layer_idx - 1]));
 
     let mut rho_b = Vec::with_capacity(m);

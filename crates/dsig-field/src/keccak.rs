@@ -5,6 +5,8 @@
 //! two children are 100 bytes, under the 136-byte rate, so an internal Merkle node costs one
 //! 12-round permutation.
 
+pub mod bitsliced;
+
 /// Lanes of the state, `A[x + 5y]`.
 pub type State = [u64; 25];
 

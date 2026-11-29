@@ -4,7 +4,8 @@ use dsig_binfield::BinTranscript;
 use dsig_binfield::poly::mle_eval_bits;
 use dsig_field::rng::SplitMix64;
 
-use crate::layout::{STATE_BITS, Trace, Variant, boundary_words, round_constant, unpack_64_states};
+use crate::layout::{STATE_BITS, Trace, Variant, boundary_words, round_constant};
+use dsig_field::keccak::bitsliced;
 use crate::prover::prove_trace;
 use crate::verifier::{Boundary, verify};
 
@@ -21,7 +22,7 @@ fn accepted(variant: Variant, count: usize, inputs: &[crate::State], trace: &Tra
     let mut all_out = Vec::with_capacity(trace.total_halves);
     for (blk_idx, layers) in trace.blocks.iter().enumerate() {
         let take = (trace.total_halves - blk_idx * 64).min(64);
-        all_out.extend(unpack_64_states(&layers[trace.rounds], take));
+        all_out.extend(bitsliced::unpack(&layers[trace.rounds], take));
     }
     let (mid, out) = if variant.mixed() { (&all_out[..count], &all_out[count..]) } else { (&all_out[..0], &all_out[..]) };
     let words = |b: Boundary| -> Vec<u64> {
@@ -67,7 +68,7 @@ fn lying_about_one_layer_bit_is_caught() {
                     } else {
                         round_constant(l - 1, true)
                     };
-                    bad.blocks[blk_idx][l] = crate::layers::round_bitsliced(&bad.blocks[blk_idx][l - 1], rc, mask);
+                    bad.blocks[blk_idx][l] = bitsliced::round(&bad.blocks[blk_idx][l - 1], rc, mask);
                 }
                 let proof = prove_trace(variant, b"prop-boundary", &bad, &mut BinTranscript::new(b"prop"));
                 assert_eq!(
@@ -92,7 +93,7 @@ fn lying_about_one_layer_bit_is_caught() {
                 } else {
                     round_constant(l - 1, true)
                 };
-                forged.blocks[0][l] = crate::layers::round_bitsliced(&forged.blocks[0][l - 1], rc, mask);
+                forged.blocks[0][l] = bitsliced::round(&forged.blocks[0][l - 1], rc, mask);
             }
             let (_, honest_outs, _) = Trace::build(variant, &inputs);
             let proof = prove_trace(variant, b"forged-in", &forged, &mut BinTranscript::new(b"forged"));

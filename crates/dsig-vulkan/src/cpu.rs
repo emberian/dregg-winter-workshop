@@ -1,13 +1,15 @@
 //! Explicit CPU reference implementations of every GPU kernel, built only on the public APIs of
-//! the dsig-v2 crates. Where the prover's own routine is crate-private (the bitsliced trace and
-//! the `k = 0` main-sumcheck round of dsig-keccak-gkr), this module carries the same algorithm
-//! (same bit layout, same byte lookup tables, same `par` chunking), so CPU timings measure the
-//! production code path; the tests tie it to the prover through its public proof bytes.
+//! the dsig-v2 crates. The bitsliced trace runs the shared `dsig_field::keccak::bitsliced`
+//! rounds the prover uses. Where the prover's own routine is crate-private (the `k = 0`
+//! main-sumcheck round of dsig-keccak-gkr), this module carries the same algorithm (same bit
+//! layout, same byte lookup tables, same `par` chunking), so CPU timings measure the production
+//! code path; the tests tie it to the prover through its public proof bytes.
 
 use dsig_binfield::BinExt;
 use dsig_binfield::poly::eq_table;
 use dsig_field::fp::{Fp, P};
-use dsig_field::keccak::{Digest, PI_SRC, RC, RHO, State, hash_leaf, round};
+use dsig_field::keccak::bitsliced::{self, Block};
+use dsig_field::keccak::{Digest, RC, State, hash_leaf, round};
 use dsig_field::merkle::MerkleTree;
 use dsig_field::par;
 use dsig_keccak_gkr::Variant;
@@ -16,8 +18,7 @@ use dsig_lattice_pcs::ring64::{RING_DIM, Ring64Coeff, Ring64Ntt, decompose_balan
 
 use crate::Error;
 
-/// Bitsliced state bits per block word table.
-pub const STATE_BITS: usize = 1600;
+pub use dsig_field::keccak::bitsliced::STATE_BITS;
 
 /// `(rounds, first round-constant index)` of a trace variant.
 pub fn trace_rounds(variant: Variant) -> Result<(usize, usize), Error> {
@@ -51,100 +52,6 @@ pub fn keccak_states(variant: Variant, inputs: &[State]) -> Result<Vec<State>, E
     Ok(per.into_iter().flatten().collect())
 }
 
-type BitsBlock = [u64; STATE_BITS];
-
-struct Maps {
-    rho_pi_src: [u16; STATE_BITS],
-    next1: [u16; STATE_BITS],
-    next2: [u16; STATE_BITS],
-}
-
-fn maps() -> &'static Maps {
-    static M: std::sync::OnceLock<Maps> = std::sync::OnceLock::new();
-    M.get_or_init(|| {
-        let mut m = Maps { rho_pi_src: [0; STATE_BITS], next1: [0; STATE_BITS], next2: [0; STATE_BITS] };
-        for y in 0..5 {
-            for x in 0..5 {
-                let lane = x + 5 * y;
-                let src = PI_SRC[lane];
-                let rot = RHO[src] as usize;
-                for z in 0..64 {
-                    let j = 64 * lane + z;
-                    m.rho_pi_src[j] = (64 * src + (z + 64 - rot) % 64) as u16;
-                    m.next1[j] = (64 * ((x + 1) % 5 + 5 * y) + z) as u16;
-                    m.next2[j] = (64 * ((x + 2) % 5 + 5 * y) + z) as u16;
-                }
-            }
-        }
-        m
-    })
-}
-
-fn linear_step(below: &BitsBlock) -> BitsBlock {
-    let m = maps();
-    let mut c = [[0u64; 64]; 5];
-    for x in 0..5 {
-        for z in 0..64 {
-            c[x][z] = below[64 * x + z] ^ below[64 * (x + 5) + z] ^ below[64 * (x + 10) + z] ^ below[64 * (x + 15) + z] ^ below[64 * (x + 20) + z];
-        }
-    }
-    let mut t = *below;
-    for x in 0..5 {
-        for z in 0..64 {
-            let d = c[(x + 4) % 5][z] ^ c[(x + 1) % 5][(z + 63) % 64];
-            for y in 0..5 {
-                t[64 * (x + 5 * y) + z] ^= d;
-            }
-        }
-    }
-    let mut b = [0u64; STATE_BITS];
-    for j in 0..STATE_BITS {
-        b[j] = t[m.rho_pi_src[j] as usize];
-    }
-    b
-}
-
-fn chi_inputs(below: &BitsBlock) -> (BitsBlock, BitsBlock, BitsBlock) {
-    let m = maps();
-    let b = linear_step(below);
-    let mut w1 = [0u64; STATE_BITS];
-    let mut w2 = [0u64; STATE_BITS];
-    for j in 0..STATE_BITS {
-        w1[j] = b[m.next1[j] as usize];
-        w2[j] = b[m.next2[j] as usize];
-    }
-    (b, w1, w2)
-}
-
-fn round_bitsliced(below: &BitsBlock, rc: u64, mask: u64) -> BitsBlock {
-    let (w0, w1, w2) = chi_inputs(below);
-    let mut out = [0u64; STATE_BITS];
-    for j in 0..STATE_BITS {
-        out[j] = (w0[j] ^ (!w1[j] & w2[j])) & mask;
-    }
-    for z in 0..64 {
-        if (rc >> z) & 1 == 1 {
-            out[z] ^= mask;
-        }
-    }
-    out
-}
-
-fn pack_64_states(states: &[State]) -> BitsBlock {
-    let mut blk = [0u64; STATE_BITS];
-    for (inst, s) in states.iter().enumerate() {
-        for w in 0..25 {
-            let mut lane = s[w];
-            while lane != 0 {
-                let z = lane.trailing_zeros() as usize;
-                blk[64 * w + z] |= 1u64 << inst;
-                lane &= lane - 1;
-            }
-        }
-    }
-    blk
-}
-
 /// The prover's bitsliced trace: `[block][layer][1600]` words, bit `i` of word `64 lane + z`
 /// = bit `z` of lane `lane` of instance `64 block + i`, layers `0..=rounds`.
 pub fn keccak_trace_bitsliced(variant: Variant, inputs: &[State]) -> Result<Vec<u64>, Error> {
@@ -154,11 +61,11 @@ pub fn keccak_trace_bitsliced(variant: Variant, inputs: &[State]) -> Result<Vec<
     let mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
     let blocks: Vec<Vec<u64>> = par::map_range(count.div_ceil(64), 4, |b| {
         let start = 64 * b;
-        let mut cur = pack_64_states(&inputs[start..(start + 64).min(count)]);
+        let mut cur = bitsliced::pack(&inputs[start..(start + 64).min(count)]);
         let mut out = Vec::with_capacity((rounds + 1) * STATE_BITS);
         out.extend_from_slice(&cur);
         for &rc in &RC[rc0..rc0 + rounds] {
-            cur = round_bitsliced(&cur, rc, mask);
+            cur = bitsliced::round(&cur, rc, mask);
             out.extend_from_slice(&cur);
         }
         out
@@ -220,8 +127,8 @@ pub fn gkr_chi_round(trace: &[u64], count: usize, layers: usize, layer: usize, r
         || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
         |(a0, a1, a2), g| {
             let base = (g * layers + layer) * STATE_BITS;
-            let blk: &BitsBlock = trace[base..base + STATE_BITS].try_into().unwrap();
-            let (w0, w1, w2) = chi_inputs(blk);
+            let blk: &Block = trace[base..base + STATE_BITS].try_into().unwrap();
+            let (w0, w1, w2) = bitsliced::chi_inputs(blk);
             let (mut b0, mut b1, mut b2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
             for j in 0..STATE_BITS {
                 let ex = eq_x[j];

@@ -3,17 +3,15 @@
 use dsig_field::keccak::{RC, State};
 use dsig_field::par;
 
-use crate::layers::round_bitsliced;
+use dsig_field::keccak::bitsliced::{self, Block};
 
 /// Row variables per state (`2^11 = 2048` bit slots: `0..1600` state bits, `1600..2048` zero).
 pub const ROW_VARS: usize = 11;
 pub const ROWS: usize = 1 << ROW_VARS;
-pub const STATE_BITS: usize = 1600;
+pub use dsig_field::keccak::bitsliced::STATE_BITS;
 /// `u64` words per padded state (`2048 / 64 = 32`: words `0..25` hold `State`, `25..32` are zero).
 pub const WORDS_PER_STATE: usize = ROWS / 64;
 
-/// 64 instances bitsliced: `block[j]` (`0 <= j < 1600`) holds bit `j` of up to 64 instances.
-pub(crate) type BitsBlock = [u64; STATE_BITS];
 
 /// Which Keccak permutation batch a proof discharges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,46 +102,11 @@ pub fn stacked_boundary_words(inputs: &[State], outputs: &[State]) -> Vec<u64> {
     out
 }
 
-#[inline]
-pub(crate) fn pack_64_states(states: &[State]) -> BitsBlock {
-    debug_assert!(states.len() <= 64);
-    let mut blk = [0u64; STATE_BITS];
-    for (inst, s) in states.iter().enumerate() {
-        for w in 0..25 {
-            let mut lane = s[w];
-            let base = 64 * w;
-            while lane != 0 {
-                let z = lane.trailing_zeros() as usize;
-                blk[base + z] |= 1u64 << inst;
-                lane &= lane - 1;
-            }
-        }
-    }
-    blk
-}
-
-#[inline]
-pub(crate) fn unpack_64_states(blk: &BitsBlock, count: usize) -> Vec<State> {
-    let mut out = vec![[0u64; 25]; count];
-    for j in 0..STATE_BITS {
-        let mut word = blk[j];
-        let (w, z) = (j / 64, j % 64);
-        while word != 0 {
-            let inst = word.trailing_zeros() as usize;
-            if inst < count {
-                out[inst][w] |= 1u64 << z;
-            }
-            word &= word - 1;
-        }
-    }
-    out
-}
-
 /// Bitsliced trace across all layers `0..=rounds` (`blocks[b][l]` = layer `l` of 64-instance block `b`).
 pub(crate) struct Trace {
     pub rounds: usize,
     pub total_halves: usize,
-    pub blocks: Vec<Vec<BitsBlock>>,
+    pub blocks: Vec<Vec<Block>>,
 }
 
 impl Trace {
@@ -155,14 +118,14 @@ impl Trace {
             Variant::TurboShake12 | Variant::Keccak24 => {
                 let num_blocks = count.div_ceil(64);
                 let active_mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
-                let blocks: Vec<Vec<BitsBlock>> = par::map_range(num_blocks, 4, |blk_idx| {
+                let blocks: Vec<Vec<Block>> = par::map_range(num_blocks, 4, |blk_idx| {
                     let start = blk_idx * 64;
                     let end = (start + 64).min(count);
                     let mut layers = Vec::with_capacity(rounds + 1);
-                    layers.push(pack_64_states(&inputs[start..end]));
+                    layers.push(bitsliced::pack(&inputs[start..end]));
                     for l in 1..=rounds {
                         let rc = RC[variant.rc_index(l)];
-                        let next = round_bitsliced(&layers[l - 1], rc, active_mask);
+                        let next = bitsliced::round(&layers[l - 1], rc, active_mask);
                         layers.push(next);
                     }
                     layers
@@ -170,7 +133,7 @@ impl Trace {
                 let mut outputs = Vec::with_capacity(count);
                 for (blk_idx, layers) in blocks.iter().enumerate() {
                     let take = (count - blk_idx * 64).min(64);
-                    outputs.extend(unpack_64_states(&layers[rounds], take));
+                    outputs.extend(bitsliced::unpack(&layers[rounds], take));
                 }
                 (Trace { rounds, total_halves: count, blocks }, outputs, Vec::new())
             }
@@ -181,11 +144,11 @@ impl Trace {
                 let mid_chunks: Vec<Vec<State>> = par::map_range(num_in_blocks, 4, |blk_idx| {
                     let start = blk_idx * 64;
                     let end = (start + 64).min(count);
-                    let mut cur = pack_64_states(&inputs[start..end]);
+                    let mut cur = bitsliced::pack(&inputs[start..end]);
                     for &rc in &RC[..12] {
-                        cur = round_bitsliced(&cur, rc, mask_in);
+                        cur = bitsliced::round(&cur, rc, mask_in);
                     }
-                    unpack_64_states(&cur, end - start)
+                    bitsliced::unpack(&cur, end - start)
                 });
                 let midpoints: Vec<State> = mid_chunks.into_iter().flatten().collect();
                 let mut all_in = Vec::with_capacity(2 * count);
@@ -194,14 +157,14 @@ impl Trace {
 
                 let total_halves = 2 * count;
                 let num_blocks = total_halves.div_ceil(64);
-                let blocks: Vec<Vec<BitsBlock>> = par::map_range(num_blocks, 4, |blk_idx| {
+                let blocks: Vec<Vec<Block>> = par::map_range(num_blocks, 4, |blk_idx| {
                     let start = blk_idx * 64;
                     let end = (start + 64).min(total_halves);
                     let mut layers = Vec::with_capacity(13);
-                    layers.push(pack_64_states(&all_in[start..end]));
+                    layers.push(bitsliced::pack(&all_in[start..end]));
                     for r in 0..12 {
                         let prev = &layers[r];
-                        let (w0, w1, w2) = crate::layers::chi_inputs(prev);
+                        let (w0, w1, w2) = bitsliced::chi_inputs(prev);
                         // Instances `< count` are low halves (`RC[r]`), `>= count` are high halves (`RC[12+r]`).
                         let lo_mask = if end <= count {
                             if total_halves >= 64 { u64::MAX } else { (1u64 << total_halves) - 1 }
@@ -232,7 +195,7 @@ impl Trace {
                 let mut all_out = Vec::with_capacity(total_halves);
                 for (blk_idx, layers) in blocks.iter().enumerate() {
                     let take = (total_halves - blk_idx * 64).min(64);
-                    all_out.extend(unpack_64_states(&layers[12], take));
+                    all_out.extend(bitsliced::unpack(&layers[12], take));
                 }
                 let outputs = all_out[count..].to_vec();
                 (Trace { rounds: 12, total_halves, blocks }, outputs, midpoints)
