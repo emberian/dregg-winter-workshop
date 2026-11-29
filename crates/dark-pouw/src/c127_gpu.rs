@@ -24,7 +24,7 @@
 //! Each has its own allocation: the driver used for the measurements caps a single allocation at 2 GiB.
 
 use crate::c127_ctct_lora::{C127CtCt, C127Ring, KeyShape, KsKey, RVecCt, Shape, DEG_W, L, OUT, Q_OUT, RNS_PRIMES, TRACE_STEPS};
-use crate::vulkan_ffi::{GpuBuffer, PipeId, VkCompute};
+use crate::vulkan_ffi::{BatchTimes, GpuBuffer, PipeId, VkCompute};
 use crate::xof::ds;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -183,6 +183,8 @@ pub struct GpuFhe<'r> {
     /// Rows of `n` points per key inner-product tile (XOF expansion followed by the inner product on the
     /// same rows). `18 n` rows is one whole `R2` component.
     pub tile_rows: usize,
+    /// Labels of the dispatches recorded in the open batch, in order.
+    batch_labels: Option<Vec<&'static str>>,
     /// Adjacent columns (rows) one NTT workgroup transforms together in column (row) mode.
     pub col_strip: usize,
     pub row_strip: usize,
@@ -208,7 +210,48 @@ impl<'r> GpuFhe<'r> {
         let t = tables(ring);
         let tab = vk.alloc(8 * t.len() as u64)?;
         vk.upload(&tab, as_bytes(&t))?;
-        Ok(Self { vk, ring, tab, p_ntt, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, p_extract, p_ip_r, p_out, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, a_tile: None, prof: Profile::default() })
+        Ok(Self { vk, ring, tab, p_ntt, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, p_extract, p_ip_r, p_out, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default() })
+    }
+
+    /// Records a dispatch's time under `label`: its submit-to-fence time, or (inside a batch) a slot that
+    /// [`Self::end_batch`] fills with the dispatch's GPU timestamp interval.
+    fn note(&mut self, label: &'static str, ms: f64) {
+        match self.batch_labels.as_mut() {
+            Some(l) => l.push(label),
+            None => self.prof.add(label, ms),
+        }
+    }
+
+    /// From here until [`Self::end_batch`], kernels are recorded into one submission instead of one each.
+    pub fn begin_batch(&mut self) -> Result<(), String> {
+        self.vk.begin_batch()?;
+        self.batch_labels = Some(Vec::new());
+        Ok(())
+    }
+
+    /// Submits the batch, waits, and adds each dispatch's GPU time to the profile under its label.
+    pub fn end_batch(&mut self) -> Result<BatchTimes, String> {
+        let labels = self.batch_labels.take().ok_or("no batch open")?;
+        let t = self.vk.end_batch()?;
+        assert_eq!(t.dispatch_ms.len(), labels.len(), "one timestamp interval per recorded dispatch");
+        for (l, ms) in labels.iter().zip(&t.dispatch_ms) {
+            self.prof.add(l, *ms);
+        }
+        Ok(t)
+    }
+
+    /// Runs `f` as one batch (one submission unless a transfer or more than 4,095 dispatches intervene).
+    pub fn batched<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        self.begin_batch()?;
+        let r = f(self);
+        let e = self.end_batch();
+        let v = r?;
+        e?;
+        Ok(v)
+    }
+
+    pub fn batching(&self) -> bool {
+        self.batch_labels.is_some()
     }
 
     pub fn device_name(&self) -> &str {
@@ -298,7 +341,7 @@ impl<'r> GpuFhe<'r> {
         let mode = inverse as u32 | (cols as u32) << 1;
         let push = Push::default().u32s(&[n as u32, n.trailing_zeros(), mode, self.pb(j), 0, gx, ngroups as u32, logs]);
         let ms = self.vk.run(self.p_ntt, &[&v.buf, &self.tab], &push.0, groups)?;
-        self.prof.add(label, ms);
+        self.note(label, ms);
         Ok(())
     }
 
@@ -310,7 +353,7 @@ impl<'r> GpuFhe<'r> {
         let hoff = self.pb(j) + if inverse { TAB_SLOT_INV } else { TAB_SLOT_FWD } as u32;
         let push = Push::default().u32s(&[plane as u32, self.pb(j), hoff, 0, gx, count as u32]);
         let ms = self.vk.run(self.p_slot, &[&v.buf, &self.tab], &push.0, groups)?;
-        self.prof.add(label, ms);
+        self.note(label, ms);
         Ok(())
     }
 
@@ -354,7 +397,7 @@ impl<'r> GpuFhe<'r> {
         let (gx, groups) = Self::grid(a.len, 64);
         let push = Push::default().u32s(&[op, a.len as u32, gx, self.pb(pi), self.pb(pj), 0]).u64s(&k);
         let ms = self.vk.run(self.p_pw, &[&a.buf, &b.buf, &self.tab], &push.0, groups)?;
-        self.prof.add(label, ms);
+        self.note(label, ms);
         Ok(())
     }
 
@@ -496,7 +539,7 @@ impl<'r> GpuFhe<'r> {
             .u64s(&[p, p.next_power_of_two().wrapping_sub(1)])
             .u64s(&Self::xof_template(seed, i, j));
         let ms = self.vk.run(self.p_xof, &[&out.buf], &push.0, groups)?;
-        self.prof.add("xof_a", ms);
+        self.note("xof_a", ms);
         Ok(())
     }
 
@@ -517,7 +560,7 @@ impl<'r> GpuFhe<'r> {
                     &self.tab,
                 ];
                 let ms = self.vk.run(self.p_ip, &bufs, &push.0, groups)?;
-                self.prof.add("ks_ip", ms);
+                self.note("ks_ip", ms);
             }
             return Ok(());
         }
@@ -550,7 +593,7 @@ impl<'r> GpuFhe<'r> {
                     &u[1][j].buf, &self.tab,
                 ];
                 match self.vk.run(self.p_ip, &bufs, &push.0, groups) {
-                    Ok(ms) => self.prof.add("ks_ip", ms),
+                    Ok(ms) => self.note("ks_ip", ms),
                     Err(e) => {
                         result = Err(e);
                         break 'outer;
@@ -611,7 +654,7 @@ impl GpuFhe<'_> {
         let (gx, groups) = Self::grid(DEG_W * nrows * kdim, 64);
         let push = Push::default().u32s(&[n as u32, kdim as u32, rtot as u32, row0 as u32, nrows as u32, gx]);
         let ms = self.vk.run(self.p_gather, &[&src.buf, &dst.buf], &push.0, groups)?;
-        self.prof.add("gather", ms);
+        self.note("gather", ms);
         Ok(())
     }
 
@@ -623,7 +666,7 @@ impl GpuFhe<'_> {
         let groups = [cols.div_ceil(64) as u32, (2 * n).div_ceil(64) as u32, DEG_W as u32];
         let bufs = [&gl.buf, &gr.buf, &out[0].buf, &out[1].buf, &out[2].buf, &out[3].buf, &self.tab];
         let ms = self.vk.run(self.p_gemm, &bufs, &push.0, groups)?;
-        self.prof.add("gemm", ms);
+        self.note("gemm", ms);
         Ok(())
     }
 
@@ -746,7 +789,7 @@ impl GpuFhe<'_> {
                 &self.tab,
             ];
             let ms = self.vk.run(self.p_ip_r, &bufs, &push.0, groups)?;
-            self.prof.add("ks_ip_r", ms);
+            self.note("ks_ip_r", ms);
         }
         Ok(())
     }
@@ -758,7 +801,7 @@ impl GpuFhe<'_> {
         // Mode 1 reads binding 0 and updates binding 6; the others only need to be valid buffers.
         let bufs = [&src.buf, &src.buf, &src.buf, &src.buf, &src.buf, &src.buf, &dst.buf, &src.buf, &self.tab];
         let ms = self.vk.run(self.p_ip_r, &bufs, &push.0, groups)?;
-        self.prof.add("rot_add", ms);
+        self.note("rot_add", ms);
         Ok(())
     }
 
@@ -809,7 +852,7 @@ impl GpuFhe<'_> {
         let (gx, groups) = Self::grid(r * rl, 64);
         let push = Push::default().u32s(&[n as u32, rl as u32, (r * rl) as u32, gx]);
         let ms = self.vk.run(self.p_extract, &[&zc.buf, &out.buf], &push.0, groups)?;
-        self.prof.add("extract", ms);
+        self.note("extract", ms);
         self.free(zc);
         Ok(out)
     }
@@ -885,13 +928,13 @@ impl GpuFhe<'_> {
             let head = |op: u32, me: &Self| [op, rp.len as u32, gx, me.pb(0), me.pb(1), me.pb(L), me.pb(OUT), 0];
             let push = Push::default().u32s(&head(0, self)).u64s(&k_delta);
             let ms = self.vk.run(self.p_out, &[&rp.buf, &r1.buf, &delta.buf, &self.tab], &push.0, groups)?;
-            self.prof.add("out_switch", ms);
+            self.note("out_switch", ms);
             self.inv(0, Shape::R2, &v0)?;
             self.pointwise("md_fin", OP_MD_FIN, &v0, &delta, 0, 0, [inv, 0])?;
             // The switch writes binding 1; `delta` is reused as its output.
             let push = Push::default().u32s(&head(1, self)).u64s(&k_switch);
             let ms = self.vk.run(self.p_out, &[&v0.buf, &delta.buf, &rp.buf, &self.tab], &push.0, groups)?;
-            self.prof.add("out_switch", ms);
+            self.note("out_switch", ms);
             self.free(v0);
             self.free(r1);
             self.free(rp);
@@ -1171,10 +1214,15 @@ pub mod gate {
             rep.check(format!("relin_switch_out d{comp} (mod q_out, coefficients)"), &g.download(o)?, &cpu_out.d[comp]);
         }
         free_all(g, out);
-        // End to end in one call.
+        // End to end in one call, one submission per kernel and then the whole pass as one batch.
         let out = g.lora_forward(&dx, &da, &db, fx.r, &keys, t)?;
         for (comp, o) in out.iter().enumerate() {
             rep.check(format!("lora_forward output d{comp}"), &g.download(o)?, &cpu_out.d[comp]);
+        }
+        free_all(g, out);
+        let out = g.batched(|g| g.lora_forward(&dx, &da, &db, fx.r, &keys, t))?;
+        for (comp, o) in out.iter().enumerate() {
+            rep.check(format!("lora_forward output d{comp}, one batch"), &g.download(o)?, &cpu_out.d[comp]);
         }
         free_all(g, out);
         // Tooth: one coefficient of the sigma^9 trace key's b half (digit 0, prime 1) is off by one.
@@ -1183,7 +1231,7 @@ pub mod gate {
         let pos = bad.len() / 2;
         bad[pos] = if bad[pos] == 0 { 1 } else { bad[pos] - 1 };
         g.write(&keys.k_sigma[0].b[0][1], &bad)?;
-        let out = g.lora_forward(&dx, &da, &db, fx.r, &keys, t)?;
+        let out = g.batched(|g| g.lora_forward(&dx, &da, &db, fx.r, &keys, t))?;
         let mut mism = 0;
         for (comp, o) in out.iter().enumerate() {
             mism += diff(&g.download(o)?, &cpu_out.d[comp]);
@@ -1242,10 +1290,16 @@ pub mod gate {
         for tile in [saved_tile, 7.min(rows)] {
             g.tile_rows = tile;
             let u = g.alloc_qp(ring.r2len())?;
-            g.ks_acc_r2key(&c2, &digits, &dk_z, &u, true)?;
+            // The small-tile run is one batch of about 12,000 dispatches, so it also exercises the batch's
+            // automatic resubmission when its timestamp pool fills.
+            if tile < saved_tile {
+                g.batched(|g| g.ks_acc_r2key(&c2, &digits, &dk_z, &u, true))?;
+            } else {
+                g.ks_acc_r2key(&c2, &digits, &dk_z, &u, true)?;
+            }
             for comp in 0..2 {
                 for j in 0..=L {
-                    rep.check(format!("ks inner product u{comp} prime {j} (tile {tile} rows)"), &g.download(&u[comp][j])?, &cpu_u[comp][j]);
+                    rep.check(format!("ks inner product u{comp} prime {j} (tile {tile} rows{})", if tile < saved_tile { ", batched" } else { "" }), &g.download(&u[comp][j])?, &cpu_u[comp][j]);
                 }
             }
             let [u0, u1] = u;
@@ -1502,6 +1556,12 @@ pub mod bench {
             Ok(())
         })?;
         push("lora_forward (server side, whole)", Some(c_all), Some(gp), None);
+        let gp = best_gpu(g, reps, |g| {
+            let o = g.batched(|g| g.lora_forward(&dx, &da, &db, fx.r, &keys, t))?;
+            o.into_iter().for_each(|v| g.free(v));
+            Ok(())
+        })?;
+        push("lora_forward (server side, whole), one submission; kernels are GPU timestamp intervals", Some(c_all), Some(gp), None);
         let out = out.unwrap();
         let down = best_gpu(g, reps, |g| {
             for o in &out {
@@ -1743,6 +1803,8 @@ pub mod bench {
             push("upload b halves and expand a halves of both R2 keys on the device (once per key set)", None, Some((ms, kern)), Some(2 * L * (L + 1) * comp_bytes));
             let gp = best_gpu(g, reps, |g| g.relinearize(c, &keys.0, &keys.1, fhe.t()))?;
             push("relinearize, operands on device, key a-halves resident", Some(cpu), Some(gp), None);
+            let gp = best_gpu(g, reps, |g| g.batched(|g| g.relinearize(c, &keys.0, &keys.1, fhe.t())))?;
+            push("relinearize, key a-halves resident, one submission", Some(cpu), Some(gp), None);
             dkeys = Some(keys);
         }
         if let (Some(g), Some(c), Some((ka, kb))) = (g.as_deref_mut(), dc, dkeys) {
