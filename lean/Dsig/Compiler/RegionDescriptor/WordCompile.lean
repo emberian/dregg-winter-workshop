@@ -1,0 +1,579 @@
+import Dsig.Compiler.RegionDescriptor.WordWitness
+import Dsig.Compiler.RegionDescriptor.Compile
+
+/-! # `Dsig.Compiler.RegionDescriptor.WordCompile` — regions to a word-level descriptor
+
+`compileRegionW r` is the word descriptor of `r : Region a b`: one row per input word, two
+constant rows (`0` and `1`), one row per `add`, `sub`, `ltu`, constant and `gamma` output, two
+rows per `eq`/`ne` (a difference and a zero test), and one public copy row per output word.
+
+`Region.WordBackendOk` names what this backend lowers: `IsWord` regions whose `prim`s are
+`add`, `sub`, `ltu`, `eq` or `ne`. Outside it (`mul`, `and`, `or`, `xor`, `shl`, `lsr`) nothing
+is claimed, and `compileRegion` (the bit-gate backend) remains the total one.
+
+* `compileRegionW_sound`: a satisfying assignment for the statement of `ins` and `outs` forces
+  `outs = r.eval ins`.
+* `compileRegionW_complete`: `regionWitnessW r ins` satisfies the statement of `ins` and
+  `r.eval ins`.
+* `compileRegionW_valid`: the descriptor passes `validateDescriptor`.
+
+All three are for `WordBackendOk` regions with `regionCostW r ≤ 2 ^ 24`. -/
+
+namespace Dsig.Compiler.PanCatenaWeld
+
+set_option autoImplicit false
+
+/-- The operations the word backend lowers. -/
+def BOp.WordOk : BOp → Prop
+  | .add | .sub | .ltu | .eq | .ne => True
+  | _ => False
+
+/-- Word regions whose primitive operations the word backend lowers. -/
+def Region.WordBackendOk : {a b : Nat} → Region a b → Prop
+  | _, _, .prim op => op.WordOk
+  | _, _, .const c => c < W64
+  | _, _, .wire _ => True
+  | _, _, .seq f g => f.WordBackendOk ∧ g.WordBackendOk
+  | _, _, .par f g => f.WordBackendOk ∧ g.WordBackendOk
+  | _, _, .gamma t e => t.WordBackendOk ∧ e.WordBackendOk
+  | _, _, .theta _ body => body.WordBackendOk
+  | _, _, .matVec _ _ _ => False
+  | _, _, .hadamard _ => False
+  | _, _, .lut _ => False
+  | _, _, .optic _ _ => False
+
+end Dsig.Compiler.PanCatenaWeld
+
+namespace Dsig.Compiler.RegionDescriptor
+
+open Dsig.Piop
+open Dsig.Ir
+open Dsig.Compiler.PanCatenaWeld
+open Dsig.Category
+
+set_option autoImplicit false
+
+/-- Wires carrying `0` and `1`. -/
+structure WConsts where
+  zero : Nat
+  one : Nat
+
+def WConstsR (pin : Nat → Nat) (gs : Ws) (k : WConsts) : Prop :=
+  WireR pin gs k.zero 0 ∧ WireR pin gs k.one 1
+
+theorem WConstsR.mono {pin : Nat → Nat} {gs gs' : Ws} {k : WConsts} (h : WConstsR pin gs k)
+    (s : WStep gs gs') : WConstsR pin gs' k := ⟨h.1.mono s, h.2.mono s⟩
+
+/-- A vector of word wires. -/
+abbrev WWires (n : Nat) : Type := Fin n → Nat
+
+section
+variable {pin : Nat → Nat}
+
+theorem wgate_length (g : WGate) (gs : Ws) : (wgate g gs).2.length = gs.length + 1 := by
+  simp [wgate]
+
+theorem wgate2_spec {gs : Ws} {x y a b : Nat} (g : Nat → Nat → WGate) (op : BOp)
+    (hg : ∀ x y acc, (g x y).val pin acc = evalBOp op (acc.getD x 0) (acc.getD y 0))
+    (hwf : ∀ x y r, x < r → y < r → (g x y).WFAt r) (hn : ∀ x y, g x y ≠ WGate.inp)
+    (hx : WireR pin gs x a) (hy : WireR pin gs y b) :
+    WStep gs (wgate (g x y) gs).2 ∧ WireR pin (wgate (g x y) gs).2 (wgate (g x y) gs).1 (evalBOp op a b) :=
+  ⟨wgate_step (hwf x y _ hx.1 hy.1) (hn x y),
+    (wgate_wireR pin _ gs).cast (by rw [hg, ← hx.2, ← hy.2]; rfl)⟩
+
+theorem wmux_spec {gs : Ws} {z x y vz a b : Nat} (hz : WireR pin gs z vz) (hx : WireR pin gs x a)
+    (hy : WireR pin gs y b) :
+    WStep gs (wgate (.mux z x y) gs).2 ∧
+      WireR pin (wgate (.mux z x y) gs).2 (wgate (.mux z x y) gs).1 (if vz ≠ 0 then a else b) :=
+  ⟨wgate_step ⟨hz.1, hx.1, hy.1⟩ (by simp),
+    (wgate_wireR pin _ gs).cast (by simp only [WGate.val]; rw [← hz.2, ← hx.2, ← hy.2]; rfl)⟩
+
+theorem eq_of_sub (a b : Nat) :
+    (if evalBOp .sub a b ≠ 0 then 0 else 1) = evalBOp .eq a b ∧
+      (if evalBOp .sub a b ≠ 0 then 1 else 0) = evalBOp .ne a b := by
+  simp only [evalBOp, W64]
+  constructor <;> by_cases h : a % 18446744073709551616 = b % 18446744073709551616 <;> simp [h] <;> omega
+
+/-- The gates of one operation on two word wires. -/
+def wprimG (k : WConsts) : BOp → Nat → Nat → Ws → Nat × Ws
+  | .add, x, y, gs => wgate (.add x y) gs
+  | .sub, x, y, gs => wgate (.sub x y) gs
+  | .ltu, x, y, gs => wgate (.ltu x y) gs
+  | .eq, x, y, gs => let d := wgate (.sub x y) gs; wgate (.mux d.1 k.zero k.one) d.2
+  | .ne, x, y, gs => let d := wgate (.sub x y) gs; wgate (.mux d.1 k.one k.zero) d.2
+  | _, x, _, gs => (x, gs)
+
+def wprimCost : BOp → Nat
+  | .add | .sub | .ltu => 1
+  | .eq | .ne => 2
+  | _ => 0
+
+theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) (hop : op.WordOk)
+    {x y a b : Nat} (hx : WireR pin gs x a) (hy : WireR pin gs y b) :
+    WStep gs (wprimG k op x y gs).2 ∧ WireR pin (wprimG k op x y gs).2 (wprimG k op x y gs).1 (evalBOp op a b) ∧
+      (wprimG k op x y gs).2.length ≤ gs.length + wprimCost op := by
+  have hsub := wgate2_spec (pin := pin) WGate.sub .sub (fun _ _ _ => rfl) (fun _ _ _ h1 h2 => ⟨h1, h2⟩)
+    (fun _ _ => by simp) hx hy
+  cases op with
+  | add =>
+    obtain ⟨s, w⟩ := wgate2_spec (pin := pin) WGate.add .add (fun _ _ _ => rfl)
+      (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) hx hy
+    exact ⟨s, w, Nat.le_of_eq (wgate_length _ _)⟩
+  | sub => exact ⟨hsub.1, hsub.2, Nat.le_of_eq (wgate_length _ _)⟩
+  | ltu =>
+    obtain ⟨s, w⟩ := wgate2_spec (pin := pin) WGate.ltu .ltu (fun _ _ _ => rfl)
+      (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) hx hy
+    exact ⟨s, w, Nat.le_of_eq (wgate_length _ _)⟩
+  | eq =>
+    obtain ⟨s1, w1⟩ := hsub
+    obtain ⟨s2, w2⟩ := wmux_spec w1 (hk.1.mono s1) (hk.2.mono s1)
+    exact ⟨s1.trans s2, w2.cast (eq_of_sub a b).1, by simp only [wprimG, wgate_length, wprimCost]; omega⟩
+  | ne =>
+    obtain ⟨s1, w1⟩ := hsub
+    obtain ⟨s2, w2⟩ := wmux_spec w1 (hk.2.mono s1) (hk.1.mono s1)
+    exact ⟨s1.trans s2, w2.cast (eq_of_sub a b).2, by simp only [wprimG, wgate_length, wprimCost]; omega⟩
+  | mul => exact hop.elim
+  | and => exact hop.elim
+  | or => exact hop.elim
+  | xor => exact hop.elim
+  | shl n => exact hop.elim
+  | lsr n => exact hop.elim
+
+/-- `if c ≠ 0 then t else e` on each of `m` word wires. -/
+def muxW (c : Nat) : (m : Nat) → WWires m → WWires m → Ws → WWires m × Ws
+  | 0, _, _, gs => (fun i => i.elim0, gs)
+  | m + 1, t, e, gs =>
+    let r := wgate (.mux c (t 0) (e 0)) gs
+    let rs := muxW c m (fun i => t i.succ) (fun i => e i.succ) r.2
+    (Fin.cases r.1 rs.1, rs.2)
+
+theorem muxW_spec {c vc : Nat} : ∀ (m : Nat) (t e : WWires m) (T E : Fin m → Nat) (gs : Ws),
+    WireR pin gs c vc → (∀ i, WireR pin gs (t i) (T i)) → (∀ i, WireR pin gs (e i) (E i)) →
+    WStep gs (muxW c m t e gs).2 ∧
+      (∀ j, WireR pin (muxW c m t e gs).2 ((muxW c m t e gs).1 j) (if vc ≠ 0 then T j else E j)) ∧
+      (muxW c m t e gs).2.length ≤ gs.length + m
+  | 0, _, _, _, _, gs, _, _, _ => ⟨WStep.refl gs, fun j => j.elim0, Nat.le_refl _⟩
+  | m + 1, t, e, T, E, gs, hc, ht, he => by
+    obtain ⟨s1, w1⟩ := wmux_spec hc (ht 0) (he 0)
+    have l1 := wgate_length (.mux c (t 0) (e 0)) gs
+    obtain ⟨s2, w2, l2⟩ := muxW_spec m (fun i => t i.succ) (fun i => e i.succ)
+      (fun i => T i.succ) (fun i => E i.succ) _ (hc.mono s1) (fun i => (ht i.succ).mono s1)
+      (fun i => (he i.succ).mono s1)
+    refine ⟨s1.trans s2, fun j => ?_, ?_⟩
+    · refine Fin.cases ?_ (fun i => ?_) j
+      · exact w1.mono s2
+      · exact w2 i
+    · simp only [muxW]; omega
+
+/-- `n` copies of a builder in sequence. -/
+def witerG {k : Nat} (body : WWires k → Ws → WWires k × Ws) : Nat → WWires k → Ws → WWires k × Ws
+  | 0, ws, gs => (ws, gs)
+  | n + 1, ws, gs =>
+    let r := body ws gs
+    witerG body n r.1 r.2
+
+/-- The word gates of a region, given the wires of its inputs. -/
+def lowerRegionW (k : WConsts) : {a b : Nat} → Region a b → WWires a → Ws → WWires b × Ws
+  | _, _, .prim op => fun ws gs =>
+    let r := wprimG k op (ws ⟨0, by decide⟩) (ws ⟨1, by decide⟩) gs
+    (fun _ => r.1, r.2)
+  | _, _, .const c => fun _ gs =>
+    let r := wgate (.const c) gs
+    (fun _ => r.1, r.2)
+  | _, _, .wire f => fun ws gs => (fun j => ws (f j), gs)
+  | _, _, .seq f g => fun ws gs =>
+    let r := lowerRegionW k f ws gs
+    lowerRegionW k g r.1 r.2
+  | _, _, .par f g => fun ws gs =>
+    let r1 := lowerRegionW k f (fstVec ws) gs
+    let r2 := lowerRegionW k g (sndVec ws) r1.2
+    (appendVec r1.1 r2.1, r2.2)
+  | _, _, .gamma (n := n) (m := m) t e => fun ws gs =>
+    let rt := lowerRegionW k t (fun i => ws i.castSucc) gs
+    let re := lowerRegionW k e (fun i => ws i.castSucc) rt.2
+    muxW (ws (Fin.last n)) m rt.1 re.1 re.2
+  | _, _, .theta n body => fun ws gs => witerG (lowerRegionW k body) n ws gs
+  | _, _, .matVec _ _ _ => fun _ gs => (fun _ => 0, gs)
+  | _, _, .hadamard _ => fun _ gs => (fun _ => 0, gs)
+  | _, _, .lut _ => fun _ gs => (fun _ => 0, gs)
+  | _, _, .optic _ _ => fun _ gs => (fun _ => 0, gs)
+
+/-- The rows `lowerRegionW` appends. -/
+def wCost : {a b : Nat} → Region a b → Nat
+  | _, _, .prim op => wprimCost op
+  | _, _, .const _ => 1
+  | _, _, .wire _ => 0
+  | _, _, .seq f g => wCost f + wCost g
+  | _, _, .par f g => wCost f + wCost g
+  | _, _, .gamma (m := m) t e => wCost t + wCost e + m
+  | _, _, .theta n body => n * wCost body
+  | _, _, .matVec _ _ _ => 0
+  | _, _, .hadamard _ => 0
+  | _, _, .lut _ => 0
+  | _, _, .optic _ _ => 0
+
+theorem witerG_spec {k : WConsts} {n : Nat} {body : WWires n → Ws → WWires n × Ws}
+    {F : (Fin n → Nat) → (Fin n → Nat)} {C : Nat}
+    (hbody : ∀ (ws : WWires n) (v : Fin n → Nat) (gs : Ws), WConstsR pin gs k → (∀ i, v i < W64) →
+      (∀ i, WireR pin gs (ws i) (v i)) →
+      WStep gs (body ws gs).2 ∧ (∀ j, WireR pin (body ws gs).2 ((body ws gs).1 j) (F v j)) ∧
+        (∀ j, F v j < W64) ∧ (body ws gs).2.length ≤ gs.length + C) :
+    ∀ (t : Nat) (ws : WWires n) (v : Fin n → Nat) (gs : Ws), WConstsR pin gs k → (∀ i, v i < W64) →
+      (∀ i, WireR pin gs (ws i) (v i)) →
+      WStep gs (witerG body t ws gs).2 ∧
+        (∀ j, WireR pin (witerG body t ws gs).2 ((witerG body t ws gs).1 j) (iterate F t v j)) ∧
+        (∀ j, iterate F t v j < W64) ∧ (witerG body t ws gs).2.length ≤ gs.length + t * C
+  | 0, _, _, gs, _, hv, hw => ⟨WStep.refl gs, hw, hv, by simp [witerG]⟩
+  | t + 1, ws, v, gs, hk, hv, hw => by
+    obtain ⟨s1, w1, v1, l1⟩ := hbody ws v gs hk hv hw
+    obtain ⟨s2, w2, v2, l2⟩ := witerG_spec hbody t _ _ _ (hk.mono s1) v1 w1
+    refine ⟨s1.trans s2, w2, v2, ?_⟩
+    simp only [witerG, Nat.succ_mul]; omega
+
+/-- **The word lowering computes `Region.eval`.** -/
+theorem lowerRegionW_spec {k : WConsts} : ∀ {a b : Nat} (r : Region a b), r.WordBackendOk →
+    ∀ (ws : WWires a) (v : Fin a → Nat) (gs : Ws), WConstsR pin gs k → (∀ i, v i < W64) →
+      (∀ i, WireR pin gs (ws i) (v i)) →
+      WStep gs (lowerRegionW k r ws gs).2 ∧
+        (∀ j, WireR pin (lowerRegionW k r ws gs).2 ((lowerRegionW k r ws gs).1 j) (r.eval v j)) ∧
+        (∀ j, r.eval v j < W64) ∧ (lowerRegionW k r ws gs).2.length ≤ gs.length + wCost r
+  | _, _, .prim op, hop, ws, v, gs, hk, hv, hw => by
+    obtain ⟨s, w, l⟩ := wprimG_spec hk op hop (hw ⟨0, by decide⟩) (hw ⟨1, by decide⟩)
+    exact ⟨s, fun _ => w, fun _ => evalBOp_lt _ _ _, l⟩
+  | _, _, .const c, hc, _, _, gs, _, _, _ =>
+    ⟨wgate_step trivial (by simp), fun _ => (wgate_wireR pin _ gs).cast (Nat.mod_eq_of_lt hc),
+      fun _ => hc, Nat.le_of_eq (wgate_length _ _)⟩
+  | _, _, .wire f, _, _, _, gs, _, hv, hw =>
+    ⟨WStep.refl gs, fun j => hw (f j), fun j => hv (f j), Nat.le_refl _⟩
+  | _, _, .seq f g, hr, ws, v, gs, hk, hv, hw => by
+    obtain ⟨s1, w1, v1, l1⟩ := lowerRegionW_spec f hr.1 ws v gs hk hv hw
+    obtain ⟨s2, w2, v2, l2⟩ := lowerRegionW_spec g hr.2 _ _ _ (hk.mono s1) v1 w1
+    refine ⟨s1.trans s2, w2, v2, ?_⟩
+    simp only [lowerRegionW, wCost]; omega
+  | _, _, .par f g, hr, ws, v, gs, hk, hv, hw => by
+    obtain ⟨s1, w1, v1, l1⟩ := lowerRegionW_spec f hr.1 (fstVec ws) (fstVec v) gs hk
+      (fun i => hv _) (fun i => hw _)
+    obtain ⟨s2, w2, v2, l2⟩ := lowerRegionW_spec g hr.2 (sndVec ws) (sndVec v) _ (hk.mono s1)
+      (fun i => hv _) (fun i => (hw _).mono s1)
+    refine ⟨s1.trans s2, fun j => ?_, fun j => ?_, ?_⟩
+    · simp only [lowerRegionW, Region.eval, appendVec]
+      split
+      · exact (w1 _).mono s2
+      · exact w2 _
+    · simp only [Region.eval, appendVec]
+      split
+      · exact v1 _
+      · exact v2 _
+    · simp only [lowerRegionW, wCost]; omega
+  | _, _, .gamma (n := n) (m := m) t e, hr, ws, v, gs, hk, hv, hw => by
+    obtain ⟨s1, w1, v1, l1⟩ := lowerRegionW_spec t hr.1 (fun i => ws i.castSucc)
+      (fun i => v i.castSucc) gs hk (fun i => hv _) (fun i => hw _)
+    obtain ⟨s2, w2, v2, l2⟩ := lowerRegionW_spec e hr.2 (fun i => ws i.castSucc)
+      (fun i => v i.castSucc) _ (hk.mono s1) (fun i => hv _) (fun i => (hw _).mono s1)
+    obtain ⟨s3, w3, l3⟩ := muxW_spec m _ _ _ _ _ (((hw (Fin.last n)).mono s1).mono s2)
+      (fun i => (w1 i).mono s2) w2
+    refine ⟨s1.trans (s2.trans s3), fun j => (w3 j).cast (by simp only [Region.eval]; split <;> rfl),
+      fun j => ?_, ?_⟩
+    · simp only [Region.eval]
+      split
+      · exact v1 j
+      · exact v2 j
+    · simp only [lowerRegionW, wCost]; omega
+  | _, _, .theta n body, hr, ws, v, gs, hk, hv, hw =>
+    witerG_spec (fun ws v gs hk hv hw => lowerRegionW_spec body hr ws v gs hk hv hw) n ws v gs hk hv hw
+
+/-! ## The circuit of a region -/
+
+/-- One public copy row `w + 0` per output wire. -/
+def copyOutW (zw : Nat) : (b : Nat) → WWires b → Ws → Ws
+  | 0, _, gs => gs
+  | b + 1, ws, gs => copyOutW zw b (fun i => ws i.succ) (wgate (.add (ws 0) zw) gs).2
+
+theorem copyOutW_spec {zw : Nat} : ∀ (b : Nat) (ws : WWires b) (V : Fin b → Nat) (gs : Ws),
+    WireR pin gs zw 0 → (∀ j, WireR pin gs (ws j) (V j)) → (∀ j, V j < W64) →
+    WStep gs (copyOutW zw b ws gs) ∧ (copyOutW zw b ws gs).length = gs.length + b ∧
+      ∀ j : Fin b, WireR pin (copyOutW zw b ws gs) (gs.length + j.val) (V j)
+  | 0, _, _, gs, _, _, _ => ⟨WStep.refl gs, rfl, fun j => j.elim0⟩
+  | b + 1, ws, V, gs, hz, hw, hV => by
+    obtain ⟨s1, w1⟩ := wgate2_spec (pin := pin) WGate.add .add (fun _ _ _ => rfl)
+      (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) (hw 0) hz
+    have e : evalBOp .add (V 0) 0 = V 0 := by
+      have := hV 0
+      simp only [evalBOp, W64] at this ⊢
+      omega
+    have l1 := wgate_length (.add (ws 0) zw) gs
+    obtain ⟨s2, l2, w2⟩ := copyOutW_spec b (fun i => ws i.succ) (fun i => V i.succ) _ (hz.mono s1)
+      (fun j => (hw j.succ).mono s1) (fun j => hV _)
+    refine ⟨s1.trans s2, by simp only [copyOutW, l2, l1]; omega, fun j => ?_⟩
+    refine Fin.cases ?_ (fun i => ?_) j
+    · exact (w1.cast e).mono s2
+    · have := w2 i
+      rw [l1] at this
+      simpa [copyOutW, Nat.add_assoc, Nat.add_comm 1] using this
+
+end
+
+/-- `a` input rows, the constants `0` and `1`, the rows of the region, and one public copy row
+per output word. -/
+def regionGatesW {a b : Nat} (r : Region a b) : Ws :=
+  let z := wgate (.const 0) (List.replicate a WGate.inp)
+  let o := wgate (.const 1) z.2
+  let res := lowerRegionW ⟨z.1, o.1⟩ r (fun i => i.val) o.2
+  copyOutW z.1 b res.1 res.2
+
+def regionCircuitW {a b : Nat} (r : Region a b) : WCircuit :=
+  { gates := regionGatesW r, nOut := b }
+
+/-- The word-level descriptor of a region. -/
+def compileRegionW {a b : Nat} (r : Region a b) : CanonicalDescriptor :=
+  wDescriptor (regionCircuitW r)
+
+/-- A structural bound on the number of rows of table `w`. -/
+def regionCostW {a b : Nat} (r : Region a b) : Nat := a + 2 + wCost r + b
+
+/-- Word `w` of a vector, `0` past its end. -/
+def regionPinW {n : Nat} (v : Fin n → Nat) : Nat → Nat := fun w =>
+  if h : w < n then v ⟨w, h⟩ else 0
+
+/-- The public word of each row: `ins` on the first `a` rows, `outs` on the last `b` gate rows. -/
+def regionWordW {a b : Nat} (r : Region a b) (ins : Fin a → Nat) (outs : Fin b → Nat) (row : Nat) : Nat :=
+  if row < a then regionPinW ins row
+  else if (regionGatesW r).length - b ≤ row then regionPinW outs (row - ((regionGatesW r).length - b))
+  else 0
+
+/-- The public columns, one entry per row: the low and high halves of the public words. -/
+def publicColumnsW {a b : Nat} (r : Region a b) (ins : Fin a → Nat) (outs : Fin b → Nat) :
+    List (String × List Nat) :=
+  let rows := List.range (wRows (regionCircuitW r))
+  [("plo", rows.map fun row => regionWordW r ins outs row % 4294967296),
+   ("phi", rows.map fun row => regionWordW r ins outs row / 4294967296 % 4294967296)]
+
+/-- Public columns: halves of `ins` on the input rows, halves of `outs` on the output rows. -/
+def regionStatementW {a b : Nat} (r : Region a b) (ins : Fin a → Nat) (outs : Fin b → Nat) :
+    TableAssignment := fun _ col row =>
+  match (publicColumnsW r ins outs).lookup col with
+  | some l => Fp61.ofNat (l.getD row 0)
+  | none => Fp61.ofNat 0
+
+/-- The committed columns of the honest witness, as `(table, column, values)`. -/
+def regionWitnessColumnsW {a b : Nat} (r : Region a b) (ins : Fin a → Nat) :
+    List (String × String × List Nat) :=
+  wWitnessColumns (regionCircuitW r) (regionPinW ins)
+
+/-- The honest witness: the entries of `regionWitnessColumnsW`. -/
+def regionWitnessW {a b : Nat} (r : Region a b) (ins : Fin a → Nat) : TableAssignment :=
+  witnessOfW (regionCircuitW r) (regionPinW ins)
+
+theorem regionPinW_lt {n : Nat} (v : Fin n → Nat) (hv : ∀ i, v i < W64) (w : Nat) : regionPinW v w < W64 := by
+  unfold regionPinW
+  split
+  · exact hv _
+  · decide
+
+theorem replicate_winp_wf (n : Nat) : WGatesWF (List.replicate n WGate.inp) := by
+  intro r h
+  simp [WGate.WFAt]
+
+theorem replicate_winp_wireR (pin : Nat → Nat) (n w : Nat) (hw : w < n) :
+    WireR pin (List.replicate n WGate.inp) w (pin w % W64) := by
+  have hl : w < (List.replicate n WGate.inp).length := by simpa using hw
+  refine ⟨hl, ?_⟩
+  unfold wv
+  rw [evalW_getD pin _ w hl]
+  simp only [List.getElem_replicate, WGate.val, List.length_take, evalW_length, List.length_replicate]
+  rw [Nat.min_eq_left (Nat.le_of_lt hw)]
+
+/-- The row list of a region the word backend lowers: its shape, its size, and the values of
+its input and output rows on the inputs `ins`. -/
+theorem regionGatesW_facts {a b : Nat} (r : Region a b) (hr : r.WordBackendOk) (ins : Fin a → Nat)
+    (hin : ∀ i, ins i < W64) :
+    (∃ e, regionGatesW r = List.replicate a WGate.inp ++ e ∧ ∀ g ∈ e, g ≠ WGate.inp) ∧
+    WGatesWF (regionGatesW r) ∧
+    (regionGatesW r).length ≤ regionCostW r ∧
+    a + 2 + b ≤ (regionGatesW r).length ∧
+    (∀ w, w < a → wv (regionPinW ins) (regionGatesW r) w = regionPinW ins w) ∧
+    (∀ d, d < b → wv (regionPinW ins) (regionGatesW r) ((regionGatesW r).length - b + d) =
+      regionPinW (r.eval ins) d) ∧
+    ∀ j, r.eval ins j < W64 := by
+  have hInp : ∀ w, w < a → WireR (regionPinW ins) (List.replicate a WGate.inp) w (regionPinW ins w) :=
+    fun w hw => (replicate_winp_wireR (regionPinW ins) a w hw).cast
+      (Nat.mod_eq_of_lt (regionPinW_lt ins hin w))
+  have sz : WStep (List.replicate a WGate.inp) (wgate (.const 0) (List.replicate a WGate.inp)).2 :=
+    wgate_step trivial (by simp)
+  have bz : WireR (regionPinW ins) (wgate (.const 0) (List.replicate a WGate.inp)).2
+      (wgate (.const 0) (List.replicate a WGate.inp)).1 0 :=
+    (wgate_wireR _ _ _).cast (by decide : (0 : Nat) % W64 = 0)
+  have so : WStep (wgate (.const 0) (List.replicate a WGate.inp)).2
+      (wgate (.const 1) (wgate (.const 0) (List.replicate a WGate.inp)).2).2 := wgate_step trivial (by simp)
+  have bo : WireR (regionPinW ins) (wgate (.const 1) (wgate (.const 0) (List.replicate a WGate.inp)).2).2
+      (wgate (.const 1) (wgate (.const 0) (List.replicate a WGate.inp)).2).1 1 :=
+    (wgate_wireR _ _ _).cast (by decide : (1 : Nat) % W64 = 1)
+  have lz := wgate_length (.const 0) (List.replicate a WGate.inp)
+  have lo := wgate_length (.const 1) (wgate (.const 0) (List.replicate a WGate.inp)).2
+  have s0 := sz.trans so
+  have hk : WConstsR (regionPinW ins) (wgate (.const 1) (wgate (.const 0) (List.replicate a WGate.inp)).2).2
+      ⟨(wgate (.const 0) (List.replicate a WGate.inp)).1,
+        (wgate (.const 1) (wgate (.const 0) (List.replicate a WGate.inp)).2).1⟩ := ⟨bz.mono so, bo⟩
+  obtain ⟨s1, w1, v1, l1⟩ := lowerRegionW_spec r hr (fun i => i.val) ins _ hk hin
+    (fun i => ((hInp i.val i.isLt).cast (by simp [regionPinW])).mono s0)
+  obtain ⟨s2, l2, b2⟩ := copyOutW_spec (pin := regionPinW ins) b _ _ _ ((bz.mono so).mono s1) w1 v1
+  have sAll := s0.trans (s1.trans s2)
+  have hlen := WStep.length_le s1
+  rw [lo, lz, List.length_replicate] at l1 hlen
+  have hfin : regionGatesW r = copyOutW _ b _ _ := rfl
+  rw [← hfin] at l2 b2 sAll
+  generalize List.length (lowerRegionW _ r _ _).2 = L at l1 hlen l2 b2
+  refine ⟨sAll.ext, sAll.wf (replicate_winp_wf _), by unfold regionCostW; omega, by omega,
+    fun w hw => ((hInp w hw).mono sAll).2, fun d hd => ?_, v1⟩
+  have := (b2 ⟨d, hd⟩).2
+  rw [show (regionGatesW r).length - b + d = L + d by omega, this]
+  simp [regionPinW, hd]
+
+/-- The circuit of a lowered region within the row bound is well formed and fits the table. -/
+theorem regionCircuitW_wf_fit {a b : Nat} (r : Region a b) (hr : r.WordBackendOk)
+    (hfit : regionCostW r ≤ 2 ^ 24) :
+    WGatesWF (regionCircuitW r).gates ∧ (regionCircuitW r).gates.length ≤ 2 ^ 24 := by
+  obtain ⟨_, hwf, hcost, _⟩ := regionGatesW_facts r hr (fun _ => 0) (fun _ => by decide)
+  exact ⟨hwf, Nat.le_trans hcost hfit⟩
+
+/-- The word descriptor of a lowered region within the row bound passes the schema validator. -/
+theorem compileRegionW_valid {a b : Nat} (r : Region a b) (hr : r.WordBackendOk)
+    (hfit : regionCostW r ≤ 2 ^ 24) : validateDescriptor (compileRegionW r) = .ok () := by
+  obtain ⟨h1, h2⟩ := regionCircuitW_wf_fit r hr hfit
+  exact wDescriptor_valid (regionCircuitW r) h1 h2
+
+/-! ## The statement on input and output rows -/
+
+theorem statementW_get {a b : Nat} (r : Region a b) (ins : Fin a → Nat) (outs : Fin b → Nat)
+    (row : Nat) (hrow : row < wRows (regionCircuitW r)) :
+    regionStatementW r ins outs "w" "plo" row = Fp61.ofNat (regionWordW r ins outs row % 4294967296) ∧
+      regionStatementW r ins outs "w" "phi" row =
+        Fp61.ofNat (regionWordW r ins outs row / 4294967296 % 4294967296) := by
+  have h1 : regionStatementW r ins outs "w" "plo" row = Fp61.ofNat (((List.range (wRows (regionCircuitW r))).map
+      fun row => regionWordW r ins outs row % 4294967296).getD row 0) := rfl
+  have h2 : regionStatementW r ins outs "w" "phi" row = Fp61.ofNat (((List.range (wRows (regionCircuitW r))).map
+      fun row => regionWordW r ins outs row / 4294967296 % 4294967296).getD row 0) := rfl
+  rw [h1, h2]
+  simp [List.getD_eq_getElem?_getD, hrow]
+
+theorem winp_row_lt {a : Nat} {gs e : Ws} (hgs : gs = List.replicate a WGate.inp ++ e)
+    (he : ∀ g ∈ e, g ≠ WGate.inp) {row : Nat} (h : gs[row]? = some WGate.inp) : row < a := by
+  apply Classical.byContradiction
+  intro hn
+  rw [hgs, List.getElem?_append_right (by simpa using Nat.le_of_not_lt hn)] at h
+  exact he _ (List.mem_of_getElem? h) rfl
+
+theorem wIsPub_out (c : WCircuit) (row : Nat) (h1 : row < c.gates.length)
+    (h2 : c.gates.length - c.nOut ≤ row) : c.isPub row = true := by
+  simp [WCircuit.isPub, h1, h2]
+
+theorem wIsPub_cases (c : WCircuit) (row : Nat) (h : c.isPub row = true) :
+    row < c.gates.length ∧ (c.gates[row]? = some WGate.inp ∨ c.gates.length - c.nOut ≤ row) := by
+  simpa [WCircuit.isPub] using h
+
+theorem halves_inj {x y : Nat} (hx : x < 18446744073709551616) (hy : y < 18446744073709551616)
+    (h1 : Fp61.ofNat (x % 4294967296) = Fp61.ofNat (y % 4294967296))
+    (h2 : Fp61.ofNat (x / 4294967296 % 4294967296) = Fp61.ofNat (y / 4294967296)) : x = y := by
+  have hp : (4294967296 : Nat) < p61 := by decide
+  have e1 := fp61_ofNat_inj_lt (by omega) (by omega) h1
+  have e2 := fp61_ofNat_inj_lt (by omega) (by omega) h2
+  omega
+
+/-- **Soundness.** On a region the word backend lowers, within the row bound, a satisfying
+assignment for the statement of the words `ins` and `outs` forces `outs` to be the region's
+value on `ins`. -/
+theorem compileRegionW_sound {a b : Nat} (r : Region a b) (hr : r.WordBackendOk)
+    (hfit : regionCostW r ≤ 2 ^ 24) (ins : Fin a → Nat) (hin : ∀ i, ins i < W64)
+    (outs : Fin b → Nat) (hout : ∀ j, outs j < W64) (wit : TableAssignment)
+    (hsat : Sat (compileRegionW r) (regionStatementW r ins outs) wit) : outs = r.eval ins := by
+  obtain ⟨⟨e, hgs, he⟩, hwf, hcost, hlen, _, hOut, hlt⟩ := regionGatesW_facts r hr ins hin
+  have hN : (regionGatesW r).length ≤ wRows (regionCircuitW r) := length_le_wRows (regionCircuitW r)
+  have hpub := wDescriptor_sound (regionCircuitW r) (regionStatementW r ins outs) wit hwf
+    (Nat.le_trans hcost hfit) (regionPinW ins) (fun row hrow => by
+      have h1 := winp_row_lt hgs he hrow
+      have hp := regionPinW_lt ins hin row
+      obtain ⟨p1, p2⟩ := statementW_get r ins outs row (by omega)
+      simp only [regionWordW, h1, ↓reduceIte] at p1 p2
+      rw [p1, p2]
+      simp only [W64, W32] at hp ⊢
+      exact ⟨congrArg Fp61.ofNat (by omega), congrArg Fp61.ofNat (by omega)⟩) hsat
+  funext j
+  have hj := j.isLt
+  have hrow : (regionGatesW r).length - b + j.val < (regionGatesW r).length := by omega
+  obtain ⟨q1, q2⟩ := hpub ((regionGatesW r).length - b + j.val)
+    (wIsPub_out (regionCircuitW r) _ hrow (by show (regionGatesW r).length - b ≤ _; omega))
+  obtain ⟨p1, p2⟩ := statementW_get r ins outs ((regionGatesW r).length - b + j.val) (by omega)
+  have hv : ((regionCircuitW r).eval (regionPinW ins)).getD ((regionGatesW r).length - b + j.val) 0 =
+      r.eval ins j := by
+    have := hOut j.val hj
+    simp only [regionPinW, hj, ↓reduceDIte] at this
+    exact this
+  have hw : regionWordW r ins outs ((regionGatesW r).length - b + j.val) = outs j := by
+    simp only [regionWordW]
+    rw [ite_eq_right (by omega), ite_eq_left (by omega),
+      show (regionGatesW r).length - b + j.val - ((regionGatesW r).length - b) = j.val by omega]
+    simp [regionPinW, hj]
+  rw [hv] at q1 q2
+  rw [hw, q1] at p1
+  rw [hw, q2] at p2
+  have h1 := hout j
+  have h2 := hlt j
+  simp only [W64, W32] at h1 h2 p1 p2
+  exact halves_inj h1 h2 p1.symm p2.symm
+
+/-- **Completeness.** On a region the word backend lowers, within the row bound, the honest
+witness satisfies the statement of the words `ins` and the region's value on them. -/
+theorem compileRegionW_complete {a b : Nat} (r : Region a b) (hr : r.WordBackendOk)
+    (hfit : regionCostW r ≤ 2 ^ 24) (ins : Fin a → Nat) (hin : ∀ i, ins i < W64) :
+    Sat (compileRegionW r) (regionStatementW r ins (r.eval ins)) (regionWitnessW r ins) := by
+  obtain ⟨⟨e, hgs, he⟩, hwf, hcost, hlen, hIn, hOut, _⟩ := regionGatesW_facts r hr ins hin
+  have hN : (regionGatesW r).length ≤ wRows (regionCircuitW r) := length_le_wRows (regionCircuitW r)
+  refine wDescriptor_complete (regionCircuitW r) (regionPinW ins) _ hwf (Nat.le_trans hcost hfit) ?_
+  intro row hp
+  have hp' : row < (regionGatesW r).length ∧
+      ((regionGatesW r)[row]? = some WGate.inp ∨ (regionGatesW r).length - b ≤ row) :=
+    wIsPub_cases (regionCircuitW r) row hp
+  obtain ⟨hrow, hp'⟩ := hp'
+  obtain ⟨p1, p2⟩ := statementW_get r ins (r.eval ins) row (by omega)
+  have hb := evalW_lt (regionPinW ins) (regionGatesW r) row
+  have hword : regionWordW r ins (r.eval ins) row =
+      ((regionCircuitW r).eval (regionPinW ins)).getD row 0 := by
+    simp only [regionWordW]
+    by_cases h1 : row < a
+    · rw [ite_eq_left h1]; exact (hIn row h1).symm
+    · have h2 : (regionGatesW r).length - b ≤ row := by
+        rcases hp' with hp' | hp'
+        · exact absurd (winp_row_lt hgs he hp') h1
+        · exact hp'
+      rw [ite_eq_right h1, ite_eq_left h2]
+      have := hOut (row - ((regionGatesW r).length - b)) (by omega)
+      rw [show (regionGatesW r).length - b + (row - ((regionGatesW r).length - b)) = row by omega] at this
+      exact this.symm
+  rw [hword] at p1 p2
+  rw [p1, p2]
+  exact ⟨rfl, congrArg Fp61.ofNat (by
+    have : ((regionCircuitW r).eval (regionPinW ins)).getD row 0 < 18446744073709551616 := hb
+    simp only [W32]
+    omega)⟩
+
+/-! ## Teeth -/
+
+/-- No witness satisfies the word descriptor of `2 + 3` for the claimed output `6`. -/
+#tooth tooth_word_wrong_sum_rejected :
+    ∀ wit : TableAssignment,
+      ¬ Sat (compileRegionW addRegion) (regionStatementW addRegion addIns fun _ => 6) wit := by
+  intro wit hsat
+  have h := congrFun (compileRegionW_sound addRegion trivial (by decide) addIns addIns_lt (fun _ => 6)
+    (fun _ => (by decide : (6 : Nat) < W64)) wit hsat) ⟨0, by decide⟩
+  have h5 : addRegion.eval addIns ⟨0, by decide⟩ = 5 := rfl
+  exact absurd (show (6 : Nat) = 5 from h.trans h5) (by decide)
+
+/-- The operations not yet lowered by the word backend are outside `WordBackendOk`. -/
+#tooth tooth_word_backend_excludes :
+    ¬ (Region.prim .mul).WordBackendOk ∧ ¬ (Region.prim .and).WordBackendOk ∧
+    ¬ (Region.prim .or).WordBackendOk ∧ ¬ (Region.prim .xor).WordBackendOk ∧
+    ¬ (Region.prim (.shl 1)).WordBackendOk ∧ ¬ (Region.prim (.lsr 1)).WordBackendOk ∧
+    ¬ (Region.const W64).WordBackendOk :=
+  ⟨id, id, id, id, id, id, fun h => Nat.lt_irrefl _ h⟩
+
+end Dsig.Compiler.RegionDescriptor
