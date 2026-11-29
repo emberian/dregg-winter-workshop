@@ -17,3 +17,7 @@ root = "Emit"
 [[lean_exe]]
 name = "panzk-pancake"
 root = "PancakeCheck"
+
+[[lean_exe]]
+name = "panzk-pancake-tooth"
+root = "PancakeTooth"
