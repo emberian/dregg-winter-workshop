@@ -35,7 +35,7 @@ mod net;
 use dark_nonlin::field61::{fp61_add, fp61_sub, P61};
 use dark_pouw::bonsai_ternary_pouw::{signed_fwht_f32, Dec5Plan, IntWeight, HADAMARD_BLOCK};
 use model::*;
-use mpc::{fp_from_i128, fp_signed, Checks, Party, TAMPER_DELTA};
+use mpc::{fp_from_i128, fp_signed, Party, TAMPER_DELTA};
 use net::*;
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixListener;
@@ -91,11 +91,14 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     p.tamper_onehot = args.iter().any(|a| a == "--tamper-onehot") && id == 0;
     p.tamper = arg(args, "--tamper");
     p.dealer_free = args.iter().any(|a| a == "--dealer-free");
-    match arg(args, "--weaken").as_deref() {
-        None => {}
-        Some("mac") => p.checks = Checks { mac: false, sacrifice: true },
-        Some("sacrifice") => p.checks = Checks { mac: true, sacrifice: false },
-        Some(w) => return Err(format!("unknown --weaken {w}")),
+    for w in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
+        match w {
+            "mac" => p.checks.mac = false,
+            "sacrifice" => p.checks.sacrifice = false,
+            "dual" => p.checks.dual = false,
+            "range" => p.checks.range = false,
+            _ => return Err(format!("unknown --weaken {w}")),
+        }
     }
     let m = Layer0::load(&model_dir())?;
     let plan = layer::Plan::new(&m);
@@ -221,6 +224,8 @@ fn ref_stage(r: &RefOut, name: &str) -> Option<Vec<f32>> {
 #[derive(Clone, Default)]
 struct RunCfg {
     tamper_onehot: bool,
+    /// Multiplies the client's input embedding when nonzero (an honest but out-of-calibration input).
+    input_scale: f64,
     /// Spline correlations from `dark_nonlin::dpf_dkg3` instead of the dealer.
     dealer_free: bool,
     tamper: Option<(String, usize)>,
@@ -298,7 +303,8 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
     let mut s1 = Stream::new(&urandom32(), "client/share1", 0);
     let mut sh: [Vec<u64>; 3] = [Vec::with_capacity(t * D), Vec::with_capacity(t * D), Vec::with_capacity(t * D)];
     for &v in x0.iter().take(t * D) {
-        let xv = fp_from_i128((v as f64 * (1u64 << layer::FX) as f64).round() as i128);
+        let sc = if cfg.input_scale != 0.0 { cfg.input_scale } else { 1.0 };
+        let xv = fp_from_i128((v as f64 * sc * (1u64 << layer::FX) as f64).round() as i128);
         let (a, b) = (s0.fp(), s1.fp());
         sh[0].push(a);
         sh[1].push(b);
@@ -380,7 +386,7 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         let _ = std::fs::remove_file(dir.join(f));
     }
     let _ = std::fs::remove_dir(&dir);
-    let checked = cfg.weaken.as_deref() != Some("mac");
+    let checked = !cfg.weaken.as_deref().unwrap_or("").split(',').any(|w| w == "mac");
     if checked && client_mac_ok != Some(true) {
         return Err(format!("CLIENT_MAC_REJECT ({client_mac_ok:?})"));
     }
@@ -409,7 +415,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
     let noise = max_abs_diff(&h1.y, &h2.y);
     println!("suite: honest run-to-run max|dy| = {noise:.3e}");
     // (class, deviating custodian, check disabled in the weakened run, what the deviation is)
-    let caught: [(&str, usize, &str, &str); 13] = [
+    let caught: [(&str, usize, &str, &str); 17] = [
         ("input_auth", 1, "mac", "wrong masked share in the authentication of the client input"),
         ("linear", 1, "mac", "error added to the custodian's own share of qkv after the local projection"),
         ("square_out", 1, "mac", "error added to the custodian's output share of a Beaver square"),
@@ -420,14 +426,34 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         ("to_pair", 0, "mac", "dealer hands a wrong share to the pair before the Gram/QK matmuls"),
         ("matmul_open", 1, "mac", "wrong share of E = X - A in the matrix Beaver opening"),
         ("gdn_open", 1, "mac", "wrong share of F_t = delta_t - B_t in the forward substitution"),
-        ("unwrap_open", 1, "mac", "dealer hands a wrong input share into the opening z = x + u of a truncation/spline"),
-        ("reauth", 1, "mac", "wrong masked share in the re-authentication of a nonlinear output"),
+        ("trunc_open", 1, "mac", "wrong share of z = x + u in a field-linear truncation"),
+        ("trunc_dealer", 1, "dual", "truncation dealer deals wrong floor parts with consistent MACs"),
+        ("pc_open", 1, "mac", "wrong share of e = x - alpha in a polynomial (carry or range) check"),
+        ("spline_open", 1, "mac", "wrong share of z = t + u in a spline opening"),
+        ("spline_dealer", 1, "dual", "spline dealer puts the DPF point a quarter of the buckets off its mask"),
+        ("spline_eval", 1, "mac", "evaluator adds an error to its spline output share"),
         ("output", 1, "mac", "wrong output share sent to the client"),
     ];
-    let gaps: [(&str, usize, &str); 2] = [
-        ("trunc_w", 1, "wrong ring re-share message inside a truncation (after the MAC-checked opening, before re-authentication)"),
-        ("spline_eval", 1, "evaluator adds an error to its spline output share before re-authentication"),
-    ];
+    // Not a custodian deviation: an honest but out-of-calibration client input (x0 scaled by 16), which the
+    // truncation range checks reject and unchecked arithmetic would silently wrap.
+    let (input_row, input_ok) = {
+        let strong = run_mode("a", threads, false, x0, t, r, 10, &RunCfg { input_scale: 16.0, ..Default::default() });
+        // Both the truncation range checks and the spline window (discrepancy) checks reject it on their own.
+        let only = |w: &str| run_mode("a", threads, false, x0, t, r, 10, &RunCfg { input_scale: 16.0, weaken: Some(w.into()), ..Default::default() }).is_err();
+        let (range_alone, window_alone) = (only("dual"), only("range"));
+        let weak = run_mode("a", threads, false, x0, t, r, 10, &RunCfg { input_scale: 16.0, weaken: Some("range,dual".into()), ..Default::default() });
+        let rejected = strong.is_err();
+        let weak_ok = weak.is_ok();
+        let weak_cos = weak.as_ref().map(|w| w.cos_y).unwrap_or(f64::NAN);
+        println!("suite:  input_scale: real checker {}, range checks alone reject {range_alone}, spline window checks alone reject {window_alone}, weakened (-range,dual) {} (cos {weak_cos:.4})", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" });
+        let row = format!(
+            "{{\"class\":\"input_scale_16\",\"deviation\":\"client input scaled by 16, outside the calibrated ranges\",\"real_checker\":\"{}\",\"real_outcome\":{:?},\"rejected_with_only_range_checks\":{range_alone},\"rejected_with_only_spline_window_checks\":{window_alone},\"weakened_check_disabled\":\"range,dual\",\"weakened_accepts\":{weak_ok},\"weakened_cos_y\":{weak_cos:.4},\"tooth\":{}}}",
+            if rejected { "rejects" } else { "accepts" },
+            strong.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into()),
+            rejected && weak_ok
+        );
+        (row, rejected && weak_ok && range_alone && window_alone)
+    };
     let fired = |m: &ModeResult| m.custodians.iter().any(|c| c.contains("\"tamper_fired\":true"));
     let mut rows = Vec::new();
     let mut all_ok = true;
@@ -465,6 +491,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         ));
     }
     let mut gap_rows = Vec::new();
+    let gaps: [(&str, usize, &str); 0] = [];
     for (class, who, what) in gaps {
         let strong = run_mode("a", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), ..Default::default() });
         let (acc, f, diff) = match &strong {
@@ -478,7 +505,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         ));
     }
     let json = format!(
-        "{{\n\"benchmark\":\"bonsai27b_3proc_malicious_suite\",\n\"tokens\":{t},\n\"threads_per_process\":{threads},\n\"tamper_delta\":{},\n\"honest\":{{\"wall_ms\":[{:.1},{:.1}],\"cos_y\":[{:.7},{:.7}],\"run_to_run_max_abs_dy\":{noise:.4e}}},\n\"caught\":[\n{}\n],\n\"open_gaps\":[\n{}\n],\n\"all_teeth\":{all_ok}\n}}\n",
+        "{{\n\"benchmark\":\"bonsai27b_3proc_malicious_suite\",\n\"tokens\":{t},\n\"threads_per_process\":{threads},\n\"tamper_delta\":{},\n\"honest\":{{\"wall_ms\":[{:.1},{:.1}],\"cos_y\":[{:.7},{:.7}],\"run_to_run_max_abs_dy\":{noise:.4e}}},\n\"caught\":[\n{}\n],\n\"range_input\":{input_row},\n\"open_gaps\":[\n{}\n],\n\"all_teeth\":{all_ok}\n}}\n",
         mpc::TAMPER_DELTA,
         h1.wall_ms,
         h2.wall_ms,
@@ -489,7 +516,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
     );
     std::fs::write(&json_path, json).map_err(|e| e.to_string())?;
     println!("wrote {}", json_path.display());
-    if all_ok { Ok(()) } else { Err("malicious-custodian suite: a class lacks its tooth".into()) }
+    if all_ok && input_ok { Ok(()) } else { Err("malicious-custodian suite: a class lacks its tooth".into()) }
 }
 
 fn client_main(args: &[String]) -> Result<(), String> {
@@ -549,7 +576,7 @@ fn client_main(args: &[String]) -> Result<(), String> {
         println!("== mode {mode}: spawning {} processes", if mode == "b" { 4 } else { 3 });
         // `--deviate CLASS:CUSTODIAN[:WEAKEN]` runs one malicious-custodian configuration instead of the honest one.
         let cfg = match arg(args, "--deviate") {
-            None => RunCfg { dealer_free, ..Default::default() },
+            None => RunCfg { dealer_free, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), ..Default::default() },
             Some(sp) => {
                 let f: Vec<&str> = sp.split(':').collect();
                 RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), ..Default::default() }
