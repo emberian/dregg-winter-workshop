@@ -157,9 +157,11 @@ this to one claim `m~(ρ)`; the verifier computes `W_r~(ρ)` from the public lis
 Wiring is how coprocessors compose and how `pub` is enforced. In the slice it carries 2,448
 copies and 35,552 constants in 1,720 bytes and 28 ms of proving. It replaces the copy
 constraints, the public-input argument and the precompile I/O tables of a CPU-style zkVM.
-**New**; tested with teeth. Its soundness is argued in the module header and **not proved in
-Lean** (it needs the multilinear zero-test bound for `r`, which the Twist lane proved as
-`Dsig.Piop.Twist.batched_zero_count`, composed with `sumcheck_false_claim_accept_bound`). **Open.**
+**New**; tested with teeth. In Lean, `Dsig.Spine.Wiring.wiring_zero_test` (**proved**): if a
+constraint fails, the weighted sum of the defects vanishes at no more than an `n / |S|` fraction
+of the points `r` (an instance of the Twist lane's `batched_zero_count`). The rearrangement of
+that sum into `Σ_x W_r(x) m(x)` and the sumcheck that reduces it to one claim are argued in the
+module header and **not proved**. **Open.**
 
 ### 3.3 Prime-field coprocessors: any Law #1 descriptor
 
@@ -418,7 +420,7 @@ new axiom; *tested* means Rust tests with teeth and no Lean proof.
 | 14 | descriptor satisfiable ⟸ `dsig-piop` accepts and its claims hold | `crates/dsig-piop` | not proved in Lean |
 | 15 | deferred public columns | `prove_deferring` | tested |
 | 16 | `F_p` claims ⟸ one `E`-claim per table point | `crates/dsig-spine/src/piop.rs`, BitZ bridge | tested; open in Lean |
-| 17 | wiring holds ⟸ its claim | `crates/dsig-spine/src/wiring.rs` | tested; open in Lean |
+| 17 | wiring holds ⟸ its claim | `crates/dsig-spine/src/wiring.rs`, `Dsig.Spine.Wiring.wiring_zero_test` | the random weighting proved (this lane); its sumcheck tested, open in Lean |
 | 18 | a segment claim is a table claim | `Dsig.Spine.mle_lift` | proved (this lane) |
 | 19 | all claims ⟸ the batched statement | `Dsig.Spine.batch_bad_challenges_le`, `spine_sound` | proved (this lane) |
 | 20 | the batched statement ⟸ `BinPcs` accepts | `crates/dsig-binfield/src/pcs.rs` | not proved in Lean |
@@ -426,5 +428,6 @@ new axiom; *tested* means Rust tests with teeth and no Lean proof.
 
 Reading the table from the top: links 1–8 take HOL4's semantics of the source program to the
 externalized statement with handlers; 9–13 take that to satisfiability of three relations on
-bit columns; 14–21 take those to an accepted proof. This lane proved 4, 6, 18 and 19, built and
-tested 12, 15, 16 and 17, and found 5, 7, 8 and 10 to be the gaps of its own design.
+bit columns; 14–21 take those to an accepted proof. This lane proved 4, 6, 18, 19 and the first
+half of 17, built and tested 12, 15, 16 and 17, and found 5, 7, 8 and 10 to be the gaps of its
+own design.
