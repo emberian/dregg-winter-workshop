@@ -1462,3 +1462,307 @@ fn gdn_bench_worker(id: usize, ctrl: &mut UnixStream, p: &[u64], mesh: &mut Mesh
 
     Ok(())
 }
+
+/// Readout noise budget of one state row (`ValidationLiftAndRounding.readout_exact`): the readout noise
+/// is `Σ_j S_ij ε_j` with `ε_j ∈ {-1, 0, 1}`, and the rounding is exact for noise in `[-Δ/4, Δ/4)`, so the
+/// row's `ℓ1` norm must stay below `Δ/4 = 2^25`.
+pub fn readout_budget_ok(row: &[i64]) -> bool {
+    row.iter().map(|x| x.unsigned_abs() as u128).sum::<u128>() < QUARTER as u128
+}
+
+/// Lift window (`ValidationLiftAndRounding.lift_exact`): every share split and every pad lifts `u`
+/// exactly when `-29 * 2^54 - 3 <= u + 2^51 <= 32 * 2^54 - 3`.
+pub const LIFT_W_MIN: i128 = -(29i128 << 54) - 3;
+pub const LIFT_W_MAX: i128 = (32i128 << 54) - 3;
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    fn centred(x: u64) -> i128 {
+        if x > P / 2 { x as i128 - P as i128 } else { x as i128 }
+    }
+
+    /// Hand-dealt lift pads `[pad16, rl_43, bl_43, rk_27, drk_43]` for one value, split over three parties.
+    fn deal_lift(rl: u64, bl: u64, rk: u64, rng: &mut Entropy) -> [[u64; 5]; 3] {
+        let full = [(rl + (bl << 15)) & 0xffff, rl, bl, rk, (rk << 16) & MASK43];
+        let masks = [0xffff, MASK43, MASK43, LOW, MASK43];
+        let mut out = [[0u64; 5]; 3];
+        for j in 0..5 {
+            let a = rng.word() & masks[j];
+            let b = rng.word() & masks[j];
+            out[0][j] = a;
+            out[1][j] = b;
+            out[2][j] = full[j].wrapping_sub(a).wrapping_sub(b) & masks[j];
+        }
+        out
+    }
+
+    /// Runs the three lift rounds on biased shares `y` (custodian 0's share already carries `2^51`) and
+    /// returns the reconstructed `Z_q` element.
+    fn run_lift(y: [u64; 3], rl: u64, bl: u64, rng: &mut Entropy) -> Q {
+        let rk = rng.word() & LOW;
+        let pads = deal_lift(rl, bl, rk, rng);
+        let input = [sub(y[0], BIAS51), y[1], y[2]];
+        let r1: Vec<_> = (0..3).map(|i| lift_round1_vec(i, &input[i..i + 1], &pads[i])).collect();
+        let z_l = (r1[0].2[0] + r1[1].2[0] + r1[2].2[0]) & 0xffff;
+        let dm: Vec<u64> = (0..3).map(|i| lift_round2_vec(i, &r1[i].1, &pads[i], &[z_l])[0]).collect();
+        let m = dm[0].wrapping_add(dm[1]).wrapping_add(dm[2]) & MASK43;
+        let kpr = (m >> 16) & LOW;
+        let out: Vec<Q> = (0..3).map(|i| lift_finish_vec(i, &r1[i].0, &pads[i], &[kpr])[0]).collect();
+        out[0].plus(out[1]).plus(out[2])
+    }
+
+    fn q_of(u: i128) -> Q {
+        Q((u.rem_euclid(DELTA as i128)) as u64, (u.rem_euclid(P as i128)) as u64)
+    }
+
+    /// Splits the integer share sum `s` (`0 <= s <= 3 (P - 1)`) into three shares below `P`, putting as
+    /// much as possible into the low 54-bit digits (`max_low`) or into the top digits.
+    fn split(s: i128, max_low: bool) -> Option<[u64; 3]> {
+        let lmask = (1i128 << 54) - 1;
+        let low_total = if max_low {
+            let cap = (3 * lmask).min(s);
+            cap - (cap - s).rem_euclid(1 << 54)
+        } else {
+            s & lmask
+        };
+        if low_total < 0 {
+            return None;
+        }
+        let mut t_total = (s - low_total) >> 54;
+        let mut low_left = low_total;
+        let mut y = [0u64; 3];
+        for yi in &mut y {
+            let l = low_left.min(lmask);
+            let t_cap = if l == 0 { 127 } else { 126 };
+            let t = t_total.min(t_cap);
+            *yi = ((t << 54) + l) as u64;
+            t_total -= t;
+            low_left -= l;
+        }
+        (t_total == 0 && low_left == 0 && y.iter().all(|&v| v < P)).then_some(y)
+    }
+
+    #[test]
+    fn lift_is_exact_across_its_whole_window() {
+        let mut rng = Entropy::open().unwrap();
+        let ws = [LIFT_W_MIN, LIFT_W_MIN + 1, -1, 0, 1, 1 << 51, (1 << 51) + 7, LIFT_W_MAX - 1, LIFT_W_MAX];
+        let mut checked = 0;
+        for &w in &ws {
+            let u = w - (1i128 << 51);
+            for kappa in 0..4i128 {
+                let s = w + kappa * P as i128;
+                if s < 0 || s > 3 * (P as i128 - 1) {
+                    continue;
+                }
+                for max_low in [false, true] {
+                    let Some(y) = split(s, max_low) else { continue };
+                    for (rl, bl) in [(0, 0), (0, 1), ((1 << 15) - 1, 0), ((1 << 15) - 1, 1), (12345, 1)] {
+                        assert_eq!(run_lift(y, rl, bl, &mut rng), q_of(u), "w={w} kappa={kappa} y={y:?} pad=({rl},{bl})");
+                        checked += 1;
+                    }
+                }
+            }
+            // and uniformly random shares of the same value
+            for _ in 0..64 {
+                let sh = rng.shares(w.rem_euclid(P as i128) as u64);
+                let rl = rng.word() & 0x7fff;
+                assert_eq!(run_lift(sh, rl, rng.word() & 1, &mut rng), q_of(u), "random split of w={w}");
+            }
+        }
+        assert!(checked > 100, "only {checked} adversarial cases ran");
+    }
+
+    #[test]
+    fn lift_breaks_one_past_each_edge_of_its_window() {
+        let mut rng = Entropy::open().unwrap();
+        // tooth_lift_high_edge: w = 32 * 2^54 - 2, wrap count 2
+        let u_hi = (32i128 << 54) - 2 - (1 << 51);
+        let y_hi = [127u64 << 54, 127u64 << 54, 32u64 << 54];
+        assert_eq!(y_hi.iter().map(|&v| v as i128).sum::<i128>(), u_hi + (1 << 51) + 2 * P as i128);
+        assert_ne!(run_lift(y_hi, (1 << 15) - 1, 0, &mut rng), q_of(u_hi));
+        // tooth_lift_low_edge: w = -29 * 2^54 - 4, wrap count 1
+        let u_lo = -(29i128 << 54) - 4 - (1 << 51);
+        let y_lo = [(96u64 << 54) - 1, (1u64 << 54) - 1, (1u64 << 54) - 1];
+        assert_eq!(y_lo.iter().map(|&v| v as i128).sum::<i128>(), u_lo + (1 << 51) + P as i128);
+        assert_ne!(run_lift(y_lo, 0, 0, &mut rng), q_of(u_lo));
+    }
+
+    /// Hand-dealt rounding pads `[pad_27, r_p61, b_p61]` with `pad = r + 2^26 b`.
+    fn deal_round(r: u64, b: u64, rng: &mut Entropy) -> [[u64; 3]; 3] {
+        let low = (r + HALF * b) & LOW;
+        let (l0, l1) = (rng.word() & LOW, rng.word() & LOW);
+        let rs = rng.shares(r);
+        let bs = rng.shares(b);
+        [
+            [l0, rs[0], bs[0]],
+            [l1, rs[1], bs[1]],
+            [low.wrapping_sub(l0).wrapping_sub(l1) & LOW, rs[2], bs[2]],
+        ]
+    }
+
+    /// Shares `Δ m + e` over `Z_q`, adds `Δ/4` on custodian 0, and runs `masked` / `extract`.
+    fn run_readout(m: i64, e: i64, r: u64, b: u64, rng: &mut Entropy) -> u64 {
+        let v = Q::small(DELTA as i64 * m + e);
+        let sh = share_q_vec(&[v], rng);
+        let x: Vec<Vec<Q>> = (0..3)
+            .map(|i| vec![if i == 0 { sh[0][0].plus(Q::small(QUARTER as i64)) } else { sh[i][0] }])
+            .collect();
+        let pads = deal_round(r, b, rng);
+        let z = (0..3).map(|i| masked(&x[i], &pads[i])[0]).sum::<u64>() & LOW;
+        (0..3).map(|i| extract(i, &x[i], &pads[i], &[z], INV_DELTA)[0]).fold(0, add)
+    }
+
+    #[test]
+    fn readout_is_exact_on_its_noise_window_and_breaks_past_it() {
+        let mut rng = Entropy::open().unwrap();
+        let q = QUARTER as i64;
+        let pads = [(0, 0), (0, 1), (HALF - 1, 0), (HALF - 1, 1), (777, 1)];
+        for m in [-5_000i64, 0, 1, 99_999] {
+            let want = m.rem_euclid(P as i64) as u64;
+            for e in [-q, -q + 1, -1, 0, 1, q - 1] {
+                for &(r, b) in &pads {
+                    assert_eq!(run_readout(m, e, r, b, &mut rng), want, "m={m} e={e} pad=({r},{b})");
+                }
+            }
+            // tooth_readout_d256: e = 2^25 + 256 with pad (2^26 - 1, 0)
+            assert_ne!(run_readout(m, q + 256, HALF - 1, 0, &mut rng), want);
+            assert_ne!(run_readout(m, q + 1, HALF - 1, 0, &mut rng), want);
+            assert_ne!(run_readout(m, -q - 1, 0, 0, &mut rng), want);
+        }
+    }
+
+    /// The `W0` projection returns minus the `η_0` coefficient of a period-basis element, in both CRT
+    /// coordinates, and `1 = -Σ η_w` maps to `1`. This is what makes the readout noise `Σ_j S_ij ε_j` with
+    /// `ε_j ∈ {-1, 0, 1}`.
+    #[test]
+    fn w0_functional_reads_minus_eta0() {
+        for w in 0..C127_DEG {
+            let mut e = [Q::default(); C127_DEG];
+            e[w] = Q::small(1);
+            let sl = period_to_slots_q(&e);
+            let mut acc = Q::default();
+            for (l, &s) in sl.iter().enumerate() {
+                acc = acc.plus(Q(C127_W0_D27[l], C127_W0_P61[l]).times(s));
+            }
+            assert_eq!(acc, Q::small(if w == 0 { -1 } else { 0 }), "W0 on eta_{w}");
+        }
+        let one = (0..C127_DEG).fold(Q::default(), |a, l| a.plus(Q(C127_W0_D27[l], C127_W0_P61[l])));
+        assert_eq!(one, Q::small(1));
+    }
+
+    /// End to end over the real connector and contraction: the readout of a state row is
+    /// `Δ <S_i, k> + noise` with `|noise| <= ‖S_i‖_1`, at the largest admissible entries for `d = 256`.
+    #[test]
+    fn connector_readout_noise_is_bounded_by_the_row_l1_norm() {
+        let mut rng = Entropy::open().unwrap();
+        let d = 256;
+        let (ny, nsec) = (ny_for(d), nsec_for(d));
+        let (s_slots, s_conj) = sample_subring_secret(d, &mut rng);
+        let big = (1i64 << 17) - 1;
+        for trial in 0..3 {
+            let row: Vec<i64> = (0..d).map(|j| if (j + trial) % 3 == 0 { -big } else { big }).collect();
+            assert!(readout_budget_ok(&row));
+            let k: Vec<i64> = (0..d).map(|j| ((j * 7 + trial) % 5) as i64 - 2).collect();
+            let v: Vec<Q> = row.iter().map(|&x| Q::small(x)).collect();
+            let mut mrow = v.clone();
+            for l in 0..C127_DEG {
+                mrow.extend(negacyclic_sparse(&s_slots[l * ny..(l + 1) * ny], &v));
+            }
+            let (b_l0, a_w) = connector(&s_conj, d, &k, &mut rng);
+            let matrix: Vec<Q> = (0..d).flat_map(|_| mrow.iter().copied()).collect();
+            let got = contract(&matrix, d, nsec, &b_l0, &a_w)[d - 1];
+            let ip: i64 = row.iter().zip(&k).map(|(a, b)| a * b).sum();
+            let noise = got.minus(Q::small(DELTA as i64 * ip));
+            let n = centred(noise.1);
+            assert_eq!((n.rem_euclid(DELTA as i128)) as u64, noise.0, "noise CRT coordinates disagree");
+            let l1: i128 = row.iter().map(|x| x.unsigned_abs() as i128).sum();
+            assert!(n.abs() <= l1, "noise {n} exceeds row l1 {l1}");
+        }
+    }
+
+    #[test]
+    fn readout_budget_rejects_the_first_row_past_quarter() {
+        let d = 256;
+        let edge = vec![(1i64 << 17) - 1; d];
+        assert!(readout_budget_ok(&edge));
+        let mut over = edge.clone();
+        over[0] += 256; // ‖row‖_1 = 2^25 exactly
+        assert!(!readout_budget_ok(&over));
+        // a per-entry check `|S_ij| < 2^18` (the d = 128 bound) would accept this d = 256 row
+        assert!(over.iter().all(|x| x.abs() < 1 << 18));
+    }
+
+    /// Solves `v_a ⊙ v_b = Σ_c n_c v_c` over `F_p61` for the period-basis slot vectors and returns the
+    /// centred coefficients, or `None` if the system is singular.
+    fn structure_constants(omega: &[u64; C127_DEG], a: usize, b: usize) -> Option<Vec<i128>> {
+        let n = C127_DEG;
+        let col = |c: usize, l: usize| omega[(l + c) % n];
+        let mut m: Vec<Vec<u64>> = (0..n)
+            .map(|l| {
+                let mut r: Vec<u64> = (0..n).map(|c| col(c, l)).collect();
+                r.push(mul(col(a, l), col(b, l)));
+                r
+            })
+            .collect();
+        for c in 0..n {
+            let piv = (c..n).find(|&r| m[r][c] != 0)?;
+            m.swap(c, piv);
+            let inv = pow(m[c][c], P - 2);
+            for x in m[c].iter_mut() {
+                *x = mul(*x, inv);
+            }
+            for r in 0..n {
+                if r != c && m[r][c] != 0 {
+                    let f = m[r][c];
+                    let pivot_row = m[c].clone();
+                    for (x, &y) in m[r].iter_mut().zip(&pivot_row) {
+                        *x = sub(*x, mul(f, y));
+                    }
+                }
+            }
+        }
+        Some(m.iter().map(|r| centred(r[n])).collect())
+    }
+
+    fn integral_ring_check(omega_p: &[u64; C127_DEG], omega_d: &[u64; C127_DEG]) -> bool {
+        for a in 0..C127_DEG {
+            for b in a..C127_DEG {
+                let Some(nc) = structure_constants(omega_p, a, b) else { return false };
+                if nc.iter().any(|x| x.abs() > 14) {
+                    return false;
+                }
+                for l in 0..C127_DEG {
+                    let lhs = omega_d[(l + a) % C127_DEG].wrapping_mul(omega_d[(l + b) % C127_DEG]) & LOW;
+                    let rhs = nc.iter().enumerate().fold(0u64, |acc, (c, &x)| {
+                        acc.wrapping_add((x.rem_euclid(DELTA as i128) as u64).wrapping_mul(omega_d[(l + c) % C127_DEG]))
+                    }) & LOW;
+                    if lhs != rhs {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// G1: the two slot tables are the same rank-18 integral ring in both CRT coordinates (small integer
+    /// structure constants, shared by `Z_{2^27}` and `F_p61`), the periods sum to `-1`, and corrupting one
+    /// entry breaks it.
+    #[test]
+    fn c127_slot_tables_are_one_integral_ring_in_both_coordinates() {
+        assert!(integral_ring_check(&C127_OMEGA_P61, &C127_OMEGA_D27));
+        for l in 0..C127_DEG {
+            let sp = (0..C127_DEG).fold(0u64, |a, w| add(a, C127_OMEGA_P61[(l + w) % C127_DEG]));
+            let sd = (0..C127_DEG).fold(0u64, |a, w| a.wrapping_add(C127_OMEGA_D27[(l + w) % C127_DEG])) & LOW;
+            assert_eq!((sp, sd), (P - 1, LOW), "periods must sum to -1 at slot {l}");
+        }
+        let mut bad_p = C127_OMEGA_P61;
+        bad_p[5] = add(bad_p[5], 1);
+        assert!(!integral_ring_check(&bad_p, &C127_OMEGA_D27));
+        let mut bad_d = C127_OMEGA_D27;
+        bad_d[11] = (bad_d[11] + 1) & LOW;
+        assert!(!integral_ring_check(&C127_OMEGA_P61, &bad_d));
+    }
+}
