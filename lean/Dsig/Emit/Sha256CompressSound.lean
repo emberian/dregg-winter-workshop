@@ -283,14 +283,16 @@ theorem stateVal_st (hsat : Sat desc pub wit)
   | 7, _ => exact hh
   | n + 8, h => exact absurd h (by omega)
 
-/-- **Soundness of `sha256_compress`.** A satisfying assignment whose public columns hold `hin`
-and `hout` on row `64` certifies a message block that compresses `hin` to `hout`. -/
-theorem sha256Compress_sound (pub wit : TableAssignment) (hin hout : Vector UInt32 8)
+/-- **Soundness of `sha256_compress`, with the extracted block.** A satisfying assignment whose
+public columns hold `hin` and `hout` on row `64` compresses `hin` to `hout` on the block
+`block pub wit` that its schedule rows `0..15` carry. This is the form an extractor composes
+with: the existential `sha256Compress_sound` below holds for almost every `(hin, hout)` and so
+says little on its own. -/
+theorem sha256Compress_sound_block (pub wit : TableAssignment) (hin hout : Vector UInt32 8)
     (hpubIn : ∀ (i : Nat) (hi : i < 8), pub "round" s!"hin{i}" 64 = Fp61.ofNat (hin[i]).toNat)
     (hpubOut : ∀ (i : Nat) (hi : i < 8), pub "round" s!"hout{i}" 64 = Fp61.ofNat (hout[i]).toNat)
     (hsat : Sat sha256CompressDescriptor pub wit) :
-    ∃ m : Vector UInt32 16, sha256Compress hin m = hout := by
-  refine ⟨block pub wit, ?_⟩
+    sha256Compress hin (block pub wit) = hout := by
   have hv := roundState_eq (hin := hin) hsat hpubIn 64 (Nat.le_refl _)
   apply Vector.ext
   intro i hi
@@ -309,6 +311,15 @@ theorem sha256Compress_sound (pub wit : TableAssignment) (hin hout : Vector UInt
   apply UInt32.toNat_inj.mp
   rw [UInt32.toNat_add]
   omega
+
+/-- **Soundness of `sha256_compress`.** A satisfying assignment whose public columns hold `hin`
+and `hout` on row `64` certifies a message block that compresses `hin` to `hout`. -/
+theorem sha256Compress_sound (pub wit : TableAssignment) (hin hout : Vector UInt32 8)
+    (hpubIn : ∀ (i : Nat) (hi : i < 8), pub "round" s!"hin{i}" 64 = Fp61.ofNat (hin[i]).toNat)
+    (hpubOut : ∀ (i : Nat) (hi : i < 8), pub "round" s!"hout{i}" 64 = Fp61.ofNat (hout[i]).toNat)
+    (hsat : Sat sha256CompressDescriptor pub wit) :
+    ∃ m : Vector UInt32 16, sha256Compress hin m = hout :=
+  ⟨block pub wit, sha256Compress_sound_block pub wit hin hout hpubIn hpubOut hsat⟩
 
 end
 
