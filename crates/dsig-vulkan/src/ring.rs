@@ -144,7 +144,7 @@ mod tests {
         let c: [Fp; RING_DIM] = core::array::from_fn(|_| rng.fp());
         let mut a = [Fp::ZERO; RING_DIM];
         for i in 0..RING_DIM {
-            a[(i.reverse_bits() >> (usize::BITS - 6)) as usize] = c[i] * Fp::new(tab[i]);
+            a[i.reverse_bits() >> (usize::BITS - 6)] = c[i] * Fp::new(tab[i]);
         }
         for s in 0..6 {
             let half = 1usize << s;
@@ -163,7 +163,7 @@ mod tests {
         let mut b2 = n.0;
         let mut t2 = [Fp::ZERO; RING_DIM];
         for i in 0..RING_DIM {
-            t2[(i.reverse_bits() >> (usize::BITS - 6)) as usize] = b2[i];
+            t2[i.reverse_bits() >> (usize::BITS - 6)] = b2[i];
         }
         b2 = t2;
         for s in 0..6 {
