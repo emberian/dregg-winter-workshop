@@ -365,21 +365,25 @@ pub struct Mlwe5Key {
 }
 
 impl Mlwe5Key {
-    /// Dealer keygen: each share coordinate is `-1` / `+1` w.p. `1/6` each, else `0` (`Var(s) = 1` summed).
-    pub fn keygen_3custodian(k: usize, seeds: &SeedSource) -> Self {
-        let seed = seeds.draw(b"mlwe5/keygen");
-        let shares = std::array::from_fn(|party| {
-            let mut s = vec![0i8; D_LWE5 * k];
-            par_chunks_mut(&mut s, k.max(1), |d, row| {
-                let mut h = Ts::new(ds::KEYGEN);
-                h.absorb(&seed).absorb(b"mlwe5_sk").absorb_u32(party as u32).absorb_u32(d as u32);
-                let mut st = h.reader();
-                for v in row {
-                    *v = match st.next_mod(6) { 0 => -1, 1 => 1, _ => 0 };
-                }
-            });
-            s
+    /// Custodian `party`'s share from its own seed alone: each coordinate is `-1` / `+1` w.p. `1/6` each, else `0`
+    /// (`Var(s) = 1` summed over the three shares).
+    pub fn keygen_share(k: usize, party: usize, own_seed: &Digest) -> Vec<i8> {
+        let mut s = vec![0i8; D_LWE5 * k];
+        par_chunks_mut(&mut s, k.max(1), |d, row| {
+            let mut h = Ts::new(ds::KEYGEN);
+            h.absorb(own_seed).absorb(b"mlwe5_sk").absorb_u32(party as u32).absorb_u32(d as u32);
+            let mut st = h.reader();
+            for v in row {
+                *v = match st.next_mod(6) { 0 => -1, 1 => 1, _ => 0 };
+            }
         });
+        s
+    }
+
+    /// The three custodians' independent [`Mlwe5Key::keygen_share`] calls, one seed each.
+    pub fn keygen_3custodian(k: usize, seeds: &SeedSource) -> Self {
+        let own = seeds.draw3(b"mlwe5/keygen");
+        let shares = std::array::from_fn(|party| Self::keygen_share(k, party, &own[party]));
         Self { k, shares, batches: BatchCounter::default(), rows_used: AtomicU64::new(0) }
     }
 
@@ -1188,11 +1192,11 @@ mod tests {
             digest_words(sh.iter().flatten().copied()),
         ];
         let want = [
-            "5cfb372f5f7f63803e1004d3487dce906cce6bb61dd39b6233e24be04c28a51b",
+            "06ed682bb4eae3cf375f8d32db862d6e7c20de8c5dc322eda280478a5223dd53",
             "a69c6ff520f2ef9b3b86efcc145480714825171897b7738337d97853ee7f0802",
-            "9e720edae83a74227fc7085dcd592aad55b44743e7b92fcf1421ae456f1c0771",
-            "dd75b55be8a3bb50481adefadb514582917db400119c42272adeb704f401c85c",
-            "87dca7a53394d7fb19772885a50236d5a4237d73dfb4f430e5a7a52f35a015bf",
+            "56d97b7337125f5cece6276230c5fac94af7d1ee1443dc1280859c2ade41f096",
+            "8304cc56f1d5330b4af32d50d570e34af522f371b8950816f09dd3d8494a7953",
+            "80139c23e46d5723dfb74315cd1837b9b20a3091165173bee4ba44aeff0a5852",
             "f0617a17595d0164ba3d4aa8628ec598b8c5532c4d94c50f8a143d86922e9bb7",
         ];
         for (name, (g, w)) in ["key shares", "A", "ciphertext", "hints", "lift Z", "decryption shares"].iter().zip(got.iter().zip(want)) {

@@ -66,26 +66,31 @@ pub struct SampleCapExceeded {
     pub cap: u64,
 }
 
-impl CompactMlweKey {
-    /// Dealer keygen: each share coordinate is `-1` / `+1` w.p. `1/6` each, else `0`.
-    pub fn keygen_3custodian(k: usize, seeds: &SeedSource) -> Self {
-        let seed = seeds.draw(b"cmlwe/keygen");
-        let shares = std::array::from_fn(|party| {
-            let mut s_flat = vec![0i8; D_LWE * k];
-            par_chunks_mut(&mut s_flat, k, |d, row| {
-                let mut h = Ts::new(ds::KEYGEN);
-                h.absorb(&seed).absorb(b"compact_mlwe_sk").absorb_u32(party as u32).absorb_u32(d as u32);
-                let mut st = h.reader();
-                for v in row {
-                    *v = match st.next_mod(6) {
-                        0 => -1,
-                        1 => 1,
-                        _ => 0,
-                    };
-                }
-            });
-            CompactMlweKeyShare { d_lwe: D_LWE, k, s_flat }
+impl CompactMlweKeyShare {
+    /// Custodian `party`'s share from its own seed alone: each coordinate is `-1` / `+1` w.p. `1/6` each, else `0`.
+    pub fn keygen(k: usize, party: usize, own_seed: &Digest) -> Self {
+        let mut s_flat = vec![0i8; D_LWE * k];
+        par_chunks_mut(&mut s_flat, k, |d, row| {
+            let mut h = Ts::new(ds::KEYGEN);
+            h.absorb(own_seed).absorb(b"compact_mlwe_sk").absorb_u32(party as u32).absorb_u32(d as u32);
+            let mut st = h.reader();
+            for v in row {
+                *v = match st.next_mod(6) {
+                    0 => -1,
+                    1 => 1,
+                    _ => 0,
+                };
+            }
         });
+        Self { d_lwe: D_LWE, k, s_flat }
+    }
+}
+
+impl CompactMlweKey {
+    /// The three custodians' independent [`CompactMlweKeyShare::keygen`] calls, one seed each.
+    pub fn keygen_3custodian(k: usize, seeds: &SeedSource) -> Self {
+        let own = seeds.draw3(b"cmlwe/keygen");
+        let shares = std::array::from_fn(|party| CompactMlweKeyShare::keygen(k, party, &own[party]));
         Self { shares, k, batches: BatchCounter::default(), rows_used: std::sync::atomic::AtomicU64::new(0) }
     }
 
