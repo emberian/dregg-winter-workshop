@@ -9,7 +9,9 @@
 //! division by zero, without touching any region code. Tests compare the two.
 
 use catena_lang::pass::record_boundary_sizes::OperationWithBoundarySizes;
-use dsig_hypergraph::pancake_catena_weld::{Node, PBin, PCmp, Port, Region, RegionBuilder, Ty, WOp};
+use dsig_hypergraph::pancake_catena_weld::{
+    Node, PBin, PCmp, Port, Region, RegionBuilder, Ty, WOp,
+};
 use hexpr::Operation;
 use metacat::tree::Tree;
 
@@ -81,18 +83,37 @@ impl Prim {
     }
 }
 
-/// Value of a node during the walk: erased (proofs, names, units) or a runtime value.
+/// What a graph node carries: nothing at run time, a runtime value, or a statically known
+/// function reference (the `val (-> D C)` nodes closure conversion produces).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Erased,
+    Rt(Rt),
+    Func,
+}
+
+/// Value of a node during the walk: erased (proofs, names, units), a runtime value, or a
+/// function reference naming a compiled definition (upstream `Repr::Function`).
 #[derive(Clone, Debug)]
 enum Slot<V> {
     Erased,
     Val(Rt, V),
+    Func(String),
 }
 
 impl<V> Slot<V> {
     fn rt(&self) -> Option<Rt> {
         match self {
-            Slot::Erased => None,
             Slot::Val(r, _) => Some(*r),
+            Slot::Erased | Slot::Func(_) => None,
+        }
+    }
+
+    fn kind(&self) -> Kind {
+        match self {
+            Slot::Erased => Kind::Erased,
+            Slot::Val(r, _) => Kind::Rt(*r),
+            Slot::Func(_) => Kind::Func,
         }
     }
 }
@@ -133,9 +154,42 @@ pub fn runtime_ty(ty: &Obj) -> Result<Option<Rt>, CatenaError> {
     }
 }
 
+/// `lower_types::runtime` plus function references: `val (-> D C)` is a function reference
+/// (upstream gives it no runtime representation; it only feeds callbacks).
+fn node_kind(ty: &Obj) -> Result<Kind, CatenaError> {
+    if let Some([inner]) = node(ty, "val")
+        && node(inner, "->").is_some()
+    {
+        return Ok(Kind::Func);
+    }
+    Ok(runtime_ty(ty)?.map_or(Kind::Erased, Kind::Rt))
+}
+
+/// `codegen::default::function_parts`: the domain and codomain of a function reference type.
+fn function_parts(ty: &Obj) -> Option<(&Obj, &Obj)> {
+    let inner = match node(ty, "val") {
+        Some([inner]) => inner,
+        _ => ty,
+    };
+    match node(inner, "->") {
+        Some([d, c]) => Some((d, c)),
+        _ => None,
+    }
+}
+
+fn is_unit(ty: &Obj) -> bool {
+    node(ty, "1").is_some_and(<[Obj]>::is_empty)
+}
+
 /// What an upstream operation means, given its operand slots and result types.
 enum Class {
     Call,
+    /// `name.<def>`: a reference to the compiled definition `<def>`.
+    FnRef(String),
+    /// `core.if` (`guarded = false`) or `core.if_guarded`, after closure conversion.
+    If {
+        guarded: bool,
+    },
     Const(u64),
     /// All results erased.
     Erased,
@@ -151,21 +205,21 @@ fn classify<V>(
     op: &str,
     ins: &[Slot<V>],
     in_tys: &[&Obj],
-    out_tys: &[Option<Rt>],
+    out_tys: &[Kind],
     out_objs: &[&Obj],
 ) -> Result<Class, CatenaError> {
     if prog.runtime_term(op)?.is_some() {
         return Ok(Class::Call);
     }
     let all_out_erased = || {
-        if out_tys.iter().all(Option::is_none) {
+        if out_tys.iter().all(|k| *k == Kind::Erased) {
             Ok(())
         } else {
             Err(unsupported(op, "an erased operation has a runtime result"))
         }
     };
     if let Some(hex) = op.strip_prefix("const.u64.0x") {
-        if !ins.is_empty() || out_tys != [Some(Rt::U64)] {
+        if !ins.is_empty() || out_tys != [Kind::Rt(Rt::U64)] {
             return Err(unsupported(op, "constant must be () -> u64"));
         }
         if hex.len() != 16 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -189,10 +243,10 @@ fn classify<V>(
             .zip(out_objs)
             .take_while(|(a, b)| a == b)
             .count();
-        if ins[prefix..].iter().any(|s| s.rt().is_some()) {
+        if ins[prefix..].iter().any(|s| s.kind() != Kind::Erased) {
             return Err(unsupported(op, "meta projection drops a runtime operand"));
         }
-        if out_tys[prefix..].iter().any(Option::is_some) {
+        if out_tys[prefix..].iter().any(|k| *k != Kind::Erased) {
             return Err(unsupported(op, "meta projection adds a runtime result"));
         }
         return Ok(Class::Prefix(prefix));
@@ -204,7 +258,11 @@ fn classify<V>(
             let [value, witness] = ins else {
                 return Err(unsupported(op, "named_at takes a value and a witness"));
             };
-            if witness.rt().is_some() || out_tys.len() != 1 || value.rt() != out_tys[0] {
+            if witness.kind() != Kind::Erased
+                || out_tys.len() != 1
+                || !matches!(value.kind(), Kind::Rt(_))
+                || value.kind() != out_tys[0]
+            {
                 return Err(unsupported(op, "named_at must preserve the runtime value"));
             }
             return Ok(Class::Forward(Some(0)));
@@ -214,10 +272,13 @@ fn classify<V>(
             let [value] = ins else {
                 return Err(unsupported(op, "expected one operand"));
             };
-            if out_tys.is_empty() || value.rt() != out_tys[0] {
+            if out_tys.is_empty()
+                || !matches!(value.kind(), Kind::Rt(_))
+                || value.kind() != out_tys[0]
+            {
                 return Err(unsupported(op, "must preserve the runtime value"));
             }
-            if out_tys[1..].iter().any(Option::is_some) {
+            if out_tys[1..].iter().any(|k| *k != Kind::Erased) {
                 return Err(unsupported(op, "extra results must be erased"));
             }
             return Ok(Class::Forward(Some(0)));
@@ -226,11 +287,44 @@ fn classify<V>(
             all_out_erased()?;
             return Ok(Class::Forward(None));
         }
+        "unsafe.discard" => {
+            // `ops/mod.rs`: one proof operand, unit results only.
+            let ([proof], [ty]) = (ins, in_tys) else {
+                return Err(unsupported(op, "discard requires one proof"));
+            };
+            if proof.kind() != Kind::Erased || !matches!(node(ty, "|-"), Some([_])) {
+                return Err(unsupported(op, "discard requires a proof"));
+            }
+            if !out_objs.iter().all(|t| is_unit(t)) {
+                return Err(unsupported(op, "discard can only return unit"));
+            }
+            return Ok(Class::Erased);
+        }
+        // `primitives::CONVERTED_PRIMITIVES`: the converted names dispatch as their source.
+        "core.if" | "core.ifc" => return Ok(Class::If { guarded: false }),
+        "core.if_guarded" | "core.if_guardedc" => return Ok(Class::If { guarded: true }),
         _ => {}
+    }
+    if let Some(def) = op.strip_prefix("name.") {
+        // `lower.rs::lower_operation`: a function reference has no operands and one output of
+        // function type. Only compiled definitions can be called back.
+        if !ins.is_empty() || out_tys != [Kind::Func] {
+            return Err(unsupported(
+                op,
+                "function reference must be () -> (val (-> D C))",
+            ));
+        }
+        if prog.runtime_term(def)?.is_none() {
+            return Err(unsupported(op, "function reference to a non-definition"));
+        }
+        return Ok(Class::FnRef(def.to_owned()));
     }
     if let Some(name) = op.strip_prefix("stdlib.numeric.") {
         let Some(p) = Prim::from_numeric(name) else {
-            return Err(unsupported(op, "numeric operation outside the lowered fragment"));
+            return Err(unsupported(
+                op,
+                "numeric operation outside the lowered fragment",
+            ));
         };
         // `ops/numeric.rs`: the runtime operands (erased proof operands are skipped) are two
         // values of one numeric type; the result is that type, or `bool` for comparisons.
@@ -246,7 +340,10 @@ fn classify<V>(
         if ins[x].rt() != Some(Rt::U64) || ins[y].rt() != Some(Rt::U64) {
             return Err(unsupported(op, "operands must both be u64"));
         }
-        if out_tys != [Some(p.result())] {
+        if ins.iter().any(|s| s.kind() == Kind::Func) {
+            return Err(unsupported(op, "function reference as a numeric operand"));
+        }
+        if out_tys != [Kind::Rt(p.result())] {
             return Err(unsupported(op, "result type does not match the operation"));
         }
         return Ok(Class::Prim(p, x, y));
@@ -254,11 +351,23 @@ fn classify<V>(
     Err(unsupported(op, "operation outside the lowered fragment"))
 }
 
+/// Builds one arm of a conditional (see [`Backend::cond`]).
+type ArmFn<'a, B, V> = dyn FnMut(&mut B, usize, Vec<V>) -> Result<Vec<V>, CatenaError> + 'a;
+
 /// How classified operations get their meaning.
-trait Backend {
+trait Backend: Sized {
     type V: Clone;
     fn konst(&mut self, c: u64) -> Result<Self::V, CatenaError>;
     fn prim(&mut self, p: Prim, x: Self::V, y: Self::V) -> Result<Self::V, CatenaError>;
+    /// Two-armed conditional: `arm(be, k, args)` builds arm `k` (`0` when `pred` is true) over
+    /// `args` and returns its runtime results; the results of the conditional are those of the
+    /// arm `pred` selects.
+    fn cond(
+        &mut self,
+        pred: Self::V,
+        args: Vec<Self::V>,
+        arm: &mut ArmFn<'_, Self, Self::V>,
+    ) -> Result<Vec<Self::V>, CatenaError>;
 }
 
 /// Emits region word nodes.
@@ -309,6 +418,35 @@ impl Backend for RegionBackend {
             }
         })
     }
+
+    /// Both arms become sub-regions over `args` (a `Gamma` lowers and gates both).
+    fn cond(
+        &mut self,
+        pred: Port,
+        args: Vec<Port>,
+        arm: &mut ArmFn<'_, Self, Port>,
+    ) -> Result<Vec<Port>, CatenaError> {
+        let mut arms = Vec::with_capacity(2);
+        for k in 0..2 {
+            let outer =
+                std::mem::replace(&mut self.b, RegionBuilder::new(vec![Ty::Word; args.len()]));
+            let ports = self.b.inputs();
+            let built = arm(self, k, ports);
+            let inner = std::mem::replace(&mut self.b, outer);
+            arms.push(inner.finish(built?));
+        }
+        let [yes, no]: [Region; 2] = arms.try_into().expect("two arms");
+        if yes.outputs.len() != no.outputs.len() {
+            return Err(CatenaError::Graph(
+                "conditional arms differ in result count".into(),
+            ));
+        }
+        Ok(self.b.push(Node::Gamma {
+            pred,
+            args,
+            arms: Box::new([yes, no]),
+        }))
+    }
 }
 
 /// C `uint64_t` semantics, computed directly.
@@ -342,6 +480,212 @@ impl Backend for EvalBackend {
             Prim::Max => x.max(y),
         })
     }
+
+    /// Only the selected arm runs, as in the upstream C `if`.
+    fn cond(
+        &mut self,
+        pred: u64,
+        args: Vec<u64>,
+        arm: &mut ArmFn<'_, Self, u64>,
+    ) -> Result<Vec<u64>, CatenaError> {
+        arm(self, usize::from(pred == 0), args)
+    }
+}
+
+/// One arm of a converted conditional: the callee and its operand slots. Runtime operand
+/// values are placeholders, renumbered per arm by [`Backend::cond`].
+struct ArmPlan<'p, V> {
+    name: String,
+    callee: &'p RuntimeTerm,
+    args: Vec<Slot<V>>,
+    /// Runtime kinds of the callee's results, in order.
+    results: Vec<Rt>,
+}
+
+/// `lower.rs::callback` + `values.rs::Callback::new`: the captures are the environment's
+/// non-unit fields; the function domain, flattened, starts with them; the remaining
+/// parameters take `data` (runtime values) in order and are otherwise erased.
+fn plan_arm<'p, V: Clone>(
+    prog: &'p CatenaProgram,
+    op: &str,
+    env: &[Slot<V>],
+    env_objs: &[&Obj],
+    fun: &[Slot<V>],
+    fun_objs: &[&Obj],
+    data: &[(Rt, V)],
+) -> Result<ArmPlan<'p, V>, CatenaError> {
+    let ([Slot::Func(name)], [fty]) = (fun, fun_objs) else {
+        return Err(unsupported(
+            op,
+            "expected a statically known function reference",
+        ));
+    };
+    let (domain, _) =
+        function_parts(fty).ok_or_else(|| unsupported(op, "expected a converted function type"))?;
+    let mut params = catena_lang::pass::unpack_products::flatten_object(domain);
+    let mut args: Vec<Slot<V>> = env
+        .iter()
+        .zip(env_objs)
+        .filter(|(_, t)| !is_unit(t))
+        .map(|(s, _)| s.clone())
+        .collect();
+    if args.len() > params.len() {
+        return Err(unsupported(op, "environment exceeds function domain"));
+    }
+    let params = params.split_off(args.len());
+    let mut data = data.iter();
+    for p in &params {
+        match node_kind(p)? {
+            Kind::Rt(r) => {
+                let (got, v) = data
+                    .next()
+                    .ok_or_else(|| unsupported(op, "not enough callback arguments"))?;
+                if *got != r {
+                    return Err(unsupported(op, "callback runtime argument type mismatch"));
+                }
+                args.push(Slot::Val(r, v.clone()));
+            }
+            Kind::Erased => args.push(Slot::Erased),
+            Kind::Func => return Err(unsupported(op, "function-valued callback parameter")),
+        }
+    }
+    if data.next().is_some() {
+        return Err(unsupported(op, "too many runtime operands"));
+    }
+    let callee = prog
+        .runtime_term(name)?
+        .ok_or_else(|| unsupported(op, "callback to a non-definition"))?;
+    let results = callee
+        .targets
+        .iter()
+        .filter_map(|t| match node_kind(&callee.hypergraph.nodes[t.0]) {
+            Ok(Kind::Rt(r)) => Some(Ok(r)),
+            Ok(Kind::Erased) => None,
+            Ok(Kind::Func) => Some(Err(unsupported(op, "function-valued branch result"))),
+            Err(e) => Some(Err(e)),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(ArmPlan {
+        name: name.clone(),
+        callee,
+        args,
+        results,
+    })
+}
+
+/// Split `items` into the port groups `sizes` (upstream `source_sizes`).
+fn groups<'a, T>(op: &str, items: &'a [T], sizes: &[usize]) -> Result<Vec<&'a [T]>, CatenaError> {
+    if sizes.iter().sum::<usize>() != items.len() {
+        return Err(CatenaError::Graph(format!(
+            "`{op}`: port groups do not cover its operands"
+        )));
+    }
+    let mut rest = items;
+    Ok(sizes
+        .iter()
+        .map(|&n| {
+            let (g, r) = rest.split_at(n);
+            rest = r;
+            g
+        })
+        .collect())
+}
+
+/// Lower a converted `core.if` / `core.if_guarded` (`ops/control.rs::conditional`).
+#[allow(clippy::too_many_arguments)]
+fn conditional<B: Backend>(
+    prog: &CatenaProgram,
+    op: &str,
+    guarded: bool,
+    edge: &Edge,
+    ins: &[Slot<B::V>],
+    in_objs: &[&Obj],
+    out_tys: &[Kind],
+    be: &mut B,
+    depth: usize,
+) -> Result<Vec<Slot<B::V>>, CatenaError> {
+    if depth >= MAX_INLINE_DEPTH {
+        return Err(unsupported(op, "inline depth exceeded"));
+    }
+    let g = groups(op, ins, &edge.source_sizes)?;
+    let go = groups(op, in_objs, &edge.source_sizes)?;
+    let want = if guarded { 8 } else { 7 };
+    if g.len() != want {
+        return Err(unsupported(op, "invalid conditional operands"));
+    }
+    if guarded && g[7].iter().any(|s| s.kind() != Kind::Erased) {
+        return Err(unsupported(op, "the permission operand must be erased"));
+    }
+    let [Slot::Val(Rt::Bool, pred)] = g[0] else {
+        return Err(unsupported(op, "the condition must be one bool"));
+    };
+    // `runtime_args(&[context, contracts])`: function references are not runtime values.
+    let data: Vec<(Rt, B::V)> = g[1]
+        .iter()
+        .chain(g[6])
+        .filter_map(|s| match s {
+            Slot::Val(r, v) => Some((*r, v.clone())),
+            _ => None,
+        })
+        .collect();
+    let plans = [
+        plan_arm(prog, op, g[2], go[2], g[3], go[3], &data)?,
+        plan_arm(prog, op, g[4], go[4], g[5], go[5], &data)?,
+    ];
+    if plans[0].results != plans[1].results {
+        return Err(unsupported(op, "branch result types differ"));
+    }
+    // The conditional's operands: arm 0's runtime operands, then arm 1's.
+    let runtime = |p: &ArmPlan<'_, B::V>| -> Vec<B::V> {
+        p.args
+            .iter()
+            .filter_map(|s| match s {
+                Slot::Val(_, v) => Some(v.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let offsets = [0, runtime(&plans[0]).len()];
+    let mut all = runtime(&plans[0]);
+    all.extend(runtime(&plans[1]));
+    let mut arm = |be: &mut B, k: usize, given: Vec<B::V>| -> Result<Vec<B::V>, CatenaError> {
+        let plan = &plans[k];
+        let mut given = given.into_iter().skip(offsets[k]);
+        let args = plan
+            .args
+            .iter()
+            .map(|s| match s {
+                Slot::Val(r, _) => Slot::Val(*r, given.next().expect("one value per operand")),
+                other => other.clone(),
+            })
+            .collect();
+        let outs = walk(prog, &plan.name, plan.callee, args, be, depth + 1)?;
+        Ok(outs
+            .into_iter()
+            .filter_map(|s| match s {
+                Slot::Val(_, v) => Some(v),
+                _ => None,
+            })
+            .collect())
+    };
+    let merged = be.cond(pred.clone(), all, &mut arm)?;
+    // `ops::results`: runtime results take the merged values in order; the rest are erased.
+    let mut merged = plans[0].results.iter().copied().zip(merged);
+    let outs = out_tys
+        .iter()
+        .map(|k| match k {
+            Kind::Rt(r) => match merged.next() {
+                Some((got, v)) if got == *r => Ok(Slot::Val(*r, v)),
+                _ => Err(unsupported(op, "conditional result type mismatch")),
+            },
+            Kind::Erased => Ok(Slot::Erased),
+            Kind::Func => Err(unsupported(op, "function-valued conditional result")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if merged.next().is_some() {
+        return Err(unsupported(op, "too many conditional results"));
+    }
+    Ok(outs)
 }
 
 type Edge = OperationWithBoundarySizes<Operation>;
@@ -366,7 +710,7 @@ fn walk<B: Backend>(
             args.len()
         )));
     }
-    let tys: Vec<Option<Rt>> = g.nodes.iter().map(runtime_ty).collect::<Result<_, _>>()?;
+    let tys: Vec<Kind> = g.nodes.iter().map(node_kind).collect::<Result<_, _>>()?;
     let mut val: Vec<Option<Slot<B::V>>> = vec![None; g.nodes.len()];
     let mut driven = vec![false; g.nodes.len()];
     let drive = |driven: &mut Vec<bool>, n: usize| -> Result<(), CatenaError> {
@@ -379,7 +723,7 @@ fn walk<B: Backend>(
     };
     for (s, a) in term.sources.iter().zip(args) {
         drive(&mut driven, s.0)?;
-        if a.rt() != tys[s.0] {
+        if a.kind() != tys[s.0] {
             return Err(CatenaError::Graph(format!(
                 "`{name}`: operand type mismatch at node {}",
                 s.0
@@ -417,37 +761,40 @@ fn walk<B: Backend>(
             .collect();
         let in_objs: Vec<&Obj> = adj.sources.iter().map(|s| &g.nodes[s.0]).collect();
         let out_objs: Vec<&Obj> = adj.targets.iter().map(|t| &g.nodes[t.0]).collect();
-        let out_tys: Vec<Option<Rt>> = adj.targets.iter().map(|t| tys[t.0]).collect();
-        let outs: Vec<Slot<B::V>> =
-            match classify(prog, op, &ins, &in_objs, &out_tys, &out_objs)? {
-                Class::Call => {
-                    if depth >= MAX_INLINE_DEPTH {
-                        return Err(unsupported(op, "inline depth exceeded"));
-                    }
-                    let callee = prog.runtime_term(op)?.expect("classified as a call");
-                    walk(prog, op, callee, ins, be, depth + 1)?
+        let out_tys: Vec<Kind> = adj.targets.iter().map(|t| tys[t.0]).collect();
+        let outs: Vec<Slot<B::V>> = match classify(prog, op, &ins, &in_objs, &out_tys, &out_objs)? {
+            Class::Call => {
+                if depth >= MAX_INLINE_DEPTH {
+                    return Err(unsupported(op, "inline depth exceeded"));
                 }
-                Class::Const(c) => vec![Slot::Val(Rt::U64, be.konst(c)?)],
-                Class::Erased => vec![Slot::Erased; out_tys.len()],
-                Class::Forward(k) => {
-                    let mut o = vec![Slot::Erased; out_tys.len()];
-                    if let Some(k) = k {
-                        o[0] = ins[k].clone();
-                    }
-                    o
+                let callee = prog.runtime_term(op)?.expect("classified as a call");
+                walk(prog, op, callee, ins, be, depth + 1)?
+            }
+            Class::FnRef(def) => vec![Slot::Func(def)],
+            Class::If { guarded } => {
+                conditional(prog, op, guarded, edge, &ins, &in_objs, &out_tys, be, depth)?
+            }
+            Class::Const(c) => vec![Slot::Val(Rt::U64, be.konst(c)?)],
+            Class::Erased => vec![Slot::Erased; out_tys.len()],
+            Class::Forward(k) => {
+                let mut o = vec![Slot::Erased; out_tys.len()];
+                if let Some(k) = k {
+                    o[0] = ins[k].clone();
                 }
-                Class::Prefix(k) => {
-                    let mut o: Vec<Slot<B::V>> = ins[..k].to_vec();
-                    o.resize(out_tys.len(), Slot::Erased);
-                    o
-                }
-                Class::Prim(p, x, y) => {
-                    let (Slot::Val(_, xv), Slot::Val(_, yv)) = (&ins[x], &ins[y]) else {
-                        unreachable!("classify checked both operands are runtime values")
-                    };
-                    vec![Slot::Val(p.result(), be.prim(p, xv.clone(), yv.clone())?)]
-                }
-            };
+                o
+            }
+            Class::Prefix(k) => {
+                let mut o: Vec<Slot<B::V>> = ins[..k].to_vec();
+                o.resize(out_tys.len(), Slot::Erased);
+                o
+            }
+            Class::Prim(p, x, y) => {
+                let (Slot::Val(_, xv), Slot::Val(_, yv)) = (&ins[x], &ins[y]) else {
+                    unreachable!("classify checked both operands are runtime values")
+                };
+                vec![Slot::Val(p.result(), be.prim(p, xv.clone(), yv.clone())?)]
+            }
+        };
         if outs.len() != adj.targets.len() {
             return Err(CatenaError::Graph(format!(
                 "`{op}` produced {} results for {} targets",
@@ -456,7 +803,7 @@ fn walk<B: Backend>(
             )));
         }
         for (t, o) in adj.targets.iter().zip(outs) {
-            if o.rt() != tys[t.0] {
+            if o.kind() != tys[t.0] {
                 return Err(CatenaError::Graph(format!(
                     "`{name}`: `{op}` result type mismatch at node {}",
                     t.0
@@ -480,9 +827,9 @@ fn walk<B: Backend>(
     term.targets
         .iter()
         .map(|t| {
-            val[t.0]
-                .clone()
-                .ok_or_else(|| CatenaError::Graph(format!("`{name}`: output node {} undriven", t.0)))
+            val[t.0].clone().ok_or_else(|| {
+                CatenaError::Graph(format!("`{name}`: output node {} undriven", t.0))
+            })
         })
         .collect()
 }
@@ -498,7 +845,11 @@ fn kernel_inputs(def: &str, term: &RuntimeTerm) -> Result<Vec<Option<Rt>>, Caten
     let tys: Vec<Option<Rt>> = term
         .sources
         .iter()
-        .map(|s| runtime_ty(&term.hypergraph.nodes[s.0]))
+        .map(|s| match node_kind(&term.hypergraph.nodes[s.0])? {
+            Kind::Rt(r) => Ok(Some(r)),
+            Kind::Erased => Ok(None),
+            Kind::Func => Err(unsupported(def, "function-valued kernel input")),
+        })
         .collect::<Result<_, _>>()?;
     if tys.contains(&Some(Rt::Bool)) {
         return Err(unsupported(def, "bool kernel inputs"));
@@ -526,13 +877,7 @@ pub fn catena_to_region(prog: &CatenaProgram, def: &str) -> Result<Region, Caten
         })
         .collect();
     let outs = walk(prog, def, term, args, &mut be, 0)?;
-    let outs: Vec<Port> = outs
-        .into_iter()
-        .filter_map(|s| match s {
-            Slot::Val(_, p) => Some(p),
-            Slot::Erased => None,
-        })
-        .collect();
+    let outs: Vec<Port> = runtime_outputs(def, outs)?;
     let region = be.b.finish(outs);
     region.check()?;
     Ok(region)
@@ -559,11 +904,16 @@ pub fn eval_u64(prog: &CatenaProgram, def: &str, inputs: &[u64]) -> Result<Vec<u
         })
         .collect();
     let outs = walk(prog, def, term, args, &mut EvalBackend, 0)?;
-    Ok(outs
-        .into_iter()
+    runtime_outputs(def, outs)
+}
+
+/// The runtime values among a kernel's results; a function-valued kernel result is refused.
+fn runtime_outputs<V>(def: &str, outs: Vec<Slot<V>>) -> Result<Vec<V>, CatenaError> {
+    outs.into_iter()
         .filter_map(|s| match s {
-            Slot::Val(_, v) => Some(v),
+            Slot::Val(_, v) => Some(Ok(v)),
             Slot::Erased => None,
+            Slot::Func(_) => Some(Err(unsupported(def, "function-valued kernel result"))),
         })
-        .collect())
+        .collect()
 }
