@@ -513,7 +513,8 @@ pub fn prove(key: &[u8; 16], iv: &[u8; 12], aad: &[u8], ct: &[u8], rng: &mut Xof
     Ok((c.prove_trace(&tr, rng), tr.tag))
 }
 
-/// Check a proof that some key gives `(iv, aad, ct)` the tag `tag`.
+/// Check a proof that the key the prover committed (round key 0, `keyOf` in
+/// `Dsig.Emit.Aes128GcmSound`) gives `(iv, aad, ct)` the tag `tag`.
 pub fn verify(iv: &[u8; 12], aad: &[u8], ct: &[u8], tag: &[u8; 16], proof: &ZkPiopProof) -> Result<(), Aes128GcmError> {
     Aes128GcmCircuit::for_message(aad, ct)?.verify(iv, aad, ct, tag, proof)
 }
