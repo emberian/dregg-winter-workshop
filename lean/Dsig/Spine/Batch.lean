@@ -160,9 +160,10 @@ theorem tooth_bound_attained :
       (([0, 1, 2, 3] : List Int).filter fun η => decide (rlc η [2, -1] = rlc η [0, 0])).length = 1 := by
   decide
 
-/-- A verifier that drops the selector bits of `mle_lift` reads a different segment: the table
-that is `1` on the segment `sel = [true]` only has extension `0` at the same point of the
-segment `sel = [false]`. -/
+/-- The selector bits of `mle_lift` choose the segment: the table that is `1` at index `0` of the
+segment `sel = [true]` and `0` elsewhere has extension `1` at the point `0` lifted with that
+selector and `0` at the same point lifted with the selector `[false]`. A verifier that lifts
+with the wrong selector therefore checks a claim about another segment. -/
 theorem tooth_wrong_selector_reads_another_segment :
     let m : List Bool → Int := fun bs => if bs = [false, true] then 1 else 0
     mle ([0] ++ [true].map bit) m = 1 ∧ mle ([0] ++ [false].map bit) m = 0 := by decide

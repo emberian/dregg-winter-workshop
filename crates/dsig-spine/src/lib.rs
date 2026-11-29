@@ -18,8 +18,9 @@
 //!
 //! **Contract of a coprocessor.** If every claim its verifier returns is true of the committed
 //! table, then its relation holds on its segments except with the coprocessor's own soundness
-//! error. The spine adds the batching error of the opening and nothing else; Lean:
-//! `Dsig.Spine.Batch`.
+//! error. The spine adds the batching error of the opening. Lean `Dsig.Spine.Batch` proves that
+//! bound for an abstract table and abstract contracts; it does not model `BinPcs`, the
+//! transcript or any coprocessor's own error.
 //!
 //! **Zero knowledge.** None. `BinPcs` openings are deterministic functions of the table.
 
