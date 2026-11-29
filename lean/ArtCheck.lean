@@ -5,7 +5,10 @@ open PanZk.OpenTheory
 
 /-- Replay OpenTheory articles and print the theorems they export. With
 `--link`, also link them in the order given (see `PanZk.OpenTheory.Link`)
-and list every axiom no earlier article exports. -/
+and list every axiom no earlier article exports. Exit status: 0 when
+everything checks (and, with `--link`, no axiom is open), 1 on a checker or
+link failure, 2 on bad usage, 3 when everything links but axioms stay
+open. -/
 def main (args : List String) : IO UInt32 := do
   let link := args.contains "--link"
   let files := args.filter (· != "--link")
@@ -48,4 +51,6 @@ def main (args : List String) : IO UInt32 := do
         for ax in a.open_ do
           IO.println s!"  open: {ppThm { hyps := ax.hyps, concl := ax.concl, axioms := [], defs := [] }}"
       IO.println s!"LINK total open axioms: {total}"
+      -- 3: every article checked and linked, but some axioms stay open
+      if total > 0 then return 3
   return if failed then 1 else 0
