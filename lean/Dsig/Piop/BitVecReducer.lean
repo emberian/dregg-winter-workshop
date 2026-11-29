@@ -954,4 +954,67 @@ theorem unify_p61_reducers_with_core :
 /-- info: 'Dsig.Piop.BitVecReducer.unify_p61_reducers_with_core' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms unify_p61_reducers_with_core
 
+/-! ## 5. `reduce128`: one fold of `2^61 ≡ 2^54 - 1`, then `reduce122`
+
+`dsig_field::fp::reduce128` (behind `Fp::from_u128` and every lazily accumulated sum of
+products) is
+
+    let h = x >> 61;
+    reduce122((x & MASK61 as u128) + (h << 54) - h)
+
+in `u128`. With `x = 2^61 h + l`, the folded word is `l + (2^54 - 1) h = x - h * p61`, below
+`2^122` for every 128-bit `x`, so `reduce128` is exact on all of `u128`. -/
+
+/-- `MASK61 = (1 << 61) - 1`, as a `u128`. -/
+def MASK61_128 : BitVec 128 := 0x1fff_ffff_ffff_ffff#128
+
+/-- The fold of `reduce128`, in wrapping `u128` arithmetic. -/
+def rustFold128 (x : BitVec 128) : BitVec 128 :=
+  let h := x >>> 61
+  (x &&& MASK61_128) + (h <<< 54) - h
+
+/-- `reduce128`. -/
+def rustReduce128 (x : BitVec 128) : BitVec 64 := rustReduce122 (rustFold128 x)
+
+/-- No step of the fold wraps: it is `x - (x / 2^61) * p61`, and below `2^122`. -/
+theorem rustFold128_toNat (x : BitVec 128) :
+    (rustFold128 x).toNat = x.toNat - x.toNat / 2 ^ 61 * p61 ∧ (rustFold128 x).toNat < 2 ^ 122 := by
+  have hx := x.isLt
+  have hm : (x &&& MASK61_128).toNat = x.toNat % 2 ^ 61 := by
+    rw [BitVec.toNat_and]
+    have : MASK61_128.toNat = 2 ^ 61 - 1 := by decide
+    rw [this, Nat.and_two_pow_sub_one_eq_mod]
+  have hh : (x >>> 61).toNat = x.toNat / 2 ^ 61 := by
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  have hs : ((x >>> 61) <<< 54).toNat = x.toNat / 2 ^ 61 * 2 ^ 54 := by
+    rw [BitVec.toNat_shiftLeft, hh, Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega)]
+  have hadd : ((x &&& MASK61_128) + ((x >>> 61) <<< 54)).toNat =
+      x.toNat % 2 ^ 61 + x.toNat / 2 ^ 61 * 2 ^ 54 := by
+    rw [BitVec.toNat_add, hm, hs, Nat.mod_eq_of_lt (by omega)]
+  have hsub : (rustFold128 x).toNat = x.toNat % 2 ^ 61 + x.toNat / 2 ^ 61 * 2 ^ 54 - x.toNat / 2 ^ 61 := by
+    unfold rustFold128
+    simp only
+    rw [BitVec.toNat_sub_of_le (by rw [BitVec.le_def, hadd, hh]; omega), hadd, hh]
+  rw [hsub, p61_eq]
+  constructor <;> omega
+
+/-- **`reduce128` is exact on every 128-bit word.** -/
+theorem rustReduce128_toNat (x : BitVec 128) : (rustReduce128 x).toNat = x.toNat % p61 := by
+  obtain ⟨hf, hlt⟩ := rustFold128_toNat x
+  unfold rustReduce128
+  rw [rustReduce122_eq_mod_of_lt_two_pow_122 _ hlt, hf, p61_eq]
+  omega
+
+/-- The fold is not the identity: without it `reduce122` is wrong on 128-bit words. At
+`x = 2^127`, `reduce122` alone (whose `u = (x >> 61) as u64` drops the top bits) differs from
+`x % p61`, and `reduce128` does not. -/
+theorem tooth_reduce122_without_fold_at_two_pow_127 :
+    (rustReduce122 (BitVec.ofNat 128 (2 ^ 127))).toNat ≠ 2 ^ 127 % p61 ∧
+    (rustReduce128 (BitVec.ofNat 128 (2 ^ 127))).toNat = 2 ^ 127 % p61 := by
+  refine ⟨by decide, ?_⟩
+  rw [rustReduce128_toNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (a := 2 ^ 127) (b := 2 ^ 128) (by decide)]
+
+/-- info: 'Dsig.Piop.BitVecReducer.rustReduce128_toNat' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms rustReduce128_toNat
+
 end Dsig.Piop.BitVecReducer
