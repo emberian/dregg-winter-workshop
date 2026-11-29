@@ -196,6 +196,9 @@ structure CheckOptions where
   /-- Accept any application of a constant named `=` as an equation. Used
   only to show that the type check in `destEq` is what rejects a bad article. -/
   weakEq : Bool := false
+  /-- Accept a constant term at any type. Used only to show that the instance
+  check in `constTerm` is what rejects a bad article. -/
+  weakConstTerm : Bool := false
 
 inductive Token where
   | num (n : Int)
@@ -837,6 +840,83 @@ def popIndex : M Nat := do
     if n < 0 then throw "negative index" else return n.toNat
   | o => throw s!"expected a number, got {o.tag}"
 
+mutual
+/-- Match a pattern type against an interned target, extending `σ`. Types
+are interned, so identifiers decide equality. -/
+def tyMatch (pat tgt : HolType) (σ : HashMap String HolType) : Option (HashMap String HolType) :=
+  match pat with
+  | .mk _ (.var n) =>
+    match σ.get? n with
+    | some t => if t.id == tgt.id then some σ else none
+    | none => some (σ.insert n tgt)
+  | .mk _ (.op name prov args) =>
+    match tgt.kind with
+    | .op name' prov' args' =>
+      if name == name' && tyProvKey prov == tyProvKey prov' then tyMatchList args args' σ
+      else none
+    | .var _ => none
+
+def tyMatchList (pats tgts : List HolType) (σ : HashMap String HolType) :
+    Option (HashMap String HolType) :=
+  match pats, tgts with
+  | [], [] => some σ
+  | p :: ps, t :: ts =>
+    match tyMatch p t σ with
+    | some σ' => tyMatchList ps ts σ'
+    | none => none
+  | _, _ => none
+end
+
+/-- The assignment of the listed variables to the arguments. -/
+def bindArgs : List String → List HolType → HashMap String HolType → Option (HashMap String HolType)
+  | [], [], σ => some σ
+  | v :: vs, t :: ts, σ => bindArgs vs ts (σ.insert v t)
+  | _, _, _ => none
+
+/-- The first argument of a type operator application. -/
+def firstArg (ty : HolType) : HolType :=
+  match ty.kind with
+  | .op _ _ (a :: _) => a
+  | _ => ty
+
+/-- A type of the form `X -> X -> bool`. -/
+def isEqType (ty : HolType) : Bool :=
+  match ty.kind with
+  | .op n₁ .undef [a, b] =>
+    match b.kind with
+    | .op n₂ .undef [a', c] => n₁ == arrowName && n₂ == arrowName && a.id == a'.id && isBoolTy c
+    | _ => false
+  | _ => false
+
+/-- A constant may occur only at an instance of its type: a defined constant
+at an instance of its right-hand side's type, the abstraction and
+representation maps of a defined type at instances of `r -> A` and
+`A -> r`, and primitive equality at `X -> X -> bool`. Other undefined
+constants have no recorded type and may occur at any type. -/
+def constTypeOk (name : OTName) (prov : CProv) (ty : HolType) : Bool :=
+  match prov with
+  | .def rhs => (tyMatch rhs.typeOf ty {}).isSome
+  | .abs tname tprov => typeDefMapOk tname tprov ty true
+  | .rep tname tprov => typeDefMapOk tname tprov ty false
+  | .undef => name != eqName || isEqType ty
+where
+  /-- `ty` is `rTy[vs := args] -> T` (for `abs`) or `T -> rTy[vs := args]`
+  (for `rep`), with `T` the type operator applied to `args`. -/
+  typeDefMapOk (tname : OTName) (tprov : TyProv) (ty : HolType) (isAbs : Bool) : Bool :=
+    match tprov, ty.kind with
+    | .def p vs, .op n .undef [x, y] =>
+      let (rside, aside) := if isAbs then (x, y) else (y, x)
+      n == arrowName &&
+      match aside.kind with
+      | .op tn tp args =>
+        if tn == tname && tyProvKey tp == tyProvKey tprov then
+          match bindArgs vs args {} with
+          | some σ => (tyMatch (firstArg p.typeOf) rside σ).isSome
+          | none => false
+        else false
+      | .var _ => false
+    | _, _ => false
+
 def runCmd (cmd : String) : M Unit := do
   match cmd with
   | "absTerm" =>
@@ -878,6 +958,8 @@ def runCmd (cmd : String) : M Unit := do
   | "constTerm" =>
     let ty ← expectTy (← pop)
     let (n, prov) ← expectConst (← pop)
+    if !(← get).options.weakConstTerm && !constTypeOk n prov ty then
+      throw "constTerm: the type is not an instance of the constant's type"
     push (.tm (← internTm (.const n prov ty)))
   | "deductAntisym" =>
     let b ← expectThm (← pop)
