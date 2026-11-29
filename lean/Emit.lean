@@ -1,4 +1,5 @@
 import PanZk.Compile.Recognize
+import PanZk.Compile.PortMap
 import PanZk.Pancake.Check
 
 open PanZk.Pancake
@@ -17,7 +18,9 @@ fragment and whose crepLang evaluation ends normally, writes
 * `OUTDIR/<name>.pin`: its pin, in hex;
 * `OUTDIR/<name>.wit`: a header line with the row, gate, input-bit and output-bit counts, then
   the public column of `statementOf` and the committed columns of the honest witness, one
-  column per line.
+  column per line;
+* `OUTDIR/<name>.ports`: for every input and output port word, the table, column and rows that
+  hold its 64 bits in the public column (`PanZk.Compile.PortMap`).
 
 With `--check` nothing is written: every file must already exist with exactly the bytes that
 would be written, otherwise the exit code is `1`.
@@ -56,6 +59,7 @@ structure Artifact where
   cbor : ByteArray
   pin : String
   witness : String
+  ports : String
   gates : Nat
   logRows : Nat
 
@@ -98,7 +102,17 @@ def buildArtifact (name : String) (prog : Crep.Prog) (initial : CrepState)
   let witness := String.intercalate "\n"
     ([s!"rows {pub.length} gates {gates} inputs {64 * nPorts L} outputs {64 * nPorts L}",
       renderColumn "pub" pub] ++ columns.map (fun c => renderColumn c.1 c.2)) ++ "\n"
-  return { name, cbor, pin, witness, gates, logRows := rowsLog gates }
+  -- One line per port word: direction, word index, what it is, table, column, and the rows of
+  -- its 64 bits from bit 0. `statementOf_input` and `statementOf_output` prove the statement holds
+  -- bit `b` of the word at these rows; `outputRowAt gates` is `outputRow region` by definition,
+  -- with the gate count computed once.
+  let portLine (dir : String) (row : Nat → Nat → Nat) (i : Nat) : String :=
+    s!"{dir} {i} {portName L i} {portTable} {portColumn} " ++
+      String.intercalate " " ((List.range 64).map (fun b => toString (row i b)))
+  let ports := String.intercalate "\n"
+    ((List.range (nPorts L)).map (portLine "in" inputRow) ++
+      (List.range (nPorts L)).map (portLine "out" (outputRowAt gates (nPorts L)))) ++ "\n"
+  return { name, cbor, pin, witness, ports, gates, logRows := rowsLog gates }
 
 def fileName (name : String) : String :=
   name.map (fun ch => if ch.isAlphanum then ch else '_')
@@ -139,7 +153,8 @@ def run (check : Bool) (outDir : String) (files : List String) : IO UInt32 := do
             let ok1 ← emitFile check (stem.addExtension "dsig.cbor") a.cbor
             let ok2 ← emitFile check (stem.addExtension "pin") (a.pin ++ "\n").toUTF8
             let ok3 ← emitFile check (stem.addExtension "wit") a.witness.toUTF8
-            if ok1 && ok2 && ok3 then
+            let ok4 ← emitFile check (stem.addExtension "ports") a.ports.toUTF8
+            if ok1 && ok2 && ok3 && ok4 then
               IO.println s!"OK {a.name}\tgates={a.gates}\tlog_rows={a.logRows}\tcbor_bytes={a.cbor.size}\tpin={a.pin}"
             else
               failed := true
