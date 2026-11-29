@@ -138,6 +138,22 @@ fn row_sums(x: &[u64], group: usize) -> Vec<u64> {
     x.chunks_exact(group).map(|c| c.iter().fold(0, |s, &v| fp61_add(s, v))).collect()
 }
 
+/// Verified truncation `round(x / 2^s)` of `|x| < 2^vb` ([`Party::trunc_v`]: two dealers, carry check, range check).
+fn tv(p: &mut Party, x: &Au, vb: u32, s: u32) -> Au {
+    if s == 0 { x.clone() } else { p.trunc_v(x, vb, s, true, None) }
+}
+
+/// [`tv`] with the first dealer fixed to `d` (output pair-held by `d`'s evaluators).
+fn tvd(p: &mut Party, x: &Au, vb: u32, s: u32, d: Option<usize>) -> Au {
+    if s == 0 { x.clone() } else { p.trunc_v(x, vb, s, true, d) }
+}
+
+/// Verified spline + truncation ([`Party::spline_to_v`]). With `--dealer-free` the spline correlations come from
+/// the distributed generation, which the verified spline does not use yet, so that mode keeps [`Party::spline_to`].
+fn sto(p: &mut Party, spec: &SplineSpec, x: &Au, out_frac: u32, out_int_bits: u32) -> Au {
+    if p.dealer_free { p.spline_to(spec, x, out_frac, out_int_bits) } else { p.spline_to_v(spec, x, out_frac, out_int_bits) }
+}
+
 /// Wide-range `rsqrt` site: spline initial guess `rsqrt(max(w, W/64))` on `[-W/64, W - W/64)`, then Newton
 /// steps `y <- y (3 - w y^2) / 2`, which increase monotonically towards `w^-1/2` from below.
 pub struct RsqrtSite {
@@ -161,21 +177,21 @@ impl RsqrtSite {
 pub fn rsqrt_wide(p: &mut Party, s: &RsqrtSite, w: &Au) -> Au {
     let tables = [s.table.clone()];
     let spec = SplineSpec { tables: &tables, tab_of: None, in_frac: s.fw, val_bits: s.w_val_bits };
-    let mut y = p.spline_to(&spec, w, s.fy, s.y_int_bits);
+    let mut y = sto(p, &spec, w, s.fy, s.y_int_bits);
     if s.newton == 0 {
         return y;
     }
-    let wn = p.trunc(w, s.w_val_bits, s.fw - s.fwn);
+    let wn = tv(p, w, s.w_val_bits, s.fw - s.fwn);
     const FS: u32 = 20;
     for _ in 0..s.newton {
         let sq = p.square(&y);
-        let sq = p.trunc(&sq, 2 * s.fy + 2 * s.y_int_bits + 1, 2 * s.fy - FS);
+        let sq = tv(p, &sq, 2 * s.fy + 2 * s.y_int_bits + 1, 2 * s.fy - FS);
         let pr = p.mul(&wn, &sq);
-        let pr = p.trunc(&pr, s.fwn + FS + 2, s.fwn);
+        let pr = tv(p, &pr, s.fwn + FS + 2, s.fwn);
         let neg = pr.lin(|v| v.iter().map(|&x| fp61_sub(0, x)).collect());
         let t = p.add_const(&neg, 3u64 << FS);
         let yt = p.mul(&y, &t);
-        y = p.trunc(&yt, s.fy + FS + s.y_int_bits + 2, FS + 1);
+        y = tv(p, &yt, s.fy + FS + s.y_int_bits + 2, FS + 1);
     }
     y
 }
@@ -261,7 +277,7 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     let y = rsqrt_wide(p, &plan.rs_in, &w);
     let pr = p.mul_rows(x0, &y, D); // 2^(24+20)
     let pr = pr.lin(|v| scale_cols(v, &plan.ln_in)); // 2^52
-    let xn1 = p.trunc(&pr, 58, 44 + FNW - FN);
+    let xn1 = tv(p, &pr, 58, 44 + FNW - FN);
     tr(p, "xn1", FN, &xn1);
 
     // ---- projections (local) ----
@@ -295,7 +311,7 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     p.stage("silu_conv");
     let t64 = [plan.silu64.clone()];
     let cfrac = FN + FROT + FQ + FCW;
-    let conv_act = p.spline_to(&SplineSpec { tables: &t64, tab_of: None, in_frac: cfrac, val_bits: cfrac + 6 }, &conv, 16, 7);
+    let conv_act = sto(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: cfrac, val_bits: cfrac + 6 }, &conv, 16, 7);
     tr(p, "conv_act", 16, &conv_act);
     let qk_idx: Vec<usize> = (0..t).flat_map(|r| r * QKV..r * QKV + 2 * KEY_DIM).collect();
     let v_idx: Vec<usize> = (0..t).flat_map(|r| r * QKV + 2 * KEY_DIM..(r + 1) * QKV).collect();
@@ -310,15 +326,15 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     let pr = p.mul_rows(&qk, &y, HD); // 2^36
     let qscale = qint(1.0 / (HD as f64).sqrt(), 12);
     let pr = pr.lin(|pr| pr.iter().enumerate().map(|(i, &v)| if (i % (2 * KEY_DIM)) < KEY_DIM { fp61_mul(v, qscale) } else { fp61_mul(v, 1 << 12) }).collect()); // 2^48
-    let qkn = p.trunc(&pr, 49, 24);
+    let qkn = tv(p, &pr, 49, 24);
     tr(p, "qkn", 24, &qkn);
 
     // ---- gates ----
     p.stage("gates_beta_g");
     let tsg = [plan.sigmoid.clone()];
-    let beta = p.spline_to(&SplineSpec { tables: &tsg, tab_of: None, in_frac: FN + FDW, val_bits: FN + FDW + 5 }, &b, 24, 1);
+    let beta = sto(p, &SplineSpec { tables: &tsg, tab_of: None, in_frac: FN + FDW, val_bits: FN + FDW + 5 }, &b, 24, 1);
     let tab_of: Vec<u16> = (0..t * NV).map(|i| (i % NV) as u16).collect();
-    let g = p.spline_to(&SplineSpec { tables: &plan.gtabs, tab_of: Some(&tab_of), in_frac: FN + FDW, val_bits: FN + FDW + 5 }, &a, 20, 6);
+    let g = sto(p, &SplineSpec { tables: &plan.gtabs, tab_of: Some(&tab_of), in_frac: FN + FDW, val_bits: FN + FDW + 5 }, &a, 20, 6);
     tr(p, "beta", 24, &beta);
     tr(p, "g", 20, &g);
 
@@ -342,7 +358,7 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
         dlt
     });
     let texp = [plan.exp.clone()];
-    let gam = p.spline_to(&SplineSpec { tables: &texp, tab_of: None, in_frac: 20, val_bits: 30 }, &dlt, 24, 1);
+    let gam = sto(p, &SplineSpec { tables: &texp, tab_of: None, in_frac: 20, val_bits: 30 }, &dlt, 24, 1);
     let pair_idx = |h: usize, ti: usize, si: usize| h * t * (t - 1) / 2 + ti * (ti - 1) / 2 + si;
 
     // ---- GDN core (dealer 0 for the pair-held matrix work) ----
@@ -360,7 +376,7 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     for x in kk.iter().chain(qkm.iter()) {
         flat.extend(x);
     }
-    let flat = p.trunc_d(&flat, 49, 24, Some(D0)); // 2^24
+    let flat = tvd(p, &flat, 49, 24, Some(D0)); // 2^24
     let (kk24, qk24) = (flat.range(0..NK * t * t), flat.range(NK * t * t..flat.len()));
     tr(p, "qk24", 24, &qk24);
 
@@ -381,7 +397,7 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     gg.extend(&gam);
     let prod = p.mul(&gg, &gk); // 2^48
     let (pk, pq) = (prod.range(0..npairs), prod.range(npairs..2 * npairs));
-    let pk = p.trunc(&pk, 49, 24);
+    let pk = tv(p, &pk, 49, 24);
     let bmap: Vec<u32> = {
         let mut m = Vec::with_capacity(npairs);
         for h in 0..NV {
@@ -394,11 +410,11 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
         m
     };
     let lb = p.mul_map(&pk, &beta, &bmap); // 2^48
-    let lb = p.trunc_d(&lb, 49, 24, Some(D0)); // L at 2^24
-    let pq = p.trunc_d(&pq, 49, 20, Some(D0)); // P off-diagonal at 2^28
+    let lb = tvd(p, &lb, 49, 24, Some(D0)); // L at 2^24
+    let pq = tvd(p, &pq, 49, 20, Some(D0)); // P off-diagonal at 2^28
     let vmap: Vec<u32> = (0..t * VAL_DIM).map(|i| ((i / VAL_DIM) * NV + (i % VAL_DIM) / HD) as u32).collect();
     let bv = p.mul_map(&v, &beta, &vmap); // 2^40
-    let bv = p.trunc_d(&bv, 46, 18, Some(D0)); // 2^22
+    let bv = tvd(p, &bv, 46, 18, Some(D0)); // 2^22
     let mut lmat = vec![Au::zeros(t * t); NV];
     let mut pmat = vec![Au::zeros(t * t); NV];
     let mut bvh = vec![Au::zeros(t * HD); NV];
@@ -437,10 +453,10 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     let y = rsqrt_wide(p, &plan.rs_g, &w); // 2^20
     let o = p.mul_rows(&core, &y, HD); // 2^42
     let o = o.lin(|v| scale_cols(v, &plan.norm_w)); // 2^52
-    let o = p.trunc(&o, 56, 32); // 2^20
-    let sz = p.spline_to(&SplineSpec { tables: &t64, tab_of: None, in_frac: FN + FROT + FQ, val_bits: FN + FROT + FQ + 6 }, &z, 20, 7);
+    let o = tv(p, &o, 56, 32); // 2^20
+    let sz = sto(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: FN + FROT + FQ, val_bits: FN + FROT + FQ + 6 }, &z, 20, 7);
     let gated = p.mul(&o, &sz); // 2^40
-    let gated = p.trunc(&gated, 49, 20);
+    let gated = tv(p, &gated, 49, 20);
     tr(p, "gated", 20, &gated);
 
     // ---- out_proj + residual ----
@@ -451,7 +467,7 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
         p.auth3(&y)
     } else {
         let attn = gr.lin(|v| plan.out.gemm(v, t)); // 2^41
-        p.trunc(&attn, 47, 17)
+        tv(p, &attn, 47, 17)
     };
     let h1 = x0.add(&attn24);
     tr(p, "attn", 24, &attn24);
@@ -459,14 +475,14 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
 
     // ---- post RMSNorm ----
     p.stage("rmsnorm_post");
-    let h20 = p.trunc(&h1, 30, 4);
+    let h20 = tv(p, &h1, 30, 4);
     let sq = p.square(&h20); // 2^40
     let ss = sq.lin(|v| row_sums(v, D));
     let w = p.add_const(&ss, qint(D as f64 * EPS, 40));
     let y = rsqrt_wide(p, &plan.rs_post, &w); // 2^24
     let pr = p.mul_rows(&h20, &y, D); // 2^44
     let pr = pr.lin(|v| scale_cols(v, &plan.ln_post)); // 2^52
-    let xn2 = p.trunc(&pr, 55, 52 - FN);
+    let xn2 = tv(p, &pr, 55, 52 - FN);
     tr(p, "xn2", FN, &xn2);
 
     // ---- SwiGLU MLP ----
@@ -477,16 +493,16 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     tr(p, "gate", FN + FROT + FQ, &gt);
     p.stage("silu_mlp");
     let t16 = [plan.silu16.clone()];
-    let sg = p.spline_to(&SplineSpec { tables: &t16, tab_of: None, in_frac: FN + FROT + FQ, val_bits: FN + FROT + FQ + 4 }, &gt, 20, 5);
-    let up24 = p.trunc(&upv, 37 + 5, 13);
+    let sg = sto(p, &SplineSpec { tables: &t16, tab_of: None, in_frac: FN + FROT + FQ, val_bits: FN + FROT + FQ + 4 }, &gt, 20, 5);
+    let up24 = tv(p, &upv, 37 + 5, 13);
     let act = p.mul(&sg, &up24); // 2^44
-    let act = p.trunc(&act, 49, 24); // 2^20
+    let act = tv(p, &act, 49, 24); // 2^20
     tr(p, "act", 20, &act);
     p.stage("linear_mlp_down");
     let ar = act.lin(|v| rotate(v, t, &plan.down.signs)); // 2^25
     let dn = ar.lin(|v| plan.down.gemm(v, t)); // 2^41
     p.stage("residual_out");
-    let dn24 = p.trunc(&dn, 47, 17);
+    let dn24 = tv(p, &dn, 47, 17);
     tr(p, "down", 24, &dn24);
     let y = h1.add(&dn24);
     p.stage("done");
