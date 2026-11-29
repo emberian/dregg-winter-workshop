@@ -19,9 +19,8 @@ transposed Jacobian.
   for every `dx`. As in Rust, an `Index` input carries no tangent (`jvp`) and contributes no
   cotangent (`to_optic` sends it the zero wire): `dx` passes through `fieldMask`.
 
-This is the semantics `to_optic` (Rust `optic_adjoint.rs`) has to realise as a hypergraph. Not
-here: the `rev` hypergraph itself and the proof that evaluating it gives `revEdges` (the rest of
-move M8).
+`Dsig.Hypergraph.Optic` lays the reverse pass out as a hypergraph and
+`Dsig.Hypergraph.OpticSound.toOptic_rev_eval` proves that evaluating it gives `revEdges`.
 -/
 namespace Dsig.Hypergraph
 
