@@ -16,7 +16,8 @@
 //!
 //! **Checks.** Everything `p` publishes is a public linear map of co-held values:
 //!
-//! - body share `B_p = A S_p + Delta x_p + e_p` (`T x K`), with the message component `x_p` known to `next(p)`;
+//! - body share `B_p = A S_p + Delta x_p + e_p + pi_p - pi_{next(p)}` (`T x K`), with the message component `x_p`
+//!   known to `next(p)` and zero-sum pair masks `pi` ([`body_mask`]) so that no viewer can strip it;
 //! - partial decryption `d_p = -A S_p W + rho_p` (`T x N`).
 //!
 //! The two co-holders share a key the owner does not know, `eta in Z_Q5^{K x TAU}` and `xi in Z_Q5^{N x TAU}`, and
@@ -226,6 +227,16 @@ pub fn pair_pad(pair_seed: &Digest, ctx: &BatchCtx, label: &[u8], len: usize) ->
 // Share encryption
 // ---------------------------------------------------------------------------------------------------------
 
+/// `pi_p`, the body mask of owner `p` (`T x K`), from the seed of the pair `{p, prev(p)}`. Owner `p` publishes
+/// `B_p + pi_p - pi_{next(p)}`; the masks cancel in the sum of the three body shares. Without them a custodian
+/// that knows the message component of a body share it receives (as `next(owner)`) could strip it to
+/// `A T + e` for a key component it does not hold, under a single noise component: a weaker Matrix-LWE instance
+/// than the ciphertext. With them every published body share carries a uniform mask from a pair the viewer is
+/// not in, for every viewer other than the owner.
+pub fn body_mask(pair_seed: &Digest, ctx: &BatchCtx, p: usize, k: usize) -> Vec<u64> {
+    zq::uniform_rows(&scoped(pair_seed, &ctx.digest()), b"coheld5/body-mask", &[p as u64], ctx.t, k)
+}
+
 /// A published body share.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BodyShare {
@@ -235,27 +246,43 @@ pub struct BodyShare {
     pub body: Vec<u64>,
 }
 
-/// Owner side: `A S_p + Delta x + e_next + e_prev mod Q5`. `a` is `T x D_LWE5`, `x` the owner's message component.
-pub fn body_share(owner: usize, ctx: &BatchCtx, a: &[u64], s: &[i8], k: usize, delta: u64, x: &[u64], e: [&[i8]; 2]) -> BodyShare {
+/// Owner side: `A S_p + Delta x + e_next + e_prev + pi_p - pi_next mod Q5`. `a` is `T x D_LWE5`, `x` the owner's
+/// message component, `pi = [pi_p, pi_{next(p)}]` the body masks ([`body_mask`]).
+#[allow(clippy::too_many_arguments)]
+pub fn body_share(owner: usize, ctx: &BatchCtx, a: &[u64], s: &[i8], k: usize, delta: u64, x: &[u64], e: [&[i8]; 2], pi: [&[u64]; 2]) -> BodyShare {
     let t = ctx.t;
     assert_eq!(x.len(), t * k);
     let mut body = zq::matmul_small_right(a, t, D_LWE5, s, k);
     for (i, b) in body.iter_mut().enumerate() {
         let msg = zq::mul(delta % Q5, x[i]);
         *b = zq::add(zq::add(*b, msg), zq::from_i64(e[0][i] as i64 + e[1][i] as i64));
+        *b = zq::sub(zq::add(*b, pi[0][i]), pi[1][i]);
     }
     BodyShare { owner, ctx: *ctx, body }
 }
 
-/// Co-holder side: `A (T eta) + (Delta x_c + e_c) eta`, `T x TAU`. `x_comp` is the message component this
-/// co-holder knows (`None` for the one that knows none).
-pub fn body_half(fp: &Fingerprint, key: &FpKey, a: &[u64], t: usize, delta: u64, x_comp: Option<&[u64]>, e_comp: &[i8]) -> Vec<u64> {
+/// A co-holder's signed part of the owner's body mask: `+pi_owner` for `prev(owner)`, `-pi_{next(owner)}` for
+/// `next(owner)`. `pair_seed` is the seed this co-holder shares with the owner.
+pub fn body_mask_part(pair_seed: &Digest, ctx: &BatchCtx, owner: usize, holder: usize, k: usize) -> Vec<u64> {
+    if holder == prev(owner) {
+        body_mask(pair_seed, ctx, owner, k)
+    } else {
+        assert_eq!(holder, next(owner));
+        body_mask(pair_seed, ctx, holder, k).iter().map(|&v| zq::neg(v)).collect()
+    }
+}
+
+/// Co-holder side: `A (T eta) + (Delta x_c + e_c + mask_c) eta`, `T x TAU`. `x_comp` is the message component this
+/// co-holder knows (`None` for the one that knows none), `mask_c` its [`body_mask_part`].
+#[allow(clippy::too_many_arguments)]
+pub fn body_half(fp: &Fingerprint, key: &FpKey, a: &[u64], t: usize, delta: u64, x_comp: Option<&[u64]>, e_comp: &[i8], mask_c: &[u64]) -> Vec<u64> {
     let k = key.k;
     assert_eq!(e_comp.len(), t * k);
+    assert_eq!(mask_c.len(), t * k);
     let lin: Vec<u64> = (0..t * k)
         .map(|i| {
             let xm = x_comp.map_or(0, |x| zq::mul(delta % Q5, x[i]));
-            zq::add(xm, zq::from_i64(e_comp[i] as i64))
+            zq::add(zq::add(xm, zq::from_i64(e_comp[i] as i64)), mask_c[i])
         })
         .collect();
     zq::add_vec(&zq::matmul(a, t, D_LWE5, &fp.g, TAU), &zq::matmul(&lin, t, k, &key.eta, TAU))
@@ -393,6 +420,46 @@ mod tests {
         assert_eq!(t, key_component(&[1u8; 32], 0, &[2u8; 32], 5));
         assert_ne!(t, key_component(&[1u8; 32], 1, &[2u8; 32], 5));
         assert_ne!(t, key_component(&[1u8; 32], 0, &[9u8; 32], 5));
+    }
+
+    #[test]
+    fn body_masks_cancel_in_the_ciphertext_and_each_co_holder_knows_its_part() {
+        let ctx = BatchCtx { key_id: [1; 32], seed_a: [2; 32], batch: 3, t: 2 };
+        let seed = |a: usize, b: usize| [(10 * a.min(b) + a.max(b)) as u8; 32];
+        let k = 7;
+        let pi: Vec<Vec<u64>> = (0..3).map(|p| body_mask(&seed(p, prev(p)), &ctx, p, k)).collect();
+        for i in 0..ctx.t * k {
+            let total = (0..3).fold(0u64, |acc, p| zq::sub(zq::add(acc, pi[p][i]), pi[next(p)][i]));
+            assert_eq!(total, 0);
+        }
+        for owner in 0..3 {
+            let parts = zq::add_vec(
+                &body_mask_part(&seed(owner, prev(owner)), &ctx, owner, prev(owner), k),
+                &body_mask_part(&seed(owner, next(owner)), &ctx, owner, next(owner), k),
+            );
+            assert_eq!(parts, zq::sub_vec(&pi[owner], &pi[next(owner)]));
+        }
+    }
+
+    /// Two encryptions under one key: with distinct batches the body difference is not `Delta (x1 - x2)`; reusing
+    /// the batch would make it exactly that, publishing the difference of the two plaintexts.
+    #[test]
+    fn distinct_batches_hide_plaintext_differences_and_reuse_would_not() {
+        let (k, t) = (3, 2);
+        let key_id = [4u8; 32];
+        let s = key_share(&key_component(&[1u8; 32], 0, &key_id, k), &key_component(&[2u8; 32], 0, &key_id, k));
+        let a = zq::uniform_rows(&[9u8; 32], b"a", &[], t, D_LWE5);
+        let delta = 1u64 << 16;
+        let (x1, x2): (Vec<u64>, Vec<u64>) = ((0..t * k).map(|i| i as u64).collect(), (0..t * k).map(|i| 3 * i as u64 + 1).collect());
+        let enc = |batch: u64, x: &[u64]| {
+            let ctx = BatchCtx { key_id, seed_a: [5; 32], batch, t };
+            let e = [noise_component(&[1u8; 32], &ctx, 0, k), noise_component(&[2u8; 32], &ctx, 0, k)];
+            let pi = [body_mask(&[2u8; 32], &ctx, 0, k), body_mask(&[1u8; 32], &ctx, 1, k)];
+            body_share(0, &ctx, &a, &s, k, delta, x, [&e[0], &e[1]], [&pi[0], &pi[1]]).body
+        };
+        let msg_diff: Vec<u64> = x1.iter().zip(&x2).map(|(&p, &q)| zq::mul(delta, zq::sub(p, q))).collect();
+        assert_ne!(zq::sub_vec(&enc(0, &x1), &enc(1, &x2)), msg_diff);
+        assert_eq!(zq::sub_vec(&enc(0, &x1), &enc(0, &x2)), msg_diff);
     }
 
     #[test]

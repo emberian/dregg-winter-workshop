@@ -89,8 +89,9 @@ fn main() {
         let x: Vec<u64> = zq::uniform_rows(&seed(13), b"x", &[], t, k);
         let e0 = coheld::noise_component(&pair, &ctx, 0, k);
         let e1 = coheld::noise_component(&seed(14), &ctx, 0, k);
-        let (body, body_ms) = ms(|| coheld::body_share(0, &ctx, &a, &s, k, plan.jr.delta(), &x, [&e0, &e1]));
-        let (bh, body_half_ms) = ms(|| coheld::body_half(&fp, &key, &a, t, plan.jr.delta(), Some(&x), &e0));
+        let (pi0, pi1) = (coheld::body_mask(&pair, &ctx, 0, k), coheld::body_mask(&seed(14), &ctx, 1, k));
+        let (body, body_ms) = ms(|| coheld::body_share(0, &ctx, &a, &s, k, plan.jr.delta(), &x, [&e0, &e1], [&pi0, &pi1]));
+        let (bh, body_half_ms) = ms(|| coheld::body_half(&fp, &key, &a, t, plan.jr.delta(), Some(&x), &e0, &pi0));
         let (tag, body_tag_ms) = ms(|| zq::matmul(&body.body, t, k, &key.eta, TAU));
         assert_eq!((tag.len(), bh.len()), (t * TAU, t * TAU));
         let m0 = coheld::mask_component(&pair, &dctx, 0, n);
