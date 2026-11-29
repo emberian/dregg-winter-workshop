@@ -209,16 +209,18 @@ inner transcript at the cost of a committed table twice as large:
 After that the opening is 80% of the proof, and the two remaining levers named in the brief do
 not move it.
 
-**Recursion over the GKR transcript does not pay at these sizes.** Measured with
+**Recursion over the GKR transcript: no evidence that it pays at these sizes.** Measured with
 `--example gkr_verifier_ops` (operation counters, one thread), the 12-layer verifier at 2^8
 permutations performs 132,338 `GF(2^320)` multiplications (1,985,130 carryless 64-bit products)
 and 1,125 `Keccak-p[1600, 12]` permutations of transcript hashing, to check a 31.8 KB transcript;
-the 24-layer verifier performs twice that. A recursive proof has to commit at least the
-multiplication operands: `2.6 * 10^5` elements of 320 bits, `8.5 * 10^7` bits, 81 times the
-2^20-bit table the wrap opens today and above the largest `AkitaShape` (2^26 bits).
-Arithmetizing over Fp61 instead costs thousands of constraints per `GF(2^64)` product. The
-recursion would replace 31 KiB of transcript by an opening of a much larger table. It becomes
-worth building only when the outer opening is small and grows slowly with the table, which is
+the 24-layer verifier performs twice that. A recursion that commits the verifier's witness has to
+commit at least the multiplication operands: `2.6 * 10^5` elements of 320 bits, `8.5 * 10^7` bits, 81 times the
+2^20-bit table the wrap opens today and above the largest `AkitaShape` (2^26 bits). A recursion
+that commits nothing, a GKR over the verifier's own circuit, avoids that, but the circuit is deep
+(its sumcheck rounds run one after another, each depending on the previous challenge), and a
+GKR's transcript grows with depth; we have not sized it. Arithmetizing over Fp61 instead costs
+thousands of constraints per `GF(2^64)` product. Either way the recursion replaces 31 KiB of
+transcript by something we have no evidence is smaller. It becomes worth building only when the outer opening is small and grows slowly with the table, which is
 the next point.
 
 **A hiding layer for the guardrail turn does not reach 64 KiB either.** The turn proof is 97.6%
