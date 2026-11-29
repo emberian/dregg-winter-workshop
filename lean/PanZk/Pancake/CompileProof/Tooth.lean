@@ -151,4 +151,35 @@ theorem global_not_preserved :
     have := h.2.1 (by rw [Pan.shapeOf_val, Pan.sizeOfShape_one])
     simp [Pan.flatten_val] at this
 
+/-- A call whose return target `r` has no variable-map entry and whose handled event `E` has
+no identifier. -/
+def callNoIds : Pan.Prog :=
+  .Call (some (some ⟨.Local, "r"⟩, some ("E", "v", .Skip))) "f" []
+
+def emptyCtxt : Context := { vars := [], funcs := [], eids := [], vmax := 0 }
+
+/-- As upstream `pan_to_crep` does, the translation emits a tail call here. -/
+theorem compile_callNoIds : compile emptyCtxt callNoIds = .Call none "f" [] := by
+  rw [callNoIds, compile]
+  simp [emptyCtxt, lookup, wrapRt]
+
+/-- A crepLang state whose code has `f` return 7. -/
+def callState : CrepState :=
+  { crepState with clock := 1, code := [("f", ⟨[], .Return (.Const 7)⟩)] }
+
+/-- The tail call passes the callee's return value on. -/
+theorem tail_call_returns :
+    ∃ t1, Crep.evaluate (.Call none "f" []) callState = .ok (some (.Return (.Word 7)), t1) := by
+  rw [evaluate_call]
+  simp [Crep.evalList, Crep.lookupCode, callState, lookup, allDistinct, crepCallRet,
+    Crep.evaluate, Crep.eval]
+
+/-- The call the port emitted before, with a return part and no handler, drops the callee's
+return value and continues: the two translations differ on a normal return. -/
+theorem old_call_continues :
+    ∃ t1, Crep.evaluate (.Call (some (none, .Skip, none)) "f" []) callState = .ok (none, t1) := by
+  rw [evaluate_call]
+  simp [Crep.evalList, Crep.lookupCode, callState, lookup, allDistinct, crepCallRet,
+    Crep.evaluate, Crep.eval]
+
 end PanZk.Pancake.Compile.Tooth

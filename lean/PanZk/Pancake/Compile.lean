@@ -246,7 +246,10 @@ def compile (ctxt : Context) (prog : PanProg) : CrepProg :=
           | none =>
               match handler with
               | none => .Call none function compiledArgs
-              | some _ => callWithHandler ctxt none .Skip handler function compiledArgs
+              | some (event, _, _) =>
+                  match lookup event ctxt.eids with
+                  | none => .Call none function compiledArgs
+                  | some _ => callWithHandler ctxt none .Skip handler function compiledArgs
           | some (shape, names) =>
               callWithHandler ctxt (retVar shape names) (retHdl shape names) handler function compiledArgs
   | .DecCall name shape function args continuation =>
