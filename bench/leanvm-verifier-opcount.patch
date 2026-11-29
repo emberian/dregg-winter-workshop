@@ -1,0 +1,115 @@
+diff --git a/crates/verifier/src/count.rs b/crates/verifier/src/count.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/verifier/src/count.rs
+@@ -0,0 +1,22 @@
++//! Operation counters for a cost model of this verifier (not part of leanVM).
++
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++pub static E_MUL: AtomicU64 = AtomicU64::new(0);
++pub static E_K_MUL: AtomicU64 = AtomicU64::new(0);
++pub static E_SQUARE: AtomicU64 = AtomicU64::new(0);
++pub static E_TABLE_MUL: AtomicU64 = AtomicU64::new(0);
++pub static K_MUL: AtomicU64 = AtomicU64::new(0);
++pub static PERMUTATIONS: AtomicU64 = AtomicU64::new(0);
++pub static HASH_CALLS: AtomicU64 = AtomicU64::new(0);
++pub static HASH_PERMUTATIONS: AtomicU64 = AtomicU64::new(0);
++pub static HASH_BYTES: AtomicU64 = AtomicU64::new(0);
++
++pub fn report(label: &str) {
++    let all = [
++        ("E_MUL", &E_MUL), ("E_K_MUL", &E_K_MUL), ("E_SQUARE", &E_SQUARE), ("E_TABLE_MUL", &E_TABLE_MUL), ("K_MUL", &K_MUL),
++        ("PERMUTATIONS", &PERMUTATIONS), ("HASH_CALLS", &HASH_CALLS), ("HASH_PERMUTATIONS", &HASH_PERMUTATIONS), ("HASH_BYTES", &HASH_BYTES),
++    ];
++    let line: Vec<String> = all.iter().map(|(n, c)| format!("{n}={}", c.swap(0, Relaxed))).collect();
++    eprintln!("[leanVM verify ops] {label} {}", line.join(" "));
++}
+diff --git a/crates/verifier/src/field.rs b/crates/verifier/src/field.rs
+--- a/crates/verifier/src/field.rs
++++ b/crates/verifier/src/field.rs
+@@ -97,6 +97,7 @@
+ impl Mul for K {
+     type Output = Self;
+     fn mul(self, rhs: Self) -> Self {
++        crate::count::K_MUL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         Self(base_mul(self.0, rhs.0))
+     }
+ }
+@@ -127,6 +128,7 @@
+     }
+ 
+     pub fn square(self) -> Self {
++        crate::count::E_SQUARE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let (s0, s1) = (spread(self.c0), spread(self.c1));
+         // y^2 = x y + 1.
+         Self::new(reduce(s0 ^ s1), reduce(s1 << 1))
+@@ -180,6 +182,7 @@
+     type Output = Self;
+     /// Karatsuba: three base products, then y^2 = x y + 1 folds `a1 b1 y^2` back, the x a one-bit shift.
+     fn mul(self, rhs: Self) -> Self {
++        crate::count::E_MUL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let (a, b) = (self, rhs);
+         let (p0, p1) = (clmul(a.c0, b.c0), clmul(a.c1, b.c1));
+         let middle = clmul(a.c0 ^ a.c1, b.c0 ^ b.c1) ^ p0 ^ p1;
+@@ -190,6 +193,7 @@
+ impl Mul<K> for E {
+     type Output = Self;
+     fn mul(self, rhs: K) -> Self {
++        crate::count::E_K_MUL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         Self::new(base_mul(self.c0, rhs.0), base_mul(self.c1, rhs.0))
+     }
+ }
+@@ -235,6 +239,7 @@
+ 
+     #[inline]
+     pub fn mul(&self, a: E) -> E {
++        crate::count::E_TABLE_MUL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut product = ZERO;
+         let mut table = 0;
+         for limb in [a.c0, a.c1] {
+diff --git a/crates/verifier/src/hash.rs b/crates/verifier/src/hash.rs
+--- a/crates/verifier/src/hash.rs
++++ b/crates/verifier/src/hash.rs
+@@ -47,6 +47,7 @@
+     pi
+ };
+ pub fn keccak_f(a: &mut [u64; STATE_LANES]) {
++    crate::count::PERMUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+     for rc in KECCAK_RC {
+         // Row by row, so every index is a constant: an index computed per lane vectorizes to gathers.
+         let c: [u64; 5] = std::array::from_fn(|x| a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20]);
+@@ -76,6 +77,10 @@
+ /// Keccak-256 of `data`: 136-byte blocks, the last holding the remaining 0 to 135 bytes and the padding
+ /// `0x01 ‖ 0^* ‖ 0x80`.
+ pub fn keccak_hash(data: &[u8]) -> Digest {
++    use std::sync::atomic::Ordering::Relaxed;
++    crate::count::HASH_CALLS.fetch_add(1, Relaxed);
++    crate::count::HASH_BYTES.fetch_add(data.len() as u64, Relaxed);
++    crate::count::HASH_PERMUTATIONS.fetch_add((data.len() / RATE + 1) as u64, Relaxed);
+     let mut state = [0u64; STATE_LANES];
+     let (blocks, tail) = data.as_chunks::<RATE>();
+     for block in blocks {
+diff --git a/crates/verifier/src/lib.rs b/crates/verifier/src/lib.rs
+--- a/crates/verifier/src/lib.rs
++++ b/crates/verifier/src/lib.rs
+@@ -8,6 +8,7 @@
+ 
+ #![forbid(unsafe_code)]
+ 
++pub mod count;
+ mod bus;
+ mod bytecode;
+ pub mod da;
+@@ -190,7 +191,10 @@
+ 
+ /// Verify that `proof` shows an execution of `bytecode` (the stacked bytecode multilinear) on the 256-bit `public_input`.
+ pub fn verify_execution(bytecode: &Bytecode, public_input: &[u8; 32], proof: &Proof) -> Result<Summary, VerifierError> {
+-    walk(bytecode, public_input, proof, true)
++    count::report("before");
++    let out = walk(bytecode, public_input, proof, true);
++    count::report("verify_execution");
++    out
+ }
+ 
+ /// NOT a verification: the [`Summary`] of `proof`, read out without checking it. An invalid proof is accepted.
