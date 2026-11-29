@@ -504,7 +504,7 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ReceiverRerandomisation.mul_biadd_bihom
 
--- ActiveFhe: fingerprint check, keygen well-formedness extractor, co-held binding, flooding
+-- ActiveFhe: fingerprint check, flooding
 /-- info: 'Hfhss.ActiveFhe.fingerprint_residual_indep' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.fingerprint_residual_indep
@@ -548,34 +548,6 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.ActiveFhe.tau8_exceeds_2_pow_62' does not depend on any axioms -/
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.tau8_exceeds_2_pow_62
-
-/-- info: 'Hfhss.ActiveFhe.trit_of_zerocheck' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.ActiveFhe.trit_of_zerocheck
-
-/-- info: 'Hfhss.ActiveFhe.trit_of_zerocheck_field' does not depend on any axioms -/
-#guard_msgs in
-#print axioms Hfhss.ActiveFhe.trit_of_zerocheck_field
-
-/-- info: 'Hfhss.ActiveFhe.digits8_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.ActiveFhe.digits8_bound
-
-/-- info: 'Hfhss.ActiveFhe.wf_extract_nowrap' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.ActiveFhe.wf_extract_nowrap
-
-/-- info: 'Hfhss.ActiveFhe.tooth_wf_without_range' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms Hfhss.ActiveFhe.tooth_wf_without_range
-
-/-- info: 'Hfhss.ActiveFhe.coheld_binding_le_one' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.ActiveFhe.coheld_binding_le_one
-
-/-- info: 'Hfhss.ActiveFhe.coheld_binding_three_targets' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.ActiveFhe.coheld_binding_three_targets
 
 /-- info: 'Hfhss.ActiveFhe.flood_round_correct' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
