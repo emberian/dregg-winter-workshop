@@ -57,7 +57,7 @@ use dsig_field::par;
 use dsig_piop::PiopDescriptor;
 
 mod relation;
-use relation::{KIN_COPY, KIN_IS_CONST, KIN_SPONGE, KOUT_DIGEST, KOUT_IS_ROOT, KOUT_NEXT, PubByte, Relation, WiringPub};
+use relation::{KIN_COPY, KIN_IS_CONST, KIN_SPONGE, KOUT_DIGEST, KOUT_IS_ROOT, KOUT_NEXT, NO_BITS, PermInfo, Relation, Run, Runs, WiringPub};
 
 /// Bytes of a truncated digest (`n`).
 pub const DIGEST_BYTES: usize = 16;
@@ -198,38 +198,54 @@ impl WiringProof {
 // Statement: calls -> the descriptor's public columns
 // ------------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Src {
-    Const(u8),
-    /// Byte `byte` of the digest of the call whose last permutation is `perm`.
-    Copy { perm: u32, byte: u8 },
-    Free,
+/// One piece of a padded message: public bytes, a digest copy (`perm`: the source call's last
+/// permutation), or free bytes.
+#[derive(Clone, Copy)]
+enum Piece<'a> {
+    Const(&'a [u8]),
+    Copy(u32),
+    Free(usize),
+    /// The first `n` bytes of the call's padding.
+    Pad(usize),
 }
 
-/// The padded message of a call, byte by byte (`pad10*1` folded into the constants).
-fn message_bytes(call_idx: usize, call: &Call, last_perm: &[u32]) -> Result<Vec<Src>, WiringError> {
-    let n = call.len();
-    let padded = (n / RATE + 1) * RATE;
-    let mut msg = Vec::with_capacity(padded);
-    for s in &call.data {
-        match s {
-            Seg::Const(b) => msg.extend(b.iter().map(|&v| Src::Const(v))),
-            Seg::Digest(c) => {
-                let &perm = last_perm.get(*c).ok_or(WiringError::ForwardDigest { call: call_idx })?;
-                msg.extend((0..DIGEST_BYTES as u8).map(|byte| Src::Copy { perm, byte }));
-            }
-            Seg::Free(len) => msg.extend(std::iter::repeat_n(Src::Free, *len)),
+impl Piece<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Piece::Const(b) => b.len(),
+            Piece::Copy(_) => DIGEST_BYTES,
+            Piece::Free(n) | Piece::Pad(n) => *n,
         }
     }
-    msg.resize(padded, Src::Const(0));
-    let xor = |s: &mut Src, v: u8| {
-        if let Src::Const(c) = s {
-            *c ^= v;
-        }
+}
+
+/// Append bytes `start .. start + len` of the current permutation's runs (from index `first`),
+/// extending the last run when it continues it.
+#[allow(clippy::too_many_arguments)]
+fn emit(runs: &mut Runs, pool: &mut Vec<u8>, first: usize, start: usize, len: usize, flags: u8, link: u32, link_byte: u8, data: Option<&[u8]>) {
+    if flags == 0 || len == 0 {
+        return;
+    }
+    let copy = flags >> KIN_COPY & 1 == 1;
+    let n = runs.runs.len();
+    let extend = n > first && {
+        let last = &runs.runs[n - 1];
+        last.start as usize + last.len as usize == start
+            && last.flags == flags
+            && last.link == link
+            && (!copy || last.link_byte as usize + last.len as usize == link_byte as usize)
+            && (last.bits == NO_BITS) == data.is_none()
+            && (last.bits == NO_BITS || last.bits as usize + last.len as usize == pool.len())
     };
-    xor(&mut msg[n], 0x01);
-    xor(&mut msg[padded - 1], 0x80);
-    Ok(msg)
+    if extend {
+        runs.runs[n - 1].len += len as u8;
+    } else {
+        let bits = if data.is_some() { pool.len() as u32 } else { NO_BITS };
+        runs.runs.push(Run { start: start as u8, len: len as u8, flags, link_byte, link, bits });
+    }
+    if let Some(d) = data {
+        pool.extend_from_slice(d);
+    }
 }
 
 /// Fill the public columns of `wots_merkle_wiring` for `calls`: input byte `c` of a block is a
@@ -258,67 +274,89 @@ fn public_columns(calls: &[Call], instances: usize) -> Result<WiringPub, WiringE
     if total > instances {
         return Err(WiringError::TooManyPermutations { needed: total, instances });
     }
-    let mut kin = vec![[PubByte::default(); STATE_BYTES]; total];
-    let mut kout = vec![[PubByte::default(); STATE_BYTES]; total];
+    let mut columns = WiringPub { perms: total, kin: Runs::default(), kout: Runs::default(), bits: Vec::with_capacity(160 * total) };
+    columns.kin.runs.reserve(6 * total);
+    columns.kout.runs.reserve(2 * total);
+    columns.kin.first.reserve(total + 1);
+    columns.kout.first.reserve(total + 1);
     let mut last_perm: Vec<u32> = Vec::with_capacity(calls.len());
+    let mut pieces: Vec<Piece> = Vec::new();
     let mut next = 0usize;
+    const ZERO: [u8; STATE_BYTES - RATE] = [0; STATE_BYTES - RATE];
     for (ci, call) in calls.iter().enumerate() {
-        let msg = message_bytes(ci, call, &last_perm)?;
-        let blocks = msg.len() / RATE;
+        let n = call.len();
+        let padded = (n / RATE + 1) * RATE;
+        let blocks = padded / RATE;
+        // `pad10*1`: always public bytes after the message.
+        let mut pad = [0u8; RATE];
+        let pad_len = padded - n;
+        pad[0] ^= 0x01;
+        pad[pad_len - 1] ^= 0x80;
+        pieces.clear();
+        for seg in &call.data {
+            pieces.push(match seg {
+                Seg::Const(b) => Piece::Const(b),
+                Seg::Digest(c) => Piece::Copy(*last_perm.get(*c).ok_or(WiringError::ForwardDigest { call: ci })?),
+                Seg::Free(len) => Piece::Free(*len),
+            });
+        }
+        pieces.push(Piece::Pad(pad_len));
+        let mut walk = pieces.iter().copied().peekable();
+        let mut off = 0usize; // into the current piece
         for b in 0..blocks {
             let p = next + b;
-            let block = &msg[RATE * b..RATE * (b + 1)];
-            for (c, pb) in kin[p].iter_mut().enumerate() {
-                if b > 0 {
-                    pb.flags |= 1 << KIN_SPONGE;
+            let sponge = if b > 0 { 1 << KIN_SPONGE } else { 0 };
+            let kin = &mut columns.kin;
+            kin.first.push(kin.runs.len() as u32);
+            let first = kin.runs.len();
+            let mut c = 0usize;
+            while c < RATE {
+                let piece = *walk.peek().expect("pieces cover the padded message");
+                let take = (piece.len() - off).min(RATE - c);
+                match piece {
+                    Piece::Const(bytes) => emit(kin, &mut columns.bits, first, c, take, sponge | 1 << KIN_IS_CONST, 0, 0, Some(&bytes[off..off + take])),
+                    Piece::Copy(perm) => emit(kin, &mut columns.bits, first, c, take, sponge | 1 << KIN_COPY, perm, off as u8, None),
+                    Piece::Free(_) => emit(kin, &mut columns.bits, first, c, take, sponge, 0, 0, None),
+                    Piece::Pad(_) => emit(kin, &mut columns.bits, first, c, take, sponge | 1 << KIN_IS_CONST, 0, 0, Some(&pad[off..off + take])),
                 }
-                match if c < RATE { block[c] } else { Src::Const(0) } {
-                    Src::Const(v) => {
-                        pb.flags |= 1 << KIN_IS_CONST;
-                        pb.bits = v;
-                    }
-                    Src::Copy { perm, byte } => {
-                        // The layout copies whole lanes of a digest into whole lanes.
-                        let (lane, k) = (c / 8, c % 8);
-                        let first = block.get(8 * lane).copied();
-                        let aligned = byte as usize % 8 == k
-                            && (0..8).all(|j| {
-                                let s = block.get(8 * lane + j).copied();
-                                matches!((first, s), (Some(Src::Copy { perm: p0, byte: b0 }), Some(Src::Copy { perm: p1, byte: b1 }))
-                                    if p0 == p1 && (b0 as usize).is_multiple_of(8) && b1 as usize == b0 as usize + j)
-                            });
-                        if !aligned {
-                            return Err(WiringError::Unaligned { call: ci });
-                        }
-                        pb.flags |= 1 << KIN_COPY;
-                        pb.link = perm;
-                        pb.link_byte = byte;
-                    }
-                    Src::Free => {}
+                c += take;
+                off += take;
+                if off == piece.len() {
+                    walk.next();
+                    off = 0;
                 }
             }
-            let out = &mut kout[p];
+            emit(kin, &mut columns.bits, first, RATE, STATE_BYTES - RATE, sponge | 1 << KIN_IS_CONST, 0, 0, Some(&ZERO));
+            // The layout copies whole lanes of a digest into whole lanes.
+            if kin.runs[first..].iter().any(|r| r.flags >> KIN_COPY & 1 == 1 && (r.start % 8 != 0 || r.len % 8 != 0 || r.link_byte % 8 != 0)) {
+                return Err(WiringError::Unaligned { call: ci });
+            }
+            let kout = &mut columns.kout;
+            kout.first.push(kout.runs.len() as u32);
             if b + 1 < blocks {
-                for pb in out.iter_mut() {
-                    pb.flags |= 1 << KOUT_NEXT;
-                    pb.link = (p + 1) as u32;
-                }
+                kout.runs.push(Run { start: 0, len: STATE_BYTES as u8, flags: 1 << KOUT_NEXT, link_byte: 0, link: (p + 1) as u32, bits: NO_BITS });
             } else {
-                for (c, pb) in out[..DIGEST_BYTES].iter_mut().enumerate() {
-                    if copies[ci] == 1 {
-                        pb.flags |= 1 << KOUT_DIGEST;
-                    }
-                    if let Some(e) = &call.expect {
-                        pb.flags |= 1 << KOUT_IS_ROOT;
-                        pb.bits = e[c];
-                    }
+                let mut flags = 0;
+                if copies[ci] == 1 {
+                    flags |= 1 << KOUT_DIGEST;
+                }
+                let mut bits = NO_BITS;
+                if let Some(e) = &call.expect {
+                    flags |= 1 << KOUT_IS_ROOT;
+                    bits = columns.bits.len() as u32;
+                    columns.bits.extend_from_slice(e);
+                }
+                if flags != 0 {
+                    kout.runs.push(Run { start: 0, len: DIGEST_BYTES as u8, flags, link_byte: 0, link: 0, bits });
                 }
             }
         }
         next += blocks;
         last_perm.push(next as u32 - 1);
     }
-    Ok(WiringPub { kin, kout })
+    columns.kin.first.push(columns.kin.runs.len() as u32);
+    columns.kout.first.push(columns.kout.runs.len() as u32);
+    Ok(columns)
 }
 
 /// The wiring relation of the pinned descriptor.
@@ -358,14 +396,34 @@ impl Layout {
 }
 
 /// Families of `calls` (and, with `s`, the constant term `sum_x eq(s, x) c_x`).
-fn analyze(rel: &Relation, calls: &[Call], instances: usize, consts: Option<(&[[BinExt; 256]], &[BinExt])>) -> Result<(Layout, BinExt), WiringError> {
+fn analyze(rel: &Relation, calls: &[Call], instances: usize, consts: Option<(&[[BinExt; 16]], &[BinExt])>) -> Result<(Layout, BinExt), WiringError> {
     let columns = public_columns(calls, instances)?;
     // Members by `(lane, byte mask)`, at `lane * 256 + mask`.
     let mut by_key: Vec<Vec<(u32, bool)>> = vec![Vec::new(); LANES * 256];
     let mut digest: [DigestFamily; 2] = Default::default();
     let mut constant = BinExt::ZERO;
     let mut overflow = false;
-    let total = rel.for_each_perm(&columns, |info| {
+    // The constant term of a permutation, on the worker that derived its equations.
+    let constant_of = |info: &PermInfo| -> BinExt {
+        let Some((nibble_lut, eq_hi)) = consts else { return BinExt::ZERO };
+        if info.perm as usize >= instances {
+            return BinExt::ZERO;
+        }
+        let mut acc = BinExt::ZERO;
+        for (c, &v) in info.consts.iter().enumerate() {
+            if v != 0 {
+                acc ^= nibble_lut[2 * c][(v & 15) as usize] ^ nibble_lut[2 * c + 1][(v >> 4) as usize];
+            }
+        }
+        let mut out_acc = BinExt::ZERO;
+        if let Some(e) = &info.expect {
+            for (c, &v) in e.iter().enumerate() {
+                out_acc ^= nibble_lut[2 * c][(v & 15) as usize] ^ nibble_lut[2 * c + 1][(v >> 4) as usize];
+            }
+        }
+        (eq_hi[info.perm as usize] * acc) ^ (eq_hi[instances + info.perm as usize] * out_acc)
+    };
+    let total = rel.for_each_perm_mapped(&columns, constant_of, |info, c| {
         if info.perm as usize >= instances {
             overflow = true;
             return;
@@ -383,21 +441,7 @@ fn analyze(rel: &Relation, calls: &[Call], instances: usize, consts: Option<(&[[
                 d.expects.push(info.perm);
             }
         }
-        if let Some((byte_lut, eq_hi)) = consts {
-            let mut acc = BinExt::ZERO;
-            for (c, &v) in info.consts.iter().enumerate() {
-                if v != 0 {
-                    acc ^= byte_lut[c][v as usize];
-                }
-            }
-            let mut out_acc = BinExt::ZERO;
-            if let Some(e) = &info.expect {
-                for (c, &v) in e.iter().enumerate() {
-                    out_acc ^= byte_lut[c][v as usize];
-                }
-            }
-            constant ^= (eq_hi[info.perm as usize] * acc) ^ (eq_hi[instances + info.perm as usize] * out_acc);
-        }
+        constant ^= c;
     })?;
     if overflow || total > instances {
         return Err(WiringError::TooManyPermutations { needed: total, instances });
@@ -434,15 +478,19 @@ struct Tables {
     eq_lane: Vec<BinExt>,
     /// `eq(s_hi, .)` over `(instance, side)`.
     eq_hi: Vec<BinExt>,
-    /// `byte_lut[c][v] = sum of eq(s_lo, 8c + q) over the set bits q of v` (state bytes).
+    /// `byte_lut[c][v] = sum of eq(s_lo, 8c + q) over the set bits q of v` (state bytes; the
+    /// prover's table walk only, empty for the verifier).
     byte_lut: Vec<[BinExt; 256]>,
     /// The same over the 8 bytes of one lane with `eq_lo6`.
     lane_lut: Vec<[BinExt; 256]>,
+    /// `nibble_lut[2c + h][v] = byte_lut[c][v << 4h]` for `v < 16`: the constant term, from a
+    /// table that stays in cache (`byte_lut[c][v] = nibble_lut[2c][v & 15] + nibble_lut[2c+1][v >> 4]`).
+    nibble_lut: Vec<[BinExt; 16]>,
 }
 
-fn subset_lut(weights: &[BinExt]) -> [BinExt; 256] {
-    let mut t = [BinExt::ZERO; 256];
-    for m in 1usize..256 {
+fn subset_lut<const N: usize>(weights: &[BinExt]) -> [BinExt; N] {
+    let mut t = [BinExt::ZERO; N];
+    for m in 1usize..N {
         let b = m.trailing_zeros() as usize;
         t[m] = t[m & (m - 1)] ^ weights[b];
     }
@@ -450,14 +498,22 @@ fn subset_lut(weights: &[BinExt]) -> [BinExt; 256] {
 }
 
 impl Tables {
-    fn new(s: &[BinExt]) -> Self {
+    /// `prover`: also the byte tables of the prover's walk over the committed table.
+    fn new(s: &[BinExt], prover: bool) -> Self {
         let eq_lo = eq_table(&s[..ROW_VARS]);
         let eq_lo6 = eq_table(&s[..6]);
         let eq_lane = eq_table(&s[6..ROW_VARS]);
         let eq_hi = eq_table(&s[ROW_VARS..]);
-        let byte_lut = (0..STATE_BYTES).map(|c| subset_lut(&eq_lo[8 * c..8 * c + 8])).collect();
-        let lane_lut = (0..8).map(|b| subset_lut(&eq_lo6[8 * b..8 * b + 8])).collect();
-        Self { eq_lo, eq_lo6, eq_lane, eq_hi, byte_lut, lane_lut }
+        let (byte_lut, lane_lut) = if prover {
+            (
+                (0..STATE_BYTES).map(|c| subset_lut(&eq_lo[8 * c..8 * c + 8])).collect(),
+                (0..8).map(|b| subset_lut(&eq_lo6[8 * b..8 * b + 8])).collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let nibble_lut = (0..2 * STATE_BYTES).map(|h| subset_lut(&eq_lo[4 * h..4 * h + 4])).collect();
+        Self { eq_lo, eq_lo6, eq_lane, eq_hi, byte_lut, lane_lut, nibble_lut }
     }
 }
 
@@ -687,8 +743,8 @@ fn prove_with(
         return Err(WiringError::TableShape);
     }
     let s = bind_statement(t, rel, calls, instances);
-    let tab = Tables::new(&s);
-    let (layout, constant) = analyze(rel, calls, instances, Some((&tab.byte_lut, &tab.eq_hi)))?;
+    let tab = Tables::new(&s, true);
+    let (layout, constant) = analyze(rel, calls, instances, Some((&tab.nibble_lut, &tab.eq_hi)))?;
     let g_count = layout.families();
     let rows_hi = 2 * instances;
     let n_hi = rows_hi.trailing_zeros() as usize;
@@ -798,8 +854,8 @@ fn verify_with(
         return Err(WiringError::TableShape);
     }
     let s = bind_statement(t, rel, calls, instances);
-    let tab = Tables::new(&s);
-    let (layout, constant) = analyze(rel, calls, instances, Some((&tab.byte_lut, &tab.eq_hi)))?;
+    let tab = Tables::new(&s, false);
+    let (layout, constant) = analyze(rel, calls, instances, Some((&tab.nibble_lut, &tab.eq_hi)))?;
     let n_hi = (2 * instances).trailing_zeros() as usize;
     if proof.hi_rounds.len() != n_hi || proof.family_evals.len() != layout.families() || proof.lo_rounds.len() != ROW_VARS {
         return Err(WiringError::ProofShape);
@@ -1034,6 +1090,34 @@ mod tests {
         (calls, trace)
     }
 
+    /// `sigs` copies of the fixture's XMSS verification, digests renumbered.
+    pub(super) fn many_xmss_calls(sigs: usize) -> Vec<Call> {
+        let (one, _) = fixture();
+        let mut calls = Vec::new();
+        for _ in 0..sigs {
+            let base = calls.len();
+            calls.extend(one.iter().map(|c| Call {
+                data: c.data.iter().map(|s| match s {
+                    Seg::Digest(d) => Seg::Digest(d + base),
+                    s => s.clone(),
+                }).collect(),
+                expect: c.expect,
+            }));
+        }
+        calls
+    }
+
+    #[test]
+    fn nibble_table_is_the_byte_table() {
+        let s: Vec<BinExt> = (0..ROW_VARS + 8).map(|i| BinExt::basis(3 * i + 1) + BinExt::ONE).collect();
+        let tab = Tables::new(&s, true);
+        for c in 0..STATE_BYTES {
+            for v in 0..256 {
+                assert_eq!(tab.byte_lut[c][v], tab.nibble_lut[2 * c][v & 15] + tab.nibble_lut[2 * c + 1][v >> 4]);
+            }
+        }
+    }
+
     fn roundtrip(calls: &[Call], words: &[u64], instances: usize) -> Result<(), WiringError> {
         roundtrip_with(wots_merkle_relation(), calls, words, instances)
     }
@@ -1083,8 +1167,9 @@ mod tests {
         let columns = public_columns(&calls, 128).unwrap();
         // The first chain step that copies a digest (permutations 0 and 1 are the message and
         // encoding hashes): change one bit of its copied lane and recompute its permutation.
-        let p = (2..columns.kin.len()).find(|&p| columns.kin[p].iter().any(|b| b.flags >> KIN_COPY & 1 == 1)).unwrap();
-        let c = columns.kin[p].iter().position(|b| b.flags >> KIN_COPY & 1 == 1).unwrap();
+        let copied = |p: usize, c: usize| columns.byte(0, p, c).flags >> KIN_COPY & 1 == 1;
+        let p = (2..columns.perms).find(|&p| (0..STATE_BYTES).any(|c| copied(p, c))).unwrap();
+        let c = (0..STATE_BYTES).position(|c| copied(p, c)).unwrap();
         trace[p][c / 8] ^= 1 << (8 * (c % 8));
         let words = table(&trace, 128);
         assert!(check_direct(&calls, &words, 128).is_err());
@@ -1113,8 +1198,8 @@ mod tests {
     fn forged_continuation() -> (Vec<Call>, Vec<u64>) {
         let (calls, mut trace) = fixture();
         let columns = public_columns(&calls, 128).unwrap();
-        let sponge = |p: usize| columns.kin[p][0].flags >> KIN_SPONGE & 1 == 1;
-        let p = (0..columns.kin.len() - 1).find(|&p| sponge(p) && sponge(p + 1)).unwrap();
+        let sponge = |p: usize| columns.byte(0, p, 0).flags >> KIN_SPONGE & 1 == 1;
+        let p = (0..columns.perms - 1).find(|&p| sponge(p) && sponge(p + 1)).unwrap();
         trace[p] = [0x5a5a_5a5a_5a5a_5a5a; 25];
         let words = table(&trace, 128);
         (calls, words)
@@ -1166,10 +1251,10 @@ mod tests {
         // Public value of `col` at row `r` of side `side`.
         let public = |side: usize, col: &str, r: usize| -> u64 {
             let (p, c, k) = (r / 2048, (r % 2048) / 8, r % 8);
-            let b = if c < STATE_BYTES && p < columns.kin.len() {
-                if side == 0 { columns.kin[p][c] } else { columns.kout[p][c] }
+            let b = if c < STATE_BYTES && p < columns.perms {
+                columns.byte(side, p, c)
             } else {
-                PubByte::default()
+                relation::PubByte::default()
             };
             let flag = |f: u8| (b.flags >> f & 1) as u64;
             match (side, col) {
@@ -1243,21 +1328,10 @@ mod tests {
     #[test]
     #[ignore]
     fn timing() {
-        let (one, trace1) = fixture();
+        let (_, trace1) = fixture();
         for sigs in [1usize, 32] {
-            let mut calls = Vec::new();
-            let mut trace = Vec::new();
-            for _ in 0..sigs {
-                let base = calls.len();
-                calls.extend(one.iter().map(|c| Call {
-                    data: c.data.iter().map(|s| match s {
-                        Seg::Digest(d) => Seg::Digest(d + base),
-                        s => s.clone(),
-                    }).collect(),
-                    expect: c.expect,
-                }));
-                trace.extend_from_slice(&trace1);
-            }
+            let calls = many_xmss_calls(sigs);
+            let trace: Vec<State> = (0..sigs).flat_map(|_| trace1.iter().copied()).collect();
             let instances = total_permutations(&calls).next_power_of_two();
             let words = table(&trace, instances);
             let reps = 5;

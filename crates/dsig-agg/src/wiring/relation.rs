@@ -30,17 +30,15 @@
 //!
 //! # The statement encoding
 //!
-//! The descriptor's public columns are filled byte by byte ([`PubByte`]): the 8 rows of byte `c`
+//! The descriptor's public columns are filled byte by byte (in runs, [`Run`]): the 8 rows of byte `c`
 //! of permutation `p` share their flag columns, a bit column holds bit `k` of one byte, and key
 //! columns hold the permutation, the row (`8 c + k`), or a link. The column names this encoding
 //! fills are [`KIN_COLUMNS`] and [`KOUT_COLUMNS`]; a descriptor with any other public column is
 //! refused. Rows outside the bytes `0..200` of a state, and permutations past the statement's,
 //! have all public columns zero, and the descriptor must leave such rows unconstrained.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 
-use dsig_field::Fp;
+use dsig_field::{Fp, par};
 use dsig_piop::PiopDescriptor;
 use dsig_piop::ir::{BusKind, ColumnKind, Expr, KeccakVariant};
 
@@ -50,6 +48,7 @@ use super::{DIGEST_BYTES, LANES, ROW_VARS, STATE_BYTES, WiringError};
 /// `x / 8 mod 8` set in `masks`), `T_in[p, x] + c_x + [chain] T_out[p - 1, x] + [copy into x's
 /// lane from (q, l)] T_out[q, 64 l + x mod 64] = 0`; and, with `expect`, `T_out[p, x] = e_x`
 /// for the bits `x < 128`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PermInfo {
     pub perm: u32,
     pub chain: bool,
@@ -63,6 +62,7 @@ pub(super) struct PermInfo {
 }
 
 /// One byte (8 rows) of the public columns of one table of one permutation.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PubByte {
     /// Bit `f` is flag column `f` of the table's encoding (on all 8 rows).
@@ -75,36 +75,86 @@ pub(super) struct PubByte {
     pub link_byte: u8,
 }
 
-/// The public columns of a statement: bytes `0..200` of both tables of every permutation.
+/// No bit column on a run (it reads `0`).
+pub(super) const NO_BITS: u32 = u32::MAX;
+
+/// Bytes `start .. start + len` of one table of one permutation sharing their flags and link:
+/// byte `start + i` has those flags and link, bit-column byte `pool[bits + i]` (`0` with
+/// [`NO_BITS`]), and, on an input run with the copy flag, link byte `link_byte + i` (the
+/// link-row column is `0` on every other byte; the encoder sets `link_byte: 0` there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Run {
+    pub start: u8,
+    pub len: u8,
+    pub flags: u8,
+    pub link_byte: u8,
+    pub link: u32,
+    pub bits: u32,
+}
+
+/// The runs of one table, permutation by permutation.
+#[derive(Default)]
+pub(super) struct Runs {
+    pub runs: Vec<Run>,
+    /// Runs of permutation `p` are `runs[first[p]..first[p + 1]]`.
+    pub first: Vec<u32>,
+}
+
+impl Runs {
+    fn of(&self, p: usize) -> &[Run] {
+        &self.runs[self.first[p] as usize..self.first[p + 1] as usize]
+    }
+}
+
+/// The public columns of a statement: bytes `0..200` of both tables of every permutation, as
+/// sorted disjoint runs; bytes outside every run have all public columns zero.
 pub(super) struct WiringPub {
-    pub kin: Vec<[PubByte; STATE_BYTES]>,
-    pub kout: Vec<[PubByte; STATE_BYTES]>,
+    pub perms: usize,
+    pub kin: Runs,
+    pub kout: Runs,
+    /// The bit-column bytes of every run that has them.
+    pub bits: Vec<u8>,
+}
+
+impl WiringPub {
+    /// Byte `c` of table `side` (`0` input, `1` output) of permutation `p`.
+    #[cfg(test)]
+    pub fn byte(&self, side: usize, p: usize, c: usize) -> PubByte {
+        let runs = if side == IN { &self.kin } else { &self.kout };
+        runs.of(p)
+            .iter()
+            .find(|r| (r.start as usize..r.start as usize + r.len as usize).contains(&c))
+            .map_or(PubByte::default(), |r| {
+                let i = c - r.start as usize;
+                let copy = side == IN && (r.flags >> KIN_COPY) & 1 == 1;
+                PubByte {
+                    flags: r.flags,
+                    bits: if r.bits == NO_BITS { 0 } else { self.bits[r.bits as usize + i] },
+                    link: r.link,
+                    link_byte: if copy { r.link_byte.wrapping_add(i as u8) } else { 0 },
+                }
+            })
+    }
 }
 
 /// How the statement encoding fills a public column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fill {
-    /// Flag `f` of [`PubByte::flags`].
+    /// Flag `f` of the run's flags.
     Flag(u8),
-    /// Bit `k` of [`PubByte::bits`].
+    /// Bit `k` of the run's bit-column byte.
     Bits,
     /// The permutation index.
     Perm,
     /// The row within the state, `8 c + k`.
     Row,
-    /// [`PubByte::link`].
+    /// The run's link.
     Link,
     /// `8 link_byte + k`.
     LinkRow,
 }
 
 impl Fill {
-    /// Whether the value moves with the bit `k` of the byte (a key column of this kind matches
-    /// row `k` of a byte with row `k` of another).
-    fn per_row(self) -> bool {
-        matches!(self, Fill::Row | Fill::LinkRow)
-    }
-
     fn is_key(self) -> bool {
         matches!(self, Fill::Perm | Fill::Row | Fill::Link | Fill::LinkRow)
     }
@@ -148,24 +198,9 @@ const BYTE_CLASSES: usize = 1 << (FLAGS + 8);
 const IN: usize = 0;
 const OUT: usize = 1;
 const MAX_COMMITTED: usize = 6;
-const MAX_KEY: usize = 4;
 const MAX_BUSES: usize = 8;
-
-/// The packed key of byte `c` of permutation `p` on the push or pop side of a bus (32 bits per
-/// entry; a per-row entry holds the byte, the bit `k` being the same on both sides).
-#[inline]
-fn key_of(keys: &[(Fill, Fill)], push: bool, p: usize, c: usize, b: &PubByte) -> u128 {
-    keys.iter().fold(0u128, |acc, &(f0, f1)| {
-        let v = match if push { f0 } else { f1 } {
-            Fill::Perm => p as u32,
-            Fill::Row => c as u32,
-            Fill::Link => b.link,
-            Fill::LinkRow => b.link_byte as u32,
-            Fill::Flag(_) | Fill::Bits => unreachable!("keys are key columns"),
-        };
-        (acc << 32) | v as u128
-    })
-}
+/// Fewest permutations per worker of the equation pass.
+const MIN_PAR_PERMS: usize = 512;
 
 /// The equation of one row class over its `T` bit and its bound auxiliaries (in table order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +227,28 @@ enum ByteEq {
 struct TableRel {
     /// By `flags << 8 | bits`.
     bytes: Vec<ByteEq>,
+    /// By flags: the run class, and the bus popping each auxiliary.
+    runs: [RunEq; 1 << FLAGS],
+    pop_of: [[u8; 8]; 1 << FLAGS],
+    /// By flags: the buses whose addressed side is this table and that are active.
+    addressed: [u8; 1 << FLAGS],
+    /// By flags: how a run is handled.
+    action: [Action; 1 << FLAGS],
+}
+
+/// How [`Relation::for_each_perm`] handles a run, by its flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    /// No equation ([`RunEq::Free`]).
+    Skip,
+    /// Input bytes anchored to constants (bit column or zero) with no bound auxiliary.
+    Const,
+    /// Input bytes anchored the same way, every bound auxiliary popped through the run's link.
+    Linked,
+    /// Output bytes anchored to constants with no bound auxiliary (an expected digest).
+    Expect,
+    /// Byte by byte.
+    Slow,
 }
 
 #[derive(Debug)]
@@ -203,8 +260,24 @@ struct CopyRel {
     pop_active: [bool; 1 << FLAGS],
     /// Auxiliary (index into the pop table's `aux`) the pop binds.
     pop_aux: usize,
-    /// Key entries `(push fill, pop fill)`.
-    keys: Vec<(Fill, Fill)>,
+    /// The key is the address `(perm, row)` of the push rows (else of the pop rows), and the
+    /// other term points at it with `(link, row)` (`ptr_link_row`: `(link, link_row)`).
+    addr_is_push: bool,
+    ptr_link_row: bool,
+}
+
+/// How the equations of a run follow from its flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunEq {
+    Free,
+    /// Every byte anchored with its bit-column byte as constant and auxiliaries `aux`.
+    Bits { aux: u8 },
+    /// Every byte anchored with constant `0` and auxiliaries `aux`.
+    Zero { aux: u8 },
+    Unsat,
+    Unsupported,
+    /// Byte by byte through [`TableRel::bytes`].
+    PerByte,
 }
 
 /// The wiring relation of a loaded descriptor.
@@ -339,7 +412,7 @@ impl Relation {
                 (_, _, Some(a0), Some(a1)) => ((t1, s1, a1), (t0, s0, a0)),
                 _ => return refuse(format!("bus {}: expected a 0/1 push and a 0/1 pop multiplicity", b.name())),
             };
-            if push.tuple().len() != pop.tuple().len() || push.tuple().is_empty() || push.tuple().len() > MAX_KEY + 1 {
+            if push.tuple().len() != 3 || pop.tuple().len() != 3 {
                 return refuse(format!("bus {}: tuple shapes", b.name()));
             }
             let committed_entry = |term: &dsig_piop::ir::BusTerm, side: usize| -> Result<(usize, usize), WiringError> {
@@ -372,17 +445,41 @@ impl Relation {
                 }
                 let key = |e: &Expr, side: usize| is_column(e).and_then(|c| fills[side][c]).filter(|f| f.is_key());
                 match (key(pe, ps), key(qe, qs)) {
-                    (Some(a), Some(b2)) if a.per_row() == b2.per_row() => keys.push((a, b2)),
-                    _ => return refuse(format!("bus {}: key entry {i} must be a key column of the same kind on both sides", b.name())),
+                    (Some(a), Some(b2)) => keys.push((a, b2)),
+                    _ => return refuse(format!("bus {}: key entry {i} must be a key column on both sides", b.name())),
                 }
             }
-            if !keys.iter().any(|(a, _)| a.per_row()) {
-                return refuse(format!("bus {}: keys do not distinguish the rows of a byte", b.name()));
+            // One term's key must be its own row address `(perm, row)`; the other term points at
+            // it with `(link, row)` or `(link, link_row)`. Row-level key equality is then byte
+            // equality of the pointer, the bit `k` being the same on both sides.
+            let address = |f: [Fill; 2]| match f {
+                [Fill::Perm, Fill::Row] => Some(0),
+                [Fill::Row, Fill::Perm] => Some(1),
+                _ => None,
+            };
+            let pointer = |f: [Fill; 2], perm_at: usize| match (f[perm_at], f[1 - perm_at]) {
+                (Fill::Link, Fill::Row) => Some(false),
+                (Fill::Link, Fill::LinkRow) => Some(true),
+                _ => None,
+            };
+            let [k0, k1] = keys.as_slice() else { return refuse(format!("bus {}: expected a two-entry key", b.name())) };
+            let (push_f, pop_f) = ([k0.0, k1.0], [k0.1, k1.1]);
+            let (addr_is_push, ptr_link_row) = match (address(push_f).and_then(|i| pointer(pop_f, i)), address(pop_f).and_then(|i| pointer(push_f, i))) {
+                (Some(lr), _) => (true, lr),
+                (None, Some(lr)) => (false, lr),
+                _ => return refuse(format!("bus {}: the key must be one side's row address and the other's link to it", b.name())),
+            };
+            // The link-row column (`copy_slot`) is filled on input copy bytes only (a run's
+            // `link_byte` counts up there and nowhere else): a pointer reading it must be active
+            // on copy bytes only.
+            let (ptr_side, ptr_active) = if addr_is_push { (qs, &qa) } else { (ps, &pa) };
+            if ptr_link_row && (ptr_side != IN || (0..1 << FLAGS).any(|f| ptr_active[f] && (f >> KIN_COPY) & 1 == 0)) {
+                return refuse(format!("bus {}: a link-row pointer must be active on input copy bytes only", b.name()));
             }
             if buses.iter().any(|x: &CopyRel| x.pop_side == qs && x.pop_aux == pop_aux) {
                 return refuse(format!("bus {}: auxiliary popped by two buses", b.name()));
             }
-            buses.push(CopyRel { push_side: ps, pop_side: qs, push_active: pa, pop_active: qa, pop_aux, keys });
+            buses.push(CopyRel { push_side: ps, pop_side: qs, push_active: pa, pop_active: qa, pop_aux, addr_is_push, ptr_link_row });
         }
 
         // Row classes: the projection of each row's gates onto `T` and its bound auxiliaries.
@@ -430,7 +527,7 @@ impl Relation {
                 })
             };
             let rows: Vec<[RowEq; 2]> = (0..1 << FLAGS).map(|f| [row_eq(f, false), row_eq(f, true)]).collect();
-            let bytes = (0..BYTE_CLASSES)
+            let bytes: Vec<ByteEq> = (0..BYTE_CLASSES)
                 .map(|class| {
                     let (flags, bits) = (class >> 8, class & 0xFF);
                     let eqs: [RowEq; 8] = core::array::from_fn(|k| rows[flags][(bits >> k) & 1]);
@@ -451,7 +548,48 @@ impl Relation {
                     ByteEq::Anchored { konst, aux }
                 })
                 .collect();
-            TableRel { bytes }
+            let runs: [RunEq; 1 << FLAGS] = core::array::from_fn(|f| {
+                let all = |e: &dyn Fn(usize, ByteEq) -> bool| (0..256).all(|v| e(v, bytes[f << 8 | v]));
+                let ByteEq::Anchored { aux, .. } = bytes[f << 8] else {
+                    return match bytes[f << 8] {
+                        e @ (ByteEq::Free | ByteEq::Unsat | ByteEq::Unsupported) if all(&|_, x| x == e) => match e {
+                            ByteEq::Free => RunEq::Free,
+                            ByteEq::Unsat => RunEq::Unsat,
+                            _ => RunEq::Unsupported,
+                        },
+                        _ => RunEq::PerByte,
+                    };
+                };
+                if all(&|v, x| x == ByteEq::Anchored { konst: v as u8, aux }) {
+                    RunEq::Bits { aux }
+                } else if all(&|_, x| x == ByteEq::Anchored { konst: 0, aux }) {
+                    RunEq::Zero { aux }
+                } else {
+                    RunEq::PerByte
+                }
+            });
+            let pop_of: [[u8; 8]; 1 << FLAGS] = core::array::from_fn(|f| {
+                core::array::from_fn(|a| {
+                    buses.iter().position(|b| b.pop_side == side && b.pop_aux == a && b.pop_active[f]).map_or(u8::MAX, |i| i as u8)
+                })
+            });
+            let addressed: [u8; 1 << FLAGS] = core::array::from_fn(|f| {
+                buses.iter().enumerate().fold(0u8, |m, (i, b)| {
+                    let on = if b.addr_is_push { b.push_side == side && b.push_active[f] } else { b.pop_side == side && b.pop_active[f] };
+                    m | ((on as u8) << i)
+                })
+            });
+            let action: [Action; 1 << FLAGS] = core::array::from_fn(|f| match runs[f] {
+                RunEq::Free => Action::Skip,
+                RunEq::Bits { aux: 0 } | RunEq::Zero { aux: 0 } => if side == IN { Action::Const } else { Action::Expect },
+                RunEq::Bits { aux } | RunEq::Zero { aux }
+                    if side == IN && (0..8).filter(|a| (aux >> a) & 1 == 1).all(|a| buses[pop_of[f][a] as usize].addr_is_push) =>
+                {
+                    Action::Linked
+                }
+                _ => Action::Slow,
+            });
+            TableRel { bytes, runs, pop_of, addressed, action }
         });
         let rel = Relation { pin: *d.pin(), tables, buses };
         for side in [IN, OUT] {
@@ -463,128 +601,393 @@ impl Relation {
     }
 
     /// The equations of `pub_` (permutations in order), each handed to `f`.
+    ///
+    /// Bus matching is pointer resolution: an active pointer run at bytes `c..c + n` of
+    /// permutation `p` with link `t` names the addressed rows `(t, r..r + n)` (`r = c`, or the
+    /// run's link row). Per addressed permutation, the named ranges must be disjoint and tile
+    /// exactly the bytes where the bus is active on the addressed side: that is the one-to-one
+    /// matching of push and pop keys.
     pub fn for_each_perm(&self, pub_: &WiringPub, mut f: impl FnMut(&PermInfo)) -> Result<usize, WiringError> {
-        let perms = pub_.kin.len();
-        if pub_.kout.len() != perms {
+        self.for_each_perm_mapped(pub_, |_| (), |info, ()| f(info))
+    }
+
+    /// [`Self::for_each_perm`], with `map` applied to each permutation's equations on the
+    /// worker that derived them (`f` receives both, in permutation order).
+    pub fn for_each_perm_mapped<T: Send>(
+        &self,
+        pub_: &WiringPub,
+        map: impl Fn(&PermInfo) -> T + Sync,
+        f: impl FnMut(&PermInfo, T),
+    ) -> Result<usize, WiringError> {
+        self.for_each_perm_split(pub_, MIN_PAR_PERMS, map, f)
+    }
+
+    /// [`Self::for_each_perm_mapped`] with at least `min_par` permutations per worker.
+    fn for_each_perm_split<T: Send>(
+        &self,
+        pub_: &WiringPub,
+        min_par: usize,
+        map: impl Fn(&PermInfo) -> T + Sync,
+        mut f: impl FnMut(&PermInfo, T),
+    ) -> Result<usize, WiringError> {
+        let perms = pub_.perms;
+        if pub_.kin.first.len() != perms + 1 || pub_.kout.first.len() != perms + 1 {
             return Err(WiringError::TableShape);
         }
-        let side_bytes = |side: usize| if side == IN { &pub_.kin } else { &pub_.kout };
-        // Buses pushing / popping on each side, by flags.
-        let mask = |push: bool, side: usize, flags: usize| -> u8 {
-            self.buses.iter().enumerate().fold(0u8, |m, (i, b)| {
-                let on = if push { b.push_side == side && b.push_active[flags] } else { b.pop_side == side && b.pop_active[flags] };
-                m | ((on as u8) << i)
+        let side_runs = |side: usize| if side == IN { &pub_.kin } else { &pub_.kout };
+        let bits_of = |r: &Run| -> &[u8] {
+            if r.bits == NO_BITS { &[] } else { &pub_.bits[r.bits as usize..r.bits as usize + r.len as usize] }
+        };
+        let lost = |b: &CopyRel, pointer: bool| {
+            // A pointer that names no active row, or an active row nobody names.
+            WiringError::Matching(match (b.addr_is_push, pointer) {
+                (true, true) | (false, false) => "a pop without a push",
+                _ => "a push without a pop",
             })
         };
-        let push_mask: [[u8; 1 << FLAGS]; 2] = [IN, OUT].map(|side| core::array::from_fn(|f| mask(true, side, f)));
-        let pop_mask: [[u8; 1 << FLAGS]; 2] = [IN, OUT].map(|side| core::array::from_fn(|f| mask(false, side, f)));
-        // Push index of every bus: key -> (source perm, source byte, matched).
-        let mut index: Vec<PushIndex> =
-            self.buses.iter().map(|_| HashMap::with_capacity_and_hasher(16 * perms, Default::default())).collect();
-        for side in [IN, OUT].into_iter().filter(|&side| push_mask[side].iter().any(|&m| m != 0)) {
-            for (p, bytes) in side_bytes(side).iter().enumerate() {
-                for (c, pb) in bytes.iter().enumerate() {
-                    let mut m = push_mask[side][pb.flags as usize];
-                    while m != 0 {
-                        let bi = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        let key = key_of(&self.buses[bi].keys, true, p, c, pb);
-                        if index[bi].insert(key, (p as u32, c as u8, false)).is_some() {
-                            return Err(WiringError::Matching("two pushes with one key"));
+
+        // Every pointer of every bus, bucketed by addressed permutation (counting sort).
+        #[derive(Clone, Copy, Default)]
+        struct Ptr {
+            row: u8,
+            len: u8,
+            src_byte: u8,
+            src_perm: u32,
+        }
+        let mut incoming: Vec<(Vec<u32>, Vec<Ptr>)> = Vec::with_capacity(self.buses.len());
+        for b in &self.buses {
+            let (ptr_side, active) = if b.addr_is_push { (b.pop_side, &b.pop_active) } else { (b.push_side, &b.push_active) };
+            let runs = side_runs(ptr_side);
+            let mut ptrs: Vec<(u32, Ptr)> = Vec::new();
+            for p in 0..perms {
+                for r in runs.of(p) {
+                    if !active[r.flags as usize] {
+                        continue;
+                    }
+                    let row = if b.ptr_link_row { r.link_byte } else { r.start };
+                    if r.link as usize >= perms || row as usize + r.len as usize > STATE_BYTES {
+                        return Err(lost(b, true));
+                    }
+                    ptrs.push((r.link, Ptr { row, len: r.len, src_byte: r.start, src_perm: p as u32 }));
+                }
+            }
+            let mut offs = vec![0u32; perms + 1];
+            for &(t, _) in &ptrs {
+                offs[t as usize + 1] += 1;
+            }
+            for t in 0..perms {
+                offs[t + 1] += offs[t];
+            }
+            let mut fill = offs.clone();
+            let mut sorted = vec![Ptr::default(); ptrs.len()];
+            for &(t, ptr) in &ptrs {
+                sorted[fill[t as usize] as usize] = ptr;
+                fill[t as usize] += 1;
+            }
+            incoming.push((offs, sorted));
+        }
+
+        let range = |start: usize, len: usize| -> [u64; 4] {
+            // Bits `start..start + len` of a 256-bit mask (`len >= 1`).
+            let ones = |n: usize| if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+            let below = |n: usize| -> [u64; 4] { core::array::from_fn(|w| ones(n.saturating_sub(64 * w).min(64))) };
+            let (a, b) = (below(start), below(start + len));
+            core::array::from_fn(|w| b[w] & !a[w])
+        };
+        let disjoint = |a: &[u64; 4], b: &[u64; 4]| a.iter().zip(b).all(|(x, y)| x & y == 0);
+        let one = |p: usize, src_of: &mut [[(u32, u8); STATE_BYTES]]| -> Result<PermInfo, WiringError> {
+            let mut covered = [[0u64; 4]; MAX_BUSES];
+            let mut active = [[0u64; 4]; MAX_BUSES];
+            for (bi, b) in self.buses.iter().enumerate() {
+                let (offs, ptrs) = &incoming[bi];
+                covered[bi] = [0; 4];
+                active[bi] = [0; 4];
+                for ptr in &ptrs[offs[p] as usize..offs[p + 1] as usize] {
+                    let m = range(ptr.row as usize, ptr.len as usize);
+                    if !disjoint(&covered[bi], &m) {
+                        return Err(WiringError::Matching(if b.addr_is_push { "two pops with one key" } else { "two pushes with one key" }));
+                    }
+                    for (c, x) in covered[bi].iter_mut().zip(m) {
+                        *c |= x;
+                    }
+                    if !b.addr_is_push {
+                        for i in 0..ptr.len as usize {
+                            src_of[bi][ptr.row as usize + i] = (ptr.src_perm, ptr.src_byte.wrapping_add(i as u8));
                         }
                     }
                 }
             }
-        }
-        let mut matched = 0usize;
-        // Sources of the bound auxiliaries of one byte: `(aux, source side, perm, byte)`.
-        let mut bound = [(0usize, 0usize, 0u32, 0u8); MAX_BUSES];
-        for p in 0..perms {
             let mut info = PermInfo { perm: p as u32, chain: false, masks: [0; LANES], consts: [0; STATE_BYTES], copies: Vec::new(), expect: None };
             let mut chain: Option<bool> = None;
-            let mut lane_copy: [Option<(u32, u8)>; LANES] = [None; LANES];
+            // Lanes receiving a digest copy (bit per lane), their source and copied bytes; read
+            // only where the bit is set.
+            let mut copy_lanes = 0u32;
+            let mut lane_copy = [(0u32, 0u8); LANES];
             let mut lane_copied = [0u8; LANES];
+            // Anchored input bytes of the range paths, as a 256-bit mask.
+            let mut anchored = [0u64; 4];
             for side in [IN, OUT] {
                 let t = &self.tables[side];
                 let mut out_anchored = 0u32;
-                for (c, pb) in side_bytes(side)[p].iter().enumerate() {
-                    let mut nb = 0;
-                    let mut m = pop_mask[side][pb.flags as usize];
-                    while m != 0 {
-                        let bi = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        let b = &self.buses[bi];
-                        let key = key_of(&b.keys, false, p, c, pb);
-                        let Some(src) = index[bi].get_mut(&key) else { return Err(WiringError::Matching("a pop without a push")) };
-                        if src.2 {
-                            return Err(WiringError::Matching("two pops with one key"));
-                        }
-                        src.2 = true;
-                        matched += 1;
-                        bound[nb] = (b.pop_aux, b.push_side, src.0, src.1);
-                        nb += 1;
+                let mut end = 0usize;
+                for r in side_runs(side).of(p) {
+                    let (start, len) = (r.start as usize, r.len as usize);
+                    if start < end || len == 0 || start + len > STATE_BYTES {
+                        return Err(WiringError::TableShape);
                     }
-                    let bound = &bound[..nb];
-                    let (konst, aux) = match t.bytes[(pb.flags as usize) << 8 | pb.bits as usize] {
-                        ByteEq::Free => continue,
-                        ByteEq::Unsat => return Err(WiringError::Rejected("statement: unsatisfiable row")),
-                        ByteEq::Unsupported => return Err(WiringError::Descriptor("a row class the wiring layout cannot express".into())),
-                        ByteEq::Anchored { konst, aux } => (konst, aux),
-                    };
-                    if side == OUT {
-                        if aux != 0 || c >= DIGEST_BYTES {
-                            return Err(WiringError::Descriptor("output anchors outside an expected digest".into()));
-                        }
-                        out_anchored |= 1 << c;
-                        info.expect.get_or_insert([0; DIGEST_BYTES])[c] = konst;
+                    end = start + len;
+                    let fl = r.flags as usize;
+                    let act = t.action[fl];
+                    if act == Action::Skip && t.addressed[fl] == 0 {
                         continue;
                     }
-                    info.masks[c / 8] |= 1 << (c % 8);
-                    info.consts[c] = konst;
-                    let mut byte_chain = false;
-                    let mut copy: Option<(u32, u8)> = None;
-                    for &(_, src_side, q, sc) in bound.iter().filter(|x| (aux >> x.0) & 1 == 1) {
-                        if src_side != OUT {
-                            return Err(WiringError::Descriptor("a bound auxiliary reads an input bit".into()));
-                        }
-                        if p > 0 && q as usize == p - 1 && sc as usize == c {
-                            byte_chain = !byte_chain;
-                        } else if copy.replace((q, sc)).is_some() {
-                            return Err(WiringError::Descriptor("two copies into one byte".into()));
+                    let run_mask = range(start, len);
+                    let mut am = t.addressed[fl];
+                    while am != 0 {
+                        let bi = am.trailing_zeros() as usize;
+                        am &= am - 1;
+                        for (a, x) in active[bi].iter_mut().zip(run_mask) {
+                            *a |= x;
                         }
                     }
-                    if *chain.get_or_insert(byte_chain) != byte_chain {
-                        return Err(WiringError::Descriptor("continuation on some anchored bytes of a state only".into()));
+                    let bits = bits_of(r);
+                    if act == Action::Skip {
+                        continue;
                     }
-                    if let Some((q, sc)) = copy {
-                        let lane = c / 8;
-                        let src = (q, sc / 8);
-                        if (sc as usize) >= DIGEST_BYTES || sc % 8 != (c % 8) as u8 || lane_copy[lane].is_some_and(|x| x != src) {
-                            return Err(WiringError::Descriptor("a digest copy that is not lane aligned".into()));
+                    // Input runs anchored to constants only: by range.
+                    if act == Action::Const {
+                        if *chain.get_or_insert(false) {
+                            return Err(WiringError::Descriptor("continuation on some anchored bytes of a state only".into()));
                         }
-                        lane_copy[lane] = Some(src);
-                        lane_copied[lane] |= 1 << (c % 8);
+                        match t.runs[fl] {
+                            RunEq::Bits { .. } if !bits.is_empty() => info.consts[start..end].copy_from_slice(bits),
+                            _ => info.consts[start..end].fill(0),
+                        }
+                        for (a, x) in anchored.iter_mut().zip(run_mask) {
+                            *a |= x;
+                        }
+                        continue;
+                    }
+                    // Output runs anchored to constants (an expected digest): by range.
+                    if act == Action::Expect {
+                        if end > DIGEST_BYTES {
+                            return Err(WiringError::Descriptor("output anchors outside an expected digest".into()));
+                        }
+                        out_anchored |= ((1u32 << len) - 1) << start;
+                        let e = info.expect.get_or_insert([0; DIGEST_BYTES]);
+                        match t.runs[fl] {
+                            RunEq::Bits { .. } if !bits.is_empty() => e[start..end].copy_from_slice(bits),
+                            _ => e[start..end].fill(0),
+                        }
+                        continue;
+                    }
+                    // Input runs whose every byte is anchored the same way, with auxiliaries bound
+                    // only through the run's own link (pointer-side pops): by range, with the same
+                    // checks as the byte loop below.
+                    if act == Action::Linked
+                        && let RunEq::Bits { aux } | RunEq::Zero { aux } = t.runs[fl]
+                    {
+                        let mut run_chain = false;
+                        let mut copy: Option<(u32, usize)> = None;
+                        let mut am = aux;
+                        while am != 0 {
+                            let a = am.trailing_zeros() as usize;
+                            am &= am - 1;
+                            let b = &self.buses[t.pop_of[fl][a] as usize];
+                            if b.push_side != OUT {
+                                return Err(WiringError::Descriptor("a bound auxiliary reads an input bit".into()));
+                            }
+                            let sc0 = if b.ptr_link_row { r.link_byte as usize } else { start };
+                            if p > 0 && r.link as usize == p - 1 && sc0 == start {
+                                run_chain = !run_chain;
+                            } else if copy.replace((r.link, sc0)).is_some() {
+                                return Err(WiringError::Descriptor("two copies into one byte".into()));
+                            }
+                        }
+                        if *chain.get_or_insert(run_chain) != run_chain {
+                            return Err(WiringError::Descriptor("continuation on some anchored bytes of a state only".into()));
+                        }
+                        match t.runs[fl] {
+                            RunEq::Bits { .. } if !bits.is_empty() => info.consts[start..end].copy_from_slice(bits),
+                            _ => info.consts[start..end].fill(0),
+                        }
+                        for (a, x) in anchored.iter_mut().zip(run_mask) {
+                            *a |= x;
+                        }
+                        if let Some((q, sc0)) = copy {
+                            if sc0 + len > DIGEST_BYTES || sc0 % 8 != start % 8 {
+                                return Err(WiringError::Descriptor("a digest copy that is not lane aligned".into()));
+                            }
+                            // `sc0 = start mod 8`, so each destination lane reads one source lane.
+                            let mut c = start;
+                            while c < end {
+                                let lane = c / 8;
+                                let hi = end.min(8 * lane + 8);
+                                let src = (q, ((sc0 + c - start) / 8) as u8);
+                                if copy_lanes >> lane & 1 == 1 {
+                                    if lane_copy[lane] != src {
+                                        return Err(WiringError::Descriptor("a digest copy that is not lane aligned".into()));
+                                    }
+                                } else {
+                                    copy_lanes |= 1 << lane;
+                                    lane_copy[lane] = src;
+                                }
+                                let mut m = [0u8; LANES];
+                                set_bytes(&mut m, c, hi);
+                                lane_copied[lane] |= m[lane];
+                                c = hi;
+                            }
+                        }
+                        continue;
+                    }
+                    let konst_of: &dyn Fn(usize) -> Result<Option<(u8, u8)>, WiringError> = match t.runs[fl] {
+                        RunEq::Free => continue,
+                        RunEq::Unsat => return Err(WiringError::Rejected("statement: unsatisfiable row")),
+                        RunEq::Unsupported => return Err(WiringError::Descriptor("a row class the wiring layout cannot express".into())),
+                        RunEq::Bits { aux } => &move |i| Ok(Some((bits.get(i).copied().unwrap_or(0), aux))),
+                        RunEq::Zero { aux } => &move |_| Ok(Some((0, aux))),
+                        RunEq::PerByte => &|i| match t.bytes[fl << 8 | bits.get(i).copied().unwrap_or(0) as usize] {
+                            ByteEq::Free => Ok(None),
+                            ByteEq::Unsat => Err(WiringError::Rejected("statement: unsatisfiable row")),
+                            ByteEq::Unsupported => Err(WiringError::Descriptor("a row class the wiring layout cannot express".into())),
+                            ByteEq::Anchored { konst, aux } => Ok(Some((konst, aux))),
+                        },
+                    };
+                    for i in 0..len {
+                        let c = start + i;
+                        let Some((konst, aux)) = konst_of(i)? else { continue };
+                        if side == OUT {
+                            if aux != 0 || c >= DIGEST_BYTES {
+                                return Err(WiringError::Descriptor("output anchors outside an expected digest".into()));
+                            }
+                            out_anchored |= 1 << c;
+                            info.expect.get_or_insert([0; DIGEST_BYTES])[c] = konst;
+                            continue;
+                        }
+                        info.masks[c / 8] |= 1 << (c % 8);
+                        info.consts[c] = konst;
+                        let mut byte_chain = false;
+                        let mut copy: Option<(u32, u8)> = None;
+                        let mut am = aux;
+                        while am != 0 {
+                            let a = am.trailing_zeros() as usize;
+                            am &= am - 1;
+                            let bi = t.pop_of[fl][a] as usize;
+                            let b = &self.buses[bi];
+                            if b.push_side != OUT {
+                                return Err(WiringError::Descriptor("a bound auxiliary reads an input bit".into()));
+                            }
+                            let (q, sc) = if b.addr_is_push {
+                                (r.link, if b.ptr_link_row { r.link_byte.wrapping_add(i as u8) } else { c as u8 })
+                            } else if (covered[bi][c / 64] >> (c % 64)) & 1 == 1 {
+                                src_of[bi][c]
+                            } else {
+                                return Err(WiringError::Matching("a pop without a push"));
+                            };
+                            if p > 0 && q as usize == p - 1 && sc as usize == c {
+                                byte_chain = !byte_chain;
+                            } else if copy.replace((q, sc)).is_some() {
+                                return Err(WiringError::Descriptor("two copies into one byte".into()));
+                            }
+                        }
+                        if *chain.get_or_insert(byte_chain) != byte_chain {
+                            return Err(WiringError::Descriptor("continuation on some anchored bytes of a state only".into()));
+                        }
+                        if let Some((q, sc)) = copy {
+                            let lane = c / 8;
+                            let src = (q, sc / 8);
+                            if (sc as usize) >= DIGEST_BYTES || sc % 8 != (c % 8) as u8 || (copy_lanes >> lane & 1 == 1 && lane_copy[lane] != src) {
+                                return Err(WiringError::Descriptor("a digest copy that is not lane aligned".into()));
+                            }
+                            if copy_lanes >> lane & 1 == 0 {
+                                copy_lanes |= 1 << lane;
+                                lane_copy[lane] = src;
+                            }
+                            lane_copied[lane] |= 1 << (c % 8);
+                        }
                     }
                 }
                 if side == OUT && out_anchored != 0 && out_anchored != (1 << DIGEST_BYTES) - 1 {
                     return Err(WiringError::Descriptor("an expected digest that is not 16 whole bytes".into()));
                 }
             }
-            for lane in 0..LANES {
-                if let Some((q, l)) = lane_copy[lane] {
-                    if lane_copied[lane] != 0xFF {
-                        return Err(WiringError::Descriptor("a digest copy that is not a whole lane".into()));
-                    }
-                    info.copies.push((lane as u8, q, l));
+            for (bi, b) in self.buses.iter().enumerate() {
+                if covered[bi] != active[bi] {
+                    // A named row that is not active, or an active row nobody names.
+                    let named_inactive = covered[bi].iter().zip(&active[bi]).any(|(c, a)| c & !a != 0);
+                    return Err(lost(b, named_inactive));
                 }
             }
+            let mut le = [0u8; 32];
+            for (w, &x) in anchored.iter().enumerate() {
+                le[8 * w..8 * w + 8].copy_from_slice(&x.to_le_bytes());
+            }
+            for (m, &x) in info.masks.iter_mut().zip(&le) {
+                *m |= x;
+            }
+            let mut cl = copy_lanes;
+            while cl != 0 {
+                let lane = cl.trailing_zeros() as usize;
+                cl &= cl - 1;
+                if lane_copied[lane] != 0xFF {
+                    return Err(WiringError::Descriptor("a digest copy that is not a whole lane".into()));
+                }
+                let (q, l) = lane_copy[lane];
+                info.copies.push((lane as u8, q, l));
+            }
             info.chain = chain.unwrap_or(false);
-            f(&info);
+            Ok(info)
+        };
+        // Permutations are independent given the pointer buckets: in parallel for large
+        // statements, handed to `f` in order. The first error in permutation order is returned.
+        let workers = par::threads().min(perms / min_par.max(1)).max(1);
+        if workers == 1 {
+            let mut src_of = vec![[(0u32, 0u8); STATE_BYTES]; self.buses.len()];
+            for p in 0..perms {
+                let info = one(p, &mut src_of)?;
+                let t = map(&info);
+                f(&info, t);
+            }
+            return Ok(perms);
         }
-        if matched != index.iter().map(HashMap::len).sum::<usize>() {
-            return Err(WiringError::Matching("a push without a pop"));
+        let per = perms.div_ceil(workers);
+        let (one, map) = (&one, &map);
+        let parts: Vec<Result<Vec<(PermInfo, T)>, WiringError>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|w| {
+                    s.spawn(move || {
+                        let mut src_of = vec![[(0u32, 0u8); STATE_BYTES]; self.buses.len()];
+                        let range = w * per..((w + 1) * per).min(perms);
+                        let mut out = Vec::with_capacity(range.len());
+                        for p in range {
+                            let info = one(p, &mut src_of)?;
+                            let t = map(&info);
+                            out.push((info, t));
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("wiring worker panicked")).collect()
+        });
+        for part in parts {
+            for (info, t) in part? {
+                f(&info, t);
+            }
         }
         Ok(perms)
+    }
+}
+
+/// Set the bits of bytes `start..end` in the per-lane byte masks.
+#[inline]
+fn set_bytes(masks: &mut [u8; LANES], start: usize, end: usize) {
+    let mut c = start;
+    while c < end {
+        let lane = c / 8;
+        let hi = end.min(8 * lane + 8);
+        masks[lane] |= ((0xFFu16 << (c - 8 * lane)) & (0xFFu16 >> (8 * lane + 8 - hi))) as u8;
+        c = hi;
     }
 }
 
@@ -619,34 +1022,27 @@ fn project(proj: u64, n: usize) -> Option<Option<(bool, u8)>> {
     }
 }
 
-/// Push key -> `(source perm, source byte, matched)`.
-type PushIndex = HashMap<u128, (u32, u8, bool), BuildHasherDefault<KeyHasher>>;
-
-/// A multiplicative hasher for the packed `u128` bus keys.
-#[derive(Default)]
-struct KeyHasher(u64);
-
-impl Hasher for KeyHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-        }
-    }
-
-    fn write_u128(&mut self, v: u128) {
-        let x = (v as u64) ^ ((v >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.0 = (x ^ (x >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        self.0 ^= self.0 >> 32;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The parallel pass hands `f` exactly the serial pass's equations, in order.
+    #[test]
+    fn parallel_and_serial_passes_agree() {
+        let rel = Relation::from_descriptor(super::super::wots_merkle_descriptor()).unwrap();
+        let calls = super::super::tests::many_xmss_calls(16);
+        let columns = super::super::public_columns(&calls, 2048).unwrap();
+        let collect = |min_par: usize| {
+            let mut out = Vec::new();
+            rel.for_each_perm_split(&columns, min_par, |info| info.consts.iter().map(|&v| v as u64).sum::<u64>(), |info, s| out.push((info.clone(), s)))
+                .unwrap();
+            out
+        };
+        let serial = collect(usize::MAX);
+        assert!(columns.perms >= 4 * 64 && par::threads() >= 1);
+        assert_eq!(collect(64), serial);
+        assert_eq!(collect(1), serial);
+    }
 
     /// The interpreter's row classes of the pinned descriptor are the projections of the Lean
     /// row relations `wiringKinRow_iff` / `wiringKoutRow_iff` onto the boundary bit and the bound
