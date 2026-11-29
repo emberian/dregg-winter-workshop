@@ -20,7 +20,7 @@ use crate::limb_gemm::{gemm_at_w, split_limbs_transposed};
 use crate::par::{par_chunks_mut, par_map};
 use crate::proof_freivalds::{signed_operand_digest, weight_digest_i8, Settled, SettledRelation, SettlementMismatch};
 use crate::subring_ct_pt::{
-    assert_dec_noise_budget, dec_mask_seed, inv_delta_p61, joint_round_entry, offset_share0, DELTA_PT6,
+    assert_dec_noise_budget, dec_mask_seed, dec_worstcase_ok, JointRoundParams,
     PRIMES6_PT, Q_PT6,
 };
 use crate::xof::{ds, BatchCounter, Digest, SeedSource, Ts};
@@ -107,6 +107,19 @@ impl CompactMlweKey {
         t_tok: usize,
         seeds: &SeedSource,
     ) -> Result<CompactMlweActCt, SampleCapExceeded> {
+        self.encrypt_3custodian_shares_with(m_shares, t_tok, seeds, &JointRoundParams::pt6())
+    }
+
+    /// [`Self::encrypt_3custodian_shares`] with message scale `jr.delta()`; decrypt with the same `jr`.
+    pub fn encrypt_3custodian_shares_with(
+        &self,
+        m_shares: &[[i64; 3]],
+        t_tok: usize,
+        seeds: &SeedSource,
+        jr: &JointRoundParams,
+    ) -> Result<CompactMlweActCt, SampleCapExceeded> {
+        assert_eq!(jr.q, Q_PT6);
+        let delta = jr.delta() as i128;
         let k = self.k;
         assert_eq!(m_shares.len(), t_tok * k);
         let req = t_tok as u64;
@@ -126,7 +139,7 @@ impl CompactMlweKey {
                 let mut ste = noise_stream(&seed_e[p], p, &seed_a, batch, t);
                 for (col, dst) in b_row.iter_mut().enumerate() {
                     let e_p = sample_noise(&mut ste);
-                    let msg_p = (m_shares[t * k + col][p] as i128) * (DELTA_PT6 as i128);
+                    let msg_p = (m_shares[t * k + col][p] as i128) * delta;
                     let part = BQ.reduce_i128(limb_combine(&as_p[p], t_tok, k, t, col) + msg_p + e_p as i128);
                     let sum = *dst + part;
                     *dst = if sum >= Q_PT6 { sum - Q_PT6 } else { sum };
@@ -297,10 +310,26 @@ impl CompactMlweActCt {
         n: usize,
         seeds: &SeedSource,
     ) -> Result<Vec<[u64; 3]>, SettlementMismatch> {
+        self.distributed_decrypt_active_rows_3pc_with(hints, settled, n, seeds, &JointRoundParams::pt6())
+    }
+
+    /// [`Self::distributed_decrypt_active_rows_3pc`] for a ciphertext encrypted with scale `jr.delta()`; exact for
+    /// every noise draw and dealer pad when `dec_worstcase_ok(K, jr.delta_bits)`, otherwise statistically guarded.
+    pub fn distributed_decrypt_active_rows_3pc_with(
+        &self,
+        hints: &[CompactWeightHint; 3],
+        settled: &Settled<Vec<i128>>,
+        n: usize,
+        seeds: &SeedSource,
+        jr: &JointRoundParams,
+    ) -> Result<Vec<[u64; 3]>, SettlementMismatch> {
         self.check_settled(settled, hints, n)?;
         let active_len = self.t_tok * n;
-        assert_dec_noise_budget(self.k, active_len);
-        let inv_delta = inv_delta_p61();
+        assert_eq!(jr.q, Q_PT6);
+        if !dec_worstcase_ok(self.k, jr.delta_bits) {
+            assert_eq!(jr.delta_bits, 20, "statistical guard is calibrated for Delta = 2^20");
+            assert_dec_noise_budget(self.k, active_len);
+        }
         let mask_seed = dec_mask_seed(seeds, b"cmlwe/dec-mask", &self.seed_a, self.batch);
 
         // `|Y| <= K * (Q_PT6 - 1) / 2 * 127 < 2^96`, inside the Barrett input range.
@@ -333,8 +362,8 @@ impl CompactMlweActCt {
             let mut stp = hp.reader();
             for (off, dst) in chunk.iter_mut().enumerate() {
                 let idx = start + off;
-                let u_arr = [offset_share0((y_q[idx] + neg_au[0][idx]) % Q_PT6), neg_au[1][idx], neg_au[2][idx]];
-                *dst = joint_round_entry(idx, u_arr, &mut stq, &mut stp, inv_delta);
+                let u_arr = [jr.offset_share0((y_q[idx] + neg_au[0][idx]) % Q_PT6), neg_au[1][idx], neg_au[2][idx]];
+                *dst = jr.round_entry(idx, u_arr, &mut stq, &mut stp);
             }
         });
         Ok(out)
@@ -344,6 +373,40 @@ impl CompactMlweActCt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// End to end at `K = 3584` under `JointRoundParams::worstcase_3c` (`Delta = 2^23`): 3-custodian encryption,
+    /// the exact product settled, hints, and the distributed decryption return every message, including both
+    /// window edges. Tooth: the same ciphertext decrypted with the `Delta = 2^20` parameters does not.
+    #[test]
+    fn worstcase_delta_round_trip_at_k3584() {
+        use crate::proof_freivalds::settle_integer_gemm;
+        use hfhss_benches::{add_p61, P61};
+        let (t_tok, k, n) = (4usize, 3584usize, 2usize);
+        let seeds = SeedSource::FixedForBenchmark(b"cmlwe-wc-round-trip");
+        let key = CompactMlweKey::keygen_3custodian(k, &seeds);
+        let jr = JointRoundParams::worstcase_3c(k);
+        assert_eq!(jr.delta_bits, 23);
+        let edges = [jr.msg_min(), jr.msg_max(), -1, 0];
+        let x: Vec<i64> = (0..t_tok * k).map(|idx| if idx % k == 0 { edges[idx / k] } else { ((idx * 7919) % 401) as i64 - 200 }).collect();
+        let w: Vec<i8> = (0..k * n).map(|idx| if idx % n == 0 { (idx / n == 0) as i8 } else if idx / n == 0 { 0 } else { ((idx * 13) % 7) as i8 - 3 }).collect();
+        let want: Vec<i64> = (0..t_tok * n).map(|o| (0..k).map(|c| x[(o / n) * k + c] * w[c * n + o % n] as i64).sum()).collect();
+        assert!(want.iter().all(|&m| m >= jr.msg_min() && m <= jr.msg_max()));
+        let shares: Vec<[i64; 3]> = x.iter().enumerate().map(|(i, &v)| {
+            let (a, b) = (((i as i64) * 0x1234_5679) % (1 << 40), ((i as i64) * 0x0fed_cba9) % (1 << 40));
+            [a, b, v - a - b]
+        }).collect();
+        let ct = key.encrypt_3custodian_shares_with(&shares, t_tok, &seeds, &jr).expect("within sample cap");
+        let a = ct.centered_padded(t_tok);
+        let prod: Vec<i128> = (0..t_tok * n).map(|o| (0..k).map(|c| a[(o / n) * k + c] as i128 * w[c * n + o % n] as i128).sum()).collect();
+        let settled = settle_integer_gemm(&a, &w, &prod, t_tok, k, n, Q_PT6 / 2, &[9u8; 32]).expect("honest product settles");
+        let hints = CompactWeightHint::precompute_3custodian(&key, &w, k, n);
+        let fp = |m: i64| if m < 0 { P61 - (-m) as u64 } else { m as u64 };
+        let rec = |o: Vec<[u64; 3]>| -> Vec<u64> { o.iter().map(|s| add_p61(add_p61(s[0], s[1]), s[2])).collect() };
+        let got = rec(ct.distributed_decrypt_active_rows_3pc_with(&hints, &settled, n, &seeds, &jr).expect("own token"));
+        assert_eq!(got, want.iter().map(|&m| fp(m)).collect::<Vec<_>>());
+        let got20 = rec(ct.distributed_decrypt_active_rows_3pc_with(&hints, &settled, n, &seeds, &JointRoundParams::pt6()).expect("own token"));
+        assert_ne!(got20, got);
+    }
 
     #[test]
     fn d_lwe_and_sample_cap_pinned_to_security_estimate() {
