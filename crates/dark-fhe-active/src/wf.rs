@@ -198,6 +198,13 @@ fn key_share_integers(a_key: &[u64], s: &[i8], e: &[i8], k: usize) -> Vec<i64> {
     out
 }
 
+/// Integer quotients of `A_c S + E + spike * [entry == at]` by `Q5`, as a deviating prover needs them.
+pub fn quotients(a_key: &[u64], s: &[i8], e: &[i8], k: usize, at: usize, spike: i64) -> Vec<i64> {
+    let mut ints = key_share_integers(a_key, s, e, k);
+    ints[at] += spike;
+    ints.iter().map(|&v| (v - zq::from_i64(v) as i64) / Q5 as i64).collect()
+}
+
 fn balanced_digits(mut z: i64) -> [i8; QUOT_DIGITS] {
     let mut out = [0i8; QUOT_DIGITS];
     for d in out.iter_mut() {
