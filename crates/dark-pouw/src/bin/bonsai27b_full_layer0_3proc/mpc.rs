@@ -51,8 +51,8 @@ mod dealerfree;
 #[path = "vgates.rs"]
 mod vgates;
 pub(crate) use vgates::interp_coeffs;
-#[path = "rerand.rs"]
-mod rerand;
+#[path = "pcgcorr.rs"]
+mod pcgcorr;
 #[path = "coheld5.rs"]
 pub mod coheld5;
 
@@ -179,6 +179,8 @@ pub struct Party {
     pub dealer_free: bool,
     /// Preprocessed spline calls, consumed in schedule order.
     pre_spline: std::collections::VecDeque<dealerfree::PreSpline>,
+    /// PCG state for dealer-free product correlations (built on first use).
+    pcg: Option<pcgcorr::Pcg>,
     /// Wall-clock spent in dealer-free correlation generation (ms).
     pub dkg_ms: f64,
     /// Malicious-custodian test: deviate once at the first opportunity of this step class.
@@ -215,6 +217,7 @@ impl Party {
             tamper_onehot: false,
             dealer_free: false,
             pre_spline: std::collections::VecDeque::new(),
+            pcg: None,
             dkg_ms: 0.0,
             tamper: None,
             tamper_fired: false,
@@ -584,6 +587,22 @@ impl Party {
         assert_eq!(map.len(), n);
         let (c, d, a, b) = self.begin(None);
         let me = self.id;
+        // Dealer-free: the correlation comes from the PCG; `d` only hands over its input shares below.
+        let pcg = if self.dealer_free {
+            let f = |x: &[u64], y: &[u64]| -> Vec<u64> { (0..x.len()).map(|i| fp61_mul(x[i], y[map[i] as usize])).collect() };
+            let specs = [pcgcorr::ProdSpec { nx: n, nz: n, mac: true, f: &f }, pcgcorr::ProdSpec { nx: n, nz: n, mac: false, f: &f }];
+            self.pcg_corr(c, d, Some(m), &specs)
+        } else {
+            None
+        };
+        if me == d && self.dealer_free {
+            let mut msg = enc_u64(&x.v);
+            msg.extend(enc_u64(&x.m));
+            msg.extend(enc_u64(&y.v));
+            msg.extend(enc_u64(&y.m));
+            self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
+            return Au::zeros(n);
+        }
         if me == d {
             let mut sa = self.ps(a, "mul/a", c);
             let mut sb = self.ps(b, "mul/b", c);
@@ -622,31 +641,27 @@ impl Party {
         }
         let lead = me == a;
         let other = if lead { b } else { a };
-        let mut s = self.ps(d, if lead { "mul/a" } else { "mul/b" }, c);
-        let (al, be) = (s.fps(n), s.fps(m));
-        let mut s2 = self.ps(d, "mul/s", c);
-        let a2 = s2.fps(n);
-        let (ga, ua, ub, ug, g2) = if lead {
-            let ga = s.fps(n);
-            let g2 = s2.fps(n);
-            let mut mu = self.ps(d, "mul/mac", c);
-            (ga, mu.fps(n), mu.fps(m), mu.fps(n), g2)
+        let (al, be, ga, a2, g2, mal, mbe, mga) = if let Some(pc) = pcg {
+            let [p0, p1]: [pcgcorr::PairProd; 2] = pc.prods.try_into().ok().expect("two products");
+            (p0.x, pc.y, p0.z, p1.x, p1.z, p0.mx, pc.my, p0.mz)
         } else {
-            let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
-            assert_eq!(v.len(), 4 * n + m);
-            (v[..n].to_vec(), v[n..2 * n].to_vec(), v[2 * n..2 * n + m].to_vec(), v[2 * n + m..3 * n + m].to_vec(), v[3 * n + m..].to_vec())
+            let mut s = self.ps(d, if lead { "mul/a" } else { "mul/b" }, c);
+            let (al, be) = (s.fps(n), s.fps(m));
+            let mut s2 = self.ps(d, "mul/s", c);
+            let a2 = s2.fps(n);
+            let (ga, ua, ub, ug, g2) = if lead {
+                let ga = s.fps(n);
+                let g2 = s2.fps(n);
+                let mut mu = self.ps(d, "mul/mac", c);
+                (ga, mu.fps(n), mu.fps(m), mu.fps(n), g2)
+            } else {
+                let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+                assert_eq!(v.len(), 4 * n + m);
+                (v[..n].to_vec(), v[n..2 * n].to_vec(), v[2 * n..2 * n + m].to_vec(), v[2 * n + m..3 * n + m].to_vec(), v[3 * n + m..].to_vec())
+            };
+            let (mal, mbe, mga) = (self.mac_of(d, &ua, &al), self.mac_of(d, &ub, &be), self.mac_of(d, &ug, &ga));
+            (al, be, ga, a2, g2, mal, mbe, mga)
         };
-        let (mal, mbe, mga) = (self.mac_of(d, &ua, &al), self.mac_of(d, &ub, &be), self.mac_of(d, &ug, &ga));
-        let (mut al, mut be, mut ga, mut a2, mut g2, mut mal, mut mbe, mut mga) = (al, be, ga, a2, g2, mal, mbe, mga);
-        if self.dealer_free {
-            let f = |x: &[u64], y: &[u64]| -> Vec<u64> { (0..x.len()).map(|i| fp61_mul(x[i], y[map[i] as usize])).collect() };
-            let (sx, ty, sx2) = (self.pair_offsets(c, other, "mul/x", n), self.pair_offsets(c, other, "mul/y", m), self.pair_offsets(c, other, "mul/x2", n));
-            let (al0, be0, mal0, mbe0) = (al.clone(), be.clone(), mal.clone(), mbe.clone());
-            self.shift_product(d, &f, &al0, &mal0, &be0, &mbe0, &sx, &ty, &mut ga, &mut mga);
-            self.shift_sacrifice(d, &f, &mut a2, &be0, &sx2, &ty, &mut g2);
-            self.shift_value(d, &mut al, &mut mal, &sx);
-            self.shift_value(d, &mut be, &mut mbe, &ty);
-        }
         let (mut xv, mut xm, mut yv, mut ym) = (x.v.clone(), x.m.clone(), y.v.clone(), y.m.clone());
         if lead {
             let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
@@ -715,6 +730,20 @@ impl Party {
         let n = x.len();
         let (c, d, a, b) = self.begin(None);
         let me = self.id;
+        // Dealer-free: (alpha, alpha^2) and the sacrifice pair (alpha', alpha' alpha) from the PCG (Y = X).
+        let pcg = if self.dealer_free {
+            let f = |x: &[u64], y: &[u64]| -> Vec<u64> { x.iter().zip(y).map(|(&u, &v)| fp61_mul(u, v)).collect() };
+            let specs = [pcgcorr::ProdSpec { nx: n, nz: n, mac: true, f: &f }, pcgcorr::ProdSpec { nx: n, nz: n, mac: false, f: &f }];
+            self.pcg_corr(c, d, None, &specs)
+        } else {
+            None
+        };
+        if me == d && self.dealer_free {
+            let mut msg = enc_u64(&x.v);
+            msg.extend(enc_u64(&x.m));
+            self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
+            return Au::zeros(n);
+        }
         if me == d {
             let mut sa = self.ps(a, "sq/a", c);
             let mut sb = self.ps(b, "sq/b", c);
@@ -742,30 +771,27 @@ impl Party {
         }
         let lead = me == a;
         let other = if lead { b } else { a };
-        let mut s = self.ps(d, if lead { "sq/a" } else { "sq/b" }, c);
-        let al = s.fps(n);
-        let mut s2 = self.ps(d, "sq/s", c);
-        let a2 = s2.fps(n);
-        let (qs, ua, uq, w) = if lead {
-            let q = s.fps(n);
-            let w = s2.fps(n);
-            let mut mu = self.ps(d, "sq/mac", c);
-            (q, mu.fps(n), mu.fps(n), w)
+        let (al, a2, qs, w, mal, mq) = if let Some(pc) = pcg {
+            let [p0, p1]: [pcgcorr::PairProd; 2] = pc.prods.try_into().ok().expect("two products");
+            (p0.x, p1.x, p0.z, p1.z, p0.mx, p0.mz)
         } else {
-            let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
-            assert_eq!(v.len(), 4 * n);
-            (v[..n].to_vec(), v[n..2 * n].to_vec(), v[2 * n..3 * n].to_vec(), v[3 * n..].to_vec())
+            let mut s = self.ps(d, if lead { "sq/a" } else { "sq/b" }, c);
+            let al = s.fps(n);
+            let mut s2 = self.ps(d, "sq/s", c);
+            let a2 = s2.fps(n);
+            let (qs, ua, uq, w) = if lead {
+                let q = s.fps(n);
+                let w = s2.fps(n);
+                let mut mu = self.ps(d, "sq/mac", c);
+                (q, mu.fps(n), mu.fps(n), w)
+            } else {
+                let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+                assert_eq!(v.len(), 4 * n);
+                (v[..n].to_vec(), v[n..2 * n].to_vec(), v[2 * n..3 * n].to_vec(), v[3 * n..].to_vec())
+            };
+            let (mal, mq) = (self.mac_of(d, &ua, &al), self.mac_of(d, &uq, &qs));
+            (al, a2, qs, w, mal, mq)
         };
-        let (mal, mq) = (self.mac_of(d, &ua, &al), self.mac_of(d, &uq, &qs));
-        let (mut al, mut a2, mut qs, mut w, mut mal, mut mq) = (al, a2, qs, w, mal, mq);
-        if self.dealer_free {
-            let f = |x: &[u64], y: &[u64]| -> Vec<u64> { x.iter().zip(y).map(|(&u, &v)| fp61_mul(u, v)).collect() };
-            let (sx, sx2) = (self.pair_offsets(c, other, "sq/x", n), self.pair_offsets(c, other, "sq/x2", n));
-            let (al0, mal0) = (al.clone(), mal.clone());
-            self.shift_product(d, &f, &al0, &mal0, &al0, &mal0, &sx, &sx, &mut qs, &mut mq);
-            self.shift_sacrifice(d, &f, &mut a2, &al0, &sx2, &sx, &mut w);
-            self.shift_value(d, &mut al, &mut mal, &sx);
-        }
         let (mut xs, mut xm) = (x.v.clone(), x.m.clone());
         if lead {
             let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
@@ -862,6 +888,21 @@ impl Party {
             }
             out
         };
+        // Dealer-free: all heads' (A, B, C = A B) and the sacrifice pair (A_2, A_2 B) from the PCG, flattened over heads.
+        let pcg = if self.dealer_free {
+            let f = |x: &[u64], y: &[u64]| -> Vec<u64> {
+                let yk = if gram { m * k } else { k * n };
+                (0..h).flat_map(|hh| matmul(&x[hh * m * k..(hh + 1) * m * k], &y[hh * yk..(hh + 1) * yk], gram)).collect()
+            };
+            let specs = [pcgcorr::ProdSpec { nx: h * m * k, nz: h * m * n, mac: true, f: &f }, pcgcorr::ProdSpec { nx: h * m * k, nz: h * m * n, mac: false, f: &f }];
+            self.pcg_corr(c, d, if gram { None } else { Some(h * k * n) }, &specs)
+        } else {
+            None
+        };
+        if me == d && self.dealer_free {
+            assert!(xs.iter().chain(ys.iter()).all(Au::is_zero), "matmul_pair: inputs not pair-held");
+            return (0..h).map(|_| Au::zeros(m * n)).collect();
+        }
         if me == d {
             assert!(xs.iter().chain(ys.iter()).all(Au::is_zero), "matmul_pair: inputs not pair-held");
             let mut sa = self.ps(a, "mm/a", c);
@@ -899,61 +940,52 @@ impl Party {
         }
         let lead = me == a;
         let other = if lead { b } else { a };
-        let mut s = self.ps(d, if lead { "mm/a" } else { "mm/b" }, c);
-        let (am, bm) = gen(&mut s);
-        let mut s2 = self.ps(d, "mm/s", c);
-        let a2: Vec<Vec<u64>> = (0..h).map(|_| s2.fps(m * k)).collect();
-        let per_mac = m * k + if gram { 0 } else { k * n } + m * n;
-        let (cm, macb, c2) = if lead {
-            let cm: Vec<Vec<u64>> = (0..h).map(|_| s.fps(m * n)).collect();
-            let c2: Vec<Vec<u64>> = (0..h).map(|_| s2.fps(m * n)).collect();
-            let mut mu = self.ps(d, "mm/mac", c);
-            let macb: Vec<u64> = mu.fps(h * per_mac);
-            (cm, macb, c2)
+        let split = |v: Vec<u64>, w: usize| -> Vec<Vec<u64>> { v.chunks(w).map(|c| c.to_vec()).collect() };
+        let (am, bm, a2, cm, c2, mam, mbm, mcm) = if let Some(pc) = pcg {
+            let [p0, p1]: [pcgcorr::PairProd; 2] = pc.prods.try_into().ok().expect("two products");
+            let (bm, mbm) = if gram { (Vec::new(), vec![Vec::new(); h]) } else { (split(pc.y, k * n), split(pc.my, k * n)) };
+            (split(p0.x, m * k), bm, split(p1.x, m * k), split(p0.z, m * n), split(p1.z, m * n), split(p0.mx, m * k), mbm, split(p0.mz, m * n))
         } else {
-            let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
-            assert_eq!(v.len(), h * (2 * m * n + per_mac));
-            let cm = (0..h).map(|hh| v[hh * m * n..(hh + 1) * m * n].to_vec()).collect();
-            let o = h * m * n;
-            let macb = v[o..o + h * per_mac].to_vec();
-            let o2 = o + h * per_mac;
-            let c2 = (0..h).map(|hh| v[o2 + hh * m * n..o2 + (hh + 1) * m * n].to_vec()).collect();
-            (cm, macb, c2)
-        };
-        // MAC shares per head: A, B (unless gram), C.
-        let mut mam = Vec::with_capacity(h);
-        let mut mbm = Vec::with_capacity(h);
-        let mut mcm = Vec::with_capacity(h);
-        for hh in 0..h {
-            let o = hh * per_mac;
-            mam.push(self.mac_of(d, &macb[o..o + m * k], &am[hh]));
-            let o = o + m * k;
-            let o = if gram {
-                mbm.push(Vec::new());
-                o
+            let mut s = self.ps(d, if lead { "mm/a" } else { "mm/b" }, c);
+            let (am, bm) = gen(&mut s);
+            let mut s2 = self.ps(d, "mm/s", c);
+            let a2: Vec<Vec<u64>> = (0..h).map(|_| s2.fps(m * k)).collect();
+            let per_mac = m * k + if gram { 0 } else { k * n } + m * n;
+            let (cm, macb, c2) = if lead {
+                let cm: Vec<Vec<u64>> = (0..h).map(|_| s.fps(m * n)).collect();
+                let c2: Vec<Vec<u64>> = (0..h).map(|_| s2.fps(m * n)).collect();
+                let mut mu = self.ps(d, "mm/mac", c);
+                let macb: Vec<u64> = mu.fps(h * per_mac);
+                (cm, macb, c2)
             } else {
-                mbm.push(self.mac_of(d, &macb[o..o + k * n], &bm[hh]));
-                o + k * n
+                let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+                assert_eq!(v.len(), h * (2 * m * n + per_mac));
+                let cm = (0..h).map(|hh| v[hh * m * n..(hh + 1) * m * n].to_vec()).collect();
+                let o = h * m * n;
+                let macb = v[o..o + h * per_mac].to_vec();
+                let o2 = o + h * per_mac;
+                let c2 = (0..h).map(|hh| v[o2 + hh * m * n..o2 + (hh + 1) * m * n].to_vec()).collect();
+                (cm, macb, c2)
             };
-            mcm.push(self.mac_of(d, &macb[o..o + m * n], &cm[hh]));
-        }
-        let (mut am, mut bm, mut a2, mut cm, mut c2) = (am, bm, a2, cm, c2);
-        if self.dealer_free {
-            let f = |x: &[u64], y: &[u64]| -> Vec<u64> { matmul(x, y, gram) };
+            // MAC shares per head: A, B (unless gram), C.
+            let mut mam = Vec::with_capacity(h);
+            let mut mbm = Vec::with_capacity(h);
+            let mut mcm = Vec::with_capacity(h);
             for hh in 0..h {
-                let sx = self.pair_offsets(c, other, &format!("mm/x/{hh}"), m * k);
-                let ty = if gram { sx.clone() } else { self.pair_offsets(c, other, &format!("mm/y/{hh}"), k * n) };
-                let sx2 = self.pair_offsets(c, other, &format!("mm/x2/{hh}"), m * k);
-                let (x0, mx0) = (am[hh].clone(), mam[hh].clone());
-                let (y0, my0) = if gram { (x0.clone(), mx0.clone()) } else { (bm[hh].clone(), mbm[hh].clone()) };
-                self.shift_product(d, &f, &x0, &mx0, &y0, &my0, &sx, &ty, &mut cm[hh], &mut mcm[hh]);
-                self.shift_sacrifice(d, &f, &mut a2[hh], &y0, &sx2, &ty, &mut c2[hh]);
-                self.shift_value(d, &mut am[hh], &mut mam[hh], &sx);
-                if !gram {
-                    self.shift_value(d, &mut bm[hh], &mut mbm[hh], &ty);
-                }
+                let o = hh * per_mac;
+                mam.push(self.mac_of(d, &macb[o..o + m * k], &am[hh]));
+                let o = o + m * k;
+                let o = if gram {
+                    mbm.push(Vec::new());
+                    o
+                } else {
+                    mbm.push(self.mac_of(d, &macb[o..o + k * n], &bm[hh]));
+                    o + k * n
+                };
+                mcm.push(self.mac_of(d, &macb[o..o + m * n], &cm[hh]));
             }
-        }
+            (am, bm, a2, cm, c2, mam, mbm, mcm)
+        };
         let mut coin = Stream::new(&self.pair[other], "mm/coin", c);
         let tch = coin.fp();
         let tau: Vec<Vec<u64>> = (0..h).map(|_| coin.fps(m * n)).collect();
@@ -1051,42 +1083,59 @@ impl Party {
         let vb_delta = fl + fd + delta_int_bits;
         let vb_core = fp + fd + core_int_bits;
         let sh_core = fp + fd - core_frac;
+        // Dealer-free: (A, P, B, C = A.B, C' = P.B) and the sacrifice pairs (A_2, A_2.B), (A_3, A_3.B) from the PCG,
+        // flattened over heads; Y = B is shared by all four products.
+        let pcg = if self.dealer_free {
+            let f1 = |x: &[u64], y: &[u64]| -> Vec<u64> { (0..h).flat_map(|hh| cprod(&x[hh * tt..(hh + 1) * tt], &y[hh * thd..(hh + 1) * thd], false)).collect() };
+            let f2 = |x: &[u64], y: &[u64]| -> Vec<u64> { (0..h).flat_map(|hh| cprod(&x[hh * tt..(hh + 1) * tt], &y[hh * thd..(hh + 1) * thd], true)).collect() };
+            let specs = [
+                pcgcorr::ProdSpec { nx: h * tt, nz: h * thd, mac: true, f: &f1 },
+                pcgcorr::ProdSpec { nx: h * tt, nz: h * thd, mac: true, f: &f2 },
+                pcgcorr::ProdSpec { nx: h * tt, nz: h * thd, mac: false, f: &f1 },
+                pcgcorr::ProdSpec { nx: h * tt, nz: h * thd, mac: false, f: &f2 },
+            ];
+            self.pcg_corr(c, d, Some(h * thd), &specs)
+        } else {
+            None
+        };
         if me == d {
             assert!(l.iter().chain(p).chain(bv).all(Au::is_zero), "gdn_forward_sub: inputs not pair-held");
-            let mut sa = self.ps(a, "fs/a", c);
-            let mut sb = self.ps(b, "fs/b", c);
-            let (aa, apa, ba) = gen(&mut sa);
-            let (ca, cpa): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ((0..h).map(|_| sa.fps(thd)).collect(), (0..h).map(|_| sa.fps(thd)).collect());
-            let (ab, apb, bb) = gen(&mut sb);
-            let mut s2a = self.ps(a, "fs/s", c);
-            let (a2a, a3a): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ((0..h).map(|_| s2a.fps(tt)).collect(), (0..h).map(|_| s2a.fps(tt)).collect());
-            let (c2a, c3a): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ((0..h).map(|_| s2a.fps(thd)).collect(), (0..h).map(|_| s2a.fps(thd)).collect());
-            let mut s2b = self.ps(b, "fs/s", c);
-            let (a2b, a3b): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ((0..h).map(|_| s2b.fps(tt)).collect(), (0..h).map(|_| s2b.fps(tt)).collect());
-            let mut mu = self.ps(a, "fs/mac", c);
-            let mut corr = Vec::new();
-            let mut macs = Vec::new();
-            let mut sac = Vec::new();
-            for hh in 0..h {
-                let am = vadd(&aa[hh], &ab[hh]);
-                let ap = vadd(&apa[hh], &apb[hh]);
-                let bm = vadd(&ba[hh], &bb[hh]);
-                let cf = cprod(&am, &bm, false);
-                let cpf = cprod(&ap, &bm, true);
-                corr.extend(vsub(&cf, &ca[hh]));
-                corr.extend(vsub(&cpf, &cpa[hh]));
-                for (full, len) in [(&am, tt), (&ap, tt), (&bm, thd), (&cf, thd), (&cpf, thd)] {
-                    macs.extend(self.mac_corr(a, b, full, &mu.fps(len)));
+            if !self.dealer_free {
+                let mut sa = self.ps(a, "fs/a", c);
+                let mut sb = self.ps(b, "fs/b", c);
+                let (aa, apa, ba) = gen(&mut sa);
+                let (ca, cpa): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ((0..h).map(|_| sa.fps(thd)).collect(), (0..h).map(|_| sa.fps(thd)).collect());
+                let (ab, apb, bb) = gen(&mut sb);
+                let mut s2a = self.ps(a, "fs/s", c);
+                let (a2a, a3a): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ((0..h).map(|_| s2a.fps(tt)).collect(), (0..h).map(|_| s2a.fps(tt)).collect());
+                let (c2a, c3a): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ((0..h).map(|_| s2a.fps(thd)).collect(), (0..h).map(|_| s2a.fps(thd)).collect());
+                let mut s2b = self.ps(b, "fs/s", c);
+                let (a2b, a3b): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ((0..h).map(|_| s2b.fps(tt)).collect(), (0..h).map(|_| s2b.fps(tt)).collect());
+                let mut mu = self.ps(a, "fs/mac", c);
+                let mut corr = Vec::new();
+                let mut macs = Vec::new();
+                let mut sac = Vec::new();
+                for hh in 0..h {
+                    let am = vadd(&aa[hh], &ab[hh]);
+                    let ap = vadd(&apa[hh], &apb[hh]);
+                    let bm = vadd(&ba[hh], &bb[hh]);
+                    let cf = cprod(&am, &bm, false);
+                    let cpf = cprod(&ap, &bm, true);
+                    corr.extend(vsub(&cf, &ca[hh]));
+                    corr.extend(vsub(&cpf, &cpa[hh]));
+                    for (full, len) in [(&am, tt), (&ap, tt), (&bm, thd), (&cf, thd), (&cpf, thd)] {
+                        macs.extend(self.mac_corr(a, b, full, &mu.fps(len)));
+                    }
+                    let c2 = cprod(&vadd(&a2a[hh], &a2b[hh]), &bm, false);
+                    let c3 = cprod(&vadd(&a3a[hh], &a3b[hh]), &bm, true);
+                    sac.extend(vsub(&c2, &c2a[hh]));
+                    sac.extend(vsub(&c3, &c3a[hh]));
                 }
-                let c2 = cprod(&vadd(&a2a[hh], &a2b[hh]), &bm, false);
-                let c3 = cprod(&vadd(&a3a[hh], &a3b[hh]), &bm, true);
-                sac.extend(vsub(&c2, &c2a[hh]));
-                sac.extend(vsub(&c3, &c3a[hh]));
+                let mut off = enc_u64(&corr);
+                off.extend(enc_u64(&macs));
+                off.extend(enc_u64(&sac));
+                self.net.exchange(vec![(b, off)], &[], Traffic::Offline);
             }
-            let mut off = enc_u64(&corr);
-            off.extend(enc_u64(&macs));
-            off.extend(enc_u64(&sac));
-            self.net.exchange(vec![(b, off)], &[], Traffic::Offline);
             let z = vec![0u64; h * hd];
             let zm = Au::zeros(h * hd);
             let _ = &z;
@@ -1099,56 +1148,46 @@ impl Party {
         }
         let other = if me == a { b } else { a };
         let lead = me == a;
-        let mut s = self.ps(d, if lead { "fs/a" } else { "fs/b" }, c);
-        let (am, ap, bm) = gen(&mut s);
-        let mut s2 = self.ps(d, "fs/s", c);
-        let (a2, a3): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ((0..h).map(|_| s2.fps(tt)).collect(), (0..h).map(|_| s2.fps(tt)).collect());
-        let per_mac = 2 * tt + 3 * thd;
-        let (cm, cpm, macb, c2, c3): (Vec<Vec<u64>>, Vec<Vec<u64>>, Vec<u64>, Vec<Vec<u64>>, Vec<Vec<u64>>) = if lead {
-            let cm = (0..h).map(|_| s.fps(thd)).collect();
-            let cpm = (0..h).map(|_| s.fps(thd)).collect();
-            let c2 = (0..h).map(|_| s2.fps(thd)).collect();
-            let c3 = (0..h).map(|_| s2.fps(thd)).collect();
-            let macb = self.ps(d, "fs/mac", c).fps(h * per_mac);
-            (cm, cpm, macb, c2, c3)
+        let split = |v: Vec<u64>, w: usize| -> Vec<Vec<u64>> { v.chunks(w).map(|c| c.to_vec()).collect() };
+        let (am, ap, bm, a2, a3, cm, cpm, c2, c3, mam, map_, mbm, mcm, mcp) = if let Some(pc) = pcg {
+            let [pa, pp, p2, p3]: [pcgcorr::PairProd; 4] = pc.prods.try_into().ok().expect("four products");
+            (split(pa.x, tt), split(pp.x, tt), split(pc.y, thd), split(p2.x, tt), split(p3.x, tt), split(pa.z, thd), split(pp.z, thd), split(p2.z, thd), split(p3.z, thd), split(pa.mx, tt), split(pp.mx, tt), split(pc.my, thd), split(pa.mz, thd), split(pp.mz, thd))
         } else {
-            let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
-            assert_eq!(v.len(), h * (4 * thd + per_mac));
-            let cm = (0..h).map(|hh| v[2 * hh * thd..(2 * hh + 1) * thd].to_vec()).collect();
-            let cpm = (0..h).map(|hh| v[(2 * hh + 1) * thd..(2 * hh + 2) * thd].to_vec()).collect();
-            let o = 2 * h * thd;
-            let macb = v[o..o + h * per_mac].to_vec();
-            let o2 = o + h * per_mac;
-            let c2 = (0..h).map(|hh| v[o2 + 2 * hh * thd..o2 + (2 * hh + 1) * thd].to_vec()).collect();
-            let c3 = (0..h).map(|hh| v[o2 + (2 * hh + 1) * thd..o2 + (2 * hh + 2) * thd].to_vec()).collect();
-            (cm, cpm, macb, c2, c3)
-        };
-        let (mut mam, mut map_, mut mbm, mut mcm, mut mcp) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for hh in 0..h {
-            let o = hh * per_mac;
-            mam.push(self.mac_of(d, &macb[o..o + tt], &am[hh]));
-            map_.push(self.mac_of(d, &macb[o + tt..o + 2 * tt], &ap[hh]));
-            mbm.push(self.mac_of(d, &macb[o + 2 * tt..o + 2 * tt + thd], &bm[hh]));
-            mcm.push(self.mac_of(d, &macb[o + 2 * tt + thd..o + 2 * tt + 2 * thd], &cm[hh]));
-            mcp.push(self.mac_of(d, &macb[o + 2 * tt + 2 * thd..o + per_mac], &cpm[hh]));
-        }
-        let (mut am, mut ap, mut bm, mut a2, mut a3, mut cm, mut cpm, mut c2, mut c3) = (am, ap, bm, a2, a3, cm, cpm, c2, c3);
-        if self.dealer_free {
-            let f1 = |x: &[u64], y: &[u64]| -> Vec<u64> { cprod(x, y, false) };
-            let f2 = |x: &[u64], y: &[u64]| -> Vec<u64> { cprod(x, y, true) };
+            let mut s = self.ps(d, if lead { "fs/a" } else { "fs/b" }, c);
+            let (am, ap, bm) = gen(&mut s);
+            let mut s2 = self.ps(d, "fs/s", c);
+            let (a2, a3): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ((0..h).map(|_| s2.fps(tt)).collect(), (0..h).map(|_| s2.fps(tt)).collect());
+            let per_mac = 2 * tt + 3 * thd;
+            let (cm, cpm, macb, c2, c3): (Vec<Vec<u64>>, Vec<Vec<u64>>, Vec<u64>, Vec<Vec<u64>>, Vec<Vec<u64>>) = if lead {
+                let cm = (0..h).map(|_| s.fps(thd)).collect();
+                let cpm = (0..h).map(|_| s.fps(thd)).collect();
+                let c2 = (0..h).map(|_| s2.fps(thd)).collect();
+                let c3 = (0..h).map(|_| s2.fps(thd)).collect();
+                let macb = self.ps(d, "fs/mac", c).fps(h * per_mac);
+                (cm, cpm, macb, c2, c3)
+            } else {
+                let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+                assert_eq!(v.len(), h * (4 * thd + per_mac));
+                let cm = (0..h).map(|hh| v[2 * hh * thd..(2 * hh + 1) * thd].to_vec()).collect();
+                let cpm = (0..h).map(|hh| v[(2 * hh + 1) * thd..(2 * hh + 2) * thd].to_vec()).collect();
+                let o = 2 * h * thd;
+                let macb = v[o..o + h * per_mac].to_vec();
+                let o2 = o + h * per_mac;
+                let c2 = (0..h).map(|hh| v[o2 + 2 * hh * thd..o2 + (2 * hh + 1) * thd].to_vec()).collect();
+                let c3 = (0..h).map(|hh| v[o2 + (2 * hh + 1) * thd..o2 + (2 * hh + 2) * thd].to_vec()).collect();
+                (cm, cpm, macb, c2, c3)
+            };
+            let (mut mam, mut map_, mut mbm, mut mcm, mut mcp) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for hh in 0..h {
-                let off = |w: &str, len: usize| self.pair_offsets(c, other, &format!("fs/{w}/{hh}"), len);
-                let (sa, sp, tb, s2, s3) = (off("a", tt), off("p", tt), off("b", thd), off("a2", tt), off("a3", tt));
-                let (a0, ma0, p0, mp0, b0, mb0) = (am[hh].clone(), mam[hh].clone(), ap[hh].clone(), map_[hh].clone(), bm[hh].clone(), mbm[hh].clone());
-                self.shift_product(d, &f1, &a0, &ma0, &b0, &mb0, &sa, &tb, &mut cm[hh], &mut mcm[hh]);
-                self.shift_product(d, &f2, &p0, &mp0, &b0, &mb0, &sp, &tb, &mut cpm[hh], &mut mcp[hh]);
-                self.shift_sacrifice(d, &f1, &mut a2[hh], &b0, &s2, &tb, &mut c2[hh]);
-                self.shift_sacrifice(d, &f2, &mut a3[hh], &b0, &s3, &tb, &mut c3[hh]);
-                self.shift_value(d, &mut am[hh], &mut mam[hh], &sa);
-                self.shift_value(d, &mut ap[hh], &mut map_[hh], &sp);
-                self.shift_value(d, &mut bm[hh], &mut mbm[hh], &tb);
+                let o = hh * per_mac;
+                mam.push(self.mac_of(d, &macb[o..o + tt], &am[hh]));
+                map_.push(self.mac_of(d, &macb[o + tt..o + 2 * tt], &ap[hh]));
+                mbm.push(self.mac_of(d, &macb[o + 2 * tt..o + 2 * tt + thd], &bm[hh]));
+                mcm.push(self.mac_of(d, &macb[o + 2 * tt + thd..o + 2 * tt + 2 * thd], &cm[hh]));
+                mcp.push(self.mac_of(d, &macb[o + 2 * tt + 2 * thd..o + per_mac], &cpm[hh]));
             }
-        }
+            (am, ap, bm, a2, a3, cm, cpm, c2, c3, mam, map_, mbm, mcm, mcp)
+        };
         let mut coin = Stream::new(&self.pair[other], "fs/coin", c);
         let tch = coin.fp();
         let (tau2, tau3): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ((0..h).map(|_| coin.fps(thd)).collect(), (0..h).map(|_| coin.fps(thd)).collect());

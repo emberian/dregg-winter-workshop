@@ -1,0 +1,215 @@
+//! Product correlations from the replicated (CNF) Ring-LPN PCG of `dark_pcg_custody::silent_pcg`
+//! (`--dealer-free`), replacing the call dealer's correction words.
+//!
+//! Pair `S_j = {j, j+1}` holds a pair seed; custodian `i` holds `S_i` and `S_{i-1}`. For every vector the PCG
+//! expands, each pair's seed gives one pseudorandom component `x_{S_j}` (`PublicParams::expand`, dual Ring-LPN), and
+//! `x = sum_j x_{S_j}` is unknown to every single custodian. The MAC key is replicated the same way: `Delta_i` comes
+//! from the seed of the pair that does not contain `i`, so `delta_{S_j} = Delta_{j+2}`. For a bilinear `F`
+//! (elementwise, matrix, triangular), custodian `i` computes, from components it holds,
+//!
+//! - additive share `x_i = x_{S_i}` of every masked vector,
+//! - `z_i = F(x_{S_i}, y_{S_i}) + F(x_{S_{i-1}}, y_{S_i}) + F(x_{S_i}, y_{S_{i-1}})` + zero share, which covers each of
+//!   the nine component products exactly once across the three custodians,
+//! - MAC shares of `x`, `y` the same way with `delta` in place of `y` (degree two, local),
+//! - the MAC share of `z`: the terms `Delta_k z_i` with `k != i` are local; for `Delta_i z_i` custodian `i` splits
+//!   `z_i = rho + (z_i - rho)` with `rho` from the seed of `S_i` (known to `i + 1`) and sends `z_i - rho` to `i + 2`;
+//!   both know `Delta_i`. One message per custodian, no dealer.
+//!
+//! The 3-process primitives keep their pair-held form: the call's `d` hands its shares (each masked by a zero share
+//! from the seed of `S_{d-1} = {b, d}`, which `a` does not hold) to `a`. No custodian ever knows `x`, `y` or `z`.
+//! A malicious custodian can only shift its own shares or messages; the resulting product error is caught by the
+//! sacrifice and a MAC error by the MAC checks, exactly as for dealt correlations.
+
+use super::*;
+use dark_pcg_custody::silent_pcg::{PairKey, PublicParams, RING_N};
+
+/// One product of a correlation: masked input `X` (`nx` entries), output `Z = F(X, Y)` (`nz` entries), with or
+/// without MACs (sacrifice pairs have none).
+pub(super) struct ProdSpec<'a> {
+    pub nx: usize,
+    pub nz: usize,
+    pub mac: bool,
+    pub f: &'a (dyn Fn(&[u64], &[u64]) -> Vec<u64> + Sync),
+}
+
+/// A pair-held product: shares of `X`, its MAC, `Z`, its MAC (MACs empty when not requested).
+pub(super) struct PairProd {
+    pub x: Vec<u64>,
+    pub mx: Vec<u64>,
+    pub z: Vec<u64>,
+    pub mz: Vec<u64>,
+}
+
+/// Pair-held correlation: shares of `Y` and its MAC, and one [`PairProd`] per requested product.
+pub(super) struct PairCorr {
+    pub y: Vec<u64>,
+    pub my: Vec<u64>,
+    pub prods: Vec<PairProd>,
+}
+
+/// Replicated view of one expanded vector: this custodian's two components.
+struct Rep {
+    own: Vec<u64>,
+    prev: Vec<u64>,
+}
+
+/// The PCG state of one custodian: public parameters and its two pair keys.
+pub struct Pcg {
+    pp: PublicParams,
+    own: PairKey,
+    prev: PairKey,
+}
+
+impl Pcg {
+    pub fn new(id: usize, pair: &[[u8; 32]; 3]) -> Self {
+        let mut ps = [0u8; 32];
+        dark_nonlin::turboshake::turboshake256(b"bonsai27b-3proc/pcg/public-a/v1", 0x1F, &mut ps);
+        // S_id = {id, id+1} is held with id + 1; S_{id-1} = {id-1, id} with id - 1.
+        Self { pp: PublicParams::new(ps), own: PairKey::from_seed(id, &pair[(id + 1) % 3]), prev: PairKey::from_seed((id + 2) % 3, &pair[(id + 2) % 3]) }
+    }
+
+    /// `len` entries of the vector `(call, tag)`: both components, chunked over `RING_N`-slot expansions.
+    fn expand(&self, call: u64, tag: u64, len: usize) -> Rep {
+        // Batch index from the call (GGM depth 20), label from the tag and the chunk.
+        let b = call & ((1u64 << 20) - 1);
+        let one = |k: &PairKey| -> Vec<u64> {
+            let seed = k.batch_seed(b).expect("PCG batch already punctured");
+            (0..len.div_ceil(RING_N)).flat_map(|ch| self.pp.expand(&seed, (tag << 32) | ch as u64)).take(len).collect()
+        };
+        Rep { own: one(&self.own), prev: one(&self.prev) }
+    }
+}
+
+fn add_into(acc: &mut [u64], v: &[u64]) {
+    for (a, &b) in acc.iter_mut().zip(v) {
+        *a = fp61_add(*a, b);
+    }
+}
+
+fn scaled(v: &[u64], k: u64) -> Vec<u64> {
+    v.iter().map(|&x| fp61_mul(x, k)).collect()
+}
+
+impl Party {
+    /// Pseudorandom zero share of length `len`: `PRF(S_i) - PRF(S_{i-1})`, summing to zero over the custodians.
+    fn zero_share(&self, c: u64, lab: &str, len: usize) -> Vec<u64> {
+        let me = self.id;
+        let a = Stream::new(&self.pair[(me + 1) % 3], &format!("pcg/zero/{lab}"), c).fps(len);
+        let b = Stream::new(&self.pair[(me + 2) % 3], &format!("pcg/zero/{lab}"), c).fps(len);
+        vsub(&a, &b)
+    }
+
+    /// MAC share of a replicated vector: `delta_own x_own + delta_prev x_own + delta_own x_prev` + zero share,
+    /// with `delta_{S_me} = Delta_{me+2}`, `delta_{S_{me-1}} = Delta_{me+1}`.
+    fn rep_mac(&self, c: u64, lab: &str, r: &Rep) -> Vec<u64> {
+        let me = self.id;
+        let (d_own, d_prev) = (self.dk[(me + 2) % 3], self.dk[(me + 1) % 3]);
+        let mut m: Vec<u64> = r.own.iter().zip(&r.prev).map(|(&o, &p)| fp61_add(fp61_mul(fp61_add(d_own, d_prev), o), fp61_mul(d_own, p))).collect();
+        let zs = self.zero_share(c, &format!("mac/{lab}"), m.len());
+        add_into(&mut m, &zs);
+        m
+    }
+
+    /// Dealer-free product correlation for call `c` with helper `d`: every product in `prods` shares one masked `Y`
+    /// (`ny` entries, or the first product's `X` when `ny` is `None`). Returns the pair-held shares at `a` and `b`,
+    /// `None` at `d`. Communication: one MAC re-share message per custodian per MAC'd product, and `d`'s hand-off to `a`.
+    pub(super) fn pcg_corr(&mut self, c: u64, d: usize, ny: Option<usize>, prods: &[ProdSpec]) -> Option<PairCorr> {
+        let me = self.id;
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let pcg = self.pcg.get_or_insert_with(|| Pcg::new(me, &self.pair));
+        let xs: Vec<Rep> = prods.iter().enumerate().map(|(k, p)| pcg.expand(c, 1 + k as u64, p.nx)).collect();
+        let y_own;
+        let yr: &Rep = match ny {
+            Some(n) => {
+                y_own = pcg.expand(c, 0, n);
+                &y_own
+            }
+            None => &xs[0],
+        };
+        // Additive shares.
+        let mut y = yr.own.clone();
+        let mut my = self.rep_mac(c, "y", yr);
+        let mut out: Vec<PairProd> = Vec::with_capacity(prods.len());
+        let mut reshare_to = Vec::new();
+        let mut zs = Vec::with_capacity(prods.len());
+        for (k, p) in prods.iter().enumerate() {
+            let xr = &xs[k];
+            let mut z = (p.f)(&xr.own, &yr.own);
+            add_into(&mut z, &(p.f)(&xr.prev, &yr.own));
+            add_into(&mut z, &(p.f)(&xr.own, &yr.prev));
+            assert_eq!(z.len(), p.nz);
+            add_into(&mut z, &self.zero_share(c, &format!("z{k}"), p.nz));
+            if p.mac {
+                // Delta_me z_me needs a re-share: rho from the seed of S_me (known to me + 1), z_me - rho to me + 2.
+                let rho = Stream::new(&self.pair[(me + 1) % 3], &format!("pcg/rho{k}"), c).fps(p.nz);
+                reshare_to.extend(vsub(&z, &rho));
+            }
+            zs.push(z);
+        }
+        // Malicious-custodian test: a wrong MAC re-share (caught by the MAC checks).
+        if !reshare_to.is_empty() && self.fire("pcg_reshare") {
+            reshare_to[0] = fp61_add(reshare_to[0], TAMPER_DELTA);
+        }
+        let got = self.net.exchange(vec![((me + 2) % 3, enc_u64(&reshare_to))], &[(me + 1) % 3], Traffic::Offline).pop().unwrap();
+        let got = dec_u64(&got);
+        let mut off = 0;
+        for (k, p) in prods.iter().enumerate() {
+            let xr = &xs[k];
+            let x = xr.own.clone();
+            let (mx, mz) = if p.mac {
+                let mx = self.rep_mac(c, &format!("x{k}"), xr);
+                let z = &zs[k];
+                // Local Delta_k z_me for k != me; Delta_{me-1} rho_{me-1} (me is (me-1) + 1); Delta_{me+1} w_{me+1}
+                // (received from me + 1, for which me is (me+1) + 2).
+                let (pm, nx_) = ((me + 2) % 3, (me + 1) % 3);
+                let mut mz = scaled(z, fp61_add(self.dk[nx_], self.dk[pm]));
+                let rho_prev = Stream::new(&self.pair[pm], &format!("pcg/rho{k}"), c).fps(p.nz);
+                add_into(&mut mz, &scaled(&rho_prev, self.dk[pm]));
+                add_into(&mut mz, &scaled(&got[off..off + p.nz], self.dk[nx_]));
+                off += p.nz;
+                add_into(&mut mz, &self.zero_share(c, &format!("mz{k}"), p.nz));
+                (mx, mz)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            out.push(PairProd { x, mx, z: zs[k].clone(), mz });
+        }
+        assert_eq!(off, got.len(), "PCG MAC re-share length");
+        // Hand-off: d's shares to a.
+        if me == d {
+            // Malicious-helper test: a wrong product share in the hand-off (caught by the sacrifice).
+            if self.fire("pcg_handoff") {
+                out[0].z[0] = fp61_add(out[0].z[0], TAMPER_DELTA);
+            }
+            let mut msg = enc_u64(&y);
+            msg.extend(enc_u64(&my));
+            for p in &out {
+                for v in [&p.x, &p.mx, &p.z, &p.mz] {
+                    msg.extend(enc_u64(v));
+                }
+            }
+            self.net.exchange(vec![(a, msg)], &[], Traffic::Offline);
+            return None;
+        }
+        if me == a {
+            let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+            let mut o = 0;
+            let mut take = |dst: &mut Vec<u64>| {
+                let n = dst.len();
+                add_into(dst, &v[o..o + n]);
+                o += n;
+            };
+            take(&mut y);
+            take(&mut my);
+            for p in out.iter_mut() {
+                take(&mut p.x);
+                take(&mut p.mx);
+                take(&mut p.z);
+                take(&mut p.mz);
+            }
+            assert_eq!(o, v.len(), "PCG hand-off length");
+        }
+        let _ = b;
+        Some(PairCorr { y, my, prods: out })
+    }
+}
