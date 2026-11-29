@@ -17,48 +17,12 @@ pub use crate::lrat_farkas::Overflow;
 // Fp61 and the `Before` bound
 // ---------------------------------------------------------------------------
 
-/// Mirrors `Dsig.Piop.p61`.
-pub const P61: u64 = 2_287_828_610_704_211_969;
+/// `Dsig.Piop.p61`.
+pub use dsig_field::fp::P as P61;
 
-/// Mirrors `Dsig.Piop.Fp61`: a residue below [`P61`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Fp61(u64);
-
-impl Fp61 {
-    /// Mirrors `Fp61.ofNat`.
-    pub fn of_nat(n: u64) -> Self {
-        Fp61(n % P61)
-    }
-    pub fn val(self) -> u64 {
-        self.0
-    }
-    pub const ZERO: Fp61 = Fp61(0);
-    pub const ONE: Fp61 = Fp61(1);
-}
-
-/// Mirrors `Fp61.add`.
-impl std::ops::Add for Fp61 {
-    type Output = Fp61;
-    fn add(self, o: Self) -> Self {
-        Fp61(((self.0 as u128 + o.0 as u128) % P61 as u128) as u64)
-    }
-}
-
-/// Mirrors `Fp61.sub`.
-impl std::ops::Sub for Fp61 {
-    type Output = Fp61;
-    fn sub(self, o: Self) -> Self {
-        Fp61(((self.0 as u128 + P61 as u128 - o.0 as u128) % P61 as u128) as u64)
-    }
-}
-
-/// Mirrors `Fp61.mul`.
-impl std::ops::Mul for Fp61 {
-    type Output = Fp61;
-    fn mul(self, o: Self) -> Self {
-        Fp61(((self.0 as u128 * o.0 as u128) % P61 as u128) as u64)
-    }
-}
+/// `Dsig.Piop.Fp61` is [`dsig_field::Fp`]: a canonical residue below [`P61`], whose reducer is
+/// proved equal to `x % p61` (`Dsig.Piop.BitVecReducer.rustReduce128_toNat`).
+pub use dsig_field::Fp as Fp61;
 
 /// Mirrors `Dsig.Piop.BeforeConstraint` (renamed for the workspace Law #1 lexical gate).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,12 +46,12 @@ pub fn bool_bit_residual(b: Fp61) -> Fp61 {
 pub fn packed_bits_fp61(bits: &[Fp61]) -> Fp61 {
     bits.iter()
         .rev()
-        .fold(Fp61::ZERO, |acc, &b| b + Fp61::of_nat(2) * acc)
+        .fold(Fp61::ZERO, |acc, &b| b + Fp61::new(2) * acc)
 }
 
 /// Mirrors `Dsig.Piop.beforeSlackResidual`.
 pub fn before_slack_residual(a: u64, b: u64, bits: &[Fp61]) -> Fp61 {
-    Fp61::of_nat(b) - Fp61::of_nat(a) - (Fp61::ONE + packed_bits_fp61(bits))
+    Fp61::new(b) - Fp61::new(a) - (Fp61::ONE + packed_bits_fp61(bits))
 }
 
 /// Mirrors `Dsig.Piop.compileBeforeBits`: the low `w` bits of `s`, least significant first.
