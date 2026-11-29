@@ -1,0 +1,50 @@
+import Hfhss.ConcreteSecurity.Shipped.Planes6
+
+/-!
+# Teeth for the checkers themselves (`ConcreteSecurity/CheckerTeeth.lean`)
+
+Each soundness theorem of this directory has the form "if the checker accepts, the bound holds". A
+checker that accepted everything would make those theorems worthless without making them false, so
+each checker gets an input it must reject.
+
+* `tooth_log2_one_ulp`, `tooth_log2_consistent`: the `log2` enclosures are one unit of `2^-40` wide and
+  agree with `log2 9 = 2 log2 3`, `log2 6 = 1 + log2 3`.
+* `tooth_weigh_needs_distinct`: the weighing bound fails for a list that repeats a candidate, so the
+  distinctness hypothesis of `guess_weigh` is used.
+* `tooth_hybrid_rejects_above`: the certificate of the deployed row, accepted at `148.3` bits, is
+  rejected at `148.4`.
+* `tooth_hybrid_needs_tail`: the same certificate without its last block (the one that covers every
+  larger number of guessed coordinates) is rejected.
+* `tooth_primal_rejects_at_bound`: the primal test does not exclude the block size the row attains.
+
+The parameter-level teeth (a smaller dimension admits an explicit attack) are in `Shipped/Teeth.lean`,
+and the dual check is shown to fail one notch above its threshold in every `Shipped` row file.
+-/
+
+namespace Hfhss.ConcreteSecurity
+
+open Shipped
+
+theorem tooth_log2_one_ulp :
+    log2Hi 3 = log2Lo 3 + 1 ∧ log2Hi 175107974924611 = log2Lo 175107974924611 + 1 := by decide +kernel
+
+theorem tooth_log2_consistent :
+    log2Lo 9 ≤ 2 * log2Hi 3 ∧ 2 * log2Lo 3 ≤ log2Hi 9 ∧
+      log2Lo 6 ≤ scale + log2Hi 3 ∧ scale + log2Lo 3 ≤ log2Hi 6 := by decide +kernel
+
+/-- Five copies of one candidate of weight `3`, `Λ = 2`: `30 ≤ 29` is false. -/
+theorem tooth_weigh_needs_distinct :
+    ¬ (Guess.lsum (Guess.wt [3]) (List.replicate 5 [0]) * 2
+        ≤ (List.replicate 5 [0]).length * (2 * 2) + (Guess.sq [3]).sum ^ 1) := by decide
+
+theorem tooth_hybrid_rejects_above :
+    hybridOKFast planes6.params spikeClassical 0 1484 10 planes6.weights 509 2359 460
+      planes6.classical.blocks = false := by decide +kernel
+
+theorem tooth_hybrid_needs_tail :
+    hybridOKFast planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460
+      planes6.classical.blocks.dropLast = false := by decide +kernel
+
+theorem tooth_primal_rejects_at_bound : primalExcluded planes6.params false 518 = false := by decide +kernel
+
+end Hfhss.ConcreteSecurity
