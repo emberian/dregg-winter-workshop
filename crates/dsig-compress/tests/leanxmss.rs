@@ -5,8 +5,8 @@ use std::path::Path;
 use dsig_agg::leanxmss::{AggregateStatement, PublicKey, SIG_SIZE, Signature, prove_aggregate, trace_aggregate, verify_aggregate};
 use dsig_compress::WrapError;
 use dsig_compress::leanxmss::{
-    WrappedAggregate, WrappedAggregateError, params_for, prove_aggregate_wrapped, prove_aggregate_wrapped_traced,
-    verify_aggregate_wrapped,
+    WrappedAggregate, WrappedAggregateError, checkpointed_params_for, params_for, prove_aggregate_wrapped,
+    prove_aggregate_wrapped_traced, verify_aggregate_wrapped,
 };
 use dsig_field::keccak::hash_leaf;
 
@@ -99,4 +99,25 @@ fn tooth_a_signature_of_another_message_is_rejected_through_the_wrap() {
             );
         }
     }
+}
+
+/// The aggregate over the checkpointed GKR: the same statement and wiring, a GKR half as long,
+/// and a proof that does not verify under the 24-layer parameters.
+#[test]
+fn checkpointed_aggregate_verifies_and_is_smaller() {
+    let (stmt, sigs) = signers(2);
+    let full = params_for(&stmt).unwrap();
+    let half = checkpointed_params_for(&stmt).unwrap();
+    let a = prove_aggregate_wrapped(&full, &stmt, &sigs).unwrap();
+    let b = prove_aggregate_wrapped(&half, &stmt, &sigs).unwrap();
+    verify_aggregate_wrapped(&half, &stmt, &b).unwrap();
+    let back = WrappedAggregate::from_bytes(&half, &b.to_bytes(&half)).unwrap();
+    assert_eq!(back, b);
+    assert!(verify_aggregate_wrapped(&full, &stmt, &b).is_err());
+    let (sa, sb) = (a.bytes(&full), b.bytes(&half));
+    assert_eq!(sa.wiring, sb.wiring);
+    assert!(sb.total() < sa.total(), "{} vs {}", sb.total(), sa.total());
+    let mut other = stmt.clone();
+    other.claims[0].1[3] ^= 1;
+    assert!(verify_aggregate_wrapped(&half, &other, &b).is_err());
 }

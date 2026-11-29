@@ -9,7 +9,6 @@ use dsig_agg::leanxmss::{AggregateError, AggregateStatement, Hint, Signature, tr
 use dsig_agg::wiring::{self, WiringError, WiringProof};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt};
 use dsig_field::keccak::State;
-use dsig_keccak_gkr::Variant;
 
 use crate::wrap::{WrapError, WrapParams, WrappedProof, gkr_proof_len, prove_wrapped, verify_wrapped};
 
@@ -68,9 +67,16 @@ impl From<WrapError> for WrappedAggregateError {
     }
 }
 
-/// Wrap parameters for `stmt` (its padded permutation count fixes the table).
+/// Wrap parameters for `stmt` (its padded permutation count fixes the table), with the 24-layer
+/// GKR.
 pub fn params_for(stmt: &AggregateStatement) -> Option<WrapParams> {
     WrapParams::new(stmt.padded_permutations())
+}
+
+/// Wrap parameters for `stmt` with the 12-layer checkpointed GKR: half the GKR transcript, for a
+/// committed table twice as large.
+pub fn checkpointed_params_for(stmt: &AggregateStatement) -> Option<WrapParams> {
+    WrapParams::checkpointed(stmt.padded_permutations())
 }
 
 fn wiring_elements(w: &WiringProof) -> impl Iterator<Item = &BinExt> {
@@ -133,7 +139,7 @@ impl WrappedAggregate {
         let family_evals = (0..families).map(|_| ext(&mut rest)).collect::<Option<_>>()?;
         let lo_rounds = pairs(&mut rest, lo)?;
         let table_eval = ext(&mut rest)?;
-        let proof = WrappedProof::from_bytes(params, gkr_proof_len(Variant::Keccak24, params.instances), rest)?;
+        let proof = WrappedProof::from_bytes(params, gkr_proof_len(params.variant, params.instances), rest)?;
         Some(Self { hints, wiring: WiringProof { hi_rounds, family_evals, lo_rounds, table_eval }, proof })
     }
 }
@@ -161,7 +167,7 @@ pub fn prove_aggregate_wrapped_traced(
     }
     let calls = stmt.calls(&hints)?;
     let mut t = stmt.transcript(&hints);
-    let (_, proof, wiring) = prove_wrapped(params, Variant::Keccak24, inputs, &mut t, |t, words, _| {
+    let (_, proof, wiring) = prove_wrapped(params, params.variant, inputs, &mut t, |t, words, _| {
         let (wiring, claim) = wiring::prove(&calls, words, params.instances, t)?;
         Ok::<_, WrappedAggregateError>((vec![claim], wiring))
     })?;
@@ -180,7 +186,7 @@ pub fn verify_aggregate_wrapped(
     }
     let calls = stmt.calls(&proof.hints)?;
     let mut t = stmt.transcript(&proof.hints);
-    verify_wrapped(params, Variant::Keccak24, &proof.proof, &mut t, |t| {
+    verify_wrapped(params, params.variant, &proof.proof, &mut t, |t| {
         Ok::<_, WrappedAggregateError>(vec![wiring::verify(&calls, params.instances, &proof.wiring, t)?])
     })
 }

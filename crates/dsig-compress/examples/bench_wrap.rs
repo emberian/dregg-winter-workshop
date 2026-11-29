@@ -74,14 +74,15 @@ fn main() {
             );
         }
 
-        // The wrap.
+        // The wrap, over the 24-layer and the 12-layer checkpointed GKR.
+        for checkpointed in [false, true] {
         let t0 = Instant::now();
-        let params = WrapParams::new(instances).unwrap();
+        let params = if checkpointed { WrapParams::checkpointed(instances) } else { WrapParams::new(instances) }.unwrap();
         let setup_ms = ms(t0);
         let t0 = Instant::now();
         let mut extra_claim: Option<BinClaim> = None;
-        let (_, proof, ()) = prove_wrapped(&params, Variant::Keccak24, &inputs, &mut BinTranscript::new(b"bench"), |t, words, _| {
-            let z = t.challenge_exts(params.bit_vars);
+        let (_, proof, ()) = prove_wrapped(&params, params.variant, &inputs, &mut BinTranscript::new(b"bench"), |t, words, _| {
+            let z = t.challenge_exts(params.io_vars);
             let v = mle_eval_bits(words, &z);
             t.absorb_ext(b"extra", &[v]);
             extra_claim = Some((z.clone(), v));
@@ -98,8 +99,8 @@ fn main() {
         let mut best = f64::MAX;
         for _ in 0..5 {
             let t0 = Instant::now();
-            verify_wrapped(&params, Variant::Keccak24, &decoded, &mut BinTranscript::new(b"bench"), |t| {
-                let z = t.challenge_exts(params.bit_vars);
+            verify_wrapped(&params, params.variant, &decoded, &mut BinTranscript::new(b"bench"), |t| {
+                let z = t.challenge_exts(params.io_vars);
                 t.absorb_ext(b"extra", &[extra_v]);
                 Ok::<_, WrapError>(vec![(z, extra_v)])
             })
@@ -107,7 +108,8 @@ fn main() {
             best = best.min(ms(t0));
         }
         println!(
-            "2^{log_b} perms  wrap (bridge l1={}, l2={}): root {:.1} + gkr {:.1} + batch {:.1} + bridge {:.1} + opening {:.1} = {:.1} KiB; setup {setup_ms:.0} ms, prove {prove_ms:.0} ms, decode {decode_ms:.1} ms, verify {best:.1} ms (best of 5)",
+            "2^{log_b} perms  wrap{} (bridge l1={}, l2={}): root {:.1} + gkr {:.1} + batch {:.1} + bridge {:.1} + opening {:.1} = {:.1} KiB; setup {setup_ms:.0} ms, prove {prove_ms:.0} ms, decode {decode_ms:.1} ms, verify {best:.1} ms (best of 5)",
+            if checkpointed { ", 12-layer GKR" } else { "" },
             params.bridge_l1,
             params.bridge_l2(),
             kib(sizes.root),
@@ -117,8 +119,9 @@ fn main() {
             kib(sizes.opening),
             kib(sizes.total()),
         );
-        // The verifier's stages, timed one by one on the same transcript (single run).
-        {
+        // The verifier's stages, timed one by one on the same transcript (single run), for the
+        // 24-layer layout.
+        if !checkpointed {
             use dsig_binfield::BinExt;
             use dsig_lattice_pcs::params::ColumnKind;
             use dsig_lattice_pcs::verifier::verify_open_linear;
@@ -180,5 +183,6 @@ fn main() {
             kib(lab.final_witness.len()),
             lab.rounds.len(),
         );
+    }
     }
 }
