@@ -169,7 +169,7 @@
         "arora_ge_samples_log2": 30.92856762093001,
         "meets_128_classical_lattice": false
       },
-      "seconds": 7.487213134765625
+      "seconds": 7.262497901916504
     },
     {
       "name": "hfhss_tmhss_c127_n4608_q2^27p61",
@@ -308,7 +308,7 @@
         "arora_ge_samples_log2": 33.926690537337,
         "meets_128_classical_lattice": true
       },
-      "seconds": 10.600473880767822
+      "seconds": 10.330283880233765
     },
     {
       "name": "darkpouw_tier1_pt6_n2304_joint",
@@ -453,7 +453,7 @@
         "arora_ge_samples_log2": 65.90778075045783,
         "meets_128_classical_lattice": true
       },
-      "seconds": 6.05420708656311
+      "seconds": 5.719030141830444
     },
     {
       "name": "darkpouw_tier1_pt6_n2304_one_corrupt",
@@ -596,7 +596,7 @@
         "arora_ge_samples_log2": 48.95211949246648,
         "meets_128_classical_lattice": true
       },
-      "seconds": 3.4005513191223145
+      "seconds": 3.407099962234497
     },
     {
       "name": "darkpouw_tier1_pt6_n2304_two_corrupt",
@@ -734,7 +734,147 @@
         "arora_ge_samples_log2": 30.92856762093001,
         "meets_128_classical_lattice": false
       },
-      "seconds": 3.3080978393554688
+      "seconds": 3.2665903568267822
+    },
+    {
+      "name": "darkpouw_tier1_pt6_n2304_single_key",
+      "source": "crates/dark-pouw/src/subring_ct_pt.rs (keygen_pt6, SeededPt6ActCt::encrypt, PT6_SINGLE_KEY_ROW_CAP)",
+      "ring": "C_127^(7)[Y]/(Y^128+1)",
+      "note": "single key: the ciphertext holder's view",
+      "n": 2304,
+      "log2_q": 47.315238118203624,
+      "q": 175107974924611,
+      "secret": {
+        "kind": "uniform_ternary",
+        "var": 0.6666666666666666,
+        "p_nonzero": 0.6666666666666666,
+        "pmf": {
+          "-1": 0.3333333333333333,
+          "0": 0.3333333333333333,
+          "1": 0.3333333333333333
+        }
+      },
+      "error": {
+        "kind": "uniform_ternary",
+        "var": 0.6666666666666666,
+        "support": 3
+      },
+      "log2_q_over_sigma_e": 47.6077193685642,
+      "primal_usvp": {
+        "beta_gsa": 452,
+        "m_gsa": 2304,
+        "d_gsa": 4609,
+        "beta": 457,
+        "m": 2304,
+        "d": 4609,
+        "model": "cn11",
+        "classical_bits": 133.444,
+        "quantum_bits": 117.449
+      },
+      "dual": {
+        "classical": {
+          "bits": 131.98399999999998,
+          "beta": 452,
+          "d": 4550,
+          "m": 2246,
+          "log2_inv_eps2": 87.27282338667278
+        },
+        "quantum": {
+          "bits": 116.164,
+          "beta": 452,
+          "d": 4550,
+          "m": 2246,
+          "log2_inv_eps2": 87.27282338667278
+        }
+      },
+      "hybrid": {
+        "classical": {
+          "drop": {
+            "bits": 168.32952569668709,
+            "k": 24,
+            "beta": 445,
+            "log2_success": -38.38952569668709
+          },
+          "mitm": {
+            "bits": 140.93167733556064,
+            "k": 144,
+            "w": 120,
+            "beta": 480,
+            "guess_bits": 127.1010046627741,
+            "log2_success": -3.16361700347656e-06,
+            "log2_babai": -0.7715051279340386
+          },
+          "ordered_dual": {
+            "bits": 130.0202887516623,
+            "g": 32,
+            "beta": 444,
+            "d": 4490,
+            "log2_success": -0.01,
+            "log2_candidates": 50.708800023076996,
+            "log2_dual_vectors": 88.3005036493149,
+            "lattice_bits": 129.648,
+            "guess_bits": 127.83937867094959
+          }
+        },
+        "quantum": {
+          "ordered_dual": {
+            "bits": 113.181852663895,
+            "g": 76,
+            "beta": 440,
+            "d": 4432,
+            "log2_success": -0.01,
+            "log2_candidates": 120.44715005480789,
+            "log2_dual_vectors": 60.09921896533973,
+            "lattice_bits": 113.08,
+            "guess_bits": 109.15286899130136
+          }
+        }
+      },
+      "arora_ge": {
+        "degree": 3,
+        "log2_monomials": 30.92856762093001,
+        "log2_samples_needed": 30.92856762093001,
+        "bits_omega_2_37": 231.4540599232348,
+        "bits_omega_2_81": 274.1314540947342,
+        "sample_cap": 16777216,
+        "xl": {
+          "degree": 11,
+          "log2_monomials": 97.65994089587966
+        }
+      },
+      "henbane_2026_1460": {
+        "applicable": true,
+        "aut_order": 2304,
+        "aut_bits": 11.169925001442312,
+        "lattice_rank": 2304,
+        "ambient_rank": 16128,
+        "rank_matches_n": true,
+        "log2_prob_secret_in_proper_fixed_subring": {
+          "order_2": -1825.8768008307718,
+          "order_3": -2434.5024011076957
+        },
+        "note": "security is charged at rank 18*ny (the fixed subring's Z-rank), never at the ambient 126*ny; orbit-reduced search credits log2|Aut| bits to every exhaustive component"
+      },
+      "cks26_2026_2546": {
+        "q": 175107974924611,
+        "t": null,
+        "delta": 1048576,
+        "threshold_decryption": false,
+        "q_mod_delta": 297283,
+        "divisible": false,
+        "residue_bits": 18.181477440148125
+      },
+      "summary": {
+        "best_attack": "hybrid_ordered_dual",
+        "classical_bits": 130.0202887516623,
+        "best_lattice_attack": "hybrid_ordered_dual",
+        "lattice_classical_bits": 130.0202887516623,
+        "lattice_quantum_bits_primal": 117.449,
+        "lattice_quantum_bits": 113.181852663895,
+        "arora_ge_samples_log2": 30.92856762093001,
+        "meets_128_classical_lattice": true
+      },
+      "seconds": 3.711097002029419
     },
     {
       "name": "darkpouw_tier2_ringfhe_n4608_p61",
@@ -871,7 +1011,7 @@
         "arora_ge_samples_log2": 348.266851723621,
         "meets_128_classical_lattice": true
       },
-      "seconds": 7.18194317817688
+      "seconds": 7.121536016464233
     },
     {
       "name": "ternary_bonsai_4plane_n2304",
@@ -1008,7 +1148,7 @@
         "arora_ge_samples_log2": 65.90778075045783,
         "meets_128_classical_lattice": true
       },
-      "seconds": 4.804409027099609
+      "seconds": 4.770969867706299
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2304_joint",
@@ -1144,7 +1284,7 @@
         "arora_ge_samples_log2": 65.90778075045783,
         "meets_128_classical_lattice": true
       },
-      "seconds": 4.492571115493774
+      "seconds": 4.469265937805176
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2304_one_corrupt",
@@ -1278,7 +1418,7 @@
         "arora_ge_samples_log2": 48.95211949246648,
         "meets_128_classical_lattice": true
       },
-      "seconds": 3.429877996444702
+      "seconds": 3.3990731239318848
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2304_two_corrupt",
@@ -1410,7 +1550,7 @@
         "arora_ge_samples_log2": 30.92856762093001,
         "meets_128_classical_lattice": false
       },
-      "seconds": 3.2339119911193848
+      "seconds": 3.2550342082977295
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2560_joint",
@@ -1546,7 +1686,7 @@
         "arora_ge_samples_log2": 66.9700527356214,
         "meets_128_classical_lattice": true
       },
-      "seconds": 5.777256011962891
+      "seconds": 5.735999822616577
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2560_one_corrupt",
@@ -1680,7 +1820,7 @@
         "arora_ge_samples_log2": 49.71119712273311,
         "meets_128_classical_lattice": true
       },
-      "seconds": 3.7691709995269775
+      "seconds": 3.8042399883270264
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2560_two_corrupt",
@@ -1812,7 +1952,7 @@
         "arora_ge_samples_log2": 31.384201560510007,
         "meets_128_classical_lattice": true
       },
-      "seconds": 3.653904914855957
+      "seconds": 3.8110029697418213
     },
     {
       "name": "darkpouw_bonsai_q5_n2048_joint",
@@ -1948,7 +2088,7 @@
         "arora_ge_samples_log2": 64.7204922940981,
         "meets_128_classical_lattice": true
       },
-      "seconds": 4.659320831298828
+      "seconds": 4.79441499710083
     },
     {
       "name": "darkpouw_bonsai_q5_n2048_one_corrupt",
@@ -2082,7 +2222,7 @@
         "arora_ge_samples_log2": 48.10366657199123,
         "meets_128_classical_lattice": true
       },
-      "seconds": 3.2639591693878174
+      "seconds": 3.184530019760132
     },
     {
       "name": "darkpouw_bonsai_q5_n2048_two_corrupt",
@@ -2214,8 +2354,8 @@
         "arora_ge_samples_log2": 30.419261739165094,
         "meets_128_classical_lattice": true
       },
-      "seconds": 3.0720431804656982
+      "seconds": 2.9226369857788086
     }
   ],
-  "seconds": 91.34962296485901
+  "seconds": 94.14114689826965
 }

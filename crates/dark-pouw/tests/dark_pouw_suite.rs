@@ -275,7 +275,7 @@ fn freshness_tooth_pt6_noise_not_recomputable_and_default_encryptions_differ() {
             .iter()
             .enumerate()
             .map(|(col, a_col)| {
-                let sa = ctx6.mul_mod_qpt6(&sk6.s_eval, a_col);
+                let sa = ctx6.mul_mod_qpt6(sk6.s_eval(), a_col);
                 (0..b_tok)
                     .map(|row| {
                         let ph = (ct.b_body[row * k + col] as i128 + sa[row] as i128 - (msg[row * k + col] as i128) * DELTA_PT6 as i128)

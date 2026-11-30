@@ -894,7 +894,7 @@ fn main() -> Result<(), String> {
     let sk_sh = keygen_pt6_3custodian(&ctx, &key_seeds(b"qwen35-e2e/pt6-key"));
     println!(
         "\n--- [V1 Baseline] Subring-RLWE (rows_pad=2432) + 4096-Bucket Linear DPF (sk_l1=[{},{},{}]) ---",
-        sk_sh.shares[0].l1_norm, sk_sh.shares[1].l1_norm, sk_sh.shares[2].l1_norm
+        sk_sh.share_l1_norms()[0], sk_sh.share_l1_norms()[1], sk_sh.share_l1_norms()[2]
     );
     let rep = run_layer0_swiglu_3custodian(&h_l0, m_tok, pub_rms_prescale, post_ln_w, &qw_gate, &qw_up, &qw_down, &ctx, &sk_sh, &crt9, &seeds);
     let y_cos = cosine_sim(&y_ref, &rep.y_dark);
@@ -1060,7 +1060,7 @@ fn write_results_json(
 
     let json = format!(
 "{{\n  \"workload\": \"Qwen/Qwen3.5-0.8B-Base Layer-0 SwiGLU MLP (3-Custodian Threshold RLWE + Verifiable DPF Splines + Dark-PoUW)\",\n{prov}  \"tile_r\": {TILE_R},\n  \"threads\": {},\n  \"prompt_tokens_total\": {m_tok},\n  \"rows_pad\": {},\n  \"custodian_key_l1_norms\": [{}, {}, {}],\n  \"checkpoint_load_s\": {load_s:.4},\n  \"swiglu_cosine_vs_bf16_f32\": {y_cos:.8},\n  \"swiglu_max_abs_diff\": {y_max_abs:.6},\n  \"ciphertext_uniformity\": {{\n    \"samples\": {},\n    \"quantile_chi2_df255\": {:.4},\n    \"quantile_z_score\": {:.4},\n    \"quantile_entropy_bits\": {:.6},\n    \"plane0_chi2_df250\": {:.4},\n    \"plane0_entropy_bits\": {:.6}\n  }},\n  \"totals_ms\": {{\n    \"e2e_total_ms\": {e2e_total_ms:.3},\n    \"rmsnorm_3pc_ms\": {:.3},\n    \"silu_3pc_ms\": {:.3},\n    \"hadamard_3pc_ms\": {:.3},\n    \"rescale_3pc_ms\": {:.3},\n    \"encrypt_3pc_ms\": {enc_ms:.3},\n    \"miner_expand_ms\": {exp_ms:.3},\n    \"miner_commit_ms\": {com_ms:.3},\n    \"bare6_gemm_ms\": {bare6_ms:.3},\n    \"miner_noise9_ms\": {noise_ms:.3},\n    \"miner_fused_gemm_ts256_9_ms\": {mine_ms:.3},\n    \"miner_skinny_denoise9_ms\": {den_ms:.3},\n    \"miner_solve9_wall_ms\": {solve_ms:.3},\n    \"stacked_cheater9_wall_ms\": {cheat_ms:.3},\n    \"aggregate_c_eff_ratio\": {:.6},\n    \"prove_winning_tile_ms\": {prv_ms:.3},\n    \"verify_winning_tile_ms\": {ver_ms:.3},\n    \"crt9_reconstruct_ms\": {crt_ms:.3},\n    \"settle_dual_prime_ms\": {frv_ms:.3},\n    \"distributed_decrypt_3pc_ms\": {ddec_ms:.3}\n  }},\n  \"wan_bytes\": {{\n    \"weight_upload_bytes\": 0,\n    \"rlwe_act_upload_bytes\": {},\n    \"miner_6plane_download_bytes\": {},\n    \"proofs_cbor_bytes\": {},\n    \"proofs_flat_bytes\": {},\n    \"rmsnorm_dpf_key_bytes\": {},\n    \"silu_dpf_key_bytes\": {}\n  }},\n  \"wire_framing_comparison\": {{\n    \"proof_dcbor_bytes\": {}, \"proof_dcbor_enc_us\": {:.3}, \"proof_dcbor_dec_us\": {:.3},\n    \"proof_flat_bytes\": {}, \"proof_flat_enc_us\": {:.3}, \"proof_flat_dec_us\": {:.3},\n    \"act_ct_dcbor_uint_bytes\": {}, \"act_ct_dcbor_enc_us\": {:.3}, \"act_ct_dcbor_dec_us\": {:.3},\n    \"act_ct_flat_u48_bytes\": {}, \"act_ct_flat_enc_us\": {:.3}, \"act_ct_flat_dec_us\": {:.3}\n  }},\n  \"prompts\": [\n{}\n  ],\n  \"projections\": [\n{}\n  ]\n}}\n",
-        num_threads(), p0.dims.0, sk_sh.shares[0].l1_norm, sk_sh.shares[1].l1_norm, sk_sh.shares[2].l1_norm,
+        num_threads(), p0.dims.0, sk_sh.share_l1_norms()[0], sk_sh.share_l1_norms()[1], sk_sh.share_l1_norms()[2],
         rep.ct_unif.samples, rep.ct_unif.quantile_chi2_df255, rep.ct_unif.quantile_z_score,
         rep.ct_unif.quantile_entropy_bits, rep.ct_unif.plane0_chi2_df250, rep.ct_unif.plane0_entropy_bits,
         rep.rmsnorm_3pc_ms, rep.silu_3pc_ms, rep.hadamard_3pc_ms, rep.rescale_3pc_ms,

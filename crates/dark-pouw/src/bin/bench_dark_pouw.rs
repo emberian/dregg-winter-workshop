@@ -163,7 +163,7 @@ fn bench_e2e_tiers(quick: bool) {
     assert!(err1 < DELTA_PT6 / 2);
     println!(
         "Tier-1 C_127^(7) 6-Plane (`ct x pub W`, {bt1}x{k1}x{n1}, r={r1}, rows_pad={rpad1}, sk_l1={}): WAN {:.2} MiB (vs {:.2} MiB unseeded, {:.2}x; W=0B!), enc {t_enc1:.1}ms, exp {t_exp1:.1}ms, com {t_com1:.1}ms, bare {t_bare1:.1}ms, solve {t_hon1:.1}ms ({:.1}%), settle {t_set1:.1}ms, dec {t_dec1:.1}ms, max_err={err1}/{}",
-        sk1.l1_norm, ct1.wan_bytes() as f64 / 1048576.0, ct1.unseeded_wan_bytes() as f64 / 1048576.0,
+        sk1.l1_norm(), ct1.wan_bytes() as f64 / 1048576.0, ct1.unseeded_wan_bytes() as f64 / 1048576.0,
         ct1.unseeded_wan_bytes() as f64 / ct1.wan_bytes() as f64, (t_hon1 / t_bare1 - 1.0) * 100.0, DELTA_PT6 / 2
     );
 
