@@ -588,7 +588,12 @@ impl ZClient {
         };
         let parts: Vec<_> = msgs.iter().map(|m| parse(m)).collect();
         let (tag, frac) = (parts[0].0.clone(), parts[0].1);
-        let sum: Vec<(u64, u64)> = (0..parts[0].2.len()).map(|i| Zm::add(Zm::add(parts[0].2[i], parts[1].2[i]), parts[2].2[i])).collect();
+        // The tag and scale are not MAC'd: all three custodians must send the same ones (a custodian that sends another
+        // scale would rescale the decoded output while the MAC check, which binds only the integers, passes).
+        if parts.iter().any(|q| q.0 != tag || q.1 != frac || q.2.len() != parts[0].2.len()) {
+            self.plane_reject.get_or_insert(format!("CLIENT_PLANE_REJECT: the custodians disagree on the tag, scale or length of opening {tag}"));
+        }
+        let sum: Vec<(u64, u64)> = (0..parts.iter().map(|q| q.2.len()).min().unwrap_or(0)).map(|i| Zm::add(Zm::add(parts[0].2[i], parts[1].2[i]), parts[2].2[i])).collect();
         let pinv = dark_nonlin::rns_trunc::p61_inv_mod_m61();
         let mut val = Vec::with_capacity(sum.len());
         for (i, &(a, b)) in sum.iter().enumerate() {

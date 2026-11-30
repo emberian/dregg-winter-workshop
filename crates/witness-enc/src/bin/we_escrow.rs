@@ -97,24 +97,8 @@ fn main() -> Result<()> {
             let dec_s = t.elapsed().as_secs_f64();
             let ok = matches!(&out, Outcome::Message(m) if m[..] == key[..]);
             ensure!(ok, "the violating leaf did not recover the key: {rep:?}");
-            let mut forced_json = String::from("null");
-            if forced {
-                let ev = Evidence { index: 0, batch: batches[0].clone(), path: path(&lv, 0) };
-                let (_, w) = build(&st, Some(&ev))?;
-                let w = w.unwrap();
-                ensure!(s.check(&w).is_err(), "leaf 0 must be within the envelope");
-                let t = Instant::now();
-                let mut input = BufReader::with_capacity(1 << 22, File::open(ct_path)?);
-                let (out, frep) = decrypt_forced(&s, &p, &w, &mut input, &opts)?;
-                ensure!(matches!(out, Outcome::Refused), "a within-envelope leaf decrypted");
-                forced_json = format!(
-                    "{{\"refused\":true,\"seconds\":{:.1},\"giant_steps\":{}}}",
-                    t.elapsed().as_secs_f64(),
-                    frep.search.giant_steps
-                );
-            }
             println!(
-                "{{\"node\":\"{node:?}\",\"depth\":{depth},\"samples\":{samples},\"unknowns\":{},\"constraints\":{},\"fmax\":{},\"nonzeros\":{},\"build_s\":{build_s:.2},\"threads\":{},\"validate_points\":{validate},\"ciphertext_bytes\":{ct_len},\"g1\":{},\"g2\":{},\"encrypt_s\":{enc_s:.1},\"encrypt_qap_s\":{:.1},\"decrypt_s\":{dec_s:.1},\"decrypt_prepare_s\":{:.1},\"decrypt_combine_s\":{:.1},\"decrypt_search_s\":{:.1},\"baby_steps\":{},\"giant_steps\":{},\"full_checks\":{},\"roundtrip\":{ok},\"forced_non_witness\":{forced_json}}}",
+                "{{\"node\":\"{node:?}\",\"depth\":{depth},\"samples\":{samples},\"unknowns\":{},\"constraints\":{},\"fmax\":{},\"nonzeros\":{},\"build_s\":{build_s:.2},\"threads\":{},\"validate_points\":{validate},\"ciphertext_bytes\":{ct_len},\"g1\":{},\"g2\":{},\"encrypt_s\":{enc_s:.1},\"encrypt_qap_s\":{:.1},\"decrypt_s\":{dec_s:.1},\"decrypt_prepare_s\":{:.1},\"decrypt_combine_s\":{:.1},\"decrypt_search_s\":{:.1},\"baby_steps\":{},\"giant_steps\":{},\"full_checks\":{},\"roundtrip\":{ok}}}",
                 sh.unknowns,
                 sh.constraints,
                 sh.fmax,
@@ -130,6 +114,27 @@ fn main() -> Result<()> {
                 rep.search.giant_steps,
                 rep.search.full_checks,
             );
+            if forced {
+                // A non-witness cannot finish the full search at Table 4 ((N + 1)(g + 1) is
+                // about 2^69), so its search is capped at four times the honest run's giant
+                // steps: what the honest decryption needed, with room to spare.
+                let cap = 4 * rep.search.giant_steps.max(1 << 16);
+                let ev = Evidence { index: 0, batch: batches[0].clone(), path: path(&lv, 0) };
+                let (_, w) = build(&st, Some(&ev))?;
+                let w = w.unwrap();
+                ensure!(s.check(&w).is_err(), "leaf 0 must be within the envelope");
+                let t = Instant::now();
+                let mut input = BufReader::with_capacity(1 << 22, File::open(ct_path)?);
+                let fopts = DecryptOptions { max_giant_steps: Some(cap), ..opts.clone() };
+                let (out, frep) = decrypt_forced(&s, &p, &w, &mut input, &fopts)?;
+                ensure!(matches!(out, Outcome::Refused), "a within-envelope leaf decrypted");
+                println!(
+                    "{{\"forced_non_witness\":{{\"refused\":true,\"seconds\":{:.1},\"giant_step_cap\":{cap},\"giant_steps\":{},\"full_checks\":{}}}}}",
+                    t.elapsed().as_secs_f64(),
+                    frep.search.giant_steps,
+                    frep.search.full_checks
+                );
+            }
             Ok(())
         }
         _ => bail!("usage: we_escrow shape DEPTH SAMPLES | run DEPTH SAMPLES toy|table4 CIPHERTEXT_PATH [--forced-non-witness]"),
