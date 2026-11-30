@@ -1172,6 +1172,35 @@ mod tests {
         // A parameter vector of the wrong length composes nothing.
         assert!(crate::tape_loader::batch_tape_pin(&[vec![Fp::ZERO; 62]], 0).is_none());
     }
+    /// `batch_tape` composes only statements `FbaBatchSound.batchR_sound` covers
+    /// (`FbaStmt.Canon`): each malformed parameter vector or volume below is refused, and the
+    /// well-formed one it is mutated from is composed.
+    #[test]
+    fn batch_tape_refuses_statements_outside_the_theorem() {
+        let ok = |i: usize| order_params([7, 9], i, [Fp::new(3); 6], u64::MAX - i as u64, 5);
+        let good = vec![ok(0), ok(1)];
+        let pin = crate::tape_loader::batch_tape_pin;
+        assert!(pin(&good, 4).is_some());
+        let mutate = |f: &dyn Fn(&mut Vec<Vec<Fp>>)| {
+            let mut v = good.clone();
+            f(&mut v);
+            v
+        };
+        let cases: [(&str, Vec<Vec<Fp>>, u64); 6] = [
+            ("a note bit that is not a bit", mutate(&|v| v[1][22 + 7] = Fp::new(2)), 4),
+            ("a note top of 26 bits", mutate(&|v| v[0][61] = Fp::new(1 << 25)), 4),
+            ("a public tick of 8 bits", mutate(&|v| { v[0][62] = Fp::new(128); v[1][62] = Fp::new(128) }), 4),
+            ("orders at different public ticks", mutate(&|v| v[1][62] = Fp::new(6)), 4),
+            ("a parameter vector of the wrong length", mutate(&|v| { v[1].pop(); }), 4),
+            ("a 35-bit volume", good.clone(), 1 << 34),
+        ];
+        for (what, orders, volume) in cases {
+            assert!(pin(&orders, volume).is_none(), "{what}");
+        }
+        // The order count bound (`2^18`, so no 34-bit running sum wraps) is checked first; a
+        // book of that size is not built here.
+        assert!(pin(&vec![Vec::new(); 1 << 18], 0).is_none());
+    }
     /// Teeth of the placed templates: the interface outputs of an order and the inlined note
     /// bits are rows of the batch tape. Forging any of the nine output wires of an order is
     /// rejected (its output row, and for the outputs read downstream also the next template's

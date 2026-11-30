@@ -639,9 +639,27 @@ const ORDER: (&str, usize, usize, usize) = ("dark-fba/order/v1", 63, 10, 9);
 const TAIL: (&str, usize, usize, usize) = ("dark-fba/tail/v1", 2, 10, 0);
 
 
+/// The order parameter vectors and volume are a statement `FbaBatchSound.batchR_sound` is
+/// proved for (`FbaStmt.Canon`, with `OrderStmt.params`): fewer than `2^18` orders (no 34-bit
+/// running sum wraps), a 34-bit volume, and per order 63 parameters whose 39 note bits are bits,
+/// whose note top is below `2^25` (a 64-bit note) and whose public tick, shared by every order,
+/// is below `2^7`. The header state and digest limbs are canonical as field elements.
+fn batch_stmt_wf(orders: &[Vec<Fp>], volume: u64) -> bool {
+    let tick = orders.first().and_then(|v| v.get(ORDER.1 - 1)).copied();
+    orders.len() < 1 << 18
+        && volume < 1 << 34
+        && orders.iter().all(|v| {
+            v.len() == ORDER.1
+                && v[22..61].iter().all(|b| b.value() <= 1)
+                && v[61].value() < 1 << 25
+                && v[62].value() < 1 << 7
+                && Some(v[62]) == tick
+        })
+}
+
 /// `Fba.batchTape`: the head, one order template per entry of `orders` (parameter vectors), and
-/// the tail, placed by `R1csPlace`. `None` if a template is not pinned or a vector has the wrong
-/// length.
+/// the tail, placed by `R1csPlace`. `None` if a template is not pinned or the statement is not
+/// one the batch soundness theorem covers ([`batch_stmt_wf`]).
 pub(crate) fn batch_tape(orders: &[Vec<Fp>], volume: u64) -> Option<Tape> {
     let load = |(name, params, inputs, outputs): (&str, usize, usize, usize)| {
         let c = pinned_circuit(name, 1)?;
@@ -651,7 +669,7 @@ pub(crate) fn batch_tape(orders: &[Vec<Fp>], volume: u64) -> Option<Tape> {
             .then_some(&c.tape)
     };
     let (head, order, tail_t) = (load(HEAD)?, load(ORDER)?, load(TAIL)?);
-    if orders.iter().any(|v| v.len() != ORDER.1) {
+    if !batch_stmt_wf(orders, volume) {
         return None;
     }
     let mut parts = Vec::with_capacity(orders.len() + 2);
