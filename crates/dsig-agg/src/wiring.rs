@@ -1236,6 +1236,116 @@ mod tests {
 
     /// The descriptor's own gates and buses, evaluated over `Fp` on every row of the assignment
     /// the encoding, the honest table and the honest auxiliaries define.
+    /// The statement and the equations the derivation hands the sumcheck meet the model of
+    /// `lean/Dsig/Emit/WotsMerkleWiringStmt.lean`: `DigestCover`, `SpongeCover` and, per
+    /// permutation, every clause of `PermInfoOf` (the hypotheses of `wiringStmt_sound`).
+    #[test]
+    fn derived_equations_meet_the_lean_statement_model() {
+        use std::collections::HashSet;
+        let calls = many_xmss_calls(3);
+        let instances = total_permutations(&calls).next_power_of_two();
+        let columns = public_columns(&calls, instances).unwrap();
+        let perms = columns.perms;
+        let byte = |side: usize, p: usize, c: usize| columns.byte(side, p, c);
+        let flag = |b: relation::PubByte, f: u8| (b.flags >> f) & 1 == 1;
+        // DigestCover: copy bytes name `(link, link_byte)`, in range, digest-active, distinct, onto.
+        let mut named = HashSet::new();
+        for p in 0..perms {
+            for c in 0..STATE_BYTES {
+                let b = byte(0, p, c);
+                if flag(b, KIN_COPY) {
+                    let (q, d) = (b.link as usize, b.link_byte as usize);
+                    assert!(q < perms && d < STATE_BYTES);
+                    assert!(flag(byte(1, q, d), KOUT_DIGEST));
+                    assert!(named.insert((q, d)), "DigestPtrInj");
+                }
+            }
+        }
+        let digests = (0..perms).flat_map(|q| (0..STATE_BYTES).map(move |d| (q, d))).filter(|&(q, d)| flag(byte(1, q, d), KOUT_DIGEST)).count();
+        assert_eq!(named.len(), digests, "DigestPtrOnto");
+        assert!(digests > 0);
+        // SpongeCover: next bytes name `(link, c)`, in range, continuation-active, distinct, onto.
+        let mut sponge_src = HashMap::new();
+        for p in 0..perms {
+            for c in 0..STATE_BYTES {
+                let b = byte(1, p, c);
+                if flag(b, KOUT_NEXT) {
+                    let t = b.link as usize;
+                    assert!(t < perms && flag(byte(0, t, c), KIN_SPONGE));
+                    assert!(sponge_src.insert((t, c), p).is_none(), "SpongeCover injectivity");
+                }
+            }
+        }
+        let sponges = (0..perms).flat_map(|t| (0..STATE_BYTES).map(move |c| (t, c))).filter(|&(t, c)| flag(byte(0, t, c), KIN_SPONGE)).count();
+        assert_eq!(sponge_src.len(), sponges, "SpongeCover onto");
+        assert!(sponges > 0);
+        // PermInfoOf, clause by clause.
+        let (mut checked, mut chained, mut copying, mut expecting) = (0, 0, 0, 0);
+        wots_merkle_relation()
+            .for_each_perm(&columns, |info| {
+                let p = info.perm as usize;
+                let anchored = |c: usize| flag(byte(0, p, c), KIN_IS_CONST) || flag(byte(0, p, c), KIN_COPY);
+                let chain_src = |(q, sc): (usize, usize), c: usize| p > 0 && q == p - 1 && sc == c;
+                let srcs = |c: usize| {
+                    let b = byte(0, p, c);
+                    let mut v = Vec::new();
+                    if flag(b, KIN_COPY) {
+                        v.push((b.link as usize, b.link_byte as usize));
+                    }
+                    if flag(b, KIN_SPONGE) {
+                        v.push((sponge_src[&(p, c)], c));
+                    }
+                    v
+                };
+                let copies: Vec<(usize, usize, usize)> = info.copies.iter().map(|&(dl, q, l)| (dl as usize, q as usize, l as usize)).collect();
+                for c in 0..STATE_BYTES {
+                    let b = byte(0, p, c);
+                    assert!(!(flag(b, KIN_IS_CONST) && flag(b, KIN_COPY)));
+                    assert_eq!((info.masks[c / 8] >> (c % 8)) & 1 == 1, anchored(c));
+                    if !anchored(c) {
+                        continue;
+                    }
+                    assert_eq!(info.consts[c], if flag(b, KIN_IS_CONST) { b.bits } else { 0 });
+                    let s = srcs(c);
+                    assert_eq!(info.chain, s.iter().filter(|&&q| chain_src(q, c)).count() % 2 == 1);
+                    match s.iter().copied().filter(|&q| !chain_src(q, c)).collect::<Vec<_>>().as_slice() {
+                        [] => assert!(copies.iter().all(|e| e.0 != c / 8)),
+                        &[(q, sc)] => assert!(sc < DIGEST_BYTES && sc % 8 == c % 8 && copies.contains(&(c / 8, q, sc / 8))),
+                        _ => panic!("two copies into one byte"),
+                    }
+                }
+                if (0..STATE_BYTES).all(|c| !anchored(c)) {
+                    assert!(!info.chain);
+                }
+                let lanes: HashSet<usize> = copies.iter().map(|e| e.0).collect();
+                assert_eq!(lanes.len(), copies.len());
+                for &(dl, q, l) in &copies {
+                    assert!(dl < LANES);
+                    for k in 0..8 {
+                        let c = 8 * dl + k;
+                        assert!(anchored(c));
+                        assert_eq!(srcs(c).into_iter().filter(|&x| !chain_src(x, c)).collect::<Vec<_>>(), vec![(q, 8 * l + k)]);
+                    }
+                }
+                let root = |c: usize| flag(byte(1, p, c), KOUT_IS_ROOT);
+                assert!((0..STATE_BYTES).all(|c| !root(c) || c < DIGEST_BYTES));
+                match &info.expect {
+                    None => assert!((0..STATE_BYTES).all(|c| !root(c))),
+                    Some(e) => {
+                        assert!((0..DIGEST_BYTES).all(root));
+                        assert!((0..DIGEST_BYTES).all(|c| e[c] == byte(1, p, c).bits));
+                    }
+                }
+                checked += 1;
+                chained += usize::from(info.chain);
+                copying += usize::from(!info.copies.is_empty());
+                expecting += usize::from(info.expect.is_some());
+            })
+            .unwrap();
+        assert_eq!(checked, perms);
+        assert!(chained > 0 && copying > 0 && expecting > 0, "{chained} {copying} {expecting}");
+    }
+
     #[test]
     fn honest_assignment_satisfies_every_descriptor_gate_and_bus() {
         use dsig_field::Fp;
