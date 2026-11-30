@@ -444,21 +444,36 @@ impl CoVerifier for QsVerifier<'_> {
     }
 }
 
+/// A lie the soundness tests make inside Fiat-Shamir, so that the check it targets, not the
+/// grinding, is what has to catch it.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lie {
+    None,
+    /// Send `H(c_{i+1})` with one bit flipped.
+    Hash(usize),
+    /// Send the mask block of `c_{i+1}` plus one.
+    Mask(usize),
+    /// Commit `d` with bit `t` flipped, while the coprocessor uses the true `d`.
+    TableBit(usize),
+}
+
 /// Prove `inst` with the wires `w`: commit the VOLE, commit `d` and the corrections on the
 /// spine, and run the coprocessor.
 pub fn prove_agg(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed_bytes: [u8; 32]) -> Result<AggProof, VoleError> {
     let (msg1, st) = commit(inst, params, w, seed_bytes, Masking::Full)?;
-    finish_agg(msg1, st, params)
+    finish_agg(msg1, st, params, Lie::None)
 }
 
-/// [`prove_agg`] without the witness check: a prover that lies (soundness tests only).
+/// [`prove_agg`] without the witness check, and with a `lie`: a prover that lies (soundness
+/// tests only).
 #[doc(hidden)]
-pub fn prove_agg_unchecked(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed_bytes: [u8; 32]) -> Result<AggProof, VoleError> {
+pub fn prove_agg_lying(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed_bytes: [u8; 32], lie: Lie) -> Result<AggProof, VoleError> {
     let (msg1, st) = commit_unchecked(inst, params, w, seed_bytes, Masking::Full)?;
-    finish_agg(msg1, st, params)
+    finish_agg(msg1, st, params, lie)
 }
 
-fn finish_agg(msg1: Msg1, st: ProverState<'_>, params: &Params) -> Result<AggProof, VoleError> {
+fn finish_agg(msg1: Msg1, st: ProverState<'_>, params: &Params, lie: Lie) -> Result<AggProof, VoleError> {
     let shape = &st.shape;
     let ts = TableShape::new(shape, params);
     let layout = ts.layout();
@@ -471,7 +486,13 @@ fn finish_agg(msg1: Msg1, st: ProverState<'_>, params: &Params) -> Result<AggPro
         let base = layout.position(seg, j << ts.col_vars) / 64;
         table[base..base + x.len()].copy_from_slice(x);
     };
-    put(&mut table, 0, &d);
+    if let Lie::TableBit(pos) = lie {
+        let mut bad = d.clone();
+        bad[pos / 64] ^= 1 << (pos % 64);
+        put(&mut table, 0, &bad);
+    } else {
+        put(&mut table, 0, &d);
+    }
     for (i, c) in msg1.corrections.iter().enumerate() {
         put(&mut table, i + 1, c);
     }
@@ -480,8 +501,13 @@ fn finish_agg(msg1: Msg1, st: ProverState<'_>, params: &Params) -> Result<AggPro
     let c1 = seed(&mut t);
     let msg2 = st.respond1(&c1);
     let h = VoleHash::new(&c1, shape.lhat, params.hash_rows);
-    let hc: Vec<Vec<u64>> = msg1.corrections.iter().map(|c| h.hash(c)).collect();
-    let cstar: Vec<Gf> = msg1.corrections.iter().map(|c| at_bit(c, shape.ell1)).collect();
+    let mut hc: Vec<Vec<u64>> = msg1.corrections.iter().map(|c| h.hash(c)).collect();
+    let mut cstar: Vec<Gf> = msg1.corrections.iter().map(|c| at_bit(c, shape.ell1)).collect();
+    match lie {
+        Lie::Hash(i) => hc[i][2] ^= 1 << 7,
+        Lie::Mask(i) => cstar[i] += Gf::ONE,
+        Lie::None | Lie::TableBit(_) => {}
+    }
     absorb_words(&mut t, &msg2.u_hash);
     t.absorb(LABEL_MSG, &msg2.h_v);
     hc.iter().for_each(|x| absorb_words(&mut t, x));
