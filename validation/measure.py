@@ -294,7 +294,7 @@ def intruder(core):
 
 
 def self_test_isolation():
-    """Tooth for the isolation check. A busy loop pinned onto a measurement core, either one the workload does not use
+    """Negative check of the isolation check. A busy loop pinned onto a measurement core, either one the workload does not use
     or one it does, must make the idle check refuse and the capture be discarded. With no intruder, and with the
     intruder on a core outside the measurement set, both must accept."""
     if len(MEAS) < 5:

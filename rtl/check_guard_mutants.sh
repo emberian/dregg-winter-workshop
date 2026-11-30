@@ -45,6 +45,6 @@ variant() {
 }
 
 variant real
-if variant nosat; then echo "TOOTH MISSING: cosim passes without the ovf == 127 pre-fold" >&2; exit 1; fi
+if variant nosat; then echo "MUTANT SURVIVES: cosim passes without the ovf == 127 pre-fold" >&2; exit 1; fi
 variant nocnt || true
-echo "guard tooth: OK"
+echo "guard mutants: the pre-fold mutant is caught"
