@@ -82,6 +82,36 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
   accepts: a constant defined under a base constant's name at a type the
   base constant cannot have (tests/base_name_definitions_link.sh).
 
+### Measurements (hbox, under swarm-build)
+
+`panzk-art` on one article, default (`checkFile`) against `--whole`
+(`readFile` then `checkText`), same reports; peak RSS from `/usr/bin/time`:
+
+| article | commands | `--whole` | streaming |
+|---|---|---|---|
+| bool_defs | 6,573 | 7 MB | 6 MB |
+| pair | 341,082 | 68 MB | 18 MB |
+| panSem | 3,679,775 | 591 MB | 179 MB |
+| words | 8,448,127 | 1.35 GB | 334 MB |
+| bitstring | 8,847,594 | 1.41 GB | 360 MB |
+
+Wall time is within 20% either way (bitstring 28 s whole, 23 s streaming).
+What is left is the store: about 2.5 million interned terms for words.
+
+`panzk-art --link`, at fdddc44 and since:
+
+- the eight vendored articles: 70 / 4114 / 125 / 310 as above, exit 3,
+  1.1 s, 71 MB;
+- all 99 Pancake articles in `articles/pancake/ORDER`: 7.5 min, peak RSS
+  377 MB for the process (1.36 GB for the job's whole cgroup, page cache
+  included). With `eraseTm`-based linking (before 1fd9ccb) the same run
+  hit a 40 GB address-space cap, and was killed at 64 GB without one. The
+  verified check refuses the closure at the instance check. The
+  diagnostics show why: in `string.ot.art`,
+  `HOL4.ternaryComparisons.num_compare` occurs at
+  `num -> num -> ordering?` (`ordering` imported, undefined) while its
+  definition's type has `ordering!` (defined). That is gap 2 below.
+
 ## Type definitions in linking (open, design)
 
 Every Pancake article defines datatypes, so the verified link check
