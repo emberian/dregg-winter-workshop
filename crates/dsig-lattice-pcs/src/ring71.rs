@@ -539,7 +539,7 @@ mod tests {
         assert!(diff.0.iter().any(|&s| s == Fp::ZERO));
         assert_ne!(xr, yr);
 
-        // The same construction in Phi_71: two weight-16 challenges, any shape, differ by a unit.
+        // One such pair in Phi_71: two weight-16 elements differ by a unit, as every pair does in a field.
         let mut a = [0i64; DEG71];
         let mut b = [0i64; DEG71];
         for k in 0..16 {

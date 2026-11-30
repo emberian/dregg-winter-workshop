@@ -13,12 +13,15 @@
 //! * [`Ring71`] (`Z_p61[X] / Phi_71`, a field): a false lane identity is a nonzero polynomial of
 //!   degree `2 a - 2` over the field, so one challenge from the weight-34 set errs with probability
 //!   at most `(2a - 2) / |C|`; arity 3 gives `4 / 2^134.56 = 2^-132.6`
-//!   (`Dsig.Crypto.Phi71Field.labrador_fold_error`). One uniform lane batches the commitment rows:
+//!   (`Dsig.Crypto.Phi71Field.labrador_fold_error` proves at most `2^-132`). One uniform lane batches the commitment rows:
 //!   error `RANK / p61^70`.
 //! * The norm: `||x u||_inf <= 2 ||x||_1 ||u||_inf = 136 ||u||_inf`, so `z` grows by
 //!   `1 + 136 + 136^2 = 18633 < 2^14.2` over the input digits (`|d| <= 2^14`). Two balanced base-`2^15`
 //!   digits cover that (`FINAL_MAX_ABS71 < 2^28.2`), and the witness shrinks by `2/3` a round.
 //!   Rank 12 binds `||z||_2 <= 2^35.4` at root-Hermite factor `1.0045` (`notes/compress.md`).
+//!
+//! The exact fold error is `4 / |C| = 2^-132.56`; the Lean statement proves the weaker
+//! `#bad * 2^132 <= |C|`.
 
 use dsig_field::fp::Fp;
 use dsig_field::par;
@@ -71,8 +74,31 @@ pub trait LabRing: Copy + Eq + core::fmt::Debug + Send + Sync + 'static {
 }
 
 /// `Z_p61[X] / Phi_71`, computed in the evaluation domain of [`Ring71Ntt`].
+///
+/// The field is private, and every constructor ([`LabRing::from_signed`], [`LabRing::random`],
+/// [`LabRing::from_wire`], the challenge samplers, [`Ring71::from_ntt`]) yields the evaluation of a
+/// reduced element (a polynomial of degree at most 69); `add`, `sub`, `scale_fp` and `mul` keep
+/// that property. The products the protocol computes slot by slot are exact only for such
+/// vectors: for an arbitrary vector of 256 slots, the slotwise product and the product of the
+/// reductions differ, and a forged commitment could multiply to zero against a challenge while
+/// hashing as a nonzero element (`tooth_a_non_canonical_slot_vector_cannot_enter_a_proof`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ring71(pub Ring71Ntt);
+pub struct Ring71(Ring71Ntt);
+
+impl Ring71 {
+    /// The element whose evaluations are `v`, if `v` is the evaluation of a reduced element.
+    pub fn from_ntt(v: Ring71Ntt) -> Option<Self> {
+        (v.to_coeff().to_ntt() == v).then_some(Self(v))
+    }
+
+    pub fn ntt(&self) -> &Ring71Ntt {
+        &self.0
+    }
+
+    pub fn coeff(&self) -> Ring71Coeff {
+        self.0.to_coeff()
+    }
+}
 
 /// `(1 + 136 + 136^2) * 2^14`: the bound on a fold of three base-`2^15` digit vectors.
 pub const FINAL_MAX_ABS71: i64 = (1 + 136 + 136 * 136) * (1 << 14);
@@ -610,5 +636,37 @@ mod tests {
         wide.extend(pack_signed_flat(&z, b[0] as u32 + 1));
         assert_eq!(unpack_final::<Ring71>(&wide, 3), Err(LabradorError::Shape));
         assert!(pack_final::<Ring71>(&[FINAL_MAX_ABS71 + 1]).is_none());
+    }
+
+    /// An arbitrary vector of 256 slots is not an element. The one-hot `e0` (a 1 in slot 0)
+    /// reduces to the nonzero `256^-1 (1 + X + ... + X^42)`, so it hashes as that element; but a
+    /// weight-34 challenge `x` with coefficient sum 0 has slot 0 equal to 0, so the slotwise product
+    /// `e0 * x^2` is the zero vector. A commitment entry `e0` would then fold to zero against such
+    /// challenges (about one in 23) while the transcript bound a nonzero element: the Ajtai check
+    /// would accept the zero witness for a commitment that is not its commitment. `Ring71` admits
+    /// only reduced evaluations, so `e0` is refused, and its reduction multiplies correctly.
+    #[test]
+    fn tooth_a_non_canonical_slot_vector_cannot_enter_a_proof() {
+        let mut e0 = Ring71Ntt::ZERO;
+        e0.0[0] = Fp::ONE;
+        let r0 = e0.to_coeff();
+        assert!(!r0.is_zero());
+        let mut xc = [0i64; DEG71];
+        for k in 0..17 {
+            xc[k] = 1;
+            xc[k + 17] = -1;
+        }
+        let x = Ring71::from_signed(&xc);
+        let x2 = x.mul(&x);
+        // The raw slot vector: slotwise product with x^2 is zero.
+        let raw = Ring71Acc(core::array::from_fn(|s| e0.0[s] * x2.0.0[s])).reduce();
+        assert!(raw.is_zero(), "the slotwise product vanishes");
+        // The element it hashes as: the true product is not zero.
+        assert!(!r0.mul(&x2.coeff()).is_zero());
+        // The type refuses the raw vector and accepts its reduction, which multiplies correctly.
+        assert!(Ring71::from_ntt(e0).is_none());
+        let canon = Ring71::from_ntt(r0.to_ntt()).unwrap();
+        assert_eq!(canon.mul(&x2).coeff(), r0.mul(&x2.coeff()));
+        assert_eq!(Ring71::from_wire(&canon.to_wire()), Some(canon));
     }
 }
