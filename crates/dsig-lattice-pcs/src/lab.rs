@@ -115,7 +115,10 @@ impl LabRing for Ring71 {
     const LIMBS: usize = 2;
     const DIGIT_BITS: u32 = 15;
     const FINAL_MAX_ABS: i64 = FINAL_MAX_ABS71;
-    const STOP_WIDTH: usize = 128;
+    /// Another round costs `ARITY * RANK + LANES * (2 ARITY - 2) = 40` elements (`21,360` bytes) and
+    /// shrinks the final witness from `bw` to `2 bw / 3` elements of 70 coefficients at about 24
+    /// bits (`70 bw` bytes saved), which pays off only for `bw > 305`.
+    const STOP_WIDTH: usize = 305;
 
     fn zero() -> Self {
         Self(Ring71Ntt::ZERO)
@@ -576,7 +579,7 @@ mod tests {
 
     #[test]
     fn multi_round_completeness_and_a_false_statement_is_rejected() {
-        for n0 in [5usize, 400, 900] {
+        for n0 in [5usize, 1000, 2500] {
             let (crs, lanes, rhs, proof) = run(n0, n0 as u64);
             assert_eq!(proof.rounds.len(), schedule::<Ring71>(n0).len());
             check(&crs, &lanes, &rhs, &proof).unwrap();
@@ -584,12 +587,12 @@ mod tests {
             bad[0] = bad[0].add(&Ring71::one());
             assert!(check(&crs, &lanes, &bad, &proof).is_err());
         }
-        assert!(schedule::<Ring71>(900).len() >= 3);
+        assert!(schedule::<Ring71>(2500).len() >= 3);
     }
 
     #[test]
     fn tampered_commitments_cross_terms_and_final_witness_are_rejected() {
-        let (crs, lanes, rhs, proof) = run(400, 7);
+        let (crs, lanes, rhs, proof) = run(1000, 7);
         let one = Ring71::one();
         let mut bad = proof.clone();
         bad.initial_blocks[1][3] = bad.initial_blocks[1][3].add(&one);
@@ -601,7 +604,7 @@ mod tests {
         bad.rounds[0].cross[0][2] = bad.rounds[0].cross[0][2].add(&one);
         assert!(check(&crs, &lanes, &rhs, &bad).is_err());
         // One final coefficient changed by one, inside the norm bound and the wire width.
-        let bw = *schedule::<Ring71>(400).last().unwrap();
+        let bw = *schedule::<Ring71>(1000).last().unwrap();
         let mut z = unpack_final::<Ring71>(&proof.final_witness, bw).unwrap();
         z[5] += if z[5] < 0 { 1 } else { -1 };
         let mut bad = proof.clone();
