@@ -18,6 +18,7 @@
 
 pub mod domain;
 pub mod merkle;
+pub mod pair;
 pub mod params;
 pub mod proof;
 pub mod prover;

@@ -52,7 +52,7 @@ pub(crate) fn sample_queries(t: &mut Transcript, spec: &RoundSpec) -> Vec<usize>
 
 /// Check an opening of round `round` against `root` and return the folded value of every
 /// queried fiber (plus `beta` times its mask value in the zero-knowledge initial round).
-fn folded_values(
+pub(crate) fn folded_values(
     params: &WhirParams,
     round: usize,
     root: &Digest,
@@ -62,9 +62,24 @@ fn folded_values(
     r: &[Ext5],
     beta: Option<Ext5>,
 ) -> Result<Vec<Ext5>, WhirError> {
-    let spec = params.schedule.rounds[round];
+    folded_values_at(params.schedule.rounds[round], round, round == 0 && params.zk(), root, nonce, opening, queries, r, beta)
+}
+
+/// [`folded_values`] for an explicit round `spec` (`zk0`: the zero-knowledge initial round, whose
+/// leaves carry base values, a salt and a mask value); `round` labels a Merkle failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn folded_values_at(
+    spec: RoundSpec,
+    round: usize,
+    zk0: bool,
+    root: &Digest,
+    nonce: Option<&[u8; 32]>,
+    opening: &Opening,
+    queries: &[usize],
+    r: &[Ext5],
+    beta: Option<Ext5>,
+) -> Result<Vec<Ext5>, WhirError> {
     let (d, width) = (queries.len(), 1usize << spec.fold_vars);
-    let zk0 = round == 0 && params.zk();
     let shape_ok = if round == 0 {
         opening.base.len() == d * width && opening.ext.len() == d * zk0 as usize && opening.salts.len() == d * zk0 as usize
     } else {
