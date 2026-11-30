@@ -31,7 +31,8 @@ a bijection of the prover's randomness after the integer round, and under unifor
 view after `(hat, R)` depends on the witness only through `(outH, outC)`, i.e. through `(hat, R)`.
 
 Named hypotheses, none discharged here:
-* the unit conditions of the coins (`κ_m`, `x*_w - y*_w`, `ρ`, sumcheck prefixes, `z_b` invertible);
+* `GoodCoins`: `κ_m`, `x*_w - y*_w`, `ρ`, the sumcheck prefixes and `z_b` invertible, degrees at
+  least 1, at least one layer per GKR;
   their failure is the bad event of each component (`BitzZkGkrCompose`, `ZkSumcheckChar2`,
   `BitzZkGkr.tooth_boolean_point_unmasks`, `BitzZkGkr.tooth_equal_coordinates_leak`);
 * `Spans` for both tables' blinding points (decided at run time, `zk_bitpcs::blinding_spans`);
@@ -40,15 +41,25 @@ Named hypotheses, none discharged here:
   messages are consistent with the claim and final value the verifier computes, and the committed
   message satisfies the batched query whose value the verifier computes. These are completeness
   facts about the honest prover; they hold of the Rust prover by construction and are tested by
-  `the_view_is_simulated_under_the_mask_maps`, which runs these maps on the Rust bridge.
+  `the_view_is_simulated_under_the_mask_maps`, which runs these maps on the Rust bridge except the
+  opening's `phi` (it checks that the opening's three queries agree on the two messages).
+
+Scope. The model is that of the components: interactive, fixed verifier coins, ideal
+commitments (`ZkBaseFold` does not model the salted Merkle root, its authentication paths, or
+Fiat–Shamir), and the theorems are pointwise equalities and inverse laws of the randomness map;
+under uniform randomness they give equal view distributions. The `Model`'s functions (`W`, `pack`,
+`leafClaim`, `leafFinal`, `openVal`) are abstract: that the Rust leaf, packing, bank queries and
+ring-switch batching instantiate them is checked by the Rust test on runs, not proved.
 
 Not composed here: the integer round, whose simulator is statistical
-(`BitzMaskedRound.bitz_masked_round_abort_distance`); combining a statistical first stage with this
-exact second stage is the remaining step to an HVZK statement for the whole bridge.
+(`BitzMaskedRound.bitz_masked_round_abort_distance`). The statement is conditional on both
+witnesses' GKRs having the same initial claims, which the published `(hat, R)` fix. An HVZK
+statement for the whole bridge needs that statistical composition and, outside this model, the
+commitment's hiding and the Fiat–Shamir step.
 
-Tooth: `tooth_unshifted_gkr_masks_differ` (without `shiftR` two witnesses whose last children
-differ give different triples under the same mask, so the leaf's claim and final value, which read
-those triples, would differ too: the GKR map is what lets the leaf's simulator apply).
+Tooth: `tooth_unshifted_gkr_masks_differ` (under the same mask, two witnesses whose last
+children differ give different triples, so without `shiftR` the triples, which the GKR view
+reveals, would tell them apart).
 
 [Dia25] Diamond. Zero-knowledge polynomial commitment in binary fields. ePrint 2025/1015.
 -/
@@ -176,8 +187,9 @@ noncomputable def mapRand (hspanD : Spans C.blD) (hspanM : Spans C.blM) (x x' : 
     G := addMask ρ.G (delta C.n C.deg C.r I.rhoInvL I.pinvL (M.W x ρ.Rh ρ.Rc ρ.BD ρ.BM)
       (M.W x' Rh' Rc' BD' BM')) }
 
-/-- The unit conditions of the coins, per component. -/
-structure Units : Prop where
+/-- The good-coin conditions, per component: the invertibility each map needs, the sumchecks'
+degree bounds, and at least one layer per GKR. -/
+structure GoodCoins : Prop where
   hkH : ∀ m, m < C.Lh → C.hat.κ m * I.kinvH m = 1
   hsH : ∀ m, m < C.Lh → (C.hat.xw m - C.hat.yw m) * I.sinvH m = 1
   hrhoH : ∀ m, m < C.Lh → C.hat.rho m * I.rhoInvH m = 1
@@ -204,28 +216,28 @@ def LeafHonest : Prop :=
     (M.leafClaim (lastH C M x Rh) (lastC C M x Rc))
     (M.leafFinal (lanesD C M x BD) (lanesM C M x BM) (lastH C M x Rh) (lastC C M x Rc))
 
-theorem lastH_shift (U : Units C I) (x x' : X) (R : Nat → F × F × F) :
+theorem lastH_shift (U : GoodCoins C I) (x x' : X) (R : Nat → F × F × F) :
     lastH C M x R = lastH C M x' (shiftR C.hat I.kinvH I.sinvH (M.wh x) (M.wh x') R) :=
   shiftR_triples C.hat I.kinvH I.sinvH (M.wh x) (M.wh x') C.Lh U.hkH U.hsH R (C.Lh - 1)
     (by have := U.hLh; omega)
 
-theorem lastC_shift (U : Units C I) (x x' : X) (R : Nat → F × F × F) :
+theorem lastC_shift (U : GoodCoins C I) (x x' : X) (R : Nat → F × F × F) :
     lastC C M x R = lastC C M x' (shiftR C.corr I.kinvC I.sinvC (M.wc x) (M.wc x') R) :=
   shiftR_triples C.corr I.kinvC I.sinvC (M.wc x) (M.wc x') C.Lc U.hkC U.hsC R (C.Lc - 1)
     (by have := U.hLc; omega)
 
-theorem lanesD_map (h2 : (2 : F) = 0) (U : Units C I) (hspanD : Spans C.blD) (x x' : X)
+theorem lanesD_map (h2 : (2 : F) = 0) (U : GoodCoins C I) (hspanD : Spans C.blD) (x x' : X)
     (B : Nat → Nat → Bool) :
     lanesD C M x B = lanesD C M x' (xorWith B (flip C.blD I.zbInvD hspanD (M.DD x) (M.DD x'))) :=
   funext fun u => lanes_blinding_bijection C.blD h2 I.zbInvD U.hzD hspanD (M.DD x) (M.DD x') B u
 
-theorem lanesM_map (h2 : (2 : F) = 0) (U : Units C I) (hspanM : Spans C.blM) (x x' : X)
+theorem lanesM_map (h2 : (2 : F) = 0) (U : GoodCoins C I) (hspanM : Spans C.blM) (x x' : X)
     (B : Nat → Nat → Bool) :
     lanesM C M x B = lanesM C M x' (xorWith B (flip C.blM I.zbInvM hspanM (M.DM x) (M.DM x'))) :=
   funext fun u => lanes_blinding_bijection C.blM h2 I.zbInvM U.hzM hspanM (M.DM x) (M.DM x') B u
 
 /-- **Everything before the opening** is the same under `mapRand`. -/
-theorem preView_map (h2 : (2 : F) = 0) (U : Units C I) (hspanD : Spans C.blD) (hspanM : Spans C.blM)
+theorem preView_map (h2 : (2 : F) = 0) (U : GoodCoins C I) (hspanD : Spans C.blD) (hspanM : Spans C.blM)
     (outH outC : F) (hwh : ∀ x, Honest C.hat outH C.Lh (M.wh x))
     (hwc : ∀ x, Honest C.corr outC C.Lc (M.wc x)) (hleaf : LeafHonest C M) (x x' : X) (ρ : Rand F) :
     preView C M x ρ = preView C M x' (mapRand C M I hspanD hspanM x x' ρ) := by
@@ -246,13 +258,13 @@ theorem preView_map (h2 : (2 : F) = 0) (U : Units C I) (hspanD : Spans C.blD) (h
   simp only [leafView, LeafView.mk.injEq]
   exact ⟨hD, hM, hT⟩
 
-/-- **The composed simulator after the integer round.** For fixed coins with the unit conditions
+/-- **The composed simulator after the integer round.** For fixed coins with the good-coin conditions
 `U`, blinding points that span (`hspanD`, `hspanM`), \[Dia25, Lemma 4.4\] (`hLemma44`), and the
 honest-prover couplings (`hwh`, `hwc`: both GKRs honest for the outputs `outH`, `outC` that
 `(hat, R)` fix; `hleaf`; `hopen`: the committed message satisfies the batched query whose value
 `openVal` the verifier computes from the pre-opening view), two witnesses `x`, `x'` have the same
 whole view under `ρ ↦ mapRand ρ` and the opening's coin map `phi`. -/
-theorem bridge_zk_composition (h2 : (2 : F) = 0) (U : Units C I)
+theorem bridge_zk_composition (h2 : (2 : F) = 0) (U : GoodCoins C I)
     (hspanD : Spans C.blD) (hspanM : Spans C.blM)
     (S : ZkBaseFold.Shape F) (Ainv : (Nat → F) → Nat → F) (hLemma44 : ZkBaseFold.RightInverse S Ainv)
     (outH outC : F) (hwh : ∀ x, Honest C.hat outH C.Lh (M.wh x))
@@ -305,7 +317,7 @@ theorem addMask_twice (h2 : (2 : F) = 0) (G D : Nat → Nat → F) : addMask (ad
 /-- **`mapRand` is a bijection**: the map for `x' → x` undoes the map for `x → x'`. With
 `ZkBaseFold.phi_left_inverse` for the opening's coins, the composed map is a bijection of all the
 prover's randomness after the integer round. -/
-theorem mapRand_involutive (h2 : (2 : F) = 0) (U : Units C I) (hspanD : Spans C.blD)
+theorem mapRand_involutive (h2 : (2 : F) = 0) (U : GoodCoins C I) (hspanD : Spans C.blD)
     (hspanM : Spans C.blM) (outH outC : F) (hwh : ∀ x, Honest C.hat outH C.Lh (M.wh x))
     (hwc : ∀ x, Honest C.corr outC C.Lc (M.wc x)) (x x' : X) (ρ : Rand F) :
     mapRand C M I hspanD hspanM x' x (mapRand C M I hspanD hspanM x x' ρ) = ρ := by

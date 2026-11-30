@@ -5,8 +5,13 @@
 //! the simulator of each and the theorem (Lean or paper) that justifies it. Components that are
 //! implemented say where; the ones that are not are listed under *Status*. Every simulator here
 //! is per component, at fixed verifier coins, and some (the sumchecks) are relative to a shared
-//! final value; no composed zero-knowledge theorem exists. The bridge is not HVZK until every row
-//! of the status table is closed and the composition is proved.
+//! final value. `Dsig.Crypto.BitzZkBridge.bridge_zk_composition` composes them after the integer
+//! round: in the interactive model with ideal commitments, at fixed coins satisfying its
+//! good-coin, spanning and \[Dia25, Lemma 4.4\] hypotheses, and given its honest-prover couplings,
+//! the views after `(hat, R)` of two witnesses with the same GKR claims are related by an explicit
+//! bijection of the prover's randomness (`mapRand_involutive`). The whole bridge is not proved HVZK:
+//! the integer round's simulator is statistical and is not composed with that bijection, and the
+//! model does not cover the Merkle commitment or Fiat-Shamir.
 //!
 //! # Notation
 //!
@@ -163,7 +168,9 @@
 //! `bitz_masked_round_abort_distance`, distance `(5 2^l2 + 5) 2^-80`) + per GKR layer the triples
 //! and §1 transcripts + the leaf sumcheck's transcript and four values + both tables' lanes + the
 //! one hiding opening of the shared oracle (simulated from its three query values). The
-//! per-component simulators are listed in the status table; the composition is not proved. The
+//! per-component simulators are listed in the status table; everything after the masked round is
+//! composed by `Dsig.Crypto.BitzZkBridge.bridge_zk_composition` (see the module header for its
+//! hypotheses), and the masked round is not composed with it. The
 //! costs of the built bridge are measured in §7's tables below, against the plain bridge and the
 //! WHIR route.
 //!
@@ -262,7 +269,7 @@
 //! | 22 | `Fp61` WHIR ring switch (HVZK design) | 147456 KiB | 15583 ms | 30.9 ms | 1296 KiB |
 //! | 22 | BitZ bridge (not HVZK) | 2304 KiB | 5136 ms | 30.7 ms | 716 KiB |
 //!
-//! Against the WHIR route (neither has a composed zero-knowledge theorem):
+//! Against the WHIR route (neither has a zero-knowledge theorem for the whole protocol):
 //! * **Proof size.** 8% larger at 13, then 34%, 35%, 26% and 18% smaller at 16 to 22; the KiB gap
 //!   is 287, 349, 298 and 231 at 16 to 22. The one opening is 86 to 90% of the proof.
 //! * **Prover time.** 1.5x to 4.3x faster at every measured size.
@@ -286,7 +293,7 @@
 //! | leaf reduction with blinding cells | `bitz_bridge::zk_leaf` (called by `bitz_bridge::zk`) | `BitzZkLeaf.weighted_coordinate_keeps_zero_slice` (one weighted coordinate keeps its zero slice; the Rust test `blinding_and_padding_contents_are_free` is its instantiation at the leaf summand); `BitzZkLeaf.leaf_zk_simulator` (lanes and transcript, at fixed coins, assuming the honest prover `hcons`, with the two `R` values held fixed) |
 //! | zero-knowledge BaseFold for `K`-valued oracles (mask oracle) | `dsig_binfield::zk_pcs` | `Dsig.Crypto.ZkBaseFold.basefold_simulator_bijection`, given \[Dia25, Lemma 4.4\] |
 //! | hiding bit-table opening (lane blinding, packed oracle lifted to `K`) | `dsig_binfield::zk_bitpcs` | `Dsig.Crypto.ZkBitPcs.zk_bitpcs_simulator` |
-//! | composed zero-knowledge bridge (one shared hiding opening) | `bitz_bridge::zk::commit_and_open_zk` / `verify_opening_zk` | none: the per-component theorems above are not composed, and the opening's simulator takes \[Dia25, Lemma 4.4\] as a hypothesis. Rust, at fixed coins: `bitz_bridge::zk::tests::the_view_is_simulated_under_the_mask_maps` (every part of the view but the root and the opening's internals is equal under the composed mask maps, and the opening's queries agree on two messages) and the bucket test `zk_views_have_the_same_bucket_statistics` |
+//! | composed zero-knowledge bridge (one shared hiding opening) | `bitz_bridge::zk::commit_and_open_zk` / `verify_opening_zk` | after the integer round: `Dsig.Crypto.BitzZkBridge.bridge_zk_composition` and `mapRand_involutive` (fixed coins, ideal commitments, named hypotheses including \[Dia25, Lemma 4.4\] and the honest-prover couplings); the integer round is not composed with it, so the whole bridge has no HVZK theorem. Rust, at fixed coins: `bitz_bridge::zk::tests::the_view_is_simulated_under_the_mask_maps` runs the same maps (every part of the view but the root and the opening's internals is equal, and the opening's queries agree on two messages), and the bucket test `zk_views_have_the_same_bucket_statistics` |
 //!
 //! # References
 //!
