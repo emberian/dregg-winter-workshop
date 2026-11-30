@@ -359,6 +359,43 @@ it from 64. A ring element over a 61-bit modulus is
 needs an outer layer over a smaller modulus, which proves the verifier of the Fp61 statement
 rather than opening it (recursion), not a re-parameterization of this one.
 
+### Implementation status (approved, in progress)
+
+Built next to the shipped ring, not used by any opening yet:
+
+* `crates/dsig-lattice-pcs/src/ring71.rs`: the ring, its length-256 evaluation domain, inverses,
+  the challenge sampler and the wire codec.
+* `crates/dsig-lattice-pcs/src/lab.rs`: the LaBRADOR commit-and-fold over a ring trait, with the
+  `Ring71` instance (arity 3, two base-`2^15` digits, rank 12, one lane). `Ring71` admits only
+  evaluations of reduced elements: an earlier version accepted any 256-slot vector, which can
+  multiply to zero against a challenge while hashing as a nonzero element (found in review; fixed
+  by construction, with a tooth).
+* `lean/Dsig/Crypto/Phi71Chal.lean`: the challenge sets as lists, their size `C(70, w) 4^w`
+  proved, and their elements pairwise distinct in the ring. `Phi71Field.lean` (irreducibility by
+  35 Ben-Or certificates, and the two fold-error statements) is being checked on the build box.
+* A tooth for the shipped ring: two valid fold challenges whose difference is a zero divisor.
+
+Not built: the Akita tiers over `Phi_71` (the trace-form evaluation map), the outer commitments,
+and a flag selecting the ring in `dsig-compress`. The default is unchanged.
+
+The LaBRADOR part alone, measured on the build box (`--example bench_lab_rings`, native, load
+average 8 to 10 during the run, random relations of the stated witness lengths):
+
+| ring | witness | rounds | proof | prove (1 / 8 threads) | verify (1 / 8 threads) |
+|---|---|---|---|---|---|
+| `X^64 + 1` (shipped) | 6444 | 4 | 160.5 KiB | 65 / 81 ms | 20.0 / 26.5 ms |
+| `Phi_71` | 2425 | 6 | 146.2 KiB | 218 / 143 ms | 85.3 / 50.1 ms |
+| `X^64 + 1` | 2425 | 2 | 115.2 KiB | 20 / 20 ms | 5.5 / 13.5 ms |
+| `Phi_71` | 6444 | 8 | 192.9 KiB | 529 / 355 ms | 230.8 / 123.3 ms |
+
+At the witness each design needs, `Phi_71`'s LaBRADOR part is 9% smaller and its verifier about
+four times slower on one thread (each product costs a length-256 transform against a length-64
+one, and the witness shrinks by `2/3` a round instead of `1/2`). At equal witness lengths it is
+larger and slower: the size gain comes only from the tiers' single lane, which is not built yet,
+and the soundness gain (one slot, `2^-132` a round instead of `2^-58.4`) is the reason for the
+change. Before the reduction was batched (one per output instead of one per product) the
+single-thread verifier took 587 ms.
+
 ### Cost of the change
 
 `ring64.rs` (arithmetic, NTT, wire format), `challenge.rs` (new sets, no monomial cofactors), the
