@@ -15,17 +15,17 @@
 //! Public `a_1 .. a_{c-1}` uniform in `A` (stored as `Psi(a_b)`), `a_0 = 1`. A left party holds sparse
 //! `e_L = (e_{L,0}, .., e_{L,c-1})` and `x_L = sum_b a_b e_{L,b}`; a right party holds `e_R` and
 //! `x_R = sum_b e_{R,b} a_b`. Then `x_L x_R = sum_{b,g} a_b (e_{L,b} e_{R,g}) a_g`, and each ordered sparse
-//! product `e_{L,b} e_{R,g}` has at most `t^2` terms, shared by a sum of point functions (SPFSS). Noise is
-//! regular: element `b`'s `t` nonzeros sit one per block of `L / t` consecutive indices (block = top `log t` index
-//! bits). The block of `g_u xor g'_v` is `u xor v`, so for each output block the `t^2` products contribute
-//! exactly `t` points, each shared by one [`vdpf_gen`] key over a domain of `L / t`; full evaluation of a product
-//! is `t * L` leaf words.
+//! product `e_{L,b} e_{R,g}` has at most `t^2` terms, shared by a sum of point functions (SPFSS) through a
+//! public cuckoo batch code ([`Layout`]): `3 t^2 / 2` buckets, each index in three of them, one [`vdpf_gen`] key per
+//! bucket, so full evaluation of a product is about `3 L` leaf words (padded per bucket to a power of two).
+//! Noise is regular: element `b`'s `t` nonzeros sit one per block of `L / t` consecutive indices.
 //!
 //! ## Three parties
 //! Party `p` holds `x_L^p` (its share `A_p = Psi(x_L^p)`) and `x_R^p` (`B_p = Psi(x_R^p)`). For each ordered
 //! pair `(i, j)`, `i != j`, the dealer emits one oriented product of `x_L^i x_R^j`, shared between `i` and `j`.
 //! `C_p = A_p B_p + sum_{j != p} [x_L^p x_R^j]_p + sum_{i != p} [x_L^i x_R^p]_p`, so `sum_p C_p = (sum A_p)(sum B_p)`
-//! slotwise. Each party evaluates four oriented products (two as left, two as right).
+//! slotwise. Each party evaluates four oriented products (two as left, two as right), sums their halves per
+//! `(b, g)` and then applies `Psi` and the public multiplications once: `c^2 - 1` dense products plus `A_p B_p`.
 //!
 //! ## Security model
 //! `Gen` ([`gen3`]) is a trusted dealer here; the paper's distributed generation (its Section 6.3) is not built.
@@ -82,9 +82,12 @@ impl Params {
         if self.m == 0 || self.c < 2 || !self.t.is_power_of_two() {
             return Err(format!("bad params {self:?}: need m >= 1, c >= 2, t a power of two"));
         }
-        let bb = self.bits().checked_sub(self.t_bits()).ok_or("t exceeds |G|")?;
-        if !(VDPF_LEAF_BITS..=20).contains(&bb) {
-            return Err(format!("block domain 2^{bb} outside the point-function range 2^{VDPF_LEAF_BITS}..2^20"));
+        if self.t_bits() > self.bits() {
+            return Err("t exceeds |G|".into());
+        }
+        // Mean bucket sub-domain 2 |G| / t^2 must stay inside the point-function range (2^20).
+        if 2 * self.len() / (self.t * self.t) > 1 << 19 {
+            return Err(format!("bucket sub-domains exceed 2^20 at {self:?}"));
         }
         Ok(())
     }
@@ -247,17 +250,19 @@ pub fn dense_times_sparse(p: &Params, a: &[u64], e: &Sparse, out: &mut [u64]) {
     let (m, n) = (p.m, p.n());
     let nn = n * n;
     let mask = n - 1;
+    let mut cs = vec![0u64; n];
     for &(g, coef) in &e.0 {
         let (h, i, j) = (g >> (2 * m), (g >> m) & mask, g & mask);
         for l in 0..p.big_n() {
             let cl = if parity(h & l) { fp61_neg(coef) } else { coef };
-            let ncl = fp61_neg(cl);
+            for (s, c) in cs.iter_mut().enumerate() {
+                *c = if parity(i & (s ^ j)) { fp61_neg(cl) } else { cl };
+            }
             let (am, om) = (&a[l * nn..(l + 1) * nn], &mut out[l * nn..(l + 1) * nn]);
-            for s in 0..n {
-                let col = s ^ j;
-                let c = if parity(i & col) { ncl } else { cl };
-                for r in 0..n {
-                    om[r * n + s] = fp61_add(om[r * n + s], fp61_mul(am[r * n + col], c));
+            for r in 0..n {
+                let (src, dst) = (&am[r * n..(r + 1) * n], &mut om[r * n..(r + 1) * n]);
+                for s in 0..n {
+                    dst[s] = fp61_add(dst[s], fp61_mul(src[s ^ j], cs[s]));
                 }
             }
         }
@@ -318,61 +323,159 @@ pub fn batch_mm_acc(n: usize, x: &[u64], y: &[u64], out: &mut [u64]) {
 // Sharing an ordered sparse product
 // ------------------------------------------------------------------------------------------------------
 
-/// The `t^2` terms of `e e'` grouped by output block: `points[blk]` lists `(offset in block, value)`.
-pub fn ordered_product_points(p: &Params, e: &Sparse, f: &Sparse) -> Vec<Vec<(usize, u64)>> {
-    let bb = p.block_bits();
-    let mut points = vec![Vec::with_capacity(p.t); p.t];
+/// The terms of `e e'` (at most `t^2`), repeated positions merged: `(position, value)` sorted by position.
+pub fn ordered_product_points(p: &Params, e: &Sparse, f: &Sparse) -> Vec<(usize, u64)> {
+    let mut pts = Vec::with_capacity(p.t * p.t);
     for &(g, c) in &e.0 {
         for &(g2, c2) in &f.0 {
-            let pos = g ^ g2;
             let v = fp61_mul(c, c2);
-            let v = if cocycle_neg(p.m, g, g2) { fp61_neg(v) } else { v };
-            points[pos >> bb].push((pos & ((1 << bb) - 1), v));
+            pts.push((g ^ g2, if cocycle_neg(p.m, g, g2) { fp61_neg(v) } else { v }));
         }
     }
-    points
+    pts.sort_unstable_by_key(|&(x, _)| x);
+    let mut out: Vec<(usize, u64)> = Vec::with_capacity(pts.len());
+    for (x, v) in pts {
+        match out.last_mut() {
+            Some((y, w)) if *y == x => *w = fp61_add(*w, v),
+            _ => out.push((x, v)),
+        }
+    }
+    out
 }
 
-/// One party's half of a sum of point functions: `t` blocks of `t` keys, root seeds and correction words.
+fn splitmix(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Public batch code for a sum of up to `w = t^2` point functions over `G` (cuckoo hashing, as in the paper's
+/// multi-point FSS): every index `x` lies in three distinct buckets out of `B = ceil(3w / 2)`, a bucket's
+/// sub-domain is the sorted list of its indices, and the dealer places each point in one of its three buckets,
+/// at most one point per bucket. One point function per bucket over its sub-domain (padded to a power of two)
+/// gives the whole sum; full evaluation is about `3 |G|` leaf words plus the scatter.
+pub struct Layout {
+    pub buckets: usize,
+    seed: u64,
+    starts: Vec<u32>,
+    members: Vec<u32>,
+    pub bits: Vec<u8>,
+}
+
+impl Layout {
+    pub fn hashes(&self, x: usize) -> [usize; 3] {
+        let mut out = [usize::MAX; 3];
+        let (mut k, mut ctr) = (0, 0u64);
+        while k < 3 {
+            let b = (splitmix(self.seed ^ ((x as u64) << 8) ^ ctr) % self.buckets as u64) as usize;
+            ctr += 1;
+            if !out[..k].contains(&b) {
+                out[k] = b;
+                k += 1;
+            }
+        }
+        out
+    }
+
+    pub fn new(p: &Params, seed: u64) -> Self {
+        let l = p.len();
+        let buckets = (3 * p.t * p.t).div_ceil(2).max(3);
+        let mut me = Self { buckets, seed, starts: vec![0; buckets + 1], members: Vec::new(), bits: Vec::new() };
+        let hs: Vec<[usize; 3]> = (0..l).map(|x| me.hashes(x)).collect();
+        for h in &hs {
+            for &b in h {
+                me.starts[b + 1] += 1;
+            }
+        }
+        for b in 0..buckets {
+            me.starts[b + 1] += me.starts[b];
+        }
+        let mut fill: Vec<u32> = me.starts[..buckets].to_vec();
+        me.members = vec![0; 3 * l];
+        for (x, h) in hs.iter().enumerate() {
+            for &b in h {
+                me.members[fill[b] as usize] = x as u32;
+                fill[b] += 1;
+            }
+        }
+        me.bits = (0..buckets)
+            .map(|b| {
+                let size = (me.starts[b + 1] - me.starts[b]) as usize;
+                (size.next_power_of_two().trailing_zeros() as usize).max(VDPF_LEAF_BITS) as u8
+            })
+            .collect();
+        me
+    }
+
+    fn bucket(&self, b: usize) -> &[u32] {
+        &self.members[self.starts[b] as usize..self.starts[b + 1] as usize]
+    }
+
+    /// Leaf words one full evaluation of a product touches.
+    pub fn eval_words(&self) -> usize {
+        self.bits.iter().map(|&b| 1usize << b).sum()
+    }
+}
+
+/// One party's half of a sum of point functions: one key per bucket.
 #[derive(Clone, Debug)]
 pub struct SpfssHalf {
-    pub keys: Vec<Vec<VdpfKey>>,
+    pub keys: Vec<VdpfKey>,
 }
 
 impl SpfssHalf {
     pub fn bytes(&self) -> usize {
-        self.keys.iter().flatten().map(|k| VdpfKey::key_bytes(k.domain_bits, k.payload_len)).sum()
+        self.keys.iter().map(|k| VdpfKey::key_bytes(k.domain_bits, k.payload_len)).sum()
     }
 }
 
-fn spfss_gen(g: &AesGgm, p: &Params, points: &[Vec<(usize, u64)>], prg: &mut CtrPrg) -> (SpfssHalf, SpfssHalf) {
-    let bb = p.block_bits();
-    let (mut h0, mut h1) = (Vec::with_capacity(p.t), Vec::with_capacity(p.t));
-    for blk in points {
-        let (mut k0s, mut k1s) = (Vec::with_capacity(blk.len()), Vec::with_capacity(blk.len()));
-        for &(off, v) in blk {
-            let (k0, k1) = vdpf_gen(g, bb, off, &[v], prg.seed(), prg.seed());
-            k0s.push(k0);
-            k1s.push(k1);
-        }
-        h0.push(k0s);
-        h1.push(k1s);
-    }
-    (SpfssHalf { keys: h0 }, SpfssHalf { keys: h1 })
-}
+/// Cuckoo placement failed (probability small at load 2/3 with three hashes); `Gen` is rerun with a fresh seed.
+#[derive(Debug)]
+pub struct PlacementFailed;
 
-/// Full evaluation into a dense algebra share (overwrites `out`).
-pub fn spfss_eval(g: &AesGgm, p: &Params, half: &SpfssHalf, out: &mut [u64], sc: &mut VdpfScratch, tmp: &mut Vec<u64>) {
-    let blen = 1 << p.block_bits();
-    out.iter_mut().for_each(|v| *v = 0);
-    tmp.resize(blen, 0);
-    for (b, keys) in half.keys.iter().enumerate() {
-        let dst = &mut out[b * blen..(b + 1) * blen];
-        for k in keys {
-            vdpf_eval_full_into(g, k, tmp, sc);
-            for (d, s) in dst.iter_mut().zip(tmp.iter()) {
-                *d = fp61_add(*d, *s);
+fn spfss_gen(g: &AesGgm, lay: &Layout, points: &[(usize, u64)], prg: &mut CtrPrg) -> Result<(SpfssHalf, SpfssHalf), PlacementFailed> {
+    let mut table: Vec<Option<usize>> = vec![None; lay.buckets];
+    for it in 0..points.len() {
+        let mut cur = it;
+        let mut placed = false;
+        for _ in 0..1000 {
+            let h = lay.hashes(points[cur].0);
+            if let Some(&b) = h.iter().find(|&&b| table[b].is_none()) {
+                table[b] = Some(cur);
+                placed = true;
+                break;
             }
+            let b = h[(prg.block() % 3) as usize];
+            cur = table[b].replace(cur).unwrap();
+        }
+        if !placed {
+            return Err(PlacementFailed);
+        }
+    }
+    let (mut h0, mut h1) = (Vec::with_capacity(lay.buckets), Vec::with_capacity(lay.buckets));
+    for b in 0..lay.buckets {
+        let (alpha, beta) = match table[b] {
+            Some(i) => {
+                let (x, v) = points[i];
+                (lay.bucket(b).binary_search(&(x as u32)).expect("point lies in its bucket"), v)
+            }
+            None => (0, 0),
+        };
+        let (k0, k1) = vdpf_gen(g, lay.bits[b] as usize, alpha, &[beta], prg.seed(), prg.seed());
+        h0.push(k0);
+        h1.push(k1);
+    }
+    Ok((SpfssHalf { keys: h0 }, SpfssHalf { keys: h1 }))
+}
+
+/// Full evaluation, added into a dense algebra share.
+pub fn spfss_eval_add(g: &AesGgm, lay: &Layout, half: &SpfssHalf, out: &mut [u64], sc: &mut VdpfScratch, tmp: &mut Vec<u64>) {
+    for (b, k) in half.keys.iter().enumerate() {
+        tmp.resize(1 << k.domain_bits, 0);
+        vdpf_eval_full_into(g, k, tmp, sc);
+        for (&x, &v) in lay.bucket(b).iter().zip(tmp.iter()) {
+            out[x as usize] = fp61_add(out[x as usize], v);
         }
     }
 }
@@ -385,6 +488,7 @@ pub fn spfss_eval(g: &AesGgm, p: &Params, half: &SpfssHalf, out: &mut [u64], sc:
 pub struct Public {
     pub p: Params,
     pub a: Vec<Vec<u64>>,
+    pub layout: Layout,
 }
 
 impl Public {
@@ -397,7 +501,8 @@ impl Public {
                 v
             })
             .collect();
-        Self { p, a }
+        let layout = Layout::new(&p, prg.block() as u64);
+        Self { p, a, layout }
     }
     /// `Psi(a_b)`, `None` for `a_0 = 1`.
     fn a(&self, b: usize) -> Option<&[u64]> {
@@ -433,8 +538,8 @@ impl PartyKey {
 }
 
 /// Trusted dealer for one batch of `N` three-party matrix triples.
-pub fn gen3(p: &Params, dealer_seed: [u8; 16]) -> [PartyKey; 3] {
-    p.validate().expect("matpcg params");
+pub fn gen3(pb: &Public, dealer_seed: [u8; 16]) -> Result<[PartyKey; 3], PlacementFailed> {
+    let p = &pb.p;
     let g = AesGgm::new();
     let mut prg = CtrPrg::new(&dealer_seed);
     let el: Vec<Vec<Sparse>> = (0..3).map(|_| (0..p.c).map(|_| Sparse::regular(p, &mut prg)).collect()).collect();
@@ -451,7 +556,7 @@ pub fn gen3(p: &Params, dealer_seed: [u8; 16]) -> [PartyKey; 3] {
                 let (mut ri, mut rj) = (Vec::new(), Vec::new());
                 for gg in 0..p.c {
                     let pts = ordered_product_points(p, &el[i][b], &er[j][gg]);
-                    let (k0, k1) = spfss_gen(&g, p, &pts, &mut prg);
+                    let (k0, k1) = spfss_gen(&g, &pb.layout, &pts, &mut prg)?;
                     ri.push(k0);
                     rj.push(k1);
                 }
@@ -463,7 +568,7 @@ pub fn gen3(p: &Params, dealer_seed: [u8; 16]) -> [PartyKey; 3] {
         }
     }
     let [a, b, c]: [PartyKey; 3] = keys.try_into().unwrap();
-    [a, b, c]
+    Ok([a, b, c])
 }
 
 /// One party's `N` matrix triples: `Psi`-domain `A_p`, `B_p`, `C_p`.
@@ -523,34 +628,36 @@ pub fn expand(pb: &Public, key: &PartyKey, times: &mut ExpandTimes) -> TripleSha
     let mut c = vec![0u64; p.len()];
     batch_mm_acc(p.n(), &a, &b, &mut c);
     times.matmul += t0.elapsed().as_secs_f64();
+    // The public a_b are the same in every oriented product, so the halves of all four products are summed per
+    // (b, g) before Psi and the public multiplications: c^2 - 1 products per party, not 4 (c^2 - 1).
     let (mut sc, mut tmp) = (VdpfScratch::new(), Vec::new());
-    let mut share = vec![0u64; p.len()];
+    let mut sum = vec![0u64; p.len()];
     let mut inner = vec![0u64; p.len()];
-    for o in &key.oriented {
-        // sum_b a_b (sum_g S_bg a_g)
-        for bi in 0..p.c {
-            inner.iter_mut().for_each(|v| *v = 0);
-            for gi in 0..p.c {
-                let t0 = now();
-                spfss_eval(&g, p, &o.products[bi][gi], &mut share, &mut sc, &mut tmp);
-                times.spfss += t0.elapsed().as_secs_f64();
-                let t0 = now();
-                let ps = psi(p, &share);
-                times.psi += t0.elapsed().as_secs_f64();
-                let t0 = now();
-                match pb.a(gi) {
-                    None => inner.iter_mut().zip(&ps).for_each(|(d, s)| *d = fp61_add(*d, *s)),
-                    Some(ag) => batch_mm_acc(p.n(), &ps, ag, &mut inner),
-                }
-                times.matmul += t0.elapsed().as_secs_f64();
-            }
+    for bi in 0..p.c {
+        inner.iter_mut().for_each(|v| *v = 0);
+        for gi in 0..p.c {
             let t0 = now();
-            match pb.a(bi) {
-                None => c.iter_mut().zip(&inner).for_each(|(d, s)| *d = fp61_add(*d, *s)),
-                Some(ab) => batch_mm_acc(p.n(), ab, &inner, &mut c),
+            sum.iter_mut().for_each(|v| *v = 0);
+            for o in &key.oriented {
+                spfss_eval_add(&g, &pb.layout, &o.products[bi][gi], &mut sum, &mut sc, &mut tmp);
+            }
+            times.spfss += t0.elapsed().as_secs_f64();
+            let t0 = now();
+            let ps = psi(p, &sum);
+            times.psi += t0.elapsed().as_secs_f64();
+            let t0 = now();
+            match pb.a(gi) {
+                None => inner.iter_mut().zip(&ps).for_each(|(d, s)| *d = fp61_add(*d, *s)),
+                Some(ag) => batch_mm_acc(p.n(), &ps, ag, &mut inner),
             }
             times.matmul += t0.elapsed().as_secs_f64();
         }
+        let t0 = now();
+        match pb.a(bi) {
+            None => c.iter_mut().zip(&inner).for_each(|(d, s)| *d = fp61_add(*d, *s)),
+            Some(ab) => batch_mm_acc(p.n(), ab, &inner, &mut c),
+        }
+        times.matmul += t0.elapsed().as_secs_f64();
     }
     TripleShares { a, b, c }
 }
@@ -644,11 +751,12 @@ mod tests {
         let g = AesGgm::new();
         let mut prg = CtrPrg::new(&[5; 16]);
         let (e, f) = (Sparse::regular(&p, &mut prg), Sparse::regular(&p, &mut prg));
-        let (h0, h1) = spfss_gen(&g, &p, &ordered_product_points(&p, &e, &f), &mut prg);
+        let lay = Layout::new(&p, 11);
+        let (h0, h1) = spfss_gen(&g, &lay, &ordered_product_points(&p, &e, &f), &mut prg).unwrap();
         let (mut s0, mut s1) = (vec![0u64; p.len()], vec![0u64; p.len()]);
         let (mut sc, mut tmp) = (VdpfScratch::new(), Vec::new());
-        spfss_eval(&g, &p, &h0, &mut s0, &mut sc, &mut tmp);
-        spfss_eval(&g, &p, &h1, &mut s1, &mut sc, &mut tmp);
+        spfss_eval_add(&g, &lay, &h0, &mut s0, &mut sc, &mut tmp);
+        spfss_eval_add(&g, &lay, &h1, &mut s1, &mut sc, &mut tmp);
         let sum: Vec<u64> = s0.iter().zip(&s1).map(|(a, b)| fp61_add(*a, *b)).collect();
         assert_eq!(sum, twisted_mul_dense(&p, &sparse_dense_vec(&p, &e), &sparse_dense_vec(&p, &f)));
     }
@@ -657,7 +765,7 @@ mod tests {
     fn three_party_triples_multiply_slotwise() {
         for p in [Params { m: 2, e: 3, c: 2, t: 4 }, Params { m: 3, e: 2, c: 3, t: 8 }] {
             let pb = Public::new(p, [9; 16]);
-            let keys = gen3(&p, [7; 16]);
+            let keys = gen3(&pb, [7; 16]).unwrap();
             let mut tm = ExpandTimes::default();
             let sh: Vec<TripleShares> = keys.iter().map(|k| expand(&pb, k, &mut tm)).collect();
             let sum = |f: fn(&TripleShares) -> &Vec<u64>| -> Vec<u64> {
