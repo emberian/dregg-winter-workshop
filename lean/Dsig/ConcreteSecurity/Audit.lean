@@ -255,6 +255,16 @@ WHIR negative check: pairs, one query fewer
   proved: (shippedPairs.all fun p => (List.range (p.g.length + 1)).all fun i => !pairCheck (p.fewerQueries i)) = true
   named hypotheses: none
   axioms: none
+WHIR negative check: pairs, eta one lower in a round of G
+  theorem: Dsig.ConcreteSecurity.Whir.shippedPairsJL_smaller_eta_fails
+  proved: (List.filter (fun x => x.numVars != 12) shippedPairsJL).all pairEtaTight = true
+  named hypotheses: none
+  axioms: none
+WHIR pairs: the one round of G with eta slack
+  theorem: Dsig.ConcreteSecurity.Whir.shippedPairsJL_n12_eta_slack
+  proved: ((List.filter (fun x => x.numVars == 12) shippedPairsJL).all fun p => !pairTermsOk (p.smallerEta 1) && pairTermsOk (p.smallerEta 2)) = true
+  named hypotheses: none
+  axioms: none
 WHIR negative check: 129-bit target
   theorem: Dsig.ConcreteSecurity.Whir.shipped_envelope_fails_at_129_bits
   proved: ((shippedUD ++ shippedJL).all fun p => !decide (qromEnvelope logQueryBudget (challengeRounds p.snd) (budget (kBound p.snd)) ≤ Frac.twoNeg (targetBits + 1))) = true
