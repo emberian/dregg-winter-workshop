@@ -2801,7 +2801,7 @@ pub fn verify_region(
 /// region lowered by `lowerChecked`, the lowering `lowerChecked_sound` is about).
 pub const WELD_CIRCUITS_CBOR: &[u8] = include_bytes!("../descriptors/weld_circuits.dsig.cbor");
 /// TurboSHAKE256 pin of [`WELD_CIRCUITS_CBOR`].
-pub const WELD_CIRCUITS_PIN: &str = "5ce279b353fe528f5d51c07abc05d51ea3ca88561922ad6813cbca3f01f855df";
+pub const WELD_CIRCUITS_PIN: &str = "1b6813c4e6a6ba4d3bfcedbef7bd6ab7e56d947e5348e30e575cb84924ad063b";
 
 /// One pinned region circuit: the region's name, its key ([`region_lean_term`]), its circuit, and
 /// the hint of every witness input in input order (`Dsig.Hypergraph.Weld.encodeHint`, kept as the
@@ -4194,6 +4194,17 @@ mod tests {
     use super::*;
     use dsig_field::rng::SplitMix64;
 
+    /// The pinned region `name` (`WeldHandRegions.lean`, or a Pancake region of
+    /// `tests/weld_regions.rs`) and the widths it is pinned at.
+    fn pinned(name: &str) -> (Region, ProofSpec) {
+        let (_, r, spec) = pinned_regions()
+            .unwrap()
+            .into_iter()
+            .find(|(n, _, _)| n == name)
+            .unwrap_or_else(|| panic!("{name} is not pinned"));
+        (r, spec)
+    }
+
     fn fp_mul_ref(a: u64, b: u64) -> u64 {
         (Fp::new(a) * Fp::new(b)).value()
     }
@@ -4537,17 +4548,9 @@ mod tests {
             .unwrap();
         }
         // Constant divisor: a 50-bit dividend by 65535 is fine, a 59-bit one overflows q d.
-        let mut b = RegionBuilder::new(vec![Ty::Word]);
-        let c = b.constant(65535);
-        let q = b.word(WOp::Div, Port::In(0), c);
-        let r = b.finish(vec![q]);
-        lower_region_to_circuit(
-            &r,
-            &ProofSpec {
-                input_bits: vec![50],
-            },
-        )
-        .unwrap();
+        let (r, spec) = pinned("const_div");
+        assert_eq!(spec.input_bits, vec![50]);
+        lower_region_to_circuit(&r, &spec).unwrap();
         assert!(matches!(
             lower_region_to_circuit(
                 &r,
@@ -4564,25 +4567,8 @@ mod tests {
     /// max, or `16 >>> 4` lowers to the constant `0` (the narrower tag came from a gated arm).
     #[test]
     fn gamma_same_wire_width_is_max_of_arms() {
-        let narrow = |bits| Region {
-            inputs: vec![Ty::Field],
-            nodes: vec![Node::Narrow {
-                bits,
-                arg: Port::In(0),
-            }],
-            outputs: vec![Port::Out(0, 0)],
-        };
-        let mut b = RegionBuilder::new(vec![Ty::Word, Ty::Field]);
-        let g = b.push1(Node::Gamma {
-            pred: Port::In(0),
-            args: vec![Port::In(1)],
-            arms: Box::new([narrow(4), narrow(8)]),
-        });
-        let s = b.push1(Node::Shift(PShift::Lsr, g, 4));
-        let r = b.finish(vec![s]);
-        let spec = ProofSpec {
-            input_bits: vec![1, 0],
-        };
+        let (r, spec) = pinned("gamma_width");
+        assert!(matches!(&r.nodes[..], [Node::Gamma { .. }, Node::Shift(PShift::Lsr, Port::Out(0, 0), 4)]));
         let ins = [Val::W(0), Val::F(Fp::new(16))];
         assert_eq!(r.eval(&ins).unwrap(), vec![Val::W(1)]);
         let (circ, outs, proof) = prove_region(

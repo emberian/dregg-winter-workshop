@@ -1,8 +1,8 @@
 //! The weld's test regions as Lean terms, and the Lean-lowered circuits against the Rust builder.
 //!
 //! `pan_cases()` are the Pancake programs the weld's tests lower (bitwise, composition, loop,
-//! gated subtraction, comparisons and shifts, the packet and guardrail programs), through the
-//! Rust front end `pan_to_region`. `DSIG_WRITE_WELD_REGIONS=1` writes their regions, rendered by
+//! gated and plain subtraction, comparisons and shifts, `<` and `-` at the 59-bit limit, the packet
+//! and guardrail programs), through the Rust front end `pan_to_region`. `DSIG_WRITE_WELD_REGIONS=1` writes their regions, rendered by
 //! `region_lean_term`, into `lean/Dsig/Hypergraph/WeldRegions.lean`; without it the test checks
 //! that file is current. Regions no Pancake program gives (division, a `Gamma` width case,
 //! `Box` nodes) are written in Lean (`WeldHandRegions.lean`). The Lean emitter lowers all of
@@ -14,7 +14,7 @@ use dsig_field::{Fp, Transcript};
 use dsig_hypergraph::pancake_catena_weld::*;
 
 fn pan_cases() -> Vec<(&'static str, Region, Vec<u32>)> {
-    let progs: [(&str, &str, &str, Vec<u32>); 7] = [
+    let progs: [(&str, &str, &str, Vec<u32>); 10] = [
         ("bitwise", "fun f(1 a) { var x = (a | 0) ^ 0; x = x & 6; x = x | (a ^ 255); return x; }", "f", vec![8]),
         ("affine", "fun f(1 a) { return (a * 3) + 1; }", "f", vec![16]),
         ("xor_const", "fun g(1 a) { return a ^ 21; }", "g", vec![16]),
@@ -27,6 +27,9 @@ fn pan_cases() -> Vec<(&'static str, Region, Vec<u32>)> {
             vec![12, 12],
         ),
         ("masks", "fun f(1 a, 1 b) { var r = a & 255; var s = 15 & b; if a { r = r + 1; } return r + s; }", "f", vec![12, 12]),
+        ("sub16", "fun g(1 a, 1 b) { var r = a - b; return r; }", "g", vec![16, 16]),
+        ("lt59", "fun lt(1 a, 1 b) { return a <+ b; }", "lt", vec![59, 59]),
+        ("sub59", "fun sub(1 a, 1 b) { return a - b; }", "sub", vec![59, 59]),
     ];
     let mut cases: Vec<(&str, Region, Vec<u32>)> = progs
         .into_iter()
@@ -92,7 +95,7 @@ fn pinned_lean_circuits_equal_the_rust_lowering() {
         assert_eq!(spec.input_bits, *bits, "{name}");
     }
     let names: Vec<&str> = pinned.iter().map(|(n, _, _)| n.as_str()).collect();
-    let hand = ["divrem", "gamma_width", "box_square", "box_lookup", "index_out"];
+    let hand = ["divrem", "gamma_width", "box_square", "box_lookup", "index_out", "const_div"];
     for h in hand {
         assert!(names.contains(&h), "{h} is pinned");
     }
