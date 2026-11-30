@@ -78,14 +78,25 @@ pub struct Tables {
 }
 
 impl Tables {
-    pub fn new() -> Self {
+    /// The SiLU table covers `[-2^b.gate, 2^b.gate)` with 256 quadratic buckets; the sigmoid table `[-32, 32)`.
+    pub fn new(b: &Bounds) -> Self {
+        let g = (1u64 << b.gate) as f64;
+        assert!(b.logit <= 5, "the sigmoid table covers |logit| < 32");
         Self {
-            sigmoid: [VecSplineTable::quad256(-32.0, 64.0, |x| 1.0 / (1.0 + (-x).exp()))],
-            silu: [VecSplineTable::quad256(-64.0, 128.0, |x| x / (1.0 + (-x).exp()))],
+            sigmoid: [VecSplineTable::quad256(-32.0, 64.0, sigmoid)],
+            silu: [VecSplineTable::quad256(-g, 2.0 * g, silu)],
             cmp: CmpTables::new(),
             nonzero: [int_table(-2048, |v| (v >= 1) as i64)],
         }
     }
+}
+
+pub fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+pub fn silu(x: f64) -> f64 {
+    x * sigmoid(x)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -617,6 +628,7 @@ impl ExpertAccess for PirExperts {
         for q in 0..l {
             pc.items.push(Item { x: &gus[q], y: &xs[q / k], layout: Layout::Rows, z: z.range(q * 2 * f..(q + 1) * 2 * f), m: 2 * f, k: d, n: 1 });
         }
+        p.stage("pir_gate_up_check");
         let c1 = pc.verify(p);
         p.stage("pir_swiglu");
         let (gate, up) = split_gu(&z, l, f);
@@ -643,6 +655,7 @@ impl ExpertAccess for PirExperts {
         for q in 0..l {
             pc2.items.push(Item { x: &dns[q], y: &hs[q], layout: Layout::Rows, z: yq.range(q * d..(q + 1) * d), m: d, k: f, n: 1 });
         }
+        p.stage("pir_down_check");
         let c2 = pc2.verify(p);
         // sum the k slots of each token
         let y = yq.lin(|v| (0..t).flat_map(|ti| (0..d).map(move |j| (0..k).fold(0u64, |acc, i| fp61_add(acc, v[(ti * k + i) * d + j])))).collect());

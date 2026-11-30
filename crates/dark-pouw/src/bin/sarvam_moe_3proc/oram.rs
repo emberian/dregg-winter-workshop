@@ -332,6 +332,7 @@ impl ExpertAccess for Oram {
             let gws: Vec<RssWeight> = cand.iter().map(|&j| Self::block(ep, j, 0, 2 * f, d)).collect();
             let mut batch = RssBatch::new(p);
             let gs: Vec<Au> = gws.iter().map(|wq| batch.matmul(p, &xt, wq, 1)).collect();
+            p.stage("oram_gate_up_check");
             batch.verify(p);
             checked += nq;
             // g_i = sum_q sel_(i,q) G_q
@@ -368,6 +369,7 @@ impl ExpertAccess for Oram {
             let dws: Vec<RssWeight> = cand.iter().map(|&j| Self::block(ep, j, 2 * f * d, d, f)).collect();
             let mut batch = RssBatch::new(p);
             let ds: Vec<Au> = (0..nq).map(|qi| batch.matmul(p, &hq[qi], &dws[qi], 1)).collect();
+            p.stage("oram_down_check");
             batch.verify(p);
             checked += nq;
             for dq in &ds {
