@@ -189,12 +189,12 @@ def auNoEdge : Program :=
 /-- With a prover-chosen EDB, `lab(2, 0)` proves `p` at world `2` of `fork`, where it fails. -/
 #tooth tooth_ctl_prover_edb :
     Derives (ctlProgram (.prop 0)) [(labRel, [2, 0, 0, 0])] (goalOf (.prop 0) 2) ∧
-      ¬ Holds fork (.prop 0) 2 := by
+      (labRel, [2, 0, 0, 0]) ∉ kripkeEdb fork ∧ ¬ Holds fork (.prop 0) 2 := by
   refine ⟨Derives.fire (r := (ctlProgram (.prop 0)).rules[0]) (fun _ => 2) (by decide)
     (fun a ha => by
-      simp only [ctlProgram, subs, nodeRules, List.flatMap_cons, List.flatMap_nil,
-        List.append_nil, List.getElem_cons_zero, List.mem_singleton] at ha
-      subst ha; exact Derives.edb List.mem_cons_self), ?_⟩
+      have hb : (ctlProgram (.prop 0)).rules[0].body = [⟨labRel, [.var 0, .const 0]⟩] := rfl
+      rw [hb, List.mem_singleton] at ha
+      subst ha; exact Derives.edb List.mem_cons_self), by decide, ?_⟩
   intro h
   cases h with | prop hl => exact absurd hl (by decide)
 

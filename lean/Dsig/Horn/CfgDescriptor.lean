@@ -106,12 +106,12 @@ def anyLetterProgram (G : Grammar) : Program :=
 /-- Forgetting the letter parses `[2]` with `S → 1` from the honest EDB. -/
 #tooth tooth_cfg_any_letter :
     Derives (anyLetterProgram oneLetter) (wordEdb [2]) (goalOf oneLetter [2]) ∧
-      ¬ oneLetter.Language [2] :=
+      ¬ Derives (cfgProgram oneLetter) (wordEdb [2]) (goalOf oneLetter [2]) :=
   ⟨Derives.fire (r := ⟨⟨ntRel 0, [.var 0, .var 1]⟩, [symAtomAnyLetter 0 (.t 1)]⟩)
       (fun v => if v = 0 then 0 else if v = 1 then 1 else 2) List.mem_cons_self (fun a ha => by
         simp only [List.mem_singleton] at ha
         subst ha; exact Derives.edb (by decide)),
-    oneLetter_rejects_two⟩
+    fun h => oneLetter_rejects_two (cfgProgram_sound _ _ (fun _ hf => hf) h)⟩
 
 /-- `S → a b` with `a = 1`, `b = 2`. -/
 def ab : Grammar := { start := 0, prods := [(0, [.t 1, .t 2])] }
@@ -133,12 +133,12 @@ def unchainedAb : Program :=
 /-- Unchained positions parse `aabb` with `S → a b` from the honest EDB. -/
 #tooth tooth_cfg_unchained :
     Derives unchainedAb (wordEdb [1, 1, 2, 2]) (goalOf ab [1, 1, 2, 2]) ∧
-      ¬ ab.Language [1, 1, 2, 2] :=
+      ¬ Derives (cfgProgram ab) (wordEdb [1, 1, 2, 2]) (goalOf ab [1, 1, 2, 2]) :=
   ⟨Derives.fire (r := unchainedAb.rules[0]) (fun v => [0, 1, 3, 4].getD v 0) List.mem_cons_self
       (fun a ha => by
         simp only [unchainedAb, List.getElem_cons_zero, List.mem_cons, List.not_mem_nil,
           or_false] at ha
         rcases ha with rfl | rfl <;> exact Derives.edb (by decide)),
-    ab_rejects_aabb⟩
+    fun h => ab_rejects_aabb (cfgProgram_sound _ _ (fun _ hf => hf) h)⟩
 
 end Dsig.Horn.Cfg

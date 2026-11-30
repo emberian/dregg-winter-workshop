@@ -14,6 +14,13 @@ is `compileDatalogDescriptor_sound` plus `derives_rename`. The logics so far:
 `Dsig.Horn.CfgDescriptor` (context-free parsing), `Dsig.Horn.CtlDescriptor` (CTL, least-fixpoint
 fragment), `Dsig.Horn.CongruenceDescriptor` (e-graph equalities modulo a rewrite system).
 
+The public EDB and goal are read as field elements (`edbFacts`, `goalFact` take `.val`), so every
+number in them is below `p61`. An honest encoding with a larger value (a word of length `p61`, a
+world id or operator at or above `p61`) is not equal to anything `edbFacts` returns, and the
+translations' `hedb` and goal hypotheses cannot hold for it. The theorems then say nothing about
+such an instance rather than something wrong. `dsig_certs::horn` refuses such values before
+proving.
+
 `canonProgram P` renumbers each rule's variables by first occurrence, body first, which is how
 `Dsig.Emit.Datalog.parseDatalog` numbers them; `programDlText` writes `P` as `.dl`, so for a
 fixture `#guard (parseDatalog (programDlText …)).circuit == circuitOf (canonProgram P) …`
