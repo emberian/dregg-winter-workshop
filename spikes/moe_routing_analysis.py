@@ -56,7 +56,7 @@ def fit_bound(Xtr, ytr, Xte, yte, n_cls, epochs=60, lr=3e-3, wd=1e-4, seed=0, hi
         head.bias.copy_(torch.log(prior / prior.sum()))
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
     n = Xtr.shape[0]
-    bs = 4096
+    bs = min(4096, max(64, n // 16))  # at least 16 steps per epoch: 60 steps in all left small sets undertrained
     best_v, best = float("inf"), None
     for _ in range(epochs):
         perm = torch.randperm(n, generator=g)
@@ -102,14 +102,40 @@ def multihot(idx, E):
     return out
 
 
+def selfcheck(threads):
+    """The estimator on synthetic routing: a domain-determined expert set must be detected (bound near H(Y)), an
+    independent one must not. Exits non-zero otherwise."""
+    torch.set_num_threads(threads)
+    rng = np.random.default_rng(7)
+    E, k, n_dom, n = 64, 4, 6, 6000
+    base = np.array([rng.choice(E, k, replace=False) for _ in range(n_dom)])
+    y = rng.integers(0, n_dom, size=n)
+    dep = multihot(base[y], E)
+    ind = multihot(np.array([rng.choice(E, k, replace=False) for _ in range(n)]), E)
+    cut = 2 * n // 3
+    rd = bound_with_null(dep[:cut], y[:cut], dep[cut:], y[cut:], n_dom, rng)
+    ri = bound_with_null(ind[:cut], y[:cut], ind[cut:], y[cut:], n_dom, rng)
+    print("selfcheck dependent", round(rd["bound_bits"], 3), "of", round(rd["H_bits"], 3), rd["detected"])
+    print("selfcheck independent", round(ri["bound_bits"], 3), "nulls", [round(x, 3) for x in ri["null_bits"]],
+          ri["detected"])
+    ok = rd["detected"] and rd["bound_bits"] > 0.9 * rd["H_bits"] and not ri["detected"]
+    if not ok:
+        raise SystemExit("selfcheck failed")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dir", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--selfcheck", action="store_true")
+    ap.add_argument("--dir")
+    ap.add_argument("--out")
     ap.add_argument("--threads", type=int, default=12)
     ap.add_argument("--vocab-classes", type=int, default=1000)
     ap.add_argument("--leak-samples", type=int, default=24000)
     args = ap.parse_args()
+    if args.selfcheck:
+        return selfcheck(args.threads)
+    if not (args.dir and args.out):
+        ap.error("--dir and --out are required")
     torch.set_num_threads(args.threads)
     rng = np.random.default_rng(0)
     meta = json.load(open(os.path.join(args.dir, "meta.json")))

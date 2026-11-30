@@ -5,13 +5,16 @@ decoder layer is built from the checkpoint's own modeling code, its weights are 
 their per-tensor `weight_scale`, activations kept in bf16), all hidden states go through it, the router outputs are
 recorded with a forward hook on `mlp.gate`, and the layer is freed. Peak memory is one layer plus the hidden states.
 
+The run checkpoints the hidden states after every layer (`resume.pt`) and resumes from there, so a kill on a shared
+box costs one layer.
+
 Checks that refuse to produce data:
   * every parameter of every built module is loaded from the checkpoint, and every checkpoint tensor of the layer is
     used or is a scale tensor (no default-initialised weights);
   * `--selftest`: the streamed forward over the first two layers matches the checkpoint's own `SarvamMoEModel` forward
     (built with two layers, same weights) on one sequence;
-  * per-domain perplexity is written next to the routing, so a broken dequantisation shows up as a perplexity in
-    the hundreds.
+  * per-domain perplexity must stay below --max-ppl (a broken dequantisation gives hundreds; the selftest cannot see
+    a wrong scale, because both sides use the same loader); a scale tensor on a non-FP8 weight is refused.
 
 Usage (on a CPU box with ~12 GB free):
   python moe_routing_capture.py --model <dir> --corpus corpus.json --out <dir> --tokens-per-domain 24000 [--selftest]
@@ -61,6 +64,9 @@ class Ckpt:
 
     def weight(self, key):
         t = self.raw(key)
+        skey = key[: -len(".weight")] + ".weight_scale" if key.endswith(".weight") else None
+        if t.dtype != torch.float8_e4m3fn and skey is not None and self.has(skey):
+            raise ValueError(f"{key} is {t.dtype} but has a scale tensor {skey}")
         if t.dtype == torch.float8_e4m3fn:
             skey = key[: -len(".weight")] + ".weight_scale"
             if not self.has(skey):
@@ -135,6 +141,8 @@ def main():
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--max-ppl", type=float, default=60.0,
+                    help="abort if any domain's perplexity exceeds this (a wrong FP8 scale gives hundreds)")
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
     torch.manual_seed(0)
@@ -184,7 +192,14 @@ def main():
             hd.remove()
         return out, recs
 
-    if args.selftest:
+    if config.num_experts > 256:
+        raise ValueError("expert ids are stored as uint8")
+    state = os.path.join(args.out, "resume.pt")
+    resume = torch.load(state) if os.path.exists(state) else None
+    if resume is not None and (resume["S"], resume["L"]) != (S, L):
+        raise ValueError("resume state is for a different corpus shape")
+
+    if args.selftest and resume is None:
         ModelCls = get_class_from_dynamic_module("modeling_sarvam_moe.SarvamMoEModel", args.model)
         cfg2 = AutoConfig.from_pretrained(args.model, trust_remote_code=True)
         if hasattr(cfg2, "quantization_config"):
@@ -218,12 +233,14 @@ def main():
         if not err <= 1e-2 * scale:
             raise SystemExit("selftest failed: streamed forward differs from the reference model")
 
-    h_all = emb[torch.from_numpy(seqs)]
-    del emb
+    h_all = emb[torch.from_numpy(seqs)] if resume is None else resume["h"]
+    start = 0 if resume is None else resume["next_layer"]
+    del emb, resume
+    gc.collect()
     meta = {"model": os.path.basename(os.path.normpath(args.model)), "domains": names, "seq_len": L,
             "num_experts": config.num_experts, "top_k": config.num_experts_per_tok,
             "first_k_dense_replace": config.first_k_dense_replace, "layers": []}
-    for i in range(config.num_hidden_layers):
+    for i in range(start, config.num_hidden_layers):
         t0 = time.time()
         layer = build_layer(LayerCls, config, i, ckpt, dtype)
         moe = i >= config.first_k_dense_replace
@@ -235,8 +252,13 @@ def main():
             w = torch.cat([r[1] for r in recs]).numpy()
             lg = torch.cat([r[2] for r in recs]).numpy()
             np.savez(os.path.join(args.out, f"route_L{i:02d}.npz"), idx=idx, w=w, logits=lg)
-            meta["layers"].append(i)
+        torch.save({"h": h_all, "next_layer": i + 1, "S": S, "L": L}, state + ".tmp")
+        os.replace(state + ".tmp", state)
         print(f"layer {i} {'moe' if moe else 'dense'} {time.time() - t0:.1f}s rss {rss_gb():.1f} GB", flush=True)
+    meta["layers"] = [i for i in range(config.num_hidden_layers) if i >= config.first_k_dense_replace]
+    for i in meta["layers"]:
+        if not os.path.exists(os.path.join(args.out, f"route_L{i:02d}.npz")):
+            raise RuntimeError(f"routing of layer {i} missing")
 
     norm = NormCls(config.hidden_size, eps=config.rms_norm_eps)
     load_module(norm, ckpt, "model.norm.", dtype)
@@ -251,6 +273,9 @@ def main():
     ppl = {names[d]: float(math.exp(nll[dom == d].mean())) for d in range(len(names))}
     meta["ppl"] = ppl
     print("perplexity", ppl, flush=True)
+    bad = {k: v for k, v in ppl.items() if not v <= args.max_ppl}
+    if bad:
+        raise SystemExit(f"perplexity above {args.max_ppl}: {bad}; the forward pass is wrong, routing not trusted")
     np.savez(os.path.join(args.out, "tokens.npz"), seqs=seqs, dom=dom, nll=nll)
     with open(os.path.join(args.out, "meta.json"), "w") as f:
         json.dump(meta, f, indent=1)

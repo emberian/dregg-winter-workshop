@@ -39,7 +39,8 @@ Measured constants (validation/results/bonsai27b_3proc_bb2_dealer_native.json, B
 Modelled from a measurement: GPU 0.875e12 value-MAC/s. gemm_i8.comp ran 1.4e13 byte products/s on the RX 6750 XT
   (notes/gpu-fhe-rx6750xt.md); an Fp61 share times an int8 weight is 8 byte products, and each value MAC also needs
   its MAC-share (or second replica) MAC.
-Modelled: weight reads at 432 GB/s (GPU, card spec) or 100 GB/s (CPU); the link (1, 10, 100, 400 Gbit/s).
+Modelled: weight reads at 432 GB/s (GPU, resident), 25 GB/s (GPU, streamed over PCIe) or 100 GB/s (CPU); the
+link (1, 10, 100, 400 Gbit/s).
 """
 
 import argparse
@@ -56,9 +57,12 @@ C = dict(
     nl_B=1304.0, nl_s=17.6e-6,           # per SwiGLU element (measured)
     mac_cpu=5.1e9, mac_gpu=0.875e12,     # value-MAC/s (CPU measured, GPU modelled from a measured kernel rate)
     mem_cpu=100e9, mem_gpu=432e9,        # weight-read bandwidth, B/s (modelled / card spec)
+    mem_pcie=25e9,                       # weights streamed from host memory when they do not fit the card (modelled)
     elem_B=8.0,                          # one Fp61 element on the wire
 )
-DEVICES = {"cpu": ("mac_cpu", "mem_cpu"), "gpu": ("mac_gpu", "mem_gpu")}
+# gpu: the layer's weights resident in VRAM; gpu_pcie: streamed over PCIe each pass (Sarvam's 29 GB and Hy4-flash's
+# 149 GB of int8 experts do not fit a 12 GB card)
+DEVICES = {"cpu": ("mac_cpu", "mem_cpu"), "gpu": ("mac_gpu", "mem_gpu"), "gpu_pcie": ("mac_gpu", "mem_pcie")}
 LINKS = (1e9, 10e9, 100e9, 400e9)
 
 
