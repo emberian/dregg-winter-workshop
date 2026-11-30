@@ -1183,38 +1183,41 @@ mod tests {
     }
     /// Tooth of the active evaluation on the auction: one custodian flips one bit of its message
     /// in one `AND` of the crossing. The semi-honest evaluation opens a wrong clearing without
-    /// noticing; the active one, honest otherwise, opens the honest clearing and refuses the
-    /// deviation at each of a spread of multiplications across its whole run.
+    /// noticing; the active one, deviating at the same circuit gate (counted without the
+    /// verification's own multiplications), refuses it. Honest, the active run opens the honest
+    /// clearing, and it refuses a deviation at each of twelve multiplications spread over its
+    /// whole run, verification multiplications included.
     #[test]
     fn one_deviating_custodian_is_caught_in_the_auction() {
         use crate::circuit::Deviation;
         let mut rng = XofRng::from_seed([71; 32]);
         let (_, _, ps) = fixture(&[(true, 10, 2), (false, 2, 1), (false, 0, 0)], &mut rng);
+        let parties = || ps.each_ref().map(Some);
         let honest = evaluate([7, 9], ps.each_ref(), &mut rng).unwrap();
-        let run = |deviation: Option<Deviation>, active: bool, rng: &mut XofRng| {
+        let semi = |index: u64, rng: &mut XofRng| {
             let mut engine = Replicated::new(rng);
-            engine.deviation = deviation;
-            let out = if active {
-                evaluate_inner([7, 9], ps.each_ref().map(Some), &mut Checked::new(&mut engine), Admit::Full)
-            } else {
-                evaluate_inner([7, 9], ps.each_ref().map(Some), &mut engine, Admit::Full)
-            };
-            (out.map(|c| c.public.outcome), engine.gates)
+            engine.deviation = Some(Deviation::And { index, party: 1, delta: 1 });
+            evaluate_inner([7, 9], parties(), &mut engine, Admit::Full).map(|c| c.public.outcome)
         };
-        let (active, total) = run(None, true, &mut rng);
-        assert_eq!(active, Ok(honest.public.outcome));
+        let active = |gate: Option<u64>, engine_dev: Option<Deviation>, rng: &mut XofRng| {
+            let mut engine = Replicated::new(rng);
+            engine.deviation = engine_dev;
+            let mut checked = Checked::new(&mut engine);
+            checked.gate_deviation = gate.map(|index| (index, 1, 1));
+            let out = evaluate_inner([7, 9], parties(), &mut checked, Admit::Full).map(|c| c.public.outcome);
+            (out, engine.gates)
+        };
+        let (out, total) = active(None, None, &mut rng);
+        assert_eq!(out, Ok(honest.public.outcome));
         let start = honest.admission_and_gates;
         let wrong = (start..start + honest.crossing_and_gates)
-            .find(|&index| {
-                let d = Deviation::And { index, party: 1, delta: 1 };
-                matches!(run(Some(d), false, &mut rng).0, Ok(o) if o != honest.public.outcome)
-            })
+            .find(|&index| matches!(semi(index, &mut rng), Ok(o) if o != honest.public.outcome))
             .expect("some crossing gate changes the clearing");
-        assert!(run(Some(Deviation::And { index: wrong, party: 1, delta: 1 }), true, &mut rng).0 == Err(Error::Deviation));
+        assert_eq!(active(Some(wrong), None, &mut rng).0, Err(Error::Deviation));
         for k in 0..12 {
             let index = total * k / 12;
             let d = Deviation::Mul { index, party: (k % 3) as usize, delta: 1 << (k % 61) };
-            assert_eq!(run(Some(d), true, &mut rng).0, Err(Error::Deviation), "multiplication {index}");
+            assert_eq!(active(None, Some(d), &mut rng).0, Err(Error::Deviation), "multiplication {index}");
         }
     }
     #[test]
