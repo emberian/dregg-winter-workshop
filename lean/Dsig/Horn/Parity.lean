@@ -19,6 +19,8 @@ when `p` is odd. Eve picks one such move; Adam's moves must all satisfy it.
 * An Adam position walks its indexed successor list with a chain relation per priority, as AX does
   in `Dsig.Horn.CtlNu`.
 * Comparisons are facts: `lt(a, b)` for `a < b < N` and `num(a)` for `a < N` are public EDB rows.
+  `N` bounds which ranks a certificate can use (completeness), not soundness:
+  `parityProgram_sound` reads `lt` as `<` and needs nothing of `num`.
   This is what keeps the descriptor unchanged: `gfpDescriptor` has no rank bounds and no arithmetic,
   so a rank column there would constrain nothing. The price is `N(N - 1)/2 + N` public rows.
 
@@ -55,20 +57,22 @@ def IsPlay (G : Game) (σ : Nat → Nat) (v₀ : Nat) (π : Nat → Nat) : Prop 
 
 def InfOften (G : Game) (π : Nat → Nat) (q : Nat) : Prop := ∀ n, ∃ m, n ≤ m ∧ G.prio (π m) = q
 
-/-- The largest priority seen infinitely often is even. -/
+/-- The largest priority seen infinitely often exists and is even. -/
 def ParityWin (G : Game) (π : Nat → Nat) : Prop :=
-  ∀ q, q % 2 = 1 → InfOften G π q → ∃ q', q < q' ∧ InfOften G π q'
+  ∃ q, q % 2 = 0 ∧ InfOften G π q ∧ ∀ q', q < q' → ¬ InfOften G π q'
 
 /-- Eve wins from `v₀`: a positional strategy, a legal move at every Eve position it reaches, all
-of whose infinite plays satisfy the parity condition. (A finite maximal play ends at an Adam
-position without moves, which Eve wins.) -/
+of whose infinite plays satisfy the parity condition. Legality excludes Eve dead ends on reachable
+positions; a play reaching an Adam position without moves has no infinite continuation, and Eve
+wins it. -/
 def EveWins (G : Game) (v₀ : Nat) : Prop :=
   ∃ σ : Nat → Nat, (∀ v, Reach G σ v₀ v → G.eve v = true → σ v ∈ G.succs v) ∧
     ∀ π, IsPlay G σ v₀ π → ParityWin G π
 
 /-! ## Facts -/
 
-/-- A fact with `args`, padded with zeros to width `w`. -/
+/-- A fact with `args`, padded with zeros to width `w`. Every use has `args.length ≤ w`; past it
+the padding is empty and the fact is wider than the program's. -/
 def mk (w rel : Nat) (args : List Nat) : Fact := (rel, args ++ List.replicate (w - args.length) 0)
 
 theorem mk_inj {w r r' : Nat} {a a' : List Nat} (h : mk w r a = mk w r' a') (hl : a.length = a'.length) :
@@ -129,7 +133,9 @@ def sV (p : Nat) (δ : Option Nat) (t : Nat) : Nat :=
   | some i => if t < i then cV t else eV d t
   | none => if t < kOf d p then cV t else eV d t
 
-/-- `lt(e_i, c_i)`, and `num` for every head component no other atom binds. -/
+/-- `lt(e_i, c_i)`, and `num` for every head component no other atom binds. Components the
+comparison does not read stay unconstrained: ranks are unbounded naturals, and only the strict
+component needs the table. -/
 def cmpAtoms (p : Nat) (δ : Option Nat) : List Atom :=
   match δ with
   | some i => ⟨ltRel, [.var (eV d i), .var (cV i)]⟩ ::
@@ -163,11 +169,15 @@ def chainStep (p : Nat) (δ : Option Nat) : Rule :=
 
 def winsRule : Rule := ⟨⟨winsRel, [T 0]⟩, [winAtom (T 0) (cs d)]⟩
 
-def prioRules (p : Nat) : List Rule :=
-  (disjuncts d p).map (eveRule d p) ++ [adamRule d p, chainBase d p] ++ (disjuncts d p).map (chainStep d p)
+/-- The rules of priority `p`, for a given list of comparison disjuncts. -/
+def prioRulesWith (ds : List (Option Nat)) (p : Nat) : List Rule :=
+  ds.map (eveRule d p) ++ [adamRule d p, chainBase d p] ++ ds.map (chainStep d p)
 
-def parityProgram : Program :=
-  ⟨width d, winsRule d :: (List.range (2 * d + 1)).flatMap (prioRules d)⟩
+/-- The program for any choice of disjuncts per priority; `parityProgram` uses `disjuncts`. -/
+def parityProgramWith (ds : Nat → List (Option Nat)) : Program :=
+  ⟨width d, winsRule d :: (List.range (2 * d + 1)).flatMap fun p => prioRulesWith d (ds p) p⟩
+
+def parityProgram : Program := parityProgramWith d (disjuncts d)
 
 /-! ## The honest encoding -/
 
@@ -245,11 +255,11 @@ theorem mem_rules {d : Nat} {r : Rule} (hr : r ∈ (parityProgram d).rules) :
     r = winsRule d ∨ ∃ p, p < 2 * d + 1 ∧
       ((∃ δ ∈ disjuncts d p, r = eveRule d p δ) ∨ r = adamRule d p ∨ r = chainBase d p ∨
         (∃ δ ∈ disjuncts d p, r = chainStep d p δ)) := by
-  simp only [parityProgram, List.mem_cons, List.mem_flatMap, List.mem_range] at hr
+  simp only [parityProgram, parityProgramWith, List.mem_cons, List.mem_flatMap, List.mem_range] at hr
   rcases hr with rfl | ⟨p, hp, hr⟩
   · exact Or.inl rfl
   · refine Or.inr ⟨p, hp, ?_⟩
-    simp only [prioRules, List.mem_append, List.mem_map, List.mem_cons, List.not_mem_nil, or_false] at hr
+    simp only [prioRulesWith, List.mem_append, List.mem_map, List.mem_cons, List.not_mem_nil, or_false] at hr
     rcases hr with ((⟨δ, hδ, rfl⟩ | rfl | rfl) | ⟨δ, hδ, rfl⟩)
     · exact Or.inl ⟨δ, hδ, rfl⟩
     · exact Or.inr (Or.inl rfl)
@@ -541,6 +551,41 @@ theorem cmp_prefix {d p q : Nat} {c e : List Nat} (hpq : p ≤ q) (h : Cmp d p c
   have := LexLe.take (kOf d q) (cmp_le h)
   rwa [List.take_take, List.take_take, Nat.min_eq_left hk] at this
 
+/-- A play whose priorities are bounded by `M` has a priority at most `M` that recurs. -/
+theorem exists_infOften {G : Game} : ∀ (M : Nat) (π : Nat → Nat), (∀ n, G.prio (π n) ≤ M) →
+    ∃ q, q ≤ M ∧ InfOften G π q
+  | 0, π, hb => ⟨0, Nat.le_refl _, fun n => ⟨n, Nat.le_refl _, by have := hb n; omega⟩⟩
+  | M + 1, π, hb => by
+    by_cases hM : InfOften G π (M + 1)
+    · exact ⟨M + 1, Nat.le_refl _, hM⟩
+    · have hb' : ∃ b, ∀ n, b ≤ n → G.prio (π n) ≠ M + 1 := by
+        apply Classical.byContradiction
+        intro h
+        apply hM
+        intro n
+        apply Classical.byContradiction
+        intro hn
+        exact h ⟨n, fun m hm heq => hn ⟨m, hm, heq⟩⟩
+      obtain ⟨b, hbb⟩ := hb'
+      obtain ⟨q, hq, hinf⟩ := exists_infOften (G := G) M (fun n => π (n + b))
+        (fun n => by have := hb (n + b); have := hbb (n + b) (Nat.le_add_left _ _); omega)
+      refine ⟨q, Nat.le_succ_of_le hq, fun n => ?_⟩
+      obtain ⟨m, hm, hmq⟩ := hinf n
+      exact ⟨m + b, Nat.le_trans hm (Nat.le_add_right _ _), hmq⟩
+
+/-- Among the recurring priorities at most `M`, a largest one. -/
+theorem exists_max_infOften {G : Game} {π : Nat → Nat} {M : Nat} (hb : ∀ n, G.prio (π n) ≤ M) :
+    ∃ q, InfOften G π q ∧ ∀ q', q < q' → ¬ InfOften G π q' := by
+  obtain ⟨q0, hq0, hinf0⟩ := exists_infOften M π hb
+  obtain ⟨j, ⟨q, hqM, hj, hq⟩, hmin⟩ :=
+    exists_min_nat (fun j => ∃ q, q ≤ M ∧ j = M - q ∧ InfOften G π q) ⟨_, q0, hq0, rfl, hinf0⟩
+  refine ⟨q, hq, fun q' hqq' hq' => ?_⟩
+  have hq'M : q' ≤ M := by
+    obtain ⟨m, -, hm⟩ := hq' 0
+    have := hb m; omega
+  have := hmin (M - q') ⟨q', hq'M, rfl, hq'⟩
+  omega
+
 /-- Past some point, a play sees no priority above `q` (given none above `q` recurs and all are
 at most `M`). -/
 theorem eventually_le {G : Game} {π : Nat → Nat} {q : Nat}
@@ -650,10 +695,13 @@ theorem parityProgram_sound {v₀ : Nat} (hg : S (goalOf d v₀)) : EveWins G v�
       | succ n ih => exact (move _ _ ih (hstepπ n).1 (hstepπ n).2).1
     have hcmp : ∀ n, Cmp d (G.prio (π n)) (ρ (π n)) (ρ (π (n + 1))) := fun n =>
       (move _ _ (hgood n) (hstepπ n).1 (hstepπ n).2).2
-    intro q hq hinf
+    have hbound : ∀ n, G.prio (π n) ≤ 2 * d := fun n => by have := (step _ (hgood n)).1; omega
+    obtain ⟨q, hinf, hfin⟩ := exists_max_infOften hbound
+    refine ⟨q, ?_, hinf, hfin⟩
+    -- the largest recurring priority is even: otherwise the rank prefix of `q` descends forever
     apply Classical.byContradiction
-    intro hno
-    have hfin : ∀ q', q < q' → ¬ InfOften G π q' := fun q' hqq' hi => hno ⟨q', hqq', hi⟩
+    intro hodd
+    have hq : q % 2 = 1 := by omega
     obtain ⟨n0, hn0⟩ := eventually_le hfin (2 * d)
     have hbelow : ∀ n, n0 ≤ n → G.prio (π n) ≤ q := fun n hn =>
       hn0 n hn (by have := (step _ (hgood n)).1; omega)
