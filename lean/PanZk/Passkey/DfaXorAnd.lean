@@ -5,7 +5,9 @@ import Dsig.Automata.Compositional
 
 For any `A : FinDfa` over bytes and a *sink* state (absorbing, not accepting), `dfaCircuit A sink
 n pad` reads `n` bytes from its input wires (bit `j` of byte `i` is wire `8 i + j`) and has one
-output form, which is `1` exactly when `A` accepts the bytes followed by `pad` zeros.
+output form. `dfaCircuit_sound` proves one direction: a satisfying assignment whose output is `1`
+holds bytes that `A` accepts followed by `pad` zeros. The other direction, that the honest wires
+of accepted bytes give `1`, is checked in Rust on the vectors (`tests/cdj_xorand.rs`), not proved.
 
 The state is kept one-hot over the states other than the sink (`Plan.sts`); the sink is the
 all-zero vector. Per byte:
