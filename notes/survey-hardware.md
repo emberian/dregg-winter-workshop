@@ -47,8 +47,8 @@ evidence of the gap on the CPU side.
 
 Source: https://www.cnas.org/publications/reports/secure-governable-chips
 (PDF: https://s3.us-east-1.amazonaws.com/files.cnas.org/documents/CNAS-Report-Tech-Secure-Chips-Jan-24-finalb.pdf).
-The report was published by **CNAS** (Center for a New American Security). The lane brief listed it as
-IAPS; Onni Aarne is listed as a consultant on the report.
+The report was published by **CNAS** (Center for a New American Security), not IAPS, although it is
+sometimes cited alongside IAPS work; Onni Aarne is listed as a consultant on the report.
 
 - **Verifies / enforces**: two mechanism families. (a) "Verification": the chip's user makes claims a
   third party can check, e.g. "quantity of computation or the dataset used in a particular training run",
@@ -522,8 +522,9 @@ attested measurement path (CC mode blocks performance counters; see §3.1).
   subversion attempts, including ... DiLoCo". Stated downsides: the limiter may be bypassed via side
   channels (including physical ones); it does not prevent small training inside a cluster; it needs
   topology-specific deployment; their monitor exports at seconds resolution, about 3 orders of magnitude
-  coarser than the hardware counters. Metrics must be attested (TPM/TEE) to cover all links and be
-  untampered. The post also mentions concurrent DPU-based tray-level bandwidth limiting by Amodo (2026)
+  coarser than the hardware counters. The prover attests the exported metrics, on trust ("Minimal")
+  or with a TPM or TEE ("Stronger"), and "the attestation must cover two core claims": the agent
+  accounts for all inter-node links, and the metrics are untampered. The post also mentions concurrent DPU-based tray-level bandwidth limiting by Amodo (2026)
   and network-tap prototypes (Ulyssean 2025, Amodo 2026); *not opened by us*.
 - *(our analysis)* The main long-run threat is algorithmic. Communication-efficient training (RAND
   already flags decentralized training) shrinks the gap between training and inference bandwidth.

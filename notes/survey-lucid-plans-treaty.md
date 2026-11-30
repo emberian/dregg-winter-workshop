@@ -244,7 +244,7 @@ prediction" (PDF back matter).
   (https://ai-2040.com/supplements/faq).
 - **Plan S has no verification supplement of its own.** The AI Safety Tracks verification course
   says so explicitly ("Plan S has no equivalent verification supplement, so you will need to infer
-  what a credible verification regime for it would require"). The sentence quoted in the brief
+  what a credible verification regime for it would require"). The often-quoted sentence
   ("Plan A permits substantial AI activity under a layered verification regime; Plan S calls for a
   much stronger halt on frontier AI development") comes from that course's exercise, not from AI
   2040 itself (https://aisafetytracks.com/tracks/verification/why-verification/building-intuitions).
@@ -481,8 +481,7 @@ IASEAI Conference (IASEAI'26)". AI 2040's Plan S cites it as the treaty model.
 ### 4.4 RAND: Baker, Kulp, Marks, Brundage, Heim, "Verifying International Agreements on AI: Six Layers of Verification"
 
 arXiv 2507.15916 (v1 2025-07-21); RAND working paper WR-A4077-1
-(https://www.rand.org/pubs/working_papers/WRA4077-1.html). This is the "Baker" report the brief
-asked about. It exists.
+(https://www.rand.org/pubs/working_papers/WRA4077-1.html).
 
 - **Claim:** "states could eventually verify compliance by using six largely independent
   verification approaches with substantial redundancy". The six layers are: (1) on-chip security
