@@ -658,7 +658,7 @@ theorem ruleSubst_rel {s s' : Store} {tyPairs : List (String × HolType)}
   refine ⟨hs₆, e₀₆, thmOk_finish hs₆ (fun x hx => (e₅.trans e₆).tm _ (hacc x hx))
     (e₆.tm _ rc.1)
     (fun a ha => ⟨e₀₆.tm _ (t₁.axs a ha).1, fun x hx => e₀₆.tm _ ((t₁.axs a ha).2 x hx)⟩)
-    (fun d hd' => DefOk.mono e₀₆ (t₁.defs d hd')) hd ?_ ?_⟩
+    (fun d hd' => DefOk.mono e₀₆ (t₁.defs d hd')) hd ?_ ?_ t₁.cover⟩
   · intro e he
     rw [hmap']
     exact he

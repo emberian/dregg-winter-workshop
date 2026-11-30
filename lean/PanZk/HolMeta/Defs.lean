@@ -112,7 +112,7 @@ theorem ruleAxiom_rel {s s' : Store} {hs' : List Term} {concl : Term} {th : Thm}
     obtain ⟨w⟩ := (hh x (hnm x hx)).2
     exact ⟨hhb x hx ▸ w⟩
   refine ⟨hs₃, e₃, ⟨fun x hx => e₃.tm _ (hh x (hnm x hx)).1, e₃.tm _ hc.1, ?_,
-    fun _ hd => (by cases hd), ?_⟩⟩
+    fun _ hd => (by cases hd), ?_, fun _ hd => (by cases hd)⟩⟩
   · intro a ha
     simp only [List.mem_singleton] at ha
     subst ha
@@ -157,7 +157,10 @@ theorem ruleDefineConst_rel {s s' : Store} {name : OTName} {rhs : Term}
       rw [hce, typeOf_const hck] at hee
       refine ⟨hs₃, e₁₃, rfl, hwf, thmOk_finish hs₃ (D := []) (fun _ hm => by cases hm)
         (e₃.tm _ hei) (fun _ ha => by cases ha) ?_ ?_ (fun _ he => by cases he)
-        (fun _ hm => by cases hm)⟩
+        (fun _ hm => by cases hm) (fun d hd a ha => by
+          simp only [List.mem_singleton] at hd
+          subst hd
+          simp [defAxs] at ha)⟩
       · intro d hd
         simp only [List.mem_singleton] at hd
         subst hd

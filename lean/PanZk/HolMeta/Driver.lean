@@ -58,7 +58,7 @@ theorem ThmOk.grow {s s' : Store} {th : Thm} (h : Grow s s') (ht : ThmOk s th) :
   ⟨fun x hx => h.tm x (ht.hyps x hx), h.tm _ ht.concl,
     fun a ha => ⟨h.tm _ (ht.axs a ha).1, fun x hx => h.tm x ((ht.axs a ha).2 x hx)⟩,
     fun d hd => DefOk.grow h (ht.defs d hd),
-    ht.deriv⟩
+    ht.deriv, ht.cover⟩
 
 theorem ObjOk.grow {s s' : Store} (h : Grow s s') : {o : Obj} → ObjOk s o → ObjOk s' o
   | .num _, _ => trivial
