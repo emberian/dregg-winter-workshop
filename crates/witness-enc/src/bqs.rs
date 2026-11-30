@@ -91,6 +91,7 @@ impl Bqs {
 
     /// `Ok` exactly when `w` is a witness: Boolean, `w_0 = 1`, every constraint holds over `F_q`.
     pub fn check(&self, w: &[u8]) -> Result<()> {
+        self.validate()?;
         ensure!(w.len() == self.unknowns + 1, "witness length {} != {}", w.len(), self.unknowns + 1);
         ensure!(w[0] == 1, "w_0 must be 1");
         if let Some(i) = w.iter().position(|b| *b > 1) {
@@ -125,5 +126,35 @@ impl Bqs {
             form(&mut h, &c.c);
         }
         h.finalize().into()
+    }
+
+    /// The unknowns whose single flip, from the satisfying assignment `w`, leaves every
+    /// constraint that mentions them satisfied. For a system whose fresh unknowns are all
+    /// determined by their inputs this is empty: no unknown is free to change alone.
+    pub fn free_single_flips(&self, w: &[u8]) -> Result<Vec<usize>> {
+        self.check(w)?;
+        let mut touches: Vec<Vec<u32>> = vec![vec![]; self.unknowns + 1];
+        for (t, c) in self.constraints.iter().enumerate() {
+            let mut wires: Vec<u32> = c.c.iter().map(|x| x.0).collect();
+            for (a, b) in &c.products {
+                wires.extend(a.iter().chain(b).map(|x| x.0));
+            }
+            wires.sort_unstable();
+            wires.dedup();
+            for i in wires {
+                touches[i as usize].push(t as u32);
+            }
+        }
+        let holds = |c: &Constraint, w: &[u8]| c.products.iter().map(|(a, b)| dot(a, w) * dot(b, w)).sum::<Fr>() == dot(&c.c, w);
+        let mut w = w.to_vec();
+        let mut free = vec![];
+        for i in 1..=self.unknowns {
+            w[i] ^= 1;
+            if touches[i].iter().all(|t| holds(&self.constraints[*t as usize], &w)) {
+                free.push(i);
+            }
+            w[i] ^= 1;
+        }
+        Ok(free)
     }
 }

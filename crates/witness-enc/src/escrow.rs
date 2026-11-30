@@ -153,7 +153,7 @@ pub fn path(levels: &[Vec<[u8; 32]>], index: u64) -> Vec<[u8; 32]> {
 /// aikwua's `Within`, natively.
 pub fn within(env: &Envelope, batch: &[Sample]) -> bool {
     batch.iter().all(|s| s.power <= env.power_cap)
-        && batch.windows(env.max_run + 1).all(|w| w.iter().any(|s| s.link <= env.link_high))
+        && batch.windows(env.max_run.saturating_add(1)).all(|w| w.iter().any(|s| s.link <= env.link_high))
 }
 
 /// Whether `ev` is a witness of `st`, natively.
@@ -172,7 +172,7 @@ pub fn holds(st: &Statement, ev: &Evidence) -> bool {
 /// with `x - (c + 1) + 256 (1 - b) = sum 2^k d_k`. If `b = 1` this says `x >= c + 1`; if
 /// `b = 0`, `x <= c`; values stay within `(-512, 512)`, so the equation holds over `F_q`
 /// exactly as over the integers and determines `b`.
-fn greater_than(b: &mut Builder, x: &[Lin], c: u8) -> Lin {
+pub(crate) fn greater_than(b: &mut Builder, x: &[Lin], c: u8) -> Lin {
     assert_eq!(x.len(), 8);
     let xv = x.iter().enumerate().fold(Lin::default(), |acc, (k, f)| acc.add(&f.scale(1 << k)));
     if c == u8::MAX {
@@ -191,7 +191,8 @@ fn greater_than(b: &mut Builder, x: &[Lin], c: u8) -> Lin {
 /// The statement as a system, with the witness when `ev` is given.
 pub fn build(st: &Statement, ev: Option<&Evidence>) -> Result<(Bqs, Option<Vec<u8>>)> {
     ensure!(st.depth >= 1 && st.depth <= 32, "depth");
-    ensure!(st.samples >= 1, "samples");
+    ensure!(st.samples >= 1 && st.samples <= 1 << 16, "samples");
+    ensure!(st.envelope.max_run < 1 << 16, "max_run");
     if let Some(ev) = ev {
         ensure!(ev.batch.len() == st.samples && ev.path.len() == st.depth && ev.index >> st.depth == 0, "evidence shape");
     }
@@ -265,4 +266,41 @@ pub fn build(st: &Statement, ev: Option<&Evidence>) -> Result<(Bqs, Option<Vec<u
     }
     b.assert_bit(&ok, false);
     Ok(b.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every 8-bit `x` against every threshold `c`: the honest assignment satisfies the
+    /// comparator and gives `[x > c]`, and no other value of the flag bit with any of the 256
+    /// values of the difference bits satisfies it.
+    #[test]
+    fn comparator_is_exact_for_every_value_and_threshold() {
+        for c in 0..=255u8 {
+            for x in 0..=255u8 {
+                let mut b = Builder::new(true);
+                let bits: Vec<Lin> = (0..8).map(|k| b.fresh(Some((x >> k) & 1 == 1))).collect();
+                let gt = greater_than(&mut b, &bits, c);
+                let gtv = b.val(&gt).unwrap();
+                assert_eq!(gtv == 1, x > c, "x {x} c {c}");
+                let (s, w) = b.finish();
+                let w = w.unwrap();
+                s.check(&w).unwrap();
+                if c == 255 {
+                    assert!(s.constraints.is_empty());
+                    continue;
+                }
+                // Unknowns 1..=8 are x, 9 is the flag, 10..=17 the difference bits.
+                let mut alt = w.clone();
+                alt[9] ^= 1;
+                for d in 0..=255u32 {
+                    for k in 0..8 {
+                        alt[10 + k] = ((d >> k) & 1) as u8;
+                    }
+                    assert!(s.check(&alt).is_err(), "x {x} c {c}: flag {} with d {d} satisfies", alt[9]);
+                }
+            }
+        }
+    }
 }
