@@ -142,13 +142,41 @@ pub fn gemm_au(w: &[i32], rows: usize, d: usize, x: &Au, t: usize) -> Au {
     Au { v: gemm_pub(w, rows, d, &x.v, t), m: gemm_pub(w, rows, d, &x.m, t) }
 }
 
-/// `out[r][j] = sum_c W[rows[j], c] x[r][c]` for the listed rows of a [`QMat`] and field `x` (`t x cols`). Exact
-/// (`i128` accumulators, terms below `2^92`).
+/// `sum_c lut[codes[c]] x[c]` exactly, as an `i128`, for field elements `x` (`< 2^61`) and table entries
+/// `|lut| < 2^wbits`: each `x` is split into 32-bit halves, and each half's products are summed in an `i64` over runs of
+/// `2^(62 - 32 - wbits)` terms (`|sum| < 2^62`) before they are folded into the `i128`. Two `i64` multiply-adds per
+/// term instead of one `i128` multiply.
+#[inline]
+pub fn dot_q_split(codes: &[u8], lut: &[i32; 256], x: &[u64], wbits: u32) -> i128 {
+    assert!(wbits <= 29, "dot_q_split: table entries need {wbits} bits");
+    let run = 1usize << (30 - wbits);
+    let mut total: i128 = 0;
+    for (cc, xc) in codes.chunks(run).zip(x.chunks(run)) {
+        let (mut lo, mut hi) = (0i64, 0i64);
+        for (&q, &xv) in cc.iter().zip(xc) {
+            let w = lut[q as usize] as i64;
+            lo += w * (xv & 0xFFFF_FFFF) as i64;
+            hi += w * (xv >> 32) as i64;
+        }
+        total += ((hi as i128) << 32) + lo as i128;
+    }
+    total
+}
+
+/// Bits of the largest table entry of a [`QMat`] (`|lut| < 2^bits`).
+pub fn qmat_bits(m: &QMat) -> u32 {
+    let mx = m.luts.iter().flat_map(|l| l.iter()).map(|&v| v.unsigned_abs()).max().unwrap_or(0) as u64;
+    64 - mx.leading_zeros()
+}
+
+/// `out[r][j] = sum_c W[rows[j], c] x[r][c]` for the listed rows of a [`QMat`] and field `x` (`t x cols`), exact
+/// ([`dot_q_split`]).
 pub fn gemm_q(m: &QMat, rows: &[usize], x: &[u64], t: usize) -> Vec<u64> {
     let c = m.cols;
     assert_eq!(x.len(), t * c);
     const RB: usize = 64;
     let n = rows.len();
+    let wb = qmat_bits(m);
     let blocks = n.div_ceil(RB);
     let parts = dark_pouw::par::par_map(blocks * t, |bi| {
         let (r, b) = (bi / blocks, bi % blocks);
@@ -158,11 +186,7 @@ pub fn gemm_q(m: &QMat, rows: &[usize], x: &[u64], t: usize) -> Vec<u64> {
             .iter()
             .map(|&row| {
                 let (codes, lut) = m.row(row);
-                let mut acc: i128 = 0;
-                for (&q, &xv) in codes.iter().zip(xr) {
-                    acc += lut[q as usize] as i128 * xv as i128;
-                }
-                to_fp(acc)
+                to_fp(dot_q_split(codes, lut, xr, wb))
             })
             .collect::<Vec<u64>>()
     });
@@ -189,16 +213,14 @@ pub fn down_sum_au(w: &MoeWeights, cols: &[usize], s: &Au, t: usize) -> Au {
     let (d, f) = (w.sh.d, w.sh.f);
     let u = cols.len();
     assert_eq!(s.len(), t * u * f);
+    let wb = qmat_bits(&w.down);
     let one = |v: &[u64]| -> Vec<u64> {
         let rows = dark_pouw::par::par_map(t * d, |q| {
             let (r, j) = (q / d, q % d);
             let mut acc: i128 = 0;
             for (i, &x) in cols.iter().enumerate() {
                 let (codes, lut) = w.down.row(x * d + j);
-                let sv = &v[(r * u + i) * f..(r * u + i + 1) * f];
-                for (&c, &a) in codes.iter().zip(sv) {
-                    acc += lut[c as usize] as i128 * a as i128;
-                }
+                acc += dot_q_split(codes, lut, &v[(r * u + i) * f..(r * u + i + 1) * f], wb);
             }
             to_fp(acc)
         });
@@ -207,22 +229,36 @@ pub fn down_sum_au(w: &MoeWeights, cols: &[usize], s: &Au, t: usize) -> Au {
     Au { v: one(&s.v), m: one(&s.m) }
 }
 
-/// `sum_j r_j W[rows[j], :]` for public rows of a [`QMat`] and field `r`: `cols` entries.
+/// `sum_j r_j W[rows[j], :]` for public rows of a [`QMat`] and field `r`: `cols` entries. As [`dot_q_split`]: each
+/// `r_j` in 32-bit halves, `i64` column sums over runs of `2^(30 - wbits)` rows folded into `i128`. Columns in parallel
+/// blocks.
 fn qt_r(m: &QMat, rows: &[usize], r: &[u64]) -> Vec<u64> {
-    let mut acc = vec![0i128; m.cols];
-    for (j, &row) in rows.iter().enumerate() {
-        let rj = r[j] as i128;
-        let (codes, lut) = m.row(row);
-        for (a, &b) in acc.iter_mut().zip(codes) {
-            *a += lut[b as usize] as i128 * rj;
-        }
-        if j % (1 << 20) == (1 << 20) - 1 {
-            for a in acc.iter_mut() {
-                *a = to_fp(*a) as i128;
+    let wb = qmat_bits(m);
+    assert!(wb <= 29);
+    let run = 1usize << (30 - wb);
+    const CB: usize = 512;
+    let parts = dark_pouw::par::par_map(m.cols.div_ceil(CB), |bi| {
+        let (c0, c1) = (bi * CB, ((bi + 1) * CB).min(m.cols));
+        let mut tot = vec![0i128; c1 - c0];
+        for (rr, rv) in rows.chunks(run).zip(r.chunks(run)) {
+            let mut lo = vec![0i64; c1 - c0];
+            let mut hi = vec![0i64; c1 - c0];
+            for (&row, &rj) in rr.iter().zip(rv) {
+                let (rl, rh) = ((rj & 0xFFFF_FFFF) as i64, (rj >> 32) as i64);
+                let (codes, lut) = m.row(row);
+                for (c, &q) in codes[c0..c1].iter().enumerate() {
+                    let wv = lut[q as usize] as i64;
+                    lo[c] += wv * rl;
+                    hi[c] += wv * rh;
+                }
+            }
+            for c in 0..c1 - c0 {
+                tot[c] += ((hi[c] as i128) << 32) + lo[c] as i128;
             }
         }
-    }
-    acc.into_iter().map(to_fp).collect()
+        tot.into_iter().map(to_fp).collect::<Vec<u64>>()
+    });
+    parts.concat()
 }
 
 fn dot_fp(a: &[u64], b: &[u64]) -> u64 {
@@ -299,6 +335,13 @@ pub fn route(p: &mut Party, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, t
     let c = p.add_public_vec(&s, &bias);
     p.stage("router_topk");
     let big = (TOPK_BIG * (1u64 << FS) as f64) as i64;
+    // greater()'s domain, from public bounds: a score is a verified sigmoid-table output (in [0, 1] up to one output
+    // ulp), the bias is public, and a selected score is lowered by `big`. Every compared difference is at most
+    // 2^FS + 2 + (bias spread) + big, so |delta| <= 2 (that) + 1.
+    let (bmin, bmax) = (*w.bias.iter().min().unwrap(), *w.bias.iter().max().unwrap());
+    let spread = (1i64 << FS) + 2 + (bmax - bmin) + big;
+    assert!(2 * spread + 1 <= super::gates::CMP_DELTA_MAX, "router: score spread {spread} leaves greater()'s domain");
+    assert!(big > (1i64 << FS) + 2 + (bmax - bmin), "router: TOPK_BIG must exceed the score spread");
     let o = topk_tournament(p, &tabs.cmp, &c, t, e, k, big);
     p.stage("router_weights");
     // w_i = sum_e O_ie s_e
@@ -627,13 +670,11 @@ pub fn moe_forward(p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWe
 /// authenticated fetched block and activation. Lookups rotate over the three dealers. `E` must be a power of two.
 pub struct PirExperts {
     pub own: super::net::Stream,
-    /// expert table: row `e` = `gate_up_e` (`2f x d`) then `down_e` (`d x f`), built on first use
-    table: Option<Vec<i32>>,
 }
 
 impl PirExperts {
     pub fn new(seed: [u8; 32]) -> Self {
-        Self { own: super::net::Stream::new(&seed, "pir/own", 0), table: None }
+        Self { own: super::net::Stream::new(&seed, "pir/own", 0) }
     }
 }
 
@@ -647,15 +688,6 @@ impl ExpertAccess for PirExperts {
         assert!(e.is_power_of_two(), "pir: E must be a power of two");
         let n = e.trailing_zeros() as usize;
         let width = 3 * f * d;
-        let table = self.table.get_or_insert_with(|| {
-            let mut tb = Vec::with_capacity(e * width);
-            for ex in 0..e {
-                tb.extend(w.gate_up.decode_rows(ex * 2 * f, (ex + 1) * 2 * f));
-                tb.extend(w.down.decode_rows(ex * d, (ex + 1) * d));
-            }
-            tb
-        });
-        p.stage("pir_fetch");
         // index of slot (t, i): sum_e e O[t, i, e]
         let idx = r.o.lin(|v| v.chunks_exact(e).map(|row| row.iter().enumerate().fold(0u64, |acc, (j, &o)| fp61_add(acc, fp61_mul(j as u64, o)))).collect());
         let l = t * k;
@@ -665,10 +697,15 @@ impl ExpertAccess for PirExperts {
             if sel.is_empty() {
                 continue;
             }
-            let (got, _) = super::pir::pir_lookup(p, table, n, width, &idx.gather(&sel), dealer, &mut self.own);
+            let (us, _) = super::pir::pir_select(p, n, &idx.gather(&sel), dealer, &mut self.own);
+            if p.id == dealer {
+                continue;
+            }
+            // the scan over the expert table, straight from the FP8 codes: block = sum_x u[x] [gate_up_x | down_x]
             for (z, &q) in sel.iter().enumerate() {
-                blocks.v[q * width..(q + 1) * width].copy_from_slice(&got.v[z * width..(z + 1) * width]);
-                blocks.m[q * width..(q + 1) * width].copy_from_slice(&got.m[z * width..(z + 1) * width]);
+                let (bv, bm) = expert_scan(w, &us[z]);
+                blocks.v[q * width..(q + 1) * width].copy_from_slice(&bv);
+                blocks.m[q * width..(q + 1) * width].copy_from_slice(&bm);
             }
         }
         // ---- gate / up: W_gu_sel (2f x d) x_t ----
@@ -728,4 +765,34 @@ impl ExpertAccess for PirExperts {
         let y = yq.lin(|v| (0..t).flat_map(|ti| (0..d).map(move |j| (0..k).fold(0u64, |acc, i| fp61_add(acc, v[(ti * k + i) * d + j])))).collect());
         (y, AccessReport { opened_experts: Vec::new(), checked: c1 + c2 })
     }
+}
+
+/// `sum_x u[x] [gate_up_x | down_x]` (`3 f d` entries) for an authenticated unit vector `u` over the experts, on value
+/// and MAC shares, reading each expert's FP8 codes once (columns in parallel blocks, experts outer).
+fn expert_scan(w: &MoeWeights, u: &Au) -> (Vec<u64>, Vec<u64>) {
+    let (d, f, e) = (w.sh.d, w.sh.f, w.sh.e);
+    let gu_len = 2 * f * d;
+    let width = gu_len + d * f;
+    const CB: usize = 1 << 14;
+    let parts = dark_pouw::par::par_map(width.div_ceil(CB), |bi| {
+        let (c0, c1) = (bi * CB, ((bi + 1) * CB).min(width));
+        let mut av = vec![0i128; c1 - c0];
+        let mut am = vec![0i128; c1 - c0];
+        for x in 0..e {
+            let (uv, um) = (u.v[x] as i128, u.m[x] as i128);
+            for c in c0..c1 {
+                let wv = if c < gu_len { w.gate_up.get(x * 2 * f + c / d, c % d) } else { let q = c - gu_len; w.down.get(x * d + q / f, q % f) } as i128;
+                av[c - c0] += uv * wv;
+                am[c - c0] += um * wv;
+            }
+        }
+        let red = |a: i128| to_fp(a);
+        (av.into_iter().map(red).collect::<Vec<_>>(), am.into_iter().map(red).collect::<Vec<_>>())
+    });
+    let (mut ov, mut om) = (Vec::with_capacity(width), Vec::with_capacity(width));
+    for (a, b) in parts {
+        ov.extend(a);
+        om.extend(b);
+    }
+    (ov, om)
 }

@@ -1,0 +1,153 @@
+{
+ "benchmark": "bonsai27b_full_layer0_3proc --dealer-free attack checks",
+ "commit": "2f3cda4",
+ "box": "bb2 (bb2-aux queue)",
+ "tokens": 2,
+ "threads_per_process": 4,
+ "script": "validation/results/bonsai27b_3proc_dealer_free_checks.sh",
+ "note": "Each *_new case deviates against the current construction and must abort; each *_old/_weak case runs the same deviation with the catching check weakened (the old construction) and must complete. MAC failures named in completed rows come from the binary's trailing dealer-mode one-hot test, not the measured run. honest: dealt_correlation_elements must be 0 on every custodian.",
+ "cases": [
+  {
+   "case": "honest",
+   "exit": 0,
+   "deviation_fired": false,
+   "measured_run_completed": true,
+   "wall_ms": 322304,
+   "cos_y_vs_f64": 0.999999,
+   "first_check_failure": "assertion `left == right` failed: custodian 1: MAC check with custodian 0 failed (stage gates_beta_g, flush 5)"
+  },
+  {
+   "case": "oracle_new",
+   "exit": 1,
+   "deviation_fired": true,
+   "measured_run_completed": false,
+   "wall_ms": null,
+   "cos_y_vs_f64": null,
+   "first_check_failure": "assertion `left == right` failed: custodian 1: MAC check with custodian 2 failed (stage rmsnorm_in, flush 1)"
+  },
+  {
+   "case": "oracle_old",
+   "exit": 0,
+   "deviation_fired": true,
+   "measured_run_completed": true,
+   "wall_ms": 148138,
+   "cos_y_vs_f64": 0.999999,
+   "first_check_failure": "::assertion `left == right` failed: custodian 1: MAC check with custodian 0 failed (stage gates_beta_g, flush 5)"
+  },
+  {
+   "case": "rush_new",
+   "exit": 1,
+   "deviation_fired": true,
+   "measured_run_completed": false,
+   "wall_ms": null,
+   "cos_y_vs_f64": null,
+   "first_check_failure": "assertion `left == right` failed: custodian 2: MAC check with custodian 1 failed (stage rmsnorm_in, flush 1)"
+  },
+  {
+   "case": "rush_old",
+   "exit": 0,
+   "deviation_fired": true,
+   "measured_run_completed": true,
+   "wall_ms": 142021,
+   "cos_y_vs_f64": 1.0,
+   "first_check_failure": "assertion `left == right` failed: custodian 1: MAC check with custodian 0 failed (stage gates_beta_g, flush 5)"
+  },
+  {
+   "case": "dfbit_new",
+   "exit": 1,
+   "deviation_fired": true,
+   "measured_run_completed": false,
+   "wall_ms": null,
+   "cos_y_vs_f64": null,
+   "first_check_failure": "assertion `left == right` failed: custodian 1: MAC check with custodian 2 failed (stage rmsnorm_in, flush 1)"
+  },
+  {
+   "case": "dfbit_weak",
+   "exit": 0,
+   "deviation_fired": true,
+   "measured_run_completed": true,
+   "wall_ms": 120149,
+   "cos_y_vs_f64": 1.0,
+   "first_check_failure": "assertion `left == right` failed: custodian 1: MAC check with custodian 0 failed (stage gates_beta_g, flush 5)"
+  },
+  {
+   "case": "trunc_dual_refused",
+   "exit": 1,
+   "deviation_fired": false,
+   "measured_run_completed": false,
+   "wall_ms": null,
+   "cos_y_vs_f64": null,
+   "first_check_failure": "error: CUSTODIAN_ABORT before READY: failed to fill whole buffer"
+  },
+  {
+   "case": "handoff_new",
+   "exit": 1,
+   "deviation_fired": true,
+   "measured_run_completed": false,
+   "wall_ms": null,
+   "cos_y_vs_f64": null,
+   "first_check_failure": "assertion `left == right` failed: custodian 2: MAC check with custodian 1 failed (stage rmsnorm_in, flush 1)"
+  },
+  {
+   "case": "reshare_new",
+   "exit": 1,
+   "deviation_fired": true,
+   "measured_run_completed": false,
+   "wall_ms": null,
+   "cos_y_vs_f64": null,
+   "first_check_failure": "assertion `left == right` failed: custodian 0: MAC check with custodian 1 failed (stage rmsnorm_in, flush 1)"
+  },
+  {
+   "case": "desync_new",
+   "exit": 1,
+   "deviation_fired": true,
+   "measured_run_completed": false,
+   "wall_ms": null,
+   "cos_y_vs_f64": null,
+   "first_check_failure": "custodian aborted (see log); no measured output"
+  }
+ ],
+ "honest_custodians": [
+  {
+   "id": 0,
+   "online_ms": 310374.2,
+   "preprocess_ms": 11244.3,
+   "dealt_correlation_elements": 0,
+   "components_inclusive_ms": {
+    "df_mask_bits": 291266.5,
+    "df_poly_roots": 2935.4,
+    "pcg_corr": 276421.6
+   },
+   "mac_checked_openings": 170261129,
+   "sacrifice_residuals": 0
+  },
+  {
+   "id": 1,
+   "online_ms": 310376.1,
+   "preprocess_ms": 11054.4,
+   "dealt_correlation_elements": 0,
+   "components_inclusive_ms": {
+    "df_mask_bits": 291516.9,
+    "df_poly_roots": 2972.6,
+    "pcg_corr": 277126.0
+   },
+   "mac_checked_openings": 217904959,
+   "sacrifice_residuals": 0
+  },
+  {
+   "id": 2,
+   "online_ms": 310363.1,
+   "preprocess_ms": 11247.8,
+   "dealt_correlation_elements": 0,
+   "components_inclusive_ms": {
+    "df_mask_bits": 291482.5,
+    "df_poly_roots": 2917.5,
+    "pcg_corr": 276673.2
+   },
+   "mac_checked_openings": 202577204,
+   "sacrifice_residuals": 0
+  }
+ ],
+ "unit_tests": "8 run: 7 passed, 1 failed (mask_slack tightness assertion; fixed in 8cffd31)",
+ "lean": "lake build Hfhss.AuditAxioms: Build completed successfully (41 jobs)"
+}

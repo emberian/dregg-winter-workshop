@@ -13,6 +13,7 @@ import Hfhss.AuthenticatedShares
 import Hfhss.ActiveFhe
 import Hfhss.VerifiedGates
 import Hfhss.BitTruncation
+import Hfhss.RnsTruncation
 import Hfhss.ValidationLiftAndRounding
 import Hfhss.SettlementSoundness
 import Hfhss.ScalarOneHot
@@ -27,5 +28,6 @@ import Hfhss.LpnDigits
 import Hfhss.RssWeights
 import Hfhss.MaxFreeSoftmax
 import Hfhss.GdnChunk
+import Hfhss.GdnForest
 import Hfhss.PcgSacrifice
 import Hfhss.RnsBconvBytes

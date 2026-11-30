@@ -119,7 +119,7 @@ fn main() {
         rows
     };
     if flag("--bconv") || flag("--bconv-only") {
-        rows.extend(bench::bconv(g.as_mut().expect("--bconv needs a device"), reps).expect("basis conversion bench"));
+        rows.extend(bench::bconv(g.as_mut().expect("--bconv needs a device")).expect("basis conversion bench"));
     }
     println!("{:<86} {:>10} {:>10} {:>8}", "phase (min of runs, ms)", "CPU", "device", "CPU/dev");
     for r in &rows {

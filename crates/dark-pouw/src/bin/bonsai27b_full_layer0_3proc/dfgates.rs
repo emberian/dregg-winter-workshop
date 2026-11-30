@@ -15,6 +15,26 @@
 
 use super::*;
 
+/// Extra masks drawn for `n` kept ones: the least `k` with `P[more than k of n + k masks rejected] < 2^-40`, each
+/// mask rejected with probability `2^-7`, by the smaller of two upper bounds on that tail: the union bound
+/// `C(n + k, k + 1) 2^(-7 (k + 1))` (tight for small `n`) and the Chernoff bound `exp(-d^2 mu / (2 + d))` with
+/// `mu = (n + k) / 128`, `k + 1 = (1 + d) mu` (tight for large `n`).
+pub(super) fn mask_slack(n: usize) -> usize {
+    let mut k = 0usize;
+    loop {
+        let (kk, m) = ((k + 1) as f64, (n + k) as f64);
+        // log2 C(m, k + 1) <= (k + 1) log2(e m / (k + 1))
+        let union = kk * ((std::f64::consts::E * m / kk).log2() - 7.0);
+        let mu = m / 128.0;
+        let d = kk / mu - 1.0;
+        let chernoff = if d > 0.0 { -(d * d * mu / (2.0 + d)) / std::f64::consts::LN_2 } else { 0.0 };
+        if union.min(chernoff) < -40.0 {
+            return k;
+        }
+        k += 1;
+    }
+}
+
 /// `nb` uniform bits from a stream, 128 per block.
 fn stream_bits(s: &mut Stream, nb: usize) -> Vec<u64> {
     let mut out = Vec::with_capacity(nb);
@@ -57,12 +77,44 @@ impl Party {
         self.to_pair(&bits, d)
     }
 
+    /// Preprocessing: `counts[d]` dealer-free masks for truncations with dealer `d`, before any input exists.
+    pub fn prefill_masks(&mut self, counts: [usize; 3]) {
+        // The counts set every later call index, PCG cursor and pool branch: all custodians must agree on them.
+        let mine: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
+        let others: Vec<usize> = (0..3).filter(|&j| j != self.id).collect();
+        let got = self.net.exchange(others.iter().map(|&j| (j, enc_u64(&mine))).collect(), &others, Traffic::Offline);
+        for (j, g) in others.iter().zip(got) {
+            assert_eq!(dec_u64(&g), mine, "custodian {}: mask prefill counts differ from custodian {j}'s", self.id);
+        }
+        for d in 0..3 {
+            if counts[d] > 0 {
+                let b = self.df_mask_bits(d, counts[d]);
+                self.mask_pool[d] = (b, 0);
+            }
+        }
+    }
+
+    /// `n` masks for a truncation with dealer `d`: from the preprocessed pool while it lasts, else generated now. All
+    /// custodians hold pools of the same sizes, so they take the same branch.
+    pub(super) fn masks_for(&mut self, d: usize, n: usize) -> Au {
+        const NB: usize = 61;
+        self.masks_used[d] += n as u64;
+        let (pool, next) = &mut self.mask_pool[d];
+        if pool.len() >= NB * (*next + n) {
+            let r = pool.range(NB * *next..NB * (*next + n));
+            *next += n;
+            return r;
+        }
+        self.masks_inline[d] += n as u64;
+        self.df_mask_bits(d, n)
+    }
+
     /// `n` dealer-free truncation masks as 61 authenticated bits each (element `e`'s bit `i` at `e * 61 + i`), pair-held
     /// by `d`'s evaluators, each mask uniform on `[0, p - 1)`.
     ///
     /// `df_bits` gives `u` uniform on `[0, 2^61)`, but `p = 2^61 - 2^54 + 1`: reduced mod `p`, the values below `2^54 - 1`
     /// would carry twice the weight, and `z = x + u` would leak `x` at statistical distance about `2^-7` per element.
-    /// So `n + n/16 + 128` masks are drawn and a mask is rejected when its top 7 bits are all 1 (`u >= p - 1`): the
+    /// So `n + mask_slack(n)` masks are drawn and a mask is rejected when its top 7 bits are all 1 (`u >= p - 1`): the
     /// product of those bits is computed with verified products and opened (MAC-checked) to `d`'s evaluators, which
     /// reveals only the rejection. Running out of masks (negligible probability) aborts.
     pub(super) fn df_mask_bits(&mut self, d: usize, n: usize) -> Au {
@@ -88,7 +140,7 @@ impl Party {
 
     fn df_mask_bits_inner(&mut self, d: usize, n: usize) -> Au {
         const NB: usize = 61;
-        let m = n + n / 16 + 128;
+        let m = n + mask_slack(n);
         let bits = self.df_bits(d, NB * m);
         #[cfg(test)]
         if self.no_mask_reject {
@@ -120,7 +172,7 @@ impl Party {
         let keep: Vec<usize> = (0..m).filter(|&e| opened[e] == 0).take(n).collect();
         assert!(opened.iter().all(|&c| c <= 1), "df_mask_bits: top-bit product is not a bit");
         assert_eq!(keep.len(), n, "df_mask_bits: {} of {m} masks rejected; aborting", m - keep.len());
-        bits.gather(&keep.iter().flat_map(|&e| (e * NB..(e + 1) * NB)).collect::<Vec<_>>())
+        bits.gather(&keep.iter().flat_map(|&e| e * NB..(e + 1) * NB).collect::<Vec<_>>())
     }
 
     /// `prod_r (x - r)` by a tree of verified products; returns the value and the dealer whose evaluators hold it.
