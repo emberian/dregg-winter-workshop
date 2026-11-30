@@ -20,10 +20,11 @@ Dao-Kominers-Thaler (ePrint 2026/2056) Theorem 5.12: `ReedSolomon.johnson_lineMC
 bounds the error by `johnsonE0 / |E|`, and `ReedSolomon.HiddenDerivative.johnsonE0_lt_closed` bounds
 `johnsonE0` by `(8/3) n t^3 / rho_-`. With the list half (`DsigArk.Johnson.arkList_johnson`),
 `arkModel_DKT26` is the whole hypothesis for the interpretation `arkModel`, and the shipped
-Johnson-linear schedules' round-by-round bound rests on `ACFY24_Thm5_2_RbrTerms` alone
-(`shippedJL_rbr_ark`), and the Johnson-linear pair openings' on `PairRbrTerms_AsAnalysed` alone
-(`shippedPairsJL_rbr_ark`). `ACFY24_Thm5_2_RbrTerms`, `PairRbrTerms_AsAnalysed`, `CDHZ25_QromEnvelope` and
-`RomEnvelope_AsStated` remain named hypotheses: no model of the WHIR verifier or of its compiled
+Johnson-linear schedules' round-by-round bound rests on `ACFY24_Thm5_2_RbrTerms` and, for
+schedules with proof of work, `ProofOfWork_RbrTerms_AsAnalysed` (`shippedJL_rbr_ark`), and the
+Johnson-linear pair openings' on `PairRbrTerms_AsAnalysed` and `PairProofOfWork_RbrTerms_AsAnalysed`
+(`shippedPairsJL_rbr_ark`). Those four, `CDHZ25_QromEnvelope` and `RomEnvelope_AsStated` remain
+named hypotheses: no model of the WHIR verifier or of its compiled
 argument defines `rbr`, `qrom` or `rom`.
 -/
 
@@ -267,41 +268,48 @@ theorem arkModel_DKT26 (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ �
    fun _ _ _ hc => arkMca_le_jlCodeMca hc⟩
 
 /-- **The shipped Johnson-linear schedules, round-by-round**, for ArkLib's Reed-Solomon codes:
-`rbr ≤ 2^-264` under the WHIR round-by-round claim `ACFY24_Thm5_2_RbrTerms` alone. -/
+`rbr ≤ 2^-264` under the WHIR round-by-round claims `ACFY24_Thm5_2_RbrTerms` and
+`ProofOfWork_RbrTerms_AsAnalysed` alone. -/
 theorem shippedJL_rbr_ark (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
-    (hW : ACFY24_Thm5_2_RbrTerms (arkModel rbr qrom rom)) : ∀ p ∈ shippedJL, rbr p.2 ≤ Frac.twoNeg 264 := by
-  have h := shippedJL_rbr _ (arkModel_DKT26 rbr qrom rom) hW
+    (hW : ACFY24_Thm5_2_RbrTerms (arkModel rbr qrom rom))
+    (hG : ProofOfWork_RbrTerms_AsAnalysed (arkModel rbr qrom rom)) : ∀ p ∈ shippedJL, rbr p.2 ≤ Frac.twoNeg 264 := by
+  have h := shippedJL_rbr _ (arkModel_DKT26 rbr qrom rom) hW hG
   rwa [arkModel_rbr] at h
 
 /-- The shipped Johnson-linear schedules at `2^64` quantum queries: at most `2^-128` under
 `ACFY24_Thm5_2_RbrTerms` and `CDHZ25_QromEnvelope`. -/
 theorem shippedJL_qrom_ark (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
-    (hW : ACFY24_Thm5_2_RbrTerms (arkModel rbr qrom rom)) (hQ : CDHZ25_QromEnvelope (arkModel rbr qrom rom)) :
+    (hW : ACFY24_Thm5_2_RbrTerms (arkModel rbr qrom rom))
+    (hG : ProofOfWork_RbrTerms_AsAnalysed (arkModel rbr qrom rom)) (hQ : CDHZ25_QromEnvelope (arkModel rbr qrom rom)) :
     ∀ p ∈ shippedJL, qrom p.2 logQueryBudget ≤ Frac.twoNeg targetBits := by
-  have h := shippedJL_qrom _ (arkModel_DKT26 rbr qrom rom) hW hQ
+  have h := shippedJL_qrom _ (arkModel_DKT26 rbr qrom rom) hW hG hQ
   rwa [arkModel_qrom] at h
 
 /-- The shipped Johnson-linear schedules at `2^64` classical queries: at most `2^-200` under
 `ACFY24_Thm5_2_RbrTerms` and `RomEnvelope_AsStated`. -/
 theorem shippedJL_rom_ark (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
-    (hW : ACFY24_Thm5_2_RbrTerms (arkModel rbr qrom rom)) (hR : RomEnvelope_AsStated (arkModel rbr qrom rom)) :
+    (hW : ACFY24_Thm5_2_RbrTerms (arkModel rbr qrom rom))
+    (hG : ProofOfWork_RbrTerms_AsAnalysed (arkModel rbr qrom rom)) (hR : RomEnvelope_AsStated (arkModel rbr qrom rom)) :
     ∀ p ∈ shippedJL, rom p.2 logQueryBudget ≤ Frac.twoNeg 200 := by
-  have h := shippedJL_rom _ (arkModel_DKT26 rbr qrom rom) hW hR
+  have h := shippedJL_rom _ (arkModel_DKT26 rbr qrom rom) hW hG hR
   rwa [arkModel_rom] at h
 
 /-- **The shipped Johnson-linear pair openings** (`n = 8..27`), for ArkLib's Reed-Solomon codes:
-`rbrPair ≤ 2^-264` under the pair analysis `PairRbrTerms_AsAnalysed` alone. -/
+`rbrPair ≤ 2^-264` under the pair analyses `PairRbrTerms_AsAnalysed` and
+`PairProofOfWork_RbrTerms_AsAnalysed` alone. -/
 theorem shippedPairsJL_rbr_ark (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
-    (rbrPair : PairSchedule → Frac) (hW : PairRbrTerms_AsAnalysed (arkModel rbr qrom rom) rbrPair) :
+    (rbrPair : PairSchedule → Frac) (hW : PairRbrTerms_AsAnalysed (arkModel rbr qrom rom) rbrPair)
+    (hG : PairProofOfWork_RbrTerms_AsAnalysed (arkModel rbr qrom rom) rbrPair) :
     ∀ p ∈ shippedPairsJL, rbrPair p ≤ Frac.twoNeg 264 :=
-  shippedPairsJL_rbr _ rbrPair (arkModel_DKT26 rbr qrom rom) hW
+  shippedPairsJL_rbr _ rbrPair (arkModel_DKT26 rbr qrom rom) hW hG
 
 /-- The shipped Johnson-linear pair openings at `2^64` quantum queries: at most `2^-128` under
 `PairRbrTerms_AsAnalysed` and `PairQromEnvelope`. -/
 theorem shippedPairsJL_qrom_ark (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
     (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → ℕ → Frac)
-    (hW : PairRbrTerms_AsAnalysed (arkModel rbr qrom rom) rbrPair) (hQ : PairQromEnvelope rbrPair qromPair) :
+    (hW : PairRbrTerms_AsAnalysed (arkModel rbr qrom rom) rbrPair)
+    (hG : PairProofOfWork_RbrTerms_AsAnalysed (arkModel rbr qrom rom) rbrPair) (hQ : PairQromEnvelope rbrPair qromPair) :
     ∀ p ∈ shippedPairsJL, qromPair p logQueryBudget ≤ Frac.twoNeg targetBits :=
-  shippedPairsJL_qrom _ rbrPair qromPair (arkModel_DKT26 rbr qrom rom) hW hQ
+  shippedPairsJL_qrom _ rbrPair qromPair (arkModel_DKT26 rbr qrom rom) hW hG hQ
 
 end DsigArk.JL

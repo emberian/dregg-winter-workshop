@@ -23,7 +23,11 @@ codes, the WHIR protocol and quantum adversaries are not modelled in this develo
 * `BCIKS20_Thm1_4_UniqueDecoding`, `BCIKS20_Thm1_5_Johnson`, `DKT26_Thm5_12_JohnsonLinear_Preprint`:
   list size and mutual correlated agreement error of Reed-Solomon codes in a proximity regime;
 * `ACFY24_Thm5_2_RbrTerms`: the WHIR round-by-round soundness error is at most the largest of
-  `terms`, given list sizes and correlated agreement errors of the round codes;
+  `terms`, given list sizes and correlated agreement errors of the round codes (schedules
+  without proof of work);
+* `ProofOfWork_RbrTerms_AsAnalysed`: the same for WHIR with `grind` bits of proof of work on
+  every query challenge, whose query terms carry a factor `2^-grind`; the counting step behind
+  that factor is proved (`groundChallenges_fraction`);
 * `CDHZ25_QromEnvelope`: the QROM soundness error of the compiled argument from its
   round-by-round error;
 * `RomEnvelope_AsStated`: the classical random-oracle analogue.
@@ -36,7 +40,8 @@ Related, not linked: `Dsig.Piop.Core` defines round-by-round errors of its own p
 protocols as counts (`schwartzZippel_roots_le_deg` and the `RatProb` errors built on it), and
 `Dsig.Crypto.StraightLineExtractor` proves an agreement-count bound for polynomials. `Unmodelled`
 is not connected to either. The one term proved from a count here is the query term
-(`query_term_count`).
+(`query_term_count`), and the factor proof of work puts on it is proved from a count too
+(`groundChallenges_fraction`).
 
 Square roots: the Johnson regimes use `sqrt rho`. Here `sLo` and `sHi` are fractions with
 `sLo^2 ≤ rho ≤ sHi^2`, and the analysis distance is `1 - sHi (1 + j / 1024)`, at most the
@@ -123,12 +128,15 @@ structure Round where
   eta : Nat
   deriving DecidableEq, Repr
 
+/-- `grind`: proof-of-work bits on every query challenge (`RoundSpec::grind_bits`, one value per
+schedule as in the plan table); `0` is plain WHIR. -/
 structure Schedule where
   regime : Regime
   numVars : Nat
   zk : Bool
   ood0 : Nat
   rounds : List Round
+  grind : Nat
   deriving DecidableEq, Repr
 
 /-- `ceil (x / 2^k)`. -/
@@ -266,30 +274,31 @@ def foldTerm (x : Rad) : Frac := overE (3 * x.list) + x.mca
 /-- Mask line (zero-knowledge, round 0): `err*` on the folded domain plus `(l + 1) / |E|`. -/
 def maskTerm (x : Rad) : Frac := x.mcaFolded + overE (x.list + 1)
 
-/-- Shift queries: `(1 - delta)^t + l' (t + s' + 1) / |E|`. -/
-def shiftTerm (x : Rad) (r : Round) (nextList : Nat) : Frac :=
-  x.theta ^ r.queries + overE (nextList * (r.queries + r.oodNext + 1))
+/-- Shift queries: `(1 - delta)^t 2^-grind + l' (t + s' + 1) / |E|` (the query part behind
+`grind` bits of proof of work, the combination part not). -/
+def shiftTerm (x : Rad) (r : Round) (nextList grind : Nat) : Frac :=
+  x.theta ^ r.queries * Frac.twoNeg grind + overE (nextList * (r.queries + r.oodNext + 1))
 
-/-- Final queries: `(1 - delta)^t`. -/
-def finalTerm (x : Rad) (r : Round) : Frac := x.theta ^ r.queries
+/-- Final queries: `(1 - delta)^t 2^-grind`. -/
+def finalTerm (x : Rad) (r : Round) (grind : Nat) : Frac := x.theta ^ r.queries * Frac.twoNeg grind
 
 /-- Terms of the rounds from a given one on; `first` marks round 0. -/
-def roundsTerms (zk : Bool) : Bool → List (Round × Rad) → List Frac
+def roundsTerms (zk : Bool) (grind : Nat) : Bool → List (Round × Rad) → List Frac
   | _, [] => []
   | first, [p] =>
     List.replicate p.1.fold (foldTerm p.2) ++ (if zk && first then [maskTerm p.2] else [])
-      ++ [finalTerm p.2 p.1]
+      ++ [finalTerm p.2 p.1 grind]
   | first, p :: q :: rest =>
     List.replicate p.1.fold (foldTerm p.2) ++ (if zk && first then [maskTerm p.2] else [])
-      ++ [oodTerm q.2.list q.1.dim p.1.oodNext, shiftTerm p.2 p.1 q.2.list]
-      ++ roundsTerms zk false (q :: rest)
+      ++ [oodTerm q.2.list q.1.dim p.1.oodNext, shiftTerm p.2 p.1 q.2.list grind]
+      ++ roundsTerms zk grind false (q :: rest)
 
 /-- Every round-by-round term of a schedule, for given proximity parameters per round. -/
 def termsWith (s : Schedule) (rads : List Rad) : List Frac :=
   match s.rounds.zip rads with
   | [] => []
   | p :: rest =>
-    [oodTerm p.2.list p.1.dim s.ood0, combineTerm p.2.list s.ood0] ++ roundsTerms s.zk true (p :: rest)
+    [oodTerm p.2.list p.1.dim s.ood0, combineTerm p.2.list s.ood0] ++ roundsTerms s.zk s.grind true (p :: rest)
 
 /-- The proximity parameters of every round in the schedule's regime. -/
 def rads (s : Schedule) : List Rad := s.rounds.map (radOf s.regime)
@@ -307,6 +316,51 @@ theorem query_term_count (n t : Nat) (agree : Nat → Bool) (theta : Frac)
     (words n t).countP (fun w => w.all agree) * theta.den ^ t ≤ theta.num ^ t * n ^ t := by
   rw [countP_all_words, ← Nat.mul_pow, ← Nat.mul_pow]
   exact Nat.pow_le_pow_left h t
+
+/-- The challenges of a query round with proof of work: a `g`-bit word `w` and a challenge `c`
+of `C` (the queries); the verifier rejects unless `w = 0`. -/
+def groundChallenges {α} (g : Nat) (C : List α) : List (Nat × α) :=
+  (List.range (2 ^ g)).flatMap fun w => C.map fun c => (w, c)
+
+theorem groundChallenges_length {α} (g : Nat) (C : List α) :
+    (groundChallenges g C).length = 2 ^ g * C.length := by
+  unfold groundChallenges
+  induction (2 ^ g) with
+  | zero => simp
+  | succ n ih => simp [List.range_succ, List.flatMap_append, ih, Nat.succ_mul]
+
+/-- The bad challenges with proof of work are the pairs `(0, c)` with `c` bad: as many as the bad
+challenges without it. -/
+theorem groundChallenges_countP {α} (g : Nat) (C : List α) (bad : α → Bool) :
+    (groundChallenges g C).countP (fun p => p.1 == 0 && bad p.2) = C.countP bad := by
+  unfold groundChallenges
+  have hpos : 0 < 2 ^ g := Nat.pow_pos (by decide)
+  obtain ⟨m, hm⟩ : ∃ m, 2 ^ g = m + 1 := ⟨2 ^ g - 1, by omega⟩
+  rw [hm, List.range_succ_eq_map, List.flatMap_cons, List.countP_append]
+  have hrest : ((List.map Nat.succ (List.range m)).flatMap fun w => C.map fun c => (w, c)).countP
+      (fun p => p.1 == 0 && bad p.2) = 0 := by
+    rw [List.countP_eq_zero]
+    intro p hp
+    simp only [List.mem_flatMap, List.mem_map, List.mem_range] at hp
+    obtain ⟨w, ⟨i, _, rfl⟩, c, _, rfl⟩ := hp
+    simp
+  rw [hrest, Nat.add_zero, List.countP_map]
+  congr 1
+
+/-- **Proof of work, counted.** If at most a `theta` fraction of the query challenges `C` is bad
+(for `shiftTerm` and `finalTerm`, `theta^t` by `query_term_count`), at most a `theta 2^-g`
+fraction of the challenges with a `g`-bit proof-of-work word is bad: the word must be `0`. This
+is the factor `2^-grind` of those terms, an absolute fraction of all challenges, which is what a
+round-by-round error bounds (`[CDHZ25]` Definition 3.4). -/
+theorem groundChallenges_fraction {α} (g : Nat) (C : List α) (bad : α → Bool) (theta : Frac)
+    (h : C.countP bad * theta.den ≤ theta.num * C.length) :
+    (groundChallenges g C).countP (fun p => p.1 == 0 && bad p.2) * (theta * Frac.twoNeg g).den
+      ≤ (theta * Frac.twoNeg g).num * (groundChallenges g C).length := by
+  rw [groundChallenges_countP, groundChallenges_length]
+  show C.countP bad * (theta.den * 2 ^ g) ≤ theta.num * 1 * (2 ^ g * C.length)
+  calc C.countP bad * (theta.den * 2 ^ g) = (C.countP bad * theta.den) * 2 ^ g := by rw [Nat.mul_assoc]
+    _ ≤ (theta.num * C.length) * 2 ^ g := Nat.mul_le_mul_right _ h
+    _ = theta.num * 1 * (2 ^ g * C.length) := by rw [Nat.mul_one, Nat.mul_comm (2 ^ g), Nat.mul_assoc]
 
 /-! ## The envelopes -/
 
@@ -461,9 +515,25 @@ combination `l (c + s)/|E|`, each fold variable `3 l/|E| + err*`, the mask line
 `(1 - delta)^t + l' (t + s' + 1)/|E|`, final queries `(1 - delta)^t`. Source: Arnon, Chiesa,
 Fenzi, Yogev, "WHIR" (ePrint 2024/1586), Theorem 5.2, as transcribed in the module documentation
 of `schedule.rs`; the mask-line term is that file's own analysis of its zero-knowledge variant
-(`crates/dsig-whir/src/zk.rs`), not a statement of the paper. -/
+(`crates/dsig-whir/src/zk.rs`), not a statement of the paper. Stated for plain WHIR
+(`grind = 0`); proof of work is `ProofOfWork_RbrTerms_AsAnalysed`. -/
 def ACFY24_Thm5_2_RbrTerms (U : Unmodelled) : Prop :=
-  ∀ (s : Schedule) (rs : List Rad) (eps : Frac), s.rounds ≠ [] → rs.length = s.rounds.length →
+  ∀ (s : Schedule) (rs : List Rad) (eps : Frac), s.grind = 0 → s.rounds ≠ [] → rs.length = s.rounds.length →
+    (∀ p ∈ s.rounds.zip rs, RadOk U p.1 p.2) → (∀ t ∈ termsWith s rs, t ≤ eps) → U.rbr s ≤ eps
+
+/-- **Named hypothesis (not proved here).** WHIR with `grind > 0` bits of proof of work on every
+query challenge (`crates/dsig-whir/src/verifier.rs`, `check_grinding`: the prover absorbs a nonce
+and the next squeezed word must end in `grind` zero bits, the queries coming from the rest of
+that squeeze) has round-by-round soundness error at most the largest of `termsWith`, whose shift
+and final terms carry the factor `2^-grind` on their query part. This repository's analysis
+(`Schedule::from_plan_grinding`), not a statement of a paper: the query challenge becomes
+`(w, queries)` with `w` a uniform `grind`-bit word and the verifier rejecting unless `w = 0`; the
+state function of `ACFY24_Thm5_2_RbrTerms` with `w = 0` conjoined is one for this protocol, and
+the fraction of challenges moving it from 0 to 1 is the old fraction times `2^-grind`, counted by
+`groundChallenges_fraction` (a round-by-round error is an absolute fraction of the verifier's
+coins, `[CDHZ25]` Definition 3.4). No other term changes, and the nonce adds no challenge round. -/
+def ProofOfWork_RbrTerms_AsAnalysed (U : Unmodelled) : Prop :=
+  ∀ (s : Schedule) (rs : List Rad) (eps : Frac), 0 < s.grind → s.rounds ≠ [] → rs.length = s.rounds.length →
     (∀ p ∈ s.rounds.zip rs, RadOk U p.1 p.2) → (∀ t ∈ termsWith s rs, t ≤ eps) → U.rbr s ≤ eps
 
 /-- **Named hypothesis (not proved here).** QROM soundness of the compiled argument:
@@ -490,11 +560,13 @@ def Unmodelled.zero : Unmodelled := ⟨fun _ _ _ => 0, fun _ _ _ => 0, fun _ => 
 theorem hypotheses_consistent :
     BCIKS20_Thm1_4_UniqueDecoding .zero ∧ BCIKS20_Thm1_5_Johnson .zero
       ∧ DKT26_Thm5_12_JohnsonLinear_Preprint .zero ∧ ACFY24_Thm5_2_RbrTerms .zero
+      ∧ ProofOfWork_RbrTerms_AsAnalysed .zero
       ∧ CDHZ25_QromEnvelope .zero ∧ RomEnvelope_AsStated .zero :=
   ⟨⟨fun _ _ _ _ => Nat.zero_le _, fun _ _ _ _ _ _ => Frac.zero_le _⟩,
    ⟨fun _ _ _ _ _ _ _ _ _ _ _ _ => Nat.zero_le _, fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ => Frac.zero_le _⟩,
    ⟨fun _ _ _ _ _ _ _ => Nat.zero_le _, fun _ _ _ _ => Frac.zero_le _⟩,
-   fun _ _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ => Frac.zero_le _⟩
+   fun _ _ _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ _ _ _ _ => Frac.zero_le _,
+   fun _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ => Frac.zero_le _⟩
 
 /-! ## From the check to the bounds -/
 
@@ -623,36 +695,40 @@ theorem terms_le_budget {s : Schedule} (h : check s = true) : ∀ t ∈ terms s,
   simp only [termsOk, List.all_eq_true, decide_eq_true_eq] at this
   exact this
 
-/-- **Round-by-round error.** Under the WHIR round-by-round claim and the regime's proximity
-claim, a checked schedule has round-by-round soundness error at most `budget (kBound s)`. -/
-theorem rbr_le_budget (U : Unmodelled) (hW : ACFY24_Thm5_2_RbrTerms U) (s : Schedule)
-    (hP : ProximityFor U s.regime) (h : check s = true) : U.rbr s ≤ budget (kBound s) := by
+/-- **Round-by-round error.** Under the WHIR round-by-round claims (plain and with proof of
+work) and the regime's proximity claim, a checked schedule has round-by-round soundness error at
+most `budget (kBound s)`. -/
+theorem rbr_le_budget (U : Unmodelled) (hW : ACFY24_Thm5_2_RbrTerms U) (hG : ProofOfWork_RbrTerms_AsAnalysed U)
+    (s : Schedule) (hP : ProximityFor U s.regime) (h : check s = true) : U.rbr s ≤ budget (kBound s) := by
   have hc := checked_of_check h
-  refine hW s (rads s) _ hc.nonempty (by simp [rads]) ?_ (terms_le_budget h)
-  intro p hp
-  obtain ⟨hmem, heq⟩ := mem_zip_map (radOf s.regime) s.rounds p hp
-  rw [heq]
-  exact hP p.1 (List.all_eq_true.mp hc.certs p.1 hmem)
+  have hrad : ∀ p ∈ s.rounds.zip (rads s), RadOk U p.1 p.2 := by
+    intro p hp
+    obtain ⟨hmem, heq⟩ := mem_zip_map (radOf s.regime) s.rounds p hp
+    rw [heq]
+    exact hP p.1 (List.all_eq_true.mp hc.certs p.1 hmem)
+  rcases Nat.eq_zero_or_pos s.grind with hz | hz
+  · exact hW s (rads s) _ hz hc.nonempty (by simp [rads]) hrad (terms_le_budget h)
+  · exact hG s (rads s) _ hz hc.nonempty (by simp [rads]) hrad (terms_le_budget h)
 
 /-- The round-by-round soundness error of a checked schedule is at most `2^-264`. -/
-theorem rbr_le_264 (U : Unmodelled) (hW : ACFY24_Thm5_2_RbrTerms U) (s : Schedule)
-    (hP : ProximityFor U s.regime) (h : check s = true) : U.rbr s ≤ Frac.twoNeg 264 :=
-  Frac.le_trans (rbr_le_budget U hW s hP h) (checked_of_check h).budget264
+theorem rbr_le_264 (U : Unmodelled) (hW : ACFY24_Thm5_2_RbrTerms U) (hG : ProofOfWork_RbrTerms_AsAnalysed U)
+    (s : Schedule) (hP : ProximityFor U s.regime) (h : check s = true) : U.rbr s ≤ Frac.twoNeg 264 :=
+  Frac.le_trans (rbr_le_budget U hW hG s hP h) (checked_of_check h).budget264
 
 /-- **QROM level.** Under the three claims, a checked schedule has soundness error at most
 `2^-128` against `2^64` quantum random-oracle queries. -/
-theorem qrom_le (U : Unmodelled) (hW : ACFY24_Thm5_2_RbrTerms U) (hQ : CDHZ25_QromEnvelope U) (s : Schedule)
-    (hP : ProximityFor U s.regime) (h : check s = true) :
+theorem qrom_le (U : Unmodelled) (hW : ACFY24_Thm5_2_RbrTerms U) (hG : ProofOfWork_RbrTerms_AsAnalysed U)
+    (hQ : CDHZ25_QromEnvelope U) (s : Schedule) (hP : ProximityFor U s.regime) (h : check s = true) :
     U.qrom s logQueryBudget ≤ Frac.twoNeg targetBits :=
-  Frac.le_trans (hQ s _ logQueryBudget (by decide) (rbr_le_budget U hW s hP h) (checked_of_check h).side)
+  Frac.le_trans (hQ s _ logQueryBudget (by decide) (rbr_le_budget U hW hG s hP h) (checked_of_check h).side)
     (checked_of_check h).qrom
 
 /-- **Classical level.** A checked schedule has soundness error at most `2^-200` against `2^64`
 classical random-oracle queries. -/
-theorem rom_le (U : Unmodelled) (hW : ACFY24_Thm5_2_RbrTerms U) (hR : RomEnvelope_AsStated U) (s : Schedule)
-    (hP : ProximityFor U s.regime) (h : check s = true) :
+theorem rom_le (U : Unmodelled) (hW : ACFY24_Thm5_2_RbrTerms U) (hG : ProofOfWork_RbrTerms_AsAnalysed U)
+    (hR : RomEnvelope_AsStated U) (s : Schedule) (hP : ProximityFor U s.regime) (h : check s = true) :
     U.rom s logQueryBudget ≤ Frac.twoNeg 200 :=
-  Frac.le_trans (hR s _ logQueryBudget (rbr_le_budget U hW s hP h)) (checked_of_check h).rom
+  Frac.le_trans (hR s _ logQueryBudget (rbr_le_budget U hW hG s hP h)) (checked_of_check h).rom
 
 /-! ## Building a schedule from its plan, and its descriptor line -/
 
@@ -669,8 +745,8 @@ def blindCells (zk : Bool) (logDomain0 : Nat) : List (Nat × Nat × Nat × Nat) 
   | [] => 0
 
 def build (regime : Regime) (n : Nat) (zk : Bool) (logDomain0 ood0 : Nat)
-    (plan : List (Nat × Nat × Nat × Nat)) : Schedule :=
-  ⟨regime, n, zk, ood0, buildRounds (2 ^ n + blindCells zk logDomain0 plan) logDomain0 plan⟩
+    (plan : List (Nat × Nat × Nat × Nat)) (grind : Nat := 0) : Schedule :=
+  ⟨regime, n, zk, ood0, buildRounds (2 ^ n + blindCells zk logDomain0 plan) logDomain0 plan, grind⟩
 
 /-- Smallest `e` with `x ≤ 2^e`. -/
 def clog2 (x : Nat) : Nat := if x ≤ 1 then 0 else (x - 1).log2 + 1
@@ -698,7 +774,8 @@ def line (plan : String) (s : Schedule) : String :=
   let finalDim := (s.rounds.getLast?.map fun r => ceilDivPow2 r.dim r.fold).getD 0
   let mask := if s.zk then ((s.rounds.drop 1).head?.map (·.dim)).getD finalDim else 0
   let rs := s.rounds.map fun r => s!"{r.fold}:{r.logDomain}:{r.dim}:{r.queries}:{r.oodNext}:{r.eta}"
-  s!"whir regime={s.regime.name} plan={plan} n={s.numVars} zk={s.zk.toNat} vars={vars} blind={blind} mask={mask} ood0={s.ood0} final={vars - folds}/{finalDim} k={challengeRounds s} rbr_sixteenths={rbrSixteenthBits s} rounds={",".intercalate rs}"
+  let pow := if s.grind = 0 then "" else s!" grind={s.grind}"
+  s!"whir regime={s.regime.name} plan={plan} n={s.numVars} zk={s.zk.toNat} vars={vars} blind={blind} mask={mask} ood0={s.ood0} final={vars - folds}/{finalDim} k={challengeRounds s} rbr_sixteenths={rbrSixteenthBits s} rounds={",".intercalate rs}{pow}"
 
 /-! ## Pair openings
 
@@ -719,17 +796,20 @@ structure PairSchedule where
   r0 : Round
   gOod : Nat
   g : List Round
+  /-- Proof-of-work bits on every query challenge (the shared round-0 queries and `G`'s). -/
+  grind : Nat
   deriving DecidableEq, Repr
 
 /-- The rounds of `G` as a schedule (no zero knowledge; its out-of-domain samples first). -/
-def PairSchedule.gSchedule (p : PairSchedule) : Schedule := ⟨p.regime, p.numVars, false, p.gOod, p.g⟩
+def PairSchedule.gSchedule (p : PairSchedule) : Schedule := ⟨p.regime, p.numVars, false, p.gOod, p.g, p.grind⟩
 
 /-- The pair's terms for given proximity parameters of round 0 and of `G`'s rounds. -/
 def pairTermsWith (p : PairSchedule) (x : Rad) (gs : List Rad) : List Frac :=
   let lG := (gs.head?.map (·.list)).getD 0
   [oodTerm x.list p.r0.dim p.ood0, combineTerm x.list p.ood0] ++ List.replicate p.r0.fold (foldTerm x)
     ++ (if p.zk then [maskTerm x] else [])
-    ++ [overE (x.list ^ 2), (2 : Frac) * x.theta ^ p.r0.queries + overE (lG * (2 * p.r0.queries + p.gOod + 1))]
+    ++ [overE (x.list ^ 2),
+        (2 : Frac) * x.theta ^ p.r0.queries * Frac.twoNeg p.grind + overE (lG * (2 * p.r0.queries + p.gOod + 1))]
     ++ termsWith p.gSchedule gs
 
 def pairTerms (p : PairSchedule) : List Frac :=
@@ -763,10 +843,19 @@ pair's round-by-round error is at most the largest of `pairTermsWith`. The pair 
 repository's construction (`crates/dsig-whir/src/pair.rs`); the statement extends ACFY24
 Theorem 5.2 by the batching step and is not a theorem of a paper. `rbrPair` is not tied to the
 verifier `verify_pair`. Like `ACFY24_Thm5_2_RbrTerms` it is stated for every pair with a round of
-`G`, including shapes `PairSchedule::new` refuses (fold sizes, final variables), which `pairCheck`
-does not test. -/
+`G` and no proof of work, including shapes `PairSchedule::new` refuses (fold sizes, final
+variables), which `pairCheck` does not test. -/
 def PairRbrTerms_AsAnalysed (U : Unmodelled) (rbrPair : PairSchedule → Frac) : Prop :=
-  ∀ (p : PairSchedule) (x : Rad) (gs : List Rad) (eps : Frac), p.g ≠ [] → gs.length = p.g.length →
+  ∀ (p : PairSchedule) (x : Rad) (gs : List Rad) (eps : Frac), p.grind = 0 → p.g ≠ [] → gs.length = p.g.length →
+    RadOk U p.r0 x → (∀ q ∈ p.g.zip gs, RadOk U q.1 q.2) → (∀ t ∈ pairTermsWith p x gs, t ≤ eps) →
+    rbrPair p ≤ eps
+
+/-- **Named hypothesis (not proved here).** `PairRbrTerms_AsAnalysed` for a pair with
+`grind > 0` bits of proof of work on every query challenge (`PairSchedule::with_grinding`): the
+round-0 shift term's query part and the shift and final terms of `G` carry `2^-grind`, by the
+step of `ProofOfWork_RbrTerms_AsAnalysed` (counted by `groundChallenges_fraction`). -/
+def PairProofOfWork_RbrTerms_AsAnalysed (U : Unmodelled) (rbrPair : PairSchedule → Frac) : Prop :=
+  ∀ (p : PairSchedule) (x : Rad) (gs : List Rad) (eps : Frac), 0 < p.grind → p.g ≠ [] → gs.length = p.g.length →
     RadOk U p.r0 x → (∀ q ∈ p.g.zip gs, RadOk U q.1 q.2) → (∀ t ∈ pairTermsWith p x gs, t ≤ eps) →
     rbrPair p ≤ eps
 
@@ -777,57 +866,57 @@ def PairQromEnvelope (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule 
   ∀ (p : PairSchedule) (eps : Frac) (logT : Nat), 24 ≤ logT → rbrPair p ≤ eps → pairSideOk p = true →
     qromPair p logT ≤ qromEnvelope logT (pairChallengeRounds p) eps
 
-/-- **Pair, round-by-round.** Under the pair analysis and the regime's proximity claim, a pair
-passing `pairCheck` has round-by-round error at most `budget (pairKBound p) ≤ 2^-264`. -/
-theorem pair_rbr_le_264 (U : Unmodelled) (rbrPair : PairSchedule → Frac)
-    (hW : PairRbrTerms_AsAnalysed U rbrPair) (p : PairSchedule) (hP : ProximityFor U p.regime)
-    (h : pairCheck p = true) : rbrPair p ≤ Frac.twoNeg 264 := by
-  simp only [pairCheck, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true',
-    List.isEmpty_eq_false_iff, List.all_eq_true] at h
-  obtain ⟨⟨⟨⟨⟨⟨h0, h1⟩, h2⟩, h3⟩, _⟩, h5⟩, _⟩ := h
-  refine Frac.le_trans (hW p _ (rads p.gSchedule) _ h0 (by simp [rads, PairSchedule.gSchedule])
-    (hP p.r0 h1) ?_ h3) h5
-  intro q hq
-  obtain ⟨hmem, heq⟩ := mem_zip_map (radOf p.regime) p.g q hq
-  rw [heq]
-  exact hP q.1 (h2 q.1 hmem)
-
 theorem pair_rbr_le_budget (U : Unmodelled) (rbrPair : PairSchedule → Frac)
-    (hW : PairRbrTerms_AsAnalysed U rbrPair) (p : PairSchedule) (hP : ProximityFor U p.regime)
-    (h : pairCheck p = true) : rbrPair p ≤ budget (pairKBound p) := by
+    (hW : PairRbrTerms_AsAnalysed U rbrPair) (hG : PairProofOfWork_RbrTerms_AsAnalysed U rbrPair) (p : PairSchedule)
+    (hP : ProximityFor U p.regime) (h : pairCheck p = true) : rbrPair p ≤ budget (pairKBound p) := by
   simp only [pairCheck, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true',
     List.isEmpty_eq_false_iff, List.all_eq_true] at h
   obtain ⟨⟨⟨⟨⟨⟨h0, h1⟩, h2⟩, h3⟩, _⟩, _⟩, _⟩ := h
-  refine hW p _ (rads p.gSchedule) _ h0 (by simp [rads, PairSchedule.gSchedule]) (hP p.r0 h1) ?_ h3
-  intro q hq
-  obtain ⟨hmem, heq⟩ := mem_zip_map (radOf p.regime) p.g q hq
-  rw [heq]
-  exact hP q.1 (h2 q.1 hmem)
+  have hrad : ∀ q ∈ p.g.zip (rads p.gSchedule), RadOk U q.1 q.2 := by
+    intro q hq
+    obtain ⟨hmem, heq⟩ := mem_zip_map (radOf p.regime) p.g q hq
+    rw [heq]
+    exact hP q.1 (h2 q.1 hmem)
+  rcases Nat.eq_zero_or_pos p.grind with hz | hz
+  · exact hW p _ (rads p.gSchedule) _ hz h0 (by simp [rads, PairSchedule.gSchedule]) (hP p.r0 h1) hrad h3
+  · exact hG p _ (rads p.gSchedule) _ hz h0 (by simp [rads, PairSchedule.gSchedule]) (hP p.r0 h1) hrad h3
+
+/-- **Pair, round-by-round.** Under the pair analyses and the regime's proximity claim, a pair
+passing `pairCheck` has round-by-round error at most `budget (pairKBound p) ≤ 2^-264`. -/
+theorem pair_rbr_le_264 (U : Unmodelled) (rbrPair : PairSchedule → Frac)
+    (hW : PairRbrTerms_AsAnalysed U rbrPair) (hG : PairProofOfWork_RbrTerms_AsAnalysed U rbrPair) (p : PairSchedule)
+    (hP : ProximityFor U p.regime) (h : pairCheck p = true) : rbrPair p ≤ Frac.twoNeg 264 := by
+  have hb := pair_rbr_le_budget U rbrPair hW hG p hP h
+  simp only [pairCheck, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact Frac.le_trans hb h.1.2
 
 /-- **Pair, QROM level.** Under the pair analysis, its QROM envelope and the regime's proximity
 claim, a pair passing `pairCheck` has soundness error at most `2^-128` against `2^64` quantum
 random-oracle queries. -/
 theorem pair_qrom_le (U : Unmodelled) (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → Nat → Frac)
-    (hW : PairRbrTerms_AsAnalysed U rbrPair) (hQ : PairQromEnvelope rbrPair qromPair) (p : PairSchedule)
+    (hW : PairRbrTerms_AsAnalysed U rbrPair) (hG : PairProofOfWork_RbrTerms_AsAnalysed U rbrPair)
+    (hQ : PairQromEnvelope rbrPair qromPair) (p : PairSchedule)
     (hP : ProximityFor U p.regime) (h : pairCheck p = true) :
     qromPair p logQueryBudget ≤ Frac.twoNeg targetBits := by
-  have hb := pair_rbr_le_budget U rbrPair hW p hP h
+  have hb := pair_rbr_le_budget U rbrPair hW hG p hP h
   simp only [pairCheck, Bool.and_eq_true, decide_eq_true_eq] at h
   exact Frac.le_trans (hQ p _ logQueryBudget (by decide) hb h.1.1.2) h.2
 
 /-- The pair hypotheses are satisfiable (the all-zero interpretation, as `hypotheses_consistent`). -/
 theorem pair_hypotheses_consistent :
-    PairRbrTerms_AsAnalysed .zero (fun _ => 0) ∧ PairQromEnvelope (fun _ => 0) (fun _ _ => 0) :=
-  ⟨fun _ _ _ _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ _ _ => Frac.zero_le _⟩
+    PairRbrTerms_AsAnalysed .zero (fun _ => 0) ∧ PairProofOfWork_RbrTerms_AsAnalysed .zero (fun _ => 0)
+      ∧ PairQromEnvelope (fun _ => 0) (fun _ _ => 0) :=
+  ⟨fun _ _ _ _ _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ _ _ _ _ _ _ => Frac.zero_le _,
+   fun _ _ _ _ _ _ => Frac.zero_le _⟩
 
 /-- Pair rounds from the plan: round 0 `(k0, t0, eta0)` on `2^d0` points with the zero-knowledge
 blinding of a single schedule, then `G`'s rounds from dimension `2 ceil (D_0 / 2^k0)` on
 `2^(d0 - 1)` points. -/
 def buildPair (regime : Regime) (n : Nat) (zk : Bool) (d0 ood0 : Nat) (r0 : Nat × Nat × Nat)
-    (gOod : Nat) (gplan : List (Nat × Nat × Nat × Nat)) : PairSchedule :=
+    (gOod : Nat) (gplan : List (Nat × Nat × Nat × Nat)) (grind : Nat := 0) : PairSchedule :=
   let (k0, t0, j0) := r0
   let dim0 := 2 ^ n + blindCells zk d0 [(k0, t0, 0, j0)]
-  ⟨regime, n, zk, ood0, ⟨k0, d0, dim0, t0, 0, j0⟩, gOod, buildRounds (2 * ceilDivPow2 dim0 k0) (d0 - 1) gplan⟩
+  ⟨regime, n, zk, ood0, ⟨k0, d0, dim0, t0, 0, j0⟩, gOod, buildRounds (2 * ceilDivPow2 dim0 k0) (d0 - 1) gplan, grind⟩
 
 def sixteenthsOf (l : List Frac) : Nat :=
   match (l.filter fun t => decide (0 < t.num)).map sixteenthBits with
@@ -842,7 +931,8 @@ def pairLine (p : PairSchedule) : String :=
   let finalDim := (p.g.getLast?.map fun r => ceilDivPow2 r.dim r.fold).getD 0
   let rs := p.g.map fun r => s!"{r.fold}:{r.logDomain}:{r.dim}:{r.queries}:{r.oodNext}:{r.eta}"
   let r := p.r0
-  s!"whir-pair regime={p.regime.name} n={p.numVars} zk={p.zk.toNat} vars={vars} blind={blind} ood0={p.ood0} g_ood={p.gOod} final={gVars - (p.g.map (·.fold)).sum}/{finalDim} k={pairChallengeRounds p} rbr_sixteenths={sixteenthsOf (pairTerms p)} r0={r.fold}:{r.logDomain}:{r.dim}:{r.queries}:{r.eta} rounds={",".intercalate rs}"
+  let pow := if p.grind = 0 then "" else s!" grind={p.grind}"
+  s!"whir-pair regime={p.regime.name} n={p.numVars} zk={p.zk.toNat} vars={vars} blind={blind} ood0={p.ood0} g_ood={p.gOod} final={gVars - (p.g.map (·.fold)).sum}/{finalDim} k={pairChallengeRounds p} rbr_sixteenths={sixteenthsOf (pairTerms p)} r0={r.fold}:{r.logDomain}:{r.dim}:{r.queries}:{r.eta} rounds={",".intercalate rs}{pow}"
 
 /-! ## Weakened schedules, for the teeth -/
 

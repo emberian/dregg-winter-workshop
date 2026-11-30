@@ -94,9 +94,10 @@ WHIR, unique decoding: round-by-round soundness error
   for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
   given: BCIKS20_Thm4_1
   given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
+  given: ProofOfWork_RbrTerms_AsAnalysed (rsModel rbr qrom rom)
   given: p ∈ shippedUD
   proved: rbr p.2 ≤ Frac.twoNeg 264
-  named hypotheses: DsigReal.ReedSolomon.BCIKS20_Thm4_1, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms
+  named hypotheses: DsigReal.ReedSolomon.BCIKS20_Thm4_1, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed
   axioms: Classical.choice, Quot.sound, propext
 WHIR, unique decoding: 2^64 quantum queries
   theorem: DsigReal.WhirUD.shippedUD_qrom_rs
@@ -104,10 +105,11 @@ WHIR, unique decoding: 2^64 quantum queries
   for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
   given: BCIKS20_Thm4_1
   given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
+  given: ProofOfWork_RbrTerms_AsAnalysed (rsModel rbr qrom rom)
   given: CDHZ25_QromEnvelope (rsModel rbr qrom rom)
   given: p ∈ shippedUD
   proved: qrom p.2 logQueryBudget ≤ Frac.twoNeg targetBits
-  named hypotheses: DsigReal.ReedSolomon.BCIKS20_Thm4_1, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.CDHZ25_QromEnvelope
+  named hypotheses: DsigReal.ReedSolomon.BCIKS20_Thm4_1, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.CDHZ25_QromEnvelope
   axioms: Classical.choice, Quot.sound, propext
 WHIR, unique decoding: 2^64 classical queries
   theorem: DsigReal.WhirUD.shippedUD_rom_rs
@@ -115,10 +117,11 @@ WHIR, unique decoding: 2^64 classical queries
   for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
   given: BCIKS20_Thm4_1
   given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
+  given: ProofOfWork_RbrTerms_AsAnalysed (rsModel rbr qrom rom)
   given: RomEnvelope_AsStated (rsModel rbr qrom rom)
   given: p ∈ shippedUD
   proved: rom p.2 logQueryBudget ≤ Frac.twoNeg 200
-  named hypotheses: DsigReal.ReedSolomon.BCIKS20_Thm4_1, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
+  named hypotheses: DsigReal.ReedSolomon.BCIKS20_Thm4_1, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
   axioms: Classical.choice, Quot.sound, propext
 WHIR, Johnson: list size of the round codes
   theorem: DsigReal.WhirJohnson.rsList_johnson
@@ -149,9 +152,10 @@ WHIR, Johnson-linear: round-by-round soundness error
   for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
   given: DKT26_Thm5_12_JohnsonLinearMca_Preprint
   given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
+  given: ProofOfWork_RbrTerms_AsAnalysed (rsModel rbr qrom rom)
   given: p ∈ shippedJL
   proved: rbr p.2 ≤ Frac.twoNeg 264
-  named hypotheses: DsigReal.WhirJohnson.DKT26_Thm5_12_JohnsonLinearMca_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms
+  named hypotheses: DsigReal.WhirJohnson.DKT26_Thm5_12_JohnsonLinearMca_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed
   axioms: Classical.choice, Quot.sound, propext
 WHIR, Johnson-linear: 2^64 quantum queries
   theorem: DsigReal.WhirJohnson.shippedJL_qrom_rs
@@ -159,10 +163,11 @@ WHIR, Johnson-linear: 2^64 quantum queries
   for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
   given: DKT26_Thm5_12_JohnsonLinearMca_Preprint
   given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
+  given: ProofOfWork_RbrTerms_AsAnalysed (rsModel rbr qrom rom)
   given: CDHZ25_QromEnvelope (rsModel rbr qrom rom)
   given: p ∈ shippedJL
   proved: qrom p.2 logQueryBudget ≤ Frac.twoNeg targetBits
-  named hypotheses: DsigReal.WhirJohnson.DKT26_Thm5_12_JohnsonLinearMca_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.CDHZ25_QromEnvelope
+  named hypotheses: DsigReal.WhirJohnson.DKT26_Thm5_12_JohnsonLinearMca_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.CDHZ25_QromEnvelope
   axioms: Classical.choice, Quot.sound, propext
 WHIR, Johnson-linear: 2^64 classical queries
   theorem: DsigReal.WhirJohnson.shippedJL_rom_rs
@@ -170,10 +175,11 @@ WHIR, Johnson-linear: 2^64 classical queries
   for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
   given: DKT26_Thm5_12_JohnsonLinearMca_Preprint
   given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
+  given: ProofOfWork_RbrTerms_AsAnalysed (rsModel rbr qrom rom)
   given: RomEnvelope_AsStated (rsModel rbr qrom rom)
   given: p ∈ shippedJL
   proved: rom p.2 logQueryBudget ≤ Frac.twoNeg 200
-  named hypotheses: DsigReal.WhirJohnson.DKT26_Thm5_12_JohnsonLinearMca_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
+  named hypotheses: DsigReal.WhirJohnson.DKT26_Thm5_12_JohnsonLinearMca_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
   axioms: Classical.choice, Quot.sound, propext
 -/
 #guard_msgs in

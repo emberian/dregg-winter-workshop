@@ -155,23 +155,26 @@ theorem ud_of_BCIKS20_Thm4_1 (hBC : BCIKS20_Thm4_1) (rbr : Schedule → Frac) (q
 `BCIKS20_Thm4_1` and the WHIR round-by-round claim for Reed-Solomon codes over `E`, the
 round-by-round soundness error is at most `2^-264`. -/
 theorem shippedUD_rbr_rs (hBC : BCIKS20_Thm4_1) (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
-    (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)) :
+    (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom))
+    (hG : ProofOfWork_RbrTerms_AsAnalysed (rsModel rbr qrom rom)) :
     ∀ p ∈ shippedUD, rbr p.2 ≤ Frac.twoNeg 264 := by
-  have h := shippedUD_rbr _ (ud_of_BCIKS20_Thm4_1 hBC rbr qrom rom) hW
+  have h := shippedUD_rbr _ (ud_of_BCIKS20_Thm4_1 hBC rbr qrom rom) hW hG
   rwa [rsModel_rbr] at h
 
 /-- **Unique-decoding schedules, `2^64` quantum queries**: soundness error at most `2^-128`. -/
 theorem shippedUD_qrom_rs (hBC : BCIKS20_Thm4_1) (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
-    (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)) (hQ : CDHZ25_QromEnvelope (rsModel rbr qrom rom)) :
+    (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom))
+    (hG : ProofOfWork_RbrTerms_AsAnalysed (rsModel rbr qrom rom)) (hQ : CDHZ25_QromEnvelope (rsModel rbr qrom rom)) :
     ∀ p ∈ shippedUD, qrom p.2 logQueryBudget ≤ Frac.twoNeg targetBits := by
-  have h := shippedUD_qrom _ (ud_of_BCIKS20_Thm4_1 hBC rbr qrom rom) hW hQ
+  have h := shippedUD_qrom _ (ud_of_BCIKS20_Thm4_1 hBC rbr qrom rom) hW hG hQ
   rwa [rsModel_qrom] at h
 
 /-- **Unique-decoding schedules, `2^64` classical queries**: soundness error at most `2^-200`. -/
 theorem shippedUD_rom_rs (hBC : BCIKS20_Thm4_1) (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
-    (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)) (hR : RomEnvelope_AsStated (rsModel rbr qrom rom)) :
+    (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom))
+    (hG : ProofOfWork_RbrTerms_AsAnalysed (rsModel rbr qrom rom)) (hR : RomEnvelope_AsStated (rsModel rbr qrom rom)) :
     ∀ p ∈ shippedUD, rom p.2 logQueryBudget ≤ Frac.twoNeg 200 := by
-  have h := shippedUD_rom _ (ud_of_BCIKS20_Thm4_1 hBC rbr qrom rom) hW hR
+  have h := shippedUD_rom _ (ud_of_BCIKS20_Thm4_1 hBC rbr qrom rom) hW hG hR
   rwa [rsModel_rom] at h
 
 end DsigReal.WhirUD
