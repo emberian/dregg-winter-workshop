@@ -587,22 +587,64 @@ theorem ec_range (hwf : c.WF) (h : Sat (ecdsaDescriptor c) pub w) {r : Nat} (hr 
   intro k hk
   cases hp : c.pull
   · simp [ECfg.ecRangeCols, hp] at hk
-  · have hmem : ECfg.rngPull k ∈ (ecdsaDescriptor c).logupPulls :=
-      List.mem_cons_of_mem _ (List.mem_append_left _ (List.mem_map.mpr ⟨k, hk, rfl⟩))
-    obtain ⟨j, hj, ht, _⟩ := logupPullSat_sound_row (p := ECfg.rngPull k) c.find_ec (c.find_rng hp) hwf.hrowsP
-      (h.2.1 _ hmem) r hr rfl
-    have hjW : j < 2 ^ c.cfg.W := by simpa [ECfg.rngTable, Nat.one_shiftLeft] using hj
-    have hjp : j < p61 := Nat.lt_trans hjW hwf.hB
-    have he := c.tuple_eq ht
-      (by intro e he; simp only [ECfg.rngPull, List.mem_cons, List.mem_nil_iff, or_false] at he
-          subst he; exact rowZ_range _ _ _ _ _)
-      (by intro e he; simp only [ECfg.rngPull, List.mem_cons, List.mem_nil_iff, or_false] at he
-          subst he; exact E_range r k)
-    simp only [ECfg.rngPull, List.map_cons, List.map_nil, col, evalZ, List.cons.injEq, and_true] at he
-    have hv : rowZ (d := ecdsaDescriptor c) pub w c.rngTable j "v" = j := pre_int (c.rng_v j) hjp
-    have hkj : E c pub w r k = j := he.symm.trans hv
-    rw [hkj]
-    exact ⟨Int.natCast_nonneg _, by exact_mod_cast hjW⟩
+  · -- a target row `j` of `rng` whose `v` is `E r k`
+    have hfin : ∀ {p : EmitLogUpPull} {j : Nat}, p.target = "rng" → p.targetTuple = [col "v"] →
+        j < 1 <<< c.rngTable.logRows →
+        evalEmitTuple (evalEmitColAt (d := ecdsaDescriptor c) pub w c.rngTable j) p.targetTuple =
+          evalEmitTuple (evalEmitColAt (d := ecdsaDescriptor c) pub w c.ecTable r) [col k] →
+        0 ≤ E c pub w r k ∧ E c pub w r k < 2 ^ c.cfg.W := by
+      intro p j _ htt hj ht
+      rw [htt] at ht
+      have hjW : j < 2 ^ c.cfg.W := by simpa [ECfg.rngTable, Nat.one_shiftLeft] using hj
+      have hjp : j < p61 := Nat.lt_trans hjW hwf.hB
+      have he := c.tuple_eq ht
+        (by intro e he; simp only [List.mem_cons, List.mem_nil_iff, or_false] at he
+            subst he; exact rowZ_range _ _ _ _ _)
+        (by intro e he; simp only [List.mem_cons, List.mem_nil_iff, or_false] at he
+            subst he; exact E_range r k)
+      simp only [List.map_cons, List.map_nil, col, evalZ, List.cons.injEq, and_true] at he
+      have hv : rowZ (d := ecdsaDescriptor c) pub w c.rngTable j "v" = j := pre_int (c.rng_v j) hjp
+      have hkj : E c pub w r k = j := he.symm.trans hv
+      rw [hkj]
+      exact ⟨Int.natCast_nonneg _, by exact_mod_cast hjW⟩
+    cases hs : c.sharedRng
+    · have hmem : ECfg.rngPull k ∈ (ecdsaDescriptor c).logupPulls :=
+        List.mem_cons_of_mem _ (List.mem_append_left _ (by
+          simp only [ECfg.rangePulls, hs, Bool.false_eq_true, ↓reduceIte]
+          exact List.mem_map.mpr ⟨k, hk, rfl⟩))
+      obtain ⟨j, hj, ht, _⟩ := logupPullSat_sound_row (p := ECfg.rngPull k) c.find_ec (c.find_rng hp)
+        hwf.hrowsP (h.2.1 _ hmem) r hr rfl
+      exact hfin rfl rfl hj ht
+    · obtain ⟨k0, ks, hks⟩ : ∃ k0 ks, c.ecRangeCols = k0 :: ks := by
+        cases hc : c.ecRangeCols with
+        | nil => rw [hc] at hk; cases hk
+        | cons k0 ks => exact ⟨k0, ks, rfl⟩
+      have hmem : ECfg.rngShared k0 ks ∈ (ecdsaDescriptor c).logupPulls :=
+        List.mem_cons_of_mem _ (List.mem_append_left _ (by simp [ECfg.rangePulls, hs, hks]))
+      have hsrcs : (ECfg.rngShared k0 ks).sources = (k0 :: ks).map ECfg.rngSrc := rfl
+      have hrows : pullSourceRows (ecdsaDescriptor c) (ECfg.rngShared k0 ks) < p61 := by
+        have hcount : ∀ s ∈ (k0 :: ks).map ECfg.rngSrc, pullSourceRowCount (ecdsaDescriptor c) s = c.rows := by
+          intro s hs'
+          obtain ⟨_, _, rfl⟩ := List.mem_map.mp hs'
+          unfold pullSourceRowCount
+          rw [show findTable (ecdsaDescriptor c) (ECfg.rngSrc _).table = some c.ecTable from c.find_ec]
+          rfl
+        have hsum : ∀ (l : List EmitPullSource), (∀ s ∈ l, pullSourceRowCount (ecdsaDescriptor c) s = c.rows) →
+            (l.map (pullSourceRowCount (ecdsaDescriptor c))).sum = l.length * c.rows := by
+          intro l hl
+          induction l with
+          | nil => simp
+          | cons a l ih =>
+            rw [List.map_cons, List.sum_cons, hl a List.mem_cons_self,
+              ih fun s hs' => hl s (List.mem_cons_of_mem _ hs'), List.length_cons, Nat.succ_mul]
+            omega
+        unfold pullSourceRows
+        rw [hsrcs, hsum _ hcount, List.length_map, ← hks]
+        exact hwf.hRngRows
+      obtain ⟨j, hj, ht, _⟩ := logupPullSat_sound_source_row (p := ECfg.rngShared k0 ks) (c.find_rng hp) hrows
+        (h.2.1 _ hmem) (s := ECfg.rngSrc k) (by rw [hsrcs]; exact List.mem_map.mpr ⟨k, hks ▸ hk, rfl⟩)
+        c.find_ec r hr rfl
+      exact hfin rfl rfl hj ht
 
 /-! ## `ec_gq` and `fin_xc` -/
 

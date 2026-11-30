@@ -313,6 +313,7 @@ theorem p256EcdsaCfg_wf : p256EcdsaCfg.WF where
   hoffQE := by decide +kernel
   hkPull := fun h => absurd h (by decide)
   hfold := fun h => absurd h (by decide)
+  hRngRows := by decide +kernel
   hfoldLen := fun h => absurd h (by decide)
 
 set_option maxHeartbeats 2000000 in

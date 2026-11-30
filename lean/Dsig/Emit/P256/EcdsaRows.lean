@@ -63,6 +63,7 @@ structure WF : Prop where
   hoffQE : c.offQE * c.C.p < c.cfg.B ^ (c.L + c.LqE)
   hkPull : c.pull = true → c.kBits = c.cfg.W
   hfold : c.fold = true → foldOk c.cfg.B c.C.p c.foldPos c.foldNeg = true
+  hRngRows : c.ecRangeCols.length * c.rows < p61
   hfoldLen : c.fold = true → c.s0L.len ≤ c.foldPos.length ∧ c.s0R.len ≤ c.foldPos.length ∧
     c.s1L.len ≤ c.foldPos.length ∧ c.s1R.len ≤ c.foldPos.length ∧ c.s2L.len ≤ c.foldPos.length ∧
     c.s2R.len ≤ c.foldPos.length ∧ c.s3L.len ≤ c.foldPos.length ∧ c.s3R.len ≤ c.foldPos.length

@@ -87,6 +87,10 @@ structure ECfg where
   /-- `ec` reads `Q` from `key` row `0` by the pull `ec_key` into committed limbs, instead of
   holding it in public columns on every row. -/
   keyPull : Bool := false
+  /-- With `pull`: one pull `rng` whose source terms are all of `ec`'s range-checked columns,
+  balanced against one multiplicity column `m`, instead of one pull and one multiplicity per
+  column. -/
+  sharedRng : Bool := false
 
 def eqG (name tbl : String) (a b : EmitExpr) : EmitPolyGate := { name, table := tbl, expr := .sub a b }
 
@@ -437,15 +441,33 @@ def rngT : String := "rng"
 /-- The multiplicity column of the pull of `k`. -/
 def rngMult (k : String) : String := s!"m_{k}"
 
-/-- `v` runs over `[0, 2^W)`; one multiplicity column per range-checked column of `ec`. -/
+/-- `v` runs over `[0, 2^W)`; one multiplicity column per range-checked column of `ec`, or one
+for all of them (`sharedRng`). -/
 def rngTable : EmitTable :=
   { name := rngT, logRows := c.cfg.W
-    columns := [.preprocessedIndex "v"] ++ c.ecRangeCols.map fun k => .committed (rngMult k) }
+    columns := [.preprocessedIndex "v"] ++
+      (if c.sharedRng then [.committed "m"] else c.ecRangeCols.map fun k => .committed (rngMult k)) }
 
 /-- Every row of `ec` looks `k` up in `rng`. -/
 def rngPull (k : String) : EmitLogUpPull :=
   { name := s!"rng_{k}", source := ecT, target := rngT, selector := .const 1, multiplicity := rngMult k
     sourceTuple := [col k], targetTuple := [col "v"] }
+
+/-- One source term of the shared range pull: every row of `ec` looks `k` up. -/
+def rngSrc (k : String) : EmitPullSource := { table := ecT, selector := .const 1, tuple := [col k] }
+
+/-- The shared range pull over `k0 :: ks`. -/
+def rngShared (k0 : String) (ks : List String) : EmitLogUpPull :=
+  { name := "rng", source := ecT, target := rngT, selector := .const 1, multiplicity := "m"
+    sourceTuple := [col k0], targetTuple := [col "v"], extraSources := ks.map rngSrc }
+
+/-- The range pulls of `ec`: one per column, or one shared by all (`sharedRng`). -/
+def rangePulls : List EmitLogUpPull :=
+  if c.sharedRng then
+    match c.ecRangeCols with
+    | [] => []
+    | k0 :: ks => [rngShared k0 ks]
+  else c.ecRangeCols.map rngPull
 
 /-- With `keyPull`: every row of `ec` reads `Q` from row `0` of `key` (`live = 1` there, `0` on
 row `1`). -/
@@ -459,7 +481,7 @@ end ECfg
 def ecdsaDescriptor (c : ECfg) : CanonicalDescriptor :=
   { tables := [c.ecTable, c.finTable, c.keyTable] ++ (if c.pull then [c.rngTable] else [])
     polyGates := c.ecGates ++ c.finGates ++ c.keyGates
-    logupPulls := c.gqPull :: (c.ecRangeCols.map ECfg.rngPull ++ (if c.keyPull then [c.keyPullE] else []))
+    logupPulls := c.gqPull :: (c.rangePulls ++ (if c.keyPull then [c.keyPullE] else []))
     linmemBuses := [c.stateBus, c.xcBus]
     beforeBounds := []
     keccakCalls := [] }
@@ -488,5 +510,13 @@ def p256EcdsaCfgA : ECfg :=
 def p256EcdsaDescriptorA : CanonicalDescriptor := ecdsaDescriptor p256EcdsaCfgA
 
 #guard (validateDescriptor p256EcdsaDescriptorA).isOk
+
+/-- Variant A with one shared range pull: the 270 range-checked columns of `ec` are source terms
+of one pull into `rng`, against one multiplicity column. -/
+def p256EcdsaCfgAShared : ECfg := { p256EcdsaCfgA with sharedRng := true }
+
+def p256EcdsaDescriptorAShared : CanonicalDescriptor := ecdsaDescriptor p256EcdsaCfgAShared
+
+#guard (validateDescriptor p256EcdsaDescriptorAShared).isOk
 
 end Dsig.Emit.P256
