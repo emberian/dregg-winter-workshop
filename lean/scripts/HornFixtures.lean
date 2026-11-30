@@ -1,7 +1,7 @@
 import Dsig.Horn.CfgDescriptor
 import Dsig.Horn.CtlDescriptor
 import Dsig.Horn.CongruenceDescriptor
-import Dsig.Horn.CtlNuTeeth
+import Dsig.Horn.CtlNuFixture
 import Dsig.Emit.DcborEmit
 
 /-! Writes the Horn-layer fixtures the Rust tests prove (`crates/dsig-certs/tests/horn.rs`):
@@ -40,8 +40,8 @@ def fixtures : List (String × String × DatalogCircuit × List (String × Nat) 
       Dsig.Horn.Cfg.cfgNames g, false),
    ("horn_ctl", Dsig.Horn.Ctl.ctlDlText φ 6 6, Dsig.Horn.Ctl.ctlCircuit φ 6 6,
       Dsig.Horn.Ctl.ctlNames φ, false),
-   -- a tooth, not a certificate: the least-fixpoint CTL program under the rank-free descriptor
-   ("horn_ctl_gfp_tooth", Dsig.Horn.Ctl.ctlDlText φ 6 6, Dsig.Horn.Ctl.ctlCircuit φ 6 6,
+   -- not a certificate: the least-fixpoint CTL program under the rank-free descriptor
+   ("horn_ctl_lfp_rules_rank_free", Dsig.Horn.Ctl.ctlDlText φ 6 6, Dsig.Horn.Ctl.ctlCircuit φ 6 6,
       Dsig.Horn.Ctl.ctlNames φ, true),
    ("horn_ctl_nu", Dsig.Horn.CtlNu.nuDlText ν 6 6, Dsig.Horn.CtlNu.nuCircuit ν 6 6,
       Dsig.Horn.CtlNu.nuNames ν, true),

@@ -471,7 +471,7 @@ impl NuCtlCertificate {
     /// A circuit whose descriptor is `gfpDescriptor (nuCircuit φ)`. This checks the relation layout
     /// and that the descriptor is rank-free; it cannot check that the program is a `ν`-program.
     /// Least-fixpoint rules read coinductively mean something else (the `E[p U q]` rules become
-    /// weak until: `horn_tooth_rank_free_descriptor_accepts_unfounded_eu`), and the tooth's
+    /// weak until: `rank_free_descriptor_accepts_unfounded_eu_rank_bounded_rejects`), and that circuit's
     /// descriptor passes both checks. So this is not public: invariant certificates come only
     /// from circuits pinned here ([`Self::nu_fixture`]), as `HornFixtures` emitted them.
     pub(crate) fn new(c: DatalogCircuit) -> Result<Self, String> {
@@ -597,7 +597,7 @@ mod tests {
         load(cbor, manifest, pins).unwrap()
     }
 
-    /// The constructors refuse a descriptor of the other fixpoint kind. The tooth circuit (a
+    /// The constructors refuse a descriptor of the other fixpoint kind. The `horn_ctl_lfp_rules_rank_free` circuit (a
     /// least-fixpoint program under the rank-free descriptor) passes `NuCtlCertificate::new`'s
     /// checks, which is why that constructor is not public.
     #[test]
@@ -616,15 +616,15 @@ mod tests {
                 include_str!("../tests/kat/horn_ctl_nu.pins"),
             )
         };
-        let tooth = reload(
-            include_bytes!("../tests/kat/horn_ctl_gfp_tooth.dsig.cbor"),
-            include_str!("../tests/kat/horn_ctl_gfp_tooth.dlprog"),
-            include_str!("../tests/kat/horn_ctl_gfp_tooth.pins"),
+        let lfp_rules = reload(
+            include_bytes!("../tests/kat/horn_ctl_lfp_rules_rank_free.dsig.cbor"),
+            include_str!("../tests/kat/horn_ctl_lfp_rules_rank_free.dlprog"),
+            include_str!("../tests/kat/horn_ctl_lfp_rules_rank_free.pins"),
         );
         assert!(NuCtlCertificate::new(ctl()).is_err());
         assert!(CtlCertificate::new(nu()).is_err());
         assert!(CtlCertificate::new(ctl()).is_ok() && NuCtlCertificate::new(nu()).is_ok());
-        assert!(NuCtlCertificate::new(tooth).is_ok(), "only the pins tell the tooth from a nu-program");
+        assert!(NuCtlCertificate::new(lfp_rules).is_ok(), "only the pins tell least-fixpoint rules from a nu-program");
     }
 
     #[test]

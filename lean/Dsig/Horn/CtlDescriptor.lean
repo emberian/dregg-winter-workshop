@@ -1,6 +1,5 @@
 import Dsig.Horn.Basic
 import Dsig.Horn.Ctl
-import Dsig.Tooth
 
 /-! # CTL certificates through the `datalog` descriptor
 
@@ -10,17 +9,17 @@ goal is `satRel φ φ (w)`, means `M, w ⊨ φ`. The witness (which path for `EU
 `EX`, the order of the universal walks) is the private derivation. Like `cfgDescriptor_sound`,
 this is `Dsig.Horn.hornDescriptor_sound` followed by a semantic lemma; there is no new circuit.
 
-Teeth: each is a weakened program, a structure, a world and a formula that fails there, and a
+Negative results: each is a weakened program, a structure, a world and a formula that fails there, and a
 derivation of the goal by the weakened program from the honest EDB; the real program has none
 (`ctlProgram_sound`).
 
-* `tooth_ctl_ax_as_ex`: `AX` lowered to one successor pull (as `EX`) accepts `AX p` at a world
+* `ctl_ax_lowered_as_ex_accepts_false_ax`: `AX` lowered to one successor pull (as `EX`) accepts `AX p` at a world
   with a successor where `p` fails.
-* `tooth_ctl_chain_skips`: a universal walk that may start at any edge instead of at `deg`
+* `ctl_walk_from_any_edge_skips_a_successor`: a universal walk that may start at any edge instead of at `deg`
   skips the last successor.
-* `tooth_ctl_au_deadlock`: an `AU` step without its first-edge atom accepts `A[p U q]` at a
+* `ctl_au_without_first_edge_accepts_deadlock`: an `AU` step without its first-edge atom accepts `A[p U q]` at a
   deadlocked world where only `p` holds.
-* `tooth_ctl_prover_edb`: a prover-chosen EDB proves `p` from a forged `lab` fact. -/
+* `ctl_forged_lab_fact_proves_false_prop`: a prover-chosen EDB proves `p` from a forged `lab` fact. -/
 namespace Dsig.Horn.Ctl
 
 open Dsig.Datalog.Positive Dsig.Emit.Datalog Dsig.Ir Dsig.Piop
@@ -66,7 +65,7 @@ example : (subs ctlFixture).idxOf (.eu (.prop 0) (.prop 1)) = 2 ∧
 #guard ((parseDatalog (ctlDlText ctlFixture 6 6)).toOption.map (·.circuit)) ==
   some (ctlCircuit ctlFixture 6 6)
 
-/-! ## Teeth -/
+/-! ## Negative results -/
 
 /-- World `0` has successors `1` and `2`; `p = 0` holds at `1` only. -/
 def fork : Kripke :=
@@ -92,7 +91,7 @@ def axAsEx : Program :=
        ⟨⟨satRel axP axP, [.var 0]⟩,
          [⟨edgeRel, [.var 0, .var 1, .var 2, .var 3]⟩, ⟨satRel axP (.prop 0), [.var 3]⟩]⟩]⟩
 
-#tooth tooth_ctl_ax_as_ex :
+theorem ctl_ax_lowered_as_ex_accepts_false_ax :
     Derives axAsEx (kripkeEdb fork) (goalOf axP 0) ∧
       ¬ Derives (ctlProgram axP) (kripkeEdb fork) (goalOf axP 0) := by
   refine ⟨?_, fork_axP_underivable⟩
@@ -119,7 +118,7 @@ def chainSkips : Program :=
          [⟨edgeRel, [.var 0, .var 1, .var 2, .var 3]⟩, ⟨satRel axP (.prop 0), [.var 3]⟩,
           ⟨ch, [.var 0, .var 2]⟩]⟩]⟩
 
-#tooth tooth_ctl_chain_skips :
+theorem ctl_walk_from_any_edge_skips_a_successor :
     Derives chainSkips (kripkeEdb fork) (goalOf axP 0) ∧
       ¬ Derives (ctlProgram axP) (kripkeEdb fork) (goalOf axP 0) := by
   refine ⟨?_, fork_axP_underivable⟩
@@ -166,7 +165,7 @@ def auNoEdge : Program :=
        ⟨⟨satRel auPQ auPQ, [.var 0]⟩, [⟨satRel auPQ (.prop 0), [.var 0]⟩, ⟨ch, [.var 0, .const 0]⟩]⟩,
        ⟨⟨ch, [.var 0, .var 1]⟩, [⟨degRel, [.var 0, .var 1]⟩]⟩]⟩
 
-#tooth tooth_ctl_au_deadlock :
+theorem ctl_au_without_first_edge_accepts_deadlock :
     Derives auNoEdge (kripkeEdb stuck) (goalOf auPQ 0) ∧
       ¬ Derives (ctlProgram auPQ) (kripkeEdb stuck) (goalOf auPQ 0) := by
   refine ⟨?_, fun h => stuck_not_auPQ (ctlProgram_sound stuck auPQ (fun _ hf => hf) h)⟩
@@ -187,7 +186,7 @@ def auNoEdge : Program :=
     · exact c0)
 
 /-- With a prover-chosen EDB, `lab(2, 0)` proves `p` at world `2` of `fork`, where it fails. -/
-#tooth tooth_ctl_prover_edb :
+theorem ctl_forged_lab_fact_proves_false_prop :
     Derives (ctlProgram (.prop 0)) [(labRel, [2, 0, 0, 0])] (goalOf (.prop 0) 2) ∧
       (labRel, [2, 0, 0, 0]) ∉ kripkeEdb fork ∧ ¬ Holds fork (.prop 0) 2 := by
   refine ⟨Derives.fire (r := (ctlProgram (.prop 0)).rules[0]) (fun _ => 2) (by decide)

@@ -1,12 +1,12 @@
 import Dsig.Horn.CtlNu
 import Dsig.Horn.CtlDescriptor
 
-/-! # Teeth and a fixture for the greatest-fixpoint layer
+/-! # Negative results and a fixture for the greatest-fixpoint layer
 
-* `tooth_gfp_admits_unfounded_eu`: least-fixpoint rules must not be read with greatest-fixpoint
+* `gfp_reading_of_eu_rules_accepts_unfounded_eu`: least-fixpoint rules must not be read with greatest-fixpoint
   semantics. The `E[p U q]` rules of `Dsig.Horn.Ctl` have a post-fixpoint containing `E[p U q]`
   at a `p`-self-loop where `q` never holds, so `E[p U q]` is false there.
-* `tooth_eg_without_successor`: `EG p` without its successor atom accepts a deadlocked world.
+* `eg_without_successor_accepts_deadlock`: `EG p` without its successor atom accepts a deadlocked world.
 * `gfp_needed_for_eg`: the converse direction. On the `p`-self-loop the least model of
   `nuProgram (EG p)` does not contain `EG p`, its greatest model does, and `EG p` holds: the
   rank-bounded descriptor cannot certify the invariant. -/
@@ -36,7 +36,7 @@ theorem loop_not_euPQ : ¬ Dsig.Horn.Ctl.Holds loop euPQ 0 := by
   | _ => intro he; cases he
 
 /-- The `E[p U q]` rules read coinductively: `E[p U q](0)` justifies itself through the loop. -/
-#tooth tooth_gfp_admits_unfounded_eu :
+theorem gfp_reading_of_eu_rules_accepts_unfounded_eu :
     GfpDerives (Dsig.Horn.Ctl.ctlProgram euPQ) (kripkeEdb loop) (Dsig.Horn.Ctl.goalOf euPQ 0) ∧
       ¬ Dsig.Horn.Ctl.Holds loop euPQ 0 := by
   refine ⟨⟨fun f => f ∈ kripkeEdb loop ∨ f = (Dsig.Horn.Ctl.satRel euPQ (.prop 0), [0, 0, 0, 0]) ∨
@@ -71,7 +71,7 @@ def egNoSucc : Program :=
   ⟨4, [⟨⟨satRel egP (.prop 0), [.var 0]⟩, [⟨labRel, [.var 0, .const 0]⟩]⟩,
        ⟨⟨satRel egP egP, [.var 0]⟩, [⟨satRel egP (.prop 0), [.var 0]⟩]⟩]⟩
 
-#tooth tooth_eg_without_successor :
+theorem eg_without_successor_accepts_deadlock :
     GfpDerives egNoSucc (kripkeEdb stuck) (goalOf egP 0) ∧
       ¬ GfpDerives (nuProgram egP) (kripkeEdb stuck) (goalOf egP 0) := by
   refine ⟨Dsig.Horn.gfpDerives_of_derives ?_,

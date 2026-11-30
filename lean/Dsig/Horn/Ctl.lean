@@ -52,7 +52,7 @@ At a deadlocked world (no successor) `AX a` holds vacuously and `EX a` fails, as
 is read over maximal paths: at a deadlock it needs `b`, because `auStep` requires a successor.
 The fixpoint reading `μZ. b ∨ (a ∧ AX Z)` would accept `a` alone there. The two agree on every
 structure whose worlds all have a successor (the usual CTL assumption), and
-`tooth_ctl_au_deadlock` shows the circuit follows this reading. -/
+`ctl_au_without_first_edge_accepts_deadlock` shows the circuit follows this reading. -/
 inductive Holds (M : Kripke) : Ctl → Nat → Prop where
   | tt {w : Nat} : Holds M .tt w
   | prop {w p : Nat} : M.label w p = true → Holds M (.prop p) w

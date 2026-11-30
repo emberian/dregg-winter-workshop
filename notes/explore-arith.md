@@ -151,17 +151,17 @@ theorem below depends only on `propext`, `Classical.choice` and `Quot.sound`.
 | | `Equiv.eval_eq` | `≈_R` holds only between terms equal in every algebra satisfying `R` (the relation is not trivial) |
 | `CongruenceDescriptor.lean` | `egraphDescriptor_sound` | descriptor to `Equiv R (decode nodes x) (decode nodes y)`, given the verifier's check `egraphStatementOk nodes x y` (DAG well formed, both ids inside it) |
 
-**Teeth.** Each is a weakened translation or verifier that accepts something false, while the
+**Negative results.** Each is a weakened translation or verifier that accepts something false, while the
 real one provably rejects it:
 
-* CFG: `tooth_cfg_prover_edb`, `tooth_cfg_any_letter`, `tooth_cfg_unchained` (`aabb` with `S → ab`).
-* CTL: `tooth_ctl_ax_as_ex`, `tooth_ctl_chain_skips`, `tooth_ctl_au_deadlock`, `tooth_ctl_prover_edb`.
+* CFG: `cfg_forged_tok_fact_parses_nonmember`, `cfg_letterless_terminal_parses_nonmember`, `cfg_unchained_positions_parse_aabb` (`aabb` with `S → ab`).
+* CTL: `ctl_ax_lowered_as_ex_accepts_false_ax`, `ctl_walk_from_any_edge_skips_a_successor`, `ctl_au_without_first_edge_accepts_deadlock`, `ctl_forged_lab_fact_proves_false_prop`.
 * E-graph, each with an algebra that satisfies `R` and separates the terms:
-  `tooth_egraph_cong_ignores_op`, `tooth_egraph_rule_rhs_unchecked`, `tooth_egraph_prover_edb`.
+  `egraph_cong_ignoring_op_equates_sum_and_product`, `egraph_unmatched_rule_rhs_equates_unrelated_terms`, `egraph_forged_eq_fact_equates_distinct_leaves`.
 * gfp:
-  * `tooth_gfp_admits_unfounded_eu`: least-fixpoint rules read coinductively accept `E[p U q]` at
+  * `gfp_reading_of_eu_rules_accepts_unfounded_eu`: least-fixpoint rules read coinductively accept `E[p U q]` at
     a `p`-loop.
-  * `tooth_eg_without_successor`.
+  * `eg_without_successor_accepts_deadlock`.
   * `gfp_needed_for_eg`: `EG p` holds and is in the greatest model but not in the least, so the
     lfp descriptor cannot certify it.
 
@@ -176,7 +176,7 @@ statement), a forgery (an honest witness with a false goal, through `prove_zk`, 
 verifier) or an underivability (the builder refuses, and an independent naive evaluator confirms
 the goal is outside the least model).
 
-`horn_tooth_rank_free_descriptor_accepts_unfounded_eu` is the circuit-level tooth. A
+`rank_free_descriptor_accepts_unfounded_eu_rank_bounded_rejects` is the circuit-level counterpart. A
 self-justifying `E[p U q]` witness verifies against the rank-free descriptor and is rejected by
 the real one.
 
@@ -196,8 +196,8 @@ same object `notes/piop-soundness.md`'s `piop_sound` produces, so no conversion 
   pattern's atoms, true under an interpretation, name the pattern's instance.
 * "a post-fixpoint certifies a greatest fixpoint, a ranked derivation a least one" (Fang et al.;
   Fang–Darais): `gfpDescriptor_sound` and `hornDescriptor_sound`. The converse failure is
-  mechanized at both levels: `tooth_gfp_admits_unfounded_eu` in Lean and
-  `horn_tooth_rank_free_descriptor_accepts_unfounded_eu` in the circuit.
+  mechanized at both levels: `gfp_reading_of_eu_rules_accepts_unfounded_eu` in Lean and
+  `rank_free_descriptor_accepts_unfounded_eu_rank_bounded_rejects` in the circuit.
 * Rank range: the lfp descriptor bounds ranks by `2^logRange`, so a derivation deeper than that
   is not provable. That is a completeness limit, not a soundness one (`row_derives` needs only
   that ranks descend).
@@ -227,7 +227,7 @@ same object `notes/piop-soundness.md`'s `piop_sound` produces, so no conversion 
   affected.
 * **Pin binding of gfp circuits.** `NuCtlCertificate::new` checks that the descriptor is rank-free
   but cannot check that the manifest is a ν-program. Least-fixpoint rules read coinductively mean
-  weak until, and the tooth circuit passes both checks, so the constructor is crate-private and
+  weak until, and the `horn_ctl_lfp_rules_rank_free` circuit passes both checks, so the constructor is crate-private and
   only pinned circuits (`nu_fixture`) are offered. A public constructor needs a Rust `nuProgram`
   to compare the manifest against.
 * **A leaner gfp descriptor.** `gfpDescriptor` only drops the bounds. The rank columns, the `rng`
