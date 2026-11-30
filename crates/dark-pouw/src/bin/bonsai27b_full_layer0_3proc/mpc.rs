@@ -237,8 +237,9 @@ pub struct Party {
     /// Inclusive wall time per dealer-free component (`df_mask_bits`, `df_poly_roots`, `df_poly_eval`, `pcg_corr`);
     /// nested components are counted in each (a `pcg_corr` inside `df_mask_bits` adds to both).
     pub comp_ms: std::collections::BTreeMap<&'static str, f64>,
-    /// Dealer-free truncation masks generated in preprocessing, per dealer: 61 bits per mask, and the next unused mask.
-    pub mask_pool: [(Au, usize); 3],
+    /// Dealer-free truncation masks generated in preprocessing, per dealer: 61 bits per mask (empty at the dealer
+    /// itself, whose shares are zeros), the next unused mask, and the number of masks in the pool.
+    pub mask_pool: [(Au, usize, usize); 3],
     /// Masks `trunc_x` consumed per dealer, and how many of them were generated inline (pool empty).
     pub masks_used: [u64; 3],
     pub masks_inline: [u64; 3],
@@ -334,7 +335,7 @@ impl Party {
             rns_stat_dist: 0.0,
             dealt_elements: std::sync::atomic::AtomicU64::new(0),
             comp_ms: std::collections::BTreeMap::new(),
-            mask_pool: [(Au::zeros(0), 0), (Au::zeros(0), 0), (Au::zeros(0), 0)],
+            mask_pool: [(Au::zeros(0), 0, 0), (Au::zeros(0), 0, 0), (Au::zeros(0), 0, 0)],
             masks_used: [0; 3],
             masks_inline: [0; 3],
             stubs: if cfg!(feature = "measure_stubs") {

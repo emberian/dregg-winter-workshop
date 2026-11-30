@@ -928,6 +928,40 @@ impl Mpc3 {
     }
 }
 
+/// A transport with a fixed one-way latency per message, for measuring protocols as they would run between machines:
+/// every message carries its send time, and `recv` busy-waits until `latency` has passed since then (busy, not
+/// `sleep`, so latencies below the timer slack are honoured). Messages sent in the same round overlap, so a round costs
+/// one latency, as on a network. Byte counters of the protocol (in [`PartyCtx`]) see the payload only.
+pub struct DelayChan<C: Chan3> {
+    pub inner: C,
+    pub epoch: std::time::Instant,
+    pub latency: std::time::Duration,
+}
+
+impl<C: Chan3> Chan3 for DelayChan<C> {
+    fn send(&mut self, to: usize, mut msg: Vec<u8>) {
+        msg.extend_from_slice(&(self.epoch.elapsed().as_nanos() as u64).to_le_bytes());
+        self.inner.send(to, msg);
+    }
+    fn recv(&mut self, from: usize) -> Vec<u8> {
+        let mut m = self.inner.recv(from);
+        let k = m.len().checked_sub(8).expect("delayed message without its send time");
+        let sent = u64::from_le_bytes(m[k..].try_into().unwrap());
+        m.truncate(k);
+        let due = std::time::Duration::from_nanos(sent) + self.latency;
+        while self.epoch.elapsed() < due {
+            std::hint::spin_loop();
+        }
+        m
+    }
+}
+
+/// Three in-process channels with a one-way `latency` (one shared epoch).
+pub fn delay_mesh(latency: std::time::Duration) -> [DelayChan<dark_nonlin::dpf_dkg3::MemChan>; 3] {
+    let epoch = std::time::Instant::now();
+    dark_nonlin::dpf_dkg3::mem_mesh().map(|inner| DelayChan { inner, epoch, latency })
+}
+
 /// Reconstruct words from the three parties' shares, checking replicas.
 pub fn reveal(s: &[Vec<RssWord>; 3]) -> Vec<u64> {
     let n = s[0].len();
@@ -1164,6 +1198,34 @@ mod tests {
         // The fault is one batch only; the gate is right again afterwards.
         let got = run_gates(&mut mpc, &xs, &Spec::eq(5));
         assert!(got.iter().all(|g| g == &vec![1]));
+    }
+
+    /// A gate batch over channels with a 2 ms one-way latency takes at least the two rounds' latency, and still computes
+    /// the right outputs (the send times are stripped before the protocol sees a message).
+    #[test]
+    fn delayed_transport_costs_one_latency_per_round() {
+        let mut mpc = Mpc3::new(11);
+        let xs = [3u64, 0, 7];
+        let sh = mpc.share(&xs);
+        let lat = std::time::Duration::from_millis(2);
+        let chans = delay_mesh(lat);
+        let spec = Spec::eq(4);
+        let t0 = std::time::Instant::now();
+        let out: Vec<Vec<Vec<RssWord>>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = mpc.parties.iter_mut().zip(chans).zip(sh).map(|((p, mut ch), x)| {
+                let spec = &spec;
+                sc.spawn(move || {
+                    let items: Vec<(RssWord, &Spec)> = x.iter().map(|w| (*w, spec)).collect();
+                    p.gates.eval_now(&mut p.ctx, &mut ch, &items).unwrap()
+                })
+            }).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(t0.elapsed() >= 2 * lat, "two rounds took {:?}", t0.elapsed());
+        for i in 0..3 {
+            let s: [Vec<RssWord>; 3] = std::array::from_fn(|j| out[j][i].clone());
+            assert_eq!(reveal(&s), vec![(xs[i] == 0) as u64]);
+        }
     }
 
     /// The same mutation on a comparison gate flips results near the threshold.
