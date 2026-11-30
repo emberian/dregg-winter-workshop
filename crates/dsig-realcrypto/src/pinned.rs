@@ -80,15 +80,15 @@ impl Pinned {
             ),
             Pinned::Aes128GcmPtM2N1 => (
                 include_bytes!("../descriptors/aes128_gcm_pt_m2_n1.dsig.cbor"),
-                "978015e5cb5140e977f09cb1abb2233846734e95220c349ed635921f23cd24a5",
+                "93825333615ce9c74ee812815de0d127b4e97e2ba960e3376877697c84d792c1",
             ),
             Pinned::Aes128GcmPtM4N1 => (
                 include_bytes!("../descriptors/aes128_gcm_pt_m4_n1.dsig.cbor"),
-                "2b0f7ae171a96f62b4c4d1a38c0092c29ae43a1f4e5f2bdd96388eb13fbb46c1",
+                "d378677da83373ecb9554b8f1a59f93303db2bb5d3623beddb91354ac891e271",
             ),
             Pinned::Aes128GcmPtM7N4 => (
                 include_bytes!("../descriptors/aes128_gcm_pt_m7_n4.dsig.cbor"),
-                "beb29ae6e8d79289816c88c353a34833e7245331410e5c06d6c0c3f61f3e3b91",
+                "eec9dea7b87544df6efd9a3738520e631e7df4e941fc0263999397861f939095",
             ),
             Pinned::P256Modmul => (
                 include_bytes!("../descriptors/p256_modmul.dsig.cbor"),
