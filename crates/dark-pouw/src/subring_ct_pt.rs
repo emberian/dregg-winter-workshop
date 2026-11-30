@@ -18,7 +18,9 @@ use crate::par::{par_chunks_mut, par_map};
 use crate::proof_freivalds::{signed_operand_digest, weight_digest_i8, Settled, SettledRelation, SettlementMismatch};
 use crate::compact_mlwe::SampleCapExceeded;
 use crate::xof::{ds, BatchCounter, Digest, FieldStream, SeedSource, Ts};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use hfhss_benches::{add_p61, mul_p61, reduce_p61_u128, sub_p61, NegacyclicNtt, C127_DEG, P61};
 
 pub const PRIMES6_PT: [u32; 6] = [251, 241, 239, 233, 229, 227];
@@ -41,6 +43,25 @@ pub const PT6_SINGLE_KEY_ROW_CAP: u64 = 1 << 24;
 /// Not covered: two colluding custodians face one honest share and its `D = 3` noise, so linearisation needs
 /// only `C(2307, 3) = 2^30.9` entries (`2^73.3`), far inside this cap.
 pub const PT6_JOINT_KEY_ROW_CAP: u64 = 1 << 40;
+
+/// The row counter of one secret, shared by every key object holding it. Keygen is a pure function of its
+/// seed, so a key re-derived from the same seed (a restart, a second `keygen_pt6_share` call) holds the same
+/// secret; keying the counter on a digest of the secret, not on the object, keeps the cap per secret within
+/// the process. A count that must survive the process has to be stored with the seed; that is not done here.
+fn row_ledger(label: &[u8], parts: &[&[u64]]) -> Arc<AtomicU64> {
+    static LEDGER: OnceLock<Mutex<HashMap<(Vec<u8>, Digest), Arc<AtomicU64>>>> = OnceLock::new();
+    let mut h = Ts::new(ds::KEYGEN);
+    h.absorb(b"pt6-row-ledger").absorb(label);
+    for part in parts {
+        h.absorb_u64(part.len() as u64);
+        for &v in *part {
+            h.absorb_u64(v);
+        }
+    }
+    let id = h.digest();
+    let mut ledger = LEDGER.get_or_init(Default::default).lock().expect("row ledger poisoned");
+    ledger.entry((label.to_vec(), id)).or_insert_with(|| Arc::new(AtomicU64::new(0))).clone()
+}
 
 fn charge_rows(used: &AtomicU64, requested: u64, cap: u64) -> Result<(), SampleCapExceeded> {
     used.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |u| u.checked_add(requested).filter(|&t| t <= cap))
@@ -182,7 +203,7 @@ pub struct Pt6SecretKey {
     l1_norm: usize,
     batches: BatchCounter,
     /// Ciphertext entries [`SeededPt6ActCt::encrypt`] produced under this key ([`PT6_SINGLE_KEY_ROW_CAP`]).
-    rows_used: AtomicU64,
+    rows_used: Arc<AtomicU64>,
 }
 
 impl Pt6SecretKey {
@@ -217,7 +238,9 @@ pub fn keygen_pt6(ctx: &SubringPt6Ctx, seeds: &SeedSource) -> Pt6SecretKey {
             })
             .collect();
         if l1 <= 1720 {
-            return Pt6SecretKey { s_eval: ctx.eval_ternary(&s), l1_norm: l1, batches: BatchCounter::default(), rows_used: AtomicU64::new(0) };
+            let s_eval = ctx.eval_ternary(&s);
+            let rows_used = row_ledger(b"single", &[&s_eval]);
+            return Pt6SecretKey { s_eval, l1_norm: l1, batches: BatchCounter::default(), rows_used };
         }
     }
     unreachable!()
@@ -394,7 +417,7 @@ pub struct Pt6CustodianKeys {
     shares: [Pt6SecretKey; 3],
     batches: BatchCounter,
     /// Ciphertext entries encrypted under the joint key ([`PT6_JOINT_KEY_ROW_CAP`]).
-    rows_used: AtomicU64,
+    rows_used: Arc<AtomicU64>,
 }
 
 impl Pt6CustodianKeys {
@@ -425,7 +448,9 @@ pub fn keygen_pt6_share(ctx: &SubringPt6Ctx, party: usize, own_seed: &Digest) ->
             })
             .collect();
         if (400..=570).contains(&l1) {
-            return Pt6SecretKey { s_eval: ctx.eval_ternary(&s), l1_norm: l1, batches: BatchCounter::default(), rows_used: AtomicU64::new(0) };
+            let s_eval = ctx.eval_ternary(&s);
+            let rows_used = row_ledger(b"single", &[&s_eval]);
+            return Pt6SecretKey { s_eval, l1_norm: l1, batches: BatchCounter::default(), rows_used };
         }
     }
     unreachable!()
@@ -434,7 +459,9 @@ pub fn keygen_pt6_share(ctx: &SubringPt6Ctx, party: usize, own_seed: &Digest) ->
 /// The three custodians' independent [`keygen_pt6_share`] calls, one seed each (single-process simulation).
 pub fn keygen_pt6_3custodian(ctx: &SubringPt6Ctx, seeds: &SeedSource) -> Pt6CustodianKeys {
     let own = seeds.draw3(b"pt6-3pc/keygen");
-    Pt6CustodianKeys { shares: std::array::from_fn(|p| keygen_pt6_share(ctx, p, &own[p])), batches: BatchCounter::default(), rows_used: AtomicU64::new(0) }
+    let shares: [Pt6SecretKey; 3] = std::array::from_fn(|p| keygen_pt6_share(ctx, p, &own[p]));
+    let rows_used = row_ledger(b"joint", &[&shares[0].s_eval, &shares[1].s_eval, &shares[2].s_eval]);
+    Pt6CustodianKeys { shares, batches: BatchCounter::default(), rows_used }
 }
 
 /// Joint-rounding constants shared by every 3-custodian distributed decryption over `Z_{Q_PT6}`.
@@ -950,7 +977,8 @@ mod tests {
     #[test]
     fn pt6_encryptions_stop_at_the_key_row_cap() {
         let ctx = SubringPt6Ctx::new();
-        let seeds = SeedSource::FixedForBenchmark(b"pt6-row-cap");
+        // fresh secrets: the counters live in the per-secret ledger and this test writes them
+        let seeds = SeedSource::OsEntropy;
         let (b_tok, k) = (3usize, 4usize);
         let req = (b_tok * k) as u64;
         let refused = |cap| SampleCapExceeded { requested_rows: req, rows_used: cap, cap };
@@ -977,6 +1005,40 @@ mod tests {
             assert_eq!((sk.rows_used(), sk.batches_issued()), (PT6_SINGLE_KEY_ROW_CAP, issued));
         }
         assert_eq!(keys.rows_used(), PT6_JOINT_KEY_ROW_CAP);
+    }
+
+    /// Tooth: a key re-derived from the same seed holds the same secret and the same counter, so a copy
+    /// filled to the cap refuses the other copy too, single key, share and joint key alike. Before the
+    /// ledger every keygen call returned a zero counter and the second copy was served.
+    #[test]
+    fn pt6_rederived_keys_share_the_row_counter() {
+        let ctx = SubringPt6Ctx::new();
+        let (b_tok, k) = (2usize, 3usize);
+        let req = (b_tok * k) as u64;
+        let msg = vec![1i8; b_tok * k];
+        let enc = SeedSource::OsEntropy;
+
+        let own = [0x5au8; 32];
+        let (a, b) = (keygen_pt6_share(&ctx, 2, &own), keygen_pt6_share(&ctx, 2, &own));
+        assert_eq!(a.s_eval(), b.s_eval());
+        a.rows_used.store(PT6_SINGLE_KEY_ROW_CAP - req, Ordering::SeqCst);
+        SeededPt6ActCt::encrypt(&ctx, &a, &msg, b_tok, k, &enc).unwrap();
+        assert!(SeededPt6ActCt::encrypt(&ctx, &b, &msg, b_tok, k, &enc).is_err());
+        assert_eq!((a.rows_used(), b.rows_used()), (PT6_SINGLE_KEY_ROW_CAP, PT6_SINGLE_KEY_ROW_CAP));
+
+        let seed = SeedSource::FixedForBenchmark(b"pt6-rederive-single");
+        let (c, d) = (keygen_pt6(&ctx, &seed), keygen_pt6(&ctx, &seed));
+        c.rows_used.store(PT6_SINGLE_KEY_ROW_CAP, Ordering::SeqCst);
+        assert!(SeededPt6ActCt::encrypt(&ctx, &d, &msg, b_tok, k, &enc).is_err());
+
+        let seed = SeedSource::FixedForBenchmark(b"pt6-rederive-joint");
+        let (j1, j2) = (keygen_pt6_3custodian(&ctx, &seed), keygen_pt6_3custodian(&ctx, &seed));
+        j1.rows_used.store(PT6_JOINT_KEY_ROW_CAP, Ordering::SeqCst);
+        let shares = vec![[1i64, 0, -1]; b_tok * k];
+        assert!(SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &j2, &shares, b_tok, k, &enc).is_err());
+        // a different secret has its own counter
+        let other = keygen_pt6_3custodian(&ctx, &SeedSource::FixedForBenchmark(b"pt6-rederive-other"));
+        assert_eq!(other.rows_used(), 0);
     }
 
     /// Each cap against the algebraic attack on the noise its path draws (`D = 3` single key, `D = 5` joint
