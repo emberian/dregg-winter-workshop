@@ -115,7 +115,7 @@ def main (args : List String) : IO UInt32 := do
       failed := true
       IO.eprintln s!"FAIL {path}: {e}"
     | .ok r =>
-      IO.println s!"OK {path} version={r.version} cmds={r.commands} exports={r.exports.length} stack={r.stackSize} terms={r.termCount} types={r.typeCount}"
+      IO.println s!"OK {path} version={r.version} cmds={r.commands} exports={r.exports.length} stack={r.stackSize} terms={r.termCount} types={r.typeCount} cdefsOnly={PanZk.HolMeta.cdefsOnlyB r}"
       if link then
         reports := reports.push (path, r)
       else

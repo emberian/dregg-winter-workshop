@@ -115,9 +115,8 @@ theorem checkText_tdModel {text : String} {r : Report} (h : checkText text = .ok
 
 /-- A theorem that records no type definition holds in the model of
 definitions under every valuation whenever its recorded axioms hold there
-at every instance. The vendored articles contain no `defineTypeOp`, so
-every export of theirs records only constant definitions; that is a fact
-about those texts, not proved here. -/
+at every instance. `checkText_tdModel_cdefsB` discharges the hypothesis on
+the definitions by a computation on the report. -/
 theorem checkText_tdModel_cdefs {text : String} {r : Report} (h : checkText text = .ok r)
     {th : Thm} (hth : th ∈ r.exports) (hcd : ∀ d, d ∈ th.defs → ∃ n rhs, d = .cdef n rhs)
     (B : DBase) (V : NeVar) (hax : Sat (th.axioms.map axSeq) (tdModel B V))
@@ -126,6 +125,33 @@ theorem checkText_tdModel_cdefs {text : String} {r : Report} (h : checkText text
   checkText_tdModel h hth B V hax (fun d hd => by
     obtain ⟨n, rhs, rfl⟩ := hcd d hd
     trivial) φ
+
+/-- Every export of a report records only constant definitions. -/
+def cdefsOnlyB (r : Report) : Bool :=
+  r.exports.all fun th => th.defs.all fun d =>
+    match d with
+    | .cdef .. => true
+    | .tdef .. => false
+
+theorem cdefsOnlyB_sound {r : Report} (h : cdefsOnlyB r = true) {th : Thm}
+    (hth : th ∈ r.exports) : ∀ d, d ∈ th.defs → ∃ n rhs, d = .cdef n rhs := by
+  intro d hd
+  simp only [cdefsOnlyB, List.all_eq_true] at h
+  have := h th hth d hd
+  cases d with
+  | cdef n rhs => exact ⟨n, rhs, rfl⟩
+  | tdef => simp at this
+
+/-- For an article whose report passes `cdefsOnlyB`, every export holds in
+the model of definitions under every valuation whenever its recorded
+axioms hold there at every instance. `panzk-art` runs the check; all eight
+vendored articles pass it. -/
+theorem checkText_tdModel_cdefsB {text : String} {r : Report} (h : checkText text = .ok r)
+    (hc : cdefsOnlyB r = true) {th : Thm} (hth : th ∈ r.exports) (B : DBase) (V : NeVar)
+    (hax : Sat (th.axioms.map axSeq) (tdModel B V))
+    (φ : (n : OTName) → (ty : HolType) → semTy (tdModel B V).var (tdModel B V).op ty) :
+    SeqTrue ((tdModel B V).setFvar φ) (th.hyps.map eraseTm) (eraseTm th.concl) :=
+  checkText_tdModel_cdefs h hth (cdefsOnlyB_sound hc hth) B V hax φ
 
 /-- An exported theorem that records neither axioms nor type definitions
 holds in the model of definitions over any base, under every valuation. -/
