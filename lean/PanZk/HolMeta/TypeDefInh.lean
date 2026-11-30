@@ -94,7 +94,10 @@ theorem sat_defOk (B : DBase) (V : NeVar) {s : Store} (hs : StoreOk s) {d : DefT
 definitions under every valuation, whenever the axioms it records hold
 there at every instance. No inhabitedness is assumed: each type definition
 carries its existence theorem, whose axioms are among the theorem's
-(`ThmOk.cover`). -/
+(`ThmOk.cover`). If an article takes the existence theorem `|- p w` itself
+as an axiom, that axiom is among the recorded ones, so then the hypothesis
+assumes it; inhabitedness is discharged exactly as far as the article
+derives it. -/
 theorem checkText_tdModel_axs {text : String} {r : Report} (h : checkText text = .ok r)
     {th : Thm} (hth : th ∈ r.exports) (B : DBase) (V : NeVar)
     (hax : Sat (th.axioms.map axSeq) (tdModel B V))
