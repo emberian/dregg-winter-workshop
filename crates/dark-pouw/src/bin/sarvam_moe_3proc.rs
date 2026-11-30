@@ -423,4 +423,5 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "sarvam_moe_3proc/tests.rs"]
 mod tests;
