@@ -237,13 +237,20 @@ reveals `m_r = sum_j a_{r,j} X_j + b_r` over the six 128-bit blocks `X_j`.
   committed wires, checked as a late claim. `tests/vole_link.rs`: the revealed MACs are those of
   the assertion's own key and digest, and the MACs of another key, of a digest one bit off, one
   bit off in any repetition, or under another external commitment are rejected.
-* The `F_p` side, not built. With `p256-descriptor`: variant A of the P-256 descriptor (512 rows,
-  `p256EcdsaA_sound`) reads `x`, `y` once from the `key` table and `e` once from `fin` as committed
-  limbs, behind a generator option, and exposes a hook to add tables. The link table goes in
-  `lean/Dsig/Emit/P256/Link.lean`: the 768 bits tied to the limbs, 384 mask bits, and per MAC bit
-  a running sum `S = sum_k M_k(a) x_k + b = 2 q + m` with `q` of 10 bits. It needs public columns
-  fixed after the commitment in `dsig-piop`'s hiding mode (`zk.rs`, unowned). Variant B' needs
-  the key public and so does not fit a zero-knowledge proof.
+* The `F_p` side, built standalone (dsig-v2 `lean/Dsig/Emit/P256/Link.lean`, `link_sound`; Rust
+  witness and tests in `dsig-realcrypto`). dsig-v2's descriptors can now bind columns after a
+  challenge (`second_phase`, `piop_sound_phase2`, a two-phase hiding prover and verifier). The link
+  is one eval check per repetition, the integer identity `sum_j A_{r,j} X_j + B_r - M_r - g T_r -
+  2 Q_r = 0` with `g = Z^128 + Z^7 + Z^2 + Z + 1`, checked by the prover's weighted sumcheck so the
+  products are never committed; `x` is one committed bit column of 768, tied to the committed
+  byte limbs of `qx ‖ qy ‖ e` by a second eval check. `link_sound`: a satisfying witness reveals
+  exactly the MAC of the blocks the limbs spell. 5,632 committed cells at both one and three
+  repetitions; as a separate hiding proof about 560 KB, almost all of it its two openings. Open:
+  composing it into variant A's proof at the limb equality (it must share A's openings to cost
+  little; `p256-descriptor`'s committed-key option and hook have not landed), and the hiding
+  verifier's Lean model, which still refuses eval checks, so the hiding-mode soundness of the link
+  is shown by the Rust tests only. Variant B' needs the key public and so does not fit a
+  zero-knowledge proof.
 
 The other route, everything on the hiding spine, needs a zero-knowledge prime-field coprocessor
 (`prove_zk` with deferred columns and zero-knowledge BitZ bridges) instead of the link.
