@@ -73,11 +73,13 @@ fn malformed_opening_aborts_every_party_without_hanging() {
                         let p = dark_ram::scan::AccessPrep { t: t0, ..p.clone() };
                         ram.read_batch(&mut ctx, &mut ch, &[ix.word(t)], &[p]).map(|_| ())
                     });
-                    r
+                    // Keep this endpoint open until every party is done (a peer may still send an abort marker).
+                    (r, ch)
                 })
             })
             .collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
+        let done: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        done.into_iter().map(|(r, _ch)| r).collect()
     });
     // Party 0 received the cut message; party 1 then reads party 0's abort marker.
     assert!(results[0][0].is_err() && results[1][0].is_err(), "{results:?}");

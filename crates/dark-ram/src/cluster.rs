@@ -101,8 +101,22 @@ impl Cluster {
         let chans = mem_mesh();
         let f = &f;
         std::thread::scope(|sc| {
-            let hs: Vec<_> = self.parties.iter_mut().zip(chans).zip(inputs).map(|((p, mut ch), inp)| sc.spawn(move || f(p, &mut ch, inp))).collect();
-            let mut it = hs.into_iter().map(|h| h.join().expect("party thread panicked"));
+            // Each thread hands its channel back, so no endpoint closes while a peer may still send to it (an abort
+            // marker after this party has finished); the channels are dropped once all three have returned.
+            let hs: Vec<_> = self
+                .parties
+                .iter_mut()
+                .zip(chans)
+                .zip(inputs)
+                .map(|((p, mut ch), inp)| {
+                    sc.spawn(move || {
+                        let r = f(p, &mut ch, inp);
+                        (r, ch)
+                    })
+                })
+                .collect();
+            let done: Vec<(R, MemChan)> = hs.into_iter().map(|h| h.join().expect("party thread panicked")).collect();
+            let mut it = done.into_iter().map(|(r, _ch)| r);
             [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()]
         })
     }
