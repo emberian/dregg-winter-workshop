@@ -195,6 +195,8 @@ pub struct Party {
     pub tamper: Option<String>,
     /// Malicious-custodian suite: wait for the peers' MAC-check digests and send them back (a rushing custodian).
     pub echo_digests: bool,
+    /// Malicious-custodian suite (`bias_and_hide`): shift to add to this custodian's share of the next carry-check opening.
+    pub hide_shift: Option<u64>,
     tamper_fired: bool,
 }
 
@@ -234,6 +236,7 @@ impl Party {
             tamper: None,
             tamper_fired: false,
             echo_digests: false,
+            hide_shift: None,
         }
     }
 

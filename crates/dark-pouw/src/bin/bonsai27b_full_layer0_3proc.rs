@@ -499,7 +499,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         ("gdn_open", 1, "mac", "wrong share of F_t = delta_t - B_t in the forward substitution"),
         ("trunc_open", 1, "mac", "wrong share of z = x + u in a field-linear truncation"),
         ("trunc_dealer", 1, "dual", "truncation dealer deals wrong floor parts with consistent MACs"),
-        ("pc_open", 1, "mac", "wrong share of e = x - alpha in a polynomial (carry or range) check"),
+        ("bias_and_hide", 0, "mac", "first truncation dealer biases its floors by 2, then as lead evaluator of the carry check shifts its share of e by 2 so the cube residual vanishes"),
         ("spline_open", 1, "mac", "wrong share of z = t + u in a spline opening"),
         ("spline_dealer", 1, "dual", "spline dealer scales the payload's constant term by 2^20 (consistent MAC half)"),
         ("spline_eval", 1, "mac", "evaluator adds an error to its spline output share"),
