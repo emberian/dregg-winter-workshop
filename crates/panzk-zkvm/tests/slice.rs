@@ -309,3 +309,15 @@ fn tooth_tampered_opening() {
         assert_eq!(rejected_by(system.verify(&stmt, &proof)), "opening");
     }
 }
+
+/// The lowered gate table (`PanZk.Zkvm.GatesXorAnd.lower`, what the XOR-AND backend checks)
+/// computes the gate table's wires, on every gate, for every embedded size.
+#[test]
+fn the_lowered_table_computes_the_gates_wires() {
+    for k in [4, 8, 16] {
+        let (gates, stmt, msg) = setup_k(k, Backend::Fp);
+        let (lowered, _, _) = setup_k(k, Backend::XorAnd);
+        let input = gates.input_words(&stmt, &gates.trace(&msg).unwrap());
+        assert_eq!(gates.wires(&input), lowered.wires(&input), "k = {k}");
+    }
+}

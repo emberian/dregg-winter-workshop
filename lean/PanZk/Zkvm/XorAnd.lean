@@ -317,4 +317,20 @@ theorem Denotes.add {x y : Word} {u v : UInt32} :
   have := hl hx hy (by simp [hz0, hx 0 (by decide), hy 0 (by decide)]) i (Nat.zero_le _) hi
   simpa using this
 
+/-! ## Text
+
+The format `crates/panzk-xorand` parses: a header `xorand inputs I rows R outputs O`, one line
+`OUT | C W... | C W... | C W...` per row (each form its constant bit, then its wires), and one
+line per output form. -/
+
+def renderLin (l : Lin) : String :=
+  String.intercalate " " ((if l.c then "1" else "0") :: l.ws.map toString)
+
+def renderRow (r : Row) : String :=
+  s!"{r.out} | {renderLin r.a} | {renderLin r.b} | {renderLin r.c}"
+
+def renderCircuit (C : Circuit) : String :=
+  let header := s!"xorand inputs {C.inputs} rows {C.rows.length} outputs {C.outputs.length}"
+  String.intercalate "\n" (header :: C.rows.map renderRow ++ C.outputs.map renderLin) ++ "\n"
+
 end PanZk.Zkvm.XorAnd
