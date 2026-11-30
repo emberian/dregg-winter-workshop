@@ -53,6 +53,9 @@ pub fn verify_deferring(
     t: &mut Transcript,
 ) -> Result<Claims, VerifyError> {
     let desc = public.descriptor();
+    if desc.second_phase().is_some() {
+        return Err(VerifyError::PublicInputs(WitnessError::SecondPhase));
+    }
     if !protocol::deferred_ok(desc, deferred) {
         return Err(VerifyError::PublicInputs(WitnessError::Deferred));
     }

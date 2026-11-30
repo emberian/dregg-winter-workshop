@@ -28,6 +28,12 @@ committed columns `C^` (`ColClaim`), on the Libra mask of each slot (`LibraClaim
 base-field limb of each term's `psi^` (`PsiClaim`); `combine` is `Σ_l limb_l v_l` with `limb l`
 the `l`-th basis element of the field over `F_p` (`X^l` in `Ext5`).
 
+A descriptor with a second phase (`Dsig.Ir.SecondPhase`) has, between the batch commitment and
+`alpha`: the external bytes (a commitment the caller binds, received like one), the second-phase
+challenge `c`, the second-phase public columns `pub2 c` (computed by the verifier, absorbed, never
+received), and the commitment to the second-phase committed columns. Every later step reads the
+public columns `phaseMerge d pub (pub2 c)`.
+
 Scope: descriptors without eval checks. On a descriptor with eval checks Rust's channel check has
 more terms and draws (`eval_channel_weights`); the model refuses it with `.unmodelled`. The WHIR
 schedule lookup (`whir_plan`, a `Shape` error for sizes without a shipped schedule) and the
@@ -35,6 +41,7 @@ openings are the commitment scheme's and are not modelled. As in `PiopVerifier`,
 total where the Rust is not on descriptors `validateDescriptor` rejects.
 -/
 import Dsig.Piop.PiopVerifier
+import Dsig.Ir.SecondPhase
 
 namespace Dsig.Piop.ZkVerifier
 
@@ -54,12 +61,13 @@ inductive ZErr where
 
 /-- A source of prover messages and challenges. `recv σ label n` delivers a list of `n` field
 elements (`label` is its transcript label), `count σ n` a list length the verifier expects to be
-`n`, `blob σ label` a commitment. -/
+`n`, `blob σ label` a commitment, `pubs σ label cols` binds public columns the verifier computed. -/
 structure ZChan (F σ : Type) where
   recv : σ → List UInt8 → Nat → Except ZErr (List F × σ)
   count : σ → Nat → Except ZErr σ
   blob : σ → List UInt8 → Except ZErr σ
   draw : σ → Except ZErr (F × σ)
+  pubs : σ → List UInt8 → List (List Fp61) → Except ZErr σ
 
 /-- The interactive channel: message `k` is `P pre k` and must have the length the verifier
 expects; challenges are read off the tuple. -/
@@ -72,6 +80,7 @@ def zInteractive {F : Type} (P : List F → Nat → List F) : ZChan F (ISt F) wh
   draw s := match s.rest with
     | r :: rs => .ok (r, { s with pre := s.pre ++ [r], rest := rs })
     | [] => .error (.parse "challenges")
+  pubs s _ _ := .ok s
 
 /-- A claim on committed column `column` of table `table`: `C^` has `value` at `point`. -/
 structure ColClaim (F : Type) where
@@ -115,6 +124,22 @@ def labelInvCol : List UInt8 := "dsig-piop/zk/inv-col-evals".toUTF8.toList
 def labelInvPsi : List UInt8 := "dsig-piop/zk/inv-psi-evals".toUTF8.toList
 def labelBusCol : List UInt8 := "dsig-piop/zk/bus-col-evals".toUTF8.toList
 def labelBusPsi : List UInt8 := "dsig-piop/zk/bus-psi-evals".toUTF8.toList
+def labelPhase2External : List UInt8 := "dsig-piop/zk/phase2-external".toUTF8.toList
+def labelPhase2Public : List UInt8 := "dsig-piop/zk/phase2-public".toUTF8.toList
+def labelPhase2Commit : List UInt8 := "dsig-piop/zk/phase2-commit".toUTF8.toList
+
+/-- The second-phase columns of kind `pred`, in the descriptor's (table, column) order. -/
+def secondColumns (d : CanonicalDescriptor) (pred : EmitColumn → Bool) : List (EmitTable × EmitColumn) :=
+  match d.secondPhase with
+  | none => []
+  | some sp => sp.columns.filterMap (fun (tn, cn) => do
+      let t ← findTable d tn
+      let c ← findColumn t cn
+      if pred c then some (t, c) else none)
+
+/-- The rows of every second-phase public column of `pub`, as `absorb_second_public` absorbs them. -/
+def secondPublicRows (d : CanonicalDescriptor) (pub : TableAssignment) : List (List Fp61) :=
+  (secondColumns d isPubCol).map (fun (t, c) => (List.range (2 ^ t.logRows)).map (pub t.name c.name))
 
 /-- `power_mask_degree`'s `ell`: the least `ell` with `2^ell > rawDeg`. -/
 def ellOf (rawDeg : Nat) : Nat := Nat.log2 (rawDeg + 1).nextPowerOfTwo
@@ -289,10 +314,29 @@ def channelZ (d : CanonicalDescriptor) (pub : TableAssignment) (slot0 : Nat) (s 
 def zcRounds (d : CanonicalDescriptor) : Nat := ((zcTables d).map (mOf d)).sum
 def invRounds (d : CanonicalDescriptor) : Nat := ((gkrTables d).map (mOf d)).sum
 
-/-- **`verify_zk` up to its openings.** On success, the claims left for the commitment scheme. -/
-def verifyZk (d : CanonicalDescriptor) (pub : TableAssignment) (s : σ) : Except ZErr (ZClaims F) := do
+/-- The second phase, after the batch commitment: the external bytes, the challenge `c`, the
+public columns at `c`, the second-phase commitment. Returns the public columns of every later
+step. -/
+def phase2Z (d : CanonicalDescriptor) (pub : TableAssignment) (pub2 : F → TableAssignment) (s : σ) :
+    Except ZErr (TableAssignment × σ) :=
+  match d.secondPhase with
+  | none => .ok (pub, s)
+  | some _ => do
+    let s ← ch.blob s labelPhase2External
+    let (c, s) ← ch.draw s
+    let pubC := phaseMerge d pub (pub2 c)
+    let s ← ch.pubs s labelPhase2Public (secondPublicRows d pubC)
+    let s ← if (secondColumns d isCommittedCol).isEmpty then pure s else ch.blob s labelPhase2Commit
+    .ok (pubC, s)
+
+/-- **`verify_zk` up to its openings.** On success, the claims left for the commitment scheme.
+`pub2` is the verifier's second-phase public columns as a function of the challenge (unused
+without a second phase). -/
+def verifyZk (d : CanonicalDescriptor) (pub : TableAssignment) (pub2 : F → TableAssignment) (s : σ) :
+    Except ZErr (ZClaims F) := do
   if !d.evalChecks.isEmpty then throw (.unmodelled "eval checks")
   let s ← ch.blob s labelBatch
+  let (pub, s) ← phase2Z ch d pub pub2 s
   let (alpha, s) ← ch.draw s
   let (beta, s) ← ch.draw s
   let bp := powers beta (maxArity d)

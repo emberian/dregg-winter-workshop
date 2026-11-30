@@ -40,6 +40,19 @@
 //!    (enforcing both `q(x) != 0` and exact inversion), and runs **one** Libra-masked global
 //!    sumcheck over `{0,1}^(n_max + 2)` across all fractional channels simultaneously, revealing
 //!    zero per-table sums and zero intermediate GKR tree layers.
+//! 4. **Second phase** (a descriptor with a [`crate::ir::SecondPhase`]): after the batch
+//!    commitment, which holds only the first-phase committed columns, the transcript absorbs bytes
+//!    the caller supplies (another proof's commitment), draws the second-phase challenge `c`,
+//!    absorbs the second-phase public columns (the verifier's caller computes them from `c`; they
+//!    are never read from the proof) and a second hiding commitment to the second-phase committed
+//!    columns, blinded like the batch. Everything from `(alpha, beta)` on then runs over all
+//!    columns, and the second commitment is opened by its own WHIR proof. The prover is resumable
+//!    ([`commit_zk`], [`ZkCommitted::draw_phase2`], [`ZkPhase2::finish`]); the verifier is
+//!    [`verify_zk2_closed`]. A descriptor without a second phase gives the same bytes and
+//!    transcript as before second phases existed. The interactive statement is
+//!    `Dsig.Piop.Verifier.piop_sound_phase2` (for the plain PIOP's run structure: first-phase
+//!    columns fixed before `c`, second-phase ones any function of it); the transcript order is the
+//!    Lean model's (`Dsig.Piop.ZkVerifier.phase2Z`), checked by the differential KAT.
 
 use dsig_field::libra::{self, LIMB_SLOT_VARS, LibraRounds, LimbMaskBank, limb_mask_opening_point, power_mask_degree};
 use dsig_field::rng::XofRng;
@@ -51,7 +64,7 @@ use dsig_whir::{Commitment as WhirCommitment, WhirError, WhirParams, WhirProof, 
 use crate::ir::ColumnKind;
 use crate::oracle::KeccakObligation;
 use crate::protocol::{self, Schedule};
-use crate::witness::{PublicInputs, Witness, WitnessError};
+use crate::witness::{Phase2Public, PublicInputs, Witness, WitnessError};
 
 const MIN_WHIR_VARS: usize = 10;
 
@@ -67,6 +80,10 @@ pub enum ZkVerifyError {
     /// The proof verified but leaves Keccak relations that the closed verifier cannot check
     /// ([`verify_zk_closed`]); use [`verify_zk_open`] and discharge them.
     UndischargedKeccak { count: usize },
+    /// The descriptor has a second phase and the entry point has none, or the other way round:
+    /// a descriptor with a [`crate::ir::SecondPhase`] is verified by [`verify_zk2_closed`] or
+    /// [`verify_zk2_open`].
+    SecondPhase,
 }
 
 /// The Keccak-f relations a verified hiding-mode proof leaves to the caller: [`verify_zk`]
@@ -114,10 +131,47 @@ pub fn verify_zk_closed(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Tran
     }
 }
 
+/// The caller's side of the second phase: given the challenge the verifier drew, assign every
+/// second-phase public column (and nothing else) of the [`Phase2Public`].
+pub type Phase2Values<'a, 'd> = &'a mut dyn FnMut(Ext5, &mut Phase2Public<'d>) -> Result<(), WitnessError>;
+
+/// [`verify_zk_closed`] for a descriptor with a second phase. `public` holds the first-phase
+/// public columns. The verifier binds them, absorbs the batch commitment and `external` (the
+/// same bytes the prover gave [`ZkCommitted::draw_phase2`]), draws the second-phase challenge
+/// and hands it to `phase2_public`, which assigns the second-phase public columns as functions
+/// of it; they are never read from the proof. Then it absorbs them and the second-phase
+/// commitment and checks the rest of the proof over all columns.
+pub fn verify_zk2_closed<'d>(
+    public: &PublicInputs<'d>,
+    proof: &ZkPiopProof,
+    external: &[u8],
+    phase2_public: impl FnOnce(Ext5, &mut Phase2Public<'d>) -> Result<(), WitnessError>,
+    t: &mut Transcript,
+) -> Result<(), ZkVerifyError> {
+    let pending = verify_zk2_open(public, proof, external, phase2_public, t)?;
+    match pending.into_obligations().len() {
+        0 => Ok(()),
+        count => Err(ZkVerifyError::UndischargedKeccak { count }),
+    }
+}
+
+/// [`verify_zk2_closed`] returning the Keccak obligations as a [`KeccakPending`].
+pub fn verify_zk2_open<'d>(
+    public: &PublicInputs<'d>,
+    proof: &ZkPiopProof,
+    external: &[u8],
+    phase2_public: impl FnOnce(Ext5, &mut Phase2Public<'d>) -> Result<(), WitnessError>,
+    t: &mut Transcript,
+) -> Result<KeccakPending, ZkVerifyError> {
+    let mut once = Some(phase2_public);
+    let mut values = |c: Ext5, p: &mut Phase2Public<'d>| once.take().expect("the challenge is drawn once")(c, p);
+    verify_zk(public, proof, Some((external, &mut values)), t).map(|obligations| KeccakPending { obligations })
+}
+
 /// [`verify_zk`] returning the Keccak obligations as a [`KeccakPending`] the caller must
 /// discharge.
 pub fn verify_zk_open(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<KeccakPending, ZkVerifyError> {
-    verify_zk(public, proof, t).map(|obligations| KeccakPending { obligations })
+    verify_zk(public, proof, None, t).map(|obligations| KeccakPending { obligations })
 }
 
 #[derive(Clone, Debug)]
@@ -161,6 +215,20 @@ pub struct ZkPiopProof {
     /// The Libra block's first cell, sent only when the batch has no other claim to open.
     pub anchor_eval: Option<Ext5>,
     pub whir: WhirOpenings,
+    /// The second-phase commitment and its opening, present exactly when the descriptor has a
+    /// second-phase committed column. Serialized after everything else, so a proof without it
+    /// has the bytes it had before second phases existed.
+    pub phase2: Option<Phase2Opening>,
+}
+
+/// The commitment to the second-phase committed columns (absorbed after the second-phase
+/// challenge) and its WHIR opening.
+#[derive(Clone, Debug)]
+pub struct Phase2Opening {
+    pub commit: WhirCommitment,
+    /// The first blinding cell of the first block, sent only when there is no other claim.
+    pub anchor_eval: Option<Ext5>,
+    pub proof: WhirProof,
 }
 
 /// The WHIR openings of the batch and `psi` commitments ([`whir_plan`] decides which form a
@@ -313,6 +381,17 @@ impl ZkPiopProof {
                 out.extend_from_slice(&b);
             }
         }
+        if let Some(p2) = &self.phase2 {
+            put_comm(&mut out, &p2.commit);
+            match &p2.anchor_eval {
+                Some(v) => {
+                    out.push(1);
+                    out.extend_from_slice(&v.to_bytes());
+                }
+                None => out.push(0),
+            }
+            put_whir(&mut out, &p2.proof);
+        }
         out
     }
 
@@ -356,10 +435,17 @@ impl ZkPiopProof {
             let psi = if r.flag()? { Some(r.whir()?) } else { None };
             WhirOpenings::Separate { batch, psi }
         };
+        let phase2 = if r.0.is_empty() {
+            None
+        } else {
+            let commit = r.commitment()?;
+            let anchor_eval = if r.flag()? { Some(r.ext()?) } else { None };
+            Some(Phase2Opening { commit, anchor_eval, proof: r.whir()? })
+        };
         if !r.0.is_empty() {
             return Err(ZkVerifyError::Whir(WhirError::Encoding));
         }
-        Ok(Self { batch_commit, psi_commit, zerochecks, inv_checks, channel_check, anchor_eval, whir })
+        Ok(Self { batch_commit, psi_commit, zerochecks, inv_checks, channel_check, anchor_eval, whir, phase2 })
     }
 }
 
@@ -480,7 +566,7 @@ impl BatchLayout {
         Self { vars, blocks }
     }
 
-    /// One block per committed column of the descriptor, then the Libra masks of
+    /// One block per first-phase committed column of the descriptor, then the Libra masks of
     /// `total_sc_rounds` slots; with, per table and column, the column's block.
     fn for_descriptor(desc: &crate::ir::PiopDescriptor, total_sc_rounds: usize) -> (Self, Vec<Vec<Option<usize>>>) {
         let mut widths = Vec::new();
@@ -492,7 +578,7 @@ impl BatchLayout {
                     .columns()
                     .iter()
                     .map(|c| {
-                        (c.kind() == ColumnKind::Committed).then(|| {
+                        (c.kind() == ColumnKind::Committed && !c.second_phase()).then(|| {
                             widths.push(table.log_rows() + 2);
                             widths.len() - 1
                         })
@@ -566,21 +652,113 @@ fn batched_claims(
     (claims, anchor)
 }
 
-/// The blinded columns `C_hat` of every table: committed columns are their blocks of the batch,
-/// the others are `C_hat(x, 0, 0) = raw(x)` and zero on the three blinding
-/// copies.
+/// Where each committed column's blinded extension is: its block of the batch (first phase) or of
+/// the second-phase commitment, per table and column.
+struct Blocks {
+    batch: Vec<Vec<Option<usize>>>,
+    late: Vec<Vec<Option<usize>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block {
+    Batch(usize),
+    Late(usize),
+}
+
+impl Blocks {
+    fn of(&self, ti: usize, ci: usize) -> Option<Block> {
+        self.batch[ti][ci].map(Block::Batch).or(self.late[ti][ci].map(Block::Late))
+    }
+}
+
+/// The claims on committed columns, per block of the batch and of the second-phase commitment.
+struct ColClaims {
+    batch: Vec<Vec<(Vec<Ext5>, Ext5)>>,
+    late: Vec<Vec<(Vec<Ext5>, Ext5)>>,
+}
+
+impl ColClaims {
+    fn new(batch: &BatchLayout, late: Option<&BatchLayout>) -> Self {
+        Self { batch: vec![Vec::new(); batch.blocks.len() - 1], late: vec![Vec::new(); late.map_or(0, |l| l.blocks.len())] }
+    }
+
+    fn push(&mut self, b: Block, pt: Vec<Ext5>, v: Ext5) {
+        match b {
+            Block::Batch(b) => self.batch[b].push((pt, v)),
+            Block::Late(b) => self.late[b].push((pt, v)),
+        }
+    }
+}
+
+/// The second-phase commitment's layout: one block of `log_rows + 2` variables per second-phase
+/// committed column, in table and column order, packed like [`BatchLayout`]. `None` when the
+/// second phase has no committed column.
+fn late_layout(desc: &crate::ir::PiopDescriptor) -> Option<BatchLayout> {
+    let widths: Vec<usize> = late_columns(desc).map(|(ti, _)| desc.tables()[ti].log_rows() + 2).collect();
+    (!widths.is_empty()).then(|| BatchLayout::new(&widths))
+}
+
+/// The second-phase committed columns, in table and column order.
+fn late_columns(desc: &crate::ir::PiopDescriptor) -> impl Iterator<Item = (usize, usize)> + '_ {
+    desc.second_phase()
+        .into_iter()
+        .flat_map(|sp| sp.columns().iter().copied())
+        .filter(|&(ti, ci)| desc.tables()[ti].columns()[ci].kind() == ColumnKind::Committed)
+}
+
+/// Per table and column, the second-phase committed column's block of [`late_layout`].
+fn late_blocks(desc: &crate::ir::PiopDescriptor) -> Vec<Vec<Option<usize>>> {
+    let mut out: Vec<Vec<Option<usize>>> = desc.tables().iter().map(|t| vec![None; t.columns().len()]).collect();
+    for (b, (ti, ci)) in late_columns(desc).enumerate() {
+        out[ti][ci] = Some(b);
+    }
+    out
+}
+
+/// The claims of the second-phase opening, mapped onto its layout. With none, the opening needs
+/// one: the returned anchor is the point and cell index of block 0's first blinding cell
+/// (`x = 0, z_0 = 1, z_1 = 0`), a uniform value the caller opens.
+fn late_claims(layout: &BatchLayout, #[cfg_attr(not(test), allow(unused_mut))] mut per_block: Vec<Vec<(Vec<Ext5>, Ext5)>>) -> (Vec<(Vec<Ext5>, Ext5)>, Option<(Vec<Ext5>, usize)>) {
+    #[cfg(test)]
+    if let Some(b) = teeth::DROP_LATE_BLOCK.get() {
+        per_block[b].clear();
+    }
+    let claims: Vec<(Vec<Ext5>, Ext5)> = per_block
+        .into_iter()
+        .enumerate()
+        .flat_map(|(b, cs)| cs.into_iter().map(move |(z, v)| (layout.point(b, &z), v)))
+        .collect();
+    let anchor = claims.is_empty().then(|| {
+        let w = layout.blocks[0].0;
+        let mut z = vec![Ext5::ZERO; w];
+        z[w - 2] = Ext5::ONE;
+        (layout.point(0, &z), layout.range(0).start + (1 << (w - 2)))
+    });
+    (claims, anchor)
+}
+
+/// The blinded columns `C_hat` of every table: committed columns are their blocks of the batch or
+/// of the second-phase commitment, the others are `C_hat(x, 0, 0) = raw(x)` and zero on the three
+/// blinding copies.
 struct ColumnHats<'a> {
     batch: &'a [Fp],
     layout: &'a BatchLayout,
-    /// Per table and column, the committed column's block.
-    col_block: &'a [Vec<Option<usize>>],
+    /// The second-phase stack and its layout.
+    late: Option<(&'a [Fp], &'a BatchLayout)>,
+    blocks: &'a Blocks,
     raw: &'a [Vec<Vec<Fp>>],
 }
 
 impl ColumnHats<'_> {
     /// The `4 rows` cells of committed column `ci` of table `ti`.
     fn committed(&self, ti: usize, ci: usize) -> Option<&[Fp]> {
-        Some(&self.batch[self.layout.range(self.col_block[ti][ci]?)])
+        match self.blocks.of(ti, ci)? {
+            Block::Batch(b) => Some(&self.batch[self.layout.range(b)]),
+            Block::Late(b) => {
+                let (stack, layout) = self.late.expect("a second-phase block has a second-phase stack");
+                Some(&stack[layout.range(b)])
+            }
+        }
     }
 
     /// `C_hat[i]` for `i < 4 rows`.
@@ -920,12 +1098,232 @@ pub fn prove_zk_os(
 }
 
 /// Produce a hiding-mode proof (`Libra` + column blinding + hiding `dsig-whir`) for `witness`.
+/// A descriptor with a second phase is refused ([`WitnessError::SecondPhase`]): it is proved by
+/// [`commit_zk`], [`ZkCommitted::draw_phase2`] and [`ZkPhase2::finish`].
 pub fn prove_zk(
     witness: &Witness,
     rng: &mut XofRng,
     t: &mut Transcript,
 ) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
     witness.check()?;
+    if witness.descriptor().second_phase().is_some() {
+        return Err(WitnessError::SecondPhase);
+    }
+    let committed = zk_commit(witness, rng, t)?;
+    zk_finish(committed, None, witness.columns(), rng, t)
+}
+
+/// Commit the first phase of a two-phase hiding-mode proof: bind the statement (the first-phase
+/// public columns), commit every first-phase committed column and the Libra masks, and absorb
+/// the commitment. The second-phase columns of `witness` are not read and need not be set.
+/// Only for a descriptor with a second phase ([`WitnessError::SecondPhase`] otherwise).
+pub fn commit_zk<'d>(witness: &Witness<'d>, rng: &mut XofRng, t: &mut Transcript) -> Result<ZkCommitted<'d>, WitnessError> {
+    witness.check_first_phase()?;
+    if witness.descriptor().second_phase().is_none() {
+        return Err(WitnessError::SecondPhase);
+    }
+    zk_commit(witness, rng, t)
+}
+
+/// A hiding-mode proof whose first-phase commitment is made and absorbed ([`commit_zk`]).
+pub struct ZkCommitted<'d> {
+    desc: &'d crate::ir::PiopDescriptor,
+    plan: Schedule,
+    layout: BatchLayout,
+    blocks: Blocks,
+    batch: Vec<Fp>,
+    pool: LibraPool,
+    psi_lay: Option<BatchLayout>,
+    whir_plan: WhirPlan,
+    batch_commit: WhirCommitment,
+    batch_state: dsig_whir::ProverState,
+    public_digest: [u8; 32],
+}
+
+/// A two-phase hiding-mode proof after its second-phase challenge ([`ZkCommitted::draw_phase2`]).
+pub struct ZkPhase2<'d> {
+    committed: ZkCommitted<'d>,
+    challenge: Ext5,
+    /// The transcript before the external bytes, and the bytes, for the test that commits the
+    /// second phase before the challenge.
+    #[cfg(test)]
+    rewind: Option<(Transcript, Vec<u8>)>,
+}
+
+impl<'d> ZkCommitted<'d> {
+    /// The first-phase commitment (absorbed already).
+    pub fn batch_commitment(&self) -> &WhirCommitment {
+        &self.batch_commit
+    }
+
+    /// Absorb `external` (bytes the caller has bound elsewhere before this point, such as another
+    /// proof's commitment) and draw the second-phase challenge. The second-phase columns are
+    /// set on the witness after this, as functions of [`ZkPhase2::challenge`].
+    pub fn draw_phase2(self, external: &[u8], t: &mut Transcript) -> ZkPhase2<'d> {
+        #[cfg(test)]
+        let rewind = teeth::PHASE2_COMMIT_FIRST.get().then(|| (t.clone(), external.to_vec()));
+        let challenge = draw_phase2_challenge(external, t);
+        ZkPhase2 {
+            committed: self,
+            challenge,
+            #[cfg(test)]
+            rewind,
+        }
+    }
+}
+
+impl<'d> ZkPhase2<'d> {
+    /// The second-phase challenge.
+    pub fn challenge(&self) -> Ext5 {
+        self.challenge
+    }
+
+    /// Finish the proof: `witness` must hold the same first-phase columns as at [`commit_zk`]
+    /// ([`WitnessError::FirstPhaseChanged`] otherwise) and every second-phase column. Absorbs the
+    /// second-phase public columns, commits the second-phase committed columns (blinded like the
+    /// first phase's), absorbs that commitment, and runs the rest of the protocol over all columns.
+    pub fn finish(
+        self,
+        witness: &Witness<'d>,
+        rng: &mut XofRng,
+        t: &mut Transcript,
+    ) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut c = self.committed;
+        witness.check()?;
+        let desc = c.desc;
+        if witness.descriptor().pin() != desc.pin() {
+            return Err(WitnessError::DescriptorChanged);
+        }
+        let raw_cols = witness.columns();
+        #[cfg(test)]
+        if teeth::REPLACE_FIRST_PHASE.get() {
+            // A prover that proves with first-phase columns other than those it committed.
+            for (ti, blocks) in c.blocks.batch.iter().enumerate() {
+                let rows = desc.tables()[ti].rows();
+                for (ci, b) in blocks.iter().enumerate() {
+                    if let Some(b) = *b {
+                        c.batch[c.layout.range(b)][..rows].copy_from_slice(&raw_cols[ti][ci]);
+                    }
+                }
+            }
+        }
+        for (ti, blocks) in c.blocks.batch.iter().enumerate() {
+            let rows = desc.tables()[ti].rows();
+            for (ci, b) in blocks.iter().enumerate() {
+                if let Some(b) = *b {
+                    if c.batch[c.layout.range(b)][..rows] != raw_cols[ti][ci][..] {
+                        let (table, column) = (desc.tables()[ti].name(), desc.tables()[ti].columns()[ci].name());
+                        return Err(WitnessError::FirstPhaseChanged { table: table.into(), column: column.into() });
+                    }
+                }
+            }
+        }
+        if first_public_digest(desc, raw_cols) != c.public_digest {
+            return Err(WitnessError::FirstPhaseChanged { table: String::new(), column: String::new() });
+        }
+        #[cfg(test)]
+        if let Some((before, external)) = self.rewind {
+            // The weakened order: the second-phase commitment is absorbed before the challenge.
+            *t = before;
+            let late = commit_late(desc, &c.blocks, raw_cols, rng, t)?;
+            draw_phase2_challenge(&external, t);
+            protocol::absorb_second_public(desc, raw_cols, t);
+            return zk_finish(c, late, raw_cols, rng, t);
+        }
+        protocol::absorb_second_public(desc, raw_cols, t);
+        let late = commit_late(desc, &c.blocks, raw_cols, rng, t)?;
+        zk_finish(c, late, raw_cols, rng, t)
+    }
+}
+
+/// A Keccak-256 digest of the first-phase public columns, so [`ZkPhase2::finish`] can refuse a
+/// witness whose statement changed after it was bound.
+fn first_public_digest(desc: &crate::ir::PiopDescriptor, cols: &[Vec<Vec<Fp>>]) -> [u8; 32] {
+    let mut bytes = Vec::new();
+    for (ti, table) in desc.tables().iter().enumerate() {
+        for (ci, col) in table.columns().iter().enumerate() {
+            if col.kind() == ColumnKind::Public && !col.second_phase() {
+                bytes.extend_from_slice(&(ti as u64).to_le_bytes());
+                bytes.extend_from_slice(&(ci as u64).to_le_bytes());
+                for v in &cols[ti][ci] {
+                    bytes.extend_from_slice(&v.value().to_le_bytes());
+                }
+            }
+        }
+    }
+    dsig_field::keccak::keccak256(&bytes)
+}
+
+/// Absorb the external bytes and draw the second-phase challenge (prover and verifier).
+fn draw_phase2_challenge(external: &[u8], t: &mut Transcript) -> Ext5 {
+    #[cfg(test)]
+    let skip = teeth::SKIP_EXTERNAL.get();
+    #[cfg(not(test))]
+    let skip = false;
+    if !skip {
+        t.absorb(LABEL_PHASE2_EXTERNAL, external);
+    }
+    t.challenge_ext()
+}
+
+pub(crate) const LABEL_PHASE2_EXTERNAL: &[u8] = b"dsig-piop/zk/phase2-external";
+pub(crate) const LABEL_PHASE2_COMMIT: &[u8] = b"dsig-piop/zk/phase2-commit";
+const LABEL_PHASE2_ANCHOR: &[u8] = b"dsig-piop/zk/phase2-anchor-eval";
+const LABEL_OPEN_PHASE2: &[u8] = b"dsig-piop/zk/open-phase2";
+
+/// The second-phase commitment, made after the challenge.
+struct Late {
+    layout: BatchLayout,
+    stack: Vec<Fp>,
+    params: WhirParams,
+    commit: WhirCommitment,
+    state: dsig_whir::ProverState,
+}
+
+/// Commit the second-phase committed columns (each its own block, blinded like the batch: the raw
+/// values on `z_0 = z_1 = 0`, fresh randomness on the three other copies) and absorb the
+/// commitment. `None` when the second phase has no committed column.
+fn commit_late(
+    desc: &crate::ir::PiopDescriptor,
+    blocks: &Blocks,
+    raw_cols: &[Vec<Vec<Fp>>],
+    rng: &mut XofRng,
+    t: &mut Transcript,
+) -> Result<Option<Late>, WitnessError> {
+    let Some(layout) = late_layout(desc) else { return Ok(None) };
+    let mut stack = vec![Fp::ZERO; 1 << layout.vars];
+    for (ti, bs) in blocks.late.iter().enumerate() {
+        let rows = desc.tables()[ti].rows();
+        for (ci, b) in bs.iter().enumerate() {
+            if let Some(b) = *b {
+                let hat = &mut stack[layout.range(b)];
+                hat[..rows].copy_from_slice(&raw_cols[ti][ci]);
+                for slot in &mut hat[rows..] {
+                    *slot = rng.fp();
+                }
+            }
+        }
+    }
+    let params = WhirParams::new(layout.vars, true).map_err(|_| WitnessError::NoSchedule { vars: layout.vars })?;
+    #[cfg(test)]
+    let tampered = teeth::TAMPER_LATE_BLOCK.get().map(|b| {
+        let mut copy = stack.clone();
+        copy[layout.range(b).start] += Fp::ONE;
+        copy
+    });
+    #[cfg(test)]
+    let committed: &[Fp] = tampered.as_deref().unwrap_or(&stack);
+    #[cfg(not(test))]
+    let committed: &[Fp] = &stack;
+    let (commit, state) = dsig_whir::commit(&params, committed, rng);
+    t.absorb(LABEL_PHASE2_COMMIT, &commit.to_bytes());
+    Ok(Some(Late { layout, stack, params, commit, state }))
+}
+
+/// Steps 0-1 of the hiding prover: bind the statement, then commit the first-phase committed
+/// columns and the Libra masks in one batch and absorb it.
+fn zk_commit<'d>(witness: &Witness<'d>, rng: &mut XofRng, t: &mut Transcript) -> Result<ZkCommitted<'d>, WitnessError> {
     let desc = witness.descriptor();
     let raw_cols = witness.columns();
     let plan = Schedule::new(desc);
@@ -939,12 +1337,13 @@ pub fn prove_zk(
     let bus_rounds = if plan.gkrs.is_empty() && plan.evals.is_empty() { 0 } else { n_max + 2 };
     let total_sc_rounds = zc_rounds + inv_rounds + bus_rounds;
 
-    // 1. One batched table holds every committed column `C_hat` and the Libra masks, one block
-    // each ([`BatchLayout`]). A committed column's block is its `4 rows` cells: the raw values on
-    // `z_0 = z_1 = 0` and fresh blinding on the other three copies. A public or preprocessed
-    // column is zero off `z_0 = z_1 = 0` and is read from `raw_cols` through [`ColumnHats`]. The
-    // blinding is drawn table by table and column by column, then the Libra masks, then the
-    // commitment's own.
+    // 1. One batched table holds every first-phase committed column `C_hat` and the Libra masks,
+    // one block each ([`BatchLayout`]). A committed column's block is its `4 rows` cells: the raw
+    // values on `z_0 = z_1 = 0` and fresh blinding on the other three copies. A public or
+    // preprocessed column is zero off `z_0 = z_1 = 0` and is read from `raw_cols` through
+    // [`ColumnHats`]. The blinding is drawn table by table and column by column, then the Libra
+    // masks, then the commitment's own. Second-phase committed columns are committed after the
+    // second-phase challenge ([`commit_late`]).
     let (layout, col_block) = BatchLayout::for_descriptor(desc, total_sc_rounds);
     let mut batch = vec![Fp::ZERO; 1 << layout.vars];
     for (ti, blocks) in col_block.iter().enumerate() {
@@ -961,9 +1360,8 @@ pub fn prove_zk(
     }
     memstat::phase("zk/blind-columns");
 
-    let mut pool = LibraPool::new(total_sc_rounds, rng);
+    let pool = LibraPool::new(total_sc_rounds, rng);
     let libra_block = layout.blocks.len() - 1;
-    let libra_wvars = layout.blocks[libra_block].0;
     {
         let block = &mut batch[layout.range(libra_block)];
         let limb_len = pool.bank.limbs[0].len();
@@ -987,9 +1385,34 @@ pub fn prove_zk(
     let committed: &[Fp] = &batch;
     let (batch_commit, batch_state) = dsig_whir::commit(&batch_params, committed, rng);
     t.absorb(b"dsig-piop/zk/batch-commit", &batch_commit.to_bytes());
-    let hats = ColumnHats { batch: &batch, layout: &layout, col_block: &col_block, raw: raw_cols };
     memstat::phase("zk/commit-batch");
+    let blocks = Blocks { batch: col_block, late: late_blocks(desc) };
+    let public_digest = first_public_digest(desc, raw_cols);
+    Ok(ZkCommitted { desc, plan, layout, blocks, batch, pool, psi_lay, whir_plan, batch_commit, batch_state, public_digest })
+}
 
+/// Steps 2-5 of the hiding prover, over every column of `raw_cols`, with the second-phase
+/// commitment `late` if there is one.
+fn zk_finish(
+    committed: ZkCommitted<'_>,
+    late: Option<Late>,
+    raw_cols: &[Vec<Vec<Fp>>],
+    rng: &mut XofRng,
+    t: &mut Transcript,
+) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
+    let ZkCommitted { desc, plan, layout, blocks, batch, mut pool, psi_lay, whir_plan, batch_commit, batch_state, public_digest: _ } =
+        committed;
+    let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(1);
+    let libra_block = layout.blocks.len() - 1;
+    let libra_wvars = layout.blocks[libra_block].0;
+    let batch_params = whir_plan.batch();
+    let hats = ColumnHats {
+        batch: &batch,
+        layout: &layout,
+        late: late.as_ref().map(|l| (l.stack.as_slice(), &l.layout)),
+        blocks: &blocks,
+        raw: raw_cols,
+    };
     // 2. Draw channel challenges `(alpha, beta)` and commit Round-2 blinded `psi` inverses if buses exist.
     let alpha = t.challenge_ext();
     let bpows = protocol::powers(t.challenge_ext(), protocol::max_arity(desc));
@@ -1050,7 +1473,7 @@ pub fn prove_zk(
         Cells::Limbs { stack: &psi_stack, starts: core::array::from_fn(|l| lay.range(5 * j + l).start), len: 1 << lay.blocks[5 * j].0 }
     };
 
-    let mut per_column_claims: Vec<Vec<(Vec<Ext5>, Ext5)>> = vec![Vec::new(); layout.blocks.len() - 1];
+    let mut claims = ColClaims::new(&layout, late.as_ref().map(|l| &l.layout));
     let mut libra_whir_claims: Vec<(Vec<Ext5>, Ext5)> = Vec::new();
     let mut psi_whir_claims: Vec<(usize, Vec<Ext5>, Ext5)> = Vec::new();
 
@@ -1082,7 +1505,7 @@ pub fn prove_zk(
         for (&c, &val) in zc.refs.iter().zip(&finals[2..]) {
             if table.columns()[c].kind() == ColumnKind::Committed {
                 committed_evals.push(val);
-                per_column_claims[col_block[zc.table][c].expect("committed")].push((point.to_vec(), val));
+                claims.push(blocks.of(zc.table, c).expect("committed"), point.to_vec(), val);
             }
         }
         t.absorb_ext(b"dsig-piop/zk/zc-evals", &committed_evals);
@@ -1142,7 +1565,7 @@ pub fn prove_zk(
         for (&c, &val) in g.refs.iter().zip(&finals[2..psi_start_in_tabs]) {
             if table.columns()[c].kind() == ColumnKind::Committed {
                 committed_evals.push(val);
-                per_column_claims[col_block[g.table][c].expect("committed")].push((point.to_vec(), val));
+                claims.push(blocks.of(g.table, c).expect("committed"), point.to_vec(), val);
             }
         }
         t.absorb_ext(b"dsig-piop/zk/inv-col-evals", &committed_evals);
@@ -1268,7 +1691,7 @@ pub fn prove_zk(
                 if table.columns()[c].kind() == ColumnKind::Committed {
                     let val = poly::mle_eval_base(hats.committed(g.table, c).expect("committed"), &sub_pt);
                     comm_evals.push(val);
-                    per_column_claims[col_block[g.table][c].expect("committed")].push((sub_pt.to_vec(), val));
+                    claims.push(blocks.of(g.table, c).expect("committed"), sub_pt.to_vec(), val);
                 }
             }
             let mut psi_evals = Vec::with_capacity(5 * g.terms.len());
@@ -1295,7 +1718,7 @@ pub fn prove_zk(
                 if table.columns()[c].kind() == ColumnKind::Committed {
                     let val = poly::mle_eval_base(hats.committed(et.table, c).expect("committed"), &sub_pt);
                     comm_evals.push(val);
-                    per_column_claims[col_block[et.table][c].expect("committed")].push((sub_pt.to_vec(), val));
+                    claims.push(blocks.of(et.table, c).expect("committed"), sub_pt.to_vec(), val);
                 }
             }
             t.absorb_ext(b"dsig-piop/zk/eval-col-evals", &comm_evals);
@@ -1308,7 +1731,7 @@ pub fn prove_zk(
     memstat::phase("zk/channel-check");
 
     // 5. Open the batched commitment and the `psi` commitment.
-    let (mut batch_claims, anchor) = batched_claims(&layout, per_column_claims, libra_whir_claims);
+    let (mut batch_claims, anchor) = batched_claims(&layout, claims.batch, libra_whir_claims);
     let anchor_eval = anchor.map(|z| {
         let v = Ext5::from_base(batch[layout.range(libra_block).start]);
         t.absorb_ext(b"dsig-piop/zk/anchor-eval", &[v]);
@@ -1316,6 +1739,16 @@ pub fn prove_zk(
         v
     });
     drop(hats);
+    let late_open = late.map(|l| {
+        let (mut lclaims, anchor) = late_claims(&l.layout, claims.late);
+        let anchor_eval = anchor.map(|(z, cell)| {
+            let v = Ext5::from_base(l.stack[cell]);
+            t.absorb_ext(LABEL_PHASE2_ANCHOR, &[v]);
+            lclaims.push((z, v));
+            v
+        });
+        (l.commit, l.params, l.state, lclaims, anchor_eval)
+    });
     drop(batch);
     drop(psi_stack);
     let (psi_commit, whir) = match (&whir_plan, psi_bundle) {
@@ -1348,6 +1781,12 @@ pub fn prove_zk(
             (psi_commit, WhirOpenings::Separate { batch, psi: opened.next() })
         }
     };
+    let phase2 = late_open.map(|(commit, params, state, claims, anchor_eval)| {
+        let mut branch = t.clone();
+        branch.absorb(LABEL_OPEN_PHASE2, &[]);
+        let proof = dsig_whir::open(&params, state, &claims, &mut branch).expect("WHIR open");
+        Phase2Opening { commit, anchor_eval, proof }
+    });
     memstat::phase("zk/whir-open");
 
     let proof = ZkPiopProof {
@@ -1358,6 +1797,7 @@ pub fn prove_zk(
         channel_check,
         anchor_eval,
         whir,
+        phase2,
     };
     if memstat::ENABLED {
         // The digest pins the proof bytes under a seeded `rng`, so a memory refactor that keeps
@@ -1409,6 +1849,8 @@ pub struct ZkPsiClaim {
 /// of step 5 are these, mapped onto the batch and `psi` layouts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ZkClaims {
+    /// The second-phase challenge, if the descriptor has a second phase.
+    pub phase2_challenge: Option<Ext5>,
     pub columns: Vec<ZkColumnClaim>,
     pub libra: Vec<ZkLibraClaim>,
     pub psi: Vec<ZkPsiClaim>,
@@ -1420,7 +1862,19 @@ pub struct ZkClaims {
 /// (`Dsig.Piop.PiopZkVerifier`), whose claims are these.
 #[doc(hidden)]
 pub fn verify_zk_unopened(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<ZkClaims, ZkVerifyError> {
-    verify_zk_piop(public, proof, t).map(|half| half.claims)
+    verify_zk_piop(public, proof, None, t).map(|half| half.claims)
+}
+
+/// [`verify_zk_unopened`] for a descriptor with a second phase ([`verify_zk2_closed`]).
+#[doc(hidden)]
+pub fn verify_zk2_unopened<'d>(
+    public: &PublicInputs<'d>,
+    proof: &ZkPiopProof,
+    external: &[u8],
+    phase2_public: Phase2Values<'_, 'd>,
+    t: &mut Transcript,
+) -> Result<ZkClaims, ZkVerifyError> {
+    verify_zk_piop(public, proof, Some((external, phase2_public)), t).map(|half| half.claims)
 }
 
 /// What [`verify_zk_piop`] hands to the openings: the claims mapped onto each commitment.
@@ -1429,21 +1883,24 @@ struct PiopHalf {
     layout: BatchLayout,
     whir_plan: WhirPlan,
     psi_params: Option<WhirParams>,
-    per_column_claims: Vec<Vec<(Vec<Ext5>, Ext5)>>,
+    col_claims: ColClaims,
     libra_whir_claims: Vec<(Vec<Ext5>, Ext5)>,
     psi_whir_claims: Vec<(usize, Vec<Ext5>, Ext5)>,
+    late_layout: Option<BatchLayout>,
 }
 
-fn verify_zk(
-    public: &PublicInputs,
+fn verify_zk<'d>(
+    public: &PublicInputs<'d>,
     proof: &ZkPiopProof,
+    phase2: Option<(&[u8], Phase2Values<'_, 'd>)>,
     t: &mut Transcript,
 ) -> Result<Vec<KeccakObligation>, ZkVerifyError> {
-    let PiopHalf { claims: _, layout, whir_plan, psi_params, per_column_claims, libra_whir_claims, psi_whir_claims } =
-        verify_zk_piop(public, proof, t)?;
+    let PiopHalf { claims: _, layout, whir_plan, psi_params, col_claims, libra_whir_claims, psi_whir_claims, late_layout } =
+        verify_zk_piop(public, proof, phase2, t)?;
     let batch_params = whir_plan.batch();
+    let ColClaims { batch: per_column_claims, late: late_per_block } = col_claims;
 
-    // 5. Verify the batched opening and the `psi` opening.
+    // 5. Verify the batched opening, the `psi` opening and the second-phase opening.
     let (mut batch_claims, anchor) = batched_claims(&layout, per_column_claims, libra_whir_claims);
     match (anchor, proof.anchor_eval) {
         (None, None) => {}
@@ -1453,6 +1910,22 @@ fn verify_zk(
         }
         _ => return Err(ZkVerifyError::Shape),
     }
+    let late = match (&late_layout, &proof.phase2) {
+        (None, None) => None,
+        (Some(lay), Some(p2)) => {
+            let (mut claims, anchor) = late_claims(lay, late_per_block);
+            match (anchor, p2.anchor_eval) {
+                (None, None) => {}
+                (Some((z, _)), Some(v)) => {
+                    t.absorb_ext(LABEL_PHASE2_ANCHOR, &[v]);
+                    claims.push((z, v));
+                }
+                _ => return Err(ZkVerifyError::Shape),
+            }
+            Some((WhirParams::new(lay.vars, true).map_err(|_| ZkVerifyError::Shape)?, p2, claims))
+        }
+        _ => return Err(ZkVerifyError::Shape),
+    };
     match (&whir_plan, &proof.whir) {
         (WhirPlan::Pair(pp), WhirOpenings::Pair(wp)) => {
             let comm = proof.psi_commit.as_ref().ok_or(ZkVerifyError::Shape)?;
@@ -1482,6 +1955,11 @@ fn verify_zk(
         }
         _ => return Err(ZkVerifyError::Shape),
     }
+    if let Some((params, p2, claims)) = late {
+        let mut branch = t.clone();
+        branch.absorb(LABEL_OPEN_PHASE2, &[]);
+        dsig_whir::verify(&params, &p2.commit, &claims, &p2.proof, &mut branch).map_err(ZkVerifyError::Whir)?;
+    }
 
     Ok(crate::oracle::Claims::new(public.descriptor()).keccak)
 }
@@ -1494,17 +1972,26 @@ fn record_libra(claims: &mut ZkClaims, slot0: usize, raw_deg: usize, point: &[Ex
     }
 }
 
-fn verify_zk_piop(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<PiopHalf, ZkVerifyError> {
+fn verify_zk_piop<'d>(
+    public: &PublicInputs<'d>,
+    proof: &ZkPiopProof,
+    phase2: Option<(&[u8], Phase2Values<'_, 'd>)>,
+    t: &mut Transcript,
+) -> Result<PiopHalf, ZkVerifyError> {
     public.check_except(&[]).map_err(ZkVerifyError::PublicInputs)?;
     let desc = public.descriptor();
-    let pub_cols = public.columns();
+    if desc.second_phase().is_some() != phase2.is_some() {
+        return Err(ZkVerifyError::SecondPhase);
+    }
     let plan = Schedule::new(desc);
-    protocol::bind_statement(desc, pub_cols, &[], t);
+    protocol::bind_statement(desc, public.columns(), &[], t);
+    let late_lay = late_layout(desc);
 
     if proof.zerochecks.len() != plan.zerochecks.len()
         || proof.inv_checks.len() != plan.gkrs.len()
         || proof.channel_check.is_some() != (!plan.gkrs.is_empty() || !plan.evals.is_empty())
         || proof.psi_commit.is_some() != psi_layout(desc, &plan).is_some()
+        || proof.phase2.is_some() != late_lay.is_some()
     {
         return Err(ZkVerifyError::Shape);
     }
@@ -1522,6 +2009,39 @@ fn verify_zk_piop(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript
     let whir_plan = whir_plan(layout.vars, psi_lay.as_ref().map(|l| l.vars)).map_err(|_| ZkVerifyError::Shape)?;
     t.absorb(b"dsig-piop/zk/batch-commit", &proof.batch_commit.to_bytes());
 
+    // The second phase: the external bytes, the challenge, the caller's public columns at it, and
+    // the second-phase commitment.
+    let mut phase2_challenge = None;
+    let merged = match phase2 {
+        None => None,
+        Some((external, values)) => {
+            #[cfg(test)]
+            let first = teeth::PHASE2_COMMIT_FIRST.get();
+            #[cfg(not(test))]
+            let first = false;
+            let absorb_late = |t: &mut Transcript| {
+                if let Some(p2) = &proof.phase2 {
+                    t.absorb(LABEL_PHASE2_COMMIT, &p2.commit.to_bytes());
+                }
+            };
+            if first {
+                absorb_late(t);
+            }
+            let c = draw_phase2_challenge(external, t);
+            let mut p2 = Phase2Public::new(desc);
+            values(c, &mut p2).map_err(ZkVerifyError::PublicInputs)?;
+            let cols = public.with_second(p2).map_err(ZkVerifyError::PublicInputs)?;
+            protocol::absorb_second_public(desc, &cols, t);
+            if !first {
+                absorb_late(t);
+            }
+            phase2_challenge = Some(c);
+            Some(cols)
+        }
+    };
+    let pub_cols: &[Vec<Vec<Fp>>] = merged.as_deref().unwrap_or(public.columns());
+    let blocks = Blocks { batch: col_block, late: late_blocks(desc) };
+
     let alpha = t.challenge_ext();
     let bpows = protocol::powers(t.challenge_ext(), protocol::max_arity(desc));
 
@@ -1535,17 +2055,17 @@ fn verify_zk_piop(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript
         None => None,
     };
 
-    let mut per_column_claims: Vec<Vec<(Vec<Ext5>, Ext5)>> = vec![Vec::new(); layout.blocks.len() - 1];
+    let mut per_column_claims = ColClaims::new(&layout, late_lay.as_ref());
     let mut libra_whir_claims: Vec<(Vec<Ext5>, Ext5)> = Vec::new();
     let mut psi_whir_claims: Vec<(usize, Vec<Ext5>, Ext5)> = Vec::new();
     let mut slot_cursor = 0usize;
-    let mut claims = ZkClaims::default();
+    let mut claims = ZkClaims { phase2_challenge, ..ZkClaims::default() };
 
     let eval_col_ext = |ti: usize,
                         c: usize,
                         pt: &[Ext5],
                         sent_iter: &mut core::slice::Iter<'_, Ext5>,
-                        per_column_claims: &mut [Vec<(Vec<Ext5>, Ext5)>],
+                        per_column_claims: &mut ColClaims,
                         claims: &mut ZkClaims|
      -> Result<Ext5, ZkVerifyError> {
         let table = &desc.tables()[ti];
@@ -1554,7 +2074,7 @@ fn verify_zk_piop(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript
         Ok(match table.columns()[c].kind() {
             ColumnKind::Committed => {
                 let val = *sent_iter.next().ok_or(ZkVerifyError::Shape)?;
-                per_column_claims[col_block[ti][c].ok_or(ZkVerifyError::Shape)?].push((pt.to_vec(), val));
+                per_column_claims.push(blocks.of(ti, c).ok_or(ZkVerifyError::Shape)?, pt.to_vec(), val);
                 claims.columns.push(ZkColumnClaim { table: ti, column: c, point: pt.to_vec(), value: val });
                 val
             }
@@ -1758,13 +2278,26 @@ fn verify_zk_piop(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript
     }
 
     let psi_params = psi_info.map(|(params, _)| params);
-    Ok(PiopHalf { claims, layout, whir_plan, psi_params, per_column_claims, libra_whir_claims, psi_whir_claims })
+    Ok(PiopHalf {
+        claims,
+        layout,
+        whir_plan,
+        psi_params,
+        col_claims: per_column_claims,
+        libra_whir_claims,
+        psi_whir_claims,
+        late_layout: late_lay,
+    })
 }
 
-/// Hooks for the batched openings' teeth: commit a batch (or `psi` stack) whose block
-/// `TAMPER_BLOCK` (`TAMPER_PSI_BLOCK`) differs from the one the sumchecks read in its first cell,
-/// and run a weakened protocol that leaves block `DROP_BLOCK`'s (`DROP_PSI_BLOCK`'s) claims out
-/// of the opening, prover and verifier both.
+/// Hooks for the negative tests: commit a batch (or `psi` or second-phase stack) whose block
+/// `TAMPER_BLOCK` (`TAMPER_PSI_BLOCK`, `TAMPER_LATE_BLOCK`) differs from the one the sumchecks
+/// read in its first cell, and run a weakened protocol that leaves block `DROP_BLOCK`'s
+/// (`DROP_PSI_BLOCK`'s, `DROP_LATE_BLOCK`'s) claims out of the opening, prover and verifier both.
+/// The weakened two-phase orders: `SKIP_EXTERNAL` leaves the external bytes out of the transcript
+/// and `PHASE2_COMMIT_FIRST` absorbs the second-phase commitment before the challenge (prover and
+/// verifier both); `REPLACE_FIRST_PHASE` lets the prover finish with first-phase columns other
+/// than those it committed, reading the new ones in every sumcheck.
 #[cfg(test)]
 mod teeth {
     thread_local! {
@@ -1772,6 +2305,11 @@ mod teeth {
         pub static DROP_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
         pub static TAMPER_PSI_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
         pub static DROP_PSI_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+        pub static TAMPER_LATE_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+        pub static DROP_LATE_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+        pub static SKIP_EXTERNAL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        pub static PHASE2_COMMIT_FIRST: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        pub static REPLACE_FIRST_PHASE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 
     /// Clears every hook when dropped, so a panicking test leaves none set on its thread.
@@ -1779,8 +2317,11 @@ mod teeth {
 
     impl Drop for Reset {
         fn drop(&mut self) {
-            for hook in [&TAMPER_BLOCK, &DROP_BLOCK, &TAMPER_PSI_BLOCK, &DROP_PSI_BLOCK] {
+            for hook in [&TAMPER_BLOCK, &DROP_BLOCK, &TAMPER_PSI_BLOCK, &DROP_PSI_BLOCK, &TAMPER_LATE_BLOCK, &DROP_LATE_BLOCK] {
                 hook.set(None);
+            }
+            for hook in [&SKIP_EXTERNAL, &PHASE2_COMMIT_FIRST, &REPLACE_FIRST_PHASE] {
+                hook.set(false);
             }
         }
     }
@@ -1847,7 +2388,7 @@ mod tests {
             teeth::TAMPER_PSI_BLOCK.set(tamper);
             teeth::DROP_PSI_BLOCK.set(drop);
             let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([4; 32]), &mut Transcript::new(common::PROTOCOL)).unwrap();
-            verify_zk(&w.public_inputs(), &proof, &mut Transcript::new(common::PROTOCOL))
+            verify_zk(&w.public_inputs(), &proof, None, &mut Transcript::new(common::PROTOCOL))
         };
         run(None, None).expect("honest proof verifies");
         for b in [small, large] {
@@ -1872,7 +2413,7 @@ mod tests {
             teeth::TAMPER_BLOCK.set(tamper);
             teeth::DROP_BLOCK.set(drop);
             let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([3; 32]), &mut Transcript::new(common::PROTOCOL)).unwrap();
-            verify_zk(&w.public_inputs(), &proof, &mut Transcript::new(common::PROTOCOL))
+            verify_zk(&w.public_inputs(), &proof, None, &mut Transcript::new(common::PROTOCOL))
         };
         run(None, None).expect("honest proof verifies");
         for b in 0..blocks {
@@ -1881,6 +2422,237 @@ mod tests {
         }
     }
     use dsig_field::ext5::limb_kronecker_point;
+
+    /// The second-phase fixture (`Dsig.Ir.phase2ParityDescriptor`): per row of `link`,
+    /// `a0 x0 + a1 x1 + b = 2 q + m`, with `x0, x1` committed first, `a0, a1, b, m` public and
+    /// `q` (and the multiplicity `mult` of its range pull) committed after the challenge.
+    pub(crate) mod phase2 {
+        use super::*;
+        use crate::ir::PiopDescriptor;
+
+        pub const CBOR: &[u8] = include_bytes!("../descriptors/phase2_parity.dsig.cbor");
+        pub const PIN: &str = "c19202713963161dfa82c17664288829301057ff4d3cb51535a20353aacac03f";
+
+        /// `a0, a1, b` at challenge `c`: row `j` is bit `j` of limb 0, 1, 2 of `c`.
+        pub fn coeffs(c: Ext5) -> [Vec<u64>; 3] {
+            core::array::from_fn(|l| (0..4).map(|j| (c.0[l].value() >> j) & 1).collect())
+        }
+
+        /// The honest second-phase columns for `x0, x1` and coefficients `k`: `(q, m, mult)`.
+        pub fn late(x0: &[u64], x1: &[u64], k: &[Vec<u64>; 3]) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+            let s: Vec<u64> = (0..4).map(|j| k[0][j] * x0[j] + k[1][j] * x1[j] + k[2][j]).collect();
+            let q: Vec<u64> = s.iter().map(|v| v / 2).collect();
+            let mult = (0..2).map(|v| q.iter().filter(|&&x| x == v).count() as u64).collect();
+            (q, s.iter().map(|v| v % 2).collect(), mult)
+        }
+
+        pub const X0: [u64; 4] = [1, 0, 1, 1];
+        pub const X1: [u64; 4] = [1, 1, 0, 1];
+
+        /// A two-phase proof: commit `x0, x1`, draw the challenge after `external`, set the second
+        /// phase from `values(c)` (the coefficients the prover uses), finish. `finish_x0` replaces
+        /// `x0` after the challenge. Returns the proof, the parity bits `m` and the challenge.
+        pub fn prove(
+            desc: &PiopDescriptor,
+            external: &[u8],
+            seed: u8,
+            values: impl Fn(Ext5) -> [Vec<u64>; 3],
+            finish_x0: Option<[u64; 4]>,
+        ) -> Result<(ZkPiopProof, Vec<u64>, Ext5), WitnessError> {
+            let mut rng = XofRng::from_seed([seed; 32]);
+            let mut t = Transcript::new(common::PROTOCOL);
+            let mut w = Witness::new(desc);
+            common::set(&mut w, "link", "x0", &X0);
+            common::set(&mut w, "link", "x1", &X1);
+            let p2 = commit_zk(&w, &mut rng, &mut t)?.draw_phase2(external, &mut t);
+            let c = p2.challenge();
+            let k = values(c);
+            let x0 = finish_x0.unwrap_or(X0);
+            let (q, m, mult) = late(&x0, &X1, &k);
+            common::set(&mut w, "link", "x0", &x0);
+            for (col, v) in [("a0", &k[0]), ("a1", &k[1]), ("b", &k[2]), ("q", &q), ("m", &m)] {
+                common::set(&mut w, "link", col, v);
+            }
+            common::set(&mut w, "bits", "mult", &mult);
+            let (proof, _) = p2.finish(&w, &mut rng, &mut t)?;
+            Ok((proof, m, c))
+        }
+
+        /// The verifier, its caller computing `a0, a1, b` from the challenge with `values` and
+        /// taking the parity bits `m` from elsewhere (in the passkey, the binary half's proof).
+        pub fn verify(
+            desc: &PiopDescriptor,
+            proof: &ZkPiopProof,
+            external: &[u8],
+            m: &[u64],
+            values: impl Fn(Ext5) -> [Vec<u64>; 3],
+        ) -> Result<(), ZkVerifyError> {
+            let public = PublicInputs::new(desc);
+            let mut set = |c: Ext5, p: &mut Phase2Public<'_>| {
+                let k = values(c);
+                for (col, v) in [("a0", &k[0]), ("a1", &k[1]), ("b", &k[2]), ("m", &m.to_vec())] {
+                    p.set("link", col, common::fps(v))?;
+                }
+                Ok(())
+            };
+            verify_zk(&public, proof, Some((external, &mut set)), &mut Transcript::new(common::PROTOCOL)).map(|_| ())
+        }
+
+        /// A rejection by a check of the protocol, not by the proof's shape.
+        pub fn rejected_by_a_check(r: &Result<(), ZkVerifyError>) -> bool {
+            matches!(
+                r,
+                Err(ZkVerifyError::Zerocheck { .. } | ZkVerifyError::InverseCheck { .. } | ZkVerifyError::ChannelBalance | ZkVerifyError::Whir(_))
+            )
+        }
+    }
+
+    const EXT: &[u8] = b"binary-half commitment";
+
+    #[test]
+    fn phase2_honest_proof_verifies_and_layouts_split_by_phase() {
+        let desc = common::load(phase2::CBOR, phase2::PIN);
+        let (proof, m, _) = phase2::prove(&desc, EXT, 1, phase2::coeffs, None).unwrap();
+        phase2::verify(&desc, &proof, EXT, &m, phase2::coeffs).expect("honest two-phase proof verifies");
+        // `x0, x1` are in the batch; `q` and `mult` in the second-phase commitment.
+        let (batch, col_block) = BatchLayout::for_descriptor(&desc, 1);
+        assert_eq!(batch.blocks.len(), 3, "x0, x1 and the Libra block");
+        assert_eq!(col_block[0].iter().flatten().count(), 2);
+        assert_eq!(late_layout(&desc).expect("q and mult").blocks.len(), 2);
+        assert!(proof.phase2.is_some());
+        let bytes = proof.to_bytes();
+        assert_eq!(ZkPiopProof::from_bytes(&bytes).unwrap().to_bytes(), bytes, "the second phase round-trips");
+    }
+
+    /// The second-phase commitment holds a stack whose block (`q`, then `mult`) differs in one
+    /// cell from the column the proof's sumchecks read, as a prover changing it after the challenge
+    /// would: the second-phase opening rejects it, and a weakened protocol that leaves that block's
+    /// claims out of the opening accepts the same proof.
+    #[test]
+    fn phase2_commitment_changed_after_challenge_is_rejected() {
+        let desc = common::load(phase2::CBOR, phase2::PIN);
+        let run = |tamper: Option<usize>, drop: Option<usize>| {
+            let _reset = teeth::Reset;
+            teeth::TAMPER_LATE_BLOCK.set(tamper);
+            teeth::DROP_LATE_BLOCK.set(drop);
+            let (proof, m, _) = phase2::prove(&desc, EXT, 2, phase2::coeffs, None).unwrap();
+            phase2::verify(&desc, &proof, EXT, &m, phase2::coeffs)
+        };
+        run(None, None).expect("honest proof verifies");
+        for b in 0..2 {
+            assert!(matches!(run(Some(b), None), Err(ZkVerifyError::Whir(_))), "changed block {b} is rejected");
+            run(Some(b), Some(b)).unwrap_or_else(|e| panic!("without block {b}'s claims the change passes: {e:?}"));
+        }
+    }
+
+    /// The prover commits `x0` and, after seeing the challenge, proves with another `x0` (and the
+    /// second phase computed from it). The batch opening rejects it; a weakened protocol that leaves
+    /// `x0`'s batch block out of the opening accepts it. Without the test hook, `finish` refuses
+    /// the changed witness itself.
+    #[test]
+    fn first_phase_column_changed_after_challenge_is_rejected() {
+        let desc = common::load(phase2::CBOR, phase2::PIN);
+        let other = [0, 1, 1, 0];
+        let refused = phase2::prove(&desc, EXT, 3, phase2::coeffs, Some(other)).err();
+        assert!(matches!(refused, Some(WitnessError::FirstPhaseChanged { .. })), "{refused:?}");
+        let x0_block = BatchLayout::for_descriptor(&desc, 1).1[0][0].expect("x0 is in the batch");
+        let run = |drop: Option<usize>| {
+            let _reset = teeth::Reset;
+            teeth::REPLACE_FIRST_PHASE.set(true);
+            teeth::DROP_BLOCK.set(drop);
+            let (proof, m, _) = phase2::prove(&desc, EXT, 3, phase2::coeffs, Some(other)).unwrap();
+            phase2::verify(&desc, &proof, EXT, &m, phase2::coeffs)
+        };
+        assert!(matches!(run(None), Err(ZkVerifyError::Whir(_))), "the batch opening rejects the changed x0");
+        run(Some(x0_block)).expect("without x0's claims the changed x0 passes");
+    }
+
+    /// The prover uses the second-phase public columns of another challenge. The verifier computes
+    /// them from its own challenge and rejects; a weakened verifier that takes the prover's values
+    /// accepts the same proof.
+    #[test]
+    fn phase2_public_values_of_another_challenge_are_rejected() {
+        let desc = common::load(phase2::CBOR, phase2::PIN);
+        let other = |c: Ext5| phase2::coeffs(c + Ext5::ONE);
+        let (proof, m, c) = phase2::prove(&desc, EXT, 4, other, None).unwrap();
+        assert_ne!(other(c), phase2::coeffs(c), "the two challenges' coefficients differ");
+        assert!(phase2::rejected_by_a_check(&phase2::verify(&desc, &proof, EXT, &m, phase2::coeffs)));
+        phase2::verify(&desc, &proof, EXT, &m, other).expect("a verifier taking the prover's values accepts");
+    }
+
+    /// The verifier is given other external bytes than the prover: it draws another challenge and
+    /// rejects. A weakened protocol that leaves the external bytes out of the transcript (prover and
+    /// verifier) accepts the same mismatch.
+    #[test]
+    fn changed_external_bytes_are_rejected() {
+        let desc = common::load(phase2::CBOR, phase2::PIN);
+        let run = |skip: bool| {
+            let _reset = teeth::Reset;
+            teeth::SKIP_EXTERNAL.set(skip);
+            let (proof, m, _) = phase2::prove(&desc, EXT, 5, phase2::coeffs, None).unwrap();
+            (phase2::verify(&desc, &proof, EXT, &m, phase2::coeffs), phase2::verify(&desc, &proof, b"another commitment", &m, phase2::coeffs))
+        };
+        let (same, changed) = run(false);
+        same.expect("the same external bytes verify");
+        assert!(phase2::rejected_by_a_check(&changed), "{changed:?}");
+        let (_, changed) = run(true);
+        changed.expect("without the external bytes in the transcript the change passes");
+    }
+
+    /// The prover absorbs its second-phase commitment before drawing the challenge. The verifier,
+    /// which absorbs it after, rejects; a weakened verifier with the same order accepts. The
+    /// second-phase public columns here do not depend on the challenge, so the prover can commit
+    /// its second phase first at all.
+    #[test]
+    fn phase2_commitment_absorbed_before_challenge_is_rejected() {
+        let desc = common::load(phase2::CBOR, phase2::PIN);
+        let fixed = |_: Ext5| [vec![1, 0, 1, 1], vec![0, 1, 1, 0], vec![1, 1, 0, 0]];
+        let proof = {
+            let _reset = teeth::Reset;
+            teeth::PHASE2_COMMIT_FIRST.set(true);
+            phase2::prove(&desc, EXT, 6, fixed, None).unwrap()
+        };
+        let (proof, m, _) = proof;
+        assert!(phase2::rejected_by_a_check(&phase2::verify(&desc, &proof, EXT, &m, fixed)));
+        let _reset = teeth::Reset;
+        teeth::PHASE2_COMMIT_FIRST.set(true);
+        phase2::verify(&desc, &proof, EXT, &m, fixed).expect("a verifier with the same order accepts");
+    }
+
+    /// The entry points refuse a descriptor of the other kind, and the column setters refuse the
+    /// columns of the other phase.
+    #[test]
+    fn entry_points_and_setters_refuse_the_other_phase() {
+        let desc = common::load(phase2::CBOR, phase2::PIN);
+        let mut w = Witness::new(&desc);
+        common::set(&mut w, "link", "x0", &phase2::X0);
+        common::set(&mut w, "link", "x1", &phase2::X1);
+        assert!(matches!(w.check(), Err(WitnessError::Missing { .. })), "the second phase is not set yet");
+        let k = [vec![0; 4], vec![0; 4], vec![0; 4]];
+        let (q, m, mult) = phase2::late(&phase2::X0, &phase2::X1, &k);
+        for (col, v) in [("a0", &k[0]), ("a1", &k[1]), ("b", &k[2]), ("q", &q), ("m", &m)] {
+            common::set(&mut w, "link", col, v);
+        }
+        common::set(&mut w, "bits", "mult", &mult);
+        let mut rng = XofRng::from_seed([7; 32]);
+        assert_eq!(prove_zk(&w, &mut rng, &mut Transcript::new(common::PROTOCOL)).err(), Some(WitnessError::SecondPhase));
+        let mut oracle = crate::IdealOracle::default();
+        assert_eq!(crate::prove(&w, &mut oracle, &mut Transcript::new(common::PROTOCOL)).err(), Some(WitnessError::SecondPhase));
+        let (proof, m, _) = phase2::prove(&desc, EXT, 7, phase2::coeffs, None).unwrap();
+        let public = PublicInputs::new(&desc);
+        assert_eq!(verify_zk_closed(&public, &proof, &mut Transcript::new(common::PROTOCOL)), Err(ZkVerifyError::SecondPhase));
+        let mut public = PublicInputs::new(&desc);
+        assert!(matches!(public.set("link", "m", common::fps(&m)), Err(WitnessError::NotAssignable { .. })));
+        let mut p2 = Phase2Public::new(&desc);
+        assert!(matches!(p2.set("link", "x0", common::fps(&phase2::X0)), Err(WitnessError::NotAssignable { .. })));
+        // A descriptor without a second phase: `commit_zk` and the two-phase verifier refuse it.
+        let boxd = common::load(common::KRIPKE_BOX_CBOR, common::KRIPKE_BOX_PIN);
+        let bw = common::box_witness(&boxd, &common::BOX_EDGES, &[0, 4, 9]);
+        assert!(matches!(commit_zk(&bw, &mut rng, &mut Transcript::new(common::PROTOCOL)), Err(WitnessError::SecondPhase)));
+        let (bproof, _) = prove_zk(&bw, &mut rng, &mut Transcript::new(common::PROTOCOL)).unwrap();
+        let r = verify_zk2_closed(&bw.public_inputs(), &bproof, EXT, |_, _| Ok(()), &mut Transcript::new(common::PROTOCOL));
+        assert_eq!(r, Err(ZkVerifyError::SecondPhase));
+    }
 
     /// A lifted table runs the same sumcheck as its explicit replication: the same round
     /// messages, point, final values and Libra claims, for base cells, zero-extended base cells (a

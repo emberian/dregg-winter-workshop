@@ -14,7 +14,9 @@
 //! up in another with a multiplicity column), `linmem_buses` (signed multiset equalities),
 //! `before_bounds` (strict descent `lower < upper` as a range lookup of `upper - lower - 1`),
 //! and `keccak_gkr_calls` (bit-table boundaries handed to the Keccak GKR coprocessor; parsed and
-//! validated here, proved elsewhere).
+//! validated here, proved elsewhere). An optional `second_phase` names a challenge and the
+//! committed and public columns fixed only after it; only the hiding mode ([`zk`]) proves such a
+//! descriptor, and the plain mode refuses it ([`WitnessError::SecondPhase`]).
 //!
 //! **Protocol.** Fiat–Shamir over [`dsig_field::Transcript`], challenges in `Ext5`.
 //! 1. The statement (pin, public columns) is absorbed; each table's committed columns are bound
@@ -57,5 +59,8 @@ pub use oracle::{Claims, Commitment, EvalClaim, IDEAL_ORACLE_DOMAIN, IdealOracle
 pub use proof::{MAX_COMMITMENT_BYTES, Proof};
 pub use prover::{prove, prove_deferring};
 pub use verifier::{VerifyError, verify, verify_deferring};
-pub use witness::{PublicInputs, Witness, WitnessError};
-pub use zk::{KeccakPending, ZkPiopProof, ZkVerifyError, prove_zk, prove_zk_os, verify_zk_closed, verify_zk_open};
+pub use witness::{Phase2Public, PublicInputs, Witness, WitnessError};
+pub use zk::{
+    KeccakPending, ZkCommitted, ZkPhase2, ZkPiopProof, ZkVerifyError, commit_zk, prove_zk, prove_zk_os, verify_zk_closed, verify_zk_open,
+    verify_zk2_closed, verify_zk2_open,
+};
