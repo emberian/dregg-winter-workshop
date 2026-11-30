@@ -308,3 +308,132 @@ keys) is the only lever that shrinks both the private gate's compute and its pub
 saves at most 5/3 on the HSS part; a measured GPU NTT (the Vulkan NTT kernel in `dark-pouw`'s `c127_gpu`, on the
 Radeon of a build box) and an IFMA NTT on an AVX-512 box would replace the two modelled columns with
 measurements. None of the three is run here.
+
+## Tree ORAM backend
+
+Backend (b), `crates/dark-ram/src/{mpc,tree,kv}.rs`: Circuit ORAM (Wang, Chan, Shi, CCS 2015) run by the three
+custodians over the replicated shares, with a recursive position map that bottoms out in backend (a)'s `DpfRam`
+(dealer-free DPF pairs from `dkg`), and an oblivious B+-tree key-value store over any `RamBackend`.
+
+### Construction
+- **3PC toolkit** (`mpc.rs`). Products and inner products: local cross terms, one reshare round (any degree-2
+  polynomial costs one round). FSS gates: a rotating custodian `D` deals each gate's keys; the mask `r = r0 + r1`
+  and the evaluators' root seeds come from `D`'s pair streams with `E0`, `E1`, so dealing is one message of
+  correction words per evaluator, carried in the round where `E0` and `E1` open `p = x + r` to each other; `D`
+  receives nothing. Parts: DPF equality `[x = 0 mod 2^k]`; a DCF over `Z_2^64` on the AES GGM tree (BCG+21, no early
+  termination) with outputs `[lo <= x mod 2^k < hi]` from one key at many public thresholds,
+  `[x' < c] = g(p - c) - g(p) + [p < c]` (the wrap case included; checked on every `(r, p, c)` of `Z_16`),
+  truncation and reduction. `[x < y]` for `x, y < 2^m` is the interval `[2^m, 2^(m+1))` on `x - y`.
+- **Circuit ORAM** (`tree.rs`). `N` blocks in `2^n - 1` buckets of `Z` slots plus a stash of `S`; slot
+  `(valid, 2 id + 1, leaf - 2^l, data)`, all-zero = empty. An access: one gate batch decomposes the index for every
+  recursion level (one DCF per level on one opening), draws fresh leaves and tests every stash for fullness; the scan
+  RAM gives the last tree's leaf; per tree the leaf is opened (fresh, uniform), DPF equality gates find the block on
+  path and stash, inner products take it out; blocks go back to the stashes; two evictions per tree, all trees in
+  lockstep. Eviction: DCF thermometers of each slot's depth on the path; PrepareDeepest as prefix ORs over levels;
+  PrepareTarget one degree-2 round per level (one-hot `src`/`dest` are zero together, which makes every update
+  degree 2); EvictOnceFast without the sequential hold (the block landing at level `i` is
+  `sum_s target[s][i] pick_s`).
+- **Security model**: semi-honest, one corrupt custodian of three; every key is dealt by a custodian, no external
+  dealer. Opened values: masked gate inputs (uniform), the accessed blocks' leaves (fresh, uniform), a failure word
+  (zero unless the access aborts; an abort reveals which check failed). Work per access is fixed by the parameters:
+  `tests/tree_ram.rs` checks that two clusters with different memories, indices and operations log identical work
+  per party (rounds, bytes, messages, gates by kind, key evaluations, reshared words), and that the counted gates,
+  key evaluations and online rounds equal `Layout::ideal` exactly. A malicious custodian can make outputs wrong
+  undetected (keys and shares are not authenticated).
+- **Stash**: Theorem 2 of the paper (deterministic eviction, `Z >= 4`, a tree of `N` buckets) gives
+  `Pr[stash > R] <= 14 e^-R` after an access; `S = R + 1`, default `Z = 4`, `S = 32`: `< 2^-40` per access and tree.
+  An access that starts with a full stash (that failure event) aborts before it changes anything (a stash-full gate
+  in the first batch, opened with the first leaf); no block is lost. Measured over 30,000 accesses at `2^14`
+  (`validation/results/tree_ram_bench/stash_run_n14.jsonl`): `Z = 4` never left a block in any stash; `Z = 2`
+  (no proven bound) reached 2, 1 and 3 blocks in its three trees' stashes.
+- **KV store** (`kv.rs`): fixed-height B+-tree, fanout `F`, keys below `2^m`, `W`-word values, one node per record;
+  lookups and top-down inserts with preemptive splitting do the same reads, writes and gates on every path (checked
+  per operation against a `BTreeMap` over both backends). A full root aborts an insert before it writes.
+
+### What the measurement tests, and how it was attacked
+Question: per logical access, with one core per custodian, from which `N` is backend (b) faster than backend (a),
+and what does it cost in bytes and rounds. Each backend's three parties run as three threads of one process over
+channels that add a one-way latency `L` to every message (`mpc::DelayChan`, busy-wait), so a row's wall time contains
+compute, rounds and bytes together; `L = 0` and `L = 50 us` (100 us round trip). Strongest variants: the tree tuned
+over `(Z, pack, base)` (`Z = 2, pack 3, base 6` fastest; `Z = 4, pack 3, base 9` or `pack 4, base 12` the fastest
+with the proven stash bound); the scan with an ideal trusted dealer (fastest, but a fourth party) and dealer-free
+(the tree's own trust model). The tree's unit is a logical read (remap and two evictions included; a write costs the
+same); the scan is shown for reads and writes. Refutation: if the tuned tree were slower than the trusted-dealer
+scan read at `2^20`, or had not crossed it by `2^24`, the crossover claim fails.
+
+A first run put all three parties on one hardware thread (a dispatcher fault pinned a 4-core timing job to one
+CPU) and modelled latency as rounds x RTT. Grok attacked that design (one-core sum, a latency model without compute,
+mixed trust models in the baseline, untuned tree, one index stream, `W` only 1 and 4, rows from three commits); the
+rows below are the rerun it proposed, minus quiet cores: the timing queues did not start jobs, so these ran on
+shared boxes (load 15 to 25), which the per-seed ranges reflect. The scan's `sub_depth` stayed at 9 (its sweep was
+in a pilot that never started). Every tree row's online rounds equal `Layout::ideal`.
+
+### Measured (commit `9f37c17`, `-C target-cpu=native`, one thread per custodian)
+`2^16` and `2^20`: a shared 32-thread EPYC Milan build box, 3 seeds x 20 accesses (tree) or 10 (scan) after
+warm-up (`validation/results/tree_ram_bench/sweep_n16_n20_epyc_milan_shared.jsonl`). `2^24`: a shared Ryzen AI 9
+HX 370 workstation, 2 seeds (`.../sweep_n24_ryzen_ai9_shared.jsonl`). ms per access, median over seeds; bytes per
+custodian per access (tree: online + dealt correction words + the scan RAM's DPF generation).
+
+| `N` | `W` | `L` us | tree `Z2 p3 b6` | tree `Z4` best | scan read, trusted dealer | scan read, dealer-free | scan write, trusted / dealer-free |
+|---|---|---|---|---|---|---|---|
+| `2^16` | 1 | 0 | 10.6 | 15.0 (`p3 b9`) | 1.55 | 3.18 | 4.73 / 7.05 |
+| `2^16` | 1 | 50 | 11.9 | 19.6 | 2.23 | 7.06 | 11.5 / 16.1 |
+| `2^16` | 64 | 0 | 9.3 | 16.6 | 4.63 | 6.01 | 157 / 209 |
+| `2^20` | 1 | 0 | 13.6 | 26.6 (`p4 b12`) | 18.3 | 39.6 | 64.3 / 89.4 |
+| `2^20` | 1 | 50 | 15.9 | 32.7 | 36.9 | 57.7 | 113 / 151 |
+| `2^20` | 64 | 0 | 17.2 | 28.3 | 55.1 | 77.9 | 2,747 / 2,738 |
+| `2^20` | 64 | 50 | 17.1 | 33.9 | 62.4 | 132 | 2,330 / 2,944 |
+| `2^24` | 1 | 0 | 11.5 | 14.7 (`p4 b12`) | 191 | 471 | 690 / 992 |
+| `2^24` | 1 | 50 | 19.1 | 22.9 | 199 | 441 | 656 / 972 |
+
+Bytes and rounds per access (custodian with most):
+
+| `N` | tree `Z4 p4 b12` online + dealt + DPF gen | tree online rounds (= ideal) + DPF gen rounds | scan trusted: online + dealer | scan dealer-free (all) | scan rounds trusted / dealer-free |
+|---|---|---|---|---|---|
+| `2^16` | 109 KB + 70 KB + 20 KB | 99 + 51 | 40 B + 616 B | 2.9 KB | 2 / 35 |
+| `2^20` | 325 KB + 171 KB + 20 KB | 112 + 51 | 40 B + 744 B | 3.5 KB | 2 / 43 |
+| `2^24` | 608 KB + 309 KB + 20 KB | 124 + 51 | 40 B + 872 B | 4.1 KB | 2 / 51 |
+
+Floors: the tree's link floor (busiest custodian's bytes at 10 Gbit/s) is 0.16 ms at `2^16`, 0.41 ms at `2^20`,
+0.75 ms at `2^24`, 20x to 100x under the measured time, which is gates and rounds: per access `Layout::ideal` counts
+291 / 629 / 1,015 gates and 12,740 / 31,176 / 56,332 DCF point evaluations (`Z4 p4 b12`). The scan's memory floor
+(three custodians' passes at the measured 56-58 GB/s) is 0.06 / 0.90 / 13.9 ms for a `W = 1` read; its reads sit
+14x to 26x above it (DPF evaluation bound, as backend (a)'s section found).
+
+### Crossover against backend (a)
+- **Time, one core per custodian, 1D scan**: the tree is slower at `2^16` in every configuration (tuned tree
+  10.6 ms against 1.55 ms trusted-dealer and 3.2 ms dealer-free reads) and faster at `2^20` against the dealer-free
+  read in every configuration and against the trusted-dealer read in the tuned one (13.6 against 18.3 ms; the proven
+  `Z = 4` settings at 26.6 ms still lose to it). At `2^24` it is 13x to 41x faster than either scan read. Between
+  the two points, with the scan linear in `N` and the tree growing a few ms per doubling, the crossover against the
+  trusted-dealer read is about `2^19.5` (tuned) and `2^20.6` (`Z = 4`); against the dealer-free read about `2^18.3`
+  and `2^19.3`. These are interpolations between two measured sizes on a shared box, not measured crossings.
+- **It moves with `W`**: at `W = 64` the scan's cost grows with the record and the tree's barely changes (17.2
+  against 13.6 ms at `2^20`), so the tree is 3.2x (trusted) to 4.5x (dealer-free) faster at `2^20` and the
+  interpolated crossover against the trusted read moves down to about `2^18`; against scan writes the tree is
+  already faster at `2^16` for `W = 64` (9.3 against 157 ms).
+- **It moves with latency only a little at these sizes**: 100 us round trips add 1.3 to 8.2 ms to the tree (120 to 175
+  rounds) and 0.7 ms (trusted, 2 rounds) to 18 ms (dealer-free, 35 to 51 rounds) to the scan; on these shared boxes
+  some deltas are inside the noise (the `2^24` dealer-free read was faster with latency, the `2^20` trusted read
+  doubled). The `2^20` and `2^24` orderings hold at `L = 50 us`. At WAN latencies (tens of ms) the tree's rounds dominate it and the trusted-dealer scan's two
+  rounds would move the crossover far up; not measured.
+- **Against backend (a)'s strongest CPU path** (the tensor read with 8 workers per custodian, from that section's
+  run on the EPYC box: 0.76 ms at `2^20`, 11.2 ms at `2^24`, 180 ms at `2^28`): the tree with one core per
+  custodian ties it at `2^24` (11.5 to 14.7 ms, different box and load) and is not measured at `2^28` (its shares
+  would need about 200 GB). That comparison crosses runs, boxes and core budgets (24 threads against 3), so it
+  locates the crossover against the tensor path only as "near `2^24`".
+- **Bytes**: the tree loses at every measured `N`: 200 KB to 940 KB per custodian per access against 0.7 KB to
+  4.1 KB, a factor 70 to 230 against the dealer-free scan and 300 to 1,000 against the trusted-dealer one; scan bytes grow as `O(log N)` (DPF generation) and
+  the tree's as `O(log^2 N)`, so there is no bytes crossover. **Rounds**: 150 to 175 against 2 (trusted) or 35 to 51
+  (dealer-free); the tree loses at every `N`.
+
+Outcome: built; on time per access with one core per custodian the tree beats the 1D scan from about `2^19` to
+`2^20` (`W = 1`, lower for larger records) and by more than an order of magnitude at `2^24`; it loses on bytes and
+rounds at every size, and against the 8-worker tensor scan it is level at `2^24`.
+
+### Not done
+- Quiet-core timings (the timing queues stalled) and three machines over a real link.
+- `Z = 2` has only an empirical stash bound; the proven-bound rows are the `Z = 4` columns.
+- `N = 2^28` for the tree (memory), and a tree with more than one core per custodian: its gates within a round are
+  independent and could be split across threads, which this code does not do.
+- Per-gate allocations in `Gates::eval` and `Dcf::eval` (found by review) are not optimised.
