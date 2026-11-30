@@ -551,16 +551,23 @@ _PH_MIN = {}
 
 
 def ph_min_beta(P, g, kannan):
+    assert 0 <= g < P.n, (g, P.n)
     key = (P.n, P.q, P.ss, P.se, g, kannan)
     if key not in _PH_MIN:
         _PH_MIN[key] = primal_min_beta(Params(P.n - g, P.q, P.ss, P.se), kannan)
     return _PH_MIN[key]
 
 
+def ph_rate(C, w):
+    """The largest `gb` with `GuessRateOK C w gb`: `guessBitsLo w`, halved (rounded down) under Grover."""
+    g = ph_gbits(w)
+    return g // 2 if C.grover else g
+
+
 def ph_cert(P, C, T, w):
     """Blocks `(g0, X)` of width `PH_STEP` with `X` BKZ's least block size at the block's smallest
     dimension, ending with the guess-only block; None if some block's cost falls short of `T`."""
-    gb = ph_gbits(w)
+    gb = ph_rate(C, w)
     if gb <= 0:
         return None
     glast = -(-(T.numerator * S) // (gb * T.denominator))
@@ -578,10 +585,11 @@ def ph_cert(P, C, T, w):
 
 def emit_primal_hybrid_row(name, q, n, view, out, summary):
     P, w, k = row_params(q, n, view)
-    gb = ph_gbits(w)
     out.append(f"\n/-! ## `{name}`: primal hybrid -/\n")
     for tag, cname, C in MODELS:
+        gb = ph_rate(C, w)
         T, blocks = best(lambda t: ph_cert(P, C, t, w), Fr(400), lo=Fr(50))
+        assert T is not None, f"{name} {tag}: no primal-hybrid threshold in [50, 400]"
         pre = f"{name}.{tag}.ph"
         for i, ((g0, X), (g1, _)) in enumerate(zip(blocks, blocks[1:])):
             out.append(f"theorem {pre}.scan{i} :\n    allFrom (primalExcluded ({name}.params.drop {g1 - 1}) {cname}.kannan) 50 "
@@ -590,24 +598,33 @@ def emit_primal_hybrid_row(name, q, n, view, out, summary):
         for i in reversed(range(len(blocks) - 1)):
             term = f"(phBlocks_cons (by decide) (by decide) (by decide) {pre}.scan{i} (by decide +kernel)\n      {term})"
         lst = "[" + ", ".join(f"({g0}, {X})" for g0, X in blocks) + "]"
+        out.append(f"\ndef {pre}.blocks : List (Nat × Nat) := {lst}")
         out.append(f"\ntheorem {pre}.ok :\n    PrimalHybridOK {name}.params {cname} {T.numerator} {T.denominator} {name}.weights ({gb})\n"
-                   f"      {lst} :=\n  ⟨by decide, by decide, by decide, by decide +kernel, by decide, by decide +kernel, rfl,\n"
+                   f"      {pre}.blocks :=\n  ⟨by decide, by decide, by decide, by decide +kernel, by decide, by decide +kernel, rfl,\n"
                    f"    {term}⟩")
         out.append(f"\n/-- `{name}`, {tag}: the primal hybrid costs at least `{float(T):.1f}` bits for every guess count. -/")
         out.append(f"theorem {pre} : PrimalHybridBound {name}.params {cname} {name}.weights ({T.numerator}, {T.denominator}) :=\n"
                    f"  primalHybridBound_of_ok (by decide) {pre}.ok")
-        # teeth: the threshold is the largest the certificate shape admits, and each block's X is attained
+        # teeth
         tn = T + Fr(1, 10)
+        assert ph_cert(P, C, tn, w) is None, f"{name} {tag}: certificate still passes above its threshold"
         bad = next(i for i, (g0, X) in enumerate(blocks) if not ph_cost_ok(C, tn, gb, g0, X))
-        g0, X = blocks[bad]
-        out.append(f"\n/-- One notch above, block `g₀ = {g0}` of the certificate falls short. -/")
-        out.append(f"theorem {pre}.cost_fails_above :\n    ¬ PhCost {cname} {tn.numerator} {tn.denominator} ({gb}) {g0} {X} := "
-                   f"by decide +kernel")
+        out.append(f"\n/-- One notch above, the block checker rejects the same certificate (block `g₀ = {blocks[bad][0]}` falls "
+                   f"short); it evaluates only up to that block. -/")
+        out.append(f"theorem {pre}.check_fails_above :\n    phBlocksCheck {name}.params {cname} {tn.numerator} {tn.denominator} ({gb}) "
+                   f"{pre}.blocks = false := by decide +kernel")
         g0, X = blocks[0]
         g1 = blocks[1][0]
-        out.append(f"\n/-- BKZ-`{X}` is not excluded at dimension `n - {g1 - 1}`: the first block's bound is tight. -/")
-        out.append(f"theorem {pre}.scan0_tight :\n    primalExcluded ({name}.params.drop {g1 - 1}) {cname}.kannan {X} = false "
-                   f":= by decide +kernel")
+        Pd = Params(P.n - (g1 - 1), P.q, P.ss, P.se)
+        m = witness_m(Pd, C.kannan, X)
+        assert m is not None, f"{name} {tag}: no sample count attains beta = {X} at n = {Pd.n}"
+        out.append(f"\n/-- The first block's bound is attained: at dimension `n - {g1 - 1}`, BKZ-`{X}` with `m = {m}` "
+                   f"samples satisfies the primal condition. -/")
+        out.append(f"theorem {pre}.first_block_attained :\n    PrimalAttainedAt ({name}.params.drop {g1 - 1}) {cname} {m} {X} :=\n"
+                   f"  primalAttainedAt_of_witness (by decide) {m} {X} (by decide) (by decide +kernel)")
+        if C.grover:
+            out.append(f"\n/-- Under Grover the certificate may not use the classical guessing rate `{ph_gbits(w)}`. -/")
+            out.append(f"theorem {pre}.rate_halved :\n    ¬ GuessRateOK {cname} {name}.weights ({ph_gbits(w)}) := by decide +kernel")
         summary.append(dict(row=name, model=tag, attack="primal_hybrid", bits=float(T), blocks=len(blocks)))
         print(f"{name:22s} {tag:9s} primal hybrid >= {float(T):.1f}  blocks {len(blocks)}  binding g0 = {blocks[bad][0]}",
               file=sys.stderr, flush=True)
@@ -761,7 +778,8 @@ def main():
     if args.group is None or "PrimalHybridRows" in args.group:
         out = [HEADER.replace("import Hfhss.ConcreteSecurity.Rows",
                               "import Hfhss.ConcreteSecurity.Shipped.Planes6\nimport Hfhss.ConcreteSecurity.PrimalHybrid")
-               .format(title="Primal hybrid for the deployed row (`ConcreteSecurity/Shipped/PrimalHybridRows.lean`)")]
+               .format(title="Primal hybrid for the deployed row (`ConcreteSecurity/Shipped/PrimalHybridRows.lean`)")
+               .replace("`Primal.lean`, `Dual.lean`, `Hybrid.lean`", "`Primal.lean` and `PrimalHybrid.lean`")]
         emit_primal_hybrid_row("planes6", math.prod(LLAMA_PRIMES[:6]), LLAMA_D[6], "oneCorrupt", out, summary)
         with open(os.path.join(args.lean_dir, "PrimalHybridRows.lean"), "w") as fh:
             fh.write("\n".join(out) + "\n" + FOOTER)

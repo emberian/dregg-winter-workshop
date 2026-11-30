@@ -7,14 +7,16 @@ The attack guesses `g` secret coordinates from a list of `N` candidates of total
 and for each candidate runs BKZ-`β` on the primal embedding of the remaining instance (dimension
 `n - g`, the same modulus, error and sample budget). It succeeds when the guess is right and the
 reduced instance satisfies the ADPS16 condition. Its cost (`Lattice.primalHybridCost`) is
-`s β + log2 N - log2 mass`: one reduction per candidate, repeated until the list's mass is used up.
+`s β + log2 N - log2 mass` (`log2 N / 2` under Grover, as `Lattice.hybridCost` charges it): one
+reduction per candidate, over the success probability `mass`, the accounting of every cost here.
 This is the "guess and drop" hybrid of `validation/concrete_lattice_estimator.py` with the guessed
-coordinates drawn from the exact share-sum distribution instead of a fixed-weight secret.
+coordinates drawn from the exact share-sum distribution instead of a fixed-weight secret; a
+meet-in-the-middle search over the guessed part is not covered.
 
 Two facts bound it below:
 
-* `GuessList.mass_le_max`: every vector has weight at most `wmax^g`, so `mass · W^g ≤ N · wmax^g` and
-  `log2 N - log2 mass ≥ g · (log2 W - log2 wmax)`;
+* `GuessList.guess_bits`: every vector has weight at most `wmax^g`, so `mass · W^g ≤ N · wmax^g` and
+  `log2 N - log2 mass ≥ g · (log2 W - log2 wmax)` (half that under Grover, using `mass ≤ 1`);
 * `primalExcluded_mono`: the primal test is monotone in the dimension, so one check at the smallest
   dimension of a block of guess counts covers the block.
 
@@ -43,9 +45,15 @@ section Field
 
 variable {K : Type} [Field K] [LE K] [LT K] [IsLinearOrder K] [LawfulOrderLT K] [OrderedRing K]
 
+/-- The guessing part of the primal-hybrid cost: `log2 N` for a search of the `N` candidates
+    (`log2 N / 2` under Grover, as `Lattice.hybridCost` charges it), plus `-log2 mass` for the
+    success probability, as in every cost here (cost over success probability). -/
+noncomputable def Lattice.phGuessTerm (C : CostModel) (R : RealLog K) (N : Nat) (mass : K) : K :=
+  (if C.grover then R.log2 (N : K) / 2 else R.log2 (N : K)) - R.log2 mass
+
 /-- Cost in bits of the primal hybrid: one BKZ-`β` reduction per candidate. -/
 noncomputable def Lattice.primalHybridCost (C : CostModel) (R : RealLog K) (β N : Nat) (mass : K) : K :=
-  Lattice.sieveBits C β + R.log2 (N : K) - R.log2 mass
+  Lattice.sieveBits C β + Lattice.phGuessTerm C R N mass
 
 end Field
 
@@ -182,15 +190,24 @@ def PhBlocks (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (gb : Int) : List
     | [] => PhCost C Tnum Tden gb g₀ 0
     | (g₁, _) :: _ => PhBlock P C Tnum Tden gb g₀ X g₁ ∧ PhBlocks P C Tnum Tden gb rest
 
+/-- The guessing rate `gb` (per guessed coordinate, at scale `2^40`) a model allows: `guessBitsLo w`,
+    halved under Grover. -/
+def GuessRateOK (C : CostModel) (w : List Nat) (gb : Int) : Prop :=
+  (if C.grover then 2 * gb else gb) ≤ guessBitsLo w
+
+instance (C : CostModel) (w : List Nat) (gb : Int) : Decidable (GuessRateOK C w gb) := by
+  unfold GuessRateOK; infer_instance
+
 /-- What a primal-hybrid certificate `(gb, blocks)` must satisfy. -/
 def PrimalHybridOK (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (gb : Int)
     (blocks : List (Nat × Nat)) : Prop :=
-  0 < Tden ∧ 0 < w.sum ∧ 0 < wmax w ∧ gb ≤ guessBitsLo w ∧ 0 ≤ gb ∧ PrimalSlope P ∧
+  0 < Tden ∧ 0 < w.sum ∧ 0 < wmax w ∧ GuessRateOK C w gb ∧ 0 ≤ gb ∧ PrimalSlope P ∧
     blocks.head?.map Prod.fst = some 0 ∧ PhBlocks P C Tnum Tden gb blocks
 
-/-! The block check that shipped rows evaluate: structural recursion over the certificate with one
-integer comparison per block and one `allFrom` scan of the primal test, so the kernel evaluates it
-with GMP arithmetic. -/
+/-! `phBlocksCheck` is `PhBlocks` as one `Bool`: structural recursion over the certificate with one
+integer comparison per block and one `allFrom` scan of the primal test. A shipped row builds
+`PhBlocks` with `phBlocks_cons` instead, so that each block's scan is its own kernel evaluation;
+the rows' `check_fails_above` teeth evaluate `phBlocksCheck` itself. -/
 
 /-- `PhBlocks` as a `Bool`, by the same recursion. -/
 def phBlocksCheck (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (gb : Int) : List (Nat × Nat) → Bool
@@ -238,7 +255,7 @@ theorem phBlocks_last {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {gb : In
     closed by `decide` (`decide +kernel` for the two that run the `log2` certificates and the scan). -/
 theorem primalHybridOK_of_checks {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {w : List Nat} {gb : Int}
     {blocks : List (Nat × Nat)} (hT : 0 < Tden) (hW : 0 < w.sum) (hm : 0 < wmax w)
-    (hgb : gb ≤ guessBitsLo w) (hgb0 : 0 ≤ gb) (hs : PrimalSlope P) (hhead : blocks.head?.map Prod.fst = some 0)
+    (hgb : GuessRateOK C w gb) (hgb0 : 0 ≤ gb) (hs : PrimalSlope P) (hhead : blocks.head?.map Prod.fst = some 0)
     (hbl : phBlocksCheck P C Tnum Tden gb blocks = true) : PrimalHybridOK P C Tnum Tden w gb blocks :=
   ⟨hT, hW, hm, hgb, hgb0, hs, hhead, phBlocksCheck_sound _ hbl⟩
 
@@ -275,7 +292,7 @@ theorem GuessList.guess_bits (R : RealLog K) {w : List Nat} {g N : Nat} {mass : 
   grind
 
 theorem phBlocksOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {Tnum Tden : Nat}
-    {w : List Nat} {gb : Int} (hT : 0 < Tden) (hW : 0 < w.sum) (hm : 0 < wmax w) (hgb : gb ≤ guessBitsLo w)
+    {w : List Nat} {gb : Int} (hT : 0 < Tden) (hW : 0 < w.sum) (hm : 0 < wmax w) (hgb : GuessRateOK C w gb)
     (hH : 0 ≤ gb)
     (hs : PrimalSlope P) {g m β N : Nat} {mass : K} (hβ : 50 ≤ β)
     (hsucc : Lattice.primalSucceeds R (P.drop g) C m β) (hG : GuessList w g N mass) :
@@ -283,18 +300,38 @@ theorem phBlocksOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P
       (Tnum : K) / (Tden : K) ≤ Lattice.primalHybridCost C R β N mass := by
   have hTK : (0 : K) < (Tden : K) := natCast_pos' hT
   have hs0 := scale_pos (K := K)
-  have hgs := hG.guess_bits R hW hm
+  have hgs0 := hG.guess_bits R hW hm
+  have hml : 0 ≤ -R.log2 mass := by
+    have := R.log2_mono _ _ hG.mass_pos (hG.mass_le_one hW)
+    rw [R.log2_one] at this; grind
   have eH : (Iv.log2 w.sum).sub (Iv.log2 (wmax w)) |>.Encl
       (R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K)) :=
     (Iv.Encl.log2 R hW).sub (Iv.Encl.log2 R hm)
-  have hHK : ((gb : Int) : K) ≤ (scale : K) * (R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K)) :=
-    Std.le_trans (intCast_le' hgb) eH.1
-  have hH0 : (0 : K) ≤ R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K) := by
+  have hHK0 : ((guessBitsLo w : Int) : K) ≤ (scale : K) * (R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K)) :=
+    eH.1
+  have hgbK := intCast_le' (K := K) hgb
+  unfold GuessRateOK at hgbK
+  -- the model's guessing rate: `H0` per coordinate, `H0 / 2` under Grover
+  have hrate : ∃ H : K, ((gb : Int) : K) ≤ (scale : K) * H ∧ (g : K) * H ≤ Lattice.phGuessTerm C R N mass := by
+    unfold Lattice.phGuessTerm
+    generalize ((guessBitsLo w : Int) : K) = gl at *
+    generalize R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K) = H0 at *
+    generalize R.log2 (N : K) = lN at *
+    generalize R.log2 mass = lm at *
+    generalize (scale : K) = S at *
+    cases hgr : C.grover
+    · simp only [hgr, Bool.false_eq_true, ite_false] at hgbK ⊢
+      exact ⟨H0, Std.le_trans hgbK hHK0, hgs0⟩
+    · simp only [hgr, ite_true, Ring.intCast_mul] at hgbK ⊢
+      rw [show ((2 : Int) : K) = 2 by grind] at hgbK
+      generalize ((gb : Int) : K) = gK at *
+      refine ⟨H0 / 2, ?_, ?_⟩ <;> grind
+  obtain ⟨H, hHK, hgs⟩ := hrate
+  have hH0 : (0 : K) ≤ H := by
     have := intCast_le' (K := K) hH
     have h00 : ((0 : Int) : K) = 0 := by grind
     rw [h00] at this
     apply le_of_mul_le_mul_left' hs0; grind
-  generalize R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K) = H at *
   -- a lower bound from "s β' + g₀ H ≥ T" for β' ≤ β and g₀ ≤ g
   have key : ∀ (g₀ X : Nat), g₀ ≤ g → X ≤ β →
       PhCost C Tnum Tden gb g₀ X →
@@ -302,7 +339,6 @@ theorem phBlocksOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P
     intro g₀ X hg hX hc
     unfold PhCost at hc
     unfold Lattice.primalHybridCost Lattice.sieveBits
-    rw [show ∀ a b c : K, a + b - c = a + (b - c) from fun a b c => by grind]
     have hcK := intCast_le' (K := K) hc
     simp only [Ring.intCast_mul, Ring.intCast_add, Ring.intCast_natCast] at hcK
     rw [show ((2000 : Int) : K) = 2000 by grind] at hcK
@@ -319,7 +355,7 @@ theorem phBlocksOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P
     have b2 := OrderedRing.mul_le_mul_of_nonneg_right a1 (Preorder.le_of_lt (OrderedRing.mul_pos hs0 hTK))
     have b3 := OrderedRing.mul_le_mul_of_nonneg_right a2 (Preorder.le_of_lt (OrderedRing.mul_pos hs0 hTK))
     have b4 := OrderedRing.mul_le_mul_of_nonneg_right hgs (Preorder.le_of_lt (OrderedRing.mul_pos hs0 hTK))
-    generalize R.log2 (N : K) - R.log2 mass = L at *
+    generalize Lattice.phGuessTerm C R N mass = L at *
     generalize ((gb : Int) : K) = gh at *
     generalize (scale : K) = S at *
     generalize (Tden : K) = td at *
