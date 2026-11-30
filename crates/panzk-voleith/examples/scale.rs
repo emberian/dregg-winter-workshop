@@ -67,8 +67,13 @@ fn main() {
     assert!(c.outputs().iter().enumerate().all(|(j, l)| l.eval(&w) == out_bit(j)));
     let t = Instant::now();
     match backend {
-        "voleith-s" | "voleith-f" => {
-            let params = if backend == "voleith-s" { Params::faest_128s() } else { Params::faest_128f() };
+        "voleith-s" | "voleith-f" | "voleith-qs" | "voleith-qf" => {
+            let params = match backend {
+                "voleith-s" => Params::faest_128s(),
+                "voleith-f" => Params::faest_128f(),
+                "voleith-qs" => Params::qrom_s(),
+                _ => Params::qrom_f(),
+            };
             let fixed = (0..n).flat_map(|i| (0..256).map(move |j| 768 * i + j)).map(|x| (x as u32, pin[x])).collect();
             let claims = c.outputs().iter().enumerate().map(|(j, l)| (l.clone(), out_bit(j))).collect();
             let inst = Instance { circuit: &c, fixed, claims };
@@ -82,7 +87,7 @@ fn main() {
                 c.wires(),
                 shape.ell,
                 t.elapsed(),
-                proof.byte_len(&shape)
+                proof.byte_len(&shape, &params)
             );
         }
         "spine" => {

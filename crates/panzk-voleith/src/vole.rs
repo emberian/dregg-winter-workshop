@@ -13,33 +13,51 @@
 //! `Q_i[b] = sum_{j != h} (j_b + h_b) r_{i,j} = V_i[b] + h_b u_i` (the missing term has
 //! coefficient `h_b + h_b = 0`). Sending `c_i = u_0 + u_i` and adding `h_b c_i` makes every
 //! `Q_i[b] = V_i[b] + h_b u_0`, so the columns of all trees, stacked, are one VOLE over
-//! `GF(2^128)`: wire `t` has tag `v_t = sum_col V[col]_t X^col`, key `q_t` likewise, and
-//! `q_t = v_t + u_t Delta` with `Delta = sum_col Delta_col X^col`.
+//! `E = GF(2^320)`: wire `t` has tag `v_t = sum_col V[col]_t basis(col)`, key `q_t` likewise,
+//! and `q_t = v_t + u_t Delta` with `Delta = sum_col Delta_col basis(col)`.
+//!
+//! Keys and seeds are `lambda` bits (`lambda = 128` or `256`, [`SeedLen`]); the PRG is AES in
+//! counter mode with a key of that length, as in FAEST-128 and FAEST-256.
 
-use aes::Aes128;
 use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+use aes::{Aes128, Aes256};
+use dsig_binfield::ext::dot;
 
-use crate::gf128::Gf;
-use crate::ro::Ro;
+use crate::field::{FIELD_BITS, FIELD_WORDS, Gf, from_words};
+use crate::ro::{DIGEST_BYTES, Ro};
 
-pub type Seed = [u8; 16];
-pub type Com = [u8; 32];
+/// A GGM key or leaf seed: the first `lambda / 8` bytes are used, the rest are zero.
+pub type Seed = [u8; 32];
+pub type Com = [u8; DIGEST_BYTES];
 
-/// Bits of the consistency hash: `lambda + B` with `B = 16`, as in FAEST v1 section 4.2.3.
-pub const HASH_BITS: usize = 144;
-/// [`HASH_BITS`] in 64-bit words, the last one holding 16 bits.
-pub const HASH_WORDS: usize = 3;
+/// The key length of the GGM trees and the PRG.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeedLen {
+    /// 16-byte keys, AES-128.
+    L128,
+    /// 32-byte keys, AES-256.
+    L256,
+}
+
+impl SeedLen {
+    pub const fn bytes(self) -> usize {
+        match self {
+            SeedLen::L128 => 16,
+            SeedLen::L256 => 32,
+        }
+    }
+
+    pub const fn bits(self) -> usize {
+        8 * self.bytes()
+    }
+}
 
 /// `ceil(bits / 64)`.
 pub fn words(bits: usize) -> usize {
     bits.div_ceil(64)
 }
 
-/// The PRG: AES-128 in counter mode under the key `seed`, the counter block being `iv` with
-/// `tweak` XORed into bytes 12..16 and the block index into bytes 0..8. Writes `out.len()`
-/// words; the caller masks the bits past its length.
-pub fn prg(seed: &Seed, iv: &[u8; 16], tweak: u32, out: &mut [u64]) {
-    let aes = Aes128::new(GenericArray::from_slice(seed));
+fn ctr_into<C: BlockEncrypt<BlockSize = aes::cipher::consts::U16>>(aes: &C, iv: &[u8; 16], tweak: u32, out: &mut [u64]) {
     let mut base = *iv;
     for (b, t) in base[12..16].iter_mut().zip(tweak.to_le_bytes()) {
         *b ^= t;
@@ -66,33 +84,47 @@ pub fn prg(seed: &Seed, iv: &[u8; 16], tweak: u32, out: &mut [u64]) {
     }
 }
 
+/// The PRG: AES in counter mode under the key `seed` (its first `len.bytes()` bytes), the
+/// counter block being `iv` with `tweak` XORed into bytes 12..16 and the block index into bytes
+/// 0..8. Writes `out.len()` words; the caller masks the bits past its length.
+pub fn prg(seed: &Seed, len: SeedLen, iv: &[u8; 16], tweak: u32, out: &mut [u64]) {
+    match len {
+        SeedLen::L128 => ctr_into(&Aes128::new(GenericArray::from_slice(&seed[..16])), iv, tweak, out),
+        SeedLen::L256 => ctr_into(&Aes256::new(GenericArray::from_slice(seed)), iv, tweak, out),
+    }
+}
+
 /// The two children of a GGM node with key `s`, at heap index `node` of tree `tree`.
-fn children(s: &Seed, iv: &[u8; 16], tree: u32, node: u32) -> (Seed, Seed) {
-    let mut out = [0u64; 4];
+fn children(s: &Seed, len: SeedLen, iv: &[u8; 16], tree: u32, node: u32) -> (Seed, Seed) {
+    let n = len.bytes() / 8;
+    let mut out = [0u64; 8];
     // The node index is folded into the counter block through the tweak's high bits, so every
     // node of every tree uses a distinct PRG input even under a repeated key.
-    prg(s, iv, tree ^ (node << 8), &mut out);
-    let mut l = [0u8; 16];
-    let mut r = [0u8; 16];
-    l[..8].copy_from_slice(&out[0].to_le_bytes());
-    l[8..].copy_from_slice(&out[1].to_le_bytes());
-    r[..8].copy_from_slice(&out[2].to_le_bytes());
-    r[8..].copy_from_slice(&out[3].to_le_bytes());
+    prg(s, len, iv, tree ^ (node << 8), &mut out[..2 * n]);
+    let mut l = [0u8; 32];
+    let mut r = [0u8; 32];
+    for k in 0..n {
+        l[8 * k..8 * k + 8].copy_from_slice(&out[k].to_le_bytes());
+        r[8 * k..8 * k + 8].copy_from_slice(&out[n + k].to_le_bytes());
+    }
     (l, r)
 }
 
 /// `(sd, com)` of leaf `leaf` of tree `tree`, both from the random oracle on the leaf key.
-pub fn leaf_commit(key: &Seed, iv: &[u8; 16], tree: u32, leaf: u32) -> (Seed, Com) {
+pub fn leaf_commit(key: &Seed, len: SeedLen, iv: &[u8; 16], tree: u32, leaf: u32) -> (Seed, Com) {
+    let b = len.bytes();
     let mut ro = Ro::new(b"panzk-voleith/leaf");
-    ro.absorb(iv).absorb(&tree.to_le_bytes()).absorb(&leaf.to_le_bytes()).absorb(key);
-    let mut out = [0u8; 48];
-    ro.squeeze(&mut out);
-    (out[..16].try_into().unwrap(), out[16..].try_into().unwrap())
+    ro.absorb(iv).absorb(&tree.to_le_bytes()).absorb(&leaf.to_le_bytes()).absorb(&key[..b]);
+    let mut out = [0u8; 32 + DIGEST_BYTES];
+    ro.squeeze(&mut out[..b + DIGEST_BYTES]);
+    let mut sd = [0u8; 32];
+    sd[..b].copy_from_slice(&out[..b]);
+    (sd, out[b..b + DIGEST_BYTES].try_into().unwrap())
 }
 
 /// The leaf keys of a full tree of depth `k` from its root key.
-pub fn expand(root: &Seed, iv: &[u8; 16], tree: u32, k: usize) -> Vec<Seed> {
-    expand_heap(root, iv, tree, k).split_off(1 << k)
+pub fn expand(root: &Seed, len: SeedLen, iv: &[u8; 16], tree: u32, k: usize) -> Vec<Seed> {
+    expand_heap(root, len, iv, tree, k).split_off(1 << k)
 }
 
 /// The `k` siblings of the path from the root to leaf `hidden`, deepest first.
@@ -107,12 +139,12 @@ pub fn open(leaves_heap: &[Seed], k: usize, hidden: usize) -> Vec<Seed> {
 }
 
 /// The whole heap (`2^{k+1}` nodes, index 0 unused) of a tree, for [`open`].
-pub fn expand_heap(root: &Seed, iv: &[u8; 16], tree: u32, k: usize) -> Vec<Seed> {
+pub fn expand_heap(root: &Seed, len: SeedLen, iv: &[u8; 16], tree: u32, k: usize) -> Vec<Seed> {
     let n = 1usize << k;
-    let mut heap = vec![[0u8; 16]; 2 * n];
+    let mut heap = vec![[0u8; 32]; 2 * n];
     heap[1] = *root;
     for node in 1..n {
-        let (l, r) = children(&heap[node], iv, tree, node as u32);
+        let (l, r) = children(&heap[node], len, iv, tree, node as u32);
         heap[2 * node] = l;
         heap[2 * node + 1] = r;
     }
@@ -121,7 +153,7 @@ pub fn expand_heap(root: &Seed, iv: &[u8; 16], tree: u32, k: usize) -> Vec<Seed>
 
 /// The leaf keys of every leaf but `hidden` from the siblings [`open`] returns; the hidden
 /// leaf's entry is `None`.
-pub fn reconstruct(siblings: &[Seed], iv: &[u8; 16], tree: u32, k: usize, hidden: usize) -> Vec<Option<Seed>> {
+pub fn reconstruct(siblings: &[Seed], len: SeedLen, iv: &[u8; 16], tree: u32, k: usize, hidden: usize) -> Vec<Option<Seed>> {
     assert_eq!(siblings.len(), k, "one sibling per level");
     let n = 1usize << k;
     let mut heap: Vec<Option<Seed>> = vec![None; 2 * n];
@@ -132,7 +164,7 @@ pub fn reconstruct(siblings: &[Seed], iv: &[u8; 16], tree: u32, k: usize, hidden
     }
     for node in 1..n {
         if let Some(s) = heap[node] {
-            let (l, r) = children(&s, iv, tree, node as u32);
+            let (l, r) = children(&s, len, iv, tree, node as u32);
             heap[2 * node] = Some(l);
             heap[2 * node + 1] = Some(r);
         }
@@ -181,9 +213,9 @@ pub fn convert(k: usize, nw: usize, mut fill: impl FnMut(usize, &mut [u64])) -> 
 }
 
 /// The prover's small VOLE of one tree: `(u_i, V_i[0..k])` from the leaf seeds.
-pub fn small_vole_prover(seeds: &[Seed], iv: &[u8; 16], tree: u32, lhat: usize, k: usize) -> (Vec<u64>, Vec<Vec<u64>>) {
+pub fn small_vole_prover(seeds: &[Seed], len: SeedLen, iv: &[u8; 16], tree: u32, lhat: usize, k: usize) -> (Vec<u64>, Vec<Vec<u64>>) {
     convert(k, words(lhat), |j, r| {
-        prg(&seeds[j], iv, tree, r);
+        prg(&seeds[j], len, iv, tree, r);
         mask_tail(r, lhat);
     })
 }
@@ -191,10 +223,11 @@ pub fn small_vole_prover(seeds: &[Seed], iv: &[u8; 16], tree: u32, lhat: usize, 
 /// The verifier's small VOLE of one tree: `Q_i[b] = sum_{j != h} (j_b + h_b) r_{i,j}`, which
 /// is [`convert`]'s column `b` on the leaves re-indexed by `j' = j XOR h` (bit `b` of `j'` is
 /// `j_b + h_b`), the hidden leaf (at `j' = 0`) being zero.
-pub fn small_vole_verifier(seeds: &[Option<Seed>], iv: &[u8; 16], tree: u32, lhat: usize, k: usize, hidden: usize) -> Vec<Vec<u64>> {
+#[allow(clippy::too_many_arguments)]
+pub fn small_vole_verifier(seeds: &[Option<Seed>], len: SeedLen, iv: &[u8; 16], tree: u32, lhat: usize, k: usize, hidden: usize) -> Vec<Vec<u64>> {
     convert(k, words(lhat), |j, r| match &seeds[j ^ hidden] {
         Some(sd) => {
-            prg(sd, iv, tree, r);
+            prg(sd, len, iv, tree, r);
             mask_tail(r, lhat);
         }
         None => r.fill(0),
@@ -203,73 +236,82 @@ pub fn small_vole_verifier(seeds: &[Option<Seed>], iv: &[u8; 16], tree: u32, lha
 }
 
 /// Transpose `cols` (column `c` a vector of `lhat` bits) into `lhat` field elements, element
-/// `t` having bit `c` equal to bit `t` of column `c`.
+/// `t` having basis coordinate `c` equal to bit `t` of column `c`.
 pub fn transpose(cols: &[&[u64]], lhat: usize) -> Vec<Gf> {
-    assert!(cols.len() <= 128);
-    let mut out = vec![Gf::ZERO; lhat];
+    assert!(cols.len() <= FIELD_BITS);
+    let mut out = vec![[0u64; FIELD_WORDS]; lhat];
     for (c, col) in cols.iter().enumerate() {
+        let (limb, bit) = (c / 64, c % 64);
         for (wi, &word) in col.iter().enumerate() {
             let mut x = word;
             while x != 0 {
                 let b = x.trailing_zeros() as usize;
                 let t = 64 * wi + b;
                 if t < lhat {
-                    out[t].0 |= 1u128 << c;
+                    out[t][limb] |= 1u64 << bit;
                 }
                 x &= x - 1;
             }
         }
     }
-    out
+    out.iter().map(|w| from_words(w)).collect()
 }
 
-/// The consistency hash `H(x) = (sum_i alpha_i y_i, (sum_i beta_i y_i) mod X^16) + x1`, where
-/// `x = (x0, x1)`, `x1` the last [`HASH_BITS`] bits and `y_i` the 128-bit blocks of `x0`.
+/// The consistency hash with `r` rows: `H(x) = (sum_i alpha_{j,i} y_i)_{j < r} + x1`, where
+/// `x = (x0, x1)`, `x1` the last `320 r` bits read as `r` field elements and `y_i` the
+/// 320-bit blocks of `x0`.
 ///
-/// `x0 -> (sum alpha_i y_i, sum beta_i y_i)` with `alpha, beta` uniform is `2^-256`-uniform
-/// on nonzero `x0` (a nonzero `y_i` makes each sum uniform, independently); truncating to 144
-/// bits gives `2^-144`-uniformity (FAEST v1 Proposition 4), and adding `x1` gives a
-/// `2^-144`-universal family that hides `x0` when `x1` is uniform (FAEST v1 Proposition 1).
-/// The bound holds for every input length, unlike the polynomial hash of FAEST v1, whose
-/// degree grows with `lhat`.
+/// For `x0 != 0` some `y_i` is nonzero, so each row's sum is uniform in `E` over its `alpha_j`,
+/// independently: `x0 -> (sum alpha_{j,i} y_i)_j` is `2^{-320 r}`-uniform at every input
+/// length, and adding `x1` gives a `2^{-320 r}`-universal family that hides `x0` when `x1` is
+/// uniform (FAEST v1 Propositions 4 and 1). The consistency check's round needs `320 r`
+/// above `3 n_Delta` plus the target ([`crate::Params::check`]): FAEST v3 Corollary 10.27
+/// union-bounds over the triples of the at most `2^{n_Delta}` openings.
 #[derive(Clone, Debug)]
 pub struct VoleHash {
-    alpha: Vec<Gf>,
-    beta: Vec<Gf>,
-    x0_bits: usize,
+    /// `alpha[j]`: row `j`'s key, one element per block of `x0`.
+    alpha: Vec<Vec<Gf>>,
+    blocks: usize,
 }
 
 impl VoleHash {
-    /// The key for inputs of `lhat` bits, `lhat - HASH_BITS` a multiple of 128, from `chall1`.
-    pub fn new(chall1: &[u8; 32], lhat: usize) -> Self {
-        let x0_bits = lhat - HASH_BITS;
-        assert!(x0_bits.is_multiple_of(128), "x0 is whole 128-bit blocks");
-        let n = x0_bits / 128;
+    /// The key for inputs of `lhat` bits, `lhat - 320 rows` a multiple of 320, from `chall1`.
+    pub fn new(chall1: &[u8], lhat: usize, rows: usize) -> Self {
+        let x0_bits = lhat - FIELD_BITS * rows;
+        assert!(x0_bits.is_multiple_of(FIELD_BITS), "x0 is whole 320-bit blocks");
+        let blocks = x0_bits / FIELD_BITS;
         let mut ro = Ro::new(b"panzk-voleith/volehash");
         ro.absorb(chall1);
-        let mut buf = vec![0u8; 32 * n];
+        let mut buf = vec![0u8; 40 * blocks * rows];
         ro.squeeze(&mut buf);
-        let alpha = buf[..16 * n].chunks_exact(16).map(|c| Gf::from_bytes(c.try_into().unwrap())).collect();
-        let beta = buf[16 * n..].chunks_exact(16).map(|c| Gf::from_bytes(c.try_into().unwrap())).collect();
-        Self { alpha, beta, x0_bits }
+        let all = crate::field::from_bytes_many(&buf);
+        let alpha = all.chunks_exact(blocks.max(1)).take(rows).map(<[Gf]>::to_vec).collect();
+        Self { alpha, blocks }
     }
 
-    pub fn hash(&self, x: &[u64]) -> [u64; HASH_WORDS] {
-        let (mut h2, mut h3) = (Gf::ZERO, Gf::ZERO);
-        for (i, (a, b)) in self.alpha.iter().zip(&self.beta).enumerate() {
-            let y = Gf(x[2 * i] as u128 | (x[2 * i + 1] as u128) << 64);
-            h2 += *a * y;
-            h3 += *b * y;
+    pub fn rows(&self) -> usize {
+        self.alpha.len()
+    }
+
+    /// The `5 r` words of `H(x)`.
+    pub fn hash(&self, x: &[u64]) -> Vec<u64> {
+        let y: Vec<Gf> = (0..self.blocks).map(|i| from_words(&x[FIELD_WORDS * i..])).collect();
+        let x1 = FIELD_WORDS * self.blocks;
+        let mut out = Vec::with_capacity(FIELD_WORDS * self.rows());
+        for (j, a) in self.alpha.iter().enumerate() {
+            let h = if self.blocks == 0 { Gf::ZERO } else { dot(a, &y) };
+            for (k, c) in h.0.iter().enumerate() {
+                out.push(c.0 ^ x[x1 + FIELD_WORDS * j + k]);
+            }
         }
-        let x1 = self.x0_bits / 64;
-        [h2.0 as u64 ^ x[x1], (h2.0 >> 64) as u64 ^ x[x1 + 1], (h3.0 as u64 & 0xffff) ^ x[x1 + 2]]
+        out
     }
 }
 
-/// `x` scaled by a bit: the hash output if `b`, else zero.
-pub fn hash_and_bit(h: &[u64; HASH_WORDS], b: bool) -> [u64; HASH_WORDS] {
+/// `x` scaled by a bit: `x` if `b`, else zero.
+pub fn and_bit_words(h: &[u64], b: bool) -> Vec<u64> {
     let m = 0u64.wrapping_sub(b as u64);
-    [h[0] & m, h[1] & m, h[2] & m]
+    h.iter().map(|w| w & m).collect()
 }
 
 #[cfg(test)]
@@ -279,14 +321,14 @@ mod tests {
     #[test]
     fn reconstruct_agrees_off_the_hidden_leaf() {
         let iv = [9u8; 16];
-        let root = [3u8; 16];
-        for k in [1usize, 4, 7] {
-            let heap = expand_heap(&root, &iv, 2, k);
-            let leaves = expand(&root, &iv, 2, k);
+        let root = [3u8; 32];
+        for (len, k) in [(SeedLen::L128, 1usize), (SeedLen::L256, 4), (SeedLen::L128, 7)] {
+            let heap = expand_heap(&root, len, &iv, 2, k);
+            let leaves = expand(&root, len, &iv, 2, k);
             assert_eq!(&heap[1 << k..], &leaves[..]);
             for hidden in [0, (1 << k) - 1, (1 << k) / 3] {
                 let sib = open(&heap, k, hidden);
-                let rec = reconstruct(&sib, &iv, 2, k, hidden);
+                let rec = reconstruct(&sib, len, &iv, 2, k, hidden);
                 for j in 0..1 << k {
                     if j == hidden {
                         assert_eq!(rec[j], None);
@@ -304,12 +346,13 @@ mod tests {
         let iv = [1u8; 16];
         let k = 4;
         let lhat = 300;
-        let leaves = expand(&[5u8; 16], &iv, 0, k);
-        let seeds: Vec<Seed> = leaves.iter().enumerate().map(|(j, key)| leaf_commit(key, &iv, 0, j as u32).0).collect();
-        let (u, v) = small_vole_prover(&seeds, &iv, 0, lhat, k);
+        let len = SeedLen::L256;
+        let leaves = expand(&[5u8; 32], len, &iv, 0, k);
+        let seeds: Vec<Seed> = leaves.iter().enumerate().map(|(j, key)| leaf_commit(key, len, &iv, 0, j as u32).0).collect();
+        let (u, v) = small_vole_prover(&seeds, len, &iv, 0, lhat, k);
         for h in 0..1 << k {
             let known: Vec<Option<Seed>> = seeds.iter().enumerate().map(|(j, s)| (j != h).then_some(*s)).collect();
-            let q = small_vole_verifier(&known, &iv, 0, lhat, k, h);
+            let q = small_vole_verifier(&known, len, &iv, 0, lhat, k, h);
             for b in 0..k {
                 let want: Vec<u64> = v[b].iter().zip(&u).map(|(x, y)| x ^ if (h >> b) & 1 == 1 { *y } else { 0 }).collect();
                 assert_eq!(q[b], want, "column {b}, hidden {h}");
@@ -340,21 +383,29 @@ mod tests {
 
     #[test]
     fn hash_is_linear_and_masked_by_x1() {
-        let lhat = 128 * 3 + HASH_BITS;
-        let h = VoleHash::new(&[7u8; 32], lhat);
+        let rows = 2;
+        let lhat = 320 * 3 + 320 * rows;
+        let h = VoleHash::new(&[7u8; 50], lhat, rows);
         let nw = words(lhat);
-        let x: Vec<u64> = (0..nw as u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
-        let y: Vec<u64> = (0..nw as u64).map(|i| (i + 3).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)).collect();
-        let mut x = x;
-        let mut y = y;
+        let mut x: Vec<u64> = (0..nw as u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
+        let mut y: Vec<u64> = (0..nw as u64).map(|i| (i + 3).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)).collect();
         mask_tail(&mut x, lhat);
         mask_tail(&mut y, lhat);
         let xy: Vec<u64> = x.iter().zip(&y).map(|(a, b)| a ^ b).collect();
         let (hx, hy, hxy) = (h.hash(&x), h.hash(&y), h.hash(&xy));
-        assert_eq!([hx[0] ^ hy[0], hx[1] ^ hy[1], hx[2] ^ hy[2]], hxy);
-        // A change to x0 alone changes the hash.
+        assert_eq!(hx.len(), 5 * rows);
+        assert_eq!(hx.iter().zip(&hy).map(|(a, b)| a ^ b).collect::<Vec<_>>(), hxy);
+        // A change to x0 alone changes every row of the hash.
         let mut x2 = x.clone();
         x2[0] ^= 1;
-        assert_ne!(h.hash(&x2), hx);
+        let h2 = h.hash(&x2);
+        for j in 0..rows {
+            assert_ne!(h2[5 * j..5 * j + 5], hx[5 * j..5 * j + 5], "row {j}");
+        }
+        // A change to x1 moves the hash by exactly that change.
+        let mut x3 = x.clone();
+        x3[15] ^= 1 << 9;
+        let h3 = h.hash(&x3);
+        assert_eq!(h3[0] ^ hx[0], 1 << 9);
     }
 }
