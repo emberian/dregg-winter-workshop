@@ -278,6 +278,27 @@ theorem shippedPairsJL_rbr (U : Unmodelled) (rbrPair : PairSchedule → Frac)
     ∀ p ∈ shippedPairsJL, rbrPair p ≤ Frac.twoNeg 264 :=
   pairs_rbr U rbrPair .johnsonLinear (radOk_johnsonLinear hP) hW
 
+theorem pairs_qrom (U : Unmodelled) (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → Nat → Frac)
+    (regime : Regime) (hP : ProximityFor U regime) (hW : PairRbrTerms_AsAnalysed U rbrPair)
+    (hQ : PairQromEnvelope rbrPair qromPair) :
+    ∀ p ∈ shippedPairs.filter (·.regime == regime), qromPair p logQueryBudget ≤ Frac.twoNeg targetBits := by
+  intro p hp
+  obtain ⟨hmem, hr⟩ := List.mem_filter.mp hp
+  have hr' : p.regime = regime := by simpa using hr
+  exact pair_qrom_le U rbrPair qromPair hW hQ p (hr' ▸ hP) (List.all_eq_true.mp shippedPairs_checked p hmem)
+
+/-- `qromPair` at `2^64` quantum queries is at most `2^-128` at every unique-decoding pair. -/
+theorem shippedPairsUD_qrom (U : Unmodelled) (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → Nat → Frac)
+    (hP : BCIKS20_Thm1_4_UniqueDecoding U) (hW : PairRbrTerms_AsAnalysed U rbrPair)
+    (hQ : PairQromEnvelope rbrPair qromPair) : ∀ p ∈ shippedPairsUD, qromPair p logQueryBudget ≤ Frac.twoNeg targetBits :=
+  pairs_qrom U rbrPair qromPair .uniqueDecoding (radOk_uniqueDecoding hP) hW hQ
+
+/-- `qromPair` at `2^64` quantum queries is at most `2^-128` at every Johnson-linear pair. -/
+theorem shippedPairsJL_qrom (U : Unmodelled) (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → Nat → Frac)
+    (hP : DKT26_Thm5_12_JohnsonLinear_Preprint U) (hW : PairRbrTerms_AsAnalysed U rbrPair)
+    (hQ : PairQromEnvelope rbrPair qromPair) : ∀ p ∈ shippedPairsJL, qromPair p logQueryBudget ≤ Frac.twoNeg targetBits :=
+  pairs_qrom U rbrPair qromPair .johnsonLinear (radOk_johnsonLinear hP) hW hQ
+
 /-! ## Negative checks -/
 
 /-- One query fewer, in any round of any shipped single schedule, and some term exceeds the budget. -/
@@ -322,6 +343,12 @@ theorem shippedPairs_one_fewer_query_fails :
 theorem shipped_envelope_fails_at_129_bits :
     (shippedUD ++ shippedJL).all (fun p =>
       !decide (qromEnvelope logQueryBudget (challengeRounds p.2) (budget (kBound p.2)) ≤ Frac.twoNeg (targetBits + 1)))
+      = true := by decide +kernel
+
+/-- Nor is the pairs' budget enough for 129 bits. -/
+theorem shippedPairs_envelope_fails_at_129_bits :
+    shippedPairs.all (fun p =>
+      !decide (qromEnvelope logQueryBudget (pairChallengeRounds p) (budget (pairKBound p)) ≤ Frac.twoNeg (targetBits + 1)))
       = true := by decide +kernel
 
 /-- The Johnson-linear schedules do not pass under the unique-decoding analysis: their bounds

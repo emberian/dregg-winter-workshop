@@ -296,4 +296,12 @@ theorem shippedPairsJL_rbr_ark (rbr : Schedule → Frac) (qrom rom : Schedule �
     ∀ p ∈ shippedPairsJL, rbrPair p ≤ Frac.twoNeg 264 :=
   shippedPairsJL_rbr _ rbrPair (arkModel_DKT26 rbr qrom rom) hW
 
+/-- The shipped Johnson-linear pair openings at `2^64` quantum queries: at most `2^-128` under
+`PairRbrTerms_AsAnalysed` and `PairQromEnvelope`. -/
+theorem shippedPairsJL_qrom_ark (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
+    (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → ℕ → Frac)
+    (hW : PairRbrTerms_AsAnalysed (arkModel rbr qrom rom) rbrPair) (hQ : PairQromEnvelope rbrPair qromPair) :
+    ∀ p ∈ shippedPairsJL, qromPair p logQueryBudget ≤ Frac.twoNeg targetBits :=
+  shippedPairsJL_qrom _ rbrPair qromPair (arkModel_DKT26 rbr qrom rom) hW hQ
+
 end DsigArk.JL
