@@ -138,7 +138,10 @@ theorem program_wf (sh : Shape) : ∀ st ∈ sh.program, st.WF := by
 /-! ## The coprocessors' answers -/
 
 open Classical in
-/-- The P-256 call's answer: some signature on `e` verifies under the COSE_Key's key. -/
+/-- The P-256 call's answer: some signature on `e` verifies under the COSE_Key's key. The
+signature is secret and is never in memory, so "some signature" is the exact statement: it is what
+`p256Ecdsa_sound` gives for a satisfying assignment (whose `(r, s)` it reads off the witness), and
+`Relation` asks for nothing more. -/
 noncomputable def p256Spec (cose e : List UInt8) : Bool :=
   decide (∃ q r sg, es256Key cose = some q ∧ ecdsaP256Verify q (beNat e) r sg = true)
 

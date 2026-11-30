@@ -81,6 +81,9 @@ impl DfaCo {
 
     /// Run the automaton on `word` (padded with zeros to [`DfaCo::rows`]): whether it accepts.
     pub fn accepts(&self, word: &[u8]) -> Result<bool, String> {
+        if word.len() > self.rows {
+            return Err(format!("a word of {} bytes, the automaton takes {}", word.len(), self.rows));
+        }
         let mut q = self.init;
         let mut acc = false;
         for r in 0..self.rows {
