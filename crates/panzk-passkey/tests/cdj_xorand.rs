@@ -61,8 +61,8 @@ fn the_circuit_agrees_with_the_automaton_on_the_vectors_and_their_mutations() {
 }
 
 /// A text the automaton rejects, accepted by flipping one row of the last byte: the circuit
-/// refuses the assignment because exactly that row fails, and the circuit without that row
-/// accepts it. So every such row is needed.
+/// refuses the assignment because exactly that row fails, so the circuit without that one row
+/// accepts it. This shows that row is needed for this text; it does not show every row is.
 #[test]
 fn accepting_a_rejected_text_needs_a_false_transition_row() {
     let dfa = panzk_passkey::json::DfaCo::new(artifacts::cdj_dfa(), "cdj").expect("the automaton");

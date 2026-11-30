@@ -227,8 +227,17 @@ need P-256 proved in zero knowledge over `F_p` with `x`, `y` and `e` committed r
   would run as `XorAndZkCo`. Missing: a zero-knowledge prime-field coprocessor, that is
   `prove_zk` with deferred columns and zero-knowledge BitZ bridges onto the hiding table.
 
-Which route gives the smaller proof is not settled. At `n = 16` SHA-256 compressions (385,024
-wires) the plain spine's proof was 205 kB against VOLE-in-the-head's 513 kB (`VOLEITH.md` §5), and
-this half has 327,454 committed wires, so the hiding spine may well win the binary half. The
-hiding spine's masks and blinding add to that, and the measurement on this circuit is not made.
+**The binary half on both backends, measured.** `examples/binary_zk_spine.rs` proves the same
+rows on the hiding spine (`XorAndZkCo` and `WiringZk`, each claim as a linear row the wiring
+fixes), at `065eebf` on the same box:
 
+| shape | hiding spine | VOLE FAEST-128s | VOLE QROM-s |
+| --- | --- | --- | --- |
+| 132 bytes | 1,124,490 B (opening 1,115,450), prove 2.3 s, verify 0.54 s | 454,498 B, 0.72 / 0.74 s | 914,752 B, 1.24 / 1.24 s |
+| 241 bytes | 1,125,120 B (opening 1,116,080), prove 2.6 s, verify 0.45 s | 644,570 B, 1.09 / 0.97 s | 1,294,904 B, 1.74 / 1.67 s |
+
+The spine's proof is almost all its hiding opening, the same for both shapes because both fit
+one `2^20`-bit segment. VOLE-in-the-head grows with the committed wires. Against the classical
+FAEST sets VOLE-in-the-head is smaller and faster at both shapes. Against its QROM-s set, the
+level of the spine's `qrom_128` commitment, it is smaller at 132 bytes and larger at 241: the
+crossover lies between these two shapes (two points; the curve between them is not measured).
