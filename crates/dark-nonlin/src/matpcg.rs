@@ -156,8 +156,8 @@ impl Params {
         if self.t > 1 << 15 {
             return Err(format!("t above 2^15 at {self:?}"));
         }
-        // Each bucket is evaluated whole: mean sub-domain 3 |G| / (3 t^2) = |G| / t^2 at most 2^19, so the padded
-        // buckets stay near 2^20 leaf words (8 MiB) whatever |G| is.
+        // Each bucket is evaluated whole: mean sub-domain 3 |G| / (3 t^2) = |G| / t^2 at most 2^19, so a bucket's
+        // prefix stays near 2^19 leaf words (4 MiB) whatever |G| is.
         if (1usize << (2 * self.m + self.e)) / (self.t * self.t) > 1 << 19 {
             return Err(format!("t = {} too small for |G| = 2^{}: buckets above 2^19 indices", self.t, 2 * self.m + self.e));
         }
