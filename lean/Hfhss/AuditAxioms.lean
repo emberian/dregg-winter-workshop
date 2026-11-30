@@ -882,3 +882,15 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.PcgSacrifice.sacrifice_accepts_error_chosen_after_coin' does not depend on any axioms -/
 #guard_msgs in
 #print axioms Hfhss.PcgSacrifice.sacrifice_accepts_error_chosen_after_coin
+
+/-- info: 'Hfhss.PcgSacrifice.sacResidual_errors_linear' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.PcgSacrifice.sacResidual_errors_linear
+
+/-- info: 'Hfhss.PcgSacrifice.weighted_residual_zero_le' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.PcgSacrifice.weighted_residual_zero_le
+
+/-- info: 'Hfhss.PcgSacrifice.sacrifice_mac_test_accepts_le' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.PcgSacrifice.sacrifice_mac_test_accepts_le

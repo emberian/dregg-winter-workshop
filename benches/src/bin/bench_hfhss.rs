@@ -173,6 +173,7 @@ fn verify_bench3_honest_tm_hss_m1_and_epoch(
     c127_tbl: &C127PeriodTable,
 ) {
     let mut rng = SplitMix64::new(0x2026_1128_0003);
+    let mut key_rng = TmRng::from_secret_seed([0x03; 32]) /* fixed so the bench is reproducible; keys here are synthetic */;
 
     // 1. Verify zero-oracle 2026/1058 `Po2 -> F_{p61}` rounding AND zero-oracle 3-party
     //    Riesel-slice `[m]_{p61} -> [m]_q` lift across 10,000 adversarial boundary trials!
@@ -202,13 +203,13 @@ fn verify_bench3_honest_tm_hss_m1_and_epoch(
         assert!(test_only_carry <= 2);
         carry_hist[test_only_carry] += 1;
 
-        let cr = Dkop27Corr::sample(&mut rng);
+        let cr = Dkop27Corr::sample(&mut key_rng);
         let y_sh = dkop27_round_to_p61([s0, s1, s2], &cr);
         let y_rec = add_p61(add_p61(y_sh[0], y_sh[1]), y_sh[2]);
         let m_exp_p = m_signed.rem_euclid(P61 as i64) as u64;
         assert_eq!(y_rec, m_exp_p, "DKOP27 rounding mismatch at trial {trial}");
 
-        let lc = RieselLiftCorr::sample(&mut rng);
+        let lc = RieselLiftCorr::sample(&mut key_rng);
         let lifted = riesel_lift_fp61_to_zq_3party(y_sh, &lc);
         let sum_q = lifted[0].add(lifted[1]).add(lifted[2]);
         assert_eq!(sum_q, Q27P61::from_signed(m_signed), "Riesel-slice lift mismatch at trial {trial}");
@@ -223,20 +224,20 @@ fn verify_bench3_honest_tm_hss_m1_and_epoch(
             .collect()
     });
     let (s_conj_yw_test, packed_c127) =
-        C127PeriodPackedState::enroll_16heads(c127_tbl, &heads_16_clear, &mut rng);
+        C127PeriodPackedState::enroll_16heads(c127_tbl, &heads_16_clear, &mut key_rng);
     for h_probe in [0usize, 7, 15] {
         let mut q_vec = [0i64; GDN_DIM];
         for v in &mut q_vec {
             *v = ((rng.next_u64() % 9) as i64) - 4;
         }
         let (b_yw, a_yw) =
-            c127_encrypt_head_query(c127_tbl, &s_conj_yw_test, h_probe, &q_vec, &mut rng);
+            c127_encrypt_head_query(c127_tbl, &s_conj_yw_test, h_probe, &q_vec, &mut key_rng);
         let mut w_c = [[Q27P61::ZERO; GDN_DIM]; 3];
         for (c, wc) in w_c.iter_mut().enumerate() {
             packed_c127.contract_custodian_period(c, &b_yw, &a_yw, wc);
         }
         for j in 0..GDN_DIM {
-            let cr = Dkop27Corr::sample(&mut rng);
+            let cr = Dkop27Corr::sample(&mut key_rng);
             let sh = dkop27_round_to_p61([w_c[0][j], w_c[1][j], w_c[2][j]], &cr);
             let got = mul_p61(add_p61(add_p61(sh[0], sh[1]), sh[2]), C127PeriodTable::INV127_P61);
             let mut exp_acc = 0i64;
@@ -253,10 +254,10 @@ fn verify_bench3_honest_tm_hss_m1_and_epoch(
     let mut s_clear: Vec<i64> = (0..(GDN_DIM * GDN_DIM))
         .map(|_| ((rng.next_u64() % 17) as i64) - 8)
         .collect();
-    let (tm_s_conj, mut tm_head) = TmHssHeadState::enroll(&s_clear, &mut rng);
-    let (m1_s_poly, mut m1_head) = M1DualShareHead::enroll(m1_engine, &s_clear, &mut rng);
-    let beaver = BeaverRank1Corr::sample(&mut rng);
-    let m1_beaver = M1BeaverRingCorr::sample(m1_engine, &mut rng);
+    let (tm_s_conj, mut tm_head) = TmHssHeadState::enroll(&s_clear, &mut key_rng);
+    let (m1_s_poly, mut m1_head) = M1DualShareHead::enroll(m1_engine, &s_clear, &mut key_rng);
+    let beaver = BeaverRank1Corr::sample(&mut key_rng);
+    let m1_beaver = M1BeaverRingCorr::sample(m1_engine, &mut key_rng);
 
     for step in 0..2 {
         let alpha = 2i64;
@@ -296,14 +297,14 @@ fn verify_bench3_honest_tm_hss_m1_and_epoch(
         let max_s = s_clear.iter().map(|x| x.abs()).max().unwrap();
         assert!((GDN_DIM as i64) * max_s < (QUARTER27 as i64), "S exceeded noise budget at step {step}");
 
-        let ct_k_tm = TmSubringCt::encrypt(&tm_s_conj, &k_in, &mut rng);
-        let ct_q_tm = TmSubringCt::encrypt(&tm_s_conj, &q_in, &mut rng);
-        let ct_k_m1 = m1_encrypt_query_poly(m1_engine, &m1_s_poly, &k_in, &mut rng);
-        let ct_q_m1 = m1_encrypt_query_poly(m1_engine, &m1_s_poly, &q_in, &mut rng);
+        let ct_k_tm = tm_s_conj.encrypt(&k_in, &mut key_rng).expect("within the row cap");
+        let ct_q_tm = tm_s_conj.encrypt(&q_in, &mut key_rng).expect("within the row cap");
+        let ct_k_m1 = m1_encrypt_query_poly(m1_engine, &m1_s_poly, &k_in, &mut key_rng);
+        let ct_q_m1 = m1_encrypt_query_poly(m1_engine, &m1_s_poly, &q_in, &mut key_rng);
 
-        let cr_p: [Dkop27Corr; GDN_DIM] = std::array::from_fn(|_| Dkop27Corr::sample(&mut rng));
-        let cr_y: [Dkop27Corr; GDN_DIM] = std::array::from_fn(|_| Dkop27Corr::sample(&mut rng));
-        let l_cr: [RieselLiftCorr; GDN_DIM] = std::array::from_fn(|_| RieselLiftCorr::sample(&mut rng));
+        let cr_p: [Dkop27Corr; GDN_DIM] = std::array::from_fn(|_| Dkop27Corr::sample(&mut key_rng));
+        let cr_y: [Dkop27Corr; GDN_DIM] = std::array::from_fn(|_| Dkop27Corr::sample(&mut key_rng));
+        let l_cr: [RieselLiftCorr; GDN_DIM] = std::array::from_fn(|_| RieselLiftCorr::sample(&mut key_rng));
 
         let (p_tm, u_tm, y_tm) = tm_head.step_3custodian_full(
             alpha, beta, &k_in, &ct_k_tm, &v_sh_p61, &ct_q_tm, &cr_p, &cr_y, &l_cr, &beaver,
@@ -451,6 +452,7 @@ fn main() {
     // ========================================================================
     println!("--- Kernel Bench 1: 61-Bit Field (p61) & Quintic B61Ext5 Throughput ---");
     let mut rng = SplitMix64::new(0x1111_2222_3333_4444);
+    let mut key_rng = TmRng::from_secret_seed([0x44; 32]) /* fixed so the bench is reproducible; keys here are synthetic */;
     let n_elem = 4096usize;
     let va: Vec<u64> = (0..n_elem).map(|_| rng.next_p61()).collect();
     let vb: Vec<u64> = (0..n_elem).map(|_| rng.next_p61()).collect();
@@ -781,14 +783,14 @@ fn main() {
     let mut tm_keys = Vec::with_capacity(GDN_HEADS);
     let mut tm_heads = Vec::with_capacity(GDN_HEADS);
     for _ in 0..GDN_HEADS {
-        let (k_conj, h) = TmHssHeadState::enroll(&s_init_zero, &mut rng);
+        let (k_conj, h) = TmHssHeadState::enroll(&s_init_zero, &mut key_rng);
         tm_keys.push(k_conj);
         tm_heads.push(h);
     }
     let mut m1_keys = Vec::with_capacity(GDN_HEADS);
     let mut m1_heads = Vec::with_capacity(GDN_HEADS);
     for _ in 0..GDN_HEADS {
-        let (s_p, h) = M1DualShareHead::enroll(&m1_engine, &s_init_zero, &mut rng);
+        let (s_p, h) = M1DualShareHead::enroll(&m1_engine, &s_init_zero, &mut key_rng);
         m1_keys.push(s_p);
         m1_heads.push(h);
     }
@@ -805,28 +807,28 @@ fn main() {
     }
 
     let ct_k_tm: Vec<TmSubringCt> =
-        tm_keys.iter().map(|ks| TmSubringCt::encrypt(ks, &k_in, &mut rng)).collect();
+        tm_keys.iter().map(|ks| ks.encrypt(&k_in, &mut key_rng).expect("within the row cap")).collect();
     let ct_q_tm: Vec<TmSubringCt> =
-        tm_keys.iter().map(|ks| TmSubringCt::encrypt(ks, &q_in, &mut rng)).collect();
+        tm_keys.iter().map(|ks| ks.encrypt(&q_in, &mut key_rng).expect("within the row cap")).collect();
     let ct_k_m1: Vec<(Vec<Q27P61>, Vec<Q27P61>)> =
-        m1_keys.iter().map(|sp| m1_encrypt_query_poly(&m1_engine, sp, &k_in, &mut rng)).collect();
+        m1_keys.iter().map(|sp| m1_encrypt_query_poly(&m1_engine, sp, &k_in, &mut key_rng)).collect();
     let ct_q_m1: Vec<(Vec<Q27P61>, Vec<Q27P61>)> =
-        m1_keys.iter().map(|sp| m1_encrypt_query_poly(&m1_engine, sp, &q_in, &mut rng)).collect();
+        m1_keys.iter().map(|sp| m1_encrypt_query_poly(&m1_engine, sp, &q_in, &mut key_rng)).collect();
 
     // Fresh non-reused correlations for ALL 16 heads (4,096 dkop + 2,048 Riesel-lift + 16 Beaver)!
     let cr_p_all: Vec<[Dkop27Corr; GDN_DIM]> = (0..GDN_HEADS)
-        .map(|_| std::array::from_fn(|_| Dkop27Corr::sample(&mut rng)))
+        .map(|_| std::array::from_fn(|_| Dkop27Corr::sample(&mut key_rng)))
         .collect();
     let cr_y_all: Vec<[Dkop27Corr; GDN_DIM]> = (0..GDN_HEADS)
-        .map(|_| std::array::from_fn(|_| Dkop27Corr::sample(&mut rng)))
+        .map(|_| std::array::from_fn(|_| Dkop27Corr::sample(&mut key_rng)))
         .collect();
     let lift_all: Vec<[RieselLiftCorr; GDN_DIM]> = (0..GDN_HEADS)
-        .map(|_| std::array::from_fn(|_| RieselLiftCorr::sample(&mut rng)))
+        .map(|_| std::array::from_fn(|_| RieselLiftCorr::sample(&mut key_rng)))
         .collect();
     let beavers: Vec<BeaverRank1Corr> =
-        (0..GDN_HEADS).map(|_| BeaverRank1Corr::sample(&mut rng)).collect();
+        (0..GDN_HEADS).map(|_| BeaverRank1Corr::sample(&mut key_rng)).collect();
     let m1_beavers: Vec<M1BeaverRingCorr> =
-        (0..GDN_HEADS).map(|_| M1BeaverRingCorr::sample(&m1_engine, &mut rng)).collect();
+        (0..GDN_HEADS).map(|_| M1BeaverRingCorr::sample(&m1_engine, &mut key_rng)).collect();
 
     // 3a-1. Pure local dual-share `TM-HSS` contraction kernels (`C_{127}^{(7)}`, `N_sec = 4,608`, 1 custodian, 2 reads `p_t + y_t`):
     //       (i) Slot-CRT `L_0` kernel (`TmHssHeadState`), AND
@@ -860,12 +862,12 @@ fn main() {
     // Period-basis `c18` W-convolution (`c127_mul_period_y`) + `tr_c127_pair` contraction microbenchmarks:
     let zero_16: [Vec<i64>; GDN_HEADS] = std::array::from_fn(|_| vec![0i64; GDN_DIM * GDN_DIM]);
     let (s_conj_yw_bench, packed_c127) =
-        C127PeriodPackedState::enroll_16heads(&c127_tbl, &zero_16, &mut rng);
+        C127PeriodPackedState::enroll_16heads(&c127_tbl, &zero_16, &mut key_rng);
     let ct_k_per: Vec<_> = (0..GDN_HEADS)
-        .map(|h| c127_encrypt_head_query(&c127_tbl, &s_conj_yw_bench, h, &k_in, &mut rng))
+        .map(|h| c127_encrypt_head_query(&c127_tbl, &s_conj_yw_bench, h, &k_in, &mut key_rng))
         .collect();
     let ct_q_per: Vec<_> = (0..GDN_HEADS)
-        .map(|h| c127_encrypt_head_query(&c127_tbl, &s_conj_yw_bench, h, &q_in, &mut rng))
+        .map(|h| c127_encrypt_head_query(&c127_tbl, &s_conj_yw_bench, h, &q_in, &mut key_rng))
         .collect();
 
     let reps_per = 4usize;

@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[dependencies]
+rand_chacha = "0.3"
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha3 = "0.10"
+
 [[bin]]
 name = "bench_hfhss"
 path = "src/bin/bench_hfhss.rs"

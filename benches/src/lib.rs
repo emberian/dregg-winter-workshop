@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Zero-dependency hardware-aligned arithmetic and protocol kernels for `hfhss`:
+//! Hardware-aligned arithmetic and protocol kernels for `hfhss`:
 //!   1. `p61 = 2^61 - 2^54 + 1` zero-multiplier telescoping field arithmetic,
 //!      128-MAC lazy guard-band dot products, Quintic `B61Ext5 = GF(p61)[X]/(X^5 - X - 5)`,
 //!      and standard 64-bit Montgomery REDC comparison baselines.
@@ -28,7 +28,85 @@ const MASK54: u64 = (1u64 << 54) - 1;
 const MASK61: u64 = (1u64 << 61) - 1;
 
 // ============================================================================
-// Deterministic SplitMix64 PRNG (reproducible across architectures)
+// Randomness: SplitMix64 for public and synthetic data, TmRng for secret material
+// ============================================================================
+
+/// A source of 64-bit draws, implemented by [`SplitMix64`] and [`TmRng`]. Generic helpers such as
+/// [`Q27P61::rand`] take any source; every function that draws a key, a custodian share, a mask, a dealer
+/// correlation or encryption randomness takes `&mut TmRng` and nothing else.
+pub trait Draw64 {
+    fn next_u64(&mut self) -> u64;
+    /// An element of `F_{p61}`.
+    fn next_p61(&mut self) -> u64;
+}
+
+impl Draw64 for SplitMix64 {
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        SplitMix64::next_u64(self)
+    }
+    #[inline]
+    fn next_p61(&mut self) -> u64 {
+        SplitMix64::next_p61(self)
+    }
+}
+
+/// ChaCha20 randomness for secret material. Not `Clone`: a copy would replay the same keys and noise.
+/// [`TmRng::from_os_entropy`] for real use; [`TmRng::from_secret_seed`] and [`TmRng::child`] for runs that must
+/// be reproducible, where the seed is itself a secret (whoever holds it derives every key, share and noise
+/// term) and is never printed or logged.
+pub struct TmRng(rand_chacha::ChaCha20Rng);
+
+impl TmRng {
+    pub fn from_os_entropy() -> Self {
+        use rand_core::SeedableRng;
+        Self(rand_chacha::ChaCha20Rng::from_entropy())
+    }
+
+    pub fn from_secret_seed(seed: [u8; 32]) -> Self {
+        use rand_core::SeedableRng;
+        Self(rand_chacha::ChaCha20Rng::from_seed(seed))
+    }
+
+    /// Independent stream `(tag, head, step)` under `master`: ChaCha20's 64-bit stream id carries
+    /// `tag << 56 | head << 32 | step`, injective for `head < 2^24`.
+    pub fn child(master: &[u8; 32], tag: u8, head: usize, step: u32) -> Self {
+        use rand_core::SeedableRng;
+        assert!(head < 1 << 24, "head index {head} does not fit the stream id");
+        let mut r = rand_chacha::ChaCha20Rng::from_seed(*master);
+        r.set_stream(((tag as u64) << 56) | ((head as u64) << 32) | step as u64);
+        Self(r)
+    }
+
+    /// 32 bytes for a fresh secret seed (e.g. a run's master seed).
+    pub fn fresh_seed() -> [u8; 32] {
+        let mut s = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut s);
+        s
+    }
+}
+
+impl Draw64 for TmRng {
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        rand_core::RngCore::next_u64(&mut self.0)
+    }
+    /// Uniform on `F_{p61}` by rejection from 61-bit draws (acceptance `p61 / 2^61 > 0.99`); `next_u64 % p61`
+    /// would favour the residues below `2^64 mod p61 ~ 2^57` by a factor 9/8.
+    #[inline]
+    fn next_p61(&mut self) -> u64 {
+        loop {
+            let v = rand_core::RngCore::next_u64(&mut self.0) >> 3;
+            if v < P61 {
+                return v;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Deterministic SplitMix64 PRNG (reproducible across architectures). Every output reveals the whole
+// state (the output mix is a bijection and the state a counter), so it is for public and synthetic data only.
 // ============================================================================
 
 #[derive(Clone, Copy)]
@@ -1078,7 +1156,7 @@ impl Q27P61 {
     }
 
     #[inline(always)]
-    pub fn rand(rng: &mut SplitMix64) -> Self {
+    pub fn rand<R: Draw64>(rng: &mut R) -> Self {
         Self(rng.next_u64() & MASK27, rng.next_p61())
     }
 
@@ -1355,7 +1433,7 @@ pub fn c127_encrypt_head_query(
     s_conj_yw: &[[Q27P61; C127_DEG]],
     head_idx: usize,
     vec_in: &[i64; GDN_DIM],
-    rng: &mut SplitMix64,
+    rng: &mut TmRng,
 ) -> (Vec<[Q27P61; C127_DEG]>, Vec<[Q27P61; C127_DEG]>) {
     assert!(head_idx < GDN_HEADS);
     let wp = (head_idx + C127PeriodTable::CONJ_SHIFT) % C127_DEG;
@@ -1392,7 +1470,7 @@ impl C127PeriodPackedState {
     pub fn enroll_16heads(
         tbl: &C127PeriodTable,
         heads_row_major: &[Vec<i64>; GDN_HEADS],
-        rng: &mut SplitMix64,
+        rng: &mut TmRng,
     ) -> (Vec<[Q27P61; C127_DEG]>, Self) {
         let mut s_yw = vec![[Q27P61::ZERO; C127_DEG]; GDN_NY];
         for row in &mut s_yw {
@@ -1502,7 +1580,7 @@ pub struct Dkop27Corr {
 }
 
 impl Dkop27Corr {
-    pub fn sample(rng: &mut SplitMix64) -> Self {
+    pub fn sample(rng: &mut TmRng) -> Self {
         let r = rng.next_u64() & (HALF27 - 1);
         let b = rng.next_u64() & 1;
         let pad = (r + HALF27 * b) & MASK27;
@@ -1591,7 +1669,7 @@ impl RieselLiftCorr {
     pub const BIAS51: u64 = 1u64 << 51;
     pub const MASK43: u64 = (1u64 << 43) - 1;
 
-    pub fn sample(rng: &mut SplitMix64) -> Self {
+    pub fn sample(rng: &mut TmRng) -> Self {
         let r_l = rng.next_u64() & 0x7fff;
         let b_l = rng.next_u64() & 1;
         let r_k = rng.next_u64() & MASK27;
@@ -1707,12 +1785,80 @@ pub struct TmSubringCt {
     pub a_weighted: Vec<Q27P61>, // C127_DEG * GDN_NY = 4,608 elements
 }
 
+/// Rows (`b_l0` entries, [`GDN_DIM`] per encryption) one client secret may encrypt. Each row is an LWE sample in
+/// [`TM_N_SEC`] unknowns with noise in `{-1, 0, 1}`, and a custodian knows the plaintext of a public prompt
+/// prefix, so Arora-Ge linearisation needs `C(4611, 3) = 2^33.9` rows; at `2^24` XL needs degree 20 and
+/// `2^182` monomials. The same cap as `TM_SECRET_ROW_CAP` in `validation/src/custody.rs`, the validation
+/// connector's (`validation/concrete_lattice_estimator.py` charges it).
+pub const TM_SECRET_ROW_CAP: u64 = 1 << 24;
+
+/// An encryption that would take a secret past [`TM_SECRET_ROW_CAP`]; refused before any draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TmRowCapExceeded {
+    pub requested_rows: u64,
+    pub rows_used: u64,
+    pub cap: u64,
+}
+
+/// Row counter of one client secret, shared by every [`TmClientKey`] holding it: keyed by a SHA3-256 digest of
+/// the secret, so a key re-derived from the same seed charges the same count. The count lives in this process;
+/// keeping it across restarts needs it stored with the seed.
+fn tm_row_ledger(slots: &[[Q27P61; GDN_NY]; C127_DEG]) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+    use sha3::Digest;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LEDGER: OnceLock<Mutex<HashMap<[u8; 32], Arc<std::sync::atomic::AtomicU64>>>> = OnceLock::new();
+    let mut h = sha3::Sha3_256::new();
+    h.update(b"hfhss tm-hss client secret row ledger");
+    for row in slots {
+        for v in row {
+            h.update(v.0.to_le_bytes());
+            h.update(v.1.to_le_bytes());
+        }
+    }
+    let id: [u8; 32] = h.finalize().into();
+    let mut ledger = LEDGER.get_or_init(Default::default).lock().expect("row ledger poisoned");
+    ledger.entry(id).or_default().clone()
+}
+
+/// The client's TM-HSS secret `s_conj` (`18 x 256` slots), from [`TmHssHeadState::enroll`]. Not `Clone`; the slots
+/// are private; [`TmClientKey::encrypt`] is the only way to encrypt under it and charges every row.
+pub struct TmClientKey {
+    s_conj_slots: Box<[[Q27P61; GDN_NY]; C127_DEG]>,
+    rows_used: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl TmClientKey {
+    fn new(s_conj_slots: Box<[[Q27P61; GDN_NY]; C127_DEG]>) -> Self {
+        let rows_used = tm_row_ledger(&s_conj_slots);
+        Self { s_conj_slots, rows_used }
+    }
+
+    /// Rows this secret has encrypted in this process.
+    pub fn rows_used(&self) -> u64 {
+        self.rows_used.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Encrypts `vec_in` with `a` and noise from `rng`, charging [`GDN_DIM`] rows; the call that would cross
+    /// [`TM_SECRET_ROW_CAP`] is refused before `rng` is touched.
+    pub fn encrypt(&self, vec_in: &[i64; GDN_DIM], rng: &mut TmRng) -> Result<TmSubringCt, TmRowCapExceeded> {
+        let req = GDN_DIM as u64;
+        self.rows_used
+            .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |u| {
+                u.checked_add(req).filter(|&n| n <= TM_SECRET_ROW_CAP)
+            })
+            .map_err(|rows_used| TmRowCapExceeded { requested_rows: req, rows_used, cap: TM_SECRET_ROW_CAP })?;
+        Ok(TmSubringCt::encrypt_with(&self.s_conj_slots, vec_in, rng))
+    }
+}
+
 impl TmSubringCt {
-    /// Encrypts vector `vec_in` (`len = 128`) under secret `s_conj_slots` (`18 x 256` in slot domain).
-    pub fn encrypt(
+    /// Uncapped encryption of `vec_in` (`len = 128`) under `s_conj_slots` (`18 x 256` in slot domain), drawing `a`
+    /// and the noise from `rng`. Private: protocol code reaches it only through [`TmClientKey::encrypt`].
+    fn encrypt_with<R: Draw64>(
         s_conj_slots: &[[Q27P61; GDN_NY]; C127_DEG],
         vec_in: &[i64; GDN_DIM],
-        rng: &mut SplitMix64,
+        rng: &mut R,
     ) -> Self {
         let mut a_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
         let mut e_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
@@ -1782,7 +1928,7 @@ pub struct BeaverRank1Corr {
 }
 
 impl BeaverRank1Corr {
-    pub fn sample(rng: &mut SplitMix64) -> Self {
+    pub fn sample(rng: &mut TmRng) -> Self {
         let mut au_clear = [Q27P61::ZERO; GDN_DIM];
         let mut a_u = [[Q27P61::ZERO; GDN_DIM]; 3];
         for (j, au_dst) in au_clear.iter_mut().enumerate() {
@@ -1834,9 +1980,15 @@ pub struct TmHssHeadState {
 }
 
 impl TmHssHeadState {
-    pub fn enroll(
+    /// Draws the client secret and the custodians' shares of it, of `S_0^T` and of `s S_0^T` from `rng`.
+    pub fn enroll(s_init_row_major: &[i64], rng: &mut TmRng) -> (TmClientKey, Self) {
+        let (s_conj, st) = Self::enroll_with(s_init_row_major, rng);
+        (TmClientKey::new(Box::new(s_conj)), st)
+    }
+
+    fn enroll_with<R: Draw64>(
         s_init_row_major: &[i64],
-        rng: &mut SplitMix64,
+        rng: &mut R,
     ) -> ([[Q27P61; GDN_NY]; C127_DEG], Self) {
         assert_eq!(s_init_row_major.len(), GDN_DIM * GDN_DIM);
         let mut s_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
@@ -2136,14 +2288,14 @@ pub struct M1BeaverRingCorr {
 }
 
 impl M1BeaverRingCorr {
-    pub fn sample(engine: &M1Ring3PrimeEngine, rng: &mut SplitMix64) -> Self {
+    pub fn sample(engine: &M1Ring3PrimeEngine, rng: &mut TmRng) -> Self {
         let n = 32768;
         let a_clear: Vec<Q27P61> = (0..n).map(|_| Q27P61::rand(rng)).collect();
         let b_clear: Vec<Q27P61> = (0..n).map(|_| Q27P61::rand(rng)).collect();
         let mut c_clear = vec![Q27P61::ZERO; n];
         engine.poly_mul_32768_q27p61(&a_clear, &b_clear, &mut c_clear);
 
-        let share_poly = |poly: &[Q27P61], rng: &mut SplitMix64| -> [Vec<Q27P61>; 3] {
+        let share_poly = |poly: &[Q27P61], rng: &mut TmRng| -> [Vec<Q27P61>; 3] {
             let mut s0 = Vec::with_capacity(n);
             let mut s1 = Vec::with_capacity(n);
             let mut s2 = Vec::with_capacity(n);
@@ -2167,7 +2319,7 @@ pub fn m1_encrypt_query_poly(
     engine: &M1Ring3PrimeEngine,
     s_poly: &[Q27P61],
     vec_in: &[i64; GDN_DIM],
-    rng: &mut SplitMix64,
+    rng: &mut TmRng,
 ) -> (Vec<Q27P61>, Vec<Q27P61>) {
     let n = 32768;
     let d = GDN_DIM;
@@ -2205,7 +2357,7 @@ impl M1DualShareHead {
     pub fn enroll(
         engine: &M1Ring3PrimeEngine,
         s_init_row_major: &[i64],
-        rng: &mut SplitMix64,
+        rng: &mut TmRng,
     ) -> (Vec<Q27P61>, Self) {
         let n = 32768;
         let d = GDN_DIM;
@@ -2758,6 +2910,172 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    // ---- TM-HSS client randomness: SplitMix64 key recovery and the per-secret row cap ----
+
+    const SM_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+
+    fn sm_mix(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn inv_odd_u64(a: u64) -> u64 {
+        let mut x = a; // a * a = 1 mod 8 for odd a; each Newton step doubles the correct bits
+        for _ in 0..6 {
+            x = x.wrapping_mul(2u64.wrapping_sub(a.wrapping_mul(x)));
+        }
+        x
+    }
+
+    fn unxorshift(y: u64, k: u32) -> u64 {
+        let mut x = y;
+        for _ in 0..64 / k + 1 {
+            x = y ^ (x >> k);
+        }
+        x
+    }
+
+    /// The SplitMix64 state whose output is `out` (the output mix is a bijection).
+    fn sm_unmix(out: u64) -> u64 {
+        let mut z = unxorshift(out, 31);
+        z = unxorshift(z.wrapping_mul(inv_odd_u64(0x94d0_49bb_1331_11eb)), 27);
+        unxorshift(z.wrapping_mul(inv_odd_u64(0xbf58_476d_1ce4_e5b9)), 30)
+    }
+
+    fn pow_p61(mut b: u64, mut e: u64) -> u64 {
+        let mut r = 1u64;
+        while e > 0 {
+            if e & 1 == 1 {
+                r = mul_p61(r, b);
+            }
+            b = mul_p61(b, b);
+            e >>= 1;
+        }
+        r
+    }
+
+    /// `x` with `M x = rhs` over `F_{p61}`, `M[l][w] = omega_{(l + w) mod 18}` (the `p61` side of `c127_period_to_slots`).
+    fn period_from_slots_p61(rhs: &[u64; C127_DEG]) -> [u64; C127_DEG] {
+        let mut m: Vec<Vec<u64>> = (0..C127_DEG)
+            .map(|l| {
+                let mut row: Vec<u64> = (0..C127_DEG).map(|w| C127_OMEGA_P61[(l + w) % C127_DEG] % P61).collect();
+                row.push(rhs[l]);
+                row
+            })
+            .collect();
+        for c in 0..C127_DEG {
+            let piv = (c..C127_DEG).find(|&r| m[r][c] != 0).expect("period map is invertible mod p61");
+            m.swap(c, piv);
+            let inv = pow_p61(m[c][c], P61 - 2);
+            for v in m[c].iter_mut() {
+                *v = mul_p61(*v, inv);
+            }
+            for r in 0..C127_DEG {
+                if r != c && m[r][c] != 0 {
+                    let f = m[r][c];
+                    for k in 0..=C127_DEG {
+                        let t = mul_p61(f, m[c][k]);
+                        m[r][k] = sub_p61(m[r][k], t);
+                    }
+                }
+            }
+        }
+        std::array::from_fn(|l| m[l][C127_DEG])
+    }
+
+    /// Key recovery from one TM-HSS ciphertext's public `a_weighted`, assuming the client drew enrollment and then
+    /// this encryption from one SplitMix64 stream (the code before `TmRng`). Undo the public weighting and the
+    /// period-to-slot map on the `p61` side to read raw `Q27P61::rand` outputs `next_u64 mod p61`; each leaves at
+    /// most 9 candidates for the 64-bit output, hence for the generator state; the next two `a` draws confirm one.
+    /// The state is a counter, so stepping it back over the enrollment's draws (a count fixed by the public
+    /// layout) replays the secret's ternary draws. `None` when no candidate is confirmed.
+    fn recover_client_key_from_splitmix_ciphertext(ct: &TmSubringCt) -> Option<[[Q27P61; GDN_NY]; C127_DEG]> {
+        let a_per_col = |y: usize| -> [u64; C127_DEG] {
+            let slots: [u64; C127_DEG] = std::array::from_fn(|l| {
+                mul_p61(ct.a_weighted[l * GDN_NY + y].1, pow_p61(C127_W0_P61[l] % P61, P61 - 2))
+            });
+            period_from_slots_p61(&slots)
+        };
+        let a0 = a_per_col(0);
+        // Encryption draws, per (y, w): `a.0`, `a.1`, noise. Output 2 is `a_per[y = 0][w = 0].1`.
+        let mut found = None;
+        for k in 0..=8u64 {
+            let Some(out) = (a0[0] as u128 + k as u128 * P61 as u128).try_into().ok() else { continue };
+            let st2 = sm_unmix(out);
+            let ok = (1..3u64).all(|w| sm_mix(st2.wrapping_add(3 * w * SM_GAMMA)) % P61 == a0[w as usize]);
+            if ok {
+                found = Some(st2);
+                break;
+            }
+        }
+        let st2 = found?;
+        let n_enroll = (GDN_NY * C127_DEG + C127_DEG * GDN_NY * 4 + GDN_DIM * GDN_DIM * 4 + GDN_DIM * TM_N_SEC * 4) as u64;
+        // The enrollment's first draw (the secret's first coefficient) is at state `st2 - (n_enroll + 1) gamma`.
+        let mut st = st2.wrapping_sub((n_enroll + 1).wrapping_mul(SM_GAMMA));
+        let mut s_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
+        for y in 0..GDN_NY {
+            let per: [Q27P61; C127_DEG] = std::array::from_fn(|_| {
+                let t = (sm_mix(st) % 3) as i64 - 1;
+                st = st.wrapping_add(SM_GAMMA);
+                Q27P61::from_signed(t)
+            });
+            let sl = c127_period_to_slots(&per);
+            for l in 0..C127_DEG {
+                s_slots[l][y] = sl[l];
+            }
+        }
+        Some(std::array::from_fn(|l| negacyclic_conj_q27p61(&s_slots[l]).try_into().expect("GDN_NY slots")))
+    }
+
+    /// Against the earlier client path (enrollment and encryption from one SplitMix64 stream) one ciphertext gives
+    /// the whole client secret; against `TmRng` the same attack confirms no state and recovers nothing.
+    #[test]
+    fn one_ciphertext_gives_the_client_key_under_splitmix_and_nothing_under_tmrng() {
+        let s0 = vec![0i64; GDN_DIM * GDN_DIM];
+        let q: [i64; GDN_DIM] = std::array::from_fn(|i| (i as i64 % 9) - 4);
+
+        let mut rng = SplitMix64::new(0x0dd5_eed5);
+        let (s_conj, _st) = TmHssHeadState::enroll_with(&s0, &mut rng);
+        let ct = TmSubringCt::encrypt_with(&s_conj, &q, &mut rng);
+        let got = recover_client_key_from_splitmix_ciphertext(&ct).expect("state confirmed from the public a");
+        assert!(got == s_conj, "recovered secret differs from the client's");
+
+        let mut trng = TmRng::from_os_entropy();
+        let (key, _st) = TmHssHeadState::enroll(&s0, &mut trng);
+        let ct = key.encrypt(&q, &mut trng).unwrap();
+        assert!(recover_client_key_from_splitmix_ciphertext(&ct).is_none());
+    }
+
+    /// A secret one encryption below `TM_SECRET_ROW_CAP` is served and charged; the next is refused and charges
+    /// nothing; a key re-derived from the same seed holds the same secret and is refused too; another secret is not.
+    #[test]
+    fn tm_client_key_stops_at_the_row_cap_and_rederived_keys_share_the_count() {
+        let s0 = vec![0i64; GDN_DIM * GDN_DIM];
+        let q = [1i64; GDN_DIM];
+        let seed = [0xc4; 32];
+        let (key, _st) = TmHssHeadState::enroll(&s0, &mut TmRng::from_secret_seed(seed));
+        let req = GDN_DIM as u64;
+        key.rows_used.store(TM_SECRET_ROW_CAP - req, std::sync::atomic::Ordering::SeqCst);
+        let mut r = TmRng::from_os_entropy();
+        assert!(key.encrypt(&q, &mut r).is_ok());
+        assert_eq!(key.rows_used(), TM_SECRET_ROW_CAP);
+        assert_eq!(
+            key.encrypt(&q, &mut r).err(),
+            Some(TmRowCapExceeded { requested_rows: req, rows_used: TM_SECRET_ROW_CAP, cap: TM_SECRET_ROW_CAP })
+        );
+        assert_eq!(key.rows_used(), TM_SECRET_ROW_CAP);
+
+        let (again, _st) = TmHssHeadState::enroll(&s0, &mut TmRng::from_secret_seed(seed));
+        assert!(again.s_conj_slots == key.s_conj_slots);
+        assert_eq!(again.rows_used(), TM_SECRET_ROW_CAP);
+        assert!(again.encrypt(&q, &mut r).is_err());
+
+        let (other, _st) = TmHssHeadState::enroll(&s0, &mut TmRng::from_secret_seed([0xc5; 32]));
+        assert_eq!(other.rows_used(), 0);
+        assert!(other.encrypt(&q, &mut r).is_ok());
+    }
+
     #[test]
     #[should_panic(expected = "query coordinate exceeds i64 Q27 range")]
     fn c127_encrypt_head_query_rejects_i64_overflow() {
@@ -2765,7 +3083,7 @@ mod tests {
         let s_conj = vec![[Q27P61::ZERO; C127_DEG]; GDN_NY];
         let mut bad_q = [0i64; GDN_DIM];
         bad_q[0] = i64::MAX;
-        let mut rng = SplitMix64::new(42);
+        let mut rng = TmRng::from_secret_seed([42; 32]);
         let _ = c127_encrypt_head_query(&tbl, &s_conj, 0, &bad_q, &mut rng);
     }
 }
