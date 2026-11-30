@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! One MoE layer (Sarvam-30B, `sarvamai/sarvam-30b`) on three custodian OS processes, with the expert-access strategy
+//! selectable: `leaky` (opens the routing), `dense` (every expert), `dlsn` (dense linear, sparse nonlinear), `union`
+//! (opens the batch's expert union, `dlsn` inside it). The layer, router and strategies are in
+//! `sarvam_moe_3proc/moe.rs`; the exact comparison and top-k in `sarvam_moe_3proc/gates.rs`.
+//!
+//! ## Security model
+//! Three custodians, at most one corrupt, actively malicious, security with abort: the model of
+//! `bonsai27b_full_layer0_3proc/mpc.rs`, whose authenticated additive `Fp61` shares, verified truncations and splines,
+//! Beaver products, coins and zero tests this binary uses unchanged, plus the replicated products of
+//! `dark_attention_3proc/rep.rs`. The weights are public (an open model); the client's activations, the routing and
+//! the gate weights are secret, except what a strategy opens by design (`leaky`: every token's experts; `union`: the
+//! batch's expert union). The client sees only the opened output and its MAC.
+//!
+//! Usage: `sarvam_moe_3proc [--strategy leaky,dense,dlsn,union] [--t N] [--shape d,f,e,k,fs] [--wseed S]
+//! [--sarvam DIR --layer L] [--x-file PATH] [--threads N] [--json PATH] [--tamper CLASS@ID] [--weaken W]`.
+//! Without `--sarvam` the weights are synthetic (`--shape`, default `256,64,16,4,64`). `--x-file`: `t x d` little-endian
+//! `f32` inputs (the post-attention RMSNorm output); default: Gaussian with standard deviation 0.5.
+
+#[allow(dead_code, unused_imports)]
+#[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
+mod mpc;
+#[allow(dead_code)]
+#[path = "bonsai27b_full_layer0_3proc/net.rs"]
+mod net;
+#[allow(dead_code)]
+#[path = "dark_custodiand/ops.rs"]
+mod ops;
+#[allow(dead_code)]
+#[path = "dark_attention_3proc/rep.rs"]
+mod rep;
+#[path = "sarvam_moe_3proc/check.rs"]
+mod check;
+#[path = "sarvam_moe_3proc/gates.rs"]
+mod gates;
+#[path = "sarvam_moe_3proc/moe.rs"]
+mod moe;
+#[path = "sarvam_moe_3proc/reference.rs"]
+mod reference;
+#[path = "sarvam_moe_3proc/weights.rs"]
+mod weights;
+
+use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub};
+use moe::{moe_forward, Bounds, ExpertAccess, Tables, FX, FY};
+use mpc::{fp_from_i128, fp_signed, Party};
+use net::*;
+use rep::RepSeeds;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::Instant;
+use weights::{MoeShape, MoeWeights};
+
+fn urandom32() -> [u8; 32] {
+    use std::io::Read;
+    let mut b = [0u8; 32];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("urandom");
+    b
+}
+
+fn arg(args: &[String], k: &str) -> Option<String> {
+    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
+}
+
+pub fn strategy(name: &str) -> Result<Box<dyn ExpertAccess>, String> {
+    Ok(match name {
+        "leaky" => Box::new(moe::Leaky),
+        "dense" => Box::new(moe::Dense),
+        "dlsn" => Box::new(moe::Dlsn { cols: None }),
+        "union" => Box::new(moe::Union),
+        _ => return Err(format!("unknown strategy {name} (leaky, dense, dlsn, union)")),
+    })
+}
+
+/// The public weights a run uses, from the same arguments in the client and every custodian.
+fn load_weights(args: &[String]) -> Result<MoeWeights, String> {
+    if let Some(dir) = arg(args, "--sarvam") {
+        let layer: usize = arg(args, "--layer").unwrap_or("1".into()).parse().map_err(|_| "bad --layer")?;
+        MoeWeights::load_sarvam(Path::new(&dir), layer)
+    } else {
+        let sh = MoeShape::parse(&arg(args, "--shape").unwrap_or("256,64,16,4,64".into()))?;
+        let seed: u64 = arg(args, "--wseed").unwrap_or("1".into()).parse().map_err(|_| "bad --wseed")?;
+        Ok(MoeWeights::synthetic(sh, seed))
+    }
+}
+
+/// The weight arguments forwarded to the custodians.
+fn weight_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for k in ["--sarvam", "--layer", "--shape", "--wseed"] {
+        if let Some(v) = arg(args, k) {
+            out.push(k.to_string());
+            out.push(v);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Custodian
+// ---------------------------------------------------------------------------------------------------------------
+
+fn custodian_main(args: &[String]) -> Result<(), String> {
+    let id: usize = arg(args, "--custodian").unwrap().parse().map_err(|_| "bad --custodian")?;
+    let dir = PathBuf::from(arg(args, "--dir").ok_or("--dir missing")?);
+    let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
+    let t: usize = arg(args, "--t").ok_or("--t missing")?.parse().map_err(|_| "bad --t")?;
+    let mut access = strategy(&arg(args, "--strategy").ok_or("--strategy missing")?)?;
+    dark_pouw::par::set_num_threads(threads);
+    let t_load = Instant::now();
+    let w = load_weights(args)?;
+    let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
+    let tabs = Tables::new();
+    let b = Bounds::default();
+    let mut net = Mesh::start(id, &dir, false).map_err(|e| format!("mesh: {e}"))?;
+    let (mut pair, mut rpair) = ([[0u8; 32]; 3], [[0u8; 32]; 3]);
+    for j in 0..3 {
+        if j == id {
+            continue;
+        }
+        if id < j {
+            pair[j] = urandom32();
+            rpair[j] = urandom32();
+            net.send_to(j, [pair[j], rpair[j]].concat(), Traffic::Offline);
+        } else {
+            let m = net.recv_from(j, Traffic::Offline);
+            pair[j].copy_from_slice(&m[..32]);
+            rpair[j].copy_from_slice(&m[32..64]);
+        }
+    }
+    let mut p = Party::new(net, pair, urandom32());
+    let mut seeds = RepSeeds { id, pair: rpair, call: 0 };
+    p.tamper = arg(args, "--tamper");
+    for wk in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
+        match wk {
+            "freivalds" => p.checks.freivalds = false,
+            "mac" => p.checks.mac = false,
+            "range" => p.checks.range = false,
+            _ => return Err(format!("unknown --weaken {wk}")),
+        }
+    }
+    let inp = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
+    if inp.len() != t * w.sh.d {
+        return Err(format!("input share has {} elements, expected {}", inp.len(), t * w.sh.d));
+    }
+    p.net.client.send(b"READY").map_err(|e| e.to_string())?;
+    if p.net.client.recv().map_err(|e| e.to_string())? != b"GO" {
+        return Err("expected GO".into());
+    }
+    let t_on = Instant::now();
+    p.net.set_stage("input");
+    let x = p.auth3(&inp);
+    let (y, rep) = moe_forward(&mut p, &mut seeds, &tabs, &w, &b, access.as_mut(), &x, t);
+    p.stage("output_check");
+    let mut yv = y.v.clone();
+    if p.fire("output") {
+        yv[0] = fp61_add(yv[0], 1 << FY);
+    }
+    p.open_to_client("y", FY, &yv);
+    p.send_output_macs(&y);
+    let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
+    p.net.set_stage("done");
+    let stages: Vec<String> = p
+        .net
+        .stats
+        .iter()
+        .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.2},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{},\"calls\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds, s.calls))
+        .collect();
+    let tot = |f: &dyn Fn(&net::StageStat) -> u64| -> u64 { p.net.stats.iter().map(|(_, s)| f(s)).sum() };
+    let opened: Vec<String> = rep.opened_experts.iter().map(|v| format!("{v:?}")).collect();
+    let json = format!(
+        "{{\"id\":{id},\"threads\":{threads},\"strategy\":\"{}\",\"load_ms\":{load_ms:.1},\"online_ms\":{online_ms:.2},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{},\"spline_gates\":{},\"freivalds_checked\":{},\"opened_experts\":[{}],\"tamper\":{:?},\"tamper_fired\":{},\"stages\":{{{}}}}}",
+        access.name(),
+        tot(&|s| s.online_sent),
+        tot(&|s| s.offline_sent),
+        tot(&|s| s.rounds),
+        p.spline_gates,
+        rep.checked,
+        opened.join(","),
+        p.tamper.clone().unwrap_or_default(),
+        p.tamper_fired(),
+        stages.join(","),
+    );
+    p.net.client.send(format!("STATS{json}").as_bytes()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------------------------------------------
+
+fn client_delta(macs: &[Vec<u8>]) -> Option<u64> {
+    let parts: Vec<(u64, u64)> = macs.iter().map(|m| (u64::from_le_bytes(m[4..12].try_into().unwrap()), u64::from_le_bytes(m[12..20].try_into().unwrap()))).collect();
+    let mut delta = 0u64;
+    for j in 0..3 {
+        let (from1, from2) = (parts[(j + 1) % 3].1, parts[(j + 2) % 3].0);
+        if from1 != from2 {
+            return None;
+        }
+        delta = fp61_add(delta, from1);
+    }
+    Some(delta)
+}
+
+fn client_mac_check(y: &[u64], macs: &[Vec<u8>]) -> bool {
+    let Some(delta) = client_delta(macs) else { return false };
+    let shares: Vec<Vec<u64>> = macs.iter().map(|m| dec_u64(&m[20..])).collect();
+    if shares.iter().any(|s| s.len() != y.len()) {
+        return false;
+    }
+    (0..y.len()).all(|i| fp61_add(fp61_add(shares[0][i], shares[1][i]), shares[2][i]) == fp61_mul(delta, y[i]))
+}
+
+struct Outcome {
+    y: Vec<u64>,
+    mac_ok: bool,
+    stats: Vec<String>,
+    wall_ms: f64,
+}
+
+/// Spawn three custodians, send each an additive share of `x`, collect the opened output, its MACs and the stats.
+fn run_procs(cargs: &[String], x: &[i64], out_len: usize, threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<Outcome, String> {
+    let mut s0 = Stream::new(&urandom32(), "client/share0", 0);
+    let mut s1 = Stream::new(&urandom32(), "client/share1", 0);
+    let mut shares: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::with_capacity(x.len()));
+    for &v in x {
+        let (a, b) = (s0.fp(), s1.fp());
+        shares[0].push(a);
+        shares[1].push(b);
+        shares[2].push(fp61_sub(fp61_sub(fp_from_i128(v as i128), a), b));
+    }
+    let dir = std::env::temp_dir().join(format!("moe3p-{}-{}", std::process::id(), urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let listener = UnixListener::bind(dir.join("client.sock")).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let errs: Vec<PathBuf> = (0..3).map(|i| dir.join(format!("custodian{i}.err"))).collect();
+    let mut children: Vec<Child> = Vec::new();
+    for i in 0..3 {
+        let mut c = Command::new(&exe);
+        c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(cargs).args(["--threads", &threads.to_string()]);
+        if let Some((class, who)) = tamper {
+            if who == i {
+                c.args(["--tamper", class]);
+            }
+        }
+        if let Some(wk) = weaken {
+            c.args(["--weaken", wk]);
+        }
+        c.stderr(std::fs::File::create(&errs[i]).map_err(|e| e.to_string())?);
+        children.push(c.spawn().map_err(|e| e.to_string())?);
+    }
+    let abort = |children: &mut Vec<Child>, what: String| -> String {
+        let mut codes = Vec::new();
+        for c in children.iter_mut() {
+            if c.try_wait().ok().flatten().is_none() {
+                let _ = c.kill();
+            }
+            codes.push(c.wait().map(|s| s.code()).unwrap_or(None));
+        }
+        let tails: Vec<String> = errs.iter().map(|e| std::fs::read_to_string(e).unwrap_or_default().lines().filter(|l| l.contains("panicked") || l.contains("MAC") || l.contains("rror")).take(3).collect::<Vec<_>>().join(" | ")).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        format!("CUSTODIAN_ABORT ({what}) exit codes {codes:?} stderr {tails:?}")
+    };
+    let mut links: Vec<Option<Link>> = vec![None, None, None];
+    for _ in 0..3 {
+        let (s, _) = listener.accept().map_err(|e| e.to_string())?;
+        let mut l = Link::new(s).map_err(|e| e.to_string())?;
+        let id = l.recv().map_err(|e| e.to_string())?[0] as usize;
+        links[id] = Some(l);
+    }
+    let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
+    for (i, l) in links.iter_mut().enumerate() {
+        if let Err(e) = l.send(&enc_u64(&shares[i])) {
+            return Err(abort(&mut children, format!("input send: {e}")));
+        }
+    }
+    for l in links.iter_mut() {
+        match l.recv() {
+            Ok(m) if m == b"READY" => {}
+            Ok(_) => return Err(abort(&mut children, "expected READY".into())),
+            Err(e) => return Err(abort(&mut children, format!("before READY: {e}"))),
+        }
+    }
+    let t0 = Instant::now();
+    for l in links.iter_mut() {
+        if let Err(e) = l.send(b"GO") {
+            return Err(abort(&mut children, format!("GO: {e}")));
+        }
+    }
+    let recv_all = |links: &mut Vec<Link>| -> Result<Vec<Vec<u8>>, String> { links.iter_mut().map(|l| l.recv().map_err(|e| e.to_string())).collect() };
+    let outs = match recv_all(&mut links) {
+        Ok(m) => m,
+        Err(e) => return Err(abort(&mut children, format!("output: {e}"))),
+    };
+    let mut y = vec![0u64; out_len];
+    for m in &outs {
+        let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
+        let sv = dec_u64(&m[8 + tl..]);
+        if sv.len() != out_len {
+            return Err(abort(&mut children, format!("output share has {} elements, expected {out_len}", sv.len())));
+        }
+        for (acc, v) in y.iter_mut().zip(sv) {
+            *acc = fp61_add(*acc, v);
+        }
+    }
+    let macs = match recv_all(&mut links) {
+        Ok(m) if m.iter().all(|x| x.starts_with(b"MACS")) => m,
+        Ok(_) => return Err(abort(&mut children, "expected MACS".into())),
+        Err(e) => return Err(abort(&mut children, format!("MACS: {e}"))),
+    };
+    let mac_ok = client_mac_check(&y, &macs);
+    let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let stats = match recv_all(&mut links) {
+        Ok(m) if m.iter().all(|x| x.starts_with(b"STATS")) => m.iter().map(|x| String::from_utf8_lossy(&x[5..]).to_string()).collect(),
+        Ok(_) => return Err(abort(&mut children, "expected STATS".into())),
+        Err(e) => return Err(abort(&mut children, format!("STATS: {e}"))),
+    };
+    for c in children.iter_mut() {
+        let st = c.wait().map_err(|e| e.to_string())?;
+        if !st.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("custodian exited with {st}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(Outcome { y, mac_ok, stats, wall_ms })
+}
+
+fn gauss(s: &mut Stream) -> f64 {
+    let u1 = (s.fp() as f64 + 1.0) / (mpc_p61() as f64 + 1.0);
+    let u2 = s.fp() as f64 / mpc_p61() as f64;
+    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+}
+
+fn mpc_p61() -> u64 {
+    dark_nonlin::field61::P61
+}
+
+/// Client inputs at `2^FX`.
+fn inputs(args: &[String], t: usize, d: usize) -> Result<Vec<i64>, String> {
+    let q = |v: f64| (v * (1u64 << FX) as f64).round() as i64;
+    if let Some(path) = arg(args, "--x-file") {
+        let raw = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+        if raw.len() < 4 * t * d {
+            return Err(format!("{path}: {} bytes, need {} for t = {t}", raw.len(), 4 * t * d));
+        }
+        Ok(raw[..4 * t * d].chunks_exact(4).map(|c| q(f32::from_le_bytes(c.try_into().unwrap()) as f64)).collect())
+    } else {
+        let seed: u64 = arg(args, "--xseed").unwrap_or("7".into()).parse().map_err(|_| "bad --xseed")?;
+        let mut st = Stream::new(&[seed as u8; 32], "moe/x", seed);
+        Ok((0..t * d).map(|_| q(0.5 * gauss(&mut st))).collect())
+    }
+}
+
+fn bench_main(args: &[String]) -> Result<(), String> {
+    let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
+    let t: usize = arg(args, "--t").unwrap_or("1".into()).parse().map_err(|_| "bad --t")?;
+    let names = arg(args, "--strategy").unwrap_or("leaky,dense,dlsn,union".into());
+    let tamper = arg(args, "--tamper");
+    let tamper = tamper.as_deref().map(|s| {
+        let (c, who) = s.split_once('@').unwrap_or((s, "0"));
+        (c, who.parse::<usize>().unwrap_or(0))
+    });
+    let weaken = arg(args, "--weaken");
+    let t_load = Instant::now();
+    let w = load_weights(args)?;
+    eprintln!("weights loaded in {:.1} s", t_load.elapsed().as_secs_f64());
+    let sh = w.sh;
+    let x = inputs(args, t, sh.d)?;
+    let r = reference::reference(&w, &x, t);
+    eprintln!(
+        "reference: max |logit| {:.3}, |gate| {:.3}, |up| {:.3}, |act| {:.3}, |y| {:.3}; min routing sum {:.4}; min top-k gap {:.2e}",
+        r.maxima[0], r.maxima[1], r.maxima[2], r.maxima[3], r.maxima[4], r.min_sum, r.gap.iter().cloned().fold(f64::INFINITY, f64::min)
+    );
+    let mut rows = Vec::new();
+    for name in names.split(',') {
+        strategy(name)?;
+        let mut cargs = weight_args(args);
+        cargs.extend(["--t".into(), t.to_string(), "--strategy".into(), name.to_string()]);
+        let out = match run_procs(&cargs, &x, t * sh.d, threads, tamper, weaken.as_deref()) {
+            Ok(o) => o,
+            Err(e) => {
+                println!("{name}: {e}");
+                rows.push(format!("{{\"strategy\":\"{name}\",\"t\":{t},\"aborted\":{:?}}}", e));
+                continue;
+            }
+        };
+        let yf: Vec<f64> = out.y.iter().map(|&v| fp_signed(v) as f64 / (1u64 << FY) as f64).collect();
+        let err = yf.iter().zip(&r.y).map(|(a, b)| (a - b).abs()).fold(0f64, f64::max);
+        let scale = r.y.iter().map(|v| v.abs()).fold(0f64, f64::max);
+        println!("{name:>6} t={t}: max |y - ref| {err:.3e} (max |ref| {scale:.3}), client MAC {}, wall {:.1} ms", if out.mac_ok { "ok" } else { "FAIL" }, out.wall_ms);
+        for s in &out.stats {
+            let ms = json_num(s, "online_ms");
+            let sent = json_num(s, "online_sent");
+            let rounds = json_num(s, "rounds");
+            println!("        custodian {}: online {ms:.1} ms, sent {:.3} MB, rounds {rounds:.0}", json_num(s, "id"), sent / 1e6);
+        }
+        rows.push(format!("{{\"strategy\":\"{name}\",\"t\":{t},\"max_abs_err\":{err:.4e},\"max_abs_ref\":{scale:.4},\"client_mac_ok\":{},\"wall_ms\":{:.2},\"custodians\":[{}]}}", out.mac_ok, out.wall_ms, out.stats.join(",")));
+    }
+    if let Some(path) = arg(args, "--json") {
+        let sel: Vec<String> = r.sel.iter().map(|s| format!("{s:?}")).collect();
+        let json = format!("{{\"shape\":\"{}\",\"t\":{t},\"threads\":{threads},\"reference_selection\":[{}],\"min_topk_gap\":{:.4e},\"runs\":[{}]}}\n", sh.args(), sel.join(","), r.gap.iter().cloned().fold(f64::INFINITY, f64::min), rows.join(","));
+        std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn json_num(s: &str, key: &str) -> f64 {
+    let pat = format!("\"{key}\":");
+    s.find(&pat).map(|i| s[i + pat.len()..].chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-' || *c == 'e').collect::<String>().parse().unwrap_or(f64::NAN)).unwrap_or(f64::NAN)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let res = if args.iter().any(|a| a == "--custodian") { custodian_main(&args) } else { bench_main(&args) };
+    if let Err(e) = res {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests;
