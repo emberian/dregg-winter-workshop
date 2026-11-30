@@ -19,9 +19,11 @@
 //! that supplies one. A column the file and the rebuild leave unassigned is refused. In Lean,
 //! `fileWitness` is this reading of the lines `witnessText` renders, `fileWitness_eq` proves it
 //! is dsig's honest witness on every cell, and `committedLines_not_fixed`,
-//! `committedLines_keys_nodup` and `sparseFrom_canonical` prove the emitted lines pass every
-//! refusal here; that this parser reads the rendered text back to those lines is checked by the
-//! tests on the emitted files, not proved. A `.ports` file has one line per port word,
+//! `committedLines_keys_nodup` and `sparseFrom_canonical` prove the emitted lines have no fixed
+//! column, no column twice, and canonical sparse rows. The other refusals (header counts, line
+//! lengths, rows past a table, columns the descriptor lacks or does not let a file assign) and the
+//! claim that this parser reads the rendered text back to those lines are checked by the tests on
+//! the emitted files, not proved. A `.ports` file has one line per port word,
 //! `<in|out> <index> <name>` followed by the table, column and row of each of its cells, the low
 //! 32-bit half first (`portsText`); the Lean theorems `statementOf_input` and
 //! `statementOf_output` say the statement holds the halves of the word there.
