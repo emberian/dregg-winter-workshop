@@ -329,6 +329,19 @@ theorem lowerChecked_sound (r : Region) (bits : List Nat) (c : RegionCircuit)
   obtain ⟨_, hl, hpl, hwf⟩ := lowerChecked_wf h
   exact ⟨hwf, lowerTop_sound r bits c hl v xs ((hg_holds_iff c hpl v).mp hholds) hzero hpub hok⟩
 
+/-- The output types a checked circuit declares are the region's: a verifier reading an output as
+a word, a field element or a table index reads it as `Region.eval` produces it. -/
+theorem lowerTop_outputTys {r : Region} {bits : List Nat} {c : RegionCircuit}
+    (h : lowerTop r bits = .ok c) : c.outputTys = r.outTys := by
+  unfold lowerTop at h
+  simp only [bind, Except.bind, pure, Except.pure] at h
+  repeat' split at h
+  all_goals (cases h; try rfl)
+
+theorem lowerChecked_outputTys {r : Region} {bits : List Nat} {c : RegionCircuit}
+    (h : lowerChecked r bits = .ok c) : c.outputTys = r.outTys :=
+  lowerTop_outputTys (lowerChecked_wf h).2.1
+
 /-! ## Teeth -/
 
 /-- A box whose input is a table index: `y = [10, 20][i]`. -/
@@ -382,7 +395,7 @@ def shortPayloadCircuit : RegionCircuit :=
              edges := [⟨.lookup 2 0, [Fp61.ofNat 7], [0], [1]⟩, ⟨.lookup 2 0, [Fp61.ofNat 9, Fp61.ofNat 5], [2], [3]⟩],
              inputs := [0, 2], outputs := [1, 3] },
     nPublic := 2, nOutputs := 2, inputTys := [.index, .index], inputBits := [0, 0],
-    outputBits := [none, none], rangeLookups := 0, hints := [] }
+    outputTys := [.field, .field], outputBits := [none, none], rangeLookups := 0, hints := [] }
 
 def shortVals : Assign := fun w =>
   if w = 0 then Fp61.ofNat 1 else if w = 1 then Fp61.ofNat 9 else if w = 2 then Fp61.ofNat 0 else Fp61.ofNat 9

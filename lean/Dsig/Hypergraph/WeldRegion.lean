@@ -610,6 +610,8 @@ structure RegionCircuit where
   nOutputs : Nat
   inputTys : List Ty
   inputBits : List Nat
+  /-- The region's output types (`Region.outTys`): how a verifier reads each output value. -/
+  outputTys : List Ty
   outputBits : List (Option Nat)
   rangeLookups : Nat
   /-- One hint per witness wire, in the order of the witness inputs (`hintsOk`). -/
@@ -646,6 +648,7 @@ def lowerTop (r : Region) (inputBits : List Nat) : Except String RegionCircuit :
     nOutputs := outs.length
     inputTys := r.inputs
     inputBits := inputBits
+    outputTys := tys
     outputBits := outputBits
     rangeLookups := (st.wit.filter fun w => st.sorts.reverse[w]? = some .index).length
     hints := st.hints.reverse }

@@ -9,7 +9,8 @@
 //! them with `lowerChecked` into the pinned `weld_circuits` bundle, and the tests here read
 //! every region back from its key and compare the Rust lowering with the pinned circuit.
 
-use dsig_field::Fp;
+use dsig_field::rng::XofRng;
+use dsig_field::{Fp, Transcript};
 use dsig_hypergraph::pancake_catena_weld::*;
 
 fn pan_cases() -> Vec<(&'static str, Region, Vec<u32>)> {
@@ -91,10 +92,11 @@ fn pinned_lean_circuits_equal_the_rust_lowering() {
         assert_eq!(spec.input_bits, *bits, "{name}");
     }
     let names: Vec<&str> = pinned.iter().map(|(n, _, _)| n.as_str()).collect();
-    for hand in ["divrem", "gamma_width", "box_square", "box_lookup"] {
-        assert!(names.contains(&hand), "{hand} is pinned");
+    let hand = ["divrem", "gamma_width", "box_square", "box_lookup", "index_out"];
+    for h in hand {
+        assert!(names.contains(&h), "{h} is pinned");
     }
-    assert_eq!(pinned.len(), pan.len() + 4);
+    assert_eq!(pinned.len(), pan.len() + hand.len());
 }
 
 /// A region that is not pinned has no circuit; neither has a pinned region at other widths.
@@ -202,4 +204,60 @@ fn tooth_hint_reading_a_later_wire_is_refused() {
     p.hints[0].1 = Cbor::Array(vec![Cbor::Uint(0), Cbor::Array(vec![Cbor::Uint(0), Cbor::Uint(last)])]);
     let ins = sample(&r, &spec, 1);
     assert!(fill_witness(&p, &ins).is_err());
+}
+
+/// Completeness on an `Index` output (a proving test): `index_out` returns a word, its `Index`
+/// input and a field element. The honest proof verifies with the outputs `prove_region` returns
+/// (the index as `Val::W`, as public `Index` inputs are given); before the circuit carried its
+/// output types, the verifier read every width-less output as `Val::F` and refused this one.
+/// A wrong index, the index claimed as a field element, and an index at or above `p` are refused.
+#[test]
+fn index_output_region_proves_and_verifies() {
+    let (_, r, spec) = pinned_regions().unwrap().into_iter().find(|(n, _, _)| n == "index_out").unwrap();
+    assert_eq!(r.output_tys(), vec![Ty::Word, Ty::Index, Ty::Field]);
+    let ins = [Val::W(1), Val::W(5)];
+    let (circ, outs, proof) =
+        prove_region(&r, &spec, &ins, &mut Transcript::new(b"index out"), &mut XofRng::from_seed([7; 32])).unwrap();
+    assert_eq!(outs, vec![Val::W(25), Val::W(1), Val::F(Fp::new(20))]);
+    assert_eq!(circ.output_tys, r.output_tys());
+    let verify = |o: &[Val]| verify_region(&circ, &ins, o, &proof, &mut Transcript::new(b"index out"));
+    verify(&outs).unwrap();
+    for bad in [
+        [Val::W(25), Val::W(0), Val::F(Fp::new(20))],
+        [Val::W(25), Val::F(Fp::new(1)), Val::F(Fp::new(20))],
+        [Val::W(25), Val::W(1 + FP_MODULUS), Val::F(Fp::new(20))],
+        [Val::W(25), Val::W(1), Val::W(20)],
+        [Val::W(24), Val::W(1), Val::F(Fp::new(20))],
+    ] {
+        assert!(verify(&bad).is_err(), "{bad:?}");
+    }
+}
+
+/// The loader refuses an entry whose output types disagree with its widths or wire sorts: the
+/// `index_out` entry re-pinned with its index output typed as a field element (an `Index` wire),
+/// or its field output typed as a word (no width). The entry as emitted, re-encoded and
+/// re-pinned the same way, loads.
+#[test]
+fn tooth_output_types_are_shape_checked() {
+    use dsig_field::dcbor::{Cbor, decode, encode_to_vec};
+    let p = pinned_region_circuits().iter().find(|p| p.name == "index_out").unwrap();
+    assert_eq!(p.circuit.output_tys, vec![Ty::Word, Ty::Index, Ty::Field]);
+    assert_eq!(p.circuit.output_bits, vec![Some(9), None, None]);
+    let pin = |bytes: &[u8]| {
+        let mut h = [0u8; 32];
+        dsig_field::keccak::turboshake256(bytes, 0x21, &mut h);
+        h.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let with_output_tys = |tys: [u64; 3]| {
+        let Some(Cbor::Array(mut entries)) = decode(WELD_CIRCUITS_CBOR) else { panic!("bundle") };
+        let i = pinned_region_circuits().iter().position(|p| p.name == "index_out").unwrap();
+        let Cbor::Array(fields) = &mut entries[i] else { panic!("entry") };
+        fields[8] = Cbor::Array(tys.iter().map(|t| Cbor::Uint(*t)).collect());
+        let bytes = encode_to_vec(&Cbor::Array(entries));
+        load_pinned_region_circuits(&bytes, &pin(&bytes))
+    };
+    assert!(with_output_tys([0, 2, 1]).is_ok());
+    assert!(with_output_tys([0, 1, 1]).is_err(), "an index output typed as a field element");
+    assert!(with_output_tys([0, 2, 0]).is_err(), "a width-less output typed as a word");
+    assert!(with_output_tys([0, 2, 2]).is_err(), "a field wire typed as an index");
 }
