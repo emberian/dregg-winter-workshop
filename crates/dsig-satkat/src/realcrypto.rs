@@ -11,6 +11,7 @@ use dsig_piop::Witness;
 use dsig_realcrypto::aes128_gcm::{Aes128, Aes128Gcm, gf256_mul, sbox_table};
 use dsig_realcrypto::aes128_gcm_circuit::{Aes128GcmCircuit, Aes128GcmTrace, LAST_ROUND, SboxSite, SboxUser};
 use dsig_realcrypto::hex;
+use dsig_realcrypto::pinned::Pinned;
 use dsig_realcrypto::p256_ecdsa::{GX, GY, Modulus, N, P, PublicKey, U256, inv_mod, verify_prehash};
 use dsig_realcrypto::p256_ecdsa_circuit::{Big, Choices, EcdsaCircuit, ModmulAssignment, ModmulCircuit, Pt, point_add};
 use dsig_realcrypto::sha256::{CompressionTrace, H0, K, big_sigma0, big_sigma1, ch, compress_trace, maj, pad, small_sigma0, small_sigma1};
@@ -27,7 +28,7 @@ pub fn entries() -> Vec<Entry> {
         e(
             "sha256_compress",
             "crates/dsig-realcrypto/descriptors/sha256_compress.dsig.cbor",
-            include_bytes!("../../dsig-realcrypto/descriptors/sha256_compress.dsig.cbor").as_slice(),
+            Pinned::Sha256Compress.artifact().0,
             false,
             (|| Sha256Circuit::get().descriptor()) as fn() -> _,
             sha256_cases as fn() -> _,
@@ -35,7 +36,7 @@ pub fn entries() -> Vec<Entry> {
         e(
             "p256_modmul",
             "crates/dsig-realcrypto/descriptors/p256_modmul.dsig.cbor",
-            include_bytes!("../../dsig-realcrypto/descriptors/p256_modmul.dsig.cbor"),
+            Pinned::P256Modmul.artifact().0,
             false,
             || ModmulCircuit::get().descriptor(),
             modmul_cases,
@@ -43,7 +44,7 @@ pub fn entries() -> Vec<Entry> {
         e(
             "aes128_gcm_m2",
             "crates/dsig-realcrypto/descriptors/aes128_gcm_m2.dsig.cbor",
-            include_bytes!("../../dsig-realcrypto/descriptors/aes128_gcm_m2.dsig.cbor"),
+            Pinned::Aes128GcmM2.artifact().0,
             false,
             || aes(2).descriptor(),
             || aes_cases(&aes_m2_input()),
@@ -51,7 +52,7 @@ pub fn entries() -> Vec<Entry> {
         e(
             "aes128_gcm_m4",
             "crates/dsig-realcrypto/descriptors/aes128_gcm_m4.dsig.cbor",
-            include_bytes!("../../dsig-realcrypto/descriptors/aes128_gcm_m4.dsig.cbor"),
+            Pinned::Aes128GcmM4.artifact().0,
             true,
             || aes(4).descriptor(),
             || aes_cases(&aes_m4_input()),
@@ -59,7 +60,7 @@ pub fn entries() -> Vec<Entry> {
         e(
             "aes128_gcm_m7",
             "crates/dsig-realcrypto/descriptors/aes128_gcm_m7.dsig.cbor",
-            include_bytes!("../../dsig-realcrypto/descriptors/aes128_gcm_m7.dsig.cbor"),
+            Pinned::Aes128GcmM7.artifact().0,
             true,
             || aes(7).descriptor(),
             || aes_cases(&aes_m7_input()),
@@ -67,7 +68,7 @@ pub fn entries() -> Vec<Entry> {
         e(
             "p256_ecdsa",
             "crates/dsig-realcrypto/descriptors/p256_ecdsa.dsig.cbor",
-            include_bytes!("../../dsig-realcrypto/descriptors/p256_ecdsa.dsig.cbor"),
+            Pinned::P256Ecdsa.artifact().0,
             true,
             || EcdsaCircuit::get().descriptor(),
             ecdsa_cases,
@@ -75,7 +76,7 @@ pub fn entries() -> Vec<Entry> {
         e(
             "mldsa65_verify",
             "crates/dsig-realcrypto/descriptors/mldsa65_verify.dsig.cbor",
-            include_bytes!("../../dsig-realcrypto/descriptors/mldsa65_verify.dsig.cbor"),
+            Pinned::MlDsa65Verify.artifact().0,
             true,
             || MlDsaCircuit::get().descriptor(),
             mldsa_cases,
