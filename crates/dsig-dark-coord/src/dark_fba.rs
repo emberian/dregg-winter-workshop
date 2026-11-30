@@ -1150,9 +1150,9 @@ mod tests {
         assert!(evaluate_inner([7, 9], shifted.each_ref().map(Some), &mut c, Admit::WithoutFirstMoment).is_ok());
     }
     /// The admission's gate count for the 64-order bench book (`bench_fba_admission`'s orders),
-    /// pinned: the README quotes it, and a per-cell check would grow it with `K`.
+    /// pinned because the README quotes it. `K` is a constant, so this does not vary the grid.
     #[test]
-    fn admission_gates_are_independent_of_the_grid() {
+    fn admission_gate_count_of_the_bench_book() {
         let mut rng = XofRng::from_seed([5; 32]);
         let orders: Vec<(bool, u8, u16)> =
             (0..64).map(|i| (i % 2 == 0, ((i * 29 + i / 64) % 64) as u8, (1 + (i * 17) % 31) as u16)).collect();
