@@ -12,3 +12,4 @@ pub mod sinkhorn;
 pub mod dcopf;
 pub mod pdhg;
 pub mod solver;
+pub mod cce;
