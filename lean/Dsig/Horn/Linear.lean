@@ -46,31 +46,6 @@ theorem LRun.perm_right {α : Type} {M M' M'' : List α} {es : List (List α × 
   | done h => exact .done (h.trans hp)
   | fire h _ ih => exact .fire h (ih hp)
 
-theorem LRun.append {α : Type} {M M' M'' : List α} {es fs : List (List α × List α)}
-    (h1 : LRun M es M') (h2 : LRun M' fs M'') : LRun M (es ++ fs) M'' := by
-  induction h1 with
-  | done h => exact h2.perm_left h
-  | fire h _ ih => exact .fire h (ih h2)
-
-/-- Events that consume and produce nothing can be dropped. -/
-theorem LRun.filter_nonempty {α : Type} :
-    ∀ {M M' : List α} {es : List (List α × List α)}, LRun M es M' →
-      LRun M (es.filter fun e => !(e.1.isEmpty && e.2.isEmpty)) M'
-  | _, _, [], h => h
-  | _, _, (c, p) :: es, .fire (R := R) h hr => by
-    by_cases he : c.isEmpty && p.isEmpty
-    · have hc : c = [] := by simp at he; exact he.1
-      have hp : p = [] := by simp at he; exact he.2
-      subst hc hp
-      simp only [List.filter_cons, List.isEmpty_nil, Bool.and_self, Bool.not_true, Bool.false_eq_true,
-        ↓reduceIte]
-      exact (LRun.filter_nonempty hr).perm_left (by simpa using h)
-    · have he' : (!(c.isEmpty && p.isEmpty)) = true := by
-        cases hc : c.isEmpty <;> cases hp : p.isEmpty <;> simp_all
-      rw [List.filter_cons]
-      simp only [he', ↓reduceIte]
-      exact .fire h (LRun.filter_nonempty hr)
-
 /-! ## Linear programs -/
 
 structure LRule where
