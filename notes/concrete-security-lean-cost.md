@@ -86,7 +86,8 @@ also the gate (below). Times are single-file wall clock; a parallel `lake build`
 | `Shipped/TwoCorrupt.lean` (7 files) | 6161 | 165.0 | 1307 | 262.3 |
 | **total / max** | 8473 | 1862 | 1851 | 2682 |
 
-A group split into files reports the largest file's peak and the sum of their walls. `SamplerLink` failed before only because the run did not build `CompactMlweDistributions`. `PrimalHybrid` in the before column is the predecessor's file after its own rework (1.2 s); it reached 28 GB earlier. A full parallel `lake build` of the tree (Audit, SamplerLink, PrimalHybridRows targets) took 13.1 min with a 5.1 GB largest process before, and 15.4 min with 1.9 GB after (the after tree also checks the planes6 primal-hybrid rows and Planes1to4 at 192 bits).
+A group split into files reports the largest file's peak and the sum of their walls. `SamplerLink` failed before only because the run did not build `CompactMlweDistributions`. `PrimalHybrid` in the before column is the predecessor's file after its own rework (1.2 s); it reached 28 GB earlier. The per-file numbers are in `validation/results/concrete_security_cost_{before,after}.json`. A full
+parallel `lake build` of the tree, (Audit, SamplerLink, PrimalHybridRows targets), timed once each with `/usr/bin/time -v` (logs not kept), took 13.1 min with a 5.1 GB largest process before, and 15.4 min with 1.9 GB after (the after tree also checks the planes6 primal-hybrid rows and Planes1to4 at 192 bits).
 
 Time went up, not down: 2682 s against 1862 s summed over files. Planes1to4 proved at 192 bits instead
 of 128 scans block sizes up to 725 (+287 s), and every slice and chunk re-forces the parameter

@@ -362,6 +362,8 @@ def need(cond, msg):
         sys.exit(f"lattice_bound_certificates: {msg}")
 
 PLANES_LOW_BITS = 192
+# the rows proved at PLANES_LOW_BITS rather than at a searched threshold
+PLANES_FIXED = ("planes1", "planes2", "planes3")
 
 
 def groups():
@@ -370,7 +372,8 @@ def groups():
         return math.prod(LLAMA_PRIMES[:planes])
     # planes 1-3 are proved at a fixed 192 bits (1.5 x the target): their optimal thresholds (260-700 bits)
     # need block sizes up to 2400 and add nothing to the claim; planes 4 is searched.
-    out = [("Planes1to4", [(f"planes{p}", q(p), LLAMA_D[p], "oneCorrupt", Fr(PLANES_LOW_BITS) if p < 4 else None,
+    out = [("Planes1to4", [(f"planes{p}", q(p), LLAMA_D[p], "oneCorrupt",
+                            Fr(PLANES_LOW_BITS) if f"planes{p}" in PLANES_FIXED else None,
                             f"`min_secure_d_lwe({p})`") for p in range(1, 5)])]
     notes = {5: "`min_secure_d_lwe(5)`; also `bonsai_ternary_pouw::Q5`, `D_LWE5 = 2048`",
              6: "`min_secure_d_lwe(6)`; also `compact_mlwe::Q_PT6`, `D_LWE = 2560` (the pinned row)"}
@@ -505,6 +508,7 @@ def emit_row(name, q, n, view, fixed, note, sink, summary):
             th, _ = best(lambda t: hybrid_cert(P, C, t, w, width, do_prune=False), td, lo=max(Fr(0), td - 40))
             if th is None:
                 th, _ = best(lambda t: hybrid_cert(P, C, t, w, width, do_prune=False), td)
+            need(th is not None, f"{name} {tag}: no hybrid threshold up to the dual one")
             cert = hybrid_cert(P, C, th, w, width)
         else:
             pb = beta_T(C, fixed)
@@ -621,7 +625,8 @@ def emit_primal_hybrid_row(name, q, n, view, out, summary):
         # teeth
         tn = T + Fr(1, 10)
         need(ph_cert(P, C, tn, w) is None, f"{name} {tag}: certificate still passes above its threshold")
-        bad = next(i for i, (g0, X) in enumerate(blocks) if not ph_cost_ok(C, tn, gb, g0, X))
+        bad = next((i for i, (g0, X) in enumerate(blocks) if not ph_cost_ok(C, tn, gb, g0, X)), None)
+        need(bad is not None, f"{name} {tag}: no block of the certificate falls short one notch above {float(T)}")
         out.append(f"\n/-- One notch above, the block checker rejects the same certificate (block `g₀ = {blocks[bad][0]}` falls "
                    f"short); it evaluates only up to that block. -/")
         out.append(f"theorem {pre}.check_fails_above :\n    phBlocksCheck {name}.params {cname} {tn.numerator} {tn.denominator} ({gb}) "
