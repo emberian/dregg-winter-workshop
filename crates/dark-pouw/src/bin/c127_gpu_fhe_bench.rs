@@ -4,7 +4,7 @@
 //! Usage: `c127_gpu_fhe_bench [--n 512] [--k1 8] [--rank 8] [--reps 5] [--tile-rows R] [--col-strip S] [--row-strip S] [--fuse] [--fuse-ip] [--native-gemm] [--skip-gate]
 //! [--tensor-only] [--cpu-only] [--relin hybrid|galois] [--json PATH]`
 //!
-//! The gate compares every device phase with its CPU function word for word and runs the mutation teeth; the
+//! The gate compares every device phase with its CPU function word for word and runs the mutations it must detect; the
 //! process exits non-zero if any word differs or a mutation goes undetected. `--cpu-only` times the CPU phases
 //! on a host without a Vulkan device. `--tensor-only` skips the key-switch phases (and their part of the gate),
 //! for contraction lengths `--k1` other than the default.
@@ -95,11 +95,11 @@ fn main() {
             for c in rep.checks.iter().filter(|c| c.mismatches != 0) {
                 println!("MISMATCH {:<60} {} of {} words", c.name, c.mismatches, c.len);
             }
-            for t in &rep.teeth {
-                println!("tooth: {:<74} {}", t.name, if t.detected { format!("detected ({} words differ)", t.mismatches) } else { "NOT DETECTED".into() });
+            for t in &rep.mutations {
+                println!("mutation: {:<71} {}", t.name, if t.detected { format!("detected ({} words differ)", t.mismatches) } else { "NOT DETECTED".into() });
             }
             let words: usize = rep.checks.iter().map(|c| c.len).sum();
-            println!("gate: {} comparisons ({words} words), {} mismatching; {} teeth", rep.checks.len(), rep.checks.iter().filter(|c| c.mismatches != 0).count(), rep.teeth.len());
+            println!("gate: {} comparisons ({words} words), {} mismatching; {} mutations", rep.checks.len(), rep.checks.iter().filter(|c| c.mismatches != 0).count(), rep.mutations.len());
             if !rep.ok() {
                 eprintln!("GATE FAILED");
                 std::process::exit(1);
@@ -134,8 +134,8 @@ fn main() {
         let _ = writeln!(j, "  \"int8_unavailable\": {},", match int8 { Some(Some(w)) => format!("{w:?}"), _ => "null".into() });
         let _ = writeln!(j, "  \"gate\": {{");
         let _ = writeln!(j, "    \"comparisons\": {}, \"words_compared\": {}, \"mismatching_comparisons\": {},", rep.checks.len(), rep.checks.iter().map(|c| c.len).sum::<usize>(), rep.checks.iter().filter(|c| c.mismatches != 0).count());
-        let teeth: Vec<String> = rep.teeth.iter().map(|t| format!("      {{\"mutation\": \"{}\", \"detected\": {}, \"words_differing\": {}}}", t.name, t.detected, t.mismatches)).collect();
-        let _ = writeln!(j, "    \"teeth\": [\n{}\n    ]", teeth.join(",\n"));
+        let mutations: Vec<String> = rep.mutations.iter().map(|t| format!("      {{\"mutation\": \"{}\", \"detected\": {}, \"words_differing\": {}}}", t.name, t.detected, t.mismatches)).collect();
+        let _ = writeln!(j, "    \"mutations\": [\n{}\n    ]", mutations.join(",\n"));
         let _ = writeln!(j, "  }},");
         let phases: Vec<String> = rows
             .iter()
