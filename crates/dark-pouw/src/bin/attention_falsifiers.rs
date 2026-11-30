@@ -655,6 +655,18 @@ fn real_main() -> Result<(), String> {
         println!("layer {l:>2}: logit bound B = {:.2} (crude 16 max|a| max|b| = {:.2})", bounds[i].0, bounds[i].1);
     }
 
+    // Gated-DeltaNet gate inputs from public weights (`projection_in_table`): |a_h + dt_h| <= |w_a,h| |x| + |dt_h| and
+    // |b_h| <= |w_b,h| |x| with |x|^2 <= D max(1 + g_ln)^2 after the layer's RMSNorm.
+    for (l, layer) in model.layers.iter().enumerate() {
+        if let ClearLayer::Gdn { ln_w, a_w, b_w, dt_bias, .. } = layer {
+            let xn = (D as f64).sqrt() * ln_w.iter().fold(0.0f64, |m, &g| m.max((1.0 + g as f64).abs()));
+            let rn = |w: &[f32], h: usize| w[h * D..(h + 1) * D].iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let heads = dt_bias.len();
+            let ba = (0..heads).map(|h| rn(a_w, h) * xn + (dt_bias[h] as f64).abs()).fold(0.0f64, f64::max);
+            let bb = (0..heads).map(|h| rn(b_w, h) * xn).fold(0.0f64, f64::max);
+            println!("gdn layer {l:>2}: gate-input bounds from weights |a + dt| <= {ba:.2}, |b| <= {bb:.2} (|x| <= {xn:.2})");
+        }
+    }
     if args.iter().any(|a| a == "--selfcheck") {
         let n: usize = arg(&args, "--tokens").unwrap_or("48").parse().map_err(|e| format!("--tokens: {e}"))?;
         return selfcheck(&model, &tok, n);
