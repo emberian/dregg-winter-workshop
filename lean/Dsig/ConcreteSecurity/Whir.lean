@@ -42,6 +42,14 @@ Square roots: the Johnson regimes use `sqrt rho`. Here `sLo` and `sHi` are fract
 `sLo^2 ≤ rho ≤ sHi^2`, and the analysis distance is `1 - sHi (1 + j / 1024)`, at most the
 calculator's `1 - sqrt rho (1 + j / 1024)`; the list and agreement bounds are the calculator's
 for `eta = sqrt rho * j / 1024`, with `rho^(3/2)` replaced by the smaller `rho * sLo`.
+
+Codes per round: a round folding a dimension-`D` code on `2^L` points by `2^k` meets `k + 1`
+codes, code `i` of dimension `ceil (D / 2^i)` on `2^(L - i)` points (`foldCodes`). Agreement
+errors are per exact code (`Unmodelled.mca d k`), and a round's `err*` is a bound for each of its
+codes. Unique decoding bounds every code by its domain size; the Johnson regime requires the codes
+to have the round's rate exactly (`roundCert`); the Johnson-linear regime charges each code with
+its own `rho_- = (dim - 1) / n`, as `[DKT26]` Theorem 5.12 states it (`jlCodeMca`), and keeps the
+largest.
 -/
 
 -- OPEN: not covered by this file or by `WhirShipped`:
@@ -133,6 +141,16 @@ def maxRateAux (dim logDomain : Nat) : Nat → Frac
 /-- The rate a round is analysed at. -/
 def rate (r : Round) : Frac := maxRateAux r.dim r.logDomain r.fold
 
+/-- The codes a round meets while folding by `2^0, ..., 2^fold`, as `(log of the domain size,
+dimension)`: code `i` has dimension `ceil (dim / 2^i)` on `2^(logDomain - i)` points. -/
+def foldCodes (r : Round) : List (Nat × Nat) :=
+  (List.range (r.fold + 1)).map fun i => (r.logDomain - i, ceilDivPow2 r.dim i)
+
+/-- The largest of a list of fractions, `0` for the empty list. -/
+def maxList : List Frac → Frac
+  | [] => 0
+  | a :: l => Frac.max a (maxList l)
+
 /-! ## Proximity parameters per regime -/
 
 /-- Agreement fraction `1 - delta`, list size bound, and bounds on the mutual correlated
@@ -173,9 +191,32 @@ with `rho^(3/2)` replaced by `rho * sLo`, `sLo ≤ sqrt rho`. -/
 def johnsonMca (d : Nat) (rho sLo : Frac) (j : Nat) : Frac :=
   Frac.ofDiv ((2 * johnsonM j + 1) ^ 7 * (2 ^ d) ^ 2 * rho.den * sLo.den)
     (2 ^ 7 * 3 * rho.num * sLo.num * fieldE)
-/-- Linear-`n` form: `(8/3) n (m + 1/2)^3 / (rho |E|)` on `n = 2^d` points. -/
-def johnsonLinearMca (d : Nat) (rho : Frac) (j : Nat) : Frac :=
-  Frac.ofDiv ((2 * johnsonM j + 1) ^ 3 * 2 ^ d * rho.den) (3 * rho.num * fieldE)
+/-- `rho_- = (k - 1) / 2^d`: the degree bound over the domain size of a dimension-`k` code on
+`2^d` points (`johnsonRhoMinus n D` of `[DKT26]`/ArkLib, with `D = k - 1`, `n = 2^d`). -/
+def rhoMinus (d k : Nat) : Frac := ⟨k - 1, 2 ^ d, Nat.pow_pos (by decide)⟩
+
+/-- `[DKT26]` Theorem 5.12's multiplicity at agreement `theta` for the dimension-`k` code on
+`2^d` points: `max (ceil (sqrt rho_- / (2 eta_0)), 3)` with `eta_0 = theta - sqrt rho_-`, here
+with `sqrt rho_-` replaced by `s = sqrtHi rho_-`. For `s < theta` the ratio `x / (2 (theta - x))`
+grows with `x`, so this is at least the theorem's multiplicity. As fractions `s = a / b`,
+`theta = c / e`: `s / (2 (theta - s)) = a e / (2 (c b - a e))`. -/
+def jlM (d k : Nat) (theta : Frac) : Nat :=
+  let s := sqrtHi (rhoMinus d k)
+  Nat.max (ceilDiv (s.num * theta.den) (2 * (theta.num * s.den - s.num * theta.den))) 3
+
+/-- `[DKT26]` Theorem 5.12, linear-`n` mutual correlated agreement error of the dimension-`k`
+code on `n = 2^d` points at agreement `theta`: `(8/3) n (m + 1/2)^3 / (rho_- |E|)
+= (2 m + 1)^3 n^2 / (3 (k - 1) |E|)`, `m = jlM d k theta`. -/
+def jlCodeMca (d k : Nat) (theta : Frac) : Frac :=
+  Frac.ofDiv ((2 * jlM d k theta + 1) ^ 3 * (2 ^ d) ^ 2) (3 * (k - 1) * fieldE)
+
+/-- The side conditions of `[DKT26]` Theorem 5.12 for the dimension-`k` code on `2^d` points at
+agreement `theta`: degree `D = k - 1` with `1 ≤ D ≤ n - 2`, `sqrtHi rho_-` certified at least
+`sqrt rho_-`, `eta_0 = theta - sqrt rho_- > 0` and agreement at most `1`. -/
+def jlCodeCert (d k : Nat) (theta : Frac) : Bool :=
+  decide (2 ≤ k) && decide (k + 1 ≤ 2 ^ d)
+    && decide (rhoMinus d k ≤ sqrtHi (rhoMinus d k) * sqrtHi (rhoMinus d k))
+    && decide (sqrtHi (rhoMinus d k) < theta) && decide (theta ≤ 1)
 
 /-- The proximity parameters the calculator uses for a round. -/
 def radOf (regime : Regime) (r : Round) : Rad :=
@@ -186,18 +227,24 @@ def radOf (regime : Regime) (r : Round) : Rad :=
     ⟨johnsonTheta (sqrtHi rho) r.eta, johnsonList rho r.eta,
       johnsonMca r.logDomain rho (sqrtLo rho) r.eta, johnsonMca (r.logDomain - r.fold) rho (sqrtLo rho) r.eta⟩
   | .johnsonLinear =>
-    ⟨johnsonTheta (sqrtHi rho) r.eta, johnsonList rho r.eta,
-      johnsonLinearMca r.logDomain rho r.eta, johnsonLinearMca (r.logDomain - r.fold) rho r.eta⟩
+    let theta := johnsonTheta (sqrtHi rho) r.eta
+    ⟨theta, johnsonList rho r.eta, maxList ((foldCodes r).map fun c => jlCodeMca c.1 c.2 theta),
+      jlCodeMca (r.logDomain - r.fold) (ceilDivPow2 r.dim r.fold) theta⟩
 
 /-- The side conditions of the proximity hypotheses for a round, as a decidable check. -/
 def roundCert (regime : Regime) (r : Round) : Bool :=
   let rho := rate r
   match regime with
   | .uniqueDecoding => decide (0 < rho.num) && decide (rho.num < rho.den)
-  | .johnson | .johnsonLinear =>
+  | .johnson =>
     decide (0 < rho.num) && decide (sqrtLo rho * sqrtLo rho ≤ rho) && decide (rho ≤ sqrtHi rho * sqrtHi rho)
       && decide (0 < (sqrtLo rho).num) && decide (1 ≤ r.eta) && decide (r.eta < 1024)
       && decide (johnsonTheta (sqrtHi rho) r.eta < 1)
+      && (foldCodes r).all fun c => decide (c.2 * rho.den = rho.num * 2 ^ c.1)
+  | .johnsonLinear =>
+    decide (0 < rho.num) && decide (rho ≤ sqrtHi rho * sqrtHi rho) && decide (1 ≤ r.eta)
+      && decide (r.eta < 1024) && decide (johnsonTheta (sqrtHi rho) r.eta < 1)
+      && (foldCodes r).all fun c => jlCodeCert c.1 c.2 (johnsonTheta (sqrtHi rho) r.eta)
 
 /-! ## Round-by-round terms -/
 
@@ -319,8 +366,10 @@ WHIR interactive oracle proof or its compiled argument; these fields stand for:
 
 * `list d rho theta`: the largest number of codewords of a Reed-Solomon code over `E` of rate
   at most `rho` on a domain of `2^d` points within relative distance `1 - theta` of one word;
-* `mca d rho theta`: the least `err*` for which that code has mutual correlated agreement at
-  relative distance `1 - theta`, that is the largest fraction of bad challenges;
+* `mca d k theta`: the least `err*` for which the Reed-Solomon code over `E` of dimension `k` on
+  a domain of `2^d` points has mutual correlated agreement at relative distance `1 - theta`, that
+  is the largest fraction of bad challenges. It is per exact code: the error is not monotone in
+  the dimension, and the Johnson-linear bound grows as the dimension falls;
 * `rbr s`: the round-by-round soundness error of the WHIR IOP run with schedule `s`;
 * `qrom s logT`: the soundness error of the compiled non-interactive argument against an
   adversary making `2^logT` quantum random-oracle queries;
@@ -330,7 +379,7 @@ WHIR interactive oracle proof or its compiled argument; these fields stand for:
 the only constraints on them. -/
 structure Unmodelled where
   list : Nat → Frac → Frac → Nat
-  mca : Nat → Frac → Frac → Frac
+  mca : Nat → Nat → Frac → Frac
   rbr : Schedule → Frac
   qrom : Schedule → Nat → Frac
   rom : Schedule → Nat → Frac
@@ -339,7 +388,8 @@ structure Unmodelled where
 list size `1` and mutual correlated agreement error `n / |E|` on `n = 2^d` points. Source:
 Ben-Sasson, Carmon, Ishai, Kopparty, Saraf, "Proximity Gaps for Reed-Solomon Codes" (FOCS 2020,
 ePrint 2020/654), Theorem 1.4, whose unique-decoding part is their Theorem 4.1, stated for
-`delta ≤ (1 - rho)/2` with `rho` the code's dimension over `n`; in mutual form by the argument
+`delta ≤ (1 - rho)/2` with `rho` the code's dimension over `n` (here every code of dimension
+`k ≤ rho n`, for which `(1 - rho)/2` is within its own radius); in mutual form by the argument
 of WHIR (ePrint 2024/1586) Lemma 4.10. WHIR's Corollary 4.11 states the mutual form only for
 `delta < (1 - rho)/2`; this hypothesis is at the endpoint, which Theorem 4.1 covers.
 
@@ -347,8 +397,9 @@ For `U.list` and `U.mca` the list size and mutual correlated agreement error of 
 codes over `GF(p^5)`, this follows from Theorem 4.1 alone: `DsigReal.WhirUD.ud_of_BCIKS20_Thm4_1`
 in the Mathlib package `lean-real`. -/
 def BCIKS20_Thm1_4_UniqueDecoding (U : Unmodelled) : Prop :=
-  ∀ (d : Nat) (rho : Frac), 0 < rho.num → rho.num < rho.den →
-    U.list d rho (udTheta rho) ≤ 1 ∧ U.mca d rho (udTheta rho) ≤ udMca d
+  (∀ (d : Nat) (rho : Frac), 0 < rho.num → rho.num < rho.den → U.list d rho (udTheta rho) ≤ 1)
+  ∧ ∀ (d k : Nat) (rho : Frac), 0 < rho.num → rho.num < rho.den → k * rho.den ≤ rho.num * 2 ^ d →
+      U.mca d k (udTheta rho) ≤ udMca d
 
 /-- **Named hypothesis (not proved here).** Johnson regime at relative distance
 `1 - sHi (1 + j / 1024)` with `sLo ≤ sqrt rho ≤ sHi`: list size `ceil (512 / (j rho))` and mutual
@@ -358,32 +409,44 @@ Source: `[BCIKS20]` Theorem 1.5 in its mutual form, the reference `schedule.rs` 
 statement at the slightly smaller distance and with `rho sLo ≤ rho^(3/2)` is implied by the one
 at `1 - sqrt rho - eta` when list size and agreement error are monotone in the distance. For
 Reed-Solomon codes over `GF(p^5)` the list-size half is the Johnson bound,
-`DsigReal.WhirJohnson.rsList_johnson` in `lean-real`. -/
+`DsigReal.WhirJohnson.rsList_johnson` in `lean-real`. The agreement half is per code of rate
+exactly `rho` (dimension `k` with `k / 2^d = rho`). -/
 def BCIKS20_Thm1_5_Johnson (U : Unmodelled) : Prop :=
-  ∀ (d : Nat) (rho sLo sHi : Frac) (j : Nat), 0 < rho.num → sLo * sLo ≤ rho → rho ≤ sHi * sHi →
+  (∀ (d : Nat) (rho sLo sHi : Frac) (j : Nat), 0 < rho.num → sLo * sLo ≤ rho → rho ≤ sHi * sHi →
     0 < sLo.num → 1 ≤ j → j < 1024 → johnsonTheta sHi j < 1 →
-    U.list d rho (johnsonTheta sHi j) ≤ johnsonList rho j
-      ∧ U.mca d rho (johnsonTheta sHi j) ≤ johnsonMca d rho sLo j
+    U.list d rho (johnsonTheta sHi j) ≤ johnsonList rho j)
+  ∧ ∀ (d k : Nat) (rho sLo sHi : Frac) (j : Nat), k * rho.den = rho.num * 2 ^ d → 0 < rho.num →
+    sLo * sLo ≤ rho → rho ≤ sHi * sHi → 0 < sLo.num → 1 ≤ j → j < 1024 → johnsonTheta sHi j < 1 →
+    U.mca d k (johnsonTheta sHi j) ≤ johnsonMca d rho sLo j
 
-/-- **Named hypothesis (a 2026 preprint; not proved here).** Johnson regime with the linear-`n`
-mutual correlated agreement error `(8/3) n (m + 1/2)^3 / (rho |E|)` and the Johnson list size.
-Source: Dao, Kominers, Thaler, ePrint 2026/2056, Theorem 5.12, as cited by `schedule.rs`
-(`Regime::JohnsonLinear`, for which `is_proven` is `false`). For Reed-Solomon codes over
-`GF(p^5)` the list-size half is the Johnson bound, `DsigReal.WhirJohnson.rsList_johnson`. -/
+/-- **Named hypothesis here (a 2026 preprint).** Johnson regime with the linear-`n` mutual
+correlated agreement error of each exact code: the Johnson list size at agreement
+`sHi (1 + j / 1024)`, and for the dimension-`k` code on `n = 2^d` points at any agreement `theta`
+meeting `jlCodeCert`, `err* ≤ (8/3) n (m + 1/2)^3 / (rho_- |E|)` with `rho_- = (k - 1) / n` and
+`m = jlM d k theta` (`jlCodeMca`). Source: Dao, Kominers, Thaler, ePrint 2026/2056, Theorem 5.12
+(degree `D = k - 1`, agreement `sqrt rho_- + eta_0`, at most `8 n t^3 / (3 rho_-)` exceptional
+challenges, `t = m + 1/2`), as `schedule.rs` charges it (`Regime::JohnsonLinear`).
+
+For Reed-Solomon codes over `GF(p^5)` both halves are proved: the list half is the Johnson bound
+(`DsigReal.WhirJohnson.rsList_johnson` in `lean-real`, `DsigArk.Johnson.arkList_johnson` in
+`lean-arklib`), and the agreement half, for the mutual correlated agreement error of ArkLib
+(`CoreDefinitions.mcaError` of the affine line generator), follows from ArkLib's kernel-checked
+proof of the theorem, `ReedSolomon.johnson_lineMCA_probability` with
+`HiddenDerivative.johnsonE0_lt_closed` (`DsigArk.JL.arkModel_DKT26` in `lean-arklib`). -/
 def DKT26_Thm5_12_JohnsonLinear_Preprint (U : Unmodelled) : Prop :=
-  ∀ (d : Nat) (rho sLo sHi : Frac) (j : Nat), 0 < rho.num → sLo * sLo ≤ rho → rho ≤ sHi * sHi →
-    0 < sLo.num → 1 ≤ j → j < 1024 → johnsonTheta sHi j < 1 →
-    U.list d rho (johnsonTheta sHi j) ≤ johnsonList rho j
-      ∧ U.mca d rho (johnsonTheta sHi j) ≤ johnsonLinearMca d rho j
+  (∀ (d : Nat) (rho sHi : Frac) (j : Nat), 0 < rho.num → rho ≤ sHi * sHi → 1 ≤ j →
+    U.list d rho (johnsonTheta sHi j) ≤ johnsonList rho j)
+  ∧ ∀ (d k : Nat) (theta : Frac), jlCodeCert d k theta = true → U.mca d k theta ≤ jlCodeMca d k theta
 
-/-- The proximity facts a round's parameters claim. -/
+/-- The proximity facts a round's parameters claim: the list size of the round's code, the
+agreement error of every code met while folding (`foldCodes`), and that of the folded code. -/
 def RadOk (U : Unmodelled) (r : Round) (x : Rad) : Prop :=
-  U.list r.logDomain (rate r) x.theta ≤ x.list ∧ U.mca r.logDomain (rate r) x.theta ≤ x.mca
-    ∧ U.mca (r.logDomain - r.fold) (rate r) x.theta ≤ x.mcaFolded
+  U.list r.logDomain (rate r) x.theta ≤ x.list ∧ (∀ c ∈ foldCodes r, U.mca c.1 c.2 x.theta ≤ x.mca)
+    ∧ U.mca (r.logDomain - r.fold) (ceilDivPow2 r.dim r.fold) x.theta ≤ x.mcaFolded
 
 /-- **Named hypothesis (not proved here).** WHIR round-by-round soundness: if every round's
-code has list size at most `l` and mutual correlated agreement error at most `err*` at the
-round's distance, on its domain and on its folded domain, then the round-by-round soundness
+code has list size at most `l`, every code met while folding it has mutual correlated agreement
+error at most `err*` at the round's distance, and the folded code at most `err*(folded)`, then the round-by-round soundness
 error is at most the largest of the terms `termsWith`: out-of-domain `l^2/2 (D/|E|)^s`, claim
 combination `l (c + s)/|E|`, each fold variable `3 l/|E| + err*`, the mask line
 `err*(folded) + (l + 1)/|E|` in zero-knowledge mode, shift queries
@@ -420,34 +483,103 @@ theorem hypotheses_consistent :
     BCIKS20_Thm1_4_UniqueDecoding .zero ∧ BCIKS20_Thm1_5_Johnson .zero
       ∧ DKT26_Thm5_12_JohnsonLinear_Preprint .zero ∧ ACFY24_Thm5_2_RbrTerms .zero
       ∧ CDHZ25_QromEnvelope .zero ∧ RomEnvelope_AsStated .zero :=
-  ⟨fun _ _ _ _ => ⟨Nat.zero_le _, Frac.zero_le _⟩,
-   fun _ _ _ _ _ _ _ _ _ _ _ _ => ⟨Nat.zero_le _, Frac.zero_le _⟩,
-   fun _ _ _ _ _ _ _ _ _ _ _ _ => ⟨Nat.zero_le _, Frac.zero_le _⟩,
+  ⟨⟨fun _ _ _ _ => Nat.zero_le _, fun _ _ _ _ _ _ => Frac.zero_le _⟩,
+   ⟨fun _ _ _ _ _ _ _ _ _ _ _ _ => Nat.zero_le _, fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ => Frac.zero_le _⟩,
+   ⟨fun _ _ _ _ _ _ _ => Nat.zero_le _, fun _ _ _ _ => Frac.zero_le _⟩,
    fun _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ => Frac.zero_le _⟩
 
 /-! ## From the check to the bounds -/
 
+theorem Frac.le_max_left (a b : Frac) : a ≤ Frac.max a b := by
+  unfold Frac.max
+  split
+  · assumption
+  · exact Frac.le_refl a
+
+theorem Frac.le_max_right (a b : Frac) : b ≤ Frac.max a b := by
+  unfold Frac.max
+  split
+  · exact Frac.le_refl b
+  · rename_i h
+    rw [Frac.le_def] at h ⊢
+    omega
+
+theorem le_maxList : ∀ {l : List Frac} {a : Frac}, a ∈ l → a ≤ maxList l
+  | b :: l, a, h => by
+    rcases List.mem_cons.mp h with rfl | h
+    · exact Frac.le_max_left _ _
+    · exact Frac.le_trans (le_maxList h) (Frac.le_max_right _ _)
+
+theorem Frac.ofDiv_mono {a b : Nat} (c : Nat) (h : a ≤ b) : Frac.ofDiv a c ≤ Frac.ofDiv b c := by
+  unfold Frac.ofDiv
+  split
+  · exact Nat.mul_le_mul_right _ h
+  · exact Frac.le_refl _
+
+/-- Every code met while folding has rate at most the round's rate. -/
+theorem maxRateAux_ge (dim L : Nat) : ∀ k i : Nat, i ≤ k →
+    (⟨ceilDivPow2 dim i, 2 ^ (L - i), Nat.pow_pos (by decide)⟩ : Frac) ≤ maxRateAux dim L k
+  | 0, i, h => by
+    obtain rfl : i = 0 := by omega
+    rw [Frac.le_def]
+    simp [maxRateAux, ceilDivPow2]
+  | k + 1, i, h => by
+    rcases Nat.lt_or_ge i (k + 1) with hi | hi
+    · exact Frac.le_trans (maxRateAux_ge dim L k i (by omega)) (Frac.le_max_left _ _)
+    · obtain rfl : i = k + 1 := by omega
+      exact Frac.le_max_right _ _
+
+theorem mem_foldCodes {r : Round} {c : Nat × Nat} (h : c ∈ foldCodes r) :
+    ∃ i, i ≤ r.fold ∧ c = (r.logDomain - i, ceilDivPow2 r.dim i) := by
+  simp only [foldCodes, List.mem_map, List.mem_range] at h
+  obtain ⟨i, hi, rfl⟩ := h
+  exact ⟨i, by omega, rfl⟩
+
+theorem foldCodes_folded (r : Round) : (r.logDomain - r.fold, ceilDivPow2 r.dim r.fold) ∈ foldCodes r :=
+  List.mem_map.mpr ⟨r.fold, List.mem_range.mpr (by omega), rfl⟩
+
+theorem foldCodes_rate {r : Round} {c : Nat × Nat} (h : c ∈ foldCodes r) :
+    c.2 * (rate r).den ≤ (rate r).num * 2 ^ c.1 := by
+  obtain ⟨i, hi, rfl⟩ := mem_foldCodes h
+  exact (Frac.le_def _ _).mp (maxRateAux_ge r.dim r.logDomain r.fold i hi)
+
+theorem foldCodes_le {r : Round} {c : Nat × Nat} (h : c ∈ foldCodes r) : c.1 ≤ r.logDomain := by
+  obtain ⟨i, _, rfl⟩ := mem_foldCodes h
+  exact Nat.sub_le _ _
+
+theorem udMca_mono {a b : Nat} (h : a ≤ b) : udMca a ≤ udMca b :=
+  Nat.mul_le_mul_right _ (Nat.pow_le_pow_right (by decide) h)
+
+theorem johnsonMca_mono {a b : Nat} (h : a ≤ b) (rho sLo : Frac) (j : Nat) :
+    johnsonMca a rho sLo j ≤ johnsonMca b rho sLo j :=
+  Frac.ofDiv_mono _ (Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ (Nat.mul_le_mul_left _
+    (Nat.pow_le_pow_left (Nat.pow_le_pow_right (by decide) h) 2))))
+
 theorem radOk_uniqueDecoding {U : Unmodelled} (h : BCIKS20_Thm1_4_UniqueDecoding U) (r : Round)
     (hc : roundCert .uniqueDecoding r = true) : RadOk U r (radOf .uniqueDecoding r) := by
   simp only [roundCert, Bool.and_eq_true, decide_eq_true_eq] at hc
-  exact ⟨(h r.logDomain (rate r) hc.1 hc.2).1, (h r.logDomain (rate r) hc.1 hc.2).2,
-    (h (r.logDomain - r.fold) (rate r) hc.1 hc.2).2⟩
+  refine ⟨h.1 _ _ hc.1 hc.2, fun c hcm => ?_, h.2 _ _ _ hc.1 hc.2 (foldCodes_rate (foldCodes_folded r))⟩
+  exact Frac.le_trans (h.2 _ _ _ hc.1 hc.2 (foldCodes_rate hcm)) (udMca_mono (foldCodes_le hcm))
 
 theorem radOk_johnson {U : Unmodelled} (h : BCIKS20_Thm1_5_Johnson U) (r : Round)
     (hc : roundCert .johnson r = true) : RadOk U r (radOf .johnson r) := by
-  simp only [roundCert, Bool.and_eq_true, decide_eq_true_eq] at hc
-  obtain ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩ := hc
-  exact ⟨(h r.logDomain (rate r) _ _ r.eta h1 h2 h3 h4 h5 h6 h7).1,
-    (h r.logDomain (rate r) _ _ r.eta h1 h2 h3 h4 h5 h6 h7).2,
-    (h (r.logDomain - r.fold) (rate r) _ _ r.eta h1 h2 h3 h4 h5 h6 h7).2⟩
+  simp only [roundCert, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hc
+  obtain ⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩ := hc
+  refine ⟨h.1 r.logDomain (rate r) _ _ r.eta h1 h2 h3 h4 h5 h6 h7, fun c hcm => ?_,
+    h.2 _ _ (rate r) _ _ r.eta (h8 _ (foldCodes_folded r)) h1 h2 h3 h4 h5 h6 h7⟩
+  exact Frac.le_trans (h.2 c.1 c.2 (rate r) _ _ r.eta (h8 c hcm) h1 h2 h3 h4 h5 h6 h7)
+    (johnsonMca_mono (foldCodes_le hcm) _ _ _)
 
 theorem radOk_johnsonLinear {U : Unmodelled} (h : DKT26_Thm5_12_JohnsonLinear_Preprint U) (r : Round)
     (hc : roundCert .johnsonLinear r = true) : RadOk U r (radOf .johnsonLinear r) := by
-  simp only [roundCert, Bool.and_eq_true, decide_eq_true_eq] at hc
-  obtain ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩ := hc
-  exact ⟨(h r.logDomain (rate r) _ _ r.eta h1 h2 h3 h4 h5 h6 h7).1,
-    (h r.logDomain (rate r) _ _ r.eta h1 h2 h3 h4 h5 h6 h7).2,
-    (h (r.logDomain - r.fold) (rate r) _ _ r.eta h1 h2 h3 h4 h5 h6 h7).2⟩
+  simp only [roundCert, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hc
+  obtain ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, _⟩, _⟩, hcodes⟩ := hc
+  have key : ∀ c ∈ foldCodes r, U.mca c.1 c.2 (johnsonTheta (sqrtHi (rate r)) r.eta)
+      ≤ jlCodeMca c.1 c.2 (johnsonTheta (sqrtHi (rate r)) r.eta) :=
+    fun c hcm => h.2 c.1 c.2 (johnsonTheta (sqrtHi (rate r)) r.eta) (hcodes c hcm)
+  refine ⟨h.1 r.logDomain (rate r) (sqrtHi (rate r)) r.eta h1 h2 h3, fun c hcm => ?_,
+    key _ (foldCodes_folded r)⟩
+  exact Frac.le_trans (key c hcm) (le_maxList (List.mem_map.mpr ⟨c, hcm, rfl⟩))
 
 theorem mem_zip_map {α β} (f : α → β) : ∀ (l : List α) (p : α × β), p ∈ l.zip (l.map f) → p.1 ∈ l ∧ p.2 = f p.1
   | [], p, h => by simp at h
