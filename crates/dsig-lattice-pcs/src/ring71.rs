@@ -500,4 +500,53 @@ mod tests {
         big[..8].copy_from_slice(&((1u64 << 61) - 1).to_le_bytes());
         assert!(Ring71Coeff::from_wire_bytes(&big).is_none());
     }
+
+    /// The shipped ring has fold challenges whose difference is a zero divisor; this ring does not.
+    ///
+    /// `D` has 18 coefficients `+-1` and vanishes at one NTT slot of `X^64 + 1` modulo `p61` (found by
+    /// lattice reduction of `{d : d(r) = 0}` for a primitive 128th root `r`, a lattice of
+    /// determinant `p61` in dimension 64, so it has vectors of length about 2). Splitting its
+    /// support between two weight-16 `+-1` challenges `x` and `x'` with seven common coefficients
+    /// gives two valid `LaBRADOR` fold challenges of the shipped ring (`sample_fold_challenge`'s
+    /// set: 16 coefficients `+-1`, units) with `x - x' = D` a zero divisor. A two-transcript
+    /// extractor that divides by `x - x'` fails for that pair, and an error supported on that slot
+    /// is invisible to it. In `Z_p61[X] / Phi_71` every difference of distinct challenges is a unit
+    /// (`every_nonzero_element_is_invertible`; `Dsig.Crypto.Phi71Field` for the field itself).
+    #[test]
+    fn tooth_the_shipped_ring_has_challenge_pairs_with_a_zero_divisor_difference() {
+        use crate::ring64::{RING_DIM, Ring64Coeff};
+        const D: [i64; RING_DIM] = [0, 0, 1, -1, 0, -1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 1, 0, 0, 1, 0, -1, 1, 0, 1, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 1, 0, 0, 0, 0, -1, 0, 1, 0];
+        let support: Vec<usize> = (0..RING_DIM).filter(|&k| D[k] != 0).collect();
+        let free: Vec<usize> = (0..RING_DIM).filter(|&k| D[k] == 0).collect();
+        assert_eq!(support.len(), 18);
+        let (mut x, mut y) = ([0i64; RING_DIM], [0i64; RING_DIM]);
+        for (n, &k) in support.iter().enumerate() {
+            if n % 2 == 0 { x[k] = D[k] } else { y[k] = -D[k] }
+        }
+        for &k in &free[..7] {
+            x[k] = 1;
+            y[k] = 1;
+        }
+        let (xr, yr) = (Ring64Coeff::from_signed(x), Ring64Coeff::from_signed(y));
+        for c in [&xr, &yr] {
+            assert_eq!(c.norm_l1(), 16, "weight-16 +-1 challenge");
+            assert_eq!(c.norm_inf(), 1);
+            assert!(c.to_ntt().is_unit(), "in the unit-filtered challenge set");
+        }
+        let diff = xr.to_ntt().sub(&yr.to_ntt());
+        assert_eq!(diff.to_coeff(), Ring64Coeff::from_signed(D));
+        assert!(!diff.is_unit(), "x - x' is a zero divisor");
+        assert!(diff.0.iter().any(|&s| s == Fp::ZERO));
+        assert_ne!(xr, yr);
+
+        // The same construction in Phi_71: two weight-16 challenges, any shape, differ by a unit.
+        let mut a = [0i64; DEG71];
+        let mut b = [0i64; DEG71];
+        for k in 0..16 {
+            a[k] = 1;
+            b[k + 9] = 1;
+        }
+        let d71 = Ring71Coeff::from_signed(&a).sub(&Ring71Coeff::from_signed(&b));
+        assert_eq!(d71.mul(&d71.inverse().unwrap()), Ring71Coeff::one());
+    }
 }
