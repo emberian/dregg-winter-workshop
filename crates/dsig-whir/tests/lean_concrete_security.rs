@@ -51,7 +51,12 @@ fn line(plan: &str, s: &Schedule) -> String {
         s.challenge_rounds,
         (16.0 * s.rbr_bits).floor() as usize,
         rounds.join(",")
-    )
+    ) + &grind_suffix(s.rounds[0].grind_bits)
+}
+
+/// ` grind=<bits>` when the schedule grinds, else nothing (Lean's `line` and `pairLine`).
+fn grind_suffix(bits: usize) -> String {
+    if bits == 0 { String::new() } else { format!(" grind={bits}") }
 }
 
 fn round(r: &dsig_whir::schedule::RoundSpec) -> String {
@@ -82,7 +87,7 @@ fn pair_line(p: &PairSchedule) -> String {
             format!("{}:{}:{}:{}:{}", r.fold_vars, r.log_domain, r.dim, r.queries, eta_index(r.eta, r.rate))
         },
         g.join(",")
-    )
+    ) + &grind_suffix(s.rounds[0].grind_bits)
 }
 
 /// `shipped`: the plan table (`WhirParams::new`); `regime`: `WhirParams::with_regime`

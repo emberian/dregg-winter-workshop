@@ -114,29 +114,32 @@ WHIR, unique decoding: round-by-round soundness error
   for all: (U : Unmodelled) (p : String × Schedule)
   given: BCIKS20_Thm1_4_UniqueDecoding U
   given: ACFY24_Thm5_2_RbrTerms U
+  given: ProofOfWork_RbrTerms_AsAnalysed U
   given: p ∈ shippedUD
   proved: U.rbr p.snd ≤ Frac.twoNeg 264
-  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms
+  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed
   axioms: Quot.sound, propext
 WHIR, unique decoding: 2^64 quantum queries
   theorem: Dsig.ConcreteSecurity.Whir.shippedUD_qrom
   for all: (U : Unmodelled) (p : String × Schedule)
   given: BCIKS20_Thm1_4_UniqueDecoding U
   given: ACFY24_Thm5_2_RbrTerms U
+  given: ProofOfWork_RbrTerms_AsAnalysed U
   given: CDHZ25_QromEnvelope U
   given: p ∈ shippedUD
   proved: U.qrom p.snd logQueryBudget ≤ Frac.twoNeg targetBits
-  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.CDHZ25_QromEnvelope
+  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.CDHZ25_QromEnvelope
   axioms: Quot.sound, propext
 WHIR, unique decoding: 2^64 classical queries
   theorem: Dsig.ConcreteSecurity.Whir.shippedUD_rom
   for all: (U : Unmodelled) (p : String × Schedule)
   given: BCIKS20_Thm1_4_UniqueDecoding U
   given: ACFY24_Thm5_2_RbrTerms U
+  given: ProofOfWork_RbrTerms_AsAnalysed U
   given: RomEnvelope_AsStated U
   given: p ∈ shippedUD
   proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 200
-  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
+  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
   axioms: Quot.sound, propext
 WHIR, Johnson linear-n (preprint): every round-by-round term
   theorem: Dsig.ConcreteSecurity.Whir.shippedJL_terms_le
@@ -151,29 +154,32 @@ WHIR, Johnson linear-n (preprint): round-by-round soundness error
   for all: (U : Unmodelled) (p : String × Schedule)
   given: DKT26_Thm5_12_JohnsonLinear_Preprint U
   given: ACFY24_Thm5_2_RbrTerms U
+  given: ProofOfWork_RbrTerms_AsAnalysed U
   given: p ∈ shippedJL
   proved: U.rbr p.snd ≤ Frac.twoNeg 264
-  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms
+  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed
   axioms: Quot.sound, propext
 WHIR, Johnson linear-n (preprint): 2^64 quantum queries
   theorem: Dsig.ConcreteSecurity.Whir.shippedJL_qrom
   for all: (U : Unmodelled) (p : String × Schedule)
   given: DKT26_Thm5_12_JohnsonLinear_Preprint U
   given: ACFY24_Thm5_2_RbrTerms U
+  given: ProofOfWork_RbrTerms_AsAnalysed U
   given: CDHZ25_QromEnvelope U
   given: p ∈ shippedJL
   proved: U.qrom p.snd logQueryBudget ≤ Frac.twoNeg targetBits
-  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.CDHZ25_QromEnvelope
+  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.CDHZ25_QromEnvelope
   axioms: Quot.sound, propext
 WHIR, Johnson linear-n (preprint): 2^64 classical queries
   theorem: Dsig.ConcreteSecurity.Whir.shippedJL_rom
   for all: (U : Unmodelled) (p : String × Schedule)
   given: DKT26_Thm5_12_JohnsonLinear_Preprint U
   given: ACFY24_Thm5_2_RbrTerms U
+  given: ProofOfWork_RbrTerms_AsAnalysed U
   given: RomEnvelope_AsStated U
   given: p ∈ shippedJL
   proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 200
-  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
+  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
   axioms: Quot.sound, propext
 WHIR pairs: every pair passes the check
   theorem: Dsig.ConcreteSecurity.Whir.shippedPairs_checked
@@ -185,38 +191,42 @@ WHIR pairs, unique decoding: round-by-round soundness error
   for all: (U : Unmodelled) (rbrPair : PairSchedule → Frac) (p : PairSchedule)
   given: BCIKS20_Thm1_4_UniqueDecoding U
   given: PairRbrTerms_AsAnalysed U rbrPair
+  given: PairProofOfWork_RbrTerms_AsAnalysed U rbrPair
   given: p ∈ shippedPairsUD
   proved: rbrPair p ≤ Frac.twoNeg 264
-  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.PairRbrTerms_AsAnalysed
+  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.PairRbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.PairProofOfWork_RbrTerms_AsAnalysed
   axioms: Quot.sound, propext
 WHIR pairs, Johnson linear-n: round-by-round soundness error
   theorem: Dsig.ConcreteSecurity.Whir.shippedPairsJL_rbr
   for all: (U : Unmodelled) (rbrPair : PairSchedule → Frac) (p : PairSchedule)
   given: DKT26_Thm5_12_JohnsonLinear_Preprint U
   given: PairRbrTerms_AsAnalysed U rbrPair
+  given: PairProofOfWork_RbrTerms_AsAnalysed U rbrPair
   given: p ∈ shippedPairsJL
   proved: rbrPair p ≤ Frac.twoNeg 264
-  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.PairRbrTerms_AsAnalysed
+  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.PairRbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.PairProofOfWork_RbrTerms_AsAnalysed
   axioms: Quot.sound, propext
 WHIR pairs, unique decoding: 2^64 quantum queries
   theorem: Dsig.ConcreteSecurity.Whir.shippedPairsUD_qrom
   for all: (U : Unmodelled) (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → Nat → Frac) (p : PairSchedule)
   given: BCIKS20_Thm1_4_UniqueDecoding U
   given: PairRbrTerms_AsAnalysed U rbrPair
+  given: PairProofOfWork_RbrTerms_AsAnalysed U rbrPair
   given: PairQromEnvelope rbrPair qromPair
   given: p ∈ shippedPairsUD
   proved: qromPair p logQueryBudget ≤ Frac.twoNeg targetBits
-  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.PairRbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.PairQromEnvelope
+  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.PairRbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.PairProofOfWork_RbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.PairQromEnvelope
   axioms: Quot.sound, propext
 WHIR pairs, Johnson linear-n: 2^64 quantum queries
   theorem: Dsig.ConcreteSecurity.Whir.shippedPairsJL_qrom
   for all: (U : Unmodelled) (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → Nat → Frac) (p : PairSchedule)
   given: DKT26_Thm5_12_JohnsonLinear_Preprint U
   given: PairRbrTerms_AsAnalysed U rbrPair
+  given: PairProofOfWork_RbrTerms_AsAnalysed U rbrPair
   given: PairQromEnvelope rbrPair qromPair
   given: p ∈ shippedPairsJL
   proved: qromPair p logQueryBudget ≤ Frac.twoNeg targetBits
-  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.PairRbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.PairQromEnvelope
+  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.PairRbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.PairProofOfWork_RbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.PairQromEnvelope
   axioms: Quot.sound, propext
 WHIR: the query term as a count
   theorem: Dsig.ConcreteSecurity.Whir.query_term_count
@@ -287,12 +297,12 @@ WHIR negative check: envelope slack one unit lower
   axioms: none
 WHIR: the hypotheses are jointly consistent
   theorem: Dsig.ConcreteSecurity.Whir.hypotheses_consistent
-  proved: BCIKS20_Thm1_4_UniqueDecoding Unmodelled.zero ∧ BCIKS20_Thm1_5_Johnson Unmodelled.zero ∧ DKT26_Thm5_12_JohnsonLinear_Preprint Unmodelled.zero ∧ ACFY24_Thm5_2_RbrTerms Unmodelled.zero ∧ CDHZ25_QromEnvelope Unmodelled.zero ∧ RomEnvelope_AsStated Unmodelled.zero
+  proved: BCIKS20_Thm1_4_UniqueDecoding Unmodelled.zero ∧ BCIKS20_Thm1_5_Johnson Unmodelled.zero ∧ DKT26_Thm5_12_JohnsonLinear_Preprint Unmodelled.zero ∧ ACFY24_Thm5_2_RbrTerms Unmodelled.zero ∧ ProofOfWork_RbrTerms_AsAnalysed Unmodelled.zero ∧ CDHZ25_QromEnvelope Unmodelled.zero ∧ RomEnvelope_AsStated Unmodelled.zero
   named hypotheses: none
   axioms: Quot.sound, propext
 WHIR pairs: the pair hypotheses are satisfiable
   theorem: Dsig.ConcreteSecurity.Whir.pair_hypotheses_consistent
-  proved: (PairRbrTerms_AsAnalysed Unmodelled.zero fun x => 0) ∧ PairQromEnvelope (fun x => 0) fun x x_1 => 0
+  proved: (PairRbrTerms_AsAnalysed Unmodelled.zero fun x => 0) ∧ (PairProofOfWork_RbrTerms_AsAnalysed Unmodelled.zero fun x => 0) ∧ PairQromEnvelope (fun x => 0) fun x x_1 => 0
   named hypotheses: none
   axioms: Quot.sound, propext
 -/

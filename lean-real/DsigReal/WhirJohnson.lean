@@ -123,23 +123,26 @@ theorem johnsonLinear_of_DKT26 (h : DKT26_Thm5_12_JohnsonLinearMca_Preprint) (rb
 
 /-- **Johnson-linear schedules, round-by-round** (the plan-table, ring-switch and dark-coord schedules). -/
 theorem shippedJL_rbr_rs (h : DKT26_Thm5_12_JohnsonLinearMca_Preprint) (rbr : Schedule → Frac)
-    (qrom rom : Schedule → ℕ → Frac) (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)) :
+    (qrom rom : Schedule → ℕ → Frac) (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom))
+    (hG : ProofOfWork_RbrTerms_AsAnalysed (rsModel rbr qrom rom)) :
     ∀ p ∈ shippedJL, rbr p.2 ≤ Frac.twoNeg 264 := by
-  have h' := shippedJL_rbr _ (johnsonLinear_of_DKT26 h rbr qrom rom) hW
+  have h' := shippedJL_rbr _ (johnsonLinear_of_DKT26 h rbr qrom rom) hW hG
   rwa [rsModel_rbr] at h'
 
 theorem shippedJL_qrom_rs (h : DKT26_Thm5_12_JohnsonLinearMca_Preprint) (rbr : Schedule → Frac)
     (qrom rom : Schedule → ℕ → Frac) (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom))
+    (hG : ProofOfWork_RbrTerms_AsAnalysed (rsModel rbr qrom rom))
     (hQ : CDHZ25_QromEnvelope (rsModel rbr qrom rom)) :
     ∀ p ∈ shippedJL, qrom p.2 logQueryBudget ≤ Frac.twoNeg targetBits := by
-  have h' := shippedJL_qrom _ (johnsonLinear_of_DKT26 h rbr qrom rom) hW hQ
+  have h' := shippedJL_qrom _ (johnsonLinear_of_DKT26 h rbr qrom rom) hW hG hQ
   rwa [rsModel_qrom] at h'
 
 theorem shippedJL_rom_rs (h : DKT26_Thm5_12_JohnsonLinearMca_Preprint) (rbr : Schedule → Frac)
     (qrom rom : Schedule → ℕ → Frac) (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom))
+    (hG : ProofOfWork_RbrTerms_AsAnalysed (rsModel rbr qrom rom))
     (hR : RomEnvelope_AsStated (rsModel rbr qrom rom)) :
     ∀ p ∈ shippedJL, rom p.2 logQueryBudget ≤ Frac.twoNeg 200 := by
-  have h' := shippedJL_rom _ (johnsonLinear_of_DKT26 h rbr qrom rom) hW hR
+  have h' := shippedJL_rom _ (johnsonLinear_of_DKT26 h rbr qrom rom) hW hG hR
   rwa [rsModel_rom] at h'
 
 end DsigReal.WhirJohnson

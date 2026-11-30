@@ -195,55 +195,62 @@ definition connects them to the WHIR verifier of `crates/dsig-whir/src/verifier.
 compiled argument. That connection is the open link of this chain (`OPEN` in `Whir.lean`): a
 theorem saying the verifier's soundness error is at most `U.rbr s` for some `U` meeting the
 hypotheses would turn each bound below into a bound on the verifier. Until then, `U.rbr p.2 ≤
-2^-264` is the arithmetic of the formula `ACFY24_Thm5_2_RbrTerms` assumes, at the shipped schedules.
+2^-264` is the arithmetic of the formula `ACFY24_Thm5_2_RbrTerms` (or, for a schedule with proof of
+work, `ProofOfWork_RbrTerms_AsAnalysed`) assumes, at the shipped schedules.
 
 ## Unique decoding -/
 
 /-- `U.rbr`, the round-by-round error field, is at most `2^-264` at every unique-decoding schedule,
     for every `U` meeting the hypotheses (not yet tied to the verifier; see the section header). -/
-theorem shippedUD_rbr (U : Unmodelled) (hP : BCIKS20_Thm1_4_UniqueDecoding U) (hW : ACFY24_Thm5_2_RbrTerms U) :
+theorem shippedUD_rbr (U : Unmodelled) (hP : BCIKS20_Thm1_4_UniqueDecoding U) (hW : ACFY24_Thm5_2_RbrTerms U)
+    (hG : ProofOfWork_RbrTerms_AsAnalysed U) :
     ∀ p ∈ shippedUD, U.rbr p.2 ≤ Frac.twoNeg 264 := by
   intro p hp
   obtain ⟨hr, hc⟩ := of_allChecked shippedUD_checked p hp
-  exact rbr_le_264 U hW p.2 (hr ▸ radOk_uniqueDecoding hP) hc
+  exact rbr_le_264 U hW hG p.2 (hr ▸ radOk_uniqueDecoding hP) hc
 
 /-- `U.qrom` at `2^64` quantum queries is at most `2^-128` at every unique-decoding schedule, for
     every `U` meeting the hypotheses (not yet tied to the compiled argument). -/
 theorem shippedUD_qrom (U : Unmodelled) (hP : BCIKS20_Thm1_4_UniqueDecoding U) (hW : ACFY24_Thm5_2_RbrTerms U)
+    (hG : ProofOfWork_RbrTerms_AsAnalysed U)
     (hQ : CDHZ25_QromEnvelope U) : ∀ p ∈ shippedUD, U.qrom p.2 logQueryBudget ≤ Frac.twoNeg targetBits := by
   intro p hp
   obtain ⟨hr, hc⟩ := of_allChecked shippedUD_checked p hp
-  exact qrom_le U hW hQ p.2 (hr ▸ radOk_uniqueDecoding hP) hc
+  exact qrom_le U hW hG hQ p.2 (hr ▸ radOk_uniqueDecoding hP) hc
 
 /-- `U.rom` at `2^64` classical queries is at most `2^-200` at every unique-decoding schedule, for
     every `U` meeting the hypotheses (not yet tied to the compiled argument). -/
 theorem shippedUD_rom (U : Unmodelled) (hP : BCIKS20_Thm1_4_UniqueDecoding U) (hW : ACFY24_Thm5_2_RbrTerms U)
+    (hG : ProofOfWork_RbrTerms_AsAnalysed U)
     (hR : RomEnvelope_AsStated U) : ∀ p ∈ shippedUD, U.rom p.2 logQueryBudget ≤ Frac.twoNeg 200 := by
   intro p hp
   obtain ⟨hr, hc⟩ := of_allChecked shippedUD_checked p hp
-  exact rom_le U hW hR p.2 (hr ▸ radOk_uniqueDecoding hP) hc
+  exact rom_le U hW hG hR p.2 (hr ▸ radOk_uniqueDecoding hP) hc
 
 /-! ## Johnson-linear (`[DKT26]` Theorem 5.12; proved for ArkLib's codes in `lean-arklib`) -/
 
 theorem shippedJL_rbr (U : Unmodelled) (hP : DKT26_Thm5_12_JohnsonLinear_Preprint U)
-    (hW : ACFY24_Thm5_2_RbrTerms U) : ∀ p ∈ shippedJL, U.rbr p.2 ≤ Frac.twoNeg 264 := by
+    (hW : ACFY24_Thm5_2_RbrTerms U)
+    (hG : ProofOfWork_RbrTerms_AsAnalysed U) : ∀ p ∈ shippedJL, U.rbr p.2 ≤ Frac.twoNeg 264 := by
   intro p hp
   obtain ⟨hr, hc⟩ := of_allChecked shippedJL_checked p hp
-  exact rbr_le_264 U hW p.2 (hr ▸ radOk_johnsonLinear hP) hc
+  exact rbr_le_264 U hW hG p.2 (hr ▸ radOk_johnsonLinear hP) hc
 
 theorem shippedJL_qrom (U : Unmodelled) (hP : DKT26_Thm5_12_JohnsonLinear_Preprint U)
-    (hW : ACFY24_Thm5_2_RbrTerms U) (hQ : CDHZ25_QromEnvelope U) :
+    (hW : ACFY24_Thm5_2_RbrTerms U)
+    (hG : ProofOfWork_RbrTerms_AsAnalysed U) (hQ : CDHZ25_QromEnvelope U) :
     ∀ p ∈ shippedJL, U.qrom p.2 logQueryBudget ≤ Frac.twoNeg targetBits := by
   intro p hp
   obtain ⟨hr, hc⟩ := of_allChecked shippedJL_checked p hp
-  exact qrom_le U hW hQ p.2 (hr ▸ radOk_johnsonLinear hP) hc
+  exact qrom_le U hW hG hQ p.2 (hr ▸ radOk_johnsonLinear hP) hc
 
 theorem shippedJL_rom (U : Unmodelled) (hP : DKT26_Thm5_12_JohnsonLinear_Preprint U)
-    (hW : ACFY24_Thm5_2_RbrTerms U) (hR : RomEnvelope_AsStated U) :
+    (hW : ACFY24_Thm5_2_RbrTerms U)
+    (hG : ProofOfWork_RbrTerms_AsAnalysed U) (hR : RomEnvelope_AsStated U) :
     ∀ p ∈ shippedJL, U.rom p.2 logQueryBudget ≤ Frac.twoNeg 200 := by
   intro p hp
   obtain ⟨hr, hc⟩ := of_allChecked shippedJL_checked p hp
-  exact rom_le U hW hR p.2 (hr ▸ radOk_johnsonLinear hP) hc
+  exact rom_le U hW hG hR p.2 (hr ▸ radOk_johnsonLinear hP) hc
 
 
 /-! ## Pair openings -/
@@ -259,45 +266,51 @@ theorem shippedPairs_split : (shippedPairsUD ++ shippedPairsJL).length = shipped
   decide +kernel
 
 theorem pairs_rbr (U : Unmodelled) (rbrPair : PairSchedule → Frac) (regime : Regime)
-    (hP : ProximityFor U regime) (hW : PairRbrTerms_AsAnalysed U rbrPair) :
+    (hP : ProximityFor U regime) (hW : PairRbrTerms_AsAnalysed U rbrPair)
+    (hG : PairProofOfWork_RbrTerms_AsAnalysed U rbrPair) :
     ∀ p ∈ shippedPairs.filter (·.regime == regime), rbrPair p ≤ Frac.twoNeg 264 := by
   intro p hp
   obtain ⟨hmem, hr⟩ := List.mem_filter.mp hp
   have hr' : p.regime = regime := by simpa using hr
-  exact pair_rbr_le_264 U rbrPair hW p (hr' ▸ hP) (List.all_eq_true.mp shippedPairs_checked p hmem)
+  exact pair_rbr_le_264 U rbrPair hW hG p (hr' ▸ hP) (List.all_eq_true.mp shippedPairs_checked p hmem)
 
 /-- `rbrPair`, the pair's round-by-round error, is at most `2^-264` at every unique-decoding pair. -/
 theorem shippedPairsUD_rbr (U : Unmodelled) (rbrPair : PairSchedule → Frac)
-    (hP : BCIKS20_Thm1_4_UniqueDecoding U) (hW : PairRbrTerms_AsAnalysed U rbrPair) :
+    (hP : BCIKS20_Thm1_4_UniqueDecoding U) (hW : PairRbrTerms_AsAnalysed U rbrPair)
+    (hG : PairProofOfWork_RbrTerms_AsAnalysed U rbrPair) :
     ∀ p ∈ shippedPairsUD, rbrPair p ≤ Frac.twoNeg 264 :=
-  pairs_rbr U rbrPair .uniqueDecoding (radOk_uniqueDecoding hP) hW
+  pairs_rbr U rbrPair .uniqueDecoding (radOk_uniqueDecoding hP) hW hG
 
 /-- `rbrPair` is at most `2^-264` at every Johnson-linear pair. -/
 theorem shippedPairsJL_rbr (U : Unmodelled) (rbrPair : PairSchedule → Frac)
-    (hP : DKT26_Thm5_12_JohnsonLinear_Preprint U) (hW : PairRbrTerms_AsAnalysed U rbrPair) :
+    (hP : DKT26_Thm5_12_JohnsonLinear_Preprint U) (hW : PairRbrTerms_AsAnalysed U rbrPair)
+    (hG : PairProofOfWork_RbrTerms_AsAnalysed U rbrPair) :
     ∀ p ∈ shippedPairsJL, rbrPair p ≤ Frac.twoNeg 264 :=
-  pairs_rbr U rbrPair .johnsonLinear (radOk_johnsonLinear hP) hW
+  pairs_rbr U rbrPair .johnsonLinear (radOk_johnsonLinear hP) hW hG
 
 theorem pairs_qrom (U : Unmodelled) (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → Nat → Frac)
     (regime : Regime) (hP : ProximityFor U regime) (hW : PairRbrTerms_AsAnalysed U rbrPair)
+    (hG : PairProofOfWork_RbrTerms_AsAnalysed U rbrPair)
     (hQ : PairQromEnvelope rbrPair qromPair) :
     ∀ p ∈ shippedPairs.filter (·.regime == regime), qromPair p logQueryBudget ≤ Frac.twoNeg targetBits := by
   intro p hp
   obtain ⟨hmem, hr⟩ := List.mem_filter.mp hp
   have hr' : p.regime = regime := by simpa using hr
-  exact pair_qrom_le U rbrPair qromPair hW hQ p (hr' ▸ hP) (List.all_eq_true.mp shippedPairs_checked p hmem)
+  exact pair_qrom_le U rbrPair qromPair hW hG hQ p (hr' ▸ hP) (List.all_eq_true.mp shippedPairs_checked p hmem)
 
 /-- `qromPair` at `2^64` quantum queries is at most `2^-128` at every unique-decoding pair. -/
 theorem shippedPairsUD_qrom (U : Unmodelled) (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → Nat → Frac)
     (hP : BCIKS20_Thm1_4_UniqueDecoding U) (hW : PairRbrTerms_AsAnalysed U rbrPair)
+    (hG : PairProofOfWork_RbrTerms_AsAnalysed U rbrPair)
     (hQ : PairQromEnvelope rbrPair qromPair) : ∀ p ∈ shippedPairsUD, qromPair p logQueryBudget ≤ Frac.twoNeg targetBits :=
-  pairs_qrom U rbrPair qromPair .uniqueDecoding (radOk_uniqueDecoding hP) hW hQ
+  pairs_qrom U rbrPair qromPair .uniqueDecoding (radOk_uniqueDecoding hP) hW hG hQ
 
 /-- `qromPair` at `2^64` quantum queries is at most `2^-128` at every Johnson-linear pair. -/
 theorem shippedPairsJL_qrom (U : Unmodelled) (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → Nat → Frac)
     (hP : DKT26_Thm5_12_JohnsonLinear_Preprint U) (hW : PairRbrTerms_AsAnalysed U rbrPair)
+    (hG : PairProofOfWork_RbrTerms_AsAnalysed U rbrPair)
     (hQ : PairQromEnvelope rbrPair qromPair) : ∀ p ∈ shippedPairsJL, qromPair p logQueryBudget ≤ Frac.twoNeg targetBits :=
-  pairs_qrom U rbrPair qromPair .johnsonLinear (radOk_johnsonLinear hP) hW hQ
+  pairs_qrom U rbrPair qromPair .johnsonLinear (radOk_johnsonLinear hP) hW hG hQ
 
 /-! ## Negative checks -/
 
