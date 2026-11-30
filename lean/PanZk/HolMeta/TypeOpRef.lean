@@ -329,6 +329,18 @@ theorem ruleDefineTypeOp_rel {s s' : Store} {name absN repN : OTName} {tyvars : 
   have hrhsE' : eraseTm rhs = tdAbsRepR name (eraseTm p) tyvars := by
     rw [hrhsE, haVarE, typeOf_fvar haVark, hA]
     simp [closeFv, mkAbsT, tdAbsRepR]
+  have hcovB : ∀ d, d ∈ mergeDefs th.defs [DefTag.tdef name absN repN tyvars p witness th.axioms th.defs] →
+      ∀ a, a ∈ defAxs d → a ∈ th.axioms := by
+    intro d hd a ha
+    cases mergeDefs_sub d hd with
+    | inl h' => exact t₁.cover d h' a ha
+    | inr h' =>
+      simp only [List.mem_singleton] at h'
+      subst h'
+      rcases List.mem_append.mp ha with ha | ha
+      · exact ha
+      · obtain ⟨d', hd', ha'⟩ := mem_defsAxs_inv ha
+        exact t₁.cover d' hd' a ha'
   have hok₁ : ThmOk s₁₇
       { hyps := normalizeHyps []
         concl := eq₁
@@ -337,7 +349,7 @@ theorem ruleDefineTypeOp_rel {s s' : Store} {name absN repN : OTName} {tyvars : 
     refine thmOk_finish hs₁₇ (D := []) (fun _ hm => by cases hm) (e₁₇.tm _ heq₁In.1)
       (fun a ha => ⟨e₁₀₁₇.tm _ (t₁B.axs a ha).1, fun x hx => e₁₀₁₇.tm _ ((t₁B.axs a ha).2 x hx)⟩)
       (fun d hd => DefOk.mono e₁₀₁₇ (hdefsB d hd)) ?_ (fun _ he => by cases he)
-      (fun _ hm => by cases hm)
+      (fun _ hm => by cases hm) hcovB
     obtain ⟨w⟩ := heq₁In.2
     refine Deriv.ax _ _ ?_ ⟨heq₁T ▸ w⟩ (fun _ hm => by cases hm)
     simp only [thAxs, List.mem_append, List.mem_flatMap]
@@ -412,7 +424,7 @@ theorem ruleDefineTypeOp_rel {s s' : Store} {name absN repN : OTName} {tyvars : 
     refine thmOk_finish hs₂₆ (D := []) (fun _ hm => by cases hm) (e₂₆.tm _ heq₂In.1)
       (fun a ha => ⟨e₁₀₂₆.tm _ (t₁B.axs a ha).1, fun x hx => e₁₀₂₆.tm _ ((t₁B.axs a ha).2 x hx)⟩)
       (fun d hd => DefOk.mono e₁₀₂₆ (hdefsB d hd)) ?_ (fun _ he => by cases he)
-      (fun _ hm => by cases hm)
+      (fun _ hm => by cases hm) hcovB
     obtain ⟨w⟩ := heq₂In.2
     refine Deriv.ax _ _ ?_ ⟨heq₂T ▸ w⟩ (fun _ hm => by cases hm)
     simp only [thAxs, List.mem_append, List.mem_flatMap]

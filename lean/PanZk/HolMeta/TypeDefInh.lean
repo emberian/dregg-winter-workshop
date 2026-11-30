@@ -15,8 +15,8 @@ existence theorems recorded do, by induction on `DefOk`, which follows the
 nesting of definitions inside existence theorems.
 
 `checkText_tdModel_axs` is `checkText_tdModel` without its inhabitedness
-hypothesis: it assumes only the recorded axioms, including those of the
-existence theorems (`defsAxs`).
+hypothesis: it assumes only the theorem's recorded axioms, which include
+those of the existence theorems (`ThmOk.cover`).
 -/
 
 namespace PanZk.HolMeta
@@ -70,23 +70,6 @@ theorem tdefInh_of_sat {M : Model} {n a r : OTName} {vs : List String} {pred wit
   exact inh_of_holds M h₂ w
 
 
-mutual
-/-- The axioms a definition's existence theorems recorded, at any depth. -/
-def defAxs : DefTag → List Ax
-  | .cdef _ _ => []
-  | .tdef _ _ _ _ _ _ waxs wdefs => waxs ++ defsAxs wdefs
-def defsAxs : List DefTag → List Ax
-  | [] => []
-  | d :: ds => defAxs d ++ defsAxs ds
-end
-
-theorem mem_defsAxs {d : DefTag} : {ds : List DefTag} → d ∈ ds → ∀ {a}, a ∈ defAxs d →
-    a ∈ defsAxs ds
-  | _ :: ds, hd, a, ha => by
-    rcases List.mem_cons.mp hd with rfl | hd
-    · exact List.mem_append_left _ ha
-    · exact List.mem_append_right _ (mem_defsAxs hd ha)
-
 /-- A recorded definition holds in the model of definitions at every
 instance and under every valuation once the axioms its existence theorems
 recorded do: a type definition's predicate is inhabited by its witness. -/
@@ -109,21 +92,18 @@ theorem sat_defOk (B : DBase) (V : NeVar) {s : Store} (hs : StoreOk s) {d : DefT
 
 /-- Every theorem an accepted article exports holds in the model of
 definitions under every valuation, whenever the axioms it records hold
-there at every instance, together with the axioms its type definitions'
-existence theorems recorded. No inhabitedness is assumed: each type
-definition carries its existence theorem. -/
+there at every instance. No inhabitedness is assumed: each type definition
+carries its existence theorem, whose axioms are among the theorem's
+(`ThmOk.cover`). -/
 theorem checkText_tdModel_axs {text : String} {r : Report} (h : checkText text = .ok r)
     {th : Thm} (hth : th ∈ r.exports) (B : DBase) (V : NeVar)
-    (hax : Sat ((th.axioms ++ defsAxs th.defs).map axSeq) (tdModel B V))
+    (hax : Sat (th.axioms.map axSeq) (tdModel B V))
     (φ : (n : OTName) → (ty : HolType) → semTy (tdModel B V).var (tdModel B V).op ty) :
     SeqTrue ((tdModel B V).setFvar φ) (th.hyps.map eraseTm) (eraseTm th.concl) := by
   obtain ⟨s, hs, hok⟩ := checkText_exports_ok h th hth
   have hdefs : Sat (th.defs.flatMap defSeqs) (tdModel B V) :=
     sat_flatMap fun d hd => sat_defOk B V hs (hok.defs d hd) fun a ha =>
-      sat_mem hax (List.mem_map_of_mem (List.mem_append_right _ (mem_defsAxs hd ha)))
-  have hax' : Sat (th.axioms.map axSeq) (tdModel B V) := sat_of_singles fun q hq => by
-    obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hq
-    exact sat_mem hax (List.mem_map_of_mem (List.mem_append_left _ hx))
-  exact checkText_sat h hth _ (sat_setFvar (sat_append hax' hdefs) φ)
+      sat_mem hax (List.mem_map_of_mem (hok.cover d hd a ha))
+  exact checkText_sat h hth _ (sat_setFvar (sat_append hax hdefs) φ)
 
 end PanZk.HolMeta
