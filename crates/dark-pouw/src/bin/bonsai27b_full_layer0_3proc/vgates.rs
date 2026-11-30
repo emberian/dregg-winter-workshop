@@ -1052,6 +1052,59 @@ mod tests {
 
     const N: usize = 300;
 
+    /// Bytes and online rounds per truncated element, summed over the three custodians, for one call on 1000
+    /// elements (`trunc_v` with its range check, and `range_check` alone), both constructions.
+    #[test]
+    fn trunc_cost_per_element() {
+        const NE: usize = 1000;
+        let mut rows = Vec::new();
+        for dual in [false, true] {
+            let tag = if dual { "cost-dual" } else { "cost-bits" };
+            let dir = std::env::temp_dir().join(format!("vg-tooth-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+            let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+            let hs: Vec<_> = (0..3)
+                .map(|id| {
+                    let dir = dir.clone();
+                    std::thread::spawn(move || {
+                        let pair: [[u8; 32]; 3] = std::array::from_fn(|j| [(id.min(j) * 3 + id.max(j)) as u8 + 1; 32]);
+                        let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, [id as u8 + 100; 32]);
+                        p.trunc_dual = dual;
+                        let xs: Vec<u64> = (0..NE).map(|i| if id == 0 { fp_from_i128(i as i128 * 977 - 400_000) } else { 0 }).collect();
+                        let xa = p.auth3(&xs);
+                        let mut out = Vec::new();
+                        for what in ["trunc_v", "range_check"] {
+                            let (b0, r0) = (p.net.peer_bytes().iter().map(|x| x.0).sum::<u64>(), p.net.stats.values().map(|s| s.rounds).sum::<u64>());
+                            if what == "trunc_v" {
+                                p.trunc_v(&xa, 24, 10, true, Some(0));
+                            } else {
+                                let w = p.add_const(&xa, 1 << 20);
+                                p.range_check(&w, 22);
+                            }
+                            p.flush();
+                            let (b1, r1) = (p.net.peer_bytes().iter().map(|x| x.0).sum::<u64>(), p.net.stats.values().map(|s| s.rounds).sum::<u64>());
+                            out.push((b1 - b0, r1 - r0));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            let per: Vec<Vec<(u64, u64)>> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            drop(client.join().unwrap());
+            let _ = std::fs::remove_dir_all(&dir);
+            for (k, what) in ["trunc_v", "range_check"].iter().enumerate() {
+                let bytes: u64 = per.iter().map(|v| v[k].0).sum();
+                let rounds = per.iter().map(|v| v[k].1).max().unwrap();
+                rows.push((dual, *what, bytes as f64 / NE as f64, rounds));
+            }
+        }
+        for (dual, what, b, r) in &rows {
+            eprintln!("cost {}: {what}: {b:.0} bytes per element (three custodians), {r} online rounds (max custodian, incl. flush)", if *dual { "dual" } else { "bits" });
+        }
+    }
+
     #[test]
     fn selective_failure_tooth() {
         let xs = [X_HALF, X_ZERO];
