@@ -839,6 +839,7 @@ dependencies = [
  "dsig-realcrypto",
  "dsig-spine",
  "panzk-xorand",
+ "panzk-zkvm",
 ]
 
 [[package]]
