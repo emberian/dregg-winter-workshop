@@ -7,9 +7,10 @@ descriptor adds, over `ℤ`, in the style of `Dsig.Emit.Aes128GcmRows`: the bit 
 bits, its gates fix bits and bytes, and its pulls hand a row the round key of `aes`, the state of
 the row before it and S-box outputs. Rows of block `c` are `16 c + r`.
 
-The public columns of `ctr` are fixed by `CtrIvEncoded` (the IV, on rows `16 c`), `CtEncoded`
-(ciphertext bytes and their presence mask, on rows `16 c + 10`) and `DiscEncoded` (the disclosed
-plaintext bytes and their mask, on rows `16 c + 10`).
+The public cells of `ctr` that constraints read are fixed by `CtrIvEncoded` (the IV, on rows
+`16 c`), `CtEncoded` (ciphertext bytes and their presence mask, on rows `16 c + 10`) and
+`DiscEncoded` (the disclosed plaintext bytes and their mask, on rows `16 c + 10`); every other
+public cell of `ctr` is read only under a zero selector.
 -/
 
 namespace Dsig.Emit.Aes128Gcm

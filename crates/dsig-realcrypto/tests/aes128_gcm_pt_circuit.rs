@@ -273,6 +273,19 @@ fn pt_layout_tooth_round_key_table_not_the_key_schedule() {
     assert_eq!(f.violations(&tr), (at(&[]), named(&["rk_rnd"])));
 }
 
+#[test]
+fn pt_layout_tooth_key_row_of_rk_not_the_key() {
+    // `rk` row 0 and the key of `ctr` row 0 are the key with bit 0 flipped; the block is
+    // encrypted under it. Only the pull `rk_r0` (the key of `aes` into `rk`) fails.
+    let f = Fixture::new(short13(), &[], 8);
+    let honest = f.honest();
+    let mut keys = *Aes128::new(&f.k.key).round_keys();
+    keys[0][0] ^= 1;
+    let tr = f.c.trace_with(honest.tag, &keys, &f.k.iv, &f.k.ct, &f.disclosure, &[2]);
+    assert_ne!(tr.plaintext(), f.k.pt);
+    assert_eq!(f.violations(&tr), (at(&[]), named(&["rk_r0"])));
+}
+
 /// Prove the vector with `positions` disclosed, verify, and print sizes and wall-clock times
 /// (single runs on whatever machine runs the tests: not a benchmark).
 fn prove_and_verify(label: &str, k: &Kat, positions: &[usize], seed: u8) {
@@ -370,4 +383,14 @@ fn pt_prove_tooth_disclosed_byte_outside_the_ciphertext() {
         verify_zk_closed(&public, &proof, &mut Transcript::new(PT_PROTOCOL)),
         Err(ZkVerifyError::Zerocheck { table: CTR_TABLE.into() })
     );
+}
+
+#[test]
+fn pt_prove_tooth_key_row_of_rk_not_the_key() {
+    let mut f = Fixture::new(short13(), &[], 19);
+    let honest = f.honest();
+    let mut keys = *Aes128::new(&f.k.key).round_keys();
+    keys[0][0] ^= 1;
+    let tr = f.c.trace_with(honest.tag, &keys, &f.k.iv, &f.k.ct, &f.disclosure, &[2]);
+    assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
 }
