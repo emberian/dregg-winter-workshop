@@ -355,7 +355,7 @@ fn two_table_circuits_are_refused_by_the_prover() {
     let ins = [Val::W(1), Val::W(5)];
     assert_eq!(r.eval_honest(&ins).unwrap(), vec![Val::W(25)]);
     match prove_region(&r, &spec, &ins, &mut Transcript::new(b"two tables"), &mut XofRng::from_seed([7; 32])) {
-        Err(WeldError::Unsupported(m)) => assert_eq!(m, "the circuit reads 2 lookup tables; the Optic + Shout prover proves one shared table"),
+        Err(WeldError::Unsupported(m)) => assert_eq!(m, "the circuit reads two lookup tables; the Optic + Shout prover proves one shared table"),
         other => panic!("{:?}", other.map(|(_, o, _)| o)),
     }
 }

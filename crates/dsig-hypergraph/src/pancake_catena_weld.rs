@@ -2136,17 +2136,10 @@ pub fn prove_region(
     let p = pinned_entry(region, spec)?;
     check_public(&p.circuit, inputs)?;
     let reference = region.eval_honest(inputs)?;
-    let mut tables: Vec<&[Fp]> = Vec::new();
-    for e in (0..p.circuit.hg.ops().len()).filter(|&e| matches!(p.circuit.hg.ops()[e], Op::Lookup { .. })) {
-        if !tables.contains(&p.circuit.hg.payload(e)) {
-            tables.push(p.circuit.hg.payload(e));
-        }
-    }
-    if tables.len() > 1 {
-        return Err(WeldError::Unsupported(format!(
-            "the circuit reads {} lookup tables; the Optic + Shout prover proves one shared table",
-            tables.len()
-        )));
+    if crate::optic_shout::collect_lookup_info(&p.circuit.hg).is_err() {
+        return Err(WeldError::Unsupported(
+            "the circuit reads two lookup tables; the Optic + Shout prover proves one shared table".into(),
+        ));
     }
     let all_in = fill_witness(p, inputs)?;
     let circ = p.circuit.clone();

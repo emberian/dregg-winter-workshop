@@ -143,13 +143,16 @@ fn choose_shout_params(
     } else {
         (1, log_k)
     };
-    // Ensure `column_vars = log_b + log_n` satisfies WHIR's minimum variable floor (`>= 7`).
-    let min_log_n = 7usize.saturating_sub(log_b + 1).max(1);
+    // The stacked commitment has `log_b + log_n + column_vars(d)` variables, and WHIR's smallest
+    // plan has 7. With one column (`d = 1`, a table of 2^odd entries below 16) there is no column
+    // variable, so `log_n` makes up the difference.
+    let min_log_n = 7usize.saturating_sub(log_b + dsig_whir::column_vars(d)).max(1);
     let log_n = (num_lookups.max(2).next_power_of_two().trailing_zeros() as usize).max(min_log_n);
     Ok(ShoutParams { d, log_b, log_n })
 }
 
-fn collect_lookup_info(hg: &OpenHypergraph) -> Result<(Vec<usize>, Vec<Fp>), OpticShoutError> {
+/// The `Lookup` edges and the one table they share; two tables are `Shape`.
+pub(crate) fn collect_lookup_info(hg: &OpenHypergraph) -> Result<(Vec<usize>, Vec<Fp>), OpticShoutError> {
     let mut lookup_edges = Vec::new();
     let mut shared_table: Option<Vec<Fp>> = None;
     for (e, op) in hg.ops().iter().enumerate() {
@@ -559,4 +562,24 @@ pub fn verify_optic_with_shout(
         t,
     )
     .map_err(OpticShoutError::Whir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every table size from 2 to 2^16 and every lookup count up to 2^10 gets parameters whose
+    /// stacked commitment WHIR has a plan for. Before, a table of 2 or 8 entries (one column)
+    /// got 6 variables and no plan, and its proof failed with `Shape`.
+    #[test]
+    fn shout_params_have_a_whir_plan() {
+        for log_k in 1..=16 {
+            for lookups in [1, 2, 3, 64, 1000, 1024] {
+                let p = choose_shout_params(1 << log_k, lookups).unwrap();
+                assert!(p.stack_vars() >= 7, "2^{log_k} entries, {lookups} lookups: {p:?}");
+                assert!(p.whir().is_ok(), "2^{log_k} entries, {lookups} lookups: {p:?}");
+                assert!(1 << p.log_n >= lookups);
+            }
+        }
+    }
 }
