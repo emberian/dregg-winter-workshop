@@ -12,6 +12,11 @@ dark-nonlin = { path = "../dark-nonlin" }
 dark-pcg-custody = { path = "../dark-pcg-custody" }
 matrixmultiply = { version = "0.3", features = ["threading"] }
 
+[features]
+# Measurement-only stubs for the dealer-free study's Amdahl gate (bonsai27b_full_layer0_3proc, env
+# BONSAI3P_STUBS). Insecure; never enabled by default.
+measure_stubs = []
+
 [dev-dependencies]
 serde_json = "1"
 

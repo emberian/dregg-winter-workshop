@@ -73,6 +73,23 @@ pub struct StageStat {
     pub rounds: u64,
     pub ms: f64,
     pub calls: u64,
+    /// Every exchange that sends or receives, online or offline (`rounds` counts the online ones only).
+    pub exchanges: u64,
+}
+
+/// Injected one-way latency per message, in microseconds, read once from `BONSAI3P_DELAY_ONLINE_US` and
+/// `BONSAI3P_DELAY_OFFLINE_US` (default 0): the writer sleeps before sending, so a round costs at least the delay. For
+/// timing under a network latency on loopback; it does not change any message.
+pub fn injected_delay_us(kind: Traffic) -> u64 {
+    static D: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    let (on, off) = *D.get_or_init(|| {
+        let r = |k: &str| std::env::var(k).ok().map(|v| v.parse().expect("delay in microseconds")).unwrap_or(0);
+        (r("BONSAI3P_DELAY_ONLINE_US"), r("BONSAI3P_DELAY_OFFLINE_US"))
+    });
+    match kind {
+        Traffic::Online => on,
+        Traffic::Offline => off,
+    }
 }
 
 /// One custodian's endpoints.
@@ -140,9 +157,13 @@ impl Mesh {
     pub fn exchange(&mut self, sends: Vec<(usize, Vec<u8>)>, recv_from: &[usize], kind: Traffic) -> Vec<Vec<u8>> {
         let total: u64 = sends.iter().map(|(_, b)| 8 + b.len() as u64).sum();
         self.account(total, kind);
-        if kind == Traffic::Online && (!sends.is_empty() || !recv_from.is_empty()) {
-            self.round();
+        if !sends.is_empty() || !recv_from.is_empty() {
+            self.stats.entry(self.stage.clone()).or_default().exchanges += 1;
+            if kind == Traffic::Online {
+                self.round();
+            }
         }
+        let delay = injected_delay_us(kind);
         let id = self.id;
         let halves: Vec<(usize, &mut UnixStream, &mut UnixStream, &mut u64, &mut u64)> = self
             .peers
@@ -160,6 +181,9 @@ impl Mesh {
             for (j, r, w, s, rc) in halves.into_iter() {
                 if let Some((_, payload)) = sends.iter().find(|(t, _)| *t == j) {
                     handles.push(sc.spawn(move || {
+                        if delay > 0 {
+                            std::thread::sleep(std::time::Duration::from_micros(delay));
+                        }
                         w.write_all(&(payload.len() as u64).to_le_bytes()).expect("peer write");
                         w.write_all(payload).expect("peer write");
                         *s += 8 + payload.len() as u64;

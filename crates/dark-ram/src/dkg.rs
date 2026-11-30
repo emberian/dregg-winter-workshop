@@ -38,7 +38,7 @@
 
 use crate::dpf::{ctr_block, leaf_blocks, DpfKey, LEAF_BITS, LEAF_SLOTS};
 use crate::rss::{PartyCtx, STREAM_TAG_BASE};
-use crate::scan::{roles, AccessKind, AccessPrep};
+use crate::scan::{roles, AccessKind, AccessPrep, RamError};
 use dark_nonlin::aes_ggm::AesGgm;
 use dark_nonlin::dpf_dkg3::Chan3;
 
@@ -85,16 +85,24 @@ fn put16(out: &mut Vec<u8>, b: &[u8; 16]) {
     out.extend_from_slice(b);
 }
 
-fn get16(b: &[u8], off: &mut usize) -> [u8; 16] {
-    let v: [u8; 16] = b[*off..*off + 16].try_into().expect("short message");
+fn get16(b: &[u8], off: &mut usize) -> Result<[u8; 16], RamError> {
+    let v: [u8; 16] = b.get(*off..*off + 16).ok_or(RamError::Malformed("short DKG message"))?.try_into().unwrap();
     *off += 16;
-    v
+    Ok(v)
 }
 
-fn get_word(b: &[u8], off: &mut usize) -> u64 {
-    let v = u64::from_le_bytes(b[*off..*off + 8].try_into().expect("short message"));
+fn get_word(b: &[u8], off: &mut usize) -> Result<u64, RamError> {
+    let v = u64::from_le_bytes(b.get(*off..*off + 8).ok_or(RamError::Malformed("short DKG message"))?.try_into().unwrap());
     *off += 8;
-    v
+    Ok(v)
+}
+
+fn same_len(got: &[u8], sent: &[u8], what: &'static str) -> Result<(), RamError> {
+    if got.len() == sent.len() {
+        Ok(())
+    } else {
+        Err(RamError::Malformed(what))
+    }
 }
 
 /// Number of Beaver multiplications per pair, in order: `n` bit products, `3` pairwise monomials, `1` cubic,
@@ -112,7 +120,7 @@ struct Triple {
 }
 
 /// One round of Beaver multiplications between `A` and `B` (each holds additive shares of `x`, `y`).
-fn mul_round(ctx: &mut PartyCtx, chan: &mut impl Chan3, peer: usize, is_a: bool, x: &[u64], y: &[u64], tr: &[Triple]) -> Vec<u64> {
+fn mul_round(ctx: &mut PartyCtx, chan: &mut impl Chan3, peer: usize, is_a: bool, x: &[u64], y: &[u64], tr: &[Triple]) -> Result<Vec<u64>, RamError> {
     let n = x.len();
     assert_eq!(y.len(), n);
     assert_eq!(tr.len(), n);
@@ -122,17 +130,17 @@ fn mul_round(ctx: &mut PartyCtx, chan: &mut impl Chan3, peer: usize, is_a: bool,
         msg.extend_from_slice(&y[i].wrapping_sub(tr[i].b).to_le_bytes());
     }
     let got = ctx.swap_with(chan, peer, msg.clone());
-    assert_eq!(got.len(), msg.len(), "peer opened a different number of products");
+    same_len(&got, &msg, "peer opened a different number of products")?;
     let mut o = 0;
     (0..n)
         .map(|i| {
-            let e = x[i].wrapping_sub(tr[i].a).wrapping_add(get_word(&got, &mut o));
-            let f = y[i].wrapping_sub(tr[i].b).wrapping_add(get_word(&got, &mut o));
+            let e = x[i].wrapping_sub(tr[i].a).wrapping_add(get_word(&got, &mut o)?);
+            let f = y[i].wrapping_sub(tr[i].b).wrapping_add(get_word(&got, &mut o)?);
             let mut z = tr[i].c.wrapping_add(e.wrapping_mul(tr[i].b)).wrapping_add(f.wrapping_mul(tr[i].a));
             if is_a {
                 z = z.wrapping_add(e.wrapping_mul(f));
             }
-            z
+            Ok(z)
         })
         .collect()
 }
@@ -149,9 +157,9 @@ fn e_slot_coeffs(slot: usize) -> [u64; 8] {
 }
 
 /// Generate `count` DPF pairs on `[0, 2^n_bits)` with payload length `l` (`(1, beta_1..beta_{l-1})`). `parties`
-/// are `[A, B, H]`; `batch` must be distinct for every call that uses the same pair seeds. Returns the pairs' shares
+/// are `[A, B, H]`; `batch` must never repeat for the same pair seeds (use [`PartyCtx::next_dkg_batch`]). Returns the pairs' shares
 /// at `A` and `B`, nothing at `H`.
-pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties: [usize; 3], n_bits: usize, l: usize, count: usize, batch: u64) -> Vec<PairShare> {
+pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties: [usize; 3], n_bits: usize, l: usize, count: usize, batch: u64) -> Result<Vec<PairShare>, RamError> {
     assert!((LEAF_BITS..=crate::dpf::MAX_DOMAIN_BITS).contains(&n_bits));
     assert!(l >= 1);
     let [pa, pb, ph] = parties;
@@ -193,7 +201,7 @@ pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties:
         ctx.stats.rounds += 1;
         ctx.send_to(chan, pa, to_a);
         ctx.send_to(chan, pb, to_b);
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let is_a = role == DkgRole::A;
@@ -231,14 +239,16 @@ pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties:
     ctx.stats.rounds += 1;
     let from_h = chan.recv(ph);
     let mut off = 0;
-    let ot_recv_k: Vec<[u8; 16]> = (0..count * depth).map(|_| get16(&from_h, &mut off)).collect();
+    let ot_recv_k: Vec<[u8; 16]> = (0..count * depth).map(|_| get16(&from_h, &mut off)).collect::<Result<_, _>>()?;
     let mut triples = triples;
     if !is_a {
         for t in triples.iter_mut() {
-            t.c = get_word(&from_h, &mut off);
+            t.c = get_word(&from_h, &mut off)?;
         }
     }
-    assert_eq!(off, from_h.len(), "helper message length");
+    if off != from_h.len() {
+        return Err(RamError::Malformed("helper message length"));
+    }
     let bit_at = |k: usize, lvl: usize| -> bool { (bits[k] >> (n_bits - 1 - lvl)) & 1 == 1 };
     let mut d_mine = Vec::with_capacity(count * depth);
     for k in 0..count {
@@ -268,20 +278,20 @@ pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties:
         msg0.extend_from_slice(&by[i].wrapping_sub(btr[i].b).to_le_bytes());
     }
     let got0 = ctx.swap_with(chan, peer, msg0.clone());
-    assert_eq!(got0.len(), msg0.len());
+    same_len(&got0, &msg0, "first DKG message length")?;
     let d_peer = &got0[..count * depth];
     let mut o = count * depth;
     let prod: Vec<u64> = (0..bx.len())
         .map(|i| {
-            let e = bx[i].wrapping_sub(btr[i].a).wrapping_add(get_word(&got0, &mut o));
-            let f = by[i].wrapping_sub(btr[i].b).wrapping_add(get_word(&got0, &mut o));
+            let e = bx[i].wrapping_sub(btr[i].a).wrapping_add(get_word(&got0, &mut o)?);
+            let f = by[i].wrapping_sub(btr[i].b).wrapping_add(get_word(&got0, &mut o)?);
             let mut z = btr[i].c.wrapping_add(e.wrapping_mul(btr[i].b)).wrapping_add(f.wrapping_mul(btr[i].a));
             if is_a {
                 z = z.wrapping_add(e.wrapping_mul(f));
             }
-            z
+            Ok(z)
         })
-        .collect();
+        .collect::<Result<_, RamError>>()?;
     // Arithmetic shares of the bits of r: my bit - 2 [a_i b_i].
     let rbit = |k: usize, i: usize| -> u64 { ((bits[k] >> i) & 1).wrapping_sub(prod[k * n_bits + i].wrapping_mul(2)) };
     let r_share: Vec<u64> = (0..count).map(|k| (0..n_bits).fold(0u64, |acc, i| acc.wrapping_add(rbit(k, i) << i))).collect();
@@ -322,12 +332,12 @@ pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties:
             children.push((std::mem::take(&mut nl), std::mem::take(&mut nr)));
         }
         let got1 = ctx.swap_with(chan, peer, msg1.clone());
-        assert_eq!(got1.len(), msg1.len());
+        same_len(&got1, &msg1, "level message length")?;
         let mut msg2 = Vec::with_capacity(16 * count);
         let mut tbits = Vec::with_capacity(count);
         let mut o = 0;
         for k in 0..count {
-            let (y0, y1) = (get16(&got1, &mut o), get16(&got1, &mut o));
+            let (y0, y1) = (get16(&got1, &mut o)?, get16(&got1, &mut o)?);
             let pt = got1[o];
             o += 1;
             let (xr, dd, rho, my_bit) = mine[k];
@@ -341,10 +351,13 @@ pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties:
             tbits.push((my_t, pt, share));
         }
         let got2 = ctx.swap_with(chan, peer, msg2);
+        if got2.len() != 16 * count {
+            return Err(RamError::Malformed("seed share message length"));
+        }
         let mut o = 0;
         for k in 0..count {
             let (my_t, pt, share) = tbits[k];
-            let cw = x16(share, get16(&got2, &mut o));
+            let cw = x16(share, get16(&got2, &mut o)?);
             let cwl = ((my_t ^ pt) & 1) == 0; // tL_A ^ tL_B ^ r ^ 1
             let cwr = (((my_t ^ pt) >> 1) & 1) == 1; // tR_A ^ tR_B ^ r
             s_cw[k].push(cw);
@@ -406,11 +419,11 @@ pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties:
         y.extend([r_i(k, 1), r_i(k, 2), r_i(k, 2)]);
     }
     let tr2 = take(&mut tri, 3 * count);
-    let m2 = mul_round(ctx, chan, peer, is_a, &x, &y, &tr2);
+    let m2 = mul_round(ctx, chan, peer, is_a, &x, &y, &tr2)?;
     let x3: Vec<u64> = (0..count).map(|k| m2[3 * k]).collect();
     let y3: Vec<u64> = (0..count).map(|k| r_i(k, 2)).collect();
     let tr3 = take(&mut tri, count);
-    let m3 = mul_round(ctx, chan, peer, is_a, &x3, &y3, &tr3);
+    let m3 = mul_round(ctx, chan, peer, is_a, &x3, &y3, &tr3)?;
     // e_slot shares.
     let e: Vec<[u64; LEAF_SLOTS]> = (0..count)
         .map(|k| {
@@ -432,7 +445,7 @@ pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties:
         }
     }
     let tr4 = take(&mut tri, LEAF_SLOTS * (l - 1) * count);
-    let m4 = mul_round(ctx, chan, peer, is_a, &x, &y, &tr4);
+    let m4 = mul_round(ctx, chan, peer, is_a, &x, &y, &tr4)?;
     let target = |k: usize, idx: usize| -> u64 {
         let (slot, m) = (idx / l, idx % l);
         if m == 0 {
@@ -455,7 +468,7 @@ pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties:
         }
     }
     let tr5 = take(&mut tri, 2 * nw * count);
-    let m5 = mul_round(ctx, chan, peer, is_a, &x, &y, &tr5);
+    let m5 = mul_round(ctx, chan, peer, is_a, &x, &y, &tr5)?;
     assert!(tri.next().is_none(), "triple count");
     let mut msg = Vec::with_capacity(8 * nw * count);
     let mut cw_mine = vec![vec![0u64; nw]; count];
@@ -468,13 +481,13 @@ pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties:
         }
     }
     let got = ctx.swap_with(chan, peer, msg.clone());
-    assert_eq!(got.len(), msg.len());
+    same_len(&got, &msg, "leaf correction message length")?;
     let mut o = 0;
     (0..count)
         .map(|k| {
-            let leaf_cw: Vec<u64> = (0..nw).map(|idx| cw_mine[k][idx].wrapping_add(get_word(&got, &mut o))).collect();
+            let leaf_cw: Vec<u64> = (0..nw).map(|idx| Ok(cw_mine[k][idx].wrapping_add(get_word(&got, &mut o)?))).collect::<Result<_, RamError>>()?;
             let key = DpfKey { domain_bits: n_bits, payload_len: l, party: if is_a { 0 } else { 1 }, root_seed: roots[k], s_cw: std::mem::take(&mut s_cw[k]), t_cw: t_cw[k], leaf_cw };
-            PairShare { key, r_share: r_share[k], beta_share: betas[k].clone() }
+            Ok(PairShare { key, r_share: r_share[k], beta_share: betas[k].clone() })
         })
         .collect()
 }
@@ -482,7 +495,7 @@ pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties:
 /// Dealer-free preprocessing of accesses `t0 .. t0 + count` of the scan RAM, run by every party: one DKG batch
 /// per role rotation (two pairs per access, `alpha` then `beta`), then `A` sends `H` its `alpha` keys and `B` its
 /// `beta` keys (one more round). Returns this party's [`AccessPrep`]s in access order.
-pub fn access_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u64, count: usize, n_bits: usize, w: usize, kind: AccessKind) -> Vec<AccessPrep> {
+pub fn access_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u64, count: usize, n_bits: usize, w: usize, kind: AccessKind) -> Result<Vec<AccessPrep>, RamError> {
     let l = match kind {
         AccessKind::Read => 1,
         AccessKind::Modify => 1 + w,
@@ -495,9 +508,8 @@ pub fn access_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u
         }
         let parties = roles(ts[0]);
         let [pa, pb, ph] = parties;
-        // Distinct per (t0, rotation): t0 advances by at least count >= 1 between calls.
-        let batch = (t0 << 2) | rot;
-        let pairs = dkg_pairs(ctx, chan, g, parties, n_bits, l, 2 * ts.len(), batch);
+        let batch = ctx.next_dkg_batch();
+        let pairs = dkg_pairs(ctx, chan, g, parties, n_bits, l, 2 * ts.len(), batch)?;
         let zeros = vec![0u64; if kind == AccessKind::Modify { w } else { 0 }];
         if ctx.me == ph {
             ctx.stats.rounds += 1;
@@ -505,8 +517,11 @@ pub fn access_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u
             let (mut oa, mut ob) = (0usize, 0usize);
             let klen = DpfKey::wire_bytes(n_bits, l);
             for &t in ts.iter() {
-                let ka = DpfKey::from_bytes(&ma[oa..oa + klen], n_bits, l).expect("alpha key from A");
-                let kb = DpfKey::from_bytes(&mb[ob..ob + klen], n_bits, l).expect("beta key from B");
+                if (ma.len(), mb.len()) != (ts.len() * klen, ts.len() * klen) {
+                    return Err(RamError::Malformed("key copy length"));
+                }
+                let ka = DpfKey::from_bytes(&ma[oa..oa + klen], n_bits, l).map_err(|_| RamError::Malformed("alpha key copy from A"))?;
+                let kb = DpfKey::from_bytes(&mb[ob..ob + klen], n_bits, l).map_err(|_| RamError::Malformed("beta key copy from B"))?;
                 oa += klen;
                 ob += klen;
                 out[(t - t0) as usize] = Some(AccessPrep { t, kind, keys: [ka, kb], r_share: [0, 0], beta_share: [zeros.clone(), zeros.clone()] });
@@ -527,7 +542,60 @@ pub fn access_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u
             ctx.send_to(chan, ph, copy);
         }
     }
-    out.into_iter().map(|p| p.expect("every access prepared")).collect()
+    Ok(out.into_iter().map(|p| p.expect("every access is in exactly one rotation")).collect())
+}
+
+/// Dealer-free preprocessing of tensor reads `t0 .. t0 + count`: per role rotation, one DKG batch of row pairs and
+/// one of column pairs (two of each per access, `alpha` then `beta`), then `A` sends `H` its `alpha` keys and `B`
+/// its `beta` keys. Batch identifiers come from [`PartyCtx::next_dkg_batch`].
+pub fn tensor_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u64, count: usize, shape: crate::tensor::TensorShape) -> Result<Vec<crate::tensor::TensorPrep>, RamError> {
+    use crate::tensor::TensorPrep;
+    let mut out: Vec<Option<TensorPrep>> = (0..count).map(|_| None).collect();
+    for rot in 0..3u64 {
+        let ts: Vec<u64> = (0..count as u64).map(|i| t0 + i).filter(|t| t % 3 == (t0 + rot) % 3).collect();
+        if ts.is_empty() {
+            continue;
+        }
+        let parties = roles(ts[0]);
+        let [pa, pb, ph] = parties;
+        let rb = ctx.next_dkg_batch();
+        let rows = dkg_pairs(ctx, chan, g, parties, shape.r_bits, 1, 2 * ts.len(), rb)?;
+        let cb = ctx.next_dkg_batch();
+        let cols = dkg_pairs(ctx, chan, g, parties, shape.c_bits, 1, 2 * ts.len(), cb)?;
+        if ctx.me == ph {
+            ctx.stats.rounds += 1;
+            let (ma, mb) = (chan.recv(pa), chan.recv(pb));
+            let (lr, lc) = (DpfKey::wire_bytes(shape.r_bits, 1), DpfKey::wire_bytes(shape.c_bits, 1));
+            if (ma.len(), mb.len()) != (ts.len() * (lr + lc), ts.len() * (lr + lc)) {
+                return Err(RamError::Malformed("key copy length"));
+            }
+            let bad = |_| RamError::Malformed("key copy");
+            let (mut oa, mut ob) = (0usize, 0usize);
+            for &t in ts.iter() {
+                let ra = DpfKey::from_bytes(&ma[oa..oa + lr], shape.r_bits, 1).map_err(bad)?;
+                let ca = DpfKey::from_bytes(&ma[oa + lr..oa + lr + lc], shape.c_bits, 1).map_err(bad)?;
+                let rb = DpfKey::from_bytes(&mb[ob..ob + lr], shape.r_bits, 1).map_err(bad)?;
+                let cb = DpfKey::from_bytes(&mb[ob + lr..ob + lr + lc], shape.c_bits, 1).map_err(bad)?;
+                oa += lr + lc;
+                ob += lr + lc;
+                out[(t - t0) as usize] = Some(TensorPrep { t, keys: [[ra, ca], [rb, cb]], r_share: [[0, 0], [0, 0]] });
+            }
+        } else {
+            let is_a = ctx.me == pa;
+            let mut copy = Vec::new();
+            for (i, &t) in ts.iter().enumerate() {
+                let pick = if is_a { 2 * i } else { 2 * i + 1 };
+                copy.extend(rows[pick].key.to_bytes());
+                copy.extend(cols[pick].key.to_bytes());
+                let keys = [[rows[2 * i].key.clone(), cols[2 * i].key.clone()], [rows[2 * i + 1].key.clone(), cols[2 * i + 1].key.clone()]];
+                let r_share = [[rows[2 * i].r_share, cols[2 * i].r_share], [rows[2 * i + 1].r_share, cols[2 * i + 1].r_share]];
+                out[(t - t0) as usize] = Some(TensorPrep { t, keys, r_share });
+            }
+            ctx.stats.rounds += 1;
+            ctx.send_to(chan, ph, copy);
+        }
+    }
+    Ok(out.into_iter().map(|p| p.expect("every access is in exactly one rotation")).collect())
 }
 
 #[cfg(test)]
@@ -548,7 +616,7 @@ mod tests {
                 .map(|(me, mut ch)| {
                     sc.spawn(move || {
                         let mut ctx = PartyCtx::new(me, seeds[me], local_own_seed(31, me));
-                        dkg_pairs(&mut ctx, &mut ch, g, parties, n_bits, l, count, 5)
+                        dkg_pairs(&mut ctx, &mut ch, g, parties, n_bits, l, count, 5).unwrap()
                     })
                 })
                 .collect();
@@ -575,4 +643,38 @@ mod tests {
             }
         }
     }
+
+    /// Preprocessing the same access numbers twice (as after an aborted access) draws fresh points: batch
+    /// identifiers come from a counter, not from the access numbers.
+    #[test]
+    fn repeated_preprocessing_for_same_accesses_draws_fresh_points() {
+        let seeds = local_pair_seeds(41);
+        let chans = mem_mesh();
+        let g = AesGgm::new();
+        let g = &g;
+        let outs: Vec<(Vec<AccessPrep>, Vec<AccessPrep>)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = chans
+                .into_iter()
+                .enumerate()
+                .map(|(me, mut ch)| {
+                    sc.spawn(move || {
+                        let mut ctx = PartyCtx::new(me, seeds[me], local_own_seed(41, me));
+                        let first = access_preps(&mut ctx, &mut ch, g, 0, 3, 12, 1, AccessKind::Read).unwrap();
+                        let again = access_preps(&mut ctx, &mut ch, g, 0, 3, 12, 1, AccessKind::Read).unwrap();
+                        (first, again)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let point = |which: usize, t: usize, pair: usize| -> u64 { (0..3).fold(0u64, |acc, p| acc.wrapping_add(if which == 0 { outs[p].0[t].r_share[pair] } else { outs[p].1[t].r_share[pair] })) & 0xfff };
+        let mut same = 0;
+        for t in 0..3 {
+            for pair in 0..2 {
+                same += (point(0, t, pair) == point(1, t, pair)) as usize;
+            }
+        }
+        assert!(same <= 1, "{same} of 6 points repeated");
+    }
 }
+

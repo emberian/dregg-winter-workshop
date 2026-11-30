@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Fast RNS basis conversion through byte-sliced packed int8 dot products (see bconv_body.glsl).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#define BCONV_I8
+#include "common.glsl"
+#include "bconv_body.glsl"

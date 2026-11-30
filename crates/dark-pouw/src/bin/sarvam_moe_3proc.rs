@@ -68,6 +68,7 @@ fn arg(args: &[String], k: &str) -> Option<String> {
 
 pub fn strategy(name: &str) -> Result<Box<dyn ExpertAccess>, String> {
     Ok(match name {
+        "stub" => Box::new(moe::Stub),
         "leaky" => Box::new(moe::Leaky),
         "dense" => Box::new(moe::Dense),
         "dlsn" => Box::new(moe::Dlsn { cols: None }),
@@ -93,10 +94,20 @@ fn load_weights(args: &[String]) -> Result<MoeWeights, String> {
     }
 }
 
+/// `--bounds logit,gate,up,act,hw,y` (integer bits of each magnitude; default `Bounds::default()`).
+fn bounds(args: &[String]) -> Result<Bounds, String> {
+    let Some(s) = arg(args, "--bounds") else { return Ok(Bounds::default()) };
+    let v: Vec<u32> = s.split(',').map(|x| x.parse::<u32>().map_err(|_| format!("bad --bounds {s}"))).collect::<Result<_, _>>()?;
+    if v.len() != 6 {
+        return Err(format!("--bounds {s}: want logit,gate,up,act,hw,y"));
+    }
+    Ok(Bounds { logit: v[0], gate: v[1], up: v[2], act: v[3], hw: v[4], y: v[5] })
+}
+
 /// The weight arguments forwarded to the custodians.
 fn weight_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
-    for k in ["--sarvam", "--layer", "--shape", "--wseed"] {
+    for k in ["--sarvam", "--layer", "--shape", "--wseed", "--bounds"] {
         if let Some(v) = arg(args, k) {
             out.push(k.to_string());
             out.push(v);
@@ -119,8 +130,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let t_load = Instant::now();
     let w = load_weights(args)?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
-    let tabs = Tables::new();
-    let b = Bounds::default();
+    let b = bounds(args)?;
+    let tabs = Tables::new(&b);
     let mut net = Mesh::start(id, &dir, false).map_err(|e| format!("mesh: {e}"))?;
     let (mut pair, mut rpair) = ([[0u8; 32]; 3], [[0u8; 32]; 3]);
     for j in 0..3 {
@@ -376,13 +387,35 @@ fn bench_main(args: &[String]) -> Result<(), String> {
     eprintln!("weights loaded in {:.1} s", t_load.elapsed().as_secs_f64());
     let sh = w.sh;
     let x = inputs(args, t, sh.d)?;
-    let r = reference::reference(&w, &x, t);
+    let r = reference::reference(&w, &x, t, &Tables::new(&bounds(args)?));
     eprintln!(
         "reference: max |logit| {:.3}, |gate| {:.3}, |up| {:.3}, |act| {:.3}, |y| {:.3}; min routing sum {:.4}; min top-k gap {:.2e}",
         r.maxima[0], r.maxima[1], r.maxima[2], r.maxima[3], r.maxima[4], r.min_sum, r.gap.iter().cloned().fold(f64::INFINITY, f64::min)
     );
+    // the stock checkpoint's own router decisions on the same inputs (spikes/sarvam_moe_inputs.py)
+    let mut route_check = String::new();
+    if let Some(path) = arg(args, "--route-check") {
+        let js = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        let stock = stock_topk(&js).ok_or_else(|| format!("{path}: no stock_topk"))?;
+        let mut agree = 0usize;
+        let mut close = 0usize;
+        for ti in 0..t.min(stock.len()) {
+            let mut a = r.sel[ti].clone();
+            let mut b = stock[ti].clone();
+            a.sort();
+            b.sort();
+            if a == b {
+                agree += 1;
+            } else if r.gap[ti] <= 2.0 * r.score_err.max(1e-3) {
+                close += 1;
+            }
+        }
+        route_check = format!("{{\"tokens\":{},\"same_set\":{agree},\"differ_within_1e-3_gap\":{close}}}", t.min(stock.len()));
+        eprintln!("route check vs the stock router: {route_check}");
+    }
+    drop(w); // the custodians load their own copy; the client keeps only the reference
     let mut rows = Vec::new();
-    for name in names.split(',') {
+    for name in names.split(',').filter(|n| *n != "none") {
         strategy(name)?;
         let mut cargs = weight_args(args);
         cargs.extend(["--t".into(), t.to_string(), "--strategy".into(), name.to_string()]);
@@ -396,22 +429,32 @@ fn bench_main(args: &[String]) -> Result<(), String> {
         };
         let yf: Vec<f64> = out.y.iter().map(|&v| fp_signed(v) as f64 / (1u64 << FY) as f64).collect();
         let err = yf.iter().zip(&r.y).map(|(a, b)| (a - b).abs()).fold(0f64, f64::max);
+        let ratio = yf.iter().zip(&r.y).zip(&r.err).map(|((a, b), e)| (a - b).abs() / e).fold(0f64, f64::max);
         let scale = r.y.iter().map(|v| v.abs()).fold(0f64, f64::max);
-        println!("{name:>6} t={t}: max |y - ref| {err:.3e} (max |ref| {scale:.3}), client MAC {}, wall {:.1} ms", if out.mac_ok { "ok" } else { "FAIL" }, out.wall_ms);
+        println!("{name:>6} t={t}: max |y - ref| {err:.3e} (max |ref| {scale:.3}; worst ratio to the propagated bound {ratio:.3}), client MAC {}, wall {:.1} ms", if out.mac_ok { "ok" } else { "FAIL" }, out.wall_ms);
         for s in &out.stats {
             let ms = json_num(s, "online_ms");
             let sent = json_num(s, "online_sent");
             let rounds = json_num(s, "rounds");
             println!("        custodian {}: online {ms:.1} ms, sent {:.3} MB, rounds {rounds:.0}", json_num(s, "id"), sent / 1e6);
         }
-        rows.push(format!("{{\"strategy\":\"{name}\",\"t\":{t},\"max_abs_err\":{err:.4e},\"max_abs_ref\":{scale:.4},\"client_mac_ok\":{},\"wall_ms\":{:.2},\"custodians\":[{}]}}", out.mac_ok, out.wall_ms, out.stats.join(",")));
+        rows.push(format!("{{\"strategy\":\"{name}\",\"t\":{t},\"max_abs_err\":{err:.4e},\"max_abs_ref\":{scale:.4},\"err_over_bound\":{ratio:.4},\"client_mac_ok\":{},\"wall_ms\":{:.2},\"custodians\":[{}]}}", out.mac_ok, out.wall_ms, out.stats.join(",")));
     }
     if let Some(path) = arg(args, "--json") {
         let sel: Vec<String> = r.sel.iter().map(|s| format!("{s:?}")).collect();
-        let json = format!("{{\"shape\":\"{}\",\"t\":{t},\"threads\":{threads},\"reference_selection\":[{}],\"min_topk_gap\":{:.4e},\"runs\":[{}]}}\n", sh.args(), sel.join(","), r.gap.iter().cloned().fold(f64::INFINITY, f64::min), rows.join(","));
+        let json = format!("{{\"shape\":\"{}\",\"t\":{t},\"threads\":{threads},\"reference_selection\":[{}],\"min_topk_gap\":{:.4e},\"score_err\":{:.3e},\"route_check\":{},\"ref_maxima\":{:?},\"ref_min_route_sum\":{:.4},\"runs\":[{}]}}\n", sh.args(), sel.join(","), r.gap.iter().cloned().fold(f64::INFINITY, f64::min), r.score_err, if route_check.is_empty() { "null".to_string() } else { route_check.clone() }, r.maxima, r.min_sum, rows.join(","));
         std::fs::write(&path, json).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// `"stock_topk": [[..], ..]` from the inputs' JSON.
+fn stock_topk(js: &str) -> Option<Vec<Vec<usize>>> {
+    let i = js.find("\"stock_topk\":")? + "\"stock_topk\":".len();
+    let body = &js[i..];
+    let end = body.find("]]")? + 2;
+    let inner = body[..end].trim().strip_prefix('[')?.strip_suffix(']')?;
+    Some(inner.split("],").map(|row| row.trim().trim_start_matches('[').trim_end_matches(']').split(',').filter_map(|v| v.trim().parse().ok()).collect()).collect())
 }
 
 fn json_num(s: &str, key: &str) -> f64 {

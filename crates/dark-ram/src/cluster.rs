@@ -27,6 +27,7 @@ pub struct Cluster {
 impl Cluster {
     /// An all-zero memory of `2^n_bits` records of `w` words.
     pub fn new(n_bits: usize, w: usize, cfg: ScanConfig, seed: u64) -> Self {
+        assert!((crate::dpf::LEAF_BITS..=crate::dpf::MAX_DOMAIN_BITS).contains(&n_bits), "memory of 2^{n_bits} records: the DPF domain is 2^3..2^35");
         let seeds = local_pair_seeds(seed);
         let parties = std::array::from_fn(|me| Party { ram: DpfRam::new(RssMem::zeros(me, n_bits, w), cfg), ctx: PartyCtx::new(me, seeds[me], local_own_seed(seed, me)) });
         Self { parties, dealer: TrustedDealer::new(seed), n_bits, w, dealer_bytes: [0; 3], dealer_free: false, rng: seed ^ 0x5851_f42d_4c95_7f2d }
@@ -67,12 +68,13 @@ impl Cluster {
         share_plain(v, || self.rnd())
     }
 
-    fn deal(&mut self, count: usize, kind: AccessKind) -> [Vec<AccessPrep>; 3] {
+    fn deal(&mut self, count: usize, kind: AccessKind) -> Result<[Vec<AccessPrep>; 3], RamError> {
         let t0 = self.parties[0].ram.t;
         assert!(self.parties.iter().all(|p| p.ram.t == t0), "parties disagree on the access counter");
         if self.dealer_free {
             let (n_bits, w) = (self.n_bits, self.w);
-            return self.run3([(), (), ()], |p, ch, ()| crate::dkg::access_preps(&mut p.ctx, ch, &p.ram.g, t0, count, n_bits, w, kind));
+            let [a, b, c] = self.run3([(), (), ()], |p, ch, ()| crate::dkg::access_preps(&mut p.ctx, ch, &p.ram.g, t0, count, n_bits, w, kind));
+            return Ok([a?, b?, c?]);
         }
         let mut out: [Vec<AccessPrep>; 3] = Default::default();
         for i in 0..count {
@@ -82,7 +84,7 @@ impl Cluster {
                 out[p].push(x);
             }
         }
-        out
+        Ok(out)
     }
 
     /// Run `f` on all three parties concurrently with a fresh in-process mesh.
@@ -98,7 +100,7 @@ impl Cluster {
 
     /// Batched reads at shared indices; returns each party's replicated output shares.
     pub fn read_batch_shared(&mut self, idx: [Vec<RssWord>; 3]) -> Result<[Vec<RssVec>; 3], RamError> {
-        let preps = self.deal(idx[0].len(), AccessKind::Read);
+        let preps = self.deal(idx[0].len(), AccessKind::Read)?;
         let inputs: [(Vec<RssWord>, Vec<AccessPrep>); 3] = {
             let mut i = idx.into_iter().zip(preps);
             std::array::from_fn(|_| i.next().unwrap())
@@ -110,7 +112,7 @@ impl Cluster {
 
     /// Batched additive updates at shared indices.
     pub fn add_batch_shared(&mut self, idx: [Vec<RssWord>; 3], delta: [Vec<RssVec>; 3]) -> Result<(), RamError> {
-        let preps = self.deal(idx[0].len(), AccessKind::Modify);
+        let preps = self.deal(idx[0].len(), AccessKind::Modify)?;
         let inputs: [(Vec<RssWord>, Vec<RssVec>, Vec<AccessPrep>); 3] = {
             let mut ish = idx.into_iter();
             let mut d = delta.into_iter();
@@ -125,7 +127,7 @@ impl Cluster {
 
     /// Overwrite at a shared index with a shared value.
     pub fn write_shared(&mut self, idx: [RssWord; 3], val: [RssVec; 3]) -> Result<(), RamError> {
-        let preps = self.deal(1, AccessKind::Modify);
+        let preps = self.deal(1, AccessKind::Modify)?;
         let inputs: [(RssWord, RssVec, AccessPrep); 3] = {
             let mut v = val.into_iter();
             let mut pr = preps.into_iter();
@@ -137,10 +139,38 @@ impl Cluster {
         c
     }
 
+    /// Tensor reads at plaintext `(row, column)` indices; preprocessing from `dealer` or, with `dealer_free`, the
+    /// custodians' DKG. Outputs reconstructed.
+    pub fn read_batch_tensor(&mut self, shape: crate::tensor::TensorShape, idx: &[(u64, u64)], dealer: &mut crate::tensor::TensorDealer) -> Result<Vec<Vec<u64>>, RamError> {
+        let t0 = self.parties[0].ram.t;
+        let hs = self.share_words(&idx.iter().map(|x| x.0).collect::<Vec<_>>());
+        let ls = self.share_words(&idx.iter().map(|x| x.1).collect::<Vec<_>>());
+        let mut preps: [Vec<crate::tensor::TensorPrep>; 3] = Default::default();
+        if self.dealer_free {
+            let count = idx.len();
+            let [a, b, c] = self.run3([(), (), ()], |p, ch, ()| crate::dkg::tensor_preps(&mut p.ctx, ch, &p.ram.g, t0, count, shape));
+            preps = [a?, b?, c?];
+        } else {
+            for i in 0..idx.len() {
+                for (p, x) in dealer.deal(t0 + i as u64, shape).into_iter().enumerate() {
+                    self.dealer_bytes[p] += x.keys.iter().flatten().map(|k| k.to_bytes().len() as u64).sum::<u64>() + 32;
+                    preps[p].push(x);
+                }
+            }
+        }
+        let inputs: [(Vec<crate::tensor::RssIndex2>, Vec<crate::tensor::TensorPrep>); 3] = {
+            let mut pr = preps.into_iter();
+            std::array::from_fn(|j| ((0..idx.len()).map(|i| crate::tensor::RssIndex2 { h: hs[j][i], l: ls[j][i] }).collect(), pr.next().unwrap()))
+        };
+        let [a, b, c] = self.run3(inputs, |p, ch, (ix, pr)| p.ram.read_batch_tensor(&mut p.ctx, ch, shape, &ix, &pr));
+        let (a, b, c) = (a?, b?, c?);
+        Ok((0..idx.len()).map(|i| reconstruct(&[a[i].clone(), b[i].clone(), c[i].clone()]).expect("read output replicas disagree")).collect())
+    }
+
     /// Replica check run by the parties ([`DpfRam::check_replicas`]).
     pub fn check_replicas(&mut self) -> Result<(), RamError> {
-        let salts: [[u8; 16]; 3] = std::array::from_fn(|_| (self.rnd() as u128 | (self.rnd() as u128) << 64).to_le_bytes());
-        let [a, b, c] = self.run3(salts, |p, ch, salt| p.ram.check_replicas(&mut p.ctx, ch, salt));
+        let r: [([u8; 16], [u8; 16]); 3] = std::array::from_fn(|_| ((self.rnd() as u128 | (self.rnd() as u128) << 64).to_le_bytes(), (self.rnd() as u128 | (self.rnd() as u128) << 64).to_le_bytes()));
+        let [a, b, c] = self.run3(r, |p, ch, (coin, salt)| p.ram.check_replicas(&mut p.ctx, ch, coin, salt));
         a?;
         b?;
         c

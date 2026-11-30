@@ -101,6 +101,8 @@ class LTI(nn.Module):
         self.c_re = nn.Parameter(torch.randn(ch, modes) / math.sqrt(modes))
         self.c_im = nn.Parameter(torch.randn(ch, modes) / math.sqrt(modes))
         self.skip = nn.Parameter(torch.ones(ch))
+        self.qbits = 0          # evaluation only: round each channel's kernel to signed qbits-bit integers
+
 
     def kernel(self, T):
         tau = torch.arange(T, device=self.theta.device, dtype=torch.float32)
@@ -112,6 +114,16 @@ class LTI(nn.Module):
     def forward(self, u):                                                        # u: (B, T, C)
         B, T, C = u.shape
         k = self.kernel(T)
+        if self.qbits:
+            # the exact scheme multiplies by integer taps with one public scale per channel (folded into
+            # the next truncation); the skip term is the tap at lag 0, quantised with the rest
+            k = k.clone()
+            k[:, 0] = k[:, 0] + self.skip
+            sc = k.abs().amax(1, keepdim=True).clamp_min(1e-12) / (2 ** (self.qbits - 1) - 1)
+            k = torch.round(k / sc) * sc
+            n = 2 * T
+            y = torch.fft.irfft(torch.fft.rfft(u.transpose(1, 2), n=n) * torch.fft.rfft(k, n=n), n=n)[..., :T]
+            return y.transpose(1, 2)
         n = 2 * T
         y = torch.fft.irfft(torch.fft.rfft(u.transpose(1, 2), n=n) * torch.fft.rfft(k, n=n), n=n)[..., :T]
         return y.transpose(1, 2) + u * self.skip
@@ -626,7 +638,18 @@ def main():
         tl, tacc, tcnt = evaluate(model, data, a.B, a.eval_batches, "test")
         test = {"loss": tl, "acc": tacc, "scored": tcnt}
         print(f"test loss {tl:.4f} acc {tacc:.4f}", flush=True)
-    res = {"args": vars(a), "step0": step0, "test": test, "params": n_par, "params_non_embedding": n_par - n_emb,
+    quant = {}
+    ltis = [m_ for m_ in model.modules() if isinstance(m_, LTI)]
+    if final and ltis and a.task != "facts":
+        for qb in (8, 6, 4):
+            for m_ in ltis:
+                m_.qbits = qb
+            ql, qacc, _ = evaluate(model, data, a.B, a.eval_batches, "test")
+            quant[f"int{qb}"] = {"loss": ql, "acc": qacc}
+        for m_ in ltis:
+            m_.qbits = 0
+        print(f"LTI kernels quantised: {quant}", flush=True)
+    res = {"args": vars(a), "step0": step0, "test": test, "test_lti_quantised": quant, "params": n_par, "params_non_embedding": n_par - n_emb,
            "fhe_counts": fhe_counts(a), "nonfinite_steps": nonfinite, "curve": curve,
            "final_dev_loss": final["val_loss"] if final else None,
            "final_dev_acc": final["val_acc"] if final else None,

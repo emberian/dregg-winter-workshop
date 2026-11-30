@@ -29,6 +29,7 @@ struct Args {
     aes_ns: f64,
     dealer_free: bool,
     calibrate: bool,
+    tensor_cols: usize,
     json: Option<String>,
 }
 
@@ -37,7 +38,7 @@ fn list(s: &str) -> Vec<usize> {
 }
 
 fn parse() -> Args {
-    let mut a = Args { mode: "party".into(), n_bits: vec![20], w: 1, batch: vec![1], threads: vec![1], sub: 9, role: 0, op: "read".into(), reps: 3, bw: 0.0, aes_ns: 0.0, dealer_free: false, calibrate: true, json: None };
+    let mut a = Args { mode: "party".into(), n_bits: vec![20], w: 1, batch: vec![1], threads: vec![1], sub: 9, role: 0, op: "read".into(), reps: 3, bw: 0.0, aes_ns: 0.0, dealer_free: false, calibrate: true, tensor_cols: 0, json: None };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < v.len() {
@@ -55,6 +56,7 @@ fn parse() -> Args {
             "--bw" => a.bw = x.parse().unwrap(),
             "--aes-ns" => a.aes_ns = x.parse().unwrap(),
             "--json" => a.json = Some(x),
+            "--tensor-cols" => a.tensor_cols = x.parse().unwrap(),
             "--dealer-free" => {
                 a.dealer_free = true;
                 i += 1;
@@ -197,12 +199,18 @@ fn main() {
                         let plain: Vec<u64> = (0..(1u64 << n) * a.w as u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
                         c.load(&plain);
                         let idx: Vec<u64> = (0..b as u64).map(|i| (i * 7919) % (1 << n)).collect();
+                        let mut tdealer = dark_ram::tensor::TensorDealer::new(5);
                         let mut times = Vec::new();
                         let stats0: Vec<_> = c.parties.iter().map(|p| p.ctx.stats.clone()).collect();
                         let d0 = c.dealer_bytes;
                         for _ in 0..a.reps {
                             let t0 = Instant::now();
-                            let got = if a.op == "read" {
+                            let got = if a.op == "read" && a.tensor_cols > 0 {
+                                let shape = dark_ram::tensor::TensorShape { r_bits: n - a.tensor_cols, c_bits: a.tensor_cols };
+                                let cols = 1u64 << a.tensor_cols;
+                                let pairs: Vec<(u64, u64)> = idx.iter().map(|&i| (i / cols, i % cols)).collect();
+                                c.read_batch_tensor(shape, &pairs, &mut tdealer).unwrap()
+                            } else if a.op == "read" {
                                 c.read_batch(&idx).unwrap()
                             } else {
                                 let v: Vec<Vec<u64>> = (0..b).map(|k| vec![k as u64; a.w]).collect();
@@ -221,8 +229,8 @@ fn main() {
                         let rounds = (c.parties[0].ctx.stats.rounds - stats0[0].rounds) / a.reps as u64;
                         let dealer: Vec<u64> = (0..3).map(|j| (c.dealer_bytes[j] - d0[j]) / a.reps as u64).collect();
                         let row = format!(
-                            "{{\"mode\":\"cluster\",\"dealer_free\":{},\"op\":\"{}\",\"n_bits\":{},\"w\":{},\"batch\":{},\"threads\":{},\"sub\":{},\"secs\":{:.6},\"secs_per_access\":{:.6},\"online_bytes_sent\":{:?},\"rounds\":{},\"dealer_bytes\":{:?}}}",
-                            a.dealer_free, a.op, n, a.w, b, th, a.sub, t, t / b as f64, sent, rounds, dealer
+                            "{{\"mode\":\"cluster\",\"tensor_cols\":{},\"dealer_free\":{},\"op\":\"{}\",\"n_bits\":{},\"w\":{},\"batch\":{},\"threads\":{},\"sub\":{},\"secs\":{:.6},\"secs_per_access\":{:.6},\"online_bytes_sent\":{:?},\"rounds\":{},\"dealer_bytes\":{:?}}}",
+                            a.tensor_cols, a.dealer_free, a.op, n, a.w, b, th, a.sub, t, t / b as f64, sent, rounds, dealer
                         );
                         println!("{row}");
                         rows.push(row);

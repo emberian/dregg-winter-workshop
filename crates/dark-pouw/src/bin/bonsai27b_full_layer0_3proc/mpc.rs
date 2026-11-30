@@ -220,6 +220,12 @@ pub struct Party {
     /// Elements of dealt (dealer-MAC'd) correlations this custodian produced as a dealer: every dealt correlation
     /// passes through [`Party::mac_corr`]. Zero under `--dealer-free` (deleted-path counter).
     pub dealt_elements: std::sync::atomic::AtomicU64,
+    /// Inclusive wall time per dealer-free component (`df_mask_bits`, `df_poly_roots`, `df_poly_eval`, `pcg_corr`);
+    /// nested components are counted in each (a `pcg_corr` inside `df_mask_bits` adds to both).
+    pub comp_ms: std::collections::BTreeMap<&'static str, f64>,
+    /// Measurement-only stubs (`--features measure_stubs`, env `BONSAI3P_STUBS`): `df_bits` (mask bits known to `a`
+    /// and `b`), `df_poly` (no root check). Insecure; only for the Amdahl gate of the dealer-free study.
+    pub stubs: Vec<String>,
     /// Splines use the old construction: two dealers and a tolerance check on the difference, whose abort can depend
     /// on the input against each mask. Off (default, and not with `dealer_free`): one bit-dealt run, `Party::spline_x`.
     pub spline_dual: bool,
@@ -249,6 +255,9 @@ pub struct Party {
     /// Test only: run each primitive's own sacrifice on PCG products too (the 78e1e4e construction).
     #[cfg(test)]
     pub force_prim_sac: bool,
+    /// Test only: take dealer-free truncation masks without rejecting `u >= p - 1` (the 5c0efdc construction).
+    #[cfg(test)]
+    pub no_mask_reject: bool,
     /// `pcg_rush` exploit: the coin contributions `a` already used.
     rush_coin: Option<([u8; 32], Option<Vec<u8>>)>,
 }
@@ -294,11 +303,19 @@ impl Party {
             e_views: Vec::new(),
             #[cfg(test)]
             force_prim_sac: false,
+            #[cfg(test)]
+            no_mask_reject: false,
             echo_digests: false,
             hide_shift: None,
             trunc_dual: false,
             bit_checked: 0,
             dealt_elements: std::sync::atomic::AtomicU64::new(0),
+            comp_ms: std::collections::BTreeMap::new(),
+            stubs: if cfg!(feature = "measure_stubs") {
+                std::env::var("BONSAI3P_STUBS").map(|v| v.split(',').filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default()
+            } else {
+                Vec::new()
+            },
             spline_dual: false,
             spline_bound: 0,
             hand: 0,

@@ -37,6 +37,8 @@ const SPV_SLOT_CONV: &[u8] = include_bytes!("../shaders/fhe/slot_conv.spv");
 const SPV_POINTWISE: &[u8] = include_bytes!("../shaders/fhe/pointwise.spv");
 const SPV_KS_IP: &[u8] = include_bytes!("../shaders/fhe/ks_ip.spv");
 const SPV_KS_NTT: &[u8] = include_bytes!("../shaders/fhe/ks_ntt.spv");
+const SPV_BCONV: &[u8] = include_bytes!("../shaders/fhe/bconv.spv");
+const SPV_BCONV_I8: &[u8] = include_bytes!("../shaders/fhe/bconv_i8.spv");
 const SPV_XOF_A: &[u8] = include_bytes!("../shaders/fhe/xof_a.spv");
 const SPV_GATHER: &[u8] = include_bytes!("../shaders/fhe/gather.spv");
 const SPV_GEMM: &[u8] = include_bytes!("../shaders/fhe/gemm.spv");
@@ -177,6 +179,14 @@ pub struct DevRVec {
     pub a: Vec<DVec>,
 }
 
+/// A basis conversion's tables on the device ([`GpuFhe::upload_bconv`]).
+pub struct DevBconv {
+    pub alpha: usize,
+    pub beta: usize,
+    t: DVec,
+    tb: DVec,
+}
+
 /// `[component][prime]` accumulators modulo `Q P`.
 pub type DevQp = [Vec<DVec>; 2];
 
@@ -215,6 +225,9 @@ pub struct GpuFhe<'r> {
     p_pw: PipeId,
     p_ip: PipeId,
     p_ks_ntt: PipeId,
+    p_bconv: PipeId,
+    /// `bconv_i8.comp`, when the device has packed int8 dot products.
+    p_bconv_i8: Option<PipeId>,
     /// `HybridR2` key inner products fused into the last forward NTT pass of the digits (`ks_ntt.comp`): the
     /// converted digits are never written in the evaluation domain, the keys are read once and `u` is written
     /// once per relinearization. Needs resident key `a` halves.
@@ -275,6 +288,8 @@ impl<'r> GpuFhe<'r> {
         let p_pw = vk.add_pipeline(&spv_words(SPV_POINTWISE), 3, 40)?;
         let p_ip = vk.add_pipeline(&spv_words(SPV_KS_IP), 9, 24)?;
         let p_ks_ntt = vk.add_pipeline(&spv_words(SPV_KS_NTT), 15, 36)?;
+        let p_bconv = vk.add_pipeline(&spv_words(SPV_BCONV), 4, 16)?;
+        let p_bconv_i8 = if int_dot { Some(vk.add_pipeline(&spv_words(SPV_BCONV_I8), 4, 16)?) } else { None };
         let p_xof = vk.add_pipeline(&spv_words(SPV_XOF_A), 1, 112)?;
         let p_gather = vk.add_pipeline(&spv_words(SPV_GATHER), 2, 24)?;
         let p_gemm = vk.add_pipeline(&spv_words(SPV_GEMM), 7, 28)?;
@@ -286,7 +301,7 @@ impl<'r> GpuFhe<'r> {
         let t = tables(ring);
         let tab = vk.alloc(8 * t.len() as u64)?;
         vk.upload(&tab, as_bytes(&t))?;
-        Ok(Self { vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_ks_ntt, fuse_ip: false, p_xof, p_gather, p_gemm, p_gemm_i8, gemm_i8: p_gemm_i8.is_some(), gemm_i8_tile: (32, 16), int8_unavailable, p_extract, p_ip_r, p_out, p_bsgs, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default(), skip: Vec::new(), uploaded_bytes: 0 })
+        Ok(Self { vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_ks_ntt, p_bconv, p_bconv_i8, fuse_ip: false, p_xof, p_gather, p_gemm, p_gemm_i8, gemm_i8: p_gemm_i8.is_some(), gemm_i8_tile: (32, 16), int8_unavailable, p_extract, p_ip_r, p_out, p_bsgs, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default(), skip: Vec::new(), uploaded_bytes: 0 })
     }
 
     /// Records a dispatch's time under `label`: its submit-to-fence time, or (inside a batch) a slot that
@@ -406,6 +421,17 @@ impl<'r> GpuFhe<'r> {
     }
 
     /// Releases every pooled vector's device memory.
+    /// Fills every pooled (freed) vector with `u64::MAX`, which is no residue: a later comparison whose kernel
+    /// fails to write its output cannot pass on a value an earlier run left in a reused buffer. For the gate.
+    pub fn poison_pool(&mut self) -> Result<(), String> {
+        let bufs: Vec<(usize, usize)> = self.pool.iter().flat_map(|(&len, v)| (0..v.len()).map(move |k| (len, k))).collect();
+        for (len, k) in bufs {
+            let junk = vec![u64::MAX; len];
+            self.vk.upload(&self.pool[&len][k].buf, as_bytes(&junk))?;
+        }
+        Ok(())
+    }
+
     pub fn trim(&mut self) {
         for v in std::mem::take(&mut self.pool).into_values().flatten() {
             self.vk.free(v.buf);
@@ -942,6 +968,40 @@ impl<'r> GpuFhe<'r> {
                 r
             }
         }
+    }
+
+    /// The tables of a basis conversion on the device (`rns_bconv::Bconv::table` and `byte_table`).
+    pub fn upload_bconv(&mut self, bc: &crate::rns_bconv::Bconv) -> Result<DevBconv, String> {
+        let t = self.upload(&bc.table())?;
+        let w = bc.byte_table();
+        let packed: Vec<u64> = w.chunks(2).map(|c| c[0] as u64 | (c.get(1).copied().unwrap_or(0) as u64) << 32).collect();
+        let tb = match self.upload(&packed) {
+            Ok(tb) => tb,
+            Err(e) => {
+                self.free(t);
+                return Err(e);
+            }
+        };
+        Ok(DevBconv { alpha: bc.alpha(), beta: bc.beta(), t, tb })
+    }
+
+    pub fn free_bconv(&mut self, b: DevBconv) {
+        self.free(b.t);
+        self.free(b.tb);
+    }
+
+    /// `y = Bconv::convert(x)` for `npts` points (`x`: `alpha` limbs, `y`: `beta` limbs, limb-major), through
+    /// `bconv_i8.comp` (byte-sliced int8 dot products) or `bconv.comp` (64-bit words).
+    pub fn bconv(&mut self, b: &DevBconv, x: &DVec, y: &DVec, npts: usize, int8: bool) -> Result<(), String> {
+        assert!(x.len >= b.alpha * npts && y.len >= b.beta * npts && b.alpha <= crate::rns_bconv::MAX_ALPHA);
+        let (pipe, label) = if int8 {
+            (self.p_bconv_i8.ok_or("bconv_i8.comp needs packed int8 dot products, which this device lacks")?, "bconv_i8")
+        } else {
+            (self.p_bconv, "bconv")
+        };
+        let (gx, groups) = Self::grid(npts, 64);
+        let push = Push::default().u32s(&[npts as u32, b.alpha as u32, b.beta as u32, gx]);
+        dispatch!(self, label, pipe, &[&x.buf, &y.buf, &b.t.buf, &b.tb.buf], &push.0, groups)
     }
 
     pub fn alloc_qp(&mut self, len: usize) -> Result<DevQp, String> {
@@ -1791,6 +1851,7 @@ pub mod gate {
         let (saved_ip, saved_fuse) = (g.fuse_ip, g.fuse);
         let mut runs = Vec::new();
         for (fuse_ip, fuse) in [(false, false), (true, false), (true, true)] {
+            g.poison_pool()?;
             (g.fuse_ip, g.fuse) = (fuse_ip, fuse);
             let before = ["ks_ip", "ks_ntt", "ntt_cols_digit", "ntt_cols"].map(|l| count(g, l));
             let u = g.batched(|g| g.relin_accumulate(&c2, &c3, &keys.k_z, &keys.k_xz));
@@ -1829,6 +1890,7 @@ pub mod gate {
         let pos = bad.len() / 2 + 3;
         bad[pos] = if bad[pos] == 0 { 1 } else { bad[pos] - 1 };
         g.write(a, &bad)?;
+        g.poison_pool()?;
         g.fuse_ip = true;
         let before = count(g, "ks_ntt");
         let u = g.batched(|g| g.relin_accumulate(&c2, &c3, &keys.k_z, &keys.k_xz));
@@ -1848,6 +1910,77 @@ pub mod gate {
         let [u0, u1] = u;
         free_all(g, u0.into_iter().chain(u1).chain(c2).chain(c3));
         g.free_keys(keys);
+        Ok(())
+    }
+
+    /// The basis conversion (`rns_bconv`) on the device, both kernels, against the CPU reference for several
+    /// `(alpha, beta)` with a partial last workgroup; with `alpha = 1` the reference is C127's `ModUp` digit
+    /// extension. Mutations it must detect: one word of `M'` off by one in each kernel's table.
+    pub fn bconv(g: &mut GpuFhe, rep: &mut Report) -> Result<(), String> {
+        use crate::rns_bconv::{primes_below, Bconv};
+        let ring = g.ring;
+        let mut st = 0xB0C0_77EE_1234_5678u64;
+        for i in 0..L {
+            let x = rnd(&mut st, 4099, ring.pr[i].p);
+            let ok = Bconv::matches_c127_digit_extension(ring, i, &x);
+            rep.checks.push(Check { name: format!("bconv reference, alpha = 1, equals the C127 digit extension of prime {i}"), len: 1, mismatches: (!ok) as usize });
+        }
+        let kernels: Vec<bool> = if g.p_bconv_i8.is_some() { vec![false, true] } else { vec![false] };
+        let npts = 1000;
+        for (alpha, beta) in [(1, 2), (2, 3), (3, 1), (4, 4), (5, 7), (8, 8), (16, 17), (33, 5), (64, 64)] {
+            let pr = primes_below(54, alpha + beta);
+            let bc = Bconv::new(&pr[..alpha], &pr[alpha..]);
+            let x: Vec<u64> = (0..alpha).flat_map(|i| rnd(&mut st, npts, bc.q[i])).collect();
+            let cpu = bc.convert(&x, npts);
+            let db = g.upload_bconv(&bc)?;
+            let dx = g.upload(&x)?;
+            let dy = g.alloc(beta * npts)?;
+            // Every run starts from an output of words no residue can equal, so a kernel that writes nothing (or
+            // only part of y) cannot pass on what an earlier run left there.
+            let poison = vec![u64::MAX; beta * npts];
+            let count = |g: &GpuFhe, l: &str| g.prof.0.get(l).map_or(0, |e| e.1);
+            for &int8 in &kernels {
+                let label = if int8 { "bconv_i8" } else { "bconv" };
+                g.write(&dy, &poison)?;
+                let before = count(g, label);
+                g.bconv(&db, &dx, &dy, npts, int8)?;
+                let ran = count(g, label) > before;
+                let name = format!("bconv alpha {alpha} beta {beta} ({})", if int8 { "int8 dot products" } else { "64-bit words" });
+                rep.check(name.clone(), &g.download(&dy)?[..beta * npts], &cpu);
+                rep.checks.push(Check { name: format!("{name} dispatched {label}.comp"), len: 1, mismatches: (!ran) as usize });
+            }
+            if (alpha, beta) == (16, 17) {
+                // One M' word off by one: in the 64-bit table for bconv.comp, in its low byte for bconv_i8.comp.
+                let a = alpha;
+                let at = 4 * a + 3 * beta + 5 * a + 7; // M'_{7, 5}
+                let mut t = bc.table();
+                t[at] = if t[at] == 0 { 1 } else { t[at] - 1 };
+                g.write(&db.t, &t)?;
+                g.write(&dy, &poison)?;
+                g.bconv(&db, &dx, &dy, npts, false)?;
+                let mism = diff(&g.download(&dy)?[..beta * npts], &cpu);
+                g.write(&db.t, &bc.table())?;
+                rep.mutation("one word of M' off by one (bconv.comp, 64-bit words)", mism);
+                if kernels.len() == 2 {
+                    let mut w = bc.byte_table();
+                    let a4 = a.div_ceil(4);
+                    let k = (5 * 7) * a4 + 7 / 4; // [j = 5][v = 0][k = 1]: byte 3 is M'_{7, 5} low byte
+                    w[k] ^= 1 << 24;
+                    let packed: Vec<u64> = w.chunks(2).map(|c| c[0] as u64 | (c.get(1).copied().unwrap_or(0) as u64) << 32).collect();
+                    g.write(&db.tb, &packed)?;
+                    g.write(&dy, &poison)?;
+                    g.bconv(&db, &dx, &dy, npts, true)?;
+                    let mism = diff(&g.download(&dy)?[..beta * npts], &cpu);
+                    let w = bc.byte_table();
+                    let packed: Vec<u64> = w.chunks(2).map(|c| c[0] as u64 | (c.get(1).copied().unwrap_or(0) as u64) << 32).collect();
+                    g.write(&db.tb, &packed)?;
+                    rep.mutation("low byte of one M' word flipped (bconv_i8.comp, int8 dot products)", mism);
+                }
+            }
+            g.free(dx);
+            g.free(dy);
+            g.free_bconv(db);
+        }
         Ok(())
     }
 
@@ -2240,6 +2373,84 @@ pub mod bench {
     }
 
     /// The `HybridR2` LoRA forward pass stage by stage and whole, CPU against device (operands and keys resident),
+    /// RX 6750 XT issue rates for the basis-conversion roofline: 40 CUs x 64 lanes at the 2.6 GHz boost clock;
+    /// 32-bit `v_mul_lo/hi_u32` at a quarter of that, packed `v_dot4_u32_u8` at full rate.
+    const LANE_HZ: f64 = 2560.0 * 2.6e9;
+    /// Issue slots per 54-bit multiply-accumulate: `mac128` is four 32 x 32 -> 64 products, each a `mul_lo` and
+    /// a `mul_hi` at quarter rate (32 slots); the byte-sliced form is 49 dot products per 4 contraction steps.
+    const SLOTS_NATIVE: f64 = 32.0;
+    const SLOTS_I8: f64 = 49.0 / 4.0;
+
+    /// The basis conversion (`rns_bconv`) through both kernels, interleaved: `alpha = beta` from 1 to 64 (and
+    /// C127's `alpha = 1, beta = 2`), at 32,768 points (inputs and outputs inside the 96 MB Infinity Cache) and at
+    /// 4,718,592 points (one `n = 512` R2 component per limb, far past it). Each run is one submission of 4
+    /// conversions; the row is the per-conversion GPU time, minimum of 10 interleaved runs, with the median and
+    /// maximum. Roofline rows: bytes once at 432 GB/s, and the larger of that and the issue-slot count.
+    pub fn bconv(g: &mut GpuFhe, reps: usize) -> Result<Vec<Row>, String> {
+        use crate::rns_bconv::{primes_below, Bconv};
+        let _ = reps;
+        let mut rows: Vec<Row> = Vec::new();
+        let mut push = |phase: String, gpu: Option<(f64, Vec<(&'static str, f64, u64)>)>, bytes: Option<usize>| {
+            let (gpu_ms, kernels) = gpu.map_or((None, Vec::new()), |(m, k)| (Some(m), k));
+            rows.push(Row { phase, cpu_ms: None, gpu_ms, bytes, kernels });
+        };
+        let kernels: Vec<bool> = if g.p_bconv_i8.is_some() { vec![false, true] } else { vec![false] };
+        let mut st = 0x5EED_0F_BC0Bu64;
+        for npts in [32_768usize, 4_718_592] {
+            for (alpha, beta) in [(1usize, 2usize), (1, 1), (2, 2), (4, 4), (8, 8), (16, 16), (32, 32), (64, 64)] {
+                let pr = primes_below(54, alpha + beta);
+                let bc = Bconv::new(&pr[..alpha], &pr[alpha..]);
+                let mut x = Vec::with_capacity(alpha * npts);
+                for &q in &bc.q {
+                    for _ in 0..npts {
+                        // splitmix64
+                        st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                        let mut z = st;
+                        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                        x.push((z ^ (z >> 31)) % q);
+                    }
+                }
+                let db = g.upload_bconv(&bc)?;
+                let dx = g.upload(&x)?;
+                drop(x);
+                let dy = g.alloc(beta * npts)?;
+                let mut t: Vec<Vec<f64>> = vec![Vec::new(); kernels.len()];
+                for _ in 0..10 {
+                    for (side, &int8) in kernels.iter().enumerate() {
+                        g.prof = Profile::default();
+                        g.batched(|g| (0..4).try_for_each(|_| g.bconv(&db, &dx, &dy, npts, int8)))?;
+                        t[side].push(g.prof.ms(if int8 { "bconv_i8" } else { "bconv" }) / 4.0);
+                    }
+                }
+                let macs = (alpha * beta * npts) as f64;
+                let bytes = 8 * (alpha + beta) * npts;
+                // The same buffers are converted 4 times per submission: when inputs and outputs fit the 96 MB
+                // Infinity Cache they need not cross DRAM each time, and the DRAM time is no lower bound.
+                let resident = bytes <= 96_000_000;
+                let floor = bytes as f64 / 432e9 * 1e3;
+                for (side, &int8) in kernels.iter().enumerate() {
+                    let v = &mut t[side];
+                    v.sort_by(f64::total_cmp);
+                    let what = if int8 { "int8 dot products" } else { "64-bit words" };
+                    let kern = vec![("median", v[v.len() / 2], 1), ("max", v[v.len() - 1], 1)];
+                    push(format!("bconv alpha {alpha} beta {beta}, {npts} points, {what}, GPU ms per conversion (min of 10 interleaved)"), Some((v[0], kern)), Some(bytes));
+                    let slots = if int8 { SLOTS_I8 } else { SLOTS_NATIVE };
+                    let issue = macs * slots / LANE_HZ * 1e3;
+                    let (ideal, how) = if resident { (issue, "issue slots; data cache-resident") } else { (floor.max(issue), "max of DRAM bytes and issue slots") };
+                    push(format!("roofline bconv alpha {alpha} beta {beta}, {npts} points, {what}: protocol ideal ({how})"), Some((ideal, Vec::new())), None);
+                }
+                let what = if resident { "DRAM streaming reference, not a floor (data fits the 96 MB cache)" } else { "physical floor (inputs and outputs once through DRAM at 432 GB/s)" };
+                push(format!("roofline bconv alpha {alpha} beta {beta}, {npts} points: {what}"), Some((floor, Vec::new())), Some(bytes));
+                g.free(dx);
+                g.free(dy);
+                g.free_bconv(db);
+            }
+            g.trim();
+        }
+        Ok(rows)
+    }
+
     /// with the transfers a host-resident caller pays.
     pub fn forward(mut g: Option<&mut GpuFhe>, fx: &Fixture, reps: usize) -> Result<Vec<Row>, String> {
         let (fhe, t) = (&fx.fhe, fx.fhe.t());

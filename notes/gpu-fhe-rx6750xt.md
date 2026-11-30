@@ -147,14 +147,14 @@ What each change bought, `HybridR2`, operands and keys on the device:
 **One submission.** Recording the pass into one command buffer removes 365 submit-and-wait round trips: 17 ms
 of 107.5. A relinearization goes from 32.3 to 28.3 ms.
 
-**Fusion did not pay.** `slot_conv.comp` replaces, per digit, an inverse slot pass, two conversion passes and two
-forward slot passes by one kernel; `ntt_from.comp` folds `ModUp`'s copy into the first inverse NTT pass and
-`ntt_md.comp` folds `ModDown`'s subtraction and division into the last forward NTT pass. Across two runs each the
-relinearization took 28.1 and 28.3 ms with separate passes and 28.9 and 29.1 ms fused; the forward pass 90.8 and
-87.0 ms against 87.9 and 90.4 ms. The passes removed (copy, conversion, the `md_fin` step: about 3 ms) were cheap,
-and one invocation doing three slot transforms (5.9 ms) is slower than the passes it replaces doing one each
-(5.3 ms): the fused kernel holds 36 residues per invocation and runs at lower occupancy. The fused path stays in
-the code, gated, behind `--fuse`; the default is the separate passes.
+**The bundled fusion, at `n = 512`.** `slot_conv.comp` replaces, per digit, an inverse slot pass, two conversion
+passes and two forward slot passes by one kernel; `ntt_from.comp` folds `ModUp`'s copy into the first inverse NTT
+pass and `ntt_md.comp` folds `ModDown`'s subtraction and division into the last forward NTT pass. Across two runs
+each the relinearization took 28.1 and 28.3 ms with separate passes and 28.9 and 29.1 ms with this bundle. The
+timestamps split the difference: the NTT variants with the extra input or epilogue cost 1.6 ms more, and
+`slot_conv` itself is 0.8 ms faster than the passes it replaces. AMDVLK keeps `slot_conv`'s per-invocation arrays
+in scratch memory (496 bytes; see "Kernel fusion and int8 basis conversion, revisited"), so this measures a binary
+that spills. The bundle stays in the code, gated, behind `--fuse`; the default is the separate passes.
 
 **The int8 GEMM, measured.** The GEMM kernel of the full tensor at `K_1 = 285` (`1.08e10` 54-bit
 multiply-accumulates), 10 runs interleaved with the native kernel, GPU timestamps:
@@ -294,6 +294,159 @@ row ran on a real one; it now gets a device copy of the CPU's accumulator, made 
 time did not move (8.90 ms before, 8.98 ms after), since the kernels have no data-dependent branches beyond
 conditional subtractions, but the row was not a same-input comparison and is now.
 
+## Kernel fusion and int8 basis conversion, revisited
+
+The fused `ModUp` / `ModDown` result above is about one bundled flag at `n = 512`. This section builds and measures
+two more specific fusions in the real datapath, records why the first bundle was slow, and costs both ideas on
+other hardware from public specifications ([`accelerator-specs-fhe-cost.md`](accelerator-specs-fhe-cost.md), with
+the source of every number).
+
+### What was tested, and how it differs from the idea
+
+The idea as proposed: stream the key-switching-key inner product inside the digit NTT kernel (radix-8 NTT in
+workgroup memory, coefficients in registers, key limbs read once, only the two output polynomials written), with a
+claimed 2.5 to 4 times on the 28 to 36 ms relinearization; and do basis conversion with packed int8 dot products on
+byte-sliced centred residues, fused with `ModDown`.
+
+What was built, `crates/dark-pouw/shaders/fhe/ks_ntt.comp` (`GpuFhe::fuse_ip`): per prime and per column strip,
+the forward column NTT of each converted digit runs in workgroup memory and both key products of all four
+(key, digit) pairs accumulate in registers. Digits are read once before their column pass, every key word once,
+`u` written once. It differs from the proposal in four ways:
+
+- the transform is the existing radix-2 network (9 barriers per digit), not radix-8 in registers;
+- only the digits' column pass is fused; their slot and row passes still write the digit to memory;
+- key words are read in the column-strip order (64-byte runs), not the linear stream `ks_ip.comp` reads;
+- keys are resident on the device (no seed expansion inside the kernel).
+
+Strongest variant not built here: slot, row and column passes of a digit in one kernel, so a converted digit is
+never stored. At `n = 512` one row index across the 18 planes is 72 KiB, more than the 64 KiB a workgroup can
+have on RDNA2 (or MI300X); it fits MI355X (160 KB per CU) and B200 (228 KB per SM).
+
+What would refute the idea on this card: the region the fusion replaces stubbed to zero (the Amdahl bound) giving
+less than the claim. What would refute this kernel: a fused relinearization no faster than the separate one at
+`n = 512`.
+
+### Results on the RX 6750 XT
+
+AMDVLK, GPU timestamps of one submission, 10 interleaved runs per variant, minimum / median, idle card (the
+separate schedule is the control: 27.98 ms).
+
+| Schedule, `n = 512` | relinearize ms | inner-product region ms |
+|---|---:|---:|
+| Separate: `ks_ip.comp` after 8 digit column passes | 27.98 / 28.04 | 8.68 (5.54 + 8 x 0.39) |
+| `ks_ntt`, accumulators in scratch memory (first version) | 27.91 (wall, best of 5) | 7.88 |
+| `ks_ntt`, 256 invocations, one Montgomery reduction per product | 26.07 / 26.12 | 6.72 |
+| `ks_ntt`, 512 invocations, same arithmetic | 25.86 / 25.91 | 6.54 |
+
+At `n = 128`, where every component is 2.4 MB and the keys 57 MB: 2.29 / 2.32 against 2.26 / 2.27 ms. That is
+one point, measured once; it is consistent with the re-read staying in the Infinity Cache, and also with noise.
+
+Roofline of the inner-product region at 432 GB/s: physical floor (the key words, 24 components of 37.7 MB, read
+once) 2.10 ms; byte ideal of the separate schedule (70 components) 6.12 ms; of `ks_ntt` (42 components) 3.67 ms.
+Measured: 8.68 and 6.54 ms. `ks_ntt` is 1.8 times its byte ideal. Its NTT phase and its memory phase run one
+after the other in each workgroup, and the key reads use the strip order. The NTT pass alone runs at 0.39 ms
+against a 0.175 ms byte ideal; the counters that would say which unit stalls were not read.
+
+Amdahl rows (the same submission with the named kernels not dispatched; these were wall-clock minima of 5, which
+run 0.5 to 0.9 ms above the timestamp sums, so the ratios are approximate): with `ks_ip` gone 23.13 ms (1.21
+times); with `ks_ip` and every column pass gone 15.90 ms; with every NTT pass gone 14.29 ms (1.96 times); with the
+slot, conversion, copy and `md_fin` passes gone 22.15 ms (1.26 times); on the fused schedule, with `ks_ntt` and
+every NTT pass gone, 8.80 ms (3.2 times). The region this fusion can remove (the inner product and 8 of the 18
+column passes, 8.7 ms) bounds it at about 1.45 times; the same-clock row that stubs exactly that region is in the
+bench (`relinearize, Amdahl, separate, ks_ip + the converted digits' column passes not run`) and not yet run.
+
+Driver statistics (`DPW_VK_PIPELINE_STATS=1 --kernel-stats`, `VK_KHR_pipeline_executable_properties`):
+
+| Kernel | AMDVLK VGPRs | AMDVLK scratch bytes | RADV VGPRs |
+|---|---:|---:|---:|
+| `ntt` | 21 | 0 | 32 |
+| `ks_ip` | 29 | 0 | 32 |
+| `ks_ntt`, accumulators as an array | 22 | 272 | 96 |
+| `ks_ntt`, accumulators as variables, 256 / 512 / 1024 invocations | 94 / 59 / 38 | 0 | |
+| `slot` | 82 | 208 | 224 |
+| `slot_conv` (the fused `ModUp` / `ModDown` slot kernel) | 98 | 496 | 256 (4 waves per SIMD) |
+| `gemm_i8` | 68 | 0 | 56 |
+
+AMDVLK keeps a per-invocation array of 64-bit words in scratch memory (device memory) even when every index is a
+constant after unrolling; `[[unroll]]` did not change that. Writing the accumulators as separate variables
+removed it and took `ks_ntt` from 7.88 to 6.68 ms. `slot_conv` has the same arrays, so the earlier "the fused
+kernel is slower" is a measurement of a binary that spills; a scratch-free `slot_conv` has not been built.
+
+Conclusions, at the scope the evidence supports:
+
+1. On this card, AMDVLK, `HybridR2`, resident keys, `n = 512`: the inner product fused into the digits' column
+   pass makes the relinearization 7.6% faster (27.98 to 25.86 ms).
+2. On this parameter set the 2.5 to 4 times cannot come from this fusion: the region it replaces bounds it at
+   about 1.45 times, and every NTT pass and the inner product at zero bound any transform work at 3.2 times.
+   This says nothing about a parameter set where the inner product dominates (more limbs, `alpha > 1`).
+3. Not yet measured (the build box was on hold): `ks_ntt` with one reduction per half instead of per product
+   (committed, the default), the same-clock Amdahl rows, the 256 / 1024 invocation variants of it, the NTT with
+   its multiplies removed (is the pass multiplier-bound?), and RADV's `slot_conv`.
+
+### The int8 basis conversion, built
+
+C127 has single-prime digits and a single special prime (`alpha = 1`), so its basis conversion is one centred
+lift and one reduction per element: there is no contraction for a dot product to run. That makes it the wrong
+place to measure the idea, not a verdict on it. `crates/dark-pouw/src/rns_bconv.rs` is the general fast
+conversion with a centred lift from `alpha` source primes to `beta` target primes, and two kernels compute it:
+
+- `bconv.comp`: 64-bit words, the contraction `sum_i c'_i M'_ij` in a 128-bit accumulator, one reduction;
+- `bconv_i8.comp`: each shifted lift `c'_i` as 7 bytes, the contraction as 13 diagonal u32 sums of packed
+  `v_dot4_u32_u8` products, four source primes per product. This is an int8 GEMM of shape
+  `(points x 7 alpha) . (7 alpha x 7 beta)`, the shape a matrix unit runs.
+
+With `alpha = 1` the reference equals C127's `ModUp` digit extension (checked in the gate against
+`PrimeRing::centered` / `from_i64`). The gate compares both kernels word for word with the CPU for nine
+`(alpha, beta)` from `(1, 2)` to `(64, 64)` and must detect one `M'` word off by one in each kernel's table.
+Every run starts from an output of words no residue can equal, and the gate records that the kernel it names
+was dispatched, so a kernel that writes nothing cannot pass on an earlier run's output.
+`lean/Hfhss/RnsBconvBytes.lean` proves the arithmetic: the shift recovers the centred lift, seven bytes recompose
+a word, the 13 diagonals recompose a product, and for `alpha <= 64` a diagonal fits u32 and the sum fits one
+Montgomery reduction (the u32 bound fails at 9,436 source primes).
+
+The sweep (`--bconv-only`: `alpha = beta` from 1 to 64 at 32,768 points, inside the cache, and 4,718,592 points,
+far past it, both kernels interleaved) has not run yet; the bench prints the bytes floor and an issue-slot ideal
+for each row. The issue-slot model: a 54-bit multiply-accumulate is 8 quarter-rate 32-bit multiplies (32 slots)
+in 64-bit words and 49/4 = 12.25 full-rate `v_dot4` slots byte-sliced. The rates of `v_mul_lo/hi_u32` and
+`v_dot4_u32_u8` are not published by AMD; quarter and full rate are the compiler's cost model, so this ideal is
+an estimate. With `alpha = beta`, a conversion moves `16 alpha` bytes per point and does `alpha^2` multiply-
+accumulates, so it turns from memory-bound to compute-bound at about `alpha = 8` in 64-bit words and
+`alpha = 20` byte-sliced on this card. In between, and above, the byte-sliced form's ideal is up to 2.6 times
+faster.
+
+### Costed on other hardware
+
+From the public numbers in [`accelerator-specs-fhe-cost.md`](accelerator-specs-fhe-cost.md) (dense rates;
+"derived" figures as marked there). A 54-bit multiply-accumulate byte-sliced is 49 int8 multiply-accumulates.
+`alpha*` is where a square conversion (`alpha = beta`) stops being memory-bound:
+`alpha* = 16 x (54-bit MAC/s) / (bytes/s)`.
+
+| Device | Unit for the byte-sliced contraction | 54-bit MAC/s through it | Memory | `alpha*` |
+|---|---|---:|---:|---:|
+| RX 6750 XT | `v_dot4_u32_u8` (vector) | 5.4e11 (issue-slot estimate) | 432 GB/s | 20 |
+| MI300X | int8 matrix cores, 2.6 POPs | 2.7e13 | 5.3 TB/s | 81 |
+| MI355X | int8 matrix cores, 5 POPs | 5.1e13 | 8 TB/s | 102 |
+| B200 | int8 tensor cores, 4.5 POPS | 4.6e13 | 8 TB/s | 92 |
+| B300 / GB300 | int8 tensor cores, about 0.19 POPS (cut) | 1.9e12 | 8 TB/s | 4 |
+| B300 / GB300 | FP8 tensor cores, 5 PF, nibble-sliced (values 0..15 exact in E4M3, 196 MACs per product) | 1.3e13 | 8 TB/s | 26 |
+| TPU v6e | int8 MXU, 1,836 TOPs | 1.9e13 | 1.64 TB/s | 183 |
+| TPU7x | BF16 MXU, 2,307 TFLOPs (bytes exact in BF16; FP32 sums exact to 2^24, so at most 36 source primes per partial sum) | 2.4e13 | 7.38 TB/s | 51 |
+
+So on every matrix-unit part except B300 the byte-sliced conversion stays memory-bound to `alpha` of 50 to 180,
+while 64-bit vector arithmetic turns compute-bound near `alpha = 8` (MI300X: 163 TFLOPs FP32, so about 2.6e12
+54-bit MAC/s if 32-bit multiplies run at a quarter of that, an assumption: AMD does not publish it). The regime
+where the int8 path wins is many-prime conversions on matrix-unit hardware: CKKS-style key switching with small
+`dnum` and bootstrapping, not C127's `alpha = 1`. On B300, whose int8 tensor rate was cut, the nibble-sliced
+FP8 form is the better route, and on TPU7x, which documents no int8, BF16.
+
+The key inner product itself is element-wise and stays on the vector units everywhere. What changes on
+matrix-unit parts is the NTT: as a four-step transform its small DFT matrices are GEMMs that byte-slice the same
+way, which makes the transform memory-bound there. Fusion then pays in bytes: the fused schedule moves 42
+components where the separate one moves 70 (0.30 against 0.50 ms of HBM time per relinearization on MI300X at
+`n = 512`; 0.20 against 0.33 ms on B200), and with 160 KB (MI355X) or 228 KB (B200) on chip the slot, row and
+column passes of a digit fit one kernel. That is where the proposal's byte argument applies; on this card the
+transform is the bottleneck and the byte saving is the 7.6% above.
+
 ## How the construction maps onto the hardware, and where it stalls
 
 - **NTT: fits the card, stalls at the integer multiplier.** A length-512 line is 4 KiB, and 8 of them are exactly
@@ -331,6 +484,15 @@ conditional subtractions, but the row was not a same-input comparison and is now
 
 ## Open
 
+- **Not measured yet** (the build box was on hold when they were queued; the job is the `f5` set in the
+  reproduce list below): `ks_ntt` with one reduction per half (the committed default) and its 256 / 1024
+  invocation builds; the same-clock Amdahl rows, including the stub of exactly the region `ks_ntt` replaces;
+  the NTT pass with its twiddle multiplies removed, which says whether the pass is multiplier-bound; RADV's
+  fused `ModUp` / `ModDown` (its `slot_conv` has no scratch); the basis-conversion sweep of both kernels.
+- **Not built:** a scratch-free `slot_conv` on AMDVLK (the earlier fusion verdict is confounded until it
+  exists); the fusion's strongest variant (slot, row and column passes of a digit in one kernel; needs more
+  than 64 KiB of workgroup memory at `n = 512`); key words stored in strip order so `ks_ntt` reads them as one
+  stream; overlapping the next digit's load with the current products; a radix-8 register NTT.
 - **Not measured:** an idle-box per-phase EPYC run (the one above ran at load average 7 to 13).
 - **Not built:** barriers only between dependent dispatches; on-device expansion of operand ciphertexts' `a`
   halves from their seed (they are uploaded); bit-packing the output on the device before download; a
@@ -348,8 +510,12 @@ cargo build --release --bin c127_gpu_fhe_bench
 ./target/release/c127_gpu_fhe_bench --n 512 --k1 285 --rank 32 --json lora.json
 ./target/release/c127_gpu_fhe_bench --n 512 --k1 285 --rank 32 --relin galois --json lora_galois.json
 ./target/release/c127_gpu_fhe_bench --n 512 --json k8.json
+./target/release/c127_gpu_fhe_bench --n 128 --json fusion_n128.json
+./target/release/c127_gpu_fhe_bench --n 16 --bconv-only --json bconv.json
+DPW_VK_PIPELINE_STATS=1 ./target/release/c127_gpu_fhe_bench --n 16 --kernel-stats
 ```
 
-`--native-gemm` and `--fuse` select the non-default GEMM and `ModUp` / `ModDown` paths. `DPW_VK_DEVICE=<index>`
-selects a device; `VK_DRIVER_FILES=<icd json>` selects the driver. `--n 16` runs the whole
-gate in about a second.
+The fusion rows (interleaved A/B, Amdahl, roofline) are part of every key-switch run; `--ks-ntt-spv` and
+`--ntt-spv` load other builds of `ks_ntt.comp` and `ntt.comp` for timing experiments. `--native-gemm` and `--fuse`
+select the non-default GEMM and `ModUp` / `ModDown` paths. `DPW_VK_DEVICE=<index>` selects a device;
+`VK_DRIVER_FILES=<icd json>` selects the driver. `--n 16` runs the whole gate in about a second.

@@ -59,6 +59,42 @@ and `2^n L / 2` for the leaves (8 slots per leaf, 2 words per block): `0.75 * 2^
 `n = 28`, `W = 1` a read moves 4 GiB per custodian per pass and evaluates `0.75 * 2^28` blocks per key. Dealer-free
 preprocessing adds one tree expansion per key at `A` and `B` and `1 + 2 (n - 3) + 5` rounds per batch of pairs.
 
+## Backend (a) on accelerators (cost model; CPU rows measured below)
+
+Per read, per custodian, `N = 2^n` records of `W` words. Both read paths move the same memory, `2 W 8 N` bytes
+(the custodian's two components, once per pass whatever the batch); they differ in the PRG work and in what the
+bulk arithmetic is.
+
+| path | PRG blocks per key | bulk arithmetic | online bytes per custodian |
+|---|---|---|---|
+| 1D scan | `0.75 N` (A and H evaluate two keys, B one) | `2 N W` 64-bit multiply-adds against DPF outputs | `32 + 8 W` |
+| tensor (`R x C = N`) | `0.75 (R + C)` | `2 N W` multiply-adds as `u^T X`, a matrix-vector product (a matrix product for a batch) | about `5 * 8 C (W + 1)` / 3 on average |
+
+Public specs used (HBM bandwidth, capacity, dense int8/FP8 matrix rate): NVIDIA B200 8 TB/s, 180 GB, 4.5 POPS;
+GB300 8 TB/s, 288 GB; AMD MI300X 5.3 TB/s, 192 GB, 2.6 POPS; MI355X 8 TB/s, 288 GB; Google TPU v6e 1.64 TB/s,
+32 GB, 1.8 POPS; TPU v7 7.4 TB/s, 192 GB, 4.6 POPS (FP8). GPU AES without AES instructions: 0.88 Tbit/s table-based
+(Tezcan, ePrint 2021/646) and about 1.5 Tbit/s bitsliced (TPDS 2019) on 2019–2021 GPUs, i.e. about `1e10` blocks/s;
+this model allows `5e10` blocks/s for a current GPU.
+
+At `N = 2^30`, `W = 1` (16 GiB of shares per custodian):
+
+- **Memory floor**, both paths: 2.1 ms on B200, GB300, MI355X; 2.3 ms on TPU v7; 3.2 ms on MI300X; 10.5 ms on
+  TPU v6e (the shares fill half its HBM).
+- **1D scan PRG term**: `2 * 0.75 * 2^30 = 1.6e9` blocks, about 32 ms at `5e10` blocks/s, 15x the memory floor.
+  On GPUs and TPUs the 1D scan is bound by the PRG, not by HBM, and batching does not help (each read brings its
+  own keys).
+- **Tensor PRG term** at `R = 2^20, C = 2^10`: `1.6e6` blocks, about 0.03 ms. The `2^31` multiply-adds over
+  `Z_{2^64}` as eight int8 limbs need 36 limb products each, `7.7e10` int8 multiply-adds: 0.03 ms at 4.5 POPS. The
+  read is at the memory floor; a batch of `B` reads turns the product into a GEMM whose matrix term grows with `B`
+  while the memory term does not, so on B200 the two meet near `B = 64`. Communication is about 80 KB per read at
+  `C = 2^10`, 6.5 us on a 100 Gb/s link.
+- **Writes** exist only on the 1D path (a rank-one increment cannot be split between replicas), so a write on an
+  accelerator stays PRG-bound: about 32 ms at `2^30` on the assumed GPU AES rate, plus twice the memory traffic.
+
+What would change this: an AES rate an order of magnitude above `5e10` blocks/s (dedicated units), or a
+GPU-friendly PRG for the GGM tree. The DPF's security argument holds for any PRG, so swapping the PRG is a
+construction change with its own tests, not a measurement change.
+
 ## Backend (c): garbled RAM from HSS in the three-custodian setting
 
 The construction is Fickes, He, Lin, ePrint 2026/1998 (no implementation in the paper). Its setting is a garbler
