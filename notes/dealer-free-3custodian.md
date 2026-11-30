@@ -305,10 +305,24 @@ came from runs whose outputs were not archived and from constructions that no lo
 
 Each item is an obligation on the 3-custodian path, with the construction that closes it.
 
-- **Measured cost of dealer-free truncation.** Each truncated element costs 61 mask bits at two verified products
-  each, plus 6 products for the rejection, all inline in the call. The study (dealer arm with `--spline-dual` vs
-  `--dealer-free`, 2 and 48 tokens, stubs per component, injected latency) is queued; pooling the masks in the
-  preprocessing phase is the next step if the `df_bits` stub shows the masks dominate.
+- **Measured cost of dealer-free truncation** (`validation/results/bonsai27b_3proc_dealer_free_study.json`, bb2
+  timing queue, 12 isolated cores, 4 threads per custodian, at `9855543`). Dealer arm with `--spline-dual`:
+
+  | | dealer | dealer-free, masks inline | dealer-free, masks prefilled |
+  |---|---:|---:|---:|
+  | t=2 online | 21.0 s | 121.6 s | 11.8 s |
+  | t=2 preprocessing | 0 | 10.7 s | 106.6 s |
+  | t=2 online rounds / all exchanges | 1011 / 1660 | 3482 / 11635 | 981 / 3405 |
+  | t=2 online / offline bytes sent (custodian 0) | 0.58 / 0.64 GB | 2.54 / 5.65 GB | 2.52 / 5.60 GB |
+  | t=8 online | 84.1 s | 440.6 s | pending |
+  | dealt correlation elements per custodian (t=2) | 68 M - 84 M | 0 | 0 |
+
+  Inline, the masks are 88 % of online time (`df_mask_bits` 106 s of 121.6 s); prefilled in preprocessing they
+  leave the online path, at about 144 us and 976 bytes of pool per mask (737 k masks at t=2). The comparison is
+  narrow: on loopback, and the dealer arm deals inline on its online clock while the prefilled arm pays before
+  the input, so the online ratio favours dealer-free; the 1 ms latency cells at t=8 are pending (the first attempt
+  was OOM-killed by whole-pool generation, fixed in `ee14598`). Open cost: mask generation (two verified products
+  per bit, 61 bits per mask) dominates preprocessing.
 - **`--dealer-free` is opt-in.** It becomes the default once the study and the attack checks at the current commit
   are archived.
 - **Selective OT failure in the spline DKG (open; exploit test, no fix).** A malicious evaluator that corrupts only
