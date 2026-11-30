@@ -86,6 +86,8 @@ struct Stages {
     miner: Vec<f64>,
     settle: Vec<f64>,
     unmask: Vec<f64>,
+    /// Masking, settlement and unmasking of one rep, summed (its median is a median of totals).
+    online_rest: Vec<f64>,
 }
 
 struct Setup {
@@ -126,6 +128,8 @@ fn run(w: &IntWeight, s: &Setup, x: &[i8], t: usize, st: &mut Stages) -> Result<
     let t4 = Instant::now();
     let shares: Vec<Vec<u32>> = corr.into_iter().map(|c| c.unmask(&settled)).collect::<Result<_, _>>().map_err(|e| format!("{e:?}"))?;
     st.unmask.push(ms(t4));
+    let n = st.unmask.len() - 1;
+    st.online_rest.push(st.mask[n] + st.settle[n] + st.unmask[n]);
     let got = reconstruct([&shares[0], &shares[1], &shares[2]]);
     let (k, n) = (w.k, w.n);
     for r in check_rows(t) {
@@ -178,7 +182,7 @@ fn main() -> Result<(), String> {
                 run(&w, &s, &x, t, &mut st)?;
             }
             let (off, miner) = (median(st.offline_max_custodian.clone()), median(st.miner.clone()));
-            let rest = median(st.mask.clone()) + median(st.settle.clone()) + median(st.unmask.clone());
+            let rest = median(st.online_rest.clone());
             let wire = 12 * t * k + 4 * t * n;
             println!(
                 "  T {t:>5}: miner {:>9.2} ms ({:>7.3} ms/tok, {:>6.1} GMAC/s)  offline max custodian {:>9.2} ms ({:>7.3} ms/tok)  online rest {:>7.2} ms  wire {:.2} MB/tok",
@@ -191,7 +195,7 @@ fn main() -> Result<(), String> {
                 wire as f64 / t as f64 / 1e6
             );
             out.push(format!(
-                "{{\"weight\":\"{wname}\",\"k\":{k},\"n\":{n},\"t\":{t},\"miner_ms\":{miner:.3},\"offline_max_custodian_ms\":{off:.3},\"offline_3custodians_ms\":{:.3},\"online_mask_ms\":{:.3},\"online_settle_ms\":{:.3},\"online_unmask_ms\":{:.3},\"wire_bytes\":{wire},\"checked_rows\":{}}}",
+                "{{\"weight\":\"{wname}\",\"k\":{k},\"n\":{n},\"t\":{t},\"miner_ms\":{miner:.3},\"offline_max_custodian_ms\":{off:.3},\"offline_3custodians_ms\":{:.3},\"online_mask_ms\":{:.3},\"online_settle_ms\":{:.3},\"online_unmask_ms\":{:.3},\"online_rest_ms\":{rest:.3},\"wire_bytes\":{wire},\"checked_rows\":{}}}",
                 median(st.offline_3custodians.clone()),
                 median(st.mask.clone()),
                 median(st.settle.clone()),

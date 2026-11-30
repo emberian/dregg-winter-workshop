@@ -194,7 +194,7 @@ def swiglu_forward(self, x):
             gf = g.float()
             s = torch.sigmoid(gf)
             d = s * (1 + gf * (1 - s))
-            C.cache[key] = ((gf * s - d * gf).to(torch.float16).cpu(), d.to(torch.float16).cpu())
+            C.cache[key] = ((gf * s - d * gf).cpu(), d.cpu())  # fp32: the tangent error is not mixed with cache rounding
             a = F.silu(g)
             C.gates["silu_spline"] += n
         else:
@@ -251,7 +251,7 @@ def attention(query, key, value, attn_mask=None, backend=None, parallel_config=N
             C.gates["exp_spline"] += n
         elif mode == "tangent":
             if C.full:
-                C.cache[hk] = z.to(torch.float16).cpu()
+                C.cache[hk] = z.cpu()  # fp32 (scores are O(10-100); fp16 would add ~0.03)
                 w = torch.exp(zs)
                 C.gates["exp_spline"] += n
             else:
@@ -388,8 +388,12 @@ def main():
     distilled = None
 
     cal_path = os.path.join(a.out, "calibration.json")
+    cal_cfg = {"size": a.size, "steps": a.steps, "cfg": a.cfg, "dtype": a.dtype, "calib": a.calib}
     if os.path.exists(cal_path):
-        for k, v in json.load(open(cal_path)).items():
+        saved = json.load(open(cal_path))
+        if saved.get("config") != cal_cfg:
+            raise SystemExit(f"{cal_path} was calibrated under {saved.get('config')}, this run is {cal_cfg}")
+        for k, v in saved["domains"].items():
             kind, site = k.split(":")
             CAL[(kind, int(site))] = v
     log = open(os.path.join(a.out, "runs.jsonl"), "a")
@@ -447,7 +451,8 @@ def main():
             if name == "ref" and pi < a.calib:
                 for k, v in C.ranges.items():
                     CAL[k] = max(CAL.get(k, 0.0), v)
-                json.dump({f"{k[0]}:{k[1]}": v for k, v in CAL.items()}, open(cal_path, "w"), indent=0)
+                json.dump({"config": cal_cfg, "domains": {f"{k[0]}:{k[1]}": v for k, v in CAL.items()}},
+                          open(cal_path, "w"), indent=0)
             if C.stat is not None:
                 np.savez_compressed(
                     os.path.join(a.out, f"traj_{pi:02d}.npz"),
