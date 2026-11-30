@@ -27,18 +27,23 @@ pub const NY_PT: usize = 128;
 /// `2,304`; `gcd(256, 127) = 1` (zero splitting). At `Q_PT6`, one corrupt custodian, this set estimates to
 /// 128.1 bits classical (`validation/concrete_lattice_estimator.py`): 0.1 bit of margin over 128.
 pub const RING_N_PT: usize = C127_DEG * NY_PT;
-/// Ciphertext entries (`b_tok * k` per encryption) one key, single or 3-custodian, may produce; the encryption
-/// that would cross it is refused before any seed is drawn. Each entry is an LWE sample in `RING_N_PT`
-/// unknowns, so with known plaintext (activations of a public prompt prefix under public weights) Arora-Ge
-/// linearisation needs `C(2304 + D, D)` of them: `2^49` against one corrupt custodian (`D = 5`), `2^30.9`
-/// against two (`D = 3`). At `2^40` entries the one-corrupt view needs XL at degree 12 (`2^105` monomials,
-/// `2^210` even at `omega = 2`); `validation/concrete_lattice_estimator.py` charges the Tier-1 rows at it.
-pub const PT6_KEY_ROW_CAP: u64 = 1 << 40;
+/// Ciphertext entries (`b_tok * k` per encryption) a key may produce. Each entry is an LWE sample in
+/// `RING_N_PT` unknowns, so with known plaintext (activations of a public prompt prefix under public weights)
+/// Arora-Ge linearisation needs `C(2304 + D, D)` of them, `D` the size of the noise support the attacker faces.
+/// The encryption that would cross a cap is refused before any seed or batch is drawn.
+///
+/// [`SeededPt6ActCt::encrypt`] (one key, noise in `{-1, 0, 1}`, `D = 3`): linearisation at `2^30.9`; at
+/// `2^24` entries XL needs degree 11 and `2^97.7` monomials (`2^231` at `omega = 2.37`, `2^195` at 2).
+pub const PT6_SINGLE_KEY_ROW_CAP: u64 = 1 << 24;
+/// [`SeededPt6ActCt::encrypt_3custodian_shares_with`] against one corrupt custodian (two honest per-party
+/// noises, `D = 5`): linearisation at `2^49`; at `2^40` entries XL needs degree 12 and `2^105` monomials
+/// (`2^249` at `omega = 2.37`, `2^210` at 2). `validation/concrete_lattice_estimator.py` charges both rows.
+pub const PT6_JOINT_KEY_ROW_CAP: u64 = 1 << 40;
 
-fn charge_rows(used: &AtomicU64, requested: u64) -> Result<(), SampleCapExceeded> {
-    used.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |u| u.checked_add(requested).filter(|&t| t <= PT6_KEY_ROW_CAP))
+fn charge_rows(used: &AtomicU64, requested: u64, cap: u64) -> Result<(), SampleCapExceeded> {
+    used.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |u| u.checked_add(requested).filter(|&t| t <= cap))
         .map(|_| ())
-        .map_err(|rows_used| SampleCapExceeded { requested_rows: requested, rows_used, cap: PT6_KEY_ROW_CAP })
+        .map_err(|rows_used| SampleCapExceeded { requested_rows: requested, rows_used, cap })
 }
 
 pub const DELTA_PT6: u64 = 1u64 << 20;         // 1,048,576: 0 worst-case INT8xINT8 failures at K <= 4096!
@@ -168,12 +173,31 @@ impl SubringPt6Ctx {
     }
 }
 
+/// A Tier-1 key (or one custodian's share of a joint key). Its fields are private so the row count cannot be
+/// reset or the key copied into a fresh, uncounted one.
 pub struct Pt6SecretKey {
-    pub s_eval: Vec<u64>,
-    pub l1_norm: usize,
-    pub batches: BatchCounter,
-    /// Ciphertext entries encrypted under this key (see [`PT6_KEY_ROW_CAP`]).
-    pub rows_used: AtomicU64,
+    s_eval: Vec<u64>,
+    l1_norm: usize,
+    batches: BatchCounter,
+    /// Ciphertext entries [`SeededPt6ActCt::encrypt`] produced under this key ([`PT6_SINGLE_KEY_ROW_CAP`]).
+    rows_used: AtomicU64,
+}
+
+impl Pt6SecretKey {
+    /// The key's evaluations, read-only. The row caps bound what this module's encryptions emit under the key;
+    /// whoever holds the key can always encrypt by hand, outside any count.
+    pub fn s_eval(&self) -> &[u64] {
+        &self.s_eval
+    }
+    pub fn l1_norm(&self) -> usize {
+        self.l1_norm
+    }
+    pub fn rows_used(&self) -> u64 {
+        self.rows_used.load(Ordering::SeqCst)
+    }
+    pub fn batches_issued(&self) -> u64 {
+        self.batches.issued()
+    }
 }
 
 pub fn keygen_pt6(ctx: &SubringPt6Ctx, seeds: &SeedSource) -> Pt6SecretKey {
@@ -237,7 +261,7 @@ impl SeededPt6ActCt {
         seeds: &SeedSource,
     ) -> Result<Self, SampleCapExceeded> {
         assert!(b_tok <= RING_N_PT && m_int8.len() == b_tok * k);
-        charge_rows(&sk.rows_used, (b_tok * k) as u64)?;
+        charge_rows(&sk.rows_used, (b_tok * k) as u64, PT6_SINGLE_KEY_ROW_CAP)?;
         let (seed_a, seed_e, batch) = (seeds.draw(b"pt6/seed_a"), seeds.draw(b"pt6/seed_e"), sk.batches.next());
         let cols = par_map(k, |col| {
             let sa = ctx.mul_mod_qpt6(&sk.s_eval, &expand_a_col(&seed_a, batch, col));
@@ -365,10 +389,22 @@ fn powmod_p61(mut base: u64, mut exp: u64) -> u64 {
 /// Three custodian key shares `s = s_0 + s_1 + s_2` plus the joint key's batch counter.
 /// Each share comes from its own seed ([`keygen_pt6_share`]); no seed or party determines `s`.
 pub struct Pt6CustodianKeys {
-    pub shares: [Pt6SecretKey; 3],
-    pub batches: BatchCounter,
-    /// Ciphertext entries encrypted under the joint key (see [`PT6_KEY_ROW_CAP`]).
-    pub rows_used: AtomicU64,
+    shares: [Pt6SecretKey; 3],
+    batches: BatchCounter,
+    /// Ciphertext entries encrypted under the joint key ([`PT6_JOINT_KEY_ROW_CAP`]).
+    rows_used: AtomicU64,
+}
+
+impl Pt6CustodianKeys {
+    pub fn share_l1_norms(&self) -> [usize; 3] {
+        self.shares.each_ref().map(|s| s.l1_norm)
+    }
+    pub fn rows_used(&self) -> u64 {
+        self.rows_used.load(Ordering::SeqCst)
+    }
+    pub fn batches_issued(&self) -> u64 {
+        self.batches.issued()
+    }
 }
 
 /// Custodian `party`'s key share from its own seed alone: sparse ternary `s_p in {-1, 0, 1}^{2304}` with
@@ -628,7 +664,7 @@ impl SeededPt6ActCt {
     ) -> Result<Self, SampleCapExceeded> {
         assert!(b_tok <= RING_N_PT && m_shares.len() == b_tok * k);
         assert_eq!(jr.q, Q_PT6);
-        charge_rows(&keys.rows_used, (b_tok * k) as u64)?;
+        charge_rows(&keys.rows_used, (b_tok * k) as u64, PT6_JOINT_KEY_ROW_CAP)?;
         let delta = jr.delta() as i128;
         let (seed_a, seed_e, batch) = (seeds.draw(b"pt6-3pc/seed_a"), seeds.draw3(b"pt6-3pc/seed_e"), keys.batches.next());
         let cols = par_map(k, |col| {
@@ -900,34 +936,70 @@ mod tests {
         h.digest().iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// Tooth: a key one encryption below [`PT6_KEY_ROW_CAP`] is served and charged; the next encryption is
-    /// refused, charges nothing and issues no batch. Before the cap both were served.
+    fn log2_binom(n: u64, k: u64) -> f64 {
+        (0..k).map(|i| ((n - i) as f64).log2() - ((i + 1) as f64).log2()).sum()
+    }
+
+    /// Tooth: on every encryption path a key one encryption below its cap is served and charged, and the next
+    /// encryption is refused with the exact [`SampleCapExceeded`], charges nothing and issues no batch. Before
+    /// the caps every one was served. Covers the single-key path at [`PT6_SINGLE_KEY_ROW_CAP`], the joint path at
+    /// [`PT6_JOINT_KEY_ROW_CAP`], and a custodian's share used as a single key, which is charged on its own
+    /// counter at the single-key cap and so cannot exceed it by going around the joint counter.
     #[test]
     fn pt6_encryptions_stop_at_the_key_row_cap() {
         let ctx = SubringPt6Ctx::new();
         let seeds = SeedSource::FixedForBenchmark(b"pt6-row-cap");
         let (b_tok, k) = (3usize, 4usize);
         let req = (b_tok * k) as u64;
-        let refused = SampleCapExceeded { requested_rows: req, rows_used: PT6_KEY_ROW_CAP, cap: PT6_KEY_ROW_CAP };
+        let refused = |cap| SampleCapExceeded { requested_rows: req, rows_used: cap, cap };
 
         let keys = keygen_pt6_3custodian(&ctx, &seeds);
         let shares = vec![[1i64, -2, 3]; b_tok * k];
         SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &shares, b_tok, k, &seeds).unwrap();
-        assert_eq!(keys.rows_used.load(Ordering::SeqCst), req);
-        keys.rows_used.store(PT6_KEY_ROW_CAP - req, Ordering::SeqCst);
+        assert_eq!(keys.rows_used(), req);
+        keys.rows_used.store(PT6_JOINT_KEY_ROW_CAP - req, Ordering::SeqCst);
         SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &shares, b_tok, k, &seeds).unwrap();
-        let issued = keys.batches.issued();
+        let issued = keys.batches_issued();
         let err = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &shares, b_tok, k, &seeds).err().unwrap();
-        assert_eq!(err, refused);
-        assert_eq!((keys.rows_used.load(Ordering::SeqCst), keys.batches.issued()), (PT6_KEY_ROW_CAP, issued));
+        assert_eq!(err, refused(PT6_JOINT_KEY_ROW_CAP));
+        assert_eq!((keys.rows_used(), keys.batches_issued()), (PT6_JOINT_KEY_ROW_CAP, issued));
 
-        let sk = keygen_pt6(&ctx, &seeds);
         let msg = vec![5i8; b_tok * k];
-        sk.rows_used.store(PT6_KEY_ROW_CAP - req, Ordering::SeqCst);
-        SeededPt6ActCt::encrypt(&ctx, &sk, &msg, b_tok, k, &seeds).unwrap();
-        let issued = sk.batches.issued();
-        assert_eq!(SeededPt6ActCt::encrypt(&ctx, &sk, &msg, b_tok, k, &seeds).err().unwrap(), refused);
-        assert_eq!((sk.rows_used.load(Ordering::SeqCst), sk.batches.issued()), (PT6_KEY_ROW_CAP, issued));
+        for sk in [&keygen_pt6(&ctx, &seeds), &keys.shares[1]] {
+            SeededPt6ActCt::encrypt(&ctx, sk, &msg, b_tok, k, &seeds).unwrap();
+            assert_eq!(sk.rows_used(), req);
+            sk.rows_used.store(PT6_SINGLE_KEY_ROW_CAP - req, Ordering::SeqCst);
+            SeededPt6ActCt::encrypt(&ctx, sk, &msg, b_tok, k, &seeds).unwrap();
+            let issued = sk.batches_issued();
+            assert_eq!(SeededPt6ActCt::encrypt(&ctx, sk, &msg, b_tok, k, &seeds).err().unwrap(), refused(PT6_SINGLE_KEY_ROW_CAP));
+            assert_eq!((sk.rows_used(), sk.batches_issued()), (PT6_SINGLE_KEY_ROW_CAP, issued));
+        }
+        assert_eq!(keys.rows_used(), PT6_JOINT_KEY_ROW_CAP);
+    }
+
+    /// Each cap against the algebraic attack on the noise its path draws (`D = 3` single key, `D = 5` joint
+    /// key against one corrupt custodian): below the linearisation count, and XL at the cap first has enough
+    /// equations at exactly the stated degree with the stated monomial count. A cap one step looser (`x 2^7`
+    /// single, `x 2^9` joint) is past the linearisation count or loses the stated margin.
+    #[test]
+    fn pt6_caps_are_below_the_arora_ge_and_xl_thresholds() {
+        let n = RING_N_PT as u64;
+        let xl = |cap: u64, deg: u64| {
+            let lc = (cap as f64).log2();
+            let d = (deg..).find(|&d| lc + log2_binom(n + d - deg, d - deg) >= log2_binom(n + d, d)).unwrap();
+            (d, log2_binom(n + d, d))
+        };
+        assert!(log2_binom(n + 3, 3) > (PT6_SINGLE_KEY_ROW_CAP as f64).log2() + 6.0);
+        let (d, m) = xl(PT6_SINGLE_KEY_ROW_CAP, 3);
+        assert_eq!(d, 11);
+        assert!((m - 97.7).abs() < 0.1 && 2.0 * m > 128.0);
+        assert!(log2_binom(n + 3, 3) < ((PT6_SINGLE_KEY_ROW_CAP << 7) as f64).log2());
+
+        assert!(log2_binom(n + 5, 5) > (PT6_JOINT_KEY_ROW_CAP as f64).log2() + 8.0);
+        let (d, m) = xl(PT6_JOINT_KEY_ROW_CAP, 5);
+        assert_eq!(d, 12);
+        assert!((m - 105.25).abs() < 0.1 && 2.0 * m > 128.0);
+        assert!(log2_binom(n + 5, 5) < ((PT6_JOINT_KEY_ROW_CAP << 9) as f64).log2());
     }
 
     /// Fixed-seed key evaluations, one ring product over edge and uniform inputs, and a 3-custodian

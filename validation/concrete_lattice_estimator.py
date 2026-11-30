@@ -38,6 +38,7 @@ Cost model: Core-SVP, 2^(0.292 beta) classical / 2^(0.257 beta) quantum sieving.
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import os
@@ -56,7 +57,8 @@ Q_BONSAI4 = 257 * 251 * 241 * 239
 Q_TMHSS = (1 << 27) * P61
 Q5 = 251 * 241 * 239 * 233 * 229
 CMLWE_SAMPLE_CAP = 1 << 16
-PT6_KEY_ROW_CAP = 1 << 40  # crates/dark-pouw/src/subring_ct_pt.rs: ciphertext entries one Tier-1 key may produce
+PT6_SINGLE_KEY_ROW_CAP = 1 << 24  # crates/dark-pouw/src/subring_ct_pt.rs: entries SeededPt6ActCt::encrypt may produce per key
+PT6_JOINT_KEY_ROW_CAP = 1 << 40  # same file: entries the 3-custodian encryption may produce per joint key
 TM_SECRET_ROW_CAP = 1 << 24  # validation/src/custody.rs: rows one connector secret may encrypt
 
 # Per-custodian share distributions (exact pmfs) and what each view leaves the attacker.
@@ -208,9 +210,20 @@ def param_sets() -> list[dict]:
             secret=dict(kind=f"sum_of_{honest}_sparse_ternary_p2/9", var=honest * 2.0 / 9.0,
                         p_nonzero=1 - sec_pmf[0], pmf=sec_pmf),
             error=dict(kind=f"sum_of_{honest}_quarter_ternary", var=honest * 0.25, support=2 * honest + 1),
-            plaintext=dict(t=None, delta=1 << 20), threshold_decryption=True, sample_cap=PT6_KEY_ROW_CAP,
+            plaintext=dict(t=None, delta=1 << 20), threshold_decryption=True, sample_cap=PT6_JOINT_KEY_ROW_CAP,
             note=VIEW_NOTES[view],
         ))
+    # Single-key Tier-1 (`keygen_pt6`, `SeededPt6ActCt::encrypt`): s uniform ternary (L1 <= 1720, +8 sigma, no
+    # effect), e uniform ternary; whoever receives the ciphertexts faces the whole key.
+    sets.append(dict(
+        name="darkpouw_tier1_pt6_n2304_single_key",
+        source="crates/dark-pouw/src/subring_ct_pt.rs (keygen_pt6, SeededPt6ActCt::encrypt, PT6_SINGLE_KEY_ROW_CAP)",
+        ring="C_127^(7)[Y]/(Y^128+1)", ny=128, n=2304, q=Q_PT6,
+        secret=dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0, pmf=UNIFORM_TERNARY_PMF),
+        error=dict(kind="uniform_ternary", var=2.0 / 3.0, support=3),
+        plaintext=dict(t=None, delta=1 << 20), threshold_decryption=False, sample_cap=PT6_SINGLE_KEY_ROW_CAP,
+        note="single key: the ciphertext holder's view",
+    ))
     sets.append(dict(
         name="darkpouw_tier2_ringfhe_n4608_p61",
         source="crates/dark-pouw/src/ring_fhe.rs (RING_N, Q = P61, keygen_filtered, cbd21)",
@@ -490,7 +503,8 @@ def arora_ge(n: int, support: int, sample_cap: int | None = None) -> dict:
                bits_omega_2_37=2.37 * lm, bits_omega_2_81=2.807 * lm, sample_cap=sample_cap, xl=None)
     if sample_cap is not None and math.log2(sample_cap) < lm:
         lc = math.log2(sample_cap)
-        D = next(D for D in range(deg, 100 * n) if lc + _log2_binom(n + D - deg, D - deg) >= _log2_binom(n + D, D))
+        # C(n + D, D) / C(n + D - deg, D - deg) -> 1 as D grows, so a cap >= 2 always reaches a degree.
+        D = next(D for D in itertools.count(deg) if lc + _log2_binom(n + D - deg, D - deg) >= _log2_binom(n + D, D))
         lxm = _log2_binom(n + D, D)
         out.update(xl=dict(degree=D, log2_monomials=lxm), bits_omega_2_37=2.37 * lxm, bits_omega_2_81=2.807 * lxm)
     return out
