@@ -458,6 +458,12 @@ impl System {
     /// assignment and the automaton's word. Fails if `a` has the wrong shape or its signature does
     /// not verify; it does not check the glue's result (the wiring does).
     pub fn run(&self, stmt: &Statement, a: &Assertion) -> Result<Run, PasskeyError> {
+        self.run_with(stmt, a, None)
+    }
+
+    /// [`System::run`] with the ECDSA assignment given instead of computed from the key and digest
+    /// the memory holds: how a forgery puts another key's or message's signature on the table.
+    pub fn run_with(&self, stmt: &Statement, a: &Assertion, p256: Option<Assignment>) -> Result<Run, PasskeyError> {
         let wit = |s: String| PasskeyError::Witness(s);
         let sh = self.sched.shape;
         if a.auth_data.len() != AUTH_DATA_LEN || a.cose_key.len() != COSE_KEY_LEN || a.client_data_json.len() != sh.cdj_len {
@@ -488,16 +494,21 @@ impl System {
             self.sha[1].compressions(&self.call_bytes(CALL_SHA_MSG, &mem, MSG_LEN)).map_err(wit)?,
             self.sha[2].compressions(&self.call_bytes(CALL_SHA_KEY, &mem, KEY_LEN)).map_err(wit)?,
         ];
-        let p256_in = self.call_bytes(CALL_P256, &mem, 80 + 32);
-        let num = |b: &[u8]| U256::from_be_bytes(b.try_into().expect("32 bytes"));
-        let p256 = ecdsa::assign(
-            &num(&p256_in[COSE_X..COSE_X + 32]),
-            &num(&p256_in[COSE_Y..COSE_Y + 32]),
-            &num(&p256_in[80..112]),
-            &num(&a.sig_r),
-            &num(&a.sig_s),
-        )
-        .map_err(|e| wit(format!("{e:?}")))?;
+        let p256 = match p256 {
+            Some(given) => given,
+            None => {
+                let p256_in = self.call_bytes(CALL_P256, &mem, 80 + 32);
+                let num = |b: &[u8]| U256::from_be_bytes(b.try_into().expect("32 bytes"));
+                ecdsa::assign(
+                    &num(&p256_in[COSE_X..COSE_X + 32]),
+                    &num(&p256_in[COSE_Y..COSE_Y + 32]),
+                    &num(&p256_in[80..112]),
+                    &num(&a.sig_r),
+                    &num(&a.sig_s),
+                )
+                .map_err(|e| wit(format!("{e:?}")))?
+            }
+        };
         let cdj = self.call_bytes(CALL_JSON, &mem, sh.cdj_len);
         Ok(Run { trace, wires, sha, p256, cdj })
     }
