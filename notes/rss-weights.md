@@ -127,9 +127,25 @@ where Beaver-masking the weights per call would move them (8 bytes each). The ch
 hand-offs, one inner product of length `sum k` and one zero test per batch; at T=1 it dominates (1.6 s against
 1.2 s of products) because `W^T r` is a full pass over both weight shares.
 
-All six suite rows pass on hbox (`suite` in the JSON). The full-layer comparison against mode a on the same box
-was killed by the box's earlyoom (4.4 of 49.7 GB available, other tenants) during the mode-a run; it is queued
-again as two separate invocations.
+All six suite rows pass on hbox (`suite` in the JSON).
+
+**Full layer 0, real Bonsai weights, 2 tokens** (`validation/results/bonsai27b_layer0_mode_{a,s}_t2_hbox.json`,
+5f89964, 4 threads per custodian, hbox at load 21-40, one run each, back to back):
+
+| | mode a (public weights) | mode s (secret weights) |
+|---|---|---|
+| cos(y, f64 reference) | 0.9999989 | 0.9999994 |
+| wall / online wall | 22.5 s / 21.8 s | 65.9 s / 44.8 s |
+| setup (secret weights received and expanded) | | 8.7 s per custodian |
+| projection stages (qkv/z/a/b, out, gate/up, down) | 0.14 + 0.55 + 0.25 + 0.14 s | 0.88 + 1.33 + 1.88 + 0.79 s |
+| online bytes sent per custodian, whole layer | 573.0 MB | 574.3 MB |
+| offline bytes sent per custodian | 548.0 MB | 719.6 MB |
+
+Secret weights add almost nothing to the online traffic; the offline growth is the conv taps' Beaver
+correlations (one product per token, channel and tap). The timings are not a clean comparison: stages that do not
+touch any weight (gated norm 3.3 vs 6.0 s) moved by the same factor between the two runs, so load explains much of
+the online-wall difference. The 48-token runs (the 44.8 s bb2 baseline's configuration) were stopped by SIGTERM
+after 16 and 9 minutes on the loaded box and are not reported. A quiet-box 48-token comparison is still open.
 
 ## Open
 
