@@ -115,14 +115,64 @@ impl Circuit for Clear {
     }
 }
 
+/// A pairwise random tape: AES-128 in counter mode under a key derived from a 32-byte seed by
+/// BLAKE3, read in 8 KiB blocks. The tapes draw most of the evaluation's randomness (three
+/// words per `AND`, and the triples of the active verification), so they use the hardware block
+/// cipher rather than a software sponge.
+pub(crate) struct Tape {
+    cipher: aes::Aes128,
+    counter: u64,
+    block: [u8; 8192],
+    used: usize,
+}
+impl Tape {
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        use aes::cipher::KeyInit;
+        let key = blake3::derive_key("dsig-dark-coord replicated tape v1", &seed);
+        let mut k = [0u8; 16];
+        k.copy_from_slice(&key[..16]);
+        Self { cipher: aes::Aes128::new(&k.into()), counter: 0, block: [0; 8192], used: 8192 }
+    }
+    pub fn next_u64(&mut self) -> u64 {
+        if self.used == self.block.len() {
+            use aes::cipher::{BlockEncrypt, generic_array::GenericArray};
+            let mut blocks = [GenericArray::from([0u8; 16]); 512];
+            for b in &mut blocks {
+                b[..8].copy_from_slice(&self.counter.to_le_bytes());
+                self.counter += 1;
+            }
+            self.cipher.encrypt_blocks(&mut blocks);
+            for (dst, b) in self.block.chunks_exact_mut(16).zip(&blocks) {
+                dst.copy_from_slice(b);
+            }
+            self.used = 0;
+        }
+        let w = u64::from_le_bytes(self.block[self.used..self.used + 8].try_into().expect("8 bytes"));
+        self.used += 8;
+        w
+    }
+    /// Uniform in `Fp`, by rejection on 61-bit words.
+    pub fn fp(&mut self) -> dsig_field::Fp {
+        loop {
+            let v = self.next_u64() & ((1 << 61) - 1);
+            if let Some(x) = dsig_field::Fp::from_canonical(v) {
+                return x;
+            }
+        }
+    }
+    pub fn ext5(&mut self) -> dsig_field::Ext5 {
+        dsig_field::Ext5([(); 5].map(|_| self.fp()))
+    }
+}
+
 /// Each party owns two adjacent components. The runner multiplexes the three
 /// roles in one address space. Each edge has a distinct private random tape.
 pub(crate) struct Replicated {
-    pub tapes: [XofRng; 3],
+    pub tapes: [Tape; 3],
     pub gates: u64,
     /// Per simulated party `i`: the chain over the components it received, and the chain over
     /// its own component `i`, as [`crate::committee::Physical::complete`] keeps them.
-    pub views: [(crate::Digest, crate::Digest); 3],
+    pub views: [(crate::committee::Chain, crate::committee::Chain); 3],
     /// Completions so far, the index [`Deviation::Open`] counts in.
     pub opens: u64,
     #[cfg(test)]
@@ -147,10 +197,10 @@ impl Replicated {
             tapes: array::from_fn(|_| {
                 let mut seed = [0; 32];
                 rng.fill(&mut seed);
-                XofRng::from_seed(seed)
+                Tape::from_seed(seed)
             }),
             gates: 0,
-            views: [([0; 50], [0; 50]); 3],
+            views: array::from_fn(|_| Default::default()),
             opens: 0,
             #[cfg(test)]
             deviation: None,
