@@ -108,12 +108,18 @@ fn each_tampered_message_is_rejected_by_its_check() {
     let core = |pr: &panzk_voleith::Proof| verify_core(&inst, &p, &pr.msg1, &pr.msg2, &pr.msg3, &pr.openings, &c1, &c2, c3, Masking::Full);
     assert_eq!(core(&proof), Ok(()));
 
+    // A correction enters the keys only through the columns whose hidden-index bit is set, so
+    // the tampered trees are ones with a nonzero hidden index (tree i's correction is
+    // corrections[i - 1]).
+    let (hidden, _) = panzk_voleith::decode_delta(&p, c3);
+    let used: Vec<usize> = (1..p.tau()).filter(|&i| hidden[i] != 0).collect();
+    assert!(used.len() >= 2);
     let mut t = proof.clone();
-    t.msg1.corrections[3][0] ^= 1 << 5;
+    t.msg1.corrections[used[0] - 1][0] ^= 1 << 5;
     assert_eq!(core(&t), Err(VoleError::Consistency));
 
     let mut t = proof.clone();
-    t.msg1.corrections[0][0] ^= 1 << 63 | 1;
+    t.msg1.corrections[used[1] - 1][0] ^= 1 << 63 | 1;
     assert_eq!(core(&t), Err(VoleError::Consistency));
 
     let mut t = proof.clone();
