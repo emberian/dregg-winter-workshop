@@ -25,12 +25,12 @@ set_option autoImplicit false
 /-! ## Per permutation -/
 
 /-- The sources of input byte `c` that are not the previous permutation's same byte. -/
-def nonChainSrcs (s : WiringStmt) (p c : Nat) : List (Nat × Nat) :=
-  (s.srcs p c).filter (fun q => !isChainSrc p c q)
+def nonChainSrcs (allow : Bool) (s : WiringStmt) (p c : Nat) : List (Nat × Nat) :=
+  (s.srcs p c).filter (fun q => !isChainSrc allow p c q)
 
 /-- The parity of the previous-permutation sources of input byte `c`. -/
-def chainParity (s : WiringStmt) (p c : Nat) : Bool :=
-  ((s.srcs p c).filter (isChainSrc p c)).length % 2 == 1
+def chainParity (allow : Bool) (s : WiringStmt) (p c : Nat) : Bool :=
+  ((s.srcs p c).filter (isChainSrc allow p c)).length % 2 == 1
 
 /-- A byte from its eight bits. -/
 def byteOfBits (f : Nat → Bool) : Nat :=
@@ -38,37 +38,41 @@ def byteOfBits (f : Nat → Bool) : Nat :=
   (if f 4 then 16 else 0) + (if f 5 then 32 else 0) + (if f 6 then 64 else 0) + (if f 7 then 128 else 0)
 
 /-- Lane `l` copies `(q, sc / 8)` when its first byte has the one non-chain source `(q, sc)`. -/
-def laneCopy (s : WiringStmt) (p l : Nat) : Option (Nat × Nat × Nat) :=
-  match nonChainSrcs s p (8 * l) with
+def laneCopy (allow : Bool) (s : WiringStmt) (p l : Nat) : Option (Nat × Nat × Nat) :=
+  match nonChainSrcs allow s p (8 * l) with
   | [(q, sc)] => some (l, q, sc / 8)
   | _ => none
 
-/-- The derived equations of permutation `p` (meaningful when `deriveOk` holds). -/
-def deriveInfoRaw (s : WiringStmt) (p : Nat) : WiringPermInfo :=
+/-- The derived equations of permutation `p` in one mode (meaningful when `deriveOkIn` holds). -/
+def deriveInfoIn (allow : Bool) (s : WiringStmt) (p : Nat) : WiringPermInfo :=
   { perm := p
     chain := match (List.range 200).find? (s.anchored p) with
-      | some c => chainParity s p c
+      | some c => chainParity allow s p c
       | none => false
     masks := fun l => byteOfBits (fun k => s.anchored p (8 * l + k))
     consts := fun c => if s.isConst p c then (s.byte true p c).bits else 0
-    copies := (List.range 25).filterMap (laneCopy s p)
+    copies := (List.range 25).filterMap (laneCopy allow s p)
     expect := if (List.range 200).any (s.isRoot p) then some (fun c => (s.byte false p c).bits) else none }
 
-/-- The checks of permutation `p`: no constant copy byte; on every anchored byte the chain parity
-    is the permutation's and the other sources are one lane-aligned listed copy at most; copies
-    are whole lanes; expected digests are bytes `0 .. 16`, all of them. -/
-def deriveOk (s : WiringStmt) (p : Nat) : Bool :=
-  let info := deriveInfoRaw s p
+/-- The checks of permutation `p` in one mode: no constant copy byte; on every anchored byte the
+    chain parity is the permutation's and the other sources are one lane-aligned listed copy at
+    most; copies are whole lanes; expected digests are bytes `0 .. 16`, all of them. -/
+def deriveOkIn (allow : Bool) (s : WiringStmt) (p : Nat) : Bool :=
+  let info := deriveInfoIn allow s p
   (List.range 200).all (fun c => !(s.isConst p c && s.isCopy p c)) &&
   (List.range 200).all (fun c => !s.anchored p c ||
-    (chainParity s p c == info.chain && copyOk info.copies c (nonChainSrcs s p c))) &&
+    (chainParity allow s p c == info.chain && copyOk info.copies c (nonChainSrcs allow s p c))) &&
   info.copies.all (fun e => decide (e.1 < 25) && (List.range 8).all (fun k =>
-    s.anchored p (8 * e.1 + k) && nonChainSrcs s p (8 * e.1 + k) == [(e.2.1, 8 * e.2.2 + k)])) &&
+    s.anchored p (8 * e.1 + k) && nonChainSrcs allow s p (8 * e.1 + k) == [(e.2.1, 8 * e.2.2 + k)])) &&
   (List.range 200).all (fun c => !s.isRoot p c || decide (c < 16)) &&
   (!(List.range 200).any (s.isRoot p) || (List.range 16).all (s.isRoot p))
 
-def deriveInfo (s : WiringStmt) (p : Nat) : Option WiringPermInfo :=
-  if deriveOk s p then some (deriveInfoRaw s p) else none
+/-- First with previous-permutation sources in the chain term; if that fails, with every source
+    a lane copy (a permutation whose message starts with the previous call's digest). -/
+def deriveOk (s : WiringStmt) (p : Nat) : Bool := deriveOkIn true s p || deriveOkIn false s p
+
+def deriveInfoRaw (s : WiringStmt) (p : Nat) : WiringPermInfo :=
+  if deriveOkIn true s p then deriveInfoIn true s p else deriveInfoIn false s p
 
 /-! ## Pointer resolution -/
 
@@ -125,9 +129,9 @@ theorem testBit_byteOfBits (f : Nat → Bool) (j : Nat) (hj : j < 8) : (byteOfBi
     cases f 0 <;> cases f 1 <;> cases f 2 <;> cases f 3 <;> cases f 4 <;> cases f 5 <;> cases f 6 <;>
     cases f 7 <;> decide
 
-theorem deriveInfo_spec (s : WiringStmt) (p : Nat) (h : deriveOk s p = true) :
-    PermInfoOf s p (deriveInfoRaw s p) := by
-  unfold deriveOk at h
+theorem deriveInfoIn_spec (allow : Bool) (s : WiringStmt) (p : Nat) (h : deriveOkIn allow s p = true) :
+    PermInfoOfIn allow s p (deriveInfoIn allow s p) := by
+  unfold deriveOkIn at h
   simp only [Bool.and_eq_true, List.all_eq_true, List.mem_range,
     Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.not_eq_eq_eq_not, Bool.not_true] at h
   obtain ⟨⟨⟨⟨hKC, hEq⟩, hCopies⟩, hRoot⟩, hExp⟩ := h
@@ -148,15 +152,15 @@ theorem deriveInfo_spec (s : WiringStmt) (p : Nat) (h : deriveOk s p = true) :
     · exact h.1.symm
   · intro hn
     show (match (List.range 200).find? (s.anchored p) with
-      | some c => chainParity s p c | none => false) = false
+      | some c => chainParity allow s p c | none => false) = false
     rw [List.find?_eq_none.mpr (fun c hc => by rw [hn c (List.mem_range.mp hc)]; decide)]
   · intro c hc ha
     rcases hEq c hc with h | h
     · rw [h] at ha; exact absurd ha (by decide)
     · exact h.2
-  · show ((List.range 25).filterMap (laneCopy s p)).Pairwise (fun a b => a.1 ≠ b.1)
+  · show ((List.range 25).filterMap (laneCopy allow s p)).Pairwise (fun a b => a.1 ≠ b.1)
     rw [List.pairwise_filterMap]
-    have hl : ∀ l e, laneCopy s p l = some e → e.1 = l := by
+    have hl : ∀ l e, laneCopy allow s p l = some e → e.1 = l := by
       intro l e he
       unfold laneCopy at he
       split at he
@@ -188,6 +192,15 @@ theorem deriveInfo_spec (s : WiringStmt) (p : Nat) (h : deriveOk s p = true) :
       rcases hExp with h | h
       · rw [hany] at h; exact absurd h (by decide)
       · exact h c hc
+
+theorem deriveInfo_spec (s : WiringStmt) (p : Nat) (h : deriveOk s p = true) :
+    PermInfoOf s p (deriveInfoRaw s p) := by
+  unfold deriveOk at h
+  unfold deriveInfoRaw
+  cases h1 : deriveOkIn true s p
+  · rw [h1, Bool.false_or] at h
+    exact ⟨false, by simp only [Bool.false_eq_true, ite_false]; exact deriveInfoIn_spec false s p h⟩
+  · exact ⟨true, by simp only [ite_true]; exact deriveInfoIn_spec true s p h1⟩
 
 /-! ## The pointer checks meet the covers -/
 

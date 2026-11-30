@@ -282,6 +282,14 @@ fn edge_cases() -> Vec<KStmt> {
         st("run-past-state", 1, vec![r(true, 0, 196, 8, k, 0, 0)]),
         st("free-runs", 2, vec![r(true, 0, 0, 200, 0, 0, 0), r(false, 1, 0, 200, 0, 0, 0)]),
         st("no-permutations", 0, vec![]),
+        st("digest-at-start", 2, vec![r(true, 1, 0, 16, c, 0, 0), {
+            let mut x = konst.clone();
+            x.perm = 1;
+            x.start = 16;
+            x.len = 184;
+            x.bits = Some(vec![5; 184]);
+            x
+        }, r(false, 0, 0, 16, dg, 0, 0)]),
         st("next-and-root", 2, vec![{
             let mut x = root.clone();
             x.flags |= nx;

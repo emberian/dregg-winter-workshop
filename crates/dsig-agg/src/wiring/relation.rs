@@ -693,7 +693,9 @@ impl Relation {
             core::array::from_fn(|w| b[w] & !a[w])
         };
         let disjoint = |a: &[u64; 4], b: &[u64; 4]| a.iter().zip(b).all(|(x, y)| x & y == 0);
-        let one = |p: usize, src_of: &mut [[(u32, u8); STATE_BYTES]]| -> Result<PermInfo, WiringError> {
+        // `allow`: a source that is the same byte of permutation `p - 1` goes into the chain
+        // term; otherwise every source is a lane copy.
+        let one_in = |p: usize, src_of: &mut [[(u32, u8); STATE_BYTES]], allow: bool| -> Result<PermInfo, WiringError> {
             let mut covered = [[0u64; 4]; MAX_BUSES];
             let mut active = [[0u64; 4]; MAX_BUSES];
             for (bi, b) in self.buses.iter().enumerate() {
@@ -796,7 +798,7 @@ impl Relation {
                                 return Err(WiringError::Descriptor("a bound auxiliary reads an input bit".into()));
                             }
                             let sc0 = if b.ptr_link_row { r.link_byte as usize } else { start };
-                            if p > 0 && r.link as usize == p - 1 && sc0 == start {
+                            if allow && p > 0 && r.link as usize == p - 1 && sc0 == start {
                                 run_chain = !run_chain;
                             } else if copy.replace((r.link, sc0)).is_some() {
                                 return Err(WiringError::Descriptor("two copies into one byte".into()));
@@ -882,7 +884,7 @@ impl Relation {
                             } else {
                                 return Err(WiringError::Matching("a pop without a push"));
                             };
-                            if p > 0 && q as usize == p - 1 && sc as usize == c {
+                            if allow && p > 0 && q as usize == p - 1 && sc as usize == c {
                                 byte_chain = !byte_chain;
                             } else if copy.replace((q, sc)).is_some() {
                                 return Err(WiringError::Descriptor("two copies into one byte".into()));
@@ -935,6 +937,12 @@ impl Relation {
             }
             info.chain = chain.unwrap_or(false);
             Ok(info)
+        };
+        // The chain term first; a permutation it cannot express (say, a message starting with the
+        // previous call's digest, whose copy reads permutation `p - 1` on some bytes only) is
+        // derived again with every source a lane copy (`deriveOk` of the Lean derivation).
+        let one = |p: usize, src_of: &mut [[(u32, u8); STATE_BYTES]]| -> Result<PermInfo, WiringError> {
+            one_in(p, src_of, true).or_else(|_| one_in(p, src_of, false))
         };
         // Permutations are independent given the pointer buckets: in parallel for large
         // statements, handed to `f` in order. The first error in permutation order is returned.

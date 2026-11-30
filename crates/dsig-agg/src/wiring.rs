@@ -51,6 +51,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use dsig_binfield::poly::eq_table;
+use dsig_binfield::ext::dot;
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::keccak::{RATE, State, keccak_f, permutations};
 use dsig_field::{Fp, par};
@@ -498,7 +499,25 @@ impl Layout {
 }
 
 /// Families of `calls` (and, with `s`, the constant term `sum_x eq(s, x) c_x`).
-fn analyze(rel: &Relation, calls: &[Call], instances: usize, consts: Option<(&[[BinExt; 16]], &[BinExt])>) -> Result<(Layout, BinExt), WiringError> {
+/// The tables the constant term is read from: the prover has the byte tables (one lookup per
+/// byte), the verifier only the nibble tables (two).
+#[derive(Clone, Copy)]
+enum ConstLut<'a> {
+    Byte(&'a [[BinExt; 256]]),
+    Nibble(&'a [[BinExt; 16]]),
+}
+
+impl ConstLut<'_> {
+    #[inline]
+    fn at(self, c: usize, v: u8) -> BinExt {
+        match self {
+            ConstLut::Byte(t) => t[c][v as usize],
+            ConstLut::Nibble(t) => t[2 * c][(v & 15) as usize] ^ t[2 * c + 1][(v >> 4) as usize],
+        }
+    }
+}
+
+fn analyze(rel: &Relation, calls: &[Call], instances: usize, consts: Option<(ConstLut<'_>, &[BinExt])>) -> Result<(Layout, BinExt), WiringError> {
     let columns = public_columns(calls, instances)?;
     // Members by `(lane, byte mask)`, at `lane * 256 + mask`.
     let mut by_key: Vec<Vec<(u32, bool)>> = vec![Vec::new(); LANES * 256];
@@ -507,20 +526,20 @@ fn analyze(rel: &Relation, calls: &[Call], instances: usize, consts: Option<(&[[
     let mut overflow = false;
     // The constant term of a permutation, on the worker that derived its equations.
     let constant_of = |info: &PermInfo| -> BinExt {
-        let Some((nibble_lut, eq_hi)) = consts else { return BinExt::ZERO };
+        let Some((lut, eq_hi)) = consts else { return BinExt::ZERO };
         if info.perm as usize >= instances {
             return BinExt::ZERO;
         }
         let mut acc = BinExt::ZERO;
         for (c, &v) in info.consts.iter().enumerate() {
             if v != 0 {
-                acc ^= nibble_lut[2 * c][(v & 15) as usize] ^ nibble_lut[2 * c + 1][(v >> 4) as usize];
+                acc ^= lut.at(c, v);
             }
         }
         let mut out_acc = BinExt::ZERO;
         if let Some(e) = &info.expect {
             for (c, &v) in e.iter().enumerate() {
-                out_acc ^= nibble_lut[2 * c][(v & 15) as usize] ^ nibble_lut[2 * c + 1][(v >> 4) as usize];
+                out_acc ^= lut.at(c, v);
             }
         }
         (eq_hi[info.perm as usize] * acc) ^ (eq_hi[instances + info.perm as usize] * out_acc)
@@ -846,7 +865,7 @@ fn prove_with(
     }
     let s = bind_statement(t, rel, calls, instances);
     let tab = Tables::new(&s, true);
-    let (layout, constant) = analyze(rel, calls, instances, Some((&tab.nibble_lut, &tab.eq_hi)))?;
+    let (layout, constant) = analyze(rel, calls, instances, Some((ConstLut::Byte(&tab.byte_lut), &tab.eq_hi)))?;
     let g_count = layout.families();
     let rows_hi = 2 * instances;
     let n_hi = rows_hi.trailing_zeros() as usize;
@@ -858,20 +877,25 @@ fn prove_with(
     let mut r_hi = Vec::with_capacity(n_hi);
     for _ in 0..n_hi {
         let half = x.len() / (2 * g_count);
-        let (c0, c2) = par::fold_range(
+        // Per row pair: `c0 += <x_0, u_0>`, `c2 += <x_0 + x_1, u_0 + u_1>`, each a lazily
+        // reduced dot product over the families.
+        let (c0, c2, _, _) = par::fold_range(
             half,
             256,
-            || (BinExt::ZERO, BinExt::ZERO),
-            |(mut c0, mut c2), h| {
+            || (BinExt::ZERO, BinExt::ZERO, vec![BinExt::ZERO; g_count], vec![BinExt::ZERO; g_count]),
+            |(mut c0, mut c2, mut dx, mut du), h| {
                 let (a, b) = (2 * h * g_count, (2 * h + 1) * g_count);
+                let (x0, x1) = (&x[a..a + g_count], &x[b..b + g_count]);
+                let (u0, u1) = (&u[a..a + g_count], &u[b..b + g_count]);
+                c0 ^= dot(x0, u0);
                 for g in 0..g_count {
-                    let (x0, x1, u0, u1) = (x[a + g], x[b + g], u[a + g], u[b + g]);
-                    c0 ^= x0 * u0;
-                    c2 ^= (x0 ^ x1) * (u0 ^ u1);
+                    dx[g] = x0[g] ^ x1[g];
+                    du[g] = u0[g] ^ u1[g];
                 }
-                (c0, c2)
+                c2 ^= dot(&dx, &du);
+                (c0, c2, dx, du)
             },
-            |p, q| (p.0 ^ q.0, p.1 ^ q.1),
+            |p, q| (p.0 ^ q.0, p.1 ^ q.1, p.2, p.3),
         );
         t.absorb_ext(b"wiring/hi-round", &[c0, c2]);
         let r = t.challenge_ext();
@@ -922,12 +946,13 @@ fn prove_with(
 fn fold_rows(v: &[BinExt], width: usize, r: BinExt) -> Vec<BinExt> {
     let half = v.len() / (2 * width);
     let mut out = vec![BinExt::ZERO; half * width];
-    par::for_each_chunk_mut(&mut out, 256 * width, |off, part| {
-        for (k, o) in part.iter_mut().enumerate() {
-            let idx = off + k;
-            let (h, g) = (idx / width, idx % width);
-            let (a, b) = (v[2 * h * width + g], v[(2 * h + 1) * width + g]);
-            *o = a ^ (r * (a ^ b));
+    for_each_rows_mut(&mut out, width, 256, |first, part| {
+        for (k, row) in part.chunks_exact_mut(width).enumerate() {
+            let h = first + k;
+            let (a, b) = (&v[2 * h * width..(2 * h + 1) * width], &v[(2 * h + 1) * width..(2 * h + 2) * width]);
+            for ((o, &a), &b) in row.iter_mut().zip(a).zip(b) {
+                *o = a ^ (r * (a ^ b));
+            }
         }
     });
     out
@@ -957,7 +982,7 @@ fn verify_with(
     }
     let s = bind_statement(t, rel, calls, instances);
     let tab = Tables::new(&s, false);
-    let (layout, constant) = analyze(rel, calls, instances, Some((&tab.nibble_lut, &tab.eq_hi)))?;
+    let (layout, constant) = analyze(rel, calls, instances, Some((ConstLut::Nibble(&tab.nibble_lut), &tab.eq_hi)))?;
     let n_hi = (2 * instances).trailing_zeros() as usize;
     if proof.hi_rounds.len() != n_hi || proof.family_evals.len() != layout.families() || proof.lo_rounds.len() != ROW_VARS {
         return Err(WiringError::ProofShape);
@@ -1219,6 +1244,7 @@ mod tests {
             }
         }
     }
+
 
     fn roundtrip(calls: &[Call], words: &[u64], instances: usize) -> Result<(), WiringError> {
         roundtrip_with(wots_merkle_relation(), calls, words, instances)
@@ -1535,6 +1561,62 @@ mod tests {
         assert!(i.chain);
         assert_eq!(i.copies, vec![(1, 0, 1)]);
         assert_eq!(i.masks[1], 0xFF);
+    }
+
+    /// The Keccak input states of `calls` (constant and digest segments only) and their digests.
+    fn sponge_trace(calls: &[Call]) -> (Vec<State>, Vec<[u8; DIGEST_BYTES]>) {
+        let mut states = Vec::new();
+        let mut digests: Vec<[u8; DIGEST_BYTES]> = Vec::new();
+        for call in calls {
+            let mut msg = Vec::new();
+            for seg in &call.data {
+                match seg {
+                    Seg::Const(b) => msg.extend_from_slice(b),
+                    Seg::Digest(c) => msg.extend_from_slice(&digests[*c]),
+                    Seg::Free(_) => panic!("free bytes have no value"),
+                }
+            }
+            let padded = (msg.len() / RATE + 1) * RATE;
+            let pad_at = msg.len();
+            msg.resize(padded, 0);
+            msg[pad_at] ^= 0x01;
+            msg[padded - 1] ^= 0x80;
+            let mut st: State = [0; 25];
+            for block in msg.chunks_exact(RATE) {
+                for (i, b) in block.iter().enumerate() {
+                    st[i / 8] ^= u64::from(*b) << (8 * (i % 8));
+                }
+                states.push(st);
+                keccak_f(&mut st);
+            }
+            let bytes: Vec<u8> = st.iter().flat_map(|w| w.to_le_bytes()).collect();
+            digests.push(bytes[..DIGEST_BYTES].try_into().expect("16 bytes"));
+        }
+        (states, digests)
+    }
+
+    /// A call whose message starts with the previous call's digest copies permutation `p - 1`
+    /// on bytes `0..16` only: the derivation writes those as lane copies, and the statement
+    /// proves and verifies; a forged copied byte is rejected.
+    #[test]
+    fn a_message_starting_with_the_previous_digest_proves() {
+        let mut calls = vec![
+            Call { data: vec![Seg::Const(b"abc".to_vec())], expect: None },
+            Call { data: vec![Seg::Digest(0), Seg::Const(vec![7; 20])], expect: None },
+            Call { data: vec![Seg::Digest(1), Seg::Const(vec![9; 150])], expect: None },
+        ];
+        let (states, digests) = sponge_trace(&calls);
+        calls[2].expect = Some(digests[2]);
+        let instances = total_permutations(&calls).next_power_of_two();
+        let words = table(&states, instances);
+        check_direct(&calls, &words, instances).unwrap();
+        roundtrip(&calls, &words, instances).unwrap();
+        // Permutation 1's input byte 3 is a copied digest byte: flip one of its bits.
+        let mut forged = states.clone();
+        forged[1][0] ^= 1 << 24;
+        let words = table(&forged, instances);
+        assert!(check_direct(&calls, &words, instances).is_err());
+        assert!(roundtrip(&calls, &words, instances).is_err());
     }
 
     #[test]

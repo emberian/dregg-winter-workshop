@@ -195,8 +195,10 @@ def WiringStmt.srcs (s : WiringStmt) (p c : Nat) : List (Nat × Nat) :=
   (if s.isCopy p c then [((s.byte true p c).link, (s.byte true p c).linkByte)] else []) ++
     (if s.isSponge p c then [(spongeSrcPerm s p c, c)] else [])
 
-/-- A source that is the same byte of the previous permutation's output (the `chain` term). -/
-def isChainSrc (p c : Nat) (q : Nat × Nat) : Bool := decide (0 < p) && q.1 == p - 1 && q.2 == c
+/-- A source that is the same byte of the previous permutation's output, counted in the `chain`
+    term when `allow` (else it is an ordinary copy). -/
+def isChainSrc (allow : Bool) (p c : Nat) (q : Nat × Nat) : Bool :=
+  allow && decide (0 < p) && q.1 == p - 1 && q.2 == c
 
 /-- The non-chain sources of a byte are at most one lane-aligned digest copy in `copies`. -/
 def copyOk (copies : List (Nat × Nat × Nat)) (c : Nat) : List (Nat × Nat) → Bool
@@ -204,27 +206,32 @@ def copyOk (copies : List (Nat × Nat × Nat)) (c : Nat) : List (Nat × Nat) →
   | [(q, sc)] => decide (sc < 16) && sc % 8 == c % 8 && decide ((c / 8, q, sc / 8) ∈ copies)
   | _ => false
 
-/-- What the derivation of permutation `p`'s equations checks and produces. -/
-def PermInfoOf (s : WiringStmt) (p : Nat) (info : WiringPermInfo) : Prop :=
+/-- What the derivation of permutation `p`'s equations checks and produces, with
+    previous-permutation sources in the `chain` term (`allow`) or all sources as lane copies. -/
+def PermInfoOfIn (allow : Bool) (s : WiringStmt) (p : Nat) (info : WiringPermInfo) : Prop :=
   info.perm = p ∧
   (∀ c, c < 200 → ¬(s.isConst p c = true ∧ s.isCopy p c = true)) ∧
   (∀ c, c < 200 → (info.masks (c / 8)).testBit (c % 8) = s.anchored p c) ∧
   (∀ c, c < 200 → s.anchored p c = true → ∀ j, j < 8 →
     (info.consts c).testBit j = (s.isConst p c && (s.byte true p c).bits.testBit j)) ∧
   (∀ c, c < 200 → s.anchored p c = true →
-    info.chain = (((s.srcs p c).filter (isChainSrc p c)).length % 2 == 1)) ∧
+    info.chain = (((s.srcs p c).filter (isChainSrc allow p c)).length % 2 == 1)) ∧
   ((∀ c, c < 200 → s.anchored p c = false) → info.chain = false) ∧
   (∀ c, c < 200 → s.anchored p c = true →
-    copyOk info.copies c ((s.srcs p c).filter (fun q => !isChainSrc p c q)) = true) ∧
+    copyOk info.copies c ((s.srcs p c).filter (fun q => !isChainSrc allow p c q)) = true) ∧
   info.copies.Pairwise (fun a b => a.1 ≠ b.1) ∧
   (∀ e, e ∈ info.copies → e.1 < 25 ∧ ∀ k, k < 8 → s.anchored p (8 * e.1 + k) = true ∧
-    (s.srcs p (8 * e.1 + k)).filter (fun q => !isChainSrc p (8 * e.1 + k) q) =
+    (s.srcs p (8 * e.1 + k)).filter (fun q => !isChainSrc allow p (8 * e.1 + k) q) =
       [(e.2.1, 8 * e.2.2 + k)]) ∧
   (∀ c, c < 200 → s.isRoot p c = true → c < 16) ∧
   (match info.expect with
     | none => ∀ c, c < 200 → s.isRoot p c = false
     | some e => (∀ c, c < 16 → s.isRoot p c = true) ∧
         ∀ c, c < 16 → ∀ j, j < 8 → (e c).testBit j = (s.byte false p c).bits.testBit j)
+
+/-- The derivation's checks hold in one of its two modes. -/
+def PermInfoOf (s : WiringStmt) (p : Nat) (info : WiringPermInfo) : Prop :=
+  ∃ allow, PermInfoOfIn allow s p info
 
 /-- The verifier accepts the statement with derived equations `infos`. -/
 def WiringStmtAccepted (s : WiringStmt) (infos : Nat → WiringPermInfo) : Prop :=
@@ -563,22 +570,22 @@ theorem kin_byte_eq (s : WiringStmt) (p : Nat) (info : WiringPermInfo) (tin tout
       ((s.isConst p c && (s.byte true p c).bits.testBit j) !=
         ((s.isCopy p c && tout (s.byte true p c).link (8 * (s.byte true p c).linkByte + j)) !=
           (s.isSponge p c && tout (spongeSrcPerm s p c) (8 * c + j)))) := by
-  obtain ⟨hperm, -, hmask, hconst, hchain, -, hcopy, hlanes, -, -, -⟩ := hInfo
+  obtain ⟨allow, hperm, -, hmask, hconst, hchain, -, hcopy, hlanes, -, -, -⟩ := hInfo
   have hcc : 8 * (c / 8) + c % 8 = c := by omega
   have h := hH.1 (c / 8) (by omega) (c % 8) (by omega) (by rw [hmask c hc, ha]) j hj
   rw [hcc, hperm, hconst c hc ha j hj] at h
   rw [h]
   let F : Nat × Nat → Bool := fun q => tout q.1 (8 * q.2 + j)
   have hChain : (info.chain && tout (p - 1) (8 * c + j)) =
-      xorList F ((s.srcs p c).filter (isChainSrc p c)) := by
-    rw [xorList_filter_const F (isChainSrc p c) (tout (p - 1) (8 * c + j)) (s.srcs p c), hchain c hc ha]
+      xorList F ((s.srcs p c).filter (isChainSrc allow p c)) := by
+    rw [xorList_filter_const F (isChainSrc allow p c) (tout (p - 1) (8 * c + j)) (s.srcs p c), hchain c hc ha]
     intro q _ hq
     simp only [isChainSrc, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hq
     show tout q.1 (8 * q.2 + j) = _
     rw [hq.1.2, hq.2]
-  have hCopy : copyTerm tout info.copies c j = xorList F ((s.srcs p c).filter (fun q => !isChainSrc p c q)) :=
+  have hCopy : copyTerm tout info.copies c j = xorList F ((s.srcs p c).filter (fun q => !isChainSrc allow p c q)) :=
     copyTerm_of_copyOk tout info.copies c j hlanes _ (hcopy c hc ha)
-  rw [hChain, hCopy, Bool.bne_assoc, ← xorList_filter_split F (isChainSrc p c) (s.srcs p c), srcs_xor]
+  rw [hChain, hCopy, Bool.bne_assoc, ← xorList_filter_split F (isChainSrc allow p c) (s.srcs p c), srcs_xor]
 
 theorem stmt_pub_bits (s : WiringStmt) (logRows : Nat) : WiringPubBits logRows (stmtPub s) := by
   intro r _
@@ -610,13 +617,13 @@ theorem stmt_eliminated (s : WiringStmt) (logRows : Nat) (infos : Nat → Wiring
   refine ⟨?_, ?_, ?_, ?_⟩
   · rintro ⟨hK, hC⟩
     obtain ⟨hin, hc⟩ := byte_flag_inside hK
-    exact (hInfo _ hin).2.1 _ hc ⟨hK, hC⟩
+    exact (hInfo _ hin).choose_spec.2.1 _ hc ⟨hK, hC⟩
   · intro hK
     obtain ⟨hin, hc⟩ := byte_flag_inside hK
     have hC : s.isCopy (r / 2048) ((r % 2048) / 8) = false := by
       cases h : s.isCopy (r / 2048) ((r % 2048) / 8)
       · rfl
-      · exact absurd ⟨hK, h⟩ ((hInfo _ hin).2.1 _ hc)
+      · exact absurd ⟨hK, h⟩ ((hInfo _ hin).choose_spec.2.1 _ hc)
     have e := kin_byte_eq s _ _ tin tout (hInfo _ hin) (hH _ hin) _ hc
       (by simp [WiringStmt.anchored, hK]) _ hk
     rw [hrow, e, hss, hK, hC]
@@ -626,7 +633,7 @@ theorem stmt_eliminated (s : WiringStmt) (logRows : Nat) (infos : Nat → Wiring
     have hK : s.isConst (r / 2048) ((r % 2048) / 8) = false := by
       cases h : s.isConst (r / 2048) ((r % 2048) / 8)
       · rfl
-      · exact absurd ⟨h, hC⟩ ((hInfo _ hin).2.1 _ hc)
+      · exact absurd ⟨h, hC⟩ ((hInfo _ hin).choose_spec.2.1 _ hc)
     obtain ⟨_, hb⟩ := hR _ hin _ hc hC
     have e := kin_byte_eq s _ _ tin tout (hInfo _ hin) (hH _ hin) _ hc
       (by simp [WiringStmt.anchored, hC]) _ hk
@@ -645,9 +652,9 @@ theorem stmt_eliminated (s : WiringStmt) (logRows : Nat) (infos : Nat → Wiring
     simp
   · intro hRt
     obtain ⟨hin, hc⟩ := byte_flag_inside hRt
-    obtain ⟨-, -, -, -, -, -, -, -, -, hLow, hexp⟩ := hInfo _ hin
+    obtain ⟨_, -, -, -, -, -, -, -, -, -, hLow, hexp⟩ := hInfo _ hin
     have h16 := hLow _ hc hRt
-    have hperm := (hInfo _ hin).1
+    have hperm := (hInfo _ hin).choose_spec.1
     cases he : (infos (r / 2048)).expect with
     | none =>
       rw [he] at hexp
@@ -729,7 +736,8 @@ def dupCopyInfo : WiringPermInfo :=
     copies := [(0, 0, 0), (1, 0, 0)], expect := none }
 
 theorem permInfoOf_oneCopy : PermInfoOf oneCopyStmt 0 oneCopyInfo := by
-  unfold PermInfoOf
+  refine ⟨true, ?_⟩
+  unfold PermInfoOfIn
   refine ⟨rfl, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
     by decide +kernel, ?_⟩
   show ∀ c, c < 200 → oneCopyStmt.isRoot 0 c = false
@@ -777,12 +785,14 @@ def chainInfo (p : Nat) : WiringPermInfo :=
 theorem permInfoOf_chain (p : Nat) (hp : p < 2) : PermInfoOf chainStmt p (chainInfo p) := by
   have h : p = 0 ∨ p = 1 := by omega
   rcases h with rfl | rfl
-  · unfold PermInfoOf
+  · refine ⟨true, ?_⟩
+    unfold PermInfoOfIn
     refine ⟨rfl, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
       by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
     show ∀ c, c < 200 → chainStmt.isRoot 0 c = false
     decide +kernel
-  · unfold PermInfoOf
+  · refine ⟨true, ?_⟩
+    unfold PermInfoOfIn
     refine ⟨rfl, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
       by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
     show (∀ c, c < 16 → chainStmt.isRoot 1 c = true) ∧
@@ -826,7 +836,8 @@ theorem wiringStmt_sound_on_a_chain :
   ⟨h.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2⟩
 
 theorem permInfoOf_dupCopy : PermInfoOf dupCopyStmt 0 dupCopyInfo := by
-  unfold PermInfoOf
+  refine ⟨true, ?_⟩
+  unfold PermInfoOfIn
   refine ⟨rfl, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
     by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
   show ∀ c, c < 200 → dupCopyStmt.isRoot 0 c = false
