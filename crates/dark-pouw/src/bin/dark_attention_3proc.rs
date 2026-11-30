@@ -27,8 +27,10 @@
 //!    are made by the custodians themselves, and an honest receiver's MAC terms follow its (wrong) copy.
 //! 4. **Max-free exponent**: `x = z / 16 - c` (a public constant `c`) and `w = exp(min(x, 0))` from a 2,048-bucket
 //!    quadratic spline (the verified bit-dealt spline of `vgates.rs`). The table covers `[-(B + c), B - c]` with two
-//!    buckets to spare on each side, where `B` is the public logit bound of the layer (`attention_falsifiers.rs`), so
-//!    the spline's ring never wraps for any input the bound admits. No comparison tree, no row maximum.
+//!    buckets to spare on each side, where `B = T / 2^(ZF + 4)` and `T = rho ceil(sqrt(nq nk))` is the score bound
+//!    proved in `lean/Hfhss/MaxFreeSoftmax.lean` (`score_in_table`) from public bounds `nq`, `nk` on the squared norms
+//!    of the fixed-point `q`, `k` rows and `rho >= c_i^2 + s_i^2` over the RoPE coefficients; so the spline's ring never
+//!    wraps for any input within the norm bounds. No comparison tree, no row maximum.
 //! 5. **Normalizer**: the row sum `S = sum_t w_t` is local. `1 / S` comes from the verified Newton rsqrt of
 //!    `dark_custodiand/ops.rs` squared, under the public precondition `S >= 2^-m` (`--sum-min-log2 m`).
 //! 6. **Values** `o' = w V`: `w` (`G x T`) is replicated (`G T` elements), the cross terms against the replicated `V`
@@ -45,7 +47,7 @@
 //! `q`, `k`, `v` at `2^FQ`, cos and sin at `2^FR`; rotated `q`, `k` at `2^(FQ + FR)`; `z` at `2^(2 FQ + 2 FR)` is
 //! `16 s`, so `s` is at `2^(2 FQ + 2 FR + 4)`; `w` at `2^OF`; `o'` at `2^(OF + FQ)`; `1 / S` at `2^24`; `o` at `2^24`.
 //!
-//! Usage: `dark_attention_3proc [--threads N] [--ts 64,256,1024] [--g 4] [--d 256] [--bound B] [--shift C|bound]
+//! Usage: `dark_attention_3proc [--threads N] [--ts 64,256,1024] [--g 4] [--d 256] [--shift C|bound]
 //! [--sum-min-log2 M] [--suite] [--json PATH]`. The client draws `q`, `k` of norm at most `16 max|1 + g|` with public
 //! RMSNorm gains `g` and computes the bound from them; it checks the opened `o` against an `f64` evaluation of the
 //! same max-free softmax (and reports the error against exact softmax).
@@ -117,7 +119,9 @@ struct Shape {
     d: usize,
     /// rotated dimensions (pairs `(i, i + rope / 2)`)
     rope: usize,
-    bound: f64,
+    /// public bounds on the squared norms of the fixed-point `q`, `k` rows (at `2^(2 FQ)`), before RoPE
+    nq: u64,
+    nk: u64,
     shift: f64,
     sum_min_log2: u32,
 }
@@ -126,17 +130,17 @@ impl Shape {
     fn args(&self) -> Vec<String> {
         vec![
             "--shape".into(),
-            format!("{},{},{},{},{},{},{}", self.t, self.g, self.d, self.rope, self.bound, self.shift, self.sum_min_log2),
+            format!("{},{},{},{},{},{},{},{}", self.t, self.g, self.d, self.rope, self.nq, self.nk, self.shift, self.sum_min_log2),
         ]
     }
     fn parse(s: &str) -> Result<Self, String> {
         let p: Vec<&str> = s.split(',').collect();
-        if p.len() != 7 {
+        if p.len() != 8 {
             return Err(format!("bad shape {s}"));
         }
         let u = |x: &str| x.parse::<usize>().map_err(|e| format!("shape {s}: {e}"));
         let f = |x: &str| x.parse::<f64>().map_err(|e| format!("shape {s}: {e}"));
-        Ok(Shape { t: u(p[0])?, g: u(p[1])?, d: u(p[2])?, rope: u(p[3])?, bound: f(p[4])?, shift: f(p[5])?, sum_min_log2: u(p[6])? as u32 })
+        Ok(Shape { t: u(p[0])?, g: u(p[1])?, d: u(p[2])?, rope: u(p[3])?, nq: u(p[4])? as u64, nk: u(p[5])? as u64, shift: f(p[6])?, sum_min_log2: u(p[7])? as u32 })
     }
     fn rows(&self) -> usize {
         self.t + 1
@@ -145,10 +149,39 @@ impl Shape {
     fn lw(&self) -> u32 {
         (2 * self.rows()).next_power_of_two().trailing_zeros()
     }
+    /// `rho = max(c^2 + s^2, (2^FR)^2)` over the RoPE coefficients of every position `0..=t` (`cos_sin`).
+    fn rho(&self) -> u128 {
+        let mut r = 1u128 << (2 * FR);
+        for pos in 0..=self.t {
+            for i in 0..self.rope / 2 {
+                let (c, s) = cos_sin(pos, i, self.rope);
+                r = r.max((c * c + s * s) as u128);
+            }
+        }
+        r
+    }
+    /// The proved score bound `T = rho ceil(sqrt(nq nk))`: every integer score `z` of rows within the norm bounds has
+    /// `|z| <= T` (`lean/Hfhss/MaxFreeSoftmax.lean`, `score_in_table`, with `T^2 >= rho^2 nq nk`).
+    fn bound_int(&self) -> u128 {
+        let p = self.nq as u128 * self.nk as u128;
+        let mut r = (p as f64).sqrt() as u128;
+        while r * r < p {
+            r += 1;
+        }
+        while r > 0 && (r - 1) * (r - 1) >= p {
+            r -= 1;
+        }
+        self.rho() * r
+    }
+    /// `T` in units of `s = z / 16`.
+    fn bound(&self) -> f64 {
+        self.bound_int() as f64 / 2f64.powi((ZF + 4) as i32)
+    }
     /// The exp table: 2,048 quadratic buckets, `f(x) = exp(min(x, 0))`, covering `[-(B + c), B - c]` with two buckets
     /// to spare on each side, `x_min` on a bucket boundary so the kink at 0 is one too.
     fn exp_table(&self) -> VecSplineTable {
-        let (lo, hi) = (-(self.bound + self.shift), self.bound - self.shift);
+        let b = self.bound();
+        let (lo, hi) = (-(b + self.shift), b - self.shift);
         let mut width = 1.0f64;
         loop {
             let bucket = width / 2048.0;
@@ -162,9 +195,10 @@ impl Shape {
         assert!(x_min + width >= hi + 2.0 * bucket);
         VecSplineTable::from_fn(11, 13, 2, 46, x_min, width, |x| x.min(0.0).exp())
     }
-    /// `|z / 16 - c| < (B + c)` at `2^(ZF + 4)`, with one bit of slack for the fixed-point rounding of `q`, `k`, RoPE.
+    /// `|z - C| <= T + |C| < 2^val_bits`, `C` the shift at `2^(ZF + 4)` (`score_in_table`).
     fn score_val_bits(&self) -> u32 {
-        ((self.bound + self.shift.abs()) * 2f64.powi((ZF + 4) as i32)).log2().ceil() as u32 + 1
+        let c = (self.shift.abs() * 2f64.powi((ZF + 4) as i32)).round() as u128;
+        128 - (self.bound_int() + c).leading_zeros()
     }
 }
 
@@ -414,12 +448,16 @@ fn logit_bound(a: &[f64], b: &[f64], d: usize, rope: usize) -> f64 {
     d as f64 / 16.0 * sig
 }
 
-/// Client data: gains, q, k (norm `sqrt(d)` before the gains, as after RMSNorm), v, and the computed bound.
+/// Client data: q, k (norm `sqrt(d)` before the gains, as after RMSNorm), v; the public squared-norm bounds of the
+/// fixed-point rows from the gains, `(sqrt(d) max|1 + g| 2^FQ + sqrt(d) / 2)^2` (the rounding moves each coordinate by
+/// at most 1/2); and the tight bound of `attention_falsifiers.rs` for comparison.
 struct Data {
     q: Vec<f64>,
     k: Vec<f64>,
     v: Vec<f64>,
-    bound: f64,
+    nq: u64,
+    nk: u64,
+    tight: f64,
 }
 
 fn gauss(s: &mut Stream) -> f64 {
@@ -455,8 +493,12 @@ fn draw(sh: &Shape, seed: &[u8; 32]) -> Data {
         q.extend(row(&mut s, &ga, 3.0));
     }
     let v: Vec<f64> = (0..(t + 1) * d).map(|_| (gauss(&mut s) * 2.0).clamp(-15.0, 15.0)).collect();
-    let bound = logit_bound(&ga, &gb, d, sh.rope);
-    Data { q, k, v, bound }
+    let tight = logit_bound(&ga, &gb, d, sh.rope);
+    let nb = |g: &[f64]| -> u64 {
+        let m = g.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        ((d as f64).sqrt() * m * (1u64 << FQ) as f64 + (d as f64).sqrt() / 2.0).powi(2).ceil() as u64
+    };
+    Data { q, k, v, nq: nb(&ga), nk: nb(&gb), tight }
 }
 
 fn fx(x: f64, f: u32) -> i64 {
@@ -508,6 +550,8 @@ fn reference(sh: &Shape, q: &[i64], k: &[i64], v: &[i64]) -> (Vec<f64>, Vec<f64>
 }
 
 struct Run {
+    bound_proved: f64,
+    bound_tight: f64,
     online_ms: f64,
     err_maxfree: f64,
     err_exact: f64,
@@ -524,17 +568,16 @@ fn json_num(s: &str, key: &str) -> f64 {
     s[i..e].parse().unwrap_or_else(|_| panic!("stats {key} not numeric"))
 }
 
-/// One client + three custodian processes. `sh.bound` is replaced by the bound of the drawn gains unless it is
-/// positive (a fixed public bound). `Err("CUSTODIAN_ABORT ...")` when a custodian aborts, `Err("CLIENT_MAC_REJECT")`
+/// One client + three custodian processes. The norm bounds come from the drawn gains; the shift is the proved bound
+/// when `sh.shift` is NaN. `Err("CUSTODIAN_ABORT ...")` when a custodian aborts, `Err("CLIENT_MAC_REJECT")`
 /// when the output MAC fails and MAC checks are not weakened.
 fn run(sh0: &Shape, threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<Run, String> {
     let data = draw(sh0, &urandom32());
     let mut sh = sh0.clone();
-    if sh.bound <= 0.0 {
-        sh.bound = data.bound;
-    }
+    sh.nq = data.nq;
+    sh.nk = data.nk;
     if sh.shift.is_nan() {
-        sh.shift = sh.bound;
+        sh.shift = sh.bound();
     }
     let (t, g, d) = (sh.t, sh.g, sh.d);
     let q: Vec<i64> = data.q.iter().map(|&x| fx(x, FQ)).collect();
@@ -543,9 +586,14 @@ fn run(sh0: &Shape, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
     if v.iter().any(|&x| x.unsigned_abs() >= 1u64 << (VMAX_LOG2 + FQ)) {
         return Err("client: a value exceeds 2^VMAX_LOG2".into());
     }
+    // the norm preconditions of the proved bound, on every row
+    let sqn = |x: &[i64]| x.iter().map(|&a| (a as i128 * a as i128) as u128).sum::<u128>();
+    if q.chunks(d).any(|r| sqn(r) > sh.nq as u128) || k.chunks(d).any(|r| sqn(r) > sh.nk as u128) {
+        return Err("client: a q or k row exceeds its public norm bound".into());
+    }
     let (mf, ex, min_sum, max_abs_s) = reference(&sh, &q, &k, &v);
-    if max_abs_s > sh.bound {
-        return Err(format!("client: a score {max_abs_s:.3} exceeds the bound {:.3}", sh.bound));
+    if max_abs_s > sh.bound() {
+        return Err(format!("client: a score {max_abs_s:.3} exceeds the proved bound {:.3}", sh.bound()));
     }
     if min_sum < 2f64.powi(-(sh.sum_min_log2 as i32)) {
         return Err(format!("client: row sum {min_sum:.3e} below the public 2^-{}", sh.sum_min_log2));
@@ -564,7 +612,7 @@ fn run(sh0: &Shape, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
     if mac_checked && !client_mac_ok {
         return Err("CLIENT_MAC_REJECT".into());
     }
-    Ok(Run { online_ms, err_maxfree: err(&mf), err_exact: err(&ex), min_sum, max_abs_s, client_mac_ok, custodians: stats })
+    Ok(Run { bound_proved: sh.bound(), bound_tight: data.tight, online_ms, err_maxfree: err(&mf), err_exact: err(&ex), min_sum, max_abs_s, client_mac_ok, custodians: stats })
 }
 
 /// Share `flat` 3-way to three custodian processes started with `custodian_args`, release them (`GO`) after `READY`,
@@ -794,33 +842,34 @@ fn bench_main(args: &[String]) -> Result<(), String> {
     let g: usize = arg(args, "--g").map(|s| s.parse().unwrap()).unwrap_or(4);
     let d: usize = arg(args, "--d").map(|s| s.parse().unwrap()).unwrap_or(256);
     let rope: usize = arg(args, "--rope").map(|s| s.parse().unwrap()).unwrap_or(64.min(d));
-    let bound: f64 = arg(args, "--bound").map(|s| s.parse().unwrap()).unwrap_or(0.0);
     let shift: f64 = arg(args, "--shift").map(|s| if s == "bound" { f64::NAN } else { s.parse().unwrap() }).unwrap_or(16.0);
     let m: u32 = arg(args, "--sum-min-log2").map(|s| s.parse().unwrap()).unwrap_or(3);
     let ts: Vec<usize> = arg(args, "--ts").unwrap_or_else(|| "64,256,1024".into()).split(',').map(|x| x.parse().unwrap()).collect();
-    let shape = |t: usize| Shape { t, g, d, rope, bound, shift, sum_min_log2: m };
+    let shape = |t: usize| Shape { t, g, d, rope, nq: 0, nk: 0, shift, sum_min_log2: m };
     let per = |r: &Run, key: &str| -> Vec<f64> { r.custodians.iter().map(|c| json_num(c, key)).collect() };
     let mut rows = Vec::new();
-    println!("{:>6} {:>10} {:>26} {:>9} {:>11} {:>11} {:>10} {:>9}", "T", "online ms", "decode sent/custodian (B)", "rounds", "err maxfree", "err exact", "min sum", "max |s|");
+    println!("{:>6} {:>10} {:>26} {:>9} {:>11} {:>11} {:>10} {:>9} {:>15}", "T", "online ms", "decode sent/custodian (B)", "rounds", "err maxfree", "err exact", "min sum", "max |s|", "B proved/tight");
     for &t in &ts {
         let r = run(&shape(t), threads, None, None)?;
         let (on, rd) = (per(&r, "decode_online_sent"), per(&r, "decode_rounds"));
         println!(
-            "{t:>6} {:>10.1} {:>26} {:>9} {:>11.3e} {:>11.3e} {:>10.3e} {:>9.3}",
+            "{t:>6} {:>10.1} {:>26} {:>9} {:>11.3e} {:>11.3e} {:>10.3e} {:>9.3} {:>7.2}/{:<7.2}",
             r.online_ms,
             on.iter().map(|x| format!("{x:.0}")).collect::<Vec<_>>().join(","),
             rd.iter().map(|x| format!("{x:.0}")).collect::<Vec<_>>().join(","),
             r.err_maxfree,
             r.err_exact,
             r.min_sum,
-            r.max_abs_s
+            r.max_abs_s,
+            r.bound_proved,
+            r.bound_tight
         );
         if !r.client_mac_ok || r.err_maxfree > 2e-3 {
             return Err(format!("honest run T = {t}: client MAC {}, error against the max-free reference {:.3e}", r.client_mac_ok, r.err_maxfree));
         }
         rows.push(format!(
-            "{{\"T\":{t},\"G\":{g},\"D\":{d},\"online_ms\":{:.2},\"err_maxfree\":{:.4e},\"err_exact\":{:.4e},\"min_row_sum\":{:.4e},\"max_abs_score\":{:.4},\"custodians\":[{}]}}",
-            r.online_ms, r.err_maxfree, r.err_exact, r.min_sum, r.max_abs_s, r.custodians.join(",")
+            "{{\"T\":{t},\"G\":{g},\"D\":{d},\"online_ms\":{:.2},\"err_maxfree\":{:.4e},\"err_exact\":{:.4e},\"min_row_sum\":{:.4e},\"max_abs_score\":{:.4},\"bound_proved\":{:.4},\"bound_tight\":{:.4},\"custodians\":[{}]}}",
+            r.online_ms, r.err_maxfree, r.err_exact, r.min_sum, r.max_abs_s, r.bound_proved, r.bound_tight, r.custodians.join(",")
         ));
     }
     let mut suite = Vec::new();

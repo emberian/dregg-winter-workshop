@@ -26,3 +26,4 @@ import Hfhss.ReceiverRerandomisation
 import Hfhss.LpnMask
 import Hfhss.LpnDigits
 import Hfhss.RssWeights
+import Hfhss.MaxFreeSoftmax
