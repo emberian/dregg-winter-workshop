@@ -215,6 +215,42 @@ theorem crtCheck_sound [DecidableEq F] (pc : List (F × K m)) (N : Nat) (h : crt
   have := chkLoop_sound m pc N 0 h' d hd
   rwa [Nat.zero_add] at this
 
+/-! ## The check in chunks
+
+The kernel keeps what one declaration evaluates, so a long `chkLoop` is checked as chunks of `n`
+degrees, each its own declaration, starting from the state at degree `n k`. -/
+
+/-- `X^d` by `d` multiplications by `X` (`K.mulX`, linear in the degree), the cheap form of the
+target a chunk starts from. -/
+def iterMulX : Nat → K m
+  | 0 => one
+  | d + 1 => K.mulX m (iterMulX d)
+
+theorem npow_X_eq_iterMulX : ∀ d, npow (K.X m) d = iterMulX m d
+  | 0 => rfl
+  | d + 1 => by rw [npow, K.X_mul, npow_X_eq_iterMulX d, iterMulX]
+
+/-- If every chunk `k < c` of `n` degrees passes, the columns reproduce `X^d` for `d < n c`. -/
+theorem chunks_sound [DecidableEq F] (pc : List (F × K m)) (n c : Nat)
+    (h : ∀ k, k < c → chkLoop m n (stAt m pc (n * k)) (npow (K.X m) (n * k)) = true) :
+    ∀ d, d < n * c → lin m pc (fun x => npow x d) = npow (K.X m) d := by
+  intro d hd
+  have hn : 0 < n := Nat.pos_of_ne_zero fun h0 => by rw [h0, Nat.zero_mul] at hd; exact absurd hd (Nat.not_lt_zero d)
+  have hk : d / n < c := (Nat.div_lt_iff_lt_mul hn).2 (by rw [Nat.mul_comm]; exact hd)
+  have := chkLoop_sound m pc n (n * (d / n)) (h (d / n) hk) (d % n) (Nat.mod_lt d hn)
+  rwa [Nat.div_add_mod] at this
+
+/-- `circ_eq_mul` from chunk certificates instead of one `crtCheck`. -/
+theorem circ_eq_mul_of_chunks [DecidableEq F] (pc : List (F × K m)) (n c : Nat)
+    (h : ∀ k, k < c → chkLoop m n (stAt m pc (n * k)) (npow (K.X m) (n * k)) = true)
+    (a b : List F) (hb : b ≠ []) (hab : a.length + b.length ≤ n * c + 1) :
+    lin m pc (fun x => mul (peval x a) (peval x b)) = mul (red m (Pol.mk a)) (red m (Pol.mk b)) := by
+  have hf : (fun x : F => mul (peval x a) (peval x b)) = fun x => peval x (pmul a b) :=
+    funext fun x => (peval_pmul x a b).symm
+  have hlen := length_pmul_le a b hb
+  rw [hf, lin_peval_eq_red m pc (n * c) (chunks_sound m pc n c h) (pmul a b) (by omega), ← red_mul]
+  rfl
+
 /-- **The circuit is the product.** If `crtCheck m pc N` holds, then for all `a, b` with
 `a.length + b.length ≤ N + 1` (so `a b` has at most `N` coefficients),
 `sum_s (a(x_s) b(x_s)) • col_s` is the product of their classes in `K m`. -/
