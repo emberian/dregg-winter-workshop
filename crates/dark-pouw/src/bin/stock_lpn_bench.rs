@@ -11,7 +11,8 @@
 //!   ([`DigitWeight`], `lpn_digits`): one mask and one upload, twice the columns for the miner and the corrections.
 //!
 //! The custodian-side online rotation of the activation shares (each custodian on its own `Fp61` share, no
-//! communication) is timed separately as `rotate_3custodians`. In the field it is the unnormalized `x -> x D H`
+//! communication) is timed separately as `rotate_3custodians`, the sum of the three custodians' times, each over its
+//! rows in parallel. In the field it is the unnormalized `x -> x D H`
 //! ([`signed_fwht_fp61`]); the `1 / sqrt(1024) = 2^-5` of the orthonormal `R` folds into the static scale of the
 //! following `int8` conversion, a shift. Not timed (common to every encoding): the
 //! conversion of the rotated `Fp61` activation shares to `int8` shares modulo `M31` (a truncation and a range
@@ -28,7 +29,7 @@ use dark_pouw::lpn_digits::{digit_abs_max, DigitWeight};
 use dark_pouw::lpn_mask::{
     miner_product, reconstruct, share_input, LpnCustodian, LpnParams, LpnPublic, LpnSettleKey, LpnWeightHint,
 };
-use dark_pouw::par::{num_threads, par_map, set_num_threads};
+use dark_pouw::par::{num_threads, par_chunks_mut, par_map, set_num_threads};
 use dark_pouw::xof::SeedSource;
 use hfhss_benches::qwen35_bridge::SafetensorsShard;
 use hfhss_benches::P61;
@@ -182,11 +183,11 @@ fn time_rotation(t: usize, k: usize, signs: &[i8], st: &mut Stages) {
         })
         .collect();
     let signs_row: Vec<i8> = signs.to_vec();
+    // Each custodian is its own machine with the bench's thread count; its rows are independent, so they run in
+    // parallel, as the GEMMs do. The three custodians are timed one after another and summed.
     let t0 = Instant::now();
     for sh in shares.iter_mut() {
-        for row in sh.chunks_exact_mut(k) {
-            signed_fwht_fp61(row, &signs_row, HADAMARD_BLOCK);
-        }
+        par_chunks_mut(sh, k, |_, row| signed_fwht_fp61(row, &signs_row, HADAMARD_BLOCK));
         std::hint::black_box(&*sh);
     }
     st.add("rotate_3custodians", ms(t0));
