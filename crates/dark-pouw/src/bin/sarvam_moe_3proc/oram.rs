@@ -29,7 +29,8 @@
 //! products (`bonsai27b_full_layer0_3proc/rss.rs`) under one `RssBatch` Freivalds check each; selection and scatter
 //! are Beaver products with `sel`. After `s` accesses the epoch ends and the next access reshuffles.
 
-use super::moe::{split_gu, swiglu, weigh, AccessReport, Bounds, ExpertAccess, Routing, Tables};
+use super::moe::{open_all_fp, split_gu_fp, swiglu_fp, weigh_fp, AccessReport, Bounds, ExpertAccess, Routing, Tables};
+use super::mpc::ring::{Aw, Fp61};
 use super::mpc::rss::{RssBatch, RssWeight};
 use super::mpc::{Au, Party};
 use super::net::*;
@@ -253,11 +254,19 @@ impl Oram {
     }
 }
 
-impl ExpertAccess for Oram {
+impl ExpertAccess<Fp61> for Oram {
     fn name(&self) -> &'static str {
         "oram"
     }
-    fn routed(&mut self, p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, r: &Routing, t: usize) -> (Au, AccessReport) {
+    fn routed(&mut self, p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Aw<Fp61>, r: &Routing<Fp61>, t: usize) -> (Aw<Fp61>, AccessReport) {
+        let (y, rep) = self.routed_fp(p, seeds, tabs, w, b, &x.to_au(), &r.o.to_au(), &r.g.to_au(), t);
+        (y.into(), rep)
+    }
+}
+
+impl Oram {
+    #[allow(clippy::too_many_arguments)]
+    fn routed_fp(&mut self, p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, ro: &Au, rg: &Au, t: usize) -> (Au, AccessReport) {
         let sh = w.sh;
         let (d, f, e, k) = (sh.d, sh.f, sh.e, sh.k);
         assert!(k <= self.s, "oram: the shelter must hold one token's k accesses");
@@ -273,7 +282,7 @@ impl ExpertAccess for Oram {
             let ep = self.epoch.as_mut().unwrap();
             let n = ep.n;
             // O rows of this token, padded to n columns (dummy ids are never selected)
-            let o = r.o.range(ti * k * e..(ti + 1) * k * e);
+            let o = ro.range(ti * k * e..(ti + 1) * k * e);
             let pad = |src: &[u64]| -> Vec<u64> { (0..k * n).map(|q| if q % n < e { src[(q / n) * e + q % n] } else { 0 }).collect() };
             let opad = Au { v: pad(&o.v), m: pad(&o.m) };
             // membership M over the shelter, then in_i and pi(e_i) in one product call
@@ -297,7 +306,7 @@ impl ExpertAccess for Oram {
             let pd = ep.pos.gather(&dum);
             let delta = Au { v: pd.v.iter().zip(&pie.v).map(|(&a, &b)| fp61_sub(a, b)).collect(), m: pd.m.iter().zip(&pie.m).map(|(&a, &b)| fp61_sub(a, b)).collect() };
             let tgt = pie.add(&p.mul(&inn, &delta));
-            let opened = super::moe::open_all(p, &tgt);
+            let opened = open_all_fp(p, &tgt);
             for &j in &opened {
                 assert!((j as usize) < n && !ep.opened.contains(&(j as usize)), "custodian {}: ORAM opened position {j} twice or out of range", p.id);
                 ep.opened.push(j as usize);
@@ -347,9 +356,9 @@ impl ExpertAccess for Oram {
             let gp = p.mul_map(&lhs, &sel, &map);
             let z = gp.lin(|v| (0..k).flat_map(|i| (0..2 * f).map(move |c| (0..nq).fold(0u64, |a, qi| fp61_add(a, v[(i * nq + qi) * 2 * f + c])))).collect());
             p.stage("oram_swiglu");
-            let (gate, up) = split_gu(&z, k, f);
-            let act = swiglu(p, tabs, b, &gate, &up);
-            let hw = weigh(p, b, &act, &r.g.range(ti * k..(ti + 1) * k), f); // k x f
+            let (gate, up) = split_gu_fp(&z, k, f);
+            let act = swiglu_fp(p, tabs, b, &gate, &up);
+            let hw = weigh_fp(p, b, &act, &rg.range(ti * k..(ti + 1) * k), f); // k x f
             // H_q = sum_i sel_(i,q) hw_i, then D = sum_q W_down_q H_q
             p.stage("oram_down");
             let mut lhs = Au::default();

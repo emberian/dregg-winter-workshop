@@ -13,7 +13,13 @@
 //! batch's expert union). The client sees only the opened output and its MAC.
 //!
 //! Usage: `sarvam_moe_3proc [--strategy leaky,dense,dlsn,union] [--t N] [--shape d,f,e,k,fs] [--wseed S]
-//! [--sarvam DIR --layer L] [--x-file PATH] [--threads N] [--json PATH] [--tamper CLASS@ID] [--weaken W]`.
+//! [--sarvam DIR --layer L] [--x-file PATH] [--threads N] [--json PATH] [--tamper CLASS@ID] [--weaken W]
+//! [--trunc-bits]`.
+//!
+//! Wire ring: by default every value lives in two planes, `Z_M = F_p61 x F_m61` (`M = p61 m61`), with the pair-seeded
+//! truncation `trunc_rns` and the two-plane spline (`sarvam_moe_3proc/planes.rs`). `--trunc-bits` runs the one-plane
+//! `Fp61` path with the bit-dealt truncation and spline (the construction before the two-plane port). `pir` and `oram`
+//! have no two-plane construction and refuse to run without `--trunc-bits`.
 //! Without `--sarvam` the weights are synthetic (`--shape`, default `256,64,16,4,64`). `--x-file`: `t x d` little-endian
 //! `f32` inputs (the post-attention RMSNorm output); default: Gaussian with standard deviation 0.5.
 
@@ -39,14 +45,19 @@ mod moe;
 mod oram;
 #[path = "sarvam_moe_3proc/pir.rs"]
 mod pir;
+#[path = "sarvam_moe_3proc/planes.rs"]
+mod planes;
 #[path = "sarvam_moe_3proc/reference.rs"]
 mod reference;
+#[path = "sarvam_moe_3proc/rep_r.rs"]
+mod rep_r;
 #[path = "sarvam_moe_3proc/weights.rs"]
 mod weights;
 
-use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub};
 use moe::{moe_forward, Bounds, ExpertAccess, Tables, FX, FY};
-use mpc::{fp_from_i128, fp_signed, Party};
+use mpc::ring::{Aw, Fp61, Ring, Zm};
+use mpc::Party;
+use planes::{ri, MoeRing};
 use net::*;
 use rep::RepSeeds;
 use std::os::unix::net::UnixListener;
@@ -66,20 +77,34 @@ fn arg(args: &[String], k: &str) -> Option<String> {
     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
 }
 
-pub fn strategy(name: &str) -> Result<Box<dyn ExpertAccess>, String> {
+/// The strategy `name` in ring `R`; `pir` and `oram` only at `Fp61` ([`MoeRing::fp61_only_strategy`]).
+pub fn strategy<R: MoeRing>(name: &str) -> Result<Box<dyn ExpertAccess<R>>, String> {
     Ok(match name {
         "stub" => Box::new(moe::Stub),
         "leaky" => Box::new(moe::Leaky),
         "dense" => Box::new(moe::Dense),
         "dlsn" => Box::new(moe::Dlsn { cols: None }),
         "union" => Box::new(moe::Union),
+        o if o == "pir" || o == "oram" || o.starts_with("oram:") => return R::fp61_only_strategy(o),
+        _ => return Err(format!("unknown strategy {name} (leaky, dense, dlsn, union, pir, oram[:s])")),
+    })
+}
+
+/// `pir` and `oram` at `Fp61`.
+pub fn fp61_strategy(name: &str) -> Result<Box<dyn ExpertAccess<Fp61>>, String> {
+    Ok(match name {
         "pir" => Box::new(moe::PirExperts::new(urandom32())),
         o if o == "oram" || o.starts_with("oram:") => {
             let s = o.strip_prefix("oram:").map(|v| v.parse::<usize>().map_err(|_| format!("bad shelter size in {o}"))).transpose()?;
             Box::new(oram::Oram::new(s.unwrap_or(16)))
         }
-        _ => return Err(format!("unknown strategy {name} (leaky, dense, dlsn, union, pir, oram[:s])")),
+        _ => return Err(format!("{name} is not an Fp61-only strategy")),
     })
+}
+
+/// `--trunc-bits`: the bit-dealt truncation and spline over `Fp61` (today's path); default: two planes.
+fn trunc_bits(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--trunc-bits")
 }
 
 /// The public weights a run uses, from the same arguments in the client and every custodian.
@@ -113,6 +138,9 @@ fn weight_args(args: &[String]) -> Vec<String> {
             out.push(v);
         }
     }
+    if trunc_bits(args) {
+        out.push("--trunc-bits".into());
+    }
     out
 }
 
@@ -128,15 +156,23 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         dark_pouw::par::set_num_threads(threads);
         return pir_custodian(args, id, &dir, threads, &spec);
     }
+    if trunc_bits(args) {
+        custodian_run::<Fp61>(args, id, &dir, threads)
+    } else {
+        custodian_run::<Zm>(args, id, &dir, threads)
+    }
+}
+
+fn custodian_run<R: MoeRing>(args: &[String], id: usize, dir: &Path, threads: usize) -> Result<(), String> {
     let t: usize = arg(args, "--t").ok_or("--t missing")?.parse().map_err(|_| "bad --t")?;
-    let mut access = strategy(&arg(args, "--strategy").ok_or("--strategy missing")?)?;
+    let mut access = strategy::<R>(&arg(args, "--strategy").ok_or("--strategy missing")?)?;
     dark_pouw::par::set_num_threads(threads);
     let t_load = Instant::now();
     let w = load_weights(args)?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
     let b = bounds(args)?;
     let tabs = Tables::new(&b);
-    let mut net = Mesh::start(id, &dir, false).map_err(|e| format!("mesh: {e}"))?;
+    let mut net = Mesh::start(id, dir, false).map_err(|e| format!("mesh: {e}"))?;
     let (mut pair, mut rpair) = ([[0u8; 32]; 3], [[0u8; 32]; 3]);
     for j in 0..3 {
         if j == id {
@@ -163,7 +199,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             _ => return Err(format!("unknown --weaken {wk}")),
         }
     }
-    let inp = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
+    let inp = R::dec(&p.net.client.recv().map_err(|e| e.to_string())?);
     if inp.len() != t * w.sh.d {
         return Err(format!("input share has {} elements, expected {}", inp.len(), t * w.sh.d));
     }
@@ -173,15 +209,15 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     }
     let t_on = Instant::now();
     p.net.set_stage("input");
-    let x = p.auth3(&inp);
+    let x: Aw<R> = p.auth3_r(&inp);
     let (y, rep) = moe_forward(&mut p, &mut seeds, &tabs, &w, &b, access.as_mut(), &x, t);
     p.stage("output_check");
     let mut yv = y.v.clone();
     if p.fire("output") {
-        yv[0] = fp61_add(yv[0], 1 << FY);
+        yv[0] = R::add(yv[0], ri::<R>(1 << FY));
     }
-    p.open_to_client("y", FY, &yv);
-    p.send_output_macs(&y);
+    p.open_to_client_r::<R>("y", FY, &yv);
+    p.send_output_macs_r(&y);
     let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
     p.net.set_stage("done");
     let stages: Vec<String> = p
@@ -193,8 +229,11 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let tot = |f: &dyn Fn(&net::StageStat) -> u64| -> u64 { p.net.stats.iter().map(|(_, s)| f(s)).sum() };
     let opened: Vec<String> = rep.opened_experts.iter().map(|v| format!("{v:?}")).collect();
     let json = format!(
-        "{{\"id\":{id},\"threads\":{threads},\"strategy\":\"{}\",\"load_ms\":{load_ms:.1},\"online_ms\":{online_ms:.2},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{},\"spline_gates\":{},\"freivalds_checked\":{},\"opened_experts\":[{}],\"tamper\":{:?},\"tamper_fired\":{},\"stages\":{{{}}}}}",
+        "{{\"id\":{id},\"ring\":\"{}\",\"threads\":{threads},\"strategy\":\"{}\",\"rns_truncated\":{},\"rns_stat_dist\":{:.4e},\"load_ms\":{load_ms:.1},\"online_ms\":{online_ms:.2},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{},\"spline_gates\":{},\"freivalds_checked\":{},\"opened_experts\":[{}],\"tamper\":{:?},\"tamper_fired\":{},\"stages\":{{{}}}}}",
+        R::PATH,
         access.name(),
+        p.rns_truncated,
+        p.rns_stat_dist,
         tot(&|s| s.online_sent),
         tot(&|s| s.offline_sent),
         tot(&|s| s.rounds),
@@ -289,9 +328,9 @@ fn pir_bench(args: &[String], spec: &str) -> Result<(), String> {
     let (n, width, l) = parse3(spec)?;
     let mut st = Stream::new(&urandom32(), "pir/client-idx", 0);
     let idx: Vec<i64> = (0..l).map(|_| st.below(1u64 << n) as i64).collect();
-    let out = run_procs(&["--pir-bench".to_string(), spec.to_string()], &idx, l * width, threads, None, None)?;
+    let out = run_procs::<Fp61>(&["--pir-bench".to_string(), spec.to_string()], &idx, l * width, threads, None, None)?;
     let table = pir_table(n, width);
-    let want: Vec<u64> = idx.iter().flat_map(|&i| table[i as usize * width..(i as usize + 1) * width].iter().map(|&v| fp_from_i128(v as i128))).collect();
+    let want: Vec<i128> = idx.iter().flat_map(|&i| table[i as usize * width..(i as usize + 1) * width].iter().map(|&v| v as i128)).collect();
     let exact = out.y == want;
     println!("pir n={n} width={width} L={l}: rows exact {exact}, client MAC {}, wall {:.1} ms", if out.mac_ok { "ok" } else { "FAIL" }, out.wall_ms);
     for s in &out.stats {
@@ -310,45 +349,53 @@ fn pir_bench(args: &[String], spec: &str) -> Result<(), String> {
 // Client
 // ---------------------------------------------------------------------------------------------------------------
 
-fn client_delta(macs: &[Vec<u8>]) -> Option<u64> {
-    let parts: Vec<(u64, u64)> = macs.iter().map(|m| (u64::from_le_bytes(m[4..12].try_into().unwrap()), u64::from_le_bytes(m[12..20].try_into().unwrap()))).collect();
-    let mut delta = 0u64;
+/// The MAC key from the custodians' `MACS` messages (each sends `Delta_{id+1}`, `Delta_{id+2}`, every plane): every key
+/// part must arrive identically from both custodians that hold it.
+fn client_delta<R: Ring>(macs: &[Vec<u8>]) -> Option<R::E> {
+    let b = R::BYTES;
+    if macs.iter().any(|m| m.len() < 4 + 2 * b) {
+        return None;
+    }
+    let parts: Vec<(R::E, R::E)> = macs.iter().map(|m| (R::dec(&m[4..4 + b])[0], R::dec(&m[4 + b..4 + 2 * b])[0])).collect();
+    let mut delta = R::zero();
     for j in 0..3 {
         let (from1, from2) = (parts[(j + 1) % 3].1, parts[(j + 2) % 3].0);
         if from1 != from2 {
             return None;
         }
-        delta = fp61_add(delta, from1);
+        delta = R::add(delta, from1);
     }
     Some(delta)
 }
 
-fn client_mac_check(y: &[u64], macs: &[Vec<u8>]) -> bool {
-    let Some(delta) = client_delta(macs) else { return false };
-    let shares: Vec<Vec<u64>> = macs.iter().map(|m| dec_u64(&m[20..])).collect();
+/// `sum_p m_p = Delta y` for every output element, in every plane.
+fn client_mac_check<R: Ring>(y: &[R::E], macs: &[Vec<u8>]) -> bool {
+    let Some(delta) = client_delta::<R>(macs) else { return false };
+    let shares: Vec<Vec<R::E>> = macs.iter().map(|m| R::dec(&m[4 + 2 * R::BYTES..])).collect();
     if shares.iter().any(|s| s.len() != y.len()) {
         return false;
     }
-    (0..y.len()).all(|i| fp61_add(fp61_add(shares[0][i], shares[1][i]), shares[2][i]) == fp61_mul(delta, y[i]))
+    (0..y.len()).all(|i| R::add(R::add(shares[0][i], shares[1][i]), shares[2][i]) == R::mul(delta, y[i]))
 }
 
 struct Outcome {
-    y: Vec<u64>,
+    /// the opened output, as integers (centered lift; CRT at `Zm`)
+    y: Vec<i128>,
     mac_ok: bool,
     stats: Vec<String>,
     wall_ms: f64,
 }
 
 /// Spawn three custodians, send each an additive share of `x`, collect the opened output, its MACs and the stats.
-fn run_procs(cargs: &[String], x: &[i64], out_len: usize, threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<Outcome, String> {
+fn run_procs<R: MoeRing>(cargs: &[String], x: &[i64], out_len: usize, threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<Outcome, String> {
     let mut s0 = Stream::new(&urandom32(), "client/share0", 0);
     let mut s1 = Stream::new(&urandom32(), "client/share1", 0);
-    let mut shares: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::with_capacity(x.len()));
+    let mut shares: [Vec<R::E>; 3] = std::array::from_fn(|_| Vec::with_capacity(x.len()));
     for &v in x {
-        let (a, b) = (s0.fp(), s1.fp());
+        let (a, b) = (R::rand(&mut s0), R::rand(&mut s1));
         shares[0].push(a);
         shares[1].push(b);
-        shares[2].push(fp61_sub(fp61_sub(fp_from_i128(v as i128), a), b));
+        shares[2].push(R::sub(R::sub(ri::<R>(v as i128), a), b));
     }
     let dir = std::env::temp_dir().join(format!("moe3p-{}-{}", std::process::id(), urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
     std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
@@ -406,7 +453,7 @@ fn run_procs(cargs: &[String], x: &[i64], out_len: usize, threads: usize, tamper
     }
     let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
     for (i, l) in links.iter_mut().enumerate() {
-        if let Err(e) = l.send(&enc_u64(&shares[i])) {
+        if let Err(e) = l.send(&R::enc(&shares[i])) {
             return Err(abort(&mut children, format!("input send: {e}")));
         }
     }
@@ -428,15 +475,15 @@ fn run_procs(cargs: &[String], x: &[i64], out_len: usize, threads: usize, tamper
         Ok(m) => m,
         Err(e) => return Err(abort(&mut children, format!("output: {e}"))),
     };
-    let mut y = vec![0u64; out_len];
+    let mut y = vec![R::zero(); out_len];
     for m in &outs {
         let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
-        let sv = dec_u64(&m[8 + tl..]);
+        let sv = R::dec(&m[8 + tl..]);
         if sv.len() != out_len {
             return Err(abort(&mut children, format!("output share has {} elements, expected {out_len}", sv.len())));
         }
         for (acc, v) in y.iter_mut().zip(sv) {
-            *acc = fp61_add(*acc, v);
+            *acc = R::add(*acc, v);
         }
     }
     let macs = match recv_all(&mut links) {
@@ -444,7 +491,7 @@ fn run_procs(cargs: &[String], x: &[i64], out_len: usize, threads: usize, tamper
         Ok(_) => return Err(abort(&mut children, "expected MACS".into())),
         Err(e) => return Err(abort(&mut children, format!("MACS: {e}"))),
     };
-    let mac_ok = client_mac_check(&y, &macs);
+    let mac_ok = client_mac_check::<R>(&y, &macs);
     let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
     let stats = match recv_all(&mut links) {
         Ok(m) if m.iter().all(|x| x.starts_with(b"STATS")) => m.iter().map(|x| String::from_utf8_lossy(&x[5..]).to_string()).collect(),
@@ -459,7 +506,7 @@ fn run_procs(cargs: &[String], x: &[i64], out_len: usize, threads: usize, tamper
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
-    Ok(Outcome { y, mac_ok, stats, wall_ms })
+    Ok(Outcome { y: y.into_iter().map(R::signed).collect(), mac_ok, stats, wall_ms })
 }
 
 fn gauss(s: &mut Stream) -> f64 {
@@ -506,7 +553,8 @@ fn bench_main(args: &[String]) -> Result<(), String> {
     eprintln!("weights loaded in {:.1} s", t_load.elapsed().as_secs_f64());
     let sh = w.sh;
     let x = inputs(args, t, sh.d)?;
-    let r = reference::reference(&w, &x, t, &Tables::new(&bounds(args)?));
+    let tu = if trunc_bits(args) { Fp61::TRUNC_ULPS } else { Zm::TRUNC_ULPS };
+    let r = reference::reference(&w, &x, t, &Tables::new(&bounds(args)?), tu);
     eprintln!(
         "reference: max |logit| {:.3}, |gate| {:.3}, |up| {:.3}, |act| {:.3}, |y| {:.3}; min routing sum {:.4}; min top-k gap {:.2e}",
         r.maxima[0], r.maxima[1], r.maxima[2], r.maxima[3], r.maxima[4], r.min_sum, r.gap.iter().cloned().fold(f64::INFINITY, f64::min)
@@ -535,11 +583,17 @@ fn bench_main(args: &[String]) -> Result<(), String> {
     let bias_spread = w.bias.iter().max().unwrap() - w.bias.iter().min().unwrap();
     drop(w); // the custodians load their own copy; the client keeps only the reference
     let mut rows = Vec::new();
+    let two = !trunc_bits(args);
     for name in names.split(',').filter(|n| *n != "none") {
-        strategy(name)?;
+        if two {
+            strategy::<Zm>(name)?;
+        } else {
+            strategy::<Fp61>(name)?;
+        }
         let mut cargs = weight_args(args);
         cargs.extend(["--t".into(), t.to_string(), "--strategy".into(), name.to_string()]);
-        let out = match run_procs(&cargs, &x, t * sh.d, threads, tamper, weaken.as_deref()) {
+        let run = if two { run_procs::<Zm> } else { run_procs::<Fp61> };
+        let out = match run(&cargs, &x, t * sh.d, threads, tamper, weaken.as_deref()) {
             Ok(o) => o,
             Err(e) => {
                 println!("{name}: {e}");
@@ -547,7 +601,7 @@ fn bench_main(args: &[String]) -> Result<(), String> {
                 continue;
             }
         };
-        let yf: Vec<f64> = out.y.iter().map(|&v| fp_signed(v) as f64 / (1u64 << FY) as f64).collect();
+        let yf: Vec<f64> = out.y.iter().map(|&v| v as f64 / (1u64 << FY) as f64).collect();
         let err = yf.iter().zip(&r.y).map(|(a, b)| (a - b).abs()).fold(0f64, f64::max);
         let ratio = yf.iter().zip(&r.y).zip(&r.err).map(|((a, b), e)| (a - b).abs() / e).fold(0f64, f64::max);
         let scale = r.y.iter().map(|v| v.abs()).fold(0f64, f64::max);
@@ -558,7 +612,7 @@ fn bench_main(args: &[String]) -> Result<(), String> {
             let rounds = json_num(s, "rounds");
             println!("        custodian {}: online {ms:.1} ms, sent {:.3} MB, rounds {rounds:.0}", json_num(s, "id"), sent / 1e6);
         }
-        rows.push(format!("{{\"strategy\":\"{name}\",\"t\":{t},\"max_abs_err\":{err:.4e},\"max_abs_ref\":{scale:.4},\"err_over_bound\":{ratio:.4},\"client_mac_ok\":{},\"wall_ms\":{:.2},\"custodians\":[{}]}}", out.mac_ok, out.wall_ms, out.stats.join(",")));
+        rows.push(format!("{{\"strategy\":\"{name}\",\"ring\":\"{}\",\"t\":{t},\"max_abs_err\":{err:.4e},\"max_abs_ref\":{scale:.4},\"err_over_bound\":{ratio:.4},\"client_mac_ok\":{},\"wall_ms\":{:.2},\"custodians\":[{}]}}", if two { "zm" } else { "fp61" }, out.mac_ok, out.wall_ms, out.stats.join(",")));
     }
     if let Some(path) = arg(args, "--json") {
         let sel: Vec<String> = r.sel.iter().map(|s| format!("{s:?}")).collect();

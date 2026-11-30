@@ -1,7 +1,9 @@
 //! Three custodians in threads over a temp-dir socket mesh (the real `Party`, real gates and checks).
 
 use super::*;
-use mpc::Au;
+use dark_nonlin::field61::fp61_add;
+use mpc::ring::Arith;
+use mpc::{fp_from_i128, fp_signed};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// Run `f` as custodians 0, 1, 2; `Err` for a custodian that panicked (an abort).
@@ -36,10 +38,16 @@ fn open(per: &[Result<Vec<u64>, String>]) -> Vec<u64> {
     (0..ok[0].len()).map(|i| fp61_add(fp61_add(ok[0][i], ok[1][i]), ok[2][i])).collect()
 }
 
-/// Custodian 0 holds the values, the others zero; authenticated by `auth3`.
-fn input(p: &mut Party, id: usize, vals: &[i64]) -> Au {
-    let sh: Vec<u64> = vals.iter().map(|&v| if id == 0 { fp_from_i128(v as i128) } else { 0 }).collect();
-    p.auth3(&sh)
+/// Sum of the custodians' value shares in ring `R`, as integers (all must have succeeded).
+fn open_r<R: MoeRing>(per: &[Result<Vec<R::E>, String>]) -> Vec<i128> {
+    let ok: Vec<&Vec<R::E>> = per.iter().map(|r| r.as_ref().expect("a custodian aborted")).collect();
+    (0..ok[0].len()).map(|i| R::signed(R::add(R::add(ok[0][i], ok[1][i]), ok[2][i]))).collect()
+}
+
+/// Custodian 0 holds the values, the others zero; authenticated by `auth3` in ring `R`.
+fn input<R: MoeRing>(p: &mut Party, id: usize, vals: &[i64]) -> Aw<R> {
+    let sh: Vec<R::E> = vals.iter().map(|&v| if id == 0 { ri::<R>(v as i128) } else { R::zero() }).collect();
+    p.auth3_r(&sh)
 }
 
 #[test]
@@ -53,8 +61,7 @@ fn int_table_reads_exact_values_in_both_window_cases() {
     }
 }
 
-#[test]
-fn greater_is_exact_on_ties_neighbours_and_far_pairs() {
+fn greater_exact_on_ties_neighbours_and_far_pairs<R: MoeRing>() {
     // a beats b iff a > b, or a == b and a wins ties
     let pairs: Vec<(i64, i64, bool)> = vec![
         (0, 0, true),
@@ -76,30 +83,46 @@ fn greater_is_exact_on_ties_neighbours_and_far_pairs() {
         (511, 512, true),
         (512, 511, false),
         (2000, 2001, true),
+        // the middle band's edges under trunc_rns: delta = -2045, -2047, 2047, 2045
+        (0, 1023, true),
+        (0, 1023, false),
+        (1023, 0, true),
+        (1023, 0, false),
     ];
-    let want: Vec<u64> = pairs.iter().map(|&(a, b, w)| (a > b || (a == b && w)) as u64).collect();
+    let want: Vec<i128> = pairs.iter().map(|&(a, b, w)| (a > b || (a == b && w)) as i128).collect();
     let pp = pairs.clone();
-    let per = run3("greater", move |id, p, _| {
+    let per = run3(&format!("greater-{}", R::PATH), move |id, p, _| {
         let tabs = gates::CmpTables::new();
-        let a = input(p, id, &pp.iter().map(|x| x.0).collect::<Vec<_>>());
-        let b = input(p, id, &pp.iter().map(|x| x.1).collect::<Vec<_>>());
+        let a = input::<R>(p, id, &pp.iter().map(|x| x.0).collect::<Vec<_>>());
+        let b = input::<R>(p, id, &pp.iter().map(|x| x.1).collect::<Vec<_>>());
         let w: Vec<bool> = pp.iter().map(|x| x.2).collect();
         let r = gates::greater(p, &tabs, &a, &b, &w);
         p.flush();
         r.v
     });
-    assert_eq!(open(&per), want);
+    assert_eq!(open_r::<R>(&per), want);
 }
 
 #[test]
-fn topk_tournament_selects_the_cleartext_top_k_with_ties_to_the_lower_index() {
+fn greater_is_exact_on_ties_neighbours_and_far_pairs() {
+    greater_exact_on_ties_neighbours_and_far_pairs::<Fp61>();
+}
+
+/// The same pairs through `trunc_rns` and `spline_v2`, including the middle-band edges `|delta| = 2045, 2047` beyond the
+/// bit-dealt argument's bound (`a - b = -+1023`).
+#[test]
+fn greater_is_exact_in_two_planes_on_ties_neighbours_and_far_pairs() {
+    greater_exact_on_ties_neighbours_and_far_pairs::<Zm>();
+}
+
+fn topk_selects_the_cleartext_top_k<R: MoeRing>() {
     let (t, e, k) = (3usize, 7usize, 3usize);
     let scores: Vec<i64> = vec![
         5, 9, 9, 1, 9, 0, 2, // ties at the top: 1, 2, 4
         -3, 100, 50, 50, 7, 100, -1, // 1, 6 then 2 before 3
         0, 0, 0, 0, 0, 0, 0, // all tied: 0, 1, 2
     ];
-    let mut want = vec![0u64; t * k * e];
+    let mut want = vec![0i128; t * k * e];
     for r in 0..t {
         let mut order: Vec<usize> = (0..e).collect();
         order.sort_by(|&a, &b| scores[r * e + b].cmp(&scores[r * e + a]).then(a.cmp(&b)));
@@ -108,21 +131,34 @@ fn topk_tournament_selects_the_cleartext_top_k_with_ties_to_the_lower_index() {
         }
     }
     let sc = scores.clone();
-    let per = run3("topk", move |id, p, _| {
+    let per = run3(&format!("topk-{}", R::PATH), move |id, p, _| {
         let tabs = gates::CmpTables::new();
-        let c = input(p, id, &sc);
+        let c = input::<R>(p, id, &sc);
         let o = gates::topk_tournament(p, &tabs, &c, t, e, k, 1000);
         p.flush();
         o.v
     });
-    assert_eq!(open(&per), want);
+    assert_eq!(open_r::<R>(&per), want);
+}
+
+#[test]
+fn topk_tournament_selects_the_cleartext_top_k_with_ties_to_the_lower_index() {
+    topk_selects_the_cleartext_top_k::<Fp61>();
+}
+
+#[test]
+fn topk_tournament_in_two_planes_selects_the_cleartext_top_k_with_ties_to_the_lower_index() {
+    topk_selects_the_cleartext_top_k::<Zm>();
 }
 
 const TINY: MoeShape = MoeShape { d: 32, f: 8, e: 8, k: 2, fs: 8 };
 
-/// Run one strategy on synthetic weights; `tamper` = (class, custodian), `weak`: disable the Freivalds checks.
-fn run_strategy(name: &'static str, t: usize, tamper: Option<(&'static str, usize)>, weak: bool) -> Vec<Result<(Vec<u64>, moe::AccessReport), String>> {
-    let tag = format!("{name}-{}-{}", tamper.map(|x| x.0).unwrap_or("none"), weak as u8);
+type RunOut<R> = Vec<Result<(Vec<<R as Arith>::E>, moe::AccessReport), String>>;
+
+/// Run one strategy on synthetic weights in ring `R`; `tamper` = (class, custodian), `weak`: disable the Freivalds
+/// checks.
+fn run_strategy<R: MoeRing>(name: &'static str, t: usize, tamper: Option<(&'static str, usize)>, weak: bool) -> RunOut<R> {
+    let tag = format!("{name}-{}-{}-{}", R::PATH, tamper.map(|x| x.0).unwrap_or("none"), weak as u8);
     run3(&tag, move |id, p, seeds| {
         let w = MoeWeights::synthetic(TINY, 3);
         let x = tiny_x(t);
@@ -132,9 +168,9 @@ fn run_strategy(name: &'static str, t: usize, tamper: Option<(&'static str, usiz
             }
         }
         p.checks.freivalds = !weak;
-        let xa = input(p, id, &x);
+        let xa = input::<R>(p, id, &x);
         let tabs = Tables::new(&Bounds::default());
-        let mut acc = strategy(name).unwrap();
+        let mut acc = strategy::<R>(name).unwrap();
         let (y, rep) = moe_forward(p, seeds, &tabs, &w, &Bounds::default(), acc.as_mut(), &xa, t);
         p.flush();
         (y.v, rep)
@@ -146,13 +182,9 @@ fn tiny_x(t: usize) -> Vec<i64> {
     (0..t * TINY.d).map(|_| (0.5 * gauss(&mut st) * (1u64 << FX) as f64).round() as i64).collect()
 }
 
-fn decode(y: &[u64]) -> Vec<f64> {
-    y.iter().map(|&v| fp_signed(v) as f64 / (1u64 << FY) as f64).collect()
-}
-
-fn open_y(per: &[Result<(Vec<u64>, moe::AccessReport), String>]) -> Vec<f64> {
-    let v: Vec<Result<Vec<u64>, String>> = per.iter().map(|r| r.as_ref().map(|x| x.0.clone()).map_err(|e| e.clone())).collect();
-    decode(&open(&v))
+fn open_y<R: MoeRing>(per: &RunOut<R>) -> Vec<f64> {
+    let v: Vec<Result<Vec<R::E>, String>> = per.iter().map(|r| r.as_ref().map(|x| x.0.clone()).map_err(|e| e.clone())).collect();
+    open_r::<R>(&v).iter().map(|&v| v as f64 / (1u64 << FY) as f64).collect()
 }
 
 fn max_err(a: &[f64], b: &[f64]) -> f64 {
@@ -164,23 +196,43 @@ fn within(a: &[f64], b: &[f64], bound: &[f64], c: f64) -> f64 {
     a.iter().zip(b).zip(bound).map(|((x, y), e)| (x - y).abs() / (c * e)).fold(0.0, f64::max)
 }
 
-#[test]
-fn every_strategy_matches_leaky_and_the_cleartext_reference_within_the_propagated_gate_error() {
+fn strategies_match_leaky_and_the_reference<R: MoeRing>(names: &[&'static str]) {
     let t = 3;
     let w = MoeWeights::synthetic(TINY, 3);
     let b = Bounds::default();
-    let r = reference::reference(&w, &tiny_x(t), t, &Tables::new(&b));
+    let r = reference::reference(&w, &tiny_x(t), t, &Tables::new(&b), R::TRUNC_ULPS);
     let min_gap = r.gap.iter().cloned().fold(f64::INFINITY, f64::min);
     assert!(min_gap > 4.0 * r.score_err, "test input has a near-tie at the k-th selection ({min_gap} vs score error {})", r.score_err);
-    let leaky = open_y(&run_strategy("leaky", t, None, false));
+    let leaky = open_y::<R>(&run_strategy::<R>("leaky", t, None, false));
     let scale = r.y.iter().map(|v| v.abs()).fold(0.0, f64::max);
     assert!(scale > 0.05, "reference output too small to compare ({scale})");
     let q = within(&leaky, &r.y, &r.err, 1.0);
-    assert!(q <= 1.0, "leaky vs reference: {q} times the propagated bound");
-    for name in ["dense", "dlsn", "union", "pir", "oram:3"] {
-        let y = open_y(&run_strategy(name, t, None, false));
+    assert!(q <= 1.0, "{}: leaky vs reference: {q} times the propagated bound", R::PATH);
+    for &name in names {
+        let y = open_y::<R>(&run_strategy::<R>(name, t, None, false));
         let q = within(&y, &leaky, &r.err, 2.0);
-        assert!(q <= 1.0, "{name} vs leaky: {q} times twice the propagated bound");
+        assert!(q <= 1.0, "{}: {name} vs leaky: {q} times twice the propagated bound", R::PATH);
+    }
+}
+
+#[test]
+fn every_strategy_matches_leaky_and_the_cleartext_reference_within_the_propagated_gate_error() {
+    strategies_match_leaky_and_the_reference::<Fp61>(&["dense", "dlsn", "union", "pir", "oram:3"]);
+}
+
+#[test]
+fn every_two_plane_strategy_matches_leaky_and_the_cleartext_reference_within_the_propagated_gate_error() {
+    strategies_match_leaky_and_the_reference::<Zm>(&["dense", "dlsn", "union"]);
+}
+
+/// `pir` and `oram` have no two-plane construction: asking for them without `--trunc-bits` is an error, not a silent
+/// fall-back to `Fp61`.
+#[test]
+fn two_planes_refuse_pir_and_oram() {
+    for name in ["pir", "oram", "oram:3"] {
+        let e = strategy::<Zm>(name).err().expect("a two-plane pir/oram strategy was built");
+        assert!(e.contains("--trunc-bits"), "{name}: {e}");
+        assert!(strategy::<Fp61>(name).is_ok());
     }
 }
 
@@ -188,10 +240,10 @@ fn every_strategy_matches_leaky_and_the_cleartext_reference_within_the_propagate
 fn leaky_opens_exactly_the_reference_selection() {
     let t = 3;
     let w = MoeWeights::synthetic(TINY, 3);
-    let r = reference::reference(&w, &tiny_x(t), t, &Tables::new(&Bounds::default()));
-    let per = run_strategy("leaky", t, None, false);
-    let rep = &per[0].as_ref().expect("custodian 0 aborted").1;
-    assert_eq!(rep.opened_experts, r.sel);
+    let r = reference::reference(&w, &tiny_x(t), t, &Tables::new(&Bounds::default()), Fp61::TRUNC_ULPS);
+    for rep in [run_strategy::<Fp61>("leaky", t, None, false)[0].as_ref().expect("custodian 0 aborted").1.clone(), run_strategy::<Zm>("leaky", t, None, false)[0].as_ref().expect("custodian 0 aborted").1.clone()] {
+        assert_eq!(rep.opened_experts, r.sel);
+    }
 }
 
 /// The abort messages of the custodians that detected a deviation (not those that then lost a peer's socket).
@@ -204,18 +256,18 @@ fn aborts<T>(per: &[Result<T, String>]) -> Vec<String> {
 /// which nothing else would catch) or aborts in a later stage (a wrong share copy puts a uniform field element into
 /// the product, which a later gate's range check rejects only after it has flowed into that gate). Either way the
 /// check is what stops it first.
-fn caught_first_by_freivalds(name: &'static str, class: &'static str, who: usize, check: &str) {
+fn caught_first_by_freivalds<R: MoeRing>(name: &'static str, class: &'static str, who: usize, check: &str) {
     let t = 2;
-    let per = run_strategy(name, t, Some((class, who)), false);
+    let per = run_strategy::<R>(name, t, Some((class, who)), false);
     assert!(per.iter().any(|r| r.is_err()), "{class} on custodian {who} was not rejected");
     let ab = aborts(&per);
     assert!(!ab.is_empty(), "{class}: every abort was a lost socket: {:?}", per.iter().filter_map(|r| r.as_ref().err()).collect::<Vec<_>>());
     assert!(ab.iter().all(|m| m.contains(&format!("stage {check},"))), "{class}: rejected outside the check stage {check}: {ab:?}");
-    let weak = run_strategy(name, t, Some((class, who)), true);
+    let weak = run_strategy::<R>(name, t, Some((class, who)), true);
     let wab = aborts(&weak);
     if wab.is_empty() {
-        let honest = open_y(&run_strategy(name, t, None, false));
-        let y = open_y(&weak);
+        let honest = open_y::<R>(&run_strategy::<R>(name, t, None, false));
+        let y = open_y::<R>(&weak);
         assert!(max_err(&y, &honest) > 1e-3, "{class}: the deviation did not change the output, so the test proves nothing");
     } else {
         assert!(wab.iter().all(|m| !m.contains(&format!("stage {check},"))), "{class}: without the Freivalds check it still aborted in {check}: {wab:?}");
@@ -224,27 +276,32 @@ fn caught_first_by_freivalds(name: &'static str, class: &'static str, who: usize
 
 #[test]
 fn rejects_tampered_one_hot_selection_copy() {
-    caught_first_by_freivalds("dlsn", "onehot_forward", 1, "dlsn_select_check");
+    caught_first_by_freivalds::<Fp61>("dlsn", "onehot_forward", 1, "dlsn_select_check");
+    caught_first_by_freivalds::<Zm>("dlsn", "onehot_forward", 1, "dlsn_select_check");
 }
 
 #[test]
 fn rejects_forged_selection_product() {
-    caught_first_by_freivalds("dlsn", "select_local", 2, "dlsn_select_check");
+    caught_first_by_freivalds::<Fp61>("dlsn", "select_local", 2, "dlsn_select_check");
+    caught_first_by_freivalds::<Zm>("dlsn", "select_local", 2, "dlsn_select_check");
 }
 
 #[test]
 fn rejects_wrong_activation_copy_in_the_selection() {
-    caught_first_by_freivalds("dlsn", "x_forward", 0, "dlsn_select_check");
+    caught_first_by_freivalds::<Fp61>("dlsn", "x_forward", 0, "dlsn_select_check");
+    caught_first_by_freivalds::<Zm>("dlsn", "x_forward", 0, "dlsn_select_check");
 }
 
 #[test]
 fn rejects_forged_scatter_product() {
-    caught_first_by_freivalds("dlsn", "scatter_local", 1, "dlsn_scatter_check");
+    caught_first_by_freivalds::<Fp61>("dlsn", "scatter_local", 1, "dlsn_scatter_check");
+    caught_first_by_freivalds::<Zm>("dlsn", "scatter_local", 1, "dlsn_scatter_check");
 }
 
 #[test]
 fn rejects_wrong_weighted_row_copy_in_the_scatter() {
-    caught_first_by_freivalds("dlsn", "hw_forward", 2, "dlsn_scatter_check");
+    caught_first_by_freivalds::<Fp61>("dlsn", "hw_forward", 2, "dlsn_scatter_check");
+    caught_first_by_freivalds::<Zm>("dlsn", "hw_forward", 2, "dlsn_scatter_check");
 }
 
 /// Table `2^n x w` with distinct rows.
@@ -261,7 +318,7 @@ fn run_pir(n: usize, w: usize, idx: Vec<i64>, tamper: Option<(&'static str, usiz
             }
         }
         let table = pir_table(n, w);
-        let ia = input(p, id, &idx);
+        let ia = input::<Fp61>(p, id, &idx).to_au();
         let mut own = Stream::new(&[id as u8 + 1; 32], "test/pir-own", 0);
         let (y, _) = pir::pir_lookup(p, &table, n, w, &ia, 0, &mut own);
         p.flush();
@@ -300,7 +357,7 @@ fn rejects_an_evaluator_shifting_its_unit_vector_share() {
 
 #[test]
 fn rejects_a_forged_product_with_a_pir_fetched_block() {
-    caught_first_by_freivalds("pir", "pir_gate_up_local", 1, "pir_gate_up_check");
+    caught_first_by_freivalds::<Fp61>("pir", "pir_gate_up_local", 1, "pir_gate_up_check");
 }
 
 #[test]
@@ -308,10 +365,10 @@ fn oram_epochs_open_distinct_positions_and_match_leaky_across_a_reshuffle() {
     // shelter 3 with k = 2: one token per epoch, so t = 3 tokens run three shuffles
     let t = 3;
     let w = MoeWeights::synthetic(TINY, 3);
-    let r = reference::reference(&w, &tiny_x(t), t, &Tables::new(&Bounds::default()));
-    let leaky = open_y(&run_strategy("leaky", t, None, false));
-    let per = run_strategy("oram:3", t, None, false);
-    let y = open_y(&per);
+    let r = reference::reference(&w, &tiny_x(t), t, &Tables::new(&Bounds::default()), Fp61::TRUNC_ULPS);
+    let leaky = open_y::<Fp61>(&run_strategy::<Fp61>("leaky", t, None, false));
+    let per = run_strategy::<Fp61>("oram:3", t, None, false);
+    let y = open_y::<Fp61>(&per);
     let q = within(&y, &leaky, &r.err, 2.0);
     assert!(q <= 1.0, "oram vs leaky: {q} times twice the propagated bound");
     let rep = &per[0].as_ref().unwrap().1;
@@ -326,40 +383,43 @@ fn oram_epochs_open_distinct_positions_and_match_leaky_across_a_reshuffle() {
 
 #[test]
 fn rejects_a_shuffle_message_off_by_one() {
-    let per = run_strategy("oram:3", 1, Some(("oram_shuffle_send", 0)), false);
+    let per = run_strategy::<Fp61>("oram:3", 1, Some(("oram_shuffle_send", 0)), false);
     assert!(per.iter().any(|r| r.is_err()), "a corrupted shuffle was accepted");
 }
 
 #[test]
 fn rejects_an_inconsistent_replicated_copy_of_the_shuffled_table() {
-    let per = run_strategy("oram:3", 1, Some(("oram_copy_forward", 2)), false);
+    let per = run_strategy::<Fp61>("oram:3", 1, Some(("oram_copy_forward", 2)), false);
     assert!(per.iter().any(|r| r.is_err()), "an inconsistent replicated copy was accepted");
 }
 
 #[test]
 fn rejects_a_forged_product_with_a_shuffled_block() {
-    caught_first_by_freivalds("oram:3", "rss_local", 1, "oram_gate_up_check");
+    caught_first_by_freivalds::<Fp61>("oram:3", "rss_local", 1, "oram_gate_up_check");
 }
 
 #[test]
 fn dlsn_dense_and_pir_never_open_a_value_and_leaky_union_oram_open_once_per_token() {
     // per custodian thread, one token: leaky opens O, union its expert union, oram its access positions (distinct
     // uniform positions whatever the routing); dlsn, dense and pir open nothing the routing could reach
-    for (name, want) in [("dlsn", 0usize), ("dense", 0), ("pir", 0), ("oram:3", 1), ("leaky", 1), ("union", 1)] {
-        let tag = format!("opens-{name}");
+    for (name, want, two) in [("dlsn", 0usize, false), ("dense", 0, false), ("pir", 0, false), ("oram:3", 1, false), ("leaky", 1, false), ("union", 1, false), ("dlsn", 0, true), ("dense", 0, true), ("leaky", 1, true), ("union", 1, true)] {
+        let tag = format!("opens-{name}-{two}");
         let per = run3(&tag, move |id, p, seeds| {
-            let w = MoeWeights::synthetic(TINY, 3);
-            let xa = input(p, id, &tiny_x(1));
-            let b = Bounds::default();
-            let tabs = Tables::new(&b);
-            let mut acc = strategy(name).unwrap();
-            moe::OPEN_ALL_CALLS.with(|c| c.set(0));
-            let _ = moe_forward(p, seeds, &tabs, &w, &b, acc.as_mut(), &xa, 1);
-            p.flush();
-            moe::OPEN_ALL_CALLS.with(|c| c.get())
+            fn go<R: MoeRing>(name: &str, id: usize, p: &mut Party, seeds: &mut RepSeeds) -> usize {
+                let w = MoeWeights::synthetic(TINY, 3);
+                let xa = input::<R>(p, id, &tiny_x(1));
+                let b = Bounds::default();
+                let tabs = Tables::new(&b);
+                let mut acc = strategy::<R>(name).unwrap();
+                moe::OPEN_ALL_CALLS.with(|c| c.set(0));
+                let _ = moe_forward(p, seeds, &tabs, &w, &b, acc.as_mut(), &xa, 1);
+                p.flush();
+                moe::OPEN_ALL_CALLS.with(|c| c.get())
+            }
+            if two { go::<Zm>(name, id, p, seeds) } else { go::<Fp61>(name, id, p, seeds) }
         });
         for r in per {
-            assert_eq!(r.expect("a custodian aborted"), want, "{name}: open_all calls");
+            assert_eq!(r.expect("a custodian aborted"), want, "{name} (two planes: {two}): open_all calls");
         }
     }
 }
@@ -512,4 +572,70 @@ fn greater_rejects_reads_outside_z_and_z_minus_one() {
     let m = masks.iter().find(|m| y_of(bottom, m) == -2047).expect("a mask set reaches y = -2047");
     assert_eq!(greater_model(&tabs, bottom, m, 0, 0), 0);
     assert_eq!(greater_model(&tabs, bottom, m, 2, 0), 1, "a two-tick read stays right");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The ring-generic replicated products at Fp61 are `rep.rs`
+// ---------------------------------------------------------------------------------------------------------------
+
+/// This custodian's bytes sent (online + offline) and rounds so far.
+fn traffic(p: &Party) -> (u64, u64) {
+    p.net.stats.values().fold((0, 0), |(b, r), s| (b + s.online_sent + s.offline_sent, r + s.rounds))
+}
+
+/// `replicate_r`, `local_product_r` and `ProdCheckR` at `Fp61` against `rep.rs` on the same seeds: the same replicated
+/// copies, the same local products (both layouts), and the same bytes and rounds for every step; the authenticated
+/// products then pass both checks.
+#[test]
+fn rep_r_at_fp61_is_byte_identical_to_rep() {
+    let (m, k, n) = (4usize, 6usize, 3usize);
+    let per = run3("rep-r", move |id, p, seeds| {
+        let xv: Vec<i64> = (0..(m * k) as i64).map(|i| i * 7 - 50).collect();
+        let yv: Vec<i64> = (0..(k * n) as i64).map(|i| 3 - i * 5).collect();
+        let x = input::<Fp61>(p, id, &xv);
+        let y = input::<Fp61>(p, id, &yv);
+        let ytv: Vec<i64> = (0..n * k).map(|q| yv[(q % k) * n + q / k]).collect();
+        let yt = input::<Fp61>(p, id, &ytv);
+        let pair = seeds.pair;
+        let mut s_old = RepSeeds { id, pair, call: 0 };
+        let mut s_new = RepSeeds { id, pair, call: 0 };
+        let mut steps = Vec::new();
+        // replicate
+        let t0 = traffic(p);
+        let xr = rep::replicate(p, &mut s_old, &x.to_au(), "none", 0);
+        let yr = rep::replicate(p, &mut s_old, &y.to_au(), "none", 0);
+        let ytr = rep::replicate(p, &mut s_old, &yt.to_au(), "none", 0);
+        let t1 = traffic(p);
+        let xr2 = rep_r::replicate_r(p, &mut s_new, &x, "none", 0);
+        let yr2 = rep_r::replicate_r(p, &mut s_new, &y, "none", 0);
+        let ytr2 = rep_r::replicate_r(p, &mut s_new, &yt, "none", 0);
+        let t2 = traffic(p);
+        steps.push((t1.0 - t0.0, t1.1 - t0.1) == (t2.0 - t1.0, t2.1 - t1.1));
+        steps.push((xr.own == xr2.own && xr.next == xr2.next && xr.sum == xr2.sum) && yr.sum == yr2.sum && ytr.sum == ytr2.sum);
+        // local products, both layouts
+        let z = rep::local_product(p, &mut s_old, &xr, &yr, rep::Layout::Rows, m, k, n, "none", 0, 0);
+        let zt = rep::local_product(p, &mut s_old, &xr, &ytr, rep::Layout::Transposed, m, k, n, "none", 0, 0);
+        let z2 = rep_r::local_product_r(p, &mut s_new, &xr2, &yr2, rep::Layout::Rows, m, k, n, "none", 0, 0);
+        let zt2 = rep_r::local_product_r(p, &mut s_new, &xr2, &ytr2, rep::Layout::Transposed, m, k, n, "none", 0, 0);
+        steps.push(z == z2 && zt == zt2);
+        // authenticate and check under both
+        let za = p.auth3(&z);
+        let ta = traffic(p);
+        let mut pc = rep::ProdCheck::new(p, "test/rep");
+        let xa = x.to_au();
+        let ya = y.to_au();
+        pc.items.push(rep::Item { x: &xa, y: &ya, layout: rep::Layout::Rows, z: za.clone(), m, k, n });
+        let c1 = pc.verify(p);
+        let tb = traffic(p);
+        let mut pc2 = rep_r::ProdCheckR::<Fp61>::new(p, "test/rep");
+        let za2: Aw<Fp61> = za.into();
+        pc2.items.push(rep_r::ItemR { x: &x, y: &y, layout: rep::Layout::Rows, z: za2, m, k, n });
+        let c2 = pc2.verify(p);
+        let tc = traffic(p);
+        steps.push(c1 == 1 && c2 == 1 && (tb.0 - ta.0, tb.1 - ta.1) == (tc.0 - tb.0, tc.1 - tb.1));
+        steps
+    });
+    for (i, r) in per.into_iter().enumerate() {
+        assert_eq!(r.expect("a custodian aborted"), vec![true; 4], "custodian {i}: replicate traffic, copies, products, check traffic");
+    }
 }
