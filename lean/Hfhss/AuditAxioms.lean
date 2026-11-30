@@ -13,6 +13,7 @@ import Hfhss.ScalarOneHot
 import Hfhss.CompactMlweDistributions
 import Hfhss.WeightRandomizer
 import Hfhss.PcgSacrifice
+import Hfhss.RnsBconvBytes
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -894,3 +895,28 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.PcgSacrifice.sacrifice_mac_test_accepts_le' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.PcgSacrifice.sacrifice_mac_test_accepts_le
+
+-- RnsBconvBytes: offset centred lift, byte recomposition and diagonals, u32 and Montgomery bounds of bconv_i8
+/-- info: 'Hfhss.RnsBconvBytes.offset_recovers_centred' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsBconvBytes.offset_recovers_centred
+
+/-- info: 'Hfhss.RnsBconvBytes.seven_bytes_recompose' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsBconvBytes.seven_bytes_recompose
+
+/-- info: 'Hfhss.RnsBconvBytes.byte_diagonals' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsBconvBytes.byte_diagonals
+
+/-- info: 'Hfhss.RnsBconvBytes.diagonal_fits_u32' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsBconvBytes.diagonal_fits_u32
+
+/-- info: 'Hfhss.RnsBconvBytes.diagonal_bound_is_tight' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.RnsBconvBytes.diagonal_bound_is_tight
+
+/-- info: 'Hfhss.RnsBconvBytes.offset_sum_fits_one_reduction' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsBconvBytes.offset_sum_fits_one_reduction
