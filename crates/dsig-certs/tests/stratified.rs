@@ -69,6 +69,9 @@ fn kat_builder_refuses_denied_requests() {
     assert!(build_witness(p, &edb, &goal).is_err(), "blocked user");
     assert!(build_witness(p, &edb, &p.fact("deny", &[1, 3]).unwrap()).is_ok(), "the deny is in the model");
     assert!(p.fact("role", &[1, 4]).is_err(), "outside the domain [0, 4)");
+    let mut forged = edb.clone();
+    forged.push(p.fact("deny", &[1, 3]).unwrap());
+    assert!(build_witness(p, &forged, &p.fact("deny", &[1, 3]).unwrap()).is_err(), "a defined relation as EDB");
 }
 
 #[test]

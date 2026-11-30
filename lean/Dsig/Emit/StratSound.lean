@@ -269,6 +269,9 @@ theorem envH_valid {k : Nat} (hk : k < 1 <<< c.logH) : envH (c := c) pub w k "va
   show Fp61.ofNat (((hRows c).map (validVal c))[k]?.getD 0) = _
   unfold hRows; rw [rows_get _ hk]
 theorem envH_e (k : Nat) : envH (c := c) pub w k "e" = pub "h" "e" k := rfl
+theorem envH_edbok {k : Nat} (hk : k < 1 <<< c.logH) : envH (c := c) pub w k "edbok" = Fp61.ofNat (edbOkVal c k) := by
+  show Fp61.ofNat (((hRows c).map (edbOkVal c))[k]?.getD 0) = _
+  unfold hRows; rw [rows_get _ hk]
 theorem envH_m (k : Nat) : envH (c := c) pub w k "m" = w "h" "m" k := rfl
 theorem envH_rank (k : Nat) : envH (c := c) pub w k "rank" = w "h" "rank" k := rfl
 theorem envH_need (k : Nat) : envH (c := c) pub w k "need" = w "h" "need" k := rfl
@@ -326,6 +329,21 @@ theorem edb_in (h : Sat (D c) pub w) {k : Nat} (hk : k < 1 <<< c.logH) (he : pub
     (CommRingOps.mul (CommRingOps.sub (Fp61.ofNat 1) (envH (c := c) pub w k "m")) CommRingOps.one) = _ at hz
   rw [envH_e, envH_m, he, LawfulCommRing.mul_one, mul_one_l] at hz
   exact (eq_of_sub hz).symm
+
+/-- `h_edbok`: an EDB bit sits only on a fact of an input relation. -/
+theorem edb_input (h : Sat (D c) pub w) {k : Nat} (hk : k < 1 <<< c.logH) (he : pub "h" "e" k = Fp61.ofNat 1) :
+    edbOkVal c k = 1 := by
+  have hz := gate_zero (g := gate "h_edbok" "h" (.mul [.col "e", .sub (.const 1) (.col "edbok")])) h
+    (memH (by simp [hGates])) (find_h c) hk
+  change CommRingOps.mul (envH (c := c) pub w k "e")
+    (CommRingOps.mul (CommRingOps.sub (Fp61.ofNat 1) (envH (c := c) pub w k "edbok")) CommRingOps.one) = _ at hz
+  rw [envH_e, envH_edbok pub w hk, he, LawfulCommRing.mul_one, mul_one_l] at hz
+  have := eq_of_sub hz
+  have hb : edbOkVal c k = 0 ∨ edbOkVal c k = 1 := by
+    unfold edbOkVal; split <;> (try split) <;> simp
+  rcases hb with h0 | h1
+  · rw [h0] at this; exact absurd this (by decide)
+  · exact h1
 
 /-- `h_need`: a model fact outside the EDB is needed. -/
 theorem need_of (h : Sat (D c) pub w) {k : Nat} (hk : k < 1 <<< c.logH) (hm : w "h" "m" k = Fp61.ofNat 1)
@@ -855,6 +873,20 @@ theorem model_stable (h : Sat (D c) pub w) (hwf : c.wf = true) :
   · exact closed h hwf
 
 end Model
+
+/-- Every EDB fact a satisfying assignment carries is a fact of an input relation. -/
+theorem edbFacts_inputs (c : StratCircuit) (hwf : c.wf = true) (pub w : TableAssignment)
+    (h : Sat (compileStratDescriptor c) pub w) : ∀ f ∈ edbFacts c pub, c.prog.isInput f.1 = true := by
+  intro f hf
+  obtain ⟨k, hk, hek, rfl⟩ := mem_edbFacts.mp hf
+  obtain ⟨hH, _, _, _, _⟩ := hb_lt hwf
+  have := edb_input h (Nat.lt_of_lt_of_le hk hH) (Fp61.ext (by rw [hek]; rfl))
+  unfold edbOkVal at this
+  rw [List.getElem?_eq_getElem hk] at this
+  simp only at this
+  split at this
+  · assumption
+  · exact absurd this (by decide)
 
 /-- **Soundness.** For a well-formed circuit whose program is stratified, a satisfying assignment
 of `compileStratDescriptor c` puts its public goal in the perfect model of the program over its
