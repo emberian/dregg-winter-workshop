@@ -138,17 +138,18 @@ fn a_commitment_without_secret_facts_must_be_the_empty_one() {
     s.check(&w.unwrap()).unwrap();
 }
 
-/// Every Boolean assignment of a tiny statement: q(x) :- p(x) over public p(0), p(1), two steps,
-/// one-bit values. The system is satisfiable exactly for the goals in the least model (the
-/// statement's goal is a derived fact, so the public p(1) itself is not one).
+/// Every Boolean assignment of a small statement: q(x) :- p(x) over public p(0) and p(1), two
+/// steps, one-bit values, so the fact selectors pick among two and three candidates. The system
+/// is satisfiable exactly when some step can derive the goal: a q fact of the least model. The
+/// public p(1) is in the least model but no step derives it, so it must be unsatisfiable (a goal
+/// check that ignored the relation id would accept it).
 #[test]
-fn a_tiny_statement_is_satisfiable_exactly_for_derivable_goals() {
+fn a_small_statement_is_satisfiable_exactly_for_derivable_goals() {
     let prog = Program { width: 1, rules: vec![Rule { head: Atom { rel: 1, args: vec![Term::Var(0)] }, body: vec![Atom { rel: 0, args: vec![Term::Var(0)] }] }] };
-    let public: Vec<Fact> = vec![(0, vec![1])];
+    let public: Vec<Fact> = vec![(0, vec![0]), (0, vec![1])];
     let model = prog.least_model(&public);
-    // Goals are facts some step derives (here relation 1), or unreachable ones.
-    for goal in [(1u32, vec![0u32]), (1, vec![1]), (0, vec![0])] {
-        let st = Statement { program: prog.clone(), public: public.clone(), secret_rels: vec![], secret_count: 0, commitment: commit(1, &[]), steps: 1, goal: goal.clone(), bits: 1 };
+    for goal in [(1u32, vec![0u32]), (1, vec![1]), (0, vec![0]), (0, vec![1])] {
+        let st = Statement { program: prog.clone(), public: public.clone(), secret_rels: vec![], secret_count: 0, commitment: commit(1, &[]), steps: 2, goal: goal.clone(), bits: 1 };
         let (s, _) = build(&st, None).unwrap();
         assert!(s.unknowns <= 22, "{} unknowns is too many to enumerate", s.unknowns);
         let mut w = vec![0u8; s.unknowns + 1];
@@ -159,6 +160,7 @@ fn a_tiny_statement_is_satisfiable_exactly_for_derivable_goals() {
             }
             s.check(&w).is_ok()
         });
-        assert_eq!(sat, model.contains(&goal), "goal {goal:?}: {} unknowns", s.unknowns);
+        let derivable = goal.0 == 1 && model.contains(&goal);
+        assert_eq!(sat, derivable, "goal {goal:?}: {} unknowns", s.unknowns);
     }
 }
