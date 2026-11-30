@@ -26,6 +26,10 @@ Two dark paths (notes/explore-dark-inference.md):
   back; miner MACs `T K N`; custodian offline `3 (2 n1 (K + N) + t N)` i32 MACs per row. These counts are flat per
   row; the time per row falls with T while the GEMMs are below saturation (measured by `flow_lpn_bench`).
 
+Second model, the variant that changes the slope: SANA-Sprint (0.6B and 1.6B; linear ReLU-kernel self-attention,
+softmax cross-attention to 300 text tokens, GLUMBConv feed-forward), priced with the same per-element costs. The text
+encoder's own dark cost (Gemma-2 2B over 300 tokens, once per image) is not counted for either model.
+
 Normalisers: per sequence token (`T` = image + 512 text tokens) and per image token. Matched baseline: a score costs
 the same whether it belongs to an autoregressive decode step at context `S` or to one token of a length-`S` image, so
 per token, FLUX at `T` pays the attention of an AR decode step at context `T`.
@@ -125,6 +129,38 @@ def per_forward(t_img, sp):
     }
 
 
+SANA_SPRINT = {
+    # Efficient-Large-Model/Sana_Sprint_{0.6B,1.6B}_1024px_diffusers transformer configs (Apache-2.0). 32x
+    # autoencoder: (side / 32)^2 image tokens. Text: Gemma-2 2B, 300 tokens. Guidance is embedded (one forward per
+    # step); the Sprint sampler takes 1-4 steps (2 here).
+    "0.6B": {"d": 1152, "layers": 28, "heads": 36, "x_heads": 16, "mlp_ratio": 2.5, "t_txt": 300},
+    "1.6B": {"d": 2240, "layers": 20, "heads": 70, "x_heads": 20, "mlp_ratio": 2.5, "t_txt": 300},
+}
+
+
+def per_forward_sana(cfg, t_img, sp):
+    """One SanaTransformerBlock per layer: linear (ReLU-kernel) self-attention over image tokens, softmax
+    cross-attention from image tokens to the text tokens, GLUMBConv feed-forward (SiLU on the 2h inverted-conv
+    channels, depthwise conv with public weights, then x * SiLU(gate) on h channels)."""
+    d, L = cfg["d"], cfg["layers"]
+    h = int(cfg["mlp_ratio"] * d)
+    silu = L * t_img * 3 * h
+    relu = L * t_img * 2 * d  # ReLU on q and k, priced at the SwiGLU element (an upper bound for a sign gate)
+    exp = L * t_img * cfg["x_heads"] * cfg["t_txt"]
+    rsqrt = L * t_img * (3 + 2 + cfg["heads"])  # layer norms, qk norms, the linear-attention denominator
+    products = L * t_img * (h + 4 * d + 2 * d)  # GLU product, norms, the two secret matrix products' openings
+    b0 = (silu + relu + rsqrt) * GATE_B + exp * sp["bytes_custodian0"] + products * PRODUCT_B
+    return {
+        "t_img": t_img,
+        "gates": {"silu": silu, "relu": relu, "exp": exp, "rsqrt": rsqrt},
+        "gates_per_image_token_per_layer": (silu + relu + exp) / (t_img * L),
+        "3pc_bytes_custodian0": b0,
+        "3pc_bytes_custodian0_per_image_token": b0 / t_img,
+        "3pc_exp_byte_share_custodian0": exp * sp["bytes_custodian0"] / b0,
+        "3pc_seconds": (silu + relu + rsqrt) * GATE_US * 1e-6 + exp * sp["online_s"],
+    }
+
+
 def main():
     sp = score_price()
     out = {"model": "FLUX.2-klein-4B", "score_price": sp, "per_forward": [], "per_image": []}
@@ -141,6 +177,13 @@ def main():
                 "3pc_hours": f["3pc_seconds"] * fwd / 3600,
                 "lpn_wire_GB": f["lpn_wire_bytes"] * fwd / 1e9,
             })
+    out["sana_sprint"] = []
+    for name, cfg in SANA_SPRINT.items():
+        for side in (512, 1024, 2048):
+            f = per_forward_sana(cfg, (side // 32) ** 2, sp)
+            out["sana_sprint"].append({"model": name, "side": side, **f,
+                                       "per_image_2_steps_TB_custodian0": 2 * f["3pc_bytes_custodian0"] / 1e12,
+                                       "per_image_2_steps_hours": 2 * f["3pc_seconds"] / 3600})
     # Crossovers per token: exponent gates equal SwiGLU gates at H T = FF; exponent bytes equal SwiGLU bytes at
     # H T b_score = FF b_gate.
     out["exp_gates_equal_silu_at_t"] = FF / H
