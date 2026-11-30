@@ -440,22 +440,26 @@ commitment does not say which model was evaluated.
   one example, steering function words makes the model add "hydrazine" to an answer about mixing
   bleach and ammonia. This is Zamir's result on real weights.
 - **A live audit with a proved bound.** A commit-then-audit run on a build box drew audits from
-  drand: nine transcripts, three accepted and six alarmed, each recompute a full prefill of about
-  four minutes. minidregg's `exact_bound` (`Selvage/AuditExact.lean`, `f4c976135`) bounds the
+  drand, with the rate set so that every position fired: nine transcripts, three accepted and six
+  alarmed, each recompute a full prefill of about four minutes. It did not exercise a sparse audit
+  rate. minidregg's `exact_bound` (`Selvage/AuditExact.lean`, `f4c976135`) bounds the
   expected corrupt rounds before the first alarm by `1/q + n·δ_bind`. It takes as a hypothesis that
   an opened call reports the specification's argmax, and the doc says that leg "is evidence, not
-  proof". The generic form is `sequential_bound` (`Selvage/AuditSampling.lean`), which holds against
-  an adaptive prover; it bounds detection, not cost.
+  proof". The generic form is `sequential_bound` (`Selvage/AuditSampling.lean`): against an adaptive
+  prover that does not read the current round's beacon, it holds at every finite horizon, and the
+  infinite-horizon limit "is not formalized". It bounds detection, not cost.
 - **Model identity for published weights** (zkml-research
   `research/model_identity_receipt_2026_11_06/`, `a3d4c8a0`). A full 232 GB stream of a 4-bit Llama
-  4 Maverick checkpoint reproduces FlashProve's published weight sums byte for byte and binds a
-  signed evaluation to them. The receipt refuses FlashProve's own accepted proof under another
+  4 Maverick checkpoint matches its published file hashes and reproduces FlashProve's published
+  weight sums byte for byte, signed by the machine that ran the stream. An evaluation signed with a
+  demonstration key is bound to them; the model was not evaluated here. The receipt refuses FlashProve's own accepted proof under another
   model id, and Meta's bf16 scores presented for the 4-bit commitment. The step from the files to
   FlashProve's commitment id is still only published, not recomputed. For private weights the
   binding "degrades to the provider's signature".
-- **Accumulator exactness on an H100** (zkml-research `06479849`, one paid session): FP8 matrix
-  products through cuBLASLt stay exact to K = 2^20 with fast accumulation off, and are first
-  inexact at K = 65,536 with it on.
+- **Accumulator exactness on an H100** (zkml-research `06479849`, one paid session). A 0/1
+  count-and-parity probe of FP8 (e4m3) products through cuBLASLt was exact at every sampled K up to
+  2^20 with fast accumulation off. With it on, the first sampled failure was K = 65,536, in one of
+  the two algorithms tried.
 - **Probabilistic checks of integer products.** hfhss's settlement check: a wrong product passes at
   most a 1/M61^3 fraction of probe tuples (`settle_integer_gemm_sound`). A recomputation server could
   use it on sampled layers at a fraction of the recompute cost (speculation).
@@ -517,9 +521,11 @@ sanitised live capture. Two findings are recorded in degg-research
 `research/governance-foundations-critique.md`:
 - NVIDIA's public sample "cannot pass the composed check at any single instant", because the driver
   manifest's signer expired while NVIDIA's service still serves it.
-- On 61 live cloud instances, the GPU's SPDM nonce is bound to the TDX quote's report data, but every
-  GPU was Blackwell, whose reference values the verifier does not yet support, so every instance
-  would have been refused.
+- In one live run, a confidential-inference service served 61 single-GPU instances, all Blackwell,
+  whose reference values the verifier does not yet support, so it would refuse every one. Each chained
+  to NVIDIA's root and its report signature verified. On the 5 instances whose key discovery
+  returned, the GPU's SPDM nonce was the hash of the fresh nonce and the session's encryption key,
+  which is the TDX quote's report data; all 61 nonces were distinct.
 
 *Construction (speculation):* where a quote or report is signed with P-256 ECDSA, our circuit can
 prove "a quote with measurement M, signed under a certificate chain to root R, exists". That hides
@@ -739,8 +745,8 @@ unrecorded work, given a stated coverage premise:
   capability check turns "only the recorder touches the network device" into a checked fact about
   the boot image; DMA and physical bypass are outside it.
 - **Sampling.** minidregg's `sequential_bound` (§3.3): if every corrupt round is caught with
-  probability at least `q`, an adaptive prover expects at most `1/q` corrupt rounds before the first
-  alarm. That is the formal version of the `1-(1-f)^k` arguments in 2.7. It is about the population
+  probability at least `q` while no alarm has fired, a prover that does not read the current round's
+  beacon expects at most `1/q` corrupt rounds, at every finite horizon. That is the formal version of the `1-(1-f)^k` arguments in 2.7. It is about the population
   that is sampled, so it inherits the coverage premise.
 - **Epochs.** The demonstration's public epoch counter, dsig-v2's per-epoch nullifier (§3.1) and
   hfhss's epoch tickets (`crates/dark-pouw/src/epoch_pouw.rs`, `04fca12`; "one epoch of verified
@@ -770,9 +776,10 @@ Certificate Transparency's split-view problem. Plan A's "integrity of verificati
   earlier attested response. A Lean executable decides acceptance, and the API key is hidden in
   every presentation. `verify_sound` (`metatheory/Dregg2/Lightclient/CallTree.lean`) gives Merkle
   binding with a computable collision extractor; `no_omission` says no child was dropped, added or
-  reordered. The recordings are committed. The ten refused tamper classes and a re-verification from
-  a fresh clone are recorded in `calltree/GROUNDING.md` as prose; their script and output are not
-  committed. Its limits, in its words: "Not completeness against **unrecorded** calls", and "Not the
+  reordered. The recordings and the verification script (`calltree/verify/run.sh`) are committed. Six
+  refusals (a dropped child, a reordering, a swapped response, another host, an unlisted host, a
+  relabelled local call) are `decide` theorems in `CallTree.lean`. A re-verification from a fresh
+  clone is recorded in `calltree/GROUNDING.md` as prose; its log is not committed. Its limits, in its words: "Not completeness against **unrecorded** calls", and "Not the
   notary's honesty". dsig-v2 `crates/dsig-zkstripe` is a zero-knowledge variant of the same shape,
   over plaintext loopback with a trusted notary.
 - **Streaming policy certificates** (dregg `metatheory/Dregg2/Stream/`, `metatheory/StreamCheck.lean`).
