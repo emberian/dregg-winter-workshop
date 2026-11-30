@@ -277,10 +277,16 @@ missing MAC key part), at most `3 N^2` of `N^3` triples pass the MAC-only test (
 (`sacrifice_accepts_error_chosen_after_coin`, `sacrifice_mac_accepts_error_chosen_after_coin`). Not proved: the
 release order itself and the hash as a random oracle.
 
-Measurements: the earlier figures in this section (openings and residual counts, 4.8 s online, cos values of the
-weakened runs) came from runs whose outputs were not archived and from constructions that no longer exist; they are
-removed. The attack checks and timings at the current construction are queued on bb2 and will be recorded under
-`validation/results/` with the script that produced them.
+Attack checks at `2f3cda4` (bb2, 2 tokens, 4 threads; `validation/results/bonsai27b_3proc_dealer_free_checks.json`,
+script alongside): `pcg_oracle`, `pcg_rush`, `dfbit_pair`, `pcg_handoff`, `pcg_reshare` and `pcg_desync` abort
+against the current construction; `pcg_oracle` with `--weaken pcg_verify`, `pcg_rush` with `--weaken pcg_order` and
+`dfbit_pair` with `--weaken mac` complete; `--dealer-free --trunc-dual` is refused before READY. The honest run
+completes at cos `0.999999` with `dealt_correlation_elements = 0` on all three custodians. It also showed the cost:
+310 s online, 291 s of it in `df_mask_bits`, almost all in serial PCG block expansion; `2617640` parallelises the
+expansion and pools the masks in preprocessing (`BONSAI3P_MASK_PREFILL`), and the timing study runs at that commit.
+
+The earlier figures in this section (openings and residual counts, 4.8 s online, cos values of the weakened runs)
+came from runs whose outputs were not archived and from constructions that no longer exist; they are removed.
 
 **What a malicious helper can do during key generation**, after the review round:
 - **Products and OLEs.** It controls B's shares of every commodity product and OLE. Every such item, shadow included,
