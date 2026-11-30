@@ -519,7 +519,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         ("bias_and_hide", 0, "mac", "old construction (--trunc-dual): first truncation dealer biases its floors by 2, then as lead evaluator of the carry check shifts its share of e by 2 so the cube residual vanishes"),
         ("cube_tuple", 1, "dual", "old construction (--trunc-dual): carry-check tuple dealer deals alpha^2 + delta (consistent MAC)"),
         ("spline_open", 1, "mac", "wrong share of z = t + u in a spline opening"),
-        ("spline_dealer", 1, "dual", "spline dealer scales the payload's constant term by 2^20 (consistent MAC half)"),
+        ("spline_dealer", 1, "dual", "spline dealer adds 2^20 to the payload's constant term (consistent MAC half)"),
         ("spline_eval", 1, "mac", "evaluator adds an error to its spline output share"),
         ("output", 1, "mac", "wrong output share sent to the client"),
     ];

@@ -1,7 +1,7 @@
 {
  "benchmark": "bonsai27b_3proc_bit_truncation_overhead",
  "what": "48-token Mode A, 3 custodian processes x 8 threads, honest: bit-dealt truncation (default) vs the old two-dealer truncation (--trunc-dual), same binary; runs interleaved new, dual, new, dual",
- "commit": "70fd093",
+ "commit": "5bd73db",
  "box": "32-core build box, release, RUSTFLAGS=-C target-cpu=native, memory-capped build wrapper",
  "box_load_average_before": [
   32.53,
@@ -1886,6 +1886,29 @@
    "client_output_mac_ok": true,
    "peer_bytes_sent_total": 1907277707,
    "online_rounds_max_custodian": 1424
+  }
+ },
+ "per_element_probe": {
+  "what": "trunc_cost_per_element: one 1000-element call, peer bytes per element summed over the three custodians and online rounds of the busiest custodian including the MAC-check flush; deterministic",
+  "bits": {
+   "trunc_v_with_range_check": {
+    "bytes": 9976,
+    "rounds": 6
+   },
+   "range_check": {
+    "bytes": 5056,
+    "rounds": 4
+   }
+  },
+  "dual": {
+   "trunc_v_with_range_check": {
+    "bytes": 649,
+    "rounds": 8
+   },
+   "range_check": {
+    "bytes": 392,
+    "rounds": 5
+   }
   }
  }
 }
