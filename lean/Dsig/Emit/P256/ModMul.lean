@@ -255,10 +255,10 @@ theorem MMCfg.row_sound (c : MMCfg) (ν : String → Int)
   have hrok : (c.num "r" c.L).Ok ν := num_ok hr hrb
   have hmok : (c.num "m" c.L).Ok ν := num_ok hm hmb
   have h1 := slot_sound c.cfg c.mulSlot MMCfg.tbl ν hfm ⟨haok, hbok⟩ ⟨⟨hqok, hmok⟩, hrok⟩
-    (fun x hx => hbits x (by simp only [MMCfg.bitColumns, List.mem_append]; exact .inl (.inr hx)))
+    (fun x hx => bit_digit (hbits x (by simp only [MMCfg.bitColumns, List.mem_append]; exact .inl (.inr hx))))
     hcore.right.right
   have h2 := slot_sound c.cfg c.rngSlot MMCfg.tbl ν hfr ⟨⟨hrok, hzok⟩, trivial⟩ hmok
-    (fun x hx => hbits x (by simp only [MMCfg.bitColumns, List.mem_append]; exact .inr hx))
+    (fun x hx => bit_digit (hbits x (by simp only [MMCfg.bitColumns, List.mem_append]; exact .inr hx)))
     hrange.right
   simp only [MMCfg.mulSlot, MMCfg.rngSlot, MMCfg.num, PX.ev, lval_ladd, lval_lmul, ha, hb, hr, hm,
     List.map_cons, List.map_nil, lval] at h1 h2
