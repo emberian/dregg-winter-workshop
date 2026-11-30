@@ -65,11 +65,14 @@ structure Term where
   num : EmitExpr
   tuple : List EmitExpr
 
+/-- The source terms of a LogUp pull, in order, then its target term. -/
+def pullTerms (d : CanonicalDescriptor) (p : EmitLogUpPull) : List Term :=
+  p.sources.map (fun s => ⟨tableIdx d s.table, s.selector, s.tuple⟩) ++
+    [⟨tableIdx d p.target, .neg (.col p.multiplicity), p.targetTuple⟩]
+
 /-- The buses as `ir/loader.rs` builds them. -/
 def buses (d : CanonicalDescriptor) : List (List Term) :=
-  d.logupPulls.map (fun p =>
-      [⟨tableIdx d p.source, p.selector, p.sourceTuple⟩,
-       ⟨tableIdx d p.target, .neg (.col p.multiplicity), p.targetTuple⟩]) ++
+  d.logupPulls.map (pullTerms d) ++
   d.linmemBuses.map (fun b => b.terms.map (fun tm =>
       ⟨tableIdx d tm.table, if tm.op == "push" then tm.multiplicity else .neg tm.multiplicity,
        tm.tuple⟩)) ++

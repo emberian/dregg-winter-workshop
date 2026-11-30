@@ -74,7 +74,10 @@ structure Admissible (d : CanonicalDescriptor) : Prop where
   logup : ∀ p ∈ d.logupPulls, ∃ src tgt, findTable d p.source = some src ∧
     findTable d p.target = some tgt ∧ affineValidOn src p.selector = true ∧
     isUnitNumerator d src p.selector = true ∧ tupleValidOn src p.sourceTuple = true ∧
-    tupleValidOn tgt p.targetTuple = true ∧ p.sourceTuple.length = p.targetTuple.length
+    tupleValidOn tgt p.targetTuple = true ∧ p.sourceTuple.length = p.targetTuple.length ∧
+    ∀ x ∈ p.extraSources, ∃ st, findTable d x.table = some st ∧
+      affineValidOn st x.selector = true ∧ isUnitNumerator d st x.selector = true ∧
+      tupleValidOn st x.tuple = true ∧ x.tuple.length = p.targetTuple.length
   linmem : ∀ b ∈ d.linmemBuses, b.terms.length ≤ 64 ∧ ∃ first rest, b.terms = first :: rest ∧
     ∀ tm ∈ b.terms, (tm.op = "push" ∨ tm.op = "pop") ∧ ∃ t, findTable d tm.table = some t ∧
       affineValidOn t tm.multiplicity = true ∧ isUnitNumerator d t tm.multiplicity = true ∧
@@ -123,9 +126,23 @@ theorem admissible_of_validate (d : CanonicalDescriptor) (h : validateDescriptor
           obtain ⟨hsel, hs⟩ := ite_jp hs
           obtain ⟨_, hs⟩ := ite_jp hs
           obtain ⟨htup, hs⟩ := ite_jp hs
-          obtain ⟨har, rfl⟩ := ite_last hs
+          obtain ⟨har, hs⟩ := ite_jp hs
+          obtain ⟨_, hs⟩ := ite_jp hs
+          obtain ⟨_, hex, hs⟩ := bind_ok hs
+          cases hs
           simp only [Bool.and_eq_true, beq_iff_eq] at hsel htup har
-          exact ⟨⟨src, tgt, rfl, rfl, hsel.1, hsel.2, htup.1, htup.2, har⟩, rfl⟩) _ _ h3,
+          refine ⟨⟨src, tgt, rfl, rfl, hsel.1, hsel.2, htup.1, htup.2, har, ?_⟩, rfl⟩
+          exact forIn_ok_all _ _ (fun x s hs => by
+            revert hs
+            cases hst : findTable d x.table with
+            | none => intro hs; exact absurd hs (throw_bind_ne _ _ _)
+            | some st =>
+              intro hs
+              obtain ⟨hxs, hs⟩ := ite_jp hs
+              obtain ⟨hxt, hs⟩ := ite_jp hs
+              obtain ⟨hxa, rfl⟩ := ite_last hs
+              simp only [Bool.and_eq_true, beq_iff_eq] at hxs hxt hxa
+              exact ⟨⟨st, rfl, hxs.1, hxs.2, hxt, hxa⟩, rfl⟩) _ _ hex) _ _ h3,
     forIn_ok_all _ _ (fun b s hs => by
       obtain ⟨_, hs⟩ := ite_jp hs
       revert hs
@@ -215,10 +232,13 @@ theorem Admissible.affine {d : CanonicalDescriptor} (ha : Admissible d) :
   intro tm htm
   simp only [buses, List.flatten_append, List.mem_append, List.mem_flatten, List.mem_map] at htm
   rcases htm with (⟨_, ⟨p, hp, rfl⟩, htm⟩ | ⟨_, ⟨b, hb, rfl⟩, htm⟩) | ⟨_, ⟨bb, hbb, rfl⟩, htm⟩
-  · obtain ⟨src, tgt, _, _, hsel, _, hst, htt, _⟩ := ha.logup p hp
-    simp only [List.mem_cons, List.mem_nil_iff, or_false] at htm
-    rcases htm with rfl | rfl
+  · obtain ⟨src, tgt, _, _, hsel, _, hst, htt, _, hex⟩ := ha.logup p hp
+    simp only [pullTerms, EmitLogUpPull.sources, List.map_cons, List.cons_append, List.mem_cons,
+      List.mem_append, List.mem_map, List.mem_nil_iff, or_false] at htm
+    rcases htm with rfl | ⟨x, hx, rfl⟩ | rfl
     · exact ⟨affine_deg hsel, tuple_deg hst⟩
+    · obtain ⟨st, _, hxs, _, hxt, _⟩ := hex x hx
+      exact ⟨affine_deg hxs, tuple_deg hxt⟩
     · exact ⟨by simp [exprDegree], tuple_deg htt⟩
   · obtain ⟨_, first, rest, _, hall⟩ := ha.linmem b hb
     obtain ⟨tm0, htm0, rfl⟩ := List.mem_map.mp htm
@@ -574,10 +594,7 @@ theorem termRows_sat (hι : FpHom ι) (bi k : Nat) {name : String} {t : EmitTabl
   simp only [Function.comp, evalF_rowEnv ι d pub C hι, getD_tableIdx d ht]
 
 theorem buses_getD_left (j : Nat) (hj : j < d.logupPulls.length) :
-    (buses d).getD j [] =
-      [⟨tableIdx d d.logupPulls[j].source, d.logupPulls[j].selector, d.logupPulls[j].sourceTuple⟩,
-       ⟨tableIdx d d.logupPulls[j].target, .neg (.col d.logupPulls[j].multiplicity),
-        d.logupPulls[j].targetTuple⟩] := by
+    (buses d).getD j [] = pullTerms d d.logupPulls[j] := by
   unfold buses
   rw [List.append_assoc, List.getD_eq_getElem?_getD, List.getElem?_append_left (by simpa using hj),
     List.getElem?_map, List.getElem?_eq_getElem hj]
@@ -662,30 +679,6 @@ theorem imbalance_of_all_false {srcE tgtE : List (Fp61 × List Fp61)}
     ∃ e ∈ srcE ++ tgtE, tupleWeightSum srcE e.2 ≠ tupleWeightSum tgtE e.2 := by
   obtain ⟨e, he, hne⟩ := List.all_eq_false.mp h
   exact ⟨e, he, by simpa using hne⟩
-
-/-- **A failing LogUp clause, gates holding, is an imbalanced bus.** -/
-theorem logup_hyps (hι : FpHom ι) (ha : Admissible d)
-    (hg : ∀ g ∈ d.polyGates, polyGateSat d pub C g = true) (j : Nat) (hj : j < d.logupPulls.length)
-    (hsat : logupPullSat d pub C d.logupPulls[j] = false) :
-    (∀ r ∈ busRows ι d pub C [] j, r.2.length = d.logupPulls[j].sourceTuple.length) ∧
-    ∃ t : List F, t.length = d.logupPulls[j].sourceTuple.length ∧
-      tupleW (busRows ι d pub C [] j) t ≠ zero := by
-  obtain ⟨src, tgt, hs, ht, _, hu, _, _, hlen⟩ := ha.logup _ (List.getElem_mem hj)
-  refine pull_hyps ι d pub C hι j _ _ _ _ _ _ (buses_getD_left d j hj) hs ht hlen ?_
-  have hb := unit_entries d pub C hg hs hu d.logupPulls[j].sourceTuple
-  unfold logupPullSat at hsat
-  unfold findTable at hs ht
-  rw [hs, ht] at hsat
-  change ((satEntries d pub C src d.logupPulls[j].selector d.logupPulls[j].sourceTuple).all
-      (fun (wt, _) => wt == Fp61.ofNat 0 || wt == Fp61.ofNat 1) &&
-    (satEntries d pub C src d.logupPulls[j].selector d.logupPulls[j].sourceTuple ++
-      satEntries d pub C tgt (.col d.logupPulls[j].multiplicity) d.logupPulls[j].targetTuple).all
-      (fun (_, tup) =>
-        tupleWeightSum (satEntries d pub C src d.logupPulls[j].selector d.logupPulls[j].sourceTuple) tup
-          == tupleWeightSum (satEntries d pub C tgt (.col d.logupPulls[j].multiplicity)
-            d.logupPulls[j].targetTuple) tup)) = false at hsat
-  rw [hb, Bool.true_and] at hsat
-  exact imbalance_of_all_false hsat
 
 /-- **A failing Before clause, gates holding, is an imbalanced bus.** -/
 theorem before_hyps (hι : FpHom ι) (ha : Admissible d)
@@ -998,6 +991,154 @@ theorem linmem_hyps (hι : FpHom ι) (ha : Admissible d)
 
 end SatLinMem
 
+/-! ## 7b. The LogUp clause of `Sat` -/
+
+section SatLogUp
+
+variable {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F)
+  (d : CanonicalDescriptor) (pub C : TableAssignment)
+
+/-- A pull's target term, shaped as a source term whose selector is the negated multiplicity. -/
+def pullTargetTerm (p : EmitLogUpPull) : EmitPullSource :=
+  ⟨p.target, .neg (.col p.multiplicity), p.targetTuple⟩
+
+theorem pullTerms_eq (p : EmitLogUpPull) :
+    pullTerms d p = (p.sources ++ [pullTargetTerm p]).map
+      (fun s => (⟨tableIdx d s.table, s.selector, s.tuple⟩ : Term)) := by
+  simp [pullTerms, pullTargetTerm]
+
+/-- `Sat`'s entries of a list of pull terms, in term order. -/
+def pullEntries (ss : List EmitPullSource) : List (Fp61 × List Fp61) :=
+  ss.flatMap (fun s => satEntries d pub C (tblOf d s.table) s.selector s.tuple)
+
+theorem pullSourcesEntries_eq : ∀ ss : List EmitPullSource,
+    (∀ s ∈ ss, (findTable d s.table).isSome) →
+    pullSourcesEntries d pub C ss = some (pullEntries d pub C ss)
+  | [], _ => rfl
+  | s :: ss, h => by
+    obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp (h s List.mem_cons_self)
+    have e1 : pullSourceEntries d pub C s
+        = some (satEntries d pub C (tblOf d s.table) s.selector s.tuple) := by
+      have htb : tblOf d s.table = t := by unfold tblOf; rw [ht]; rfl
+      rw [htb]
+      unfold pullSourceEntries
+      unfold findTable at ht
+      rw [ht]
+      rfl
+    simp only [pullSourcesEntries, e1,
+      pullSourcesEntries_eq ss (fun x hx => h x (List.mem_cons_of_mem _ hx)), pullEntries,
+      List.flatMap_cons]
+
+/-- **A pull's bus rows are its terms' entries, embedded.** -/
+theorem pull_rows (hι : FpHom ι) (j : Nat) (p : EmitLogUpPull)
+    (hbus : (buses d).getD j [] = pullTerms d p)
+    (hres : ∀ s ∈ p.sources ++ [pullTargetTerm p], (findTable d s.table).isSome) :
+    busRows ι d pub C [] j = embedRows ι (pullEntries d pub C (p.sources ++ [pullTargetTerm p])) := by
+  rw [busRows_eq, hbus, pullTerms_eq, List.length_map, pullEntries, embedRows_flatMap]
+  generalize hT : p.sources ++ [pullTargetTerm p] = T at hres
+  have hk : ∀ k (hk : k < T.length), termRows ι d pub C [] j k
+      = embedRows ι (satEntries d pub C (tblOf d T[k].table) T[k].selector T[k].tuple) := by
+    intro k hk
+    have hterm : termAt d (j, k) = ⟨tableIdx d T[k].table, T[k].selector, T[k].tuple⟩ := by
+      unfold termAt
+      rw [hbus, pullTerms_eq, hT, List.getD_eq_getElem?_getD, List.getElem?_map,
+        List.getElem?_eq_getElem hk]
+      rfl
+    obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp (hres _ (List.getElem_mem hk))
+    rw [termRows_sat ι d pub C hι _ k (by rw [hterm]) ht, hterm]
+    unfold tblOf; rw [ht]; rfl
+  exact flatMap_range_getElem T _ _ hk
+
+/-- **A failing LogUp clause, gates holding, is an imbalanced bus**, for a pull with any number
+of source terms: its bus is the source terms' entries followed by the target's, negated. -/
+theorem logup_hyps (hι : FpHom ι) (ha : Admissible d)
+    (hg : ∀ g ∈ d.polyGates, polyGateSat d pub C g = true) (j : Nat) (hj : j < d.logupPulls.length)
+    (hsat : logupPullSat d pub C d.logupPulls[j] = false) :
+    ∃ A, (∀ r ∈ busRows ι d pub C [] j, r.2.length = A) ∧
+    ∃ t : List F, t.length = A ∧ tupleW (busRows ι d pub C [] j) t ≠ zero := by
+  have hbus := buses_getD_left d j hj
+  have hmem := List.getElem_mem hj
+  generalize d.logupPulls[j] = p at hbus hsat hmem
+  obtain ⟨src, tgt, hs, ht, _, hu, _, _, hlen, hex⟩ := ha.logup p hmem
+  have hsrcs : ∀ s ∈ p.sources, ∃ st, findTable d s.table = some st ∧
+      isUnitNumerator d st s.selector = true ∧ s.tuple.length = p.targetTuple.length := by
+    intro s hs'
+    rcases List.mem_cons.mp hs' with rfl | hx
+    · exact ⟨src, hs, hu, hlen⟩
+    · obtain ⟨st, hst, _, hsu, _, hsl⟩ := hex s hx
+      exact ⟨st, hst, hsu, hsl⟩
+  have hres : ∀ s ∈ p.sources ++ [pullTargetTerm p], (findTable d s.table).isSome := by
+    intro s hs'
+    rcases List.mem_append.mp hs' with h | h
+    · obtain ⟨st, hst, _⟩ := hsrcs s h
+      rw [hst]; rfl
+    · rw [List.mem_singleton.mp h]
+      show (findTable d p.target).isSome = true
+      rw [ht]; rfl
+  have htb : tblOf d p.target = tgt := by unfold tblOf; rw [ht]; rfl
+  have hrows := pull_rows ι d pub C hι j p hbus hres
+  have htgtE : pullEntries d pub C [pullTargetTerm p]
+      = (satEntries d pub C tgt (.col p.multiplicity) p.targetTuple).map
+          (fun r => (CommRingOps.neg r.1, r.2)) := by
+    unfold pullEntries
+    rw [List.flatMap_singleton]
+    show satEntries d pub C (tblOf d p.target) (.neg (.col p.multiplicity)) p.targetTuple = _
+    rw [htb, satEntries_neg]
+  have hsplit : pullEntries d pub C (p.sources ++ [pullTargetTerm p])
+      = pullEntries d pub C p.sources ++ pullEntries d pub C [pullTargetTerm p] := by
+    unfold pullEntries; rw [List.flatMap_append]
+  rw [hsplit, htgtE] at hrows
+  unfold embedRows at hrows
+  rw [List.map_append] at hrows
+  change busRows ι d pub C [] j = embedRows ι (pullEntries d pub C p.sources) ++
+    embedRows ι ((satEntries d pub C tgt (.col p.multiplicity) p.targetTuple).map
+      (fun r => (CommRingOps.neg r.1, r.2))) at hrows
+  -- the failing clause, on these entries
+  have hb : (pullEntries d pub C p.sources).all
+      (fun (wt, _) => wt == Fp61.ofNat 0 || wt == Fp61.ofNat 1) = true := by
+    apply List.all_eq_true.mpr
+    intro e he
+    obtain ⟨s, hs', he⟩ := List.mem_flatMap.mp he
+    obtain ⟨st, hst, hsu, _⟩ := hsrcs s hs'
+    have htbs : tblOf d s.table = st := by unfold tblOf; rw [hst]; rfl
+    rw [htbs] at he
+    exact List.all_eq_true.mp (unit_entries d pub C hg hst hsu s.tuple) e he
+  unfold logupPullSat at hsat
+  rw [pullSourcesEntries_eq d pub C p.sources (fun s h => hres s (List.mem_append_left _ h))] at hsat
+  have ht' : d.tables.find? (fun t => t.name == p.target) = some tgt := ht
+  rw [ht'] at hsat
+  change ((pullEntries d pub C p.sources).all
+      (fun (wt, _) => wt == Fp61.ofNat 0 || wt == Fp61.ofNat 1) &&
+    (pullEntries d pub C p.sources ++
+      satEntries d pub C tgt (.col p.multiplicity) p.targetTuple).all
+      (fun (_, tup) =>
+        tupleWeightSum (pullEntries d pub C p.sources) tup
+          == tupleWeightSum (satEntries d pub C tgt (.col p.multiplicity) p.targetTuple) tup))
+      = false at hsat
+  rw [hb, Bool.true_and] at hsat
+  obtain ⟨e, he, hne⟩ := imbalance_of_all_false hsat
+  have hlenS : ∀ e ∈ pullEntries d pub C p.sources, e.2.length = p.targetTuple.length := by
+    intro e he
+    obtain ⟨s, hs', he⟩ := List.mem_flatMap.mp he
+    rw [satEntries_len d pub C _ _ _ e he, (hsrcs s hs').choose_spec.2.2]
+  refine ⟨p.targetTuple.length, ?_, e.2.map ι, ?_, ?_⟩
+  · rw [hrows]
+    intro r hr
+    rcases List.mem_append.mp hr with hr | hr
+    · obtain ⟨e', he', rfl⟩ := List.mem_map.mp hr
+      rw [List.length_map]; exact hlenS e' he'
+    · obtain ⟨e', he', rfl⟩ := List.mem_map.mp hr
+      obtain ⟨e'', he'', rfl⟩ := List.mem_map.mp he'
+      rw [List.length_map]; exact satEntries_len d pub C _ _ _ e'' he''
+  · rw [List.length_map]
+    rcases List.mem_append.mp he with he | he
+    · exact hlenS e he
+    · exact satEntries_len d pub C _ _ _ e he
+  · rw [hrows]
+    exact embed_imbalance ι hι _ _ _ hne
+
+end SatLogUp
+
 /-! ## 8. `piop_sound` -/
 
 section Main
@@ -1099,9 +1240,9 @@ theorem piop_sound (hι : FpHom ι) (hval : validateDescriptor d = .ok ()) (S : 
         obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hbb
         exact Classical.byContradiction (fun h => hn (Or.inr (Or.inr ⟨j, hj, by simpa using h⟩)))
     rcases hb with ⟨j, hj, hsat⟩ | ⟨j, hj, hsat⟩ | ⟨j, hj, hsat⟩
-    · obtain ⟨hA, t, ht, hW⟩ := logup_hyps ι d pub C hι ha hg j hj hsat
+    · obtain ⟨A, hA, t, ht, hW⟩ := logup_hyps ι d pub C hι ha hg j hj hsat
       exact bus_le_piopErr ι P d pub C [] hι ha S hS j (by rw [buses_length]; omega)
-        (by rw [buses_getD_left d j hj]; simp) _ hA t ht hW
+        (by rw [buses_getD_left d j hj]; simp [pullTerms]) A hA t ht hW
     · obtain ⟨A, hA, t, ht, hW⟩ := linmem_hyps ι d pub C hι ha hg j hj hsat
       obtain ⟨_, first, rest, hterms, _⟩ := ha.linmem _ (List.getElem_mem hj)
       exact bus_le_piopErr ι P d pub C [] hι ha S hS _ (by rw [buses_length]; omega)
@@ -1313,10 +1454,10 @@ theorem piop_sound_deferred (hι : FpHom ι) (hval : validateDescriptor d = .ok 
           obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hbb
           exact Classical.byContradiction (fun h => hn (Or.inr (Or.inr ⟨j, hj, by simpa using h⟩)))
       rcases hb with ⟨j, hj, hsat⟩ | ⟨j, hj, hsat⟩ | ⟨j, hj, hsat⟩
-      · obtain ⟨hA, t, ht, hW⟩ := logup_hyps ι d pub' C hι ha hg j hj hsat
+      · obtain ⟨A, hA, t, ht, hW⟩ := logup_hyps ι d pub' C hι ha hg j hj hsat
         rw [← hbr] at hA hW
         exact bus_le_piopErr ι P d pub C deferred hι ha S hS j (by rw [buses_length]; omega)
-          (by rw [buses_getD_left d j hj]; simp) _ hA t ht hW
+          (by rw [buses_getD_left d j hj]; simp [pullTerms]) A hA t ht hW
       · obtain ⟨A, hA, t, ht, hW⟩ := linmem_hyps ι d pub' C hι ha hg j hj hsat
         rw [← hbr] at hA hW
         obtain ⟨_, first, rest, hterms, _⟩ := ha.linmem _ (List.getElem_mem hj)
