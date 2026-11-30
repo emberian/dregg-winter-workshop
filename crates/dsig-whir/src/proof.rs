@@ -84,7 +84,9 @@ pub(crate) fn write_nonces(w: &mut Writer, nonces: &[u64]) {
 }
 
 /// Reads the section [`write_nonces`] writes, at the end of the input: a present section must
-/// hold at least one nonce, so every nonce list has one encoding.
+/// hold at least one nonce, so every nonce list has one encoding. It takes everything left, so it
+/// is only called last in a `from_bytes` whose input is exactly one proof (a proof inside a larger
+/// encoding is a length-prefixed blob, as in `dsig-piop` and `dsig-dark-coord`).
 pub(crate) fn read_nonces(r: &mut Reader) -> Result<Vec<u64>, WhirError> {
     if r.0.is_empty() {
         return Ok(Vec::new());

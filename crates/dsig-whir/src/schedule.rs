@@ -1096,6 +1096,15 @@ impl PairSchedule {
         }
         put(self.final_vars);
         put(self.final_dim);
+        // Grinding bits of `G`'s rounds when any round of the pair grinds (round 0's are in the
+        // single schedule's descriptor above); nothing without grinding.
+        let grinds = self.single.rounds.iter().chain(&self.g_rounds).any(|r| r.grind_bits > 0);
+        if grinds {
+            out.extend_from_slice(b"whir/pow");
+            for r in &self.g_rounds {
+                out.extend_from_slice(&(r.grind_bits as u64).to_le_bytes());
+            }
+        }
         out
     }
 }

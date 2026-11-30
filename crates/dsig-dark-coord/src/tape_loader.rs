@@ -1048,6 +1048,9 @@ mod tests {
         let mut damaged = proof.clone();
         damaged.damage();
         assert!(verify_clearing_proof(&loaded, epoch, 12, 15, &damaged).is_err());
+        let mut with_nonces = proof.clone();
+        with_nonces.with_pow_nonces();
+        assert!(verify_clearing_proof(&loaded, epoch, 12, 15, &with_nonces).is_err(), "WHIR nonces this verifier never checks");
 
         // 4. R1CS soundness teeth via `complete_mpc` / `prove_clearing_mpc`:
         //    (a) Leaving mutually crossable marginal orders unfilled (`vol = 13 < min(17, 15)`) is rejected!
