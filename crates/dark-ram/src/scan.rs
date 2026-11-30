@@ -392,6 +392,8 @@ pub enum RamError {
     CoinMismatch,
     /// A peer's message has the wrong length or encoding.
     Malformed(&'static str),
+    /// This party aborted an earlier operation (its own error or a peer's abort marker); the session is over.
+    Aborted,
     /// A peer's replica sketch opening does not match the commitment it sent as itself.
     DigestCommitMismatch { peer: usize },
 }
@@ -408,11 +410,43 @@ pub struct DpfRam {
     /// Test-only deviation in [`DpfRam::check_replicas`]: echo the peers' messages instead of sketching.
     #[doc(hidden)]
     pub fault_echo_replica: bool,
+    /// Set when an operation failed; every later operation is refused.
+    poisoned: bool,
 }
 
 impl DpfRam {
     pub fn new(mem: RssMem, cfg: ScanConfig) -> Self {
-        Self { mem, g: AesGgm::new(), cfg, t: 0, pool: None, fault_echo_replica: false }
+        Self { mem, g: AesGgm::new(), cfg, t: 0, pool: None, fault_echo_replica: false, poisoned: false }
+    }
+
+    /// Run one protocol operation. A poisoned party refuses it. If it fails, this party is poisoned and sends each
+    /// peer an empty abort marker: a peer blocked on this party's next message receives the marker instead, fails
+    /// its own length check, and aborts in turn, so no honest party waits forever or continues out of step (a
+    /// retry with the same access number would reuse masks and pads). The access counter is not resynchronised; the
+    /// session ends.
+    pub(crate) fn guarded<C: Chan3, T>(&mut self, ctx: &mut PartyCtx, chan: &mut C, f: impl FnOnce(&mut Self, &mut PartyCtx, &mut C) -> Result<T, RamError>) -> Result<T, RamError> {
+        if self.poisoned {
+            return Err(RamError::Aborted);
+        }
+        let r = f(self, ctx, chan);
+        if r.is_err() {
+            self.poison_and_abort(ctx, chan);
+        }
+        r
+    }
+
+    /// Mark this party aborted and tell both peers.
+    pub fn poison_and_abort(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3) {
+        if !self.poisoned {
+            self.poisoned = true;
+            let (n, p) = (ctx.next(), ctx.prev());
+            chan.send(n, Vec::new());
+            chan.send(p, Vec::new());
+        }
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     pub(crate) fn pool_threads(&self) -> Option<usize> {
@@ -538,6 +572,10 @@ impl DpfRam {
 
     /// Batched reads: one shift round, one pass over the memory for all accesses, one reshare round.
     pub fn read_batch(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3, idx: &[RssWord], preps: &[AccessPrep]) -> Result<Vec<RssVec>, RamError> {
+        self.guarded(ctx, chan, |s, ctx, chan| s.read_batch_inner(ctx, chan, idx, preps))
+    }
+
+    fn read_batch_inner(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3, idx: &[RssWord], preps: &[AccessPrep]) -> Result<Vec<RssVec>, RamError> {
         let (out, _) = self.read_additive(ctx, chan, idx, preps)?;
         self.t += idx.len() as u64;
         let r = ctx.reshare(chan, &out)?;
@@ -547,6 +585,10 @@ impl DpfRam {
 
     /// Batched additive updates `D[i_k] += Delta_k` (any indices, repeated ones accumulate): one round, one pass.
     pub fn add_batch(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3, idx: &[RssWord], delta: &[RssVec], preps: &[AccessPrep]) -> Result<(), RamError> {
+        self.guarded(ctx, chan, |s, ctx, chan| s.add_batch_inner(ctx, chan, idx, delta, preps))
+    }
+
+    fn add_batch_inner(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3, idx: &[RssWord], delta: &[RssVec], preps: &[AccessPrep]) -> Result<(), RamError> {
         assert_eq!(idx.len(), preps.len());
         assert_eq!(idx.len(), delta.len());
         let w = self.mem.w;
@@ -578,6 +620,10 @@ impl DpfRam {
 
     /// `D[i] = M`: two rounds (shifts; `c = M - old - beta`), a read pass and an update pass.
     pub fn write(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3, idx: RssWord, val: &RssVec, prep: &AccessPrep) -> Result<(), RamError> {
+        self.guarded(ctx, chan, |s, ctx, chan| s.write_inner(ctx, chan, idx, val, prep))
+    }
+
+    fn write_inner(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3, idx: RssWord, val: &RssVec, prep: &AccessPrep) -> Result<(), RamError> {
         let w = self.mem.w;
         self.check_prep(prep, self.t, AccessKind::Modify)?;
         let (old, shifts) = self.read_additive(ctx, chan, &[idx], std::slice::from_ref(prep))?;
@@ -605,7 +651,11 @@ impl DpfRam {
     /// without computing one. What it does not catch: a malicious custodian that keeps an honest copy for the check
     /// and uses another in reads and writes; read outputs are not authenticated, so the backend's security against
     /// a malicious custodian is not claimed.
-    pub fn check_replicas(&self, ctx: &mut PartyCtx, chan: &mut impl Chan3, contribution: [u8; 16], salt: [u8; 16]) -> Result<(), RamError> {
+    pub fn check_replicas(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3, contribution: [u8; 16], salt: [u8; 16]) -> Result<(), RamError> {
+        self.guarded(ctx, chan, |s, ctx, chan| s.check_replicas_inner(ctx, chan, contribution, salt))
+    }
+
+    fn check_replicas_inner(&self, ctx: &mut PartyCtx, chan: &mut impl Chan3, contribution: [u8; 16], salt: [u8; 16]) -> Result<(), RamError> {
         use dark_nonlin::turboshake::turboshake256;
         let h = |label: &[u8], parts: &[&[u8]]| -> Vec<u8> {
             let mut m = label.to_vec();
