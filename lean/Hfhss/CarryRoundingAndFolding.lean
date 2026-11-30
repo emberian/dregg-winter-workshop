@@ -4,7 +4,7 @@ import Hfhss.TracedMatrixHss
 /-!
 # Carry-Extracted Rounding, `Hole B` Slack Falsifier, Ozaki CRT, `Φ₈₁` Lookup & Adjoint GDN
 
-Standalone zero-Mathlib mechanization of:
+Standalone mechanization of:
 1. **Universal Theorem 1 (`damgard_divisible_modulus_carry_rounding`, `2026/1058`)**:
    Exact 3-custodian carry-extracted rounding for `q = Δ * t` (`c ≤ 2` and exact cancellation
    of arbitrary mod-`q` wrap count `k`).

@@ -1,7 +1,7 @@
 /-!
 # Riesel-61 (`p61 = 2^61 - 2^54 + 1`) Hardware Reducer, Roots & Quintic `B61Ext5`
 
-Standalone zero-Mathlib mechanization of:
+Standalone mechanization of:
 1. The 61-bit Riesel prime `p61 = 2^61 - 2^54 + 1 = 127 * 2^54 + 1` and 122-bit product bounds.
 2. Universal soundness of the multiplier-free 122-bit hardware reducer (`reduceP61`) and its
    exact equivalence with the two-wire-concatenation (`|||`) 7-bit suffix-sum decomposition
