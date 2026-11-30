@@ -146,6 +146,9 @@ pub struct Run {
 /// Everything fixed by the shape: the program, the coprocessors, the layout.
 pub struct System {
     sched: Schedule,
+    /// Per call, the cycle of each cell it reads, and of each word it writes, in order.
+    read_cycles: [Vec<usize>; 5],
+    write_cycles: [Vec<usize>; 5],
     circuit: CircuitTable,
     sha: [ShaCall; 3],
     ecdsa: EcdsaCo,
@@ -189,7 +192,20 @@ impl System {
         specs.extend(ram_names.iter().map(|(n, v)| (n.as_str(), *v)));
         let layout = Layout::new(&specs).map_err(|e| art(format!("{e:?}")))?;
         let ram = TwistCo::new(&layout, "ram", params, Init::Zero).map_err(|e| art(format!("{e:?}")))?;
-        Ok(Self { sched, circuit, sha, ecdsa, dfa, ram, layout, log_cells })
+        let input = sh.input_cells;
+        let read_cycles: [Vec<usize>; 5] = core::array::from_fn(|f| sched.reads(f).iter().map(|(i, _)| input + i).collect());
+        let mut write_cycles: [Vec<usize>; 5] = Default::default();
+        for (f, slot) in write_cycles.iter_mut().enumerate() {
+            let mut ws = sched.writes(f);
+            ws.sort_by_key(|(_, e)| if let Event::Write { word, .. } = *e { word } else { usize::MAX });
+            for (k, (i, e)) in ws.iter().enumerate() {
+                if !matches!(e, Event::Write { word, .. } if *word == k) {
+                    return Err(art(format!("call {f} does not write its output words in order")));
+                }
+                slot.push(input + i);
+            }
+        }
+        Ok(Self { sched, read_cycles, write_cycles, circuit, sha, ecdsa, dfa, ram, layout, log_cells })
     }
 
     pub fn schedule(&self) -> &Schedule {
@@ -240,15 +256,27 @@ impl System {
 
     /// Table position of bit `j` of byte `d` of what call `f` reads.
     pub fn call_input_bit(&self, f: usize, d: usize, j: usize) -> usize {
-        let (i, _) = self.sched.reads(f)[d / 8];
-        self.ram_bit(ColumnId::Rv, self.cycle(i), 8 * (d % 8) + j)
+        self.ram_bit(ColumnId::Rv, self.read_cycles[f][d / 8], 8 * (d % 8) + j)
+    }
+
+    /// Table position of bit `j` of the automaton's symbol `r`.
+    pub fn dfa_symbol_bit(&self, r: usize, j: usize) -> usize {
+        self.dfa.symbol_bit(&self.layout, r, j).expect("a symbol of the automaton")
+    }
+
+    /// Whether the automaton accepts `word` padded with zeros.
+    pub fn automaton_accepts(&self, word: &[u8]) -> bool {
+        self.dfa.accepts(word).expect("a total automaton")
+    }
+
+    /// The memory cycles of call `f`'s reads, in order.
+    pub fn call_read_cycles(&self, f: usize) -> &[usize] {
+        &self.read_cycles[f]
     }
 
     /// Table position of bit `j` of byte `d` of what call `f` writes.
     pub fn call_output_bit(&self, f: usize, d: usize, j: usize) -> usize {
-        let writes = self.sched.writes(f);
-        let (i, _) = writes.iter().copied().find(|(_, e)| matches!(e, Event::Write { word, .. } if *word == d / 8)).expect("a written word");
-        self.ram_bit(ColumnId::Wv, self.cycle(i), 8 * (d % 8) + j)
+        self.ram_bit(ColumnId::Wv, self.write_cycles[f][d / 8], 8 * (d % 8) + j)
     }
 
     /// The public words of the program's input state: `(variable, value)`.
@@ -274,6 +302,10 @@ impl System {
         }
         if stmt.prefix().len() != sh.prefix_len {
             return bad("the challenge and origin do not give the program's prefix length");
+        }
+        // `glue_sound`'s `hlt`: the byte after the prefix and the last byte are clientDataJSON bytes.
+        if sh.prefix_len >= sh.cdj_len {
+            return bad("the clientDataJSON is not longer than the prefix");
         }
         if !stmt.base.is_multiple_of(8 * self.cells() as u64) {
             return bad("base is not a multiple of the memory size");

@@ -1,4 +1,8 @@
-//! A zero-knowledge WebAuthn assertion verifier on the semantic zkVM (`docs/SEMANTIC_ZKVM.md`).
+//! A WebAuthn assertion verifier on the semantic zkVM (`docs/SEMANTIC_ZKVM.md`), meant to be
+//! zero-knowledge and not yet: it is sound (see the chain in `lean/PanZk/Passkey/Chain.lean`), but
+//! it runs the spine's plain commitment and the coprocessors' non-hiding provers, so a proof is not
+//! simulated and reveals more than the statement. The hiding spine (§2.1) and zero-knowledge modes
+//! for Twist, the SHA-256 and P-256 descriptors and the automaton are what it waits for.
 //!
 //! The relation is `PanZk.Passkey.Relation.verifies` (`lean/PanZk/Passkey/Relation.lean`): an
 //! assertion for a public RP ID, challenge and origin, signed by the credential behind a public

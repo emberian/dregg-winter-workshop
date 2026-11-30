@@ -4,14 +4,20 @@
 //! Tests marked `#[ignore]` prove; run them on a build box with `--ignored`. The others build the
 //! system and check tables against the wiring without proving.
 //!
-//! Every tooth is a table in which one thing is wrong, rejected by the real verifier and accepted by
-//! a verifier with exactly that check removed.
+//! Every tooth is a table in which one thing is wrong, rejected by the real checks (the verifier
+//! rejects the proof, or the honest prover refuses to write one for the unsatisfied relation) and
+//! proved and accepted under checks with exactly that constraint group removed.
+
+use std::collections::HashSet;
 
 use dsig_realcrypto::p256_ecdsa::U256;
 use dsig_realcrypto::p256_ecdsa_circuit::{Choices, EcdsaCircuit, Pt};
 use panzk_passkey::artifacts;
 use panzk_passkey::statement::{Assertion, Statement};
-use panzk_passkey::system::{CALL_P256, Checks, PasskeyError, Run, System};
+use dsig_twist::ColumnId;
+use panzk_passkey::schedule::Event;
+use panzk_passkey::statement::le_words;
+use panzk_passkey::system::{CALL_JSON, CALL_P256, Checks, PasskeyError, Run, System};
 
 const BASE: u64 = 1 << 20;
 
@@ -82,10 +88,18 @@ fn coprocessor(r: Result<(), PasskeyError>) -> &'static str {
     }
 }
 
-/// The checks with the wiring's constraints on `positions` removed.
-fn without(mut checks: Checks, positions: &[usize]) -> Checks {
-    checks.wiring.equal.retain(|(p, q)| !positions.contains(p) && !positions.contains(q));
-    checks.wiring.fixed.retain(|(p, _)| !positions.contains(p));
+/// The checks without the constants on `positions`.
+fn without_constants(mut checks: Checks, positions: &[usize]) -> Checks {
+    let set: HashSet<usize> = positions.iter().copied().collect();
+    checks.wiring.fixed.retain(|(p, _)| !set.contains(p));
+    checks
+}
+
+/// The checks without the copies between a position of `a` and a position outside `keep`.
+fn without_copies(mut checks: Checks, a: &[usize], keep: &[usize]) -> Checks {
+    let a: HashSet<usize> = a.iter().copied().collect();
+    let keep: HashSet<usize> = keep.iter().copied().collect();
+    checks.wiring.equal.retain(|&(p, q)| !((a.contains(&p) && !keep.contains(&q)) || (a.contains(&q) && !keep.contains(&p))));
     checks
 }
 
@@ -170,7 +184,7 @@ fn tooth_wrong_rp_id() {
     let checks = sys.checks(&evil).unwrap();
     assert_eq!(coprocessor(outcome(&sys, &evil, &run, &checks)), "wiring");
     let rp = sys.schedule().vars.rp_id_hash;
-    let weak = without(checks, &(0..4).flat_map(|i| input_word(&sys, rp + i)).collect::<Vec<_>>());
+    let weak = without_constants(checks, &(0..4).flat_map(|i| input_word(&sys, rp + i)).collect::<Vec<_>>());
     assert_eq!(coprocessor(outcome(&sys, &evil, &run, &weak)), "accepted");
 }
 
@@ -186,7 +200,7 @@ fn tooth_wrong_challenge() {
     let checks = sys.checks(&evil).unwrap();
     assert_eq!(coprocessor(outcome(&sys, &evil, &run, &checks)), "wiring");
     let (p, pw) = (sys.schedule().vars.prefix, sys.schedule().shape.pw);
-    let weak = without(checks, &(0..pw).flat_map(|i| input_word(&sys, p + i)).collect::<Vec<_>>());
+    let weak = without_constants(checks, &(0..pw).flat_map(|i| input_word(&sys, p + i)).collect::<Vec<_>>());
     assert_eq!(coprocessor(outcome(&sys, &evil, &run, &weak)), "accepted");
 }
 
@@ -261,7 +275,9 @@ fn tooth_swapped_key() {
     let checks = sys.checks(&stmt).unwrap();
     assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &checks)), "wiring");
     let key: Vec<usize> = (10..42).chain(45..77).flat_map(|d| (0..8).map(move |j| (d, j))).map(|(d, j)| sys.call_input_bit(CALL_P256, d, j)).collect();
-    let weak = without(checks, &key);
+    // Keep the read-only ties of the call's own read cycles; drop the copies to the key limbs.
+    let keep: Vec<usize> = sys.call_read_cycles(CALL_P256).iter().flat_map(|&c| (0..64).map(move |b| (c, b))).map(|(c, b)| sys.ram_bit(ColumnId::Wv, c, b)).collect();
+    let weak = without_copies(checks, &key, &keep);
     assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &weak)), "accepted");
 }
 
@@ -290,4 +306,110 @@ fn tooth_truncated_json() {
 #[ignore = "proves"]
 fn tooth_duplicate_origin() {
     naive_parser_accepts("duplicate_origin_chrome_length");
+}
+
+/// The forgery of `tooth_stale_prefix_reads`.
+fn stale_prefix() -> (System, Statement, Run) {
+    let (stmt, a) = vector("valid");
+    let mut evil = stmt.clone();
+    evil.challenge[0] ^= 0xFF;
+    let sys = system(&evil);
+    let mut run = sys.run(&evil, &a).unwrap();
+    let claimed = le_words(&evil.prefix(), sys.schedule().shape.pw);
+    let input = sys.schedule().shape.input_cells;
+    // Word j of the clientDataJSON is the j-th cell the automaton call reads; the prefix check's
+    // load of it is the first load of that cell.
+    let cells: Vec<usize> = sys.schedule().reads(CALL_JSON).iter().map(|(_, e)| e.cell()).collect();
+    let mut forged = 0;
+    let prefix_len = sys.schedule().shape.prefix_len;
+    for (j, &claim) in claimed.iter().enumerate() {
+        let (i, _) = sys.schedule().events.iter().enumerate().find(|(_, e)| matches!(e, Event::Load { cell, .. } if *cell == cells[j])).expect("a prefix load");
+        let c = input + i;
+        // Only the prefix's bytes of the word are claimed; the byte after the prefix stays.
+        let mask = (0..8).filter(|b| 8 * j + b < prefix_len).fold(0u64, |m, b| m | (0xFF << (8 * b)));
+        let want = (run.trace.rv[c] & !mask) | (claim & mask);
+        if run.trace.rv[c] != want {
+            run.trace.inc[c] = want ^ run.trace.rv[c];
+            run.trace.rv[c] = want;
+            run.trace.wv[c] = want;
+            forged += 1;
+        }
+    }
+    assert!(forged > 0, "the challenge changes some prefix word");
+    run.wires = sys.wires(&sys.input_state(&evil, &run.trace));
+    (sys, evil, run)
+}
+
+/// Memory: the statement names another challenge (of the same length), and the forged trace has
+/// the prefix loads return the claimed prefix words where they differ from memory, as read-only
+/// cycles with the increments of writing them. Every copy and constant holds; Twist rejects, and
+/// the checks without the memory argument accept.
+#[test]
+#[ignore = "proves"]
+fn tooth_stale_prefix_reads() {
+    let (sys, evil, run) = stale_prefix();
+    let checks = sys.checks(&evil).unwrap();
+    assert!(sys.wiring_holds(&checks, &sys.table(&run).unwrap()), "the forgery is in the memory alone");
+    assert_eq!(coprocessor(outcome(&sys, &evil, &run, &checks)), "ram");
+    let mut weak = checks.clone();
+    weak.ram = false;
+    assert_eq!(coprocessor(outcome(&sys, &evil, &run, &weak)), "accepted");
+}
+
+/// COSE_Key: the memory holds a key whose alg byte is not ES256's (`0x39`, the head of a
+/// two-byte negative integer), under a commitment to exactly those bytes, with the coordinates
+/// and the signature of `valid`. `es256Key` reads no key from it. The thirteen constant bytes of
+/// `es256Template` reject it; without the eight pins of the alg byte it is accepted.
+#[test]
+#[ignore = "proves"]
+fn tooth_cose_alg_byte() {
+    let (mut stmt, mut a) = vector("valid");
+    a.cose_key[4] = 0x39;
+    let mut key = a.cose_key.clone();
+    key.extend_from_slice(&a.blind);
+    stmt.key_commitment = dsig_realcrypto::sha256::sha256(&key);
+    let sys = system(&stmt);
+    let run = sys.run(&stmt, &a).unwrap();
+    let checks = sys.checks(&stmt).unwrap();
+    assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &checks)), "wiring");
+    let alg: Vec<usize> = (0..8).map(|j| sys.call_input_bit(CALL_P256, 4, j)).collect();
+    let weak = without_constants(checks, &alg);
+    assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &weak)), "accepted");
+}
+
+/// Padding: the clientDataJSON is the prefix and a comma (`truncated_after_prefix`), and the
+/// automaton's word continues it with `"x":1}` in the padding symbols, which makes it JSON. The
+/// padding pins reject it; without the pins of those six symbols it is accepted.
+#[test]
+#[ignore = "proves"]
+fn tooth_automaton_padding() {
+    let (stmt, a) = vector("truncated_after_prefix");
+    let sys = system(&stmt);
+    let mut run = sys.run(&stmt, &a).unwrap();
+    let tail = b"\"x\":1}";
+    run.cdj.extend_from_slice(tail);
+    assert!(sys.automaton_accepts(&run.cdj), "the continued word is accepted by the automaton");
+    let checks = sys.checks(&stmt).unwrap();
+    assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &checks)), "wiring");
+    let pins: Vec<usize> = (stmt.cdj_len..stmt.cdj_len + tail.len()).flat_map(|r| (0..8).map(move |j| (r, j))).map(|(r, j)| sys.dfa_symbol_bit(r, j)).collect();
+    let weak = without_constants(checks, &pins);
+    assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &weak)), "accepted");
+}
+
+/// The forgeries of the memory, COSE_Key and padding teeth are what those teeth say, without
+/// proving.
+#[test]
+fn forgeries_are_in_one_place() {
+    let (sys, evil, run) = stale_prefix();
+    assert!(sys.wiring_holds(&sys.checks(&evil).unwrap(), &sys.table(&run).unwrap()));
+
+    let (stmt, a) = vector("truncated_after_prefix");
+    let sys = system(&stmt);
+    let mut run = sys.run(&stmt, &a).unwrap();
+    let checks = sys.checks(&stmt).unwrap();
+    assert!(sys.wiring_holds(&checks, &sys.table(&run).unwrap()), "the glue accepts the truncated text");
+    assert!(!sys.automaton_accepts(&run.cdj));
+    run.cdj.extend_from_slice(b"\"x\":1}");
+    assert!(sys.automaton_accepts(&run.cdj));
+    assert!(!sys.wiring_holds(&checks, &sys.table(&run).unwrap()));
 }
