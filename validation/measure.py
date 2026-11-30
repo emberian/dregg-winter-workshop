@@ -103,6 +103,11 @@ def foreign_mean_limit(n):
 
 
 HOLDER_MAX = 0.30  # cores: one foreign thread using more than this on the measurement set contests the capture
+# Foreign threads at nice >= NICED (other lanes' builds run at nice 15 under swarm-build) get about 36/1024 of a core
+# against one of our nice-0 threads, so they fill our idle gaps rather than take our time. Their CPU on the measurement
+# set is recorded separately and does not contest a capture; the self-test's niced trial checks that the workload
+# still gets its CPU next to one.
+NICED = 10
 
 
 def choose_cpus(spec):
@@ -151,10 +156,18 @@ def busy_seconds(a, b, cores):
 
 
 def idle_fractions(window=IDLE_WINDOW):
+    """Per measurement core, the fraction of the window not used by un-niced work. CPU of threads at nice >= NICED
+    (charged to the core they last ran on) counts as idle, for the reason given at NICED."""
+    ta, _ = thread_sample()
     a = core_ticks()
     time.sleep(window)
     b = core_ticks()
-    return {c: round(1 - (b[c][0] - a[c][0]) / max(1, b[c][1] - a[c][1]), 4) for c in MEAS}
+    tb, _ = thread_sample()
+    niced = {}
+    for tid, (tgid, ticks, cpu, comm, nice) in tb.items():
+        if nice >= NICED and tgid != os.getpid():
+            niced[cpu] = niced.get(cpu, 0) + ticks - ta.get(tid, (tgid, ticks))[1]
+    return {c: round(1 - max(0, b[c][0] - a[c][0] - niced.get(c, 0)) / max(1, b[c][1] - a[c][1]), 4) for c in MEAS}
 
 
 def running_on(cores):
@@ -240,7 +253,7 @@ def thread_sample():
             continue
         f = raw[raw.rindex(")") + 2:].split()
         tgid, tid = int(d.parent.parent.parent.name), int(d.parent.name)
-        threads[tid] = (tgid, int(f[11]) + int(f[12]), int(f[36]), raw[raw.index("(") + 1:raw.rindex(")")])
+        threads[tid] = (tgid, int(f[11]) + int(f[12]), int(f[36]), raw[raw.index("(") + 1:raw.rindex(")")], int(f[16]))
         if tid == tgid:
             parent[tgid] = int(f[1])
     return threads, parent
@@ -258,16 +271,19 @@ def tree_pids(root, parent):
     return out
 
 
-def worst_foreign_thread(before, after, ours, dt):
-    """The foreign thread with the most CPU on the measurement set between two samples: (cores, tid, comm, cpu)."""
-    worst = (0.0, None, None, None)
-    for tid, (tgid, ticks, cpu, comm) in after.items():
+def foreign_threads(before, after, ours, dt):
+    """Foreign CPU on the measurement set between two samples, charged to each thread's last core: (the busiest
+    un-niced foreign thread as (cores, tid, comm, cpu), total niced foreign cores)."""
+    worst, niced = (0.0, None, None, None), 0.0
+    for tid, (tgid, ticks, cpu, comm, nice) in after.items():
         if tgid in ours or cpu not in MEAS:
             continue
         rate = (ticks - before.get(tid, (tgid, ticks))[1]) / HZ / dt
-        if rate > worst[0]:
+        if nice >= NICED:
+            niced += rate
+        elif rate > worst[0]:
             worst = (rate, tid, comm, cpu)
-    return worst
+    return worst, niced
 
 
 def run_pinned(cmd, cores):
@@ -284,7 +300,7 @@ def run_pinned(cmd, cores):
         t0, ticks0 = time.monotonic(), core_ticks()
         child = subprocess.Popen(cmd, stdout=out, start_new_session=True)
         last_t, last_ticks, last_ours, last_threads = t0, ticks0, 0.0, threads0
-        holder = (0.0, None, None, None)
+        holder, niced_s = (0.0, None, None, None), 0.0
         limit = min(t0 + CAPTURE_TIMEOUT, DEADLINE)
         while True:
             if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
@@ -300,8 +316,11 @@ def run_pinned(cmd, cores):
                 ticks, ours = core_ticks(), tree_cpu_seconds(child.pid)
                 threads, parent = thread_sample()
                 mine = tree_pids(child.pid, parent) | {os.getpid()}
-                holder = max(holder, worst_foreign_thread(last_threads, threads, mine, now - last_t), key=lambda h: h[0])
-                peak_foreign = max(peak_foreign, (busy_seconds(last_ticks, ticks, MEAS) - (ours - last_ours)) / (now - last_t))
+                worst, niced = foreign_threads(last_threads, threads, mine, now - last_t)
+                holder = max(holder, worst, key=lambda h: h[0])
+                niced_s += niced * (now - last_t)
+                peak_foreign = max(peak_foreign, (busy_seconds(last_ticks, ticks, MEAS) - (ours - last_ours)) / (now - last_t)
+                                   - niced)
                 last_t, last_ticks, last_ours, last_threads = now, ticks, ours, threads
         t1, ticks1 = time.monotonic(), core_ticks()
         ours_total = zombie_cpu_seconds(child.pid)
@@ -311,9 +330,9 @@ def run_pinned(cmd, cores):
     if child.returncode:
         raise subprocess.CalledProcessError(child.returncode, cmd)
     busy = busy_seconds(ticks0, ticks1, MEAS)
-    mean_foreign = (busy - ours_total) / (t1 - t0)
+    mean_foreign = (busy - ours_total - niced_s) / (t1 - t0)
     stats = dict(measurement_cpus=list(cores), seconds=round(t1 - t0, 3), meas_busy_cpu_s=round(busy, 3),
-                 own_cpu_s=round(ours_total, 3), foreign_mean_cores=round(mean_foreign, 3),
+                 own_cpu_s=round(ours_total, 3), niced_foreign_cpu_s=round(niced_s, 3), foreign_mean_cores=round(mean_foreign, 3),
                  foreign_peak_cores=round(peak_foreign, 3), worst_foreign_thread_cores=round(holder[0], 3),
                  worst_foreign_thread=[holder[1], holder[2], holder[3]], loadavg=os.getloadavg(),
                  sampled_group_rss_kib=int(peak_rss))
@@ -361,8 +380,8 @@ def capture(requested):
 SPIN = ["sh", "-c", "for i in 1 2 3 4; do timeout 3 sh -c 'while :; do :; done' & done; wait"]
 
 
-def intruder(core):
-    return subprocess.Popen(["taskset", "-c", str(core), "sh", "-c", "while :; do :; done"])
+def intruder(core, nice=0):
+    return subprocess.Popen(["taskset", "-c", str(core), "nice", "-n", str(nice), "sh", "-c", "while :; do :; done"])
 
 
 def self_test_isolation():
@@ -377,9 +396,10 @@ def self_test_isolation():
     if wait_idle(timeout=120) is None:
         raise SystemExit("self-test inconclusive: measurement cores not idle before the test")
     work = MEAS[1:5]
-    trials = (("baseline", []), ("inside_unused", [MEAS[0]]), ("inside_workload", list(work)), ("outside", [outside[0]]))
-    for where, cores in trials:
-        procs = [intruder(c) for c in cores]
+    trials = (("baseline", [], 0), ("inside_unused", [MEAS[0]], 0), ("inside_workload", list(work), 0),
+              ("inside_workload_niced", list(work), 15), ("outside", [outside[0]], 0))
+    for where, cores, nice in trials:
+        procs = [intruder(c, nice) for c in cores]
         try:
             time.sleep(1)
             idle = idle_fractions()
@@ -389,12 +409,17 @@ def self_test_isolation():
             for p in procs:
                 p.kill()
                 p.wait()
-        report[where] = dict(intruder_cpus=cores, idle_check_refused=refused,
+        report[where] = dict(intruder_cpus=cores, intruder_nice=nice, idle_check_refused=refused,
                              intruder_cores_idle=[idle.get(c) for c in cores], capture=stats)
         print(where, report[where], flush=True)
         time.sleep(3)
     want_refuse = {"baseline": False, "inside_unused": True, "inside_workload": True, "outside": False}
     ok = all(report[w]["idle_check_refused"] == r and report[w]["capture"]["contested"] == r for w, r in want_refuse.items())
+    # nice-15 busy loops on all four workload cores: neither the idle check nor the capture is contested, the loops are
+    # recorded as niced foreign CPU, and the workload still gets at least 90% of its CPU next to them
+    nt = report["inside_workload_niced"]
+    ok = ok and not nt["idle_check_refused"] and not nt["capture"]["contested"]
+    ok = ok and nt["capture"]["own_cpu_s"] >= 0.9 * 12 and nt["capture"]["niced_foreign_cpu_s"] > 0
     # the refusals must come from the busy loops' own cores, not from noise elsewhere
     ok = ok and all(v < CORE_IDLE_MIN for w in ("inside_unused", "inside_workload") for v in report[w]["intruder_cores_idle"])
     # the workload really burned its 4 x 3 s, and was counted as ours (not foreign); sharing all four cores with busy
