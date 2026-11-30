@@ -207,25 +207,32 @@ Proved by VOLE-in-the-head (`panzk-voleith`), at `afbc734` on a 24-core box unde
 the Quicksilver sum unmasked it names the counter, and against the real protocol it names
 neither.
 
-**P-256, not built.** Its key `(x, y)` and digest `e` are secret, and they are bits of the
-binary half: `VoleSystem::shared` gives the 768 of them as forms. Two routes are open, and both
-need P-256 proved in zero knowledge over `F_p` with `x`, `y` and `e` committed rather than public:
+**P-256 and the link.** P-256's key `(x, y)` and digest `e` are secret, and they are bits of the
+binary half: `VoleSystem::instance` gives the 768 of them as forms. The link is a MAC after Frigo
+and shelat (ePrint 2024/2010, Protocol 3.8). Both proofs commit `x`, `y`, `e` and masks; challenges
+drawn after both commitments give, per repetition `r`, six `a_{r,j} ∈ GF(2^128)`; the prover
+reveals `m_r = sum_j a_{r,j} X_j + b_r` over the six 128-bit blocks `X_j`.
 
-* *VOLE-in-the-head and a MAC link* (the design of `VOLEITH.md` §6, after Frigo and shelat
-  2024/2010, Protocol 3.8). Both proofs commit `x`, `y`, `e` and a uniform 128-bit mask `b`;
-  `a_1 .. a_6` in `GF(2^128)` are drawn after both commitments; the prover reveals
-  `m = sum a_j X_j + b` over the six 128-bit blocks `X_j`. On the VOLE side `m` is a `GF(2)`-linear
-  form of committed bits, so it costs 128 claims. On the `F_p` side each bit of `m` is a parity,
-  `S_t = sum_k M_{t,k}(a) x_k + b_t = 2 q_t + m_t`, a running sum and a 10-bit `q_t` per bit.
-  Hiding: `b` is uniform. Soundness: for different bits on the two sides, `sum a_j (X_j - X'_j)`
-  is uniform, so the MACs agree with probability `2^-128`. Missing: public inputs that arrive
-  after the commitment, in `panzk-voleith` (late claims) and in `dsig-piop`'s hiding mode, and a
-  P-256 descriptor with the key and digest committed, forced equal across the 512 rows of `ec`
-  that read them, and with the parity table.
-* *The hiding spine for everything* (`SEMANTIC_ZKVM.md` §2.1). The slice already runs there
-  (`System::embedded_zk`: `XorAndZkCo`, `TwistZkCo`, `WiringZk`), and this binary half's circuits
-  would run as `XorAndZkCo`. Missing: a zero-knowledge prime-field coprocessor, that is
-  `prove_zk` with deferred columns and zero-knowledge BitZ bridges onto the hiding table.
+* Algebra, proved (`lean/PanZk/Passkey/MacLink.lean`): binding per repetition
+  (`mac_change_one`, probability `1/|F|`), hiding (`mac_hiding`), and the parity fact the `F_p`
+  side computes each bit with (`parity_eq_xor`). Three repetitions (`mac::REPS`), because the
+  link challenge is a Fiat-Shamir round of its own and one 128-bit MAC (`2^-128` per query) is
+  below the QROM sets' `2^-265`; three give `2^-384`. Their independence is not formalised.
+* The VOLE side, built (`mac.rs`, `VoleSystem::prove_linked` / `verify_linked`, on
+  `panzk-voleith`'s late claims): 384 mask wires; each MAC bit is a `GF(2)`-linear form of
+  committed wires, checked as a late claim. `tests/vole_link.rs`: the revealed MACs are those of
+  the assertion's own key and digest, and the MACs of another key, of a digest one bit off, one
+  bit off in any repetition, or under another external commitment are rejected.
+* The `F_p` side, not built. With `p256-descriptor`: variant A of the P-256 descriptor (512 rows,
+  `p256EcdsaA_sound`) reads `x`, `y` once from the `key` table and `e` once from `fin` as committed
+  limbs, behind a generator option, and exposes a hook to add tables. The link table goes in
+  `lean/Dsig/Emit/P256/Link.lean`: the 768 bits tied to the limbs, 384 mask bits, and per MAC bit
+  a running sum `S = sum_k M_k(a) x_k + b = 2 q + m` with `q` of 10 bits. It needs public columns
+  fixed after the commitment in `dsig-piop`'s hiding mode (`zk.rs`, unowned). Variant B' needs
+  the key public and so does not fit a zero-knowledge proof.
+
+The other route, everything on the hiding spine, needs a zero-knowledge prime-field coprocessor
+(`prove_zk` with deferred columns and zero-knowledge BitZ bridges) instead of the link.
 
 **The binary half on both backends, measured.** `examples/binary_zk_spine.rs` proves the same
 rows on the hiding spine (`XorAndZkCo` and `WiringZk`, each claim as a linear row the wiring
