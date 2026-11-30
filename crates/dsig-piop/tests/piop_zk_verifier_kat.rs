@@ -7,7 +7,9 @@
 //! Each case records the descriptor bytes, the public columns, the proof bytes up to the WHIR
 //! openings (the Lean model stops where the commitment scheme starts) and the Rust verdict: the
 //! rejection reason, or every claim the PIOP half leaves on the committed columns, the Libra
-//! masks and the `psi` limbs, with its point and value. Every honest proof also passes the whole
+//! masks and the `psi` limbs, with its point and value. The `case2` lines are two-phase proofs of
+//! `phase2_parity` (`zk::verify_zk2_unopened`), with the external bytes and the parity column the
+//! verifier is given; its coefficient columns are computed from the challenge on both sides. Every honest proof also passes the whole
 //! `verify_zk_closed`, WHIR openings included. `Dsig/Piop/PiopZkKatData.lean` holds the cases and
 //! `Dsig/Piop/PiopZkKat.lean` checks the Lean verdict on each. This test fails if that file is not
 //! what the Rust side produces now; with `DSIG_WRITE_PIOP_ZK_KAT=1` it rewrites it.
@@ -18,8 +20,11 @@ use common::*;
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Transcript};
 use dsig_piop::ir::ColumnKind;
-use dsig_piop::zk::{WhirOpenings, ZkClaims, verify_zk_unopened};
-use dsig_piop::{PiopDescriptor, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
+use dsig_piop::zk::{WhirOpenings, ZkClaims, verify_zk2_unopened, verify_zk_unopened};
+use dsig_piop::{
+    Phase2Public, PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof, ZkVerifyError, commit_zk, prove_zk, verify_zk2_closed,
+    verify_zk_closed,
+};
 use std::fmt::Write as _;
 
 const OUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../lean/Dsig/Piop/PiopZkKatData.lean");
@@ -62,7 +67,7 @@ fn publics(w: &Witness) -> String {
     let mut parts = Vec::new();
     for (ti, t) in desc.tables().iter().enumerate() {
         for (ci, c) in t.columns().iter().enumerate() {
-            if c.kind() == ColumnKind::Public {
+            if c.kind() == ColumnKind::Public && !c.second_phase() {
                 let vals: Vec<String> = p.get(t.name(), c.name()).unwrap().iter().map(|v| v.value().to_string()).collect();
                 parts.push(format!("{ti}.{ci}={}", vals.join(",")));
             }
@@ -72,8 +77,18 @@ fn publics(w: &Witness) -> String {
 }
 
 /// `to_bytes` up to the anchor flag: the commitments and every PIOP message, without the anchor
-/// and the WHIR openings.
+/// and the WHIR openings; then the second-phase commitment, if any (in `to_bytes` it follows the
+/// openings).
 fn piop_prefix(p: &ZkPiopProof) -> Vec<u8> {
+    if let Some(p2) = &p.phase2 {
+        let mut first = p.clone();
+        first.phase2 = None;
+        let mut out = piop_prefix(&first);
+        let c = p2.commit.to_bytes();
+        out.extend_from_slice(&(c.len() as u32).to_le_bytes());
+        out.extend_from_slice(&c);
+        return out;
+    }
     let full = p.to_bytes();
     let (a, b) = p.whir_bytes();
     let whir = match &p.whir {
@@ -161,7 +176,80 @@ fn kat() -> String {
     cases("umem", UMEM_CBOR, &umem_witness(&umem, 1, 0, 0, 2, 1, 0, 2, 5), 5, Some(SOME), &mut out);
     cases("umem_time_travel", UMEM_CBOR, &umem_witness(&umem, 2, 1, 5, 1, 0, 0, 2, 5), 6, Some(&[]), &mut out);
     cases("umem_bad_final", UMEM_CBOR, &umem_witness(&umem, 1, 0, 0, 2, 1, 0, 2, 6), 7, Some(&[]), &mut out);
+    phase2_cases(&mut out);
     out
+}
+
+/// The second-phase fixture `phase2_parity` (`Dsig.Ir.phase2ParityDescriptor`).
+const PHASE2_CBOR: &[u8] = include_bytes!("../descriptors/phase2_parity.dsig.cbor");
+const PHASE2_PIN: &str = "c19202713963161dfa82c17664288829301057ff4d3cb51535a20353aacac03f";
+const X0: [u64; 4] = [1, 0, 1, 1];
+const X1: [u64; 4] = [1, 1, 0, 1];
+
+/// `a0, a1, b` at challenge `c`, as `PiopZkKat.phase2Pub`: row `j` is bit `j` of limb 0, 1, 2.
+fn coeffs(c: Ext5) -> [Vec<u64>; 3] {
+    core::array::from_fn(|l| (0..4).map(|j| (c.0[l].value() >> j) & 1).collect())
+}
+
+/// A two-phase proof whose prover takes its coefficients from `values` at the challenge, and
+/// the parity bits `m` it computed.
+fn phase2_proof(desc: &PiopDescriptor, external: &[u8], seed: u8, values: impl Fn(Ext5) -> [Vec<u64>; 3]) -> (ZkPiopProof, Vec<u64>) {
+    let mut rng = XofRng::from_seed([seed; 32]);
+    let mut t = Transcript::new(PROTOCOL);
+    let mut w = Witness::new(desc);
+    set(&mut w, "link", "x0", &X0);
+    set(&mut w, "link", "x1", &X1);
+    let p2 = commit_zk(&w, &mut rng, &mut t).unwrap().draw_phase2(external, &mut t);
+    let k = values(p2.challenge());
+    let s: Vec<u64> = (0..4).map(|j| k[0][j] * X0[j] + k[1][j] * X1[j] + k[2][j]).collect();
+    let q: Vec<u64> = s.iter().map(|v| v / 2).collect();
+    let m: Vec<u64> = s.iter().map(|v| v % 2).collect();
+    let mult: Vec<u64> = (0..2).map(|v| q.iter().filter(|&&x| x == v).count() as u64).collect();
+    for (col, v) in [("a0", &k[0]), ("a1", &k[1]), ("b", &k[2]), ("q", &q), ("m", &m)] {
+        set(&mut w, "link", col, v);
+    }
+    set(&mut w, "bits", "mult", &mult);
+    (p2.finish(&w, &mut rng, &mut t).unwrap().0, m)
+}
+
+/// The verifier's caller: `a0, a1, b` from the challenge, `m` given.
+fn phase2_values<'d>(m: &[u64]) -> impl FnMut(Ext5, &mut Phase2Public<'d>) -> Result<(), WitnessError> + use<'d, '_> {
+    move |c, p| {
+        let k = coeffs(c);
+        for (col, v) in [("a0", &k[0]), ("a1", &k[1]), ("b", &k[2]), ("m", &m.to_vec())] {
+            p.set("link", col, fps(v))?;
+        }
+        Ok(())
+    }
+}
+
+/// `case2` lines: the honest proof, proofs with one message changed, a proof whose prover used
+/// the coefficients of another challenge, and the honest proof checked against other external
+/// bytes. Each records the external bytes the verifier is given and the parity column `m`.
+fn phase2_cases(out: &mut String) {
+    let desc = load(PHASE2_CBOR, PHASE2_PIN);
+    let ext: &[u8] = b"binary-half commitment";
+    let m_col = desc.table("link").and_then(|(_, t)| t.column("m")).unwrap().0;
+    let late = |m: &[u64]| format!("0.{m_col}={}", m.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","));
+    let mut emit = |label: &str, external: &[u8], p: &ZkPiopProof, m: &[u64]| {
+        let public = PublicInputs::new(&desc);
+        let mut values = phase2_values(m);
+        let r = verify_zk2_unopened(&public, p, external, &mut values, &mut Transcript::new(PROTOCOL));
+        writeln!(out, "case2 phase2/{label} {} {} - {} {} {} {}", hex(PROTOCOL), hex(PHASE2_CBOR), hex(external), late(m), hex(&piop_prefix(p)), verdict(r))
+            .unwrap();
+    };
+    let (proof, m) = phase2_proof(&desc, ext, 8, coeffs);
+    verify_zk2_closed(&PublicInputs::new(&desc), &proof, ext, phase2_values(&m), &mut Transcript::new(PROTOCOL))
+        .expect("the honest two-phase proof verifies");
+    emit("proof", ext, &proof, &m);
+    for (t, q) in tampers(&proof) {
+        if ["zc_col_eval", "zc_round_first", "inv_psi_eval", "ch_col_eval", "shape_zc_evals"].contains(&t) {
+            emit(t, ext, &q, &m);
+        }
+    }
+    let (other, m_other) = phase2_proof(&desc, ext, 9, |c| coeffs(c + Ext5::ONE));
+    emit("other_challenge_values", ext, &other, &m_other);
+    emit("other_external", b"another commitment", &proof, &m);
 }
 
 fn lean_file(kat: &str) -> String {
@@ -192,7 +280,7 @@ fn lean_zk_kat_file_is_current() {
 #[test]
 fn descriptors_have_no_eval_checks() {
     // The Lean model refuses descriptors with eval checks (`ZErr.unmodelled`); the KAT uses none.
-    for (cbor, pin) in [(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN), (DETVPA_CBOR, DETVPA_PIN), (UMEM_CBOR, UMEM_PIN)] {
+    for (cbor, pin) in [(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN), (DETVPA_CBOR, DETVPA_PIN), (UMEM_CBOR, UMEM_PIN), (PHASE2_CBOR, PHASE2_PIN)] {
         let d: PiopDescriptor = load(cbor, pin);
         assert!(d.eval_checks().is_empty());
     }

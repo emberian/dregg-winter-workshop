@@ -2,7 +2,7 @@
 # `Dsig.Piop.PiopZkKat` — the Lean hiding-mode verifier agrees with the Rust one on every KAT case
 
 `PiopZkKatData.katLines` (written by `crates/dsig-piop/tests/piop_zk_verifier_kat.rs`) holds
-honest hiding-mode proofs, proofs of unsatisfying witnesses, proofs with one message changed and
+honest hiding-mode proofs (with a second phase too, the `case2` lines), proofs of unsatisfying witnesses, proofs with one message changed and
 proofs with a message of the wrong length, each cut before its WHIR openings, with the verdict of
 `zk::verify_zk_unopened`. For each case this file decodes the descriptor with
 `decodeDescriptorBytes`, runs `PiopZkFs.verifyZkBytes` (the model `ZkVerifier.verifyZk` over the
@@ -39,12 +39,30 @@ def render (d : CanonicalDescriptor) : Except ZErr (ZClaims Ext5) → String
     | .channel => "channel"
     | .unmodelled w => s!"unmodelled:{w}"
 
-/-- The Lean verdict on one KAT line, and the Rust one. -/
+/-- The second-phase public columns of the `phase2_parity` cases at challenge `c`, as
+`crates/dsig-piop/tests/piop_zk_verifier_kat.rs` computes them: bit `j` of limb 0, 1, 2 of `c` is
+row `j` of `a0`, `a1`, `b`; every other column (the parity `m`, which the passkey's binary half
+supplies) is read from the case line. -/
+def phase2Pub (late : TableAssignment) (c : Ext5) : TableAssignment := fun tn cn j =>
+  match cn with
+  | "a0" => Fp61.ofNat ((c.c0.val >>> j) % 2)
+  | "a1" => Fp61.ofNat ((c.c1.val >>> j) % 2)
+  | "b" => Fp61.ofNat ((c.c2.val >>> j) % 2)
+  | _ => late tn cn j
+
+/-- The Lean verdict on one KAT line, and the Rust one. A `case2` line carries the external bytes
+and the second-phase public columns that are not functions of the challenge. -/
 def runCase (line : String) : String × String × String :=
   match line.splitOn " " with
   | ["case", name, proto, cbor, pubs, proof, want] =>
     match decodeDescriptorBytes (unhex cbor) with
-    | some d => (name, render d (verifyZkBytes (unhex proto) (unhex cbor) d (parsePub d pubs) (unhex proof)), want)
+    | some d => (name, render d (verifyZkBytes (unhex proto) (unhex cbor) d (parsePub d pubs) []
+        (fun _ _ _ _ => Fp61.ofNat 0) (unhex proof)), want)
+    | none => (name, "descriptor does not decode", want)
+  | ["case2", name, proto, cbor, pubs, ext, late, proof, want] =>
+    match decodeDescriptorBytes (unhex cbor) with
+    | some d => (name, render d (verifyZkBytes (unhex proto) (unhex cbor) d (parsePub d pubs) (unhex ext)
+        (phase2Pub (parsePub d late)) (unhex proof)), want)
     | none => (name, "descriptor does not decode", want)
   | _ => (line.take 40 |>.toString, "malformed line", "")
 
@@ -64,6 +82,10 @@ def firstDiff (a b : String) : Nat :=
   (n, i, (got.drop (i - min i 40)).take 200 |>.toString, (want.drop (i - min i 40)).take 200 |>.toString))
 #guard katLines.length ≥ 25
 #guard mismatches.isEmpty
+-- the second phase: an accepting case and rejections
+#guard (katLines.filter (·.startsWith "case2 ")).length ≥ 4
+#guard (katLines.filter (·.startsWith "case2 ")).any (fun l => (runCase l).2.2.startsWith "ok")
+#guard (katLines.filter (·.startsWith "case2 ")).any (fun l => !(runCase l).2.2.startsWith "ok")
 -- every kind of verdict the KAT means to cover occurs
 #guard verdicts.any (·.startsWith "ok")
 #guard verdicts.any (·.startsWith "zerocheck:")

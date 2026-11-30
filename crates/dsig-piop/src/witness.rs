@@ -17,6 +17,15 @@ pub enum WitnessError {
     /// The committed stack has `vars` variables, a size without a shipped hiding WHIR schedule
     /// (`dsig_whir::plans`).
     NoSchedule { vars: usize },
+    /// The descriptor has a second phase and this entry point has none, or the other way round:
+    /// a descriptor with a [`crate::ir::SecondPhase`] is proved only by the two-phase hiding
+    /// prover ([`crate::zk::ZkCommitted`]).
+    SecondPhase,
+    /// A first-phase column differs from the one committed (or bound) before the challenge; for
+    /// a public column the names are empty (only a digest of them is kept).
+    FirstPhaseChanged { table: String, column: String },
+    /// The witness given to [`crate::zk::ZkPhase2::finish`] is for another descriptor.
+    DescriptorChanged,
 }
 
 /// `[table][column] -> values`; unassigned columns are empty.
@@ -60,10 +69,13 @@ impl<'d> Columns<'d> {
         Some(&self.cols[ti][ci]).filter(|v| !v.is_empty()).map(Vec::as_slice)
     }
 
-    fn check(&self, kinds: &[ColumnKind], except: &[(usize, usize)]) -> Result<(), WitnessError> {
+    /// Every column of a kind in `kinds`, except those in `except` and, unless `second` holds,
+    /// the second-phase ones, is assigned.
+    fn check(&self, kinds: &[ColumnKind], except: &[(usize, usize)], second: bool) -> Result<(), WitnessError> {
         for (ti, t) in self.desc.tables().iter().enumerate() {
             for (ci, c) in t.columns().iter().enumerate() {
-                if kinds.contains(&c.kind()) && !except.contains(&(ti, ci)) && self.cols[ti][ci].len() != t.rows() {
+                let wanted = kinds.contains(&c.kind()) && !except.contains(&(ti, ci)) && (second || !c.second_phase());
+                if wanted && self.cols[ti][ci].len() != t.rows() {
                     return Err(WitnessError::Missing { table: t.name().into(), column: c.name().into() });
                 }
             }
@@ -84,7 +96,8 @@ impl<'d> Witness<'d> {
         self.0.desc
     }
 
-    /// Assign a committed or public column (exactly `2^log_rows` values).
+    /// Assign a committed or public column (exactly `2^log_rows` values). Second-phase columns
+    /// are assigned here too, after the challenge they depend on is drawn.
     pub fn set(&mut self, table: &str, column: &str, values: Vec<Fp>) -> Result<(), WitnessError> {
         self.0.set(table, column, values, &[ColumnKind::Committed, ColumnKind::Public])
     }
@@ -93,12 +106,13 @@ impl<'d> Witness<'d> {
         self.0.get(table, column)
     }
 
-    /// The public part, for the verifier.
+    /// The public part, for the verifier. Second-phase public columns are left out: the
+    /// verifier computes them from its challenge ([`crate::zk::verify_zk2_closed`]).
     pub fn public_inputs(&self) -> PublicInputs<'d> {
         let mut p = PublicInputs::new(self.0.desc);
         for (ti, t) in self.0.desc.tables().iter().enumerate() {
             for (ci, c) in t.columns().iter().enumerate() {
-                if c.kind() == ColumnKind::Public {
+                if c.kind() == ColumnKind::Public && !c.second_phase() {
                     p.0.cols[ti][ci] = self.0.cols[ti][ci].clone();
                 }
             }
@@ -107,7 +121,12 @@ impl<'d> Witness<'d> {
     }
 
     pub(crate) fn check(&self) -> Result<(), WitnessError> {
-        self.0.check(&[ColumnKind::Committed, ColumnKind::Public], &[])
+        self.0.check(&[ColumnKind::Committed, ColumnKind::Public], &[], true)
+    }
+
+    /// Every first-phase committed and public column is assigned.
+    pub(crate) fn check_first_phase(&self) -> Result<(), WitnessError> {
+        self.0.check(&[ColumnKind::Committed, ColumnKind::Public], &[], false)
     }
 
     pub(crate) fn columns(&self) -> &[Vec<Vec<Fp>>] {
@@ -127,7 +146,12 @@ impl<'d> PublicInputs<'d> {
         self.0.desc
     }
 
+    /// Assign a first-phase public column. A second-phase public column is not assignable here:
+    /// the verifier sets it from its own challenge ([`Phase2Public`]).
     pub fn set(&mut self, table: &str, column: &str, values: Vec<Fp>) -> Result<(), WitnessError> {
+        if self.0.desc.table(table).and_then(|(_, t)| t.column(column)).is_some_and(|(_, c)| c.second_phase()) {
+            return Err(WitnessError::NotAssignable { table: table.into(), column: column.into() });
+        }
         self.0.set(table, column, values, &[ColumnKind::Public])
     }
 
@@ -135,11 +159,69 @@ impl<'d> PublicInputs<'d> {
         self.0.get(table, column)
     }
 
+    /// Every first-phase public column outside `deferred` is assigned, and no second-phase one.
     pub(crate) fn check_except(&self, deferred: &[(usize, usize)]) -> Result<(), WitnessError> {
-        self.0.check(&[ColumnKind::Public], deferred)
+        self.0.check(&[ColumnKind::Public], deferred, false)?;
+        self.second_unset()
+    }
+
+    fn second_unset(&self) -> Result<(), WitnessError> {
+        for (ti, t) in self.0.desc.tables().iter().enumerate() {
+            for (ci, c) in t.columns().iter().enumerate() {
+                if c.second_phase() && c.kind() == ColumnKind::Public && !self.0.cols[ti][ci].is_empty() {
+                    return Err(WitnessError::NotAssignable { table: t.name().into(), column: c.name().into() });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The columns with the second-phase public ones assigned from `values` (a copy).
+    pub(crate) fn with_second(&self, values: Phase2Public<'d>) -> Result<Vec<Vec<Vec<Fp>>>, WitnessError> {
+        let mut cols = self.0.cols.clone();
+        for (ti, t) in self.0.desc.tables().iter().enumerate() {
+            for (ci, c) in t.columns().iter().enumerate() {
+                if c.second_phase() && c.kind() == ColumnKind::Public {
+                    let v = &values.0.cols[ti][ci];
+                    if v.len() != t.rows() {
+                        return Err(WitnessError::Missing { table: t.name().into(), column: c.name().into() });
+                    }
+                    cols[ti][ci] = v.clone();
+                }
+            }
+        }
+        Ok(cols)
     }
 
     pub(crate) fn columns(&self) -> &[Vec<Vec<Fp>>] {
         &self.0.cols
+    }
+}
+
+/// The second-phase public columns, assigned by the verifier's caller from the challenge the
+/// verifier drew ([`crate::zk::verify_zk2_closed`]); nothing else is assignable here.
+pub struct Phase2Public<'d>(Columns<'d>);
+
+impl<'d> Phase2Public<'d> {
+    pub(crate) fn new(desc: &'d PiopDescriptor) -> Self {
+        let mut c = Columns::new(desc);
+        for t in &mut c.cols {
+            for col in t.iter_mut() {
+                col.clear();
+            }
+        }
+        Self(c)
+    }
+
+    pub fn descriptor(&self) -> &'d PiopDescriptor {
+        self.0.desc
+    }
+
+    /// Assign a second-phase public column.
+    pub fn set(&mut self, table: &str, column: &str, values: Vec<Fp>) -> Result<(), WitnessError> {
+        if !self.0.desc.table(table).and_then(|(_, t)| t.column(column)).is_some_and(|(_, c)| c.second_phase()) {
+            return Err(WitnessError::NotAssignable { table: table.into(), column: column.into() });
+        }
+        self.0.set(table, column, values, &[ColumnKind::Public])
     }
 }

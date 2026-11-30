@@ -204,7 +204,9 @@ pub(crate) fn is_sent(table: &Table, deferred: &[(usize, usize)], ti: usize, ci:
 }
 
 /// Bind the descriptor and the public inputs before anything else. Deferred public columns are
-/// not absorbed (the caller's commitment binds them); the list of them is.
+/// not absorbed (the caller's commitment binds them); the list of them is. Second-phase public
+/// columns are not absorbed here: they are fixed after the second-phase challenge and absorbed
+/// then ([`absorb_second_public`]).
 pub(crate) fn bind_statement(desc: &PiopDescriptor, cols: &[Vec<Vec<Fp>>], deferred: &[(usize, usize)], t: &mut Transcript) {
     t.absorb(LABEL_STATEMENT, desc.pin());
     if !deferred.is_empty() {
@@ -213,8 +215,21 @@ pub(crate) fn bind_statement(desc: &PiopDescriptor, cols: &[Vec<Vec<Fp>>], defer
     }
     for (ti, table) in desc.tables().iter().enumerate() {
         for (ci, c) in table.columns().iter().enumerate() {
-            if c.kind() == ColumnKind::Public && deferred.binary_search(&(ti, ci)).is_err() {
+            if c.kind() == ColumnKind::Public && !c.second_phase() && deferred.binary_search(&(ti, ci)).is_err() {
                 t.absorb_fp(LABEL_PUBLIC, &cols[ti][ci]);
+            }
+        }
+    }
+}
+
+pub(crate) const LABEL_SECOND_PUBLIC: &[u8] = b"dsig-piop/zk/phase2-public";
+
+/// Absorb the second-phase public columns, in table and column order.
+pub(crate) fn absorb_second_public(desc: &PiopDescriptor, cols: &[Vec<Vec<Fp>>], t: &mut Transcript) {
+    if let Some(sp) = desc.second_phase() {
+        for &(ti, ci) in sp.columns() {
+            if desc.tables()[ti].columns()[ci].kind() == ColumnKind::Public {
+                t.absorb_fp(LABEL_SECOND_PUBLIC, &cols[ti][ci]);
             }
         }
     }

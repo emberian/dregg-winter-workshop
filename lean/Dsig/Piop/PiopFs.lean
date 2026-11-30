@@ -13,6 +13,7 @@ This file is only used by the differential KAT (`PiopKat.lean`); no theorem depe
 import Dsig.Piop.PiopVerifier
 import Dsig.Piop.Ext5Inv
 import Dsig.Emit.DcborEmit
+import Dsig.Ir.SecondPhase
 
 namespace Dsig.Piop.PiopFs
 
@@ -97,7 +98,8 @@ def fsChan : Chan Ext5 FsSt where
   finish s := if s.proof.isEmpty then .ok () else .error (.parse "trailing")
 
 /-- `Transcript::new(protocol)` and `protocol::bind_statement`: the descriptor pin, the deferred
-list (when nonempty), and every public column that is not deferred. -/
+list (when nonempty), and every public column that is neither deferred nor in the second phase
+(absorbed after the second-phase challenge, `ZkVerifier.phase2Z`). -/
 def initState (protocol : List UInt8) (descBytes : List UInt8) (d : CanonicalDescriptor)
     (pub : TableAssignment) (deferred : List (Nat × Nat)) (proof : List UInt8) : FsSt :=
   let s : FsSt := ⟨#[], [], proof⟩
@@ -107,8 +109,8 @@ def initState (protocol : List UInt8) (descBytes : List UInt8) (d : CanonicalDes
   let s := if deferred.isEmpty then s else absorb s "dsig-piop/deferred".toUTF8.toList
     (deferred.flatMap (fun (ti, ci) => le64 ti ++ le64 ci))
   d.tables.zipIdx.foldl (fun s (t, ti) => t.columns.zipIdx.foldl (fun s (c, ci) => match c with
-    | .pubCol n => if deferred.contains (ti, ci) then s else absorb s "dsig-piop/public".toUTF8.toList
-        (((List.range (2 ^ t.logRows)).map (fun j => le64 (pub t.name n j).val)).flatten)
+    | .pubCol n => if deferred.contains (ti, ci) || isSecondPhase d t.name n then s
+        else absorb s "dsig-piop/public".toUTF8.toList (((List.range (2 ^ t.logRows)).map (fun j => le64 (pub t.name n j).val)).flatten)
     | _ => s) s) s
 
 def ext5Base (a : Fp61) : Ext5 := ⟨a, Fp61.zero, Fp61.zero, Fp61.zero, Fp61.zero⟩

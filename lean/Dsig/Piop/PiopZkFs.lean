@@ -34,6 +34,8 @@ structure ZkProofData where
   zerochecks : List (ScMsg × List Ext5)
   invChecks : List (ScMsg × List Ext5 × List Ext5)
   channel : Option (ScMsg × List (List Ext5 × List Ext5))
+  /-- The second-phase commitment, after everything else (`ZkPiopProof::phase2`). -/
+  phase2 : Option (List UInt8)
 
 abbrev P := StateT (List UInt8) (Except ZErr)
 
@@ -83,7 +85,8 @@ def proofP : P ZkProofData := do
       let tes ← repeatP (do let ce ← extsP; let pe ← extsP; pure (ce, pe)) (← countP 8)
       pure (some (sc, tes))
     else pure none
-  pure ⟨batch, psi, zc, inv, ch⟩
+  let p2 ← if (← get).isEmpty then pure none else some <$> blobP
+  pure ⟨batch, psi, zc, inv, ch, p2⟩
 
 def parseProof (bs : List UInt8) : Except ZErr ZkProofData := do
   let (p, rest) ← proofP.run bs
@@ -99,8 +102,11 @@ inductive Item where
 def scItems (sc : ScMsg) : List Item :=
   [.cnt sc.rounds.length, .msg [sc.maskSum]] ++ sc.rounds.map .msg ++ [.msg sc.maskEvals]
 
-def items (p : ZkProofData) : List Item :=
-  [.blob p.batch] ++ (match p.psi with | some b => [.blob b] | none => []) ++
+/-- The queue; `external` is the caller's bytes of a second phase, received after the batch. -/
+def items (p : ZkProofData) (external : Option (List UInt8)) : List Item :=
+  [.blob p.batch] ++ (match external with | some e => [.blob e] | none => []) ++
+  (match p.phase2 with | some b => [.blob b] | none => []) ++
+  (match p.psi with | some b => [.blob b] | none => []) ++
   p.zerochecks.flatMap (fun (sc, ce) => scItems sc ++ [.msg ce]) ++
   p.invChecks.flatMap (fun (sc, ce, pe) => scItems sc ++ [.msg ce, .msg pe]) ++
   (match p.channel with
@@ -121,6 +127,7 @@ def zfsChan : ZChan Ext5 (FsSt × List Item) where
   draw s := match challengeExt s.1 with
     | .ok (x, t) => .ok (x, (t, s.2))
     | .error _ => .error (.parse "sampling")
+  pubs s label cols := .ok (cols.foldl (fun t vs => absorb t label (vs.flatMap (fun v => le64 v.val))) s.1, s.2)
 
 /-- `X^l` in `Ext5`. -/
 def ext5Limb (l : Nat) : Ext5 :=
@@ -129,13 +136,17 @@ def ext5Limb (l : Nat) : Ext5 :=
    if l = 4 then Fp61.one else Fp61.zero⟩
 
 /-- The Lean verdict on a proof prefix: parse, the shape checks of `verify_zk`, then `verifyZk`
-on the Fiat-Shamir channel. -/
+on the Fiat-Shamir channel. With a second phase, `external` is the caller's bytes and `pub2` the
+verifier's second-phase public columns at the challenge. -/
 def verifyZkBytes (protocol descBytes : List UInt8) (d : CanonicalDescriptor) (pub : TableAssignment)
-    (proof : List UInt8) : Except ZErr (ZClaims Ext5) := do
+    (external : List UInt8) (pub2 : Ext5 → TableAssignment) (proof : List UInt8) :
+    Except ZErr (ZClaims Ext5) := do
   let p ← parseProof proof
   let bus := !(gkrTables d).isEmpty
   if p.zerochecks.length ≠ (zcTables d).length || p.invChecks.length ≠ (gkrTables d).length ||
-      p.channel.isSome ≠ bus || p.psi.isSome ≠ bus then throw .shape
-  verifyZk ext5Base ext5Limb zfsChan d pub (initState protocol descBytes d pub [] [], items p)
+      p.channel.isSome ≠ bus || p.psi.isSome ≠ bus ||
+      p.phase2.isSome ≠ !(secondColumns d isCommittedCol).isEmpty then throw .shape
+  let ext := if d.secondPhase.isSome then some external else none
+  verifyZk ext5Base ext5Limb zfsChan d pub pub2 (initState protocol descBytes d pub [] [], items p ext)
 
 end Dsig.Piop.PiopZkFs

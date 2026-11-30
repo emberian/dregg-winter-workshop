@@ -33,6 +33,9 @@ pub fn prove_deferring(
 ) -> Result<(Proof, Claims), WitnessError> {
     witness.check()?;
     let desc = witness.descriptor();
+    if desc.second_phase().is_some() {
+        return Err(WitnessError::SecondPhase);
+    }
     if !protocol::deferred_ok(desc, deferred) {
         return Err(WitnessError::Deferred);
     }
