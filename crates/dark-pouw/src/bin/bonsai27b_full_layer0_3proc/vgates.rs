@@ -291,9 +291,16 @@ impl Party {
         if self.raw_handover {
             (ka, kb, kappa) = (vec![0; n], vec![0; n], vec![0; n]);
         }
-        let mut ma = enc_u64(&vsub(&x.v, &kb));
-        ma.extend(enc_u64(&vsub(&x.m, &kappa)));
-        self.net.exchange(vec![(a, ma), (b, enc_u64(&vsub(&x.v, &ka)))], &[], Traffic::Online);
+        let (va, mut ma_, mut vb) = (vsub(&x.v, &kb), vsub(&x.m, &kappa), vsub(&x.v, &ka));
+        if self.fire("om_equivocate") {
+            // `b` opens `z + 1`, and `a`'s MAC share gains `Delta_a`, which `d` knows: the pair's MAC residuals still
+            // cancel (`k_b = Delta_a`); only the opened values in the stream differ.
+            vb[0] = fp61_add(vb[0], 1);
+            ma_[0] = fp61_add(ma_[0], self.dk[a]);
+        }
+        let mut ma = enc_u64(&va);
+        ma.extend(enc_u64(&ma_));
+        self.net.exchange(vec![(a, ma), (b, enc_u64(&vb))], &[], Traffic::Online);
     }
 
     /// Field-linear truncation with dealer `d`: pair-held authenticated `floor((x + half)/2^s) + c`, `c in {0,1}`,
@@ -424,6 +431,11 @@ impl Party {
                     // branch's floor is one too high, the `e = -1` case of `bit_floor_error`, on every multiple of `2^s`.
                     bits[..s as usize].fill(0);
                     bits[s as usize..NB].fill(1);
+                }
+                if self.tamper.as_deref() == Some("om_equivocate") && !self.tamper_fired {
+                    // With the equivocating opening below: a zero mask, so `z = x` and the two evaluators' floors differ
+                    // exactly when `x mod 2^s = 2^s - 1`.
+                    bits.fill(0);
                 }
                 if self.fire("bit_allones") {
                     // Valid mask `u = 2^61 - 1 >= p`, which no honest dealer samples.
@@ -1332,6 +1344,8 @@ mod tests {
         weaken_bind: bool,
         /// `--weaken mac`.
         weaken_mac: bool,
+        /// The old opening check, without the opened values in the MAC stream.
+        no_echo: bool,
     }
 
 
@@ -1384,6 +1398,7 @@ mod tests {
                     p.spline_dual = cfg.spline_dual;
                     p.checks.bind = !cfg.weaken_bind;
                     p.checks.mac = !cfg.weaken_mac;
+                    p.no_open_echo = cfg.no_echo;
                     p.checks.range = cfg.range;
                     p.checks.bits = cfg.bits;
                     if let Some((class, who)) = cfg.tamper {
@@ -1558,13 +1573,28 @@ mod tests {
         }
     }
 
+    /// Opening equivocation: a dealer that sends `b` an opening one off and pays for it in `a`'s MAC share passes the
+    /// old opening check, and with a zero mask the two evaluators' floors then differ exactly when `x mod 2^8 = 255`,
+    /// which the output's range check turns into an abort that depends on `x`. With the opened values in the stream the
+    /// equivocation aborts for every input.
+    #[test]
+    fn equivocation_tooth() {
+        let xs = [255i64 + 1000 * 256, 254 + 1000 * 256];
+        let cfg = |no_echo: bool| Cfg { dual: false, range: true, bits: true, tamper: Some(("om_equivocate", 0)), vb: VB, s: S, half: false, spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false, no_echo };
+        let old = run_trials("equiv-old", cfg(true), &xs, N / 6);
+        let new = run_trials("equiv-new", cfg(false), &xs, N / 6);
+        eprintln!("equivocation tooth: old check abort rate low byte 255 {:.3}, 254 {:.3}; new {:.3}, {:.3}", rate(&old[0]), rate(&old[1]), rate(&new[0]), rate(&new[1]));
+        assert_eq!((rate(&old[0]), rate(&old[1])), (1.0, 0.0), "old opening check: the abort depends on x");
+        assert_eq!((rate(&new[0]), rate(&new[1])), (1.0, 1.0), "opened values in the stream: the equivocation always aborts");
+    }
+
     /// The spline dual check's selective failure and its absence in the bit-dealt spline.
     #[test]
     fn spline_selective_failure_tooth() {
         // Flat (`f = 0` around it) and steep inputs, in ticks of 2^-19, with arbitrary low bits.
         let (x_flat, x_steep) = (-(2i64 << 19) + 12_345, (2i64 << 19) + 12_345);
         let xs = [x_flat, x_steep];
-        let sp = |dual: bool, tamper: Option<(&'static str, usize)>, bits: bool| Cfg { dual: false, range: true, bits, tamper, vb: 0, s: 0, half: false, spline: true, spline_dual: dual, weaken_bind: false, weaken_mac: false };
+        let sp = |dual: bool, tamper: Option<(&'static str, usize)>, bits: bool| Cfg { dual: false, range: true, bits, tamper, vb: 0, s: 0, half: false, spline: true, spline_dual: dual, weaken_bind: false, weaken_mac: false, no_echo: false };
         let report = |name: &str, r: &[Vec<Option<i64>>]| {
             eprintln!("spline tooth {name}: abort rate flat {:.3}, steep {:.3} ({} trials each)", rate(&r[0]), rate(&r[1]), r[0].len());
         };
@@ -1679,14 +1709,14 @@ mod tests {
             eprintln!("tooth {name}: abort rate L=2^(s-1) {:.3}, L=0 {:.3} ({} trials each)", rate(&r[0]), rate(&r[1]), r[0].len());
         };
         // Old construction, first dealer adds 1 to both floors: the abort depends on the secret's low bits.
-        let old = run_trials("old-floor-bias", Cfg { dual: true, range: false, bits: true, tamper: Some(("floor_bias", 0)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false }, &xs, 4 * N);
+        let old = run_trials("old-floor-bias", Cfg { dual: true, range: false, bits: true, tamper: Some(("floor_bias", 0)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false, no_echo: false }, &xs, 4 * N);
         report("old floor_bias", &old);
         assert!((0.15..0.35).contains(&rate(&old[0])), "old construction, L = 2^(s-1): expected about 1/4");
         assert_eq!(rate(&old[1]), 0.0, "old construction, L = 0: expected no abort");
 
         // New construction, honest (with the output range check): never aborts, error in {0, 1}, both errors occur.
         let xs_h = [X_HALF, X_ZERO, -X_HALF, -X_ZERO, (1 << VB) - 1, -(1 << VB) + 1];
-        let hon = run_trials("new-honest", Cfg { dual: false, range: true, bits: true, tamper: None, vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false }, &xs_h, N);
+        let hon = run_trials("new-honest", Cfg { dual: false, range: true, bits: true, tamper: None, vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false, no_echo: false }, &xs_h, N);
         for (k, &x) in xs_h.iter().enumerate() {
             assert_eq!(rate(&hon[k]), 0.0, "honest run aborted (x = {x})");
             let e = errs(&hon[k], x);
@@ -1697,7 +1727,7 @@ mod tests {
         eprintln!("tooth new honest: 0 aborts over {} runs; P[e = 1] at L=2^(s-1) {ones:.3}, at L=0 {:.3}", xs_h.len() * N, errs(&hon[1], X_ZERO).iter().filter(|&&e| e == 1).count() as f64 / N as f64);
         assert!((0.35..0.65).contains(&ones), "carry not randomised by the mask");
         // Rounding (`half`): the error is relative to `floor((x + 2^(S-1)) / 2^S)`.
-        let honr = run_trials("new-honest-half", Cfg { dual: false, range: true, bits: true, tamper: None, vb: VB, s: S, half: true , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false }, &xs_h, N);
+        let honr = run_trials("new-honest-half", Cfg { dual: false, range: true, bits: true, tamper: None, vb: VB, s: S, half: true , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false, no_echo: false }, &xs_h, N);
         for (k, &x) in xs_h.iter().enumerate() {
             let xh = x + (1 << (S - 1));
             assert_eq!(rate(&honr[k]), 0.0, "honest rounding run aborted (x = {x})");
@@ -1705,22 +1735,22 @@ mod tests {
         }
 
         // New construction under dealer deviations: the abort rate does not depend on the input.
-        let nb = run_trials("new-nonbit", Cfg { dual: false, range: false, bits: true, tamper: Some(("bit_dealer", 0)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false }, &xs, N);
+        let nb = run_trials("new-nonbit", Cfg { dual: false, range: false, bits: true, tamper: Some(("bit_dealer", 0)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false, no_echo: false }, &xs, N);
         report("new bit_dealer (non-bit)", &nb);
         assert_eq!((rate(&nb[0]), rate(&nb[1])), (1.0, 1.0));
-        let tu = run_trials("new-tuple", Cfg { dual: false, range: false, bits: true, tamper: Some(("bit_tuple", 2)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false }, &xs, N);
+        let tu = run_trials("new-tuple", Cfg { dual: false, range: false, bits: true, tamper: Some(("bit_tuple", 2)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false, no_echo: false }, &xs, N);
         report("new bit_tuple (bad alpha^2 from the check dealer)", &tu);
         assert_eq!((rate(&tu[0]), rate(&tu[1])), (1.0, 1.0));
-        let tuw = run_trials("new-tuple-weak", Cfg { dual: false, range: false, bits: false, tamper: Some(("bit_tuple", 2)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false }, &xs, N / 3);
+        let tuw = run_trials("new-tuple-weak", Cfg { dual: false, range: false, bits: false, tamper: Some(("bit_tuple", 2)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false, no_echo: false }, &xs, N / 3);
         report("new bit_tuple, bit check off", &tuw);
         assert_eq!((rate(&tuw[0]), rate(&tuw[1])), (0.0, 0.0), "the bit_tuple abort comes from the bit check");
-        let fl = run_trials("new-flip", Cfg { dual: false, range: false, bits: true, tamper: Some(("bit_flip", 0)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false }, &xs, N);
+        let fl = run_trials("new-flip", Cfg { dual: false, range: false, bits: true, tamper: Some(("bit_flip", 0)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false, no_echo: false }, &xs, N);
         report("new bit_flip (a valid other mask)", &fl);
         assert_eq!((rate(&fl[0]), rate(&fl[1])), (0.0, 0.0));
         for (k, &x) in xs.iter().enumerate() {
             assert!(errs(&fl[k], x).iter().all(|&e| in_range(e, x)));
         }
-        let sh = run_trials("new-shift", Cfg { dual: false, range: false, bits: true, tamper: Some(("bit_shift", 0)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false }, &xs, N);
+        let sh = run_trials("new-shift", Cfg { dual: false, range: false, bits: true, tamper: Some(("bit_shift", 0)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false, no_echo: false }, &xs, N);
         report("new bit_shift (F_hi + 1 as b_s + 1)", &sh);
         // Aborts exactly when the dealer's own b_s was 1: about 1/2 for both inputs.
         assert!((0.35..0.65).contains(&rate(&sh[0])) && (0.35..0.65).contains(&rate(&sh[1])));
@@ -1739,7 +1769,7 @@ mod tests {
         for half in [false, true] {
             for (class, tag) in [("bit_lowzero", "new-lowzero"), ("bit_allones", "new-allones")] {
                 let tag = format!("{tag}-{half}");
-                let r = run_trials(&tag, Cfg { dual: false, range: true, bits: true, tamper: Some((class, 0)), vb: VB, s: S, half , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false }, &xs_e, N / 3);
+                let r = run_trials(&tag, Cfg { dual: false, range: true, bits: true, tamper: Some((class, 0)), vb: VB, s: S, half , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false, no_echo: false }, &xs_e, N / 3);
                 for (k, &x) in xs_e.iter().enumerate() {
                     let a = x + if half { 1 << (S - 1) } else { 0 };
                     let rr = a.rem_euclid(1 << S);
@@ -1753,7 +1783,7 @@ mod tests {
             }
         }
         // The bit check is load-bearing: without it the non-bit moves the output by TAMPER_DELTA and nothing aborts.
-        let weak = run_trials("new-nonbit-weak", Cfg { dual: false, range: false, bits: false, tamper: Some(("bit_dealer", 0)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false }, &xs, N);
+        let weak = run_trials("new-nonbit-weak", Cfg { dual: false, range: false, bits: false, tamper: Some(("bit_dealer", 0)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false, no_echo: false }, &xs, N);
         report("new bit_dealer, bit check off", &weak);
         for (k, &x) in xs.iter().enumerate() {
             assert_eq!(rate(&weak[k]), 0.0);
