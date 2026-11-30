@@ -17,6 +17,9 @@ pub enum Backend {
     /// PDHG on the LP tightened by `margin` on the variables `tighten` selects, certified against
     /// the LP as given.
     Pdhg { options: pdhg::Options, margin: Q, tighten: Tighten, row_margin: Q },
+    /// Log-domain ε-scaled Sinkhorn with an exact polish, for an LP that is exactly an
+    /// assignment program ([`super::assignment::Assignment::from_lp`]); gap 0.
+    Sinkhorn(super::sinkhorn::Params),
 }
 
 /// Which variables a PDHG margin shrinks.
@@ -49,7 +52,8 @@ pub struct Warm {
 pub struct Certified {
     pub certificate: LpCertificate,
     pub verified: Verified,
-    /// pivots for the simplex, iterations for PDHG
+    /// pivots for the simplex, iterations for PDHG, Sinkhorn iterations plus polish
+    /// augmentations for Sinkhorn
     pub steps: usize,
     pub cert_bits: u64,
     pub elapsed: Duration,
@@ -64,6 +68,9 @@ pub enum SolveError {
     /// The backend returned a certificate the exact check refused (a backend bug; never
     /// returned silently).
     Refused(super::lp::CertError),
+    /// The Sinkhorn backend was asked to solve an LP that is not an assignment program.
+    NotAnAssignment,
+    Sinkhorn(super::sinkhorn::CertifyError),
     /// The PDHG margin is not a tightening (`δ ∉ [0, 1/2)` or a negative row margin).
     BadMargin,
 }
@@ -80,6 +87,11 @@ pub fn solve(lp: &Lp, backend: &Backend, gap: &GapBound, warm: &Warm) -> Result<
             let point = warm.point.as_ref().map(|(x, y)| (&x[..], &y[..]));
             let r = pdhg::solve(lp, &tight, gap, options, point).map_err(SolveError::Pdhg)?;
             (r.certificate, r.iterations, None)
+        }
+        Backend::Sinkhorn(params) => {
+            let a = super::assignment::Assignment::from_lp(lp).ok_or(SolveError::NotAnAssignment)?;
+            let r = super::sinkhorn::certify(&a, params).map_err(SolveError::Sinkhorn)?;
+            (r.certificate, r.sinkhorn_iters + r.augmentations, None)
         }
     };
     let verified = certificate.check(lp, gap).map_err(SolveError::Refused)?;
@@ -109,5 +121,19 @@ mod tests {
         .unwrap();
         assert_eq!(exact.verified.primal, exact.verified.dual);
         assert!(pd.verified.dual <= exact.verified.primal && exact.verified.primal <= pd.verified.primal);
+    }
+
+    #[test]
+    fn sinkhorn_and_simplex_agree_on_an_assignment_lp_and_sinkhorn_refuses_a_dispatch_lp() {
+        use crate::optcert::assignment::{Assignment, Family};
+        use crate::optcert::sinkhorn::{Arith, Params};
+        let lp = Assignment::generate(8, Family::Uniform { c_max: 100 }, 5).to_lp();
+        let gap = GapBound::Absolute(crate::optcert::lp::q(0));
+        let params = Params { arith: Arith::Fixed, iters: 64, growth: 1.05, kappa: 4.0, perturb: None, guided: true };
+        let sk = solve(&lp, &Backend::Sinkhorn(params), &gap, &Warm::default()).unwrap();
+        let sx = solve(&lp, &Backend::DualSimplex { pivot_cap: 10_000 }, &gap, &Warm::default()).unwrap();
+        assert_eq!(sk.verified.primal, sx.verified.primal);
+        let dispatch = DcOpf::generate(BUS50, 0).lp();
+        assert_eq!(solve(&dispatch, &Backend::Sinkhorn(params), &gap, &Warm::default()).unwrap_err(), SolveError::NotAnAssignment);
     }
 }
