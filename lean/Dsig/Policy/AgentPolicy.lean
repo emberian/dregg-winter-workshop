@@ -189,6 +189,8 @@ def parsePolicy (text : String) : Except String PolicySpec := do
   if r.allows.isEmpty then throw "no allow rule: nothing could be permitted"
   for (x, v) in r.names do
     unless v < domain do throw s!"name {x} = {v} is outside the domain [0, {domain})"
+    -- a body term spelled like a field would read as the constant, not the request's field
+    if fields.contains x then throw s!"name {x} is also a request field"
   -- relations: request, inputs, derived (first-use order), then the three decision relations
   let derived : List (String × Nat) := r.derives.foldl (init := []) fun acc (h, _) =>
     if acc.any (·.1 == h.rel) then acc else acc ++ [(h.rel, h.args.length)]
@@ -264,6 +266,8 @@ def toolEdbUnapproved : List Fact := toolEdb.take 4
 #guard match toolPolicy with
   | .ok s => (buildStratWitness s.strat.circuit toolEdbUnapproved toolGoal).toOption.isNone
   | .error _ => false
+
+#guard (parsePolicy "policy v1\ndomain 2\nname agent 1\nrequest call(agent)\nallow if call(agent)\n").toOption.isNone
 
 /-- The manifest `dsig-emit policy` writes: the stratified manifest and the named constants. -/
 def PolicySpec.manifest (s : PolicySpec) : String := s.strat.manifestWith s.names
