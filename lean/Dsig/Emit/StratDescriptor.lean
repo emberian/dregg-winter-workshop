@@ -275,6 +275,38 @@ def parseStratified (text : String) : Except String StratSpec := do
   unless c.wf do throw "internal: parsed program is not well-formed"
   pure ⟨c, s.decls.toList.map fun d => (d.name, d.arity)⟩
 
+/-! ### The program manifest the Rust witness builder reads
+
+```
+slprog v1
+width <w> domain <N> pslots <p> nslots <q> log_h <n> log_g <n> log_range <n>
+rel <id> <name> <arity> <stratum>                       (one per relation)
+clause <nvars> <npos> <nneg> <head> <pos atoms> <neg atoms>   (atom = <rel> <nargs> <term>*, term = c<n> | v<n>)
+```
+
+The Rust builder enumerates the Herbrand base and the ground instances in the order of
+`herbrand` and `instances` from these fields alone. -/
+
+private def termText : Term → String
+  | .const n => s!"c{n}"
+  | .var v => s!"v{v}"
+
+private def atomText (a : Atom) : String :=
+  " ".intercalate ([toString a.rel, toString a.args.length] ++ a.args.map termText)
+
+def StratSpec.manifest (s : StratSpec) : String :=
+  let c := s.circuit
+  let P := c.prog
+  let rels := s.relations.zipIdx.map fun ((n, a), i) => s!"rel {i + 1} {n} {a} {P.stratum.getD i 0}\n"
+  let cls := P.clauses.map fun cl =>
+    s!"clause {cl.nvars} {cl.pos.length} {cl.neg.length} " ++
+      " ".intercalate ((cl.head :: cl.pos ++ cl.neg).map atomText) ++ "\n"
+  s!"slprog v1\nwidth {P.width} domain {P.domain} pslots {c.pslots} nslots {c.nslots} log_h {c.logH} log_g {c.logG} log_range {c.logRange}\n" ++
+    String.join rels ++ String.join cls
+
+def StratSpec.manifestPin (s : StratSpec) : String :=
+  byteListToHexLower (turboShake256List s.manifest.toUTF8.data.toList Datalog.manifestPinDomain 32)
+
 /-! ## The canonical witness
 
 The perfect model, stratum by stratum: in each round of a stratum every live instance of that
@@ -413,5 +445,22 @@ def guardSpec : Except String StratSpec := parseStratified guardSpecText
 #guard match guardSpec with
   | .ok s => (buildStratWitness s.circuit guardEdbBlocked guardGoal).toOption.isNone
   | .error _ => false
+
+/-! ### Emitted fixture and its witness KAT
+
+`crates/dsig-certs/tests/kat/<name>.kat.txt`: `edb`/`goal` fact lines, then every public and
+committed column of `buildStratWitness` (`pub|wit <table> <column> <values>`). -/
+
+def stratFixtures : List (String × String × List Fact × Fact) :=
+  [("strat_guard", guardSpecText, guardEdb, guardGoal)]
+
+private def factLine (tag : String) (f : Fact) : String :=
+  " ".intercalate (tag :: toString f.1 :: f.2.map toString)
+
+def stratKatLines (c : StratCircuit) (edb : List Fact) (goal : Fact) : Except String (List String) := do
+  let (p, w) ← buildStratWitness c edb goal
+  let cols (tag : String) (a : FinAssign) := a.entries.map fun (t, cn, vs) =>
+    " ".intercalate (tag :: t :: cn :: vs.map fun v => toString v.val)
+  pure (edb.map (factLine "edb") ++ [factLine "goal" goal] ++ cols "pub" p ++ cols "wit" w)
 
 end Dsig.Emit.Strat

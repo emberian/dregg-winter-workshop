@@ -9,6 +9,7 @@ import Dsig.Emit.CertDescriptors
 import Dsig.Emit.NfaSpec
 import Dsig.Emit.DatalogDescriptor
 import Dsig.Emit.FarkasSpec
+import Dsig.Emit.StratDescriptor
 import Dsig.Emit.CertLpDescriptors
 import Dsig.Emit.RealCryptoDescriptors
 import Dsig.Emit.Aes128GcmDescriptor
@@ -43,6 +44,8 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
   `dsig-certs/tests/kat/<name>.{dl,dlprog,kat.txt}` (the program, its manifest and the canonical
   witness);
 * `dsig-certs/tests/kat/farkas_r8_v3.kat.txt` (`Dsig.Emit.Certs.farkasKatLines`);
+* for each of `Dsig.Emit.Strat.stratFixtures`: `dsig-certs/descriptors/<name>.dsig.cbor` and
+  `dsig-certs/tests/kat/<name>.{dl,slprog,kat.txt}`;
 * `dsig-realcrypto/descriptors/<name>.dsig.cbor` for each of
   `Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors`,
   `Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors`, `Dsig.Emit.P256.p256EmittedDescriptors` and
@@ -54,7 +57,9 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 `dsig-emit datalog SPEC OUT` compiles one `.dl` program (see `Dsig.Emit.DatalogDescriptor`),
 writing the descriptor to `OUT` and the program manifest the Rust witness builder reads to
 `OUT.dlprog`, and printing both pins. `dsig-emit farkas SPEC OUT` compiles the dimensions of a
-Farkas certificate (see `Dsig.Emit.FarkasSpec`).
+Farkas certificate (see `Dsig.Emit.FarkasSpec`). `dsig-emit stratified SPEC OUT` compiles a `.dl`
+program with negation over a finite domain (see `Dsig.Emit.StratDescriptor`), writing `OUT` and
+`OUT.slprog` and printing both pins.
 
 With `--check` nothing is written: the files on disk must be byte-identical to what would be
 emitted, otherwise the exit code is `1`. -/
@@ -141,6 +146,15 @@ private def allArtifacts (root : System.FilePath) :
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={spec.manifestPin}"]
   files := files ++ [(certs / "tests" / "kat" / "farkas_r8_v3.kat.txt",
     (Kat.renderLines Dsig.Emit.Certs.farkasKatLines).toUTF8)]
+  for (name, text, edb, goal) in Dsig.Emit.Strat.stratFixtures do
+    let spec ← Dsig.Emit.Strat.parseStratified text
+    let (bytes, pin) ← descriptorArtifact name (Dsig.Emit.Strat.compileStratDescriptor spec.circuit)
+    let kat ← Dsig.Emit.Strat.stratKatLines spec.circuit edb goal
+    let kdir := certs / "tests" / "kat"
+    files := files ++ [(certs / "descriptors" / s!"{name}.dsig.cbor", bytes),
+      (kdir / s!"{name}.dl", text.toUTF8), (kdir / s!"{name}.slprog", spec.manifest.toUTF8),
+      (kdir / s!"{name}.kat.txt", (Kat.renderLines kat).toUTF8)]
+    report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={spec.manifestPin}"]
   let realcrypto := root / "crates" / "dsig-realcrypto"
   for (name, desc) in Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors ++
       Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors ++ Dsig.Emit.P256.p256EmittedDescriptors ++
@@ -207,6 +221,25 @@ private def emitFarkasSpec (spec out : System.FilePath) : IO UInt32 := do
       IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"
       return 0
 
+/-- `dsig-emit stratified SPEC OUT`: compile a `.dl` program with negation
+(`Dsig.Emit.Strat.parseStratified`) with `compileStratDescriptor`, write the descriptor to `OUT`
+and its manifest to `OUT.slprog`, and print both pins. -/
+private def emitStratSpec (spec out : System.FilePath) : IO UInt32 := do
+  match Dsig.Emit.Strat.parseStratified (← IO.FS.readFile spec) with
+  | .error err =>
+    IO.eprintln s!"dsig-emit stratified: {spec}: {err}"
+    return 1
+  | .ok s =>
+    match descriptorArtifact "stratified_spec" (Dsig.Emit.Strat.compileStratDescriptor s.circuit) with
+    | .error err =>
+      IO.eprintln s!"dsig-emit stratified: {err}"
+      return 1
+    | .ok (bytes, pin) =>
+      IO.FS.writeBinFile out bytes
+      IO.FS.writeFile (out.toString ++ ".slprog") s.manifest
+      IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={s.manifestPin}"
+      return 0
+
 def main (args : List String) : IO UInt32 := do
   if let "nfa" :: spec :: out :: _ := args then
     return ← emitNfaSpec spec out
@@ -214,6 +247,8 @@ def main (args : List String) : IO UInt32 := do
     return ← emitDatalogSpec spec out
   if let "farkas" :: spec :: out :: _ := args then
     return ← emitFarkasSpec spec out
+  if let "stratified" :: spec :: out :: _ := args then
+    return ← emitStratSpec spec out
   let check := args.contains "--check"
   let root ← resolveRoot (args.filter (· != "--check"))
   match allArtifacts root with
