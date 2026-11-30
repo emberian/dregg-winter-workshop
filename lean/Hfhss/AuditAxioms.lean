@@ -16,6 +16,7 @@ import Hfhss.PcgSacrifice
 import Hfhss.RnsBconvBytes
 import Hfhss.RnsTruncation
 import Hfhss.RnsCompare
+import Hfhss.RnsSpline
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -955,6 +956,39 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.RnsTruncation.range_rns_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.RnsTruncation.range_rns_sound
+
+-- RnsSpline: pair-seeded two-plane spline (exact carry, point check, view statistical distance)
+/-- info: 'Hfhss.RnsSpline.eval_point_window' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsSpline.eval_point_window
+
+/-- info: 'Hfhss.RnsSpline.one_tick_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsSpline.one_tick_exact
+
+/-- info: 'Hfhss.RnsSpline.hat_from_opening' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsSpline.hat_from_opening
+
+/-- info: 'Hfhss.RnsSpline.carry_planes_agree' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsSpline.carry_planes_agree
+
+/-- info: 'Hfhss.RnsSpline.point_check_hint' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsSpline.point_check_hint
+
+/-- info: 'Hfhss.RnsSpline.point_check_cubic' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsSpline.point_check_cubic
+
+/-- info: 'Hfhss.RnsSpline.evaluator_view_deployed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsSpline.evaluator_view_deployed
+
+/-- info: 'Hfhss.RnsSpline.dealer_view_l1' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsSpline.dealer_view_l1
 
 -- RnsCompare: sarvam's exact comparison with trunc_rns's two-unit error
 /-- info: 'Hfhss.RnsCompare.greater_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
