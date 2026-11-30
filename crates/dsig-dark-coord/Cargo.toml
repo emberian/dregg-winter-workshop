@@ -11,6 +11,11 @@ blake3 = { version = "1", features = ["neon"] }
 dsig-field = { path = "../dsig-field" }
 dsig-piop = { path = "../dsig-piop" }
 dsig-whir = { path = "../dsig-whir" }
+dsig-certs = { path = "../dsig-certs" }
+num-bigint = "0.4"
+num-integer = "0.1"
+num-rational = "0.4"
+num-traits = "0.2"
 
 [lints]
 workspace = true
