@@ -24,6 +24,7 @@ import numpy as np
 
 def stats(out):
     cal = json.load(open(os.path.join(out, "calibration.json")))
+    cal = cal.get("domains", cal)
     res = {}
     for f in sorted(glob.glob(os.path.join(out, "traj_*.npz"))):
         z = np.load(f)
