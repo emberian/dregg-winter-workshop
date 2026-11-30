@@ -1585,13 +1585,15 @@ fn ctor_methods(files: &[(String, String)], krates: &[&str]) -> Vec<(String, Str
 
 /// Whether `t[k]` is inside the parentheses of a `matches!(..)`.
 fn in_matches(t: &[Tok], k: usize) -> bool {
-    // Only the pattern: after the scrutinee's top-level comma, and not inside a block.
+    // Only the pattern: after the scrutinee's top-level comma, before any guard, and not inside
+    // a block.
     let mut depth = 0i32;
     let mut comma = false;
     for j in (0..k).rev() {
         match t[j].s.as_str() {
             ")" | "]" | "}" => depth += 1,
             "(" | "[" | "{" if depth > 0 => depth -= 1,
+            "if" if depth == 0 && !comma => return false,
             "," if depth == 0 => comma = true,
             "(" => return comma && j >= 2 && t[j - 1].s == "!" && t[j - 2].s == "matches",
             "[" | "{" => return false,
@@ -1625,7 +1627,8 @@ fn scoped_foreign(
         let own = builds.contains(&s);
         if seen.iter().any(|x| x == s) && !own {
             let next = t.get(k + 1).map_or("", |x| x.s.as_str());
-            let qualified = next == "as" || (k > 0 && t[k - 1].s == "<" && next == ">" && t.get(k + 2).is_some_and(|x| x.s == "::"));
+            // `<T as Tr>::f`, `<a::T>::f` (also `Vec<T>::new()`: refused too, failing closed).
+            let qualified = next == "as" || (next == ">" && t.get(k + 2).is_some_and(|x| x.s == "::"));
             // A struct literal `T { .. }` (not a declaration, an impl head or a return type).
             let prev = if k > 0 { t[k - 1].s.as_str() } else { "" };
             let literal = next == "{" && !["->", "impl", "for", "struct", "enum", "union", "trait", "dyn"].contains(&prev);
@@ -1638,10 +1641,13 @@ fn scoped_foreign(
         }
         if s == "." && t.get(k + 2).is_some_and(|x| x.s == "(" || x.s == "::") {
             let m = t[k + 1].s.as_str();
+            // A listed collision excuses the call only in an entry that may build a type with a
+            // method of that name.
+            let collides = ctors.iter().any(|(t2, n2, _)| n2 == m && builds.contains(&t2.as_str()));
             let builds_other = ctors.iter().any(|(ty, n, held)| {
                 n == m
                     && held.iter().any(|r| seen.contains(r) && !builds.contains(&r.as_str()))
-                    && !excused.contains(&format!("{ty}::{n}").as_str())
+                    && !(collides && excused.contains(&format!("{ty}::{n}").as_str()))
             });
             if builds_other {
                 out.push(t[k].line);
@@ -2373,6 +2379,10 @@ fn planted_scoped_home_violations_fire() {
         (entry, "    let _f = PinnedRegionCircuit { name: String::new(), ..pinned_region(region, spec)?.clone() };", ""),
         (boxr, "    let _q = <OpenHypergraph as Clone>::clone(&hg);", ""),
         (boxr, "    let _u = matches!(OpenHypergraph::identity(&[]), _);", ""),
+        (boxr, "    let _g = matches!((), _ if OpenHypergraph::identity(&[]).num_edges() == 0);", ""),
+        (boxr, "    let _p = <crate::open_hypergraph::OpenHypergraph>::identity(&[]);", ""),
+        // `Builder::finish` is excused only where `RegionBuilder::finish` may be called.
+        (entry, "    let _x = region.finish();", ""),
         (boxr, "    use crate::open_hypergraph::OpenHypergraph as G;", ""),
         // A method of a type the item may build with the name of a hypergraph constructor does
         // not excuse the constructor: only listed collisions are excused.
