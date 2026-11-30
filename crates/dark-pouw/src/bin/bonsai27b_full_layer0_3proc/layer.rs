@@ -142,10 +142,12 @@ pub fn quant_dense(w: &[f32]) -> Vec<i64> {
     w.iter().map(|&v| (v as f64 * (1u64 << FDW) as f64).round() as i64).collect()
 }
 
-/// The block's secret matrices (`--mode s`): the six ternary projections with their rotations folded in
-/// ([`IntProj::folded`]) and the dense `a`, `b` maps, each `n x k`, as this custodian's replicated shares.
-/// Not secret in this version, and loaded by every custodian: the RMSNorm weights, the conv taps, `A_log` and
-/// `dt_bias` (inside the gate spline tables) and the gated-norm weight.
+/// The block's secret weights (`--mode s`), as this custodian's replicated shares: the six ternary projections
+/// with their rotations folded in ([`IntProj::folded`]) and the dense `a`, `b` maps (`n x k`), and as `1 x k`
+/// vectors the two RMSNorm weights, the gated-norm weight and the conv taps (`conv[ch * 4 + j]`), all at the
+/// fixed-point scales of the public path, so every product is the same field value.
+/// Not secret in this version, and loaded by every custodian: `A_log` and `dt_bias` (96 scalars), which sit
+/// inside the per-head gate spline tables; moving them out changes the decay stage's range argument.
 pub struct SecretWeights {
     pub qkv: RssWeight,
     pub z: RssWeight,
@@ -155,10 +157,27 @@ pub struct SecretWeights {
     pub gate: RssWeight,
     pub up: RssWeight,
     pub down: RssWeight,
+    pub ln_in: RssWeight,
+    pub ln_post: RssWeight,
+    pub norm_w: RssWeight,
+    pub conv: RssWeight,
 }
 
 /// Dealing order and shapes `(name, n, k)` of [`SecretWeights`].
-pub const SECRET_SHAPES: [(&str, usize, usize); 8] = [("qkv", QKV, D), ("z", VAL_DIM, D), ("a", NV, D), ("b", NV, D), ("out", D, VAL_DIM), ("gate", I, D), ("up", I, D), ("down", D, I)];
+pub const SECRET_SHAPES: [(&str, usize, usize); 12] = [
+    ("qkv", QKV, D),
+    ("z", VAL_DIM, D),
+    ("a", NV, D),
+    ("b", NV, D),
+    ("out", D, VAL_DIM),
+    ("gate", I, D),
+    ("up", I, D),
+    ("down", D, I),
+    ("ln_in", 1, D),
+    ("ln_post", 1, D),
+    ("norm_w", 1, HD),
+    ("conv", 1, QKV * CONV_K),
+];
 
 impl SecretWeights {
     /// From the owner's eight messages in [`SECRET_SHAPES`] order; errors on a shape mismatch.
@@ -176,14 +195,16 @@ impl SecretWeights {
         }
         let mut it = ws.into_iter();
         let mut next = || it.next().unwrap();
-        Ok(Self { qkv: next(), z: next(), a: next(), b: next(), out: next(), gate: next(), up: next(), down: next() })
+        Ok(Self { qkv: next(), z: next(), a: next(), b: next(), out: next(), gate: next(), up: next(), down: next(), ln_in: next(), ln_post: next(), norm_w: next(), conv: next() })
     }
 }
 
 /// Owner side of `--mode s`: the dealing of every secret matrix of `m`, in [`SECRET_SHAPES`] order.
 pub fn secret_deals(m: &Layer0, seed: &mut dyn FnMut() -> [u8; 32]) -> Vec<RssDeal> {
     let dense_field = |w: &[f32]| -> Vec<u64> { quant_dense(w).iter().map(|&v| fp_from_i128(v as i128)).collect() };
-    let mats: [(Vec<u64>, usize, usize); 8] = [
+    let pl = Plan::new(m);
+    let conv: Vec<u64> = pl.conv.iter().map(|&v| fp_from_i128(v as i128)).collect();
+    let mats: [(Vec<u64>, usize, usize); 12] = [
         (IntProj::from(&m.qkv).folded(), QKV, D),
         (IntProj::from(&m.z).folded(), VAL_DIM, D),
         (dense_field(&m.a.w), NV, D),
@@ -192,6 +213,10 @@ pub fn secret_deals(m: &Layer0, seed: &mut dyn FnMut() -> [u8; 32]) -> Vec<RssDe
         (IntProj::from(&m.gate).folded(), I, D),
         (IntProj::from(&m.up).folded(), I, D),
         (IntProj::from(&m.down).folded(), D, I),
+        (pl.ln_in.clone(), 1, D),
+        (pl.ln_post.clone(), 1, D),
+        (pl.norm_w.clone(), 1, HD),
+        (conv, 1, QKV * CONV_K),
     ];
     mats.into_iter().map(|(w, n, k)| RssDeal::new(&w, n, k, [seed(), seed()])).collect()
 }
@@ -213,6 +238,19 @@ fn dense(x: &[u64], t: usize, w: &[i64], rows: usize, cols: usize) -> Vec<u64> {
 fn scale_cols(x: &[u64], w: &[u64]) -> Vec<u64> {
     let n = w.len();
     x.iter().enumerate().map(|(i, &v)| fp61_mul(v, w[i % n])).collect()
+}
+
+/// `x * w` per column (`w` of length `width`): local for a public `w`, one elementwise Beaver product with the
+/// re-randomized shares of the secret vector in mode s.
+fn scale_cols_sw(p: &mut Party, plan: &Plan, x: &Au, pick: impl Fn(&SecretWeights) -> &RssWeight, public: &[u64], width: usize) -> Au {
+    match &plan.secret {
+        Some(sw) => {
+            let w = p.rss_au(pick(sw));
+            let map: Vec<u32> = (0..x.len()).map(|i| (i % width) as u32).collect();
+            p.mul_map(x, &w, &map)
+        }
+        None => x.lin(|v| scale_cols(v, public)),
+    }
 }
 
 fn row_sums(x: &[u64], group: usize) -> Vec<u64> {
@@ -363,7 +401,7 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     let w = p.add_const(&ss, qint(D as f64 * EPS, 2 * FX));
     let y = rsqrt_wide(p, &plan.rs_in, &w);
     let pr = p.mul_rows(x0, &y, D); // 2^(24+20)
-    let pr = pr.lin(|v| scale_cols(v, &plan.ln_in)); // 2^52
+    let pr = scale_cols_sw(p, plan, &pr, |s| &s.ln_in, &plan.ln_in, D); // 2^52
     let xn1 = tv(p, &pr, 58, 44 + FNW - FN);
     tr(p, "xn1", FN, &xn1);
 
@@ -393,7 +431,32 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     };
     tr(p, "qkv", FN + FROT + FQ, &qkv);
     // conv1d (causal, depthwise), 2^49
-    let conv = qkv.lin(|qkv| {
+    let conv = if let Some(sw) = &plan.secret {
+        // Secret taps: one elementwise Beaver product per (token, channel, tap) with a causal source, summed locally.
+        let mut src_idx = Vec::new();
+        let mut tap_idx = Vec::new();
+        let mut dst = Vec::new();
+        for r in 0..t {
+            for ch in 0..QKV {
+                for j in 0..CONV_K {
+                    if let Some(src) = (r + j).checked_sub(CONV_K - 1) {
+                        src_idx.push(src * QKV + ch);
+                        tap_idx.push((ch * CONV_K + j) as u32);
+                        dst.push(r * QKV + ch);
+                    }
+                }
+            }
+        }
+        let taps = p.rss_au(&sw.conv);
+        let prod = p.mul_map(&qkv.gather(&src_idx), &taps, &tap_idx);
+        let mut conv = Au::zeros(t * QKV);
+        for (i, &o) in dst.iter().enumerate() {
+            conv.v[o] = fp61_add(conv.v[o], prod.v[i]);
+            conv.m[o] = fp61_add(conv.m[o], prod.m[i]);
+        }
+        conv
+    } else {
+        qkv.lin(|qkv| {
         let mut conv = vec![0u64; t * QKV];
         for r in 0..t {
             for ch in 0..QKV {
@@ -407,7 +470,8 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
             }
         }
         conv
-    });
+    })
+    };
     p.stage("silu_conv");
     let t64 = [plan.silu64.clone()];
     let cfrac = FN + FROT + FQ + FCW;
@@ -572,7 +636,7 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     let w = p.add_const(&ss, qint(HD as f64 * EPS, 44));
     let y = rsqrt_wide(p, &plan.rs_g, &w); // 2^20
     let o = p.mul_rows(&core, &y, HD); // 2^42
-    let o = o.lin(|v| scale_cols(v, &plan.norm_w)); // 2^52
+    let o = scale_cols_sw(p, plan, &o, |s| &s.norm_w, &plan.norm_w, HD); // 2^52
     let o = tv(p, &o, 56, 32); // 2^20
     let sz = sto(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: FN + FROT + FQ, val_bits: FN + FROT + FQ + 6 }, &z, 20, 7);
     let gated = p.mul(&o, &sz); // 2^40
@@ -607,7 +671,7 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     let w = p.add_const(&ss, qint(D as f64 * EPS, 40));
     let y = rsqrt_wide(p, &plan.rs_post, &w); // 2^24
     let pr = p.mul_rows(&h20, &y, D); // 2^44
-    let pr = pr.lin(|v| scale_cols(v, &plan.ln_post)); // 2^52
+    let pr = scale_cols_sw(p, plan, &pr, |s| &s.ln_post, &plan.ln_post, D); // 2^52
     let xn2 = tv(p, &pr, 55, 52 - FN);
     tr(p, "xn2", FN, &xn2);
 

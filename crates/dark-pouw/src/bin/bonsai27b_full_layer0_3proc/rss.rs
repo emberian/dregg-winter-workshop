@@ -305,6 +305,29 @@ impl Party {
 
 }
 
+impl Party {
+    /// A secret weight vector (`w.n = 1`) as authenticated 3-way shares, with no communication: value share `W_p`,
+    /// MAC share `Delta_{p+2} W_p + Delta_{p+1} S_p` (`rss_weight_mac_sum`), both re-randomized by a fresh zero
+    /// sharing, so any primitive may hand them to a peer. A custodian that uses a wrong copy of `W_p` here leaves the
+    /// MAC residual `-Delta_p delta` (`rss_weight_copy_residual`), caught at the first opening of a value computed
+    /// from it (`rss_vec_copy`).
+    pub fn rss_au(&mut self, w: &RssWeight) -> Au {
+        assert_eq!(w.n, 1, "rss_au: a weight vector is 1 x k");
+        let c = self.call;
+        self.call += 1;
+        let me = self.id;
+        let (d1, d2) = (self.dk[(me + 1) % 3], self.dk[(me + 2) % 3]);
+        let (mut wv, mut sv) = (w.w.clone(), w.s.clone());
+        if self.fire("rss_vec_copy") {
+            wv[0] = fp61_add(wv[0], TAMPER_DELTA);
+            sv[0] = fp61_add(sv[0], TAMPER_DELTA);
+        }
+        let k = w.k;
+        let m: Vec<u64> = (0..k).map(|i| fp61_add(fp61_mul(d2, wv[i]), fp61_mul(d1, sv[i]))).collect();
+        Au { v: vadd(&wv, &self.rss_zero("rss/vec-v", c, k)), m: vadd(&m, &self.rss_zero("rss/vec-m", c, k)) }
+    }
+}
+
 /// One product of a batch: the authenticated input, the weight and the authenticated output.
 struct Item<'w> {
     x: Au,
