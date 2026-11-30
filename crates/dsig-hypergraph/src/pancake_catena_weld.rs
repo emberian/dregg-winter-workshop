@@ -1987,6 +1987,9 @@ pub struct RegionCircuit {
     pub zero_outputs: Vec<usize>,
     pub input_tys: Vec<Ty>,
     pub input_bits: Vec<u32>,
+    /// The region's output types ([`Region::output_tys`]): how [`verify_region`] reads each
+    /// claimed output (`Val::W` for word and index outputs, `Val::F` for field outputs).
+    pub output_tys: Vec<Ty>,
     /// Static width of each word output.
     pub output_bits: Vec<Option<u32>>,
     pub range_lookups: usize,
@@ -2637,6 +2640,7 @@ fn lower_impl(
         zero_outputs,
         input_tys: region.inputs.clone(),
         input_bits: spec.input_bits.clone(),
+        output_tys: region.output_tys(),
         output_bits,
         range_lookups: lookups,
     };
@@ -2676,15 +2680,19 @@ fn check_public(circ: &RegionCircuit, inputs: &[Val]) -> Result<Vec<Fp>, WeldErr
 }
 
 fn outputs_to_fp(circ: &RegionCircuit, outputs: &[Val]) -> Result<Vec<Fp>, WeldError> {
-    if outputs.len() != circ.n_outputs {
+    if outputs.len() != circ.n_outputs
+        || circ.output_tys.len() != circ.n_outputs
+        || circ.output_bits.len() != circ.n_outputs
+    {
         return Err(WeldError::Port("output count".into()));
     }
     let mut full: Vec<Fp> = outputs
         .iter()
-        .zip(&circ.output_bits)
-        .map(|(v, b)| match (v, b) {
-            (Val::W(w), Some(b)) if bitlen(*w) <= *b => Ok(Fp::new(*w)),
-            (Val::F(f), None) => Ok(*f),
+        .zip(circ.output_tys.iter().zip(&circ.output_bits))
+        .map(|(v, tb)| match (v, tb) {
+            (Val::W(w), (Ty::Word, Some(b))) if bitlen(*w) <= *b => Ok(Fp::new(*w)),
+            (Val::W(w), (Ty::Index, None)) if *w < FP_MODULUS => Ok(Fp::new(*w)),
+            (Val::F(f), (Ty::Field, None)) => Ok(*f),
             _ => Err(WeldError::Port(
                 "output has the wrong type or exceeds its static width".into(),
             )),
@@ -2793,7 +2801,7 @@ pub fn verify_region(
 /// region lowered by `lowerChecked`, the lowering `lowerChecked_sound` is about).
 pub const WELD_CIRCUITS_CBOR: &[u8] = include_bytes!("../descriptors/weld_circuits.dsig.cbor");
 /// TurboSHAKE256 pin of [`WELD_CIRCUITS_CBOR`].
-pub const WELD_CIRCUITS_PIN: &str = "8131ac4c97ba3eea149cab24b859be28d3be8ad2a6ec37f92a95ffc288eafe33";
+pub const WELD_CIRCUITS_PIN: &str = "5ce279b353fe528f5d51c07abc05d51ea3ca88561922ad6813cbca3f01f855df";
 
 /// One pinned region circuit: the region's name, its key ([`region_lean_term`]), its circuit, and
 /// the hint of every witness input in input order (`Dsig.Hypergraph.Weld.encodeHint`, kept as the
@@ -2807,10 +2815,12 @@ pub struct PinnedRegionCircuit {
 }
 
 /// Load a pinned weld bundle `[[name, key, input_bits, hg, n_public, n_outputs, output_bits,
-/// input_tys, range_lookups], ..]` (`Dsig.Hypergraph.Weld.encodeWeldEntry`). Shape checks
-/// against an emitter mistake: one type and one width per public input, public inputs of
-/// `Index` type on `Index` wires and the others on `Field` wires, one width per region output,
-/// every width at most [`MAX_PROOF_BITS`], the zero checks the remaining outputs. That the circuit is the lowering of the keyed region
+/// input_tys, output_tys, range_lookups, hints], ..]` (`Dsig.Hypergraph.Weld.encodeWeldEntry`).
+/// Shape checks against an emitter mistake: one type and one width per public input, public
+/// inputs of `Index` type on `Index` wires and the others on `Field` wires, one type and one
+/// width entry per region output (a width exactly for word outputs, index outputs on `Index`
+/// wires and the others on `Field` wires), every width at most [`MAX_PROOF_BITS`], the zero
+/// checks the remaining outputs. That the circuit is the lowering of the keyed region
 /// is what the pin fixes.
 pub fn load_pinned_region_circuits(bytes: &[u8], pin_hex: &str) -> Result<Vec<PinnedRegionCircuit>, LoadError> {
     use dsig_field::dcbor::Cbor;
@@ -2824,7 +2834,8 @@ pub fn load_pinned_region_circuits(bytes: &[u8], pin_hex: &str) -> Result<Vec<Pi
     array(&item)?
         .iter()
         .map(|entry| {
-            let [name, key, bits, g, n_public, n_outputs, output_bits, input_tys, range_lookups, hints] = array(entry)?
+            let [name, key, bits, g, n_public, n_outputs, output_bits, input_tys, output_tys, range_lookups, hints] =
+                array(entry)?
             else {
                 return Err(LoadError::Shape);
             };
@@ -2838,23 +2849,33 @@ pub fn load_pinned_region_circuits(bytes: &[u8], pin_hex: &str) -> Result<Vec<Pi
                     _ => Err(LoadError::Shape),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let input_tys = array(input_tys)?
-                .iter()
-                .map(|t| match uint(t)? {
-                    0 => Ok(Ty::Word),
-                    1 => Ok(Ty::Field),
-                    2 => Ok(Ty::Index),
-                    _ => Err(LoadError::Shape),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let tys = |c: &Cbor| {
+                array(c)?
+                    .iter()
+                    .map(|t| match uint(t)? {
+                        0 => Ok(Ty::Word),
+                        1 => Ok(Ty::Field),
+                        2 => Ok(Ty::Index),
+                        _ => Err(LoadError::Shape),
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            let (input_tys, output_tys) = (tys(input_tys)?, tys(output_tys)?);
             let (n_public, n_outputs) = (count(n_public)?, count(n_outputs)?);
             let sorts = hg.input_sorts();
+            let out_sorts = hg.output_sorts();
             if input_tys.len() != n_public
                 || input_bits.len() != n_public
                 || n_public > hg.inputs.len()
                 || n_outputs > hg.outputs.len()
                 || output_bits.len() != n_outputs
+                || output_tys.len() != n_outputs
                 || input_tys.iter().zip(&sorts).any(|(t, s)| (*t == Ty::Index) != (*s == Sort::Index))
+                || output_tys
+                    .iter()
+                    .zip(&output_bits)
+                    .zip(&out_sorts)
+                    .any(|((t, b), s)| (*t == Ty::Word) != b.is_some() || (*t == Ty::Index) != (*s == Sort::Index))
                 || input_bits.iter().chain(output_bits.iter().flatten()).any(|b| *b > MAX_PROOF_BITS)
             {
                 return Err(LoadError::Shape);
@@ -2880,6 +2901,7 @@ pub fn load_pinned_region_circuits(bytes: &[u8], pin_hex: &str) -> Result<Vec<Pi
                     zero_outputs,
                     input_tys,
                     input_bits,
+                    output_tys,
                     output_bits,
                     range_lookups: count(range_lookups)?,
                 },

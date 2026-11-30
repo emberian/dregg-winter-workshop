@@ -4,9 +4,9 @@ import Dsig.Hypergraph.WeldRegion
 
 Regions the weld's tests lower that no Pancake program gives: division and remainder by a wire
 and by constants, a `Gamma` merging arms of different widths, and `Box` nodes (a field netlist,
-and a table lookup on an `Index` input). They are written here, in the form `Region.term` renders
-(`WeldEmit.lean`), so the Rust test reads each one back from its key in the pinned bundle
-(`region_of_lean_term`). The Pancake-derived regions are generated (`WeldRegions.lean`).
+and a table lookup on an `Index` input, also returning that input). They are written here, in
+the form `Region.term` renders (`WeldEmit.lean`), so the Rust test reads each one back from its
+key in the pinned bundle (`region_of_lean_term`). The Pancake-derived regions are generated (`WeldRegions.lean`).
 -/
 namespace Dsig.Hypergraph.Weld
 
@@ -29,9 +29,15 @@ def weldBoxSquare : Region :=
 def weldBoxLookup : Region :=
   (Region.mk [.index, .word] [(.box ({ wires := [.index, .field], edges := [⟨(.lookup 2 0), [(Fp61.ofNat 10), (Fp61.ofNat 20)], [0], [1]⟩], inputs := [0], outputs := [1] } : Net) [(.inp 0)]), (.narrow 8 (.out 0 0)), (.word (.bin .add) (.out 1 0) (.inp 1))] [(.out 2 0)])
 
+/-- `weldBoxLookup` returning its table index and the looked-up field element beside the word: one
+output of each type (word, index, field). -/
+def weldIndexOut : Region :=
+  (Region.mk [.index, .word] [(.box ({ wires := [.index, .field], edges := [⟨(.lookup 2 0), [(Fp61.ofNat 10), (Fp61.ofNat 20)], [0], [1]⟩], inputs := [0], outputs := [1] } : Net) [(.inp 0)]), (.narrow 8 (.out 0 0)), (.word (.bin .add) (.out 1 0) (.inp 1))] [(.out 2 0), (.inp 0), (.out 0 0)])
+
 /-- `(name, region, input widths)`. -/
 def weldHandRegions (_u : Unit := ()) : List (String × Region × List Nat) :=
   [("divrem", weldDivrem, [20, 12]), ("gamma_width", weldGammaWidth, [1, 0]),
-   ("box_square", weldBoxSquare, [8]), ("box_lookup", weldBoxLookup, [0, 8])]
+   ("box_square", weldBoxSquare, [8]), ("box_lookup", weldBoxLookup, [0, 8]),
+   ("index_out", weldIndexOut, [0, 8])]
 
 end Dsig.Hypergraph.Weld

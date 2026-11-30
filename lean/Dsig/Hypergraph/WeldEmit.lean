@@ -8,12 +8,13 @@ import Dsig.Hypergraph.Fixtures
 The circuits of the weld's regions, as `lowerChecked` (`WeldCheck.lean`) lowers them, written as
 the pinned bundle `crates/dsig-hypergraph/descriptors/weld_circuits.dsig.cbor`. Each entry is
 
-  `[name, key, input_bits, hg, n_public, n_outputs, output_bits, input_tys, range_lookups, hints]`
+  `[name, key, input_bits, hg, n_public, n_outputs, output_bits, input_tys, output_tys, range_lookups, hints]`
 
 where `key` is `Region.term r`, the region rendered as the Lean term it was written as (the Rust
 `region_lean_term` renders the same text from a Rust region, and looks the circuit up by it), `hg`
 is `encodeHg c.hg`, an `output_bits` entry is `[]` for none and `[b]` for `some b`, and an input
-type is `0` (word), `1` (field) or `2` (index). `hints` has one entry per witness input, in
+or output type is `0` (word), `1` (field) or `2` (index); the output types are `Region.outTys r`
+(`lowerChecked_outputTys`), how the verifier reads each claimed output. `hints` has one entry per witness input, in
 input order: `[wire, hint]` with `hint` = `[0, expr]` (a value) or `[1, x, y]` (`(x - y)⁻¹`, `0` when
 equal), `expr` = `[0, w]` wire, `[1, n]` literal, `[2, a, b]` saturating `a - b`, `[3, a, d]` `a / d`,
 `[4, a, d]` `a % d` (both `0` when `d = 0`), `[5, a, k]` `a >> k`, `[6, a, m]` `a & m`, `[7, a, c]`
@@ -144,19 +145,19 @@ def weldCircuits (_u : Unit := ()) : Except String (List (String × String × Li
     | .error e => .error s!"weld region {n}: {e}"
 
 /-- What one entry decodes to. -/
-abbrev WeldEntry := List UInt8 × List UInt8 × List Nat × Hg × Nat × Nat × List (Option Nat) × List Nat × Nat ×
-  List UInt8
+abbrev WeldEntry := List UInt8 × List UInt8 × List Nat × Hg × Nat × Nat × List (Option Nat) × List Nat × List Nat ×
+  Nat × List UInt8
 
 def weldEntryOf (e : String × String × List Nat × RegionCircuit) : WeldEntry :=
   let (n, k, bits, c) := e
   (n.toByteArray.data.toList, k.toByteArray.data.toList, bits, c.hg, c.nPublic, c.nOutputs,
-    c.outputBits, c.inputTys.map tyCode, c.rangeLookups, Dcbor.enc (.array (c.hints.map encodeHint)))
+    c.outputBits, c.inputTys.map tyCode, c.outputTys.map tyCode, c.rangeLookups, Dcbor.enc (.array (c.hints.map encodeHint)))
 
 def encodeWeldEntry (e : String × String × List Nat × RegionCircuit) : Dcbor.Cbor :=
   let (n, k, bits, c) := e
   .array [text n, text k, .array (bits.map .uint), encodeHg c.hg, .uint c.nPublic, .uint c.nOutputs,
     .array (c.outputBits.map fun b => .array (b.toList.map .uint)), .array (c.inputTys.map (.uint ∘ tyCode)),
-    .uint c.rangeLookups, .array (c.hints.map encodeHint)]
+    .array (c.outputTys.map (.uint ∘ tyCode)), .uint c.rangeLookups, .array (c.hints.map encodeHint)]
 
 def decodeUints : List Dcbor.Cbor → Option (List Nat)
   | [] => some []
@@ -170,12 +171,14 @@ def decodeOptBits : List Dcbor.Cbor → Option (List (Option Nat))
   | _ => none
 
 def decodeWeldEntry : Dcbor.Cbor → Option WeldEntry
-  | .array [.text n, .text k, .array bits, g, .uint nP, .uint nO, .array ob, .array tys, .uint rl, .array hs] => do
+  | .array [.text n, .text k, .array bits, g, .uint nP, .uint nO, .array ob, .array tys, .array otys, .uint rl,
+      .array hs] => do
     let bits ← decodeUints bits
     let g ← decodeHg g
     let ob ← decodeOptBits ob
     let tys ← decodeUints tys
-    pure (n, k, bits, g, nP, nO, ob, tys, rl, Dcbor.enc (.array hs))
+    let otys ← decodeUints otys
+    pure (n, k, bits, g, nP, nO, ob, tys, otys, rl, Dcbor.enc (.array hs))
   | _ => none
 
 def decodeWeldBundle : Dcbor.Cbor → Option (List WeldEntry)
