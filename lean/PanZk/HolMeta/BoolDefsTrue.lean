@@ -399,14 +399,18 @@ def baseOpenB (L : List (OTName × Term)) (U : List Ax) : Bool :=
 /-- Articles that link with only `bool_defs`' axioms open are true. Every
 export of every article, relabeled by the environment of `L`, holds in the
 base's model of definitions at every instance and under every valuation,
-and each constant the environment names is read as the definition an
-export records. The hypotheses are all checked by computation. -/
+each constant the environment names is the definition an export records,
+and occurs in every export at an instance of that definition's type. The
+hypotheses are all checked by computation. -/
 theorem linked_bool {arts : List (String × Report)}
     (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2) {L : List (OTName × Term)} {U : List Ax}
     (hv : linkValidate L (arts.map Prod.snd) = some U) (hb : baseOpenB L U = true) (V : NeVar) :
     (∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports → Sat [relThm (envOf L) th] (tdModel holBase V)) ∧
     (∀ c r, envOf L c = some r → ∃ p, p ∈ arts ∧ ∃ th, th ∈ p.2.exports ∧
-      ∃ rhs, DefTag.cdef c rhs ∈ th.defs ∧ r = relTm (envOf L) (eraseTm rhs)) := by
+      ∃ rhs, DefTag.cdef c rhs ∈ th.defs ∧ r = relTm (envOf L) (eraseTm rhs)) ∧
+    (∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports →
+      InstAt (envOf L) (relThm (envOf L) th).2 ∧ ∀ h, h ∈ (relThm (envOf L) th).1 →
+        InstAt (envOf L) h) := by
   simp only [baseOpenB, Bool.and_eq_true, List.all_eq_true, List.any_eq_true] at hb
   obtain ⟨hU, hfix⟩ := hb
   refine linked_validated hchk hv holBase V (sat_of_singles fun q hq => ?_)

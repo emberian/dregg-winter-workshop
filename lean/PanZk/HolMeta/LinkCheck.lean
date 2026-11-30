@@ -13,9 +13,11 @@ that the returned axioms do. So `linked_sat`'s linking hypothesis,
 is not, and is false for some base `B` in general. `BoolDefsTrue.linked_bool`
 discharges it for the base when the returned axioms are `bool_defs`'.
 
-A constant is relabeled by name, at whatever type it occurs; the model of
-definitions reads it by its definition only at instances of the
-definition's type, and as an arbitrary element elsewhere.
+A constant is relabeled by name, at whatever type it occurs, and the model
+of definitions reads it by its definition only at instances of the
+definition's type. The check therefore also requires every defined
+constant in every export to occur at such an instance, and
+`linked_validated` concludes that each relabeled one does (`InstAt`).
 
 The checks work on terms with ids erased and every constant's own
 provenance forgotten (`forgetC`). When each defined constant at a term's
@@ -439,6 +441,127 @@ theorem valArts_sound {L : List (OTName × Term)} (hwf : EnvWF [] L) :
       · cases h
     · cases h
 
+/-- The substitution an assignment list stands for. -/
+def substOf (σ : List (String × HolType)) (v : String) : HolType :=
+  (σ.lookup v).getD (.mk 0 (.var v))
+
+mutual
+/-- Match a pattern against a type, extending an assignment of its type
+variables; types are compared structurally. -/
+def tyMatchE : HolType → HolType → List (String × HolType) → Option (List (String × HolType))
+  | .mk _ (.var v), ty, acc =>
+    match acc.lookup v with
+    | some t => if tyBeq t ty then some acc else none
+    | none => some ((v, ty) :: acc)
+  | .mk i (.op n p as), .mk i' (.op n' p' as'), acc =>
+    if i == i' && n == n' && tyProvBeq p p' then tyListMatchE as as' acc else none
+  | .mk _ (.op _ _ _), .mk _ (.var _), _ => none
+def tyListMatchE : List HolType → List HolType → List (String × HolType) →
+    Option (List (String × HolType))
+  | [], [], acc => some acc
+  | p :: ps, t :: ts, acc =>
+    match tyMatchE p t acc with
+    | some acc' => tyListMatchE ps ts acc'
+    | none => none
+  | _, _, _ => none
+end
+
+/-- `σ'` extends `σ`. -/
+def Extends (σ σ' : List (String × HolType)) : Prop := ∀ v t, σ.lookup v = some t → σ'.lookup v = some t
+
+theorem Extends.refl (σ : List (String × HolType)) : Extends σ σ := fun _ _ h => h
+
+theorem Extends.trans {a b c : List (String × HolType)} (h₁ : Extends a b) (h₂ : Extends b c) :
+    Extends a c := fun v t h => h₂ v t (h₁ v t h)
+
+mutual
+theorem tyMatchE_sound : (pat ty : HolType) → (acc σ : List (String × HolType)) →
+    tyMatchE pat ty acc = some σ → Extends acc σ ∧ ∀ σ', Extends σ σ' → tySubst (substOf σ') pat = ty
+  | .mk _ (.var v), ty, acc, σ, h => by
+    simp only [tyMatchE] at h
+    split at h
+    · rename_i t ht
+      split at h
+      · rename_i hb
+        cases h
+        refine ⟨Extends.refl _, fun σ' he => ?_⟩
+        simp only [tySubst, substOf, he v t ht, Option.getD_some]
+        exact tyBeq_eq _ _ hb
+      · cases h
+    · rename_i ht
+      cases h
+      refine ⟨fun w t hw => ?_, fun σ' he => ?_⟩
+      · simp only [List.lookup_cons]
+        split
+        · rename_i hwv
+          simp only [beq_iff_eq] at hwv
+          subst hwv
+          rw [ht] at hw
+          cases hw
+        · exact hw
+      · have : ((v, ty) :: acc).lookup v = some ty := by simp
+        simp only [tySubst, substOf, he v ty this, Option.getD_some]
+  | .mk i (.op n p as), .mk i' (.op n' p' as'), acc, σ, h => by
+    simp only [tyMatchE] at h
+    split at h
+    · rename_i hc
+      simp only [Bool.and_eq_true, beq_iff_eq] at hc
+      obtain ⟨⟨rfl, rfl⟩, hp⟩ := hc
+      obtain ⟨he, hs⟩ := tyListMatchE_sound as as' acc σ h
+      refine ⟨he, fun σ' h' => ?_⟩
+      simp only [tySubst, tyProvBeq_eq p p' hp, hs σ' h']
+    · cases h
+  | .mk _ (.op _ _ _), .mk _ (.var _), _, _, h => by simp [tyMatchE] at h
+theorem tyListMatchE_sound : (ps ts : List HolType) → (acc σ : List (String × HolType)) →
+    tyListMatchE ps ts acc = some σ →
+      Extends acc σ ∧ ∀ σ', Extends σ σ' → tySubstList (substOf σ') ps = ts
+  | [], [], acc, σ, h => by
+    simp only [tyListMatchE, Option.some.injEq] at h
+    subst h
+    exact ⟨Extends.refl _, fun _ _ => rfl⟩
+  | p :: ps, t :: ts, acc, σ, h => by
+    simp only [tyListMatchE] at h
+    split at h
+    · rename_i acc' hm
+      obtain ⟨he₁, hs₁⟩ := tyMatchE_sound p t acc acc' hm
+      obtain ⟨he₂, hs₂⟩ := tyListMatchE_sound ps ts acc' σ h
+      refine ⟨he₁.trans he₂, fun σ' h' => ?_⟩
+      simp only [tySubstList, hs₁ σ' (he₂.trans h'), hs₂ σ' h']
+    · cases h
+  | [], _ :: _, _, _, h => by simp [tyListMatchE] at h
+  | _ :: _, [], _, _, h => by simp [tyListMatchE] at h
+end
+
+/-- A successful match makes the type an instance of the pattern. -/
+theorem tyMatchE_inst {pat ty : HolType} {σ : List (String × HolType)}
+    (h : tyMatchE pat ty [] = some σ) : ∃ s, tySubst s pat = ty :=
+  ⟨substOf σ, (tyMatchE_sound pat ty [] σ h).2 σ (Extends.refl σ)⟩
+
+/-! ## Constants at instances of their definitions -/
+
+theorem forgetC_typeOf : (t : Term) → (forgetC t).typeOf = t.typeOf
+  | .mk _ (.const _ _ _) => rfl
+  | .mk _ (.fvar _ _) => rfl
+  | .mk _ (.bvar _ _) => rfl
+  | .mk _ (.app _ _ _) => rfl
+  | .mk _ (.abs _ _ _) => rfl
+
+/-- Every constant at a leaf that `L` defines occurs at an instance of the
+type of each listed right-hand side for its name. -/
+def instOkB (L : List (OTName × Term)) (t : Term) : Bool :=
+  leafAllB (fun n _ ty => L.all fun e => e.1 != n || (tyMatchE e.2.typeOf ty []).isSome)
+    (fun _ _ => true) (fun _ => true) t
+
+/-- Every constant at a leaf that `E` names is at an instance of its
+generic type. -/
+def InstAt (E : DefEnv) (t : Term) : Prop :=
+  leafAll (fun n p ty => (E n).isSome = true → InstE n p ty) (fun _ _ => True) (fun _ => True) t
+
+/-- Every relabeled leaf of every export's sequent is at an instance. -/
+def exportsInstB (L : List (OTName × Term)) (rs : List Report) : Bool :=
+  rs.all fun r => r.exports.all fun th =>
+    instOkB L (eraseTm th.concl) && th.hyps.all fun h => instOkB L (eraseTm h)
+
 /-- Every entry of `L` is a constant definition some export records. -/
 def recordedB (L : List (OTName × Term)) (rs : List Report) : Bool :=
   L.all fun e => rs.any fun r => r.exports.any fun th => th.defs.any fun d =>
@@ -448,7 +571,7 @@ def recordedB (L : List (OTName × Term)) (rs : List Report) : Bool :=
 
 /-- Validate a definition list against checked articles. -/
 def linkValidate (L : List (OTName × Term)) (rs : List Report) : Option (List Ax) :=
-  if envOkB L && recordedB L rs then valArts L [] rs else none
+  if envOkB L && recordedB L rs && exportsInstB L rs then valArts L [] rs else none
 
 theorem envOf_mem : {L : List (OTName × Term)} → {c : OTName} → {r : Term} →
     envOf L c = some r → ∃ F, (c, F) ∈ L
@@ -460,6 +583,42 @@ theorem envOf_mem : {L : List (OTName × Term)} → {c : OTName} → {r : Term} 
       exact ⟨F', he ▸ List.mem_cons_self⟩
     · obtain ⟨F, hm⟩ := envOf_mem h
       exact ⟨F, List.mem_cons_of_mem _ hm⟩
+
+/-- Relabeling by the environment of a checked list puts every constant the
+list names at an instance of its definition's type. -/
+theorem instAt_relTm {L : List (OTName × Term)} (hwf : EnvWF [] L) :
+    (t : Term) → instOkB L t = true → InstAt (envOf L) (relTm (envOf L) t)
+  | .mk i (.const n p ty), h => by
+    simp only [relTm, relTKind]
+    cases hE : envOf L n with
+    | none =>
+      intro hs
+      rw [hE] at hs
+      cases hs
+    | some r =>
+      intro _
+      obtain ⟨F, hm⟩ := envOf_mem hE
+      have he := envOf_entry hwf n F hm
+      rw [hE, Option.some.injEq] at he
+      simp only [instOkB, leafAllB, List.all_eq_true, Bool.or_eq_true, bne_iff_ne, ne_eq,
+        Option.isSome_iff_exists] at h
+      rcases h (n, F) hm with h | ⟨σ, hσ⟩
+      · exact absurd rfl h
+      · obtain ⟨s', hs'⟩ := tyMatchE_inst hσ
+        refine ⟨s', ?_⟩
+        show tySubst s' r.typeOf = ty
+        rw [he, relTm_typeOf, forgetC_typeOf]
+        exact hs'
+  | .mk _ (.fvar _ _), _ => by simp only [relTm, relTKind]; trivial
+  | .mk _ (.bvar _ _), _ => by simp only [relTm, relTKind]; trivial
+  | .mk _ (.app f a _), h => by
+    simp only [instOkB, leafAllB, Bool.and_eq_true] at h
+    simp only [relTm, relTKind]
+    exact ⟨instAt_relTm hwf f h.1, instAt_relTm hwf a h.2⟩
+  | .mk _ (.abs _ x _), h => by
+    simp only [instOkB, leafAllB, Bool.and_eq_true] at h
+    simp only [relTm, relTKind]
+    exact ⟨trivial, instAt_relTm hwf x h.2⟩
 
 theorem valArts_defs {L : List (OTName × Term)} :
     ∀ (prev : List Thm) (rs : List Report) (U : List Ax), valArts L prev rs = some U →
@@ -484,20 +643,24 @@ article, relabeled by the environment of `L`, holds in the model of
 definitions at every type instance and under every valuation, given that
 the returned axioms, relabeled the same way, do. And the environment names
 only constants some export defines, each with the relabeled right-hand
-side recorded there: an imported constant is read as the definition its
-ancestor gave it. -/
+side recorded there, and each such constant occurs in every export at an
+instance of that definition's type: an imported constant is read as the
+definition its ancestor gave it. -/
 theorem linked_validated {arts : List (String × Report)}
     (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2) {L : List (OTName × Term)} {U : List Ax}
     (hv : linkValidate L (arts.map Prod.snd) = some U) (B : DBase) (V : NeVar)
     (hOpen : Sat (U.map (relSeq (envOf L) ∘ axSeq)) (tdModel B V)) :
     (∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports → Sat [relThm (envOf L) th] (tdModel B V)) ∧
     (∀ c r, envOf L c = some r → ∃ p, p ∈ arts ∧ ∃ th, th ∈ p.2.exports ∧
-      ∃ rhs, DefTag.cdef c rhs ∈ th.defs ∧ r = relTm (envOf L) (eraseTm rhs)) := by
+      ∃ rhs, DefTag.cdef c rhs ∈ th.defs ∧ r = relTm (envOf L) (eraseTm rhs)) ∧
+    (∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports →
+      InstAt (envOf L) (relThm (envOf L) th).2 ∧ ∀ h, h ∈ (relThm (envOf L) th).1 →
+        InstAt (envOf L) h) := by
   simp only [linkValidate] at hv
   split at hv
   · rename_i hok
     simp only [Bool.and_eq_true] at hok
-    obtain ⟨hok, hrec⟩ := hok
+    obtain ⟨⟨hok, hrec⟩, hinst⟩ := hok
     simp only [envOkB, Bool.and_eq_true, Bool.not_eq_true', List.any_eq_false,
       List.all_eq_true] at hok
     have hwf := envWFB_sound hok.1.1
@@ -507,7 +670,15 @@ theorem linked_validated {arts : List (String × Report)}
       obtain ⟨e, he, hee⟩ := List.mem_map.mp hm
       exact absurd (by simp [hee]) (hok.2 e he)
     refine ⟨linked_sat hEr hq B V hOpen arts [] hchk (fun _ h => absurd h List.not_mem_nil)
-      (valArts_sound hwf [] _ U hv _ fun a ha => List.mem_map_of_mem ha), ?_⟩
+      (valArts_sound hwf [] _ U hv _ fun a ha => List.mem_map_of_mem ha), ?_, ?_⟩
+    rotate_left
+    · intro p hp th hth
+      simp only [exportsInstB, List.all_eq_true, Bool.and_eq_true] at hinst
+      obtain ⟨hc, hh⟩ := hinst p.2 (List.mem_map_of_mem hp) th hth
+      refine ⟨instAt_relTm hwf _ hc, fun x hx => ?_⟩
+      simp only [relThm, List.map_map, List.mem_map, Function.comp] at hx
+      obtain ⟨h', hh', rfl⟩ := hx
+      exact instAt_relTm hwf _ (hh h' hh')
     intro c r hc
     obtain ⟨F, hm⟩ := envOf_mem hc
     have he := envOf_entry hwf c F hm
