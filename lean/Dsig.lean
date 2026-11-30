@@ -1,6 +1,7 @@
 import Dsig.Incremental.DeltaLogUp
 import Dsig.CertCheckers.LratAndFarkas
 import Dsig.CertCheckers.PolymatrixCce
+import Dsig.CertCheckers.PolymatrixCceKat
 import Dsig.Rewrite.InteractionNet
 import Dsig.Rewrite.DpoAndCanonRelay
 import Dsig.Coalgebra.BisimUpTo

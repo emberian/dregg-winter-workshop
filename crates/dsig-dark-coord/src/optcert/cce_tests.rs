@@ -31,17 +31,69 @@ fn rps() -> Polymatrix {
     bimatrix(3, [row, row])
 }
 
-/// `IsCce` from the Lean file, on the joint utility at the deviated profile (no `devPay`).
-fn is_cce_by_util(g: &Polymatrix, mu: &Weights) -> bool {
-    let t: BigUint = mu.iter().map(|(_, w)| w).sum();
-    !t.is_zero()
-        && (0..g.agents()).all(|i| (0..g.actions() as u16).all(|a2| wsum(mu, |s| g.util(i, &deviate(s, i, a2))) <= wsum(mu, |s| g.util(i, s))))
+/// The joint utility from the raw tables in `BigInt`, by its own loop: shares no arithmetic with
+/// `util`, `dev_pay` or `wsum`.
+fn ref_util(g: &Polymatrix, i: usize, s: &[u16]) -> BigInt {
+    let mut u = BigInt::from(g.pref(i, s[i]));
+    for j in 0..g.agents() {
+        if j != i {
+            u -= BigInt::from(g.pen(i, j, s[i], s[j]));
+        }
+    }
+    u
+}
+
+fn ref_positive_total(mu: &Weights) -> bool {
+    let mut t = BigInt::zero();
+    for (_, w) in mu {
+        t += BigInt::from(w.clone());
+    }
+    t.is_positive()
+}
+
+/// `Σ_{s ∈ μ, s_i = a if given} w(s)·(u_i(a', s_{−i}) − u_i(s)) ≤ 0` on the reference arithmetic.
+fn ref_row_holds(g: &Polymatrix, mu: &Weights, i: usize, from: Option<u16>, a2: u16) -> bool {
+    let (mut dev, mut follow) = (BigInt::zero(), BigInt::zero());
+    for (s, w) in mu {
+        if from.is_some_and(|a| s[i] != a) {
+            continue;
+        }
+        let w = BigInt::from(w.clone());
+        dev += &w * ref_util(g, i, &deviate(s, i, a2));
+        follow += &w * ref_util(g, i, s);
+    }
+    dev <= follow
+}
+
+/// `IsCce` from the Lean file: positive total, and for every `(i, a')` the weighted joint utility
+/// at the deviated profile is at most the weighted utility.
+fn ref_is_cce(g: &Polymatrix, mu: &Weights) -> bool {
+    ref_positive_total(mu) && (0..g.agents()).all(|i| (0..g.actions() as u16).all(|a2| ref_row_holds(g, mu, i, None, a2)))
+}
+
+/// The correlated-equilibrium condition on the same reference arithmetic.
+fn ref_is_ce(g: &Polymatrix, mu: &Weights) -> bool {
+    let m = g.actions() as u16;
+    ref_positive_total(mu) && (0..g.agents()).all(|i| (0..m).all(|a| (0..m).filter(|&b| b != a).all(|a2| ref_row_holds(g, mu, i, Some(a), a2))))
+}
+
+/// `Σ_s x_s (u_i(a', s_{−i}) − u_i(s))` for every row, over the rationals, on the reference
+/// arithmetic.
+fn ref_row_values(g: &Polymatrix, pool: &[Profile], x: &[Q], eq: Equilibrium) -> Vec<Q> {
+    constraints(g.agents(), g.actions(), eq)
+        .iter()
+        .map(|c| {
+            pool.iter().zip(x).filter(|(s, _)| c.from.is_none_or(|a| s[c.agent] == a)).fold(Q::zero(), |acc, (s, xv)| {
+                acc + xv * Q::from_integer(ref_util(g, c.agent, &deviate(s, c.agent, c.to)) - ref_util(g, c.agent, s))
+            })
+        })
+        .collect()
 }
 
 /// A deviation table that reads agent `j + 1`'s action where it should read agent `j`'s.
-fn dev_pay_wrong_opponent(g: &Polymatrix, i: usize, a2: u16, s: &[u16]) -> i64 {
+fn dev_pay_wrong_opponent(g: &Polymatrix, i: usize, a2: u16, s: &[u16]) -> i128 {
     let n = g.agents();
-    g.pref(i, a2) - (0..n).filter(|&j| j != i).map(|j| g.pen(i, j, a2, s[(j + 1) % n])).sum::<i64>()
+    g.pref(i, a2) as i128 - (0..n).filter(|&j| j != i).map(|j| g.pen(i, j, a2, s[(j + 1) % n]) as i128).sum::<i128>()
 }
 
 fn random_profile(g: &Polymatrix, rng: &mut XofRng) -> Profile {
@@ -136,7 +188,7 @@ fn check_with_wrong_opponent_dev_pay_disagrees_with_the_joint_utility_definition
     }
     let mut disagree = 0;
     for mu in &family {
-        let truth = is_cce_by_util(&g, mu);
+        let truth = ref_is_cce(&g, mu);
         assert_eq!(check_cce(&g, mu).is_ok(), truth);
         if check_cce_by(&g, mu, dev_pay_wrong_opponent).is_ok() != truth {
             disagree += 1;
@@ -162,7 +214,7 @@ fn check_cce_agrees_with_the_joint_utility_definition_on_random_weights() {
             if below(&mut rng, 2) == 0 { mu[k].1 += 1u32 } else if !mu[k].1.is_zero() { mu[k].1 -= 1u32 }
             mu
         };
-        let truth = is_cce_by_util(&g, &mu);
+        let truth = ref_is_cce(&g, &mu);
         assert_eq!(check_cce(&g, &mu).is_ok(), truth);
         if truth { yes += 1 } else { no += 1 }
     }
@@ -187,9 +239,10 @@ fn check_cce_rejects_one_unit_moved_onto_a_profile_where_a_deviation_pays() {
     assert!(matches!(check_cce(&k.game, &moved), Err(Reject::Deviation { .. })));
 }
 
-/// The first support profile whose removal breaks the check.
+/// The first support profile whose removal leaves a nonempty weighting that is not a CCE by the
+/// reference definition.
 fn dropped_fixture(g: &Polymatrix, mu: &Weights) -> Option<Weights> {
-    (0..mu.len()).map(|k| mu.iter().enumerate().filter(|&(j, _)| j != k).map(|(_, e)| e.clone()).collect::<Weights>()).find(|d| check_cce(g, d).is_err())
+    (0..mu.len()).map(|k| mu.iter().enumerate().filter(|&(j, _)| j != k).map(|(_, e)| e.clone()).collect::<Weights>()).find(|d| !d.is_empty() && !ref_is_cce(g, d))
 }
 
 /// One unit moved from a support profile onto a pool profile where a tight row's deviation
@@ -228,20 +281,30 @@ fn check_ce_tells_apart_a_cce_that_is_not_a_ce() {
     assert_eq!(check_ce(&g, &uniform), Ok(()));
 }
 
+/// Two CE vertices of one game (welfare maximized and minimized) and their mixtures: CEs by
+/// convexity of the CE set, confirmed on the reference arithmetic. Each passes `check_ce` and,
+/// being a CE, `check_cce`.
 #[test]
-fn every_ce_on_random_weights_is_a_cce() {
+fn ces_and_their_mixtures_pass_both_checks() {
     let g = make_game(5, GameKind::General, 3, 3);
     let pool = g.all_profiles();
-    let x = solve_margin_exact(&margin_lp(&g, &pool, Equilibrium::Ce, &q(0)).unwrap(), 10_000).unwrap().certificate.x;
-    let mu = exact_weights(&pool, &x);
-    assert_eq!(check_ce(&g, &mu), Ok(()));
-    assert_eq!(check_cce(&g, &mu), Ok(()));
-    let mut rng = seeded(b"test ce", 0);
-    for _ in 0..300 {
-        let mu: Weights = (0..1 + below(&mut rng, 3)).map(|_| (random_profile(&g, &mut rng), w(1 + below(&mut rng, 3)))).collect();
-        if check_ce(&g, &mu).is_ok() {
-            assert_eq!(check_cce(&g, &mu), Ok(()));
-        }
+    let mlp = margin_lp(&g, &pool, Equilibrium::Ce, &q(0)).unwrap();
+    let hi = exact_weights(&pool, &solve_margin_exact(&mlp, 10_000).unwrap().certificate.x);
+    let mut low = mlp.clone();
+    low.lp.c = low.lp.c.iter().map(|v| -v).collect();
+    let lo = exact_weights(&pool, &solve_margin_exact(&low, 10_000).unwrap().certificate.x);
+    assert_ne!(hi, lo);
+    let (th, tl) = (total(&hi), total(&lo));
+    let mut family = Vec::new();
+    for (a, b) in [(1u32, 0u32), (0, 1), (1, 1), (1, 3), (5, 2)] {
+        let mut mu: Weights = hi.iter().map(|(s, w)| (s.clone(), w * &tl * a)).collect();
+        mu.extend(lo.iter().map(|(s, w)| (s.clone(), w * &th * b)));
+        family.push(mu);
+    }
+    for mu in &family {
+        assert!(ref_is_ce(&g, mu));
+        assert_eq!(check_ce(&g, mu), Ok(()));
+        assert_eq!(check_cce(&g, mu), Ok(()));
     }
 }
 
@@ -296,7 +359,10 @@ fn margin_lp_rounds_to_a_small_dyadic_cce_on_a_general_game() {
     let margin = solve_margin_exact(&margin_lp(&g, &pool.profiles, Equilibrium::Cce, &q_frac(1, 2)).unwrap(), 100_000).unwrap();
     let (k, mu) = round_to_passing_dyadic(&g, &pool.profiles, &margin.certificate.x, Equilibrium::Cce, 24).expect("a dyadic rounding passes");
     assert_eq!(total(&mu), BigUint::one() << k);
-    assert_eq!(check_cce(&g, &mu), Ok(()));
+    assert!(ref_is_cce(&g, &mu_exact) && ref_is_cce(&g, &mu));
+    // the margin solution meets every row with slack ≥ δ, on the reference arithmetic
+    let half = q_frac(1, 2);
+    assert!(ref_row_values(&g, &pool.profiles, &margin.certificate.x, Equilibrium::Cce).iter().all(|v| *v <= -half.clone()));
     assert!(expected_welfare(&g, &mu) <= expected_welfare(&g, &mu_exact));
     // the same margin LP through the PDHG backend: its repaired point meets every row with
     // slack ≥ δ exactly, and rounds to a passing dyadic weighting the same way
@@ -306,8 +372,9 @@ fn margin_lp_rounds_to_a_small_dyadic_cce_on_a_general_game() {
         &GapBound::Relative(q_frac(1, 20)),
     )
     .unwrap();
+    assert!(ref_row_values(&g, &pool.profiles, &pd.certificate.x, Equilibrium::Cce).iter().all(|v| *v <= -half.clone()));
     let (_, mu_pd) = round_to_passing_dyadic(&g, &pool.profiles, &pd.certificate.x, Equilibrium::Cce, 24).expect("the PDHG point rounds");
-    assert_eq!(check_cce(&g, &mu_pd), Ok(()));
+    assert!(ref_is_cce(&g, &mu_pd));
     // the rounding is what passes: the zero-bit rounding (all weight on the largest entry) of a
     // spread-out μ is not an equilibrium here
     if mu.len() > 1 {
@@ -326,17 +393,83 @@ fn dyadic_weights_total_exactly_two_to_the_k() {
     assert_eq!(dyadic_weights(&pool, &x, 0), vec![(vec![0], w(1))]);
 }
 
+/// Every position below the total maps to the entry that owns it: entry `k` gets exactly `w_k`
+/// positions, a zero weight none, and positions past the total nothing.
 #[test]
-fn sampling_never_draws_zero_weight_and_tracks_the_weights() {
-    let mu = vec![(vec![0u16], w(1)), (vec![1], w(0)), (vec![2], w(3))];
-    let mut rng = seeded(b"test sample", 0);
-    let mut counts = [0usize; 3];
-    for _ in 0..4000 {
-        counts[sample(&mu, &mut rng).unwrap()[0] as usize] += 1;
+fn pick_gives_each_entry_exactly_its_weight_in_positions() {
+    let mu = vec![(vec![0u16], w(1)), (vec![1], w(0)), (vec![2], w(3)), (vec![3], w(2))];
+    let got: Vec<u16> = (0..6u32).map(|r| pick(&mu, &w(r as u64)).unwrap()[0]).collect();
+    assert_eq!(got, vec![0, 2, 2, 2, 3, 3]);
+    assert_eq!(pick(&mu, &w(6)), None);
+    assert_eq!(sample(&vec![(vec![0u16], w(0))], &mut seeded(b"test sample", 0)), None);
+}
+
+/// The uniform draw below a bound stays below it and reaches every value (bounds 1, 5, 256 and
+/// 257 straddle a byte boundary).
+#[test]
+fn below_big_stays_below_the_bound_and_reaches_every_value() {
+    let mut rng = seeded(b"test below", 0);
+    for bound in [1u64, 5, 256, 257] {
+        let mut seen = vec![false; bound as usize];
+        for _ in 0..40 * bound {
+            let v = below_big(&mut rng, &w(bound));
+            assert!(v < w(bound));
+            seen[usize::try_from(&v).unwrap()] = true;
+        }
+        assert!(seen.iter().all(|&b| b), "bound {bound}");
     }
-    assert_eq!(counts[1], 0);
-    assert!((900..1100).contains(&counts[0]), "{counts:?}");
-    assert_eq!(sample(&vec![(vec![0u16], w(0))], &mut rng), None);
+}
+
+/// Hedge's sampler draws from integer weights: an action of probability 0 is never drawn, and
+/// every action of positive probability is.
+#[test]
+fn hedge_sampler_never_draws_a_zero_probability_action() {
+    let mut rng = seeded(b"test hedge sample", 0);
+    let p = [0.0, 0.25, 0.0, 0.75];
+    let mut seen = [0usize; 4];
+    for _ in 0..400 {
+        seen[sample_index(&p, &mut rng) as usize] += 1;
+    }
+    assert_eq!((seen[0], seen[2]), (0, 0));
+    assert!(seen[1] > 0 && seen[3] > 0);
+}
+
+/// Penalty sums past `i64` (Lean's `Int` does not wrap): agent 0's two penalties at `[0,0,0]` are
+/// `i64::MAX` each, so following pays `−2^64 + 2` and deviating to action 1 pays `0`. Summed in
+/// `i64` the follow payoff wraps to `2` and the deviation looks unprofitable.
+fn overflow_game() -> Polymatrix {
+    let (n, m) = (3, 2);
+    let mut pen = vec![0i64; n * n * m * m];
+    pen[((1) * m) * m] = i64::MAX; // pen(0, 1, 0, 0)
+    pen[((2) * m) * m] = i64::MAX; // pen(0, 2, 0, 0)
+    Polymatrix::new(n, m, vec![0; n * m], pen).unwrap()
+}
+
+#[test]
+fn check_cce_rejects_a_deviation_whose_gain_overflows_i64() {
+    let g = overflow_game();
+    assert_eq!(g.pen(0, 1, 0, 0), i64::MAX);
+    assert_eq!(g.pen(0, 2, 0, 0), i64::MAX);
+    let mu = vec![(vec![0u16, 0, 0], w(1))];
+    assert!(!ref_is_cce(&g, &mu));
+    assert_eq!(ref_util(&g, 0, &[0, 0, 0]), -(BigInt::from(i64::MAX) * 2i32));
+    assert_eq!(
+        check_cce(&g, &mu),
+        Err(Reject::Deviation { constraint: Constraint { agent: 0, from: None, to: 1 }, gain: BigInt::from(i64::MAX) * 2i32 })
+    );
+    assert_eq!(round_to_passing_dyadic(&g, &[vec![0, 0, 0]], &[q(1)], Equilibrium::Cce, 8), None);
+}
+
+/// With `δ > 0` a row that is zero on the whole pool is `0 ≤ −δ`: refused, not dropped.
+#[test]
+fn margin_lp_refuses_a_positive_margin_on_a_row_zero_over_the_pool() {
+    let g = Polymatrix::new(1, 1, vec![0], vec![0]).unwrap();
+    let pool = vec![vec![0u16]];
+    assert_eq!(
+        margin_lp(&g, &pool, Equilibrium::Cce, &q_frac(1, 2)).unwrap_err(),
+        CceError::MarginOnZeroRow(Constraint { agent: 0, from: None, to: 0 })
+    );
+    assert_eq!(margin_lp(&g, &pool, Equilibrium::Cce, &q(0)).unwrap().exempt, 1);
 }
 
 #[test]
@@ -395,8 +528,9 @@ fn secret_counts_at_the_probe_size() {
 
 /// The fixture the Lean file `lean/Dsig/CertCheckers/PolymatrixCceKat.lean` checks with
 /// `#guard`: [`lean_kat_block`] renders it and the test below requires the Lean file to contain
-/// it verbatim, so the Rust verdicts (written into the `#guard` lines) and Lean's `checkCce` are
-/// run on one instance. The game is the first general `3 × 3 × 3` seed whose welfare-maximizing
+/// it verbatim. The Lean side runs when the file elaborates: the module is in the `Dsig` library
+/// (`globs = ["Dsig.+"]`, imported from `Dsig.lean`), so `lake build Dsig` fails on a guard that
+/// does not hold; `lake build Dsig.CertCheckers.PolymatrixCceKat` checks it alone. The game is the first general `3 × 3 × 3` seed whose welfare-maximizing
 /// CCE over all 27 profiles has support at least 2, so that dropping a profile leaves a
 /// nonempty weighting that a deviation breaks.
 struct Kat {
@@ -427,30 +561,43 @@ fn lean_list<T>(v: impl IntoIterator<Item = T>, f: impl Fn(T) -> String) -> Stri
     format!("[{}]", v.into_iter().map(f).collect::<Vec<_>>().join(", "))
 }
 
-fn lean_mu(name: &str, mu: &Weights) -> String {
-    let body = mu.iter().map(|(s, wt)| format!("(katProf {}, {wt})", lean_list(s.iter(), |a| a.to_string()))).collect::<Vec<_>>().join(",\n    ");
-    format!("def {name} : List (Profile 3 3 × Nat) :=\n  [{body}]\n")
-}
-
-fn lean_kat_block() -> String {
-    let Kat { seed, game: g, mu, dropped, moved } = kat();
-    let (n, m) = (3usize, 3usize);
+/// `{p}Pref`, `{p}Pen`, `{p}Game : Polymatrix n m` and `{p}Prof` for a game's tables.
+fn lean_game(p: &str, g: &Polymatrix) -> String {
+    let (n, m) = (g.agents(), g.actions());
     let pref = lean_list(0..n, |i| lean_list(0..m as u16, |a| g.pref(i, a).to_string()));
     let pen = lean_list(0..n, |i| lean_list(0..n, |j| lean_list(0..m as u16, |a| lean_list(0..m as u16, |b| g.pen(i, j, a, b).to_string()))));
     let mut out = String::new();
-    out += &format!("-- generated by the Rust test `optcert::cce::tests::lean_kat_matches_the_rust_fixture`: make_game({seed}, General, 3, 3)\n");
-    out += &format!("def katPref : List (List Int) := {pref}\n\n");
-    out += &format!("def katPen : List (List (List (List Int))) :=\n  {pen}\n\n");
-    out += "def katGame : Polymatrix 3 3 where\n";
-    out += "  pref := fun i a => (katPref.getD i.val []).getD a.val 0\n";
-    out += "  pen := fun i j a b => (((katPen.getD i.val []).getD j.val []).getD a.val []).getD b.val 0\n\n";
+    out += &format!("def {p}Pref : List (List Int) := {pref}\n\n");
+    out += &format!("def {p}Pen : List (List (List (List Int))) :=\n  {pen}\n\n");
+    out += &format!("def {p}Game : Polymatrix {n} {m} where\n");
+    out += &format!("  pref := fun i a => ({p}Pref.getD i.val []).getD a.val 0\n");
+    out += &format!("  pen := fun i j a b => ((({p}Pen.getD i.val []).getD j.val []).getD a.val []).getD b.val 0\n\n");
+    out += &format!("def {p}Prof (l : List (Fin {m})) : Profile {n} {m} := fun j => l.getD j.val 0\n\n");
+    out
+}
+
+fn lean_mu(p: &str, g: &Polymatrix, name: &str, mu: &Weights) -> String {
+    let (n, m) = (g.agents(), g.actions());
+    let body = mu.iter().map(|(s, wt)| format!("({p}Prof {}, {wt})", lean_list(s.iter(), |a| a.to_string()))).collect::<Vec<_>>().join(",\n    ");
+    format!("def {name} : List (Profile {n} {m} × Nat) :=\n  [{body}]\n\n")
+}
+
+/// The generated block. Each `#guard` verdict is the reference definition's (`ref_is_cce`, which
+/// shares no arithmetic with `check_cce`); elaborating the Lean file then runs `checkCce` on it.
+fn lean_kat_block() -> String {
+    let Kat { seed, game: g, mu, dropped, moved } = kat();
+    let ovf = overflow_game();
+    let ovf_mu: Weights = vec![(vec![0, 0, 0], w(1))];
+    let mut out = format!("-- generated by the Rust test `optcert::cce::tests::lean_kat_matches_the_rust_fixture`: make_game({seed}, General, 3, 3), and the i64-overflow game\n");
+    out += &lean_game("kat", &g);
     for (name, w) in [("katMu", &mu), ("katMuDropped", &dropped), ("katMuMoved", &moved)] {
-        out += &lean_mu(name, w);
-        out += "\n";
+        out += &lean_mu("kat", &g, name, w);
     }
-    for (name, w) in [("katMu", &mu), ("katMuDropped", &dropped), ("katMuMoved", &moved)] {
-        let bang = if check_cce(&g, w).is_ok() { "" } else { "!" };
-        out += &format!("#guard {bang}checkCce katGame {name}\n");
+    out += &lean_game("ovf", &ovf);
+    out += &lean_mu("ovf", &ovf, "ovfMu", &ovf_mu);
+    for (game, gname, name, w) in [(&g, "katGame", "katMu", &mu), (&g, "katGame", "katMuDropped", &dropped), (&g, "katGame", "katMuMoved", &moved), (&ovf, "ovfGame", "ovfMu", &ovf_mu)] {
+        let bang = if ref_is_cce(game, w) { "" } else { "!" };
+        out += &format!("#guard {bang}checkCce {gname} {name}\n");
     }
     out
 }
@@ -463,4 +610,10 @@ fn lean_kat_matches_the_rust_fixture() {
     assert!(block.contains("#guard checkCce katGame katMu\n"));
     assert!(block.contains("#guard !checkCce katGame katMuDropped\n"));
     assert!(block.contains("#guard !checkCce katGame katMuMoved\n"));
+    assert!(block.contains("#guard !checkCce ovfGame ovfMu\n"));
+    // and the Rust check gives the reference verdicts on the same instances
+    let k = kat();
+    assert_eq!(check_cce(&k.game, &k.mu), Ok(()));
+    assert!(check_cce(&k.game, &k.dropped).is_err() && check_cce(&k.game, &k.moved).is_err());
+    assert!(check_cce(&overflow_game(), &vec![(vec![0, 0, 0], w(1))]).is_err());
 }
