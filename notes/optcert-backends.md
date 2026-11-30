@@ -308,3 +308,124 @@ flops and about 2·nnz·12 bytes (f64 value plus u32 index), plus 5(n + m) vecto
 * Not built: extraction in MPC. The exact repair and the check are run in the clear here. In the
   dark setting they need either an MPC linear solve or a proof (`lp_bound`) that consumes a
   rounded dual without a primal.
+
+## CCE mediator
+
+Code: `crates/dsig-dark-coord/src/optcert/cce.rs` (tests in `cce_tests.rs`), measurement
+`examples/optcert_cce.rs`, Lean fixture `lean/Dsig/CertCheckers/PolymatrixCceKat.lean` (checks
+against `Dsig.CertCheckers.Cce.checkCce`).
+
+**Pipeline.** `make_game(seed, kind, n, m)` is the probe's conjunction game (`pref` in 0..50,
+same-slot penalty 100w, adjacent 20w, pair weight w in 0..4; `General` draws the second side's
+weight on its own and flips its sign with probability 3/10). It draws from `XofRng`, so the
+instances are not the probe's numpy ones. `build_pool` runs T rounds of Hedge (the probe's
+learning rate), samples one profile per round, adds the pure NE that best response finds from 20
+starts, and merges duplicates. `margin_lp` maximizes welfare over distributions on the pool with
+every equilibrium row at slack ≥ δ. Rows that are zero on every pool profile are exempt (they read
+0 ≤ 0 at every μ). The LP goes through `solver::solve`: the dual simplex gives the exact vertex,
+and PDHG (row margin 1/8 on top of δ) gives a repaired dyadic point. `round_to_passing_dyadic`
+takes the smallest k for which ⌊μ·2^k⌋, with the deficit added to the largest entry (total exactly
+2^k), passes the exact check.
+
+**Check.** `check_cce` follows Lean's `checkCce` definition for definition: a positive total of
+natural weights, then `wsum μ (devPay i a') ≤ wsum μ (util i)` for every (i, a'). `check_ce`
+checks the n·m·(m−1) correlated-equilibrium rows (deviating a → a' over the profiles that
+recommend a). The Lean fixture holds `make_game(0, General, 3, 3)`, its exact welfare-max CCE over
+all 27 profiles (support 5, 22-bit weights), that μ with one profile dropped, and that μ with one
+unit moved onto a profile where a tight row's deviation pays. Its `#guard` lines carry the Rust
+verdicts. `lean_kat_matches_the_rust_fixture` renders the block and requires the Lean file to
+contain it verbatim. The file elaborates on hbox with every guard holding (0.24 s, 472 MB). An
+independent Python evaluation of the printed tables gives the same three verdicts.
+
+**Negative tests** (23 tests, `cargo test -p dsig-dark-coord --lib optcert::cce`, all pass on hbox
+at 1542ae1). Each one rejects a specific mutation:
+- `check_cce_rejects_mu_with_one_profile_dropped`
+- `check_cce_rejects_one_unit_moved_onto_a_profile_where_a_deviation_pays`
+- `check_cce_rejects_zero_total_weights`: every row reads 0 ≤ 0, so only the total rejects it.
+- `check_cce_rejects_a_profile_outside_the_game`
+- `dev_pay_equals_util_at_the_deviated_profile`, together with
+  `dev_pay_reading_the_wrong_opponent_differs_from_util_at_the_deviated_profile` and
+  `check_with_wrong_opponent_dev_pay_disagrees_with_the_joint_utility_definition`: a table read
+  against agent j+1 instead of j changes some verdict relative to `IsCce` evaluated on `util` at
+  the deviated profile, while the real check agrees on every weighting.
+- `check_ce_tells_apart_a_cce_that_is_not_a_ce`: rock–paper–scissors on the diagonal.
+
+**Mediator.** `Mediator::new` refuses a μ that fails the check. In CCE mode every party must
+`commit` (Follow or Fixed(a')) before `recommend`, because CCE obedience is ex ante. In CE mode
+commitment is optional. `recommend` draws s ~ μ exactly (rejection-sampled below the BigUint total)
+and returns n messages. Party i's message carries s_i, or for a party that committed to a fixed
+action, the echo of that action. It carries nothing else of the draw. Public: n, m, the
+equilibrium kind and the fact that μ passed. s_i is correlated with s_{−i} under μ; that leak is
+inherent to any correlated recommendation.
+
+**Measurement** (`optcert_cce -- 4 64 512`, bb2-aux at 3b01d1d, seeds 0–3; the box was under load
+13–21, so times are indicative only, and the isolated `--timing` run is queued). Every weighting the
+pipeline produced passed the exact check.
+
+| size, kind | T | feasible over pool | exact vertex: support, μ denominator bits, slack bits | δ = 1/2 simplex route: k, slack bits, welfare loss | PDHG route: iterations, k, loss |
+|---|---|---|---|---|---|
+| 10×20 potential | 64, 512 | 8/8 | 1, 1, 10 (the best pure NE) | k = 0, 10, 0% | 64–192, k = 0, 0% |
+| 10×20 general | 64 | 3/4 | 12–16, 70–97, 78–105 | 11–13, 20–22, 1.0–1.4% | 256–288, 11–13, 1.2–1.7% |
+| 10×20 general | 512 | 4/4 | 9–25, 57–118, 65–126 | 12–14, 21–23, 0.13–0.64% | 96–416, 11–14, 0.19–0.82% |
+| 20×20 potential | 64, 512 | 8/8 | 1–2, 1–9, 10–19 | 0–10, 10–20, ≤ 0.02% | 32–288, 0–9, ≤ 0.54% |
+| 20×20 general | 64 | 0/4 | (no CCE on a 64-profile pool) | | |
+| 20×20 general | 512 | 4/4 | 22–27, 151–174, 160–184 | 13–14, 22–24, 0.39–1.11% | 416–704, 13–14, 0.47–1.37% |
+
+- Potential games: best response finds 16–20 distinct pure NE. The welfare-max CCE is a pure
+  profile in 15/16 cases. Twice at 20×20, T = 512 the pool held something better than best
+  response found: seed 3 a pure NE at 889 against BR's best of 825, and seed 2 a support-2 CCE
+  (not a CE) at 833.3 against 814.
+- General games: the exact welfare-max CCE was never a CE (11/11 feasible cases). Its 57–174-bit
+  denominators rule out one field61 element. The δ = 1/2 rounding keeps slacks at ≤ 24 bits at
+  both sizes, but 20×20 reaches 24 bits exactly (seeds 1 and 3), the edge of `farkas_circuit`'s
+  window. A larger size needs a wider window or a smaller δ.
+- Pool size: a 64-round pool held no CCE on 1/4 general 10×20 seeds and 4/4 general 20×20 seeds.
+  At 512 rounds every case was feasible.
+- CE through the same pipeline at 10×20 with T = 64: infeasible on 4/4 seeds (3,189–3,323
+  non-exempt rows). This shows the 64-profile Hedge pool holds no CE on these seeds. It does not
+  say a CE is hard to find. Hedge has no swap regret, so its samples are a CCE pool, not a CE pool.
+  The T = 512 CE runs are in the queued timing job.
+- Times on the loaded box: the float simplex took 45 ms–5.3 s (T = 512, 20×20 the slowest), the
+  exact basis solve 0.09–3.2 s, the exact check 0.03–1.1 ms, and rounding ≤ 10 ms. The probe's
+  HiGHS took 6–35 ms at T = 64. Our dense-`B⁻¹` dual simplex is the slow part.
+
+**Secret operations for dark-coord's 3PC** (`secret_counts(n, m, T, pool, iters, eq)`; pool
+profiles are secret, so the check and PDHG run dense over the pool):
+
+| | 10×20 CCE | 10×20 CE | 20×20 CCE | 20×20 CE |
+|---|---|---|---|---|
+| Hedge products, T = 512 | 1.84e7 | 1.84e7 | 7.78e7 | 7.78e7 |
+| Hedge exps / sampling comparisons | 1.02e5 / 1.02e5 | same | 2.05e5 / 2.05e5 | same |
+| gain-matrix table lookups, pool = 512 | 9.2e5 | 9.2e5 | 3.9e6 | 3.9e6 |
+| PDHG products, 128 iterations | 2.62e7 | 4.98e8 | 5.24e7 | 9.96e8 |
+| exact check products / range checks | 1.02e5 / 200 | 1.95e6 / 3,800 | 2.05e5 / 400 | 3.89e6 / 7,600 |
+| sampling comparisons | 512 | 512 | 512 | 512 |
+
+PDHG takes two secret matrix–vector products per iteration (Aμ and Aᵀy). The probe note's
+1.3 × 10^7 counted one.
+
+**Hedge on accelerators** (one round of one game: n(n−1) products `pen_ij σ_j`, 2·n(n−1)·m²
+flops, and as many BF16 bytes if the tables stream from HBM, so 1 flop/byte; datasheet dense BF16
+and HBM figures. B300's BF16 is taken equal to B200's, because NVIDIA lists Blackwell Ultra's gain
+for FP4. TPU v7's BF16 is half its listed 4,614 FP8 TFLOP/s):
+
+| chip | BF16 TFLOP/s | HBM TB/s | 10×20 round: compute / memory ns | 20×20 round: compute / memory ns |
+|---|---|---|---|---|
+| B200 | 2,250 | 8.0 | 0.032 / 9.0 | 0.135 / 38 |
+| GB300 (B300) | 2,250 | 8.0 | 0.032 / 9.0 | 0.135 / 38 |
+| MI300X | 1,307 | 5.3 | 0.055 / 13.6 | 0.233 / 57 |
+| MI355X | 2,500 | 8.0 | 0.029 / 9.0 | 0.122 / 38 |
+| TPU v6e | 918 | 1.64 | 0.078 / 43.9 | 0.331 / 185 |
+| TPU v7 (Ironwood) | 2,307 | 7.37 | 0.031 / 9.8 | 0.132 / 41 |
+
+The tables are 72 KB (10×20) or 304 KB (20×20) in BF16, which fits in L2 or VMEM. A round is
+therefore far below a kernel launch, and T sequential rounds cost about T launches unless the loop
+runs as one persistent kernel. Batching games does not raise the intensity (each game has its own
+tables). Rounds cannot be batched, because round t + 1 needs round t's strategies. This is
+arithmetic from specs, not a measurement.
+
+**Open.**
+- A pool generator with swap regret (Blum–Mansour over Hedge) for CE pools.
+- A faster LP backend at T ≥ 512: sparse LU instead of the dense `B⁻¹`.
+- The isolated `--timing` run, with T = 2048 and CE at T = 512.
+- The 3PC itself, which is dark-coord's.
