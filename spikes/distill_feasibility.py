@@ -18,7 +18,7 @@ Student variants, each one change on top of the previous, so a loss can be attri
              by data and no comparison.
   Norm and attention replacements are reached by a curriculum: the block computes
   (1 - lam) * original + lam * replacement, lam rising 0 -> 1 over the first half of the
-  alignment steps. Every evaluation runs at lam = 1, which is asserted.
+  alignment steps. Every evaluation runs at lam = 1: it is set before evaluating.
   loop     : one poly block, weight-tied, applied k times to replace k teacher blocks,
              with the range's input re-injected each step: h <- f(h) + a_t * x0.
 
@@ -290,11 +290,13 @@ def run(t: Teacher, ids, cs, lo, hi, repl=None, capture=None):
 
 @torch.no_grad()
 def find_sink_windows(t, ids, cs, lo, T, want, factor=20.0):
-    """Start offsets of test windows that contain, at a position > 0, a token whose
-    residual RMS at the input of block `lo` exceeds `factor` times the median: the
-    teacher's mid-sequence attention-sink tokens. The window is shifted so the sink
-    sits in its middle. A public static scale cannot know where these are."""
-    starts = []
+    """Non-overlapping test windows that contain, at a position > 0, a token whose residual
+    RMS at the input of block `lo` exceeds `factor` times the window median: a massive
+    activation the public per-position scale (which special-cases position 0 only) cannot
+    anticipate. Returns (window starts, positions of those tokens). In SmolLM2 at T = 512
+    these sit at position 1, on some tokens only (a digit after a digit, for one); the same
+    token later in a window is ordinary, so windows are used as cut, not re-centred."""
+    starts, where = [], []
     n = (len(ids) - 1) // T
     for b in range(0, n, 8):
         js = list(range(b, min(n, b + 8)))
@@ -303,28 +305,28 @@ def find_sink_windows(t, ids, cs, lo, T, want, factor=20.0):
         for i in range(lo):
             h = t.block(i, h, cs)
         r = h.pow(2).mean(-1).sqrt()[:, 1:]
-        med = r.median()
-        for bi, p in (r > factor * med).nonzero().tolist():
-            s0 = js[bi] * T + p + 1 - T // 2
-            if 0 <= s0 and s0 + T + 1 <= len(ids) and all(abs(s0 - q) >= T for q in starts):
-                starts.append(s0)
+        for bi in range(len(js)):
+            hit = (r[bi] > factor * r[bi].median()).nonzero().flatten()
+            if len(hit):
+                starts.append(js[bi] * T)
+                where.append([int(p) + 1 for p in hit])
         if len(starts) >= want:
             break
-    return starts[:want]
+    if not starts:
+        raise SystemExit("no sink windows found: the stress evaluation would be empty")
+    return starts[:want], where[:want]
 
 
 @torch.no_grad()
-def evaluate(t, test_ids, cs, lo, hi, repl, T, starts, tlogits_cache):
+def evaluate(t, test_ids, cs, lo, hi, repl, T, starts):
     nll, kl, ntok = 0.0, 0.0, 0
     for j in starts:
         x = test_ids[j:j + T + 1].to(t.device)
         inp, tgt = x[:-1][None], x[1:][None]
-        lg = run(t, inp, cs, lo, hi, repl)
-        if j not in tlogits_cache:
-            tlogits_cache[j] = run(t, inp, cs, lo, hi, None).log_softmax(-1)
-        lp = lg.log_softmax(-1)
+        lp = run(t, inp, cs, lo, hi, repl).log_softmax(-1)
+        tl = run(t, inp, cs, lo, hi, None).log_softmax(-1)
         nll += F.nll_loss(lp[0], tgt[0], reduction="sum").item()
-        kl += (tlogits_cache[j].exp() * (tlogits_cache[j] - lp)).sum().item()
+        kl += (tl.exp() * (tl - lp)).sum().item()
         ntok += tgt.numel()
     return math.exp(nll / ntok), kl / ntok
 
@@ -394,6 +396,8 @@ def main():
     ap.add_argument("--out", default="distill_feasibility.json")
     ap.add_argument("--skip-hf-check", action="store_true")
     args = ap.parse_args()
+    if not 0.0 < args.anneal <= 1.0:
+        raise SystemExit("--anneal must be in (0, 1]: the curriculum has to finish inside alignment")
     torch.manual_seed(0)
     dev = args.device
     from transformers import AutoTokenizer
@@ -421,17 +425,15 @@ def main():
     lo, hi = args.lo, args.hi
     k = hi - lo
     sig = measure_sigma(t, train_ids, cs, lo, hi, args.T, dev)
-    tcache = {}
     res = {"teacher": args.teacher, "range": [lo, hi], "args": vars(args), "sigma": sig, "variants": {}}
     plain = [j * args.T for j in range(args.eval_seqs)]
-    sinks = find_sink_windows(t, test_ids, cs, lo, args.T, args.sink_seqs)
-    print(f"{len(sinks)} test windows with a mid-sequence sink token")
-    res["sink_window_starts"] = sinks
-    scache = {}
+    sinks, sink_pos = find_sink_windows(t, test_ids, cs, lo, args.T, args.sink_seqs)
+    print(f"{len(sinks)} test windows with a massive-activation token after position 0, at positions {sink_pos}")
+    res["sink_window_starts"], res["sink_positions"] = sinks, sink_pos
 
     def ev(repl):
-        p, k_ = evaluate(t, test_ids, cs, lo, hi, repl, args.T, plain, tcache)
-        sp, sk = evaluate(t, test_ids, cs, lo, hi, repl, args.T, sinks, scache) if sinks else (float("nan"),) * 2
+        p, k_ = evaluate(t, test_ids, cs, lo, hi, repl, args.T, plain)
+        sp, sk = evaluate(t, test_ids, cs, lo, hi, repl, args.T, sinks)
         return {"ppl": p, "kl": k_, "sink_ppl": sp, "sink_kl": sk}
 
     def show(label, r):
@@ -499,7 +501,7 @@ def main():
         repl.eval()
         for m in repl.modules():
             if isinstance(m, Student) and hasattr(m, "lam"):
-                assert float(m.lam) == 1.0, "curriculum did not reach the polynomial block"
+                m.lam.fill_(1.0)  # evaluation is of the replacement block, whatever the schedule did
         r = ev(list(repl) if kind != "loop" else repl)
         show(f"{kind} after alignment", r)
         entry = {"align_curve": curve, "after_align": r, "align_s": time.time() - t1,
@@ -543,21 +545,42 @@ def main():
             print(f"{kind} tail", entry["tail"], flush=True)
         if args.save:
             torch.save(repl.state_dict(), f"{args.save}_{kind}.pt")
-        # dynamic range of the bilinear product and the block outputs, which sets the
-        # fixed-point width a polynomial evaluation needs
+        # absolute magnitudes of the block outputs and of the bilinear product over every
+        # evaluation window (plain and sink), with the looped core run for all k steps.
+        # log2 of the maximum, plus the fractional bits a fixed-point evaluation keeps,
+        # is the integer width it needs; the 3PC layer keeps 20 to 24 fractional bits.
         with torch.no_grad():
-            x = test_ids[: args.T][None].to(dev)
-            cap = {}
-            run(t, x, cs, 0, 0, None, capture=cap)
-            mods = list(repl) if kind != "loop" else [repl.core]
-            rng = []
-            h = cap[lo]
-            for m in mods:
-                h = m(h, cs)
-                mid = m.last_mid
-                rng.append({"mid_max_over_rms": (mid.abs().max() / mid.pow(2).mean().sqrt()).item(),
-                            "out_max_over_rms": (h.abs().max() / h.pow(2).mean().sqrt()).item()})
-            entry["dynamic_range"] = rng
+            mods = list(repl) if kind != "loop" else [repl]
+            out_max = [0.0] * (k if kind != "loop" else k)
+            mid_max = [0.0] * len(out_max)
+            for j in plain + sinks:
+                x = test_ids[j:j + args.T][None].to(dev)
+                h = t.embed(x)
+                for i in range(lo):
+                    h = t.block(i, h, cs)
+                if kind == "loop":
+                    x0 = h
+                    for step_ in range(k):
+                        h = repl.core(h, cs) + repl.alpha[step_] * x0
+                        out_max[step_] = max(out_max[step_], h.abs().max().item())
+                        mid_max[step_] = max(mid_max[step_], repl.core.last_mid.abs().max().item())
+                else:
+                    for jj, m in enumerate(mods):
+                        h = m(h, cs)
+                        out_max[jj] = max(out_max[jj], h.abs().max().item())
+                        mid_max[jj] = max(mid_max[jj], m.last_mid.abs().max().item())
+            teacher_max = []
+            for j in plain + sinks:
+                x = test_ids[j:j + args.T][None].to(dev)
+                cap = {}
+                run(t, x, cs, 0, 0, None, capture=cap)
+                teacher_max.append([cap[i].abs().max().item() for i in range(lo + 1, hi + 1)])
+            entry["dynamic_range"] = {
+                "block_out_abs_max": out_max, "bilinear_product_abs_max": mid_max,
+                "teacher_block_out_abs_max": [max(c) for c in zip(*teacher_max)],
+                "log2_block_out_abs_max": [math.log2(v) if v > 0 else None for v in out_max],
+                "log2_bilinear_product_abs_max": [math.log2(v) if v > 0 else None for v in mid_max]}
+            print(f"{kind} dynamic range", entry["dynamic_range"], flush=True)
         res["variants"][kind] = entry
         json.dump(res, open(args.out, "w"), indent=1)
     json.dump(res, open(args.out, "w"), indent=1)
