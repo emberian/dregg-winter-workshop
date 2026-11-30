@@ -41,6 +41,8 @@ macro_rules! kat_tests_heavy {
 }
 
 kat_tests!("piop.txt": dfa_routing, umem_rw, kripke_box, kripke_mu, detvpa_json, treeaut_bool, keccak_calls);
+kat_tests!("zkstripe.txt": zkstripe_json, zkstripe_policy, zkstripe_exfil);
+kat_tests!("agg.txt": guardrail_genesis, guardrail_turn);
 
 /// Pinned `.dsig.cbor` files that are not `PiopDescriptor`s, with what they are.
 const NOT_DESCRIPTORS: [(&str, &str); 2] = [
