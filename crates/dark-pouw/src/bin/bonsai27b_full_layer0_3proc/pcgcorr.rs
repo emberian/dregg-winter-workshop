@@ -546,4 +546,29 @@ mod tests {
         assert_eq!(over[0], 0, "a mask at or above p - 1 was kept");
         assert!(over[1] > 0, "without the rejection no mask reached p - 1 in {N} draws");
     }
+
+    /// `mask_slack(n)` extra masks run out with probability below `2^-40` (exact binomial tail, rejection rate `2^-7`).
+    #[test]
+    fn mask_slack_keeps_the_run_out_probability_below_two_to_minus_forty() {
+        use super::super::dfgates::mask_slack;
+        let ln_q = (1.0f64 / 128.0).ln();
+        let ln_1q = (127.0f64 / 128.0).ln();
+        for n in [1usize, 2, 64, 4096, 100_000] {
+            let k = mask_slack(n);
+            let m = n + k;
+            // P[rejects > k] = sum_{r = k+1}^{m} C(m, r) q^r (1 - q)^(m - r), in log space.
+            let mut ln_c = 0.0f64; // ln C(m, 0)
+            let mut tail = 0.0f64;
+            for r in 0..=m {
+                if r > 0 {
+                    ln_c += ((m - r + 1) as f64).ln() - (r as f64).ln();
+                }
+                if r > k {
+                    tail += (ln_c + r as f64 * ln_q + (m - r) as f64 * ln_1q).exp();
+                }
+            }
+            assert!(tail < 2f64.powi(-40), "n {n}: slack {k} runs out with probability {tail:e}");
+            assert!(k < 8 + n / 20, "n {n}: slack {k} is far above the 2^-7 rejection rate");
+        }
+    }
 }
