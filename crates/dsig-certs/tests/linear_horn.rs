@@ -107,6 +107,37 @@ fn heap_safe_program_proves_and_verifies() {
     eprintln!("horn_linear_heap: steps=4 prove={tp:?} verify={tv:?} proof_bytes={bytes}");
 }
 
+/// `store r r` and `load r r` go through `storeSelfRule` and `loadSelfRule`: the address
+/// register's one fact is consumed once. The first cell is allocated and never freed, which the
+/// end state lists.
+fn aliased() -> (Vec<Instr>, Mach, Mach) {
+    (
+        vec![Instr::Alloc(0), Instr::Alloc(0), Instr::Store(0, 0), Instr::Load(0, 0), Instr::Halt],
+        Mach { pc: 0, regs: vec![5], heap: vec![None, None, None] },
+        Mach { pc: 4, regs: vec![1], heap: vec![Some(0), Some(1), None] },
+    )
+}
+
+#[test]
+fn heap_run_aliased_operands_replay() {
+    let (prog, start, end) = aliased();
+    let (firings, reached) = heap_run(&prog, &start, 8).unwrap();
+    assert_eq!(reached, end);
+    assert_eq!(firings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec![0, 0, 6, 5]);
+    let c = HeapCertificate::fixture();
+    let (edb, init, fin) = HeapCertificate::statement(&prog, &start, &end);
+    replay(c.circuit().program(), &edb, &init, &fin, &firings).expect("the run replays");
+}
+
+#[test]
+fn heap_aliased_operands_prove_and_verify() {
+    let c = HeapCertificate::fixture();
+    let (prog, start, end) = aliased();
+    let (reached, proof) = c.prove(&prog, &start, &mut rng()).unwrap();
+    assert_eq!(reached, end);
+    c.verify(&prog, &start, &end, &proof).expect("honest proof verifies");
+}
+
 /// An honest proof checked against end states the run does not reach.
 #[test]
 fn heap_proof_for_other_end_state_is_rejected() {

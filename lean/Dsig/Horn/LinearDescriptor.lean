@@ -26,8 +26,10 @@ consumed token's birth `cq{k}`; produced slots `p{k}`, `pr{k}`, `pa{k}_{j}`.
 
 * Booleanity of every selector and flag.
 * `g{i}_e{k}`, `g{i}_c{k}`, `g{i}_p{k}`: under `r{i} = 1` a slot is in use exactly when rule `i`
-  has it. `idle_*`: `(1 - Σ r{i}) · flag = 0`, so a row with no rule selected uses no slot. Two
-  selected rules would have to agree on every slot; either one then describes the row.
+  has it. `idle_*`: `(1 - Σ r{i}) · flag = 0`, so a row with no rule selected uses no slot. On a
+  row with two or more rules selected, `1 - Σ r{i} ≠ 0` and the idle gates zero every flag, so
+  only rules without slots can share a row; they consume and produce nothing, and either one
+  describes the row.
 * `g{i}_*`: under `r{i} = 1`, every slot in use holds rule `i`'s atom under `x`.
 * The LinMem bus `lin` pushes `(irel, ia*, 0)` for every initial fact and `(pr{k}, pa{k}_*, t + 1)`
   for every product, and pops `(cr{k}, ca{k}_*, cq{k})` for every consumed fact and
@@ -36,7 +38,9 @@ consumed token's birth `cq{k}`; produced slots `p{k}`, `pr{k}`, `pa{k}_{j}`.
   consumes only tokens born no later than itself.
 * `pers{k}`: every persistent slot in use is a row of `edb` with `dv = 1`.
 
-The tuples carry the fact's relation and all `width` arguments. Column names start with a letter
+`LinearCircuit.wf` is what the soundness theorem needs; the Rust loader's own limits (columns,
+bus terms, tuple arity) are checked when a descriptor is emitted (`validateDescriptor` in
+`scripts/LinearFixtures.lean`). The tuples carry the fact's relation and all `width` arguments. Column names start with a letter
 that tells their kind (`t`, `v` preprocessed; `i`, `f`, `d` public; everything else committed);
 `linearDescriptor_sound` relies on that. -/
 namespace Dsig.Horn.Linear

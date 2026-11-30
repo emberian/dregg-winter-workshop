@@ -495,9 +495,9 @@ pub fn prog_edb(prog: &[Instr]) -> Vec<Fact> {
 }
 
 /// Runs the machine until `halt` (at most `fuel` steps), returning the firings of `heapProg`'s
-/// rules (`allocRule .. gotoRule`, variables `K N A B L V X`) and the final state. `alloc` takes
-/// the lowest free cell. Errors on any access to a cell that is not allocated, and on `load` or
-/// `store` whose two registers coincide (the linear rules consume each register's fact once).
+/// rules (`allocRule .. gotoRule, loadSelfRule, storeSelfRule`, variables `K N A B L V X`) and
+/// the final state. `alloc` takes the lowest free cell. Errors on any access to a cell that is not
+/// allocated.
 pub fn heap_run(prog: &[Instr], start: &Mach, fuel: usize) -> Result<(Vec<Firing>, Mach), String> {
     let mut m = start.clone();
     let mut out = Vec::new();
@@ -526,19 +526,25 @@ pub fn heap_run(prog: &[Instr], start: &Mach, fuel: usize) -> Result<(Vec<Firing
                 out.push(f(1, [pc, pc + 1, rs, 0, l, v, 0]));
                 m.heap[l as usize] = None;
             }
+            Instr::Load(rd, rs) if rd == rs => {
+                let l = reg(&m, rs)?;
+                let v = cell(&m, l)?;
+                out.push(f(5, [pc, pc + 1, rd, 0, l, v, 0]));
+                m.regs[rd as usize] = v;
+            }
             Instr::Load(rd, rs) => {
-                if rd == rs {
-                    return Err("load into its own address register".into());
-                }
                 let (x, l) = (reg(&m, rd)?, reg(&m, rs)?);
                 let v = cell(&m, l)?;
                 out.push(f(2, [pc, pc + 1, rd, rs, l, v, x]));
                 m.regs[rd as usize] = v;
             }
+            Instr::Store(ra, rv) if ra == rv => {
+                let l = reg(&m, ra)?;
+                let x = cell(&m, l)?;
+                out.push(f(6, [pc, pc + 1, ra, 0, l, 0, x]));
+                m.heap[l as usize] = Some(l);
+            }
             Instr::Store(ra, rv) => {
-                if ra == rv {
-                    return Err("store of an address register into itself".into());
-                }
                 let (l, v) = (reg(&m, ra)?, reg(&m, rv)?);
                 let x = cell(&m, l)?;
                 out.push(f(3, [pc, pc + 1, ra, rv, l, v, x]));

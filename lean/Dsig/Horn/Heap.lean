@@ -8,8 +8,9 @@ allocated one, `load` and `store` go through a register holding a cell's address
 machine's own semantics: every heap access requires the cell to be allocated, so a run of
 `MStep` is memory-safe (no use after free, no double free, no access to an unallocated cell).
 
-`heapProg` encodes the machine as linear Horn rules in the style of separation logic's small
-axioms: a state is the multiset `enc s` holding one fact per key: `pc(k)`, `reg(r, v)` for every
+`heapProg` encodes the machine as seven linear Horn rules in the style of separation logic's small
+axioms (one per instruction, plus `load r r` and `store r r`, whose single register fact is consumed
+once): a state is the multiset `enc s` holding one fact per key: `pc(k)`, `reg(r, v)` for every
 register, and `pt(l, v)` (allocated) or `free(l)` for every cell. Each instruction consumes the
 facts of the keys it touches and produces their new facts. The frame (every other key) is left
 alone, which is the frame rule. The program text is the persistent EDB `progEdb`.
@@ -268,7 +269,16 @@ def storeRule : LRule :=
 /-- `{pc K} goto {pc N}` -/
 def gotoRule : LRule := ⟨[insA 5 (k 0) (k 0)], [pcA (v 0)], [pcA (v 1)]⟩
 
-def heapProg : LProgram := ⟨W, [allocRule, freeRule, loadRule, storeRule, gotoRule]⟩
+/-- `{pc K * reg A L * L ↦ V} load A A {pc N * reg A V * L ↦ V}`: the address register is the
+destination, so its fact is consumed once. -/
+def loadSelfRule : LRule :=
+  ⟨[insA 3 (v 2) (v 2)], [pcA (v 0), regA (v 2) (v 4), ptA (v 4) (v 5)], [pcA (v 1), regA (v 2) (v 5), ptA (v 4) (v 5)]⟩
+/-- `{pc K * reg A L * L ↦ _} store A A {pc N * reg A L * L ↦ L}` -/
+def storeSelfRule : LRule :=
+  ⟨[insA 4 (v 2) (v 2)], [pcA (v 0), regA (v 2) (v 4), ptA (v 4) (v 6)], [pcA (v 1), regA (v 2) (v 4), ptA (v 4) (v 4)]⟩
+
+def heapProg : LProgram :=
+  ⟨W, [allocRule, freeRule, loadRule, storeRule, gotoRule, loadSelfRule, storeSelfRule]⟩
 
 def insFact (pc : Nat) : Instr → Fact
   | .alloc rd => mk insR [pc, 1, rd, 0, pc + 1]
@@ -502,13 +512,83 @@ theorem step_goto {prog : List Instr} {s : Mach} {M R : List Fact} (env : Nat �
     | cell l => rfl)
   exact ⟨s', MStep.goto (by rw [hpc]; exact hi), hperm⟩
 
+theorem step_loadSelf {prog : List Instr} {s : Mach} {M R : List Fact} (env : Nat → Nat)
+    (hpers : ∀ a ∈ loadSelfRule.pers, a.ground W env ∈ progEdb prog) (hM : M.Perm (enc s))
+    (hc : M.Perm ((loadSelfRule.event W env).1 ++ R)) :
+    ∃ s', MStep prog s s' ∧ ((loadSelfRule.event W env).2 ++ R).Perm (enc s') := by
+  simp only [LRule.event, loadSelfRule, insA, pcA, regA, ptA, List.map_cons, List.map_nil, ground_eq,
+    Term.eval, v, k] at hc ⊢
+  have hins := hpers _ List.mem_cons_self
+  simp only [insA, ground_eq, List.map_cons, List.map_nil, Term.eval, v, k] at hins
+  obtain ⟨i, hi, hie⟩ := mem_progEdb hins
+  obtain ⟨rfl, hn⟩ := (insFact_args hie).2.2.1 rfl
+  have hpc := mem_pc (consumed_mem (f := mk pcR [env 0]) hM hc (by simp))
+  obtain ⟨hra, hreg⟩ := mem_reg (consumed_mem (f := mk regR [env 2, env 4]) hM hc (by simp))
+  obtain ⟨-, hpt⟩ := mem_pt (consumed_mem (f := mk ptR [env 4, env 5]) hM hc (by simp))
+  let s' : Mach := ⟨env 1, s.regs.set (env 2) (env 5), s.heap⟩
+  have hcons : [mk pcR [env 0], mk regR [env 2, env 4], mk ptR [env 4, env 5]] =
+      [Key.pc, .reg (env 2), .cell (env 4)].map (factOf s) := by
+    simp only [List.map_cons, List.map_nil, factOf, hpc, hreg, hpt]
+  rw [hcons] at hc
+  obtain ⟨-, hperm⟩ := keyed_step (s' := s') hM hc (keys_eq (by simp [s']) (by simp [s'])) (by
+    intro key _ hk
+    cases key with
+    | pc => simp at hk
+    | reg r => simp only [factOf, Mach.reg, s']; rw [getD_set_ne (by intro h; subst h; simp at hk)]
+    | cell l => rfl)
+  refine ⟨s', ?_, ?_⟩
+  · have := MStep.load (prog := prog) (s := s) (rd := env 2) (rs := env 2) (v := env 5)
+      (by rw [hpc]; exact hi) hra hra (by rw [hreg]; exact hpt)
+    rw [hpc, ← hn] at this
+    exact this
+  · have r2 : s'.reg (env 2) = env 5 := getD_set_eq hra
+    have c4 : s'.cell (env 4) = some (env 5) := hpt
+    refine List.Perm.trans (List.Perm.of_eq ?_) hperm
+    simp only [List.map_cons, List.map_nil, factOf, c4, r2]
+    rfl
+
+theorem step_storeSelf {prog : List Instr} {s : Mach} {M R : List Fact} (env : Nat → Nat)
+    (hpers : ∀ a ∈ storeSelfRule.pers, a.ground W env ∈ progEdb prog) (hM : M.Perm (enc s))
+    (hc : M.Perm ((storeSelfRule.event W env).1 ++ R)) :
+    ∃ s', MStep prog s s' ∧ ((storeSelfRule.event W env).2 ++ R).Perm (enc s') := by
+  simp only [LRule.event, storeSelfRule, insA, pcA, regA, ptA, List.map_cons, List.map_nil, ground_eq,
+    Term.eval, v, k] at hc ⊢
+  have hins := hpers _ List.mem_cons_self
+  simp only [insA, ground_eq, List.map_cons, List.map_nil, Term.eval, v, k] at hins
+  obtain ⟨i, hi, hie⟩ := mem_progEdb hins
+  obtain ⟨rfl, hn⟩ := (insFact_args hie).2.2.2.1 rfl
+  have hpc := mem_pc (consumed_mem (f := mk pcR [env 0]) hM hc (by simp))
+  obtain ⟨hra, hreg⟩ := mem_reg (consumed_mem (f := mk regR [env 2, env 4]) hM hc (by simp))
+  obtain ⟨hl, hpt⟩ := mem_pt (consumed_mem (f := mk ptR [env 4, env 6]) hM hc (by simp))
+  let s' : Mach := ⟨env 1, s.regs, s.heap.set (env 4) (some (env 4))⟩
+  have hcons : [mk pcR [env 0], mk regR [env 2, env 4], mk ptR [env 4, env 6]] =
+      [Key.pc, .reg (env 2), .cell (env 4)].map (factOf s) := by
+    simp only [List.map_cons, List.map_nil, factOf, hpc, hreg, hpt]
+  rw [hcons] at hc
+  obtain ⟨-, hperm⟩ := keyed_step (s' := s') hM hc (keys_eq (by simp [s']) (by simp [s'])) (by
+    intro key _ hk
+    cases key with
+    | pc => simp at hk
+    | reg r => rfl
+    | cell l => simp only [factOf, Mach.cell, s']; rw [getD_set_ne (by intro h; subst h; simp at hk)])
+  refine ⟨s', ?_, ?_⟩
+  · have := MStep.store (prog := prog) (s := s) (ra := env 2) (rv := env 2) (v := env 6)
+      (by rw [hpc]; exact hi) hra hra (by rw [hreg]; exact hpt)
+    rw [hpc, hreg, ← hn] at this
+    exact this
+  · have c4 : s'.cell (env 4) = some (env 4) := getD_set_eq hl
+    have r2 : s'.reg (env 2) = env 4 := hreg
+    refine List.Perm.trans (List.Perm.of_eq ?_) hperm
+    simp only [List.map_cons, List.map_nil, factOf, c4, r2]
+    rfl
+
 /-- **A linear step on an encoded state is a machine step.** -/
 theorem heap_step {prog : List Instr} {s : Mach} {M R c p : List Fact}
     (hf : Fires heapProg (progEdb prog) (c, p)) (hM : M.Perm (enc s)) (hc : M.Perm (c ++ R)) :
     ∃ s', MStep prog s s' ∧ (p ++ R).Perm (enc s') := by
   obtain ⟨r, hr, env, hpers, hev⟩ := hf
   simp only [heapProg, List.mem_cons, List.not_mem_nil, or_false] at hr
-  rcases hr with rfl | rfl | rfl | rfl | rfl
+  rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · have h1 := congrArg Prod.fst hev; have h2 := congrArg Prod.snd hev; subst h1 h2
     exact step_alloc env hpers hM hc
   · have h1 := congrArg Prod.fst hev; have h2 := congrArg Prod.snd hev; subst h1 h2
@@ -519,6 +599,10 @@ theorem heap_step {prog : List Instr} {s : Mach} {M R c p : List Fact}
     exact step_store env hpers hM hc
   · have h1 := congrArg Prod.fst hev; have h2 := congrArg Prod.snd hev; subst h1 h2
     exact step_goto env hpers hM hc
+  · have h1 := congrArg Prod.fst hev; have h2 := congrArg Prod.snd hev; subst h1 h2
+    exact step_loadSelf env hpers hM hc
+  · have h1 := congrArg Prod.fst hev; have h2 := congrArg Prod.snd hev; subst h1 h2
+    exact step_storeSelf env hpers hM hc
 
 theorem heap_run {prog : List Instr} :
     ∀ {M M' : List Fact} {es : List (List Fact × List Fact)}, LRun M es M' →
