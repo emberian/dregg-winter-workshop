@@ -4,10 +4,16 @@ Three outside-model ideas, one verdict each. Everything here is cleartext and me
 synthetic instances. The scripts are in `scripts/probe_optcert/`; each states its kill criterion in
 its docstring, written before it ran.
 
-The pattern behind all three: an approximate fixed-point solver plus an exact check works only
-when the certificate has **slack**, so that rounding the solver's output still passes. An
-exact-vertex certificate (zero slack) needs the solver to land exactly. In fixed point, in few
-iterations, it doesn't.
+The pattern behind all three: an approximate solver plus an exact check works when the
+certificate has **slack**, so that rounding the solver's output still passes. In (b) the slack is
+the 0.5% gap and the solver margin; in (c) it is the CCE margin δ. An exact-vertex certificate
+(zero slack, as in (a)) needs the solver to land exactly. In fixed point, in few iterations, it
+doesn't.
+
+Two corrections came from the Grok and Devin reviews, and the note now reflects both. (b) was
+first reported as a kill of PDHG. A fair margin, ergodic checks and PDLP on a de-noised matrix
+reversed that to "needs PDLP in fixed point". Several numbers were also overstated; see the
+commit history.
 
 ## (a) Entropic Sinkhorn, round to a vertex, lock with Farkas: KILL as stated
 
@@ -79,7 +85,7 @@ Random integer costs are not that class. Real dispatch cost data was not tested.
 **What survives:** "approximate solver + exact certificate" is sound, but only for a certificate
 with slack. See (b) and (c).
 
-## (b) Warm-started fixed-point PDHG with public topology, plus a lock: KILL PDHG, REDIRECT to warm-started dual simplex
+## (b) Warm-started fixed-point PDHG with public topology, plus a lock: NEEDS PDLP-grade PDHG in fixed point (vanilla PDHG misses; PDLP mostly meets the threshold in float)
 
 Source: `ideas/wall-response-3.md` §II.1 (outside-model response #3). With public topology the
 products `A x` and `Aᵀ y` cost nothing in 3PC and only the clamps cost comparisons. Warm-start from
@@ -123,17 +129,25 @@ margin):
 
 | buses / units / lines | seed | warm 16-bit | warm float | cold 16-bit | cold float |
 |---|---|---|---|---|---|
-| 50 / 12 / 78 | 0 | 364 | 364 | 405 | 337 |
-| | 1 | 1100 | 513 | 1039 | 597 |
-| | 2 | 898 | 688 | 1421 | 463 |
-| | 3 | 318 | 305 | 396 | 306 |
-| | 5 | 784 | 659 | 959 | 683 |
-| | 6 | 719 | 569 | 565 | 521 |
-| | 7 | 468 | 464 | 1043 | 613 |
-| 300 / 60 / 470 | 0 | 1751 | 494 | — | 1078 |
+| 50 / 12 / 78 | 0 | 312 | 360 | 356 | 332 |
+| | 1 | 1306 | 489 | 820 | 588 |
+| | 2 | 824 | 580 | 599 | 488 |
+| | 3 | 360 | 376 | 337 | 428 |
+| | 5 | 540 | 601 | 831 | 666 |
+| | 6 | 735 | 551 | 525 | 380 |
+| | 7 | 413 | 463 | 713 | 544 |
+| 300 / 60 / 470 † | 0 | 1751 | 494 | — | 1078 |
 | | 1 | — | 787 | 2404 | 950 |
 | | 2 | — | 880 | — | 1142 |
 | | 3 | — | 529 | 2333 | 1032 |
+
+† The 300-bus row predates the noise-row fix below. At 50 buses that fix left vanilla PDHG's
+counts within the same range.
+
+**Noise rows.** Lines whose flow no generator affects (2–8 per 50-bus seed) have PTDF·G rows
+made only of float noise, around 1e-17. They are now zeroed and dropped from the LP, and
+`certify` still checks every line. They hardly moved vanilla PDHG, but PDLP stopped with
+`NUMERICAL_ERROR` on every seed but one until they were removed.
 
 - With the margin chosen per seed, every 50-bus seed certifies in 16 bits. An earlier version of
   this note reported 16-bit failures at 50 buses; those came from the fixed margin. At 300 buses,
@@ -148,15 +162,54 @@ margin):
   a number.
 
 The idea's threshold is 150. Vanilla PDHG with restarts, ergodic checking and an oracle-chosen
-margin misses it on every seed at both sizes: by 2.0–4.6× (warm float, 50 buses) and 3.3–5.9×
-(warm float, 300 buses). *Unrun hypothesis:* PDLP's full heuristic set (adaptive steps,
-primal-weight updates, feasibility polishing) is often reported to gain 2–5×. A gain at the top
-of that range would put most 50-bus seeds under 150. So the kill is **of vanilla PDHG at this
-budget**. Full PDLP on these instances is the run that could reopen it, and it hasn't been done.
-The redirect stands either way, because the warm-started dual simplex needs one to two orders of
-magnitude fewer steps.
+margin misses it on every seed at both sizes, by 2–4× (warm float, 50 buses).
 
-**The redirect** (`warm_simplex_pivots.py`): HiGHS dual simplex (floating point) on the PTDF LP
+**PDLP** (`pdlp_dcopf.py`): Google's PDLP from OR-tools (adaptive step sizes, primal-weight
+updates, adaptive restarts, optional feasibility polishing; presolve off, one thread) runs on the
+same cleaned LP. It stops on its own relative tolerance, swept loosest-first from 1e-2 to 1e-4,
+and its output goes through the same lock. Margins are oracle-chosen per seed as above. Warm
+start is the HiGHS base optimum. PDLP's own base solve stopped with `NUMERICAL_ERROR`, and the
+duals were checked to reproduce the optimum. PDLP's iteration count at the loosest tolerance
+whose output certifies is below. It evaluates termination every 64 iterations, so the counts are
+upper bounds at that granularity. Without polishing, the counts include every PDHG step. With
+polishing, whether the polishing sub-solves are counted was not checked. Its output at a hard
+iteration cap is not its current iterate (it repeated across caps and violated variable bounds),
+so capped runs were not used.
+
+| buses / units / lines | seed | warm | cold | warm + polish | cold + polish |
+|---|---|---|---|---|---|
+| 50 / 12 / 78 | 0 | 64 | 64 | 64 | 64 |
+|  | 1 | 192 | 192 | 192 | 192 |
+|  | 2 | 320 | 128 | 256 | 192 |
+|  | 3 | 128 | 128 | 100 | 128 |
+|  | 5 | 192 | 192 | 192 | 192 |
+|  | 6 | 192 | 128 | 192 | 100 |
+|  | 7 | 128 | 128 | 128 | 192 |
+| 300 / 60 / 470 | 0 | 192 | 192 | 100 | 204 |
+|  | 1 | 128 | 128 | 140 | 100 |
+|  | 2 | 128 | 192 | 100 | 100 |
+|  | 3 | 128 | 128 | 100 | 100 |
+
+At 50 buses, PDLP without polishing certifies in **64–320** iterations, and in ≤ 150 on 5/7 seeds
+(the better of warm and cold). At 300 buses it is **128–192**, ≤ 150 on 3/4. This is float, with
+an oracle margin. **So the idea is not dead.** A PDLP-grade solver roughly meets its own
+threshold in float. Vanilla PDHG does not, and neither does vanilla PDHG in 16 bits.
+
+**Needs (in order):**
+1. *PDLP in fixed point.* 16-bit and field61 fixed-point PDLP are untested; only vanilla PDHG was
+   run in fixed point. PDLP's adaptive step needs a norm ratio per step (a secret division or a
+   comparison against public candidates). Its restart rule needs a normalized duality gap
+   (norms, a square root). Both cost comparisons in MPC.
+2. *A public margin rule.* The margin here is chosen per seed with knowledge of the private data.
+   The MPC needs either a public margin (the 0.1–1% range all worked for some start) or a
+   fallback that retries with a second public margin, visibly.
+3. *Per-iteration cost.* Each iteration is two public mat-vecs (free) and about 2·(lines + units)
+   clamps (comparisons). At ~150 iterations that is ~150 sequential comparison layers, plus
+   PDLP's adaptive steps.
+4. *The lock's statement and private data* (items 3–4 under "Needs before anything is built"
+   below): the ℚ conclusion and committed `b`.
+
+**The alternative** (`warm_simplex_pivots.py`): HiGHS dual simplex (floating point) on the PTDF LP
 with the true limits (margin 0: an exact method needs no margin), with balance plus one
 two-sided row per line (79 rows at 50 buses, 471 at 300), warm-started from
 the base case's optimal basis with presolve off. Pivots across the same step:
@@ -167,15 +220,16 @@ the base case's optimal basis with presolve off. Pivots across the same step:
 | 300 | 0–5 | 8–15 | 22–43 |
 
 These are HiGHS's floating-point counts on its own row/slack basis. Not measured: the MPC
-algorithm the redirect proposes. That algorithm would be a bounded-variable dual simplex whose
+algorithm this alternative proposes. That algorithm would be a bounded-variable dual simplex whose
 basis is the active set (about one row per unit), a ratio test as an oblivious argmin over the
 rows, and a padded public pivot cap with a visible abort when it is exceeded. Fifteen pivots is
-the most seen in 17 runs, which does not establish a cap of 16. Sequentially, a padded pivot is
-about log₂(rows) comparison layers, against roughly 1000 PDHG iterations of parallel clamps.
-That suggests one to two orders of magnitude fewer sequential comparison rounds. This is an
-estimate, not a measurement.
+the most seen in 17 runs, which does not establish a cap of 16. Sequentially, 16 padded pivots
+at about log₂(79) ≈ 7 comparison layers each make ~110 layers. PDLP's ~130–190 iterations take
+at least one layer each. That is the same order, so the choice is not about round count. The
+simplex route ends on an exact vertex instead of a 0.5% gap, and it pays an oblivious row and
+column selection per pivot. This is an estimate, not a measurement.
 
-**Needs before anything is built:**
+**Needs before the simplex alternative is built** (items 3–4 apply to both routes):
 1. *An exact certificate from the final basis.* Reconstruct the vertex and its duals over ℚ (or
    dyadic) from the basis HiGHS ends on, and check primal feasibility, dual sign and
    complementarity exactly. Not done here.

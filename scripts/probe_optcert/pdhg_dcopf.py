@@ -133,9 +133,22 @@ def build_lp_ptdf(net, d, gmax, margin):
     """Variables g[12]. Row 0: sum g = D (equality). Then 2L rows: F - H(Gg - d) >= 0 both signs."""
     H, G = net['H'], net['G']
     Fm = net['F'] * (1 - margin)
-    A = np.vstack([np.ones((1, G.shape[1])), -H @ G, H @ G])
-    q = np.concatenate([[d.sum()], -Fm - H @ d, -Fm + H @ d])
+    HG, keep = gen_sensitivity(net)
+    Hk = H[keep]; Fk = Fm[keep]
+    A = np.vstack([np.ones((1, G.shape[1])), -HG, HG])
+    q = np.concatenate([[d.sum()], -Fk - Hk @ d, -Fk + Hk @ d])
     return A, q, net['cost'].copy(), net['gmin'].copy(), gmax.copy(), 1
+
+def gen_sensitivity(net):
+    """H G with float noise (|entry| < 1e-9) zeroed, and the lines it leaves with no generator
+    sensitivity dropped. Such a line's flow is fixed by the loads alone, so its limit is a check on
+    public data, not a constraint on g; certify() still checks every line. Left in, the noise rows
+    (entries ~1e-17) get scaled by ~1e8 under Ruiz and wreck PDHG's conditioning; PDLP reports
+    NUMERICAL_ERROR on them."""
+    HG = net['H'] @ net['G']
+    HG = np.where(np.abs(HG) < 1e-9, 0.0, HG)
+    keep = np.abs(HG).max(axis=1) > 0
+    return HG[keep], keep
 
 def ruiz(A, iters=10):
     m, n = A.shape
