@@ -10,6 +10,12 @@ on `2^d` points of `E` with rate at most `rho`. This is the list-size half of
 `BCIKS20_Thm1_5_Johnson` and of `DKT26_Thm5_12_JohnsonLinear_Preprint`, proved for the
 Reed-Solomon interpretation `rsModel`; the agreement halves are stated here as named hypotheses
 about the defined `rsMca`, `BCGM25_L9_3_JohnsonMca` and `DKT26_Thm5_12_JohnsonLinearMca_Preprint`.
+
+`rsMca` counts `ReedSolomon.badChallenges`, this package's mutual correlated agreement event.
+The Mathlib package `lean-arklib` proves the Johnson-linear agreement half for ArkLib's event
+(`CoreDefinitions.IsMCA` of the affine line generator) from ArkLib's proof of `[DKT26]`
+Theorem 5.12; the two packages are on different Lean and Mathlib versions and the two events are
+not identified here, so `DKT26_Thm5_12_JohnsonLinearMca_Preprint` stays a hypothesis in this one.
 -/
 
 open Finset Dsig.ConcreteSecurity Dsig.ConcreteSecurity.Whir DsigReal.ReedSolomon DsigReal.WhirUD
@@ -87,35 +93,33 @@ theorem rsList_johnson (d : ℕ) (rho sHi : Frac) (j : ℕ) (h0 : 0 < rho.num) (
   omega
 
 /-- **Named hypothesis (not proved here).** The mutual correlated agreement error of
-Reed-Solomon codes over `E` in the Johnson regime, at agreement `sHi (1 + j/1024)` with
-`sLo^2 ≤ rho ≤ sHi^2`: at most `(m + 1/2)^7 n^2 / (3 rho sLo |E|)`, `m = max (ceil (512/j), 3)`.
+the Reed-Solomon code of rate exactly `rho` over `E` in the Johnson regime, at agreement
+`sHi (1 + j/1024)` with `sLo^2 ≤ rho ≤ sHi^2`: at most `(m + 1/2)^7 n^2 / (3 rho sLo |E|)`,
+`m = max (ceil (512/j), 3)`.
 This is the agreement half of `BCIKS20_Thm1_5_Johnson`, with the same source: `[BCIKS20]`
 Theorem 1.5 in its mutual form, the reference `schedule.rs` cites as `[BCGM25]` Lemma 9.3, with
 `eta = sqrt rho * j / 1024`; here it is a statement about the defined `rsMca`. -/
 def BCGM25_L9_3_JohnsonMca : Prop :=
-  ∀ (d : ℕ) (rho sLo sHi : Frac) (j : ℕ), 0 < rho.num → sLo * sLo ≤ rho → rho ≤ sHi * sHi →
-    0 < sLo.num → 1 ≤ j → j < 1024 → johnsonTheta sHi j < 1 →
-    rsMca d rho (johnsonTheta sHi j) ≤ johnsonMca d rho sLo j
+  ∀ (d k : ℕ) (rho sLo sHi : Frac) (j : ℕ), k * rho.den = rho.num * 2 ^ d → 0 < rho.num →
+    sLo * sLo ≤ rho → rho ≤ sHi * sHi → 0 < sLo.num → 1 ≤ j → j < 1024 → johnsonTheta sHi j < 1 →
+    rsMca d k (johnsonTheta sHi j) ≤ johnsonMca d rho sLo j
 
 /-- **Named hypothesis (a 2026 preprint; not proved here).** The linear-`n` mutual correlated
-agreement error `(8/3) n (m + 1/2)^3 / (rho |E|)` of Reed-Solomon codes over `E` in the Johnson
-regime: the agreement half of `DKT26_Thm5_12_JohnsonLinear_Preprint`, with the same source (Dao,
-Kominers, Thaler, ePrint 2026/2056, Theorem 5.12, as cited by `schedule.rs`), as a statement
-about the defined `rsMca`. -/
+agreement error of each exact Reed-Solomon code over `E`: for the dimension-`k` code on `n = 2^d`
+points at an agreement `theta` meeting `jlCodeCert`, at most
+`(8/3) n (m + 1/2)^3 / (rho_- |E|)`, `rho_- = (k - 1)/n` (`jlCodeMca`). This is the agreement
+half of `DKT26_Thm5_12_JohnsonLinear_Preprint`, with the same source (Dao, Kominers, Thaler,
+ePrint 2026/2056, Theorem 5.12), as a statement about the defined `rsMca`. -/
 def DKT26_Thm5_12_JohnsonLinearMca_Preprint : Prop :=
-  ∀ (d : ℕ) (rho sLo sHi : Frac) (j : ℕ), 0 < rho.num → sLo * sLo ≤ rho → rho ≤ sHi * sHi →
-    0 < sLo.num → 1 ≤ j → j < 1024 → johnsonTheta sHi j < 1 →
-    rsMca d rho (johnsonTheta sHi j) ≤ johnsonLinearMca d rho j
+  ∀ (d k : ℕ) (theta : Frac), jlCodeCert d k theta = true → rsMca d k theta ≤ jlCodeMca d k theta
 
 theorem johnson_of_BCGM25 (h : BCGM25_L9_3_JohnsonMca) (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac) :
     BCIKS20_Thm1_5_Johnson (rsModel rbr qrom rom) :=
-  fun d rho sLo sHi j h0 hlo hhi hs hj hj' hθ =>
-    ⟨rsList_johnson d rho sHi j h0 hhi hj, h d rho sLo sHi j h0 hlo hhi hs hj hj' hθ⟩
+  ⟨fun d rho _ sHi j h0 _ hhi _ hj _ _ => rsList_johnson d rho sHi j h0 hhi hj, h⟩
 
 theorem johnsonLinear_of_DKT26 (h : DKT26_Thm5_12_JohnsonLinearMca_Preprint) (rbr : Schedule → Frac)
     (qrom rom : Schedule → ℕ → Frac) : DKT26_Thm5_12_JohnsonLinear_Preprint (rsModel rbr qrom rom) :=
-  fun d rho sLo sHi j h0 hlo hhi hs hj hj' hθ =>
-    ⟨rsList_johnson d rho sHi j h0 hhi hj, h d rho sLo sHi j h0 hlo hhi hs hj hj' hθ⟩
+  ⟨fun d rho sHi j h0 hhi hj => rsList_johnson d rho sHi j h0 hhi hj, h⟩
 
 /-- **Johnson schedule, round-by-round** (the one Johnson schedule, `n = 11` without zero
 knowledge): at most `2^-264` under the Johnson agreement hypothesis and the WHIR claim. -/
