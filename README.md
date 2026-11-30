@@ -674,7 +674,12 @@ Two design consequences follow, and the second agrees with the witness-encryptio
 - A meter that signs one SHA-256 Merkle root per window of batches pays the P-256 cost once per
   window. Each batch then costs a Merkle path (a few compressions) plus the automaton.
 
-TIMING
+**Timing: not yet measured.** The timing run (`examples/prove_batch` at N = 16 and N = 128, three
+runs each, eight threads, peak RSS) is queued for a quiet build box. On 2026-11-30 every box was
+out of free memory for hours. The 704 s correctness run above was at a load of about 110 on 32
+threads and is not a timing. Until the run lands, the counts above are the cost statement. For
+scale, not as a measurement of this system, panzk's passkey verifier put the same P-256
+descriptor at 18.9 s of a 24.8 s proof on a 32-core box.
 
 ### 4.5 What is still open
 
