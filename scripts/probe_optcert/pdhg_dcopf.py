@@ -215,6 +215,7 @@ def run(seed, out):
     rp = linprog(cp, A_eq=Ap[:1], b_eq=qp[:1], A_ub=-Ap[1:], b_ub=-qp[1:], bounds=list(zip(lop, hip)), method='highs')
     yp_warm = np.concatenate([rp.eqlin.marginals, -rp.ineqlin.marginals])
     forms['ptdf'] = (build_lp_ptdf(net, step_d, step_gmax, margin), rp.x, yp_warm)
+    q_true = {'btheta': build_lp(net, step_d, step_gmax, 0.0)[1], 'ptdf': build_lp_ptdf(net, step_d, step_gmax, 0.0)[1]}
     for form, ((A, q, c, lo, hi, neq), xw, yw) in forms.items():
         for start in ('warm', 'cold'):
             x0 = np.clip(xw, lo, hi) if start == 'warm' else np.clip(np.zeros_like(c), lo, hi)
@@ -228,7 +229,7 @@ def run(seed, out):
                             g = x[:12]
                             g2, over, box_ok = certify(net, step_d, step_gmax, g, None, os_)
                             feas = over <= 0 and box_ok
-                            lb = dual_bound(A, q, c, lo, hi, neq, y)
+                            lb = dual_bound(A, q_true[form], c, lo, hi, neq, y)  # bounds the true LP
                             gap = (net['cost'] @ g2 - lb) / abs(os_)
                             if feas and 'feas' not in first: first['feas'] = t
                             if gap <= 0.005 and 'gap' not in first: first['gap'] = t
