@@ -253,7 +253,7 @@ fn instances(p: &Program, set: &HashSet<Fact>) -> Vec<(Fact, Instance)> {
                 })
                 .collect::<Option<Vec<u64>>>()
             else {
-                continue; // a head variable the body does not bind: the parser refuses such rules
+                unreachable!("validate_program refuses rules that do not bind their head variables")
             };
             let vals = env.iter().map(|x| x.unwrap_or(0)).collect();
             out.push((Fact { rel: r.head.rel, args }, (ri, vals, body)));
@@ -281,6 +281,13 @@ fn validate_program(p: &Program) -> Result<(), String> {
         }
         if r.body.len() > p.slots {
             return Err("a rule has more body atoms than slots".into());
+        }
+        let bound: HashSet<usize> =
+            r.body.iter().flat_map(|a| a.args.iter()).filter_map(|t| if let Term::Var(v) = t { Some(*v) } else { None }).collect();
+        if r.head.args.iter().any(|t| matches!(t, Term::Var(v) if !bound.contains(v))) {
+            // `Derives` and `GfpDerives` would read such a rule for every value of the variable;
+            // the `.dl` parser refuses it, and so does this builder rather than skip its instances.
+            return Err("a head variable the body does not bind (rules must be range-restricted)".into());
         }
     }
     Ok(())
@@ -464,9 +471,10 @@ impl NuCtlCertificate {
     /// A circuit whose descriptor is `gfpDescriptor (nuCircuit φ)`. This checks the relation layout
     /// and that the descriptor is rank-free; it cannot check that the program is a `ν`-program.
     /// Least-fixpoint rules read coinductively mean something else (the `E[p U q]` rules become
-    /// weak until: `horn_tooth_rank_free_descriptor_accepts_unfounded_eu`), so the descriptor and
-    /// manifest pins must be the ones `HornFixtures` printed for a `nuCircuit`.
-    pub fn new(c: DatalogCircuit) -> Result<Self, String> {
+    /// weak until: `horn_tooth_rank_free_descriptor_accepts_unfounded_eu`), and the tooth's
+    /// descriptor passes both checks. So this is not public: invariant certificates come only
+    /// from circuits pinned here ([`Self::nu_fixture`]), as `HornFixtures` emitted them.
+    pub(crate) fn new(c: DatalogCircuit) -> Result<Self, String> {
         kripke_layout(&c)?;
         if !rank_free(&c) {
             return Err("an invariant certificate needs the rank-free descriptor (gfpDescriptor)".into());
@@ -578,5 +586,62 @@ impl EgraphCertificate {
     pub fn verify(&self, dag: &[ENode], x: u64, y: u64, proof: &ZkPiopProof) -> Result<(), DatalogVerifyError> {
         let (edb, goal) = self.statement(dag, x, y).map_err(instance)?;
         self.c.verify(&edb, &goal, proof)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reload(cbor: &[u8], manifest: &str, pins: &str) -> DatalogCircuit {
+        load(cbor, manifest, pins).unwrap()
+    }
+
+    /// The constructors refuse a descriptor of the other fixpoint kind. The tooth circuit (a
+    /// least-fixpoint program under the rank-free descriptor) passes `NuCtlCertificate::new`'s
+    /// checks, which is why that constructor is not public.
+    #[test]
+    fn constructors_check_the_fixpoint_kind() {
+        let ctl = || {
+            reload(
+                include_bytes!("../tests/kat/horn_ctl.dsig.cbor"),
+                include_str!("../tests/kat/horn_ctl.dlprog"),
+                include_str!("../tests/kat/horn_ctl.pins"),
+            )
+        };
+        let nu = || {
+            reload(
+                include_bytes!("../tests/kat/horn_ctl_nu.dsig.cbor"),
+                include_str!("../tests/kat/horn_ctl_nu.dlprog"),
+                include_str!("../tests/kat/horn_ctl_nu.pins"),
+            )
+        };
+        let tooth = reload(
+            include_bytes!("../tests/kat/horn_ctl_gfp_tooth.dsig.cbor"),
+            include_str!("../tests/kat/horn_ctl_gfp_tooth.dlprog"),
+            include_str!("../tests/kat/horn_ctl_gfp_tooth.pins"),
+        );
+        assert!(NuCtlCertificate::new(ctl()).is_err());
+        assert!(CtlCertificate::new(nu()).is_err());
+        assert!(CtlCertificate::new(ctl()).is_ok() && NuCtlCertificate::new(nu()).is_ok());
+        assert!(NuCtlCertificate::new(tooth).is_ok(), "only the pins tell the tooth from a nu-program");
+    }
+
+    #[test]
+    fn unbound_head_variable_is_refused() {
+        let p = Program {
+            width: 1,
+            vars: 1,
+            slots: 1,
+            log_rows: 2,
+            log_range: 2,
+            relations: vec![("e".into(), 1), ("p".into(), 1)],
+            rules: vec![crate::datalog::Rule {
+                head: crate::datalog::Atom { rel: 2, args: vec![Term::Var(0)] },
+                body: vec![crate::datalog::Atom { rel: 1, args: vec![Term::Const(1)] }],
+            }],
+        };
+        let e = greatest_model(&p, &[Fact { rel: 1, args: vec![1] }], &[]).err().expect("refused");
+        assert!(e.contains("range-restricted"), "{e}");
     }
 }

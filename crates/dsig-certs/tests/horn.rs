@@ -383,18 +383,6 @@ fn horn_reference_datalog_rbac() {
     report("reference datalog_rbac", edb.len(), tp, t.elapsed(), proof.to_bytes().len());
 }
 
-/// The constructors refuse a descriptor of the other fixpoint kind.
-#[test]
-fn horn_constructors_check_the_fixpoint_kind() {
-    let reload = |name: &str| match name {
-        "ctl" => load(include_bytes!("kat/horn_ctl.dsig.cbor"), include_str!("kat/horn_ctl.dlprog"), include_str!("kat/horn_ctl.pins")),
-        _ => load(include_bytes!("kat/horn_ctl_nu.dsig.cbor"), include_str!("kat/horn_ctl_nu.dlprog"), include_str!("kat/horn_ctl_nu.pins")),
-    }
-    .unwrap();
-    assert!(NuCtlCertificate::new(reload("ctl")).is_err(), "rank-bounded descriptor as an invariant certificate");
-    assert!(CtlCertificate::new(reload("nu")).is_err(), "rank-free descriptor as a CTL certificate");
-}
-
 /// The gfp builder validates caller-built programs and bounds its enumeration.
 #[test]
 fn horn_gfp_builder_refuses_bad_programs() {
