@@ -55,7 +55,8 @@ pub struct Options {
     pub restarts: bool,
     pub primal_weight_updates: bool,
     pub ruiz_iters: usize,
-    pub initial_primal_weight: f64,
+    /// `None`: PDLP's default `‖c̃‖₂ / ‖b̃‖₂` in the preconditioned problem (1 if either is 0).
+    pub initial_primal_weight: Option<f64>,
     pub max_iters: usize,
     /// attempt certificate extraction every this many iterations
     pub check_every: usize,
@@ -71,7 +72,7 @@ impl Default for Options {
             restarts: true,
             primal_weight_updates: true,
             ruiz_iters: 10,
-            initial_primal_weight: 1.0,
+            initial_primal_weight: None,
             max_iters: 20_000,
             check_every: 16,
             cert_bits: 24,
@@ -291,7 +292,10 @@ pub fn solve(true_lp: &Lp, solve_lp: &Lp, gap: &GapBound, opts: &Options, warm: 
     let restarts_on = opts.restarts;
     let weights_on = opts.primal_weight_updates && fixed.is_none();
     let mut eta = if adaptive { 0.95 / spectral_norm(&s.a, n, m).max(1e-12) } else { 0.95 / op_bound };
-    let mut omega = opts.initial_primal_weight;
+    let mut omega = opts.initial_primal_weight.unwrap_or_else(|| {
+        let (nc, nb) = (norm(&s.c), norm(&s.b));
+        if nc > 0.0 && nb > 0.0 { nc / nb } else { 1.0 }
+    });
     if fixed.is_some() {
         // public powers of two: τ = η/ω and σ = ηω are then shifts
         eta = f64::powi(2.0, eta.log2().floor() as i32);
