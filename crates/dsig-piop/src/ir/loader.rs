@@ -23,7 +23,9 @@ const MAX_TABLES: usize = 256;
 const MAX_COLUMNS: usize = 4096;
 const MAX_GATE_DEGREE: usize = 8;
 const MAX_POW: u64 = 16;
-const MAX_ARITY: usize = 64;
+/// Most entries of a bus tuple (Lean `maxTupleArity`). The tuple compression's error grows
+/// linearly in the arity, negligible over `Ext5` at 128.
+const MAX_ARITY: usize = 128;
 const MAX_NAME: usize = 64;
 const MAX_BUS_TERMS: usize = 64;
 

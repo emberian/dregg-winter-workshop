@@ -142,6 +142,25 @@ fn schema_violations_rejected() {
     schema_error(mutate_cbor(BOX_CBOR, |c| { arr_mut(map_mut(&mut arr_mut(map_mut(c, "logup_pulls"))[1], "source_tuple")).clear(); }), "tuple arity");
 }
 
+/// Set both tuples of `logup_pulls[1]` of the Kripke box descriptor to `n` copies of their first entry.
+fn widen_pull_tuples(n: usize) -> Result<PiopDescriptor, DescriptorError> {
+    mutate_cbor(BOX_CBOR, |c| {
+        let pull = &mut arr_mut(map_mut(c, "logup_pulls"))[1];
+        for key in ["source_tuple", "target_tuple"] {
+            let tup = arr_mut(map_mut(pull, key));
+            let first = tup[0].clone();
+            *tup = vec![first; n];
+        }
+    })
+}
+
+#[test]
+fn tuple_of_128_entries_loads_and_129_is_rejected() {
+    let d = widen_pull_tuples(128).expect("arity 128 loads");
+    assert_eq!(d.buses().iter().map(|b| b.terms()[0].tuple().len()).max(), Some(128));
+    schema_error(widen_pull_tuples(129), "tuple arity must be 1..=128");
+}
+
 #[test]
 fn before_and_keccak_violations_rejected() {
     schema_error(mutate_cbor(MU_CBOR, |c| *map_mut(map_mut(&mut arr_mut(map_mut(c, "before_bounds"))[0], "range"), "column") = txt("m")), "preprocessed index column");
