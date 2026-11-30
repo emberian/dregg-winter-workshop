@@ -867,6 +867,15 @@ pub struct RVecCt {
     pub seed_a: Option<Digest>,
 }
 
+/// A left operand with what [`C127CtCt::causal_conv`] has to know about it: the number of leading
+/// `X`-coefficients that may be nonzero, and a worst-case bound on the coefficients of its decrypted integer
+/// `m + t e` (the input to [`noise_bound_left`]).
+pub struct ConvOperand {
+    pub ct: RVecCt,
+    pub support: usize,
+    pub coeff_bound: f64,
+}
+
 /// Bytes per `Z_Q` coefficient on the wire.
 pub fn q_bytes() -> usize {
     (RNS_PRIMES[..L].iter().map(|p| 64 - p.leading_zeros() as usize).sum::<usize>()).div_ceil(8)
@@ -1338,23 +1347,37 @@ impl<'r> C127CtCt<'r> {
         RVecCt { k: ct.k, b, a, seed_a: None }
     }
 
+    /// A freshly encrypted left operand ([`Self::encrypt`] of [`Self::encode_x`]) as a [`ConvOperand`]: its
+    /// support is the `t_tok` tokens and its coefficients are bounded by `|m + t e| <= t / 2 + t`.
+    pub fn fresh_operand(&self, ct: RVecCt, sh: &LoraShape) -> ConvOperand {
+        ConvOperand { ct, support: sh.t_tok, coeff_bound: 1.5 * self.t() as f64 }
+    }
+
     /// Per-channel causal convolution along the token axis of a left operand laid out by
     /// [`Self::encode_x`] (token `tok` is the coefficient of `X^tok`, channel `l k1 + kk` is `W`-slot `l` of
     /// ciphertext `kk`): `y[tok][c] = sum_{tau <= tok} kernels[c][tau] x[tok - tau][c]`, `kernels` laid out
     /// `[c * taps + tau]`. This is a linear time-invariant sequence mixer with public coefficients, one
-    /// plaintext multiplication per ciphertext. Refused when `t_tok + taps - 1 > n`: the product is negacyclic
-    /// in `X`, so a later token would wrap onto an earlier one with its sign flipped. The result is exact
-    /// while every output stays below `t / 2` in absolute value; that is the caller's magnitude budget.
-    pub fn causal_conv(&self, ct: &RVecCt, kernels: &[i64], sh: &LoraShape, taps: usize) -> Result<RVecCt, &'static str> {
+    /// plaintext multiplication per ciphertext.
+    ///
+    /// The output's `X`-support grows to `support + taps - 1` (the filter's tail past the last token), and the
+    /// call is refused when that exceeds `n`: the product is negacyclic in `X`, so the tail would wrap onto
+    /// the first tokens with its sign flipped. The tracked support makes chained convolutions safe.
+    ///
+    /// Noise: the decrypted integer `m + t e` is multiplied by the plaintext's normal-basis lift, whose
+    /// coefficients can be as large as `t / 2` even for small kernels. The returned `coeff_bound` is
+    /// `min(taps, support) gamma_W |p|_inf` times the input bound, with `|p|_inf` measured on this encoding;
+    /// [`Self::lora_forward_operand`] certifies the later stages from it. Exactness of the convolution itself
+    /// needs every output below `t / 2`: that is the caller's magnitude budget.
+    pub fn causal_conv(&self, x: &ConvOperand, kernels: &[i64], sh: &LoraShape, taps: usize) -> Result<ConvOperand, &'static str> {
         let (n, rl) = (self.ring.n, self.ring.rlen());
         if taps == 0 || kernels.len() != sh.k_in * taps {
             return Err("kernels must hold taps coefficients for each of k_in channels");
         }
-        if sh.t_tok + taps - 1 > n {
-            return Err("t_tok + taps - 1 exceeds n: the negacyclic product would wrap");
-        }
-        if ct.k != sh.k1 {
+        if x.ct.k != sh.k1 {
             return Err("ciphertext count does not match the shape's k1");
+        }
+        if x.support + taps - 1 > n {
+            return Err("support + taps - 1 exceeds n: the negacyclic product would wrap");
         }
         let mut plain = vec![0i64; sh.k1 * rl];
         for kk in 0..sh.k1 {
@@ -1367,7 +1390,27 @@ impl<'r> C127CtCt<'r> {
                 }
             }
         }
-        Ok(self.mul_plain_rvec(ct, &plain))
+        let p_inf = (0..sh.k1)
+            .flat_map(|kk| self.tm.encode(&plain[kk * rl..(kk + 1) * rl], n))
+            .map(|v| v.unsigned_abs())
+            .max()
+            .unwrap_or(0) as f64;
+        let coeff_bound = taps.min(x.support) as f64 * self.ring.gamma_w as f64 * p_inf * x.coeff_bound;
+        Ok(ConvOperand { ct: self.mul_plain_rvec(&x.ct, &plain), support: x.support + taps - 1, coeff_bound })
+    }
+
+    /// [`Self::lora_forward`] on a left operand that is not necessarily fresh: the worst-case noise of every
+    /// stage is computed from the operand's coefficient bound, and the pass is refused if any stage would
+    /// exceed its modulus. The operand's support must still fit the ring (it does by construction).
+    pub fn lora_forward_operand(&self, x: &ConvOperand, ct_a: &RVecCt, ct_b: &RVecCt, sh: &LoraShape) -> Result<OutCt, String> {
+        let b = noise_bound_left(self.ring.n, self.t(), self.ring.gamma_w, self.mode, sh, x.coeff_bound);
+        let (lq, lq0, lqo) = ((self.ring.q_data() as f64).log2(), (RNS_PRIMES[0] as f64).log2(), (Q_OUT as f64).log2());
+        if !(b.stage2 < lq - 1.0 && b.out_q0 < lq0 - 1.0 && b.out < lqo - 1.0) {
+            return Err(format!("left operand bound 2^{:.1} does not fit: {b:?}", x.coeff_bound.log2()));
+        }
+        let left = self.relinearize_extract_rank(self.tensor_rank(&x.ct, ct_a, sh.r));
+        let left = self.trace_w_rvec(&left);
+        Ok(self.relin_switch_out(self.tensor(&left, ct_b)))
     }
 
     /// `left ⊛ right`: per `(prime, slot)` the `(2n x K) * (K x 2n)` product of `[b_u; a_u]` and `[b_v, a_v]`.
@@ -2076,11 +2119,16 @@ impl<'r> C127CtCt<'r> {
 /// `(delta_0 + delta_1 s) / q_0`, at most `t / 2 (1 + n gamma_W)`. That rounding (`2^36.9` at `n = 512`), not the
 /// `2^43.9` before the switch, sets the floor: `q_out > 2^37.903` leaves the output below `q_out / 2`.
 pub fn noise_bound(n: usize, t: u64, gamma_w: u64, mode: RelinMode, sh: &LoraShape) -> NoiseBound {
+    noise_bound_left(n, t, gamma_w, mode, sh, 1.5 * t as f64)
+}
+
+/// [`noise_bound`] with the left operand's coefficients bounded by `left` instead of a fresh `1.5 t`.
+pub fn noise_bound_left(n: usize, t: u64, gamma_w: u64, mode: RelinMode, sh: &LoraShape, left: f64) -> NoiseBound {
     let (t, n, g) = (t as f64, n as f64, gamma_w as f64);
     let qmax = RNS_PRIMES[..L].iter().copied().max().unwrap() as f64;
     let (p, q1) = (RNS_PRIMES[L] as f64, RNS_PRIMES[1] as f64);
     let fresh = 1.5 * t;
-    let b1 = sh.k1 as f64 * g * fresh * fresh;
+    let b1 = sh.k1 as f64 * g * left * fresh;
     let round = t * (0.5 + 0.5 * n * g);
     // One hybrid key switch before its final rounding: digits times key noise over `exp` monomials, `/ P`.
     let digit = |exp: f64| t * L as f64 * (qmax / 2.0) * exp * g / p;
@@ -2866,6 +2914,15 @@ mod tests {
         (x, k)
     }
 
+    /// Kernels shared by the 18 channels of one ciphertext (constant across `W`-slots): their normal-basis
+    /// lift is `-k` in every coefficient (all-ones slots are `-sum eta`), so the noise grows by `|k|`, not `t / 2`.
+    /// Needs `k_in` a multiple of 18, or the empty slots of the last ciphertexts break the constancy.
+    fn conv_case_shared(sh: &LoraShape, taps: usize, seed: u64) -> (Vec<i8>, Vec<i64>) {
+        let (x, k) = conv_case(sh, taps, seed);
+        let ks = (0..sh.k_in * taps).map(|i| k[((i / taps) % sh.k1) * taps + i % taps]).collect();
+        (x, ks)
+    }
+
     fn causal_conv_clear(x: &[i8], k: &[i64], sh: &LoraShape, taps: usize) -> Vec<i64> {
         (0..sh.t_tok * sh.k_in)
             .map(|i| {
@@ -2875,43 +2932,51 @@ mod tests {
             .collect()
     }
 
+    fn conv_setup(ring: &C127Ring) -> (C127CtCt<'_>, SeedSource<'static>) {
+        let seeds = SeedSource::FixedForBenchmark(b"c127-conv-test");
+        (C127CtCt::keygen(ring, T_PRIMES[0], RelinMode::HybridR2, &seeds), seeds)
+    }
+
+    fn conv_slot(d: &[i64], sh: &LoraShape, n: usize, rl: usize, tok: usize, c: usize) -> i64 {
+        d[(c % sh.k1) * rl + (c / sh.k1) * n + tok]
+    }
+
     #[test]
-    fn causal_conv_decrypts_to_the_per_channel_causal_convolution_and_feeds_the_matrix_product() {
+    fn causal_conv_decrypts_to_the_per_channel_causal_convolution_and_runs_the_lora_pass() {
         let ring = C127Ring::new(16);
         let (n, rl) = (ring.n, ring.rlen());
-        let seeds = SeedSource::FixedForBenchmark(b"c127-conv-test");
-        let t = T_PRIMES[0];
-        let fhe = C127CtCt::keygen(&ring, t, RelinMode::HybridR2, &seeds);
+        let (fhe, seeds) = conv_setup(&ring);
+        let tt = fhe.t() as i64;
         // t_tok + taps - 1 = 16 = n: the longest kernel that does not wrap
-        let (sh, taps) = (LoraShape::new(n, 10, 50, 4, 70), 7);
-        let (x, k) = conv_case(&sh, taps, 0xC0DE);
+        let (sh, taps) = (LoraShape::new(n, 10, 54, 4, 70), 7);
+        let (x, k) = conv_case_shared(&sh, taps, 0xC0DE);
         let want = causal_conv_clear(&x, &k, &sh, taps);
-        let ct = fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds);
-        let y = fhe.causal_conv(&ct, &k, &sh, taps).expect("fits");
-        let (d, _) = fhe.decrypt_rvec(&y);
-        let tt = t as i64;
+        let fresh = fhe.fresh_operand(fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds), &sh);
+        let y = fhe.causal_conv(&fresh, &k, &sh, taps).expect("fits");
+        assert_eq!(y.support, n);
+        let (d, noise) = fhe.decrypt_rvec(&y.ct);
+        assert!(noise <= y.coeff_bound.log2(), "measured 2^{noise:.1} above the bound 2^{:.1}", y.coeff_bound.log2());
+        // a shared kernel's lift is -k: the bound grows by taps gamma_W max|k| <= 7 * 239 * 8, not by t / 2
+        assert!(y.coeff_bound <= 7.0 * 239.0 * 8.0 * fresh.coeff_bound);
         for tok in 0..sh.t_tok {
             for c in 0..sh.k_in {
-                let (kk, l) = (c % sh.k1, c / sh.k1);
-                assert_eq!((d[kk * rl + l * n + tok] - want[tok * sh.k_in + c]).rem_euclid(tt), 0, "tok {tok} ch {c}");
+                assert_eq!((conv_slot(&d, &sh, n, rl, tok, c) - want[tok * sh.k_in + c]).rem_euclid(tt), 0, "tok {tok} ch {c}");
             }
         }
-        // the mixed operand is still a left operand: (conv X) A through the ct x ct tensor
+        // the mixed operand through the whole private-LoRA pass: (conv X) A B
         let mut s = 0xA11CEu64;
-        let a = rnd_i8(&mut s, sh.k_in * sh.r);
+        let (a, b) = (rnd_i8(&mut s, sh.k_in * sh.r), rnd_i8(&mut s, sh.r * sh.n_out));
         let ct_a = fhe.encrypt(&fhe.encode_a(&a, &sh), sh.k1, &seeds);
-        let tc = fhe.tensor(&y, &ct_a);
-        let (p1, _) = fhe.decrypt_r2(&[&tc.c[0], &tc.c[1], &tc.c[2], &tc.c[3]]);
-        for l in 0..DEG_W {
-            for tok in 0..sh.t_tok {
-                for j in 0..sh.r {
-                    let w: i64 = (0..sh.k1)
-                        .map(|kk| l * sh.k1 + kk)
-                        .filter(|&c| c < sh.k_in)
-                        .map(|c| want[tok * sh.k_in + c] * a[c * sh.r + j] as i64)
-                        .sum();
-                    assert_eq!((p1[(l * n + tok) * n + j] - w).rem_euclid(tt), 0);
-                }
+        let ct_b = fhe.encrypt(&fhe.encode_b(&b, &sh), sh.r, &seeds);
+        let out = fhe.lora_forward_operand(&y, &ct_a, &ct_b, &sh).expect("a shared kernel fits at n = 16");
+        let (slots, _) = fhe.decrypt_out(&out);
+        let got = fhe.decode_out(&slots, &sh);
+        for tok in 0..sh.t_tok {
+            for col in 0..sh.n_out {
+                let w: i64 = (0..sh.r)
+                    .map(|j| (0..sh.k_in).map(|c| want[tok * sh.k_in + c] * a[c * sh.r + j] as i64).sum::<i64>() * b[j * sh.n_out + col] as i64)
+                    .sum();
+                assert_eq!((got[tok * sh.n_out + col] - w).rem_euclid(tt), 0, "tok {tok} col {col}");
             }
         }
     }
@@ -2919,35 +2984,109 @@ mod tests {
     #[test]
     fn causal_conv_refuses_a_kernel_that_would_wrap() {
         let ring = C127Ring::new(16);
-        let seeds = SeedSource::FixedForBenchmark(b"c127-conv-test");
-        let fhe = C127CtCt::keygen(&ring, T_PRIMES[0], RelinMode::HybridR2, &seeds);
-        let (sh, taps) = (LoraShape::new(ring.n, 10, 50, 4, 70), 8);
+        let (n, rl) = (ring.n, ring.rlen());
+        let (fhe, seeds) = conv_setup(&ring);
+        let (sh, taps) = (LoraShape::new(n, 10, 50, 4, 70), 8);
         let (x, k) = conv_case(&sh, taps, 0xC0DE);
-        let ct = fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds);
-        assert!(fhe.causal_conv(&ct, &k, &sh, taps).is_err());
-        assert!(fhe.causal_conv(&ct, &k[1..], &sh, taps).is_err(), "a short kernel table is refused");
+        let fresh = fhe.fresh_operand(fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds), &sh);
+        assert!(fhe.causal_conv(&fresh, &k, &sh, taps).is_err());
         // Without the check the same kernel wraps: token 9 times tap 7 lands on X^16 = -1, i.e. on token 0
         // with its sign flipped, and token 0 no longer decrypts to the causal convolution.
-        let (n, rl) = (ring.n, ring.rlen());
         let mut plain = vec![0i64; sh.k1 * rl];
-        for kk in 0..sh.k1 {
-            for l in 0..DEG_W {
-                let c = l * sh.k1 + kk;
-                if c < sh.k_in {
-                    for tau in 0..taps {
-                        plain[kk * rl + l * n + tau] = k[c * taps + tau];
-                    }
-                }
+        for c in 0..sh.k_in {
+            for tau in 0..taps {
+                plain[(c % sh.k1) * rl + (c / sh.k1) * n + tau] = k[c * taps + tau];
             }
         }
-        let (d, _) = fhe.decrypt_rvec(&fhe.mul_plain_rvec(&ct, &plain));
+        let (d, _) = fhe.decrypt_rvec(&fhe.mul_plain_rvec(&fresh.ct, &plain));
         let want = causal_conv_clear(&x, &k, &sh, taps);
-        let tt = T_PRIMES[0] as i64;
-        let wrapped = (0..sh.k_in).filter(|&c| {
-            let (kk, l) = (c % sh.k1, c / sh.k1);
-            (d[kk * rl + l * n] - want[c]).rem_euclid(tt) != 0
-        });
+        let tt = fhe.t() as i64;
+        // exactly the negacyclic value: (9, 7) is the only pair reaching degree 16, and X^16 = -1
+        for c in 0..sh.k_in {
+            let neg = want[c] - k[c * taps + 7] * x[9 * sh.k_in + c] as i64;
+            assert_eq!((conv_slot(&d, &sh, n, rl, 0, c) - neg).rem_euclid(tt), 0, "ch {c}");
+        }
+        let wrapped = (0..sh.k_in).filter(|&c| (conv_slot(&d, &sh, n, rl, 0, c) - want[c]).rem_euclid(tt) != 0);
         assert!(wrapped.count() > sh.k_in / 2, "the wrap corrupts token 0 of most channels");
+    }
+
+    #[test]
+    fn chained_causal_conv_is_refused_when_the_first_tail_would_wrap() {
+        // Two convolutions that each fit t_tok alone: 10 + 7 - 1 = 16, then the 16-long support + 2 - 1 = 17.
+        let ring = C127Ring::new(16);
+        let (fhe, seeds) = conv_setup(&ring);
+        let sh = LoraShape::new(ring.n, 10, 50, 4, 70);
+        let (x, k7) = conv_case(&sh, 7, 1);
+        let (_, k2) = conv_case(&sh, 2, 2);
+        let fresh = fhe.fresh_operand(fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds), &sh);
+        assert!(fhe.causal_conv(&fresh, &k2, &sh, 2).is_ok(), "the short kernel alone fits");
+        let y = fhe.causal_conv(&fresh, &k7, &sh, 7).expect("fits");
+        assert!(fhe.causal_conv(&y, &k2, &sh, 2).is_err());
+    }
+
+    #[test]
+    fn causal_conv_refuses_malformed_inputs_within_the_support() {
+        let ring = C127Ring::new(16);
+        let (fhe, seeds) = conv_setup(&ring);
+        let (sh, taps) = (LoraShape::new(ring.n, 10, 50, 4, 70), 3);
+        let (x, k) = conv_case(&sh, taps, 3);
+        let fresh = fhe.fresh_operand(fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds), &sh);
+        assert!(fhe.causal_conv(&fresh, &k, &sh, taps).is_ok());
+        assert!(fhe.causal_conv(&fresh, &k[1..], &sh, taps).is_err(), "kernel table one short");
+        assert!(fhe.causal_conv(&fresh, &[], &sh, 0).is_err(), "zero taps");
+        let other = LoraShape::new(ring.n, 10, 80, 4, 70);
+        let (_, k_other) = conv_case(&other, taps, 3);
+        assert!(fhe.causal_conv(&fresh, &k_other, &other, taps).is_err(), "ciphertext count from another shape");
+    }
+
+    #[test]
+    fn lora_pass_refuses_an_operand_whose_noise_bound_does_not_fit() {
+        // Repeated convolutions multiply the coefficient bound; the pass must refuse before it decrypts wrongly.
+        let ring = C127Ring::new(16);
+        let (fhe, seeds) = conv_setup(&ring);
+        let sh = LoraShape::new(ring.n, 4, 54, 4, 70);
+        let (x, k) = conv_case_shared(&sh, 2, 4);
+        let mut y = fhe.fresh_operand(fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds), &sh);
+        let mut s = 0xB0Bu64;
+        let (a, b) = (rnd_i8(&mut s, sh.k_in * sh.r), rnd_i8(&mut s, sh.r * sh.n_out));
+        let ct_a = fhe.encrypt(&fhe.encode_a(&a, &sh), sh.k1, &seeds);
+        let ct_b = fhe.encrypt(&fhe.encode_b(&b, &sh), sh.r, &seeds);
+        assert!(fhe.lora_forward_operand(&y, &ct_a, &ct_b, &sh).is_ok(), "a fresh operand fits");
+        let first = fhe.causal_conv(&y, &k, &sh, 2).expect("fits");
+        assert!(fhe.lora_forward_operand(&first, &ct_a, &ct_b, &sh).is_ok(), "one shared 2-tap kernel fits at n = 16");
+        // a general per-channel kernel lifts to normal-basis coefficients up to t / 2: one is already too much
+        let (_, kg) = conv_case(&sh, 2, 4);
+        let general = fhe.causal_conv(&y, &kg, &sh, 2).expect("support fits");
+        assert!(general.coeff_bound > 1e4 * first.coeff_bound);
+        assert!(fhe.lora_forward_operand(&general, &ct_a, &ct_b, &sh).is_err());
+        let mut refused = false;
+        for _ in 0..8 {
+            y = match fhe.causal_conv(&y, &k, &sh, 2) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            if fhe.lora_forward_operand(&y, &ct_a, &ct_b, &sh).is_err() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "some depth of chained convolutions must exceed the budget");
+    }
+
+
+    #[test]
+    fn deployed_parameters_leave_no_noise_room_for_a_convolution_before_the_pass() {
+        // n = 512, K = 5120, r = 32: the fresh pass fits with about 9 bits to spare at stage 2. Even the
+        // cheapest convolution, two taps of |k| <= 8 shared across W-slots, costs 2 * 239 * 8 = 2^11.9.
+        let sh = LoraShape::new(N_SECURE, 512, 5120, 32, 5120);
+        let lq = ((RNS_PRIMES[0] as f64) * (RNS_PRIMES[1] as f64)).log2();
+        for t in T_PRIMES {
+            let fresh = 1.5 * t as f64;
+            let ok = noise_bound_left(N_SECURE, t, gamma_w(), RelinMode::HybridR2, &sh, fresh);
+            assert!(ok.stage2 < lq - 1.0);
+            let conv = noise_bound_left(N_SECURE, t, gamma_w(), RelinMode::HybridR2, &sh, fresh * 2.0 * gamma_w() as f64 * 8.0);
+            assert!(conv.stage2 >= lq - 1.0, "t={t}: 2^{:.1}", conv.stage2);
+        }
     }
 
 }
