@@ -93,9 +93,10 @@ fn run_t(s: &Setup, data: Vec<u64>, public: &[bool], tamper: Tamper) -> Result<u
     let mut t = BinTranscript::new(b"zk-spine-test");
     let mut p = ZkSpineProver::commit(s.layout.clone(), &data, &shapes, b"stmt", &mut rng, &mut t).unwrap();
     let cp = p.run(&co, &mut rng, &mut t).map_err(|e| format!("prove circuit: {e:?}"))?;
-    if twice {
-        p.run(&co, &mut rng, &mut t).map_err(|e| format!("prove circuit again: {e:?}"))?;
-    }
+    let cp2 = match twice {
+        true => Some(p.run(&co, &mut rng, &mut t).map_err(|e| format!("prove circuit again: {e:?}"))?),
+        false => None,
+    };
     let wp = p.run(&wz, &mut rng, &mut t).map_err(|e| format!("prove wiring: {e:?}"))?;
     let mut opening = p.open(&mut t).map_err(|e| format!("open: {e:?}"))?;
     if tamper_mu {
@@ -111,6 +112,9 @@ fn run_t(s: &Setup, data: Vec<u64>, public: &[bool], tamper: Tamper) -> Result<u
     let mut t = BinTranscript::new(b"zk-spine-test");
     let mut v = ZkSpineVerifier::new(s.layout.clone(), &shapes, &setup_opening, b"stmt", &mut t).unwrap();
     v.run(&co, &cp, &mut t).map_err(|e| format!("circuit: {e:?}"))?;
+    if let Some(cp2) = &cp2 {
+        v.run(&co, cp2, &mut t).map_err(|e| format!("circuit again: {e:?}"))?;
+    }
     v.run(&wz, &wp, &mut t).map_err(|e| format!("wiring: {e:?}"))?;
     v.finish(&opening, &mut t).map_err(|e| format!("finish: {e:?}"))?;
     Ok(size)
@@ -175,12 +179,12 @@ fn tooth_mask_opening_of_another_proof() {
     assert!(err.starts_with("finish: Pcs"), "{err}");
 }
 
-/// A second run of the circuit on the same segment would evaluate the same blinding rows again:
-/// the prover refuses it. The verifier runs the same `check_regions`, but this test stops at the
-/// prover and does not exercise the verifier's copy.
+/// A second run of the circuit on the same segment evaluates each column's blinding rows at a
+/// second point. The spine accepts it when the two points' `eq` vectors have joint rank 640 on
+/// the column's blinding rows (`check_regions`; refused below that rank by its unit test
+/// `two_claims_on_one_region_need_joint_rank`), and the two runs then verify.
 #[test]
-fn tooth_one_segment_blinding_read_twice() {
+fn a_second_run_on_one_segment_verifies_with_joint_rank() {
     let s = setup();
-    let err = run_t(&s, honest(&s), &s.inputs, Tamper::TwiceOnOneSegment).unwrap_err();
-    assert!(err.starts_with("prove circuit again: BlindingReused"), "{err}");
+    run_t(&s, honest(&s), &s.inputs, Tamper::TwiceOnOneSegment).unwrap();
 }
