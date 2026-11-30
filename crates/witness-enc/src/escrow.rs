@@ -4,9 +4,16 @@
 //! A meter reports, per interval, board power and interconnect utilisation, one byte each
 //! (aikwua's telemetry format). A batch of `S` samples is the byte string
 //! `"AKW1" || meter id (u32 LE) || epoch (u64 LE) || power_0 || link_0 || ...`. The meter
-//! commits to `2^depth` batches with an RFC 6962 Merkle tree over SHA-256 (leaf hash
-//! `SHA-256(0x00 || batch)`, node hash `SHA-256(0x01 || left || right)`) and signs the root;
-//! the encryptor checks that signature before encrypting, outside the statement.
+//! commits to `2^depth` batches with a Merkle tree whose leaf hash is RFC 6962's
+//! `SHA-256(0x00 || batch)` and whose node hash is either RFC 6962's
+//! `SHA-256(0x01 || left || right)` (two compressions) or one SHA-256 compression of
+//! `left || right` from the IV, without padding (one compression, half the unknowns per
+//! level). The meter signs the root; the encryptor checks that signature before encrypting,
+//! outside the statement.
+//!
+//! [`split`] cuts a tree too deep for one ciphertext into subtree statements: the statement
+//! over the whole tree is the disjunction of the subtree statements, so encrypting the same
+//! key to each is witness encryption to the whole.
 //!
 //! The envelope is aikwua's `Within` (lean/Aikwua/Envelope.lean): every power is at most
 //! `power_cap`, and every window of `max_run + 1` consecutive samples holds one whose
@@ -35,11 +42,21 @@ pub struct Sample {
     pub link: u8,
 }
 
+/// How the tree hashes two children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeHash {
+    /// `SHA-256(0x01 || left || right)`.
+    Rfc6962,
+    /// The SHA-256 compression function on `left || right` from the IV, no padding.
+    Compress,
+}
+
 /// The public statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Statement {
     pub root: [u8; 32],
     pub depth: usize,
+    pub node: NodeHash,
     pub meter_id: u32,
     pub epoch: u64,
     /// Samples per batch.
@@ -74,23 +91,59 @@ pub fn leaf_hash(batch: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
-pub fn node_hash(l: &[u8; 32], r: &[u8; 32]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update([1u8]);
-    h.update(l);
-    h.update(r);
-    h.finalize().into()
+pub fn node_hash(kind: NodeHash, l: &[u8; 32], r: &[u8; 32]) -> [u8; 32] {
+    match kind {
+        NodeHash::Rfc6962 => {
+            let mut h = Sha256::new();
+            h.update([1u8]);
+            h.update(l);
+            h.update(r);
+            h.finalize().into()
+        }
+        NodeHash::Compress => {
+            let mut block = [0u8; 64];
+            block[..32].copy_from_slice(l);
+            block[32..].copy_from_slice(r);
+            let mut st = sha256::IV;
+            sha2::compress256(&mut st, &[block.into()]);
+            let mut out = [0u8; 32];
+            for (i, w) in st.iter().enumerate() {
+                out[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
+            }
+            out
+        }
+    }
 }
 
 /// Every level of the tree over `leaves` (a power of two of them), leaves first.
-pub fn levels(leaves: &[[u8; 32]]) -> Vec<Vec<[u8; 32]>> {
+pub fn levels(kind: NodeHash, leaves: &[[u8; 32]]) -> Vec<Vec<[u8; 32]>> {
     assert!(leaves.len().is_power_of_two());
     let mut out = vec![leaves.to_vec()];
     while out.last().unwrap().len() > 1 {
-        let up = out.last().unwrap().chunks(2).map(|p| node_hash(&p[0], &p[1])).collect();
+        let up = out.last().unwrap().chunks(2).map(|p| node_hash(kind, &p[0], &p[1])).collect();
         out.push(up);
     }
     out
+}
+
+/// Split `st` at `cut` levels above the leaves: given the `2^(depth - cut)` nodes of that
+/// level, checked here to hash up to the root, one statement of depth `cut` per node. A batch
+/// violates under the root at index `i` exactly when it violates under node `i >> cut` at
+/// index `i mod 2^cut` (given the nodes hash to the root and SHA-256 resists collisions).
+pub fn split(st: &Statement, cut: usize, nodes: &[[u8; 32]]) -> Result<Vec<Statement>> {
+    ensure!(cut >= 1 && cut < st.depth, "cut must be strictly between the leaves and the root");
+    ensure!(nodes.len() == 1 << (st.depth - cut), "need 2^(depth - cut) nodes");
+    let lv = levels(st.node, nodes);
+    ensure!(lv.last().unwrap()[0] == st.root, "the cut nodes do not hash to the root");
+    Ok(nodes.iter().map(|n| Statement { root: *n, depth: cut, ..st.clone() }).collect())
+}
+
+impl Evidence {
+    /// The evidence for the subtree statement `index >> cut` of [`split`].
+    pub fn below(&self, cut: usize) -> (usize, Evidence) {
+        let sub = Evidence { index: self.index & ((1 << cut) - 1), batch: self.batch.clone(), path: self.path[..cut].to_vec() };
+        ((self.index >> cut) as usize, sub)
+    }
 }
 
 pub fn path(levels: &[Vec<[u8; 32]>], index: u64) -> Vec<[u8; 32]> {
@@ -110,7 +163,7 @@ pub fn holds(st: &Statement, ev: &Evidence) -> bool {
     }
     let mut cur = leaf_hash(&batch_bytes(st.meter_id, st.epoch, &ev.batch));
     for (d, sib) in ev.path.iter().enumerate() {
-        cur = if (ev.index >> d) & 1 == 1 { node_hash(sib, &cur) } else { node_hash(&cur, sib) };
+        cur = if (ev.index >> d) & 1 == 1 { node_hash(st.node, sib, &cur) } else { node_hash(st.node, &cur, sib) };
     }
     cur == st.root && !within(&st.envelope, &ev.batch)
 }
@@ -164,14 +217,28 @@ pub fn build(st: &Statement, ev: Option<&Evidence>) -> Result<(Bqs, Option<Vec<u
             right.push(c.add(s).sub(&l));
             left.push(l);
         }
-        let mut node = sha256::const_bytes(&[1u8]);
-        node.extend(left);
-        node.extend(right);
-        if d + 1 == st.depth {
-            sha256::digest_eq(&mut b, &node, &st.root);
-        } else {
-            let words: Vec<Word> = sha256::digest(&mut b, &node);
-            cur = sha256::words_to_bits(&words);
+        let last = d + 1 == st.depth;
+        match st.node {
+            NodeHash::Rfc6962 => {
+                let mut node = sha256::const_bytes(&[1u8]);
+                node.extend(left);
+                node.extend(right);
+                if last {
+                    sha256::digest_eq(&mut b, &node, &st.root);
+                } else {
+                    cur = sha256::words_to_bits(&sha256::digest(&mut b, &node));
+                }
+            }
+            NodeHash::Compress => {
+                left.extend(right);
+                let block = sha256::block_words(&left);
+                if last {
+                    sha256::compress_eq(&mut b, &sha256::iv(), &block, &st.root);
+                } else {
+                    let words: Vec<Word> = sha256::compress(&mut b, &sha256::iv(), &block);
+                    cur = sha256::words_to_bits(&words);
+                }
+            }
         }
     }
     // The envelope fails: some power above the cap, or a window of max_run + 1 high samples.
