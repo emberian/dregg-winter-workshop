@@ -16,14 +16,19 @@
 use super::*;
 
 /// Extra masks drawn for `n` kept ones: the least `k` with `P[more than k of n + k masks rejected] < 2^-40`, each
-/// mask rejected with probability `2^-7`; bounded by the union bound `C(n + k, k + 1) 2^(-7 (k + 1))`.
+/// mask rejected with probability `2^-7`, by the smaller of two upper bounds on that tail: the union bound
+/// `C(n + k, k + 1) 2^(-7 (k + 1))` (tight for small `n`) and the Chernoff bound `exp(-d^2 mu / (2 + d))` with
+/// `mu = (n + k) / 128`, `k + 1 = (1 + d) mu` (tight for large `n`).
 pub(super) fn mask_slack(n: usize) -> usize {
     let mut k = 0usize;
     loop {
-        // log2 C(n + k, k + 1) <= (k + 1) log2(e (n + k) / (k + 1))
-        let kk = (k + 1) as f64;
-        let log2_bound = kk * ((std::f64::consts::E * (n + k) as f64 / kk).log2() - 7.0);
-        if log2_bound < -40.0 {
+        let (kk, m) = ((k + 1) as f64, (n + k) as f64);
+        // log2 C(m, k + 1) <= (k + 1) log2(e m / (k + 1))
+        let union = kk * ((std::f64::consts::E * m / kk).log2() - 7.0);
+        let mu = m / 128.0;
+        let d = kk / mu - 1.0;
+        let chernoff = if d > 0.0 { -(d * d * mu / (2.0 + d)) / std::f64::consts::LN_2 } else { 0.0 };
+        if union.min(chernoff) < -40.0 {
             return k;
         }
         k += 1;
