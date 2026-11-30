@@ -1,9 +1,10 @@
 # Probe: garbled RAM from HSS against a DPF-PIR scan
 
 **Verdict: kill.** Nothing can be built or measured on the garbled-RAM side: the paper has no
-implementation. Under any constants it loses on communication by more than 500×. On server compute
-it can only win above about 2^20 records, and that figure comes from a floor that leaves out the
-paper's own W² and poly(λ) factors. With those factors, the crossover is 2^26 or beyond.
+implementation. We built a cost model with optimistic constants, which is an estimate and not a
+proven lower bound. Under it, the RLWE variant loses on communication by about 290×. On server
+compute it breaks even only around 2^20 records, and around 2^26 once the paper's W² term is
+counted.
 
 Source idea: §2 of the outside model's note (`gemini-7-0702-fresh-ideas.md`), "Non-interactive dark
 agent RAM over terabyte state". It proposed benchmarking an HSS garbled-RAM key-value lookup against
@@ -32,7 +33,7 @@ Fickes, He and Lin, *A Low-Communication Garbled RAM from Homomorphic Secret Sha
 
 `probe/we/pir-scan` times one server's work for a two-server DPF-PIR read of N 61-bit records. That
 work is hfhss's fixed-key-AES GGM full-domain evaluation (`aes_ggm::vdpf_eval_full_into`, hfhss
-`d0af4f4`) plus the inner product with the database. The run used one thread on persvati
+`d0af4f4`) plus the inner product with the database. The run used one thread on a 24-core Linux workstation
 (`X86AesNi`, `-C target-cpu=native`), and the answer was checked to reconstruct the record.
 
 | N | ns / record | µs / query |
@@ -50,26 +51,31 @@ every slot of the full evaluation is wrong (1,048,576 of 1,048,576). Two control
 level are packed into a `u32`, and 17 levels need 34 bits. It is reported to the crate's owner on
 the board, and the bench stops at 2^19 until it is fixed.
 
-## Crossover, from a floor
+## Crossover, from an optimistic cost model
 
-To get a **lower bound** on the garbled RAM's cost per memory access, we ignore everything the paper
-leaves in poly(λ):
+The paper gives only O(·) upper bounds, so there is no proven lower bound to compare against. We
+price the garbled RAM's cost per memory access with deliberately optimistic constants:
 
 - A tree-ORAM read touches log N buckets. The circuit at each one routes at least the W-bit block, so
-  there are at least W·log N homomorphic gate evaluations.
-- Each one costs at least one RLWE ring multiplication. At ring dimension 2^12 with AVX-512 NTTs that
-  is optimistically about 10 µs. (This is a cost-model figure, not a measurement.)
+  we assume at least W·log N homomorphic gate evaluations.
+- We assume each costs about one RLWE ring multiplication. At ring dimension 2^12 with AVX-512 NTTs
+  that is roughly 10 µs. (This is a cost-model figure, not a measurement, and the paper's HGate does
+  more than one multiplication.)
 
-With W = 64 and N = 2^20, the floor is 1,280 × 10 µs ≈ 13 ms per access. A scan at about 10 ns per
-record costs 13 ms at about 1.3 M records. **So even the floor puts N\* near 2^20.** The paper's own
-W² factor (Route costs n·ℓ·poly(λ) per cable, and Compress/Extract cost O(ℓ²·poly(λ))) multiplies the
-floor by about W = 64 or more, which moves N\* to about 2^26 per core. Real HGate constants push it
-further. The scan also parallelises trivially and batches several queries per pass over memory.
+With W = 64 and N = 2^20, that gives 1,280 × 10 µs ≈ 13 ms per access. A scan at about 10 ns per
+record costs 13 ms at about 1.3 M records, **so the model puts N\* near 2^20**. The paper's
+computation bound carries a W² rather than W factor (Route costs n·ℓ·poly(λ) per cable, and
+Compress/Extract cost O(ℓ²·poly(λ))). If that factor is real in practice, it multiplies the estimate
+by about W = 64, which moves N\* to about 2^26 per core. The scan also parallelises trivially and
+batches several queries per pass over memory.
 
-On **communication** the garbled RAM never wins. A lookup costs at least λ·log N bits, which is at
-least 200 KB at λ = 10 KB and log N = 20. The DPF-PIR query is 340 B per server and the answer 8 B.
-Both grow as log N, so the ratio of more than 500× holds at every N. The garbler must also do
-poly(λ) work per access, whereas a DPF client does O(log N) AES.
+On **communication**, take λ as the ring element size the paper itself gives for the RLWE variant
+("ten or even hundreds of KBs", so at least 10 KB), with the leading constant at 1. Then a lookup
+costs about λ·log N ≈ 200 KB at log N = 20. Two-server DPF-PIR sends two 340 B keys and gets back two
+8 B answers, about 0.7 KB, so the ratio is about 290×. Both grow as log N. The DDH variants have
+λ of "a few thousand bits", about 0.4 KB, which narrows the gap to about 10×. They are not post-quantum,
+though, and still have no implementation. The garbler must also do poly(λ) work per access, whereas
+a DPF client does O(log N) AES.
 
 ## What would change the verdict
 
