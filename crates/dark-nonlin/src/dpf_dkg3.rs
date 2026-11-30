@@ -1662,8 +1662,9 @@ mod tests {
     }
     /// Selective failure by a malicious evaluator (open, not prevented): `A` corrupts only OT candidate 0 at the top
     /// GGM level. `B` reads the candidate indexed by its own share bit, so a gate's keys break exactly when that bit
-    /// is 0, and `A`, which knows its own share, learns the top bit of the point `alpha` of every gate: from the abort
-    /// for a broken gate, and for every gate that survives, whose mask is then used on a real input with one bit known
+    /// is 0. The test reads the breakage per gate from the keys; a real run gives `A` one accept/reject per check
+    /// (the one-hot check opens one summed residual), so `A` attacks one gate and learns that gate's top point bit,
+    /// with its own share, from abort or survival; on survival the mask is used on a real input with that bit known
     /// to `A`. This test passes against the current construction; a fix must make it fail.
     #[test]
     fn evaluator_corrupting_one_ot_candidate_learns_the_point_bit() {

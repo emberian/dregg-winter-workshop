@@ -320,8 +320,10 @@ Each item is an obligation on the 3-custodian path, with the construction that c
   run, and an aborted run never sees an input. Checks considered and rejected: routing the candidates through the
   helper reveals the choice (it knows the random-OT bit and would see the correction `e`), and doing it in both
   directions gives a corrupt helper both shares of `alpha`; any check of the received candidate fires conditionally
-  on the choice. A fix needs the candidates verified independently of the choice (for example a 3-party generation
-  of the level correction words over replicated shares of `alpha`); not built.
+  on the choice. Also rejected (proposed in review): computing `CW = R xor (a xor b) and (d_A xor d_B)` with
+  helper-dealt bit-by-block Beaver products. In the cross term `b and d_A`, `A` can substitute its block `d_A xor E`
+  before masking; the error is `b and E`, nonzero exactly when `B`'s bit is 1, the same selective failure. A fix
+  needs `A`'s aggregates bound to its key so that a substitution fails whatever `B`'s bit is; not built.
 - **qwen35 range budget.** The gate/up messages fit the worst-case decryption window but exceed the range-proof budget
   at `Delta = 2^21`. Target: a range proof sized to the worst-case window, or a `Delta` that fits both, proved in
   `ThreeCustodianNoise.lean`.

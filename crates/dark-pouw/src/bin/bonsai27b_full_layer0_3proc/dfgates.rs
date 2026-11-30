@@ -79,6 +79,13 @@ impl Party {
 
     /// Preprocessing: `counts[d]` dealer-free masks for truncations with dealer `d`, before any input exists.
     pub fn prefill_masks(&mut self, counts: [usize; 3]) {
+        // The counts set every later call index, PCG cursor and pool branch: all custodians must agree on them.
+        let mine: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
+        let others: Vec<usize> = (0..3).filter(|&j| j != self.id).collect();
+        let got = self.net.exchange(others.iter().map(|&j| (j, enc_u64(&mine))).collect(), &others, Traffic::Offline);
+        for (j, g) in others.iter().zip(got) {
+            assert_eq!(dec_u64(&g), mine, "custodian {}: mask prefill counts differ from custodian {j}'s", self.id);
+        }
         for d in 0..3 {
             if counts[d] > 0 {
                 let b = self.df_mask_bits(d, counts[d]);
