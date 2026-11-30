@@ -397,7 +397,8 @@ pub fn margin_lp(g: &Polymatrix, pool: &[Profile], eq: Equilibrium, delta: &Q) -
 /// LP check against the margin LP with `gap`: its `x` is a distribution on the pool meeting every
 /// row with slack `≥ δ`, and its welfare is within `gap` of the pool optimum. The dual simplex
 /// gives the exact optimal vertex (gap `0`); PDHG gives a repaired dyadic point (run it with
-/// [`solver::Tighten::None`]: the margin `δ` is already in the rows).
+/// [`solver::Tighten::None`]: the margin `δ` is already in the rows; a small `row_margin` on
+/// top leaves the repair room to land inside them).
 pub fn solve_margin(mlp: &MarginLp, backend: &Backend, gap: &GapBound) -> Result<Certified, CceError> {
     solver::solve(&mlp.lp, backend, gap, &Warm::default()).map_err(|e| match e {
         SolveError::Simplex(SimplexError::RowInfeasibleOnBox(_) | SimplexError::Infeasible) => CceError::Infeasible,
