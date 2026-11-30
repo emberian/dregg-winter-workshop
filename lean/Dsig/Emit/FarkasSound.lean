@@ -73,14 +73,14 @@ theorem cong_readInt (x : Fp61) : Cong (readInt x) x.val := by
 
 /-! ### Field facts -/
 
-private theorem ofNat_val_lt {n : Nat} (h : n < p61) : (Fp61.ofNat n).val = n := Nat.mod_eq_of_lt h
+theorem ofNat_val_lt {n : Nat} (h : n < p61) : (Fp61.ofNat n).val = n := Nat.mod_eq_of_lt h
 
-private theorem zero_eq : (Fp61.ofNat 0 : Fp61) = CommRingOps.zero := rfl
+theorem zero_eq : (Fp61.ofNat 0 : Fp61) = CommRingOps.zero := rfl
 
-private theorem eq_of_sub {a b : Fp61} (h : CommRingOps.sub a b = Fp61.ofNat 0) : a = b :=
+theorem eq_of_sub {a b : Fp61} (h : CommRingOps.sub a b = Fp61.ofNat 0) : a = b :=
   LawfulCommRing.eq_of_sub_eq_zero h
 
-private theorem ofNat_inj {a b : Nat} (ha : a < p61) (hb : b < p61) (h : Fp61.ofNat a = Fp61.ofNat b) :
+theorem ofNat_inj {a b : Nat} (ha : a < p61) (hb : b < p61) (h : Fp61.ofNat a = Fp61.ofNat b) :
     a = b := by
   have := congrArg Fp61.val h
   rwa [ofNat_val_lt ha, ofNat_val_lt hb] at this
@@ -112,7 +112,7 @@ theorem find_bnd : (D logRows vars logRange).tables.find? (fun t => t.name == "b
 
 end Tables
 
-private theorem find_of_all {s : String} {col : EmitColumn} (hc : col.name = s) : ∀ {l : List EmitColumn},
+theorem find_of_all {s : String} {col : EmitColumn} (hc : col.name = s) : ∀ {l : List EmitColumn},
     (∀ x ∈ l, x.name = s → x = col) → col ∈ l → l.find? (fun x => x.name == s) = some col
   | [], _, hm => absurd hm List.not_mem_nil
   | x :: l, hall, hm => by
@@ -124,7 +124,7 @@ private theorem find_of_all {s : String} {col : EmitColumn} (hc : col.name = s) 
       · exact absurd (h ▸ hc) hx
       · exact h
 
-private theorem head_pfx (p : String) (a : Char) (hp : p.toList.head? = some a) (n : Nat) :
+theorem head_pfx (p : String) (a : Char) (hp : p.toList.head? = some a) (n : Nat) :
     (p ++ toString n).toList.head? = some a := by
   rw [String.toList_append]
   cases hl : p.toList with
@@ -241,12 +241,12 @@ end Env
 section Rows
 variable {logRows vars logRange : Nat} {pub w : TableAssignment}
 
-private theorem pow_lt_p61 {n : Nat} (hn : n ≤ 60) : 1 <<< n < p61 := by
+theorem pow_lt_p61 {n : Nat} (hn : n ≤ 60) : 1 <<< n < p61 := by
   rw [Nat.shiftLeft_eq, Nat.one_mul]
   have : 2 ^ n ≤ 2 ^ 60 := Nat.pow_le_pow_right (by decide) hn
   unfold p61; omega
 
-private theorem one_le_T (n : Nat) : 1 ≤ 1 <<< n := by
+theorem one_le_T (n : Nat) : 1 ≤ 1 <<< n := by
   rw [Nat.shiftLeft_eq, Nat.one_mul]; exact Nat.one_le_two_pow
 
 theorem acc_gate (h : Sat (D logRows vars logRange) pub w) {j : Nat} (hj : j < vars) {r : Nat}
@@ -287,7 +287,7 @@ structure Chain (logRows vars : Nat) (w : TableAssignment) : Prop where
   finish : (∀ j < vars, w "row" s!"t{j}" ((1 <<< logRows) - 1) = Fp61.ofNat 0) ∧
     w "row" "tb" ((1 <<< logRows) - 1) = w "bnd" "fb" 1
 
-private theorem tuple_split {x x' z z' : Fp61} {f g : Nat → Fp61} {n : Nat}
+theorem tuple_split {x x' z z' : Fp61} {f g : Nat → Fp61} {n : Nat}
     (h : x :: ((List.range n).map f ++ [z]) = x' :: ((List.range n).map g ++ [z'])) :
     x = x' ∧ (∀ j < n, f j = g j) ∧ z = z' := by
   obtain ⟨h1, h2⟩ := List.cons.inj h
@@ -382,7 +382,7 @@ theorem chain (h : Sat (D logRows vars logRange) pub w) (hsz : logRows ≤ 60) :
       omega
     · exact absurd (show "pop" = "push" from hop) (by decide)
 
-private theorem sub_add_one (x : Fp61) (k : Nat) :
+theorem sub_add_one (x : Fp61) (k : Nat) :
     CommRingOps.sub (CommRingOps.sub (CommRingOps.add x (CommRingOps.add (Fp61.ofNat (k + 1)) CommRingOps.zero))
       (Fp61.ofNat 0)) (Fp61.ofNat 1) = CommRingOps.add x (Fp61.ofNat k) := by
   rw [LawfulCommRing.add_zero, zero_eq, LawfulCommRing.sub_zero, Fp61.ofNat_add_ring]
@@ -457,7 +457,7 @@ theorem fb_gap (h : Sat (D logRows vars logRange) pub w) (hsz : logRows + 2 * lo
 
 /-! ### Integer readings -/
 
-private theorem p61_big : (2 : Nat) ^ 60 < p61 := by unfold p61; decide
+theorem p61_big : (2 : Nat) ^ 60 < p61 := by unfold p61; decide
 
 /-- A windowed column reads as `g - half`. -/
 theorem window_read {x : Fp61} {g half : Nat} (hg : g < 2 * half) (hh : half ≤ 2 ^ 23)
@@ -505,11 +505,11 @@ theorem natAbs_sum_le {L : List Nat} {f : Nat → Int} {B : Nat} (h : ∀ i ∈ 
     have := ih fun i hi => h i (List.mem_cons_of_mem _ hi)
     omega
 
-private theorem natAbs_sub_lt {a b : Int} {A B : Nat} (ha : a.natAbs ≤ A) (hb : b.natAbs ≤ B)
+theorem natAbs_sub_lt {a b : Int} {A B : Nat} (ha : a.natAbs ≤ A) (hb : b.natAbs ≤ B)
     (h : A + B < p61) : (a - b).natAbs < p61 := by
   have := Int.natAbs_sub_le a b; omega
 
-private theorem range_succ_sum (n : Nat) (f : Nat → Int) :
+theorem range_succ_sum (n : Nat) (f : Nat → Int) :
     ((List.range (n + 1)).map f).sum = ((List.range n).map f).sum + f n := by
   rw [List.range_succ, List.map_append, List.sum_append]; simp
 
@@ -537,7 +537,7 @@ end Rows
 
 /-! ### Sums over finite ranges -/
 
-private theorem sum_zero {L : List Nat} {f : Nat → Int} (h : ∀ i ∈ L, f i = 0) : (L.map f).sum = 0 := by
+theorem sum_zero {L : List Nat} {f : Nat → Int} (h : ∀ i ∈ L, f i = 0) : (L.map f).sum = 0 := by
   induction L with
   | nil => rfl
   | cons a L ih => simp only [List.map_cons, List.sum_cons, h a List.mem_cons_self,
@@ -551,7 +551,7 @@ def farkasSystem (logRows vars : Nat) (pub : TableAssignment) : List Inequality 
   (List.range (1 <<< logRows)).map fun i =>
     ⟨(List.range vars).map fun j => readInt (pub "row" s!"a{j}" i), readInt (pub "row" "b" i)⟩
 
-private theorem budget {logRows logRange : Nat} (hR : 1 ≤ logRange) (hsz : logRows + 2 * logRange ≤ 60) :
+theorem budget {logRows logRange : Nat} (hR : 1 ≤ logRange) (hsz : logRows + 2 * logRange ≤ 60) :
     (1 <<< logRows) * ((1 <<< logRange) * rangeHalf logRange) ≤ 2 ^ 59 := by
   unfold rangeHalf
   rw [Nat.shiftLeft_eq, Nat.shiftLeft_eq, Nat.one_mul, Nat.one_mul, ← Nat.pow_add, ← Nat.pow_add]
@@ -569,7 +569,7 @@ private theorem farkasSystem_rowAt {logRows vars : Nat} {pub : TableAssignment} 
   rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hi]
   rfl
 
-private theorem getD_range_map {n j : Nat} (f : Nat → Int) :
+theorem getD_range_map {n j : Nat} (f : Nat → Int) :
     ((List.range n).map f).getD j 0 = if j < n then f j else 0 := by
   rw [List.getD_eq_getElem?_getD, List.getElem?_map]
   split
