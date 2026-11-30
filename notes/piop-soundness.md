@@ -150,14 +150,26 @@ soundness is a separate theorem, and the composition is a corollary.
    `bind_statement` does. `ZeroDenominator` is not reachable from an honest or tampered proof
    of an existing witness (the balance check sees true roots unless the leaf evaluations are
    forged after `mu`, which needs a prover that re-derives the transcript); `balance_zero_root`
-   checks the Lean branch only. **Pending:** the Lean side of the regenerated KAT
-   (`lake env lean Dsig/Piop/PiopKat.lean` at 3be874d, 64 cases) has not run yet: hbox was out of
-   memory (earlyoom killed the job) and the bb2-aux job 6960287423 is queued. Its BUILD_RES
-   goes to `dsig-single-source`; a mismatch there is a bug in `initState`/`parseDeferred`. A forging prover in the Rust test (fake leaf tree with a zero
-   denominator, evaluations chosen after `mu`) would make it differential.
-3. **Hiding mode** (`verify_zk`, `crates/dsig-piop/src/zk.rs` as of 3aebd95): not started in Lean;
-   design below ("The hiding mode"). Another workstream is changing `zk.rs` (WHIR fold plans,
-   paired openings): model it at HEAD and announce on the bus before relying on it.
+   checks the Lean branch only. The Lean side of the regenerated KAT passed on a box at 3be874d
+   (`lake env lean Dsig/Piop/PiopKat.lean`: every `#guard` holds, 64 cases, 17 min, 0.5 GB). A
+   forging prover in the Rust test (fake leaf tree with a zero denominator, evaluations chosen
+   after `mu`) would make `ZeroDenominator` differential (open).
+   **Model gap since d668ed7:** `verify_deferring` now runs eval checks (`plan.evals`: `rho`, the
+   check weights, a degree-2 sum-check per eval table, `EvalCheck`), and `Verifier.verify` does
+   not. On descriptors without `evalChecks` nothing changed (no draws); on one with them the model
+   is not the Rust verifier, and `piop_sound` (about `Sat`, which ignores `evalChecks`) says
+   nothing about `SatEval`. Modelling them is open.
+3. **Hiding mode** (`verify_zk`): in progress. `zk.rs` now splits `verify_zk` into its PIOP half
+   (`verify_zk_piop`: shape, transcript, the masked sum-checks and their final checks, returning
+   the logical claims `ZkClaims`: on each committed `C^`, on each Libra slot, on each `psi` limb)
+   and the WHIR openings, which map those claims onto the batch and `psi` layouts as before; no
+   protocol change. `verify_zk_unopened` (doc-hidden) exposes the PIOP half for the KAT. Lean:
+   `Dsig.Piop.ZkVerifier.verifyZk` (`PiopZkVerifier.lean`) over a channel `ZChan`
+   (`zInteractive` for the theorems), `Dsig.Piop.PiopZkFs` (`from_bytes` on the proof up to its
+   openings, the up-front shape checks, the transcript), and the differential KAT
+   `piop_zk_verifier_kat.rs` / `PiopZkKat.lean`. The WHIR changes of explore-pcs (pinned fold
+   plans, paired openings) are all in the openings and do not touch the model; the eval checks of
+   d668ed7 are refused by the model (`.unmodelled`). **Pending:** the KAT run on a box.
 4. **PCS composition**: `ClaimsOk` is discharged by the commitment scheme's opening soundness
    (WHIR / binary PCS); the corollary composing it is not stated.
 

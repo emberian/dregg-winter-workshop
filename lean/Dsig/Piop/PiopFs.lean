@@ -118,4 +118,38 @@ def verifyBytes (protocol descBytes : List UInt8) (d : CanonicalDescriptor) (pub
     (deferred : List (Nat × Nat)) (proof : List UInt8) : Except Err (List (Claim Ext5)) :=
   verify ext5Base fsChan d pub deferred (initState protocol descBytes d pub deferred proof)
 
+/-! ## KAT encodings (shared by `PiopKat.lean` and `PiopZkKat.lean`) -/
+
+def hexVal (c : Char) : Nat :=
+  if c.isDigit then c.toNat - '0'.toNat else c.toNat - 'a'.toNat + 10
+
+def unhex (s : String) : List UInt8 :=
+  let cs := s.toList
+  (List.range (cs.length / 2)).map (fun i => (16 * hexVal (cs.getD (2 * i) '0') + hexVal (cs.getD (2 * i + 1) '0')).toUInt8)
+
+def hexByte (b : UInt8) : String :=
+  let d := fun (n : Nat) => if n < 10 then Char.ofNat (n + 48) else Char.ofNat (n + 87)
+  String.ofList [d (b.toNat / 16), d (b.toNat % 16)]
+
+def hexStr (bs : List UInt8) : String := String.join (bs.map hexByte)
+
+def extBytes (a : Ext5) : List UInt8 :=
+  le64 a.c0.val ++ le64 a.c1.val ++ le64 a.c2.val ++ le64 a.c3.val ++ le64 a.c4.val
+
+/-- `ti.ci=v,v,…;…` as a table assignment by table and column name. -/
+def parsePub (d : CanonicalDescriptor) (s : String) : TableAssignment :=
+  let entries : List (String × String × List Fp61) :=
+    if s == "-" then [] else (s.splitOn ";").filterMap (fun e =>
+      match e.splitOn "=" with
+      | [key, vals] => match key.splitOn "." with
+        | [ti, ci] =>
+          let t := d.tables.getD ti.toNat! ⟨"", 0, []⟩
+          let c := (t.columns.getD ci.toNat! (.committed "")).name
+          some (t.name, c, (vals.splitOn ",").map (fun v => Fp61.ofNat v.toNat!))
+        | _ => none
+      | _ => none)
+  fun tn cn j => match entries.find? (fun e => e.1 == tn && e.2.1 == cn) with
+    | some (_, _, vs) => vs.getD j (Fp61.ofNat 0)
+    | none => Fp61.ofNat 0
+
 end Dsig.Piop.PiopFs
