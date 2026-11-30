@@ -142,8 +142,8 @@ Sarvam layer was not run under ORAM (memory, below).
 
 **DPF-PIR row lookup** (`--pir-bench`), Sarvam's embedding shape `2^18 x 4096`, 2 lookups: rows exact, client MAC
 ok; select (keys, opening, two EvalFulls of `2^18` per lookup, binding check) 115-127 ms for the batch of two;
-1.6-2.6 KB online per custodian per lookup, and offline 0.1-1.7 KB per custodian per lookup (the dealer's keys are
-1.3 KB per lookup, the rest dealt values); the scan 1.6-1.8 s per lookup per evaluator (2.1 GMAC in the `i128` loop). The fetched
+1.6-2.6 KB online per custodian per lookup, and offline 0.2-3.3 KB per custodian per lookup (of which the dealer's keys
+are 1.3 KB per lookup; the rest is dealt material of the bits, products and range check); the scan 1.6-1.8 s per lookup per evaluator (2.1 GMAC in the `i128` loop). The fetched
 row is already authenticated, so the lookup needs none of the `d`-element reshare the cost model priced (32 KB).
 
 ## Accelerator costing (public spec sheets; per custodian; field shares as 8 int8 byte limbs per 61-bit word)
