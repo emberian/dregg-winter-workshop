@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
 """
-Executable verification and hardware roofline model for Gentry-Lee Matrix-FHE
-mapped onto AI-accelerator systolic INT8 matrix engines (TPU v5e, TPU v6e,
-NVIDIA H100 SXM, NVIDIA B200 SXM, and AMD RX 6750 XT).
+Executable checks and a cost model for Gentry-Lee Matrix-FHE mapped onto
+int8 matrix units (systolic arrays and packed-dot GPUs).
 
-Zero external dependencies (Python 3 standard library only).
+Every timing, throughput, bandwidth and GMAC/s/W figure this script prints is a
+cost model: one design priced on each device's published peak rates (TPU v5e,
+TPU v6e, NVIDIA H100 SXM, NVIDIA B200 SXM, AMD RX 6750 XT). None is a
+measurement, and the device rows are not a comparison between products. What is
+measured is the C127 ct x ct server pass on the RX 6750 XT and the CPU:
+notes/gpu-fhe-rx6750xt.md, validation/results/gpu_fhe_rx6750xt.json. The
+RX 6750 XT row here is the one to calibrate against that file. The algebraic
+checks and falsifiers below are exact and run in full.
 
-Verifies:
+Python 3 standard library.
+
+Checks:
   1. Exact algebraic correctness of Gentry-Lee EncryptInt + Tr_Z homomorphic
      matrix multiplication (via 8 Z_q GEMMs + preknown BAT W-axis DFT with zero
      Rader's FFT) + fused single-ModDown SwitchInt_big + DecryptInt mod t,
@@ -16,18 +24,19 @@ Verifies:
      splitting RLWE of degree 2n*phi(2^k) into phi(2^k) small RLWE instances of
      degree 2n.
   3. Algebraic inertia check for 61-bit Riesel prime p61 = 2^61 - 2^54 + 1:
-     ord_17(p61) = 16 (Phi_17 inert!), whereas ord_127(p61) = 1 (Phi_127 splits
-     into 126 slots!), plus sieve of 30/31-bit primes q = 17*r*2^16 + 1 where
+     ord_17(p61) = 16 (Phi_17 inert), whereas ord_127(p61) = 1 (Phi_127 splits
+     into 126 slots), plus sieve of 30/31-bit primes q = 17*r*2^16 + 1 where
      Phi_{4*256*17} splits completely and q mod 2^16 = 1.
   4. Exact runtime x runtime u8 x u8 -> i32 diagonal-grouped byte-limb GEMMs at
      full inner dimension n=256 (K=4 over 31-bit primes and K=8 over p61 with
-     zero-mul shift-subtract reduction 2^61 == 2^54 - 1), proving int32
+     zero-mul shift-subtract reduction 2^61 == 2^54 - 1), checking int32
      accumulator non-overflow (max <= 133,171,200 << 2^31 - 1).
   5. Fused on-chip vFHE verification (in-register quotient + remainder witness,
      BAT Freivalds check, and Gruen Mode-2 EinSumcheck with constructive tamper
      rejection).
-  6. Deterministic Big-T cycle, HBM/VMEM KSK traffic, HKS vs KLSS crossover,
-     sustained plaintext Gbps, and perf/W roofline models across 5 accelerators.
+  6. Cost model [Modeled]: Big-T cycles, HBM/VMEM KSK traffic, HKS vs KLSS
+     crossover, plaintext Gbps and GMAC/s/W of one design on 5 devices' peak
+     rates.
 """
 
 from __future__ import annotations
@@ -1417,7 +1426,7 @@ def verify_n256_systolic_and_vfhe() -> Dict[str, int]:
 
 
 # ============================================================================
-# 5. Deterministic Big-T & Hardware Roofline Models Across 5 Accelerators
+# 5. Cost model [Modeled]: Big-T & roofline of one design on 5 devices' peak rates
 # ============================================================================
 
 @dataclass(frozen=True)
@@ -1835,7 +1844,7 @@ def model_scheme_comparison_n256_tpu_v6e() -> List[Dict[str, object]]:
 
     return [
         {
-            "scheme": "1D Slot RLWE (JKLS18 + CROSS)",
+            "scheme": "1D Slot RLWE (JKLS18-style)",
             "mats_per_op": 1,
             "rotations": jkls_rotates,
             "ksk_size_gb": jkls_ksk_gb,
@@ -1917,7 +1926,7 @@ def main() -> int:
     print(
         f"[PASS] K=8 (n=256, p61 = 2^61 - 2^54 + 1) 0-mul VPU shift-subtract: random max = {s2['max_acc61_random']:,}, "
         f"adversarial 0xFF worst-case = {s2['wc_acc_k8']:,} (16.1x below INT32_MAX), "
-        f"measured shift-subtract passes = {s2['p61_passes']} (7 bits/pass!); "
+        f"counted shift-subtract passes = {s2['p61_passes']} (7 bits/pass); "
         "ord_17(p61)=16 inertia hazard & p=127 full splitting verified."
     )
     print(
@@ -1926,7 +1935,7 @@ def main() -> int:
     )
 
     print("\n" + "=" * 88)
-    print("SUITE 4.0: PARADIGM COMPARISON FOR ENCRYPTED 256x256 MATMUL ON 1 TPU v6e CHIP (L=5)")
+    print("SUITE 4.0 [Modeled]: ENCRYPTED 256x256 MATMUL UNDER 4 ENCODINGS, PRICED ON TPU v6e PEAK RATES (L=5)")
     print("=" * 88)
     for r in model_scheme_comparison_n256_tpu_v6e():
         print(
@@ -1981,16 +1990,18 @@ def main() -> int:
         print(
             f"  {row['regime']:<24} | HKS KSK={row['hks_ksk_mb']:>7.1f} MB ({row['hks_ntts']:>3} 3D-NTTs, "
             f"{row['hks_ntt_int8_gops']:>7.1f} INT8 GOPS) vs KLSS KSK={row['klss_ksk_mb']:>7.1f} MB "
-            f"({row['klss_ntts_total']:>3} 3D-NTTs, {row['klss_ntt_int8_gops']:>7.1f} INT8 GOPS) -> Winner: {row['winner_tpu']}"
+            f"({row['klss_ntts_total']:>3} 3D-NTTs, {row['klss_ntt_int8_gops']:>7.1f} INT8 GOPS) -> cheaper on the model: {row['winner_tpu']}"
         )
 
     print("\n" + "=" * 88)
-    print("SUITE 4B: 5-ACCELERATOR BIG-T ROOFLINE — UNBATCHED (B=1, M=1) VS HOISTED 4096^2 (B=32, M=16)")
+    print("SUITE 4B [Modeled]: ONE DESIGN PRICED ON 5 DEVICES' PEAK RATES - UNBATCHED (B=1, M=1) AND HOISTED 4096^2 (B=32, M=16)")
+    print("Cost model only; not measurements, not a comparison between products. Measured C127 pass:")
+    print("  notes/gpu-fhe-rx6750xt.md, validation/results/gpu_fhe_rx6750xt.json")
     print("=" * 88)
     for cfg in (cfg_v6e_b1, cfg_v6e_b32, cfg_v6e_4k, cfg_v5e_hoist, cfg_v6e_p61):
         print(f"\n>>> Workload: {cfg.label} (2*phi(p)={2*cfg.phi_p} matrices of {cfg.n}x{cfg.n} per block)")
         print(
-            f"  {'Accelerator':<18} | {'INT8 GOPS':>9} | {'VPU GOPS':>8} | {'HBM MB':>7} | "
+            f"  {'Device (model)':<18} | {'INT8 GOPS':>9} | {'VPU GOPS':>8} | {'HBM MB':>7} | "
             f"{'T_MXU us':>8} | {'T_VPU us':>8} | {'T_HBM us':>8} | {'Total us':>8} | "
             f"{'Bound':<5} | {'HBM GB/s':>8} | {'Pt Gbps':>7} | {'GMAC/s/W':>8}"
         )
@@ -2005,7 +2016,7 @@ def main() -> int:
             )
 
     print("\n" + "=" * 88)
-    print("SUITE 4C: FUSED ON-CHIP vFHE PROVER OVERHEAD ON TPU v6e (4096^2 BLOCK-HOISTED, B=32, M=16)")
+    print("SUITE 4C [Modeled]: FUSED ON-CHIP vFHE PROVER OVERHEAD, TPU v6e PEAK RATES (4096^2 BLOCK-HOISTED, B=32, M=16)")
     print("=" * 88)
     for row in model_vfhe_fusion_tpu_v6e(cfg_v6e_4k):
         print(
@@ -2013,7 +2024,8 @@ def main() -> int:
             f"Prove={row['prove_overhead_us']:>7.1f} us | Total={row['total_us']:>7.1f} us ({row['slowdown_x']:>5.2f}x)"
         )
 
-    print("\nALL ALGEBRAIC TESTS, SECURITY FALSIFIERS, AND ROOFLINE INVARIANTS PASSED.")
+    print("\nALL ALGEBRAIC TESTS, SECURITY FALSIFIERS, AND COST-MODEL INVARIANTS PASSED.")
+    print("Every timing above is [Modeled]. Measured: validation/results/gpu_fhe_rx6750xt.json.")
     return 0
 
 
