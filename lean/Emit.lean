@@ -27,8 +27,8 @@ would be written, otherwise the exit code is `1`.
 
 `buildArtifact_spec` and `buildPanArtifact_spec` prove that these are the objects the compiler's
 theorems are about, with every hypothesis of those theorems discharged, and that the honest
-witness satisfies the descriptor; `emitted_sound` and `emitted_pan_sound` say what a satisfying
-witness for the decoded bytes proves. Vectors the builders reject are reported and skipped. -/
+witness satisfies the descriptor; `emitted_sound` and `emitted_pan_sound_strong` say what a
+satisfying witness for the decoded bytes proves. Vectors the builders reject are reported and skipped. -/
 
 def fileName (name : String) : String :=
   name.map (fun ch => if ch.isAlphanum then ch else '_')

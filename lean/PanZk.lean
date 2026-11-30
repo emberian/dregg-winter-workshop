@@ -67,6 +67,11 @@ import PanZk.Zkvm.BinaryCompile
 import PanZk.Compile.PortMap
 import PanZk.Compile.PanCorrect
 import PanZk.Compile.PanTooth
+import PanZk.Pancake.CompileProof.SafeCheck
+import PanZk.Pancake.CompileProof.SafeExp
+import PanZk.Pancake.CompileProof.SafeProg
+import PanZk.Compile.PanSafe
+import PanZk.Compile.PanSafeTooth
 import PanZk.Pancake.CompileProof
 import PanZk.Compile.FragCheck
 import PanZk.Compile.ProcCheck

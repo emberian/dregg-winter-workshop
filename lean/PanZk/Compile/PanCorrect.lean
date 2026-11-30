@@ -31,7 +31,8 @@ and the returned word with the three completion flags.
 
 The hypothesis `res ≠ some .Error` of `pan_sound` is the one of `compile_prog_correct` and of
 upstream `pan_to_crep`: the translation is only correct for programs whose panLang run does not
-fail. The Lean port of panLang's evaluator returns an error for shared-memory operations
+fail. `pan_sound_strong` (`PanSafe.lean`) assumes neither the run nor that it does not fail, for
+programs that pass a static check. The Lean port of panLang's evaluator returns an error for shared-memory operations
 (`ShMemLoad`, `ShMemStore`), which it does not model, so a run that uses them never satisfies
 the hypothesis `Pan.evaluate … = .ok …` and is outside both theorems. -/
 
