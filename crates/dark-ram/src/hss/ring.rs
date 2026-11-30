@@ -24,7 +24,7 @@ pub const Q62B: u64 = 0x3fff_ffff_ffe8_0001;
 /// Small NTT primes (`2^16 | q - 1`) for the reduced-gap rounding experiments.
 pub const Q17: u64 = 65537;
 pub const Q30: u64 = 0x3ffc_0001;
-pub const Q42: u64 = 0x3ff_fffe_8000_1;
+pub const Q42: u64 = 0x3ff_ffe8_0001;
 
 /// An RNS basis `q = p * Delta` with negacyclic NTT tables for each limb.
 pub struct Rns {
@@ -45,6 +45,7 @@ impl Rns {
     pub fn new(n: usize, moduli: &[u64]) -> Self {
         assert!(moduli.len() == 2 || moduli.len() == 3, "q = p * Delta with Delta one or two limbs");
         for (i, &a) in moduli.iter().enumerate() {
+            assert!(is_prime_u64(a), "modulus {a} is not prime");
             assert!(a < (1u64 << 62) && (a - 1) % (2 * n as u64) == 0, "modulus {a} is not NTT-friendly at N={n}");
             for &b in &moduli[i + 1..] {
                 assert_ne!(a, b);
@@ -257,6 +258,35 @@ impl Rns {
     }
 }
 
+/// Deterministic Miller–Rabin for `u64` (the first twelve prime bases are exact below `3.3 * 10^24`).
+pub fn is_prime_u64(n: u64) -> bool {
+    const BASES: [u64; 12] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+    if n < 2 {
+        return false;
+    }
+    for &b in &BASES {
+        if n % b == 0 {
+            return n == b;
+        }
+    }
+    let s = (n - 1).trailing_zeros();
+    let d = (n - 1) >> s;
+    'base: for &a in &BASES {
+        let mut x = pow_mod(a, d, n);
+        if x == 1 || x == n - 1 {
+            continue;
+        }
+        for _ in 1..s {
+            x = ((x as u128 * x as u128) % n as u128) as u64;
+            if x == n - 1 {
+                continue 'base;
+            }
+        }
+        return false;
+    }
+    true
+}
+
 pub fn pow_mod(b: u64, mut e: u64, m: u64) -> u64 {
     let mut r = 1u128;
     let mut bb = (b % m) as u128;
@@ -437,6 +467,26 @@ mod tests {
         check_round(1 << 10, &[P61, Q62A, Q62B]);
         check_round(1 << 10, &[Q30, Q42]);
         check_round(1 << 10, &[P61, Q17]);
+    }
+
+    /// Every published modulus is prime and has the stated size (the 42-bit constant was once mistyped as a
+    /// 46-bit composite, which only surfaced as a panic deep in the NTT table setup).
+    #[test]
+    fn published_moduli_are_prime_with_stated_sizes() {
+        for (q, bits) in [(P61, 61), (Q62A, 62), (Q62B, 62), (Q17, 17), (Q30, 30), (Q42, 42)] {
+            assert!(is_prime_u64(q), "{q:#x} is not prime");
+            assert_eq!(64 - q.leading_zeros(), bits, "{q:#x} has the wrong size");
+            assert_eq!((q - 1) % (1 << 16), 0, "{q:#x} is not 1 mod 2^16");
+        }
+        assert!(!is_prime_u64(0x3fff_ffe8_0001));
+        assert!(!is_prime_u64(3215031751)); // strong pseudoprime to bases 2, 3, 5, 7
+    }
+
+    #[test]
+    #[should_panic(expected = "is not prime")]
+    fn rns_rejects_composite_modulus_up_front() {
+        // 1 mod 2^16 and composite (the mistyped constant): rejected by Rns::new itself.
+        let _ = Rns::new(1 << 10, &[P61, 0x3fff_ffe8_0001]);
     }
 
     #[test]
