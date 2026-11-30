@@ -963,7 +963,10 @@ fn bench_main(args: &[String]) -> Result<(), String> {
     let mut suite = Vec::new();
     let mut all_ok = true;
     if args.iter().any(|a| a == "--suite") {
-        let sd = shape(*ts.first().unwrap());
+        // The suite runs at the first (small) T, where the rsqrt admits row sums down to 2^-(18 - lw): use that floor, so
+        // the synthetic data's row sums never stop a run at the client's precondition before the deviation fires.
+        let mut sd = shape(*ts.first().unwrap());
+        sd.sum_min_log2 = sd.sum_min_log2.max(18u32.saturating_sub(sd.lw()));
         let fired = |r: &Run| r.custodians.iter().any(|c| c.contains("\"tamper_fired\":true"));
         for (class, who, what) in CLASSES {
             let strong = run(&sd, threads, Some((class, who)), None);
@@ -1000,9 +1003,9 @@ fn bench_main(args: &[String]) -> Result<(), String> {
         }
     }
     if args.iter().any(|a| a == "--suite") {
-        let (line, js, ok) = final_gate_class(threads, |who, weaken| {
-            run(&shape(*ts.first().unwrap()), threads, Some(("final_bit_dealer", who)), weaken).map(|r| (r.custodians, r.err_maxfree))
-        });
+        let mut sd = shape(*ts.first().unwrap());
+        sd.sum_min_log2 = sd.sum_min_log2.max(18u32.saturating_sub(sd.lw()));
+        let (line, js, ok) = final_gate_class(threads, |who, weaken| run(&sd, threads, Some(("final_bit_dealer", who)), weaken).map(|r| (r.custodians, r.err_maxfree)));
         println!("{line}");
         suite.push(js);
         all_ok &= ok;
