@@ -644,11 +644,12 @@ const TAIL: (&str, usize, usize, usize) = ("dark-fba/tail/v1", 2, 10, 0);
 /// running sum wraps), a 34-bit volume, and per order 63 parameters whose 39 note bits are bits,
 /// whose note top is below `2^25` (a 64-bit note) and whose public tick, shared by every order,
 /// is below `2^7`. The header state and digest limbs are canonical as field elements.
-fn batch_stmt_wf(orders: &[Vec<Fp>], volume: u64) -> bool {
-    let tick = orders.first().and_then(|v| v.get(ORDER.1 - 1)).copied();
+pub(crate) fn batch_stmt_wf<V: AsRef<[Fp]>>(orders: &[V], volume: u64) -> bool {
+    let tick = orders.first().and_then(|v| v.as_ref().get(ORDER.1 - 1)).copied();
     orders.len() < 1 << 18
         && volume < 1 << 34
         && orders.iter().all(|v| {
+            let v = v.as_ref();
             v.len() == ORDER.1
                 && v[22..61].iter().all(|b| b.value() <= 1)
                 && v[61].value() < 1 << 25
