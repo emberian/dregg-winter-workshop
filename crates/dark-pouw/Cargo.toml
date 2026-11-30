@@ -12,6 +12,9 @@ dark-nonlin = { path = "../dark-nonlin" }
 dark-pcg-custody = { path = "../dark-pcg-custody" }
 matrixmultiply = { version = "0.3", features = ["threading"] }
 
+[dev-dependencies]
+serde_json = "1"
+
 [[bin]]
 name = "stacked_cheater_binding"
 path = "src/bin/stacked_cheater_binding.rs"

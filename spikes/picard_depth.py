@@ -24,6 +24,13 @@ Modes:
 
 * `--mode converge`: the KV cache is exact. Per sweep `k`, every variant's greedy token is compared with the
   sequential one, with KL of the next-token distribution, trajectory error and fixed-point residual.
+* `--mode tokens`: Picard along the other axis, over the generated tokens (Jacobi decoding). A window of `n` guessed
+  tokens gets one full-depth causal pass against the exact cache; the longest prefix whose guesses equal the greedy
+  predictions is committed (always at least one token), so the output is exactly greedy. Guesses come from the
+  previous pass's predictions (`jacobi`) or, where the context contains the last two tokens earlier, from the tokens
+  that followed them there (`ngram`, falling back to the previous predictions). In the dark engine one pass costs
+  one full-depth round count whatever `n` is, so committed tokens per pass is the round reduction, at `n + 1`
+  token-forwards of compute per pass.
 * `--mode fixed`: every token uses exactly `K` sweeps and appends the K/V of its last sweep to its own cache, as a
   deployment would. Teacher-forced NLL and top-1 agreement on held-out text against the exact sequential pass, and
   greedy-generation agreement length against exact greedy decoding.
@@ -145,6 +152,26 @@ class Stack:
 
     def logits(self, h):
         return self.head(self.norm(h)).float()
+
+    def extend(self, ids, ck, cv):
+        """Causal pass of `ids` [T] after a cache of `S` positions (`ck[l]`, `cv[l]` [S, nkv, hd]).
+
+        Returns logits [T, V] and the new per-layer k, v [T, nkv, hd] (not appended)."""
+        T, S = ids.shape[0], ck[0].shape[0]
+        pos = torch.arange(S, S + T)
+        h = self.embed(ids).float()
+        mask = torch.cat([torch.zeros(T, S), torch.full((T, T), float("-inf")).triu(1)], 1)
+        ks, vs = [], []
+        for l in range(self.L):
+            lay = self.layers[l]
+            q, k, v = self.qkv(l, lay.input_layernorm(h), pos)
+            K, V = torch.cat([ck[l], k]), torch.cat([cv[l], v])
+            qg = q.view(T, self.nkv, self.g, self.hd)
+            p = torch.softmax(torch.einsum("tkgd,skd->kgts", qg, K) * lay.self_attn.scaling + mask, -1)
+            h = self.finish(l, h, torch.einsum("kgts,skd->tkgd", p, V).reshape(T, self.nh * self.hd))
+            ks.append(k)
+            vs.append(v)
+        return self.logits(h), ks, vs
 
     def c(self, l, y):
         A, b = self.coarse[l]
@@ -401,6 +428,73 @@ def converge(st, tok, args, report):
     report["converge"] = {"L": L, "kmax": kmax, "steps": len(per[var[0][0]]), "variants": summ, "raw": per}
 
 
+def tokens_mode(st, tok, args, report):
+    """Jacobi decoding over tokens: committed tokens per full-depth pass, exact greedy by construction."""
+    out = {}
+    refs = []
+    for prompt in PROMPTS[: args.prompts]:  # sequential greedy, the reference every window must reproduce
+        ids = torch.tensor(tok(prompt)["input_ids"])
+        lg2, ks2, vs2, _ = st.prefill(ids)
+        ck2, cv2 = [k.clone() for k in ks2], [v.clone() for v in vs2]
+        seq = [lg2[-1].argmax().item()]
+        while len(seq) < args.gen_tokens:
+            l1, k1, v1 = st.extend(torch.tensor([seq[-1]]), ck2, cv2)
+            for l in range(st.L):
+                ck2[l] = torch.cat([ck2[l], k1[l]])
+                cv2[l] = torch.cat([cv2[l], v1[l]])
+            seq.append(l1[-1].argmax().item())
+        refs.append(seq)
+    for n in [int(x) for x in args.windows_tok.split(",")]:
+        for guess in ("jacobi", "ngram"):
+            passes = committed = 0
+            per_prompt = []
+            for prompt, seq in zip(PROMPTS[: args.prompts], refs):
+                ids = torch.tensor(tok(prompt)["input_ids"])
+                lg, ks, vs, _ = st.prefill(ids)
+                ck, cv = [k.clone() for k in ks], [v.clone() for v in vs]
+                ctx = ids.tolist()
+                ctx.append(lg[-1].argmax().item())  # first generated token: one ordinary pass (the prefill)
+                gen, pp = 1, 1
+                pred = [ctx[-1]] * n  # previous pass's predictions for the window
+                ref = list(ctx)
+                while gen < args.gen_tokens:
+                    window = list(pred)
+                    if guess == "ngram":
+                        a, b = ctx[-2], ctx[-1]
+                        for j in range(len(ctx) - 3, -1, -1):
+                            if ctx[j] == a and ctx[j + 1] == b:
+                                cand = ctx[j + 2 : j + 2 + n]
+                                window = cand + window[len(cand):]
+                                break
+                    inp = torch.tensor([ctx[-1]] + window)
+                    lgw, kw, vw = st.extend(inp, ck, cv)
+                    g = lgw.argmax(-1).tolist()  # g[i]: greedy token after inp[: i + 1]
+                    acc = 1
+                    while acc <= n and window[acc - 1] == g[acc - 1]:
+                        acc += 1
+                    acc = min(acc, args.gen_tokens - gen)
+                    # Commit inp[0 .. acc - 1]'s K/V (the last committed token, plus accepted guesses) and g[0 .. acc - 1].
+                    for l in range(st.L):
+                        ck[l] = torch.cat([ck[l], kw[l][:acc]])
+                        cv[l] = torch.cat([cv[l], vw[l][:acc]])
+                    ctx.extend(g[:acc])
+                    gen += acc
+                    pp += 1
+                    pred = g[acc:] + [g[-1]] * acc
+                    pred = pred[:n]
+                if ctx[len(ids):] != seq:
+                    raise SystemExit(f"window {n} {guess}: parallel decoding diverged from sequential greedy")
+                passes += pp
+                committed += gen
+                per_prompt.append(gen / pp)
+            key = f"{guess}@n{n}"
+            out[key] = {"tokens_per_pass": committed / passes, "per_prompt": per_prompt, "passes": passes,
+                        "tokens": committed, "forwards_per_pass": n + 1}
+            print(f"{key:>12}: {committed / passes:.3f} tokens/pass over {committed} tokens (per prompt "
+                  + " ".join(f"{x:.2f}" for x in per_prompt) + ")", flush=True)
+    report["tokens"] = out
+
+
 def fixed(st, tok, args, report):
     """Teacher-forced NLL / top-1 at fixed K with self-written caches; then greedy-generation agreement."""
     var = variants(args.variants)
@@ -476,7 +570,9 @@ def fixed(st, tok, args, report):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
-    ap.add_argument("--mode", choices=["converge", "fixed"], required=True)
+    ap.add_argument("--mode", choices=["converge", "fixed", "tokens"], required=True)
+    ap.add_argument("--windows-tok", default="4,8,16")
+    ap.add_argument("--gen-tokens", type=int, default=64)
     ap.add_argument("--variants", default="jacobi:cold:0,jacobi:warm:0,prefix:cold:0,prefix:warm:0,prefix:shift:0,"
                     "prefix:cold:4,prefix:warm:4,jacobi:warm:4")
     ap.add_argument("--prompts", type=int, default=4)
@@ -503,7 +599,7 @@ def main():
     if any(p in args.variants for p in ("parareal", "coarse")):
         fit_coarse(st, tok, args.calib_tokens, args.ridge, report)
     t0 = time.time()
-    (converge if args.mode == "converge" else fixed)(st, tok, args, report)
+    {"converge": converge, "fixed": fixed, "tokens": tokens_mode}[args.mode](st, tok, args, report)
     report["seconds"] = time.time() - t0
     with open(args.json, "w") as f:
         json.dump(report, f)
