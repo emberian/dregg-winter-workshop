@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
 """
-Executable verification, hardware roofline model, and cryptographic falsifiers for:
-  Part 1: Cross-Pollinated Ozaki-II + Gaussian-Period Subring Gentry-Lee Matrix-FHE
-          on Single-Server AI Systolic Accelerators (TPU v6e / TPU v5e) & Custom ASICs.
+Executable checks, a cost model, and cryptographic falsifiers for:
+  Part 1: Ozaki-II + Gaussian-Period Subring Gentry-Lee Matrix-FHE on int8 matrix
+          units (priced on TPU v6e / TPU v5e peak rates), alongside a custom systolic ASIC
+          (modeled; the ASAP7 tile model is spikes/systolic_tile_wire_model.py).
   Part 2: Primary-Source Evaluation & Falsifiers for Frontier Algebraic/Complexity Results
           (F076, F107, F109, F130, F138, F177, F178, F378, F379).
 
-Zero external dependencies (Python 3 standard library only). Designed to execute in < 5 s.
+Tags: the algebraic checks and falsifiers are exact and run in full. Every timing,
+throughput and GMAC/s figure (Suite 3, and the ASIC row the notes carry) is
+[Modeled]: one design priced on published peak rates, not a measurement and not a
+comparison between products. The implemented C127 scheme is
+crates/dark-pouw/src/c127_ctct_lora.rs; its measured pass on the CPU and on an
+RX 6750 XT is notes/gpu-fhe-rx6750xt.md, validation/results/gpu_fhe_rx6750xt.json.
+
+Python 3 standard library. Designed to execute in < 5 s.
 
 Suites verified:
   Suite 1 — Gaussian-Period p61 Subring Gentry-Lee Matrix-FHE (C_127^(7), deg=18 & C_127^(3), deg=42):
@@ -22,7 +30,7 @@ Suites verified:
       Decrypt across all 36 integer matrix slots simultaneously, plus Crockett-Gentry-Kim-Lee-Lee (2026/956)
       auxiliary V-axis subring trace Tr_{M/Q}(a * b^*) = 127 <a, b> - 7 (sum a)(sum b).
 
-  Suite 2 — Ozaki Scheme II Coprime-Byte CRT vs Byte-Limb Schoolbook on TPU v6e 256x256 INT8 MXUs:
+  Suite 2 — Ozaki Scheme II Coprime-Byte CRT vs Byte-Limb Schoolbook on a 256x256 INT8 matrix unit:
     * Exact pairwise coprimality and dynamic-range proofs at full inner dimension n = 256:
       - m_8 = (256, 255, 253, 251, 247, 241, 239, 233): M_8 ~ 2^63.5752, bit-exact for all 28-bit RNS
         moduli q_i <= 327,654,485 (~2^28.29) in 8 INT8 GEMMs vs 16 schoolbook (2.00x fewer MXU calls),
@@ -31,14 +39,14 @@ Suites verified:
         full 61-bit p61 GEMMs in 17 INT8 GEMMs vs 64 schoolbook (3.76x fewer MXU calls), with symmetric
         int8 [-128, 127] max |i32| = 4,194,304 (512x headroom) and unsigned u8 max i32 = 16,646,400.
     * MXU-BAT Forward CRT-Mod + 16-Bit Fixed-Point Wrap k + MXU-BAT Mod-q Reconstruction:
-      eliminates 133-bit multiprecision VPU division starvation by executing CRT reduction via a preknown
+      keeps 133-bit multiprecision CRT off the vector unit by executing CRT reduction via a preknown
       s x K int8 matrix on the MXU and reconstructing mod p61 via an exact 8 x 18 uint8 BAT matrix + at
       most 3 Riesel shift-subtract passes (down from 12 passes in byte-limb schoolbook!).
 
-  Suite 3 — Subring Matrix Bootstrapping (2026/956 x 2026/811 x C_127^(7)) + Hoisted Compact-Shoup Roofline:
+  Suite 3 — Subring Matrix Bootstrapping (2026/956 x 2026/811 x C_127^(7)) + Hoisted Compact-Shoup Cost Model:
     * Quantifies 7x R_RLWE compression (64,512 -> 9,216), 49x R_aux compression (8,128,512 -> 165,888),
       6.68x online SHIP plaintext pool reduction (254 -> 38 plaintexts/slice in 2026/811), and 0 Rader FFTs.
-    * Deterministic TPU v6e Big-T roofline pricing encrypted 4096x4096 block matmul (H_hoist = 16..64)
+    * [Modeled] Big-T cost model on TPU v6e peak rates pricing encrypted 4096x4096 block matmul (H_hoist = 16..64)
       combining Ozaki-II MXU GEMMs (~55-95 us) with PRG seeded-a + NPUFHE Compact-Shoup Switch_big (~35-109 us).
 
   Suite 4 — Constructive Falsifier & Preconditioner Tests for F076 (Ultraflat Real Littlewood Polynomials):
@@ -1210,14 +1218,14 @@ def verify_ozaki_scheme_ii_and_bat_crt() -> Dict[str, float]:
 
 
 # ============================================================================
-# Suite 3: Subring Bootstrapping (2026/956 x 2026/811) & TPU v6e Roofline
+# Suite 3: Subring Bootstrapping (2026/956 x 2026/811) & cost model [Modeled] on TPU v6e peak rates
 # ============================================================================
 
 def model_crosspollinated_tpu_v6e() -> Dict[str, Dict[str, float]]:
     """
-    Deterministic Big-T roofline on TPU v6e Trillium (256x256 MXU, 1836 INT8 TOPS,
+    [Modeled] Big-T cost model on TPU v6e Trillium peak rates (256x256 MXU, 1836 INT8 TOPS,
     7.17 INT32 VPU TOPS, 14,336 GB/s XLU, 1638.5 GB/s HBM, 32 MiB VMEM, 175 W TDP),
-    comparing:
+    comparing our own configurations (not measurements):
       A. Baseline Full Phi_127(W) + 8x8=64 Byte-Limb Schoolbook + Uncompressed KSK
       B. Subring C_127^(7) (deg=18) + 8x8=64 Schoolbook + Uncompressed KSK
       C. Subring C_127^(7) (deg=18) + Ozaki-II (s=17, p61, L=2) + Seeded-a Switch_big (H=16, 4096^2)
@@ -1829,7 +1837,7 @@ def main() -> int:
     )
 
     print("\n" + "=" * 92)
-    print("SUITE 3: SUBRING BOOTSTRAPPING (2026/956 x 2026/811) & TPU v6e 4096^2 ROOFLINE")
+    print("SUITE 3: SUBRING BOOTSTRAPPING (2026/956 x 2026/811) & 4096^2 COST MODEL [Modeled, TPU v6e peak rates]")
     print("=" * 92)
     roof = model_crosspollinated_tpu_v6e()
     bm = roof["Boot_Metrics"]
@@ -1877,17 +1885,18 @@ def main() -> int:
         f"[PASS] F130 saving 1-theta = {aud['f130_saving']:.4e} (>10^-13); F109 kappa = 2^-182; "
         f"F107/F379 omega = 9/4 forces >= {int(aud['gates_lb_256']):,} nonscalar gates at n=256 "
         f"(Cohn-Umans TPP m >= {int(aud['cohn_umans_tpp_256']):,}) vs {int(aud['systolic_cycles_256'])} "
-        "2D systolic cycles on TPU v6e MXU."
+        "2D systolic cycles on a 256x256 array."
     )
     print(
         f"[PASS] F378 D.4.2 (eps=2^-17, r=64 -> active u_0>=1 requires log2(s) >= {int(aud['f378_min_log2_s']):,}); "
         f"F138 worst-case 2^{aud['f138_exp_256']:.2f} vs BCJ avg-case 2^{aud['bcj_exp_256']:.2f} at n=256; "
-        f"WhirPcs61 beats expander PCS by {aud['pcs_ratio_expander_over_whir']:.1f}x."
+        f"[Modeled] PCS proof size, expander PCS / WhirPcs61 = {aud['pcs_ratio_expander_over_whir']:.1f}x."
     )
 
     elapsed = time.perf_counter() - t0
     assert elapsed < 5.0, f"Runtime {elapsed:.2f}s exceeded 5.0s budget"
-    print(f"\nALL 5 SUITES PASSED BIT-EXACT IN {elapsed:.2f} s.")
+    print(f"\nALL 5 SUITES PASSED IN {elapsed:.2f} s (algebra bit-exact; Suite 3 timings [Modeled]).")
+    print("Measured C127 pass: validation/results/gpu_fhe_rx6750xt.json.")
     return 0
 
 
