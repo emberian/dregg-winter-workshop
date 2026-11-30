@@ -16,7 +16,7 @@
 //! `F = (1 + b) [ (1 + rho_c) h(x_lo) P_l1(x) D'_rho(x, b) + (rho_c bw + alpha wb)(x_m) P_mvars(x) M'(x, b)
 //!   + (kappa_a eq(rho_a01, x01) R_a(x0, x1) + alpha kappa_c eq(rho_c01, x01) R_c(x0, x1)) P_2(x) ]`
 //!
-//! over `n = mvars + mask_pad` variables `x` and the blinding variable `b` (last). Here
+//! over `n = max(mvars, MIN_TABLE_VARS - 1)` variables `x` and the blinding variable `b` (last). Here
 //! `P_s(x) = prod_{s <= j < n} (1 + x_j)`. `D'` and `M'` are the committed tables: the real
 //! table, a padding region, and a uniform blinding half at `b = 1`. Every variable a term does not
 //! read carries the weight `1 + x`, and in characteristic 2 summing such a variable keeps its zero
@@ -33,8 +33,13 @@
 //! (the lanes `zk_bitpcs` reveals, `Dsig.Crypto.ZkBitPcs.lanes_blinding_bijection`). The `R`
 //! values are the third coordinate of each last layer's triple, uniform with the revealed children
 //! when `r_1 != rho_1` (`Dsig.Crypto.BitzZkGkr.layer_triple_bijective`). Prover and verifier
-//! refuse `r_1 = rho_a1` or `r_1 = rho_c1` (probability `2 / 2^320`). The composition is
-//! `Dsig.Crypto.BitzZkLeaf.leaf_zk_simulator`.
+//! refuse `r_1 = rho_a1`, `r_1 = rho_c1`, and `r_b` in `{0, 1}` (probability `4 / 2^320`).
+//!
+//! `Dsig.Crypto.BitzZkLeaf.leaf_zk_simulator` composes the lanes and the transcript at fixed
+//! coins. It assumes the honest prover (`hcons`: the round polynomials are consistent with the
+//! public claim and with a final value that is a function of the lanes), and it holds the two
+//! `R` values fixed. Joining it with the GKR triples' theorem is part of the end-to-end statement,
+//! not of this one.
 //!
 //! The caller must discharge three things: the two table claims (hiding openings, one per table),
 //! the two `R` values and the mask queries (the mask bank). Without them the leaf is not sound.
@@ -54,13 +59,19 @@ use super::{
 use crate::bitz_gkr::{ZkLeafClaim, lde_mask_eval};
 use dsig_field::fp::P;
 
-/// Smallest committed table: 6 lane variables, the span condition's 9, and the blinding variable.
-pub const MIN_TABLE_VARS: usize = LANE_VARS + MIN_SPAN_VARS + 1;
+/// Smallest committed table: 6 lane variables, 10 span variables, and the blinding variable.
+/// `zk_bitpcs` accepts 9 span variables (`MIN_SPAN_VARS`); with 10, the honest prover's refusal
+/// probability is below `2^-127` (Lemma S, `crate::bitz_zk` §7). Hiding does not depend on it:
+/// the opening checks the span at the actual point. A table opened by `zk_bitpcs` on its own
+/// oracle needs 18 variables (room for that oracle's pads). In a shared oracle 17 suffice.
+pub const MIN_TABLE_VARS: usize = LANE_VARS + MIN_SPAN_VARS + 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZkLeafError {
     Shape,
-    /// The final point's coordinate 1 equals a GKR leaf point's coordinate 1.
+    /// The final point's coordinate 1 equals a GKR leaf point's coordinate 1, or its blinding
+    /// coordinate `r_b` is 0 or 1 (at 0 the tables are not blinded, at 1 the final value does not
+    /// read the opened values).
     Coincident,
     Sumcheck,
     /// The final value does not match the four opened values.
@@ -108,7 +119,8 @@ impl LeafShape {
 }
 
 /// A committed table: `words` (`2^real_vars` bits) in the zero slice, zeros in the padding
-/// region, and uniform bits in the blinding half.
+/// region, and uniform bits in the blinding half. `rng` must be a cryptographic generator seeded
+/// with fresh secret entropy: the blinding half is what hides the table's evaluations.
 pub fn blinded_table(words: &[u64], real_vars: usize, pad: usize, rng: &mut XofRng) -> Vec<u64> {
     assert_eq!(words.len() * 64, 1 << real_vars);
     let half = 1usize << (real_vars + pad - 6);
@@ -146,9 +158,19 @@ pub struct LeafClaims {
     pub mask_queries: MaskQueries,
 }
 
-fn absorb_shape(shape: &LeafShape, t: &mut BinTranscript) {
+/// Bind the shape and both GKR leaf claims before `alpha`, so the batched claim is fixed by
+/// what the GKRs proved and not chosen after `alpha`.
+fn absorb_claims(shape: &LeafShape, hat: &ZkLeafClaim, corr: &ZkLeafClaim, t: &mut BinTranscript) {
     let d = [shape.log_n, shape.l1, shape.mvars, shape.data_pad, shape.mask_pad].map(|x| x as u8);
     t.absorb(b"bitz-zk-leaf/shape", &d);
+    for c in [hat, corr] {
+        t.absorb_ext(b"bitz-zk-leaf/point", &c.point);
+        t.absorb_ext(b"bitz-zk-leaf/value-kappa", &[c.value, c.kappa]);
+    }
+}
+
+fn shape_ok(params: &BitzParams, shape: &LeafShape, hat: &ZkLeafClaim, corr: &ZkLeafClaim) -> bool {
+    hat.point.len() == params.l1_vars + 1 + K_VARS + params.l2_vars && corr.point.len() == shape.mvars + K_VARS
 }
 
 fn claim_of(alpha: BinExt, hat: &ZkLeafClaim, corr: &ZkLeafClaim) -> BinExt {
@@ -268,7 +290,8 @@ fn points(params: &BitzParams, shape: &LeafShape, hat: &ZkLeafClaim, r: &[BinExt
 
 fn coincident(params: &BitzParams, hat: &ZkLeafClaim, corr: &ZkLeafClaim, r: &[BinExt]) -> bool {
     let (hp, cp) = (split_hat_point(params, &hat.point), split_corr_point(params, &corr.point));
-    r[1] == hp.i[1] || r[1] == cp.t[1]
+    let rb = r[r.len() - 1];
+    r[1] == hp.i[1] || r[1] == cp.t[1] || rb == BinExt::ZERO || rb == BinExt::ONE
 }
 
 /// Prove the leaf claims of the two zero-knowledge GKRs. The transcript must already hold both
@@ -282,10 +305,13 @@ pub(super) fn prove_leaf(
     t: &mut BinTranscript,
 ) -> Result<(ZkLeafProof, LeafClaims), ZkLeafError> {
     let shape = LeafShape::new(params);
-    if w.data.len() * 64 != 1 << shape.data_vars() || w.mask.len() * 64 != 1 << shape.mask_vars() {
+    if !shape_ok(params, &shape, hat, corr)
+        || w.data.len() * 64 != 1 << shape.data_vars()
+        || w.mask.len() * 64 != 1 << shape.mask_vars()
+    {
         return Err(ZkLeafError::Shape);
     }
-    absorb_shape(&shape, t);
+    absorb_claims(&shape, hat, corr, t);
     let alpha = t.challenge_ext();
     let claim = claim_of(alpha, hat, corr);
     let mut oracle = PairSum(tables(params, public, &shape, hat, corr, alpha, w));
@@ -314,12 +340,10 @@ pub(super) fn verify_leaf(
     t: &mut BinTranscript,
 ) -> Result<LeafClaims, ZkLeafError> {
     let shape = LeafShape::new(params);
-    let hat_len = params.l1_vars + 1 + K_VARS + params.l2_vars;
-    let corr_len = shape.mvars + K_VARS;
-    if hat.point.len() != hat_len || corr.point.len() != corr_len {
+    if !shape_ok(params, &shape, hat, corr) {
         return Err(ZkLeafError::Shape);
     }
-    absorb_shape(&shape, t);
+    absorb_claims(&shape, hat, corr, t);
     let alpha = t.challenge_ext();
     let claim = claim_of(alpha, hat, corr);
     let (r, f_final, mask_queries) =
@@ -460,7 +484,9 @@ mod tests {
             *w = w.rotate_left(7) ^ 0x9e37_79b9_7f4a_7c15;
         }
         let mhalf = s.mask.len() / 2;
-        for w in &mut s.mask[mhalf..] {
+        let mreal = 1usize << (s.params.mask_vars() - 6);
+        assert!(mreal < mhalf, "the mask table has a padding region at log_n 13");
+        for w in &mut s.mask[mreal..] {
             *w = !*w;
         }
         run(&s, |_| ()).unwrap();
@@ -491,12 +517,57 @@ mod tests {
         let hp = split_hat_point(&s.params, &s.hat_claim.point);
         let cp = split_corr_point(&s.params, &s.corr_claim.point);
         let n = LeafShape::new(&s.params).n + 1;
-        let mut r = vec![BinExt::ONE; n];
+        let mut r = vec![BinExt::ONE + BinExt::ONE.mul_gf64(dsig_binfield::GF2_64(2)); n];
         assert!(!coincident(&s.params, &s.hat_claim, &s.corr_claim, &r));
+        r[n - 1] = BinExt::ONE;
+        assert!(coincident(&s.params, &s.hat_claim, &s.corr_claim, &r));
+        r[n - 1] = BinExt::ZERO;
+        assert!(coincident(&s.params, &s.hat_claim, &s.corr_claim, &r));
+        r[n - 1] = r[0];
         r[1] = hp.i[1];
         assert!(coincident(&s.params, &s.hat_claim, &s.corr_claim, &r));
         r[1] = cp.t[1];
         assert!(coincident(&s.params, &s.hat_claim, &s.corr_claim, &r));
+    }
+
+    /// An adaptive prover that picks both GKR leaf values after `alpha`, keeping their batched
+    /// combination under that `alpha`, would pass a leaf that did not bind them. Binding them
+    /// before `alpha` changes `alpha`, and the proof fails.
+    #[test]
+    fn tooth_leaf_claims_chosen_after_alpha_are_rejected() {
+        let s = setup(13, 15, None);
+        let shape = LeafShape::new(&s.params);
+        let mut tp = s.t.clone();
+        let (proof, _) = prove_leaf(&s.params, &s.public, &s.hat_claim, &s.corr_claim, &witness(&s), &mut tp).unwrap();
+        // The alpha of a verifier that absorbs only the shape.
+        let mut t_old = s.t.clone();
+        let d = [shape.log_n, shape.l1, shape.mvars, shape.data_pad, shape.mask_pad].map(|x| x as u8);
+        t_old.absorb(b"bitz-zk-leaf/shape", &d);
+        let alpha_old = t_old.challenge_ext();
+        let delta = BinExt::ONE + BinExt::ONE.mul_gf64(dsig_binfield::GF2_64(7));
+        let mut hat = s.hat_claim.clone();
+        let mut corr = s.corr_claim.clone();
+        hat.value += delta;
+        corr.value += delta * alpha_old.inverse();
+        assert_eq!(claim_of(alpha_old, &hat, &corr), claim_of(alpha_old, &s.hat_claim, &s.corr_claim));
+        let r = verify_leaf(&s.params, &s.public, &hat, &corr, &proof, &mut s.t.clone());
+        assert_eq!(r.unwrap_err(), ZkLeafError::Final);
+    }
+
+    #[test]
+    fn short_gkr_points_are_refused_by_both_sides() {
+        let s = setup(13, 17, None);
+        let mut hat = s.hat_claim.clone();
+        hat.point.pop();
+        let mut tp = s.t.clone();
+        let e = prove_leaf(&s.params, &s.public, &hat, &s.corr_claim, &witness(&s), &mut tp).unwrap_err();
+        assert_eq!(e, ZkLeafError::Shape);
+        let mut tp = s.t.clone();
+        let (proof, _) = prove_leaf(&s.params, &s.public, &s.hat_claim, &s.corr_claim, &witness(&s), &mut tp).unwrap();
+        let mut corr = s.corr_claim.clone();
+        corr.point.pop();
+        let e = verify_leaf(&s.params, &s.public, &s.hat_claim, &corr, &proof, &mut s.t.clone()).unwrap_err();
+        assert_eq!(e, ZkLeafError::Shape);
     }
 
     /// Prover and verifier time of the structured leaf sumcheck. Run with
