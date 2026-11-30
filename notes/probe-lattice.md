@@ -40,18 +40,20 @@ shipped protocol by more than 10% with `delta_0 < 1.0043`.
 `compress/size_model.py` (166.8 and 145.0 KiB, the latter printed there as 144.9). The baseline
 below is the shipped protocol with the final `z` packed at its actual width, which is what
 `labrador.rs` sends (`final_width`); for `X^64 + 1` the model gives 160.5 KiB, exactly what
-`bench_lab_rings` measures. The commitments sent for a round's input blocks are priced at the
+`bench_lab_rings` measures. Run at the round counts the code uses, the model gives every
+measured `bench_lab_rings` row to within 1 KiB (`X^64 + 1`: 160.5 and 115.2; `Phi_71`: 147.1
+against 146.2 measured, and 192.9). The commitments sent for a round's input blocks are priced at the
 rank that binds that round's fold output (at least 12). A 256-coordinate JL projection (1.5 KiB)
 is charged per intermediate tail round. "Slack" multiplies the norm Module-SIS must bind in the
 tail, standing in for the knowledge extractor's loss there, which nobody has computed:
 
 | ring, LaBRADOR witness | variant | slack | rounds | ranks | final witness | `delta_0` | KiB |
 |---|---|---|---|---|---|---|---|
-| `X^64 + 1`, 6444 rings | shipped (baseline) | | 4 | 12 | 202 x 22 bits | 1.0023 | 160.5 |
+| `X^64 + 1`, 6444 rings | shipped (baseline) | | 4 | 12 | 202 x 22 bits | 1.0024 | 160.5 |
 | | R = 2, l_inf | 1 | 4 | 12, 12, 12, 18 | 101 x 38 | 1.0045 | 167.2 |
 | | R = 2, l2 | 1 | 3 | 12 | 202 x 29 | 1.0039 | **141.6** |
 | | R = 2, l2 | 2^4 | 3 | 12, 12, 14 | 202 x 29 | 1.0033 | 145.4 |
-| | R = 2, l2 | 2^8 | 3 | 12, 12, 17 | 202 x 29 | 1.0027 | 151.2 |
+| | R = 2, l2 | 2^8 | 3 | 12, 12, 17 | 202 x 29 | 1.0028 | 151.2 |
 | | R = 3, l2 | 1 | 3 | 12, 12, 16 | 101 x 36 | 1.0042 | 133.4 |
 | | R = 3, l2 | 2^8 | 3 | 12, 17, 22 | 101 x 36 | 1.0031 | 154.4 |
 | `Phi_71`, 2425 rings | shipped (baseline) | | 4 | 12 | 240 x 24 bits | 1.0026 | 132.7 |
@@ -59,6 +61,14 @@ tail, standing in for the knowledge extractor's loss there, which nobody has com
 | | R = 2, l2 | 2^8 | 3 | 12, 12, 17 | 180 x 32 | 1.0029 | 121.1 |
 | | R = 3, l2 | 1 | 3 | 12, 12, 16 | 90 x 39 | 1.0044 | 101.8 |
 | | R = 3, l2 | 2^8 | 3 | 13, 17, 23 | 90 x 39 | 1.0030 | 122.2 |
+
+**A cheaper finding on the way: `lab.rs` stops too late.** Its `STOP_WIDTH = 128` takes 2425
+rings through six rounds (block widths 809, 540, 360, 240, 160, 107): 146.2 KiB measured. A
+recursing `Phi_71` round costs 40 rings (21.4 KB) and removes a third of the final witness, about
+`70 * bw` bytes at 24 bits a coefficient, so it pays only while `bw > 305`. Stopping at 240 (four
+rounds) gives 132.7 KiB in the model, 13.5 KiB less with no protocol change: `STOP_WIDTH` about
+300, as `labrador.rs`'s own `LAB_STOP_WIDTH = 309` comment already works out for `X^64 + 1`. The
+`Phi_71` baseline in the table is that four-round optimum, not the six rounds the code runs.
 
 Against the baseline, `R = 2` with an exact l2 bound saves 18.9 KiB (11.8%) over `X^64 + 1` and
 19.4 KiB (14.6%) over `Phi_71`, both under `delta_0 < 1.0043`. `R = 3` saves more (17%, 23%) but
@@ -73,7 +83,7 @@ and `lanes * (2a - 2)` cross terms: 66 rings of 488 bytes (31.4 KiB) over `X^64 
 or four of them to bring the witness down to a few hundred rings. The proposal's "~18 KiB of Gram
 matrices and JL guards" is also off: a JL projection is 256 integers, 1.5 KiB. And the
 constant-term identity cannot certify the final norm here anyway: at `R = 2`,
-`||z||_2^2 = 2^64.6 > p61`, so `ct(z sigma_{-1}(z))` wraps mod `q`. The final `z` is sent in the
+`||z||_2^2 = 2^64.8 > p61`, so `ct(z sigma_{-1}(z))` wraps mod `q`. The final `z` is sent in the
 clear, though, so the verifier computes its l2 norm over the integers and needs no identity. The
 penultimate `z` (`||z||_2^2 ~ 2^50`) does fit under `q / 2`.
 
