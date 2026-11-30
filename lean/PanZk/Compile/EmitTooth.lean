@@ -2,12 +2,15 @@ import PanZk.Compile.Tooth
 
 /-! # A descriptor-tamper tooth for `emitted_sound`
 
-`emitted_sound` (`Artifact.lean`) has two conclusions about a decoded descriptor `d`: that it is
-the compiled one, `d = compileDescriptor (layoutOf base sIn) p`, and that every witness
-satisfying `d` for a statement gives the crepLang run. The second is `compile_sound` once the
-first holds. This file shows that the first carries weight: a descriptor that differs from the
-compiled one only by missing its two public-row gates accepts the honest witness for every claimed
-final state, including a false one.
+`emitted_sound` (`Artifact.lean`) says that a descriptor `d` decoded from the bytes of a built
+artifact is the compiled one, `d = compileDescriptor (layoutOf base sIn) p`, and that every
+witness satisfying `d` for a statement gives the crepLang run. It proves the second from the
+first, through `recognized_sound` and `compile_sound`, which speak only of `compileDescriptor`.
+This file shows that the soundness conclusion does not hold for descriptors in general: one that
+differs from the compiled descriptor only by missing its two public-row gates accepts the honest
+witness for every claimed final state, including a false one. A verifier that accepted any
+descriptor, rather than the bytes whose pin matches the compiled one, would therefore accept false
+claims. The theorems here are about `Sat` alone; they do not mention bytes, decoding or pins.
 
 * `exprReads`, `Reads`: the column names a descriptor's gates, pulls, buses and bounds evaluate.
 * `sat_pub_congr`: `Sat d pub w` depends on `pub` only at the columns `d` reads.
@@ -285,7 +288,8 @@ theorem sat_mono (d d' : CanonicalDescriptor) (pub : PublicAssign d) (w : Witnes
 
 /-! ## The mutant -/
 
-/-- Whether a gate reads a public column of the word table, `plo` or `phi`. -/
+/-- Whether a gate reads a column named `plo` or `phi`, in whatever table it is evaluated. In a
+compiled descriptor these are the public columns of the word table `w`. -/
 def readsPub (g : EmitPolyGate) : Bool := exprReads "plo" g.expr || exprReads "phi" g.expr
 
 /-- The descriptor with every gate that reads `plo` or `phi` removed. On a compiled descriptor
@@ -335,7 +339,9 @@ theorem regionStatement_off_pub {a b : Nat} (r : Region a b) (ins : Fin a → Na
 
 /-- **The mutant accepts every claim.** Without its public-row gates, the compiled descriptor of
 any well-formed statement within the row bound is satisfied by the honest witness of the input
-`sIn` together with any claimed final state `sOut`. -/
+`sIn` together with any claimed final state `sOut`. The hypotheses are those of
+`compile_complete`: `p` well formed for `L`, its loop bounds words (`BoundsWord`), and its row
+count within `2 ^ 24`; no crepLang run is assumed. -/
 theorem dropPubGates_accepts_any (L : Layout) (p : FStmt) (hwf : p.WF L) (hb : p.BoundsWord)
     (hfit : compileCost L p ≤ 2 ^ 24) (sIn sOut : MSt) :
     Sat (dropPubGates (compileDescriptor L p)) (statementOf L p sIn sOut)
@@ -350,12 +356,14 @@ theorem dropPubGates_accepts_any (L : Layout) (p : FStmt) (hwf : p.WF L) (hb : p
   have h2 : c ≠ "phi" := by rintro rfl; rw [hphi] at hc; exact absurd hc (by decide)
   exact regionStatement_off_pub _ _ _ _ c h1 h2 tbl row
 
-/-- **Tooth.** A decoded descriptor that is not the compiled one can accept a false claim: the
-compiled descriptor of `x0 := 5` without its two public-row gates is satisfied by the honest
-witness for the statement that the run from `x0 = 0` ends in `x0 = 6`, which no witness satisfies
-for the compiled descriptor itself (`tooth_wrong_final_value_unsat`). So the conclusion
-`d = compileDescriptor …` of `emitted_sound`, which the loader's pin check enforces on the bytes,
-is load-bearing: `compile_sound` alone says nothing about a descriptor it was not given. -/
+/-- **Tooth.** A descriptor that is not the compiled one can accept a false claim: the compiled
+descriptor of `x0 := 5` without its two public-row gates is satisfied by the honest witness for
+the statement that the run from `x0 = 0` ends in `x0 = 6`, which no witness satisfies for the
+compiled descriptor itself (`tooth_wrong_final_value_unsat`). Both conjuncts are about the same
+statement; only the descriptor differs. So the soundness conclusion of `emitted_sound` rests on
+its conclusion `d = compileDescriptor …`, which the loader's pin check is there to enforce on the
+bytes it is given: a descriptor that passed for the compiled one without being it would break
+soundness. -/
 #tooth tooth_emitted_descriptor_tamper :
     Sat (dropPubGates (compileDescriptor toothLayout setFive))
         (statementOf toothLayout setFive (stateWith 0 0) (stateWith 6 0))
