@@ -208,32 +208,47 @@ fn dif_blocks<T: NttValue>(values: &mut [T], len: usize, w_len: Fp) {
 /// block is finished by its own NTT (in parallel across blocks when there are enough).
 pub fn encode<T: NttValue>(coeffs: &[T], log_domain: usize) -> Vec<T> {
     let n = 1usize << log_domain;
-    let fit = coeffs.len().max(1).next_power_of_two().trailing_zeros() as usize;
-    let s = log_domain - fit.min(log_domain);
-    let block = n >> s;
-    let w = Fp::two_adic_generator(log_domain);
+    let (block, s) = encode_blocks(coeffs.len(), log_domain);
     let mut v = vec![T::default(); n];
-    let fill = |b: usize, blk: &mut [T], parallel: bool| {
-        let shift = w.pow(bit_reverse(b, s) as u64);
-        let mut g = Fp::ONE;
-        for (o, c) in blk.iter_mut().zip(coeffs) {
-            *o = *c * g;
-            g *= shift;
-        }
-        ntt_dif_with(blk, parallel);
-    };
     if 1 << s >= par::threads() {
         for_each_block_mut(&mut v, block, block, |off, part| {
             for (k, blk) in part.chunks_mut(block).enumerate() {
-                fill(off / block + k, blk, false);
+                fill_block(coeffs, log_domain, s, off / block + k, blk, false);
             }
         });
     } else {
         for (b, blk) in v.chunks_mut(block).enumerate() {
-            fill(b, blk, true);
+            fill_block(coeffs, log_domain, s, b, blk, true);
         }
     }
     v
+}
+
+/// `(block, s)`: [`encode`] computes its output as `2^s` independent blocks of `block` cells,
+/// block `b` being cells `[b block, (b + 1) block)`.
+pub fn encode_blocks(len: usize, log_domain: usize) -> (usize, usize) {
+    let fit = len.max(1).next_power_of_two().trailing_zeros() as usize;
+    let s = log_domain - fit.min(log_domain);
+    ((1usize << log_domain) >> s, s)
+}
+
+/// Block `b` of [`encode`]`(coeffs, log_domain)`, computed alone.
+pub fn encode_block<T: NttValue>(coeffs: &[T], log_domain: usize, b: usize) -> Vec<T> {
+    let (block, s) = encode_blocks(coeffs.len(), log_domain);
+    assert!(b < 1 << s);
+    let mut blk = vec![T::default(); block];
+    fill_block(coeffs, log_domain, s, b, &mut blk, true);
+    blk
+}
+
+fn fill_block<T: NttValue>(coeffs: &[T], log_domain: usize, s: usize, b: usize, blk: &mut [T], parallel: bool) {
+    let shift = Fp::two_adic_generator(log_domain).pow(bit_reverse(b, s) as u64);
+    let mut g = Fp::ONE;
+    for (o, c) in blk.iter_mut().zip(coeffs) {
+        *o = *c * g;
+        g *= shift;
+    }
+    ntt_dif_with(blk, parallel);
 }
 
 /// Leaves of a bit-reversed codeword: leaf `j` lists `c(w^j zeta^s)` for `s < 2^k`. In
@@ -258,6 +273,7 @@ pub fn to_fibers<T: Copy + Default + Send + Sync>(code_br: &[T], k: usize) -> Ve
 /// so the codeword is permuted by swaps and no second codeword is allocated.
 pub fn into_fibers<T: Copy + Send + Sync>(mut code_br: Vec<T>, k: usize) -> Vec<T> {
     let log_domain = code_br.len().trailing_zeros() as usize;
+    assert!(code_br.len().is_power_of_two() && k <= log_domain, "a codeword of 2^log_domain cells in fibers of 2^k, k <= log_domain");
     let width = 1 << k;
     for_each_block_mut(&mut code_br, width, width * 256, |_, chunk| {
         for leaf in chunk.chunks_exact_mut(width) {
@@ -352,6 +368,14 @@ mod tests {
         let fib = to_fibers(&code, 3);
         for k in [1, 3, 5, 8] {
             assert_eq!(into_fibers(code.clone(), k), to_fibers(&code, k), "k = {k}");
+        }
+        // `encode` is its blocks side by side, for codes that fill one block and several.
+        for (len, log) in [(64usize, 8usize), (64, 6), (40, 9), (1, 4)] {
+            let c = &coeffs[..len];
+            let (block, s) = encode_blocks(len, log);
+            let blocks: Vec<Fp> = (0..1 << s).flat_map(|b| encode_block(c, log, b)).collect();
+            assert_eq!(blocks, encode(c, log), "len {len}, log_domain {log}");
+            assert_eq!(block << s, 1 << log);
         }
         let r: Vec<Ext5> = (0..3).map(|_| rng.ext5()).collect();
         let rm = mono_table(&r, 8);
