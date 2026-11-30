@@ -1,10 +1,12 @@
-# Compiled Hardware Benchmarks, Synthesizable `p61` RTL, and Yosys/Verilator Verification
+# Compiled Kernel Benchmarks, Synthesizable `p61` RTL, and Yosys/Verilator Verification
 
 This report documents the empirical silicon synthesis, cycle-accurate Verilator differential cosimulation, and compiled Rust benchmarks (`x86_64` Intel Core `i9-12900`) backing the routing-first hardware and continual encrypted custody claims in [`notes/routing-first-asic-fpga-architecture.md`](./routing-first-asic-fpga-architecture.md) and [`notes/crosspollinated-dark-matrix-hss-vfhe.md`](./crosspollinated-dark-matrix-hss-vfhe.md).
 
-Tags (as in the README): *measured* = a number in a result file under `validation/results/`; *reported* = a local run whose output is not archived; *modeled* = output of a cost model; *external* = a number from outside this repository. Status of the review gates: [`gate-closure-audit.md`](./gate-closure-audit.md).
+Tags (as in the README): *measured* = a number in a result file under `validation/results/`, named at the table; *reported* = a local run whose output is not archived; *modeled* = output of a cost model; *external* = a number from outside this repository. Status of the review gates: [`gate-closure-audit.md`](./gate-closure-audit.md).
 
-All source artifacts are standalone and zero-external-dependency:
+Where each part stands: Part 1 (RTL) is *measured*: the Verilator, Yosys, fanout and guard-tooth logs are archived in `validation/results/`. Parts 2 and 3 (the `benches/` crate) are *reported*: `bench_hfhss` prints its tables and no output file is archived. Target: `bench_hfhss` writes a JSON result file into `validation/results/`, and the next run of these kernels is compared against the figures below as our own earlier version.
+
+Source artifacts:
 - **Synthesizable RTL & Verification (`rtl/`)**:
   - `rtl/p61_wire_reducer.v` — 122-bit multiplier-free constant-time wire-concatenation / suffix-sum reducer modulo $p_{61} = 2^{61} - 2^{54} + 1$.
   - `rtl/p61_systolic_pe.v` — 3-stage pipelined nearest-neighbor Processing Element (`3x4` balanced unsigned partial-product decomposition $\to$ `12` `DSP48E2` slices, `p61_wire_reducer`, 68-bit lazy guard-band accumulator with live 7-bit MAC guard counter `mac_guard_cnt_q` and `ovf == 127` hardware saturation pre-fold).
@@ -20,7 +22,7 @@ All source artifacts are standalone and zero-external-dependency:
 
 ### 1.1 Verilator `-Wall` Lint & Differential Cosimulation (`rtl/tb_p61_pe.cpp`)
 
-Compiled under `Verilator 5.054` with `-Wall` (**0 warnings** across `p61_wire_reducer.v`, `p61_systolic_pe.v`, and `p61_systolic_tile_4x4.v`) and executed on both `aarch64` and `x86_64` (`i9-12900`) against `__uint128_t` `(x % P61)`:
+Compiled under `Verilator 5.054` with `-Wall` (**0 warnings** across `p61_wire_reducer.v`, `p61_systolic_pe.v`, and `p61_systolic_tile_4x4.v`) and executed against `__uint128_t` `(x % P61)`. *Measured*: `validation/results/tb_p61_pe.log` (`aarch64`, lint and build commands, the result line); the `x86_64` (`i9-12900`) run is *reported*.
 
 | Verification Target | Test Vector Coverage | Reference Oracle | Mismatches |
 | :--- | :--- | :--- | :---: |
@@ -30,31 +32,31 @@ Compiled under `Verilator 5.054` with `-Wall` (**0 warnings** across `p61_wire_r
 
 ### 1.2 Yosys `0.70` Generic & Xilinx Virtex UltraScale+ (`xcup` / AWS F2 `VU47P`) Synthesis
 
-Measured directly from `yosys -s rtl/synth_check.ys` (`synth` generic gate mapping + `synth_xilinx -family xcup` mapping to Virtex UltraScale+ primitives, synthesized):
+*Measured*: `validation/results/rtl_synth_check.log`, the full output of `yosys -s rtl/synth_check.ys` (`synth` generic gate mapping + `synth_xilinx -family xcup` mapping to Virtex UltraScale+ primitives; exit status 0, every `select -assert-*` in the script passed). The 640-PE row is *modeled* from the tile row:
 
 | Module *(synthesized)* | Word `$mul` in Reducer | `xcup` `DSP48E2` Count | `xcup` `FDRE` Flip-Flops | `xcup` `CARRY4` Chains | `xcup` LUT2..LUT6 (+ INV) | `xcup` Est. Logic Cells (LCs) | Generic Gate / Cell Count (`synth`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `p61_wire_reducer` (`122b -> 61b`) | **0** *(asserted)* | **0** *(asserted)* | **0** | 96 | 333 (+ 61 INV) | **219** | **1,526** gates |
-| `p61_systolic_pe` (`1` PE, incl. reducer & 7b guard counter) | **0** | **12** *(asserted)* | **889** | 226 | 1,338 (+ 171 INV) | **~997** | 28,455 cells (if DSP-less) |
+| `p61_systolic_pe` (`1` PE, incl. reducer & 7b guard counter) | **0** | **12** *(asserted)* | **889** | 226 | 1,338 (+ 171 INV) | **1,000** | 28,455 cells (if DSP-less) |
 | `p61_systolic_tile_4x4` (`16` PEs) | **0** | **192** *(asserted)* | **14,224** | 3,616 | 21,376 (+ 2,736 INV) | **15,952** | Hierarchical `16 x PE` |
 | **Modeled `640`-PE Array (`40` `4x4` tiles on 1 `VU47P`)** | **0** | **7,680 (`85.1%` of `9,024`)** | **568,960 (`21.8%` of `2.61M`)** | 144,640 | 855,040 (`65.6%` raw LUTs) | **638,080 (`48.9%` of `1.30M`)** | Fits 1 `VU47P` w/ `>51%` LC slack *(modeled)* |
 
 ### 1.3 Pre-P&R Architectural Wire & Routing Invariant Audit (`p61_systolic_tile_4x4`)
 
-Extracted programmatically from the Yosys RTLIL netlist of `p61_systolic_tile_4x4`:
+Extracted from the Yosys netlist of `p61_systolic_tile_4x4`. *Measured*: `validation/results/rtl_synth_check.log` (DSP, latch and multiplier assertions, port bits), `validation/results/rtl_tile_fanout.log` (net-bit fanout of the un-flattened tile, with the script that computes it), `validation/results/rtl_guard_tooth.log` (`rtl/check_guard_tooth.sh`):
 
 | Pre-P&R Invariant | Rejection Threshold | Synthesized `p61_systolic_tile_4x4` Value | Status |
 | :--- | :--- | :--- | :---: |
 | Reducer word/DSP multipliers (`t:$mul`, `t:DSP48E2`) | `== 0` | **`0` `$mul`, `0` `DSP48E2`** (`d_even` and `d_odd` are wire concatenations; suffix sums + 65b fold use `219` LCs) | **PASS** |
 | PE DSP inference (`t:DSP48E2` per PE) | `== 12` (`21/20/20 x 16/15/15/15`) | **`12` `DSP48E2`s / PE**, **`192` `DSP48E2`s / `4x4` tile** (`0` overflow into LUT multipliers) | **PASS** |
-| Hardware 68-bit MAC guard enforcement | Live counter + saturation fold | **7-bit `mac_guard_cnt_q` (`7` `FDRE`s/PE) + `ovf == 127` pre-fold** verified at `K = 512` max norm | **PASS** |
-| Inter-PE data-net fanout (`max_fanout`) | `<= 16` | **`1`** across all `6,654` internal mesh wire bits (strictly point-to-point N$\to$S and W$\to$E) | **PASS** |
+| Hardware 68-bit MAC guard enforcement | Live counter + saturation fold | **7-bit `mac_guard_cnt_q` (`7` `FDRE`s/PE) + `ovf == 127` pre-fold**, cosim clean at `K = 512` max norm. Tooth: disabling the pre-fold (`nosat`) fails the cosim. Disabling the counter fold (`nocnt`) still passes, because the pre-fold alone keeps the 68-bit accumulator wrap-free, so the counter fold has no tooth of its own. Target: a vector that the counter fold alone must catch | **PASS** (pre-fold toothed) |
+| Inter-PE data-net fanout (`max_fanout`) | `<= 16` | **`1`** across all `2,328` inter-PE mesh bits (strictly point-to-point N$\to$S and W$\to$E); the only fanout-16 bits are `clk` and `rst_n` | **PASS** |
 | Tile boundary I/O perimeter | $O(M)$ perimeter | **`1,798` bits** (`778` in + `1,020` out; tile perimeter scales linearly with side $M$) | **PASS** |
 | Level-sensitive latches (`$_DLATCH_*`, `LDCE`) | `== 0` (`set_max_time_borrow 0.0`) | **`0` latches** (`889` edge-triggered `FDRE` registers per PE) | **PASS** |
 
 ---
 
-## 2. Part 2: Compiled Rust Hardware Benchmarks (`benches/` on `x86_64` `i9-12900`)
+## 2. Part 2: Compiled Rust Kernel Benchmarks (`benches/` on `x86_64` `i9-12900`, *reported*)
 
 All benchmarks run deterministic bit-exactness and tamper-rejection assertions (`[Self-Test 1/3] PASS`, `[Self-Test 2/3] PASS`, `[Self-Test 3/3] PASS`) prior to timing on Linux `x86_64` (`Intel Core i9-12900`, AVX2 `vpmovzxbw` + `vpmaddwd`, `16 GiB` cgroup, `22` hardware threads).
 
@@ -68,9 +70,9 @@ All benchmarks run deterministic bit-exactness and tamper-rejection assertions (
 | Montgomery Quintic Extension (`Mont64Ext5`, `X^5 - X - 5`) | `43.513 ns` (`0.023 Gops/s`) | `70.265 ns` (`0.014 Gops/s`) | `1.00x` |
 | **`B61Ext5` (15-mul Karatsuba + 0-mul `X^5 = X + 5` fold)** | **`16.723 ns` (`0.060 Gops/s`)** | **`26.779 ns` (`0.037 Gops/s`)** | **`2.60x – 2.62x` faster** |
 
-### 2.2 Kernel Bench 2 — Single-Server Matrix-FHE Shootout (`256x256` Modular GEMM vs `N = 8192` NTT)
+### 2.2 Kernel Bench 2 — Matrix-FHE Kernels on One Host (`256x256` Modular GEMM against an `N = 8192` NTT)
 
-Evaluated on a single `256x256` matrix (`16,777,216` modular MACs) and across a **36-matrix Gentry–Lee `C_{127}^{(7)}` Gaussian-period subring trace block** (`2,359,296` entries = `37.75 Mbit` at 16-bit plaintext precision; `603,979,776` modular MACs), using the exact Lean-certified 17-modulus coprime-byte list `OZAKI_M17 = [256, 255, 253, 251, 247, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181]`:
+Evaluated on a single `256x256` matrix (`16,777,216` modular MACs) and across a **36-matrix Gentry–Lee `C_{127}^{(7)}` Gaussian-period subring trace block** (`2,359,296` entries = `37.75 Mbit` at 16-bit plaintext precision; `603,979,776` modular MACs), using the 17-modulus coprime-byte list `OZAKI_M17 = [256, 255, 253, 251, 247, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181]` (`benches/src/lib.rs`; the self-test checks it equals the list certified by `ozaki_crt8_and_crt17_injective` in `lean/Hfhss/CarryRoundingAndFolding.lean`). All rows are our own kernels on the same host; the NTT row is the alternative the GEMM rows are compared against. The device version of this comparison (the C127 tensor GEMM, int8 against native words, *measured*) is in [`gpu-fhe-rx6750xt.md`](./gpu-fhe-rx6750xt.md):
 
 | Kernel (`36 x 256x256` `C_{127}^{(7)}` Block, *reported*) | `1`-Mat `1T` | `36`-Mat `1T` | `36`-Mat `22T` | `GMAC/s` (`22T`) | Plaintext `Gbps` | Speedup vs `N=8192` NTT (`22T`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -82,24 +84,25 @@ Evaluated on a single `256x256` matrix (`16,777,216` modular MACs) and across a 
 
 ---
 
-## 3. System Bench 3 — Honest Semi-Honest 3-Custodian `Qwen3.5-0.8B` (`16 x 128 x 128`) `Dark-GDN` Step
+## 3. System Bench 3 — Semi-Honest 3-Custodian `Qwen3.5-0.8B` (`16 x 128 x 128`) `Dark-GDN` Step (*reported*)
 
 Implements and verifies bit-exact semi-honest 3-custodian execution over **`q = 2^{27} * p_{61}`** (`~88` bits) with **strict separation between client encryption keys and per-custodian shares** (zero cleartext reconstruction inside protocol execution, fresh non-reused correlations across all `16` heads):
 1. **Odd-Conductor `C_{127}^{(7)}` Subring `TM-HSS` (`deg_W = 18`, `n_Y = 256`, `N_sec = 4,608`, `gcd(512, 127) = 1`)**: Benchmarks both the **Slot-CRT `L_0` kernel** and the **Period-Basis `c18` Coset W-Convolution + `tr_c127_pair` Galois-Trace kernel** (`0` NTTs), alongside **apples-to-apples 1D Reversed-Column `M1`** (`N = 32,768` 3-prime NTT), executing **both** encrypted `⊛` contractions (`p_t = S_{t-1}^T k_t` and `y_t = S_t^T q_t`).
 2. **Zero-Oracle Rounding, Riesel-Slice Share Lift & Beaver Dual-Share Update**: Executes `4,096` `Damgård et al. 2026/1058` `Po2 -> F_{p61}` carry roundings, `2,048` zero-oracle 3-party Riesel-61 7-bit top-slice share lifts (`[u_t]_{p61} -> [u_t]_q`), and zero-leakage rank-1 Beaver outer-product updates of `⟨s(Y, η) · S_t^T⟩_q` (`128 x 4,608` per head in `TM-HSS`; `32,768`-ring Beaver in `M1`).
 3. **`T = 64` Epoch Reverse-Time Adjoint (`p_t` + `y_t`) + Bound 17-Round `B61Ext5` Sumcheck**: Verifies both `p_t` and `y_t` (rejecting adaptive mid-epoch `p_t` lies `Falsifier P1`) and binds `final_f, final_g` to multilinear evaluations, reporting both the custodian/verifier kernels as run and the modeled outer `WhirPcs61 + D1b LogUp` public-ZK layer:
 
-| Pipeline Stage (`Qwen3.5-0.8B`, `16 x 128 x 128`, `q = 2^27 * p61`) | Tag | `i9-12900` `1T` | `i9-12900` `16T` | Ratio to the external `66.5 s` (`16T`, cross-machine) |
-| :--- | :---: | :---: | :---: | :---: |
-| `dark_gdn_continual` single-server RLWE prototype (Apple M2 Max, not in this repository, not re-measured) | *external* | `66,504.11 ms/step` | — | `1.0x` |
-| Pure Local `TM-HSS` Contraction (`p_t + y_t`, 1 custodian, Slot-CRT `L_0`) | *reported* | — | **`14.871 ms/step`** | — |
-| Pure Local `TM-HSS` Contraction (`p_t + y_t`, 1 custodian, **Period `c18 + tr_c127_pair`**) | *reported* | — | **`10.429 ms/step`** *(W-conv `14.776 ms`)* | — |
-| 3-Party `dkop27` Rounding (`4,096` coords) + Riesel-Slice Lift (`2,048` coords) | *reported* | **`0.034 ms` + `0.006 ms`** | — | — |
-| **Full 3-Custodian `C_{127}^{(7)}` `TM-HSS` Step (`p_t` + Lift + Beaver `128x4608` + `y_t`)** | *reported* | **`939.864 ms/step`** | **`258.359 ms/step`** *(3-proc IPC: **`95.08 ms`**)* | **`257.4x`** *(`700x` IPC)* |
-| Full Apples-to-Apples 3-Custodian `M1` (`N = 32,768` 3-Prime NTT + Lift + Beaver) | *reported* | `7,408.751 ms/step` | `1,203.457 ms/step` *(`4.7x` slower)* | `55.3x` |
-| `T = 64` Epoch `B61Ext5` Sumcheck Prover (`131,072` constraints, total / amortized) | *reported* | `23.788 ms` / **`0.3717 ms`** | `23.788 ms` / **`0.3717 ms`** | — |
-| `T = 64` Reverse-Time Adjoint (`p_t + y_t`) + Bound Sumcheck Verifier (total / amortized) | *reported* | `47.047 ms` / `0.7351 ms` | `6.454 ms` / **`0.1008 ms`** | — |
-| **End-to-End In-Process `TM-HSS` + Adjoint + Sumcheck** | *reported* | **`940.970 ms/step`** | **`258.832 ms/step`** | **`256.9x`** |
-| **End-to-End `TM-HSS` + Full `Symphony` Ajtai + `WhirPcs61` + `D1b` LogUp (`T = 64` / `256`)** | *reported + modeled PCS* | — | **`276.937 ms` / `263.812 ms`** | **`240.1x` / `252.1x`** |
+The comparison inside this table is between our own two constructions on the same host: `TM-HSS` over `C_{127}^{(7)}` against the reversed-column `M1` readout. An earlier single-server RLWE prototype, `dark_gdn_continual` (`66,504.11 ms/step` on an Apple M2 Max, *external*: not in this repository, not re-run), is a different machine and is not used as a baseline here.
 
-*(Note: In the dedicated 3-OS-process `validation/` cluster where each worker runs in its own address space and thread pool, 3-custodian `C_{127}^{(7)}` `Dark-GDN` achieves **`95.084 ms/step` p50** (`pubk`, 16T) and **`119.080 ms/step` p50** (`shk` dual-shared `(k_sh, u_sh)`, 22T); see [`notes/scaling-and-custody-validation.md`](./scaling-and-custody-validation.md).)*
+| Pipeline Stage (`Qwen3.5-0.8B`, `16 x 128 x 128`, `q = 2^27 * p61`) | Tag | `i9-12900` `1T` | `i9-12900` `16T` |
+| :--- | :---: | :---: | :---: |
+| Pure Local `TM-HSS` Contraction (`p_t + y_t`, 1 custodian, Slot-CRT `L_0`) | *reported* | — | **`14.871 ms/step`** |
+| Pure Local `TM-HSS` Contraction (`p_t + y_t`, 1 custodian, **Period `c18 + tr_c127_pair`**) | *reported* | — | **`10.429 ms/step`** *(W-conv `14.776 ms`)* |
+| 3-Party `dkop27` Rounding (`4,096` coords) + Riesel-Slice Lift (`2,048` coords) | *reported* | **`0.034 ms` + `0.006 ms`** | — |
+| **Full 3-Custodian `C_{127}^{(7)}` `TM-HSS` Step (`p_t` + Lift + Beaver `128x4608` + `y_t`)** | *reported* | **`939.864 ms/step`** | **`258.359 ms/step`** *(3-proc IPC: **`95.08 ms`**)* |
+| Full Apples-to-Apples 3-Custodian `M1` (`N = 32,768` 3-Prime NTT + Lift + Beaver) | *reported* | `7,408.751 ms/step` | `1,203.457 ms/step` *(`4.7x` slower)* |
+| `T = 64` Epoch `B61Ext5` Sumcheck Prover (`131,072` constraints, total / amortized) | *reported* | `23.788 ms` / **`0.3717 ms`** | `23.788 ms` / **`0.3717 ms`** |
+| `T = 64` Reverse-Time Adjoint (`p_t + y_t`) + Bound Sumcheck Verifier (total / amortized) | *reported* | `47.047 ms` / `0.7351 ms` | `6.454 ms` / **`0.1008 ms`** |
+| **End-to-End In-Process `TM-HSS` + Adjoint + Sumcheck** | *reported* | **`940.970 ms/step`** | **`258.832 ms/step`** |
+| **End-to-End `TM-HSS` + Full `Symphony` Ajtai + `WhirPcs61` + `D1b` LogUp (`T = 64` / `256`)** | *reported + modeled PCS* | — | **`276.937 ms` / `263.812 ms`** |
+
+*(Note, reported: in the dedicated 3-OS-process `validation/` cluster where each worker runs in its own address space and thread pool, 3-custodian `C_{127}^{(7)}` `Dark-GDN` achieves **`95.084 ms/step` p50** (`pubk`, 16T) and **`119.080 ms/step` p50** (`shk` dual-shared `(k_sh, u_sh)`, 22T); see [`notes/scaling-and-custody-validation.md`](./scaling-and-custody-validation.md). Target: archive that run's result file under `validation/results/` so these figures become measured.)*
