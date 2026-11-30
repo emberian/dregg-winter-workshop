@@ -22,7 +22,7 @@ use dark_pouw::lpn_mask::{
     miner_product, reconstruct, share_input, LpnCustodian, LpnParams, LpnPublic, LpnSettleKey, LpnWeightHint, P31,
 };
 use dark_pouw::par::{num_threads, par_map, set_num_threads};
-use dark_pouw::xof::{Digest, SeedSource};
+use dark_pouw::xof::SeedSource;
 use hfhss_benches::qwen35_bridge::SafetensorsShard;
 use hfhss_benches::P61;
 use std::path::PathBuf;
@@ -169,8 +169,7 @@ fn run_lpn(w: &IntWeight, s: &LpnSetup, x: &[i8], t: usize, st: &mut Stages) -> 
     }
     st.add("offline_3custodians", ms(t0));
     st.add("offline_max_custodian", off_max);
-    let in_seed: Digest = SeedSource::OsEntropy.draw(b"lpn-bench/input");
-    let xs = share_input(x, &in_seed);
+    let xs = share_input(x, &SeedSource::OsEntropy);
     let t1 = Instant::now();
     let mut msgs = Vec::new();
     let mut corr = Vec::new();
@@ -181,7 +180,7 @@ fn run_lpn(w: &IntWeight, s: &LpnSetup, x: &[i8], t: usize, st: &mut Stages) -> 
     }
     st.add("online_mask_3custodians", ms(t1));
     let t2 = Instant::now();
-    let y = miner_product([&msgs[0], &msgs[1], &msgs[2]], t, w);
+    let y = miner_product([&msgs[0].data, &msgs[1].data, &msgs[2].data], t, w);
     st.add("online_miner_gemm", ms(t2));
     let t3 = Instant::now();
     let settled = s.key.settle([&msgs[0], &msgs[1], &msgs[2]], y, t).map_err(|e| format!("lpn settlement rejected an honest product: {e:?}"))?;
@@ -203,6 +202,7 @@ fn main() -> Result<(), String> {
     let ts: Vec<usize> = arg("--t").unwrap_or_else(|| "1,4,16,48".into()).split(',').map(|s| s.trim().parse().unwrap()).collect();
     let lq: u32 = arg("--lq").map(|s| s.parse().unwrap()).unwrap_or(12);
     let reps: usize = arg("--reps").map(|s| s.parse().unwrap()).unwrap_or(3);
+    assert!(reps >= 1, "--reps must be at least 1");
     if let Some(n) = arg("--threads") {
         set_num_threads(n.parse().unwrap());
     }
