@@ -11,6 +11,8 @@ accepts and the real one rejects, both checked by kernel evaluation of `checkSat
 | `nfa` | `nfa v1` automaton | word ∉ L(A) | `compileNfaAbsenceDescriptor_sound` | `tooth_nfa_missing_close_forges_absence` |
 | `datalog` | `.dl` program (Soufflé subset) | goal ∈ least model of the program over the public EDB (`Dsig.Datalog.Positive.Derives`) | `Dsig.Emit.Datalog.Sound.compileDatalogDescriptor_sound` | `tooth_datalog_drop_lt`, `tooth_datalog_drop_act` |
 | `farkas` | dimensions | the public integer system `A x ≤ b` is infeasible | `Dsig.Emit.Certs.FarkasSound.compileFarkasDescriptor_sound` (`FarkasSpec.sound` for every accepted spec) | `tooth_farkas_drop_y_range` |
+| `stratified` | `.dl` with `!negation`, `.circuit domain N` | goal ∈ perfect model of the stratified program over the public EDB (`Dsig.Datalog.Strat.perfectModel`) | `Dsig.Emit.Strat.Sound.compileStratDescriptor_sound` | `tooth_strat_misstratified`, `tooth_strat_drop_close`, `tooth_strat_drop_need`, `tooth_strat_drop_lt`, `tooth_strat_drop_edbok` |
+| `policy` | agent policy (`allow if` / `deny if`) | the request is a public fact, some allow rule fires, no deny rule fires (in the perfect model) | `Dsig.Policy.AgentPolicySound.compilePolicy_sound` | `tooth_policy_shape` and the stratified teeth |
 
 Not yet programmable (see *Open* below): LRAT, register automata, ATL/tropical and parity.
 
@@ -104,6 +106,102 @@ are LogUp pulls into the same table at a strictly smaller range-checked rank.
 and committed column of the Rust builder with the Lean emitter's canonical witness
 (`buildDatalogWitness`, written to `tests/kat/<name>.kat.txt`).
 
+## `policy`: an agent tool-call guardrail
+
+`tool.policy` (this is `crates/dsig-certs/tests/kat/policy_tool.policy`):
+
+```
+policy v1
+domain 4
+name assistant 1
+name auditor 2
+name read_file 1
+name send_email 2
+name payroll 3
+name ops 1
+request call(agent, tool, resource)
+input grant(agent, tool)
+input member(agent, team)
+input team_grant(team, tool)
+input sensitive(resource)
+input approved(agent, resource)
+input quarantined(agent)
+derive can(a, t) if grant(a, t)
+derive can(a, t) if member(a, g), team_grant(g, t)
+allow if can(agent, tool)
+deny if sensitive(resource), !approved(agent, resource)
+deny if quarantined(agent)
+```
+
+The request's field names (`agent`, `tool`, `resource`) denote the request inside `allow` and
+`deny` bodies; other identifiers are rule variables or named constants. Deny overrides allow. The
+file compiles to stratified Datalog (`allowed`, `denied` and
+`permitted(f…) :- call(f…), allowed(f…), !denied(f…)`), and from there to the `stratified`
+descriptor.
+
+```
+$ dsig-emit policy tool.policy tool.dsig.cbor
+tool.dsig.cbor  cbor_bytes=10218  cbor_pin=4ca64503…1972  manifest_pin=ea2eee49…a3a7
+```
+
+**Prove, verify, tamper** (`crates/dsig-certs/tests/stratified.rs`):
+
+```rust
+let c = StratCircuit::load(load_user(&bytes, &cbor_pin)?, &manifest, &manifest_pin)?;
+let p = c.program();
+let k = |n: &str| p.constant(n).unwrap();
+let edb = vec![
+    p.fact("call", &[k("assistant"), k("read_file"), k("payroll")])?,
+    p.fact("member", &[k("assistant"), k("ops")])?,
+    p.fact("team_grant", &[k("ops"), k("read_file")])?,
+    p.fact("sensitive", &[k("payroll")])?,
+    p.fact("approved", &[k("assistant"), k("payroll")])?,
+];
+let goal = p.fact("permitted", &[k("assistant"), k("read_file"), k("payroll")])?;
+let proof = c.prove(&edb, &goal, &mut XofRng::from_os()?)?;
+c.verify(&edb, &goal, &proof)?;
+```
+
+The same proof fails without `approved(assistant, payroll)` (the sensitive-resource deny fires),
+with `quarantined(assistant)` added, and for `send_email`. The builder refuses those requests
+outright. The public facts and the request are public; which rule allowed the call, and the
+derived `can` facts, stay private.
+
+**What the theorem says.** For a policy `parsePolicy` accepts (`PolicySpec.ok`), a satisfying
+assignment whose public goal is `permitted(x)` certifies, in the perfect model over the public
+facts: `request(x)` is a public fact; some allow rule fires for `x`; no deny rule fires for `x`.
+
+```lean
+theorem compilePolicy_sound (s : PolicySpec) (hok : s.ok = true) (pub w)
+    (h : Sat (compileStratDescriptor s.strat.circuit) pub w) {xs} (hxs : xs ∈ tuples domain k)
+    (hgoal : goalFact s.strat.circuit pub = (s.permitted, padTo width xs)) :
+    (s.req, x) ∈ edbFacts … ∧ (∃ allow instance with head allowed(x) firing) ∧
+      (∀ d, s.denied = some d → ¬ ∃ deny instance with head denied(x) firing)
+```
+
+## `stratified`: Datalog with negation
+
+`.dl` as for `datalog`, with negated body atoms and a finite domain:
+
+```
+.decl request(user: number, action: number)
+.decl blocked(user: number)
+…
+.circuit domain 4
+deny(u, a) :- request(u, a), blocked(u).
+allow(u, a) :- request(u, a), role(u, r), grants(r, a), !deny(u, a).
+```
+
+`dsig-emit stratified SPEC OUT` writes `OUT` and `OUT.slprog` and prints both pins. Every head
+variable and negated variable must be bound by a positive atom; `_` inside a negation, a cycle
+through negation, and constants outside the domain are rejected. The circuit commits one model bit
+per fact of the Herbrand base and checks closure (every firing ground instance's head is in the
+model) and well-founded support (every non-EDB fact has a firing instance whose positive premises
+have smaller ranks); `compileStratDescriptor_sound` shows the committed model is then the perfect
+model. EDB facts must belong to relations no rule defines (`h_edbok`). Cost: one row per fact of
+the Herbrand base and one per ground instance, so the domain and the variable counts must stay
+small (each table at most `2^24` rows; the parser counts before enumerating).
+
 ## `farkas`: infeasibility of a linear system
 
 `dims.farkas`:
@@ -156,13 +254,16 @@ runs in Rust and is not verified: the theorem is about the NFA that was compiled
 
 ## Open
 
-* **Negation in Datalog.** Only positive programs are accepted. Negating an EDB relation
-  (semipositive Datalog) needs an in-circuit non-membership proof against the public EDB;
-  negating an IDB relation (general stratified negation) needs a completeness certificate for
-  the lower stratum's model. Neither exists yet, and the parser rejects `!`.
+* **Infinite domains for negation.** `stratified` and `policy` ground over a declared domain
+  `[0, N)`; values outside it cannot be named. For safe programs this is the standard perfect
+  model on that Herbrand universe, but there is no theorem yet that it agrees with the perfect
+  model over all naturals when the domain contains the active domain. The positive `datalog`
+  kind has no domain limit.
 * **Builder cost.** The Rust datalog builder's rule matching is `O(|facts of a relation|^body)`
   per rule per round; the Lean canonical witness counts multiplicities in `O(T²)` and is only
   meant for fixtures and KATs.
+* **The legacy policy surface** (`Dsig.Policy.SurfaceRoundtrip`, four propositional commands) is
+  not compiled through `policy`; it keeps its own descriptor.
 * **LRAT**, **register automata**: Lean checkers exist (`Dsig.CertCheckers.checkLratUnsat`,
   `Dsig.Automata.checkRegAutRun`) but no descriptor generator or soundness-through-`Sat` theorem.
 * **ATL/tropical, parity**: in progress in another lane. `compileTropicalDualDescriptor` is
