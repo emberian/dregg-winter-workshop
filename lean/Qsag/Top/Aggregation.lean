@@ -55,6 +55,7 @@ public import Qsag.Coding.AboveJohnsonWhir
 public import Qsag.Coding.Beep
 public import Qsag.Coding.BeepReedSolomon
 public import Qsag.Coding.RateHalfJohnson
+public import Qsag.Protocol.Aggregation.ZkHemV2RateHalfJohnson
 public import Qsag.Coding.Cwyz26
 public import Qsag.Protocol.Aggregation.Cwyz26EqualDegreeAndMultiFold
 public import Qsag.Protocol.Aggregation.CorduroyAndHemAirCompleteness
