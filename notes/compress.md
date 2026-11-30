@@ -241,7 +241,7 @@ the final norm by roughly `2^40` and the rank with it. That is a redesign of the
 is on hold, and it would buy a factor of six on the turn, not a 64 KiB proof.
 
 **The floor is the opening.** The model in the next section puts one Akita / LaBRADOR opening over
-the 61-bit modulus at about 114 KiB even with a field ring and outer commitments. That is a model
+the 61-bit modulus at about 126 KiB even with a field ring and outer commitments. That is a model
 of this protocol's shape, and an upper estimate of it, not a lower bound on every lattice opening;
 what makes 64 KiB out of reach in this shape is that every ring element is 534 bytes and each
 round sends tens of them. A proof under 64 KiB therefore needs an outer layer over a
@@ -301,7 +301,7 @@ coefficients in `{+-1, +-2}` (`|C| = C(70, w) 4^w`, `||c||_1 <= 2 w`):
 | use | degree of the check | `w` | `log2 abs(C)` | error per check |
 |---|---|---|---|---|
 | Akita tier folds | 1 | 32 | 130.2 | `2^-130.2` |
-| LaBRADOR fold, arity 4 | 6 | 34 | 134.6 | `2^-132.0` |
+| LaBRADOR fold, arity 3 | 4 | 34 | 134.6 | `2^-132.6` |
 
 One lane everywhere: the three tier fold lanes, the three LaBRADOR linear lanes and the per-slot
 weakness all go. Today the LaBRADOR link is `2^-58.4` per round.
@@ -318,17 +318,22 @@ inside the LaBRADOR input bound), two digits cover the honest bounds `2^21` (lea
 |---|---|---|---|---|---|
 | folded leaf `w` (under `A2`), 2 digits | `2^21.0` | `2^23.0` | `2^30.1` | 9 | 26 |
 | folded `z1` (under `A1`), 2 digits | `2^22.0` | `2^23.0` | `2^30.4` | 9 | 17 |
-| LaBRADOR final, arity 4 | | `2^33.3` | `2^40.5` | 15 | 10 |
-| LaBRADOR final, arity 2 | | `2^19.1` | `2^26.3` | 7 | |
+| LaBRADOR final, arity 3, two base-`2^15` digits | | `2^28.2` | `2^35.4` | 12 | 10 |
 
 Today's base-`2^11` digits would need three per vector here and accept `2^32`, rank 15; the digit
 base matters as much as the challenges. The LaBRADOR final norm is checked directly, so its row
 is the bound itself.
 
 Finding 2 goes away: the tiers need rank 9, below today's 12, because the challenges are short
-instead of `Subring4` elements with coefficients up to 2048. The LaBRADOR final witness gets wider
-(the expansion factor and `w = 34` compound over `x^3`); arity 2 would keep it narrow but does
-not shrink a two-digit witness, so arity 4 at rank 15 is the working choice.
+instead of `Subring4` elements with coefficients up to 2048. The LaBRADOR final witness gets wider: the expansion factor and `w = 34` give
+`||x u||_inf <= 136 ||u||_inf`, compounded over the powers of `x` in a fold. An earlier version
+of this note paired arity 4 with two base-`2^13` digits, which does not close: a fold grows by up
+to `1 + 136 + 136^2 + 136^3 > 2^21`, more than two such digits hold. The parameters must make the
+digits cover the fold of the digits. Arity 2 does, but a two-digit witness then does not shrink;
+arity 4 needs three base-`2^11` digits (rank 14, shrink 3/4) or two base-`2^22` digits (rank 23).
+The working choice, implemented in `lab.rs`, is arity 3 with two balanced base-`2^15` digits:
+growth `1 + 136 + 136^2 = 18633 < 2^14.2`, final witness below `2^28.2`, rank 12, shrink `2/3` a
+round, and a degree-4 fold identity.
 
 ### Size
 
@@ -338,18 +343,18 @@ of commitments and 34.3 KiB of cross terms exactly):
 | design | LaBRADOR witness | rounds | sent | final witness | total |
 |---|---|---|---|---|---|
 | today (`X^64 + 1`, rank 12, 3 lanes) | 6444 rings | 4 | 125.8 | 41.0 | 166.8 KiB |
-| `Phi_71`, rank 9 tiers, rank 15 LaBRADOR, 1 lane | 2425 rings | 3 | 103.2 | 45.5 | 148.7 KiB |
+| `Phi_71`, rank 9 tiers, rank 12 LaBRADOR, arity 3, 1 lane | 2425 rings | 4 | 83.4 | 61.5 | 144.9 KiB |
 | `X^64 + 1`, and outer commitments instead of block commitments | | 5 | 71.5 | 47.9 | 119.4 KiB |
-| `Phi_71`, and outer commitments | | 4 | 43.8 | 70.0 | 113.8 KiB |
+| `Phi_71`, and outer commitments (arity 3) | | 6 | 50.0 | 75.6 | 125.7 KiB |
 
-The ring change fixes soundness and saves 18 KiB; most of the further drop comes from the outer
-commitment, which helps either ring. Neither gets the opening under 64 KiB: with one outer
-commitment per round in place of four block commitments, the
-digits of the inner commitments that then join each round's witness keep it from shrinking below
-about 180 rings (the fixed point of `bw = (2 bw + 360) / 4`); the optimum stops at 234 rings, at
-35 bits per coefficient, 0.3 KiB each. The model prices every final coefficient at the widest
-bound, so its figures are upper estimates; a finer model would lower the last row, though not by
-the 50 KiB that separate it from 64. A ring element over a 61-bit modulus is
+The ring change fixes soundness and saves 22 KiB; the outer commitment helps either ring, by
+less than the earlier arity-4 rows suggested. Neither gets the opening under 64 KiB: with one
+outer commitment per round in place of three block commitments, the digits of the inner
+commitments that join each round's witness keep it from shrinking below about 216 rings (the
+fixed point of `bw = (2 bw + 2 * 3 * 12 * 3) / 3`), and the optimum stops at 295 rings at 30 bits
+per coefficient. The model prices every final coefficient at the widest bound, so its figures are
+upper estimates; a finer model would lower the last row, though not by the 62 KiB that separate
+it from 64. A ring element over a 61-bit modulus is
 534 bytes; the floor of any design here is set by that number. Under 64 KiB for the whole proof
 needs an outer layer over a smaller modulus, which proves the verifier of the Fp61 statement
 rather than opening it (recursion), not a re-parameterization of this one.
