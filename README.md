@@ -14,7 +14,7 @@ nothing else. Which links of that chain are proved, tested only or missing is au
 
 Crates: `panzk-prove` (loads the compiler's descriptors under their pins and runs dsig-piop),
 `panzk-zkvm` (the semantic zkVM slice), `panzk-passkey` (a WebAuthn passkey verifier, being
-built).
+built) and `panzk-passkey-vectors` (generates its test vectors).
 
 Licensed under `MIT OR Apache-2.0`.
 
