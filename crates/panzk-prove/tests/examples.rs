@@ -224,6 +224,30 @@ fn a_committed_value_raised_by_p_is_refused() {
     }
 }
 
+/// A sparse entry raised by `P` is refused like a dense one.
+#[test]
+fn a_sparse_value_raised_by_p_is_refused() {
+    let mut checked = 0;
+    for e in examples() {
+        let mut c = columns(&e);
+        let Some(col) = c.sparse.iter_mut().find(|s| !s.entries.is_empty()) else {
+            continue;
+        };
+        let (row, v) = col.entries[0];
+        col.entries[0].1 = v + P;
+        let (table, column) = (col.table.clone(), col.column.clone());
+        let desc = load(e.cbor, &parse_pin(e.pin).expect("pin file")).expect("descriptor");
+        assert_eq!(
+            witness(&desc, &c).err(),
+            Some(ColumnsError::NonCanonical { table, column, row, value: v + P }),
+            "{}",
+            e.name
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no example has a sparse entry");
+}
+
 /// One committed value of the gate in the middle of table `w` is changed and the statement is
 /// left alone.
 #[test]
