@@ -85,12 +85,39 @@ theorem DefOk.image {s : Store} {d : DefTag} (h : DefOk s d) :
   | cdef _ _ h₁ _ => exact h₁
   | tdef _ _ _ _ _ _ _ _ h₁ _ _ _ _ _ => exact h₁
 
+mutual
+/-- The axioms a definition's existence theorems recorded, at any depth. -/
+def defAxs : DefTag → List Ax
+  | .cdef _ _ => []
+  | .tdef _ _ _ _ _ _ waxs wdefs => waxs ++ defsAxs wdefs
+def defsAxs : List DefTag → List Ax
+  | [] => []
+  | d :: ds => defAxs d ++ defsAxs ds
+end
+
+theorem mem_defsAxs {d : DefTag} : {ds : List DefTag} → d ∈ ds → ∀ {a}, a ∈ defAxs d →
+    a ∈ defsAxs ds
+  | _ :: ds, hd, a, ha => by
+    rcases List.mem_cons.mp hd with rfl | hd
+    · exact List.mem_append_left _ ha
+    · exact List.mem_append_right _ (mem_defsAxs hd ha)
+
+theorem mem_defsAxs_inv {a : Ax} : {ds : List DefTag} → a ∈ defsAxs ds → ∃ d, d ∈ ds ∧ a ∈ defAxs d
+  | [], h => by cases h
+  | d :: ds, h => by
+    rcases List.mem_append.mp h with h | h
+    · exact ⟨d, List.mem_cons_self, h⟩
+    · obtain ⟨d', hd', h'⟩ := mem_defsAxs_inv h
+      exact ⟨d', List.mem_cons_of_mem _ hd', h'⟩
+
 structure ThmOk (s : Store) (th : Thm) : Prop where
   hyps : ∀ h, h ∈ th.hyps → tmImage s h
   concl : tmImage s th.concl
   axs : ∀ a, a ∈ th.axioms → AxOk s a
   defs : ∀ d, d ∈ th.defs → DefOk s d
   deriv : Deriv (thAxs th.axioms th.defs) (th.hyps.map eraseTm) (eraseTm th.concl)
+  /-- The axioms recorded inside the definitions are among the theorem's. -/
+  cover : ∀ d, d ∈ th.defs → ∀ a, a ∈ defAxs d → a ∈ th.axioms
 
 theorem DefOk.mono {s s' : Store} (h : Ext s s') {d : DefTag} (hd : DefOk s d) : DefOk s' d := by
   induction hd with
@@ -102,7 +129,7 @@ theorem DefOk.mono {s s' : Store} (h : Ext s s') {d : DefTag} (hd : DefOk s d) :
 theorem ThmOk.mono {s s' : Store} {th : Thm} (h : Ext s s') (ht : ThmOk s th) : ThmOk s' th :=
   ⟨fun x hx => h.tm x (ht.hyps x hx), h.tm _ ht.concl,
     fun a ha => ⟨h.tm _ (ht.axs a ha).1, fun x hx => h.tm x ((ht.axs a ha).2 x hx)⟩,
-    fun d hd => DefOk.mono h (ht.defs d hd), ht.deriv⟩
+    fun d hd => DefOk.mono h (ht.defs d hd), ht.deriv, ht.cover⟩
 
 /-- More axioms derive at least as much. -/
 theorem Deriv.mono {axs axs' : List (List Term × Term)} (hsub : ∀ a, a ∈ axs → a ∈ axs')
@@ -391,9 +418,10 @@ theorem thmOk_finish {s : Store} (hs : StoreOk s) {hyps : List Term} {concl : Te
     (hax : ∀ a, a ∈ axs → AxOk s a) (hdf : ∀ d, d ∈ defs → DefOk s d)
     (d : Deriv (thAxs axs defs) D (eraseTm concl))
     (hsub : ∀ e, e ∈ D → e ∈ hyps.map eraseTm)
-    (hb : ∀ h, h ∈ hyps → IsBool (eraseTm h)) :
+    (hb : ∀ h, h ∈ hyps → IsBool (eraseTm h))
+    (hcov : ∀ d, d ∈ defs → ∀ a, a ∈ defAxs d → a ∈ axs) :
     ThmOk s { hyps := normalizeHyps hyps, concl := concl, axioms := axs, defs := defs } := by
-  refine ⟨?_, hc, hax, hdf, ?_⟩
+  refine ⟨?_, hc, hax, hdf, ?_, hcov⟩
   · intro h hm
     exact hh h ((normalizeHyps_mem hs hh h).mp hm)
   · refine Deriv.weaken D _ _ d ?_ ?_
@@ -457,7 +485,12 @@ theorem thmOk_binary (hs : StoreOk s) (t₁ : ThmOk s th₁) (t₂ : ThmOk s th�
         concl := concl
         axioms := mergeAxs th₁.axioms th₂.axioms
         defs := mergeDefs th₁.defs th₂.defs } := by
-  refine thmOk_finish hs ?_ hc ?_ ?_ d hsub ?_
+  refine thmOk_finish hs ?_ hc ?_ ?_ d hsub ?_ ?_
+  rotate_left 4
+  · intro x hx a ha
+    cases mergeDefs_sub x hx with
+    | inl h' => exact (mergeAxs_mem hs t₁.axs t₂.axs a).mpr (Or.inl (t₁.cover x h' a ha))
+    | inr h' => exact (mergeAxs_mem hs t₁.axs t₂.axs a).mpr (Or.inr (t₂.cover x h' a ha))
   · intro h hm
     cases hh h hm with
     | inl h' => exact t₁.hyps h h'
@@ -492,7 +525,7 @@ theorem ruleRefl_rel {s s' : Store} {t : Term} {th : Thm} (hs : StoreOk s)
     obtain ⟨hs₂, e₂, rfl⟩ := mkThm_rel hs₁ h
     refine ⟨hs₂, e₁.trans e₂, thmOk_finish hs₂ (D := []) (fun _ hm => by cases hm)
       (e₂.tm _ hei) (fun _ ha => by cases ha) (fun _ hd => by cases hd) ?_
-      (fun _ he => by cases he) (fun _ hm => by cases hm)⟩
+      (fun _ he => by cases he) (fun _ hm => by cases hm) (fun _ hd => by cases hd)⟩
     rw [hee]
     obtain ⟨w⟩ := ht.2
     exact Deriv.refl _ _ ⟨w⟩
@@ -519,7 +552,7 @@ theorem ruleAssume_rel {s s' : Store} {t : Term} {th : Thm} (hs : StoreOk s)
       have himg : tmImage s' t := e₂.tm _ (e₁.tm _ ht.1)
       refine ⟨hs₂, e₁.trans e₂, thmOk_finish hs₂ (D := [eraseTm t]) (hyps := [t])
         ?_ himg (fun _ ha => by cases ha) (fun _ hd => by cases hd)
-        (Deriv.assume _ hbool) (fun e he => by simpa using he) ?_⟩
+        (Deriv.assume _ hbool) (fun e he => by simpa using he) ?_ (fun _ hd => by cases hd)⟩
       · intro x hx
         simp only [List.mem_singleton] at hx
         exact hx ▸ himg

@@ -548,6 +548,6 @@ theorem ruleAbs_rel {s s' : Store} {vname : OTName} {vty : HolType} {th₁ th : 
   rw [← hale, hlr, ← hare, ← hlr, ← halt, ← hce] at hd
   exact ⟨hs₆, e₃₆, thmOk_finish hs₆ (fun x hx => e₃₆.tm _ (t₁.hyps x hx)) (e₆.tm _ hci)
     (fun a ha => ⟨e₃₆.tm _ (t₁.axs a ha).1, fun x hx => e₃₆.tm _ ((t₁.axs a ha).2 x hx)⟩)
-    (fun d hd' => DefOk.mono e₃₆ (t₁.defs d hd')) hd (fun _ he => he) hbh⟩
+    (fun d hd' => DefOk.mono e₃₆ (t₁.defs d hd')) hd (fun _ he => he) hbh t₁.cover⟩
 
 end PanZk.HolMeta

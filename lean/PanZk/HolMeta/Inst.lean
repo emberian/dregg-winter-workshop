@@ -403,7 +403,7 @@ theorem ruleBeta_rel {s s' : Store} {t : Term} {th : Thm} (hs : StoreOk s)
   obtain ⟨hs₅, e₅, rfl⟩ := mkThm_rel hs₄ k₄
   refine ⟨hs₅, (e₃.trans e₄).trans e₅, thmOk_finish hs₅ (D := []) (fun _ hm => by cases hm)
     (e₅.tm _ hei) (fun _ ha => by cases ha) (fun _ hd => by cases hd) ?_
-    (fun _ he => by cases he) (fun _ hm => by cases hm)⟩
+    (fun _ he => by cases he) (fun _ hm => by cases hm) (fun _ hd => by cases hd)⟩
   obtain ⟨wb⟩ := hbody.2
   obtain ⟨wa⟩ := ha.2
   rw [← hbe] at wa
