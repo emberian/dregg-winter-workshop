@@ -1,0 +1,503 @@
+//! `R = Z_{p61}[X] / Phi_71(X)`, `Phi_71 = 1 + X + ... + X^70`: a cyclotomic ring of degree 70
+//! that is a field modulo `p61`.
+//!
+//! `p61` has multiplicative order 70 modulo 71, so `Phi_71` is irreducible over `F_{p61}` and
+//! `R_q = F_{p61^70}`. Every nonzero element is invertible, so a polynomial identity of degree `d`
+//! over `R_q` checked at one challenge drawn from a set `C` of distinct elements errs with
+//! probability at most `d / |C|`, with no assumption on how the challenge distributes over NTT
+//! slots (there is one slot). This is the ring proposed in `notes/compress.md`; the shipped ring
+//! is [`crate::ring64`] (`X^64 + 1`, 64 linear slots).
+//!
+//! **Representation.** [`Ring71Coeff`] is the power basis `c_0 + c_1 X + ... + c_69 X^69`.
+//! Products are computed modulo `X^71 - 1` (a cyclic convolution) and then reduced by
+//! `X^70 = -(1 + X + ... + X^69)`: `c_i = h_i - h_70`. In this basis
+//! `||a b||_inf <= 2 ||a||_1 ||b||_inf` (expansion factor 2).
+//!
+//! **Arithmetic.** A product of two elements has degree at most 138, so it is exact in a
+//! length-256 cyclic NTT over `F_{p61}` (`2^54 | p61 - 1`). [`Ring71Ntt`] is the evaluation of a
+//! reduced element at the 256th roots of unity; [`Ring71Acc`] is the evaluation of a sum of
+//! products (degree at most 138), reduced once by [`Ring71Acc::reduce`]. Matrix-vector products
+//! therefore cost one pointwise multiply-accumulate per entry and one inverse NTT and reduction
+//! per output.
+
+use std::sync::OnceLock;
+
+use dsig_field::fp::{Fp, P};
+use dsig_field::transcript::Transcript;
+
+use crate::ring64::{centered_fp, fp_from_signed};
+
+/// Degree of `Phi_71`: coefficients per ring element.
+pub const DEG71: usize = 70;
+/// `71`: the cyclotomic index.
+pub const IDX71: usize = 71;
+/// NTT length: products have degree at most `2 * 69 = 138 < 256`.
+pub const NTT71_LEN: usize = 256;
+/// Bitpacked wire width: `70 * 61 = 4270` bits, 534 bytes (the two top bits are zero).
+pub const RING71_WIRE_BYTES: usize = 534;
+
+/// Power-basis element of `Z_{p61}[X] / Phi_71(X)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ring71Coeff(pub [Fp; DEG71]);
+
+/// Evaluation of a reduced element (degree at most 69) at the 256th roots of unity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ring71Ntt(pub [Fp; NTT71_LEN]);
+
+/// Evaluation of a sum of products of reduced elements (degree at most 138), not yet reduced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ring71Acc(pub [Fp; NTT71_LEN]);
+
+struct Tables {
+    /// Twiddles of stage `s` (butterfly span `2^(s+1)`): `w_{2^(s+1)}^j`, `j < 2^s`.
+    stages: Vec<Vec<Fp>>,
+    /// The same for the inverse transform.
+    inv_stages: Vec<Vec<Fp>>,
+    inv_n: Fp,
+}
+
+fn tables() -> &'static Tables {
+    static TAB: OnceLock<Tables> = OnceLock::new();
+    TAB.get_or_init(|| {
+        let stage = |inverse: bool| -> Vec<Vec<Fp>> {
+            (0..8)
+                .map(|s| {
+                    let w = Fp::two_adic_generator(s + 1);
+                    let w = if inverse { w.inverse() } else { w };
+                    core::iter::successors(Some(Fp::ONE), |x| Some(*x * w)).take(1 << s).collect()
+                })
+                .collect()
+        };
+        Tables { stages: stage(false), inv_stages: stage(true), inv_n: Fp::new(NTT71_LEN as u64).inverse() }
+    })
+}
+
+/// In-place cyclic NTT of length 256 (natural order in and out).
+fn ntt256(a: &mut [Fp; NTT71_LEN], stages: &[Vec<Fp>]) {
+    let shift = usize::BITS - 8;
+    for i in 0..NTT71_LEN {
+        let j = i.reverse_bits() >> shift;
+        if i < j {
+            a.swap(i, j);
+        }
+    }
+    for (s, tw) in stages.iter().enumerate() {
+        let half = 1usize << s;
+        for base in (0..NTT71_LEN).step_by(2 * half) {
+            for j in 0..half {
+                let u = a[base + j];
+                let v = a[base + j + half] * tw[j];
+                a[base + j] = u + v;
+                a[base + j + half] = u - v;
+            }
+        }
+    }
+}
+
+impl Ring71Coeff {
+    pub const ZERO: Self = Self([Fp::ZERO; DEG71]);
+
+    pub fn one() -> Self {
+        let mut c = [Fp::ZERO; DEG71];
+        c[0] = Fp::ONE;
+        Self(c)
+    }
+
+    pub fn from_signed(coeffs: &[i64; DEG71]) -> Self {
+        Self(coeffs.map(fp_from_signed))
+    }
+
+    /// Coefficients lifted to `(-p/2, p/2]`.
+    pub fn centered(&self) -> [i64; DEG71] {
+        self.0.map(centered_fp)
+    }
+
+    pub fn norm_inf(&self) -> u64 {
+        self.0.iter().map(|&c| centered_fp(c).unsigned_abs()).max().unwrap_or(0)
+    }
+
+    pub fn norm_l1(&self) -> u128 {
+        self.0.iter().map(|&c| centered_fp(c).unsigned_abs() as u128).sum()
+    }
+
+    pub fn add(&self, rhs: &Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] + rhs.0[i]))
+    }
+
+    pub fn sub(&self, rhs: &Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] - rhs.0[i]))
+    }
+
+    pub fn to_ntt(&self) -> Ring71Ntt {
+        let mut a = [Fp::ZERO; NTT71_LEN];
+        a[..DEG71].copy_from_slice(&self.0);
+        ntt256(&mut a, &tables().stages);
+        Ring71Ntt(a)
+    }
+
+    /// The product, by schoolbook convolution modulo `X^71 - 1` and reduction by `Phi_71`.
+    /// Reference for the NTT path.
+    pub fn mul_schoolbook(&self, rhs: &Self) -> Self {
+        let mut h = [Fp::ZERO; IDX71];
+        for i in 0..DEG71 {
+            for j in 0..DEG71 {
+                h[(i + j) % IDX71] += self.0[i] * rhs.0[j];
+            }
+        }
+        reduce_cyclic(&h)
+    }
+
+    pub fn mul(&self, rhs: &Self) -> Self {
+        self.to_ntt().mul(&rhs.to_ntt()).reduce()
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.0.iter().all(|&c| c == Fp::ZERO)
+    }
+
+    /// The inverse in the field `F_{p61}[X] / Phi_71`, by the extended Euclidean algorithm over
+    /// `F_{p61}[X]`; `None` for zero.
+    pub fn inverse(&self) -> Option<Self> {
+        if self.is_zero() {
+            return None;
+        }
+        // Invariant: s_i * a = r_i (mod Phi_71). Start from (r0, s0) = (Phi_71, 0), (r1, s1) = (a, 1).
+        let mut r0: Vec<Fp> = vec![Fp::ONE; IDX71];
+        let mut r1: Vec<Fp> = trim(self.0.to_vec());
+        let mut s0: Vec<Fp> = Vec::new();
+        let mut s1: Vec<Fp> = vec![Fp::ONE];
+        while !r1.is_empty() {
+            let (q, r) = poly_divmod(&r0, &r1);
+            let s2 = poly_sub(&s0, &poly_mul(&q, &s1));
+            r0 = std::mem::replace(&mut r1, r);
+            s0 = std::mem::replace(&mut s1, s2);
+        }
+        // `r0` is a nonzero constant because `Phi_71` is irreducible and `a != 0`.
+        if r0.len() != 1 {
+            return None;
+        }
+        let c = r0[0].inverse();
+        let mut h = [Fp::ZERO; IDX71];
+        // Reduce `s0 * c` modulo `X^71 - 1`, then by `Phi_71`.
+        for (i, &v) in s0.iter().enumerate() {
+            h[i % IDX71] += v * c;
+        }
+        Some(reduce_cyclic(&h))
+    }
+
+    /// 61-bit little-endian packing of the 70 coefficients.
+    pub fn to_wire_bytes(&self) -> [u8; RING71_WIRE_BYTES] {
+        let mut out = [0u8; RING71_WIRE_BYTES];
+        let mut bit = 0usize;
+        for c in &self.0 {
+            let v = c.value();
+            for b in 0..61 {
+                if (v >> b) & 1 == 1 {
+                    out[bit >> 3] |= 1 << (bit & 7);
+                }
+                bit += 1;
+            }
+        }
+        out
+    }
+
+    /// Inverse of [`Self::to_wire_bytes`]; `None` for a coefficient `>= p` or a nonzero pad bit.
+    pub fn from_wire_bytes(bytes: &[u8; RING71_WIRE_BYTES]) -> Option<Self> {
+        let mut out = [Fp::ZERO; DEG71];
+        let mut bit = 0usize;
+        for slot in &mut out {
+            let mut v = 0u64;
+            for b in 0..61 {
+                v |= (((bytes[bit >> 3] >> (bit & 7)) & 1) as u64) << b;
+                bit += 1;
+            }
+            *slot = Fp::from_canonical(v)?;
+        }
+        if bytes[RING71_WIRE_BYTES - 1] >> 6 != 0 {
+            return None;
+        }
+        Some(Self(out))
+    }
+}
+
+/// `h` modulo `X^71 - 1` (71 coefficients) reduced by `Phi_71`: `c_i = h_i - h_70`.
+fn reduce_cyclic(h: &[Fp; IDX71]) -> Ring71Coeff {
+    let top = h[DEG71];
+    Ring71Coeff(core::array::from_fn(|i| h[i] - top))
+}
+
+fn trim(mut v: Vec<Fp>) -> Vec<Fp> {
+    while v.last() == Some(&Fp::ZERO) {
+        v.pop();
+    }
+    v
+}
+
+fn poly_mul(a: &[Fp], b: &[Fp]) -> Vec<Fp> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![Fp::ZERO; a.len() + b.len() - 1];
+    for (i, &x) in a.iter().enumerate() {
+        for (j, &y) in b.iter().enumerate() {
+            out[i + j] += x * y;
+        }
+    }
+    trim(out)
+}
+
+fn poly_sub(a: &[Fp], b: &[Fp]) -> Vec<Fp> {
+    let n = a.len().max(b.len());
+    trim((0..n).map(|i| a.get(i).copied().unwrap_or(Fp::ZERO) - b.get(i).copied().unwrap_or(Fp::ZERO)).collect())
+}
+
+/// `a = q b + r` with `deg r < deg b`; `b` nonzero and trimmed.
+fn poly_divmod(a: &[Fp], b: &[Fp]) -> (Vec<Fp>, Vec<Fp>) {
+    let mut r = trim(a.to_vec());
+    let lead_inv = b.last().expect("nonzero divisor").inverse();
+    let mut q = vec![Fp::ZERO; r.len().saturating_sub(b.len()) + 1];
+    while r.len() >= b.len() && !r.is_empty() {
+        let shift = r.len() - b.len();
+        let c = *r.last().unwrap() * lead_inv;
+        q[shift] = c;
+        for (i, &y) in b.iter().enumerate() {
+            r[shift + i] -= c * y;
+        }
+        r = trim(r);
+    }
+    (trim(q), r)
+}
+
+impl Ring71Ntt {
+    pub const ZERO: Self = Self([Fp::ZERO; NTT71_LEN]);
+
+    pub fn add(&self, rhs: &Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] + rhs.0[i]))
+    }
+
+    pub fn sub(&self, rhs: &Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] - rhs.0[i]))
+    }
+
+    pub fn scale_fp(&self, s: Fp) -> Self {
+        Self(self.0.map(|x| x * s))
+    }
+
+    /// The product of two reduced elements, not yet reduced.
+    pub fn mul(&self, rhs: &Self) -> Ring71Acc {
+        Ring71Acc(core::array::from_fn(|i| self.0[i] * rhs.0[i]))
+    }
+
+    pub fn to_coeff(&self) -> Ring71Coeff {
+        Ring71Acc(self.0).reduce()
+    }
+}
+
+impl Ring71Acc {
+    pub const ZERO: Self = Self([Fp::ZERO; NTT71_LEN]);
+
+    pub fn add(&self, rhs: &Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] + rhs.0[i]))
+    }
+
+    pub fn add_assign(&mut self, rhs: &Self) {
+        for (a, b) in self.0.iter_mut().zip(&rhs.0) {
+            *a += *b;
+        }
+    }
+
+    /// Inverse NTT, then reduction modulo `X^71 - 1` and by `Phi_71`. Exact for any sum of
+    /// products of reduced elements: their degree is at most 138, below 256.
+    pub fn reduce(&self) -> Ring71Coeff {
+        let t = tables();
+        let mut a = self.0;
+        ntt256(&mut a, &t.inv_stages);
+        let mut h = [Fp::ZERO; IDX71];
+        for (k, v) in a.iter().enumerate() {
+            h[k % IDX71] += *v * t.inv_n;
+        }
+        reduce_cyclic(&h)
+    }
+}
+
+/// `sum_i a_i b_i` over reduced elements, reduced once.
+pub fn dot71(a: &[Ring71Ntt], b: &[Ring71Ntt]) -> Ring71Coeff {
+    assert_eq!(a.len(), b.len());
+    let mut acc = [0u128; NTT71_LEN];
+    let mut out = Ring71Acc::ZERO;
+    for (k, (x, y)) in a.iter().zip(b).enumerate() {
+        for s in 0..NTT71_LEN {
+            acc[s] += x.0[s].value() as u128 * y.0[s].value() as u128;
+        }
+        // Each product is below `p^2 < 2^122`; fold before 64 of them can overflow `u128`.
+        if k % 32 == 31 {
+            out.add_assign(&Ring71Acc(acc.map(Fp::from_u128)));
+            acc = [0u128; NTT71_LEN];
+        }
+    }
+    out.add_assign(&Ring71Acc(acc.map(Fp::from_u128)));
+    out.reduce()
+}
+
+/// A challenge with exactly `weight` nonzero coefficients, each in `{-2, -1, 1, 2}`, uniform over
+/// the `C(70, weight) 4^weight` such elements. Positions are drawn without replacement (7 bits,
+/// rejected above 69 or repeated), values from 2 bits each.
+pub fn sample_challenge71(tr: &mut Transcript, domain: &[u8], label: &[u8], weight: usize) -> Ring71Coeff {
+    assert!(weight <= DEG71);
+    tr.absorb(domain, label);
+    let mut coeffs = [0i64; DEG71];
+    let mut placed = 0;
+    while placed < weight {
+        let pos = tr.challenge_index(7);
+        if pos >= DEG71 || coeffs[pos] != 0 {
+            continue;
+        }
+        let v = tr.challenge_index(2) as i64;
+        coeffs[pos] = [1, -1, 2, -2][v as usize];
+        placed += 1;
+    }
+    Ring71Coeff::from_signed(&coeffs)
+}
+
+/// Challenge weight of the Akita tier folds: `|C| = C(70, 32) 4^32 ~ 2^130.2`.
+pub const TIER_WEIGHT71: usize = 32;
+/// Challenge weight of the LaBRADOR fold: `|C| = C(70, 34) 4^34 ~ 2^134.6`.
+pub const FOLD_WEIGHT71: usize = 34;
+
+/// A uniform element (70 independent uniform coefficients), for batching linear constraints.
+pub fn sample_uniform71(tr: &mut Transcript, label: &[u8]) -> Ring71Coeff {
+    tr.absorb(b"ring71/uniform", label);
+    Ring71Coeff(core::array::from_fn(|_| tr.challenge_fp()))
+}
+
+/// `log2 (C(70, w) 4^w)`: the size of the challenge set of weight `w`.
+pub fn challenge_set_log2(weight: usize) -> f64 {
+    let mut c = 1.0f64;
+    for i in 0..weight {
+        c *= (DEG71 - i) as f64 / (i + 1) as f64;
+    }
+    c.log2() + 2.0 * weight as f64
+}
+
+const _: () = assert!(P % IDX71 as u64 != 1);
+
+#[cfg(test)]
+mod tests {
+    use dsig_field::rng::SplitMix64;
+
+    use super::*;
+
+    fn random(rng: &mut SplitMix64) -> Ring71Coeff {
+        Ring71Coeff(core::array::from_fn(|_| rng.fp()))
+    }
+
+    fn short(rng: &mut SplitMix64, bound: i64) -> Ring71Coeff {
+        Ring71Coeff::from_signed(&core::array::from_fn(|_| (rng.next_u64() % (2 * bound as u64 + 1)) as i64 - bound))
+    }
+
+    #[test]
+    fn order_of_p61_mod_71_is_70() {
+        let mut x = 1u64;
+        let p = P % IDX71 as u64;
+        for k in 1..=70u64 {
+            x = x * p % IDX71 as u64;
+            assert_eq!(x == 1, k == 70, "p61^{k} mod 71");
+        }
+    }
+
+    #[test]
+    fn ntt_product_matches_schoolbook_and_ring_laws_hold() {
+        let mut rng = SplitMix64::new(71);
+        for _ in 0..40 {
+            let (a, b, c) = (random(&mut rng), random(&mut rng), random(&mut rng));
+            assert_eq!(a.mul(&b), a.mul_schoolbook(&b));
+            assert_eq!(a.mul(&b), b.mul(&a));
+            assert_eq!(a.mul(&b).mul(&c), a.mul(&b.mul(&c)));
+            assert_eq!(a.mul(&b.add(&c)), a.mul(&b).add(&a.mul(&c)));
+            assert_eq!(a.mul(&Ring71Coeff::one()), a);
+            assert_eq!(a.to_ntt().to_coeff(), a);
+        }
+        // `X^71 = 1` and `1 + X + ... + X^70 = 0` in the ring.
+        let mut x = [Fp::ZERO; DEG71];
+        x[1] = Fp::ONE;
+        let x = Ring71Coeff(x);
+        let mut pw = Ring71Coeff::one();
+        let mut sum = Ring71Coeff::ZERO;
+        for _ in 0..IDX71 {
+            sum = sum.add(&pw);
+            pw = pw.mul(&x);
+        }
+        assert_eq!(pw, Ring71Coeff::one());
+        assert!(sum.is_zero());
+    }
+
+    #[test]
+    fn dot_matches_the_sum_of_products() {
+        let mut rng = SplitMix64::new(72);
+        let a: Vec<Ring71Coeff> = (0..100).map(|_| random(&mut rng)).collect();
+        let b: Vec<Ring71Coeff> = (0..100).map(|_| random(&mut rng)).collect();
+        let want = a.iter().zip(&b).fold(Ring71Coeff::ZERO, |acc, (x, y)| acc.add(&x.mul_schoolbook(y)));
+        let an: Vec<Ring71Ntt> = a.iter().map(Ring71Coeff::to_ntt).collect();
+        let bn: Vec<Ring71Ntt> = b.iter().map(Ring71Coeff::to_ntt).collect();
+        assert_eq!(dot71(&an, &bn), want);
+    }
+
+    #[test]
+    fn expansion_factor_two() {
+        let mut rng = SplitMix64::new(73);
+        let mut tr = Transcript::new(b"ring71-test");
+        for i in 0..200u32 {
+            let c = sample_challenge71(&mut tr, b"t", &i.to_le_bytes(), TIER_WEIGHT71);
+            let u = short(&mut rng, 2047);
+            let prod = c.mul(&u);
+            assert!(prod.norm_inf() as u128 <= 2 * c.norm_l1() * u.norm_inf() as u128);
+        }
+    }
+
+    #[test]
+    fn every_nonzero_element_is_invertible() {
+        let mut rng = SplitMix64::new(74);
+        for _ in 0..20 {
+            let a = random(&mut rng);
+            assert_eq!(a.mul(&a.inverse().unwrap()), Ring71Coeff::one());
+        }
+        // Differences of distinct challenges are units, as in any field.
+        let mut tr = Transcript::new(b"ring71-test");
+        for i in 0..20u32 {
+            let c1 = sample_challenge71(&mut tr, b"t", &i.to_le_bytes(), FOLD_WEIGHT71);
+            let c2 = sample_challenge71(&mut tr, b"t", &(i + 100).to_le_bytes(), FOLD_WEIGHT71);
+            let d = c1.sub(&c2);
+            assert!(!d.is_zero());
+            assert_eq!(d.mul(&d.inverse().unwrap()), Ring71Coeff::one());
+        }
+        assert!(Ring71Coeff::ZERO.inverse().is_none());
+    }
+
+    #[test]
+    fn challenges_have_the_stated_shape_and_set_sizes() {
+        let mut tr = Transcript::new(b"ring71-test");
+        for (w, min_bits) in [(TIER_WEIGHT71, 130.0), (FOLD_WEIGHT71, 134.5)] {
+            assert!(challenge_set_log2(w) >= min_bits, "{} < {min_bits}", challenge_set_log2(w));
+            for i in 0..50u32 {
+                let c = sample_challenge71(&mut tr, b"t", &i.to_le_bytes(), w);
+                let cs = c.centered();
+                assert_eq!(cs.iter().filter(|&&v| v != 0).count(), w);
+                assert!(cs.iter().all(|&v| v.abs() <= 2));
+            }
+        }
+    }
+
+    #[test]
+    fn wire_roundtrip_and_non_canonical_encodings() {
+        let mut rng = SplitMix64::new(75);
+        let a = random(&mut rng);
+        let w = a.to_wire_bytes();
+        assert_eq!(Ring71Coeff::from_wire_bytes(&w), Some(a));
+        let mut pad = w;
+        pad[RING71_WIRE_BYTES - 1] |= 0x80;
+        assert!(Ring71Coeff::from_wire_bytes(&pad).is_none());
+        let mut big = [0u8; RING71_WIRE_BYTES];
+        big[..8].copy_from_slice(&((1u64 << 61) - 1).to_le_bytes());
+        assert!(Ring71Coeff::from_wire_bytes(&big).is_none());
+    }
+}
