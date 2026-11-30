@@ -1,26 +1,75 @@
 # hfhss
 
-**High-Speed Homomorphic Encryption, Matrix Homomorphic Secret Sharing, Verifiable Encrypted Compute (`vFHE` / `vHSS`), and Routing-First Hardware Co-Design.**
+**Fully homomorphic encryption, matrix homomorphic secret sharing and multi-custodian protocols
+for private AI, verified end to end.**
 
-`hfhss` investigates algebraic representations, multi-custodian protocols, succinct lattice/hash proof compositions, and datapath-rate hardware architectures (commodity Google TPU `MXU`s / GPU TensorCores, HBM FPGAs, and open-PDK systolic ASICs) designed to eliminate the three walls that bottleneck conventional FHE and verifiable confidential compute:
+`hfhss` runs model inference and adaptation on data that no single party sees: activations
+encrypted under lattice keys held by three custodians, matrix products mined on ciphertext, and
+nonlinear layers on secret shares, with Lean proofs of the algebra and the protocol checks. The
+target is FHE at datapath rate on int8 matrix units (GPU integer dot products today), with every
+step from the encrypted input to the settled output covered by a machine-checked statement.
 
-1. **Monolithic 1D slot rotations & wide butterfly crossbars** (which stall AI systolic arrays on cross-lane permutations and choke ASIC floorplans on global routing congestion);
-2. **Gigabyte-scale evaluation-key (`KSK`) memory walls & per-step `E2S`/`S2E` proof amplification**;
-3. **Unexamined soundness & privacy cliffs in published literature** (approximate range slack on integer rescaling, rounding-cliff `IND-CPA-D` key recovery, characteristic-2 zero divisors, and public cyclotomic zero-divisor splits).
-
-Six of the design notes in [`notes/`](notes/) are paired with a zero-dependency pricing/verification script in [`spikes/`](spikes/); the scripts are analytical models, not measurements. The repository also holds Lean 4 theorems and cryptanalytic falsifiers (`lean/`), compiled SIMD/multi-threaded benchmarks (`benches/`, `crates/`), and RTL (`rtl/`).
+Figures carry one of three tags: `[Measured]` (a result file under `validation/results/`),
+`[Modeled]` (a `spikes/` script or a roofline; nothing ran), or `[Mechanized]` (a Lean statement
+in `lean/Hfhss/` or `lean-real/`).
 
 ---
 
-## 1. Flagship constructions
+## 1. What is built and measured
 
-Every one of these is still being built; the figures in the notes are labelled `[Modeled]` (a `spikes/` script), `[Measured]` (a file under `validation/results/`) or `[Mechanized]` (a Lean statement in `lean/Hfhss/`).
+- **Dark inference of `Ternary Bonsai 2.5 27B` on a GPU.** Every ternary matmul of all 64 layers
+  and the LM head runs under Dark-PoUW (activations encrypted under a three-custodian compact
+  Matrix-LWE key, products mined on ciphertext residues by a Vulkan kernel on an RX 6750 XT),
+  with MTP speculative decoding, in a llama.cpp hook checked against vectors this crate writes.
+  All parties in one process. `[Measured]`
+  [`notes/bonsai27b-mtp-dark-gpu.md`](notes/bonsai27b-mtp-dark-gpu.md),
+  [`notes/vulkan-dark-pouw-rx6750xt.md`](notes/vulkan-dark-pouw-rx6750xt.md).
+- **Three custodian processes, malicious security.** The Bonsai 27B layer-0 path as three OS
+  processes with MAC'd `Fp61` wires, sacrifice-checked triples, verified truncation and range
+  gates, dealer-free correlations and custodian-local key shares, and an actively secure
+  threshold Matrix-LWE side (pair-derived keys, fingerprint-checked encryption and partial
+  decryption). `[Measured]` suites plus `[Mechanized]` bounds.
+  [`notes/bonsai27b-3proc-malicious.md`](notes/bonsai27b-3proc-malicious.md),
+  [`notes/dealer-free-3custodian.md`](notes/dealer-free-3custodian.md),
+  [`notes/fhe-active-3custodian.md`](notes/fhe-active-3custodian.md).
+- **C127 `ct x ct` and private LoRA.** Gentry–Lee style encrypted matrix products over the
+  Gaussian-period subring `C_127^(7)`, with hybrid key switching and a Galois trace, used for a
+  client's encrypted rank-32 LoRA adapter during `Qwen3.5-0.8B-Base` generation; the server side
+  runs on the RX 6750 XT bit-identical to the CPU. `[Measured]`
+  [`notes/c127-ctct-private-lora.md`](notes/c127-ctct-private-lora.md),
+  [`notes/gpu-fhe-rx6750xt.md`](notes/gpu-fhe-rx6750xt.md),
+  [`notes/tier2-private-lora-protocol.md`](notes/tier2-private-lora-protocol.md).
+- **Real-model Dark-PoUW end to end.** `Qwen3.5-0.8B-Base` layer-0 SwiGLU and `Bonsai 27B`
+  layer-0 under Dark-PoUW with public Freivalds settlement and weight binding. `[Measured]`
+  [`notes/dark-pouw-real-qwen35-e2e.md`](notes/dark-pouw-real-qwen35-e2e.md),
+  [`notes/bonsai27b-ternary-dark-pouw-benchmark.md`](notes/bonsai27b-ternary-dark-pouw-benchmark.md),
+  [`notes/stacked-cheater-weight-binding.md`](notes/stacked-cheater-weight-binding.md).
 
-- **Packed Gentry–Lee matrix FHE on matrix units.** `Tr_Z`-packed `u8 -> i32` diagonal GEMMs with Ozaki-II coprime-byte CRT, `BAT`-3D, and VMEM-tiled hoisted key switching. A TPU roofline model only; nothing has run on an accelerator. [`notes/tpu-mxu-matrix-fhe-datapath.md`](notes/tpu-mxu-matrix-fhe-datapath.md), [`spikes/tpu_matrix_fhe_roofline.py`](spikes/tpu_matrix_fhe_roofline.py)
-- **Single-chip vFHE proving.** In-register `(Q_quot, R_rem)` with a `BAT` Gruen mode-2 `EinSumcheck` and an `MXU` `BAT`-Ajtai MSIS commitment. [`notes/tpu-mxu-matrix-fhe-datapath.md`](notes/tpu-mxu-matrix-fhe-datapath.md)
-- **Traced-axis bivariate matrix HSS (`TM-HSS`).** `C_{127}^{(7)}` at `N_sec = 4,608`, `(s(Y)u) ⊛ v = u ⊛ (s(Y⁻¹)v)`, reversed-column `M1` dual readout, carry-extracted rounding (2026/1058) and a Riesel-slice lift. [`notes/high-speed-hss-ahmac-and-hybrid-fhe.md`](notes/high-speed-hss-ahmac-and-hybrid-fhe.md), [`spikes/matrix_hss_rounding_proto.py`](spikes/matrix_hss_rounding_proto.py)
-- **Epoch-folded Symphony for continual encrypted fast-weight learning.** Commit-and-open Ajtai folding (2025/1905) over inert `Φ_81 mod p61`, epoch-wide `D1b` LogUp, `B61Ext5`, and the adjoint projected-state verifier. [`notes/algebraic-substrates-and-vfhe-folding.md`](notes/algebraic-substrates-and-vfhe-folding.md), [`spikes/subring_and_epoch_vfhe_pricing.py`](spikes/subring_and_epoch_vfhe_pricing.py)
-- **Routing-first systolic hardware.** A zero-multiplier 122-bit wire-concatenation `p61` reducer (12 `DSP48E2`s per PE, asserted by `rtl/synth_check.ys`) on a 4,096-PE nearest-neighbour torus. [`notes/routing-first-asic-fpga-architecture.md`](notes/routing-first-asic-fpga-architecture.md), [`spikes/systolic_tile_wire_model.py`](spikes/systolic_tile_wire_model.py)
+Which review gates are closed, by which commit and tooth, is in
+[`notes/gate-closure-audit.md`](notes/gate-closure-audit.md); how the Lean statements compose
+with dsig-v2's is in [`notes/theorem-chain.md`](notes/theorem-chain.md).
+
+## 1a. Designs not yet built
+
+These are modeled, and each names what would make it real.
+
+- **Gentry–Lee matrix FHE on matrix units.** `Tr_Z`-packed `u8 -> i32` diagonal GEMMs with Ozaki-II
+  CRT and hoisted key switching, as a roofline. Target: the C127 datapath on our GPU's int8 path,
+  measured against our own CPU and earlier versions.
+  [`notes/tpu-mxu-matrix-fhe-datapath.md`](notes/tpu-mxu-matrix-fhe-datapath.md)
+- **Traced-axis bivariate matrix HSS (`TM-HSS`) and the Dark-GDN epoch.** `C_{127}^{(7)}` at
+  `N_sec = 4,608`, the reversed-column `M1` readout, carry-extracted rounding (2026/1058). Target:
+  the epoch running as three processes with an archived result, and a Symphony/WHIR epoch proof
+  from Lean-authored constraints.
+  [`notes/high-speed-hss-ahmac-and-hybrid-fhe.md`](notes/high-speed-hss-ahmac-and-hybrid-fhe.md),
+  [`notes/crosspollinated-dark-matrix-hss-vfhe.md`](notes/crosspollinated-dark-matrix-hss-vfhe.md)
+- **Epoch-folded Symphony.** Commit-and-open Ajtai folding (2025/1905) over inert `Φ_81 mod p61`,
+  epoch-wide `D1b` LogUp, `B61Ext5`. The algebra is mechanized; the prover is not built.
+  [`notes/algebraic-substrates-and-vfhe-folding.md`](notes/algebraic-substrates-and-vfhe-folding.md)
+- **Routing-first systolic hardware.** A zero-multiplier 122-bit wire-concatenation `p61` reducer
+  on a nearest-neighbour PE torus, with RTL, a Yosys structural check and a guard mutation tooth
+  in `rtl/`, and the manuscript in `paper2/`.
+  [`notes/routing-first-asic-fpga-architecture.md`](notes/routing-first-asic-fpga-architecture.md)
 
 ---
 
@@ -58,22 +107,39 @@ We treat published papers as untrusted specifications and verify the steps liste
 
 ---
 
-## 4. Repository Structure
+## 4. Repository structure
 
-- [`notes/`](notes/) — Primary-source mathematical derivations, roofline analyses, cryptanalytic falsifiers, and protocol specifications:
-  - [`tpu-mxu-matrix-fhe-datapath.md`](notes/tpu-mxu-matrix-fhe-datapath.md) — Gentry–Lee Matrix-FHE & fused `vFHE` across TPU v5e, TPU v6e, H100, B200, and RX 6750 XT.
-  - [`high-speed-hss-ahmac-and-hybrid-fhe.md`](notes/high-speed-hss-ahmac-and-hybrid-fhe.md) — Matrix-HSS, reversed-column `Dark-GDN`, 3-party rounding-cliff refutations, and `2026/1058` 88-bit zero-cliff fix.
-  - [`algebraic-substrates-and-vfhe-folding.md`](notes/algebraic-substrates-and-vfhe-folding.md) — Galois-ring subring shootout, `B61Ext5` / `p_R46` prime theory, and sub-second `Symphony × HoistedB61` epoch folding.
-  - [`routing-first-asic-fpga-architecture.md`](notes/routing-first-asic-fpga-architecture.md) — Commercial FHE silicon audit, zero-multiplier 122b `p61` wire reducer, and `ASAP7` / `SG13G2` / `AWS F2` systolic array models.
-  - [`qwen35-real-continual-benchmark.md`](notes/qwen35-real-continual-benchmark.md) — Real `Qwen3.5-0.8B-Base` weights and tokens: frozen layers 0–1 and the layer-2 mixer inputs run in cleartext `f32` on the client, addressing (and with it the keys) is public, and only the 64-step fast-weight epoch (RLWE-encrypted `k_t`, `q_t`; 3-way shared `v_t`; `B61Ext5` adjoint proof) runs under 3-custodian `C_127^(7)` `TM-HSS`, simulated in one process.
-  - [`dark-pouw-real-qwen35-e2e.md`](notes/dark-pouw-real-qwen35-e2e.md) — Layer-0 SwiGLU MLP of `Qwen3.5-0.8B-Base` (40 real tokens) under a single-process simulation of three semi-honest custodians with a trusted dealer: the three projections are mined by `Dark-PoUW` on lattice ciphertexts and settled publicly, `RMSNorm`/`SiLU`/Hadamard run on additive shares, and the embedding, Layer-0 mixer, layers 1–23, final norm and LM head are cleartext `f32`. Results: `validation/results/qwen35_dark_pouw_e2e{,_v2}.json`.
-  - [`scaling-and-custody-validation.md`](notes/scaling-and-custody-validation.md), [`benchmarks-and-rtl-synthesis.md`](notes/benchmarks-and-rtl-synthesis.md) — `Dark-GDN` custody scaling runs (`validation/`) and kernel/RTL benchmark notes; run outputs not archived.
-  - [`gate-closure-audit.md`](notes/gate-closure-audit.md) — status of each review gate (odd-conductor ring, share lift, noise budget, Bench 3, precision fixes), with the commit, code, theorem or test and tooth that settles it, and what is still open.
-  - [`crosspollinated-dark-matrix-hss-vfhe.md`](notes/crosspollinated-dark-matrix-hss-vfhe.md), [`crosspollinated-ozaki-subring-matrix-fhe.md`](notes/crosspollinated-ozaki-subring-matrix-fhe.md), [`openai-math-frontier-evaluation.md`](notes/openai-math-frontier-evaluation.md) — cross-note syntheses and an evaluation write-up.
-- [`spikes/`](spikes/) — Self-contained pure-Python analytical models (`python3 spikes/<script>.py`; analytical models with self-consistency assertions), including `compact_mlwe_lwe_estimate.py`, the lattice estimate for the compact Matrix-LWE parameter set.
-- `lean/` — Zero-`sorry` Lean 4 (`leanprover/lean4:v4.36.0`) proofs of core algebra, hardware reduction, rounding, `Dark-PoUW` arithmetic and cryptanalytic falsifiers: `686` theorems at the time of writing, `148` of which have their axiom footprint pinned by `#guard_msgs` in `AuditAxioms.lean`.
-- `crates/dark-pouw/` — `Dark-PoUW`: seeded subring-RLWE (`N = 2,304`, $Q_{\mathrm{PT6}} \approx 2^{47.3}$, `6` RNS planes, implemented with the 3-custodian path) and `p61` RLWE (`N = 4,608`) encryption of activations against public weights, compact Matrix-LWE with custodian weight hints, prime-plane `Ozaki-II` mining with `KW25` tile tickets, winning-tile proofs, and public Freivalds settlement; `bench_dark_pouw` and the `qwen35_dark_pouw_e2e` driver.
-- `crates/dark-nonlin/` — Semi-honest 3PC `RMSNorm`, `DPF` spline `SiLU`, Beaver products and rescaling on additive `Fp61` shares with a trusted dealer, used by the e2e driver.
-- `validation/` — `Dark-GDN` scaling/custody harness (`run_scaling_suite`, `measure.py`); `validation/results/` holds the archived measurement artifacts (`qwen35_dark_pouw_e2e.json`, `qwen35_dark_pouw_e2e_v2.json`).
-- `paper/`, `paper2/`, `paper-dark-pouw/` — Typst manuscripts (`TM-HSS` / `Dark-GDN` custody; Gaussian-period `Ozaki-II` Matrix-FHE and Riesel-61 systolic silicon; `Dark-PoUW`).
-- `benches/` & `rtl/` — Compiled Rust (`AdvSIMD` / `AVX2`) kernel & `Dark-GDN` system benchmarks; `p61` systolic RTL with a Verilator testbench, a Yosys structural check (FPGA mapping) and a mutation check of the lazy-MAC guard (`rtl/check_guard_tooth.sh`); the cosimulation, synthesis, fan-out and mutation logs are in `validation/results/` (`tb_p61_pe.log`, `rtl_synth_check.log`, `rtl_tile_fanout.log`, `rtl_guard_tooth.log`).
+- `crates/dark-pouw/`: Dark-PoUW (seeded subring-RLWE at `N = 2,304` with 6 RNS planes, `p61` RLWE at
+  `N = 4,608`, compact Matrix-LWE with custodian weight hints, prime-plane Ozaki-II mining with tile
+  tickets, winning-tile proofs, public Freivalds settlement), C127 `ct x ct` and its Vulkan datapath,
+  the Vulkan miner, the three-process Bonsai layer-0 binary and the custodian daemon.
+- `crates/dark-nonlin/`: 3-custodian `RMSNorm`, DPF/DCF spline `SiLU`, Beaver products and rescaling on
+  additive `Fp61` shares.
+- `crates/dark-fhe-active/`: the actively secure threshold Matrix-LWE harness and bench.
+- `crates/dark-pcg-custody/`: silent sparse Ring-LPN / GGM correlation generation and revocable
+  secret-shared template custody for three custodians.
+- `benches/`: Rust kernel and Dark-GDN system benchmarks, and the Qwen3.5 continual-memory epoch.
+- `validation/`: the Dark-GDN scaling and custody harness, the lattice estimators, and
+  `validation/results/`, the archived measurements every `[Measured]` tag points at.
+- `lean/`: Lean 4 (`leanprover/lean4:v4.36.0`) proofs of the algebra, rounding, Dark-PoUW arithmetic,
+  authenticated shares, verified gates, active FHE, concrete lattice security and the cryptanalytic
+  falsifiers, plus the RTL reducer: about 1,000 `theorem`/`lemma` declarations, 199 of them with their
+  axiom footprint pinned by `#guard_msgs` in `AuditAxioms.lean`, no `sorry`.
+- `lean-real/`: statements over the reals that need Mathlib (`HfhssReal`), built on `lean/`.
+- `spikes/`: Python analytical models and falsifier suites (`python3 spikes/<script>.py`). Their figures are
+  `[Modeled]`, except the lattice estimates, which are tied to the Rust samplers.
+- `rtl/`: `p61` systolic RTL with a Verilator testbench, a Yosys structural check and a lazy-MAC guard
+  mutation check; logs in `validation/results/` (`tb_p61_pe.log`, `rtl_synth_check.log`,
+  `rtl_tile_fanout.log`, `rtl_guard_tooth.log`).
+- `paper/`, `paper2/`, `paper-dark-pouw/`: Typst manuscripts (TM-HSS / Dark-GDN custody; Gaussian-period
+  Ozaki-II matrix FHE and Riesel-61 systolic silicon; Dark-PoUW).
+- `docs/`: a static page with test vectors and a JavaScript verifier.
+- `notes/`: one note per construction or measurement. Section 1 links the measured ones and section 1a
+  the modeled designs. The rest: [`gate-closure-audit.md`](notes/gate-closure-audit.md),
+  [`theorem-chain.md`](notes/theorem-chain.md),
+  [`qwen35-real-continual-benchmark.md`](notes/qwen35-real-continual-benchmark.md),
+  [`scaling-and-custody-validation.md`](notes/scaling-and-custody-validation.md),
+  [`benchmarks-and-rtl-synthesis.md`](notes/benchmarks-and-rtl-synthesis.md),
+  [`crosspollinated-ozaki-subring-matrix-fhe.md`](notes/crosspollinated-ozaki-subring-matrix-fhe.md),
+  [`openai-math-frontier-evaluation.md`](notes/openai-math-frontier-evaluation.md) (falsifiers of
+  results from the 2026 `openai/math` papers).
