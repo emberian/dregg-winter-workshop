@@ -61,6 +61,7 @@
 //! Lean: `PanZk.Zkvm.VoleQsRbr.Params.ok` is the same three conditions, and the round theorems
 //! there take a parameter set satisfying it.
 
+pub mod agg;
 pub mod field;
 pub mod ro;
 pub mod vole;
@@ -486,6 +487,11 @@ impl ProverState<'_> {
         let h = VoleHash::new(chall1, self.shape.lhat, self.params.hash_rows);
         let u_hash = h.hash(&self.u0);
         let vh: Vec<_> = self.cols.iter().map(|c| h.hash(c)).collect();
+        Msg2 { u_hash, h_v: h_v_digest(&vh), d: self.masked_witness() }
+    }
+
+    /// `d = w + u_0` on the committed wires, `ell` bits.
+    fn masked_witness(&self) -> Vec<u64> {
         let mut d = vec![0u64; words(self.shape.ell)];
         for (wire, s) in self.shape.slots.iter().enumerate() {
             if let Slot::Committed(t) = *s {
@@ -495,7 +501,7 @@ impl ProverState<'_> {
                 }
             }
         }
-        Msg2 { u_hash, h_v: h_v_digest(&vh), d }
+        d
     }
 
     /// Per wire, `(bit, tag)`.
