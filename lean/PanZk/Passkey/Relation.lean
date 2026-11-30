@@ -206,6 +206,10 @@ private def origin : List Nat := codePoints (ascii "https://example.com")
 
 -- base64url("test-challenge-bytes") = "dGVzdC1jaGFsbGVuZ2UtYnl0ZXM"
 #guard base64url chal == ascii "dGVzdC1jaGFsbGVuZ2UtYnl0ZXM"
+-- CCDToString: an escaped quote and backslash, a control character as `\u`, a non-ASCII scalar
+-- as UTF-8 (the Rust prover's `ccd_to_string` test checks the same bytes)
+#guard ccdToString [0x61, 0x22, 0x62, 0x5C, 0x63, 0x01, 0x64, 0xE9] ==
+  [0x22, 0x61, 0x5C, 0x22, 0x62, 0x5C, 0x5C, 0x63, 0x5C, 0x75, 0x30, 0x30, 0x30, 0x31, 0x64, 0xC3, 0xA9, 0x22]
 
 private def good : String :=
   "{\"type\":\"webauthn.get\",\"challenge\":\"dGVzdC1jaGFsbGVuZ2UtYnl0ZXM\"," ++
