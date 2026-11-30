@@ -20,10 +20,12 @@ pub enum Pinned {
     DatalogRbac,
     /// `compileStratDescriptor` of `strat_guard.dl` (`Dsig.Emit.Strat.stratFixtures`).
     StratGuard,
+    /// The agent tool-call policy `policy_tool.policy` (`Dsig.Policy.Agent.policyFixtures`).
+    PolicyTool,
 }
 
 impl Pinned {
-    pub const ALL: [Pinned; 7] = [
+    pub const ALL: [Pinned; 8] = [
         Pinned::NfaAbsenceKth20,
         Pinned::NfaAbsenceAkia,
         Pinned::TropicalDualE16V8,
@@ -31,6 +33,7 @@ impl Pinned {
         Pinned::DatalogPath,
         Pinned::DatalogRbac,
         Pinned::StratGuard,
+        Pinned::PolicyTool,
     ];
 
     pub fn name(self) -> &'static str {
@@ -42,6 +45,7 @@ impl Pinned {
             Pinned::DatalogPath => "datalog_path",
             Pinned::DatalogRbac => "datalog_rbac",
             Pinned::StratGuard => "strat_guard",
+            Pinned::PolicyTool => "policy_tool",
         }
     }
 
@@ -75,6 +79,10 @@ impl Pinned {
             Pinned::StratGuard => (
                 include_bytes!("../descriptors/strat_guard.dsig.cbor"),
                 "a27ddec4de36ae6fed8a4d7a4ff89de6b883c8719e9d9f8f3676d852bc6d3799",
+            ),
+            Pinned::PolicyTool => (
+                include_bytes!("../descriptors/policy_tool.dsig.cbor"),
+                "4ca64503436aedddd5cab67e02e52a5d0733aedd8923bd9a91138f9944591972",
             ),
         }
     }
