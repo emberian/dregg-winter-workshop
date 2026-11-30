@@ -97,7 +97,7 @@ construction change with its own tests, not a measurement change.
 
 ## Backend (a) measured on CPU
 
-`validation/results/dark_ram_bench_shared/` (commit `6c6c205`, `bench_dark_ram`, `-C target-cpu=native`, bb2 through
+`validation/results/dark_ram_bench_shared/` (commit `6c6c205`, `bench_dark_ram`, `-C target-cpu=native`, a 32-thread EPYC Milan build box through
 the dispatcher's shared queue: load 11 to 29 on 32 threads, 8 threads used; the timing queue had not started a job
 for hours). Calibrated in the same run: one thread's read bandwidth 33 GB/s, eight threads 51–100 GB/s; the GGM's
 MMO path costs 3.1–4.8 ns per AES block on one thread (`X86AesNi`).
