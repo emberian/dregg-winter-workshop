@@ -128,7 +128,9 @@ fn a_tampered_public_output_is_rejected() {
 }
 
 /// The prover itself adopts the false output: the public cell alone, and the public cell together
-/// with every committed cell of its row in table `w` that held the same value.
+/// with every committed cell of its row in table `w` that held the output's low 16-bit limb (the
+/// limb column `o0` and the operand copies of it). Flipping bit 0 of the low 32-bit half flips bit
+/// 0 of that limb.
 #[test]
 fn a_prover_cannot_claim_a_different_output() {
     for e in examples() {
@@ -144,20 +146,21 @@ fn a_prover_cannot_claim_a_different_output() {
                 e.name
             );
             let mut with_wires = public_only.clone();
+            let limb = old & 0xffff;
             let mut changed = 0;
             for col in with_wires
                 .committed
                 .iter_mut()
                 .filter(|col| col.table == cell.table)
             {
-                if col.values[cell.row] == old {
+                if col.values[cell.row] == limb {
                     col.values[cell.row] ^= 1;
                     changed += 1;
                 }
             }
             assert!(
                 changed > 0,
-                "{}: no committed cell holds the output {cell:?}",
+                "{}: no committed cell holds the output's low limb {cell:?}",
                 e.name
             );
             assert!(
