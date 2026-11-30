@@ -54,8 +54,9 @@
 //! The checks, all on values the input never touches (the key's `EvalFull` output does not depend on `hat`):
 //! 1. **MAC half.** Each evaluator's key output, value half `v` and MAC half `v'`, is an authenticated vector (MAC share
 //!    `v' + Delta_d v`) only if `v' = (Delta_a + Delta_b) v`. The pair opens `X + rho`,
-//!    `X = sum_(m, i) chi'^(m K + i) v^(m)_i`, MAC-checked: its MAC residual is `sum_j chi'^j eps_j + eps_rho` for the
-//!    MAC-half errors `eps`, a polynomial in `chi'` (from the evaluator pair's seed) the dealer cannot cancel.
+//!    `X = sum_(m, i) chi'^(m K + i + 1) v^(m)_i`, MAC-checked: its MAC residual is `sum_j chi'^(j + 1) eps_j + eps_rho`
+//!    for the MAC-half errors `eps`, a polynomial in `chi'` (from the evaluator pair's seed) with no constant term but
+//!    `eps_rho`, which the dealer cannot cancel without `chi'`.
 //!    From here every linear form of the key output carries a valid MAC.
 //! 2. **Bits:** `b^2 = b`, as for the truncation. `r_top = sum_t 2^t b_(F+t)` and `r_low = sum_(i < F) 2^i b_i` are
 //!    linear in them, and with bits they are the ring parts of the opened mask.
@@ -1112,7 +1113,8 @@ impl Party {
             };
             let pw = powers(chi, kb);
             let pw2: Vec<u64> = pw.iter().map(|&x| fp61_mul(x, x)).collect();
-            let xp = powers(chi2, l * kb);
+            // `chi'^(j + 1)`: no coefficient is a constant, so the dealer's `rho` cannot cancel a MAC error on one entry.
+            let xp: Vec<u64> = powers(chi2, l * kb).into_iter().map(|v| fp61_mul(v, chi2)).collect();
             let idx: Vec<u64> = (0..kb as u64).collect();
             let lam = [0, lam1, lam2];
             let party_bit = if lead { 0u8 } else { 1u8 };
