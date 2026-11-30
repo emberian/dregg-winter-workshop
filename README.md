@@ -498,7 +498,7 @@ not that, and the missing RTL-to-Lean equivalence is the same gap such a device 
 
 ### 3.8 Releasing a key on evidence of violation (witness encryption)
 
-A sibling probe in this repository ([`notes/probe-witness-encryption.md`](notes/probe-witness-encryption.md))
+A probe in this repository ([`notes/probe-witness-encryption.md`](notes/probe-witness-encryption.md))
 tested Praxis witness encryption ([ePrint 2026/2971](https://eprint.iacr.org/2026/2971)) on our
 relations. The idea is a custodian-free escrow: an inspection key encrypted so that anyone holding
 evidence of a violation can decrypt it. The probe measured one SHA-256 preimage statement, encrypted
@@ -703,8 +703,8 @@ lean/Emit.lean              aikwua-emit: writes or checks the descriptor artifac
 lean/Axioms.lean            #print axioms for the three headline theorems
 crates/aikwua-telemetry/    the proof system, its tests and a cost example
 scripts/dsig_pin_drift.py   checks the Lean and Rust dsig-v2 pins agree on what is used
-notes/probe-*.md, probe/    exploratory probes by a sibling lane (witness encryption, garbled RAM),
-                            each with its own verdict
+notes/probe-*.md, probe/    exploratory probes (witness encryption, garbled RAM), each with its
+                            own verdict
 ```
 
 Lean (v4.36.0, dsig-v2 as a Lake dependency; the dependency's import closure is large, so build
