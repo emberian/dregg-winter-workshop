@@ -483,6 +483,87 @@ def emit_row(name, q, n, view, fixed, note, out, summary):
               file=sys.stderr, flush=True)
 
 
+# ---- primal hybrid (`PrimalHybrid.lean`): guess g coordinates, then primal uSVP on n - g ----
+
+PH_STEP = 8
+
+
+def ph_gbits(w):
+    """`guessBitsLo w`: 2^40 (log2 W - log2 wmax), rounded down."""
+    return log2lo(sum(w)) - log2hi(max(w))
+
+
+def ph_cost_ok(C, T, gb, g0, X):
+    """`PhCost`."""
+    return 2000 * T.numerator * S <= C.sieve * X * S * T.denominator + 2000 * g0 * gb * T.denominator
+
+
+_PH_MIN = {}
+
+
+def ph_min_beta(P, g, kannan):
+    key = (P.n, P.q, P.ss, P.se, g, kannan)
+    if key not in _PH_MIN:
+        _PH_MIN[key] = primal_min_beta(Params(P.n - g, P.q, P.ss, P.se), kannan)
+    return _PH_MIN[key]
+
+
+def ph_cert(P, C, T, w):
+    """Blocks `(g0, X)` of width `PH_STEP` with `X` BKZ's least block size at the block's smallest
+    dimension, ending with the guess-only block; None if some block's cost falls short of `T`."""
+    gb = ph_gbits(w)
+    if gb <= 0:
+        return None
+    glast = -(-(T.numerator * S) // (gb * T.denominator))
+    blocks, g0 = [], 0
+    while g0 < glast:
+        g1 = min(g0 + PH_STEP, glast)
+        X = ph_min_beta(P, g1 - 1, C.kannan)
+        if not ph_cost_ok(C, T, gb, g0, X):
+            return None
+        blocks.append((g0, X))
+        g0 = g1
+    blocks.append((glast, 0))
+    return blocks
+
+
+def emit_primal_hybrid_row(name, q, n, view, out, summary):
+    P, w, k = row_params(q, n, view)
+    gb = ph_gbits(w)
+    out.append(f"\n/-! ## `{name}`: primal hybrid -/\n")
+    for tag, cname, C in MODELS:
+        T, blocks = best(lambda t: ph_cert(P, C, t, w), Fr(400), lo=Fr(50))
+        pre = f"{name}.{tag}.ph"
+        for i, ((g0, X), (g1, _)) in enumerate(zip(blocks, blocks[1:])):
+            out.append(f"theorem {pre}.scan{i} :\n    allFrom (primalExcluded ({name}.params.drop {g1 - 1}) {cname}.kannan) 50 "
+                       f"({X} - 50) = true := by decide +kernel")
+        term = f"(phBlocks_last (by decide +kernel))"
+        for i in reversed(range(len(blocks) - 1)):
+            term = f"(phBlocks_cons (by decide) (by decide) (by decide) {pre}.scan{i} (by decide +kernel)\n      {term})"
+        lst = "[" + ", ".join(f"({g0}, {X})" for g0, X in blocks) + "]"
+        out.append(f"\ntheorem {pre}.ok :\n    PrimalHybridOK {name}.params {cname} {T.numerator} {T.denominator} {name}.weights ({gb})\n"
+                   f"      {lst} :=\n  ⟨by decide, by decide, by decide, by decide +kernel, by decide, by decide +kernel, rfl,\n"
+                   f"    {term}⟩")
+        out.append(f"\n/-- `{name}`, {tag}: the primal hybrid costs at least `{float(T):.1f}` bits for every guess count. -/")
+        out.append(f"theorem {pre} : PrimalHybridBound {name}.params {cname} {name}.weights ({T.numerator}, {T.denominator}) :=\n"
+                   f"  primalHybridBound_of_ok (by decide) {pre}.ok")
+        # teeth: the threshold is the largest the certificate shape admits, and each block's X is attained
+        tn = T + Fr(1, 10)
+        bad = next(i for i, (g0, X) in enumerate(blocks) if not ph_cost_ok(C, tn, gb, g0, X))
+        g0, X = blocks[bad]
+        out.append(f"\n/-- One notch above, block `g₀ = {g0}` of the certificate falls short. -/")
+        out.append(f"theorem {pre}.cost_fails_above :\n    ¬ PhCost {cname} {tn.numerator} {tn.denominator} ({gb}) {g0} {X} := "
+                   f"by decide +kernel")
+        g0, X = blocks[0]
+        g1 = blocks[1][0]
+        out.append(f"\n/-- BKZ-`{X}` is not excluded at dimension `n - {g1 - 1}`: the first block's bound is tight. -/")
+        out.append(f"theorem {pre}.scan0_tight :\n    primalExcluded ({name}.params.drop {g1 - 1}) {cname}.kannan {X} = false "
+                   f":= by decide +kernel")
+        summary.append(dict(row=name, model=tag, attack="primal_hybrid", bits=float(T), blocks=len(blocks)))
+        print(f"{name:22s} {tag:9s} primal hybrid >= {float(T):.1f}  blocks {len(blocks)}  binding g0 = {blocks[bad][0]}",
+              file=sys.stderr, flush=True)
+
+
 P61 = (1 << 61) - (1 << 54) + 1
 RING_MODELS = (("classical", "validationClassical", Model(584, zeta=0, eps=0, kannan=True)),
                ("quantum", "validationQuantum", Model(514, zeta=0, eps=0, kannan=True, grover=True)))
@@ -627,6 +708,13 @@ def main():
         for row in rws:
             emit_ring_row(*row, out, summary)
         with open(os.path.join(args.lean_dir, fname + ".lean"), "w") as fh:
+            fh.write("\n".join(out) + "\n" + FOOTER)
+    if args.group is None or "PrimalHybridRows" in args.group:
+        out = [HEADER.replace("import Hfhss.ConcreteSecurity.Rows",
+                              "import Hfhss.ConcreteSecurity.Shipped.Planes6\nimport Hfhss.ConcreteSecurity.PrimalHybrid")
+               .format(title="Primal hybrid for the deployed row (`ConcreteSecurity/Shipped/PrimalHybridRows.lean`)")]
+        emit_primal_hybrid_row("planes6", math.prod(LLAMA_PRIMES[:6]), LLAMA_D[6], "oneCorrupt", out, summary)
+        with open(os.path.join(args.lean_dir, "PrimalHybridRows.lean"), "w") as fh:
             fh.write("\n".join(out) + "\n" + FOOTER)
     if args.group is None or "Teeth" in args.group:
         out = [HEADER.format(title="Teeth for the plane table (`ConcreteSecurity/Shipped/Teeth.lean`)")]

@@ -222,6 +222,18 @@ theorem phBlocksCheck_sound {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {g
       exact ⟨⟨of_decide_eq_true h1, of_decide_eq_true h2, of_decide_eq_true h3, h4, of_decide_eq_true h5⟩,
         ih h6⟩
 
+/-- `PhBlocks` built one block at a time, so that a row proves each block's `allFrom` scan as its own
+    kernel evaluation. -/
+theorem phBlocks_cons {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {gb : Int} {g₀ X g₁ X' : Nat}
+    {rest : List (Nat × Nat)} (h1 : g₀ < g₁) (h2 : g₁ ≤ P.n + 1) (h3 : 50 ≤ X)
+    (h4 : allFrom (primalExcluded (P.drop (g₁ - 1)) C.kannan) 50 (X - 50) = true)
+    (h5 : PhCost C Tnum Tden gb g₀ X) (hr : PhBlocks P C Tnum Tden gb ((g₁, X') :: rest)) :
+    PhBlocks P C Tnum Tden gb ((g₀, X) :: (g₁, X') :: rest) :=
+  ⟨⟨h1, h2, h3, h4, h5⟩, hr⟩
+
+theorem phBlocks_last {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {gb : Int} {g₀ X : Nat}
+    (h : PhCost C Tnum Tden gb g₀ 0) : PhBlocks P C Tnum Tden gb [(g₀, X)] := h
+
 /-- A certificate from evaluated checks. Each hypothesis is about closed data in a shipped row and is
     closed by `decide` (`decide +kernel` for the two that run the `log2` certificates and the scan). -/
 theorem primalHybridOK_of_checks {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {w : List Nat} {gb : Int}
@@ -372,5 +384,18 @@ theorem primal_hybrid_cost_ge (R : RealLog K) {P : LweParams} (C : CostModel) (h
     exact phBlocksOK_sound R C hP hT hW hm hgb hH hs hβ hsucc hG b rest hbl (by omega)
 
 end Field
+
+/-- The primal-hybrid bound for a row: for every `RealLog` structure, every guess count, sample
+    count, block size `β ≥ 50` at which BKZ solves the reduced instance, and every candidate list,
+    the primal hybrid costs at least `T` bits. -/
+def PrimalHybridBound (P : LweParams) (C : CostModel) (w : List Nat) (T : Nat × Nat) : Prop :=
+  ∀ {K : Type} [Field K] [LE K] [LT K] [IsLinearOrder K] [LawfulOrderLT K] [OrderedRing K] (R : RealLog K)
+    (g m β N : Nat) (mass : K), 50 ≤ β → Lattice.primalSucceeds R (P.drop g) C m β → GuessList w g N mass →
+      (T.1 : K) / (T.2 : K) ≤ Lattice.primalHybridCost C R β N mass
+
+theorem primalHybridBound_of_ok {P : LweParams} {C : CostModel} {w : List Nat} {T : Nat × Nat} {gb : Int}
+    {blocks : List (Nat × Nat)} (hP : P.WF) (h : PrimalHybridOK P C T.1 T.2 w gb blocks) :
+    PrimalHybridBound P C w T :=
+  fun R g m β N mass hβ hs hG => primal_hybrid_cost_ge R C hP h g m β N mass hβ hs hG
 
 end Hfhss.ConcreteSecurity
