@@ -3,7 +3,7 @@
 //! One JSON line per (size, kind, seed, T): pool, the exact welfare-maximizing CCE over the pool
 //! (dual simplex, float pivots then the exact basis solve), the δ = 1/2 margin LP by the dual
 //! simplex and by PDHG, each rounded to the smallest passing dyadic denominator, and the exact
-//! check of every weighting. Then one CE line per general seed at the small size and T = 64,
+//! check of every weighting. Then CE lines per general seed at the small size, T = 64 and 512,
 //! the secret-operation counts, and a roofline row per accelerator for one Hedge round.
 use dsig_dark_coord::optcert::cce::*;
 use dsig_dark_coord::optcert::lp::{GapBound, Q, q, q_frac, to_f64};
@@ -17,6 +17,8 @@ const PIVOT_CAP: usize = 200_000;
 /// PDHG iteration cap for the measurement (a certificate extraction, with an exact solve, every
 /// 32 iterations).
 const PDHG_CAP: usize = 4096;
+/// The CE LP has up to `n·m·(m−1)` rows and the simplex keeps a dense `B⁻¹`: cap it lower.
+const CE_PIVOT_CAP: usize = 20_000;
 
 fn ms(t: Instant) -> f64 {
     (t.elapsed().as_secs_f64() * 1e3 * 1000.0).round() / 1000.0
@@ -122,7 +124,7 @@ fn run_ce(n: usize, m: usize, seed: u64, rounds: usize) {
     let pool = build_pool(&g, seed, rounds, 20);
     let mlp = margin_lp(&g, &pool.profiles, Equilibrium::Ce, &q(0)).expect("pool shapes");
     let t = Instant::now();
-    let r = solve_margin_exact(&mlp, PIVOT_CAP);
+    let r = solve_margin_exact(&mlp, CE_PIVOT_CAP);
     let t_lp = ms(t);
     let head = format!(
         "{{\"kind\":\"ce\",\"n\":{n},\"m\":{m},\"seed\":{seed},\"T\":{rounds},\"pool\":{},\"rows\":{},\"exempt_rows\":{},\"lp_ms\":{t_lp}",
@@ -205,7 +207,9 @@ fn main() {
         }
     }
     for seed in 0..seeds {
-        run_ce(10, 20, seed, 64);
+        for t in [64, 512] {
+            run_ce(10, 20, seed, t);
+        }
     }
     for (n, m) in [(10, 20), (20, 20)] {
         counts(n, m, 512, 512, 128, Equilibrium::Cce);
