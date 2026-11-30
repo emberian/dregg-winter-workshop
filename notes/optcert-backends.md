@@ -279,7 +279,7 @@ What the failures are, from the run's own diagnostics (`NoCertificateWithin` car
   fixed-point variant that keeps the adaptive rule's speed (for example, a step computed once in
   the clear from public `A` by the adaptive rule on a public proxy instance).
 
-Warm start from the base optimum helps PDHG by 10–20%, against 8–40× for the simplex.
+Warm start from the base optimum cuts PDHG medians by 6–36% (largest for the fixed weight at 300 buses), against 8–40× fewer pivots for the simplex.
 
 **Where the time goes (Amdahl).** One PDHG iteration costs about 12 µs at 300 buses: 3000
 vanilla iterations ran in 37 ms. The certified PDLP runs took 1.3–5.4 s, so exact extraction
