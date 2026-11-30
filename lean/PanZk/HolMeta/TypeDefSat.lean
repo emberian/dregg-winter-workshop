@@ -109,9 +109,10 @@ theorem checkText_tdModel {text : String} {r : Report} (h : checkText text = .ok
     intro d hd
     have hdo := hok.defs d hd
     cases d with
-    | cdef name rhs => exact sat_cdef B V hdo.2
+    | cdef name rhs => exact sat_cdef B V hdo.cdef_inv.2
     | tdef name absN repN vs pred =>
-      exact sat_tdef B V hdo.2 (dOk_of_image hs _ _ (Nat.le_refl _) hdo.1) (hinh _ hd)
+      exact sat_tdef B V hdo.tdef_inv.2.1 (dOk_of_image hs _ _ (Nat.le_refl _) hdo.tdef_inv.1)
+        (hinh _ hd)
   exact checkText_sat h hth _ (sat_setFvar (sat_append hax hdefs) φ)
 
 /-- A theorem that records no type definition holds in the model of

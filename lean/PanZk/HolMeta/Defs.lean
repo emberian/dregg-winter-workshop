@@ -161,7 +161,7 @@ theorem ruleDefineConst_rel {s s' : Store} {name : OTName} {rhs : Term}
       · intro d hd
         simp only [List.mem_singleton] at hd
         subst hd
-        exact ⟨e₁₃.tm _ ht.1, hwf⟩
+        exact .cdef _ _ (e₁₃.tm _ ht.1) hwf
       · obtain ⟨w⟩ := ht.2
         refine Deriv.ax _ _ ?_ ?_ (fun _ hm => by cases hm)
         · rw [hee]
