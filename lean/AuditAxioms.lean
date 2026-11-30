@@ -109,6 +109,7 @@ import all Qsag.Protocol.Aggregation.UcGames
 import all Qsag.Protocol.Aggregation.WhirAssignmentRecovery
 import all Qsag.Protocol.Aggregation.ZkHemV2
 import all Qsag.Protocol.Aggregation.ZkHemV2RateHalfJohnson
+import all Qsag.Protocol.Aggregation.RateHalfFoldWeld
 import all Qsag.Protocol.Aggregation.ZkHemV2ComposedZkAndCerts
 import all Qsag.Protocol.Aggregation.ZkHemV2PackedFiberCerts
 import all Qsag.Protocol.Aggregation.ZkHemV2ScheduleCert
@@ -524,6 +525,7 @@ run_cmd do
     `Qsag.Protocol.Aggregation.WhirAssignmentRecovery,
     `Qsag.Protocol.Aggregation.ZkHemV2,
     `Qsag.Protocol.Aggregation.ZkHemV2RateHalfJohnson,
+    `Qsag.Protocol.Aggregation.RateHalfFoldWeld,
     `Qsag.Protocol.Aggregation.ZkHemV2ComposedZkAndCerts,
     `Qsag.Protocol.Aggregation.ZkHemV2PackedFiberCerts,
     `Qsag.Protocol.Aggregation.ZkHemV2ScheduleCert,
