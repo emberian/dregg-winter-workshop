@@ -278,3 +278,23 @@ fn tooth_output_types_are_shape_checked() {
     assert!(with_output_tys([0, 2, 0]).is_err(), "a width-less output typed as a word");
     assert!(with_output_tys([0, 2, 2]).is_err(), "a field wire typed as an index");
 }
+
+/// A circuit whose input types or widths do not cover its public inputs is refused by the
+/// public-input check (`check_public`, which `verify_region` runs before reading the proof, and
+/// `fill_witness` before filling): the verifier would otherwise read fewer public inputs than
+/// the circuit has, leaving the rest to the prover.
+#[test]
+fn tooth_short_input_types_are_refused() {
+    let (_, r, spec) = pinned_regions().unwrap().into_iter().find(|(n, _, _)| n == "divrem").unwrap();
+    let ins = [Val::W(9), Val::W(2)];
+    let mut p = pinned_region(&r, &spec).unwrap().clone();
+    assert!(fill_witness(&p, &ins).is_ok());
+    p.circuit.input_tys.pop();
+    p.circuit.input_bits.pop();
+    for short in [&ins[..], &ins[..1]] {
+        match fill_witness(&p, short) {
+            Err(WeldError::Port(m)) => assert_eq!(m, "the circuit has the wrong number of input types or widths"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
