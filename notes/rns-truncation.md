@@ -140,3 +140,51 @@ Every Bonsai site truncates its input first, so the last two rows are the compar
 - `m61 = 2^61 - 1` is not proved prime in Lean, so `bit_of_square` and the one-hot sketch soundness (`one_hot_sketch_soundness`, generic over `FinFieldSpec`) are instantiated for `p61` only; plane `q` relies on the (classical) primality of `m61`.
 - The bit cost could shrink: the zero test is one element per check (a coin-combined test would hand over one word per call at two more rounds), and the carry bits are checked one square each.
 - The privacy theorem models the pads as independent uniform field elements and the key share as simulatable; the latter is the computational `DPF` assumption, outside the statistical statement.
+
+## 8. Measured in place (two planes against `--trunc-bits`, same binary, same box)
+
+Bytes are exact (sums over the three custodians, online + offline). Rounds are the max custodian's. Wall times are from dispatcher timing jobs on reserved cores.
+
+### Sarvam-30B MoE layer 1 (`sarvam_moe_3proc`, whole layer: router, top-k, shared and routed experts, splines on `spline_v2`)
+
+`validation/results/sarvam_moe_rns_overhead.json` (f2f40b1, timing job). PIR and ORAM strategies have no two-plane construction yet and refuse without `--trunc-bits`.
+
+| T | Strategy | Fp61 (bit-dealt) | Rounds | Two planes | Rounds | Bytes ratio | max abs err Fp61 / Zm | Client MAC |
+|---:|---|---:|---:|---:|---:|---:|---|---|
+| 8 | `leaky` | 3,686.8 MB | 1,201 | 467.9 MB | 655 | 7.88x | 1.1e-4 / 6.5e-5 | ok / ok |
+| 8 | `dlsn` | 3,716.2 MB | 1,211 | 526.6 MB | 667 | 7.06x | 7.3e-5 / 1.6e-4 | ok / ok |
+| 8 | `union` | 3,697.7 MB | 1,223 | 488.4 MB | 675 | 7.57x | 3.2e-5 / 7.8e-5 | ok / ok |
+| 8 | `stub` | 917.4 MB | 1,164 | 123.5 MB | 640 | 7.43x | (stub) | ok / ok |
+| 1 | `leaky` | 460.9 MB | 1,201 | 58.5 MB | 655 | 7.88x | 1.5e-5 / 7.1e-6 | ok / ok |
+| 1 | `dlsn` | 464.6 MB | 1,211 | 65.8 MB | 667 | 7.06x | 8.8e-6 / 1.7e-5 | ok / ok |
+| 1 | `union` | 462.3 MB | 1,223 | 60.1 MB | 675 | 7.69x | 1.2e-5 / 6.6e-6 | ok / ok |
+
+`Party::rns_stat_dist` (union bound over the run's openings) is `5.9e-16` at T = 8.
+
+Per stage, `dlsn`, T = 8: `dlsn_swiglu` 2,769.0 MB to 343.7 MB (8.1x), `shared` 379.1 to 55.3 (6.9x), `output` 326.9 to 2.6 (125x: its truncation and range check), `router_topk` 178.5 to 56.3 (3.2x; rounds 743 to 491), `router_sigmoid` 26.8 to 6.5 (4.1x). The purely linear stages (`dlsn_scatter`, `dlsn_select`, `input`) double (0.5x), as two planes must. What is left in the two-plane layer is splines and doubled products, not truncations.
+
+### Ternary Bonsai 2.5 27B layer 0, Mode A, 8 tokens
+
+`validation/results/bonsai27b_3proc_rns_overhead_t8.json` (9d50862, timing job). `--trunc-bits` and `--fp61-generic` (the ring-generic block at R = Fp61) have identical bytes in every stage. Output against the f64 reference: cos `0.9999992` (bits), `0.9999992` (two planes); max abs error `0.065` and `0.049`. Client MAC ok in all three runs. The two-plane run had `--trace` on (named intermediates opened to the client), which only adds bytes to it.
+
+Total: 15,243.5 MB and 1,109 stage rounds (bit-dealt) against 1,694.9 MB and 384 (two planes): **9.0x fewer bytes, 2.9x fewer rounds**. Wall 82.3 s against 10.6 s.
+
+| Stage | Bits MB | Rounds | Two planes MB | Rounds | Ratio |
+|---|---:|---:|---:|---:|---:|
+| `silu_mlp` | 6,445.1 | 27 | 820.0 | 9 | 7.9x |
+| `gated_norm` | 2,482.4 | 384 | 312.7 | 131 | 7.9x |
+| `silu_conv` | 2,147.0 | 16 | 449.6 | 6 | 4.8x |
+| `gdn_forward_sub` | 984.5 | 55 | 17.8 | 19 | 55.3x |
+| `rmsnorm_post` | 824.6 | 75 | 19.7 | 26 | 41.8x |
+| `gdn_mix` | 535.0 | 26 | 14.7 | 10 | 36.4x |
+| `l2norm_qk` | 465.3 | 364 | 18.2 | 123 | 25.6x |
+| `rmsnorm_in` | 415.9 | 70 | 16.4 | 25 | 25.3x |
+| `out_proj` | 408.6 | 6 | 3.3 | 2 | 124.7x |
+| `residual_out` | 408.6 | 6 | 3.3 | 2 | 124.7x |
+| `decay_exp` | 82.7 | 40 | 8.4 | 15 | 9.9x |
+| `gdn_gram` | 22.7 | 9 | 4.7 | 5 | 4.8x |
+| `gates_beta_g` | 20.1 | 30 | 4.2 | 10 | 4.8x |
+| `input_auth` | 1.0 | 1 | 2.0 | 1 | 0.5x |
+| `setup` | 0.0 | 0 | 0.0 | 0 | 1.0x |
+
+Not yet measured: the 48-token Bonsai block against the 97.6 GB baseline (the 8-token ratio is the in-place figure for now; the decay matrix grows quadratically in T, so the 48-token ratio is a separate measurement, not an extrapolation).
