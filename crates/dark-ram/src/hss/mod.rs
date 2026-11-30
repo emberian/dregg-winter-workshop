@@ -6,6 +6,7 @@
 //! - [`ahmac`]: RLWE aHMAC (ILL25a): Auth, EvalTag, EvalKey on CP-RLWE public data; error analysis.
 //! - [`prf`]: the wire-mask PRF evaluated inside the HSS (five HSS multiplications per mask character).
 //! - [`hgate`]: HGate, privacy-free (Eq. (1)) and private with PRF masks (Eq. (2), Algorithm 1).
+//! - [`paillier`]: Paillier HSS (Orlandi–Scholl–Yakoubov 2021) with errorless distributed discrete log.
 //!
 //! **Security model.** Semi-honest garbler and evaluator. The aHMAC tag equation is checked by the designated
 //! verifier (the garbler, who knows `s`). RLWE parameters are 128-bit only at `N >= 2^13` (see [`bks`] and
@@ -16,5 +17,6 @@
 pub mod ahmac;
 pub mod bks;
 pub mod hgate;
+pub mod paillier;
 pub mod prf;
 pub mod ring;

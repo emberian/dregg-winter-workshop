@@ -20,6 +20,10 @@ num-traits = "0.2"
 name = "bench_dark_ram"
 path = "src/bin/bench_dark_ram.rs"
 
+[[bin]]
+name = "bench_hss_gate"
+path = "src/bin/bench_hss_gate.rs"
+
 [profile.release]
 opt-level = 3
 codegen-units = 1
