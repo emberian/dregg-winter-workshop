@@ -705,4 +705,42 @@ mod tests {
             assert!(chi(&hist[0][k], &hist[1][k]) < 37.7, "statistic {k}");
         }
     }
+
+    /// The encoding of the unit coefficient vector at position `k` on the domain `dom`.
+    fn unit_encoding(params: &ZkPcsParams, dom: &AffineDomain, k: usize) -> Vec<BinExt> {
+        let mut p = vec![BinExt::ZERO; 1 << params.v()];
+        p[k] = BinExt::ONE;
+        affine_ntt(&p, params.d0(), dom, 0)
+    }
+
+    /// Lemma 4.4 needs `W_l = X_(2^l)` (the first pad's basis polynomial, a factor of every pad's)
+    /// to be nonzero at every point the query phase can open. On the shipped affine domain
+    /// `X^d0 + span(1, ..., X^(d0-1))` it has no zero. On the linear subspace of the same
+    /// dimension, the same twiddle bases with every shift `0`, it vanishes on the `2^l` points
+    /// of `span(1, ..., X^(l-1))`, and an opened symbol there would carry no pad.
+    #[test]
+    fn pads_factor_has_no_zero_on_the_domain() {
+        let params = ZkPcsParams::qrom_128(L).unwrap();
+        let dom = AffineDomain::new(params.d0(), params.v());
+        assert!(unit_encoding(&params, &dom, 1 << L).iter().all(|&x| x != BinExt::ZERO));
+        let mut linear = AffineDomain::new(params.d0(), params.v());
+        linear.sh.iter_mut().for_each(|s| *s = GF2_64(0));
+        let zeros = unit_encoding(&params, &linear, 1 << L).iter().filter(|&&x| x == BinExt::ZERO).count();
+        assert_eq!(zeros, 1 << L);
+    }
+
+    /// The novel basis's high polynomials factor as `X_(2^l + j) = W_l X_j` for every pad
+    /// `j < kappa < 2^l`: the hypothesis `hH` of `Dsig.Crypto.PadsInterpolation.pads_right_inverse`,
+    /// pointwise on the shipped domain.
+    #[test]
+    fn high_basis_is_the_factor_times_the_low_basis() {
+        let params = ZkPcsParams::qrom_128(L).unwrap();
+        assert!(params.pads < 1 << L, "the pads stay below 2^(l+1)");
+        let dom = AffineDomain::new(params.d0(), params.v());
+        let w = unit_encoding(&params, &dom, 1 << L);
+        for j in [0, 1, 2, 7, 100, params.pads - 1] {
+            let (hi, lo) = (unit_encoding(&params, &dom, (1 << L) + j), unit_encoding(&params, &dom, j));
+            assert!(hi.iter().zip(&lo).zip(&w).all(|((&h, &x), &f)| h == f * x), "pad {j}");
+        }
+    }
 }

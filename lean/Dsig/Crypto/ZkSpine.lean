@@ -1,4 +1,5 @@
 import Dsig.Crypto.ZkBitPcs
+import Dsig.Crypto.PadsInterpolation
 
 /-!
 # `Dsig.Crypto.ZkSpine`
@@ -601,6 +602,58 @@ theorem spine_simulator (h2 : (2 : F) = 0)
   · exact basefold_simulator_bijection P.SM AinvM hAM _ _ hqM P.αM c.cM
 
 end Spine
+
+/-! ## The spine's simulator with Lemma 4.4 discharged -/
+
+section Triangular
+
+open Dsig.Crypto.PadsInterpolation (basis pads_right_inverse)
+
+variable {F : Type} [Field F] (P : Pub F)
+
+/-- `spine_simulator` with the right inverses of both openings' pads maps obtained from
+`Dsig.Crypto.PadsInterpolation.pads_right_inverse` instead of assumed: each shape's high basis
+values factor as `w_i h_j(x_i)` through a degree-triangular basis at distinct points with nonzero
+weights. -/
+theorem spine_simulator_of_triangular_pads (h2 : (2 : F) = 0)
+    (Wsc : Nat → (Nat → Nat → Bool) → Nat → Nat → F)
+    (bankMsg : (Nat → Nat → Nat → F) → Nat → F) (rhoInv : Nat → F) (pinv : Nat → Nat → F)
+    (CT CM : Nat → Nat → F) (xT wT xM wM : Nat → F)
+    (hHT : ∀ j i, j < P.ST.κ → i < P.ST.q → P.ST.H j i = wT i * basis CT j (xT i))
+    (hHM : ∀ j i, j < P.SM.κ → i < P.SM.q → P.SM.H j i = wM i * basis CM j (xM i))
+    (hleadT : ∀ j, CT j j ≠ 0) (hleadM : ∀ j, CM j j ≠ 0)
+    (hwT : ∀ i, i < P.ST.q → wT i ≠ 0) (hwM : ∀ i, i < P.SM.q → wM i ≠ 0)
+    (hdistT : ∀ i j, i < P.ST.q → j < P.ST.q → i ≠ j → xT i ≠ xT j)
+    (hdistM : ∀ i j, i < P.SM.q → j < P.SM.q → i ≠ j → xM i ≠ xM j)
+    (hqT : P.ST.q ≤ P.ST.κ) (hqM : P.SM.q ≤ P.SM.κ)
+    (hadd : ∀ k a b, P.coord k (a + b) = P.coord k a + P.coord k b)
+    (hm : P.ST.m = P.Yw) (hT : ∀ y, P.ST.T y = phiMap P.coord P.αr P.K (P.e y))
+    (hspan : JointSpans P)
+    (hrho : ∀ j, j < P.J → P.rho j * rhoInv j = 1)
+    (hpinv : ∀ j, j < P.J → ∀ k, k < P.n j → pre (P.r j) k * pinv j k = 1)
+    (hdeg : ∀ j k, 1 ≤ P.deg j k)
+    (Rel : (Nat → Nat → Bool) → Prop) (cl fin : Nat → (Nat → F) → (Nat → F) → F)
+    (hcons : ∀ j, j < P.J → ∀ tb, Rel tb →
+      Consistent (P.n j) (P.deg j) (P.r j) (Wsc j tb)
+        (cl j (claimVec P tb) (laneVec P tb)) (fin j (claimVec P tb) (laneVec P tb)))
+    (hbankQ : ∀ G G' : Nat → Nat → Nat → F,
+      (∀ j, j < P.J → maskSum (P.n j) (P.deg j) (G j) = maskSum (P.n j) (P.deg j) (G' j) ∧
+        ∀ k, k < P.n j → ev (P.deg j k) (G j k) (P.r j k) = ev (P.deg j k) (G' j k) (P.r j k)) →
+      query P.SM (bankMsg G) = query P.SM (bankMsg G'))
+    (d d' : Nat → Nat → Bool) (hd : ∀ R, Rel (merge P d R)) (hd' : ∀ R, Rel (merge P d' R)) :
+    ∃ AinvT AinvM : (Nat → F) → Nat → F, ∀ c : SCoins F,
+      view P Wsc bankMsg d c =
+          view P Wsc bankMsg d' (spineCoins P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d' c) ∧
+        spineCoinsInv P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d'
+          (spineCoins P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d' c) = c ∧
+        ∀ c' : SCoins F, spineCoins P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d'
+          (spineCoinsInv P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d' c') = c' := by
+  obtain ⟨AinvT, hAT⟩ := pads_right_inverse CT P.ST xT wT hHT hleadT hwT hdistT hqT
+  obtain ⟨AinvM, hAM⟩ := pads_right_inverse CM P.SM xM wM hHM hleadM hwM hdistM hqM
+  exact ⟨AinvT, AinvM, fun c => spine_simulator P Wsc bankMsg rhoInv pinv AinvT AinvM h2 hadd hm hT
+    hAT hAM hspan hrho hpinv hdeg Rel cl fin hcons hbankQ d d' hd hd' c⟩
+
+end Triangular
 
 /-! ## Without `JointSpans` the parts' flips do not compose -/
 
