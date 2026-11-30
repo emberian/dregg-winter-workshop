@@ -52,7 +52,7 @@ use std::sync::OnceLock;
 
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinExt, BinTranscript};
-use dsig_field::keccak::{RATE, permutations};
+use dsig_field::keccak::{RATE, State, keccak_f, permutations};
 use dsig_field::{Fp, par};
 use dsig_piop::ir::ColumnKind;
 use dsig_piop::{PiopDescriptor, Witness};
@@ -401,6 +401,60 @@ pub fn public_witness(calls: &[Call], instances: usize) -> Result<Witness<'stati
                 .ok_or_else(|| WiringError::Descriptor("a public column the run encoding does not fill".into()))?;
             w.set(name, c.name(), values).map_err(|_| WiringError::TableShape)?;
         }
+    }
+    Ok(w)
+}
+
+/// Every column of [`wots_merkle_descriptor`] on the statement `calls` over the permutation
+/// inputs `inputs` (padded with zero states to `instances`): the public columns of
+/// [`public_witness`], `bit` the inputs and their `Keccak-f` outputs, and the auxiliaries the
+/// descriptor's buses and gates define: `prev` the previous output bit on continuation rows,
+/// `block` the constant, the copied digest bit, or the input bit's own share (`bit` xor `prev`).
+/// Nothing is checked: a table that does not meet `calls` gives an assignment the descriptor
+/// rejects.
+pub fn descriptor_witness(calls: &[Call], inputs: &[State], instances: usize) -> Result<Witness<'static>, WiringError> {
+    if inputs.len() > instances {
+        return Err(WiringError::TooManyPermutations { needed: inputs.len(), instances });
+    }
+    let mut w = public_witness(calls, instances)?;
+    let mut ins = inputs.to_vec();
+    ins.resize(instances, [0; LANES]);
+    let outs: Vec<State> = ins
+        .iter()
+        .map(|s| {
+            let mut o = *s;
+            keccak_f(&mut o);
+            o
+        })
+        .collect();
+    let width = 1 << ROW_VARS;
+    let rows = instances * width;
+    let bit = |st: &[State], r: usize| {
+        let x = r % width;
+        if x < 64 * LANES { st[r / width][x / 64] >> (x % 64) & 1 } else { 0 }
+    };
+    let col = |c: &str| -> Result<Vec<u64>, WiringError> {
+        Ok(w.get("kin", c).ok_or(WiringError::TableShape)?.iter().map(|v| v.value()).collect())
+    };
+    let (is_const, konst, copy, copy_src, copy_slot, sponge) =
+        (col("is_const")?, col("const")?, col("copy")?, col("copy_src")?, col("copy_slot")?, col("sponge")?);
+    let kin_bit: Vec<u64> = (0..rows).map(|r| bit(&ins, r)).collect();
+    let kout_bit: Vec<u64> = (0..rows).map(|r| bit(&outs, r)).collect();
+    let prev: Vec<u64> = (0..rows).map(|r| if sponge[r] == 1 { kout_bit[r - width] } else { 0 }).collect();
+    let block: Vec<u64> = (0..rows)
+        .map(|r| {
+            if is_const[r] == 1 {
+                konst[r]
+            } else if copy[r] == 1 {
+                kout_bit[copy_src[r] as usize * width + copy_slot[r] as usize]
+            } else {
+                kin_bit[r] ^ prev[r]
+            }
+        })
+        .collect();
+    let fp = |v: Vec<u64>| v.into_iter().map(Fp::new).collect::<Vec<_>>();
+    for (t, c, v) in [("kin", "bit", kin_bit), ("kin", "block", block), ("kin", "prev", prev), ("kout", "bit", kout_bit)] {
+        w.set(t, c, fp(v)).map_err(|_| WiringError::TableShape)?;
     }
     Ok(w)
 }
