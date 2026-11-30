@@ -32,10 +32,7 @@ use dsig_field::libra::{self, LIMB_SLOT_VARS, LibraRounds, LimbMaskBank, limb_ma
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{encode_round_evals, line_round_evals_by};
 use dsig_field::{Ext5, Fp, Transcript, memstat, poly};
-use dsig_whir::{
-    Commitment as WhirCommitment, WhirError, WhirParams, WhirProof, column_vars,
-    stacked_point,
-};
+use dsig_whir::{Commitment as WhirCommitment, WhirError, WhirParams, WhirProof, column_vars};
 
 use crate::ir::ColumnKind;
 use crate::oracle::KeccakObligation;
@@ -307,24 +304,9 @@ fn batch_inverse(values: &mut [Ext5]) {
     }
 }
 
-/// Per column of `table`, its rank among the table's committed columns.
-fn committed_ords(table: &crate::ir::Table) -> Vec<Option<usize>> {
-    let mut n = 0;
-    table
-        .columns()
-        .iter()
-        .map(|c| {
-            (c.kind() == ColumnKind::Committed).then(|| {
-                n += 1;
-                n - 1
-            })
-        })
-        .collect()
-}
-
 /// The batched commitment's layout: block `b` holds `2^width` cells from `offset`, inside
-/// `2^vars` cells. Block `pos < plan.committed.len()` is committed table `plan.committed[pos]`'s
-/// stack of committed columns, and the last block is the Libra masks.
+/// `2^vars` cells. Every committed column `C_hat` (`4 rows` cells) is one block, in table and
+/// column order, and the last block is the Libra masks.
 ///
 /// The blocks are packed largest first (stably, in block order), so every offset is a multiple
 /// of its block's size (`Dsig.Piop.Batch.packFrom_aligned`) and a claim at `pt` on block `b` is the
@@ -351,19 +333,29 @@ impl BatchLayout {
         Self { vars, blocks }
     }
 
-    /// Every committed table's stack, then the Libra masks of `total_sc_rounds` slots.
-    fn for_descriptor(desc: &crate::ir::PiopDescriptor, plan: &Schedule, total_sc_rounds: usize) -> Self {
-        let mut widths: Vec<usize> = plan
-            .committed
+    /// One block per committed column of the descriptor, then the Libra masks of
+    /// `total_sc_rounds` slots; with, per table and column, the column's block.
+    fn for_descriptor(desc: &crate::ir::PiopDescriptor, total_sc_rounds: usize) -> (Self, Vec<Vec<Option<usize>>>) {
+        let mut widths = Vec::new();
+        let col_block = desc
+            .tables()
             .iter()
-            .map(|&ti| {
-                let table = &desc.tables()[ti];
-                table.log_rows() + 2 + column_vars(committed_ords(table).iter().flatten().count())
+            .map(|table| {
+                table
+                    .columns()
+                    .iter()
+                    .map(|c| {
+                        (c.kind() == ColumnKind::Committed).then(|| {
+                            widths.push(table.log_rows() + 2);
+                            widths.len() - 1
+                        })
+                    })
+                    .collect()
             })
             .collect();
         let slot_vars = total_sc_rounds.max(1).next_power_of_two().trailing_zeros() as usize;
         widths.push(LIMB_SLOT_VARS + slot_vars + column_vars(5));
-        Self::new(&widths)
+        (Self::new(&widths), col_block)
     }
 
     fn range(&self, b: usize) -> core::ops::Range<usize> {
@@ -402,22 +394,22 @@ fn psi_claims(tagged: Vec<(usize, Vec<Ext5>, Ext5)>) -> Vec<(Vec<Ext5>, Ext5)> {
     tagged.into_iter().filter(|(b, _, _)| Some(*b) != drop).map(|(_, z, v)| (z, v)).collect()
 }
 
-/// The claims of the batched opening: each committed table's claims (points on its block), then
+/// The claims of the batched opening: each committed column's claims (points on its block), then
 /// the Libra claims, all sent to the batch by [`BatchLayout::point`]. If there are none, the
 /// opening needs one: the returned anchor is the point of the Libra block's first cell, a uniform
 /// mask value the caller opens.
 fn batched_claims(
     layout: &BatchLayout,
-    #[cfg_attr(not(test), allow(unused_mut))] mut per_table: Vec<Vec<(Vec<Ext5>, Ext5)>>,
+    #[cfg_attr(not(test), allow(unused_mut))] mut per_column: Vec<Vec<(Vec<Ext5>, Ext5)>>,
     #[cfg_attr(not(test), allow(unused_mut))] mut libra: Vec<(Vec<Ext5>, Ext5)>,
 ) -> (Vec<(Vec<Ext5>, Ext5)>, Option<Vec<Ext5>>) {
-    let libra_block = per_table.len();
+    let libra_block = per_column.len();
     assert_eq!(layout.blocks.len(), libra_block + 1);
     #[cfg(test)]
     if let Some(b) = teeth::DROP_BLOCK.get() {
-        if b < libra_block { per_table[b].clear() } else { libra.clear() }
+        if b < libra_block { per_column[b].clear() } else { libra.clear() }
     }
-    let claims: Vec<(Vec<Ext5>, Ext5)> = per_table
+    let claims: Vec<(Vec<Ext5>, Ext5)> = per_column
         .into_iter()
         .enumerate()
         .flat_map(|(pos, cs)| cs.into_iter().map(move |(z, v)| (layout.point(pos, &z), v)))
@@ -427,25 +419,21 @@ fn batched_claims(
     (claims, anchor)
 }
 
-/// The blinded columns `C_hat` of every table: committed columns are slices of their table's
-/// block of the batch, the others are `C_hat(x, 0, 0) = raw(x)` and zero on the three blinding
+/// The blinded columns `C_hat` of every table: committed columns are their blocks of the batch,
+/// the others are `C_hat(x, 0, 0) = raw(x)` and zero on the three blinding
 /// copies.
 struct ColumnHats<'a> {
     batch: &'a [Fp],
-    /// Per table, the offset of its block in the batch (tables with a committed column).
-    table_off: &'a [Option<usize>],
-    /// Per table and column, the column's rank among the table's committed columns.
-    ords: &'a [Vec<Option<usize>>],
+    layout: &'a BatchLayout,
+    /// Per table and column, the committed column's block.
+    col_block: &'a [Vec<Option<usize>>],
     raw: &'a [Vec<Vec<Fp>>],
 }
 
 impl ColumnHats<'_> {
     /// The `4 rows` cells of committed column `ci` of table `ti`.
     fn committed(&self, ti: usize, ci: usize) -> Option<&[Fp]> {
-        let o = self.ords[ti][ci]?;
-        let len = 4 * self.raw[ti][ci].len();
-        let start = self.table_off[ti]? + o * len;
-        Some(&self.batch[start..start + len])
+        Some(&self.batch[self.layout.range(self.col_block[ti][ci]?)])
     }
 
     /// `C_hat[i]` for `i < 4 rows`.
@@ -783,21 +771,19 @@ pub fn prove_zk(
     let bus_rounds = if plan.gkrs.is_empty() { 0 } else { n_max + 2 };
     let total_sc_rounds = zc_rounds + inv_rounds + bus_rounds;
 
-    // 1. One batched table holds every committed table's stack and the Libra masks, one block each
-    // ([`BatchLayout`]). In table `t`'s block, committed column `ord` (its rank among the table's
-    // committed columns) is `C_hat`, `4 rows` cells at `ord * 4 rows`: the raw values on
-    // `z_0 = z_1 = 0` and fresh blinding on the other three copies. A public or preprocessed column
-    // is zero off `z_0 = z_1 = 0` and is read from `raw_cols` through [`ColumnHats`]. The blinding
-    // is drawn table by table and column by column, then the Libra masks, then the commitment's own.
-    let ords: Vec<Vec<Option<usize>>> = desc.tables().iter().map(committed_ords).collect();
-    let layout = BatchLayout::for_descriptor(desc, &plan, total_sc_rounds);
+    // 1. One batched table holds every committed column `C_hat` and the Libra masks, one block
+    // each ([`BatchLayout`]). A committed column's block is its `4 rows` cells: the raw values on
+    // `z_0 = z_1 = 0` and fresh blinding on the other three copies. A public or preprocessed
+    // column is zero off `z_0 = z_1 = 0` and is read from `raw_cols` through [`ColumnHats`]. The
+    // blinding is drawn table by table and column by column, then the Libra masks, then the
+    // commitment's own.
+    let (layout, col_block) = BatchLayout::for_descriptor(desc, total_sc_rounds);
     let mut batch = vec![Fp::ZERO; 1 << layout.vars];
-    for (pos, &ti) in plan.committed.iter().enumerate() {
+    for (ti, blocks) in col_block.iter().enumerate() {
         let rows = desc.tables()[ti].rows();
-        let block = &mut batch[layout.range(pos)];
-        for (ci, o) in ords[ti].iter().enumerate() {
-            if let Some(o) = *o {
-                let hat = &mut block[o * 4 * rows..(o + 1) * 4 * rows];
+        for (ci, b) in blocks.iter().enumerate() {
+            if let Some(b) = *b {
+                let hat = &mut batch[layout.range(b)];
                 hat[..rows].copy_from_slice(&raw_cols[ti][ci]);
                 for slot in &mut hat[rows..] {
                     *slot = rng.fp();
@@ -808,7 +794,7 @@ pub fn prove_zk(
     memstat::phase("zk/blind-columns");
 
     let mut pool = LibraPool::new(total_sc_rounds, rng);
-    let libra_block = plan.committed.len();
+    let libra_block = layout.blocks.len() - 1;
     let libra_wvars = layout.blocks[libra_block].0;
     {
         let block = &mut batch[layout.range(libra_block)];
@@ -831,15 +817,7 @@ pub fn prove_zk(
     let committed: &[Fp] = &batch;
     let (batch_commit, batch_state) = dsig_whir::commit(&batch_params, committed, rng);
     t.absorb(b"dsig-piop/zk/batch-commit", &batch_commit.to_bytes());
-    let table_off: Vec<Option<usize>> = {
-        let mut off = vec![None; desc.tables().len()];
-        for (pos, &ti) in plan.committed.iter().enumerate() {
-            off[ti] = Some(layout.blocks[pos].1);
-        }
-        off
-    };
-    let n_comms: Vec<usize> = ords.iter().map(|o| o.iter().flatten().count()).collect();
-    let hats = ColumnHats { batch: &batch, table_off: &table_off, ords: &ords, raw: raw_cols };
+    let hats = ColumnHats { batch: &batch, layout: &layout, col_block: &col_block, raw: raw_cols };
     memstat::phase("zk/commit-batch");
 
     // 2. Draw channel challenges `(alpha, beta)` and commit Round-2 blinded `psi` inverses if buses exist.
@@ -902,19 +880,10 @@ pub fn prove_zk(
     };
     memstat::phase("zk/commit-psi");
 
-    let mut per_table_claims: Vec<Vec<(Vec<Ext5>, Ext5)>> = vec![Vec::new(); plan.committed.len()];
+    let mut per_column_claims: Vec<Vec<(Vec<Ext5>, Ext5)>> = vec![Vec::new(); layout.blocks.len() - 1];
     let mut libra_whir_claims: Vec<(Vec<Ext5>, Ext5)> = Vec::new();
     let mut psi_whir_claims: Vec<(usize, Vec<Ext5>, Ext5)> = Vec::new();
 
-    let comm_table_pos = |ti: usize| plan.committed.iter().position(|&x| x == ti);
-    let comm_col_ordinal = |ti: usize, col_idx: usize| -> usize {
-        desc.tables()[ti]
-            .columns()
-            .iter()
-            .take(col_idx)
-            .filter(|c| c.kind() == ColumnKind::Committed)
-            .count()
-    };
 
     // 3. Zerocheck sumchecks on `(x, z_0, z_1)`.
     let mut zerochecks = Vec::with_capacity(plan.zerochecks.len());
@@ -943,9 +912,7 @@ pub fn prove_zk(
         for (&c, &val) in zc.refs.iter().zip(&finals[2..]) {
             if table.columns()[c].kind() == ColumnKind::Committed {
                 committed_evals.push(val);
-                let pos = comm_table_pos(zc.table).unwrap();
-                let ord = comm_col_ordinal(zc.table, c);
-                per_table_claims[pos].push((stacked_point(ord, n_comms[zc.table], &point), val));
+                per_column_claims[col_block[zc.table][c].expect("committed")].push((point.to_vec(), val));
             }
         }
         t.absorb_ext(b"dsig-piop/zk/zc-evals", &committed_evals);
@@ -1005,9 +972,7 @@ pub fn prove_zk(
         for (&c, &val) in g.refs.iter().zip(&finals[2..psi_start_in_tabs]) {
             if table.columns()[c].kind() == ColumnKind::Committed {
                 committed_evals.push(val);
-                let pos = comm_table_pos(g.table).unwrap();
-                let ord = comm_col_ordinal(g.table, c);
-                per_table_claims[pos].push((stacked_point(ord, n_comms[g.table], &point), val));
+                per_column_claims[col_block[g.table][c].expect("committed")].push((point.to_vec(), val));
             }
         }
         t.absorb_ext(b"dsig-piop/zk/inv-col-evals", &committed_evals);
@@ -1107,9 +1072,7 @@ pub fn prove_zk(
                 if table.columns()[c].kind() == ColumnKind::Committed {
                     let val = poly::mle_eval_base(hats.committed(g.table, c).expect("committed"), &sub_pt);
                     comm_evals.push(val);
-                    let pos = comm_table_pos(g.table).unwrap();
-                    let ord = comm_col_ordinal(g.table, c);
-                    per_table_claims[pos].push((stacked_point(ord, n_comms[g.table], &sub_pt), val));
+                    per_column_claims[col_block[g.table][c].expect("committed")].push((sub_pt.to_vec(), val));
                 }
             }
             let mut psi_evals = Vec::with_capacity(5 * g.terms.len());
@@ -1134,7 +1097,7 @@ pub fn prove_zk(
     memstat::phase("zk/channel-check");
 
     // 5. Open the batched commitment and the `psi` commitment.
-    let (mut batch_claims, anchor) = batched_claims(&layout, per_table_claims, libra_whir_claims);
+    let (mut batch_claims, anchor) = batched_claims(&layout, per_column_claims, libra_whir_claims);
     let anchor_eval = anchor.map(|z| {
         let v = Ext5::from_base(batch[layout.range(libra_block).start]);
         t.absorb_ext(b"dsig-piop/zk/anchor-eval", &[v]);
@@ -1215,12 +1178,11 @@ pub fn verify_zk(
     let bus_rounds = if plan.gkrs.is_empty() { 0 } else { n_max + 2 };
     let total_sc_rounds = zc_rounds + inv_rounds + bus_rounds;
     let slot_vars = total_sc_rounds.max(1).next_power_of_two().trailing_zeros() as usize;
-    let layout = BatchLayout::for_descriptor(desc, &plan, total_sc_rounds);
-    let libra_block = plan.committed.len();
+    let (layout, col_block) = BatchLayout::for_descriptor(desc, total_sc_rounds);
+    let libra_block = layout.blocks.len() - 1;
     let libra_wvars = layout.blocks[libra_block].0;
     let batch_params = WhirParams::new(layout.vars, true).map_err(|_| ZkVerifyError::Shape)?;
     t.absorb(b"dsig-piop/zk/batch-commit", &proof.batch_commit.to_bytes());
-    let n_comms: Vec<usize> = desc.tables().iter().map(|tb| committed_ords(tb).iter().flatten().count()).collect();
 
     let alpha = t.challenge_ext();
     let bpows = protocol::powers(t.challenge_ext(), protocol::max_arity(desc));
@@ -1235,26 +1197,17 @@ pub fn verify_zk(
         None => None,
     };
 
-    let mut per_table_claims: Vec<Vec<(Vec<Ext5>, Ext5)>> = vec![Vec::new(); plan.committed.len()];
+    let mut per_column_claims: Vec<Vec<(Vec<Ext5>, Ext5)>> = vec![Vec::new(); layout.blocks.len() - 1];
     let mut libra_whir_claims: Vec<(Vec<Ext5>, Ext5)> = Vec::new();
     let mut psi_whir_claims: Vec<(usize, Vec<Ext5>, Ext5)> = Vec::new();
     let mut slot_cursor = 0usize;
 
-    let comm_table_pos = |ti: usize| plan.committed.iter().position(|&x| x == ti);
-    let comm_col_ordinal = |ti: usize, col_idx: usize| -> usize {
-        desc.tables()[ti]
-            .columns()
-            .iter()
-            .take(col_idx)
-            .filter(|c| c.kind() == ColumnKind::Committed)
-            .count()
-    };
 
     let eval_col_ext = |ti: usize,
                         c: usize,
                         pt: &[Ext5],
                         sent_iter: &mut core::slice::Iter<'_, Ext5>,
-                        per_table_claims: &mut [Vec<(Vec<Ext5>, Ext5)>]|
+                        per_column_claims: &mut [Vec<(Vec<Ext5>, Ext5)>]|
      -> Result<Ext5, ZkVerifyError> {
         let table = &desc.tables()[ti];
         let n_t = table.log_rows();
@@ -1262,9 +1215,7 @@ pub fn verify_zk(
         Ok(match table.columns()[c].kind() {
             ColumnKind::Committed => {
                 let val = *sent_iter.next().ok_or(ZkVerifyError::Shape)?;
-                let pos = comm_table_pos(ti).ok_or(ZkVerifyError::Shape)?;
-                let ord = comm_col_ordinal(ti, c);
-                per_table_claims[pos].push((stacked_point(ord, n_comms[ti], pt), val));
+                per_column_claims[col_block[ti][c].ok_or(ZkVerifyError::Shape)?].push((pt.to_vec(), val));
                 val
             }
             ColumnKind::Public => z01_scale * poly::mle_eval_base(&pub_cols[ti][c], &pt[..n_t]),
@@ -1298,7 +1249,7 @@ pub fn verify_zk(
         let mut sent_iter = zp.committed_evals.iter();
         let mut vals = Vec::with_capacity(zc.refs.len());
         for &c in &zc.refs {
-            vals.push(eval_col_ext(zc.table, c, &point, &mut sent_iter, &mut per_table_claims)?);
+            vals.push(eval_col_ext(zc.table, c, &point, &mut sent_iter, &mut per_column_claims)?);
         }
         t.absorb_ext(b"dsig-piop/zk/zc-evals", &zp.committed_evals);
 
@@ -1337,7 +1288,7 @@ pub fn verify_zk(
         let mut sent_iter = ic.committed_evals.iter();
         let mut vals = Vec::with_capacity(g.refs.len());
         for &c in &g.refs {
-            vals.push(eval_col_ext(g.table, c, &point, &mut sent_iter, &mut per_table_claims)?);
+            vals.push(eval_col_ext(g.table, c, &point, &mut sent_iter, &mut per_column_claims)?);
         }
         t.absorb_ext(b"dsig-piop/zk/inv-col-evals", &ic.committed_evals);
         t.absorb_ext(b"dsig-piop/zk/inv-psi-evals", &ic.psi_evals);
@@ -1407,7 +1358,7 @@ pub fn verify_zk(
             let mut sent_iter = comm_evals.iter();
             let mut vals = Vec::with_capacity(g.refs.len());
             for &c in &g.refs {
-                vals.push(eval_col_ext(g.table, c, &sub_pt, &mut sent_iter, &mut per_table_claims)?);
+                vals.push(eval_col_ext(g.table, c, &sub_pt, &mut sent_iter, &mut per_column_claims)?);
             }
             t.absorb_ext(b"dsig-piop/zk/bus-col-evals", comm_evals);
             t.absorb_ext(b"dsig-piop/zk/bus-psi-evals", psi_evals);
@@ -1434,7 +1385,7 @@ pub fn verify_zk(
     }
 
     // 5. Verify the batched opening and the `psi` opening.
-    let (mut batch_claims, anchor) = batched_claims(&layout, per_table_claims, libra_whir_claims);
+    let (mut batch_claims, anchor) = batched_claims(&layout, per_column_claims, libra_whir_claims);
     match (anchor, proof.anchor_eval) {
         (None, None) => {}
         (Some(z), Some(v)) => {
@@ -1527,16 +1478,16 @@ mod tests {
         }
     }
 
-    /// Tooth: the prover commits a batch in which one block's first cell differs from the table
-    /// its sumchecks read. The batched opening rejects it, for every block (each committed table
+    /// Tooth: the prover commits a batch in which one block's first cell differs from the column
+    /// its sumchecks read. The batched opening rejects it, for every block (each committed column
     /// and the Libra masks), and a weakened protocol that leaves that block's claims out of the
     /// batch accepts the same tampering.
     #[test]
     fn tooth_a_tampered_block_is_caught_by_its_batched_claims() {
         let desc = common::load(common::KRIPKE_BOX_CBOR, common::KRIPKE_BOX_PIN);
         let w = common::box_witness(&desc, &common::BOX_EDGES, &[0, 4, 9]);
-        let blocks = Schedule::new(&desc).committed.len() + 1;
-        assert!(blocks >= 2);
+        let blocks = BatchLayout::for_descriptor(&desc, 1).0.blocks.len();
+        assert!(blocks >= 3, "several committed columns and the Libra block");
         let run = |tamper: Option<usize>, drop: Option<usize>| {
             teeth::TAMPER_BLOCK.set(tamper);
             teeth::DROP_BLOCK.set(drop);
