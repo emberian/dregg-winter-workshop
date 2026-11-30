@@ -12,12 +12,14 @@
 //! two Walsh-Hadamard transforms (over `h` and over `i`) and a relabelling `(r, j) -> (r, r xor j)`.
 //!
 //! ## Two-party oriented product (the paper's Lemma 4.1, Figure 3)
-//! Public `a_1 .. a_{c-1}` uniform in `A` (stored as `Psi(a_b)`), `a_0 = 1`. A left party holds sparse
-//! `e_L = (e_{L,0}, .., e_{L,c-1})` and `x_L = sum_b a_b e_{L,b}`; a right party holds `e_R` and
-//! `x_R = sum_b e_{R,b} a_b`. Then `x_L x_R = sum_{b,g} a_b (e_{L,b} e_{R,g}) a_g`, and each ordered sparse
+//! Public `a_1 .. a_{c-1}` and `a'_1 .. a'_{c-1}`, drawn independently (stored as `Psi(a_b)`, `Psi(a'_b)`;
+//! `a_0 = a'_0 = 1`; in the weight layout `a` lives in the left subgroup's algebra and `a'` in the right's). A left
+//! party holds sparse `e_L = (e_{L,0}, .., e_{L,c-1})` and `x_L = sum_b a_b e_{L,b}`; a right party holds `e_R`
+//! and `x_R = sum_b e_{R,b} a'_b`. Then `x_L x_R = sum_{b,g} a_b (e_{L,b} e_{R,g}) a'_g`, and each ordered sparse
 //! product `e_{L,b} e_{R,g}` has at most `t^2` terms, shared by a sum of point functions (SPFSS) through a
 //! public cuckoo batch code ([`Layout`]): `3 t^2 / 2` buckets, each index in three of them, one [`vdpf_gen`] key per
-//! bucket, so full evaluation of a product is about `3 L` leaf words (padded per bucket to a power of two).
+//! bucket, so full evaluation of a product is `3 L` leaf words before padding each bucket to a power of two, about
+//! `4.5 L` after (measured `4.46 L` to `4.50 L` at `L = 2^20 .. 2^26`, `t = 64`).
 //! Noise is regular: element `b`'s `t` nonzeros sit one per block of `L / t` consecutive indices.
 //!
 //! ## Three parties
@@ -37,17 +39,22 @@
 //! `B` is the weight mask, `E = W - B` is opened once, and each Gen supplies fresh left samples and fresh keys.
 //! Pseudorandomness of a left (right) sample is the paper's twisted QA-SD assumption over `G_L` (`G_R`): the
 //! sample is `a e + f` with `a` uniform and `e`, `f` regular in that subgroup's algebra, and the inclusion into
-//! `A` is an algebra homomorphism. The paper's concrete estimates are for `|G| = 2^30` at a 64-bit field and
-//! have not been rerun at these subgroups or at `p61`.
+//! `A` is an algebra homomorphism. Its hardness is therefore that of an instance of size `|G_L|` (`|G_R|`), not
+//! `|G|`: the paper's concrete estimates are for `|G| = 2^30` at a 64-bit field and have not been rerun at these
+//! subgroups or at `p61`, and [`Params::validate`] does not encode any security estimate.
+//! The honest party's `A_h` is pseudorandom as an element of the left subalgebra, i.e. subject to being constant
+//! across column blocks (and `B_h` across batch slots). A consumer must therefore open `X_{r,i} - A_{r,i}` once
+//! per `(r, i)` and use it for every `j`; opening two column blocks of one `(r, i)` against different activations
+//! would reveal their difference.
 //!
 //! ## Security model
 //! `Gen` ([`gen3`]) is a trusted dealer here; the paper's distributed generation (its Section 6.3) is not built.
 //! Given honest `Gen`, a coalition of any two parties sees its own sparse vectors and its halves of the point
 //! functions of every pair that involves the honest party. By the security of the DPF those halves are
 //! pseudorandom and independent of the honest party's noise, and under twisted QA-SD with module rank `c` and
-//! weight `t` the honest party's `x_L`, `x_R` are pseudorandom, so its `(A_h, B_h)` is pseudorandom and its `C_h`
-//! is determined by the correlation (the paper's Theorem 4.5, applied to each pair that contains the honest
-//! party). The output is an unauthenticated, semi-honest correlation: a party that expands wrongly shifts its
+//! weight `t` the honest party's `x_L`, `x_R` are pseudorandom, so its `(A_h, B_h)` is pseudorandom (in the weight
+//! layout: within the subalgebras above) and its `C_h` is determined by the correlation (the paper's Theorem 4.5,
+//! applied to each pair that contains the honest party). The output is an unauthenticated, semi-honest correlation: a party that expands wrongly shifts its
 //! `C_p`; whoever consumes the triples must check the products it computes with them.
 //!
 //! Parameters: the paper's working points at `q = 2^64 - 2^32 + 1` are `(c, t) = (2, 64)` (estimated 143 bits),
@@ -146,6 +153,11 @@ impl Params {
         }
         if self.t > 1 << 15 {
             return Err(format!("t above 2^15 at {self:?}"));
+        }
+        // Each bucket is evaluated whole: mean sub-domain 3 |G| / (3 t^2 / 2) = 2 |G| / t^2 at most 2^19, so the
+        // padded buckets stay near 2^20 leaf words (8 MiB) whatever |G| is.
+        if (2usize << (2 * self.m + self.e)) / (self.t * self.t) > 1 << 19 {
+            return Err(format!("t = {} too small for |G| = 2^{}: buckets above 2^19 indices", self.t, 2 * self.m + self.e));
         }
         if self.split.is_some_and(|(ej, ei)| ej.checked_add(ei).is_none_or(|s| s > self.e)) {
             return Err(format!("e_j + e_i exceeds e at {self:?}"));
@@ -509,18 +521,26 @@ impl Layout {
     /// partitioned pattern of [`spfss_eval_add`], without the point-function evaluation.
     pub fn scatter_add_for_bench(&self, buf: &[u64], out: &mut [u64]) {
         let shift = (out.len().trailing_zeros() as usize).min(PART_BITS);
-        let mut parts: Vec<Vec<(u32, u64)>> = vec![Vec::new(); out.len() >> shift];
+        let mut parts: Vec<Vec<(u32, u64)>> = vec![Vec::with_capacity(PART_FLUSH); out.len() >> shift];
+        let flush = |part: &mut Vec<(u32, u64)>, out: &mut [u64]| {
+            for &(x, v) in part.iter() {
+                out[x as usize] = fp61_add(out[x as usize], v);
+            }
+            part.clear();
+        };
         let mut off = 0;
         for b in 0..self.buckets {
             for (&x, &v) in self.bucket(b).iter().zip(&buf[off..]) {
-                parts[(x as usize) >> shift].push((x, v));
+                let part = &mut parts[(x as usize) >> shift];
+                part.push((x, v));
+                if part.len() == PART_FLUSH {
+                    flush(part, out);
+                }
             }
             off += 1 << self.bits[b];
         }
-        for part in &parts {
-            for &(x, v) in part {
-                out[x as usize] = fp61_add(out[x as usize], v);
-            }
+        for part in parts.iter_mut() {
+            flush(part, out);
         }
     }
 
