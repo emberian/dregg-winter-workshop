@@ -89,74 +89,93 @@ sharp step (eclipse entry); if it needs > 150 iterations, add a public precondit
 **Instance** (`pdhg_dcopf.py`): synthetic 50 buses, 78 lines (random spanning tree plus chords,
 reactance 0.05–0.3 p.u.), 12 units (two zero-cost "solar"), load on 36 buses. Eight lines are
 capped below their merit-order flow while both cases stay feasible. The step loses both solar
-units and raises load 10%. Cost rises 66–115%, with 4–6 lines binding after the step. Seeds
-0–3 and 5–7; seed 4's stepped case is infeasible and is skipped.
+units and raises load 10%. On seeds 0–3, cost rises 66–115%, with 4–6 lines binding after the
+step. Seeds 0–3 and 5–7; seed 4's stepped case is infeasible and is skipped. For the second sweep
+point, the same generator builds 300 buses, 470 lines, 60 units and 216 loads (seeds 0–3).
 
-**What "solved" means**: the checks a lock can make with public linear algebra only.
-(1) Generation is slack-balanced, then checked line by line against the **true** limits with the
-public PTDF matrix. The solver runs against limits tightened by a margin so its approximate iterate
-can land inside. (2) Every variable is boxed, so any dual iterate `y` (sign-projected) gives a valid
-lower bound `L(y) = qᵀy + Σ_j min(l_j r_j, u_j r_j)` with `r = c − Aᵀy`. Its right-hand side is the
-**true** problem's: a first version of the script used the tightened right-hand side, which is
-not a bound on the true problem, and made a 10% margin look like it passed in 140 iterations.
-(3) `(cᵀg − L(y)) / OPT ≤ 0.5%`.
+**What "solved" means**: the checks a lock could make with public linear algebra, done here in
+float64 with a 1e-12 box tolerance. They stand in for an exact check, which was not
+reconstructed. (1) Generation is slack-balanced, then checked line by line against the **true**
+limits with the public PTDF matrix. The solver runs against limits tightened by a margin so its
+approximate iterate can land inside. (2) Every variable is boxed, so any dual iterate `y`
+(sign-projected) gives a lower bound `L(y) = qᵀy + Σ_j min(l_j r_j, u_j r_j)` with `r = c − Aᵀy`.
+Its right-hand side is the **true** problem's: a first version used the tightened right-hand
+side, which is not a bound on the true problem, and made a 10% margin look like it passed in 140
+iterations. In the B-θ form the angle box is `Σ F_l x_l` along a tree path from the reference
+bus, which the line limits imply. A first version used ±π, which they don't. (3)
+`(cᵀg − L(y)) / OPT ≤ 0.5%`.
 
 **PDHG**: Chambolle–Pock with Ruiz scaling computed from public `A` alone, step 0.95/‖A‖, primal
-weight swept over {1, 3, 10, 30, 100}, with and without KKT-decay restarts (cuPDLP's rule).
-Fixed point uses public per-coordinate scales: box widths for `x`, a public price cap for `y`.
-Each cell is the best iteration count over all weights and restart settings.
+weight swept over {1, 3, 10, 30, 100}, with and without KKT-decay restarts (cuPDLP's rule). Both
+the last iterate and the running (ergodic) average are checked at every step. Fixed point uses
+public per-coordinate scales: box widths for `x`, a public price cap for `y`. Each cell is the best
+iteration count over all weights and restart settings.
 
-PTDF form (12 variables, 157 rows), 1% margin, iterations to a certified 0.5% gap
-(`pdhg_margin_sweep.py`; `—` = not within 3000):
+PTDF form, 1% margin, iterations to a certified 0.5% gap (`pdhg_margin_sweep.py`; `—` = not within
+3000):
 
-| seed | warm 16-bit | warm float | cold 16-bit | cold float |
-|---|---|---|---|---|
-| 0 | 640 | 449 | 1063 | 473 |
-| 1 | — | 1152 | — | 1240 |
-| 2 | — | 2681 | — | — |
-| 3 | 320 | 305 | 961 | 306 |
-| 5 | — | 1498 | — | 1258 |
-| 6 | — | 1283 | 1454 | 916 |
-| 7 | — | 818 | — | 771 |
+| buses / units / lines | seed | warm 16-bit | warm float | cold 16-bit | cold float |
+|---|---|---|---|---|---|
+| 50 / 12 / 78 | 0 | 551 | 412 | 768 | 344 |
+| | 1 | — | 993 | — | 1240 |
+| | 2 | — | 2681 | — | 1787 |
+| | 3 | 318 | 305 | 961 | 306 |
+| | 5 | — | 1498 | — | 1258 |
+| | 6 | — | 1283 | 1454 | 887 |
+| | 7 | 2558 | 818 | — | 771 |
+| 300 / 60 / 470 | 0 | 1751 | 494 | — | 1169 |
+| | 1 | — | 787 | 2404 | 950 |
+| | 2 | — | 893 | — | 1199 |
+| | 3 | — | 529 | 2333 | 1032 |
 
-- At 3%, 5% and 10% margins nothing certifies 0.5% on any seed. The only exception is one 16-bit
-  run at 2319 iterations, which is quantization luck. The tightening costs more than the gap.
-  The margin can't buy feasibility cheaply.
-- The B-θ form (62 variables, the sparse public-Laplacian shape the idea pictures) takes ≥ 2048
-  iterations, or doesn't finish within 5000 on most seeds (`pdhg_dcopf.py`). Those runs used the
-  tightened bound, so their true counts are at least this.
-- Warm start is no better than cold across a sharp step. The binding set changes almost
-  completely: base and stepped optima each have 11 active constraints, and their symmetric
-  difference is 10–14 on seeds 0–3.
-- 16-bit iterates fail on 4/7 seeds: at 2^-15 of a public price cap, the dual bound's rounding
-  error exceeds 0.5% of the cost.
+- At 3%, 5% and 10% margins nothing certifies 0.5% on any 50-bus seed. The only exception is one
+  16-bit run at 2319 iterations. The tightening costs more than the gap.
+- 16-bit iterates fail within 3000 on 4/7 seeds at 50 buses and 3/4 at 300. Which check fails
+  (feasibility, dual bound, or clipping at the public scale) was not isolated.
+- At 50 buses, warm start is no better than cold across this step. Base and stepped optima each
+  have 11 active constraints, and their symmetric difference is 10–14 on seeds 0–3. At 300 buses
+  warm start halves the float count.
+- The B-θ form (62 variables) needed ≥ 2048 iterations, or did not finish within 5000 on most
+  seeds. That run predates the review fixes (±π box, last iterate only), so it is not reported as
+  a number.
 
-The idea's threshold is 150. Vanilla PDHG with restarts misses it on every seed, by 2× to more
-than 18×. PDLP's full heuristic set (adaptive steps, primal-weight updates, feasibility polishing)
-usually gains 2–5×, which still misses on most seeds. I haven't run full PDLP. If someone wants to
-reopen this, that's the run to do.
+The idea's threshold is 150. Vanilla PDHG with restarts and ergodic checking misses it on every
+seed at both sizes, by 2× to 18×. PDLP's full heuristic set (adaptive steps, primal-weight
+updates, feasibility polishing) usually gains 2–5×, which still misses on most seeds. I haven't
+run full PDLP. If someone wants to reopen this, that's the run to do.
 
-**The redirect** (`warm_simplex_pivots.py`): HiGHS dual simplex on the same PTDF LP, warm-started
-from the base case's optimal basis with presolve off, takes **4–15 pivots (median 6)** across the
-same step on 11 feasible seeds (cold: 5–14). It ends on an exact vertex, so the lock is an exact
-basis certificate, not a 0.5% gap. In MPC a pivot is one ratio test (an argmin over ~157 secret
-values, about 8 comparison layers deep) plus a rank-1 update of a 12×12 basis inverse. Padding
-to a public pivot cap of 16 hides the count. That is roughly 16 × 8 comparison layers in sequence,
-against ~1000 PDHG iterations of 157 parallel clamps each, so about 10× fewer sequential comparison
-rounds. Most of the MPC cost is then the oblivious row/column selection.
+**The redirect** (`warm_simplex_pivots.py`): HiGHS dual simplex (floating point) on the PTDF LP,
+with balance plus one two-sided row per line (79 rows at 50 buses, 471 at 300), warm-started from
+the base case's optimal basis with presolve off. Pivots across the same step:
+
+| buses | seeds | warm pivots | cold pivots |
+|---|---|---|---|
+| 50 | 11 feasible of 0–11 | 4–15 (median 6) | 5–14 |
+| 300 | 0–5 | 8–15 | 22–43 |
+
+These are HiGHS's floating-point counts on its own row/slack basis. Not measured: the MPC
+algorithm the redirect proposes. That algorithm would be a bounded-variable dual simplex whose
+basis is the active set (about one row per unit), a ratio test as an oblivious argmin over the
+rows, and a padded public pivot cap with a visible abort when it is exceeded. Fifteen pivots is
+the most seen in 17 runs, which does not establish a cap of 16. Sequentially, a padded pivot is
+about log₂(rows) comparison layers, against roughly 1000 PDHG iterations of parallel clamps.
+That suggests one to two orders of magnitude fewer sequential comparison rounds. This is an
+estimate, not a measurement.
 
 **Needs before anything is built:**
-1. *Exactness of the pivot arithmetic.* A basis inverse over ℚ grows in bit size. Either use a
-   fraction-free (Bareiss) update in field61 with a measured bound on entry size at m = 12, or
-   recompute `B⁻¹` once per tick from the public topology plus the secret basis choice. Unmeasured.
-2. *The lock's statement.* `compileFarkasDescriptor_sound` concludes
+1. *An exact certificate from the final basis.* Reconstruct the vertex and its duals over ℚ (or
+   dyadic) from the basis HiGHS ends on, and check primal feasibility, dual sign and
+   complementarity exactly. Not done here.
+2. *Exactness of the pivot arithmetic.* A basis inverse over ℚ grows in bit size. Either use a
+   fraction-free (Bareiss) update in field61 with a measured bound on entry size, or recompute
+   `B⁻¹` once per tick. Unmeasured.
+3. *The lock's statement.* `compileFarkasDescriptor_sound` concludes
    `¬ ∃ x : List Int, …`: no **integer** point. A gap or optimality lock on continuous dispatch
    needs the rational conclusion. The proof already derives `Σᵢ yᵢAᵢⱼ = 0` and `Σᵢ yᵢbᵢ < 0` as
    integer facts, so the ℚ corollary is a refactor that factors those out as a lemma.
-3. *Private data in the descriptor.* The descriptor reads `A` **and** `b` as public columns.
+4. *Private data in the descriptor.* The descriptor reads `A` **and** `b` as public columns.
    Dispatch has a public `A` but private demand, bounds and costs (`b`, `c`), so it needs a variant
-   with committed `b` and an objective row. `vars ≤ 62` covers the 12-unit PTDF form, but not a
-   B-θ form at 50 buses (62 variables plus the reference fix).
+   with committed `b` and an objective row. `vars ≤ 62` covers the 12-unit and 60-unit PTDF forms.
 
 ## (c) Dark coarse correlated equilibrium mediator: PROMOTE, narrowed
 
