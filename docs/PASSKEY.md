@@ -65,7 +65,7 @@ by `panzk-passkey-dfa-emit`, loaded under its dCBOR pin. Rust restates no variab
 | P4 | COSE template ⟺ ES256 key | `es256Key_iff` | proved |
 | P5 | the emitted gate table satisfied, the statement on its input rows, `result = 0` and `ok = 1` on its output rows, and the handlers ⟹ `Relation st` | `Gates.passkey_sound_gates` (with `binary_mexec`, `externalize_wf` for every shape) | proved |
 | P6 | handlers accept ⟸ Twist, the coprocessors and the wiring | `system.rs` | tested (teeth below), not proved |
-| P7 | handlers read requests and stored values at their step, the proof system from the final state | — | open (link 7 of §9); holds because `lower` assigns each request once, not a theorem |
+| P7 | the handlers reading responses from the input rows and requests and stored values from the output rows (as the wiring ties them) accept exactly when the step-time handlers do | `Final.passkey_run_eq_runF`, `passkey_sound_final` | proved, for every shape (link 7 of §9, for this program) |
 | P8 | spine, sumchecks, BitZ bridges, `BinPcs`, Fiat–Shamir | `SEMANTIC_ZKVM.md` §9 links 14–21 | as stated there |
 
 Every theorem above prints only `propext`, `Classical.choice`, `Quot.sound`.
@@ -138,8 +138,7 @@ binary lookup.
    `prove_deferring` coprocessors and the automaton.
 2. P6, the handlers from Twist, the coprocessors and the wiring, in Lean. This is the spine-level
    part of the chain, shared with the slice.
-3. P7 as a lemma about `lower`.
-4. Completeness, which is today a range of shapes. The program is emitted per clientDataJSON
+3. Completeness, which is today a range of shapes. The program is emitted per clientDataJSON
    length and prefix length: two shapes have artifacts (132 and 241 bytes with the 131-byte
    prefix of the vectors' challenge and origin). The parts that would widen it:
    - authData only of exactly 37 bytes (no extensions);
