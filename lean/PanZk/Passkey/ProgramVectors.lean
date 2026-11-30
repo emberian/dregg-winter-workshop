@@ -49,4 +49,8 @@ def glueAccepts (st : Statement) (a : Assertion) : Bool :=
 #guard glueAccepts escaped_origin_key_st escaped_origin_key_a == (failing escaped_origin_key_st escaped_origin_key_a).isEmpty
 #guard glueAccepts malformed_json_st malformed_json_a == (failing malformed_json_st malformed_json_a).isEmpty
 
+#guard glueAccepts truncated_after_prefix_st truncated_after_prefix_a == (failing truncated_after_prefix_st truncated_after_prefix_a).isEmpty
+
+#guard glueAccepts duplicate_origin_chrome_length_st duplicate_origin_chrome_length_a == (failing duplicate_origin_chrome_length_st duplicate_origin_chrome_length_a).isEmpty
+
 end PanZk.Passkey.ProgramVectors
