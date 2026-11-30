@@ -129,8 +129,7 @@ Mathlib. Axioms: `propext`, `Classical.choice`, `Quot.sound`.
 * `voleqs_sha256`: for `shaCircuit` with `H_in` fixed and the outputs claimed, such a run gives
   `digest = sha256Compress hin (blockOf (bits rows w0))`, for the block the commitment holds.
   The proof goes through `sha256_xorand_sound`, which closes the chain link from accepting
-  transcript to SHA-256 output. `VoleQsSha.voleqs_sha256_ordered` discharges the row order by
-  evaluating `orderedFrom` on `shaCircuit` in the kernel.
+  transcript to SHA-256 output.
 
 **Named hypotheses, not proved here.**
 
@@ -141,13 +140,17 @@ Mathlib. Axioms: `propext`, `Classical.choice`, `Quot.sound`.
   * the consistency check's `2^-144`-universal hash (argued in `VoleHash`'s docstring);
   * the soundness of the VOLEitH consistency check with `tau` repetitions (Baum et al. 2023;
     FAEST v3 §10).
+* `hord`, the order of `shaCircuit`'s rows. Compiled code enforces it: `panzk-xorand-emit check`
+  (the artifact is `renderCircuit shaCircuit` byte for byte) and `Circuit::parse` (row `k`
+  defines wire `inputs + k` and reads only below it, which implies `Ordered`). The kernel does
+  not (§7).
 * The Fiat-Shamir transform's state-restoration bound (FAEST v3 Theorem 10.46).
 * The link between the Rust circuit and `shaCircuit`: `panzk-xorand-emit check` (the artifact is
   `renderCircuit shaCircuit` byte for byte), as for the spine backend.
 
 ## 5. Measurements
 
-All runs are on bb2 at `2c58630`, single-threaded (`DSIG_THREADS=1`), built with
+All runs are on a 32-thread build box at `2c58630`, single-threaded (`DSIG_THREADS=1`), built with
 `-C target-cpu=native`, with peak RSS from `/usr/bin/time -v`. The box was shared (load average
 65 to 90 on 32 threads), so times are indicative. Sizes are exact. Each spine comparison uses
 the same statement, proved by `XorAndCo` + BinPcs (`BinTarget::Qrom128`). That spine is not
@@ -242,7 +245,7 @@ and `explore-zkvm`, and it is the next step if the passkey is to be zero-knowled
   are not formalised.
 * `Ordered shaCircuit.inputs shaCircuit.rows` is the `hord` hypothesis of `voleqs_sha256`.
   Compiled code enforces it: `panzk-xorand-emit check` and `Circuit::parse`. Evaluating
-  `orderedFrom` on `shaCircuit` in the kernel did not finish under a 24 GB cap (bb2, rc 143). A
+  `orderedFrom` on `shaCircuit` in the kernel was terminated under a 24 GB cap (rc 143) without finishing. A
   proof that the builder's gadgets emit ordered rows would close it, and is not written.
 * The slice instance relies on the program being oblivious. A data-dependent program needs a
   memory argument in VOLE (for example a permutation check by a random-point product, of degree
