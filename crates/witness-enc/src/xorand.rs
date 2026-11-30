@@ -11,6 +11,12 @@
 //!
 //! The statement fixes some input wires to public bits and some output forms to public bits;
 //! the other input wires and every row's output wire are unknowns.
+//!
+//! This is the translation `toBqs` of `lean/WitnessEnc/XorAndBqs.lean`, constraint for
+//! constraint and unknown for unknown. `toBqs_sound` there proves that any solution of the
+//! system gives a circuit assignment satisfying panzk's `Sat` with the fixed inputs and the
+//! required outputs. The ignored test `agrees_with_the_lean_translation` compares this code
+//! with the Lean definition's output on panzk's SHA-256 circuit.
 
 use crate::bqs::Bqs;
 use crate::circuit::{Builder, Lin};
@@ -47,9 +53,8 @@ fn parity(b: &mut Builder, terms: &[Lin], c: bool) -> Lin {
     p
 }
 
-fn form(b: &mut Builder, f: &XLin, wires: &[Lin], extra: Option<&Lin>) -> Lin {
-    let mut terms: Vec<Lin> = f.ws.iter().map(|i| wires[*i as usize].clone()).collect();
-    terms.extend(extra.cloned());
+fn form(b: &mut Builder, f: &XLin, wires: &[Lin]) -> Lin {
+    let terms: Vec<Lin> = f.ws.iter().map(|i| wires[*i as usize].clone()).collect();
     parity(b, &terms, f.c)
 }
 
@@ -76,29 +81,21 @@ pub fn build(st: &Statement, witness: Option<&[bool]>) -> Result<(Bqs, Option<Ve
         });
     }
     for row in c.rows() {
-        let a = form(&mut b, &row.a, &wires, None);
-        let bb = form(&mut b, &row.b, &wires, None);
-        let cv = form(&mut b, &row.c, &wires, None);
-        // out = a b XOR c. Constant rows fold; otherwise out is an unknown with a b = c XOR out.
-        let out = if a.is_const() && bb.is_const() && cv.is_const() {
-            Lin::constant((a.cval() * bb.cval()) ^ cv.cval())
-        } else {
-            let v = b.val(&a).zip(b.val(&bb)).zip(b.val(&cv)).map(|((x, y), z)| (x * y) ^ z == 1);
-            let out = b.fresh(v);
-            let d = parity(&mut b, &[cv.clone(), out.clone()], false);
-            b.quadratic(vec![(a, bb)], d);
-            out
-        };
+        let a = form(&mut b, &row.a, &wires);
+        let bb = form(&mut b, &row.b, &wires);
+        let cv = form(&mut b, &row.c, &wires);
+        // out = a b XOR c: a fresh unknown with a b = c XOR out, even when a, b, c are constant,
+        // so this is exactly the translation `toBqs` of lean/WitnessEnc/XorAndBqs.lean.
+        let v = b.val(&a).zip(b.val(&bb)).zip(b.val(&cv)).map(|((x, y), z)| (x * y) ^ z == 1);
+        let out = b.fresh(v);
+        let d = parity(&mut b, &[cv, out.clone()], false);
+        b.quadratic(vec![(a, bb)], d);
         wires.push(out);
     }
     for (f, want) in c.outputs().iter().zip(&st.outputs) {
         if let Some(v) = want {
-            let o = form(&mut b, f, &wires, None);
-            if o.is_const() {
-                ensure!(o.cval() == *v as i128, "an output is a constant that contradicts the statement");
-            } else {
-                b.assert_bit(&o, *v);
-            }
+            let o = form(&mut b, f, &wires);
+            b.assert_bit(&o, *v);
         }
     }
     Ok(b.finish())
