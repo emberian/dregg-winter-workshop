@@ -17,7 +17,6 @@
     "hfhss_tmhss_c127_n2304_q2^27p61: best lattice attack (dual) costs 2^53.1 Core-SVP classical (< 128)",
     "darkpouw_tier1_pt6_n2304_joint: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 297283)",
     "darkpouw_tier1_pt6_n2304_one_corrupt: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 297283)",
-    "darkpouw_tier1_pt6_n2304_two_corrupt: best lattice attack (hybrid_ordered_dual) costs 2^123.7 Core-SVP classical (< 128)",
     "darkpouw_tier1_pt6_n2304_two_corrupt: Arora-Ge linearisation over |supp(e)| = 3 costs 2^73.3 (omega = 2.37) given 2^30.9 known-plaintext samples under one secret",
     "darkpouw_tier1_pt6_n2304_two_corrupt: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 297283)",
     "darkpouw_compact_mlwe_pt6_n2304_joint: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 297283)",
@@ -169,7 +168,7 @@
         "arora_ge_samples_log2": 30.92856762093001,
         "meets_128_classical_lattice": false
       },
-      "seconds": 7.262497901916504
+      "seconds": 11.472995042800903
     },
     {
       "name": "hfhss_tmhss_c127_n4608_q2^27p61",
@@ -308,7 +307,7 @@
         "arora_ge_samples_log2": 33.926690537337,
         "meets_128_classical_lattice": true
       },
-      "seconds": 10.330283880233765
+      "seconds": 15.754664182662964
     },
     {
       "name": "darkpouw_tier1_pt6_n2304_joint",
@@ -319,92 +318,92 @@
       "log2_q": 47.315238118203624,
       "q": 175107974924611,
       "secret": {
-        "kind": "sum_of_3_sparse_ternary_p2/9",
-        "var": 0.6666666666666666,
-        "p_nonzero": 0.4718792866941015,
+        "kind": "sum_of_3_uniform_ternary",
+        "var": 2.0,
+        "p_nonzero": 0.7407407407407407,
         "pmf": {
-          "-3": 0.0013717421124828531,
-          "-2": 0.028806584362139915,
-          "-1": 0.20576131687242802,
-          "0": 0.5281207133058985,
-          "1": 0.20576131687242802,
-          "2": 0.028806584362139915,
-          "3": 0.0013717421124828531
+          "-3": 0.037037037037037035,
+          "-2": 0.1111111111111111,
+          "-1": 0.2222222222222222,
+          "0": 0.25925925925925924,
+          "1": 0.2222222222222222,
+          "2": 0.1111111111111111,
+          "3": 0.037037037037037035
         }
       },
       "error": {
-        "kind": "sum_of_3_quarter_ternary",
-        "var": 0.75,
+        "kind": "sum_of_3_uniform_ternary",
+        "var": 2.0,
         "support": 7
       },
-      "log2_q_over_sigma_e": 47.52275686784304,
+      "log2_q_over_sigma_e": 46.815238118203624,
       "primal_usvp": {
-        "beta_gsa": 453,
+        "beta_gsa": 473,
         "m_gsa": 2304,
         "d_gsa": 4609,
-        "beta": 458,
+        "beta": 478,
         "m": 2304,
         "d": 4609,
         "model": "cn11",
-        "classical_bits": 133.736,
-        "quantum_bits": 117.706
+        "classical_bits": 139.576,
+        "quantum_bits": 122.846
       },
       "dual": {
         "classical": {
-          "bits": 131.98399999999998,
-          "beta": 452,
-          "d": 4546,
-          "m": 2242,
-          "log2_inv_eps2": 92.49518234859636
+          "bits": 137.82399999999998,
+          "beta": 472,
+          "d": 4620,
+          "m": 2316,
+          "log2_inv_eps2": 95.80759267066516
         },
         "quantum": {
-          "bits": 116.164,
-          "beta": 452,
-          "d": 4546,
-          "m": 2242,
-          "log2_inv_eps2": 92.49518234859636
+          "bits": 121.304,
+          "beta": 472,
+          "d": 4620,
+          "m": 2316,
+          "log2_inv_eps2": 95.80759267066516
         }
       },
       "hybrid": {
         "classical": {
           "drop": {
-            "bits": 152.4873749938481,
+            "bits": 183.33459810238884,
             "k": 24,
-            "beta": 446,
-            "log2_success": -22.255374993848108
+            "beta": 466,
+            "log2_success": -47.262598102388836
           },
           "mitm": {
-            "bits": 140.7251237594762,
+            "bits": 146.86786114005355,
             "k": 160,
-            "w": 94,
-            "beta": 480,
-            "guess_bits": 137.00364980234815,
-            "log2_success": -0.0018887591981964214,
-            "log2_babai": -0.4098686641665202
+            "w": 148,
+            "beta": 500,
+            "guess_bits": 139.75925343716574,
+            "log2_success": -7.60965512824896e-10,
+            "log2_babai": -0.8489086234895472
           },
           "ordered_dual": {
-            "bits": 130.81059205203286,
-            "g": 28,
-            "beta": 446,
-            "d": 4497,
-            "log2_success": -0.4,
-            "log2_candidates": 49.21783900940465,
-            "log2_dual_vectors": 89.26027647677779,
-            "lattice_bits": 130.232,
-            "guess_bits": 127.30819048474012
+            "bits": 136.96411269738306,
+            "g": 20,
+            "beta": 468,
+            "d": 4586,
+            "log2_success": -0.2,
+            "log2_candidates": 51.30664245775724,
+            "log2_dual_vectors": 92.83551795319535,
+            "lattice_bits": 136.65599999999998,
+            "guess_bits": 132.9722354095103
           }
         },
         "quantum": {
           "ordered_dual": {
-            "bits": 114.28103251156901,
-            "g": 52,
-            "beta": 444,
-            "d": 4466,
+            "bits": 120.11282820772975,
+            "g": 28,
+            "beta": 466,
+            "d": 4571,
             "log2_success": -0.1,
-            "log2_candidates": 98.26316776015123,
-            "log2_dual_vectors": 71.87892770114931,
-            "lattice_bits": 114.108,
-            "guess_bits": 109.84058657978261
+            "log2_candidates": 73.14860471003934,
+            "log2_dual_vectors": 91.9608584757342,
+            "lattice_bits": 119.762,
+            "guess_bits": 117.36523582931156
           }
         }
       },
@@ -428,8 +427,8 @@
         "ambient_rank": 16128,
         "rank_matches_n": true,
         "log2_prob_secret_in_proper_fixed_subring": {
-          "order_2": -1563.888768289132,
-          "order_3": -2085.185024385509
+          "order_2": -1785.3385792422023,
+          "order_3": -2380.451438989603
         },
         "note": "security is charged at rank 18*ny (the fixed subring's Z-rank), never at the ambient 126*ny; orbit-reduced search credits log2|Aut| bits to every exhaustive component"
       },
@@ -445,15 +444,15 @@
       },
       "summary": {
         "best_attack": "hybrid_ordered_dual",
-        "classical_bits": 130.81059205203286,
+        "classical_bits": 136.96411269738306,
         "best_lattice_attack": "hybrid_ordered_dual",
-        "lattice_classical_bits": 130.81059205203286,
-        "lattice_quantum_bits_primal": 117.706,
-        "lattice_quantum_bits": 114.28103251156901,
+        "lattice_classical_bits": 136.96411269738306,
+        "lattice_quantum_bits_primal": 122.846,
+        "lattice_quantum_bits": 120.11282820772975,
         "arora_ge_samples_log2": 65.90778075045783,
         "meets_128_classical_lattice": true
       },
-      "seconds": 5.719030141830444
+      "seconds": 6.1433210372924805
     },
     {
       "name": "darkpouw_tier1_pt6_n2304_one_corrupt",
@@ -464,90 +463,90 @@
       "log2_q": 47.315238118203624,
       "q": 175107974924611,
       "secret": {
-        "kind": "sum_of_2_sparse_ternary_p2/9",
-        "var": 0.4444444444444444,
-        "p_nonzero": 0.37037037037037024,
+        "kind": "sum_of_2_uniform_ternary",
+        "var": 1.3333333333333333,
+        "p_nonzero": 0.6666666666666667,
         "pmf": {
-          "-2": 0.012345679012345678,
-          "-1": 0.1728395061728395,
-          "0": 0.6296296296296298,
-          "1": 0.1728395061728395,
-          "2": 0.012345679012345678
+          "-2": 0.1111111111111111,
+          "-1": 0.2222222222222222,
+          "0": 0.3333333333333333,
+          "1": 0.2222222222222222,
+          "2": 0.1111111111111111
         }
       },
       "error": {
-        "kind": "sum_of_2_quarter_ternary",
-        "var": 0.5,
+        "kind": "sum_of_2_uniform_ternary",
+        "var": 1.3333333333333333,
         "support": 5
       },
-      "log2_q_over_sigma_e": 47.815238118203624,
+      "log2_q_over_sigma_e": 47.1077193685642,
       "primal_usvp": {
-        "beta_gsa": 446,
-        "m_gsa": 2073,
-        "d_gsa": 4378,
-        "beta": 451,
-        "m": 2073,
-        "d": 4378,
+        "beta_gsa": 465,
+        "m_gsa": 2304,
+        "d_gsa": 4609,
+        "beta": 470,
+        "m": 2304,
+        "d": 4609,
         "model": "cn11",
-        "classical_bits": 131.69199999999998,
-        "quantum_bits": 115.907
+        "classical_bits": 137.23999999999998,
+        "quantum_bits": 120.79
       },
       "dual": {
         "classical": {
-          "bits": 130.232,
-          "beta": 446,
-          "d": 4524,
-          "m": 2220,
-          "log2_inv_eps2": 84.2464813353425
+          "bits": 135.488,
+          "beta": 464,
+          "d": 4592,
+          "m": 2288,
+          "log2_inv_eps2": 94.87627987361027
         },
         "quantum": {
-          "bits": 114.622,
-          "beta": 446,
-          "d": 4524,
-          "m": 2220,
-          "log2_inv_eps2": 84.2464813353425
+          "bits": 119.248,
+          "beta": 464,
+          "d": 4592,
+          "m": 2288,
+          "log2_inv_eps2": 94.87627987361027
         }
       },
       "hybrid": {
         "classical": {
           "drop": {
-            "bits": 144.30073717350527,
+            "bits": 172.12552569668708,
             "k": 24,
-            "beta": 439,
-            "log2_success": -16.11273717350528
+            "beta": 458,
+            "log2_success": -38.38952569668709
           },
           "mitm": {
-            "bits": 136.37834808063778,
-            "k": 176,
-            "w": 65,
-            "beta": 460,
-            "guess_bits": 127.29468219883968,
-            "log2_success": -0.9371212649881646,
-            "log2_babai": -1.1101941233019095
+            "bits": 144.24063193254395,
+            "k": 160,
+            "w": 133,
+            "beta": 480,
+            "guess_bits": 139.75925276213437,
+            "log2_success": -1.3500627069618076e-06,
+            "log2_babai": -3.267133922075547
           },
           "ordered_dual": {
-            "bits": 128.13715564167387,
-            "g": 28,
-            "beta": 438,
-            "d": 4468,
-            "log2_success": -0.2,
-            "log2_candidates": 43.50253457269517,
-            "log2_dual_vectors": 90.45248481590586,
-            "lattice_bits": 127.89599999999999,
-            "guess_bits": 122.78509438715872
+            "bits": 134.33788870540346,
+            "g": 20,
+            "beta": 460,
+            "d": 4558,
+            "log2_success": -0.01,
+            "log2_candidates": 45.939784149671034,
+            "log2_dual_vectors": 92.03932490662542,
+            "lattice_bits": 134.32,
+            "guess_bits": 126.80918405485414
           }
         },
         "quantum": {
           "ordered_dual": {
-            "bits": 111.73156095613693,
-            "g": 76,
-            "beta": 434,
-            "d": 4407,
-            "log2_success": -0.1,
-            "log2_candidates": 120.55470387128966,
-            "log2_dual_vectors": 58.53089039292966,
-            "lattice_bits": 111.538,
-            "guess_bits": 107.63831732713219
+            "bits": 117.74637021171877,
+            "g": 32,
+            "beta": 458,
+            "d": 4539,
+            "log2_success": -0.01,
+            "log2_candidates": 73.35300911553416,
+            "log2_dual_vectors": 86.64466659117042,
+            "lattice_bits": 117.706,
+            "guess_bits": 112.15124614749519
           }
         }
       },
@@ -571,8 +570,8 @@
         "ambient_rank": 16128,
         "rank_matches_n": true,
         "log2_prob_secret_in_proper_fixed_subring": {
-          "order_2": -1272.537839451563,
-          "order_3": -1696.7171192687508
+          "order_2": -1825.876800830772,
+          "order_3": -2434.502401107696
         },
         "note": "security is charged at rank 18*ny (the fixed subring's Z-rank), never at the ambient 126*ny; orbit-reduced search credits log2|Aut| bits to every exhaustive component"
       },
@@ -588,15 +587,15 @@
       },
       "summary": {
         "best_attack": "hybrid_ordered_dual",
-        "classical_bits": 128.13715564167387,
+        "classical_bits": 134.33788870540346,
         "best_lattice_attack": "hybrid_ordered_dual",
-        "lattice_classical_bits": 128.13715564167387,
-        "lattice_quantum_bits_primal": 115.907,
-        "lattice_quantum_bits": 111.73156095613693,
+        "lattice_classical_bits": 134.33788870540346,
+        "lattice_quantum_bits_primal": 120.79,
+        "lattice_quantum_bits": 117.74637021171877,
         "arora_ge_samples_log2": 48.95211949246648,
         "meets_128_classical_lattice": true
       },
-      "seconds": 3.407099962234497
+      "seconds": 4.414155006408691
     },
     {
       "name": "darkpouw_tier1_pt6_n2304_two_corrupt",
@@ -607,88 +606,88 @@
       "log2_q": 47.315238118203624,
       "q": 175107974924611,
       "secret": {
-        "kind": "sum_of_1_sparse_ternary_p2/9",
-        "var": 0.2222222222222222,
-        "p_nonzero": 0.2222222222222222,
+        "kind": "sum_of_1_uniform_ternary",
+        "var": 0.6666666666666666,
+        "p_nonzero": 0.6666666666666667,
         "pmf": {
-          "-1": 0.1111111111111111,
-          "0": 0.7777777777777778,
-          "1": 0.1111111111111111
+          "-1": 0.3333333333333333,
+          "0": 0.3333333333333333,
+          "1": 0.3333333333333333
         }
       },
       "error": {
-        "kind": "sum_of_1_quarter_ternary",
-        "var": 0.25,
+        "kind": "sum_of_1_uniform_ternary",
+        "var": 0.6666666666666666,
         "support": 3
       },
-      "log2_q_over_sigma_e": 48.315238118203624,
+      "log2_q_over_sigma_e": 47.6077193685642,
       "primal_usvp": {
-        "beta_gsa": 433,
-        "m_gsa": 2073,
-        "d_gsa": 4378,
-        "beta": 438,
-        "m": 2073,
-        "d": 4378,
+        "beta_gsa": 452,
+        "m_gsa": 2304,
+        "d_gsa": 4609,
+        "beta": 457,
+        "m": 2304,
+        "d": 4609,
         "model": "cn11",
-        "classical_bits": 127.89599999999999,
-        "quantum_bits": 112.566
+        "classical_bits": 133.444,
+        "quantum_bits": 117.449
       },
       "dual": {
         "classical": {
-          "bits": 126.14399999999999,
-          "beta": 432,
-          "d": 4474,
-          "m": 2170,
-          "log2_inv_eps2": 89.05380381328166
+          "bits": 131.98399999999998,
+          "beta": 452,
+          "d": 4550,
+          "m": 2246,
+          "log2_inv_eps2": 87.27282338667278
         },
         "quantum": {
-          "bits": 111.024,
-          "beta": 432,
-          "d": 4474,
-          "m": 2170,
-          "log2_inv_eps2": 89.05380381328166
+          "bits": 116.164,
+          "beta": 452,
+          "d": 4550,
+          "m": 2246,
+          "log2_inv_eps2": 87.27282338667278
         }
       },
       "hybrid": {
         "classical": {
           "drop": {
-            "bits": 133.43544698742247,
+            "bits": 168.32952569668709,
             "k": 24,
-            "beta": 427,
-            "log2_success": -8.751446987422469
+            "beta": 445,
+            "log2_success": -38.38952569668709
           },
           "mitm": {
-            "bits": 129.1804204392416,
-            "k": 224,
-            "w": 49,
-            "beta": 420,
-            "guess_bits": 120.38602608675436,
-            "log2_success": -1.0346189156936147,
-            "log2_babai": -5.2312168100670045
+            "bits": 140.93167733556064,
+            "k": 144,
+            "w": 120,
+            "beta": 480,
+            "guess_bits": 127.1010046627741,
+            "log2_success": -3.1636170030324706e-06,
+            "log2_babai": -0.7715051279340386
           },
           "ordered_dual": {
-            "bits": 123.68504418177628,
-            "g": 56,
-            "beta": 422,
-            "d": 4383,
-            "log2_success": -0.4,
-            "log2_candidates": 57.11546586540046,
-            "log2_dual_vectors": 72.74632008110191,
-            "lattice_bits": 123.22399999999999,
-            "guess_bits": 118.69186094506006
+            "bits": 130.0202887516623,
+            "g": 32,
+            "beta": 444,
+            "d": 4490,
+            "log2_success": -0.01,
+            "log2_candidates": 50.708800023076996,
+            "log2_dual_vectors": 88.3005036493149,
+            "lattice_bits": 129.648,
+            "guess_bits": 127.83937867094959
           }
         },
         "quantum": {
           "ordered_dual": {
-            "bits": 106.06193294449555,
-            "g": 152,
-            "beta": 410,
-            "d": 4246,
-            "log2_success": -0.5,
-            "log2_candidates": 152.60646431661132,
-            "log2_dual_vectors": 37.423630986625746,
-            "lattice_bits": 105.37,
-            "guess_bits": 102.5569381434891
+            "bits": 113.181852663895,
+            "g": 76,
+            "beta": 440,
+            "d": 4432,
+            "log2_success": -0.01,
+            "log2_candidates": 120.44715005480789,
+            "log2_dual_vectors": 60.09921896533973,
+            "lattice_bits": 113.08,
+            "guess_bits": 109.15286899130136
           }
         }
       },
@@ -709,8 +708,8 @@
         "ambient_rank": 16128,
         "rank_matches_n": true,
         "log2_prob_secret_in_proper_fixed_subring": {
-          "order_2": -768.8732093719248,
-          "order_3": -1025.1642791625663
+          "order_2": -1825.876800830772,
+          "order_3": -2434.502401107696
         },
         "note": "security is charged at rank 18*ny (the fixed subring's Z-rank), never at the ambient 126*ny; orbit-reduced search credits log2|Aut| bits to every exhaustive component"
       },
@@ -728,13 +727,13 @@
         "best_attack": "arora_ge_omega_2_37",
         "classical_bits": 73.30070526160412,
         "best_lattice_attack": "hybrid_ordered_dual",
-        "lattice_classical_bits": 123.68504418177628,
-        "lattice_quantum_bits_primal": 112.566,
-        "lattice_quantum_bits": 106.06193294449555,
+        "lattice_classical_bits": 130.0202887516623,
+        "lattice_quantum_bits_primal": 117.449,
+        "lattice_quantum_bits": 113.181852663895,
         "arora_ge_samples_log2": 30.92856762093001,
-        "meets_128_classical_lattice": false
+        "meets_128_classical_lattice": true
       },
-      "seconds": 3.2665903568267822
+      "seconds": 4.576357126235962
     },
     {
       "name": "darkpouw_tier1_pt6_n2304_single_key",
@@ -874,7 +873,7 @@
         "arora_ge_samples_log2": 30.92856762093001,
         "meets_128_classical_lattice": true
       },
-      "seconds": 3.711097002029419
+      "seconds": 4.483585834503174
     },
     {
       "name": "darkpouw_tier2_ringfhe_n4608_p61",
@@ -1011,7 +1010,7 @@
         "arora_ge_samples_log2": 348.266851723621,
         "meets_128_classical_lattice": true
       },
-      "seconds": 7.121536016464233
+      "seconds": 9.367970943450928
     },
     {
       "name": "ternary_bonsai_4plane_n2304",
@@ -1148,7 +1147,7 @@
         "arora_ge_samples_log2": 65.90778075045783,
         "meets_128_classical_lattice": true
       },
-      "seconds": 4.770969867706299
+      "seconds": 8.001133918762207
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2304_joint",
@@ -1284,7 +1283,7 @@
         "arora_ge_samples_log2": 65.90778075045783,
         "meets_128_classical_lattice": true
       },
-      "seconds": 4.469265937805176
+      "seconds": 11.593858242034912
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2304_one_corrupt",
@@ -1418,7 +1417,7 @@
         "arora_ge_samples_log2": 48.95211949246648,
         "meets_128_classical_lattice": true
       },
-      "seconds": 3.3990731239318848
+      "seconds": 9.246881008148193
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2304_two_corrupt",
@@ -1550,7 +1549,7 @@
         "arora_ge_samples_log2": 30.92856762093001,
         "meets_128_classical_lattice": false
       },
-      "seconds": 3.2550342082977295
+      "seconds": 9.756598949432373
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2560_joint",
@@ -1686,7 +1685,7 @@
         "arora_ge_samples_log2": 66.9700527356214,
         "meets_128_classical_lattice": true
       },
-      "seconds": 5.735999822616577
+      "seconds": 15.033898830413818
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2560_one_corrupt",
@@ -1820,7 +1819,7 @@
         "arora_ge_samples_log2": 49.71119712273311,
         "meets_128_classical_lattice": true
       },
-      "seconds": 3.8042399883270264
+      "seconds": 9.895442008972168
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2560_two_corrupt",
@@ -1952,7 +1951,7 @@
         "arora_ge_samples_log2": 31.384201560510007,
         "meets_128_classical_lattice": true
       },
-      "seconds": 3.8110029697418213
+      "seconds": 7.911217927932739
     },
     {
       "name": "darkpouw_bonsai_q5_n2048_joint",
@@ -2088,7 +2087,7 @@
         "arora_ge_samples_log2": 64.7204922940981,
         "meets_128_classical_lattice": true
       },
-      "seconds": 4.79441499710083
+      "seconds": 10.401238918304443
     },
     {
       "name": "darkpouw_bonsai_q5_n2048_one_corrupt",
@@ -2222,7 +2221,7 @@
         "arora_ge_samples_log2": 48.10366657199123,
         "meets_128_classical_lattice": true
       },
-      "seconds": 3.184530019760132
+      "seconds": 4.749199867248535
     },
     {
       "name": "darkpouw_bonsai_q5_n2048_two_corrupt",
@@ -2354,8 +2353,8 @@
         "arora_ge_samples_log2": 30.419261739165094,
         "meets_128_classical_lattice": true
       },
-      "seconds": 2.9226369857788086
+      "seconds": 3.723607063293457
     }
   ],
-  "seconds": 94.14114689826965
+  "seconds": 173.5528781414032
 }
