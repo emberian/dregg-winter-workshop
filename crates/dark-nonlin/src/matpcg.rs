@@ -783,6 +783,94 @@ impl PartyKey {
         let sparse = (self.e_left.len() + self.e_right.len()) * self.p.t * 12;
         sparse + self.oriented.iter().flat_map(|o| o.products.iter().flatten()).map(|h| h.bytes()).sum::<usize>()
     }
+
+    /// What the dealer sends for one Gen: the left samples and, for each of the four oriented products, every
+    /// bucket key's root seed and correction words. The right samples are not included (they are sent once per
+    /// weight, [`sparse_to_bytes`]); the shapes come from the public parameters.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = vec![self.id as u8];
+        out.extend(sparse_to_bytes(&self.e_left));
+        for o in &self.oriented {
+            out.push(o.left as u8);
+            out.push(o.right as u8);
+            for k in o.products.iter().flatten().flat_map(|h| &h.keys) {
+                out.extend_from_slice(&k.root_seed);
+                out.extend(k.cw_bytes());
+            }
+        }
+        out
+    }
+
+    /// Parses [`Self::to_bytes`] against the public layout; `None` on any length or range mismatch.
+    pub fn from_bytes(pb: &Public, e_right: Vec<Sparse>, b: &[u8]) -> Option<Self> {
+        let p = pb.p;
+        let id = *b.first()? as usize;
+        if id > 2 || e_right.len() != p.c {
+            return None;
+        }
+        let (e_left, mut off) = sparse_from_bytes(&p, &b[1..])?;
+        off += 1;
+        let mut oriented = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let (left, right) = (*b.get(off)? as usize, *b.get(off + 1)? as usize);
+            off += 2;
+            if left > 2 || right > 2 || left == right || (left != id && right != id) {
+                return None;
+            }
+            let party = u8::from(right == id);
+            let mut products = Vec::with_capacity(p.c);
+            for _ in 0..p.c {
+                let mut row = Vec::with_capacity(p.c);
+                for _ in 0..p.c {
+                    let mut keys = Vec::with_capacity(pb.layout.buckets);
+                    for bk in 0..pb.layout.buckets {
+                        let bits = pb.layout.bits[bk] as usize;
+                        let cw_len = VdpfKey::key_bytes(bits, 1) - 16;
+                        let root: [u8; 16] = b.get(off..off + 16)?.try_into().ok()?;
+                        keys.push(VdpfKey::from_cw_bytes(bits, 1, party, root, b.get(off + 16..off + 16 + cw_len)?)?);
+                        off += 16 + cw_len;
+                    }
+                    row.push(SpfssHalf { keys });
+                }
+                products.push(row);
+            }
+            oriented.push(OrientedHalf { left, right, products });
+        }
+        (off == b.len()).then_some(Self { id, p, e_left, e_right, oriented })
+    }
+}
+
+/// `c` sparse elements as `(u32 index, u64 coefficient)` pairs.
+pub fn sparse_to_bytes(es: &[Sparse]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for e in es {
+        for &(x, v) in &e.0 {
+            out.extend_from_slice(&(x as u32).to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Parses `c` weight-`t` sparse elements from the front of `b`; returns them and the bytes read. Refuses an index
+/// outside `G` or a coefficient that is zero or not canonical.
+pub fn sparse_from_bytes(p: &Params, b: &[u8]) -> Option<(Vec<Sparse>, usize)> {
+    let need = p.c * p.t * 12;
+    let b = b.get(..need)?;
+    let mut es = Vec::with_capacity(p.c);
+    for e in b.chunks(p.t * 12) {
+        let mut terms = Vec::with_capacity(p.t);
+        for term in e.chunks(12) {
+            let x = u32::from_le_bytes(term[..4].try_into().ok()?) as usize;
+            let v = u64::from_le_bytes(term[4..].try_into().ok()?);
+            if x >= p.len() || v == 0 || v >= P61 {
+                return None;
+            }
+            terms.push((x, v));
+        }
+        es.push(Sparse(terms));
+    }
+    Some((es, need))
 }
 
 /// Right samples (`e_{R,0..c-1}` per party): in the fixed-weight layout these define the weight mask `B` and
@@ -1216,6 +1304,27 @@ mod tests {
         }
         assert_eq!(bs[0], bs[1], "the weight mask must not change between seeds");
         assert_ne!(as_[0], as_[1]);
+    }
+
+    #[test]
+    fn keys_survive_serialization_and_reject_truncation() {
+        let p = Params::weights(2, 2, 1, 0, 2, 4);
+        let pb = Public::new(p, [4; 16]);
+        let right = sample_right(&p, [5; 16]);
+        let keys = gen3_with_right(&pb, &right, [6; 16]).unwrap();
+        let bv = right_value(&pb, &keys[2].e_right);
+        let rb = sparse_to_bytes(&right[2]);
+        let (er, used) = sparse_from_bytes(&p, &rb).unwrap();
+        assert_eq!(used, rb.len());
+        let bytes = keys[2].to_bytes();
+        let back = PartyKey::from_bytes(&pb, er.clone(), &bytes).unwrap();
+        let mut tm = ExpandTimes::default();
+        let (w0, w1) = (expand_weights(&pb, &keys[2], &bv, 3, &mut tm), expand_weights(&pb, &back, &bv, 3, &mut tm));
+        assert_eq!((w0.a, w0.c), (w1.a, w1.c));
+        assert!(PartyKey::from_bytes(&pb, er.clone(), &bytes[..bytes.len() - 1]).is_none());
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(PartyKey::from_bytes(&pb, er, &extra).is_none());
     }
 
     #[test]
