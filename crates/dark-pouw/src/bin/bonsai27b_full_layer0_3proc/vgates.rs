@@ -1045,9 +1045,9 @@ mod tests {
         row.iter().flatten().map(|&y| y - x.div_euclid(1 << S)).collect()
     }
 
-    /// The error range of `trunc_x` (`bit_trunc_exact`): `{0, 1}`, or `{-1, 0}` when `2^S` divides `x`.
+    /// The error range of `trunc_x` (`bit_trunc_exact`): `{0, 1}` when `2^S` does not divide `x`, `{-1, 0}` when it does.
     fn in_range(e: i64, x: i64) -> bool {
-        e == 0 || e == 1 || (e == -1 && x.rem_euclid(1 << S) == 0)
+        if x.rem_euclid(1 << S) == 0 { e == 0 || e == -1 } else { e == 0 || e == 1 }
     }
 
     const N: usize = 300;

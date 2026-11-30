@@ -38,7 +38,9 @@ use dark_pouw::subring_ct_pt::JointRoundParams;
 use dark_pouw::xof::Digest;
 
 /// Scale and public shift of the wrap decode: `y = floor((z + WRAP_SHIFT) / 2^WRAP_SCALE) + c` lies in
-/// `[3 w, 3 w + 2]` for every `P < Q5 / 2 + 2 Delta` and carry `c in {0, 1}` (`Hfhss.ActiveFhe.wrap_decode_window`).
+/// `[3 w, 3 w + 2]` for every `P < Q5 / 2 + 2 Delta` and carry `c in {0, 1}` (`Hfhss.ActiveFhe.wrap_decode_window`),
+/// and for the bit-dealt truncation's `c in {-1, 0}` on multiples of `2^WRAP_SCALE`
+/// (`Hfhss.BitTruncation.wrap_decode_window_bits`).
 pub const WRAP_SCALE: u32 = 38;
 pub const WRAP_SHIFT: u64 = 107_374_182_400;
 /// Truncation domain of the wrap decode: `0 < z + WRAP_SHIFT < 3 Q5 + WRAP_SHIFT < 2^WRAP_VB`.
@@ -46,11 +48,14 @@ const WRAP_VB: u32 = 42;
 
 const _: () = assert!(3 * Q5 + WRAP_SHIFT < 1 << WRAP_VB);
 
-/// `true` iff every `P < p_max` decodes to its `w` with either carry.
+/// `true` iff every `P < p_max` decodes to its `w` with any truncation error: `{0, 1}`, or `-1` on a multiple of
+/// `2^WRAP_SCALE` (bit-dealt truncation). The lowest value is at `P = 0`, one less if that is a multiple; any later
+/// multiple has a floor above it.
 pub fn wrap_decode_ok(p_max: u64) -> bool {
     let c = 1u64 << WRAP_SCALE;
     (0..3u64).all(|w| {
-        let lo = (WRAP_SHIFT + w * Q5) / c;
+        let base = WRAP_SHIFT + w * Q5;
+        let lo = base / c - u64::from(base % c == 0);
         let hi = (WRAP_SHIFT + w * Q5 + p_max - 1) / c + 1;
         lo >= 3 * w && hi <= 3 * w + 2
     })

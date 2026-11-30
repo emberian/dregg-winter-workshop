@@ -19,8 +19,8 @@ the evaluators open `z = (V + u) mod p` with `V = x + 2^vb`, `p = 2^61 - 2^54 + 
    out a wrap of the output itself); an honest `w + 1 ∈ [1, d N]` gives an output in `{0, …, N}`.
 5. **Bit check** (`bit_check_residual`): the computed residual of `b² - b` from the opened `e = b - α` and a dealt
    `Q₂` in place of `α²` is `(b² - b) + (Q₂ - α²)`; for a bit it is `Q₂ - α²`, the same for `b = 0` and `b = 1`.
-6. **Mode B carry classes** (`carry_classes_bits`): the carry recovery still separates `c = 0` from `c = 1` when
-   the second truncation's error can be `-1` on a multiple of `d`.
+6. **Mode B** (`carry_classes_bits`, `wrap_decode_window_bits`): the carry recovery still separates `c = 0` from
+   `c = 1`, and the wrap decode still reads `w`, when a truncation's error can be `-1` on a multiple of `2^s`.
 -/
 
 namespace Hfhss
@@ -290,6 +290,20 @@ theorem carry_classes_bits (e d c c2 : Int) (hd : 0 < d) (he0 : 0 < e) (he1 : e 
   · have := qm hm
     constructor <;> intro hc' <;> subst hc' <;> omega
 
+/-! ## Mode B wrap decode -/
+
+/-- **Mode B wrap decode under the bit-dealt truncation** (`coheld5.rs`, `WRAP_SCALE = 38`,
+    `WRAP_SHIFT = K = 107374182400`, `Q5 = 771400770593`). The decoded `y = ⌊(P + w Q5 + K)/2^38⌋ + e` keeps
+    `3 w ≤ y ≤ 3 w + 2` in the window `P < 442381631488` for the error of `bit_floor_error`: `{0, 1}` off multiples
+    of `2^38`, `{-1, 0}` on them (`Hfhss.ActiveFhe.wrap_decode_window` is the `{0, 1}` case). -/
+theorem wrap_decode_window_bits (P w e : Int) (hP0 : 0 ≤ P) (hP : P < 442381631488) (hw0 : 0 ≤ w) (hw : w ≤ 2)
+    (he : e = 0 ∨ (e = 1 ∧ (P + w * 771400770593 + 107374182400) % 2 ^ 38 ≠ 0) ∨
+      (e = -1 ∧ (P + w * 771400770593 + 107374182400) % 2 ^ 38 = 0)) :
+    3 * w ≤ (P + w * 771400770593 + 107374182400) / 2 ^ 38 + e ∧
+    (P + w * 771400770593 + 107374182400) / 2 ^ 38 + e ≤ 3 * w + 2 := by
+  have hw' : w = 0 ∨ w = 1 ∨ w = 2 := by omega
+  rcases hw' with rfl | rfl | rfl <;> omega
+
 #tooth_vg BitTruncation.bit_unwrap
 #tooth_vg BitTruncation.bit_floor_error
 #tooth_vg BitTruncation.bit_trunc_exact
@@ -299,6 +313,8 @@ theorem carry_classes_bits (e d c c2 : Int) (hd : 0 < d) (he0 : 0 < e) (he1 : e 
 #tooth_vg BitTruncation.bit_floor_error_tight
 #tooth_vg BitTruncation.bit_check_residual
 #tooth_vg BitTruncation.bit_check_bit_independent
+#tooth_vg BitTruncation.bit_check_nonbit
+#tooth_vg BitTruncation.wrap_decode_window_bits
 #tooth_vg BitTruncation.carry_classes_bits
 
 end BitTruncation
