@@ -642,7 +642,7 @@ const TAIL: (&str, usize, usize, usize) = ("dark-fba/tail/v1", 2, 10, 0);
 /// `Fba.batchTape`: the head, one order template per entry of `orders` (parameter vectors), and
 /// the tail, placed by `R1csPlace`. `None` if a template is not pinned or a vector has the wrong
 /// length.
-pub(crate) fn batch_tape(orders: &[Vec<Fp>], tail: [Fp; 2]) -> Option<Tape> {
+pub(crate) fn batch_tape(orders: &[Vec<Fp>], volume: u64) -> Option<Tape> {
     let load = |(name, params, inputs, outputs): (&str, usize, usize, usize)| {
         let c = pinned_circuit(name, 1)?;
         let n = c.tape.base_ids.len();
@@ -672,20 +672,21 @@ pub(crate) fn batch_tape(orders: &[Vec<Fp>], tail: [Fp; 2]) -> Option<Tape> {
     }
     let mut inputs = vec![d];
     inputs.append(&mut prev);
-    let t = place(tail_t, &tail, &inputs, next);
+    // `FbaStmt.tailParams`: the volume and the indicator `volume > 0`, derived here from it.
+    let t = place(tail_t, &[Fp::new(volume), Fp::new(u64::from(volume > 0))], &inputs, next);
     let next = t.next;
     parts.push(t);
     Some(assemble(parts, next))
 }
 
 /// A batch relation whose constraints are the pinned batch templates placed for its statement.
-/// It supplies the statement, the parameter vectors (one per order, then the tail's) and the base
+/// It supplies the statement, the parameter vectors (one per order) and the volume, and the base
 /// witness in the placed templates' allocation order; the rows come only from the pinned bytes.
 pub(crate) trait PinnedBatch {
     fn statement(&self) -> Digest;
     fn width(&self) -> usize;
     /// `None` if the statement is malformed.
-    fn params(&self) -> Option<(Vec<Vec<Fp>>, [Fp; 2])>;
+    fn params(&self) -> Option<(Vec<Vec<Fp>>, u64)>;
     fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error>;
 }
 
@@ -707,7 +708,7 @@ impl<W: PinnedBatch> Relation for PinnedFba<'_, W> {
     }
     /// The pinned templates placed for this statement; a malformed statement verifies nothing.
     fn build_tape(&self, t: &mut Tape) {
-        match self.0.params().and_then(|(orders, tail)| batch_tape(&orders, tail)) {
+        match self.0.params().and_then(|(orders, volume)| batch_tape(&orders, volume)) {
             Some(b) => *t = b,
             None => t.invalid = true,
         }
@@ -729,8 +730,8 @@ impl<W: PinnedBatch> Relation for PinnedFba<'_, W> {
 
 /// The pin of [`batch_tape`] (for the Lean known answers).
 #[cfg(test)]
-pub(crate) fn batch_tape_pin(orders: &[Vec<Fp>], tail: [Fp; 2]) -> Option<[u8; 32]> {
-    batch_tape(orders, tail).map(|t| tape_pin(&t, 0, orders.len() + 2))
+pub(crate) fn batch_tape_pin(orders: &[Vec<Fp>], volume: u64) -> Option<[u8; 32]> {
+    batch_tape(orders, volume).map(|t| tape_pin(&t, 0, orders.len() + 2))
 }
 
 /// Plaintext order record for batch clearing (`0 <= fill <= qty < 65536`, `tick < num_ticks`).

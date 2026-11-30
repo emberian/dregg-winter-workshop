@@ -461,7 +461,10 @@ fn eligible<C: Circuit>(f: &mut Fill<C>, tick: C::W, buy: C::W, r: C::W, n: u32)
 
 impl BatchRelation<'_> {
     /// Base witness in the placed templates' allocation order (`Fba.headB`, `orderB`, `tailB`):
-    /// the parameters and interface inputs are not base wires of the batch.
+    /// the parameters and interface inputs are not base wires of the batch. Only the relation's
+    /// bits of each input word are read: bits `0..23` of the packed order word (the seal opens
+    /// the digest through them, so a committed word with higher bits does not open) and bits
+    /// `0..16` of the fill (the note carries no more).
     fn base<C: Circuit>(&self, c: &mut C, input: &[C::W]) -> Result<Vec<C::W>, Error> {
         if input.len() != self.width() {
             return Err(Error::Shape);
@@ -528,7 +531,7 @@ impl BatchRelation<'_> {
     }
 
     /// The templates' parameter values for this statement; `None` if a digest is malformed.
-    fn params(&self) -> Option<(Vec<Vec<Fp>>, [Fp; 2])> {
+    fn params(&self) -> Option<(Vec<Vec<Fp>>, u64)> {
         let b = self.batch;
         let orders = self
             .manifest
@@ -539,7 +542,7 @@ impl BatchRelation<'_> {
                 Some(order_params(b.epoch, slot, poseidon2::unpack_digest(&m.order)?, note, b.outcome.tick.into()))
             })
             .collect::<Option<Vec<_>>>()?;
-        Some((orders, [Fp::new(b.outcome.volume), Fp::new(u64::from(b.outcome.volume > 0))]))
+        Some((orders, b.outcome.volume))
     }
 
     #[cfg(test)]
@@ -644,7 +647,7 @@ impl PinnedBatch for BatchRelation<'_> {
         }
         hash_leaf(&data)
     }
-    fn params(&self) -> Option<(Vec<Vec<Fp>>, [Fp; 2])> {
+    fn params(&self) -> Option<(Vec<Vec<Fp>>, u64)> {
         BatchRelation::params(self)
     }
     fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error> {
@@ -1164,13 +1167,13 @@ mod tests {
             let orders: Vec<Vec<Fp>> = (0..n)
                 .map(|i| order_params([e[0], e[1]], i, limbs[6 * i..6 * i + 6].try_into().unwrap(), notes[i], tick))
                 .collect();
-            let pin = crate::tape_loader::batch_tape_pin(&orders, [Fp::new(volume), Fp::new(u64::from(volume > 0))]).unwrap();
+            let pin = crate::tape_loader::batch_tape_pin(&orders, volume).unwrap();
             assert_eq!(pin, crate::tape_loader::parse_pin_hex(f[6]).unwrap(), "{l}");
             seen.push(n);
         }
         assert_eq!(seen, [2, 3]);
         // A parameter vector of the wrong length composes nothing.
-        assert!(crate::tape_loader::batch_tape_pin(&[vec![Fp::ZERO; 62]], [Fp::ZERO; 2]).is_none());
+        assert!(crate::tape_loader::batch_tape_pin(&[vec![Fp::ZERO; 62]], 0).is_none());
     }
     /// Teeth of the placed templates: the interface outputs of an order and the inlined note
     /// bits are rows of the batch tape. Forging any of the nine output wires of an order, or
