@@ -1,4 +1,4 @@
-import Dsig.Emit.DatalogSound
+import Dsig.Horn.Basic
 import Dsig.Horn.Ctl
 import Dsig.Tooth
 
@@ -8,7 +8,7 @@ import Dsig.Tooth
 whose public EDB rows lie in the encoding of the public Kripke structure `M` and whose public
 goal is `satRel φ φ (w)`, means `M, w ⊨ φ`. The witness (which path for `EU`, which successor for
 `EX`, the order of the universal walks) is the private derivation. Like `cfgDescriptor_sound`,
-this is `compileDatalogDescriptor_sound` followed by a semantic lemma; there is no new circuit.
+this is `Dsig.Horn.hornDescriptor_sound` followed by a semantic lemma; there is no new circuit.
 
 Teeth: each is a weakened program, a structure, a world and a formula that fails there, and a
 derivation of the goal by the weakened program from the honest EDB; the real program has none
@@ -28,7 +28,16 @@ open Dsig.Datalog.Positive Dsig.Emit.Datalog Dsig.Ir Dsig.Piop
 set_option autoImplicit false
 
 def ctlCircuit (φ : Ctl) (logRows logRange : Nat) : DatalogCircuit :=
-  { prog := ctlProgram φ, vars := 4, slots := 3, logRows := logRows, logRange := logRange }
+  Dsig.Horn.circuitOf (Dsig.Horn.canonProgram (ctlProgram φ)) logRows logRange
+
+/-- Relations `lab/2`, `nlab/2`, `edge/4`, `deg/2`, then `s{i}/1` and `c{i}/2` for subformula
+`i`, numbered `5 + 2i` and `6 + 2i` as `satRel` and `chainRel` number them. -/
+def ctlNames (φ : Ctl) : List (String × Nat) :=
+  [("lab", 2), ("nlab", 2), ("edge", 4), ("deg", 2)] ++
+    (List.range (subs φ).length).flatMap fun i => [(s!"s{i}", 1), (s!"c{i}", 2)]
+
+def ctlDlText (φ : Ctl) (logRows logRange : Nat) : String :=
+  Dsig.Horn.programDlText (ctlNames φ) (ctlProgram φ) logRows logRange
 
 /-- **Soundness of a CTL certificate.** -/
 theorem ctlDescriptor_sound (M : Kripke) (φ : Ctl) (logRows logRange : Nat)
@@ -37,13 +46,19 @@ theorem ctlDescriptor_sound (M : Kripke) (φ : Ctl) (logRows logRange : Nat)
     (hedb : ∀ f ∈ edbFacts (ctlCircuit φ logRows logRange) pub, f ∈ kripkeEdb M) (world : Nat)
     (hgoal : goalFact (ctlCircuit φ logRows logRange) pub = goalOf φ world) :
     Holds M φ world := by
-  have hd := Dsig.Emit.Datalog.Sound.compileDatalogDescriptor_sound _ hwf pub w h
-  rw [hgoal] at hd
+  have hd := Dsig.Horn.hornDescriptor_sound _ logRows logRange hwf pub w h
+  rw [← ctlCircuit, hgoal] at hd
   exact ctlProgram_sound M φ hedb hd
 
-/-- `E[p U q] ∧ AX p ∨ A[p U q]`: every operator has a rule, and the descriptor is well formed. -/
-example : (ctlCircuit (.or (.and (.eu (.prop 0) (.prop 1)) (.ax (.nprop 1)))
-    (.au (.prop 0) (.prop 1))) 6 6).wf = true := by decide
+/-- `(E[p U q] ∧ AX ¬q ∧ EX ⊤) ∨ A[p U q]`: every operator, a well-formed descriptor, and the
+`.dl` text parses to the circuit. -/
+def ctlFixture : Ctl :=
+  .or (.and (.eu (.prop 0) (.prop 1)) (.and (.ax (.nprop 1)) (.ex .tt))) (.au (.prop 0) (.prop 1))
+
+example : (ctlCircuit ctlFixture 6 6).wf = true := by decide
+
+#guard ((parseDatalog (ctlDlText ctlFixture 6 6)).toOption.map (·.circuit)) ==
+  some (ctlCircuit ctlFixture 6 6)
 
 /-! ## Teeth -/
 

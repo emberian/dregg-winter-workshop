@@ -1,16 +1,16 @@
-import Dsig.Emit.DatalogSound
+import Dsig.Horn.Basic
 import Dsig.Horn.Cfg
 import Dsig.Tooth
 
 /-! # Parse certificates through the `datalog` descriptor
 
 `cfgCircuit G logRows logRange` is the `datalog` circuit of `cfgProgram G`, with `vars` and
-`slots` computed the way `Dsig.Emit.Datalog.parseDatalog` computes them, so the `.dl` text
-`cfgDlText G` that `dsig-emit datalog` compiles is this circuit (`#guard` below checks it for the
-fixture grammar).
+`slots` computed the way `Dsig.Emit.Datalog.parseDatalog` computes them (`Dsig.Horn.circuitOf`),
+so the `.dl` text `cfgDlText G` that `dsig-emit datalog` compiles is this circuit (`#guard` below
+checks it for the fixture grammar).
 
 `cfgDescriptor_sound` is the only theorem a parse certificate needs, and it has no circuit
-reasoning of its own: `compileDatalogDescriptor_sound` turns a satisfying assignment into a
+reasoning of its own: `Dsig.Horn.hornDescriptor_sound` turns a satisfying assignment into a
 derivation, and `cfgProgram_sound` turns the derivation into a parse. The verifier sets the
 public EDB rows to the word's encoding and the goal to `(ntRel G.start, [0, |w|, 0])`; the parse
 tree stays in the committed columns.
@@ -28,14 +28,8 @@ open Dsig.Datalog.Positive Dsig.Emit.Datalog Dsig.Ir Dsig.Piop
 
 set_option autoImplicit false
 
-/-- Variables a production's rule uses: positions `0 .. k`. -/
-def prodVars (p : Nat × List Sym) : Nat := if p.2.isEmpty then 1 else p.2.length + 1
-
 def cfgCircuit (G : Grammar) (logRows logRange : Nat) : DatalogCircuit :=
-  { prog := cfgProgram G
-    vars := G.prods.foldl (fun m p => max m (prodVars p)) 0
-    slots := (cfgProgram G).rules.foldl (fun m r => max m r.body.length) 0
-    logRows := logRows, logRange := logRange }
+  Dsig.Horn.circuitOf (Dsig.Horn.canonProgram (cfgProgram G)) logRows logRange
 
 /-- **Soundness of a parse certificate.** A satisfying assignment of the `datalog` descriptor of
 `cfgProgram G`, whose public EDB rows encode `word` and whose public goal is the start symbol
@@ -46,35 +40,24 @@ theorem cfgDescriptor_sound (G : Grammar) (logRows logRange : Nat)
     (hedb : ∀ f ∈ edbFacts (cfgCircuit G logRows logRange) pub, f ∈ wordEdb word)
     (hgoal : goalFact (cfgCircuit G logRows logRange) pub = goalOf G word) :
     G.Language word := by
-  have hd := Dsig.Emit.Datalog.Sound.compileDatalogDescriptor_sound _ hwf pub w h
-  rw [hgoal] at hd
+  have hd := Dsig.Horn.hornDescriptor_sound _ logRows logRange hwf pub w h
+  rw [← cfgCircuit, hgoal] at hd
   exact cfgProgram_sound G word hedb hd
 
 /-! ## The `.dl` text
 
-Relations are declared `tok/3`, `pos/1`, then one binary relation per nonterminal `0 .. n-1`,
-so the parser numbers them `1`, `2`, `A + 3`. Variables are `v0 .. vk` in order of first
-occurrence, which is the order `numberTerms` assigns. -/
+Relations are declared `tok/3`, `pos/1`, then one binary relation per nonterminal, so the parser
+numbers them `1`, `2`, `A + 3`. -/
 
 def numNonterminals (G : Grammar) : Nat :=
   G.prods.foldl (fun m p => max m (p.2.foldl (fun m s => match s with
     | .n B => max m (B + 1) | .t _ => m) (p.1 + 1))) (G.start + 1)
 
-private def symText (m : Nat) : Sym → String
-  | .t a => s!"tok(v{m}, {a}, v{m + 1})"
-  | .n B => s!"n{B}(v{m}, v{m + 1})"
-
-def prodText (p : Nat × List Sym) : String :=
-  match p.2 with
-  | [] => s!"n{p.1}(v0, v0) :- pos(v0).\n"
-  | rhs => s!"n{p.1}(v0, v{rhs.length}) :- " ++
-      ", ".intercalate (rhs.zipIdx.map fun (X, m) => symText m X) ++ ".\n"
+def cfgNames (G : Grammar) : List (String × Nat) :=
+  [("tok", 3), ("pos", 1)] ++ (List.range (numNonterminals G)).map fun A => (s!"n{A}", 2)
 
 def cfgDlText (G : Grammar) (logRows logRange : Nat) : String :=
-  ".decl tok(i: number, a: number, j: number)\n.decl pos(i: number)\n" ++
-  String.join ((List.range (numNonterminals G)).map fun A => s!".decl n{A}(i: number, j: number)\n") ++
-  s!".circuit log_rows {logRows} log_range {logRange}\n" ++
-  String.join (G.prods.map prodText)
+  Dsig.Horn.programDlText (cfgNames G) (cfgProgram G) logRows logRange
 
 /-! ## Fixture: balanced brackets with an empty production
 
