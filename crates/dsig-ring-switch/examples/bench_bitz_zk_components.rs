@@ -18,7 +18,8 @@
 //! bytes).
 //!
 //! The masked integer round and the plain leaf rounds stay in the plain total, so the estimate
-//! overcounts by those rounds. Nothing here is a zero-knowledge bridge; it is a cost model.
+//! overcounts by those rounds. The estimate is a cost model; `measured` runs the composed bridge
+//! (`bitz_bridge::zk`) itself.
 //!
 //! `cargo run --release -p dsig-ring-switch --example bench_bitz_zk_components -- 13 16 18`
 
@@ -127,7 +128,7 @@ fn plain_pcs(vars: usize, rng: &mut XofRng) -> (Cost, usize) {
     let t0 = Instant::now();
     pcs::verify(&params, &com, &[(z, v)], &proof, &mut BinTranscript::new(b"c")).unwrap();
     let cw = 8usize << (params.word_vars + params.log_inv_rate);
-    (Cost { bytes: proof.to_bytes().len() + 32, prove, verify: t0.elapsed() }, cw)
+    (Cost { bytes: proof.to_bytes().len() + dsig_field::keccak::DIGEST_BYTES, prove, verify: t0.elapsed() }, cw)
 }
 
 /// The smallest table size at or above `vars` for which `zk_bitpcs` has parameters (its pads
@@ -156,7 +157,7 @@ fn zk_bit_pcs(vars: usize, rng: &mut XofRng) -> (Cost, usize) {
     let t0 = Instant::now();
     zk_bitpcs::verify(&params, &com, &z, v, &proof, &mut BinTranscript::new(b"c")).unwrap();
     let cw = zk_codeword_bytes(&params.pcs);
-    (Cost { bytes: proof.byte_len() + 32, prove, verify: t0.elapsed() }, cw)
+    (Cost { bytes: proof.byte_len() + dsig_field::keccak::DIGEST_BYTES, prove, verify: t0.elapsed() }, cw)
 }
 
 /// The leaf sumcheck of `bitz_bridge::zk_leaf`: four products of two tables over `rounds`
@@ -230,7 +231,7 @@ fn run(log_n: usize) {
     let b_prove = t0.elapsed();
     let t0 = Instant::now();
     zk_pcs::verify(&bank_params, &bcom, &dense, &bproof, &mut BinTranscript::new(b"c")).unwrap();
-    let bank_cost = Cost { bytes: bproof.byte_len() + 32, prove: b_prove, verify: t0.elapsed() };
+    let bank_cost = Cost { bytes: bproof.byte_len() + dsig_field::keccak::DIGEST_BYTES, prove: b_prove, verify: t0.elapsed() };
     let bank_cw = zk_codeword_bytes(&bank_params);
 
     let (zd_vars, zm_vars) = (zk_bit_vars(log_n + 1), zk_bit_vars(mvars + 1));
@@ -284,7 +285,7 @@ fn run(log_n: usize) {
     let t0 = Instant::now();
     zk_pcs::verify(&merged_params, &mcom, &mq, &mproof, &mut BinTranscript::new(b"c")).unwrap();
     // 2 x 64 revealed lanes travel next to the opening.
-    let merged = Cost { bytes: mproof.byte_len() + 32 + 2 * 64 * dsig_binfield::BIN_EXT_BYTES, prove: m_prove, verify: t0.elapsed() };
+    let merged = Cost { bytes: mproof.byte_len() + dsig_field::keccak::DIGEST_BYTES + 2 * 64 * dsig_binfield::BIN_EXT_BYTES, prove: m_prove, verify: t0.elapsed() };
     let merged_cw = zk_codeword_bytes(&merged_params);
     let added_merged = gkrs + leaf + merged;
 
