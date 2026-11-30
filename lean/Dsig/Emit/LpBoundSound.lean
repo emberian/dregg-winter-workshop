@@ -5,13 +5,15 @@ import Dsig.Emit.FarkasSound
 `compileLpBoundDescriptor_certificate`: a satisfying assignment of
 `compileLpBoundDescriptor logRows vars logRange` commits, in its `y` and `y0` columns, a
 `Dsig.CertCheckers.LpBoundCertificate` for the system `lpRows` (public `a{j}`, committed `b`), the
-public objective `c{j}` and the public claim `L`. From it:
+public objective `c{j}` and the public claim `L` (column `claim`). From it:
 
 * `compileLpBoundDescriptor_sound`: every rational `x` with `A x ≤ b`, for the committed `b`, has
-  `L < c · x`;
+  `L ≤ c · x`;
 * `compileLpBoundDescriptor_objective_bounded`: for every right-hand side, `c · x` is bounded
-  below on the solutions. This is what `y0_range` (`y0 ≥ 1`) adds; see
-  `lpBound_rejects_zero_objective_multiplier`.
+  below on the solutions, by the committed dual point.
+
+`lpBound_rejects_zero_objective_multiplier`: without `y0_range` (`y0 ≥ 1`) the all-zero
+multipliers prove any claim.
 
 The proof reads the `lp_sum` bus as a chain, as for `farkas`, except that the chain starts at the
 objective row's contribution `(y0 · c, y0 · L)` instead of zero. -/
@@ -418,29 +420,28 @@ theorem window_gap (h : Sat (D logRows vars logRange) pub w) (hsz : logRows + 2 
   rw [hh] at h1
   exact cong_symm h1
 
-/-- `fb_negative`: `fb ≡ -(g + 1)` for some `g < 2^logRange`. -/
+/-- `fb_nonpositive`: `fb ≡ -g` for some `g < 2^logRange`. -/
 theorem fb_gap (h : Sat (D logRows vars logRange) pub w) (hsz : logRows + 2 * logRange ≤ 60) :
-    ∃ g < 1 <<< logRange, Cong (w "bnd" "fb" 1).val (-((g : Int) + 1)) := by
-  obtain ⟨gap, hgap, he⟩ := beforeBoundSat_sound_row (bb := rangeBound "fb_negative" "bnd" (.col "pop")
-      (.col "fb") (.const 0) "m_fb") (find_bnd logRows vars logRange) rfl (fun _ _ => rfl)
+    ∃ g < 1 <<< logRange, Cong (w "bnd" "fb" 1).val (-(g : Int)) := by
+  obtain ⟨gap, hgap, he⟩ := beforeBoundSat_sound_row (bb := rangeBound "fb_nonpositive" "bnd" (.col "pop")
+      (.col "fb") (.const 1) "m_fb") (find_bnd logRows vars logRange) rfl (fun _ _ => rfl)
     (by show 2 < p61; decide) (h.2.2.2 _ (List.mem_append_left _ (List.mem_append_left _
       (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self))))) 1
     (by show 1 < 2; decide) rfl
   change gap < 1 <<< logRange at hgap
   refine ⟨gap, hgap, ?_⟩
-  change CommRingOps.sub (CommRingOps.sub (Fp61.ofNat 0) (envB logRows vars logRange pub w 1 "fb"))
+  change CommRingOps.sub (CommRingOps.sub (Fp61.ofNat 1) (envB logRows vars logRange pub w 1 "fb"))
     (Fp61.ofNat 1) = _ at he
   rw [env_fb] at he
-  have hv : (CommRingOps.sub (CommRingOps.sub (Fp61.ofNat 0) (w "bnd" "fb" 1)) (Fp61.ofNat 1)).val =
+  have hv : (CommRingOps.sub (CommRingOps.sub (Fp61.ofNat 1) (w "bnd" "fb" 1)) (Fp61.ofNat 1)).val =
       (Fp61.ofNat gap).val := congrArg Fp61.val he
-  change (Fp61.sub (Fp61.sub (Fp61.ofNat 0) (w "bnd" "fb" 1)) (Fp61.ofNat 1)).val = _ at hv
+  change (Fp61.sub (Fp61.sub (Fp61.ofNat 1) (w "bnd" "fb" 1)) (Fp61.ofNat 1)).val = _ at hv
   rw [Fp61.sub_val, Fp61.sub_val, ofNat_val_lt (Nat.lt_trans hgap (pow_lt_p61 (by omega)))] at hv
-  have h0 : (Fp61.ofNat 0).val = 0 := rfl
   have h1 : (Fp61.ofNat 1).val = 1 := rfl
-  rw [h0, h1] at hv
+  rw [h1] at hv
   have hfb := (w "bnd" "fb" 1).isLt
-  have := Nat.mod_add_div ((0 + p61 - (w "bnd" "fb" 1).val) % p61 + p61 - 1) p61
-  have := Nat.mod_add_div (0 + p61 - (w "bnd" "fb" 1).val) p61
+  have := Nat.mod_add_div ((1 + p61 - (w "bnd" "fb" 1).val) % p61 + p61 - 1) p61
+  have := Nat.mod_add_div (1 + p61 - (w "bnd" "fb" 1).val) p61
   unfold Cong
   unfold p61 at *
   have hg : gap < 2 ^ 60 := by
@@ -602,8 +603,8 @@ theorem compileLpBoundDescriptor_certificate {logRows vars logRange : Nat} (hR :
       have := Int.natAbs_add_le (Y0 * C j) ((List.range T).map fun i => Y i * readInt (pub "row" s!"a{j}" i)).sum
       omega
     exact (eq_of_cong_small h1 (natAbs_sub_lt (A := 0) (Nat.le_refl _) hs (by have := p61_big; omega))).symm
-  -- the bound sum, started at the objective row, is fb < 0
-  have hneg : Y0 * Lc + ((List.range T).map fun i => Y i * B i).sum < 0 := by
+  -- the bound sum, started at the objective row, is fb ≤ 0
+  have hneg : Y0 * Lc + ((List.range T).map fun i => Y i * B i).sum ≤ 0 := by
     obtain ⟨g, hg, hfb⟩ := fb_gap h hsz
     have hlast := prefixb_cong h hc (T - 1) (by omega)
     have hacc := accb_gate h (show T - 1 < T by omega)
@@ -624,11 +625,10 @@ theorem compileLpBoundDescriptor_certificate {logRows vars logRange : Nat} (hR :
         2 ^ 48 + 2 ^ 59 := by
       have := Int.natAbs_add_le (Y0 * Lc) ((List.range T).map fun i => Y i * readInt (w "row" "b" i)).sum
       omega
-    have hga : (-((g : Int) + 1)).natAbs ≤ g + 1 := by
-      show (-(((g + 1 : Nat) : Int))).natAbs ≤ g + 1
+    have hga : (-(g : Int)).natAbs ≤ g := by
       rw [Int.natAbs_neg, Int.natAbs_natCast]; exact Nat.le_refl _
     have := eq_of_cong_small h1 (natAbs_sub_lt hga hs (by have := p61_big; omega))
-    show Y0 * Lc + ((List.range T).map fun i => Y i * readInt (w "row" "b" i)).sum < 0
+    show Y0 * Lc + ((List.range T).map fun i => Y i * readInt (w "row" "b" i)).sum ≤ 0
     omega
   refine ⟨fun i hi => (hY i (by rwa [lpRows_length] at hi)).1, by have := hY0.1; omega, fun j => ?_, ?_⟩
   · unfold colCombination
@@ -656,26 +656,25 @@ theorem compileLpBoundDescriptor_certificate {logRows vars logRange : Nat} (hR :
     have hsum : ((List.range (1 <<< logRows)).map fun i => Y i *
         (rowAt (lpRows logRows vars pub w) i).bound).sum = ((List.range T).map fun i => Y i * B i).sum :=
       congrArg List.sum (List.map_congr_left fun i hi => by rw [lpRows_rowAt (List.mem_range.mp hi)])
-    show _ + Y0 * Lc < 0
+    show _ + Y0 * Lc ≤ 0
     rw [hsum, Int.add_comm]
     exact hneg
 
 /-- **Soundness.** For a satisfying assignment of `compileLpBoundDescriptor logRows vars
 logRange`, every rational `x` with `Σ_j a{j}[i] x_j ≤ b[i]` for all rows `i`, where `b` is the
-committed column, has objective value above the public claim `L`. -/
+committed column, has objective value at least the public claim `L`. -/
 theorem compileLpBoundDescriptor_sound {logRows vars logRange : Nat} (hR : 1 ≤ logRange)
     (hR24 : logRange ≤ 24) (hsz : logRows + 2 * logRange ≤ 60) (pub w : TableAssignment)
     (h : Sat (compileLpBoundDescriptor logRows vars logRange) pub w) (x : List Rat)
     (hx : ∀ i < 1 <<< logRows,
       dotRat ((List.range vars).map fun j => readInt (pub "row" s!"a{j}" i)) x ≤ (readInt (w "row" "b" i) : Rat)) :
-    (readInt (pub "bnd" "claim" 0) : Rat) < dotRat ((List.range vars).map fun j => readInt (pub "bnd" s!"c{j}" 0)) x :=
+    (readInt (pub "bnd" "claim" 0) : Rat) ≤ dotRat ((List.range vars).map fun j => readInt (pub "bnd" s!"c{j}" 0)) x :=
   (compileLpBoundDescriptor_certificate hR hR24 hsz pub w h).lower_bound_rat x fun r hr => by
     obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hr
     exact hx i (List.mem_range.mp hi)
 
 /-- **The objective is bounded below.** For a satisfying assignment, the public objective is
-bounded below on the solutions of `A x ≤ β` for every right-hand side `β`. This is the part of
-the conclusion `y0_range` is needed for (`lpBound_rejects_zero_objective_multiplier`). -/
+bounded below on the solutions of `A x ≤ β` for every right-hand side `β`. -/
 theorem compileLpBoundDescriptor_objective_bounded {logRows vars logRange : Nat} (hR : 1 ≤ logRange)
     (hR24 : logRange ≤ 24) (hsz : logRows + 2 * logRange ≤ 60) (pub w : TableAssignment)
     (h : Sat (compileLpBoundDescriptor logRows vars logRange) pub w) (β : Nat → Rat) :
@@ -690,42 +689,44 @@ theorem compileLpBoundDescriptor_objective_bounded {logRows vars logRange : Nat}
 
 /-! ### The objective multiplier must be positive
 
-`A = 0` (both rows), committed `b = (-1, 0)`, objective `c = (1)`, claim `L = 1`, multipliers
-`y = (1, 0)` and `y0 = 0`. The combination is `0 ≤ -1`, so every check except `y0_range` holds:
-the witness only shows that `0 · x ≤ -1` is infeasible. The objective `x₀` is unbounded below on
-`0 · x ≤ 0`, so `compileLpBoundDescriptor_objective_bounded` fails for this public input. -/
+`A = 0` (both rows), committed `b = 0`, objective `c = (1)`, claim `L = 1`, and no multipliers:
+`y = 0`, `y0 = 0`. Every check except `y0_range` holds, and the point `x = (0)` satisfies
+`A x ≤ b` with objective value `0 < 1`. -/
 
-def zeroObjectiveAssign : FinAssign := lpBoundAssign 1 1 2 [[0], [0]] [-1, 0] [1] 1 [1, 0] 0
+def zeroMultipliersAssign : FinAssign := lpBoundAssign 1 1 2 [[0], [0]] [0, 0] [1] 1 [0, 0] 0
 
 /-- `compileLpBoundDescriptor` without `y0_range`. -/
 def dropY0Range (logRows vars logRange : Nat) : CanonicalDescriptor :=
   { compileLpBoundDescriptor logRows vars logRange with
     beforeBounds := (compileLpBoundDescriptor logRows vars logRange).beforeBounds.filter (·.name != "y0_range") }
 
-theorem zeroObjective_unbounded :
-    ¬ ∀ β : Nat → Rat, ∃ m : Rat, ∀ x : List Rat,
-      (∀ i < 1 <<< 1, dotRat ((List.range 1).map fun j =>
-        readInt (zeroObjectiveAssign.toAssign "row" s!"a{j}" i)) x ≤ β i) →
-      m ≤ dotRat ((List.range 1).map fun j => readInt (zeroObjectiveAssign.toAssign "bnd" s!"c{j}" 0)) x := by
+/-- The claim `1` fails at `x = (0)`. -/
+theorem zeroMultipliers_claim_false :
+    ¬ ∀ x : List Rat, (∀ i < 1 <<< 1,
+        dotRat ((List.range 1).map fun j => readInt (zeroMultipliersAssign.toAssign "row" s!"a{j}" i)) x ≤
+          (readInt (zeroMultipliersAssign.toAssign "row" "b" i) : Rat)) →
+      (readInt (zeroMultipliersAssign.toAssign "bnd" "claim" 0) : Rat) ≤
+        dotRat ((List.range 1).map fun j => readInt (zeroMultipliersAssign.toAssign "bnd" s!"c{j}" 0)) x := by
   intro hall
-  obtain ⟨m, hm⟩ := hall (fun _ => 0)
-  have ha : ∀ i < 1 <<< 1, (List.range 1).map (fun j => readInt (zeroObjectiveAssign.toAssign "row" s!"a{j}" i)) = [0] := by
+  have hrow : ∀ i < 1 <<< 1,
+      (List.range 1).map (fun j => readInt (zeroMultipliersAssign.toAssign "row" s!"a{j}" i)) = [0] ∧
+        readInt (zeroMultipliersAssign.toAssign "row" "b" i) = 0 := by
     intro i hi
-    rcases (show i = 0 ∨ i = 1 by change i < 2 at hi; omega) with rfl | rfl <;> rfl
-  have hc : (List.range 1).map (fun j => readInt (zeroObjectiveAssign.toAssign "bnd" s!"c{j}" 0)) = [1] := rfl
-  have := hm [m - 1] fun i hi => by
-    rw [ha i hi]; simp [dotRat, Rat.add_zero]
-  rw [hc] at this
+    rcases (show i = 0 ∨ i = 1 by change i < 2 at hi; omega) with rfl | rfl <;> exact ⟨rfl, rfl⟩
+  have hc : (List.range 1).map (fun j => readInt (zeroMultipliersAssign.toAssign "bnd" s!"c{j}" 0)) = [1] := rfl
+  have hL : readInt (zeroMultipliersAssign.toAssign "bnd" "claim" 0) = 1 := rfl
+  have := hall [0] fun i hi => by
+    rw [(hrow i hi).1, (hrow i hi).2]; simp [dotRat, Rat.add_zero]
+  rw [hc, hL] at this
   simp [dotRat] at this
   grind
 
-/-- Without `y0_range`, a witness that only refutes `A x ≤ b` passes, and the objective it would
-certify is unbounded below. -/
+/-- Without `y0_range`, the all-zero multipliers prove the false claim `1 ≤ x₀` over `0 · x ≤ 0`. -/
 theorem lpBound_rejects_zero_objective_multiplier :
-    checkSatBool (dropY0Range 1 1 2) zeroObjectiveAssign.toAssign zeroObjectiveAssign.toAssign = true ∧
-    checkSatBool (compileLpBoundDescriptor 1 1 2) zeroObjectiveAssign.toAssign zeroObjectiveAssign.toAssign = false ∧
-    ¬ Sat (compileLpBoundDescriptor 1 1 2) zeroObjectiveAssign.toAssign zeroObjectiveAssign.toAssign :=
-  ⟨by rfl, by rfl, fun h => zeroObjective_unbounded
-    (compileLpBoundDescriptor_objective_bounded (by decide) (by decide) (by decide) _ _ h)⟩
+    checkSatBool (dropY0Range 1 1 2) zeroMultipliersAssign.toAssign zeroMultipliersAssign.toAssign = true ∧
+    checkSatBool (compileLpBoundDescriptor 1 1 2) zeroMultipliersAssign.toAssign zeroMultipliersAssign.toAssign = false ∧
+    ¬ Sat (compileLpBoundDescriptor 1 1 2) zeroMultipliersAssign.toAssign zeroMultipliersAssign.toAssign :=
+  ⟨by rfl, by rfl, fun h => zeroMultipliers_claim_false
+    (compileLpBoundDescriptor_sound (by decide) (by decide) (by decide) _ _ h)⟩
 
 end Dsig.Emit.Certs.LpBoundSound
