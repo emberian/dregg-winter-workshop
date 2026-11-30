@@ -6,6 +6,7 @@
 #![deny(warnings)]
 
 pub mod challenge;
+pub mod ajtai_int8;
 pub mod commit;
 pub mod fold_rel;
 pub mod lab;
