@@ -2,7 +2,8 @@
 //! (`Sha256Circuit::trace`/`witness`, `ModmulCircuit::assign`, `Aes128GcmCircuit::trace_with`/
 //! `witness`, `EcdsaCircuit::assign`/`witness`), on the inputs `dsig-realcrypto`'s tests use, and
 //! each mutation is one of the attacks of `tests/sha256_circuit.rs`, `tests/p256_ecdsa_circuit.rs`
-//! and `tests/aes128_gcm_circuit.rs`, built through the same builders.
+//! and `tests/aes128_gcm_circuit.rs`, built through the same builders (plus a non-boolean bit
+//! for SHA-256, which those tests do not have).
 
 use dsig_field::Fp;
 use dsig_piop::ir::ColumnKind;
@@ -10,7 +11,7 @@ use dsig_piop::Witness;
 use dsig_realcrypto::aes128_gcm::{Aes128, Aes128Gcm, gf256_mul, sbox_table};
 use dsig_realcrypto::aes128_gcm_circuit::{Aes128GcmCircuit, Aes128GcmTrace, LAST_ROUND, SboxSite, SboxUser};
 use dsig_realcrypto::hex;
-use dsig_realcrypto::p256_ecdsa::{GX, GY, Modulus, N, P, U256, inv_mod};
+use dsig_realcrypto::p256_ecdsa::{GX, GY, Modulus, N, P, PublicKey, U256, inv_mod, verify_prehash};
 use dsig_realcrypto::p256_ecdsa_circuit::{Big, Choices, EcdsaCircuit, ModmulAssignment, ModmulCircuit, Pt, point_add};
 use dsig_realcrypto::sha256::{CompressionTrace, H0, K, big_sigma0, big_sigma1, ch, compress_trace, maj, pad, small_sigma0, small_sigma1};
 use dsig_realcrypto::sha256_circuit::{FIN_ROW, Row, Sha256Circuit};
@@ -108,7 +109,11 @@ fn sha256_cases() -> Vec<Case> {
     for t in 21..64 {
         w[t] = small_sigma1(w[t - 2]).wrapping_add(w[t - 7]).wrapping_add(small_sigma0(w[t - 15])).wrapping_add(w[t - 16]);
     }
-    let forged_schedule = c.witness(&c.trace_of(&rounds_with_schedule(&H0, w)));
+    let forged = rounds_with_schedule(&H0, w);
+    let reference = compress_trace(&H0, &block);
+    assert_eq!(rounds_with_schedule(&H0, reference.w), reference);
+    assert_ne!(forged.h_out, reference.h_out);
+    let forged_schedule = c.witness(&c.trace_of(&forged));
 
     vec![
         // One bit of `e` on row 30 flipped.
@@ -119,6 +124,7 @@ fn sha256_cases() -> Vec<Case> {
             Breaks::Constraint("linmem:sha_state"),
             with(&|tr| {
                 let row = &mut tr.rows[20];
+                assert!(row.ca < 7, "ca + 1 is still a 3-bit carry");
                 row.ca += 1;
                 row.anew -= Fp::new(1 << 32);
             }),
@@ -274,6 +280,8 @@ fn aes_cases(k: &AesInput) -> Vec<Case> {
         forged[r] = next_round_key(&forged[r - 1], r);
     }
     let flipped_key = c.trace_with(&forged, &k.iv, &honest.x, &sbox);
+    assert!(flipped_sbox.tag != honest.tag && flipped_key.tag != honest.tag);
+    assert_eq!(honest.aes[LAST_ROUND].mhk, Fp::new(c.blocks() as u64), "every block start reads H");
 
     vec![
         case("flipped_sbox_bit", Breaks::Constraint("logup:sb_h3"), c.witness(&flipped_sbox)),
@@ -318,14 +326,14 @@ fn template(q: &Pt) -> Choices {
 }
 
 /// The signature fitted to wherever the ladder of `ch` ends, with `u1, u2` kept.
-fn forge(q: &Pt, ch: Choices) -> (U256, Choices) {
+fn forge(q: &Pt, ch: Choices) -> (U256, U256, Choices) {
     let end = EcdsaCircuit::get().assign(q, &U256::ZERO, &ch).result;
     assert!(!end.inf, "the ladder ends at a finite point");
     let x = if ch.lift { Big::from_u256(&end.x).add(&Big::from_u256(&P)) } else { Big::from_u256(&end.x) };
     let r = mod_n(&x);
     let w = mul_n(&ch.u2, &inv_mod(r, Modulus::N));
     let s = inv_mod(w, Modulus::N);
-    (mul_n(&ch.u1, &s), Choices { s, w, ..ch })
+    (mul_n(&ch.u1, &s), r, Choices { s, w, ..ch })
 }
 
 fn ecdsa_cases() -> Vec<Case> {
@@ -358,7 +366,9 @@ fn ecdsa_cases() -> Vec<Case> {
     }
 
     // `fin` carries the lifted abscissa `x_R + p`, `key` range-checks the canonical `x_R`.
-    let (e_lift, ch) = forge(&q, Choices { lift: true, ..template(&q) });
+    let (e_lift, r_lift, ch) = forge(&q, Choices { lift: true, ..template(&q) });
+    let pk = PublicKey::from_affine(q.x, q.y).expect("key");
+    assert!(!verify_prehash(&pk, &e_lift.to_be_bytes(), &r_lift.to_be_bytes(), &ch.s.to_be_bytes()), "FIPS rejects the forged signature");
     let mut lifted = c.assign(&q, &e_lift, &ch);
     lifted.key = c.assign(&q, &e_lift, &Choices { lift: false, ..ch }).key;
     assert!(c.violations(&lifted).is_empty());
