@@ -22,6 +22,7 @@ import Dsig.Emit.P256EcdsaDescriptor
 import Dsig.Hypergraph.Artifacts
 import Dsig.Emit.SharedPullRange
 import Dsig.Ir.EvalCheck
+import Dsig.Emit.MlDsa65ResidueDescriptor
 
 open Dsig.Ir
 open Dsig.Emit
@@ -60,7 +61,8 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 * `dsig-realcrypto/descriptors/<name>.dsig.cbor` for each of
   `Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors`,
   `Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors`, `Dsig.Emit.P256.p256EmittedDescriptors` and
-  `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`;
+  `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`, and `mldsa65_residue`
+  (`Dsig.Emit.MlDsa.mlDsa65ResidueDescriptor`);
 * `dsig-hypergraph/descriptors/*.dsig.cbor` and `dsig-hypergraph/tests/kat/*.txt`
   (`Dsig.Hypergraph.hgArtifacts`; `lake exe hg-emit` writes these alone).
 
@@ -187,7 +189,8 @@ private def allArtifacts (root : System.FilePath) :
   for (name, desc) in Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors ++
       Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors ++ Dsig.Emit.Aes128Gcm.aes128GcmPtEmittedDescriptors ++
       Dsig.Emit.P256.p256EmittedDescriptors ++
-      Dsig.Emit.MlDsa.mlDsaEmittedDescriptors do
+      Dsig.Emit.MlDsa.mlDsaEmittedDescriptors ++
+      [("mldsa65_residue", Dsig.Emit.MlDsa.mlDsa65ResidueDescriptor)] do
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(realcrypto / "descriptors" / s!"{name}.dsig.cbor", bytes)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
