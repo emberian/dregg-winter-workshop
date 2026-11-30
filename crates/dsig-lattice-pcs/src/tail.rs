@@ -11,7 +11,8 @@
 //! * **raw** (inside the tail): `u_(i+1) = z_i` itself, recommitted; the next round opens with a
 //!   256-row JL projection `p = Pi u_(i+1)` of that witness ([`JlProof`]). The verifier checks
 //!   `||p||_2^2 <= 256 B^2` over the integers, where `B` is the honest l2 bound of `z_i`, and binds
-//!   `p` to the witness by one trace identity batched into every lane;
+//!   `p` to the witness by [`JL_COPIES`] trace identities `Tr(v_t) = <beta_t, p>`, each batched into
+//!   every lane, so a projection other than `Pi u (mod p)` passes with probability below `2^-182`;
 //! * **final, l2**: the prover sends `z_K` and the verifier checks `||z_K||_2^2 <= B_K^2` over the
 //!   integers, every lane, and the commitment at the round's rank.
 //!
@@ -31,8 +32,16 @@
 //! [`sis_bound_sq`] computes it, and each JL-bounded round's commitment rank is the least rank at
 //! which Module-SIS at that norm meets `params.rs`'s root-Hermite criterion `delta_0 <= 1.0045`.
 //!
+//! For `Phi_71` the norm is that of coefficient lifts in `Z[X] / (X^71 - 1)`: the lift of a reduced
+//! element has the same l2 norm, so the verifier's and the projection's norms are lift norms, and
+//! the residual is bounded in the lift, i.e. in the canonical-embedding geometry (which differs from
+//! the reduced-coefficient one by up to `1 + sqrt 70`). `sis_rank`'s root-Hermite criterion is
+//! applied in that geometry, whose lattice volume per dimension is within `71^(-1/140)` of the
+//! coefficient lattice's (`phi71_products_are_reductions_of_cyclic_lift_products` checks the lift).
+//!
 //! The JL lemma itself is cited, not proved here, and the first tail fold (input: decomposed
-//! digits, no projection) has the same Vandermonde-relaxed extraction as every shipped round.
+//! digits, no projection) has the same Vandermonde-relaxed extraction as every shipped round; its
+//! rank binds the proven norm of its raw output and nothing more.
 
 use dsig_field::fp::Fp;
 use dsig_field::par;
@@ -45,6 +54,10 @@ use crate::ring64::fp_from_signed;
 
 /// Rows of every JL projection.
 pub const JL_ROWS: usize = 256;
+/// Independent batches binding a projection to its witness. Each batch is one `F_p` equation
+/// `<beta_t, Pi u - p> = 0` with `beta_t` drawn after `p`; a projection that is not `Pi u (mod p)`
+/// passes all of them with probability `p^-JL_COPIES < 2^-182`.
+pub const JL_COPIES: usize = 3;
 /// Most rounds a plan may have.
 const MAX_ROUNDS: usize = 16;
 /// Widest signed field of a projection or an l2-checked final coefficient on the wire.
@@ -136,8 +149,9 @@ pub enum ProveError {
 pub struct JlProof<R: LabRing> {
     /// `Pi u` over the integers, one width byte then [`JL_ROWS`] signed fields.
     pub projection: Vec<u8>,
-    /// `v = <l_JL, u>`, whose trace the verifier checks against `sum_j beta_j p_j`.
-    pub trace_elem: R,
+    /// `v_t = <l_JL,t, u>` for each of the [`JL_COPIES`] batches, whose traces the verifier checks
+    /// against `sum_j beta_(t,j) p_j`.
+    pub trace_elems: Vec<R>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,7 +175,7 @@ impl<R: LabRing> TailProof<R> {
         let commit_rings: usize = self.initial_blocks.iter().map(Vec::len).sum::<usize>()
             + self.rounds.iter().filter_map(|r| r.next_blocks.as_ref()).flatten().map(Vec::len).sum::<usize>();
         let cross: usize = self.rounds.iter().map(|r| r.cross.iter().map(Vec::len).sum::<usize>()).sum();
-        let jl: usize = self.rounds.iter().filter_map(|r| r.jl.as_ref()).map(|j| j.projection.len() + R::WIRE_BYTES).sum();
+        let jl: usize = self.rounds.iter().filter_map(|r| r.jl.as_ref()).map(|j| j.projection.len() + j.trace_elems.len() * R::WIRE_BYTES).sum();
         (commit_rings + cross) * R::WIRE_BYTES + jl + self.final_witness.len()
     }
 }
@@ -310,7 +324,7 @@ fn estimate_bytes<R: TailRing>(plan: &[RoundPlan]) -> u128 {
         rings += (R::LANES * (2 * rp.arity - 2)) as u128;
         if let Some(b) = rp.jl_bound_sq {
             let bits = ceil_log2(256 * b).div_ceil(2) + 1;
-            bytes += 1 + (JL_ROWS as u128 * bits as u128).div_ceil(8) + R::WIRE_BYTES as u128;
+            bytes += 1 + (JL_ROWS as u128 * bits as u128).div_ceil(8) + (JL_COPIES * R::WIRE_BYTES) as u128;
         }
     }
     let last = plan.last().expect("plans are never empty");
@@ -616,20 +630,21 @@ fn norm_sq_i128(p: &[i128]) -> u128 {
     p.iter().fold(0u128, |acc, v| acc.saturating_add(v.unsigned_abs().saturating_mul(v.unsigned_abs())))
 }
 
-fn jl_betas(tr: &mut Transcript, projection: &[u8]) -> Vec<Fp> {
+/// The [`JL_COPIES`] batching vectors, drawn after the projection is absorbed.
+fn jl_betas(tr: &mut Transcript, projection: &[u8]) -> Vec<Vec<Fp>> {
     tr.absorb(b"lab/jl-projection", projection);
-    (0..JL_ROWS).map(|_| tr.challenge_fp()).collect()
+    (0..JL_COPIES).map(|_| (0..JL_ROWS).map(|_| tr.challenge_fp()).collect()).collect()
 }
 
-fn jl_gamma_label(rnd: usize, lane: usize) -> [u8; 8] {
-    round_label(rnd, 0x4a4c_0000 + lane)
+fn jl_gamma_label(rnd: usize, copy: usize, lane: usize) -> [u8; 8] {
+    round_label(rnd, 0x4a4c_0000 + 256 * copy + lane)
 }
 
-/// Add `gamma_k l_JL` to lane `k` and `gamma_k v` to its right-hand side.
-fn fold_jl_into_lanes<R: TailRing>(tr: &mut Transcript, rnd: usize, l_jl: &[R], v: &R, lanes: &mut [Vec<R>], rhs: &mut [R]) {
+/// Add `gamma_k l_JL` to lane `k` and `gamma_k v` to its right-hand side, for batch `copy`.
+fn fold_jl_into_lanes<R: TailRing>(tr: &mut Transcript, rnd: usize, copy: usize, l_jl: &[R], v: &R, lanes: &mut [Vec<R>], rhs: &mut [R]) {
     tr.absorb(b"lab/jl-trace", &v.to_wire());
     for k in 0..lanes.len() {
-        let gamma = R::uniform(tr, &jl_gamma_label(rnd, k));
+        let gamma = R::uniform(tr, &jl_gamma_label(rnd, copy, k));
         for (l, j) in lanes[k].iter_mut().zip(l_jl) {
             *l = l.add(&j.mul(&gamma));
         }
@@ -739,20 +754,24 @@ fn prove_inner<R: TailRing>(
                     p64[0] += f.shift;
                 }
                 let projection = pack_wide(&p64).ok_or(ProveError::JlProjection { round: rnd })?;
-                let beta = jl_betas(tr, &projection);
-                let l_jl = lane_of_functional::<R>(&pi.combine(&beta));
-                let mut v = R::dot(&l_jl, &u);
-                if let Some(f) = forged {
-                    // Tr(v + c) = Tr(v) + shift beta_0 for the constant c = shift beta_0 / Tr(1).
-                    let c = fp_from_signed(f.shift) * beta[0] * R::one().trace().inverse();
-                    v = v.add(&R::one().scale_fp(c));
-                    let mut honest_lanes = lanes.clone();
-                    let mut honest_rhs = rhs.clone();
-                    fold_jl_into_lanes(tr, rnd, &l_jl, &v, &mut honest_lanes, &mut honest_rhs);
-                } else {
-                    fold_jl_into_lanes(tr, rnd, &l_jl, &v, &mut lanes, &mut rhs);
+                let betas = jl_betas(tr, &projection);
+                let mut trace_elems = Vec::with_capacity(JL_COPIES);
+                // The forging prover leaves the identities out of its own lanes (see `JlForge`).
+                let (mut own_lanes, mut own_rhs) = (lanes.clone(), rhs.clone());
+                for (t, beta) in betas.iter().enumerate() {
+                    let l_jl = lane_of_functional::<R>(&pi.combine(beta));
+                    let mut v = R::dot(&l_jl, &u);
+                    if let Some(f) = forged {
+                        // Tr(v + c) = Tr(v) + shift beta_0 for the constant c = shift beta_0 / Tr(1).
+                        let c = fp_from_signed(f.shift) * beta[0] * R::one().trace().inverse();
+                        v = v.add(&R::one().scale_fp(c));
+                        fold_jl_into_lanes(tr, rnd, t, &l_jl, &v, &mut own_lanes, &mut own_rhs);
+                    } else {
+                        fold_jl_into_lanes(tr, rnd, t, &l_jl, &v, &mut lanes, &mut rhs);
+                    }
+                    trace_elems.push(v);
                 }
-                Some(JlProof { projection, trace_elem: v })
+                Some(JlProof { projection, trace_elems })
             }
         };
         let cross: Vec<Vec<R>> = lanes.iter().map(|l| cross_terms(l, &u, bw, a)).collect();
@@ -822,13 +841,18 @@ fn verify_jl<R: TailRing>(
     if norm_sq_i128(&p128) > b_sq.saturating_mul(256) {
         return Err(TailError::JlProjectionBound);
     }
-    let beta = jl_betas(tr, &jl.projection);
-    let claimed = p.iter().zip(&beta).fold(Fp::ZERO, |acc, (&pj, &bj)| acc + fp_from_signed(pj) * bj);
-    if jl.trace_elem.trace() != claimed {
-        return Err(TailError::JlTraceMismatch);
+    if jl.trace_elems.len() != JL_COPIES {
+        return Err(TailError::Shape);
     }
-    let l_jl = lane_of_functional::<R>(&pi.combine(&beta));
-    fold_jl_into_lanes(tr, rnd, &l_jl, &jl.trace_elem, lanes, rhs);
+    let betas = jl_betas(tr, &jl.projection);
+    for (t, (beta, v)) in betas.iter().zip(&jl.trace_elems).enumerate() {
+        let claimed = p.iter().zip(beta).fold(Fp::ZERO, |acc, (&pj, &bj)| acc + fp_from_signed(pj) * bj);
+        if v.trace() != claimed {
+            return Err(TailError::JlTraceMismatch);
+        }
+        let l_jl = lane_of_functional::<R>(&pi.combine(beta));
+        fold_jl_into_lanes(tr, rnd, t, &l_jl, v, lanes, rhs);
+    }
     Ok(())
 }
 
@@ -1163,9 +1187,9 @@ mod tests {
             let pi = JlMatrix::sample(&mut tr, 0, n * DEG);
             let p: Vec<i64> = pi.project(&s.iter().flat_map(|e| e.centered()).collect::<Vec<_>>()).iter().map(|&v| v as i64).collect();
             let projection = pack_wide(&p).unwrap();
-            let beta = jl_betas(&mut tr, &projection);
-            let l_jl = lane_of_functional::<Ring71>(&pi.combine(&beta));
-            let proof = JlProof { projection, trace_elem: Ring71::dot(&l_jl, &s) };
+            let trace_elems =
+                jl_betas(&mut tr, &projection).iter().map(|beta| Ring71::dot(&lane_of_functional::<Ring71>(&pi.combine(beta)), &s)).collect();
+            let proof = JlProof { projection, trace_elems };
             let mut vtr = Transcript::new(b"jl");
             let mut lanes = vec![vec![Ring71::zero(); n]];
             let mut rhs = vec![Ring71::zero()];
@@ -1271,6 +1295,30 @@ mod tests {
         }
         go::<Ring71>(2425, 3);
         go::<Ring64>(6444, 4);
+    }
+
+    /// The link from `TailExtraction.lean` to `Phi_71`: the extraction bound is proved for products
+    /// of coefficient lifts in `Z[X] / (X^71 - 1)` (a lift puts a 0 at `X^70`, so its l2 norm is the
+    /// reduced element's, which is what the verifier and the projection measure). Reducing that
+    /// cyclic product (`w_i - w_70`) gives `Ring71`'s product, so the bounded residual lift is a lift of
+    /// the Module-SIS solution over `Phi_71`. A wrong lift or reduction convention fails here.
+    #[test]
+    fn phi71_products_are_reductions_of_cyclic_lift_products() {
+        const DEG: usize = crate::ring71::DEG71;
+        let mut rng = SplitMix64::new(71);
+        for bound in [1i64, 2, 1 << 10, 1 << 20] {
+            let x: Ring71 = short(&mut rng, bound);
+            let v: Ring71 = short(&mut rng, 1 << 20);
+            let (xc, vc) = (x.centered(), v.centered());
+            let mut w = [0i128; DEG + 1];
+            for i in 0..DEG {
+                for j in 0..DEG {
+                    w[(i + j) % (DEG + 1)] += xc[i] as i128 * vc[j] as i128;
+                }
+            }
+            let reduced: Vec<i64> = (0..DEG).map(|i| (w[i] - w[DEG]) as i64).collect();
+            assert_eq!(Ring71::from_signed(&reduced), x.mul(&v), "bound {bound}");
+        }
     }
 
     #[test]
