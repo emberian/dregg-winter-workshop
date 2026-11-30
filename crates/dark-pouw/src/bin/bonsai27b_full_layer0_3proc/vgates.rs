@@ -226,15 +226,27 @@ fn root_poly(roots: &[i64]) -> Vec<u64> {
 }
 
 impl Party {
-    /// Dealer's share of `x` (value to both evaluators, MAC to `a`) and both evaluators' halves of an opening of
-    /// `x + mask` in one round. Returns `(opened, MAC share of the opened value)` at `a`/`b`.
+    /// An opening of `x + mask` between `d`'s evaluators, with `d`'s share of `x` folded in, in one round. Returns
+    /// `(opened, MAC share of the opened value, opened extra)` at `a`/`b`.
+    ///
+    /// `d` never hands its raw share over: each evaluator `p` adds a pad `k_p` it shares with `d` to the half it sends
+    /// the other evaluator, and `d` sends `x_d - k_b` to `a` and `x_d - k_a` to `b` (its MAC share as `m_d - kappa_b` to
+    /// `a`, `b` adding `kappa_b`). An evaluator that holds the other share of a pair-held `x` (the output of the
+    /// previous call's dealer is held by this call's `d` and `a`) would otherwise read `x` off `d`'s raw share.
     fn open_masked(&mut self, d: usize, x: &Au, mask_v: &[u64], mask_m: &[u64], extra: &[u64], tclass: &str) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
         let n = x.len();
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let lead = self.id == a;
         let other = if lead { b } else { a };
+        let hc = self.next_hand();
+        let mut ks = Stream::new(&self.pair[d], "om/k", hc);
+        #[allow(unused_mut)]
+        let mut kme = ks.fps(n);
+        #[cfg(test)]
+        if self.raw_handover {
+            kme = vec![0; n];
+        }
         let mut mine = vadd(&x.v, mask_v);
-        mine.extend_from_slice(extra);
         if lead && self.fire(tclass) {
             mine[0] = fp61_add(mine[0], TAMPER_DELTA);
         }
@@ -243,24 +255,44 @@ impl Party {
                 mine[0] = fp61_add(mine[0], sh);
             }
         }
-        let r = self.net.exchange(vec![(other, enc_u64(&mine))], &[d, other], Traffic::Online);
+        let mut send = vadd(&mine, &kme);
+        send.extend_from_slice(extra);
+        let r = self.net.exchange(vec![(other, enc_u64(&send))], &[d, other], Traffic::Online);
         let (fd, th) = (dec_u64(&r[0]), dec_u64(&r[1]));
         let ne = extra.len();
         let opened: Vec<u64> = (0..n).map(|i| fp61_add(fp61_add(mine[i], th[i]), fd[i])).collect();
-        let ex: Vec<u64> = (0..ne).map(|i| fp61_add(mine[n + i], th[n + i])).collect();
+        let ex: Vec<u64> = (0..ne).map(|i| fp61_add(extra[i], th[n + i])).collect();
+        #[cfg(test)]
+        self.views.push(vadd(&x.v, &fd[..n]));
         let mut mz = vadd(&x.m, mask_m);
         if lead {
             mz = vadd(&mz, &fd[n..2 * n]);
+        } else {
+            #[allow(unused_mut)]
+            let mut kappa = Stream::new(&self.pair[d], "om/kappa", hc).fps(n);
+            #[cfg(test)]
+            if self.raw_handover {
+                kappa = vec![0; n];
+            }
+            mz = vadd(&mz, &kappa);
         }
         (opened, mz, ex)
     }
 
-    /// Dealer side of [`Party::open_masked`]: hand its share of `x` to both evaluators.
+    /// Dealer side of [`Party::open_masked`]: `x_d - k_b` and `m_d - kappa_b` to `a`, `x_d - k_a` to `b`.
     fn open_masked_dealer(&mut self, d: usize, x: &Au) {
+        let n = x.len();
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
-        let mut ma = enc_u64(&x.v);
-        ma.extend(enc_u64(&x.m));
-        self.net.exchange(vec![(a, ma), (b, enc_u64(&x.v))], &[], Traffic::Online);
+        let hc = self.next_hand();
+        #[allow(unused_mut)]
+        let (mut ka, mut kb, mut kappa) = (Stream::new(&self.pair[a], "om/k", hc).fps(n), Stream::new(&self.pair[b], "om/k", hc).fps(n), Stream::new(&self.pair[b], "om/kappa", hc).fps(n));
+        #[cfg(test)]
+        if self.raw_handover {
+            (ka, kb, kappa) = (vec![0; n], vec![0; n], vec![0; n]);
+        }
+        let mut ma = enc_u64(&vsub(&x.v, &kb));
+        ma.extend(enc_u64(&vsub(&x.m, &kappa)));
+        self.net.exchange(vec![(a, ma), (b, enc_u64(&vsub(&x.v, &ka)))], &[], Traffic::Online);
     }
 
     /// Field-linear truncation with dealer `d`: pair-held authenticated `floor((x + half)/2^s) + c`, `c in {0,1}`,
@@ -1472,6 +1504,55 @@ mod tests {
         for ((dual, what, b, r), (bd, bw, bb, br)) in rows.iter().zip(bound) {
             assert_eq!((*dual, *what), (bd, bw));
             assert!(*b <= bb && *r <= br, "cost regression: {what} ({}) {b:.0} bytes, {r} rounds", if *dual { "dual" } else { "bits" });
+        }
+    }
+
+    /// Privacy tooth for the dealer's share hand-over in `open_masked`: for an input pair-held by the dealer and `a` (the
+    /// previous call's output), the old raw hand-over lets `a` read the input off its own share plus the dealer's
+    /// message; the padded one does not. The run is a bit-dealt truncation with dealer 0, so `a = 1`.
+    #[test]
+    fn handover_privacy_tooth() {
+        const X: i64 = 123_456_789;
+        let mut seen = Vec::new();
+        for raw in [true, false] {
+            let tag = if raw { "hand-raw" } else { "hand-pad" };
+            let dir = std::env::temp_dir().join(format!("vg-tooth-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+            let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+            let hs: Vec<_> = (0..3)
+                .map(|id| {
+                    let dir = dir.clone();
+                    std::thread::spawn(move || {
+                        let pair: [[u8; 32]; 3] = std::array::from_fn(|j| [(id.min(j) * 3 + id.max(j)) as u8 + 7; 32]);
+                        let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, [id as u8 + 50; 32]);
+                        p.raw_handover = raw;
+                        p.checks.range = false;
+                        // `x` pair-held by custodians 0 (the dealer) and 1 (`a`): 0 holds `x - r`, 1 holds `r`.
+                        let r = 987_654_321u64;
+                        let share = match id { 0 => fp61_sub(fp_from_i128(X as i128), r), 1 => r, _ => 0 };
+                        let xa = p.auth3(&[share]);
+                        p.trunc_v(&xa, 40, 8, false, Some(0));
+                        p.flush();
+                        std::mem::take(&mut p.views)
+                    })
+                })
+                .collect();
+            let per: Vec<Vec<Vec<u64>>> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            drop(client.join().unwrap());
+            let _ = std::fs::remove_dir_all(&dir);
+            // Custodian 1's views: the opening of `z = x + u` (as `a`), then the bit check (as an evaluator of the tuple
+            // dealer 2, which holds the other share of the bits).
+            seen.push(per[1].clone());
+        }
+        let x = fp_from_i128(X as i128);
+        let bitlike = |v: &[u64]| v.len() == 61 && v.iter().all(|&b| b <= 1);
+        for (raw, v) in [(true, &seen[0]), (false, &seen[1])] {
+            assert_eq!(v.len(), 2, "two openings evaluated by custodian 1");
+            eprintln!("handover tooth ({}): custodian 1 reads x: {}, reads the 61 mask bits: {}", if raw { "raw" } else { "padded" }, v[0][0] == x, bitlike(&v[1]));
+            assert_eq!(v[0][0] == x, raw, "the input read off the dealer's share");
+            assert_eq!(bitlike(&v[1]), raw, "the mask bits read off the tuple dealer's share");
         }
     }
 
