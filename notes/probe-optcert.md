@@ -153,3 +153,93 @@ rounds. Most of the MPC cost is then the oblivious row/column selection.
    Dispatch has a public `A` but private demand, bounds and costs (`b`, `c`), so it needs a variant
    with committed `b` and an objective row. `vars ≤ 62` covers the 12-unit PTDF form, but not a
    B-θ form at 50 buses (62 variables plus the reference fix).
+
+## (c) Dark coarse correlated equilibrium mediator: PROMOTE, narrowed
+
+Source: `ideas/raw/gemini-7-0702-fresh-ideas.md` §3. CCE is linear in the joint distribution μ.
+The idea is to compute a welfare-maximizing μ in 3PC from secret-shared utility tables, lock
+incentive compatibility with `farkas_circuit.rs`, sample one joint action, and tell each party only
+its own `a_i`. Its falsifier: a 10-satellite, 20-action game, solved and certified in < 15 ms.
+
+**As written, it can't be built.** μ over all joint actions of 10 agents with 20 actions each has
+20^10 ≈ 1.0 × 10^13 entries. Two restrictions make it tractable, and both are needed:
+- *Succinct game.* Conjunction costs are pairwise, so the game is polymatrix:
+  `u_i(a) = pref_i[a_i] − Σ_{j≠i} P_ij[a_i, a_j]`. The 200 CCE rows (each `i`, each deviation
+  `a'`) are then cheap to evaluate at any pure profile.
+- *Pool support.* μ lives on a pool S of pure profiles, here sampled from Hedge no-regret dynamics.
+  The certified statement is "μ is an exact CCE". Welfare-optimality holds **only relative to the
+  pool**: certifying it over all 10^13 profiles needs a pricing oracle, which is a MAP problem on a
+  dense pairwise model.
+
+**Falsifier** (`cce_polymatrix.py`, `cce_margin_welfare.py`, `cce_pdhg.py`): 10 agents, 20 slots,
+`pref` uniform in [0, 50), same-slot penalty 100w and adjacent-slot penalty 20w, with pair weight
+w ∈ {0..3} (w = 0: the pair never interacts). Two kinds, seeds 0–4 (the margin study
+`cce_margin_welfare.py` ran seeds 0–3):
+- *potential*: symmetric penalties, `P_ji = P_ijᵀ`. This is what a pure conjunction-avoidance game
+  is, and it is an exact potential game.
+- *general*: each side's penalty drawn independently, and 30% of interacting pairs have one side's sign flipped (one
+  side gains from co-location, a pursuit or jamming pair). Not a potential game.
+
+The LP is solved with HiGHS, re-solved on its basis over ℚ (python-flint), and checked exactly in
+integers. Kill criterion: no exact CCE with |S| ≤ 4096 within 60 s, or certificate integers above
+2^60.
+
+Results:
+
+1. **Symmetric conjunction games don't need correlation.** Best response converged to a pure Nash
+   equilibrium from 20/20 random starts on every potential seed. With those equilibria in the pool,
+   the welfare-maximizing CCE *is* the best pure NE (support 1, denominator 1). A pool of Hedge
+   samples alone did worse, at 348–434 against 445–470. In this case the mediator is a private
+   pure-NE selector: no sampling, and the certificate is 200 integer inequalities with 10-bit
+   coefficients.
+2. **General games: exact CCE always found.** Best response found no pure NE on 4/5 general seeds.
+   An exact CCE over a pool of 64 Hedge samples was found on 5/5 seeds. The LP took 6–35 ms and
+   the exact ℚ re-solve 0.3–5 ms, with support 15–24.
+3. **The welfare-maximizing vertex doesn't fit a field element.** On general games its common
+   denominator is 87–130 bits and its integer slacks 96–137 bits. That is far past one field61
+   element, and past `farkas_circuit`'s 24-bit range window.
+4. **A slack margin fixes the size, at small cost.** Maximize welfare subject to every CCE slack
+   ≥ δ, then round μ to the smallest dyadic denominator 2^k whose integer check passes exactly.
+   With δ = 0.5: k = 12–14 and slacks ≤ 23 bits on general seeds 0–3 at every pool size, which fits the
+   existing 24-bit window. Welfare drops 1.3–8% at T = 64 and ≤ 0.7% at T ≥ 512 (for example,
+   447.65 → 446.20).
+5. **Pool size, not the certificate, sets welfare.** General-game welfare over the pool rises from
+   189–276 at T = 64 to 481–624 at T = 4096, still rising. The pool generator is the open quality
+   question.
+6. **The margin lets an approximate solver work.** Plain float PDHG on the max-min-slack LP
+   (`max t s.t. Dμ ≥ t, Σμ = 1, μ ≥ 0`; Ruiz scaling, KKT restarts, no pivoting) produced a μ whose
+   dyadic rounding (k ≤ 16) passes the exact check in **16–288 iterations** (32–128 at primal weight
+   1), on 7/8 seed and pool cases. The failure (seed 3, T = 64) has the thinnest optimal margin,
+   t* = 1.32, and did not pass within 20,000 iterations. This is the inverse of (a): there the
+   certificate had zero slack, and no few-step solver produced it.
+
+**What the lock is.** It is not Farkas. A CCE certificate is primal: integers `μ_s ≥ 0`,
+`Σ μ_s = 2^k`, and `(D μ)_{i,a'} ≥ 0` for 200 rows, which means inner products over the support
+plus range checks of ≤ 24 bits. Farkas enters only if welfare-optimality over the pool must be
+certified as well (a dual on the pool LP), and then needs the ℚ conclusion and committed-`b` variant
+from (b). `D` is computed from private `P` tables, so unlike (b), `Dμ` is a secret-by-secret
+product.
+
+**Cost: not measured, and probably not < 15 ms.** Counting from the dimensions at T = 512: Hedge
+needs T·n·(n−1)·m² ≈ 1.8 × 10^7 secret products plus T·n·m secret exponentials. Building D needs
+T·n·m·(n−1) ≈ 9 × 10^5 secret table lookups. PDHG at ~128 iterations is 128 · 200 · T ≈
+1.3 × 10^7 products. That is seconds of 3PC on a LAN, not 15 ms. Measure it in dark-coord's 3PC
+before believing either number.
+
+**Semantics caveats the source omits.** (i) CCE obedience is ex ante: a party commits to follow the
+recommendation before seeing it. The mediator protocol needs that commitment step, or it should use
+correlated equilibrium, whose 3,800 rows (n·m·(m−1)) go through the same pipeline. (ii) `a_i`
+itself carries information about the others' utilities. That is inherent to any correlated
+recommendation.
+
+**Build plan (small; dsig-certs is mine):**
+1. A Lean Bool checker `checkPolymatrixCce` that evaluates the 200 rows from the polymatrix tables
+   at the support profiles. Its soundness theorem, with the conclusion stated against the
+   joint-utility function `u_i : (Fin n → Fin m) → ℤ` and not against the checker's own sums: for
+   every `i` and `a'`, `Σ_s μ_s u_i(s) ≥ Σ_s μ_s u_i(a', s_{−i})`.
+2. The Rust pipeline in `crates/dsig-certs`: pool, δ-margin LP, dyadic rounding, exact check.
+   Negative tests named for what they reject: a μ that drops one profile's weight, a μ with one
+   unit moved onto a profile where some deviation pays, and a pool profile whose deviation table is
+   computed against the wrong opponent.
+3. Only then the dark-coord 3PC: Hedge pool, D, PDHG, rounding, the check, private sampling, and
+   delivery of `a_i`. That one is dark-coord's to own.
