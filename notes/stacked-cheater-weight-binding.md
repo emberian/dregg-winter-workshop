@@ -21,50 +21,50 @@ are the zero strips of its own root. Our own measurements put it ahead of the ho
 
 The public copy said "you cannot win without doing the multiply". For this miner that was false.
 
-## 2. The fix: the job's `B` is a registered weight
+## 2. The fix: the job's `B` is a registered weight, randomized
 
-`crates/dark-pouw/src/weight_binding.rs`, and the C++ `register_weight` / `verify_tile_registered` in the fork:
+`crates/dark-pouw/src/weight_binding.rs`, and the C++ `register_weight` / `verify_tile_registered` in the fork.
 
-- **Registry record.** `RegisteredWeight` holds:
-  - the weight's `K`, `N` and tile size `r`;
-  - the plane primes;
-  - the Merkle root over the same `B` strip leaves the job tree hashes, in the same order;
-  - `min_block_rank`, the smallest rank of any `r x r` block `W_{l,j}` modulo any plane prime.
-
-  The registry holds this record. The miner keeps the tree and opens the winning strip's path (`WeightOpening`).
-- **Verification.** `verify_winning_tile_registered` requires, on top of the root check, that:
+- **Registry record.** `RegisteredWeight` holds the weight's `K`, `N` and tile size `r`, the plane primes, and the
+  Merkle root over the same `B` strip leaves the job tree hashes, in the same order. Nothing else. An earlier version
+  also stored a `min_block_rank` integer and trusted it. A cheater could register its own zero weight with that field
+  edited to `r`, keep the true root, and pass. `tooth_edited_rank_field_cheater_wins_old_verifier_loses_new` (crate)
+  and the fork test both replicate that check and show it accepting.
+- **Opening.** The proof opens the whole winning block `W_{l,j}` of plane `t`: all `r / 16` strips with their paths
+  against the registered root (`WeightOpening`, about 16 KiB at `r = 128`).
+- **Verification.** `verify_winning_tile_registered`, on top of the root check, requires:
   - the dims and primes are the record's;
-  - the proof's `B` strip opens against the record's root;
-  - the record is admissible: `min_block_rank >= r - RANK_SLACK`, with `RANK_SLACK = 8`.
+  - every opened strip verifies against the registered root;
+  - the block's rank modulo `p_t`, computed by the verifier from the opened bytes, is at least `r - RANK_SLACK`
+    (`RANK_SLACK = 8`; zero blocks, where the stacked factorization is exact, and low-rank blocks fail);
+  - the proof's `B` strip is strip `sv` of the randomized block `W_{l,j} S_{t,j}` (below).
 
-  `chain::verify_block` uses it. The C++ verifier applies the same rules and computes the same root: the fork's test reads
-  the root from the crate's vectors. The web verifier (`docs/verifier.js`) compares the strip with the vector's weight
-  bytes but does not run the rank rule.
-- **Why the rank rule.** Binding only the winning strip is not enough when the registered weight itself has zero blocks:
-  on those tiles the stacked factorization is exact (a low-rank block instead makes the `X W` half cheap). The identity matrix is full rank, yet seven in
-  eight of its `128 x 128` blocks are zero at `K = N = 1024`. The rule excludes exactly that shape.
-- **What the rank rule does not do.** It does not bound the cost of `X W`. A structured block that passes the rule makes that
-  product cheap for every miner of the weight, honest or not: a permutation, a diagonal with up to 8 zeros,
-  `I + u v^T`, or a banded matrix. At `(16, 1024, 3584, 128)` that is about 1.9x fewer multiply-adds per nonce. Such a
-  weight is a cheap job, not a cheat, but it is cheaper work per ticket. No check on a weight certifies that its product
-  has no fast algorithm. Which weights are registered is the registry's trust decision (published model weights), and
-  nothing here makes registration permissionless.
-- **Real weights pass.** Every block of Ternary Bonsai 2.5 27B layer 0 has rank at least 127 of 128 modulo all five Q5
-  plane primes. That holds for both the stacked `gate|up` weight (`5120 x 34816`) and `down` (`17408 x 5120`)
-  (`validation/results/bonsai27b_layer0_registry_ranks.json`). Both records are admissible and took 12 s and 6 s to build
-  on the shared Mac.
+  `chain::verify_block` uses it. The fork's verifier does the opening and the rank check, but not yet the randomizer.
+- **Randomizer (crate).** The rank rule does not bound the cost of `X W`. A full-rank structured block, such as a
+  permutation or a diagonal, makes it a gather (`permutation_block_weight_is_admissible_and_its_product_is_a_gather`).
+  So a job does not mine `W` but `W~_t = W_t S_t`, with `S_t = diag_j(S_{t,j})`. Each `S_{t,j}` is an element of
+  `GL_r(GF(p_t))` rejection-sampled from TurboSHAKE256 over the registered root, the plane and the column tile.
+  - For invertible `W_{l,j}`, `S -> W_{l,j} S` is a bijection of `GL_r`, so the mined block is distributed exactly like
+    `S` whatever `W`'s structure (`lean/Hfhss/WeightRandomizer.lean`: `randomizer_left_mul_bijection`,
+    `randomizer_preserves_units`; over `GF(3)`, `r = 2`, a permutation's randomized block is a permutation exactly as
+    often as a uniform block is).
+  - `(X W) S` is itself a dense product, so gathering `X W` first does not help.
+  - A registrant cannot pick `W` to make `W S` structured: `S` is a hash of the root that commits `W`.
+  - The useful product is `C_t = (A W~_t) S_t^{-1}`, per plane, before the CRT.
+  - `tooth_gather_miner_on_raw_permutation_weight_rejected_randomized_accepted`: a permutation weight mined as itself
+    passes the pre-randomizer check and fails the current one. Mined as `W S` it passes.
+- **Real weights pass the rank rule.** Every block of Ternary Bonsai 2.5 27B layer 0 has rank at least 127 of 128 modulo
+  all five Q5 plane primes, for both the stacked `gate|up` weight (`5120 x 34816`) and `down` (`17408 x 5120`)
+  (`validation/results/bonsai27b_layer0_registry_ranks.json`).
 
 With `B = W` registered, every valid tile is `A'_{i,l} W_{l,j} + (A'_{i,l} F_{L,l}) F_{R,j}`, whatever left operand the
 miner commits. Two remaining degrees of freedom do not help:
 - **Choosing `A`.** `A` cannot cancel the noise: the noise is a hash of the root, which already commits to `A`.
 - **Reusing work across nonces.** The noise absorbs the nonce.
 
-Structure an admissible weight still has, such as ternary entries and zeros, is available to every miner of that weight, honest
-or not. It changes the work per ticket for that weight, not the honest miner's position against a cheater.
-
-A miner may still commit its own zero activations against the registered weight. That is a valid job with the same
-multiply-add count per nonce as an honest one (wall-clock not yet measured on an idle box): binding gives at best parity
-with that miner, not a lower bound on the work.
+A miner may still commit its own zero activations against the registered weight. That is a valid job, and on bb2 it ran
+at 0.96-1.06x the best honest miner's time per nonce (section 3): binding gives parity with that miner, not a lower
+bound on the work.
 
 What this is not: a lower bound. It does not prove that no algorithm computes the transcript tiles faster than the honest
 miner. It shows that the one structural shortcut found, choosing a degenerate `B`, is no longer a valid way to mine. Any
@@ -93,26 +93,50 @@ costs `K N r` multiply-adds. It also ran the denoise every nonce, although the p
 For each strategy's first winning nonce at the mining target, it records whether the root-only verifier and the
 registered verifier accept the proof.
 
-**Not yet measured on an idle box.** The bb2 run of `stacked_cheater_binding` at `2e745fe` is queued. Runs on the shared
-development Mac were dominated by host load: two strategies with identical work differed by up to 1.7x, so their ratios
-are not reported.
+**Measured on bb2** (AMD EPYC-Milan, 32 cores, `-C target-cpu=native`), at `2e745fe`, before the randomizer.
+Times are ms per nonce, one plane, the minimum of 5 after a warm-up
+(`validation/results/stacked_cheater_binding_bb2_t{1,8,32}_2e745fe.json`). Ratios are against the best honest
+schedule; "rejected"/"accepted" is the registered verifier's verdict on each strategy's first winning proof at the
+mining target.
+
+| threads | `(M, K, N)` | honest | honest reassoc. | stacked `A = B = 0` | zero `A` on `W` (best schedule) |
+|---|---|---:|---:|---:|---:|
+| 1 | `(128, 1024, 3584)` | 41.95 | 20.82 | 13.88 (1.50x), rejected | 20.79 (1.00x), accepted |
+| 1 | `(128, 3584, 1024)` | 45.91 | 26.74 | 18.91 (1.41x), rejected | 26.71 (1.00x), accepted |
+| 1 | `(16, 1024, 3584)` | 32.87 | 6.34 | 4.72 (1.34x), rejected | 6.37 (1.00x), accepted |
+| 8 | `(128, 1024, 3584)` | 14.96 | 11.78 | 7.40 (1.59x), rejected | 11.08 (1.06x), accepted |
+| 8 | `(128, 3584, 1024)` | 17.11 | 18.34 | 10.74 (1.59x), rejected | 17.69 (0.97x), accepted |
+| 8 | `(16, 1024, 3584)` | 13.31 | 7.97 | 4.52 (1.76x), rejected | 8.32 (0.96x), accepted |
+| 32 | `(128, 1024, 3584)` | 14.01 | 20.29 | 15.53 (0.90x), rejected | 14.13 (0.99x), accepted |
+| 32 | `(128, 3584, 1024)` | 17.49 | 34.82 | 30.61 (0.57x), rejected | 17.61 (0.99x), accepted |
+| 32 | `(16, 1024, 3584)` | 10.94 | 13.20 | 10.19 (1.07x), rejected | 10.82 (1.01x), accepted |
+
+Measured against the faster honest schedule, the stacked miner on an unbound job is 0.57-1.76x as fast, and every one
+of its proofs is rejected. The registry-valid zero-activation miner runs at 0.96-1.06x. The randomizer's cost (the
+one-time `W S` and registry tree per weight, and the per-job `S^{-1}`) is measured in a second bb2 run at `1c4ab0f`.
+That run is queued; its numbers are not here yet.
 
 ## 4. Teeth
 
-- `stacked_cheater_proof_rejected_by_registered_weight` (crate). The stacked cheater's zero-job proof:
-  - passes the root-only verifier and fails the registered one, with either opening it can build;
-  - is not rescued by a record with another prime or by an empty opening;
-  - on a job that zeroes one strip of `W`, a proof on that strip fails and one on an intact strip passes.
-- `identity_weight_is_not_admissible_random_weight_is` and `rank_mod_p_small_cases` (crate).
+- Crate (`weight_binding::tests`, `dark_pouw_suite`):
+  - `tooth_edited_rank_field_cheater_wins_old_verifier_loses_new`: the trusted-rank verifier accepts the cheater's own
+    zero-weight record with the rank edited to `r`; the current verifier rejects it with the cheater's own opening.
+  - `admissibility_gate_and_slack_pinned`: on the winning block, rank `r - 9` is rejected and `r - 8` accepted; a
+    full-rank block of the same weight passes.
+  - `opening_must_be_the_winning_block`: a swapped strip, another block's opening, a truncated opening and a mismatched
+    `B` strip are all rejected.
+  - `identity_weight_zero_blocks_rejected`, `rank_mod_p_small_cases`.
+  - `tooth_gather_miner_on_raw_permutation_weight_rejected_randomized_accepted`, `randomizer_round_trip`.
+  - `stacked_cheater_proof_rejected_by_registered_weight`: the stacked cheater's zero-job proof passes the root-only
+    verifier and fails the registered one, with either opening.
 - The C++ test, at `M = 128, 48, 16`:
-  - the cheater's zero-job proof passes `verify_tile` and fails `verify_tile_registered`;
-  - a zero weight's own record is inadmissible;
+  - the old trusted-rank check accepts the cheater's own record and opening; the current verifier rejects them;
+  - the slack, pinned on the winning block (`R - 9` rejected, `R - 8` accepted);
+  - swapped strips are rejected;
   - the registered root equals the crate's.
 - `chain::tests`:
-  - a child's proof re-parented onto another block fails;
-  - a block pre-mined on a guessed parent fails;
-  - a proof re-claimed under a tighter template fails;
-  - a block mined at a self-chosen loose target fails against the chain's target.
+  - re-parented, pre-mined and re-targeted blocks all fail;
+  - a self-chosen loose target fails against the chain's.
 
 ## 5. Difficulty and `sigma`
 
@@ -127,10 +151,13 @@ A template only commits to the target; it does not set it.
 
 ## 6. Still open
 
-- The step from TurboSHAKE256 to uniform noise and tickets is the random-oracle model. It is not mechanized.
-- The registry is a trust anchor: who may register a weight is not specified here. With permissionless registration, a
-  structured weight that passes the rule (section 2) is a cheap job. The design that removes the dependence on the weight's
-  structure is a dense, invertible, per-block right randomizer `S_j`, derived from `sigma` and the root but not the
-  nonce. The miner mines `A' (W S + F_L F_R)`, computes `W S` once per block, and the useful product is
-  `(A W S) S^{-1}`. It changes the proof (the verifier needs the `r x r` block `W_{l,j}`, not one strip), the C++ and
-  Vulkan miners and the web verifier. It is not implemented.
+- The randomizer is in the crate, not in the C++/Vulkan fork. Materializing `W S` there would cost a byte per parameter
+  per plane (about 189 GB for a 27B model at 7 planes) and lose the ternary kernel. The fork-friendly form computes
+  `(X W) S_{t,j}` per tile: the ternary product, then one dense `r x r x r` product, with no extra storage. That is about
+  one extra dense product per tile, honest and cheater alike. It is not implemented; until it is, the fork's registered
+  verifier checks raw strips, and a structured registered weight is cheap there.
+- The web verifier (`docs/verifier.js`) compares the strip with the vector's weight bytes. It has neither the rank
+  check nor the randomizer.
+- The step from TurboSHAKE256 to uniform noise, tickets and `S` is the random-oracle model. It is not mechanized.
+- The randomizer argument is distributional: a structured invertible block is mined exactly like a uniform invertible
+  block. It is not a circuit lower bound on the dense product.
