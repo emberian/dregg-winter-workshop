@@ -10,14 +10,19 @@ import Dsig.Compiler.SlottedEgraph
 table), so `extractNet` refuses it (`none`); the Rust extraction compiled it to its index wire,
 which dropped the lookup.
 
+`extractNet` also refuses a slot that is not one of the `n` inputs (`extractNet_accepts`).
+
 * `extractNet_eval`: the net evaluates on every `x` of length `n` and outputs `arithEval x t` for
-  each template (`arithEval` reads `GammaMux` as the polynomial above).
+  each template (`arithEval` reads `GammaMux` as the polynomial above; it gives a lookup no
+  value, and no accepted template has one).
 * `arithEval_eq_eval`: on a template without lookups whose every selector evaluates to `0` or `1`
   (`MuxBool`), under an environment that reads `0` as index `0` and `1` as a nonzero index,
   `arithEval` is `evalSlottedTemplate`.
 * `extractNet_certified`: if `checkAllOutputChains env srcs dsts chains` accepts (the output
-  check of `checkEqSatCert`), the net of the extracted `dsts` outputs the source templates'
-  values.
+  check of `checkEqSatCert`), the environment reads `0` as index `0` and `1` as a nonzero index,
+  and every selector of `dsts` evaluates to `0` or `1` at `x` (`MuxBool`), then the net of the
+  extracted `dsts` outputs the source templates' values at `x`. The selector condition is
+  needed: the net computes `s (t - f) + f`, which is not a mux at other selector values.
 -/
 namespace Dsig.Hypergraph
 
@@ -28,7 +33,8 @@ set_option autoImplicit false
 
 abbrev Tm := SlottedTemplate Fp61
 
-/-- The polynomial reading of a template: `GammaMux(s, f, t) = s (t - f) + f`. -/
+/-- The polynomial reading of a template: `GammaMux(s, f, t) = s (t - f) + f`. A lookup has no
+polynomial reading (`0` here); `extractNet` refuses templates with one (`extractNet_accepts`). -/
 def arithEval (x : List Fp61) : Tm → Fp61
   | .slot i => x[i]?.getD CommRingOps.zero
   | .const c => c
@@ -39,47 +45,47 @@ def arithEval (x : List Fp61) : Tm → Fp61
   | .gammaMux s f t =>
     Fp61.add (Fp61.mul (arithEval x s) (Fp61.add (arithEval x t) (Fp61.mul (Fp61.neg Fp61.one) (arithEval x f))))
       (arithEval x f)
-  | .lutQuery _ i => arithEval x i
+  | .lutQuery _ _ => Fp61.zero
 
 /-- Template `t` on the composite `st`: the new state and the wire carrying `t`. -/
-def compileT (st : CSt) : Tm → Option (CSt × Nat)
-  | .slot i => some (st, i)
+def compileT (n : Nat) (st : CSt) : Tm → Option (CSt × Nat)
+  | .slot i => if i < n then some (st, i) else none
   | .const c => some (st.edge1 (.const c) [] [])
   | .add a b =>
-    match compileT st a with
+    match compileT n st a with
     | none => none
     | some (s1, wa) =>
-      match compileT s1 b with
+      match compileT n s1 b with
       | none => none
       | some (s2, wb) => some (s2.edge1 .add [] [wa, wb])
   | .sub a b =>
-    match compileT st a with
+    match compileT n st a with
     | none => none
     | some (s1, wa) =>
-      match compileT s1 b with
+      match compileT n s1 b with
       | none => none
       | some (s2, wb) =>
         let r := s2.edge1 (.scale (Fp61.neg Fp61.one)) [] [wb]
         some (r.1.edge1 .add [] [wa, r.2])
   | .mul a b =>
-    match compileT st a with
+    match compileT n st a with
     | none => none
     | some (s1, wa) =>
-      match compileT s1 b with
+      match compileT n s1 b with
       | none => none
       | some (s2, wb) => some (s2.edge1 .mul [] [wa, wb])
   | .scale c a =>
-    match compileT st a with
+    match compileT n st a with
     | none => none
     | some (s1, wa) => some (s1.edge1 (.scale c) [] [wa])
   | .gammaMux s f t =>
-    match compileT st s with
+    match compileT n st s with
     | none => none
     | some (s1, ws) =>
-      match compileT s1 f with
+      match compileT n s1 f with
       | none => none
       | some (s2, wf) =>
-        match compileT s2 t with
+        match compileT n s2 t with
         | none => none
         | some (s3, wt) =>
           let r1 := s3.edge1 (.scale (Fp61.neg Fp61.one)) [] [wf]
@@ -88,19 +94,19 @@ def compileT (st : CSt) : Tm → Option (CSt × Nat)
           some (r3.1.edge1 .add [] [r3.2, wf])
   | .lutQuery _ _ => none
 
-def compileAll (st : CSt) : List Tm → Option (CSt × List Nat)
+def compileAll (n : Nat) (st : CSt) : List Tm → Option (CSt × List Nat)
   | [] => some (st, [])
   | t :: ts =>
-    match compileT st t with
+    match compileT n st t with
     | none => none
     | some (s1, w) =>
-      match compileAll s1 ts with
+      match compileAll n s1 ts with
       | none => none
       | some (s2, ws) => some (s2, w :: ws)
 
 /-- The extracted outputs `ts` over `n` inputs as a netlist (`none` on a lookup). -/
 def extractNet (n : Nat) (ts : List Tm) : Option Net :=
-  match compileAll ⟨n, []⟩ ts with
+  match compileAll n ⟨n, []⟩ ts with
   | none => none
   | some (st, ws) => some ⟨List.replicate st.nw .field, st.redges.reverse, List.range n, ws⟩
 
@@ -153,13 +159,16 @@ private theorem step1 {st : CSt} {u : Assign} (h : CSim n0 u0 st u) (op : Op) (s
 /-- `compileT` is sound: the wire it returns carries `arithEval` of the inputs. -/
 theorem compileT_spec (x : List Fp61) (hu0 : ∀ i < n0, u0 i = x[i]?.getD CommRingOps.zero) :
     ∀ (t : Tm) {st st' : CSt} {u : Assign} {w : Nat}, CSim n0 u0 st u → checkSlotsInBounds n0 t = true →
-      compileT st t = some (st', w) →
+      compileT n0 st t = some (st', w) →
       ∃ u', CStep n0 u0 st st' u u' ∧ w < st'.nw ∧ u' w = arithEval x t
   | .slot i, st, st', u, w, h, hb, hc => by
-    simp only [compileT, Option.some.injEq, Prod.mk.injEq] at hc
-    obtain ⟨rfl, rfl⟩ := hc
-    simp only [checkSlotsInBounds, decide_eq_true_eq] at hb
-    exact ⟨u, CStep.refl h, by have := h.base; omega, by rw [h.inputs hb, hu0 _ hb]; rfl⟩
+    simp only [compileT] at hc
+    split at hc
+    · rename_i hi
+      simp only [Option.some.injEq, Prod.mk.injEq] at hc
+      obtain ⟨rfl, rfl⟩ := hc
+      exact ⟨u, CStep.refl h, by have := h.base; omega, by rw [h.inputs hi, hu0 _ hi]; rfl⟩
+    · cases hc
   | .const c, st, st', u, w, h, _, hc => by
     simp only [compileT, Option.some.injEq, Prod.ext_iff] at hc
     obtain ⟨rfl, rfl⟩ := hc
@@ -261,7 +270,7 @@ theorem compileT_spec (x : List Fp61) (hu0 : ∀ i < n0, u0 i = x[i]?.getD CommR
 
 theorem compileAll_spec (x : List Fp61) (hu0 : ∀ i < n0, u0 i = x[i]?.getD CommRingOps.zero) :
     ∀ (ts : List Tm) {st st' : CSt} {u : Assign} {ws : List Nat}, CSim n0 u0 st u →
-      ts.all (checkSlotsInBounds n0) = true → compileAll st ts = some (st', ws) →
+      ts.all (checkSlotsInBounds n0) = true → compileAll n0 st ts = some (st', ws) →
       ∃ u', CStep n0 u0 st st' u u' ∧ (∀ w ∈ ws, w < st'.nw) ∧ ws.map u' = ts.map (arithEval x)
   | [], st, st', u, ws, h, _, hc => by
     simp only [compileAll, Option.some.injEq, Prod.mk.injEq] at hc
@@ -286,11 +295,67 @@ theorem compileAll_spec (x : List Fp61) (hu0 : ∀ i < n0, u0 i = x[i]?.getD Com
 
 end Spec
 
+/-- What `compileT` accepts: every slot is an input, and there is no lookup. -/
+theorem compileT_accepts (n : Nat) : ∀ (t : Tm) (st : CSt) {r : CSt × Nat}, compileT n st t = some r →
+    checkSlotsInBounds n t = true ∧ isPureNoLut t = true
+  | .slot i, st, r, h => by
+    simp only [compileT] at h
+    split at h
+    · rename_i hi; simp [checkSlotsInBounds, isPureNoLut, hi]
+    · cases h
+  | .const _, _, _, _ => ⟨rfl, rfl⟩
+  | .add a b, st, r, h | .sub a b, st, r, h | .mul a b, st, r, h => by
+    simp only [compileT] at h
+    split at h; · cases h
+    rename_i s1 wa ha
+    split at h; · cases h
+    rename_i s2 wb hb
+    have := compileT_accepts n a st ha; have := compileT_accepts n b s1 hb
+    simp_all [checkSlotsInBounds, isPureNoLut]
+  | .scale c a, st, r, h => by
+    simp only [compileT] at h
+    split at h; · cases h
+    rename_i s1 wa ha
+    have := compileT_accepts n a st ha
+    simp_all [checkSlotsInBounds, isPureNoLut]
+  | .gammaMux s f t, st, r, h => by
+    simp only [compileT] at h
+    split at h; · cases h
+    rename_i s1 ws hs
+    split at h; · cases h
+    rename_i s2 wf hf
+    split at h; · cases h
+    rename_i s3 wt ht
+    have := compileT_accepts n s st hs; have := compileT_accepts n f s1 hf; have := compileT_accepts n t s2 ht
+    simp_all [checkSlotsInBounds, isPureNoLut]
+  | .lutQuery _ _, _, _, h => by simp [compileT] at h
+
+theorem compileAll_accepts (n : Nat) : ∀ (ts : List Tm) (st : CSt) {r : CSt × List Nat},
+    compileAll n st ts = some r → ts.all (checkSlotsInBounds n) = true ∧ ts.all isPureNoLut = true
+  | [], _, _, _ => ⟨rfl, rfl⟩
+  | t :: ts, st, r, h => by
+    simp only [compileAll] at h
+    split at h; · cases h
+    rename_i s1 w ht
+    split at h; · cases h
+    rename_i s2 ws hts
+    have := compileT_accepts n t st ht; have := compileAll_accepts n ts s1 hts
+    simp_all
+
+/-- What `extractNet` accepts: every slot is one of the `n` inputs, and there is no lookup. -/
+theorem extractNet_accepts {n : Nat} {ts : List Tm} {net : Net} (h : extractNet n ts = some net) :
+    ts.all (checkSlotsInBounds n) = true ∧ ts.all isPureNoLut = true := by
+  unfold extractNet at h
+  split at h; · cases h
+  rename_i st ws hc
+  exact compileAll_accepts n ts _ hc
+
 /-- **The extracted net computes the extracted terms.** On every `x` of length `n` the net of
 `ts` evaluates and outputs `arithEval x` of each template. -/
 theorem extractNet_eval (n : Nat) (ts : List Tm) (net : Net) (h : extractNet n ts = some net)
-    (hb : ts.all (checkSlotsInBounds n) = true) (x : List Fp61) (hx : x.length = n) :
+    (x : List Fp61) (hx : x.length = n) :
     ∃ u, net.evalWires x = some u ∧ net.outputs.map u = ts.map (arithEval x) := by
+  have hb := (extractNet_accepts h).1
   unfold extractNet at h
   split at h; · cases h
   rename_i st ws hc
@@ -371,10 +436,11 @@ templates' values. -/
 theorem extractNet_certified (env : RvsdgEnv Fp61) (h0 : env.valToIndex Fp61.zero = 0)
     (h1 : env.valToIndex Fp61.one ≠ 0) (n : Nat) (srcs dsts : List Tm)
     (chains : List (List (SlottedStepRule Fp61 × Tm))) (hc : checkAllOutputChains env srcs dsts chains = true)
-    (net : Net) (he : extractNet n dsts = some net) (hb : dsts.all (checkSlotsInBounds n) = true)
-    (hp : dsts.all isPureNoLut = true) (x : List Fp61) (hx : x.length = n) (hm : ∀ t ∈ dsts, MuxBool x t) :
+    (net : Net) (he : extractNet n dsts = some net) (x : List Fp61) (hx : x.length = n)
+    (hm : ∀ t ∈ dsts, MuxBool x t) :
     ∃ u, net.evalWires x = some u ∧ net.outputs.map u = srcs.map (evalSlottedTemplate env x) := by
-  obtain ⟨u, hu, ho⟩ := extractNet_eval n dsts net he hb x hx
+  have hp := (extractNet_accepts he).2
+  obtain ⟨u, hu, ho⟩ := extractNet_eval n dsts net he x hx
   refine ⟨u, hu, ?_⟩
   rw [ho, ← outputChains_eval env srcs dsts chains hc x]
   apply List.map_congr_left
@@ -396,5 +462,9 @@ example : (extractNet 3 [.gammaMux (.slot 0) (.slot 1) (.slot 2)]).map
 
 /-- A lookup is refused, not compiled to its index wire. -/
 example : extractNet 1 [.lutQuery 0 (.slot 0)] = none := rfl
+
+/-- A slot that is not an input is refused (without the check it would name the wire of a later
+edge: here the fifth constant). -/
+example : extractNet 1 [.slot 5, .const Fp61.one, .const Fp61.one, .const Fp61.one, .const Fp61.one, .const Fp61.one] = none := rfl
 
 end Dsig.Hypergraph
