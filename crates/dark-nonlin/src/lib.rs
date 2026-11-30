@@ -9,6 +9,7 @@ pub mod dpf;
 pub mod dpf_dkg3;
 pub mod field61;
 pub mod mask_bind;
+pub mod matpcg;
 pub mod prg;
 pub mod rbits3;
 pub mod pro_rata;

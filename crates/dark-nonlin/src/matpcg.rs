@@ -1,0 +1,670 @@
+//! Matrix-triple PCG from twisted quasi-abelian syndrome decoding (Bombar, Couteau, Melissaris, Modi,
+//! "Pseudorandom Correlation Generators for Matrix Triples", ePrint 2026/2298, Section 4), over `Fp61`,
+//! for three parties.
+//!
+//! ## Algebra
+//! `G = Z_2^m x Z_2^m x Z_2^e` (the paper's `A = Z_2^m`, `H = Z_2^e`), so the group law is XOR on the index
+//! `g = (h << 2m) | (i << m) | j`. The twisted group algebra `A = Fp61^alpha[G]` has basis `u_g` and product
+//! `u_g u_g' = alpha(g, g') u_{g xor g'}` with the Weyl cocycle `alpha(g, g') = (-1)^<j(g), i(g')>`.
+//! `Psi : A -> M_n(Fp61)^N` (`n = 2^m`, `N = 2^e`) sends `u_(h,i,j)` to `chi_h(l) P^i Q^j` in slot `l`, with
+//! `chi_h(l) = (-1)^<h,l>`, the clock `P^i = diag_r (-1)^<i,r>` and the shift `Q^j[r, s] = [r = s xor j]`.
+//! `Q^j P^k = (-1)^<j,k> P^k Q^j`, so `Psi(x y) = Psi(x) Psi(y)` slotwise (`psi_is_multiplicative`). `Psi` is
+//! two Walsh-Hadamard transforms (over `h` and over `i`) and a relabelling `(r, j) -> (r, r xor j)`.
+//!
+//! ## Two-party oriented product (the paper's Lemma 4.1, Figure 3)
+//! Public `a_1 .. a_{c-1}` uniform in `A` (stored as `Psi(a_b)`), `a_0 = 1`. A left party holds sparse
+//! `e_L = (e_{L,0}, .., e_{L,c-1})` and `x_L = sum_b a_b e_{L,b}`; a right party holds `e_R` and
+//! `x_R = sum_b e_{R,b} a_b`. Then `x_L x_R = sum_{b,g} a_b (e_{L,b} e_{R,g}) a_g`, and each ordered sparse
+//! product `e_{L,b} e_{R,g}` has at most `t^2` terms, shared by a sum of point functions (SPFSS). Noise is
+//! regular: element `b`'s `t` nonzeros sit one per block of `L / t` consecutive indices (block = top `log t` index
+//! bits). The block of `g_u xor g'_v` is `u xor v`, so for each output block the `t^2` products contribute
+//! exactly `t` points, each shared by one [`vdpf_gen`] key over a domain of `L / t`; full evaluation of a product
+//! is `t * L` leaf words.
+//!
+//! ## Three parties
+//! Party `p` holds `x_L^p` (its share `A_p = Psi(x_L^p)`) and `x_R^p` (`B_p = Psi(x_R^p)`). For each ordered
+//! pair `(i, j)`, `i != j`, the dealer emits one oriented product of `x_L^i x_R^j`, shared between `i` and `j`.
+//! `C_p = A_p B_p + sum_{j != p} [x_L^p x_R^j]_p + sum_{i != p} [x_L^i x_R^p]_p`, so `sum_p C_p = (sum A_p)(sum B_p)`
+//! slotwise. Each party evaluates four oriented products (two as left, two as right).
+//!
+//! ## Security model
+//! `Gen` ([`gen3`]) is a trusted dealer here; the paper's distributed generation (its Section 6.3) is not built.
+//! Given honest `Gen`, a coalition of any two parties sees its own sparse vectors and its halves of the point
+//! functions of every pair that involves the honest party. By the security of the DPF those halves are
+//! pseudorandom and independent of the honest party's noise, and under twisted QA-SD with module rank `c` and
+//! weight `t` the honest party's `x_L`, `x_R` are pseudorandom, so its `(A_h, B_h)` is pseudorandom and its `C_h`
+//! is determined by the correlation (the paper's Theorem 4.5, applied to each pair that contains the honest
+//! party). The output is an unauthenticated, semi-honest correlation: a party that expands wrongly shifts its
+//! `C_p`; whoever consumes the triples must check the products it computes with them.
+//!
+//! Parameters: the paper's working points at `q = 2^64 - 2^32 + 1` are `(c, t) = (2, 64)` (estimated 143 bits),
+//! `(2, 128)` (272), `(4, 16)` (143) at `n = 128` (paper Table 1). This module runs over `Fp61`, for which no
+//! estimator run exists; those figures are the paper's, at a 64-bit field, not a claim about `Fp61`.
+
+use crate::aes_ggm::{vdpf_eval_full_into, vdpf_gen, Aes128, AesGgm, VdpfKey, VdpfScratch, VDPF_LEAF_BITS};
+use crate::field61::{fp61_add, fp61_mul, fp61_neg, fp61_pow, fp61_reduce128, fp61_sub, P61};
+
+/// Shape and assumption parameters of one batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Params {
+    /// `n = 2^m`.
+    pub m: usize,
+    /// `N = 2^e` matrices per batch.
+    pub e: usize,
+    /// Module rank `c` (`x_L = sum_{b < c} a_b e_b`, `a_0 = 1`).
+    pub c: usize,
+    /// Noise weight per sparse element, a power of two.
+    pub t: usize,
+}
+
+impl Params {
+    pub fn n(&self) -> usize {
+        1 << self.m
+    }
+    pub fn big_n(&self) -> usize {
+        1 << self.e
+    }
+    pub fn bits(&self) -> usize {
+        2 * self.m + self.e
+    }
+    /// `|G| = n^2 N`.
+    pub fn len(&self) -> usize {
+        1 << self.bits()
+    }
+    pub fn t_bits(&self) -> usize {
+        self.t.trailing_zeros() as usize
+    }
+    /// Point-function domain bits (one regular block).
+    pub fn block_bits(&self) -> usize {
+        self.bits() - self.t_bits()
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.m == 0 || self.c < 2 || !self.t.is_power_of_two() {
+            return Err(format!("bad params {self:?}: need m >= 1, c >= 2, t a power of two"));
+        }
+        let bb = self.bits().checked_sub(self.t_bits()).ok_or("t exceeds |G|")?;
+        if !(VDPF_LEAF_BITS..=20).contains(&bb) {
+            return Err(format!("block domain 2^{bb} outside the point-function range 2^{VDPF_LEAF_BITS}..2^20"));
+        }
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Sampling
+// ------------------------------------------------------------------------------------------------------
+
+/// AES-128 in counter mode, reduced from 128 bits to `Fp61` (bias `< 2^-67`), keyed by a 16-byte seed.
+pub struct CtrPrg {
+    aes: Aes128,
+    ctr: u128,
+    buf: Vec<[u8; 16]>,
+    pos: usize,
+}
+
+impl CtrPrg {
+    pub fn new(seed: &[u8; 16]) -> Self {
+        Self { aes: Aes128::new(seed), ctr: 0, buf: Vec::new(), pos: 0 }
+    }
+    fn refill(&mut self) {
+        self.buf.clear();
+        for _ in 0..256 {
+            self.buf.push(self.ctr.to_le_bytes());
+            self.ctr += 1;
+        }
+        self.aes.encrypt_blocks(&mut self.buf);
+        self.pos = 0;
+    }
+    pub fn block(&mut self) -> u128 {
+        if self.pos == self.buf.len() {
+            self.refill();
+        }
+        self.pos += 1;
+        u128::from_le_bytes(self.buf[self.pos - 1])
+    }
+    pub fn fp(&mut self) -> u64 {
+        fp61_reduce128(self.block())
+    }
+    pub fn nonzero_fp(&mut self) -> u64 {
+        loop {
+            let v = self.fp();
+            if v != 0 {
+                return v;
+            }
+        }
+    }
+    pub fn seed(&mut self) -> [u8; 16] {
+        self.block().to_le_bytes()
+    }
+    pub fn fill(&mut self, out: &mut [u64]) {
+        for o in out {
+            *o = self.fp();
+        }
+    }
+}
+
+/// A weight-`t` regular element: entry `u` is `(index, coefficient)` with `index` in block `u`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sparse(pub Vec<(usize, u64)>);
+
+impl Sparse {
+    pub fn regular(p: &Params, prg: &mut CtrPrg) -> Self {
+        let bb = p.block_bits();
+        Sparse((0..p.t).map(|u| ((u << bb) | (prg.block() as usize & ((1 << bb) - 1)), prg.nonzero_fp())).collect())
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------
+// The twisted algebra
+// ------------------------------------------------------------------------------------------------------
+
+#[inline]
+fn parity(x: usize) -> bool {
+    x.count_ones() & 1 == 1
+}
+
+/// `alpha(g, g') = (-1)^<j(g), i(g')>`, as a sign bit (`true` = `-1`).
+#[inline]
+pub fn cocycle_neg(m: usize, g: usize, g2: usize) -> bool {
+    let mask = (1 << m) - 1;
+    parity((g & mask) & ((g2 >> m) & mask))
+}
+
+/// Dense twisted product by the definition (`L^2` work; for tests at small `L`).
+pub fn twisted_mul_dense(p: &Params, x: &[u64], y: &[u64]) -> Vec<u64> {
+    let l = p.len();
+    let mut z = vec![0u64; l];
+    for g in 0..l {
+        if x[g] == 0 {
+            continue;
+        }
+        for g2 in 0..l {
+            let v = fp61_mul(x[g], y[g2]);
+            let v = if cocycle_neg(p.m, g, g2) { fp61_neg(v) } else { v };
+            z[g ^ g2] = fp61_add(z[g ^ g2], v);
+        }
+    }
+    z
+}
+
+/// In-place Walsh-Hadamard transform over the index bits `[lo, lo + bits)` of `x`.
+fn wht_axis(x: &mut [u64], lo: usize, bits: usize) {
+    for b in lo..lo + bits {
+        let h = 1usize << b;
+        let mut base = 0;
+        while base < x.len() {
+            for k in base..base + h {
+                let (u, v) = (x[k], x[k + h]);
+                x[k] = fp61_add(u, v);
+                x[k + h] = fp61_sub(u, v);
+            }
+            base += 2 * h;
+        }
+    }
+}
+
+/// `Psi(x)`: `N` row-major `n x n` matrices, slot-major.
+pub fn psi(p: &Params, x: &[u64]) -> Vec<u64> {
+    let (m, n) = (p.m, p.n());
+    let mut y = x.to_vec();
+    wht_axis(&mut y, 2 * m, p.e); // h -> l
+    wht_axis(&mut y, m, m); // i -> r
+    let mut out = vec![0u64; p.len()];
+    let nn = n * n;
+    for l in 0..p.big_n() {
+        for r in 0..n {
+            for j in 0..n {
+                out[l * nn + r * n + (r ^ j)] = y[l * nn + r * n + j];
+            }
+        }
+    }
+    out
+}
+
+/// `Psi^{-1}`.
+pub fn psi_inv(p: &Params, mats: &[u64]) -> Vec<u64> {
+    let (m, n) = (p.m, p.n());
+    let nn = n * n;
+    let mut y = vec![0u64; p.len()];
+    for l in 0..p.big_n() {
+        for r in 0..n {
+            for j in 0..n {
+                y[l * nn + r * n + j] = mats[l * nn + r * n + (r ^ j)];
+            }
+        }
+    }
+    wht_axis(&mut y, m, m);
+    wht_axis(&mut y, 2 * m, p.e);
+    let scale = fp61_pow((n * p.big_n()) as u64, P61 - 2);
+    for v in y.iter_mut() {
+        *v = fp61_mul(*v, scale);
+    }
+    y
+}
+
+/// `Psi(a) Psi(e)` for dense `Psi(a)` and sparse `e`: per term, `a P^i Q^j` has `[r, s] = (-1)^<i, s^j> a[r, s^j]`.
+pub fn dense_times_sparse(p: &Params, a: &[u64], e: &Sparse, out: &mut [u64]) {
+    let (m, n) = (p.m, p.n());
+    let nn = n * n;
+    let mask = n - 1;
+    for &(g, coef) in &e.0 {
+        let (h, i, j) = (g >> (2 * m), (g >> m) & mask, g & mask);
+        for l in 0..p.big_n() {
+            let cl = if parity(h & l) { fp61_neg(coef) } else { coef };
+            let ncl = fp61_neg(cl);
+            let (am, om) = (&a[l * nn..(l + 1) * nn], &mut out[l * nn..(l + 1) * nn]);
+            for s in 0..n {
+                let col = s ^ j;
+                let c = if parity(i & col) { ncl } else { cl };
+                for r in 0..n {
+                    om[r * n + s] = fp61_add(om[r * n + s], fp61_mul(am[r * n + col], c));
+                }
+            }
+        }
+    }
+}
+
+/// `Psi(e) Psi(a)`: per term, `P^i Q^j a` has `[r, s] = (-1)^<i, r> a[r^j, s]`.
+pub fn sparse_times_dense(p: &Params, e: &Sparse, a: &[u64], out: &mut [u64]) {
+    let (m, n) = (p.m, p.n());
+    let nn = n * n;
+    let mask = n - 1;
+    for &(g, coef) in &e.0 {
+        let (h, i, j) = (g >> (2 * m), (g >> m) & mask, g & mask);
+        for l in 0..p.big_n() {
+            let cl = if parity(h & l) { fp61_neg(coef) } else { coef };
+            let (am, om) = (&a[l * nn..(l + 1) * nn], &mut out[l * nn..(l + 1) * nn]);
+            for r in 0..n {
+                let c = if parity(i & r) { fp61_neg(cl) } else { cl };
+                let (src, dst) = (&am[(r ^ j) * n..((r ^ j) + 1) * n], &mut om[r * n..(r + 1) * n]);
+                for s in 0..n {
+                    dst[s] = fp61_add(dst[s], fp61_mul(src[s], c));
+                }
+            }
+        }
+    }
+}
+
+/// `out[l] += x[l] y[l]` for every slot (lazy reduction: 32 products per `u128` accumulator).
+pub fn batch_mm_acc(n: usize, x: &[u64], y: &[u64], out: &mut [u64]) {
+    let nn = n * n;
+    let slots = x.len() / nn;
+    let mut acc = vec![0u128; n];
+    for l in 0..slots {
+        let (xm, ym, om) = (&x[l * nn..(l + 1) * nn], &y[l * nn..(l + 1) * nn], &mut out[l * nn..(l + 1) * nn]);
+        for r in 0..n {
+            let orow = &mut om[r * n..(r + 1) * n];
+            let mut k0 = 0;
+            while k0 < n {
+                let k1 = (k0 + 32).min(n);
+                acc.iter_mut().for_each(|a| *a = 0);
+                for k in k0..k1 {
+                    let xv = xm[r * n + k] as u128;
+                    let yr = &ym[k * n..(k + 1) * n];
+                    for s in 0..n {
+                        acc[s] += xv * yr[s] as u128;
+                    }
+                }
+                for s in 0..n {
+                    orow[s] = fp61_add(orow[s], fp61_reduce128(acc[s]));
+                }
+                k0 = k1;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Sharing an ordered sparse product
+// ------------------------------------------------------------------------------------------------------
+
+/// The `t^2` terms of `e e'` grouped by output block: `points[blk]` lists `(offset in block, value)`.
+pub fn ordered_product_points(p: &Params, e: &Sparse, f: &Sparse) -> Vec<Vec<(usize, u64)>> {
+    let bb = p.block_bits();
+    let mut points = vec![Vec::with_capacity(p.t); p.t];
+    for &(g, c) in &e.0 {
+        for &(g2, c2) in &f.0 {
+            let pos = g ^ g2;
+            let v = fp61_mul(c, c2);
+            let v = if cocycle_neg(p.m, g, g2) { fp61_neg(v) } else { v };
+            points[pos >> bb].push((pos & ((1 << bb) - 1), v));
+        }
+    }
+    points
+}
+
+/// One party's half of a sum of point functions: `t` blocks of `t` keys, root seeds and correction words.
+#[derive(Clone, Debug)]
+pub struct SpfssHalf {
+    pub keys: Vec<Vec<VdpfKey>>,
+}
+
+impl SpfssHalf {
+    pub fn bytes(&self) -> usize {
+        self.keys.iter().flatten().map(|k| VdpfKey::key_bytes(k.domain_bits, k.payload_len)).sum()
+    }
+}
+
+fn spfss_gen(g: &AesGgm, p: &Params, points: &[Vec<(usize, u64)>], prg: &mut CtrPrg) -> (SpfssHalf, SpfssHalf) {
+    let bb = p.block_bits();
+    let (mut h0, mut h1) = (Vec::with_capacity(p.t), Vec::with_capacity(p.t));
+    for blk in points {
+        let (mut k0s, mut k1s) = (Vec::with_capacity(blk.len()), Vec::with_capacity(blk.len()));
+        for &(off, v) in blk {
+            let (k0, k1) = vdpf_gen(g, bb, off, &[v], prg.seed(), prg.seed());
+            k0s.push(k0);
+            k1s.push(k1);
+        }
+        h0.push(k0s);
+        h1.push(k1s);
+    }
+    (SpfssHalf { keys: h0 }, SpfssHalf { keys: h1 })
+}
+
+/// Full evaluation into a dense algebra share (overwrites `out`).
+pub fn spfss_eval(g: &AesGgm, p: &Params, half: &SpfssHalf, out: &mut [u64], sc: &mut VdpfScratch, tmp: &mut Vec<u64>) {
+    let blen = 1 << p.block_bits();
+    out.iter_mut().for_each(|v| *v = 0);
+    tmp.resize(blen, 0);
+    for (b, keys) in half.keys.iter().enumerate() {
+        let dst = &mut out[b * blen..(b + 1) * blen];
+        for k in keys {
+            vdpf_eval_full_into(g, k, tmp, sc);
+            for (d, s) in dst.iter_mut().zip(tmp.iter()) {
+                *d = fp61_add(*d, *s);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Keys, Gen, Expand
+// ------------------------------------------------------------------------------------------------------
+
+/// Public parameters: `Psi(a_b)` for `b = 1 .. c - 1`, expanded from a public seed.
+pub struct Public {
+    pub p: Params,
+    pub a: Vec<Vec<u64>>,
+}
+
+impl Public {
+    pub fn new(p: Params, seed: [u8; 16]) -> Self {
+        let mut prg = CtrPrg::new(&seed);
+        let a = (1..p.c)
+            .map(|_| {
+                let mut v = vec![0u64; p.len()];
+                prg.fill(&mut v);
+                v
+            })
+            .collect();
+        Self { p, a }
+    }
+    /// `Psi(a_b)`, `None` for `a_0 = 1`.
+    fn a(&self, b: usize) -> Option<&[u64]> {
+        if b == 0 { None } else { Some(&self.a[b - 1]) }
+    }
+}
+
+/// One party's half of the oriented product `x_L^i x_R^j`: `c^2` sums of point functions, `[b][g]`.
+#[derive(Clone, Debug)]
+pub struct OrientedHalf {
+    pub left: usize,
+    pub right: usize,
+    pub products: Vec<Vec<SpfssHalf>>,
+}
+
+/// Everything party `id` stores.
+#[derive(Clone, Debug)]
+pub struct PartyKey {
+    pub id: usize,
+    pub p: Params,
+    pub e_left: Vec<Sparse>,
+    pub e_right: Vec<Sparse>,
+    /// The four oriented products this party takes part in.
+    pub oriented: Vec<OrientedHalf>,
+}
+
+impl PartyKey {
+    /// Stored bytes: sparse vectors at 4 + 8 bytes per term, each point-function key as [`VdpfKey::key_bytes`].
+    pub fn seed_bytes(&self) -> usize {
+        let sparse = (self.e_left.len() + self.e_right.len()) * self.p.t * 12;
+        sparse + self.oriented.iter().flat_map(|o| o.products.iter().flatten()).map(|h| h.bytes()).sum::<usize>()
+    }
+}
+
+/// Trusted dealer for one batch of `N` three-party matrix triples.
+pub fn gen3(p: &Params, dealer_seed: [u8; 16]) -> [PartyKey; 3] {
+    p.validate().expect("matpcg params");
+    let g = AesGgm::new();
+    let mut prg = CtrPrg::new(&dealer_seed);
+    let el: Vec<Vec<Sparse>> = (0..3).map(|_| (0..p.c).map(|_| Sparse::regular(p, &mut prg)).collect()).collect();
+    let er: Vec<Vec<Sparse>> = (0..3).map(|_| (0..p.c).map(|_| Sparse::regular(p, &mut prg)).collect()).collect();
+    let mut keys: Vec<PartyKey> =
+        (0..3).map(|id| PartyKey { id, p: *p, e_left: el[id].clone(), e_right: er[id].clone(), oriented: Vec::new() }).collect();
+    for i in 0..3 {
+        for j in 0..3 {
+            if i == j {
+                continue;
+            }
+            let (mut hi, mut hj) = (Vec::new(), Vec::new());
+            for b in 0..p.c {
+                let (mut ri, mut rj) = (Vec::new(), Vec::new());
+                for gg in 0..p.c {
+                    let pts = ordered_product_points(p, &el[i][b], &er[j][gg]);
+                    let (k0, k1) = spfss_gen(&g, p, &pts, &mut prg);
+                    ri.push(k0);
+                    rj.push(k1);
+                }
+                hi.push(ri);
+                hj.push(rj);
+            }
+            keys[i].oriented.push(OrientedHalf { left: i, right: j, products: hi });
+            keys[j].oriented.push(OrientedHalf { left: i, right: j, products: hj });
+        }
+    }
+    let [a, b, c]: [PartyKey; 3] = keys.try_into().unwrap();
+    [a, b, c]
+}
+
+/// One party's `N` matrix triples: `Psi`-domain `A_p`, `B_p`, `C_p`.
+pub struct TripleShares {
+    pub a: Vec<u64>,
+    pub b: Vec<u64>,
+    pub c: Vec<u64>,
+}
+
+/// Time split of one expansion (seconds).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExpandTimes {
+    pub sparse_dense: f64,
+    pub spfss: f64,
+    pub psi: f64,
+    pub matmul: f64,
+}
+
+/// `Psi(x_L) = sum_b Psi(a_b) Psi(e_b)`.
+pub fn left_value(pb: &Public, e: &[Sparse]) -> Vec<u64> {
+    let p = &pb.p;
+    let mut out = psi(p, &sparse_dense_vec(p, &e[0]));
+    for b in 1..p.c {
+        dense_times_sparse(p, pb.a(b).unwrap(), &e[b], &mut out);
+    }
+    out
+}
+
+/// `Psi(x_R) = sum_b Psi(e_b) Psi(a_b)`.
+pub fn right_value(pb: &Public, e: &[Sparse]) -> Vec<u64> {
+    let p = &pb.p;
+    let mut out = psi(p, &sparse_dense_vec(p, &e[0]));
+    for b in 1..p.c {
+        sparse_times_dense(p, &e[b], pb.a(b).unwrap(), &mut out);
+    }
+    out
+}
+
+fn sparse_dense_vec(p: &Params, e: &Sparse) -> Vec<u64> {
+    let mut v = vec![0u64; p.len()];
+    for &(g, c) in &e.0 {
+        v[g] = fp61_add(v[g], c);
+    }
+    v
+}
+
+/// Party `key.id`'s triples.
+pub fn expand(pb: &Public, key: &PartyKey, times: &mut ExpandTimes) -> TripleShares {
+    let p = &pb.p;
+    let g = AesGgm::new();
+    let now = std::time::Instant::now;
+    let t0 = now();
+    let a = left_value(pb, &key.e_left);
+    let b = right_value(pb, &key.e_right);
+    times.sparse_dense += t0.elapsed().as_secs_f64();
+    let t0 = now();
+    let mut c = vec![0u64; p.len()];
+    batch_mm_acc(p.n(), &a, &b, &mut c);
+    times.matmul += t0.elapsed().as_secs_f64();
+    let (mut sc, mut tmp) = (VdpfScratch::new(), Vec::new());
+    let mut share = vec![0u64; p.len()];
+    let mut inner = vec![0u64; p.len()];
+    for o in &key.oriented {
+        // sum_b a_b (sum_g S_bg a_g)
+        for bi in 0..p.c {
+            inner.iter_mut().for_each(|v| *v = 0);
+            for gi in 0..p.c {
+                let t0 = now();
+                spfss_eval(&g, p, &o.products[bi][gi], &mut share, &mut sc, &mut tmp);
+                times.spfss += t0.elapsed().as_secs_f64();
+                let t0 = now();
+                let ps = psi(p, &share);
+                times.psi += t0.elapsed().as_secs_f64();
+                let t0 = now();
+                match pb.a(gi) {
+                    None => inner.iter_mut().zip(&ps).for_each(|(d, s)| *d = fp61_add(*d, *s)),
+                    Some(ag) => batch_mm_acc(p.n(), &ps, ag, &mut inner),
+                }
+                times.matmul += t0.elapsed().as_secs_f64();
+            }
+            let t0 = now();
+            match pb.a(bi) {
+                None => c.iter_mut().zip(&inner).for_each(|(d, s)| *d = fp61_add(*d, *s)),
+                Some(ab) => batch_mm_acc(p.n(), ab, &inner, &mut c),
+            }
+            times.matmul += t0.elapsed().as_secs_f64();
+        }
+    }
+    TripleShares { a, b, c }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rand_vec(prg: &mut CtrPrg, n: usize) -> Vec<u64> {
+        (0..n).map(|_| prg.fp()).collect()
+    }
+
+    fn mm(n: usize, x: &[u64], y: &[u64]) -> Vec<u64> {
+        let mut out = vec![0u64; x.len()];
+        batch_mm_acc(n, x, y, &mut out);
+        out
+    }
+
+    fn naive_mm(n: usize, x: &[u64], y: &[u64]) -> Vec<u64> {
+        let nn = n * n;
+        let mut out = vec![0u64; x.len()];
+        for l in 0..x.len() / nn {
+            for r in 0..n {
+                for s in 0..n {
+                    let mut acc = 0;
+                    for k in 0..n {
+                        acc = fp61_add(acc, fp61_mul(x[l * nn + r * n + k], y[l * nn + k * n + s]));
+                    }
+                    out[l * nn + r * n + s] = acc;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn lazy_batch_matmul_matches_reduced_per_term_at_extremes() {
+        let n = 64;
+        let x = vec![P61 - 1; 2 * n * n];
+        let mut prg = CtrPrg::new(&[1; 16]);
+        let y: Vec<u64> = (0..2 * n * n).map(|k| if k % 3 == 0 { P61 - 1 } else { prg.fp() }).collect();
+        assert_eq!(mm(n, &x, &y), naive_mm(n, &x, &y));
+    }
+
+    #[test]
+    fn psi_is_multiplicative() {
+        let mut prg = CtrPrg::new(&[2; 16]);
+        for p in [Params { m: 1, e: 1, c: 2, t: 1 }, Params { m: 2, e: 1, c: 2, t: 1 }, Params { m: 2, e: 2, c: 2, t: 1 }] {
+            let (x, y) = (rand_vec(&mut prg, p.len()), rand_vec(&mut prg, p.len()));
+            assert_eq!(psi(&p, &twisted_mul_dense(&p, &x, &y)), naive_mm(p.n(), &psi(&p, &x), &psi(&p, &y)), "{p:?}");
+            assert_eq!(psi_inv(&p, &psi(&p, &x)), x);
+        }
+    }
+
+    #[test]
+    fn product_is_noncommutative_and_cocycle_is_needed() {
+        // With the sign dropped the map is not a homomorphism: the twist is what makes the algebra M_n^N.
+        let p = Params { m: 2, e: 1, c: 2, t: 1 };
+        let mut prg = CtrPrg::new(&[3; 16]);
+        let (x, y) = (rand_vec(&mut prg, p.len()), rand_vec(&mut prg, p.len()));
+        assert_ne!(twisted_mul_dense(&p, &x, &y), twisted_mul_dense(&p, &y, &x));
+        let l = p.len();
+        let mut untwisted = vec![0u64; l];
+        for g in 0..l {
+            for g2 in 0..l {
+                untwisted[g ^ g2] = fp61_add(untwisted[g ^ g2], fp61_mul(x[g], y[g2]));
+            }
+        }
+        assert_ne!(psi(&p, &untwisted), naive_mm(p.n(), &psi(&p, &x), &psi(&p, &y)));
+    }
+
+    #[test]
+    fn sparse_dense_products_match_psi_of_twisted_product() {
+        let p = Params { m: 2, e: 2, c: 2, t: 4 };
+        let mut prg = CtrPrg::new(&[4; 16]);
+        let a = rand_vec(&mut prg, p.len());
+        let e = Sparse::regular(&p, &mut prg);
+        let ed = sparse_dense_vec(&p, &e);
+        let (pa, pe) = (psi(&p, &a), psi(&p, &ed));
+        let mut l = vec![0u64; p.len()];
+        dense_times_sparse(&p, &pa, &e, &mut l);
+        assert_eq!(l, naive_mm(p.n(), &pa, &pe));
+        let mut r = vec![0u64; p.len()];
+        sparse_times_dense(&p, &e, &pa, &mut r);
+        assert_eq!(r, naive_mm(p.n(), &pe, &pa));
+    }
+
+    #[test]
+    fn spfss_shares_sum_to_the_ordered_sparse_product() {
+        let p = Params { m: 2, e: 3, c: 2, t: 4 };
+        let g = AesGgm::new();
+        let mut prg = CtrPrg::new(&[5; 16]);
+        let (e, f) = (Sparse::regular(&p, &mut prg), Sparse::regular(&p, &mut prg));
+        let (h0, h1) = spfss_gen(&g, &p, &ordered_product_points(&p, &e, &f), &mut prg);
+        let (mut s0, mut s1) = (vec![0u64; p.len()], vec![0u64; p.len()]);
+        let (mut sc, mut tmp) = (VdpfScratch::new(), Vec::new());
+        spfss_eval(&g, &p, &h0, &mut s0, &mut sc, &mut tmp);
+        spfss_eval(&g, &p, &h1, &mut s1, &mut sc, &mut tmp);
+        let sum: Vec<u64> = s0.iter().zip(&s1).map(|(a, b)| fp61_add(*a, *b)).collect();
+        assert_eq!(sum, twisted_mul_dense(&p, &sparse_dense_vec(&p, &e), &sparse_dense_vec(&p, &f)));
+    }
+
+    #[test]
+    fn three_party_triples_multiply_slotwise() {
+        for p in [Params { m: 2, e: 3, c: 2, t: 4 }, Params { m: 3, e: 2, c: 3, t: 8 }] {
+            let pb = Public::new(p, [9; 16]);
+            let keys = gen3(&p, [7; 16]);
+            let mut tm = ExpandTimes::default();
+            let sh: Vec<TripleShares> = keys.iter().map(|k| expand(&pb, k, &mut tm)).collect();
+            let sum = |f: fn(&TripleShares) -> &Vec<u64>| -> Vec<u64> {
+                (0..p.len()).map(|k| sh.iter().fold(0, |acc, s| fp61_add(acc, f(s)[k]))).collect()
+            };
+            let (a, b, c) = (sum(|s| &s.a), sum(|s| &s.b), sum(|s| &s.c));
+            assert_eq!(c, naive_mm(p.n(), &a, &b), "{p:?}");
+        }
+    }
+}
