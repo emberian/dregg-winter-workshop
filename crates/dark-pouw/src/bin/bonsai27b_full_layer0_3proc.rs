@@ -150,10 +150,22 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     // Preprocessing (input-independent, before the client's input exists): the public token count fixes the
     // spline schedule.
     let t_pub: usize = arg(args, "--tokens").ok_or("--tokens missing")?.parse().map_err(|_| "bad --tokens")?;
+    // The public token forest: a chain unless the client verifies a draft tree.
+    let parents = match arg(args, "--tree-parents") {
+        Some(v) => parse_parents(&v)?,
+        None => layer::chain(t_pub),
+    };
+    if parents.len() != t_pub {
+        return Err(format!("--tree-parents names {} tokens, --tokens {t_pub}", parents.len()));
+    }
+    let mut anc = layer::Ancestry::new(&parents)?;
+    if args.iter().any(|a| a == "--tree-leak-sibling") {
+        anc.leak_one_non_ancestor()?;
+    }
     let t_pre = Instant::now();
     if p.dealer_free {
         p.net.set_stage("preprocess");
-        p.preprocess_splines(&layer::spline_schedule(&plan, t_pub));
+        p.preprocess_splines(&layer::spline_schedule_tree(&plan, &anc));
     }
     let preprocess_ms = t_pre.elapsed().as_secs_f64() * 1e3;
     p.net.client.send(b"READY").map_err(|e| e.to_string())?;
@@ -195,7 +207,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let y = {
         let mut hook = |pp: &mut Party, gr: &mpc::Au, tt: usize| mb.as_mut().unwrap().run(pp, gr, tt);
         let h: layer::OutProjHook = if mode_b { Some(&mut hook) } else { None };
-        layer::run_block(&mut p, &plan, &x0a, t, trace, h)
+        layer::run_block_tree(&mut p, &plan, &x0a, &anc, trace, h)
     };
     let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
     let mut yv = y.v.clone();
@@ -257,6 +269,34 @@ struct ModeResult {
     miner: Option<String>,
 }
 
+/// `--tree-parents`: comma-separated parent indices, `-1` for a root.
+fn parse_parents(v: &str) -> Result<Vec<u32>, String> {
+    v.split(',').map(|x| if x == "-1" { Ok(layer::TREE_ROOT) } else { x.parse::<u32>().map_err(|_| format!("bad parent {x}")) }).collect()
+}
+
+/// A prompt chain of `p` tokens and `b` draft nodes after it: `chain` (one candidate per position) or `tree:W` (the
+/// last prompt token has `W` candidate children, every later node at most 2, filled breadth-first).
+fn draft_forest(p: usize, b: usize, shape: &str) -> Result<Vec<u32>, String> {
+    let mut par = layer::chain(p);
+    if shape == "chain" {
+        par.extend((0..b).map(|i| (p + i - 1) as u32));
+        return Ok(par);
+    }
+    let w: usize = shape.strip_prefix("tree:").and_then(|v| v.parse().ok()).ok_or(format!("--tree {shape}: chain or tree:W"))?;
+    let mut kids = vec![0usize; p + b];
+    let mut next = p - 1;
+    while par.len() < p + b {
+        let cap = if next == p - 1 { w } else { 2 };
+        if kids[next] >= cap {
+            next += 1;
+            continue;
+        }
+        kids[next] += 1;
+        par.push(next as u32);
+    }
+    Ok(par)
+}
+
 fn decode(v: u64, frac: u32) -> f64 {
     fp_signed(v) as f64 / (2f64).powi(frac as i32)
 }
@@ -302,6 +342,11 @@ struct RunCfg {
     spline_dual: bool,
     /// `--mode s`: the owner's dealing of the secret matrices (`layer::secret_deals`), sent to every custodian at setup.
     secret: Option<std::sync::Arc<Vec<mpc::rss::RssDeal>>>,
+    /// `--tree`: the public token forest (`-1` for a root), passed to every custodian as `--tree-parents`.
+    tree_parents: Option<String>,
+    /// Every custodian adds one (token, non-ancestor) pair to the decay mask: the mask construction bug the per-path
+    /// reference comparison must catch (`--tree-leak-check`).
+    tree_leak: bool,
 }
 
 /// Client-side output check: `Delta_i` must agree between its two holders, and `sum_p m_p = Delta sum_p y_p`.
@@ -381,6 +426,12 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         }
         if let Some(w) = &cfg.weaken {
             c.args(["--weaken", w]);
+        }
+        if let Some(tp) = &cfg.tree_parents {
+            c.args(["--tree-parents", tp]);
+        }
+        if cfg.tree_leak {
+            c.arg("--tree-leak-sibling");
         }
         children.push(c.spawn().map_err(|e| e.to_string())?);
     }
@@ -765,10 +816,38 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let tok = hfhss_benches::qwen35_bridge::QwenBpeTokenizer::from_file(&dir.join("tokenizer.json"))?;
     let ids = tok.encode_with_specials(&chat_render(None, PROMPT))?;
     let t: usize = arg(args, "--t").map(|s| s.parse().unwrap()).unwrap_or(ids.len()).min(ids.len());
+    // `--tree SHAPE --draft B`: the first `t - B` tokens are the prompt chain, the last `B` a draft tree after it (their
+    // ids are the prompt's next tokens; the layer's arithmetic does not depend on which), verified in one pass.
+    let tree = arg(args, "--tree");
+    let parents = match &tree {
+        Some(shape) => {
+            let b: usize = arg(args, "--draft").ok_or("--tree needs --draft B")?.parse().map_err(|_| "bad --draft")?;
+            if b == 0 || b >= t {
+                return Err(format!("--draft {b}: between 1 and t - 1 = {}", t - 1));
+            }
+            Some(draft_forest(t - b, b, shape)?)
+        }
+        None => None,
+    };
     let ids = &ids[..t];
     let x0 = embed_rows(&dir, ids)?;
     let tr = Instant::now();
-    let r = reference_forward(&m, &x0, t);
+    let r = match &parents {
+        Some(par) => reference_forward_tree(&m, &x0, par),
+        None => reference_forward(&m, &x0, t),
+    };
+    let tree_parents = parents.as_ref().map(|par| par.iter().map(|&x| if x == layer::TREE_ROOT { "-1".to_string() } else { x.to_string() }).collect::<Vec<_>>().join(","));
+    if let Some(par) = &parents {
+        // the tree reference on a chain is the chain reference, row for row (same recurrences on the same prefixes)
+        let chain_ref = reference_forward(&m, &x0, t);
+        let tree_ref_of_chain = reference_forward_tree(&m, &x0, &layer::chain(t));
+        if chain_ref.y != tree_ref_of_chain.y || chain_ref.core != tree_ref_of_chain.core {
+            return Err("reference_forward_tree on a chain differs from reference_forward".into());
+        }
+        let depth = (0..t).map(|i| root_path(par, i).len()).max().unwrap_or(0);
+        let b = par.iter().skip_while(|&&x| x == layer::TREE_ROOT || (x as usize) < t).count();
+        println!("client: tree {} over {t} tokens, deepest root path {depth} tokens (draft nodes {b} by construction)", tree.as_deref().unwrap());
+    }
     let ref_ms = tr.elapsed().as_secs_f64() * 1e3;
     println!("client: {t} tokens, model load {:.0} ms, f64 reference {ref_ms:.0} ms", tl.elapsed().as_secs_f64() * 1e3 - ref_ms);
     if args.iter().any(|a| a == "--suite-modeb") {
@@ -820,14 +899,24 @@ fn client_main(args: &[String]) -> Result<(), String> {
         println!("== mode {mode}: spawning {} processes", if mode == "b" { 4 } else { 3 });
         // `--deviate CLASS:CUSTODIAN[:WEAKEN]` runs one malicious-custodian configuration instead of the honest one.
         let cfg = match arg(args, "--deviate") {
-            None => RunCfg { dealer_free, trunc_dual, spline_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), secret: deals.clone(), ..Default::default() },
+            None => RunCfg { dealer_free, trunc_dual, spline_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), secret: deals.clone(), tree_parents: tree_parents.clone(), ..Default::default() },
             Some(sp) => {
                 let f: Vec<&str> = sp.split(':').collect();
-                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, spline_dual, secret: deals.clone(), ..Default::default() }
+                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, spline_dual, secret: deals.clone(), tree_parents: tree_parents.clone(), ..Default::default() }
             }
         };
         let res = run_mode(mode, threads, trace, &x0, t, &r, fb, &cfg)?;
         println!("== mode {mode}: wall {:.0} ms, cos(y, ref) = {:.6}, max|err| = {:.3e}", res.wall_ms, res.cos_y, res.max_abs_err_y);
+        if args.iter().any(|a| a == "--tree-leak-check") && tree_parents.is_some() {
+            // rejects_tree_mask_leaking_sibling_branch: the same run with one (token, non-ancestor) decay pair let
+            // through must miss the per-path reference by far more than the honest run does
+            let leak = run_mode(mode, threads, false, &x0, t, &r, fb, &RunCfg { tree_leak: true, ..cfg.clone() })?;
+            let detected = leak.max_abs_err_y > 16.0 * res.max_abs_err_y.max(1e-3);
+            println!("== mode {mode}: rejects_tree_mask_leaking_sibling_branch: honest max|err| {:.3e}, leaking mask max|err| {:.3e} (cos {:.6}): {}", res.max_abs_err_y, leak.max_abs_err_y, leak.cos_y, if detected { "detected" } else { "FAIL" });
+            if !detected {
+                return Err("a mask leaking a sibling branch matched the per-path reference".into());
+            }
+        }
         results.push(res);
     }
     // Malicious dealer: custodian 0 blends one key of its first dealt spline call (unit sum kept). The evaluators

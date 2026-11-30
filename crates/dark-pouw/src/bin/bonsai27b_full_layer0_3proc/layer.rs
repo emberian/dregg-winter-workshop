@@ -387,8 +387,101 @@ impl Plan {
 /// Input and output are authenticated; Mode B checks its decrypted product with a Freivalds zero test.
 pub type OutProjHook<'a> = Option<&'a mut dyn FnMut(&mut Party, &Au, usize) -> Au>;
 
+/// No parent: the token starts the sequence (its conv taps and its recurrence start from the zero state).
+pub const TREE_ROOT: u32 = u32::MAX;
+
+/// Parents of `t` tokens in one sequence: token `i` follows token `i - 1`.
+pub fn chain(t: usize) -> Vec<u32> {
+    (0..t).map(|i| if i == 0 { TREE_ROOT } else { (i - 1) as u32 }).collect()
+}
+
+/// Token positions as a forest (`parents[i] < i` or [`TREE_ROOT`]): a prompt chain followed by a draft tree, verified
+/// in one pass. Every token-mixing step of the block reads only the token's own root path: the conv taps read its
+/// first `CONV_K - 1` ancestors, the cumulative gate sums along the path, and the decay pairs (and with them `L`, `P`
+/// and the forward substitution) are the (token, strict ancestor) pairs, so each token's output is the chain
+/// computation over its path ([`Ancestry::pairs`]).
+pub struct Ancestry {
+    pub parents: Vec<u32>,
+    /// `(ti, si)` with `si` a strict ancestor of `ti`, by `ti` then `si` ascending: for a chain, every `si < ti` in the
+    /// order of the dense lower triangle.
+    pub pairs: Vec<(usize, usize)>,
+    /// `pidx[ti * t + si]`: index of `(ti, si)` in `pairs`, `usize::MAX` if `si` is not an ancestor.
+    pub pidx: Vec<usize>,
+}
+
+impl Ancestry {
+    pub fn new(parents: &[u32]) -> Result<Self, String> {
+        let t = parents.len();
+        let mut anc: Vec<Vec<usize>> = Vec::with_capacity(t);
+        for (i, &pa) in parents.iter().enumerate() {
+            let mut a = Vec::new();
+            if pa != TREE_ROOT {
+                let pa = pa as usize;
+                if pa >= i {
+                    return Err(format!("token {i} has parent {pa}, not an earlier token"));
+                }
+                a = anc[pa].clone();
+                a.push(pa);
+            }
+            anc.push(a); // ascending: a parent's ancestors precede it
+        }
+        let mut pairs = Vec::new();
+        let mut pidx = vec![usize::MAX; t * t];
+        for (ti, a) in anc.iter().enumerate() {
+            for &si in a {
+                pidx[ti * t + si] = pairs.len();
+                pairs.push((ti, si));
+            }
+        }
+        Ok(Self { parents: parents.to_vec(), pairs, pidx })
+    }
+
+    /// Test hook for the per-path reference comparison: adds the pair (last token, the latest earlier token that is not
+    /// its ancestor), as a mask construction that let a row see a sibling branch would.
+    pub fn leak_one_non_ancestor(&mut self) -> Result<(), String> {
+        let t = self.parents.len();
+        let ti = t - 1;
+        let si = (0..ti).rev().find(|&s| self.pidx[ti * t + s] == usize::MAX).ok_or("no non-ancestor to leak: the forest is a chain")?;
+        let mut pairs: Vec<(usize, usize)> = self.pairs.clone();
+        pairs.push((ti, si));
+        pairs.sort();
+        self.pidx = vec![usize::MAX; t * t];
+        for (k, &(a, b)) in pairs.iter().enumerate() {
+            self.pidx[a * t + b] = k;
+        }
+        self.pairs = pairs;
+        Ok(())
+    }
+
+    /// The `k`-th ancestor of `r` (`k = 0`: `r` itself).
+    pub fn up(&self, r: usize, k: usize) -> Option<usize> {
+        let mut r = r;
+        for _ in 0..k {
+            let pa = self.parents[r];
+            if pa == TREE_ROOT {
+                return None;
+            }
+            r = pa as usize;
+        }
+        Some(r)
+    }
+
+    /// Source token of conv tap `j` (`x[t - 3 + j]` on a chain) for token `r`.
+    pub fn conv_src(&self, r: usize, j: usize) -> Option<usize> {
+        self.up(r, CONV_K - 1 - j)
+    }
+}
+
 /// Run the block on `x0` (shares at `2^24`, `t x D`). `trace` opens named intermediates to the client.
-pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut out_hook: OutProjHook) -> Au {
+pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, out_hook: OutProjHook) -> Au {
+    let anc = Ancestry::new(&chain(t)).expect("a chain is a forest");
+    run_block_tree(p, plan, x0, &anc, trace, out_hook)
+}
+
+/// [`run_block`] over the token forest `anc` (`t = anc.parents.len()` tokens): a draft tree verified in one pass.
+pub fn run_block_tree(p: &mut Party, plan: &Plan, x0: &Au, anc: &Ancestry, trace: bool, mut out_hook: OutProjHook) -> Au {
+    let t = anc.parents.len();
+    assert_eq!(x0.len(), t * D);
     let tr = |p: &mut Party, name: &str, frac: u32, v: &Au| {
         if trace {
             p.open_to_client(name, frac, &v.v);
@@ -439,7 +532,7 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
         for r in 0..t {
             for ch in 0..QKV {
                 for j in 0..CONV_K {
-                    if let Some(src) = (r + j).checked_sub(CONV_K - 1) {
+                    if let Some(src) = anc.conv_src(r, j) {
                         src_idx.push(src * QKV + ch);
                         tap_idx.push((ch * CONV_K + j) as u32);
                         dst.push(r * QKV + ch);
@@ -462,7 +555,7 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
             for ch in 0..QKV {
                 let mut acc: i128 = 0;
                 for j in 0..CONV_K {
-                    if let Some(src) = (r + j).checked_sub(CONV_K - 1) {
+                    if let Some(src) = anc.conv_src(r, j) {
                         acc += plan.conv[ch * CONV_K + j] as i128 * qkv[src * QKV + ch] as i128;
                     }
                 }
@@ -502,21 +595,21 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     tr(p, "beta", 24, &beta);
     tr(p, "g", 20, &g);
 
-    // ---- decay matrix Gamma_ts = exp(c_t - c_s), s < t ----
+    // ---- decay matrix Gamma_ts = exp(c_t - c_s), s a strict ancestor of t (s < t on a chain) ----
     p.stage("decay_exp");
+    let np = anc.pairs.len();
     let dlt = g.lin(|g| {
         let mut cum = vec![0u64; t * NV];
         for r in 0..t {
+            let pa = anc.parents[r];
             for h in 0..NV {
-                cum[r * NV + h] = if r == 0 { g[h] } else { fp61_add(cum[(r - 1) * NV + h], g[r * NV + h]) };
+                cum[r * NV + h] = if pa == TREE_ROOT { g[r * NV + h] } else { fp61_add(cum[pa as usize * NV + h], g[r * NV + h]) };
             }
         }
-        let mut dlt = Vec::with_capacity(NV * t * (t - 1) / 2);
+        let mut dlt = Vec::with_capacity(NV * np);
         for h in 0..NV {
-            for ti in 0..t {
-                for si in 0..ti {
-                    dlt.push(fp61_sub(cum[ti * NV + h], cum[si * NV + h]));
-                }
+            for &(ti, si) in &anc.pairs {
+                dlt.push(fp61_sub(cum[ti * NV + h], cum[si * NV + h]));
             }
         }
         dlt
@@ -543,7 +636,7 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
         let sq = p.square(&gam);
         gam = tv(p, &sq, 56, 24);
     }
-    let pair_idx = |h: usize, ti: usize, si: usize| h * t * (t - 1) / 2 + ti * (ti - 1) / 2 + si;
+    let pair_idx = |h: usize, ti: usize, si: usize| h * np + anc.pidx[ti * t + si];
 
     // ---- GDN core (dealer 0 for the pair-held matrix work) ----
     p.stage("gdn_gram");
@@ -569,10 +662,8 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     let mut gidx = Vec::with_capacity(npairs);
     for h in 0..NV {
         let kh_ = h / (NV / NK);
-        for ti in 0..t {
-            for si in 0..ti {
-                gidx.push(kh_ * t * t + ti * t + si);
-            }
+        for &(ti, si) in &anc.pairs {
+            gidx.push(kh_ * t * t + ti * t + si);
         }
     }
     let mut gk = kk24.gather(&gidx);
@@ -585,10 +676,8 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     let bmap: Vec<u32> = {
         let mut m = Vec::with_capacity(npairs);
         for h in 0..NV {
-            for ti in 0..t {
-                for _si in 0..ti {
-                    m.push((ti * NV + h) as u32);
-                }
+            for &(ti, _si) in &anc.pairs {
+                m.push((ti * NV + h) as u32);
             }
         }
         m
@@ -602,14 +691,16 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     let mut lmat = vec![Au::zeros(t * t); NV];
     let mut pmat = vec![Au::zeros(t * t); NV];
     let mut bvh = vec![Au::zeros(t * HD); NV];
+    // L and P off the token's root path stay an authenticated 0: the forward substitution for token ti then reads only
+    // its ancestors' rows, which read only theirs, i.e. the chain over its path.
     for h in 0..NV {
         let kh_ = h / (NV / NK);
+        for &(ti, si) in &anc.pairs {
+            let pi = pair_idx(h, ti, si);
+            (lmat[h].v[ti * t + si], lmat[h].m[ti * t + si]) = (lb.v[pi], lb.m[pi]);
+            (pmat[h].v[ti * t + si], pmat[h].m[ti * t + si]) = (pq.v[pi], pq.m[pi]);
+        }
         for ti in 0..t {
-            for si in 0..ti {
-                let pi = pair_idx(h, ti, si);
-                (lmat[h].v[ti * t + si], lmat[h].m[ti * t + si]) = (lb.v[pi], lb.m[pi]);
-                (pmat[h].v[ti * t + si], pmat[h].m[ti * t + si]) = (pq.v[pi], pq.m[pi]);
-            }
             let di = kh_ * t * t + ti * t + ti;
             (pmat[h].v[ti * t + ti], pmat[h].m[ti * t + ti]) = (fp61_mul(qk24.v[di], 1 << 4), fp61_mul(qk24.m[di], 1 << 4));
             for j in 0..HD {
@@ -720,7 +811,14 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
 /// preprocessing phase generates exactly these correlations before the input exists; `Party::spline` pops one entry
 /// per call and aborts if the call does not match it.
 pub fn spline_schedule(plan: &Plan, t: usize) -> Vec<(dark_nonlin::dpf_dkg3::Shape, usize)> {
+    spline_schedule_tree(plan, &Ancestry::new(&chain(t)).expect("a chain is a forest"))
+}
+
+/// [`spline_schedule`] for a token forest: only the decay count depends on the shape (one entry per head and
+/// (token, strict ancestor) pair).
+pub fn spline_schedule_tree(plan: &Plan, anc: &Ancestry) -> Vec<(dark_nonlin::dpf_dkg3::Shape, usize)> {
     use dark_nonlin::dpf_dkg3::Shape;
+    let t = anc.parents.len();
     let sh = Shape::of;
     vec![
         (sh(&plan.rs_in.table), t),                    // input RMSNorm: one row sum per token
@@ -728,7 +826,7 @@ pub fn spline_schedule(plan: &Plan, t: usize) -> Vec<(dark_nonlin::dpf_dkg3::Sha
         (sh(&plan.rs_qk.table), t * 2 * KEY_DIM / HD), // q/k L2 norms, one per head
         (sh(&plan.sigmoid), t * NV),                   // beta
         (sh(&plan.gtabs[0]), t * NV),                  // g (one table per head, one shape)
-        (sh(&plan.exp), NV * t * (t - 1) / 2),         // decay matrix
+        (sh(&plan.exp), NV * anc.pairs.len()),         // decay matrix
         (sh(&plan.rs_g.table), t * VAL_DIM / HD),      // gated RMSNorm
         (sh(&plan.silu64), t * plan.z.n),              // SiLU(z)
         (sh(&plan.rs_post.table), t),                  // post RMSNorm
