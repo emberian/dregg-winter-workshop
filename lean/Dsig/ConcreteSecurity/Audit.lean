@@ -270,6 +270,8 @@ open Dsig.ConcreteSecurity Dsig.ConcreteSecurity.Whir in
   "WHIR pairs: every pair passes the check" shippedPairs_checked
   "WHIR pairs, unique decoding: round-by-round soundness error" shippedPairsUD_rbr
   "WHIR pairs, Johnson linear-n: round-by-round soundness error" shippedPairsJL_rbr
+  "WHIR pairs, unique decoding: 2^64 quantum queries" shippedPairsUD_qrom
+  "WHIR pairs, Johnson linear-n: 2^64 quantum queries" shippedPairsJL_qrom
   "WHIR: the query term as a count" query_term_count
   "WHIR negative check: one query fewer" shipped_one_fewer_query_fails
   "WHIR negative check: one out-of-domain sample fewer" shipped_one_fewer_ood_sample_fails
@@ -278,9 +280,11 @@ open Dsig.ConcreteSecurity Dsig.ConcreteSecurity.Whir in
   "WHIR: the one round with eta slack" shippedJLRegime_n23_eta_slack
   "WHIR negative check: pairs, one query fewer" shippedPairs_one_fewer_query_fails
   "WHIR negative check: 129-bit target" shipped_envelope_fails_at_129_bits
+  "WHIR negative check: pairs, 129-bit target" shippedPairs_envelope_fails_at_129_bits
   "WHIR negative check: Johnson-linear schedules under the unique-decoding analysis" shippedJL_fails_as_uniqueDecoding
   "WHIR negative check: envelope slack one unit lower" slack_minus_one_is_below
   "WHIR: the hypotheses are jointly consistent" hypotheses_consistent
+  "WHIR pairs: the pair hypotheses are satisfiable" pair_hypotheses_consistent
 
 /--
 info: target-sum codes: incomparability

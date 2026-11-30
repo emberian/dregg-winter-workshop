@@ -768,6 +768,13 @@ def PairRbrTerms_AsAnalysed (U : Unmodelled) (rbrPair : PairSchedule → Frac) :
     RadOk U p.r0 x → (∀ q ∈ p.g.zip gs, RadOk U q.1 q.2) → (∀ t ∈ pairTermsWith p x gs, t ≤ eps) →
     rbrPair p ≤ eps
 
+/-- **Named hypothesis (not proved here).** The QROM envelope of `CDHZ25_QromEnvelope` for the
+compiled pair opening, with the pair's challenge rounds and both openings' queries in the side
+conditions (`pairSideOk`); the same source and constants as the single-opening statement. -/
+def PairQromEnvelope (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → Nat → Frac) : Prop :=
+  ∀ (p : PairSchedule) (eps : Frac) (logT : Nat), 24 ≤ logT → rbrPair p ≤ eps → pairSideOk p = true →
+    qromPair p logT ≤ qromEnvelope logT (pairChallengeRounds p) eps
+
 /-- **Pair, round-by-round.** Under the pair analysis and the regime's proximity claim, a pair
 passing `pairCheck` has round-by-round error at most `budget (pairKBound p) ≤ 2^-264`. -/
 theorem pair_rbr_le_264 (U : Unmodelled) (rbrPair : PairSchedule → Frac)
@@ -782,6 +789,34 @@ theorem pair_rbr_le_264 (U : Unmodelled) (rbrPair : PairSchedule → Frac)
   obtain ⟨hmem, heq⟩ := mem_zip_map (radOf p.regime) p.g q hq
   rw [heq]
   exact hP q.1 (h2 q.1 hmem)
+
+theorem pair_rbr_le_budget (U : Unmodelled) (rbrPair : PairSchedule → Frac)
+    (hW : PairRbrTerms_AsAnalysed U rbrPair) (p : PairSchedule) (hP : ProximityFor U p.regime)
+    (h : pairCheck p = true) : rbrPair p ≤ budget (pairKBound p) := by
+  simp only [pairCheck, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+    List.isEmpty_eq_false_iff, List.all_eq_true] at h
+  obtain ⟨⟨⟨⟨⟨⟨h0, h1⟩, h2⟩, h3⟩, _⟩, _⟩, _⟩ := h
+  refine hW p _ (rads p.gSchedule) _ h0 (by simp [rads, PairSchedule.gSchedule]) (hP p.r0 h1) ?_ h3
+  intro q hq
+  obtain ⟨hmem, heq⟩ := mem_zip_map (radOf p.regime) p.g q hq
+  rw [heq]
+  exact hP q.1 (h2 q.1 hmem)
+
+/-- **Pair, QROM level.** Under the pair analysis, its QROM envelope and the regime's proximity
+claim, a pair passing `pairCheck` has soundness error at most `2^-128` against `2^64` quantum
+random-oracle queries. -/
+theorem pair_qrom_le (U : Unmodelled) (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → Nat → Frac)
+    (hW : PairRbrTerms_AsAnalysed U rbrPair) (hQ : PairQromEnvelope rbrPair qromPair) (p : PairSchedule)
+    (hP : ProximityFor U p.regime) (h : pairCheck p = true) :
+    qromPair p logQueryBudget ≤ Frac.twoNeg targetBits := by
+  have hb := pair_rbr_le_budget U rbrPair hW p hP h
+  simp only [pairCheck, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact Frac.le_trans (hQ p _ logQueryBudget (by decide) hb h.1.1.2) h.2
+
+/-- The pair hypotheses are satisfiable (the all-zero interpretation, as `hypotheses_consistent`). -/
+theorem pair_hypotheses_consistent :
+    PairRbrTerms_AsAnalysed .zero (fun _ => 0) ∧ PairQromEnvelope (fun _ => 0) (fun _ _ => 0) :=
+  ⟨fun _ _ _ _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ _ _ => Frac.zero_le _⟩
 
 /-- Pair rounds from the plan: round 0 `(k0, t0, eta0)` on `2^d0` points with the zero-knowledge
 blinding of a single schedule, then `G`'s rounds from dimension `2 ceil (D_0 / 2^k0)` on

@@ -140,6 +140,16 @@ fn compare_lines(want: impl Fn(&str) -> bool) -> usize {
 #[test]
 fn lean_shipped_and_regime_lines_match_the_calculator() {
     assert_eq!(compare_lines(|plan| plan == "shipped"), PLANS.len());
+    let mut pinned: Vec<(usize, bool)> = LEAN
+        .lines()
+        .map(|l| l.trim().trim_start_matches("info: "))
+        .filter(|l| l.starts_with("whir regime=") && field(l, "plan") == "shipped")
+        .map(|l| (field(l, "n").parse().unwrap(), field(l, "zk") == "1"))
+        .collect();
+    pinned.sort_unstable();
+    let mut table: Vec<(usize, bool)> = PLANS.iter().map(|p| (p.num_vars, p.zk)).collect();
+    table.sort_unstable();
+    assert_eq!(pinned, table, "the pinned single rows are exactly the plan table");
     assert_eq!(compare_lines(|plan| plan == "regime"), 16);
 }
 
@@ -156,7 +166,11 @@ fn lean_pair_lines_match_the_calculator() {
         let p = PairParams::shipped(n).unwrap_or_else(|e| panic!("no pair for {l}: {e:?}"));
         assert_matches(l, &pair_line(&p.schedule));
     }
-    assert_eq!(lines.len(), PAIR_PLANS.len());
+    let mut pinned: Vec<usize> = lines.iter().map(|l| field(l, "n").parse().unwrap()).collect();
+    pinned.sort_unstable();
+    let mut table: Vec<usize> = PAIR_PLANS.iter().map(|p| p.num_vars).collect();
+    table.sort_unstable();
+    assert_eq!(pinned, table, "the pinned pairs are exactly the pair table");
 }
 
 /// The `Schedule::optimized` search takes minutes without optimisation.

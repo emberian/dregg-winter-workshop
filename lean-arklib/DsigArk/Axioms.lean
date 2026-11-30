@@ -38,3 +38,7 @@ them depends on `sorryAx`, `Lean.ofReduceBool` or an axiom of this development. 
 /-- info: 'DsigArk.JL.shippedPairsJL_rbr_ark' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms DsigArk.JL.shippedPairsJL_rbr_ark
+
+/-- info: 'DsigArk.JL.shippedPairsJL_qrom_ark' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms DsigArk.JL.shippedPairsJL_qrom_ark
