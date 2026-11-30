@@ -16,9 +16,13 @@ case to `OUT`. Each `MANIFEST` line is `case DESCRIPTOR CASE CBOR_PATH COLS_PATH
   constraints are listed by the per-constraint checks it is the conjunction of
   (`polyGateSatFast_eq` and its siblings); the two must agree.
 
-Output line: `sat DESCRIPTOR CASE 0|1 PIN WITNESS_HASH FAILS`, where `WITNESS_HASH` is
-`TurboSHAKE256(column file bytes, 0x1F)` and `FAILS` is `-` or a comma list of
-`gate:NAME`, `logup:NAME`, `linmem:NAME`, `before:NAME`. Timings go to stderr. -/
+Output line: `sat DESCRIPTOR CASE 0|1 PIN WITNESS_HASH FAILS WEAK_PIN`, where `WITNESS_HASH` is
+`TurboSHAKE256(column file bytes, 0x1F)`, `FAILS` is `-` or a comma list of
+`gate:NAME`, `logup:NAME`, `linmem:NAME`, `before:NAME`, and `WEAK_PIN` (`-` on accepted cases) is
+the pin of `weakened d FAILS`, the descriptor without the failing constraints, on which
+`checkSatBool` is checked to accept the same columns. The Rust test loads its own removal of the
+same constraints under that pin, so the weakened descriptor it runs is this one. Timings go to
+stderr. -/
 
 open Dsig.Ir Dsig.Piop Dsig.Emit
 
@@ -72,20 +76,46 @@ def failingConstraints (d : CanonicalDescriptor) (pub : PublicAssign d) (w : Wit
   (d.linmemBuses.filter (fun b => !linmemBusSatFast (d := d) tm pub w b)).map (s!"linmem:{·.name}") ++
   (d.beforeBounds.filter (fun b => !beforeBoundSatFast (d := d) tm pub w b)).map (s!"before:{·.name}")
 
+/-- `d` without the constraints named in `fails` (`gate:NAME`, ...). -/
+def withoutConstraints (d : CanonicalDescriptor) (fails : List String) : CanonicalDescriptor :=
+  { d with
+    polyGates := d.polyGates.filter (fun g => !fails.contains s!"gate:{g.name}")
+    logupPulls := d.logupPulls.filter (fun p => !fails.contains s!"logup:{p.name}")
+    linmemBuses := d.linmemBuses.filter (fun b => !fails.contains s!"linmem:{b.name}")
+    beforeBounds := d.beforeBounds.filter (fun b => !fails.contains s!"before:{b.name}") }
+
+/-- The weakened descriptor of a rejected case: `d` without its failing constraints, and also
+    without its Keccak calls if dropping a booleanity gate leaves a call's bits ungated (which
+    `validateDescriptor` refuses; `Sat` does not read Keccak calls). -/
+def weakened (d : CanonicalDescriptor) (fails : List String) : Except String CanonicalDescriptor := do
+  let d1 := withoutConstraints d fails
+  let d2 := if (validateDescriptor d1).isOk then d1 else { d1 with keccakCalls := [] }
+  validateDescriptor d2
+  return d2
+
+def weakPin (d : CanonicalDescriptor) (fails : List String) : Except String String := do
+  let w ← weakened d fails
+  return byteListToHexLower (turboShake256List (encodeDescriptorBytes w) pinDomain 32)
+
+/-- Decode, validate and pin a descriptor file. -/
+def loadDescriptor (name path : String) : IO (CanonicalDescriptor × String) := do
+  let cbor ← IO.FS.readBinFile path
+  let pin := bytesToHexLower (turboShake256 cbor pinDomain 32)
+  -- `decodeDescriptorBytes` unfolded here, so that `Dcbor.decode` compiles to `decodeFast`
+  -- (`Dcbor.decode_eq_fast` only rewrites code compiled where it is imported).
+  let some d := (Dcbor.decode cbor.data.toList).bind decodeDescriptor
+    | throw (IO.userError s!"{name}: {path} does not decode as a descriptor")
+  if let .error e := validateDescriptor d then
+    throw (IO.userError s!"{name}: descriptor invalid: {e}")
+  return (d, pin)
+
 /-- What `checkCase` evaluates to decode is `decodeDescriptorBytes`. -/
 theorem decode_bind_eq (bs : List UInt8) :
     (Dcbor.decode bs).bind decodeDescriptor = decodeDescriptorBytes bs := rfl
 
 def checkCase (descName caseName cborPath colsPath : String) : IO String := do
   let t0 ← IO.monoMsNow
-  let cbor ← IO.FS.readBinFile cborPath
-  let pin := bytesToHexLower (turboShake256 cbor pinDomain 32)
-  -- `decodeDescriptorBytes` unfolded here, so that `Dcbor.decode` compiles to `decodeFast`
-  -- (`Dcbor.decode_eq_fast` only rewrites code compiled where it is imported).
-  let some d := (Dcbor.decode cbor.data.toList).bind decodeDescriptor
-    | throw (IO.userError s!"{descName}: {cborPath} does not decode as a descriptor")
-  if let .error e := validateDescriptor d then
-    throw (IO.userError s!"{descName}: descriptor invalid: {e}")
+  let (d, pin) ← loadDescriptor descName cborPath
   let t1 ← IO.monoMsNow
   let colBytes ← IO.FS.readBinFile colsPath
   let witHash := bytesToHexLower (turboShake256 colBytes 0x1F 32)
@@ -106,11 +136,43 @@ def checkCase (descName caseName cborPath colsPath : String) : IO String := do
   IO.eprintln s!"time {descName} {caseName} load_ms={t1 - t0} parse_ms={t2 - t1} \
     check_ms={t3 - t2} fails_ms={t4 - t3} col_bytes={colBytes.size}"
   let failsTxt := if fails.isEmpty then "-" else ",".intercalate fails
-  return s!"sat {descName} {caseName} {if ok then 1 else 0} {pin} {witHash} {failsTxt}"
+  let weak ← if ok then pure "-" else match weakened d fails with
+    | .error e => throw (IO.userError s!"{descName}/{caseName}: weakened descriptor invalid: {e}")
+    | .ok w =>
+      unless checkSatBool w pub wit do
+        throw (IO.userError s!"{descName}/{caseName}: the weakened descriptor still rejects")
+      pure (byteListToHexLower (turboShake256List (encodeDescriptorBytes w) pinDomain 32))
+  return s!"sat {descName} {caseName} {if ok then 1 else 0} {pin} {witHash} {failsTxt} {weak}"
+
+/-- `weak DESCRIPTORS KAT_IN KAT_OUT`: recompute the `WEAK_PIN` field of every line from the
+    descriptor (`desc NAME PATH` lines of `DESCRIPTORS`) and the line's `FAILS`, without the
+    witness. -/
+def weakMode (descs katIn katOut : String) : IO UInt32 := do
+  let mut paths : Std.HashMap String String := {}
+  for l in (← IO.FS.lines descs) do
+    if let ["desc", n, p] := l.splitOn " " then paths := paths.insert n p
+  let mut cache : Std.HashMap String (CanonicalDescriptor × String) := {}
+  let mut out : Array String := #[]
+  for l in (← IO.FS.lines katIn) do
+    match l.splitOn " " with
+    | "sat" :: dn :: cn :: v :: pin :: wh :: fails :: _ =>
+      let some path := paths[dn]? | IO.eprintln s!"no descriptor path for {dn}"; return 2
+      let (d, p) ← match cache[dn]? with
+        | some x => pure x
+        | none => do let x ← loadDescriptor dn path; cache := cache.insert dn x; pure x
+      unless p == pin do IO.eprintln s!"{dn}/{cn}: pin {pin} is not that of {path}"; return 2
+      let weak ← if fails == "-" then pure "-" else match weakPin d (fails.splitOn ",") with
+        | .ok w => pure w
+        | .error e => IO.eprintln s!"{dn}/{cn}: weakened descriptor invalid: {e}"; return 2
+      out := out.push s!"sat {dn} {cn} {v} {pin} {wh} {fails} {weak}"
+    | _ => out := out.push l
+  IO.FS.writeFile katOut (String.join (out.toList.map (· ++ "\n")))
+  return 0
 
 def main (args : List String) : IO UInt32 := do
+  if let ["weak", descs, katIn, katOut] := args then return ← weakMode descs katIn katOut
   let [manifest, out] := args
-    | IO.eprintln "usage: dsig-satcheck MANIFEST OUT"; return 2
+    | IO.eprintln "usage: dsig-satcheck MANIFEST OUT | dsig-satcheck weak DESCRIPTORS KAT_IN KAT_OUT"; return 2
   let mut lines : Array String := #[]
   for l in (← IO.FS.lines manifest) do
     match l.splitOn " " with

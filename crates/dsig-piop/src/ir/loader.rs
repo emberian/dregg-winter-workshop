@@ -103,6 +103,38 @@ impl PiopDescriptor {
     }
 }
 
+/// The canonical bytes of the descriptor `bytes` with the named constraints removed
+/// (`gate:NAME`, `logup:NAME`, `linmem:NAME`, `before:NAME`, `keccak:NAME`); `None` if `bytes`
+/// is not a canonical descriptor map or a name does not match exactly one entry. This makes
+/// bytes, not a descriptor: loading them takes [`PiopDescriptor::from_canonical_dcbor`] and a
+/// pin. The satisfaction KAT (`dsig-satkat`) loads them under the pin Lean computed for the
+/// same removal (`lean/SatCheck.lean`), so the weakened descriptor it runs is Lean's.
+pub fn canonical_dcbor_without(bytes: &[u8], drop: &[&str]) -> Option<Vec<u8>> {
+    let Cbor::Map(mut kvs) = dcbor::decode(bytes)? else { return None };
+    for id in drop {
+        let key: &[u8] = match id.split_once(':')? {
+            ("gate", _) => b"poly_gates",
+            ("logup", _) => b"logup_pulls",
+            ("linmem", _) => b"linmem_buses",
+            ("before", _) => b"before_bounds",
+            ("keccak", _) => b"keccak_gkr_calls",
+            _ => return None,
+        };
+        let name = id.split_once(':')?.1.as_bytes();
+        let (_, Cbor::Array(items)) = kvs.iter_mut().find(|(k, _)| matches!(k, Cbor::Text(t) if t == key))? else {
+            return None;
+        };
+        let named = |it: &Cbor| matches!(it, Cbor::Map(f) if f.iter().any(|(k, v)| matches!((k, v), (Cbor::Text(k), Cbor::Text(v)) if k == b"name" && v == name)));
+        if items.iter().filter(|it| named(it)).count() != 1 {
+            return None;
+        }
+        items.retain(|it| !named(it));
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    dcbor::encode(&Cbor::Map(kvs), &mut out);
+    Some(out)
+}
+
 fn schema<T>(path: &str, msg: impl core::fmt::Display) -> R<T> {
     Err(DescriptorError::Schema(format!("{path}: {msg}")))
 }
