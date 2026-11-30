@@ -14,6 +14,7 @@ import Dsig.Policy.AgentPolicy
 import Dsig.Emit.CertLpDescriptors
 import Dsig.Emit.RealCryptoDescriptors
 import Dsig.Emit.Aes128GcmDescriptor
+import Dsig.Emit.Aes128GcmPtDescriptor
 import Dsig.Emit.MlDsa.KeccakF
 import Dsig.Emit.P256EcdsaDescriptor
 import Dsig.Hypergraph.Artifacts
@@ -170,7 +171,8 @@ private def allArtifacts (root : System.FilePath) :
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={spec.manifestPin}"]
   let realcrypto := root / "crates" / "dsig-realcrypto"
   for (name, desc) in Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors ++
-      Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors ++ Dsig.Emit.P256.p256EmittedDescriptors ++
+      Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors ++ Dsig.Emit.Aes128Gcm.aes128GcmPtEmittedDescriptors ++
+      Dsig.Emit.P256.p256EmittedDescriptors ++
       Dsig.Emit.MlDsa.mlDsaEmittedDescriptors do
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(realcrypto / "descriptors" / s!"{name}.dsig.cbor", bytes)]
