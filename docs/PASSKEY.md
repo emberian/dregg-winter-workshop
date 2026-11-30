@@ -180,7 +180,9 @@ A zero-knowledge passkey proof is one whose transcript a simulator produces from
 alone. Today's proof is not one, and `tests/hiding.rs` shows it: an ECDSA signature `(r, s)` and
 its twin `(r, n - s)` are two witnesses of one statement, the spine commits the table with no
 randomness, and a distinguisher holding both twins recomputes both commitments and names the one
-in the proof, which is whether `s` is above `n / 2`.
+in the proof, which is whether `s` is above `n / 2`. The proving test
+(`todays_proof_reveals_whether_s_is_high`) passed on a build box at `fe6788b`: for each twin the
+distinguisher named the one the proof was made from (126 s for both proofs, peak RSS 10.9 GB).
 
 **The binary half, built.** Everything but P-256 is one circuit of AND rows with XOR operands
 (`crates/panzk-passkey/src/vole.rs`):
