@@ -37,12 +37,12 @@ pub const OPTICS_PIN: &str = "311078e71d8d7a7f613213d0560a070bd3b10e68c27285ccf0
 /// forward of `agentic_pipeline` (`Dsig.Hypergraph.modelBundle`).
 pub const MODEL_CIRCUITS_CBOR: &[u8] = include_bytes!("../../descriptors/model_circuits.dsig.cbor");
 /// `TurboSHAKE256(MODEL_CIRCUITS_CBOR, 0x21, 32)`.
-pub const MODEL_CIRCUITS_PIN: &str = "f72828f2410ef2f421ff7cff94e8562ac28e071ce5321b4d53b905fb0fa1bce0";
+pub const MODEL_CIRCUITS_PIN: &str = "88df7e002f3a899d0c5c23765408a142765ae6d85f82216cb5822848f8efcf6c";
 
 /// The optics of the model circuits (`Dsig.Hypergraph.modelOptics`).
 pub const MODEL_OPTICS_CBOR: &[u8] = include_bytes!("../../descriptors/model_optics.dsig.cbor");
 /// `TurboSHAKE256(MODEL_OPTICS_CBOR, 0x21, 32)`.
-pub const MODEL_OPTICS_PIN: &str = "c2770ea581795196a09e350fff83b2b9f135cc8c947bdb7b64d6b56824cd2574";
+pub const MODEL_OPTICS_PIN: &str = "bb794485ab3fcdbcf3e9e4c02b087d245b8743559bce11d79a4d596bbaf35e83";
 
 /// The training steps (`Dsig.Hypergraph.stepFixtures`).
 pub const TRAINING_STEPS_CBOR: &[u8] = include_bytes!("../../descriptors/training_steps.dsig.cbor");

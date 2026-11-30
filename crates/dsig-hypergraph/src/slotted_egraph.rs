@@ -27,7 +27,6 @@ use std::collections::HashMap;
 
 use dsig_field::Fp;
 
-use crate::open_hypergraph::{Builder, OpenHypergraph, Sort, WireId};
 
 pub type SlotId = u32;
 pub type ClassId = u32;
@@ -978,120 +977,6 @@ impl SlottedEGraph {
     }
 }
 
-impl SlottedEGraph {
-    /// Extract the minimal-cost [`OpenHypergraph`] directly from the saturated slotted e-graph!
-    pub fn extract_hypergraph(&self, num_inputs: u32, outputs: &[AppliedId], model: &CostModel, num_queries: u32) -> OpenHypergraph {
-        let cert = self.extract_certified(num_inputs, outputs, model, num_queries);
-        // Re-walk with exact `(AppliedId -> WireId)` memoization:
-        let n_classes = self.classes.len();
-        let mut best_cost: Vec<u64> = vec![u64::MAX / 4; n_classes];
-        let mut best_node: Vec<Option<SlottedEnode>> = vec![None; n_classes];
-        for _ in 0..n_classes + 1 {
-            let mut updated = false;
-            for cid in 0..n_classes {
-                if self.uf[cid].parent != cid as ClassId {
-                    continue;
-                }
-                for node in &self.classes[cid].nodes {
-                    let cost = match node {
-                        SlottedEnode::Slot(_) => 0,
-                        SlottedEnode::Const(_) => model.optic_linear_wiring_cost,
-                        SlottedEnode::Scale(_, a) => model.optic_linear_wiring_cost.saturating_add(best_cost[self.find(a).class as usize]),
-                        SlottedEnode::Add(a, b) | SlottedEnode::Sub(a, b) => model
-                            .optic_linear_wiring_cost
-                            .saturating_add(best_cost[self.find(a).class as usize])
-                            .saturating_add(best_cost[self.find(b).class as usize]),
-                        SlottedEnode::Mul(a, b) => model
-                            .optic_bilinear_cost
-                            .saturating_add(best_cost[self.find(a).class as usize])
-                            .saturating_add(best_cost[self.find(b).class as usize]),
-                        SlottedEnode::GammaMux { sel, when_false, when_true } => (model.optic_bilinear_cost
-                            + 2 * model.optic_linear_wiring_cost)
-                            .saturating_add(best_cost[self.find(sel).class as usize])
-                            .saturating_add(best_cost[self.find(when_false).class as usize])
-                            .saturating_add(best_cost[self.find(when_true).class as usize]),
-                        SlottedEnode::LutQuery { table_len, active_m, idx, .. } => model
-                            .select_lookup_backend(*table_len, *active_m, num_queries)
-                            .1
-                            .saturating_add(best_cost[self.find(idx).class as usize]),
-                    };
-                    if cost < best_cost[cid] {
-                        best_cost[cid] = cost;
-                        best_node[cid] = Some(node.clone());
-                        updated = true;
-                    }
-                }
-            }
-            if !updated {
-                break;
-            }
-        }
-        let mut b = Builder::new();
-        let in_wires: Vec<WireId> = (0..cert.num_inputs).map(|_| b.input(Sort::Field)).collect();
-        let mut memo_wire: HashMap<AppliedId, WireId> = HashMap::new();
-        let neg_one = Fp::ZERO - Fp::ONE;
-
-        fn build_wire(
-            g: &SlottedEGraph,
-            app: &AppliedId,
-            best_node: &[Option<SlottedEnode>],
-            in_wires: &[WireId],
-            neg_one: Fp,
-            memo: &mut HashMap<AppliedId, WireId>,
-            b: &mut Builder,
-        ) -> WireId {
-            let f = g.find(app);
-            if let Some(&w) = memo.get(&f) {
-                return w;
-            }
-            let w = match best_node[f.class as usize].clone().expect("best node") {
-                SlottedEnode::Slot(s) => in_wires[f.args[s as usize] as usize],
-                SlottedEnode::Const(c) => b.constant(Fp::new(c)),
-                SlottedEnode::Scale(c, a) => {
-                    let wa = build_wire(g, &inst_app(&a, &f.args), best_node, in_wires, neg_one, memo, b);
-                    b.scale(Fp::new(c), wa)
-                }
-                SlottedEnode::Add(x, y) => {
-                    let wx = build_wire(g, &inst_app(&x, &f.args), best_node, in_wires, neg_one, memo, b);
-                    let wy = build_wire(g, &inst_app(&y, &f.args), best_node, in_wires, neg_one, memo, b);
-                    b.add(wx, wy)
-                }
-                SlottedEnode::Sub(x, y) => {
-                    let wx = build_wire(g, &inst_app(&x, &f.args), best_node, in_wires, neg_one, memo, b);
-                    let wy = build_wire(g, &inst_app(&y, &f.args), best_node, in_wires, neg_one, memo, b);
-                    let ny = b.scale(neg_one, wy);
-                    b.add(wx, ny)
-                }
-                SlottedEnode::Mul(x, y) => {
-                    let wx = build_wire(g, &inst_app(&x, &f.args), best_node, in_wires, neg_one, memo, b);
-                    let wy = build_wire(g, &inst_app(&y, &f.args), best_node, in_wires, neg_one, memo, b);
-                    b.mul(wx, wy)
-                }
-                SlottedEnode::GammaMux { sel, when_false, when_true } => {
-                    let ws = build_wire(g, &inst_app(&sel, &f.args), best_node, in_wires, neg_one, memo, b);
-                    let wf = build_wire(g, &inst_app(&when_false, &f.args), best_node, in_wires, neg_one, memo, b);
-                    let wt = build_wire(g, &inst_app(&when_true, &f.args), best_node, in_wires, neg_one, memo, b);
-                    let nwf = b.scale(neg_one, wf);
-                    let diff = b.add(wt, nwf);
-                    let prod = b.mul(ws, diff);
-                    b.add(prod, wf)
-                }
-                SlottedEnode::LutQuery { idx, .. } => {
-                    build_wire(g, &inst_app(&idx, &f.args), best_node, in_wires, neg_one, memo, b)
-                }
-            };
-            memo.insert(f, w);
-            w
-        }
-
-        for o in outputs {
-            let wo = build_wire(self, o, &best_node, &in_wires, neg_one, &mut memo_wire, &mut b);
-            b.output(wo);
-        }
-        b.finish().prune().expect("extracted hypergraph is functional")
-    }
-}
-
 // ============================================================================
 // Canonical RFC 8949 §4.2 Deterministic CBOR (`dCBOR`) Codec for `EqSatCert`
 // ============================================================================
@@ -1531,8 +1416,9 @@ mod tests {
         assert_eq!(cert.extracted_nodes.len(), 1);
         assert_eq!(cert.extracted_nodes[0].op, SlottedEnode::Slot(0));
 
-        // Extract `OpenHypergraph` and verify 0 edges!
-        let hg = eg.extract_hypergraph(2, &[mux], &model, 64);
+        // The extracted term is the input `x`; its circuit is the Lean `extractNet` of it
+        // (`Dsig.Hypergraph.egraphNets`), which has no edges.
+        let hg = crate::model_circuit("egraph_mux_live_arm").unwrap();
         assert_eq!(hg.num_edges(), 0);
         assert_eq!(hg.eval(&[Fp::new(42), Fp::new(777)]).unwrap(), vec![Fp::new(42)]);
 
@@ -1610,10 +1496,19 @@ mod tests {
         let z = eg2.add_enode(SlottedEnode::Const(0));
         let expr = eg2.add_enode(SlottedEnode::Add(a, z));
         let model = CostModel::default();
-        let src_hg = eg2.extract_hypergraph(1, std::slice::from_ref(&expr), &model, 16);
-        assert!(src_hg.num_edges() > 0);
+        let ops = |c: &EqSatCert| c.extracted_nodes.iter().map(|n| n.op.clone()).collect::<Vec<_>>();
+        let src = eg2.extract_certified(1, std::slice::from_ref(&expr), &model, 16);
+        // Before saturation the extracted term is `Add(x, Const 0)`; its pinned circuit
+        // (`extractNet 1 [x + 0]`) has the constant and the addition.
+        let (x0, c0) = (AppliedId { class: 0, args: vec![0] }, AppliedId { class: 1, args: vec![] });
+        assert_eq!(ops(&src), vec![SlottedEnode::Slot(0), SlottedEnode::Const(0), SlottedEnode::Add(x0, c0)]);
+        let src_hg = crate::model_circuit("egraph_add_zero_src").unwrap();
+        assert_eq!(src_hg.num_edges(), 2);
+        assert_eq!(src_hg.eval(&[Fp::new(11)]).unwrap(), vec![Fp::new(11)]);
         eg2.saturate(4);
-        let dst_hg = eg2.extract_hypergraph(1, std::slice::from_ref(&expr), &model, 16);
+        let dst = eg2.extract_certified(1, std::slice::from_ref(&expr), &model, 16);
+        assert_eq!(ops(&dst), vec![SlottedEnode::Slot(0)]);
+        let dst_hg = crate::model_circuit("egraph_add_zero_dst").unwrap();
         assert_eq!(dst_hg.num_edges(), 0);
     }
 }
