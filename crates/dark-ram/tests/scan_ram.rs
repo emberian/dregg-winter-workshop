@@ -1,5 +1,6 @@
 use dark_ram::cluster::Cluster;
 use dark_ram::scan::{RamError, ScanConfig};
+use dark_ram::RamBackend;
 
 fn mix(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
