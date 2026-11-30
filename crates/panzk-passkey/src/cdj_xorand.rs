@@ -23,8 +23,10 @@ fn load(gz: &[u8], pin: &str) -> Circuit {
 /// The circuit for a clientDataJSON of `len` bytes, if one was emitted.
 pub fn circuit(len: usize) -> Option<&'static Circuit> {
     static C132: OnceLock<Circuit> = OnceLock::new();
+    static C241: OnceLock<Circuit> = OnceLock::new();
     match len {
         132 => Some(C132.get_or_init(|| load(include_bytes!("../artifacts/cdj_132.xorand.gz"), include_str!("../artifacts/cdj_132.xorand.pin")))),
+        241 => Some(C241.get_or_init(|| load(include_bytes!("../artifacts/cdj_241.xorand.gz"), include_str!("../artifacts/cdj_241.xorand.pin")))),
         _ => None,
     }
 }
