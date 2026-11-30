@@ -30,8 +30,9 @@ the verifier outside the circuit.
   the value `c[j]` read before the step.
 * `sb` (`2^14` rows, row `256 i + x`): `c[x]` before and after step `i`.
 
-The Keccak-f relation between `kin.bit` and `kout.bit` is the `keccak24` call; it is not part of
-`Sat`.
+In this base descriptor the Keccak-f relation between `kin.bit` and `kout.bit` is the `keccak24`
+call, which is not part of `Sat`. The pinned descriptor is `mlDsa65DescriptorK`
+(`Dsig.Emit.MlDsa.KeccakF`), which adds the permutations as tables and drops the call.
 -/
 namespace Dsig.Emit.MlDsa
 

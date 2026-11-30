@@ -56,9 +56,9 @@ fn tooth_forged_signature_on_unsigned_message_is_rejected() {
     assert_eq!(c.violations(&a), ["bus/kf_wout"], "only the Keccak tables refuse the forgery");
 
     // Two readings of `c_tilde`: the claimed output `kout[6]` that the circuit compares and
-    // SampleInBall reads, and `ctildeOf` of `mlDsa65_sound_witness`, the first 48 bytes of
-    // Keccak-f of the committed `kin[6]`. They agree under `hkeccak` and differ here; FIPS 204
-    // rejects the signature under either.
+    // SampleInBall reads, and `ctildeOf` of `mlDsa65K_sound_witness`, the first 48 bytes of
+    // Keccak-f of the committed `kin[6]`. `Sat` forces them to agree; here they differ, and FIPS
+    // 204 rejects the signature under either.
     let kin = a.fill("kin");
     let mut kin6: State = [0u64; 25];
     for i in 0..1600 {
