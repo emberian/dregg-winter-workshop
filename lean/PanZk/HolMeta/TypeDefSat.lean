@@ -26,7 +26,7 @@ theorem rTy_erase (pred : Term) :
 
 /-- A type definition's predicate is inhabited at every type instance. -/
 def TdefInh (M : Model) : DefTag → Prop
-  | .tdef _ _ _ _ pred =>
+  | .tdef _ _ _ _ pred _ _ _ =>
     ∀ (σ : String → HolType)
       (w : Wt [] (tmTySubst σ (eraseTm pred))
         (tySubst σ (arrowAt 0 (firstArg (eraseTm pred).typeOf) (boolAt 0)))),
@@ -53,8 +53,9 @@ theorem sat_cdef (B : DBase) (V : NeVar) {name : OTName} {rhs : Term} (hwf : Cde
 
 theorem sat_tdef (B : DBase) (V : NeVar) {name absN repN : OTName} {vs : List String}
     {pred : Term} (hwf : TdefWF pred vs) (hdok : DOk (eraseTm pred))
-    (hinh : TdefInh (tdModel B V) (.tdef name absN repN vs pred)) :
-    Sat (defSeqs (.tdef name absN repN vs pred)) (tdModel B V) := by
+    {wit : Term} {waxs : List Ax} {wdefs : List DefTag}
+    (hinh : TdefInh (tdModel B V) (.tdef name absN repN vs pred wit waxs wdefs)) :
+    Sat (defSeqs (.tdef name absN repN vs pred wit waxs wdefs)) (tdModel B V) := by
   obtain ⟨hcl, ⟨wp⟩, hv, hvars⟩ := hwf
   have hp : eraseTm (eraseTm pred) = eraseTm pred := eraseTm_idem pred
   simp only [defSeqs, rTy_erase]

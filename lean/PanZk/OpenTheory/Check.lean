@@ -154,7 +154,10 @@ structure Ax where
 
 inductive DefTag where
   | cdef (name : OTName) (rhs : Term)
-  | tdef (name abs rep : OTName) (vars : List String) (pred : Term)
+  /-- A type definition, with the existence theorem it was made from: the
+  witness, and the axioms and definitions that theorem recorded. -/
+  | tdef (name abs rep : OTName) (vars : List String) (pred : Term) (wit : Term)
+      (waxs : List Ax) (wdefs : List DefTag)
 
 structure Thm where
   hyps : List Term
@@ -537,7 +540,7 @@ def mergeAxs (a b : List Ax) : List Ax :=
 
 def defEq : DefTag → DefTag → Bool
   | .cdef n r, .cdef n' r' => n == n' && r.id == r'.id
-  | .tdef n a r vs p, .tdef n' a' r' vs' p' =>
+  | .tdef n a r vs p _ _ _, .tdef n' a' r' vs' p' _ _ _ =>
       n == n' && a == a' && r == r' && vs == vs' && p.id == p'.id
   | _, _ => false
 
@@ -722,7 +725,7 @@ def ruleDefineTypeOp (name absN repN : OTName) (tyvars : List String) (th : Thm)
   let aVar ← mkFvar aName aTy
   let lhs ← mkAbsVar aName aTy (← mkApp absTm (← mkApp repTm aVar))
   let rhs ← mkAbsVar aName aTy aVar
-  let dtag : DefTag := .tdef name absN repN tyvars p
+  let dtag : DefTag := .tdef name absN repN tyvars p witness th.axioms th.defs
   let defs := mergeDefs th.defs [dtag]
   let absRep ← mkThm [] (← mkEq lhs rhs) th.axioms defs
   let rVar ← mkFvar rName rTy
