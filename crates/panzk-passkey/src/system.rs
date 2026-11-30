@@ -62,15 +62,25 @@ pub const CALL_SHA_MSG: usize = 1;
 pub const CALL_SHA_KEY: usize = 2;
 pub const CALL_P256: usize = 3;
 pub const CALL_JSON: usize = 4;
-const MSG_LEN: usize = AUTH_DATA_LEN + 32;
-const KEY_LEN: usize = COSE_KEY_LEN + 32;
+pub const MSG_LEN: usize = AUTH_DATA_LEN + 32;
+pub const KEY_LEN: usize = COSE_KEY_LEN + 32;
 /// `es256Template`'s constant bytes: `(offset, byte)`.
-const COSE_CONSTANTS: [(usize, u8); 13] = [
+pub const COSE_CONSTANTS: [(usize, u8); 13] = [
     (0, 0xA5), (1, 0x01), (2, 0x02), (3, 0x03), (4, 0x26), (5, 0x20), (6, 0x01), (7, 0x21), (8, 0x58), (9, 0x20),
     (42, 0x22), (43, 0x58), (44, 0x20),
 ];
-const COSE_X: usize = 10;
-const COSE_Y: usize = 45;
+pub const COSE_X: usize = 10;
+pub const COSE_Y: usize = 45;
+
+/// The public words of the program's input state for `stmt`: `(variable, value)`.
+pub fn public_words(sched: &Schedule, stmt: &Statement) -> Vec<(usize, u64)> {
+    let v = sched.vars;
+    let mut out = vec![(v.base, stmt.base), (v.stored, stmt.stored_sign_count as u64), (v.require_uv, stmt.require_uv as u64), (v.result, 0)];
+    out.extend(le_words(&stmt.rp_id_hash(), 4).into_iter().enumerate().map(|(i, w)| (v.rp_id_hash + i, w)));
+    out.extend(le_words(&stmt.key_commitment, 4).into_iter().enumerate().map(|(i, w)| (v.key_commitment + i, w)));
+    out.extend(le_words(&stmt.prefix(), sched.shape.pw).into_iter().enumerate().map(|(i, w)| (v.prefix + i, w)));
+    out
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PasskeyError {
@@ -298,12 +308,7 @@ impl System {
 
     /// The public words of the program's input state: `(variable, value)`.
     pub fn public_words(&self, stmt: &Statement) -> Vec<(usize, u64)> {
-        let v = self.sched.vars;
-        let mut out = vec![(v.base, stmt.base), (v.stored, stmt.stored_sign_count as u64), (v.require_uv, stmt.require_uv as u64), (v.result, 0)];
-        out.extend(le_words(&stmt.rp_id_hash(), 4).into_iter().enumerate().map(|(i, w)| (v.rp_id_hash + i, w)));
-        out.extend(le_words(&stmt.key_commitment, 4).into_iter().enumerate().map(|(i, w)| (v.key_commitment + i, w)));
-        out.extend(le_words(&stmt.prefix(), self.sched.shape.pw).into_iter().enumerate().map(|(i, w)| (v.prefix + i, w)));
-        out
+        public_words(&self.sched, stmt)
     }
 
     /// The load event whose response variable is `var`.

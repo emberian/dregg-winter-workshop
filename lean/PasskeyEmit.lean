@@ -1,6 +1,7 @@
 import PanZk.Passkey.Program
 import PanZk.Zkvm.BinaryCircuit
 import PanZk.Compile.Recognize
+import PanZk.Zkvm.GatesXorAnd
 
 open PanZk.Compile PanZk.Zkvm PanZk.Zkvm.BinaryCircuit PanZk.Passkey
 open Dsig.Compiler.RegionDescriptor
@@ -10,6 +11,8 @@ open Dsig.Compiler.RegionDescriptor
 
 * `panzk-passkey-emit gates CDJLEN PREFIXLEN`: the binary gate table of the externalized program,
   in the format of `panzk-zkvm-emit gates` (`gates N inputs I outputs O`, then one row per gate).
+* `panzk-passkey-emit xorand CDJLEN PREFIXLEN`: the same table lowered to XOR-AND rows
+  (`GatesXorAnd.lower`), for VOLE-in-the-head.
 * `panzk-passkey-emit schedule CDJLEN PREFIXLEN`: the memory schedule the prover's wiring needs,
   read off the program's plan (`Shape.plan`) with the variable numbering of `lower`:
 
@@ -29,6 +32,13 @@ def bitStr (b : Bool) : String := if b then "1" else "0"
 /-- A gate row as `panzk-zkvm-emit gates` prints it. -/
 def renderRow (g : GateRow) : String :=
   s!"{bitStr g.live} {bitStr g.c0} {bitStr g.c1x} {bitStr g.c1y} {bitStr g.c2} {g.opx} {g.opy}"
+
+/-- The gate table lowered to XOR-AND rows over the same wires (`GatesXorAnd.lower`), the form
+`binary_compile_sound_xorand` speaks about and VOLE-in-the-head checks. -/
+def PanZk.Passkey.Shape.xorAndTable (sh : Shape) : String :=
+  let L : Layout := sh.layout 0
+  let gs := regionGatesBit (fragRegion L (externalize sh.program))
+  PanZk.Zkvm.XorAnd.renderCircuit (PanZk.Zkvm.GatesXorAnd.lower (rows gs) (64 * nPorts L))
 
 def PanZk.Passkey.Shape.gateTable (sh : Shape) : String :=
   let L : Layout := sh.layout 0
@@ -64,6 +74,7 @@ def main (args : List String) : IO UInt32 := do
     | some sh =>
       match mode with
       | "gates" => IO.print sh.gateTable; return 0
+      | "xorand" => IO.print sh.xorAndTable; return 0
       | "schedule" => IO.print sh.schedule; return 0
       | _ => IO.eprintln s!"unknown mode {mode}"; return 2
   | ["check", mode, a, b, path] =>
@@ -72,10 +83,11 @@ def main (args : List String) : IO UInt32 := do
     | some sh =>
       let text ← match mode with
         | "gates" => pure sh.gateTable
+        | "xorand" => pure sh.xorAndTable
         | "schedule" => pure sh.schedule
         | _ => IO.eprintln s!"unknown mode {mode}"; return 2
       if (← IO.FS.readFile path) == text then IO.println s!"OK {path}"; return 0
       else IO.eprintln s!"DIFFERS {path}"; return 1
   | _ =>
-    IO.eprintln "usage: panzk-passkey-emit (gates | schedule) CDJLEN PREFIXLEN | panzk-passkey-emit check (gates | schedule) CDJLEN PREFIXLEN FILE"
+    IO.eprintln "usage: panzk-passkey-emit (gates | xorand | schedule) CDJLEN PREFIXLEN | panzk-passkey-emit check (gates | xorand | schedule) CDJLEN PREFIXLEN FILE"
     return 2
