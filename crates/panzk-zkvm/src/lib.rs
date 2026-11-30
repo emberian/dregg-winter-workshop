@@ -57,13 +57,14 @@ use dsig_realcrypto::sha256::{CompressionTrace, H0, hash_trace, pad};
 use dsig_realcrypto::sha256_circuit::{FIN_ROW, Sha256Circuit, TABLE as SHA_TABLE};
 use dsig_spine::circuit::{CircuitCo, CircuitProof, CircuitTable, Wire};
 use dsig_spine::piop::{PiopMap, PiopProver, PiopSpineProof, PiopVerifier};
-use dsig_spine::twist::{self, TwistCo};
+use dsig_spine::twist::{self, TwistCo, TwistZkCo};
 use dsig_spine::wiring::{Wiring, WiringProof};
 use dsig_spine::{Layout, SpineOpening, SpineProver, SpineVerifier};
 use dsig_twist::{ColumnId, Cycle, Init, TwistProof, TwistWitness};
 use panzk_xorand::{Circuit as XorAndCircuit, XorAndCo, XorAndProof};
 
 pub mod program;
+pub mod zk;
 
 use program::*;
 
@@ -177,6 +178,36 @@ enum Sha {
     XorAnd(XorAndCircuit),
 }
 
+/// The memory argument: plain, or in zero knowledge with a blinding half per column.
+enum Ram {
+    Plain(TwistCo),
+    Zk(TwistZkCo),
+}
+
+impl Ram {
+    fn params(&self) -> &dsig_twist::TwistParams {
+        match self {
+            Ram::Plain(co) => &co.params,
+            Ram::Zk(co) => &co.params,
+        }
+    }
+
+    fn init(&self) -> &Init {
+        match self {
+            Ram::Plain(co) => &co.init,
+            Ram::Zk(co) => &co.init,
+        }
+    }
+
+    /// Table position of a trace bit (the `b = 0` half in zero knowledge).
+    fn position(&self, layout: &Layout, column: ColumnId, cycle: usize, bit: usize) -> usize {
+        match self {
+            Ram::Plain(co) => co.position(layout, column, cycle, bit),
+            Ram::Zk(co) => co.position(layout, column, cycle, bit, false),
+        }
+    }
+}
+
 /// Everything fixed by the program: its shape, the gate table, the SHA-256 coprocessors, the
 /// layout.
 pub struct System {
@@ -187,7 +218,10 @@ pub struct System {
     lowered: Option<XorAndCircuit>,
     sha: Sha,
     layout: Layout,
-    ram: TwistCo,
+    ram: Ram,
+    /// Whether this is the zero-knowledge system ([`zk`]): XOR-AND rows, Twist and the wiring
+    /// on the hiding spine.
+    zk: bool,
 }
 
 /// The proof of the program's gates.
@@ -316,6 +350,10 @@ impl System {
     /// The system of a gate table emitted by `panzk-zkvm-emit gates` for `shape`. Under
     /// [`Backend::XorAnd`], `lowered` is the same table as `panzk-zkvm-emit xorand` prints it.
     pub fn new(shape: Shape, gates: &str, backend: Backend, lowered: Option<&str>) -> Result<Self, SliceError> {
+        Self::build(shape, gates, backend, lowered, false)
+    }
+
+    fn build(shape: Shape, gates: &str, backend: Backend, lowered: Option<&str>, zk: bool) -> Result<Self, SliceError> {
         let err = |e: String| SliceError::Artifact(e);
         let circuit = CircuitTable::parse(gates).map_err(|e| err(format!("{e:?}")))?;
         if circuit.inputs() != 64 * shape.io_words() || circuit.outputs() != 64 * shape.io_words() {
@@ -359,17 +397,36 @@ impl System {
             }
         };
         let params = twist::params(shape.log_cells(), shape.log_cycles()).map_err(|e| err(format!("{e:?}")))?;
-        let ram_names: Vec<(String, usize)> = twist::segments(&params).iter().map(|(s, v)| (format!("ram/{s}"), *v)).collect();
-        let prog_vars = lowered.as_ref().map_or(circuit.segment_vars(), XorAndCircuit::segment_vars);
+        let ram_segments = if zk { twist::zk_segments(&params) } else { twist::segments(&params) };
+        let ram_names: Vec<(String, usize)> = ram_segments.iter().map(|(s, v)| (format!("ram/{s}"), *v)).collect();
+        let xorand_vars = |c: &XorAndCircuit| if zk { panzk_xorand::zk::XorAndZkCo::segment_vars(c) } else { c.segment_vars() };
+        let prog_vars = lowered.as_ref().map_or(circuit.segment_vars(), xorand_vars);
         let mut specs = vec![("prog", prog_vars)];
         match &sha {
             Sha::Fp(maps) => maps.iter().for_each(|m| specs.extend(m.segments())),
-            Sha::XorAnd(c) => specs.extend(names.iter().map(|n| (n.as_str(), c.segment_vars()))),
+            Sha::XorAnd(c) => specs.extend(names.iter().map(|n| (n.as_str(), xorand_vars(c)))),
         }
         specs.extend(ram_names.iter().map(|(n, v)| (n.as_str(), *v)));
         let layout = Layout::new(&specs).map_err(|e| err(format!("{e:?}")))?;
-        let ram = TwistCo::new(&layout, "ram", params, Init::Zero).map_err(|e| err(format!("{e:?}")))?;
-        Ok(Self { shape, circuit, lowered, sha, layout, ram })
+        let ram = if zk {
+            Ram::Zk(TwistZkCo::new(&layout, "ram", params, Init::Zero).map_err(|e| err(format!("{e:?}")))?)
+        } else {
+            Ram::Plain(TwistCo::new(&layout, "ram", params, Init::Zero).map_err(|e| err(format!("{e:?}")))?)
+        };
+        Ok(Self { shape, circuit, lowered, sha, layout, ram, zk })
+    }
+
+    /// Table position of index `i` of the segment `name`.
+    fn seg_position(&self, name: &str, i: usize) -> usize {
+        self.layout.position(self.layout.id(name).expect("a segment of the layout"), i)
+    }
+
+    /// The plain-spine coprocessors refuse a zero-knowledge system, and the other way round.
+    fn plain_only(&self) -> Result<(), SliceError> {
+        match self.zk {
+            false => Ok(()),
+            true => Err(SliceError::Prove("a zero-knowledge system is proved by zk::prove".into())),
+        }
     }
 
     pub fn backend(&self) -> Backend {
@@ -408,10 +465,14 @@ impl System {
         self.lowered.as_ref().map(|c| XorAndCo::new(&self.layout, "prog", c).expect("the layout has the circuit's segment"))
     }
 
-    /// Table position of the program's wire `wire` (gate `wire`'s output).
+    /// Table position of the program's wire `wire` (gate `wire`'s output). Under XOR-AND rows,
+    /// wire `i` is segment index `i` in both the plain and the zero-knowledge layout.
     fn prog_wire(&self, wire: usize) -> usize {
-        match self.prog_xorand() {
-            Some(co) => co.position(&self.layout, wire),
+        match &self.lowered {
+            Some(c) => {
+                assert!(wire < c.wires(), "a wire of the program");
+                self.seg_position("prog", wire)
+            }
             None => self.prog().position(&self.layout, Wire::O, wire),
         }
     }
@@ -430,6 +491,11 @@ impl System {
         self.ram.position(&self.layout, column, cycle, bit)
     }
 
+    /// Table position of wire `wire` of block `block`'s SHA-256 circuit (XOR-AND backend).
+    fn sha_wire(&self, block: usize, wire: usize) -> usize {
+        self.seg_position(&format!("sha{block}"), wire)
+    }
+
     fn sha_bit(&self, block: usize, column: &str, bit: usize, row: usize) -> usize {
         match &self.sha {
             Sha::Fp(maps) => maps[block].position(&self.layout, SHA_TABLE, column, bit, row).expect("sha column"),
@@ -439,26 +505,26 @@ impl System {
 
     /// Bit `j` of message word `W_t` (`t < 16`) of block `block`.
     fn sha_w(&self, block: usize, t: usize, j: usize) -> usize {
-        match self.sha_co(block) {
-            None => self.sha_bit(block, &format!("w{j}"), 0, t),
-            Some(co) => co.position(&self.layout, panzk_xorand::sha256_block_wire(t, j)),
+        match &self.sha {
+            Sha::Fp(_) => self.sha_bit(block, &format!("w{j}"), 0, t),
+            Sha::XorAnd(_) => self.sha_wire(block, panzk_xorand::sha256_block_wire(t, j)),
         }
     }
 
     /// Bit `j` of word `i` of the `H_in` of block `block`; for [`Backend::Fp`] only after the first
     /// block, whose `H_in` is a public input of the descriptor.
     fn sha_hin(&self, block: usize, i: usize, j: usize) -> usize {
-        match self.sha_co(block) {
-            None => self.sha_bit(block, &format!("hin{i}"), j, FIN_ROW),
-            Some(co) => co.position(&self.layout, panzk_xorand::sha256_hin_wire(i, j)),
+        match &self.sha {
+            Sha::Fp(_) => self.sha_bit(block, &format!("hin{i}"), j, FIN_ROW),
+            Sha::XorAnd(_) => self.sha_wire(block, panzk_xorand::sha256_hin_wire(i, j)),
         }
     }
 
     /// Bit `j` of word `i` of the `H_out` of block `block`.
     fn sha_hout(&self, block: usize, i: usize, j: usize) -> usize {
-        match (&self.sha, self.sha_co(block)) {
-            (Sha::XorAnd(c), Some(co)) => co.position(&self.layout, c.output_wire(32 * i + j).expect("output wire")),
-            _ => self.sha_bit(block, &format!("hout{i}"), j, FIN_ROW),
+        match &self.sha {
+            Sha::XorAnd(c) => self.sha_wire(block, c.output_wire(32 * i + j).expect("output wire")),
+            Sha::Fp(_) => self.sha_bit(block, &format!("hout{i}"), j, FIN_ROW),
         }
     }
 
@@ -543,7 +609,7 @@ impl System {
                     }
                 }
             }
-            for i in 0..8 {
+            for (i, &h0) in H0.iter().enumerate() {
                 let hout = format!("hout{i}");
                 let hin = format!("hin{i}");
                 for j in 0..32 {
@@ -563,7 +629,7 @@ impl System {
                     } else if !fp {
                         // The first block starts from the FIPS 180-4 initial value (for `F_p`, a
                         // public input of the descriptor).
-                        w.fix(self.sha_hin(0, i, j), (H0[i] >> j) & 1 == 1);
+                        w.fix(self.sha_hin(0, i, j), (h0 >> j) & 1 == 1);
                     }
                     if b + 1 == sh.blocks() {
                         // The digest, big-endian words, is what the call's cycles write.
@@ -597,7 +663,7 @@ impl System {
             mem[cell] = wv;
             cycles.push(Cycle { ra: cell as u32, wa: cell as u32, wv });
         }
-        TwistWitness::execute(&self.ram.params, &self.ram.init, &cycles).map(|(w, _)| w).map_err(|e| SliceError::Prove(format!("{e:?}")))
+        TwistWitness::execute(self.ram.params(), self.ram.init(), &cycles).map(|(w, _)| w).map_err(|e| SliceError::Prove(format!("{e:?}")))
     }
 
     /// The program's input state on a run: the statement's words, zeros, the responses as
@@ -645,6 +711,7 @@ impl System {
     /// [`System::table_from`] with the compressions given, one per block, honest or not.
     pub fn table_with(&self, trace: &TwistWitness, wires: &[bool], compressions: &[CompressionTrace]) -> Result<Vec<u64>, SliceError> {
         let fail = |e: String| SliceError::Prove(e);
+        self.plain_only()?;
         if compressions.len() != self.shape.blocks() {
             return Err(fail("one compression per block".into()));
         }
@@ -670,7 +737,8 @@ impl System {
                 }
             }
         }
-        self.ram.fill(&self.layout, trace, &mut words).map_err(|e| fail(format!("{e:?}")))?;
+        let Ram::Plain(ram) = &self.ram else { return Err(fail("plain system".into())) };
+        ram.fill(&self.layout, trace, &mut words).map_err(|e| fail(format!("{e:?}")))?;
         Ok(words)
     }
 
@@ -760,6 +828,8 @@ impl System {
         seed: [u8; 32],
     ) -> Result<(SliceProof, Timings), SliceError> {
         let fail = |e: String| SliceError::Prove(e);
+        self.plain_only()?;
+        let Ram::Plain(ram_co) = &self.ram else { return Err(fail("plain system".into())) };
         if !stmt.base.is_multiple_of(8 * self.shape.cells() as u64) {
             return Err(fail("base is not a multiple of the memory size".into()));
         }
@@ -805,7 +875,7 @@ impl System {
         }
         lap(&mut times.sha);
         let ram = match checks.ram {
-            true => Some(p.run(&self.ram, &mut rng, &mut t).map_err(|e| fail(format!("ram: {e:?}")))?),
+            true => Some(p.run(ram_co, &mut rng, &mut t).map_err(|e| fail(format!("ram: {e:?}")))?),
             false => None,
         };
         lap(&mut times.ram);
@@ -826,6 +896,9 @@ impl System {
         if !stmt.base.is_multiple_of(8 * self.shape.cells() as u64) {
             return Err(SliceError::Rejected { coprocessor: "statement", reason: "base is not a multiple of the memory size".into() });
         }
+        let Ram::Plain(ram_co) = &self.ram else {
+            return Err(SliceError::Rejected { coprocessor: "statement", reason: "a zero-knowledge system is verified by zk::verify".into() });
+        };
         let rejected = |coprocessor: &'static str| move |reason: String| SliceError::Rejected { coprocessor, reason };
         let mut t = BinTranscript::new(PROTOCOL);
         let mut v = SpineVerifier::new(self.layout.clone(), &proof.opening.commitment, TARGET, &statement_bytes(stmt), &mut t)
@@ -857,7 +930,7 @@ impl System {
             }
         }
         match (checks.ram, &proof.ram) {
-            (true, Some(ram)) => v.run(&self.ram, ram, &mut t).map_err(|e| rejected("ram")(format!("{e:?}")))?,
+            (true, Some(ram)) => v.run(ram_co, ram, &mut t).map_err(|e| rejected("ram")(format!("{e:?}")))?,
             (false, None) => {}
             _ => return Err(SliceError::Rejected { coprocessor: "ram", reason: "proof presence".into() }),
         }
