@@ -40,8 +40,8 @@ domain.
    builds the KKH line on a smooth subgroup of `Fp`: at `s = 16` every one of the 12870 subsets
    gives a line point within distance `1/2` of a rate-`7/16` code, while `u1` agrees with no
    codeword there, so all `(3^8+1)/2 = 3281` distinct challenges are exceptional (checked, no
-   collision mod `p`). At `s = 32` the count over `C` is `(3^16+1)/2 ~ 2^24.4`; its count in `Fp` is the
-   pending box run of section 4.
+   collision mod `p`). At `s = 32` (`near_capacity_line_at_order_32`, build box) the count in `Fp` is
+   exactly `(3^16+1)/2 = 21523361 ~ 2^24.36`, again with no collision.
    At our budget this bites only at `s = 64` (`~2^49.7` if the sums stay distinct mod `p`, which
    is not checked). So the literal "unlocks `1 - R - eps`" is false in our field; the window it
    refutes (gap `1/s`) is not one any proposal would ship.
@@ -51,17 +51,20 @@ domain.
    where `sqrt(rho) - rho > 0.24`, i.e. `rho` in `(0.16, 0.36)`, and there by at most one point. Jeronimo's `C(gamma)` would
    have to be at most about 1.57 at `n = 2^26`, and is not claimed to be.
 3. **The first-order regime is the only proved beyond-Johnson statement that applies, and the
-   checked bound does not fit our shipped codes.** `crates/dsig-whir/tests/first_order_mca.rs`
-   walks all 727 codes the shipped schedules meet: with the largest `eta` that would still beat
-   the shipped agreement, `140 n^2 / eta^4` fits the `2^40.6` slack on at most 32 codes, all of at most
-   `2^8` points in non-hiding unique-decoding rows; no hiding schedule has one; the nearest
-   other code misses by 0.8 bits. The slack is the whole round-by-round room, which the MCA term
-   shares with other terms, so the real boundary is no wider. The DKT26 finite certificates are tighter than the ArkLib closed
-   form; the box sweep in section 4 checks them. Independently, ACFY24 charges the list linearly
-   (`3 l / |E|` per fold variable, 18 of them at `2^25`), which leaves room for `l <= ~2^34.9`;
-   the two DKT26 certificates computed here at `n = 4096`, rate 1/2 (agreements 0.7065 and
-   0.696) give `l/n = 2^7.7` and `2^10.8`, so if `l/n` holds `l ~ 2^33.7..2^36.8` at `n = 2^26`:
-   under that room just past Johnson, over it at agreements that save queries.
+   checked bound does not fit our hiding schedules.** `crates/dsig-whir/tests/first_order_mca.rs`
+   takes every round of every shipped schedule and every code the round meets while folding.
+   At the largest `eta` for which `a1(rho) + eta` is still the shipped agreement, where the
+   round would save nothing, it asks whether `140 n^2 / eta^4` fits the `2^40.6` slack; any
+   saving needs a smaller `eta`, so a miss there is decisive. Of the 155 shipped rounds exactly one
+   fits, the single round of the non-hiding `2^7`-variable plan (`2^8` points, rate 1/2, unique
+   decoding); every other round misses by at least 0.76 bits, and no hiding schedule, which
+   every dsig-piop proof uses, has a fitting round. The slack is the whole room of one round-by-round term,
+   so the real boundary is no wider. The DKT26 finite certificates are tighter than ArkLib's
+   closed form; the box sweep of section 4 checks whether they move the boundary. The list
+   size is not the obstacle: ACFY24 charges `3 l / |E|` per fold variable as its own term,
+   room `l <= ~2^39`, and the two `n = 4096` certificates computed here (rate 1/2, agreements
+   0.7065 and 0.696, `l/n = 2^7.7` and `2^10.8`) extrapolate to `l ~ 2^33.7..2^36.8` at
+   `n = 2^26`, under it.
 4. **The outer Goldilocks code buys nothing here.** Our WHIR already runs over a large prime
    characteristic, so the ring switch adds nothing it lacks. For BinPcs (`GF(2^64)` codes,
    `GF(2^320)` challenges, numerator room `2^56`), Johnson is available in-field (DKT26 Thm 5.12
@@ -73,20 +76,21 @@ domain.
 
 ## 3. What would make a beyond-Johnson regime pay, and what it would cost
 
-- **A larger challenge field.** In `F_{p^6}` (366 bits, room `2^102`) the ArkLib first-order
-  bound fits at `n = 2^26` (about `2^79` at `eta = 0.0345`), and the list terms fit too. The
-  ceiling of the gain is the agreement gap, 6-10% more bits per query, on the ~85% of an
-  opening's bytes that scale with queries, against +20% on the 14% that are extension values:
-  a net of a few percent per opening at most, before re-planning, for a migration of the whole
-  stack's extension field. Not built; this is the costed option.
+- **A larger challenge field.** In `F_{p^6}` (366 bits, room `2^101.5`) the ArkLib first-order
+  bound fits at `n = 2^26` (about `2^78.6` at `eta = 0.0345`), and the list terms fit too. The
+  agreement gap gives 6-10% more bits per query at the shipped rates; extension values are 14%
+  of a Johnson-linear opening and would grow by a fifth. A back-of-envelope net is a few percent
+  per opening, for a migration of the whole stack's extension field. That is an estimate, not a
+  measurement: the decisive experiment is the plan search re-run with a first-order regime and
+  a 366-bit field, compared in bytes with the shipped table. **Open, not run.**
 - **2026/3053 adapted to WHIR.** Out-of-domain samples could replace the `n^2` MCA count by
   `log L`; it would need a round-by-round theorem for WHIR's one-challenge multilinear fold
-  (FTYZ use independent coefficients) and still pays ACFY's linear `l` terms unless Theorem 5.2
-  is replaced too. Open; it only matters on a code that already wins while `l` is charged.
+  (FTYZ use independent coefficients) and its gain over the first-order regime is only in the MCA count, which a larger field also
+  buys. Open; not worth adapting while no hiding round fits.
 
 ## 4. Open
 
-- `near_capacity_line_at_order_32` (box) and the DKT26 certificate sweep over `n = 2^12..2^15`,
+- The DKT26 certificate sweep over `n = 2^12..2^15`,
   rates `1/2..1/128` (box): results to be added here.
 - No Lean statement links the first-order bound to `WhirShipped`; none is needed while no shipped
   code can use it.

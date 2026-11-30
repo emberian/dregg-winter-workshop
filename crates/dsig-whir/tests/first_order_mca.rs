@@ -58,43 +58,53 @@ fn a1_matches_the_papers_values() {
 }
 
 #[test]
-fn first_order_mca_bound_fits_only_codes_of_at_most_256_points() {
-    let (mut codes, mut fits) = (0, 0);
+fn first_order_mca_bound_fits_only_rounds_on_at_most_256_points() {
+    let (mut rounds, mut fits) = (0, 0);
     let mut tightest = f64::INFINITY;
     for p in PLANS {
         let s = Schedule::shipped(p.num_vars, p.zk).unwrap();
         // `1 - delta` is the shipped agreement for these regimes; Chai-Fan queries at
         // `1 - delta/2` and would need its own comparison.
         assert!(matches!(s.config.regime, Regime::UniqueDecoding | Regime::Johnson | Regime::JohnsonLinear), "{p:?}");
-        // The whole round-by-round room; the MCA term shares it with other terms, so the real
-        // budget is smaller and this errs towards fitting.
+        // The whole room of one round-by-round term; a fold term adds `3 l / |E|` to the MCA
+        // error, so the real budget is a little smaller and this errs towards fitting.
         let slack = FIELD_BITS - s.required_rbr_bits;
         for r in &s.rounds {
-            for i in 0..=r.fold_vars {
-                codes += 1;
-                // Code `i` met while folding: dimension `ceil(dim / 2^i)` on `2^(log_domain - i)`
-                // points (as `schedule::codes_mca_bits`), at the round's fixed agreement.
-                let rho = r.dim.div_ceil(1 << i) as f64 / (1u64 << (r.log_domain - i)) as f64;
-                let eta = (1.0 - r.delta) - a1(rho);
-                if eta <= 0.0 {
-                    continue; // no first-order agreement is below the shipped one at all
-                }
-                let log_n = (r.log_domain - i) as f64;
-                let log_bound = 140f64.log2() + 2.0 * log_n - 4.0 * eta.log2();
-                if log_bound <= slack {
-                    fits += 1;
-                    assert!(
-                        !p.zk && log_n <= 8.0,
-                        "{p:?}: a code of 2^{log_n} points at rate {rho:.3e} could save queries: \
-                         bound numerator 2^{log_bound:.1} fits the 2^{slack:.1} the field leaves"
-                    );
-                } else if p.zk || log_n > 8.0 {
-                    tightest = tightest.min(log_bound - slack);
-                }
+            rounds += 1;
+            // A round can charge the bound only if every code it meets while folding satisfies
+            // it: dimension `ceil(dim / 2^i)` on `2^(log_domain - i)` points (as
+            // `schedule::codes_mca_bits`), at the round's fixed agreement `1 - delta`. At the
+            // largest `eta` that is still below that agreement the round saves nothing; any
+            // saving needs a smaller `eta` and a larger bound, so not fitting here is decisive.
+            let worst = (0..=r.fold_vars)
+                .map(|i| {
+                    let rho = r.dim.div_ceil(1 << i) as f64 / (1u64 << (r.log_domain - i)) as f64;
+                    let eta = (1.0 - r.delta) - a1(rho);
+                    if eta <= 0.0 {
+                        return f64::INFINITY; // first order is not below the shipped agreement
+                    }
+                    140f64.log2() + 2.0 * (r.log_domain - i) as f64 - 4.0 * eta.log2()
+                })
+                .fold(f64::NEG_INFINITY, f64::max);
+            if worst <= slack {
+                fits += 1;
+                assert!(
+                    !p.zk && r.log_domain <= 8,
+                    "{p:?}: a round on 2^{} points could charge the first-order bound: \
+                     numerator 2^{worst:.1} within the 2^{slack:.1} the field leaves",
+                    r.log_domain
+                );
+            } else {
+                tightest = tightest.min(worst - slack);
             }
         }
     }
-    println!("{codes} codes, {fits} small non-hiding ones fit; elsewhere the bound is at least {tightest:.1} bits over");
-    assert_eq!(fits, 32, "the boundary this test pins has moved");
-    assert!(tightest > 0.0);
+    println!("{rounds} rounds, {fits} small non-hiding ones fit; every other round is at least {tightest:.2} bits over");
+    assert_eq!(fits, FITTING_ROUNDS, "the boundary this test pins has moved");
+    assert!(tightest >= 0.75, "{tightest}");
 }
+
+/// Rounds of the shipped table (155 in all) on which the checked bound fits: one, the single
+/// round of the non-hiding `2^7`-variable plan (`2^8` points, rate 1/2, fold 5). Every other
+/// round misses by at least 0.76 bits. Pinned so that a moved boundary is noticed.
+const FITTING_ROUNDS: usize = 1;
