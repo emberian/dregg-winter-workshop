@@ -48,14 +48,19 @@ budget and potentials carried across stages:
 
 Findings:
 
-1. **Eight steps never produce a certificate.** It is 0/20 in every cell with n ≥ 64 and C ≥ 100,
-   in every model. At 32 steps the best is 20%. A certificate is reliable only around 512
-   log-domain iterations.
+1. **Eight steps produced no certificate in any instance tested.** It is 0/20 in every cell with
+   n ≥ 64 and C ≥ 100, in every model and at every β. At 32 steps the best is 20%. A certificate
+   is reliable only around 512 log-domain iterations. This holds for this instance family and
+   this extraction (rounded potentials plus a column-min repair). A matching-based extraction
+   was not tried, and it is itself a solver step.
 2. **The 61-bit (+,×) kernel underflows in the regime exactness needs.** Rounding to the exact
    dual needs β·C in the hundreds to thousands, but `exp(−βc)` falls below 2^-60 once
-   β·c > 41.6. At β·C ≥ 640 a whole row of K vanishes in 65–100% of instances. The working
-   fix (log-domain stabilization) costs n² secret `exp`/`log` per iteration in MPC, not "8 int16
-   GEMVs".
+   β·c > 41.6. Every fixed61 failure in the table is a row or column of K that is all zero at
+   60 bits before the first iteration. Re-running the same instances, no scaling became
+   non-finite in 512 iterations. At n ≤ 64 and β·C ≥ 640 that is 13–20 of 20 instances.
+   Subtracting row and column minima first (a round of secret comparisons) removes empty rows but
+   not the precision floor. The working fix, log-domain stabilization, costs n² secret
+   `exp`/`log` per iteration in MPC, not "8 int16 GEMVs".
 3. **Primal rounding fails on degenerate instances even at convergence.** When costs have many ties
    (C small relative to n), the optimal face is not a vertex. The entropic plan converges to the
    face's max-entropy point, and row-argmax gives an optimal permutation in at most 25% of
@@ -66,10 +71,9 @@ Findings:
    tropical mat-vec. That is the same order of work as an auction-algorithm round, and the auction
    algorithm gives exact integer duals directly.
 
-**What would change it:** an instance class with a large integrality gap between the best and
-second-best vertex (gap ≫ log n / β at β·C ≤ 40). Then the fixed kernel suffices and few
-iterations might do. Random integer costs are not that class, and real dispatch costs are not
-either.
+**What would change it:** an instance class with a large gap between the best and second-best
+vertex (gap ≫ log n / β at β·C ≤ 40). Then the fixed kernel suffices and few iterations might do.
+Random integer costs are not that class. Real dispatch cost data was not tested.
 
 **What survives:** "approximate solver + exact certificate" is sound, but only for a certificate
 with slack. See (b) and (c).

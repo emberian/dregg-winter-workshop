@@ -39,9 +39,11 @@ def main(seed, kind):
             r = linprog(-W, A_ub=-D.astype(float), b_ub=-delta * np.ones(nm), A_eq=np.ones((1, S)), b_eq=[1.0],
                         bounds=[(0, None)] * S, method='highs')
             t = time.time() - t0
-            if r.status != 0:
+            if r.status == 2:
                 print(json.dumps(dict(seed=seed, kind=kind, T=T, delta=delta, feasible=False, t_lp=t)), flush=True)
                 continue
+            if r.status != 0:
+                raise RuntimeError(f'welfare LP: {r.message}')
             k, wr, sb = dyadic(D, W, r.x) if delta > 0 else (None, None, None)
             print(json.dumps(dict(seed=seed, kind=kind, T=T, pool=S, delta=delta, t_lp=round(t, 3),
                                   welfare_lp=round(-r.fun, 2), dyadic_k=k, welfare_rounded=wr,
