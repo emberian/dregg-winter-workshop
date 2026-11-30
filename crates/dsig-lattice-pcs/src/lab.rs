@@ -12,7 +12,7 @@
 //!
 //! * [`Ring71`] (`Z_p61[X] / Phi_71`, a field): a false lane identity is a nonzero polynomial of
 //!   degree `2 a - 2` over the field, so one challenge from the weight-34 set errs with probability
-//!   at most `(2a - 2) / |C|`; arity 3 gives `4 / 2^134.56 = 2^-132.6`
+//!   at most `(2a - 2) / |C|`; arity 3 gives `4 / 2^134.564 = 2^-132.564`
 //!   (`Dsig.Crypto.Phi71Field.labrador_fold_error` proves at most `2^-132`). One uniform lane batches the commitment rows:
 //!   error `RANK / p61^70`.
 //! * The norm: `||x u||_inf <= 2 ||x||_1 ||u||_inf = 136 ||u||_inf`, so `z` grows by
@@ -650,12 +650,15 @@ mod tests {
 
     /// An arbitrary vector of 144 slots is not an element. The one-hot `e0` (a 1 in slot 0, the
     /// evaluation at 1) reduces to a nonzero element, the column `crt_reduce(e_0)`, so it hashes as
-    /// that element; but a
-    /// weight-34 challenge `x` with coefficient sum 0 has slot 0 equal to 0, so the slotwise product
+    /// that element. For a weight-34 challenge `x` whose reduced square vanishes at 1 (as for the
+    /// `x` below, whose square has degree at most 66 and coefficient sum 0), the slotwise product
     /// `e0 * x^2` is the zero vector. A commitment entry `e0` would then fold to zero against such
-    /// challenges (about one in 23) while the transcript bound a nonzero element: the Ajtai check
-    /// would accept the zero witness for a commitment that is not its commitment. `Ring71` admits
-    /// only reduced evaluations, so `e0` is refused, and its reduction multiplies correctly.
+    /// challenges while the transcript bound a nonzero element, and the Ajtai check would accept
+    /// the zero witness for a commitment that is not its commitment. Outside this module `Ring71`
+    /// can only be built from reduced evaluations; `from_ntt` refuses `e0`. This test shows the
+    /// algebraic gap and that refusal. It does not exercise the type's privacy, which a child
+    /// module can bypass: what keeps `e0` out of a proof from the outside is the private field and
+    /// the canonical decoding of `from_wire`.
     #[test]
     fn tooth_a_non_canonical_slot_vector_cannot_enter_a_proof() {
         let mut e0 = Ring71Ntt::ZERO;
