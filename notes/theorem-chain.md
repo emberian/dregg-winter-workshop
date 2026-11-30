@@ -53,7 +53,7 @@ given only where it is not dsig-v2. The owner is the workstream that holds the f
 | 28 | P1 | qsag | qsag `ZkHemV2ComposedZkAndCerts.lean:1345` | A simulator for the full Thm V2.Z view: front rounds 1–5, LogUp sumchecks, Merkle and leaf hiding, Stage ≥ 1, the abort/retry of G1–G3, and the programmable-ROM Fiat–Shamir step | open |
 | 29 | P1 | qsag | qsag `ZkHemV2.lean` vs `protocol.rs:758` | The Lean simulators take coins as monomial coefficients, while Rust samples hypercube cells. Prove the Lemma V2.1 bridge, and refine the Lean messages to `pcs.rs::stage0_reduce_with` | open |
 | 30 | P1 | qsag | qsag `ZkHemV2Migration.lean:222` | The docstring said the wire view is simulated independently of `sk`; it is three separate coin bijections | **fixed** `99187b15` (docstring); SECURITY.md split-share hiding and the FS-ZK loss are labelled `[open]` |
-| 31 | P2 | panzk compiler | panzk `lean/lakefile.toml` (dsig `bda0f8a`) | dsig-v2 now has `compileRegionW_sound` (`RegionDescriptor/WordCompile.lean:632`) with the same conclusion `outs = r.eval ins` under `WordBackendOk`. It replaces link 6A directly once panzk moves its pin | open |
+| 31 | P2 | panzk compiler | panzk `lean/lakefile.toml` | Move panzk onto the dsig revision where `compileRegion_sound` wraps the word backend `compileRegionW_sound`, with the descriptor, statement, witness, port map and cost bound moved to the word layout | **fixed** panzk `c5cd307` (pins dsig `7cfcb5e`; `emitted_sound`/`emitted_pan_sound` re-established, plus `_decode` forms). The committed artifacts and the Rust prover move in a later commit |
 
 ## Summary
 
@@ -315,7 +315,7 @@ theorem emitted_pan_sound {name : String} {prog : Pan.Prog} {initial : PanState}
  - Lean: Artifact.lean:587 `tooth_prev_clock`, :608 `tooth_no_wf`; Compile/Tooth.lean:34 `tooth_wrong_final_value_unsat`, :66 `tooth_no_exit_check`.
  - Rust: examples.rs:60 tampered public output, :74 different output, :89 tampered witness bit, :102 changed descriptor fails the pin.
 
-#### 6A. `compileRegion_sound` (dsig-v2 Compile.lean:243, identical at bda0f8a and HEAD)
+#### 6A. `compileRegion_sound` (dsig-v2 Compile.lean:243 at bda0f8a; since 7cfcb5e it is a wrapper of `compileRegionW_sound` at Compile.lean:71, and panzk c5cd307 pins 7cfcb5e)
 
 ```lean
 theorem compileRegion_sound {a b : Nat} (r : Region a b) (hr : r.IsWord) (hfit : regionCost r ≤ 2 ^ 24)
@@ -1776,9 +1776,13 @@ The Lean has one genuinely composed simulator: `all_fold_projected_four_view_sim
 - the LogUp (n,v,h) triple and its pole refusal;
 - `g = P_s + β R`, `μ = ⟨R,v_s⟩` and the opened `R̂` symbols.
 
-The simulator is witness-free. The only hypotheses are that the mask-line claim and the opened values of `P_s` are public functions of the disclosed prefix. These are satisfiable, and the honest Rust prover makes them true.
+The simulator is witness-free. Its hypotheses fall into two groups:
+- **Public determination.** The mask-line claim and the opened values of `P_s` are public functions of the disclosed prefix. This is a premise, not a conclusion, and no Lean application discharges it for the Rust execution.
+- **Good-coin conditions.** Root validity, distinct nonzero query points, the lookup rank and nonzero conditions, `GoodFoldRound`, nonzero β, and lookup membership.
 
-The result is only a coin bijection, i.e. perfect equality of distributions on finite uniform coin spaces. It holds for **fixed verifier coins** chosen independently of the prover: honest-verifier, conditioned on `Good`.
+Every hypothesis is satisfiable, and the Rust verifier checks the coin conditions (`pcs.rs:1042-1047,1291-1326`, `protocol.rs:1826-1828`).
+
+The result is only a coin bijection, i.e. perfect equality of distributions on finite uniform coin spaces. It holds for **fixed verifier coins** chosen independently of the prover: honest-verifier. "Conditioned on `Good`" is an interpretation: the good-round conditions are premises on fixed coins, not a conditioning theorem, and the explicit `none` branch covers lookup poles only, not every protocol abort.
 
 This is more than SECURITY.md credits. §2.2 says only Lemmas V2.2–V2.4 are mechanized and the composition is a paper proof. The doc understates the Lean, and its "point-interpolation form" label is stale: the quotient-ring form `v2_blinding_residue_ring_perfectly_simulated` is also in Lean.
 
@@ -1793,7 +1797,7 @@ What separates this from Theorem V2.Z's full view:
 Other gaps:
 - The Lean messages (`foldScalars`, `fiberTrace`) are a re-model of `pcs.rs` with no refinement. The only real-code evidence is one Rust rank test at 2^8 cells.
 - Split-share hiding (QSAGZKS2) has no Lean and no test.
-- The migration module's "wire view is simulated" theorem is three separately taped statements, which is the kind of composition the repo's own obstruction theorem shows to be unsound.
+- The migration module's "wire view is simulated" theorem is three separately taped statements. Separate tapes are themselves sound (`four_view_product_tapes`, `:333`), but they say nothing about the joint view; the obstruction theorem rules out the coupled (residues, τ₀₁) view of one shared polynomial. Its docstring claimed a joint, sk-independent view; fixed in qsag `99187b15`, `6ee3bfa2`.
 
 ### Links
 
@@ -1811,7 +1815,7 @@ Other gaps:
 | 10 | `projectedFibers_masked_polynomial` | ZkHemV2ComposedZkAndCerts.lean:1179 | proved | 3424a3a7 |
 | 11 | `all_fold_projected_prefix_sim` | ZkHemV2ComposedZkAndCerts.lean:1312 | proved | 3424a3a7 |
 | 12 | `all_fold_projected_four_view_sim` | ZkHemV2ComposedZkAndCerts.lean:1345 | proved; **top ZK theorem** | 3424a3a7 |
-| 13 | `zkHemV2Migration_wire_perfectly_simulated` | ZkHemV2Migration.lean:229 | proved, docstring overclaims | — |
+| 13 | `zkHemV2Migration_wire_perfectly_simulated` | ZkHemV2Migration.lean:229 | proved; the docstring overclaimed until qsag `99187b15` | — |
 | 14 | Theorem V2.Z full view (front + Stage≥1 + Merkle + aborts) | SECURITY.md:205-224 | **missing** in Lean (paper) | — |
 | 15 | Lemma V2.1 (top cells ↔ top coefficients) | SECURITY.md:156 | **missing** (paper), no test | — |
 | 16 | Leaf hiding / O2H | SECURITY.md:227-233 | missing; Lean has only encoding disjointness, `zkHemV2_treeNonce_disjoint_and_multiproof_128` ZkHemV2ScheduleCert.lean:1006 | — |
