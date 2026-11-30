@@ -41,7 +41,7 @@ fn ctilde_of(kout6: &State) -> [u8; CTILDE_BYTES] {
 }
 
 #[test]
-fn tooth_forged_signature_on_unsigned_message_is_rejected() {
+fn rejects_forged_signature_on_unsigned_message() {
     let pk = kat_pk();
     let msg = b"this message was never signed by the holder of this key";
     let ctx = b"";
@@ -82,7 +82,7 @@ fn tooth_forged_signature_on_unsigned_message_is_rejected() {
 
 /// The same forger with other `c_tilde`: each forged assignment is refused by the same link.
 #[test]
-fn tooth_forged_assignments_break_the_keccak_link() {
+fn forged_assignments_violate_only_the_keccak_f_output_bus() {
     let pk = kat_pk();
     let m_prime = format_message(b"another unsigned message", b"").expect("context length");
     let st = Statement::for_message(&pk, &m_prime).expect("public key");
