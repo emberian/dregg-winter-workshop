@@ -680,6 +680,27 @@ pub fn prove_with(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed: [u8; 
     Ok(Proof { msg1, msg2, msg3, ctr, openings })
 }
 
+/// [`prove`] with the wall time of its four phases: the commitment (trees, PRG, small VOLEs,
+/// transpose), the consistency hash and `d`, the Quicksilver sums, and the grinding with the
+/// openings.
+pub fn prove_timed(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed: [u8; 32]) -> Result<(Proof, [std::time::Duration; 4]), VoleError> {
+    use std::time::Instant;
+    let t0 = Instant::now();
+    let (msg1, st) = commit(inst, params, w, seed, Masking::Full)?;
+    let t1 = Instant::now();
+    let c1 = chall1(&st.shape, &msg1);
+    let msg2 = st.respond1(&c1);
+    let t2 = Instant::now();
+    let c2 = chall2(&c1, &msg2);
+    let msg3 = st.respond2(&c2);
+    let t3 = Instant::now();
+    let ctr = (0u32..).find(|&ctr| grinding_ok(params, chall3(&c2, &msg3, ctr))).expect("a counter within 2^32 tries");
+    let (hidden, _) = decode_delta(params, chall3(&c2, &msg3, ctr));
+    let openings = st.open(&hidden);
+    let t4 = Instant::now();
+    Ok((Proof { msg1, msg2, msg3, ctr, openings }, [t1 - t0, t2 - t1, t3 - t2, t4 - t3]))
+}
+
 /// A Fiat-Shamir proof from a prover that skips the witness check (soundness tests only).
 #[doc(hidden)]
 pub fn prove_unchecked(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed: [u8; 32]) -> Result<Proof, VoleError> {
