@@ -178,11 +178,13 @@ fn counts_match_the_protocol_ideal() {
     }
 }
 
-/// A legal state with a full stash: one real block moved from its bucket into the single stash slot (the stash may
-/// hold any block). An access to another index removes its block from the path, so the stash is still full when the
-/// block is written back: the access must fail with `Overflow` instead of dropping either block.
+/// A full stash at the start of an access is the failure event of the stash bound (the previous access left `S`
+/// blocks). Constructed here by moving one real block from its bucket into the single stash slot. An access to another
+/// index must abort with `Overflow` before it changes anything: every block is still present, on its path, with its
+/// position-map entry, and the memory is unchanged. (Before the check existed the access removed the block from its
+/// path, found no stash slot for it and lost it.)
 #[test]
-fn stash_overflow_aborts_visibly() {
+fn stash_overflow_aborts_visibly_without_losing_a_block() {
     let p = TreeParams { n_bits: 6, w: 1, z: 2, stash: 1, pack_bits: 3, base_bits: 3 };
     let mut c = TreeCluster::new(p, 5);
     let plain = random_memory(p.n_bits, p.w, 8);
@@ -206,7 +208,9 @@ fn stash_overflow_aborts_visibly() {
     assert_eq!(open_stash(&c)[F_ID], 2 * moved + 1);
     let idx = c.share_words(&[moved + 1]);
     let r = c.access_shared([idx[0][0], idx[1][0], idx[2][0]], [Op::Read, Op::Read, Op::Read]);
-    assert_eq!(r.err(), Some(TreeError::Overflow("stash full at insertion")));
+    assert_eq!(r.err(), Some(TreeError::Overflow("stash full before the access")));
+    c.check_invariants().unwrap();
+    assert_eq!(c.open_memory().unwrap(), plain);
 }
 
 /// A block whose id field was changed in the shared state (both holders of a component shifted alike, so the

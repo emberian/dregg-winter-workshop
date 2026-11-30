@@ -139,7 +139,9 @@ fn main() {
                     }
                 }
                 let e = c.access_log.last().unwrap().clone();
-                assert!(c.access_log.iter().all(|x| x.iter().map(|y| y.rounds).collect::<Vec<_>>() == e.iter().map(|y| y.rounds).collect::<Vec<_>>()));
+                // Online rounds are the same in every access (the DPF generation's depend on the rotating roles).
+                let online_rounds = |x: &[dark_ram::tree::AccessWork; 3]| x.iter().map(|y| y.rounds - y.prep.rounds).collect::<Vec<_>>();
+                assert!(c.access_log.iter().all(|x| online_rounds(x) == online_rounds(&e)));
                 let online: Vec<u64> = e.iter().map(|x| x.sent_bytes - x.mpc.deal_bytes - x.prep.bytes).collect();
                 let deal: Vec<u64> = e.iter().map(|x| x.mpc.deal_bytes).collect();
                 let prep: Vec<u64> = e.iter().map(|x| x.prep.bytes).collect();

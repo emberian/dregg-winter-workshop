@@ -265,9 +265,10 @@ pub fn open(ctx: &mut PartyCtx, chan: &mut impl Chan3, st: &mut MpcStats, x: &[R
 
 /// A shared value uniform in `Z_{2^64}`, from the pairwise PRF streams (no communication): component `X_k` is drawn
 /// by its two holders from their common stream.
-pub fn random_shared(ctx: &PartyCtx, counter: &mut u64, n: usize) -> Vec<RssWord> {
+pub fn random_shared(ctx: &PartyCtx, counter: &mut u64, nibble: u64, n: usize) -> Vec<RssWord> {
     assert!(*counter < 1 << 58, "stream counter exhausted");
-    let tag = STREAM_TAG_BASE | (*counter << 4) | TAG_RANDOM;
+    assert!((TAG_GATES..16).contains(&nibble));
+    let tag = STREAM_TAG_BASE | (*counter << 4) | nibble;
     *counter += 1;
     // a = X_{me+1} is held by me and me + 2 = prev; b = X_{me+2} by me and me + 1 = next.
     let mut sa = ctx.pair_stream(ctx.prev(), tag);
@@ -276,7 +277,8 @@ pub fn random_shared(ctx: &PartyCtx, counter: &mut u64, n: usize) -> Vec<RssWord
 }
 
 /// Stream tags of this module are `STREAM_TAG_BASE | ctr << 4 | nibble` with `ctr < 2^58` (bit 62 clear, unlike
-/// [`crate::tensor`]'s) and nibbles `8..`, disjoint from [`crate::dkg`] (`1..=4`).
+/// [`crate::tensor`]'s) and nibbles `8 + 2 d` (gates) and `9 + 2 d` (random words) for domain `d < 4`, disjoint from
+/// [`crate::dkg`]'s nibbles (`1..=5`).
 const TAG_GATES: u64 = 8;
 const TAG_RANDOM: u64 = 9;
 
@@ -577,7 +579,8 @@ impl Spec {
 }
 
 /// A deliberate fault for negative tests: the dealer generates every key of the next batch for the point or
-/// threshold `alpha ^ xor_alpha` instead of the mask's (a key for a different mask).
+/// threshold `alpha ^ xor_alpha` instead of the mask's (a key for a different mask). Compiled into tests only.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DealFault {
     pub xor_alpha: u64,
@@ -593,6 +596,10 @@ pub struct Gates {
     pub rand_ctr: u64,
     pub dcf: Dcf,
     pub stats: MpcStats,
+    /// Selects this instance's stream tags (two PRF consumers with the same pairwise keys must use distinct
+    /// domains; see [`Gates::with_domain`]).
+    domain: u64,
+    #[cfg(test)]
     pub fault: Option<DealFault>,
 }
 
@@ -610,7 +617,24 @@ fn draw(st: &mut crate::rss::PrfStream, spec: &Spec) -> (u64, Vec<[u8; 16]>) {
 
 impl Gates {
     pub fn new() -> Self {
-        Self { gate_ctr: 0, batch_ctr: 0, rand_ctr: 0, dcf: Dcf::new(), stats: MpcStats::default(), fault: None }
+        Self::with_domain(0)
+    }
+
+    /// Gates whose PRF stream tags are in domain `d < 4`: two `Gates` instances over the same pairwise keys (for
+    /// example a RAM and an application computing on its outputs) must use different domains, or their masks would
+    /// repeat. Each [`PartyCtx`] instance must have its own pairwise keys, as its zero-sharing counter starts at 0.
+    pub fn with_domain(d: u64) -> Self {
+        assert!(d < 4);
+        Self {
+            gate_ctr: 0,
+            batch_ctr: 0,
+            rand_ctr: 0,
+            dcf: Dcf::new(),
+            stats: MpcStats::default(),
+            domain: d,
+            #[cfg(test)]
+            fault: None,
+        }
     }
 
     /// Dealer of the `k`-th gate of the next batch.
@@ -620,7 +644,7 @@ impl Gates {
 
     /// Shared uniform words (no communication).
     pub fn random(&mut self, ctx: &PartyCtx, n: usize) -> Vec<RssWord> {
-        random_shared(ctx, &mut self.rand_ctr, n)
+        random_shared(ctx, &mut self.rand_ctr, TAG_RANDOM + 2 * self.domain, n)
     }
 
     /// Run a batch of gates: one round (dealing and opening), then local evaluation. The outputs are pushed into
@@ -633,11 +657,14 @@ impl Gates {
         assert!(self.batch_ctr < 1 << 58, "stream counter exhausted");
         let me = ctx.me;
         let (next, prev) = (ctx.next(), ctx.prev());
-        let tag = STREAM_TAG_BASE | (self.batch_ctr << 4) | TAG_GATES;
+        let tag = STREAM_TAG_BASE | (self.batch_ctr << 4) | (TAG_GATES + 2 * self.domain);
         self.batch_ctr += 1;
         let mut sn = ctx.pair_stream(next, tag);
         let mut sp = ctx.pair_stream(prev, tag);
-        let fault = self.fault.take();
+        #[cfg(test)]
+        let xa_fault = self.fault.take().map(|f| f.xor_alpha).unwrap_or(0);
+        #[cfg(not(test))]
+        let xa_fault = 0u64;
         let g = self.dcf.g.clone();
 
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -667,7 +694,7 @@ impl Gates {
                     let (r0, seeds0) = draw(&mut sn, spec); // E0 = next
                     let (r1, seeds1) = draw(&mut sp, spec); // E1 = prev
                     let r = r0.wrapping_add(r1);
-                    let xa = fault.map(|f| f.xor_alpha).unwrap_or(0);
+                    let xa = xa_fault;
                     let mut cw = Vec::new();
                     let mut outs = Vec::new();
                     for (pi, part) in spec.parts.iter().enumerate() {
@@ -866,24 +893,21 @@ pub struct MpcParty {
 /// reconstructing outputs). Each party's code sees only its own shares, state and messages.
 pub struct Mpc3 {
     pub parties: [MpcParty; 3],
-    rng: u64,
+    rng: rand_chacha::ChaCha20Rng,
 }
 
 impl Mpc3 {
     pub fn new(seed: u64) -> Self {
         let seeds = crate::rss::local_pair_seeds(seed ^ 0x6d70_6333);
         Self {
-            parties: std::array::from_fn(|me| MpcParty { ctx: PartyCtx::new(me, seeds[me], crate::rss::local_own_seed(seed ^ 0x6d70_6333, me)), gates: Gates::new() }),
-            rng: seed ^ 0x2545_f491_4f6c_dd1d,
+            parties: std::array::from_fn(|me| MpcParty { ctx: PartyCtx::new(me, seeds[me], crate::rss::local_own_seed(seed ^ 0x6d70_6333, me)), gates: Gates::with_domain(1) }),
+            rng: rand::SeedableRng::seed_from_u64(seed ^ 0x2545_f491_4f6c_dd1d),
         }
     }
 
+    /// The client's randomness (a CSPRNG the custodians cannot predict).
     pub fn rnd(&mut self) -> u64 {
-        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        rand::RngCore::next_u64(&mut self.rng)
     }
 
     /// Client-side sharing of words.
