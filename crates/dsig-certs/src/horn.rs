@@ -139,9 +139,12 @@ impl CtlCertificate {
     }
 
     /// A circuit `ctlCircuit φ` with relations `lab/2`, `nlab/2`, `edge/4`, `deg/2`, `s0/1`, `c0/2`,
-    /// … (`ctlNames φ`).
+    /// … (`ctlNames φ`), whose descriptor is the rank-bounded one. Refuses a rank-free descriptor.
     pub fn new(c: DatalogCircuit) -> Result<Self, String> {
         kripke_layout(&c)?;
+        if !rank_bounded(&c) {
+            return Err("a CTL (least-fixpoint) certificate needs the rank-bounded descriptor".into());
+        }
         Ok(Self { c })
     }
 
@@ -187,6 +190,17 @@ fn kripke_statement(c: &DatalogCircuit, m: &Kripke, subformula: usize, world: u6
         edb.push(p.fact("deg", &[w, ss.len() as u64])?);
     }
     Ok((edb, p.fact(&format!("s{subformula}"), &[world])?))
+}
+
+/// The least-fixpoint (`compileDatalogDescriptor`) and greatest-fixpoint (`gfpDescriptor`)
+/// descriptors differ only in their before-bounds: the first has `1 + slots` (rank range and one
+/// strict descent per slot), the second none.
+fn rank_bounded(c: &DatalogCircuit) -> bool {
+    c.descriptor().before_bounds().len() == 1 + c.program().slots
+}
+
+fn rank_free(c: &DatalogCircuit) -> bool {
+    c.descriptor().before_bounds().is_empty()
 }
 
 fn kripke_layout(c: &DatalogCircuit) -> Result<(), String> {
@@ -244,13 +258,49 @@ fn instances(p: &Program, set: &HashSet<Fact>) -> Vec<(Fact, Instance)> {
     out
 }
 
-/// The greatest model of `p` over `edb` (`Dsig.Horn.GfpDerives`), with one supporting instance per
-/// derived fact. Range-restricted heads only use values of their bodies, so every fact of the
-/// greatest model is a fact over the active domain: start from all of those and remove the
-/// unsupported ones until nothing changes.
-pub fn greatest_model(p: &Program, edb: &[Fact]) -> HashMap<Fact, Option<Instance>> {
+/// Facts `greatest_model` may enumerate before giving up.
+const MAX_CANDIDATES: usize = 1 << 20;
+
+/// A caller-built [`Program`] has public fields; refuse what would index out of bounds.
+fn validate_program(p: &Program) -> Result<(), String> {
+    if !(1..=24).contains(&p.log_rows) || !(1..=24).contains(&p.log_range) {
+        return Err("log_rows and log_range must be in 1..=24".into());
+    }
+    for r in &p.rules {
+        for a in std::iter::once(&r.head).chain(&r.body) {
+            if a.rel == 0 || a.rel as usize > p.relations.len() || a.args.len() > p.width {
+                return Err(format!("a rule names relation {} with {} arguments", a.rel, a.args.len()));
+            }
+            if a.args.iter().any(|t| matches!(t, Term::Var(v) if *v >= p.vars)) {
+                return Err("a rule variable is out of range".into());
+            }
+        }
+        if r.body.len() > p.slots {
+            return Err("a rule has more body atoms than slots".into());
+        }
+    }
+    Ok(())
+}
+
+/// The greatest model of `p` over `edb` **over a finite domain**: the values of the EDB, the
+/// program's constants, `0` and `extra` (the goal's values). It starts from every fact over that
+/// domain and drops unsupported ones until nothing changes, recording one supporting instance per
+/// derived fact.
+///
+/// This is `Dsig.Horn.GfpDerives` restricted to the domain, not all of it. A rule like
+/// `p(x) :- p(x)` supports `p(n)` for every `n`; only the values in the domain are found. For the
+/// translations in `lean/Dsig/Horn` every recursive rule binds its head variables through an EDB
+/// atom (`edge`), so their greatest models lie over the EDB's values and nothing is missed. In
+/// general a refused goal may still be true (incompleteness); a returned witness is always checked
+/// by the verifier. Refuses (`Err`) a candidate set above `2^20` facts.
+pub fn greatest_model(p: &Program, edb: &[Fact], extra: &[u64]) -> Result<HashMap<Fact, Option<Instance>>, String> {
+    validate_program(p)?;
+    for f in edb {
+        p.check_fact(f)?;
+    }
     let mut dom: BTreeSet<u64> = edb.iter().flat_map(|f| f.args.iter().copied()).collect();
     dom.insert(0);
+    dom.extend(extra.iter().copied());
     for r in &p.rules {
         for a in std::iter::once(&r.head).chain(&r.body) {
             for t in &a.args {
@@ -263,8 +313,13 @@ pub fn greatest_model(p: &Program, edb: &[Fact]) -> HashMap<Fact, Option<Instanc
     let dom: Vec<u64> = dom.into_iter().collect();
     let heads: BTreeSet<u64> = p.rules.iter().map(|r| r.head.rel).collect();
     let mut set: HashSet<Fact> = edb.iter().cloned().collect();
+    let mut candidates = 0usize;
     for &rel in &heads {
         let arity = p.relations[rel as usize - 1].1;
+        candidates = dom.len().checked_pow(arity as u32).and_then(|n| n.checked_add(candidates)).unwrap_or(usize::MAX);
+        if candidates > MAX_CANDIDATES {
+            return Err(format!("more than {MAX_CANDIDATES} candidate facts over a domain of {}", dom.len()));
+        }
         let mut tuples: Vec<Vec<u64>> = vec![Vec::new()];
         for _ in 0..arity {
             tuples = tuples.iter().flat_map(|t| dom.iter().map(move |&x| [t.as_slice(), &[x]].concat())).collect();
@@ -283,7 +338,7 @@ pub fn greatest_model(p: &Program, edb: &[Fact]) -> HashMap<Fact, Option<Instanc
             }
         }
         if support.len() == set.len() {
-            return support;
+            return Ok(support);
         }
         set = support.keys().cloned().collect();
     }
@@ -293,13 +348,17 @@ pub fn greatest_model(p: &Program, edb: &[Fact]) -> HashMap<Fact, Option<Instanc
 /// each with its supporting instance; rows may support each other in a cycle. Ranks are `0` (the
 /// descriptor has no rank bounds).
 pub fn build_gfp_witness(p: &Program, edb: &[Fact], goal: &Fact) -> Result<(Columns, Columns), String> {
+    validate_program(p)?;
     for f in edb.iter().chain(std::iter::once(goal)) {
         p.check_fact(f)?;
     }
     let w = p.width;
     let t_rows = 1usize << p.log_rows;
     let rt = 1usize << p.log_range;
-    let model = greatest_model(p, edb);
+    if edb.len() > t_rows {
+        return Err(format!("{} EDB facts, the circuit has {t_rows} rows", edb.len()));
+    }
+    let model = greatest_model(p, edb, &goal.args)?;
     if !model.contains_key(goal) {
         return Err("goal not in the greatest model".into());
     }
@@ -398,9 +457,16 @@ impl NuCtlCertificate {
         Self::new(c).expect("nu layout")
     }
 
-    /// A circuit whose descriptor is `gfpDescriptor (nuCircuit φ)`.
+    /// A circuit whose descriptor is `gfpDescriptor (nuCircuit φ)`. This checks the relation layout
+    /// and that the descriptor is rank-free; it cannot check that the program is a `ν`-program.
+    /// Least-fixpoint rules read coinductively mean something else (the `E[p U q]` rules become
+    /// weak until: `horn_tooth_rank_free_descriptor_accepts_unfounded_eu`), so the descriptor and
+    /// manifest pins must be the ones `HornFixtures` printed for a `nuCircuit`.
     pub fn new(c: DatalogCircuit) -> Result<Self, String> {
         kripke_layout(&c)?;
+        if !rank_free(&c) {
+            return Err("an invariant certificate needs the rank-free descriptor (gfpDescriptor)".into());
+        }
         Ok(Self { c })
     }
 

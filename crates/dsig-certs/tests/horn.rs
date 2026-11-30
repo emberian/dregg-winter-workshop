@@ -17,7 +17,8 @@
 //! (`--release`, `-C target-cpu=native`).
 
 use dsig_certs::datalog::{DatalogCircuit, DatalogVerifyError, Fact, PROTOCOL, Program, Term};
-use dsig_certs::horn::{CfgCertificate, CtlCertificate, ENode, EgraphCertificate, Kripke, NuCtlCertificate, build_gfp_witness, load};
+use dsig_certs::datalog::{Atom, Rule};
+use dsig_certs::horn::{CfgCertificate, CtlCertificate, ENode, EgraphCertificate, Kripke, NuCtlCertificate, build_gfp_witness, greatest_model, load};
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_piop::zk::prove_zk;
@@ -358,4 +359,91 @@ fn horn_tooth_rank_free_descriptor_accepts_unfounded_eu() {
     };
     weak.verify(&edb, &goal, &prove_on(&weak)).expect("the rank-free descriptor accepts the false claim");
     assert_proof_rejected(real.circuit().verify(&edb, &goal, &prove_on(real.circuit())), "the rank-bounded descriptor");
+}
+
+/// Reference point in the same harness: `datalog_rbac`, a hand-written program through the same
+/// descriptor (not a Horn translation).
+#[test]
+fn horn_reference_datalog_rbac() {
+    let c = DatalogCircuit::rbac();
+    let p = c.program();
+    let edb = vec![
+        p.fact("role", &[7, 1]).unwrap(),
+        p.fact("inherits", &[1, 2]).unwrap(),
+        p.fact("inherits", &[2, 3]).unwrap(),
+        p.fact("grants", &[3, 42]).unwrap(),
+        p.fact("grants", &[1, 5]).unwrap(),
+    ];
+    let goal = p.fact("allow", &[7, 42]).unwrap();
+    let t = Instant::now();
+    let proof = c.prove(&edb, &goal, &mut rng()).unwrap();
+    let tp = t.elapsed();
+    let t = Instant::now();
+    c.verify(&edb, &goal, &proof).unwrap();
+    report("reference datalog_rbac", edb.len(), tp, t.elapsed(), proof.to_bytes().len());
+}
+
+/// The constructors refuse a descriptor of the other fixpoint kind.
+#[test]
+fn horn_constructors_check_the_fixpoint_kind() {
+    let reload = |name: &str| match name {
+        "ctl" => load(include_bytes!("kat/horn_ctl.dsig.cbor"), include_str!("kat/horn_ctl.dlprog"), include_str!("kat/horn_ctl.pins")),
+        _ => load(include_bytes!("kat/horn_ctl_nu.dsig.cbor"), include_str!("kat/horn_ctl_nu.dlprog"), include_str!("kat/horn_ctl_nu.pins")),
+    }
+    .unwrap();
+    assert!(NuCtlCertificate::new(reload("ctl")).is_err(), "rank-bounded descriptor as an invariant certificate");
+    assert!(CtlCertificate::new(reload("nu")).is_err(), "rank-free descriptor as a CTL certificate");
+}
+
+/// The gfp builder validates caller-built programs and bounds its enumeration.
+#[test]
+fn horn_gfp_builder_refuses_bad_programs() {
+    let cert = NuCtlCertificate::nu_fixture();
+    let mut p = cert.circuit().program().clone();
+    let (edb, goal) = cert.statement(&nu_world(), NU_ROOT, 0).unwrap();
+    p.log_rows = 64;
+    assert!(build_gfp_witness(&p, &edb, &goal).is_err(), "log_rows 64");
+    let mut p = cert.circuit().program().clone();
+    p.rules[0].head.rel = 999;
+    assert!(build_gfp_witness(&p, &edb, &goal).is_err(), "undeclared head relation");
+    // an EDB larger than the circuit is refused before the model is computed
+    let wide = Kripke { succs: (0..2048u64).map(|w| vec![w]).collect(), label: (0..2048).map(|_| vec![true, false]).collect() };
+    let (edb, goal) = cert.statement(&wide, EG_P, 0).unwrap();
+    let p = cert.circuit().program();
+    let e = build_gfp_witness(p, &edb, &goal).err().expect("refused");
+    assert!(e.contains("EDB facts"), "{e}");
+}
+
+/// `greatest_model` refuses to enumerate more than `2^20` candidate facts: `p(a, b, c, d)` over 40
+/// values is 2.56M candidates. It also finds the goal's own values (`extra`), so a self-supporting
+/// `q(7) :- q(7)` is in the model when 7 is the goal's value.
+#[test]
+fn horn_greatest_model_budget_and_goal_values() {
+    let v = |i: usize| Term::Var(i);
+    let wide = Program {
+        width: 4,
+        vars: 4,
+        slots: 4,
+        log_rows: 6,
+        log_range: 5,
+        relations: vec![("e".into(), 1), ("p".into(), 4)],
+        rules: vec![Rule {
+            head: Atom { rel: 2, args: vec![v(0), v(1), v(2), v(3)] },
+            body: (0..4).map(|i| Atom { rel: 1, args: vec![v(i)] }).collect(),
+        }],
+    };
+    let edb: Vec<Fact> = (1..=40).map(|x| Fact { rel: 1, args: vec![x, 0, 0, 0] }).collect();
+    assert!(greatest_model(&wide, &edb, &[]).is_err(), "candidate budget");
+    let selfloop = Program {
+        width: 1,
+        vars: 1,
+        slots: 1,
+        log_rows: 2,
+        log_range: 2,
+        relations: vec![("q".into(), 1)],
+        rules: vec![Rule { head: Atom { rel: 1, args: vec![v(0)] }, body: vec![Atom { rel: 1, args: vec![v(0)] }] }],
+    };
+    let m = greatest_model(&selfloop, &[], &[7]).unwrap();
+    assert!(m.contains_key(&Fact { rel: 1, args: vec![7] }));
+    assert!(build_gfp_witness(&selfloop, &[], &Fact { rel: 1, args: vec![7] }).is_ok());
 }
