@@ -159,6 +159,12 @@ pub fn at_tau(s: &Bqs, l: &Layout, tau: Fr) -> Result<AtTau> {
             b[*i as usize] -= lag[j] * v;
         }
     }
+    // Padding constraints 0 = 0 have one product of zero vectors (Definition 4.6): only
+    // their point p'_t, at offset 1 in the coset, carries A = Z_0(p'_t) e_0.
+    for t in s.constraints.len()..l.constraints {
+        let j = t * l.nu + 1;
+        a[0] += lag[j] * z0v[dom.pos(j)];
+    }
     b[0] += lag[base];
     for i in 1..=s.unknowns {
         let li = lag[base + i];
@@ -220,6 +226,10 @@ pub fn quotients(s: &Bqs, l: &Layout, w: &[u8], mode: Division) -> Result<Quotie
         av[j] = z0v[dom.pos(j)];
         bv[j] = -dot(&c.c, w);
         rv[j] = bv[j];
+    }
+    for t in s.constraints.len()..l.constraints {
+        let j = t * l.nu + 1;
+        av[j] = z0v[dom.pos(j)];
     }
     bv[base] = Fr::one();
     for i in 1..=s.unknowns {
