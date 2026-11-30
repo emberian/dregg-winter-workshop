@@ -1499,16 +1499,17 @@ mod tests {
             rel.for_each_perm(w, |i| v.push(i.clone())).unwrap();
             v
         };
-        // Input lane 0 of permutation 2 continues permutation 0's output.
+        // Input lane 1 of permutation 2 continues permutation 0's output: a copy of lane 1 of
+        // permutation 0, read through the `next` pointer (the input run's unused `link` is 1).
         let older = runs_statement(
             3,
-            &[Vec::new(), Vec::new(), vec![run(0, 8, 1 << KIN_IS_CONST | 1 << KIN_SPONGE, 0)]],
-            &[vec![run(0, 8, 1 << KOUT_NEXT, 2)]],
+            &[Vec::new(), Vec::new(), vec![run(8, 8, 1 << KIN_IS_CONST | 1 << KIN_SPONGE, 1)]],
+            &[vec![run(8, 8, 1 << KOUT_NEXT, 2)]],
         );
         let i = &infos(&older)[2];
         assert!(!i.chain);
-        assert_eq!(i.copies, vec![(0, 0, 0)]);
-        assert_eq!(i.masks[0], 0xFF);
+        assert_eq!(i.copies, vec![(1, 0, 1)]);
+        assert_eq!(i.masks[1], 0xFF);
         // Input lane 0 of permutation 1 copies and continues permutation 0's lane 0.
         let both = run(0, 8, 1 << KIN_COPY | 1 << KIN_SPONGE, 0);
         let twice = runs_statement(2, &[Vec::new(), vec![both]], &[vec![run(0, 8, 1 << KOUT_DIGEST | 1 << KOUT_NEXT, 1)]]);
@@ -1519,6 +1520,19 @@ mod tests {
         // One previous-permutation source: the chain bit.
         let once = runs_statement(2, &[Vec::new(), vec![run(0, 8, 1 << KIN_COPY, 0)]], &[vec![run(0, 8, 1 << KOUT_DIGEST, 0)]]);
         assert!(infos(&once)[1].chain);
+        // Two sources that do not cancel: lane 1 of permutation 2 copies permutation 1's lane 1
+        // (the chain bit) and continues permutation 0 (a lane copy).
+        let mut mixed = run(8, 8, 1 << KIN_COPY | 1 << KIN_SPONGE, 1);
+        mixed.link_byte = 8;
+        let mixed = runs_statement(
+            3,
+            &[Vec::new(), Vec::new(), vec![mixed]],
+            &[vec![run(8, 8, 1 << KOUT_NEXT, 2)], vec![run(8, 8, 1 << KOUT_DIGEST, 0)]],
+        );
+        let i = &infos(&mixed)[2];
+        assert!(i.chain);
+        assert_eq!(i.copies, vec![(1, 0, 1)]);
+        assert_eq!(i.masks[1], 0xFF);
     }
 
     #[test]
