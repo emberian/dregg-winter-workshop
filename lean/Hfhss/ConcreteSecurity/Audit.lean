@@ -241,7 +241,8 @@ def entries : List Name := Id.run do
     cs ++ `finding_aroraGe_tmhss_4608, cs ++ `finding_aroraGe_n2304_support3, cs ++ `finding_scaling_residues,
     cs ++ `tmhss_modulus_divisible,
     cs ++ `tooth_log2_one_ulp, cs ++ `tooth_log2_consistent, cs ++ `tooth_weigh_needs_distinct,
-    cs ++ `tooth_hybrid_rejects_above, cs ++ `tooth_hybrid_needs_tail, cs ++ `tooth_primal_rejects_at_bound]
+    cs ++ `tooth_hybrid_rejects_above, cs ++ `tooth_hybrid_needs_tail,
+    cs ++ `tooth_hybrid_needs_every_block, cs ++ `tooth_primal_rejects_at_bound]
   for m in [`classical, `quantum] do
     out := out ++ [sh ++ `planes6 ++ m ++ `ph, sh ++ `planes6 ++ m ++ `ph ++ `check_fails_above,
       sh ++ `planes6 ++ m ++ `ph ++ `first_block_attained]
@@ -838,6 +839,9 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    rests on: cost models [none]; model assumptions [none]; axioms [propext, Quot.sound]
 == tooth_hybrid_needs_tail
    statement: hybridOK Shipped.planes6.params spikeClassical 0 1483 10 Shipped.planes6.weights 508 2359 460 Shipped.planes6.classical.blocks.dropLast = false
+   rests on: cost models [none]; model assumptions [none]; axioms [propext]
+== tooth_hybrid_needs_every_block
+   statement: hybridOK Shipped.planes6.params spikeClassical 0 1483 10 Shipped.planes6.weights 508 2359 460 (Shipped.planes6.classical.blocks.eraseIdx 5) = false
    rests on: cost models [none]; model assumptions [none]; axioms [propext]
 == tooth_primal_rejects_at_bound
    statement: primalExcluded Shipped.planes6.params false 518 = false

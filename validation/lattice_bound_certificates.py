@@ -415,9 +415,13 @@ def chunk_plan(betaT, blocks):
             if cur:
                 plan.append((cur, None)); cur, w = [], 0.0
             lo = max(blk[2], 50)
-            n = -(-int(bw) // WORK_BUDGET)
+            # as many slices as the work needs, but no more than the block sizes scanned
+            n = min(math.ceil(bw / WORK_BUDGET), betaT - lo)
+            assert n >= 1, (betaT, blk[:3])
             cuts = [lo + (betaT - lo) * j // n for j in range(n + 1)]
             slices = [(50, cuts[1] - 50)] + [(cuts[j], cuts[j + 1] - cuts[j]) for j in range(1, n)]
+            assert all(k > 0 for _, k in slices) and sum(k for _, k in slices) == betaT - 50, (betaT, slices)
+            assert all(a + k == b for (a, k), (b, _) in zip(slices, slices[1:])), slices
             plan.append(([blk], slices))
             continue
         if cur and w + bw > WORK_BUDGET:
@@ -477,14 +481,17 @@ def emit_hybrid_checks(pre, args, plan, out):
     return term
 
 
-def emit_row(name, q, n, view, fixed, note, out, summary):
+def emit_row(name, q, n, view, fixed, note, sink, summary):
+    """`sink(None)`: the row's data; `sink(tag)`: one model's certificate and theorems (separate files)."""
     P, w, k = row_params(q, n, view)
     width = lambda g: 2 if g < 128 else 8
+    out = sink(None)
     out.append(f"\n/-! ## `{name}`: {note}\n\n`q = {q}`, `n = {n}`, {view} view ({k} honest shares). -/\n")
     out.append(f"def {name}.params : LweParams := {lean_params(P)}")
     out.append(f"def {name}.weights : List Nat := {lean_list(w)}")
     out.append(f"\ntheorem {name}.view : Views.ViewOK {name}.params {name}.weights {k} := by decide")
     for tag, cname, C in MODELS:
+        out = sink(tag)
         s = Fr(C.sieve, DEN)
         if fixed is None:
             pb = primal_min_beta(P, C.kannan)
@@ -520,6 +527,7 @@ def emit_row(name, q, n, view, fixed, note, out, summary):
                        f"{tn.numerator} {tn.denominator}) 50 ({beta_T(C, tn)} - 50) = false := by decide +kernel")
             if tag == "classical":
                 m = witness_m(P, C.kannan, pb)
+                assert m is not None, f"{name}: no sample count attains the primal block size {pb}"
                 if m is not None:
                     out.append(f"\n/-- The primal block size `{pb}` is attained with `m = {m}` samples. -/")
                     out.append(f"theorem {name}.primalAttained : PrimalAttainedAt {name}.params {cname} {m} {pb} :=\n"
@@ -661,9 +669,10 @@ def ring_groups():
     return [("Ring", ring), ("Tier1", tier1)]
 
 
-def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, out, summary):
+def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, sink, summary):
     P = Params(n, q, ss, se)
     width = lambda g: 2 if g < 128 else 8
+    out = sink(None)
     out.append(f"\n/-! ## `{name}`: {note}\n\n`q = {q}`, `n = {n}`, `|Aut| = {aut}`. -/\n")
     out.append(f"def {name}.params : LweParams := {lean_params(P)}")
     out.append(f"def {name}.weights : List Nat := {lean_list(w)}")
@@ -671,6 +680,7 @@ def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, out, summary)
     if shares is not None:
         out.append(f"\ntheorem {name}.shares : {name}.weights = Views.shareSum {shares[0]} {shares[1]} := by decide")
     for tag, cname, C0 in RING_MODELS:
+        out = sink(tag)
         C = C0.with_aut(aut)
         s = Fr(C.sieve, DEN)
         pb = primal_min_beta(P, C.kannan)
@@ -692,6 +702,7 @@ def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, out, summary)
                    f"    (by decide +kernel) (by exact {pre}.hybPre)\n    (by exact {hch})")
         if tag == "classical":
             m = witness_m(P, C.kannan, pb)
+            assert m is not None, f"{name}: no sample count attains the primal block size {pb}"
             if m is not None:
                 out.append(f"\n/-- The primal block size `{pb}` is attained with `m = {m}` samples. -/")
                 out.append(f"theorem {name}.primalAttained : PrimalAttainedAt {name}.params {cname} {m} {pb} :=\n"
@@ -720,6 +731,7 @@ def emit_teeth(out):
         n = LLAMA_D[p]
         while True:
             n -= 512
+            assert n > 0, f"planes {p}: no dimension below the shipped one admits a primal attack"
             P, _, _ = row_params(q, n, "oneCorrupt")
             pb = primal_min_beta(P, C.kannan)
             m = witness_m(P, C.kannan, pb)
@@ -759,22 +771,44 @@ def main():
     args = ap.parse_args()
     os.makedirs(args.lean_dir, exist_ok=True)
     summary = []
+
+    def write_group(fname, kind, rws, emit):
+        """`Shipped/<fname>/<row>.lean` (data), `Shipped/<fname>/<row>_<model>.lean` (one model's
+        certificate and theorems) and `Shipped/<fname>.lean` importing them: the kernel's memory grows
+        with the declarations of a file, so each model's evaluations get a file of their own."""
+        sub = os.path.join(args.lean_dir, fname)
+        os.makedirs(sub, exist_ok=True)
+        mods = []
+        for row in rws:
+            name = row[0]
+            bufs = {}
+            emit(*row, lambda tag: bufs.setdefault(tag, []), summary)
+            base = f"Hfhss.ConcreteSecurity.Shipped.{fname}.{name}"
+            with open(os.path.join(sub, name + ".lean"), "w") as fh:
+                fh.write("\n".join([HEADER.format(title=f"Shipped {kind} row `{name}`: data "
+                                                         f"(`ConcreteSecurity/Shipped/{fname}/{name}.lean`)")]
+                                    + bufs[None]) + "\n" + FOOTER)
+            for tag in [t for t in bufs if t is not None]:
+                with open(os.path.join(sub, f"{name}_{tag}.lean"), "w") as fh:
+                    fh.write("\n".join([HEADER.replace("import Hfhss.ConcreteSecurity.Rows", f"import {base}")
+                                        .format(title=f"Shipped {kind} row `{name}`, {tag} "
+                                                      f"(`ConcreteSecurity/Shipped/{fname}/{name}_{tag}.lean`)")]
+                                        + bufs[tag]) + "\n" + FOOTER)
+                mods.append(f"{base}_{tag}")
+        with open(os.path.join(args.lean_dir, fname + ".lean"), "w") as fh:
+            fh.write("".join(f"import {m}\n" for m in mods)
+                     + f"\n/-!\n# Shipped {kind} rows: `{fname}` (`ConcreteSecurity/Shipped/{fname}.lean`)\n\n"
+                     f"Generated by `validation/lattice_bound_certificates.py`: the rows of this group, one file per\n"
+                     f"row and model under `Shipped/{fname}/`.\n-/\n")
+
     for fname, rws in groups():
         if args.group is not None and fname not in args.group:
             continue
-        out = [HEADER.format(title=f"Shipped lattice rows: `{fname}` (`ConcreteSecurity/Shipped/{fname}.lean`)")]
-        for name, q, n, view, fixed, note in rws:
-            emit_row(name, q, n, view, fixed, note, out, summary)
-        with open(os.path.join(args.lean_dir, fname + ".lean"), "w") as fh:
-            fh.write("\n".join(out) + "\n" + FOOTER)
+        write_group(fname, "lattice", rws, emit_row)
     for fname, rws in ring_groups():
         if args.group is not None and fname not in args.group:
             continue
-        out = [HEADER.format(title=f"Shipped ring rows: `{fname}` (`ConcreteSecurity/Shipped/{fname}.lean`)")]
-        for row in rws:
-            emit_ring_row(*row, out, summary)
-        with open(os.path.join(args.lean_dir, fname + ".lean"), "w") as fh:
-            fh.write("\n".join(out) + "\n" + FOOTER)
+        write_group(fname, "ring", rws, emit_ring_row)
     if args.group is None or "PrimalHybridRows" in args.group:
         out = [HEADER.replace("import Hfhss.ConcreteSecurity.Rows",
                               "import Hfhss.ConcreteSecurity.Shipped.Planes6\nimport Hfhss.ConcreteSecurity.PrimalHybrid")

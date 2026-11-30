@@ -15,6 +15,7 @@ each checker gets an input it must reject.
   rejected at `148.4`.
 * `tooth_hybrid_needs_tail`: the same certificate without its last block (the one that covers every
   larger number of guessed coordinates) is rejected.
+* `tooth_hybrid_needs_every_block`: without one middle block, the pairwise adjacency of blocks rejects it.
 * `tooth_primal_rejects_at_bound`: the primal test does not exclude the block size the row attains.
 
 The parameter-level teeth (a smaller dimension admits an explicit attack) are in `Shipped/Teeth.lean`,
@@ -56,6 +57,14 @@ theorem tooth_hybrid_rejects_above :
 theorem tooth_hybrid_needs_tail :
     hybridOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460
       planes6.classical.blocks.dropLast = false :=
+  hybridOK_false_of_adj (by decide +kernel)
+
+/-- Without one middle block the guess counts it covered are covered by no block: the block before
+    it now claims `nrmin` past the next block's start, so the pairwise adjacency condition rejects
+    the list at the accepted threshold (the last block is still the `nrmin = 0` one). -/
+theorem tooth_hybrid_needs_every_block :
+    hybridOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460
+      (planes6.classical.blocks.eraseIdx 5) = false :=
   hybridOK_false_of_adj (by decide +kernel)
 
 theorem tooth_primal_rejects_at_bound : primalExcluded planes6.params false 518 = false := by decide +kernel
