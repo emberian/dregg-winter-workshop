@@ -2,6 +2,7 @@ import Dsig.Hypergraph.Bonsai
 import Dsig.Hypergraph.ChainStep
 import Dsig.Hypergraph.OpticEmit
 import Dsig.Hypergraph.DcborFast
+import Dsig.Hypergraph.Extract
 
 /-! # `Dsig.Hypergraph.ModelEmit`: the emitted model circuits, their optics and training steps
 
@@ -40,12 +41,21 @@ def agenticLoraNet (w0 : List Fp61) : Net :=
 /-- The `w0` of the `agentic_pipeline` tests and example. -/
 def agenticW0 : List Fp61 := [1, 2, 0, 1, 0, 1, 3, 2].map Fp61.ofNat
 
+/-- The extractions of the `slotted_egraph` tests (`extractNet`): the mux whose selector is the
+constant `1` saturates to its live arm, the input `x` (two inputs); `x + 0` before saturation,
+and after it, `x`. -/
+def egraphNets : List (String × Net) :=
+  [("egraph_mux_live_arm", extractNet 2 [.slot 0]),
+   ("egraph_add_zero_src", extractNet 1 [.add (.slot 0) (.const Fp61.zero)]),
+   ("egraph_add_zero_dst", extractNet 1 [.slot 0])].filterMap fun (n, o) => o.map (n, ·)
+
 def allModelNets (_u : Unit := ()) : List (String × Net) :=
-  modelNets ++ [("agentic_lora_w0", agenticLoraNet agenticW0)]
+  modelNets ++ [("agentic_lora_w0", agenticLoraNet agenticW0)] ++ egraphNets
 
 def modelBundle (_u : Unit := ()) : List (String × Hg) := allModelNets.map fun (n, net) => (n, net.toHg)
 
 def modelChecks (_u : Unit := ()) : List (String × Bool) :=
+  ("egraph extractions", egraphNets.length == 3) ::
   ("even Hadamard blocks", modelNetsK.all fun (_, k, _) => k % 2 == 0) ::
   allModelNets.map fun (n, net) => (n, net.payloadsOk && net.ordered && net.toHg.wf)
 

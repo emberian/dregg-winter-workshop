@@ -121,7 +121,6 @@ const OPEN_MOVES: &[(&str, usize, &str)] = &[
     ("dsig-hypergraph/src/cospan_hexpr.rs", 12, "M10: hexpr front end"),
     ("dsig-hypergraph/src/open_hypergraph.rs", 72, "M7: hypergraph circuit IR and builder"),
     ("dsig-hypergraph/src/pancake_catena_weld.rs", 186, "M11: Pancake/RVSDG region lowering"),
-    ("dsig-hypergraph/src/slotted_egraph.rs", 5, "M15: e-graph extraction to a circuit"),
     ("dsig-hypergraph/tests/open_hypergraph.rs", 14, "M7: tests of the IR's own operations (identity, swap, singleton, op patterns of specialized graphs)"),
 ];
 
