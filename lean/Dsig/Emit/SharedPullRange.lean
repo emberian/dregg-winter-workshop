@@ -63,9 +63,12 @@ def accepts (d : CanonicalDescriptor) (ax as by_ m : List Nat) : Bool :=
 #guard !accepts sharedPullRangeDescriptor [1, 8, 7, 9] honestS honestB honestM
 -- `b.y[0] = 8`, out of range, on the second source table.
 #guard !accepts sharedPullRangeDescriptor honestA honestS [8, 5, 3, 7] honestM
--- The same, with the multiplicities of `a` alone (a checker that skipped the second source term
--- would accept this one).
-#guard !accepts sharedPullRangeDescriptor honestA honestS [8, 5, 3, 7] [0, 1, 0, 0, 0, 1, 0, 1]
+-- The same with every in-range value counted (`a`: 1, 5, 7; `b`: 5, 3, 7): only the unmatched
+-- `8` is wrong, so a checker that dropped out-of-range rows of the second table would accept it.
+#guard !accepts sharedPullRangeDescriptor honestA honestS [8, 5, 3, 7] [0, 1, 0, 1, 0, 2, 0, 2]
+-- The honest columns with the multiplicities of `a` alone: a checker that skipped the second
+-- source term would accept it.
+#guard !accepts sharedPullRangeDescriptor honestA honestS honestB [0, 1, 0, 0, 0, 1, 0, 1]
 -- `rng.m[5] = 1` where `5` occurs twice.
 #guard !accepts sharedPullRangeDescriptor honestA honestS honestB [1, 1, 0, 1, 0, 1, 0, 2]
 -- `rng.m[3] = 2` where `3` occurs once (a multiplicity one too high).
