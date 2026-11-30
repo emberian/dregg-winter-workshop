@@ -72,7 +72,12 @@ fn weights(p: &Params, rows: usize, json: Option<&str>) {
     let (n, nn, slots) = (p.n(), p.n() * p.n(), p.big_n());
     let (ej, ei) = p.split.unwrap();
     let (k, cols) = (n << ei, n << ej);
-    eprintln!("weight layout {p:?}: {} batches of X {rows} x {k}, W^T {k} x {cols}, {slots} slots", 1usize << (p.e - ej - ei));
+    eprintln!(
+        "weight layout {p:?}: {} batches of X {rows} x {k}, W^T {k} x {cols}, {slots} slots; samples live in |G_L| = 2^{}, |G_R| = 2^{}",
+        1usize << (p.e - ej - ei),
+        2 * p.m + p.left_free().1,
+        2 * p.m + p.right_free().1
+    );
     let t0 = Instant::now();
     let pb = Public::new(*p, [0x5a; 16]);
     let public_s = t0.elapsed().as_secs_f64();
