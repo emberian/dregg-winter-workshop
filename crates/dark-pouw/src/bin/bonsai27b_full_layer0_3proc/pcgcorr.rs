@@ -547,28 +547,38 @@ mod tests {
         assert!(over[1] > 0, "without the rejection no mask reached p - 1 in {N} draws");
     }
 
-    /// `mask_slack(n)` extra masks run out with probability below `2^-40` (exact binomial tail, rejection rate `2^-7`).
+    /// `mask_slack(n)` extra masks run out with probability below `2^-40` (exact binomial tail, rejection rate `2^-7`),
+    /// and are within 20 % (plus 3) of the least slack that does.
     #[test]
     fn mask_slack_keeps_the_run_out_probability_below_two_to_minus_forty() {
         use super::super::dfgates::mask_slack;
-        let ln_q = (1.0f64 / 128.0).ln();
-        let ln_1q = (127.0f64 / 128.0).ln();
-        for n in [1usize, 2, 64, 4096, 100_000] {
-            let k = mask_slack(n);
-            let m = n + k;
-            // P[rejects > k] = sum_{r = k+1}^{m} C(m, r) q^r (1 - q)^(m - r), in log space.
-            let mut ln_c = 0.0f64; // ln C(m, 0)
-            let mut tail = 0.0f64;
-            for r in 0..=m {
-                if r > 0 {
-                    ln_c += ((m - r + 1) as f64).ln() - (r as f64).ln();
+        // P[more than k of m rejected], summed from r = k + 1 until the terms are negligible.
+        let tail = |m: usize, k: usize| -> f64 {
+            let (lq, l1q) = ((1.0f64 / 128.0).ln(), (127.0f64 / 128.0).ln());
+            let lnfact = |x: usize| -> f64 { (1..=x).map(|i| (i as f64).ln()).sum() };
+            let mut lc = lnfact(m) - lnfact(k + 1) - lnfact(m - k - 1);
+            let mut t = 0.0;
+            for r in k + 1..=m {
+                if r > k + 1 {
+                    lc += ((m - r + 1) as f64).ln() - (r as f64).ln();
                 }
-                if r > k {
-                    tail += (ln_c + r as f64 * ln_q + (m - r) as f64 * ln_1q).exp();
+                let term = (lc + r as f64 * lq + (m - r) as f64 * l1q).exp();
+                t += term;
+                if term < t * 1e-30 {
+                    break;
                 }
             }
-            assert!(tail < 2f64.powi(-40), "n {n}: slack {k} runs out with probability {tail:e}");
-            assert!(k < 8 + n / 20, "n {n}: slack {k} is far above the 2^-7 rejection rate");
+            t
+        };
+        for n in [1usize, 2, 64, 4096, 100_000] {
+            let k = mask_slack(n);
+            assert!(tail(n + k, k) < 2f64.powi(-40), "n {n}: slack {k} runs out too often");
+            // Below the mean number of rejections the tail is about 1/2, so the search can start there.
+            let mut kmin = n / 128;
+            while tail(n + kmin, kmin) >= 2f64.powi(-40) {
+                kmin += 1;
+            }
+            assert!(k <= kmin + kmin / 5 + 3, "n {n}: slack {k}, least sufficient {kmin}");
         }
     }
 }
