@@ -192,12 +192,16 @@ mod tests {
             assert!(p.regime.is_proven(), "{p:?}");
             let s = Schedule::shipped(p.num_vars, p.zk).unwrap_or_else(|e| panic!("{p:?}: {e:?}"));
             assert_eq!(s.rounds[0].log_domain, p.log_domain0, "{p:?}");
+            assert_eq!(s.config.regime, p.regime, "{p:?}");
+            assert_eq!(s.rounds.iter().map(|r| r.fold_vars).collect::<Vec<_>>(), p.folds, "{p:?}");
             assert!(s.qrom_bits >= DEFAULT_TARGET_BITS && s.rbr_bits >= s.required_rbr_bits, "{p:?}");
         }
         for p in PAIR_PLANS {
             assert!(p.regime.is_proven(), "{p:?}");
             let s = PairParams::shipped(p.num_vars).unwrap_or_else(|e| panic!("{p:?}: {e:?}")).schedule;
             assert_eq!(s.single.rounds[0].log_domain, p.log_domain0, "{p:?}");
+            assert_eq!((s.config.regime, s.single.rounds[0].fold_vars), (p.regime, p.k0), "{p:?}");
+            assert_eq!(s.g_rounds.iter().map(|r| r.fold_vars).collect::<Vec<_>>(), p.g_folds, "{p:?}");
             assert!(s.qrom_bits >= DEFAULT_TARGET_BITS && s.rbr_bits >= s.required_rbr_bits, "{p:?}");
             // The pair keeps the single plan's domain: the prover's codewords do not grow.
             assert_eq!(Some(p.log_domain0), plan(p.num_vars, true).map(|q| q.log_domain0), "{p:?}");
@@ -209,6 +213,17 @@ mod tests {
         for (i, p) in PLANS.iter().enumerate() {
             assert!(PLANS[..i].iter().all(|q| (q.num_vars, q.zk) != (p.num_vars, p.zk)));
         }
-        assert_eq!(Schedule::shipped(64, true), Err(crate::schedule::ScheduleError::Size));
+        for (i, p) in PAIR_PLANS.iter().enumerate() {
+            assert!(PAIR_PLANS[..i].iter().all(|q| q.num_vars != p.num_vars));
+        }
+        // Every hiding size has both a single plan and a pair plan (dsig-piop's equal-size rule
+        // needs the pair, with no fallback).
+        for p in PLANS.iter().filter(|p| p.zk) {
+            assert!(pair_plan(p.num_vars).is_some(), "{p:?}");
+        }
+        use crate::schedule::ScheduleError::Size;
+        assert_eq!(Schedule::shipped(64, true), Err(Size));
+        assert_eq!(Schedule::shipped(64, false), Err(Size));
+        assert_eq!(PairParams::shipped(64).err(), Some(Size));
     }
 }
