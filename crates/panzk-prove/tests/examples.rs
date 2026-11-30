@@ -1,8 +1,9 @@
 //! The emitted examples prove and verify, and statements and witnesses tampered through the port
 //! map do not. A `.wit` file that supplies a fixed column of the range table is refused.
 
-use dsig_piop::DescriptorError;
-use dsig_piop::ZkVerifyError;
+use dsig_field::Fp;
+use dsig_piop::ir::ColumnKind;
+use dsig_piop::{DescriptorError, WitnessError, ZkVerifyError};
 use panzk_prove::{
     Cell, Column, Columns, ColumnsError, FIXED_COLUMNS, Ports, RANGE_ROWS, RANGE_TABLE,
     fixed_value, load, parse_columns, parse_pin, parse_ports, prove, public_inputs, verify,
@@ -225,40 +226,109 @@ fn a_file_that_supplies_a_fixed_column_is_refused() {
     }
 }
 
-/// The honest files have no line for a fixed column, and a sparse line for every other column of
-/// `r`.
+/// The columns of each file and the rebuilt fixed columns are exactly the descriptor's columns:
+/// the public columns, the committed columns of `w` dense, the committed columns of `r` other than
+/// the fixed ones sparse, and no line for a fixed column.
 #[test]
 fn the_files_leave_out_exactly_the_fixed_columns() {
+    use std::collections::BTreeSet;
     for e in examples() {
         let c = columns(&e);
-        assert!(
-            c.committed.iter().all(|col| col.table != RANGE_TABLE),
+        let pin = parse_pin(e.pin).unwrap();
+        let desc = load(e.cbor, &pin).unwrap();
+        let of_kind = |kind: ColumnKind, table: &str| -> BTreeSet<String> {
+            desc.table(table)
+                .expect("the table exists")
+                .1
+                .columns()
+                .iter()
+                .filter(|col| col.kind() == kind)
+                .map(|col| col.name().to_string())
+                .collect()
+        };
+        let names =
+            |cols: &mut dyn Iterator<Item = (&String, &String)>, table: &str| -> BTreeSet<String> {
+                cols.filter(|(t, _)| *t == table)
+                    .map(|(_, n)| n.clone())
+                    .collect()
+            };
+        let public = names(&mut c.public.iter().map(|x| (&x.table, &x.column)), "w");
+        let dense = names(&mut c.committed.iter().map(|x| (&x.table, &x.column)), "w");
+        let sparse = names(
+            &mut c.sparse.iter().map(|x| (&x.table, &x.column)),
+            RANGE_TABLE,
+        );
+        assert_eq!(public.len(), c.public.len(), "{}", e.name);
+        assert_eq!(dense.len(), c.committed.len(), "{}", e.name);
+        assert_eq!(sparse.len(), c.sparse.len(), "{}", e.name);
+        assert_eq!(public, of_kind(ColumnKind::Public, "w"), "{}", e.name);
+        assert_eq!(dense, of_kind(ColumnKind::Committed, "w"), "{}", e.name);
+        let fixed: BTreeSet<String> = FIXED_COLUMNS.iter().map(|s| s.to_string()).collect();
+        assert!(sparse.is_disjoint(&fixed), "{}", e.name);
+        assert_eq!(
+            sparse.union(&fixed).cloned().collect::<BTreeSet<_>>(),
+            of_kind(ColumnKind::Committed, RANGE_TABLE),
             "{}",
             e.name
         );
-        assert!(!c.sparse.is_empty(), "{}", e.name);
-        for col in &c.sparse {
-            assert_eq!(col.table, RANGE_TABLE, "{}", e.name);
-            assert!(!FIXED_COLUMNS.contains(&col.column.as_str()), "{}", e.name);
-        }
     }
 }
 
-/// The rebuilt fixed columns: bit `k` of the row and the `and` of its two bytes.
+/// The witness holds bit `k` of the row in `b_k` and the `and` of the row's two bytes in `an`, on
+/// every row of `r`.
 #[test]
 fn the_fixed_columns_are_the_bits_of_the_row() {
-    for j in [0usize, 1, 2, 255, 256, 0x1234, 0xa5c3, 0xffff] {
-        for k in 0..16 {
-            assert_eq!(fixed_value(&format!("b{k}"), j), Some((j as u64 >> k) & 1));
-        }
-        assert_eq!(
-            fixed_value("an", j),
-            Some((j as u64 & 0xff) & (j as u64 >> 8))
-        );
-    }
     for column in ["b16", "b01", "a0", "mo0", "v", ""] {
         assert_eq!(fixed_value(column, 5), None, "{column}");
     }
+    let e = &examples()[0];
+    let pin = parse_pin(e.pin).unwrap();
+    let desc = load(e.cbor, &pin).unwrap();
+    let w = witness(&desc, &columns(e)).unwrap();
+    for k in 0..16 {
+        let col = w.get(RANGE_TABLE, &format!("b{k}")).expect("rebuilt");
+        assert_eq!(col.len(), RANGE_ROWS);
+        for (j, v) in col.iter().enumerate() {
+            assert_eq!(*v, Fp::new((j as u64 >> k) & 1), "b{k} row {j}");
+        }
+    }
+    let an = w.get(RANGE_TABLE, "an").expect("rebuilt");
+    for (j, v) in an.iter().enumerate() {
+        assert_eq!(
+            *v,
+            Fp::new((j as u64 & 0xff) & (j as u64 >> 8)),
+            "an row {j}"
+        );
+    }
+}
+
+/// A file without a line for a column the descriptor commits is refused, and so is a header whose
+/// counts overflow or whose row count is not the gate table's.
+#[test]
+fn incomplete_files_and_bad_headers_are_refused() {
+    let e = &examples()[0];
+    let pin = parse_pin(e.pin).unwrap();
+    let desc = load(e.cbor, &pin).unwrap();
+    let mut c = columns(e);
+    c.sparse.retain(|col| col.column != "mo0");
+    assert!(matches!(
+        witness(&desc, &c),
+        Err(ColumnsError::Witness(WitnessError::Missing { table, column }))
+            if table == RANGE_TABLE && column == "mo0"
+    ));
+    let mut c = columns(e);
+    c.committed.retain(|col| col.column != "o0");
+    assert!(matches!(
+        witness(&desc, &c),
+        Err(ColumnsError::Witness(WitnessError::Missing { column, .. })) if column == "o0"
+    ));
+    assert!(parse_columns("rows 0 gates 0 ports 9223372036854775808\n").is_err());
+    let mut c = columns(e);
+    c.rows *= 2;
+    assert!(matches!(
+        witness(&desc, &c),
+        Err(ColumnsError::HeaderRows { .. })
+    ));
 }
 
 /// Sparse lines that are not in the canonical form are refused: a `0` entry, a repeated or

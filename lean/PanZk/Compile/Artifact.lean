@@ -78,9 +78,16 @@ The witness file of a region run on `ins` to `outs` (`witnessText`) has a header
     from the row index, `b_k` on row `j` is bit `k` of `j` and `an` the `and` of the two bytes
     of `j`, on the `65536` rows of `r` (`fixedValue`), and refuses a file that supplies it.
 
-`fileWitness` reads the lines back as an assignment in that way, and `fileWitness_eq` proves it is
-`regionWitness` on every cell, so a loader that follows it proves with the honest witness
-(`fileWitness_sat`). -/
+`committedLines` is the list of committed lines `witnessText` renders (`renderLine`), and
+`fileWitness` is the assignment a loader reads from such a list: a fixed column from the row
+index, every other column from its line, `0` off a sparse line's entries and where no line names
+the cell. `fileWitness_eq` proves it is `regionWitness` on every cell, so it satisfies the
+statement (`fileWitness_sat`). The lines are in the form a strict loader may demand: no line for a
+fixed column (`committedLines_not_fixed`), no column named twice (`committedLines_keys_nodup`),
+and sparse rows strictly increasing, inside the column, with no `0` value
+(`sparseFrom_canonical`). These are statements about the list of lines; that a parser reads the
+rendered text back to that list is not proved here, and the Rust loader's tests check it on the
+emitted files. -/
 
 def renderColumn (name : String) (values : List Nat) : String :=
   values.foldl (fun acc v => acc ++ " " ++ toString v) name
@@ -196,6 +203,67 @@ theorem find?_committedLines (t col : String) (hfix : isFixedColumn t col = fals
       · simp only [List.find?_cons, Bool.not_eq_true] at hq ⊢
         simp only [hq]
         exact ih
+
+/-- The rows of a sparse line are strictly increasing, inside the column, and hold no `0`. -/
+theorem sparseFrom_canonical (start : Nat) : ∀ vs : List Nat,
+    (sparseFrom start vs).Pairwise (fun x y => x.1 < y.1) ∧
+      ∀ e ∈ sparseFrom start vs, start ≤ e.1 ∧ e.1 < start + vs.length ∧ e.2 ≠ 0
+  | [] => by simp [sparseFrom]
+  | v :: vs => by
+    obtain ⟨ih1, ih2⟩ := sparseFrom_canonical (start + 1) vs
+    have ih2' : ∀ e ∈ sparseFrom (start + 1) vs, start ≤ e.1 ∧ e.1 < start + (vs.length + 1) ∧ e.2 ≠ 0 :=
+      fun e he => by have := ih2 e he; omega
+    by_cases hv : v = 0
+    · simp only [sparseFrom, hv, ↓reduceIte, List.length_cons]
+      exact ⟨ih1, ih2'⟩
+    · simp only [sparseFrom, hv, ↓reduceIte, List.length_cons, List.pairwise_cons, List.mem_cons,
+        forall_eq_or_imp]
+      exact ⟨⟨fun e he => by have := ih2 e he; omega, ih1⟩, ⟨Nat.le_refl _, by omega, hv⟩, ih2'⟩
+
+/-- The table and column of a line. -/
+def lineKey {α : Type} (e : String × String × α) : String × String := (e.1, e.2.1)
+
+theorem wColumnsOf_keys (c : WCircuit) (cells : Nat → String → Nat) :
+    (wColumnsOf c cells).map lineKey =
+      wDataCols.map (fun col => ("w", col)) ++ [("w", "mx"), ("w", "my"), ("w", "mz")] ++
+        rDataCols.map (fun col => ("r", col)) ++ ((rMults cells).map (·.1)).map (fun n => ("r", n)) := by
+  simp [wColumnsOf, lineKey, Function.comp_def]
+
+/-- No two committed columns of the honest witness have the same table and name. -/
+theorem regionWitnessColumns_keys_nodup {a b : Nat} (region : Region a b) (ins : Fin a → Nat) :
+    ((regionWitnessColumns region ins).map lineKey).Nodup := by
+  show ((wColumnsOf _ _).map lineKey).Nodup
+  rw [wColumnsOf_keys, rMults_names]
+  decide
+
+theorem committedLines_keys_sublist (L : List (String × String × List Nat)) :
+    (L.filterMap fun c => if isFixedColumn c.1 c.2.1 then none else some (c.1, c.2.1, columnText c.1 c.2.2)).map
+      lineKey |>.Sublist (L.map lineKey) := by
+  induction L with
+  | nil => exact List.Sublist.slnil
+  | cons c L ih =>
+    rw [List.filterMap_cons]
+    by_cases hc : isFixedColumn c.1 c.2.1 = true
+    · rw [ite_eq_left hc]
+      exact ih.cons _
+    · rw [ite_eq_right hc]
+      exact ih.cons_cons _
+
+/-- The committed lines name each column at most once. -/
+theorem committedLines_keys_nodup {a b : Nat} (region : Region a b) (ins : Fin a → Nat) :
+    ((committedLines region ins).map lineKey).Nodup :=
+  (committedLines_keys_sublist _).nodup (regionWitnessColumns_keys_nodup region ins)
+
+/-- The witness file has no line for a fixed column. -/
+theorem committedLines_not_fixed {a b : Nat} (region : Region a b) (ins : Fin a → Nat) :
+    ∀ e ∈ committedLines region ins, isFixedColumn e.1 e.2.1 = false := by
+  intro e he
+  obtain ⟨c, _, hc⟩ := List.mem_filterMap.mp he
+  by_cases hf : isFixedColumn c.1 c.2.1 = true
+  · rw [ite_eq_left hf] at hc; cases hc
+  · rw [ite_eq_right hf] at hc
+    cases hc
+    simpa using hf
 
 /-- The assignment the witness file describes is the honest witness, on every cell. -/
 theorem fileWitness_eq {a b : Nat} (region : Region a b) (ins : Fin a → Nat) :
