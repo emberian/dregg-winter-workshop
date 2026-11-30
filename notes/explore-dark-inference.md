@@ -187,3 +187,65 @@ between custodians) and gets `4 T N` back.
   the hook's combine. The 3-process layer's SPDZ-style MACs would carry over, but are not wired in.
 * **Output conversion.** The output is additive shares mod M31. Feeding them into the `F_p61` 3PC layer needs a
   share conversion; the client-reconstruct case (the hook) does not.
+
+## 6. The wrap-free table SwiGLU gate: falsifier verdict and cost model
+
+The proposal (outside-model response 3, §I) targets the 3-custodian layer's nonlinear wall. It keeps the MLP input
+`int8`, so that `g' = g 2^c + 2^30` stays in `[0, 2^31)` by `xw_bound`. It then opens `g' + r` and reads a
+2,049-bucket table at `floor(g_hat / 2^20) - floor(r / 2^20)`, with outputs in `[-63, 63]`, and truncates only
+after `down_proj`.
+
+**Accuracy** (`crates/dark-pouw/src/bin/nonlinear_falsifiers.rs`, cleartext). The table index is computed exactly as
+the masked opening yields it: the floor plus the carry of the low 20 bits against a fresh uniform mask. Only the MLPs
+are replaced; there is no rotation. Qwen3.5-0.8B: 10 held-out passages, 649 scored tokens and 659 positions, with
+scales calibrated on a separate text. Data: `validation/results/nonlinear_falsifiers_lut_{qwen,bonsai}.json`.
+
+| Qwen config | input headroom | ppl | top-1 agreement with f32 | inputs over the calibration max (protocol aborts) |
+|---|---:|---:|---:|---:|
+| f32 reference | | 7.000 | 1.000 | |
+| int8 MLP input, exact SiLU | 1 | 7.057 | 0.956 | 270 |
+| int8 MLP input, exact SiLU | 2 | 7.084 | 0.915 | 0 |
+| table, 2,049 buckets, `[-511, 511]` | 1 | 7.309 | 0.901 | 264 |
+| table, 2,049 buckets, `[-511, 511]` | 2 | 8.271 | 0.759 | 0 |
+| table, 4,097 buckets, `[-511, 511]` | 2 | 7.176 | 0.856 | 0 |
+| table, 4,097 buckets, `[-63, 63]` | 2 | 7.597 | 0.863 | 0 |
+
+Bonsai layer 0, MLP output against f32, over the same passages (2,240 tokens):
+
+| config | cos |
+|---|---:|
+| int8, headroom 2 | 0.99985 |
+| 2,049 buckets, headroom 2 | 0.99762 |
+| 4,097 buckets, headroom 2 | 0.99925 |
+
+* **The proposal as specified is dead.** At the input scale where no evaluation input exceeds the calibration range
+  (headroom 2), the 2,049-bucket table costs 18% perplexity and a quarter of the top-1 tokens on Qwen. At headroom
+  1, 264 of 56.7M inputs exceed the range, and each would be a range-check abort in the protocol: almost every
+  passage aborts.
+* **Why.** The bucket width is fixed by the worst-case bound `128 ||W_j||_1`, not by the gate values that occur.
+  It is 0.28 of the mean `|g|` at headroom 1, and halving the input scale doubles it.
+* **What survives.** 4,097 buckets (a 13-bit DPF domain) with outputs in `[-511, 511]`: +2.5% perplexity against
+  f32, and 85.6% top-1 agreement against 91.5% for the int8 input alone. `[-63, 63]` adds another 6%. A first run
+  on 268 tokens showed +0.7% at 2,049 buckets; the larger eval set shows that was noise.
+* dark-quant's rotated W8A8 runs (`spikes/quarot_static_int8.py`, the same table construction) are the place to
+  test whether a Hadamard rotation narrows the gap.
+
+**Bytes.** Making the gate exact against a corrupt custodian needs the dealer's mask in ranged parts:
+`low < 2^20`, `mid < 2^12`, `high < 2^29 - 2^22`. That means 61 dealt, MAC'd and bit-checked mask bits, products
+for `omega^-mid` (binding the DPF point) and for the range of `high`, two DPF keys and the one-hot check
+(`crates/dark-nonlin/src/wrapfree_lut.rs`, `CostModel`). At the per-bit cost of this repo's dealt bits, that is
+about 2.2 to 2.7 KB offline and about 70 B online per gate. Today's verified path costs 1,304 B per SwiGLU element,
+544 B of it online (`bonsai27b_3proc_bb2_dealer_native.json`). So the fused gate's protocol ideal is about 5x
+lighter online, about 2x heavier in total, and the extra bytes are input-independent.
+
+**Compute.** `bench_wrapfree_lut` times the core (dealing, plus both evaluators' `EvalFull` and table dot product)
+against today's 256-bucket quadratic spline. Result pending.
+
+**Lean** (`lean/Hfhss/WrapFreeLut.lean`, 1.4 GB). At the real `p61 = 2^61 - 2^54 + 1`:
+* `mask_le`, `mask_parts_unique`: the ranged parts give `r <= p - 2` and are `r`'s own digits.
+* `no_wrap_of_ge`: an opened value at or above `2^31` is the integer `g' + r`.
+* `open_injective`: the retry bit is independent of `g'`.
+* `lut_index_faithful`: the index is `floor(g' / 2^20)` plus the carry, at most 2048.
+* `index_faithful_unless_forged`: composed with `mac_stream_forgery_le_one`.
+* `swiglu_down_bound`, `swiglu_down_no_wrap`: composed with `LpnMask.xw_bound`; one truncation after `down_proj`
+  is exact when `2 * 511 * 128 * l1u * l1d < p`, and `bonsai_layer0_fits` instantiates that.
