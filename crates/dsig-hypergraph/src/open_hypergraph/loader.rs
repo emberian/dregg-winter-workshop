@@ -54,6 +54,16 @@ pub const CHAIN_LINKS_CBOR: &[u8] = include_bytes!("../../descriptors/chain_link
 /// `TurboSHAKE256(CHAIN_LINKS_CBOR, 0x21, 32)`.
 pub const CHAIN_LINKS_PIN: &str = "3c39a3bd3a9440e3602946db744c78b825dd7c889dc20c1a14d5489569424f37";
 
+/// The circuits of `examples/bench.rs` (`Dsig.Hypergraph.benchBundle`); loaded only by the bench.
+pub const BENCH_CIRCUITS_CBOR: &[u8] = include_bytes!("../../descriptors/bench_circuits.dsig.cbor");
+/// `TurboSHAKE256(BENCH_CIRCUITS_CBOR, 0x21, 32)`.
+pub const BENCH_CIRCUITS_PIN: &str = "2931ab11af1e385c288774bca766846532582c790eb06d40eff7ae9897122c1a";
+
+/// The optic of the bench recurrence (`Dsig.Hypergraph.benchOptics`).
+pub const BENCH_OPTICS_CBOR: &[u8] = include_bytes!("../../descriptors/bench_optics.dsig.cbor");
+/// `TurboSHAKE256(BENCH_OPTICS_CBOR, 0x21, 32)`.
+pub const BENCH_OPTICS_PIN: &str = "91f117f9ab58e610de378902008f71710a96465cd9a0dcd841a0a59229879d74";
+
 const MAX_BYTES: usize = 1 << 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,6 +317,23 @@ pub fn model_optics() -> &'static [(String, OpticHypergraph)] {
     BUNDLE.get_or_init(|| load_pinned_optics(MODEL_OPTICS_CBOR, MODEL_OPTICS_PIN).expect("the pinned model optic bundle loads"))
 }
 
+/// The pinned bench bundle, loaded once.
+pub fn bench_circuits() -> &'static [(String, OpenHypergraph)] {
+    static BUNDLE: std::sync::OnceLock<Vec<(String, OpenHypergraph)>> = std::sync::OnceLock::new();
+    BUNDLE.get_or_init(|| load_pinned_bundle(BENCH_CIRCUITS_CBOR, BENCH_CIRCUITS_PIN).expect("the pinned bench bundle loads"))
+}
+
+/// A named circuit of the pinned bench bundle.
+pub fn bench_circuit(name: &str) -> Result<OpenHypergraph, LoadError> {
+    bench_circuits().iter().find(|(n, _)| n == name).map(|(_, g)| g.clone()).ok_or(LoadError::Name)
+}
+
+/// The pinned bench optic bundle, loaded once.
+pub fn bench_optics() -> &'static [(String, OpticHypergraph)] {
+    static BUNDLE: std::sync::OnceLock<Vec<(String, OpticHypergraph)>> = std::sync::OnceLock::new();
+    BUNDLE.get_or_init(|| load_pinned_optics(BENCH_OPTICS_CBOR, BENCH_OPTICS_PIN).expect("the pinned bench optic bundle loads"))
+}
+
 /// A named circuit of the test or the model bundle.
 fn pinned_circuit(name: &str) -> Option<&'static OpenHypergraph> {
     test_circuits().iter().chain(model_circuits()).find(|(n, _)| n == name).map(|(_, g)| g)
@@ -328,6 +355,8 @@ pub struct PinnedStep {
 /// (`Dsig.Hypergraph.encodeStepBundle`). Every source must be a pinned circuit, and the step's
 /// boundary must be the one `trainingStep` gives it: `inputs = |src.inputs| + |src.outputs|`,
 /// `outputs = |y| + 1 + |src.inputs| + n_params`, all `Field`, with `n_params <= |src.inputs|`.
+/// These are shape checks against an emitter mistake; that the step IS `trainingStep` of its
+/// source is what the pin fixes (the bytes the Lean emitter wrote after `stepChecks`).
 pub fn load_pinned_steps(bytes: &[u8], pin_hex: &str) -> Result<Vec<PinnedStep>, LoadError> {
     let item = pinned_cbor(bytes, pin_hex)?;
     array(&item)?
@@ -372,6 +401,7 @@ pub fn step_of(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<&'static 
 /// Load a pinned link bundle `[[name, step, link], ..]` (`Dsig.Hypergraph.encodeLinkBundle`):
 /// every step must be a pinned training step, and the link's boundary the one `chainLink` gives
 /// it: inputs `W ++ W_next ++ x ++ t`, outputs `[L] ++ (W' - W_next)`, all `Field`.
+/// As for steps, these are shape checks; the pin fixes that the link is `chainLink` of its step.
 pub fn load_pinned_links(bytes: &[u8], pin_hex: &str) -> Result<Vec<(String, String, OpenHypergraph)>, LoadError> {
     let item = pinned_cbor(bytes, pin_hex)?;
     array(&item)?
@@ -409,23 +439,20 @@ pub fn link_of(step: &str) -> Result<&'static OpenHypergraph, LoadError> {
 
 /// The pinned optic whose source is `hg` (its forward leg without the residual outputs).
 pub fn optic_of(hg: &OpenHypergraph) -> Result<OpticHypergraph, LoadError> {
-    test_optics()
-        .iter()
-        .chain(model_optics())
-        .map(|(_, o)| o)
-        .find(|o| {
-            let f = &o.fwd;
-            let n_out = f.outputs.len() - o.residual_wires.len();
-            f.wires == hg.wires
-                && f.ops == hg.ops
-                && f.s_offsets == hg.s_offsets
-                && f.s_wires == hg.s_wires
-                && f.t_offsets == hg.t_offsets
-                && f.t_wires == hg.t_wires
-                && f.inputs == hg.inputs
-                && f.params == hg.params
-                && f.outputs[..n_out] == hg.outputs[..]
-        })
-        .cloned()
-        .ok_or(LoadError::Unpinned)
+    let source_is = |o: &&OpticHypergraph| {
+        let f = &o.fwd;
+        let n_out = f.outputs.len() - o.residual_wires.len();
+        f.wires == hg.wires
+            && f.ops == hg.ops
+            && f.s_offsets == hg.s_offsets
+            && f.s_wires == hg.s_wires
+            && f.t_offsets == hg.t_offsets
+            && f.t_wires == hg.t_wires
+            && f.inputs == hg.inputs
+            && f.params == hg.params
+            && f.outputs[..n_out] == hg.outputs[..]
+    };
+    let pinned = |b: &'static [(String, OpticHypergraph)]| b.iter().map(|(_, o)| o).find(|o| source_is(o)).cloned();
+    // The bench bundle is large and loaded only if no test or model optic matches.
+    pinned(test_optics()).or_else(|| pinned(model_optics())).or_else(|| pinned(bench_optics())).ok_or(LoadError::Unpinned)
 }

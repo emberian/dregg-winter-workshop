@@ -53,7 +53,7 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
   `dsig-hypergraph/tests/kat/hypergraph_kat.txt`;
 * `dsig-hypergraph/descriptors/optics.dsig.cbor` (`Dsig.Hypergraph.opticFixtures`) and
   `dsig-hypergraph/tests/kat/optic_kat.txt`;
-* `dsig-hypergraph/descriptors/{model_circuits,model_optics,training_steps,chain_links}.dsig.cbor`
+* `dsig-hypergraph/descriptors/{model_circuits,model_optics,training_steps,chain_links,bench_circuits,bench_optics}.dsig.cbor`
   (`Dsig.Hypergraph.ModelEmit`), `tests/kat/model_kat.txt` and `tests/kat/step_kat.txt`.
 
 `dsig-emit nfa SPEC OUT` instead compiles one user NFA spec (see `Dsig.Emit.NfaSpec`).
@@ -223,8 +223,21 @@ private def allArtifacts (root : System.FilePath) :
       (Dcbor.decode b).bind Dsig.Hypergraph.decodeLinkBundle ==
         some (Dsig.Hypergraph.linkFixtures.map fun (n, s, _, _, lk) =>
           (n.toByteArray.data.toList, s.toByteArray.data.toList, lk.toHg))
-  files := files ++ [(hg / "descriptors" / "chain_links.dsig.cbor", lBytes)]
-  report := report ++ [s!"chain_links\tcbor_bytes={lBytes.size}\tcbor_pin={lPin}"]
+  let (bBytes, bPin) ← bundleArtifact "bench_circuits" Dsig.Hypergraph.benchChecks
+    (Dsig.Hypergraph.encodeHgBundle Dsig.Hypergraph.benchBundle) fun b =>
+      (Dcbor.decode b).bind Dsig.Hypergraph.decodeHgBundle ==
+        some (Dsig.Hypergraph.benchBundle.map fun (n, g) => (n.toByteArray.data.toList, g))
+  let (boBytes, boPin) ← bundleArtifact "bench_optics" Dsig.Hypergraph.benchOpticChecks
+    (Dsig.Hypergraph.encodeOpticBundle Dsig.Hypergraph.benchOptics) fun b =>
+      (Dcbor.decode b).bind Dsig.Hypergraph.decodeOpticBundle ==
+        some (Dsig.Hypergraph.benchOptics.map fun (n, _, o) =>
+          (n.toByteArray.data.toList, o.fwd.toHg, o.rev.toHg, o.residuals))
+  files := files ++ [(hg / "descriptors" / "chain_links.dsig.cbor", lBytes),
+    (hg / "descriptors" / "bench_circuits.dsig.cbor", bBytes),
+    (hg / "descriptors" / "bench_optics.dsig.cbor", boBytes)]
+  report := report ++ [s!"chain_links\tcbor_bytes={lBytes.size}\tcbor_pin={lPin}",
+    s!"bench_circuits\tcbor_bytes={bBytes.size}\tcbor_pin={bPin}",
+    s!"bench_optics\tcbor_bytes={boBytes.size}\tcbor_pin={boPin}"]
   report := report ++ [s!"model_circuits\tcbor_bytes={mBytes.size}\tcbor_pin={mPin}",
     s!"model_optics\tcbor_bytes={moBytes.size}\tcbor_pin={moPin}",
     s!"training_steps\tcbor_bytes={sBytes.size}\tcbor_pin={sPin}"]

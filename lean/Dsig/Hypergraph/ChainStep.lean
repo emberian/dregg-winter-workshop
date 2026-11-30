@@ -27,7 +27,9 @@ def linkHyps (step : Net) : Bool :=
 
 /-- **The link.** If `step` (with `p + d + o` inputs and `o + 1 + 2p + d` outputs, passing
 `linkHyps`) evaluates on `W ++ xt` to `v`, the link evaluates on `W ++ W_next ++ xt` and outputs
-the step's loss output followed by `W' + (-1) W_next`, `W'` the step's last `p` outputs. -/
+the step's output `o` followed by `W' + (-1) W_next`, `W'` the step's outputs from `o + 1 + p + d`
+on (`zipWith` stops at the shorter list; for `trainingStep` they are exactly its `p` updates,
+`chainLink_trainingStep`). The loss wire is read with a `0` default, which `hout` rules out. -/
 theorem chainLink_eval (step : Net) (p d o : Nat) (W Wn xt : List Fp61) (v : Assign)
     (hh : linkHyps step = true) (hW : W.length = p) (hWn : Wn.length = p) (hxt : xt.length = d + o)
     (hin : step.inputs.length = p + (d + o)) (hout : o < step.outputs.length) (hev : step.evalWires (W ++ xt) = some v) :

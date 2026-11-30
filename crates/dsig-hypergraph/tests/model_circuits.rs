@@ -8,6 +8,7 @@ use dsig_hypergraph::open_hypergraph::loader::{
     MODEL_CIRCUITS_CBOR, MODEL_CIRCUITS_PIN, MODEL_OPTICS_CBOR, MODEL_OPTICS_PIN, TRAINING_STEPS_CBOR, TRAINING_STEPS_PIN,
 };
 use dsig_hypergraph::reverse_ad_grad::LoraBonsaiBlock;
+use dsig_hypergraph::open_hypergraph::loader::{BENCH_CIRCUITS_CBOR, BENCH_CIRCUITS_PIN, BENCH_OPTICS_CBOR, BENCH_OPTICS_PIN, bench_circuit};
 use dsig_hypergraph::{LoadError, apply_rotated_hadamard, load_pinned_bundle, model_circuit, model_circuits, optic_of};
 
 const KAT: &str = include_str!("kat/model_kat.txt");
@@ -27,28 +28,60 @@ fn pins_are_the_hashes_of_the_embedded_bundles() {
     assert_eq!(pin_hex(MODEL_CIRCUITS_CBOR), MODEL_CIRCUITS_PIN);
     assert_eq!(pin_hex(MODEL_OPTICS_CBOR), MODEL_OPTICS_PIN);
     assert_eq!(pin_hex(TRAINING_STEPS_CBOR), TRAINING_STEPS_PIN);
+    assert_eq!(pin_hex(BENCH_CIRCUITS_CBOR), BENCH_CIRCUITS_PIN);
+    assert_eq!(pin_hex(BENCH_OPTICS_CBOR), BENCH_OPTICS_PIN);
 }
 
-fn kat_agrees(bundle: &[(String, dsig_hypergraph::OpenHypergraph)]) -> usize {
-    let mut n = 0;
+/// The pinned bench recurrence is `S_t = 3 S_(t-1) + u_t k_t^T` from `S_(-1) = 0`, computed here
+/// directly (`recurrence_step` proves it in Lean), and its optic saves `2 d T` residuals.
+#[test]
+fn bench_recurrence_is_the_rank_one_recurrence() {
+    let (t_steps, d) = (32usize, 32usize);
+    let g = bench_circuit("bench_recurrence_t32_d32").unwrap();
+    let mut rng = SplitMix64::new(4);
+    let x: Vec<Fp> = (0..g.inputs.len()).map(|_| rng.fp()).collect();
+    assert_eq!(x.len(), 2 * d * t_steps);
+    let mut s = vec![Fp::ZERO; d * d];
+    for t in 0..t_steps {
+        let (u, k) = (&x[2 * d * t..2 * d * t + d], &x[2 * d * t + d..2 * d * (t + 1)]);
+        for i in 0..d {
+            for j in 0..d {
+                s[i * d + j] = Fp::new(3) * s[i * d + j] + u[i] * k[j];
+            }
+        }
+    }
+    let y = g.eval(&x).unwrap();
+    assert_eq!(y, s);
+    let mut x2 = x.clone();
+    x2[5] += Fp::ONE;
+    assert_ne!(g.eval(&x2).unwrap(), s);
+    assert_eq!(optic_of(&g).unwrap().residual_wires.len(), 2 * d * t_steps);
+}
+
+/// The names of the KAT lines on which the Rust evaluator disagrees with Lean, and the count of
+/// lines checked.
+fn kat_mismatches(bundle: &[(String, dsig_hypergraph::OpenHypergraph)]) -> (Vec<String>, usize) {
+    let (mut bad, mut n) = (Vec::new(), 0);
     for l in KAT.lines().filter_map(|l| l.strip_prefix("eval ")) {
         let f: Vec<&str> = l.split(' ').collect();
         assert_eq!(f.len(), 3, "eval line {l}");
         assert_ne!(f[2], "none", "Lean evaluator failed on {}", f[0]);
         let g = &bundle.iter().find(|(n, _)| n == f[0]).expect("fixture in bundle").1;
         if g.eval(&csv(f[1])).as_ref() != Ok(&csv(f[2])) {
-            return 0;
+            bad.push(f[0].to_string());
         }
         n += 1;
     }
-    n
+    (bad, n)
 }
 
 /// Every LoRA block and the `agentic_pipeline` LoRA: the Rust evaluator on the pinned circuit
 /// equals the Lean evaluator.
 #[test]
 fn rust_evaluator_agrees_with_the_lean_evaluator() {
-    assert_eq!(kat_agrees(model_circuits()), model_circuits().len() - 2, "all but the Hadamard and the bench block");
+    let (bad, n) = kat_mismatches(model_circuits());
+    assert!(bad.is_empty(), "{bad:?}");
+    assert_eq!(n, model_circuits().len() - 2, "all but the Hadamard and the bench block");
 }
 
 /// A changed base-matrix entry under a fresh pin loads, and the known answers catch it.
@@ -58,7 +91,7 @@ fn a_changed_matrix_entry_is_caught_by_the_known_answers() {
     let g = &mut bundle.iter_mut().find(|(n, _)| n == "lora_8x128_s77_r2_b64").unwrap().1;
     let k = g.params.iter().position(|v| *v != Fp::ZERO).unwrap();
     g.params[k] += Fp::ONE;
-    assert_eq!(kat_agrees(&bundle), 0);
+    assert_eq!(kat_mismatches(&bundle).0, ["lora_8x128_s77_r2_b64"]);
     let mut bytes = MODEL_CIRCUITS_CBOR.to_vec();
     bytes[1000] ^= 1;
     assert_eq!(load_pinned_bundle(&bytes, MODEL_CIRCUITS_PIN).unwrap_err(), LoadError::Pin);

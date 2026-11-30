@@ -1,4 +1,5 @@
 import Dsig.Piop.Core
+import Std.Data.HashSet.Lemmas
 
 /-! # `Dsig.Hypergraph.Ir`: the open-hypergraph circuit IR of `dsig-hypergraph`
 
@@ -247,6 +248,29 @@ def orderedFrom : List Edge → List Nat → Bool
   | ed :: es, d =>
     ed.srcs.all (· ∈ d) && ed.tgts.all (· ∉ d) && decide ed.tgts.Nodup &&
     orderedFrom es (ed.tgts ++ d)
+
+/-- `orderedFrom` with the defined wires in a hash set; the compiled `orderedFrom`
+(`orderedFrom_eq_hash`), so emission checks large netlists in linear time. -/
+def orderedFromH : List Edge → Std.HashSet Nat → Bool
+  | [], _ => true
+  | ed :: es, h =>
+    ed.srcs.all (fun w => h.contains w) && ed.tgts.all (fun w => !h.contains w) && decide ed.tgts.Nodup &&
+    orderedFromH es (h.insertMany ed.tgts)
+
+theorem orderedFromH_spec : ∀ (es : List Edge) (d : List Nat) (h : Std.HashSet Nat),
+    (∀ w, h.contains w = d.contains w) → orderedFromH es h = orderedFrom es d
+  | [], _, _, _ => rfl
+  | ed :: es, d, h, hh => by
+    simp only [orderedFromH, orderedFrom]
+    rw [orderedFromH_spec es (ed.tgts ++ d) _ (fun w => by
+      rw [Std.HashSet.contains_insertMany_list, hh, List.contains_append, Bool.or_comm])]
+    simp [hh]
+
+def orderedFromHash (es : List Edge) (d : List Nat) : Bool := orderedFromH es (Std.HashSet.ofList d)
+
+@[csimp] theorem orderedFrom_eq_hash : @orderedFrom = @orderedFromHash := by
+  funext es d
+  exact (orderedFromH_spec es d _ fun w => Std.HashSet.contains_ofList).symm
 
 /-- The wires defined after the edges, from `d`. -/
 def definedAfter : List Edge → List Nat → List Nat

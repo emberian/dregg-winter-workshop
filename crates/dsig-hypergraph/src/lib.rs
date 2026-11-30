@@ -58,7 +58,7 @@ pub use open_hypergraph::loader::{
 };
 pub use open_hypergraph::{Builder, HgError, Layers, Op, OpenHypergraph, QTerm, Sort, WireId};
 pub use optic_adjoint::{
-    AdjointError, AdjointProof, OpticHypergraph, prove_optic_adjoint, to_optic,
+    AdjointError, AdjointProof, OpticHypergraph, prove_optic_adjoint,
     verify_optic_adjoint,
 };
 pub use row_sis::{

@@ -14,52 +14,12 @@ use dsig_field::rng::{SplitMix64, XofRng};
 use dsig_field::{Ext5, Fp, Transcript};
 use dsig_hypergraph::optic_adjoint::input_vars;
 use dsig_hypergraph::shout_lookup::{prove_reads, verify_reads};
-use dsig_hypergraph::{Builder, OpenHypergraph, ShoutParams, Sort, WireId, prove_optic_adjoint, to_optic, verify_optic_adjoint};
+use dsig_hypergraph::open_hypergraph::loader::bench_circuit;
+use dsig_hypergraph::{OpenHypergraph, ShoutParams, optic_of, prove_optic_adjoint, verify_optic_adjoint};
 use dsig_whir::{WhirParams, commit, stack_columns};
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
-}
-
-fn recurrence(t_steps: usize, d: usize, alpha: Fp, readout: bool) -> OpenHypergraph {
-    let mut b = Builder::new();
-    let z = b.constant(Fp::ZERO);
-    let mut s: Vec<WireId> = vec![z; d * d];
-    let mut outs = Vec::new();
-    for _ in 0..t_steps {
-        let u: Vec<WireId> = (0..d).map(|_| b.input(Sort::Field)).collect();
-        let k: Vec<WireId> = (0..d).map(|_| b.input(Sort::Field)).collect();
-        s = b.rank_one_update(alpha, &s, &u, &k);
-        if readout {
-            let q: Vec<WireId> = (0..d).map(|_| b.input(Sort::Field)).collect();
-            outs.extend(b.var_mat_vec(d, d, false, &s, &q));
-        }
-    }
-    if !readout {
-        outs = s;
-    }
-    for w in outs {
-        b.output(w);
-    }
-    b.finish()
-}
-
-fn layered(rng: &mut SplitMix64, width: usize, depth: usize) -> OpenHypergraph {
-    let mut b = Builder::new();
-    let mut layer: Vec<WireId> = (0..width).map(|_| b.input(Sort::Field)).collect();
-    for _ in 0..depth {
-        layer = (0..width)
-            .map(|_| {
-                let x = layer[(rng.next_u64() % width as u64) as usize];
-                let y = layer[(rng.next_u64() % width as u64) as usize];
-                if rng.next_u64() & 1 == 0 { b.add(x, y) } else { b.mul(x, y) }
-            })
-            .collect();
-    }
-    for w in layer {
-        b.output(w);
-    }
-    b.finish()
 }
 
 fn optic_case(name: &str, g: &OpenHypergraph, seed: u64) {
@@ -99,9 +59,12 @@ fn optic_case(name: &str, g: &OpenHypergraph, seed: u64) {
 }
 
 fn optic() {
-    let (t, d) = (256, 32);
-    let plain = recurrence(t, d, Fp::new(3), false);
-    let optic = to_optic(&plain).unwrap();
+    // The circuits and the optic are Lean-emitted and pinned (`Dsig.Hypergraph.benchNets`).
+    let (t, d) = (32, 32);
+    let t0 = Instant::now();
+    let plain = bench_circuit("bench_recurrence_t32_d32").unwrap();
+    let optic = optic_of(&plain).unwrap();
+    println!("pinned bench circuits and optic loaded in {:.0} ms (once)", ms(t0));
     println!(
         "optic functor, S_t = 3 S_(t-1) + u_t k_t^T, T = {t}, d = {d}: {} forward residuals (2 d T = {}), against T d^2 = {} state cells; rev has {} edges",
         optic.residual_wires.len(),
@@ -109,9 +72,8 @@ fn optic() {
         t * d * d,
         optic.rev.num_edges()
     );
-    optic_case(&format!("recurrence T={t} d={d} with readouts o_t = S_t q_t"), &recurrence(t, d, Fp::new(3), true), 1);
-    let mut rng = SplitMix64::new(5);
-    optic_case("layered circuit width 4096 depth 16", &layered(&mut rng, 4096, 16), 2);
+    optic_case(&format!("recurrence T={t} d={d} with readouts o_t = S_t q_t"), &bench_circuit("bench_recurrence_t32_d32_readout").unwrap(), 1);
+    optic_case("layered circuit width 2048 depth 16", &bench_circuit("bench_layered_w2048_d16").unwrap(), 2);
 }
 
 fn shout() {
