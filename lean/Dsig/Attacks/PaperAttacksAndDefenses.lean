@@ -1025,7 +1025,7 @@ theorem attack4_cks26_nu_bias_vanishes_iff_dvd (q t : Nat) :
   rw [hz]
   decide
 
-/-- Minimal constructive group structure (`0` Mathlib imports). -/
+/-- Minimal constructive group structure. -/
 structure GroupOps (G : Type) where
   mul : G → G → G
   one : G

@@ -3,7 +3,7 @@ import Dsig.Tooth
 
 /-! # `Dsig.Category.HypergraphOptic` — open-hypergraph adjoint optics, quadratic and Hadamard layers, and the layer sumcheck
 
-Zero-Mathlib reverse-mode adjoint calculus over any `LawfulCommRing R`.
+Reverse-mode adjoint calculus over any `LawfulCommRing R`.
 
 1. **Finite pairings and optics.** `Vec R n`, `dot`, and `AdjointOptic R A B` with a forward
    pass that records a tape and a backward pass on cotangents; sequential composition

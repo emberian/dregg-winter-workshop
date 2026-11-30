@@ -3,7 +3,7 @@ import Dsig.Tooth
 /-!
 # `Dsig.Crypto.AkitaLatticePcs` — `R_{p61}` ring arithmetic, monomial-difference cofactors, two-transcript relaxed-SIS extraction (`Lean v4.36.0`)
 
-Core-only (no Mathlib) statements for `crates/dsig-lattice-pcs`, `R_{p61} = Z_{p61}[X]/(X^64 + 1)`.
+Statements for `crates/dsig-lattice-pcs`, `R_{p61} = Z_{p61}[X]/(X^64 + 1)`.
 
 1. **Modulus.** `p61 = 127 · 2^54 + 1`.
    - `r_p61_splits_into_64_distinct_linear_slots`: the 64 odd powers of `psi61` are distinct roots
