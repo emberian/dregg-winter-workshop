@@ -65,6 +65,10 @@ name = "nonlinear_falsifiers"
 path = "src/bin/nonlinear_falsifiers.rs"
 
 [[bin]]
+name = "dark_attention_3proc"
+path = "src/bin/dark_attention_3proc.rs"
+
+[[bin]]
 name = "attention_falsifiers"
 path = "src/bin/attention_falsifiers.rs"
 
