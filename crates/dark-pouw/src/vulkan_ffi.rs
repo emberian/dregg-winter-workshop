@@ -449,6 +449,42 @@ type FnDestroyPipelineLayout = unsafe extern "C" fn(Handle, U64Handle, *const c_
 type FnCreateComputePipelines =
     unsafe extern "C" fn(Handle, U64Handle, u32, *const ComputePipelineCreateInfo, *const c_void, *mut U64Handle) -> i32;
 type FnDestroyPipeline = unsafe extern "C" fn(Handle, U64Handle, *const c_void);
+type FnGetPipelineExecutableStatistics =
+    unsafe extern "C" fn(Handle, *const PipelineExecutableInfo, *mut u32, *mut PipelineExecutableStatistic) -> i32;
+
+/// `VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR`.
+#[repr(C)]
+struct PipelineExecutablePropertiesFeatures {
+    s_type: u32,
+    p_next: *mut c_void,
+    pipeline_executable_info: u32,
+}
+
+/// `VkPipelineExecutableInfoKHR`.
+#[repr(C)]
+struct PipelineExecutableInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    pipeline: U64Handle,
+    executable_index: u32,
+}
+
+/// `VkPipelineExecutableStatisticKHR`; `format` 0 bool32, 1 int64, 2 uint64, 3 float64.
+#[repr(C)]
+struct PipelineExecutableStatistic {
+    s_type: u32,
+    p_next: *mut c_void,
+    name: [c_char; 256],
+    description: [c_char; 256],
+    format: u32,
+    value: u64,
+}
+
+const ST_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES: u32 = 1_000_269_000;
+const ST_PIPELINE_EXECUTABLE_INFO: u32 = 1_000_269_003;
+const ST_PIPELINE_EXECUTABLE_STATISTIC: u32 = 1_000_269_004;
+const PIPELINE_CREATE_CAPTURE_STATISTICS: u32 = 0x40;
+const EXT_PIPELINE_EXECUTABLE_PROPERTIES: &[u8] = b"VK_KHR_pipeline_executable_properties\0";
 type FnCreateDescriptorPool = unsafe extern "C" fn(Handle, *const DescriptorPoolCreateInfo, *const c_void, *mut U64Handle) -> i32;
 type FnDestroyDescriptorPool = unsafe extern "C" fn(Handle, U64Handle, *const c_void);
 type FnAllocateDescriptorSets = unsafe extern "C" fn(Handle, *const DescriptorSetAllocateInfo, *mut U64Handle) -> i32;
@@ -606,6 +642,9 @@ pub struct VkCompute {
     mem_props: MemoryProperties,
     f: DeviceFns,
     pipes: Vec<Pipe>,
+    /// `vkGetPipelineExecutableStatisticsKHR`, when the device was opened with `DPW_VK_PIPELINE_STATS=1`
+    /// (pipelines are then created with statistics capture: register counts, spills, occupancy).
+    get_stats: Option<FnGetPipelineExecutableStatistics>,
     /// Pool of the set [`Self::bind`] writes (pipeline 0), never reset.
     dpool: U64Handle,
     /// Pool of the sets [`Self::run`] caches, and how many it has handed out since its last reset.
@@ -810,21 +849,33 @@ impl VkCompute {
         if int_dot && pr.api_version < VK_API_VERSION_1_3 {
             return Err(format!("{device_name}: shaderIntegerDotProduct needs Vulkan 1.3, device reports {api_version:?}"));
         }
+        let want_stats = std::env::var("DPW_VK_PIPELINE_STATS").is_ok_and(|v| v == "1");
+        let mut exec_props = PipelineExecutablePropertiesFeatures {
+            s_type: ST_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES,
+            p_next: null_mut(),
+            pipeline_executable_info: 1,
+        };
         let mut dot = ShaderIntegerDotProductFeatures {
             s_type: ST_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
-            p_next: null_mut(),
+            p_next: if want_stats { &mut exec_props as *mut _ as *mut c_void } else { null_mut() },
             shader_integer_dot_product: 1,
         };
+        let chain: *const c_void = match (int_dot, want_stats) {
+            (true, _) => &mut dot as *mut _ as *const c_void,
+            (false, true) => &mut exec_props as *mut _ as *const c_void,
+            (false, false) => null(),
+        };
+        let ext_names = [EXT_PIPELINE_EXECUTABLE_PROPERTIES.as_ptr() as *const c_char];
         let dci = DeviceCreateInfo {
             s_type: ST_DEVICE_CREATE_INFO,
-            p_next: if int_dot { &mut dot as *mut _ as *const c_void } else { null() },
+            p_next: chain,
             flags: 0,
             queue_create_info_count: 1,
             p_queue_create_infos: &qci,
             enabled_layer_count: 0,
             pp_enabled_layer_names: null(),
-            enabled_extension_count: 0,
-            pp_enabled_extension_names: null(),
+            enabled_extension_count: want_stats as u32,
+            pp_enabled_extension_names: if want_stats { ext_names.as_ptr() } else { null() },
             p_enabled_features: &enabled,
         };
         let mut device: Handle = null_mut();
@@ -840,6 +891,11 @@ impl VkCompute {
         };
         let mut queue: Handle = null_mut();
         unsafe { (f.get_device_queue)(device, qfi, 0, &mut queue) };
+        let get_stats = if want_stats {
+            Some(unsafe { dev_fn::<FnGetPipelineExecutableStatistics>(gdpa, device, b"vkGetPipelineExecutableStatisticsKHR\0")? })
+        } else {
+            None
+        };
 
         let mut me = Self {
             lib,
@@ -850,6 +906,7 @@ impl VkCompute {
             mem_props,
             f,
             pipes: Vec::new(),
+            get_stats,
             dpool: 0,
             rpool: 0,
             rpool_used: 0,
@@ -994,7 +1051,7 @@ impl VkCompute {
         let cpci = ComputePipelineCreateInfo {
             s_type: ST_COMPUTE_PIPELINE_CREATE_INFO,
             p_next: null(),
-            flags: 0,
+            flags: if self.get_stats.is_some() { PIPELINE_CREATE_CAPTURE_STATISTICS } else { 0 },
             stage: PipelineShaderStageCreateInfo {
                 s_type: ST_PIPELINE_SHADER_STAGE_CREATE_INFO,
                 p_next: null(),
@@ -1012,6 +1069,32 @@ impl VkCompute {
         check("vkCreateComputePipelines", unsafe { (self.f.create_compute_pipelines)(d, 0, 1, &cpci, null(), &mut pipeline) })?;
         self.pipes[id].pipeline = pipeline;
         Ok(PipeId(id))
+    }
+
+    /// The driver's statistics of pipeline `id`'s compute executable (name, value), or an error when the
+    /// device was not opened with `DPW_VK_PIPELINE_STATS=1`.
+    pub fn pipeline_stats(&self, id: PipeId) -> Result<Vec<(String, String)>, String> {
+        let f = self.get_stats.ok_or("pipeline statistics need DPW_VK_PIPELINE_STATS=1 when the device is opened")?;
+        let info = PipelineExecutableInfo { s_type: ST_PIPELINE_EXECUTABLE_INFO, p_next: null(), pipeline: self.pipes[id.0].pipeline, executable_index: 0 };
+        let mut count = 0u32;
+        check("vkGetPipelineExecutableStatisticsKHR", unsafe { f(self.device, &info, &mut count, null_mut()) })?;
+        let mut st: Vec<PipelineExecutableStatistic> = (0..count)
+            .map(|_| PipelineExecutableStatistic { s_type: ST_PIPELINE_EXECUTABLE_STATISTIC, p_next: null_mut(), name: [0; 256], description: [0; 256], format: 0, value: 0 })
+            .collect();
+        check("vkGetPipelineExecutableStatisticsKHR", unsafe { f(self.device, &info, &mut count, st.as_mut_ptr()) })?;
+        let text = |c: &[c_char; 256]| unsafe { std::ffi::CStr::from_ptr(c.as_ptr()) }.to_string_lossy().into_owned();
+        Ok(st[..count as usize]
+            .iter()
+            .map(|x| {
+                let v = match x.format {
+                    0 => (x.value as u32 != 0).to_string(),
+                    1 => (x.value as i64).to_string(),
+                    3 => f64::from_bits(x.value).to_string(),
+                    _ => x.value.to_string(),
+                };
+                (text(&x.name), v)
+            })
+            .collect())
     }
 
     fn init_pools(&mut self, qfi: u32) -> Result<(), String> {
