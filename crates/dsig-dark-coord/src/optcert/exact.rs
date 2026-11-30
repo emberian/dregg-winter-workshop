@@ -11,7 +11,7 @@
 //! `O(m³)` factorization in machine words and `O(m²)` word-sized work per 61 bits of output.
 
 use super::lp::Q;
-use num_bigint::{BigInt, Sign};
+use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
@@ -141,6 +141,8 @@ pub fn solve(a: &[Vec<BigInt>], b: &[Q]) -> Option<(Vec<Q>, SolveStats)> {
     let b_bits = bi.iter().map(|v| v.bits()).max().unwrap_or(0) as f64 + half_log_m;
     let hadamard: f64 = (0..m).map(col_bits).sum::<f64>() + b_bits + 1.0;
     let lu = PRIMES.iter().find_map(|&p| LuModP::new(a, p))?;
+    // the residual update and the verification touch only the nonzeros
+    let sparse: Vec<Vec<(usize, &BigInt)>> = a.iter().map(|r| r.iter().enumerate().filter(|(_, v)| !v.is_zero()).collect()).collect();
     let p = lu.p;
     let pb = BigInt::from(p);
     // pᴷ > 2 H² suffices for reconstruction
@@ -157,7 +159,7 @@ pub fn solve(a: &[Vec<BigInt>], b: &[Q]) -> Option<(Vec<Q>, SolveStats)> {
             acc[i] += &pk * BigInt::from(xk[i]);
         }
         for (i, ri) in r.iter_mut().enumerate() {
-            let ax = a[i].iter().zip(&xk).fold(BigInt::zero(), |s, (aij, &x)| s + aij * BigInt::from(x));
+            let ax = sparse[i].iter().fold(BigInt::zero(), |s, &(j, aij)| s + aij * BigInt::from(xk[j]));
             let (qt, rem) = (&*ri - ax).div_rem(&pb);
             debug_assert!(rem.is_zero(), "lifting residual divisible by p");
             *ri = qt;
@@ -168,7 +170,7 @@ pub fn solve(a: &[Vec<BigInt>], b: &[Q]) -> Option<(Vec<Q>, SolveStats)> {
             let x: Option<Vec<Q>> = acc.iter().map(|u| rational_reconstruct(u, &pk)).collect();
             if let Some(x) = x {
                 let x: Vec<Q> = x.into_iter().map(|v| v / Q::from_integer(den.clone())).collect();
-                if verify(a, &x, b) {
+                if verify(&sparse, &x, b) {
                     let max_bits = x.iter().map(super::lp::bits).max().unwrap_or(0);
                     return Some((x, SolveStats { lifting_steps: steps, max_bits }));
                 }
@@ -181,10 +183,13 @@ pub fn solve(a: &[Vec<BigInt>], b: &[Q]) -> Option<(Vec<Q>, SolveStats)> {
     }
 }
 
-fn verify(a: &[Vec<BigInt>], x: &[Q], b: &[Q]) -> bool {
+/// `A x = b` exactly: `x` over its common denominator `D`, then `Σ aᵢⱼ Nⱼ = bᵢ D` in integers.
+fn verify(a: &[Vec<(usize, &BigInt)>], x: &[Q], b: &[Q]) -> bool {
+    let d = x.iter().fold(BigInt::one(), |l, v| l.lcm(v.denom()));
+    let num: Vec<BigInt> = x.iter().map(|v| v.numer() * (&d / v.denom())).collect();
     a.iter().zip(b).all(|(row, bi)| {
-        let s = row.iter().zip(x).fold(Q::zero(), |s, (aij, xj)| if aij.sign() == Sign::NoSign { s } else { s + xj * Q::from_integer(aij.clone()) });
-        &s == bi
+        let s = row.iter().fold(BigInt::zero(), |s, &(j, aij)| s + aij * &num[j]);
+        Q::from_integer(s) == bi * Q::from_integer(d.clone())
     })
 }
 
@@ -254,7 +259,8 @@ mod tests {
         let a: Vec<Vec<BigInt>> = (0..m).map(|i| (0..m).map(|j| BigInt::from(i as i64 + 1).pow(j as u32)).collect()).collect();
         let b: Vec<Q> = (0..m).map(|i| q_frac(i as i64 * 7 - 3, 5)).collect();
         let (x, st) = solve(&a, &b).unwrap();
-        assert!(verify(&a, &x, &b));
+        let sp: Vec<Vec<(usize, &BigInt)>> = a.iter().map(|r| r.iter().enumerate().filter(|(_, v)| !v.is_zero()).collect()).collect();
+        assert!(verify(&sp, &x, &b));
         assert!(st.lifting_steps >= 2, "{st:?}");
     }
 }
