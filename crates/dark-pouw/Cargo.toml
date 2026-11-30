@@ -77,12 +77,20 @@ name = "nonlinear_falsifiers"
 path = "src/bin/nonlinear_falsifiers.rs"
 
 [[bin]]
+name = "epoch_pouw_bench"
+path = "src/bin/epoch_pouw_bench.rs"
+
+[[bin]]
 name = "stock_lpn_bench"
 path = "src/bin/stock_lpn_bench.rs"
 
 [[bin]]
 name = "dark_attention_3proc"
 path = "src/bin/dark_attention_3proc.rs"
+
+[[bin]]
+name = "qwen35_dark_3proc"
+path = "src/bin/qwen35_dark_3proc.rs"
 
 [[bin]]
 name = "attention_falsifiers"

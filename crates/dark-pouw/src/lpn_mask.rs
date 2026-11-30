@@ -561,10 +561,24 @@ impl LpnSettleKey {
     /// Accepts `Y` iff `Y r_l = sum_c partial_c[l] mod p` for every row and probe, with one partial from each custodian
     /// `0, 1, 2` in order. A failed probe retires the key.
     pub fn settle(&self, partials: [&ProbePartial; 3], y: Vec<u32>, t_tok: usize) -> Result<SettledLpn, LpnReject> {
+        SETTLE_CALLS.with(|c| c.set(c.get() + 1));
         let mut retired = self.retired.lock().expect("settle key lock poisoned");
         if *retired {
             return Err(LpnReject::Retired);
         }
+        let res = self.residuals(partials, &y, t_tok)?;
+        let probes = self.r.len();
+        if let Some(pos) = res.iter().position(|&e| e != 0) {
+            *retired = true;
+            return Err(LpnReject::Probe { row: pos / probes, probe: pos % probes });
+        }
+        let batches = [partials[0].batch, partials[1].batch, partials[2].batch];
+        Ok(SettledLpn { t_tok, n: self.n, call: partials[0].call, w_digest: self.w_digest, batches, y })
+    }
+
+    /// The probe residuals `Y r_l - sum_c partial_c[l] mod p` (`T x LPN_PROBES`, row-major) after the shape, party,
+    /// call and range checks; all zero for an honest product.
+    fn residuals(&self, partials: [&ProbePartial; 3], y: &[u32], t_tok: usize) -> Result<Vec<u64>, LpnReject> {
         let n = self.n;
         if partials.iter().enumerate().any(|(c, q)| q.party != c) {
             return Err(LpnReject::Parties);
@@ -579,23 +593,48 @@ impl LpnSettleKey {
         if y.iter().any(|&v| v as u64 >= P31) {
             return Err(LpnReject::Range);
         }
-        let bad = par_map(t_tok, |i| {
-            for (l, rl) in self.r.iter().enumerate() {
-                let lhs = (y[i * n..(i + 1) * n].iter().zip(rl).map(|(&a, &b)| a as u128 * b as u128).sum::<u128>() % P31 as u128) as u64;
-                let rhs = partials.iter().fold(0u64, |acc, q| add31(acc, q.dots[i * probes + l]));
-                if lhs != rhs {
-                    return Some(l);
-                }
-            }
-            None
-        });
-        if let Some((row, probe)) = bad.into_iter().enumerate().find_map(|(i, b)| b.map(|l| (i, l))) {
-            *retired = true;
-            return Err(LpnReject::Probe { row, probe });
-        }
-        let batches = [partials[0].batch, partials[1].batch, partials[2].batch];
-        Ok(SettledLpn { t_tok, n, call: partials[0].call, w_digest: self.w_digest, batches, y })
+        Ok(par_map(t_tok, |i| {
+            self.r
+                .iter()
+                .enumerate()
+                .map(|(l, rl)| {
+                    let lhs = (y[i * n..(i + 1) * n].iter().zip(rl).map(|(&a, &b)| a as u128 * b as u128).sum::<u128>() % P31 as u128) as u64;
+                    let rhs = partials.iter().fold(0u64, |acc, q| add31(acc, q.dots[i * probes + l]));
+                    sub31(lhs, rhs)
+                })
+                .collect::<Vec<u64>>()
+        })
+        .concat())
     }
+
+    /// Optimistic settlement for an epoch ([`crate::epoch_pouw`]): the token for unmasking now, and the residuals the
+    /// epoch folds into one check before anything is released. Refuses a retired key.
+    pub(crate) fn optimistic(&self, partials: [&ProbePartial; 3], y: Vec<u32>, t_tok: usize) -> Result<(SettledLpn, Vec<u64>), LpnReject> {
+        if *self.retired.lock().expect("settle key lock poisoned") {
+            return Err(LpnReject::Retired);
+        }
+        let res = self.residuals(partials, &y, t_tok)?;
+        let batches = [partials[0].batch, partials[1].batch, partials[2].batch];
+        Ok((SettledLpn { t_tok, n: self.n, call: partials[0].call, w_digest: self.w_digest, batches, y }, res))
+    }
+
+    pub fn is_retired(&self) -> bool {
+        *self.retired.lock().expect("settle key lock poisoned")
+    }
+
+    /// Retires the key (an epoch whose folded check failed used it).
+    pub(crate) fn retire(&self) {
+        *self.retired.lock().expect("settle key lock poisoned") = true;
+    }
+}
+
+thread_local! {
+    static SETTLE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Calls of [`LpnSettleKey::settle`] made on this thread: the epoch path must not make any.
+pub fn settle_calls() -> u64 {
+    SETTLE_CALLS.with(|c| c.get())
 }
 
 impl LpnCorrection {
