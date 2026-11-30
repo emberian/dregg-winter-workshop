@@ -1,6 +1,5 @@
 import Dsig.Horn.Gfp
 import Dsig.Horn.Ctl
-import Dsig.Tooth
 
 /-! # Invariants: `EG` and `AG` through the greatest-fixpoint descriptor
 
@@ -17,9 +16,9 @@ The specification (`HoldsNu`) does not mention fixpoints: `EG a` at `w` is an in
 encoding means its subformula. `nuCtlDescriptor_sound` composes it with
 `hornGfpDescriptor_sound`.
 
-There are no least-fixpoint operators here, and there cannot be: `tooth_gfp_admits_unfounded_eu`
+There are no least-fixpoint operators here, and there cannot be: `gfp_reading_of_eu_rules_accepts_unfounded_eu`
 shows the `E[p U q]` rules of `Dsig.Horn.Ctl` admit a self-justifying cycle in a post-fixpoint, at
-a world where `E[p U q]` is false. `tooth_eg_without_successor` shows `EG` needs its successor
+a world where `E[p U q]` is false. `eg_without_successor_accepts_deadlock` shows `EG` needs its successor
 atom: without it a deadlocked world satisfies `EG p`. -/
 namespace Dsig.Horn.CtlNu
 

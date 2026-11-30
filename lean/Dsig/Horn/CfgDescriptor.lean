@@ -1,6 +1,5 @@
 import Dsig.Horn.Basic
 import Dsig.Horn.Cfg
-import Dsig.Tooth
 
 /-! # Parse certificates through the `datalog` descriptor
 
@@ -15,12 +14,12 @@ derivation, and `cfgProgram_sound` turns the derivation into a parse. The verifi
 public EDB rows to the word's encoding and the goal to `(ntRel G.start, [0, |w|, 0])`; the parse
 tree stays in the committed columns.
 
-Teeth (semantic: each names a weakening of the translation or of the verifier and a word outside
+Negative results (semantic: each names a weakening of the translation or of the verifier and a word outside
 the language that the weakened version accepts):
 
-* `tooth_cfg_prover_edb`: if the prover chooses the EDB, a forged `tok` fact parses `b` as `a`.
-* `tooth_cfg_any_letter`: a translation whose terminal atoms forget the letter parses `b`.
-* `tooth_cfg_unchained`: a translation whose body atoms do not share positions parses `aabb`
+* `cfg_forged_tok_fact_parses_nonmember`: if the prover chooses the EDB, a forged `tok` fact parses `b` as `a`.
+* `cfg_letterless_terminal_parses_nonmember`: a translation whose terminal atoms forget the letter parses `b`.
+* `cfg_unchained_positions_parse_aabb`: a translation whose body atoms do not share positions parses `aabb`
   with `S → a b`. -/
 namespace Dsig.Horn.Cfg
 
@@ -71,7 +70,7 @@ example : (cfgCircuit bracketGrammar 5 5).wf = true := by decide
 #guard ((parseDatalog (cfgDlText bracketGrammar 5 5)).toOption.map (·.circuit)) ==
   some (cfgCircuit bracketGrammar 5 5)
 
-/-! ## Teeth -/
+/-! ## Negative results -/
 
 /-- `S → a` with `a = 1`; the word `[2]` is not in its language. -/
 def oneLetter : Grammar := { start := 0, prods := [(0, [.t 1])] }
@@ -85,7 +84,7 @@ theorem oneLetter_rejects_two : ¬ oneLetter.Language [2] := by
     cases hs
 
 /-- If the prover chooses the EDB, the fact `tok(0, 1, 1)` parses the word `[2]`. -/
-#tooth tooth_cfg_prover_edb :
+theorem cfg_forged_tok_fact_parses_nonmember :
     Derives (cfgProgram oneLetter) [(tokRel, [0, 1, 1])] (goalOf oneLetter [2]) ∧
       ¬ ((tokRel, [0, 1, 1]) ∈ wordEdb [2]) ∧ ¬ oneLetter.Language [2] :=
   ⟨Derives.fire (r := prodRule (0, [.t 1])) (fun v => if v = 0 then 0 else 1)
@@ -104,7 +103,7 @@ def anyLetterProgram (G : Grammar) : Program :=
     p.2.zipIdx.map fun (X, m) => symAtomAnyLetter m X⟩⟩
 
 /-- Forgetting the letter parses `[2]` with `S → 1` from the honest EDB. -/
-#tooth tooth_cfg_any_letter :
+theorem cfg_letterless_terminal_parses_nonmember :
     Derives (anyLetterProgram oneLetter) (wordEdb [2]) (goalOf oneLetter [2]) ∧
       ¬ Derives (cfgProgram oneLetter) (wordEdb [2]) (goalOf oneLetter [2]) :=
   ⟨Derives.fire (r := ⟨⟨ntRel 0, [.var 0, .var 1]⟩, [symAtomAnyLetter 0 (.t 1)]⟩)
@@ -131,7 +130,7 @@ def unchainedAb : Program :=
     [⟨tokRel, [.var 0, .const 1, .var 1]⟩, ⟨tokRel, [.var 2, .const 2, .var 3]⟩]⟩]⟩
 
 /-- Unchained positions parse `aabb` with `S → a b` from the honest EDB. -/
-#tooth tooth_cfg_unchained :
+theorem cfg_unchained_positions_parse_aabb :
     Derives unchainedAb (wordEdb [1, 1, 2, 2]) (goalOf ab [1, 1, 2, 2]) ∧
       ¬ Derives (cfgProgram ab) (wordEdb [1, 1, 2, 2]) (goalOf ab [1, 1, 2, 2]) :=
   ⟨Derives.fire (r := unchainedAb.rules[0]) (fun v => [0, 1, 3, 4].getD v 0) List.mem_cons_self

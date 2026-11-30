@@ -261,7 +261,7 @@ fn horn_egraph_distributivity_and_commutativity() {
 
 // ---- invariants through the greatest-fixpoint descriptor: AG (p | q) & EG p & AX true ----
 
-/// Subformula indices of `nuFixture`, pinned in `Dsig.Horn.CtlNuTeeth`.
+/// Subformula indices of `nuFixture`, pinned in `Dsig.Horn.CtlNuFixture`.
 const AG_PQ: usize = 3;
 const EG_P: usize = 5;
 const AX_TT: usize = 7;
@@ -334,17 +334,17 @@ fn horn_ctl_nu_invariants() {
     assert_proof_rejected(c.verify(&edb, &forged, &proof), "forged EG at an absent world");
 }
 
-/// The circuit-level tooth of `tooth_gfp_admits_unfounded_eu`: the least-fixpoint CTL program
+/// The circuit-level counterpart of `gfp_reading_of_eu_rules_accepts_unfounded_eu`: the least-fixpoint CTL program
 /// under the rank-free descriptor accepts a self-justifying `E[p U q]` at a `p`-loop where `q`
 /// never holds; the same witness against the real (rank-bounded) `horn_ctl` descriptor is rejected.
 #[test]
-fn horn_tooth_rank_free_descriptor_accepts_unfounded_eu() {
+fn rank_free_descriptor_accepts_unfounded_eu_rank_bounded_rejects() {
     let weak = load(
-        include_bytes!("kat/horn_ctl_gfp_tooth.dsig.cbor"),
-        include_str!("kat/horn_ctl_gfp_tooth.dlprog"),
-        include_str!("kat/horn_ctl_gfp_tooth.pins"),
+        include_bytes!("kat/horn_ctl_lfp_rules_rank_free.dsig.cbor"),
+        include_str!("kat/horn_ctl_lfp_rules_rank_free.dlprog"),
+        include_str!("kat/horn_ctl_lfp_rules_rank_free.pins"),
     )
-    .expect("pinned tooth");
+    .expect("pinned horn_ctl_lfp_rules_rank_free");
     let real = CtlCertificate::ctl_fixture();
     let m = Kripke { succs: vec![vec![0]], label: vec![vec![true, false]] };
     let (edb, goal) = real.statement(&m, EU_PQ, 0).unwrap();

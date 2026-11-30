@@ -1,6 +1,5 @@
 import Dsig.Horn.Basic
 import Dsig.Horn.Congruence
-import Dsig.Tooth
 
 /-! # E-graph certificates through the `datalog` descriptor
 
@@ -18,12 +17,12 @@ The public DAG must contain every e-node the explanation mentions, including the
 sides the rules produced, so the size of the e-graph is public. Hiding it needs e-nodes as private
 facts with a functional key, which the `datalog` descriptor does not have (its EDB rows are public).
 
-Teeth:
-* `tooth_egraph_cong_ignores_op`: congruence that does not require the same operator equates
+Negative results:
+* `egraph_cong_ignoring_op_equates_sum_and_product`: congruence that does not require the same operator equates
   `a + b` and `a · b` with no rules at all.
-* `tooth_egraph_rule_rhs_unchecked`: a rule instance whose right-hand side is not matched
+* `egraph_unmatched_rule_rhs_equates_unrelated_terms`: a rule instance whose right-hand side is not matched
   against e-nodes (the prover names it) equates `a + 0` and `b` with `R = {x + 0 = x}`.
-* `tooth_egraph_prover_edb`: an EDB holding an `eq` fact equates two distinct leaves.
+* `egraph_forged_eq_fact_equates_distinct_leaves`: an EDB holding an `eq` fact equates two distinct leaves.
 
 Each comes with the algebra (`Alg`) that separates the two terms while satisfying `R`, so the
 real program cannot derive them (`Equiv.eval_eq` and `dagEqProgram_sound`). -/
@@ -143,7 +142,7 @@ example : Equiv ringRules (.node timesOp (.leaf 10) (.node plusOp (.leaf 11) (.l
     fixture_derives
   exact this
 
-/-! ## Teeth -/
+/-! ## Negative results -/
 
 /-- `0 = a`, `1 = b`, `2 = a + b`, `3 = a · b`. -/
 def sumProdDag : List DNode := [.leaf 10, .leaf 11, .node plusOp 0 1, .node timesOp 0 1]
@@ -164,7 +163,7 @@ def congIgnoresOp : Program :=
       [⟨nodeRel, [.var 0, .var 1, .var 2, .var 3]⟩, ⟨nodeRel, [.var 4, .var 7, .var 5, .var 6]⟩,
        ⟨eqRel, [.var 2, .var 5]⟩, ⟨eqRel, [.var 3, .var 6]⟩]⟩]⟩
 
-#tooth tooth_egraph_cong_ignores_op :
+theorem egraph_cong_ignoring_op_equates_sum_and_product :
     Derives congIgnoresOp (dagEdb sumProdDag) (eqFact 2 3) ∧
       ¬ Derives (eqProgram []) (dagEdb sumProdDag) (eqFact 2 3) := by
   refine ⟨?_, fun h => sumProd_not_equiv
@@ -203,7 +202,7 @@ def rhsUnchecked : Program :=
   ⟨4, baseRules ++ [⟨⟨eqRel, [.var 1, .var 3]⟩,
     [⟨nodeRel, [.var 1, .const plusOp, .var 0, .var 2]⟩, ⟨leafRel, [.var 2, .const zeroC]⟩]⟩]⟩
 
-#tooth tooth_egraph_rule_rhs_unchecked :
+theorem egraph_unmatched_rule_rhs_equates_unrelated_terms :
     Derives rhsUnchecked (dagEdb plusZeroDag) (eqFact 2 3) ∧
       ¬ Derives (eqProgram plusZero) (dagEdb plusZeroDag) (eqFact 2 3) := by
   refine ⟨?_, fun h => plusZero_not_equiv
@@ -218,7 +217,7 @@ def rhsUnchecked : Program :=
       · exact Derives.edb (by decide))
 
 /-- An EDB with the fact `eq(0, 1)` equates the leaves `a` and `b`. -/
-#tooth tooth_egraph_prover_edb :
+theorem egraph_forged_eq_fact_equates_distinct_leaves :
     Derives (eqProgram []) [eqFact 0 1] (eqFact 0 1) ∧
       ¬ Equiv [] (decode sumProdDag 0) (decode sumProdDag 1) := by
   refine ⟨Derives.edb List.mem_cons_self, fun h => ?_⟩
