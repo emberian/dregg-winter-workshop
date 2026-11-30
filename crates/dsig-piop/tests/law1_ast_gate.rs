@@ -161,7 +161,7 @@ const VALUE_TYPES: &[(&str, &str, &str)] = &[
 /// sites lowers the count (to deletion when the move lands). Relative to `crates/`.
 const OPEN_MOVES: &[(&str, usize, &str)] = &[
     ("dsig-catena/src/lower.rs", 10, "M9: Catena runtime graphs to regions"),
-    ("dsig-hypergraph/src/open_hypergraph.rs", 55, "M7: hypergraph circuit IR and builder"),
+    ("dsig-hypergraph/src/open_hypergraph.rs", 56, "M7: hypergraph circuit IR and builder"),
     ("dsig-hypergraph/src/pancake_catena_weld.rs", 144, "M11: Pancake/RVSDG region lowering"),
     ("dsig-hypergraph/tests/open_hypergraph.rs", 11, "M7: tests of the IR's own operations (identity, swap, singleton, op patterns of specialized graphs)"),
 ];

@@ -186,8 +186,8 @@ const KEYS: [&str; 10] =
 
 /// One `Dsig.Hypergraph.encodeHg` map.
 /// A hypergraph from its netlist: wire sorts, edges `(op, payload, sources, targets)` in list
-/// order with each payload at the offset its op names (payloads laid out in edge order), and the
-/// two legs; refused unless it passes `validate`. The constructor for netlists read from the
+/// order with each payload of its op's length at the offset its op names (payloads laid out in
+/// edge order), and the two legs; refused unless it passes `validate`. The constructor for netlists read from the
 /// Lean term of a pinned region (`pancake_catena_weld::region_of_lean_term`).
 pub(crate) fn hypergraph_of_netlist(
     wires: Vec<Sort>,
@@ -207,7 +207,7 @@ pub(crate) fn hypergraph_of_netlist(
         params: Vec::new(),
     };
     for (op, pl, srcs, tgts) in edges {
-        if op.payload_len() > 0 && op.with_at(g.params.len()) != op {
+        if pl.len() != op.payload_len() || (op.payload_len() > 0 && op.with_at(g.params.len()) != op) {
             return Err(HgError::Csr);
         }
         g.ops.push(op);
