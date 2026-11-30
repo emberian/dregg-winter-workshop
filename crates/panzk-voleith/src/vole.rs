@@ -295,6 +295,11 @@ impl VoleHash {
         self.alpha.len()
     }
 
+    /// `alpha[j][i]`: row `j`'s key for block `i` of `x0`.
+    pub fn alpha(&self) -> &[Vec<Gf>] {
+        &self.alpha
+    }
+
     /// The `5 r` words of `H(x)`.
     pub fn hash(&self, x: &[u64]) -> Vec<u64> {
         let y: Vec<Gf> = (0..self.blocks).map(|i| from_words(&x[FIELD_WORDS * i..])).collect();
