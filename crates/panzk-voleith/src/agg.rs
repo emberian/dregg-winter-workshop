@@ -463,7 +463,25 @@ pub enum Lie {
 /// spine, and run the coprocessor.
 pub fn prove_agg(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed_bytes: [u8; 32]) -> Result<AggProof, VoleError> {
     let (msg1, st) = commit(inst, params, w, seed_bytes, Masking::Full)?;
-    finish_agg(msg1, st, params, Lie::None)
+    Ok(finish_agg(msg1, st, params, Lie::None, None)?.0)
+}
+
+/// [`prove_agg`] with late claims, as [`crate::prove_linked`]: after the table root (which fixes
+/// `d`) and the consistency messages, `ext` (the other proof's commitment) is absorbed and the
+/// link challenge drawn; `late` maps it to claims, which join the instance's claims in the
+/// Quicksilver check and are absorbed before `chi`. Returns the proof and the late claims.
+pub fn prove_agg_linked(
+    inst: Instance<'_>,
+    params: &Params,
+    w: Vec<bool>,
+    seed_bytes: [u8; 32],
+    ext: &[u8],
+    late: impl FnOnce(&Digest) -> crate::LateClaims,
+) -> Result<(AggProof, crate::LateClaims), VoleError> {
+    let (msg1, st) = commit(inst, params, w, seed_bytes, Masking::Full)?;
+    let mut late = Some(late);
+    let mut f = |d: &Digest| (late.take().expect("drawn once"))(d);
+    finish_agg(msg1, st, params, Lie::None, Some((ext, &mut f)))
 }
 
 /// [`prove_agg`] without the witness check, and with a `lie`: a prover that lies (soundness
@@ -471,11 +489,34 @@ pub fn prove_agg(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed_bytes: 
 #[doc(hidden)]
 pub fn prove_agg_lying(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed_bytes: [u8; 32], lie: Lie) -> Result<AggProof, VoleError> {
     let (msg1, st) = commit_unchecked(inst, params, w, seed_bytes, Masking::Full)?;
-    finish_agg(msg1, st, params, lie)
+    Ok(finish_agg(msg1, st, params, lie, None)?.0)
 }
 
-fn finish_agg(msg1: Msg1, st: ProverState<'_>, params: &Params, lie: Lie) -> Result<AggProof, VoleError> {
-    let shape = &st.shape;
+const LABEL_LINK: &[u8] = b"panzk-voleith/agg/link";
+
+/// The link challenge: `ext`, length-prefixed, then a seed.
+fn link(t: &mut BinTranscript, ext: &[u8]) -> Digest {
+    t.absorb(LABEL_LINK, &(ext.len() as u64).to_le_bytes());
+    t.absorb(LABEL_LINK, ext);
+    seed(t)
+}
+
+/// Absorb late claims: count, then per claim its constant, wires and value.
+fn absorb_late(t: &mut BinTranscript, late: &[(Lin, bool)]) {
+    let mut buf = (late.len() as u32).to_le_bytes().to_vec();
+    for (l, b) in late {
+        buf.extend_from_slice(&(l.c as u32).to_le_bytes());
+        buf.extend_from_slice(&(l.ws.len() as u32).to_le_bytes());
+        l.ws.iter().for_each(|w| buf.extend_from_slice(&w.to_le_bytes()));
+        buf.extend_from_slice(&(*b as u32).to_le_bytes());
+    }
+    t.absorb(LABEL_LINK, &buf);
+}
+
+type Link<'b> = Option<(&'b [u8], &'b mut dyn FnMut(&Digest) -> crate::LateClaims)>;
+
+fn finish_agg(msg1: Msg1, mut st: ProverState<'_>, params: &Params, lie: Lie, link_to: Link<'_>) -> Result<(AggProof, crate::LateClaims), VoleError> {
+    let shape = &st.shape.clone();
     let ts = TableShape::new(shape, params);
     let layout = ts.layout();
     let seg = layout.id(SEGMENT).expect("the segment");
@@ -513,6 +554,20 @@ fn finish_agg(msg1: Msg1, st: ProverState<'_>, params: &Params, lie: Lie) -> Res
     t.absorb(LABEL_MSG, &msg2.h_v);
     hc.iter().for_each(|x| absorb_words(&mut t, x));
     t.absorb_ext(LABEL_MSG, &cstar);
+    let mut extra = Vec::new();
+    if let Some((ext, late)) = link_to {
+        let cl = link(&mut t, ext);
+        extra = late(&cl);
+        let wires = st.inst.circuit.wires();
+        if extra.iter().any(|(l, _)| l.ws.iter().any(|&i| i as usize >= wires)) {
+            return Err(VoleError::Claim);
+        }
+        if !extra.iter().all(|(l, b)| l.eval(&st.w) == *b) {
+            return Err(VoleError::Witness);
+        }
+        absorb_late(&mut t, &extra);
+        st.inst.claims.extend(extra.iter().cloned());
+    }
     let c2 = seed(&mut t);
     let msg3 = st.respond2(&c2);
     t.absorb_ext(LABEL_MSG, &[msg3.a_tilde, msg3.b_tilde]);
@@ -541,7 +596,7 @@ fn finish_agg(msg1: Msg1, st: ProverState<'_>, params: &Params, lie: Lie) -> Res
     let mut rng = XofRng::from_seed([0; 32]);
     let qs = sp.run(&co, &mut rng, &mut t).map_err(|_| VoleError::Quicksilver)?;
     let opening = sp.open(&mut t).map_err(|_| VoleError::Commitment)?;
-    Ok(AggProof {
+    Ok((AggProof {
         iv: msg1.iv,
         h_com: msg1.h_com,
         u_hash: msg2.u_hash,
@@ -553,7 +608,7 @@ fn finish_agg(msg1: Msg1, st: ProverState<'_>, params: &Params, lie: Lie) -> Res
         openings,
         qs,
         opening,
-    })
+    }, extra))
 }
 
 /// The hidden leaves a proof was made under (soundness tests, to aim a lie at a tree whose
@@ -578,7 +633,39 @@ pub fn hidden_of(inst: &Instance<'_>, params: &Params, proof: &AggProof) -> Resu
 
 /// Verify an aggregate proof of `inst`.
 pub fn verify_agg(inst: &Instance<'_>, params: &Params, proof: &AggProof) -> Result<(), VoleError> {
+    verify_agg_inner(inst, params, proof, None)
+}
+
+/// The link challenge a linked aggregate was made under, from which the verifier computes the
+/// late claims it expects (as [`crate::link_challenge`]).
+pub fn agg_link_challenge(inst: &Instance<'_>, params: &Params, proof: &AggProof, ext: &[u8]) -> Result<Digest, VoleError> {
     let shape = Shape::new(inst, params)?;
+    let ts = TableShape::new(&shape, params);
+    let mut t = BinTranscript::new(b"panzk-voleith/agg");
+    let stmt = statement(&shape, &proof.iv, &proof.h_com);
+    SpineVerifier::new(ts.layout(), &proof.opening.commitment, BinTarget::Qrom128, &stmt, &mut t).map_err(|_| VoleError::Shape("table"))?;
+    let _c1 = seed(&mut t);
+    absorb_words(&mut t, &proof.u_hash);
+    t.absorb(LABEL_MSG, &proof.h_v);
+    proof.hc.iter().for_each(|x| absorb_words(&mut t, x));
+    t.absorb_ext(LABEL_MSG, &proof.cstar);
+    Ok(link(&mut t, ext))
+}
+
+/// Verify a linked aggregate against `ext` and the late claims the caller computed from
+/// [`agg_link_challenge`]. A caller that takes the late claims' forms from the prover has no link.
+pub fn verify_agg_linked(inst: &Instance<'_>, params: &Params, proof: &AggProof, ext: &[u8], late: &[(Lin, bool)]) -> Result<(), VoleError> {
+    verify_agg_inner(inst, params, proof, Some((ext, late)))
+}
+
+fn verify_agg_inner(inst0: &Instance<'_>, params: &Params, proof: &AggProof, link_to: Option<(&[u8], &[(Lin, bool)])>) -> Result<(), VoleError> {
+    let shape = Shape::new(inst0, params)?;
+    let mut all = inst0.clone();
+    if let Some((_, late)) = link_to {
+        all.claims.extend(late.iter().cloned());
+        Shape::new(&all, params)?;
+    }
+    let inst = &all;
     let rows = params.hash_rows;
     let b = params.seed.bytes();
     if proof.openings.len() != params.tau()
@@ -604,6 +691,10 @@ pub fn verify_agg(inst: &Instance<'_>, params: &Params, proof: &AggProof) -> Res
     t.absorb(LABEL_MSG, &proof.h_v);
     proof.hc.iter().for_each(|x| absorb_words(&mut t, x));
     t.absorb_ext(LABEL_MSG, &proof.cstar);
+    if let Some((ext, late)) = link_to {
+        let _cl = link(&mut t, ext);
+        absorb_late(&mut t, late);
+    }
     let c2 = seed(&mut t);
     t.absorb_ext(LABEL_MSG, &[proof.msg3.a_tilde, proof.msg3.b_tilde]);
     let c3seed = seed(&mut t);

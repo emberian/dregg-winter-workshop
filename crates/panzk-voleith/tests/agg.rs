@@ -169,3 +169,41 @@ fn a_compression_aggregates() {
     let proof = prove_agg(inst.clone(), &p, c.eval(&pin), [1; 32]).unwrap();
     assert_eq!(verify_agg(&inst, &p, &proof), Ok(()));
 }
+
+/// The linked aggregate: late claims from a challenge drawn after the table root (which fixes
+/// `d`) and the external commitment, as `prove_linked` takes them for the passkey's MAC link.
+#[test]
+fn linked_aggregates_bind_the_late_claims_and_the_external_commitment() {
+    use panzk_voleith::agg::{agg_link_challenge, prove_agg_linked, verify_agg_linked};
+    use panzk_xorand::Lin;
+    let forms = |chall: &[u8]| -> Vec<Lin> {
+        (0..4).map(|k| Lin { c: chall[k] & 1 == 1, ws: (0..9u32).filter(|&i| (chall[k + 4] >> (i % 8)) & 1 == 1).collect() }).collect()
+    };
+    let c = Circuit::parse(TEXT).unwrap();
+    let pin = [true, false, true, true];
+    let inst = instance(&c, &pin);
+    let w = c.eval(&pin);
+    let p = Params::qrom_agg();
+    let ext = b"the other proof's commitment";
+    let (proof, late) = prove_agg_linked(inst.clone(), &p, w.clone(), [4; 32], ext, |ch| {
+        forms(ch).into_iter().map(|l| {
+            let v = l.eval(&w);
+            (l, v)
+        }).collect()
+    })
+    .unwrap();
+    let ch = agg_link_challenge(&inst, &p, &proof, ext).unwrap();
+    let expect: Vec<(Lin, bool)> = forms(&ch).into_iter().zip(&late).map(|(l, (_, v))| (l, *v)).collect();
+    assert_eq!(expect, late, "the prover's forms are the challenge's");
+    assert_eq!(verify_agg_linked(&inst, &p, &proof, ext, &expect), Ok(()));
+    for k in 0..expect.len() {
+        let mut bad = expect.clone();
+        bad[k].1 ^= true;
+        assert!(verify_agg_linked(&inst, &p, &proof, ext, &bad).is_err(), "late claim {k} flipped");
+    }
+    assert!(verify_agg_linked(&inst, &p, &proof, b"another commitment", &expect).is_err(), "ext is bound");
+    assert!(verify_agg(&inst, &p, &proof).is_err(), "a linked aggregate is not a plain one");
+    // A late claim the wires do not satisfy is refused by the prover.
+    let r = prove_agg_linked(inst.clone(), &p, w.clone(), [4; 32], ext, |_| vec![(Lin { c: false, ws: vec![0] }, !w[0])]);
+    assert!(r.is_err());
+}
