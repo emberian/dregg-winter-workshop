@@ -1332,8 +1332,9 @@ fn impl_blocks(t: &[Tok]) -> Vec<(String, usize, usize)> {
 /// `(name, first line, last line)` of the items a [`TAPE_HOME`] entry can name: `struct`/`enum`
 /// items and functions, each qualified by every enclosing `mod`, `impl` (its self type), `trait`
 /// and function, joined by `::` (`Pinned::build_tape`, `outer::inner`); a trait method without a
-/// body covers its declaration. Waivers are line ranges, so an item sharing a line with another
-/// item would waive it too (the tree is rustfmt-formatted: one item per line).
+/// body covers its declaration. Waivers are line ranges: an item nested in an allowlisted function
+/// is part of it, and an item sharing a line with another would waive it too (the tree is
+/// rustfmt-formatted: one item per line).
 fn tape_items(t: &[Tok]) -> Vec<(String, usize, usize)> {
     let mut scopes = impl_blocks(t);
     // `(name, keyword index, first line, last line)` before qualification.

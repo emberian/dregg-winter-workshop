@@ -1186,8 +1186,11 @@ mod tests {
             f(&mut v);
             v
         };
-        let cases: [(&str, Vec<Vec<Fp>>, u64); 6] = [
+        let cases: [(&str, Vec<Vec<Fp>>, u64); 9] = [
             ("a note bit that is not a bit", mutate(&|v| v[1][22 + 7] = Fp::new(2)), 4),
+            ("the first note bit not a bit", mutate(&|v| v[0][22] = Fp::new(2)), 4),
+            ("the last note bit not a bit", mutate(&|v| v[0][60] = Fp::new(2)), 4),
+            ("a parameter vector one too long", mutate(&|v| v[0].push(Fp::ZERO)), 4),
             ("a note top of 26 bits", mutate(&|v| v[0][61] = Fp::new(1 << 25)), 4),
             ("a public tick of 8 bits", mutate(&|v| { v[0][62] = Fp::new(128); v[1][62] = Fp::new(128) }), 4),
             ("orders at different public ticks", mutate(&|v| v[1][62] = Fp::new(6)), 4),
