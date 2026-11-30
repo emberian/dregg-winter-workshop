@@ -97,6 +97,9 @@ pub fn scaled_costs(a: &Assignment, perturb: Option<u64>) -> Vec<i64> {
 pub trait Engine {
     fn step(&mut self, beta: f64);
     fn rounded_u(&self) -> Vec<i64>;
+    /// `f_i + g_j − c_ij` (row-major, cost units): the log of the entropic plan up to `β` and a
+    /// constant, on the engine's own (possibly perturbed) costs.
+    fn log_plan(&self) -> Vec<f64>;
 }
 
 fn transpose<T: Copy>(n: usize, c: &[T]) -> Vec<T> {
@@ -144,6 +147,11 @@ impl Engine for LogF64 {
 
     fn rounded_u(&self) -> Vec<i64> {
         self.f.iter().map(|&x| x.round() as i64).collect()
+    }
+
+    fn log_plan(&self) -> Vec<f64> {
+        let n = self.n;
+        (0..n * n).map(|k| self.f[k / n] + self.g[k % n] - self.c[k]).collect()
     }
 }
 
@@ -238,6 +246,11 @@ impl Engine for LogFixed {
     fn rounded_u(&self) -> Vec<i64> {
         self.f.iter().map(|&x| (x + (1 << (FRAC - 1))) >> FRAC).collect()
     }
+
+    fn log_plan(&self) -> Vec<f64> {
+        let n = self.n;
+        (0..n * n).map(|k| (self.f[k / n] + self.g[k % n] - self.c[k]) as f64).collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,6 +299,9 @@ pub struct Params {
     pub kappa: f64,
     /// Seed of the public tie-breaking perturbation, if any.
     pub perturb: Option<u64>,
+    /// Order the polish's initial matching by the Sinkhorn plan
+    /// ([`assignment::solve_guided`]) instead of row order.
+    pub guided: bool,
 }
 
 impl Params {
@@ -333,19 +349,19 @@ pub enum CertifyError {
 pub fn certify(a: &Assignment, p: &Params) -> Result<Certified, CertifyError> {
     let s = p.schedule(a);
     let clock = std::time::Instant::now();
-    let u0 = if p.iters == 0 {
-        vec![0; a.n]
+    let (u0, plan) = if p.iters == 0 {
+        (vec![0; a.n], None)
     } else {
         let costs = scaled_costs(a, p.perturb);
         let mut e = engine(p.arith, a.n, &costs);
         for k in 0..p.iters {
             e.step(s.beta(k));
         }
-        e.rounded_u()
+        (e.rounded_u(), p.guided.then(|| e.log_plan()))
     };
     let sinkhorn = clock.elapsed();
     let clock = std::time::Instant::now();
-    let sol = assignment::solve_from(a, &u0);
+    let sol = assignment::solve_guided(a, &u0, plan.as_deref());
     let polish = clock.elapsed();
     let clock = std::time::Instant::now();
     let exact_before_polish = p.iters > 0 && extracted_dual_value(a, &u0) == sol.cost;
@@ -377,7 +393,7 @@ mod tests {
     use crate::optcert::assignment::{Family, solve};
 
     fn params(arith: Arith, iters: usize, perturb: Option<u64>) -> Params {
-        Params { arith, iters, growth: 1.03, kappa: 4.0, perturb }
+        Params { arith, iters, growth: 1.03, kappa: 4.0, perturb, guided: perturb.is_some() }
     }
 
     #[test]
