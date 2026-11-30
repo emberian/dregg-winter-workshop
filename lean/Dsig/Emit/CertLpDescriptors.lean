@@ -281,9 +281,14 @@ def tropicalDualE16V8Descriptor : CanonicalDescriptor := compileTropicalDualDesc
 /-- 8 rows, 3 variables, multipliers below `2^10`, entries in `[-512, 512)`. -/
 def farkasR8V3Descriptor : CanonicalDescriptor := compileFarkasDescriptor 3 3 10
 
+/-- 16 constraint rows, 3 variables, multipliers below `2^10` (`y0` in `[1, 2^10]`), entries in
+`[-512, 512)`. -/
+def lpBoundR16V3Descriptor : CanonicalDescriptor := compileLpBoundDescriptor 4 3 10
+
 def lpEmittedDescriptors : List (String × CanonicalDescriptor) := [
   ("tropical_dual_e16_v8", tropicalDualE16V8Descriptor),
-  ("farkas_r8_v3", farkasR8V3Descriptor)
+  ("farkas_r8_v3", farkasR8V3Descriptor),
+  ("lp_bound_r16_v3", lpBoundR16V3Descriptor)
 ]
 
 #guard lpEmittedDescriptors.all (fun (_, d) => (validateDescriptor d).isOk)
@@ -427,7 +432,6 @@ def lpBoundAssign (logRows vars logRange : Nat) (a : List (List Int)) (b c : Lis
    js.map (fun j => ("rng", s!"m_c{j}", countsOf R [cv j + half, half]))⟩
 
 #guard (validateDescriptor (compileLpBoundDescriptor 2 2 4)).isOk
-#guard (validateDescriptor (compileLpBoundDescriptor 4 3 10)).isOk
 
 def lpBoundSmallSat (a : List (List Int)) (b c : List Int) (L : Int) (y : List Int) (y0 : Int) : Bool :=
   let x := (lpBoundAssign 2 2 4 a b c L y y0).toAssign
@@ -456,5 +460,44 @@ def lpBoundGuardB : List Int := [-1, -2]
 -- Against that `b`, the claim `2` with the same multipliers passes: the proof is about the
 -- committed `b`, whatever it is.
 #guard lpBoundSmallSat lpBoundGuardA [-1, -1] [1, 1] 2 [1, 1] 1
+
+/-! ### Witness KAT for `lp_bound_r16_v3`
+
+A two-bus dispatch: generators `g₀` (bus 0, cost 1) and `g₁` (bus 1, cost 3), a line carrying `f`
+from bus 0 to bus 1, and a load of `10` at bus 1. Variables `(g₀, g₁, f)`; rows: the two bus
+balances `-g₀ + f ≤ 0` and `-g₁ - f ≤ -10`, generator limits `0 ≤ g₀, g₁ ≤ 8` and the line limit
+`-4 ≤ f ≤ 4`. The line is congested at the optimum `g = (4, 6)`, cost `22`. The multipliers are
+the bus prices `1, 3` and the line's congestion rent `2`; `yᵀb + 22 = 0`, so the claim is the
+optimum.
+
+`crates/dsig-certs/tests/kat/lp_bound_r16_v3.kat.txt`: `row <a…> <b>` lines, `objective <c…>`,
+`claim <L>`, `y <y…>`, `y0 <y0>` (integers), then every column of `lpBoundAssign`
+(`pub|wit <table> <column> <canonical values>`). -/
+
+def lpBoundKatA : List (List Int) :=
+  [[-1, 0, 1], [0, -1, -1], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
+def lpBoundKatB : List Int := [0, -10, 8, 0, 8, 0, 4, 4]
+def lpBoundKatC : List Int := [1, 3, 0]
+def lpBoundKatClaim : Int := 22
+def lpBoundKatY : List Int := [1, 3, 0, 0, 0, 0, 2, 0]
+def lpBoundKatY0 : Int := 1
+
+def lpBoundKatLines : List String :=
+  let fa := lpBoundAssign 4 3 10 lpBoundKatA lpBoundKatB lpBoundKatC lpBoundKatClaim lpBoundKatY lpBoundKatY0
+  let isPub (t c : String) : Bool := (t == "row" && c.startsWith "a") || (t == "bnd" && c.startsWith "c")
+  let ints (tag : String) (xs : List Int) : String := " ".intercalate (tag :: xs.map toString)
+  (lpBoundKatA.zip lpBoundKatB).map (fun (a, b) => ints "row" (a ++ [b])) ++
+    [ints "objective" lpBoundKatC, ints "claim" [lpBoundKatClaim], ints "y" lpBoundKatY,
+     ints "y0" [lpBoundKatY0]] ++
+    fa.entries.map fun (t, c, vs) =>
+      " ".intercalate ((if isPub t c then "pub" else "wit") :: t :: c :: vs.map fun v => toString v.val)
+
+#guard let x := (lpBoundAssign 4 3 10 lpBoundKatA lpBoundKatB lpBoundKatC lpBoundKatClaim lpBoundKatY
+    lpBoundKatY0).toAssign
+  checkSatBool lpBoundR16V3Descriptor x x
+-- One above the optimum.
+#guard let x := (lpBoundAssign 4 3 10 lpBoundKatA lpBoundKatB lpBoundKatC (lpBoundKatClaim + 1) lpBoundKatY
+    lpBoundKatY0).toAssign
+  !checkSatBool lpBoundR16V3Descriptor x x
 
 end Dsig.Emit.Certs

@@ -9,6 +9,7 @@
 //! | [`reg_aut`] | `Dsig.Automata.checkRegAutRun` | `checkRegAutRun_sound` |
 //! | [`lrat_farkas`] | `Dsig.CertCheckers.checkLratUnsat`, `checkFarkasUnsat` | `lratUnsat_implies_unsatisfiable`, `farkasUnsat_implies_infeasible` |
 //! | [`atl_tropical`] | `Dsig.Kripke.checkAtlReachCert`, `checkTropicalDualCert` | `atlReachCert_sound`, `tropicalDualCert_exact_min_cost` |
+//! | [`lp_bound_circuit`] | `Dsig.CertCheckers.LpBoundCertificate` through `compileLpBoundDescriptor` | `compileLpBoundDescriptor_sound` |
 //! | [`datalog`] | `Dsig.Emit.Datalog.compileDatalogDescriptor` | `compileDatalogDescriptor_sound` |
 //! | [`horn`] | `Dsig.Horn.Basic.hornDescriptor_sound` through `datalog` | `cfgDescriptor_sound`, `ctlDescriptor_sound`, `egraphDescriptor_sound` |
 //! | [`stratified`] | `Dsig.Emit.Strat.compileStratDescriptor` | `compileStratDescriptor_sound` |
@@ -22,6 +23,7 @@ pub mod delta_spine;
 pub mod farkas_circuit;
 pub mod horn;
 pub mod linear;
+pub mod lp_bound_circuit;
 pub mod lrat_farkas;
 pub mod nfa_absence;
 pub mod pinned;

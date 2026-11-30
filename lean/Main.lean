@@ -52,6 +52,7 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
   `dsig-certs/tests/kat/<name>.{dl,dlprog,kat.txt}` (the program, its manifest and the canonical
   witness);
 * `dsig-certs/tests/kat/farkas_r8_v3.kat.txt` (`Dsig.Emit.Certs.farkasKatLines`);
+* `dsig-certs/tests/kat/lp_bound_r16_v3.kat.txt` (`Dsig.Emit.Certs.lpBoundKatLines`);
 * for each of `Dsig.Emit.Strat.stratFixtures`: `dsig-certs/descriptors/<name>.dsig.cbor` and
   `dsig-certs/tests/kat/<name>.{dl,slprog,kat.txt}`;
 * for each of `Dsig.Policy.Agent.policyFixtures`: `dsig-certs/descriptors/<name>.dsig.cbor` and
@@ -162,6 +163,8 @@ private def allArtifacts (root : System.FilePath) :
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={spec.manifestPin}"]
   files := files ++ [(certs / "tests" / "kat" / "farkas_r8_v3.kat.txt",
     (Kat.renderLines Dsig.Emit.Certs.farkasKatLines).toUTF8)]
+  files := files ++ [(certs / "tests" / "kat" / "lp_bound_r16_v3.kat.txt",
+    (Kat.renderLines Dsig.Emit.Certs.lpBoundKatLines).toUTF8)]
   for (name, text, edb, goal) in Dsig.Emit.Strat.stratFixtures do
     let spec ← Dsig.Emit.Strat.parseStratified text
     let (bytes, pin) ← descriptorArtifact name (Dsig.Emit.Strat.compileStratDescriptor spec.circuit)
