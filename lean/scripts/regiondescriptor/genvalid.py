@@ -7,14 +7,14 @@ Usage: python3 lean/scripts/regiondescriptor/genvalid.py [--check]"""
 import re
 import sys
 
-from common import RD, finish, lean_eval, usage
+from common import RD, finish, index_once, lean_eval, usage
 
 CHECK = usage(__doc__)
 p = RD / "WordWitness.lean"
 s = p.read_text()
 wd=(RD / 'WordDescriptor.lean').read_text()
 def glist(name):
-    gl=wd[wd.index(f'def {name} : List EmitPolyGate :='):]
+    gl=wd[index_once(wd, f'def {name} : List EmitPolyGate :='):]
     gl=gl[gl.index('[')+1:gl.index(']')]
     return [g.strip() for g in gl.replace('\n',' ').split(',') if g.strip()]
 wg=glist('wGatesW'); rg=glist('rGates')
@@ -24,7 +24,7 @@ stdout=lean_eval('import Dsig.Compiler.RegionDescriptor.WordDescriptor\nopen Dsi
 lines=stdout.strip().split('\n')
 if len(lines)<2: sys.exit(stdout)
 degs=lines[0].split()
-assert len(degs)==len(gates),(gates,degs)
+if len(degs) != len(gates): sys.exit(f'{len(gates)} gates but {len(degs)} degrees')
 L=[]
 names=[]
 def prepro():
@@ -99,6 +99,5 @@ end Valid
 '''
 sec=sec.replace('PREPRO',pre[0]).replace('PRENAMES',pre[1]).replace('GATELEMMAS',', '.join(names))
 w=s
-i=w.index('/-! ## The descriptor passes the schema validator -/')
-print('gates',len(gates),'pulls',lines[1])
+i=index_once(w, '/-! ## The descriptor passes the schema validator -/')
 finish(p, w[:i]+sec+'\nend Dsig.Compiler.RegionDescriptor\n', CHECK)
