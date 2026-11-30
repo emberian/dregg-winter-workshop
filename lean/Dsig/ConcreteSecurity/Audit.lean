@@ -262,21 +262,23 @@ open Dsig.ConcreteSecurity Dsig.ConcreteSecurity.Whir in
   "WHIR, unique decoding: round-by-round soundness error" shippedUD_rbr
   "WHIR, unique decoding: 2^64 quantum queries" shippedUD_qrom
   "WHIR, unique decoding: 2^64 classical queries" shippedUD_rom
-  "WHIR, Johnson: every round-by-round term" shippedJ_terms_le with_sets (setNames shippedJ)
-  "WHIR, Johnson: round-by-round soundness error" shippedJ_rbr
-  "WHIR, Johnson: 2^64 quantum queries" shippedJ_qrom
-  "WHIR, Johnson: 2^64 classical queries" shippedJ_rom
   "WHIR, Johnson linear-n (preprint): every round-by-round term" shippedJL_terms_le with_sets (setNames shippedJL)
   "WHIR, Johnson linear-n (preprint): round-by-round soundness error" shippedJL_rbr
   "WHIR, Johnson linear-n (preprint): 2^64 quantum queries" shippedJL_qrom
   "WHIR, Johnson linear-n (preprint): 2^64 classical queries" shippedJL_rom
+  "WHIR pairs: every pair passes the check" shippedPairs_checked
+  "WHIR pairs, unique decoding: round-by-round soundness error" shippedPairsUD_rbr
+  "WHIR pairs, Johnson linear-n: round-by-round soundness error" shippedPairsJL_rbr
   "WHIR: the query term as a count" query_term_count
-  "WHIR tooth: one query fewer" shipped_one_fewer_query_fails
-  "WHIR tooth: one out-of-domain sample fewer" shipped_one_fewer_ood_sample_fails
-  "WHIR tooth: Johnson schedule without its initial out-of-domain sample" shippedJ_without_ood0_fails
-  "WHIR tooth: 129-bit target" shipped_envelope_fails_at_129_bits
-  "WHIR tooth: Johnson schedules under the unique-decoding analysis" shippedJ_and_JL_fail_as_uniqueDecoding
-  "WHIR tooth: envelope slack one unit lower" slack_minus_one_is_below
+  "WHIR negative check: one query fewer" shipped_one_fewer_query_fails
+  "WHIR negative check: one out-of-domain sample fewer" shipped_one_fewer_ood_sample_fails
+  "WHIR negative check: Johnson-linear, one query fewer fails check" shippedJL_check_fails_with_one_fewer_query
+  "WHIR negative check: Johnson-linear, eta one lower" shippedJL_smaller_eta_fails
+  "WHIR: the one round with eta slack" shippedJLRegime_n23_eta_slack
+  "WHIR negative check: pairs, one query fewer" shippedPairs_one_fewer_query_fails
+  "WHIR negative check: 129-bit target" shipped_envelope_fails_at_129_bits
+  "WHIR negative check: Johnson-linear schedules under the unique-decoding analysis" shippedJL_fails_as_uniqueDecoding
+  "WHIR negative check: envelope slack one unit lower" slack_minus_one_is_below
   "WHIR: the hypotheses are jointly consistent" hypotheses_consistent
 
 /--

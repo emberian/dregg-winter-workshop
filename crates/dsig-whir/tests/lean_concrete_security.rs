@@ -6,9 +6,12 @@
 //! the calculator and requires the same line, so a calculator change that moves a query count, a
 //! domain, a dimension or an out-of-domain count away from what Lean proved fails here. The line
 //! also carries the round-by-round level in sixteenths of a bit, rounded down: Lean's from its
-//! exact terms, the calculator's from its `f64` bits.
+//! exact terms, the calculator's from its `f64` bits; Lean's may be one sixteenth higher
+//! (`assert_matches`).
 
-use dsig_whir::schedule::{DEFAULT_FOLD, DEFAULT_TARGET_BITS};
+use dsig_whir::pair::PairParams;
+use dsig_whir::plans::{PAIR_PLANS, PLANS};
+use dsig_whir::schedule::{PairSchedule, DEFAULT_FOLD, DEFAULT_TARGET_BITS};
 use dsig_whir::{Config, Regime, Schedule};
 
 const LEAN: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/WhirShipped.lean");
@@ -51,13 +54,58 @@ fn line(plan: &str, s: &Schedule) -> String {
     )
 }
 
+fn round(r: &dsig_whir::schedule::RoundSpec) -> String {
+    format!("{}:{}:{}:{}:{}:{}", r.fold_vars, r.log_domain, r.dim, r.queries, r.ood_next, eta_index(r.eta, r.rate))
+}
+
+/// The descriptor line of a pair opening: round 0 of the shared single schedule (without its
+/// out-of-domain count, which is the single schedule's and not used by the pair), then the
+/// rounds of the stacked oracle `G`.
+fn pair_line(p: &PairSchedule) -> String {
+    let s = &p.single;
+    let g: Vec<String> = p.g_rounds.iter().map(round).collect();
+    format!(
+        "whir-pair regime={} n={} zk={} vars={} blind={} ood0={} g_ood={} final={}/{} k={} rbr_sixteenths={} r0={} rounds={}",
+        regime_name(p.config.regime),
+        p.config.num_vars,
+        p.config.zk as usize,
+        s.vars,
+        s.blind_cells,
+        s.ood0,
+        p.g_ood,
+        p.final_vars,
+        p.final_dim,
+        p.challenge_rounds,
+        (16.0 * p.rbr_bits).floor() as usize,
+        {
+            let r = &s.rounds[0];
+            format!("{}:{}:{}:{}:{}", r.fold_vars, r.log_domain, r.dim, r.queries, eta_index(r.eta, r.rate))
+        },
+        g.join(",")
+    )
+}
+
+/// `shipped`: the plan table (`WhirParams::new`); `regime`: `WhirParams::with_regime`
+/// (`dsig-ring-switch`); `optimized`: `Schedule::optimized` (`dsig-dark-coord`).
 fn compute(plan: &str, regime: Regime, n: usize, zk: bool) -> Option<Schedule> {
     match plan {
-        "default" => Schedule::cheapest_proven(n, DEFAULT_FOLD, DEFAULT_TARGET_BITS, zk).ok(),
+        "shipped" => Schedule::shipped(n, zk).ok(),
         "regime" => Schedule::new(Config { num_vars: n, fold: DEFAULT_FOLD, regime, target_bits: DEFAULT_TARGET_BITS, zk }).ok(),
         "optimized" => Schedule::optimized(n, regime, DEFAULT_TARGET_BITS, zk).ok(),
         _ => None,
     }
+}
+
+/// A pinned line against the calculator's: equal except `rbr_sixteenths`, where Lean's level,
+/// from the exact terms over `|E| = p^5`, may be one sixteenth above the calculator's, which
+/// credits the field with `FIELD_BITS < log2 |E|` (by 0.0024 bits) and so rounds a level that
+/// sits just above a sixteenth down past it. Lean's level is never below the calculator's.
+fn assert_matches(lean: &str, rust: &str) {
+    let strip = |l: &str| l.split(' ').filter(|kv| !kv.starts_with("rbr_sixteenths=")).collect::<Vec<_>>().join(" ");
+    assert_eq!(strip(lean), strip(rust), "protocol data differs");
+    let lv: usize = field(lean, "rbr_sixteenths").parse().unwrap();
+    let rv: usize = field(rust, "rbr_sixteenths").parse().unwrap();
+    assert!(rv <= lv && lv <= rv + 1, "level: Lean {lv}, calculator {rv}\n{lean}");
 }
 
 fn field<'a>(l: &'a str, key: &str) -> &'a str {
@@ -83,14 +131,32 @@ fn compare_lines(want: impl Fn(&str) -> bool) -> usize {
         let n: usize = field(l, "n").parse().unwrap();
         let zk = field(l, "zk") == "1";
         let s = compute(plan, regime, n, zk).unwrap_or_else(|| panic!("no schedule for {l}"));
-        assert_eq!(&line(plan, &s), l);
+        assert_matches(l, &line(plan, &s));
     }
     lines.len()
 }
 
+/// Every row of the plan table is pinned, and every pinned row is a table row.
 #[test]
-fn lean_default_and_regime_lines_match_the_calculator() {
-    assert_eq!(compare_lines(|plan| plan != "optimized"), 63);
+fn lean_shipped_and_regime_lines_match_the_calculator() {
+    assert_eq!(compare_lines(|plan| plan == "shipped"), PLANS.len());
+    assert_eq!(compare_lines(|plan| plan == "regime"), 16);
+}
+
+/// Every shipped pair (`PairParams::shipped`, `dsig-piop`'s hiding openings) is pinned.
+#[test]
+fn lean_pair_lines_match_the_calculator() {
+    let lines: Vec<&str> = LEAN
+        .lines()
+        .map(|l| l.trim().trim_start_matches("info: "))
+        .filter(|l| l.starts_with("whir-pair "))
+        .collect();
+    for l in &lines {
+        let n: usize = field(l, "n").parse().unwrap();
+        let p = PairParams::shipped(n).unwrap_or_else(|e| panic!("no pair for {l}: {e:?}"));
+        assert_matches(l, &pair_line(&p.schedule));
+    }
+    assert_eq!(lines.len(), PAIR_PLANS.len());
 }
 
 /// The `Schedule::optimized` search takes minutes without optimisation.
@@ -108,12 +174,14 @@ fn print_candidate_lines() {
     let ns: Vec<usize> = std::env::var("LEAN_WHIR_NS")
         .map(|v| v.split(',').map(|x| x.parse().unwrap()).collect())
         .unwrap_or_else(|_| (7..=30).collect());
+    for p in PLANS.iter().filter(|p| ns.contains(&p.num_vars)) {
+        let s = Schedule::shipped(p.num_vars, p.zk).expect("table row builds");
+        println!("{}", line("shipped", &s));
+    }
+    for p in PAIR_PLANS.iter().filter(|p| ns.contains(&p.num_vars)) {
+        println!("{}", pair_line(&PairParams::shipped(p.num_vars).expect("pair row builds").schedule));
+    }
     for &n in &ns {
-        for zk in [false, true] {
-            if let Some(s) = compute("default", Regime::UniqueDecoding, n, zk) {
-                println!("{}", line("default", &s));
-            }
-        }
         if let Some(s) = compute("regime", Regime::JohnsonLinear, n, true) {
             println!("{}", line("regime", &s));
         }

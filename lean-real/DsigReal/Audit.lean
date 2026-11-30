@@ -228,9 +228,6 @@ open Dsig.ConcreteSecurity Dsig.ConcreteSecurity.Whir DsigReal.ReedSolomon DsigR
   "WHIR, Johnson: list size of the round codes" rsList_johnson
   "WHIR, Johnson: the proximity hypothesis for Reed-Solomon codes" johnson_of_BCGM25
   "WHIR, Johnson-linear: the proximity hypothesis for Reed-Solomon codes" johnsonLinear_of_DKT26
-  "WHIR, Johnson: round-by-round soundness error" shippedJ_rbr_rs with_sets (setNames shippedJ)
-  "WHIR, Johnson: 2^64 quantum queries" shippedJ_qrom_rs with_sets (setNames shippedJ)
-  "WHIR, Johnson: 2^64 classical queries" shippedJ_rom_rs with_sets (setNames shippedJ)
   "WHIR, Johnson-linear: round-by-round soundness error" shippedJL_rbr_rs with_sets (setNames shippedJL)
   "WHIR, Johnson-linear: 2^64 quantum queries" shippedJL_qrom_rs with_sets (setNames shippedJL)
   "WHIR, Johnson-linear: 2^64 classical queries" shippedJL_rom_rs with_sets (setNames shippedJL)

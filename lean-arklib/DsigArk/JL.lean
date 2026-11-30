@@ -21,7 +21,8 @@ bounds the error by `johnsonE0 / |E|`, and `ReedSolomon.HiddenDerivative.johnson
 `johnsonE0` by `(8/3) n t^3 / rho_-`. With the list half (`DsigArk.Johnson.arkList_johnson`),
 `arkModel_DKT26` is the whole hypothesis for the interpretation `arkModel`, and the shipped
 Johnson-linear schedules' round-by-round bound rests on `ACFY24_Thm5_2_RbrTerms` alone
-(`shippedJL_rbr_ark`). `ACFY24_Thm5_2_RbrTerms`, `CDHZ25_QromEnvelope` and
+(`shippedJL_rbr_ark`), and the Johnson-linear pair openings' on `PairRbrTerms_AsAnalysed` alone
+(`shippedPairsJL_rbr_ark`). `ACFY24_Thm5_2_RbrTerms`, `PairRbrTerms_AsAnalysed`, `CDHZ25_QromEnvelope` and
 `RomEnvelope_AsStated` remain named hypotheses: no model of the WHIR verifier or of its compiled
 argument defines `rbr`, `qrom` or `rom`.
 -/
@@ -287,5 +288,12 @@ theorem shippedJL_rom_ark (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ
     ∀ p ∈ shippedJL, rom p.2 logQueryBudget ≤ Frac.twoNeg 200 := by
   have h := shippedJL_rom _ (arkModel_DKT26 rbr qrom rom) hW hR
   rwa [arkModel_rom] at h
+
+/-- **The shipped Johnson-linear pair openings** (`n = 8..27`), for ArkLib's Reed-Solomon codes:
+`rbrPair ≤ 2^-264` under the pair analysis `PairRbrTerms_AsAnalysed` alone. -/
+theorem shippedPairsJL_rbr_ark (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
+    (rbrPair : PairSchedule → Frac) (hW : PairRbrTerms_AsAnalysed (arkModel rbr qrom rom) rbrPair) :
+    ∀ p ∈ shippedPairsJL, rbrPair p ≤ Frac.twoNeg 264 :=
+  shippedPairsJL_rbr _ rbrPair (arkModel_DKT26 rbr qrom rom) hW
 
 end DsigArk.JL
