@@ -142,13 +142,41 @@ pub fn gemm_au(w: &[i32], rows: usize, d: usize, x: &Au, t: usize) -> Au {
     Au { v: gemm_pub(w, rows, d, &x.v, t), m: gemm_pub(w, rows, d, &x.m, t) }
 }
 
-/// `out[r][j] = sum_c W[rows[j], c] x[r][c]` for the listed rows of a [`QMat`] and field `x` (`t x cols`). Exact
-/// (`i128` accumulators, terms below `2^92`).
+/// `sum_c lut[codes[c]] x[c]` exactly, as an `i128`, for field elements `x` (`< 2^61`) and table entries
+/// `|lut| < 2^wbits`: each `x` is split into 32-bit halves, and each half's products are summed in an `i64` over runs of
+/// `2^(62 - 32 - wbits)` terms (`|sum| < 2^62`) before they are folded into the `i128`. Two `i64` multiply-adds per
+/// term instead of one `i128` multiply.
+#[inline]
+pub fn dot_q_split(codes: &[u8], lut: &[i32; 256], x: &[u64], wbits: u32) -> i128 {
+    assert!(wbits <= 29, "dot_q_split: table entries need {wbits} bits");
+    let run = 1usize << (30 - wbits);
+    let mut total: i128 = 0;
+    for (cc, xc) in codes.chunks(run).zip(x.chunks(run)) {
+        let (mut lo, mut hi) = (0i64, 0i64);
+        for (&q, &xv) in cc.iter().zip(xc) {
+            let w = lut[q as usize] as i64;
+            lo += w * (xv & 0xFFFF_FFFF) as i64;
+            hi += w * (xv >> 32) as i64;
+        }
+        total += ((hi as i128) << 32) + lo as i128;
+    }
+    total
+}
+
+/// Bits of the largest table entry of a [`QMat`] (`|lut| < 2^bits`).
+pub fn qmat_bits(m: &QMat) -> u32 {
+    let mx = m.luts.iter().flat_map(|l| l.iter()).map(|&v| v.unsigned_abs()).max().unwrap_or(0) as u64;
+    64 - mx.leading_zeros()
+}
+
+/// `out[r][j] = sum_c W[rows[j], c] x[r][c]` for the listed rows of a [`QMat`] and field `x` (`t x cols`), exact
+/// ([`dot_q_split`]).
 pub fn gemm_q(m: &QMat, rows: &[usize], x: &[u64], t: usize) -> Vec<u64> {
     let c = m.cols;
     assert_eq!(x.len(), t * c);
     const RB: usize = 64;
     let n = rows.len();
+    let wb = qmat_bits(m);
     let blocks = n.div_ceil(RB);
     let parts = dark_pouw::par::par_map(blocks * t, |bi| {
         let (r, b) = (bi / blocks, bi % blocks);
@@ -158,11 +186,7 @@ pub fn gemm_q(m: &QMat, rows: &[usize], x: &[u64], t: usize) -> Vec<u64> {
             .iter()
             .map(|&row| {
                 let (codes, lut) = m.row(row);
-                let mut acc: i128 = 0;
-                for (&q, &xv) in codes.iter().zip(xr) {
-                    acc += lut[q as usize] as i128 * xv as i128;
-                }
-                to_fp(acc)
+                to_fp(dot_q_split(codes, lut, xr, wb))
             })
             .collect::<Vec<u64>>()
     });
@@ -189,16 +213,14 @@ pub fn down_sum_au(w: &MoeWeights, cols: &[usize], s: &Au, t: usize) -> Au {
     let (d, f) = (w.sh.d, w.sh.f);
     let u = cols.len();
     assert_eq!(s.len(), t * u * f);
+    let wb = qmat_bits(&w.down);
     let one = |v: &[u64]| -> Vec<u64> {
         let rows = dark_pouw::par::par_map(t * d, |q| {
             let (r, j) = (q / d, q % d);
             let mut acc: i128 = 0;
             for (i, &x) in cols.iter().enumerate() {
                 let (codes, lut) = w.down.row(x * d + j);
-                let sv = &v[(r * u + i) * f..(r * u + i + 1) * f];
-                for (&c, &a) in codes.iter().zip(sv) {
-                    acc += lut[c as usize] as i128 * a as i128;
-                }
+                acc += dot_q_split(codes, lut, &v[(r * u + i) * f..(r * u + i + 1) * f], wb);
             }
             to_fp(acc)
         });

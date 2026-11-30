@@ -376,3 +376,26 @@ fn a_dealer_choosing_h_inside_the_range_slack_cannot_shift_the_row() {
         assert_eq!(open(&per), want, "the dealer's h moved a row");
     }
 }
+
+#[test]
+fn split_field_dot_equals_the_i128_dot_at_extreme_values() {
+    // largest shares (p - 1, 2^61 - 2^54) and table entries at both signs of the 2^21 bound, over runs that cross
+    // the i64 fold boundary
+    let p = dark_nonlin::field61::P61;
+    let mut lut = [0i32; 256];
+    for (b, v) in lut.iter_mut().enumerate() {
+        *v = match b % 4 {
+            0 => (1 << 21) - 1,
+            1 => -((1 << 21) - 1),
+            2 => b as i32 * 977 - 125_000,
+            _ => 0,
+        };
+    }
+    let mut st = Stream::new(&[5u8; 32], "test/split-dot", 0);
+    for len in [1usize, 511, 512, 513, 4096, 10_000] {
+        let codes: Vec<u8> = (0..len).map(|i| (i * 37 % 256) as u8).collect();
+        let x: Vec<u64> = (0..len).map(|i| if i % 3 == 0 { p - 1 } else if i % 3 == 1 { st.fp() } else { (1u64 << 61) - (1 << 54) }).collect();
+        let want: i128 = codes.iter().zip(&x).map(|(&q, &v)| lut[q as usize] as i128 * v as i128).sum();
+        assert_eq!(moe::dot_q_split(&codes, &lut, &x, 22), want, "len {len}");
+    }
+}
