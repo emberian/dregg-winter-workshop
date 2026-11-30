@@ -187,6 +187,21 @@ pub fn pad(bits: &[Lin]) -> Vec<Vec<Word>> {
         .collect()
 }
 
+/// A 512-bit MSB-first stream as 16 words.
+pub fn block_words(bits: &[Lin]) -> Vec<Word> {
+    assert_eq!(bits.len(), 512);
+    bits.chunks(32).map(|c| (0..32).map(|i| c[31 - i].clone()).collect()).collect()
+}
+
+/// Constrain the compression of `block` from `state` (with feed-forward) to the public `digest`.
+pub fn compress_eq(b: &mut Builder, state: &[Word], block: &[Word], digest: &[u8; 32]) {
+    let v = rounds(b, state, block);
+    for i in 0..8 {
+        let h = u32::from_be_bytes(digest[4 * i..4 * i + 4].try_into().unwrap());
+        add_eq(b, &[&state[i], &v[i]], h);
+    }
+}
+
 /// The digest of an MSB-first message bit stream, as fresh bits (eight words).
 pub fn digest(b: &mut Builder, bits: &[Lin]) -> Vec<Word> {
     let mut state = iv();
