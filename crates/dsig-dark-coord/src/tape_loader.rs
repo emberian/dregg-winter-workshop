@@ -508,17 +508,18 @@ mod place {
         }
         let (np, ni) = (params.len(), inputs.len());
         let mut sb = Subst { pos: Vec::new() };
-        let mut img: Vec<Lin> = Vec::with_capacity(t.num_wires);
-        let mut fresh: Vec<Option<u32>> = Vec::with_capacity(t.num_wires);
+        let mut img: Vec<Lin> = Vec::with_capacity(t.num_wires.max(np + ni));
+        let mut fresh: Vec<Option<u32>> = Vec::with_capacity(t.num_wires.max(np + ni));
         let mut next = start;
         let mut kept: Vec<Option<(Lin, Lin)>> = vec![None; t.muls.len()];
-        for j in 0..t.num_wires {
+        // Every parameter and input has an image even past the template's wires (as in Lean).
+        for j in 0..t.num_wires.max(np + ni) {
             let inlined = if j < np {
                 Some(Lin::constant(params[j]))
             } else if j < np + ni {
                 Some(inputs[j - np].clone())
             } else {
-                mul_at[j].and_then(|k| {
+                mul_at.get(j).copied().flatten().and_then(|k| {
                     let m = &t.muls[k];
                     let (a, b) = (sb.run(&img, &m.a), sb.run(&img, &m.b));
                     if a.terms.is_empty() {

@@ -167,9 +167,10 @@ def imageStep (t : R1csTape) (p : Placement)
   let r := imageOf t p st.1 st.2.2 j
   (st.1.push r.1, st.2.1.push r.2, match r.2 with | some _ => st.2.2 + 1 | none => st.2.2)
 
-/-- The images of every template wire, the fresh index of each, and the next free target wire. -/
+/-- The images of every template wire (and of every parameter and input, whether or not the
+    template has that many wires), the fresh index of each, and the next free target wire. -/
 def placeImages (t : R1csTape) (p : Placement) : Array R1csLin × Array (Option Nat) × Nat :=
-  (List.range t.numWires).foldl (imageStep t p) (#[], #[], p.start)
+  (List.range (max t.numWires (p.params.length + p.inputs.length))).foldl (imageStep t p) (#[], #[], p.start)
 
 /-- A placed template: its rows and steps in target wires, and its fresh base wires. -/
 structure Placed where
@@ -235,15 +236,16 @@ theorem imageFold_at (t : R1csTape) (p : Placement) (j : Nat) :
       simp only [imageStep, Array.getD_eq_getD_getElem?, Array.getElem?_push, hsz, ite_true,
         Option.getD_some]
 
-theorem placeImages_at (t : R1csTape) (p : Placement) (j : Nat) (hj : j < t.numWires) :
+theorem placeImages_at (t : R1csTape) (p : Placement) (j : Nat)
+    (hj : j < max t.numWires (p.params.length + p.inputs.length)) :
     ∃ img next, (placeImages t p).1.getD j R1csLin.zero = (imageOf t p img next j).1 :=
-  ⟨_, _, imageFold_at t p j t.numWires hj⟩
+  ⟨_, _, imageFold_at t p j _ hj⟩
 
 /-- A parameter's image is its constant. -/
-theorem place_param (t : R1csTape) (p : Placement) (j : Nat) (hj : j < t.numWires)
+theorem place_param (t : R1csTape) (p : Placement) (j : Nat)
     (hp : j < p.params.length) (w : Nat → Fp61) :
     pullL (place t p).map w j = p.params.getD j (Fp61.ofNat 0) := by
-  obtain ⟨img, next, h⟩ := placeImages_at t p j hj
+  obtain ⟨img, next, h⟩ := placeImages_at t p j (by omega)
   simp only [pullL, place]
   rw [h]
   simp only [imageOf, hp, ite_true]
@@ -251,10 +253,10 @@ theorem place_param (t : R1csTape) (p : Placement) (j : Nat) (hj : j < t.numWire
   rw [ofNat0, LawfulCommRing.add_zero]
 
 /-- An input's image is its form. -/
-theorem place_input (t : R1csTape) (p : Placement) (j : Nat) (hj : j < t.numWires)
+theorem place_input (t : R1csTape) (p : Placement) (j : Nat)
     (hp : p.params.length ≤ j) (hi : j < p.params.length + p.inputs.length) (w : Nat → Fp61) :
     pullL (place t p).map w j = evalR1csLin (p.inputs.getD (j - p.params.length) R1csLin.zero) w := by
-  obtain ⟨img, next, h⟩ := placeImages_at t p j hj
+  obtain ⟨img, next, h⟩ := placeImages_at t p j (by omega)
   simp only [pullL, place]
   rw [h]
   simp only [imageOf, show ¬ j < p.params.length by omega, hi, ite_true, ite_false]

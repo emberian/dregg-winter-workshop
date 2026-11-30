@@ -1172,6 +1172,34 @@ mod tests {
         // A parameter vector of the wrong length composes nothing.
         assert!(crate::tape_loader::batch_tape_pin(&[vec![Fp::ZERO; 62]], [Fp::ZERO; 2]).is_none());
     }
+    /// Teeth of the placed templates: the interface outputs of an order and the inlined note
+    /// bits are rows of the batch tape. Forging any of the nine output wires of an order, or
+    /// stating a note one bit off (a low bit, the top of the inlined 39, and a high bit carried by
+    /// the note's top parameter), is rejected, while a checker without those rows would accept.
+    #[test]
+    fn order_outputs_and_note_bits_bind() {
+        let mut rng = XofRng::from_seed([99; 32]);
+        let (m, _, ps) = fixture(&[(true, 3, 4), (true, 2, 2), (false, 1, 5)], &mut rng);
+        let cand = evaluate([7, 9], ps.each_ref(), &mut rng).unwrap();
+        let w: Vec<u64> = cand.witness.iter().copied().map(open).collect();
+        let rel = BatchRelation { manifest: &m, batch: &cand.public };
+        let base = PinnedFba(&rel).fill_clear(&w).unwrap();
+        assert!(crate::proof::satisfied_base(&PinnedFba(&rel), base.clone()));
+        // Head: six bits of `d` and `d`; then 126 base wires per order, its nine outputs last.
+        for slot in 0..3 {
+            for k in 0..9 {
+                let mut forged = base.clone();
+                forged[7 + 126 * slot + 117 + k] += Fp::ONE;
+                assert!(!crate::proof::satisfied_base(&PinnedFba(&rel), forged), "order {slot} output {k}");
+            }
+        }
+        for bit in [0, 16, 31, 38, 39, 63] {
+            let mut batch = cand.public.clone();
+            batch.notes[1] ^= 1 << bit;
+            let rel = BatchRelation { manifest: &m, batch: &batch };
+            assert!(!crate::proof::satisfied(&PinnedFba(&rel), &w), "note bit {bit}");
+        }
+    }
     #[test]
     fn residual_trust_forged_clearing_rejected_across_1125_candidates() {
         // Rung-5 public integrity check: on a crossed 3-order book, enumerate all `5 * 9 * 25 = 1125`
