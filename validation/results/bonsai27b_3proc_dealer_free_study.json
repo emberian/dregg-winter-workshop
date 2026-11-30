@@ -1,0 +1,218 @@
+{
+ "benchmark": "bonsai27b_full_layer0_3proc: dealer vs dealer-free cost study",
+ "commit": "9855543",
+ "box": "bb2, TIMING queue, 12 isolated cores, RUSTFLAGS=-C target-cpu=native",
+ "threads_per_process": 4,
+ "script": "validation/results/bonsai27b_3proc_dealer_free_study.sh",
+ "design": "Dealer arm runs --spline-dual so both arms use the same spline construction. Caveat (review): the dealer arm deals inline on the online clock, while the prefilled dealer-free arm generates its masks and spline keys before the input; online_wall_ms compares an inline dealer with a preprocessed dealer-free run. Rounds count online exchanges only; all_exchanges counts every exchange. Prefill counts are the inline run's masks_used.",
+ "cells": [
+  {
+   "cell": "dealer_t2",
+   "tokens": 2,
+   "arm": "dealer (--spline-dual)",
+   "client_wall_ms": 21464.1,
+   "online_wall_ms": 20997.6,
+   "cos_y_vs_f64": 0.9999993,
+   "client_output_mac_ok": true,
+   "custodian_online_ms": [
+    20952.1,
+    20962.8,
+    20943.8
+   ],
+   "custodian_preprocess_ms": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dealt_correlation_elements": [
+    67856364,
+    75857712,
+    84172044
+   ],
+   "online_rounds": 1011,
+   "all_exchanges": 1660,
+   "online_bytes_sent_c0": 582658760,
+   "offline_bytes_sent_c0": 636333112,
+   "components_inclusive_ms_c0": {},
+   "masks_used": [
+    0,
+    0,
+    0
+   ],
+   "masks_inline": [
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "cell": "free_t2",
+   "tokens": 2,
+   "arm": "dealer-free, masks generated inline",
+   "client_wall_ms": 132929.8,
+   "online_wall_ms": 121608.2,
+   "cos_y_vs_f64": 0.9999994,
+   "client_output_mac_ok": true,
+   "custodian_online_ms": [
+    121566.8,
+    121556.4,
+    121559.9
+   ],
+   "custodian_preprocess_ms": [
+    10808.6,
+    10659.7,
+    10792.9
+   ],
+   "dealt_correlation_elements": [
+    0,
+    0,
+    0
+   ],
+   "online_rounds": 3482,
+   "all_exchanges": 11635,
+   "online_bytes_sent_c0": 2537118520,
+   "offline_bytes_sent_c0": 5647287267,
+   "components_inclusive_ms_c0": {
+    "df_mask_bits": 106466.1,
+    "df_poly_roots": 1902.2,
+    "pcg_corr": 94558.3
+   },
+   "masks_used": [
+    313656,
+    192536,
+    231292
+   ],
+   "masks_inline": [
+    313656,
+    192536,
+    231292
+   ]
+  },
+  {
+   "cell": "free_t2_pre",
+   "tokens": 2,
+   "arm": "dealer-free, masks prefilled in preprocessing",
+   "client_wall_ms": 118952.2,
+   "online_wall_ms": 11842.0,
+   "cos_y_vs_f64": 0.999999,
+   "client_output_mac_ok": true,
+   "custodian_online_ms": [
+    11802.3,
+    11809.9,
+    11776.1
+   ],
+   "custodian_preprocess_ms": [
+    106643.4,
+    106389.2,
+    106327.4
+   ],
+   "dealt_correlation_elements": [
+    0,
+    0,
+    0
+   ],
+   "online_rounds": 981,
+   "all_exchanges": 3405,
+   "online_bytes_sent_c0": 2516259424,
+   "offline_bytes_sent_c0": 5604279117,
+   "components_inclusive_ms_c0": {
+    "df_mask_bits": 95664.6,
+    "df_poly_roots": 1765.8,
+    "pcg_corr": 84311.3
+   },
+   "masks_used": [
+    313656,
+    192536,
+    231292
+   ],
+   "masks_inline": [
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "cell": "dealer_t8",
+   "tokens": 8,
+   "arm": "dealer (--spline-dual)",
+   "client_wall_ms": 84783.3,
+   "online_wall_ms": 84110.9,
+   "cos_y_vs_f64": 0.9999994,
+   "client_output_mac_ok": true,
+   "custodian_online_ms": [
+    84054.4,
+    84039.7,
+    84053.1
+   ],
+   "custodian_preprocess_ms": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dealt_correlation_elements": [
+    271905840,
+    309000384,
+    338002608
+   ],
+   "online_rounds": 1041,
+   "all_exchanges": 1708,
+   "online_bytes_sent_c0": 2344666904,
+   "offline_bytes_sent_c0": 2549524984,
+   "components_inclusive_ms_c0": {},
+   "masks_used": [
+    0,
+    0,
+    0
+   ],
+   "masks_inline": [
+    0,
+    0,
+    0
+   ]
+  },
+  {
+   "cell": "free_t8",
+   "tokens": 8,
+   "arm": "dealer-free, masks generated inline",
+   "client_wall_ms": 482780.3,
+   "online_wall_ms": 440621.4,
+   "cos_y_vs_f64": 0.9999992,
+   "client_output_mac_ok": true,
+   "custodian_online_ms": [
+    440569.7,
+    440556.3,
+    440571.4
+   ],
+   "custodian_preprocess_ms": [
+    41612.1,
+    41167.1,
+    41446.0
+   ],
+   "dealt_correlation_elements": [
+    0,
+    0,
+    0
+   ],
+   "online_rounds": 3594,
+   "all_exchanges": 13501,
+   "online_bytes_sent_c0": 10159296904,
+   "offline_bytes_sent_c0": 22605292297,
+   "components_inclusive_ms_c0": {
+    "df_mask_bits": 389590.4,
+    "df_poly_roots": 4527.1,
+    "pcg_corr": 339748.3
+   },
+   "masks_used": [
+    1258464,
+    768608,
+    946672
+   ],
+   "masks_inline": [
+    1258464,
+    768608,
+    946672
+   ]
+  }
+ ],
+ "pending": "t=8 prefilled, t=8 prefilled with 1 ms online latency, dealer t=8 with 1 ms latency: the first was OOM-killed at 9855543 (whole-pool generation in one call); fixed in ee14598 and resubmitted."
+}
