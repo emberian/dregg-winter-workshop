@@ -290,6 +290,25 @@ fn report(label: &str, sys: &System, proof: &Proof, times: &Timings, verify: Dur
         verify,
         std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "default".into()),
     );
+    if let Some(ep) = &proof.ecdsa {
+        let piop = ep.piop.as_bytes().len();
+        let evals: usize = ep.groups.iter().map(|g| 40 * g.bit_evals.len()).sum();
+        println!(
+            "{label}: ecdsa part: PIOP {piop} bytes; {} claim groups, bit evaluations {evals} bytes, BitZ bridges {} bytes",
+            ep.groups.len(),
+            ep.byte_len() - piop - evals
+        );
+    }
+}
+
+/// The ECDSA descriptor's oracle on the spine binds nothing of its own (the table's root is in
+/// the transcript); the same here, to time the PIOP without its bridges.
+struct NoOracle;
+
+impl dsig_piop::Oracle for NoOracle {
+    fn commit(&mut self, _table: usize, _columns: &[(usize, &[dsig_field::Fp])]) -> Vec<u8> {
+        b"none".to_vec()
+    }
 }
 
 /// An honest proof for a public `(Q, e)`: the statement segment fixed to it.
@@ -306,6 +325,11 @@ fn honest_fixed_statement_proves() {
     sys.verify(&proof, &checks).expect("honest proof verifies");
     report("fixed", &sys, &proof, &times, clock.elapsed());
     println!("witness (assignment, Rust) {witness_time:?}");
+    let witness = EcdsaCo::witness(&a);
+    let clock = Instant::now();
+    let mut t = dsig_field::Transcript::new(PROTOCOL);
+    let (_piop, _claims) = dsig_piop::prove_deferring(&witness, sys.co.map().deferred(), &mut NoOracle, &mut t).expect("complete witness");
+    println!("fixed: the PIOP alone (prove_deferring, no bit evaluations or bridges) {:?}", clock.elapsed());
     // The same proof does not verify for another key.
     let (ox, oy) = other_key(&v);
     assert_eq!(sys.verify(&proof, &sys.checks(Some([&ox, &oy, &v.e]))).unwrap_err().0, "wiring");
