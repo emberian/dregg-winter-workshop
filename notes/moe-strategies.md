@@ -71,11 +71,88 @@ and what would refute it.
 
 ## Results
 
-(Filled in from `validation/results/moe_strategies_*.json` as they land.)
+All runs on persvati (24 cores, three custodian processes and the client on loopback, 4 threads per custodian,
+load average 40-70 from other jobs: the times are not timing-quality; the bytes and rounds are exact). Results:
+`validation/results/moe_strategies_*.json`.
+
+**Correctness on the stock checkpoint.** Sarvam-30B layer 1, FP8 experts folded to `2^20`, inputs = the layer's real
+post-attention RMSNorm output on six-domain text (`spikes/sarvam_moe_inputs.py`, 384 tokens). The cleartext reference
+selects the same expert set as the stock PyTorch router on 383/384 tokens (the other at a top-k gap below `1e-3`,
+where the stock model's bf16 activations decide), and on 8/8 of the T = 8 batch. Every strategy's opened output is
+within 0.008-0.026 of the propagated gate-error bound (`reference.rs`) and its client MAC checks, at T = 1
+(stub, leaky, dlsn, dense, union, pir) and T = 8 (stub, leaky, dlsn, union). Measured maxima on those inputs:
+`|logit| 8.1`, `|gate| 6.9`, `|up| 2.1`, `|act| 3.8`, `|y| 1.7`, minimum routing sum 0.12; the runs use bounds
+`5,4,3,5,6,4` (about 2x margin; the SiLU table then covers `[-16, 16)`).
+
+**Sarvam layer 1, per token, per custodian (mean over custodians).**
+
+| strategy | T = 1 sent | T = 1 wall | T = 8 sent / token | T = 8 wall / token | dominant stages |
+|---|---|---|---|---|---|
+| stub | 18.9 MB | 9.2 s | 18.9 MB | 2.7 s | top-k (743 rounds), shared SwiGLU, output truncation |
+| leaky | 76 MB | 19.3 s | 76 MB | 7.2 s | SwiGLU on `k f`: 57 MB, 9.1 s at T = 1 |
+| dlsn | 77 MB | 28.4 s | 77 MB | 12.6 s | as leaky, plus the local all-expert GEMM (select 4.5 s, its check 3.0 s, down 2.3 s at T = 1) |
+| union | 76 MB | 19.8 s | 77 MB | 8.2 s | as dlsn over `|U|` (6 at T = 1, 31 of 128 at T = 8) |
+| pir | 681 MB | 45.3 s | | | the replicated fetched blocks, `k 3 f d` = 604 MB |
+| dense | 1,240 MB | 169 s | | | SwiGLU on `E f`: 1,221 MB, 154 s |
+
+- **Amdahl gate.** stub / leaky = 0.48 at T = 1 and 0.38 at T = 8: expert access is about half the layer. In it the
+  verified SwiGLU gates dominate (57 MB and 9.1 s of leaky's 10.1 s expert part), and every sparse strategy pays
+  them equally. The strategy-dependent part is dlsn's local GEMM.
+- **dlsn vs leaky.** +1.2 MB per token (selection `k (E + 2f)` and scatter `E f` resharded: the cost model's 2.3 MB
+  at 16 B per element, ours sends 8 B), +47% wall at T = 1 and +75% at T = 8, all of it the local all-expert GEMM.
+  That GEMM is an `i128` field loop running at about 0.6 GMAC/s on 4 loaded threads; its roofline is the weight
+  bytes, 1.61 GB of FP8 codes per pass, about 30 ms at persvati's memory bandwidth, so the measured 4.5 s select is
+  about 100x above the floor: a prototype gap, not a protocol cost.
+- **union.** At T = 8 the batch's union is 31 of 128 experts (E / |U| = 4.1 on this batch; probe-moe's capture gives
+  the distribution over batch sizes and the leakage of opening `U`), which cuts dlsn's select from 27 s to 5.1 s and
+  puts union within 13% of leaky.
+- **pir.** The block reshare is the cost, as priced: 604 of 681 MB.
+- **SwiGLU element cost.** 9.3 KB per element per custodian (online; as much again offline), about 7x the cost
+  model's 1,304 B constant: each element goes through about five verified truncations (61 dealt bits and a range
+  check each) in the current gate construction. The model's constant predates it.
+
+**Synthetic shape, T = 8** (`d = 1024, f = 256, E = 16, k = 2`, custodian 0, whole batch): leaky 68 MB / 7.7 s,
+dlsn 64 MB / 7.0 s, union 81 MB / 7.3 s, pir 166 MB / 8.6 s, oram (s = 16) 482 MB / 17.6 s, oram (s = 4) 1,080 MB / 25.8 s,
+dense 281 MB / 21.8 s; every output within 0.12 of the bound. ORAM's traffic is the reshuffle (one table from
+custodian 0, one from 1, one replicate per epoch) and falls with the shelter size, as priced; at this scale its
+shelter scan (all positions opened in the epoch) costs more local work than dlsn's all-expert read. The full
+Sarvam layer was not run under ORAM (memory, below).
+
+**DPF-PIR row lookup** (`--pir-bench`), Sarvam's embedding shape `2^18 x 4096`, 2 lookups: rows exact, client MAC
+ok; select (keys, opening, two EvalFulls of `2^18`, binding check) 120 ms; 1.6-2.6 KB online and 0.2-3.3 KB of
+keys per custodian per lookup; the scan 1.6-1.8 s per lookup per evaluator (2.1 GMAC in the `i128` loop). The fetched
+row is already authenticated, so the lookup needs none of the `d`-element reshare the cost model priced (32 KB).
+
+## Accelerator costing (public spec sheets; per custodian; field shares as 8 int8 byte limbs per 61-bit word)
+
+Local reads are bandwidth-bound at small T: dlsn reads every expert once per batch (1.61 GB of FP8 codes per Sarvam
+layer), leaky and union only the selected ones. Hy4-flash's per-layer expert bytes are not measured here; only its
+149 GB total decides placement.
+
+| device | HBM | bandwidth | dlsn read / Sarvam layer / batch | experts fit (29 GB Sarvam, 149 GB Hy4) |
+|---|---|---|---|---|
+| NVIDIA B200 | 192 GB | 8 TB/s | 0.20 ms | yes, yes (tight) |
+| NVIDIA GB300 (B300) | 288 GB | 8 TB/s | 0.20 ms | yes, yes |
+| AMD MI300X | 192 GB | 5.3 TB/s | 0.30 ms | yes, yes (tight) |
+| AMD MI355X | 288 GB | 8 TB/s | 0.20 ms | yes, yes |
+| Google TPU v6e | 32 GB | 1.6 TB/s | 1.0 ms | Sarvam barely (29 of 32 GB, so sharded in practice), Hy4 over at least 5 chips |
+| Google TPU v7 | 192 GB | 7.4 TB/s | 0.22 ms | yes, yes (tight) |
+
+The compute side is small on any of them: dlsn's 3.2 G field MACs per Sarvam token are 26 G int8 limb operations,
+a few microseconds at 2-5 POPS of dense int8/FP8. On every listed device the per-layer cost of every sparse strategy
+is set by the verified gates (SwiGLU, top-k rounds) and the link, not by which experts are read: dlsn's privacy over
+leaky costs about one extra HBM pass over the experts per batch and 1.2 MB per token on the wire.
 
 ## Open
 
 - `oram` at full Sarvam scale does not fit three custodians on one box (about 13 GB per replicated share per
   custodian); it is measured at Sarvam expert dimensions with fewer experts.
 - The public-weight GEMM is an `i128` field loop; the int8 limb GEMM of `layer.rs` (`IntProj`) and the GPU GEMM are
-  the strongest variants and are not wired in.
+  the strongest variants and are not wired in, so dlsn's local cost is measured far above its floor.
+- No timing-quality run yet: every box was loaded (persvati 40-70, bb2 198, hbox 32). The dispatcher's `--timing`
+  queue with `--boxes persvati` is the next step for the times; bytes and rounds above are exact.
+- The client's input is authenticated by `auth3` of each custodian's share (as `dark_attention_3proc`), not the
+  masked-input protocol of the Bonsai layer, so a corrupt custodian can shift the layer's input undetected.
+- The top-k is the k-round tournament (`k ceil(log2 E)` levels, 743 rounds of the stub's 1,112); a bitonic or
+  all-pairs-rank variant trading gates for rounds is not built.
+- Hy4-flash (512 experts, Engram tables of about `2^23.3` rows) is costed, not run.
