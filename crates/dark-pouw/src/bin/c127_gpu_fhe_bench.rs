@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Bit-exact gate and phase timings of the C127 `ct x ct` datapath on a Vulkan device against the CPU path.
 //!
-//! Usage: `c127_gpu_fhe_bench [--n 512] [--k1 8] [--rank 8] [--reps 5] [--tile-rows R] [--col-strip S] [--row-strip S] [--fuse] [--native-gemm] [--skip-gate]
+//! Usage: `c127_gpu_fhe_bench [--n 512] [--k1 8] [--rank 8] [--reps 5] [--tile-rows R] [--col-strip S] [--row-strip S] [--fuse] [--native-gemm] [--bconv | --bconv-only] [--skip-gate]
 //! [--tensor-only] [--cpu-only] [--relin hybrid|galois] [--json PATH]`
 //!
 //! The gate compares every device phase with its CPU function word for word and runs the mutations it must detect; the
@@ -92,6 +92,7 @@ fn main() {
                 }
                 gate::fused_key_inner_product(g, &fx.fhe, &fx.tc, &mut rep).expect("fused inner product gate");
             }
+            gate::bconv(g, &mut rep).expect("basis conversion gate");
             gate::tensors(g, &fx, &mut rep).expect("tensor gate");
             gate::lora(g, &fx, &mut rep).expect("LoRA forward gate");
             for c in rep.checks.iter().filter(|c| c.mismatches != 0) {
@@ -109,8 +110,17 @@ fn main() {
             g.trim();
         }
     }
-    let mut rows = bench::run(g.as_mut(), &fx, reps, !tensor_only && mode == RelinMode::HybridR2).expect("bench");
-    rows.extend(bench::forward(g.as_mut(), &fx, reps).expect("forward bench"));
+    // --bconv adds the basis-conversion sweep; --bconv-only runs the gate and that sweep alone.
+    let mut rows = if flag("--bconv-only") {
+        Vec::new()
+    } else {
+        let mut rows = bench::run(g.as_mut(), &fx, reps, !tensor_only && mode == RelinMode::HybridR2).expect("bench");
+        rows.extend(bench::forward(g.as_mut(), &fx, reps).expect("forward bench"));
+        rows
+    };
+    if flag("--bconv") || flag("--bconv-only") {
+        rows.extend(bench::bconv(g.as_mut().expect("--bconv needs a device"), reps).expect("basis conversion bench"));
+    }
     println!("{:<86} {:>10} {:>10} {:>8}", "phase (min of runs, ms)", "CPU", "device", "CPU/dev");
     for r in &rows {
         let ratio = match (r.cpu_ms, r.gpu_ms) {
