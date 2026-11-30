@@ -66,6 +66,8 @@ const P_MUL: u64 = 3;
 const P_OWN: u64 = 4;
 /// Pairwise zero sharing between `B` and `H` that gives `H` a uniform share of the point and the payload masks.
 const P_RERAND: u64 = 5;
+/// Pairwise word between `A` and `B` that makes each one's share of the point uniform.
+const P_AB: u64 = 6;
 
 /// Masks `z` shared by `B` and `H` for batch `batch`: `H` takes `z` as its share and `B` subtracts it from its own.
 ///
@@ -316,11 +318,15 @@ pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties:
     let rbit = |k: usize, i: usize| -> u64 { ((bits[k] >> i) & 1).wrapping_sub(prod[k * n_bits + i].wrapping_mul(2)) };
     // Each of A and B adds a private uniform multiple of 2^n, so the shares (and every opened i - r) are uniform over
     // Z_{2^64} while r mod 2^n, the DPF point, is unchanged.
+    let mut ab = ctx.pair_stream(peer, tag(batch, P_AB));
     let r_share: Vec<u64> = (0..count)
         .map(|k| {
             let low = (0..n_bits).fold(0u64, |acc, i| acc.wrapping_add(rbit(k, i) << i));
             let high = if n_bits >= 64 { 0 } else { own.word() << n_bits };
-            low.wrapping_add(high)
+            // A adds and B subtracts a word from their pairwise stream: the B2A share's low bits carry the party's
+            // own input bit (`low mod 2` is its bit 0), and the masked opening shows A's share to H.
+            let u = ab.word();
+            if is_a { low.wrapping_add(high).wrapping_add(u) } else { low.wrapping_add(high).wrapping_sub(u) }
         })
         .collect();
 

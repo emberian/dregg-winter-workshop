@@ -52,6 +52,16 @@ use dark_nonlin::aes_ggm::AesGgm;
 use dark_nonlin::dpf_dkg3::Chan3;
 use rayon::prelude::*;
 
+/// The abort marker: one byte. Every protocol message is a whole number of words or at least 33 bytes long (DKG
+/// level and opening messages), so no legitimate message can equal it.
+pub const ABORT_MARKER: [u8; 1] = [0xa5];
+
+pub(crate) fn send_abort_markers(ctx: &PartyCtx, chan: &mut impl Chan3) {
+    let (n, p) = (ctx.next(), ctx.prev());
+    chan.send(n, ABORT_MARKER.to_vec());
+    chan.send(p, ABORT_MARKER.to_vec());
+}
+
 /// Role of a party in one access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -421,13 +431,18 @@ impl DpfRam {
         Self { mem, g: AesGgm::new(), cfg, t: 0, pool: None, fault_echo_replica: false, poisoned: false }
     }
 
-    /// Run one protocol operation. A poisoned party refuses it. If it fails, this party is poisoned and sends each
-    /// peer an empty abort marker: a peer blocked on this party's next message receives the marker instead, fails
-    /// its own length check, and aborts in turn, so no honest party waits forever or continues out of step (a
-    /// retry with the same access number would reuse masks and pads). The access counter is not resynchronised; the
-    /// session ends.
+    /// Run one protocol operation. A poisoned party refuses it and re-sends its abort markers. If it fails, this
+    /// party is poisoned and sends each peer [`ABORT_MARKER`]: a peer waiting on this party's next message (in this
+    /// operation, or the first message of a later one) receives the marker instead, fails its length check, and
+    /// aborts in turn, so no honest party waits forever. What an abort does not give: agreement on the outcome. One
+    /// bad link can let some parties finish the operation (an add applied to one replica and not another) while
+    /// others abort, so after any abort the session's state is discarded or restored from a checkpoint; nothing is
+    /// retried (a retry with the same access number would reuse masks and pads).
     pub(crate) fn guarded<C: Chan3, T>(&mut self, ctx: &mut PartyCtx, chan: &mut C, f: impl FnOnce(&mut Self, &mut PartyCtx, &mut C) -> Result<T, RamError>) -> Result<T, RamError> {
         if self.poisoned {
+            // Refuse, and tell the peers again: a peer that did not see the earlier marker (it finished that
+            // operation) is now waiting on this party's first message of a new operation, on a new channel.
+            send_abort_markers(ctx, chan);
             return Err(RamError::Aborted);
         }
         let r = f(self, ctx, chan);
@@ -441,9 +456,7 @@ impl DpfRam {
     pub fn poison_and_abort(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3) {
         if !self.poisoned {
             self.poisoned = true;
-            let (n, p) = (ctx.next(), ctx.prev());
-            chan.send(n, Vec::new());
-            chan.send(p, Vec::new());
+            send_abort_markers(ctx, chan);
         }
     }
 
@@ -574,6 +587,10 @@ impl DpfRam {
 
     /// Batched reads: one shift round, one pass over the memory for all accesses, one reshare round.
     pub fn read_batch(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3, idx: &[RssWord], preps: &[AccessPrep]) -> Result<Vec<RssVec>, RamError> {
+        // The batch size is public: an empty batch exchanges nothing.
+        if idx.is_empty() && preps.is_empty() {
+            return if self.poisoned { Err(RamError::Aborted) } else { Ok(Vec::new()) };
+        }
         self.guarded(ctx, chan, |s, ctx, chan| s.read_batch_inner(ctx, chan, idx, preps))
     }
 
@@ -587,6 +604,9 @@ impl DpfRam {
 
     /// Batched additive updates `D[i_k] += Delta_k` (any indices, repeated ones accumulate): one round, one pass.
     pub fn add_batch(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3, idx: &[RssWord], delta: &[RssVec], preps: &[AccessPrep]) -> Result<(), RamError> {
+        if idx.is_empty() && delta.is_empty() && preps.is_empty() {
+            return if self.poisoned { Err(RamError::Aborted) } else { Ok(()) };
+        }
         self.guarded(ctx, chan, |s, ctx, chan| s.add_batch_inner(ctx, chan, idx, delta, preps))
     }
 
