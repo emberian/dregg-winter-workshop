@@ -118,14 +118,16 @@ def choose_cpus(spec):
     return sorted(ranked[:n])
 
 
-IDLE_MIN = float(os.getenv("HFHSS_IDLE_MIN", "0.97"))  # per-core idle fraction each MEAS core needs before a case
+IDLE_MIN = float(os.getenv("HFHSS_IDLE_MIN", "0.95"))  # per-core idle fraction each MEAS core needs before a case
 MEAS = choose_cpus(os.getenv("HFHSS_CPUS", "0-21"))
 IDLE_WINDOW = 2.0
 IDLE_TIMEOUT = float(os.getenv("HFHSS_IDLE_TIMEOUT", "600"))
 DEADLINE = time.monotonic() + float(os.getenv("HFHSS_DEADLINE", "5400"))  # whole run, idle waits included
 CAPTURE_TIMEOUT = float(os.getenv("HFHSS_CAPTURE_TIMEOUT", "900"))
-FOREIGN_MEAN_MAX = 0.10  # cores of foreign CPU on MEAS, mean over a capture
-FOREIGN_PEAK_MAX = 0.50  # cores of foreign CPU on MEAS, worst one-second window
+# Foreign CPU allowed on MEAS, in cores: a fixed floor plus a per-core allowance for the background noise that a
+# desktop or a shared box spreads thinly over every core (1% of each core on average, 2% in the worst second).
+FOREIGN_MEAN_MAX = 0.10 + 0.01 * len(MEAS)
+FOREIGN_PEAK_MAX = 0.50 + 0.02 * len(MEAS)
 
 
 def busy_seconds(a, b, cores):
