@@ -26,7 +26,13 @@
 //!   output). It exists because the bit-dealt truncation is only correct on `|x| < 2^vb`; `trunc_rns` is correct on the
 //!   whole `|x| < M / 2 - 3 2^119` and no later gate of the block needs these outputs in a window, except the spline
 //!   inputs below.
-//! - Kept, inside the splines: a spline's input window (its `DPF` domain), checked by `spline_v2` itself.
+//! - Dropped with it: the same range check on each spline's input truncation inside `spline_v` (`|x| < 2^val_bits`
+//!   with slack). It served the bit-dealt input truncation's correctness; `spline_v2` opens its input as `trunc_rns`
+//!   does, exact for any size. The table window itself (`[x_min, x_min + width - h)`) is, as today, a calibration
+//!   precondition that no gate enforces (vgates module doc: "nothing in the gate enforces the window"); outside it
+//!   `spline_v2` reads the table at `tr mod 2^R` without an abort, as `spline_x` reads a wrapped bucket. Enforcing it
+//!   would need a check whose accepted interval lies inside the window, i.e. honest inputs within about `0.57` of it
+//!   (`range_check_rns_split` at `j = 3`), tighter than the calibrated `val_bits` of the activation tables.
 //! - Kept: the decay window (`dlt > -8188`, the exp table's lower edge), as [`Party::range_check_rns_split`] with
 //!   `j = 2` ([`BlockRing::decay_window`]): `range_check_rns`'s `3 2^k` slack below zero would admit `dlt` down to
 //!   `-16380`.
@@ -37,7 +43,7 @@
 
 use super::layer::{Ancestry, IntProj, Plan, RsqrtSite, FCW, FDW, FN, FNW, FQ, FROT, FX, TREE_ROOT};
 use super::model::*;
-use super::mpc::ring::{linear, Aw, Fm61, Fp61, Ring};
+use super::mpc::ring::{linear, Arith, Aw, Fm61, Fp61, Ring, Zm};
 use super::mpc::*;
 use dark_pouw::bonsai_ternary_pouw::HADAMARD_BLOCK;
 
@@ -61,6 +67,23 @@ impl BlockRing for Fp61 {
         if p.checks.range {
             let w = p.add_const(&dlt.to_au(), (4092u64 << 20) - 1);
             p.range_check(&w, 32);
+        }
+    }
+}
+
+impl BlockRing for Zm {
+    /// `spline_to_v2` (rnsspline.rs): the input opened as `trunc_rns` opens it, the pair-seeded two-plane key, the output
+    /// truncated by `trunc_rns`. No input check is added: see the module doc on spline windows.
+    fn spline_to(p: &mut Party, spec: &SplineSpec, x: &Aw<Self>, out_frac: u32, out_int_bits: u32) -> Aw<Self> {
+        (&p.spline_to_v2(spec, &x.to_au2(), out_frac, out_int_bits)).into()
+    }
+    /// `w = dlt 2^20 + 4092 2^20 - 1`, `range_check_rns_split(w, 32, 2)`: honest `dlt in (-4092, 4)` gives
+    /// `w in [0, 2^32)`, accepted for every mask; anything accepted has `w > -3 2^30`, i.e. `dlt > -4092 - 3072 = -7164`,
+    /// inside the table's `-8188`. (`range_check_rns(w, 32)` would only give `w >= -3 2^32 + 3`, `dlt >= -16380`.)
+    fn decay_window(p: &mut Party, dlt: &Aw<Self>) {
+        if p.checks.range {
+            let w = p.add_const_r::<Zm>(dlt, Zm::from_i128((4092i128 << 20) - 1));
+            p.range_check_rns_split(&w, 32, 2);
         }
     }
 }
@@ -157,33 +180,92 @@ fn decay_dlt<F: super::mpc::ring::Plane>(g: &[u64], t: usize, anc: &Ancestry) ->
     dlt
 }
 
+/// Per stage and operation: `(elements, protocol-ideal peer bytes summed over the three custodians)` of this process's
+/// block, for the roofline (`--json` custodian stats, `ops`). The ideal counts every word a primitive's construction
+/// sends (dealt correlations, hand-overs, opening halves) and nothing else (no flush digests); splines are counted by
+/// elements only. Each element is `R::BYTES` per word. The truncation, window-check and forward-substitution formulas are
+/// the two-plane constructions' (`trunc_rns`, `range_check_rns_split`, the three-way opening); at `Fp61` those lines
+/// count operations but their bytes are not `trunc_v`'s.
+static OPS: std::sync::Mutex<std::collections::BTreeMap<String, std::collections::BTreeMap<&'static str, (u64, u64)>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn tally<R: Ring>(p: &Party, op: &'static str, n: usize, words: usize) {
+    let mut g = OPS.lock().unwrap();
+    let e = g.entry(p.net.stage.clone()).or_default().entry(op).or_insert((0, 0));
+    e.0 += n as u64;
+    e.1 += (words * R::BYTES) as u64;
+}
+
+/// The tallies as JSON: `{"stage": {"op": [elements, ideal_bytes], ...}, ...}`.
+pub fn ops_json() -> String {
+    let g = OPS.lock().unwrap();
+    let st: Vec<String> = g.iter().map(|(s, m)| format!("\"{s}\":{{{}}}", m.iter().map(|(k, v)| format!("\"{k}\":[{},{}]", v.0, v.1)).collect::<Vec<_>>().join(","))).collect();
+    format!("{{{}}}", st.join(","))
+}
+
+/// Ideal words of the ring-generic primitives (ringmpc.rs), summed over the custodians, at `n` outputs (`m` second
+/// inputs): a product sends `4n + m` dealt words to `b`, `2n + 2m` hand-over words to `a`, and `2n + m` opening words
+/// each way; a square `4n + 2n + 2 * 2n`; a hand-over to the pair `2n`; a three-way opening (`open_any`) `2n + n + 2n`;
+/// `trunc_rns` the same five per element (rnsgates' `rns_cost_per_element`: 80 bytes at two planes).
+const fn mul_words(n: usize, m: usize) -> usize {
+    10 * n + 5 * m
+}
+
+fn mul<R: BlockRing>(p: &mut Party, x: &Aw<R>, y: &Aw<R>) -> Aw<R> {
+    tally::<R>(p, "mul", x.len(), mul_words(x.len(), y.len()));
+    Party::mul_r(p, x, y)
+}
+
+fn mul_map<R: BlockRing>(p: &mut Party, x: &Aw<R>, y: &Aw<R>, map: &[u32]) -> Aw<R> {
+    tally::<R>(p, "mul", x.len(), mul_words(x.len(), y.len()));
+    Party::mul_map_r(p, x, y, map)
+}
+
+fn mul_rows<R: BlockRing>(p: &mut Party, x: &Aw<R>, y: &Aw<R>, group: usize) -> Aw<R> {
+    tally::<R>(p, "mul", x.len(), mul_words(x.len(), y.len()));
+    Party::mul_rows_r(p, x, y, group)
+}
+
+fn square<R: BlockRing>(p: &mut Party, x: &Aw<R>) -> Aw<R> {
+    tally::<R>(p, "square", x.len(), 10 * x.len());
+    Party::square_r(p, x)
+}
+
+fn spline_to<R: BlockRing>(p: &mut Party, spec: &SplineSpec, x: &Aw<R>, out_frac: u32, out_int_bits: u32) -> Aw<R> {
+    tally::<R>(p, "spline", x.len(), 0);
+    <R as BlockRing>::spline_to(p, spec, x, out_frac, out_int_bits)
+}
+
 /// `layer.rs`'s `tv`: verified truncation ([`Ring::trunc`]), nothing for `s = 0`.
 fn tv<R: Ring>(p: &mut Party, x: &Aw<R>, vb: u32, s: u32) -> Aw<R> {
-    if s == 0 { x.clone() } else { R::trunc(p, x, vb, s, None) }
+    tvd(p, x, vb, s, None)
 }
 
 /// `layer.rs`'s `tvd`: [`tv`] with the dealer fixed.
 fn tvd<R: Ring>(p: &mut Party, x: &Aw<R>, vb: u32, s: u32, d: Option<usize>) -> Aw<R> {
-    if s == 0 { x.clone() } else { R::trunc(p, x, vb, s, d) }
+    if s == 0 {
+        return x.clone();
+    }
+    tally::<R>(p, "trunc", x.len(), 5 * x.len());
+    R::trunc(p, x, vb, s, d)
 }
 
 /// `layer::rsqrt_wide`: spline initial guess, then Newton steps `y <- y (3 - w y^2) / 2`.
 pub fn rsqrt_wide_r<R: BlockRing>(p: &mut Party, s: &RsqrtSite, w: &Aw<R>) -> Aw<R> {
     let tables = [s.table.clone()];
     let spec = SplineSpec { tables: &tables, tab_of: None, in_frac: s.fw, val_bits: s.w_val_bits };
-    let mut y = R::spline_to(p, &spec, w, s.fy, s.y_int_bits);
+    let mut y = spline_to(p, &spec, w, s.fy, s.y_int_bits);
     if s.newton == 0 {
         return y;
     }
     let wn = tv(p, w, s.w_val_bits, s.fw - s.fwn);
     const FS: u32 = 20;
     for _ in 0..s.newton {
-        let sq = p.square_r(&y);
+        let sq = square(p, &y);
         let sq = tv(p, &sq, 2 * s.fy + 2 * s.y_int_bits + 1, 2 * s.fy - FS);
-        let pr = p.mul_r(&wn, &sq);
+        let pr = mul(p, &wn, &sq);
         let pr = tv(p, &pr, s.fwn + FS + 2, s.fwn);
         let t = p.add_const_r(&pr.neg(), R::from_i128(3i128 << FS));
-        let yt = p.mul_r(&y, &t);
+        let yt = mul(p, &y, &t);
         y = tv(p, &yt, s.fy + FS + s.y_int_bits + 2, FS + 1);
     }
     y
@@ -202,11 +284,11 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     };
     // ---- input RMSNorm ----
     p.stage("rmsnorm_in");
-    let sq = p.square_r(x0);
+    let sq = square(p, x0);
     let ss = row_sums_r(&sq, D);
     let w = p.add_const_r(&ss, R::from_i128(qi(D as f64 * EPS, 2 * FX)));
     let y = rsqrt_wide_r(p, &plan.rs_in, &w);
-    let prd = p.mul_rows_r(x0, &y, D); // 2^(24+20)
+    let prd = mul_rows(p, x0, &y, D); // 2^(24+20)
     let prd = scale_cols_r(&prd, &pr.ln_in); // 2^52
     let xn1 = tv(p, &prd, 58, 44 + FNW - FN);
     tr(p, "xn1", FN, &xn1);
@@ -228,7 +310,7 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     p.stage("silu_conv");
     let t64 = [plan.silu64.clone()];
     let cfrac = FN + FROT + FQ + FCW;
-    let conv_act = R::spline_to(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: cfrac, val_bits: cfrac + 6 }, &conv, 16, 7);
+    let conv_act = spline_to(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: cfrac, val_bits: cfrac + 6 }, &conv, 16, 7);
     tr(p, "conv_act", 16, &conv_act);
     let qk_idx: Vec<usize> = (0..t).flat_map(|r| r * QKV..r * QKV + 2 * KEY_DIM).collect();
     let v_idx: Vec<usize> = (0..t).flat_map(|r| r * QKV + 2 * KEY_DIM..(r + 1) * QKV).collect();
@@ -236,11 +318,11 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
 
     // ---- q/k L2 norms ----
     p.stage("l2norm_qk");
-    let sq = p.square_r(&qk); // 2^32
+    let sq = square(p, &qk); // 2^32
     let ss = row_sums_r(&sq, HD); // t x 32 heads
     let w = p.add_const_r(&ss, R::from_i128(qi(EPS, 32)));
     let y = rsqrt_wide_r(p, &plan.rs_qk, &w); // 2^20
-    let prd = p.mul_rows_r(&qk, &y, HD); // 2^36
+    let prd = mul_rows(p, &qk, &y, HD); // 2^36
     let (qscale, kscale) = (R::from_i128(qi(1.0 / (HD as f64).sqrt(), 12)), R::from_i128(1 << 12));
     let prd = Aw::<R> {
         v: prd.v.iter().enumerate().map(|(i, &e)| R::mul(e, if (i % (2 * KEY_DIM)) < KEY_DIM { qscale } else { kscale })).collect(),
@@ -252,9 +334,9 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     // ---- gates ----
     p.stage("gates_beta_g");
     let tsg = [plan.sigmoid.clone()];
-    let beta = R::spline_to(p, &SplineSpec { tables: &tsg, tab_of: None, in_frac: FN + FDW, val_bits: FN + FDW + 5 }, &b, 24, 1);
+    let beta = spline_to(p, &SplineSpec { tables: &tsg, tab_of: None, in_frac: FN + FDW, val_bits: FN + FDW + 5 }, &b, 24, 1);
     let tab_of: Vec<u16> = (0..t * NV).map(|i| (i % NV) as u16).collect();
-    let g = R::spline_to(p, &SplineSpec { tables: &plan.gtabs, tab_of: Some(&tab_of), in_frac: FN + FDW, val_bits: FN + FDW + 5 }, &a, 20, 6);
+    let g = spline_to(p, &SplineSpec { tables: &plan.gtabs, tab_of: Some(&tab_of), in_frac: FN + FDW, val_bits: FN + FDW + 5 }, &a, 20, 6);
     tr(p, "beta", 24, &beta);
     tr(p, "g", 20, &g);
 
@@ -262,13 +344,17 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     p.stage("decay_exp");
     let np = anc.pairs.len();
     let dlt = g.lin(|v| decay_dlt::<Fp61>(v, t, anc), |v| decay_dlt::<Fm61>(v, t, anc));
+    if p.checks.range {
+        // range_check_rns_split(w, 32, 2): trunc_rns (5), 7-root power tuples (4 * 7 - 2 = 26 dealt), their opening (7).
+        tally::<R>(p, "window_check", dlt.len(), 38 * dlt.len());
+    }
     R::decay_window(p, &dlt);
     let texp = [plan.exp.clone()];
     // in_frac 23 reads the 2^20-scaled dlt as dlt / 8.
-    let mut gam = R::spline_to(p, &SplineSpec { tables: &texp, tab_of: None, in_frac: 23, val_bits: 33 }, &dlt, 24, 2);
+    let mut gam = spline_to(p, &SplineSpec { tables: &texp, tab_of: None, in_frac: 23, val_bits: 33 }, &dlt, 24, 2);
     for _ in 0..3 {
         // 2^48; |.| < 2^8 for any dlt < 4 (exp(dlt / 8)^8 <= e^4 < 2^6).
-        let sq = p.square_r(&gam);
+        let sq = square(p, &gam);
         gam = tv(p, &sq, 56, 24);
     }
     let pair_idx = |h: usize, ti: usize, si: usize| h * np + anc.pidx[ti * t + si];
@@ -276,13 +362,17 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     // ---- GDN core (dealer 0 for the pair-held matrix work) ----
     p.stage("gdn_gram");
     const D0: usize = 0;
+    tally::<R>(p, "to_pair", qkn.len(), 2 * qkn.len());
     let qkp = p.to_pair_r(&qkn, D0);
     let heads = |off: usize| -> Vec<Aw<R>> {
         (0..NK).map(|h| qkp.gather(&(0..t).flat_map(|r| r * 2 * KEY_DIM + off + h * HD..r * 2 * KEY_DIM + off + (h + 1) * HD).collect::<Vec<_>>())).collect()
     };
     let (qh, kh) = (heads(0), heads(KEY_DIM));
     let kt: Vec<Aw<R>> = kh.iter().map(|m| m.gather(&(0..HD * t).map(|i| (i % t) * HD + i / t).collect::<Vec<_>>())).collect();
+    let mm_words = |gram: bool| NK * (2 * t * t + t * HD + if gram { 0 } else { HD * t } + t * t + 2 * (2 * t * HD + if gram { 0 } else { HD * t }));
+    tally::<R>(p, "matmul", NK * t * t, mm_words(true));
     let kk = p.matmul_pair_r(D0, &kh, &kh, t, HD, t, true);
+    tally::<R>(p, "matmul", NK * t * t, mm_words(false));
     let qkm = p.matmul_pair_r(D0, &qh, &kt, t, HD, t, false);
     let mut flat = Aw::<R>::default();
     for x in kk.iter().chain(qkm.iter()) {
@@ -305,7 +395,7 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     gk.extend(&qk24.gather(&gidx));
     let mut gg = gam.clone();
     gg.extend(&gam);
-    let prod = p.mul_r(&gg, &gk); // 2^48
+    let prod = mul(p, &gg, &gk); // 2^48
     let (pk, pq) = (prod.range(0..npairs), prod.range(npairs..2 * npairs));
     let pk = tv(p, &pk, 49, 24);
     let bmap: Vec<u32> = {
@@ -317,11 +407,11 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
         }
         m
     };
-    let lb = p.mul_map_r(&pk, &beta, &bmap); // 2^48
+    let lb = mul_map(p, &pk, &beta, &bmap); // 2^48
     let lb = tvd(p, &lb, 49, 24, Some(D0)); // L at 2^24
     let pq = tvd(p, &pq, 49, 20, Some(D0)); // P off-diagonal at 2^28
     let vmap: Vec<u32> = (0..t * VAL_DIM).map(|i| ((i / VAL_DIM) * NV + (i % VAL_DIM) / HD) as u32).collect();
-    let bv = p.mul_map_r(&v, &beta, &vmap); // 2^40
+    let bv = mul_map(p, &v, &beta, &vmap); // 2^40
     let bv = tvd(p, &bv, 46, 18, Some(D0)); // 2^22
     // The forward substitution reads pair-held inputs. At Fp61 the truncations above already are (dealer D0); at Zm their
     // outputs are three-way and D0 hands its shares of all four over in one message.
@@ -330,6 +420,7 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     for x in [&pq, &bv, &qk24.gather(&diag_idx)] {
         cat.extend(x);
     }
+    tally::<R>(p, "to_pair", cat.len(), if R::BYTES == 16 { 2 * cat.len() } else { 0 });
     let cat = R::pair_held(p, &cat, D0);
     let (o1, o2, o3) = (lb.len(), lb.len() + pq.len(), lb.len() + pq.len() + bv.len());
     let (lb, pq, bv, qkd) = (cat.range(0..o1), cat.range(o1..o2), cat.range(o2..o3), cat.range(o3..cat.len()));
@@ -356,6 +447,12 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
         }
     }
     p.stage("gdn_forward_sub");
+    {
+        // Dealt C, C' and MACs of A, A', B, C, C'; the four opened blocks each way; per step a truncation and a three-way
+        // opening of h hd elements (five words each); the core's truncation.
+        let (tt, thd) = (t * t, t * HD);
+        tally::<R>(p, "forward_sub", NV * thd, NV * (7 * thd + 2 * tt) + 8 * NV * tt + t * 10 * NV * HD + 5 * NV * thd);
+    }
     let core_h = p.gdn_forward_sub_r(D0, &lmat, &pmat, &bvh, t, HD, 24, 28, 22, 22, 6, 3);
     let mut core = Aw::<R>::zeros(t * VAL_DIM);
     for h in 0..NV {
@@ -368,15 +465,15 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
 
     // ---- gated RMSNorm ----
     p.stage("gated_norm");
-    let sq = p.square_r(&core); // 2^44
+    let sq = square(p, &core); // 2^44
     let ss = row_sums_r(&sq, HD);
     let w = p.add_const_r(&ss, R::from_i128(qi(HD as f64 * EPS, 44)));
     let y = rsqrt_wide_r(p, &plan.rs_g, &w); // 2^20
-    let o = p.mul_rows_r(&core, &y, HD); // 2^42
+    let o = mul_rows(p, &core, &y, HD); // 2^42
     let o = scale_cols_r(&o, &pr.norm_w); // 2^52
     let o = tv(p, &o, 56, 32); // 2^20
-    let sz = R::spline_to(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: FN + FROT + FQ, val_bits: FN + FROT + FQ + 6 }, &z, 20, 7);
-    let gated = p.mul_r(&o, &sz); // 2^40
+    let sz = spline_to(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: FN + FROT + FQ, val_bits: FN + FROT + FQ + 6 }, &z, 20, 7);
+    let gated = mul(p, &o, &sz); // 2^40
     let gated = tv(p, &gated, 49, 20);
     tr(p, "gated", 20, &gated);
 
@@ -392,11 +489,11 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     // ---- post RMSNorm ----
     p.stage("rmsnorm_post");
     let h20 = tv(p, &h1, 30, 4);
-    let sq = p.square_r(&h20); // 2^40
+    let sq = square(p, &h20); // 2^40
     let ss = row_sums_r(&sq, D);
     let w = p.add_const_r(&ss, R::from_i128(qi(D as f64 * EPS, 40)));
     let y = rsqrt_wide_r(p, &plan.rs_post, &w); // 2^24
-    let prd = p.mul_rows_r(&h20, &y, D); // 2^44
+    let prd = mul_rows(p, &h20, &y, D); // 2^44
     let prd = scale_cols_r(&prd, &pr.ln_post); // 2^52
     let xn2 = tv(p, &prd, 55, 52 - FN);
     tr(p, "xn2", FN, &xn2);
@@ -409,9 +506,9 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     tr(p, "gate", FN + FROT + FQ, &gt);
     p.stage("silu_mlp");
     let t16 = [plan.silu16.clone()];
-    let sg = R::spline_to(p, &SplineSpec { tables: &t16, tab_of: None, in_frac: FN + FROT + FQ, val_bits: FN + FROT + FQ + 4 }, &gt, 20, 5);
+    let sg = spline_to(p, &SplineSpec { tables: &t16, tab_of: None, in_frac: FN + FROT + FQ, val_bits: FN + FROT + FQ + 4 }, &gt, 20, 5);
     let up24 = tv(p, &upv, 37 + 5, 13);
-    let act = p.mul_r(&sg, &up24); // 2^44
+    let act = mul(p, &sg, &up24); // 2^44
     let act = tv(p, &act, 49, 24); // 2^20
     tr(p, "act", 20, &act);
     p.stage("linear_mlp_down");

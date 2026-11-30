@@ -15,6 +15,7 @@ import Hfhss.VerifiedGates
 import Hfhss.BitTruncation
 import Hfhss.RnsTruncation
 import Hfhss.RnsCompare
+import Hfhss.RnsSpline
 import Hfhss.ValidationLiftAndRounding
 import Hfhss.SettlementSoundness
 import Hfhss.ScalarOneHot
