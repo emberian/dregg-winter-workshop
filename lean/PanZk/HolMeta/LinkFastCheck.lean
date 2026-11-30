@@ -796,6 +796,29 @@ theorem valFast_sound {g : Store} (hg : StoreOk g) {Lx : List (OTName × Term)}
       · cases h
     · cases h
 
+theorem valFast_mem {lm : HashMap OTName Term} : (ls : List (List XThm)) →
+    ∀ {idx : HashMap Nat (List XThm)} {u : List XAx}, valFast lm idx ls = some u →
+      ∀ a, a ∈ u → ∃ l, l ∈ ls ∧ ∃ y, y ∈ l ∧ a ∈ y.axs
+  | [], _, u, h => by
+    simp only [valFast, Option.some.injEq] at h
+    subst h
+    intro a ha
+    exact absurd ha List.not_mem_nil
+  | l :: ls, idx, u, h => by
+    simp only [valFast] at h
+    split at h
+    · split at h
+      · rename_i u' hu'
+        cases h
+        intro a ha
+        rcases List.mem_append.mp ha with ha | ha
+        · obtain ⟨y, hy, ha⟩ := List.mem_flatMap.mp ha
+          exact ⟨l, List.mem_cons_self, y, hy, (List.mem_filter.mp ha).1⟩
+        · obtain ⟨l', hl', y, hy, hay⟩ := valFast_mem ls hu' a ha
+          exact ⟨l', List.mem_cons_of_mem _ hl', y, hy, hay⟩
+      · cases h
+    · cases h
+
 /-! ## The definition list -/
 
 /-- `envWFB` with the later names in a set. -/
@@ -1001,6 +1024,21 @@ theorem linkCheckX_sound {g : Store} (hg : StoreOk g) {Lx : List (OTName × Term
     have hinst' := exportsInstF_sound hg hnd hL hok hm hinst
     simp only [linkValidate, henv, hrec, hinst', Bool.and_self, ite_true]
     exact valFast_sound hg hL ls rs (IdxRel.empty g) hok hm hu'
+  · cases h
+
+theorem linkCheckX_mem {Lx : List (OTName × Term)} {ls : List (List XThm)} {u : List XAx}
+    (h : linkCheckX Lx ls = .ok u) : ∀ a, a ∈ u → ∃ l, l ∈ ls ∧ ∃ y, y ∈ l ∧ a ∈ y.axs := by
+  simp only [linkCheckX] at h
+  split at h
+  · cases h
+  split at h
+  · cases h
+  split at h
+  · cases h
+  split at h
+  · rename_i u' hu'
+    cases h
+    exact valFast_mem ls hu'
   · cases h
 
 /-! ## From articles -/
