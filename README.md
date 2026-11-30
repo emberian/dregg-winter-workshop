@@ -348,12 +348,13 @@ means a Lean theorem whose statement we paraphrase. "Tested" and "measured" mean
 | A hardware security enclave and a proof-verifier chip | [qsag-chip](https://github.com/emberian/qsag-chip) `hardware/ass2`, `hardware/asic`, `history/dregg180-latch-prototype` | A 5 V GF180 enclave (ASS2-0P5) with a key derived on chip from a ring-oscillator PUF, secrets held only in asynchronous-clear latches, a tamper pin that wipes them, and hash-based one-time signing. An earlier prototype (Dregg-180, now archived) also had a distance-bounding responder, an NFC presence token, glitch canaries and a clock monitor. A WHIR proof-verifier ASIC (QSAG-NI). All of it is simulation, SPICE and formal checks: nothing has been fabricated. |
 | A verified in-path recorder | [degg-research](https://github.com/emberian/degg-research) `experiments/chokepoint-step` | A device step function in Lean that persists a hashed leaf before it forwards anything, with rollback-resistant state continuity (`commit_before_forward`, `non_omission`), concretised over BLAKE3 and exported as a C symbol. |
 | Accounting checks for a physical envelope | [obend](https://github.com/emberian/obend) `lean/Obend/ClusterGov/PhysicalEnvelope.lean` | Lean checks for a round-trip-time budget fixed by the verifier, sealed-memory spot openings, and an energy residual that bounds uncredited operations, each with its soundness lemma. These are small arithmetic and Merkle statements whose physical premises are hypotheses. |
+| Exact recomputation and model identity | [zkml-research](https://github.com/emberian/zkml-research) `docs/EXACT-RECOMPUTE.md`, `research/model_identity_receipt_2026_11_06/`; [minidregg](https://github.com/emberian/minidregg) `Selvage/` | An exact-integer derivative of gpt-oss-20b recomputed bit for bit on four kinds of hardware, with a commit-then-audit protocol run live and a Lean bound on it. A receipt that binds a signed evaluation to the published weights of a 400B-parameter model. A proof of a full forward pass of a 0.8B model. A Lean bound for beacon-sampled audits. |
+| A governance device and GPU attestation | [dregg](https://github.com/emberian/dregg) `tee-verify/`, `sel4/`; degg-research `experiments/chokepoint-step/capdl`; [veil-pilot](https://github.com/emberian/veil-pilot); obend `lean/Obend/OS/SmmuDmaConfinement.lean` | An offline verifier for NVIDIA GPU attestation (SPDM reports, signed reference values, OCSP), run against live GPUs. The in-path recorder above booted as a seL4 Microkit component in QEMU, with a Lean check of the boot image's capabilities. A Lean model of IOMMU confinement of device DMA. |
+| Receipts for API calls and agent sessions | dregg `calltree/`, `metatheory/Dregg2/Stream/`; degg-research `experiments/inclusion-availability` | A certified tree of HTTPS calls recorded through MPC-TLS against real servers, checked by a Lean executable. Window-by-window policy certificates over live agent logs. Merkle mountain range consistency proofs that turn a fork into transferable evidence. |
 | Lean metatheory | panzk `lean/PanZk/HolMeta` | An OpenTheory article checker for HOL4 exports (`checkText_derivable`) with soundness against a model of the recorded definitions. |
 
-§3.7 and §3.9–3.11 say what the last three rows contribute to the measurement path, key
-protection, tampering, location and completeness, and at what strength. We have nothing on
-TEE attestation formats (X.509 chains, SPDM, NVIDIA's report format) and no workload-classification
-measurements.
+§3.3, §3.5, §3.7 and §3.9–3.13 say what the later rows contribute and at what strength. We have no
+workload-classification measurements.
 
 The mapping below follows the questions of §1. Each entry gives the component of others' work it
 touches, a concrete construction, what is missing to make it real, and a verdict.
@@ -423,21 +424,54 @@ committed data is untouched.
 ### 3.3 Exactness instead of tolerance in recomputation (which model)
 
 *Touches:* Plan A's recomputation server, the DiFR experiments, TOPLOC, and MIRI's bit-exact
-inference paper. Zamir's result that tolerance is a steering channel.
+inference paper. Zamir's result that tolerance is a steering channel. Hollow-LLM's point that a
+commitment does not say which model was evaluated.
 
-*Construction (speculation):* hfhss's settlement check verifies a claimed integer matrix product
-with random probes. A wrong product passes at most a 1/M61^3 fraction of probe tuples
-(`settle_integer_gemm_sound`). For integer (quantized) models, a recomputation server could check
-sampled layers this way at a fraction of the recompute cost, with an exact rather than
-tolerance-based acceptance rule.
+*What we have:*
+- **An exact-integer model, recomputed bit for bit** (zkml-research `docs/EXACT-RECOMPUTE.md`,
+  `14afd8ee`; `research/exact_recompute_2026_11_06/`). The audited model, "gptoss-int v0", is built
+  from gpt-oss-20b's own MXFP4 integers: every matrix product is an exact integer sum and the
+  nonlinearities are pinned tables. Its layer-0 digests are identical on arm64 and x86 CPUs, an
+  NVIDIA T4's integer units and a TPU v5e's matrix unit; the float32 runs on the same devices
+  diverge. Over all 24 layers (CPU only), its argmax equals a float64 run's at 301 of 302 positions,
+  with a largest logit difference of 2.20.
+- **Tolerance steers; exactness refuses.** With the tolerance set to that measured 2.20, an abstracted
+  logit-tolerance checker accepts every steered transcript, and exact recompute refuses each one. In
+  one example, steering function words makes the model add "hydrazine" to an answer about mixing
+  bleach and ammonia. This is Zamir's result on real weights.
+- **A live audit with a proved bound.** A commit-then-audit run on a build box drew audits from
+  drand: nine transcripts, three accepted and six alarmed, each recompute a full prefill of about
+  four minutes. minidregg's `exact_bound` (`Selvage/AuditExact.lean`, `f4c976135`) bounds the
+  expected corrupt rounds before the first alarm by `1/q + n·δ_bind`. It takes as a hypothesis that
+  an opened call reports the specification's argmax, and the doc says that leg "is evidence, not
+  proof". The generic form is `sequential_bound` (`Selvage/AuditSampling.lean`), which holds against
+  an adaptive prover; it bounds detection, not cost.
+- **Model identity for published weights** (zkml-research
+  `research/model_identity_receipt_2026_11_06/`, `a3d4c8a0`). A full 232 GB stream of a 4-bit Llama
+  4 Maverick checkpoint reproduces FlashProve's published weight sums byte for byte and binds a
+  signed evaluation to them. The receipt refuses FlashProve's own accepted proof under another
+  model id, and Meta's bf16 scores presented for the 4-bit commitment. The step from the files to
+  FlashProve's commitment id is still only published, not recomputed. For private weights the
+  binding "degrades to the provider's signature".
+- **Accumulator exactness on an H100** (zkml-research `06479849`, one paid session): FP8 matrix
+  products through cuBLASLt stay exact to K = 2^20 with fast accumulation off, and are first
+  inexact at K = 65,536 with it on.
+- **Probabilistic checks of integer products.** hfhss's settlement check: a wrong product passes at
+  most a 1/M61^3 fraction of probe tuples (`settle_integer_gemm_sound`). A recomputation server could
+  use it on sampled layers at a fraction of the recompute cost (speculation).
 
-*Gap:* the model must be integer end to end, and served outputs must be reproducible bit for bit.
-FlashProve's limits page reports that no honest stock-engine reply passed its exact match. The check
-binds a product, not a model: the provenance problem of Hollow-LLM remains. Nothing here has been
-measured on a real serving stack.
+obend's exact-collective lemmas (`ozaki_tree_schedule_invariant`, `ozakiSliceSum_perm`) state that
+integer sums do not depend on reduction order. They add nothing beyond using integer arithmetic.
 
-*Verdict:* small and plausible. It fits the direction the field is already taking (bit-exact
-inference). It does not address the server's own integrity, which Amodo grades "not on track".
+*Gap:* the audited model is an integer derivative, "not the float gpt-oss". The T4 and TPU runs
+cover layer 0 only. No bf16 GPU serving stack has been run, and TOPLOC and DiFR were abstracted, not
+run. FlashProve's limits page reports that no honest stock-engine reply passed its exact match, so
+operators would have to serve the integer model.
+
+*Verdict:* the strongest item we have for "which model". Exact recompute of a pinned integer model
+works across CPUs, a GPU's integer units and a TPU at research scale, and it closes the tolerance
+channel that the surveyed recomputation schemes leave open. It does not address the recomputation
+server's own integrity, which Amodo grades "not on track" (§3.7 bears on that).
 
 ### 3.4 Multi-party custody of what no single party may see (inspection, evaluation)
 
@@ -468,21 +502,39 @@ declarations.
 data to the other or to a single box, and not for bulk verification. It is a research direction,
 not a component anyone could deploy now.
 
-### 3.5 Verifying attestation evidence in zero knowledge (where, on what)
+### 3.5 Checking attestation evidence, in the clear and in zero knowledge (where, on what)
 
 *Touches:* NVIDIA CC with NRAS, the CPU TEE quotes inside Sovereignty Certificates, Attestable
-Audits.
+Audits, and the GPU-TEE leg of Lucid's Assurance Node.
+
+*What we have:* dregg's `tee-verify` (`src/nvidia.rs`, `src/nvidia_rim.rs` at `d200f0225`,
+`src/nvidia_ocsp.rs`) checks NVIDIA GPU attestation offline, without NRAS. It parses an SPDM 1.1
+measurement report, checks the certificate chain to a pinned NVIDIA device-identity root, the P-384
+report signature and the nonce, and compares every measurement with reference values taken from
+NVIDIA's signed driver and VBIOS manifests. It checks revocation by OCSP for all three chains. The
+same crate has TDX, SEV-SNP and Nitro verifiers. Its tests use NVIDIA's public GH100 sample and one
+sanitised live capture. Two findings are recorded in degg-research
+`research/governance-foundations-critique.md`:
+- NVIDIA's public sample "cannot pass the composed check at any single instant", because the driver
+  manifest's signer expired while NVIDIA's service still serves it.
+- On 61 live cloud instances, the GPU's SPDM nonce is bound to the TDX quote's report data, but every
+  GPU was Blackwell, whose reference values the verifier does not yet support, so every instance
+  would have been refused.
 
 *Construction (speculation):* where a quote or report is signed with P-256 ECDSA, our circuit can
 prove "a quote with measurement M, signed under a certificate chain to root R, exists". That hides
 which machine produced it and the quote's other fields.
 
-*Gap:* we have not built X.509 chain parsing. Other curves need new circuits. Most importantly,
-the published breaks (TEE.fail, WireTap, Battering RAM) forge *valid* quotes. A proof that a valid
-quote exists inherits every weakness of the root of trust.
+*Gap:* the verifier is Rust, not a circuit, and NVIDIA's reports are signed with P-384, for which we
+have no descriptor. Blackwell measurements are unsupported. A shared nonce does not stop the relay
+TEE.fail describes: a host can pass the same nonce to a GPU on another machine. Most importantly,
+the published breaks (TEE.fail, WireTap, Battering RAM) forge *valid* quotes, and a check of a valid
+quote, in the clear or in zero knowledge, inherits every weakness of the root of trust.
 
-*Verdict:* this adds privacy, not assurance. It does not help against the owner with physical
-custody, which is the governance threat model.
+*Verdict:* the verifier removes NRAS from the trusted path but still trusts NVIDIA's roots and
+reference values. The zero-knowledge version would add privacy, not assurance. Neither helps
+against the owner with physical custody, which is the governance threat model; §3.9 is our work on
+that side.
 
 ### 3.6 Proof systems whose executed verifier is the proved one
 
@@ -497,7 +549,7 @@ itself is not yet proved: "verifier accepts ⇒ `Sat`" is open for most of our d
 *Verdict:* worth stating as a design rule for anyone building governance proofs. It does not
 close the gap for us either.
 
-### 3.7 Verified hardware in the measurement path (long horizon)
+### 3.7 Verified devices in the measurement path (long horizon)
 
 *Touches:* FlexHEG's call for an open, auditable guarantee processor. Lucid's FPGA DC-SCM. SASH's
 FPGA network certifier. Amodo and FLI, who are "working on formally verified and open-source network
@@ -512,8 +564,25 @@ certifiers".
   holds against an adversary who holds every package the device wrote, crashes it anywhere and
   advances its counter. Two weakened variants are shown to omit, by `decide`. `CommitBytes.lean`
   runs the same device on bytes over BLAKE3 and exports it as a C symbol. This is the "meter that
-  logs only what passed through it, and cannot be rolled back" half of a monitor. It is a model in
-  Lean, not hardware, and nothing ties it to a tap or a sensor.
+  logs only what passed through it, and cannot be rolled back" half of a monitor.
+  veil-pilot's `refines` (`AriadneRefines.lean`, `10fb360`) proves the device a forward simulation of
+  a Veil model, for every hash, and shows that the one-increment variant does not refine.
+- **The recorder as a seL4 component.** dregg `sel4/chokepoint.system` runs the step function as a
+  Microkit protection domain beside a persist domain. Its committed QEMU boot log
+  (`sel4/chokepoint-boot-evidence.log`, `228c6a447`) shows four forwards, each after a persist
+  acknowledgement, and two refusals. degg-research's `chokepoint_caps` (`experiments/chokepoint-step/capdl`,
+  `b98c704`) checks, against the CapDL output of the real image, that only the commit domain maps
+  the network device or holds its interrupt, and that only the persist domain writes the log; a
+  mutated image fails. It found that Microkit 2.2.0 lets the persist domain wait on the network
+  interrupt. Its stated limits: "DMA-capable devices are not modelled", "physical bypass paths are
+  not covered", and the Microkit tool and initialiser are trusted. Forwarding in the image is a serial
+  line, and the log is in RAM. Nothing has run on real hardware.
+- **DMA confinement, as a model.** obend's `dma_burst_preserves_private_pd_frames`
+  (`lean/Obend/OS/SmmuDmaConfinement.lean`): under a validated stage-2 IOMMU configuration, any burst
+  of device DMA leaves protected frames unchanged, and its reads do not depend on private memory.
+  The four-level table walk is proved equal to the specification. It assumes every bus master's
+  DMA passes the IOMMU under its true stream id, which rules out peer-to-peer paths such as NVLink.
+  It is written for obend's own four-domain layout and is not joined to the device above.
 - **An enclave to hold a monitor's key** (qsag-chip ASS2-0P5; §3.9 for its key protection). Its
   firmware is in a mask ROM, its instruction set has a Lean model with a timing-noninterference
   theorem, and a lockstep simulation checks the RTL against the Rust model (§3.9).
@@ -527,12 +596,17 @@ certifiers".
   model. qsag-chip's `lean/SiliconEquiv.lean` proves its adders and multipliers equal to field
   arithmetic.
 
-*Gap:* no RTL-to-Lean equivalence for any control logic; the recorder model has no RTL; nothing is
-fabricated; no sensor front end (power shunt, optical tap) exists in any of these.
+*Gap:* no RTL-to-Lean equivalence for any control logic; the recorder runs only in QEMU; the DMA
+model is not joined to it; nothing is fabricated; no sensor front end (power shunt, optical tap)
+exists in any of these. The recorder is not a line-rate tap: its design note says it "is not a
+400 Gb/s packet tap".
 
-*Verdict:* the pieces of a verified monitor exist separately (a proved recorder, an enclave for its
-key, a proof checker), at model and pre-silicon level. Nobody has put them in one device, and that
-device would still need a sensor whose readings track the activity (§1, assumption 2).
+*Verdict:* the pieces of a verified monitor exist separately: a proved recorder that boots on seL4
+with a checked capability layout, a DMA-confinement model, an enclave for its key, a proof checker.
+They are at model, emulator and pre-silicon level, and nobody has put them in one device. That
+device is what Plan A's tap-installation and recomputation-server items, and the MIRI/SPAR
+requirement that "every inter-node link is monitored", would rest on. It would still need a sensor
+whose readings track the activity (§1, assumption 2).
 
 ### 3.8 Releasing a key on evidence of violation (witness encryption)
 
@@ -661,7 +735,13 @@ unrecorded work, given a stated coverage premise:
   has been measured.
 - **Logging.** The recorder of §3.7 logs everything that passes through it and halts on rollback
   (`commit_before_forward`, `non_omission`). The premise is that all traffic passes through it,
-  which is the tap-installation problem Amodo grades "not on track".
+  which is the tap-installation problem Amodo grades "not on track". Inside one box, the seL4
+  capability check turns "only the recorder touches the network device" into a checked fact about
+  the boot image; DMA and physical bypass are outside it.
+- **Sampling.** minidregg's `sequential_bound` (§3.3): if every corrupt round is caught with
+  probability at least `q`, an adaptive prover expects at most `1/q` corrupt rounds before the first
+  alarm. That is the formal version of the `1-(1-f)^k` arguments in 2.7. It is about the population
+  that is sampled, so it inherits the coverage premise.
 - **Epochs.** The demonstration's public epoch counter, dsig-v2's per-epoch nullifier (§3.1) and
   hfhss's epoch tickets (`crates/dark-pouw/src/epoch_pouw.rs`, `04fca12`; "one epoch of verified
   products buys exactly one draw") force one accounting per epoch and catch double use. They do not
@@ -676,17 +756,75 @@ unrecorded work, given a stated coverage premise:
 passes the recorder, the filler fills the memory. For energy and logging we have stated the
 reduction in Lean. The premises stay physical, and the energy calibration is unmeasured.
 
-### 3.12 What remains open
+### 3.12 Receipts for API calls and agent sessions (who and how)
+
+*Touches:* Lucid's Akashi (signed, Merkle-logged replies; "a colluding gateway and provider can
+serve and log consistently and suppress audits") and AIAB. The agent-logging systems of 2.7, and
+Certificate Transparency's split-view problem. Plan A's "integrity of verification reporting".
+
+*What we have:*
+- **Certified call trees over MPC-TLS** (dregg `calltree/`, `1d17a877d`). One recorded agent run of
+  four HTTPS calls, each through TLSNotary MPC-TLS with a separate notary: a hosted model asks for a
+  tool, the tool fetches a public web page through its own attested call, and the model answers.
+  The calls form a Merkle tree, and three data-flow edges check that a request carries bytes from an
+  earlier attested response. A Lean executable decides acceptance, and the API key is hidden in
+  every presentation. `verify_sound` (`metatheory/Dregg2/Lightclient/CallTree.lean`) gives Merkle
+  binding with a computable collision extractor; `no_omission` says no child was dropped, added or
+  reordered. The recordings are committed. The ten refused tamper classes and a re-verification from
+  a fresh clone are recorded in `calltree/GROUNDING.md` as prose; their script and output are not
+  committed. Its limits, in its words: "Not completeness against **unrecorded** calls", and "Not the
+  notary's honesty". dsig-v2 `crates/dsig-zkstripe` is a zero-knowledge variant of the same shape,
+  over plaintext loopback with a trusted notary.
+- **Streaming policy certificates** (dregg `metatheory/Dregg2/Stream/`, `metatheory/StreamCheck.lean`).
+  A follower checks each window of a live log against an automaton policy and chains the windows
+  under a Merkle root (`window_sound`, `anchored_is_genuine`). Büchi acceptance is characterised by
+  `buchi_iff_count_unbounded_along`. Runs over 27,775 lines of real agent transcripts caught a real
+  policy violation; these are recorded in prose, not committed. "No finite prefix certifies a
+  liveness property true."
+- **Agent-session receipts.** cv's `hook receipt` hash-chains every tool call of an agent session
+  and, in strict mode, refuses a call it cannot log first. dregg `grain-session` adds an Ed25519
+  receipt chain and a countersignature by the party renting the agent. Neither has witnesses:
+  "**Split view is out of scope.**"
+- **Fork evidence.** degg-research `experiments/inclusion-availability` (`39aaca5`): a Merkle
+  mountain range with inclusion and prefix-consistency proofs, which turns two conflicting roots into
+  a transferable object. "Attribution is the part this model does not provide": holders are not
+  public keys.
+
+*Verdict:* for "who and how" this is our most developed work. MPC-TLS call trees remove a gateway
+from the trusted path for the content of a sampled call: the bytes are authenticated by the
+provider's TLS key under a notary the auditor can run. They do not help against a colluding
+provider, which is the TLS server, nor with calls never recorded. Like Tracekit and Agent Flight
+Recorder, our logs lack witness cosigning, so a host can still show two auditors two histories;
+the fork evidence above is the start of that, without attribution.
+
+### 3.13 Other work with a narrower bearing
+
+- **Unlearning certificates** (zkml-research `docs/UNLEARNING-CERTIFICATES.md`, `baf3f2e7`; minidregg
+  `Assurance/UnlearningExact.lean`). Exact deletion for learners that are sums of per-record
+  contributions: after 11 deletions, the statistics and model commitments are byte-identical to a
+  fresh run on the remaining records. For SGD, only a Lipschitz bound, which "doing nothing
+  satisfies". No surveyed proposal asks for this; it bears on data-provenance claims.
+- **An on-site proof checker** (qsag-chip QSAG-NI, §3.7) and **cumulative-cap state chains**
+  (dsig-v2, §3.1) are covered above.
+
+### 3.14 What remains open
 
 - **Classifier validity.** Whether a power or telemetry signature separates training from inference
   is empirical (2.4). We have no measurements.
 - **Honest measurement.** Nothing of ours makes a sensor report what happened (§1, assumption 2).
-- **Attestation formats.** No X.509, SPDM or NVIDIA report parsing; §3.5 is unbuilt.
+- **Attestation in zero knowledge, and Blackwell.** The clear-text GPU verifier exists (§3.5); the
+  circuit and Blackwell reference values do not.
 - **Key extraction from a fabricated device.** §3.9 is design and simulation; no silicon exists.
-- **Frontier-scale inference and training proofs.** These are built or designed elsewhere
-  (FlashProve, SASH, zkLLM, DeepProve; Peigné et al.'s design). Our training proof (dsig-v2
-  `chained_training`, K SGD steps on rank-1 adapters, 136 parameters in its chained test, zero
-  knowledge argued rather than machine-checked) is research-scale.
+- **Witnesses for logs.** No cosigning or gossip, so split views stay possible (§3.12).
+- **Frontier-scale inference and training proofs.** zkml-research proves a full forward pass of a
+  0.8B model, an integer derivative of Qwen3.5-0.8B-Base, on a 16-token prompt (`125d28b4`): 94.7 s
+  to prove on a CPU, 134 ms to verify, a 3.87 MB receipt. Its soundness terms are derived
+  one by one, and their composition is "[OPEN]". Zero knowledge across the whole receipt is not
+  claimed, and the link from the published weights to the quantized ones is a trusted offline step.
+  Frontier-scale proofs are built or designed elsewhere (FlashProve, SASH, zkLLM, DeepProve; Peigné
+  et al.'s design). Our training proof (dsig-v2 `chained_training`, K SGD steps on rank-1 adapters,
+  136 parameters in its chained test, zero knowledge argued rather than machine-checked) is
+  research-scale.
 
 ---
 
