@@ -15,7 +15,7 @@ Nothing tied the job to useful work. A miner can commit `A = B = 0`. Then every 
 with a right factor `F_{R,j}` that does not depend on `l` (`cheater::solve_plane_stacked_cheater`). That miner skips the
 product with the weight and keeps an `r x N` right operand cache-resident. Its winning proof verified: the strips it opens
 are the zero strips of its own root. Our own measurements put it ahead of the honest miner:
-- 1.3–1.8x on CPU in the llama.cpp fork (`DARK_POUW_ARCHITECTURE.md`, section 7);
+- 1.35–1.67x on CPU in the llama.cpp fork (`DARK_POUW_ARCHITECTURE.md`, table 8.1);
 - `c_eff` 1.16–1.39 on the Qwen3.5 layer-0 projections, and 0.66–1.64 on their skinny compact variant
   (`notes/dark-pouw-real-qwen35-e2e.md`).
 
@@ -38,19 +38,21 @@ The public copy said "you cannot win without doing the multiply". For this miner
   - the record is admissible: `min_block_rank >= r - RANK_SLACK`, with `RANK_SLACK = 8`.
 
   `chain::verify_block` uses it. The C++ verifier applies the same rules and computes the same root: the fork's test reads
-  the root from the crate's vectors.
-- **Why the rank rule.** Binding only the winning strip is not enough when the registered weight itself has zero or
-  low-rank blocks: on those tiles the stacked factorization is valid. The identity matrix is full rank, yet seven in
+  the root from the crate's vectors. The web verifier (`docs/verifier.js`) compares the strip with the vector's weight
+  bytes but does not run the rank rule.
+- **Why the rank rule.** Binding only the winning strip is not enough when the registered weight itself has zero blocks:
+  on those tiles the stacked factorization is exact (a low-rank block instead makes the `X W` half cheap). The identity matrix is full rank, yet seven in
   eight of its `128 x 128` blocks are zero at `K = N = 1024`. The rule excludes exactly that shape.
 - **What the rank rule does not do.** It does not bound the cost of `X W`. A full-rank structured block makes that
-  product cheap for every miner of the weight, honest or not: a permutation, a partial identity of rank `r - 8`,
+  product cheap for every miner of the weight, honest or not: a permutation, a diagonal with up to 8 zeros,
   `I + u v^T`, or a banded matrix. At `(16, 1024, 3584, 128)` that is about 1.9x fewer multiply-adds per nonce. Such a
   weight is a cheap job, not a cheat, but it is cheaper work per ticket. No check on a weight certifies that its product
   has no fast algorithm. Which weights are registered is the registry's trust decision (published model weights), and
   nothing here makes registration permissionless.
 - **Real weights pass.** Every block of Ternary Bonsai 2.5 27B layer 0 has rank at least 127 of 128 modulo all five Q5
   plane primes. That holds for both the stacked `gate|up` weight (`5120 x 34816`) and `down` (`17408 x 5120`)
-  (`bonsai27b_dark_pouw_e2e --registry-only`). Both records are admissible and take 12 s and 6 s to build.
+  (`validation/results/bonsai27b_layer0_registry_ranks.json`). Both records are admissible and took 12 s and 6 s to build
+  on the shared Mac.
 
 With `B = W` registered, every valid tile is `A'_{i,l} W_{l,j} + (A'_{i,l} F_{L,l}) F_{R,j}`, whatever left operand the
 miner commits. Two remaining degrees of freedom do not help:
@@ -60,8 +62,9 @@ miner commits. Two remaining degrees of freedom do not help:
 Structure a full-rank weight still has, such as ternary entries and zeros, is available to every miner of that weight, honest
 or not. It changes the work per ticket for that weight, not the honest miner's position against a cheater.
 
-A miner may still commit its own zero activations against the registered weight. That is a valid job, and it costs the same
-per nonce as an honest one: binding gives cost parity with that miner, not a lower bound on the work.
+A miner may still commit its own zero activations against the registered weight. That is a valid job with the same
+multiply-add count per nonce as an honest one (wall-clock not yet measured on an idle box): binding gives at best parity
+with that miner, not a lower bound on the work.
 
 What this is not: a lower bound. It does not prove that no algorithm computes the transcript tiles faster than the honest
 miner. It shows that the one structural shortcut found, choosing a degenerate `B`, is no longer a valid way to mine. Any
@@ -69,14 +72,15 @@ faster algorithm for the tiles `A'_{i,l} W_{l,j}` is open to the honest miner to
 
 ## 3. The honest miner, measured fairly
 
-The old comparison measured a weak honest baseline. That miner formed the dense `B'` every nonce, which costs `K N r`
-multiply-adds. It also ran the denoise every nonce, although the product is needed once, for the winning nonce.
+For skinny jobs the old comparison measured a weak honest baseline. That miner formed the dense `B'` every nonce, which
+costs `K N r` multiply-adds. It also ran the denoise every nonce, although the product is needed once, for the winning nonce.
 
 - `cheater::mine_plane_honest` is one nonce of mining.
 - `denoise_plane_honest` runs once.
 - `mine_plane_honest_reassoc` computes the same tiles as `X W + P F_R`, with `X = A'` and `P_{i,l} = X_{i,l} F_{L,l}`, and
-  never forms `B'`. That costs `2 M K N + M K r` per nonce against `M K N + K N r + M K r`, less whenever `M < r`. The
-  C++ fork already mines this way.
+  never forms `B'`. That costs `2 M K N + 2 M K r` per nonce against `M K N + K N r + M K r`: fewer exactly when
+  `M < N r / (N + r)`, about 4.4x fewer at `(16, 1024, 3584, 128)`. At the layer-0 `M = 2432`, forming `B'` is the
+  cheaper schedule. The C++ fork mines the reassociated way.
 - `reassociated_honest_miner_equals_honest_bit_for_bit` checks that its `C'`, best ticket, coordinates and winner count
   equal `mine_plane_honest`'s.
 
