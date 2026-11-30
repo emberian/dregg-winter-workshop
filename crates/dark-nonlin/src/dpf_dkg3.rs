@@ -956,7 +956,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     let mut seeds_v: Vec<Vec<[u8; 16]>> = roots.iter().map(|&s| vec![s]).collect();
     let mut ts_v: Vec<Vec<bool>> = (0..n).map(|_| vec![!is_a]).collect();
     let mut s_cw: Vec<Vec<[u8; 16]>> = vec![Vec::with_capacity(depth); n];
-    let mut t_packed = vec![0u32; n];
+    let mut t_packed = vec![0u64; n];
     for lvl in 0..depth {
         // Children of every node, and this party's XOR aggregates.
         #[allow(clippy::type_complexity)]
@@ -1028,7 +1028,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
             (cws, cwl, cwr, ns, nt)
         });
         for (gi, (cws, cwl, cwr, ns, nt)) in next.into_iter().enumerate() {
-            t_packed[gi] |= ((cwl as u32) << (2 * lvl)) | ((cwr as u32) << (2 * lvl + 1));
+            t_packed[gi] |= ((cwl as u64) << (2 * lvl)) | ((cwr as u64) << (2 * lvl + 1));
             s_cw[gi].push(cws);
             seeds_v[gi] = ns;
             ts_v[gi] = nt;
