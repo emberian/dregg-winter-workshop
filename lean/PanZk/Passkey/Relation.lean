@@ -173,10 +173,19 @@ theorem Statement.originCps_scalar (st : Statement) : ∀ c ∈ st.originCps, c 
 /-- The message the authenticator signs, §6.3.3: `authData ‖ SHA-256(clientDataJSON)`. -/
 def signedMessage (a : Assertion) : List UInt8 := a.authData ++ sha256 a.clientDataJSON
 
+/-- FIPS 180-4 hashes messages below `2^64` bits: `sha256` writes the bit count in 64 bits, so it
+is SHA-256 only on messages below `2^61` bytes. The relation hashes the RP ID, the
+clientDataJSON, the signed message and the committed key with its blinding bytes, and requires
+all four below that. -/
+def hashLengthsOk (st : Statement) (a : Assertion) : Bool :=
+  decide (st.rpId.length < 2 ^ 61) && decide (a.clientDataJSON.length < 2 ^ 61) &&
+  decide ((signedMessage a).length < 2 ^ 61) && decide ((a.credentialPublicKey ++ a.blind).length < 2 ^ 61)
+
 /-- **An assertion verifies for a statement.** -/
 def verifies (st : Statement) (a : Assertion) : Bool :=
   decide (37 ≤ a.authData.length) &&
   authDataShapeOk a.authData &&
+  hashLengthsOk st a &&
   clientDataOk a.clientDataJSON st.challenge st.originCps &&
   rpIdHash a.authData == sha256 st.rpId &&
   hasFlag a.authData flagUP &&
@@ -197,6 +206,7 @@ one passes; test vectors use `failing` to say which check a negative vector brea
 def checks (st : Statement) (a : Assertion) : List (String × Bool) :=
   [ ("authDataLength", decide (37 ≤ a.authData.length)),
     ("authDataShape", authDataShapeOk a.authData),
+    ("hashLengths", hashLengthsOk st a),
     ("clientData", clientDataOk a.clientDataJSON st.challenge st.originCps),
     ("rpIdHash", rpIdHash a.authData == sha256 st.rpId),
     ("userPresent", hasFlag a.authData flagUP),
@@ -216,6 +226,18 @@ def failing (st : Statement) (a : Assertion) : List String :=
 theorem verifies_eq_all (st : Statement) (a : Assertion) :
     verifies st a = (checks st a).all (·.2) := by
   simp only [verifies, checks, List.all_cons, List.all_nil, Bool.and_true, Bool.and_assoc]
+
+/-- An assertion that verifies hashes only messages SHA-256 is defined on: the RP ID, the
+clientDataJSON, the signed message and the committed key with its blinding bytes are each below
+`2^61` bytes. -/
+theorem verifies_hash_lengths (st : Statement) (a : Assertion) (h : verifies st a = true) :
+    st.rpId.length < 2 ^ 61 ∧ a.clientDataJSON.length < 2 ^ 61 ∧ (signedMessage a).length < 2 ^ 61 ∧
+      (a.credentialPublicKey ++ a.blind).length < 2 ^ 61 := by
+  rw [verifies_eq_all] at h
+  have hh : hashLengthsOk st a = true :=
+    List.all_eq_true.mp h ("hashLengths", hashLengthsOk st a) (by simp [checks])
+  simp only [hashLengthsOk, Bool.and_eq_true, decide_eq_true_eq] at hh
+  exact ⟨hh.1.1.1, hh.1.1.2, hh.1.2, hh.2⟩
 
 theorem verifies_iff_failing_nil (st : Statement) (a : Assertion) :
     verifies st a = true ↔ failing st a = [] := by

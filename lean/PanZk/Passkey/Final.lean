@@ -478,7 +478,7 @@ value from the state on its output rows: the two ends the wiring ties to the mem
 theorem passkey_sound_final (sh : Shape) (st : Statement) (base : Word) (mem : List Word)
     (resp : List Word) (k : Nat) (o x y : Nat → Bool)
     (hpre : sh.prefixLen = (limitedExpected st.challenge st.originCps).length)
-    (hlt : sh.prefixLen < sh.cdjLen)
+    (hlt : sh.prefixLen < sh.cdjLen) (hlens : st.rpId.length < 2 ^ 61 ∧ sh.cdjLen < 2 ^ 61)
     (hmem : mem.length = sh.cellsUsed)
     (hbase : base.toNat % (8 * 2 ^ k) = 0) (hk : sh.cellsUsed ≤ 2 ^ k)
     (hfit : base.toNat + 8 * 2 ^ k ≤ 2 ^ 64)
@@ -512,7 +512,7 @@ theorem passkey_sound_final (sh : Shape) (st : Statement) (base : Word) (mem : L
         (nPorts L0))).vars := by
     rw [run_ext, show seqAll (sh.program.map Step.ext) = externalize sh.program from rfl, hmove,
       setMem_vars, hvars]
-  refine passkey_sound_gates sh st base mem resp k o x y hpre hlt hmem hbase hk hfit hresp hsat hokIn hin
+  refine passkey_sound_gates sh st base mem resp k o x y hpre hlt hlens hmem hbase hk hfit hresp hsat hokIn hin
     hokOut hres ?_
   rw [passkey_run_eq_runF sh (passkeyCalls sh) L sIn (mem, true)]
   rw [runF_congr _ _ _ _ _ hfinal]
