@@ -355,6 +355,12 @@ def witness_m(P, kannan, b):
     return None
 
 
+
+def need(cond, msg):
+    """Stop generation (not an `assert`: it holds under `python -O` too)."""
+    if not cond:
+        sys.exit(f"lattice_bound_certificates: {msg}")
+
 PLANES_LOW_BITS = 192
 
 
@@ -417,11 +423,11 @@ def chunk_plan(betaT, blocks):
             lo = max(blk[2], 50)
             # as many slices as the work needs, but no more than the block sizes scanned
             n = min(math.ceil(bw / WORK_BUDGET), betaT - lo)
-            assert n >= 1, (betaT, blk[:3])
+            need(n >= 1, (betaT, blk[:3]))
             cuts = [lo + (betaT - lo) * j // n for j in range(n + 1)]
             slices = [(50, cuts[1] - 50)] + [(cuts[j], cuts[j + 1] - cuts[j]) for j in range(1, n)]
-            assert all(k > 0 for _, k in slices) and sum(k for _, k in slices) == betaT - 50, (betaT, slices)
-            assert all(a + k == b for (a, k), (b, _) in zip(slices, slices[1:])), slices
+            need(all(k > 0 for _, k in slices) and sum(k for _, k in slices) == betaT - 50, (betaT, slices))
+            need(all(a + k == b for (a, k), (b, _) in zip(slices, slices[1:])), slices)
             plan.append(([blk], slices))
             continue
         if cur and w + bw > WORK_BUDGET:
@@ -502,11 +508,11 @@ def emit_row(name, q, n, view, fixed, note, sink, summary):
             cert = hybrid_cert(P, C, th, w, width)
         else:
             pb = beta_T(C, fixed)
-            assert primal_min_beta(P, C.kannan, cap=pb) == pb, name
+            need(primal_min_beta(P, C.kannan, cap=pb) == pb, name)
             td = th = fixed
-            assert dual_bound_ok(P, C, td), name
+            need(dual_bound_ok(P, C, td), name)
             cert = hybrid_cert(P, C, th, w, lambda g: 16)
-            assert cert is not None, name
+            need(cert is not None, name)
         nr0, b0, blocks = cert
         pre = f"{name}.{tag}"
         plan = emit_hybrid_blocks(pre, f"{name}.weights", beta_T(C, th), blocks, out)
@@ -527,11 +533,10 @@ def emit_row(name, q, n, view, fixed, note, sink, summary):
                        f"{tn.numerator} {tn.denominator}) 50 ({beta_T(C, tn)} - 50) = false := by decide +kernel")
             if tag == "classical":
                 m = witness_m(P, C.kannan, pb)
-                assert m is not None, f"{name}: no sample count attains the primal block size {pb}"
-                if m is not None:
-                    out.append(f"\n/-- The primal block size `{pb}` is attained with `m = {m}` samples. -/")
-                    out.append(f"theorem {name}.primalAttained : PrimalAttainedAt {name}.params {cname} {m} {pb} :=\n"
-                               f"  primalAttainedAt_of_witness (by decide) {m} {pb} (by decide) (by decide +kernel)")
+                need(m is not None, f"{name}: no sample count attains the primal block size {pb}")
+                out.append(f"\n/-- The primal block size `{pb}` is attained with `m = {m}` samples. -/")
+                out.append(f"theorem {name}.primalAttained : PrimalAttainedAt {name}.params {cname} {m} {pb} :=\n"
+                           f"  primalAttainedAt_of_witness (by decide) {m} {pb} (by decide) (by decide +kernel)")
         summary.append(dict(row=name, model=tag, q=q, n=n, view=view, primal_beta=pb,
                             primal_bits=float(s * pb), dual_bits=float(td), hybrid_bits=float(th)))
         print(f"{name:22s} {tag:9s} primal beta >= {pb} ({float(s * pb):.1f} b)  dual >= {float(td):.1f}  "
@@ -559,7 +564,7 @@ _PH_MIN = {}
 
 
 def ph_min_beta(P, g, kannan):
-    assert 0 <= g < P.n, (g, P.n)
+    need(0 <= g < P.n, (g, P.n))
     key = (P.n, P.q, P.ss, P.se, g, kannan)
     if key not in _PH_MIN:
         _PH_MIN[key] = primal_min_beta(Params(P.n - g, P.q, P.ss, P.se), kannan)
@@ -597,7 +602,7 @@ def emit_primal_hybrid_row(name, q, n, view, out, summary):
     for tag, cname, C in MODELS:
         gb = ph_rate(C, w)
         T, blocks = best(lambda t: ph_cert(P, C, t, w), Fr(400), lo=Fr(50))
-        assert T is not None, f"{name} {tag}: no primal-hybrid threshold in [50, 400]"
+        need(T is not None, f"{name} {tag}: no primal-hybrid threshold in [50, 400]")
         pre = f"{name}.{tag}.ph"
         for i, ((g0, X), (g1, _)) in enumerate(zip(blocks, blocks[1:])):
             out.append(f"theorem {pre}.scan{i} :\n    allFrom (primalExcluded ({name}.params.drop {g1 - 1}) {cname}.kannan) 50 "
@@ -615,7 +620,7 @@ def emit_primal_hybrid_row(name, q, n, view, out, summary):
                    f"  primalHybridBound_of_ok (by decide) {pre}.ok")
         # teeth
         tn = T + Fr(1, 10)
-        assert ph_cert(P, C, tn, w) is None, f"{name} {tag}: certificate still passes above its threshold"
+        need(ph_cert(P, C, tn, w) is None, f"{name} {tag}: certificate still passes above its threshold")
         bad = next(i for i, (g0, X) in enumerate(blocks) if not ph_cost_ok(C, tn, gb, g0, X))
         out.append(f"\n/-- One notch above, the block checker rejects the same certificate (block `g₀ = {blocks[bad][0]}` falls "
                    f"short); it evaluates only up to that block. -/")
@@ -625,7 +630,7 @@ def emit_primal_hybrid_row(name, q, n, view, out, summary):
         g1 = blocks[1][0]
         Pd = Params(P.n - (g1 - 1), P.q, P.ss, P.se)
         m = witness_m(Pd, C.kannan, X)
-        assert m is not None, f"{name} {tag}: no sample count attains beta = {X} at n = {Pd.n}"
+        need(m is not None, f"{name} {tag}: no sample count attains beta = {X} at n = {Pd.n}")
         out.append(f"\n/-- The primal test does not exclude BKZ-`{X}` at dimension `n - {g1 - 1}`: the scan of the first "
                    f"block stops where it must. -/")
         out.append(f"theorem {pre}.scan0_tight :\n    primalExcluded ({name}.params.drop {g1 - 1}) {cname}.kannan {X} = false "
@@ -706,17 +711,16 @@ def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, sink, summary
                    f"    (by decide +kernel) (by exact {pre}.hybPre)\n    (by exact {hch})")
         if tag == "classical":
             m = witness_m(P, C.kannan, pb)
-            assert m is not None, f"{name}: no sample count attains the primal block size {pb}"
-            if m is not None:
-                out.append(f"\n/-- The primal block size `{pb}` is attained with `m = {m}` samples. -/")
-                out.append(f"theorem {name}.primalAttained : PrimalAttainedAt {name}.params {cname} {m} {pb} :=\n"
-                           f"  primalAttainedAt_of_witness (by decide) {m} {pb} (by decide) (by decide +kernel)")
-                if C.sieve * pb < DEN * TARGET_BITS:
-                    out.append(f"\n/-- Finding: this row has an explicit primal attack below {TARGET_BITS} bits "
-                               f"({float(s * pb):.1f}). -/")
-                    out.append(f"theorem {name}.primalAttackBelow{TARGET_BITS} :\n    PrimalAttackBelow {name}.params {cname} "
-                               f"{TARGET_BITS} :=\n  primalAttackBelow_of_witness (by decide) {m} {pb} (by decide) "
-                               f"(by decide +kernel) (by decide)")
+            need(m is not None, f"{name}: no sample count attains the primal block size {pb}")
+            out.append(f"\n/-- The primal block size `{pb}` is attained with `m = {m}` samples. -/")
+            out.append(f"theorem {name}.primalAttained : PrimalAttainedAt {name}.params {cname} {m} {pb} :=\n"
+                       f"  primalAttainedAt_of_witness (by decide) {m} {pb} (by decide) (by decide +kernel)")
+            if C.sieve * pb < DEN * TARGET_BITS:
+                out.append(f"\n/-- Finding: this row has an explicit primal attack below {TARGET_BITS} bits "
+                           f"({float(s * pb):.1f}). -/")
+                out.append(f"theorem {name}.primalAttackBelow{TARGET_BITS} :\n    PrimalAttackBelow {name}.params {cname} "
+                           f"{TARGET_BITS} :=\n  primalAttackBelow_of_witness (by decide) {m} {pb} (by decide) "
+                           f"(by decide +kernel) (by decide)")
         summary.append(dict(row=name, model=tag, q=q, n=n, aut=aut, primal_beta=pb,
                             primal_bits=float(s * pb), dual_bits=float(td), hybrid_bits=float(th)))
         print(f"{name:22s} {tag:9s} primal beta >= {pb} ({float(s * pb):.1f} b)  dual >= {float(td):.1f}  "
@@ -735,7 +739,7 @@ def emit_teeth(out):
         n = LLAMA_D[p]
         while True:
             n -= 512
-            assert n > 0, f"planes {p}: no dimension below the shipped one admits a primal attack"
+            need(n > 0, f"planes {p}: no dimension below the shipped one admits a primal attack")
             P, _, _ = row_params(q, n, "oneCorrupt")
             pb = primal_min_beta(P, C.kannan)
             m = witness_m(P, C.kannan, pb)
