@@ -222,8 +222,8 @@ Kirchhoff row per chord, integer data. 50 buses: 90 variables, 79 rows, 339–42
 and raises every load by 10%; the step optimum is 1.46–2.41× the base optimum at 50 buses and 1.21–1.29× at 300. 50-bus seed 6's
 stepped case is infeasible, certified by the elastic relaxation at 54.64 MW, and is excluded below.
 
-Measured on hbox at load ~30 (`examples/optcert_dcopf*`, 9fded82–8eb78c0). Pivot and iteration
-counts do not depend on load; times are upper bounds. The `--timing` run on a quiet bb2 core
+Measured on a shared build box at load ~30 (`examples/optcert_dcopf*`, 9fded82–8eb78c0). Pivot and iteration
+counts do not depend on load; times are upper bounds. The `--timing` run on a quiet timing core
 is queued.
 
 **Exact bounded dual simplex**, step solved cold (slack basis) and warm (the base's optimal basis):
