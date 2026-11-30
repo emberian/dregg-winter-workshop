@@ -8,7 +8,13 @@ description = "Three-custodian oblivious RAM over replicated secret shares: DPF 
 
 [dependencies]
 dark-nonlin = { path = "../dark-nonlin" }
+hfhss-benches = { path = "../../benches" }
 rayon = "1.11"
+rand = "0.8"
+rand_chacha = "0.3"
+num-bigint = { version = "0.4", features = ["rand"] }
+num-integer = "0.1"
+num-traits = "0.2"
 
 [[bin]]
 name = "bench_dark_ram"

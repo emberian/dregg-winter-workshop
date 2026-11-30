@@ -14,6 +14,7 @@
 pub mod cluster;
 pub mod dkg;
 pub mod dpf;
+pub mod hss;
 pub mod rss;
 pub mod scan;
 pub mod tensor;
