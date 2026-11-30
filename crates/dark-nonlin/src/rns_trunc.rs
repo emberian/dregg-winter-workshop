@@ -17,7 +17,7 @@
 //! a public integer minus pair-known integers, so every custodian can place its part in either plane. Since
 //! `R in [-3 * 2^(s-1), 3 * 2^(s-1))`, `2^s y - x in (-2^(s+1), 2^(s+1))`: the error is below 2 output units
 //! (`trunc_error_bound`). The mean error is `-2^-s` output units, not 0: each `rho_ab` has mean `-1/2` and one of them
-//! averages the rounding exactly (`rns_round_mean`, stated in the module tests).
+//! averages the rounding exactly (test `mean_error_is_minus_two_to_the_minus_s`).
 //!
 //! Privacy: a single custodian misses exactly one pair mask, uniform on an interval of length `2^K`; its view of
 //! `xhat` for two inputs `x`, `x'` differs in statistical distance `|x - x'| / 2^K < 2^(vb + 1 - K)`
