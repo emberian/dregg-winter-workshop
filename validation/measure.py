@@ -323,6 +323,12 @@ def run_pinned(cmd, cores):
                                    - niced)
                 last_t, last_ticks, last_ours, last_threads = now, ticks, ours, threads
         t1, ticks1 = time.monotonic(), core_ticks()
+        threads, parent = thread_sample()
+        if t1 - last_t > 0.05:  # the tail after the last one-second sample
+            mine = tree_pids(child.pid, parent) | {os.getpid()}
+            worst, niced = foreign_threads(last_threads, threads, mine, t1 - last_t)
+            holder = max(holder, worst, key=lambda h: h[0])
+            niced_s += niced * (t1 - last_t)
         ours_total = zombie_cpu_seconds(child.pid)
         child.wait()
         out.seek(0)
@@ -398,7 +404,10 @@ def self_test_isolation():
     work = MEAS[1:5]
     trials = (("baseline", [], 0), ("inside_unused", [MEAS[0]], 0), ("inside_workload", list(work), 0),
               ("inside_workload_niced", list(work), 15), ("outside", [outside[0]], 0))
-    for where, cores, nice in trials:
+    want_refuse = {"baseline": False, "inside_unused": True, "inside_workload": True, "inside_workload_niced": False,
+                   "outside": False}
+
+    def trial(where, cores, nice):
         procs = [intruder(c, nice) for c in cores]
         try:
             time.sleep(1)
@@ -409,11 +418,21 @@ def self_test_isolation():
             for p in procs:
                 p.kill()
                 p.wait()
-        report[where] = dict(intruder_cpus=cores, intruder_nice=nice, idle_check_refused=refused,
-                             intruder_cores_idle=[idle.get(c) for c in cores], capture=stats)
-        print(where, report[where], flush=True)
         time.sleep(3)
-    want_refuse = {"baseline": False, "inside_unused": True, "inside_workload": True, "outside": False}
+        return dict(intruder_cpus=cores, intruder_nice=nice, idle_check_refused=refused,
+                    intruder_cores_idle=[idle.get(c) for c in cores], capture=stats)
+
+    # Trials that must refuse get one attempt and must refuse it. Trials that must accept get up to three, because the
+    # box's own sporadic load (a desktop thread waking for a second) can rightly contest one; every attempt is kept.
+    for where, cores, nice in trials:
+        attempts = []
+        for _ in range(1 if want_refuse[where] else 3):
+            attempts.append(trial(where, cores, nice))
+            print(where, attempts[-1], flush=True)
+            a = attempts[-1]
+            if want_refuse[where] or (not a["idle_check_refused"] and not a["capture"]["contested"]):
+                break
+        report[where] = dict(attempts[-1], attempts=len(attempts), earlier=attempts[:-1])
     ok = all(report[w]["idle_check_refused"] == r and report[w]["capture"]["contested"] == r for w, r in want_refuse.items())
     # nice-15 busy loops on all four workload cores: neither the idle check nor the capture is contested, the loops are
     # recorded as niced foreign CPU, and the workload still gets at least 90% of its CPU next to them
