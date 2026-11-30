@@ -13,6 +13,7 @@ dsig-piop = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c5
 dsig-realcrypto = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
 dsig-spine = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
 dsig-twist = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
+panzk-xorand = { path = "../panzk-xorand" }
 
 [dev-dependencies]
 serde_json = "1"
