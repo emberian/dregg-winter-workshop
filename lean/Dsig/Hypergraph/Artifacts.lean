@@ -1,4 +1,5 @@
 import Dsig.Hypergraph.ModelEmit
+import Dsig.Hypergraph.WeldEmit
 
 /-! # `Dsig.Hypergraph.Artifacts`: every file the hypergraph emitter writes
 
@@ -58,7 +59,9 @@ def hgBundles (_u : Unit := ()) : List HgBundle :=
         some (linkFixtures.map fun (n, s, _, _, lk) =>
           (n.toByteArray.data.toList, s.toByteArray.data.toList, lk.toHg))⟩,
    ⟨"bench_circuits", fun _ => benchChecks, fun _ => encodeHgBundle benchBundle, hgRoundtrip benchBundle⟩,
-   ⟨"bench_optics", fun _ => benchOpticChecks, fun _ => encodeOpticBundle benchOptics, opticRoundtrip benchOptics⟩]
+   ⟨"bench_optics", fun _ => benchOpticChecks, fun _ => encodeOpticBundle benchOptics, opticRoundtrip benchOptics⟩,
+   ⟨"weld_circuits", fun _ => Weld.weldChecks (), fun _ => Weld.encodeWeldBundle (Weld.weldEntries ()),
+      Weld.weldRoundtrips⟩]
 
 /-- One line per entry, each ending in a newline (as `Dsig.Emit.Kat.renderLines`). -/
 def renderKat (ls : List String) : String := String.join (ls.map fun l => l ++ "\n")

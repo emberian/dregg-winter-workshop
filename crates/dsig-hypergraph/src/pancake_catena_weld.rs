@@ -55,6 +55,7 @@ use std::fmt::Write as _;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 
+use crate::open_hypergraph::loader::{LoadError, array, hypergraph_of, pinned_cbor, uint};
 use crate::open_hypergraph::{Builder, HgError, Op, OpenHypergraph, Sort, WireId};
 use crate::optic_shout::{
     OpticShoutError, OpticShoutProof, prove_optic_with_shout, verify_optic_with_shout,
@@ -2786,6 +2787,482 @@ pub fn verify_region(
         t,
     )?;
     Ok(())
+}
+
+/// The Lean-lowered circuits of the pinned regions (`Dsig.Hypergraph.Weld.weldCircuits`: each
+/// region lowered by `lowerChecked`, the lowering `lowerChecked_sound` is about).
+pub const WELD_CIRCUITS_CBOR: &[u8] = include_bytes!("../descriptors/weld_circuits.dsig.cbor");
+/// TurboSHAKE256 pin of [`WELD_CIRCUITS_CBOR`].
+pub const WELD_CIRCUITS_PIN: &str = "e98fa62c6c80e837cc2c20a274ebe2d67aa625474875864794c5805cf9ea6edd";
+
+/// One pinned region circuit: the region's name, its key ([`region_lean_term`]) and its circuit.
+#[derive(Clone, Debug)]
+pub struct PinnedRegionCircuit {
+    pub name: String,
+    pub key: String,
+    pub circuit: RegionCircuit,
+}
+
+/// Load a pinned weld bundle `[[name, key, input_bits, hg, n_public, n_outputs, output_bits,
+/// input_tys, range_lookups], ..]` (`Dsig.Hypergraph.Weld.encodeWeldEntry`). Shape checks
+/// against an emitter mistake: one type and one width per public input, public inputs of
+/// `Index` type on `Index` wires and the others on `Field` wires, one width per region output,
+/// the zero checks the remaining outputs. That the circuit is the lowering of the keyed region
+/// is what the pin fixes.
+pub fn load_pinned_region_circuits(bytes: &[u8], pin_hex: &str) -> Result<Vec<PinnedRegionCircuit>, LoadError> {
+    use dsig_field::dcbor::Cbor;
+    let item = pinned_cbor(bytes, pin_hex)?;
+    let text = |c: &Cbor| match c {
+        Cbor::Text(t) => String::from_utf8(t.clone()).map_err(|_| LoadError::Shape),
+        _ => Err(LoadError::Shape),
+    };
+    let small = |c: &Cbor| uint(c).and_then(|n| u32::try_from(n).map_err(|_| LoadError::Shape));
+    let count = |c: &Cbor| uint(c).and_then(|n| usize::try_from(n).map_err(|_| LoadError::Shape));
+    array(&item)?
+        .iter()
+        .map(|entry| {
+            let [name, key, bits, g, n_public, n_outputs, output_bits, input_tys, range_lookups] = array(entry)? else {
+                return Err(LoadError::Shape);
+            };
+            let hg = hypergraph_of(g)?;
+            let input_bits = array(bits)?.iter().map(small).collect::<Result<Vec<_>, _>>()?;
+            let output_bits = array(output_bits)?
+                .iter()
+                .map(|b| match array(b)? {
+                    [] => Ok(None),
+                    [b] => small(b).map(Some),
+                    _ => Err(LoadError::Shape),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let input_tys = array(input_tys)?
+                .iter()
+                .map(|t| match uint(t)? {
+                    0 => Ok(Ty::Word),
+                    1 => Ok(Ty::Field),
+                    2 => Ok(Ty::Index),
+                    _ => Err(LoadError::Shape),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let (n_public, n_outputs) = (count(n_public)?, count(n_outputs)?);
+            let sorts = hg.input_sorts();
+            if input_tys.len() != n_public
+                || input_bits.len() != n_public
+                || n_public > hg.inputs.len()
+                || n_outputs > hg.outputs.len()
+                || output_bits.len() != n_outputs
+                || input_tys.iter().zip(&sorts).any(|(t, s)| (*t == Ty::Index) != (*s == Sort::Index))
+            {
+                return Err(LoadError::Shape);
+            }
+            let zero_outputs = (n_outputs..hg.outputs.len()).collect();
+            Ok(PinnedRegionCircuit {
+                name: text(name)?,
+                key: text(key)?,
+                circuit: RegionCircuit {
+                    hg,
+                    n_public,
+                    n_outputs,
+                    zero_outputs,
+                    input_tys,
+                    input_bits,
+                    output_bits,
+                    range_lookups: count(range_lookups)?,
+                },
+            })
+        })
+        .collect()
+}
+
+/// The pinned weld circuits, loaded once.
+pub fn pinned_region_circuits() -> &'static [PinnedRegionCircuit] {
+    static BUNDLE: std::sync::OnceLock<Vec<PinnedRegionCircuit>> = std::sync::OnceLock::new();
+    BUNDLE.get_or_init(|| {
+        load_pinned_region_circuits(WELD_CIRCUITS_CBOR, WELD_CIRCUITS_PIN).expect("the pinned weld bundle loads")
+    })
+}
+
+/// The pinned circuit of `region` at the widths of `spec`; an unpinned region is refused.
+pub fn pinned_region_circuit(region: &Region, spec: &ProofSpec) -> Result<&'static RegionCircuit, LoadError> {
+    let key = region_lean_term(region);
+    pinned_region_circuits()
+        .iter()
+        .find(|p| p.key == key && p.circuit.input_bits == spec.input_bits)
+        .map(|p| &p.circuit)
+        .ok_or(LoadError::Unpinned)
+}
+
+/// The regions of the pinned weld bundle, read back from their keys ([`region_of_lean_term`]),
+/// with their names and the widths they are pinned at.
+pub fn pinned_regions() -> Result<Vec<(String, Region, ProofSpec)>, WeldError> {
+    pinned_region_circuits()
+        .iter()
+        .map(|p| {
+            let r = region_of_lean_term(&p.key)?;
+            Ok((p.name.clone(), r, ProofSpec { input_bits: p.circuit.input_bits.clone() }))
+        })
+        .collect()
+}
+
+/// The region of a Lean term in the form [`region_lean_term`] renders (and only that form): the
+/// inverse of `region_lean_term`, which renders the result back to the same text. A `Box`
+/// netlist's payloads are laid out in edge order, so an op's `at` must be its payload's offset
+/// in that layout; the netlist must pass `validate`.
+fn region_of_lean_term(src: &str) -> Result<Region, WeldError> {
+    struct P<'a> {
+        s: &'a str,
+    }
+    fn err(what: &str, rest: &str) -> WeldError {
+        WeldError::Parse { line: 0, msg: format!("region term: expected {what} at `{}`", &rest[..rest.len().min(40)]) }
+    }
+    impl P<'_> {
+        fn eat(&mut self, t: &str) -> Result<(), WeldError> {
+            self.s = self.s.strip_prefix(t).ok_or_else(|| err(t, self.s))?;
+            Ok(())
+        }
+        fn try_eat(&mut self, t: &str) -> bool {
+            self.s.strip_prefix(t).map(|r| self.s = r).is_some()
+        }
+        fn num<T: std::str::FromStr>(&mut self) -> Result<T, WeldError> {
+            let n = self.s.bytes().take_while(u8::is_ascii_digit).count();
+            let (d, r) = self.s.split_at(n);
+            let v = d.parse().map_err(|_| err("a number", self.s))?;
+            self.s = r;
+            Ok(v)
+        }
+        fn list<T>(&mut self, mut f: impl FnMut(&mut Self) -> Result<T, WeldError>) -> Result<Vec<T>, WeldError> {
+            self.eat("[")?;
+            let mut out = Vec::new();
+            if self.try_eat("]") {
+                return Ok(out);
+            }
+            loop {
+                out.push(f(self)?);
+                if self.try_eat("]") {
+                    return Ok(out);
+                }
+                self.eat(", ")?;
+            }
+        }
+        fn fp(&mut self) -> Result<Fp, WeldError> {
+            self.eat("(Fp61.ofNat ")?;
+            let v = Fp::from_canonical(self.num()?).ok_or_else(|| err("a canonical field element", self.s))?;
+            self.eat(")")?;
+            Ok(v)
+        }
+        fn port(&mut self) -> Result<Port, WeldError> {
+            if self.try_eat("(.inp ") {
+                let i = self.num()?;
+                self.eat(")")?;
+                Ok(Port::In(i))
+            } else {
+                self.eat("(.out ")?;
+                let n = self.num()?;
+                self.eat(" ")?;
+                let k = self.num()?;
+                self.eat(")")?;
+                Ok(Port::Out(n, k))
+            }
+        }
+        fn pick<T: Copy>(&mut self, opts: &[(&str, T)]) -> Result<T, WeldError> {
+            for (t, v) in opts {
+                if self.try_eat(t) {
+                    return Ok(*v);
+                }
+            }
+            Err(err(opts[0].0, self.s))
+        }
+        fn ty(&mut self) -> Result<Ty, WeldError> {
+            self.pick(&[(".word", Ty::Word), (".field", Ty::Field), (".index", Ty::Index)])
+        }
+        fn op(&mut self) -> Result<Op, WeldError> {
+            if self.try_eat(".add") {
+                return Ok(Op::Add);
+            }
+            if self.try_eat(".mul") {
+                return Ok(Op::Mul);
+            }
+            let op = if self.try_eat("(.const ") {
+                Op::Const(self.fp()?)
+            } else if self.try_eat("(.scale ") {
+                Op::Scale(self.fp()?)
+            } else if self.try_eat("(.matVec ") {
+                let rows = self.num()?;
+                self.eat(" ")?;
+                let cols = self.num()?;
+                self.eat(" ")?;
+                Op::MatVec { rows, cols, at: self.num()? }
+            } else if self.try_eat("(.varMatVec ") {
+                let rows = self.num()?;
+                self.eat(" ")?;
+                let cols = self.num()?;
+                self.eat(" ")?;
+                Op::VarMatVec { rows, cols, transpose: self.pick(&[("true", true), ("false", false)])? }
+            } else if self.try_eat("(.outer ") {
+                let rows = self.num()?;
+                self.eat(" ")?;
+                Op::Outer { rows, cols: self.num()? }
+            } else if self.try_eat("(.rankOneUpdate ") {
+                let d = self.num()?;
+                self.eat(" ")?;
+                Op::RankOneUpdate { d, alpha: self.fp()? }
+            } else {
+                self.eat("(.lookup ")?;
+                let len = self.num()?;
+                self.eat(" ")?;
+                Op::Lookup { len, at: self.num()? }
+            };
+            self.eat(")")?;
+            Ok(op)
+        }
+        fn net(&mut self) -> Result<OpenHypergraph, WeldError> {
+            self.eat("({ wires := ")?;
+            let wires = self.list(|p| p.pick(&[(".field", Sort::Field), (".index", Sort::Index)]))?;
+            self.eat(", edges := ")?;
+            let edges = self.list(|p| {
+                p.eat("⟨")?;
+                let op = p.op()?;
+                p.eat(", ")?;
+                let pl = p.list(P::fp)?;
+                p.eat(", ")?;
+                let srcs = p.list(P::num::<u32>)?;
+                p.eat(", ")?;
+                let tgts = p.list(P::num::<u32>)?;
+                p.eat("⟩")?;
+                Ok((op, pl, srcs, tgts))
+            })?;
+            self.eat(", inputs := ")?;
+            let inputs = self.list(P::num::<u32>)?;
+            self.eat(", outputs := ")?;
+            let outputs = self.list(P::num::<u32>)?;
+            self.eat(" } : Net)")?;
+            let mut g = OpenHypergraph {
+                wires,
+                ops: Vec::new(),
+                s_offsets: vec![0],
+                s_wires: Vec::new(),
+                t_offsets: vec![0],
+                t_wires: Vec::new(),
+                inputs,
+                outputs,
+                params: Vec::new(),
+            };
+            for (op, pl, srcs, tgts) in edges {
+                if op.payload_len() > 0 && op.with_at(g.params.len()) != op {
+                    return Err(err("payload offsets in edge order", self.s));
+                }
+                g.ops.push(op);
+                g.params.extend(pl);
+                g.s_wires.extend(srcs);
+                g.t_wires.extend(tgts);
+                g.s_offsets.push(g.s_wires.len() as u32);
+                g.t_offsets.push(g.t_wires.len() as u32);
+            }
+            g.validate()?;
+            Ok(g)
+        }
+        fn node(&mut self) -> Result<Node, WeldError> {
+            let n = if self.try_eat("(.const ") {
+                Node::Const(self.num()?)
+            } else if self.try_eat("(.word ") {
+                let op = if self.try_eat("(.bin ") {
+                    let b = self.pick(&[
+                        (".add", PBin::Add),
+                        (".sub", PBin::Sub),
+                        (".mul", PBin::Mul),
+                        (".and", PBin::And),
+                        (".or", PBin::Or),
+                        (".xor", PBin::Xor),
+                    ])?;
+                    self.eat(")")?;
+                    WOp::Bin(b)
+                } else if self.try_eat("(.cmp ") {
+                    let c = self.pick(&[
+                        (".equal", PCmp::Equal),
+                        (".notEqual", PCmp::NotEqual),
+                        (".lower", PCmp::Lower),
+                        (".notLower", PCmp::NotLower),
+                        (".less", PCmp::Less),
+                        (".notLess", PCmp::NotLess),
+                    ])?;
+                    self.eat(")")?;
+                    WOp::Cmp(c)
+                } else {
+                    self.pick(&[(".div", WOp::Div), (".rem", WOp::Rem)])?
+                };
+                self.eat(" ")?;
+                let a = self.port()?;
+                self.eat(" ")?;
+                Node::Word(op, a, self.port()?)
+            } else if self.try_eat("(.shift ") {
+                let s = self.pick(&[(".lsl", PShift::Lsl), (".lsr", PShift::Lsr), (".asr", PShift::Asr)])?;
+                self.eat(" ")?;
+                let a = self.port()?;
+                self.eat(" ")?;
+                Node::Shift(s, a, self.num()?)
+            } else if self.try_eat("(.gamma ") {
+                let pred = self.port()?;
+                self.eat(" ")?;
+                let args = self.list(P::port)?;
+                self.eat(" ")?;
+                let t = self.region()?;
+                self.eat(" ")?;
+                Node::Gamma { pred, args, arms: Box::new([t, self.region()?]) }
+            } else if self.try_eat("(.theta ") {
+                let trip = self.num()?;
+                self.eat(" ")?;
+                let args = self.list(P::port)?;
+                self.eat(" ")?;
+                Node::Theta { trip, args, body: Box::new(self.region()?) }
+            } else if self.try_eat("(.embed ") {
+                Node::Embed(self.port()?)
+            } else if self.try_eat("(.narrow ") {
+                let bits = self.num()?;
+                self.eat(" ")?;
+                Node::Narrow { bits, arg: self.port()? }
+            } else {
+                self.eat("(.box ")?;
+                let hg = self.net()?;
+                self.eat(" ")?;
+                Node::Box { label: String::new(), hg: Box::new(hg), args: self.list(P::port)? }
+            };
+            self.eat(")")?;
+            Ok(n)
+        }
+        fn region(&mut self) -> Result<Region, WeldError> {
+            self.eat("(Region.mk ")?;
+            let inputs = self.list(P::ty)?;
+            self.eat(" ")?;
+            let nodes = self.list(P::node)?;
+            self.eat(" ")?;
+            let outputs = self.list(P::port)?;
+            self.eat(")")?;
+            Ok(Region { inputs, nodes, outputs })
+        }
+    }
+    let mut p = P { s: src };
+    let r = p.region()?;
+    if !p.s.is_empty() {
+        return Err(err("the end of the term", p.s));
+    }
+    Ok(r)
+}
+
+/// A region as the Lean term `Dsig.Hypergraph.Weld.Region.mk ..` (its `Box` netlists as `Net`
+/// literals, labels dropped), character for character what `Dsig.Hypergraph.Weld.Region.term`
+/// renders from the Lean value. It is the key by which a region's circuit is pinned, and the
+/// text of the generated region files the Lean emitter lowers.
+pub fn region_lean_term(r: &Region) -> String {
+    fn list<T>(xs: &[T], f: impl Fn(&T) -> String) -> String {
+        format!("[{}]", xs.iter().map(f).collect::<Vec<_>>().join(", "))
+    }
+    fn fp(f: Fp) -> String {
+        format!("(Fp61.ofNat {})", f.value())
+    }
+    fn port(p: &Port) -> String {
+        match p {
+            Port::In(i) => format!("(.inp {i})"),
+            Port::Out(n, k) => format!("(.out {n} {k})"),
+        }
+    }
+    fn ty(t: &Ty) -> String {
+        match t {
+            Ty::Word => ".word",
+            Ty::Field => ".field",
+            Ty::Index => ".index",
+        }
+        .into()
+    }
+    fn op(o: &Op) -> String {
+        match *o {
+            Op::Const(c) => format!("(.const {})", fp(c)),
+            Op::Add => ".add".into(),
+            Op::Scale(c) => format!("(.scale {})", fp(c)),
+            Op::Mul => ".mul".into(),
+            Op::MatVec { rows, cols, at } => format!("(.matVec {rows} {cols} {at})"),
+            Op::VarMatVec { rows, cols, transpose } => format!("(.varMatVec {rows} {cols} {transpose})"),
+            Op::Outer { rows, cols } => format!("(.outer {rows} {cols})"),
+            Op::RankOneUpdate { d, alpha } => format!("(.rankOneUpdate {d} {})", fp(alpha)),
+            Op::Lookup { len, at } => format!("(.lookup {len} {at})"),
+        }
+    }
+    fn wop(o: &WOp) -> String {
+        match o {
+            WOp::Bin(b) => format!(
+                "(.bin {})",
+                match b {
+                    PBin::Add => ".add",
+                    PBin::Sub => ".sub",
+                    PBin::Mul => ".mul",
+                    PBin::And => ".and",
+                    PBin::Or => ".or",
+                    PBin::Xor => ".xor",
+                }
+            ),
+            WOp::Cmp(c) => format!(
+                "(.cmp {})",
+                match c {
+                    PCmp::Equal => ".equal",
+                    PCmp::NotEqual => ".notEqual",
+                    PCmp::Less => ".less",
+                    PCmp::NotLess => ".notLess",
+                    PCmp::Lower => ".lower",
+                    PCmp::NotLower => ".notLower",
+                }
+            ),
+            WOp::Div => ".div".into(),
+            WOp::Rem => ".rem".into(),
+        }
+    }
+    fn net(g: &OpenHypergraph) -> String {
+        let sort = |s: &Sort| if *s == Sort::Index { ".index".to_string() } else { ".field".to_string() };
+        let edges: Vec<String> = (0..g.ops.len())
+            .map(|e| {
+                format!(
+                    "⟨{}, {}, {}, {}⟩",
+                    op(&g.ops[e]),
+                    list(g.payload(e), |f| fp(*f)),
+                    list(g.sources(e), |w| w.to_string()),
+                    list(g.targets(e), |w| w.to_string())
+                )
+            })
+            .collect();
+        format!(
+            "({{ wires := {}, edges := [{}], inputs := {}, outputs := {} }} : Net)",
+            list(&g.wires, sort),
+            edges.join(", "),
+            list(&g.inputs, |w| w.to_string()),
+            list(&g.outputs, |w| w.to_string())
+        )
+    }
+    fn node(n: &Node) -> String {
+        match n {
+            Node::Const(c) => format!("(.const {c})"),
+            Node::Word(o, a, b) => format!("(.word {} {} {})", wop(o), port(a), port(b)),
+            Node::Shift(s, a, k) => {
+                let s = match s {
+                    PShift::Lsl => ".lsl",
+                    PShift::Lsr => ".lsr",
+                    PShift::Asr => ".asr",
+                };
+                format!("(.shift {s} {} {k})", port(a))
+            }
+            Node::Gamma { pred, args, arms } => format!(
+                "(.gamma {} {} {} {})",
+                port(pred),
+                list(args, port),
+                region(&arms[0]),
+                region(&arms[1])
+            ),
+            Node::Theta { trip, args, body } => format!("(.theta {trip} {} {})", list(args, port), region(body)),
+            Node::Embed(a) => format!("(.embed {})", port(a)),
+            Node::Narrow { bits, arg } => format!("(.narrow {bits} {})", port(arg)),
+            Node::Box { hg, args, .. } => format!("(.box {} {})", net(hg), list(args, port)),
+        }
+    }
+    fn region(r: &Region) -> String {
+        format!("(Region.mk {} {} {})", list(&r.inputs, ty), list(&r.nodes, node), list(&r.outputs, port))
+    }
+    region(r)
 }
 
 // ============================================================================
