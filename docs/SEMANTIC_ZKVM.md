@@ -484,7 +484,7 @@ new axiom; *tested* means Rust tests with teeth and no Lean proof.
 | 4 | a program without calls, as steps, is `mexec` of one statement | `execAll_eq_mexec` | proved (this lane) |
 | 5 | a `call` step is a crepLang `ExtCall` | — | open: the port's FFI oracle is fixed, not a parameter |
 | 6 | externalized run + handlers ⟹ source run | `run_sound`, `slice_sound` | proved (this lane) |
-| 7 | handlers read responses and requests from the initial and final state | — | open (section 5) |
+| 7 | handlers read responses and requests from the initial and final state | `PanZk.Passkey.passkey_run_eq_runF` | open for the slice (section 5); proved for the passkey program (`docs/PASSKEY.md`, P7), by `run_eq_runF`, which applies to any program meeting its two conditions |
 | 8 | load with ghost variables = plain load | — | open (section 5) |
 | 9 | `mexec` of the externalized statement ⟸ the binary gate table is satisfied | `binary_compile_sound`, `binary_region_sound` | proved (this lane); for the `F_p` descriptor `compile_sound`, fully public column |
 | 10 | the same with only some port bits pinned | `binary_compile_sound` (every port is a committed wire) | proved (this lane) for the binary path; for the `F_p` path planned by `panzk-vcompiler` |
