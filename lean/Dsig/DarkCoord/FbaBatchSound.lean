@@ -22,7 +22,9 @@ at `d` and the maximum over every tick (`crossing_bound`), and a positive volume
 public tick, the lowest such tick (`DarkMechanismAndOpt.monotone_crossing_lex`, through
 `crossing_check`; `batchSpec_crossing` states that a verified auction passes
 `checkMonotoneCrossingLex`). The statement must be `FbaStmt.Canon`: in particular fewer than `2^18`
-orders, so that no 34-bit running sum wraps, and a 34-bit volume.
+orders, so that no 34-bit running sum wraps, and a 34-bit volume (`tape_loader::batch_tape`
+refuses parameter vectors outside it). `Canon` is wider than `dark_fba::statement_shape`, which
+also requires a nonempty book and the tick `64` at volume `0`; the theorem covers both.
 
 Tooth: `batchSpec_pins_clearing` (the book on which owner receipts admit a forged clearing admits
 only the maximum-volume, lowest tick under `BatchSpec`). The Rust teeth over the composed tape are
@@ -544,7 +546,8 @@ theorem key_identity (note F Q T B : Nat) (hF : F < 2 ^ 16) (hQ : Q < 2 ^ 16) (h
 /-! ## 7. What a satisfied order template means -/
 
 /-- One order's private opening: 16-bit quantity, 6-bit tick, side, 16-bit fill, the owner key as
-    two `u32` limbs, and eight salt limbs. -/
+    two `u32` limbs, and eight salt limbs. The template does not range-check the salts: they are
+    field elements, bound only through the seal. -/
 structure OrderOpen where
   qty : Nat
   tick : Nat
@@ -1419,12 +1422,11 @@ theorem batchSpec_crossing {s : FbaStmt} {d : Nat} {ops : List OrderOpen} (hb : 
 /-! ## 12. Tooth: the specification pins the clearing -/
 
 /-- On the book of `tooth_ownerReceiptsOnly_admits_forged_clearing` (a buy of 4 at tick 3, a sell
-    of 4 at tick 1), owner receipts admit the clearing `(tick 2, volume 2)`; `BatchSpec` admits
-    only volume 4 at tick 1, whatever the reference tick, fills and keys. -/
+    of 4 at tick 1), on which owner receipts admit the clearing `(tick 2, volume 2)`, `BatchSpec`
+    admits only volume 4 at tick 1, whatever the reference tick, fills and keys. -/
 theorem batchSpec_pins_clearing {s : FbaStmt} {d : Nat} {op0 op1 : OrderOpen}
     (h0 : op0.buy = true ∧ op0.tick = 3 ∧ op0.qty = 4) (h1 : op1.buy = false ∧ op1.tick = 1 ∧ op1.qty = 4)
-    (hb : BatchSpec s d [op0, op1]) : s.volume = 4 ∧ s.tick = 1 ∧
-      ownerReceipts 3 1 4 4 2 2 2 2 := by
+    (hb : BatchSpec s d [op0, op1]) : s.volume = 4 ∧ s.tick = 1 := by
   obtain ⟨_, _, _, _, _, hd, _, _, hMax, hPos⟩ := hb
   obtain ⟨b0, t0, q0⟩ := h0
   obtain ⟨b1, t1, q1⟩ := h1
@@ -1441,7 +1443,7 @@ theorem batchSpec_pins_clearing {s : FbaStmt} {d : Nat} {op0 op1 : OrderOpen}
   obtain ⟨hAt, _, hLow⟩ := hPos (by omega)
   have hle := hLow 1 (by rw [sA, dA, hV]; decide)
   rw [sA, dA, hV] at hAt
-  refine ⟨hV, ?_, by unfold ownerReceipts; decide⟩
+  refine ⟨hV, ?_⟩
   by_cases h : 1 ≤ s.tick
   · omega
   · simp [h] at hAt
