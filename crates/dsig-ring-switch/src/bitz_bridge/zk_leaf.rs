@@ -126,11 +126,19 @@ impl LeafShape {
 /// region, and uniform bits in the blinding half. `rng` must be a cryptographic generator seeded
 /// with fresh secret entropy: the blinding half is what hides the table's evaluations.
 pub fn blinded_table(words: &[u64], real_vars: usize, pad: usize, rng: &mut XofRng) -> Vec<u64> {
+    let half = 1usize << (real_vars + pad - 6);
+    let blind: Vec<u64> = (0..half).map(|_| rng.next_u64()).collect();
+    blinded_table_with(words, real_vars, pad, &blind)
+}
+
+/// [`blinded_table`] with the blinding half given: `blind` has `2^(real_vars + pad - 6)` words.
+pub fn blinded_table_with(words: &[u64], real_vars: usize, pad: usize, blind: &[u64]) -> Vec<u64> {
     assert_eq!(words.len() * 64, 1 << real_vars);
     let half = 1usize << (real_vars + pad - 6);
+    assert_eq!(blind.len(), half, "one blinding word per word of the zero slice");
     let mut out = words.to_vec();
     out.resize(half, 0);
-    out.extend((0..half).map(|_| rng.next_u64()));
+    out.extend_from_slice(blind);
     out
 }
 
@@ -339,6 +347,41 @@ pub(super) fn prove_leaf(
     let claims =
         LeafClaims { data: (z_d, v_d), mask: (z_m, v_m), r01: (r0, r1), r_a: values[2], r_c: values[3], mask_queries, r_weights };
     Ok((ZkLeafProof { sumcheck, values }, claims))
+}
+
+/// The honest leaf sumcheck's round polynomials (all node evaluations) at the fixed coins
+/// `alpha` and `r`, for simulator tests.
+#[cfg(test)]
+pub(super) fn honest_rounds(
+    params: &BitzParams,
+    public: &Public,
+    hat: &ZkLeafClaim,
+    corr: &ZkLeafClaim,
+    alpha: BinExt,
+    w: &LeafWitness,
+    r: &[BinExt],
+) -> Vec<Vec<BinExt>> {
+    let shape = LeafShape::new(params).expect("shape");
+    let mut oracle = PairSum(tables(params, public, &shape, hat, corr, alpha, w));
+    shape
+        .degrees()
+        .iter()
+        .zip(r)
+        .map(|(&d, &x)| {
+            let e = oracle.round_evals(d);
+            oracle.bind(x);
+            e
+        })
+        .collect()
+}
+
+/// The leaf's `alpha`, as the verifier draws it from `t` (the transcript after both GKRs), for
+/// simulator tests.
+#[cfg(test)]
+pub(super) fn leaf_alpha(params: &BitzParams, hat: &ZkLeafClaim, corr: &ZkLeafClaim, t: &BinTranscript) -> BinExt {
+    let mut t = t.clone();
+    absorb_claims(&LeafShape::new(params).expect("shape"), hat, corr, &mut t);
+    t.challenge_ext()
 }
 
 /// Verify [`prove_leaf`]. Returns what the caller must discharge.

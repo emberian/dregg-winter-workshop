@@ -301,6 +301,8 @@ pub struct ZkLeafClaim {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkGkrQueries {
     pub sumcheck: Vec<MaskQueries>,
+    /// The `eq` point `z_m` of every layer's sumcheck (the output point, then `(lambda, y*)`).
+    pub points: Vec<Vec<BinExt>>,
     pub lde: Vec<(usize, BinExt, BinExt, BinExt)>,
 }
 
@@ -436,6 +438,49 @@ pub fn prove_zk(
     (outputs, ZkGrandProductProof { layers }, ZkLeafClaim { point, value: claim, kappa: kappa_prev })
 }
 
+/// The witness side of every layer of [`prove_zk`] at fixed coins, for simulator tests: per layer
+/// the honest round polynomials (all node evaluations) of its sumcheck at the `eq` point `z[m]`
+/// and challenges `ystar[m]`, and the true children `(V_m~(0, y*), V_m~(1, y*))`.
+#[cfg(test)]
+pub(crate) fn zk_layer_witness(
+    leaves: Vec<BinExt>,
+    batch_vars: usize,
+    prod_vars: usize,
+    masks: &ZkGkrMasks,
+    z: &[Vec<BinExt>],
+    ystar: &[Vec<BinExt>],
+) -> Vec<(Vec<Vec<BinExt>>, [BinExt; 2])> {
+    let mut layers_v = vec![leaves];
+    for _ in 0..prod_vars {
+        let next = halve(layers_v.last().expect("layer"));
+        layers_v.push(next);
+    }
+    layers_v.pop();
+    let mut out = Vec::with_capacity(prod_vars);
+    let mut kappa_prev = BinExt::ZERO;
+    let mut m = 0usize;
+    while let Some(v) = layers_v.pop() {
+        let vars = z[m].len();
+        let a0: Vec<BinExt> = (0..v.len() / 2).map(|y| v[2 * y]).collect();
+        let a1: Vec<BinExt> = (0..v.len() / 2).map(|y| v[2 * y + 1]).collect();
+        let rt = if m == 0 { vec![BinExt::ZERO; 1 << vars] } else { lde_table(kappa_prev, masks.lde[m - 1], vars) };
+        let mut oracle = LayerOracle { e: eq_table(&z[m]), a0, a1, rt, lde: masks.lde[m], vars, k: 0, r0: BinExt::ZERO };
+        let rounds = zk_layer_degrees(batch_vars, m + 1)
+            .iter()
+            .zip(&ystar[m])
+            .map(|(&d, &r)| {
+                let e = oracle.round_evals(d);
+                oracle.bind(r);
+                e
+            })
+            .collect();
+        out.push((rounds, [oracle.a0[0], oracle.a1[0]]));
+        kappa_prev = vanish(ystar[m][vars - 1]);
+        m += 1;
+    }
+    out
+}
+
 /// Verify [`prove_zk`]. Returns the leaf claim and the mask openings the caller must discharge
 /// (without them the protocol is not sound: the mask values are otherwise unconstrained).
 pub fn verify_zk(
@@ -455,9 +500,10 @@ pub fn verify_zk(
     let mut point = t.challenge_exts(batch_vars);
     let mut claim = mle_eval(outputs, &point);
     let mut kappa_prev = BinExt::ZERO;
-    let mut queries = ZkGkrQueries { sumcheck: Vec::with_capacity(prod_vars), lde: Vec::new() };
+    let mut queries = ZkGkrQueries { sumcheck: Vec::with_capacity(prod_vars), points: Vec::with_capacity(prod_vars), lde: Vec::new() };
     for (m, layer) in proof.layers.iter().enumerate() {
         let degrees = zk_layer_degrees(batch_vars, m + 1);
+        queries.points.push(point.clone());
         let (y_star, f_final, mq) = zk_sumcheck::verify(claim, &layer.sumcheck, &degrees, b"bitz-gkr-zk/round", t)?;
         let [a, b] = layer.children;
         let prev = match (m, layer.prev_lde) {
