@@ -12,3 +12,4 @@ pub mod qap;
 pub mod scheme;
 pub mod search;
 pub mod sha256;
+pub mod xorand;
