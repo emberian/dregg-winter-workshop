@@ -36,7 +36,7 @@ def run(ring, R, mode, slack=0.0, n0=None):
             inf_b += g["growth"] if (mode != 'l2' or not tail) else 0
             rms_b += g["l2g"]
             if mode == 'l2' and tail:
-                beta = rms_b + 0.5 * log2(D * bw)
+                beta = rms_b + 0.5 * log2(D * bw) + 0.1   # margin over the honest mean norm
             else:
                 beta = inf_b + 0.5 * log2(D * bw)
             k = max(12, min_rank(beta + (slack if tail else 0.0), D)); ranks.append(k)
@@ -56,7 +56,24 @@ def run(ring, R, mode, slack=0.0, n0=None):
             best = (tot, T, ranks, bw, bits, beta, delta)
     return best
 
+def fixed_rounds(ring, T, n0=None):
+    """The shipped protocol (decompose every round, rank 12) at exactly T rounds, final z packed at
+    its honest width: the shape bench_lab_rings measures (lab.rs stops at STOP_WIDTH 128)."""
+    g = RINGS[ring]; D, a = g["D"], g["a"]; nn = n0 or g["n0"]; sent = 0.0
+    rms_b = g["in_inf"] - log2(sqrt(3))
+    for r in range(T):
+        bw = ceil(nn / a); sent += (a * 12 + g["lanes"] * (2 * a - 2)) * g["bytes"]
+        if r == T - 1: break
+        nn = 2 * bw
+    bits = ceil(rms_b + g["l2g"] + log2(sqrt(2 * log(D * bw))) + 1)
+    return sent + bw * D * bits / 8
+
 if __name__ == "__main__":
+    # Against bench_lab_rings (measured KiB): X^64+1 6444 rings 4 rounds 160.5, 2425 rings 2 rounds
+    # 115.2; Phi_71 2425 rings 6 rounds 146.2, 6444 rings 8 rounds 192.9.
+    for ring, n0, T, meas in [("X^64+1", 6444, 4, 160.5), ("X^64+1", 2425, 2, 115.2),
+                              ("Phi_71", 2425, 6, 146.2), ("Phi_71", 6444, 8, 192.9)]:
+        print(f"check {ring} {n0} rings, {T} rounds: model {fixed_rounds(ring, T, n0)/1024:.1f} KiB, measured {meas}")
     for ring in RINGS:
         print(f"== {ring}, LaBRADOR witness {RINGS[ring]['n0']} rings ==")
         # R = 0: final words priced at the widest bound (size_model.py). R = 1: the shipped protocol
