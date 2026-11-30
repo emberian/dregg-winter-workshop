@@ -512,7 +512,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
     let noise = max_abs_diff(&h1.y, &h2.y);
     println!("suite: honest run-to-run max|dy| = {noise:.3e}");
     // (class, deviating custodian, check disabled in the weakened run, what the deviation is)
-    let caught: [(&str, usize, &str, &str); 27] = [
+    let caught: [(&str, usize, &str, &str); 29] = [
         ("input_auth", 1, "mac", "wrong masked share in the authentication of the input mask rho"),
         ("input_rho", 1, "mac", "custodian reports a wrong share of the input mask rho to the client (shifts the input)"),
         ("linear", 1, "mac", "error added to the custodian's own share of qkv after the local projection"),
@@ -537,6 +537,8 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         ("spline_payload", 1, "bind", "bit-dealt spline: dealer's payload beta_1 = r_low + 1 (consistent MAC half)"),
         ("spline_mac", 1, "bind,mac", "bit-dealt spline: dealer adds 1 to the MAC half of the payload's constant term (value half honest)"),
         ("spline_blend", 1, "bind,mac", "bit-dealt spline: dealer blends two adjacent slots of the key's unit component (unit sum kept)"),
+        ("sketch_tuple", 1, "bind", "bit-dealt spline: the square dealer (not the key dealer) deals alpha^2 + delta (consistent MAC)"),
+        ("spline_xopen", 1, "mac", "bit-dealt spline: wrong share of X + rho in the MAC-half check's opening"),
         ("spline_nonbit", 1, "bits", "bit-dealt spline: dealer deals the non-bits b_F - 2, b_0 + 2^(F+1) and a key for that r_top, r_low (u unchanged)"),
         ("spline_eval", 1, "mac", "evaluator adds an error to its spline output share"),
         ("output", 1, "mac", "wrong output share sent to the client"),

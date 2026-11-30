@@ -47,8 +47,9 @@
 //! parts of `r = u mod 2^R`. The evaluators open `z = tr + u` (MAC-checked) and set `hat = (z + bnd - bnd) mod 2^R`:
 //! with `T = tr + bnd` and any 61-bit mask, `T + u` wraps `p` at most once and `p = 1 mod 2^R`, so `hat` is
 //! `tr + r (mod 2^R)`, or one tick lower if the opening wrapped (an honest mask makes that a `2 bnd / p` event; a
-//! corrupt dealer can force it for inputs above a threshold it picks, a one-tick input shift, never an abort). The old
-//! assertion `z + bnd >= 2 bnd` was such a dealer-steerable abort and is gone.
+//! corrupt dealer can force it for every input with a 61-bit mask `>= p`, or above a threshold it picks; `T + u < 2p`,
+//! so never more than one tick, and never an abort). The old assertion `z + bnd >= 2 bnd` was such a dealer-steerable
+//! abort and is gone.
 //!
 //! The checks, all on values the input never touches (the key's `EvalFull` output does not depend on `hat`):
 //! 1. **MAC half.** Each evaluator's key output, value half `v` and MAC half `v'`, is an authenticated vector (MAC share
@@ -76,9 +77,11 @@
 //! freedom is its mask: the output is `p_b(o)` or `p_(b+1)(o - 2^F)` (the bucket of the input, or the next one
 //! extrapolated, by the borrow of `hat`'s low part against `r_low`), within `dmax` of each other, plus the forced
 //! one-tick wrap above. Honest outputs are exactly one of the two table evaluations (tooth `spline_selective_failure_tooth`).
-//! Inputs in the table's top bucket can borrow into bucket `K`, which wraps to bucket 0: outside the table's validated
-//! window `[x_min, x_min + width - h)` the output is not a table value, without an abort (the old tolerance check
-//! aborted there, by the input).
+//! **Precondition: inputs in the table's validated window `[x_min, x_min + width - h)`** (the window `sup_error`
+//! covers). An input in the top bucket can borrow into bucket `K`, which wraps to bucket 0, and a corrupt dealer can
+//! force that borrow (`r_low = 2^F - 1`): there the output is not a table value, without an abort (the old tolerance
+//! check aborted there, by the input). The layer's calibration keeps the `rsqrt` inputs below the table top with
+//! margin and the activation tables far from their edges; nothing in the gate enforces the window.
 //!
 //! ## Old dual spline (`--spline-dual`, and `--dealer-free`)
 //! Every spline runs under two dealers. Each run evaluates bucket `b` or `b + 1` of the input (depending on its own
@@ -1037,7 +1040,8 @@ impl Party {
             });
             let cws: Vec<u8> = per.concat();
             self.net.exchange(vec![(a, cws.clone()), (b, cws)], &[], Traffic::Offline);
-            // Bits and the MAC-half check's mask `rho` in one dealing.
+            // Bits and the MAC-half check's mask `rho` in one dealing. `rho` hides `X` (which depends on the key's point
+            // and payload) from the evaluators; a corrupt dealer's bad `rho` reveals only its own key to them.
             let mut own_rho = self.os("sx/rho", c);
             let mut dealt = bits;
             dealt.extend((0..n).map(|_| own_rho.fp()));
@@ -1521,6 +1525,11 @@ mod tests {
             let r = run_trials(&format!("sp-new-{class}-weak"), wk, &xs, N / 6);
             report(&format!("new {class}, binding checks off{}", if wk.weaken_mac { " and MAC checks off" } else { "" }), &r);
             assert_eq!((rate(&r[0]), rate(&r[1])), (0.0, 0.0), "{class}: only the binding checks catch it");
+            if class != "spline_mac" {
+                // The payload error and the blend change the value on the steep input (the MAC-half error does not).
+                let wrong = r[1].iter().flatten().filter(|&&y| !spline_candidates(x_steep).contains(&fp_from_i128(y as i128))).count();
+                assert_eq!(wrong, r[1].len(), "{class}: unchecked, the steep output is not a table value");
+            }
         }
         let r = run_trials("sp-new-nonbit-weak", sp(false, Some(("spline_nonbit", 3)), false), &xs, N / 6);
         report("new spline_nonbit, bit check off", &r);
@@ -1574,6 +1583,9 @@ mod tests {
         }
         for (dual, b, r) in &rows {
             eprintln!("spline cost {}: {b:.0} bytes per element (three custodians, 64 buckets, degree 2), {r} online rounds (incl. flush)", if *dual { "dual" } else { "bits" });
+            // Regression bounds around the measured 6184 (bits) and 6912 (dual) bytes, 6 rounds each.
+            let (bb, br) = if *dual { (7_300.0, 6) } else { (6_500.0, 6) };
+            assert!(*b <= bb && *r <= br, "spline cost regression ({}): {b:.0} bytes, {r} rounds", if *dual { "dual" } else { "bits" });
         }
     }
 
