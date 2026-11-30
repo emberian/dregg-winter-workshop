@@ -84,6 +84,9 @@ structure ECfg where
   cbFK : Nat := cb
   /-- Carry bits of a linear slot of `fin` and `key`. -/
   cbLinFK : Nat := cbLin
+  /-- `ec` reads `Q` from `key` row `0` by the pull `ec_key` into committed limbs, instead of
+  holding it in public columns on every row. -/
+  keyPull : Bool := false
 
 def eqG (name tbl : String) (a b : EmitExpr) : EmitPolyGate := { name, table := tbl, expr := .sub a b }
 
@@ -214,12 +217,15 @@ def ecPreCols : List EmitColumn :=
    c.pre "chl" (fun r => if 1 ≤ r then 1 else 0)] ++
   (List.range c.UL).map fun j => c.pre s!"wa{j}" (c.waVal j)
 
-def ecPubCols : List String := limbCols "qx" c.L ++ limbCols "qy" c.L
+/-- The limbs of `Q` on a row of `ec`: public, or (with `keyPull`) committed and pulled from `key`. -/
+def ecQCols : List String := limbCols "qx" c.L ++ limbCols "qy" c.L
+
+def ecPubCols : List String := if c.keyPull then [] else c.ecQCols
 
 def ecTable : EmitTable :=
   { name := ecT, logRows := c.logRows
     columns := c.ecPreCols ++ c.ecPubCols.map .pubCol ++
-      (c.ecValueCols ++ c.ecDigitCols ++ c.ecBitCols).map .committed }
+      (c.ecValueCols ++ c.ecDigitCols ++ c.ecBitCols ++ (if c.keyPull then c.ecQCols else [])).map .committed }
 
 def col (s : String) : EmitExpr := .col s
 def lc (nm : String) (i : Nat) : EmitExpr := .col (limbCol nm i)
@@ -362,7 +368,7 @@ def keyPubCols : List String := limbCols "qx" c.L ++ limbCols "qy" c.L
 def keyTable : EmitTable :=
   { name := keyT, logRows := 1
     columns := [.preprocessedValues "live" [1, 0]] ++ c.keyPubCols.map .pubCol ++
-      (c.keyValueCols ++ c.keyBitCols).map .committed }
+      (c.keyValueCols ++ c.keyBitCols ++ (if c.keyPull then ["km"] else [])).map .committed }
 
 /-- `live · (Σ (xc_l{i} - m_i) · wit_l{i} - 1)`: on row `0`, `xc` differs from `m` in some limb. -/
 def neGate (name wit : String) (m : Nat) : EmitPolyGate :=
@@ -441,12 +447,19 @@ def rngPull (k : String) : EmitLogUpPull :=
   { name := s!"rng_{k}", source := ecT, target := rngT, selector := .const 1, multiplicity := rngMult k
     sourceTuple := [col k], targetTuple := [col "v"] }
 
+/-- With `keyPull`: every row of `ec` reads `Q` from row `0` of `key` (`live = 1` there, `0` on
+row `1`). -/
+def keyPullE : EmitLogUpPull :=
+  { name := "ec_key", source := ecT, target := keyT, selector := .const 1, multiplicity := "km"
+    sourceTuple := .const 1 :: c.ecQCols.map .col
+    targetTuple := col "live" :: (limbCols "qx" c.L ++ limbCols "qy" c.L).map .col }
+
 end ECfg
 
 def ecdsaDescriptor (c : ECfg) : CanonicalDescriptor :=
   { tables := [c.ecTable, c.finTable, c.keyTable] ++ (if c.pull then [c.rngTable] else [])
     polyGates := c.ecGates ++ c.finGates ++ c.keyGates
-    logupPulls := c.gqPull :: c.ecRangeCols.map ECfg.rngPull
+    logupPulls := c.gqPull :: (c.ecRangeCols.map ECfg.rngPull ++ (if c.keyPull then [c.keyPullE] else []))
     linmemBuses := [c.stateBus, c.xcBus]
     beforeBounds := []
     keccakCalls := [] }
@@ -469,7 +482,7 @@ its product slots fold their high coefficients by the Solinas matrix (`solinasCo
 quotient is 3 limbs; `fin` and `key` (two rows each) keep bit columns. -/
 def p256EcdsaCfgA : ECfg :=
   { C := p256, K := 256, logRows := 9, cfg := cfg8, L := 32, Lq := 33, cb := 24, cbLin := 16, kBits := 8,
-    offL := 20, UW := 32, LqE := 3, pull := true, fold := true, cbFK := 15, cbLinFK := 10,
+    offL := 20, UW := 32, LqE := 3, pull := true, fold := true, cbFK := 15, cbLinFK := 10, keyPull := true,
     foldPos := (solinasCols 32 (p256Red 8)).1, foldNeg := (solinasCols 32 (p256Red 8)).2 }
 
 def p256EcdsaDescriptorA : CanonicalDescriptor := ecdsaDescriptor p256EcdsaCfgA

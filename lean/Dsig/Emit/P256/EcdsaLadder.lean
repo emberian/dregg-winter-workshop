@@ -109,24 +109,26 @@ def qPt (qx qy : Nat) : Point := some (qx, qy)
 /-- `G + Q`, the fourth table entry. -/
 def gqPt (c : ECfg) (qx qy : Nat) : Point := c.C.pointAdd c.gPt (qPt qx qy)
 
-/-- Facts about the public key every row uses. -/
-structure KeyIn (c : ECfg) (pub : TableAssignment) (qx qy : Nat) : Prop where
+/-- Facts about the key every row uses: its limbs on every row of `ec`, from public columns or
+from `key` (`ec_key`). -/
+structure KeyIn (c : ECfg) (pub w : TableAssignment) (qx qy : Nat) : Prop where
   hqx : qx < c.C.p
   hqy : qy < c.C.p
-  pub : ∀ r < c.rows, PubNum pub "ec" "qx" c.B c.L r qx ∧ PubNum pub "ec" "qy" c.B c.L r qy
+  ec : ∀ r < c.rows, (limbCols "qx" c.L).map (E c pub w r) = (digits c.B c.L qx).map Int.ofNat ∧
+    (limbCols "qy" c.L).map (E c pub w r) = (digits c.B c.L qy).map Int.ofNat
 
-theorem key_rep (hwf : c.WF) (hpre : c.Pre) {qx qy : Nat} (hk : c.KeyIn pub qx qy) {r : Nat} (hr : r < c.rows) :
+theorem key_rep (hwf : c.WF) (hpre : c.Pre) {qx qy : Nat} (hk : c.KeyIn pub w qx qy) {r : Nat} (hr : r < c.rows) :
     Rep c.C 0 (c.val (E c pub w r) "qx") (c.val (E c pub w r) "qy") (qPt qx qy) ∧
     (c.num "qx").Ok (E c pub w r) ∧ (c.num "qy").Ok (E c pub w r) := by
-  have ex := E_pub (w := w) hwf hpre (fun k hk => hpre.pubEc k (List.mem_append_left _ hk)) (hk.pub r hr).1
-  have ey := E_pub (w := w) hwf hpre (fun k hk => hpre.pubEc k (List.mem_append_right _ hk)) (hk.pub r hr).2
+  have ex := (hk.ec r hr).1
+  have ey := (hk.ec r hr).2
   refine ⟨.inr ⟨rfl, qx, qy, rfl, hk.hqx, hk.hqy, ?_, ?_⟩, c.num_ok_digits ex, c.num_ok_digits ey⟩
   · rw [c.val_digits hwf (Nat.lt_trans hk.hqx hwf.hpL) ex]; exact Cg.refl _
   · rw [c.val_digits hwf (Nat.lt_trans hk.hqy hwf.hpL) ey]; exact Cg.refl _
 
 /-- **Row `0` computes `G + Q`.** -/
 theorem row0_rep (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w) {qx qy : Nat}
-    (hk : c.KeyIn pub qx qy) :
+    (hk : c.KeyIn pub w qx qy) :
     Rep c.C (E c pub w 0 "inf3") (c.val (E c pub w 0) "x3") (c.val (E c pub w 0) "y3") (c.gqPt qx qy) := by
   have h0 : 0 < c.rows := by have := hwf.hrows; have := hwf.hK; omega
   have hg := ec_gatesZ h h0
@@ -161,7 +163,7 @@ abbrev acc (c : ECfg) (pub w : TableAssignment) (qx qy : Nat) (t : Nat) : Point 
 
 /-- An addition row: its selector bits are bits and its second input is the selected entry. -/
 theorem add_row_sel (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w) {qx qy : Nat}
-    (hk : c.KeyIn pub qx qy) {t : Nat} (ht : t < c.K) :
+    (hk : c.KeyIn pub w qx qy) {t : Nat} (ht : t < c.K) :
     let r := 2 * t + 1
     (β1 c pub w r = 0 ∨ β1 c pub w r = 1) ∧ (β2 c pub w r = 0 ∨ β2 c pub w r = 1) ∧
     (c.num "x2").Ok (E c pub w r) ∧ (c.num "y2").Ok (E c pub w r) ∧
@@ -187,7 +189,7 @@ theorem add_row_sel (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub
 
 /-- One addition row: input `A` and accumulators `ua`, output `A + sel` and `ua + bit · wa`. -/
 theorem add_step (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w) {qx qy : Nat}
-    (hk : c.KeyIn pub qx qy) {t : Nat} (ht : t < c.K) {A : Point}
+    (hk : c.KeyIn pub w qx qy) {t : Nat} (ht : t < c.K) {A : Point}
     (hA : Rep c.C (E c pub w (2 * t + 1) "inf1") (c.val (E c pub w (2 * t + 1)) "x1") (c.val (E c pub w (2 * t + 1)) "y1") A)
     (hx1 : (c.num "x1").Ok (E c pub w (2 * t + 1))) (hy1 : (c.num "y1").Ok (E c pub w (2 * t + 1))) :
     Rep c.C (E c pub w (2 * t + 1) "inf3") (c.val (E c pub w (2 * t + 1)) "x3") (c.val (E c pub w (2 * t + 1)) "y3")
@@ -246,7 +248,7 @@ theorem waVal_dbl (j t : Nat) : c.waVal j (2 * t + 2) = 0 := by
 
 /-- An addition row adds its bit to the accumulators. -/
 theorem acc_add (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w) {qx qy : Nat}
-    (hk : c.KeyIn pub qx qy) {t : Nat} (ht : t < c.K) {V1 V2 : Nat}
+    (hk : c.KeyIn pub w qx qy) {t : Nat} (ht : t < c.K) {V1 V2 : Nat}
     (hd1 : 2 ^ (c.K - t) ∣ V1) (hd2 : 2 ^ (c.K - t) ∣ V2)
     (h1 : c.Acc (E c pub w (2 * t + 1)) "ua" V1) (h2 : c.Acc (E c pub w (2 * t + 1)) "ub" V2) :
     c.Acc (E c pub w (2 * t + 1)) "uan" (V1 + bn1 c pub w t * 2 ^ (c.K - 1 - t)) ∧
@@ -309,7 +311,7 @@ theorem shamir_succ_zero {C : Curve} {K : Nat} {g q gq : Point} {b1 b2 : Nat →
 
 /-- **The ladder.** -/
 theorem ladder (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w) {qx qy : Nat}
-    (hk : c.KeyIn pub qx qy) : ∀ t < c.K, LadderAt c pub w qx qy t := by
+    (hk : c.KeyIn pub w qx qy) : ∀ t < c.K, LadderAt c pub w qx qy t := by
   intro t
   induction t with
   | zero =>

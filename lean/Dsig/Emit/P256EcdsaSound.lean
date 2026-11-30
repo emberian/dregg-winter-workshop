@@ -135,7 +135,15 @@ theorem ecdsa_sound (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub
   have vqy := c.val_digits hwf hqy hqyK
   have hqxp : qx < c.C.p := by have := kf.rqx; have := kf.zqx0; omega
   have hqyp : qy < c.C.p := by have := kf.rqy; have := kf.zqy0; omega
-  have hk : c.KeyIn pub qx qy := ⟨hqxp, hqyp, hp.1⟩
+  have hk : c.KeyIn pub w qx qy := ⟨hqxp, hqyp, fun r hr => by
+    cases hkp : c.keyPull
+    · have hpe := hp.1 hkp r hr
+      have hsub : ∀ k ∈ c.ecPubCols, isPubCol c.ecTable k = true := hpre.pubEc
+      simp only [ECfg.ecPubCols, ECfg.ecQCols, hkp, Bool.false_eq_true, ↓reduceIte] at hsub
+      exact ⟨E_pub (w := w) hwf hpre (fun k hk => hsub k (List.mem_append_left _ hk)) hpe.1,
+        E_pub (w := w) hwf hpre (fun k hk => hsub k (List.mem_append_right _ hk)) hpe.2⟩
+    · obtain ⟨ex, ey⟩ := ec_key hwf hpre h hkp hr
+      exact ⟨ex.trans hqxK, ey.trans hqyK⟩⟩
   -- the ladder's result
   obtain ⟨hR, hA1, hA2⟩ := ladder hwf hpre h hk (c.K - 1) (by omega)
   have elast : 2 * (c.K - 1) + 1 = c.rows - 1 := by omega
@@ -336,7 +344,7 @@ theorem p256Ecdsa_sound (pub w : TableAssignment) (h : Sat p256EcdsaDescriptor p
     ecdsaP256Verify (qx, qy) e (p256EcdsaCfg.sigR pub w) (p256EcdsaCfg.sigS pub w) = true := by
   have hB : (2 : Nat) ^ 256 ≤ p256EcdsaCfg.cfg.B ^ p256EcdsaCfg.L := by decide +kernel
   exact ECfg.ecdsa_sound p256EcdsaCfg_wf p256EcdsaCfg_pre h qx qy e (by omega) (by omega) (by omega)
-    ⟨hpec, hpkey.1, hpkey.2, hpfin⟩
+    ⟨fun _ => hpec, hpkey.1, hpkey.2, hpfin⟩
 
 /-- Some signature verifies; see `p256Ecdsa_sound` for which. -/
 theorem p256Ecdsa_sound_exists (pub w : TableAssignment) (h : Sat p256EcdsaDescriptor pub w)
