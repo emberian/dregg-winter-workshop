@@ -349,6 +349,24 @@ def measure_sigma(t, train_ids, cs, lo, hi, T, device):
     return out
 
 
+@torch.no_grad()
+def window_kls(t, ids, cs, lo, hi, repl, T):
+    """KL(teacher || model) for every non-overlapping length-T window of `ids`, one value
+    per window. The mean over a few windows hides a tail; this does not."""
+    out = []
+    for j in range((len(ids) - 1) // T):
+        x = ids[j * T:(j + 1) * T][None].to(t.device)
+        tl = run(t, x, cs, lo, hi, None).log_softmax(-1)
+        sl = run(t, x, cs, lo, hi, repl).log_softmax(-1)
+        out.append((tl.exp() * (tl - sl)).sum(-1).mean().item())
+    return torch.tensor(out)
+
+
+def tail(k, ref):
+    return {"windows": len(k), "mean": k.mean().item(), "p99": k.quantile(0.99).item(), "max": k.max().item(),
+            "argmax_window": int(k.argmax()), "worse_than_skip": int((k > ref).sum()) if ref is not None else None}
+
+
 def rel_err(y, z):
     return ((y - z).pow(2).sum() / z.pow(2).sum()).item()
 
@@ -369,6 +387,8 @@ def main():
     ap.add_argument("--anneal", type=float, default=0.5, help="fraction of alignment steps over which RMSNorm/softmax are blended out")
     ap.add_argument("--eval-seqs", type=int, default=24)
     ap.add_argument("--sink-seqs", type=int, default=8)
+    ap.add_argument("--tail", action="store_true", help="per-window KL over every test window")
+    ap.add_argument("--save", default="", help="prefix for saving each variant's student weights")
     ap.add_argument("--train-chars", type=int, default=40_000_000)
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
     ap.add_argument("--out", default="distill_feasibility.json")
@@ -420,6 +440,10 @@ def main():
     for name, repl in (("teacher", None), ("skip", "skip")):
         res[name] = ev(repl)
         show(name, res[name])
+    skip_k = window_kls(t, test_ids, cs, lo, hi, "skip", args.T) if args.tail else None
+    if skip_k is not None:
+        res["skip"]["tail"] = tail(skip_k, None)
+        print("skip tail", res["skip"]["tail"], flush=True)
 
     gen = torch.Generator().manual_seed(1)
     for kind in args.kinds.split(","):
@@ -432,7 +456,7 @@ def main():
             params = list(repl.parameters())
         opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.0, betas=(0.9, 0.95))
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.steps, eta_min=args.lr / 30)
-        curve = []
+        curve, nonfinite = [], []
         it = batches(train_ids, args.B, args.T, gen)
         for step in range(args.steps):
             ids = next(it).to(dev)
@@ -458,6 +482,12 @@ def main():
                 loss = sum(losses) / k
                 per = [x.item() for x in losses]
             opt.zero_grad()
+            if not torch.isfinite(loss):
+                # recorded, never hidden: the count is printed and stored with the variant
+                nonfinite.append(step)
+                print(f"[{kind}] step {step} non-finite loss, step skipped (lam {lam:.2f})", flush=True)
+                sched.step()
+                continue
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
@@ -473,13 +503,14 @@ def main():
         r = ev(list(repl) if kind != "loop" else repl)
         show(f"{kind} after alignment", r)
         entry = {"align_curve": curve, "after_align": r, "align_s": time.time() - t1,
+                 "align_nonfinite_steps": nonfinite,
                  "params": sum(p.numel() for p in params)}
         # joint stage: the spliced students against the teacher's logits
         if args.kl_steps > 0:
             repl.train()
             opt = torch.optim.AdamW(params, lr=args.lr / 3, betas=(0.9, 0.95))
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.kl_steps, eta_min=args.lr / 100)
-            kcurve = []
+            kcurve, kl_nonfinite = [], []
             t2 = time.time()
             r = list(repl) if kind != "loop" else repl
             for step in range(args.kl_steps):
@@ -489,6 +520,11 @@ def main():
                 sl = run(t, ids, cs, lo, hi, r).log_softmax(-1)
                 loss = (tl.exp() * (tl - sl)).sum(-1).mean()
                 opt.zero_grad()
+                if not torch.isfinite(loss):
+                    kl_nonfinite.append(step)
+                    print(f"[{kind} kl] step {step} non-finite KL, step skipped", flush=True)
+                    sched.step()
+                    continue
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
                 opt.step()
@@ -499,7 +535,14 @@ def main():
             repl.eval()
             rk = ev(r)
             show(f"{kind} after KL", rk)
-            entry.update({"kl_curve": kcurve, "after_kl": rk, "kl_s": time.time() - t2})
+            entry.update({"kl_curve": kcurve, "after_kl": rk, "kl_s": time.time() - t2,
+                          "kl_nonfinite_steps": kl_nonfinite})
+        if args.tail:
+            r = list(repl) if kind != "loop" else repl
+            entry["tail"] = tail(window_kls(t, test_ids, cs, lo, hi, r, args.T), skip_k)
+            print(f"{kind} tail", entry["tail"], flush=True)
+        if args.save:
+            torch.save(repl.state_dict(), f"{args.save}_{kind}.pt")
         # dynamic range of the bilinear product and the block outputs, which sets the
         # fixed-point width a polynomial evaluation needs
         with torch.no_grad():
