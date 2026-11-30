@@ -53,9 +53,37 @@ def thAxs (axs : List Ax) (defs : List DefTag) : List (List Term × Term) :=
 def AxOk (s : Store) (a : Ax) : Prop :=
   tmImage s a.concl ∧ ∀ h, h ∈ a.hyps → tmImage s h
 
-def DefOk (s : Store) : DefTag → Prop
-  | .cdef _ rhs => tmImage s rhs ∧ CdefWF rhs
-  | .tdef _ _ _ vs pred _ _ _ => tmImage s pred ∧ TdefWF pred vs
+/-- What the checker establishes about a recorded definition. A type
+definition also carries its existence theorem, sound in the same sense:
+the witness is interned, the theorem's axioms and definitions are well
+formed, and `pred wit` is derivable from them. -/
+inductive DefOk (s : Store) : DefTag → Prop where
+  | cdef (n : OTName) (rhs : Term) : tmImage s rhs → CdefWF rhs → DefOk s (.cdef n rhs)
+  | tdef (n a r : OTName) (vs : List String) (pred wit : Term) (waxs : List Ax)
+      (wdefs : List DefTag) : tmImage s pred → TdefWF pred vs → tmImage s wit →
+      (∀ x, x ∈ waxs → AxOk s x) → (∀ d, d ∈ wdefs → DefOk s d) →
+      Deriv (thAxs waxs wdefs) [] (mkAppT (eraseTm pred) (eraseTm wit) (boolAt 0)) →
+      DefOk s (.tdef n a r vs pred wit waxs wdefs)
+
+theorem DefOk.cdef_inv {s : Store} {n : OTName} {rhs : Term} (h : DefOk s (.cdef n rhs)) :
+    tmImage s rhs ∧ CdefWF rhs := by
+  cases h with
+  | cdef _ _ h₁ h₂ => exact ⟨h₁, h₂⟩
+
+theorem DefOk.tdef_inv {s : Store} {n a r : OTName} {vs : List String} {pred wit : Term}
+    {waxs : List Ax} {wdefs : List DefTag} (h : DefOk s (.tdef n a r vs pred wit waxs wdefs)) :
+    tmImage s pred ∧ TdefWF pred vs ∧ tmImage s wit ∧ (∀ x, x ∈ waxs → AxOk s x) ∧
+      (∀ d, d ∈ wdefs → DefOk s d) ∧
+      Deriv (thAxs waxs wdefs) [] (mkAppT (eraseTm pred) (eraseTm wit) (boolAt 0)) := by
+  cases h with
+  | tdef _ _ _ _ _ _ _ _ h₁ h₂ h₃ h₄ h₅ h₆ => exact ⟨h₁, h₂, h₃, h₄, h₅, h₆⟩
+
+/-- The interned term a definition is about: a right-hand side or a predicate. -/
+theorem DefOk.image {s : Store} {d : DefTag} (h : DefOk s d) :
+    tmImage s (match d with | .cdef _ rhs => rhs | .tdef _ _ _ _ pred _ _ _ => pred) := by
+  cases h with
+  | cdef _ _ h₁ _ => exact h₁
+  | tdef _ _ _ _ _ _ _ _ h₁ _ _ _ _ _ => exact h₁
 
 structure ThmOk (s : Store) (th : Thm) : Prop where
   hyps : ∀ h, h ∈ th.hyps → tmImage s h
@@ -64,9 +92,12 @@ structure ThmOk (s : Store) (th : Thm) : Prop where
   defs : ∀ d, d ∈ th.defs → DefOk s d
   deriv : Deriv (thAxs th.axioms th.defs) (th.hyps.map eraseTm) (eraseTm th.concl)
 
-theorem DefOk.mono {s s' : Store} (h : Ext s s') : {d : DefTag} → DefOk s d → DefOk s' d
-  | .cdef _ _, hd => ⟨h.tm _ hd.1, hd.2⟩
-  | .tdef _ _ _ _ _ _ _ _, hd => ⟨h.tm _ hd.1, hd.2⟩
+theorem DefOk.mono {s s' : Store} (h : Ext s s') {d : DefTag} (hd : DefOk s d) : DefOk s' d := by
+  induction hd with
+  | cdef n rhs h₁ h₂ => exact .cdef n rhs (h.tm _ h₁) h₂
+  | tdef n a r vs pred wit waxs wdefs h₁ h₂ h₃ h₄ _ h₆ ih =>
+    exact .tdef n a r vs pred wit waxs wdefs (h.tm _ h₁) h₂ (h.tm _ h₃)
+      (fun x hx => ⟨h.tm _ (h₄ x hx).1, fun y hy => h.tm y ((h₄ x hx).2 y hy)⟩) ih h₆
 
 theorem ThmOk.mono {s s' : Store} {th : Thm} (h : Ext s s') (ht : ThmOk s th) : ThmOk s' th :=
   ⟨fun x hx => h.tm x (ht.hyps x hx), h.tm _ ht.concl,
@@ -257,10 +288,10 @@ theorem defEq_seqs {s : Store} (hs : StoreOk s) : {a b : DefTag} → DefOk s a �
     defEq a b = true → defSeqs a = defSeqs b
   | .cdef n r, .cdef n' r', ha, hb, h => by
     simp only [defEq, Bool.and_eq_true, beq_iff_eq] at h
-    rw [h.1, hs.inv.tmUniq r r' ha.1 hb.1 h.2]
+    rw [h.1, hs.inv.tmUniq r r' ha.cdef_inv.1 hb.cdef_inv.1 h.2]
   | .tdef n a r vs p _ _ _, .tdef n' a' r' vs' p' _ _ _, ha, hb, h => by
     simp only [defEq, Bool.and_eq_true, beq_iff_eq] at h
-    rw [h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, hs.inv.tmUniq p p' ha.1 hb.1 h.2]
+    rw [h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, hs.inv.tmUniq p p' ha.tdef_inv.1 hb.tdef_inv.1 h.2]
     rfl
   | .cdef _ _, .tdef _ _ _ _ _ _ _ _, _, _, h => by simp [defEq] at h
   | .tdef _ _ _ _ _ _ _ _, .cdef _ _, _, _, h => by simp [defEq] at h

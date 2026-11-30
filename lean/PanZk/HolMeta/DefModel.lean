@@ -296,6 +296,6 @@ theorem checkText_defModel {text : String} {r : Report} (h : checkText text = .o
   refine checkText_sat h hth (defModel B) (sat_append hax (sat_defs B ?_))
   intro d hd
   obtain ⟨n, rhs, rfl⟩ := hcd d hd
-  exact ⟨n, rhs, rfl, (hok.defs _ hd).2⟩
+  exact ⟨n, rhs, rfl, (hok.defs _ hd).cdef_inv.2⟩
 
 end PanZk.HolMeta
