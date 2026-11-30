@@ -26,12 +26,16 @@ pub enum Pinned {
     P256Modmul,
     /// `p256EcdsaDescriptor`.
     P256Ecdsa,
+    /// `p256EcdsaDescriptorA`: byte limbs, range pulls, Solinas fold.
+    P256EcdsaA,
     /// `mlDsa65DescriptorK` (Keccak-f inside, `Dsig.Emit.MlDsa.KeccakF`).
     MlDsa65Verify,
+    /// `mlDsa65ResidueDescriptor` (`w'_approx` by one eval check instead of the row machine).
+    MlDsa65Residue,
 }
 
 impl Pinned {
-    pub const ALL: [Pinned; 10] = [
+    pub const ALL: [Pinned; 12] = [
         Pinned::Sha256Compress,
         Pinned::Aes128GcmM2,
         Pinned::Aes128GcmM4,
@@ -41,7 +45,9 @@ impl Pinned {
         Pinned::Aes128GcmPtM7N4,
         Pinned::P256Modmul,
         Pinned::P256Ecdsa,
+        Pinned::P256EcdsaA,
         Pinned::MlDsa65Verify,
+        Pinned::MlDsa65Residue,
     ];
 
     pub fn name(self) -> &'static str {
@@ -55,7 +61,9 @@ impl Pinned {
             Pinned::Aes128GcmPtM7N4 => "aes128_gcm_pt_m7_n4",
             Pinned::P256Modmul => "p256_modmul",
             Pinned::P256Ecdsa => "p256_ecdsa",
+            Pinned::P256EcdsaA => "p256_ecdsa_a",
             Pinned::MlDsa65Verify => "mldsa65_verify",
+            Pinned::MlDsa65Residue => "mldsa65_residue",
         }
     }
 
@@ -98,9 +106,17 @@ impl Pinned {
                 include_bytes!("../descriptors/p256_ecdsa.dsig.cbor"),
                 "d65eabbd6eb6feb12c5964e1c88b37cf29f210344d8c84fe758537d4592ea247",
             ),
+            Pinned::P256EcdsaA => (
+                include_bytes!("../descriptors/p256_ecdsa_a.dsig.cbor"),
+                "4d5acf928c1c3a24c0cb256e7236498cddc736c392fb82fb55b60fb2ee4de665",
+            ),
             Pinned::MlDsa65Verify => (
                 include_bytes!("../descriptors/mldsa65_verify.dsig.cbor"),
                 "bcf66c3337b36d0a86454abbee9980c7daf850d9d745b47f06700911e4f7ad2e",
+            ),
+            Pinned::MlDsa65Residue => (
+                include_bytes!("../descriptors/mldsa65_residue.dsig.cbor"),
+                "4927e12a2cda20a3b81e3c61bc3c08c26440695d3c1d958cd2870e443ee197c7",
             ),
         }
     }

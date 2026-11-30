@@ -43,6 +43,42 @@ pub const UW: usize = 52;
 pub const OFF_L: u64 = 20;
 const KBITS: usize = 6;
 
+/// The column layout of one P-256 ECDSA descriptor, as `Dsig.Emit.P256.ECfg` emits it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// Bits per limb.
+    pub w: usize,
+    /// Limbs of a field element or scalar.
+    pub l: usize,
+    /// Limbs of the quotients of `fin` and `key`.
+    pub lq: usize,
+    /// Limbs of the quotients `q0 .. q3` of `ec`.
+    pub lqe: usize,
+    /// Limbs per carry group.
+    pub group: usize,
+    /// Bits of the small quotients `kx`, `ky`, `kf`.
+    pub kbits: usize,
+    /// Bits per limb of the scalar accumulators.
+    pub uw: usize,
+    /// `ec`'s numbers and carry digits are limbs pulled into the range table `rng`, not bits.
+    pub pull: bool,
+    /// `ec`'s product slots fold their high coefficients by the Solinas matrix of `p`.
+    pub fold: bool,
+}
+
+impl Layout {
+    /// Limbs of a scalar accumulator.
+    pub fn ul(&self) -> usize {
+        (self.w * self.l).div_ceil(self.uw)
+    }
+}
+
+/// `p256EcdsaCfg`: 13-bit limbs committed as bits.
+pub const LAYOUT: Layout = Layout { w: W, l: L, lq: LQ, lqe: LQ, group: GROUP, kbits: KBITS, uw: UW, pull: false, fold: false };
+
+/// `p256EcdsaCfgA`: byte limbs aligned with `p`, `ec` range-checked by pulls, products folded.
+pub const LAYOUT_A: Layout = Layout { w: 8, l: 32, lq: 33, lqe: 3, group: 4, kbits: 8, uw: 32, pull: true, fold: true };
+
 /// Unsigned integers of any size, little-endian 32-bit words, no trailing zero word.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Big(Vec<u32>);
@@ -187,6 +223,76 @@ fn subm(a: &U256, b: &U256, m: &U256) -> U256 {
     if borrow { d.adc(m).0 } else { d }
 }
 
+/// Limb coefficients of a number: `n` digits of base `2^w`.
+fn coeffs(v: &Big, w: usize, n: usize) -> Vec<u64> {
+    (0..n).map(|i| v.window(w * i, w)).collect()
+}
+
+/// Product of limb polynomials (convolution, no carrying).
+fn pmul(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut out = vec![0u64; a.len() + b.len() - 1];
+    for (i, &x) in a.iter().enumerate() {
+        for (j, &y) in b.iter().enumerate() {
+            out[i + j] += x * y;
+        }
+    }
+    out
+}
+
+fn padd(a: &[u64], b: &[u64]) -> Vec<u64> {
+    (0..a.len().max(b.len())).map(|i| a.get(i).copied().unwrap_or(0) + b.get(i).copied().unwrap_or(0)).collect()
+}
+
+fn pscale(k: u64, a: &[u64]) -> Vec<u64> {
+    a.iter().map(|x| k * x).collect()
+}
+
+/// `Σ a_i 2^(w i)`.
+fn pval(a: &[u64], w: usize) -> Big {
+    a.iter().enumerate().fold(Big::zero(), |acc, (i, &c)| acc.add(&Big::from_u64(c).mul(&Big::pow2(w * i))))
+}
+
+/// `Dsig.Emit.P256.solinasCols`: column `k < 2l` of the fold of a product's coefficients
+/// modulo P-256's `p` in base `t = 2^w` (`w | 32`), signed. Below `l` the identity; above, `t^k`
+/// reduced by `t^l = 1 - t^(96/w) - t^(192/w) + t^(224/w)`.
+fn solinas_cols(w: usize, l: usize) -> Vec<Vec<i64>> {
+    let mut red = vec![0i64; l];
+    red[0] += 1;
+    red[96 / w] -= 1;
+    red[192 / w] -= 1;
+    red[224 / w] += 1;
+    let mut cols: Vec<Vec<i64>> = (0..l).map(|k| (0..l).map(|i| (i == k) as i64).collect()).collect();
+    let mut v = red.clone();
+    for _ in 0..l {
+        cols.push(v.clone());
+        let top = v[l - 1];
+        let mut next = vec![0i64; l];
+        next[1..].copy_from_slice(&v[..l - 1]);
+        for i in 0..l {
+            next[i] += top * red[i];
+        }
+        v = next;
+    }
+    cols
+}
+
+/// The values of the positive and negative parts of the fold of `a` by `cols`.
+fn fold_vals(cols: &[Vec<i64>], a: &[u64], w: usize) -> (Big, Big) {
+    let l = cols[0].len();
+    let (mut pos, mut neg) = (vec![0u64; l], vec![0u64; l]);
+    for (k, &x) in a.iter().enumerate() {
+        for i in 0..l {
+            let m = cols[k][i];
+            if m > 0 {
+                pos[i] += x * m as u64;
+            } else {
+                neg[i] += x * (-m) as u64;
+            }
+        }
+    }
+    (pval(&pos, w), pval(&neg, w))
+}
+
 /// `(inf, x, y)`; the coordinates of an infinite point are carried along but mean nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pt {
@@ -260,15 +366,21 @@ pub struct Fill {
     rows: usize,
     index: HashMap<String, usize>,
     cols: Vec<Vec<Fp>>,
+    /// Bits per limb.
+    w: usize,
+    /// Bits per carry digit (`1`: bit columns).
+    dig: usize,
+    /// Numbers carry bit columns `<nm>_b*` beside their limbs.
+    bits: bool,
 }
 
 impl Fill {
-    fn new(desc: &PiopDescriptor, name: &str) -> Fill {
+    fn new(desc: &PiopDescriptor, name: &str, w: usize, dig: usize, bits: bool) -> Fill {
         let (table, t) = desc.table(name).expect("table");
         let rows = t.rows();
         let index = t.columns().iter().enumerate().map(|(i, c)| (c.name().to_string(), i)).collect();
         let cols = (0..t.columns().len()).map(|c| t.preprocessed_values(c).unwrap_or_else(|| vec![Fp::ZERO; rows])).collect();
-        Fill { table, rows, index, cols }
+        Fill { table, rows, index, cols, w, dig, bits }
     }
 
     pub fn rows(&self) -> usize {
@@ -298,26 +410,30 @@ impl Fill {
 
     /// The limb columns `<nm>_l*` of `v`.
     pub fn set_limbs(&mut self, nm: &str, row: usize, v: &Big, limbs: usize) {
-        assert!(v.bits() <= W * limbs, "{nm} does not fit {limbs} limbs");
+        let w = self.w;
+        assert!(v.bits() <= w * limbs, "{nm} does not fit {limbs} limbs");
         for i in 0..limbs {
-            self.set_u64(&format!("{nm}_l{i}"), row, v.window(W * i, W));
+            self.set_u64(&format!("{nm}_l{i}"), row, v.window(w * i, w));
         }
     }
 
-    /// The limb columns and the bit columns `<nm>_b*` of `v`.
+    /// The limb columns of `v` and, in a table whose numbers are bits, the bit columns `<nm>_b*`.
     pub fn set_num(&mut self, nm: &str, row: usize, v: &Big, limbs: usize, bits: usize) {
         assert!(v.bits() <= bits, "{nm} does not fit {bits} bits");
         self.set_limbs(nm, row, v, limbs);
-        for j in 0..bits {
-            self.set_u64(&format!("{nm}_b{j}"), row, v.bit(j) as u64);
+        if self.bits {
+            for j in 0..bits {
+                self.set_u64(&format!("{nm}_b{j}"), row, v.bit(j) as u64);
+            }
         }
     }
 
-    /// Set the carry bits `<slot>_c<k>_*` of every slot of this table on every row, from the
+    /// Set the carry digits `<slot>_c<k>_*` of every slot of this table on every row, from the
     /// descriptor's gates `<slot>_g<k>`. Returns whether every slot closes: each carry is an
     /// integer in range and the last equation of each slot holds.
-    pub fn solve_carries(&mut self, desc: &PiopDescriptor) -> bool {
-        let b3 = 1u64 << (W * GROUP);
+    pub fn solve_carries(&mut self, desc: &PiopDescriptor, group: usize) -> bool {
+        let b3 = 1u64 << (self.w * group);
+        let dig = self.dig;
         let mut ok = true;
         for g in desc.poly_gates().iter().filter(|g| g.table() == self.table) {
             let Some((slot, k)) = g.name().rsplit_once("_g").and_then(|(s, k)| Some((s, k.parse::<usize>().ok()?))) else {
@@ -334,9 +450,9 @@ impl Fill {
                     continue;
                 }
                 let carry = v / b3;
-                ok &= v % b3 == 0 && carry >> bit_cols.len() == 0;
+                ok &= v % b3 == 0 && carry >> (dig * bit_cols.len()) == 0;
                 for (j, &c) in bit_cols.iter().enumerate() {
-                    self.cols[c][row] = Fp::new((carry >> j) & 1);
+                    self.cols[c][row] = Fp::new((carry >> (dig * j)) & ((1 << dig) - 1));
                 }
             }
         }
@@ -358,6 +474,25 @@ impl Fill {
             .filter(|g| (0..self.rows).any(|row| g.expr().eval(|c| self.cols[c][row]) != Fp::ZERO))
             .map(|g| g.name().to_string())
             .collect()
+    }
+
+    /// The multiplicity columns `m_<k>` of a range table: how often each value `v` (row `v`)
+    /// occurs in column `k` of `src`. Returns whether every value is below the table's rows.
+    fn count_range(&mut self, src: &Fill) -> bool {
+        let mut ok = true;
+        let names: Vec<(String, usize)> = self.index.iter().filter_map(|(n, &i)| n.strip_prefix("m_").map(|k| (k.to_string(), i))).collect();
+        for (k, i) in names {
+            let mut counts = vec![0u64; self.rows];
+            for row in 0..src.rows {
+                let v = src.get(&k, row).value() as usize;
+                match counts.get_mut(v) {
+                    Some(c) => *c += 1,
+                    None => ok = false,
+                }
+            }
+            self.cols[i] = counts.into_iter().map(Fp::new).collect();
+        }
+        ok
     }
 
     fn fill_witness(&self, desc: &PiopDescriptor, wit: &mut Witness<'_>) {
@@ -406,24 +541,36 @@ impl Choices {
     }
 }
 
-/// A full assignment of the three tables.
+/// A full assignment of the tables.
 #[derive(Clone, Debug)]
 pub struct Assignment {
     pub ec: Fill,
     pub fin: Fill,
     pub key: Fill,
-    /// Every quotient the builder computed was an exact division, every carry fit its bits, row
-    /// `0` produced `gq` and the ladder ended at a finite point. For honest choices the gates then
-    /// hold; mutated choices (`g1`, `blank`) can close and still violate gates, which
-    /// [`EcdsaCircuit::violations`] lists.
+    /// The range table, when `ec` is range-checked by pulls ([`Layout::pull`]).
+    pub rng: Option<Fill>,
+    /// Every quotient the builder computed was an exact division, every carry fit its digits,
+    /// every range-checked value was in range, row `0` produced `gq` and the ladder ended at a
+    /// finite point. For honest choices the gates then hold; mutated choices (`g1`, `blank`) can
+    /// close and still violate gates, which [`EcdsaCircuit::violations`] lists.
     pub closes: bool,
     /// The accumulator after the last row.
     pub result: Pt,
 }
 
-/// The pinned ECDSA descriptor.
+impl Assignment {
+    fn gated(&self) -> [(&'static str, &Fill); 3] {
+        [("ec", &self.ec), ("fin", &self.fin), ("key", &self.key)]
+    }
+}
+
+/// A pinned ECDSA descriptor with its layout.
 pub struct EcdsaCircuit {
     desc: PiopDescriptor,
+    lay: Layout,
+    /// Columns of the Solinas fold ([`Layout::fold`]).
+    fold: Vec<Vec<i64>>,
+    protocol: &'static [u8],
 }
 
 /// `(num + off * m - sub) / m`, with whether it is a natural number.
@@ -445,20 +592,38 @@ fn slack(x: &Big, m: &Big) -> (Big, bool) {
     }
 }
 
+/// Transcript label of variant A (`p256_ecdsa_a`).
+pub const PROTOCOL_A: &[u8] = b"dsig-realcrypto/p256-ecdsa-a";
+
 impl EcdsaCircuit {
+    /// `p256_ecdsa`: 13-bit limbs committed as bits.
     pub fn get() -> &'static Self {
         static CIRCUIT: OnceLock<EcdsaCircuit> = OnceLock::new();
-        CIRCUIT.get_or_init(|| {
-            let desc = Pinned::P256Ecdsa.load();
-            let (_, ec) = desc.table("ec").expect("ec table");
-            assert_eq!(ec.rows(), 2 * K, "two rows per scalar bit");
-            assert!(ec.column(&format!("lam_b{}", W * L - 1)).is_some() && ec.column(&format!("q3_l{}", LQ - 1)).is_some());
-            Self { desc }
-        })
+        CIRCUIT.get_or_init(|| Self::new(Pinned::P256Ecdsa.load(), LAYOUT, PROTOCOL))
+    }
+
+    /// `p256_ecdsa_a`: byte limbs, range pulls, Solinas fold.
+    pub fn get_a() -> &'static Self {
+        static CIRCUIT: OnceLock<EcdsaCircuit> = OnceLock::new();
+        CIRCUIT.get_or_init(|| Self::new(Pinned::P256EcdsaA.load(), LAYOUT_A, PROTOCOL_A))
+    }
+
+    fn new(desc: PiopDescriptor, lay: Layout, protocol: &'static [u8]) -> Self {
+        let (_, ec) = desc.table("ec").expect("ec table");
+        assert_eq!(ec.rows(), 2 * K, "two rows per scalar bit");
+        assert!(ec.column(&format!("lam_l{}", lay.l - 1)).is_some() && ec.column(&format!("q3_l{}", lay.lqe - 1)).is_some());
+        assert_eq!(ec.column(&format!("lam_b{}", lay.w * lay.l - 1)).is_some(), !lay.pull, "ec numbers are bits iff not pulled");
+        assert_eq!(desc.table("rng").is_some(), lay.pull);
+        let fold = if lay.fold { solinas_cols(lay.w, lay.l) } else { Vec::new() };
+        Self { desc, lay, fold, protocol }
     }
 
     pub fn descriptor(&self) -> &PiopDescriptor {
         &self.desc
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.lay
     }
 
     /// Committed cells: committed columns times rows, summed over the tables.
@@ -466,77 +631,108 @@ impl EcdsaCircuit {
         self.desc.tables().iter().map(|t| t.rows() * t.columns().iter().filter(|c| c.kind() == ColumnKind::Committed).count()).sum()
     }
 
+    fn fill(&self, name: &str) -> Fill {
+        let lay = &self.lay;
+        match name {
+            "ec" => Fill::new(&self.desc, name, lay.w, if lay.pull { lay.w } else { 1 }, !lay.pull),
+            _ => Fill::new(&self.desc, name, lay.w, 1, true),
+        }
+    }
+
+    /// `lhs ≡ rhs (mod p)` as `ECfg.modSlot` checks it: the quotient of the folded (or plain)
+    /// sides, offset by `offQE`.
+    fn mod_quotient(&self, lhs: &[u64], rhs: &[u64], ok: &mut bool) -> Big {
+        let lay = &self.lay;
+        let off = Big::pow2(lay.w * lay.lqe - 1);
+        let (num, sub) = if lay.fold {
+            let (lp, ln) = fold_vals(&self.fold, lhs, lay.w);
+            let (rp, rn) = fold_vals(&self.fold, rhs, lay.w);
+            (lp.add(&rn), ln.add(&rp))
+        } else {
+            (pval(lhs, lay.w), pval(rhs, lay.w))
+        };
+        let (q, exact) = quotient(&num, &sub, &off, &big(&P));
+        *ok &= exact;
+        q
+    }
+
     /// Fill row `row` with `P1 + P2`; with `lift` the output abscissa is written as `x3 + p`.
     fn ec_row(&self, f: &mut Fill, row: usize, p1: &Pt, p2: &Pt, lift: bool, ok: &mut bool) -> Pt {
-        let (pb, nb, qb) = (big(&P), W * L, W * LQ);
-        let off_q = Big::pow2(qb - 1);
+        let lay = &self.lay;
+        let (l, w) = (lay.l, lay.w);
+        let (pb, nb, qb) = (big(&P), w * l, w * lay.lqe);
         let st = point_add(p1, p2);
-        f.set_limbs("x1", row, &big(&p1.x), L);
-        f.set_limbs("y1", row, &big(&p1.y), L);
-        f.set_limbs("x2", row, &big(&p2.x), L);
-        f.set_limbs("y2", row, &big(&p2.y), L);
+        f.set_limbs("x1", row, &big(&p1.x), l);
+        f.set_limbs("y1", row, &big(&p1.y), l);
+        f.set_limbs("x2", row, &big(&p2.x), l);
+        f.set_limbs("y2", row, &big(&p2.y), l);
         f.set_u64("inf1", row, p1.inf as u64);
         f.set_u64("inf2", row, p2.inf as u64);
         f.set_u64("inf3", row, st.out.inf as u64);
         for (name, case) in [("fa", Case::A), ("fb", Case::B), ("fc", Case::C), ("fd", Case::D), ("fe", Case::E)] {
             f.set_u64(name, row, (st.case == case) as u64);
         }
-        let (x1, y1, x2, y2) = (big(&p1.x), big(&p1.y), big(&p2.x), big(&p2.y));
-        let (lam, inv, y3) = (big(&st.lam), big(&st.inv), big(&st.out.y));
         let x3 = if lift { big(&st.out.x).add(&pb) } else { big(&st.out.x) };
-        f.set_num("lam", row, &lam, L, nb);
-        f.set_num("inv", row, &inv, L, nb);
-        f.set_num("x3", row, &x3, L, nb);
-        f.set_num("y3", row, &y3, L, nb);
-        let (one, two, three) = (Big::from_u64(1), Big::from_u64(2), Big::from_u64(3));
-        let zero = Big::zero();
-        // (left side, right side without the quotient) of s0 .. s3.
-        let sides: [(Big, Big); 4] = match st.case {
+        let (lam, inv, y3) = (big(&st.lam), big(&st.inv), big(&st.out.y));
+        f.set_num("lam", row, &lam, l, nb);
+        f.set_num("inv", row, &inv, l, nb);
+        f.set_num("x3", row, &x3, l, nb);
+        f.set_num("y3", row, &y3, l, nb);
+        let c = |v: &Big| coeffs(v, w, l);
+        let (x1, y1, x2, y2) = (c(&big(&p1.x)), c(&big(&p1.y)), c(&big(&p2.x)), c(&big(&p2.y)));
+        let (lam, inv, x3c, y3c) = (c(&lam), c(&inv), c(&x3), c(&y3));
+        let a = c(&pb.checked_sub(&Big::from_u64(3)).expect("p > 3"));
+        let one = vec![1u64];
+        let s2 = (pmul(&lam, &lam), padd(&padd(&x1, &x2), &x3c));
+        let s3 = (pmul(&lam, &x1), padd(&padd(&pmul(&lam, &x3c), &y1), &y3c));
+        // (left side, right side without the quotient) of s0 .. s3: `ECfg.s0L` .. `ECfg.s3R`.
+        let sides: [(Vec<u64>, Vec<u64>); 4] = match st.case {
             Case::E => [
-                (inv.mul(&x2), inv.mul(&x1).add(&one)),
-                (lam.mul(&x2).add(&y1), lam.mul(&x1).add(&y2)),
-                (lam.mul(&lam), x1.add(&x2).add(&x3)),
-                (lam.mul(&x1), lam.mul(&x3).add(&y1).add(&y3)),
+                (pmul(&inv, &x2), padd(&pmul(&inv, &x1), &one)),
+                (padd(&pmul(&lam, &x2), &y1), padd(&pmul(&lam, &x1), &y2)),
+                s2,
+                s3,
             ],
             Case::D => [
-                (two.mul(&inv).mul(&y1), one.clone()),
-                (two.mul(&lam).mul(&y1), three.mul(&x1).mul(&x1).add(&pb.checked_sub(&three).expect("p > 3"))),
-                (lam.mul(&lam), x1.add(&x2).add(&x3)),
-                (lam.mul(&x1), lam.mul(&x3).add(&y1).add(&y3)),
+                (pscale(2, &pmul(&inv, &y1)), one.clone()),
+                (pscale(2, &pmul(&lam, &y1)), padd(&pscale(3, &pmul(&x1, &x1)), &a)),
+                s2,
+                s3,
             ],
-            _ => core::array::from_fn(|_| (zero.clone(), zero.clone())),
+            _ => core::array::from_fn(|_| (vec![0], vec![0])),
         };
         for (i, (lhs, rhs)) in sides.iter().enumerate() {
-            let (q, exact) = quotient(lhs, rhs, &off_q, &pb);
-            *ok &= exact;
-            f.set_num(&format!("q{i}"), row, &q, LQ, qb);
+            let q = self.mod_quotient(lhs, rhs, ok);
+            f.set_num(&format!("q{i}"), row, &q, lay.lqe, qb);
         }
         let ky = match st.case {
-            Case::C => OFF_L + (!y1.add(&y2).is_zero()) as u64,
+            Case::C => OFF_L + (!big(&p1.y).add(&big(&p2.y)).is_zero()) as u64,
             _ => OFF_L,
         };
-        f.set_num("kx", row, &Big::from_u64(OFF_L), 1, KBITS);
-        f.set_num("ky", row, &Big::from_u64(ky), 1, KBITS);
+        f.set_num("kx", row, &Big::from_u64(OFF_L), 1, lay.kbits);
+        f.set_num("ky", row, &Big::from_u64(ky), 1, lay.kbits);
         st.out
     }
 
     /// The assignment for statement `(q, e)` and the prover's `ch`, with the equations that have no
     /// solution left unsatisfied (then `closes` is false). Whether every gate holds is
-    /// [`EcdsaCircuit::violations`]; the buses are checked only by the verifier.
+    /// [`EcdsaCircuit::violations`]; the buses and pulls are checked only by the verifier.
     pub fn assign(&self, q: &Pt, e: &U256, ch: &Choices) -> Assignment {
+        let lay = self.lay;
+        let (l, w, ul) = (lay.l, lay.w, lay.ul());
         let mut ok = true;
-        let (pb, nbig, nb, qb) = (big(&P), big(&N), W * L, W * LQ);
+        let (pb, nbig, nb, qb) = (big(&P), big(&N), w * l, w * lay.lq);
         let g = Pt::affine(GX, GY);
-        let mut ec = Fill::new(&self.desc, "ec");
+        let mut ec = self.fill("ec");
         let rows = ec.rows();
         for row in 0..rows {
-            ec.set_limbs("qx", row, &big(&q.x), L);
-            ec.set_limbs("qy", row, &big(&q.y), L);
+            ec.set_limbs("qx", row, &big(&q.x), l);
+            ec.set_limbs("qy", row, &big(&q.y), l);
         }
         let gq = self.ec_row(&mut ec, 0, &ch.g1, q, false, &mut ok);
         ec.set_u64("gqm", 0, K as u64);
         let mut acc = Pt::O;
-        let (mut ua, mut ub) = ([0u64; 5], [0u64; 5]);
+        let (mut ua, mut ub) = (vec![0u64; ul], vec![0u64; ul]);
         for row in 1..rows {
             let bit = K - 1 - (row - 1) / 2;
             let (b1, b2) = (row % 2 == 1 && ch.u1.bit(bit), row % 2 == 1 && ch.u2.bit(bit));
@@ -559,18 +755,18 @@ impl EcdsaCircuit {
                     (true, true) => ch.gq,
                 }
             };
-            ec.set_limbs("gqx", row, &big(&ch.gq.x), L);
-            ec.set_limbs("gqy", row, &big(&ch.gq.y), L);
+            ec.set_limbs("gqx", row, &big(&ch.gq.x), l);
+            ec.set_limbs("gqy", row, &big(&ch.gq.y), l);
             ec.set_u64("gqinf", row, ch.gq.inf as u64);
-            for j in 0..5 {
+            for j in 0..ul {
                 ec.set_u64(&format!("ua{j}"), row, ua[j]);
                 ec.set_u64(&format!("ub{j}"), row, ub[j]);
             }
             if row % 2 == 1 {
-                ua[bit / UW] |= (b1 as u64) << (bit % UW);
-                ub[bit / UW] |= (b2 as u64) << (bit % UW);
+                ua[bit / lay.uw] |= (b1 as u64) << (bit % lay.uw);
+                ub[bit / lay.uw] |= (b2 as u64) << (bit % lay.uw);
             }
-            for j in 0..5 {
+            for j in 0..ul {
                 ec.set_u64(&format!("uan{j}"), row, ua[j]);
                 ec.set_u64(&format!("ubn{j}"), row, ub[j]);
             }
@@ -578,105 +774,117 @@ impl EcdsaCircuit {
         }
         ok &= gq == ch.gq && !acc.inf;
 
-        let mut fin = Fill::new(&self.desc, "fin");
-        let mut key = Fill::new(&self.desc, "key");
+        let mut fin = self.fill("fin");
+        let mut key = self.fill("key");
         let xcb = if ch.lift { big(&acc.x).add(&pb) } else { big(&acc.x) };
         let (sb, wb, u1b, u2b, eb) = (big(&ch.s), big(&ch.w), big(&ch.u1), big(&ch.u2), big(e));
         let (qxb, qyb) = (big(&q.x), big(&q.y));
         let zero = Big::zero();
         let one = Big::from_u64(1);
         let t = big(&mulm(&q.x, &q.x, &P));
-        let nz_limb = |v: &Big, m: &Big| (0..L).find(|&i| v.window(W * i, W) != m.window(W * i, W));
+        let nz_limb = |v: &Big, m: &Big| (0..l).find(|&i| v.window(w * i, w) != m.window(w * i, w));
         for row in 0..2 {
-            fin.set_limbs("e", row, &eb, L);
-            fin.set_num("s", row, &sb, L, nb);
-            fin.set_num("w", row, &wb, L, nb);
-            fin.set_num("u1", row, &u1b, L, nb);
-            fin.set_num("u2", row, &u2b, L, nb);
-            fin.set_limbs("xr", row, &xcb, L);
-            fin.set_limbs("yr", row, &big(&acc.y), L);
-            fin.set_limbs("xc", row, &xcb, L);
-            fin.set_num("kf", row, &zero, 1, KBITS);
+            fin.set_limbs("e", row, &eb, l);
+            fin.set_num("s", row, &sb, l, nb);
+            fin.set_num("w", row, &wb, l, nb);
+            fin.set_num("u1", row, &u1b, l, nb);
+            fin.set_num("u2", row, &u2b, l, nb);
+            fin.set_limbs("xr", row, &xcb, l);
+            fin.set_limbs("yr", row, &big(&acc.y), l);
+            fin.set_limbs("xc", row, &xcb, l);
+            fin.set_num("kf", row, &zero, 1, lay.kbits);
             for (name, lhs, rhs) in [("qa", sb.mul(&wb), one.clone()), ("qb", eb.mul(&wb), u1b.clone()), ("qc", xcb.mul(&wb), u2b.clone())] {
                 let (qv, exact) = quotient(&lhs, &rhs, &zero, &nbig);
                 ok &= exact;
-                fin.set_num(name, row, &qv, LQ, qb);
+                fin.set_num(name, row, &qv, lay.lq, qb);
             }
             for (name, v) in [("zu1", &u1b), ("zu2", &u2b)] {
                 let (z, exact) = slack(v, &nbig);
                 ok &= exact;
-                fin.set_num(name, row, &z, L, nb);
+                fin.set_num(name, row, &z, l, nb);
             }
 
-            key.set_limbs("qx", row, &qxb, L);
-            key.set_limbs("qy", row, &qyb, L);
-            key.set_num("xc", row, &xcb, L, nb);
-            key.set_num("t", row, &t, L, nb);
+            key.set_limbs("qx", row, &qxb, l);
+            key.set_limbs("qy", row, &qyb, l);
+            key.set_num("xc", row, &xcb, l, nb);
+            key.set_num("t", row, &t, l, nb);
             for (name, v) in [("zxc", &xcb), ("zqx", &qxb), ("zqy", &qyb)] {
                 let (z, exact) = slack(v, &pb);
                 ok &= exact;
-                key.set_num(name, row, &z, L, nb);
+                key.set_num(name, row, &z, l, nb);
             }
             let (qd, exact) = quotient(&qxb.mul(&qxb), &t, &zero, &pb);
             ok &= exact;
-            key.set_num("qd", row, &qd, LQ, qb);
+            key.set_num("qd", row, &qd, lay.lq, qb);
             let a = pb.checked_sub(&Big::from_u64(3)).expect("p > 3");
             let rhs = t.mul(&qxb).add(&a.mul(&qxb)).add(&big(&CURVE_B));
             let (qe, exact) = quotient(&qyb.mul(&qyb), &rhs, &Big::pow2(qb - 1), &pb);
             ok &= exact;
-            key.set_num("qe", row, &qe, LQ, qb);
+            key.set_num("qe", row, &qe, lay.lq, qb);
             for (wit, m) in [("nz", &zero), ("nn", &nbig)] {
                 match nz_limb(&xcb, m) {
                     Some(i) => {
-                        let d = Fp::new(xcb.window(W * i, W)) - Fp::new(m.window(W * i, W));
+                        let d = Fp::new(xcb.window(w * i, w)) - Fp::new(m.window(w * i, w));
                         key.set(&format!("{wit}_l{i}"), row, d.inverse());
                     }
                     None => ok = false,
                 }
             }
         }
-        ok &= ec.solve_carries(&self.desc);
-        ok &= fin.solve_carries(&self.desc);
-        ok &= key.solve_carries(&self.desc);
-        Assignment { ec, fin, key, closes: ok, result: acc }
+        ok &= ec.solve_carries(&self.desc, lay.group);
+        ok &= fin.solve_carries(&self.desc, lay.group);
+        ok &= key.solve_carries(&self.desc, lay.group);
+        let rng = lay.pull.then(|| {
+            let mut r = self.fill("rng");
+            ok &= r.count_range(&ec);
+            r
+        });
+        Assignment { ec, fin, key, rng, closes: ok, result: acc }
     }
 
-    /// The first violated gate of `a`, as `(table, gate, row)`. Buses are not checked here.
+    /// Recount the range table of `a` after its `ec` columns were edited; returns whether every
+    /// range-checked value is in range (always true without pulls).
+    pub fn recount_range(&self, a: &mut Assignment) -> bool {
+        match a.rng.as_mut() {
+            Some(r) => r.count_range(&a.ec),
+            None => true,
+        }
+    }
+
+    /// The first violated gate of `a`, as `(table, gate, row)`. Buses and pulls are not checked here.
     pub fn first_violation(&self, a: &Assignment) -> Option<(&'static str, String, usize)> {
-        [("ec", &a.ec), ("fin", &a.fin), ("key", &a.key)]
-            .into_iter()
-            .find_map(|(t, f)| f.first_violation(&self.desc).map(|(g, row)| (t, g, row)))
+        a.gated().into_iter().find_map(|(t, f)| f.first_violation(&self.desc).map(|(g, row)| (t, g, row)))
     }
 
     /// The signature `a` carries, read from its cells as the Lean soundness theorem reads it
     /// (`ECfg.sigR`, `ECfg.sigS`): `r` is the limbs of `xc` on `key` row `0`, and `s` the limbs
     /// of `s` on `fin` row `0`, each reduced mod `n`.
     pub fn signature(&self, a: &Assignment) -> (U256, U256) {
+        let (l, w) = (self.lay.l, self.lay.w);
         let read = |f: &Fill, nm: &str| {
-            (0..L).rev().fold(Big::zero(), |acc, i| acc.mul(&Big::pow2(W)).add(&Big::from_u64(f.get(&format!("{nm}_l{i}"), 0).value())))
+            (0..l).rev().fold(Big::zero(), |acc, i| acc.mul(&Big::pow2(w)).add(&Big::from_u64(f.get(&format!("{nm}_l{i}"), 0).value())))
         };
         let n = big(&N);
         (read(&a.key, "xc").divrem(&n).1.to_u256(), read(&a.fin, "s").divrem(&n).1.to_u256())
     }
 
-    /// Every violated gate of `a`, as `(table, gate)`. Buses are not checked here.
+    /// Every violated gate of `a`, as `(table, gate)`. Buses and pulls are not checked here.
     pub fn violations(&self, a: &Assignment) -> Vec<(&'static str, String)> {
-        [("ec", &a.ec), ("fin", &a.fin), ("key", &a.key)]
-            .into_iter()
-            .flat_map(|(t, f)| f.violations(&self.desc).into_iter().map(move |g| (t, g)))
-            .collect()
+        a.gated().into_iter().flat_map(|(t, f)| f.violations(&self.desc).into_iter().map(move |g| (t, g))).collect()
     }
 
     /// Recompute every carry of `a` after its columns were edited, and return whether every carry
-    /// fits. `closes` keeps what the builder found.
+    /// fits. `closes` keeps what the builder found. The range table is not recounted
+    /// ([`EcdsaCircuit::recount_range`]).
     pub fn resolve_carries(&self, a: &mut Assignment) -> bool {
-        let fits = [&mut a.ec, &mut a.fin, &mut a.key].map(|f| f.solve_carries(&self.desc));
+        let g = self.lay.group;
+        let fits = [&mut a.ec, &mut a.fin, &mut a.key].map(|f| f.solve_carries(&self.desc, g));
         fits.iter().all(|&c| c)
     }
 
     pub fn witness(&self, a: &Assignment) -> Witness<'_> {
         let mut wit = Witness::new(&self.desc);
-        for f in [&a.ec, &a.fin, &a.key] {
+        for f in [&a.ec, &a.fin, &a.key].into_iter().chain(a.rng.as_ref()) {
             f.fill_witness(&self.desc, &mut wit);
         }
         wit
@@ -684,18 +892,19 @@ impl EcdsaCircuit {
 
     /// The statement `(q, e)` as the verifier's public columns.
     pub fn public_inputs(&self, qx: &U256, qy: &U256, e: &U256) -> PublicInputs<'_> {
+        let l = self.lay.l;
         let mut p = PublicInputs::new(&self.desc);
-        let mut ec = Fill::new(&self.desc, "ec");
-        let mut fin = Fill::new(&self.desc, "fin");
-        let mut key = Fill::new(&self.desc, "key");
+        let mut ec = self.fill("ec");
+        let mut fin = self.fill("fin");
+        let mut key = self.fill("key");
         for row in 0..ec.rows() {
-            ec.set_limbs("qx", row, &big(qx), L);
-            ec.set_limbs("qy", row, &big(qy), L);
+            ec.set_limbs("qx", row, &big(qx), l);
+            ec.set_limbs("qy", row, &big(qy), l);
         }
         for row in 0..2 {
-            fin.set_limbs("e", row, &big(e), L);
-            key.set_limbs("qx", row, &big(qx), L);
-            key.set_limbs("qy", row, &big(qy), L);
+            fin.set_limbs("e", row, &big(e), l);
+            key.set_limbs("qx", row, &big(qx), l);
+            key.set_limbs("qy", row, &big(qy), l);
         }
         for f in [&ec, &fin, &key] {
             f.fill_public(&self.desc, &mut p);
@@ -705,13 +914,24 @@ impl EcdsaCircuit {
 
     /// Prove an arbitrary (possibly dishonest) assignment.
     pub fn prove_assignment(&self, a: &Assignment, rng: &mut XofRng) -> ZkPiopProof {
-        let (proof, keccak) = prove_zk(&self.witness(a), rng, &mut Transcript::new(PROTOCOL)).expect("complete witness");
+        let (proof, keccak) = prove_zk(&self.witness(a), rng, &mut Transcript::new(self.protocol)).expect("complete witness");
         debug_assert!(keccak.is_empty());
         proof
     }
 
     pub fn verify(&self, qx: &U256, qy: &U256, e: &U256, proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
-        verify_zk_closed(&self.public_inputs(qx, qy, e), proof, &mut Transcript::new(PROTOCOL))
+        verify_zk_closed(&self.public_inputs(qx, qy, e), proof, &mut Transcript::new(self.protocol))
+    }
+
+    /// HVZK proof of knowledge of a signature on digest `e` under `(qx, qy)`; see [`prove`].
+    pub fn prove_signature(&self, qx: &U256, qy: &U256, e: &U256, r: &U256, s: &U256, rng: &mut XofRng) -> Option<ZkPiopProof> {
+        let pk = PublicKey::from_affine(*qx, *qy)?;
+        if !verify_prehash(&pk, &e.to_be_bytes(), &r.to_be_bytes(), &s.to_be_bytes()) {
+            return None;
+        }
+        let q = Pt::affine(*qx, *qy);
+        let a = self.assign(&q, e, &Choices::honest(&q, e, r, s));
+        a.closes.then(|| self.prove_assignment(&a, rng))
     }
 }
 
@@ -720,14 +940,7 @@ impl EcdsaCircuit {
 /// reduces `s` modulo `n` (the statement is that some valid signature exists, and `(r, s mod n)`
 /// is one), so out-of-range inputs are refused here rather than proved for their reduction.
 pub fn prove(qx: &U256, qy: &U256, e: &U256, r: &U256, s: &U256, rng: &mut XofRng) -> Option<ZkPiopProof> {
-    let pk = PublicKey::from_affine(*qx, *qy)?;
-    if !verify_prehash(&pk, &e.to_be_bytes(), &r.to_be_bytes(), &s.to_be_bytes()) {
-        return None;
-    }
-    let c = EcdsaCircuit::get();
-    let q = Pt::affine(*qx, *qy);
-    let a = c.assign(&q, e, &Choices::honest(&q, e, r, s));
-    a.closes.then(|| c.prove_assignment(&a, rng))
+    EcdsaCircuit::get().prove_signature(qx, qy, e, r, s, rng)
 }
 
 /// Check a proof that some signature on digest `e` verifies under `(qx, qy)`.
@@ -768,7 +981,7 @@ impl ModmulCircuit {
     /// The assignment claiming `rows[i] = (a, b, r)` with `r = a b mod m_i`, using quotient
     /// `(a b - r) / m_i` and slack `m_i - 1 - r`.
     pub fn assign(&self, rows: &[(Big, Big, Big); 2]) -> ModmulAssignment {
-        let mut f = Fill::new(&self.desc, "mm");
+        let mut f = Fill::new(&self.desc, "mm", W, 1, true);
         Self::set_public(&mut f, rows);
         let mut ok = true;
         for (row, (a, b, r)) in rows.iter().enumerate() {
@@ -779,7 +992,7 @@ impl ModmulCircuit {
             f.set_num("q", row, &q, LQ, W * LQ);
             f.set_num("z", row, &z, L, W * L);
         }
-        ok &= f.solve_carries(&self.desc);
+        ok &= f.solve_carries(&self.desc, GROUP);
         ModmulAssignment { mm: f, closes: ok }
     }
 
@@ -790,7 +1003,7 @@ impl ModmulCircuit {
     }
 
     pub fn verify(&self, rows: &[(Big, Big, Big); 2], proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
-        let mut f = Fill::new(&self.desc, "mm");
+        let mut f = Fill::new(&self.desc, "mm", W, 1, true);
         Self::set_public(&mut f, rows);
         let mut p = PublicInputs::new(&self.desc);
         f.fill_public(&self.desc, &mut p);
