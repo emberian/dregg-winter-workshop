@@ -1,0 +1,359 @@
+//! Secret weights: 2-of-3 replicated sharing of a weight matrix, products against authenticated activations, and one
+//! batched Freivalds check per batch of products.
+//!
+//! ## Security model
+//! Three custodians, at most one corrupt, actively malicious, security with abort (the model of [`super`]). The model
+//! owner (the client process in the benches) is honest towards its own weights and deals them once, offline.
+//!
+//! - **Dealing.** `W = W_0 + W_1 + W_2` over `Fp61` with `W_0`, `W_1` uniform (expanded from two fresh owner seeds)
+//!   and `W_2 = W - W_0 - W_1`. Custodian `p` receives `W_p` and `W_{p+1}`: custodian 0 the two seeds, custodian 1
+//!   seed 1 and `W_2`, custodian 2 `W_2` and seed 0. Any two of `W_0, W_1, W_2` are uniform and independent, so one
+//!   custodian's view of the weights is uniform whatever `W` is (`lean/Hfhss/RssWeights.lean`, `rss_view_bijective`;
+//!   computationally, since two shares are PRG expansions). The custodian keeps `W_p` and `S_p = W_p + W_{p+1}`.
+//! - **Product** ([`Party::rss_matmul`]), for authenticated additive shares `X = X_0 + X_1 + X_2` (`t x k`):
+//!   1. each custodian re-randomizes its value share with a zero sharing from the pair seeds,
+//!      `X'_p = X_p + F(s_{p,p+1}) - F(s_{p+2,p})`, and sends `X'_p` to `p - 1`. Custodian `p` then holds `X'_p` and
+//!      `X'_{p+1}`; `X'_{p+1}` is masked by `F(s_{p+1,p+2})`, which `p` does not hold. Before the zero sharing a
+//!      share can be `0` (outputs of the pair primitives are held by two custodians only), and two of the raw shares
+//!      would then be the whole activation.
+//!   2. locally `Z_p = X'_p S_p^T + X'_{p+1} W_p^T`. Over the three custodians these are the nine cross terms
+//!      `X'_i W_j` once each, so `sum_p Z_p = X W` (`rss_local_product_sum`).
+//!   3. `Z_p` plus a second zero sharing is authenticated by [`Party::auth3`] (`t x n` elements per custodian, one
+//!      round). Before this step `Z_p` is a function of `p`'s own view, and later primitives hand shares to peers in
+//!      clear ([`Party::to_pair`]), which would show `X'_p W_p + ...` to a neighbour without the second mask.
+//!
+//!   Online traffic is `t (k + n)` elements per custodian per product, independent of the weight size `n k`.
+//!   Nothing in steps 1-3 is checked: a corrupt custodian can forward a wrong `X'`, use a wrong weight copy or
+//!   authenticate a wrong `Z_p`, and the authenticated output is then `X W + E` for an `E` of its choice.
+//! - **Check** ([`RssBatch::verify`]), before anything computed from the outputs is opened. A coin committed before
+//!   the batch's first product ([`Party::coin_commit`]) is revealed after every output is authenticated, so it is
+//!   independent of every `E`. It gives `s` (`t`) and one `r_j` (`n_j`) per product. Every custodian computes
+//!   locally the authenticated `u_j = s^T X_j` and `w_j = W_j r_j` (the MAC of a replicated share is local:
+//!   `Delta_{p+2} W_p + Delta_{p+1} S_p` over `p` sums to `Delta W`, `rss_weight_mac_sum`), one Beaver inner product
+//!   gives `sum_j u_j . w_j`, and the zero test checks it against the linear `sum_j s^T Z_j r_j`. The tested value
+//!   is `-sum_j s^T E_j r_j`. If some `E_j != 0` it vanishes with probability `<= 2 / p61` over the coin
+//!   (`freivalds_batch_count`), and the MAC of the opened zero cannot be forged except with probability `1 / p61`
+//!   (`mac_stream_forgery_fp61`). The weight's MAC uses each custodian's own copies: a custodian that uses a wrong
+//!   copy of `W_p` in both the product and the check shifts the value of `w_j` without the `Delta_p` part of its
+//!   MAC, which only the other holders add, and is caught by the zero test's MAC.
+//!
+//! Who learns what: a custodian sees its two weight shares (uniform), the masked `X'_{p+1}` (uniform given its view),
+//! the `auth3` openings (uniform), the coin (public), the Beaver openings of the check (uniform masks) and the
+//! zero test's MAC shares (of a value that is zero when nobody deviates). The client sees only what the enclosing
+//! protocol opens to it. A corrupt custodian can make the run abort; whether it aborts depends on the coin and on its
+//! own deviation, not on the secret inputs.
+
+use super::*;
+
+/// Elements per PRG chunk of an expanded weight share (each chunk is its own `Stream` call index).
+const CHUNK: usize = 1 << 16;
+
+/// Expand a weight share of `len` elements from an owner seed (chunked, so the expansion runs in parallel).
+pub fn expand_share(seed: &[u8; 32], len: usize) -> Vec<u64> {
+    let chunks = par_map(len.div_ceil(CHUNK), |c| Stream::new(seed, "rss/weight-share", c as u64).fps(CHUNK.min(len - c * CHUNK)));
+    let mut out = Vec::with_capacity(len);
+    for c in chunks {
+        out.extend_from_slice(&c);
+    }
+    out
+}
+
+/// The owner's dealing of one weight matrix: two seeds and the explicit third share.
+pub struct RssDeal {
+    pub n: usize,
+    pub k: usize,
+    pub seeds: [[u8; 32]; 2],
+    pub w2: Vec<u64>,
+}
+
+impl RssDeal {
+    /// `w`: the secret matrix in `Fp61`, `n x k` row-major (row `j` is output `j`). `seeds` must be fresh uniform.
+    pub fn new(w: &[u64], n: usize, k: usize, seeds: [[u8; 32]; 2]) -> Self {
+        assert_eq!(w.len(), n * k);
+        let (w0, w1) = (expand_share(&seeds[0], n * k), expand_share(&seeds[1], n * k));
+        let w2 = (0..n * k).map(|i| fp61_sub(fp61_sub(w[i], w0[i]), w1[i])).collect();
+        Self { n, k, seeds, w2 }
+    }
+
+    /// The message to custodian `p`: header `[n, k]`, then `p`'s two components in the order `W_p, W_{p+1}`, each a
+    /// tag byte (`0` seed, `1` explicit) and its body.
+    pub fn message(&self, p: usize) -> Vec<u8> {
+        let mut m = enc_u64(&[self.n as u64, self.k as u64]);
+        for j in [p, (p + 1) % 3] {
+            if j == 2 {
+                m.push(1);
+                m.extend_from_slice(&enc_u64(&self.w2));
+            } else {
+                m.push(0);
+                m.extend_from_slice(&self.seeds[j]);
+            }
+        }
+        m
+    }
+}
+
+/// Custodian `p`'s replicated share of a secret weight matrix (`n x k`): `W_p` and `S_p = W_p + W_{p+1}`.
+pub struct RssWeight {
+    pub n: usize,
+    pub k: usize,
+    pub w: Vec<u64>,
+    pub s: Vec<u64>,
+}
+
+impl RssWeight {
+    /// Parse [`RssDeal::message`]. Errors on a malformed message (wrong length or tag).
+    pub fn from_message(msg: &[u8]) -> Result<Self, String> {
+        if msg.len() < 16 {
+            return Err("rss weight message: short header".into());
+        }
+        let hdr = dec_u64(&msg[..16]);
+        let (n, k) = (hdr[0] as usize, hdr[1] as usize);
+        let len = n.checked_mul(k).ok_or("rss weight message: n k overflows")?;
+        let mut off = 16;
+        let mut comp = || -> Result<Vec<u64>, String> {
+            let tag = *msg.get(off).ok_or("rss weight message: missing component")?;
+            off += 1;
+            match tag {
+                0 => {
+                    let seed: [u8; 32] = msg.get(off..off + 32).ok_or("rss weight message: short seed")?.try_into().unwrap();
+                    off += 32;
+                    Ok(expand_share(&seed, len))
+                }
+                1 => {
+                    let body = msg.get(off..off + 8 * len).ok_or("rss weight message: short explicit share")?;
+                    off += 8 * len;
+                    let v = dec_u64(body);
+                    if v.iter().any(|&x| x >= P61) {
+                        return Err("rss weight message: share element not reduced".into());
+                    }
+                    Ok(v)
+                }
+                t => Err(format!("rss weight message: unknown component tag {t}")),
+            }
+        };
+        let w = comp()?;
+        let wn = comp()?;
+        if off != msg.len() {
+            return Err(format!("rss weight message: {} trailing bytes", msg.len() - off));
+        }
+        let s = vadd(&w, &wn);
+        Ok(Self { n, k, w, s })
+    }
+}
+
+/// `y = x a^T + x2 b^T` for `x`, `x2` (`t x k`) and `a`, `b` (`n x k`), over `Fp61`. Lazy reduction: 32 products
+/// below `2^122` each stay below `2^127`.
+pub fn gemm2_nt(x: &[u64], a: &[u64], x2: &[u64], b: &[u64], t: usize, k: usize, n: usize) -> Vec<u64> {
+    assert!(x.len() == t * k && x2.len() == t * k && a.len() == n * k && b.len() == n * k);
+    const NB: usize = 16;
+    let blocks = par_map(n.div_ceil(NB), |cb| {
+        let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
+        let mut out = vec![0u64; t * (n1 - n0)];
+        for j in n0..n1 {
+            let (ar, br) = (&a[j * k..(j + 1) * k], &b[j * k..(j + 1) * k]);
+            for r in 0..t {
+                let (xr, x2r) = (&x[r * k..(r + 1) * k], &x2[r * k..(r + 1) * k]);
+                let mut res = 0u64;
+                let mut c0 = 0;
+                while c0 < k {
+                    let c1 = (c0 + 16).min(k);
+                    let mut acc = 0u128;
+                    for c in c0..c1 {
+                        acc += xr[c] as u128 * ar[c] as u128 + x2r[c] as u128 * br[c] as u128;
+                    }
+                    res = fp61_add(res, fp61_reduce128(acc));
+                    c0 = c1;
+                }
+                out[r * (n1 - n0) + (j - n0)] = res;
+            }
+        }
+        out
+    });
+    let mut y = vec![0u64; t * n];
+    for (cb, blk) in blocks.into_iter().enumerate() {
+        let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
+        for r in 0..t {
+            y[r * n + n0..r * n + n1].copy_from_slice(&blk[r * (n1 - n0)..(r + 1) * (n1 - n0)]);
+        }
+    }
+    y
+}
+
+/// `(a^T r, b^T r)` for `a`, `b` (`n x k`) and `r` (`n`): the `k`-vectors `sum_j r_j a_j`.
+fn gemv2_t(a: &[u64], b: &[u64], r: &[u64], n: usize, k: usize) -> (Vec<u64>, Vec<u64>) {
+    const KB: usize = 256;
+    let parts = par_map(k.div_ceil(KB), |cb| {
+        let (k0, k1) = (cb * KB, ((cb + 1) * KB).min(k));
+        let w = k1 - k0;
+        let (mut ra, mut rb) = (vec![0u64; w], vec![0u64; w]);
+        let (mut aa, mut ab) = (vec![0u128; w], vec![0u128; w]);
+        for j in 0..n {
+            let rj = r[j] as u128;
+            for c in 0..w {
+                aa[c] += a[j * k + k0 + c] as u128 * rj;
+                ab[c] += b[j * k + k0 + c] as u128 * rj;
+            }
+            if j % 32 == 31 || j == n - 1 {
+                for c in 0..w {
+                    ra[c] = fp61_add(ra[c], fp61_reduce128(aa[c]));
+                    rb[c] = fp61_add(rb[c], fp61_reduce128(ab[c]));
+                    aa[c] = 0;
+                    ab[c] = 0;
+                }
+            }
+        }
+        (ra, rb)
+    });
+    let (mut ya, mut yb) = (Vec::with_capacity(k), Vec::with_capacity(k));
+    for (ra, rb) in parts {
+        ya.extend(ra);
+        yb.extend(rb);
+    }
+    (ya, yb)
+}
+
+/// `s^T M` for `M` (`t x k`).
+fn vec_mat(s: &[u64], m: &[u64], t: usize, k: usize) -> Vec<u64> {
+    let mut out = vec![0u64; k];
+    for i in 0..t {
+        for c in 0..k {
+            out[c] = fp61_add(out[c], fp61_mul(s[i], m[i * k + c]));
+        }
+    }
+    out
+}
+
+/// `s^T M r` for `M` (`t x n`).
+fn bilin(s: &[u64], m: &[u64], r: &[u64], t: usize, n: usize) -> u64 {
+    let mut acc = 0u64;
+    for i in 0..t {
+        let mut row = 0u64;
+        for j in 0..n {
+            row = fp61_add(row, fp61_mul(m[i * n + j], r[j]));
+        }
+        acc = fp61_add(acc, fp61_mul(s[i], row));
+    }
+    acc
+}
+
+impl Party {
+    /// Zero-sharing term of call `c`: `F(s_{p,p+1}) - F(s_{p+2,p})` (sums to `0` over the custodians).
+    fn rss_zero(&self, label: &str, c: u64, len: usize) -> Vec<u64> {
+        let (nx, pv) = ((self.id + 1) % 3, (self.id + 2) % 3);
+        vsub(&Stream::new(&self.pair[nx], label, c).fps(len), &Stream::new(&self.pair[pv], label, c).fps(len))
+    }
+
+    /// Authenticated shares of `X W^T` for authenticated `x` (`t x k`) and the secret `w` (`n x k`); unchecked until
+    /// the enclosing [`RssBatch::verify`] (module doc). The flag is the `rss_weight_copy` deviation (this custodian
+    /// computed with a wrong copy of `W_p`, and its check must use the same copy).
+    fn rss_matmul_flagged(&mut self, x: &Au, w: &RssWeight, t: usize) -> (Au, bool) {
+        let (n, k) = (w.n, w.k);
+        assert_eq!(x.len(), t * k, "rss_matmul: activation is not t x k");
+        let c = self.call;
+        self.call += 1;
+        let (nx, pv) = ((self.id + 1) % 3, (self.id + 2) % 3);
+        let xr = vadd(&x.v, &self.rss_zero("rss/x-zero", c, t * k));
+        let mut send = xr.clone();
+        if self.fire("rss_forward") {
+            send[0] = fp61_add(send[0], TAMPER_DELTA);
+        }
+        let xn = dec_u64(&self.net.exchange(vec![(pv, enc_u64(&send))], &[nx], Traffic::Online).pop().unwrap());
+        assert_eq!(xn.len(), t * k, "rss_matmul: forwarded share has the wrong length");
+        let bad_copy = self.fire("rss_weight_copy");
+        let tampered: (Vec<u64>, Vec<u64>);
+        let (ws, ss): (&[u64], &[u64]) = if bad_copy {
+            let (mut wt, mut st) = (w.w.clone(), w.s.clone());
+            wt[0] = fp61_add(wt[0], TAMPER_DELTA);
+            st[0] = fp61_add(st[0], TAMPER_DELTA);
+            tampered = (wt, st);
+            (&tampered.0, &tampered.1)
+        } else {
+            (&w.w, &w.s)
+        };
+        let mut z = vadd(&gemm2_nt(&xr, ss, &xn, ws, t, k, n), &self.rss_zero("rss/z-zero", c, t * n));
+        if self.fire("rss_local") {
+            z[0] = fp61_add(z[0], TAMPER_DELTA);
+        }
+        (self.auth3(&z), bad_copy)
+    }
+
+    /// [`Party::rss_matmul_flagged`] without the flag. Only for products a [`RssBatch`] checks.
+    pub fn rss_matmul(&mut self, x: &Au, w: &RssWeight, t: usize) -> Au {
+        self.rss_matmul_flagged(x, w, t).0
+    }
+}
+
+/// One product of a batch: the authenticated input, the weight and the authenticated output.
+struct Item<'w> {
+    x: Au,
+    w: &'w RssWeight,
+    z: Au,
+    t: usize,
+    bad_copy: bool,
+}
+
+/// Products checked together by one Freivalds test ([`RssBatch::verify`]).
+pub struct RssBatch<'w> {
+    coin: ([u8; 32], [[u8; 32]; 3]),
+    items: Vec<Item<'w>>,
+}
+
+impl<'w> RssBatch<'w> {
+    /// Commit to the batch's coin before any product exists.
+    pub fn new(p: &mut Party) -> Self {
+        Self { coin: p.coin_commit("rss/freivalds"), items: Vec::new() }
+    }
+
+    /// [`Party::rss_matmul`], recorded for the check.
+    pub fn matmul(&mut self, p: &mut Party, x: &Au, w: &'w RssWeight, t: usize) -> Au {
+        let (z, bad_copy) = p.rss_matmul_flagged(x, w, t);
+        self.items.push(Item { x: x.clone(), w, z: z.clone(), t, bad_copy });
+        z
+    }
+
+    /// Reveal the coin, run the zero test of `sum_j s_j^T (X_j W_j^T - Z_j) r_j` and flush the MAC checks, so a
+    /// wrong product aborts before anything computed from it is opened. Each product gets its own `s_j`, `r_j`.
+    /// Returns the number of products checked (`0` under `--weaken freivalds`).
+    pub fn verify(self, p: &mut Party) -> usize {
+        let n_coin: usize = self.items.iter().map(|it| it.t + it.w.n).sum();
+        let coin = p.coin_reveal(self.coin, n_coin);
+        if !p.checks.freivalds || self.items.is_empty() {
+            p.flush();
+            return 0;
+        }
+        let me = p.id;
+        let (d1, d2) = (p.dk[(me + 1) % 3], p.dk[(me + 2) % 3]);
+        let ktot: usize = self.items.iter().map(|it| it.w.k).sum();
+        let mut u = Au { v: Vec::with_capacity(ktot), m: Vec::with_capacity(ktot) };
+        let mut wr = Au { v: Vec::with_capacity(ktot), m: Vec::with_capacity(ktot) };
+        let mut zsum = Au::zeros(1);
+        let mut off = 0;
+        for it in &self.items {
+            let (t, n, k) = (it.t, it.w.n, it.w.k);
+            let (s, r) = (&coin[off..off + t], &coin[off + t..off + t + n]);
+            off += t + n;
+            u.v.extend(vec_mat(s, &it.x.v, t, k));
+            u.m.extend(vec_mat(s, &it.x.m, t, k));
+            let (mut w_r, mut s_r) = gemv2_t(&it.w.w, &it.w.s, r, n, k);
+            if it.bad_copy {
+                // The deviating custodian of `rss_weight_copy` checks with the same wrong copy it computed with.
+                w_r[0] = fp61_add(w_r[0], fp61_mul(TAMPER_DELTA, r[0]));
+                s_r[0] = fp61_add(s_r[0], fp61_mul(TAMPER_DELTA, r[0]));
+            }
+            wr.m.extend((0..k).map(|c| fp61_add(fp61_mul(d2, w_r[c]), fp61_mul(d1, s_r[c]))));
+            wr.v.extend(w_r);
+            zsum.v[0] = fp61_add(zsum.v[0], bilin(s, &it.z.v, r, t, n));
+            zsum.m[0] = fp61_add(zsum.m[0], bilin(s, &it.z.m, r, t, n));
+        }
+        // One Beaver inner product `u . wr` with dealer 0 (both inputs handed to custodians 1, 2 first).
+        const D: usize = 0;
+        let u = p.to_pair(&u, D);
+        let wr = p.to_pair(&wr, D);
+        let dot = p.matmul_pair(D, &[u], &[wr], 1, ktot, 1, false).pop().unwrap();
+        // The dealer's output share is zero, so `zsum` is subtracted under the original 3-way sharing.
+        let diff = Au { v: vsub(&dot.v, &zsum.v), m: vsub(&dot.m, &zsum.m) };
+        p.zero_test(&diff);
+        p.flush();
+        self.items.len()
+    }
+}
