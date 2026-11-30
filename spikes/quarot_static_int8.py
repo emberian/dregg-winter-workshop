@@ -202,7 +202,7 @@ class QLinear(nn.Module):
     def forward(self, x):
         if self.cfg.a8 is not None:
             yi, sc, shp = self.int_product(x)
-            y = (yi.float() * sc).reshape(*shp[:-1], self.n)
+            y = (yi * sc.double()).float().reshape(*shp[:-1], self.n)
             if self.bias is not None:
                 y = y + self.bias
             return y.to(x.dtype)
@@ -318,6 +318,14 @@ def site_groups(model, sites, row):
             if x2 is x and key2 not in leader:
                 leader[key2] = key
     assert set(leader) == {k for k, *_ in sites}, "a site was not reached by the forward"
+    # The groups the dark path needs: an activation read by several projections is one conversion. A view or a copy
+    # in the model's forward would split them silently, so the known readers are checked by name.
+    readers = {"k_proj": "q_proj", "v_proj": "q_proj", "up_proj": "gate_proj",
+               "in_proj_z": "in_proj_qkv", "in_proj_a": "in_proj_qkv", "in_proj_b": "in_proj_qkv"}
+    for key in leader:
+        head, _, last = key.rpartition(".")
+        if last in readers and f"{head}.{readers[last]}" in leader:
+            assert leader[key] == leader[f"{head}.{readers[last]}"], f"{key} does not share its input conversion"
     return leader
 
 
