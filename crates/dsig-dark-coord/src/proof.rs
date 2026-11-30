@@ -1164,8 +1164,7 @@ fn preflight_mpc(tape: &Tape, c: &mut impl Physical, w: &[Shares<Fp>]) -> Result
         rands.push(r);
     }
     let masked = c.mul_fp_vec(&errs, &rands);
-    let opened = c.reveal_fp_vec(&masked);
-    c.status()?;
+    let opened = c.reveal_fp_vec(&masked)?;
     if opened.into_iter().all(|v| v == Fp::ZERO) {
         Ok(())
     } else {
@@ -1707,6 +1706,7 @@ fn finish_inner_and_whir<L: Channels>(
 struct DummyChan;
 impl Channels for DummyChan {
     fn rotate(&mut self, _: &[u64], _: &mut [u64]) -> std::io::Result<()> { unreachable!() }
+    fn rotate_back(&mut self, _: &[u64], _: &mut [u64]) -> std::io::Result<()> { unreachable!() }
     fn broadcast(&mut self, _: &[u64]) -> std::io::Result<[Vec<u64>; 3]> { unreachable!() }
 }
 

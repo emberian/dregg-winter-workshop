@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 
+mod active;
 mod circuit;
 pub mod committee;
 pub mod dark_dispatch;
@@ -47,7 +48,7 @@ pub fn poseidon2_round_constants() -> Vec<dsig_field::Fp> {
     out
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Shape,
     Admission,
@@ -56,4 +57,7 @@ pub enum Error {
     Entropy,
     Channel,
     Encoding,
+    /// A custodian's messages are inconsistent with the protocol (a multiplication or an
+    /// opened value failed verification).
+    Deviation,
 }

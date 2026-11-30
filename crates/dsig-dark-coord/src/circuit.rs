@@ -120,6 +120,26 @@ impl Circuit for Clear {
 pub(crate) struct Replicated {
     pub tapes: [XofRng; 3],
     pub gates: u64,
+    /// Per simulated party `i`: the chain over the components it received, and the chain over
+    /// its own component `i`, as [`crate::committee::Physical::complete`] keeps them.
+    pub views: [(crate::Digest, crate::Digest); 3],
+    /// Completions so far, the index [`Deviation::Open`] counts in.
+    pub opens: u64,
+    #[cfg(test)]
+    pub deviation: Option<Deviation>,
+}
+/// One deviating message of party `party` in the simulation: its message in the `index`-th
+/// word `AND`, `Fp` product or completed opening is XORed with (or, for `Fp`, offset by) `delta`.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Deviation {
+    And { index: u64, party: usize, delta: u64 },
+    /// The same deviation in every word `AND` from number `from` on.
+    AndFrom { from: u64, party: usize, delta: u64 },
+    Fp { index: u64, party: usize, delta: u64 },
+    /// The `index`-th multiplication of either kind.
+    Mul { index: u64, party: usize, delta: u64 },
+    Open { index: u64, party: usize, delta: u64 },
 }
 impl Replicated {
     pub fn new(rng: &mut XofRng) -> Self {
@@ -130,6 +150,10 @@ impl Replicated {
                 XofRng::from_seed(seed)
             }),
             gates: 0,
+            views: [([0; 50], [0; 50]); 3],
+            opens: 0,
+            #[cfg(test)]
+            deviation: None,
         }
     }
     pub fn random(&mut self) -> Shares<u64> {
@@ -139,12 +163,26 @@ impl Replicated {
 impl Circuit for Replicated {
     type W = Shares<u64>;
     fn and(&mut self, a: Self::W, b: Self::W) -> Self::W {
+        let index = self.gates;
         self.gates += 1;
         let r = self.random().0;
-        Shares(array::from_fn(|i| {
+        #[allow(unused_mut)]
+        let mut z = Shares(array::from_fn(|i| {
             let j = (i + 1) % 3;
             (a.0[i] & (b.0[i] ^ b.0[j])) ^ (a.0[j] & b.0[i]) ^ r[i] ^ r[j]
-        }))
+        }));
+        #[cfg(test)]
+        match self.deviation {
+            Some(Deviation::And { index: k, party, delta } | Deviation::Mul { index: k, party, delta })
+                if k == index =>
+            {
+                z.0[party] ^= delta
+            }
+            Some(Deviation::AndFrom { from, party, delta }) if index >= from => z.0[party] ^= delta,
+            _ => {}
+        }
+        let _ = index;
+        z
     }
 }
 pub(crate) fn open(w: Shares<u64>) -> u64 {
