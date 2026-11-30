@@ -21,11 +21,17 @@ value with the Rust field, hash, codec and interpreter.
 
 There are no exemptions except the functions listed in `AUTHORING_ALLOWLIST`,
 `ENGINE_TEST_FIXTURES` and `VALUE_TYPES` in `crates/dsig-piop/tests/law1_ast_gate.rs`, each with
-its reason there. The gate's one non-authoring exemption, `FFI_TRANSMUTE_ALLOWLIST`, admits
+its reason there. The gate also skips `IR_HOME` (`dsig-piop/src/ir.rs`, `ir/loader.rs`, `ir/loader/tests.rs`),
+where the IR types and their loader are defined. Its one other exemption, `FFI_TRANSMUTE_ALLOWLIST`, admits
 `transmute` in `dsig-vulkan/src/ffi.rs` only, to cast the `dlsym` result to Vulkan's
 `vkGetInstanceProcAddr` type; it covers no descriptor or IR rule. The gate is a lexical lint over the Rust sources, not a semantic proof. Rust
 code that still builds relations outside that list is open work, tracked item by item in
 [`notes/law1-inventory.md`](notes/law1-inventory.md); a new relation is never added to it.
+
+Per-descriptor theorems are mostly soundness only. Completeness, where stated, is often checked on
+concrete inputs rather than proved: `compileClearingR1cs_sound` is parametric soundness with
+completeness checked on concrete books, and the hedge tree automaton has global soundness
+(`compileHedgeTreeAutDescriptor_tree_sound`) with completeness checked on one concrete tree.
 
 The KAT vectors are finite samples. They detect divergence between the proved Lean model and the
 executed Rust; they do not prove the Rust interpreter equal to the Lean `Sat`. That refinement is
@@ -45,6 +51,7 @@ A soundness claim states which of the two it rests on.
 
 ## L3: every soundness claim has a tooth
 
-Each soundness theorem is paired with a concrete mutation, written with `#tooth`: a mutated
-descriptor or forged witness that the real checker rejects and that the checker with the guarded
-constraint removed would accept. A theorem without a tooth is not counted as covering a verifier.
+A soundness theorem counts as covering a verifier only when it is paired with a concrete mutation,
+written with `#tooth`: a mutated descriptor or forged witness that the real checker rejects and that
+the checker with the guarded constraint removed would accept. Not every soundness theorem has one
+yet (for example `sha256Compress_sound`); those do not count as coverage until they do.

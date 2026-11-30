@@ -21,9 +21,11 @@ and the Lean-emitted circuits loaded by `tape_loader`.
    bytes between custodians; the MPC crossing opens only the clearing tuple `(tick*, volume*)` and
    gives each owner private pro-rata fill shares. Without the joint proof, an owner checking only its own receipt
    cannot rule out feasible-looking clearings that violate global crossing optimality. The test
-   `residual_trust_forged_clearing_rejected_across_1125_candidates` enumerates 1,125 alternative
-   `(tick, volume, fill)` outcomes and asserts that the collaborative proof accepts only the
-   canonical clearing and rejects more than 50 feasible-looking ones; the exact count is not pinned. The clearing R1CS tape is generated and proved sound in Lean
+   `residual_trust_forged_clearing_rejected_across_1125_candidates` enumerates alternative
+   `(tick, volume, fill)` outcomes on a crossed three-order book and completes the clearing R1CS
+   tape for each: exactly one (the canonical clearing) completes, and more than 50 feasible-looking
+   ones are rejected. It checks the relation the proof attests, not the collaborative prover; its
+   name and comment say 1,125 candidates, but its loops visit fewer, and the count is not pinned. The clearing R1CS tape is generated and proved sound in Lean
    (`compileClearingR1cs_sound`) and loaded pinned (`load_pinned_clearing_tape`).
 4. **Dark dispatch with unit commitment (`src/dark_dispatch.rs`).** Each provider solves a
    three-period, two-bus unit-commitment problem with minimum output and up/down times, computes
@@ -50,9 +52,9 @@ The mechanism reveals `(tick*, volume*)` and each owner's own fill by design.
 
 ## Measured benchmarks (`i9-12900`, 22 worker threads, `--release`, 128-bit QROM at `t = 2^64`)
 
-Measured at `778259c` (2026-11-28), before the dispatch circuits moved onto Lean tapes; the
-auction path measured here did not change in that move. A re-measurement at the current commit is
-queued.
+Measured at `778259c` (2026-11-28). The prover has changed since (`325884f`, `0f02e0d`,
+`5bfbd2c` refactor `proof.rs`), so these numbers are not current; a re-measurement at the current
+commit is queued.
 
 Command: `cargo run --release -p dsig-dark-coord --example bench_dark_coord` (`K = 64` price ticks):
 

@@ -6,10 +6,12 @@ Pancake (CakeML fork) program that panzk compiles through a verified compiler, a
 an instruction-by-instruction zkVM pays most for (hashes, ciphers, signatures, parsers, policy
 checks, tensor arithmetic) run here as coprocessors over one shared commitment.
 
-Every constraint system is authored in Lean, proved sound there, and emitted as a canonical
-RFC 8949 §4.2 dCBOR descriptor (`.dsig.cbor`) whose digest Rust pins before it loads it. Rust
-interprets descriptors and runs the prover; it does not author relations (Law #1, enforced by
-`crates/dsig-piop/tests/law1_ast_gate.rs`; open moves in [`notes/law1-inventory.md`](notes/law1-inventory.md)).
+The rule (Law #1) is that a constraint system is authored in Lean, proved sound there, and emitted
+as a canonical RFC 8949 §4.2 dCBOR descriptor (`.dsig.cbor`) whose digest Rust pins before it loads
+it; Rust interprets descriptors and runs the prover. `crates/dsig-piop/tests/law1_ast_gate.rs`
+enforces the rule lexically. Not every relation meets it yet: the dark-coord auction rows, the
+hypergraph IR, the Catena and Pancake region lowerings, the e-graph extraction and some test
+circuits are still built in Rust, item by item in [`notes/law1-inventory.md`](notes/law1-inventory.md).
 
 Dependencies are welcome where they serve: the Catena front end is upstream
 [`hellas-ai/catena-lang`](https://github.com/hellas-ai/catena-lang) with `hexpr`, `metacat` and
@@ -20,14 +22,16 @@ Dependencies are welcome where they serve: the Catena front end is upstream
 Each line names what exists today and what the target is. "Target" means not built.
 
 - **zkTLS.** `dsig-realcrypto` implements FIPS 180-4 SHA-256, SP 800-38D AES-128-GCM and FIPS 186-5
-  P-256 ECDSA from their standards, with witness traces and Lean-emitted circuits whose soundness
-  theorems conclude the standard's equation (`Emit/Sha256CompressSound.lean`,
-  `Emit/Aes128GcmSound.lean`, `Emit/P256EcdsaSound.lean`). Target: a TLS 1.3 transcript statement
+  P-256 ECDSA from their standards, with witness traces and Lean-emitted circuits. Their soundness theorems
+  conclude: one SHA-256 compression `sha256Compress hin block = hout` (not the padded hash;
+  `Emit/Sha256CompressSound.lean`), the GCM tag under the key the witness determines
+  (`Emit/Aes128GcmSound.lean`), and `ecdsaP256Verify = true` (`Emit/P256EcdsaSound.lean`; that the
+  curve order is `n` with cofactor 1 is not proved). Target: a TLS 1.3 transcript statement
   composed from those coprocessors on one commitment.
 - **Passkeys.** WebAuthn assertion verification is being built in panzk (`panzk-passkey`).
   Target: run its SHA-256 and P-256 steps on these coprocessors.
 - **ML-DSA.** FIPS 204 ML-DSA-65 reference and circuit. Its Keccak permutations are an undischarged
-  obligation, and `tests/attack_mldsa65_forgery.rs` is a keyless forgery that `verify_zk` accepts
+  obligation, and `crates/dsig-realcrypto/tests/attack_mldsa65_forgery.rs` is a keyless forgery that `verify_zk` accepts
   today. Target: discharge `KeccakPermutationRelation` with a Keccak-GKR proof over the same bits.
 - **Post-quantum signature aggregation.** `dsig-agg` has byte-exact leanSPHINCS / leanXMSS
   verification and a Keccak-GKR-wired aggregate; `dsig-compress` wraps its bit-table opening in an
@@ -48,9 +52,10 @@ Each line names what exists today and what the target is. "Target" means not bui
 
 The prover's heavy loops are meant to run where the hardware is fastest: carry-less multiply
 (`PCLMULQDQ` / `PMULL`) for the binary tower, int8 matrix units for lattice commitments and FHE
-datapaths, and Vulkan compute. `dsig-vulkan` already reproduces the Keccak GKR trace, the
-TurboSHAKE256 Merkle tree, the Fp61 Ring64 NTT and Akita tier-1 commitments bit for bit on the
-GPU. Timing builds use `-C target-cpu=native`, so the carry-less multiply is compiled in rather than
+datapaths, and Vulkan compute. `dsig-vulkan` has kernels for the Keccak GKR trace, the
+TurboSHAKE256 Merkle tree, the Fp61 Ring64 NTT and Akita tier-1 commitments, and a differential
+test against the CPU (`tests/differential.rs`, which skips without a device unless
+`DSIG_VULKAN_REQUIRE_GPU=1`); no run of it is archived yet. Timing builds use `-C target-cpu=native`, so the carry-less multiply is compiled in rather than
 chosen by run-time detection (which falls back to software when the CPU lacks it).
 
 ## Certificate checkers
@@ -76,9 +81,9 @@ visibly pushdown and dCBOR tree automata (`Dsig.Automata`); stratified Datalog a
 | `dsig-lattice-pcs` | Akita/LaBRADOR lattice commitment over `Z_p[X]/(X^64 + 1)` (binding, not hiding) |
 | `dsig-compress` | the lattice wrap of a committed Keccak-GKR proof ([`notes/compress.md`](notes/compress.md)) |
 | `dsig-hypergraph` | open hypergraphs, optic reverse-mode sumcheck, Shout lookups, Row-SIS, pinned model circuits |
-| `dsig-catena` | proves Catena kernels compiled by upstream catena-lang ([`notes/catena-coverage.md`](notes/catena-coverage.md)) |
+| `dsig-catena` | lowers Catena kernels compiled by upstream catena-lang to dsig regions: 30 of 2,495 corpus definitions today, lowering still in Rust and its soundness open ([`notes/catena-coverage.md`](notes/catena-coverage.md)) |
 | `dsig-realcrypto` | SHA-256, AES-128-GCM, ML-DSA-65, P-256 ECDSA references, traces and circuits |
-| `dsig-certs` | certificate synthesizers and checkers mirroring the Lean checkers, proved through emitted descriptors |
+| `dsig-certs` | certificate synthesizers, and Rust checkers that mirror Lean checkers (NFA absence, register automata, LRAT/Farkas, ATL/tropical); the Datalog checker is an emitted descriptor |
 | `dsig-agg` | leanSPHINCS / leanXMSS, threshold signing, batch verification, capability and guardrail envelopes |
 | `dsig-zkstripe` | notarized agent call-tree receipts |
 | `dsig-dark-coord` | dark batch clearing and dispatch ([`crates/dsig-dark-coord/README.md`](crates/dsig-dark-coord/README.md)) |
@@ -86,7 +91,7 @@ visibly pushdown and dCBOR tree automata (`Dsig.Automata`); stratified Datalog a
 
 ## Lean
 
-`lean/` holds 194 modules, about 5,100 `theorem`/`lemma` declarations and 153 `#tooth`
+`lean/` holds about 200 modules, over 5,000 `theorem`/`lemma` declarations and over 150 `#tooth`
 mutation refutations, with no `sorry` and no `native_decide`. `lake exe dsig-emit` writes the
 `.dsig.cbor` descriptors and their KAT files; `lake exe dsig-emit --check` fails unless
 every checked-in artifact is byte-identical to the emitter's output.
@@ -98,8 +103,10 @@ shipped verifier.
 ## Figures
 
 Measured figures name their machine, command and commit. Figures from a schedule calculator or
-a paper's bound are modeled and say so: for example, the WHIR proof size of about 281-310 KiB at
-`n = 20` is modeled from the preprint `[DKT26]` linear-`n` Johnson schedule, not measured.
+a paper's bound are modeled and say so: for example, WHIR proof sizes from `dsig-whir::schedule` are modeled. Its test
+bounds the optimized preprint `[DKT26]` linear-`n` Johnson schedule at `n = 20` by 280 KiB
+(`optimized_schedules_cut_proof_bytes_at_n20_and_n24`); that is the calculator's figure, not a
+measured proof.
 
 ## More
 
