@@ -24,8 +24,9 @@ roots appear.
 * `fold_residual_pow_bound`: the same with the powers computed by `cpow`, `L_b = L^(k_b)`.
 
 What this does not prove: the modular JL lemma (cited: [BS23, Lemma 2.2], from [GHL21]); the
-extractor's rewinding; and the first tail fold, whose input is the last decomposed witness with no
-projection, so it keeps the Vandermonde-relaxed extraction of the shipped rounds.
+extractor's rewinding; and the rounds before the tail, which keep the shipped protocol's
+Vandermonde-relaxed extraction (every tail fold, the first included, has a projected input). For
+`Phi_71` the norm here is the lift norm; `tail.rs` prices Module-SIS in that geometry.
 -/
 
 namespace Dsig.Crypto.TailExtraction
