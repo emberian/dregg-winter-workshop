@@ -99,7 +99,7 @@ fn pinned_regions_render_back_to_their_keys() {
         assert_eq!(spec.input_bits, *bits, "{name}");
     }
     let names: Vec<&str> = pinned.iter().map(|(n, _, _)| n.as_str()).collect();
-    let hand = ["divrem", "gamma_width", "box_square", "box_lookup", "index_out", "const_div"];
+    let hand = ["divrem", "gamma_width", "box_square", "box_lookup", "index_out", "const_div", "lut16"];
     for h in hand {
         assert!(names.contains(&h), "{h} is pinned");
     }
