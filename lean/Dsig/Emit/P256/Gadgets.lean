@@ -106,6 +106,154 @@ theorem map_emul (ν : String → Int) : ∀ as bs : List EmitExpr,
     intro b _
     simp [evalZ, evalZMul]
 
+/-! ## Fixed linear maps of coefficient lists
+
+A matrix is stored by columns: `cols[k]` is the image of coefficient `k`. `foldL cols xs` is
+`Σₖ xₖ · cols[k]` (coefficientwise), so its value is `Σₖ xₖ · lval B cols[k]`. -/
+
+def foldL : List (List Int) → List Int → List Int
+  | c :: cs, x :: xs => ladd (lscale x c) (foldL cs xs)
+  | _, _ => []
+
+/-- `m · e`, with `0 · e` and `1 · e` written without a product. -/
+def escale (m : Nat) (e : EmitExpr) : EmitExpr :=
+  if m = 0 then .const 0 else if m = 1 then e else .mul [.const m, e]
+
+def efold : List (List Nat) → List EmitExpr → List EmitExpr
+  | c :: cs, e :: es => eadd (c.map fun m => escale m e) (efold cs es)
+  | _, _ => []
+
+/-- The row sums of a matrix stored by columns. -/
+def colSum : List (List Int) → List Int
+  | [] => []
+  | c :: cs => ladd c (colSum cs)
+
+def natCols (cols : List (List Nat)) : List (List Int) := cols.map (·.map Int.ofNat)
+
+theorem evalZ_escale (ν : String → Int) (m : Nat) (e : EmitExpr) : evalZ ν (escale m e) = m * evalZ ν e := by
+  unfold escale
+  split
+  · rename_i h; simp [h, evalZ]
+  · split
+    · rename_i h; simp [h]
+    · simp [evalZ, evalZMul]
+
+theorem map_efold (ν : String → Int) : ∀ (cols : List (List Nat)) (es : List EmitExpr),
+    (efold cols es).map (evalZ ν) = foldL (natCols cols) (es.map (evalZ ν))
+  | [], _ => by simp [efold, foldL, natCols]
+  | _ :: _, [] => by simp [efold, foldL, natCols]
+  | c :: cs, e :: es => by
+    have ih := map_efold ν cs es
+    simp only [natCols] at ih
+    simp only [efold, foldL, natCols, map_eadd, List.map_cons, ih, List.map_map, lscale]
+    congr 1
+    apply List.map_congr_left
+    intro m _
+    simp [evalZ_escale, Int.mul_comm]
+
+theorem lval_foldL (B : Int) : ∀ (cols : List (List Int)) (xs : List Int),
+    lval B (foldL cols xs) = ((cols.zip xs).map fun (c, x) => x * lval B c).sum
+  | [], _ => by simp [foldL, lval]
+  | _ :: _, [] => by simp [foldL, lval]
+  | c :: cs, x :: xs => by
+    simp [foldL, lval_ladd, lval_lscale, lval_foldL B cs xs]
+
+theorem length_foldL : ∀ (cols : List (List Int)) (xs : List Int),
+    (foldL cols xs).length ≤ cols.foldr (fun c m => max c.length m) 0
+  | [], _ => by simp [foldL]
+  | _ :: _, [] => by simp [foldL]
+  | c :: cs, x :: xs => by
+    have := length_foldL cs xs
+    simp only [foldL, length_ladd, lscale, List.length_map, List.foldr_cons]
+    omega
+
+theorem getD_ladd : ∀ (as bs : List Int) (i : Nat), (ladd as bs).getD i 0 = as.getD i 0 + bs.getD i 0
+  | [], bs, i => by simp [ladd]
+  | a :: as, [], i => by simp [ladd]
+  | a :: as, b :: bs, 0 => by simp [ladd]
+  | a :: as, b :: bs, i + 1 => by
+    simp only [ladd, List.getD_cons_succ]; exact getD_ladd as bs i
+
+theorem getD_of_lt {xs : List Int} {i : Nat} (hi : i < xs.length) : xs.getD i 0 = xs[i] := by
+  simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi]
+
+theorem getD_lscale (s : Int) (xs : List Int) (i : Nat) : (lscale s xs).getD i 0 = s * xs.getD i 0 := by
+  simp only [lscale, List.getD_eq_getElem?_getD, List.getElem?_map]
+  cases xs[i]? <;> simp
+
+theorem getD_nonneg {xs : List Int} (h : ∀ x ∈ xs, 0 ≤ x) (i : Nat) : 0 ≤ xs.getD i 0 := by
+  simp only [List.getD_eq_getElem?_getD]
+  cases hx : xs[i]? with
+  | none => simp
+  | some v => exact h v (List.mem_of_getElem? hx)
+
+theorem colSum_nonneg : ∀ cols : List (List Int), (∀ c ∈ cols, ∀ m ∈ c, 0 ≤ m) → ∀ x ∈ colSum cols, 0 ≤ x
+  | [], _ => by simp [colSum]
+  | c :: cs, h => by
+    have ih := colSum_nonneg cs fun c' hc' => h c' (List.mem_cons_of_mem _ hc')
+    have hc := h c List.mem_cons_self
+    simp only [colSum]
+    intro x hx
+    obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hx
+    have e := getD_ladd c (colSum cs) i
+    rw [getD_of_lt hi] at e
+    rw [e]
+    have := getD_nonneg hc i
+    have := getD_nonneg ih i
+    omega
+
+/-- Coefficient `i` of `Σₖ xₖ cols[k]` is at most `c` times row sum `i`. -/
+theorem foldL_getD_bd {c : Int} (hc : 0 ≤ c) : ∀ (cols : List (List Int)) (xs : List Int),
+    (∀ col ∈ cols, ∀ m ∈ col, 0 ≤ m) → (∀ x ∈ xs, 0 ≤ x ∧ x ≤ c) →
+    ∀ i, 0 ≤ (foldL cols xs).getD i 0 ∧ (foldL cols xs).getD i 0 ≤ c * (colSum cols).getD i 0
+  | [], _, _, _, i => by simp [foldL, colSum]
+  | col :: cs, [], hm, _, i => by
+    have := getD_nonneg (colSum_nonneg (col :: cs) hm) i
+    simp only [foldL, List.getD_nil]
+    exact ⟨Int.le_refl 0, Int.mul_nonneg hc this⟩
+  | col :: cs, x :: xs, hm, hx, i => by
+    have ih := foldL_getD_bd hc cs xs (fun c' hc' => hm c' (List.mem_cons_of_mem _ hc'))
+      (fun y hy => hx y (List.mem_cons_of_mem _ hy)) i
+    have hx0 := hx x List.mem_cons_self
+    have hci := getD_nonneg (hm col List.mem_cons_self) i
+    simp only [foldL, colSum, getD_ladd, getD_lscale]
+    have h1 : x * col.getD i 0 ≤ c * col.getD i 0 := Int.mul_le_mul_of_nonneg_right hx0.2 hci
+    have h2 : 0 ≤ x * col.getD i 0 := Int.mul_nonneg hx0.1 hci
+    rw [Int.mul_add]
+    omega
+
+theorem getD_le_foldr_max {xs : List Int} (i : Nat) : xs.getD i 0 ≤ xs.foldr max 0 := by
+  induction xs generalizing i with
+  | nil => simp
+  | cons a as ih =>
+    cases i with
+    | zero => simp only [List.getD_cons_zero, List.foldr_cons]; omega
+    | succ i => simp only [List.getD_cons_succ, List.foldr_cons]; have := ih i; omega
+
+theorem foldr_max_nonneg (xs : List Int) : 0 ≤ xs.foldr max 0 := by
+  induction xs with
+  | nil => simp
+  | cons a as ih => simp only [List.foldr_cons]; omega
+
+theorem natCols_nonneg (cols : List (List Nat)) : ∀ col ∈ natCols cols, ∀ m ∈ col, 0 ≤ m := by
+  intro col hcol m hm
+  simp only [natCols, List.mem_map] at hcol
+  obtain ⟨c, _, rfl⟩ := hcol
+  obtain ⟨k, _, rfl⟩ := List.mem_map.mp hm
+  exact Int.natCast_nonneg k
+
+/-- Every coefficient of `Σₖ xₖ cols[k]` is in `[0, c · max row sum]`. -/
+theorem foldL_bd {c : Int} (hc : 0 ≤ c) (cols : List (List Nat)) {xs : List Int} (h : Bd c xs) :
+    Bd ((colSum (natCols cols)).foldr max 0 * c) (foldL (natCols cols) xs) := by
+  intro y hy
+  obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hy
+  have hb := foldL_getD_bd hc (natCols cols) xs (natCols_nonneg cols) h i
+  rw [getD_of_lt hi] at hb
+  have hm := getD_le_foldr_max (xs := colSum (natCols cols)) i
+  refine ⟨hb.1, Int.le_trans hb.2 ?_⟩
+  rw [Int.mul_comm _ c]
+  exact Int.mul_le_mul_of_nonneg_left hm hc
+
 /-! ## Scalars and limb polynomials -/
 
 inductive SX where
@@ -156,6 +304,8 @@ inductive PX where
   | add (a b : PX)
   | mul (a b : PX)
   | scale (s : SX) (a : PX)
+  /-- A fixed nonnegative linear map of the coefficients, stored by columns (`foldL`). -/
+  | fold (cols : List (List Nat)) (a : PX)
 
 namespace PX
 
@@ -165,6 +315,7 @@ def toPoly : PX → List EmitExpr
   | .add a b => eadd a.toPoly b.toPoly
   | .mul a b => emul a.toPoly b.toPoly
   | .scale s a => a.toPoly.map fun e => .mul [s.toE, e]
+  | .fold cols a => efold cols a.toPoly
 
 def ev (ν : String → Int) : PX → List Int
   | .num cols _ => cols.map ν
@@ -172,6 +323,7 @@ def ev (ν : String → Int) : PX → List Int
   | .add a b => ladd (a.ev ν) (b.ev ν)
   | .mul a b => lmul (a.ev ν) (b.ev ν)
   | .scale s a => lscale (s.ev ν) (a.ev ν)
+  | .fold cols a => foldL (natCols cols) (a.ev ν)
 
 def len : PX → Nat
   | .num cols _ => cols.length
@@ -179,6 +331,7 @@ def len : PX → Nat
   | .add a b => max a.len b.len
   | .mul a b => a.len + b.len
   | .scale _ a => a.len
+  | .fold cols _ => (natCols cols).foldr (fun c m => max c.length m) 0
 
 def bd : PX → Int
   | .num _ b => b
@@ -186,6 +339,7 @@ def bd : PX → Int
   | .add a b => a.bd + b.bd
   | .mul a b => a.len * (a.bd * b.bd)
   | .scale s a => s.bd * a.bd
+  | .fold cols a => (colSum (natCols cols)).foldr max 0 * a.bd
 
 def Ok (ν : String → Int) : PX → Prop
   | .num cols b => ∀ c ∈ cols, 0 ≤ ν c ∧ ν c ≤ b
@@ -193,6 +347,7 @@ def Ok (ν : String → Int) : PX → Prop
   | .add a b => a.Ok ν ∧ b.Ok ν
   | .mul a b => a.Ok ν ∧ b.Ok ν
   | .scale s a => s.Ok ν ∧ a.Ok ν
+  | .fold _ a => a.Ok ν
 
 theorem toPoly_ev (ν : String → Int) : ∀ p : PX, p.toPoly.map (evalZ ν) = p.ev ν
   | .num cols _ => by simp [toPoly, ev, evalZ]
@@ -204,6 +359,7 @@ theorem toPoly_ev (ν : String → Int) : ∀ p : PX, p.toPoly.map (evalZ ν) = 
     apply List.map_congr_left
     intro e _
     simp [evalZ, evalZMul, SX.evalZ_toE]
+  | .fold cols a => by simp only [toPoly, ev, map_efold, toPoly_ev ν a]
 
 theorem ev_len (ν : String → Int) : ∀ p : PX, (p.ev ν).length ≤ p.len
   | .num cols _ => by simp [ev, len]
@@ -216,6 +372,7 @@ theorem ev_len (ν : String → Int) : ∀ p : PX, (p.ev ν).length ≤ p.len
     have := length_lmul_le (a.ev ν) (b.ev ν)
     simp only [ev, len]; omega
   | .scale s a => by simpa [ev, len, lscale] using ev_len ν a
+  | .fold cols a => by simp only [ev, len]; exact length_foldL _ _
 
 theorem foldr_max_bd : ∀ xs : List Nat, Bd ((xs.foldr max 0 : Nat) : Int) (xs.map Int.ofNat)
   | [] => by simp [Bd]
@@ -246,6 +403,9 @@ theorem ev_bd (ν : String → Int) : ∀ p : PX, p.Ok ν → 0 ≤ p.bd ∧ Bd 
     have hs := SX.ev_bd ν s h.1
     have ha := ev_bd ν a h.2
     exact ⟨Int.mul_nonneg (by omega) ha.1, lscale_bd hs.1 hs.2 ha.2⟩
+  | .fold cols a, h => by
+    have ha := ev_bd ν a h
+    exact ⟨Int.mul_nonneg (foldr_max_nonneg _) ha.1, foldL_bd ha.1 cols ha.2⟩
 
 end PX
 
@@ -265,6 +425,10 @@ structure Slot where
   rhs : PX
   /-- Bits per carry. -/
   cb : Nat
+  /-- Bits per committed carry digit: carry `k` is `cb / cdig` digit columns of base `2^cdig`,
+  each range-checked to `[0, 2^cdig)`. `1` is bit columns with booleanity gates; a lookup-checked
+  descriptor commits limb digits instead. -/
+  cdig : Nat := 1
 
 namespace Slot
 
@@ -275,8 +439,11 @@ def off (S : Slot) : Nat := 2 ^ (S.cb - 1)
 
 def cbitCol (S : Slot) (k j : Nat) : String := s!"{S.name}_c{k}_{j}"
 
+/-- Digit columns per carry. -/
+def ndig (S : Slot) : Nat := S.cb / S.cdig
+
 def carryE (S : Slot) (k : Nat) : EmitExpr :=
-  .sub (elval 2 ((List.range S.cb).map fun j => .col (S.cbitCol k j))) (.const S.off)
+  .sub (elval (2 ^ S.cdig) ((List.range S.ndig).map fun j => .col (S.cbitCol k j))) (.const S.off)
 
 end Slot
 
@@ -301,13 +468,14 @@ def slotGates (cfg : LimbCfg) (tbl : String) (S : Slot) : List EmitPolyGate :=
 /-- Number of carry groups. -/
 def slotGroups (cfg : LimbCfg) (S : Slot) : Nat := (groupsE cfg S.len S.lhs.toPoly).length
 
-/-- The carry bit columns (committed, each with a booleanity gate). -/
+/-- The carry digit columns (committed; bits with booleanity gates when `cdig = 1`). -/
 def slotCarryCols (cfg : LimbCfg) (S : Slot) : List String :=
-  (List.range (slotGroups cfg S - 1)).flatMap fun k => (List.range S.cb).map (S.cbitCol k)
+  (List.range (slotGroups cfg S - 1)).flatMap fun k => (List.range S.ndig).map (S.cbitCol k)
 
-/-- Every chained equation is below `p61` in absolute value. -/
+/-- Every chained equation is below `p61` in absolute value, and the carry digits make up
+exactly `cb` bits. -/
 def slotFits (cfg : LimbCfg) (S : Slot) : Bool :=
-  decide (0 < cfg.g ∧ 1 ≤ S.cb ∧
+  decide (0 < cfg.g ∧ 1 ≤ S.cb ∧ 0 < S.cdig ∧ S.cb % S.cdig = 0 ∧
     max S.lhs.bd S.rhs.bd * rep cfg.B cfg.g + S.off + (cfg.B ^ cfg.g : Nat) * S.off < 2287828610704211969)
 
 theorem chainEqs_sound (ν : String → Int) (B3 : Nat) (t : Nat → EmitExpr) (k0 n : Nat) (M T : Int)
@@ -394,13 +562,27 @@ theorem evalZ_bits (ν : String → Int) (cols : List String) :
   rw [evalZ_elval, List.map_map]
   rfl
 
+/-- Digits of base `2^d` read as a number of `d · length` bits. -/
+theorem carryDigits_bd (ν : String → Int) (d : Nat) (cols : List String)
+    (h : ∀ c ∈ cols, 0 ≤ ν c ∧ ν c < 2 ^ d) :
+    0 ≤ lval ((2 : Int) ^ d) (cols.map ν) ∧ lval ((2 : Int) ^ d) (cols.map ν) < 2 ^ (d * cols.length) := by
+  have := lval_lt_pow (B := (2 : Int) ^ d) (Int.pow_nonneg (by decide)) (cols.map ν) (by
+    intro x hx
+    obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hx
+    exact h c hc)
+  rw [List.length_map, ← Int.pow_mul] at this
+  exact this
+
+/-- A bit is a digit of base `2^1`. -/
+theorem bit_digit {x : Int} (h : x = 0 ∨ x = 1) : 0 ≤ x ∧ x < 2 ^ 1 := by omega
+
 /-- A satisfied slot is the integer identity `lval B lhs = lval B rhs`. -/
 theorem slot_sound (cfg : LimbCfg) (S : Slot) (tbl : String) (ν : String → Int)
     (hfit : slotFits cfg S = true) (hl : S.lhs.Ok ν) (hr : S.rhs.Ok ν)
-    (hc : ∀ c ∈ slotCarryCols cfg S, ν c = 0 ∨ ν c = 1)
+    (hc : ∀ c ∈ slotCarryCols cfg S, 0 ≤ ν c ∧ ν c < 2 ^ S.cdig)
     (hg : ∀ g ∈ slotGates cfg tbl S, evalZ ν g.expr % (p61 : Int) = 0) :
     lval cfg.B (S.lhs.ev ν) = lval cfg.B (S.rhs.ev ν) := by
-  obtain ⟨hg0, hcb, hfit⟩ := of_decide_eq_true hfit
+  obtain ⟨hg0, hcb, hd0, hdvd, hfit⟩ := of_decide_eq_true hfit
   have hB : (0 : Int) ≤ (cfg.B : Int) := Int.natCast_nonneg _
   have hlb := S.lhs.ev_bd ν hl
   have hrb := S.rhs.ev_bd ν hr
@@ -418,16 +600,19 @@ theorem slot_sound (cfg : LimbCfg) (S : Slot) (tbl : String) (ν : String → In
   have hcarry : ∀ j, j + 1 < 0 + slotGroups cfg S →
       -(S.off : Int) ≤ evalZ ν (S.carryE j) ∧ evalZ ν (S.carryE j) ≤ S.off := by
     intro j hj
-    have hb := bits_bd ν ((List.range S.cb).map (S.cbitCol j)) (by
+    have hb := carryDigits_bd ν S.cdig ((List.range S.ndig).map (S.cbitCol j)) (by
       intro c hc'
       apply hc
       simp only [slotCarryCols, List.mem_flatMap, List.mem_range]
       exact ⟨j, by omega, hc'⟩)
-    have he : evalZ ν (S.carryE j) = lval 2 (((List.range S.cb).map (S.cbitCol j)).map ν) - S.off := by
-      rw [← evalZ_bits, List.map_map]
+    have he : evalZ ν (S.carryE j) =
+        lval ((2 : Int) ^ S.cdig) (((List.range S.ndig).map (S.cbitCol j)).map ν) - S.off := by
+      simp only [Slot.carryE, evalZ, evalZ_elval, List.map_map, Int.natCast_pow]
       rfl
+    have hw : S.cdig * S.ndig = S.cb := by
+      simp only [Slot.ndig]; exact Nat.mul_div_cancel' (Nat.dvd_of_mod_eq_zero hdvd)
     rw [he]
-    simp only [List.length_map, List.length_range] at hb
+    simp only [List.length_map, List.length_range, hw] at hb
     omega
   have hpadL : (lpad (0 : Int) S.len (S.lhs.ev ν)).length ≤ S.len := by
     rw [length_lpad, ← S.lhs.toPoly_ev ν, List.length_map]

@@ -1,4 +1,5 @@
 import Dsig.Emit.P256.Spec
+import Dsig.Emit.P256.Fold
 
 /-! # The ECDSA verification descriptor
 
@@ -70,6 +71,19 @@ structure ECfg where
   offL : Nat
   /-- Bits per limb of the scalar accumulators on the bus. -/
   UW : Nat
+  /-- Limbs of the quotients `q0 .. q3` of `ec`. -/
+  LqE : Nat := Lq
+  /-- `ec`'s numbers and carry digits are limbs range-checked by LogUp pulls into the table
+  `rng` of `2^W` rows, not bit columns. -/
+  pull : Bool := false
+  /-- `ec`'s product slots fold their high coefficients by `foldPos`, `foldNeg` (`Fold.lean`). -/
+  fold : Bool := false
+  foldPos : List (List Nat) := []
+  foldNeg : List (List Nat) := []
+  /-- Carry bits of a product slot of `fin` and `key`. -/
+  cbFK : Nat := cb
+  /-- Carry bits of a linear slot of `fin` and `key`. -/
+  cbLinFK : Nat := cbLin
 
 def eqG (name tbl : String) (a b : EmitExpr) : EmitPolyGate := { name, table := tbl, expr := .sub a b }
 
@@ -84,13 +98,19 @@ def qbits : Nat := c.cfg.W * c.Lq
 /-- Limbs of a scalar accumulator. -/
 def UL : Nat := (c.nbits + c.UW - 1) / c.UW
 def offQ : Nat := c.B ^ c.Lq / 2
+def qbitsE : Nat := c.cfg.W * c.LqE
+def offQE : Nat := c.B ^ c.LqE / 2
+/-- Bits per carry digit of `ec`'s slots. -/
+def ecDig : Nat := if c.pull then c.cfg.W else 1
 
 def num (nm : String) : PX := .num (limbCols nm c.L) (c.B - 1)
 def numQ (nm : String) : PX := .num (limbCols nm c.Lq) (c.B - 1)
+def numQE (nm : String) : PX := .num (limbCols nm c.LqE) (c.B - 1)
 def constN (L x : Nat) : PX := .const (digits c.B L x)
 def pP : PX := c.constN c.L c.C.p
 def pN : PX := c.constN c.L c.C.n
 def offP : PX := c.constN (c.L + c.Lq) (c.offQ * c.C.p)
+def offPE : PX := c.constN (c.L + c.LqE) (c.offQE * c.C.p)
 def offLP : PX := c.constN (c.L + 1) (c.offL * c.C.p)
 def onePX : PX := .const [1]
 def fl (nm : String) : SX := .v nm 1
@@ -103,62 +123,70 @@ def ecT : String := "ec"
 def fDE : SX := .add (fl "fd") (fl "fe")
 def fCD : SX := .add (fl "fc") (fl "fd")
 
-def s0 : Slot :=
-  { name := "s0"
-    lhs := .add (.add (.scale (fl "fe") (.mul (c.num "inv") (c.num "x2")))
-      (.scale (fl "fd") (.scale (.c 2) (.mul (c.num "inv") (c.num "y1"))))) c.offP
-    rhs := .add (.add (.scale (fl "fe") (.mul (c.num "inv") (c.num "x1"))) (.scale fDE onePX))
-      (.mul (c.numQ "q0") c.pP)
-    cb := c.cb }
+/-- `lhs ≡ rhs (mod p)` with the quotient `q`: the identity
+`lhs + offQE · p = rhs + q · p`, or, with `fold`, the same identity between the folded sides
+(`pos · lhs + neg · rhs + offQE · p = neg · lhs + pos · rhs + q · p`), whose two folds of each
+side are congruent to it (`fold_cg`). -/
+def modSlot (name : String) (lhs rhs : PX) (q : String) : Slot :=
+  if c.fold then
+    { name
+      lhs := .add (.add (.fold c.foldPos lhs) (.fold c.foldNeg rhs)) c.offPE
+      rhs := .add (.add (.fold c.foldNeg lhs) (.fold c.foldPos rhs)) (.mul (c.numQE q) c.pP)
+      cb := c.cb, cdig := c.ecDig }
+  else
+    { name, lhs := .add lhs c.offPE, rhs := .add rhs (.mul (c.numQE q) c.pP), cb := c.cb, cdig := c.ecDig }
 
-def s1 : Slot :=
-  { name := "s1"
-    lhs := .add (.add (.scale (fl "fe") (.add (.mul (c.num "lam") (c.num "x2")) (c.num "y1")))
-      (.scale (fl "fd") (.scale (.c 2) (.mul (c.num "lam") (c.num "y1"))))) c.offP
-    rhs := .add (.add (.scale (fl "fe") (.add (.mul (c.num "lam") (c.num "x1")) (c.num "y2")))
-      (.scale (fl "fd") (.add (.scale (.c 3) (.mul (c.num "x1") (c.num "x1"))) (c.constN c.L c.C.a))))
-      (.mul (c.numQ "q1") c.pP)
-    cb := c.cb }
+def s0L : PX := .add (.scale (fl "fe") (.mul (c.num "inv") (c.num "x2")))
+  (.scale (fl "fd") (.scale (.c 2) (.mul (c.num "inv") (c.num "y1"))))
+def s0R : PX := .add (.scale (fl "fe") (.mul (c.num "inv") (c.num "x1"))) (.scale fDE onePX)
+def s1L : PX := .add (.scale (fl "fe") (.add (.mul (c.num "lam") (c.num "x2")) (c.num "y1")))
+  (.scale (fl "fd") (.scale (.c 2) (.mul (c.num "lam") (c.num "y1"))))
+def s1R : PX := .add (.scale (fl "fe") (.add (.mul (c.num "lam") (c.num "x1")) (c.num "y2")))
+  (.scale (fl "fd") (.add (.scale (.c 3) (.mul (c.num "x1") (c.num "x1"))) (c.constN c.L c.C.a)))
+def s2L : PX := .scale fDE (.mul (c.num "lam") (c.num "lam"))
+def s2R : PX := .scale fDE (.add (.add (c.num "x1") (c.num "x2")) (c.num "x3"))
+def s3L : PX := .scale fDE (.mul (c.num "lam") (c.num "x1"))
+def s3R : PX := .scale fDE (.add (.add (.mul (c.num "lam") (c.num "x3")) (c.num "y1")) (c.num "y3"))
 
-def s2 : Slot :=
-  { name := "s2"
-    lhs := .add (.scale fDE (.mul (c.num "lam") (c.num "lam"))) c.offP
-    rhs := .add (.scale fDE (.add (.add (c.num "x1") (c.num "x2")) (c.num "x3"))) (.mul (c.numQ "q2") c.pP)
-    cb := c.cb }
-
-def s3 : Slot :=
-  { name := "s3"
-    lhs := .add (.scale fDE (.mul (c.num "lam") (c.num "x1"))) c.offP
-    rhs := .add (.scale fDE (.add (.add (.mul (c.num "lam") (c.num "x3")) (c.num "y1")) (c.num "y3")))
-      (.mul (c.numQ "q3") c.pP)
-    cb := c.cb }
+def s0 : Slot := c.modSlot "s0" c.s0L c.s0R "q0"
+def s1 : Slot := c.modSlot "s1" c.s1L c.s1R "q1"
+def s2 : Slot := c.modSlot "s2" c.s2L c.s2R "q2"
+def s3 : Slot := c.modSlot "s3" c.s3L c.s3R "q3"
 
 def lx : Slot :=
   { name := "lx"
     lhs := .add (.scale fCD (c.num "x1")) c.offLP
     rhs := .add (.scale fCD (c.num "x2")) (.scale (c.small "kx") c.pP)
-    cb := c.cbLin }
+    cb := c.cbLin, cdig := c.ecDig }
 
 def ly : Slot :=
   { name := "ly"
     lhs := .add (.add (.scale (fl "fc") (.add (c.num "y1") (c.num "y2"))) (.scale (fl "fd") (c.num "y1"))) c.offLP
     rhs := .add (.scale (fl "fd") (c.num "y2")) (.scale (c.small "ky") c.pP)
-    cb := c.cbLin }
+    cb := c.cbLin, cdig := c.ecDig }
 
 def ecSlots : List Slot := [c.s0, c.s1, c.s2, c.s3, c.lx, c.ly]
 
 /-- Numbers of `ec` committed as bits: `(name, limbs, bits)`. -/
 def ecNums : List (String × Nat × Nat) :=
   [("lam", c.L, c.nbits), ("inv", c.L, c.nbits), ("x3", c.L, c.nbits), ("y3", c.L, c.nbits),
-   ("q0", c.Lq, c.qbits), ("q1", c.Lq, c.qbits), ("q2", c.Lq, c.qbits), ("q3", c.Lq, c.qbits),
+   ("q0", c.LqE, c.qbitsE), ("q1", c.LqE, c.qbitsE), ("q2", c.LqE, c.qbitsE), ("q3", c.LqE, c.qbitsE),
    ("kx", 1, c.kBits), ("ky", 1, c.kBits)]
 
 def ecFlagCols : List String :=
   ["fa", "fb", "fc", "fd", "fe", "so", "sg", "sq", "sgq", "inf1", "inf2", "inf3", "gqinf"]
 
 def ecBitCols : List String :=
-  ecFlagCols ++ c.ecNums.flatMap (fun (nm, _, n) => bitCols nm n) ++
-  c.ecSlots.flatMap (slotCarryCols c.cfg)
+  ecFlagCols ++ (if c.pull then [] else c.ecNums.flatMap (fun (nm, _, n) => bitCols nm n)) ++
+  (if c.pull then [] else c.ecSlots.flatMap (slotCarryCols c.cfg))
+
+/-- Carry digit columns committed as limbs (with `pull`). -/
+def ecDigitCols : List String := if c.pull then c.ecSlots.flatMap (slotCarryCols c.cfg) else []
+
+/-- Columns of `ec` range-checked to `[0, 2^W)` by a pull into `rng` (with `pull`): the limbs of
+`ecNums` and the carry digits. -/
+def ecRangeCols : List String :=
+  if c.pull then c.ecNums.flatMap (fun (nm, l, _) => limbCols nm l) ++ c.ecDigitCols else []
 
 def uaCols (nm : String) : List String := (List.range c.UL).map fun j => s!"{nm}{j}"
 
@@ -190,7 +218,8 @@ def ecPubCols : List String := limbCols "qx" c.L ++ limbCols "qy" c.L
 
 def ecTable : EmitTable :=
   { name := ecT, logRows := c.logRows
-    columns := c.ecPreCols ++ c.ecPubCols.map .pubCol ++ (c.ecValueCols ++ c.ecBitCols).map .committed }
+    columns := c.ecPreCols ++ c.ecPubCols.map .pubCol ++
+      (c.ecValueCols ++ c.ecDigitCols ++ c.ecBitCols).map .committed }
 
 def col (s : String) : EmitExpr := .col s
 def lc (nm : String) (i : Nat) : EmitExpr := .col (limbCol nm i)
@@ -248,7 +277,8 @@ def numGates (tbl : String) (nums : List (String × Nat × Nat)) : List EmitPoly
   nums.flatMap fun (nm, l, n) => packGates c.cfg.W tbl nm l n
 
 def ecGates : List EmitPolyGate :=
-  boolGates ecT c.ecBitCols ++ c.numGates ecT c.ecNums ++ flagGates ++ c.g1Gates ++ c.p2Gates ++
+  boolGates ecT c.ecBitCols ++ (if c.pull then [] else c.numGates ecT c.ecNums) ++ flagGates ++
+  c.g1Gates ++ c.p2Gates ++
   c.cpGates ++ c.accGates ++ c.ecSlots.flatMap (slotGates c.cfg ecT)
 
 /-! ### Table `fin` -/
@@ -256,23 +286,23 @@ def ecGates : List EmitPolyGate :=
 def finT : String := "fin"
 
 def n1 : Slot :=
-  { name := "n1", lhs := .mul (c.num "s") (c.num "w"), rhs := .add onePX (.mul (c.numQ "qa") c.pN), cb := c.cb }
+  { name := "n1", lhs := .mul (c.num "s") (c.num "w"), rhs := .add onePX (.mul (c.numQ "qa") c.pN), cb := c.cbFK }
 
 def n2 : Slot :=
   { name := "n2", lhs := .mul (c.num "e") (c.num "w")
-    rhs := .add (c.num "u1") (.mul (c.numQ "qb") c.pN), cb := c.cb }
+    rhs := .add (c.num "u1") (.mul (c.numQ "qb") c.pN), cb := c.cbFK }
 
 def n3 : Slot :=
   { name := "n3", lhs := .mul (c.num "xc") (c.num "w")
-    rhs := .add (c.num "u2") (.mul (c.numQ "qc") c.pN), cb := c.cb }
+    rhs := .add (c.num "u2") (.mul (c.numQ "qc") c.pN), cb := c.cbFK }
 
 /-- `x + z + 1 = m`. -/
 def ltSlot (name x z : String) (m : PX) : Slot :=
-  { name, lhs := .add (.add (c.num x) (c.num z)) onePX, rhs := m, cb := c.cbLin }
+  { name, lhs := .add (.add (c.num x) (c.num z)) onePX, rhs := m, cb := c.cbLinFK }
 
 /-- The accumulator's abscissa `xr` is `xc` modulo `p`. -/
 def fx : Slot :=
-  { name := "fx", lhs := c.num "xr", rhs := .add (c.num "xc") (.scale (c.small "kf") c.pP), cb := c.cbLin }
+  { name := "fx", lhs := c.num "xr", rhs := .add (c.num "xc") (.scale (c.small "kf") c.pP), cb := c.cbLinFK }
 
 def finSlots : List Slot :=
   [c.n1, c.n2, c.n3, c.ltSlot "ru1" "u1" "zu1" c.pN, c.ltSlot "ru2" "u2" "zu2" c.pN, c.fx]
@@ -305,14 +335,14 @@ def keyT : String := "key"
 /-- `t ≡ qx²`. -/
 def c1 : Slot :=
   { name := "c1", lhs := .mul (c.num "qx") (c.num "qx")
-    rhs := .add (c.num "t") (.mul (c.numQ "qd") c.pP), cb := c.cb }
+    rhs := .add (c.num "t") (.mul (c.numQ "qd") c.pP), cb := c.cbFK }
 
 /-- `qy² ≡ t · qx + a · qx + b`. -/
 def c2 : Slot :=
   { name := "c2", lhs := .add (.mul (c.num "qy") (c.num "qy")) c.offP
     rhs := .add (.add (.add (.mul (c.num "t") (c.num "qx")) (.mul (c.constN c.L c.C.a) (c.num "qx")))
       (c.constN c.L c.C.b)) (.mul (c.numQ "qe") c.pP)
-    cb := c.cb }
+    cb := c.cbFK }
 
 def keySlots : List Slot :=
   [c.ltSlot "rxc" "xc" "zxc" c.pP, c.ltSlot "rqx" "qx" "zqx" c.pP, c.ltSlot "rqy" "qy" "zqy" c.pP, c.c1, c.c2]
@@ -394,12 +424,29 @@ def gqPull : EmitLogUpPull :=
     sourceTuple := [.const 1, col "gqinf"] ++ (limbCols "gqx" c.L ++ limbCols "gqy" c.L).map .col
     targetTuple := [col "kg", col "inf3"] ++ (limbCols "x3" c.L ++ limbCols "y3" c.L).map .col }
 
+/-! ### Table `rng` (with `pull`) -/
+
+def rngT : String := "rng"
+
+/-- The multiplicity column of the pull of `k`. -/
+def rngMult (k : String) : String := s!"m_{k}"
+
+/-- `v` runs over `[0, 2^W)`; one multiplicity column per range-checked column of `ec`. -/
+def rngTable : EmitTable :=
+  { name := rngT, logRows := c.cfg.W
+    columns := [.preprocessedIndex "v"] ++ c.ecRangeCols.map fun k => .committed (rngMult k) }
+
+/-- Every row of `ec` looks `k` up in `rng`. -/
+def rngPull (k : String) : EmitLogUpPull :=
+  { name := s!"rng_{k}", source := ecT, target := rngT, selector := .const 1, multiplicity := rngMult k
+    sourceTuple := [col k], targetTuple := [col "v"] }
+
 end ECfg
 
 def ecdsaDescriptor (c : ECfg) : CanonicalDescriptor :=
-  { tables := [c.ecTable, c.finTable, c.keyTable]
+  { tables := [c.ecTable, c.finTable, c.keyTable] ++ (if c.pull then [c.rngTable] else [])
     polyGates := c.ecGates ++ c.finGates ++ c.keyGates
-    logupPulls := [c.gqPull]
+    logupPulls := c.gqPull :: c.ecRangeCols.map ECfg.rngPull
     linmemBuses := [c.stateBus, c.xcBus]
     beforeBounds := []
     keccakCalls := [] }
@@ -412,5 +459,22 @@ def p256EcdsaCfg : ECfg :=
 def p256EcdsaDescriptor : CanonicalDescriptor := ecdsaDescriptor p256EcdsaCfg
 
 #guard (validateDescriptor p256EcdsaDescriptor).isOk
+
+/-- Byte limbs, 4-limb carry groups. -/
+def cfg8 : LimbCfg := { W := 8, g := 4 }
+
+/-- **Variant A**: P-256 over byte limbs aligned with `p = t^32 - t^28 + t^24 + t^12 - 1`
+(`t = 2^8`). `ec`'s numbers and carry digits are range-checked by pulls into `rng` (256 rows),
+its product slots fold their high coefficients by the Solinas matrix (`solinasCols`), so each
+quotient is 3 limbs; `fin` and `key` (two rows each) keep bit columns. -/
+def p256EcdsaCfgA : ECfg :=
+  { C := p256, K := 256, logRows := 9, cfg := cfg8, L := 32, Lq := 33, cb := 24, cbLin := 16, kBits := 8,
+    offL := 20, UW := 32, LqE := 3, pull := true, fold := true, cbFK := 15, cbLinFK := 10,
+    foldPos := (solinasCols 32 (p256Red 8)).1, foldNeg := (solinasCols 32 (p256Red 8)).2 }
+
+def p256EcdsaDescriptorA : CanonicalDescriptor := ecdsaDescriptor p256EcdsaCfgA
+
+-- Not yet valid: `ec_gq` carries 66 tuple entries and `ec_state` 82, above the IR cap of 64.
+-- #guard (validateDescriptor p256EcdsaDescriptorA).isOk
 
 end Dsig.Emit.P256
