@@ -14,11 +14,18 @@
 //!   `β_nec = 0.8` and stopped falling, or after `β_art = 0.36` of all iterations;
 //! * primal weight `ω` updated at each restart from the primal and dual movement.
 //!
-//! **Fixed-point variant** ([`Arith::Fixed`]): iterates are integers at per-coordinate public
-//! scales (`2^frac_bits` times the power-of-two preconditioned value), the step is constant
-//! (`η = 0.95/‖Ã‖₂`), restarts happen on a fixed public schedule to the average, and every
-//! product is rounded back to the scale. This is the arithmetic a 3PC would run on shares; a
-//! data-independent schedule means no secret-dependent branch.
+//! **Fixed-point variant** ([`Arith::Fixed`]): the preconditioner is rounded to powers of two,
+//! so `Ã` has dyadic entries when `A` does, and `Ãx` on grid points is exact. Iterates live on
+//! the grid `2^-frac_bits` (in preconditioned units); the step `η` and weight `ω` are public
+//! powers of two, so `τ` and `σ` are shifts; every gradient is rounded to the grid before the
+//! shift and every projected iterate after it. The average is the running sum of grid points
+//! divided by the public iteration count since the restart, rounded to the grid. Restarts go to
+//! the average at doubling intervals, a public schedule. No step depends on a secret comparison
+//! except the clamps themselves, which is the arithmetic a 3PC would run on shares. The
+//! simulation runs in `f64`: grid values times the few-bit dyadic entries of `Ã` stay well
+//! inside the 53-bit mantissa for `frac_bits ≤ 32` at these magnitudes, so it is the integer
+//! computation, except that non-dyadic data (`b`, box bounds) enter as their nearest `f64`
+//! where a 3PC would round them to the grid at input.
 //!
 //! **Certificate** ([`extract`]): `y` rounded to dyadics and clipped to the sign its row allows
 //! (always a valid dual for the *true* LP, the box absorbs the residual); `x` rounded to dyadics
@@ -75,8 +82,13 @@ impl Default for Options {
 impl Lp {
     /// The same LP with every box `[lo, hi]` of a variable selected by `which` shrunk to
     /// `[lo + δw, hi − δw]` (`w` the width), and every inequality right-hand side lowered by
-    /// `row_delta`. A point of the tightened LP is a point of this one.
-    pub fn tightened(&self, delta: &Q, which: impl Fn(usize) -> bool, row_delta: &Q) -> Lp {
+    /// `row_delta`. A point of the tightened LP is a point of this one. `δ` must lie in
+    /// `[0, 1/2)` and `row_delta` be nonnegative, or the result would not be a tightening.
+    pub fn tightened(&self, delta: &Q, which: impl Fn(usize) -> bool, row_delta: &Q) -> Result<Lp, super::lp::LpError> {
+        let half = Q::new(1.into(), 2.into());
+        if delta < &Q::zero() || delta >= &half || row_delta < &Q::zero() {
+            return Err(super::lp::LpError::Shape);
+        }
         let mut t = self.clone();
         for j in 0..self.vars() {
             if which(j) {
@@ -88,7 +100,7 @@ impl Lp {
         for r in t.rows.iter_mut().filter(|r| r.sense == Sense::Le) {
             r.rhs -= row_delta;
         }
-        t
+        Ok(t)
     }
 }
 
@@ -218,6 +230,13 @@ fn spectral_norm(a: &Sparse, n: usize, m: usize) -> f64 {
     s.sqrt()
 }
 
+/// `√(‖Ã‖₁ ‖Ã‖∞)`, an upper bound on the spectral norm.
+fn operator_bound(a: &Sparse, n: usize, m: usize) -> f64 {
+    let n1 = (0..n).map(|j| a.cols[j].iter().map(|&(_, v)| v.abs()).sum::<f64>()).fold(0.0, f64::max);
+    let ninf = (0..m).map(|i| a.rows[i].iter().map(|&(_, v)| v.abs()).sum::<f64>()).fold(0.0, f64::max);
+    (n1 * ninf).sqrt()
+}
+
 /// One certified run.
 #[derive(Clone, Debug)]
 pub struct PdhgResult {
@@ -261,17 +280,23 @@ pub fn solve(true_lp: &Lp, solve_lp: &Lp, gap: &GapBound, opts: &Options, warm: 
     let proj_y = |i: usize, v: f64| round(if s.le[i] { v.max(0.0) } else { v });
     let mut x: Vec<f64> = (0..n).map(|j| proj_x(j, warm.map_or(0.0, |(x, _)| x[j] / s.dc[j]))).collect();
     let mut y: Vec<f64> = (0..m).map(|i| proj_y(i, warm.map_or(0.0, |(_, y)| y[i] / s.dr[i]))).collect();
-    let norm_a = spectral_norm(&s.a, n, m).max(1e-12);
+    // ‖Ã‖₂ ≤ √(‖Ã‖₁‖Ã‖∞) always; the constant-step modes use this guaranteed bound, the adaptive
+    // mode starts from the (possibly low) power-iteration estimate and corrects itself
+    let op_bound = operator_bound(&s.a, n, m).max(1e-12);
     let adaptive = opts.adaptive_step && fixed.is_none();
     let restarts_on = opts.restarts;
     let weights_on = opts.primal_weight_updates && fixed.is_none();
-    let mut eta = 0.95 / norm_a;
-    if fixed.is_some() {
-        // a public power-of-two step at or below 0.95/‖Ã‖
-        eta = f64::powi(2.0, eta.log2().floor() as i32);
-    }
+    let mut eta = if adaptive { 0.95 / spectral_norm(&s.a, n, m).max(1e-12) } else { 0.95 / op_bound };
     let mut omega = opts.initial_primal_weight;
+    if fixed.is_some() {
+        // public powers of two: τ = η/ω and σ = ηω are then shifts
+        eta = f64::powi(2.0, eta.log2().floor() as i32);
+        omega = pow2_round(omega);
+    }
+    // averaging: the f64 modes weight by the step; the fixed mode sums iterates (exact on the
+    // grid) and divides by the public count when the average is read
     let (mut x_avg, mut y_avg) = (x.clone(), y.clone());
+    let (mut x_sum, mut y_sum) = (vec![0.0; n], vec![0.0; m]);
     let mut w_sum = 0.0;
     let (mut x_last, mut y_last) = (x.clone(), y.clone());
     let mut kkt_last = f64::INFINITY;
@@ -282,63 +307,93 @@ pub fn solve(true_lp: &Lp, solve_lp: &Lp, gap: &GapBound, opts: &Options, warm: 
     let mut atx = vec![0.0; n];
     let mut ax = vec![0.0; m];
     let mut ax_new = vec![0.0; m];
+    let (mut xn, mut yn) = (vec![0.0; n], vec![0.0; m]);
+    let mut adx = vec![0.0; m];
+    let mut scratch_m = vec![0.0; m];
+    let mut scratch_n = vec![0.0; n];
     s.a.aty(&y, &mut atx);
     s.a.ax(&x, &mut ax);
     // the KKT error of a scaled point: primal residual and |gap| relative to the data
-    let kkt = |x: &[f64], y: &[f64]| -> f64 {
-        let mut axv = vec![0.0; m];
-        s.a.ax(x, &mut axv);
-        let pres: f64 = (0..m).map(|i| { let r = axv[i] - s.b[i]; if s.le[i] { r.max(0.0) } else { r } }).map(|r| r * r).sum::<f64>().sqrt();
-        let mut aty = vec![0.0; n];
-        s.a.aty(y, &mut aty);
+    let mut kkt = |x: &[f64], y: &[f64]| -> f64 {
+        s.a.ax(x, &mut scratch_m);
+        let pres: f64 = (0..m).map(|i| { let r = scratch_m[i] - s.b[i]; if s.le[i] { r.max(0.0) } else { r } }).map(|r| r * r).sum::<f64>().sqrt();
+        s.a.aty(y, &mut scratch_n);
         let pobj: f64 = (0..n).map(|j| s.c[j] * x[j]).sum();
-        let dobj: f64 = (0..n).map(|j| { let r = s.c[j] + aty[j]; if r > 0.0 { r * s.lo[j] } else { r * s.hi[j] } }).sum::<f64>() - (0..m).map(|i| s.b[i] * y[i]).sum::<f64>();
+        let dobj: f64 = (0..n).map(|j| { let r = s.c[j] + scratch_n[j]; if r > 0.0 { r * s.lo[j] } else { r * s.hi[j] } }).sum::<f64>() - (0..m).map(|i| s.b[i] * y[i]).sum::<f64>();
         pres / (1.0 + norm(&s.b)) + (pobj - dobj).abs() / (1.0 + pobj.abs() + dobj.abs())
     };
     let unscale = |x: &[f64], y: &[f64]| -> (Vec<f64>, Vec<f64>) { ((0..n).map(|j| x[j] * s.dc[j]).collect(), (0..m).map(|i| y[i] * s.dr[i]).collect()) };
     let mut k = 0usize;
     while k < opts.max_iters {
         // one step, adaptive or constant
-        let (mut xn, mut yn);
         loop {
             let tau = eta / omega;
             let sigma = eta * omega;
-            xn = (0..n).map(|j| proj_x(j, x[j] - tau * round(s.c[j] + atx[j]))).collect::<Vec<f64>>();
+            for j in 0..n {
+                xn[j] = proj_x(j, x[j] - tau * round(s.c[j] + atx[j]));
+            }
             s.a.ax(&xn, &mut ax_new);
-            yn = (0..m).map(|i| proj_y(i, y[i] + sigma * round(2.0 * ax_new[i] - ax[i] - s.b[i]))).collect::<Vec<f64>>();
+            for i in 0..m {
+                yn[i] = proj_y(i, y[i] + sigma * round(2.0 * ax_new[i] - ax[i] - s.b[i]));
+            }
             if !adaptive {
                 break;
             }
-            let dx: Vec<f64> = (0..n).map(|j| xn[j] - x[j]).collect();
-            let dy: Vec<f64> = (0..m).map(|i| yn[i] - y[i]).collect();
-            let mut adx = vec![0.0; m];
-            s.a.ax(&dx, &mut adx);
-            let inter = (0..m).map(|i| dy[i] * adx[i]).sum::<f64>().abs();
-            let movement = 0.5 * omega * dx.iter().map(|v| v * v).sum::<f64>() + 0.5 / omega * dy.iter().map(|v| v * v).sum::<f64>();
+            // Δx, Δy and ΔyᵀÃΔx without fresh allocations: ÃΔx = Ãxₙ − Ãx
+            let mut dx2 = 0.0;
+            for j in 0..n {
+                dx2 += (xn[j] - x[j]).powi(2);
+            }
+            let mut dy2 = 0.0;
+            let mut inter = 0.0;
+            for i in 0..m {
+                let dy = yn[i] - y[i];
+                dy2 += dy * dy;
+                adx[i] = ax_new[i] - ax[i];
+                inter += dy * adx[i];
+            }
+            let inter = inter.abs();
+            let movement = 0.5 * omega * dx2 + 0.5 / omega * dy2;
             let eta_max = if inter > 0.0 { movement / inter } else { f64::INFINITY };
-            let kk = (k + 1) as f64;
-            let eta_next = (1.0 - kk.powf(-0.3)) * eta_max;
-            let eta_next = eta_next.min((1.0 + kk.powf(-0.6)) * eta);
+            // PDLP's rule with its iteration counter starting at 1 (k + 2 here), so the first
+            // shrink factor 1 − 2^-0.3 is positive
+            let kk = (k + 2) as f64;
+            let eta_next = ((1.0 - kk.powf(-0.3)) * eta_max).min((1.0 + kk.powf(-0.6)) * eta);
             if eta <= eta_max {
                 eta = eta_next;
                 break;
             }
             eta = eta_next;
         }
-        x = xn;
-        y = yn;
+        std::mem::swap(&mut x, &mut xn);
+        std::mem::swap(&mut y, &mut yn);
         std::mem::swap(&mut ax, &mut ax_new);
         s.a.aty(&y, &mut atx);
         k += 1;
         since_restart += 1;
-        // running average weighted by the step
-        w_sum += eta;
-        let f = eta / w_sum;
-        for j in 0..n {
-            x_avg[j] += f * (x[j] - x_avg[j]);
-        }
-        for i in 0..m {
-            y_avg[i] += f * (y[i] - y_avg[i]);
+        if fixed.is_some() {
+            for j in 0..n {
+                x_sum[j] += x[j];
+            }
+            for i in 0..m {
+                y_sum[i] += y[i];
+            }
+            let inv = 1.0 / since_restart as f64;
+            for j in 0..n {
+                x_avg[j] = proj_x(j, x_sum[j] * inv);
+            }
+            for i in 0..m {
+                y_avg[i] = proj_y(i, y_sum[i] * inv);
+            }
+        } else {
+            w_sum += eta;
+            let f = eta / w_sum;
+            for j in 0..n {
+                x_avg[j] += f * (x[j] - x_avg[j]);
+            }
+            for i in 0..m {
+                y_avg[i] += f * (y[i] - y_avg[i]);
+            }
         }
         // certificate attempts on the current and the average iterate
         if k % opts.check_every == 0 {
@@ -376,16 +431,12 @@ pub fn solve(true_lp: &Lp, solve_lp: &Lp, gap: &GapBound, opts: &Options, warm: 
                 if use_avg {
                     x.clone_from(&x_avg);
                     y.clone_from(&y_avg);
-                    if fixed.is_some() {
-                        x.iter_mut().enumerate().for_each(|(j, v)| *v = proj_x(j, *v));
-                        y.iter_mut().enumerate().for_each(|(i, v)| *v = proj_y(i, *v));
-                    }
                     s.a.ax(&x, &mut ax);
                     s.a.aty(&y, &mut atx);
                 }
                 if weights_on {
-                    let dxn = norm(&(0..n).map(|j| x[j] - x_last[j]).collect::<Vec<_>>());
-                    let dyn_ = norm(&(0..m).map(|i| y[i] - y_last[i]).collect::<Vec<_>>());
+                    let dxn = (0..n).map(|j| (x[j] - x_last[j]).powi(2)).sum::<f64>().sqrt();
+                    let dyn_ = (0..m).map(|i| (y[i] - y_last[i]).powi(2)).sum::<f64>().sqrt();
                     if dxn > 1e-10 && dyn_ > 1e-10 {
                         omega = (0.5 * (dyn_ / dxn).ln() + 0.5 * omega.ln()).exp();
                     }
@@ -394,6 +445,8 @@ pub fn solve(true_lp: &Lp, solve_lp: &Lp, gap: &GapBound, opts: &Options, warm: 
                 y_last.clone_from(&y);
                 x_avg.clone_from(&x);
                 y_avg.clone_from(&y);
+                x_sum.iter_mut().for_each(|v| *v = 0.0);
+                y_sum.iter_mut().for_each(|v| *v = 0.0);
                 w_sum = 0.0;
                 kkt_last = if fixed.is_some() { f64::INFINITY } else { kc };
                 kkt_prev_cand = f64::INFINITY;
@@ -422,7 +475,7 @@ fn float_gap_ok(lp: &Lp, x: &[f64], y: &[f64], gap: &GapBound) -> bool {
     let slack = 1.0 + 1e-6;
     match gap {
         GapBound::Absolute(t) => p - d <= to_f64(t) * slack,
-        GapBound::Relative(rho) => p - d <= to_f64(rho) * d.abs() * slack,
+        GapBound::Relative(rho) => p - d <= to_f64(rho) * p.abs().min(d.abs()) * slack,
     }
 }
 
@@ -547,7 +600,7 @@ mod tests {
     fn pdhg_certifies_half_a_percent_on_the_fifty_bus_step() {
         let net = DcOpf::generate(BUS50, 0).step();
         let lp = net.lp();
-        let tight = lp.tightened(&q_frac(1, 200), lines_only(&net), &q(0));
+        let tight = lp.tightened(&q_frac(1, 200), lines_only(&net), &q(0)).unwrap();
         let gap = GapBound::Relative(q_frac(1, 200));
         let r = solve(&lp, &tight, &gap, &Options::default(), None).unwrap();
         let v = r.certificate.check(&lp, &gap).unwrap();

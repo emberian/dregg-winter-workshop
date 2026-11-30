@@ -13,6 +13,11 @@
 //! [`super::exact::solve`], and the result is an [`LpCertificate`] that must pass the exact
 //! check with gap `0`. A basis that float pivoting wrongly believes optimal shows up as a
 //! failed exact check ([`SimplexError::NotExactlyOptimal`]), not as a wrong answer.
+//!
+//! Degenerate pivots can cycle under the largest-violation rule. After
+//! [`BLAND_AFTER_PER_VAR`]` · (n + m)` pivots both choices switch to smallest index (Bland's
+//! rule; with the Harris tolerance the entering choice is smallest index among near-minimal
+//! ratios, so the no-cycling guarantee is the exact-arithmetic one only approximately).
 
 use super::exact;
 use super::lp::{CertError, GapBound, Lp, LpCertificate, Q, Sense, to_f64};
@@ -20,6 +25,8 @@ use num_bigint::BigInt;
 use num_traits::{Signed, Zero};
 
 pub const REFACTOR_EVERY: usize = 64;
+/// Pivots per variable after which the pivot rules switch to Bland's (anti-cycling).
+pub const BLAND_AFTER_PER_VAR: usize = 4;
 const PRIMAL_TOL: f64 = 1e-9;
 const PIVOT_TOL: f64 = 1e-9;
 
@@ -174,13 +181,19 @@ fn pivot(lp: &Lp, warm: Option<&Basis>, cap: usize) -> Result<(Basis, usize, Vec
     let (s, slack_hi) = standard_form(lp)?;
     let (n, m) = (s.n, s.m);
     let mut basis = warm.cloned().unwrap_or_else(|| Basis::slack(n, m));
-    if basis.status.len() != n + m || basis.basic.len() != m || basis.basic.iter().any(|&j| basis.status[j] != Status::Basic) {
+    let mut seen = vec![false; n + m];
+    let well_formed = basis.status.len() == n + m
+        && basis.basic.len() == m
+        && basis.basic.iter().all(|&j| j < n + m && !std::mem::replace(&mut seen[j], true))
+        && (0..n + m).all(|j| seen[j] == (basis.status[j] == Status::Basic));
+    if !well_formed {
         return Err(SimplexError::BadBasis);
     }
     let mut binv = invert(&s.cols, &basis.basic, m).ok_or(SimplexError::BadBasis)?;
     let mut pivots = 0usize;
     let mut since_refactor = 0usize;
     let fixed = |j: usize| s.lo[j] == s.hi[j];
+    let bland_after = BLAND_AFTER_PER_VAR * (n + m);
     loop {
         // duals π = c_Bᵀ B⁻¹ and reduced costs; nonbasics move to their dual-feasible bound
         let mut pi = vec![0.0; m];
@@ -213,13 +226,19 @@ fn pivot(lp: &Lp, warm: Option<&Basis>, cap: usize) -> Result<(Basis, usize, Vec
             }
         }
         let xb: Vec<f64> = (0..m).map(|k| (0..m).map(|i| binv[k * m + i] * rhs[i]).sum()).collect();
-        // leaving row: largest bound violation, scaled by the box width
+        // leaving row: largest bound violation; after `bland_after` pivots, the infeasible basic
+        // variable of smallest index (Bland's rule, which cannot cycle)
+        let bland = pivots >= bland_after;
         let mut leave = None;
         let mut worst = 0.0;
         for (k, &j) in basis.basic.iter().enumerate() {
             let tol = PRIMAL_TOL * (1.0 + s.lo[j].abs().max(s.hi[j].abs()));
             let viol = if xb[k] < s.lo[j] - tol { s.lo[j] - xb[k] } else if xb[k] > s.hi[j] + tol { xb[k] - s.hi[j] } else { 0.0 };
-            if viol > worst {
+            if viol <= 0.0 {
+                continue;
+            }
+            let better = if bland { leave.is_none_or(|(kk, _): (usize, bool)| j < basis.basic[kk]) } else { viol > worst };
+            if better {
                 worst = viol;
                 leave = Some((k, xb[k] < s.lo[j]));
             }
@@ -254,7 +273,7 @@ fn pivot(lp: &Lp, warm: Option<&Basis>, cap: usize) -> Result<(Basis, usize, Vec
         let q = *cand
             .iter()
             .filter(|&&j| d[j].abs() / alpha[j].abs() <= relaxed)
-            .max_by(|&&x, &&y| alpha[x].abs().total_cmp(&alpha[y].abs()).then(y.cmp(&x)))
+            .max_by(|&&x, &&y| if bland { y.cmp(&x) } else { alpha[x].abs().total_cmp(&alpha[y].abs()).then(y.cmp(&x)) })
             .expect("the minimizer is within the relaxed ratio");
         // pivot
         let leaving = basis.basic[r];

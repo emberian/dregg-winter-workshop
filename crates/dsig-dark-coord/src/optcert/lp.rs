@@ -109,6 +109,7 @@ impl Lp {
 
     /// `r = c + Aᵀy`.
     pub fn reduced_costs(&self, y: &[Q]) -> Vec<Q> {
+        assert_eq!(y.len(), self.rows.len(), "one multiplier per row");
         let mut r = self.c.clone();
         for (row, yi) in self.rows.iter().zip(y) {
             if yi.is_zero() {
@@ -147,7 +148,8 @@ impl Lp {
 pub enum GapBound {
     /// `cᵀx − D(y) ≤ τ`.
     Absolute(Q),
-    /// `cᵀx − D(y) ≤ ρ · |D(y)|`.
+    /// `cᵀx − D(y) ≤ ρ · min(|cᵀx|, |D(y)|)`: relative to the smaller end of the bracket, so a
+    /// loose dual bound cannot widen its own allowance.
     Relative(Q),
 }
 
@@ -156,7 +158,7 @@ impl GapBound {
         let gap = primal - dual;
         match self {
             GapBound::Absolute(t) => &gap <= t,
-            GapBound::Relative(rho) => gap <= rho * dual.abs(),
+            GapBound::Relative(rho) => gap <= rho * primal.abs().min(dual.abs()),
         }
     }
 }
@@ -229,6 +231,9 @@ impl LpCertificate {
     /// integer coefficients. `None` when an entry leaves `i128`.
     pub fn farkas_rows(&self, lp: &Lp, level: &Q) -> Option<(Vec<dsig_certs::lrat_farkas::Inequality>, Vec<i128>)> {
         let n = lp.vars();
+        if self.y.len() != lp.rows.len() || lp.rows.iter().zip(&self.y).any(|(r, y)| r.sense == Sense::Le && y.is_negative()) {
+            return None;
+        }
         let mut rows: Vec<(Vec<Q>, Q, Q)> = Vec::new(); // (coeff, bound, multiplier)
         let dense = |coeffs: &[(usize, Q)]| {
             let mut v = vec![Q::zero(); n];

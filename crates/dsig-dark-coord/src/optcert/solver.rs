@@ -16,7 +16,7 @@ pub enum Backend {
     DualSimplex { pivot_cap: usize },
     /// PDHG on the LP tightened by `margin` on the variables `tighten` selects, certified against
     /// the LP as given.
-    Pdhg { options: pdhg::Options, margin: Q, tighten: Tighten },
+    Pdhg { options: pdhg::Options, margin: Q, tighten: Tighten, row_margin: Q },
 }
 
 /// Which variables a PDHG margin shrinks.
@@ -64,6 +64,8 @@ pub enum SolveError {
     /// The backend returned a certificate the exact check refused (a backend bug; never
     /// returned silently).
     Refused(super::lp::CertError),
+    /// The PDHG margin is not a tightening (`δ ∉ [0, 1/2)` or a negative row margin).
+    BadMargin,
 }
 
 pub fn solve(lp: &Lp, backend: &Backend, gap: &GapBound, warm: &Warm) -> Result<Certified, SolveError> {
@@ -73,8 +75,8 @@ pub fn solve(lp: &Lp, backend: &Backend, gap: &GapBound, warm: &Warm) -> Result<
             let r = simplex::solve(lp, warm.basis.as_ref(), *pivot_cap).map_err(SolveError::Simplex)?;
             (r.certificate, r.pivots, Some(r.basis))
         }
-        Backend::Pdhg { options, margin, tighten } => {
-            let tight = lp.tightened(margin, |j| tighten.selects(j), &Q::from_integer(0.into()));
+        Backend::Pdhg { options, margin, tighten, row_margin } => {
+            let tight = lp.tightened(margin, |j| tighten.selects(j), row_margin).map_err(|_| SolveError::BadMargin)?;
             let point = warm.point.as_ref().map(|(x, y)| (&x[..], &y[..]));
             let r = pdhg::solve(lp, &tight, gap, options, point).map_err(SolveError::Pdhg)?;
             (r.certificate, r.iterations, None)
@@ -100,7 +102,7 @@ mod tests {
         let exact = solve(&step.lp(), &Backend::DualSimplex { pivot_cap: 10_000 }, &gap, &Warm { basis: base.basis.clone(), point: None }).unwrap();
         let pd = solve(
             &step.lp(),
-            &Backend::Pdhg { options: pdhg::Options::default(), margin: q_frac(1, 200), tighten: Tighten::From(net.units.len()) },
+            &Backend::Pdhg { options: pdhg::Options::default(), margin: q_frac(1, 200), tighten: Tighten::From(net.units.len()), row_margin: q_frac(0, 1) },
             &gap,
             &Warm::default(),
         )

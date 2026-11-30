@@ -29,7 +29,7 @@ fn main() {
         let o = to_f64(&ls.objective(&opt.certificate.x));
         let nu = step.units.len();
         for margin in [(1, 1000), (2, 1000), (5, 1000), (1, 100)] {
-            let tight = ls.tightened(&q_frac(margin.0, margin.1), |j| j >= nu, &q_frac(0, 1));
+            let tight = ls.tightened(&q_frac(margin.0, margin.1), |j| j >= nu, &q_frac(0, 1)).expect("margins below one half");
             for warm in [false, true] {
                 for (aname, arith) in [("f64", Arith::F64), ("fx16", Arith::Fixed { frac_bits: 16 }), ("fx32", Arith::Fixed { frac_bits: 32 })] {
                     for (hname, full) in [("pdlp", true), ("vanilla", false)] {
