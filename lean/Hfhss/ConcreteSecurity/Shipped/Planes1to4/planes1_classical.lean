@@ -8,6 +8,11 @@ certificates and is not trusted: every theorem below is closed by kernel evaluat
 checkers (`decide +kernel`), whose soundness is proved in `Primal.lean`, `Dual.lean`, `Hybrid.lean`.
 -/
 
+-- With asynchronous elaboration the data of every checked declaration stays resident until the end
+-- of the file, so the file's peak memory grows with its number of kernel evaluations (a file whose
+-- declarations each check in under 1.8 GB peaked at 3.0 GB). Synchronous elaboration frees each one.
+set_option Elab.async false
+
 namespace Hfhss.ConcreteSecurity.Shipped
 
 open Hfhss.ConcreteSecurity
