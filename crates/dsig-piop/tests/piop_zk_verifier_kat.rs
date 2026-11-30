@@ -2,7 +2,9 @@
 //! openings, `zk::verify_zk_unopened`) and the Lean model of it (`Dsig.Piop.PiopZkVerifier`, run
 //! through the Fiat-Shamir channel of `Dsig.Piop.PiopZkFs`): honest proofs, proofs of
 //! unsatisfying witnesses, proofs with one prover message changed, and proofs with a message of
-//! the wrong length, on LogUp (`kripke_box`, `detvpa_json`) and LinMem (`umem_rw`) descriptors.
+//! the wrong length, on LogUp (`kripke_box`, `detvpa_json`) and LinMem (`umem_rw`) descriptors, with
+//! the default number of bus terms per committed inverse (`zk::PSI_GROUP`) and, on `kripke_box`,
+//! with one and three; each line records its group size.
 //!
 //! Each case records the descriptor bytes, the public columns, the proof bytes up to the WHIR
 //! openings (the Lean model stops where the commitment scheme starts) and the Rust verdict: the
@@ -20,10 +22,11 @@ use common::*;
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Transcript};
 use dsig_piop::ir::ColumnKind;
-use dsig_piop::zk::{WhirOpenings, ZkClaims, verify_zk2_unopened, verify_zk_unopened};
+use dsig_piop::zk::{
+    PSI_GROUP, WhirOpenings, ZkClaims, prove_zk_grouped, verify_zk_closed_grouped, verify_zk_unopened_grouped, verify_zk2_unopened,
+};
 use dsig_piop::{
     Phase2Public, PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof, ZkVerifyError, commit_zk, prove_zk, verify_zk2_closed,
-    verify_zk_closed,
 };
 use std::fmt::Write as _;
 
@@ -48,7 +51,7 @@ fn verdict(r: Result<ZkClaims, ZkVerifyError>) -> String {
                 write!(s, ";l{}.{}@{}={}", e.slot, e.ell, hex_exts(&[e.r]), hex_exts(&[e.value])).unwrap();
             }
             for e in &c.psi {
-                write!(s, ";p{}.{}@{}={}", e.term, e.limb, hex_exts(&e.point), hex_exts(&[e.value])).unwrap();
+                write!(s, ";p{}.{}@{}={}", e.group, e.limb, hex_exts(&e.point), hex_exts(&[e.value])).unwrap();
             }
             s
         }
@@ -141,20 +144,26 @@ fn tampers(p: &ZkPiopProof) -> Vec<(&'static str, ZkPiopProof)> {
 /// The tampers run on the second and third descriptors (all of them run on `kripke_box`).
 const SOME: &[&str] = &["zc_col_eval", "inv_psi_eval", "ch_psi_eval", "ch_col_eval", "shape_ch_rounds"];
 
-/// The honest case, then the tampers named in `tamper` (`None`: every one).
-fn cases(name: &str, cbor: &[u8], w: &Witness, seed: u8, tamper: Option<&[&str]>, out: &mut String) {
+/// The honest case, then the tampers named in `tamper` (`None`: every one), with `k` bus terms per
+/// committed inverse.
+fn cases(name: &str, k: usize, cbor: &[u8], w: &Witness, seed: u8, tamper: Option<&[&str]>, out: &mut String) {
     let mut rng = XofRng::from_seed([seed; 32]);
-    let (proof, _) = prove_zk(w, &mut rng, &mut Transcript::new(PROTOCOL)).expect("witness complete");
+    let (proof, _) = prove_zk_grouped(w, k, &mut rng, &mut Transcript::new(PROTOCOL)).expect("witness complete");
+    if k == PSI_GROUP {
+        // The public entry points are the grouped ones at the default size.
+        let (same, _) = prove_zk(w, &mut XofRng::from_seed([seed; 32]), &mut Transcript::new(PROTOCOL)).unwrap();
+        assert_eq!(same.to_bytes(), proof.to_bytes());
+    }
     let pubs = publics(w);
     let mut emit = |label: String, p: &ZkPiopProof| {
-        let r = verify_zk_unopened(&w.public_inputs(), p, &mut Transcript::new(PROTOCOL));
-        writeln!(out, "case {label} {} {} {pubs} {} {}", hex(PROTOCOL), hex(cbor), hex(&piop_prefix(p)), verdict(r)).unwrap();
+        let r = verify_zk_unopened_grouped(&w.public_inputs(), p, k, &mut Transcript::new(PROTOCOL));
+        writeln!(out, "case {label} {k} {} {} {pubs} {} {}", hex(PROTOCOL), hex(cbor), hex(&piop_prefix(p)), verdict(r)).unwrap();
     };
     emit(format!("{name}/proof"), &proof);
     if tamper == Some(&[]) {
         return;
     }
-    verify_zk_closed(&w.public_inputs(), &proof, &mut Transcript::new(PROTOCOL)).expect("the honest proof verifies");
+    verify_zk_closed_grouped(&w.public_inputs(), &proof, k, &mut Transcript::new(PROTOCOL)).expect("the honest proof verifies");
     for (t, q) in tampers(&proof) {
         if tamper.is_none_or(|names| names.contains(&t)) {
             emit(format!("{name}/{t}"), &q);
@@ -165,17 +174,22 @@ fn cases(name: &str, cbor: &[u8], w: &Witness, seed: u8, tamper: Option<&[&str]>
 fn kat() -> String {
     let mut out = String::new();
     let box_desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
-    cases("box", KRIPKE_BOX_CBOR, &box_witness(&box_desc, &BOX_EDGES, &[0, 4, 9]), 1, None, &mut out);
-    cases("box_bad_claim", KRIPKE_BOX_CBOR, &box_witness(&box_desc, &BOX_EDGES, &[3]), 2, Some(&[]), &mut out);
+    let g = PSI_GROUP;
+    cases("box", g, KRIPKE_BOX_CBOR, &box_witness(&box_desc, &BOX_EDGES, &[0, 4, 9]), 1, None, &mut out);
+    // One term per `psi`, and groups of three (a last group shorter than the others).
+    cases("box_k1", 1, KRIPKE_BOX_CBOR, &box_witness(&box_desc, &BOX_EDGES, &[0, 4, 9]), 1, Some(SOME), &mut out);
+    cases("box_k3", 3, KRIPKE_BOX_CBOR, &box_witness(&box_desc, &BOX_EDGES, &[0, 4, 9]), 8, Some(SOME), &mut out);
+    cases("box_bad_claim", g, KRIPKE_BOX_CBOR, &box_witness(&box_desc, &BOX_EDGES, &[3]), 2, Some(&[]), &mut out);
     // Every gate holds; only a pull fails, so only the channel check can reject.
     let omitted: Vec<(u64, u64)> = BOX_EDGES.iter().copied().filter(|e| *e != (3, 5)).collect();
-    cases("box_omitted_edge", KRIPKE_BOX_CBOR, &box_witness(&box_desc, &omitted, &[3]), 3, Some(&[]), &mut out);
+    cases("box_omitted_edge", g, KRIPKE_BOX_CBOR, &box_witness(&box_desc, &omitted, &[3]), 3, Some(&[]), &mut out);
+    cases("box_omitted_edge_k1", 1, KRIPKE_BOX_CBOR, &box_witness(&box_desc, &omitted, &[3]), 3, Some(&[]), &mut out);
     let vpa_desc = load(DETVPA_CBOR, DETVPA_PIN);
-    cases("vpa", DETVPA_CBOR, &detvpa_witness(&vpa_desc, r#"{"a":"secret"}"#, 6..12), 4, Some(SOME), &mut out);
+    cases("vpa", g, DETVPA_CBOR, &detvpa_witness(&vpa_desc, r#"{"a":"secret"}"#, 6..12), 4, Some(SOME), &mut out);
     let umem = load(UMEM_CBOR, UMEM_PIN);
-    cases("umem", UMEM_CBOR, &umem_witness(&umem, 1, 0, 0, 2, 1, 0, 2, 5), 5, Some(SOME), &mut out);
-    cases("umem_time_travel", UMEM_CBOR, &umem_witness(&umem, 2, 1, 5, 1, 0, 0, 2, 5), 6, Some(&[]), &mut out);
-    cases("umem_bad_final", UMEM_CBOR, &umem_witness(&umem, 1, 0, 0, 2, 1, 0, 2, 6), 7, Some(&[]), &mut out);
+    cases("umem", g, UMEM_CBOR, &umem_witness(&umem, 1, 0, 0, 2, 1, 0, 2, 5), 5, Some(SOME), &mut out);
+    cases("umem_time_travel", g, UMEM_CBOR, &umem_witness(&umem, 2, 1, 5, 1, 0, 0, 2, 5), 6, Some(&[]), &mut out);
+    cases("umem_bad_final", g, UMEM_CBOR, &umem_witness(&umem, 1, 0, 0, 2, 1, 0, 2, 6), 7, Some(&[]), &mut out);
     phase2_cases(&mut out);
     out
 }
@@ -235,7 +249,7 @@ fn phase2_cases(out: &mut String) {
         let public = PublicInputs::new(&desc);
         let mut values = phase2_values(m);
         let r = verify_zk2_unopened(&public, p, external, &mut values, &mut Transcript::new(PROTOCOL));
-        writeln!(out, "case2 phase2/{label} {} {} - {} {} {} {}", hex(PROTOCOL), hex(PHASE2_CBOR), hex(external), late(m), hex(&piop_prefix(p)), verdict(r))
+        writeln!(out, "case2 phase2/{label} {PSI_GROUP} {} {} - {} {} {} {}", hex(PROTOCOL), hex(PHASE2_CBOR), hex(external), late(m), hex(&piop_prefix(p)), verdict(r))
             .unwrap();
     };
     let (proof, m) = phase2_proof(&desc, ext, 8, coeffs);

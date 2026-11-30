@@ -165,13 +165,24 @@ pub fn verify_zk2_open<'d>(
 ) -> Result<KeccakPending, ZkVerifyError> {
     let mut once = Some(phase2_public);
     let mut values = |c: Ext5, p: &mut Phase2Public<'d>| once.take().expect("the challenge is drawn once")(c, p);
-    verify_zk(public, proof, Some((external, &mut values)), t).map(|obligations| KeccakPending { obligations })
+    verify_zk(public, proof, PSI_GROUP, Some((external, &mut values)), t).map(|obligations| KeccakPending { obligations })
 }
 
 /// [`verify_zk`] returning the Keccak obligations as a [`KeccakPending`] the caller must
 /// discharge.
 pub fn verify_zk_open(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<KeccakPending, ZkVerifyError> {
-    verify_zk(public, proof, None, t).map(|obligations| KeccakPending { obligations })
+    verify_zk(public, proof, PSI_GROUP, None, t).map(|obligations| KeccakPending { obligations })
+}
+
+/// [`verify_zk_closed`] of a proof made by [`prove_zk_grouped`] with `k` bus terms per committed
+/// inverse. For measuring the grouping. Panics unless `1 <= k <= PSI_GROUP_MAX`.
+#[doc(hidden)]
+pub fn verify_zk_closed_grouped(public: &PublicInputs, proof: &ZkPiopProof, k: usize, t: &mut Transcript) -> Result<(), ZkVerifyError> {
+    let pending = KeccakPending { obligations: verify_zk(public, proof, k, None, t)? };
+    match pending.into_obligations().len() {
+        0 => Ok(()),
+        count => Err(ZkVerifyError::UndischargedKeccak { count }),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -607,15 +618,104 @@ impl BatchLayout {
     }
 }
 
-/// The `psi` commitment's layout: one block per bus term (in `plan.gkrs` order) and limb, of its
-/// table's `n_t + 2` variables, packed like [`BatchLayout`]. `None` without bus terms.
-fn psi_layout(desc: &crate::ir::PiopDescriptor, plan: &Schedule) -> Option<BatchLayout> {
+/// How many bus terms of one table share one committed blinded inverse in [`prove_zk`],
+/// [`commit_zk`] and the `verify_zk_*` entry points ([`PsiGroups`]).
+pub const PSI_GROUP: usize = 1;
+
+/// The largest group size: the inverse check of a group of `k` terms has degree `k + 3`, and a
+/// Libra slot masks rounds of degree at most `2^LIMB_SLOT_VARS - 1`.
+pub const PSI_GROUP_MAX: usize = (1 << LIMB_SLOT_VARS) - 4;
+
+/// The bus terms of each `plan.gkrs` table, cut into consecutive runs of at most `k` terms in
+/// `g.terms` order; each run (a group) has one committed blinded inverse `psi`.
+///
+/// For a group with numerators `n_i` and denominators `d_i` (affine in the columns),
+/// `psi = 1 / D` on the rows, `D = prod_i d_i`. The inverse check is `D psi = 1` on every row
+/// (so no `d_i` vanishes), and the channel reads the group's `sum_i w_i n_i / d_i` as
+/// `psi sum_i w_i n_i prod_{j != i} d_j` (`Dsig.Piop.ZkGroup`). With `k = 1` every group is one
+/// term: one `psi` per term, the inverse check of degree `4` and the channel of degree `3`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PsiGroups {
+    /// Per `plan.gkrs` entry, its groups as ranges of `g.terms`.
+    tables: Vec<Vec<core::ops::Range<usize>>>,
+    /// Per `plan.gkrs` entry, the global index of its first group.
+    first: Vec<usize>,
+}
+
+impl PsiGroups {
+    /// Panics unless `1 <= k <= PSI_GROUP_MAX`: `k` is the caller's protocol parameter, never
+    /// read from a proof.
+    fn new(plan: &Schedule, k: usize) -> Self {
+        assert!((1..=PSI_GROUP_MAX).contains(&k), "a psi group has 1 to {PSI_GROUP_MAX} terms, not {k}");
+        let tables: Vec<Vec<core::ops::Range<usize>>> = plan
+            .gkrs
+            .iter()
+            .map(|g| (0..g.terms.len()).step_by(k).map(|s| s..(s + k).min(g.terms.len())).collect())
+            .collect();
+        let first = tables
+            .iter()
+            .scan(0usize, |acc, gs| {
+                let f = *acc;
+                *acc += gs.len();
+                Some(f)
+            })
+            .collect();
+        Self { tables, first }
+    }
+
+    /// The degree of the inverse check of `plan.gkrs[gi]`: `eq`, the slice mask, the product of
+    /// its largest group's denominators, and `psi`.
+    fn inverse_degree(&self, gi: usize) -> usize {
+        3 + self.tables[gi].iter().map(|r| r.len()).max().unwrap_or(1)
+    }
+
+    /// The degree of the channel sum-check: the slice mask, `psi`, and a group's numerator
+    /// `sum_i w_i n_i prod_{j != i} d_j` of degree `|group|` (numerators have degree at most 1);
+    /// at least `3` (an eval group's `mask value W`).
+    fn channel_degree(&self) -> usize {
+        2 + self.tables.iter().flatten().map(|r| r.len()).max().unwrap_or(1)
+    }
+}
+
+/// The `psi` commitment's layout: one block per group of bus terms ([`PsiGroups`], in
+/// `plan.gkrs` order) and limb, of its table's `n_t + 2` variables, packed like [`BatchLayout`].
+/// `None` without bus terms.
+fn psi_layout(desc: &crate::ir::PiopDescriptor, plan: &Schedule, groups: &PsiGroups) -> Option<BatchLayout> {
     let widths: Vec<usize> = plan
         .gkrs
         .iter()
-        .flat_map(|g| core::iter::repeat_n(desc.tables()[g.table].log_rows() + 2, 5 * g.terms.len()))
+        .zip(&groups.tables)
+        .flat_map(|(g, gs)| core::iter::repeat_n(desc.tables()[g.table].log_rows() + 2, 5 * gs.len()))
         .collect();
     (!widths.is_empty()).then(|| BatchLayout::new(&widths))
+}
+
+/// One part of the channel sum-check's summand, without the slice mask, on the tables' values `v`.
+enum ChanPart<'a> {
+    /// `w v[a] v[b]`: a one-term group (`w num psi`) or an eval group (`w value W`).
+    Pair { w: Ext5, a: usize, b: usize },
+    /// `v[psi_at] sum_i w_i n_i prod_{j != i} d_j` for a group of several terms, their leaves read
+    /// from the table's referenced columns at `v[refs_at + slot[c]]`.
+    Group { terms: Vec<(&'a crate::ir::BusTerm, Ext5)>, slot: Vec<usize>, refs_at: usize, psi_at: usize },
+}
+
+impl ChanPart<'_> {
+    fn eval(&self, v: &[Ext5], alpha: Ext5, bpows: &[Ext5]) -> Ext5 {
+        match self {
+            ChanPart::Pair { w, a, b } => *w * v[*a] * v[*b],
+            ChanPart::Group { terms, slot, refs_at, psi_at } => {
+                let leaves = terms.iter().map(|&(term, w)| (w, protocol::leaf(term, alpha, bpows, |c| v[refs_at + slot[c]])));
+                group_fraction(leaves).0 * v[*psi_at]
+            }
+        }
+    }
+}
+
+/// `(N, D)` of one group at one row or point: `D = prod_i d_i` and
+/// `N = sum_i w_i n_i prod_{j != i} d_j`, from the terms' leaves `(n_i, d_i)` and weights `w_i`.
+fn group_fraction(leaves: impl Iterator<Item = (Ext5, (Ext5, Ext5))>) -> (Ext5, Ext5) {
+    // `N / D + w n / d = (N d + w n D) / (D d)`.
+    leaves.fold((Ext5::ZERO, Ext5::ONE), |(num, den), (w, (n, d))| (num * d + w * n * den, den * d))
 }
 
 /// The claims of the `psi` opening, tagged with their block until here.
@@ -1105,11 +1205,24 @@ pub fn prove_zk(
     rng: &mut XofRng,
     t: &mut Transcript,
 ) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
+    prove_zk_grouped(witness, PSI_GROUP, rng, t)
+}
+
+/// [`prove_zk`] with `k` bus terms per committed inverse ([`PsiGroups`]) instead of
+/// [`PSI_GROUP`]; verified by [`verify_zk_closed_grouped`] with the same `k`. For measuring the
+/// grouping. Panics unless `1 <= k <= PSI_GROUP_MAX`.
+#[doc(hidden)]
+pub fn prove_zk_grouped(
+    witness: &Witness,
+    k: usize,
+    rng: &mut XofRng,
+    t: &mut Transcript,
+) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
     witness.check()?;
     if witness.descriptor().second_phase().is_some() {
         return Err(WitnessError::SecondPhase);
     }
-    let committed = zk_commit(witness, rng, t)?;
+    let committed = zk_commit(witness, k, rng, t)?;
     zk_finish(committed, None, witness.columns(), rng, t)
 }
 
@@ -1122,7 +1235,7 @@ pub fn commit_zk<'d>(witness: &Witness<'d>, rng: &mut XofRng, t: &mut Transcript
     if witness.descriptor().second_phase().is_none() {
         return Err(WitnessError::SecondPhase);
     }
-    zk_commit(witness, rng, t)
+    zk_commit(witness, PSI_GROUP, rng, t)
 }
 
 /// A hiding-mode proof whose first-phase commitment is made and absorbed ([`commit_zk`]).
@@ -1133,6 +1246,7 @@ pub struct ZkCommitted<'d> {
     blocks: Blocks,
     batch: Vec<Fp>,
     pool: LibraPool,
+    groups: PsiGroups,
     psi_lay: Option<BatchLayout>,
     whir_plan: WhirPlan,
     batch_commit: WhirCommitment,
@@ -1323,7 +1437,7 @@ fn commit_late(
 
 /// Steps 0-1 of the hiding prover: bind the statement, then commit the first-phase committed
 /// columns and the Libra masks in one batch and absorb it.
-fn zk_commit<'d>(witness: &Witness<'d>, rng: &mut XofRng, t: &mut Transcript) -> Result<ZkCommitted<'d>, WitnessError> {
+fn zk_commit<'d>(witness: &Witness<'d>, k: usize, rng: &mut XofRng, t: &mut Transcript) -> Result<ZkCommitted<'d>, WitnessError> {
     let desc = witness.descriptor();
     let raw_cols = witness.columns();
     let plan = Schedule::new(desc);
@@ -1370,7 +1484,8 @@ fn zk_commit<'d>(witness: &Witness<'d>, rng: &mut XofRng, t: &mut Transcript) ->
             block[l * limb_len..(l + 1) * limb_len].copy_from_slice(limb);
         }
     }
-    let psi_lay = psi_layout(desc, &plan);
+    let groups = PsiGroups::new(&plan, k);
+    let psi_lay = psi_layout(desc, &plan, &groups);
     let whir_plan = whir_plan(layout.vars, psi_lay.as_ref().map(|l| l.vars)).map_err(|vars| WitnessError::NoSchedule { vars })?;
     let batch_params = whir_plan.batch();
     #[cfg(test)]
@@ -1388,7 +1503,7 @@ fn zk_commit<'d>(witness: &Witness<'d>, rng: &mut XofRng, t: &mut Transcript) ->
     memstat::phase("zk/commit-batch");
     let blocks = Blocks { batch: col_block, late: late_blocks(desc) };
     let public_digest = first_public_digest(desc, raw_cols);
-    Ok(ZkCommitted { desc, plan, layout, blocks, batch, pool, psi_lay, whir_plan, batch_commit, batch_state, public_digest })
+    Ok(ZkCommitted { desc, plan, layout, blocks, batch, pool, groups, psi_lay, whir_plan, batch_commit, batch_state, public_digest })
 }
 
 /// Steps 2-5 of the hiding prover, over every column of `raw_cols`, with the second-phase
@@ -1400,7 +1515,7 @@ fn zk_finish(
     rng: &mut XofRng,
     t: &mut Transcript,
 ) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
-    let ZkCommitted { desc, plan, layout, blocks, batch, mut pool, psi_lay, whir_plan, batch_commit, batch_state, public_digest: _ } =
+    let ZkCommitted { desc, plan, layout, blocks, batch, mut pool, groups, psi_lay, whir_plan, batch_commit, batch_state, public_digest: _ } =
         committed;
     let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(1);
     let libra_block = layout.blocks.len() - 1;
@@ -1414,29 +1529,44 @@ fn zk_finish(
         raw: raw_cols,
     };
     // 2. Draw channel challenges `(alpha, beta)` and commit Round-2 blinded `psi` inverses if buses exist.
-    let alpha = t.challenge_ext();
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut alpha = t.challenge_ext();
     let bpows = protocol::powers(t.challenge_ext(), protocol::max_arity(desc));
+    #[cfg(test)]
+    if let Some(row) = teeth::ALPHA_HITS_ROW.get() {
+        // A challenge on which the first bus term's denominator vanishes at `row`.
+        let g = &plan.gkrs[0];
+        let term = &desc.buses()[g.terms[0].0].terms()[g.terms[0].1];
+        alpha -= protocol::leaf_base(term, alpha, &bpows, |c| raw_cols[g.table][c][row]).1;
+    }
 
-    // `psi`: for each `g` in `plan.gkrs` and each of its terms, an `E` table of `4 rows_g` cells,
-    // committed as its 5 base-field limb columns. Every limb column is one block of the `psi`
-    // commitment at its own table's size ([`psi_layout`]), packed largest first like the batch.
-    let total_terms: usize = plan.gkrs.iter().map(|g| g.terms.len()).sum();
+    // `psi`: for each `g` in `plan.gkrs` and each of its groups ([`PsiGroups`]), the inverse of
+    // the product of the group's denominators on the `rows_g` rows and blinding on the other
+    // `3 rows_g` cells: an `E` table committed as its 5 base-field limb columns. Every limb column
+    // is one block of the `psi` commitment at its own table's size ([`psi_layout`]), packed
+    // largest first like the batch. A zero denominator on a row has no inverse: refused.
     let mut psi_stack: Vec<Fp> = Vec::new();
 
     let psi_bundle = if let Some(lay) = &psi_lay {
         psi_stack = vec![Fp::ZERO; 1 << lay.vars];
         let mut col = 0usize;
-        for g in &plan.gkrs {
+        for (g, gs) in plan.gkrs.iter().zip(&groups.tables) {
             let rows = desc.tables()[g.table].rows();
             let tc = &raw_cols[g.table];
-            for &(b, k) in &g.terms {
-                let term = &desc.buses()[b].terms()[k];
-                let mut psi = vec![Ext5::ZERO; 4 * rows];
-                for x in 0..rows {
-                    let (_, den) = protocol::leaf_base(term, alpha, &bpows, |c| tc[c][x]);
-                    psi[x] = den;
+            for r in gs {
+                let mut psi = vec![Ext5::ONE; 4 * rows];
+                for &(b, k) in &g.terms[r.clone()] {
+                    let term = &desc.buses()[b].terms()[k];
+                    for (x, d) in psi[..rows].iter_mut().enumerate() {
+                        *d *= protocol::leaf_base(term, alpha, &bpows, |c| tc[c][x]).1;
+                    }
+                }
+                if let Some(row) = psi[..rows].iter().position(|&d| d == Ext5::ZERO) {
+                    return Err(WitnessError::BusDenominatorZero { table: desc.tables()[g.table].name().into(), row });
                 }
                 batch_inverse(&mut psi[..rows]);
+                #[cfg(test)]
+                psi_mutations(desc, g, r.clone(), tc, alpha, &bpows, &mut psi[..rows]);
                 for slot in &mut psi[rows..] {
                     *slot = rng.ext5();
                 }
@@ -1467,7 +1597,7 @@ fn zk_finish(
         None
     };
     memstat::phase("zk/commit-psi");
-    // Term `j`'s `psi`, read from its five limb blocks of the `psi` commitment.
+    // Group `j`'s `psi`, read from its five limb blocks of the `psi` commitment.
     let psi_cells = |j: usize| {
         let lay = psi_lay.as_ref().expect("a bus term has a psi block");
         Cells::Limbs { stack: &psi_stack, starts: core::array::from_fn(|l| lay.range(5 * j + l).start), len: 1 << lay.blocks[5 * j].0 }
@@ -1513,14 +1643,16 @@ fn zk_finish(
     }
     memstat::phase("zk/zerochecks");
 
-    // 4. Round-2 denominator-inverse checks & global cross-table fractional sumcheck.
+    // 4. Round-2 denominator-inverse checks & global cross-table fractional sumcheck. Per table, a
+    // masked zerocheck of `eq(tau, ·) (1 - z0)(1 - z1) sum_j iota^j (D_j psi_j - 1)` over its
+    // groups `j`, `D_j` the product of group `j`'s denominators.
     let mut inv_checks = Vec::with_capacity(plan.gkrs.len());
-    let mut term_offset = 0usize;
-    for g in &plan.gkrs {
+    for (gi, g) in plan.gkrs.iter().enumerate() {
         let table = &desc.tables()[g.table];
         let m = table.log_rows() + 2;
         let rows = table.rows();
-        let ipows = protocol::powers(t.challenge_ext(), g.terms.len());
+        let (gs, first) = (&groups.tables[gi], groups.first[gi]);
+        let ipows = protocol::powers(t.challenge_ext(), gs.len());
         let tau = t.challenge_exts(m);
         let slot = protocol::slots(table, &g.refs);
 
@@ -1528,11 +1660,11 @@ fn zk_finish(
         let mut tables = vec![SumTable::plain(Cells::Owned(poly::eq_table(&tau))), SumTable::plain(Cells::Base { vals: &ones, len: 4 * rows })];
         tables.extend(g.refs.iter().map(|&c| hats.table(g.table, c)));
         let psi_start_in_tabs = tables.len();
-        for ti_local in 0..g.terms.len() {
-            tables.push(SumTable::plain(psi_cells(term_offset + ti_local)));
+        for j in 0..gs.len() {
+            tables.push(SumTable::plain(psi_cells(first + j)));
         }
 
-        let raw_deg = 4;
+        let raw_deg = groups.inverse_degree(gi);
         let (point, finals, sc) = prove_masked_sumcheck(
             tables,
             raw_deg,
@@ -1543,11 +1675,12 @@ fn zk_finish(
                     degree,
                     |v| {
                         let mut s = Ext5::ZERO;
-                        for (ti_local, &(b, k)) in g.terms.iter().enumerate() {
-                            let term = &desc.buses()[b].terms()[k];
-                            let (_, den) = protocol::leaf(term, alpha, &bpows, |c| v[2 + slot[c]]);
-                            let psi_v = v[psi_start_in_tabs + ti_local];
-                            s += ipows[ti_local] * (den * psi_v - Ext5::ONE);
+                        for (j, r) in gs.iter().enumerate() {
+                            let mut den = Ext5::ONE;
+                            for &(b, k) in &g.terms[r.clone()] {
+                                den *= protocol::leaf(&desc.buses()[b].terms()[k], alpha, &bpows, |c| v[2 + slot[c]]).1;
+                            }
+                            s += ipows[j] * (den * v[psi_start_in_tabs + j] - Ext5::ONE);
                         }
                         v[0] * v[1] * s
                     },
@@ -1570,13 +1703,12 @@ fn zk_finish(
         }
         t.absorb_ext(b"dsig-piop/zk/inv-col-evals", &committed_evals);
 
-        // Record the 5 base-field limbs of each `psi` at `point` (padded with zeros to `n_max + 2`).
+        // Record the 5 base-field limbs of each group's `psi` at `point`.
         let lay = psi_lay.as_ref().expect("a bus term has a psi block");
-        let mut psi_limb_evals = Vec::with_capacity(5 * g.terms.len());
-        for ti_local in 0..g.terms.len() {
-            let col_base = 5 * (term_offset + ti_local);
+        let mut psi_limb_evals = Vec::with_capacity(5 * gs.len());
+        for j in 0..gs.len() {
             for limb in 0..5 {
-                let col_idx = col_base + limb;
+                let col_idx = 5 * (first + j) + limb;
                 let lv = poly::mle_eval_base(&psi_stack[lay.range(col_idx)], &point);
                 psi_limb_evals.push(lv);
                 psi_whir_claims.push((col_idx, lay.point(col_idx, &point), lv));
@@ -1584,7 +1716,6 @@ fn zk_finish(
         }
         t.absorb_ext(b"dsig-piop/zk/inv-psi-evals", &psi_limb_evals);
         inv_checks.push(InverseRoundProof { sumcheck: sc, committed_evals, psi_evals: psi_limb_evals });
-        term_offset += g.terms.len();
     }
     memstat::phase("zk/inverse-checks");
 
@@ -1605,52 +1736,76 @@ fn zk_finish(
         let max_rows = 1usize << n_max;
         let ones = vec![Fp::ONE; max_rows];
 
-        // Build one lifted numerator table and one lifted `psi` table per term across all `gkrs`,
-        // or even faster: sum `(b, k)` into a single degree-2 sum `mask_z01 * sum_j num_j * psi_j`!
-        // Each term's numerator and `psi` stay at their own table's `4 rows_t` cells and are
-        // lifted to `4 max_rows` by [`SumTable::lifted`].
-        let mut nums: Vec<Vec<Fp>> = Vec::with_capacity(total_terms);
-        let mut weights = Vec::with_capacity(total_terms);
-        let mut lifts = Vec::with_capacity(total_terms);
-        for g in &plan.gkrs {
-            let table = &desc.tables()[g.table];
-            let n_t = table.log_rows();
-            let rows_t = table.rows();
-            let inv_rep = Ext5::from_base(Fp::TWO.pow((n_max - n_t) as u64).inverse());
-            for &(b, k) in &g.terms {
-                let term = &desc.buses()[b].terms()[k];
-                weights.push(lpows[b] * inv_rep);
-                nums.push((0..4 * rows_t).map(|i| term.numerator().eval(|c| hats.get(g.table, c, i))).collect());
-                lifts.push((lifts.len(), rows_t, 1usize << (n_max - n_t)));
+        // The summand is `mask_z01 * sum_parts`, each part over tables at its own table's
+        // `4 rows_t` cells lifted to `4 max_rows` by [`SumTable::lifted`]:
+        // * a group of one term: `w num psi`, `num` precomputed (it is affine in the columns, so
+        //   its extension is the same affine form of theirs);
+        // * a larger group: `psi sum_i w_i n_i prod_{j != i} d_j` ([`group_fraction`]) over the
+        //   table's referenced columns, read once per table;
+        // * an eval group: `w value W`.
+        // The precomputed numerators of the one-term groups, and the eval groups' values and `W`.
+        let mut nums: Vec<Vec<Fp>> = Vec::new();
+        for (g, gs) in plan.gkrs.iter().zip(&groups.tables) {
+            for r in gs {
+                if let [(b, k)] = g.terms[r.clone()] {
+                    let term = &desc.buses()[b].terms()[k];
+                    nums.push((0..4 * desc.tables()[g.table].rows()).map(|i| term.numerator().eval(|c| hats.get(g.table, c, i))).collect());
+                }
             }
         }
-        // Eval groups: the value on all `4 rows_t` cells, `W` on the `rows_t` cells of `z = 0`.
-        let mut eval_vals: Vec<(Vec<Fp>, usize, usize)> = Vec::new();
+        let mut eval_vals: Vec<(Vec<Fp>, usize)> = Vec::new();
         let mut eval_ws: Vec<Vec<Ext5>> = Vec::new();
         for (et, ws) in plan.evals.iter().zip(eval_w) {
-            let n_t = desc.tables()[et.table].log_rows();
-            let rows_t = 1usize << n_t;
-            let inv_rep = Ext5::from_base(Fp::TWO.pow((n_max - n_t) as u64).inverse());
+            let rows_t = desc.tables()[et.table].rows();
             for (g, mut wg) in et.groups.iter().zip(ws) {
                 let value = protocol::eval_value(desc, g[0]);
-                let vals: Vec<Fp> = (0..4 * rows_t).map(|i| value.eval(|c| hats.get(et.table, c, i))).collect();
+                eval_vals.push(((0..4 * rows_t).map(|i| value.eval(|c| hats.get(et.table, c, i))).collect(), et.table));
                 wg.resize(4 * rows_t, Ext5::ZERO);
-                weights.push(inv_rep);
-                eval_vals.push((vals, rows_t, 1usize << (n_max - n_t)));
                 eval_ws.push(wg);
             }
         }
+        let lift = |ti: usize| {
+            let n_t = desc.tables()[ti].log_rows();
+            (1usize << n_t, 1usize << (n_max - n_t), Ext5::from_base(Fp::TWO.pow((n_max - n_t) as u64).inverse()))
+        };
+
         let mut tables = vec![SumTable::plain(Cells::Base { vals: &ones, len: 4 * max_rows })];
-        for (num, &(j, rows_t, rep)) in nums.iter().zip(&lifts) {
-            tables.push(SumTable::lifted(Cells::Base { vals: num, len: num.len() }, rows_t, rep));
-            tables.push(SumTable::lifted(psi_cells(j), rows_t, rep));
+        let mut parts: Vec<ChanPart> = Vec::new();
+        let mut next_num = nums.iter();
+        for (gi, g) in plan.gkrs.iter().enumerate() {
+            let table = &desc.tables()[g.table];
+            let (rows_t, rep, inv_rep) = lift(g.table);
+            let gs = &groups.tables[gi];
+            let refs_at = gs.iter().any(|r| r.len() > 1).then(|| {
+                let at = tables.len();
+                for &c in &g.refs {
+                    let vals = hats.committed(g.table, c).unwrap_or(&raw_cols[g.table][c]);
+                    tables.push(SumTable::lifted(Cells::Base { vals, len: 4 * rows_t }, rows_t, rep));
+                }
+                at
+            });
+            for (j, r) in gs.iter().enumerate() {
+                let psi_at = tables.len();
+                tables.push(SumTable::lifted(psi_cells(groups.first[gi] + j), rows_t, rep));
+                if let [(b, _)] = g.terms[r.clone()] {
+                    let num = next_num.next().expect("one numerator per one-term group");
+                    parts.push(ChanPart::Pair { w: lpows[b] * inv_rep, a: tables.len(), b: psi_at });
+                    tables.push(SumTable::lifted(Cells::Base { vals: num, len: num.len() }, rows_t, rep));
+                } else {
+                    let terms = g.terms[r.clone()].iter().map(|&(b, k)| (&desc.buses()[b].terms()[k], lpows[b] * inv_rep)).collect();
+                    let slot = protocol::slots(table, &g.refs);
+                    parts.push(ChanPart::Group { terms, slot, refs_at: refs_at.expect("a larger group reads its table's columns"), psi_at });
+                }
+            }
         }
-        for ((vals, rows_t, rep), wg) in eval_vals.iter().zip(eval_ws) {
-            tables.push(SumTable::lifted(Cells::Base { vals, len: vals.len() }, *rows_t, *rep));
-            tables.push(SumTable::lifted(Cells::Owned(wg), *rows_t, *rep));
+        for ((vals, ti), wg) in eval_vals.iter().zip(eval_ws) {
+            let (rows_t, rep, inv_rep) = lift(*ti);
+            parts.push(ChanPart::Pair { w: inv_rep, a: tables.len(), b: tables.len() + 1 });
+            tables.push(SumTable::lifted(Cells::Base { vals, len: vals.len() }, rows_t, rep));
+            tables.push(SumTable::lifted(Cells::Owned(wg), rows_t, rep));
         }
 
-        let raw_deg = 3; // `mask_z01 * num * psi`
+        let raw_deg = groups.channel_degree();
         let (pt_bus, _, sc) = prove_masked_sumcheck(
             tables,
             raw_deg,
@@ -1660,10 +1815,7 @@ fn zk_finish(
                     step,
                     degree,
                     |v| {
-                        let mut s = Ext5::ZERO;
-                        for (idx, &w) in weights.iter().enumerate() {
-                            s += w * v[1 + 2 * idx] * v[2 + 2 * idx];
-                        }
+                        let s: Ext5 = parts.iter().map(|p| p.eval(v, alpha, &bpows)).sum();
                         v[0] * s
                     },
                     out,
@@ -1678,8 +1830,7 @@ fn zk_finish(
 
         let zeta = &pt_bus[n_max..n_max + 2];
         let mut table_evals = Vec::with_capacity(plan.gkrs.len() + plan.evals.len());
-        let mut t_off = 0usize;
-        for g in &plan.gkrs {
+        for (gi, g) in plan.gkrs.iter().enumerate() {
             let lay = psi_lay.as_ref().expect("a bus term has a psi block");
             let table = &desc.tables()[g.table];
             let n_t = table.log_rows();
@@ -1694,11 +1845,11 @@ fn zk_finish(
                     claims.push(blocks.of(g.table, c).expect("committed"), sub_pt.to_vec(), val);
                 }
             }
-            let mut psi_evals = Vec::with_capacity(5 * g.terms.len());
-            for ti_local in 0..g.terms.len() {
-                let col_base = 5 * (t_off + ti_local);
+            let gs = &groups.tables[gi];
+            let mut psi_evals = Vec::with_capacity(5 * gs.len());
+            for j in 0..gs.len() {
                 for limb in 0..5 {
-                    let col_idx = col_base + limb;
+                    let col_idx = 5 * (groups.first[gi] + j) + limb;
                     let lv = poly::mle_eval_base(&psi_stack[lay.range(col_idx)], &sub_pt);
                     psi_evals.push(lv);
                     psi_whir_claims.push((col_idx, lay.point(col_idx, &sub_pt), lv));
@@ -1707,7 +1858,6 @@ fn zk_finish(
             t.absorb_ext(b"dsig-piop/zk/bus-col-evals", &comm_evals);
             t.absorb_ext(b"dsig-piop/zk/bus-psi-evals", &psi_evals);
             table_evals.push((comm_evals, psi_evals));
-            t_off += g.terms.len();
         }
         for et in &plan.evals {
             let table = &desc.tables()[et.table];
@@ -1835,11 +1985,11 @@ pub struct ZkLibraClaim {
     pub value: Ext5,
 }
 
-/// A claim on base-field limb `limb` of the blinded inverse `psi_hat` of bus term `term` (terms
-/// numbered in `Schedule::gkrs` order): it has `value` at `point`.
+/// A claim on base-field limb `limb` of the blinded inverse `psi_hat` of group `group` of bus
+/// terms (groups numbered in `Schedule::gkrs` order, [`PsiGroups`]): it has `value` at `point`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkPsiClaim {
-    pub term: usize,
+    pub group: usize,
     pub limb: usize,
     pub point: Vec<Ext5>,
     pub value: Ext5,
@@ -1862,7 +2012,13 @@ pub struct ZkClaims {
 /// (`Dsig.Piop.PiopZkVerifier`), whose claims are these.
 #[doc(hidden)]
 pub fn verify_zk_unopened(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<ZkClaims, ZkVerifyError> {
-    verify_zk_piop(public, proof, None, t).map(|half| half.claims)
+    verify_zk_piop(public, proof, PSI_GROUP, None, t).map(|half| half.claims)
+}
+
+/// [`verify_zk_unopened`] with `k` bus terms per committed inverse ([`prove_zk_grouped`]).
+#[doc(hidden)]
+pub fn verify_zk_unopened_grouped(public: &PublicInputs, proof: &ZkPiopProof, k: usize, t: &mut Transcript) -> Result<ZkClaims, ZkVerifyError> {
+    verify_zk_piop(public, proof, k, None, t).map(|half| half.claims)
 }
 
 /// [`verify_zk_unopened`] for a descriptor with a second phase ([`verify_zk2_closed`]).
@@ -1874,7 +2030,7 @@ pub fn verify_zk2_unopened<'d>(
     phase2_public: Phase2Values<'_, 'd>,
     t: &mut Transcript,
 ) -> Result<ZkClaims, ZkVerifyError> {
-    verify_zk_piop(public, proof, Some((external, phase2_public)), t).map(|half| half.claims)
+    verify_zk_piop(public, proof, PSI_GROUP, Some((external, phase2_public)), t).map(|half| half.claims)
 }
 
 /// What [`verify_zk_piop`] hands to the openings: the claims mapped onto each commitment.
@@ -1892,11 +2048,12 @@ struct PiopHalf {
 fn verify_zk<'d>(
     public: &PublicInputs<'d>,
     proof: &ZkPiopProof,
+    k: usize,
     phase2: Option<(&[u8], Phase2Values<'_, 'd>)>,
     t: &mut Transcript,
 ) -> Result<Vec<KeccakObligation>, ZkVerifyError> {
     let PiopHalf { claims: _, layout, whir_plan, psi_params, col_claims, libra_whir_claims, psi_whir_claims, late_layout } =
-        verify_zk_piop(public, proof, phase2, t)?;
+        verify_zk_piop(public, proof, k, phase2, t)?;
     let batch_params = whir_plan.batch();
     let ColClaims { batch: per_column_claims, late: late_per_block } = col_claims;
 
@@ -1964,6 +2121,24 @@ fn verify_zk<'d>(
     Ok(crate::oracle::Claims::new(public.descriptor()).keccak)
 }
 
+/// The value of group `group`'s `psi` from its five sent limb values at `point`, recording the
+/// limbs' claims on the `psi` commitment.
+fn read_psi(
+    limbs: [Ext5; 5],
+    group: usize,
+    point: &[Ext5],
+    lay: &BatchLayout,
+    psi_whir_claims: &mut Vec<(usize, Vec<Ext5>, Ext5)>,
+    claims: &mut ZkClaims,
+) -> Ext5 {
+    for (limb, &v) in limbs.iter().enumerate() {
+        let col = 5 * group + limb;
+        psi_whir_claims.push((col, lay.point(col, point), v));
+        claims.psi.push(ZkPsiClaim { group, limb, point: point.to_vec(), value: v });
+    }
+    combine_ext5_limbs(&limbs)
+}
+
 /// The Libra claims of one replayed masked sumcheck: slot `slot0 + i` at round `i`'s challenge.
 fn record_libra(claims: &mut ZkClaims, slot0: usize, raw_deg: usize, point: &[Ext5], mask_evals: &[Ext5]) {
     let ell = zk_degree_params(raw_deg).0;
@@ -1975,6 +2150,7 @@ fn record_libra(claims: &mut ZkClaims, slot0: usize, raw_deg: usize, point: &[Ex
 fn verify_zk_piop<'d>(
     public: &PublicInputs<'d>,
     proof: &ZkPiopProof,
+    k: usize,
     phase2: Option<(&[u8], Phase2Values<'_, 'd>)>,
     t: &mut Transcript,
 ) -> Result<PiopHalf, ZkVerifyError> {
@@ -1984,13 +2160,15 @@ fn verify_zk_piop<'d>(
         return Err(ZkVerifyError::SecondPhase);
     }
     let plan = Schedule::new(desc);
+    let groups = PsiGroups::new(&plan, k);
     protocol::bind_statement(desc, public.columns(), &[], t);
     let late_lay = late_layout(desc);
+    let psi_lay = psi_layout(desc, &plan, &groups);
 
     if proof.zerochecks.len() != plan.zerochecks.len()
         || proof.inv_checks.len() != plan.gkrs.len()
         || proof.channel_check.is_some() != (!plan.gkrs.is_empty() || !plan.evals.is_empty())
-        || proof.psi_commit.is_some() != psi_layout(desc, &plan).is_some()
+        || proof.psi_commit.is_some() != psi_lay.is_some()
         || proof.phase2.is_some() != late_lay.is_some()
     {
         return Err(ZkVerifyError::Shape);
@@ -2005,7 +2183,6 @@ fn verify_zk_piop<'d>(
     let (layout, col_block) = BatchLayout::for_descriptor(desc, total_sc_rounds);
     let libra_block = layout.blocks.len() - 1;
     let libra_wvars = layout.blocks[libra_block].0;
-    let psi_lay = psi_layout(desc, &plan);
     let whir_plan = whir_plan(layout.vars, psi_lay.as_ref().map(|l| l.vars)).map_err(|_| ZkVerifyError::Shape)?;
     t.absorb(b"dsig-piop/zk/batch-commit", &proof.batch_commit.to_bytes());
 
@@ -2124,14 +2301,14 @@ fn verify_zk_piop<'d>(
     }
 
     // 4. Replay inverse checks & global channel check.
-    let mut term_offset = 0usize;
-    for (g, ic) in plan.gkrs.iter().zip(&proof.inv_checks) {
+    for (gi, (g, ic)) in plan.gkrs.iter().zip(&proof.inv_checks).enumerate() {
         let table = &desc.tables()[g.table];
         let n_t = table.log_rows();
         let m = n_t + 2;
-        let ipows = protocol::powers(t.challenge_ext(), g.terms.len());
+        let (gs, first) = (&groups.tables[gi], groups.first[gi]);
+        let ipows = protocol::powers(t.challenge_ext(), gs.len());
         let tau = t.challenge_exts(m);
-        let raw_deg = 4;
+        let raw_deg = groups.inverse_degree(gi);
         let slot0 = slot_cursor;
         let (point, reduced_f) = replay_masked_sumcheck(
             m,
@@ -2146,7 +2323,7 @@ fn verify_zk_piop<'d>(
 
         record_libra(&mut claims, slot0, raw_deg, &point, &ic.sumcheck.mask_evals);
         let n_comm_refs = g.refs.iter().filter(|&&c| table.columns()[c].kind() == ColumnKind::Committed).count();
-        if ic.committed_evals.len() != n_comm_refs || ic.psi_evals.len() != 5 * g.terms.len() {
+        if ic.committed_evals.len() != n_comm_refs || ic.psi_evals.len() != 5 * gs.len() {
             return Err(ZkVerifyError::Shape);
         }
         let mut sent_iter = ic.committed_evals.iter();
@@ -2158,38 +2335,27 @@ fn verify_zk_piop<'d>(
         t.absorb_ext(b"dsig-piop/zk/inv-psi-evals", &ic.psi_evals);
 
         let (_, lay) = psi_info.as_ref().ok_or(ZkVerifyError::Shape)?;
-        let mut psi_combined = Vec::with_capacity(g.terms.len());
-        for ti_local in 0..g.terms.len() {
-            let col_base = 5 * (term_offset + ti_local);
-            let mut lv = [Ext5::ZERO; 5];
-            for limb in 0..5 {
-                let v = ic.psi_evals[5 * ti_local + limb];
-                lv[limb] = v;
-                psi_whir_claims.push((col_base + limb, lay.point(col_base + limb, &point), v));
-                claims.psi.push(ZkPsiClaim { term: term_offset + ti_local, limb, point: point.clone(), value: v });
-            }
-            psi_combined.push(combine_ext5_limbs(&lv));
-        }
-
         let slot = protocol::slots(table, &g.refs);
         let mask_val = (Ext5::ONE - point[n_t]) * (Ext5::ONE - point[n_t + 1]);
-        let mut sum_terms = Ext5::ZERO;
-        for (ti_local, &(b, k)) in g.terms.iter().enumerate() {
-            let term = &desc.buses()[b].terms()[k];
-            let (_, den) = protocol::leaf(term, alpha, &bpows, |c| vals[slot[c]]);
-            sum_terms += ipows[ti_local] * (den * psi_combined[ti_local] - Ext5::ONE);
+        let mut sum_groups = Ext5::ZERO;
+        for (j, r) in gs.iter().enumerate() {
+            let psi_v = read_psi(ic.psi_evals[5 * j..5 * j + 5].try_into().expect("five limbs"), first + j, &point, lay, &mut psi_whir_claims, &mut claims);
+            let mut den = Ext5::ONE;
+            for &(b, k) in &g.terms[r.clone()] {
+                den *= protocol::leaf(&desc.buses()[b].terms()[k], alpha, &bpows, |c| vals[slot[c]]).1;
+            }
+            sum_groups += ipows[j] * (den * psi_v - Ext5::ONE);
         }
-        if reduced_f != poly::eq_eval(&tau, &point) * mask_val * sum_terms {
+        if reduced_f != poly::eq_eval(&tau, &point) * mask_val * sum_groups {
             return Err(ZkVerifyError::InverseCheck { table: table.name().into() });
         }
-        term_offset += g.terms.len();
     }
 
     if let Some(cc) = &proof.channel_check {
         let lpows = if plan.gkrs.is_empty() { Vec::new() } else { protocol::powers(t.challenge_ext(), desc.buses().len()) };
         let eval_w = eval_channel_weights(desc, pub_cols, &plan, t);
         let m_bus = n_max + 2;
-        let raw_deg = 3;
+        let raw_deg = groups.channel_degree();
         if cc.table_evals.len() != plan.gkrs.len() + plan.evals.len() {
             return Err(ZkVerifyError::Shape);
         }
@@ -2210,17 +2376,17 @@ fn verify_zk_piop<'d>(
         let mask_val = (Ext5::ONE - zeta[0]) * (Ext5::ONE - zeta[1]);
 
         let mut expected_sum = Ext5::ZERO;
-        let mut t_off = 0usize;
-        for (g, (comm_evals, psi_evals)) in plan.gkrs.iter().zip(&cc.table_evals) {
+        for (gi, (g, (comm_evals, psi_evals))) in plan.gkrs.iter().zip(&cc.table_evals).enumerate() {
             let (_, lay) = psi_info.as_ref().ok_or(ZkVerifyError::Shape)?;
             let table = &desc.tables()[g.table];
             let n_t = table.log_rows();
             let inv_rep = Ext5::from_base(Fp::TWO.pow((n_max - n_t) as u64).inverse());
             let mut sub_pt = pt_bus[..n_t].to_vec();
             sub_pt.extend_from_slice(zeta);
+            let (gs, first) = (&groups.tables[gi], groups.first[gi]);
 
             let n_comm_refs = g.refs.iter().filter(|&&c| table.columns()[c].kind() == ColumnKind::Committed).count();
-            if comm_evals.len() != n_comm_refs || psi_evals.len() != 5 * g.terms.len() {
+            if comm_evals.len() != n_comm_refs || psi_evals.len() != 5 * gs.len() {
                 return Err(ZkVerifyError::Shape);
             }
             let mut sent_iter = comm_evals.iter();
@@ -2232,21 +2398,13 @@ fn verify_zk_piop<'d>(
             t.absorb_ext(b"dsig-piop/zk/bus-psi-evals", psi_evals);
 
             let slot = protocol::slots(table, &g.refs);
-            for (ti_local, &(b, k)) in g.terms.iter().enumerate() {
-                let col_base = 5 * (t_off + ti_local);
-                let mut lv = [Ext5::ZERO; 5];
-                for limb in 0..5 {
-                    let v = psi_evals[5 * ti_local + limb];
-                    lv[limb] = v;
-                    psi_whir_claims.push((col_base + limb, lay.point(col_base + limb, &sub_pt), v));
-                    claims.psi.push(ZkPsiClaim { term: t_off + ti_local, limb, point: sub_pt.clone(), value: v });
-                }
-                let psi_v = combine_ext5_limbs(&lv);
-                let term = &desc.buses()[b].terms()[k];
-                let num_v = term.numerator().eval(|c| vals[slot[c]]);
-                expected_sum += lpows[b] * inv_rep * num_v * psi_v;
+            for (j, r) in gs.iter().enumerate() {
+                let psi_v = read_psi(psi_evals[5 * j..5 * j + 5].try_into().expect("five limbs"), first + j, &sub_pt, lay, &mut psi_whir_claims, &mut claims);
+                let leaves = g.terms[r.clone()]
+                    .iter()
+                    .map(|&(b, k)| (lpows[b], protocol::leaf(&desc.buses()[b].terms()[k], alpha, &bpows, |c| vals[slot[c]])));
+                expected_sum += inv_rep * group_fraction(leaves).0 * psi_v;
             }
-            t_off += g.terms.len();
         }
         // Eval groups: `mask * value * W`, with `W~(x, zeta) = W~(x) (1 - zeta_0)(1 - zeta_1)`.
         for ((et, (comm_evals, psi_evals)), ws) in plan.evals.iter().zip(&cc.table_evals[plan.gkrs.len()..]).zip(&eval_w) {
@@ -2290,6 +2448,29 @@ fn verify_zk_piop<'d>(
     })
 }
 
+/// The wrong `psi` rows the test hooks commit for one group, replacing its honest inverse.
+#[cfg(test)]
+fn psi_mutations(
+    desc: &crate::ir::PiopDescriptor,
+    g: &protocol::Gkr,
+    r: core::ops::Range<usize>,
+    tc: &[Vec<Fp>],
+    alpha: Ext5,
+    bpows: &[Ext5],
+    psi: &mut [Ext5],
+) {
+    if teeth::PSI_INVERTS_FIRST_TERM.get() && r.len() > 1 {
+        let (b, k) = g.terms[r.start];
+        let term = &desc.buses()[b].terms()[k];
+        for (x, p) in psi.iter_mut().enumerate() {
+            *p = protocol::leaf_base(term, alpha, bpows, |c| tc[c][x]).1.inverse();
+        }
+    }
+    if teeth::PSI_ROW_SHIFT.get() {
+        psi.rotate_left(1);
+    }
+}
+
 /// Hooks for the negative tests: commit a batch (or `psi` or second-phase stack) whose block
 /// `TAMPER_BLOCK` (`TAMPER_PSI_BLOCK`, `TAMPER_LATE_BLOCK`) differs from the one the sumchecks
 /// read in its first cell, and run a weakened protocol that leaves block `DROP_BLOCK`'s
@@ -2310,6 +2491,14 @@ mod teeth {
         pub static SKIP_EXTERNAL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         pub static PHASE2_COMMIT_FIRST: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         pub static REPLACE_FIRST_PHASE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        /// The prover's `alpha` is moved so that the first bus term's denominator is zero on
+        /// this row.
+        pub static ALPHA_HITS_ROW: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+        /// The prover commits, for every group of several terms, the inverse of its first term's
+        /// denominator alone.
+        pub static PSI_INVERTS_FIRST_TERM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        /// The prover commits every group's inverse shifted by one row (`psi(x) = 1 / D(x + 1)`).
+        pub static PSI_ROW_SHIFT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 
     /// Clears every hook when dropped, so a panicking test leaves none set on its thread.
@@ -2317,10 +2506,10 @@ mod teeth {
 
     impl Drop for Reset {
         fn drop(&mut self) {
-            for hook in [&TAMPER_BLOCK, &DROP_BLOCK, &TAMPER_PSI_BLOCK, &DROP_PSI_BLOCK, &TAMPER_LATE_BLOCK, &DROP_LATE_BLOCK] {
+            for hook in [&TAMPER_BLOCK, &DROP_BLOCK, &TAMPER_PSI_BLOCK, &DROP_PSI_BLOCK, &TAMPER_LATE_BLOCK, &DROP_LATE_BLOCK, &ALPHA_HITS_ROW] {
                 hook.set(None);
             }
-            for hook in [&SKIP_EXTERNAL, &PHASE2_COMMIT_FIRST, &REPLACE_FIRST_PHASE] {
+            for hook in [&SKIP_EXTERNAL, &PHASE2_COMMIT_FIRST, &REPLACE_FIRST_PHASE, &PSI_INVERTS_FIRST_TERM, &PSI_ROW_SHIFT] {
                 hook.set(false);
             }
         }
@@ -2379,7 +2568,8 @@ mod tests {
     fn tooth_a_tampered_psi_block_is_caught_by_its_claims() {
         let desc = common::load(common::DETVPA_CBOR, common::DETVPA_PIN);
         let w = common::detvpa_witness(&desc, r#"{"a":"secret"}"#, 6..12);
-        let lay = psi_layout(&desc, &Schedule::new(&desc)).expect("detvpa_json has bus terms");
+        let plan = Schedule::new(&desc);
+        let lay = psi_layout(&desc, &plan, &PsiGroups::new(&plan, PSI_GROUP)).expect("detvpa_json has bus terms");
         let widths: Vec<usize> = lay.blocks.iter().map(|b| b.0).collect();
         let small = (0..widths.len()).find(|&b| widths[b] < *widths.iter().max().unwrap()).expect("two psi block sizes");
         let large = (0..widths.len()).find(|&b| widths[b] == *widths.iter().max().unwrap()).unwrap();
@@ -2388,7 +2578,7 @@ mod tests {
             teeth::TAMPER_PSI_BLOCK.set(tamper);
             teeth::DROP_PSI_BLOCK.set(drop);
             let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([4; 32]), &mut Transcript::new(common::PROTOCOL)).unwrap();
-            verify_zk(&w.public_inputs(), &proof, None, &mut Transcript::new(common::PROTOCOL))
+            verify_zk(&w.public_inputs(), &proof, PSI_GROUP, None, &mut Transcript::new(common::PROTOCOL))
         };
         run(None, None).expect("honest proof verifies");
         for b in [small, large] {
@@ -2413,7 +2603,7 @@ mod tests {
             teeth::TAMPER_BLOCK.set(tamper);
             teeth::DROP_BLOCK.set(drop);
             let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([3; 32]), &mut Transcript::new(common::PROTOCOL)).unwrap();
-            verify_zk(&w.public_inputs(), &proof, None, &mut Transcript::new(common::PROTOCOL))
+            verify_zk(&w.public_inputs(), &proof, PSI_GROUP, None, &mut Transcript::new(common::PROTOCOL))
         };
         run(None, None).expect("honest proof verifies");
         for b in 0..blocks {
@@ -2495,7 +2685,7 @@ mod tests {
                 }
                 Ok(())
             };
-            verify_zk(&public, proof, Some((external, &mut set)), &mut Transcript::new(common::PROTOCOL)).map(|_| ())
+            verify_zk(&public, proof, PSI_GROUP, Some((external, &mut set)), &mut Transcript::new(common::PROTOCOL)).map(|_| ())
         }
 
         /// A rejection by a check of the protocol, not by the proof's shape.
@@ -2652,6 +2842,106 @@ mod tests {
         let (bproof, _) = prove_zk(&bw, &mut rng, &mut Transcript::new(common::PROTOCOL)).unwrap();
         let r = verify_zk2_closed(&bw.public_inputs(), &bproof, EXT, |_, _| Ok(()), &mut Transcript::new(common::PROTOCOL));
         assert_eq!(r, Err(ZkVerifyError::SecondPhase));
+    }
+
+    /// Prove with `k` terms per `psi` under the test hooks `set`, and verify with `k_verify`.
+    fn grouped_run(w: &Witness, k: usize, k_verify: usize, set: impl FnOnce()) -> Result<Result<(), ZkVerifyError>, WitnessError> {
+        let _reset = teeth::Reset;
+        set();
+        let (proof, _) = prove_zk_grouped(w, k, &mut XofRng::from_seed([21; 32]), &mut Transcript::new(common::PROTOCOL))?;
+        let _reset = teeth::Reset;
+        Ok(verify_zk(&w.public_inputs(), &proof, k_verify, None, &mut Transcript::new(common::PROTOCOL)).map(|_| ()))
+    }
+
+    /// The largest group of `k` on `desc`: the negative tests below need a group of several terms.
+    fn largest_group(desc: &crate::ir::PiopDescriptor, k: usize) -> usize {
+        PsiGroups::new(&Schedule::new(desc), k).tables.iter().flatten().map(|r| r.len()).max().unwrap_or(0)
+    }
+
+    /// Every group size verifies on the box descriptor (one table size) and on `detvpa_json` (32-
+    /// and 64-row tables, so groups of a smaller table are lifted in the channel), and the `psi`
+    /// commitment has five limb blocks per group, `ceil(terms / k)` groups per table.
+    #[test]
+    fn grouped_proofs_verify_for_every_group_size() {
+        let boxd = common::load(common::KRIPKE_BOX_CBOR, common::KRIPKE_BOX_PIN);
+        let vpa = common::load(common::DETVPA_CBOR, common::DETVPA_PIN);
+        let ws = [common::box_witness(&boxd, &common::BOX_EDGES, &[0, 4, 9]), common::detvpa_witness(&vpa, r#"{"a":"secret"}"#, 6..12)];
+        for w in &ws {
+            let plan = Schedule::new(w.descriptor());
+            for k in [1, 2, 3, 4, 5, 8, PSI_GROUP_MAX] {
+                let groups = PsiGroups::new(&plan, k);
+                let expect: usize = plan.gkrs.iter().map(|g| g.terms.len().div_ceil(k)).sum();
+                assert_eq!(groups.tables.iter().map(Vec::len).sum::<usize>(), expect);
+                assert_eq!(psi_layout(w.descriptor(), &plan, &groups).map_or(0, |l| l.blocks.len()), 5 * expect);
+                grouped_run(w, k, k, || {}).unwrap().unwrap_or_else(|e| panic!("k = {k}: {e:?}"));
+            }
+        }
+    }
+
+    /// A proof made with one group size does not verify with another.
+    #[test]
+    fn rejects_proof_made_with_another_group_size() {
+        let desc = common::load(common::KRIPKE_BOX_CBOR, common::KRIPKE_BOX_PIN);
+        let w = common::box_witness(&desc, &common::BOX_EDGES, &[0, 4, 9]);
+        assert!(largest_group(&desc, 4) > 2, "groups of four differ from groups of two and one here");
+        for k_verify in [1, 2] {
+            assert_eq!(grouped_run(&w, 4, k_verify, || {}).unwrap(), Err(ZkVerifyError::Shape), "verified with k = {k_verify}");
+        }
+    }
+
+    /// A challenge on which a bus denominator vanishes on a row: the prover refuses the witness
+    /// (there is no inverse to commit), for one term per `psi` and for groups.
+    #[test]
+    fn refuses_witness_with_zero_group_denominator() {
+        let desc = common::load(common::KRIPKE_BOX_CBOR, common::KRIPKE_BOX_PIN);
+        let w = common::box_witness(&desc, &common::BOX_EDGES, &[0, 4, 9]);
+        let first_table = desc.tables()[Schedule::new(&desc).gkrs[0].table].name().to_string();
+        grouped_run(&w, 4, 4, || {}).unwrap().expect("without the hook the proof verifies");
+        for k in [1, 4] {
+            match grouped_run(&w, k, k, || teeth::ALPHA_HITS_ROW.set(Some(3))) {
+                Err(WitnessError::BusDenominatorZero { table, row }) => {
+                    assert_eq!(table, first_table);
+                    assert!(row <= 3, "the first vanishing row is at most the forced one");
+                }
+                other => panic!("k = {k}: a vanishing denominator is refused, got {other:?}"),
+            }
+        }
+    }
+
+    /// The prover commits, for each group of several terms, the inverse of its first term's
+    /// denominator instead of the product's: the inverse check rejects it.
+    #[test]
+    fn rejects_group_inverse_of_its_first_term_only() {
+        let desc = common::load(common::KRIPKE_BOX_CBOR, common::KRIPKE_BOX_PIN);
+        let w = common::box_witness(&desc, &common::BOX_EDGES, &[0, 4, 9]);
+        assert!(largest_group(&desc, 4) > 1);
+        let r = grouped_run(&w, 4, 4, || teeth::PSI_INVERTS_FIRST_TERM.set(true)).unwrap();
+        assert!(matches!(r, Err(ZkVerifyError::InverseCheck { .. })), "{r:?}");
+    }
+
+    /// The prover commits every group's inverse one row off (`psi(x) = 1 / D(x + 1)`): the
+    /// inverse check rejects it.
+    #[test]
+    fn rejects_grouped_inverse_off_by_one_row() {
+        let desc = common::load(common::KRIPKE_BOX_CBOR, common::KRIPKE_BOX_PIN);
+        let w = common::box_witness(&desc, &common::BOX_EDGES, &[0, 4, 9]);
+        assert!(largest_group(&desc, 4) > 1);
+        let r = grouped_run(&w, 4, 4, || teeth::PSI_ROW_SHIFT.set(true)).unwrap();
+        assert!(matches!(r, Err(ZkVerifyError::InverseCheck { .. })), "{r:?}");
+    }
+
+    /// A witness whose every gate holds and whose bus does not balance (the edge `3 -> 5` left
+    /// out, `box` claimed at world 3) is rejected by the channel check with groups as with one
+    /// term per `psi`.
+    #[test]
+    fn rejects_unbalanced_bus_under_grouping() {
+        let desc = common::load(common::KRIPKE_BOX_CBOR, common::KRIPKE_BOX_PIN);
+        let omitted: Vec<(u64, u64)> = common::BOX_EDGES.iter().copied().filter(|e| *e != (3, 5)).collect();
+        let bad = common::box_witness(&desc, &omitted, &[3]);
+        assert!(largest_group(&desc, 4) > 1);
+        for k in [1, 4] {
+            assert_eq!(grouped_run(&bad, k, k, || {}).unwrap(), Err(ZkVerifyError::ChannelBalance), "k = {k}");
+        }
     }
 
     /// A lifted table runs the same sumcheck as its explicit replication: the same round
