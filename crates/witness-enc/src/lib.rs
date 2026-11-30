@@ -4,4 +4,11 @@
 
 pub mod bqs;
 pub mod circuit;
+pub mod escrow;
+pub mod forms;
+pub mod params;
+pub mod poly;
+pub mod qap;
+pub mod scheme;
+pub mod search;
 pub mod sha256;
