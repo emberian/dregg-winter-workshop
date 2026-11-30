@@ -126,7 +126,7 @@
   "silu_mlp_us_per_element": 17.57345760569853,
   "out_proj_us_per_element_incl_gemm": 3.5221354166666665,
   "student_layer_ms": 18274.32666666667,
-  "student_rounds": 480,
+  "student_rounds": 484,
   "per_stage": {
    "silu_mlp": {
     "measured_ms": 14684.1,
@@ -167,15 +167,15 @@
     "measured_ms": 747.5,
     "kept_ms": 517.3666666666667,
     "measured_rounds": 88,
-    "kept_rounds": 8,
-    "why": "public per-position scale; one (58-bit) tv stays"
+    "kept_rounds": 10,
+    "why": "public per-position scale times a per-token scale fetched with the embedding (one product); one (58-bit) tv"
    },
    "rmsnorm_post": {
     "measured_ms": 1258.7,
     "kept_ms": 517.3666666666667,
     "measured_rounds": 94,
-    "kept_rounds": 8,
-    "why": "public per-position scale; one (58-bit) tv stays"
+    "kept_rounds": 10,
+    "why": "public per-position scale times a per-token scale fetched with the embedding (one product); one (58-bit) tv"
    },
    "gates_beta_g": {
     "measured_ms": 195.2,

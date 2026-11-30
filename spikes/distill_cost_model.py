@@ -76,8 +76,10 @@ KEEP = {
                    "rsqrt and silu(z) go; tv(o * public scale), tv(z), product, tv(product) stay"),
     "decay_exp": (0, 0, 0, "data-dependent decay exp(g) becomes a public learned constant"),
     "l2norm_qk": (0, 0, 0, "dropped (the student uses raw q, k)"),
-    "rmsnorm_in": (1, 5120, TV_ROUNDS, "public per-position scale; one (58-bit) tv stays"),
-    "rmsnorm_post": (1, 5120, TV_ROUNDS, "public per-position scale; one (58-bit) tv stays"),
+    "rmsnorm_in": (1, 5120, TV_ROUNDS + MUL_ROUNDS,
+                   "public per-position scale times a per-token scale fetched with the embedding (one product); one (58-bit) tv"),
+    "rmsnorm_post": (1, 5120, TV_ROUNDS + MUL_ROUNDS,
+                     "public per-position scale times a per-token scale fetched with the embedding (one product); one (58-bit) tv"),
     "gates_beta_g": (0, 0, 0, "sigmoid(beta) becomes a learned constant per head"),
 }
 
