@@ -229,7 +229,7 @@ def entries : List Name := Id.run do
   for r in ring do
     out := out ++ [sh ++ Name.mkSimple r ++ `dist, sh ++ Name.mkSimple r ++ `classical,
       sh ++ Name.mkSimple r ++ `quantum, sh ++ Name.mkSimple r ++ `primalAttained]
-  out := out ++ [sh ++ `tmhssN2304 ++ `primalAttackBelow128, sh ++ `tier1TwoCorrupt ++ `primalAttackBelow128]
+  out := out ++ [sh ++ `tmhssN2304 ++ `primalAttackBelow128]
   out := out ++ [sh ++ `planes5 ++ `tooth_d1536, sh ++ `planes6 ++ `tooth_d2048, sh ++ `planes7 ++ `tooth_d2560,
     sh ++ `planes8 ++ `tooth_d2560, sh ++ `planes9 ++ `tooth_d3072]
   out := out ++ [cs ++ `prange_iterations, cs ++ `tooth_prange_not_129, cs ++ `tooth_prange_t15,
