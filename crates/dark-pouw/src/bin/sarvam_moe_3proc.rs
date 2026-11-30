@@ -532,6 +532,7 @@ fn bench_main(args: &[String]) -> Result<(), String> {
         route_check = format!("{{\"tokens\":{},\"same_set\":{agree},\"differ_within_1e-3_gap\":{close}}}", t.min(stock.len()));
         eprintln!("route check vs the stock router: {route_check}");
     }
+    let bias_spread = w.bias.iter().max().unwrap() - w.bias.iter().min().unwrap();
     drop(w); // the custodians load their own copy; the client keeps only the reference
     let mut rows = Vec::new();
     for name in names.split(',').filter(|n| *n != "none") {
@@ -561,7 +562,7 @@ fn bench_main(args: &[String]) -> Result<(), String> {
     }
     if let Some(path) = arg(args, "--json") {
         let sel: Vec<String> = r.sel.iter().map(|s| format!("{s:?}")).collect();
-        let json = format!("{{\"shape\":\"{}\",\"t\":{t},\"threads\":{threads},\"reference_selection\":[{}],\"min_topk_gap\":{:.4e},\"score_err\":{:.3e},\"route_check\":{},\"ref_maxima\":{:?},\"ref_min_route_sum\":{:.4},\"runs\":[{}]}}\n", sh.args(), sel.join(","), r.gap.iter().cloned().fold(f64::INFINITY, f64::min), r.score_err, if route_check.is_empty() { "null".to_string() } else { route_check.clone() }, r.maxima, r.min_sum, rows.join(","));
+        let json = format!("{{\"shape\":\"{}\",\"t\":{t},\"threads\":{threads},\"reference_selection\":[{}],\"bounds\":\"{:?}\",\"bias_spread_q16\":{},\"min_topk_gap\":{:.4e},\"score_err\":{:.3e},\"route_check\":{},\"ref_maxima\":{:?},\"ref_min_route_sum\":{:.4},\"runs\":[{}]}}\n", sh.args(), sel.join(","), bounds(args)?, bias_spread, r.gap.iter().cloned().fold(f64::INFINITY, f64::min), r.score_err, if route_check.is_empty() { "null".to_string() } else { route_check.clone() }, r.maxima, r.min_sum, rows.join(","));
         std::fs::write(&path, json).map_err(|e| e.to_string())?;
     }
     Ok(())
