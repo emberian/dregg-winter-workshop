@@ -72,7 +72,7 @@ fn weights(p: &Params, rows: usize, json: Option<&str>) {
     let (n, nn, slots) = (p.n(), p.n() * p.n(), p.big_n());
     let (ej, ei) = p.split.unwrap();
     let (k, cols) = (n << ei, n << ej);
-    eprintln!("weight layout {p:?}: X {rows} x {k}, W^T {k} x {cols}, {slots} slots");
+    eprintln!("weight layout {p:?}: {} batches of X {rows} x {k}, W^T {k} x {cols}, {slots} slots", 1usize << (p.e - ej - ei));
     let t0 = Instant::now();
     let pb = Public::new(*p, [0x5a; 16]);
     let public_s = t0.elapsed().as_secs_f64();
@@ -115,7 +115,8 @@ fn weights(p: &Params, rows: usize, json: Option<&str>) {
     let pass_s = t0.elapsed().as_secs_f64();
     let exp: Vec<f64> = per.iter().map(|x| x.0).collect();
     let mean = exp.iter().sum::<f64>() / 3.0;
-    let opened = 2 * rows * k * 8;
+    let batches = 1usize << (p.e - ej - ei);
+    let opened = 2 * rows * k * 8 * batches;
     println!("weights n {n} rows {rows} k {k} cols {cols} c {} t {}: seed/party {:.1} MB  gen {gen_s:.2} s  setup B_p {setup_s:.2} s  expand/party {mean:.2} s  one {rows}-row pass {pass_s:.3} s  expand/pass {:.1}  D bytes sent/party {opened}",
         p.c, p.t, seed[0] as f64 / 1e6, mean / pass_s);
     if let Some(path) = json {

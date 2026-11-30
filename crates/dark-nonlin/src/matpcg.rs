@@ -54,7 +54,7 @@
 //! `(2, 128)` (272), `(4, 16)` (143) at `n = 128` (paper Table 1). This module runs over `Fp61`, for which no
 //! estimator run exists; those figures are the paper's, at a 64-bit field, not a claim about `Fp61`.
 
-use crate::aes_ggm::{vdpf_gen, Aes128, AesGgm, VdpfKey, VDPF_LEAF_BITS, VDPF_LEAF_SLOTS};
+use crate::aes_ggm::{vdpf_gen, Aes128, AesGgm, VdpfKey, VDPF_LEAF_BITS, VDPF_LEAF_SLOTS, VDPF_MAX_DOMAIN_BITS};
 use crate::field61::{fp61_add, fp61_mul, fp61_neg, fp61_pow, fp61_reduce128, fp61_sub, P61};
 
 /// Shape and assumption parameters of one batch.
@@ -140,15 +140,18 @@ impl Params {
         if self.m == 0 || self.c < 2 || !self.t.is_power_of_two() {
             return Err(format!("bad params {self:?}: need m >= 1, c >= 2, t a power of two"));
         }
-        if self.split.is_some_and(|(ej, ei)| ej + ei > self.e) {
+        // Indices and the 3 |G| bucket memberships are u32: |G| <= 2^30.
+        if self.m > 15 || self.e > 30 || 2 * self.m + self.e > 30 {
+            return Err(format!("|G| = 2^(2m + e) above 2^30 at {self:?}"));
+        }
+        if self.t > 1 << 15 {
+            return Err(format!("t above 2^15 at {self:?}"));
+        }
+        if self.split.is_some_and(|(ej, ei)| ej.checked_add(ei).is_none_or(|s| s > self.e)) {
             return Err(format!("e_j + e_i exceeds e at {self:?}"));
         }
         if self.t_bits() > 2 * self.m + self.left_free().1.min(self.right_free().1) {
             return Err("t exceeds a sample's subgroup".into());
-        }
-        // Mean bucket sub-domain 2 |G| / t^2 must stay inside the point-function range (2^20).
-        if 2 * self.len() / (self.t * self.t) > 1 << 19 {
-            return Err(format!("bucket sub-domains exceed 2^20 at {self:?}"));
         }
         Ok(())
     }
@@ -471,9 +474,9 @@ impl Layout {
         let l = p.len();
         let buckets = (3 * p.t * p.t).div_ceil(2).max(3);
         let mut me = Self { buckets, seed, starts: vec![0; buckets + 1], members: Vec::new(), bits: Vec::new() };
-        let hs: Vec<[usize; 3]> = (0..l).map(|x| me.hashes(x)).collect();
-        for h in &hs {
-            for &b in h {
+        // Two passes over the hashes (count, then fill) rather than storing |G| hash triples.
+        for x in 0..l {
+            for b in me.hashes(x) {
                 me.starts[b + 1] += 1;
             }
         }
@@ -482,8 +485,8 @@ impl Layout {
         }
         let mut fill: Vec<u32> = me.starts[..buckets].to_vec();
         me.members = vec![0; 3 * l];
-        for (x, h) in hs.iter().enumerate() {
-            for &b in h {
+        for x in 0..l {
+            for b in me.hashes(x) {
                 me.members[fill[b] as usize] = x as u32;
                 fill[b] += 1;
             }
@@ -494,6 +497,7 @@ impl Layout {
                 (size.next_power_of_two().trailing_zeros() as usize).max(VDPF_LEAF_BITS) as u8
             })
             .collect();
+        assert!(me.bits.iter().all(|&b| b as usize <= VDPF_MAX_DOMAIN_BITS), "bucket sub-domain beyond the point-function range");
         me
     }
 
@@ -673,6 +677,9 @@ pub struct EvalScratch {
 }
 
 const PART_BITS: usize = 20;
+/// A partition stream is added into the share once it holds this many words, so the streams stay bounded
+/// (`|G| / 2^PART_BITS` streams of at most `PART_FLUSH` entries) instead of holding all `3 |G|` words.
+const PART_FLUSH: usize = 1 << 14;
 
 impl EvalScratch {
     pub fn new() -> Self {
@@ -690,19 +697,26 @@ impl Default for EvalScratch {
 pub fn spfss_eval_add(g: &AesGgm, lay: &Layout, half: &SpfssHalf, out: &mut [u64], es: &mut EvalScratch) {
     let shift = (out.len().trailing_zeros() as usize).min(PART_BITS);
     let nparts = out.len() >> shift;
-    es.parts.resize_with(nparts, Vec::new);
-    for (b, k) in half.keys.iter().enumerate() {
-        es.tmp.resize(1 << k.domain_bits, 0);
-        vdpf1_eval_full(g, k, &mut es.tmp, &mut es.sc);
-        for (&x, &v) in lay.bucket(b).iter().zip(es.tmp.iter()) {
-            es.parts[(x as usize) >> shift].push((x, v));
-        }
-    }
-    for part in es.parts.iter_mut() {
+    es.parts.resize_with(nparts, || Vec::with_capacity(PART_FLUSH));
+    let flush = |part: &mut Vec<(u32, u64)>, out: &mut [u64]| {
         for &(x, v) in part.iter() {
             out[x as usize] = fp61_add(out[x as usize], v);
         }
         part.clear();
+    };
+    for (b, k) in half.keys.iter().enumerate() {
+        es.tmp.resize(1 << k.domain_bits, 0);
+        vdpf1_eval_full(g, k, &mut es.tmp, &mut es.sc);
+        for (&x, &v) in lay.bucket(b).iter().zip(es.tmp.iter()) {
+            let part = &mut es.parts[(x as usize) >> shift];
+            part.push((x, v));
+            if part.len() == PART_FLUSH {
+                flush(part, out);
+            }
+        }
+    }
+    for part in es.parts.iter_mut() {
+        flush(part, out);
     }
 }
 
@@ -1098,8 +1112,9 @@ mod tests {
         let g = AesGgm::new();
         let mut prg = CtrPrg::new(&[12; 16]);
         let mut sc = Vdpf1Scratch::default();
-        for bits in [3usize, 4, 7, 10] {
-            for _ in 0..6 {
+        for (bits, reps) in [(3usize, 6), (4, 6), (7, 6), (10, 6), (21, 1)] {
+            // 2^21: 18 tree levels, so control-bit corrections past bit 32 of t_cw_packed.
+            for _ in 0..reps {
                 let alpha = (prg.block() as usize) & ((1 << bits) - 1);
                 let (k0, k1) = vdpf_gen(&g, bits, alpha, &[prg.fp()], prg.seed(), prg.seed());
                 for k in [&k0, &k1] {
@@ -1109,6 +1124,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn spfss_sums_correctly_across_partitions_and_early_flushes() {
+        // |G| = 2^21: two 2^20-index partitions, and each stream reaches PART_FLUSH many times.
+        let p = Params::independent(4, 13, 2, 16);
+        let g = AesGgm::new();
+        let mut prg = CtrPrg::new(&[13; 16]);
+        let (e, f) = (Sparse::regular(&p, &mut prg), Sparse::regular(&p, &mut prg));
+        let pts = ordered_product_points(&p, &e, &f);
+        assert!(pts.iter().any(|&(x, _)| x >> 20 == 0) && pts.iter().any(|&(x, _)| x >> 20 == 1));
+        let lay = Layout::new(&p, 21);
+        let (h0, h1) = spfss_gen(&g, &lay, &pts, &mut prg).unwrap();
+        let mut s = vec![0u64; p.len()];
+        let mut es = EvalScratch::new();
+        spfss_eval_add(&g, &lay, &h0, &mut s, &mut es);
+        spfss_eval_add(&g, &lay, &h1, &mut s, &mut es);
+        let mut want = vec![0u64; p.len()];
+        for &(x, v) in &pts {
+            want[x] = v;
+        }
+        assert_eq!(s, want);
     }
 
     #[test]
