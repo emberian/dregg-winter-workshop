@@ -24,4 +24,5 @@ import Hfhss.ConcreteSecurity.Shipped.PrimalHybridRows
 import Hfhss.MaskBinding
 import Hfhss.ReceiverRerandomisation
 import Hfhss.LpnMask
+import Hfhss.LpnDigits
 import Hfhss.RssWeights
