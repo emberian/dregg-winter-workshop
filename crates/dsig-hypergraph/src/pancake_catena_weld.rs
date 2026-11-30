@@ -2801,7 +2801,7 @@ pub fn verify_region(
 /// region lowered by `lowerChecked`, the lowering `lowerChecked_sound` is about).
 pub const WELD_CIRCUITS_CBOR: &[u8] = include_bytes!("../descriptors/weld_circuits.dsig.cbor");
 /// TurboSHAKE256 pin of [`WELD_CIRCUITS_CBOR`].
-pub const WELD_CIRCUITS_PIN: &str = "1b6813c4e6a6ba4d3bfcedbef7bd6ab7e56d947e5348e30e575cb84924ad063b";
+pub const WELD_CIRCUITS_PIN: &str = "52d34d3b5659443a8f4d881618fc4af7cf482d148e492cd68d78a4d63d8bc22c";
 
 /// One pinned region circuit: the region's name, its key ([`region_lean_term`]), its circuit, and
 /// the hint of every witness input in input order (`Dsig.Hypergraph.Weld.encodeHint`, kept as the
