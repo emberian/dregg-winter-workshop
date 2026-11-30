@@ -37,6 +37,20 @@ def crt71 : List (Fp61 × K m71) := crt71Of crt71Pts crt71Cols
 
 theorem crt71_length : crt71.length = 144 := by decide +kernel
 
+/-- The data has the shape the Rust maps produce: 144 points, 144 columns of exactly 70
+coefficients, every number below `p61`. `mk71` pads or truncates and `zip` drops a tail, so
+without this a malformed row would be normalized into some other circuit instead of being
+rejected. -/
+def crt71Shape (pts : List Nat) (cols : List (List Nat)) : Bool :=
+  pts.length == 144 && cols.length == 144 && pts.all (· < p61) &&
+    cols.all fun c => c.length == 70 && c.all (· < p61)
+
+theorem crt71_data_shape : crt71Shape crt71Pts crt71Cols = true := by decide +kernel
+
+/-- A column with a 71st coefficient, which `mk71` would silently drop, is refused. -/
+theorem crt71Shape_false_of_column_with_71_entries :
+    crt71Shape crt71Pts (crt71Cols.set 5 (crt71Col5 ++ [0])) = false := by decide +kernel
+
 theorem m71_length : m71.low.length = 70 := rfl
 
 /-- Powers in `Fp61` through the kernel's `Nat.pow`. -/
