@@ -7,7 +7,7 @@ use common::*;
 use dsig_field::fp::P;
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript};
-use dsig_piop::{IdealOracle, prove, prove_zk, verify_zk};
+use dsig_piop::{IdealOracle, prove, prove_zk, verify_zk_closed};
 
 const BINS: usize = 16;
 
@@ -49,18 +49,18 @@ fn zk_piop_accepts_honest_and_rejects_bad_witness() {
     let mut rng = XofRng::from_seed([11; 32]);
     let (proof, keccak) = prove_zk(&w, &mut rng, &mut Transcript::new(PROTOCOL)).unwrap();
     assert!(keccak.is_empty());
-    let _ = verify_zk(&w.public_inputs(), &proof, &mut Transcript::new(PROTOCOL)).unwrap();
+    let _ = verify_zk_closed(&w.public_inputs(), &proof, &mut Transcript::new(PROTOCOL)).unwrap();
 
     // Also test a `Before` + `LinMem` + `LogUp` descriptor (`detvpa_json`) with redacted characters!
     let vpa_desc = load(DETVPA_CBOR, DETVPA_PIN);
     let vpa_w = detvpa_witness(&vpa_desc, r#"{"a":"secret"}"#, 6..12);
     let (vpa_proof, _) = prove_zk(&vpa_w, &mut rng, &mut Transcript::new(PROTOCOL)).unwrap();
-    let _ = verify_zk(&vpa_w.public_inputs(), &vpa_proof, &mut Transcript::new(PROTOCOL)).unwrap();
+    let _ = verify_zk_closed(&vpa_w.public_inputs(), &vpa_proof, &mut Transcript::new(PROTOCOL)).unwrap();
 
     // Unsatisfying witness (claiming `box` holds at world 3 where successor 5 has `p = 0`) fails!
     let bad_w = box_witness(&desc, &BOX_EDGES, &[3]);
     let (bad_proof, _) = prove_zk(&bad_w, &mut rng, &mut Transcript::new(PROTOCOL)).unwrap();
-    assert!(verify_zk(&bad_w.public_inputs(), &bad_proof, &mut Transcript::new(PROTOCOL)).is_err());
+    assert!(verify_zk_closed(&bad_w.public_inputs(), &bad_proof, &mut Transcript::new(PROTOCOL)).is_err());
 }
 
 #[test]
@@ -91,8 +91,8 @@ fn distinct_witnesses_for_same_public_statement_produce_indistinguishable_unifor
         let mut rng_b = XofRng::from_seed([0xB0, run, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]);
         let (pa, _) = prove_zk(&w_a, &mut rng_a, &mut Transcript::new(PROTOCOL)).unwrap();
         let (pb, _) = prove_zk(&w_b, &mut rng_b, &mut Transcript::new(PROTOCOL)).unwrap();
-        verify_zk(&w_a.public_inputs(), &pa, &mut Transcript::new(PROTOCOL)).unwrap();
-        verify_zk(&w_b.public_inputs(), &pb, &mut Transcript::new(PROTOCOL)).unwrap();
+        verify_zk_closed(&w_a.public_inputs(), &pa, &mut Transcript::new(PROTOCOL)).unwrap();
+        verify_zk_closed(&w_b.public_inputs(), &pb, &mut Transcript::new(PROTOCOL)).unwrap();
 
         for (p, sc_h, ev_h) in [(&pa, &mut sc_a, &mut ev_a), (&pb, &mut sc_b, &mut ev_b)] {
             for z in &p.zerochecks {
@@ -144,7 +144,7 @@ fn seeded_proof_bytes_are_pinned() {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let digest = |w: &dsig_piop::Witness<'_>, seed: u8| {
         let (proof, _) = prove_zk(w, &mut XofRng::from_seed([seed; 32]), &mut Transcript::new(PROTOCOL)).unwrap();
-        verify_zk(&w.public_inputs(), &proof, &mut Transcript::new(PROTOCOL)).expect("honest proof verifies");
+        verify_zk_closed(&w.public_inputs(), &proof, &mut Transcript::new(PROTOCOL)).expect("honest proof verifies");
         hex(&dsig_field::keccak::keccak256(&proof.to_bytes()))
     };
     let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);

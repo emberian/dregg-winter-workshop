@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use dsig_field::{Fp, Transcript};
 use dsig_piop::ir::ColumnKind;
-use dsig_piop::{Oracle, PiopDescriptor, Witness, prove, prove_zk_os, verify, verify_zk};
+use dsig_piop::{Oracle, PiopDescriptor, Witness, prove, prove_zk_os, verify, verify_zk_closed};
 use dsig_whir::{ProverState, WhirParams, commit_os, open, stack_columns, stacked_point};
 
 const DETVPA_CBOR: &[u8] = include_bytes!("../../descriptors/detvpa_json.dsig.cbor");
@@ -148,7 +148,7 @@ fn main() {
     let zk_kib = zk_proof.to_bytes().len() as f64 / 1024.0;
 
     let t3 = Instant::now();
-    let _ = verify_zk(&pub_in, &zk_proof, &mut Transcript::new(b"zk-bench/hvzk")).unwrap();
+    let _ = verify_zk_closed(&pub_in, &zk_proof, &mut Transcript::new(b"zk-bench/hvzk")).unwrap();
     let zk_verify_ms = t3.elapsed().as_secs_f64() * 1e3;
 
     println!(

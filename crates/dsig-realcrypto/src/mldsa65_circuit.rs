@@ -31,7 +31,7 @@ use dsig_field::keccak::{State, keccak_f};
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_piop::ir::ColumnKind;
-use dsig_piop::{KeccakObligation, PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk};
+use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_open};
 
 use crate::mldsa65::{
     self, BETA, GAMMA1, GAMMA2, K, KeccakSite, L, N, OMEGA, PublicKey, Q, TAU, VerifyTrace,
@@ -295,12 +295,11 @@ impl Assignment {
     }
 }
 
-/// The Keccak obligations an accepting `verify_zk` leaves: the `keccak24` call `mldsa_perm`
-/// (every `kout` instance is Keccak-f[1600] of its `kin` instance). Nothing in this crate
-/// discharges them; until something does, an accepting proof does not establish the statement.
-#[must_use = "an accepting proof whose Keccak obligations are not discharged does not establish the statement"]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeccakPending(pub Vec<KeccakObligation>);
+/// The Keccak obligations an accepting [`MlDsaCircuit::verify`] leaves: the `keccak24` call
+/// `mldsa_perm` (every `kout` instance is Keccak-f[1600] of its `kin` instance). Nothing in this
+/// crate discharges them; until something does, an accepting proof does not establish the
+/// statement. Dropping the value undischarged panics (see [`dsig_piop::KeccakPending`]).
+pub use dsig_piop::KeccakPending;
 
 /// The pinned descriptor.
 pub struct MlDsaCircuit {
@@ -635,7 +634,7 @@ impl MlDsaCircuit {
         if !st.in_range() {
             return Err(VerifyError::Range);
         }
-        verify_zk(&self.public_inputs(st), proof, &mut Transcript::new(PROTOCOL)).map(KeccakPending).map_err(VerifyError::Proof)
+        verify_zk_open(&self.public_inputs(st), proof, &mut Transcript::new(PROTOCOL)).map_err(VerifyError::Proof)
     }
 }
 

@@ -22,7 +22,7 @@ use crate::sha256::{CompressionTrace, K, big_sigma0, big_sigma1, ch, compress_tr
 use dsig_field::Fp;
 use dsig_field::Transcript;
 use dsig_field::rng::XofRng;
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk};
+use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 
 pub const PROTOCOL: &[u8] = b"dsig-realcrypto/sha256-compress";
 
@@ -234,7 +234,7 @@ impl Sha256Circuit {
     }
 
     pub fn verify(&self, h_in: &[u32; 8], h_out: &[u32; 8], proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
-        verify_zk(&self.public_inputs(h_in, h_out), proof, &mut Transcript::new(PROTOCOL)).map(|_| ())
+        verify_zk_closed(&self.public_inputs(h_in, h_out), proof, &mut Transcript::new(PROTOCOL))
     }
 }
 

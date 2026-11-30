@@ -17,7 +17,7 @@ use crate::pinned;
 use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk};
+use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 use std::collections::HashMap;
 
 pub const PROTOCOL: &[u8] = b"dsig-certs/stratified";
@@ -543,6 +543,6 @@ impl StratCircuit {
         for (t, c, v) in public {
             p.set(&t, &c, fps(&v)).map_err(|e| StratVerifyError::Proof(ZkVerifyError::PublicInputs(e)))?;
         }
-        verify_zk(&p, proof, &mut Transcript::new(PROTOCOL)).map(|_| ()).map_err(StratVerifyError::Proof)
+        verify_zk_closed(&p, proof, &mut Transcript::new(PROTOCOL)).map_err(StratVerifyError::Proof)
     }
 }

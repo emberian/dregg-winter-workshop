@@ -14,7 +14,7 @@ use crate::pinned;
 use crate::tropical_circuit::int_fp;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk};
+use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 
 pub const PROTOCOL: &[u8] = b"dsig-certs/farkas";
 
@@ -186,6 +186,6 @@ impl FarkasCircuit {
         for (c, v) in self.public_columns(system) {
             p.set("row", &c, v).map_err(ZkVerifyError::PublicInputs)?;
         }
-        verify_zk(&p, proof, &mut Transcript::new(PROTOCOL)).map(|_| ())
+        verify_zk_closed(&p, proof, &mut Transcript::new(PROTOCOL))
     }
 }

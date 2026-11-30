@@ -6,7 +6,7 @@ use common::*;
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Transcript};
 use dsig_piop::zk::MaskedSumcheckProof;
-use dsig_piop::{ZkPiopProof, prove_zk, verify_zk};
+use dsig_piop::{ZkPiopProof, prove_zk, verify_zk_closed};
 
 fn sumchecks(p: &ZkPiopProof) -> Vec<&MaskedSumcheckProof> {
     let mut out: Vec<&MaskedSumcheckProof> = p.zerochecks.iter().map(|z| &z.sumcheck).collect();
@@ -34,7 +34,7 @@ fn honest() -> (dsig_piop::PiopDescriptor, ZkPiopProof) {
 
 fn verifies(desc: &dsig_piop::PiopDescriptor, proof: &ZkPiopProof) -> bool {
     let w = box_witness(desc, &BOX_EDGES, &[0, 4, 9]);
-    verify_zk(&w.public_inputs(), proof, &mut Transcript::new(PROTOCOL)).is_ok()
+    verify_zk_closed(&w.public_inputs(), proof, &mut Transcript::new(PROTOCOL)).is_ok()
 }
 
 #[test]

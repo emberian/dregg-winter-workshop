@@ -43,7 +43,7 @@ use dsig_dark_coord::{POSEIDON2_SBOXES, poseidon2_permute, poseidon2_permute_tra
 use dsig_field::keccak::keccak256;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk};
+use dsig_piop::{PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 
 use crate::sphincs::SecretKey;
 use crate::xmss::{self, XMSS_LEAVES, XmssKey, XmssPublicKey, XmssSignature};
@@ -790,7 +790,7 @@ pub fn verify_turn(policy: &Policy, turn: &TurnProof, context: &[u8]) -> Result<
     set_turn_public(policy, public, x, |c, v| inputs.set("turn", c, vec![v; 2]))
         .expect("the turn descriptor has every public column");
     let mut t = proof_transcript(b"dsig-agg/guardrail/turn/v1", context);
-    verify_zk(&inputs, &turn.proof, &mut t).map(|_| ()).map_err(VerifyError::Proof)
+    verify_zk_closed(&inputs, &turn.proof, &mut t).map_err(VerifyError::Proof)
 }
 
 fn set_genesis_public(
@@ -838,7 +838,7 @@ pub fn verify_genesis(genesis: &GenesisProof) -> Result<(), VerifyError> {
     })
     .expect("the genesis descriptor has every public column");
     let mut t = proof_transcript(b"dsig-agg/guardrail/genesis/v1", b"");
-    verify_zk(&inputs, &genesis.proof, &mut t).map(|_| ()).map_err(VerifyError::Proof)
+    verify_zk_closed(&inputs, &genesis.proof, &mut t).map_err(VerifyError::Proof)
 }
 
 /// A registered deposit.

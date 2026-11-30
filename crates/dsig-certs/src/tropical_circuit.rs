@@ -15,7 +15,7 @@ use crate::atl_tropical::{DualCert, Edge, synthesize_tropical};
 use crate::pinned;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk};
+use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 
 pub const PROTOCOL: &[u8] = b"dsig-certs/tropical-dual";
 
@@ -207,6 +207,6 @@ impl TropicalDualCircuit {
         for (t, c, v) in self.public_columns(s) {
             p.set(t, c, v).map_err(ZkVerifyError::PublicInputs)?;
         }
-        verify_zk(&p, proof, &mut Transcript::new(PROTOCOL)).map(|_| ())
+        verify_zk_closed(&p, proof, &mut Transcript::new(PROTOCOL))
     }
 }

@@ -13,7 +13,7 @@ use dsig_field::Transcript;
 use dsig_field::keccak::Digest;
 use dsig_field::rng::XofRng;
 use dsig_piop::dcbor::Cbor;
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk};
+use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 
 use crate::datalog::{Facts, Value, authorization_program, missing_premises};
 use crate::descriptors::{CallTreeDescriptors, TrustedPins};
@@ -274,12 +274,8 @@ pub fn prove_exfil(desc: &PiopDescriptor, run: &ExfilRun, t: &mut Transcript, rn
 fn check_proof(public: &PublicInputs, bytes: &[u8], mut t: Transcript, hop: u8) -> Result<(), ReceiptError> {
     let err = |err| ReceiptError::Proof { hop, err };
     let proof = ZkPiopProof::from_bytes(bytes).map_err(err)?;
-    let keccak = verify_zk(public, &proof, &mut t).map_err(err)?;
     // The three descriptors declare no Keccak calls; an obligation here would be undischarged.
-    if !keccak.is_empty() {
-        return Err(err(ZkVerifyError::Shape));
-    }
-    Ok(())
+    verify_zk_closed(public, &proof, &mut t).map_err(err)
 }
 
 /// The stranger's verifier. Takes the trusted pins, the notary's public key and the action it

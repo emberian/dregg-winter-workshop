@@ -9,7 +9,7 @@
 
 use dsig_field::Fp;
 use dsig_field::rng::XofRng;
-use dsig_piop::{ZkVerifyError, prove_zk, verify_zk};
+use dsig_piop::{ZkVerifyError, prove_zk, verify_zk_closed};
 use dsig_zkstripe::calltree::{HOP_ACTION, HOP_JSON, HOP_POLICY, ReceiptError, Statement, proof_transcript, prove_exfil, statement_root};
 use dsig_zkstripe::exfil::{self, ExfilRun, Hop3Error};
 use dsig_zkstripe::json::{self, DeltaRows, FieldValue, Hop1Error, JsonRun, RedactedView};
@@ -77,7 +77,7 @@ fn refused(e: NotaryError) -> ReceiptError {
 fn forged_verdict(w: &dsig_piop::Witness, pi: &dsig_piop::PublicInputs) -> Result<(), ZkVerifyError> {
     let mut rng = XofRng::from_seed([7; 32]);
     let (proof, _) = prove_zk(w, &mut rng, &mut dsig_field::Transcript::new(b"forgery")).expect("complete witness");
-    verify_zk(pi, &proof, &mut dsig_field::Transcript::new(b"forgery")).map(|_| ())
+    verify_zk_closed(pi, &proof, &mut dsig_field::Transcript::new(b"forgery"))
 }
 
 /// The attacker's best run: a missing redacted transition is stepped as if clear (its tuple

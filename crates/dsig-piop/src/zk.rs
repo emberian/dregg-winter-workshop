@@ -1,5 +1,18 @@
-//! Composed Honest-Verifier Zero-Knowledge (`Libra` univariate-sum sumcheck masking + 2-bit
-//! hypercube column blinding + `dsig-whir` HVZK polynomial commitments) for any [`PiopDescriptor`].
+//! The hiding mode of the PIOP for any [`PiopDescriptor`]: `Libra` univariate-sum sumcheck masking,
+//! 2-bit hypercube column blinding and the hiding mode of `dsig-whir`. It is designed to be
+//! honest-verifier zero-knowledge; **no composed zero-knowledge theorem exists**.
+//!
+//! What is proved, per component:
+//! * The Libra-masked sumcheck (the algebra is [`dsig_field::libra`]): Lean has a simulator
+//!   bijection at fixed coins, relative to a shared final value
+//!   (`Dsig.Crypto.HalfDimRingSwitch.libra_masked_sumcheck_simulator_bijection`).
+//! * The 2-bit column blinding and the blinded denominator inverses of the fractional sum: no
+//!   theorem.
+//! * The hiding of `dsig-whir`: not stated in Lean.
+//! * The composition of these into one simulator for the whole transcript: not proved.
+//!
+//! Soundness of [`verify_zk`] is likewise not proved against `Dsig.Ir.Sat` (the theorem-chain
+//! action list in `notes/theorem-chain.md`, item 3).
 //!
 //! # Why PCS-only masking was insufficient
 //!
@@ -7,7 +20,7 @@
 //! challenge points, and unmasked per-table LogUp-GKR intermediate/root fractions (which evaluate
 //! each table's witness rational generating function in the clear).
 //!
-//! # End-to-End HVZK Construction (`prove_zk` / `verify_zk`)
+//! # The construction (`prove_zk` / `verify_zk`)
 //!
 //! 1. **2-Bit Hypercube Column Blinding**: Every committed column `C : {0,1}^n -> F_p` is extended
 //!    to `C_hat : {0,1}^(n+2) -> F_p` (`(x, z_0, z_1)`), with `C_hat(x, 0, 0) = C(x)` and three
@@ -16,7 +29,7 @@
 //!    points outside `z_0 = z_1 = 0` yields independent uniform `Ext5` values.
 //! 2. **Committed Libra Univariate-Sum Masks (`[XZZPS19]`)**: For every sumcheck of `m` rounds and
 //!    padded degree `d_zk = 2^ell - 1`, a random univariate-sum mask `G(X_0, ..., X_{m-1}) =
-//!    sum_{i=0..m-1} g_i(X_i)` is committed in Round 1 inside a single HVZK WHIR oracle via
+//!    sum_{i=0..m-1} g_i(X_i)` is committed in Round 1 inside a single hiding WHIR oracle via
 //!    `g_i(X) = H_i~(X, X^2, ..., X^(2^(ell-1)), 0, ...)`. The prover sends `S_G = sum_{x} G(x)`,
 //!    draws `rho != 0`, and runs sumcheck on `F + rho * G`, making every round message uniform and
 //!    witness-independent. The proof then carries one `E` value `g_i(r_i)` per round, and each is
@@ -50,6 +63,67 @@ pub enum ZkVerifyError {
     InverseCheck { table: String },
     ChannelBalance,
     Whir(WhirError),
+    /// The proof verified but leaves Keccak relations that the closed verifier cannot check
+    /// ([`verify_zk_closed`]); use [`verify_zk_open`] and discharge them.
+    UndischargedKeccak { count: usize },
+    /// [`KeccakPending::discharge`]'s check rejected the obligations.
+    KeccakRejected,
+}
+
+/// The Keccak-f relations a verified hiding-mode proof leaves to the caller: [`verify_zk`]
+/// checks the descriptor's constraints but not that the Keccak call tables hold real
+/// permutations. The obligations are only reachable through [`Self::discharge`] (accept after a
+/// check of all of them) or [`Self::into_obligations`] (the caller takes them, by name).
+/// Dropping a value that still holds obligations panics: a verifier that forgets them fails
+/// closed instead of accepting.
+#[must_use = "a proof with Keccak obligations is not verified until they are discharged"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct KeccakPending {
+    obligations: Vec<KeccakObligation>,
+}
+
+impl KeccakPending {
+    pub fn obligations(&self) -> &[KeccakObligation] {
+        &self.obligations
+    }
+
+    /// Accept iff `check` holds for every obligation (vacuously when there are none).
+    pub fn discharge(mut self, check: impl FnOnce(&[KeccakObligation]) -> bool) -> Result<(), ZkVerifyError> {
+        let obligations = std::mem::take(&mut self.obligations);
+        if check(&obligations) { Ok(()) } else { Err(ZkVerifyError::KeccakRejected) }
+    }
+
+    /// Take the obligations; the caller is now responsible for checking them.
+    pub fn into_obligations(mut self) -> Vec<KeccakObligation> {
+        std::mem::take(&mut self.obligations)
+    }
+}
+
+impl Drop for KeccakPending {
+    fn drop(&mut self) {
+        if !self.obligations.is_empty() && !std::thread::panicking() {
+            panic!("{} Keccak obligation(s) of a verified proof were dropped undischarged", self.obligations.len());
+        }
+    }
+}
+
+/// [`verify_zk`] for descriptors whose proofs must leave no Keccak obligation: any remaining
+/// obligation is an error.
+pub fn verify_zk_closed(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<(), ZkVerifyError> {
+    let pending = verify_zk_open(public, proof, t)?;
+    match pending.obligations.len() {
+        0 => pending.discharge(|_| true),
+        count => {
+            let _ = pending.into_obligations();
+            Err(ZkVerifyError::UndischargedKeccak { count })
+        }
+    }
+}
+
+/// [`verify_zk`] returning the Keccak obligations as a [`KeccakPending`] the caller must
+/// discharge.
+pub fn verify_zk_open(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<KeccakPending, ZkVerifyError> {
+    verify_zk(public, proof, t).map(|obligations| KeccakPending { obligations })
 }
 
 #[derive(Clone, Debug)]
@@ -81,7 +155,7 @@ pub struct GlobalChannelProof {
     pub table_evals: Vec<(Vec<Ext5>, Vec<Ext5>)>,
 }
 
-/// Complete self-contained HVZK PIOP + WHIR proof.
+/// A complete proof of the hiding-mode PIOP and its WHIR openings.
 #[derive(Clone, Debug)]
 pub struct ZkPiopProof {
     /// One commitment to every committed table's stack and the Libra masks ([`BatchLayout`]).
@@ -752,7 +826,7 @@ fn replay_masked_sumcheck(
     Ok((point, libra::unmask(claim, rho_mask, &sc.mask_evals)))
 }
 
-/// Produce an end-to-end HVZK proof using fresh OS entropy (`XofRng::from_os()`).
+/// Produce a hiding-mode proof using fresh OS entropy (`XofRng::from_os()`).
 pub fn prove_zk_os(
     witness: &Witness,
     t: &mut Transcript,
@@ -761,7 +835,7 @@ pub fn prove_zk_os(
     prove_zk(witness, &mut rng, t)
 }
 
-/// Produce an end-to-end HVZK proof (`Libra` + column blinding + HVZK `dsig-whir`) for `witness`.
+/// Produce a hiding-mode proof (`Libra` + column blinding + hiding `dsig-whir`) for `witness`.
 pub fn prove_zk(
     witness: &Witness,
     rng: &mut XofRng,
@@ -1161,9 +1235,10 @@ pub fn prove_zk(
     Ok((proof, crate::oracle::Claims::new(desc).keccak))
 }
 
-/// Verify an end-to-end HVZK proof (`Libra` + column blinding + HVZK `dsig-whir`) against `public`,
-/// returning any remaining `KeccakObligation`s.
-pub fn verify_zk(
+/// Verify a hiding-mode proof (`Libra` + column blinding + hiding `dsig-whir`) against `public`,
+/// returning any remaining `KeccakObligation`s. Crate-private: callers use [`verify_zk_closed`] or
+/// [`verify_zk_open`], so the obligations cannot be dropped silently.
+fn verify_zk(
     public: &PublicInputs,
     proof: &ZkPiopProof,
     t: &mut Transcript,

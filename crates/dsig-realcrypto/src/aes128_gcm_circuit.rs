@@ -20,7 +20,7 @@ use crate::pinned::Pinned;
 use dsig_field::Fp;
 use dsig_field::Transcript;
 use dsig_field::rng::XofRng;
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk};
+use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 
 pub const PROTOCOL: &[u8] = b"dsig-realcrypto/aes128-gcm-tag";
 
@@ -502,7 +502,7 @@ impl Aes128GcmCircuit {
 
     pub fn verify(&self, iv: &[u8; 12], aad: &[u8], ct: &[u8], tag: &[u8; 16], proof: &ZkPiopProof) -> Result<(), Aes128GcmError> {
         let public = self.public_inputs(iv, aad, ct, tag)?;
-        verify_zk(&public, proof, &mut Transcript::new(PROTOCOL)).map(|_| ()).map_err(Aes128GcmError::Verify)
+        verify_zk_closed(&public, proof, &mut Transcript::new(PROTOCOL)).map_err(Aes128GcmError::Verify)
     }
 }
 
