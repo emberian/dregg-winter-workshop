@@ -37,9 +37,11 @@ impl RssVec {
         RssWord { a: self.a[i], b: self.b[i] }
     }
     pub fn add(&self, o: &RssVec) -> RssVec {
+        assert_eq!(self.len(), o.len(), "adding shares of different lengths");
         RssVec { a: self.a.iter().zip(&o.a).map(|(x, y)| x.wrapping_add(*y)).collect(), b: self.b.iter().zip(&o.b).map(|(x, y)| x.wrapping_add(*y)).collect() }
     }
     pub fn sub(&self, o: &RssVec) -> RssVec {
+        assert_eq!(self.len(), o.len(), "subtracting shares of different lengths");
         RssVec { a: self.a.iter().zip(&o.a).map(|(x, y)| x.wrapping_sub(*y)).collect(), b: self.b.iter().zip(&o.b).map(|(x, y)| x.wrapping_sub(*y)).collect() }
     }
 }

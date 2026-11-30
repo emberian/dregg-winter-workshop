@@ -43,6 +43,8 @@ pub enum KeyError {
     DomainOutOfRange(usize),
     BadParty(u8),
     RootControlBitSet,
+    /// A seed correction with its control bit set (honest corrections are XORs of control-bit-cleared seeds).
+    SeedCorrectionControlBitSet,
     ControlBitsBeyondDepth,
     TrailingBytes,
 }
@@ -115,13 +117,16 @@ impl DpfKey {
             return Err(KeyError::ControlBitsBeyondDepth);
         }
         let mut off = 28;
-        let s_cw = (0..depth)
+        let s_cw: Vec<[u8; 16]> = (0..depth)
             .map(|_| {
                 let c: [u8; 16] = b[off..off + 16].try_into().unwrap();
                 off += 16;
                 c
             })
             .collect();
+        if s_cw.iter().any(|c| c[0] & 1 != 0) {
+            return Err(KeyError::SeedCorrectionControlBitSet);
+        }
         let leaf_cw = (0..LEAF_SLOTS * payload_len)
             .map(|_| {
                 let w = u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
@@ -455,6 +460,9 @@ mod tests {
         x.push(0);
         assert_eq!(DpfKey::from_bytes(&x, 9, 1), Err(KeyError::TrailingBytes));
         assert_eq!(DpfKey::from_bytes(&b[..b.len() - 1], 9, 1), Err(KeyError::Truncated));
+        let mut x = b.clone();
+        x[28 + 16] |= 1; // second seed correction
+        assert_eq!(DpfKey::from_bytes(&x, 9, 1), Err(KeyError::SeedCorrectionControlBitSet));
     }
 }
 
