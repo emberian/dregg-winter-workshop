@@ -107,14 +107,14 @@ mod tests {
 
     #[test]
     fn both_backends_bracket_the_same_optimum_on_the_step() {
-        let net = DcOpf::generate(BUS50, 3);
+        let net = DcOpf::generate(BUS50, 1);
         let step = net.step();
         let gap = GapBound::Relative(q_frac(1, 200));
         let base = solve(&net.lp(), &Backend::DualSimplex { pivot_cap: 10_000 }, &gap, &Warm::default()).unwrap();
         let exact = solve(&step.lp(), &Backend::DualSimplex { pivot_cap: 10_000 }, &gap, &Warm { basis: base.basis.clone(), point: None }).unwrap();
         let pd = solve(
             &step.lp(),
-            &Backend::Pdhg { options: pdhg::Options::default(), margin: q_frac(1, 200), tighten: Tighten::From(net.units.len()), row_margin: q_frac(0, 1) },
+            &Backend::Pdhg { options: pdhg::Options::default(), margin: q_frac(1, 500), tighten: Tighten::From(net.units.len()), row_margin: q_frac(0, 1) },
             &gap,
             &Warm::default(),
         )

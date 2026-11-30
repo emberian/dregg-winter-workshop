@@ -370,15 +370,23 @@ mod tests {
     }
 
     #[test]
-    fn step_dual_exports_to_an_integer_farkas_certificate() {
+    fn step_dual_rounded_to_dyadics_exports_to_an_integer_farkas_certificate() {
+        // the exact simplex dual has ~150-bit entries and does not fit the i128 checker; a dual
+        // rounded to 2^-12 (what the approximate backends emit) stays a valid bound through the
+        // box and does fit
         let net = DcOpf::generate(BUS50, 0).step();
         let lp = net.lp();
         let sol = simplex::solve(&lp, None, 5000).unwrap();
         let opt = lp.objective(&sol.certificate.x);
-        let below = &opt - Q::new(BigInt::from(1), BigInt::from(100));
-        let (rows, m) = sol.certificate.farkas_rows(&lp, &below).expect("fits i128");
+        let y: Vec<Q> = sol.certificate.y.iter().map(|v| crate::optcert::lp::dyadic(crate::optcert::lp::to_f64(v), 12).unwrap()).collect();
+        let rounded = crate::optcert::lp::LpCertificate { x: sol.certificate.x.clone(), y };
+        let d = lp.dual_bound(&rounded.y);
+        assert!(d <= opt && d > &opt - Q::from_integer(BigInt::from(1)), "rounding to 2^-12 costs under one cost unit");
+        let below = &d - Q::new(BigInt::from(1), BigInt::from(100));
+        let (rows, m) = rounded.farkas_rows(&lp, &below).expect("fits i128");
         assert!(dsig_certs::lrat_farkas::check_farkas_unsat(&rows, &m));
-        let (rows, m) = sol.certificate.farkas_rows(&lp, &opt).expect("fits i128");
+        // at the bound itself the combination is 0 <= 0, which is not a refutation
+        let (rows, m) = rounded.farkas_rows(&lp, &d).expect("fits i128");
         assert!(!dsig_certs::lrat_farkas::check_farkas_unsat(&rows, &m));
     }
 }
