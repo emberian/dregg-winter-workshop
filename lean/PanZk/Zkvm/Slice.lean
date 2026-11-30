@@ -51,7 +51,7 @@ digest, `5` the result, `6, 7` the loaded magic and length, `8 .. 12` the loaded
 def sliceK (k : Nat) : List Step :=
   [ .load 6 (reqVar 0) (respVar k 0) (at_ 0),
     .load 7 (reqVar 1) (respVar k 1) (at_ 8),
-    .call (seqAll (assignAddrs (reqVar 2) 16 k ++ assignAddrs (reqVar (2 + k)) (16 + 8 * k) 4))
+    .call 0 (seqAll (assignAddrs (reqVar 2) 16 k ++ assignAddrs (reqVar (2 + k)) (16 + 8 * k) 4))
       ((List.range k).map fun i => reqVar (2 + i)) ((List.range 4).map fun j => reqVar (2 + k + j)) ] ++
     (List.range 4).map (fun j => .load (8 + j) (reqVar (6 + k + j)) (respVar k (2 + j)) (at_ (16 + 8 * k + 8 * j))) ++
     [ .pure (.assign 5 (mismatchK k)) ]
@@ -97,14 +97,14 @@ theorem slice_wf : ∀ st ∈ slice, st.WF := sliceK_wf 4
 handlers accept the externalized run, the program with real loads and a real call runs from
 the same variables and the handlers' initial memory to the same variables and the handlers'
 final memory. -/
-theorem sliceK_sound (k : Nat) (H : List Word → List Word) (L : Layout) (e : MSt) (mem : List Word)
+theorem sliceK_sound (k : Nat) (H : Nat → List Word → List Word) (L : Layout) (e : MSt) (mem : List Word)
     (h : (run H L (sliceK k) e (mem, true)).2.2 = true) :
     execAll H L (sliceK k) (setMem e mem) =
       setMem (mexec (extLayout L) (externalize (sliceK k)) true e) (run H L (sliceK k) e (mem, true)).2.1 := by
   rw [run_sound H L (sliceK k) (sliceK_wf k) e mem h, run_ext]
   rfl
 
-theorem slice_sound (H : List Word → List Word) (L : Layout) (e : MSt) (mem : List Word)
+theorem slice_sound (H : Nat → List Word → List Word) (L : Layout) (e : MSt) (mem : List Word)
     (h : (run H L slice e (mem, true)).2.2 = true) :
     execAll H L slice (setMem e mem) =
       setMem (mexec (extLayout L) sliceExt true e) (run H L slice e (mem, true)).2.1 :=
