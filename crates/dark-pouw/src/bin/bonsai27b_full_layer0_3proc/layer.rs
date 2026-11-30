@@ -20,6 +20,16 @@ pub const FROT: u32 = 5;
 pub const FCW: u32 = 12;
 pub const FDW: u32 = 16;
 pub const FNW: u32 = 8; // RMSNorm weights (times sqrt(dim))
+pub const FGW: u32 = 10; // gated-norm weight (times sqrt(HD))
+/// `--fold-norm`: the token norms' outputs keep `x / (rms sqrt(D)) <= 1` (`g sqrt(D)` is in the weights) at `2^(FN +
+/// FOLD_X)`, and the gated norm's `core / (rms sqrt(HD)) <= 1` at `2^(20 + FOLD_G)`, so they lose no precision to the
+/// moved `sqrt(dim)`; the folded weights are divided by the same powers ([`secret_deals_with`]).
+pub const FOLD_X: u32 = 6;
+pub const FOLD_G: u32 = 4;
+
+/// Elementwise products by a secret norm weight ([`scale_cols_sw`] in mode s), counted so a `--fold-norm` run can
+/// show it made none.
+pub static NORM_WEIGHT_PRODUCTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn qint(v: f64, frac: u32) -> u64 {
     fp_from_i128((v * (2f64).powi(frac as i32)).round() as i128)
@@ -201,17 +211,45 @@ impl SecretWeights {
 
 /// Owner side of `--mode s`: the dealing of every secret matrix of `m`, in [`SECRET_SHAPES`] order.
 pub fn secret_deals(m: &Layer0, seed: &mut dyn FnMut() -> [u8; 32]) -> Vec<RssDeal> {
+    secret_deals_with(m, seed, false)
+}
+
+/// `W'[j][c] = round(W[j][c] g[c mod |g|] / 2^gfrac)` over signed field values: a secret norm weight `g` (at
+/// `2^gfrac`) folded into the columns of the projection that reads the norm's output, so the projection's output
+/// scale is unchanged and the norm needs no product by `g`.
+pub fn fold_cols(w: &[u64], k: usize, g: &[u64], gfrac: u32) -> Vec<u64> {
+    let half = 1i128 << (gfrac - 1);
+    par_map(w.len() / k, |j| {
+        (0..k)
+            .map(|c| {
+                let v = fp_signed(w[j * k + c]) as i128 * fp_signed(g[c % g.len()]) as i128;
+                fp_from_i128((v + half).div_euclid(1i128 << gfrac))
+            })
+            .collect::<Vec<u64>>()
+    })
+    .concat()
+}
+
+/// [`secret_deals`]; with `fold_norm` the two RMSNorm weights are folded into the projections they feed (qkv, z, a,
+/// b and gate, up) and the gated-norm weight into out_proj's columns ([`fold_cols`]), the `--fold-norm` path of
+/// [`run_block_tree`]. The three norm-weight vectors are still dealt (the message count is fixed) and unused.
+pub fn secret_deals_with(m: &Layer0, seed: &mut dyn FnMut() -> [u8; 32], fold_norm: bool) -> Vec<RssDeal> {
     let dense_field = |w: &[f32]| -> Vec<u64> { quant_dense(w).iter().map(|&v| fp_from_i128(v as i128)).collect() };
     let pl = Plan::new(m);
     let conv: Vec<u64> = pl.conv.iter().map(|&v| fp_from_i128(v as i128)).collect();
+    let (fi, fp_, fo) = if fold_norm { (Some(&pl.ln_in), Some(&pl.ln_post), Some(&pl.norm_w)) } else { (None, None, None) };
+    let f = |w: Vec<u64>, k: usize, g: Option<&Vec<u64>>, gfrac: u32| match g {
+        Some(g) => fold_cols(&w, k, g, gfrac),
+        None => w,
+    };
     let mats: [(Vec<u64>, usize, usize); 12] = [
-        (IntProj::from(&m.qkv).folded(), QKV, D),
-        (IntProj::from(&m.z).folded(), VAL_DIM, D),
-        (dense_field(&m.a.w), NV, D),
-        (dense_field(&m.b.w), NV, D),
-        (IntProj::from(&m.out).folded(), D, VAL_DIM),
-        (IntProj::from(&m.gate).folded(), I, D),
-        (IntProj::from(&m.up).folded(), I, D),
+        (f(IntProj::from(&m.qkv).folded(), D, fi, FNW + FOLD_X), QKV, D),
+        (f(IntProj::from(&m.z).folded(), D, fi, FNW + FOLD_X), VAL_DIM, D),
+        (f(dense_field(&m.a.w), D, fi, FNW + FOLD_X), NV, D),
+        (f(dense_field(&m.b.w), D, fi, FNW + FOLD_X), NV, D),
+        (f(IntProj::from(&m.out).folded(), VAL_DIM, fo, FGW + FOLD_G), D, VAL_DIM),
+        (f(IntProj::from(&m.gate).folded(), D, fp_, FNW + FOLD_X), I, D),
+        (f(IntProj::from(&m.up).folded(), D, fp_, FNW + FOLD_X), I, D),
         (IntProj::from(&m.down).folded(), D, I),
         (pl.ln_in.clone(), 1, D),
         (pl.ln_post.clone(), 1, D),
@@ -245,6 +283,8 @@ fn scale_cols(x: &[u64], w: &[u64]) -> Vec<u64> {
 fn scale_cols_sw(p: &mut Party, plan: &Plan, x: &Au, pick: impl Fn(&SecretWeights) -> &RssWeight, public: &[u64], width: usize) -> Au {
     match &plan.secret {
         Some(sw) => {
+            assert!(!plan.fold_norm, "--fold-norm: the norm weight is in the projection, not a product");
+            NORM_WEIGHT_PRODUCTS.fetch_add(x.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let w = p.rss_au(pick(sw));
             let map: Vec<u32> = (0..x.len()).map(|i| (i % width) as u32).collect();
             p.mul_map(x, &w, &map)
@@ -341,6 +381,8 @@ pub struct Plan {
     pub norm_w: Vec<u64>,
     /// `--mode s`: this custodian's shares of the secret matrices; the projections above are then empty.
     pub secret: Option<SecretWeights>,
+    /// `--mode s --fold-norm`: the owner folded the norm weights into the projections ([`secret_deals_with`]).
+    pub fold_norm: bool,
 }
 
 impl Plan {
@@ -377,8 +419,9 @@ impl Plan {
             conv: m.conv.iter().map(|&v| (v as f64 * (1u64 << FCW) as f64).round() as i64).collect(),
             ln_in: m.ln_in.iter().map(|&w| qint(w as f64 * sd, FNW)).collect(),
             ln_post: m.ln_post.iter().map(|&w| qint(w as f64 * sd, FNW)).collect(),
-            norm_w: m.norm_w.iter().map(|&w| qint(w as f64 * (HD as f64).sqrt(), 10)).collect(),
+            norm_w: m.norm_w.iter().map(|&w| qint(w as f64 * (HD as f64).sqrt(), FGW)).collect(),
             secret: None,
+            fold_norm: false,
         }
     }
 }
@@ -494,9 +537,17 @@ pub fn run_block_tree(p: &mut Party, plan: &Plan, x0: &Au, anc: &Ancestry, trace
     let w = p.add_const(&ss, qint(D as f64 * EPS, 2 * FX));
     let y = rsqrt_wide(p, &plan.rs_in, &w);
     let pr = p.mul_rows(x0, &y, D); // 2^(24+20)
-    let pr = scale_cols_sw(p, plan, &pr, |s| &s.ln_in, &plan.ln_in, D); // 2^52
-    let xn1 = tv(p, &pr, 58, 44 + FNW - FN);
-    tr(p, "xn1", FN, &xn1);
+    let fold = plan.fold_norm && plan.secret.is_some();
+    let xn1 = if fold {
+        // x y = x / (rms sqrt(D)), |.| <= 1, at 2^44 -> 2^(FN + FOLD_X); g sqrt(D) is in the projections
+        tv(p, &pr, 46, 44 - FN - FOLD_X)
+    } else {
+        let pr = scale_cols_sw(p, plan, &pr, |s| &s.ln_in, &plan.ln_in, D); // 2^52
+        tv(p, &pr, 58, 44 + FNW - FN)
+    };
+    if !fold {
+        tr(p, "xn1", FN, &xn1);
+    }
 
     // ---- projections (local) ----
     p.stage("linear_gdn_in");
@@ -727,12 +778,20 @@ pub fn run_block_tree(p: &mut Party, plan: &Plan, x0: &Au, anc: &Ancestry, trace
     let w = p.add_const(&ss, qint(HD as f64 * EPS, 44));
     let y = rsqrt_wide(p, &plan.rs_g, &w); // 2^20
     let o = p.mul_rows(&core, &y, HD); // 2^42
-    let o = scale_cols_sw(p, plan, &o, |s| &s.norm_w, &plan.norm_w, HD); // 2^52
-    let o = tv(p, &o, 56, 32); // 2^20
+    let o = if fold {
+        // core y = core / (rms sqrt(HD)), |.| <= 1, at 2^42 -> 2^(20 + FOLD_G); w sqrt(HD) is in out_proj's columns
+        tv(p, &o, 44, 22 - FOLD_G)
+    } else {
+        let o = scale_cols_sw(p, plan, &o, |s| &s.norm_w, &plan.norm_w, HD); // 2^52
+        tv(p, &o, 56, 32) // 2^20
+    };
     let sz = sto(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: FN + FROT + FQ, val_bits: FN + FROT + FQ + 6 }, &z, 20, 7);
-    let gated = p.mul(&o, &sz); // 2^40
-    let gated = tv(p, &gated, 49, 20);
-    tr(p, "gated", 20, &gated);
+    let gated = p.mul(&o, &sz); // 2^40 (fold: 2^(40 + FOLD_G))
+    // fold: |o sz| < 64 at 2^44, kept at 2^(20 + FOLD_G) for the folded out_proj
+    let gated = if fold { tv(p, &gated, 51, 20) } else { tv(p, &gated, 49, 20) };
+    if !fold {
+        tr(p, "gated", 20, &gated);
+    }
 
     // ---- out_proj + residual ----
     p.stage("out_proj");
@@ -762,9 +821,15 @@ pub fn run_block_tree(p: &mut Party, plan: &Plan, x0: &Au, anc: &Ancestry, trace
     let w = p.add_const(&ss, qint(D as f64 * EPS, 40));
     let y = rsqrt_wide(p, &plan.rs_post, &w); // 2^24
     let pr = p.mul_rows(&h20, &y, D); // 2^44
-    let pr = scale_cols_sw(p, plan, &pr, |s| &s.ln_post, &plan.ln_post, D); // 2^52
-    let xn2 = tv(p, &pr, 55, 52 - FN);
-    tr(p, "xn2", FN, &xn2);
+    let xn2 = if fold {
+        tv(p, &pr, 46, 44 - FN - FOLD_X)
+    } else {
+        let pr = scale_cols_sw(p, plan, &pr, |s| &s.ln_post, &plan.ln_post, D); // 2^52
+        tv(p, &pr, 55, 52 - FN)
+    };
+    if !fold {
+        tr(p, "xn2", FN, &xn2);
+    }
 
     // ---- SwiGLU MLP ----
     p.stage("linear_mlp_gate_up");

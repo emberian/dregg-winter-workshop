@@ -21,7 +21,13 @@ COMPARISONS = [  # (better-if-lower arm, other arm, claim)
     ("flat8", "flat8_dense", "the router beats the dense mixer (unlooped)"),
     ("flat8_norm", "flat8", "norms help the poly block"),
     ("ref", "flat8_norm", "the conventional transformer beats the poly block with norms"),
+    ("loop_dense", "loop_dense_noinj", "injection helps the loop (dense)"),
+    ("loop_dense_noinj", "flat2_dense", "looping beats matched parameters (dense)"),
+    ("flat8_dense", "loop_dense_noinj", "untied blocks beat the loop at matched compute (dense)"),
 ]
+# (matched-parameter arm, matched-compute arm, looped arms) for the gap-recovery ratio
+LADDERS = [("flat2", "flat8", ("loop_noinj", "clen", "loop4x2", "loop1x8")),
+           ("flat2_dense", "flat8_dense", ("loop_dense_noinj", "loop_dense"))]
 
 
 def load(d):
@@ -120,13 +126,15 @@ def read(d, out, data=None, boot=2000):
                                    "max_seed_range": rng_max, "verdict": verdict})
         print(f"{claim:62s} {y} - {x} = {diff:+.4f} bpb, 95% [{lo:+.4f}, {hi:+.4f}], seed range {rng_max:.4f}: {verdict}")
     A = res["arms"]
-    if all(k in A for k in ("flat2", "flat8", "loop_noinj", "clen")):
-        gap = A["flat2"]["test_bpb_mean"] - A["flat8"]["test_bpb_mean"]
-        for arm in ("loop_noinj", "clen", "loop_dense", "loop4x2", "loop1x8"):
+    for lo, hi, loops in LADDERS:
+        if lo not in A or hi not in A:
+            continue
+        gap = A[lo]["test_bpb_mean"] - A[hi]["test_bpb_mean"]
+        for arm in loops:
             if arm in A:
-                r = (A["flat2"]["test_bpb_mean"] - A[arm]["test_bpb_mean"]) / gap
-                res.setdefault("gap_recovered", {})[arm] = r
-                print(f"{arm:12s} recovers {100 * r:5.1f}% of the flat2 -> flat8 gap ({gap:.4f} bpb)")
+                r = (A[lo]["test_bpb_mean"] - A[arm]["test_bpb_mean"]) / gap
+                res.setdefault("gap_recovered", {})[arm] = {"ratio": r, "from": lo, "to": hi, "gap_bpb": gap}
+                print(f"{arm:16s} recovers {100 * r:6.1f}% of the {lo} -> {hi} gap ({gap:+.4f} bpb)")
     if data:
         T = next(r["args"]["T"] for rs in runs.values() for r in rs)  # one T: checked above
         res["byte_bigram_test_bpb"] = bigram(data, T)
