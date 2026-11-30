@@ -31,6 +31,7 @@ import PanZk.HolMeta.BoolDefsAx
 import PanZk.HolMeta.BaseModel
 import PanZk.HolMeta.BoolDefsTrue
 import PanZk.HolMeta.LinkTooth
+import PanZk.HolMeta.TypeDefInh
 import PanZk.HolMeta.Teeth
 import PanZk.HolMeta.Erase
 import PanZk.HolMeta.InstOf
