@@ -33,6 +33,29 @@ fn layouts_recurse_to_the_scan_ram() {
     let lay = dark_ram::tree::Layout::new(TreeParams::new(24, 1));
     assert_eq!(lay.trees.iter().map(|s| s.n_bits).collect::<Vec<_>>(), vec![24, 20, 16]);
     assert_eq!(lay.base_bits, 12);
+    // One more tree would leave a scan RAM of 2^1 records: the recursion stops at one tree over a 2^4 scan RAM.
+    let lay = dark_ram::tree::Layout::new(TreeParams { n_bits: 7, w: 10, z: 4, stash: 32, pack_bits: 3, base_bits: 3 });
+    assert_eq!((lay.trees.len(), lay.base_bits), (1, 4));
+}
+
+/// Every admissible shape gives trees of consecutive sizes `n - t b` and a scan RAM of at least `2^3` records that
+/// holds the last tree's position map, and no further tree could have been added with a valid scan RAM below it.
+#[test]
+fn layouts_are_valid_for_every_shape() {
+    for b in 1..=5 {
+        for base in 3..=12 {
+            for n in b + 3..=26 {
+                let lay = dark_ram::tree::Layout::new(TreeParams { n_bits: n, w: 1, z: 4, stash: 32, pack_bits: b, base_bits: base });
+                let last = lay.trees.last().unwrap().n_bits;
+                for (t, sh) in lay.trees.iter().enumerate() {
+                    assert_eq!(sh.n_bits, n - t * b);
+                }
+                assert_eq!(lay.base_bits, last - b);
+                assert!(lay.base_bits >= 3, "n {n} b {b} base {base}");
+                assert!(lay.base_bits <= base || last < 2 * b + 3, "n {n} b {b} base {base}: stopped early");
+            }
+        }
+    }
 }
 
 #[test]
@@ -118,7 +141,12 @@ fn work_per_access_does_not_depend_on_index_data_or_op() {
         let first = &c1.access_log[0];
         for (k, e) in c1.access_log.iter().enumerate() {
             for j in 0..3 {
-                assert_eq!(e[j].rounds, first[j].rounds, "access {k} party {j}");
+                // Online rounds are the same in every access. The scan RAM's DPF generation rounds a party counts
+                // depend on its role, which rotates with the (public) access number with period 3.
+                assert_eq!(e[j].rounds - e[j].prep.rounds, first[j].rounds - first[j].prep.rounds, "access {k} party {j}");
+                if k >= 3 {
+                    assert_eq!(e[j].prep, c1.access_log[k - 3][j].prep, "access {k} party {j}");
+                }
                 assert_eq!(e[j].mpc.gates, first[j].mpc.gates);
                 assert_eq!(e[j].mpc.reshare_words, first[j].mpc.reshare_words);
             }
@@ -150,11 +178,13 @@ fn counts_match_the_protocol_ideal() {
     }
 }
 
-/// With one slot per bucket and a four-slot stash the stash fills; the access that finds it full fails with
+/// With two slots per bucket and a one-slot stash the stash fills; the access that finds it full fails with
 /// `Overflow` (it does not drop the block), and every access before it returned the right record.
 #[test]
 fn stash_overflow_aborts_visibly() {
-    let p = TreeParams { n_bits: 6, w: 1, z: 1, stash: 4, pack_bits: 3, base_bits: 3 };
+    // Z = 2 and a one-slot stash: the client's initial placement fits in the buckets, and an access overflows as soon
+    // as an eviction leaves a block in the stash before the next insertion.
+    let p = TreeParams { n_bits: 6, w: 1, z: 2, stash: 1, pack_bits: 3, base_bits: 3 };
     let mut c = TreeCluster::new(p, 5);
     let plain = random_memory(p.n_bits, p.w, 8);
     c.load(&plain);
@@ -170,7 +200,7 @@ fn stash_overflow_aborts_visibly() {
             }
         }
     }
-    let (k, e) = failed.expect("a four-slot stash with Z = 1 never overflowed in 400 accesses");
+    let (k, e) = failed.expect("a one-slot stash with Z = 2 never overflowed in 400 accesses");
     assert!(matches!(e, TreeError::Overflow(_)), "access {k} failed with {e:?}");
 }
 

@@ -147,12 +147,14 @@ impl Layout {
             let nt = p.n_bits - trees.len() * b;
             assert!(nt >= 2);
             trees.push(TreeShape { n_bits: nt, l: nt - 1, w: if trees.is_empty() { p.w } else { 1 << b } });
-            if nt - b <= p.base_bits.max(3) {
+            // Stop when this tree's position map fits the scan RAM, or when one more tree would leave a scan RAM
+            // below the DPF's minimum domain of 2^3 records (this tree's map is then the scan RAM, of nt - b >= 3 bits).
+            if nt - b <= p.base_bits.max(3) || nt < 2 * b + 3 {
                 break;
             }
         }
         let base_bits = trees.last().unwrap().n_bits - b;
-        assert!(base_bits >= 3, "scan RAM of 2^{base_bits} records is below the DPF's minimum domain");
+        assert!((3..=crate::dpf::MAX_DOMAIN_BITS).contains(&base_bits), "scan RAM of 2^{base_bits} records is outside the DPF's domains");
         Self { p, trees, base_bits }
     }
     pub fn pk(&self) -> usize {
