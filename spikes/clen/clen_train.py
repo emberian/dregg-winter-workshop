@@ -18,8 +18,8 @@ norm-free block is being trained badly rather than being a worse architecture.
 Looped arms apply a core of `--core` blocks `--loops` times. With input injection each pass reads
 z + c * (e(x) W_in) (c learned, W_in learned); without it the core just iterates on z.
 
-`ref` is a conventional pre-norm transformer (RMSNorm, softmax causal attention, SwiGLU) used only to
-locate the polynomial family; it is not an FHE candidate.
+`ref` is a conventional pre-norm transformer (RMSNorm, softmax causal attention with RoPE, SwiGLU) used only
+to locate the polynomial family; it is not an FHE candidate.
 """
 import argparse, json, math, os, time
 import numpy as np
@@ -105,9 +105,20 @@ class RefBlock(nn.Module):
         self.w2 = nn.Linear(d, h, bias=False)
         self.w3 = nn.Linear(h, d, bias=False)
 
+    @staticmethod
+    def rope(x):
+        """rotary position embedding on the last dim (rotate-half form, base 10000)."""
+        T, dh = x.shape[-2], x.shape[-1]
+        inv = 1.0 / (10000 ** (torch.arange(0, dh, 2, dtype=torch.float32) / dh))
+        ang = torch.arange(T, dtype=torch.float32)[:, None] * inv[None, :]
+        cos, sin = torch.cat([ang.cos(), ang.cos()], -1), torch.cat([ang.sin(), ang.sin()], -1)
+        x1, x2 = x[..., : dh // 2], x[..., dh // 2:]
+        return x * cos + torch.cat([-x2, x1], -1) * sin
+
     def forward(self, z):
         B, T, d = z.shape
         q, k, v = self.qkv(self.n1(z)).view(B, T, 3, self.heads, d // self.heads).permute(2, 0, 3, 1, 4)
+        q, k = self.rope(q), self.rope(k)
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2).reshape(B, T, d)
         z = z + self.o(y)
         x = self.n2(z)
