@@ -2,8 +2,9 @@
 
 Code: [`benches/src/qwen35_bridge.rs`](../benches/src/qwen35_bridge.rs) (checkpoint reader, tokenizer, frozen forward,
 addressing, custodian orchestration, epoch proof, experiment) and
-[`benches/src/bin/qwen35_dark_continual.rs`](../benches/src/bin/qwen35_dark_continual.rs) (driver). No new dependencies:
-the JSON reader, `safetensors` reader (positional `pread`) and byte-level BPE are in-crate.
+[`benches/src/bin/qwen35_dark_continual.rs`](../benches/src/bin/qwen35_dark_continual.rs) (driver). The JSON reader, `safetensors`
+reader (positional `pread`) and byte-level BPE are currently written in-crate. The community `safetensors`
+and `tokenizers` crates are fine to use instead, and the tokenizer limits in section 6 are a reason to.
 
 ```sh
 QWEN35_SNAPSHOT_DIR=<hf-cache>/models--Qwen--Qwen3.5-0.8B-Base/snapshots/<rev> \
@@ -11,9 +12,12 @@ QWEN35_SNAPSHOT_DIR=<hf-cache>/models--Qwen--Qwen3.5-0.8B-Base/snapshots/<rev> \
 # flags: --model-dir <snapshot> --layer <0|1|2> --heads <1|2|4|8|16> --seed <u64> --tau <cos> --dump-features <file>
 ```
 
-Measured on an Apple M2 Max (12 threads), macOS 27.2, `rustc 1.98.0-nightly`, snapshot revision `dc7cdfe2`, while other
-workloads shared the machine. Timings below are from the final run; the run before it on the same code is given in
-parentheses where it differed, as an indication of the spread.
+Tag: **reported**. The run was on an Apple M2 Max (12 threads), macOS 27.2, `rustc 1.98.0-nightly`, snapshot revision
+`dc7cdfe2`, while other workloads shared the machine, and its output is not archived under `validation/results/`.
+Timings below are from the final run; the run before it on the same code is given in parentheses where it differed, as
+an indication of the spread. Target: the driver writes a JSON result file, the run is archived under
+`validation/results/`, and later versions of this epoch are compared against it. The bit-exactness, recall and
+unlearning results are also pinned by the checkpoint test (section 5), which re-checks them on every run.
 
 ## 1. What runs where
 
@@ -39,7 +43,7 @@ three episodes (1,344 head-vectors per layer across `q`, `k`, `v`):
 Token ids for the three episodes and a mixed-punctuation string equal HF `tokenizers` exactly. The checkpoint test pins
 both: the token ids, and eight layer-2 `k`/`v` values from the HF run to `2e-5`.
 
-## 2. Episodes, steps, and what is measured
+## 2. Episodes, steps, and what is checked
 
 | Episode | Text | Tokens |
 | :---: | :--- | :--- |
@@ -71,8 +75,9 @@ overwrites exactly, and keeps `S` bounded, only when `alpha = beta n = 1`, that 
 fixed-point real key has `n = K^2 >> 1`, which multiplies the state's scale by about `K^2` per step and leaves the
 `2^25` rounding window within a few steps. The test `integer_delta_rule_overwrites_exactly_only_for_unit_keys` pins this
 (`k = e_3` overwrites exactly, `k = 2 e_3` does not). The real gates (`mean beta = 0.4906`, `mean exp(g) = 0.7685` at
-layer 2) are computed and reported, but the plastic memory runs `alpha = 1`, `beta in {0, 1}`. A real-valued `beta` or
-decay needs a secure truncation of the dual-share state, which this protocol does not have.
+layer 2) are computed and reported, but the plastic memory runs `alpha = 1`, `beta in {0, 1}`. The construction that
+admits a real-valued `beta` and decay is a secure truncation of the dual-share state after each update; this protocol
+does not have one yet, and it is the target that lifts the unit-key restriction.
 
 A real key therefore picks a row (128 per head, so at most 128 distinct cues per head):
 
@@ -90,7 +95,7 @@ exposes more key data. Queries stay encrypted: `ct_q` hides which row a probe re
 
 ### (a)-(c) Cost per step, all 16 heads (wall-clock, 12 threads)
 
-| Stage | Measured |
+| Stage | Reported |
 | :--- | :--- |
 | Load: `tokenizer.json` parse / `safetensors` header / GDN blocks 0..=2 weights (`BF16` -> `f32`) | 189.8 / 1.1 / 53.7 ms |
 | (a) tokenize, per episode | 0.009-0.049 ms |
@@ -142,7 +147,7 @@ that differs from Train(A + C) is a row B had overwritten (`differ == explained`
 
 ### (f) `B61Ext5` reverse-time adjoint epoch proof (opened 16-head trajectory, `T = 64`)
 
-| | Measured |
+| | Reported |
 | :--- | :--- |
 | Prover (16 per-head adjoint scans + 10-round sumcheck over 1,024 rank-1 pairs) | 8.854 ms (7.614) |
 | Verifier (16 per-head forward-terminal + reverse-time adjoint scans + sumcheck with factor-table MLE check) | 7.974 ms (4.127) |
@@ -176,15 +181,21 @@ Plants that turn this test red at the expected assertion:
 
 `cargo clippy --manifest-path benches/Cargo.toml --all-targets -- -D warnings` is clean.
 
-## 6. Limits of this measurement
+## 6. Limits, and the constructions that remove them
 
-- Tokenizer: ASCII input only. NFC and the Unicode classes of the pre-tokenizer regex are not implemented, so non-ASCII
-  input and added-token strings are rejected rather than approximated. The regex string in `tokenizer.json` is checked
-  verbatim at load.
-- Frozen depth: features come from layer 2 at most, because layer 3 is full attention.
-- Plastic memory: unit keys only, `alpha = 1`, `beta in {0, 1}`, at most 128 rows per head. The real `beta_t` and
-  `exp(g_t)` are not applied.
-- Randomness: all crypto randomness (RLWE masks and errors, shares, correlations) comes from the crate's `SplitMix64`,
-  seeded per run. It is reproducible, not cryptographically secure.
-- Process model: all three custodians run in one process, on threads. The multi-process version of the same step lives
-  in `validation/`.
+- **Tokenizer.** ASCII input only. NFC and the Unicode classes of the pre-tokenizer regex are not implemented, so
+  non-ASCII input and added-token strings are rejected rather than approximated. The regex string in
+  `tokenizer.json` is checked verbatim at load. Target: full `tokenizer.json` semantics, most directly through the
+  community `tokenizers` crate, checked against HF token ids on non-ASCII text as the ASCII ids are now.
+- **Frozen depth.** Features come from layer 2 at most, because layer 3 is full attention and the frozen forward
+  implements only the GDN blocks. Target: the full-attention block in the frozen forward, so features can come
+  from any layer.
+- **Plastic memory.** Unit keys only, `alpha = 1`, `beta in {0, 1}`, at most 128 rows per head; the real `beta_t`
+  and `exp(g_t)` are not applied. Target: a secure truncation of the dual-share state (section 3), which admits the
+  real gates and real-valued keys.
+- **Randomness.** All crypto randomness (RLWE masks and errors, shares, correlations) comes from the crate's
+  `SplitMix64`, seeded per run. It is reproducible, not cryptographically secure. Target: a seeded cryptographic
+  XOF for every mask, share and correlation, keeping reproducibility from the seed.
+- **Process model.** All three custodians run in one process, on threads. The multi-process version of the same
+  step lives in `validation/`. Target: this epoch, real checkpoint and all, run on the three-process custodians.
+- **Archive.** No result file (see the tag at the top). Target: an archived JSON under `validation/results/`.
