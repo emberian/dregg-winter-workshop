@@ -120,8 +120,9 @@ sites given above, which can be re-derived with
 
 ## Source correspondence and scope
 
-Both `aeneas/qsag-verified` and `aeneas/qsag-whir-verified` are zero-dependency
-`#![no_std]` crates with `#![forbid(unsafe_code)]`.
+Both `aeneas/qsag-verified` and `aeneas/qsag-whir-verified` are `#![no_std]` crates with
+`#![forbid(unsafe_code)]` and no dependencies, so every function the extraction covers is in the
+crate Charon reads.
 
 | Package | Surface | Evidence and boundary |
 | --- | --- | --- |
