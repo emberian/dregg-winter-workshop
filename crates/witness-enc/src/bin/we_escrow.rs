@@ -5,7 +5,8 @@
 //! we_escrow shape  DEPTH SAMPLES
 //! we_escrow run    DEPTH SAMPLES toy|table4 CIPHERTEXT_PATH [--forced-non-witness]
 //!
-//! The node hash is RFC 6962 unless `WE_NODE=compress`.
+//! The node hash is RFC 6962 unless `WE_NODE=compress`. `WE_VALIDATE=0` reads points without
+//! subgroup checks, to measure their share of decryption.
 //!
 //! `run` writes the ciphertext to CIPHERTEXT_PATH (created; never overwritten) and reads it
 //! back for decryption. With `--forced-non-witness` it also pushes a within-envelope leaf
@@ -73,6 +74,9 @@ fn main() -> Result<()> {
             };
             let ct_path = a.get(4).context("CIPHERTEXT_PATH")?;
             let forced = a.iter().any(|x| x == "--forced-non-witness");
+            // WE_VALIDATE=0 skips subgroup checks of the points read, to measure what they cost.
+            let validate = std::env::var("WE_VALIDATE").map_or(true, |v| v != "0");
+            let opts = DecryptOptions { validate_points: validate, ..Default::default() };
             let mut key = [0u8; 32];
             OsRng.fill_bytes(&mut key);
             let t = Instant::now();
@@ -89,7 +93,7 @@ fn main() -> Result<()> {
             let w = w.unwrap();
             let t = Instant::now();
             let mut input = BufReader::with_capacity(1 << 22, File::open(ct_path)?);
-            let (out, rep) = decrypt(&s, &p, &w, &mut input, &DecryptOptions::default())?;
+            let (out, rep) = decrypt(&s, &p, &w, &mut input, &opts)?;
             let dec_s = t.elapsed().as_secs_f64();
             let ok = matches!(&out, Outcome::Message(m) if m[..] == key[..]);
             ensure!(ok, "the violating leaf did not recover the key: {rep:?}");
@@ -101,7 +105,7 @@ fn main() -> Result<()> {
                 ensure!(s.check(&w).is_err(), "leaf 0 must be within the envelope");
                 let t = Instant::now();
                 let mut input = BufReader::with_capacity(1 << 22, File::open(ct_path)?);
-                let (out, frep) = decrypt_forced(&s, &p, &w, &mut input, &DecryptOptions::default())?;
+                let (out, frep) = decrypt_forced(&s, &p, &w, &mut input, &opts)?;
                 ensure!(matches!(out, Outcome::Refused), "a within-envelope leaf decrypted");
                 forced_json = format!(
                     "{{\"refused\":true,\"seconds\":{:.1},\"giant_steps\":{}}}",
@@ -110,7 +114,7 @@ fn main() -> Result<()> {
                 );
             }
             println!(
-                "{{\"node\":\"{node:?}\",\"depth\":{depth},\"samples\":{samples},\"unknowns\":{},\"constraints\":{},\"fmax\":{},\"nonzeros\":{},\"build_s\":{build_s:.2},\"threads\":{},\"ciphertext_bytes\":{ct_len},\"g1\":{},\"g2\":{},\"encrypt_s\":{enc_s:.1},\"encrypt_qap_s\":{:.1},\"decrypt_s\":{dec_s:.1},\"decrypt_prepare_s\":{:.1},\"decrypt_combine_s\":{:.1},\"decrypt_search_s\":{:.1},\"baby_steps\":{},\"giant_steps\":{},\"full_checks\":{},\"roundtrip\":{ok},\"forced_non_witness\":{forced_json}}}",
+                "{{\"node\":\"{node:?}\",\"depth\":{depth},\"samples\":{samples},\"unknowns\":{},\"constraints\":{},\"fmax\":{},\"nonzeros\":{},\"build_s\":{build_s:.2},\"threads\":{},\"validate_points\":{validate},\"ciphertext_bytes\":{ct_len},\"g1\":{},\"g2\":{},\"encrypt_s\":{enc_s:.1},\"encrypt_qap_s\":{:.1},\"decrypt_s\":{dec_s:.1},\"decrypt_prepare_s\":{:.1},\"decrypt_combine_s\":{:.1},\"decrypt_search_s\":{:.1},\"baby_steps\":{},\"giant_steps\":{},\"full_checks\":{},\"roundtrip\":{ok},\"forced_non_witness\":{forced_json}}}",
                 sh.unknowns,
                 sh.constraints,
                 sh.fmax,
