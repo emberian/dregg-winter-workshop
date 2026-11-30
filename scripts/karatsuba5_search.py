@@ -8,9 +8,9 @@ rational combination iff span{u u^T : u in U} contains every T_k.
 
 The functionals on S that vanish on every T_k are the symmetric M whose anti-diagonal sums
 are zero, a 6-dimensional space. Write phi_u(M) = u^T M u. If U has r independent u u^T and its
-span contains every T_k, then span{phi_u} has dimension r - 9. So a formula with r products is
-r - 9 + 4 vectors whose phi span r - 9 dimensions... concretely: enumerate subspaces V of the
-6-dimensional dual spanned by (r - 9) of the phi_u, collect every u with phi_u in V (the four
+span contains every T_k, then span{phi_u} has dimension r - 9 (the r forms u u^T span T plus
+r - 9 more dimensions, which is all phi sees). The search enumerates the subspaces V of the
+6-dimensional phi-space spanned by r - 9 of the phi_u, collect every u with phi_u in V (the four
 evaluation vectors at 0, infinity, 1 and -1 have phi_u = 0 and lie in every V), and keep V when
 those u u^T have rank r. Then solve c_k = sum gamma_{k,u} P_u exactly and report the formulas
 whose gamma are integers, sorted by the number of nonzero gamma (additions).
