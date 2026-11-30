@@ -220,6 +220,9 @@ pub enum VoleError {
     Grinding,
     /// The Quicksilver check fails.
     Quicksilver,
+    /// The aggregate's batched linear claims fail ([`agg`]'s inner sumcheck: the outer finals,
+    /// the hashes `H(c_i)` and the mask blocks, against the committed table).
+    Linear,
 }
 
 /// A statement: the circuit, input wires fixed to public bits, and public values of forms.

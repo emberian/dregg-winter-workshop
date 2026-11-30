@@ -1,7 +1,7 @@
 //! The aggregate: the corrections and `d` committed on the spine, the checks proved by the
 //! Quicksilver coprocessor. Completeness, a lying prover, and one rejection per message.
 
-use panzk_voleith::agg::{AggProof, Lie, prove_agg, prove_agg_lying, verify_agg};
+use panzk_voleith::agg::{AggProof, Lie, hidden_of, prove_agg, prove_agg_lying, verify_agg};
 use panzk_voleith::field::Gf;
 use panzk_voleith::{Instance, Params, VoleError};
 use panzk_xorand::Circuit;
@@ -59,15 +59,10 @@ fn each_lie_is_rejected_by_its_check() {
     let p = Params::qrom_f();
     let lie = |l: Lie| verify_agg(&inst, &p, &prove_agg_lying(inst.clone(), &p, c.eval(&pin), [9; 32], l).unwrap());
     assert_eq!(lie(Lie::None), Ok(()));
-    // A wrong H(c_i): the consistency hash, if a column of tree i has its hidden-index bit set,
-    // and otherwise the inner sumcheck's batched hash claim.
-    for i in [0, 5, 31] {
-        assert!(matches!(lie(Lie::Hash(i)), Err(VoleError::Consistency | VoleError::Quicksilver)), "hash {i}");
-    }
-    // A wrong mask block moves q*, and with it the outer sumcheck's claim.
-    for i in [0, 17] {
-        assert_eq!(lie(Lie::Mask(i)), Err(VoleError::Quicksilver), "mask {i}");
-    }
+    // A wrong H(c_i) for a tree whose hidden index is nonzero: the consistency hash.
+    assert!(matches!(lie(Lie::Hash(5)), Err(VoleError::Consistency | VoleError::Linear)));
+    // A wrong mask block moves q*, so the outer sumcheck's claim (when D_i is nonzero).
+    assert!(matches!(lie(Lie::Mask(17)), Err(VoleError::Quicksilver | VoleError::Linear)));
     // A committed table that differs from what the coprocessor proved: only the PCS opening sees
     // the table itself.
     for t in [0, 3, 5] {
@@ -75,8 +70,41 @@ fn each_lie_is_rejected_by_its_check() {
     }
 }
 
-/// Messages altered after the fact: those absorbed before the grinding counter change `Delta`
-/// and fail the grinding; the later ones reach their own checks.
+/// A lie aimed at a tree whose hidden index is zero: `D_i = 0`, so that tree's `H(c_i)` is
+/// absent from the consistency hash and its mask block from `q*`. Only the inner sumcheck's
+/// batched claims bind them, and they must reject. Found by search over seeds: about one proof in
+/// `2^k` has the targeted tree's hidden index zero.
+#[test]
+fn lies_hidden_from_the_plain_checks_are_rejected_by_the_linear_claims() {
+    let c = Circuit::parse(TEXT).unwrap();
+    let pin = [true, false, false, true];
+    let inst = instance(&c, &pin);
+    let p = Params::qrom_f();
+    let mut found = [false; 2];
+    for s in 0..4096u32 {
+        let tree = 1 + (s as usize % (p.tau() - 1));
+        let seed = [s as u8, (s >> 8) as u8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7];
+        let which = (s / 64) as usize % 2;
+        if found[which] {
+            continue;
+        }
+        let l = if which == 0 { Lie::Hash(tree - 1) } else { Lie::Mask(tree - 1) };
+        let proof = prove_agg_lying(inst.clone(), &p, c.eval(&pin), seed, l).unwrap();
+        if hidden_of(&inst, &p, &proof).unwrap()[tree] != 0 {
+            continue;
+        }
+        assert_eq!(verify_agg(&inst, &p, &proof), Err(VoleError::Linear), "{l:?} with tree {tree} hidden at 0");
+        found[which] = true;
+        if found == [true, true] {
+            break;
+        }
+    }
+    assert_eq!(found, [true, true], "a seed with the targeted tree hidden at 0");
+}
+
+/// Messages altered after the fact. Those absorbed before the grinding counter change `Delta`
+/// and fail the grinding (this checks their binding, not their own checks, which the lies above
+/// do); the later ones reach their own checks.
 #[test]
 fn each_tampered_message_is_rejected() {
     let c = Circuit::parse(TEXT).unwrap();
@@ -105,11 +133,11 @@ fn each_tampered_message_is_rejected() {
     assert_eq!(check(&t), Err(VoleError::Quicksilver));
     let mut t = proof.clone();
     t.qs.inner[2][0] += Gf::ONE;
-    assert_eq!(check(&t), Err(VoleError::Quicksilver));
-    // A column value: the inner check, or (if it is consistent with that) the PCS opening.
+    assert_eq!(check(&t), Err(VoleError::Linear));
+    // A column value: the inner check, which runs before the PCS opening.
     let mut t = proof.clone();
     t.qs.cols[2] += Gf::ONE;
-    assert!(matches!(check(&t), Err(VoleError::Quicksilver | VoleError::Commitment)));
+    assert_eq!(check(&t), Err(VoleError::Linear));
     let mut t = proof.clone();
     t.qs.cols.pop();
     assert_eq!(check(&t), Err(VoleError::Shape("cols")));

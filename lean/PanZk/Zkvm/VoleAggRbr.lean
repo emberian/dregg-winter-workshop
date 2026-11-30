@@ -21,9 +21,9 @@ This file bounds each round's error from the parameters:
   vanishes at no more than one value;
 * `AggParams.ok`: `Params.ok`, `3 * 2^B <= |F|` for the sumcheck rounds, `2^B <= |F|` per
   affine coordinate, and the PCS's round-by-round bits at least `B`;
-* `agg_rounds`: under `AggParams.ok`, every round of the aggregate has error at most `2^-B`, the
-  plain rounds by `VoleQsRbr` at the same parameter set. `aggQromS_ok` checks the deployed set by
-  `decide`.
+* `agg_rounds`: under `AggParams.ok`, each kind of round of the aggregate is bounded by `2^-B`,
+  beside the plain rounds (`VoleQsRbr`) at the same parameter set. It bundles per-round bounds.
+  `aggQromS264_ok` checks the deployed set by `decide`.
 
 **Named, not proved here.**
 
@@ -179,10 +179,13 @@ structure AggParams where
 (`3 * 2^B <= 2^fieldBits`), each affine coordinate (`2^B <= 2^fieldBits`, in `Params.ok`), and
 the PCS rounds. -/
 def AggParams.ok (p : AggParams) : Bool :=
-  p.plain.ok && decide (3 * 2 ^ p.plain.B ≤ 2 ^ p.plain.fieldBits) && decide (p.plain.B ≤ p.pcsBits)
+  p.plain.ok && decide (3 * 2 ^ p.plain.B ≤ 2 ^ p.plain.fieldBits) && decide (p.selVars * 2 ^ p.plain.B ≤ 2 ^ p.plain.fieldBits) &&
+    decide (p.plain.B ≤ p.pcsBits)
 
-/-- The deployed set: `qrom_s`, a table of 22 columns in `2^5` sub-cubes, and BinPcs at
-`Qrom128` (`dsig-whir`'s envelope target, `264.35` round-by-round bits, rounded down). -/
+/-- The deployed set: `qrom_s` or `qrom_agg` (the same `(nΔ, w, r)`), a table of at most 32
+columns in `2^5` sub-cubes, and BinPcs at `Qrom128`. `264` is `dsig-whir`'s required
+round-by-round level `264.35` rounded down; the envelope gives about 127.65 bits at that level,
+a weaker claim than 128-bit QROM. -/
 def aggQromS : AggParams := ⟨qromS, 5, 264⟩
 
 /-- The PCS target the deployed set states is below `B = 265`: the aggregate's bar is the
@@ -193,24 +196,38 @@ theorem aggQromS_pcs_below_plain : aggQromS.ok = false := by decide
 def aggQromS264 : AggParams := ⟨{ qromS with B := 264 }, 5, 264⟩
 theorem aggQromS264_ok : aggQromS264.ok = true := by decide
 
-/-- **The aggregate's rounds.** Under `AggParams.ok`, at the plain parameter set
-`p.plain`: each sumcheck round admits at most `|F| / 2^B` agreeing challenges, each affine
-coordinate at most `|F| / 2^B`, and the plain rounds are bounded by `VoleQsRbr` at the same
-`p.plain` (`delta_round`, `chi_round`, `kos_round`); the PCS rounds by `pcsBits >= B`. -/
+open Classical in
+/-- **The aggregate's rounds, each bounded.** Under `AggParams.ok`, at the plain parameter set
+`p.plain` (whose own rounds `VoleQsRbr`'s `delta_round`, `chi_round` and `kos_round` bound,
+taking that `Params.ok`):
+
+* each sumcheck round admits at most `|F| / 2^B` agreeing challenges;
+* each batching coordinate admits at most `|F| / 2^B`;
+* each column-merge coordinate admits at most `|F| / 2^B`, and `selVars` of them at most
+  `2^-B` in all;
+* `pcsBits >= B`.
+
+This bundles per-round bounds. It does not connect them to `agg.rs`'s tables, propagate a
+false claim through a sumcheck's rounds, or invoke the PCS schedule; those are named in the
+module header. -/
 theorem agg_rounds [DecidableEq F] (p : AggParams) (hp : p.ok = true) (univ : List F) (hnd : univ.Nodup)
     (hcard : univ.length = 2 ^ p.plain.fieldBits) :
     p.plain.ok = true ∧
     (∀ s g : Cubic F, s.eval 0 + s.eval 1 ≠ g.eval 0 + g.eval 1 →
       (univ.filter fun r => decide (s.eval r = g.eval r)).length * 2 ^ p.plain.B ≤ univ.length) ∧
     (∀ a b : F, a ≠ 0 → (univ.filter fun x => decide (a * x + b = 0)).length * 2 ^ p.plain.B ≤ univ.length) ∧
+    (∀ (p0 p1 : Nat → F) (j : Nat), p1 j ≠ 0 →
+      (univ.filter fun x => decide (∀ i, p0 i + x * p1 i = 0)).length * 2 ^ p.plain.B ≤ univ.length) ∧
+    p.selVars * 2 ^ p.plain.B ≤ 2 ^ p.plain.fieldBits ∧
     p.plain.B ≤ p.pcsBits := by
   simp only [AggParams.ok, Bool.and_eq_true, decide_eq_true_eq] at hp
-  obtain ⟨⟨hplain, h3⟩, hpcs⟩ := hp
-  refine ⟨hplain, fun s g hne => ?_, fun a b ha => ?_, hpcs⟩
+  obtain ⟨⟨⟨hplain, h3⟩, hsel⟩, hpcs⟩ := hp
+  have h1 : 1 * 2 ^ p.plain.B ≤ univ.length := by
+    rw [hcard, Nat.one_mul]; exact Nat.pow_le_pow_right (by decide) (Params.ok_chi hplain)
+  refine ⟨hplain, fun s g hne => ?_, fun a b ha => ?_, fun p0 p1 j hj => ?_, hsel, hpcs⟩
   · rw [hcard]
     exact Nat.le_trans (Nat.mul_le_mul_right _ (sumcheck_round s g hne univ hnd)) h3
-  · rw [hcard]
-    exact Nat.le_trans (Nat.mul_le_mul_right _ (affine_round a b ha univ hnd))
-      (by rw [Nat.one_mul]; exact Nat.pow_le_pow_right (by decide) (Params.ok_chi hplain))
+  · exact Nat.le_trans (Nat.mul_le_mul_right _ (affine_round a b ha univ hnd)) h1
+  · exact Nat.le_trans (Nat.mul_le_mul_right _ (affine_vec_round p0 p1 j hj univ hnd)) h1
 
 end PanZk.Zkvm.VoleAggRbr

@@ -226,6 +226,43 @@ is `XorAndCo` + BinPcs, which is not zero-knowledge.
   (1,294,904 B), so the measured crossing is between those two shapes.
 * A box run with reserved cores is queued, and will replace the times.
 
+### 5.3 The aggregate (`c2f5812`)
+
+`examples/agg.rs`: `M` SHA-256 compressions (each with `H_in = H0` fixed and its digest claimed,
+its block secret) as one aggregate, against one leaf proved alone by the plain protocol. Single
+thread, `-C target-cpu=native`, on the dispatcher's aux queue. **Bytes are exact; times are
+indicative** until the reserved-core run lands.
+
+| `M` | set | committed wires | table | aggregate (opening) | per leaf: bytes, prove, verify | standalone leaf |
+|---|---|---|---|---|---|---|
+| 1 | `qrom_agg` | 23,208 | `2^20` | 281,438 B (260,878) | 281,438 B, 67 ms, 22 ms | 109,581 B, 23 ms, 18 ms |
+| 16 | `qrom_agg` | 371,328 | `2^24` | 617,908 B (596,548) | 38,619 B, 64 ms, 23 ms | 109,581 B |
+| 256 | `qrom_agg` | 5,941,248 | `2^28` | 1,083,366 B (1,061,206) | 4,231 B, 79 ms, 33 ms | 109,581 B |
+| 1 | `qrom_s` | 23,208 | `2^20` | 278,146 B (260,486) | 278,146 B, 142 ms, 82 ms | 77,881 B, 87 ms, 79 ms |
+| 16 | `qrom_s` | 371,328 | `2^24` | 619,038 B (600,578) | 38,689 B, 102 ms, 64 ms | 77,881 B |
+| 256 | `qrom_s` | 5,941,248 | `2^28` | 1,097,756 B (1,078,496) | 4,288 B, 127 ms, 82 ms | 77,881 B |
+
+Peak RSS at `M = 256` is 4.3 GB.
+
+* **The PCS opening is the aggregate's floor:** 93 to 98% of its bytes. It is 260 kB at a
+  `2^20`-bit table, 597 kB at `2^24` and 1,061 kB at `2^28`. Everything else (GGM openings,
+  hashes, sumchecks) is 20 to 35 kB. The table is padded twice, columns to a power of two and
+  `lhat` to a power of two (`2^28` holds 32 × 5.94M bits of content in 268M), so a packed layout
+  would save one doubling.
+* **Against standalone leaves** (the smallest plain proof per leaf, `qrom_s`'s 77,881 B):
+  * at `M = 1` the aggregate is 3.6 times larger;
+  * at `M = 16`, 2 times smaller;
+  * at `M = 256`, 18 times smaller (4,231 B per leaf), with prove time per leaf 79 ms against
+    87 ms and verify 33 ms against 79 ms.
+
+  The byte crossover is between 1 and 16 leaves.
+* **Against one plain proof of the whole statement:** at `M = 256` (5.9M committed wires) plain
+  `qrom_s` would be about 16.4 MB by its measured 2.75 B per committed wire (not run at that
+  size). The aggregate is 1.08 MB and
+  zero-knowledge, which covers statements well above the plain protocol's crossover with the
+  hiding spine (3.3 to 4.7 × 10^5 committed wires, §5.1).
+* **Not measured here:** the hiding spine and the non-hiding spine on these exact statements.
+
 ### 5.2 The protocol as of `2c58630`
 
 **These tables are the protocol as of `2c58630`**: `GF(2^128)`, the 144-bit hash and 32-byte
@@ -333,58 +370,86 @@ step if the passkey is to be zero-knowledge.
   memory argument in VOLE (for example a permutation check by a random-point product, of degree
   `> 2`), which is not built.
 * The prover's state is not zeroized.
-* Aggregation (§8) is designed and costed, not built.
+* Aggregation of leaf proofs from independent provers (§8.1) is costed, not built.
 
-## 8. Aggregating many leaf proofs: design, and what is not built
+## 8. The aggregate (`agg.rs`)
 
-**The idea as proposed.** Fold many VOLEitH leaf proofs (FAEST "Profile F" leaves, `tau = 40`,
-`k = 3`) into one WHIR proof, combining their Quicksilver checks into one random linear
-combination and proving the leaf expansions with a low-AND PRG. The aim is to cover statements
-above the size where VOLEitH's linear proof loses.
+**What is built.** `agg::prove_agg` / `agg::verify_agg` prove the same `Instance` as
+`prove`/`verify`. The corrections `c_1 .. c_{tau-1}` and `d`, which a plain proof sends and which
+make up about `tau` bits per committed wire, are committed as one table on `dsig-spine`
+(BinPcs, `BinTarget::Qrom128`) and never sent. The verifier needs them only:
 
-**What the obvious construction costs.** It is a spine proof of the XOR-AND circuit
-`AND_i Verify(pi_i)` over the public leaf proofs. A non-hiding outer proof over zero-knowledge
-leaves keeps zero knowledge. Its protocol-ideal AND count per leaf of `lhat` VOLE bits:
+* through linear functionals: `H(c_i)` and the 320-bit mask block of each `c_i`;
+* through the Quicksilver sum `S = sum_k chi_k (q_A q_B + Delta q_C')`, with every key
+  `q_t = K_t + sum_i D_i c_i[t] + Delta d_t`. `K_t` is the key from the opened GGM leaves alone,
+  and `D_i` is tree `i`'s part of `Delta`.
 
-| term | ANDs |
-|---|---|
-| expanding the revealed leaves by a PRG of `a` ANDs per output bit | `tau (2^k - 1) a lhat` |
-| Fiat-Shamir over the corrections, in circuit (Keccak-p[1600,12]: 19,200 ANDs per 1,088 bits) | `17.6 (tau - 1) lhat` |
-| consistency hash: `alpha` is a circuit value, so variable-by-variable products in `E` | `n_Delta r (ell1/320 + 1)` products |
-| Quicksilver: `q_A q_B` per constraint, both factors witness-dependent | one product per constraint |
+The coprocessor proves `S` and those functionals in `E`, with nothing compiled to boolean rows:
 
-A boolean multiplication in `E = GF(2^64)[Y]/(Y^5+Y^2+1)` costs 6,561 ANDs (Karatsuba in
-`GF(2^64)` is 729, times 9 by evaluation and interpolation). The last row alone puts the outer
-circuit near `10^4` times the leaf statement. A random combination of the checks changes the
-`chi`, not these products.
+* an outer sumcheck over the constraints, of degree 3;
+* a random batch of the three outer finals, every hash claim and every mask block into
+  `sum_t P(t) y1(t) + W2(t) y2(t)`, proved by an inner sumcheck over the table positions, of
+  degree 2. `P` reaches the committed positions by the adjoint of the derived rows;
+* a merge of the columns' values at the inner point into one claim on the table, which the
+  spine opens with everything else.
 
-**The strongest variant** (from Grok's study review, which this note adopts):
+The other checks are the plain verifier's: GGM openings against `h_com`, `h_V` with
+`H(Q_c) = H(V*_c) + h_c H(c_i)`, grinding, and `S + q* = B~ + A~ Delta`.
 
-* Quicksilver stays in `E` as a uniform sumcheck coprocessor of the outer proof, whose field is
-  `E` already. That deletes the product rows.
-* `Delta`, `chi` and `alpha` are the outer proof's challenges, not in-circuit TurboSHAKE. That
-  deletes the Fiat-Shamir term and makes the hash `F_2`-linear.
-* Depth-1 trees, `k = 1`, because in circuit a leaf expansion costs far more than hashing.
+**Leaves.** `M` leaf circuits form one instance, sharing the trees, `Delta`, the table and one
+opening. Their Quicksilver checks are one random combination, the "fold" of the proposal. The
+prover holds every leaf's witness. Aggregation of leaf proofs from independent provers, by an
+aggregator without their witnesses, is not built. Its cost analysis follows below.
 
-What is left is the PRG term, `n_Delta a` ANDs per VOLE bit. Counter-mode expansion needs
-`lhat / 128` blocks per key (about `2^8` for one SHA-256, `2^10` at `10^5` wires). At an
-optimistic `a ~ 0.5`, a cipher with about 60 ANDs per block at that data complexity, that is about
-60 times the leaf statement at the classical level and 125 at the QROM level. No cipher with
-those numbers is analysed for that data complexity here. AES is `a ~ 50`; Keccak is 17.6.
+**Zero knowledge.** Every aggregate message is a function of the plain transcript (which
+contains `c` and `d`) and of the verifier's coins:
 
-**Where it can pay.** The outer proof is never smaller than a direct spine proof of the same
-statements, and the prover who holds the witnesses should prove them directly: a hiding spine
-proof above the VOLEitH crossover, VOLEitH below it. Aggregation has a job only when many
-independent provers send ZK leaf proofs to an aggregator without their witnesses, and the end
-verifier must not read the `M` leaf proofs. There it competes with sending them:
-1.375 B/wire classical, 2.75 B/wire QROM, verify about 1.6 µs/wire classical and 3.9 µs/wire QROM (64 compressions). Its costs are aggregator time
-and memory, about 500 B of table per row at the measured spine, times the 60-125x blowup. The
-end verifier also stays linear in the outer circuit while the coprocessor is not uniform.
+* `H(c_i)`, the mask blocks and the column values;
+* the sumcheck messages, which use only keys the plain verifier holds;
+* BinPcs's openings, which are codeword symbols of the table.
 
-**The decisive experiment, not run.** Build that cell: the `E`-native Quicksilver coprocessor
-on the spine, outer challenges, `k = 1` leaves, and a PRG gadget with a stated `a` at
-`lhat/128` blocks per key. Measure aggregator peak RSS and prove time, final size and verify
-time against "send `M` leaf proofs" at `M = 1` and a large `M`. If that cell does not fit, the
-negative result holds for this family of constructions. A boolean re-execution of one Profile F
-`Verify` would only confirm the worst cell. Nothing of §8 is built. The first components are the
-`E` sumcheck coprocessor and a PRG gadget with its Lean soundness.
+The plain simulator followed by the aggregate prover is a simulator, so the aggregate is
+zero-knowledge with a non-hiding PCS.
+
+**Soundness.** The table is bound before `chall1`. Every prover message precedes the challenge
+that depends on it; `tests/agg.rs` lies inside Fiat-Shamir (`prove_agg_lying`) and each lie is
+rejected by the check it targets:
+
+* a wrong `H(c_i)`: the consistency hash, or the inner sumcheck's hash claim;
+* a wrong mask block: the outer sumcheck;
+* a committed table bit that the coprocessor does not use: the PCS opening.
+
+Lean `VoleAggRbr` bounds the aggregate's rounds:
+
+* `sumcheck_round`: a false round claim survives on at most 3 challenges;
+* `affine_round` / `affine_vec_round`: the batching and column-merge coordinates;
+* `AggParams.ok` and `agg_rounds`: every round is at most `2^-B`, with the plain rounds at the
+  same parameter set.
+
+The deployed bar is `B = 264`, the PCS's (BinPcs at `Qrom128` targets 264.35 bits). The plain
+rounds meet 265.
+
+**Named, not proved:**
+
+* that `agg.rs`'s tables are the quantities these rounds bound (the adjoint and batching
+  identities);
+* the PCS's computed schedule;
+* the QROM envelope;
+* the plain protocol's hypotheses (§4).
+
+**Parameters.** In the aggregate, `tau` costs table width rather than bytes, and the table pads
+the columns to a power of two. `qrom_agg` (32 trees, `n_Delta = 250`, `w_grind = 16`) fills it
+exactly and expands 7,424 GGM leaves against `qrom_s`'s 61,440, under the same round bounds.
+
+### 8.1 Leaf proofs from independent provers: costed, not built
+
+Proving a leaf proof's verifier in XOR-AND costs about `10^4` times the leaf when its
+Quicksilver products are compiled to rows. Grok's study review gives the strongest variant:
+
+* Quicksilver kept in `E`, which is what the coprocessor above does;
+* outer challenges in place of the leaves' Fiat-Shamir;
+* depth-1 trees.
+
+That still leaves the PRG term, `n_Delta a` ANDs per VOLE bit, about 60 to 125 times the leaf at
+an optimistic `a ~ 0.5`. The decisive experiment is that cell's aggregator memory and time
+against sending the `M` leaf proofs. It is not run.
