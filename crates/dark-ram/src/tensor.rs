@@ -259,7 +259,10 @@ impl DpfRam {
             msg.extend(words_to_bytes(&to_peer[q]));
             ctx.send_to(chan, q, msg);
         }
-        let got: [Vec<u64>; 2] = [bytes_to_words(&chan.recv(n)), bytes_to_words(&chan.recv(p))];
+        let got: [Vec<u64>; 2] = [bytes_to_words(&chan.recv(n))?, bytes_to_words(&chan.recv(p))?];
+        if got.iter().any(|g| g.len() < sh.len()) {
+            return Err(RamError::Malformed("shift message too short"));
+        }
         let mut shifts = sh.clone();
         for g in &got {
             for (s, x) in shifts.iter_mut().zip(g.iter()) {
@@ -363,7 +366,27 @@ impl DpfRam {
         for q in [n, p] {
             ctx.send_to(chan, q, words_to_bytes(&sends[q]));
         }
-        let recv: [Vec<u64>; 2] = [bytes_to_words(&chan.recv(n)), bytes_to_words(&chan.recv(p))];
+        let recv: [Vec<u64>; 2] = [bytes_to_words(&chan.recv(n))?, bytes_to_words(&chan.recv(p))?];
+        // Expected words from each peer, in order: C for each product where I hold y, C W where I hold v.
+        let mut expect = [0usize; 2];
+        let mut hexpect = [0usize; 2];
+        for (i, k, part, _) in &pending {
+            match *part {
+                Part::Y { peer, .. } => expect[from_idx(peer)] += cols,
+                Part::V { peer, helper } => {
+                    expect[from_idx(peer)] += cols * w;
+                    hexpect[from_idx(helper)] += w;
+                    let _ = (i, k);
+                }
+                Part::Helper { .. } => {}
+            }
+        }
+        if expect != [recv[0].len(), recv[1].len()] {
+            return Err(RamError::Malformed("product message length"));
+        }
+        if hexpect != [helper_words[0].len(), helper_words[1].len()] {
+            return Err(RamError::Malformed("helper message length"));
+        }
         let mut roff = [0usize; 2];
         for ((i, k, part, vec), mask) in pending.iter().zip(&masks) {
             let acc = &mut out[i * w..(i + 1) * w];
@@ -399,10 +422,10 @@ impl DpfRam {
                 Part::Helper { .. } => unreachable!(),
             }
         }
-        assert_eq!(roff, [recv[0].len(), recv[1].len()], "unconsumed product messages");
-        assert_eq!(hw_off, [helper_words[0].len(), helper_words[1].len()], "unconsumed helper words");
+        debug_assert_eq!(roff, [recv[0].len(), recv[1].len()]);
+        debug_assert_eq!(hw_off, [helper_words[0].len(), helper_words[1].len()]);
         self.t += nacc as u64;
-        let r = ctx.reshare(chan, &out);
+        let r = ctx.reshare(chan, &out)?;
         Ok((0..nacc).map(|i| RssVec { a: r.a[i * w..(i + 1) * w].to_vec(), b: r.b[i * w..(i + 1) * w].to_vec() }).collect())
     }
 }
