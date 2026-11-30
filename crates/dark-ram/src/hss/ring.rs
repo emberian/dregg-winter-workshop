@@ -302,8 +302,9 @@ pub fn pow_mod(b: u64, mut e: u64, m: u64) -> u64 {
 }
 
 /// Public pseudorandom offsets in `R_q`, from AES-128 in counter mode under a public key. Both parties add the
-/// same offset before rounding, which makes the garbler's pre-rounding value exactly uniform mod `q` (so the
-/// rounding-failure probability is exactly `|noise_j| / Delta` per coefficient) at zero communication.
+/// same offset before rounding. Modelling AES as a PRF and the shares as independent of the offset, the garbler's
+/// pre-rounding value is then uniform mod `q` and the rounding-failure probability is `|noise_j| / Delta` per
+/// coefficient, at zero communication.
 pub struct PublicPrg {
     aes: dark_nonlin::aes_ggm::Aes128,
 }
@@ -452,6 +453,17 @@ mod tests {
         let rns = Rns::new(n, moduli);
         let mut rng = SecretRng::seed_from_u64(7);
         let u = sample_uniform(&mut rng, &rns);
+        let mut u = u;
+        // Boundary coefficients: u = q - 1 (every residue q_i - 1, so c = Delta - 1), u = 0, and for three limbs
+        // a residue r1 >= q2 (the Garner reduction branch, otherwise hit with probability ~2^-41).
+        for (l, &q) in moduli.iter().enumerate() {
+            u[l * n] = q - 1;
+            u[l * n + 1] = 0;
+        }
+        if moduli.len() == 3 && moduli[1] > moduli[2] {
+            u[n + 2] = moduli[1] - 1;
+            u[n + 3] = moduli[2] + 5;
+        }
         let mut out = vec![0u64; n];
         rns.round_to_p(&u, &mut out);
         for j in 0..n {
