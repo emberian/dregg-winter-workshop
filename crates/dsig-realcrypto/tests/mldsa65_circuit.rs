@@ -138,7 +138,11 @@ fn wrong_a_hat_is_refused_by_the_expand_a_check() {
     assert_eq!(Statement::with_a_hat(&k.pk, &st.mu, &swapped), Err(VerifyError::ExpandA));
 }
 
-/// Each tooth: the assignment violates exactly one constraint, and the proof is rejected at it.
+/// Each tooth: the assignment violates exactly the constraints `want`, and the proof is rejected at
+/// the first of them. A tamper with the signature or the challenge also changes the sponge input
+/// (`w1`, `c`), so the Keccak outputs claimed for the honest signature no longer match the `kf`
+/// rounds and the Keccak link (`bus/kf_wout`) refuses it too; keeping the sponge consistent after
+/// such a tamper would need a fixed point of the hash, which is a forgery.
 fn tooth(st: &Statement, ch: &Choices, want: &[&str], seed: u8, err: Result<(), VerifyError>) {
     let c = MlDsaCircuit::get();
     let a = c.assign(st, ch);
@@ -152,7 +156,7 @@ fn tooth_z_at_gamma1_minus_beta_rejected() {
     // reduced pair `v = 8191`, `k = 1` satisfies `m_op`, and only `m_ex` (`k = 0`) refuses it.
     let (st, mut ch) = instance(0);
     ch.z[0][0] = (GAMMA1 - BETA) as i32;
-    tooth(&st, &ch, &["m/m_ex"], 2, zerocheck("m"));
+    tooth(&st, &ch, &["m/m_ex", "bus/kf_wout"], 2, zerocheck("m"));
 }
 
 #[test]
@@ -161,7 +165,7 @@ fn tooth_z_at_minus_gamma1_plus_beta_rejected() {
     // only by `m_ex`.
     let (st, mut ch) = instance(0);
     ch.z[3][100] = -(GAMMA1 - BETA) as i32;
-    tooth(&st, &ch, &["m/m_ex"], 7, zerocheck("m"));
+    tooth(&st, &ch, &["m/m_ex", "bus/kf_wout"], 7, zerocheck("m"));
 }
 
 #[test]
@@ -177,7 +181,7 @@ fn tooth_hint_weight_omega_plus_one_rejected() {
             weight += 1;
         }
     }
-    tooth(&st, &ch, &["h/h_weight"], 3, zerocheck("h"));
+    tooth(&st, &ch, &["h/h_weight", "bus/kf_wout"], 3, zerocheck("h"));
 }
 
 #[test]
@@ -193,7 +197,8 @@ fn tooth_flipped_w1_bit_rejected() {
         let v = kin.u(col, row);
         kin.set(col, row, 1 - v);
     }
-    assert_eq!(c.violations(&a), ["bus/h_k0"]);
+    // The flipped `kin` bit no longer matches the bit `kpin` carries into round 0 (`kf_bin`).
+    assert_eq!(c.violations(&a), ["bus/h_k0", "bus/kf_bin"]);
     let proof = c.prove_assignment(&a, &mut XofRng::from_seed([4; 32]));
     assert_eq!(c.verify(&st, &proof), Err(VerifyError::Proof(ZkVerifyError::ChannelBalance)));
 }
@@ -207,7 +212,7 @@ fn tooth_rejected_sample_in_ball_byte_claimed_accepted() {
     let accepted_before = |t: usize| fips[..t].iter().filter(|&&a| a).count();
     let t = (0..bytes.len()).find(|&t| !fips[t] && accepted_before(t) < 49).expect("a rejected candidate");
     ch.accepts[t] = true;
-    tooth(&st, &ch, &["st/st_le"], 5, zerocheck("st"));
+    tooth(&st, &ch, &["st/st_le", "bus/kf_wout"], 5, zerocheck("st"));
 }
 
 #[test]
