@@ -224,7 +224,8 @@ Bonsai layer 0, MLP output against f32, over the same passages (2,240 tokens):
   passage aborts.
 * **Why.** The bucket width is fixed by the worst-case bound `128 ||W_j||_1`, not by the gate values that occur.
   It is 0.28 of the mean `|g|` at headroom 1, and halving the input scale doubles it.
-* **What survives.** 4,097 buckets (a 13-bit DPF domain) with outputs in `[-511, 511]`: +2.5% perplexity against
+* **What survives.** 4,097 buckets (a 13-bit DPF domain with the mask split `2^19 / 2^13`, which the gate code and
+  the Lean file do not implement; they cover the 2,049-bucket split) with outputs in `[-511, 511]`: +2.5% perplexity against
   f32, and 85.6% top-1 agreement against 91.5% for the int8 input alone. `[-63, 63]` adds another 6%. A first run
   on 268 tokens showed +0.7% at 2,049 buckets; the larger eval set shows that was noise.
 * dark-quant's rotated W8A8 runs (`spikes/quarot_static_int8.py`, the same table construction) are the place to
@@ -242,10 +243,15 @@ lighter online, about 2x heavier in total, and the extra bytes are input-indepen
 against today's 256-bucket quadratic spline. Result pending.
 
 **Lean** (`lean/Hfhss/WrapFreeLut.lean`, 1.4 GB). At the real `p61 = 2^61 - 2^54 + 1`:
+* `gate_shift_in_range`: composed with `LpnMask.xw_bound`, `g' = g 2^c + 2^30` is in `[0, 2^31)`.
 * `mask_le`, `mask_parts_unique`: the ranged parts give `r <= p - 2` and are `r`'s own digits.
 * `no_wrap_of_ge`: an opened value at or above `2^31` is the integer `g' + r`.
-* `open_injective`: the retry bit is independent of `g'`.
-* `lut_index_faithful`: the index is `floor(g' / 2^20)` plus the carry, at most 2048.
-* `index_faithful_unless_forged`: composed with `mac_stream_forgery_le_one`.
-* `swiglu_down_bound`, `swiglu_down_no_wrap`: composed with `LpnMask.xw_bound`; one truncation after `down_proj`
-  is exact when `2 * 511 * 128 * l1u * l1d < p`, and `bonsai_layer0_fits` instantiates that.
+* `open_injective`: with the mask uniform on `[0, p - 2]`, the retry bit is within `1 / (p - 1)` of independent of
+  `g'`. That count is on paper.
+* `lut_index_faithful`: at the honest DPF point the index is `floor(g' / 2^20)` plus the carry, at most 2048.
+  `lut_index_at_shift`: an off-by-one point moves every index.
+* `index_faithful_unless_forged`: composed with `mac_stream_forgery_le_one`, for a point the binding check ties to
+  `r_mid`. That binding is a hypothesis here; its check is not built.
+* `swiglu_down_bound`, `swiglu_down_no_wrap`: one truncation after `down_proj` is exact when
+  `2 * 511 * 128 * l1u * l1d < p`, and `int8_envelope_fits` holds for every `int8` weight at the Bonsai shapes.
+  These are about the planned integer down path, which is not built.
