@@ -39,8 +39,10 @@
 //!   `Default`/`Clone`/`From` builders.
 //! * [`AUTHORING_ALLOWLIST`]: named functions and items that evaluate fixed polynomials as part
 //!   of a generic protocol (the descriptor interpreters, the FIPS 202 `Keccak-f[1600]`
-//!   coprocessor, the LogUp GKR layer, ring switching, the Twist memory argument) and the pinned
-//!   R1CS-tape loader. Exempt only from the authoring rules, and only inside those items.
+//!   coprocessor, the LogUp GKR layer, ring switching, the Twist memory argument). Exempt only
+//!   from the authoring rules, and only inside those items.
+//! * [`TAPE_HOME`]: the dark-coord R1CS tape and its prover, and the pinned loader that is the
+//!   tape's only constructor. Exempt from the authoring rules, file by file.
 //! * [`ENGINE_TEST_FIXTURES`]: generic engines whose `#[cfg(test)]` modules check random
 //!   relations against brute force; only lines inside those modules are exempt.
 //! * [`VALUE_TYPES`]: exact `(file, type)` pairs of generic value trees (the dCBOR value).
@@ -66,10 +68,19 @@ use std::path::{Path, PathBuf};
 /// Where IR types live. Relative to `crates/`.
 const IR_HOME: &[&str] = &["dsig-piop/src/ir.rs", "dsig-piop/src/ir/loader.rs", "dsig-piop/src/ir/loader/tests.rs"];
 
+/// The dark-coord R1CS tape (`Lin`, `QuadRow`, `MulStep`, `Tape`): the file that defines it and
+/// proves over it, and the pinned loader, its only constructor (rows only from the Lean-emitted
+/// bytes, instantiated as `R1csSubst.instTape` and placed as `R1csPlace.place` do). Exempt from
+/// the authoring rules as a whole; everywhere else building, returning or mutating a tape value
+/// is a violation. Relative to `crates/`.
+const TAPE_HOME: &[(&str, &str)] = &[
+    ("dsig-dark-coord/src/proof.rs", "the tape and its prover"),
+    ("dsig-dark-coord/src/tape_loader.rs", "the pinned loader and composer of Lean templates"),
+];
+
 /// Functions allowed to contain fixed constraint polynomials, as (file, functions, reason); the
 /// waiver covers exactly those functions' lines. Relative to `crates/`.
 const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
-    ("dsig-dark-coord/src/tape_loader.rs", &["build_tape", "inst_lin", "instantiate", "load_pinned_circuit", "load_pinned_clearing_tape", "parse_tape", "pinned_circuit"], "pinned loader of the Lean-emitted R1CS tapes and circuits: builds rows only from the pinned bytes, with parameters fixed as `R1csSubst.instTape` does"),
     ("dsig-hypergraph/src/chained_training.rs", &["chain_step"], "pinned lookup of the Lean-emitted training step and chain link"),
     ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["bench_circuit", "bench_circuits", "bench_optics", "chain_links", "hypergraph_of", "link_of", "load_pinned_bundle", "load_pinned_links", "load_pinned_optics", "load_pinned_steps", "model_circuit", "model_circuits", "model_optics", "op_of", "optic_of", "optic_of_entry", "pinned_circuit", "step_of", "test_circuit", "test_circuits", "test_optic", "test_optics", "training_steps"], "pinned loader of Lean-emitted hypergraphs, optics, training steps and chain links: builds values only from the pinned bytes"),
     ("dsig-hypergraph/src/reverse_ad_grad.rs", &["hypergraph", "training_step"], "pinned lookups of the Lean-emitted LoRA circuit and training step"),
@@ -105,9 +116,6 @@ const VALUE_TYPES: &[(&str, &str, &str)] = &[
 /// sites lowers the count (to deletion when the move lands). Relative to `crates/`.
 const OPEN_MOVES: &[(&str, usize, &str)] = &[
     ("dsig-catena/src/lower.rs", 10, "M9: Catena runtime graphs to regions"),
-    ("dsig-dark-coord/src/dark_fba.rs", 2, "M4: batch-auction clearing relation"),
-    ("dsig-dark-coord/src/gadgets.rs", 9, "M3: bit, boolean, is-zero and range gadgets"),
-    ("dsig-dark-coord/src/proof.rs", 18, "M1, M2: R1CS row builder, Poseidon2 and seal rows"),
     ("dsig-hypergraph/src/catena_lowering.rs", 52, "M9: Catena lowering gadgets"),
     ("dsig-hypergraph/src/cospan_hexpr.rs", 12, "M10: hexpr front end"),
     ("dsig-hypergraph/src/open_hypergraph.rs", 72, "M7: hypergraph circuit IR and builder"),
@@ -1221,6 +1229,7 @@ fn test_modules(t: &[Tok]) -> Vec<(usize, usize)> {
 #[derive(Clone)]
 struct Exempt<'a> {
     authoring: Vec<(&'a str, &'a str)>,
+    tape_home: Vec<&'a str>,
     ffi_transmute: Vec<&'a str>,
     fixtures: Vec<&'a str>,
     values: Vec<(&'a str, &'a str)>,
@@ -1230,6 +1239,7 @@ impl Exempt<'static> {
     fn real() -> Self {
         Exempt {
             authoring: AUTHORING_ALLOWLIST.iter().flat_map(|(p, fns, _)| fns.iter().map(move |f| (*p, *f))).collect(),
+            tape_home: TAPE_HOME.iter().map(|(p, _)| *p).collect(),
             ffi_transmute: FFI_TRANSMUTE_ALLOWLIST.iter().map(|(p, _)| *p).collect(),
             fixtures: ENGINE_TEST_FIXTURES.iter().map(|(p, _)| *p).collect(),
             values: VALUE_TYPES.iter().map(|(p, n, _)| (*p, *n)).collect(),
@@ -1259,6 +1269,7 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
             continue;
         }
         let home = IR_HOME.contains(&path.as_str());
+        let tape_home = ex.tape_home.contains(&path.as_str());
         let transmute_ok = ex.ffi_transmute.contains(&path.as_str());
         let lines = lex(text);
         let toks = tokens(&lines);
@@ -1273,7 +1284,7 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
         let fixture = if ex.fixtures.contains(&path.as_str()) { test_modules(&toks) } else { Vec::new() };
         let mut flag = |line: usize, rule: &'static str| {
             let inside = |r: &[(usize, usize)]| r.iter().any(|&(a, b)| a <= line && line <= b);
-            if AUTHORING_RULES.contains(&rule) && (home || inside(&waived)) {
+            if AUTHORING_RULES.contains(&rule) && (home || tape_home || inside(&waived)) {
                 return;
             }
             if rule.starts_with("gate-polynomial") && inside(&fixture) {
@@ -1601,6 +1612,15 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
     assert_sorted_exact(&allow_paths, &files, "AUTHORING_ALLOWLIST");
     assert_sorted_exact(&real.ffi_transmute, &files, "FFI_TRANSMUTE_ALLOWLIST");
     assert_sorted_exact(&real.fixtures, &files, "ENGINE_TEST_FIXTURES");
+    assert_sorted_exact(&real.tape_home, &files, "TAPE_HOME");
+    // A tape home waives only the authoring rules, only in that file, and each needs it.
+    for k in 0..real.tape_home.len() {
+        let mut ex = real.clone();
+        let removed = ex.tape_home.remove(k);
+        let v = added(&files, &base, &ex);
+        assert!(!v.is_empty(), "{removed} is a tape home but authors nothing");
+        assert!(v.iter().all(|x| x.path == removed && AUTHORING_RULES.contains(&x.rule)), "{removed} tape home hides others: {v:?}");
+    }
     for p in IR_HOME {
         assert!(files.iter().any(|(f, _)| f == p), "{p} does not exist");
     }
