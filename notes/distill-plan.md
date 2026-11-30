@@ -1,9 +1,16 @@
 # Distilling a pretrained model into a polynomial student: plan and price
 
 Status: a plan for the human to approve or reject. Nothing has been rented or bought. The feasibility run in
-section 4 ran on an M2 Max laptop (MPS); everything else is arithmetic on stated inputs. Scripts:
-`spikes/distill_feasibility.py` (the run), `spikes/distill_cost_model.py` (sections 1 and 5). Results:
-`validation/results/distill_feasibility_smollm2.json`, `validation/results/distill_cost_model.json`.
+section 4 ran on an M2 Max laptop (MPS); everything else is arithmetic on stated inputs.
+
+- Scripts:
+  - `spikes/distill_feasibility.py`: the run;
+  - `spikes/distill_eot_tail.py` and `spikes/distill_sink_tokens.py`: the sink checks;
+  - `spikes/distill_cost_model.py`: sections 1 and 5.
+- Results:
+  - `validation/results/distill_feasibility_smollm2.json`;
+  - `validation/results/distill_sink_checks_smollm2.json`;
+  - `validation/results/distill_cost_model.json`.
 
 ## 0. Recommendation
 
@@ -280,6 +287,8 @@ T1 as an ablation once the norm question is settled.
     know;
   - the *tail*: KL to the teacher on every one of the 589 non-overlapping windows.
 - **Every evaluation runs the fully replaced block.** The curriculum weight is set to 1 before evaluating.
+- **Position 0's own scale.** It is right for this teacher because SmolLM2 puts a sink on every position-0
+  token; another teacher needs the same check.
 - **References.** "skip" deletes blocks 12-15, leaving only the residual.
 - **Hardware.** On the M2 Max (MPS), peak footprint 12.3 GB. Each variant took 10-25 minutes on a box running
   other lanes' jobs (load average 30-68).
@@ -304,8 +313,8 @@ caught it. Its numbers, which looked clean, are discarded.
 | skip blocks 12-15 | 40.09 | 0.584 | 0.543 | 0.547 / 0.729 / 0.815 | | |
 | bilinear GLU (`bilin`) | 22.37 | 0.0150 | 0.0124 | 0.0139 / 0.0224 / 0.0403 | 0 | 0 |
 | + public norm scale (`static`) | 22.47 | 0.0205 | **13.1** | 0.265 / **12.9 / 14.3** | **11** | 0 |
-| + polynomial attention (`poly`) | 22.70 | 0.0326 | **inf** | inf | 3 (non-finite) | 16 of 300 (KL stage) |
-| looped, weight-tied `poly` core (`loop`), alignment only | 24.81 | 0.122 | inf | not reached | | 96 of 1,200 |
+| + polynomial attention (`poly`) | 22.70 | 0.0326 | **non-finite** | non-finite | 3 (non-finite) | 16 of 300 (KL stage) |
+| looped, weight-tied `poly` core (`loop`), alignment only | 24.81 | 0.122 | non-finite | not reached | | 96 of 1,200 |
 
 **Run B: BOS on every window, half the training windows given one `<|endoftext|>`, stress = an `<|endoftext|>`
 at a window-dependent position** (`static`: commit `c2f73f8`; `_tok`: `4c1182c`):
@@ -338,7 +347,7 @@ which fall between the sampled steps.
 - **`bilin`** stays there, and its bilinear product peaks at 2^5.2.
 - **`static`** on run A's windows grows to 2^47.2 at block 15, with the product at 2^45.9. With 20-24 fractional
   bits that does not fit the 61-bit 3PC field.
-- **`poly`** reaches infinity.
+- **`poly`** overflows: a bilinear product is infinite in float32 on a stress window.
 - **`static_tok` and `poly_tok`** stay at the teacher's 2^14.3, with products at 2^5.1 and 2^8.2: about 35 bits
   with 20 fractional bits, inside the field.
 
@@ -356,12 +365,25 @@ which fall between the sampled steps.
    the blocks. A mean over plain windows hides it entirely.
 3. **Training does not fix it at this budget.** With BOS and half the training windows carrying an
    `<|endoftext|>`, the stress KL fell from 5.9 to 2.4 over the joint stage, still 87 times the plain KL.
-4. **Selecting the `<|endoftext|>` scale by the token fixes it.** `static_tok` matches its plain KL on the stress
-   windows (0.019 vs 0.020), and so does `poly_tok` (0.031 vs 0.032). Neither has a window worse than 0.072. The
-   scale is a public table indexed by the secret token, the same lookup the embedding already is, plus one
-   product per element (counted in section 1.1). This covers the massive activations measured here; a teacher
-   with other sink-making tokens (chat-template markers, for instance) needs each of them in the table, and
-   finding them is a measurement on that teacher.
+4. **Selecting the `<|endoftext|>` scale by the token fixes it, for that token.**
+   - `static_tok` matches its plain KL on the 8 stress windows (0.019 vs 0.020), and so does `poly_tok` (0.031 vs
+     0.032).
+   - On all 589 test windows with one `<|endoftext|>` each (the teacher sinks at every one;
+     `spikes/distill_eot_tail.py`): `static_tok` has mean 0.019 and worst 0.065, and `poly_tok` has mean 0.031 and
+     worst 0.071. The plain `static` student has mean 2.51 and is worse than deleting the blocks on all 589.
+   - With two `<|endoftext|>` per window, again on all 589, `static_tok` has mean 0.020 and worst 0.058, and
+     `poly_tok` has mean 0.032 and worst 0.067.
+   - **Scope.** The stress windows inject exactly the token the table holds, so this shows the table works, not
+     that it is complete.
+   - **Completeness** is a separate measurement: `spikes/distill_sink_tokens.py` placed every one of the 49,152
+     tokens at 3 positions in 2 BOS-prefixed contexts. Exactly one token is a sink at the input of block 12,
+     `<|endoftext|>`, in all 6 placements (up to 133 times the window median). So the one-entry table is
+     complete for single tokens in this teacher, at these placements.
+   - **Not covered.** Context-dependent sinks are outside the scan; the position-1 kind is one, and BOS removed it
+     in all 589 windows. A teacher with a chat template needs the same scan.
+   - **Cost.** In our setting the client holds its tokens and already supplies the embedding as input
+     (`input_auth` in the dark layer), so it supplies the per-token scale the same way. The custodians then pay
+     one product per element, counted in section 1.1.
 5. **Polynomial attention is numerically fragile on the same tokens.** It produced inf, and 16 of 300 joint
    steps were non-finite. The weight-tied loop was worse still: 96 of 1,200 non-finite steps, and 3.2 times the
    untied KL after alignment. That does not support Student B at this budget.
@@ -370,8 +392,9 @@ which fall between the sampled steps.
 the first place, which is T1's question. Whether any of this holds for Qwen3.5's Gated-DeltaNet layers (step
 0c). Quality on benchmarks.
 
-**Throughput.** The joint stage ran at about 2,500 tokens/s on the shared M2 Max. That puts T1's 0.5B tokens at
-about 55 hours there, too long for a shared machine.
+**Throughput.** The joint stage ran at 1,300-2,500 tokens/s on the shared M2 Max: 614,400 tokens in 241-461 s,
+slowest for the polynomial attention. That puts T1's 0.5B tokens at 55-105 hours there, too long for a shared
+machine.
 
 
 ## 5. Compute and cost
@@ -402,7 +425,7 @@ is a realistic figure for models this small with materialised polynomial attenti
   is an 8-GPU node for about 250-500 hours.
 - **Hardware we have.**
   - The M2 Max laptop is shared, which limits it to small measured runs. The feasibility run's throughput
-    (section 4) puts T1 at about 55 hours on it, which is too long for a shared machine.
+    (section 4) puts T1 at 55-105 hours on it, which is too long for a shared machine.
   - The RX 6750 XT box has no PyTorch backend installed: it runs our Vulkan kernels, and ROCm does not officially
     support gfx1031.
   - The 32-vCPU EPYC build box has CPU PyTorch, which runs about two orders of magnitude below what T1 needs.
@@ -420,11 +443,18 @@ is a realistic figure for models this small with materialised polynomial attenti
   - Open: other teachers may have other sink-making tokens, and must be measured for them, for instance
     Qwen3.5's chat-template markers. A sink that depends on context rather than on the token alone would escape
     a per-token table.
-  - **Kill at T1** if, after 300M tokens, the whole-model student fails either test:
-    - its mean KL to the teacher on sink windows must be within 2x of its KL on plain windows;
-    - its worst window over the whole test split must be within 5x of its mean.
+  - **Kill at T1** if, after 300M tokens, the whole-model norm-free student fails either test. Both are against a
+    *control*: the same student with RMSNorm kept (`bilin`), trained on the same tokens. A self-ratio alone
+    would pass a uniformly bad student.
+    - its mean KL on stress windows must be within 2x of the control's mean KL on plain windows;
+    - its worst window must be within 2x of the control's worst window. "Worst" is taken over every test
+      window, once with no separator and once with each enumerated sink token inserted (as `distill_eot_tail.py`
+      does).
 
-    In section 4, `static_tok` passes both (1.0x and 3.1x) and `static` fails the first (87x).
+    Section 4's numbers against the `bilin` control (plain KL 0.015, worst plain window 0.040). The control ran
+    without BOS (run A); T1 runs both students in one setting:
+    - `static_tok`: stress KL 0.019 = 1.3x, worst window with an `<|endoftext|>` 0.065 = 1.6x. Passes.
+    - `static`: 2.36 = 157x. Fails.
 
     Both are measured as in section 4. Beating the skip baseline is not the test: for a whole model, "skip" is
     the embedding and the head, which almost anything beats.
