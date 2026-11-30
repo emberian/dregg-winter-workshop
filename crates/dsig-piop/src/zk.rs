@@ -1423,6 +1423,17 @@ mod teeth {
         pub static TAMPER_PSI_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
         pub static DROP_PSI_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
     }
+
+    /// Clears every hook when dropped, so a panicking test leaves none set on its thread.
+    pub struct Reset;
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            for hook in [&TAMPER_BLOCK, &DROP_BLOCK, &TAMPER_PSI_BLOCK, &DROP_PSI_BLOCK] {
+                hook.set(None);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1463,13 +1474,11 @@ mod tests {
         let small = (0..widths.len()).find(|&b| widths[b] < *widths.iter().max().unwrap()).expect("two psi block sizes");
         let large = (0..widths.len()).find(|&b| widths[b] == *widths.iter().max().unwrap()).unwrap();
         let run = |tamper: Option<usize>, drop: Option<usize>| {
+            let _reset = teeth::Reset;
             teeth::TAMPER_PSI_BLOCK.set(tamper);
             teeth::DROP_PSI_BLOCK.set(drop);
             let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([4; 32]), &mut Transcript::new(common::PROTOCOL)).unwrap();
-            let got = verify_zk(&w.public_inputs(), &proof, &mut Transcript::new(common::PROTOCOL));
-            teeth::TAMPER_PSI_BLOCK.set(None);
-            teeth::DROP_PSI_BLOCK.set(None);
-            got
+            verify_zk(&w.public_inputs(), &proof, &mut Transcript::new(common::PROTOCOL))
         };
         run(None, None).expect("honest proof verifies");
         for b in [small, large] {
@@ -1489,13 +1498,11 @@ mod tests {
         let blocks = BatchLayout::for_descriptor(&desc, 1).0.blocks.len();
         assert!(blocks >= 3, "several committed columns and the Libra block");
         let run = |tamper: Option<usize>, drop: Option<usize>| {
+            let _reset = teeth::Reset;
             teeth::TAMPER_BLOCK.set(tamper);
             teeth::DROP_BLOCK.set(drop);
             let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([3; 32]), &mut Transcript::new(common::PROTOCOL)).unwrap();
-            let got = verify_zk(&w.public_inputs(), &proof, &mut Transcript::new(common::PROTOCOL));
-            teeth::TAMPER_BLOCK.set(None);
-            teeth::DROP_BLOCK.set(None);
-            got
+            verify_zk(&w.public_inputs(), &proof, &mut Transcript::new(common::PROTOCOL))
         };
         run(None, None).expect("honest proof verifies");
         for b in 0..blocks {
