@@ -1,8 +1,10 @@
-//! Where the pinned `mldsa65_verify` descriptor's committed cells are, per table: committed
-//! columns (`4 rows` cells each in the batched commitment, `dsig_piop::zk::BatchLayout`) and bus
-//! terms (`5` limbs of `4 rows` cells each in the `psi` commitment), and the power-of-two sizes
-//! both commitments pad to with and without the row machine `m` (whose rows are the 18 NTTs and
-//! the pointwise products of `A z - c t1 2^d`). The batch also holds one Libra mask block
+//! Where the committed cells of the pinned ML-DSA-65 descriptors are, per table, for
+//! `mldsa65_verify` (with the row machine `m`, whose rows are the 18 NTTs and the pointwise
+//! products of `A z - c t1 2^d`) and `mldsa65_residue` (`m` replaced by the eval check
+//! `residue`): committed columns (`4 rows` cells each in the batched commitment,
+//! `dsig_piop::zk::BatchLayout`) and bus terms (`5` limbs of `4 rows` cells each in the `psi`
+//! commitment), and the power-of-two sizes both commitments pad to. For `mldsa65_verify` also
+//! the sizes without `m`. The batch also holds one Libra mask block
 //! (`BatchLayout::for_descriptor`), which is not counted here.
 //!
 //! `cargo run -p dsig-realcrypto --example mldsa65_cells`
@@ -14,8 +16,8 @@ fn log2_ceil(x: usize) -> u32 {
     x.max(1).next_power_of_two().trailing_zeros()
 }
 
-fn main() {
-    let desc = Pinned::MlDsa65Verify.load();
+fn report(pinned: Pinned) {
+    let desc = pinned.load();
     let mut terms = vec![0usize; desc.tables().len()];
     for bus in desc.buses() {
         for t in bus.terms() {
@@ -23,6 +25,7 @@ fn main() {
         }
     }
     let (mut batch, mut psi, mut batch_m, mut psi_m) = (0usize, 0usize, 0usize, 0usize);
+    println!("{}", pinned.name());
     println!("{:<8} {:>7} {:>5} {:>6} {:>11} {:>11}", "table", "rows", "cols", "terms", "batch cells", "psi cells");
     for (i, t) in desc.tables().iter().enumerate() {
         let cols = t.columns().iter().filter(|c| c.kind() == ColumnKind::Committed).count();
@@ -36,12 +39,22 @@ fn main() {
         }
         println!("{:<8} {:>7} {:>5} {:>6} {:>11} {:>11}", t.name(), t.rows(), cols, terms[i], b, p);
     }
+    let checks: Vec<String> = desc.eval_checks().iter().map(|c| format!("{} (degree {})", c.name(), c.degree())).collect();
+    println!("eval checks: {}", if checks.is_empty() { "none".into() } else { checks.join(", ") });
     println!("total batch {batch} (2^{}), psi {psi} (2^{})", log2_ceil(batch), log2_ceil(psi));
-    println!(
-        "without m: batch {} (2^{}), psi {} (2^{})",
-        batch - batch_m,
-        log2_ceil(batch - batch_m),
-        psi - psi_m,
-        log2_ceil(psi - psi_m)
-    );
+    if batch_m > 0 {
+        println!(
+            "without m: batch {} (2^{}), psi {} (2^{})",
+            batch - batch_m,
+            log2_ceil(batch - batch_m),
+            psi - psi_m,
+            log2_ceil(psi - psi_m)
+        );
+    }
+    println!();
+}
+
+fn main() {
+    report(Pinned::MlDsa65Verify);
+    report(Pinned::MlDsa65Residue);
 }
