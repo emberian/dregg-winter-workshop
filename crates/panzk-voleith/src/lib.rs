@@ -144,6 +144,14 @@ impl Params {
         Self { name: "qrom-f", k: split(250, 33), w_grind: 16, seed: SeedLen::L256, hash_rows: rows_for(250, Level::Qrom), level: Level::Qrom }
     }
 
+    /// The QROM set for the aggregate ([`agg`]): 32 trees (26 of depth 8, 6 of depth 7),
+    /// `n_Delta = 250`, `w_grind = 16`. The aggregate commits the corrections instead of sending
+    /// them, so `tau` costs only table width, and its table pads the `tau` columns to a power of
+    /// two: 32 trees fill it exactly, with 7,424 GGM leaves against `qrom_s`'s 61,440.
+    pub fn qrom_agg() -> Self {
+        Self { name: "qrom-agg", k: split(250, 32), w_grind: 16, seed: SeedLen::L256, hash_rows: rows_for(250, Level::Qrom), level: Level::Qrom }
+    }
+
     pub fn tau(&self) -> usize {
         self.k.len()
     }

@@ -26,7 +26,7 @@ fn instance<'a>(c: &'a Circuit, pin: &[bool]) -> Instance<'a> {
 #[test]
 fn honest_aggregates_verify() {
     let c = Circuit::parse(TEXT).unwrap();
-    for p in [Params::qrom_s(), Params::faest_128f()] {
+    for p in [Params::qrom_s(), Params::qrom_agg(), Params::faest_128f()] {
         for pin in [[true, false, true, true], [false, true, true, false]] {
             let inst = instance(&c, &pin);
             let proof = prove_agg(inst.clone(), &p, c.eval(&pin), [3; 32]).unwrap();
