@@ -174,7 +174,12 @@ pub fn solve(lp: &Lp, warm: Option<&Basis>, cap: usize) -> Result<SimplexResult,
     let mut pivots = 0;
     let mut last = None;
     for _ in 0..EXACT_ROUNDS {
-        let (basis, p, slack_hi) = pivot(lp, start.as_ref(), cap.saturating_sub(pivots))?;
+        let (basis, p, slack_hi) = match pivot(lp, start.as_ref(), cap.saturating_sub(pivots)) {
+            Ok(r) => r,
+            // the cap is over all rounds, and so is the count it reports
+            Err(SimplexError::PivotCap { pivots: here }) => return Err(SimplexError::PivotCap { pivots: pivots + here }),
+            Err(e) => return Err(e),
+        };
         pivots += p;
         let (certificate, corrected, cert_bits, lifting_steps) = exact_vertex(lp, &basis, &slack_hi)?;
         match certificate.check(lp, &GapBound::Absolute(Q::zero())) {

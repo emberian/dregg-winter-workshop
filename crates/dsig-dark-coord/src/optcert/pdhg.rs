@@ -249,9 +249,11 @@ pub struct PdhgResult {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PdhgError {
-    /// No iterate up to `iters` gave a certificate passing the exact check. `screened_out`
-    /// counts iterates whose float gap estimate already exceeded the bound, `attempts` the exact
-    /// extractions tried, and `last_refusal` says why the last one failed.
+    /// No iterate up to `iters` gave a certificate passing the exact check. Every
+    /// `check_every` iterations the current and the averaged iterate are each considered:
+    /// `screened_out` counts those whose float gap estimate already exceeded the bound,
+    /// `attempts` those that went to exact extraction, and `last_refusal` says why the last
+    /// extraction failed.
     NoCertificateWithin { iters: usize, screened_out: usize, attempts: usize, last_refusal: Option<String> },
     Shape,
 }
@@ -307,7 +309,7 @@ pub fn solve(true_lp: &Lp, solve_lp: &Lp, gap: &GapBound, opts: &Options, warm: 
     let mut restarts = 0usize;
     let mut attempts = 0usize;
     let mut screened_out = 0usize;
-    let mut last_refusal: Option<String> = None;
+    let mut last_refusal: Option<Refusal> = None;
     let mut atx = vec![0.0; n];
     let mut ax = vec![0.0; m];
     let mut ax_new = vec![0.0; m];
@@ -408,15 +410,20 @@ pub fn solve(true_lp: &Lp, solve_lp: &Lp, gap: &GapBound, opts: &Options, warm: 
                     continue;
                 }
                 attempts += 1;
-                match extract(true_lp, &xo, &yo, opts.cert_bits) {
-                    Ok(cert) => match cert.check(true_lp, gap) {
-                        Ok(_) => {
-                            let cert_bits = cert.max_bits();
-                            return Ok(PdhgResult { iterations: k, certificate: cert, cert_bits, restarts, extraction_attempts: attempts });
-                        }
-                        Err(e) => last_refusal = Some(format!("{e:?}")),
-                    },
-                    Err(e) => last_refusal = Some(format!("{e:?}")),
+                // polishing usually rescues a point the exact repair alone would push out of
+                // its box, but it can also break an inequality row the repair would have kept;
+                // try the polished point first and the unpolished one second
+                for polish in [true, false] {
+                    match extract_with(true_lp, &xo, &yo, opts.cert_bits, polish) {
+                        Ok(cert) => match cert.check(true_lp, gap) {
+                            Ok(_) => {
+                                let cert_bits = cert.max_bits();
+                                return Ok(PdhgResult { iterations: k, certificate: cert, cert_bits, restarts, extraction_attempts: attempts });
+                            }
+                            Err(e) => last_refusal = Some(Refusal::Check(e)),
+                        },
+                        Err(e) => last_refusal = Some(Refusal::Extract(e)),
+                    }
                 }
             }
         }
@@ -464,6 +471,11 @@ pub fn solve(true_lp: &Lp, solve_lp: &Lp, gap: &GapBound, opts: &Options, warm: 
             }
         }
     }
+    // formatted once here: a refused gap carries rationals of hundreds of bits
+    let last_refusal = last_refusal.map(|r| match r {
+        Refusal::Extract(e) => format!("{e:?}"),
+        Refusal::Check(e) => format!("{e:?}"),
+    });
     Err(PdhgError::NoCertificateWithin { iters: opts.max_iters, screened_out, attempts, last_refusal })
 }
 
@@ -499,6 +511,16 @@ pub enum ExtractError {
 /// Round `(x, y)` to dyadics with `bits` fractional bits and repair the equality rows exactly.
 /// The result still has to pass [`LpCertificate::check`]; this does not check it.
 pub fn extract(lp: &Lp, x: &[f64], y: &[f64], bits: u32) -> Result<LpCertificate, ExtractError> {
+    extract_with(lp, x, y, bits, true)
+}
+
+enum Refusal {
+    Extract(ExtractError),
+    Check(super::lp::CertError),
+}
+
+/// [`extract`], with the equality polish switchable.
+pub fn extract_with(lp: &Lp, x: &[f64], y: &[f64], bits: u32, polish: bool) -> Result<LpCertificate, ExtractError> {
     let n = lp.vars();
     let y: Vec<Q> = lp
         .rows
@@ -509,7 +531,7 @@ pub fn extract(lp: &Lp, x: &[f64], y: &[f64], bits: u32) -> Result<LpCertificate
             dyadic(v, bits).ok_or(ExtractError::NonFinite)
         })
         .collect::<Result<_, _>>()?;
-    let x = polish_equalities(lp, x);
+    let x = if polish { polish_equalities(lp, x) } else { x.to_vec() };
     let x = &x[..];
     let mut xq: Vec<Q> = (0..n)
         .map(|j| {
@@ -548,8 +570,8 @@ pub fn extract(lp: &Lp, x: &[f64], y: &[f64], bits: u32) -> Result<LpCertificate
 /// room-weighted norm `Σ Δx_j² / ρ_j²` with `A_E Δx = b_E − A_E x`, where `ρ_j` is the distance
 /// from `x_j` to the nearer bound of the true box. Variables at a bound do not move, and the
 /// residual is spread over every variable in proportion to its room, instead of landing on
-/// the few basic columns of the exact repair. Two passes, clamped to the box after each. The
-/// exact repair that follows then only corrects float rounding.
+/// the few basic columns of the exact repair. Up to two passes, clamped to the box after each,
+/// each kept only if it lowers the equality residual and adds no inequality violation. The exact repair that follows then only corrects float rounding.
 fn polish_equalities(lp: &Lp, x: &[f64]) -> Vec<f64> {
     let n = lp.vars();
     let eq: Vec<usize> = (0..lp.rows.len()).filter(|&i| lp.rows[i].sense == Sense::Eq).collect();
@@ -562,6 +584,16 @@ fn polish_equalities(lp: &Lp, x: &[f64]) -> Vec<f64> {
     }
     let rows: Vec<Vec<(usize, f64)>> = eq.iter().map(|&i| lp.rows[i].coeffs.iter().map(|(j, a)| (*j, to_f64(a))).collect()).collect();
     let rhs: Vec<f64> = eq.iter().map(|&i| to_f64(&lp.rows[i].rhs)).collect();
+    // a pass is kept only if it lowers the equality residual without adding any inequality
+    // violation, so polishing never returns a point worse than its input on either count
+    let le: Vec<(Vec<(usize, f64)>, f64)> = lp
+        .rows
+        .iter()
+        .filter(|r| r.sense == Sense::Le)
+        .map(|r| (r.coeffs.iter().map(|(j, a)| (*j, to_f64(a))).collect(), to_f64(&r.rhs)))
+        .collect();
+    let eq_res = |x: &[f64]| -> f64 { (0..me).map(|k| (rhs[k] - rows[k].iter().map(|&(j, a)| a * x[j]).sum::<f64>()).powi(2)).sum() };
+    let le_viol = |x: &[f64]| -> f64 { le.iter().map(|(r, b)| (r.iter().map(|&(j, a)| a * x[j]).sum::<f64>() - b).max(0.0)).sum() };
     for _ in 0..2 {
         let w: Vec<f64> = (0..n).map(|j| (x[j] - lo[j]).min(hi[j] - x[j]).max(0.0).powi(2)).collect();
         let r: Vec<f64> = (0..me).map(|k| rhs[k] - rows[k].iter().map(|&(j, a)| a * x[j]).sum::<f64>()).collect();
@@ -588,12 +620,17 @@ fn polish_equalities(lp: &Lp, x: &[f64]) -> Vec<f64> {
             mm[k * me + k] += 1e-12 * tr.max(1e-300);
         }
         let Some(z) = dense_solve(mm, r, me) else { return x };
+        let mut next = x.clone();
         for j in 0..n {
             if w[j] > 0.0 {
                 let d: f64 = colrows[j].iter().map(|&(k, a)| a * z[k]).sum();
-                x[j] = (x[j] + w[j] * d).clamp(lo[j], hi[j]);
+                next[j] = (x[j] + w[j] * d).clamp(lo[j], hi[j]);
             }
         }
+        if !next.iter().all(|v| v.is_finite()) || eq_res(&next) >= eq_res(&x) || le_viol(&next) > le_viol(&x) {
+            return x;
+        }
+        x = next;
     }
     x
 }
@@ -703,5 +740,26 @@ mod tests {
         let o = lp.objective(&opt.certificate.x);
         // the certified bracket contains the exact optimum
         assert!(v.dual <= o && o <= v.primal);
+    }
+
+    #[test]
+    fn polish_keeps_a_point_it_would_make_worse() {
+        use crate::optcert::lp::{Lp, Row};
+        // Grok's counterexample: x + y = 1, x <= 1/4, from (0.2, 0.2) one pass lands on
+        // (0.5, 0.5), which breaks the inequality; that pass must be refused
+        let lp = Lp {
+            c: vec![q(0), q(0)],
+            lo: vec![q(0), q(0)],
+            hi: vec![q(1), q(1)],
+            rows: vec![
+                Row { coeffs: vec![(0, q(1)), (1, q(1))], sense: Sense::Eq, rhs: q(1) },
+                Row { coeffs: vec![(0, q(1))], sense: Sense::Le, rhs: q_frac(1, 4) },
+            ],
+        };
+        let p = polish_equalities(&lp, &[0.2, 0.2]);
+        assert!(p[0] <= 0.25, "{p:?}");
+        // and extraction with either polish setting yields a feasible certificate here
+        let c = extract_with(&lp, &[0.2, 0.2], &[0.0, 0.0], 24, false).unwrap();
+        assert!(c.check(&lp, &GapBound::Absolute(q(1))).is_ok());
     }
 }
