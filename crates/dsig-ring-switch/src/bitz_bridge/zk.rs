@@ -106,7 +106,7 @@ pub struct ZkBitzProof {
 impl ZkBitzProof {
     pub fn byte_len(&self) -> usize {
         32 * (self.hat.len() + self.correction.len())
-            + 32
+            + dsig_field::keccak::DIGEST_BYTES
             + self.hat_gkr.byte_len()
             + self.correction_gkr.byte_len()
             + self.leaf.byte_len()
@@ -135,7 +135,7 @@ pub struct ZkLayout {
 
 impl ZkLayout {
     pub fn new(params: &BitzParams) -> Result<Self, ZkBitzError> {
-        let shape = LeafShape::new(params);
+        let shape = LeafShape::new(params).map_err(|_| ZkBitzError::Params)?;
         let hat_vars = (K_VARS + params.l2_vars, params.l1_vars + 1);
         let corr_vars = (K_VARS, params.mask_vars());
         let (data_len, mask_len) = (1usize << (shape.data_vars() - 6), 1usize << (shape.mask_vars() - 6));
@@ -239,8 +239,8 @@ fn opening_queries(
     Ok(out)
 }
 
-/// Commit `words` (`2^log_n` packed bits) and prove `bits~(r_p) = v_p` over `Ext5` in zero
-/// knowledge. `rng` must be a cryptographic generator seeded with fresh secret entropy: it draws
+/// Commit `words` (`2^log_n` packed bits) and prove `bits~(r_p) = v_p` over `Ext5` with the
+/// zero-knowledge construction of the module doc (no composed simulator theorem). `rng` must be a cryptographic generator seeded with fresh secret entropy: it draws
 /// every mask, blinding bit and pad. Returns `(v_p, proof)`.
 pub fn commit_and_open_zk(
     params: &BitzParams,
@@ -466,5 +466,34 @@ mod tests {
         let (params, words, r_p) = statement(13, 7);
         let (v_p, proof) = prove_inner(&params, &words, &words, true, &r_p, &mut XofRng::from_seed([8; 32])).unwrap();
         assert!(matches!(verify_opening_zk(&params, &r_p, v_p, &proof), Err(ZkBitzError::Pcs(_))));
+    }
+
+    /// The leaf's final equation is one equation in its four values. Moving `R_a(r_0, r_1)` by
+    /// `delta w_c` and `R_c(r_0, r_1)` by `delta w_a` keeps it (characteristic 2), and the lanes do
+    /// not read them: only the last-layer `R` queries in the one opening reject the pair.
+    #[test]
+    fn tooth_compensated_last_layer_values_are_caught_by_the_opening() {
+        let (params, words, r_p) = statement(13, 9);
+        let (v_p, proof) = commit_and_open_zk(&params, &words, &r_p, &mut XofRng::from_seed([10; 32])).unwrap();
+        // Replay the verifier up to the leaf to read the public weights.
+        let layout = ZkLayout::new(&params).unwrap();
+        let public = Public::new(&params, &r_p);
+        let mut t = BinTranscript::new(ZK_PROTOCOL);
+        t.absorb(b"bitz-zk/layout", &layout.descriptor());
+        bind(&params, &r_p, v_p, &mut t);
+        t.absorb_digest(b"bitz-zk/root", &proof.commitment.root);
+        absorb_integers(&mut t, &proof.hat, &proof.correction);
+        let (hb, hp) = layout.hat_vars;
+        let (hc, _) = bitz_gkr::verify_zk(&hat_outputs(&params, &proof.hat), hb, hp, b"bitz/hat-gkr", &proof.hat_gkr, &mut t).unwrap();
+        let (cb, cp) = layout.corr_vars;
+        let (cc, _) =
+            bitz_gkr::verify_zk(&correction_outputs(&proof.correction), cb, cp, b"bitz/correction-gkr", &proof.correction_gkr, &mut t).unwrap();
+        let claims = zk_leaf::verify_leaf(&params, &public, &hc, &cc, &proof.leaf, &mut t).unwrap();
+        let (wa, wc) = claims.r_weights;
+        let delta = BinExt::ONE + BinExt::ONE.mul_gf64(GF2_64(5));
+        let mut forged = proof.clone();
+        forged.leaf.values[2] += delta * wc;
+        forged.leaf.values[3] += delta * wa;
+        assert!(matches!(verify_opening_zk(&params, &r_p, v_p, &forged), Err(ZkBitzError::Pcs(_))));
     }
 }

@@ -238,60 +238,39 @@
 //! | 20 | `Fp61` WHIR ring switch (HVZK design) | 40960 KiB | 3245 ms | 18.0 ms | 1132 KiB |
 //! | 20 | BitZ bridge (not HVZK) | 640 KiB | 2060 ms | 17.0 ms | 454 KiB |
 //!
-//! **Estimate for a zero-knowledge bridge** (not a measurement of one: none exists). The example
-//! `examples/bench_bitz_zk_components` measures each component at the bridge's shapes and prints
-//! `plain bridge - removed + added`. It removes the two plain GKRs and the two `BinPcs` openings.
-//! It adds the two masked GKRs (§2), the leaf sumcheck of `bitz_bridge::zk_leaf` (§3, modelled by
-//! its shape), and the hiding openings. The masked integer round and the plain bridge's leaf
-//! rounds stay in the plain total, so the estimate overcounts by those rounds (a few KiB, and
-//! their time). Negative differences in time are clamped to zero. Proof sizes are deterministic.
-//! The merged rows below were measured with 16-variable tables. The floor is now 17
-//! (`zk_leaf::MIN_TABLE_VARS`), and they have not been re-measured. Times are from a laptop
-//! with 2 threads and other load, one run each. The subtracted component times vary by up to 2x
-//! between runs, so the time estimates are good to about that factor.
+//! **The composed zero-knowledge bridge, measured** (`bitz_bridge::zk::commit_and_open_zk`, one
+//! shared hiding opening). `examples/bench_bitz_zk_components` and `examples/bench_bitz_vs_whir_seam`
+//! at commit 1f56679, on a 16-thread build box with `-C target-cpu=native`; prove is one run, verify
+//! the median of five. Committed codewords are two `zk_pcs` codewords of `2^(vars + 1 + 2)` symbols.
 //!
-//! The hiding openings come in two layouts:
-//! * **separate** (as the pieces exist today): a `zk_pcs` opening of the mask bank and one
-//!   `zk_bitpcs` opening per bit table. Each table is padded to 18 variables, the least for which
-//!   `zk_bitpcs` has parameters (its pads must fit in the table);
-//! * **merged** (not built): the two lifted bit tables and the mask bank in one `zk_pcs` oracle,
-//!   all queries batched into one opening. The tables then need only the span condition
-//!   (16 variables).
-//!
-//! | log_n | layout | committed codewords | prove | verify | proof |
+//! | log_n | route | committed codewords | prove | verify | proof |
 //! |---|---|---|---|---|---|
-//! | 13 | separate | 7680 KiB | 0.6 s | 108 ms | 1342 KiB |
-//! | 13 | merged | 2560 KiB | 0.3 s | 143 ms | 485 KiB |
-//! | 16 | separate | 7680 KiB | 1.0 s | 125 ms | 1359 KiB |
-//! | 16 | merged | 5120 KiB | 1.0 s | 188 ms | 558 KiB |
-//! | 18 | separate | 10240 KiB | 1.8 s | 167 ms | 1436 KiB |
-//! | 18 | merged | 10240 KiB | 2.0 s | 200 ms | 653 KiB |
+//! | 13 | zero-knowledge BitZ bridge | 5120 KiB | 407 ms | 14.6 ms | 543 KiB |
+//! | 13 | `Fp61` WHIR ring switch (HVZK design) | 2560 KiB | 629 ms | 17.6 ms | 502 KiB |
+//! | 13 | BitZ bridge (not HVZK) | 12 KiB | 121 ms | 6.9 ms | 61 KiB |
+//! | 16 | zero-knowledge BitZ bridge | 5120 KiB | 772 ms | 13.9 ms | 562 KiB |
+//! | 16 | `Fp61` WHIR ring switch (HVZK design) | 4096 KiB | 3327 ms | 18.9 ms | 849 KiB |
+//! | 18 | zero-knowledge BitZ bridge | 10240 KiB | 1750 ms | 17.0 ms | 644 KiB |
+//! | 18 | `Fp61` WHIR ring switch (HVZK design) | 12288 KiB | 3992 ms | 20.8 ms | 993 KiB |
+//! | 20 | zero-knowledge BitZ bridge | 40960 KiB | 3659 ms | 49.5 ms | 834 KiB |
+//! | 20 | `Fp61` WHIR ring switch (HVZK design) | 40960 KiB | 10795 ms | 24.0 ms | 1132 KiB |
+//! | 22 | zero-knowledge BitZ bridge | 163840 KiB | 9302 ms | 79.4 ms | 1065 KiB |
+//! | 22 | `Fp61` WHIR ring switch (HVZK design) | 147456 KiB | 15583 ms | 30.9 ms | 1296 KiB |
+//! | 22 | BitZ bridge (not HVZK) | 2304 KiB | 5136 ms | 30.7 ms | 716 KiB |
 //!
-//! The leaf sumcheck itself (`zk_leaf::tests::leaf_cost`) proves in 62, 129 and 236 ms at 13, 16
-//! and 18, with a 2.1 to 2.4 KB proof. It has 16 to 18 rounds of degree 2 over the mask table's
-//! variables, not over the `2^(log_n + 4)` leaves.
+//! Against the WHIR route (neither has a composed zero-knowledge theorem):
+//! * **Proof size.** 8% larger at 13, then 34%, 35%, 26% and 18% smaller at 16 to 22; the margin
+//!   shrinks with log_n. The one opening is 86 to 90% of the proof.
+//! * **Prover time.** 1.5x to 4.3x faster at every measured size.
+//! * **Verifier time.** Slightly faster up to 18, about 2x and 2.6x slower at 20 and 22. The one
+//!   opening still evaluates three dense weight tables over the whole oracle; keeping the ring
+//!   queries' eq structure would remove most of that.
+//! * **Committed codewords.** About the same: 2x larger at 13, 1.25x at 16, 0.83x at 18, equal at
+//!   20, 1.1x at 22.
 //!
-//! Against the WHIR route:
-//! * **Proof size.** The separate layout is larger than WHIR at every measured size: three
-//!   hiding openings of about 430 KiB each. The merged layout ties at log_n = 13 (485 vs 506 KiB)
-//!   and is smaller from 16 on (558 vs 849 KiB; 653 vs 993 KiB at 18).
-//! * **Committed codewords.** About the same as WHIR's: 2560 vs 2560 KiB at 13, 5120 vs 4096 KiB
-//!   at 16 (larger), 10240 vs 12288 KiB at 18. A `zk_pcs` oracle of `2^vars` symbols commits two
-//!   codewords (the message with its pads, and the mask polynomial), each of
-//!   `2^(vars + 1 + log_inv_rate)` symbols. An earlier version of this table counted one codeword
-//!   of `2^(vars + log_inv_rate)` symbols, a quarter of the real size, and claimed a 4x advantage
-//!   that does not exist.
-//! * **Prover time** is lost at 13 and 16 (0.3 vs 0.2 s, 1.0 vs 0.37 s) and roughly a tie at 18
-//!   (2.0 vs 2.4 s), within the noise of these runs. The masked GKRs cost about twice the plain
-//!   ones and dominate.
-//! * **Verifier time** is lost: 140 to 200 ms against WHIR's 10 to 17 ms. Nearly all of it is
-//!   `zk_pcs::verify` evaluating dense weight tables (work = queries x `2^vars`). The mask bank's
-//!   queries are sparse and the ring queries are eq tensors, so a verifier that keeps their
-//!   structure would avoid most of that work; it is not built.
-//!
-//! So by this estimate a zero-knowledge bridge beats the WHIR route only with the merged opening.
-//! With it, it would win on proof size from log_n = 16; committed size is roughly a tie. The verifier would also need
-//! structured queries before verifier time is competitive.
+//! An earlier version of this section estimated these from components. It reported codewords a
+//! quarter of the real size, and three separate openings (one per bit table and one for the mask
+//! bank) that would make the proof larger than WHIR's at every size (about 1.4 MiB at 13 to 18).
 //!
 //! # Status
 //!
@@ -300,7 +279,7 @@
 //! | masked integer round | [`crate::bitz_bridge::masked_round`] | `bitz_masked_round_abort_distance` |
 //! | char-2 sumcheck mask | `dsig_binfield::zk_sumcheck` | `char2_masked_sumcheck_simulator_bijection`; closed forms against the cube: `maskPoly_cube_sum`, `maskPoly_round` |
 //! | GKR layer masks | [`crate::bitz_gkr::prove_zk`] | `BitzZkGkrCompose.gkr_zk_composition` (all layers, from `BitzZkGkr.layer_mask_bijection` and the sumcheck bijection); the union bound over the per-layer bad events is prose, and the last mask needs the leaf reduction to open `R_d` at a point whose coordinate 1 differs from the leaf point's |
-//! | leaf reduction with blinding cells | `bitz_bridge::zk_leaf` (not yet called by a composed prover) | `BitzZkLeaf.weighted_coordinate_keeps_zero_slice` (one weighted coordinate keeps its zero slice; the Rust test `blinding_and_padding_contents_are_free` is its instantiation at the leaf summand); `BitzZkLeaf.leaf_zk_simulator` (lanes and transcript, at fixed coins, assuming the honest prover `hcons`, with the two `R` values held fixed) |
+//! | leaf reduction with blinding cells | `bitz_bridge::zk_leaf` (called by `bitz_bridge::zk`) | `BitzZkLeaf.weighted_coordinate_keeps_zero_slice` (one weighted coordinate keeps its zero slice; the Rust test `blinding_and_padding_contents_are_free` is its instantiation at the leaf summand); `BitzZkLeaf.leaf_zk_simulator` (lanes and transcript, at fixed coins, assuming the honest prover `hcons`, with the two `R` values held fixed) |
 //! | zero-knowledge BaseFold for `K`-valued oracles (mask oracle) | `dsig_binfield::zk_pcs` | `Dsig.Crypto.ZkBaseFold.basefold_simulator_bijection`, given \[Dia25, Lemma 4.4\] |
 //! | hiding bit-table opening (lane blinding, packed oracle lifted to `K`) | `dsig_binfield::zk_bitpcs` | `Dsig.Crypto.ZkBitPcs.zk_bitpcs_simulator` |
 //! | composed zero-knowledge bridge (one shared hiding opening) | `bitz_bridge::zk::commit_and_open_zk` / `verify_opening_zk` | none: the per-component theorems above are not composed, and the opening's simulator takes \[Dia25, Lemma 4.4\] as a hypothesis |

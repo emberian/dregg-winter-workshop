@@ -94,13 +94,17 @@ pub struct LeafShape {
 }
 
 impl LeafShape {
-    pub fn new(params: &BitzParams) -> Self {
+    /// `Shape` when the data variables do not fit in the mask variables (a split with a large
+    /// `l1` and a small `l2`).
+    pub fn new(params: &BitzParams) -> Result<Self, ZkLeafError> {
         let (log_n, l1, l2, mvars) = (params.log_n, params.l1_vars, params.l2_vars, params.mask_vars());
         let data_pad = MIN_TABLE_VARS.saturating_sub(log_n + 1);
         let mask_pad = MIN_TABLE_VARS.saturating_sub(mvars + 1);
         let n = mvars + mask_pad;
-        assert!(l1 + data_pad <= n, "the data variables fit in the mask variables");
-        Self { log_n, l1, l2, mvars, data_pad, mask_pad, n }
+        if l1 + data_pad > n {
+            return Err(ZkLeafError::Shape);
+        }
+        Ok(Self { log_n, l1, l2, mvars, data_pad, mask_pad, n })
     }
 
     /// Variables of the blinded data table `(i, j, pad, b)`.
@@ -156,6 +160,10 @@ pub struct LeafClaims {
     pub r_c: BinExt,
     /// The sumcheck mask's queries.
     pub mask_queries: MaskQueries,
+    /// The public weights of `R_a(r_0, r_1)` and `R_c(r_0, r_1)` in the final value, up to the
+    /// common factor `(1 + r_b) prod_(j >= 2) (1 + r_j)`: `kappa_a eq(rho_a01, r_01)` and
+    /// `alpha kappa_c eq(rho_c01, r_01)`.
+    pub r_weights: (BinExt, BinExt),
 }
 
 /// Bind the shape and both GKR leaf claims before `alpha`, so the batched claim is fixed by
@@ -304,7 +312,7 @@ pub(super) fn prove_leaf(
     w: &LeafWitness,
     t: &mut BinTranscript,
 ) -> Result<(ZkLeafProof, LeafClaims), ZkLeafError> {
-    let shape = LeafShape::new(params);
+    let shape = LeafShape::new(params)?;
     if !shape_ok(params, &shape, hat, corr)
         || w.data.len() * 64 != 1 << shape.data_vars()
         || w.mask.len() * 64 != 1 << shape.mask_vars()
@@ -326,7 +334,10 @@ pub(super) fn prove_leaf(
     let values = [v_d, v_m, lde_mask_eval(w.r_a, r0, r1), lde_mask_eval(w.r_c, r0, r1)];
     t.absorb_ext(b"bitz-zk-leaf/values", &values);
     let mask_queries = MaskQueries { point: r.clone(), evals: sumcheck.mask_evals.clone() };
-    let claims = LeafClaims { data: (z_d, v_d), mask: (z_m, v_m), r01: (r0, r1), r_a: values[2], r_c: values[3], mask_queries };
+    let (hp, cp) = (split_hat_point(params, &hat.point), split_corr_point(params, &corr.point));
+    let r_weights = (hat.kappa * eq_eval(&hp.i[..2], &r[..2]), alpha * corr.kappa * eq_eval(&cp.t[..2], &r[..2]));
+    let claims =
+        LeafClaims { data: (z_d, v_d), mask: (z_m, v_m), r01: (r0, r1), r_a: values[2], r_c: values[3], mask_queries, r_weights };
     Ok((ZkLeafProof { sumcheck, values }, claims))
 }
 
@@ -339,7 +350,7 @@ pub(super) fn verify_leaf(
     proof: &ZkLeafProof,
     t: &mut BinTranscript,
 ) -> Result<LeafClaims, ZkLeafError> {
-    let shape = LeafShape::new(params);
+    let shape = LeafShape::new(params)?;
     if !shape_ok(params, &shape, hat, corr) {
         return Err(ZkLeafError::Shape);
     }
@@ -363,13 +374,14 @@ pub(super) fn verify_leaf(
     let bw = mle_eval(&fa, &m[..T_VARS]) * mle_eval(&fb, &m[T_VARS..T_VARS + K_VARS]) * mle_eval(&fc, &m[T_VARS + K_VARS..]);
     let wb = correction_weight_eval(params, public, &cp, m);
     let mask = ((rho_c * bw) ^ (alpha * wb)) * tail(x, shape.mvars) * v_m;
-    let lde = ((hat.kappa * eq_eval(&hp.i[..2], &x[..2]) * ra) ^ (alpha * corr.kappa * eq_eval(&cp.t[..2], &x[..2]) * rc)) * tail(x, 2);
+    let r_weights = (hat.kappa * eq_eval(&hp.i[..2], &x[..2]), alpha * corr.kappa * eq_eval(&cp.t[..2], &x[..2]));
+    let lde = ((r_weights.0 * ra) ^ (r_weights.1 * rc)) * tail(x, 2);
     if (BinExt::ONE ^ rb) * (data ^ mask ^ lde) != f_final {
         return Err(ZkLeafError::Final);
     }
     t.absorb_ext(b"bitz-zk-leaf/values", &proof.values);
     let (z_d, z_m) = points(params, &shape, hat, &r);
-    Ok(LeafClaims { data: (z_d, v_d), mask: (z_m, v_m), r01: (r[0], r[1]), r_a: ra, r_c: rc, mask_queries })
+    Ok(LeafClaims { data: (z_d, v_d), mask: (z_m, v_m), r01: (r[0], r[1]), r_a: ra, r_c: rc, mask_queries, r_weights })
 }
 
 #[cfg(test)]
@@ -400,7 +412,7 @@ mod tests {
     /// The masked round, both zero-knowledge GKRs on the real leaves, and the blinded tables.
     fn setup(log_n: usize, seed: u8, flip_data_bit: Option<usize>) -> Setup {
         let params = BitzParams::new(log_n).unwrap();
-        let shape = LeafShape::new(&params);
+        let shape = LeafShape::new(&params).unwrap();
         let mut rng = XofRng::from_seed([seed; 32]);
         let words: Vec<u64> = (0..(1usize << log_n) / 64).map(|_| rng.next_u64()).collect();
         let r_p: Vec<Ext5> = (0..log_n).map(|_| rng.ext5()).collect();
@@ -456,7 +468,7 @@ mod tests {
     fn leaf_roundtrip_and_claims() {
         for log_n in [13, 14] {
             let s = setup(log_n, 3, None);
-            let shape = LeafShape::new(&s.params);
+            let shape = LeafShape::new(&s.params).unwrap();
             let (p, v) = run(&s, |_| ()).unwrap();
             assert_eq!(p, v);
             assert_eq!(v.data.0.len(), shape.data_vars());
@@ -474,7 +486,7 @@ mod tests {
     #[test]
     fn blinding_and_padding_contents_are_free() {
         let mut s = setup(13, 5, None);
-        let shape = LeafShape::new(&s.params);
+        let shape = LeafShape::new(&s.params).unwrap();
         let real = 1usize << (shape.log_n - 6);
         let half = s.data.len() / 2;
         for w in &mut s.data[real..half] {
@@ -516,7 +528,7 @@ mod tests {
         let s = setup(13, 11, None);
         let hp = split_hat_point(&s.params, &s.hat_claim.point);
         let cp = split_corr_point(&s.params, &s.corr_claim.point);
-        let n = LeafShape::new(&s.params).n + 1;
+        let n = LeafShape::new(&s.params).unwrap().n + 1;
         let mut r = vec![BinExt::ONE + BinExt::ONE.mul_gf64(dsig_binfield::GF2_64(2)); n];
         assert!(!coincident(&s.params, &s.hat_claim, &s.corr_claim, &r));
         r[n - 1] = BinExt::ONE;
@@ -536,7 +548,7 @@ mod tests {
     #[test]
     fn tooth_leaf_claims_chosen_after_alpha_are_rejected() {
         let s = setup(13, 15, None);
-        let shape = LeafShape::new(&s.params);
+        let shape = LeafShape::new(&s.params).unwrap();
         let mut tp = s.t.clone();
         let (proof, _) = prove_leaf(&s.params, &s.public, &s.hat_claim, &s.corr_claim, &witness(&s), &mut tp).unwrap();
         // The alpha of a verifier that absorbs only the shape.
@@ -586,7 +598,7 @@ mod tests {
             verify_leaf(&s.params, &s.public, &s.hat_claim, &s.corr_claim, &proof, &mut tv).unwrap();
             println!(
                 "log_n {log_n}: leaf sumcheck {} rounds, {} B, prove {p:?}, verify {:?}",
-                LeafShape::new(&s.params).n + 1,
+                LeafShape::new(&s.params).unwrap().n + 1,
                 proof.byte_len(),
                 t0.elapsed()
             );
