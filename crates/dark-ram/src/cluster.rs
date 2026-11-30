@@ -73,7 +73,16 @@ impl Cluster {
         assert!(self.parties.iter().all(|p| p.ram.t == t0), "parties disagree on the access counter");
         if self.dealer_free {
             let (n_bits, w) = (self.n_bits, self.w);
-            let [a, b, c] = self.run3([(), (), ()], |p, ch, ()| crate::dkg::access_preps(&mut p.ctx, ch, &p.ram.g, t0, count, n_bits, w, kind));
+            let [a, b, c] = self.run3([(), (), ()], |p, ch, ()| {
+                if p.ram.is_poisoned() {
+                    return Err(RamError::Aborted);
+                }
+                let r = crate::dkg::access_preps(&mut p.ctx, ch, &p.ram.g, t0, count, n_bits, w, kind);
+                if r.is_err() {
+                    p.ram.poison_and_abort(&mut p.ctx, ch);
+                }
+                r
+            });
             return Ok([a?, b?, c?]);
         }
         let mut out: [Vec<AccessPrep>; 3] = Default::default();
@@ -148,7 +157,16 @@ impl Cluster {
         let mut preps: [Vec<crate::tensor::TensorPrep>; 3] = Default::default();
         if self.dealer_free {
             let count = idx.len();
-            let [a, b, c] = self.run3([(), (), ()], |p, ch, ()| crate::dkg::tensor_preps(&mut p.ctx, ch, &p.ram.g, t0, count, shape));
+            let [a, b, c] = self.run3([(), (), ()], |p, ch, ()| {
+                if p.ram.is_poisoned() {
+                    return Err(RamError::Aborted);
+                }
+                let r = crate::dkg::tensor_preps(&mut p.ctx, ch, &p.ram.g, t0, count, shape);
+                if r.is_err() {
+                    p.ram.poison_and_abort(&mut p.ctx, ch);
+                }
+                r
+            });
             preps = [a?, b?, c?];
         } else {
             for i in 0..idx.len() {
