@@ -1,0 +1,180 @@
+import Dsig.Emit.DatalogSound
+import Dsig.Horn.Ctl
+import Dsig.Tooth
+
+/-! # CTL certificates through the `datalog` descriptor
+
+`ctlDescriptor_sound`: a satisfying assignment of the `datalog` descriptor of `ctlProgram φ`,
+whose public EDB rows lie in the encoding of the public Kripke structure `M` and whose public
+goal is `satRel φ φ (w)`, means `M, w ⊨ φ`. The witness (which path for `EU`, which successor for
+`EX`, the order of the universal walks) is the private derivation. Like `cfgDescriptor_sound`,
+this is `compileDatalogDescriptor_sound` followed by a semantic lemma; there is no new circuit.
+
+Teeth: each is a weakened program, a structure, a world and a formula that fails there, and a
+derivation of the goal by the weakened program from the honest EDB; the real program has none
+(`ctlProgram_sound`).
+
+* `tooth_ctl_ax_as_ex`: `AX` lowered to one successor pull (as `EX`) accepts `AX p` at a world
+  with a successor where `p` fails.
+* `tooth_ctl_chain_skips`: a universal walk that may start at any edge instead of at `deg`
+  skips the last successor.
+* `tooth_ctl_au_deadlock`: an `AU` step without its first-edge atom accepts `A[p U q]` at a
+  deadlocked world where only `p` holds.
+* `tooth_ctl_prover_edb`: a prover-chosen EDB proves `p` from a forged `lab` fact. -/
+namespace Dsig.Horn.Ctl
+
+open Dsig.Datalog.Positive Dsig.Emit.Datalog Dsig.Ir Dsig.Piop
+
+set_option autoImplicit false
+
+def ctlCircuit (φ : Ctl) (logRows logRange : Nat) : DatalogCircuit :=
+  { prog := ctlProgram φ, vars := 4, slots := 3, logRows := logRows, logRange := logRange }
+
+/-- **Soundness of a CTL certificate.** -/
+theorem ctlDescriptor_sound (M : Kripke) (φ : Ctl) (logRows logRange : Nat)
+    (hwf : (ctlCircuit φ logRows logRange).wf = true) (pub w : TableAssignment)
+    (h : Sat (compileDatalogDescriptor (ctlCircuit φ logRows logRange)) pub w)
+    (hedb : ∀ f ∈ edbFacts (ctlCircuit φ logRows logRange) pub, f ∈ kripkeEdb M) (world : Nat)
+    (hgoal : goalFact (ctlCircuit φ logRows logRange) pub = goalOf φ world) :
+    Holds M φ world := by
+  have hd := Dsig.Emit.Datalog.Sound.compileDatalogDescriptor_sound _ hwf pub w h
+  rw [hgoal] at hd
+  exact ctlProgram_sound M φ hedb hd
+
+/-- `E[p U q] ∧ AX p ∨ A[p U q]`: every operator has a rule, and the descriptor is well formed. -/
+example : (ctlCircuit (.or (.and (.eu (.prop 0) (.prop 1)) (.ax (.nprop 1)))
+    (.au (.prop 0) (.prop 1))) 6 6).wf = true := by decide
+
+/-! ## Teeth -/
+
+/-- World `0` has successors `1` and `2`; `p = 0` holds at `1` only. -/
+def fork : Kripke :=
+  { worlds := 3, props := 1, succs := fun w => if w = 0 then [1, 2] else [],
+    label := fun w _ => w = 1 }
+
+def axP : Ctl := .ax (.prop 0)
+
+theorem fork_not_axP : ¬ Holds fork axP 0 := by
+  intro h
+  cases h with
+  | ax hall =>
+    have := hall 2 (by decide)
+    cases this with
+    | prop hl => exact absurd hl (by decide)
+
+theorem fork_axP_underivable : ¬ Derives (ctlProgram axP) (kripkeEdb fork) (goalOf axP 0) :=
+  fun h => fork_not_axP (ctlProgram_sound fork axP (fun _ hf => hf) h)
+
+/-- `AX p` as `EX p`: `S(w) :- edge(w, k, k1, u), P(u)`. -/
+def axAsEx : Program :=
+  ⟨4, [⟨⟨satRel axP (.prop 0), [.var 0]⟩, [⟨labRel, [.var 0, .const 0]⟩]⟩,
+       ⟨⟨satRel axP axP, [.var 0]⟩,
+         [⟨edgeRel, [.var 0, .var 1, .var 2, .var 3]⟩, ⟨satRel axP (.prop 0), [.var 3]⟩]⟩]⟩
+
+#tooth tooth_ctl_ax_as_ex :
+    Derives axAsEx (kripkeEdb fork) (goalOf axP 0) ∧
+      ¬ Derives (ctlProgram axP) (kripkeEdb fork) (goalOf axP 0) := by
+  refine ⟨?_, fork_axP_underivable⟩
+  have p1 : Derives axAsEx (kripkeEdb fork) (satRel axP (.prop 0), [1, 0, 0, 0]) :=
+    Derives.fire (r := axAsEx.rules[0]) (fun _ => 1) (by decide) (fun a ha => by
+      simp only [axAsEx, List.getElem_cons_zero, List.mem_singleton] at ha
+      subst ha; exact Derives.edb (by decide))
+  exact Derives.fire (r := axAsEx.rules[1]) (fun i => [0, 0, 1, 1].getD i 0) (by decide)
+    (fun a ha => by
+      simp only [axAsEx, List.getElem_cons_succ, List.getElem_cons_zero, List.mem_cons,
+        List.not_mem_nil, or_false] at ha
+      rcases ha with rfl | rfl
+      · exact Derives.edb (by decide)
+      · exact p1)
+
+/-- A universal walk that may start at any edge: `C(w, k1) :- edge(w, k, k1, u)` replaces
+`C(w, d) :- deg(w, d)`. -/
+def chainSkips : Program :=
+  let ch := chainRel axP axP
+  ⟨4, [⟨⟨satRel axP (.prop 0), [.var 0]⟩, [⟨labRel, [.var 0, .const 0]⟩]⟩,
+       ⟨⟨satRel axP axP, [.var 0]⟩, [⟨ch, [.var 0, .const 0]⟩]⟩,
+       ⟨⟨ch, [.var 0, .var 2]⟩, [⟨edgeRel, [.var 0, .var 1, .var 2, .var 3]⟩]⟩,
+       ⟨⟨ch, [.var 0, .var 1]⟩,
+         [⟨edgeRel, [.var 0, .var 1, .var 2, .var 3]⟩, ⟨satRel axP (.prop 0), [.var 3]⟩,
+          ⟨ch, [.var 0, .var 2]⟩]⟩]⟩
+
+#tooth tooth_ctl_chain_skips :
+    Derives chainSkips (kripkeEdb fork) (goalOf axP 0) ∧
+      ¬ Derives (ctlProgram axP) (kripkeEdb fork) (goalOf axP 0) := by
+  refine ⟨?_, fork_axP_underivable⟩
+  have p1 : Derives chainSkips (kripkeEdb fork) (satRel axP (.prop 0), [1, 0, 0, 0]) :=
+    Derives.fire (r := chainSkips.rules[0]) (fun _ => 1) (by decide) (fun a ha => by
+      simp only [chainSkips, List.getElem_cons_zero, List.mem_singleton] at ha
+      subst ha; exact Derives.edb (by decide))
+  -- `C(0, 1)` from the edge `edge(0, 0, 1, 1)`: claims every successor from index 1 on
+  have c1 : Derives chainSkips (kripkeEdb fork) (chainRel axP axP, [0, 1, 0, 0]) :=
+    Derives.fire (r := chainSkips.rules[2]) (fun i => [0, 0, 1, 1].getD i 0) (by decide)
+      (fun a ha => by
+        simp only [chainSkips, List.getElem_cons_succ, List.getElem_cons_zero,
+          List.mem_singleton] at ha
+        subst ha; exact Derives.edb (by decide))
+  have c0 : Derives chainSkips (kripkeEdb fork) (chainRel axP axP, [0, 0, 0, 0]) :=
+    Derives.fire (r := chainSkips.rules[3]) (fun i => [0, 0, 1, 1].getD i 0) (by decide)
+      (fun a ha => by
+        simp only [chainSkips, List.getElem_cons_succ, List.getElem_cons_zero, List.mem_cons,
+          List.not_mem_nil, or_false] at ha
+        rcases ha with rfl | rfl | rfl
+        · exact Derives.edb (by decide)
+        · exact p1
+        · exact c1)
+  exact Derives.fire (r := chainSkips.rules[1]) (fun _ => 0) (by decide) (fun a ha => by
+    simp only [chainSkips, List.getElem_cons_succ, List.getElem_cons_zero,
+      List.mem_singleton] at ha
+    subst ha; exact c0)
+
+/-- One deadlocked world where `p = 0` holds and `q = 1` does not. -/
+def stuck : Kripke := { worlds := 1, props := 2, succs := fun _ => [], label := fun _ p => p = 0 }
+
+def auPQ : Ctl := .au (.prop 0) (.prop 1)
+
+theorem stuck_not_auPQ : ¬ Holds stuck auPQ 0 := by
+  intro h
+  cases h with
+  | auNow hq => cases hq with | prop hl => exact absurd hl (by decide)
+  | auStep _ hne _ => exact hne rfl
+
+/-- The `AU` step without `edge(w, 0, k1, u)`: `S(w) :- P(w), C(w, 0)`. -/
+def auNoEdge : Program :=
+  let ch := chainRel auPQ auPQ
+  ⟨4, [⟨⟨satRel auPQ (.prop 0), [.var 0]⟩, [⟨labRel, [.var 0, .const 0]⟩]⟩,
+       ⟨⟨satRel auPQ auPQ, [.var 0]⟩, [⟨satRel auPQ (.prop 0), [.var 0]⟩, ⟨ch, [.var 0, .const 0]⟩]⟩,
+       ⟨⟨ch, [.var 0, .var 1]⟩, [⟨degRel, [.var 0, .var 1]⟩]⟩]⟩
+
+#tooth tooth_ctl_au_deadlock :
+    Derives auNoEdge (kripkeEdb stuck) (goalOf auPQ 0) ∧
+      ¬ Derives (ctlProgram auPQ) (kripkeEdb stuck) (goalOf auPQ 0) := by
+  refine ⟨?_, fun h => stuck_not_auPQ (ctlProgram_sound stuck auPQ (fun _ hf => hf) h)⟩
+  have p0 : Derives auNoEdge (kripkeEdb stuck) (satRel auPQ (.prop 0), [0, 0, 0, 0]) :=
+    Derives.fire (r := auNoEdge.rules[0]) (fun _ => 0) (by decide) (fun a ha => by
+      simp only [auNoEdge, List.getElem_cons_zero, List.mem_singleton] at ha
+      subst ha; exact Derives.edb (by decide))
+  have c0 : Derives auNoEdge (kripkeEdb stuck) (chainRel auPQ auPQ, [0, 0, 0, 0]) :=
+    Derives.fire (r := auNoEdge.rules[2]) (fun _ => 0) (by decide) (fun a ha => by
+      simp only [auNoEdge, List.getElem_cons_succ, List.getElem_cons_zero,
+        List.mem_singleton] at ha
+      subst ha; exact Derives.edb (by decide))
+  exact Derives.fire (r := auNoEdge.rules[1]) (fun _ => 0) (by decide) (fun a ha => by
+    simp only [auNoEdge, List.getElem_cons_succ, List.getElem_cons_zero, List.mem_cons,
+      List.not_mem_nil, or_false] at ha
+    rcases ha with rfl | rfl
+    · exact p0
+    · exact c0)
+
+/-- With a prover-chosen EDB, `lab(2, 0)` proves `p` at world `2` of `fork`, where it fails. -/
+#tooth tooth_ctl_prover_edb :
+    Derives (ctlProgram (.prop 0)) [(labRel, [2, 0, 0, 0])] (goalOf (.prop 0) 2) ∧
+      ¬ Holds fork (.prop 0) 2 := by
+  refine ⟨Derives.fire (r := (ctlProgram (.prop 0)).rules[0]) (fun _ => 2) (by decide)
+    (fun a ha => by
+      simp only [ctlProgram, subs, nodeRules, List.flatMap_cons, List.flatMap_nil,
+        List.append_nil, List.getElem_cons_zero, List.mem_singleton] at ha
+      subst ha; exact Derives.edb List.mem_cons_self), ?_⟩
+  intro h
+  cases h with | prop hl => exact absurd hl (by decide)
+
+end Dsig.Horn.Ctl
