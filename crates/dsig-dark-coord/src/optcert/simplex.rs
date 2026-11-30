@@ -29,6 +29,7 @@ pub const REFACTOR_EVERY: usize = 64;
 pub const BLAND_AFTER_PER_VAR: usize = 4;
 const PRIMAL_TOL: f64 = 1e-9;
 const PIVOT_TOL: f64 = 1e-9;
+const DUAL_TOL: f64 = 1e-9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -164,11 +165,34 @@ fn invert(cols: &[Vec<(usize, f64)>], basic: &[usize], m: usize) -> Option<Vec<f
 /// Solve `lp` by the bounded dual simplex from `warm` (or the slack basis), at most `cap` pivots,
 /// and make the final basis exact.
 pub fn solve(lp: &Lp, warm: Option<&Basis>, cap: usize) -> Result<SimplexResult, SimplexError> {
-    let (basis, pivots, slack_hi) = pivot(lp, warm, cap)?;
-    let (certificate, cert_bits, lifting_steps) = exact_vertex(lp, &basis, &slack_hi)?;
-    certificate.check(lp, &GapBound::Absolute(Q::zero())).map_err(SimplexError::NotExactlyOptimal)?;
-    Ok(SimplexResult { basis, pivots, certificate, cert_bits, lifting_steps })
+    // Float pivoting, then the exact step. The exact reduced costs can disagree in sign with
+    // float ones that were within tolerance of zero; the exact step then moves those nonbasics
+    // to the bound their exact reduced cost points to, and if that leaves the basic solution
+    // out of its box, float pivoting resumes from the corrected basis. A few rounds suffice in
+    // practice; the last refusal is returned, never a partial answer.
+    let mut start = warm.cloned();
+    let mut pivots = 0;
+    let mut last = None;
+    for _ in 0..EXACT_ROUNDS {
+        let (basis, p, slack_hi) = pivot(lp, start.as_ref(), cap.saturating_sub(pivots))?;
+        pivots += p;
+        let (certificate, corrected, cert_bits, lifting_steps) = exact_vertex(lp, &basis, &slack_hi)?;
+        match certificate.check(lp, &GapBound::Absolute(Q::zero())) {
+            Ok(_) => return Ok(SimplexResult { basis: corrected, pivots, certificate, cert_bits, lifting_steps }),
+            Err(e) => {
+                if corrected == basis {
+                    return Err(SimplexError::NotExactlyOptimal(e));
+                }
+                last = Some(e);
+                start = Some(corrected);
+            }
+        }
+    }
+    Err(SimplexError::NotExactlyOptimal(last.expect("at least one round")))
 }
+
+/// Rounds of float pivoting followed by an exact correction before [`solve`] gives up.
+pub const EXACT_ROUNDS: usize = 4;
 
 /// The float pivoting phase alone: the basis the dual simplex stops at and its pivot count.
 /// Its optimality is a floating-point belief until [`solve`] makes it exact.
@@ -211,7 +235,17 @@ fn pivot(lp: &Lp, warm: Option<&Basis>, cap: usize) -> Result<(Basis, usize, Vec
             match basis.status[j] {
                 Status::Basic => {}
                 _ => {
-                    let st = if fixed(j) || d[j] >= 0.0 { Status::AtLo } else { Status::AtHi };
+                    // move only on a reduced cost clearly of the other sign: flipping on ±1e-17
+                    // noise moves x_N every iteration and can cycle forever
+                    let st = if fixed(j) {
+                        Status::AtLo
+                    } else if d[j] < -DUAL_TOL {
+                        Status::AtHi
+                    } else if d[j] > DUAL_TOL {
+                        Status::AtLo
+                    } else {
+                        basis.status[j]
+                    };
                     basis.status[j] = st;
                     xn[j] = if st == Status::AtLo { s.lo[j] } else { s.hi[j] };
                 }
@@ -304,8 +338,9 @@ fn pivot(lp: &Lp, warm: Option<&Basis>, cap: usize) -> Result<(Basis, usize, Vec
     Ok((basis, pivots, slack_hi))
 }
 
-/// The exact vertex and duals of `basis`.
-fn exact_vertex(lp: &Lp, basis: &Basis, slack_hi: &[Q]) -> Result<(LpCertificate, u64, usize), SimplexError> {
+/// The exact duals of `basis`, the nonbasic bounds their exact reduced costs point to, and the
+/// exact vertex with the nonbasics there. Returns the certificate and the corrected basis.
+fn exact_vertex(lp: &Lp, basis: &Basis, slack_hi: &[Q]) -> Result<(LpCertificate, Basis, u64, usize), SimplexError> {
     let (n, m) = (lp.vars(), lp.rows.len());
     let scales = lp.row_scales();
     let sq: Vec<Q> = scales.iter().map(|s| Q::from_integer(s.clone())).collect();
@@ -320,33 +355,48 @@ fn exact_vertex(lp: &Lp, basis: &Basis, slack_hi: &[Q]) -> Result<(LpCertificate
     let lo = |j: usize| if j < n { lp.lo[j].clone() } else { Q::zero() };
     let hi = |j: usize| if j < n { lp.hi[j].clone() } else { slack_hi[j - n].clone() };
     let cost = |j: usize| if j < n { lp.c[j].clone() } else { Q::zero() };
-    let mut xfull: Vec<Q> = (0..n + m)
-        .map(|j| match basis.status[j] {
-            Status::AtHi => hi(j),
-            _ => lo(j),
-        })
-        .collect();
-    let mut rhs: Vec<Q> = lp.rows.iter().zip(&sq).map(|(r, s)| &r.rhs * s).collect();
-    for j in 0..n + m {
-        if basis.status[j] != Status::Basic && !xfull[j].is_zero() {
-            for (i, v) in &cols[j] {
-                rhs[*i] -= Q::from_integer(v.clone()) * &xfull[j];
-            }
-        }
-    }
     let mut bmat = vec![vec![BigInt::zero(); m]; m];
     for (k, &j) in basis.basic.iter().enumerate() {
         for (i, v) in &cols[j] {
             bmat[*i][k] = v.clone();
         }
     }
+    // duals first: Bᵀπ̃ = c_B, then the exact reduced costs d_j = c_j − π̃ᵀ(scaled column j)
+    let bt: Vec<Vec<BigInt>> = (0..m).map(|k| (0..m).map(|i| bmat[i][k].clone()).collect()).collect();
+    let cb: Vec<Q> = basis.basic.iter().map(|&j| cost(j)).collect();
+    let (pit, st2) = exact::solve(&bt, &cb).ok_or(SimplexError::SingularExact)?;
+    let mut corrected = basis.clone();
+    for j in 0..n + m {
+        if basis.status[j] == Status::Basic {
+            continue;
+        }
+        let d = cols[j].iter().fold(cost(j), |acc, (i, v)| acc - &pit[*i] * Q::from_integer(v.clone()));
+        corrected.status[j] = if lo(j) == hi(j) || d.is_positive() {
+            Status::AtLo
+        } else if d.is_negative() {
+            Status::AtHi
+        } else {
+            basis.status[j]
+        };
+    }
+    let mut xfull: Vec<Q> = (0..n + m)
+        .map(|j| match corrected.status[j] {
+            Status::AtHi => hi(j),
+            _ => lo(j),
+        })
+        .collect();
+    let mut rhs: Vec<Q> = lp.rows.iter().zip(&sq).map(|(r, s)| &r.rhs * s).collect();
+    for j in 0..n + m {
+        if corrected.status[j] != Status::Basic && !xfull[j].is_zero() {
+            for (i, v) in &cols[j] {
+                rhs[*i] -= Q::from_integer(v.clone()) * &xfull[j];
+            }
+        }
+    }
     let (xb, st1) = exact::solve(&bmat, &rhs).ok_or(SimplexError::SingularExact)?;
     for (k, &j) in basis.basic.iter().enumerate() {
         xfull[j] = xb[k].clone();
     }
-    let bt: Vec<Vec<BigInt>> = (0..m).map(|k| (0..m).map(|i| bmat[i][k].clone()).collect()).collect();
-    let cb: Vec<Q> = basis.basic.iter().map(|&j| cost(j)).collect();
-    let (pit, st2) = exact::solve(&bt, &cb).ok_or(SimplexError::SingularExact)?;
     // π for the unscaled rows is π̃ · scale; the certificate's y is −π, clipped to the sign the
     // row allows (a slack at its implied upper bound would ask for y < 0; the box absorbs the
     // clip and the exact gap check reports what it costs)
@@ -361,7 +411,7 @@ fn exact_vertex(lp: &Lp, basis: &Basis, slack_hi: &[Q]) -> Result<(LpCertificate
         .collect();
     let cert = LpCertificate { x: xfull[..n].to_vec(), y };
     let bits = st1.max_bits.max(st2.max_bits);
-    Ok((cert, bits, st1.lifting_steps + st2.lifting_steps))
+    Ok((cert, corrected, bits, st1.lifting_steps + st2.lifting_steps))
 }
 
 #[cfg(test)]
