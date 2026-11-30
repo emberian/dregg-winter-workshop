@@ -17,7 +17,11 @@ every type instance and under every valuation.
 
 `linked_bool`: when the verified link check succeeds and every axiom it
 leaves open is one of these (`baseOpenB`, a computation), every export of
-every article holds in the base's model, with no further hypothesis.
+every article holds in the base's model, as a sequent: its own hypotheses
+stay hypotheses, and nothing else is assumed. For a particular article the
+hypotheses of `linked_bool` are computations; `panzk-art --link` runs the
+compiled code of those same functions on the article and reports whether
+they succeed. No kernel-checked certificate of that run is produced.
 -/
 
 namespace PanZk.HolMeta
