@@ -1,8 +1,8 @@
 //! The `dsig-realcrypto` descriptors. Every honest witness is filled by the circuit's own builder
 //! (`Sha256Circuit::trace`/`witness`, `ModmulCircuit::assign`, `Aes128GcmCircuit::trace_with`/
-//! `witness`, `EcdsaCircuit::assign`/`witness`), on the inputs `dsig-realcrypto`'s tests use, and
+//! `witness`, `EcdsaCircuit::assign`/`witness`, `MlDsaCircuit::assign`/`witness`), on the inputs `dsig-realcrypto`'s tests use, and
 //! each mutation is one of the attacks of `tests/sha256_circuit.rs`, `tests/p256_ecdsa_circuit.rs`
-//! and `tests/aes128_gcm_circuit.rs`, built through the same builders (plus a non-boolean bit
+//! `tests/aes128_gcm_circuit.rs` and `tests/mldsa65_circuit.rs`, built through the same builders (plus a non-boolean bit
 //! for SHA-256, which those tests do not have).
 
 use dsig_field::Fp;
@@ -14,6 +14,9 @@ use dsig_realcrypto::hex;
 use dsig_realcrypto::p256_ecdsa::{GX, GY, Modulus, N, P, PublicKey, U256, inv_mod, verify_prehash};
 use dsig_realcrypto::p256_ecdsa_circuit::{Big, Choices, EcdsaCircuit, ModmulAssignment, ModmulCircuit, Pt, point_add};
 use dsig_realcrypto::sha256::{CompressionTrace, H0, K, big_sigma0, big_sigma1, ch, compress_trace, maj, pad, small_sigma0, small_sigma1};
+use dsig_field::keccak::State;
+use dsig_realcrypto::mldsa65::{BETA, GAMMA1, K as MLDSA_K, N as MLDSA_N, OMEGA, format_message, verify_trace};
+use dsig_realcrypto::mldsa65_circuit::{Assignment, Choices as MlDsaChoices, MlDsaCircuit, Statement, candidate_bytes, fips_accepts};
 use dsig_realcrypto::sha256_circuit::{FIN_ROW, Row, Sha256Circuit};
 
 use crate::{Breaks, Case, Cols, Entry, mutate};
@@ -68,6 +71,14 @@ pub fn entries() -> Vec<Entry> {
             true,
             || EcdsaCircuit::get().descriptor(),
             ecdsa_cases,
+        ),
+        e(
+            "mldsa65_verify",
+            "crates/dsig-realcrypto/descriptors/mldsa65_verify.dsig.cbor",
+            include_bytes!("../../dsig-realcrypto/descriptors/mldsa65_verify.dsig.cbor"),
+            true,
+            || MlDsaCircuit::get().descriptor(),
+            mldsa_cases,
         ),
     ]
 }
@@ -384,6 +395,139 @@ fn ecdsa_cases() -> Vec<Case> {
         case("broken_scalar_chain", Breaks::Constraint("linmem:ec_state"), c.witness(&chain)),
         case("lifted_abscissa_bus", Breaks::Constraint("linmem:fin_xc"), c.witness(&lifted)),
         case("wrong_digest", Breaks::Constraint("gate:n3_g0"), c.witness(&wrong_digest)),
+        case("honest", Breaks::Nothing, c.witness(&good)),
+    ]
+}
+
+// ---- mldsa65_verify (`tests/mldsa65_circuit.rs`) ----
+
+/// The statement and honest choices of the first vector of `tests/kat/mldsa65.kat.txt`.
+fn mldsa_instance() -> (Statement, MlDsaChoices) {
+    let line = include_str!("../../dsig-realcrypto/tests/kat/mldsa65.kat.txt")
+        .lines()
+        .find(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .expect("a vector");
+    let f: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(f.len(), 5, "malformed KAT line");
+    let field = |s: &str| if s == "-" { Vec::new() } else { hex(s) };
+    let m_prime = match f[0] {
+        "pure" => format_message(&field(f[2]), &field(f[3])).expect("context length"),
+        "internal" => field(f[2]),
+        m => panic!("unknown mode {m}"),
+    };
+    let pk = field(f[1]);
+    let tr = verify_trace(&pk, &m_prime, &field(f[4])).expect("decodes");
+    let st = Statement::for_message(&pk, &m_prime).expect("public key");
+    assert_eq!(st.mu, tr.mu);
+    (st, MlDsaChoices::honest(&tr))
+}
+
+/// Column parities of a Keccak state.
+fn parities(a: &State) -> [u64; 5] {
+    core::array::from_fn(|x| a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20])
+}
+
+/// Theta offsets `c[x-1] ^ rotl(c[x+1], 1)`.
+fn offsets(c: &[u64; 5]) -> [u64; 5] {
+    core::array::from_fn(|x| c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1))
+}
+
+fn read_state(a: &Assignment, t: usize, prefix: &str) -> State {
+    let kf = a.fill("kf");
+    let mut s: State = [0; 25];
+    for n in 0..1600 {
+        s[n / 64] |= kf.u(&format!("{prefix}{n}"), t) << (n % 64);
+    }
+    s
+}
+
+fn write_row(a: &mut Assignment, t: usize, st: &State, c: &[u64; 5], d: &[u64; 5], o: &State) {
+    let kf = a.fill_mut("kf");
+    for n in 0..1600 {
+        kf.set(&format!("a{n}"), t, (st[n / 64] >> (n % 64)) & 1);
+        kf.set(&format!("o{n}"), t, (o[n / 64] >> (n % 64)) & 1);
+    }
+    for x in 0..5 {
+        for z in 0..64 {
+            kf.set(&format!("cx{x}z{z}"), t, (c[x] >> z) & 1);
+            kf.set(&format!("dx{x}z{z}"), t, (d[x] >> z) & 1);
+        }
+    }
+}
+
+fn mldsa_cases() -> Vec<Case> {
+    let c = MlDsaCircuit::get();
+    let (st, honest) = mldsa_instance();
+    let good = c.assign(&st, &honest);
+    assert!(good.closes && c.violations(&good).is_empty() && good.keccak_holds(), "honest assignment satisfies the descriptor");
+    let assigned = |f: &dyn Fn(&mut MlDsaChoices)| {
+        let mut ch = honest.clone();
+        f(&mut ch);
+        c.witness(&c.assign(&st, &ch))
+    };
+
+    // `z` at `gamma1 - beta`: the exact row is refused only by `m_ex`.
+    let z_bound = assigned(&|ch| ch.z[0][0] = (GAMMA1 - BETA) as i32);
+
+    // Hint weight `omega + 1`.
+    let heavy_hint = assigned(&|ch| {
+        let mut weight: usize = ch.h.iter().map(|p| p.iter().filter(|&&b| b).count()).sum();
+        for (r, j) in (0..MLDSA_K).flat_map(|r| (0..MLDSA_N).map(move |j| (r, j))) {
+            if weight == OMEGA + 1 {
+                break;
+            }
+            if !ch.h[r][j] {
+                ch.h[r][j] = true;
+                weight += 1;
+            }
+        }
+    });
+
+    // Bit 0 of `w1[0][0]` as absorbed by the sponge differs from the one UseHint computed.
+    let mut w1_bit = good.clone();
+    let row = w1_bit.fill("h").u("ka0", 0) as usize;
+    let kin = w1_bit.fill_mut("kin");
+    assert_eq!(kin.u("sx", row), 0, "the first block is absorbed into the zero state");
+    for col in ["blk", "bit"] {
+        let v = kin.u(col, row);
+        kin.set(col, row, 1 - v);
+    }
+
+    // The first candidate byte the FIPS SampleInBall loop rejects is accepted instead.
+    let sib = assigned(&|ch| {
+        let fips = fips_accepts(&candidate_bytes(&ch.kout[7]));
+        let before = |t: usize| fips[..t].iter().filter(|&&a| a).count();
+        let t = (0..fips.len()).find(|&t| !fips[t] && before(t) < 49).expect("a rejected candidate");
+        ch.accepts[t] = true;
+    });
+
+    // A different `c_tilde` claimed as the output of the last absorb: only the Keccak relation
+    // is wrong, and the `kf` tables now carry it.
+    let mut ctilde = honest.clone();
+    ctilde.kout[6][0] ^= 1;
+    let ctilde = c.assign(&st, &ctilde);
+    assert!(ctilde.closes && !ctilde.keccak_holds(), "kout[6] is not Keccak-f of kin[6]");
+
+    // Round 5 of permutation 2 outputs a state with bit 777 flipped and round 6 starts from it,
+    // with consistent theta columns: every bus balances, round-output gates refuse it.
+    let mut round_out = good.clone();
+    let t = 24 * 2 + 5;
+    let mut o = read_state(&round_out, t, "o");
+    o[777 / 64] ^= 1 << (777 % 64);
+    let s_in = read_state(&round_out, t, "a");
+    let cc = parities(&s_in);
+    write_row(&mut round_out, t, &s_in, &cc, &offsets(&cc), &o);
+    let o_next = read_state(&round_out, t + 1, "o");
+    let cn = parities(&o);
+    write_row(&mut round_out, t + 1, &o, &cn, &offsets(&cn), &o_next);
+
+    vec![
+        case("z_at_gamma1_minus_beta", Breaks::Constraint("gate:m_ex"), z_bound),
+        case("hint_weight_omega_plus_one", Breaks::Constraint("gate:h_weight"), heavy_hint),
+        case("flipped_w1_bit", Breaks::Constraint("logup:h_k0"), c.witness(&w1_bit)),
+        case("sample_in_ball_rejected_byte", Breaks::Constraint("gate:st_le"), sib),
+        case("tampered_ctilde", Breaks::Constraint("linmem:kf_wout"), c.witness(&ctilde)),
+        case("flipped_round_output_bit", Breaks::Constraint("gate:kf_out777"), c.witness(&round_out)),
         case("honest", Breaks::Nothing, c.witness(&good)),
     ]
 }
