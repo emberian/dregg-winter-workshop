@@ -109,21 +109,17 @@ impl AccessPrep {
 /// Ideal preprocessing functionality (see the module's security model).
 pub struct TrustedDealer {
     g: AesGgm,
-    state: u64,
+    /// ChaCha20 keyed from the seed: a custodian that sees some of the dealer's words cannot predict the others.
+    rng: rand_chacha::ChaCha20Rng,
 }
 
 impl TrustedDealer {
     pub fn new(seed: u64) -> Self {
-        Self { g: AesGgm::new(), state: seed ^ 0x6a09_e667_f3bc_c908 }
+        Self { g: AesGgm::new(), rng: rand::SeedableRng::seed_from_u64(seed ^ 0x6a09_e667_f3bc_c908) }
     }
 
     fn rnd(&mut self) -> u64 {
-        // splitmix64: the dealer's randomness (an ideal functionality in tests and benchmarks).
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        rand::RngCore::next_u64(&mut self.rng)
     }
 
     fn seed(&mut self) -> [u8; 16] {
@@ -145,7 +141,9 @@ impl TrustedDealer {
         let mut r_sh = [[0u64; 3]; 2];
         let mut b_sh: [[Vec<u64>; 3]; 2] = Default::default();
         for k in 0..2 {
-            let r = self.rnd() & mask;
+            // Shares of r are uniform over Z_{2^64}; the DPF point is r mod 2^n. The opened shift i - r is then
+            // uniform over the ring, so its bits above n do not reveal whether i >= r mod 2^n.
+            let r = self.rnd();
             let beta: Vec<u64> = match kind {
                 AccessKind::Read => vec![],
                 AccessKind::Modify => (0..w).map(|_| self.rnd()).collect(),
@@ -153,7 +151,7 @@ impl TrustedDealer {
             let mut payload = vec![1u64];
             payload.extend_from_slice(&beta);
             let (s0, s1) = (self.seed(), self.seed());
-            let (ka, kb) = dpf::gen(&self.g, n_bits, r, &payload, s0, s1);
+            let (ka, kb) = dpf::gen(&self.g, n_bits, r & mask, &payload, s0, s1);
             keys_a.push(ka);
             keys_b.push(kb);
             r_sh[k] = self.split3(r);
@@ -392,6 +390,10 @@ pub enum RamError {
     CoinMismatch,
     /// A peer's message has the wrong length or encoding.
     Malformed(&'static str),
+    /// A backend ran out of a bounded resource (a tree ORAM's stash) and aborted without losing data.
+    StashOverflow(&'static str),
+    /// The shared state is inconsistent (a block not found, an opened value out of range).
+    Corrupt(&'static str),
     /// This party aborted an earlier operation (its own error or a peer's abort marker); the session is over.
     Aborted,
     /// A peer's replica sketch opening does not match the commitment it sent as itself.

@@ -81,19 +81,15 @@ pub struct TensorPrep {
 /// Ideal preprocessing for tensor reads.
 pub struct TensorDealer {
     g: AesGgm,
-    state: u64,
+    rng: rand_chacha::ChaCha20Rng,
 }
 
 impl TensorDealer {
     pub fn new(seed: u64) -> Self {
-        Self { g: AesGgm::new(), state: seed ^ 0x3c6e_f372_fe94_f82b }
+        Self { g: AesGgm::new(), rng: rand::SeedableRng::seed_from_u64(seed ^ 0x3c6e_f372_fe94_f82b) }
     }
     fn rnd(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        rand::RngCore::next_u64(&mut self.rng)
     }
     fn seed(&mut self) -> [u8; 16] {
         let (x, y) = (self.rnd(), self.rnd());
@@ -110,11 +106,11 @@ impl TensorDealer {
         let mut kb: Vec<[DpfKey; 2]> = Vec::new();
         let mut rs = [[[0u64; 3]; 2]; 2];
         for rsp in rs.iter_mut() {
-            let rh = self.rnd() & (shape.rows() as u64 - 1);
-            let rl = self.rnd() & (shape.cols() as u64 - 1);
+            // Shares uniform over Z_{2^64}; the DPF points are the residues (see TrustedDealer::deal).
+            let (rh, rl) = (self.rnd(), self.rnd());
             let (s0, s1, s2, s3) = (self.seed(), self.seed(), self.seed(), self.seed());
-            let (ra, rb) = dpf::gen(&self.g, shape.r_bits, rh, &[1], s0, s1);
-            let (ca, cb) = dpf::gen(&self.g, shape.c_bits, rl, &[1], s2, s3);
+            let (ra, rb) = dpf::gen(&self.g, shape.r_bits, rh & (shape.rows() as u64 - 1), &[1], s0, s1);
+            let (ca, cb) = dpf::gen(&self.g, shape.c_bits, rl & (shape.cols() as u64 - 1), &[1], s2, s3);
             ka.push([ra, ca]);
             kb.push([rb, cb]);
             rsp[0] = self.split3(rh);

@@ -314,7 +314,15 @@ pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties:
         .collect::<Result<_, RamError>>()?;
     // Arithmetic shares of the bits of r: my bit - 2 [a_i b_i].
     let rbit = |k: usize, i: usize| -> u64 { ((bits[k] >> i) & 1).wrapping_sub(prod[k * n_bits + i].wrapping_mul(2)) };
-    let r_share: Vec<u64> = (0..count).map(|k| (0..n_bits).fold(0u64, |acc, i| acc.wrapping_add(rbit(k, i) << i))).collect();
+    // Each of A and B adds a private uniform multiple of 2^n, so the shares (and every opened i - r) are uniform over
+    // Z_{2^64} while r mod 2^n, the DPF point, is unchanged.
+    let r_share: Vec<u64> = (0..count)
+        .map(|k| {
+            let low = (0..n_bits).fold(0u64, |acc, i| acc.wrapping_add(rbit(k, i) << i));
+            let high = if n_bits >= 64 { 0 } else { own.word() << n_bits };
+            low.wrapping_add(high)
+        })
+        .collect();
 
     // Levels.
     let mut seeds: Vec<Vec<[u8; 16]>> = roots.iter().map(|r| vec![*r]).collect();
@@ -667,8 +675,8 @@ mod tests {
             let (sa, sb) = (&out[parties[0]], &out[parties[1]]);
             assert!(out[parties[2]].is_empty());
             for k in 0..3 {
-                let r = sa[k].r_share.wrapping_add(sb[k].r_share);
-                assert!(r >> n_bits == 0, "point outside the domain");
+                // Shares are uniform over the ring; the point is their sum mod 2^n.
+                let r = sa[k].r_share.wrapping_add(sb[k].r_share) & ((1u64 << n_bits) - 1);
                 let mut payload = vec![1u64];
                 payload.extend((0..l - 1).map(|m| sa[k].beta_share[m].wrapping_add(sb[k].beta_share[m])));
                 let (k0, k1) = crate::dpf::gen(&g, n_bits, r, &payload, sa[k].key.root_seed, sb[k].key.root_seed);
