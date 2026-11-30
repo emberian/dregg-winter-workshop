@@ -814,14 +814,16 @@ theorem wiringStmt_accepts_a_chain :
     have h : p = 0 ∨ p = 1 := by omega
     rcases h with rfl | rfl <;> (unfold PermInfoHolds; decide +kernel)
 
-/-- `wiringStmt_sound` applies to `chainStmt`: its extracted witness satisfies the descriptor. -/
+/-- `wiringStmt_sound` applies to `chainStmt`: its extracted witness satisfies the descriptor,
+    chains exactly, and meets the expected digest and the constants. -/
 theorem wiringStmt_sound_on_a_chain :
     Sat (compileWotsMerkleWiringDescriptor 12) (stmtPub chainStmt)
       (stmtWitness chainStmt (fun p _ => p == 1) (fun _ _ => true)) ∧
-    SpongeCopiesCorrect 12 (stmtPub chainStmt) (stmtWitness chainStmt (fun p _ => p == 1) (fun _ _ => true)) :=
+    SpongeCopiesCorrect 12 (stmtPub chainStmt) (stmtWitness chainStmt (fun p _ => p == 1) (fun _ _ => true)) ∧
+    BoundaryBitsCorrect 12 (stmtPub chainStmt) (stmtWitness chainStmt (fun p _ => p == 1) (fun _ _ => true)) :=
   let h := wiringStmt_sound chainStmt 12 (by decide) (by decide) chainInfo _ _
     wiringStmt_accepts_a_chain.1 wiringStmt_accepts_a_chain.2
-  ⟨h.2.2.1, h.2.2.2.2.1⟩
+  ⟨h.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2⟩
 
 theorem permInfoOf_dupCopy : PermInfoOf dupCopyStmt 0 dupCopyInfo := by
   unfold PermInfoOf
