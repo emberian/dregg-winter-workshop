@@ -28,7 +28,8 @@ when `p` is odd. Eve picks one such move; Adam's moves must all satisfy it.
 containing `eveWins(v₀)` gives Eve a positional strategy, valid at every reachable Eve
 position, whose every play satisfies the parity condition (the largest priority seen infinitely
 often is even). The argument: choose at each position the lexicographically least rank in the
-post-fixpoint (`Lex.exists_lex_min`); along a play, once priorities above an odd `q` stop
+post-fixpoint (`Lex.exists_lex_min`); along a play priorities are at most `2d`, so a largest
+recurring one exists (pigeonhole, `exists_max_infOften`); once priorities above an odd `q` stop
 occurring, the prefix of components of priority `≥ q` never increases and strictly decreases at
 each visit to `q` (`Lex.no_lex_descent`). Components need no bound for this. -/
 namespace Dsig.Horn.Parity
@@ -133,9 +134,10 @@ def sV (p : Nat) (δ : Option Nat) (t : Nat) : Nat :=
   | some i => if t < i then cV t else eV d t
   | none => if t < kOf d p then cV t else eV d t
 
-/-- `lt(e_i, c_i)`, and `num` for every head component no other atom binds. Components the
-comparison does not read stay unconstrained: ranks are unbounded naturals, and only the strict
-component needs the table. -/
+/-- `lt(e_i, c_i)`, and `num` for every head component no other atom binds (range restriction
+needs some atom to bind it). So every head component lies below `N` over `gameEdb`: compared ones
+through `lt` or equality with the successor's, the others through `num`. The successor's
+components the comparison does not read are not constrained here. -/
 def cmpAtoms (p : Nat) (δ : Option Nat) : List Atom :=
   match δ with
   | some i => ⟨ltRel, [.var (eV d i), .var (cV i)]⟩ ::

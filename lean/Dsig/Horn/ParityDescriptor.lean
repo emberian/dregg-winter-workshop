@@ -140,7 +140,8 @@ theorem oddLoop_rejected (N : Nat) :
 
 /-- The comparison without strictness at odd priorities: every priority also gets the "equal on
 the compared prefix" disjunct. Nothing else of `parityProgram` changes. -/
-def disjunctsNonstrict (d p : Nat) : List (Option Nat) := (List.range (kOf d p)).map some ++ [none]
+def disjunctsNonstrict (d p : Nat) : List (Option Nat) :=
+  disjuncts d p ++ (if p % 2 = 1 then [none] else [])
 
 theorem oddLoop_edb : gameEdb 1 oddLoop 1 =
     [mk 4 posRel [0, 1, 1], mk 4 moveRel [0, 0, 1, 0], mk 4 degRel [0, 1], mk 4 numRel [0]] := by
@@ -173,9 +174,10 @@ theorem parity_odd_priority_compared_nonstrictly_accepts_losing_loop :
 /-- The real program over the EDB with a forged `lt(0, 0)`: rank 0 then strictly exceeds itself. -/
 theorem parity_forged_lt_fact_accepts_losing_loop :
     GfpDerives (parityProgram 1) (mk 4 ltRel [0, 0] :: gameEdb 1 oddLoop 1) (goalOf 1 0) ∧
-      mk 4 ltRel [0, 0] ∉ gameEdb 1 oddLoop 1 ∧ ¬ EveWins oddLoop 0 := by
+      mk 4 ltRel [0, 0] ∉ gameEdb 1 oddLoop 1 ∧
+      ¬ GfpDerives (parityProgram 1) (gameEdb 1 oddLoop 1) (goalOf 1 0) := by
   refine ⟨⟨fun f => f ∈ mk 4 ltRel [0, 0] :: gameEdb 1 oddLoop 1 ∨ f = winFact 1 0 [0] ∨
-      f = goalOf 1 0, ?_, Or.inr (Or.inr rfl)⟩, by decide, oddLoop_eve_loses⟩
+      f = goalOf 1 0, ?_, Or.inr (Or.inr rfl)⟩, by decide, oddLoop_rejected 1⟩
   rintro f (hf | rfl | rfl)
   · exact Or.inl hf
   · refine Or.inr ⟨eveRule 1 1 (some 0), by decide, fun i => if i = 2 then 1 else 0, by decide, fun a ha => ?_⟩
