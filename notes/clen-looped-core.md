@@ -17,9 +17,10 @@ Scripts: `spikes/clen/clen_cost_model.py` (section 2), `spikes/clen/clen_train.p
 ## 1. Re-injection does not change degree or depth
 
 A quadratic pass `z_{k+1} = q(z_k) + x_inj` has degree `2^k` in the input after `k` passes. Without the `x_inj`
-term it is also `2^k`, and so is any serial stack of `k` quadratic layers. Re-injection keeps the lower-degree
-terms present, much as a residual connection does. It changes neither the degree nor the multiplicative depth;
-in our scheme it costs one ciphertext addition per pass.
+term it is also `2^k`, and so is any serial stack of `k` quadratic layers. The router block is cubic (a square
+gate times a linear expert), so `k` router applications give `3^k`. Re-injection keeps the lower-degree terms
+present, much as a residual connection does. It changes neither the degree nor the multiplicative depth; in our
+scheme it costs one ciphertext addition per pass.
 
 What looping does buy under FHE is weight reuse. Four passes over one core keep a quarter of the distinct
 weights, which means a quarter of the plaintext encodings (public weights) or encrypted weights (secret weights)
@@ -60,9 +61,12 @@ CLEN's pieces:
     - *The stride encoding of 2026/485* (`notes/high-speed-hss-ahmac-and-hybrid-fhe.md` section 1.3). It puts
       the Hadamard product at `X^(S i)` with one ring product, but needs `S >= T` and `S T <= n / 2`, so at most
       16 tokens per ciphertext at `n = 512`.
-- **Depth: the scheme is exact BGV with no plaintext rescale.** It carries two `ct x ct` products at INT8,
-  `K = 5120`. Every further product needs a client refresh (download, decrypt, rescale, re-encrypt, upload) or a
-  scheme with a modulus chain and an approximate rescale, which we do not have.
+- **Magnitude: the scheme is exact BGV with no plaintext rescale.** Its two CRT primes give a plaintext range of
+  `t_0 t_1 / 2 = 2^40.98`. One public INT8 matmul over `K = 1024` adds 17 bits, and a bilinear product adds the
+  two factors' bits. The noise budget allows two `ct x ct` products per encryption. Whenever a value would
+  outgrow either limit, the client must refresh it: download, decrypt, rescale to INT8, re-encrypt, upload.
+  `clen_cost_model.py` tracks bits through every operation of a block and places the refreshes. It finds four to
+  five per block, not one per two products.
 
 ### 2.2 The numbers
 
@@ -75,52 +79,58 @@ A tensor is converted once and stays in slots while it is used:
   That is `E + 2 h_r` conversions.
 - **Dense bilinear mixer:** `zW_1` and `zW_2` go in and the product comes out, `3h` conversions.
 
-With `h_r = 1.5 h` the two mixers convert almost the same number of ciphertexts.
+With `h_r = 1.5 h` the two mixers convert almost the same number of ciphertexts. Every measured primitive is
+for one plaintext prime, and exact CRT runs both, so every device and bus figure is doubled.
 
-| `d` | Weights | Mixer | One block | Elementwise share | Sequential products | Client refreshes | 8 applications + refreshes, per 512 tokens | Per token, 512-token prefill |
+| `d` | Weights | Mixer | Compute (8 applications) | Conversions' share | Refreshes | Refresh transfer | Total per 512 tokens | Per token, 512-token prefill |
 |---:|---|---|---:|---:|---:|---:|---:|---:|
-| 1024 | public | router | 8.5 s | 99.2% | 16 | 7 | 71 s | 138 ms |
-| 1024 | public | dense bilinear | 8.4 s | 99.2% | 8 | 3 | 68 s | 133 ms |
-| 2048 | public | router | 17.0 s | 98.5% | 16 | 7 | 142 s | 278 ms |
-| 2048 | public | dense bilinear | 16.8 s | 98.6% | 8 | 3 | 137 s | 268 ms |
+| 1024 | public | router | 135 s | 97% | 39 | 19 s | 154 s | 302 ms |
+| 1024 | public | dense bilinear | 134 s | 98% | 35 | 16 s | 149 s | 291 ms |
+| 2048 | public | router | 271 s | 97% | 39 | 38 s | 310 s | 605 ms |
+| 2048 | public | dense bilinear | 269 s | 97% | 35 | 31 s | 300 s | 585 ms |
 
-- **Conversion estimate.** These rows use the hoisted estimate, 1.33 ms per R-ciphertext. Unhoisted (2.43 ms)
-  multiplies every row by about 1.8.
-- **Secret weights.** Every weight product is then a `ct x ct` product as well. Depth rises to 40 (router) and 32
-  (dense), with 19 and 15 refreshes. The block time moves by about 5%, because the conversions dominate.
+- **Secret weights.** Every weight product is then a `ct x ct` product. The refresh count does not change,
+  because magnitude, not noise, forces the refreshes. The totals rise by 4%.
 - **Decoding.** One token at a time does not amortise the 512-token ring, so a decoded token costs the whole
-  per-batch column: 68-142 s.
+  per-512-token total: 149-310 s.
+- **Refreshes are round trips.** Thirty-five to thirty-nine per pass means as many network round trips and
+  client decrypt/encrypt steps, neither of which is counted.
 
-Inputs and assumptions:
+Inputs and assumptions (`MEASURED` and `ASSUMED` in the script and the JSON):
 
-- **Measured:** relinearization of one R2 ciphertext, 28.3 ms. Full tensor GEMM at `K = 5120`, 38.8 ms. One
-  download, 57.7 ms. One R2 key inner product, 2.67 ms.
+- **Measured:** relinearization of one R2 ciphertext, 28.3 ms. Full tensor GEMM at `K = 5120`, 38.8 ms. One R2
+  key inner product, 2.67 ms. One download, 57.7 ms. One 4-component upload, 36.6 ms.
 - **Assumed:**
-  - An R-sized key switch costs `1/n` of an R2 relinearization (55 µs). An R key switch still pays fixed
-    `ModUp` / `ModDown` costs, so this is probably low, by up to about 2x.
+  - One conversion costs 1.33 ms per R-ciphertext per plaintext prime: hoisted BSGS, with about `sqrt n` whole
+    key switches priced at `1/n` of an R2 relinearization.
+  - That key-switch price has two reviewers' objections pulling opposite ways. A relinearization switches two
+    secrets with one shared `ModDown`, so it may be high. An R-sized switch pays fixed `ModUp` / `ModDown` work,
+    so it may be low. Read it as within about 2x either way.
   - A `ct x pt` tensor costs half a `ct x ct` tensor and needs no relinearization. It is not built in the RLWE
     datapath.
-  - Two products fit between refreshes. That figure is the INT8 LoRA bound; activation products with a wider
-    range fit fewer.
-  - Client-side decrypt and encrypt (about 0.4 s per refresh on CPU) are not counted.
+  - Fixed-point residual gates take 8 bits.
+  - Client-side work and network latency are not counted.
 
 What the table says, and what it does not:
 
-- **The proposal's accounting is wrong; its order of magnitude is not.**
-  - Its 385 ms/token counts one product per sub-block. The router's gate times the expert output is a second
-    sequential product, so the depth is 16, not 8.
-  - It prices an elementwise product at one relinearization. Here an elementwise product needs packing
-    conversions, about 99% of the time, plus new plaintext primes.
-  - Amortised over a 512-token prefill, the corrected total is 130-280 ms per token at `d = 1024-2048`, in the
-    proposal's range. Single-stream decoding is 68-142 s per token, not 385 ms.
+- **The proposal's accounting is wrong, and its 385 ms/token holds only as a prefill average.**
+  - Its arithmetic, `8 x 30 ms + 16 x 9 ms`, uses the per-batch relinearization time. Read per 512-token
+    batch, it is 0.75 ms/token, and the corrected model is about 400x that.
+  - Read per token, the corrected model gives 290-630 ms over a 512-token prefill at `d = 1024-2048`.
+  - Single-stream decoding gives 149-310 s per token.
+  - The sources of the gap:
+    - the router's gate times the expert output is a second sequential product;
+    - elementwise products need packing conversions (93-98% of compute) and new plaintext primes;
+    - exact BGV needs a refresh four to five times per block;
+    - both plaintext primes run.
 - **The conversions are what to attack.** Under these estimates, any FHE-native student for this encoding
   should avoid elementwise products, or batch them into far fewer conversions. A block whose only
   activation-by-activation product is the contraction the datapath already has does that. The candidate is
   non-causal bilinear attention, `(Q K^T) V`: `Q K^T` is exactly `sum_k q_k(X) k_k(Z)`. Its layout transposes and
   its causal mask are not costed here.
-- **The router costs about the same time as the dense mixer, and twice the depth** (16 against 8, hence 7
-  refreshes against 3). Evaluating every expert removes any sparsity saving, so the router has to win on quality
-  to pay for the depth. Section 3 tests that.
+- **The router costs about the same time as the dense mixer, plus twice the product depth** (16 against 8;
+  39 refreshes against 35). Evaluating every expert removes any sparsity saving, so the router has to win on
+  quality to be worth keeping. Section 3 tests that.
 - **These are estimates on measured primitives, not measurements of CLEN.**
 
 ## 3. Small trained study: looped core vs. unlooped baselines
