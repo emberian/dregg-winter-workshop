@@ -81,7 +81,7 @@ def solinas_lq(w, l, fold):
     makes negative fold entries nonnegative), so the offset quotient needs that over p, doubled."""
     b = 2**w
     m = 2 * fold * 4 * l * (b - 1) ** 2
-    bits = math.ceil(math.log2(2 * m * rep(b, l) // P256 + 2))
+    bits = math.ceil(math.log2(m * rep(b, l) // P256 + 2))
     return math.ceil(bits / w)
 
 
@@ -115,7 +115,9 @@ def ec_columns(variant, w, l, lq):
         bits = FLAGS + 4 * nbits + 4 * (w * lq) + 2 * 6 + 4 * pc * pcb + 2 * lc * lcb
         return {"cols": values + bits, "values": values, "bits": bits, "lookups": 0,
                 "g": g, "carries": pc, "carry_bits": pcb, "fold": fold}
-    # kx, ky (6 bits) and every carry are committed as W-bit limbs; one pull per limb column.
+    # kx, ky (6 bits) and every carry are committed as W-bit limbs, the top limb pulled shifted
+    # so that the carry keeps exactly cb bits (`slotFits` is computed for that width); one pull
+    # per limb column.
     kcols = 2 * (math.ceil(6 / w) - 1)
     carry_cols = 4 * pc * math.ceil(pcb / w) + 2 * lc * math.ceil(lcb / w)
     lookups = 4 * l + 4 * lq + 2 + kcols + carry_cols
@@ -130,17 +132,18 @@ def report():
     rows_cur, rows_ant, pre_rows = 512, 256, 16
     fin_key_cells = 3592 * 2 + 2718 * 2
     # Antipa adds to `fin` (2 rows, counted with bits): the numbers v, w, a0, a1, y_R (20 limbs
-    # and 260 bits each) and three product slots, v u2 = w + qn, v u1 = a + qn (mod n) and R on
-    # the curve, each with a 21-limb quotient and 13 carries of 21 bits. `v != 0` and the signs
-    # are a few more columns, not counted.
-    fin_extra_bits = 5 * (20 + 260) + 3 * (21 + 273 + 13 * 21)
+    # and 260 bits each) and four product slots, v u2 = w + qn, v u1 = a + qn (mod n) and the
+    # two of R's curve check (as `key` has c1, c2), each with a 21-limb quotient and 13 carries
+    # of 21 bits. `v != 0` and the signs are a few more columns, not counted.
+    fin_extra_bits = 5 * (20 + 260) + 4 * (21 + 273 + 13 * 21)
 
     def total(variant, w, l, lq, antipa):
         c = ec_columns(variant, w, l, lq)
         # Antipa: four 128-bit scalars on the bus, ceil(128 / 52) = 3 limbs each, now and next:
         # 24 columns where today has 4 x 5 = 20. The 16-entry table is indexed by the 4 bits that
         # replace the one-hot so sg sq sgq; it is a 16-row table counted with the `ec` row's columns.
-        cols = c["cols"] + (4 if antipa else 0)
+        ul = math.ceil(w * l / 52)
+        cols = c["cols"] + ((8 * math.ceil(128 / 52) - 4 * ul) if antipa else 0)
         rows = rows_ant if antipa else rows_cur
         ec = rows * cols + (pre_rows * cols if antipa else 0)
         # `fin` and `key` (two rows each) are counted at today's bit cost in every variant.
@@ -148,7 +151,9 @@ def report():
         # Range table: an `EmitLogUpPull` is one lookup per source row against its own
         # multiplicity column, so today each range-checked limb column costs 2^w cells. With a
         # pull of many source terms sharing one multiplicity (not in the IR) it is 2^w once.
-        per_pull = 0 if variant == "bits" else c["lookups"] * 2**w
+        # A pull has one source table, so the 16-row Antipa table pays for its own pulls too.
+        tables = 2 if antipa else 1
+        per_pull = 0 if variant == "bits" else tables * c["lookups"] * 2**w
         shared = 0 if variant == "bits" else 2**w
         return {"variant": f"{variant}{'+antipa' if antipa else ''} W={w}", "ec_cols": cols,
                 "ec_rows": rows, "today_ir": ec + fin + per_pull, "shared_mult": ec + fin + shared,
@@ -164,9 +169,10 @@ def report():
         for w in (4, 5, 6, 8, 10, 13, 16):
             l = math.ceil(260 / w)
             cases.append(("lookup", w, l, l + 1, antipa))
-    for w, l in ((4, 64), (8, 32), (16, 16)):
-        lq = solinas_lq(w, l, max(sum(abs(x) for x in r) for r in fold_matrix(w, l)))
-        cases.append(("solinas", w, l, lq, True))
+    for antipa in (False, True):
+        for w, l in ((4, 64), (8, 32), (16, 16)):
+            lq = solinas_lq(w, l, max(sum(abs(x) for x in r) for r in fold_matrix(w, l)))
+            cases.append(("solinas", w, l, lq, antipa))
     for args in cases:
         t = total(*args)
         print(f"{t['variant']:22s} {t['ec_rows']:5d} x {t['ec_cols']:5d}"
