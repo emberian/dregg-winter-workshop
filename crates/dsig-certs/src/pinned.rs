@@ -1,6 +1,6 @@
 //! The Lean-emitted descriptors this crate proves against, each loaded only under its pin.
 //! Regenerate with `lake exe dsig-emit` (`Dsig.Emit.Certs.certEmittedDescriptors`,
-//! `Dsig.Emit.Certs.lpEmittedDescriptors`).
+//! `Dsig.Emit.Certs.lpEmittedDescriptors`, `Dsig.Emit.Datalog.datalogFixtures`).
 
 use dsig_piop::PiopDescriptor;
 
@@ -14,11 +14,21 @@ pub enum Pinned {
     TropicalDualE16V8,
     /// `compileFarkasDescriptor 3 3 10` (`Dsig.Emit.Certs.lpEmittedDescriptors`).
     FarkasR8V3,
+    /// `compileDatalogDescriptor` of `datalog_path.dl` (`Dsig.Emit.Datalog.datalogFixtures`).
+    DatalogPath,
+    /// `compileDatalogDescriptor` of `datalog_rbac.dl` (`Dsig.Emit.Datalog.datalogFixtures`).
+    DatalogRbac,
 }
 
 impl Pinned {
-    pub const ALL: [Pinned; 4] =
-        [Pinned::NfaAbsenceKth20, Pinned::NfaAbsenceAkia, Pinned::TropicalDualE16V8, Pinned::FarkasR8V3];
+    pub const ALL: [Pinned; 6] = [
+        Pinned::NfaAbsenceKth20,
+        Pinned::NfaAbsenceAkia,
+        Pinned::TropicalDualE16V8,
+        Pinned::FarkasR8V3,
+        Pinned::DatalogPath,
+        Pinned::DatalogRbac,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -26,6 +36,8 @@ impl Pinned {
             Pinned::NfaAbsenceAkia => "nfa_absence_akia",
             Pinned::TropicalDualE16V8 => "tropical_dual_e16_v8",
             Pinned::FarkasR8V3 => "farkas_r8_v3",
+            Pinned::DatalogPath => "datalog_path",
+            Pinned::DatalogRbac => "datalog_rbac",
         }
     }
 
@@ -47,6 +59,14 @@ impl Pinned {
             Pinned::FarkasR8V3 => (
                 include_bytes!("../descriptors/farkas_r8_v3.dsig.cbor"),
                 "3b7f2047d30c14d5a9d6586ab4304e44a978e69f31d3076bf06ff43e26106a58",
+            ),
+            Pinned::DatalogPath => (
+                include_bytes!("../descriptors/datalog_path.dsig.cbor"),
+                "7758a8a4ade19ab832c323e7d5800a2efdd6d359ff6453300d1503c574cc99db",
+            ),
+            Pinned::DatalogRbac => (
+                include_bytes!("../descriptors/datalog_rbac.dsig.cbor"),
+                "40fb78ac86eecea7589b16b166179b7489fd4f1e06c1e205444fb800ac1d4910",
             ),
         }
     }
