@@ -715,4 +715,414 @@ theorem before_hyps (hι : FpHom ι) (ha : Admissible d)
 
 end SatPull
 
+/-! ## 7. The LinMem clause of `Sat` -/
+
+section SatLinMem
+
+variable {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F)
+  (d : CanonicalDescriptor) (pub C : TableAssignment)
+
+/-- The verifier's numerator of a LinMem term. -/
+def lmNum (tm : EmitLinMemTerm) : EmitExpr :=
+  if tm.op == "push" then tm.multiplicity else .neg tm.multiplicity
+
+/-- The table a term names (the empty table if none). -/
+def tblOf (name : String) : EmitTable := (findTable d name).getD ⟨"", 0, []⟩
+
+theorem buses_getD_mid (j : Nat) (hj : j < d.linmemBuses.length) :
+    (buses d).getD (d.logupPulls.length + j) [] =
+      d.linmemBuses[j].terms.map (fun tm => ⟨tableIdx d tm.table, lmNum tm, tm.tuple⟩) := by
+  unfold buses
+  rw [List.append_assoc, List.getD_eq_getElem?_getD, List.getElem?_append_right (by simp)]
+  simp only [List.length_map, Nat.add_sub_cancel_left]
+  rw [List.getElem?_append_left (by simpa using hj), List.getElem?_map, List.getElem?_eq_getElem hj]
+  rfl
+
+/-- `Sat`'s signed entries of a LinMem bus's terms, in term order. -/
+def lmEntries (terms : List EmitLinMemTerm) : List (Fp61 × List Fp61) :=
+  terms.flatMap (fun tm => satEntries d pub C (tblOf d tm.table) (lmNum tm) tm.tuple)
+
+theorem embedRows_flatMap {α : Type} (f : α → List (Fp61 × List Fp61)) (l : List α) :
+    embedRows ι (l.flatMap f) = l.flatMap (fun a => embedRows ι (f a)) := by
+  unfold embedRows
+  rw [List.map_flatMap]
+
+theorem flatMap_range_getElem {α β : Type} : ∀ (T : List α) (f : α → List β) (g : Nat → List β),
+    (∀ k (hk : k < T.length), g k = f T[k]) → (List.range T.length).flatMap g = T.flatMap f
+  | [], _, _, _ => rfl
+  | a :: T, f, g, h => by
+    rw [List.length_cons, List.range_succ_eq_map, List.flatMap_cons, List.flatMap_cons,
+      List.flatMap_map, h 0 (by simp)]
+    congr 1
+    exact flatMap_range_getElem T f (fun k => g (k + 1)) (fun k hk => h (k + 1) (by simpa using hk))
+
+/-- **A LinMem bus's rows are its signed entries, embedded.** -/
+theorem lm_rows (hι : FpHom ι) (j : Nat) (hj : j < d.linmemBuses.length)
+    (hres : ∀ tm ∈ d.linmemBuses[j].terms, (findTable d tm.table).isSome) :
+    busRows ι d pub C [] (d.logupPulls.length + j)
+      = embedRows ι (lmEntries d pub C d.linmemBuses[j].terms) := by
+  rw [busRows_eq, buses_getD_mid d j hj, List.length_map, lmEntries, embedRows_flatMap]
+  generalize hT : d.linmemBuses[j].terms = T at hres
+  have hk : ∀ k (hk : k < T.length), termRows ι d pub C [] (d.logupPulls.length + j) k
+      = embedRows ι (satEntries d pub C (tblOf d T[k].table) (lmNum T[k]) T[k].tuple) := by
+    intro k hk
+    have hterm : termAt d (d.logupPulls.length + j, k) = ⟨tableIdx d T[k].table, lmNum T[k], T[k].tuple⟩ := by
+      unfold termAt
+      rw [buses_getD_mid d j hj, hT, List.getD_eq_getElem?_getD, List.getElem?_map,
+        List.getElem?_eq_getElem hk]
+      rfl
+    obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp (hres _ (List.getElem_mem hk))
+    rw [termRows_sat ι d pub C hι _ k (by rw [hterm]) ht, hterm]
+    unfold tblOf; rw [ht]; rfl
+  exact flatMap_range_getElem T _ _ hk
+
+theorem fp61_one_ne_zero : (Fp61.ofNat 1 : Fp61) ≠ Fp61.ofNat 0 := by decide
+
+/-- **On boolean weights, the tuple weight is a count.** -/
+theorem tupleWeightSum_bool (τ : List Fp61) : ∀ rows : List (Fp61 × List Fp61),
+    (∀ r ∈ rows, r.1 = Fp61.ofNat 0 ∨ r.1 = Fp61.ofNat 1) →
+    tupleWeightSum rows τ
+      = Fp61.ofNat (((rows.filter (fun r => r.1 == Fp61.ofNat 1)).map Prod.snd).count τ)
+  | [], _ => rfl
+  | (w, t) :: rows, h => by
+    have ih := tupleWeightSum_bool τ rows (fun r hr => h r (List.mem_cons_of_mem _ hr))
+    show CommRingOps.add _ (tupleWeightSum rows τ) = _
+    rw [ih]
+    rcases h (w, t) List.mem_cons_self with hw | hw <;> simp only at hw <;> subst hw
+    · rw [List.filter_cons_of_neg (by simpa using fp61_one_ne_zero.symm)]
+      have : (if (t == τ) = true then Fp61.ofNat 0 else Fp61.ofNat 0) = CommRingOps.zero := by
+        split <;> rfl
+      rw [this, zero_add]
+    · rw [List.filter_cons_of_pos (by simp), List.map_cons, List.count_cons, Fp61.ofNat_add,
+        add_comm]
+      show CommRingOps.add _ _ = CommRingOps.add _ _
+      congr 1
+      split <;> rfl
+
+theorem collect_eq (hg : ∀ g ∈ d.polyGates, polyGateSat d pub C g = true)
+    (tm : EmitLinMemTerm) {t : EmitTable} (ht : findTable d tm.table = some t)
+    (hu : isUnitNumerator d t tm.multiplicity = true) :
+    linmemTermCollect d pub C tm
+      = some (((satEntries d pub C t tm.multiplicity tm.tuple).filter
+          (fun r => r.1 == Fp61.ofNat 1)).map Prod.snd) := by
+  have hb := unit_entries d pub C hg ht hu tm.tuple
+  unfold linmemTermCollect
+  unfold findTable at ht
+  rw [ht]
+  dsimp only
+  rw [ite_eq_left_of_eq_true _ _ (by
+    unfold satEntries at hb
+    rw [List.all_map] at hb
+    exact eq_true hb)]
+  unfold satEntries
+  rw [List.filter_map, List.map_map]
+  rfl
+
+/-- The tuples a LinMem term collects, read off its entries. -/
+def collOf (tm : EmitLinMemTerm) : List (List Fp61) :=
+  ((satEntries d pub C (tblOf d tm.table) tm.multiplicity tm.tuple).filter
+    (fun r => r.1 == Fp61.ofNat 1)).map Prod.snd
+
+theorem collectOp_eq (want : String) : ∀ terms : List EmitLinMemTerm,
+    (∀ tm ∈ terms, linmemTermCollect d pub C tm = some (collOf d pub C tm)) →
+    collectLinMemOp d pub C want terms
+      = some (terms.flatMap (fun tm => if tm.op == want then collOf d pub C tm else []))
+  | [], _ => rfl
+  | tm :: terms, h => by
+    unfold collectLinMemOp
+    rw [h tm List.mem_cons_self, collectOp_eq want terms (fun t ht => h t (List.mem_cons_of_mem _ ht))]
+    dsimp only
+    rw [List.flatMap_cons]
+    split <;> simp_all
+
+theorem entries_bool (hg : ∀ g ∈ d.polyGates, polyGateSat d pub C g = true)
+    (tm : EmitLinMemTerm) {t : EmitTable} (ht : findTable d tm.table = some t)
+    (hu : isUnitNumerator d t tm.multiplicity = true) :
+    ∀ r ∈ satEntries d pub C (tblOf d tm.table) tm.multiplicity tm.tuple,
+      r.1 = Fp61.ofNat 0 ∨ r.1 = Fp61.ofNat 1 := by
+  have hb := unit_entries d pub C hg ht hu tm.tuple
+  have htb : tblOf d tm.table = t := by unfold tblOf; rw [ht]; rfl
+  rw [htb]
+  intro r hr
+  have := List.all_eq_true.mp hb r hr
+  obtain ⟨w, tu⟩ := r
+  simp only [Bool.or_eq_true, beq_iff_eq] at this
+  exact this
+
+theorem add_left_comm'' (a b c : Fp61) :
+    CommRingOps.add a (CommRingOps.add b c) = CommRingOps.add b (CommRingOps.add a c) := by
+  rw [← add_assoc, add_comm a b, add_assoc]
+
+/-- **A LinMem bus's signed weight is pushes minus pops.** -/
+theorem lmEntries_weight (hg : ∀ g ∈ d.polyGates, polyGateSat d pub C g = true) (τ : List Fp61) :
+    ∀ terms : List EmitLinMemTerm,
+    (∀ tm ∈ terms, (tm.op = "push" ∨ tm.op = "pop") ∧ ∃ t, findTable d tm.table = some t ∧
+      isUnitNumerator d t tm.multiplicity = true) →
+    tupleWeightSum (lmEntries d pub C terms) τ
+      = CommRingOps.sub
+          (Fp61.ofNat ((terms.flatMap (fun tm => if tm.op == "push" then collOf d pub C tm else [])).count τ))
+          (Fp61.ofNat ((terms.flatMap (fun tm => if tm.op == "pop" then collOf d pub C tm else [])).count τ))
+  | [], _ => by
+    show Fp61.ofNat 0 = CommRingOps.sub (Fp61.ofNat 0) (Fp61.ofNat 0)
+    exact (sub_self _).symm
+  | tm :: terms, h => by
+    obtain ⟨hop, t, ht, hu⟩ := h tm List.mem_cons_self
+    have ih := lmEntries_weight hg τ terms (fun x hx => h x (List.mem_cons_of_mem _ hx))
+    have hbool := entries_bool d pub C hg tm ht hu
+    unfold lmEntries at ih ⊢
+    rw [List.flatMap_cons, tupleWeightSum_append, ih, List.flatMap_cons, List.flatMap_cons,
+      List.count_append, List.count_append, Fp61.ofNat_add, Fp61.ofNat_add]
+    rcases hop with hop | hop
+    · have hnp : (tm.op == "pop") = false := by rw [hop]; decide
+      have hp : (tm.op == "push") = true := by rw [hop]; decide
+      rw [show lmNum tm = tm.multiplicity by unfold lmNum; rw [hp]; rfl,
+        tupleWeightSum_bool τ _ hbool, ite_eq_left_of_eq_true _ _ (eq_true hp),
+        ite_eq_right_of_eq_false _ _ (eq_false (by rw [hnp]; decide))]
+      show CommRingOps.add _ (CommRingOps.sub _ _)
+        = CommRingOps.sub (CommRingOps.add _ _) (CommRingOps.add (Fp61.ofNat 0) _)
+      rw [show (Fp61.ofNat 0 : Fp61) = CommRingOps.zero from rfl, zero_add, sub_eq_add_neg,
+        sub_eq_add_neg, add_assoc]
+      rfl
+    · have hnp : (tm.op == "push") = false := by rw [hop]; decide
+      have hp : (tm.op == "pop") = true := by rw [hop]; decide
+      rw [show lmNum tm = .neg tm.multiplicity by unfold lmNum; rw [hnp]; rfl, satEntries_neg,
+        tupleWeightSum_neg, tupleWeightSum_bool τ _ hbool, ite_eq_left_of_eq_true _ _ (eq_true hp),
+        ite_eq_right_of_eq_false _ _ (eq_false (by rw [hnp]; decide))]
+      show CommRingOps.add _ (CommRingOps.sub _ _)
+        = CommRingOps.sub (CommRingOps.add (Fp61.ofNat 0) _) (CommRingOps.add _ _)
+      rw [show (Fp61.ofNat 0 : Fp61) = CommRingOps.zero from rfl, zero_add, sub_eq_add_neg,
+        sub_eq_add_neg, neg_add, add_left_comm'']
+      rfl
+
+theorem length_flatMap_le {α β : Type} (g : α → List β) (B : Nat) : ∀ l : List α,
+    (∀ x ∈ l, (g x).length ≤ B) → (l.flatMap g).length ≤ l.length * B
+  | [], _ => by simp
+  | x :: l, h => by
+    rw [List.flatMap_cons, List.length_append, List.length_cons, Nat.succ_mul]
+    have := length_flatMap_le g B l (fun y hy => h y (List.mem_cons_of_mem _ hy))
+    have := h x List.mem_cons_self
+    omega
+
+theorem fp61_ofNat_inj {a b : Nat} (ha : a < p61) (hb : b < p61) (h : Fp61.ofNat a = Fp61.ofNat b) :
+    a = b := by
+  have := congrArg Fp61.val h
+  simp only [Fp61.ofNat, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb] at this
+  exact this
+
+/-- **A failing LinMem clause, gates holding, is an imbalanced bus.** A tuple pushed and popped
+a different number of times has nonzero weight: both counts are below `64 · 2^24 < p`. -/
+theorem linmem_hyps (hι : FpHom ι) (ha : Admissible d)
+    (hg : ∀ g ∈ d.polyGates, polyGateSat d pub C g = true) (j : Nat) (hj : j < d.linmemBuses.length)
+    (hsat : linmemBusSat d pub C d.linmemBuses[j] = false) :
+    ∃ A, (∀ r ∈ busRows ι d pub C [] (d.logupPulls.length + j), r.2.length = A) ∧
+    ∃ t : List F, t.length = A ∧ tupleW (busRows ι d pub C [] (d.logupPulls.length + j)) t ≠ zero := by
+  obtain ⟨h64, first, rest, hterms, hall⟩ := ha.linmem _ (List.getElem_mem hj)
+  generalize hT : d.linmemBuses[j].terms = T at h64 hterms hall
+  have hres : ∀ tm ∈ T, (findTable d tm.table).isSome := by
+    intro tm htm
+    obtain ⟨_, t, ht, _⟩ := hall tm htm
+    rw [ht]; rfl
+  have hrows := lm_rows ι d pub C hι j hj (by rw [hT]; exact hres)
+  rw [hT] at hrows
+  have hcoll : ∀ tm ∈ T, linmemTermCollect d pub C tm = some (collOf d pub C tm) := by
+    intro tm htm
+    obtain ⟨_, t, ht, _, hu, _, _⟩ := hall tm htm
+    rw [collect_eq d pub C hg tm ht hu]
+    unfold collOf tblOf; rw [ht]; rfl
+  -- the failing count
+  unfold linmemBusSat at hsat
+  rw [hT, collectOp_eq d pub C "push" T hcoll, collectOp_eq d pub C "pop" T hcoll] at hsat
+  have hops : T.all (fun tm => tm.op == "push" || tm.op == "pop") = true :=
+    List.all_eq_true.mpr (fun tm htm => by
+      rcases (hall tm htm).1 with h | h <;> simp [h])
+  rw [hops, Bool.true_and] at hsat
+  dsimp only at hsat
+  obtain ⟨τ, hτ, hne⟩ := List.all_eq_false.mp hsat
+  simp only [decide_eq_true_eq] at hne
+  -- the bounds
+  have hcollB : ∀ tm ∈ T, (collOf d pub C tm).length ≤ 2 ^ 24 := by
+    intro tm htm
+    obtain ⟨_, t, ht, _⟩ := hall tm htm
+    have htb : tblOf d tm.table = t := by unfold tblOf; rw [ht]; rfl
+    have hr := (ha.rows t (List.mem_of_find?_eq_some ht)).2
+    unfold collOf satEntries
+    rw [htb, List.length_map]
+    refine Nat.le_trans (List.length_filter_le _ _) ?_
+    rw [List.length_map, List.length_range, Nat.shiftLeft_eq, Nat.one_mul]
+    exact Nat.pow_le_pow_right (by omega) hr
+  have hB : ∀ want : String,
+      (T.flatMap (fun tm => if tm.op == want then collOf d pub C tm else [])).count τ < p61 := by
+    intro want
+    have h1 := List.count_le_length (a := τ)
+      (l := T.flatMap (fun tm => if tm.op == want then collOf d pub C tm else []))
+    have h2 := length_flatMap_le (fun tm => if tm.op == want then collOf d pub C tm else []) (2 ^ 24) T
+      (fun tm htm => by split <;> simp [hcollB tm htm])
+    have h3 : T.length * 2 ^ 24 < p61 := by
+      have : T.length * 2 ^ 24 ≤ 64 * 2 ^ 24 := Nat.mul_le_mul_right _ h64
+      exact Nat.lt_of_le_of_lt this (by decide)
+    omega
+  have hweight := lmEntries_weight d pub C hg τ T (fun tm htm => by
+    obtain ⟨hop, t, ht, _, hu, _, _⟩ := hall tm htm
+    exact ⟨hop, t, ht, hu⟩)
+  -- the arity: every row's tuple has the first term's arity
+  have hlenE : ∀ e ∈ lmEntries d pub C T, e.2.length = first.tuple.length := by
+    intro e he
+    obtain ⟨tm, htm, he⟩ := List.mem_flatMap.mp he
+    rw [satEntries_len d pub C _ _ _ e he, (hall tm htm).2.choose_spec.2.2.2.2]
+  have hτlen : τ.length = first.tuple.length := by
+    have : ∃ tm ∈ T, τ ∈ collOf d pub C tm := by
+      rcases List.mem_append.mp hτ with h | h <;>
+      · obtain ⟨tm, htm, hx⟩ := List.mem_flatMap.mp h
+        split at hx
+        · exact ⟨tm, htm, hx⟩
+        · cases hx
+    obtain ⟨tm, htm, hx⟩ := this
+    obtain ⟨e, he, rfl⟩ := List.mem_map.mp hx
+    obtain ⟨_, t, _, _, _, _, hl⟩ := hall tm htm
+    rw [satEntries_len d pub C _ _ _ e (List.mem_filter.mp he).1, hl]
+  refine ⟨first.tuple.length, ?_, τ.map ι, by rw [List.length_map, hτlen], ?_⟩
+  · rw [hrows]
+    intro r hr
+    obtain ⟨e, he, rfl⟩ := List.mem_map.mp hr
+    rw [List.length_map]
+    exact hlenE e he
+  · rw [hrows, tupleW_embed ι hι, hweight]
+    intro h0
+    apply hne
+    have h1 := hι.inj _ _ (h0.trans hι.map_zero.symm)
+    exact fp61_ofNat_inj (hB "push") (hB "pop") (eq_of_sub_eq_zero h1)
+
+end SatLinMem
+
+/-! ## 8. `piop_sound` -/
+
+section Main
+
+variable {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F) (P : List F → Nat → List F)
+  (d : CanonicalDescriptor) (pub C : TableAssignment)
+
+/-- The zerocheck error of table `ti`: `(G - 1) + n + n · deg`. -/
+def gateErr (ti : Nat) : Nat :=
+  (gatesOf d ti).length - 1 + (zcTable d ti).logRows + (zcTable d ti).logRows * zcDeg d ti
+
+/-- The rows of bus `bi`: `Σ_terms 2^n`. -/
+def busN (bi : Nat) : Nat :=
+  ((List.range ((buses d).getD bi []).length).map (fun k =>
+    2 ^ (d.tables.getD (termAt d (bi, k)).table ⟨"", 0, []⟩).logRows)).sum
+
+/-- The arity of bus `bi` (its first term's). -/
+def busArity (bi : Nat) : Nat := (termAt d (bi, 0)).tuple.length
+
+/-- The error of bus `bi`: its GKRs' and the LogUp count's. -/
+def busErr (bi : Nat) : Nat :=
+  busGkrErr d bi + (busN d bi * (busArity d bi - 1) + (busN d bi - 1))
+
+/-- **The error numerator of `piop_sound`**: the larger of the worst zerocheck and the worst
+bus. -/
+def piopErr : Nat :=
+  max (((zcTables d).map (gateErr d)).foldr max 0)
+    (((List.range (buses d).length).map (busErr d)).foldr max 0)
+
+theorem busRows_length (deferred : List (Nat × Nat)) (bi : Nat) :
+    (busRows ι d pub C deferred bi).length = busN d bi := by
+  unfold busRows busN
+  rw [List.length_flatMap]
+  congr 1
+  apply List.map_congr_left
+  intro k _
+  simp
+
+theorem arity_eq (deferred : List (Nat × Nat)) (bi : Nat) (A : Nat)
+    (hA : ∀ r ∈ busRows ι d pub C deferred bi, r.2.length = A)
+    (hpos : 0 < ((buses d).getD bi []).length) : A = busArity d bi := by
+  have hmem : (evalF ι (rowEnv ι d pub C deferred (termAt d (bi, 0)).table 0) (termAt d (bi, 0)).num,
+      (termAt d (bi, 0)).tuple.map (evalF ι (rowEnv ι d pub C deferred (termAt d (bi, 0)).table 0)))
+      ∈ busRows ι d pub C deferred bi := by
+    unfold busRows
+    refine List.mem_flatMap.mpr ⟨0, List.mem_range.mpr hpos, List.mem_map.mpr ⟨0, ?_, rfl⟩⟩
+    exact List.mem_range.mpr (Nat.two_pow_pos _)
+  have := hA _ hmem
+  rw [List.length_map] at this
+  exact this.symm
+
+theorem le_foldr_max' {α : Type} (f : α → Nat) {l : List α} {a : α} (h : a ∈ l) (B : Nat)
+    (hB : B ≤ f a) : B ≤ (l.map f).foldr max 0 :=
+  Nat.le_trans hB (le_foldr_max f l a h)
+
+/-- A bus clause with the hypotheses of `verify_bus_sound` is bounded by `piopErr`. -/
+theorem bus_le_piopErr (hι : FpHom ι) (ha : Admissible d) (S : List F) (hS : S.Nodup) (bi : Nat)
+    (hbi : bi < (buses d).length) (hpos : 0 < ((buses d).getD bi []).length) (A : Nat)
+    (hA : ∀ r ∈ busRows ι d pub C [] bi, r.2.length = A)
+    (t : List F) (ht : t.length = A) (hW : tupleW (busRows ι d pub C [] bi) t ≠ zero) :
+    ((tuples S (numChallenges d)).filter (RunGood ι P d pub C [])).length * S.length
+      ≤ piopErr d * S.length ^ numChallenges d := by
+  have h := verify_bus_sound ι P d pub C [] hι.toNodeEmb S hS bi hbi ha.hN
+    (fun _ _ bk _ => ha.termAffine bk) A hA t ht hW
+  rw [busRows_length, arity_eq ι d pub C [] bi A hA hpos] at h
+  refine Nat.le_trans h (Nat.mul_le_mul_right _ ?_)
+  exact Nat.le_trans (le_foldr_max' (busErr d) (List.mem_range.mpr hbi) _ (Nat.le_refl _))
+    (Nat.le_max_right _ _)
+
+theorem buses_length : (buses d).length
+    = d.logupPulls.length + d.linmemBuses.length + d.beforeBounds.length := by
+  simp [buses]; omega
+
+/-- **Soundness of the PIOP verifier against `Sat`.** For a descriptor `validateDescriptor`
+accepts and a ring embedding `ι` of `Fp61` into the challenge field, if the committed tables `C`
+(the extracted witness: `C` on the committed columns, no deferred columns) do not satisfy the
+descriptor, then for any prover `P` the runs of `verify` on `numChallenges d` challenges from
+`S` that accept with every output claim holding on `C` number at most `piopErr d` in `|S|`
+(count form: `· |S| ≤ piopErr d · |S|^numChallenges d`). -/
+theorem piop_sound (hι : FpHom ι) (hval : validateDescriptor d = .ok ()) (S : List F)
+    (hS : S.Nodup) (hnot : ¬ Sat d pub C) :
+    ((tuples S (numChallenges d)).filter (RunGood ι P d pub C [])).length * S.length
+      ≤ piopErr d * S.length ^ numChallenges d := by
+  have ha := admissible_of_validate d hval
+  by_cases hg : ∀ g ∈ d.polyGates, polyGateSat d pub C g = true
+  · -- every gate holds: a bus clause fails
+    have hb : (∃ j, ∃ hj : j < d.logupPulls.length, logupPullSat d pub C d.logupPulls[j] = false) ∨
+        (∃ j, ∃ hj : j < d.linmemBuses.length, linmemBusSat d pub C d.linmemBuses[j] = false) ∨
+        (∃ j, ∃ hj : j < d.beforeBounds.length, beforeBoundSat d pub C d.beforeBounds[j] = false) := by
+      refine Classical.byContradiction (fun hn => hnot ⟨hg, ?_, ?_, ?_⟩)
+      · intro p hp
+        obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hp
+        exact Classical.byContradiction (fun h => hn (Or.inl ⟨j, hj, by simpa using h⟩))
+      · intro b hb
+        obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hb
+        exact Classical.byContradiction (fun h => hn (Or.inr (Or.inl ⟨j, hj, by simpa using h⟩)))
+      · intro bb hbb
+        obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hbb
+        exact Classical.byContradiction (fun h => hn (Or.inr (Or.inr ⟨j, hj, by simpa using h⟩)))
+    rcases hb with ⟨j, hj, hsat⟩ | ⟨j, hj, hsat⟩ | ⟨j, hj, hsat⟩
+    · obtain ⟨hA, t, ht, hW⟩ := logup_hyps ι d pub C hι ha hg j hj hsat
+      exact bus_le_piopErr ι P d pub C hι ha S hS j (by rw [buses_length]; omega)
+        (by rw [buses_getD_left d j hj]; simp) _ hA t ht hW
+    · obtain ⟨A, hA, t, ht, hW⟩ := linmem_hyps ι d pub C hι ha hg j hj hsat
+      obtain ⟨_, first, rest, hterms, _⟩ := ha.linmem _ (List.getElem_mem hj)
+      exact bus_le_piopErr ι P d pub C hι ha S hS _ (by rw [buses_length]; omega)
+        (by rw [buses_getD_mid d j hj, List.length_map, hterms]; simp) A hA t ht hW
+    · obtain ⟨hA, t, ht, hW⟩ := before_hyps ι d pub C hι ha hg j hj hsat
+      exact bus_le_piopErr ι P d pub C hι ha S hS _ (by rw [buses_length]; omega)
+        (by rw [buses_getD_right d j hj]; simp) _ hA t ht hW
+  · -- a gate fails
+    obtain ⟨g, hgm, hgf⟩ : ∃ g ∈ d.polyGates, polyGateSat d pub C g = false := by
+      refine Classical.byContradiction (fun hn => hg (fun g hgm => ?_))
+      exact Classical.byContradiction (fun h => hn ⟨g, hgm, by simpa using h⟩)
+    have h := verify_gate_sound_of_not_polyGateSat ι P d pub C hι S hS g hgm (ha.gates g hgm).1 hgf
+      (ha.hdeg _)
+    refine Nat.le_trans h (Nat.mul_le_mul_right _ ?_)
+    exact Nat.le_trans (le_foldr_max' (gateErr d)
+      (tableIdx_mem_zcTables d g hgm (ha.gates g hgm).1) _ (Nat.le_refl _)) (Nat.le_max_left _ _)
+
+/-- **The knowledge form.** If more than a `piopErr d / |S|` fraction of the runs accept with
+every output claim holding on the committed tables `C`, then `C` satisfies the descriptor. -/
+theorem piop_extract (hι : FpHom ι) (hval : validateDescriptor d = .ok ()) (S : List F)
+    (hS : S.Nodup)
+    (hmany : piopErr d * S.length ^ numChallenges d
+      < ((tuples S (numChallenges d)).filter (RunGood ι P d pub C [])).length * S.length) :
+    Sat d pub C :=
+  Classical.byContradiction (fun h => Nat.not_le.mpr hmany (piop_sound ι P d pub C hι hval S hS h))
+
+end Main
+
 end Dsig.Piop.Verifier
