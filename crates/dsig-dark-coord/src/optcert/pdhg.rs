@@ -692,10 +692,10 @@ mod tests {
     }
 
     #[test]
-    fn pdhg_certifies_half_a_percent_on_the_fifty_bus_step() {
-        let net = DcOpf::generate(BUS50, 0).step();
+    fn pdhg_certificate_brackets_the_exact_optimum_on_the_fifty_bus_step() {
+        let net = DcOpf::generate(BUS50, 1).step();
         let lp = net.lp();
-        let tight = lp.tightened(&q_frac(1, 200), lines_only(&net), &q(0)).unwrap();
+        let tight = lp.tightened(&q_frac(1, 500), lines_only(&net), &q(0)).unwrap();
         let gap = GapBound::Relative(q_frac(1, 200));
         let r = solve(&lp, &tight, &gap, &Options::default(), None).unwrap();
         let v = r.certificate.check(&lp, &gap).unwrap();
