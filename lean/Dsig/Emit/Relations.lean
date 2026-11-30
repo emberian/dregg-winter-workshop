@@ -2621,12 +2621,13 @@ theorem treeAut_pull_row {d : CanonicalDescriptor} {pub : PublicAssign d} {w : W
     (hTgt : d.tables.find? (fun t => t.name == p.target) = some tgt)
     (hSrcLt : (1 <<< src.logRows) < p61)
     (r : Nat) (hr : r < 1 <<< src.logRows)
-    (hActive : evalEmitExpr (evalEmitColAt pub w src r) p.selector = Fp61.ofNat 1) :
+    (hActive : evalEmitExpr (evalEmitColAt pub w src r) p.selector = Fp61.ofNat 1)
+    (hOne : p.extraSources = [] := by rfl) :
     ∃ j < 1 <<< tgt.logRows,
       evalEmitTuple (evalEmitColAt pub w tgt j) p.targetTuple =
         evalEmitTuple (evalEmitColAt pub w src r) p.sourceTuple ∧
       evalEmitExpr (evalEmitColAt pub w tgt j) (.col p.multiplicity) ≠ Fp61.ofNat 0 :=
-  logupPullSat_sound_row hSrc hTgt hSrcLt hSat r hr hActive
+  logupPullSat_sound_row hSrc hTgt hSrcLt hSat r hr hActive hOne
 
 /-- A tuple collected from one `LinMem` term comes from an active row of that term's table. -/
 theorem treeAut_mem_termCollect {d : CanonicalDescriptor} {pub : PublicAssign d}

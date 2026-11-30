@@ -494,7 +494,8 @@ theorem tPull_complete (p : EmitLogUpPull) (tbl : EmitTable) (hsrc : p.source = 
     (hinj : ∀ j, j < 256 → ∀ j', j' < 256 → T j = T j' → j = j')
     (hkey : ∀ i, i < wRows c → key i < 256)
     (hS : ∀ i, i < wRows c →
-      evalEmitTuple (evalEmitColAt (d := wDescriptor c) pub W (wTable c) i) p.sourceTuple = T (key i)) :
+      evalEmitTuple (evalEmitColAt (d := wDescriptor c) pub W (wTable c) i) p.sourceTuple = T (key i))
+    (hOne : p.extraSources = [] := by rfl) :
     logupPullSat (wDescriptor c) pub W p = true := by
   let rawRows : List (List Fp61) := (List.range 256).map T
   have hlen : rawRows.length = 256 := by simp [rawRows]
@@ -503,7 +504,7 @@ theorem tPull_complete (p : EmitLogUpPull) (tbl : EmitTable) (hsrc : p.source = 
   have h256 : 1 <<< tbl.logRows = 256 := by rw [hlog]; rfl
   have hS' : (wDescriptor c).tables.find? (fun t => t.name == p.source) = some (wTable c) := by
     rw [hsrc]; exact find_wTable c
-  refine logupPullSat_complete_of_rawRows (p := p) rawRows hS' htgt ?_ ?_ ?_ ?_ ?_ ?_
+  refine logupPullSat_complete_of_rawRows (p := p) rawRows hS' htgt ?_ ?_ ?_ ?_ ?_ ?_ hOne
   · refine nodup_map_inj_on _ List.nodup_range (fun a ha b hb h => ?_)
     exact hinj a (List.mem_range.mp ha) b (List.mem_range.mp hb) h
   · rw [hlen, h256]; exact Nat.le_refl _
