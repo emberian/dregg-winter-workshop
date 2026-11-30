@@ -10,18 +10,20 @@
 //! one-tick shift) for an integer input `y` in the table's window, as an integer, with no truncation.
 //!
 //! ## Exact strict comparison ([`greater`])
-//! For integer scores `a`, `b` with `|2 (a - b)| < 2^(VB - 1)`, `delta = 2 (a - b) + tie` with `tie = +1` when `a` wins
-//! ties and `-1` otherwise is odd, and `[delta > 0]` is the strict order "`a` beats `b`". Two levels:
-//! 1. `y = trunc_v(delta, VB, S)` is `round(delta / 2^S) + e`, `e in {-1, 0, 1}`; the spline reads `y_obs in {y, y - 1}`.
-//!    So `y_obs - round(delta / 2^S) in {-2, -1, 0, 1}`. Then `y_obs >= 2` gives `round(delta / 2^S) >= 1`, `delta > 0`;
-//!    `y_obs <= -3` gives `round(delta / 2^S) <= -2`, `delta < 0`; in between, `|round(delta / 2^S)| <= 3`, so
-//!    `|delta| <= 3.5 2^S`, inside a one-tick table.
+//! For integer scores `a`, `b`, `delta = 2 (a - b) + tie` with `tie = +1` when `a` wins ties and `-1` otherwise is odd,
+//! and `[delta > 0]` is the strict order "`a` beats `b`". Domain: `|delta| <= CMP_DELTA_MAX = 2^20 - 2^10`. Two levels:
+//! 1. `y = trunc_v(delta, VB, S)` is `round(delta / 2^S) + e`, `e in {0, 1}` (`e = -1` needs `2^S | delta + 2^(S-1)`,
+//!    impossible for odd `delta`); the spline reads `y_obs in {y, y - 1}`, so `y_obs - round(delta / 2^S) in {-1, 0, 1}`.
+//!    `y_obs >= 2` gives `round >= 1`, `delta > 0`; `y_obs <= -3` gives `round <= -2`, `delta < 0`; in between,
+//!    `|round| <= 3`, so `|delta| <= 3.5 2^S = 1792`, inside a one-tick table.
 //! 2. `delta_2 = [-2 <= y_obs <= 1] delta` (a Beaver product) is always in that table's window, and the table
 //!    `[v >= 0]` read at `delta_2` or `delta_2 - 1` is the sign of the odd `delta_2` either way.
 //!
-//! `[a beats b] = [y_obs >= 2] + [-2 <= y_obs <= 1] [delta_2 >= 0]`, exact (0 or 1) for every mask and every dealer
-//! deviation that the gates' own checks let through. `S = 9` keeps `3.5 2^S < 2048`; `VB = 20` keeps
-//! `|y_obs| < 2^11`.
+//! On the domain `|round(delta / 2^S)| <= 2046`, so `y` and `y - 1` stay in `[-2047, 2047]`, inside the tables'
+//! `[-2048, 2048)`: the one-tick read never wraps to the other end of the ring (at `y = -2048` it would read
+//! `f(2047)`). `[a beats b] = [y_obs >= 2] + [-2 <= y_obs <= 1] [delta_2 >= 0]` is then exact (0 or 1) for every mask
+//! and every dealer deviation the gates' own checks let through. The caller proves the domain from public bounds
+//! ([`super::moe::route`]).
 //!
 //! ## Top-k ([`topk_tournament`])
 //! `k` rounds of a knockout tree over the `E` scores of each token: at each node the left child (lower expert indices)
@@ -39,8 +41,10 @@ use dark_nonlin::vec_spline3pc::VecSplineTable;
 pub const INT_TABLE_WIDTH: i64 = 4096;
 /// [`greater`]'s first truncation shift.
 pub const CMP_S: u32 = 9;
-/// [`greater`]'s input bound: `|delta| < 2^CMP_VB`.
+/// [`greater`]'s truncation input bound: `|delta| < 2^CMP_VB`.
 pub const CMP_VB: u32 = 20;
+/// [`greater`]'s domain: `|delta| <= CMP_DELTA_MAX` keeps the one-tick read off the ring's wrap (module doc).
+pub const CMP_DELTA_MAX: i64 = (1 << CMP_VB) - (1 << 10);
 
 fn fp_i(v: i64) -> u64 {
     fp_from_i128(v as i128)
@@ -77,7 +81,7 @@ impl CmpTables {
     }
 }
 
-/// Exact `[a_i beats b_i]` for integer-valued authenticated `a`, `b` with `|2 (a - b)| + 1 < 2^CMP_VB`; `a_wins_tie[i]`
+/// Exact `[a_i beats b_i]` for integer-valued authenticated `a`, `b` with `|2 (a - b)| + 1 <= CMP_DELTA_MAX`; `a_wins_tie[i]`
 /// decides equal values (module doc). Output pair-held, values exactly 0 or 1.
 pub fn greater(p: &mut Party, tabs: &CmpTables, a: &Au, b: &Au, a_wins_tie: &[bool]) -> Au {
     let n = a.len();

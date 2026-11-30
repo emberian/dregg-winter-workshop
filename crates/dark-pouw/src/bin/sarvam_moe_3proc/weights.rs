@@ -39,6 +39,10 @@ impl MoeShape {
         if sh.k == 0 || sh.k > sh.e || sh.d == 0 || sh.f == 0 {
             return Err(format!("shape {s}: need 1 <= k <= e and d, f >= 1"));
         }
+        // the i128 GEMM accumulators hold 2^35 terms
+        if sh.d.max(sh.f).max(sh.fs) * sh.e.max(1) >= 1 << 35 {
+            return Err(format!("shape {s}: a GEMM row would exceed the 2^35-term accumulator"));
+        }
         Ok(sh)
     }
 }
@@ -234,7 +238,27 @@ impl MoeWeights {
         fp8(&format!("{pre}.shared_experts.up_proj"), sh.fs, d, &mut sh_gate_up)?;
         let mut sh_down = QMat { rows: d, cols: sh.fs, block: d, codes: Vec::new(), luts: Vec::new() };
         fp8(&format!("{pre}.shared_experts.down_proj"), d, sh.fs, &mut sh_down)?;
-        Ok(Self { sh, gate_up, down, router, bias, sh_gate_up, sh_down, scale16: 40 })
+        // the routing hyperparameters this layer is built for, read from the checkpoint's config (no default)
+        let cfg = std::fs::read_to_string(dir.join("config.json")).map_err(|e| format!("{}: {e} (copy the checkpoint's config.json next to the shards)", dir.join("config.json").display()))?;
+        let num = |key: &str| -> Result<f64, String> {
+            let pat = format!("\"{key}\":");
+            let i = cfg.find(&pat).ok_or_else(|| format!("config.json: no {key}"))? + pat.len();
+            cfg[i..].trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-' || *c == 'e').collect::<String>().parse::<f64>().map_err(|e| format!("config.json {key}: {e}"))
+        };
+        let scale = num("routed_scaling_factor")?;
+        let scale16 = (scale * 16.0).round() as i64;
+        if (scale16 as f64 - scale * 16.0).abs() > 1e-9 {
+            return Err(format!("routed_scaling_factor {scale} is not a multiple of 1/16"));
+        }
+        for (key, want) in [("num_experts", e as f64), ("num_experts_per_tok", sh.k as f64), ("hidden_size", d as f64), ("moe_intermediate_size", f as f64), ("n_group", 1.0)] {
+            if num(key)? != want {
+                return Err(format!("config.json {key} = {}, this layer expects {want}", num(key)?));
+            }
+        }
+        if !cfg.contains("\"score_function\": \"sigmoid\"") && !cfg.contains("\"score_function\":\"sigmoid\"") {
+            return Err("config.json: score_function is not sigmoid".into());
+        }
+        Ok(Self { sh, gate_up, down, router, bias, sh_gate_up, sh_down, scale16 })
     }
 }
 

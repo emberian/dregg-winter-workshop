@@ -5,8 +5,8 @@
 //!    - inputs the bits `b_j` of `r` and `h` as authenticated values (`auth3`, its share is the value);
 //!    - sends `a` and `b` two `BGI16` DPF keys at the point `r` over `Fp61`: payload `1` and payload
 //!      `Delta_a + Delta_b` (it holds both key parts).
-//! 2. The pair opens `z = i + V (h + 1) - r` (MAC-checked; no wrap mod `p61` for `h < 2^(58 - n)`, which the range
-//!    check of `h` proves) and sets `s = z mod V = (i - r) mod V`. `z` hides `i` statistically: its low `n` bits are
+//! 2. The pair opens `z = i + V (h + 2^(k - 1) + 2) - r`, `k = 56 - n` (MAC-checked). The offset covers the range check's
+//!    negative slack, so for every `h` the check accepts `0 < z < p61` (no wrap) and sets `s = z mod V = (i - r) mod V`. `z` hides `i` statistically: its low `n` bits are
 //!    uniform through `r`, the rest through `h` (`2^-(56 - n)`).
 //! 3. Each evaluator expands both keys over the domain: `v`, `v'`. With `m = v' + Delta_d v` (`a`, `b` hold `Delta_d`)
 //!    the pair holds an authenticated vector `e` (`d` holds zeros) whenever `v' = (Delta_a + Delta_b) v`.
@@ -104,7 +104,7 @@ pub fn pir_lookup(p: &mut Party, table: &[i32], n: usize, width: usize, idx: &Au
 pub fn pir_select(p: &mut Party, n: usize, idx: &Au, dealer: usize, own: &mut Stream) -> (Vec<Au>, PirReport) {
     let v = 1usize << n;
     // the scan's i128 accumulators hold 2^35 terms below 2^92
-    assert!(n >= dark_nonlin::dpf::DPF_LEAF_BITS && n <= 34 && n as u32 + 2 < H_BITS);
+    assert!(n >= dark_nonlin::dpf::DPF_LEAF_BITS && n <= 18, "pir: dpf_gen supports 3 to 18 domain bits, not {n}");
     let l = idx.len();
     let me = p.id;
     let (d, a, b) = (dealer, (dealer + 1) % 3, (dealer + 2) % 3);
@@ -115,6 +115,11 @@ pub fn pir_select(p: &mut Party, n: usize, idx: &Au, dealer: usize, own: &mut St
         for i in 0..l {
             rs[i] = rand_u64(own) & (v as u64 - 1);
             hs[i] = rand_u64(own) & ((1u64 << (H_BITS - n as u32)) - 1);
+        }
+        // Malicious-dealer test: h = -1 (inside the range check's slack) with a consistent r = V - 1.
+        if l > 0 && p.fire("pir_h_negative") {
+            hs[0] = P61 - 1;
+            rs[0] = v as u64 - 1;
         }
     }
     // dealer inputs: n bits per lookup, then h per lookup
@@ -178,7 +183,12 @@ pub fn pir_select(p: &mut Party, n: usize, idx: &Au, dealer: usize, own: &mut St
         w.v.push(fp61_sub(fp61_add(idx.v[i], fp61_mul(vf, h.v[i])), r_v));
         w.m.push(fp61_sub(fp61_add(idx.m[i], fp61_mul(vf, h.m[i])), r_m));
     }
-    let w = p.add_const(&w, vf);
+    // The range check proves h only up to its slack, h in [-2^(k-1) - 1, 2^(k+1) - 1) for k = H_BITS - n (j = 1).
+    // Offsetting h by 2^(k-1) + 2 makes z = i + V (h + 2^(k-1) + 2) - r positive for every accepted h, and below
+    // V (2^(k+1) + 2^(k-1) + 3) < 2^59 < p61: z never wraps p61, so z mod V = (i - r) mod V. (Without the offset a
+    // dealer's h = -1 passes the check and, with r = V - 1, turns every row i < V - 1 into row i + 1.)
+    let k = H_BITS - n as u32;
+    let w = p.add_const(&w, fp61_mul(vf, (1u64 << (k - 1)) + 2));
     let wp = p.to_pair(&w, d);
     let z = p.open_pair(d, &wp, "pir_open");
     // ---- expansion ----
