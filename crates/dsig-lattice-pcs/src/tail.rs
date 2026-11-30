@@ -1129,8 +1129,8 @@ mod tests {
             jl.projection = pack_wide(&p).unwrap();
             assert_eq!(check(&inst, tail, &inst.rhs, &bad), Err(TailError::JlTraceMismatch));
         }
-        go::<Ring71>(400, 2);
-        go::<Ring64>(600, 2);
+        go::<Ring71>(1300, 3);
+        go::<Ring64>(1500, 3);
     }
 
     /// `||p||^2 <= 256 B^2` is the only check standing between a long committed witness and the
