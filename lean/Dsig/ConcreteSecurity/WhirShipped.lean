@@ -158,25 +158,36 @@ theorem shippedJL_terms_le :
     ∀ p ∈ shippedJL, (∀ t ∈ terms p.2, t ≤ budget (kBound p.2)) ∧ budget (kBound p.2) ≤ Frac.twoNeg 264 :=
   shipped_terms_le _ _ shippedJL_checked
 
-/-! ## Unique decoding -/
+/-! ## Bounds on the fields of `Unmodelled`
 
-/-- Round-by-round soundness error at most `2^-264` for every unique-decoding schedule. -/
+The theorems below bound `U.rbr`, `U.qrom` and `U.rom` for every `U : Unmodelled` satisfying the
+named hypotheses. Those three are fields of a structure, not functions of the protocol: no
+definition connects them to the WHIR verifier of `crates/dsig-whir/src/verifier.rs` or to its
+compiled argument. That connection is the open link of this chain (`OPEN` in `Whir.lean`): a
+theorem saying the verifier's soundness error is at most `U.rbr s` for some `U` meeting the
+hypotheses would turn each bound below into a bound on the verifier. Until then, `U.rbr p.2 ≤
+2^-264` is the arithmetic of the formula `ACFY24_Thm5_2_RbrTerms` assumes, at the shipped schedules.
+
+## Unique decoding -/
+
+/-- `U.rbr`, the round-by-round error field, is at most `2^-264` at every unique-decoding schedule,
+    for every `U` meeting the hypotheses (not yet tied to the verifier; see the section header). -/
 theorem shippedUD_rbr (U : Unmodelled) (hP : BCIKS20_Thm1_4_UniqueDecoding U) (hW : ACFY24_Thm5_2_RbrTerms U) :
     ∀ p ∈ shippedUD, U.rbr p.2 ≤ Frac.twoNeg 264 := by
   intro p hp
   obtain ⟨hr, hc⟩ := of_allChecked shippedUD_checked p hp
   exact rbr_le_264 U hW p.2 (hr ▸ radOk_uniqueDecoding hP) hc
 
-/-- Soundness error at most `2^-128` against `2^64` quantum queries, every unique-decoding
-schedule. -/
+/-- `U.qrom` at `2^64` quantum queries is at most `2^-128` at every unique-decoding schedule, for
+    every `U` meeting the hypotheses (not yet tied to the compiled argument). -/
 theorem shippedUD_qrom (U : Unmodelled) (hP : BCIKS20_Thm1_4_UniqueDecoding U) (hW : ACFY24_Thm5_2_RbrTerms U)
     (hQ : CDHZ25_QromEnvelope U) : ∀ p ∈ shippedUD, U.qrom p.2 logQueryBudget ≤ Frac.twoNeg targetBits := by
   intro p hp
   obtain ⟨hr, hc⟩ := of_allChecked shippedUD_checked p hp
   exact qrom_le U hW hQ p.2 (hr ▸ radOk_uniqueDecoding hP) hc
 
-/-- Soundness error at most `2^-200` against `2^64` classical queries, every unique-decoding
-schedule. -/
+/-- `U.rom` at `2^64` classical queries is at most `2^-200` at every unique-decoding schedule, for
+    every `U` meeting the hypotheses (not yet tied to the compiled argument). -/
 theorem shippedUD_rom (U : Unmodelled) (hP : BCIKS20_Thm1_4_UniqueDecoding U) (hW : ACFY24_Thm5_2_RbrTerms U)
     (hR : RomEnvelope_AsStated U) : ∀ p ∈ shippedUD, U.rom p.2 logQueryBudget ≤ Frac.twoNeg 200 := by
   intro p hp
