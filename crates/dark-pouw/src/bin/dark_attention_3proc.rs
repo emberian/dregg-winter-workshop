@@ -127,25 +127,28 @@ struct Shape {
     /// public bounds on the squared norms of the fixed-point `q`, `k` rows (at `2^(2 FQ)`), before RoPE
     nq: u64,
     nk: u64,
+    /// public shift `c` (public-shift mode only)
     shift: f64,
     sum_min_log2: u32,
+    /// per-row shift from a tree of verified ReLU splines (the default); `false`: the public shift `c`
+    rowmax: bool,
 }
 
 impl Shape {
     fn args(&self) -> Vec<String> {
         vec![
             "--shape".into(),
-            format!("{},{},{},{},{},{},{},{}", self.t, self.g, self.d, self.rope, self.nq, self.nk, self.shift, self.sum_min_log2),
+            format!("{},{},{},{},{},{},{},{},{}", self.t, self.g, self.d, self.rope, self.nq, self.nk, self.shift, self.sum_min_log2, self.rowmax as u8),
         ]
     }
     fn parse(s: &str) -> Result<Self, String> {
         let p: Vec<&str> = s.split(',').collect();
-        if p.len() != 8 {
+        if p.len() != 9 {
             return Err(format!("bad shape {s}"));
         }
         let u = |x: &str| x.parse::<usize>().map_err(|e| format!("shape {s}: {e}"));
         let f = |x: &str| x.parse::<f64>().map_err(|e| format!("shape {s}: {e}"));
-        Ok(Shape { t: u(p[0])?, g: u(p[1])?, d: u(p[2])?, rope: u(p[3])?, nq: u(p[4])? as u64, nk: u(p[5])? as u64, shift: f(p[6])?, sum_min_log2: u(p[7])? as u32 })
+        Ok(Shape { t: u(p[0])?, g: u(p[1])?, d: u(p[2])?, rope: u(p[3])?, nq: u(p[4])? as u64, nk: u(p[5])? as u64, shift: f(p[6])?, sum_min_log2: u(p[7])? as u32, rowmax: u(p[8])? == 1 })
     }
     fn rows(&self) -> usize {
         self.t + 1
@@ -159,8 +162,12 @@ impl Shape {
     /// the rsqrt's 18 fraction bits.
     fn validate(&self) -> Result<(), String> {
         let log2_rows = (self.rows() as f64).log2().ceil() as u32;
+        if self.rowmax && 2f64.powi(-(self.sum_min_log2 as i32)) > (-self.row_margin()).exp() {
+            return Err(format!("shape {self:?}: row-maximum mode guarantees a row sum >= exp(-{:.3}), below the public 2^-{}", self.row_margin(), self.sum_min_log2));
+        }
         let checks = [
             ("exp spline input", self.score_val_bits()),
+            ("relu spline input", self.relu_val_bits()),
             ("o' truncation", OF + FQ + log2_rows + VMAX_LOG2 + 1),
             ("o truncation", 20 + INV_F + VMAX_LOG2 + 2),
         ];
@@ -203,11 +210,34 @@ impl Shape {
     fn bound(&self) -> f64 {
         self.bound_int() as f64 / 2f64.powi((ZF + 4) as i32)
     }
-    /// The exp table: 2,048 quadratic buckets, `f(x) = exp(min(x, 0))`, covering `[-(B + c), B - c]` with two buckets
-    /// to spare on each side, `x_min` on a bucket boundary so the kink at 0 is one too.
+    /// Depth of the row-maximum tree over `t + 1` scores.
+    fn levels(&self) -> u32 {
+        (self.rows() as f64).log2().ceil() as u32
+    }
+    /// The ReLU table of the row-maximum tree: `max(x, 0)` on `[-W/2, W/2)`, 4,096 one-tick linear buckets, `W` the
+    /// power of two holding every difference of two scores (`|a - b| <= 2B` plus the tree's accumulated
+    /// underestimate) with a bucket to spare. Linear pieces reproduce ReLU exactly on each side of its knot at 0; the
+    /// spline's other window case reads the neighbouring bucket one tick away, so each level underestimates the
+    /// maximum by at most one tick and never overestimates it.
+    fn relu_table(&self) -> VecSplineTable {
+        let need = 2.0 * self.bound() + 64.0;
+        let mut w = 1.0f64;
+        while w / 2.0 < need + w / 4096.0 {
+            w *= 2.0;
+        }
+        VecSplineTable::from_fn(12, 0, 1, 46, -w / 2.0, w, |x| x.max(0.0))
+    }
+    /// The shift margin of the row-maximum mode: the tree's largest underestimate (one tick per level) plus one tick,
+    /// so `c_row = m + margin` is at least the row's maximum and every exp input is at most 0.
+    fn row_margin(&self) -> f64 {
+        (self.levels() + 1) as f64 * self.relu_table().tick()
+    }
+    /// The exp table, 2,048 quadratic buckets with two to spare on each side, `x_min` on a bucket boundary.
+    /// Public shift: `f(x) = exp(min(x, 0))` on `[-(B + c), B - c]` (saturating above `c`, a kink at 0).
+    /// Row maximum: `f(x) = exp(x)` on `[-(2B + margin), 0]` (no kink: every input is at most 0).
     fn exp_table(&self) -> VecSplineTable {
         let b = self.bound();
-        let (lo, hi) = (-(b + self.shift), b - self.shift);
+        let (lo, hi) = if self.rowmax { (-(2.0 * b + self.row_margin()), 0.0) } else { (-(b + self.shift), b - self.shift) };
         let mut width = 1.0f64;
         loop {
             let bucket = width / 2048.0;
@@ -219,12 +249,21 @@ impl Shape {
         let bucket = width / 2048.0;
         let x_min = ((lo - 2.0 * bucket) / bucket).floor() * bucket;
         assert!(x_min + width >= hi + 2.0 * bucket);
-        VecSplineTable::from_fn(11, 13, 2, 46, x_min, width, |x| x.min(0.0).exp())
+        if self.rowmax {
+            VecSplineTable::from_fn(11, 13, 2, 46, x_min, width, f64::exp)
+        } else {
+            VecSplineTable::from_fn(11, 13, 2, 46, x_min, width, |x| x.min(0.0).exp())
+        }
     }
-    /// `|z - C| <= T + |C| < 2^val_bits`, `C` the shift at `2^(ZF + 4)` (`score_in_table`).
+    /// `|exp input| < 2^val_bits` at `2^(ZF + 4)`. Public shift: `|z - C| <= T + |C|` (`score_in_table`). Row
+    /// maximum: `|z - c_row| <= 2T + margin`.
     fn score_val_bits(&self) -> u32 {
-        let c = (self.shift.abs() * 2f64.powi((ZF + 4) as i32)).round() as u128;
-        128 - (self.bound_int() + c).leading_zeros()
+        let c = if self.rowmax { 2 * self.bound_int() + (self.row_margin() * 2f64.powi((ZF + 4) as i32)).ceil() as u128 } else { self.bound_int() + (self.shift.abs() * 2f64.powi((ZF + 4) as i32)).round() as u128 };
+        128 - c.leading_zeros()
+    }
+    /// `|a - b| < 2^val_bits` for two scores (the ReLU spline's input).
+    fn relu_val_bits(&self) -> u32 {
+        128 - (2 * self.bound_int() + (self.row_margin() * 2f64.powi((ZF + 4) as i32)).ceil() as u128).leading_zeros()
     }
 }
 
@@ -374,8 +413,54 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let checked1 = check1.verify(&mut p);
     p.net.set_stage("dec_exp");
     // x = z / 16 - c at 2^(ZF + 4): z is at 2^ZF as 16 s, i.e. s at 2^(ZF + 4)
-    let c_fx = fp_from_i128(-((sh.shift * 2f64.powi((ZF + 4) as i32)).round() as i128));
-    let x = p.add_const(&z, c_fx);
+    let x = if sh.rowmax {
+        // the row maximum by a tree of verified ReLU splines: max(a, b) = b + relu(a - b), the ReLU read at Q46 and
+        // lifted to the scores' 2^(ZF + 4) by the public factor 4 (no truncation)
+        p.net.set_stage("dec_rowmax");
+        let relu = [sh.relu_table()];
+        let rspec = SplineSpec { tables: &relu, tab_of: None, in_frac: ZF + 4, val_bits: sh.relu_val_bits() };
+        let lift = 1u64 << (ZF + 4 - 46);
+        let mut cur: Vec<Au> = (0..g).map(|h| z.range(h * rows..(h + 1) * rows)).collect();
+        let mut n = rows;
+        while n > 1 {
+            let half = n / 2;
+            let (mut a, mut b) = (Au { v: Vec::new(), m: Vec::new() }, Au { v: Vec::new(), m: Vec::new() });
+            for r in &cur {
+                a.extend(&r.gather(&(0..half).map(|i| 2 * i).collect::<Vec<_>>()));
+                b.extend(&r.gather(&(0..half).map(|i| 2 * i + 1).collect::<Vec<_>>()));
+            }
+            let dif = Au { v: rep::vsub(&a.v, &b.v), m: rep::vsub(&a.m, &b.m) };
+            let rl = p.spline_v(&rspec, &dif);
+            let rl = rl.lin(|v| v.iter().map(|&e| fp61_mul(e, lift)).collect());
+            let mx = Au { v: rep::vadd(&b.v, &rl.v), m: rep::vadd(&b.m, &rl.m) };
+            cur = cur
+                .iter()
+                .enumerate()
+                .map(|(h, r)| {
+                    let mut next = mx.range(h * half..(h + 1) * half);
+                    if n % 2 == 1 {
+                        next.extend(&r.range(n - 1..n));
+                    }
+                    next
+                })
+                .collect();
+            n = n.div_ceil(2);
+        }
+        // c_row = m + margin >= the row's maximum; x = z - c_row (z is 16 s at 2^ZF, i.e. s at 2^(ZF + 4))
+        let margin = fp_from_i128((sh.row_margin() * 2f64.powi((ZF + 4) as i32)).ceil() as i128);
+        let mut cz = Au { v: Vec::new(), m: Vec::new() };
+        for c in &cur {
+            let c = p.add_const(c, margin);
+            for _ in 0..rows {
+                cz.extend(&c);
+            }
+        }
+        p.net.set_stage("dec_exp");
+        Au { v: rep::vsub(&z.v, &cz.v), m: rep::vsub(&z.m, &cz.m) }
+    } else {
+        let c_fx = fp_from_i128(-((sh.shift * 2f64.powi((ZF + 4) as i32)).round() as i128));
+        p.add_const(&z, c_fx)
+    };
     let table = [sh.exp_table()];
     let spec = SplineSpec { tables: &table, tab_of: None, in_frac: ZF + 4, val_bits: sh.score_val_bits() };
     let w = p.spline_to_v(&spec, &x, OF, 2); // [0, 1] (+ table error), at 2^OF
@@ -577,7 +662,9 @@ fn reference(sh: &Shape, q: &[i64], k: &[i64], v: &[i64]) -> (Vec<f64>, Vec<f64>
         let qv = rot(&q[hq * d..(hq + 1) * d], t);
         let s: Vec<f64> = kr.iter().map(|kv| qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f64>() / 16.0).collect();
         max_abs_s = s.iter().fold(max_abs_s, |m, x| m.max(x.abs()));
-        let w: Vec<f64> = s.iter().map(|&x| (x - sh.shift).min(0.0).exp()).collect();
+        // row-maximum mode is exact softmax (shift invariance); public-shift mode saturates above `c`
+        let mx0 = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let w: Vec<f64> = if sh.rowmax { s.iter().map(|&x| (x - mx0).exp()).collect() } else { s.iter().map(|&x| (x - sh.shift).min(0.0).exp()).collect() };
         let sum: f64 = w.iter().sum();
         min_sum = min_sum.min(sum);
         let mx = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -932,10 +1019,13 @@ fn bench_main(args: &[String]) -> Result<(), String> {
     let g: usize = arg(args, "--g").map(|s| s.parse().unwrap()).unwrap_or(4);
     let d: usize = arg(args, "--d").map(|s| s.parse().unwrap()).unwrap_or(256);
     let rope: usize = arg(args, "--rope").map(|s| s.parse().unwrap()).unwrap_or(64.min(d));
-    let shift: f64 = arg(args, "--shift").map(|s| if s == "bound" { f64::NAN } else { s.parse().unwrap() }).unwrap_or(16.0);
+    // default: the row-maximum tree; `--shift C|bound` selects the public-shift (max-free) softmax
+    let shift_arg = arg(args, "--shift");
+    let rowmax = shift_arg.is_none();
+    let shift: f64 = shift_arg.map(|s| if s == "bound" { f64::NAN } else { s.parse().unwrap() }).unwrap_or(0.0);
     let m: u32 = arg(args, "--sum-min-log2").map(|s| s.parse().unwrap()).unwrap_or(3);
     let ts: Vec<usize> = arg(args, "--ts").unwrap_or_else(|| "64,256,1024".into()).split(',').map(|x| x.parse().unwrap()).collect();
-    let shape = |t: usize| Shape { t, g, d, rope, nq: 0, nk: 0, shift, sum_min_log2: m };
+    let shape = |t: usize| Shape { t, g, d, rope, nq: 0, nk: 0, shift, sum_min_log2: m, rowmax };
     let per = |r: &Run, key: &str| -> Vec<f64> { r.custodians.iter().map(|c| json_num(c, key)).collect() };
     let mut rows = Vec::new();
     println!("{:>6} {:>10} {:>26} {:>9} {:>11} {:>11} {:>10} {:>9} {:>15}", "T", "online ms", "decode sent/custodian (B)", "rounds", "err maxfree", "err exact", "min sum", "max |s|", "B proved/tight");
