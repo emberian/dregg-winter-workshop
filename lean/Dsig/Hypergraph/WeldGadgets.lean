@@ -24,21 +24,28 @@ Facts (each for an assignment `v` with `Sat st' v`, `On v act`, `Inv` on the sta
 * `checkRange_sound`: `x < 2^bits`;
 * `splitW_sound`: `q = x / 2^k`, `r = x % 2^k`, `q < 2^(b - k)` (`k < b ≤ 59`);
 * `divremW_sound`: `d > 0`, `q = x / d`, `r = x % d` (`x < 2^59`, `d < 2^bd`, `bq + bd ≤ 59`);
-* `muxW_sound`: `nz (t - e) + e` is `t` at `nz = 1` and `e` at `nz = 0`.
+* `muxW_sound`: `nz (t - e) + e` is `t` at `nz = 1` and `e` at `nz = 0`;
+* `bitsW_sound` (`Lower::bits_of`, with its width-1 and constant shortcuts): on `x < 2^w`
+  (`w ≤ 59`), wire `i` of the list carries bit `i` of `x`;
+* `bitwiseW_sound` (the `And`/`Or`/`Xor` recombination of `Lower::word_op`): on `x < 2^bx`,
+  `y < 2^by` (`≤ 59`) the result is `x &&& y`, `x ||| y` or `x ^^^ y`, below `2^(min bx by)` for
+  `And` and `2^(max bx by)` otherwise. The bit-level identity is `bsum_bitwise`: the sum
+  `Σ 2^i f(x_i, y_i)` over enough bits is the bitwise operation.
 
 Teeth (`decide +kernel` on concrete states): `tooth_range_top_limb` (a 4-bit check without the
 shifted top-limb read accepts the limb `16`; the real one rejects it), `tooth_ltu_boolean`
 (without booleanity `c = 2` with gap `1` solves the comparison identity at `0 < 1`),
-`tooth_divrem_remainder` (without `d - 1 = r + g`, `7 = 2 * 2 + 3` passes with `r = 3 ≥ d`).
+`tooth_divrem_remainder` (without `d - 1 = r + g`, `7 = 2 * 2 + 3` passes with `r = 3 ≥ d`),
+`tooth_bits_recomposition` (without the recomposition check the bits `(0, 1)` pass for `x = 1`).
 
 The algebra goes through `iv`, a field element's value as an integer: every gadget identity is
 an integer polynomial in values `< 2^59` whose magnitude is below `p`, so it holds in `F_p` iff it
 holds in `Z` (`iv_*` push `iv` through the operations, `omega` closes the integer goal).
 
-Not here (open, M11): `Lower::bits_of` and the bitwise `And`/`Or`/`Xor` recombination, the
-lowering of whole regions (`Lower::region`: word nodes with their static widths, `Gamma` with
-activity wires, `Theta`, `Embed`, `Narrow`, `Box` by splice) and its soundness theorem, the
-emission of pinned circuits, and the switch of the Rust weld to them.
+Not here (open, M11): the lowering of whole regions (`Lower::region`: word nodes with their static
+widths, the `And` mask shortcut, `Gamma` with activity wires, `Theta`, `Embed`, `Narrow`, `Box`
+by splice) and its soundness theorem, the emission of pinned circuits, and the switch of the
+Rust weld to them.
 -/
 namespace Dsig.Hypergraph.Weld
 
@@ -1072,6 +1079,619 @@ theorem divremW_sound (x d bq br bd : Nat) (act : Option Nat) (st : LSt) (hi : I
     (by omega)).mpr ⟨by rw [hxe, Nat.mul_comm]; omega, by omega⟩
   exact ⟨by omega, hu.1.symm, hu.2.symm⟩
 
+/-! ## Bits and bitwise operations -/
+
+/-- `Σ_{i<n} 2^i B i`, accumulated low to high as `Lower` does. -/
+def bsum (B : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | n + 1 => bsum B n + 2 ^ n * B n
+
+theorem bsum_lt (B : Nat → Nat) : ∀ n, (∀ i < n, B i ≤ 1) → bsum B n < 2 ^ n
+  | 0, _ => by simp [bsum]
+  | n + 1, h => by
+    have ih := bsum_lt B n (fun i hi => h i (by omega))
+    have hb : 2 ^ n * B n ≤ 2 ^ n * 1 := Nat.mul_le_mul_left _ (h n (by omega))
+    simp only [bsum, Nat.pow_succ]; omega
+
+theorem testBit_bsum (B : Nat → Nat) : ∀ n, (∀ i < n, B i ≤ 1) → ∀ j,
+    (bsum B n).testBit j = decide (j < n ∧ B j = 1)
+  | 0, _, j => by simp [bsum, Nat.zero_testBit]
+  | n + 1, h, j => by
+    have ih := testBit_bsum B n (fun i hi => h i (by omega))
+    have hlt := bsum_lt B n (fun i hi => h i (by omega))
+    simp only [bsum]
+    rw [Nat.add_comm, Nat.testBit_two_pow_mul_add _ hlt]
+    by_cases hj : j < n
+    · rw [if_pos hj, ih j]
+      exact decide_eq_decide.mpr ⟨fun h' => ⟨by omega, h'.2⟩, fun h' => ⟨hj, h'.2⟩⟩
+    · rw [if_neg hj]
+      have hb := h n (by omega)
+      by_cases hjn : j = n
+      · subst hjn
+        simp only [Nat.sub_self, Nat.testBit_zero]
+        exact decide_eq_decide.mpr ⟨fun h' => ⟨by omega, by omega⟩, fun h' => by omega⟩
+      · have hlt2 : B n < 2 ^ (j - n) := by
+          have : 2 ≤ 2 ^ (j - n) := by
+            calc 2 = 2 ^ 1 := rfl
+              _ ≤ 2 ^ (j - n) := Nat.pow_le_pow_right (by decide) (by omega)
+          omega
+        rw [Nat.testBit_lt_two_pow hlt2]
+        exact (decide_eq_false (by omega)).symm
+
+/-- A recomposition of `n` bits determines them: they are the binary digits of the value. -/
+theorem bsum_bits (B : Nat → Nat) (n x : Nat) (h : ∀ i < n, B i ≤ 1) (hx : bsum B n = x) :
+    ∀ i < n, B i = (x.testBit i).toNat := by
+  intro i hi
+  rw [← hx, testBit_bsum B n h i]
+  have := h i hi
+  by_cases h1 : B i = 1
+  · simp [hi, h1]
+  · simp [h1]; omega
+
+/-- A bitwise operation recomposed from its bits. -/
+theorem bsum_bitwise (f : Bool → Bool → Bool) (op : Nat → Nat → Nat) (x y n : Nat)
+    (hop : ∀ i, (op x y).testBit i = f (x.testBit i) (y.testBit i))
+    (hz : ∀ j, n ≤ j → f (x.testBit j) (y.testBit j) = false) :
+    bsum (fun i => (f (x.testBit i) (y.testBit i)).toNat) n = op x y := by
+  apply Nat.eq_of_testBit_eq
+  intro j
+  rw [testBit_bsum _ n (fun i _ => Bool.toNat_le _) j, hop j]
+  by_cases hj : j < n
+  · cases f (x.testBit j) (y.testBit j) <;> simp [hj]
+  · rw [hz j (by omega)]; simp [hj]
+
+/-- The constant `konstW` recorded for a wire. -/
+def constOf (st : LSt) (w : Nat) : Option Fp61 := (st.consts.find? (·.1 == w)).map (·.2)
+
+theorem constOf_val (st : LSt) (hi : Inv st) (v : Assign) (hs : Sat st v) (w : Nat) (c : Fp61)
+    (h : constOf st w = some c) : v w = c := by
+  simp only [constOf, Option.map_eq_some_iff] at h
+  obtain ⟨p, hp, rfl⟩ := h
+  have hw : p.1 = w := by simpa using List.find?_some hp
+  have := edgeOk_const p.2 p.1 v (hs.1 _ (hi.2 p (List.mem_of_find?_eq_some hp)))
+  rw [← hw]; exact this
+
+/-- `n` boolean witnesses, bit `i` at index `i`. -/
+def boolsW (act : Option Nat) : Nat → LSt → List Nat × LSt
+  | 0, st => ([], st)
+  | n + 1, st =>
+    let s1 := boolsW act n st
+    let s2 := boolW act s1.2
+    (s1.1 ++ [s2.1], s2.2)
+
+/-- `n` constant bits of `c`, bit `i` at index `i` (`Fp::new((c >> i) & 1)`). -/
+def constBitsW (c : Nat) : Nat → LSt → List Nat × LSt
+  | 0, st => ([], st)
+  | n + 1, st =>
+    let s1 := constBitsW c n st
+    let s2 := konstW (Fp61.ofNat ((c >>> n) % 2)) s1.2
+    (s1.1 ++ [s2.1], s2.2)
+
+/-- The recomposition `acc + Σ 2^i b_i` from index `i` on (`Lower::bits_of`). -/
+def recompGo : Nat → Nat → List Nat → LSt → Nat × LSt
+  | _, acc, [], st => (acc, st)
+  | i, acc, b :: bs, st =>
+    let s1 := scaleW (Fp61.ofNat (2 ^ i)) b st
+    let s2 := addW acc s1.1 s1.2
+    recompGo (i + 1) s2.1 bs s2.2
+
+/-- `Lower::bits_of` on a wire of static width `w`: the wire itself at `w = 1`, constant wires for
+a constant, else `w` boolean witnesses whose recomposition is checked against `x`. -/
+def bitsW (x w : Nat) (act : Option Nat) (st : LSt) : List Nat × LSt :=
+  if w = 1 then ([x], st)
+  else match constOf st x with
+    | some c => constBitsW c.val w st
+    | none =>
+      if w = 0 then ([], st)
+      else
+        match boolsW act w st with
+        | ([], s1) => ([], s1)
+        | (b0 :: bs, s1) =>
+          let s2 := recompGo 1 b0 bs s1
+          let s3 := subW x s2.1 s2.2
+          (b0 :: bs, zeroW s3.1 act s3.2)
+
+theorem boolsW_good (act : Option Nat) : ∀ n, Good (boolsW act n)
+  | 0 => fun st hi => ⟨Ext.refl st, hi⟩
+  | n + 1 => fun st hi => by
+    obtain ⟨e1, i1⟩ := boolsW_good act n st hi
+    obtain ⟨e2, i2⟩ := boolW_good act _ i1
+    exact ⟨e1.trans e2, i2⟩
+
+theorem boolsW_length (act : Option Nat) : ∀ n st, (boolsW act n st).1.length = n
+  | 0, _ => rfl
+  | n + 1, st => by simp [boolsW, boolsW_length act n st]
+
+theorem boolsW_sound (act : Option Nat) (v : Assign) (hon : On v act) : ∀ n st, Inv st →
+    Sat (boolsW act n st).2 v → ∀ b ∈ (boolsW act n st).1, (v b).val ≤ 1
+  | 0, _, _, _ => by simp [boolsW]
+  | n + 1, st, hi, hs => by
+    have i1 := (boolsW_good act n st hi).2
+    have hs1 := Sat.of_ext (boolW_good act _ i1).1 hs
+    intro b hb
+    simp only [boolsW, List.mem_append, List.mem_singleton] at hb
+    rcases hb with hb | rfl
+    · exact boolsW_sound act v hon n st hi hs1 b hb
+    · rcases boolW_sound act _ i1 v hs hon with h | h <;> simp only [iv] at h <;> omega
+
+theorem constBitsW_good (c : Nat) : ∀ n, Good (constBitsW c n)
+  | 0 => fun st hi => ⟨Ext.refl st, hi⟩
+  | n + 1 => fun st hi => by
+    obtain ⟨e1, i1⟩ := constBitsW_good c n st hi
+    obtain ⟨e2, i2⟩ := konstW_good _ _ i1
+    exact ⟨e1.trans e2, i2⟩
+
+theorem constBitsW_length (c : Nat) : ∀ n st, (constBitsW c n st).1.length = n
+  | 0, _ => rfl
+  | n + 1, st => by simp [constBitsW, constBitsW_length c n st]
+
+theorem constBitsW_sound (c : Nat) (v : Assign) : ∀ n st, Inv st → Sat (constBitsW c n st).2 v →
+    ∀ i (h : i < n), (v ((constBitsW c n st).1[i]'(by rw [constBitsW_length]; exact h))).val =
+      (c.testBit i).toNat
+  | 0, _, _, _, i, h => absurd h (Nat.not_lt_zero _)
+  | n + 1, st, hi, hs, i, h => by
+    have i1 := (constBitsW_good c n st hi).2
+    have hs1 := Sat.of_ext (konstW_good _ _ i1).1 hs
+    simp only [constBitsW]
+    by_cases hin : i < n
+    · rw [List.getElem_append_left (by rw [constBitsW_length]; exact hin)]
+      exact constBitsW_sound c v n st hi hs1 i hin
+    · have hi' : i = n := by omega
+      subst hi'
+      rw [List.getElem_append_right (by rw [constBitsW_length]; omega)]
+      simp only [constBitsW_length, Nat.sub_self, List.getElem_singleton]
+      rw [konstW_val _ _ v hs]
+      simp only [Fp61.ofNat, p61_lit, Nat.testBit, Nat.one_and_eq_mod_two]
+      have : (c >>> i) % 2 < 2 := Nat.mod_lt _ (by decide)
+      rw [Nat.mod_eq_of_lt (by omega)]
+      rcases Nat.mod_two_eq_zero_or_one (c >>> i) with h0 | h0 <;> simp [h0]
+
+theorem recompGo_good : ∀ (i acc : Nat) (bs : List Nat), Good (recompGo i acc bs)
+  | _, _, [] => fun st hi => ⟨Ext.refl st, hi⟩
+  | i, acc, b :: bs => fun st hi => by
+    obtain ⟨e1, i1⟩ := edge1_good (.scale (Fp61.ofNat (2 ^ i))) [] [b] st hi
+    obtain ⟨e2, i2⟩ := edge1_good .add [] [acc, (scaleW (Fp61.ofNat (2 ^ i)) b st).1] _ i1
+    obtain ⟨e3, i3⟩ := recompGo_good (i + 1) _ bs _ i2
+    exact ⟨e1.trans (e2.trans e3), i3⟩
+
+theorem pow_lt_p61 (i : Nat) (h : i ≤ 60) : 2 ^ i < p61 := by
+  have : 2 ^ i ≤ 2 ^ 60 := Nat.pow_le_pow_right (by decide) h
+  rw [p61_lit]; have : (2 : Nat) ^ 60 = 1152921504606846976 := by decide
+  omega
+
+/-- One step `acc + 2^i b` with `acc < 2^i`, `b ≤ 1`, `i < 60`: no reduction mod `p`. -/
+theorem addScaled_val (acc b o1 o2 i : Nat) (c : Fp61) (v : Assign) (hc : c = Fp61.ofNat (2 ^ i))
+    (h1 : v o1 = Fp61.mul c (v b)) (h2 : v o2 = Fp61.add (v acc) (v o1))
+    (hacc : (v acc).val < 2 ^ i) (hb : (v b).val ≤ 1) (hi : i < 60) :
+    (v o2).val = (v acc).val + 2 ^ i * (v b).val := by
+  have hp := pow_lt_p61 i (by omega)
+  have hp1 := pow_lt_p61 (i + 1) (by omega)
+  rw [Nat.pow_succ] at hp1
+  have hcv : c.val = 2 ^ i := by rw [hc]; simp only [Fp61.ofNat]; exact Nat.mod_eq_of_lt hp
+  have hm : 2 ^ i * (v b).val ≤ 2 ^ i * 1 := Nat.mul_le_mul_left _ hb
+  have h1v : (v o1).val = 2 ^ i * (v b).val := by
+    rw [h1, Fp61.mul_val, hcv]; exact Nat.mod_eq_of_lt (by omega)
+  rw [h2, Fp61.add_val, h1v]; exact Nat.mod_eq_of_lt (by omega)
+
+theorem recompGo_ext : ∀ (i acc : Nat) (bs : List Nat) (st : LSt), Ext st (recompGo i acc bs st).2
+  | _, _, [], st => Ext.refl st
+  | i, acc, b :: bs, st => by
+    simp only [recompGo]
+    exact (edge1_ext _ _ _ st).trans ((edge1_ext _ _ _ _).trans (recompGo_ext _ _ bs _))
+
+theorem recompGo_sound (v : Assign) (B : Nat → Nat) :
+    ∀ (bs : List Nat) (i acc : Nat) (st : LSt), Sat (recompGo i acc bs st).2 v →
+      (v acc).val = bsum B i → (∀ k (h : k < bs.length), (v bs[k]).val = B (i + k)) →
+      (∀ j < i + bs.length, B j ≤ 1) → i + bs.length ≤ 60 →
+      (v (recompGo i acc bs st).1).val = bsum B (i + bs.length)
+  | [], i, acc, st, _, ha, _, _, _ => by simpa [recompGo] using ha
+  | b :: bs, i, acc, st, hs, ha, hb, hB, hl => by
+    simp only [recompGo] at hs ⊢
+    let s1 := scaleW (Fp61.ofNat (2 ^ i)) b st
+    let s2 := addW acc s1.1 s1.2
+    have hs2 : Sat s2.2 v := Sat.of_ext (recompGo_ext (i + 1) s2.1 bs s2.2) hs
+    have hs1 : Sat s1.2 v := Sat.of_ext (edge1_ext _ _ _ _) hs2
+    have h1 : v s1.1 = Fp61.mul (Fp61.ofNat (2 ^ i)) (v b) := edgeOk_scale _ _ _ v (hs1.1 _ (edge1_mem _ _ _ _))
+    have h2 : v s2.1 = Fp61.add (v acc) (v s1.1) := edgeOk_add _ _ _ v (hs2.1 _ (edge1_mem _ _ _ _))
+    have hb0 : (v b).val = B i := hb 0 (by simp)
+    have hlt : (v acc).val < 2 ^ i := by
+      rw [ha]; exact bsum_lt B i (fun j hj => hB j (by simp; omega))
+    have hv : (v s2.1).val = bsum B (i + 1) := by
+      rw [addScaled_val acc b s1.1 s2.1 i _ v rfl h1 h2 hlt (by rw [hb0]; exact hB i (by simp)) (by simp at hl; omega),
+        ha, hb0]; rfl
+    have := recompGo_sound v B bs (i + 1) s2.1 s2.2 hs hv
+      (fun k hk => by
+        have := hb (k + 1) (by simp; omega); simp only [List.getElem_cons_succ] at this
+        rw [this]; congr 1; omega)
+      (fun j hj => hB j (by simp; omega)) (by simp at hl; omega)
+    rw [this]; congr 1; simp; omega
+
+theorem bitsW_good (x w : Nat) (act : Option Nat) : Good (bitsW x w act) := by
+  intro st hi
+  obtain ⟨e1, i1⟩ := boolsW_good act w st hi
+  unfold bitsW
+  split
+  · exact ⟨Ext.refl st, hi⟩
+  · split
+    · exact constBitsW_good _ w st hi
+    · split
+      · exact ⟨Ext.refl st, hi⟩
+      · split
+        · rename_i h; rw [h] at e1 i1; exact ⟨e1, i1⟩
+        · rename_i b0 bs s1 h
+          rw [h] at e1 i1
+          obtain ⟨e2, i2⟩ := recompGo_good 1 b0 bs _ i1
+          obtain ⟨e3, i3⟩ := subW_good x _ _ i2
+          obtain ⟨e4, i4⟩ := zeroW_good _ act _ i3
+          exact ⟨e1.trans (e2.trans (e3.trans e4)), i4⟩
+
+theorem bitsW_length (x w : Nat) (act : Option Nat) (st : LSt) : (bitsW x w act st).1.length = w := by
+  have hl := boolsW_length act w st
+  unfold bitsW
+  split
+  · simp_all
+  · split
+    · exact constBitsW_length _ w st
+    · split
+      · simp_all
+      · split
+        · rename_i h; rw [h] at hl; simp at hl; omega
+        · rename_i h; rw [h] at hl; exact hl
+
+/-- **Bits.** On `x < 2^w` (`w ≤ 59`), bit `i` of `bitsW x w` is bit `i` of `x`. -/
+theorem bitsW_sound (x w : Nat) (act : Option Nat) (st : LSt) (hi : Inv st) (v : Assign)
+    (hs : Sat (bitsW x w act st).2 v) (hon : On v act) (hw : w ≤ 59) (hx : (v x).val < 2 ^ w) :
+    ∀ i < w, (v ((bitsW x w act st).1.getD i 0)).val = ((v x).val.testBit i).toNat := by
+  intro i hiw
+  have hlen := bitsW_length x w act st
+  have hl := boolsW_length act w st
+  have hbool := boolsW_sound act v hon w st hi
+  have i1 := (boolsW_good act w st hi).2
+  by_cases h1 : w = 1
+  · subst h1
+    have hi0 : i = 0 := by omega
+    subst hi0
+    simp only [bitsW, ↓reduceIte, List.getD_cons_zero, Nat.testBit_zero]
+    rcases Nat.lt_or_ge (v x).val 1 with h | h
+    · have : (v x).val = 0 := by omega
+      simp [this]
+    · have : (v x).val = 1 := by simp at hx; omega
+      simp [this]
+  cases hc : constOf st x with
+  | some c =>
+    simp only [bitsW, if_neg h1, hc] at hs hlen ⊢
+    rw [getD_of_lt _ _ (by omega)]
+    have hsx : Sat st v := Sat.of_ext (constBitsW_good _ w st hi).1 hs
+    rw [constOf_val st hi v hsx x c hc]
+    exact constBitsW_sound c.val v w st hi hs i hiw
+  | none =>
+    have h0 : ¬ w = 0 := by omega
+    rcases hbs : boolsW act w st with ⟨bl, s1⟩
+    rw [hbs] at hl hbool i1
+    cases bl with
+    | nil => simp at hl; omega
+    | cons b0 bs =>
+      simp only [bitsW, if_neg h1, hc, if_neg h0, hbs] at hs hlen ⊢
+      simp only at hbool i1 hl
+      rw [getD_of_lt _ _ (by simp at hl ⊢; omega)]
+      let s2 := recompGo 1 b0 bs s1
+      let s3 := subW x s2.1 s2.2
+      have i2 := (recompGo_good 1 b0 bs _ i1).2
+      have hs3 : Sat s3.2 v := Sat.of_ext (zeroW_good s3.1 act s3.2 (subW_good x _ _ i2).2).1 hs
+      have hs2 : Sat s2.2 v := Sat.of_ext (subW_good x _ _ i2).1 hs3
+      have hs1 : Sat s1 v := Sat.of_ext (recompGo_ext 1 b0 bs _) hs2
+      have hb := hbool hs1
+      let B : Nat → Nat := fun j => (v ((b0 :: bs).getD j 0)).val
+      have hB : ∀ j < w, B j ≤ 1 := fun j hj => by
+        simp only [B]; rw [getD_of_lt _ _ (by omega)]; exact hb _ (List.getElem_mem _)
+      have hrec := recompGo_sound v B bs 1 b0 _ hs2
+        (by simp [B, bsum])
+        (fun k hk => by
+          simp only [B]; rw [getD_of_lt _ _ (by simp; omega)]; simp only [Nat.add_comm 1 k, List.getElem_cons_succ])
+        (fun j hj => hB j (by simp at hl; omega)) (by simp at hl; omega)
+      have hz := zeroW_val s3.1 act s3.2 v hs hon
+      have hd := subW_val x s2.1 s2.2 v hs3
+      rw [eq_zero_iff_iv] at hz; rw [hz] at hd
+      have := iv_lt (v x); have := iv_lt (v s2.1); have := iv_nonneg (v x); have := iv_nonneg (v s2.1)
+      have heq : (v x).val = (v s2.1).val := by simp only [iv] at *; omega
+      have hlw : 1 + bs.length = w := by simp at hl; omega
+      rw [hlw] at hrec
+      have := bsum_bits B w (v x).val hB (by rw [heq]; exact hrec.symm) i hiw
+      simp only [B] at this
+      rw [getD_of_lt _ _ (by simp at hl; omega)] at this
+      exact this
+
+/-- The bitwise word operations. -/
+inductive BitOp where
+  | and
+  | or
+  | xor
+  deriving DecidableEq, Repr
+
+/-- The operation on one bit. -/
+def BitOp.f : BitOp → Bool → Bool → Bool
+  | .and, a, b => a && b
+  | .or, a, b => a || b
+  | .xor, a, b => Bool.xor a b
+
+/-- The operation on words. -/
+def BitOp.nat : BitOp → Nat → Nat → Nat
+  | .and, a, b => a &&& b
+  | .or, a, b => a ||| b
+  | .xor, a, b => a ^^^ b
+
+/-- The static width of the result (`Lower::word_op`). -/
+def BitOp.width : BitOp → Nat → Nat → Nat
+  | .and, a, b => min a b
+  | _, a, b => max a b
+
+theorem BitOp.testBit_nat (op : BitOp) (x y i : Nat) :
+    (op.nat x y).testBit i = op.f (x.testBit i) (y.testBit i) := by
+  cases op <;> simp [BitOp.nat, BitOp.f]
+
+/-- One result bit from bits `a`, `c`: `a c`, `a + c - a c`, `a + c - 2 a c`. -/
+def bitOpW : BitOp → Nat → Nat → LSt → Nat × LSt
+  | .and, a, c, st => mulW a c st
+  | .or, a, c, st =>
+    let s1 := mulW a c st
+    let s2 := addW a c s1.2
+    subW s2.1 s1.1 s2.2
+  | .xor, a, c, st =>
+    let s1 := mulW a c st
+    let s2 := addW a c s1.2
+    let s3 := scaleW (Fp61.ofNat 2) s1.1 s2.2
+    subW s2.1 s3.1 s3.2
+
+/-- The place value of result bit `i`: the bit at `i = 0`, `2^i bit` after. -/
+def bitTermW (i b : Nat) (st : LSt) : Nat × LSt :=
+  if i = 0 then (b, st) else scaleW (Fp61.ofNat (2 ^ i)) b st
+
+def bitwiseGo (op : BitOp) (xb yb : List Nat) (zero : Nat) : Nat → Nat → Option Nat → LSt → Option Nat × LSt
+  | _, 0, acc, st => (acc, st)
+  | i, n + 1, acc, st =>
+    let s1 := bitOpW op (xb.getD i zero) (yb.getD i zero) st
+    let s2 := bitTermW i s1.1 s1.2
+    let s3 := accW acc s2.1 s2.2
+    bitwiseGo op xb yb zero (i + 1) n (some s3.1) s3.2
+
+/-- `Lower::word_op` on `And`/`Or`/`Xor` (after the mask shortcut, which is the caller's): both
+operands to bits, a shared constant `0` for missing bits, then the recombined result. -/
+def bitwiseW (op : BitOp) (x bx y by_ : Nat) (act : Option Nat) (st : LSt) : Nat × LSt :=
+  let s1 := bitsW x bx act st
+  let s2 := bitsW y by_ act s1.2
+  let s3 := konstW Fp61.zero s2.2
+  let n := max s1.1.length s2.1.length
+  let r := bitwiseGo op s1.1 s2.1 s3.1 0 (min n (max (op.width bx by_) 1)) none s3.2
+  (r.1.getD s3.1, r.2)
+
+theorem subW_ext (a b : Nat) (st : LSt) : Ext st (subW a b st).2 :=
+  (edge1_ext _ _ _ st).trans (edge1_ext _ _ _ _)
+
+theorem subW_eq (a b : Nat) (st : LSt) (v : Assign) (hs : Sat (subW a b st).2 v) :
+    v (subW a b st).1 = Fp61.add (v a) (Fp61.mul (Fp61.neg Fp61.one) (v b)) := by
+  let s1 := scaleW (Fp61.neg Fp61.one) b st
+  have hs1 : Sat s1.2 v := Sat.of_ext (edge1_ext _ _ _ s1.2) hs
+  have h1 : v s1.1 = Fp61.mul (Fp61.neg Fp61.one) (v b) := edgeOk_scale _ _ _ v (hs1.1 _ (edge1_mem _ _ _ st))
+  have h2 : v (subW a b st).1 = Fp61.add (v a) (v s1.1) := edgeOk_add _ _ _ v (hs.1 _ (edge1_mem _ _ _ s1.2))
+  rw [h2, h1]
+
+theorem bitOpW_good (op : BitOp) (a c : Nat) : Good (bitOpW op a c) := by
+  intro st hi
+  cases op with
+  | and => exact edge1_good _ _ _ st hi
+  | or =>
+    obtain ⟨e1, i1⟩ := edge1_good .mul [] [a, c] st hi
+    obtain ⟨e2, i2⟩ := edge1_good .add [] [a, c] _ i1
+    obtain ⟨e3, i3⟩ := subW_good _ _ _ i2
+    exact ⟨e1.trans (e2.trans e3), i3⟩
+  | xor =>
+    obtain ⟨e1, i1⟩ := edge1_good .mul [] [a, c] st hi
+    obtain ⟨e2, i2⟩ := edge1_good .add [] [a, c] _ i1
+    obtain ⟨e3, i3⟩ := edge1_good _ _ _ _ i2
+    obtain ⟨e4, i4⟩ := subW_good _ _ _ i3
+    exact ⟨e1.trans (e2.trans (e3.trans e4)), i4⟩
+
+theorem fp_of_bit (a : Fp61) (p : Bool) (h : a.val = p.toNat) : a = Fp61.ofNat p.toNat :=
+  Fp61.ext (by rw [h]; cases p <;> rfl)
+
+theorem bitOpW_val (op : BitOp) (a c : Nat) (st : LSt) (v : Assign) (p q : Bool)
+    (ha : (v a).val = p.toNat) (hc : (v c).val = q.toNat) (hs : Sat (bitOpW op a c st).2 v) :
+    (v (bitOpW op a c st).1).val = (op.f p q).toNat := by
+  have ha' := fp_of_bit _ _ ha
+  have hc' := fp_of_bit _ _ hc
+  cases op with
+  | and =>
+    simp only [bitOpW, mulW] at hs ⊢
+    rw [edgeOk_mul _ _ _ v (hs.1 _ (edge1_mem _ _ _ _)), ha', hc']
+    cases p <;> cases q <;> rfl
+  | or =>
+    simp only [bitOpW, mulW, addW] at hs ⊢
+    have hs2 := Sat.of_ext (subW_ext _ _ _) hs
+    have hs1 := Sat.of_ext (edge1_ext _ _ _ _) hs2
+    rw [subW_eq _ _ _ v hs, edgeOk_add _ _ _ v (hs2.1 _ (edge1_mem _ _ _ _)),
+      edgeOk_mul _ _ _ v (hs1.1 _ (edge1_mem _ _ _ _)), ha', hc']
+    cases p <;> cases q <;> rfl
+  | xor =>
+    simp only [bitOpW, mulW, addW, scaleW] at hs ⊢
+    have hs3 := Sat.of_ext (subW_ext _ _ _) hs
+    have hs2 := Sat.of_ext (edge1_ext _ _ _ _) hs3
+    have hs1 := Sat.of_ext (edge1_ext _ _ _ _) hs2
+    rw [subW_eq _ _ _ v hs, edgeOk_add _ _ _ v (hs2.1 _ (edge1_mem _ _ _ _)),
+      edgeOk_scale _ _ _ v (hs3.1 _ (edge1_mem _ _ _ _)), edgeOk_mul _ _ _ v (hs1.1 _ (edge1_mem _ _ _ _)), ha', hc']
+    cases p <;> cases q <;> rfl
+
+theorem bitOpW_ext (op : BitOp) (a c : Nat) (st : LSt) : Ext st (bitOpW op a c st).2 := by
+  cases op with
+  | and => exact edge1_ext _ _ _ st
+  | or => exact (edge1_ext _ _ _ st).trans ((edge1_ext _ _ _ _).trans (subW_ext _ _ _))
+  | xor => exact (edge1_ext _ _ _ st).trans ((edge1_ext _ _ _ _).trans ((edge1_ext _ _ _ _).trans (subW_ext _ _ _)))
+
+theorem bitTermW_ext (i b : Nat) (st : LSt) : Ext st (bitTermW i b st).2 := by
+  unfold bitTermW; split
+  · exact Ext.refl st
+  · exact edge1_ext _ _ _ st
+
+theorem accW_ext (acc : Option Nat) (t : Nat) (st : LSt) : Ext st (accW acc t st).2 := by
+  cases acc with
+  | none => exact Ext.refl st
+  | some a => exact edge1_ext _ _ _ st
+
+theorem bitwiseGo_ext (op : BitOp) (xb yb : List Nat) (zero : Nat) :
+    ∀ (i n : Nat) (acc : Option Nat) (st : LSt), Ext st (bitwiseGo op xb yb zero i n acc st).2
+  | _, 0, _, st => Ext.refl st
+  | i, n + 1, acc, st => by
+    simp only [bitwiseGo]
+    exact (bitOpW_ext _ _ _ st).trans ((bitTermW_ext _ _ _).trans ((accW_ext _ _ _).trans
+      (bitwiseGo_ext op xb yb zero _ n _ _)))
+
+theorem bitwiseGo_good (op : BitOp) (xb yb : List Nat) (zero : Nat) :
+    ∀ (i n : Nat) (acc : Option Nat), Good (bitwiseGo op xb yb zero i n acc)
+  | _, 0, _ => fun st hi => ⟨Ext.refl st, hi⟩
+  | i, n + 1, acc => fun st hi => by
+    refine ⟨bitwiseGo_ext op xb yb zero i (n + 1) acc st, ?_⟩
+    simp only [bitwiseGo]
+    let s1 := bitOpW op (xb.getD i zero) (yb.getD i zero) st
+    let s2 := bitTermW i s1.1 s1.2
+    obtain ⟨_, i1⟩ := bitOpW_good op (xb.getD i zero) (yb.getD i zero) st hi
+    have i2 : Inv s2.2 := by
+      simp only [s2]; unfold bitTermW; split
+      · exact i1
+      · exact (edge1_good _ _ _ _ i1).2
+    have i3 : Inv (accW acc s2.1 s2.2).2 := by
+      cases acc with
+      | none => exact i2
+      | some a => exact (edge1_good _ _ _ _ i2).2
+    exact (bitwiseGo_good op xb yb zero _ n _ _ i3).2
+
+/-- The running sum of the result bits computed so far. -/
+def AccB (v : Assign) (F : Nat → Nat) (i : Nat) : Option Nat → Prop
+  | none => i = 0
+  | some a => 0 < i ∧ (v a).val = bsum F i
+
+theorem bitwiseGo_sound (op : BitOp) (xb yb : List Nat) (zero : Nat) (v : Assign) (x y : Nat)
+    (hxb : ∀ j, (v (xb.getD j zero)).val = (x.testBit j).toNat)
+    (hyb : ∀ j, (v (yb.getD j zero)).val = (y.testBit j).toNat) :
+    ∀ (n i : Nat) (acc : Option Nat) (st : LSt), Sat (bitwiseGo op xb yb zero i n acc st).2 v →
+      AccB v (fun j => (op.f (x.testBit j) (y.testBit j)).toNat) i acc → i + n ≤ 59 →
+      AccB v (fun j => (op.f (x.testBit j) (y.testBit j)).toNat) (i + n) (bitwiseGo op xb yb zero i n acc st).1
+  | 0, i, acc, st, _, ha, _ => by simpa [bitwiseGo] using ha
+  | n + 1, i, acc, st, hs, ha, hl => by
+    simp only [bitwiseGo] at hs ⊢
+    let F : Nat → Nat := fun j => (op.f (x.testBit j) (y.testBit j)).toNat
+    let s1 := bitOpW op (xb.getD i zero) (yb.getD i zero) st
+    let s2 := bitTermW i s1.1 s1.2
+    let s3 := accW acc s2.1 s2.2
+    have hs3 : Sat s3.2 v := Sat.of_ext (bitwiseGo_ext op xb yb zero _ n _ _) hs
+    have hs2 : Sat s2.2 v := Sat.of_ext (accW_ext _ _ _) hs3
+    have hs1 : Sat s1.2 v := Sat.of_ext (bitTermW_ext _ _ _) hs2
+    have hF : ∀ j, F j ≤ 1 := fun j => Bool.toNat_le _
+    have hbit : (v s1.1).val = F i := bitOpW_val op _ _ st v _ _ (hxb i) (hyb i) hs1
+    have hnext : AccB v F (i + 1) (some s3.1) := by
+      refine ⟨by omega, ?_⟩
+      cases acc with
+      | none =>
+        simp only [AccB] at ha; subst ha
+        simp only [s3, s2, accW, bitTermW, ↓reduceIte]
+        rw [hbit]; simp [bsum]
+      | some a =>
+        obtain ⟨hpos, hav⟩ := ha
+        have hne : i ≠ 0 := by omega
+        simp only [s3, accW] at hs3 ⊢
+        simp only [s2, bitTermW, if_neg hne] at hs3 hs2 ⊢
+        simp only [addW, scaleW] at hs3 hs2 ⊢
+        have h1 := edgeOk_scale _ _ _ v (hs2.1 _ (edge1_mem _ _ _ _))
+        have h2 := edgeOk_add _ _ _ v (hs3.1 _ (edge1_mem _ _ _ _))
+        have hlt : (v a).val < 2 ^ i := by rw [hav]; exact bsum_lt F i (fun j _ => hF j)
+        rw [addScaled_val a s1.1 _ _ i _ v rfl h1 h2 hlt (by rw [hbit]; exact hF i) (by omega), hav, hbit]
+        rfl
+    have := bitwiseGo_sound op xb yb zero v x y hxb hyb n (i + 1) (some s3.1) s3.2 hs hnext (by omega)
+    rw [show i + (n + 1) = i + 1 + n by omega]; exact this
+
+theorem bitwiseW_good (op : BitOp) (x bx y by_ : Nat) (act : Option Nat) : Good (bitwiseW op x bx y by_ act) := by
+  intro st hi
+  obtain ⟨e1, i1⟩ := bitsW_good x bx act st hi
+  obtain ⟨e2, i2⟩ := bitsW_good y by_ act _ i1
+  obtain ⟨e3, i3⟩ := konstW_good Fp61.zero _ i2
+  obtain ⟨e4, i4⟩ := bitwiseGo_good op _ _ _ 0 _ none _ i3
+  exact ⟨e1.trans (e2.trans (e3.trans e4)), i4⟩
+
+/-- Bit `j` of a wire's bit list, or the shared zero past its width. -/
+theorem bits_getD (x w zero : Nat) (act : Option Nat) (st : LSt) (hi : Inv st) (v : Assign)
+    (hs : Sat (bitsW x w act st).2 v) (hon : On v act) (hw : w ≤ 59) (hx : (v x).val < 2 ^ w)
+    (hz : (v zero).val = 0) (j : Nat) :
+    (v ((bitsW x w act st).1.getD j zero)).val = ((v x).val.testBit j).toNat := by
+  by_cases hj : j < w
+  · have := bitsW_sound x w act st hi v hs hon hw hx j hj
+    rw [getD_of_lt _ _ (by rw [bitsW_length]; exact hj)] at this ⊢
+    exact this
+  · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [bitsW_length]; omega)]
+    simp only [Option.getD_none, hz]
+    rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hx (Nat.pow_le_pow_right (by decide) (by omega)))]
+    rfl
+
+/-- **Bitwise.** On `x < 2^bx`, `y < 2^by` (both `≤ 59`), `bitwiseW op` is `op` on the values, and
+it is `< 2^(op.width bx by)`. -/
+theorem bitwiseW_sound (op : BitOp) (x bx y by_ : Nat) (act : Option Nat) (st : LSt) (hi : Inv st)
+    (v : Assign) (hs : Sat (bitwiseW op x bx y by_ act st).2 v) (hon : On v act) (hbx : bx ≤ 59)
+    (hby : by_ ≤ 59) (hx : (v x).val < 2 ^ bx) (hy : (v y).val < 2 ^ by_) :
+    (v (bitwiseW op x bx y by_ act st).1).val = op.nat (v x).val (v y).val ∧
+    (v (bitwiseW op x bx y by_ act st).1).val < 2 ^ (op.width bx by_) := by
+  let s1 := bitsW x bx act st
+  let s2 := bitsW y by_ act s1.2
+  let s3 := konstW Fp61.zero s2.2
+  have i1 := (bitsW_good x bx act st hi).2
+  have i2 := (bitsW_good y by_ act _ i1).2
+  have hl1 := bitsW_length x bx act st
+  have hl2 := bitsW_length y by_ act s1.2
+  let L := min (max s1.1.length s2.1.length) (max (op.width bx by_) 1)
+  have hs3 : Sat s3.2 v := Sat.of_ext (bitwiseGo_ext op _ _ _ 0 L none _) hs
+  have hs2 : Sat s2.2 v := Sat.of_ext (edge1_ext _ _ _ _) hs3
+  have hs1 : Sat s1.2 v := Sat.of_ext (bitsW_good y by_ act _ i1).1 hs2
+  have hz : (v s3.1).val = 0 := by rw [konstW_val _ _ v hs3]; rfl
+  have hxb := bits_getD x bx s3.1 act st hi v hs1 hon hbx hx hz
+  have hyb := bits_getD y by_ s3.1 act s1.2 i1 v hs2 hon hby hy hz
+  have hL : L ≤ 59 := by simp only [L, s1, s2, hl1, hl2]; cases op <;> simp [BitOp.width] <;> omega
+  have hacc := bitwiseGo_sound op s1.1 s2.1 s3.1 v (v x).val (v y).val hxb hyb L 0 none s3.2 hs rfl (by omega)
+  simp only [Nat.zero_add] at hacc
+  have hbx' : ∀ j, bx ≤ j → (v x).val.testBit j = false := fun j hj =>
+    Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hx (Nat.pow_le_pow_right (by decide) hj))
+  have hby' : ∀ j, by_ ≤ j → (v y).val.testBit j = false := fun j hj =>
+    Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hy (Nat.pow_le_pow_right (by decide) hj))
+  have hzero : ∀ j, L ≤ j → op.f ((v x).val.testBit j) ((v y).val.testBit j) = false := by
+    intro j hj
+    simp only [L, s1, s2, hl1, hl2] at hj
+    cases op with
+    | and =>
+      simp only [BitOp.width] at hj; simp only [BitOp.f]
+      rcases Nat.le_total bx by_ with h | h
+      · rw [hbx' j (by omega)]; rfl
+      · rw [hby' j (by omega)]; simp
+    | or => simp only [BitOp.width] at hj; simp only [BitOp.f]; rw [hbx' j (by omega), hby' j (by omega)]; rfl
+    | xor => simp only [BitOp.width] at hj; simp only [BitOp.f]; rw [hbx' j (by omega), hby' j (by omega)]; rfl
+  have hsum := bsum_bitwise op.f op.nat (v x).val (v y).val L (op.testBit_nat _ _) hzero
+  have hval : (v (bitwiseW op x bx y by_ act st).1).val = op.nat (v x).val (v y).val := by
+    show (v ((bitwiseGo op s1.1 s2.1 s3.1 0 L none s3.2).1.getD s3.1)).val = _
+    rw [← hsum]
+    cases h : (bitwiseGo op s1.1 s2.1 s3.1 0 L none s3.2).1 with
+    | none => rw [h] at hacc; simp only [AccB] at hacc; rw [hacc]; simpa [bsum] using hz
+    | some a => rw [h] at hacc; exact hacc.2
+  refine ⟨hval, ?_⟩
+  rw [hval]
+  cases op with
+  | and =>
+    simp only [BitOp.nat, BitOp.width]
+    rcases Nat.le_total bx by_ with h | h
+    · rw [Nat.min_eq_left h]; rw [Nat.and_comm]; exact Nat.and_lt_two_pow _ hx
+    · rw [Nat.min_eq_right h]; exact Nat.and_lt_two_pow _ hy
+  | or =>
+    simp only [BitOp.nat, BitOp.width]
+    exact Nat.or_lt_two_pow (Nat.lt_of_lt_of_le hx (Nat.pow_le_pow_right (by decide) (by omega)))
+      (Nat.lt_of_lt_of_le hy (Nat.pow_le_pow_right (by decide) (by omega)))
+  | xor =>
+    simp only [BitOp.nat, BitOp.width]
+    exact Nat.xor_lt_two_pow (Nat.lt_of_lt_of_le hx (Nat.pow_le_pow_right (by decide) (by omega)))
+      (Nat.lt_of_lt_of_le hy (Nat.pow_le_pow_right (by decide) (by omega)))
+
 /-! ## Teeth
 
 Each tooth runs a gadget from a concrete state, fills the wires by evaluating its edges from a
@@ -1163,6 +1783,18 @@ def divremWeak (x d bq br : Nat) (act : Option Nat) (st : LSt) : (Nat × Nat) ×
       (vals [(0, 7), (1, 2), (2, 2), (4, 250), (10, 3), (12, 251)])) = true ∧
     satB (divremW 0 1 3 3 3 none (emptySt 2)).2 (fill (divremW 0 1 3 3 3 none (emptySt 2)).2
       (vals [(0, 7), (1, 2), (2, 2), (4, 250), (10, 3), (12, 251), (18, 0), (20, 248)])) = false := by
+  decide +kernel
+
+/-- `bitsW` without the recomposition check: booleans that need not be the bits of `x`. -/
+def bitsWeak (w : Nat) (act : Option Nat) (st : LSt) : List Nat × LSt := boolsW act w st
+
+-- Input: wire 0 is `x = 1`. The bit witnesses of `bitsW 0 2` are wires 1 and 6 (`bitsWeak 2`: the
+-- same). The forgery: bits `(0, 1)`, booleans whose recomposition is `2`, not `x`.
+#tooth tooth_bits_recomposition :
+    satB (bitsW 0 2 none (emptySt 1)).2 (fill (bitsW 0 2 none (emptySt 1)).2 (vals [(0, 1), (1, 1), (6, 0)])) = true ∧
+    satB (bitsWeak 2 none (emptySt 1)).2 (fill (bitsWeak 2 none (emptySt 1)).2 (vals [(0, 1), (1, 0), (6, 1)])) = true ∧
+    (bitsWeak 2 none (emptySt 1)).1 = [1, 6] ∧
+    satB (bitsW 0 2 none (emptySt 1)).2 (fill (bitsW 0 2 none (emptySt 1)).2 (vals [(0, 1), (1, 0), (6, 1)])) = false := by
   decide +kernel
 
 end Dsig.Hypergraph.Weld
