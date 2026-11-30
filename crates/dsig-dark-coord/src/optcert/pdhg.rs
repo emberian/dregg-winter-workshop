@@ -249,8 +249,10 @@ pub struct PdhgResult {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PdhgError {
-    /// No iterate up to `max_iters` gave a certificate passing the exact check.
-    NoCertificateWithin(usize),
+    /// No iterate up to `iters` gave a certificate passing the exact check. `screened_out`
+    /// counts iterates whose float gap estimate already exceeded the bound, `attempts` the exact
+    /// extractions tried, and `last_refusal` says why the last one failed.
+    NoCertificateWithin { iters: usize, screened_out: usize, attempts: usize, last_refusal: Option<String> },
     Shape,
 }
 
@@ -304,6 +306,8 @@ pub fn solve(true_lp: &Lp, solve_lp: &Lp, gap: &GapBound, opts: &Options, warm: 
     let mut since_restart = 0usize;
     let mut restarts = 0usize;
     let mut attempts = 0usize;
+    let mut screened_out = 0usize;
+    let mut last_refusal: Option<String> = None;
     let mut atx = vec![0.0; n];
     let mut ax = vec![0.0; m];
     let mut ax_new = vec![0.0; m];
@@ -400,14 +404,19 @@ pub fn solve(true_lp: &Lp, solve_lp: &Lp, gap: &GapBound, opts: &Options, warm: 
             for (xs, ys) in [(&x, &y), (&x_avg, &y_avg)] {
                 let (xo, yo) = unscale(xs, ys);
                 if !float_gap_ok(true_lp, &xo, &yo, gap) {
+                    screened_out += 1;
                     continue;
                 }
                 attempts += 1;
-                if let Ok(cert) = extract(true_lp, &xo, &yo, opts.cert_bits) {
-                    if cert.check(true_lp, gap).is_ok() {
-                        let cert_bits = cert.max_bits();
-                        return Ok(PdhgResult { iterations: k, certificate: cert, cert_bits, restarts, extraction_attempts: attempts });
-                    }
+                match extract(true_lp, &xo, &yo, opts.cert_bits) {
+                    Ok(cert) => match cert.check(true_lp, gap) {
+                        Ok(_) => {
+                            let cert_bits = cert.max_bits();
+                            return Ok(PdhgResult { iterations: k, certificate: cert, cert_bits, restarts, extraction_attempts: attempts });
+                        }
+                        Err(e) => last_refusal = Some(format!("{e:?}")),
+                    },
+                    Err(e) => last_refusal = Some(format!("{e:?}")),
                 }
             }
         }
@@ -455,7 +464,7 @@ pub fn solve(true_lp: &Lp, solve_lp: &Lp, gap: &GapBound, opts: &Options, warm: 
             }
         }
     }
-    Err(PdhgError::NoCertificateWithin(opts.max_iters))
+    Err(PdhgError::NoCertificateWithin { iters: opts.max_iters, screened_out, attempts, last_refusal })
 }
 
 /// A float estimate of the certified gap, to skip exact extraction on hopeless iterates.

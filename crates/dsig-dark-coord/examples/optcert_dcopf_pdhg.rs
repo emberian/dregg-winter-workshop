@@ -53,6 +53,10 @@ fn main() {
                                     1.0 - to_f64(&v.dual) / o
                                 )
                             }
+                            Err(pdhg::PdhgError::NoCertificateWithin { iters, screened_out, attempts, last_refusal }) => {
+                                let why: String = last_refusal.unwrap_or_default().chars().filter(|c| c.is_alphanumeric() || *c == ' ').take(40).collect();
+                                format!("\"error\":\"none within {iters}\",\"screened_out\":{screened_out},\"attempts\":{attempts},\"last_refusal\":\"{why}\"")
+                            }
                             Err(e) => format!("\"error\":\"{e:?}\""),
                         };
                         println!(
