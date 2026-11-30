@@ -239,23 +239,40 @@ theorem lpn_wrong_output_rare {T K N n1 : Nat} (X : Mat Int T K) (W : Mat Int K 
 
 /-! ## 4. Deployed dual-distinguisher bound -/
 
+/-- `acc * prod_{i < m} (a - i)`, accumulator form so the kernel evaluates it as a loop. -/
+def prodDescAcc (a : Nat) : Nat → Nat → Nat
+  | 0, acc => acc
+  | m + 1, acc => prodDescAcc a m ((a - m) * acc)
+
 /-- `prod_{i < m} (a - i)`. -/
-def prodDesc (a : Nat) : Nat → Nat
-  | 0 => 1
-  | m + 1 => (a - m) * prodDesc a m
+def prodDesc (a m : Nat) : Nat := prodDescAcc a m 1
+
+theorem prodDescAcc_eq (a : Nat) : ∀ m acc, prodDescAcc a m acc = acc * prodDescAcc a m 1
+  | 0, acc => (Nat.mul_one acc).symm
+  | m + 1, acc => by
+    show prodDescAcc a m ((a - m) * acc) = acc * prodDescAcc a m ((a - m) * 1)
+    rw [prodDescAcc_eq a m ((a - m) * acc), prodDescAcc_eq a m ((a - m) * 1), Nat.mul_one, ← Nat.mul_assoc,
+      Nat.mul_comm acc (a - m)]
+
+/-- The recursive reading: `prod_{i < m + 1} (a - i) = (a - m) * prod_{i < m} (a - i)`. -/
+theorem prodDesc_succ (a m : Nat) : prodDesc a (m + 1) = (a - m) * prodDesc a m := by
+  show prodDescAcc a m ((a - m) * 1) = (a - m) * prodDescAcc a m 1
+  rw [prodDescAcc_eq a m ((a - m) * 1), Nat.mul_one]
 
 /-- `prod_{i <= n1} (K - t - i) * 2^bits <= prod_{i <= n1} (K - i)`. -/
 def dualOk (K n1 t bits : Nat) : Bool := Nat.ble (prodDesc (K - t) (n1 + 1) * 2 ^ bits) (prodDesc K (n1 + 1))
 
 theorem dualOk_iff (K n1 t bits : Nat) :
-    dualOk K n1 t bits = true ↔ prodDesc (K - t) (n1 + 1) * 2 ^ bits ≤ prodDesc K (n1 + 1) := by
-  unfold dualOk; exact Nat.ble_eq
+    dualOk K n1 t bits = true ↔ prodDesc (K - t) (n1 + 1) * 2 ^ bits ≤ prodDesc K (n1 + 1) :=
+  ⟨Nat.le_of_ble_eq_true, Nat.ble_eq_true_of_le⟩
 
+set_option maxRecDepth 100000 in
 /-- The deployed parameters of `LpnParams::deployed` (`K = 5120, 6144, 17408`, `n1 = 1024`). -/
 theorem deployed_dual_ok :
     dualOk 5120 1024 387 130 = true ∧ dualOk 6144 1024 473 130 = true ∧ dualOk 17408 1024 1422 130 = true :=
   ⟨rfl, rfl, rfl⟩
 
+set_option maxRecDepth 100000 in
 /-- Each deployed `t` is the least one: `t - 1` fails. -/
 theorem deployed_t_minimal :
     dualOk 5120 1024 386 130 = false ∧ dualOk 6144 1024 472 130 = false ∧ dualOk 17408 1024 1421 130 = false :=
