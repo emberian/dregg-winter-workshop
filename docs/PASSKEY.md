@@ -133,6 +133,12 @@ and 7%. All three run over `F_p` and cross to the bit table through BitZ bridges
 the next work is, as §3.3 says: moving SHA-256 to `GF(2)` carry chains, and the automaton to a
 binary lookup.
 
+**With the XOR-AND SHA-256 backend** (`ShaBackend::XorAnd`, `SEMANTIC_ZKVM.md` §3.5; bb2,
+32 threads, `76c9961`, median of 3): the seven blocks prove in 0.26 s instead of 8.71 s and take
+22,120 bytes instead of 2,070,174; the whole proof is 3,894,124 bytes in 24.8 s (verify 366 ms),
+of which P-256 is 18.9 s and 2,734,416 bytes. `tests/passkey.rs` runs its suite against either
+backend (`PANZK_SHA_BACKEND`).
+
 **Where P-256's cost is.** The P-256 coprocessor alone on a spine (`tests/ecdsa.rs`,
 `honest_fixed_statement_proves`, hbox, `DSIG_THREADS=4`, three runs): its proof is 3,362,046
 bytes, and the ECDSA part of it is 2,737,828. That part splits into the descriptor's PIOP (445,162
