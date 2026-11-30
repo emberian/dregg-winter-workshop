@@ -86,16 +86,20 @@ def vlinkReason (L : List (OTName × Term)) (rs : List (String × Report)) : Str
             | .cdef n _ => s!"constant {n.comps}"
             | .tdef n .. => s!"type {n.comps} (type definitions are not covered)"
           return s!"{path}: an export records {what}, which disagrees with the definition list"
+  if !PanZk.HolMeta.recordedB L (rs.map Prod.snd) then
+    return "an entry of the definition list is not a constant definition any export records"
   return "unknown"
 
 /-- Replay OpenTheory articles and print the theorems they export. With
 `--link`, also link them in the order given (see `PanZk.OpenTheory.Link`)
 and list every axiom no earlier article exports. The verified check `PanZk.HolMeta.linkValidate` also runs and
 prints its own count of open axioms (`VLINK`); that count is the one
-`linked_validated` is about. Exit status: 0 when
-everything checks (and, with `--link`, no axiom is open), 1 on a checker or
-link failure, 2 on bad usage, 3 when everything links but axioms stay
-open. -/
+`linked_validated` is about, and `BASE` says whether `linked_bool` applies.
+Exit status: 0 when everything checks (and, with `--link`, the verified
+check succeeds and every open axiom is one of `bool_defs`' axioms, so
+`linked_bool` applies), 1 on a checker failure, a name-linker failure or
+a refusal by the verified check, 2 on bad usage, 3 when the verified check
+succeeds but some open axiom is not the base's. -/
 def main (args : List String) : IO UInt32 := do
   let link := args.contains "--link"
   let files := args.filter (fun a => a != "--link" && a != "--open" && a != "--lean-axioms")
@@ -126,10 +130,11 @@ def main (args : List String) : IO UInt32 := do
     if failed then
       IO.eprintln "LINK not attempted: an article failed to check"
       return 1
+    let mut nameFail := false
     match Link.linkReports reports.toList with
     | .error e =>
       IO.eprintln s!"LINK FAIL {e}"
-      return 1
+      nameFail := true
     | .ok ls =>
       let mut total := 0
       for a in ls do
@@ -138,6 +143,7 @@ def main (args : List String) : IO UInt32 := do
         for ax in a.open_ do
           IO.println s!"  open: {ppThm { hyps := ax.hyps, concl := ax.concl, axioms := [], defs := [] }}"
       IO.println s!"LINK total open axioms: {total}"
+    do
       let rs := reports.toList.map Prod.snd
       let L := defList rs
       match PanZk.HolMeta.linkValidate L rs with
@@ -152,7 +158,8 @@ def main (args : List String) : IO UInt32 := do
           let k := key a
           if acc.any (same k) then acc else k :: acc) ([] : List (List Term × Term))
         IO.println s!"VLINK verified: definitions={L.length} open={U.length} distinct={distinct.length}"
-        if PanZk.HolMeta.baseOpenB L U then
+        let base := PanZk.HolMeta.baseOpenB L U
+        if base then
           IO.println "BASE every open axiom is one of bool_defs' axioms: linked_bool applies, so every export holds in the base with no hypothesis"
         else
           let off := U.filter fun a => !(a.hyps.isEmpty &&
@@ -177,8 +184,10 @@ def main (args : List String) : IO UInt32 := do
         if args.contains "--open" then
           for (hs, c) in distinct.reverse do
             IO.println s!"  vopen: {ppThm { hyps := hs, concl := c, axioms := [], defs := [] }}"
+        if nameFail then return 1
+        -- 0: linked_bool applies; 3: verified, but some open axioms are not the base's
+        return if base then 0 else 3
       | none =>
         IO.println s!"VLINK rejected: {vlinkReason L reports.toList}"
-      -- 3: every article checked and linked, but some axioms stay open
-      if total > 0 then return 3
+        return 1
   return if failed then 1 else 0
