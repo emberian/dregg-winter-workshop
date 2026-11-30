@@ -211,6 +211,16 @@ def parsePolicy (text : String) : Except String PolicySpec := do
   for (h, _) in r.derives do
     if (reqRel, k) :: r.inputs |>.any (·.1 == h.rel) then
       throw s!"line {h.line}: {h.rel} is an input; it cannot be derived"
+  -- a variable used once is a wildcard or a misspelt constant: require `_` or a `name` line
+  let ruleVars (atoms : List SAtom) : List String :=
+    atoms.flatMap fun a => a.args.filterMap fun t => match t with | .name x => some x | _ => none
+  let checkSingletons (l : Nat) (atoms : List SAtom) (bound : List String) : Except String Unit := do
+    let vs := ruleVars atoms
+    for x in vs do
+      if !bound.contains x && vs.count x == 1 then
+        throw s!"line {l}: {x} occurs once; write `_` for any value, or declare `name {x} <value>`"
+  for (h, b) in r.derives do checkSingletons h.line (h :: b) []
+  for (b, l) in r.allows ++ r.denies do checkSingletons l b fields
   let fieldTerms := fields.map STerm.name
   let reqAtom (l : Nat) : SAtom := ⟨reqRel, fieldTerms, l, false⟩
   let decide (rel : String) (l : Nat) : SAtom := ⟨rel, fieldTerms, l, false⟩
@@ -284,6 +294,8 @@ def toolEdbUnapproved : List Fact := toolEdb.take 4
 -- `denied` is reserved even without deny rules; `!!` is rejected
 #guard (parsePolicy "policy v1\ndomain 2\nrequest call(agent)\nderive denied(a) if call(a)\nallow if call(agent)\n").toOption.isNone
 #guard (parsePolicy "policy v1\ndomain 2\nrequest call(agent)\ninput b(x)\nallow if call(agent), !!b(agent)\n").toOption.isNone
+-- a misspelt constant is a singleton variable
+#guard (parsePolicy "policy v1\ndomain 4\nname read_file 1\nrequest call(agent, tool)\ninput grant(a, t)\nallow if grant(agent, read_fiel)\n").toOption.isNone
 
 /-- The manifest `dsig-emit policy` writes: the stratified manifest and the named constants. -/
 def PolicySpec.manifest (s : PolicySpec) : String := s.strat.manifestWith s.names
