@@ -893,7 +893,8 @@ theorem gkrAcc_layers (pre0 : List F) (k0 : Nat) (more : List F) (mu : F) (v : L
     cases h1
 
 /-- **Soundness of one table's GKR.** If the roots the prover's top message gives differ from
-the roots of the true trees (leaves from `C`, `alpha` and `beta`), then for any prover and any
+the roots of the true trees (leaves from the true columns `colTab`: `C` on committed and
+deferred columns, `pub` and the descriptor elsewhere; and `alpha`, `beta`), then for any prover and any
 prefix the GKR's `1 + Σ_{m=1}^{n-1} (m + 2)` challenges (`gkrC`) on which it accepts with its
 claims holding on `C` number at most `1 + Σ_{m=1}^{n-1} (2K + 3m)` in `|S|`. Needs `n ≥ 1` and affine terms, which
 `validateDescriptor` enforces. -/
