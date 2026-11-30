@@ -45,6 +45,7 @@ use dsig_field::libra::{self, LIMB_SLOT_VARS, LibraRounds, LimbMaskBank, limb_ma
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{encode_round_evals, line_round_evals_by};
 use dsig_field::{Ext5, Fp, Transcript, memstat, poly};
+use dsig_whir::pair::{PairParams, PairProof};
 use dsig_whir::{Commitment as WhirCommitment, WhirError, WhirParams, WhirProof, column_vars};
 
 use crate::ir::ColumnKind;
@@ -159,11 +160,65 @@ pub struct ZkPiopProof {
     pub channel_check: Option<GlobalChannelProof>,
     /// The Libra block's first cell, sent only when the batch has no other claim to open.
     pub anchor_eval: Option<Ext5>,
-    pub batch_whir_proof: WhirProof,
-    pub psi_whir_proof: Option<WhirProof>,
+    pub whir: WhirOpenings,
+}
+
+/// The WHIR openings of the batch and `psi` commitments ([`whir_plan`] decides which form a
+/// descriptor uses).
+#[derive(Clone, Debug)]
+pub enum WhirOpenings {
+    /// Each commitment opened by its own proof (`psi` absent without buses).
+    Separate { batch: WhirProof, psi: Option<WhirProof> },
+    /// Both opened by one shared-rounds proof ([`dsig_whir::pair`]).
+    Pair(PairProof),
+}
+
+/// How a descriptor's commitments are made and opened: one shared-rounds pair when the `psi`
+/// stack has exactly the batch's variables and a shipped pair plan exists for that size, separate
+/// shipped schedules otherwise. Prover and verifier both derive it from the descriptor.
+enum WhirPlan {
+    Separate { batch: WhirParams, psi: Option<WhirParams> },
+    Pair(PairParams),
+}
+
+fn whir_plan(batch_vars: usize, psi_vars: Option<usize>) -> Result<WhirPlan, dsig_whir::ScheduleError> {
+    if psi_vars == Some(batch_vars) {
+        if let Ok(p) = PairParams::shipped(batch_vars) {
+            return Ok(WhirPlan::Pair(p));
+        }
+    }
+    let psi = match psi_vars {
+        Some(v) => Some(WhirParams::new(v, true)?),
+        None => None,
+    };
+    Ok(WhirPlan::Separate { batch: WhirParams::new(batch_vars, true)?, psi })
+}
+
+impl WhirPlan {
+    fn batch(&self) -> WhirParams {
+        match self {
+            WhirPlan::Separate { batch, .. } => batch.clone(),
+            WhirPlan::Pair(p) => p.single(),
+        }
+    }
+    fn psi(&self) -> Option<WhirParams> {
+        match self {
+            WhirPlan::Separate { psi, .. } => psi.clone(),
+            WhirPlan::Pair(p) => Some(p.single()),
+        }
+    }
 }
 
 impl ZkPiopProof {
+    /// Encoded lengths of the WHIR openings: `(batch, psi)` when separate, `(pair, 0)` when the
+    /// two commitments share one opening.
+    pub fn whir_bytes(&self) -> (usize, usize) {
+        match &self.whir {
+            WhirOpenings::Separate { batch, psi } => (batch.to_bytes().len(), psi.as_ref().map_or(0, |w| w.to_bytes().len())),
+            WhirOpenings::Pair(pp) => (pp.to_bytes().len(), 0),
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let put_u32 = |out: &mut Vec<u8>, x: usize| out.extend_from_slice(&(x as u32).to_le_bytes());
@@ -230,13 +285,24 @@ impl ZkPiopProof {
             }
             None => out.push(0),
         }
-        put_whir(&mut out, &self.batch_whir_proof);
-        match &self.psi_whir_proof {
-            Some(wp) => {
-                out.push(1);
-                put_whir(&mut out, wp);
+        match &self.whir {
+            WhirOpenings::Separate { batch, psi } => {
+                out.push(0);
+                put_whir(&mut out, batch);
+                match psi {
+                    Some(wp) => {
+                        out.push(1);
+                        put_whir(&mut out, wp);
+                    }
+                    None => out.push(0),
+                }
             }
-            None => out.push(0),
+            WhirOpenings::Pair(pp) => {
+                out.push(1);
+                let b = pp.to_bytes();
+                put_u32(&mut out, b.len());
+                out.extend_from_slice(&b);
+            }
         }
         out
     }
@@ -274,12 +340,17 @@ impl ZkPiopProof {
             None
         };
         let anchor_eval = if r.flag()? { Some(r.ext()?) } else { None };
-        let batch_whir_proof = r.whir()?;
-        let psi_whir_proof = if r.flag()? { Some(r.whir()?) } else { None };
+        let whir = if r.flag()? {
+            WhirOpenings::Pair(PairProof::from_bytes(r.blob()?).map_err(ZkVerifyError::Whir)?)
+        } else {
+            let batch = r.whir()?;
+            let psi = if r.flag()? { Some(r.whir()?) } else { None };
+            WhirOpenings::Separate { batch, psi }
+        };
         if !r.0.is_empty() {
             return Err(ZkVerifyError::Whir(WhirError::Encoding));
         }
-        Ok(Self { batch_commit, psi_commit, zerochecks, inv_checks, channel_check, anchor_eval, batch_whir_proof, psi_whir_proof })
+        Ok(Self { batch_commit, psi_commit, zerochecks, inv_checks, channel_check, anchor_eval, whir })
     }
 }
 
@@ -881,7 +952,9 @@ pub fn prove_zk(
             block[l * limb_len..(l + 1) * limb_len].copy_from_slice(limb);
         }
     }
-    let batch_params = WhirParams::new(layout.vars, true).expect("batched WHIR ZK schedule");
+    let psi_lay = psi_layout(desc, &plan);
+    let whir_plan = whir_plan(layout.vars, psi_lay.as_ref().map(|l| l.vars)).expect("shipped WHIR ZK schedule");
+    let batch_params = whir_plan.batch();
     #[cfg(test)]
     let tampered = teeth::TAMPER_BLOCK.get().map(|b| {
         let mut copy = batch.clone();
@@ -905,7 +978,6 @@ pub fn prove_zk(
     // committed as its 5 base-field limb columns. Every limb column is one block of the `psi`
     // commitment at its own table's size ([`psi_layout`]), packed largest first like the batch.
     let total_terms: usize = plan.gkrs.iter().map(|g| g.terms.len()).sum();
-    let psi_lay = psi_layout(desc, &plan);
     let mut psi_stack: Vec<Fp> = Vec::new();
 
     let psi_bundle = if let Some(lay) = &psi_lay {
@@ -934,7 +1006,7 @@ pub fn prove_zk(
                 col += 5;
             }
         }
-        let params = WhirParams::new(lay.vars, true).expect("psi WHIR schedule");
+        let params = whir_plan.psi().expect("a psi layout has psi parameters");
         #[cfg(test)]
         let tampered = teeth::TAMPER_PSI_BLOCK.get().map(|b| {
             let mut copy = psi_stack.clone();
@@ -1184,25 +1256,37 @@ pub fn prove_zk(
     });
     drop(hats);
     drop(batch);
-    let mut jobs = vec![(batch_params, Some(batch_state), batch_claims, None)];
     drop(psi_stack);
-    let psi_commit = match psi_bundle {
-        Some((comm, params, state)) => {
-            jobs.push((params, Some(state), psi_claims(psi_whir_claims), None));
-            Some(comm)
-        }
-        None => None,
-    };
-    dsig_field::par::for_each_chunk_mut(&mut jobs, 1, |off, part| {
-        for (j, (params, state, claims, out)) in part.iter_mut().enumerate() {
+    let (psi_commit, whir) = match (&whir_plan, psi_bundle) {
+        (WhirPlan::Pair(pp), Some((comm, _, state))) => {
             let mut branch = t.clone();
-            branch.absorb(b"dsig-piop/zk/open-batch", &((off + j) as u64).to_le_bytes());
-            *out = Some(dsig_whir::open(params, state.take().unwrap(), claims, &mut branch).expect("WHIR open"));
+            branch.absorb(b"dsig-piop/zk/open-pair", &[]);
+            let pclaims = psi_claims(psi_whir_claims);
+            let proof = dsig_whir::pair::open_pair(pp, batch_state, state, [&batch_claims, &pclaims], &mut branch).expect("WHIR pair open");
+            (Some(comm), WhirOpenings::Pair(proof))
         }
-    });
-    let mut opened = jobs.into_iter().map(|(_, _, _, proof)| proof.unwrap());
-    let batch_whir_proof = opened.next().expect("batched opening");
-    let psi_whir_proof = opened.next();
+        (WhirPlan::Pair(_), None) => unreachable!("a pair plan has a psi layout"),
+        (WhirPlan::Separate { .. }, psi_bundle) => {
+            let mut jobs = vec![(batch_params, Some(batch_state), batch_claims, None)];
+            let psi_commit = match psi_bundle {
+                Some((comm, params, state)) => {
+                    jobs.push((params, Some(state), psi_claims(psi_whir_claims), None));
+                    Some(comm)
+                }
+                None => None,
+            };
+            dsig_field::par::for_each_chunk_mut(&mut jobs, 1, |off, part| {
+                for (j, (params, state, claims, out)) in part.iter_mut().enumerate() {
+                    let mut branch = t.clone();
+                    branch.absorb(b"dsig-piop/zk/open-batch", &((off + j) as u64).to_le_bytes());
+                    *out = Some(dsig_whir::open(params, state.take().unwrap(), claims, &mut branch).expect("WHIR open"));
+                }
+            });
+            let mut opened = jobs.into_iter().map(|(_, _, _, proof)| proof.unwrap());
+            let batch = opened.next().expect("batched opening");
+            (psi_commit, WhirOpenings::Separate { batch, psi: opened.next() })
+        }
+    };
     memstat::phase("zk/whir-open");
 
     let proof = ZkPiopProof {
@@ -1212,8 +1296,7 @@ pub fn prove_zk(
         inv_checks,
         channel_check,
         anchor_eval,
-        batch_whir_proof,
-        psi_whir_proof,
+        whir,
     };
     if memstat::ENABLED {
         // The digest pins the proof bytes under a seeded `rng`, so a memory refactor that keeps
@@ -1246,7 +1329,6 @@ fn verify_zk(
         || proof.inv_checks.len() != plan.gkrs.len()
         || proof.channel_check.is_some() != (!plan.gkrs.is_empty())
         || proof.psi_commit.is_some() != (!plan.gkrs.is_empty())
-        || proof.psi_whir_proof.is_some() != (!plan.gkrs.is_empty())
     {
         return Err(ZkVerifyError::Shape);
     }
@@ -1260,15 +1342,17 @@ fn verify_zk(
     let (layout, col_block) = BatchLayout::for_descriptor(desc, total_sc_rounds);
     let libra_block = layout.blocks.len() - 1;
     let libra_wvars = layout.blocks[libra_block].0;
-    let batch_params = WhirParams::new(layout.vars, true).map_err(|_| ZkVerifyError::Shape)?;
+    let psi_lay = psi_layout(desc, &plan);
+    let whir_plan = whir_plan(layout.vars, psi_lay.as_ref().map(|l| l.vars)).map_err(|_| ZkVerifyError::Shape)?;
+    let batch_params = whir_plan.batch();
     t.absorb(b"dsig-piop/zk/batch-commit", &proof.batch_commit.to_bytes());
 
     let alpha = t.challenge_ext();
     let bpows = protocol::powers(t.challenge_ext(), protocol::max_arity(desc));
 
-    let psi_info = match psi_layout(desc, &plan) {
+    let psi_info = match psi_lay {
         Some(lay) => {
-            let params = WhirParams::new(lay.vars, true).map_err(|_| ZkVerifyError::Shape)?;
+            let params = whir_plan.psi().ok_or(ZkVerifyError::Shape)?;
             let comm = proof.psi_commit.as_ref().ok_or(ZkVerifyError::Shape)?;
             t.absorb(b"dsig-piop/zk/psi-commit", &comm.to_bytes());
             Some((params, lay))
@@ -1473,18 +1557,34 @@ fn verify_zk(
         }
         _ => return Err(ZkVerifyError::Shape),
     }
-    let mut jobs = vec![(batch_params, &proof.batch_commit, batch_claims, &proof.batch_whir_proof)];
-    if let (Some((params, _)), Some(comm), Some(wp)) = (&psi_info, &proof.psi_commit, &proof.psi_whir_proof) {
-        jobs.push((params.clone(), comm, psi_claims(psi_whir_claims), wp));
-    }
-    let checks = dsig_field::par::map_range(jobs.len(), 1, |j| {
-        let (params, comm, claims, wp) = &jobs[j];
-        let mut branch = t.clone();
-        branch.absorb(b"dsig-piop/zk/open-batch", &(j as u64).to_le_bytes());
-        dsig_whir::verify(params, comm, claims, wp, &mut branch).map_err(ZkVerifyError::Whir)
-    });
-    for check in checks {
-        check?;
+    match (&whir_plan, &proof.whir) {
+        (WhirPlan::Pair(pp), WhirOpenings::Pair(wp)) => {
+            let comm = proof.psi_commit.as_ref().ok_or(ZkVerifyError::Shape)?;
+            let pclaims = psi_claims(psi_whir_claims);
+            let mut branch = t.clone();
+            branch.absorb(b"dsig-piop/zk/open-pair", &[]);
+            dsig_whir::pair::verify_pair(pp, [&proof.batch_commit, comm], [&batch_claims, &pclaims], wp, &mut branch)
+                .map_err(ZkVerifyError::Whir)?;
+        }
+        (WhirPlan::Separate { .. }, WhirOpenings::Separate { batch, psi }) => {
+            if psi.is_some() != psi_info.is_some() {
+                return Err(ZkVerifyError::Shape);
+            }
+            let mut jobs = vec![(batch_params, &proof.batch_commit, batch_claims, batch)];
+            if let (Some((params, _)), Some(comm), Some(wp)) = (&psi_info, &proof.psi_commit, psi) {
+                jobs.push((params.clone(), comm, psi_claims(psi_whir_claims), wp));
+            }
+            let checks = dsig_field::par::map_range(jobs.len(), 1, |j| {
+                let (params, comm, claims, wp) = &jobs[j];
+                let mut branch = t.clone();
+                branch.absorb(b"dsig-piop/zk/open-batch", &(j as u64).to_le_bytes());
+                dsig_whir::verify(params, comm, claims, wp, &mut branch).map_err(ZkVerifyError::Whir)
+            });
+            for check in checks {
+                check?;
+            }
+        }
+        _ => return Err(ZkVerifyError::Shape),
     }
 
     Ok(crate::oracle::Claims::new(desc).keccak)
@@ -1517,6 +1617,18 @@ mod teeth {
 
 #[cfg(test)]
 mod tests {
+    /// The pair is used exactly when the `psi` stack has the batch's variables and a pair plan
+    /// is shipped for that size; otherwise both commitments get their own shipped schedule.
+    #[test]
+    fn whir_plan_pairs_equal_sizes_only() {
+        assert!(matches!(whir_plan(25, Some(25)), Ok(WhirPlan::Pair(_))));
+        assert!(matches!(whir_plan(25, Some(24)), Ok(WhirPlan::Separate { psi: Some(_), .. })));
+        assert!(matches!(whir_plan(25, None), Ok(WhirPlan::Separate { psi: None, .. })));
+        let Ok(WhirPlan::Pair(p)) = whir_plan(25, Some(25)) else { unreachable!() };
+        assert_eq!(p, dsig_whir::pair::PairParams::shipped(25).unwrap());
+        assert!(whir_plan(64, None).is_err(), "a size without a shipped schedule is refused");
+    }
+
     use super::*;
     use crate::test_common as common;
     use dsig_whir::stack_columns;

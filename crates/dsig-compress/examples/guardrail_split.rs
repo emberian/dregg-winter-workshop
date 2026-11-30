@@ -20,8 +20,7 @@ fn main() {
 
     let p = &turn.proof;
     let total = p.to_bytes().len();
-    let batch = p.batch_whir_proof.to_bytes().len();
-    let psi = p.psi_whir_proof.as_ref().map_or(0, |w| w.to_bytes().len());
+    let (batch, psi) = p.whir_bytes();
     let commits = p.batch_commit.to_bytes().len() + p.psi_commit.as_ref().map_or(0, |c| c.to_bytes().len());
     let openings = batch + psi;
     let kib = |b: usize| b as f64 / 1024.0;

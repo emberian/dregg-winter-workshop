@@ -10,6 +10,9 @@
 use std::fmt::Write as _;
 
 use dsig_piop::ZkPiopProof;
+use dsig_piop::zk::WhirOpenings;
+use dsig_whir::Opening;
+use dsig_whir::pair::PairProof;
 use dsig_whir::WhirProof;
 
 const EXT: usize = 40;
@@ -47,6 +50,33 @@ fn whir_lines(out: &mut String, name: &str, p: &WhirProof) -> usize {
     total
 }
 
+fn opening_parts(o: &Opening) -> (usize, usize, usize, usize) {
+    (8 * o.base.len(), EXT * o.ext.len(), SALT * o.salts.len(), DIGEST * o.siblings.len())
+}
+
+/// The pair opening: per commitment its round 0, then the rounds of the stacked oracle. Its
+/// length is reported as the batch's, with `psi` at zero.
+fn pair_lines(out: &mut String, p: &PairProof) -> usize {
+    let total = p.to_bytes().len();
+    let _ = writeln!(out, "  pair WHIR (batch and psi): {total} bytes, {} rounds after round 0", p.rounds.len());
+    let mut counted = 0;
+    for (x, name) in ["batch", "psi"].into_iter().enumerate() {
+        let (base, ext, salts, sib) = opening_parts(&p.opening0[x]);
+        let msgs = 4 + EXT * p.ood[x].len() + 4 + 2 * EXT * p.sumcheck0[x].len() + 1 + p.mask0[x].map_or(0, |_| EXT) + 16;
+        counted += base + ext + salts + sib + msgs;
+        let _ = writeln!(out, "    {name} round 0: base {base} | ext {ext} | salts {salts} | siblings {sib} | messages {msgs}");
+    }
+    counted += DIGEST + 4 + EXT * p.g_ood.len() + 4 + 4 + EXT * p.final_poly.len();
+    for (i, r) in p.rounds.iter().enumerate() {
+        let (_, ext, _, sib) = opening_parts(&r.opening);
+        let msgs = 4 + 2 * EXT * r.sumcheck.len() + 1 + 1 + r.next_root.map_or(0, |_| DIGEST) + 4 + EXT * r.next_ood.len() + 16;
+        counted += ext + sib + msgs;
+        let _ = writeln!(out, "    G round {}: fold {} | ext {ext} | siblings {sib} | messages {msgs}", i + 1, r.sumcheck.len());
+    }
+    assert_eq!(counted, total, "pair WHIR: the parts must add up to its encoding");
+    total
+}
+
 /// A multi-line report of `proof`'s bytes by part.
 pub fn breakdown(label: &str, proof: &ZkPiopProof) -> String {
     let total = proof.to_bytes().len();
@@ -71,8 +101,12 @@ pub fn breakdown(label: &str, proof: &ZkPiopProof) -> String {
     });
     let _ = writeln!(out, "{label}: proof {total} bytes");
     let mut lines = String::new();
-    let batch = whir_lines(&mut lines, "batch WHIR", &proof.batch_whir_proof);
-    let psi = proof.psi_whir_proof.as_ref().map_or(0, |p| whir_lines(&mut lines, "psi WHIR", p));
+    let (batch, psi) = match &proof.whir {
+        WhirOpenings::Separate { batch, psi } => {
+            (whir_lines(&mut lines, "batch WHIR", batch), psi.as_ref().map_or(0, |p| whir_lines(&mut lines, "psi WHIR", p)))
+        }
+        WhirOpenings::Pair(pp) => (pair_lines(&mut lines, pp), 0),
+    };
     let rest = total.checked_sub(batch + psi + zc + ic + cc).expect("the counted parts exceed the proof's encoding");
     let pct = |x: usize| 100.0 * x as f64 / total as f64;
     let _ = writeln!(
