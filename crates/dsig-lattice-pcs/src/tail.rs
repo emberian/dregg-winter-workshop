@@ -614,32 +614,67 @@ impl JlMatrix {
         }
     }
 
-    /// `Pi s` over the integers.
+    /// `Pi s` over the integers: one pass over each row's packed words.
     pub fn project(&self, s: &[i64]) -> Vec<i128> {
         assert_eq!(s.len(), self.coeffs);
         par::map_range(JL_ROWS, 8, |j| {
-            let mut acc = 0i128;
-            for (t, &v) in s.iter().enumerate() {
-                acc += self.entry(j, t) as i128 * v as i128;
+            let row = &self.data[j * self.words..(j + 1) * self.words];
+            let (mut pos, mut neg) = (0i128, 0i128);
+            for (w, &word) in row.iter().enumerate() {
+                let base = 32 * w;
+                let n = 32.min(self.coeffs - base);
+                for k in 0..n {
+                    let v = s[base + k] as i128;
+                    match (word >> (2 * k)) & 3 {
+                        0 => pos += v,
+                        1 => neg += v,
+                        _ => {}
+                    }
+                }
             }
-            acc
+            pos - neg
         })
     }
 
-    /// `w_t = sum_j beta_j Pi[j][t]` in `F_p`.
-    pub fn combine(&self, beta: &[Fp]) -> Vec<Fp> {
-        assert_eq!(beta.len(), JL_ROWS);
-        par::map_range(self.coeffs, 256, |t| {
-            let mut acc = Fp::ZERO;
-            for (j, b) in beta.iter().enumerate() {
-                match self.entry(j, t) {
-                    1 => acc += *b,
-                    -1 => acc -= *b,
-                    _ => {}
+    /// `w_(c, t) = sum_j beta_(c, j) Pi[j][t]` in `F_p` for every batching vector `c`, in one pass
+    /// over the packed matrix: tasks own 32 columns (one word of each row), accumulate the `+1`
+    /// and `-1` entries' `beta`s separately in `u128` (256 terms of 61 bits), and reduce once.
+    pub fn combine_all(&self, betas: &[Vec<Fp>]) -> Vec<Vec<Fp>> {
+        assert!(betas.iter().all(|b| b.len() == JL_ROWS));
+        let nb = betas.len();
+        let chunks: Vec<Vec<Fp>> = par::map_range(self.words, 16, |w| {
+            let mut pos = vec![0u128; 32 * nb];
+            let mut neg = vec![0u128; 32 * nb];
+            for j in 0..JL_ROWS {
+                let word = self.data[j * self.words + w];
+                for k in 0..32 {
+                    let acc = match (word >> (2 * k)) & 3 {
+                        0 => &mut pos,
+                        1 => &mut neg,
+                        _ => continue,
+                    };
+                    for (c, beta) in betas.iter().enumerate() {
+                        acc[c * 32 + k] += beta[j].value() as u128;
+                    }
                 }
             }
-            acc
-        })
+            (0..32 * nb).map(|i| Fp::from_u128(pos[i]) - Fp::from_u128(neg[i])).collect()
+        });
+        (0..nb)
+            .map(|c| {
+                let mut out = Vec::with_capacity(self.coeffs);
+                for (w, chunk) in chunks.iter().enumerate() {
+                    let n = 32.min(self.coeffs - 32 * w);
+                    out.extend_from_slice(&chunk[c * 32..c * 32 + n]);
+                }
+                out
+            })
+            .collect()
+    }
+
+    /// [`JlMatrix::combine_all`] for one batching vector.
+    pub fn combine(&self, beta: &[Fp]) -> Vec<Fp> {
+        self.combine_all(core::slice::from_ref(&beta.to_vec())).remove(0)
     }
 }
 
@@ -796,8 +831,9 @@ fn prove_inner<R: TailRing>(
                 let mut trace_elems = Vec::with_capacity(JL_COPIES);
                 // The forging prover leaves the identities out of its own lanes (see `JlForge`).
                 let (mut own_lanes, mut own_rhs) = if forged.is_some() { (lanes.clone(), rhs.clone()) } else { (Vec::new(), Vec::new()) };
-                for (t, beta) in betas.iter().enumerate() {
-                    let l_jl = lane_of_functional::<R>(&pi.combine(beta));
+                let ws = pi.combine_all(&betas);
+                for (t, (beta, w)) in betas.iter().zip(&ws).enumerate() {
+                    let l_jl = lane_of_functional::<R>(w);
                     let mut v = R::dot(&l_jl, &u);
                     match forged.map(|f| f.mode) {
                         Some(JlForgeMode::ShiftProjection { shift }) => {
@@ -888,12 +924,15 @@ fn verify_jl<R: TailRing>(
         return Err(TailError::Shape);
     }
     let betas = jl_betas(tr, &jl.projection);
-    for (t, (beta, v)) in betas.iter().zip(&jl.trace_elems).enumerate() {
+    for (beta, v) in betas.iter().zip(&jl.trace_elems) {
         let claimed = p.iter().zip(beta).fold(Fp::ZERO, |acc, (&pj, &bj)| acc + fp_from_signed(pj) * bj);
         if v.trace() != claimed {
             return Err(TailError::JlTraceMismatch);
         }
-        let l_jl = lane_of_functional::<R>(&pi.combine(beta));
+    }
+    let ws = pi.combine_all(&betas);
+    for (t, (w, v)) in ws.iter().zip(&jl.trace_elems).enumerate() {
+        let l_jl = lane_of_functional::<R>(w);
         fold_jl_into_lanes(tr, rnd, t, &l_jl, v, lanes, rhs);
     }
     Ok(())
@@ -1376,6 +1415,35 @@ mod tests {
             let reduced: Vec<i64> = (0..DEG).map(|i| (w[i] - w[DEG]) as i64).collect();
             assert_eq!(Ring71::from_signed(&reduced), x.mul(&v), "bound {bound}");
         }
+    }
+
+    /// The word-wise `project` and `combine_all` agree with the entry-by-entry definition, on a
+    /// width that is not a multiple of 32, and the entries have the JL distribution's shape
+    /// (zero about half the time, `+1` and `-1` about a quarter each).
+    #[test]
+    fn jl_matrix_fast_paths_match_the_entrywise_definition() {
+        let mut tr = Transcript::new(b"jl-ref");
+        let coeffs = 32 * 7 + 13;
+        let pi = JlMatrix::sample(&mut tr, 3, coeffs);
+        let mut rng = SplitMix64::new(13);
+        let s: Vec<i64> = (0..coeffs).map(|_| (rng.next_u64() % (1 << 41)) as i64 - (1 << 40)).collect();
+        let naive: Vec<i128> = (0..JL_ROWS).map(|j| (0..coeffs).map(|t| pi.entry(j, t) as i128 * s[t] as i128).sum()).collect();
+        assert_eq!(pi.project(&s), naive);
+        let mut xr = XofRng::from_seed([13; 32]);
+        let betas: Vec<Vec<Fp>> = (0..JL_COPIES).map(|_| (0..JL_ROWS).map(|_| xr.fp()).collect()).collect();
+        let fast = pi.combine_all(&betas);
+        for (c, beta) in betas.iter().enumerate() {
+            let want: Vec<Fp> = (0..coeffs)
+                .map(|t| (0..JL_ROWS).fold(Fp::ZERO, |a, j| a + fp_from_signed(pi.entry(j, t)) * beta[j]))
+                .collect();
+            assert_eq!(fast[c], want, "batch {c}");
+        }
+        let counts = (0..JL_ROWS).flat_map(|j| (0..coeffs).map(move |t| (j, t))).fold([0usize; 3], |mut c, (j, t)| {
+            c[(pi.entry(j, t) + 1) as usize] += 1;
+            c
+        });
+        let total = (JL_ROWS * coeffs) as f64;
+        assert!((counts[1] as f64 / total - 0.5).abs() < 0.01 && (counts[0] as f64 / total - 0.25).abs() < 0.01, "{counts:?}");
     }
 
     #[test]
