@@ -396,6 +396,11 @@ The coprocessor proves `S` and those functionals in `E`, with nothing compiled t
 The other checks are the plain verifier's: GGM openings against `h_com`, `h_V` with
 `H(Q_c) = H(V*_c) + h_c H(c_i)`, grinding, and `S + q* = B~ + A~ Delta`.
 
+**Late claims.** `prove_agg_linked` / `verify_agg_linked` / `agg_link_challenge` take claims
+whose forms come from a challenge drawn after the table root (which fixes `d`), the consistency
+messages and an external commitment `ext`, as `prove_linked` does for the passkey's MAC link.
+The late claims are absorbed before `chi` and proved in the same Quicksilver sum.
+
 **Leaves.** `M` leaf circuits form one instance, sharing the trees, `Delta`, the table and one
 opening. Their Quicksilver checks are one random combination, the "fold" of the proposal. The
 prover holds every leaf's witness. Aggregation of leaf proofs from independent provers, by an
