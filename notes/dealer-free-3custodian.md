@@ -301,13 +301,17 @@ out-of-step custodian therefore breaks the shares instead of silently using othe
 
 ## 7. Open
 
-- Truncation floors and range/poly-check power tuples are still dealt (section 6). The power tuples could be shifted
-  by the pair like the Beaver tuples; the floors need `rbits3` bits plus MACs. `vgates.rs` was being edited by the
-  malicious lane, so neither was done.
-- `--dealer-free` is not the default, because the item above is not complete.
-- The tamper suite's `RunCfg` does not yet pass `--dealer-free` (the suite code is in the file the malicious lane is
-  editing); the two helper classes are tested by hand above.
-- qwen35 gate/up messages fit the worst-case window but exceed the range-proof budget at `Delta = 2^21`.
-- Preprocessing is still 258 s for 48 tokens, roughly 5x the online time; the evaluators' level loop and the
-  helper's per-gate allocations dominate.
-- The qwen35 e2e is single-process with `DealerPrg` correlations.
+Each item is an obligation on the 3-custodian path, with the construction that closes it.
+
+- **Dealt truncation floors and power tuples.** The verified truncation floors and the range/poly-check power tuples
+  are still dealt (section 6; `vgates.rs`). Target: shift the power tuples by the pair as the Beaver tuples already
+  are (`rerand.rs`), and generate the floors dealer-free (`rbits3` bits plus MACs), with a tooth in which a corrupt
+  dealer's floors are rejected without help from the second dealer's run.
+- **`--dealer-free` is opt-in.** It cannot be the default until the item above is done. The malicious suite runs both
+  ways (`SUITE_DEALER_FREE`; `validation/results/bonsai27b_3proc_malicious_suite_dealer_free.json`).
+- **qwen35 range budget.** The gate/up messages fit the worst-case decryption window but exceed the range-proof budget
+  at `Delta = 2^21`. Target: a range proof sized to the worst-case window, or a `Delta` that fits both, proved in
+  `ThreeCustodianNoise.lean`.
+- **Preprocessing cost.** 258 s for 48 tokens, about 5x the online time; the evaluators' level loop and the helper's
+  per-gate allocations dominate.
+- **qwen35 end to end is one process** with `DealerPrg` correlations. Target: the three-process path used for Bonsai.
