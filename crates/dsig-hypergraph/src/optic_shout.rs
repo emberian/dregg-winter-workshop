@@ -105,7 +105,7 @@ fn pull_cut_level(
         if t.iter().all(|w| c[*w as usize] == Ext5::ZERO) {
             continue;
         }
-        hg.ops[e].for_each_term(hg.payload(e), |port, term| {
+        hg.ops()[e].for_each_term(hg.payload(e), |port, term| {
             let g = c[t[port] as usize];
             if g == Ext5::ZERO {
                 return;
@@ -152,7 +152,7 @@ fn choose_shout_params(
 fn collect_lookup_info(hg: &OpenHypergraph) -> Result<(Vec<usize>, Vec<Fp>), OpticShoutError> {
     let mut lookup_edges = Vec::new();
     let mut shared_table: Option<Vec<Fp>> = None;
-    for (e, op) in hg.ops.iter().enumerate() {
+    for (e, op) in hg.ops().iter().enumerate() {
         if is_lookup(op) {
             let pay = hg.payload(e);
             match &shared_table {
@@ -194,7 +194,7 @@ pub fn prove_optic_with_shout(
     rng: &mut XofRng,
 ) -> Result<(Vec<Fp>, OpticShoutProof), OpticShoutError> {
     let wires = hg.eval_wires(all_inputs)?;
-    let outputs: Vec<Fp> = hg.outputs.iter().map(|&w| wires[w as usize]).collect();
+    let outputs: Vec<Fp> = hg.outputs().iter().map(|&w| wires[w as usize]).collect();
     let proof = prove_optic_with_shout_from_wires(
         hg,
         all_inputs,
@@ -217,16 +217,16 @@ pub fn prove_optic_with_shout_from_wires(
     t: &mut Transcript,
     rng: &mut XofRng,
 ) -> Result<OpticShoutProof, OpticShoutError> {
-    if all_inputs.len() != hg.inputs.len()
+    if all_inputs.len() != hg.inputs().len()
         || public_prefix_len > all_inputs.len()
         || wires.len() != hg.num_wires()
-        || claimed_outputs.len() != hg.outputs.len()
+        || claimed_outputs.len() != hg.outputs().len()
     {
         return Err(OpticShoutError::Shape);
     }
     let layers = hg.stratify_cut(is_lookup)?;
     let (lookup_edges, table) = collect_lookup_info(hg)?;
-    let n_in = hg.inputs.len();
+    let n_in = hg.inputs().len();
 
     let (shout_params, shout_bundle, n_sh) = if lookup_edges.is_empty() {
         (None, None, 0usize)
@@ -249,7 +249,7 @@ pub fn prove_optic_with_shout_from_wires(
     let vars = cut_table_vars(n_in + n_sh);
     let w_params = WhirParams::new(vars, false).expect("WHIR schedule");
     let mut cut_table = vec![Fp::ZERO; 1 << vars];
-    for (i, &w) in hg.inputs.iter().enumerate() {
+    for (i, &w) in hg.inputs().iter().enumerate() {
         cut_table[i] = wires[w as usize];
     }
     if !lookup_edges.is_empty() {
@@ -281,7 +281,7 @@ pub fn prove_optic_with_shout_from_wires(
         .trailing_zeros() as usize;
     let eq_out = eq_table(&t.challenge_exts(out_vars));
     let mut c = vec![Ext5::ZERO; hg.num_wires()];
-    for (k, &w) in hg.outputs.iter().enumerate() {
+    for (k, &w) in hg.outputs().iter().enumerate() {
         c[w as usize] += eq_out[k];
     }
 
@@ -360,7 +360,7 @@ pub fn prove_optic_with_shout_from_wires(
 
     // Assemble bottom cotangent over `cut_table = [inputs || lookup_outputs]`:
     let mut ct = vec![Ext5::ZERO; cut_table.len()];
-    for (i, &w) in hg.inputs.iter().enumerate() {
+    for (i, &w) in hg.inputs().iter().enumerate() {
         ct[i] = c[w as usize];
     }
     if let Some((eta_pub, eq_pub)) = &pub_fold {
@@ -407,7 +407,7 @@ pub fn verify_optic_with_shout(
     proof: &OpticShoutProof,
     t: &mut Transcript,
 ) -> Result<(), OpticShoutError> {
-    if outputs.len() != hg.outputs.len() || public_inputs.len() > hg.inputs.len() {
+    if outputs.len() != hg.outputs().len() || public_inputs.len() > hg.inputs().len() {
         return Err(OpticShoutError::Shape);
     }
     for &zi in zero_output_indices {
@@ -417,7 +417,7 @@ pub fn verify_optic_with_shout(
     }
     let layers = hg.stratify_cut(is_lookup)?;
     let (lookup_edges, table) = collect_lookup_info(hg)?;
-    let n_in = hg.inputs.len();
+    let n_in = hg.inputs().len();
 
     let n_sh = if lookup_edges.is_empty() {
         if proof.shout_params.is_some() || proof.seam_evals.is_some() || proof.shout_proof.is_some()
@@ -452,7 +452,7 @@ pub fn verify_optic_with_shout(
     let eq_out = eq_table(&t.challenge_exts(out_vars));
     let mut c = vec![Ext5::ZERO; hg.num_wires()];
     let mut sigma = Ext5::ZERO;
-    for (k, (&w, &y)) in hg.outputs.iter().zip(outputs).enumerate() {
+    for (k, (&w, &y)) in hg.outputs().iter().zip(outputs).enumerate() {
         c[w as usize] += eq_out[k];
         sigma += eq_out[k].mul_base(y);
     }
@@ -527,7 +527,7 @@ pub fn verify_optic_with_shout(
     }
 
     let mut ct = vec![Ext5::ZERO; 1 << vars];
-    for (i, &w) in hg.inputs.iter().enumerate() {
+    for (i, &w) in hg.inputs().iter().enumerate() {
         ct[i] = c[w as usize];
     }
     if let Some((eta_pub, eq_pub)) = &pub_fold {

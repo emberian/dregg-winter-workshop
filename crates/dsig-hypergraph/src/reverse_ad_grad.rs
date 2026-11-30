@@ -72,11 +72,11 @@ impl StepOutputs {
 /// `trainingStep` emitted for this source and these parameters (`trainingStep_eval` proves its
 /// outputs). Any other `(f, n_params, eta)` is [`HgError::Unpinned`].
 pub fn training_step(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<TrainingStep, HgError> {
-    if n_params > f.inputs.len() || f.input_sorts().iter().chain(&f.output_sorts()).any(|s| *s != Sort::Field) {
+    if n_params > f.inputs().len() || f.input_sorts().iter().chain(&f.output_sorts()).any(|s| *s != Sort::Field) {
         return Err(HgError::Boundary);
     }
     let s = step_of(f, n_params, eta).map_err(|_| HgError::Unpinned)?;
-    Ok(TrainingStep { hg: s.hg.clone(), n_params, n_data: f.inputs.len() - n_params, n_out: f.outputs.len(), eta })
+    Ok(TrainingStep { hg: s.hg.clone(), n_params, n_data: f.inputs().len() - n_params, n_out: f.outputs().len(), eta })
 }
 
 impl TrainingStep {
@@ -110,7 +110,7 @@ impl TrainingStep {
 
     /// Committed input cells against every wire of the step.
     pub fn committed_cells(&self) -> (usize, usize) {
-        (self.hg.inputs.len(), self.hg.num_wires())
+        (self.hg.inputs().len(), self.hg.num_wires())
     }
 }
 

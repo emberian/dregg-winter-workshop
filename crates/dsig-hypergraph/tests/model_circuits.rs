@@ -11,6 +11,8 @@ use dsig_hypergraph::reverse_ad_grad::LoraBonsaiBlock;
 use dsig_hypergraph::open_hypergraph::loader::{BENCH_CIRCUITS_CBOR, BENCH_CIRCUITS_PIN, BENCH_OPTICS_CBOR, BENCH_OPTICS_PIN, bench_circuit};
 use dsig_hypergraph::{LoadError, apply_rotated_hadamard, load_pinned_bundle, model_circuit, model_circuits, optic_of};
 
+mod common;
+
 const KAT: &str = include_str!("kat/model_kat.txt");
 
 fn csv(s: &str) -> Vec<Fp> {
@@ -39,7 +41,7 @@ fn bench_recurrence_is_the_rank_one_recurrence() {
     let (t_steps, d) = (256usize, 32usize);
     let g = bench_circuit("bench_recurrence_t256_d32").unwrap();
     let mut rng = SplitMix64::new(4);
-    let x: Vec<Fp> = (0..g.inputs.len()).map(|_| rng.fp()).collect();
+    let x: Vec<Fp> = (0..g.inputs().len()).map(|_| rng.fp()).collect();
     assert_eq!(x.len(), 2 * d * t_steps);
     let mut s = vec![Fp::ZERO; d * d];
     for t in 0..t_steps {
@@ -88,9 +90,9 @@ fn rust_evaluator_agrees_with_the_lean_evaluator() {
 #[test]
 fn a_changed_matrix_entry_is_caught_by_the_known_answers() {
     let mut bundle = load_pinned_bundle(MODEL_CIRCUITS_CBOR, MODEL_CIRCUITS_PIN).unwrap();
-    let g = &mut bundle.iter_mut().find(|(n, _)| n == "lora_8x128_s77_r2_b64").unwrap().1;
-    let k = g.params.iter().position(|v| *v != Fp::ZERO).unwrap();
-    g.params[k] += Fp::ONE;
+    let i = bundle.iter().position(|(n, _)| n == "lora_8x128_s77_r2_b64").unwrap();
+    let k = bundle[i].1.params().iter().position(|v| *v != Fp::ZERO).unwrap();
+    bundle[i].1 = common::patched(MODEL_CIRCUITS_CBOR, "lora_8x128_s77_r2_b64", "params", common::bump(k));
     assert_eq!(kat_mismatches(&bundle).0, ["lora_8x128_s77_r2_b64"]);
     let mut bytes = MODEL_CIRCUITS_CBOR.to_vec();
     bytes[1000] ^= 1;

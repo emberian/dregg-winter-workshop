@@ -168,7 +168,7 @@ fn the_kat_catches_a_changed_coefficient() {
     let bundle = load_pinned_bundle(TEST_CIRCUITS_CBOR, TEST_CIRCUITS_PIN).unwrap();
     assert!(agree(&bundle));
     assert_eq!(bundle[1].0, "layered_s2_w8_d6");
-    let first = bundle[1].1.params[0];
+    let first = bundle[1].1.params()[0];
     let mut bytes = TEST_CIRCUITS_CBOR.to_vec();
     let at = find(&bytes, b"params", 1) + 6;
     // An array header, then the first entry as a 9-byte unsigned integer.
@@ -177,6 +177,6 @@ fn the_kat_catches_a_changed_coefficient() {
     assert_eq!(u64::from_be_bytes(bytes[entry + 1..entry + 9].try_into().unwrap()), first.value());
     bytes[entry + 8] ^= 1;
     let tampered = load_pinned_bundle(&bytes, &pin_hex(&bytes)).unwrap();
-    assert_ne!(tampered[1].1.params[0], first);
+    assert_ne!(tampered[1].1.params()[0], first);
     assert!(!agree(&tampered));
 }

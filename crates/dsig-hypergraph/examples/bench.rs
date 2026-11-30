@@ -24,7 +24,7 @@ fn ms(t: Instant) -> f64 {
 
 fn optic_case(name: &str, g: &OpenHypergraph, seed: u64) {
     let mut rng = SplitMix64::new(seed);
-    let x: Vec<Fp> = (0..g.inputs.len()).map(|_| rng.fp()).collect();
+    let x: Vec<Fp> = (0..g.inputs().len()).map(|_| rng.fp()).collect();
     let t0 = Instant::now();
     let (y, proof) = prove_optic_adjoint(g, &x, &mut Transcript::new(b"bench"), &mut XofRng::from_seed([1; 32])).expect("prove");
     let t_prove = ms(t0);

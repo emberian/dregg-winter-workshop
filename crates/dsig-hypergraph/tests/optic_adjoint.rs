@@ -20,9 +20,9 @@ fn check_adjoint<F: Scalar>(name: &str, mut sample: impl FnMut() -> F) {
     assert_eq!(optic_of(g).unwrap(), optic);
     optic.fwd.validate().unwrap();
     optic.rev.validate().unwrap();
-    let x: Vec<F> = (0..g.inputs.len()).map(|_| sample()).collect();
-    let dx: Vec<F> = (0..g.inputs.len()).map(|_| sample()).collect();
-    let q: Vec<F> = (0..g.outputs.len()).map(|_| sample()).collect();
+    let x: Vec<F> = (0..g.inputs().len()).map(|_| sample()).collect();
+    let dx: Vec<F> = (0..g.inputs().len()).map(|_| sample()).collect();
+    let q: Vec<F> = (0..g.outputs().len()).map(|_| sample()).collect();
     let (y, jdx) = jvp(g, &x, &dx).unwrap();
     let (y2, grad) = optic.vjp(&x, &q).unwrap();
     assert_eq!(y, y2);
@@ -87,7 +87,7 @@ fn residuals_are_minimal() {
     let g = test_circuit("recurrence_t8_d5_a3").unwrap();
     let optic = test_optic("recurrence_t8_d5_a3").unwrap();
     assert_eq!(optic.residual_wires.len(), 2 * d * t);
-    let mut inputs = g.inputs.clone();
+    let mut inputs = g.inputs().to_vec();
     let mut res = optic.residual_wires.clone();
     inputs.sort_unstable();
     res.sort_unstable();
@@ -120,7 +120,7 @@ fn adjoint_proof_is_complete_for_circuits_and_recurrences() {
         test_circuit("recurrence_t16_d4_a1").unwrap(),
     ];
     for (n, g) in cases.iter().enumerate() {
-        let x: Vec<Fp> = (0..g.inputs.len()).map(|_| rng.fp()).collect();
+        let x: Vec<Fp> = (0..g.inputs().len()).map(|_| rng.fp()).collect();
         let (y, proof) = prove(g, &x, n as u8);
         assert_eq!(y, g.eval(&x).unwrap());
         assert_eq!(verify_optic_adjoint(g, &y, &proof, &mut transcript()), Ok(()), "case {n}");
@@ -131,10 +131,10 @@ fn adjoint_proof_is_complete_for_circuits_and_recurrences() {
 fn adjoint_proof_commits_only_the_inputs() {
     let (t, d) = (32, 8);
     let g = test_circuit("recurrence_t32_d8_a2_readout").unwrap();
-    assert_eq!(g.inputs.len(), 3 * d * t);
+    assert_eq!(g.inputs().len(), 3 * d * t);
     // One commitment of 2^input_vars cells, against T d^2 state cells.
     assert_eq!(input_vars(&g), 10);
-    let states: usize = g.ops.iter().filter(|o| matches!(o, dsig_hypergraph::Op::RankOneUpdate { .. })).count() * d * d;
+    let states: usize = g.ops().iter().filter(|o| matches!(o, dsig_hypergraph::Op::RankOneUpdate { .. })).count() * d * d;
     assert_eq!(states, t * d * d);
     assert!((1 << input_vars(&g)) * 2 <= states);
 }
@@ -143,7 +143,7 @@ fn adjoint_proof_commits_only_the_inputs() {
 fn adjoint_proof_rejects_wrong_outputs() {
     let mut rng = SplitMix64::new(24);
     let g = test_circuit("recurrence_t8_d3_a4_readout").unwrap();
-    let x: Vec<Fp> = (0..g.inputs.len()).map(|_| rng.fp()).collect();
+    let x: Vec<Fp> = (0..g.inputs().len()).map(|_| rng.fp()).collect();
     let (y, proof) = prove(&g, &x, 1);
     for k in [0, y.len() / 2, y.len() - 1] {
         let mut bad = y.clone();
@@ -158,7 +158,7 @@ fn adjoint_proof_catches_a_lying_trace() {
     let mut rng = SplitMix64::new(25);
     for (n, g) in [test_circuit("optic_lying_0").unwrap(), test_circuit("recurrence_t8_d3_a4_readout").unwrap()].iter().enumerate() {
         let layers = g.stratify_parallel_layers().unwrap();
-        let x: Vec<Fp> = (0..g.inputs.len()).map(|_| rng.fp()).collect();
+        let x: Vec<Fp> = (0..g.inputs().len()).map(|_| rng.fp()).collect();
         let mut wires = g.eval_wires(&x).unwrap();
         let mid = layers.depth() / 2;
         let victim = g.targets(layers.layer(mid)[0] as usize)[0];
@@ -168,20 +168,20 @@ fn adjoint_proof_catches_a_lying_trace() {
                 let e = e as usize;
                 let ins: Vec<Fp> = g.sources(e).iter().map(|w| wires[*w as usize]).collect();
                 let mut outs = vec![Fp::ZERO; g.targets(e).len()];
-                g.ops[e].eval(g.payload(e), &ins, &mut outs, e).unwrap();
+                g.ops()[e].eval(g.payload(e), &ins, &mut outs, e).unwrap();
                 for (w, v) in g.targets(e).iter().zip(outs) {
                     wires[*w as usize] = v;
                 }
             }
         }
-        let lying: Vec<Fp> = g.outputs.iter().map(|w| wires[*w as usize]).collect();
+        let lying: Vec<Fp> = g.outputs().iter().map(|w| wires[*w as usize]).collect();
         assert_ne!(lying, g.eval(&x).unwrap(), "case {n}: the lie must reach the outputs");
         let proof = prove_from_trace(g, &wires, &mut transcript(), &mut XofRng::from_seed([9; 32])).unwrap();
         let err = verify_optic_adjoint(g, &lying, &proof, &mut transcript()).unwrap_err();
         assert!(matches!(err, AdjointError::Level { .. } | AdjointError::Inputs | AdjointError::Whir(_)), "case {n}: {err:?}");
         // The untouched trace verifies.
         let honest = g.eval_wires(&x).unwrap();
-        let y: Vec<Fp> = g.outputs.iter().map(|w| honest[*w as usize]).collect();
+        let y: Vec<Fp> = g.outputs().iter().map(|w| honest[*w as usize]).collect();
         let proof = prove_from_trace(g, &honest, &mut transcript(), &mut XofRng::from_seed([9; 32])).unwrap();
         assert_eq!(verify_optic_adjoint(g, &y, &proof, &mut transcript()), Ok(()));
     }
@@ -191,7 +191,7 @@ fn adjoint_proof_catches_a_lying_trace() {
 fn adjoint_proof_rejects_tampering() {
     let mut rng = SplitMix64::new(26);
     let g = test_circuit("optic_tamper_0").unwrap();
-    let x: Vec<Fp> = (0..g.inputs.len()).map(|_| rng.fp()).collect();
+    let x: Vec<Fp> = (0..g.inputs().len()).map(|_| rng.fp()).collect();
     let (y, proof) = prove(&g, &x, 2);
     let check = |p: &dsig_hypergraph::AdjointProof| verify_optic_adjoint(&g, &y, p, &mut transcript());
     assert_eq!(check(&proof), Ok(()));

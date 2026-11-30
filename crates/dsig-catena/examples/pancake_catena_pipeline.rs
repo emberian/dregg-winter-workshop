@@ -106,7 +106,7 @@ fn main() {
         "circuit: {} wires, {} hyperedges, {} committed inputs ({} public), {} zero checks, {} Shout range lookups",
         circ.hg.num_wires(),
         circ.hg.num_edges(),
-        circ.hg.inputs.len(),
+        circ.hg.inputs().len(),
         circ.n_public,
         circ.zero_outputs.len(),
         circ.range_lookups

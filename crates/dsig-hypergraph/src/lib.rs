@@ -56,7 +56,7 @@ pub use open_hypergraph::loader::{
     load_pinned_steps, model_circuit, model_circuits, model_optics, optic_of, step_of, test_circuit,
     test_circuits, test_optic, test_optics, training_steps,
 };
-pub use open_hypergraph::{Builder, HgError, Layers, Op, OpenHypergraph, QTerm, Sort, WireId};
+pub use open_hypergraph::{HgError, Layers, Op, OpenHypergraph, QTerm, Sort, WireId};
 pub use optic_adjoint::{
     AdjointError, AdjointProof, OpticHypergraph, prove_optic_adjoint,
     verify_optic_adjoint,

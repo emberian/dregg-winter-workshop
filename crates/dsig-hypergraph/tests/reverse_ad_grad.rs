@@ -6,7 +6,10 @@ use dsig_field::{Fp, Transcript};
 use dsig_hypergraph::{model_circuit, test_circuit, training_steps};
 use dsig_hypergraph::optic_adjoint::jvp;
 use dsig_hypergraph::reverse_ad_grad::{LoraBonsaiBlock, StepOutputs, TrainingStep, prove_training_step, training_step, verify_training_step};
+use dsig_hypergraph::open_hypergraph::loader::MODEL_CIRCUITS_CBOR;
 use dsig_hypergraph::{AdjointError, HgError, OpenHypergraph};
+
+mod common;
 
 
 /// `dL/dw_j = <y - t, J e_j>` and `W' = W - eta g` from forward-mode derivatives only.
@@ -196,8 +199,10 @@ fn unpinned_steps_are_refused() {
     assert_eq!(training_step(&f, 9, eta).unwrap_err(), HgError::Boundary);
     // A changed base-matrix entry of a pinned LoRA source has no step.
     let block = lora(false);
-    let mut g = block.hypergraph().unwrap();
+    let g = block.hypergraph().unwrap();
     assert!(training_step(&g, block.n_params(), eta).is_ok());
-    g.params[0] += Fp::ONE;
-    assert_eq!(training_step(&g, block.n_params(), eta).unwrap_err(), HgError::Unpinned);
+    let changed = common::patched(MODEL_CIRCUITS_CBOR, &block.name(), "params", common::bump(0));
+    assert_eq!(changed.params()[0], g.params()[0] + Fp::ONE);
+    assert_eq!(training_step(&changed, block.n_params(), eta).unwrap_err(), HgError::Unpinned);
 }
+

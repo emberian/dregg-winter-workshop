@@ -228,8 +228,8 @@ pub fn prove_claimed_chain(
         let err = |err| ChainError::Step { step: i, err };
         let inputs = [&params[i][..], &params[i + 1], &ex.x, &ex.target].concat();
         let wires = cs.link.eval_wires_with(&layers, &inputs).map_err(|e| err(e.into()))?;
-        let loss = wires[cs.link.outputs[0] as usize];
-        let mut outputs = vec![Fp::ZERO; cs.link.outputs.len()];
+        let loss = wires[cs.link.outputs()[0] as usize];
+        let mut outputs = vec![Fp::ZERO; cs.link.outputs().len()];
         outputs[0] = loss;
         let tabs = [&tables[i][..], &tables[i + 1], &aux_tables[i]];
         let comms = [commitments[i], commitments[i + 1], aux_commitments[i]];
@@ -284,7 +284,7 @@ pub fn verify_chain(cs: &ChainStep, data: &[Example], proof: &ChainProof, t: &mu
     bind_chain(cs, data, &proof.commitments, &proof.aux_commitments, t);
     let mut claims = Vec::with_capacity(k);
     for (i, ex) in data.iter().enumerate() {
-        let mut outputs = vec![Fp::ZERO; cs.link.outputs.len()];
+        let mut outputs = vec![Fp::ZERO; cs.link.outputs().len()];
         outputs[0] = proof.losses[i];
         let public = [&ex.x[..], &ex.target].concat();
         let comms = [proof.commitments[i], proof.commitments[i + 1], proof.aux_commitments[i]];
