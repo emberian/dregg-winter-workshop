@@ -388,11 +388,15 @@ pub struct DecryptOptions {
     pub babies: Option<usize>,
     /// Check every group element's subgroup membership while reading.
     pub validate_points: bool,
+    /// Stop the search after about this many giant steps. `None` searches the whole bound, as
+    /// correctness needs; a cap only makes sense for attack simulation, where a non-witness
+    /// would otherwise search `(N + 1)(g + 1)` exhaustively.
+    pub max_giant_steps: Option<u64>,
 }
 
 impl Default for DecryptOptions {
     fn default() -> Self {
-        DecryptOptions { max_table_bytes: 8 << 30, babies: None, validate_points: true }
+        DecryptOptions { max_table_bytes: 8 << 30, babies: None, validate_points: true, max_giant_steps: None }
     }
 }
 
@@ -633,7 +637,7 @@ fn decrypt_inner(
     let target = lam_a - k_alpha * xi_key - psi_a * search::signed(c_w);
     let spread = p.g as f64 * ((1.0 + n_unk as f64 / 4.0) / 12.0).sqrt();
     let babies = opts.babies.unwrap_or_else(|| search::baby_steps_for(spread, opts.max_table_bytes));
-    let (t, st) = search::search(psi_a, target, bound, babies);
+    let (t, st) = search::search_capped(psi_a, target, bound, babies, opts.max_giant_steps);
     rep.search = st;
     rep.t = t;
     rep.seconds_search = t2.elapsed().as_secs_f64();

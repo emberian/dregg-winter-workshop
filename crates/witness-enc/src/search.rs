@@ -51,6 +51,12 @@ pub fn baby_steps_for(spread: f64, max_table_bytes: usize) -> usize {
 /// at most one such `t` exists. Giant steps run outward from zero in rounds of growing width,
 /// split across threads; each round finishes before the next starts.
 pub fn search(base: Gt, target: Gt, bound: u128, babies: usize) -> (Option<i128>, SearchStats) {
+    search_capped(base, target, bound, babies, None)
+}
+
+/// [`search`] that gives up after about `max_giant` giant steps (whole rounds; the paper's
+/// capped search, Section 5.2). A cap below what `bound` needs can miss a `t` that exists.
+pub fn search_capped(base: Gt, target: Gt, bound: u128, babies: usize, max_giant: Option<u64>) -> (Option<i128>, SearchStats) {
     let mut st = SearchStats::default();
     if base.is_zero() {
         return (if target.is_zero() { Some(0) } else { None }, st);
@@ -79,7 +85,7 @@ pub fn search(base: Gt, target: Gt, bound: u128, babies: usize) -> (Option<i128>
     // Rounds of growing width over |j|: all of a round is searched before the next.
     let mut lo: i128 = 0;
     let mut width: i128 = 64 * threads;
-    while lo <= rounds && !found.load(Ordering::Relaxed) {
+    while lo <= rounds && !found.load(Ordering::Relaxed) && max_giant.is_none_or(|m| giants.load(Ordering::Relaxed) < m) {
         let hi = (lo + width).min(rounds + 1);
         let per = ((hi - lo) + threads - 1) / threads;
         (0..threads).into_par_iter().for_each(|th| {
