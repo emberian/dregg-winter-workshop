@@ -1,28 +1,70 @@
-# Cross-Pollinated Ozaki-II + Gaussian-Period Subring Matrix-FHE on Single-Server AI Systolic Silicon
+# The Gaussian-Period Subring `C_127^(7)` and Ozaki-II Coprime-Byte CRT for Matrix FHE
 
-**Companion executable verification & roofline model:** [`spikes/ozaki_subring_matrix_boot_spike.py`](../spikes/ozaki_subring_matrix_boot_spike.py) (`python3 spikes/ozaki_subring_matrix_boot_spike.py` — pure Python 3 standard library, executes in `~1.2 s (< 5 s)`, `exit 0` across all 5 algebraic, hardware-arithmetic, and cryptographic test suites).
+**Target.** The ring and the integer arithmetic under the C127 `ct x ct` datapath: the index-7
+Gaussian-period subring that makes Gentry–Lee matrix FHE small (`deg_W = 18`, `N = 9,216`) with an exact
+normal-basis noise expansion, and Ozaki-II coprime-byte CRT so a modular GEMM runs as a few `int8`
+channel GEMMs. The subring is implemented; Ozaki-II exists as CPU kernels and a Lean certificate and is
+the next step inside the device datapath. The datapath, its measurements and the cost model across devices
+are in [`tpu-mxu-matrix-fhe-datapath.md`](./tpu-mxu-matrix-fhe-datapath.md).
 
-**Related notes in this repository:**
-- [`notes/algebraic-substrates-and-vfhe-folding.md`](./algebraic-substrates-and-vfhe-folding.md) (Gaussian-period subring theory, `B61Ext5` Frobenius quintic extension, and `Symphony × HoistedB61` epoch folding)
-- [`notes/routing-first-asic-fpga-architecture.md`](./routing-first-asic-fpga-architecture.md) (Planar nearest-neighbor `Riesel-61` systolic ASIC/FPGA tile and `50%` on-tile PRG `a`-polynomial key compression)
-- [`notes/high-speed-hss-ahmac-and-hybrid-fhe.md`](./high-speed-hss-ahmac-and-hybrid-fhe.md) (Matrix-HSS, Module-GEMM Matrix-`aHMAC`, and 3-custodian carry-extracted rounding)
+Tags: `[Measured]` = a file under `validation/results/`, named; `[Modeled]` = output of
+[`spikes/ozaki_subring_matrix_boot_spike.py`](../spikes/ozaki_subring_matrix_boot_spike.py)
+(`python3 spikes/ozaki_subring_matrix_boot_spike.py`, five suites, `exit 0`); `[Mechanized]` = a Lean
+theorem, named; `[External]` = a figure from a cited paper.
+
+**Related notes:**
+- [`c127-ctct-private-lora.md`](./c127-ctct-private-lora.md) (the implemented scheme) and
+  [`gpu-fhe-rx6750xt.md`](./gpu-fhe-rx6750xt.md) (its device datapath)
+- [`algebraic-substrates-and-vfhe-folding.md`](./algebraic-substrates-and-vfhe-folding.md) (Gaussian-period subring theory, `B61Ext5` quintic extension, `Symphony × HoistedB61` epoch folding)
+- [`routing-first-asic-fpga-architecture.md`](./routing-first-asic-fpga-architecture.md) (planar nearest-neighbour `Riesel-61` systolic ASIC/FPGA tile, `50%` on-tile PRG `a`-polynomial key compression)
+- [`high-speed-hss-ahmac-and-hybrid-fhe.md`](./high-speed-hss-ahmac-and-hybrid-fhe.md) (Matrix-HSS, Module-GEMM Matrix-`aHMAC`, 3-custodian carry-extracted rounding)
 
 ---
 
-## Executive Summary
+## 0. What the code implements
 
-Mapping Gentry–Lee multivariate-trace Matrix-FHE (`ePrint 2025/1935`) onto commodity AI systolic accelerators (`TPU v6e` `256 × 256` INT8 MXU, `TPU v5e` `128 × 128` MXU, `H100`/`B200`) previously exposed an awkward algebraic-architectural tension whenever pairing $n = 256$ systolic tiles with the hardware-friendly 61-bit Riesel prime $p_{61} = 2^{61} - 2^{54} + 1 = 127 \cdot 2^{54} + 1$:
-1. **The $\Phi_{17}$ vs. $\Phi_{127}$ Ring-Dimension Trap:** Over $\mathbb{F}_{p_{61}}$, $\mathrm{ord}_{17}(p_{61}) = 16$ ($\Phi_{17}(W)$ is completely inert), whereas $\Phi_{127}(W)$ splits completely ($\mathrm{ord}_{127}(p_{61}) = 1$). Using full $\Phi_{127}(W)$ ($\varphi(127) = 126$), however, bloats the RLWE ring dimension at $n = 256$ to $N_{\mathrm{RLWE}} = 2 \cdot 256 \cdot 126 = \mathbf{64,512}$ ($16.52\text{M}$ coefficients in $R'$), inflating `Switch_big` evaluation keys to **`1.59–3.17 GB`** and forcing prime-length-127 Rader FFTs (`8×` slower for `4×` more coefficients in Crockett et al. `2026/956` Table 3).
-2. **The $8 \times 8 = 64$ Byte-Limb MXU & 12-Pass VPU Wall:** Multiplying two runtime $256 \times 256$ matrices modulo $p_{61}$ via unsigned byte-limb schoolbook requires $8^2 = \mathbf{64}$ INT8 MXU GEMMs per modular product (`16` GEMMs for 28–31-bit RNS primes) plus 11–12 sequential 7-bit shift-subtract passes on TPU v6e's `7.17 TOPS` VPU (`256×` slower than its `1,836 TOPS` INT8 MXU; cf. `AlphaEvolve`, `arXiv:2605.14718`).
+- **The subring.** `crates/dark-pouw/src/c127_ctct_lora.rs` works over `O_W = C_127^(7)`: `DEG_W = 18`,
+  `H_7 = <2>` (the order-7 subgroup of `(Z/127)^*`), slot matrix `omega_{(l + w) mod 18}` with
+  `omega_k = sum_{h in H_7} zeta^(3^k h)` (`slot_matrices`), integer structure constants of the normal basis
+  (`normal_basis_mul_table`), and `gamma_W = 239` (`gamma_w`, asserted in the test
+  `output_switch_exact_bound_matches_lean`; the slot product is checked against the table in
+  `slot_product_matches_normal_basis_table_and_shift_is_galois`). The noise bound of every stage is computed
+  from that `gamma_W`. Plaintext primes `t = 2,096,009`, `2,091,437` and RNS primes are `= 1 mod 127`, so all
+  18 slots split (§1.1).
+- **Ring shape.** The implemented ring is `Z[X, W] / (X^n + 1, O_W)` at `n = 512` with three 54-bit RNS
+  primes, not the Gentry–Lee `Z[I, X] / (I^2 + 1, X^n - I)` at `n = 256` over `p61` or 28-bit primes that §1–§3
+  price. Both have `N = 9,216`. The security estimate is for the implemented one
+  (`spikes/c127_ctct_lwe_estimate.py`: `167.6` bits classical core-SVP).
+- **The `W` transform on the device.** `crates/dark-pouw/shaders/fhe/slot.comp` evaluates the `18 x 18`
+  Hankel matrix as a cyclic convolution over `x^18 - 1` by CRT, 82 multiplications per point, bit-identical to
+  the CPU (`[Measured]` gate in `validation/results/gpu_fhe_rx6750xt.json`). §1.3's closed-form inverse and
+  `BAT` compilation are the matrix-unit form of the same transform.
+- **Ozaki-II.** CPU kernels `ozaki8_gemm_256` (28-bit RNS prime) and `ozaki17_gemm_256_p61` in
+  `benches/src/lib.rs`, checked bit-exact against schoolbook before timing in `benches/src/bin/bench_hfhss.rs`
+  (reported timings in [`benchmarks-and-rtl-synthesis.md`](./benchmarks-and-rtl-synthesis.md) §2.2).
+  `[Mechanized]` `ozaki_crt8_and_crt17_injective` in `lean/Hfhss/CarryRoundingAndFolding.lean`: both lists
+  pairwise coprime, `prod m_17 > 2 * 256 * ((p61 - 1) / 2)^2`, the `int32` diagonal bound, and CRT
+  injectivity below `prod m_17`. The C127 device GEMM does not use it yet: it runs 49 byte products per 54-bit
+  modular product. Target: Ozaki-II channels in that GEMM, with a Lean certificate for the channel list at the
+  implemented primes and contraction length
+  ([`tpu-mxu-matrix-fhe-datapath.md`](./tpu-mxu-matrix-fhe-datapath.md) §0.2).
+- **Not implemented:** the subring bootstrapping of §3.1, PRG-seeded compact-Shoup `Switch_big` in the form
+  §3.2 prices (the implemented keys are seeded in `a`), MXU-BAT CRT conversions (§2.2).
 
-This synthesis fuses five independent 2025–2026 breakthroughs—**Gaussian-period cyclotomic subrings** (`Peikert et al. 2025/1760`; `Meng et al. 2026/927`), **Ozaki Scheme II coprime-byte CRT GEMMs** (`Ozaki, Uchino & Imamura, arXiv:2504.08009`), **Basis-Aligned Transformation (`BAT`) MXU residue tables** (`CROSS`, `HPCA 2026`), **Subring Matrix Bootstrapping** (`Crockett et al. 2026/956` × `Shokri & Tsoutsos 2026/811`), and **PRG Seeded-`a` + `NPUFHE` Compact-Shoup KSK compression** (`Ke et al., arXiv:2611.29353`)—into a single balanced single-server Matrix-FHE datapath:
+## Summary
 
-1. **Index-7 Gaussian-Period Subring $C_{127}^{(7)}$ (`deg = 18`, $N_{\mathrm{RLWE}} = 9,216$, `0` Rader FFTs, §1):** Restricting $W$ from $\mathbb{Z}[\zeta_{127}]$ to its fixed subring $\mathcal{O}_M = \mathbb{Z}[\zeta_{127}]^H$ under the unique subgroup $H \le (\mathbb{Z}/127\mathbb{Z})^\times$ of order $|H| = 7$ shrinks $N_{\mathrm{RLWE}}$ by **`7.00×`** (`64,512 -> 9,216`, packing **`36` exact $256 \times 256$ integer matrices** per ciphertext; or index-3 `deg = 42`, $N_{\mathrm{RLWE}} = 10,752$ at $n = 128$ on TPU v5e). In the normal integral period basis $\{\eta_0, \dots, \eta_{17}\}$, the exact bilinear $\ell_\infty$ noise expansion factor is **`239`** (vs. `251` in $\Phi_{127}$ and **`6,467,567,504,850,945` (`2.71 × 10^{13}×` worse)** in the non-monogenic monomial suborder $\mathbb{Z}[\eta_0]$ of index $[\mathcal{O}_M : \mathbb{Z}[\eta_0]] \approx 2^{181.75}$!), Galois automorphisms are **exact 18-point cyclic shifts**, and both $U_W$ and $U_W^{-1}$ have **closed-form $18 \times 18$ shift-circulant representations** (`(U_W^{-1})_{j,l} = 127^{-1}(\omega_{(j+l+9)\bmod 18} - 7) \bmod q$) compiled into a single `uint8` BAT MXU call with **zero Rader FFTs**.
-2. **Ozaki Scheme II Coprime-Byte CRT + MXU-BAT Conversion (`2.00×–3.76×` Fewer MXU GEMMs, §2):**
-   - For **28-bit RNS primes** ($q_i \le 327,654,485 \approx 2^{28.29}$, matching `NPUFHE`'s $2^{27} < q_i < 2^{28}$ basis), the 8 largest pairwise-coprime bytes `m_8 = (256, 255, 253, 251, 247, 241, 239, 233)` ($M_8 \approx 2^{63.58}$) execute an exact $256 \times 256$ modular GEMM in **8 signed `int8` MXU calls** (`2.00×` fewer than $4 \times 4 = 16$ schoolbook); appending `229` (`m_9`, $M_9 \approx 2^{71.41}$) covers all **30–32-bit RNS primes** in **9 MXU calls** (`1.78×` fewer).
-   - For **full 61-bit $p_{61}$ GEMMs** at $n = 256$ (and up to $n_{\max} = 3,359$), the 17 largest pairwise-coprime bytes `m_17 = (256, 255, ..., 181)` ($M_{17} \approx 2^{132.69} > 2 \cdot 256 \cdot (p_{61}/2)^2 \approx 2^{128.98}$) execute in **17 signed `int8` MXU calls vs. 64 (`3.76×` fewer)** with symmetric `int8` worst-case `|i32|` $= 4,194,304$ (`512×` below `INT32_MAX`; unsigned `u8` max $= 16,646,400$).
-   - **Eliminating VPU Division Starvation via MXU-BAT:** Rather than performing 133-bit multiprecision divisions/Garner steps on TPU v6e's `7.17 TOPS` VPU (`449 µs` VPU stall!), forward CRT reduction runs as a preknown $17 \times 8$ `int8 × uint8` GEMM on the MXU, the exact CRT wrap integer $k \in [0, 17]$ is extracted by a **16-bit fixed-point dot product** (guaranteed 100% exact by the $3.71$-bit $M_{17}$ slack $|C|/M_{17} \le 0.0381 \ll 0.5$), and mod-$p_{61}$ reconstruction executes as a **single $8 \times 18$ `uint8` BAT GEMM on the MXU** followed by **at most 3 Riesel shift-subtract passes** (cutting VPU passes `4×` from `12 -> 3`!).
-3. **Subring Matrix Bootstrapping & Balanced `4096 × 4096` Modeled Roofline (`~110–131 µs` MXU vs. `~16–48 µs` HBM & `~40–85 µs` Hoisted VPU, §3):** Specializing `2026/956` and `2026/811` to $\mathcal{O}_M = C_{127}^{(7)}$ shrinks `2026/956`'s auxiliary $W \leftrightarrow V$ ring $R_{\mathrm{aux}}$ by **$49\times$** (`8.13M -> 165.9k` scalars) and cuts `2026/811`'s online `SHIP` plaintext pool by **`6.68×`** (`254 -> 38` plaintexts/slice). Accumulating $H = 16\text{..}64$ inner blocks **directly inside `int32` Ozaki-II CRT channels** (`m_9` for 28b, `m_18 = m_17 ∪ {179}` for `p61`, $H_{\max} = \min(588_{\mathrm{CRT}}, 511_{i32}) = \mathbf{511}$ bounded by $H \cdot 256 \cdot (-128)^2 \le 2^{31}-1$ on the $m_0 = 256$ channel) before running a single backward CRT reconstruction + PRG seeded-`a` / `NPUFHE` Compact-Shoup `Switch_big` shrinks KSKs from `6,341.8 MB -> 226.5 MB` (`28×` vs. paired Shoup, `14×` vs. raw), driving modeled encrypted `4096 × 4096` block matmul on a **single cloud TPU v6e chip (`175 W`, modeled roofline)** to **`13.93 ms` per $4096 \times 4096$ matrix (`4,935` plaintext GMAC/s, `28.2` GMAC/s/W — `23.5×` lower block latency and `3.36×` higher throughput than full-$\Phi_{127}$ schoolbook)**.
+Pairing $n = 256$ systolic tiles with the 61-bit Riesel prime $p_{61} = 2^{61} - 2^{54} + 1 = 127 \cdot 2^{54} + 1$ exposes two problems:
+1. **$\Phi_{17}$ against $\Phi_{127}$.** Over $\mathbb{F}_{p_{61}}$, $\mathrm{ord}_{17}(p_{61}) = 16$ ($\Phi_{17}(W)$ is inert), while $\Phi_{127}(W)$ splits completely ($\mathrm{ord}_{127}(p_{61}) = 1$). Full $\Phi_{127}(W)$ ($\varphi(127) = 126$) makes the ring dimension at $n = 256$ $N_{\mathrm{RLWE}} = 2 \cdot 256 \cdot 126 = \mathbf{64,512}$ ($16.52\text{M}$ coefficients in $R'$), `Switch_big` keys **`1.59–3.17 GB`**, and prime-length-127 Rader FFTs (`8×` slower for `4×` more coefficients in Crockett et al. `2026/956` Table 3, `[External]`).
+2. **64 byte-limb GEMMs and 12 reduction passes.** Multiplying two runtime $256 \times 256$ matrices modulo $p_{61}$ by unsigned byte-limb schoolbook needs $8^2 = \mathbf{64}$ INT8 GEMMs per modular product (`16` for 28–31-bit RNS primes) plus 11–12 sequential 7-bit shift-subtract passes on the vector unit.
+
+Five 2025–2026 results combine into one datapath: **Gaussian-period cyclotomic subrings** (`Peikert et al. 2025/1760`; `Meng et al. 2026/927`), **Ozaki Scheme II coprime-byte CRT GEMMs** (`Ozaki, Uchino & Imamura, arXiv:2504.08009`), **Basis-Aligned Transformation (`BAT`) residue tables** (`CROSS`, `HPCA 2026`), **subring matrix bootstrapping** (`Crockett et al. 2026/956` × `Shokri & Tsoutsos 2026/811`), and **PRG seeded-`a` + `NPUFHE` compact-Shoup KSK compression** (`Ke et al., arXiv:2611.29353`):
+
+1. **Index-7 Gaussian-period subring $C_{127}^{(7)}$ (`deg = 18`, $N_{\mathrm{RLWE}} = 9,216$, `0` Rader FFTs, §1).** Restricting $W$ from $\mathbb{Z}[\zeta_{127}]$ to $\mathcal{O}_M = \mathbb{Z}[\zeta_{127}]^H$, $|H| = 7$, shrinks $N_{\mathrm{RLWE}}$ **`7.00×`** (`64,512 -> 9,216`, **`36` exact $256 \times 256$ integer matrices** per ciphertext; or index-3 `deg = 42`, $N_{\mathrm{RLWE}} = 10,752$ at $n = 128$). In the normal period basis $\{\eta_0, \dots, \eta_{17}\}$ the bilinear $\ell_\infty$ expansion factor is **`239`** (`251` in $\Phi_{127}$; **`6,467,567,504,850,945`** in the monomial suborder $\mathbb{Z}[\eta_0]$, of index $\approx 2^{181.75}$), Galois automorphisms are **18-point cyclic shifts**, and $U_W$, $U_W^{-1}$ have **closed-form $18 \times 18$ shift-circulant forms** (`(U_W^{-1})_{j,l} = 127^{-1}(\omega_{(j+l+9)\bmod 18} - 7) \bmod q`).
+2. **Ozaki-II coprime-byte CRT (`2.00×–3.76×` fewer int8 GEMMs, §2).**
+   - **28-bit RNS primes** ($q_i \le 327,654,485 \approx 2^{28.29}$, the `NPUFHE` range $2^{27} < q_i < 2^{28}$): `m_8 = (256, 255, 253, 251, 247, 241, 239, 233)` ($M_8 \approx 2^{63.58}$) gives an exact $256 \times 256$ modular GEMM in **8 signed `int8` GEMMs** (`16` by schoolbook); adding `229` (`m_9`, $M_9 \approx 2^{71.41}$) covers **30–32-bit primes** in **9**.
+   - **61-bit $p_{61}$** at $n = 256$ (up to $n_{\max} = 3,359$): `m_17 = (256, 255, ..., 181)` ($M_{17} \approx 2^{132.69} > 2 \cdot 256 \cdot (p_{61}/2)^2 \approx 2^{128.98}$) gives **17 GEMMs against 64**, worst-case `|i32|` $= 4,194,304$ with symmetric `int8` residues (`512×` below `INT32_MAX`; unsigned `u8` max $16,646,400$).
+   - **CRT conversions on the matrix unit.** Forward reduction is a preknown $17 \times 8$ `int8 × uint8` GEMM; the CRT wrap integer $k \in [0, 17]$ comes from a **16-bit fixed-point dot product**, exact because $|C|/M_{17} \le 0.0381 \ll 0.5$; reduction mod $p_{61}$ is a **single $8 \times 18$ `uint8` BAT GEMM** plus **at most 3 Riesel shift-subtract passes** (down from 12).
+3. **Subring bootstrapping and hoisted key switching (§3).** Specializing `2026/956` and `2026/811` to $C_{127}^{(7)}$ shrinks `2026/956`'s auxiliary ring $R_{\mathrm{aux}}$ **$49\times$** (`8.13M -> 165.9k` scalars) and `2026/811`'s online `SHIP` plaintext pool **`6.68×`** (`254 -> 38` per slice). Accumulating $H = 16\text{..}64$ inner blocks inside `int32` CRT channels ($H_{\max} = \min(588_{\mathrm{CRT}}, 511_{i32}) = \mathbf{511}$) before one backward CRT, with PRG seeded-`a` / compact-Shoup `Switch_big`, shrinks KSKs `6,341.8 MB -> 226.5 MB`. The priced configurations are in [`tpu-mxu-matrix-fhe-datapath.md`](./tpu-mxu-matrix-fhe-datapath.md) §4.3 (`[Modeled]`).
 
 ---
 
@@ -44,7 +86,7 @@ Let $K = \mathbb{Q}(\zeta_{127})$ ($\deg = 126$), whose Galois group $\mathrm{Ga
 Define the **Gaussian periods** $\eta_j := \sum_{u \in H} \zeta_{127}^{3^j u} \in \mathcal{O}_M$ for $j \in \{0, \dots, 17\}$. By Hilbert–Speiser (`Peikert et al. 2025/1760` §2.2; `Meng et al. 2026/927` §3), $\{\eta_0, \dots, \eta_{17}\}$ is a **normal $\mathbb{Z}$-basis** of the full ring of integers $\mathcal{O}_M$ satisfying $\sum_{j=0}^{17} \eta_j = -1$ and $\sigma(\eta_j) = \eta_{(j+1)\bmod 18}$.
 
 > [!WARNING]
-> **Non-Monogenicity & Monomial-Basis Falsifier (`Suite 1`, `[EXECUTED]`):**
+> **Non-Monogenicity & Monomial-Basis Falsifier (`Suite 1`, executed in the spike):**
 > One might be tempted to write $\mathcal{O}_M$ as a univariate polynomial quotient $\mathbb{Z}[W]/\langle \Psi_{18}(W) \rangle$, where $\Psi_{18}(W)$ is the minimal polynomial of $\eta_0$:
 > $$\Psi_{18}(W) = W^{18} + W^{17} + 4 W^{16} + 20 W^{15} + \dots + 573440 W + 1048576.$$
 > Exact rational elimination in [`ozaki_subring_matrix_boot_spike.py`](../spikes/ozaki_subring_matrix_boot_spike.py) proves two fatal defects of the power basis $\{1, \eta_0, \dots, \eta_0^{17}\}$:
@@ -63,11 +105,12 @@ Consequently (`Suite 1`, verified modulo $p_{61}$, $q_{28}$, and $t$):
 - **Forward $W$-DFT ($U_W$):** $(U_W)_{l, j} = \omega_{(l + j) \bmod 18}$ — an exact $18 \times 18$ Hankel/shift-circulant matrix.
 - **Analytical Inverse $W$-iDFT ($U_W^{-1}$, `Encode`):** Using $\sum_{l=0}^{17} y_l = -\sum_{j=0}^{17} x_j$ so $-7 \sum_j x_j = +7 \sum_l y_l$ cancels the $-7$ trace bias identically,
   $$\bigl(U_W^{-1}\bigr)_{j, l} = \mathbf{127^{-1}\bigl(\omega_{(j + l + 9) \bmod 18} - 7\bigr) \pmod q}.$$
-- **MXU BAT Compilation:** Offline, $U_W$ and $U_W^{-1}$ compile via `CROSS` Basis-Aligned Transformation (`BAT`) into preknown $72 \times 72$ ($K=4$) or $144 \times 144$ ($K=8$) `uint8` matrices executed directly on the TPU MXU in **one layout-stationary pass with zero Rader prime-length FFTs and zero XLU shuffles**.
+- **MXU BAT Compilation:** Offline, $U_W$ and $U_W^{-1}$ compile via `CROSS` Basis-Aligned Transformation (`BAT`) into preknown $72 \times 72$ ($K=4$) or $144 \times 144$ ($K=8$) `uint8` matrices executed on a matrix unit in **one layout-stationary pass with zero Rader prime-length FFTs and zero cross-lane shuffles** (`[Modeled]`).
+- **Implemented form.** `slot_matrices` in `c127_ctct_lora.rs` builds $U_W$ and inverts it by Gauss–Jordan modulo each prime; on the device `slot.comp` applies the Hankel matrix as an 82-multiplication CRT cyclic convolution. The closed-form inverse above is not used by the code; using it, and running the transform as a `uint8` GEMM on the int8 path, is the matrix-unit target.
 
 ---
 
-## 2. Ozaki Scheme II Coprime-Byte CRT vs. Byte-Limb Schoolbook on TPU v6e MXUs
+## 2. Ozaki Scheme II Coprime-Byte CRT vs. Byte-Limb Schoolbook on an int8 Matrix Unit
 
 ### 2.1 Exact Dynamic-Range Thresholds & `int8` / `int32` Headroom at $n = 256$
 
@@ -83,22 +126,22 @@ For $m_0 = 256$, the residue $+128$ maps to $-128 \equiv +128 \pmod{256}$, so **
 
 *(Primary-source note: Ozaki et al. `2504.08009` Eq. (19) omitted the prime `241` while including composite `217 = 7 × 31`, which is also coprime to the remaining primes; our `m_17` uses `241` and achieves $3.71$ bits of clean headroom over $2^{128.98}$.)*
 
-### 2.2 Defeating VPU Division Starvation: MXU-BAT CRT-Mod + 16-Bit Fixed-Point Quotient + MXU-BAT Reconstruct
+### 2.2 Keeping CRT Off the Vector Unit: MXU-BAT CRT-Mod + 16-Bit Fixed-Point Quotient + MXU-BAT Reconstruct
 
-On TPU v6e, the INT8 MXU delivers **`1,836 TOPS`** while the 32-bit VPU delivers only **`7.17 TOPS`** (`256×` imbalance; `AlphaEvolve 2605.14718`). Naively reducing 61-bit inputs modulo 17 non-power-of-two bytes and running 133-bit multiprecision Garner/CRT reconstruction on the VPU would consume **`449.2 µs` of VPU time** per `ct × ct` block—completely starving the **`95.3 µs` MXU**!
+On TPU v6e, the INT8 MXU delivers **`1,836 TOPS`** while the 32-bit VPU delivers **`7.17 TOPS`** (`256×` imbalance; `AlphaEvolve 2605.14718`, `[External]`). Reducing 61-bit inputs modulo 17 non-power-of-two bytes and running 133-bit multiprecision Garner/CRT reconstruction on the VPU would take **`449.2 µs` of VPU time** per `ct × ct` block against a **`95.3 µs` MXU** span (`[Modeled]`).
 
-We eliminate multiprecision VPU work entirely by reformulating both CRT conversions as tiny **preknown `int8`/`uint8` BAT GEMMs on the MXU** (`Suite 2`, `[EXECUTED]` bit-exact):
+Both CRT conversions become small **preknown `int8`/`uint8` BAT GEMMs on the matrix unit**, removing the multiprecision vector work (`Suite 2`, checked bit-exact in the spike; not in the device datapath yet):
 
 1. **MXU-BAT Forward CRT-Mod (`61-bit -> 17 × int8`):** Shift $x \in (-p_{61}/2, p_{61}/2]$ by $+2^{60}$ into $K = 8$ unsigned bytes $x^{(0)}, \dots, x^{(7)} \in [0, 255]$. Precompute the tiny **`136-byte`** ($17 \times 8$) signed `int8` matrix $W_{t, b} := (2^{8b} \bmod_{\pm} m_t) \in [-128, 127]$. Multiplying $W$ by the byte-decomposed operand matrix **on the MXU** produces bounded 18-bit integers $|\tilde{R}_t| \le 8 \cdot 128 \cdot 255 = 261,120$, which a **single 32-bit Barrett multiply-shift** (`4` VPU `i32` ops) reduces to $[-128, 127]$.
 2. **Zero-Multiprecision CRT Wrap $k$ + $8 \times 18$ `uint8` BAT Mod-$p_{61}$ Reconstruction:** From the MXU's `int32` inner products $C'_t$, compute $u_t = \bigl((C'_t \bmod m_t) \cdot (M_{17}/m_t)^{-1}\bigr) \bmod m_t \in [0, m_t - 1]$ (**already a single `uint8` byte!**). Over $\mathbb{Z}$, exact Shenoy–Kumaresan / `FastBConv` CRT reconstruction gives:
    $$C = \sum_{t=0}^{16} u_t \frac{M_{17}}{m_t} - k \cdot M_{17}, \qquad \sum_{t=0}^{16} \frac{u_t}{m_t} = k + \frac{C}{M_{17}}, \qquad k \in \{0, 1, \dots, 17\}.$$
    **Why 16-bit fixed-point is 100% exact (zero failure probability):** Because $M_{17}$ has $3.71$ bits of slack over $2 c_{\max}$, $|C|/M_{17} \le 2^{127.98 - 132.69} = \mathbf{0.0381 \ll 0.50}$! Approximating $1/m_t$ by 16-bit integers $\tilde{w}_t = \lfloor 2^{16}/m_t + 1/2 \rceil$ incurs total error $\le 17 \cdot 255 \cdot 2^{-17} = 0.0331 < 0.50 - 0.0381 = 0.4619$, so:
    $$k = \left\lfloor \frac{2^{15} + \sum_{t=0}^{16} u_t \tilde{w}_t}{2^{16}} \right\rfloor \in [0, 17] \quad \text{is }\mathbf{100\%\text{ deterministic and bit-exact!}}$$
-   Since $(u_0, \dots, u_{16}, k)$ are **18 single-byte `uint8` scalars**, reducing $C \bmod p_{61}$ collapses to a **single preknown $8 \times 18$ (`144-byte`!) `uint8 × uint8 -> int32` BAT GEMM on the MXU** using $\alpha_t = (M_{17}/m_t) \bmod p_{61}$ and $\alpha_{17} = (-M_{17}) \bmod p_{61}$, followed by **at most `3` Riesel shift-subtract passes** (`74b -> 67b -> 62b -> 61b`, down `4×` from `12` passes in byte-limb schoolbook!). Across the entire `ct × ct` block, forward + backward MXU-BAT CRT adds only **`+6.4%` MXU ops (`+5.8 µs`)** while slashing VPU time **`5.0×` (`449.2 µs -> 90.0 µs`)**.
+   Since $(u_0, \dots, u_{16}, k)$ are **18 single-byte `uint8` scalars**, reducing $C \bmod p_{61}$ collapses to a **single preknown $8 \times 18$ (`144-byte`!) `uint8 × uint8 -> int32` BAT GEMM on the MXU** using $\alpha_t = (M_{17}/m_t) \bmod p_{61}$ and $\alpha_{17} = (-M_{17}) \bmod p_{61}$, followed by **at most `3` Riesel shift-subtract passes** (`74b -> 67b -> 62b -> 61b`, down `4×` from `12` passes in byte-limb schoolbook!). Across the `ct × ct` block, forward + backward MXU-BAT CRT adds **`+6.4%` MXU ops (`+5.8 µs`)** and cuts VPU time **`5.0×` (`449.2 µs -> 90.0 µs`)** (`[Modeled]`).
 
 ---
 
-## 3. Subring Matrix Bootstrapping (`2026/956` × `2026/811`) & Hoisted Compact-Shoup Roofline
+## 3. Subring Matrix Bootstrapping (`2026/956` × `2026/811`) & Hoisted Compact-Shoup Key Switching (design, not built)
 
 ### 3.1 Specializing `2026/956` and `2026/811` from $\Phi_{127}(W)$ to $\mathcal{O}_M = C_{127}^{(7)}$
 
@@ -129,24 +172,15 @@ flowchart LR
    - In `2026/811` §3.1 Eq. (11), the sparse secret $s_{\mathrm{sp}} = \sum_{e=0}^{h-1} c_e X^{u_e} \eta_{v_e}$ ($0 \le v_e < 18$) requires **zero encrypted $W$-axis `HMux`** because multiplication by $\eta_{v_e}$ is applied publicly to $A \bmod q_0$ via $(A \cdot \eta_{v_e})_{r_0, k} = \sum_{j=0}^{17} c_{j, v_e, k} A_{r_0, j}$.
    - **Online Plaintext Pool Drops `6.68×` (`254 -> 38`):** In `2026/811` §3.2, the factored online plaintext pool per $Y$-slice requires $2 d_W + 2$ `Encode` calls. Moving from $\Phi_{127}$ ($d_W = 126$) to $C_{127}^{(7)}$ ($d_W = 18$) cuts online plaintexts from **`254` to `38` per $Y$-slice** (unfactored bound `4,034 -> 578` at $\theta = 4$), each encoded via the $18 \times 18$ BAT circulant with **`0` Rader FFTs**, while grouped `StC` needs only `7` small cyclic-shift $W$-keys (`\eta_j \mapsto \eta_{(j+s)\bmod 18}`, zero reduction noise!).
 
-### 3.2 Balancing TPU v6e HBM with Ozaki-II MXU via Hoisted Seeded/Compact-Shoup `Switch_big`
+### 3.2 Hoisted CRT accumulation and the compact `Switch_big` key
 
-In Gentry–Lee `ct × ct` (`2026/956` Theorem 9), the extended key $(1, s(X,\eta), s^*(Y,\eta), s(X,\eta)s^*(Y,\eta))$ is invariant across inner block summation $h \in [0, H)$. Accumulating $\sum_{h=0}^{H-1} (\mathrm{Tr}_Z(d_{0,h}), \dots, \mathrm{Tr}_Z(d_{3,h}))$ **before** firing one fused `Switch_big` amortizes relinearization compute and KSK HBM traffic by $H = 16$ (`4096 × 4096` block matmul) to $H = 64$ (`16384 × 16384`). Pairing **on-chip PRG seeded-`a`** (`-50%` KSK by omitting `evk.a`) with **`NPUFHE` Compact Shoup** (`arXiv:2611.29353` §4.3: storing only $s_b = \lfloor b B / q \rfloor$ and recovering $b = s_b - \lfloor s_b(B-q)/B\rfloor$ locally in VRegs, `-50%` vs. paired Shoup `(b, s_b)`) cuts KSK HBM traffic **`4×`** vs. paired Shoup.
-
-Table 1 reports deterministic **modeled Big-T roofline** numbers from `Suite 3` of [`ozaki_subring_matrix_boot_spike.py`](../spikes/ozaki_subring_matrix_boot_spike.py) on **1 cloud TPU v6e chip (`175 W`, modeled)**, alongside modeled `ASAP7` FHE silicon (for measured CPU kernels and synthesized RTL, see [`notes/benchmarks-and-rtl-synthesis.md`](./benchmarks-and-rtl-synthesis.md)):
-
-| System / Single-Server Configuration *(all rows modeled roofline)* | $N_{\mathrm{RLWE}}$ (Matrices/ct) | `Switch_big` KSK Size | `T_MXU` / Block | `T_VPU` / Block *(Naive CRT)* | `T_HBM` / Block | Total / $256^2$ Block | Amortized `4096×4096` MatMul | Sustained Plaintext `GMAC/s` (`GMAC/s/W`) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **A. TPU v6e Full $\Phi_{127}$ + `8×8` Schoolbook + Paired KSK** ($H=16$) | `64,512` (`252`) | `6,341.8 MB` | `2,605.0 µs` | `2,299.3 µs` | `423.3 µs` | `2,880.9 µs` | `46.83 ms` | `1,467.5` (`8.4`) |
-| **B. TPU v6e Subring $C_{127}^{(7)}$ + `8×8` Schoolbook + Raw KSK** ($H=16$) | `9,216` (`36`) | `453.0 MB` | `352.2 µs` | `328.5 µs` | `43.2 µs` | `389.9 µs` | `44.36 ms` | `1,549.3` (`8.9`) |
-| **C. TPU v6e $C_{127}^{(7)}$ + Ozaki-II (`s=18`, `p61`) + Hoisted `i32` CRT & Seeded KSK** ($H=16$) | **`9,216` (`36`)** | **`226.5 MB`** | **`110.4 µs`** | **`84.8 µs`** *(`3,085 µs`)* | **`34.6 µs`** | **`122.4 µs`** | **`13.93 ms`** | **`4,934.9` (`28.2`)** |
-| **D. TPU v6e $C_{127}^{(7)}$ + Ozaki-II (`s=9`, `28b`) + Hoisted `i32` CRT & Compact-Shoup** ($H=16$) | **`9,216` (`36`)** | **`396.4 MB`** | **`130.7 µs`** | **`158.8 µs`** *(`3,905 µs`)* | **`47.5 µs`** | **`176.7 µs`** | **`20.11 ms`** | **`3,417.9` (`19.5`)** |
-| **E. TPU v6e $C_{127}^{(7)}$ + Ozaki-II (`s=9`, `28b`) + Hoisted `i32` CRT & Compact-Shoup** ($H=64, B=4$) | **`9,216` (`36`)** | **`396.4 MB`** | **`121.5 µs`** | **`39.7 µs`** *(`3,819 µs`)* | **`16.2 µs`** | **`127.1 µs`** | **`14.46 ms`** | **`4,752.1` (`27.2`)** |
-| **Custom `ASAP7` 7 nm `p61` Systolic ASIC *(modeled)*** (`44.9 mm²`, `31.1 W`, $n=128$) | `32,256` (`252`) | `378.0 MB` | *(`3,768` GMAC/s 61b)* | *Fused in-PE* | *`0%` stall* | `—` | `~7.5 ms` | **`~17,900` (`575.6`)** |
+In Gentry–Lee `ct × ct` (`2026/956` Theorem 9), the extended key $(1, s(X,\eta), s^*(Y,\eta), s(X,\eta)s^*(Y,\eta))$ is invariant across inner block summation $h \in [0, H)$. Accumulating $\sum_{h=0}^{H-1} (\mathrm{Tr}_Z(d_{0,h}), \dots, \mathrm{Tr}_Z(d_{3,h}))$ **before** one fused `Switch_big` amortizes relinearization compute and KSK traffic by $H = 16$ (`4096 × 4096` block matmul) to $H = 64$ (`16384 × 16384`). **On-chip PRG seeded-`a`** (`-50%` KSK by omitting `evk.a`) with **`NPUFHE` compact Shoup** (`arXiv:2611.29353` §4.3: store only $s_b = \lfloor b B / q \rfloor$ and recover $b = s_b - \lfloor s_b(B-q)/B\rfloor$ in registers, `-50%` against paired Shoup `(b, s_b)`) cuts KSK traffic **`4×`** against paired Shoup. The implemented scheme already expands the `a` halves from a seed, on the CPU and on the device ([`gpu-fhe-rx6750xt.md`](./gpu-fhe-rx6750xt.md)); compact Shoup is not implemented.
 
 > [!IMPORTANT]
-> **Key Synthesis Takeaway (`Block-Hoisted int32 Ozaki-II CRT`):**
-> Unhoisted per-block CRT conversion across 17–18 coprime bytes would stall TPU v6e's `7.17 TOPS` VPU unless amortized across the block-matmul inner loop. Adding a single coprime byte (`m_18 = m_17 ∪ {179}`, $\log_2 M_{18} = 140.18$, $H_{\mathrm{CRT}} = 588$ and signed `int32` channel cap $H_{\max} = \lfloor (2^{31}-1)/(256 \cdot 128^2)\rfloor = \mathbf{511}$ for `p61`; `m_9 = m_8 ∪ {229}`, $\log_2 M_9 = 71.41$, $H_{\max} = 340$ for 28-bit) lets all $H = 16\text{..}64$ inner $256 \times 256$ GEMMs **accumulate directly inside `int32` CRT accumulators** (`max |i32| <= 2.68e8 << 2^31 - 1` at $H=64$, verified bit-exact in `Suite 2`), slashing KSK footprint **`28×`** (`6.34 GB -> 226.5 MB`), cutting modeled per-block latency **`23.5×`** (`2,880.9 µs -> 122.4 µs`), and delivering **`13.93 ms` modeled per $4096 \times 4096$ encrypted matrix multiplication (`4,935` plaintext GMAC/s)** on a single rentable TPU v6e chip!
+> **Hoisted `int32` Ozaki-II CRT: the accumulation bound (`Suite 2`).**
+> Unhoisted per-block CRT conversion across 17–18 coprime bytes would stall a vector unit unless amortized across the block-matmul inner loop. One more coprime byte (`m_18 = m_17 ∪ {179}`, $\log_2 M_{18} = 140.18$, $H_{\mathrm{CRT}} = 588$, and signed `int32` channel cap $H_{\max} = \lfloor (2^{31}-1)/(256 \cdot 128^2)\rfloor = \mathbf{511}$ for `p61`; `m_9 = m_8 ∪ {229}`, $\log_2 M_9 = 71.41$, $H_{\max} = 340$ for 28-bit) lets all $H = 16\text{..}64$ inner $256 \times 256$ GEMMs **accumulate inside `int32` CRT accumulators** (`max |i32| <= 2.68e8 << 2^31 - 1` at $H=64$, checked bit-exact in `Suite 2`). `H = 512` overflows the `int32` cap.
+>
+> What that buys on the model (`[Modeled]`, rows A–E of [`tpu-mxu-matrix-fhe-datapath.md`](./tpu-mxu-matrix-fhe-datapath.md) §4.3, which also carries the modeled `ASAP7` systolic ASIC row): KSK `6.34 GB -> 226.5 MB` (`28×`) and per-block time `2,880.9 µs -> 122.4 µs` (`23.5×`) between our own full-$\Phi_{127}$ schoolbook configuration and the subring + Ozaki-II + hoisted configuration.
 
 ---
 
