@@ -72,6 +72,90 @@ pub const DEFERRED: [(&str, &str, Number, usize); 5] = [
     ("key", "qy", Number::Qy, 2),
 ];
 
+/// Variant A's deferred columns (`p256_ecdsa_a`): `ec` reads `Q` from row 0 of `key` by a pull,
+/// so only `key` and `fin` take public columns, on their two rows.
+pub const DEFERRED_A: [(&str, &str, Number, usize); 3] = [("fin", "e", Number::E, 2), ("key", "qx", Number::Qx, 2), ("key", "qy", Number::Qy, 2)];
+
+/// Which pinned P-256 descriptor the coprocessor runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Variant {
+    /// `p256_ecdsa`: 13-bit limbs, `Q` public on every row of `ec`.
+    Bits13,
+    /// `p256_ecdsa_a` (`p256EcdsaA_sound`): byte limbs, `ec` range-checked by pulls into `rng`,
+    /// products folded by the Solinas matrix, `Q` pulled from `key`.
+    A,
+}
+
+impl Variant {
+    pub fn circuit(self) -> &'static EcdsaCircuit {
+        match self {
+            Variant::Bits13 => EcdsaCircuit::get(),
+            Variant::A => EcdsaCircuit::get_a(),
+        }
+    }
+
+    pub fn deferred(self) -> &'static [(&'static str, &'static str, Number, usize)] {
+        match self {
+            Variant::Bits13 => &DEFERRED,
+            Variant::A => &DEFERRED_A,
+        }
+    }
+
+    /// Bits of an entry of a mapped column; 0 for a column this module does not know.
+    pub fn width(self, table: &str, column: &str) -> usize {
+        match self {
+            Variant::Bits13 => width(table, column),
+            Variant::A => width_a(table, column),
+        }
+    }
+}
+
+/// [`width`] for variant A: limbs are bytes (the non-zero witnesses `nz`, `nn` as in [`width`]);
+/// bits and the carries of `fin` and `key` are bits, the carry digits of `ec` bytes; the scalar
+/// accumulators are 32-bit; `gqm` counts 256 pulls; the range table's multiplicities and `km`
+/// count at most 512.
+pub fn width_a(table: &str, column: &str) -> usize {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let lay = EcdsaCircuit::get_a().layout();
+    if table == "rng" {
+        return if column.starts_with("m_") { 10 } else { 0 };
+    }
+    if column == "km" {
+        return 10;
+    }
+    if column == "gqm" {
+        return 9;
+    }
+    if let Some((nm, i)) = column.rsplit_once("_l")
+        && digits(i)
+    {
+        return match nm {
+            "nz" | "nn" => INVERSE_WIDTH,
+            _ => lay.w,
+        };
+    }
+    if let Some((_, j)) = column.rsplit_once("_b")
+        && digits(j)
+    {
+        return 1;
+    }
+    if let Some((head, j)) = column.rsplit_once('_')
+        && digits(j)
+        && let Some((_, k)) = head.rsplit_once("_c")
+        && digits(k)
+    {
+        return if table == "ec" { lay.w } else { 1 };
+    }
+    for acc in ["uan", "ubn", "ua", "ub"] {
+        if let Some(j) = column.strip_prefix(acc)
+            && digits(j)
+        {
+            return lay.uw;
+        }
+    }
+    0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EcdsaError {
     Map(PiopSpineError),
@@ -138,9 +222,9 @@ pub fn number_bits_of_be_bytes(byte_bits: &[[usize; 8]; 32]) -> [usize; NUMBER_B
     core::array::from_fn(|i| byte_bits[31 - i / 8][i % 8])
 }
 
-/// Limb `i` of `m` in base `2^13`.
-fn limb(m: &Big, i: usize) -> u64 {
-    m.window(W * i, W)
+/// Limb `i` of `m` in base `2^w`.
+fn limb(m: &Big, i: usize, w: usize) -> u64 {
+    m.window(w * i, w)
 }
 
 /// Make the non-zero witnesses `nz`, `nn` of every row of `key` fit [`INVERSE_WIDTH`] bits,
@@ -149,16 +233,21 @@ fn limb(m: &Big, i: usize) -> u64 {
 /// `xc` and `m` differ, `wit_j = t` and `wit_i = (1 - t d_j) / d_i` for the first `t` that
 /// fits; each `t` fits with probability about one half.
 pub fn fit_inverses(a: &mut Assignment) -> Result<(), EcdsaError> {
+    fit_inverses_in(a, W, L)
+}
+
+/// [`fit_inverses`] for limbs of `w` bits, `l` of them.
+pub fn fit_inverses_in(a: &mut Assignment, w: usize, l: usize) -> Result<(), EcdsaError> {
     let fits = |v: Fp| v.value() >> INVERSE_WIDTH == 0;
     for (witness, m) in [("nz", Big::zero()), ("nn", Big::from_u256(&N))] {
         for row in 0..a.key.rows() {
-            let d: Vec<Fp> = (0..L).map(|i| a.key.get(&format!("xc_l{i}"), row) - Fp::new(limb(&m, i))).collect();
-            let wit: Vec<Fp> = (0..L).map(|i| a.key.get(&format!("{witness}_l{i}"), row)).collect();
+            let d: Vec<Fp> = (0..l).map(|i| a.key.get(&format!("xc_l{i}"), row) - Fp::new(limb(&m, i, w))).collect();
+            let wit: Vec<Fp> = (0..l).map(|i| a.key.get(&format!("{witness}_l{i}"), row)).collect();
             let sum: Fp = d.iter().zip(&wit).map(|(d, w)| *d * *w).sum();
             if sum != Fp::ONE || wit.iter().all(|w| fits(*w)) {
                 continue;
             }
-            let nonzero: Vec<usize> = (0..L).filter(|&i| d[i] != Fp::ZERO).collect();
+            let nonzero: Vec<usize> = (0..l).filter(|&i| d[i] != Fp::ZERO).collect();
             let [i, j] = match nonzero[..] {
                 [i, j, ..] => [i, j],
                 _ => return Err(EcdsaError::Inverse { row, witness }),
@@ -169,7 +258,7 @@ pub fn fit_inverses(a: &mut Assignment) -> Result<(), EcdsaError> {
                 fits(wi).then_some((wi, t))
             });
             let (wi, wj) = found.ok_or(EcdsaError::Inverse { row, witness })?;
-            for k in 0..L {
+            for k in 0..l {
                 let v = if k == i { wi } else if k == j { wj } else { Fp::ZERO };
                 a.key.set(&format!("{witness}_l{k}"), row, v);
             }
@@ -181,17 +270,22 @@ pub fn fit_inverses(a: &mut Assignment) -> Result<(), EcdsaError> {
 /// The honest assignment for a signature `(r, s)` on digest `e` under `(qx, qy)`, with its
 /// non-zero witnesses fitted. Refused unless FIPS 186-5 verification accepts.
 pub fn assign(qx: &U256, qy: &U256, e: &U256, r: &U256, s: &U256) -> Result<Assignment, EcdsaError> {
+    assign_variant(Variant::Bits13, qx, qy, e, r, s)
+}
+
+/// [`assign`] for a variant.
+pub fn assign_variant(v: Variant, qx: &U256, qy: &U256, e: &U256, r: &U256, s: &U256) -> Result<Assignment, EcdsaError> {
     let pk = PublicKey::from_affine(*qx, *qy).ok_or(EcdsaError::Signature)?;
     if !verify_prehash(&pk, &e.to_be_bytes(), &r.to_be_bytes(), &s.to_be_bytes()) {
         return Err(EcdsaError::Signature);
     }
-    let c = EcdsaCircuit::get();
+    let c = v.circuit();
     let q = Pt::affine(*qx, *qy);
     let mut a = c.assign(&q, e, &Choices::honest(&q, e, r, s));
     if !a.closes {
         return Err(EcdsaError::NoAssignment);
     }
-    fit_inverses(&mut a)?;
+    fit_inverses_in(&mut a, c.layout().w, c.layout().l)?;
     if !c.violations(&a).is_empty() {
         return Err(EcdsaError::NoAssignment);
     }
@@ -201,22 +295,33 @@ pub fn assign(qx: &U256, qy: &U256, e: &U256, r: &U256, s: &U256) -> Result<Assi
 /// The ECDSA descriptor as a coprocessor whose public columns are committed bits.
 pub struct EcdsaCo {
     map: PiopMap,
+    variant: Variant,
 }
 
 impl EcdsaCo {
-    /// Segments are named `"{prefix}/ec"`, `"{prefix}/fin"`, `"{prefix}/key"`.
+    /// Segments are named `"{prefix}/ec"`, `"{prefix}/fin"`, `"{prefix}/key"` (and
+    /// `"{prefix}/rng"` for variant A). The 13-bit variant.
     pub fn new(prefix: &str) -> Result<Self, EcdsaError> {
-        let desc = EcdsaCircuit::get().descriptor();
-        for &(table, _, _, rows) in &DEFERRED {
+        Self::new_variant(prefix, Variant::Bits13)
+    }
+
+    pub fn new_variant(prefix: &str, variant: Variant) -> Result<Self, EcdsaError> {
+        let desc = variant.circuit().descriptor();
+        let (w, l) = (variant.circuit().layout().w, variant.circuit().layout().l);
+        let _ = w;
+        for &(table, _, _, rows) in variant.deferred() {
             let t = desc.table(table).map(|(_, t)| t).ok_or_else(|| EcdsaError::Shape(format!("no table {table}")))?;
             if t.rows() != rows {
                 return Err(EcdsaError::Shape(format!("{table} has {} rows, the wiring is for {rows}", t.rows())));
             }
         }
         let names: Vec<(&str, String)> =
-            DEFERRED.iter().flat_map(|&(t, c, _, _)| (0..L).map(move |l| (t, format!("{c}_l{l}")))).collect();
+            variant.deferred().iter().flat_map(|&(t, c, _, _)| (0..l).map(move |l| (t, format!("{c}_l{l}")))).collect();
         let deferred: Vec<(&str, &str)> = names.iter().map(|(t, c)| (*t, c.as_str())).collect();
-        let map = PiopMap::new(desc, prefix, &deferred, width)?;
+        let map = match variant {
+            Variant::Bits13 => PiopMap::new(desc, prefix, &deferred, width)?,
+            Variant::A => PiopMap::new(desc, prefix, &deferred, width_a)?,
+        };
         // Every public column is deferred: the verifier's public inputs are empty.
         let public = desc.tables().iter().enumerate().flat_map(|(ti, t)| {
             t.columns().iter().enumerate().filter(|(_, c)| c.kind() == dsig_piop::ir::ColumnKind::Public).map(move |(ci, _)| (ti, ci))
@@ -224,7 +329,11 @@ impl EcdsaCo {
         if !public.eq(map.deferred().iter().copied()) {
             return Err(EcdsaError::Shape("a public column is not deferred".into()));
         }
-        Ok(Self { map })
+        Ok(Self { map, variant })
+    }
+
+    pub fn variant(&self) -> Variant {
+        self.variant
     }
 
     pub fn map(&self) -> &PiopMap {
@@ -239,21 +348,31 @@ impl EcdsaCo {
     /// Write the mapped columns of `a` (including the deferred key and digest limbs) into
     /// `words`, the whole table.
     pub fn fill(&self, layout: &Layout, a: &Assignment, words: &mut [u64]) -> Result<(), EcdsaError> {
-        Ok(self.map.fill(layout, &EcdsaCircuit::get().witness(a), words)?)
+        Ok(self.map.fill(layout, &self.variant.circuit().witness(a), words)?)
     }
 
-    /// The witness of `a`, for [`EcdsaCo::prover`].
+    /// The witness of `a` under the 13-bit variant, for [`EcdsaCo::prover`].
     pub fn witness(a: &Assignment) -> Witness<'static> {
         EcdsaCircuit::get().witness(a)
+    }
+
+    /// The witness of `a` under this coprocessor's variant.
+    pub fn witness_of(&self, a: &Assignment) -> Witness<'static> {
+        self.variant.circuit().witness(a)
     }
 
     pub fn prover<'a>(&'a self, witness: &'a Witness<'static>) -> PiopProver<'a, 'static> {
         PiopProver { map: &self.map, witness }
     }
 
-    /// The verifier's public inputs: none, every public column is deferred.
+    /// The verifier's public inputs: none, every public column is deferred (13-bit variant).
     pub fn public() -> PublicInputs<'static> {
         PublicInputs::new(EcdsaCircuit::get().descriptor())
+    }
+
+    /// The verifier's public inputs under this coprocessor's variant: none.
+    pub fn public_of(&self) -> PublicInputs<'static> {
+        PublicInputs::new(self.variant.circuit().descriptor())
     }
 
     pub fn verifier<'a>(&'a self, public: &'a PublicInputs<'static>) -> PiopVerifier<'a, 'static> {
@@ -268,10 +387,12 @@ impl EcdsaCo {
     /// Every table position of the deferred column `(table, column)` at `row`, as
     /// `(position, bit of the number)`, in limb-then-bit order: what [`EcdsaCo::wiring`] ties.
     pub fn deferred_bits(&self, layout: &Layout, table: &str, column: &str, row: usize) -> Result<Vec<(usize, usize)>, EcdsaError> {
-        let mut out = Vec::with_capacity(W * L);
-        for l in 0..L {
-            for b in 0..W {
-                out.push((self.position(layout, table, column, l, b, row)?, W * l + b));
+        let lay = self.variant.circuit().layout();
+        let (w, l_count) = (lay.w, lay.l);
+        let mut out = Vec::with_capacity(w * l_count);
+        for l in 0..l_count {
+            for b in 0..w {
+                out.push((self.position(layout, table, column, l, b, row)?, w * l + b));
             }
         }
         Ok(out)
@@ -288,8 +409,8 @@ impl EcdsaCo {
         qy_bits: &[usize; NUMBER_BITS],
         e_bits: &[usize; NUMBER_BITS],
     ) -> Result<(), EcdsaError> {
-        let desc = EcdsaCircuit::get().descriptor();
-        for &(table, column, number, filled) in &DEFERRED {
+        let desc = self.variant.circuit().descriptor();
+        for &(table, column, number, filled) in self.variant.deferred() {
             let src = match number {
                 Number::Qx => qx_bits,
                 Number::Qy => qy_bits,

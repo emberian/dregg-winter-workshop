@@ -56,14 +56,20 @@ fn vector(name: &str) -> (Statement, Assertion) {
 }
 
 /// The system for `stmt`, with the SHA-256 backend `PANZK_SHA_BACKEND` names (`fp`, the default,
-/// or `xorand`), so the whole suite runs against either.
+/// or `xorand`) and the P-256 descriptor `PANZK_P256` names (`13`, the default, or `a`), so the
+/// whole suite runs against any of them.
 fn system(stmt: &Statement) -> System {
     let backend = match std::env::var("PANZK_SHA_BACKEND").as_deref() {
         Err(_) | Ok("fp") => panzk_passkey::sha::ShaBackend::Fp,
         Ok("xorand") => panzk_passkey::sha::ShaBackend::XorAnd,
         Ok(b) => panic!("unknown PANZK_SHA_BACKEND {b}"),
     };
-    artifacts::system_with(stmt, backend).expect("an emitted program for this shape")
+    let p256 = match std::env::var("PANZK_P256").as_deref() {
+        Err(_) | Ok("13") => panzk_passkey::ecdsa::Variant::Bits13,
+        Ok("a") => panzk_passkey::ecdsa::Variant::A,
+        Ok(v) => panic!("unknown PANZK_P256 {v}"),
+    };
+    artifacts::system_with_p256(stmt, backend, p256).expect("an emitted program for this shape")
 }
 
 fn seed(tag: u8) -> [u8; 32] {
