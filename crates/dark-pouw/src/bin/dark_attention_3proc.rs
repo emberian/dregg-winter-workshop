@@ -493,8 +493,8 @@ fn gauss(s: &mut Stream) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
 }
 
-/// Rows of norm `sqrt(d)` times the gains. `align` mixes a shared direction into every key and `q`, so the scores
-/// have structure (a few keys score high), as real attention does.
+/// Rows of norm `sqrt(d)` times the gains. `align` mixes a shared direction into the queries, a sink key (key 0) and
+/// every 97th key, so every row has a large score near the same value and a few others score high.
 fn draw(sh: &Shape, seed: &[u8; 32]) -> Data {
     let (t, g, d) = (sh.t, sh.g, sh.d);
     let mut s = Stream::new(seed, "client/attn/data", 0);
@@ -511,13 +511,13 @@ fn draw(sh: &Shape, seed: &[u8; 32]) -> Data {
     };
     let mut k = Vec::with_capacity((t + 1) * d);
     for r in 0..=t {
-        // a few keys aligned with the query direction
-        let al = if r % 97 == 5 { 3.0 } else { 0.0 };
+        // key 0 is a sink (strongly aligned with every query), and a few keys are aligned with the query direction
+        let al = if r == 0 { 6.0 } else if r % 97 == 5 { 3.0 } else { 0.0 };
         k.extend(row(&mut s, &gb, al));
     }
     let mut q = Vec::with_capacity(g * d);
     for _ in 0..g {
-        q.extend(row(&mut s, &ga, 3.0));
+        q.extend(row(&mut s, &ga, 6.0));
     }
     let v: Vec<f64> = (0..(t + 1) * d).map(|_| (gauss(&mut s) * 2.0).clamp(-15.0, 15.0)).collect();
     let tight = logit_bound(&ga, &gb, d, sh.rope);
