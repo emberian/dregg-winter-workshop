@@ -52,6 +52,10 @@ mod dealerfree;
 mod vgates;
 #[path = "rnsgates.rs"]
 pub mod rnsgates;
+#[path = "ring.rs"]
+pub mod ring;
+#[path = "ringmpc.rs"]
+mod ringmpc;
 pub(crate) use vgates::interp_coeffs;
 #[path = "pcgcorr.rs"]
 mod pcgcorr;
