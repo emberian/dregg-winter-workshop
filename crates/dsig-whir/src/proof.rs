@@ -25,6 +25,9 @@ pub enum WhirError {
     FinalFold,
     /// The final sumcheck claim disagrees with the final polynomial and the weights.
     FinalClaim,
+    /// The proof-of-work nonce of `round`'s query challenge does not produce `grind_bits` zero
+    /// bits.
+    ProofOfWork { round: usize },
 }
 
 /// The commitment: the root of the initial tree and, in zero-knowledge mode, its nonce.
@@ -67,6 +70,30 @@ pub struct WhirProof {
     pub rounds: Vec<RoundProof>,
     /// Coefficients of the final polynomial.
     pub final_poly: Vec<Ext5>,
+    /// One proof-of-work nonce per round when the schedule grinds, else empty.
+    pub pow_nonces: Vec<u64>,
+}
+
+/// The trailing proof-of-work section: nothing when `nonces` is empty, else a count and the
+/// nonces (so a proof without grinding encodes exactly as before grinding existed).
+pub(crate) fn write_nonces(w: &mut Writer, nonces: &[u64]) {
+    if !nonces.is_empty() {
+        w.len(nonces.len());
+        nonces.iter().for_each(|n| w.0.extend_from_slice(&n.to_le_bytes()));
+    }
+}
+
+/// Reads the section [`write_nonces`] writes, at the end of the input: a present section must
+/// hold at least one nonce, so every nonce list has one encoding.
+pub(crate) fn read_nonces(r: &mut Reader) -> Result<Vec<u64>, WhirError> {
+    if r.0.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n = r.len(8)?;
+    if n == 0 {
+        return Err(WhirError::Encoding);
+    }
+    (0..n).map(|_| Ok(u64::from_le_bytes(r.array::<8>()?))).collect()
 }
 
 pub(crate) struct Writer(pub(crate) Vec<u8>);
@@ -153,6 +180,7 @@ impl WhirProof {
             write_round(&mut w, round);
         }
         w.exts(&self.final_poly);
+        write_nonces(&mut w, &self.pow_nonces);
         w.0
     }
 
@@ -165,8 +193,9 @@ impl WhirProof {
             rounds.push(read_round(&mut r)?);
         }
         let final_poly = r.exts()?;
+        let pow_nonces = read_nonces(&mut r)?;
         r.finish()?;
-        Ok(Self { ood, rounds, final_poly })
+        Ok(Self { ood, rounds, final_poly, pow_nonces })
     }
 }
 

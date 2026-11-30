@@ -24,6 +24,12 @@ impl WhirParams {
         Self::with_config(Config { num_vars, fold: DEFAULT_FOLD, regime, target_bits: DEFAULT_TARGET_BITS, zk })
     }
 
+    /// The plan `(min_log_domain0, folds)` with `grind` bits of proof of work on every query
+    /// challenge ([`Schedule::from_plan_grinding`]).
+    pub fn with_plan_grinding(config: Config, min_log_domain0: usize, folds: Vec<usize>, grind: usize) -> Result<Self, ScheduleError> {
+        Schedule::from_plan_grinding(config, min_log_domain0, folds, grind).map(|schedule| Self { schedule })
+    }
+
     /// Byte-budget-optimized `(log_domain0, per-round fold_vars)` schedule at 128 QROM bits (`2^64` queries).
     pub fn optimized(num_vars: usize, regime: Regime, zk: bool) -> Result<Self, ScheduleError> {
         Schedule::optimized(num_vars, regime, DEFAULT_TARGET_BITS, zk).map(|schedule| Self { schedule })
@@ -69,6 +75,16 @@ impl WhirParams {
         }
         put(s.final_vars);
         put(s.final_dim);
+        // Grinding bits (one value for every round), appended only when nonzero so a schedule
+        // without grinding keeps its descriptor. A parser tells the two apart after `final_dim`:
+        // the tag `whir/pow` read as a word is far above any count that can follow there (the
+        // pair descriptor's `g_ood`), and the lengths differ by 16 bytes while round counts
+        // move them by multiples of 40.
+        let grind = s.rounds[0].grind_bits;
+        if grind > 0 {
+            out.extend_from_slice(b"whir/pow");
+            out.extend_from_slice(&(grind as u64).to_le_bytes());
+        }
         out
     }
 }

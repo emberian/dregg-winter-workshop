@@ -508,6 +508,8 @@ fn combine_leaf_digests(ds: &[Digest]) -> Digest {
 }
 
 fn sample_whir_queries(t: &mut Transcript, spec: &RoundSpec) -> Vec<usize> {
+    // This prover has no proof-of-work step; `Schedule::optimized` never grinds.
+    assert_eq!(spec.grind_bits, 0, "dark-coord's WHIR prover does not grind");
     let bits = spec.log_domain - spec.fold_vars;
     let mut q: Vec<usize> = (0..spec.queries).map(|_| t.challenge_index(bits)).collect();
     q.sort_unstable();
@@ -1056,7 +1058,7 @@ fn finish_whir_rounds(
         }
         proofs.push(rp);
     }
-    (WhirProof { ood: Vec::new(), rounds: proofs, final_poly: coef }, queries0)
+    (WhirProof { ood: Vec::new(), rounds: proofs, final_poly: coef, pow_nonces: Vec::new() }, queries0)
 }
 
 fn fill_random_blinds_clear(tape: &Tape, lay: &Layout, mut w: Vec<Fp>, rng: &mut XofRng) -> Vec<Fp> {
