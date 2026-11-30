@@ -35,13 +35,12 @@ Signing and verification measurements reported in [Cut-the-Hash](paper/cut-the-h
 | Prepared BFT Shamir Jorts signature, 3-of-4 | 2.44 ms, 4,172 B |
 | Pooled blinded MAC check (`OtMesh`, active Beaver sacrifice), 3 parties | 31 µs online; 4.04 ms amortized offline refill |
 | Compact1122, verify 1,200 votes | 1.23 s on one core; 158–187 ms on eight threads |
-| SpongeMacaroon, three caveats | 161 B; 1.8 µs verify |
 
 ## How it works
 
 ### Threshold signing: keep only the secret hashes in MPC
 
-Cut-the-Hash evaluates four secret oracle families under MPC, checks the custodians' contributions, opens the boundary digests, and computes the public tree above them in the clear. Each Winternitz chain takes at most 16 sequential secret hashes for SLH-DSA and four for Jorts, Baggy and Corduroy, independent of tree height.
+Cut-the-Hash evaluates four secret oracle families under MPC, checks the custodians' contributions, opens the boundary digests, and computes the public tree above them in the clear. Each Winternitz chain takes at most 15 sequential secret hashes for SLH-DSA (radix 16) and three for Jorts, Baggy and Corduroy (radix 4), independent of tree height.
 
 For **SLH-DSA (FIPS 205)**, the public assembler uses the standard wire format. Lean proves byte identity for the replicated-sharing oracle model on matched key and randomness. Rust supplies bitsliced 2-of-3 Keccak and per-custodian honest-majority CNF parties. In `IsolatedCnfParty`, custodians compute the shared mask product before drawing the public coin, then open a masked sum and a blinded check value. The SPDZ cluster also implements the SLH-DSA oracles. Authenticated arithmetic over Goldilocks serves the Poseidon2 paths. Per-party protocols share a `no_std` `WireTransport` interface. A local ceremony that loads several custodian files runs within one host's trust boundary.
 
@@ -50,7 +49,7 @@ For **SLH-DSA (FIPS 205)**, the public assembler uses the standard wire format. 
 | **Baggy** | Stateless signing; cached public upper layers, pruned PORS+FP few-time tree | At most 71,654 B |
 | **Jorts** / **JortsPoseidon2** | Stateful, one online round after preprocessing; Poseidon2 variant feeds Hem | 4,328–4,776 B |
 | **Corduroy** | Stateless Poseidon2 hypertree for public aggregation | 76,896 B |
-| **FrontierSumFts** (`fts-compact-1122`) | Single-use live votes; SIMD batch verification | 1,122 B, or 1,218 B with 96-byte header |
+| **FrontierSumFts** (`fts-compact-1122`) | Single-use live votes; SIMD batch verification | 1,122 B; 1,194 B as a vote with its 72-byte header |
 
 ### Quorum switching: share a key without reusing a leaf
 
@@ -87,7 +86,7 @@ cargo run --release -p qsag-cli --example succinct_k_to_1_aggregation
 cargo run --release -p qsag-cli --example threshold_slh_dsa_quickstart
 ```
 
-The default example aggregates 112 Jorts and 16 Corduroy signers and prints the aggregate size, the signatures' total size, and the prover and verifier times. In one run (not archived) the aggregate was 1,238,354 bytes against 1,715,072 bytes of signatures. The size varies with the authenticated Merkle paths.
+The default example aggregates 112 Jorts and 16 Corduroy signers and prints the aggregate size, the signatures' total size, and the prover and verifier times. The run recorded in [Quintic Hem](paper/quintic-hem.typ) produced a 1,238,354-byte aggregate against 1,715,072 bytes of signatures; no result file archives it. The size varies with the authenticated Merkle paths.
 
 For a public committee proof, `qsag verify-agg --public committee.json --in message.bin --proof proof.json --min-signers 3` requires at least three authenticated signer positions. Use `--allow-any-subset` to accept any nonempty subset. The expected profile defaults to `quintic-turbo`. Select `--hem-profile quintic-gl24` for a GL24 proof. Stateful key enrollment mixes fresh OS entropy into supplied seeds by default. Reproducible test enrollment uses `--deterministic-test-only`. The HD and credential test modes conflict with anchor options.
 
@@ -114,8 +113,8 @@ The standalone hardware repository contains the silicon and FPGA designs and the
 | `qsag-core`, `qsag-quorum`, `qsag-fts` | Hash-based signatures, MPC engines, quorum switching, hardware anchors, few-time votes |
 | `qsag-agg`, `qsag-accel`, `qsag-asm` | Hem / `HemQuintic128` / `zk-Hem v2` / `QSAGIVC1` / `QSAGIVC2`, RX 6750 XT Vulkan measurements, SIMD and ISA-level assembly evidence |
 | `qsag-hd`, `qsag-addr`, `qsag-policy`, `qsag-cred`, `qsag-migrate` | Wallet, capability, credential, and 19-kind migration crates |
-| `qsag-cli` | CLI (`qsag`) and runnable examples |
-| `lean/`, `aeneas/`, `validation/`, `fuzz/` | Protocol proofs; Aeneas extractions of Rust code; differential tests against independent upstream crates (`fips205`, `fips204`, …) and fuzz harnesses |
+| `qsag-cli` | CLI (`qsag`) and runnable examples; `scripts/sync_dregg_sig.py` keeps the standalone `dregg-sig` export in sync |
+| `lean/`, `aeneas/`, `validation/`, `fuzz/` | Protocol proofs; Aeneas extractions of Rust code, replayed in CI by `lake comparator` across six Lean kernels; differential tests against independent upstream crates (`fips205`, `fips204`, …) and fuzz harnesses |
 
 [Cut-the-Hash](paper/cut-the-hash.typ) · [Quintic Hem](paper/quintic-hem.typ) · [Assurance boundaries](ASSURANCE.md) · [Security and constant-time proofs](docs/SECURITY_AND_CT_PROOFS.md)
 
