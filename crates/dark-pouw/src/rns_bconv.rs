@@ -22,7 +22,7 @@
 //! Residues here are canonical integers (not Montgomery form).
 
 /// Largest number of source primes the kernels accept: the offset sum `sum_i c'_i M'_ij` must stay below
-/// `p_j 2^64` for one Montgomery reduction (`alpha 2^54 < 2^64`), and one invocation keeps its `c'` words in
+/// `p_j 2^64` for one Montgomery reduction (primes below `2^55`: `alpha 2^55 <= 2^61`), and one invocation keeps its `c'` words in
 /// 32 KiB of workgroup memory.
 pub const MAX_ALPHA: usize = 64;
 

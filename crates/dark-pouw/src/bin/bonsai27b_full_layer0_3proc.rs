@@ -190,6 +190,12 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     if p.dealer_free {
         p.net.set_stage("preprocess");
         p.preprocess_splines(&layer::spline_schedule_tree(&plan, &anc));
+        // Dealer-free truncation masks per dealer (counts from an earlier run's masks_used).
+        if let Ok(v) = std::env::var("BONSAI3P_MASK_PREFILL") {
+            let c: Vec<usize> = v.split(',').map(|x| x.parse().expect("BONSAI3P_MASK_PREFILL: three counts")).collect();
+            assert_eq!(c.len(), 3, "BONSAI3P_MASK_PREFILL: three counts");
+            p.prefill_masks([c[0], c[1], c[2]]);
+        }
     }
     let preprocess_ms = t_pre.elapsed().as_secs_f64() * 1e3;
     p.net.client.send(b"READY").map_err(|e| e.to_string())?;
@@ -250,7 +256,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"fingerprint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.fingerprint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"secret_weights\":{secret},\"fold_norm\":{},\"norm_weight_products\":{},\"secret_weight_setup_ms\":{secret_setup_ms:.1},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"spline_gates_dual_checked\":{},\
-\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"trunc\":\"{}\",\"bit_checked_elements\":{},\"dealt_correlation_elements\":{},\"delay_us\":[{},{}],\"stubs\":{:?},\"components_inclusive_ms\":{{{}}},\"spline\":\"{}\",\"spline_bound_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
+\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"trunc\":\"{}\",\"bit_checked_elements\":{},\"dealt_correlation_elements\":{},\"delay_us\":[{},{}],\"stubs\":{:?},\"components_inclusive_ms\":{{{}}},\"masks_used\":{:?},\"masks_inline\":{:?},\"spline\":\"{}\",\"spline_bound_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
 \"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
         plan.fold_norm,
         layer::NORM_WEIGHT_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed),
@@ -269,6 +275,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         net::injected_delay_us(net::Traffic::Offline),
         p.stubs,
         p.comp_ms.iter().map(|(k, v)| format!("\"{k}\":{v:.1}")).collect::<Vec<_>>().join(","),
+        p.masks_used,
+        p.masks_inline,
         if p.spline_dual || p.dealer_free { "dual" } else { "bits" },
         p.spline_bound,
         p.dkg_ms,

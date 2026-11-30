@@ -5,8 +5,8 @@
 //!    - inputs the bits `b_j` of `r` and `h` as authenticated values (`auth3`, its share is the value);
 //!    - sends `a` and `b` two `BGI16` DPF keys at the point `r` over `Fp61`: payload `1` and payload
 //!      `Delta_a + Delta_b` (it holds both key parts).
-//! 2. The pair opens `z = i + V (h + 1) - r` (MAC-checked; no wrap mod `p61` for `h < 2^(58 - n)`, which the range
-//!    check of `h` proves) and sets `s = z mod V = (i - r) mod V`. `z` hides `i` statistically: its low `n` bits are
+//! 2. The pair opens `z = i + V (h + 2^(k - 1) + 2) - r`, `k = 56 - n` (MAC-checked). The offset covers the range check's
+//!    negative slack, so for every `h` the check accepts `0 < z < p61` (no wrap) and sets `s = z mod V = (i - r) mod V`. `z` hides `i` statistically: its low `n` bits are
 //!    uniform through `r`, the rest through `h` (`2^-(56 - n)`).
 //! 3. Each evaluator expands both keys over the domain: `v`, `v'`. With `m = v' + Delta_d v` (`a`, `b` hold `Delta_d`)
 //!    the pair holds an authenticated vector `e` (`d` holds zeros) whenever `v' = (Delta_a + Delta_b) v`.
@@ -84,10 +84,27 @@ fn rand_u64(st: &mut Stream) -> u64 {
 /// Rows `T[i_l]` (`L x width`, authenticated, pair-held by `d`'s evaluators) of the public table `table`
 /// (`2^n x width`, row-major) at the authenticated indices `idx` (`L` values in `[0, 2^n)`). `dealer` is `d`.
 pub fn pir_lookup(p: &mut Party, table: &[i32], n: usize, width: usize, idx: &Au, dealer: usize, own: &mut Stream) -> (Au, PirReport) {
+    assert_eq!(table.len(), (1usize << n) * width, "pir: table is not 2^n x width");
+    let (u, mut report) = pir_select(p, n, idx, dealer, own);
+    let l = idx.len();
+    let mut out = Au { v: vec![0; l * width], m: vec![0; l * width] };
+    if p.id != dealer {
+        for i in 0..l {
+            let (ov, om) = scan(table, width, 1 << n, &u[i]);
+            out.v[i * width..(i + 1) * width].copy_from_slice(&ov);
+            out.m[i * width..(i + 1) * width].copy_from_slice(&om);
+        }
+        report.scan_macs = (2 * l * (1usize << n) * width) as u64;
+    }
+    (out, report)
+}
+
+/// Steps 1-4 of the module doc: per lookup the authenticated unit vector `u_l` at `i_l` (`u_l[j] = e_l[(j - s) mod V]`),
+/// checked, held by the evaluators (`d` holds zeros). A row is then `sum_j u_l[j] T[j]`, a local scan.
+pub fn pir_select(p: &mut Party, n: usize, idx: &Au, dealer: usize, own: &mut Stream) -> (Vec<Au>, PirReport) {
     let v = 1usize << n;
-    assert_eq!(table.len(), v * width, "pir: table is not 2^n x width");
     // the scan's i128 accumulators hold 2^35 terms below 2^92
-    assert!(n >= dark_nonlin::dpf::DPF_LEAF_BITS && n <= 34 && n as u32 + 2 < H_BITS);
+    assert!(n >= dark_nonlin::dpf::DPF_LEAF_BITS && n <= 18, "pir: dpf_gen supports 3 to 18 domain bits, not {n}");
     let l = idx.len();
     let me = p.id;
     let (d, a, b) = (dealer, (dealer + 1) % 3, (dealer + 2) % 3);
@@ -98,6 +115,11 @@ pub fn pir_lookup(p: &mut Party, table: &[i32], n: usize, width: usize, idx: &Au
         for i in 0..l {
             rs[i] = rand_u64(own) & (v as u64 - 1);
             hs[i] = rand_u64(own) & ((1u64 << (H_BITS - n as u32)) - 1);
+        }
+        // Malicious-dealer test: h = -1 (inside the range check's slack) with a consistent r = V - 1.
+        if l > 0 && p.fire("pir_h_negative") {
+            hs[0] = P61 - 1;
+            rs[0] = v as u64 - 1;
         }
     }
     // dealer inputs: n bits per lookup, then h per lookup
@@ -161,7 +183,12 @@ pub fn pir_lookup(p: &mut Party, table: &[i32], n: usize, width: usize, idx: &Au
         w.v.push(fp61_sub(fp61_add(idx.v[i], fp61_mul(vf, h.v[i])), r_v));
         w.m.push(fp61_sub(fp61_add(idx.m[i], fp61_mul(vf, h.m[i])), r_m));
     }
-    let w = p.add_const(&w, vf);
+    // The range check proves h only up to its slack, h in [-2^(k-1) - 1, 2^(k+1) - 1) for k = H_BITS - n (j = 1).
+    // Offsetting h by 2^(k-1) + 2 makes z = i + V (h + 2^(k-1) + 2) - r positive for every accepted h, and below
+    // V (2^(k+1) + 2^(k-1) + 3) < 2^59 < p61: z never wraps p61, so z mod V = (i - r) mod V. (Without the offset a
+    // dealer's h = -1 passes the check and, with r = V - 1, turns every row i < V - 1 into row i + 1.)
+    let k = H_BITS - n as u32;
+    let w = p.add_const(&w, fp61_mul(vf, (1u64 << (k - 1)) + 2));
     let wp = p.to_pair(&w, d);
     let z = p.open_pair(d, &wp, "pir_open");
     // ---- expansion ----
@@ -254,23 +281,22 @@ pub fn pir_lookup(p: &mut Party, table: &[i32], n: usize, width: usize, idx: &Au
     }
     p.zero_test(&tb);
     p.flush();
-    // ---- scan ----
-    let mut out = Au { v: vec![0; l * width], m: vec![0; l * width] };
-    if me != d {
-        for i in 0..l {
-            let s = (z[i] % vf) as usize;
-            let (ov, om) = scan(table, width, v, &e[i], s);
-            out.v[i * width..(i + 1) * width].copy_from_slice(&ov);
-            out.m[i * width..(i + 1) * width].copy_from_slice(&om);
+    // ---- rotation by s = z mod V ----
+    let mut u = Vec::with_capacity(l);
+    for i in 0..l {
+        if me == d {
+            u.push(Au::zeros(v));
+            continue;
         }
-        report.scan_macs = (2 * l * v * width) as u64;
+        let sft = (z[i] % vf) as usize;
+        let rot = |x: &[u64]| -> Vec<u64> { (0..v).map(|j| x[(j + v - sft) % v]).collect() };
+        u.push(Au { v: rot(&e[i].v), m: rot(&e[i].m) });
     }
-    (out, report)
+    (u, report)
 }
 
-/// `sum_j e[(j - s) mod V] T[j]` on value and MAC shares: row `j` of the table meets entry `(j - s) mod V` of the
-/// unit-vector shares.
-fn scan(table: &[i32], width: usize, v: usize, e: &Au, s: usize) -> (Vec<u64>, Vec<u64>) {
+/// `sum_j u[j] T[j]` on value and MAC shares.
+pub fn scan(table: &[i32], width: usize, v: usize, e: &Au) -> (Vec<u64>, Vec<u64>) {
     const CB: usize = 256;
     let blocks = width.div_ceil(CB);
     let parts = dark_pouw::par::par_map(blocks, |bi| {
@@ -278,8 +304,7 @@ fn scan(table: &[i32], width: usize, v: usize, e: &Au, s: usize) -> (Vec<u64>, V
         let mut av = vec![0i128; c1 - c0];
         let mut am = vec![0i128; c1 - c0];
         for j in 0..v {
-            let q = (j + v - s) % v;
-            let (ev, em) = (e.v[q] as i128, e.m[q] as i128);
+            let (ev, em) = (e.v[j] as i128, e.m[j] as i128);
             let row = &table[j * width + c0..j * width + c1];
             for (c, &t) in row.iter().enumerate() {
                 av[c] += ev * t as i128;

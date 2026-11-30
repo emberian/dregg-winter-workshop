@@ -66,6 +66,9 @@ fn greater_is_exact_on_ties_neighbours_and_far_pairs() {
         (299, 300, true),
         (1 << 17, -(1 << 17), false),
         (-(1 << 17), (1 << 17), true),
+        // the edge of the domain |2 (a - b) + 1| <= 2^20 - 2^10
+        (0, 523_775, true),
+        (523_775, 0, false),
         (1500, 1, false),
         (1, 1500, true),
         (256, 0, false),
@@ -316,6 +319,9 @@ fn oram_epochs_open_distinct_positions_and_match_leaky_across_a_reshuffle() {
         assert_eq!(pos.len(), 2);
         assert!(pos[0] != pos[1] && pos.iter().all(|&j| j < TINY.e + 3));
     }
+    // the openings are shuffled positions, not the experts: across the three tokens they differ from the selection
+    // (an identity permutation would open exactly the expert ids)
+    assert_ne!(rep.opened_experts, r.sel, "ORAM opened the routing itself");
 }
 
 #[test]
@@ -355,5 +361,41 @@ fn dlsn_dense_and_pir_never_open_a_value_and_leaky_union_oram_open_once_per_toke
         for r in per {
             assert_eq!(r.expect("a custodian aborted"), want, "{name}: open_all calls");
         }
+    }
+}
+
+#[test]
+fn a_dealer_choosing_h_inside_the_range_slack_cannot_shift_the_row() {
+    // h = -1 passes the range check; with the offset the rows stay exact (with z = i + V (h + 1) - r they were i + 1)
+    let (n, w) = (6usize, 5usize);
+    let idx = vec![5i64, 17, 0, 62];
+    let table = pir_table(n, w);
+    let want: Vec<u64> = idx.iter().flat_map(|&i| table[i as usize * w..(i as usize + 1) * w].iter().map(|&v| fp_from_i128(v as i128))).collect();
+    let per = run_pir(n, w, idx, Some(("pir_h_negative", 0)));
+    if per.iter().all(|r| r.is_ok()) {
+        assert_eq!(open(&per), want, "the dealer's h moved a row");
+    }
+}
+
+#[test]
+fn split_field_dot_equals_the_i128_dot_at_extreme_values() {
+    // largest shares (p - 1, 2^61 - 2^54) and table entries at both signs of the 2^21 bound, over runs that cross
+    // the i64 fold boundary
+    let p = dark_nonlin::field61::P61;
+    let mut lut = [0i32; 256];
+    for (b, v) in lut.iter_mut().enumerate() {
+        *v = match b % 4 {
+            0 => (1 << 21) - 1,
+            1 => -((1 << 21) - 1),
+            2 => b as i32 * 977 - 125_000,
+            _ => 0,
+        };
+    }
+    let mut st = Stream::new(&[5u8; 32], "test/split-dot", 0);
+    for len in [1usize, 511, 512, 513, 4096, 10_000] {
+        let codes: Vec<u8> = (0..len).map(|i| (i * 37 % 256) as u8).collect();
+        let x: Vec<u64> = (0..len).map(|i| if i % 3 == 0 { p - 1 } else if i % 3 == 1 { st.fp() } else { (1u64 << 61) - (1 << 54) }).collect();
+        let want: i128 = codes.iter().zip(&x).map(|(&q, &v)| lut[q as usize] as i128 * v as i128).sum();
+        assert_eq!(moe::dot_q_split(&codes, &lut, &x, 22), want, "len {len}");
     }
 }

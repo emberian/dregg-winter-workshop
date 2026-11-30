@@ -22,6 +22,7 @@
 
 use super::*;
 use dark_pcg_custody::silent_pcg::{PairKey, PublicParams, RING_N};
+use dark_pouw::par::par_map;
 
 /// One product of a correlation: masked input `X` (`nx` entries), output `Z = F(X, Y)` (`nz` entries), both MAC'd.
 /// A sacrifice product names the main product it checks (`checks: Some(k)`; same `F`, same sizes).
@@ -82,22 +83,42 @@ impl Pcg {
         (one(&self.own), one(&self.prev))
     }
 
-    /// The next `len` slots of the stream, both components.
+    /// The next `len` slots of the stream, both components. The blocks the slots span are expanded in parallel
+    /// (both components of every block), and the last one is kept for the next call.
     fn take(&mut self, len: usize) -> Rep {
         let mut r = Rep { own: Vec::with_capacity(len), prev: Vec::with_capacity(len) };
-        while r.own.len() < len {
-            let blk = self.cursor / RING_N as u64;
-            if self.block.as_ref().map(|b| b.0) != Some(blk) {
-                let (o, p) = self.expand_block(blk);
-                self.block = Some((blk, o, p));
-            }
-            let (_, o, p) = self.block.as_ref().unwrap();
-            let start = (self.cursor % RING_N as u64) as usize;
+        if len == 0 {
+            return r;
+        }
+        let n = RING_N as u64;
+        let (first, last) = (self.cursor / n, (self.cursor + len as u64 - 1) / n);
+        let cached = self.block.take();
+        let need: Vec<u64> = (first..=last).filter(|&b| cached.as_ref().map(|c| c.0) != Some(b)).collect();
+        let parts = par_map(2 * need.len(), |i| {
+            let blk = need[i / 2];
+            let (bt, label) = (blk & ((1u64 << 20) - 1), blk >> 20);
+            let k = if i % 2 == 0 { &self.own } else { &self.prev };
+            self.pp.expand(&k.batch_seed(bt).expect("PCG batch already punctured"), label)
+        });
+        let mut blocks: std::collections::BTreeMap<u64, (Vec<u64>, Vec<u64>)> = std::collections::BTreeMap::new();
+        if let Some((b, o, p)) = cached {
+            blocks.insert(b, (o, p));
+        }
+        let mut parts = parts.into_iter();
+        for &b in &need {
+            let (o, p) = (parts.next().unwrap(), parts.next().unwrap());
+            blocks.insert(b, (o, p));
+        }
+        for blk in first..=last {
+            let (o, p) = &blocks[&blk];
+            let start = (self.cursor % n) as usize;
             let k = (RING_N - start).min(len - r.own.len());
             r.own.extend_from_slice(&o[start..start + k]);
             r.prev.extend_from_slice(&p[start..start + k]);
             self.cursor += k as u64;
         }
+        let (o, p) = blocks.remove(&last).unwrap();
+        self.block = Some((last, o, p));
         r
     }
 }
@@ -545,5 +566,72 @@ mod tests {
         }
         assert_eq!(over[0], 0, "a mask at or above p - 1 was kept");
         assert!(over[1] > 0, "without the rejection no mask reached p - 1 in {N} draws");
+    }
+
+    /// `mask_slack(n)` extra masks run out with probability below `2^-40` (exact binomial tail, rejection rate `2^-7`),
+    /// and are within 20 % (plus 3) of the least slack that does.
+    #[test]
+    fn mask_slack_keeps_the_run_out_probability_below_two_to_minus_forty() {
+        use super::super::dfgates::mask_slack;
+        // P[more than k of m rejected], summed from r = k + 1 until the terms are negligible.
+        let tail = |m: usize, k: usize| -> f64 {
+            let (lq, l1q) = ((1.0f64 / 128.0).ln(), (127.0f64 / 128.0).ln());
+            let lnfact = |x: usize| -> f64 { (1..=x).map(|i| (i as f64).ln()).sum() };
+            let mut lc = lnfact(m) - lnfact(k + 1) - lnfact(m - k - 1);
+            let mut t = 0.0;
+            for r in k + 1..=m {
+                if r > k + 1 {
+                    lc += ((m - r + 1) as f64).ln() - (r as f64).ln();
+                }
+                let term = (lc + r as f64 * lq + (m - r) as f64 * l1q).exp();
+                t += term;
+                if term < t * 1e-30 {
+                    break;
+                }
+            }
+            t
+        };
+        for n in [1usize, 2, 64, 4096, 100_000] {
+            let k = mask_slack(n);
+            assert!(tail(n + k, k) < 2f64.powi(-40), "n {n}: slack {k} runs out too often");
+            // Below the mean number of rejections the tail is about 1/2, so the search can start there.
+            let mut kmin = n / 128;
+            while tail(n + kmin, kmin) >= 2f64.powi(-40) {
+                kmin += 1;
+            }
+            assert!(k <= kmin + kmin / 5 + 3, "n {n}: slack {k}, least sufficient {kmin}");
+        }
+    }
+
+    /// Pooled masks are consumed in order, never twice, and a request the pool cannot cover is generated inline
+    /// (and counted), with every custodian taking the same branch.
+    #[test]
+    fn pooled_masks_are_used_once_and_shortfalls_go_inline() {
+        let per = run3("pool", |p| {
+            p.prefill_masks([0, 10, 0]);
+            let a = p.masks_for(1, 4);
+            let b = p.masks_for(1, 4);
+            let c = p.masks_for(1, 4); // 2 left in the pool: generated inline
+            let opened: Vec<Option<Vec<u64>>> = [a, b, c].iter().map(|m| reveal(p, m, 1)).collect();
+            (p.masks_used, p.masks_inline, opened)
+        });
+        let mut views = Vec::new();
+        for r in per {
+            let (used, inline, opened) = r.expect("honest run");
+            assert_eq!(used, [0, 12, 0]);
+            assert_eq!(inline, [0, 4, 0]);
+            if let [Some(a), Some(b), Some(c)] = &opened[..] {
+                views.push((a.clone(), b.clone(), c.clone()));
+            }
+        }
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0], views[1]);
+        let (a, b, c) = &views[0];
+        assert!(a.iter().chain(b).chain(c).all(|&v| v <= 1));
+        // Every 61-bit mask handed out is distinct (a reused mask would repeat a chunk).
+        let chunks: Vec<&[u64]> = a.chunks_exact(61).chain(b.chunks_exact(61)).chain(c.chunks_exact(61)).collect();
+        assert_eq!(chunks.len(), 12);
+        let distinct: std::collections::BTreeSet<&[u64]> = chunks.iter().copied().collect();
+        assert_eq!(distinct.len(), 12, "a mask was handed out twice");
     }
 }

@@ -2,7 +2,8 @@
 // Body of bconv.comp (64-bit words) and bconv_i8.comp (BCONV_I8: byte-sliced packed int8 dot products): the
 // fast RNS basis conversion with a centred lift of `rns_bconv.rs`, one point per invocation,
 //   c'_i = (x_i qhat_i^{-1} + h_i) mod q_i          (in [0, q_i), so c_i = c'_i - h_i is the centred lift)
-//   y_j  = redc(sum_i c'_i M'_ij) - H_j mod p_j     (M'_ij = M_ij 2^64 mod p_j; sum < alpha 2^54 p_j < p_j 2^64)
+//   y_j  = redc(sum_i c'_i M'_ij) - H_j mod p_j     (M'_ij = M_ij 2^64 mod p_j; primes below 2^55, so the sum is
+//                                                    below alpha 2^55 p_j <= p_j 2^61 for alpha <= 64)
 // x is alpha limbs of npts words, limb-major; y is beta limbs. Table `t` (u64): per source prime (q, -q^{-1},
 // qhat^{-1} 2^64 mod q, h) from 0, per target prime (p, -p^{-1}, H) from 4 alpha, M' as [j][i] after that.
 // The int8 form keeps each c'_i as 7 bytes and the contraction over i as 13 diagonal u32 sums
