@@ -30,17 +30,22 @@ def rep(b, g):
     return sum(b**i for i in range(g))
 
 
-def carry_layout(m, b, g, ncoef):
-    """(carries, signed carry bits) of a slot whose coefficients are bounded by m."""
-    assert m * rep(b, g) < P61, "slot does not fit p61"
-    groups = math.ceil(ncoef / g)
+def carry_width(m, b, g):
+    """Signed carry bits `cb` for coefficient bound m: the carry is at most m rep(B,g) / B^g
+    and `Slot.off = 2^(cb-1)` must exceed it."""
     t = math.ceil(m * rep(b, g) / b**g)
-    return groups - 1, math.ceil(math.log2(t + 1)) + 1
+    return math.ceil(math.log2(t + 1)) + 1
+
+
+def slot_fits(m, b, g):
+    """`Gadgets.slotFits`: max bd * rep(B, g) + off + B^g * off < p61, off = 2^(cb-1)."""
+    off = 2 ** (carry_width(m, b, g) - 1)
+    return m * rep(b, g) + off + b**g * off < P61
 
 
 def best_g(m, b):
     g = 1
-    while m * rep(b, g + 1) * 2 < P61:
+    while slot_fits(m, b, g + 1):
         g += 1
     return g
 
@@ -70,51 +75,71 @@ def fold_matrix(w, l):
     return rows
 
 
-def ec_columns(variant, w, l, lq, slot_prod_weight=5):
+def solinas_lq(w, l, fold):
+    """Quotient limbs when products are folded mod p(t): the folded value is below
+    2 * fold * 4L (B-1)^2 * rep(B, L) in absolute value (the factor 2 is the constant offset that
+    makes negative fold entries nonnegative), so the offset quotient needs that over p, doubled."""
+    b = 2**w
+    m = 2 * fold * 4 * l * (b - 1) ** 2
+    bits = math.ceil(math.log2(2 * m * rep(b, l) // P256 + 2))
+    return math.ceil(bits / w)
+
+
+def ec_columns(variant, w, l, lq):
     """Committed columns of one `ec` row and the range-checked limbs it pulls."""
     b = 2**w
     nbits = w * l
     ul = math.ceil(nbits / 52)
-    # Value columns: lam inv x3 y3 (L), q0..q3 (Lq), kx ky, x1 y1 x2 y2 gqx gqy, gqm, ua ub uan ubn.
-    m_prod = slot_prod_weight * l * (b - 1) ** 2
+    # The largest product slot is s1's right side,
+    #   fe (lam x1 + y2) + fd (3 x1^2 + a) + q1 p,
+    # whose `PX.bd` is (L + 3L) (B-1)^2 + Lq (B-1) maxdigit(p) + 2 (B-1) <= (4L + Lq) (B-1)^2 + 2 (B-1).
+    # Its coefficient list is as long as `offP`, L + Lq.
     if variant == "solinas":
-        f = fold_matrix(w, l)
-        fold = max(sum(abs(x) for x in row) for row in f)
-        m_prod *= fold
-        ncoef = l + lq
+        fold = max(sum(abs(x) for x in row) for row in fold_matrix(w, l))
+        m_prod = 2 * fold * 4 * l * (b - 1) ** 2 + lq * (b - 1) ** 2 + 2 * (b - 1)
     else:
         fold = 1
-        ncoef = max(2 * l - 1, l + lq - 1)
-    g = 3 if (variant == "bits" and w == 13) else best_g(m_prod, b)
-    pc, pcb = carry_layout(m_prod, b, g, ncoef)
-    # Linear slots lx ly: two numbers, an offset and k p, chained with the same g as the
-    # product slots (kx, ky < 2^6); this reproduces the pinned 6 carries of 8 bits at W = 13.
-    lin_m = 3 * (b - 1) + 2**6 * (b - 1)
-    lc, lcb = carry_layout(lin_m, b, g, l + 1)
+        m_prod = (4 * l + lq) * (b - 1) ** 2 + 2 * (b - 1)
+    ncoef = l + lq
+    g = best_g(m_prod, b)
+    pcb = carry_width(m_prod, b, g)
+    pc = math.ceil(ncoef / g) - 1
+    # Linear slots lx ly: fCD x1 + offLP = fCD x2 + k p with k < 2^6, so bd = 65 (B-1); the
+    # coefficient list is as long as `offLP`, L + 1. Chained with the same g.
+    lin_m = 65 * (b - 1)
+    lcb = carry_width(lin_m, b, g)
+    lc = math.ceil((l + 1) / g) - 1
+    # Value columns: lam inv x3 y3 (L), q0..q3 (Lq), kx ky, x1 y1 x2 y2 gqx gqy, gqm, ua ub uan ubn.
     values = 4 * l + 4 * lq + 2 + 6 * l + 1 + 4 * ul
     if variant == "bits":
         bits = FLAGS + 4 * nbits + 4 * (w * lq) + 2 * 6 + 4 * pc * pcb + 2 * lc * lcb
         return {"cols": values + bits, "values": values, "bits": bits, "lookups": 0,
                 "g": g, "carries": pc, "carry_bits": pcb, "fold": fold}
-    climbs = math.ceil(pcb / w)
-    carry_cols = 4 * pc * climbs + 2 * lc * math.ceil(lcb / w)
-    lookups = 4 * l + 4 * lq + 2 + carry_cols
-    return {"cols": values + FLAGS + carry_cols, "values": values, "bits": FLAGS,
+    # kx, ky (6 bits) and every carry are committed as W-bit limbs; one pull per limb column.
+    kcols = 2 * (math.ceil(6 / w) - 1)
+    carry_cols = 4 * pc * math.ceil(pcb / w) + 2 * lc * math.ceil(lcb / w)
+    lookups = 4 * l + 4 * lq + 2 + kcols + carry_cols
+    return {"cols": values + kcols + FLAGS + carry_cols, "values": values, "bits": FLAGS,
             "lookups": lookups, "g": g, "carries": pc, "carry_bits": pcb, "fold": fold}
 
 
 def report():
     pinned = ec_columns("bits", 13, 20, 21)
     print("calibration (bits, W=13, L=20, Lq=21):", pinned)
-    assert pinned["cols"] == 3652 and pinned["carry_bits"] == 21 and pinned["carries"] == 13
+    assert (pinned["cols"], pinned["g"], pinned["carries"], pinned["carry_bits"]) == (3652, 3, 13, 21)
     rows_cur, rows_ant, pre_rows = 512, 256, 16
     fin_key_cells = 3592 * 2 + 2718 * 2
-    # Antipa adds to `fin`: v*u2 = w, v*u1 = a0 + 2^128 a1 (mod n), R on the curve: three
-    # product slots of the size of today's `n1` (q + carries + operands), each row of 2.
-    fin_extra_bits = 3 * (2 * 260 + 273 + 13 * 21)
+    # Antipa adds to `fin` (2 rows, counted with bits): the numbers v, w, a0, a1, y_R (20 limbs
+    # and 260 bits each) and three product slots, v u2 = w + qn, v u1 = a + qn (mod n) and R on
+    # the curve, each with a 21-limb quotient and 13 carries of 21 bits. `v != 0` and the signs
+    # are a few more columns, not counted.
+    fin_extra_bits = 5 * (20 + 260) + 3 * (21 + 273 + 13 * 21)
 
     def total(variant, w, l, lq, antipa):
         c = ec_columns(variant, w, l, lq)
+        # Antipa: four 128-bit scalars on the bus, ceil(128 / 52) = 3 limbs each, now and next:
+        # 24 columns where today has 4 x 5 = 20. The 16-entry table is indexed by the 4 bits that
+        # replace the one-hot so sg sq sgq; it is a 16-row table counted with the `ec` row's columns.
         cols = c["cols"] + (4 if antipa else 0)
         rows = rows_ant if antipa else rows_cur
         ec = rows * cols + (pre_rows * cols if antipa else 0)
@@ -139,14 +164,15 @@ def report():
         for w in (4, 5, 6, 8, 10, 13, 16):
             l = math.ceil(260 / w)
             cases.append(("lookup", w, l, l + 1, antipa))
-    for w, l, lq in ((4, 64, 8), (8, 32, 4), (16, 16, 2)):
+    for w, l in ((4, 64), (8, 32), (16, 16)):
+        lq = solinas_lq(w, l, max(sum(abs(x) for x in r) for r in fold_matrix(w, l)))
         cases.append(("solinas", w, l, lq, True))
     for args in cases:
         t = total(*args)
         print(f"{t['variant']:22s} {t['ec_rows']:5d} x {t['ec_cols']:5d}"
               f" {t['today_ir']:10,d} ({base / t['today_ir']:4.1f}x)"
               f" {t['shared_mult']:11,d} ({base / t['shared_mult']:4.1f}x) {t['lookups_per_row']:5d}"
-              f"   carries {t['carries']}x{t['carry_bits']}b g={t['g']}")
+              f"   carries {t['carries']}x{t['carry_bits']}b g={t['g']} Lq={args[3]}")
 
 
 if __name__ == "__main__":
