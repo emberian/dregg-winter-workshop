@@ -228,6 +228,9 @@ pub struct Party {
     /// Test only: the old raw hand-over in `open_masked` (the dealer's share in the clear), for the privacy tooth.
     #[cfg(test)]
     pub raw_handover: bool,
+    /// Test only: the old opening check, without the opened values in the stream (for the equivocation tooth).
+    #[cfg(test)]
+    pub no_open_echo: bool,
     /// Test only: per `open_masked` this custodian evaluated, its own share of `x` plus `d`'s message to it.
     #[cfg(test)]
     pub views: Vec<Vec<u64>>,
@@ -280,6 +283,8 @@ impl Party {
             raw_handover: false,
             #[cfg(test)]
             views: Vec::new(),
+            #[cfg(test)]
+            no_open_echo: false,
         }
     }
 
@@ -390,11 +395,21 @@ impl Party {
         let other = if self.id == a { b } else { a };
         let k = self.kp(d);
         let neg = self.id == b;
+        #[cfg(test)]
+        let echo = !self.no_open_echo;
+        #[cfg(not(test))]
+        let echo = true;
         let s = &mut self.sig[other];
-        s.reserve(w.len());
+        s.reserve(2 * w.len());
         for (&x, &m) in w.iter().zip(mw) {
             let v = fp61_sub(m, fp61_mul(k, x));
             s.push(if neg { fp61_sub(0, v) } else { v });
+        }
+        // The opened values themselves, on both sides: the stream comparison then also requires both evaluators to
+        // have opened the same value. Without it a dealer that messages them separately (`open_masked`) can make `b`
+        // open `z + delta` and add `Delta_a delta` to `a`'s MAC share, which cancels in the residuals above.
+        if echo {
+            s.extend_from_slice(w);
         }
     }
 
