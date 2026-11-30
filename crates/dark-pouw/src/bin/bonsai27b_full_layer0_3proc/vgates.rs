@@ -264,7 +264,12 @@ impl Party {
         let opened: Vec<u64> = (0..n).map(|i| fp61_add(fp61_add(mine[i], th[i]), fd[i])).collect();
         let ex: Vec<u64> = (0..ne).map(|i| fp61_add(extra[i], th[n + i])).collect();
         #[cfg(test)]
-        self.views.push(vadd(&x.v, &fd[..n]));
+        {
+            // What this evaluator can add up: its share plus `d`'s message, with and without its own pad.
+            let own = vadd(&x.v, &fd[..n]);
+            self.views.push(own.clone());
+            self.views.push(vadd(&own, &kme));
+        }
         let mut mz = vadd(&x.m, mask_m);
         if lead {
             mz = vadd(&mz, &fd[n..2 * n]);
@@ -1567,10 +1572,13 @@ mod tests {
         let x = fp_from_i128(X as i128);
         let bitlike = |v: &[u64]| v.len() == 61 && v.iter().all(|&b| b <= 1);
         for (raw, v) in [(true, &seen[0]), (false, &seen[1])] {
-            assert_eq!(v.len(), 2, "two openings evaluated by custodian 1");
-            eprintln!("handover tooth ({}): custodian 1 reads x: {}, reads the 61 mask bits: {}", if raw { "raw" } else { "padded" }, v[0][0] == x, bitlike(&v[1]));
-            assert_eq!(v[0][0] == x, raw, "the input read off the dealer's share");
-            assert_eq!(bitlike(&v[1]), raw, "the mask bits read off the tuple dealer's share");
+            // Per opening: own share + message, then the same plus the evaluator's own pad.
+            assert_eq!(v.len(), 4, "two openings evaluated by custodian 1");
+            let reads_x = v[0][0] == x || v[1][0] == x;
+            let reads_bits = bitlike(&v[2]) || bitlike(&v[3]);
+            eprintln!("handover tooth ({}): custodian 1 reads x: {reads_x}, reads the 61 mask bits: {reads_bits}", if raw { "raw" } else { "padded" });
+            assert_eq!(reads_x, raw, "the input read off the dealer's share");
+            assert_eq!(reads_bits, raw, "the mask bits read off the tuple dealer's share");
         }
     }
 
