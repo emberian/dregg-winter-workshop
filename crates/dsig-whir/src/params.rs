@@ -8,10 +8,10 @@ pub struct WhirParams {
 }
 
 impl WhirParams {
-    /// Default folding factor and target (128 QROM bits at `2^64` queries), cheapest proven
-    /// regime.
+    /// The shipped schedule of `num_vars` ([`crate::plans`], [`Schedule::shipped`]): 128 QROM
+    /// bits at `2^64` queries.
     pub fn new(num_vars: usize, zk: bool) -> Result<Self, ScheduleError> {
-        Schedule::cheapest_proven(num_vars, DEFAULT_FOLD, DEFAULT_TARGET_BITS, zk).map(|schedule| Self { schedule })
+        Schedule::shipped(num_vars, zk).map(|schedule| Self { schedule })
     }
 
     /// An explicit calculator configuration.
