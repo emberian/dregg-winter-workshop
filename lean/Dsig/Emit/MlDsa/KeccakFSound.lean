@@ -581,7 +581,8 @@ theorem gates_old : (mlDsa65Descriptor.polyGates.all fun g => oldNames.contains 
 
 set_option maxRecDepth 100000 in
 theorem pulls_old :
-    (mlDsa65Descriptor.logupPulls.all fun p => oldNames.contains p.source && oldNames.contains p.target) = true := by
+    (mlDsa65Descriptor.logupPulls.all fun p =>
+      oldNames.contains p.source && oldNames.contains p.target && p.extraSources.isEmpty) = true := by
   decide +kernel
 
 theorem names_found : (oldNames.all fun s => (mlDsa65Descriptor.tables.find? (fun t => t.name == s)).isSome) = true := by
@@ -606,9 +607,10 @@ theorem sat_base (hsat : Sat K pub wit) : Sat mlDsa65Descriptor pub wit := by
     exact h
   · have h := hsat.2.1 p hp
     have hs := List.all_eq_true.mp pulls_old p hp
-    simp only [Bool.and_eq_true] at hs
-    unfold logupPullSat at h ⊢
-    rw [find_old hs.1, find_old hs.2] at h
+    simp only [Bool.and_eq_true, List.isEmpty_iff] at hs
+    rw [logupPullSat_congr_tables (fun s hs' => by
+      simp only [EmitLogUpPull.sources, hs.2, List.mem_singleton] at hs'
+      subst hs'; exact find_old hs.1.1) (find_old hs.1.2)] at h
     exact h
   · exact absurd hb List.not_mem_nil
   · exact absurd hbb List.not_mem_nil

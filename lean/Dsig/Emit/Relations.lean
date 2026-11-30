@@ -783,15 +783,15 @@ private theorem kripke_logup_balance {d : CanonicalDescriptor} {pub : PublicAssi
     (hTgt : d.tables.find? (fun t => t.name == p.target) = some tgt)
     (hSat : logupPullSat d pub w p = true) (tup : List Fp61)
     (hMem : (∃ r < 1 <<< src.logRows, evalEmitTuple (evalEmitColAt pub w src r) p.sourceTuple = tup) ∨
-      (∃ j < 1 <<< tgt.logRows, evalEmitTuple (evalEmitColAt pub w tgt j) p.targetTuple = tup)) :
+      (∃ j < 1 <<< tgt.logRows, evalEmitTuple (evalEmitColAt pub w tgt j) p.targetTuple = tup))
+    (hOne : p.extraSources = [] := by rfl) :
     tupleWeightSum ((List.range (1 <<< src.logRows)).map fun r =>
         (evalEmitExpr (evalEmitColAt pub w src r) p.selector,
          evalEmitTuple (evalEmitColAt pub w src r) p.sourceTuple)) tup =
     tupleWeightSum ((List.range (1 <<< tgt.logRows)).map fun j =>
         (evalEmitExpr (evalEmitColAt pub w tgt j) (.col p.multiplicity),
          evalEmitTuple (evalEmitColAt pub w tgt j) p.targetTuple)) tup := by
-  unfold logupPullSat at hSat
-  rw [hSrc, hTgt] at hSat
+  rw [logupPullSat_eq_one hSrc hTgt hOne] at hSat
   dsimp only at hSat
   simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at hSat
   rcases hMem with ⟨r, hr, rfl⟩ | ⟨j, hj, rfl⟩

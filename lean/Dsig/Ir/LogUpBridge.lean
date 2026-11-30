@@ -207,6 +207,27 @@ theorem logupPullSat_eq_one {d : CanonicalDescriptor} {pub : PublicAssign d} {w 
   unfold logupPullSat
   rw [pullSourcesEntries_one hSrc hOne, hTgt]
 
+theorem pullSourcesEntries_congr {d d' : CanonicalDescriptor} {pub w : TableAssignment} :
+    ∀ ss : List EmitPullSource,
+    (∀ s ∈ ss, d'.tables.find? (fun t => t.name == s.table) = d.tables.find? (fun t => t.name == s.table)) →
+    pullSourcesEntries d' pub w ss = pullSourcesEntries d pub w ss
+  | [], _ => rfl
+  | s :: ss, h => by
+    have ih := pullSourcesEntries_congr (pub := pub) (w := w) ss (fun x hx => h x (List.mem_cons_of_mem _ hx))
+    simp only [pullSourcesEntries, pullSourceEntries, h s List.mem_cons_self, ih]
+    rfl
+
+/-- **`logupPullSat` reads the descriptor only through the tables of the pull's terms.** -/
+theorem logupPullSat_congr_tables {d d' : CanonicalDescriptor} {pub w : TableAssignment}
+    {p : EmitLogUpPull}
+    (hs : ∀ s ∈ p.sources,
+      d'.tables.find? (fun t => t.name == s.table) = d.tables.find? (fun t => t.name == s.table))
+    (ht : d'.tables.find? (fun t => t.name == p.target) = d.tables.find? (fun t => t.name == p.target)) :
+    logupPullSat d' pub w p = logupPullSat d pub w p := by
+  unfold logupPullSat
+  rw [pullSourcesEntries_congr p.sources hs, ht]
+  rfl
+
 /-- The rows of a source term's table (`0` if the table is unknown). -/
 def pullSourceRowCount (d : CanonicalDescriptor) (s : EmitPullSource) : Nat :=
   match findTable d s.table with

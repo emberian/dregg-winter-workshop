@@ -397,13 +397,13 @@ theorem logupPullSat_target_row {d : CanonicalDescriptor} {pub : PublicAssign d}
       evalEmitExpr (evalEmitColAt pub w tgt j) (.col p.multiplicity) = Fp61.ofNat 0 ∨
       evalEmitExpr (evalEmitColAt pub w tgt j) (.col p.multiplicity) = Fp61.ofNat 1)
     (j : Nat) (hj : j < 1 <<< tgt.logRows)
-    (hOne : evalEmitExpr (evalEmitColAt pub w tgt j) (.col p.multiplicity) = Fp61.ofNat 1) :
+    (hOne : evalEmitExpr (evalEmitColAt pub w tgt j) (.col p.multiplicity) = Fp61.ofNat 1)
+    (hNoExtra : p.extraSources = [] := by rfl) :
     ∃ r < 1 <<< src.logRows,
       evalEmitExpr (evalEmitColAt pub w src r) p.selector = Fp61.ofNat 1 ∧
       evalEmitTuple (evalEmitColAt pub w src r) p.sourceTuple =
         evalEmitTuple (evalEmitColAt pub w tgt j) p.targetTuple := by
-  unfold logupPullSat at hSat
-  rw [hSrc, hTgt] at hSat
+  rw [logupPullSat_eq_one hSrc hTgt hNoExtra] at hSat
   dsimp only at hSat
   simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at hSat
   let selF (i : Nat) := evalEmitExpr (evalEmitColAt pub w src i) p.selector
