@@ -125,7 +125,7 @@ Honest outputs are always one of the two table evaluations. With the binding che
 
 ## 3. Malicious-custodian suite (`--suite`, real processes)
 
-Each class runs twice. The first run uses the real checks. The second disables the check that targets the class (`--weaken`, comma-separated: `mac`, `sacrifice`, `dual`, `bits`, `range`, `freivalds`, `digest`). `mac` switches off only the MAC check of openings; zero tests, polynomial checks and sacrifice relations have their own flags, and a weakened bit or carry check runs the same protocol and skips only its zero test, so a tuple dealer's deviation still fires. The weakened run confirms the deviation fired, and the truncation dealer deviations land in the run whose output is kept. The tooth is "real checker rejects, weakened checker accepts". The injected error is `2^8` in field units, small enough that an unrelated downstream range check does not reject the weakened run. Classes marked *dual* target the old truncation and run under `--trunc-dual`; every other class runs under the default bit-dealt truncation. Results below are at 2 tokens with default correlations (`bonsai27b_3proc_malicious_suite.json`, binary at 5bd73db, every class has its tooth).
+Each class runs twice. The first run uses the real checks. The second disables the check that targets the class (`--weaken`, comma-separated: `mac`, `sacrifice`, `dual`, `bits`, `range`, `freivalds`, `digest`). `mac` switches off only the MAC check of openings; zero tests, polynomial checks and sacrifice relations have their own flags, and a weakened bit or carry check runs the same protocol and skips only its zero test, so a tuple dealer's deviation still fires. The weakened run confirms the deviation fired, and the truncation dealer deviations land in the run whose output is kept. The tooth is "real checker rejects, weakened checker accepts". The injected error is `2^8` in field units, small enough that an unrelated downstream range check does not reject the weakened run. Classes marked *dual* target the old truncation and run under `--trunc-dual`; every other class runs under the default bit-dealt truncation. Results below are at 2 tokens with default correlations (`bonsai27b_3proc_malicious_suite.json`, binary at 9f97239, all 32 classes have their tooth).
 
 | Class | Deviation | Weakened | Real | Weakened |
 |---|---|---|---|---|
@@ -205,6 +205,17 @@ Per element, a verified truncation costs two field-linear runs plus a cube-sized
 Honest Mode B at 8 tokens (eccc275, one run each): the Freivalds test and the client's MAC check accept under the bit-dealt truncation (`cos 0.999977`); `19.37 GB` and `97.1 s` against `1.91 GB` and `12.7 s`.
 
 The two-dealer column is below the `10.87 GB` above because a polynomial check without a sacrifice no longer deals or opens the unused second tuple. Per element (`trunc_cost_per_element`, a 1000-element call): a bit-dealt `trunc_v` with its range check moves `9,976` bytes against `649`, a range check alone `5,056` against `392`. The cost is the 61 dealt bits per element: their value and MAC corrections, the square tuple and its MAC corrections, the check dealer handing its bit shares over, and the opening of `e = b - alpha`, about eight field elements per bit. The rounds go down because one run and one bit check replace two runs and a carry check. The bit check does not depend on the input and could move to preprocessing, which would leave the online bytes per truncation at the opening of `z`. Ways to cut the bytes, none implemented: a holder of the bits could hand over only a masked MAC term instead of its shares (about a fifth less), and a distributed zero-knowledge proof over the shared bits would make the check sublinear in their number.
+
+**Bit-dealt spline** (Mode A at a54516f; the later fixes 590458e and 8cf872b change no traffic, and Mode B's bytes at 9f97239 equal a54516f's). Source: `validation/results/bonsai27b_3proc_bit_spline_overhead.json`. Both columns use the bit-dealt truncation; other lanes' jobs ran on the box, so the wall-clock is indicative.
+
+| 48 tokens, Mode A | Two-dealer spline (`--spline-dual`) | Bit-dealt spline (default) | Ratio |
+|---|---:|---:|---:|
+| Wall-clock (runs) | `455.6 s`, `609.0 s` | `443.6 s`, `510.6 s` | `0.90` |
+| Peer bytes | `97.64 GB` | `96.30 GB` | `0.986` |
+| Online rounds (max custodian) | `1,351` | `1,288` | `0.95` |
+| `cos(y, ref)` | `0.999999` | `0.999999` | |
+
+Per element (`spline_cost_per_element`, 64-bucket degree-2 table): `6,184` bytes against `6,912`, 6 rounds each. One run with one key and its 61 checked bits costs about what two runs with two keys and the tolerance range check did. Honest Mode B at 8 tokens with the bit-dealt spline accepts (`19.15 GB`, `cos 0.999975`).
 
 ## 5. Not covered (open)
 

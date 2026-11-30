@@ -395,6 +395,81 @@ pub fn reference_forward(m: &Layer0, x0: &[f32], t: usize) -> RefOut {
     RefOut { t, x0: x0.to_vec(), xn1, qkv, conv_act, q, k, beta, g, core, gated, attn, h1, xn2, gate, act, down, y }
 }
 
+/// Root path of token `i` (`parents[i] < i`, `u32::MAX` for none), from the first token to `i`.
+pub fn root_path(parents: &[u32], i: usize) -> Vec<usize> {
+    let mut p = vec![i];
+    let mut k = parents[i];
+    while k != u32::MAX {
+        p.push(k as usize);
+        k = parents[k as usize];
+    }
+    p.reverse();
+    p
+}
+
+/// Reference forward of a token forest (a prompt chain and a draft tree in one batch): every token's row is the last
+/// row of [`reference_forward`]'s chain recurrences run over that token's root path alone. The per-token stages (norms,
+/// projections, gates, MLP) are computed once per token; the conv and the gated delta rule, the only stages that mix
+/// tokens, run [`conv_silu`] and [`gated_delta`] on the gathered path. Nothing here knows about pairs or masks.
+pub fn reference_forward_tree(m: &Layer0, x0: &[f32], parents: &[u32]) -> RefOut {
+    let t = parents.len();
+    let xn1 = rmsnorm(x0, &m.ln_in, D);
+    let qkv = m.qkv.apply_rotated(&xn1, t);
+    let z = m.z.apply_rotated(&xn1, t);
+    let a = m.a.apply(&xn1, t);
+    let b = m.b.apply(&xn1, t);
+    let beta: Vec<f32> = b.iter().map(|&x| sigmoid(x as f64) as f32).collect();
+    let g: Vec<f32> = (0..t * NV).map(|i| (-(m.a_log[i % NV] as f64).exp() * softplus(a[i] as f64 + m.dt_bias[i % NV] as f64)) as f32).collect();
+    let gather = |v: &[f32], w: usize, path: &[usize]| -> Vec<f32> { path.iter().flat_map(|&r| v[r * w..(r + 1) * w].iter().copied()).collect() };
+    let rows = par_map(t, |i| {
+        let path = root_path(parents, i);
+        let l = path.len();
+        let ca = conv_silu(m, &gather(&qkv, QKV, &path), l);
+        let (mut q, mut k, mut v) = (vec![0f32; l * KEY_DIM], vec![0f32; l * KEY_DIM], vec![0f32; l * VAL_DIM]);
+        for r in 0..l {
+            let row = &ca[r * QKV..(r + 1) * QKV];
+            q[r * KEY_DIM..(r + 1) * KEY_DIM].copy_from_slice(&row[..KEY_DIM]);
+            k[r * KEY_DIM..(r + 1) * KEY_DIM].copy_from_slice(&row[KEY_DIM..2 * KEY_DIM]);
+            v[r * VAL_DIM..(r + 1) * VAL_DIM].copy_from_slice(&row[2 * KEY_DIM..]);
+            for h in 0..NK {
+                for (vec, scale) in [(&mut q, 1.0 / (HD as f64).sqrt()), (&mut k, 1.0)] {
+                    let s = &mut vec[r * KEY_DIM + h * HD..r * KEY_DIM + (h + 1) * HD];
+                    let inv = 1.0 / (s.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() + EPS).sqrt();
+                    for x in s.iter_mut() {
+                        *x = (*x as f64 * inv * scale) as f32;
+                    }
+                }
+            }
+        }
+        let core = gated_delta(&q, &k, &v, &gather(&beta, NV, &path), &gather(&g, NV, &path), l);
+        let last = l - 1;
+        (ca[last * QKV..l * QKV].to_vec(), q[last * KEY_DIM..l * KEY_DIM].to_vec(), k[last * KEY_DIM..l * KEY_DIM].to_vec(), core[last * VAL_DIM..l * VAL_DIM].to_vec())
+    });
+    let (mut conv_act, mut q, mut k, mut core) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (c, qq, kk, co) in rows {
+        conv_act.extend(c);
+        q.extend(qq);
+        k.extend(kk);
+        core.extend(co);
+    }
+    let mut gated = core.clone();
+    for (cr, zr) in gated.chunks_exact_mut(HD).zip(z.chunks_exact(HD)) {
+        let inv = 1.0 / (cr.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / HD as f64 + EPS).sqrt();
+        for ((c, &w), &zg) in cr.iter_mut().zip(&m.norm_w).zip(zr) {
+            *c = (*c as f64 * inv * w as f64 * silu(zg as f64)) as f32;
+        }
+    }
+    let attn = m.out.apply_rotated(&gated, t);
+    let h1: Vec<f32> = x0.iter().zip(&attn).map(|(&a, &b)| a + b).collect();
+    let xn2 = rmsnorm(&h1, &m.ln_post, D);
+    let gate = m.gate.apply_rotated(&xn2, t);
+    let up = m.up.apply_rotated(&xn2, t);
+    let act: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| (silu(g as f64) * u as f64) as f32).collect();
+    let down = m.down.apply_rotated(&act, t);
+    let y: Vec<f32> = h1.iter().zip(&down).map(|(&a, &b)| a + b).collect();
+    RefOut { t, x0: x0.to_vec(), xn1, qkv, conv_act, q, k, beta, g, core, gated, attn, h1, xn2, gate, act, down, y }
+}
+
 pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
     let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
     for (&x, &y) in a.iter().zip(b) {

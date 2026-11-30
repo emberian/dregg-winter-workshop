@@ -1,0 +1,88 @@
+{
+ "benchmark": "bonsai27b_3proc_bit_spline_overhead",
+ "what": "48-token Mode A, 3 custodian processes x 8 threads, honest: bit-dealt spline (default) vs the old two-dealer spline (--spline-dual), same binary, bit-dealt truncation in both; runs interleaved new, dual, new, dual",
+ "commit_mode_a": "a54516f (the later commits 590458e, 8cf872b change no traffic: padded hand-overs keep the message sizes, the opening echo is local)",
+ "box": "32-core build box, release, RUSTFLAGS=-C target-cpu=native, memory-capped build wrapper; other lanes' jobs running alongside, wall-clock indicative only",
+ "mode_a_runs": {
+  "new_1": {
+   "wall_ms": 443617.8,
+   "cos_y_vs_f64_reference": 0.9999992,
+   "client_output_mac_ok": true,
+   "peer_bytes_sent_total": 96299813083,
+   "online_sent_total": 47782810512,
+   "offline_sent_total": 48517002544,
+   "online_rounds_max_custodian": 1288,
+   "spline": "bits",
+   "spline_bound_elements": 1684704
+  },
+  "dual_1": {
+   "wall_ms": 455592.0,
+   "cos_y_vs_f64_reference": 0.9999992,
+   "client_output_mac_ok": true,
+   "peer_bytes_sent_total": 97641029643,
+   "online_sent_total": 47580646432,
+   "offline_sent_total": 50060383184,
+   "online_rounds_max_custodian": 1351,
+   "spline": "dual",
+   "spline_bound_elements": 0
+  },
+  "new_2": {
+   "wall_ms": 510576.4,
+   "cos_y_vs_f64_reference": 0.9999987,
+   "client_output_mac_ok": true,
+   "peer_bytes_sent_total": 96299813083,
+   "online_sent_total": 47782810512,
+   "offline_sent_total": 48517002544,
+   "online_rounds_max_custodian": 1288,
+   "spline": "bits",
+   "spline_bound_elements": 1684704
+  },
+  "dual_2": {
+   "wall_ms": 609007.6,
+   "cos_y_vs_f64_reference": 0.9999992,
+   "client_output_mac_ok": true,
+   "peer_bytes_sent_total": 97641029643,
+   "online_sent_total": 47580646432,
+   "offline_sent_total": 50060383184,
+   "online_rounds_max_custodian": 1351,
+   "spline": "dual",
+   "spline_bound_elements": 0
+  }
+ },
+ "summary": {
+  "bits": {
+   "wall_ms": 477097.1,
+   "peer_bytes_sent_total": 96299813083.0,
+   "online_rounds_max_custodian": 1288.0
+  },
+  "dual": {
+   "wall_ms": 532299.8,
+   "peer_bytes_sent_total": 97641029643.0,
+   "online_rounds_max_custodian": 1351.0
+  }
+ },
+ "per_element_probe": {
+  "what": "spline_cost_per_element: one 1000-element spline_v on a 64-bucket degree-2 table, peer bytes per element summed over the three custodians, online rounds incl. the flush",
+  "bits": {
+   "bytes": 6184,
+   "rounds": 6
+  },
+  "dual": {
+   "bytes": 6912,
+   "rounds": 6
+  }
+ },
+ "mode_b_8_tokens": {
+  "commit": "9f97239",
+  "box_load_average": "about 120 (other lanes' jobs); wall-clock not comparable",
+  "wall_ms": 219559.7,
+  "cos_y_vs_f64_reference": 0.9999753,
+  "client_output_mac_ok": true,
+  "peer_bytes_sent_total": 19151839035,
+  "online_sent_total": 9517098800,
+  "offline_sent_total": 9634740208,
+  "online_rounds_max_custodian": 1142,
+  "spline": "bits",
+  "spline_bound_elements": 273104
+ }
+}
