@@ -217,3 +217,15 @@ fn malformed_instances_are_refused() {
     let short = Params { name: "short", k: vec![8; 15], w_grind: 7 };
     assert_eq!(panzk_voleith::Shape::new(&Instance { circuit: &c, fixed: vec![], claims: vec![] }, &short).err(), Some(VoleError::Params));
 }
+
+/// With no grinding, `Delta` takes all 128 bits of `chall3`.
+#[test]
+fn a_parameter_set_without_grinding_proves() {
+    let c = circuit();
+    let pin = [true, true, false, true];
+    let p = Params { name: "no-grind", k: vec![8; 16], w_grind: 0 };
+    let inst = instance(&c, &pin);
+    let proof = prove(inst.clone(), &p, c.eval(&pin), [6; 32]).unwrap();
+    assert_eq!(proof.ctr, 0);
+    assert_eq!(verify(&inst, &p, &proof), Ok(()));
+}
