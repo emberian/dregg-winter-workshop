@@ -60,7 +60,7 @@ use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 
 use crate::open_hypergraph::loader::{LoadError, array, hypergraph_of, pinned_cbor, uint};
-use crate::open_hypergraph::{Builder, HgError, Op, OpenHypergraph, Sort, WireId};
+use crate::open_hypergraph::{HgError, Op, OpenHypergraph, Sort, WireId};
 use crate::optic_shout::{
     OpticShoutError, OpticShoutProof, prove_optic_with_shout, verify_optic_with_shout,
 };
@@ -2194,7 +2194,7 @@ pub fn verify_region(
 /// region lowered by `lowerChecked`, the lowering `lowerChecked_sound` is about).
 pub const WELD_CIRCUITS_CBOR: &[u8] = include_bytes!("../descriptors/weld_circuits.dsig.cbor");
 /// TurboSHAKE256 pin of [`WELD_CIRCUITS_CBOR`].
-pub const WELD_CIRCUITS_PIN: &str = "52d34d3b5659443a8f4d881618fc4af7cf482d148e492cd68d78a4d63d8bc22c";
+pub const WELD_CIRCUITS_PIN: &str = "cf54cca1d17184c878737b626205e667891a653a1233b725aee7d8c01ddc2775";
 
 /// One pinned region circuit: the region's name, its key ([`region_lean_term`]), its circuit, and
 /// the hint of every witness input in input order (`Dsig.Hypergraph.Weld.encodeHint`, kept as the
@@ -3444,25 +3444,16 @@ pub const LORA_RANK: usize = 2;
 pub const LORA_D_OUT: usize = 2;
 pub const LORA_PARAMS: usize = LORA_RANK * LORA_D_IN + LORA_D_OUT * LORA_RANK;
 
-/// The catgrad-style LoRA forward hypergraph `(A, B, x) -> W0 x + B (A x)`.
-pub fn lora_forward(w0: &[Fp]) -> OpenHypergraph {
-    assert_eq!(w0.len(), LORA_D_OUT * LORA_D_IN);
-    let mut b = Builder::new();
-    let a: Vec<WireId> = (0..LORA_RANK * LORA_D_IN)
-        .map(|_| b.input(Sort::Field))
-        .collect();
-    let bm: Vec<WireId> = (0..LORA_D_OUT * LORA_RANK)
-        .map(|_| b.input(Sort::Field))
-        .collect();
-    let x: Vec<WireId> = (0..LORA_D_IN).map(|_| b.input(Sort::Field)).collect();
-    let ax = b.var_mat_vec(LORA_RANK, LORA_D_IN, false, &a, &x);
-    let bax = b.var_mat_vec(LORA_D_OUT, LORA_RANK, false, &bm, &ax);
-    let base = b.mat_vec(LORA_D_OUT, LORA_D_IN, w0, &x);
-    for (u, v) in base.iter().zip(&bax) {
-        let y = b.add(*u, *v);
-        b.output(y);
+/// The catgrad-style LoRA forward hypergraph `(A, B, x) -> W0 x + B (A x)`: the pinned model
+/// circuit `agentic_lora_w0` (`Dsig.Hypergraph.agenticLoraNet`), whose `W0` is the payload of
+/// its `MatVec` edge. Another `w0` is not pinned and is refused.
+pub fn lora_forward(w0: &[Fp]) -> Result<OpenHypergraph, LoadError> {
+    let g = crate::open_hypergraph::loader::model_circuit("agentic_lora_w0")?;
+    let pinned_w0 = (0..g.ops.len()).find(|&e| matches!(g.ops[e], Op::MatVec { .. })).map(|e| g.payload(e));
+    if pinned_w0 != Some(w0) {
+        return Err(LoadError::Unpinned);
     }
-    b.finish()
+    Ok(g)
 }
 
 /// Input layout of [`agentic_pipeline`].
@@ -3509,11 +3500,7 @@ pub fn agentic_pipeline(w0: &[Fp], eta: Fp, catena: &Region) -> Result<AgenticPi
     let pancake = parse_pancake(&src)?;
     let pre = pan_to_region(&pancake, "preprocess_packet")?;
     let post = pan_to_region(&pancake, "post_guardrail")?;
-    let step = training_step(&lora_forward(w0), LORA_PARAMS, eta)?;
-    let mut twice = Builder::new();
-    let l = twice.input(Sort::Field);
-    let l2 = twice.scale(Fp::new(2), l);
-    twice.output(l2);
+    let step = training_step(&lora_forward(w0)?, LORA_PARAMS, eta)?;
 
     use layout::*;
     let mut tys = vec![Ty::Word; LEN];
@@ -3536,15 +3523,12 @@ pub fn agentic_pipeline(w0: &[Fp], eta: Fp, catena: &Region) -> Result<AgenticPi
         args: step_args,
     });
     let loss = step_out[LORA_D_OUT];
-    let loss2 = b.push1(Node::Box {
-        label: "twice".into(),
-        hg: Box::new(twice.finish()),
-        args: vec![loss],
+    // `2 L` as a word: `L < 2^39` narrowed, then doubled (a 40-bit word).
+    let lossw = b.push1(Node::Narrow {
+        bits: 39,
+        arg: loss,
     });
-    let loss2w = b.push1(Node::Narrow {
-        bits: 40,
-        arg: loss2,
-    });
+    let loss2w = b.word(WOp::Bin(PBin::Add), lossw, lossw);
     let post_out = b.call(
         &post,
         &[pre_out[0], cat_out[2], loss2w, ins[BUDGET], ins[PRICE]],
@@ -3811,7 +3795,9 @@ mod tests {
         });
         assert!(matches!(b.finish(o).check(), Err(WeldError::LoopCarry(_))));
         // Boundary: a word fed to a field box port.
-        let hg = lora_forward(&[Fp::ONE; LORA_D_OUT * LORA_D_IN]);
+        let w0: Vec<Fp> = [1u64, 2, 0, 1, 0, 1, 3, 2].map(Fp::new).to_vec();
+        let hg = lora_forward(&w0).unwrap();
+        assert!(matches!(lora_forward(&[Fp::ONE; LORA_D_OUT * LORA_D_IN]), Err(LoadError::Unpinned)));
         let mut b = RegionBuilder::new(vec![Ty::Word; LORA_PARAMS + LORA_D_IN]);
         let ins = b.inputs();
         let o = b.push(Node::Box {
@@ -3856,19 +3842,14 @@ mod tests {
         assert!(matches!(two.seq(&two), Err(WeldError::Port(_))));
     }
 
-    /// Arrow 2 on a standalone LUT box: the bounds-checked table load equals `Op::Lookup`.
+    /// Arrow 2 on a standalone LUT box (`lut16`, `WeldHandRegions.lean`): the bounds-checked
+    /// table load equals `Op::Lookup`.
     #[test]
     fn emitted_lookup_box_matches_hypergraph() {
-        let table: Vec<Fp> = (0..16u64)
-            .map(|i| Fp::new((i * i * 37 + 5) % 1009))
-            .collect();
-        let mut b = Builder::new();
-        let i = b.input(Sort::Index);
-        let x = b.input(Sort::Field);
-        let t = b.table_read(&table, i);
-        let y = b.mul(t, x);
-        b.output(y);
-        let r = box_region("lut", b.finish()).unwrap();
+        let (r, _) = pinned("lut16");
+        let Node::Box { hg, .. } = &r.nodes[0] else { panic!("lut16 is a box") };
+        let table: Vec<Fp> = (0..16u64).map(|i| Fp::new((i * i * 37 + 5) % 1009)).collect();
+        assert_eq!(hg.payload(0), &table[..]);
         let em = emit_pancake_source(&r, "lut_entry").unwrap();
         for k in 0..16u64 {
             let ins = [Val::W(k), Val::F(Fp::new(FP_MODULUS - 3 - k))];

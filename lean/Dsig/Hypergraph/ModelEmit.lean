@@ -7,8 +7,8 @@ import Dsig.Hypergraph.Extract
 /-! # `Dsig.Hypergraph.ModelEmit`: the emitted model circuits, their optics and training steps
 
 * `model_circuits.dsig.cbor`: `modelNets` (`Dsig.Hypergraph.Bonsai`) and `agenticLoraNet`, the
-  LoRA forward of `pancake_catena_weld::agentic_pipeline` (Rust `lora_forward`, built here with
-  the `Bld` mirror of the Rust `Builder` so the two are the same hypergraph).
+  LoRA forward of `pancake_catena_weld::agentic_pipeline` (Rust `lora_forward` is its pinned
+  lookup; it was built here with the `Bld` mirror of the Rust `Builder` the Rust once used).
 * `model_optics.dsig.cbor`: `toOptic` of each of them.
 * `training_steps.dsig.cbor`: `trainingStep net nP eta` for each `(source, nP, eta)` the Rust
   tests, examples and library use.

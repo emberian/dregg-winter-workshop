@@ -39,10 +39,16 @@ not, and the lowering refuses the region (`tooth_weld_width_refusals`). -/
 def weldConstDiv : Region :=
   (Region.mk [.word] [(.const 65535), (.word .div (.inp 0) (.out 0 0))] [(.out 1 0)])
 
+/-- A 16-entry table `t[i] = (37 i^2 + 5) mod 1009` read at an `Index` input and multiplied by a
+field input: the lookup box of the weld's Pancake-emission test. -/
+def weldLut16 : Region :=
+  (Region.mk [.index, .field] [(.box ({ wires := [.index, .field, .field, .field], edges := [⟨(.lookup 16 0), [(Fp61.ofNat 5), (Fp61.ofNat 42), (Fp61.ofNat 153), (Fp61.ofNat 338), (Fp61.ofNat 597), (Fp61.ofNat 930), (Fp61.ofNat 328), (Fp61.ofNat 809), (Fp61.ofNat 355), (Fp61.ofNat 984), (Fp61.ofNat 678), (Fp61.ofNat 446), (Fp61.ofNat 288), (Fp61.ofNat 204), (Fp61.ofNat 194), (Fp61.ofNat 258)], [0], [2]⟩, ⟨.mul, [], [2, 1], [3]⟩], inputs := [0, 1], outputs := [3] } : Net) [(.inp 0), (.inp 1)])] [(.out 0 0)])
+
 /-- `(name, region, input widths)`. -/
 def weldHandRegions (_u : Unit := ()) : List (String × Region × List Nat) :=
   [("divrem", weldDivrem, [20, 12]), ("gamma_width", weldGammaWidth, [1, 0]),
    ("box_square", weldBoxSquare, [8]), ("box_lookup", weldBoxLookup, [0, 8]),
-   ("index_out", weldIndexOut, [0, 8]), ("const_div", weldConstDiv, [50])]
+   ("index_out", weldIndexOut, [0, 8]), ("const_div", weldConstDiv, [50]),
+   ("lut16", weldLut16, [0, 0])]
 
 end Dsig.Hypergraph.Weld
