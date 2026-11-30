@@ -93,10 +93,20 @@ fn load_weights(args: &[String]) -> Result<MoeWeights, String> {
     }
 }
 
+/// `--bounds logit,gate,up,act,hw,y` (integer bits of each magnitude; default `Bounds::default()`).
+fn bounds(args: &[String]) -> Result<Bounds, String> {
+    let Some(s) = arg(args, "--bounds") else { return Ok(Bounds::default()) };
+    let v: Vec<u32> = s.split(',').map(|x| x.parse::<u32>().map_err(|_| format!("bad --bounds {s}"))).collect::<Result<_, _>>()?;
+    if v.len() != 6 {
+        return Err(format!("--bounds {s}: want logit,gate,up,act,hw,y"));
+    }
+    Ok(Bounds { logit: v[0], gate: v[1], up: v[2], act: v[3], hw: v[4], y: v[5] })
+}
+
 /// The weight arguments forwarded to the custodians.
 fn weight_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
-    for k in ["--sarvam", "--layer", "--shape", "--wseed"] {
+    for k in ["--sarvam", "--layer", "--shape", "--wseed", "--bounds"] {
         if let Some(v) = arg(args, k) {
             out.push(k.to_string());
             out.push(v);
@@ -119,7 +129,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let t_load = Instant::now();
     let w = load_weights(args)?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
-    let b = Bounds::default();
+    let b = bounds(args)?;
     let tabs = Tables::new(&b);
     let mut net = Mesh::start(id, &dir, false).map_err(|e| format!("mesh: {e}"))?;
     let (mut pair, mut rpair) = ([[0u8; 32]; 3], [[0u8; 32]; 3]);
@@ -376,7 +386,7 @@ fn bench_main(args: &[String]) -> Result<(), String> {
     eprintln!("weights loaded in {:.1} s", t_load.elapsed().as_secs_f64());
     let sh = w.sh;
     let x = inputs(args, t, sh.d)?;
-    let r = reference::reference(&w, &x, t, &Tables::new(&Bounds::default()));
+    let r = reference::reference(&w, &x, t, &Tables::new(&bounds(args)?));
     eprintln!(
         "reference: max |logit| {:.3}, |gate| {:.3}, |up| {:.3}, |act| {:.3}, |y| {:.3}; min routing sum {:.4}; min top-k gap {:.2e}",
         r.maxima[0], r.maxima[1], r.maxima[2], r.maxima[3], r.maxima[4], r.min_sum, r.gap.iter().cloned().fold(f64::INFINITY, f64::min)
@@ -404,7 +414,7 @@ fn bench_main(args: &[String]) -> Result<(), String> {
     }
     drop(w); // the custodians load their own copy; the client keeps only the reference
     let mut rows = Vec::new();
-    for name in names.split(',') {
+    for name in names.split(',').filter(|n| *n != "none") {
         strategy(name)?;
         let mut cargs = weight_args(args);
         cargs.extend(["--t".into(), t.to_string(), "--strategy".into(), name.to_string()]);
