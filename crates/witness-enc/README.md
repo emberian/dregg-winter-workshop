@@ -43,11 +43,16 @@ let (outcome, report) = scheme::decrypt(&statement, &Params::table4(), &w.unwrap
   separators of this crate;
 - **Module-SIS** `MSIS_{k,l,beta}` over `R_q = F_q[Y]/(Y^64 + 1)` with `k = 71`. The paper's
   lattice estimate is about 2^103.5. Its reductions lose about 4.5 bits against that estimate;
-- **admissibility**. The paper's certificate (conditions P1, P2, P5 and I1 to I6 of Section
-  5.4) holds for statements with at most **391,693** unknowns at these parameters.
-  `Params::admit` refuses larger statements. This crate does not recompute the certificate.
-  The 391,693 figure comes from an earlier probe, which ran another implementation's checker
-  with the paper's pinned rational constants. Recomputing it here is an open item.
+- **admissibility** (Section 5.4). `params::Layout::new` computes (P1), (P2) and (P5) exactly
+  for each statement at Table 4, in `admissible.rs`. (P5) is the bound `E` of Definition B.1,
+  evaluated in rational arithmetic over the statement's own label counts. A layout that fails
+  any of the three is refused; for example, a statement with fewer evaluation points than the
+  4,608 forms fails (P1). (P3) and (P4) are the inverse theorem's conditions and
+  `24 beta^4 < q^3`. They depend on the statement only through `N`. With the paper's pinned
+  certificate they hold up to **391,693** unknowns, and `Params::admit` refuses anything
+  larger. This crate does not recompute that certificate. The 391,693 figure comes from an
+  earlier probe, which ran another implementation's checker with the paper's rational
+  constants.
 
 Under these assumptions the paper proves extractability with error about `(Q + 1)/2^101`
 plus the MSIS advantage, for adversaries making `Q < 2^100` queries (Corollary 5.10).
@@ -77,11 +82,15 @@ be read.
 - Decryption is not constant-time. Its running time depends on the witness: the Boolean sums
   depend on its ones, and the search length depends on `r(w)`. Do not decrypt where an
   adversary can time you, if the witness must stay secret.
-- A malformed ciphertext can make the recovered "key" depend on the witness. The check value
-  limits what a malicious encryptor can learn this way: it can confirm one guessed witness per
-  ciphertext, and only if the decryptor publishes the result. If witness privacy matters,
-  check that the ciphertext came from an honest encryptor, for example by re-encrypting from
-  published coins.
+- A malformed ciphertext can make whether decryption succeeds, and what it returns, depend
+  on any bits of the witness the encryptor chooses. For example, it can put the whole
+  combination on `w_i`, so that decryption succeeds exactly when `w_i = 0`. A decryptor
+  cannot check that a ciphertext is well formed. Publishing the encryption coins would let
+  anyone re-encrypt and compare, but the coins determine the key, so that publishes the
+  secret. Checking would need a zero-knowledge proof of well-formedness from the encryptor,
+  which this crate does not have. So treat the outcome of decrypting an untrusted
+  ciphertext, and anything you publish from it, as revealing your witness. In the escrow
+  this costs nothing: the witness is a violating batch, which its holder means to expose.
 - Points are decompressed with full subgroup checks (`DecryptOptions::validate_points`).
 
 **What the escrow statement does and does not cover.** The meter's signature on the root is
@@ -104,8 +113,10 @@ Measured sizes and timings are recorded in `notes/witness-encryption.md` at the 
 - The admissibility certificate is not recomputed here (see above). Neither is a larger-N
   certificate, which would need the inverse-theorem checks of the paper's Lemma B.2.
 - No Lean proof yet that each front end's Boolean solutions are exactly its relation's
-  witnesses. The Rust tests check this against native references (`sha2`, panzk's evaluator,
-  `escrow::holds`) and check that every single-unknown flip breaks a constraint.
+  witnesses. The Rust tests check each front end against a native reference (`sha2`,
+  `sha2::compress256` with panzk's evaluator, `escrow::holds`). For each, they also check that
+  no single unknown of an honest assignment can flip alone (`Bqs::free_single_flips`). The
+  envelope comparator is checked exhaustively.
 - Horn relations (dsig-v2 `Dsig.Horn`) have no front end yet.
 - The search does one full `G_T` multiplication per giant step. The paper's XTR-style trace
   recurrence (6 base-field multiplications per candidate) is not implemented.

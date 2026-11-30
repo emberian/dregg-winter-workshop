@@ -56,11 +56,6 @@ fn honest_block_is_refused_under_a_flipped_output_bit() {
 fn every_single_unknown_flip_breaks_a_constraint() {
     let b = block(9);
     let (s, w) = build(&statement(&compress(&b)), Some(&witness(&b))).unwrap();
-    let mut w = w.unwrap();
     eprintln!("panzk SHA-256 compression as BQS: N = {}, n_c = {}, F_max = {}", s.unknowns, s.constraints.len(), s.fmax());
-    for i in 1..=s.unknowns {
-        w[i] ^= 1;
-        assert!(s.check(&w).is_err(), "flip of unknown {i} undetected");
-        w[i] ^= 1;
-    }
+    assert_eq!(s.free_single_flips(&w.unwrap()).unwrap(), Vec::<usize>::new());
 }

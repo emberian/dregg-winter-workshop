@@ -43,30 +43,7 @@ fn honest_witness_is_refused_under_a_flipped_digest_bit() {
 fn every_single_unknown_flip_breaks_a_constraint() {
     let m = msg(55, 5);
     let (s, w) = preimage(&Sha256::digest(&m).into(), 55, Some(&m));
-    let mut w = w.unwrap();
-    let mut touches: Vec<Vec<usize>> = vec![vec![]; s.unknowns + 1];
-    for (t, c) in s.constraints.iter().enumerate() {
-        let mut wires: Vec<u32> = c.c.iter().map(|x| x.0).collect();
-        for (a, b) in &c.products {
-            wires.extend(a.iter().chain(b).map(|x| x.0));
-        }
-        wires.sort();
-        wires.dedup();
-        for i in wires {
-            touches[i as usize].push(t);
-        }
-    }
-    let holds = |t: usize, w: &[u8]| {
-        let c = &s.constraints[t];
-        let lhs: ark_bn254::Fr = c.products.iter().map(|(a, b)| witness_enc::bqs::dot(a, w) * witness_enc::bqs::dot(b, w)).sum();
-        lhs == witness_enc::bqs::dot(&c.c, w)
-    };
-    for i in 1..=s.unknowns {
-        assert!(!touches[i].is_empty(), "unknown {i} is in no constraint");
-        w[i] ^= 1;
-        assert!(!touches[i].iter().all(|t| holds(*t, &w)), "flip of unknown {i} undetected");
-        w[i] ^= 1;
-    }
+    assert_eq!(s.free_single_flips(&w.unwrap()).unwrap(), Vec::<usize>::new());
 }
 
 #[test]

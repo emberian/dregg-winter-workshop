@@ -118,9 +118,11 @@ fn violations_off_the_tree_are_refused() {
     }
 }
 
-/// Exhaustive over one sample's power and link bytes: the system's flags agree with `within`.
+/// Power values across the range and at the cap, link values at and around the threshold, in
+/// a run of five: the system agrees with `within`. (The comparator alone is checked
+/// exhaustively in the crate's unit tests.)
 #[test]
-fn every_single_sample_value_is_classified_as_within() {
+fn sample_values_at_and_around_the_thresholds_agree_with_within() {
     let depth = 1;
     for power in (0..=255u8).step_by(5).chain([199, 200, 201]) {
         for link in [0u8, 63, 64, 65, 255] {
@@ -170,4 +172,25 @@ fn a_split_tree_puts_the_violation_in_exactly_one_subtree() {
         forged[3][0] ^= 1;
         assert!(split(&st, cut, &forged).is_err());
     }
+}
+
+/// No unknown of the escrow statement is free to change alone, for either node hash.
+#[test]
+fn every_single_unknown_flip_breaks_a_constraint() {
+    for kind in KINDS {
+        let (batches, lv) = tree(kind, 2, &[(1, long_run())]);
+        let st = statement(kind, 2, &lv);
+        let (s, w) = build(&st, Some(&evidence(&batches, &lv, 1))).unwrap();
+        assert_eq!(s.free_single_flips(&w.unwrap()).unwrap(), Vec::<usize>::new(), "{kind:?}");
+    }
+}
+
+/// An envelope no batch can violate gives a false statement, not a panic.
+#[test]
+fn an_unviolable_envelope_gives_a_false_statement() {
+    let env = witness_enc::escrow::Envelope { power_cap: 255, link_high: 255, max_run: 4 };
+    let (batches, lv) = tree(NodeHash::Compress, 1, &[]);
+    let st = Statement { envelope: env, ..statement(NodeHash::Compress, 1, &lv) };
+    let (s, w) = build(&st, Some(&evidence(&batches, &lv, 0))).unwrap();
+    assert!(s.check(&w.unwrap()).is_err());
 }

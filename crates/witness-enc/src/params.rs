@@ -171,7 +171,13 @@ impl Layout {
         ensure!(domain.trailing_zeros() <= 28, "evaluation domain exceeds the 2^28 subgroup of F_q^*");
         let delta = points.div_ceil(p.quo_chunks);
         ensure!(p.quo_chunks * delta <= points + p.n(), "J Delta exceeds D + n");
-        Ok(Layout { unknowns: s.unknowns, constraints: nc, nu, points, domain, delta, delta_rem: nu * nc / p.rem_chunks })
+        let l = Layout { unknowns: s.unknowns, constraints: nc, nu, points, domain, delta, delta_rem: nu * nc / p.rem_chunks };
+        // The security theorem needs (P1), (P2) and (P5) at the statement's shape; the toy
+        // parameters make no security claim and are not checked.
+        if *p == Params::table4() {
+            crate::admissible::ensure_admissible(&l, p)?;
+        }
+        Ok(l)
     }
     /// Index of the first of `d_0, ..., d_N, rho` (the coset block comes first).
     pub fn base(&self) -> usize {
@@ -183,16 +189,9 @@ impl Layout {
     }
 }
 
-/// Ciphertext size for a shape, counted from the layout: compressed G1 is 32 bytes, G2 64,
-/// GT 384 (one element per copy, two copies of the right side).
+/// Ciphertext size for a shape, counted from the layout: compressed G1 is 32 bytes, G2 64.
 pub fn ciphertext_bytes(s: &Shape, p: &Params, message_len: usize) -> Result<u128> {
     let l = Layout::new(s, p)?;
-    let n1 = (2 * p.left_legs + 1) as u128 * (s.unknowns as u128 + 1)
-        + l.delta as u128
-        + l.rem_powers() as u128;
-    let right = p.legs() as u128 * (2 * (s.unknowns as u128 + 1) + 1)
-        + p.cells() as u128 * (p.quo_chunks + p.rem_chunks) as u128
-        + 3 * (p.n() as u128 - 1)
-        + 5 * (2 * p.n() as u128 - 1);
-    Ok(n1 * 32 + 2 * right * 64 + crate::scheme::HEADER_BYTES as u128 + message_len as u128)
+    let (g1, g2) = crate::admissible::element_counts(&l, p);
+    Ok(g1 * 32 + g2 * 64 + crate::scheme::HEADER_BYTES as u128 + message_len as u128)
 }

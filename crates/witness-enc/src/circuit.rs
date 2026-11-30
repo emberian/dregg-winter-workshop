@@ -146,11 +146,13 @@ impl Builder {
         self.quadratic(vec![(a.clone(), b.clone())], x.clone());
         x
     }
-    /// Constrain the bit form `f` to the constant `v`.
+    /// Constrain the bit form `f` to the constant `v`. A constant `f` that differs from `v`
+    /// makes the statement false: it gets the constraint `1 * 1 = 0`, which nothing satisfies.
     pub fn assert_bit(&mut self, f: &Lin, v: bool) {
-        assert!(!f.is_const() || f.cval() == v as i128, "constant bit contradicts assertion");
         if !f.is_const() {
             self.linear(f.clone(), Lin::bit(v));
+        } else if f.cval() != v as i128 {
+            self.quadratic(vec![(one(), one())], Lin::default());
         }
     }
 
