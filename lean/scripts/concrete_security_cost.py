@@ -28,6 +28,8 @@ TOOTH = os.path.join(HERE, "cost_gate_tooth", "PlantedBallDecide.lean")
 
 def measure(path):
     """(peak RSS in MB, wall seconds, return code, last error line) for `lake env lean path`."""
+    if not os.access("/usr/bin/time", os.X_OK):
+        sys.exit("concrete_security_cost: /usr/bin/time is required to read peak RSS")
     darwin = platform.system() == "Darwin"
     cmd = ["/usr/bin/time", "-l" if darwin else "-v", "lake", "env", "lean", path]
     t0 = time.monotonic()
@@ -52,16 +54,17 @@ def files():
 
 
 def gate(paths, limit):
+    """Measured rows and the failures, each `(kind, message)` with kind `fail`, `norss` or `over`."""
     rows, bad = [], []
     for f in paths:
         rss, wall, rc, err = measure(f)
         rows.append(dict(file=f, rss_mb=rss, wall_s=round(wall, 1), rc=rc, error=err))
         if rc != 0:
-            bad.append(f"{f}: elaboration failed (rc {rc}) {err}")
+            bad.append(("fail", f"{f}: elaboration failed (rc {rc}) {err}"))
         elif rss is None:
-            bad.append(f"{f}: no peak RSS reported")
+            bad.append(("norss", f"{f}: no peak RSS reported"))
         elif rss > limit:
-            bad.append(f"{f}: peak RSS {rss:.0f} MB > {limit} MB")
+            bad.append(("over", f"{f}: peak RSS {rss:.0f} MB > {limit} MB"))
         print(f"{f}\t{'?' if rss is None else f'{rss:.0f}'} MB\t{wall:.1f} s\trc={rc}", file=sys.stderr, flush=True)
     return rows, bad
 
@@ -74,21 +77,22 @@ def main():
     ap.add_argument("--tooth", action="store_true")
     a = ap.parse_args()
     if a.tooth:
-        _, bad = gate([os.path.relpath(TOOTH, ROOT)], a.limit_mb)
-        print("\n".join(bad) if bad else "tooth: the planted row passed the gate")
-        return 0 if any("peak RSS" in b for b in bad) else 1
+        rows, bad = gate([os.path.relpath(TOOTH, ROOT)], a.limit_mb)
+        print("\n".join(m for _, m in bad) if bad else "tooth: the planted row passed the gate")
+        # the plant must elaborate and be rejected for its measured memory, nothing else
+        return 0 if [k for k, _ in bad] == ["over"] else 1
     rows, bad = gate(a.files or files(), a.limit_mb)
     print("| file | peak RSS (MB) | wall (s) |\n|---|---:|---:|")
     for r in rows:
-        rss = "fail" if r["rc"] else f"{r['rss_mb']:.0f}"
+        rss = "fail" if r["rc"] else "?" if r["rss_mb"] is None else f"{r['rss_mb']:.0f}"
         print(f"| `{r['file'].removeprefix('Hfhss/ConcreteSecurity/')}` | {rss} | {r['wall_s']} |")
     print(f"\ntotal wall {sum(r['wall_s'] for r in rows):.0f} s, max peak RSS "
           f"{max((r['rss_mb'] or 0) for r in rows):.0f} MB, limit {a.limit_mb} MB")
     if a.json:
         with open(a.json, "w") as fh:
             json.dump(rows, fh, indent=1)
-    for b in bad:
-        print("GATE:", b)
+    for _, m in bad:
+        print("GATE:", m)
     return 1 if bad else 0
 
 
