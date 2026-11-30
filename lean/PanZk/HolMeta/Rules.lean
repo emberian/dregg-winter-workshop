@@ -39,7 +39,7 @@ def defSeqs : DefTag → List (List Term × Term)
   | .cdef name rhs =>
     [([], semEqTerm (.mk 0 (.const name (.def (eraseTm rhs)) (eraseTy rhs.typeOf)))
       (eraseTm rhs) (eraseTy rhs.typeOf))]
-  | .tdef name absN repN vars pred =>
+  | .tdef name absN repN vars pred _ _ _ =>
     let p := eraseTm pred
     let rTy := eraseTy (domTy pred.typeOf)
     [([], semEqTerm (tdAbsRepL name absN repN p vars rTy) (tdAbsRepR name p vars)
@@ -55,7 +55,7 @@ def AxOk (s : Store) (a : Ax) : Prop :=
 
 def DefOk (s : Store) : DefTag → Prop
   | .cdef _ rhs => tmImage s rhs ∧ CdefWF rhs
-  | .tdef _ _ _ vs pred => tmImage s pred ∧ TdefWF pred vs
+  | .tdef _ _ _ vs pred _ _ _ => tmImage s pred ∧ TdefWF pred vs
 
 structure ThmOk (s : Store) (th : Thm) : Prop where
   hyps : ∀ h, h ∈ th.hyps → tmImage s h
@@ -66,7 +66,7 @@ structure ThmOk (s : Store) (th : Thm) : Prop where
 
 theorem DefOk.mono {s s' : Store} (h : Ext s s') : {d : DefTag} → DefOk s d → DefOk s' d
   | .cdef _ _, hd => ⟨h.tm _ hd.1, hd.2⟩
-  | .tdef _ _ _ _ _, hd => ⟨h.tm _ hd.1, hd.2⟩
+  | .tdef _ _ _ _ _ _ _ _, hd => ⟨h.tm _ hd.1, hd.2⟩
 
 theorem ThmOk.mono {s s' : Store} {th : Thm} (h : Ext s s') (ht : ThmOk s th) : ThmOk s' th :=
   ⟨fun x hx => h.tm x (ht.hyps x hx), h.tm _ ht.concl,
@@ -251,16 +251,19 @@ theorem axEq_eq {s : Store} (hs : StoreOk s) {a b : Ax} (ha : AxOk s a) (hb : Ax
   subst hc hh
   rfl
 
-theorem defEq_eq {s : Store} (hs : StoreOk s) : {a b : DefTag} → DefOk s a → DefOk s b →
-    defEq a b = true → a = b
+/-- Tags `defEq` identifies define the same sequents; they may differ in the
+existence theorem a type definition was made from. -/
+theorem defEq_seqs {s : Store} (hs : StoreOk s) : {a b : DefTag} → DefOk s a → DefOk s b →
+    defEq a b = true → defSeqs a = defSeqs b
   | .cdef n r, .cdef n' r', ha, hb, h => by
     simp only [defEq, Bool.and_eq_true, beq_iff_eq] at h
     rw [h.1, hs.inv.tmUniq r r' ha.1 hb.1 h.2]
-  | .tdef n a r vs p, .tdef n' a' r' vs' p', ha, hb, h => by
+  | .tdef n a r vs p _ _ _, .tdef n' a' r' vs' p' _ _ _, ha, hb, h => by
     simp only [defEq, Bool.and_eq_true, beq_iff_eq] at h
     rw [h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, hs.inv.tmUniq p p' ha.1 hb.1 h.2]
-  | .cdef _ _, .tdef _ _ _ _ _, _, _, h => by simp [defEq] at h
-  | .tdef _ _ _ _ _, .cdef _ _, _, _, h => by simp [defEq] at h
+    rfl
+  | .cdef _ _, .tdef _ _ _ _ _ _ _ _, _, _, h => by simp [defEq] at h
+  | .tdef _ _ _ _ _ _ _ _, .cdef _ _, _, _, h => by simp [defEq] at h
 
 theorem mergeAxs_mem {s : Store} (hs : StoreOk s) {a b : List Ax}
     (ha : ∀ x, x ∈ a → AxOk s x) (hb : ∀ x, x ∈ b → AxOk s x) (x : Ax) :
@@ -283,34 +286,37 @@ theorem mergeAxs_mem {s : Store} (hs : StoreOk s) {a b : List Ax}
         rw [axEq_eq hs (hb x h) hyok he]
         exact hy
 
-theorem mergeDefs_mem {s : Store} (hs : StoreOk s) {a b : List DefTag}
-    (ha : ∀ x, x ∈ a → DefOk s x) (hb : ∀ x, x ∈ b → DefOk s x) (x : DefTag) :
-    x ∈ mergeDefs a b ↔ x ∈ a ∨ x ∈ b := by
+/-- Every kept tag comes from one of the lists. -/
+theorem mergeDefs_sub {a b : List DefTag} (x : DefTag) (h : x ∈ mergeDefs a b) : x ∈ a ∨ x ∈ b := by
+  obtain ⟨_, _, m⟩ := foldl_dedup defEq (a ++ b) []
+  cases m x h with
+  | inl h => cases h
+  | inr h => exact List.mem_append.mp h
+
+/-- Every tag of either list has a kept tag with the same sequents. -/
+theorem mergeDefs_cover {s : Store} (hs : StoreOk s) {a b : List DefTag}
+    (ha : ∀ x, x ∈ a → DefOk s x) (hb : ∀ x, x ∈ b → DefOk s x) (x : DefTag)
+    (h : x ∈ a ∨ x ∈ b) : ∃ y, y ∈ mergeDefs a b ∧ defSeqs y = defSeqs x := by
   obtain ⟨_, r, m⟩ := foldl_dedup defEq (a ++ b) []
   have hall : ∀ y, y ∈ a ++ b → DefOk s y := by
     intro y hy
     cases List.mem_append.mp hy with
     | inl h => exact ha y h
     | inr h => exact hb y h
-  constructor
-  · intro h
-    cases m x h with
-    | inl h => cases h
-    | inr h => exact List.mem_append.mp h
-  · intro h
-    obtain ⟨y, hy, he⟩ := r x (List.mem_append.mpr h)
-    cases he with
-    | inl he => exact he ▸ hy
-    | inr he =>
-      have hyok : DefOk s y := by
-        cases m y hy with
-        | inl h' => cases h'
-        | inr h' => exact hall y h'
-      rw [defEq_eq hs (hall x (List.mem_append.mpr h)) hyok he]
-      exact hy
+  obtain ⟨y, hy, he⟩ := r x (List.mem_append.mpr h)
+  refine ⟨y, hy, ?_⟩
+  cases he with
+  | inl he => rw [he]
+  | inr he =>
+    have hyok : DefOk s y := by
+      cases m y hy with
+      | inl h' => cases h'
+      | inr h' => exact hall y h'
+    exact (defEq_seqs hs (hall x (List.mem_append.mpr h)) hyok he).symm
 
 theorem thAxs_sub {axs axs' : List Ax} {defs defs' : List DefTag}
-    (ha : ∀ x, x ∈ axs → x ∈ axs') (hd : ∀ d, d ∈ defs → d ∈ defs') :
+    (ha : ∀ x, x ∈ axs → x ∈ axs')
+    (hd : ∀ d, d ∈ defs → ∃ d', d' ∈ defs' ∧ defSeqs d' = defSeqs d) :
     ∀ q, q ∈ thAxs axs defs → q ∈ thAxs axs' defs' := by
   intro q hq
   simp only [thAxs, List.mem_append, List.mem_map, List.mem_flatMap] at hq ⊢
@@ -320,7 +326,8 @@ theorem thAxs_sub {axs axs' : List Ax} {defs defs' : List DefTag}
     exact Or.inl ⟨x, ha x hx, rfl⟩
   | inr h =>
     obtain ⟨d, hd', hq⟩ := h
-    exact Or.inr ⟨d, hd d hd', hq⟩
+    obtain ⟨d', hm, he⟩ := hd d hd'
+    exact Or.inr ⟨d', hm, he ▸ hq⟩
 
 /-!
 ## Building a theorem
@@ -397,14 +404,14 @@ theorem deriv_left (hs : StoreOk s) (t₁ : ThmOk s th₁) (t₂ : ThmOk s th₂
     Deriv (thAxs (mergeAxs th₁.axioms th₂.axioms) (mergeDefs th₁.defs th₂.defs)) hyps c :=
   Deriv.mono (thAxs_sub
     (fun x hx => (mergeAxs_mem hs t₁.axs t₂.axs x).mpr (Or.inl hx))
-    (fun x hx => (mergeDefs_mem hs t₁.defs t₂.defs x).mpr (Or.inl hx))) d
+    (fun x hx => mergeDefs_cover hs t₁.defs t₂.defs x (Or.inl hx))) d
 
 theorem deriv_right (hs : StoreOk s) (t₁ : ThmOk s th₁) (t₂ : ThmOk s th₂)
     {hyps : List Term} {c : Term} (d : Deriv (thAxs th₂.axioms th₂.defs) hyps c) :
     Deriv (thAxs (mergeAxs th₁.axioms th₂.axioms) (mergeDefs th₁.defs th₂.defs)) hyps c :=
   Deriv.mono (thAxs_sub
     (fun x hx => (mergeAxs_mem hs t₁.axs t₂.axs x).mpr (Or.inr hx))
-    (fun x hx => (mergeDefs_mem hs t₁.defs t₂.defs x).mpr (Or.inr hx))) d
+    (fun x hx => mergeDefs_cover hs t₁.defs t₂.defs x (Or.inr hx))) d
 
 /-- The theorem a two-premise rule builds, from a derivation over the merged
 axioms whose hypotheses are among the erased `hyps`. -/
@@ -429,7 +436,7 @@ theorem thmOk_binary (hs : StoreOk s) (t₁ : ThmOk s th₁) (t₂ : ThmOk s th�
     | inl h' => exact t₁.axs a h'
     | inr h' => exact t₂.axs a h'
   · intro a ha
-    cases (mergeDefs_mem hs t₁.defs t₂.defs a).mp ha with
+    cases mergeDefs_sub a ha with
     | inl h' => exact t₁.defs a h'
     | inr h' => exact t₂.defs a h'
   · intro h hm
