@@ -15,9 +15,11 @@ pub mod cluster;
 pub mod dkg;
 pub mod dpf;
 pub mod hss;
+pub mod mpc;
 pub mod rss;
 pub mod scan;
 pub mod tensor;
+pub mod tree;
 pub mod workloads;
 
 pub use scan::RamError;
