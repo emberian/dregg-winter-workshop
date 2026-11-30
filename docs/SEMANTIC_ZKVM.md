@@ -76,14 +76,16 @@ There is no separate public-input argument. The public column `pub` of a compile
 (`dsig_piop::prove_deferring`), and the qualifier decides whether a row of it is pinned. The
 statement proved is `∃ sec. program(pub, sec) = pub'`.
 
-**Is `sec` hidden?** Not yet in the slice, and in part elsewhere. Section 2.1 describes the
-zero-knowledge spine for the coprocessors that have a zero-knowledge mode (the gate circuit and
-the wiring): what is proved about it, and what is not, is listed there; in particular no
-simulator for a whole spine proof is mechanised. The slice also uses Twist (a zero-knowledge mode is
-being written by the `dsig-twist` lane) and the SHA-256 descriptor through the BitZ bridge (not
-zero-knowledge: its GKR and leaves are open in the `dsig-realcrypto-zk` design,
-`crates/dsig-ring-switch/src/bitz_zk.rs`). Until both exist, `sec` means "not part of the
-statement" for the slice.
+**Is `sec` hidden?** In the zero-knowledge slice, yes, in the sense and under the hypotheses of
+section 2.1. `System::embedded_zk` (`crates/panzk-zkvm/src/zk.rs`) proves the same statement with
+the same wiring, with every coprocessor in zero knowledge on the hiding spine:
+- the program and each SHA-256 block as XOR-AND rows (`panzk_xorand::zk::XorAndZkCo`);
+- the memory as Twist in zero knowledge (`dsig_spine::twist::TwistZkCo`);
+- the wiring masked over the whole table.
+
+The plain slice (`System::embedded_with`, both SHA-256 backends) is not zero-knowledge. There
+`sec` means "not part of the statement": its `BinPcs` openings and the `F_p` backend's BitZ
+bridge reveal linear views of the witness.
 
 **What Lean says about it.** `compile_sound` is stated for a fully public column. The statement
 needed here, "a public column that agrees with the statement on the pinned bits only, hence
@@ -158,23 +160,66 @@ binding of the commitment and the soundness of its ring-switching and BaseFold p
 * **Coprocessors with a zero-knowledge mode:** the gate circuit (an extra row variable of
   uniform blinding rows, the zero-check masked) and the wiring (masked over the whole table).
 
+* **Zero-knowledge modes of the slice's coprocessors.**
+  - *Gate circuit:* an extra row variable of uniform blinding rows; the zero-check is masked.
+  - *Wiring:* masked over the whole table.
+  - *XOR-AND rows,* used for the program and for SHA-256 (`crates/panzk-xorand/src/zk.rs`,
+    panzk). A sub-cube of padding rows carries `a, b, c` on fresh random wires, so the revealed
+    `a~, b~, c~` are hidden (a rank check at run time). The inner claim is hidden by a
+    blinding half of the wire segment.
+  - *Twist* (`TwistZkCo`): every column gets a blinding half, and the trace has `2^10` cycles.
+* **Claims that share a region** (Twist's two claims on a write-address column, or on the
+  increment column) are accepted when their `eq` vectors have full joint rank. A segment-blinded
+  claim may not weigh the blinding half or another group's region (`check_regions`).
+
 Lean (**proved**, in the interactive ideal-commitment model with fixed verifier coins):
-`basefold_simulator_bijection` (Diamond's simulator as a bijection of pads and mask, with his
-Lemma 4.4 and, in the composition, the ring switch's identity for honest packing as
-hypotheses), `lanes_blinding_bijection` (the XOR flip of blinding bits that matches
-two tables' lanes, in characteristic 2 with the span condition), and `zk_bitpcs_simulator`
-(their composition). Teeth in Lean and Rust: without pads, or without blinding, two tables with
-the same claim are told apart; a plain `BinPcs` opening lets a distinguisher read a data bit off
-the lanes every time.
+* `Dsig.Crypto.ZkSpine.spine_simulator`: one coin map sends the view of one satisfying data table
+  to another's. The map flips the random bits jointly, shifts every masked sumcheck's mask, and
+  applies Diamond's simulator to the table's and the mask bank's openings. It is a bijection
+  with an explicit inverse.
+  - The view holds the revealed claims, the lanes, every masked sumcheck transcript, both
+    openings' BaseFold views and their salts.
+  - The theorem uses `char2_masked_sumcheck_simulator_bijection`, `basefold_simulator_bijection`
+    (twice) and `ring_switch_identity`.
+* `ring_switch_identity` proves the ring switch's packing identity, which the bit-table opening's
+  simulator had assumed; `zk_bitpcs_simulator_packed` is that simulator with it discharged.
+* `Dsig.Crypto.PadsInterpolation.pads_right_inverse` proves the algebra of Diamond's Lemma 4.4:
+  Newton interpolation, and a degree-triangular basis spans the polynomials of low degree.
+  `spine_simulator_of_triangular_pads` is the spine's simulator without Lemma 4.4 as a
+  hypothesis. What it needs of the concrete novel basis is tested on the shipped domain:
+  `pads_factor_has_no_zero_on_the_domain` (with a linear-subspace control that has `2^l` zeros)
+  and `high_basis_is_the_factor_times_the_low_basis`.
+* Earlier parts: `lanes_blinding_bijection`, `zk_bitpcs_simulator`, `basefold_simulator_bijection`.
 
-**Open:** Lemma 4.4 for the novel basis; the composition of every masked sumcheck's simulator,
-the flips and both openings into one simulator for a whole spine proof; hiding of the salted
-Merkle compilation and zero knowledge after Fiat–Shamir (both standard random-oracle arguments,
-not modelled); zero-knowledge modes for Twist and for the SHA-256 coprocessor.
+Negative results:
+- In Lean, without pads or without blinding two tables with the same claim are told apart.
+- In Lean, a claim and a lane that share their only random bit separate two data tables, so the
+  joint condition is needed.
+- In Rust, a plain `BinPcs` opening lets a distinguisher read a data bit off the lanes.
+- In Rust, the plain XOR-AND coprocessor's claim names the hashed block. With the
+  zero-knowledge coprocessor the same check matches neither block, and random bits solved at the
+  revealed points reproduce one block's revealed values from the other's.
 
-**Cost.** A 9,000-gate circuit with its wiring proves and verifies in 0.28 s with an 885 kB
-proof (M2, test conditions). The bit table is committed as `GF(2^320)` values, five times
-the `GF(2^64)` code of `BinPcs`; the smallest hiding table is `2^18` bits.
+**Hypotheses that remain** (listed in `ZkSpine.lean`):
+* `JointSpans`, the joint surjectivity of the random bits onto claims and lanes. The run-time
+  checks are meant to give it: per-claim rank, joint rank for shared regions, the support rule,
+  and the blinding half's joint rank. The argument is in `zk.rs` and is not mechanised.
+* That the novel basis is degree-triangular, which is its definition, not checked.
+* Each coprocessor's completeness, and that it sends nothing but sumcheck transcripts and claim
+  values (linear forms in the table).
+* Unit challenges, which fail with probability at most `n / |F|` per sumcheck.
+
+**Not modelled:** hiding of the salted Merkle layer, and zero knowledge after Fiat–Shamir. Both
+are standard random-oracle arguments.
+
+**Cost.** Correctness runs on a loaded shared box (`notes/results/2026-11-30-zero-knowledge.md`):
+- a 9,000-gate circuit with its wiring: 885,120 bytes;
+- the zero-knowledge slice at a 32-byte payload: a `2^20`-bit table and a 1,039,940-byte proof,
+  of which 1,019,300 bytes are its two `zk_pcs` openings (the table's and the mask bank's);
+- the bit table is committed as `GF(2^320)` values, five times the `GF(2^64)` code of `BinPcs`,
+  and the smallest hiding table is `2^18` bits.
+
+Idle-box timings with `-C target-cpu=native` are queued on bb2.
 
 ## 3. Coprocessors
 
