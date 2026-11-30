@@ -294,19 +294,23 @@ theorem mem_ctrBitCols {f : String} (hf : f ∈ ctrBitFams) {k : Nat} (hk : k < 
 
 theorem mem_ctrGates_bool {c : String} (hc : c ∈ ctrBitCols) : mkBoolGate s!"cb_{c}" ctrT c ∈ ctrGates :=
   List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _
-    (List.mem_map.mpr ⟨c, hc, rfl⟩))))
+    (List.mem_append_left _ (List.mem_map.mpr ⟨c, hc, rfl⟩)))))
 
 theorem mem_ctrGates_init {k : Nat} (hk : k < 128) : ctrInitGate k ∈ ctrGates :=
-  List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _
-    (List.mem_map.mpr ⟨k, List.mem_range.mpr hk, rfl⟩))))
+  List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _
+    (List.mem_append_right _ (List.mem_map.mpr ⟨k, List.mem_range.mpr hk, rfl⟩)))))
 
 theorem mem_ctrGates_round {g : EmitPolyGate} (hg : g ∈ ctrRoundGates) : g ∈ ctrGates :=
-  List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ hg))
+  List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ hg)))
 
 theorem mem_ctrGates_ct {i : Nat} (hi : i < 16) : ctrCtGate i ∈ ctrGates :=
-  List.mem_append_left _ (List.mem_append_right _ (List.mem_map.mpr ⟨i, List.mem_range.mpr hi, rfl⟩))
+  List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _
+    (List.mem_map.mpr ⟨i, List.mem_range.mpr hi, rfl⟩)))
 
 theorem mem_ctrGates_dp {i : Nat} (hi : i < 16) : ctrDpGate i ∈ ctrGates :=
+  List.mem_append_left _ (List.mem_append_right _ (List.mem_map.mpr ⟨i, List.mem_range.mpr hi, rfl⟩))
+
+theorem mem_ctrGates_dx {i : Nat} (hi : i < 16) : ctrDxGate i ∈ ctrGates :=
   List.mem_append_right _ (List.mem_map.mpr ⟨i, List.mem_range.mpr hi, rfl⟩)
 
 theorem zc_bit (hsat : Sat (aes128GcmPtDescriptor m n) pub w) {c : String} (hc : c ∈ ctrBitCols)
@@ -521,6 +525,28 @@ theorem dp_byte (hsat : Sat (aes128GcmPtDescriptor m n) pub w) {disc : List (Opt
     Int.mul_one, evalZ_cPack hsat (f := "pt") (by decide) hi _ hR, p61_cast] at h
   have := cByte_lt (m := m) (n := n) (pub := pub) (w := w) (16 * c + 10) "pt" i
   omega
+
+/-- A disclosed position of block `c` is a position of the ciphertext (`c_dx`). -/
+theorem disc_in_ct (hsat : Sat (aes128GcmPtDescriptor m n) pub w) {ct : List Nat} (hcx : CtEncoded n pub ct)
+    {disc : List (Option Nat)} (hd : DiscEncoded n pub disc) {c : Nat} (hc : c < n) (i : Nat) (hi : i < 16)
+    {v : Nat} (hv : disc.getD (16 * c + i) none = some v) : 16 * c + i < ct.length := by
+  have hR := blk_lt hc (show 10 < 16 by decide)
+  have h := ctrGate_row hsat (mem_ctrGates_dx hi) rfl _ hR
+  have hdmz : zc m n pub w (16 * c + 10) (bitCol "dm" i) = 1 := by
+    have e : evalEmitColAt (d := aes128GcmPtDescriptor m n) pub w (ctrTable n) (16 * c + 10) (bitCol "dm" i) =
+        Fp61.ofNat 1 := by
+      rw [zc_pub m n pub w (f := "dm") (by decide) i hi, (hd c hc i hi).1, hv]; rfl
+    exact rowZ_of_eq e (by decide)
+  by_cases hlen : 16 * c + i < ct.length
+  · exact hlen
+  · have hcmz : zc m n pub w (16 * c + 10) (bitCol "cm" i) = 0 := by
+      have e : evalEmitColAt (d := aes128GcmPtDescriptor m n) pub w (ctrTable n) (16 * c + 10) (bitCol "cm" i) =
+          Fp61.ofNat 0 := by
+        rw [zc_pub m n pub w (f := "cm") (by decide) i hi, (hcx c hc i hi).2]; simp only [hlen, ↓reduceIte]
+      exact rowZ_of_eq e (by decide)
+    simp only [ctrDxGate, evalZ_sel, zc_fr m n pub w hc, Int.one_mul, evalZ, evalZMul, hdmz, hcmz,
+      p61_cast] at h
+    omega
 
 /-! ### Pulls -/
 

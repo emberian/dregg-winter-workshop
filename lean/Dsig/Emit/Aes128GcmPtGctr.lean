@@ -9,7 +9,8 @@ witness satisfy
 
 * `aes128GcmTag (keyOf m pub w) iv aad ct = tag`,
 * `ptOf m n pub w ct.length = gctr (keyOf m pub w) iv ct`, the plaintext of SP 800-38D §7.2, and
-* every byte `disc` discloses is that plaintext's byte.
+* every position `disc` discloses is a position of `ct`, and its byte in that plaintext is the
+  disclosed byte.
 
 Induction over the rows `16 c .. 16 c + 10` of `ctr` gives the AES state of counter block `c`
 under the round keys of `aes` (`ctr_rounds`); row `16 c + 10` then holds the keystream block
@@ -164,18 +165,33 @@ theorem ptOf_eq_gctr (hsat : Sat (aes128GcmPtDescriptor m n) pub w) (hn : n ≤ 
   rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h2, Option.getD_some] at e2
   rw [e1, e2]
 
-/-- **The disclosure.** A byte the public columns disclose is the GCTR plaintext byte under the
-committed key. -/
+theorem lt_of_getD_some {disc : List (Option Nat)} {b v : Nat} (hv : disc.getD b none = some v) :
+    b < disc.length := by
+  rw [List.getD_eq_getElem?_getD] at hv
+  by_cases hb : b < disc.length
+  · exact hb
+  · rw [List.getElem?_eq_none (by omega)] at hv
+    cases hv
+
+/-- **The disclosure.** A byte the public columns disclose is a byte of the ciphertext, and it is
+the GCTR plaintext byte under the committed key. -/
 theorem disclosed_byte (hsat : Sat (aes128GcmPtDescriptor m n) pub w) (hn : n ≤ 2 ^ 20) {iv ct : List Nat}
     {disc : List (Option Nat)} (hiv : IvEncoded pub iv) (hciv : CtrIvEncoded n pub iv)
     (hivb : ∀ b ∈ iv, b < 256) (hct : ct.length ≤ 16 * n) (hctb : ∀ b ∈ ct, b < 256)
-    (hcx : CtEncoded n pub ct) (hd : DiscEncoded n pub disc)
-    {b v : Nat} (hv : disc.getD b none = some v) (hv256 : v < 256) (hb : b < ct.length) :
-    (gctr (keyOf m pub w) iv ct).getD b 0 = v := by
+    (hdl : disc.length ≤ 16 * n) (hcx : CtEncoded n pub ct) (hd : DiscEncoded n pub disc)
+    {b v : Nat} (hv : disc.getD b none = some v) (hv256 : v < 256) :
+    b < ct.length ∧ (gctr (keyOf m pub w) iv ct).getD b 0 = v := by
+  have hbd := lt_of_getD_some hv
   have hc : b / 16 < n := by omega
+  have hi : b % 16 < 16 := Nat.mod_lt _ (by decide)
   have hb' : 16 * (b / 16) + b % 16 = b := Nat.div_add_mod b 16
+  have hv' : disc.getD (16 * (b / 16) + b % 16) none = some v := by rw [hb']; exact hv
+  have hb : b < ct.length := by
+    have := disc_in_ct hsat hcx hd hc (b % 16) hi hv'
+    omega
+  refine ⟨hb, ?_⟩
   rw [← pt_byte hsat hn hiv hciv hivb hct hctb hcx hb]
-  exact (dp_byte hsat hd hc (b % 16) (Nat.mod_lt _ (by decide)) (by rw [hb']; exact hv) hv256).symm
+  exact (dp_byte hsat hd hc (b % 16) hi hv' hv256).symm
 
 end
 
@@ -183,11 +199,11 @@ end
 hold `iv` (in `aes` and in `ctr`), the GHASH input of `(aad, ct)` (of `m` blocks), `tag`, the
 ciphertext `ct` (at most `n` blocks) and the disclosure `disc`, the committed key `keyOf m pub w`
 gives `(iv, aad, ct)` the tag `tag`, the committed plaintext `ptOf m n pub w ct.length` is
-`gctr (keyOf m pub w) iv ct`, and every disclosed byte of the ciphertext's range is the byte of
-that plaintext. -/
+`gctr (keyOf m pub w) iv ct`, and every disclosed position is a position of the ciphertext whose
+byte in that plaintext is the disclosed byte. -/
 theorem aes128GcmPtDescriptor_sound_key (m n : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20) (hn : n ≤ 2 ^ 20)
     (pub w : TableAssignment) (iv aad ct tag : List Nat) (disc : List (Option Nat))
-    (hlen : (ghashInput aad ct).length = 16 * m) (hct : ct.length ≤ 16 * n)
+    (hlen : (ghashInput aad ct).length = 16 * m) (hct : ct.length ≤ 16 * n) (hdl : disc.length ≤ 16 * n)
     (hivb : ∀ b ∈ iv, b < 256) (hctb : ∀ b ∈ ct, b < 256) (htag : tag.length = 16)
     (htagb : ∀ b ∈ tag, b < 256) (hdb : ∀ b v, disc.getD b none = some v → v < 256)
     (hiv : IvEncoded pub iv) (hxb : XbEncoded m pub (ghashInput aad ct)) (htg : TagEncoded pub tag)
@@ -195,33 +211,33 @@ theorem aes128GcmPtDescriptor_sound_key (m n : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 
     (hsat : Sat (aes128GcmPtDescriptor m n) pub w) :
     aes128GcmTag (keyOf m pub w) iv aad ct = tag ∧
       ptOf m n pub w ct.length = gctr (keyOf m pub w) iv ct ∧
-      ∀ b v, disc.getD b none = some v → b < ct.length → (ptOf m n pub w ct.length).getD b 0 = v := by
+      ∀ b v, disc.getD b none = some v → b < ct.length ∧ (ptOf m n pub w ct.length).getD b 0 = v := by
   have hpt := ptOf_eq_gctr hsat hn hiv hciv hivb hct hctb hcx
   refine ⟨aes128GcmPtDescriptor_tag_key m n hm1 hm pub w iv aad ct tag hlen hivb htag htagb hiv hxb htg hsat,
-    hpt, fun b v hv hb => ?_⟩
+    hpt, fun b v hv => ?_⟩
   rw [hpt]
-  exact disclosed_byte hsat hn hiv hciv hivb hct hctb hcx hd hv (hdb b v hv) hb
+  exact disclosed_byte hsat hn hiv hciv hivb hct hctb hdl hcx hd hv (hdb b v hv)
 
 /-- **Soundness as decryption.** Under the same hypotheses the committed key opens
 `(iv, aad, ct, tag)` under SP 800-38D §7.2 to the committed plaintext. -/
 theorem aes128GcmPtDescriptor_sound_open_key (m n : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20) (hn : n ≤ 2 ^ 20)
     (pub w : TableAssignment) (iv aad ct tag : List Nat) (disc : List (Option Nat))
-    (hlen : (ghashInput aad ct).length = 16 * m) (hct : ct.length ≤ 16 * n)
+    (hlen : (ghashInput aad ct).length = 16 * m) (hct : ct.length ≤ 16 * n) (hdl : disc.length ≤ 16 * n)
     (hivb : ∀ b ∈ iv, b < 256) (hctb : ∀ b ∈ ct, b < 256) (htag : tag.length = 16)
     (htagb : ∀ b ∈ tag, b < 256) (hdb : ∀ b v, disc.getD b none = some v → v < 256)
     (hiv : IvEncoded pub iv) (hxb : XbEncoded m pub (ghashInput aad ct)) (htg : TagEncoded pub tag)
     (hciv : CtrIvEncoded n pub iv) (hcx : CtEncoded n pub ct) (hd : DiscEncoded n pub disc)
     (hsat : Sat (aes128GcmPtDescriptor m n) pub w) :
     aes128GcmOpen (keyOf m pub w) iv aad ct tag = some (ptOf m n pub w ct.length) := by
-  obtain ⟨ht, hp, -⟩ := aes128GcmPtDescriptor_sound_key m n hm1 hm hn pub w iv aad ct tag disc hlen hct
+  obtain ⟨ht, hp, -⟩ := aes128GcmPtDescriptor_sound_key m n hm1 hm hn pub w iv aad ct tag disc hlen hct hdl
     hivb hctb htag htagb hdb hiv hxb htg hciv hcx hd hsat
   simp [aes128GcmOpen, ht, hp]
 
 /-- The existential form: some key opens `(iv, aad, ct, tag)` to a plaintext whose disclosed bytes
-are the public ones. -/
+are the public ones, all inside the ciphertext. -/
 theorem aes128GcmPtDescriptor_sound (m n : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20) (hn : n ≤ 2 ^ 20)
     (pub w : TableAssignment) (iv aad ct tag : List Nat) (disc : List (Option Nat))
-    (hlen : (ghashInput aad ct).length = 16 * m) (hct : ct.length ≤ 16 * n)
+    (hlen : (ghashInput aad ct).length = 16 * m) (hct : ct.length ≤ 16 * n) (hdl : disc.length ≤ 16 * n)
     (hivb : ∀ b ∈ iv, b < 256) (hctb : ∀ b ∈ ct, b < 256) (htag : tag.length = 16)
     (htagb : ∀ b ∈ tag, b < 256) (hdb : ∀ b v, disc.getD b none = some v → v < 256)
     (hiv : IvEncoded pub iv) (hxb : XbEncoded m pub (ghashInput aad ct)) (htg : TagEncoded pub tag)
@@ -229,11 +245,11 @@ theorem aes128GcmPtDescriptor_sound (m n : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 
     (hsat : Sat (aes128GcmPtDescriptor m n) pub w) :
     ∃ key pt : List Nat, key.length = 16 ∧ (∀ b ∈ key, b < 256) ∧
       aes128GcmOpen key iv aad ct tag = some pt ∧
-      ∀ b v, disc.getD b none = some v → b < ct.length → pt.getD b 0 = v := by
-  obtain ⟨_, _, hdisc⟩ := aes128GcmPtDescriptor_sound_key m n hm1 hm hn pub w iv aad ct tag disc hlen hct
+      ∀ b v, disc.getD b none = some v → b < ct.length ∧ pt.getD b 0 = v := by
+  obtain ⟨_, _, hdisc⟩ := aes128GcmPtDescriptor_sound_key m n hm1 hm hn pub w iv aad ct tag disc hlen hct hdl
     hivb hctb htag htagb hdb hiv hxb htg hciv hcx hd hsat
   exact ⟨keyOf m pub w, ptOf m n pub w ct.length, keyOf_length m pub w, keyOf_lt m pub w,
-    aes128GcmPtDescriptor_sound_open_key m n hm1 hm hn pub w iv aad ct tag disc hlen hct hivb hctb htag
+    aes128GcmPtDescriptor_sound_open_key m n hm1 hm hn pub w iv aad ct tag disc hlen hct hdl hivb hctb htag
       htagb hdb hiv hxb htg hciv hcx hd hsat, hdisc⟩
 
 end Dsig.Emit.Aes128Gcm

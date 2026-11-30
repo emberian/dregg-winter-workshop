@@ -139,6 +139,8 @@ import Dsig.Emit.Aes128GcmPtDescriptor
 import Dsig.Emit.Aes128GcmPtSound
 import Dsig.Emit.Aes128GcmPtRows
 import Dsig.Emit.Aes128GcmPtGctr
+import Dsig.Emit.Aes128GcmPtTeeth
+import Dsig.Emit.Aes128GcmPtTeethLinks
 import Dsig.Emit.Aes128GcmBits
 import Dsig.Emit.Aes128GcmRows
 import Dsig.Emit.Aes128GcmSound

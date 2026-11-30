@@ -24,7 +24,7 @@
 //! Its statement is `(iv, aad, ct, tag, disclosure)`; key and plaintext stay private.
 //! `Dsig.Emit.Aes128Gcm.aes128GcmPtDescriptor_sound_key` concludes, for the key and plaintext read
 //! from the witness (`keyOf`, `ptOf`), the tag, `ptOf = gctr key iv ct`, and that every disclosed
-//! byte is that plaintext's byte.
+//! position is a position of `ct` whose plaintext byte is the disclosed one.
 //!
 //! This module only assigns columns by name; every relation between them is in the descriptor.
 
@@ -941,10 +941,10 @@ impl Aes128GcmPtCircuit {
 
 /// The disclosure of the bytes of `pt` at `positions`, as the statement carries it.
 pub fn disclose(pt: &[u8], positions: &[usize]) -> Result<Vec<Option<u8>>, Aes128GcmError> {
-    let len = positions.iter().map(|&p| p + 1).max().unwrap_or(0);
-    if len > pt.len() {
-        return Err(Aes128GcmError::DisclosureLength { disclosure: len, ciphertext: pt.len() });
+    if let Some(&p) = positions.iter().find(|&&p| p >= pt.len()) {
+        return Err(Aes128GcmError::DisclosureLength { disclosure: p.saturating_add(1), ciphertext: pt.len() });
     }
+    let len = positions.iter().map(|&p| p + 1).max().unwrap_or(0);
     let mut d = vec![None; len];
     for &p in positions {
         d[p] = Some(pt[p]);

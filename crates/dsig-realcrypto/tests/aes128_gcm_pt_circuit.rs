@@ -7,10 +7,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
-use dsig_field::Fp;
 use dsig_field::rng::XofRng;
+use dsig_field::{Fp, Transcript};
 use dsig_piop::ir::ColumnKind;
-use dsig_piop::{PiopDescriptor, Witness, ZkVerifyError};
+use dsig_piop::{PiopDescriptor, Witness, ZkVerifyError, verify_zk_closed};
 use dsig_realcrypto::aes128_gcm::{Aes128, Aes128Gcm};
 use dsig_realcrypto::aes128_gcm_circuit::*;
 use dsig_realcrypto::hex;
@@ -184,6 +184,10 @@ fn pt_layout_shapes() {
         Some(Aes128GcmError::CiphertextBlocks { circuit: 1, message: 2 })
     );
     assert_eq!(disclose(&[1, 2, 3], &[3]).err(), Some(Aes128GcmError::DisclosureLength { disclosure: 4, ciphertext: 3 }));
+    assert_eq!(
+        disclose(&[1, 2, 3], &[0, usize::MAX]).err(),
+        Some(Aes128GcmError::DisclosureLength { disclosure: usize::MAX, ciphertext: 3 })
+    );
 }
 
 #[test]
@@ -215,6 +219,23 @@ fn pt_layout_tooth_wrong_disclosed_byte() {
     let mut tr = f.honest();
     tr.disclosure[2] = Some(f.k.pt[2] ^ 1);
     assert_eq!(f.violations(&tr), (at(&[("c_dp2", 10)]), named(&[])));
+}
+
+/// A disclosure of byte 14 of the 13-byte message, with the plaintext bits the honest trace
+/// leaves there (`0`). `disclose` and `public_inputs` refuse it; it is set on the trace directly.
+fn disclose_absent_byte(tr: &mut Aes128GcmPtTrace) {
+    assert_eq!(tr.ct.len(), 13);
+    tr.disclosure = vec![None; 15];
+    tr.disclosure[14] = Some(tr.ctr[LAST_ROUND].pt[14]);
+}
+
+#[test]
+fn pt_layout_tooth_disclosed_byte_outside_the_ciphertext() {
+    // `c_dp14` holds (the disclosed value is the committed bits); only `c_dx14` on row 10 fails.
+    let f = Fixture::new(short13(), &[], 7);
+    let mut tr = f.honest();
+    disclose_absent_byte(&mut tr);
+    assert_eq!(f.violations(&tr), (at(&[("c_dx14", 10)]), named(&[])));
 }
 
 #[test]
@@ -330,4 +351,23 @@ fn pt_prove_tooth_round_key_table_not_the_key_schedule() {
     keys[5][0] ^= 1;
     let tr = f.c.trace_with(honest.tag, &keys, &f.k.iv, &f.k.ct, &f.disclosure, &[2]);
     assert_eq!(f.prove_then_verify(&tr), CHANNEL_BALANCE);
+}
+
+#[test]
+fn pt_prove_tooth_disclosed_byte_outside_the_ciphertext() {
+    // The statement API refuses the disclosure; the public columns the witness carries reach the
+    // closed verifier, which fails the `ctr` zerocheck (`c_dx14`).
+    let mut f = Fixture::new(short13(), &[], 18);
+    let mut tr = f.honest();
+    disclose_absent_byte(&mut tr);
+    let proof = f.c.prove_trace(&tr, &mut f.rng);
+    assert_eq!(
+        f.c.verify(&f.k.iv, &f.k.aad, &f.k.ct, &f.k.tag, &tr.disclosure, &proof),
+        Err(Aes128GcmError::DisclosureLength { disclosure: 15, ciphertext: 13 })
+    );
+    let public = f.c.witness(&tr).public_inputs();
+    assert_eq!(
+        verify_zk_closed(&public, &proof, &mut Transcript::new(PT_PROTOCOL)),
+        Err(ZkVerifyError::Zerocheck { table: CTR_TABLE.into() })
+    );
 }

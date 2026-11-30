@@ -11,7 +11,8 @@ the `ctr` table) with
 
 * `aes128GcmTag K iv aad ct = tag` (the tag check, unchanged),
 * `P = gctr K iv ct`: each plaintext block is the ciphertext block XOR `E_K(ctrBlock iv (c + 2))`,
-* for every byte position `b` the verifier discloses, `P[b]` is the disclosed byte.
+* every byte position `b` the verifier discloses is a position of the ciphertext, and `P[b]` is
+  the disclosed byte.
 
 Key and plaintext are private. Disclosure is selective: a public per-byte mask `dm` says which
 plaintext bytes are public and a public column `dp` carries them, so a zkTLS client can reveal a
@@ -49,8 +50,9 @@ of the old tables changes.
 * the round gates of `aes` on prefix `e` (`e_d`, `e_mc`, `e_fr`), the S-box pulls `sb_e0 ..
   sb_e15` into `csb`, the chain `ctr_chain` (round `r` reads the state round `r - 1` left), and
   `ctr_k` (row key = `rk` row `rr`);
-* on row `16 c + 10`: `c_ct_i`: `cm_i (cx_i - Σ_t 2^t (pt ⊕ eo)_(8 i + t)) = 0` and `c_dp_i`:
-  `dm_i (dp_i - Σ_t 2^t pt_(8 i + t)) = 0`.
+* on row `16 c + 10`: `c_ct_i`: `cm_i (cx_i - Σ_t 2^t (pt ⊕ eo)_(8 i + t)) = 0`, `c_dp_i`:
+  `dm_i (dp_i - Σ_t 2^t pt_(8 i + t)) = 0`, and `c_dx_i`: `dm_i (1 - cm_i) = 0` (only a byte of
+  the ciphertext is disclosed: the plaintext bits of absent bytes are free).
 
 Cost per ciphertext block: 16 rows of `ctr` of `5 · 128 + 16` committed columns and 16 S-box
 lookups per round row, linear in `n`. The bounds of `aes128GcmDescriptor` hold: packed values are
@@ -138,9 +140,14 @@ def ctrDpGate (i : Nat) : EmitPolyGate :=
   { name := s!"c_dp{i}", table := ctrT,
     expr := sel "fr" (.mul [.col (bitCol "dm" i), .sub (.col (bitCol "dp" i)) (packLE "pt" i)]) }
 
+/-- Only a byte that exists is disclosed. -/
+def ctrDxGate (i : Nat) : EmitPolyGate :=
+  { name := s!"c_dx{i}", table := ctrT,
+    expr := sel "fr" (.mul [.col (bitCol "dm" i), .sub (.const 1) (.col (bitCol "cm" i))]) }
+
 def ctrGates : List EmitPolyGate :=
   ctrBoolGates ++ (List.range 128).map ctrInitGate ++ ctrRoundGates ++
-  (List.range 16).map ctrCtGate ++ (List.range 16).map ctrDpGate
+  (List.range 16).map ctrCtGate ++ (List.range 16).map ctrDpGate ++ (List.range 16).map ctrDxGate
 
 /-! ## Pulls -/
 
