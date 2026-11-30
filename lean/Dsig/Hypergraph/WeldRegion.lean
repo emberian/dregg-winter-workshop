@@ -214,10 +214,11 @@ def maxBits : Nat := 59
 def mkLv (w bits : Nat) : Except String Lv :=
   if bits > maxBits then .error "word wire wider than 59 bits" else .ok ⟨w, some bits⟩
 
-/-- `Lower::width`. -/
+/-- `Lower::width`. The 59-bit refusal never fires on what the lowering builds (every width it
+assigns is at most 59); it is here so that soundness need not carry that as an invariant. -/
 def widthOf (x : Lv) : Except String Nat :=
   match x.bits with
-  | some b => .ok b
+  | some b => if b ≤ maxBits then .ok b else .error "word wire wider than 59 bits"
   | none => .error "an unbounded field value reached a word operation"
 
 /-- `Lower::split`: `x = q 2^k + r`. -/
@@ -365,19 +366,21 @@ def getL (ins : List Lv) (vals : List (List Lv)) : Port → Except String Lv
     | some l => .ok l
     | none => .error "port: node output out of range"
 
-/-- The `Gamma` merge of one output pair (`Lower::region`): the width is the max over both arms. -/
+/-- The width of a merged `Gamma` output: the max over both arms. -/
+def mergeBits : Option Nat → Option Nat → Option Nat
+  | some a, some b => some (max a b)
+  | _, _ => none
+
+/-- The `Gamma` merge of the output pairs (`Lower::region`); the same wire passes through. -/
 def mergeL (nz : Nat) : List Lv → List Lv → LSt → List Lv × LSt
   | t :: ts, e :: es, st =>
-    let bits := match t.bits, e.bits with
-      | some a, some b => some (max a b)
-      | _, _ => none
     if t.wire = e.wire then
-      let (rest, st) := mergeL nz ts es st
-      (⟨t.wire, bits⟩ :: rest, st)
+      let r := mergeL nz ts es st
+      (⟨t.wire, mergeBits t.bits e.bits⟩ :: r.1, r.2)
     else
-      let (o, st) := muxW nz t.wire e.wire st
-      let (rest, st) := mergeL nz ts es st
-      (⟨o, bits⟩ :: rest, st)
+      let m := muxW nz t.wire e.wire st
+      let r := mergeL nz ts es m.2
+      (⟨m.1, mergeBits t.bits e.bits⟩ :: r.1, r.2)
   | _, _, st => ([], st)
 
 /-- `nz`: the predicate itself when it is one bit, else `1 - [p = 0]`. -/
