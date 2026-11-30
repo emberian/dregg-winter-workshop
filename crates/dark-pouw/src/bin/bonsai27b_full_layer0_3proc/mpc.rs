@@ -145,8 +145,10 @@ pub struct Checks {
     /// Second-dealer comparison of every verified spline, and of every truncation under the old dual construction
     /// ([`Party::trunc_dual`]).
     pub dual: bool,
-    /// Bit check `b^2 = b` of the dealt mask bits of every bit-dealt truncation ([`vgates`], `Party::trunc_x`).
+    /// Bit check `b^2 = b` of the dealt mask bits of every bit-dealt truncation and spline ([`vgates`]).
     pub bits: bool,
+    /// Bit-dealt spline: the MAC-half check, the one-hot, support, point and payload zero tests ([`vgates`]).
+    pub bind: bool,
     /// Range check of every verified truncation's output (and hence its input precondition).
     pub range: bool,
     /// Freivalds check of the Mode B decrypted product against its authenticated input.
@@ -209,6 +211,11 @@ pub struct Party {
     pub trunc_dual: bool,
     /// Elements whose dealt mask bits were bit-checked.
     pub bit_checked: u64,
+    /// Splines use the old construction: two dealers and a tolerance check on the difference, whose abort can depend
+    /// on the input against each mask. Off (default, and not with `dealer_free`): one bit-dealt run, `Party::spline_x`.
+    pub spline_dual: bool,
+    /// Spline elements evaluated by the bit-dealt construction.
+    pub spline_bound: u64,
     tamper_fired: bool,
 }
 
@@ -230,7 +237,7 @@ impl Party {
             dk,
             sig: [Vec::new(), Vec::new(), Vec::new()],
             flushes: 0,
-            checks: Checks { mac: true, sacrifice: true, dual: true, bits: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true, digest_labels: true, pcg_verify: true },
+            checks: Checks { mac: true, sacrifice: true, dual: true, bits: true, bind: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true, digest_labels: true, pcg_verify: true },
             ggm: AesGgm::new(),
             one_hot_gates: 0,
             spline_gates: 0,
@@ -251,6 +258,8 @@ impl Party {
             hide_shift: None,
             trunc_dual: false,
             bit_checked: 0,
+            spline_dual: false,
+            spline_bound: 0,
         }
     }
 
