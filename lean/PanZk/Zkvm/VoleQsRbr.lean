@@ -1,4 +1,4 @@
-import PanZk.Zkvm.VoleQs
+import PanZk.Zkvm.ShaOrder
 
 /-! # `PanZk.Zkvm.VoleQsRbr` — the round-by-round errors of VOLE-in-the-head, from the parameters
 
@@ -22,6 +22,9 @@ each round's error from the parameters, as a count over the round's challenge sp
 
 `Params.ok` is the same three inequalities as Rust `Params::check` (`rbr_bits`).
 
+The row order of `shaCircuit` is `ShaOrder.shaCircuit_ordered`, so these theorems take no
+order hypothesis.
+
 **Named hypotheses, not proved here.**
 
 * The QROM envelope itself (FAEST v3 Theorem 10.46, `[CDHZ25]`): from per-round errors to a
@@ -39,7 +42,7 @@ each round's error from the parameters, as a count over the round's challenge sp
 
 namespace PanZk.Zkvm.VoleQsRbr
 
-open PanZk.Zkvm.XorAnd PanZk.Zkvm.Sha256XorAnd PanZk.Zkvm.VoleQs
+open PanZk.Zkvm.XorAnd PanZk.Zkvm.Sha256XorAnd PanZk.Zkvm.VoleQs PanZk.Zkvm.ShaOrder
 open Dsig.Emit.RealCrypto (sha256Compress)
 
 set_option autoImplicit false
@@ -171,7 +174,7 @@ claimed digest, and the batched defect is nonzero, then at most `2^(nΔ + w) / 2
 challenges pass the grinding and are accepted. -/
 theorem delta_round_sha256 (p : Params) (hp : p.ok = true) (emb : Nat → F)
     (hemb : ∀ a b, a < 2 ^ p.nΔ → b < 2 ^ p.nΔ → emb a = emb b → a = b)
-    (hord : Ordered shaCircuit.inputs shaCircuit.rows) (hin digest : Vector UInt32 8) (claims : List (Lin × Bool))
+    (hin digest : Vector UInt32 8) (claims : List (Lin × Bool))
     (hclaims : ∀ (i : Nat) (_ : i < 8) (j : Nat) (hj : j < 32),
       ((shaRun.val.getD i zeroW)[j], digest[i].toBitVec.getLsbD j) ∈ claims)
     (q0 : F → Nat → F) (v0 : Nat → F) (w0 : Nat → Bool) (qstar : F → F) (vstar ustar : F)
@@ -188,7 +191,7 @@ theorem delta_round_sha256 (p : Params) (hp : p.ok = true) (emb : Nat → F)
   intro x y z hxy hxz hyz ax ay az
   apply hbad
   simp only [decide_eq_true_eq] at ax ay az
-  exact voleqs_sha256 hord hin digest claims hclaims q0 v0 w0 qstar vstar ustar hfix hcorr hstar χ at' bt x y z
+  exact voleqs_sha256 shaCircuit_ordered hin digest claims hclaims q0 v0 w0 qstar vstar ustar hfix hcorr hstar χ at' bt x y z
     hxy hxz hyz (by simp only [List.mem_cons, List.not_mem_nil, or_false]; rintro Δ (rfl | rfl | rfl) <;> assumption)
     (Or.inr hd)
 
@@ -222,7 +225,7 @@ the claimed digest, some constraint `j` fails, fixed before `χ`; for every valu
 coordinates of `χ`, at most `|F| / 2^B` values of `χ j` cancel the batched defect. -/
 theorem chi_round_sha256 (p : Params) (hp : p.ok = true) (univ : List F) (hnd : univ.Nodup)
     (hcard : univ.length = 2 ^ p.fieldBits)
-    (hord : Ordered shaCircuit.inputs shaCircuit.rows) (hin digest : Vector UInt32 8) (claims : List (Lin × Bool))
+    (hin digest : Vector UInt32 8) (claims : List (Lin × Bool))
     (hclaims : ∀ (i : Nat) (_ : i < 8) (j : Nat) (hj : j < 32),
       ((shaRun.val.getD i zeroW)[j], digest[i].toBitVec.getLsbD j) ∈ claims)
     (q0 : F → Nat → F) (v0 : Nat → F) (w0 : Nat → Bool)
@@ -240,9 +243,9 @@ theorem chi_round_sha256 (p : Params) (hp : p.ok = true) (univ : List F) (hnd : 
       cases h : k.defect (bits shaCircuit.rows w0)
       · rfl
       · exact absurd ⟨k, hk, h⟩ hno
-    obtain ⟨hsat, hcl⟩ := sat_of_defects shaCircuit hord claims w0 hall
+    obtain ⟨hsat, hcl⟩ := sat_of_defects shaCircuit shaCircuit_ordered claims w0 hall
     exact hbad (sha256_of_sat hin digest claims hclaims _ hsat hcl
-      (fixed_bits hord hin q0 v0 w0 hfix hcorr 0 1 (by grind)))
+      (fixed_bits shaCircuit_ordered hin q0 v0 w0 hfix hcorr 0 1 (by grind)))
   obtain ⟨k, hk, hkf⟩ := hfail
   obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hk
   exact ⟨j, fun χ => chi_round p hp univ hnd hcard _ _ j hj hkf χ⟩

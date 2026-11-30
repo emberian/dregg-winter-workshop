@@ -36,7 +36,8 @@ the PRG, the hash family's universality, and the step from that line to bit-valu
   cancel the defects, gives an assignment satisfying every row and every claim.
 * `voleqs_sha256`: for `shaCircuit` with `H_in` fixed and the 256 output forms claimed equal to
   `digest`, the same gives `digest = sha256Compress hin m` for the block `m` the prover
-  committed (`blockOf` of the extracted assignment), by `sha256_xorand_sound`.
+  committed (`blockOf` of the extracted assignment), by `sha256_xorand_sound`. Its `hord` is
+  discharged by `ShaOrder.shaCircuit_ordered`, which the round theorems of `VoleQsRbr` use.
 
 Read with the probabilities of the protocol: the prover's messages up to `A~, B~` are fixed
 before `Δ`; if the extracted assignment fails a row or claim, then except with probability
