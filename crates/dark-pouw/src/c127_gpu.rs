@@ -376,7 +376,7 @@ impl<'r> GpuFhe<'r> {
         self.vk.api_version
     }
 
-    /// Replaces the device table buffer (the bit-exact gate's corrupted-twiddle tooth uploads a mutated copy).
+    /// Replaces the device table buffer (the bit-exact gate's corrupted-twiddle check uploads a mutated copy).
     pub fn set_tables(&mut self, t: &[u64]) -> Result<(), String> {
         assert_eq!(t.len(), self.ring.pr.len() * table_block(self.ring.n));
         self.vk.upload(&self.tab, as_bytes(t))
@@ -1514,7 +1514,7 @@ fn invmod(a: u64, m: u64) -> u64 {
 }
 
 
-/// Bit-exact comparison of every device phase against the CPU path, with mutation teeth.
+/// Bit-exact comparison of every device phase against the CPU path, with mutations each of which it must detect.
 pub mod gate {
     use super::*;
     use crate::c127_ctct_lora::{C127CtCt, LoraShape, RelinMode, RVecCt, TensorCt, T_PRIMES};
@@ -1530,7 +1530,7 @@ pub mod gate {
 
     /// One mutation: the gate must report a mismatch (`detected`) for the mutated input.
     #[derive(Clone, Debug)]
-    pub struct Tooth {
+    pub struct Mutation {
         pub name: String,
         pub mismatches: usize,
         pub detected: bool,
@@ -1539,12 +1539,12 @@ pub mod gate {
     #[derive(Default)]
     pub struct Report {
         pub checks: Vec<Check>,
-        pub teeth: Vec<Tooth>,
+        pub mutations: Vec<Mutation>,
     }
 
     impl Report {
         pub fn ok(&self) -> bool {
-            !self.checks.is_empty() && self.checks.iter().all(|c| c.mismatches == 0) && self.teeth.iter().all(|t| t.detected)
+            !self.checks.is_empty() && self.checks.iter().all(|c| c.mismatches == 0) && self.mutations.iter().all(|t| t.detected)
         }
 
         fn check(&mut self, name: impl Into<String>, gpu: &[u64], cpu: &[u64]) {
@@ -1553,8 +1553,8 @@ pub mod gate {
             self.checks.push(Check { name, len: cpu.len(), mismatches: diff(gpu, cpu) });
         }
 
-        fn tooth(&mut self, name: &str, mismatches: usize) {
-            self.teeth.push(Tooth { name: name.into(), mismatches, detected: mismatches > 0 });
+        fn mutation(&mut self, name: &str, mismatches: usize) {
+            self.mutations.push(Mutation { name: name.into(), mismatches, detected: mismatches > 0 });
         }
     }
 
@@ -1574,7 +1574,7 @@ pub mod gate {
     }
 
     /// Step 1: the RNS NTT / INTT and the slot transform on every prime, both layouts, against `FastNtt` and
-    /// `SlotConv`. Tooth: one corrupted forward twiddle in the device table.
+    /// `SlotConv`. Mutation it must detect: one corrupted forward twiddle in the device table.
     pub fn transforms(g: &mut GpuFhe, rep: &mut Report) -> Result<(), String> {
         let ring = g.ring;
         let n = ring.n;
@@ -1623,7 +1623,7 @@ pub mod gate {
             rep.check(format!("inv RVec prime {j}"), &g.download(&dv)?, &cpu);
             g.free(dv);
         }
-        // Tooth: flip one bit of one forward twiddle of prime 0 (stage `m = 2`, used by half of every line).
+        // Mutation: flip one bit of one forward twiddle of prime 0 (stage `m = 2`, used by half of every line).
         let good = tables(ring);
         let mut bad = good.clone();
         bad[TAB_TW + 2 * 2] ^= 1;
@@ -1633,7 +1633,7 @@ pub mod gate {
         let dv = g.upload(&cpu)?;
         g.ntt("ntt_rows", 0, &dv, false, false)?;
         pr.ntt_rows(&mut cpu, false);
-        rep.tooth("corrupted twiddle (prime 0, index 2, bit 0)", diff(&g.download(&dv)?, &cpu));
+        rep.mutation("corrupted twiddle (prime 0, index 2, bit 0)", diff(&g.download(&dv)?, &cpu));
         g.free(dv);
         g.set_tables(&good)
     }
@@ -1684,7 +1684,7 @@ pub mod gate {
     }
 
     /// Step 4: the stage tensors (`gather.comp`, `gemm.comp`) against `C127CtCt::tensor` and
-    /// `C127CtCt::tensor_rank`. Tooth: one tampered coefficient of an operand ciphertext.
+    /// `C127CtCt::tensor_rank`. Mutation it must detect: one tampered coefficient of an operand ciphertext.
     pub fn tensors(g: &mut GpuFhe, fx: &Fixture, rep: &mut Report) -> Result<(), String> {
         let saved = g.gemm_i8;
         let kernels: &[bool] = if g.has_int_dot() { &[false, true] } else { &[false] };
@@ -1724,7 +1724,7 @@ pub mod gate {
             }
         }
         free_all(g, c01.into_iter().chain(c23).flatten());
-        // Tooth: one coefficient of the right operand's `a` (prime 1) is off by one.
+        // Mutation: one coefficient of the right operand's `a` (prime 1) is off by one.
         let mut bad = fx.ct_a.a[1].clone();
         let pos = bad.len() / 2 + 3;
         bad[pos] = if bad[pos] == 0 { 1 } else { bad[pos] - 1 };
@@ -1736,7 +1736,7 @@ pub mod gate {
                 mism += diff(&g.download(&c[comp][j])?, &fx.tc.c[comp][j]);
             }
         }
-        rep.tooth(&format!("tampered operand coefficient (right a, prime 1, one point off by one){tag}"), mism);
+        rep.mutation(&format!("tampered operand coefficient (right a, prime 1, one point off by one){tag}"), mism);
         free_all(g, c.into_iter().flatten());
         g.free_rvec(dx);
         g.free_rvec(da);
@@ -1744,7 +1744,7 @@ pub mod gate {
     }
 
     /// `RelinMode::GaloisBsgs`: the orbit untwist, `relin_accumulate` and `relinearize` against the CPU on a real
-    /// tensor ciphertext. Tooth: one coefficient of one baby-step key off by one.
+    /// tensor ciphertext. Mutation it must detect: one coefficient of one baby-step key off by one.
     /// `relin_accumulate` with the key inner products fused into the digits' last NTT pass (`ks_ntt.comp`),
     /// alone and with the fused ModUp, against the CPU; that the fused form dispatches `ks_ip.comp` zero times
     /// and skips one column pass per converted digit; and a corrupted resident key word seen through it.
@@ -1812,7 +1812,7 @@ pub mod gate {
             }
         }
         rep.checks.push(Check { name: format!("corrupted-key run ({mode}) went through ks_ntt.comp"), len: 1, mismatches: expect(ran) });
-        rep.tooth(&format!("wrong resident key a word (k_XZ, digit 1, prime P, one word off by one) through ks_ntt ({mode})"), mism);
+        rep.mutation(&format!("wrong resident key a word (k_XZ, digit 1, prime P, one word off by one) through ks_ntt ({mode})"), mism);
         let [u0, u1] = u;
         free_all(g, u0.into_iter().chain(u1).chain(c2).chain(c3));
         g.free_keys(keys);
@@ -1854,7 +1854,7 @@ pub mod gate {
                 rep.check(format!("relinearize (GaloisBsgs) d{comp} prime {j}"), &g.download(&c[comp][j])?, &cpu_relin.d[comp][j]);
             }
         }
-        // Tooth: baby key 3, digit 1, prime 0, one coefficient of the b half off by one.
+        // Mutation: baby key 3, digit 1, prime 0, one coefficient of the b half off by one.
         let rl = ring.rlen();
         let host = &fhe.keys.galois.as_ref().unwrap().baby;
         let ki = 3.min(host.len() - 1);
@@ -1869,7 +1869,7 @@ pub mod gate {
                 mism += diff(&g.download(&u[comp][j])?, &cpu_acc[comp][j]);
             }
         }
-        rep.tooth("wrong baby-step orbit key (key 3, digit 1, prime 0, one coefficient off by one)", mism);
+        rep.mutation("wrong baby-step orbit key (key 3, digit 1, prime 0, one coefficient off by one)", mism);
         let [u0, u1] = u;
         free_all(g, u0.into_iter().chain(u1));
         free_all(g, c.into_iter().flatten());
@@ -1887,7 +1887,7 @@ pub mod gate {
 
     /// The whole `HybridR2` LoRA forward pass, stage by stage and end to end, against `C127CtCt`:
     /// `relinearize_extract_rank`, `trace_w_rvec`, `relin_switch_out`, and [`GpuFhe::lora_forward`] against the
-    /// CPU's downloadable output ciphertext. Tooth: one coefficient of one trace key off by one.
+    /// CPU's downloadable output ciphertext. Mutation it must detect: one coefficient of one trace key off by one.
     pub fn lora(g: &mut GpuFhe, fx: &Fixture, rep: &mut Report) -> Result<(), String> {
         let (fhe, t) = (&fx.fhe, fx.fhe.t());
         let keys = g.upload_keys(fhe, true)?;
@@ -1920,7 +1920,7 @@ pub mod gate {
             rep.check(format!("lora_forward output d{comp}, one batch"), &g.download(o)?, &cpu_out.d[comp]);
         }
         free_all(g, out);
-        // Tooth: one coefficient of the sigma^9 trace key's b half (digit 0, prime 1) is off by one.
+        // Mutation: one coefficient of the sigma^9 trace key's b half (digit 0, prime 1) is off by one.
         let kb = &fhe.keys.k_sigma[0].b[0][1];
         let mut bad = kb.clone();
         let pos = bad.len() / 2;
@@ -1931,7 +1931,7 @@ pub mod gate {
         for (comp, o) in out.iter().enumerate() {
             mism += diff(&g.download(o)?, &cpu_out.d[comp]);
         }
-        rep.tooth("wrong trace key (sigma^9, digit 0, prime 1, one coefficient off by one), seen at the output", mism);
+        rep.mutation("wrong trace key (sigma^9, digit 0, prime 1, one coefficient off by one), seen at the output", mism);
         free_all(g, out);
         g.free_rvec(dx);
         g.free_rvec(da);
@@ -1941,7 +1941,7 @@ pub mod gate {
     }
 
     /// Steps 2 and 3: seed expansion of the key `a` half, `ModUp`, the key inner product, `ModDown` and the
-    /// whole `HybridR2` relinearization on a real tensor ciphertext, each against its CPU function. Teeth: one
+    /// whole `HybridR2` relinearization on a real tensor ciphertext, each against its CPU function. Mutations it must detect: one
     /// wrong key coefficient, one tampered ciphertext coefficient.
     pub fn key_switch(g: &mut GpuFhe, fhe: &C127CtCt, tc: &TensorCt, rep: &mut Report) -> Result<(), String> {
         let ring = g.ring;
@@ -2013,7 +2013,7 @@ pub mod gate {
         let [u0, u1] = u;
         free_all(g, u0.into_iter().chain(u1));
         g.free_key(dk_res);
-        // Tooth: one coefficient of the key's b half is wrong on the device.
+        // Mutation: one coefficient of the key's b half is wrong on the device.
         let mut bad = k_z.b[1][0].clone();
         let pos = bad.len() / 2 + 1;
         bad[pos] = if bad[pos] == 0 { 1 } else { bad[pos] - 1 };
@@ -2026,7 +2026,7 @@ pub mod gate {
                 mism += diff(&g.download(&u[comp][j])?, &cpu_u[comp][j]);
             }
         }
-        rep.tooth("wrong key digit (s_Z key, digit 1, prime 0, one coefficient off by one)", mism);
+        rep.mutation("wrong key digit (s_Z key, digit 1, prime 0, one coefficient off by one)", mism);
         g.write(&dk_z.b[1][0], &k_z.b[1][0])?;
         g.free_digits(digits);
         // ModDown of the (correct) CPU accumulators.
@@ -2083,7 +2083,7 @@ pub mod gate {
             }
         }
         g.fuse = saved;
-        // Tooth: one inverse slot leaf coefficient of the special prime P off by one; the fused ModDown must differ.
+        // Mutation: one inverse slot leaf coefficient of the special prime P off by one; the fused ModDown must differ.
         {
             let good = tables(ring);
             let mut bad = good.clone();
@@ -2097,9 +2097,9 @@ pub mod gate {
             let down = g.mod_down(du, rv, fhe.t());
             g.fuse = saved;
             let down = down?;
-            // The tooth only means something if the fused kernels ran (the separate passes read the same leaf).
+            // The mutation check only means something if the fused kernels ran (the separate passes read the same leaf).
             let ran = g.prof.0.get("slot_conv").map_or(0, |e| e.1) > before;
-            rep.checks.push(Check { name: "fused ModDown tooth ran slot_conv.comp".into(), len: 1, mismatches: (!ran) as usize });
+            rep.checks.push(Check { name: "fused ModDown mutation run went through slot_conv.comp".into(), len: 1, mismatches: (!ran) as usize });
             let cpu = fhe.mod_down(u, rv, fhe.t());
             let mut mism = 0;
             for j in 0..L {
@@ -2107,7 +2107,7 @@ pub mod gate {
             }
             free_all(g, down);
             g.set_tables(&good)?;
-            rep.tooth("corrupted inverse slot leaf of P (one Montgomery coefficient off by one), fused ModDown", mism);
+            rep.mutation("corrupted inverse slot leaf of P (one Montgomery coefficient off by one), fused ModDown", mism);
         }
 
         // Whole relinearization.
@@ -2130,7 +2130,7 @@ pub mod gate {
                 rep.check(format!("relinearize d{comp} prime {j}"), &g.download(&c[comp][j])?, &cpu_relin.d[comp][j]);
             }
         }
-        // Tooth: one tampered coefficient of c_3 (evaluation domain, prime 1).
+        // Mutation: one tampered coefficient of c_3 (evaluation domain, prime 1).
         let mut bad = tc.c[3][1].clone();
         let pos = bad.len() / 3;
         bad[pos] = if bad[pos] == 0 { 1 } else { bad[pos] - 1 };
@@ -2146,7 +2146,7 @@ pub mod gate {
                 mism += diff(&g.download(&c[comp][j])?, &cpu_relin.d[comp][j]);
             }
         }
-        rep.tooth("tampered ciphertext coefficient (c_3, prime 1, one point off by one)", mism);
+        rep.mutation("tampered ciphertext coefficient (c_3, prime 1, one point off by one)", mism);
         free_all(g, c.into_iter().flatten());
         g.free_key(dk_z);
         g.free_key(dk_xz);
