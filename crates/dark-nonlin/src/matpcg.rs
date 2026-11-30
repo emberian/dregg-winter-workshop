@@ -91,6 +91,24 @@ impl Params {
             Some((ej, _)) => (ej, self.e - ej),
         }
     }
+    /// Parameters of the left sample's own subgroup (its free slot bits as the whole slot group).
+    pub fn left_compact(&self) -> Params {
+        Params::independent(self.m, self.left_free().1, self.c, self.t)
+    }
+    /// Full index -> index in the left subgroup (drops the column-block bits, which are zero there).
+    pub fn to_left_compact(&self, g: usize) -> usize {
+        let (lo, _) = self.left_free();
+        ((g >> (2 * self.m + lo)) << (2 * self.m)) | (g & ((1 << (2 * self.m)) - 1))
+    }
+    fn to_left_compact_dense(&self, v: &[u64]) -> Vec<u64> {
+        let (lo, len) = self.left_free();
+        let mut out = vec![0u64; 1 << (2 * self.m + len)];
+        for (c, o) in out.iter_mut().enumerate() {
+            let g = ((c >> (2 * self.m)) << (lo + 2 * self.m)) | (c & ((1 << (2 * self.m)) - 1));
+            *o = v[g];
+        }
+        out
+    }
     /// Free slot bits of the right sample.
     pub fn right_free(&self) -> (usize, usize) {
         match self.split {
@@ -613,6 +631,8 @@ pub struct Public {
     pub p: Params,
     pub a_left: Vec<Vec<u64>>,
     pub a_right: Vec<Vec<u64>>,
+    /// `Psi` of the left `a_b` over the left subgroup alone ([`Params::left_compact`]): one matrix per `(r, i)`.
+    pub a_left_compact: Vec<Vec<u64>>,
     pub layout: Layout,
 }
 
@@ -620,10 +640,16 @@ impl Public {
     pub fn new(p: Params, seed: [u8; 16]) -> Self {
         p.validate().expect("matpcg params");
         let mut prg = CtrPrg::new(&seed);
-        let a_left = (1..p.c).map(|_| psi(&p, &uniform_in(&p, p.left_free(), &mut prg))).collect();
+        let pc = p.left_compact();
+        let (mut a_left, mut a_left_compact) = (Vec::new(), Vec::new());
+        for _ in 1..p.c {
+            let u = uniform_in(&p, p.left_free(), &mut prg);
+            a_left_compact.push(psi(&pc, &p.to_left_compact_dense(&u)));
+            a_left.push(psi(&p, &u));
+        }
         let a_right = (1..p.c).map(|_| psi(&p, &uniform_in(&p, p.right_free(), &mut prg))).collect();
         let layout = Layout::new(&p, prg.block() as u64);
-        Self { p, a_left, a_right, layout }
+        Self { p, a_left, a_right, a_left_compact, layout }
     }
     fn al(&self, b: usize) -> Option<&[u64]> {
         if b == 0 { None } else { Some(&self.a_left[b - 1]) }
@@ -799,6 +825,106 @@ pub fn expand(pb: &Public, key: &PartyKey, times: &mut ExpandTimes) -> TripleSha
     TripleShares { a, b, c }
 }
 
+/// `out[l] += x[l] y[l]` for `x[l]` with `rows` rows and `y[l]` square (`n x n`); lazy reduction as in
+/// [`batch_mm_acc`]. `x_of(l)` and `y_of(l)` give each slot's operands.
+pub fn rows_mm_acc<'a>(rows: usize, n: usize, slots: usize, x_of: impl Fn(usize) -> &'a [u64], y_of: impl Fn(usize) -> &'a [u64], out: &mut [u64]) {
+    let mut acc = vec![0u128; n];
+    for l in 0..slots {
+        let (xm, ym) = (x_of(l), y_of(l));
+        let om = &mut out[l * rows * n..(l + 1) * rows * n];
+        for r in 0..rows {
+            let orow = &mut om[r * n..(r + 1) * n];
+            let mut k0 = 0;
+            while k0 < n {
+                let k1 = (k0 + 32).min(n);
+                acc.iter_mut().for_each(|a| *a = 0);
+                for k in k0..k1 {
+                    let xv = xm[r * n + k] as u128;
+                    let yr = &ym[k * n..(k + 1) * n];
+                    for s in 0..n {
+                        acc[s] += xv * yr[s] as u128;
+                    }
+                }
+                for s in 0..n {
+                    orow[s] = fp61_add(orow[s], fp61_reduce128(acc[s]));
+                }
+                k0 = k1;
+            }
+        }
+    }
+}
+
+/// One party's correlation in the weight layout, restricted to the first `rows` rows of every slot (the
+/// token rows of a batch): `a[(r, i)]` is `rows x n`, `c[(r, i, j)]` is `rows x n`, slot-major.
+pub struct WeightTriples {
+    pub rows: usize,
+    pub a: Vec<u64>,
+    pub c: Vec<u64>,
+}
+
+/// Expansion in the weight layout. `b_p` is this party's `Psi(x_R)` ([`right_value`]), computed once per weight.
+/// `A_p` is formed in the left subgroup alone, and every dense product is taken over the `rows` live rows:
+/// `R C = sum_g (sum_b (R a_b) Psi(S_bg)) a'_g + (R A_p) B_p`, which is `c^2` products of `rows x n` by `n x n`.
+pub fn expand_weights(pb: &Public, key: &PartyKey, b_p: &[u64], rows: usize, times: &mut ExpandTimes) -> WeightTriples {
+    let p = &pb.p;
+    assert!(p.split.is_some() && rows <= p.n());
+    let (n, nn) = (p.n(), p.n() * p.n());
+    let pc = p.left_compact();
+    let ej = p.split.unwrap().0;
+    let lslot = |l: usize| l >> ej; // full slot -> left compact slot
+    let g = AesGgm::new();
+    let now = std::time::Instant::now;
+    let t0 = now();
+    // A_p over the left subgroup.
+    let to_c = |e: &Sparse| Sparse(e.0.iter().map(|&(x, v)| (p.to_left_compact(x), v)).collect());
+    let mut a_c = psi(&pc, &sparse_dense_vec(&pc, &to_c(&key.e_left[0])));
+    for b in 1..p.c {
+        dense_times_sparse(&pc, &pb.a_left_compact[b - 1], &to_c(&key.e_left[b]), &mut a_c);
+    }
+    let ra: Vec<u64> = (0..pc.big_n()).flat_map(|l| a_c[l * nn..l * nn + rows * n].to_vec()).collect();
+    // Row-restricted left multipliers R a_b.
+    let ral: Vec<Vec<u64>> = pb.a_left_compact.iter().map(|al| (0..pc.big_n()).flat_map(|l| al[l * nn..l * nn + rows * n].to_vec()).collect()).collect();
+    times.sparse_dense += t0.elapsed().as_secs_f64();
+    let slots = p.big_n();
+    let rn = rows * n;
+    let mut u: Vec<Vec<u64>> = (0..p.c).map(|_| vec![0u64; slots * rn]).collect();
+    let mut es = EvalScratch::new();
+    let mut sum = vec![0u64; p.len()];
+    for bi in 0..p.c {
+        for gi in 0..p.c {
+            let t0 = now();
+            sum.iter_mut().for_each(|v| *v = 0);
+            for o in &key.oriented {
+                spfss_eval_add(&g, &pb.layout, &o.products[bi][gi], &mut sum, &mut es);
+            }
+            times.spfss += t0.elapsed().as_secs_f64();
+            let t0 = now();
+            let ps = psi(p, &sum);
+            times.psi += t0.elapsed().as_secs_f64();
+            let t0 = now();
+            if bi == 0 {
+                for l in 0..slots {
+                    let (dst, src) = (&mut u[gi][l * rn..(l + 1) * rn], &ps[l * nn..l * nn + rn]);
+                    dst.iter_mut().zip(src).for_each(|(d, s)| *d = fp61_add(*d, *s));
+                }
+            } else {
+                let x = &ral[bi - 1];
+                rows_mm_acc(rows, n, slots, |l| &x[lslot(l) * rn..(lslot(l) + 1) * rn], |l| &ps[l * nn..(l + 1) * nn], &mut u[gi]);
+            }
+            times.matmul += t0.elapsed().as_secs_f64();
+        }
+    }
+    let t0 = now();
+    let mut c = std::mem::take(&mut u[0]);
+    for gi in 1..p.c {
+        let (ug, ar) = (&u[gi], &pb.a_right[gi - 1]);
+        rows_mm_acc(rows, n, slots, |l| &ug[l * rn..(l + 1) * rn], |l| &ar[l * nn..(l + 1) * nn], &mut c);
+    }
+    rows_mm_acc(rows, n, slots, |l| &ra[lslot(l) * rn..(lslot(l) + 1) * rn], |l| &b_p[l * nn..(l + 1) * nn], &mut c);
+    times.matmul += t0.elapsed().as_secs_f64();
+    WeightTriples { rows, a: ra, c }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -950,5 +1076,26 @@ mod tests {
         }
         assert_eq!(bs[0], bs[1], "the weight mask must not change between seeds");
         assert_ne!(as_[0], as_[1]);
+    }
+
+    #[test]
+    fn row_restricted_weight_expansion_equals_generic_expansion() {
+        for (p, rows) in [(Params::weights(2, 2, 1, 1, 2, 4), 3), (Params::weights(3, 1, 2, 0, 3, 8), 8), (Params::weights(3, 2, 1, 0, 2, 8), 5)] {
+            let pb = Public::new(p, [4; 16]);
+            let right = sample_right(&p, [5; 16]);
+            let keys = gen3_with_right(&pb, &right, [6; 16]).unwrap();
+            let (n, nn) = (p.n(), p.n() * p.n());
+            let ej = p.split.unwrap().0;
+            for k in &keys {
+                let mut tm = ExpandTimes::default();
+                let full = expand(&pb, k, &mut tm);
+                let w = expand_weights(&pb, k, &right_value(&pb, &k.e_right), rows, &mut tm);
+                for l in 0..p.big_n() {
+                    assert_eq!(&w.c[l * rows * n..(l + 1) * rows * n], &full.c[l * nn..l * nn + rows * n], "C rows, slot {l}, {p:?}");
+                    let lc = l >> ej;
+                    assert_eq!(&w.a[lc * rows * n..(lc + 1) * rows * n], &full.a[l * nn..l * nn + rows * n], "A rows, slot {l}");
+                }
+            }
+        }
     }
 }
