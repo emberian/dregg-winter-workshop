@@ -74,8 +74,13 @@ def parseLinearSpec (text : String) : Except String LinearCircuit := do
 #guard (parseLinearSpec "linear v1\nwidth 1\nvars 0\nslots 0 1 1\nlogs 1 1 1 1\nrule\ncons 1\ncons 2\nprod 2\n").toOption.isNone
 -- a table too large
 #guard (parseLinearSpec "linear v1\nwidth 1\nvars 0\nslots 0 1 1\nlogs 25 1 1 1\nrule\ncons 1\nprod 2\n").toOption.isNone
--- not canonical (extra space)
+-- an extra space (refused by the parser)
 #guard (parseLinearSpec "linear v1\nwidth 1\nvars 0\nslots 0 1 1\nlogs 1 1 1 1\nrule\ncons  1\nprod 2\n").toOption.isNone
+-- a leading zero: parses to relation 1, but the text is not `linearManifest` of the circuit
+#guard (parseLinearSpec "linear v1\nwidth 1\nvars 0\nslots 0 1 1\nlogs 1 1 1 1\nrule\ncons 01\nprod 2\n").toOption.isNone
+#guard (match parseLinearSpec "linear v1\nwidth 1\nvars 0\nslots 0 1 1\nlogs 1 1 1 1\nrule\ncons 01\nprod 2\n" with
+  | .error e => e == "the spec is not in canonical form"
+  | .ok _ => false)
 -- accepted
 #guard (parseLinearSpec "linear v1\nwidth 1\nvars 0\nslots 0 1 1\nlogs 1 1 1 1\nrule\ncons 1\nprod 2\n").toOption.isSome
 

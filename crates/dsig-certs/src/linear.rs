@@ -20,6 +20,8 @@ use crate::pinned::load_user;
 use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
+use dsig_piop::dcbor::{self, Cbor};
+use std::collections::{HashMap, HashSet};
 use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 
 pub const PROTOCOL: &[u8] = b"dsig-certs/linear";
@@ -77,21 +79,25 @@ impl LinearProgram {
         if lines.next() != Some("linear v1") {
             return Err("not a linear v1 manifest".into());
         }
-        let mut field = |name: &str| -> Result<Vec<String>, String> {
+        let mut field = |name: &str, n: usize| -> Result<Vec<String>, String> {
             let l = lines.next().ok_or_else(|| format!("missing {name}"))?;
-            let mut w = l.split_whitespace();
+            let mut w = l.split(' ');
             if w.next() != Some(name) {
                 return Err(format!("expected {name}"));
             }
-            Ok(w.map(String::from).collect())
+            let v: Vec<String> = w.map(String::from).collect();
+            if v.len() != n {
+                return Err(format!("{name} takes {n} numbers"));
+            }
+            Ok(v)
         };
-        let width: usize = num(field("width")?.first().map(String::as_str), "width")?;
-        let vars: usize = num(field("vars")?.first().map(String::as_str), "vars")?;
-        let s = field("slots")?;
+        let width: usize = num(field("width", 1)?.first().map(String::as_str), "width")?;
+        let vars: usize = num(field("vars", 1)?.first().map(String::as_str), "vars")?;
+        let s = field("slots", 3)?;
         let g = |v: &Vec<String>, i: usize, what: &str| num::<u64>(v.get(i).map(String::as_str), what);
         let (pers_slots, cons_slots, prod_slots) =
             (g(&s, 0, "slots")? as usize, g(&s, 1, "slots")? as usize, g(&s, 2, "slots")? as usize);
-        let l = field("logs")?;
+        let l = field("logs", 4)?;
         let (log_steps, log_io, log_edb, log_range) =
             (g(&l, 0, "logs")? as u32, g(&l, 1, "logs")? as u32, g(&l, 2, "logs")? as u32, g(&l, 3, "logs")? as u32);
         let mut rules: Vec<LRule> = Vec::new();
@@ -118,8 +124,9 @@ impl LinearProgram {
         Ok(p)
     }
 
-    /// `LinearCircuit.wf`.
-    fn check(&self) -> Result<(), String> {
+    /// `LinearCircuit.wf`. [`Self::from_manifest`] checks it; every function taking a program
+    /// checks it again, since the fields are public.
+    pub fn check(&self) -> Result<(), String> {
         let logs = [self.log_steps, self.log_io, self.log_edb, self.log_range];
         if logs.iter().any(|&l| !(1..=24).contains(&l)) {
             return Err("table sizes out of range".into());
@@ -183,10 +190,24 @@ pub struct Row {
 /// fact in order, the birth of the token it takes.
 pub fn replay(p: &LinearProgram, edb: &[Fact], init: &[Fact], fin: &[Fact], firings: &[Firing])
     -> Result<(Vec<Row>, Vec<u64>), String> {
+    p.check()?;
     if firings.len() > 1 << p.log_steps {
         return Err(format!("{} steps, the circuit has {}", firings.len(), 1u64 << p.log_steps));
     }
-    let mut live: Vec<(Fact, u64)> = init.iter().map(|f| (f.clone(), 0)).collect();
+    fn take(live: &mut HashMap<Fact, Vec<u64>>, g: &Fact) -> Option<u64> {
+        let v = live.get_mut(g)?;
+        let b = v.pop();
+        if v.is_empty() {
+            live.remove(g);
+        }
+        b
+    }
+    let edb: HashSet<&Fact> = edb.iter().collect();
+    // live tokens: fact -> births of its live copies
+    let mut live: HashMap<Fact, Vec<u64>> = HashMap::new();
+    for f in init {
+        live.entry(f.clone()).or_default().push(0);
+    }
     let mut rows = Vec::new();
     for (t, f) in firings.iter().enumerate() {
         let r = p.rules.get(f.rule).ok_or("no such rule")?;
@@ -202,27 +223,27 @@ pub fn replay(p: &LinearProgram, edb: &[Fact], init: &[Fact], fin: &[Fact], firi
         let mut births = Vec::new();
         for a in &r.cons {
             let g = p.ground(a, &f.env);
-            let i = live.iter().position(|(h, _)| h == &g).ok_or_else(|| format!("step {t}: no live {g:?} to consume"))?;
-            births.push(live.swap_remove(i).1);
+            births.push(take(&mut live, &g).ok_or_else(|| format!("step {t}: no live {g:?} to consume"))?);
         }
         for a in &r.prod {
-            live.push((p.ground(a, &f.env), t as u64 + 1));
+            live.entry(p.ground(a, &f.env)).or_default().push(t as u64 + 1);
         }
         rows.push(Row { firing: f.clone(), births });
     }
     let mut fin_births = Vec::new();
     for g in fin {
-        let i = live.iter().position(|(h, _)| h == g).ok_or_else(|| format!("the run does not end with {g:?}"))?;
-        fin_births.push(live.swap_remove(i).1);
+        fin_births.push(take(&mut live, g).ok_or_else(|| format!("the run does not end with {g:?}"))?);
     }
-    if !live.is_empty() {
-        return Err(format!("the run ends with {} facts the final state does not list", live.len()));
+    let left: usize = live.values().map(Vec::len).sum();
+    if left > 0 {
+        return Err(format!("the run ends with {left} facts the final state does not list"));
     }
     Ok((rows, fin_births))
 }
 
 /// The public columns: they depend only on the EDB, the initial and the final facts (in order).
 pub fn public_columns(p: &LinearProgram, edb: &[Fact], init: &[Fact], fin: &[Fact]) -> Result<Columns, String> {
+    p.check()?;
     let w = p.width;
     let io = 1usize << p.log_io;
     let ne = 1usize << p.log_edb;
@@ -253,6 +274,7 @@ pub fn public_columns(p: &LinearProgram, edb: &[Fact], init: &[Fact], fin: &[Fac
 /// The committed columns of `rows` (steps in order, then idle rows) and the final births. Lays
 /// out whatever it is given: [`replay`] is what makes the rows a run.
 pub fn assemble(p: &LinearProgram, edb: &[Fact], rows: &[Row], fin_births: &[u64]) -> Result<Columns, String> {
+    p.check()?;
     let w = p.width;
     let t_rows = 1usize << p.log_steps;
     let io = 1usize << p.log_io;
@@ -327,6 +349,247 @@ pub fn assemble(p: &LinearProgram, edb: &[Fact], rows: &[Row], fin_births: &[u64
     Ok(out)
 }
 
+// ---- the descriptor, recompiled from the manifest ----
+
+fn txt(s: &str) -> Cbor {
+    Cbor::Text(s.as_bytes().to_vec())
+}
+
+fn map(kvs: Vec<(&str, Cbor)>) -> Cbor {
+    Cbor::Map(kvs.into_iter().map(|(k, v)| (txt(k), v)).collect())
+}
+
+fn col(n: &str) -> Cbor {
+    Cbor::Array(vec![txt("col"), txt(n)])
+}
+
+fn cnst(c: u64) -> Cbor {
+    Cbor::Array(vec![txt("const"), Cbor::Uint(c)])
+}
+
+fn op(name: &str, xs: Vec<Cbor>) -> Cbor {
+    let mut v = vec![txt(name)];
+    v.extend(xs);
+    Cbor::Array(v)
+}
+
+fn sub(a: Cbor, b: Cbor) -> Cbor {
+    op("sub", vec![a, b])
+}
+
+/// `Dsig.Emit.Datalog.sumE`.
+fn sum_e(mut xs: Vec<Cbor>) -> Cbor {
+    match xs.len() {
+        0 => cnst(0),
+        1 => xs.remove(0),
+        _ => op("add", xs),
+    }
+}
+
+fn gate(name: &str, table: &str, expr: Cbor) -> Cbor {
+    map(vec![("expr", expr), ("name", txt(name)), ("table", txt(table))])
+}
+
+fn bool_gate(name: &str, table: &str, c: &str) -> Cbor {
+    gate(name, table, op("mul", vec![col(c), sub(cnst(1), col(c))]))
+}
+
+/// `guarded`: `sel · e = 0` on the step table.
+fn guarded(name: &str, sel: &str, e: Cbor) -> Cbor {
+    gate(name, "step", op("mul", vec![col(sel), e]))
+}
+
+fn column(kind: &str, name: &str) -> Cbor {
+    match kind {
+        "index" => map(vec![("kind", txt("preprocessed")), ("name", txt(name)), ("values", txt("index"))]),
+        k => map(vec![("kind", txt(k)), ("name", txt(name))]),
+    }
+}
+
+fn table(name: &str, log_rows: u32, columns: Vec<Cbor>) -> Cbor {
+    map(vec![("name", txt(name)), ("columns", Cbor::Array(columns)), ("log_rows", Cbor::Uint(log_rows as u64))])
+}
+
+/// `tup rel arg w last`.
+fn tup(rel: &str, arg: &dyn Fn(usize) -> String, w: usize, last: Vec<Cbor>) -> Vec<Cbor> {
+    let mut v = vec![col(rel)];
+    v.extend((0..w).map(|j| col(&arg(j))));
+    v.extend(last);
+    v
+}
+
+fn term_expr(t: Term) -> Cbor {
+    match t {
+        Term::Const(c) => cnst(c),
+        Term::Var(v) => col(&format!("x{v}")),
+    }
+}
+
+fn canon(c: Cbor) -> Cbor {
+    match c {
+        Cbor::Array(xs) => Cbor::Array(xs.into_iter().map(canon).collect()),
+        Cbor::Map(kvs) => {
+            let mut pairs: Vec<(Vec<u8>, Cbor, Cbor)> = kvs
+                .into_iter()
+                .map(|(k, v)| {
+                    let k = canon(k);
+                    let mut kb = Vec::new();
+                    dcbor::encode(&k, &mut kb);
+                    (kb, k, canon(v))
+                })
+                .collect();
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            Cbor::Map(pairs.into_iter().map(|(_, k, v)| (k, v)).collect())
+        }
+        other => other,
+    }
+}
+
+/// `Dsig.Horn.Linear.compileLinearDescriptor`, rebuilt from the manifest: canonical dCBOR bytes
+/// and the descriptor pin (`TurboSHAKE256`, domain `0x21`). [`LinearCircuit::load`] requires the
+/// loaded descriptor's pin to be this one, so the program the manifest states is the program the
+/// descriptor checks.
+pub fn compile_descriptor(p: &LinearProgram) -> Result<(Vec<u8>, [u8; 32]), String> {
+    p.check()?;
+    let w = p.width;
+    let nr = p.rules.len();
+    let cc = |f: &dyn Fn(usize) -> String, n: usize| (0..n).map(|j| column("committed", &f(j))).collect::<Vec<_>>();
+    let pc = |f: &dyn Fn(usize) -> String, n: usize| (0..n).map(|j| column("public", &f(j))).collect::<Vec<_>>();
+    let mut step = vec![column("index", "t")];
+    step.extend(cc(&|i| format!("r{i}"), nr));
+    step.extend(cc(&|v| format!("x{v}"), p.vars));
+    for k in 0..p.pers_slots {
+        step.extend([column("committed", &format!("e{k}")), column("committed", &format!("er{k}"))]);
+        step.extend(cc(&|j| format!("ea{k}_{j}"), w));
+    }
+    for k in 0..p.cons_slots {
+        step.extend([column("committed", &format!("c{k}")), column("committed", &format!("cr{k}")), column("committed", &format!("cq{k}"))]);
+        step.extend(cc(&|j| format!("ca{k}_{j}"), w));
+    }
+    for k in 0..p.prod_slots {
+        step.extend([column("committed", &format!("p{k}")), column("committed", &format!("pr{k}"))]);
+        step.extend(cc(&|j| format!("pa{k}_{j}"), w));
+    }
+    let mut init = vec![column("public", "iv"), column("public", "irel")];
+    init.extend(pc(&|j| format!("ia{j}"), w));
+    let mut fin = vec![column("public", "fv"), column("public", "frel")];
+    fin.extend(pc(&|j| format!("fa{j}"), w));
+    fin.push(column("committed", "q"));
+    let mut edb = vec![column("public", "dv"), column("public", "drel")];
+    edb.extend(pc(&|j| format!("da{j}"), w));
+    edb.extend(cc(&|k| format!("m{k}"), p.pers_slots));
+    let mut rng = vec![column("index", "v")];
+    rng.extend(cc(&|k| format!("n{k}"), p.cons_slots));
+    let tables = vec![
+        table("step", p.log_steps, step),
+        table("init", p.log_io, init),
+        table("final", p.log_io, fin),
+        table("edb", p.log_edb, edb),
+        table("rng", p.log_range, rng),
+    ];
+
+    let fams: [(&str, fn(&LRule) -> &Vec<Atom>, usize, &str, &str); 3] = [
+        ("e", |r| &r.pers, p.pers_slots, "er", "ea"),
+        ("c", |r| &r.cons, p.cons_slots, "cr", "ca"),
+        ("p", |r| &r.prod, p.prod_slots, "pr", "pa"),
+    ];
+    let mut gates = Vec::new();
+    gates.extend((0..nr).map(|i| bool_gate(&format!("bool_r{i}"), "step", &format!("r{i}"))));
+    for (f, _, n, _, _) in fams {
+        gates.extend((0..n).map(|k| bool_gate(&format!("bool_{f}{k}"), "step", &format!("{f}{k}"))));
+    }
+    gates.push(bool_gate("bool_iv", "init", "iv"));
+    gates.push(bool_gate("bool_fv", "final", "fv"));
+    gates.push(bool_gate("bool_dv", "edb", "dv"));
+    let sel_sum = || sum_e((0..nr).map(|i| col(&format!("r{i}"))).collect());
+    for (f, _, n, _, _) in fams {
+        for k in 0..n {
+            gates.push(gate(&format!("idle_{f}{k}"), "step", op("mul", vec![sub(cnst(1), sel_sum()), col(&format!("{f}{k}"))])));
+        }
+    }
+    for (i, r) in p.rules.iter().enumerate() {
+        for (f, pick, n, _, _) in fams {
+            for k in 0..n {
+                let used = (k < pick(r).len()) as u64;
+                gates.push(guarded(&format!("g{i}_{f}{k}"), &format!("r{i}"), sub(col(&format!("{f}{k}")), cnst(used))));
+            }
+        }
+    }
+    for (i, r) in p.rules.iter().enumerate() {
+        for (f, pick, _, rel, arg) in fams {
+            for (k, a) in pick(r).iter().enumerate() {
+                let sel = format!("r{i}");
+                gates.push(guarded(&format!("g{i}_{f}{k}r"), &sel, sub(col(&format!("{rel}{k}")), cnst(a.rel))));
+                for j in 0..w {
+                    let t = a.args.get(j).copied().unwrap_or(Term::Const(0));
+                    gates.push(guarded(&format!("g{i}_{f}{k}a{j}"), &sel, sub(col(&format!("{arg}{k}_{j}")), term_expr(t))));
+                }
+            }
+        }
+    }
+
+    let pulls = (0..p.pers_slots)
+        .map(|k| {
+            let mut st = vec![cnst(1)];
+            st.extend(tup(&format!("er{k}"), &|j| format!("ea{k}_{j}"), w, vec![]));
+            let mut tt = vec![col("dv")];
+            tt.extend(tup("drel", &|j| format!("da{j}"), w, vec![]));
+            map(vec![
+                ("name", txt(&format!("pers{k}"))),
+                ("source", txt("step")),
+                ("target", txt("edb")),
+                ("selector", col(&format!("e{k}"))),
+                ("multiplicity", txt(&format!("m{k}"))),
+                ("source_tuple", Cbor::Array(st)),
+                ("target_tuple", Cbor::Array(tt)),
+            ])
+        })
+        .collect();
+    let term = |opn: &str, tbl: &str, mult: Cbor, tuple: Vec<Cbor>| {
+        map(vec![("op", txt(opn)), ("table", txt(tbl)), ("tuple", Cbor::Array(tuple)), ("multiplicity", mult)])
+    };
+    let birth = || op("add", vec![col("t"), cnst(1)]);
+    let mut terms = vec![term("push", "init", col("iv"), tup("irel", &|j| format!("ia{j}"), w, vec![cnst(0)]))];
+    for k in 0..p.prod_slots {
+        terms.push(term("push", "step", col(&format!("p{k}")), tup(&format!("pr{k}"), &|j| format!("pa{k}_{j}"), w, vec![birth()])));
+    }
+    for k in 0..p.cons_slots {
+        terms.push(term("pop", "step", col(&format!("c{k}")), tup(&format!("cr{k}"), &|j| format!("ca{k}_{j}"), w, vec![col(&format!("cq{k}"))])));
+    }
+    terms.push(term("pop", "final", col("fv"), tup("frel", &|j| format!("fa{j}"), w, vec![col("q")])));
+    let bus = map(vec![("name", txt("lin")), ("terms", Cbor::Array(terms))]);
+    let bounds = (0..p.cons_slots)
+        .map(|k| {
+            map(vec![
+                ("name", txt(&format!("born{k}"))),
+                ("lower", col(&format!("cq{k}"))),
+                ("range", map(vec![("table", txt("rng")), ("column", txt("v"))])),
+                ("table", txt("step")),
+                ("upper", birth()),
+                ("selector", col(&format!("c{k}"))),
+                ("multiplicity", txt(&format!("n{k}"))),
+            ])
+        })
+        .collect();
+    let desc = map(vec![
+        ("tables", Cbor::Array(tables)),
+        ("version", Cbor::Uint(1)),
+        ("poly_gates", Cbor::Array(gates)),
+        ("logup_pulls", Cbor::Array(pulls)),
+        ("linmem_buses", Cbor::Array(vec![bus])),
+        ("before_bounds", Cbor::Array(bounds)),
+        ("keccak_gkr_calls", Cbor::Array(vec![])),
+    ]);
+    let mut bytes = Vec::new();
+    dcbor::encode(&canon(desc), &mut bytes);
+    let mut pin = [0u8; 32];
+    turboshake256(&bytes, DESCRIPTOR_PIN_DOMAIN, &mut pin);
+    Ok((bytes, pin))
+}
+
+/// The descriptor pin's TurboSHAKE256 domain (`Dsig.Emit.pinDomain`).
+pub const DESCRIPTOR_PIN_DOMAIN: u8 = 0x21;
+
 fn fps(v: &[u64]) -> Vec<Fp> {
     v.iter().map(|&x| Fp::new(x)).collect()
 }
@@ -357,31 +620,23 @@ pub struct LinearCircuit {
 
 impl LinearCircuit {
     /// Loads a descriptor and its manifest under the pins Lean printed (`<name>.pins`: descriptor
-    /// pin, manifest pin). The shape check catches a manifest whose dimensions differ from the
-    /// descriptor's; it does not compare rules with gates, so the two pins are trusted as a pair.
+    /// pin, manifest pin). The manifest is checked against its pin, then compiled here
+    /// ([`compile_descriptor`]); the descriptor bytes must be exactly that compilation, under the
+    /// stated descriptor pin. So the program the manifest states is the one the descriptor checks,
+    /// including the birth bounds and every bus term.
     pub fn load(cbor: &[u8], manifest: &str, pins: &str) -> Result<Self, String> {
         let mut it = pins.split_whitespace();
         let dpin = hex32(it.next().ok_or("missing descriptor pin")?)?;
         let mpin = hex32(it.next().ok_or("missing manifest pin")?)?;
-        let desc = load_user(cbor, &dpin).map_err(|e| format!("{e:?}"))?;
         if manifest_pin(manifest) != mpin {
             return Err("manifest does not match its pin".into());
         }
         let prog = LinearProgram::from_manifest(manifest)?;
-        let rows = |t: &str| desc.table(t).map(|(_, tb)| tb.rows());
-        let (_, step) = desc.table("step").ok_or("no step table")?;
-        let shape = rows("step") == Some(1 << prog.log_steps)
-            && rows("init") == Some(1 << prog.log_io)
-            && rows("final") == Some(1 << prog.log_io)
-            && rows("edb") == Some(1 << prog.log_edb)
-            && rows("rng") == Some(1 << prog.log_range)
-            && (0..prog.rules.len()).all(|i| step.column(&format!("r{i}")).is_some())
-            && step.column(&format!("r{}", prog.rules.len())).is_none()
-            && (0..prog.vars).all(|v| step.column(&format!("x{v}")).is_some())
-            && (0..prog.cons_slots).all(|k| step.column(&format!("cq{k}")).is_some());
-        if !shape {
-            return Err("descriptor shape does not match the manifest".into());
+        let (bytes, pin) = compile_descriptor(&prog)?;
+        if pin != dpin || bytes != cbor {
+            return Err("the descriptor is not the compilation of the manifest's program".into());
         }
+        let desc = load_user(cbor, &dpin).map_err(|e| format!("{e:?}"))?;
         Ok(Self { desc, prog })
     }
 
@@ -513,12 +768,18 @@ pub fn heap_run(prog: &[Instr], start: &Mach, fuel: usize) -> Result<(Vec<Firing
         Some(None) => Err(format!("pc {}: cell {l} is free", m.pc)),
         None => Err(format!("pc {}: no cell {l}", m.pc)),
     };
-    for _ in 0..fuel {
+    loop {
         let pc = m.pc;
         let i = *prog.get(pc as usize).ok_or_else(|| format!("pc {pc} is outside the program"))?;
         let f = |rule: usize, env: [u64; 7]| Firing { rule, env: env.to_vec() };
+        if i == Instr::Halt {
+            return Ok((out, m));
+        }
+        if out.len() == fuel {
+            return Err("out of fuel".into());
+        }
         match i {
-            Instr::Halt => return Ok((out, m)),
+            Instr::Halt => unreachable!("handled above"),
             Instr::Alloc(rd) => {
                 let x = reg(&m, rd)?;
                 let l = m.heap.iter().position(Option::is_none).ok_or("no free cell")? as u64;
@@ -560,7 +821,6 @@ pub fn heap_run(prog: &[Instr], start: &Mach, fuel: usize) -> Result<(Vec<Firing
         }
         m.pc = if let Instr::Goto(t) = i { t } else { pc + 1 };
     }
-    Err("out of fuel".into())
 }
 
 /// Memory-safety certificates for heap programs: the statement is `(prog, start, end)`, the claim
@@ -571,8 +831,15 @@ pub struct HeapCertificate {
 }
 
 impl HeapCertificate {
-    pub fn new(c: LinearCircuit) -> Self {
-        Self { c }
+    /// `c` must compile `heapProg` (its rules and width); [`heap_run`] numbers its firings by
+    /// `heapProg`'s rule order. Table sizes may differ from the fixture's.
+    pub fn new(c: LinearCircuit) -> Result<Self, String> {
+        let heap = LinearProgram::from_manifest(include_str!("../tests/kat/horn_linear_heap.lprog"))?;
+        let p = c.program();
+        if p.rules != heap.rules || p.width != heap.width || p.vars != heap.vars {
+            return Err("the circuit's program is not heapProg".into());
+        }
+        Ok(Self { c })
     }
 
     /// The pinned fixture `horn_linear_heap` (`Dsig.Horn.Heap.heapCircuit`).
@@ -585,6 +852,7 @@ impl HeapCertificate {
             )
             .expect("pinned horn_linear_heap"),
         )
+        .expect("the fixture is heapProg")
     }
 
     pub fn circuit(&self) -> &LinearCircuit {
