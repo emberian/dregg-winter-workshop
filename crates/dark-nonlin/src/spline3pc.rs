@@ -208,7 +208,7 @@ impl FaultInjection {
     /// The `r_low` whose shares the key dealer deals to the evaluators of a scalar gate (legacy output only).
     pub(crate) fn dealt_r_low(&self, gate: usize, r_low: u64) -> u64 {
         match self.scalar_r_low_delta {
-            Some((g, d)) if g == gate => fp61_add(r_low, fp61_reduce_u64(d)),
+            Some((g, d)) if g == gate && self.legacy_scalar_output => fp61_add(r_low, fp61_reduce_u64(d)),
             _ => r_low,
         }
     }

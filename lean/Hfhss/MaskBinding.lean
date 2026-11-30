@@ -18,12 +18,13 @@ them to `S`, and computes `W` from them. The evaluators check `∑_i ω^i u_i = 
 5. `vector_support_sound`, `lambda_keeps_entry`: the vector one-hot check's `μ` term. With component 0 equal to
    `e_α`, a payload part `w` with an entry off `α` gives residual `0` for at most `K |F|` of the pairs `(χ, μ)`,
    and `w = w' + λ v` keeps `v`'s off-`α` entry for all but one `λ`.
-6. `mask_bound_key` (and `mask_bound_payload`, which uses item 5 for the payload support): composition
-   over everything the key dealer chooses (`u`, the bits). If the square checks, the
+6. `mask_bound_key`: composition over everything the key dealer chooses (`u`, the bits). If the square checks, the
    tie and the binding check hold, then `u = e_{(K - r_top) % K}` for `r_top` from the authenticated `S`, or
    the one-hot check accepts `u` for at most `(2K - 1) p61` of the `p61^2` challenge pairs
    (`scalar_one_hot_sound`). The zero checks themselves are exact equalities here; that the opened values are the
    shares' values is the SPDZ MAC check, modelled elsewhere.
+   `mask_bound_payload` is the vector counterpart for a payload component: either it is `(S mod 2^F)^m`, or it
+   has an entry off `α` that the `μ` term catches as in item 5.
 7. Over `Fp61`: `omega4096 = 3^((p61 - 1) / 4096)` (`OMEGA_4096`), `omegaK k = omega4096^(2^(12-k))`
    primitive of order `2^k` (`omegaK_primitive`); concrete teeth at `K = 4`.
 
@@ -603,7 +604,8 @@ theorem mask_bound_payload_of_support (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (h
     component `v` (length `≤ K`) and `w'`, the other components' part of `w = w' + λ v`. If the binding check for
     component `m` holds, then either `v_α = (S mod 2^F)^m`, or `v` has an entry off `α` at some `i`, in which case
     at most one `λ` hides it, and for every other `λ` the one-hot residual vanishes for at most `K p61` of the
-    `p61^2` pairs `(χ, μ)`. -/
+    `p61^2` pairs `(χ, μ)`. As for `mask_bound_key`, the code opens `∑_g ρ_g Z_g`, which adds `1 / p61`, and the
+    MAC check of the zero checks is outside this statement. -/
 theorem mask_bound_payload (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (hR : F + (n + 1) + 2 ≤ 60)
     (b : Nat → Fp61) (S : Fp61)
     (hsq : ∀ i, i < F + (n + 1) + 2 → fp61Field.mul (b i) (b i) = b i)
