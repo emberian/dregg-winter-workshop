@@ -98,6 +98,18 @@ fn classical_bits_at(rbr: f64) -> f64 {
     sum_bits(rbr - LOG_QUERY_BUDGET, 400.0 - 2.0 - 2.0 * LOG_QUERY_BUDGET)
 }
 
+/// The proximity radius `BinPcs` is analysed at: the unique-decoding radius `(1 - rho) / 2`,
+/// where `[BCIKS20]` Theorem 1.4 bounds mutual correlated agreement on lines by `n / |E|` over
+/// every field, characteristic 2 and additive domains included. It is below the Johnson radius
+/// `1 - sqrt(rho)` at every supported rate. Nothing beyond Johnson may be used here: on additive
+/// domains in a proper subfield of the challenge field, the case of `GF(2^64)` domains and
+/// `GF(2^320)` challenges, Dao-Kominers-Thaler-Zheng (ePrint 2026/2424, Lean-checked) give
+/// `(N - 1)(N - 2)/6` exceptional challenges at the Johnson threshold itself (rate 1/16) and
+/// superpolynomial exceptions below it on dense domains.
+pub fn proximity_radius(log_inv_rate: usize) -> f64 {
+    (1.0 - 0.5f64.powi(log_inv_rate as i32)) * 0.5
+}
+
 impl BinPcsParams {
     pub fn new(bit_vars: usize, log_inv_rate: usize, fold: usize, target: BinTarget) -> Result<Self, BinPcsError> {
         if bit_vars < 6 + FINAL_VARS + 1 || bit_vars - 6 + log_inv_rate > 60 || !(1..=4).contains(&log_inv_rate) || !(2..=6).contains(&fold) {
@@ -109,9 +121,7 @@ impl BinPcsParams {
         let mut fold_schedule = vec![fold; num_trees];
         fold_schedule[num_trees - 1] = total_folds - fold * (num_trees - 1);
 
-        let rho = 0.5f64.powi(log_inv_rate as i32);
-        let delta = (1.0 - rho) * 0.5; // unique decoding radius [BCIKS20 Thm 1.4]
-        let per_query_bits = -(1.0 - delta).log2();
+        let per_query_bits = -(1.0 - proximity_radius(log_inv_rate)).log2();
         let challenge_rounds = 4 + 2 * word_vars + num_trees;
         let mca_bits = BIN_FIELD_BITS - (word_vars + log_inv_rate) as f64;
 
@@ -1160,6 +1170,27 @@ pub fn verify(
 
 #[cfg(test)]
 mod tests {
+    /// Every rate `BinPcs` accepts is analysed at the unique-decoding radius, strictly inside
+    /// Johnson, and the query count is the one that radius needs: the same parameters at the
+    /// Johnson radius would claim fewer queries, so moving the radius outward fails here.
+    #[test]
+    fn radius_is_unique_decoding_inside_johnson() {
+        for log_inv_rate in 1..=4usize {
+            let rho = 0.5f64.powi(log_inv_rate as i32);
+            let delta = proximity_radius(log_inv_rate);
+            assert_eq!(delta, (1.0 - rho) / 2.0);
+            assert!(delta < 1.0 - rho.sqrt(), "rate 2^-{log_inv_rate}");
+            let p = BinPcsParams::new(20, log_inv_rate, 4, BinTarget::Qrom128).unwrap();
+            let mca = BIN_FIELD_BITS - (p.word_vars + log_inv_rate) as f64;
+            let rounds = 4 + 2 * p.word_vars + p.fold_schedule.len();
+            let need = |per_query: f64| {
+                (1..).find(|&q| qrom_bits_at(sum_bits(q as f64 * per_query, mca), rounds) >= 128.0).unwrap()
+            };
+            assert_eq!(p.queries, need(-(1.0 - delta).log2()));
+            assert!(need(-rho.sqrt().log2()) < p.queries, "Johnson would claim fewer queries");
+        }
+    }
+
     use super::*;
     use crate::poly::mle_eval_bits;
     use dsig_field::rng::SplitMix64;
