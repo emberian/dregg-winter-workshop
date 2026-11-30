@@ -27,6 +27,7 @@ pub mod cbor;
 pub mod chain;
 pub mod cheater;
 pub mod coheld5;
+pub mod epoch_pouw;
 pub mod compact_mlwe;
 pub mod crt;
 pub mod field;
