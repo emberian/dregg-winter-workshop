@@ -86,12 +86,14 @@ fn parse_pin(hex: &str) -> [u8; 32] {
     core::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex pin"))
 }
 
-fn turn_descriptor() -> &'static PiopDescriptor {
+/// The pinned turn descriptor.
+pub fn turn_descriptor() -> &'static PiopDescriptor {
     static D: OnceLock<PiopDescriptor> = OnceLock::new();
     D.get_or_init(|| PiopDescriptor::from_canonical_dcbor(TURN_CBOR, &parse_pin(TURN_PIN)).expect("pinned turn descriptor"))
 }
 
-fn genesis_descriptor() -> &'static PiopDescriptor {
+/// The pinned genesis descriptor.
+pub fn genesis_descriptor() -> &'static PiopDescriptor {
     static D: OnceLock<PiopDescriptor> = OnceLock::new();
     D.get_or_init(|| {
         PiopDescriptor::from_canonical_dcbor(GENESIS_CBOR, &parse_pin(GENESIS_PIN)).expect("pinned genesis descriptor")
@@ -682,7 +684,7 @@ fn set_turn_public<'d>(
 /// Assign every column of the turn descriptor from a state, its claimed successor, a path and
 /// the public values. Nothing is checked here: an inconsistent claim gives an assignment the
 /// descriptor rejects.
-fn turn_witness(
+pub fn turn_witness(
     policy: &Policy,
     state: &AgentState,
     next: &AgentState,
@@ -806,6 +808,20 @@ fn set_genesis_public(
     put("cap", Fp::new(u64::from(cap_mask)))
 }
 
+/// Assign every column of the genesis descriptor from `state`. Nothing is checked here.
+pub fn genesis_witness(state: &AgentState) -> Result<Witness<'static>, WitnessError> {
+    let mut witness = Witness::new(genesis_descriptor());
+    set_genesis_public(&state.commitment(), &state.deposit_key(), state.cap_mask, |c, v| witness.set("gen", c, vec![v; 2]))?;
+    let mut row = Row { table: "gen", witness: &mut witness };
+    row.limbs("base", &state.slash_secret_base)?;
+    row.limbs("salt", &state.salt)?;
+    let mut rows = [PermRow::default(); 2];
+    rows[0].input = state.commitment_input();
+    rows[1].input = deposit_key_input(&state.slash_secret_base);
+    set_perm_table(&mut witness, &rows, false)?;
+    Ok(witness)
+}
+
 /// Prove that `state` is a genesis state: zero counters, its capability mask public, and its
 /// secret the preimage of its deposit key.
 pub fn prove_genesis(state: &AgentState, rng: &mut XofRng) -> Result<GenesisProof, ProveError> {
@@ -814,18 +830,7 @@ pub fn prove_genesis(state: &AgentState, rng: &mut XofRng) -> Result<GenesisProo
     }
     let commitment = state.commitment();
     let key = state.deposit_key();
-    let mut witness = Witness::new(genesis_descriptor());
-    let fill = |witness: &mut Witness| -> Result<(), WitnessError> {
-        set_genesis_public(&commitment, &key, state.cap_mask, |c, v| witness.set("gen", c, vec![v; 2]))?;
-        let mut row = Row { table: "gen", witness };
-        row.limbs("base", &state.slash_secret_base)?;
-        row.limbs("salt", &state.salt)?;
-        let mut rows = [PermRow::default(); 2];
-        rows[0].input = state.commitment_input();
-        rows[1].input = deposit_key_input(&state.slash_secret_base);
-        set_perm_table(witness, &rows, false)
-    };
-    fill(&mut witness).map_err(ProveError::Witness)?;
+    let witness = genesis_witness(state).map_err(ProveError::Witness)?;
     let mut t = proof_transcript(b"dsig-agg/guardrail/genesis/v1", b"");
     let (proof, _) = prove_zk(&witness, rng, &mut t).map_err(ProveError::Witness)?;
     Ok(GenesisProof { commitment, deposit_key: key, cap_mask: state.cap_mask, proof })
