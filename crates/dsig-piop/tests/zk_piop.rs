@@ -137,7 +137,8 @@ fn distinct_witnesses_for_same_public_statement_produce_indistinguishable_unifor
 /// proof carries; one that changes them must say why and re-pin. Re-pinned when every committed
 /// table and the Libra masks moved into one batched commitment and opening, and (`detvpa_json`
 /// only: the box descriptor has one table size, so its `psi` layout did not move) when each `psi`
-/// limb column became a block at its own table's size.
+/// limb column became a block at its own table's size, and when every committed column became its
+/// own block of the batch.
 #[test]
 fn seeded_proof_bytes_are_pinned() {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
@@ -156,8 +157,8 @@ fn seeded_proof_bytes_are_pinned() {
     assert_eq!(
         got,
         [
-            "867813a7d90aaa3043ae64cd68815869eede84dc208b4f37464d3e26e72e466b",
-            "5e959def1e9b711129df0ae974917da5e998a6a1dd204bfd319b60b4d5afeb5b",
+            "7e4ffba51cddd96a988143830af9057474ec2edd7ab7c6727c446a221ee298aa",
+            "8794d4b0d968c644570e6134b0635092f62b9af69ca6b53c13fbc9e4426e9935",
         ]
     );
 }
