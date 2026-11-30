@@ -1179,5 +1179,11 @@ mod tests {
         let got = run_gates(&mut mpc, &diffs, &Spec::lt(m));
         let wrong = pairs.iter().zip(&got).filter(|((x, y), g)| g[0] != (x < y) as u64).count();
         assert!(wrong > 0, "a comparison key for another mask gave every bit right");
+        // The fault is one batch only: the same gates are right on every pair afterwards, so an implementation that
+        // ignored its keys (constant, or flipped) could not pass both halves.
+        let got = run_gates(&mut mpc, &diffs, &Spec::lt(m));
+        for ((x, y), g) in pairs.iter().zip(&got) {
+            assert_eq!(g[0], (x < y) as u64, "x {x} y {y}");
+        }
     }
 }

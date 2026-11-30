@@ -248,3 +248,21 @@ fn pointer_chase_over_the_tree_backend() {
     let got = dark_ram::workloads::pointer_chase(&mut c, 33, 10).unwrap();
     assert_eq!(got, dark_ram::workloads::pointer_chase_reference(&mem, w, 33, 10));
 }
+
+/// Indices are taken modulo `2^n`: a representative `i + k 2^n` (what a truncation gate may produce) reads and writes
+/// record `i`, and the stored id field (defined modulo `2^(n + 1)`) passes the invariant check.
+#[test]
+fn index_representatives_modulo_2n_address_the_same_record() {
+    let p = TreeParams { n_bits: 6, w: 1, z: 4, stash: 32, pack_bits: 3, base_bits: 3 };
+    let mut c = TreeCluster::new(p, 12);
+    let mut plain = random_memory(6, 1, 4);
+    c.load(&plain);
+    let i = 13u64;
+    let rep = i + 7 * 64;
+    assert_eq!(c.read_batch(&[rep]).unwrap(), vec![vec![plain[i as usize]]]);
+    c.write(rep + (1 << 40), &[99]).unwrap();
+    plain[i as usize] = 99;
+    c.check_invariants().unwrap();
+    assert_eq!(read1(&mut c, i), vec![99]);
+    assert_eq!(c.open_memory().unwrap(), plain);
+}

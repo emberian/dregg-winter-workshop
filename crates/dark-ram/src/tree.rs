@@ -31,8 +31,8 @@
 //! 5. Two Circuit ORAM evictions per tree, all trees in lockstep, along the next two paths in reverse-lexicographic
 //!    order (deterministic, public).
 //! 6. A failure word (blocks that found no stash slot, blocks not found, blocks an eviction had nowhere to place) is
-//!    opened; nonzero aborts the access with [`TreeError::Overflow`] or [`TreeError::Corrupt`]. It reveals nothing
-//!    else: it is zero unless the access fails. Before step 3 changes anything, a stash-full bit per tree (an equality
+//!    opened; nonzero aborts the access with [`TreeError::Overflow`] or [`TreeError::Corrupt`]. It is zero unless the
+//!    access fails; an aborted access reveals which check failed (and for the stash check, which tree). Before step 3 changes anything, a stash-full bit per tree (an equality
 //!    gate in step 1's batch, opened with the first leaf) aborts an access that starts with a full stash, so a block is
 //!    never removed from its path without a stash slot to return to; the insertion check of the failure word is then
 //!    a consistency check.
@@ -1122,8 +1122,10 @@ impl TreeCluster {
                         }
                     }
                     1 => {
-                        let idf = slot[F_ID];
-                        if idf % 2 != 1 || (idf / 2) >> sh.n_bits != 0 {
+                        // The id field is defined modulo 2^(n + 1) (module docs): an index computed by truncation
+                        // may carry a multiple of 2^(n + 1) in its high bits.
+                        let idf = slot[F_ID] & ((2u64 << sh.n_bits) - 1);
+                        if idf % 2 != 1 {
                             return Err(format!("tree {t}: bad id field {idf}"));
                         }
                         let i = (idf / 2) as usize;
@@ -1218,7 +1220,7 @@ impl RamBackend for TreeCluster {
         let mut seen = vec![false; 1 << sh.n_bits];
         for slot in bk.chunks(f).chain(st.chunks(f)) {
             if slot[F_VALID] == 1 {
-                let i = (slot[F_ID] / 2) as usize;
+                let i = ((slot[F_ID] & ((2u64 << sh.n_bits) - 1)) / 2) as usize;
                 assert!(!seen[i], "block {i} present twice");
                 seen[i] = true;
                 mem[i * sh.w..(i + 1) * sh.w].copy_from_slice(&slot[F_DATA..]);
