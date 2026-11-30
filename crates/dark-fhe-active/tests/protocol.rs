@@ -256,3 +256,54 @@ fn tooth_without_the_settlement_a_wrong_miner_product_is_opened() {
     want[5] += 3;
     assert_eq!(out.opened, Ok(want));
 }
+
+/// Body shares of every custodian for one batch, admitted by both co-holders; returns the assembled ciphertext body.
+fn ciphertext_body(cs: &mut [Custodian; 3], batch: u64, x: &[i64], client_seed: u64) -> Vec<u64> {
+    let split = client_split(x, &h(b"client", batch, client_seed));
+    for c in 0..3 {
+        cs[c].begin_batch(batch, T, ClientInput::for_custodian(&split, c)).unwrap();
+    }
+    for o in 0..3 {
+        let msg = cs[o].body().unwrap();
+        let (a, b) = (next(o), prev(o));
+        let (ha, hb) = (cs[a].body_half(&msg).unwrap(), cs[b].body_half(&msg).unwrap());
+        cs[a].admit_body(msg.clone(), &ha, &hb).unwrap();
+        cs[b].admit_body(msg, &hb, &ha).unwrap();
+    }
+    cs[0].ciphertext().unwrap().b_body.clone()
+}
+
+/// Open finding: `Custodian::begin_batch` takes the batch number from the client and derives `A`, the noise, the body
+/// masks and the decryption masks from `(key, batch)` alone, without refusing a number it has already used. Two
+/// messages sent under one batch number therefore encrypt with identical randomness, and anyone who sees both
+/// ciphertexts (the miner, every custodian) reads `Delta (x1 - x2)` off their difference, hence `x1 - x2` exactly.
+/// The deployed Mode B path is not affected: there the custodian issues the batch number itself
+/// (`CoheldKey::next_batch`). This test asserts the recovery and is meant to fail once a repeated batch number is
+/// refused.
+#[test]
+fn repeated_batch_number_reveals_the_message_difference_from_two_ciphertexts() {
+    let (mut cs, _w) = ready(Policy::STRICT);
+    let delta = cs[0].plan().unwrap().jr.delta() % zq::Q5;
+    let (x1, x2) = (message(3), message(11));
+    let diff_of = |b1: &[u64], b2: &[u64]| -> Vec<u64> { b1.iter().zip(b2).map(|(&u, &v)| zq::sub(u, v)).collect() };
+    let expect: Vec<u64> = x1.iter().zip(&x2).map(|(&a, &b)| zq::mul(delta, zq::from_i64(a - b))).collect();
+
+    let b1 = ciphertext_body(&mut cs, 5, &x1, 0);
+    let b2 = ciphertext_body(&mut cs, 5, &x2, 1);
+    assert_eq!(diff_of(&b1, &b2), expect, "same batch number: the ciphertext difference is Delta (x1 - x2) exactly");
+    // The viewer recovers x1 - x2 entrywise: the unique d in [-60, 60] with Delta d = difference.
+    let recovered: Vec<i64> = diff_of(&b1, &b2)
+        .iter()
+        .map(|&v| {
+            let hits: Vec<i64> = (-60..=60).filter(|&d| zq::mul(delta, zq::from_i64(d)) == v).collect();
+            assert_eq!(hits.len(), 1, "Delta d is injective on the message-difference range");
+            hits[0]
+        })
+        .collect();
+    assert_eq!(recovered, x1.iter().zip(&x2).map(|(a, b)| a - b).collect::<Vec<_>>());
+
+    // Control: under a fresh batch number the same two messages show no such relation.
+    let b3 = ciphertext_body(&mut cs, 6, &x2, 1);
+    let matches = diff_of(&b1, &b3).iter().zip(&expect).filter(|(u, v)| u == v).count();
+    assert!(matches < expect.len() / 100, "fresh batch number: {matches} of {} entries still match", expect.len());
+}
