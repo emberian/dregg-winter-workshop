@@ -1,5 +1,5 @@
 import PanZk.Passkey.ClientDataDfaDescriptor
-import PanZk.Passkey.DfaXorAnd
+import PanZk.Passkey.ClientDataXorAnd
 
 open Dsig.Ir
 open Dsig.Emit
@@ -35,12 +35,10 @@ def emitDfa (check : Bool) (lt : Nat) (out : System.FilePath) : IO UInt32 := do
     IO.println s!"OK {out}\tstates={cdjDfa.numStates}\talphabet={cdjDfa.alphabetSize}\ttransitions={cdjDfa.numStates * cdjDfa.alphabetSize}\tdelta_rows={1 <<< cdjLogDelta}\ttrace_rows={1 <<< lt}\tcbor_bytes={bytes.size}\tpin={pin}"
     return 0
 
-/-- The clientDataJSON automaton on `len` bytes padded to 256, as XOR-AND rows; the sink is the
-automaton's rejecting state. -/
+/-- `cdjCircuit len`, the clientDataJSON automaton on `len` bytes padded to 256 as XOR-AND rows,
+which `cdjCircuit_sound` is about. -/
 def cdjXorAnd (len : Nat) : String :=
-  PanZk.Zkvm.XorAnd.renderCircuit
-    (PanZk.Passkey.DfaXorAnd.dfaCircuit PanZk.Passkey.ClientDataDfa.cdjDfa
-      (PanZk.Passkey.ClientDataDfa.enc .dead) len (256 - len))
+  PanZk.Zkvm.XorAnd.renderCircuit (PanZk.Passkey.ClientDataXorAnd.cdjCircuit len)
 
 def main (args : List String) : IO UInt32 := do
   if let ["cdj-xorand", len] := args then
