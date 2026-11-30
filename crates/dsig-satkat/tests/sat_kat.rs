@@ -41,6 +41,7 @@ macro_rules! kat_tests_heavy {
 }
 
 kat_tests!("piop.txt": dfa_routing, umem_rw, kripke_box, kripke_mu, detvpa_json, treeaut_bool, keccak_calls);
+kat_tests!("certs.txt": datalog_path, datalog_rbac, strat_guard, policy_tool, farkas_r8_v3, nfa_absence_kth20, nfa_absence_akia, tropical_dual_e16_v8, aws_access_key);
 kat_tests!("zkstripe.txt": zkstripe_json, zkstripe_policy, zkstripe_exfil);
 kat_tests!("agg.txt": guardrail_genesis, guardrail_turn);
 
