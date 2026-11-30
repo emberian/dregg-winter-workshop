@@ -52,8 +52,9 @@ fn horner(c: &[Fp], y: Fp) -> Fp {
 struct Outcome {
     /// Distinct exceptional challenges `lambda`.
     distinct: usize,
-    /// The smallest agreement any subset's line point reached with its codeword.
+    /// The smallest and largest agreement of a subset's line point with its codeword.
     min_agreement: usize,
+    max_agreement: usize,
     k: usize,
     a: usize,
 }
@@ -71,7 +72,7 @@ fn bad_line(log_n: usize, log_s: usize, r: usize) -> Outcome {
     let (k, a) = ((r - 1) * m, r * m);
 
     let mut lambdas = HashSet::new();
-    let mut min_agreement = usize::MAX;
+    let (mut min_agreement, mut max_agreement) = (usize::MAX, 0);
     for mask in 0u64..(1 << s) {
         if mask.count_ones() as usize != r {
             continue;
@@ -91,9 +92,10 @@ fn bad_line(log_n: usize, log_s: usize, r: usize) -> Outcome {
             })
             .count();
         min_agreement = min_agreement.min(agreement);
+        max_agreement = max_agreement.max(agreement);
         lambdas.insert(lambda.value());
     }
-    Outcome { distinct: lambdas.len(), min_agreement, k, a }
+    Outcome { distinct: lambdas.len(), min_agreement, max_agreement, k, a }
 }
 
 /// `n = 256`, `G` the 16th roots of unity, `r = 8`: a code of rate `112/256 = 0.4375` and
@@ -101,8 +103,12 @@ fn bad_line(log_n: usize, log_s: usize, r: usize) -> Outcome {
 #[test]
 fn half_agreement_line_is_exceptional_at_every_subset_sum() {
     let o = bad_line(8, 4, 8);
-    assert!(o.k < o.a, "u1 agrees with no codeword on A points");
-    assert!(o.min_agreement >= o.a, "every subset's line point is within distance 1 - A/n");
+    // The difference of line point and codeword is prod_{g in S} (x^m - g), which vanishes on
+    // H exactly where x^m is in S: rm points, not all of H, so no line point is a codeword.
+    assert_eq!((o.min_agreement, o.max_agreement), (o.a, o.a), "agreement exactly rm = A");
+    // u1 = x^k minus any codeword is a nonzero polynomial of degree exactly k, so it agrees with
+    // every codeword on at most k < A points: no A-support has correlated agreement.
+    assert!(o.k < o.a);
     // Over C, the distinct 8-subset sums of the 16th roots of unity are the even-weight
     // vectors of {-1, 0, 1}^8 on the basis 1, z, ..., z^7: (3^8 + 1) / 2. In Fp none collide.
     assert_eq!(o.distinct, (3usize.pow(8) + 1) / 2);
