@@ -19,4 +19,5 @@ pub mod statement;
 pub mod system;
 pub mod artifacts;
 pub mod cdj_xorand;
+pub mod mac;
 pub mod vole;
