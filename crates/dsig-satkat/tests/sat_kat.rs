@@ -44,6 +44,9 @@ kat_tests!("piop.txt": dfa_routing, umem_rw, kripke_box, kripke_mu, detvpa_json,
 kat_tests!("zkstripe.txt": zkstripe_json, zkstripe_policy, zkstripe_exfil);
 kat_tests!("agg.txt": guardrail_genesis, guardrail_turn);
 
+kat_tests!("realcrypto.txt": sha256_compress, p256_modmul, aes128_gcm_m2);
+kat_tests_heavy!("realcrypto.txt": aes128_gcm_m4, aes128_gcm_m7, p256_ecdsa);
+
 /// Pinned `.dsig.cbor` files that are not `PiopDescriptor`s, with what they are.
 const NOT_DESCRIPTORS: [(&str, &str); 2] = [
     ("crates/dsig-dark-coord/descriptors/", "R1CS tapes (clearing, dispatch, FBA), loaded by tape_loader"),
