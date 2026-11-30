@@ -249,7 +249,7 @@ impl Default for ScanConfig {
 
 /// Chunk-wise pass over the memory: dot products into `outs` (one `W`-word accumulator per slot) and/or additive
 /// updates of the components. Chunks are split among threads in contiguous ranges.
-fn pass(g: &AesGgm, mem: &mut RssMem, jobs: &[Job], n_slots: usize, cfg: ScanConfig) -> Vec<u64> {
+fn pass(g: &AesGgm, mem: &mut RssMem, jobs: &[Job], n_slots: usize, cfg: ScanConfig, pool: Option<&rayon::ThreadPool>) -> Vec<u64> {
     let n_bits = mem.n_bits;
     let w = mem.w;
     let n = 1usize << n_bits;
@@ -329,11 +329,9 @@ fn pass(g: &AesGgm, mem: &mut RssMem, jobs: &[Job], n_slots: usize, cfg: ScanCon
         }
         out
     };
-    let parts: Vec<Vec<u64>> = if threads == 1 {
-        a_chunks.into_iter().zip(b_chunks).enumerate().map(work).collect()
-    } else {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("thread pool");
-        pool.install(|| a_chunks.into_par_iter().zip(b_chunks).enumerate().map(work).collect())
+    let parts: Vec<Vec<u64>> = match pool {
+        Some(pool) if threads > 1 => pool.install(|| a_chunks.into_par_iter().zip(b_chunks).enumerate().map(work).collect()),
+        _ => a_chunks.into_iter().zip(b_chunks).enumerate().map(work).collect(),
     };
     let mut out = vec![0u64; n_slots * w];
     for p in parts {
@@ -397,11 +395,23 @@ pub struct DpfRam {
     pub cfg: ScanConfig,
     /// Next access number (all three parties advance it together).
     pub t: u64,
+    /// Worker pool for passes with `cfg.threads > 1`, built once per thread count.
+    pool: Option<(usize, rayon::ThreadPool)>,
 }
 
 impl DpfRam {
     pub fn new(mem: RssMem, cfg: ScanConfig) -> Self {
-        Self { mem, g: AesGgm::new(), cfg, t: 0 }
+        Self { mem, g: AesGgm::new(), cfg, t: 0, pool: None }
+    }
+
+    /// One pass with this party's pool.
+    fn run_pass(&mut self, jobs: &[Job], n_slots: usize) -> Vec<u64> {
+        let th = self.cfg.threads.max(1);
+        if th > 1 && self.pool.as_ref().map(|p| p.0) != Some(th) {
+            self.pool = Some((th, rayon::ThreadPoolBuilder::new().num_threads(th).build().expect("thread pool")));
+        }
+        let pool = self.pool.as_ref().map(|p| &p.1);
+        pass(&self.g, &mut self.mem, jobs, n_slots, self.cfg, pool)
     }
 
     fn check_prep(&self, p: &AccessPrep, t: u64, need: AccessKind) -> Result<(), RamError> {
@@ -482,7 +492,7 @@ impl DpfRam {
         for (i, p) in preps.iter().enumerate() {
             self.read_jobs(self.t + i as u64, p, shifts[i], i, &mut jobs);
         }
-        pass(&self.g, &mut self.mem, &jobs, preps.len(), self.cfg)
+        self.run_pass(&jobs, preps.len())
     }
 
     /// This party's local add pass for accesses `self.t ..` with opened shifts and `c` values.
@@ -491,7 +501,7 @@ impl DpfRam {
         for (i, p) in preps.iter().enumerate() {
             self.add_jobs(self.t + i as u64, p, shifts[i], c[i].clone(), &mut jobs);
         }
-        pass(&self.g, &mut self.mem, &jobs, 0, self.cfg);
+        self.run_pass(&jobs, 0);
     }
 
     /// Additive read shares (`W` words per access), before resharing.
@@ -540,7 +550,7 @@ impl DpfRam {
             let c = [o[2..2 + w].to_vec(), o[2 + w..2 + 2 * w].to_vec()];
             self.add_jobs(self.t + k as u64, p, s, c, &mut jobs);
         }
-        pass(&self.g, &mut self.mem, &jobs, 0, self.cfg);
+        self.run_pass(&jobs, 0);
         self.t += idx.len() as u64;
         Ok(())
     }
@@ -556,7 +566,7 @@ impl DpfRam {
         let c = [opened[..w].to_vec(), opened[w..].to_vec()];
         let mut jobs = Vec::new();
         self.add_jobs(self.t, prep, shifts[0], c, &mut jobs);
-        pass(&self.g, &mut self.mem, &jobs, 0, self.cfg);
+        self.run_pass(&jobs, 0);
         self.t += 1;
         Ok(())
     }
