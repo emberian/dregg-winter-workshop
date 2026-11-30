@@ -67,17 +67,17 @@ fn main() {
                         );
                     }
                     for &iters in &budgets {
-                        for perturb in [None, Some(seed + 1000)] {
-                            if perturb.is_some() && iters == 0 {
+                        for (perturb, guided) in [(None, false), (None, true), (Some(seed + 1000), false), (Some(seed + 1000), true)] {
+                            if (perturb.is_some() || guided) && iters == 0 {
                                 continue;
                             }
-                            let p = Params { arith, iters, growth: 1.05, kappa: 4.0, perturb };
+                            let p = Params { arith, iters, growth: 1.05, kappa: 4.0, perturb, guided };
                             let t = Instant::now();
                             let c = certify(&a, &p).unwrap_or_else(|e| panic!("certify failed: {e:?} on {head}"));
                             let total = ms(t.elapsed());
                             assert_eq!(c.cost, opt, "certified value differs from the cold solver on {head}");
                             println!(
-                                "{{\"kind\":\"certify\",{head},\"arith\":\"{}\",\"perturb\":{},\"growth\":1.05,\"kappa\":4,\"sinkhorn_iters\":{iters},\"exact_before_polish\":{},\"augmentations\":{},\"dual_steps\":{},\"scans\":{},\"work\":{},\"cert_bits\":{},\"sinkhorn_ms\":{:.3},\"polish_ms\":{:.4},\"check_ms\":{:.3},\"total_ms\":{total:.3}}}",
+                                "{{\"kind\":\"certify\",{head},\"arith\":\"{}\",\"perturb\":{},\"guided\":{guided},\"growth\":1.05,\"kappa\":4,\"sinkhorn_iters\":{iters},\"exact_before_polish\":{},\"augmentations\":{},\"dual_steps\":{},\"scans\":{},\"work\":{},\"cert_bits\":{},\"sinkhorn_ms\":{:.3},\"polish_ms\":{:.4},\"check_ms\":{:.3},\"total_ms\":{total:.3}}}",
                                 arith.label(),
                                 perturb.is_some(),
                                 c.exact_before_polish,

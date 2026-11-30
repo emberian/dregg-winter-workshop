@@ -234,6 +234,13 @@ pub fn solve(a: &Assignment) -> Solution {
 /// to `row_min(v)` (both keep feasibility, neither lowers `Σu + Σv`), a greedy matching on tight
 /// pairs, and one augmenting search per row it leaves free.
 pub fn solve_from(a: &Assignment, u0: &[i64]) -> Solution {
+    solve_guided(a, u0, None)
+}
+
+/// [`solve_from`] whose initial matching takes tight pairs in decreasing `score` (row-major
+/// `n²`, e.g. a Sinkhorn log-plan; ties by index) instead of row order with the first tight
+/// column. The score only orders the greedy step; the result is optimal for any score.
+pub fn solve_guided(a: &Assignment, u0: &[i64], score: Option<&[f64]>) -> Solution {
     let n = a.n;
     assert_eq!(u0.len(), n);
     let mut v = a.column_min(u0);
@@ -241,10 +248,26 @@ pub fn solve_from(a: &Assignment, u0: &[i64]) -> Solution {
     // p[j] = row matched to column j; slot n is the search root
     let mut p = vec![FREE; n + 1];
     let mut row_of = vec![FREE; n];
-    for i in 0..n {
-        if let Some(j) = (0..n).find(|&j| p[j] == FREE && a.cost(i, j) - u[i] - v[j] == 0) {
-            p[j] = i;
-            row_of[i] = j;
+    match score {
+        None => {
+            for i in 0..n {
+                if let Some(j) = (0..n).find(|&j| p[j] == FREE && a.cost(i, j) - u[i] - v[j] == 0) {
+                    p[j] = i;
+                    row_of[i] = j;
+                }
+            }
+        }
+        Some(score) => {
+            assert_eq!(score.len(), n * n);
+            let mut tight: Vec<usize> = (0..n * n).filter(|&k| a.c[k] - u[k / n] - v[k % n] == 0).collect();
+            tight.sort_by(|&x, &y| score[y].total_cmp(&score[x]).then(x.cmp(&y)));
+            for k in tight {
+                let (i, j) = (k / n, k % n);
+                if row_of[i] == FREE && p[j] == FREE {
+                    p[j] = i;
+                    row_of[i] = j;
+                }
+            }
         }
     }
     let free: Vec<usize> = (0..n).filter(|&i| row_of[i] == FREE).collect();
@@ -391,6 +414,18 @@ mod tests {
         // a far-off start still ends optimal
         let far: Vec<i64> = (0..a.n as i64).map(|i| 5000 - 300 * i).collect();
         assert_eq!(solve_from(&a, &far).cost, cold.cost);
+    }
+
+    #[test]
+    fn guided_matching_stays_optimal_under_an_adversarial_score() {
+        let a = Assignment::generate(40, Family::Tied { levels: 4, step: 3 }, 1);
+        let cold = solve(&a);
+        // a score that prefers the most expensive pairs
+        let score: Vec<f64> = a.c.iter().map(|&c| c as f64).collect();
+        let g = solve_guided(&a, &vec![0; a.n], Some(&score));
+        assert_eq!(g.cost, cold.cost);
+        assert!(is_permutation(&g.perm));
+        assert_eq!(g.u.iter().sum::<i64>() + g.v.iter().sum::<i64>(), g.cost);
     }
 
     #[test]
