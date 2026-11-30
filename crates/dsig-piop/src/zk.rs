@@ -33,7 +33,7 @@ use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{encode_round_evals, line_round_evals_by};
 use dsig_field::{Ext5, Fp, Transcript, memstat, poly};
 use dsig_whir::{
-    Commitment as WhirCommitment, WhirError, WhirParams, WhirProof, column_vars, stack_columns,
+    Commitment as WhirCommitment, WhirError, WhirParams, WhirProof, column_vars,
     stacked_point,
 };
 
@@ -291,11 +291,6 @@ fn padded_whir_vars(raw_vars: usize) -> usize {
     raw_vars.max(MIN_WHIR_VARS)
 }
 
-fn pad_table_evals(mut evals: Vec<Fp>, target_vars: usize) -> Vec<Fp> {
-    evals.resize(1 << target_vars, Fp::ZERO);
-    evals
-}
-
 fn batch_inverse(values: &mut [Ext5]) {
     let mut products = Vec::with_capacity(values.len() + 1);
     products.push(Ext5::ONE);
@@ -387,6 +382,26 @@ impl BatchLayout {
     }
 }
 
+/// The `psi` commitment's layout: one block per bus term (in `plan.gkrs` order) and limb, of its
+/// table's `n_t + 2` variables, packed like [`BatchLayout`]. `None` without bus terms.
+fn psi_layout(desc: &crate::ir::PiopDescriptor, plan: &Schedule) -> Option<BatchLayout> {
+    let widths: Vec<usize> = plan
+        .gkrs
+        .iter()
+        .flat_map(|g| core::iter::repeat_n(desc.tables()[g.table].log_rows() + 2, 5 * g.terms.len()))
+        .collect();
+    (!widths.is_empty()).then(|| BatchLayout::new(&widths))
+}
+
+/// The claims of the `psi` opening, tagged with their block until here.
+fn psi_claims(tagged: Vec<(usize, Vec<Ext5>, Ext5)>) -> Vec<(Vec<Ext5>, Ext5)> {
+    #[cfg(test)]
+    let drop = teeth::DROP_PSI_BLOCK.get();
+    #[cfg(not(test))]
+    let drop: Option<usize> = None;
+    tagged.into_iter().filter(|(b, _, _)| Some(*b) != drop).map(|(_, z, v)| (z, v)).collect()
+}
+
 /// The claims of the batched opening: each committed table's claims (points on its block), then
 /// the Libra claims, all sent to the batch by [`BatchLayout::point`]. If there are none, the
 /// opening needs one: the returned anchor is the point of the Libra block's first cell, a uniform
@@ -442,9 +457,9 @@ impl ColumnHats<'_> {
     }
 
     /// `C_hat` as a sumcheck table, read in place.
-    fn table(&self, ti: usize, ci: usize) -> Table<'_> {
+    fn table(&self, ti: usize, ci: usize) -> SumTable<'_> {
         let len = 4 * self.raw[ti][ci].len();
-        Table::plain(Cells::Base { vals: self.committed(ti, ci).unwrap_or(&self.raw[ti][ci]), len })
+        SumTable::plain(Cells::Base { vals: self.committed(ti, ci).unwrap_or(&self.raw[ti][ci]), len })
     }
 }
 
@@ -581,13 +596,13 @@ impl Cells<'_> {
 /// the `x` rounds fold `cells`, the `h` rounds see equal pairs (a zero step, and folding leaves the
 /// values alone), and once `lo = hi = 1` the cells are the logical table. A table that is not
 /// lifted has `hi = 1` and `lo` its length.
-struct Table<'a> {
+struct SumTable<'a> {
     cells: Cells<'a>,
     lo: usize,
     hi: usize,
 }
 
-impl<'a> Table<'a> {
+impl<'a> SumTable<'a> {
     fn plain(cells: Cells<'a>) -> Self {
         let lo = cells.len();
         Self { cells, lo, hi: 1 }
@@ -639,7 +654,7 @@ impl<'a> Table<'a> {
 /// Run a Libra-masked `m`-round sumcheck on `sum_x f(T_0(x), ..., T_{k-1}(x)) = 0`, pushing one
 /// [`libra_claim`] per round onto `libra_claims`.
 fn prove_masked_sumcheck(
-    mut tables: Vec<Table<'_>>,
+    mut tables: Vec<SumTable<'_>>,
     raw_deg: usize,
     f: impl Fn(&[Ext5], &[Ext5], usize, &mut [Ext5], &mut [Ext5]) + Sync,
     pool: &mut LibraPool,
@@ -695,7 +710,7 @@ fn prove_masked_sumcheck(
     }
     t.absorb_ext(b"dsig-piop/zk/libra-evals", &mask_evals);
 
-    (point, tables.iter().map(Table::last).collect(), MaskedSumcheckProof { mask_sum, rounds: round_msgs, mask_evals })
+    (point, tables.iter().map(SumTable::last).collect(), MaskedSumcheckProof { mask_sum, rounds: round_msgs, mask_evals })
 }
 
 /// Replay a Libra-masked sumcheck on the verifier side, returning `(point, reduced_F)`. The
@@ -831,15 +846,17 @@ pub fn prove_zk(
     let alpha = t.challenge_ext();
     let bpows = protocol::powers(t.challenge_ext(), protocol::max_arity(desc));
 
-    // Layout of `psi`: for each `g` in `plan.gkrs` and each term `t_idx` in `g.terms`, we have an
-    // `Ext5` table of length `4 * rows_g`. Pad every `psi` column to `4 * (1 << n_max)` so all `psi`
-    // columns across all tables share one Round-2 WHIR commitment!
-    let max_ext_rows = 1usize << (n_max + 2);
+    // `psi`: for each `g` in `plan.gkrs` and each of its terms, an `E` table of `4 rows_g` cells,
+    // committed as its 5 base-field limb columns. Every limb column is one block of the `psi`
+    // commitment at its own table's size ([`psi_layout`]), packed largest first like the batch.
     let total_terms: usize = plan.gkrs.iter().map(|g| g.terms.len()).sum();
     let mut psi_tables: Vec<Vec<Vec<Ext5>>> = Vec::with_capacity(plan.gkrs.len());
-    let mut psi_limb_cols: Vec<Vec<Fp>> = Vec::with_capacity(5 * total_terms);
+    let psi_lay = psi_layout(desc, &plan);
+    let mut psi_stack: Vec<Fp> = Vec::new();
 
-    let psi_bundle = if total_terms > 0 {
+    let psi_bundle = if let Some(lay) = &psi_lay {
+        psi_stack = vec![Fp::ZERO; 1 << lay.vars];
+        let mut col = 0usize;
         for g in &plan.gkrs {
             let rows = desc.tables()[g.table].rows();
             let tc = &raw_cols[g.table];
@@ -856,23 +873,30 @@ pub fn prove_zk(
                     *slot = rng.ext5();
                 }
                 for limb in 0..5 {
-                    let mut col = vec![Fp::ZERO; max_ext_rows];
-                    for (idx, val) in psi.iter().enumerate() {
-                        col[idx] = val.0[limb];
+                    let block = &mut psi_stack[lay.range(col + limb)];
+                    for (cell, val) in block.iter_mut().zip(&psi) {
+                        *cell = val.0[limb];
                     }
-                    psi_limb_cols.push(col);
                 }
+                col += 5;
                 g_psis.push(psi);
             }
             psi_tables.push(g_psis);
         }
-        let slices: Vec<&[Fp]> = psi_limb_cols.iter().map(|c| c.as_slice()).collect();
-        let stacked = stack_columns(&slices);
-        let wvars = padded_whir_vars(stacked.len().trailing_zeros() as usize);
-        let params = WhirParams::new(wvars, true).expect("psi WHIR schedule");
-        let (comm, state) = dsig_whir::commit(&params, &pad_table_evals(stacked, wvars), rng);
+        let params = WhirParams::new(lay.vars, true).expect("psi WHIR schedule");
+        #[cfg(test)]
+        let tampered = teeth::TAMPER_PSI_BLOCK.get().map(|b| {
+            let mut copy = psi_stack.clone();
+            copy[lay.range(b).start] += Fp::ONE;
+            copy
+        });
+        #[cfg(test)]
+        let committed: &[Fp] = tampered.as_deref().unwrap_or(&psi_stack);
+        #[cfg(not(test))]
+        let committed: &[Fp] = &psi_stack;
+        let (comm, state) = dsig_whir::commit(&params, committed, rng);
         t.absorb(b"dsig-piop/zk/psi-commit", &comm.to_bytes());
-        Some((comm, params, state, wvars, slices.len()))
+        Some((comm, params, state))
     } else {
         None
     };
@@ -880,7 +904,7 @@ pub fn prove_zk(
 
     let mut per_table_claims: Vec<Vec<(Vec<Ext5>, Ext5)>> = vec![Vec::new(); plan.committed.len()];
     let mut libra_whir_claims: Vec<(Vec<Ext5>, Ext5)> = Vec::new();
-    let mut psi_whir_claims: Vec<(Vec<Ext5>, Ext5)> = Vec::new();
+    let mut psi_whir_claims: Vec<(usize, Vec<Ext5>, Ext5)> = Vec::new();
 
     let comm_table_pos = |ti: usize| plan.committed.iter().position(|&x| x == ti);
     let comm_col_ordinal = |ti: usize, col_idx: usize| -> usize {
@@ -902,7 +926,7 @@ pub fn prove_zk(
         let slot = protocol::slots(table, &zc.refs);
         let rows = table.rows();
         let ones = vec![Fp::ONE; rows];
-        let mut tables = vec![Table::plain(Cells::Owned(poly::eq_table(&tau))), Table::plain(Cells::Base { vals: &ones, len: 4 * rows })];
+        let mut tables = vec![SumTable::plain(Cells::Owned(poly::eq_table(&tau))), SumTable::plain(Cells::Base { vals: &ones, len: 4 * rows })];
         tables.extend(zc.refs.iter().map(|&c| hats.table(zc.table, c)));
         let raw_deg = zc.degree + 1; // +1 for `mask_z01` (degree 2 in `(z_0, z_1)`, individual degree 1 each!)
         let (point, finals, sc) = prove_masked_sumcheck(
@@ -941,11 +965,11 @@ pub fn prove_zk(
         let slot = protocol::slots(table, &g.refs);
 
         let ones = vec![Fp::ONE; rows];
-        let mut tables = vec![Table::plain(Cells::Owned(poly::eq_table(&tau))), Table::plain(Cells::Base { vals: &ones, len: 4 * rows })];
+        let mut tables = vec![SumTable::plain(Cells::Owned(poly::eq_table(&tau))), SumTable::plain(Cells::Base { vals: &ones, len: 4 * rows })];
         tables.extend(g.refs.iter().map(|&c| hats.table(g.table, c)));
         let psi_start_in_tabs = tables.len();
         for psi in &psi_tables[gi] {
-            tables.push(Table::plain(Cells::Ext(psi)));
+            tables.push(SumTable::plain(Cells::Ext(psi)));
         }
 
         let raw_deg = 4;
@@ -989,18 +1013,15 @@ pub fn prove_zk(
         t.absorb_ext(b"dsig-piop/zk/inv-col-evals", &committed_evals);
 
         // Record the 5 base-field limbs of each `psi` at `point` (padded with zeros to `n_max + 2`).
-        let (_, _, _, psi_wvars, n_psi_cols) = psi_bundle.as_ref().unwrap();
+        let lay = psi_lay.as_ref().expect("a bus term has a psi block");
         let mut psi_limb_evals = Vec::with_capacity(5 * g.terms.len());
-        let mut pad_pt = point.clone();
-        pad_pt.resize(n_max + 2, Ext5::ZERO);
         for ti_local in 0..g.terms.len() {
             let col_base = 5 * (term_offset + ti_local);
             for limb in 0..5 {
                 let col_idx = col_base + limb;
-                let lv = poly::mle_eval_base(&psi_limb_cols[col_idx], &pad_pt);
+                let lv = poly::mle_eval_base(&psi_stack[lay.range(col_idx)], &point);
                 psi_limb_evals.push(lv);
-                let sp = pad_point(stacked_point(col_idx, *n_psi_cols, &pad_pt), *psi_wvars);
-                psi_whir_claims.push((sp, lv));
+                psi_whir_claims.push((col_idx, lay.point(col_idx, &point), lv));
             }
         }
         t.absorb_ext(b"dsig-piop/zk/inv-psi-evals", &psi_limb_evals);
@@ -1023,7 +1044,7 @@ pub fn prove_zk(
         // Build one lifted numerator table and one lifted `psi` table per term across all `gkrs`,
         // or even faster: sum `(b, k)` into a single degree-2 sum `mask_z01 * sum_j num_j * psi_j`!
         // Each term's numerator and `psi` stay at their own table's `4 rows_t` cells and are
-        // lifted to `4 max_rows` by [`Table::lifted`].
+        // lifted to `4 max_rows` by [`SumTable::lifted`].
         let mut nums: Vec<Vec<Fp>> = Vec::with_capacity(total_terms);
         let mut weights = Vec::with_capacity(total_terms);
         let mut lifts = Vec::with_capacity(total_terms);
@@ -1039,10 +1060,10 @@ pub fn prove_zk(
                 lifts.push((gi, ti_local, rows_t, 1usize << (n_max - n_t)));
             }
         }
-        let mut tables = vec![Table::plain(Cells::Base { vals: &ones, len: 4 * max_rows })];
+        let mut tables = vec![SumTable::plain(Cells::Base { vals: &ones, len: 4 * max_rows })];
         for (num, &(gi, ti_local, rows_t, rep)) in nums.iter().zip(&lifts) {
-            tables.push(Table::lifted(Cells::Base { vals: num, len: num.len() }, rows_t, rep));
-            tables.push(Table::lifted(Cells::Ext(&psi_tables[gi][ti_local]), rows_t, rep));
+            tables.push(SumTable::lifted(Cells::Base { vals: num, len: num.len() }, rows_t, rep));
+            tables.push(SumTable::lifted(Cells::Ext(&psi_tables[gi][ti_local]), rows_t, rep));
         }
 
         let raw_deg = 3; // `mask_z01 * num * psi`
@@ -1072,7 +1093,7 @@ pub fn prove_zk(
         );
 
         let zeta = &pt_bus[n_max..n_max + 2];
-        let (_, _, _, psi_wvars, n_psi_cols) = psi_bundle.as_ref().unwrap();
+        let lay = psi_lay.as_ref().expect("a bus term has a psi block");
         let mut table_evals = Vec::with_capacity(plan.gkrs.len());
         let mut t_off = 0usize;
         for g in &plan.gkrs {
@@ -1091,17 +1112,14 @@ pub fn prove_zk(
                     per_table_claims[pos].push((stacked_point(ord, n_comms[g.table], &sub_pt), val));
                 }
             }
-            let mut pad_pt = sub_pt.clone();
-            pad_pt.resize(n_max + 2, Ext5::ZERO);
             let mut psi_evals = Vec::with_capacity(5 * g.terms.len());
             for ti_local in 0..g.terms.len() {
                 let col_base = 5 * (t_off + ti_local);
                 for limb in 0..5 {
                     let col_idx = col_base + limb;
-                    let lv = poly::mle_eval_base(&psi_limb_cols[col_idx], &pad_pt);
+                    let lv = poly::mle_eval_base(&psi_stack[lay.range(col_idx)], &sub_pt);
                     psi_evals.push(lv);
-                    let sp = pad_point(stacked_point(col_idx, *n_psi_cols, &pad_pt), *psi_wvars);
-                    psi_whir_claims.push((sp, lv));
+                    psi_whir_claims.push((col_idx, lay.point(col_idx, &sub_pt), lv));
                 }
             }
             t.absorb_ext(b"dsig-piop/zk/bus-col-evals", &comm_evals);
@@ -1126,9 +1144,10 @@ pub fn prove_zk(
     drop(hats);
     drop(batch);
     let mut jobs = vec![(batch_params, Some(batch_state), batch_claims, None)];
+    drop(psi_stack);
     let psi_commit = match psi_bundle {
-        Some((comm, params, state, _, _)) => {
-            jobs.push((params, Some(state), psi_whir_claims, None));
+        Some((comm, params, state)) => {
+            jobs.push((params, Some(state), psi_claims(psi_whir_claims), None));
             Some(comm)
         }
         None => None,
@@ -1206,21 +1225,19 @@ pub fn verify_zk(
     let alpha = t.challenge_ext();
     let bpows = protocol::powers(t.challenge_ext(), protocol::max_arity(desc));
 
-    let total_terms: usize = plan.gkrs.iter().map(|g| g.terms.len()).sum();
-    let psi_info = if total_terms > 0 {
-        let n_psi_cols = 5 * total_terms;
-        let psi_wvars = padded_whir_vars(n_max + 2 + column_vars(n_psi_cols));
-        let params = WhirParams::new(psi_wvars, true).map_err(|_| ZkVerifyError::Shape)?;
-        let comm = proof.psi_commit.as_ref().unwrap();
-        t.absorb(b"dsig-piop/zk/psi-commit", &comm.to_bytes());
-        Some((params, psi_wvars, n_psi_cols))
-    } else {
-        None
+    let psi_info = match psi_layout(desc, &plan) {
+        Some(lay) => {
+            let params = WhirParams::new(lay.vars, true).map_err(|_| ZkVerifyError::Shape)?;
+            let comm = proof.psi_commit.as_ref().ok_or(ZkVerifyError::Shape)?;
+            t.absorb(b"dsig-piop/zk/psi-commit", &comm.to_bytes());
+            Some((params, lay))
+        }
+        None => None,
     };
 
     let mut per_table_claims: Vec<Vec<(Vec<Ext5>, Ext5)>> = vec![Vec::new(); plan.committed.len()];
     let mut libra_whir_claims: Vec<(Vec<Ext5>, Ext5)> = Vec::new();
-    let mut psi_whir_claims: Vec<(Vec<Ext5>, Ext5)> = Vec::new();
+    let mut psi_whir_claims: Vec<(usize, Vec<Ext5>, Ext5)> = Vec::new();
     let mut slot_cursor = 0usize;
 
     let comm_table_pos = |ti: usize| plan.committed.iter().position(|&x| x == ti);
@@ -1325,9 +1342,7 @@ pub fn verify_zk(
         t.absorb_ext(b"dsig-piop/zk/inv-col-evals", &ic.committed_evals);
         t.absorb_ext(b"dsig-piop/zk/inv-psi-evals", &ic.psi_evals);
 
-        let (_, psi_wvars, n_psi_cols) = psi_info.as_ref().unwrap();
-        let mut pad_pt = point.clone();
-        pad_pt.resize(n_max + 2, Ext5::ZERO);
+        let (_, lay) = psi_info.as_ref().ok_or(ZkVerifyError::Shape)?;
         let mut psi_combined = Vec::with_capacity(g.terms.len());
         for ti_local in 0..g.terms.len() {
             let col_base = 5 * (term_offset + ti_local);
@@ -1335,8 +1350,7 @@ pub fn verify_zk(
             for limb in 0..5 {
                 let v = ic.psi_evals[5 * ti_local + limb];
                 lv[limb] = v;
-                let sp = pad_point(stacked_point(col_base + limb, *n_psi_cols, &pad_pt), *psi_wvars);
-                psi_whir_claims.push((sp, v));
+                psi_whir_claims.push((col_base + limb, lay.point(col_base + limb, &point), v));
             }
             psi_combined.push(combine_ext5_limbs(&lv));
         }
@@ -1375,7 +1389,7 @@ pub fn verify_zk(
 
         let zeta = &pt_bus[n_max..n_max + 2];
         let mask_val = (Ext5::ONE - zeta[0]) * (Ext5::ONE - zeta[1]);
-        let (_, psi_wvars, n_psi_cols) = psi_info.as_ref().unwrap();
+        let (_, lay) = psi_info.as_ref().ok_or(ZkVerifyError::Shape)?;
 
         let mut expected_sum = Ext5::ZERO;
         let mut t_off = 0usize;
@@ -1398,8 +1412,6 @@ pub fn verify_zk(
             t.absorb_ext(b"dsig-piop/zk/bus-col-evals", comm_evals);
             t.absorb_ext(b"dsig-piop/zk/bus-psi-evals", psi_evals);
 
-            let mut pad_pt = sub_pt.clone();
-            pad_pt.resize(n_max + 2, Ext5::ZERO);
             let slot = protocol::slots(table, &g.refs);
             for (ti_local, &(b, k)) in g.terms.iter().enumerate() {
                 let col_base = 5 * (t_off + ti_local);
@@ -1407,8 +1419,7 @@ pub fn verify_zk(
                 for limb in 0..5 {
                     let v = psi_evals[5 * ti_local + limb];
                     lv[limb] = v;
-                    let sp = pad_point(stacked_point(col_base + limb, *n_psi_cols, &pad_pt), *psi_wvars);
-                    psi_whir_claims.push((sp, v));
+                    psi_whir_claims.push((col_base + limb, lay.point(col_base + limb, &sub_pt), v));
                 }
                 let psi_v = combine_ext5_limbs(&lv);
                 let term = &desc.buses()[b].terms()[k];
@@ -1433,8 +1444,8 @@ pub fn verify_zk(
         _ => return Err(ZkVerifyError::Shape),
     }
     let mut jobs = vec![(batch_params, &proof.batch_commit, batch_claims, &proof.batch_whir_proof)];
-    if let (Some((params, _, _)), Some(comm), Some(wp)) = (&psi_info, &proof.psi_commit, &proof.psi_whir_proof) {
-        jobs.push((params.clone(), comm, psi_whir_claims, wp));
+    if let (Some((params, _)), Some(comm), Some(wp)) = (&psi_info, &proof.psi_commit, &proof.psi_whir_proof) {
+        jobs.push((params.clone(), comm, psi_claims(psi_whir_claims), wp));
     }
     let checks = dsig_field::par::map_range(jobs.len(), 1, |j| {
         let (params, comm, claims, wp) = &jobs[j];
@@ -1449,22 +1460,25 @@ pub fn verify_zk(
     Ok(crate::oracle::Claims::new(desc).keccak)
 }
 
-/// Hooks for the batched opening's teeth: commit a batch whose block `TAMPER_BLOCK` differs from
-/// the one the sumchecks read in its first cell, and run a weakened protocol that leaves block
-/// `DROP_BLOCK`'s claims out of the batched opening (prover and verifier both).
+/// Hooks for the batched openings' teeth: commit a batch (or `psi` stack) whose block
+/// `TAMPER_BLOCK` (`TAMPER_PSI_BLOCK`) differs from the one the sumchecks read in its first cell,
+/// and run a weakened protocol that leaves block `DROP_BLOCK`'s (`DROP_PSI_BLOCK`'s) claims out
+/// of the opening, prover and verifier both.
 #[cfg(test)]
 mod teeth {
     thread_local! {
         pub static TAMPER_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
         pub static DROP_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+        pub static TAMPER_PSI_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+        pub static DROP_PSI_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use crate::test_common as common;
+    use dsig_whir::stack_columns;
 
     /// The batch layout packs largest first and pins the offsets `Dsig.Piop.Batch` computes for
     /// widths `[12, 10, 10, 4]` (`packFrom [12, 10, 10, 4] 0 = [0, 4096, 5120, 6144]`), here given
@@ -1482,6 +1496,34 @@ mod tests {
         for b in 0..4 {
             let z: Vec<Ext5> = (0..layout.blocks[b].0).map(|_| rng.ext5()).collect();
             assert_eq!(poly::mle_eval_base(&batch, &layout.point(b, &z)), poly::mle_eval_base(&batch[layout.range(b)], &z), "block {b}");
+        }
+    }
+
+    /// Tooth: the same for the `psi` commitment, on `detvpa_json` (32- and 64-row tables on
+    /// LogUp buses, so its `psi` blocks have two sizes): a `psi` limb column committed with one
+    /// cell off is rejected by the `psi` opening, for a block of each size, and accepted when that
+    /// block's claims are left out.
+    #[test]
+    fn tooth_a_tampered_psi_block_is_caught_by_its_claims() {
+        let desc = common::load(common::DETVPA_CBOR, common::DETVPA_PIN);
+        let w = common::detvpa_witness(&desc, r#"{"a":"secret"}"#, 6..12);
+        let lay = psi_layout(&desc, &Schedule::new(&desc)).expect("detvpa_json has bus terms");
+        let widths: Vec<usize> = lay.blocks.iter().map(|b| b.0).collect();
+        let small = (0..widths.len()).find(|&b| widths[b] < *widths.iter().max().unwrap()).expect("two psi block sizes");
+        let large = (0..widths.len()).find(|&b| widths[b] == *widths.iter().max().unwrap()).unwrap();
+        let run = |tamper: Option<usize>, drop: Option<usize>| {
+            teeth::TAMPER_PSI_BLOCK.set(tamper);
+            teeth::DROP_PSI_BLOCK.set(drop);
+            let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([4; 32]), &mut Transcript::new(common::PROTOCOL)).unwrap();
+            let got = verify_zk(&w.public_inputs(), &proof, &mut Transcript::new(common::PROTOCOL));
+            teeth::TAMPER_PSI_BLOCK.set(None);
+            teeth::DROP_PSI_BLOCK.set(None);
+            got
+        };
+        run(None, None).expect("honest proof verifies");
+        for b in [small, large] {
+            assert!(matches!(run(Some(b), None), Err(ZkVerifyError::Whir(_))), "tampered psi block {b} is rejected");
+            run(Some(b), Some(b)).unwrap_or_else(|e| panic!("without psi block {b}'s claims the tampering passes: {e:?}"));
         }
     }
 
@@ -1534,14 +1576,14 @@ mod tests {
                 replicate(&|i| ext[i]),
             ];
             let weight = rng.ext5();
-            let run = |tables: Vec<Table<'_>>| {
+            let run = |tables: Vec<SumTable<'_>>| {
                 let mut pool = LibraPool::new(n_max + 2, &mut XofRng::from_seed([5; 32]));
                 let mut claims = Vec::new();
                 let (point, finals, sc) = prove_masked_sumcheck(
                     tables,
                     3,
                     |lo, step, degree, out, work| {
-                        eval_line(lo, step, degree, |v| weight * v[0] * v[1] * v[2] + v[1] + v[0] * v[2], out, work)
+                        eval_line(lo, step, degree, |v| v.iter().fold(weight, |acc, x| acc * *x) + v.iter().copied().sum::<Ext5>(), out, work)
                     },
                     &mut pool,
                     MIN_WHIR_VARS,
@@ -1551,11 +1593,11 @@ mod tests {
                 (point, finals, sc.rounds, claims)
             };
             let got = run(vec![
-                Table::lifted(Cells::Base { vals: &base, len: base.len() }, rows, rep),
-                Table::lifted(Cells::Base { vals: &public, len: 4 * rows }, rows, rep),
-                Table::lifted(Cells::Ext(&ext), rows, rep),
+                SumTable::lifted(Cells::Base { vals: &base, len: base.len() }, rows, rep),
+                SumTable::lifted(Cells::Base { vals: &public, len: 4 * rows }, rows, rep),
+                SumTable::lifted(Cells::Ext(&ext), rows, rep),
             ]);
-            let want = run(explicit.iter().map(|v| Table::plain(Cells::Ext(v))).collect());
+            let want = run(explicit.iter().map(|v| SumTable::plain(Cells::Ext(v))).collect());
             assert_eq!(got, want, "n_t = {n_t}");
             if rep == 1 || rows == 1 {
                 continue;
@@ -1563,9 +1605,9 @@ mod tests {
             // Tooth: the same cells lifted with the wrong split between `x` and the replicated
             // variables give other round messages, so the equality above pins the layout.
             let wrong = run(vec![
-                Table::lifted(Cells::Base { vals: &base, len: base.len() }, rows / 2, rep),
-                Table::lifted(Cells::Base { vals: &public, len: 4 * rows }, rows, rep),
-                Table::lifted(Cells::Ext(&ext), rows, rep),
+                SumTable::lifted(Cells::Base { vals: &base, len: base.len() }, rows / 2, rep),
+                SumTable::lifted(Cells::Base { vals: &public, len: 4 * rows }, rows, rep),
+                SumTable::lifted(Cells::Ext(&ext), rows, rep),
             ]);
             assert_ne!(wrong.2, want.2, "n_t = {n_t}");
         }
@@ -1585,7 +1627,8 @@ mod tests {
             let slices: Vec<&[Fp]> = pool.bank.limbs.iter().map(|v| v.as_slice()).collect();
             let stack = stack_columns(&slices);
             let wvars = padded_whir_vars(stack.len().trailing_zeros() as usize);
-            let stack = pad_table_evals(stack, wvars);
+            let mut stack = stack;
+            stack.resize(1 << wvars, Fp::ZERO);
 
             let mut table: Vec<Ext5> = (0..1 << m).map(|_| rng.ext5()).collect();
             let rest: Ext5 = table[1..].iter().copied().sum();
@@ -1593,7 +1636,7 @@ mod tests {
 
             let mut p_claims = Vec::new();
             let (point, finals, sc) = prove_masked_sumcheck(
-                vec![Table::plain(Cells::Owned(table))],
+                vec![SumTable::plain(Cells::Owned(table))],
                 raw_deg,
                 |lo, step, degree, out, work| eval_line(lo, step, degree, |v| v[0], out, work),
                 &mut pool,

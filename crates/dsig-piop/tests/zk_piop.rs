@@ -42,62 +42,6 @@ fn absorb_exts_into_hist(xs: &[Ext5], h: &mut [u64; BINS]) {
     }
 }
 
-fn char_code(c: char) -> u64 {
-    match c {
-        '{' => 1,
-        '}' => 2,
-        '[' => 3,
-        ']' => 4,
-        '"' => 5,
-        '\\' => 6,
-        ',' => 8,
-        ':' => 9,
-        c if c.is_ascii_digit() => 10,
-        c if c.is_ascii_alphabetic() => 7,
-        c => panic!("no code for {c:?}"),
-    }
-}
-
-fn vpa_doc_witness<'d>(desc: &'d dsig_piop::PiopDescriptor, text: &str, redacted: core::ops::Range<usize>) -> dsig_piop::Witness<'d> {
-    let delta: Vec<Vec<u64>> =
-        ["st", "ch", "red", "nxt", "call", "ret", "ssym"].iter().map(|c| fixed(desc, "delta", c)).collect();
-    let find = |st: u64, ch: u64, red: u64| (0..64).find(|&k| delta[0][k] == st && delta[1][k] == ch && delta[2][k] == red).unwrap();
-    let mut ch: Vec<u64> = text.chars().map(char_code).collect();
-    ch.resize(32, 0);
-    let red: Vec<u64> = (0..32).map(|i| redacted.contains(&i) as u64).collect();
-    let mut cols = vec![vec![0u64; 32]; 6];
-    let (mut mate, mut m_delta, mut m_range) = (vec![0u64; 32], vec![0u64; 64], vec![0u64; 32]);
-    let (mut st, mut depth, mut stack) = (0u64, 0u64, Vec::new());
-    for i in 0..32 {
-        let k = find(st, ch[i], red[i]);
-        m_delta[k] += 1;
-        let (nxt, call, ret, ssym) = (delta[3][k], delta[4][k], delta[5][k], delta[6][k]);
-        for (c, v) in [st, depth, nxt, call, ret, ssym].into_iter().enumerate() {
-            cols[c][i] = v;
-        }
-        if call == 1 {
-            stack.push(i as u64);
-        }
-        if ret == 1 {
-            mate[i] = stack.pop().unwrap();
-            m_range[i - mate[i] as usize - 1] += 1;
-        }
-        depth = depth + call - ret;
-        st = nxt;
-    }
-    let mut w = dsig_piop::Witness::new(desc);
-    set(&mut w, "tok", "ch", &ch);
-    set(&mut w, "tok", "red", &red);
-    set(&mut w, "tok", "pub_ch", &(0..32).map(|i| if red[i] == 1 { 0 } else { ch[i] }).collect::<Vec<_>>());
-    for (name, col) in ["st", "depth", "nxt", "call", "ret", "ssym"].iter().zip(&cols) {
-        set(&mut w, "tok", name, col);
-    }
-    set(&mut w, "tok", "mate", &mate);
-    set(&mut w, "delta", "m", &m_delta);
-    set(&mut w, "range", "m", &m_range);
-    w
-}
-
 #[test]
 fn zk_piop_accepts_honest_and_rejects_bad_witness() {
     let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
@@ -109,7 +53,7 @@ fn zk_piop_accepts_honest_and_rejects_bad_witness() {
 
     // Also test a `Before` + `LinMem` + `LogUp` descriptor (`detvpa_json`) with redacted characters!
     let vpa_desc = load(DETVPA_CBOR, DETVPA_PIN);
-    let vpa_w = vpa_doc_witness(&vpa_desc, r#"{"a":"secret"}"#, 6..12);
+    let vpa_w = detvpa_witness(&vpa_desc, r#"{"a":"secret"}"#, 6..12);
     let (vpa_proof, _) = prove_zk(&vpa_w, &mut rng, &mut Transcript::new(PROTOCOL)).unwrap();
     let _ = verify_zk(&vpa_w.public_inputs(), &vpa_proof, &mut Transcript::new(PROTOCOL)).unwrap();
 
@@ -124,8 +68,8 @@ fn distinct_witnesses_for_same_public_statement_produce_indistinguishable_unifor
     // Same public statement on `detvpa_json`: positions 6..12 are redacted (`red = 1`), so two
     // distinct secret redacted JSON payloads (`"secret"` vs `"987654"`) share IDENTICAL `PublicInputs`!
     let desc = load(DETVPA_CBOR, DETVPA_PIN);
-    let w_a = vpa_doc_witness(&desc, r#"{"a":"secret"}"#, 6..12);
-    let w_b = vpa_doc_witness(&desc, r#"{"a":"987654"}"#, 6..12);
+    let w_a = detvpa_witness(&desc, r#"{"a":"secret"}"#, 6..12);
+    let w_b = detvpa_witness(&desc, r#"{"a":"987654"}"#, 6..12);
     assert_eq!(w_a.get("tok", "pub_ch"), w_b.get("tok", "pub_ch"));
 
     // Negative control first: unmasked `prove` is deterministic and immediately distinguishes `w_a` vs `w_b`.
@@ -190,8 +134,10 @@ fn distinct_witnesses_for_same_public_statement_produce_indistinguishable_unifor
 /// The proof bytes under a seeded rng, pinned by their Keccak-256: the box descriptor (one table
 /// size) and `detvpa_json` (32- and 64-row tables on LogUp buses, so its smaller tables' bus terms
 /// are lifted in the channel sumcheck). A prover change that keeps these digests changes nothing a
-/// proof carries; one that changes them must say why and re-pin. Last re-pinned when every
-/// committed table and the Libra masks moved into one batched commitment and opening.
+/// proof carries; one that changes them must say why and re-pin. Re-pinned when every committed
+/// table and the Libra masks moved into one batched commitment and opening, and (`detvpa_json`
+/// only: the box descriptor has one table size, so its `psi` layout did not move) when each `psi`
+/// limb column became a block at its own table's size.
 #[test]
 fn seeded_proof_bytes_are_pinned() {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
@@ -204,14 +150,14 @@ fn seeded_proof_bytes_are_pinned() {
     let vpa = load(DETVPA_CBOR, DETVPA_PIN);
     let got = [
         digest(&box_witness(&desc, &BOX_EDGES, &[0, 4, 9]), 11),
-        digest(&vpa_doc_witness(&vpa, r#"{"a":"secret"}"#, 6..12), 12),
+        digest(&detvpa_witness(&vpa, r#"{"a":"secret"}"#, 6..12), 12),
     ];
     println!("seeded proof digests: {got:?}");
     assert_eq!(
         got,
         [
             "867813a7d90aaa3043ae64cd68815869eede84dc208b4f37464d3e26e72e466b",
-            "511d44757f74080ea6668fe2adf1fd09f197ee131c84f0bfb1cc5a7f8fe9a90a",
+            "5e959def1e9b711129df0ae974917da5e998a6a1dd204bfd319b60b4d5afeb5b",
         ]
     );
 }
