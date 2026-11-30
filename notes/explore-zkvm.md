@@ -215,7 +215,19 @@ of the proof (2,734,416 bytes), which is section 3's third point.
 * The verifier's `W~(rho')` costs 12 ms (a lookup per wire occurrence, 229,384 of them):
   design C (word rows) or a committed sparse matrix would cut it.
 * Zero knowledge: `XorAndCo` has no masked mode.
-* P-256: the change that matters most after this one. Keep `F_p` arithmetic in its own
-  commitment and glue it to the bit table by a MAC (Longfellow, Protocol 3.8) instead of
-  evaluating its columns as bits and bridging. Not built; owned with `passkey-zk` and
+* P-256: the change that matters most after this one, designed here and not built. Today
+  (`docs/PASSKEY.md`) its 2,738,856-byte proof is the descriptor's PIOP (445,162), the
+  evaluations of all its committed columns as bits of the spine table (1,427,040) and the BitZ
+  bridges of those evaluations (865,626). Only about 768 of those bits are read by anything else
+  (the 256-bit digest `e` and the two 256-bit key coordinates, through the wiring). The design:
+  commit the descriptor's internal columns in its own `F_p` commitment (WHIR, as `dsig-piop`
+  already does for a standalone proof), and put only the interface columns on the bit table,
+  bridged once. Cost model, every figure an estimate to be measured: the bit evaluations and
+  bridges scale with the bridged columns, so dropping from all columns to the interface removes
+  most of the 2.29 MB; the WHIR openings of the internal columns are added back (the standalone
+  `sha256_circuit` proof, 1.70 MB for 310 columns, is the nearest measured comparison and says
+  this is not free). The alternative with the cheapest glue is Longfellow's: a MAC `a x + b` over
+  `GF(2^k)` computed in both circuits after both commitments (Protocol 3.8 of 2024/2010), which
+  costs a few gates per shared word instead of a grand product per bridged column. Which wins
+  depends on that WHIR cost, which is the first thing to measure; owned with `passkey-zk` and
   `dsig-realcrypto-zk`.
