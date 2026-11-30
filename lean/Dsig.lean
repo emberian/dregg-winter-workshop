@@ -162,7 +162,6 @@ import Dsig.Emit.Aes128GcmTeethGhBool
 import Dsig.Emit.P256EcdsaDescriptor
 import Dsig.Emit.P256EcdsaSound
 import Dsig.Emit.P256EcdsaASound
-import Dsig.Emit.P256EcdsaASound
 import Dsig.Emit.P256.EcdsaKeyTeeth
 import Dsig.Emit.P256.Link
 import Dsig.Emit.MlDsa65Descriptor
