@@ -321,3 +321,21 @@ fn the_lowered_table_computes_the_gates_wires() {
         assert_eq!(gates.wires(&input), lowered.wires(&input), "k = {k}");
     }
 }
+
+/// The lowered artifact is bound to the gate table row by row: a lowered table with one row's
+/// `C` form changed (here a gate's constant flipped) has the right counts and parses, and the
+/// system refuses it.
+#[test]
+fn tooth_lowered_table_from_another_program() {
+    let gates = include_str!("../artifacts/sha_msg.gates");
+    let lowered = include_str!("../artifacts/sha_msg.xorand");
+    System::new(panzk_zkvm::program::Shape::new(4), gates, Backend::XorAnd, Some(lowered)).unwrap();
+    let mut lines: Vec<String> = lowered.lines().map(str::to_owned).collect();
+    let k = 1 + lines[1..].iter().position(|l| l.split('|').nth(3).is_some_and(|c| c.trim().starts_with('0'))).unwrap();
+    let fields: Vec<String> = lines[k].split('|').map(str::to_owned).collect();
+    let c = fields[3].trim().replacen('0', "1", 1);
+    lines[k] = format!("{}|{}|{}| {c}", fields[0], fields[1], fields[2]);
+    let forged = lines.join("\n") + "\n";
+    assert!(panzk_xorand::Circuit::parse(&forged).is_ok());
+    assert!(matches!(System::new(panzk_zkvm::program::Shape::new(4), gates, Backend::XorAnd, Some(&forged)), Err(SliceError::Artifact(_))));
+}
