@@ -514,7 +514,7 @@ impl LpnSettleKey {
         Self::generate_with_probes(hint, seeds, LPN_PROBES)
     }
 
-    /// The weakened checker of the integrity tooth (`probes = 0` accepts every product); not reachable outside tests.
+    /// The weakened checker for the integrity test (`probes = 0` accepts every product); not reachable outside tests.
     #[cfg(test)]
     fn generate_weakened(hint: &LpnWeightHint, seeds: &SeedSource, probes: usize) -> Self {
         Self::generate_with_probes(hint, seeds, probes)
@@ -703,11 +703,11 @@ mod tests {
         assert!(same <= 2, "{same} entries of X' equal X");
     }
 
-    /// Tooth (integrity): the miner adds `1` to one entry of `Y`. The four secret probes reject it and retire the key,
+    /// Integrity: the miner adds `1` to one entry of `Y`. The four secret probes reject it and retire the key,
     /// which then refuses even the honest product; with zero probes the wrong product settles and the client's output
     /// is wrong at that entry.
     #[test]
-    fn tooth_freivalds_rejects_wrong_product_weakened_accepts() {
+    fn wrong_product_entry_is_refused_and_retires_the_key() {
         let (k, n, t_tok) = (256, 64, 2);
         let w = toy_weight(k, n, 2);
         let x = toy_x(t_tok, k, 9);
@@ -767,7 +767,7 @@ mod tests {
         assert!(matches!(LpnWeightHint::precompute(&pubm, big), Err(LpnReject::OutputRange { .. })));
     }
 
-    /// Tooth (binding to `L`): a hint built under seed A is refused by custodians masking under seed B with the same
+    /// Binding to `L`: a hint built under seed A is refused by custodians masking under seed B with the same
     /// parameters. Without the check (the hint's `L_A^T W` against masks `H L_B^T`), the probes, which involve only
     /// `W`, accept and the output is off by `sum_c H_c (L_B - L_A)^T W`.
     #[test]
@@ -781,7 +781,7 @@ mod tests {
         assert!(c.offline(&pub_a, &hint_a, t_tok).is_ok());
     }
 
-    /// Tooth (binding): a correction of batch 1 refuses the settlement of batch 0 (same shapes, same weight), which
+    /// Binding to the batch: a correction of batch 1 refuses the settlement of batch 0 (same shapes, same weight), which
     /// would otherwise subtract the wrong `C` from the wrong `Y`.
     #[test]
     fn unmask_refuses_settlement_of_another_batch() {
@@ -810,7 +810,7 @@ mod tests {
         }
     }
 
-    /// Tooth (one call per settlement): custodian 0's message of one input with custodians 1 and 2's messages of
+    /// One call per settlement: custodian 0's message of one input with custodians 1 and 2's messages of
     /// another. The probes alone accept it (`Y` is the product of the mixed `X'`), and the output would be
     /// `(x_0 + x'_1 + x'_2) W`, neither input's product; `settle` refuses partials of different calls.
     #[test]

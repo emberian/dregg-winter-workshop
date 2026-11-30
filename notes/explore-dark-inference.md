@@ -63,9 +63,9 @@ centered lift returns the integer product.
   as the hook's 3-party combine.
 * Binding: the hint owns its weight and records the `L` it was computed under, in private fields set only by the
   constructors. Custodians refuse a hint from another `L`, because the probes involve only `W` and would not see the
-  wrong correction (tooth `offline_refuses_hint_of_another_l`). Every message, partial and correction carries the
+  wrong correction (test `offline_refuses_hint_of_another_l`). Every message, partial and correction carries the
   call id of its input sharing. `settle` refuses partials of different calls, which the probes alone would accept
-  as the product of a mixed `X'` (tooth `settle_refuses_partials_of_different_calls`), and `unmask` refuses another
+  as the product of a mixed `X'` (test `settle_refuses_partials_of_different_calls`), and `unmask` refuses another
   call's or another batch's settlement.
 
 **Parameters, and the review finding that changed them.**
@@ -87,7 +87,7 @@ centered lift returns the integer product.
 **Tests** (`cargo test --lib lpn_mask`, 12 tests, all on toy sizes):
 
 * exact round trip with `-128` inputs;
-* integrity tooth: `Y + 1` at one entry is rejected and retires the key; with zero probes it is accepted and the
+* integrity: `Y + 1` at one entry is rejected and retires the key; with zero probes it is accepted and the
   client's output is wrong at exactly that entry;
 * partials out of order are refused;
 * a correction for another weight is refused, and so is a hint built under another `L`;

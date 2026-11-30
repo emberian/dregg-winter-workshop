@@ -19,7 +19,7 @@ Results:
 3. `lpn_output_congr`: given the settled product, the share, mask, hint and correction relations, the output is
    congruent to `X * W` modulo any `p`. `lpn_output_exact`: for `p = M31`, `|x| <= 128` and column `L1` norms of `W`
    at most `l1` with `2 * 128 * l1 < p` (the check in `LpnWeightHint::precompute`; `|x| <= 128` covers every `i8`),
-   it equals `X * W`. Tooth: `tooth_centered_needs_bound` (an entry `>= p / 2` comes back wrong).
+   it equals `X * W`. `centered_wrong_for_entry_at_half_p`: an entry `>= p / 2` comes back wrong, so the bound is needed.
    `lpn_wrong_output_rare` composes the two: if any reconstructed entry differs from `X * W`, then the probe tuples
    that accept number at most `p^(4N) / p^4`.
 4. `deployed_dual_ok`: at the deployed `(K, m*, t)`, `prod_{i < m*} (K - t - i) * 2^130 <= prod_{i < m*} (K - i)`, and
@@ -168,8 +168,8 @@ theorem centered_m31 (z v : Int) (hd : (2147483647 : Int) ∣ z - v) (hv : 2 * v
   unfold centered
   split <;> omega
 
-/-- Tooth: without the bound, an entry `v = (p + 1) / 2` comes back as `v - p`. -/
-theorem tooth_centered_needs_bound : centered 2147483647 1073741824 = 1073741824 - 2147483647 := by
+/-- Without the bound, an entry `v = (p + 1) / 2` comes back as `v - p`. -/
+theorem centered_wrong_for_entry_at_half_p : centered 2147483647 1073741824 = 1073741824 - 2147483647 := by
   unfold centered; decide
 
 theorem natAbs_ringSum_le : ∀ (k : Nat) (f : Fin k → Int), (ringSum k f).natAbs ≤ ringSum k (fun t => (f t).natAbs)
