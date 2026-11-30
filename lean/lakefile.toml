@@ -17,3 +17,7 @@ root = "HgEmit"
 [[lean_exe]]
 name = "dsig-satcheck"
 root = "SatCheck"
+
+[[lean_exe]]
+name = "dsig-wiringkat"
+root = "WiringKat"
