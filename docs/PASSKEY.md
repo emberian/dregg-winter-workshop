@@ -229,7 +229,8 @@ need P-256 proved in zero knowledge over `F_p` with `x`, `y` and `e` committed r
 
 **The binary half on both backends, measured.** `examples/binary_zk_spine.rs` proves the same
 rows on the hiding spine (`XorAndZkCo` and `WiringZk`, each claim as a linear row the wiring
-fixes), at `065eebf` on the same box:
+fixes), at `065eebf` on the same box; the VOLE-in-the-head columns are the `afbc734` run above
+(the same rows and the same box, load about 40, so the times are indicative and the sizes exact):
 
 | shape | hiding spine | VOLE FAEST-128s | VOLE QROM-s |
 | --- | --- | --- | --- |
