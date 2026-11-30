@@ -109,6 +109,39 @@ theorem emod_r_sub (x y : Int) :
 gadgets that multiply two variable wires bound the product themselves. -/
 theorem pow59 : (2 : Nat) ^ 59 = 576460752303423488 := by decide
 
+/-! ## Witness hints
+
+How the honest prover computes a witness wire from wires created before it (the values the Rust
+`Lower` computes in honest mode). An `HExpr` is a natural number computed from canonical wire
+values; it is never read by the constraints, so a wrong hint gives an unsatisfied circuit, not an
+unsound one. -/
+
+inductive HExpr where
+  | wire (w : Nat)
+  | lit (n : Nat)
+  /-- `a - b`, `0` when `b > a` (`saturating_sub`). -/
+  | satSub (a b : HExpr)
+  /-- `a / d` and `a % d`, both `0` when `d = 0` (`checked_div`/`checked_rem`, `(0, 0)` else). -/
+  | div (a d : HExpr)
+  | mod (a d : HExpr)
+  | shr (a : HExpr) (k : Nat)
+  | band (a : HExpr) (m : Nat)
+  | addc (a : HExpr) (c : Nat)
+  /-- `[a < b]`, `[a = b]`. -/
+  | lt (a b : HExpr)
+  | eq (a b : HExpr)
+  /-- `b - 1 - a` when `a < b`, else `a - b` (the gap of `Lower::ltu`). -/
+  | gap (a b : HExpr)
+  /-- `a`, or `0` when `a ≥ 2^bits` (`alloc_ranged` on a value that does not fit). -/
+  | fit (bits : Nat) (a : HExpr)
+  deriving DecidableEq, Repr
+
+inductive Hint where
+  | val (e : HExpr)
+  /-- `(x - y)⁻¹`, `0` when `x = y`. -/
+  | invDiff (x y : Nat)
+  deriving DecidableEq, Repr
+
 /-! ## Generator state -/
 
 structure LSt where
@@ -119,6 +152,8 @@ structure LSt where
   zeros : List Nat
   one : Option Nat
   consts : List (Nat × Fp61)
+  /-- `(witness wire, hint)`, newest first; attached by the lowering (`WeldRegion.lean`). -/
+  hints : List (Nat × Hint) := []
 
 /-- The table of every range lookup: `[0, 2^8)`. -/
 def rangeTable : List Fp61 := (List.range 256).map Fp61.ofNat
@@ -1719,7 +1754,7 @@ def evalEdges : List Edge → Assign → Assign
 /-- The assignment of a state's wires from the values `base` of its inputs and witnesses. -/
 def fill (st : LSt) (base : Assign) : Assign := evalEdges st.edges.reverse base
 
-def emptySt (n : Nat) : LSt := ⟨n, [], [], [], [], none, []⟩
+def emptySt (n : Nat) : LSt := ⟨n, [], [], [], [], none, [], []⟩
 
 /-- Values from a list, `0` elsewhere. -/
 def vals (xs : List (Nat × Nat)) : Assign := fun w =>
