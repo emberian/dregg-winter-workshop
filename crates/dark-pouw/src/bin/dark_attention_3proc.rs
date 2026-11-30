@@ -829,7 +829,9 @@ fn gdn_bench(args: &[String]) -> Result<(), String> {
     let chunks: Vec<usize> = arg(args, "--chunks").unwrap_or_else(|| "16,32,64".into()).split(',').map(|x| x.parse().unwrap()).collect();
     let mut st = Stream::new(&urandom32(), "client/gdn/a", 0);
     let a_coef: Vec<f64> = (0..heads).map(|_| (st.below(1 << 20) as f64 / (1u64 << 20) as f64 * 3.0 - 1.0).exp()).collect();
-    let shape = |c: usize, steps: usize| gdn::GdnShape { heads, dk, dv: dk, chunk: c, steps, a_coef: a_coef.clone() };
+    // the public gate-input bound: Qwen3.5-0.8B's weights give at most 106 (projection_in_table, attention_falsifiers)
+    let gate_bound: f64 = arg(args, "--gate-bound").map(|s| s.parse().unwrap()).unwrap_or(106.05);
+    let shape = |c: usize, steps: usize| gdn::GdnShape { heads, dk, dv: dk, chunk: c, steps, a_coef: a_coef.clone(), gate_bound };
     // largest over the custodians of the sum over the stages named `prefix*`
     let per = |r: &gdn::GdnRun, prefix: &str, key: &str| -> f64 {
         r.custodians

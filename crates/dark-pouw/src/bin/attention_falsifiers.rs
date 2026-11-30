@@ -121,7 +121,24 @@ struct Shift {
     frac: u32,
 }
 
+/// The table's error against `f`: every bucket, both window cases (bucket `b` at `dx` and, when the masked opening
+/// carries, bucket `b + 1` at `dx - 2^frac_bits`), at `dx` = 0, the bucket's middle and its last tick. A sampled
+/// sup, not the exhaustive one (`VecSplineTable::sup_error` scans all `2^24` ring points).
+fn table_error(t: &VecSplineTable, f: impl Fn(f64) -> f64) -> f64 {
+    let one = 1i64 << t.frac_bits;
+    let mut e = 0.0f64;
+    for b in 0..t.buckets() - 1 {
+        for dx in [0, one / 2, one - 1] {
+            let x = t.x_min + (b as f64 * one as f64 + dx as f64) * t.tick();
+            e = e.max((t.decode(t.eval_bucket_fp61(b, dx)) - f(x)).abs());
+            e = e.max((t.decode(t.eval_bucket_fp61(b + 1, dx - one)) - f(x)).abs());
+        }
+    }
+    e
+}
+
 impl Shift {
+    /// The table `Shape::exp_table` of `dark_attention_3proc` builds for bound `bound` and shift `c`.
     fn new(bound: f64, c: f64, frac: u32) -> Self {
         let (lo, hi) = (-(bound + c), bound - c);
         let mut width = 1.0f64;
@@ -133,17 +150,54 @@ impl Shift {
         Shift { c, table: VecSplineTable::from_fn(11, 13, 2, 46, x_min, width, |x| x.min(0.0).exp()), frac }
     }
 
-    /// `(weight, saturated above, outside the table's domain)`.
-    fn weight(&self, s: f32) -> (f64, bool, bool) {
+    /// `(weight, saturated above, outside the table's domain)`. The custodians evaluate bucket `b` at offset `dx`, or,
+    /// when the masked opening's low part carries (probability `dx / 2^frac_bits` over the uniform mask), bucket
+    /// `b + 1` at `dx - 2^frac_bits`; `salt` draws that case deterministically per entry.
+    fn weight(&self, s: f32, salt: u64) -> (f64, bool, bool) {
         let x = s as f64 - self.c;
         let t = &self.table;
         let outside = x < t.x_min || x >= t.x_min + t.width;
         let ring = t.encode_ring(x);
-        let (b, dx) = ((ring >> t.frac_bits) as usize, (ring & ((1u32 << t.frac_bits) - 1)) as i64);
-        let e = t.decode(t.eval_bucket_fp61(b, dx));
+        let one = 1i64 << t.frac_bits;
+        let (b, dx) = ((ring >> t.frac_bits) as usize, (ring as i64) & (one - 1));
+        let mut h = salt.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (s.to_bits() as u64);
+        h ^= h >> 31;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 29;
+        let carry = (h % one as u64) < dx as u64;
+        let e = if carry { t.decode(t.eval_bucket_fp61(b + 1, dx - one)) } else { t.decode(t.eval_bucket_fp61(b, dx)) };
         let q = (e * (1u64 << self.frac) as f64).round() / (1u64 << self.frac) as f64;
         (q, x > 0.0, outside)
     }
+}
+
+/// The bound `dark_attention_3proc` computes and relies on (`Shape::bound_int`, proved by `score_in_table`): public
+/// squared-norm bounds `nq = ceil((sqrt(256) max|1 + g_q| 2^11 + sqrt(256) / 2)^2)` (and `nk`), `rho` the largest
+/// `c^2 + s^2` of the integer RoPE coefficients at `2^11` over positions `0..n` (and `2^22`), `T = rho ceil(sqrt(nq
+/// nk))`, in units of `s` (`/ 2^48`). Must match that file's `FQ`, `FR`, `cos_sin` and `Data::nq`.
+fn protocol_bound(q_norm: &[f32], k_norm: &[f32], n: usize) -> f64 {
+    const F: u32 = 11;
+    let nb = |g: &[f32]| -> u128 {
+        let m = g.iter().fold(0.0f64, |m, &x| m.max((1.0 + x as f64).abs()));
+        (16.0 * m * (1u64 << F) as f64 + 8.0).powi(2).ceil() as u128
+    };
+    let mut rho = 1u128 << (2 * F);
+    for pos in 0..n {
+        for i in 0..ROPE_HALF {
+            let ang = pos as f64 / 10_000_000.0f64.powf((2 * i) as f64 / 64.0);
+            let (c, s) = ((ang.cos() * (1u64 << F) as f64).round() as i128, (ang.sin() * (1u64 << F) as f64).round() as i128);
+            rho = rho.max((c * c + s * s) as u128);
+        }
+    }
+    let p = nb(q_norm) * nb(k_norm);
+    let mut r = (p as f64).sqrt() as u128;
+    while r * r < p {
+        r += 1;
+    }
+    while r > 0 && (r - 1) * (r - 1) >= p {
+        r -= 1;
+    }
+    (rho * r) as f64 / 2f64.powi(48)
 }
 
 /// Per full-attention row: statistics of the scores and of the replaced softmax.
@@ -243,8 +297,9 @@ fn attn_mixer(layer: &ClearLayer, hidden: &[f32], shift: Option<&Shift>, stats: 
                 let mut sum = 0.0f64;
                 let raw: Vec<f64> = sc
                     .iter()
-                    .map(|&s| {
-                        let (e, above, outside) = sh.weight(s);
+                    .enumerate()
+                    .map(|(tp, &s)| {
+                        let (e, above, outside) = sh.weight(s, ((idx as u64) << 20) ^ tp as u64);
                         st.saturated += above as u32;
                         st.outside += outside as u32;
                         sum += e;
@@ -654,17 +709,32 @@ fn real_main() -> Result<(), String> {
     for (i, &l) in ATTN_LAYERS.iter().enumerate() {
         println!("layer {l:>2}: logit bound B = {:.2} (crude 16 max|a| max|b| = {:.2})", bounds[i].0, bounds[i].1);
     }
+    let n_pos: usize = arg(&args, "--tokens").unwrap_or("8192").parse().map_err(|e| format!("--tokens: {e}"))?;
+    let pbounds: Vec<f64> = ATTN_LAYERS
+        .iter()
+        .map(|&l| match &model.layers[l] {
+            ClearLayer::FullAttn { q_norm, k_norm, .. } => protocol_bound(q_norm, k_norm, n_pos),
+            _ => unreachable!(),
+        })
+        .collect();
+    println!("protocol bound T / 2^48 per layer (the table's domain): {:?}", pbounds.iter().map(|b| format!("{b:.2}")).collect::<Vec<_>>());
 
     // Gated-DeltaNet gate inputs from public weights (`projection_in_table`): |a_h + dt_h| <= |w_a,h| |x| + |dt_h| and
     // |b_h| <= |w_b,h| |x| with |x|^2 <= D max(1 + g_ln)^2 after the layer's RMSNorm.
     for (l, layer) in model.layers.iter().enumerate() {
-        if let ClearLayer::Gdn { ln_w, a_w, b_w, dt_bias, .. } = layer {
+        if let ClearLayer::Gdn { ln_w, a_w, b_w, dt_bias, a_log, .. } = layer {
             let xn = (D as f64).sqrt() * ln_w.iter().fold(0.0f64, |m, &g| m.max((1.0 + g as f64).abs()));
             let rn = |w: &[f32], h: usize| w[h * D..(h + 1) * D].iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
             let heads = dt_bias.len();
             let ba = (0..heads).map(|h| rn(a_w, h) * xn + (dt_bias[h] as f64).abs()).fold(0.0f64, f64::max);
             let bb = (0..heads).map(|h| rn(b_w, h) * xn).fold(0.0f64, f64::max);
-            println!("gdn layer {l:>2}: gate-input bounds from weights |a + dt| <= {ba:.2}, |b| <= {bb:.2} (|x| <= {xn:.2})");
+            // the decay table alpha(a) = exp(-A softplus(a)) of the steepest head over [-128, 128): 2048 and 4096 buckets
+            let amax = a_log.iter().fold(f64::NEG_INFINITY, |m, &x| m.max(x as f64)).exp();
+            let amin = a_log.iter().fold(f64::INFINITY, |m, &x| m.min(x as f64)).exp();
+            let f = |x: f64| (-amax * if x > 30.0 { x } else { x.exp().ln_1p() }).exp();
+            let e11 = table_error(&VecSplineTable::from_fn(11, 13, 2, 46, -128.0, 256.0, f), f);
+            let e12 = table_error(&VecSplineTable::from_fn(12, 12, 2, 46, -128.0, 256.0, f), f);
+            println!("gdn layer {l:>2}: gate-input bounds from weights |a + dt| <= {ba:.2}, |b| <= {bb:.2} (|x| <= {xn:.2}); A in [{amin:.3}, {amax:.3}], alpha table error on [-128, 128): {e11:.2e} (2048 buckets), {e12:.2e} (4096)");
         }
     }
     if args.iter().any(|a| a == "--selfcheck") {
@@ -736,20 +806,19 @@ fn real_main() -> Result<(), String> {
     let mut violations = 0u64;
     for (mi, mode) in modes.iter().enumerate() {
         let t0 = Instant::now();
-        // the table's domain follows the bound the protocol relies on: 16 max|1 + g_q| max|1 + g_k| (`crude`), which
-        // the proved T = rho ceil(sqrt(nq nk)) of dark_attention_3proc matches to the rounding slack of nq, nk
+        // the table's domain follows the bound the protocol relies on (`protocol_bound`)
         let shifts: [Option<Shift>; 6] = std::array::from_fn(|i| match *mode {
             Mode::Exact => None,
-            Mode::Bound => Some(Shift::new(bounds[i].1, bounds[i].1, frac)),
-            Mode::Fixed { c } => Some(Shift::new(bounds[i].1, c as f64, frac)),
-            Mode::Calib => Some(Shift::new(bounds[i].1, calib_c[i] as f64, frac)),
+            Mode::Bound => Some(Shift::new(pbounds[i], pbounds[i], frac)),
+            Mode::Fixed { c } => Some(Shift::new(pbounds[i], c as f64, frac)),
+            Mode::Calib => Some(Shift::new(pbounds[i], calib_c[i] as f64, frac)),
         });
         for (i, sh) in shifts.iter().enumerate() {
             if let Some(sh) = sh {
                 let t = &sh.table;
                 println!(
-                    "  [{}] layer {}: c = {:.3}, table [{:.3}, {:.3}), bucket {:.4}, sup |table - exp(min(x, 0))| = {:.3e}",
-                    mode.name(), ATTN_LAYERS[i], sh.c, t.x_min, t.x_min + t.width, t.width / 2048.0, t.sup_error(|x| x.min(0.0).exp())
+                    "  [{}] layer {}: c = {:.3}, table [{:.3}, {:.3}), bucket {:.4}, sampled |table - exp(min(x, 0))| <= {:.3e} (both window cases)",
+                    mode.name(), ATTN_LAYERS[i], sh.c, t.x_min, t.x_min + t.width, t.width / 2048.0, table_error(t, |x| x.min(0.0).exp())
                 );
             }
         }

@@ -30,7 +30,9 @@
 //! ## Fixed point
 //! `k`, `q` at `2^FK`; `v`, `u`, `delta`, `o` and the rows `S_0^T k` at `2^FV`; `S` at `2^FS`; `alpha`, `beta`, `E`,
 //! the inner products and the coefficients at `2^FA`; `a`, `b` at `2^FG`. Public magnitude bounds (checked by the
-//! client on its data): `|v| < 2^VB`, `|S_ij| < 2^SB` throughout, `|a|, |b| < G_MAX`.
+//! client on its data): `|v| < 2^VB`, `|S_ij| < 2^SB` throughout. The gate inputs `a`, `b` are within the public
+//! `gate_bound`, which `projection_in_table` (`lean/Hfhss/MaxFreeSoftmax.lean`) proves from the projection weights and
+//! the RMSNorm's norm bound (Qwen3.5-0.8B: at most 106, printed by `attention_falsifiers`).
 
 use super::*;
 use rep::{local_product, replicate, transpose, vadd, vsub, Item, Layout, ProdCheck, Rep, RepSeeds};
@@ -45,7 +47,6 @@ pub const SB: u32 = 8;
 /// `|S^T k|, |S^T q|, |u|, |delta|, |o| < 2^RB`: `|S^T k|_j <= |S e_j| |k| <= sqrt(d_k) 2^SB = 2^(SB + 3.5)` with
 /// `d_k <= 128`, and `|delta| <= |v| + |u| < 2^VB + 2^(SB + 3.5) < 2^(SB + 4)`. The client checks its data against it.
 pub const RB: u32 = SB + 4;
-pub const G_MAX: f64 = 30.0;
 
 /// Public shape of a GDN run.
 #[derive(Clone, Debug)]
@@ -58,24 +59,27 @@ pub struct GdnShape {
     pub steps: usize,
     /// per-head `A = exp(A_log)`
     pub a_coef: Vec<f64>,
+    /// public bound on `|a|`, `|b|` (the gate splines' inputs)
+    pub gate_bound: f64,
 }
 
 impl GdnShape {
     pub fn args(&self) -> Vec<String> {
         vec![
             "--gdn-shape".into(),
-            format!("{},{},{},{},{},{}", self.heads, self.dk, self.dv, self.chunk, self.steps, self.a_coef.iter().map(|a| format!("{a:.17e}")).collect::<Vec<_>>().join(":")),
+            format!("{},{},{},{},{},{},{}", self.heads, self.dk, self.dv, self.chunk, self.steps, self.a_coef.iter().map(|a| format!("{a:.17e}")).collect::<Vec<_>>().join(":"), self.gate_bound),
         ]
     }
     pub fn parse(s: &str) -> Result<Self, String> {
         let p: Vec<&str> = s.split(',').collect();
-        if p.len() != 6 {
+        if p.len() != 7 {
             return Err(format!("bad gdn shape {s}"));
         }
         let u = |x: &str| x.parse::<usize>().map_err(|e| format!("gdn shape {s}: {e}"));
         let a_coef = p[5].split(':').map(|x| x.parse::<f64>().map_err(|e| format!("gdn shape {s}: {e}"))).collect::<Result<Vec<_>, _>>()?;
-        let sh = GdnShape { heads: u(p[0])?, dk: u(p[1])?, dv: u(p[2])?, chunk: u(p[3])?, steps: u(p[4])?, a_coef };
-        if sh.a_coef.len() != sh.heads || sh.chunk == 0 || sh.dk > 128 {
+        let gate_bound = p[6].parse::<f64>().map_err(|e| format!("gdn shape {s}: {e}"))?;
+        let sh = GdnShape { heads: u(p[0])?, dk: u(p[1])?, dv: u(p[2])?, chunk: u(p[3])?, steps: u(p[4])?, a_coef, gate_bound };
+        if sh.a_coef.len() != sh.heads || sh.chunk == 0 || sh.dk > 128 || !(sh.gate_bound > 0.0 && sh.gate_bound < 1000.0) {
             return Err(format!("bad gdn shape {s}"));
         }
         Ok(sh)
@@ -87,12 +91,26 @@ impl GdnShape {
     pub fn input_len(&self) -> usize {
         self.heads * self.dk * self.dv + self.steps * self.tok_len()
     }
-    /// One table per head for `alpha` and one for `beta`, on `[-32, 32)`: 2,048 quadratic buckets of `1/32`, a
-    /// 24-bit ring at tick `2^-18`, `Q46` output.
+    /// The gate tables' width: the power of two that holds `[-gate_bound, gate_bound]` with two buckets to spare on
+    /// each side (4,096 buckets).
+    pub fn gate_width(&self) -> f64 {
+        let mut w = 1.0f64;
+        while 2.0 * self.gate_bound + 4.0 * w / 4096.0 > w {
+            w *= 2.0;
+        }
+        w
+    }
+    /// One table per head for `alpha` and one for `beta`, on `[-W/2, W/2)` (`gate_width`): 4,096 quadratic buckets,
+    /// a 24-bit ring, `Q46` output.
     pub fn gate_tables(&self) -> Vec<VecSplineTable> {
-        let mut t: Vec<VecSplineTable> = self.a_coef.iter().map(|&a| VecSplineTable::from_fn(11, 13, 2, 46, -32.0, 64.0, move |x| (-a * softplus(x)).exp())).collect();
-        t.push(VecSplineTable::from_fn(11, 13, 2, 46, -32.0, 64.0, |x| 1.0 / (1.0 + (-x).exp())));
+        let w = self.gate_width();
+        let mut t: Vec<VecSplineTable> = self.a_coef.iter().map(|&a| VecSplineTable::from_fn(12, 12, 2, 46, -w / 2.0, w, move |x| (-a * softplus(x)).exp())).collect();
+        t.push(VecSplineTable::from_fn(12, 12, 2, 46, -w / 2.0, w, |x| 1.0 / (1.0 + (-x).exp())));
         t
+    }
+    /// `|a|, |b| <= gate_bound < 2^gate_val_bits` at `2^FG`.
+    pub fn gate_val_bits(&self) -> u32 {
+        FG + (self.gate_bound.log2().floor() as u32) + 1
     }
 }
 
@@ -160,7 +178,7 @@ pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64]
     }
     let tables = sh.gate_tables();
     let tab_of: Vec<u16> = (0..h).map(|i| i as u16).chain(std::iter::repeat(h as u16).take(h)).collect();
-    let spec = SplineSpec { tables: &tables, tab_of: Some(&tab_of), in_frac: FG, val_bits: FG + 6 };
+    let spec = SplineSpec { tables: &tables, tab_of: Some(&tab_of), in_frac: FG, val_bits: sh.gate_val_bits() };
     let one = p.add_const(&Au::zeros(1), 1u64 << FA);
 
     // setup: the state S_0 (H x d_k x d_v at 2^FS), authenticated and replicated
@@ -385,8 +403,8 @@ pub fn draw(sh: &GdnShape, seed: &[u8; 32], warm: usize) -> GdnData {
         let k: Vec<Vec<f64>> = (0..h).map(|_| unit(s, dk, 1.0)).collect();
         let q: Vec<Vec<f64>> = (0..h).map(|_| unit(s, dk, qs)).collect();
         let v: Vec<Vec<f64>> = (0..h).map(|_| (0..dv).map(|_| (2.0 * gauss(s)).clamp(-30.0, 30.0)).collect()).collect();
-        let a: Vec<f64> = (0..h).map(|_| (gauss(s) * 2.0 - 1.0).clamp(-G_MAX, G_MAX)).collect();
-        let b: Vec<f64> = (0..h).map(|_| (gauss(s) * 2.0).clamp(-G_MAX, G_MAX)).collect();
+        let a: Vec<f64> = (0..h).map(|_| (gauss(s) * 2.0 - 1.0).clamp(-sh.gate_bound, sh.gate_bound)).collect();
+        let b: Vec<f64> = (0..h).map(|_| (gauss(s) * 2.0).clamp(-sh.gate_bound, sh.gate_bound)).collect();
         (k, q, v, a, b)
     };
     let q_fx = |x: f64, f: u32| (x * 2f64.powi(f as i32)).round() as i64;
