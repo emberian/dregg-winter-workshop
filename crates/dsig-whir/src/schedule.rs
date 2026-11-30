@@ -313,11 +313,19 @@ pub fn radius(regime: Regime, rho: f64, log_domain: usize, eta: f64, total_folds
         Regime::Johnson | Regime::JohnsonLinear => {
             let s = rho.sqrt();
             let delta = 1.0 - s - eta;
-            let m = ((s / (2.0 * eta)).ceil()).max(3.0);
             let log_err = if regime == Regime::Johnson {
+                let m = ((s / (2.0 * eta)).ceil()).max(3.0);
                 7.0 * (m + 0.5).log2() + 2.0 * n - 3f64.log2() - 1.5 * rho.log2()
             } else {
-                (8.0f64 / 3.0).log2() + n + 3.0 * (m + 0.5).log2() - rho.log2()
+                // [DKT26] Theorem 5.12 is stated for degree `D = dim - 1`, `rho = (D + 1)/n`,
+                // agreement `a = sqrt(rho_-) + eta_0` with `rho_- = D / n`, and bounds the line
+                // exceptional set by `8 n t^3 / (3 rho_-)`, `t = max(ceil(sqrt(rho_-) / (2 eta_0)), 3) + 1/2`.
+                // The agreement here is `a = sqrt(rho) + eta`.
+                let rho_minus = rho - (-n).exp2();
+                let s_minus = rho_minus.sqrt();
+                let eta0 = s + eta - s_minus;
+                let m = ((s_minus / (2.0 * eta0)).ceil()).max(3.0);
+                (8.0f64 / 3.0).log2() + n + 3.0 * (m + 0.5).log2() - rho_minus.log2()
             };
             Radius {
                 delta,
@@ -387,6 +395,24 @@ fn max_rate(dim: usize, log_domain: usize, k: usize) -> f64 {
         .fold(0.0, f64::max)
 }
 
+/// `-log2 err*` over every code met while folding a dimension-`dim` code on `2^log_domain`
+/// points by `2^k` (code `j` has dimension `ceil(dim / 2^j)` on `2^(log_domain - j)` points), at
+/// the fixed agreement `1 - delta`. The correlated agreement bound is a per-code statement, and
+/// its size and rate both move with `j`, so the weakest code is taken rather than one code with
+/// the largest domain and the largest rate.
+fn codes_mca_bits(regime: Regime, dim: usize, log_domain: usize, k: usize, delta: f64, total_folds: usize) -> f64 {
+    (0..=k)
+        .map(|j| {
+            let rho_j = ceil_div_pow2(dim, j) as f64 / (1usize << (log_domain - j)) as f64;
+            let eta_j = match regime {
+                Regime::Johnson | Regime::JohnsonLinear => 1.0 - delta - rho_j.sqrt(),
+                _ => 0.0,
+            };
+            radius(regime, rho_j, log_domain - j, eta_j, total_folds).mca_bits
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
 /// Bits of a fold (sumcheck variable) term.
 fn fold_term(r: &Radius) -> f64 {
     sum_bits(FIELD_BITS - (3.0 * r.list).log2(), r.mca_bits)
@@ -401,6 +427,7 @@ fn mask_term(r: &Radius, folded_mca_bits: f64) -> f64 {
 /// the round's field-size terms meeting `target`.
 fn choose_round(
     regime: Regime,
+    dim: usize,
     rho: f64,
     log_domain: usize,
     fold_vars: usize,
@@ -409,13 +436,17 @@ fn choose_round(
     target: f64,
 ) -> Option<(Radius, usize)> {
     let evaluate = |eta: f64| -> Option<(Radius, usize)> {
-        let r = radius(regime, rho, log_domain, eta, total_folds);
-        if r.delta <= 0.0 || fold_term(&r) < target {
+        let mut r = radius(regime, rho, log_domain, eta, total_folds);
+        if r.delta <= 0.0 {
+            return None;
+        }
+        r.mca_bits = codes_mca_bits(regime, dim, log_domain, fold_vars, r.delta, total_folds);
+        if fold_term(&r) < target {
             return None;
         }
         if mask {
-            let folded = radius(regime, rho, log_domain - fold_vars, eta, total_folds);
-            if mask_term(&r, folded.mca_bits) < target {
+            let folded = codes_mca_bits(regime, ceil_div_pow2(dim, fold_vars), log_domain - fold_vars, 0, r.delta, total_folds);
+            if mask_term(&r, folded) < target {
                 return None;
             }
         }
@@ -513,7 +544,7 @@ impl Schedule {
                 return Err(ScheduleError::Size);
             }
             let rho = max_rate(dim, log_domain, kv);
-            let (r, t) = choose_round(regime, rho, log_domain, kv, total_folds, zk && i == 0, target)
+            let (r, t) = choose_round(regime, dim, rho, log_domain, kv, total_folds, zk && i == 0, target)
                 .ok_or(ScheduleError::Infeasible { round: i })?;
             rounds.push(RoundSpec {
                 fold_vars: kv,
@@ -649,7 +680,7 @@ impl Schedule {
                 if rho > ZK_MAX_RATE {
                     continue 'domains;
                 }
-                let (_, t0) = choose_round(regime, rho, log_domain, k0, total_folds, true, target)
+                let (_, t0) = choose_round(regime, base + b, rho, log_domain, k0, total_folds, true, target)
                     .ok_or(ScheduleError::Infeasible { round: 0 })?;
                 let next = (t0.min(fibers) + 5 * ZK_OOD) << k0;
                 if next == b {
@@ -700,13 +731,15 @@ impl Schedule {
         let combine = FIELD_BITS - (r0.list * (MAX_CLAIMS + ood0) as f64).log2();
         terms.push(RbrTerm { round: 0, kind: TermKind::Combine, bits: combine });
         for (i, r) in rounds.iter().enumerate() {
-            let rad = radius(regime, r.rate, r.log_domain, r.eta, total_folds);
+            let mut rad = radius(regime, r.rate, r.log_domain, r.eta, total_folds);
+            rad.mca_bits = codes_mca_bits(regime, r.dim, r.log_domain, r.fold_vars, rad.delta, total_folds);
             for j in 0..r.fold_vars {
                 terms.push(RbrTerm { round: i, kind: TermKind::Fold(j), bits: fold_term(&rad) });
             }
             if zk && i == 0 {
-                let folded = radius(regime, r.rate, r.log_domain - r.fold_vars, r.eta, total_folds);
-                terms.push(RbrTerm { round: 0, kind: TermKind::MaskLine, bits: mask_term(&rad, folded.mca_bits) });
+                let folded =
+                    codes_mca_bits(regime, ceil_div_pow2(r.dim, r.fold_vars), r.log_domain - r.fold_vars, 0, rad.delta, total_folds);
+                terms.push(RbrTerm { round: 0, kind: TermKind::MaskLine, bits: mask_term(&rad, folded) });
             }
             let query = r.queries as f64 * r.per_query_bits;
             if i < last {
@@ -809,6 +842,24 @@ mod tests {
         assert!(close(j.delta, 0.45, 1e-12) && close(j.per_query_bits, 0.862_496_476_250_065, 1e-12));
         assert_eq!(j.list, 20.0);
         assert!(close(j.mca_bits, 266.310_941_170_260_1, 1e-9), "{}", j.mca_bits);
+    }
+
+    /// [DKT26] Theorem 5.12 at rate 1/4 on 2^10 points (`D = 255`), agreement 0.55: `rho_- =
+    /// 255/1024`, `eta_0 = 0.55 - sqrt(rho_-) = 0.05098`, `m = 5`, `|E| < 8 * 2^10 * 5.5^3 / (3
+    /// rho_-) = 2^20.79898`. Charging `rho = 1/4` in the denominator (the calculator before this
+    /// test) gives 2^20.79333 and credits 0.0056 bits the theorem does not give.
+    #[test]
+    fn johnson_linear_charges_rho_minus() {
+        let j = radius(Regime::JohnsonLinear, 0.25, 10, 0.05, 0);
+        assert!(close(j.mca_bits, FIELD_BITS - 20.798_978_918_331_876, 1e-9), "{}", j.mca_bits);
+        assert!(j.mca_bits < FIELD_BITS - 20.793_332_355_190_735 - 0.005);
+        // The weakest code of a fold: at `dim = 2^9 + 1` on `2^10` points folded by 2, the
+        // halved code has dimension 257 on 512 points, a larger rate (0.502 > 0.5005), and the
+        // per-code minimum is below the round-0 code's own bound.
+        let delta = 1.0 - 0.75;
+        let round0 = radius(Regime::JohnsonLinear, 513.0 / 1024.0, 10, 0.75 - (513.0f64 / 1024.0).sqrt(), 0).mca_bits;
+        let all = codes_mca_bits(Regime::JohnsonLinear, 513, 10, 2, delta, 0);
+        assert!(all <= round0);
     }
 
     /// At rate 1/2: Johnson (eta -> 0) needs 256 queries for 128 bits, unique decoding 309, and
