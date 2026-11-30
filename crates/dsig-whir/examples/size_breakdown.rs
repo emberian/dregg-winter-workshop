@@ -100,7 +100,8 @@ fn best_at_shipped_domain(n: usize, regime: Regime, target: f64) -> Option<Sched
 }
 
 fn main() {
-    let sizes: Vec<usize> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
+    let sizes: Vec<usize> =
+        std::env::args().skip(1).map(|a| a.parse().unwrap_or_else(|_| panic!("not a size: {a}"))).collect();
     let sizes = if sizes.is_empty() { vec![20, 22, 25] } else { sizes };
     for n in sizes {
         println!("== num_vars {n}, zk ==");

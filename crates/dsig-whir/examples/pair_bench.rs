@@ -13,10 +13,12 @@ use dsig_whir::{Regime, WhirParams, commit, open, verify};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let n: usize = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(16);
+    let usage = "usage: pair_bench <n> <UD|JL>";
+    let n: usize = args.get(1).and_then(|a| a.parse().ok()).expect(usage);
     let regime = match args.get(2).map(String::as_str) {
         Some("JL") => Regime::JohnsonLinear,
-        _ => Regime::UniqueDecoding,
+        Some("UD") => Regime::UniqueDecoding,
+        _ => panic!("{usage}"),
     };
     let single = WhirParams::with_regime(n, regime, true).expect("single schedule");
     let s = &single.schedule;

@@ -549,8 +549,10 @@ mod tests {
         let n = 14;
         let p = params(n, true);
         let single = p.single();
-        let (_, st, claims) = instance(&p, n, 2);
-        let pair = prove(&p, st, &claims).to_bytes().len();
+        let (c, st, claims) = instance(&p, n, 2);
+        let proof = prove(&p, st, &claims);
+        assert_eq!(check(&p, &c, &claims, &proof), Ok(()));
+        let pair = proof.to_bytes().len();
         let (c2, st2, claims2) = instance(&p, n, 2);
         let mut two = 0;
         for (x, st) in st2.into_iter().enumerate() {

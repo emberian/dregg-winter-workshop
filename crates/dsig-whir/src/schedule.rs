@@ -84,8 +84,10 @@ pub enum Regime {
     UniqueDecoding,
     Johnson,
     /// Linear-`n` mutual correlated agreement up to Johnson: Dao–Kominers–Thaler
-    /// (`ePrint 2026/2056` Theorem 5.12, extending `[BCHKS25]` STOC 2026):
-    /// `err* <= (8/3) * n * (m + 1/2)^3 / (rho * |E|)`.
+    /// (`ePrint 2026/2056` Theorem 5.12, extending `[BCHKS25]` STOC 2026, formalized in ArkLib
+    /// `a5aa267` as `ReedSolomon.johnson_lineMCA_probability`):
+    /// `err* <= (8/3) * n * (m + 1/2)^3 / (rho_- * |E|)`, `rho_- = (dim - 1) / n`,
+    /// `m = max(ceil(sqrt(rho_-) / (2 eta_0)), 3)` at agreement `sqrt(rho_-) + eta_0`.
     JohnsonLinear,
     ChaiFan,
 }
@@ -881,9 +883,9 @@ impl PairSchedule {
         let final_vars = g_vars - g_total;
         // Per commitment: out-of-domain, gamma, `k0` sumcheck, mask; then `xi`; then `G`'s
         // out-of-domain, the round-0 queries, `gamma_G`; then per round of `G` its sumcheck,
-        // out-of-domain, queries and combination (none after the final queries). That is
-        // `Schedule::challenge_rounds` of `G`'s rounds exactly: its `1 + 2 * rounds` is the
-        // round-0 queries, `gamma_G` and two per round, one short in the last.
+        // out-of-domain, queries and combination (none after the final queries).
+        // `Schedule::challenge_rounds` of `G`'s rounds counts those with one combination too many
+        // in the last round, which only lowers `qrom_bits`.
         let k_bound = 2 * (k0 + 3) + 1 + 3 + g_folds.iter().sum::<usize>() + 3 * g_folds.len();
         let target = required_rbr_bits(config.target_bits, k_bound, LOG_QUERY_BUDGET);
 
@@ -1058,13 +1060,15 @@ mod tests {
         let j = radius(Regime::JohnsonLinear, 0.25, 10, 0.05, 0);
         assert!(close(j.mca_bits, FIELD_BITS - 20.798_978_918_331_876, 1e-9), "{}", j.mca_bits);
         assert!(j.mca_bits < FIELD_BITS - 20.793_332_355_190_735 - 0.005);
-        // The weakest code of a fold: at `dim = 2^9 + 1` on `2^10` points folded by 2, the
-        // halved code has dimension 257 on 512 points, a larger rate (0.502 > 0.5005), and the
-        // per-code minimum is below the round-0 code's own bound.
+        // The codes met while folding: `ceil(d / 2^j) - 1 <= (d - 1) / 2^j`, so `rho_-` never
+        // grows and the domain halves, and for this bound the unfolded code is always the
+        // weakest (`codes_mca_bits` takes the minimum anyway; the Johnson bound's `rho^(-3/2)`
+        // uses `dim / n`, which rounding can raise). At `dim = 2^9 + 1` on `2^10` points folded
+        // by 2 the minimum is the round-0 code's own bound.
         let (rho, eta) = (513.0 / 1024.0, 0.75 - (513.0f64 / 1024.0).sqrt());
         let round0 = radius(Regime::JohnsonLinear, rho, 10, eta, 0).mca_bits;
         let all = codes_mca_bits(Regime::JohnsonLinear, 513, 10, 2, rho, eta, 0);
-        assert!(all <= round0);
+        assert_eq!(all, round0);
     }
 
     /// At rate 1/2: Johnson (eta -> 0) needs 256 queries for 128 bits, unique decoding 309, and
