@@ -168,14 +168,17 @@ fn each_tampered_message_is_rejected_by_its_check() {
     t.msg3.a_tilde += Gf::Y;
     assert_eq!(core(&t), Err(VoleError::Quicksilver));
 
-    // Padding past `ell` and past `lhat` must be zero.
+    // Padding past `ell` must be zero. `lhat` is whole 320-bit blocks, so a correction has no
+    // padding bits; a correction one word too long is refused by its length.
     let mut t = proof.clone();
     t.msg2.d[0] ^= 1 << 6;
     assert_eq!(core(&t), Err(VoleError::Shape("d or u_hash")));
     let mut t = proof.clone();
-    let last = t.msg1.corrections[0].len() - 1;
-    t.msg1.corrections[0][last] ^= 1 << 63;
+    t.msg1.corrections[0].push(0);
     assert_eq!(core(&t), Err(VoleError::Shape("corrections")));
+    let mut t = proof.clone();
+    t.msg2.u_hash.push(0);
+    assert_eq!(core(&t), Err(VoleError::Shape("d or u_hash")));
 
     // The Fiat-Shamir verifier: a different counter breaks the grinding (or, with probability
     // 2^-7, gives other hidden leaves, which the openings no longer match).
