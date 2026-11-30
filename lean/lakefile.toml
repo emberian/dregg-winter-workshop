@@ -1,0 +1,19 @@
+name = "aikwua"
+version = "0.1.0"
+defaultTargets = ["Aikwua", "aikwua-emit"]
+
+[[lean_lib]]
+name = "Aikwua"
+globs = ["Aikwua.+"]
+
+[[lean_exe]]
+name = "aikwua-emit"
+root = "Emit"
+
+# The same dsig-v2 Lean revision panzk pins; the Rust side loads descriptors with the dsig-v2
+# crates at the revision panzk-passkey pins.
+[[require]]
+name = "dsig"
+git = "https://github.com/emberian/dsig-v2"
+rev = "70d27e9e229d8dc2fa126c7dd3123ad2ccbdfde9"
+subDir = "lean"
