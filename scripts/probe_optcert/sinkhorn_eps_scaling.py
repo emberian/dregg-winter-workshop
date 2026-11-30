@@ -23,15 +23,19 @@ def hit(c, opt, f):
     v = (c - u[:, None]).min(axis=0)
     return u.sum() + v.sum() == opt
 
-rng = np.random.default_rng(7)
-for n in (64, 256):
-    for C in (100, 1000, 10000):
-        insts = []
-        for _ in range(20):
-            c = rng.integers(0, C + 1, size=(n, n)).astype(np.float64)
-            r, s = linear_sum_assignment(c)
-            insts.append((c, c[r, s].sum()))
-        for bcf in (160, 640, 2560, 10240, 40960):
-            for iters in (8, 32, 128, 512):
-                h = sum(hit(c, o, eps_sinkhorn(c, C, bcf, iters)) for c, o in insts)
-                print(json.dumps(dict(n=n, C=C, betaC_final=bcf, iters=iters, dual=h / 20)), flush=True)
+def main():
+    rng = np.random.default_rng(7)
+    for n in (64, 256):
+        for C in (100, 1000, 10000):
+            insts = []
+            for _ in range(20):
+                c = rng.integers(0, C + 1, size=(n, n)).astype(np.float64)
+                r, s = linear_sum_assignment(c)
+                insts.append((c, c[r, s].sum()))
+            for bcf in (160, 640, 2560, 10240, 40960):
+                for iters in (8, 32, 128, 512):
+                    h = sum(hit(c, o, eps_sinkhorn(c, C, bcf, iters)) for c, o in insts)
+                    print(json.dumps(dict(n=n, C=C, betaC_final=bcf, iters=iters, dual=h / 20)), flush=True)
+
+if __name__ == '__main__':
+    main()

@@ -5,7 +5,7 @@ marginals; dispatch-as-matching is the case the idea targets). Ground truth is t
 optimum. For each (n, C, beta*C, iterations) we measure:
 
   primal hit : row-argmax of the Sinkhorn plan is a permutation with optimal cost
-  dual hit   : u_i = round(-log(a_i)/beta), v_j = min_i (c_ij - u_i) is an exact optimal dual
+  dual hit   : u_i = round(log(a_i)/beta), v_j = min_i (c_ij - u_i) is an exact optimal dual
                (sum u + sum v == OPT), i.e. an integer certificate the Farkas lock could check
 
 Two arithmetic models:

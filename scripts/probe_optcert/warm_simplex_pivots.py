@@ -46,6 +46,7 @@ for s in range(int(sys.argv[1]), int(sys.argv[2])):
     net = P.make_network(s)
     sg = net['gmax'].copy(); sg[:2] = 0.0
     if P.ptdf_lp(net, net['d'] * 1.1, sg, check=False) is None:
+        print(json.dumps(dict(seed=s, skipped='stepped case infeasible')), flush=True)
         continue
     _, ob, basis, sb = solve(net, net['d'], net['gmax'])
     it_warm, ow, _, st = solve(net, net['d'] * 1.1, sg, basis)
