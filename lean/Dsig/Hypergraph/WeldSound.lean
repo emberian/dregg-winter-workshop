@@ -14,14 +14,16 @@ gadget facts of `WeldGadgets.lean` for word nodes and `spliceW_sound` for `Box` 
 
 Main statements: `lowerRegion_sound` (with `lowerNodes_sound`, `lowerNode_sound`, by mutual
 structural recursion) and `lowerTop_sound`: for `lowerTop r bits = .ok c`, every assignment with
-`c.net.Holds v`, its zero-check outputs at `0` and public inputs `xs` that `check_public` would
-accept (`PubOk`: a word input below its declared width) carries `Region.eval r xs` on the region
+`c.net.Holds v`, its zero-check outputs at `0` and public inputs `xs` with `PubOk` (a word input below its
+declared width; implied by `check_public`) carries `Region.eval r xs` on the region
 outputs, and a word output below `2^width` of its static width. The assignment's values are the
 witness the theorem names: the outputs are read off it. Tooth `tooth_lowered_sub_is_ranged`.
 
 Not here (open, M11): the statement is about `c.net`; the verifier checks `c.hg`, whose lookup
-tables are shared by `dedupGo` (a lemma that `c.hg` holds iff `c.net` does is next); the hint
-table for the witness; the pinned emission; and the Rust switch.
+tables are shared by `dedupGo`: `c.hg.Holds ↔ c.net.Holds` (and `Hg.wf c.hg`, which `lowerTop`
+does not establish: without the Rust `Region::check`, a `Box` argument of the wrong sort gives an
+ill-sorted copy) are not proved; until they are, this theorem does not reach the circuit the
+prover runs on. Also open: the hint table for the witness, the pinned emission, the Rust switch.
 -/
 namespace Dsig.Hypergraph.Weld
 
@@ -1377,7 +1379,9 @@ end
 
 /-! ## The top-level circuit -/
 
-/-- Public inputs as `check_public` accepts them: a word input below its declared width. -/
+/-- What the theorem needs of the public inputs: a word input below its declared width. Every
+input list `check_public` accepts satisfies it (`check_public` also checks value kinds and
+`Index < p`, which the theorem does not need). -/
 def PubOk : List Ty → List Nat → List Val → Prop
   | [], _, [] => True
   | t :: ts, b :: bs, x :: xs => (t = .word → x.asWord < 2 ^ b) ∧ PubOk ts bs xs
