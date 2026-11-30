@@ -54,7 +54,7 @@
 //! `(2, 128)` (272), `(4, 16)` (143) at `n = 128` (paper Table 1). This module runs over `Fp61`, for which no
 //! estimator run exists; those figures are the paper's, at a 64-bit field, not a claim about `Fp61`.
 
-use crate::aes_ggm::{vdpf_eval_full_into, vdpf_gen, Aes128, AesGgm, VdpfKey, VdpfScratch, VDPF_LEAF_BITS};
+use crate::aes_ggm::{vdpf_gen, Aes128, AesGgm, VdpfKey, VDPF_LEAF_BITS, VDPF_LEAF_SLOTS};
 use crate::field61::{fp61_add, fp61_mul, fp61_neg, fp61_pow, fp61_reduce128, fp61_sub, P61};
 
 /// Shape and assumption parameters of one batch.
@@ -577,12 +577,97 @@ fn spfss_gen(g: &AesGgm, lay: &Layout, points: &[(usize, u64)], prg: &mut CtrPrg
     Ok((SpfssHalf { keys: h0 }, SpfssHalf { keys: h1 }))
 }
 
+/// Buffers of [`vdpf1_eval_full`].
+#[derive(Default)]
+pub struct Vdpf1Scratch {
+    seeds: Vec<[u8; 16]>,
+    next: Vec<[u8; 16]>,
+    ts: Vec<bool>,
+    nts: Vec<bool>,
+    l: Vec<[u8; 16]>,
+    r: Vec<[u8; 16]>,
+    blk: Vec<[u8; 16]>,
+}
+
+#[inline(always)]
+fn u(b: &[u8; 16]) -> u128 {
+    u128::from_le_bytes(*b)
+}
+
+/// Full-domain evaluation of a scalar-payload [`VdpfKey`] (same keys and output as `vdpf_eval_full_into` with
+/// `payload_len = 1`): seeds handled as `u128`, one AES call per level and side, no per-level copies beyond the
+/// two AES input buffers.
+pub fn vdpf1_eval_full(g: &AesGgm, key: &VdpfKey, out: &mut [u64], sc: &mut Vdpf1Scratch) {
+    debug_assert_eq!(key.payload_len, 1);
+    let depth = key.domain_bits - VDPF_LEAF_BITS;
+    let leaves = 1usize << depth;
+    assert_eq!(out.len(), leaves << VDPF_LEAF_BITS);
+    let Vdpf1Scratch { seeds, next, ts, nts, l, r, blk } = sc;
+    seeds.clear();
+    seeds.push(key.root_seed);
+    ts.clear();
+    ts.push(key.party == 1);
+    for lvl in 0..depth {
+        let cwl = ((key.t_cw_packed >> (2 * lvl)) & 1) != 0;
+        let cwr = ((key.t_cw_packed >> (2 * lvl + 1)) & 1) != 0;
+        let cws = u(&key.s_cw[lvl]);
+        l.clear();
+        l.extend_from_slice(seeds);
+        r.clear();
+        r.extend_from_slice(seeds);
+        g.left.encrypt_blocks(l);
+        g.right.encrypt_blocks(r);
+        next.clear();
+        nts.clear();
+        for i in 0..seeds.len() {
+            let s = u(&seeds[i]);
+            let (mut cl, mut cr) = (u(&l[i]) ^ s, u(&r[i]) ^ s);
+            let (mut tl, mut tr) = (cl & 1 == 1, cr & 1 == 1);
+            cl &= !1;
+            cr &= !1;
+            if ts[i] {
+                cl ^= cws;
+                cr ^= cws;
+                tl ^= cwl;
+                tr ^= cwr;
+            }
+            next.push(cl.to_le_bytes());
+            next.push(cr.to_le_bytes());
+            nts.push(tl);
+            nts.push(tr);
+        }
+        std::mem::swap(seeds, next);
+        std::mem::swap(ts, nts);
+    }
+    blk.clear();
+    for sd in seeds.iter() {
+        let s = u(sd);
+        for i in 0..VDPF_LEAF_SLOTS as u128 {
+            blk.push((s ^ (i << 96)).to_le_bytes());
+        }
+    }
+    l.clear();
+    l.extend_from_slice(blk);
+    g.leaf.encrypt_blocks(blk);
+    let neg = key.party == 1;
+    for (leaf, &t) in ts.iter().enumerate() {
+        for slot in 0..VDPF_LEAF_SLOTS {
+            let x = leaf * VDPF_LEAF_SLOTS + slot;
+            let mut v = fp61_reduce128(u(&blk[x]) ^ u(&l[x]));
+            if t {
+                v = fp61_add(v, key.leaf_cw[slot]);
+            }
+            out[x] = if neg { fp61_neg(v) } else { v };
+        }
+    }
+}
+
 /// Buffers for [`spfss_eval_add`]. Leaf words are not added straight into the `|G|`-long share: every index
 /// receives three words from buckets spread over the whole domain, and those read-modify-writes miss the
 /// cache once `|G|` outgrows it. Words are first appended to one stream per `2^PART_BITS`-index partition
 /// (sequential writes), and each partition is then added while it sits in cache.
 pub struct EvalScratch {
-    sc: VdpfScratch,
+    sc: Vdpf1Scratch,
     tmp: Vec<u64>,
     parts: Vec<Vec<(u32, u64)>>,
 }
@@ -591,7 +676,7 @@ const PART_BITS: usize = 20;
 
 impl EvalScratch {
     pub fn new() -> Self {
-        Self { sc: VdpfScratch::new(), tmp: Vec::new(), parts: Vec::new() }
+        Self { sc: Vdpf1Scratch::default(), tmp: Vec::new(), parts: Vec::new() }
     }
 }
 
@@ -608,7 +693,7 @@ pub fn spfss_eval_add(g: &AesGgm, lay: &Layout, half: &SpfssHalf, out: &mut [u64
     es.parts.resize_with(nparts, Vec::new);
     for (b, k) in half.keys.iter().enumerate() {
         es.tmp.resize(1 << k.domain_bits, 0);
-        vdpf_eval_full_into(g, k, &mut es.tmp, &mut es.sc);
+        vdpf1_eval_full(g, k, &mut es.tmp, &mut es.sc);
         for (&x, &v) in lay.bucket(b).iter().zip(es.tmp.iter()) {
             es.parts[(x as usize) >> shift].push((x, v));
         }
@@ -1006,6 +1091,24 @@ mod tests {
         let mut r = vec![0u64; p.len()];
         sparse_times_dense(&p, &e, &pa, &mut r);
         assert_eq!(r, naive_mm(p.n(), &pe, &pa));
+    }
+
+    #[test]
+    fn scalar_vdpf_evaluation_matches_the_generic_one() {
+        let g = AesGgm::new();
+        let mut prg = CtrPrg::new(&[12; 16]);
+        let mut sc = Vdpf1Scratch::default();
+        for bits in [3usize, 4, 7, 10] {
+            for _ in 0..6 {
+                let alpha = (prg.block() as usize) & ((1 << bits) - 1);
+                let (k0, k1) = vdpf_gen(&g, bits, alpha, &[prg.fp()], prg.seed(), prg.seed());
+                for k in [&k0, &k1] {
+                    let mut out = vec![0u64; 1 << bits];
+                    vdpf1_eval_full(&g, k, &mut out, &mut sc);
+                    assert_eq!(out, crate::aes_ggm::vdpf_eval_full(&g, k), "bits {bits}");
+                }
+            }
+        }
     }
 
     #[test]

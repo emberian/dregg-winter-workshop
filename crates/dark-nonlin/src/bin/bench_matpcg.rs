@@ -41,7 +41,14 @@ fn micro(p: &Params) {
         for _ in 0..reps {
             vdpf_eval_full_into(&g, &k0, &mut out, &mut sc);
         }
-        println!("micro: vdpf 2^{bits}: {:.2} ns/word", t0.elapsed().as_secs_f64() * 1e9 / (reps << bits) as f64);
+        let generic = t0.elapsed().as_secs_f64() * 1e9 / (reps << bits) as f64;
+        let mut sc1 = dark_nonlin::matpcg::Vdpf1Scratch::default();
+        let t0 = Instant::now();
+        for _ in 0..reps {
+            dark_nonlin::matpcg::vdpf1_eval_full(&g, &k0, &mut out, &mut sc1);
+        }
+        let scalar = t0.elapsed().as_secs_f64() * 1e9 / (reps << bits) as f64;
+        println!("micro: vdpf 2^{bits}: generic {generic:.2} ns/word, scalar {scalar:.2} ns/word");
     }
     let pb = Public::new(*p, [0x5a; 16]);
     let l = p.len();
