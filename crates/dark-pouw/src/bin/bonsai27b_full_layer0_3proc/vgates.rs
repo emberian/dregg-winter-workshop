@@ -407,7 +407,7 @@ impl Party {
         assert!(vb <= 58 && (1..=vb.min(54)).contains(&s), "trunc_x: vb {vb}, s {s}");
         let nb = NB * n;
         // --dealer-free: the mask bits come from `dfgates::df_mask_bits` (no dealer, bits by construction, `u < p - 1`).
-        let dfb = if self.dealer_free { Some(self.df_mask_bits(d, n)) } else { None };
+        let dfb = if self.dealer_free { Some(self.masks_for(d, n)) } else { None };
         let (c, d, a, b) = self.begin(Some(d));
         let me = self.id;
         // Element `e`'s bit `i` sits at `e * NB + i`.
