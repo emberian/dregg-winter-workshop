@@ -354,7 +354,7 @@ def termsOk (s : Schedule) : Bool := (terms s).all fun t => decide (t ≤ budget
 
 /-- Everything the bounds below need from a schedule, decided in `Nat` arithmetic. -/
 def check (s : Schedule) : Bool :=
-  s.rounds.all (roundCert s.regime) && termsOk s && sideOk s
+  !s.rounds.isEmpty && s.rounds.all (roundCert s.regime) && termsOk s && sideOk s
     && decide (budget (kBound s) ≤ Frac.twoNeg 264)
     && decide (qromEnvelope logQueryBudget (challengeRounds s) (budget (kBound s)) ≤ Frac.twoNeg targetBits)
     && decide (romEnvelope logQueryBudget (budget (kBound s)) ≤ Frac.twoNeg 200)
@@ -444,7 +444,9 @@ def RadOk (U : Unmodelled) (r : Round) (x : Rad) : Prop :=
   U.list r.logDomain (rate r) x.theta ≤ x.list ∧ (∀ c ∈ foldCodes r, U.mca c.1 c.2 x.theta ≤ x.mca)
     ∧ U.mca (r.logDomain - r.fold) (ceilDivPow2 r.dim r.fold) x.theta ≤ x.mcaFolded
 
-/-- **Named hypothesis (not proved here).** WHIR round-by-round soundness: if every round's
+/-- **Named hypothesis (not proved here).** WHIR round-by-round soundness, for a schedule with at
+least one round (with none, `termsWith` is empty and the statement would force `rbr = 0`): if
+every round's
 code has list size at most `l`, every code met while folding it has mutual correlated agreement
 error at most `err*` at the round's distance, and the folded code at most `err*(folded)`, then the round-by-round soundness
 error is at most the largest of the terms `termsWith`: out-of-domain `l^2/2 (D/|E|)^s`, claim
@@ -455,7 +457,7 @@ Fenzi, Yogev, "WHIR" (ePrint 2024/1586), Theorem 5.2, as transcribed in the modu
 of `schedule.rs`; the mask-line term is that file's own analysis of its zero-knowledge variant
 (`crates/dsig-whir/src/zk.rs`), not a statement of the paper. -/
 def ACFY24_Thm5_2_RbrTerms (U : Unmodelled) : Prop :=
-  ∀ (s : Schedule) (rs : List Rad) (eps : Frac), rs.length = s.rounds.length →
+  ∀ (s : Schedule) (rs : List Rad) (eps : Frac), s.rounds ≠ [] → rs.length = s.rounds.length →
     (∀ p ∈ s.rounds.zip rs, RadOk U p.1 p.2) → (∀ t ∈ termsWith s rs, t ≤ eps) → U.rbr s ≤ eps
 
 /-- **Named hypothesis (not proved here).** QROM soundness of the compiled argument:
@@ -486,7 +488,7 @@ theorem hypotheses_consistent :
   ⟨⟨fun _ _ _ _ => Nat.zero_le _, fun _ _ _ _ _ _ => Frac.zero_le _⟩,
    ⟨fun _ _ _ _ _ _ _ _ _ _ _ _ => Nat.zero_le _, fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ => Frac.zero_le _⟩,
    ⟨fun _ _ _ _ _ _ _ => Nat.zero_le _, fun _ _ _ _ => Frac.zero_le _⟩,
-   fun _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ => Frac.zero_le _⟩
+   fun _ _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ => Frac.zero_le _⟩
 
 /-! ## From the check to the bounds -/
 
@@ -596,6 +598,7 @@ def ProximityFor (U : Unmodelled) (regime : Regime) : Prop :=
   ∀ r : Round, roundCert regime r = true → RadOk U r (radOf regime r)
 
 structure Checked (s : Schedule) : Prop where
+  nonempty : s.rounds ≠ []
   certs : s.rounds.all (roundCert s.regime) = true
   terms : termsOk s = true
   side : sideOk s = true
@@ -604,9 +607,9 @@ structure Checked (s : Schedule) : Prop where
   rom : romEnvelope logQueryBudget (budget (kBound s)) ≤ Frac.twoNeg 200
 
 theorem checked_of_check {s : Schedule} (h : check s = true) : Checked s := by
-  simp only [check, Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩ := h
-  exact ⟨h1, h2, h3, h4, h5, h6⟩
+  simp only [check, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true', List.isEmpty_eq_false_iff] at h
+  obtain ⟨⟨⟨⟨⟨⟨h0, h1⟩, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩ := h
+  exact ⟨h0, h1, h2, h3, h4, h5, h6⟩
 
 /-- Every term of a checked schedule is at most the budget: the arithmetic, with no hypothesis. -/
 theorem terms_le_budget {s : Schedule} (h : check s = true) : ∀ t ∈ terms s, t ≤ budget (kBound s) := by
@@ -619,7 +622,7 @@ claim, a checked schedule has round-by-round soundness error at most `budget (kB
 theorem rbr_le_budget (U : Unmodelled) (hW : ACFY24_Thm5_2_RbrTerms U) (s : Schedule)
     (hP : ProximityFor U s.regime) (h : check s = true) : U.rbr s ≤ budget (kBound s) := by
   have hc := checked_of_check h
-  refine hW s (rads s) _ (by simp [rads]) ?_ (terms_le_budget h)
+  refine hW s (rads s) _ hc.nonempty (by simp [rads]) ?_ (terms_le_budget h)
   intro p hp
   obtain ⟨hmem, heq⟩ := mem_zip_map (radOf s.regime) s.rounds p hp
   rw [heq]
