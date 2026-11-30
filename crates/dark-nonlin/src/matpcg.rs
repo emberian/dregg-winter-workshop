@@ -727,6 +727,8 @@ pub struct EvalScratch {
     sc: Vdpf1Scratch,
     tmp: Vec<u64>,
     parts: Vec<Vec<(u32, u64)>>,
+    /// Leaf words produced so far (each bucket's prefix, rounded up to whole leaves).
+    pub leaf_words: u64,
 }
 
 const PART_BITS: usize = 17;
@@ -736,7 +738,7 @@ const PART_FLUSH: usize = 1 << 12;
 
 impl EvalScratch {
     pub fn new() -> Self {
-        Self { sc: Vdpf1Scratch::default(), tmp: Vec::new(), parts: Vec::new() }
+        Self { sc: Vdpf1Scratch::default(), tmp: Vec::new(), parts: Vec::new(), leaf_words: 0 }
     }
 }
 
@@ -764,6 +766,7 @@ pub fn spfss_eval_add(g: &AesGgm, lay: &Layout, half: &SpfssHalf, out: &mut [u64
         }
         es.tmp.resize(members.len(), 0);
         vdpf1_eval_prefix(g, k, &mut es.tmp, &mut es.sc);
+        es.leaf_words += (members.len().div_ceil(VDPF_LEAF_SLOTS) * VDPF_LEAF_SLOTS) as u64;
         for (&x, &v) in members.iter().zip(es.tmp.iter()) {
             let part = &mut es.parts[(x as usize) >> shift];
             part.push((x, v));
@@ -1299,6 +1302,11 @@ mod tests {
         let mut es = EvalScratch::new();
         spfss_eval_add(&g, &lay, &h0, &mut s, &mut es);
         spfss_eval_add(&g, &lay, &h1, &mut s, &mut es);
+        // Only the members' prefixes were evaluated: 3 |G| plus leaf rounding, not the padded 2^bits per bucket.
+        let padded: u64 = lay.bits.iter().map(|&b| 1u64 << b).sum();
+        assert_eq!(es.leaf_words, 2 * lay.eval_words() as u64);
+        assert!(lay.eval_words() as u64 <= 3 * p.len() as u64 + 7 * lay.buckets as u64);
+        assert!(es.leaf_words < 2 * padded * 3 / 4, "{} of {}", es.leaf_words, 2 * padded);
         let mut want = vec![0u64; p.len()];
         for &(x, v) in &pts {
             want[x] = v;
