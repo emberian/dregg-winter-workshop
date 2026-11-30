@@ -7,6 +7,7 @@ pub mod bqs;
 pub mod circuit;
 pub mod escrow;
 pub mod forms;
+pub mod horn;
 pub mod params;
 pub mod poly;
 pub mod qap;
