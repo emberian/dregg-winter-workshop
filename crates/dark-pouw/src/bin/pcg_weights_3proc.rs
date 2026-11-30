@@ -28,6 +28,10 @@
 //! reason as `D`: a shifted share of `u - alpha` moves `z` by `delta (W r)_c`, so unchecked, the abort would say
 //! whether input column `c` of `W` is zero (`eps_share`). `Fp61` MACs give `~2^-60` soundness per check.
 //!
+//! Transport (bench): Unix sockets in a fresh temp directory; the client hands each custodian process a random
+//! token over its stdin and admits a link only with that id's token, once. Commitments (coin, MAC-check values)
+//! are bound to the committing custodian and a per-run session id.
+//!
 //! Usage: `pcg_weights_3proc [--configs "T,K,N;..."] [--m 6] [--c 2] [--t 64] [--suite] [--json PATH]`.
 
 #![allow(dead_code, unused_imports)]
@@ -78,6 +82,31 @@ fn hash32(parts: &[&[u8]]) -> [u8; 32] {
     let mut out = [0u8; 32];
     turboshake128(&buf, 0x2b, &mut out);
     out
+}
+
+/// A commitment bound to the committing custodian and the run: a copy of another custodian's commitment does not
+/// verify as the copier's, so a rushing custodian cannot echo the honest coin seed (which would make the coin the
+/// other corrupt custodian's seed) or the honest MAC-check value.
+fn commit(tag: &[u8], session: &[u8; 16], from: usize, body: &[&[u8]]) -> [u8; 32] {
+    let from = [from as u8];
+    let mut parts: Vec<&[u8]> = vec![tag, session, &from];
+    parts.extend_from_slice(body);
+    hash32(&parts)
+}
+
+/// The client admits a custodian link only with the token it handed that custodian's process, and only once per id.
+fn admit(tokens: &[[u8; 32]; 3], taken: &[bool; 3], hello: &[u8], token: &[u8]) -> Result<usize, String> {
+    let id = *hello.first().ok_or("empty hello")? as usize;
+    if hello.len() != 1 || id > 2 {
+        return Err("malformed hello".into());
+    }
+    if taken[id] {
+        return Err(format!("custodian id {id} connected twice"));
+    }
+    if token != tokens[id] {
+        return Err(format!("custodian id {id} presented the wrong token"));
+    }
+    Ok(id)
 }
 
 /// One product's shapes and PCG parameters.
@@ -219,7 +248,10 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let (b, ej, ni, nj) = (cfg.b(), cfg.ej(), 1usize << cfg.ei(), 1usize << cfg.ej());
     let (bb, t, kp) = (b * b, cfg.t, cfg.kp());
     let tb = t * b;
+    let mut token = [0u8; 32];
+    std::io::Read::read_exact(&mut std::io::stdin(), &mut token).map_err(|e| format!("token on stdin: {e}"))?;
     let mut net = Mesh::start(id, &dir, false).map_err(|e| format!("mesh: {e}"))?;
+    net.client.send(&token).map_err(|e| e.to_string())?;
     let recv = |net: &mut Mesh| net.client.recv().map_err(|e| e.to_string());
     let recv_fp = |net: &mut Mesh, len: usize, what: &str| -> Result<Vec<u64>, String> {
         let v = dec_u64(&net.client.recv().map_err(|e| e.to_string())?);
@@ -233,6 +265,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     // Setup.
     net.set_stage("pcg_setup");
     let t_setup = Instant::now();
+    let session: [u8; 16] = recv(&mut net)?.try_into().map_err(|_| "session id must be 16 bytes")?;
     let seed: [u8; 16] = recv(&mut net)?.try_into().map_err(|_| "public seed must be 16 bytes")?;
     let pb = Public::new(p, seed);
     let (e_right, _) = sparse_from_bytes(&p, &recv(&mut net)?).ok_or("malformed right samples")?;
@@ -298,7 +331,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let t_on = Instant::now();
     net.set_stage("pcg_coin_commit");
     let coin_seed = urandom32();
-    let coin_hashes = net.exchange(peers.iter().map(|&q| (q, hash32(&[b"pcg/coin", &coin_seed]).to_vec())).collect(), &peers, Traffic::Online);
+    let my_coin = commit(b"pcg/coin", &session, id, &[&coin_seed]);
+    let coin_hashes = net.exchange(peers.iter().map(|&q| (q, my_coin.to_vec())).collect(), &peers, Traffic::Online);
     let mut opened = Opened::default();
     net.set_stage("pcg_open_d");
     let mut d_p: Vec<u64> = x_p.iter().zip(&wt.a).map(|(x, a)| fp61_sub(*x, *a)).collect();
@@ -366,8 +400,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let t0 = Instant::now();
     let seeds = net.exchange(peers.iter().map(|&q| (q, coin_seed.to_vec())).collect(), &peers, Traffic::Online);
     let mut coin = coin_seed;
-    for (s, h) in seeds.iter().zip(&coin_hashes) {
-        if s.len() != 32 || hash32(&[b"pcg/coin", s]).as_slice() != h.as_slice() {
+    for ((s, h), &q) in seeds.iter().zip(&coin_hashes).zip(&peers) {
+        if s.len() != 32 || commit(b"pcg/coin", &session, q, &[s]).as_slice() != h.as_slice() {
             return Err("coin opening does not match its commitment".into());
         }
         coin.iter_mut().zip(s).for_each(|(a, x)| *a ^= x);
@@ -380,13 +414,14 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         }
         let salt = urandom32();
         let sig = sigma.to_le_bytes();
-        let commits = net.exchange(peers.iter().map(|&q| (q, hash32(&[b"pcg/sigma", &salt, &sig]).to_vec())).collect(), &peers, Traffic::Online);
+        let my_sigma = commit(b"pcg/sigma", &session, id, &[&salt, &sig]);
+        let commits = net.exchange(peers.iter().map(|&q| (q, my_sigma.to_vec())).collect(), &peers, Traffic::Online);
         let mut msg = salt.to_vec();
         msg.extend_from_slice(&sig);
         let opens = net.exchange(peers.iter().map(|&q| (q, msg.clone())).collect(), &peers, Traffic::Online);
         let mut total = sigma;
-        for (o, c) in opens.iter().zip(&commits) {
-            if o.len() != 40 || hash32(&[b"pcg/sigma", &o[..32], &o[32..]]).as_slice() != c.as_slice() {
+        for ((o, c), &q) in opens.iter().zip(&commits).zip(&peers) {
+            if o.len() != 40 || commit(b"pcg/sigma", &session, q, &[&o[..32], &o[32..]]).as_slice() != c.as_slice() {
                 return Err("MAC-check value does not match its commitment".into());
             }
             total = fp61_add(total, u64::from_le_bytes(o[32..].try_into().unwrap()) % P61);
@@ -514,6 +549,8 @@ fn run(cfg: &Cfg, tamper: Option<(&str, usize)>, weaken: &[&str], zero_col: Opti
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let errs: Vec<PathBuf> = (0..3).map(|i| dir.join(format!("custodian{i}.err"))).collect();
     let mut children: Vec<Child> = Vec::new();
+    let tokens: [[u8; 32]; 3] = std::array::from_fn(|_| urandom32());
+    let session: [u8; 16] = urandom32()[..16].try_into().unwrap();
     for i in 0..3 {
         let mut c = Command::new(&exe);
         c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(["--dims", &cfg.spec(), "--m", &cfg.m.to_string(), "--c", &cfg.c.to_string(), "--t", &cfg.w.to_string()]);
@@ -526,7 +563,13 @@ fn run(cfg: &Cfg, tamper: Option<(&str, usize)>, weaken: &[&str], zero_col: Opti
             c.args(["--weaken", "mac"]);
         }
         c.stderr(std::fs::File::create(&errs[i]).map_err(|e| e.to_string())?);
-        children.push(c.spawn().map_err(|e| e.to_string())?);
+        c.stdin(std::process::Stdio::piped());
+        let mut child = c.spawn().map_err(|e| e.to_string())?;
+        // The token goes over the child's own stdin, not argv (other local processes can read argv).
+        let mut stdin = child.stdin.take().ok_or("child stdin")?;
+        std::io::Write::write_all(&mut stdin, &tokens[i]).map_err(|e| e.to_string())?;
+        drop(stdin);
+        children.push(child);
     }
     let abort = |children: &mut Vec<Child>, what: String| -> String {
         for c in children.iter_mut() {
@@ -543,8 +586,13 @@ fn run(cfg: &Cfg, tamper: Option<(&str, usize)>, weaken: &[&str], zero_col: Opti
     for _ in 0..3 {
         let (s, _) = listener.accept().map_err(|e| e.to_string())?;
         let mut l = Link::new(s).map_err(|e| e.to_string())?;
-        let id = l.recv().map_err(|e| e.to_string())?[0] as usize;
-        links[id] = Some(l);
+        let hello = l.recv().map_err(|e| e.to_string())?;
+        let token = l.recv().map_err(|e| e.to_string())?;
+        let taken = [links[0].is_some(), links[1].is_some(), links[2].is_some()];
+        match admit(&tokens, &taken, &hello, &token) {
+            Ok(id) => links[id] = Some(l),
+            Err(e) => return Err(abort(&mut children, format!("link refused: {e}"))),
+        }
     }
     let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
     macro_rules! send_all {
@@ -567,6 +615,7 @@ fn run(cfg: &Cfg, tamper: Option<(&str, usize)>, weaken: &[&str], zero_col: Opti
             }
         };
     }
+    send_all!("session id", |_| session.to_vec());
     send_all!("public seed", |_| public_seed.to_vec());
     send_all!("right samples", |i: usize| sparse_to_bytes(&right[i]));
     send_all!("MAC key", |i: usize| enc_u64(&[delta_sh[i]]));
@@ -732,5 +781,31 @@ fn main() {
     if let Err(e) = res {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replayed_coin_commitment_does_not_verify_for_the_copier() {
+        let (session, seed) = ([5u8; 16], [9u8; 32]);
+        let honest = commit(b"pcg/coin", &session, 0, &[&seed]);
+        // Custodian 1 echoes custodian 0's commitment and later its seed: checked as custodian 1's, it fails.
+        assert_ne!(commit(b"pcg/coin", &session, 1, &[&seed]), honest);
+        assert_eq!(commit(b"pcg/coin", &session, 0, &[&seed]), honest);
+        // Nor does a commitment from another run.
+        assert_ne!(commit(b"pcg/coin", &[6u8; 16], 0, &[&seed]), honest);
+    }
+
+    #[test]
+    fn client_refuses_a_second_link_for_an_id_and_a_wrong_token() {
+        let tokens = [[1u8; 32], [2u8; 32], [3u8; 32]];
+        assert_eq!(admit(&tokens, &[false; 3], &[1], &[2u8; 32]), Ok(1));
+        assert!(admit(&tokens, &[false, true, false], &[1], &[2u8; 32]).is_err());
+        assert!(admit(&tokens, &[false; 3], &[2], &[2u8; 32]).is_err());
+        assert!(admit(&tokens, &[false; 3], &[3], &[3u8; 32]).is_err());
+        assert!(admit(&tokens, &[false; 3], &[0, 0], &[1u8; 32]).is_err());
     }
 }
