@@ -27,16 +27,18 @@
 //!
 //! # Soundness
 //!
-//! [`PairSchedule`] lists every term. The proof is a prototype: [`PairProof::to_bytes`] is
-//! the wire length the size comparison uses, and there is no decoder yet.
+//! [`PairSchedule`] lists every term.
 
-use dsig_field::keccak::Digest;
+use dsig_field::keccak::{DIGEST_BYTES, Digest};
 use dsig_field::poly::{eq_eval, horner};
 use dsig_field::{Ext5, Fp, Transcript};
 
 use crate::domain::{bit_reverse, fiber_point, pow_point};
 use crate::params::WhirParams;
-use crate::proof::{Commitment, Opening, RoundProof, WhirError};
+use crate::proof::{
+    Commitment, Opening, Reader, RoundProof, WhirError, Writer, read_opening, read_round, read_sumcheck, write_opening,
+    write_round, write_sumcheck,
+};
 use crate::prover::{Oracle, ProverState, Round0, Streamed, round0};
 use crate::schedule::{Config, PairSchedule, ScheduleError};
 use crate::sumcheck::{Term, add_base_pow_terms, add_ext_term, final_weighted_sum, fold_coeffs, powers_from_one, sumcheck_step};
@@ -110,62 +112,49 @@ pub struct PairProof {
     pub final_poly: Vec<Ext5>,
 }
 
-fn put_len(out: &mut Vec<u8>, n: usize) {
-    out.extend_from_slice(&u32::try_from(n).expect("length").to_le_bytes());
-}
-
-fn put_exts(out: &mut Vec<u8>, v: &[Ext5]) {
-    put_len(out, v.len());
-    v.iter().for_each(|x| out.extend_from_slice(&x.to_bytes()));
-}
-
-fn put_opening(out: &mut Vec<u8>, o: &Opening) {
-    put_len(out, o.base.len());
-    o.base.iter().for_each(|x| out.extend_from_slice(&x.to_bytes()));
-    put_exts(out, &o.ext);
-    put_len(out, o.salts.len());
-    o.salts.iter().for_each(|s| out.extend_from_slice(s));
-    put_len(out, o.siblings.len());
-    o.siblings.iter().for_each(|d| out.extend_from_slice(d));
-}
-
-fn put_sumcheck(out: &mut Vec<u8>, msgs: &[[Ext5; 2]]) {
-    put_len(out, msgs.len());
-    for [a, b] in msgs {
-        out.extend_from_slice(&a.to_bytes());
-        out.extend_from_slice(&b.to_bytes());
-    }
-}
-
 impl PairProof {
-    /// The encoding with the conventions of [`crate::WhirProof::to_bytes`] (counts as `u32`,
-    /// options as a flag byte).
+    /// The canonical encoding, with the conventions of [`crate::WhirProof::to_bytes`]: per
+    /// commitment its out-of-domain answers, round-0 sumcheck, mask claim and opening; then
+    /// `G`'s root and out-of-domain answers, `G`'s rounds and the final polynomial.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut w = Writer(Vec::new());
         for x in 0..2 {
-            put_exts(&mut out, &self.ood[x]);
-            put_sumcheck(&mut out, &self.sumcheck0[x]);
-            out.push(self.mask0[x].is_some() as u8);
-            if let Some(m) = self.mask0[x] {
-                out.extend_from_slice(&m.to_bytes());
-            }
-            put_opening(&mut out, &self.opening0[x]);
+            w.exts(&self.ood[x]);
+            write_sumcheck(&mut w, &self.sumcheck0[x]);
+            w.opt(&self.mask0[x], |w, m| w.0.extend_from_slice(&m.to_bytes()));
+            write_opening(&mut w, &self.opening0[x]);
         }
-        out.extend_from_slice(&self.g_root);
-        put_exts(&mut out, &self.g_ood);
-        put_len(&mut out, self.rounds.len());
+        w.0.extend_from_slice(&self.g_root);
+        w.exts(&self.g_ood);
+        w.len(self.rounds.len());
         for r in &self.rounds {
-            put_sumcheck(&mut out, &r.sumcheck);
-            out.push(r.mask_claim.is_some() as u8);
-            out.push(r.next_root.is_some() as u8);
-            if let Some(d) = r.next_root {
-                out.extend_from_slice(&d);
-            }
-            put_exts(&mut out, &r.next_ood);
-            put_opening(&mut out, &r.opening);
+            write_round(&mut w, r);
         }
-        put_exts(&mut out, &self.final_poly);
-        out
+        w.exts(&self.final_poly);
+        w.0
+    }
+
+    /// Strict decoding: rejects non-canonical field encodings, flags other than `0`/`1`,
+    /// truncation and trailing bytes. The verifier checks every count against the parameters.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WhirError> {
+        let mut r = Reader(bytes);
+        let mut ood: [Vec<Ext5>; 2] = Default::default();
+        let mut sumcheck0: [Vec<[Ext5; 2]>; 2] = Default::default();
+        let mut mask0 = [None, None];
+        let mut opening0: [Opening; 2] = Default::default();
+        for x in 0..2 {
+            ood[x] = r.exts()?;
+            sumcheck0[x] = read_sumcheck(&mut r)?;
+            mask0[x] = if r.flag()? { Some(r.ext()?) } else { None };
+            opening0[x] = read_opening(&mut r)?;
+        }
+        let g_root = r.array::<DIGEST_BYTES>()?;
+        let g_ood = r.exts()?;
+        let n = r.len(1)?;
+        let rounds = (0..n).map(|_| read_round(&mut r)).collect::<Result<Vec<_>, _>>()?;
+        let final_poly = r.exts()?;
+        r.finish()?;
+        Ok(Self { ood, sumcheck0, mask0, g_root, g_ood, opening0, rounds, final_poly })
     }
 }
 
@@ -610,6 +599,35 @@ mod tests {
         let mut bad = proof.clone();
         bad.g_ood[0] += Ext5::ONE;
         assert!(check(&p, &c, &claims, &bad).is_err());
+    }
+
+    /// The encoding round-trips and the decoded proof verifies; truncation, a trailing byte, a
+    /// flag other than `0`/`1` and a non-canonical base element are refused.
+    #[test]
+    fn encoding_round_trips_and_is_strict() {
+        let n = 12;
+        let p = params(n, true);
+        let (c, st, claims) = instance(&p, n, 7);
+        let proof = prove(&p, st, &claims);
+        let bytes = proof.to_bytes();
+        let back = PairProof::from_bytes(&bytes).unwrap();
+        assert_eq!(back, proof);
+        assert_eq!(check(&p, &c, &claims, &back), Ok(()));
+        assert_eq!(PairProof::from_bytes(&bytes[..bytes.len() - 1]), Err(WhirError::Encoding));
+        let mut long = bytes.clone();
+        long.push(0);
+        assert_eq!(PairProof::from_bytes(&long), Err(WhirError::Encoding));
+        // Commitment A's mask flag follows its out-of-domain answers and round-0 sumcheck.
+        let flag = 4 + 40 * proof.ood[0].len() + 4 + 80 * proof.sumcheck0[0].len();
+        assert_eq!(bytes[flag], 1);
+        let mut bad = bytes.clone();
+        bad[flag] = 2;
+        assert_eq!(PairProof::from_bytes(&bad), Err(WhirError::Encoding));
+        // The first base value of A's opening, set to `p` (non-canonical).
+        let base = flag + 1 + 40 + 4;
+        let mut bad = bytes.clone();
+        bad[base..base + 8].copy_from_slice(&(dsig_field::fp::P).to_le_bytes());
+        assert_eq!(PairProof::from_bytes(&bad), Err(WhirError::Encoding));
     }
 
     /// The tooth of the batching: with a false claim on `B`, the forging prover moves `G`'s
