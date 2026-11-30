@@ -1,10 +1,12 @@
 # `panzk`: a semantic zkVM for Pancake
 
-`panzk` proves runs of [Pancake](https://cakeml.org/) programs (the CakeML project's low-level
-language) in zero knowledge. Pancake is the glue: application logic is a Pancake program compiled
-by a compiler written and proved in Lean, and the expensive parts (SHA-256, P-256, AES-GCM,
-parsers) are coprocessor calls answered by [dsig-v2](https://github.com/emberian/dsig-v2) on one
-shared commitment, instead of being executed instruction by instruction.
+`panzk` is building a zkVM whose instruction set is the semantics of
+[Pancake](https://cakeml.org/) (the CakeML project's low-level language). Pancake is the glue:
+application logic is a Pancake program compiled by a compiler written and proved in Lean, and the
+expensive parts are coprocessor calls answered by [dsig-v2](https://github.com/emberian/dsig-v2)
+on one shared commitment, instead of being executed instruction by instruction. The coprocessors
+wired today are SHA-256 (the zkVM slice, and three calls in the passkey program), P-256 ECDSA and a
+clientDataJSON automaton (the passkey program).
 
 The target is one end-to-end theorem: an accepting verifier implies that the program ran under
 the upstream HOL4 `panSem` semantics and produced the public output, and the proof reveals
